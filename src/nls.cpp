@@ -124,20 +124,77 @@ ustr widen(const char *s) { ustr r; for (; *s; s++) r += (char16_t)(unsigned cha
 
 static constexpr int NAME_CACHE_SZ = 8;
 __thread tt_nls_locale *name_cache[NAME_CACHE_SZ];
-__thread unsigned name_cache_next;
+
+static constexpr int NAME_ALIAS_CAP = 64;
+struct NameAlias {
+    WCHAR key[86];
+    const tt_nls_locale *loc;
+};
+NameAlias name_aliases[NAME_ALIAS_CAP];
+std::atomic<int> name_alias_count{0};
+/* TLS 1-entry fast-match target for nls_loc_fast() (two scalar TLS loads, no %fs:0 address-of):
+ * fast_loc_name points to an immortal NUL-terminated WCHAR name (l->name, name_aliases[k].key,
+ * or static special-alias literal), and fast_loc_ptr is the corresponding immortal tt_nls_locale*. */
+__thread const WCHAR *fast_loc_name;
+__thread const tt_nls_locale *fast_loc_ptr;
+
+static inline void fast_loc_remember(const WCHAR *key, const tt_nls_locale *l)
+{
+    if (key && key[0] && l) {
+        fast_loc_name = key;
+        fast_loc_ptr = l;
+    }
+}
+static void name_cache_promote_inner(tt_nls_locale *r)
+{
+    if (!r || !r->name[0] || name_cache[0] == r) return;
+    int pos = NAME_CACHE_SZ - 1;
+    for (int i = 1; i < NAME_CACHE_SZ; i++)
+        if (name_cache[i] == r) { pos = i; break; }
+    for (int i = pos; i > 0; i--) name_cache[i] = name_cache[i - 1];
+    name_cache[0] = r;
+}
+__attribute__((noinline)) void name_cache_promote_do(tt_nls_locale *r) { name_cache_promote_inner(r); }
+static void name_cache_promote(tt_nls_locale *r) { tt_tls_pointer_check(); name_cache_promote_do(r); }
+
+static const NameAlias *lookup_name_alias(const WCHAR *name)
+{
+    int n = name_alias_count.load(std::memory_order_acquire);
+    for (int i = 0; i < n; i++)
+        if (ieq(name_aliases[i].key, name)) return &name_aliases[i];
+    return nullptr;
+}
+static const NameAlias *record_name_alias(const WCHAR *name, const tt_nls_locale *l)
+{
+    size_t len = 0;
+    while (name[len] && len < 86) len++;
+    if (!len || len >= 86) return nullptr;
+    tt::ScopedLock lk(reg_lock);
+    int n = name_alias_count.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; i++)
+        if (ieq(name_aliases[i].key, name)) return &name_aliases[i];
+    if (n >= NAME_ALIAS_CAP) return nullptr;
+    for (size_t i = 0; i < len; i++) name_aliases[n].key[i] = name[i];
+    name_aliases[n].key[len] = 0;
+    name_aliases[n].loc = l;
+    name_alias_count.store(n + 1, std::memory_order_release);
+    return &name_aliases[n];
+}
 
 __attribute__((noinline)) tt_nls_locale *lookup_name_do(const WCHAR *name, bool allow_transient)
 {
     for (int i = 0; i < NAME_CACHE_SZ; i++)
-        if (name_cache[i] && (allow_transient || !name_cache[i]->transient) && ieq(name_cache[i]->name, name))
-            return name_cache[i];
+        if (name_cache[i] && (allow_transient || !name_cache[i]->transient) && ieq(name_cache[i]->name, name)) {
+            tt_nls_locale *r = name_cache[i];
+            if (i > 0) name_cache_promote_inner(r);
+            return r;
+        }
     for (LocChunk *c = &locs_head; c; c = c->next.load(std::memory_order_acquire)) {
         int n = c->count.load(std::memory_order_acquire);
         for (int i = 0; i < n; i++) {
             if ((allow_transient || !c->items[i]->transient) && ieq(c->items[i]->name, name)) {
                 tt_nls_locale *r = c->items[i];
-                unsigned slot = name_cache_next++ & (NAME_CACHE_SZ - 1);
-                name_cache[slot] = r;
+                name_cache_promote_inner(r);
                 return r;
             }
         }
@@ -392,13 +449,22 @@ const tt_nls_locale *tt_nls_from_name(const WCHAR *name)
     if (!name[0]) return tt_nls_invariant();
     static const WCHAR iv_mathan[] = { 'x', '-', 'i', 'v', '_', 'm', 'a', 't', 'h', 'a', 'n', 0 };
     static const WCHAR iv_mathan_h[] = { 'x', '-', 'i', 'v', '-', 'm', 'a', 't', 'h', 'a', 'n', 0 };
-    if (ieq(name, iv_mathan) || ieq(name, iv_mathan_h)) return tt_nls_invariant_mathan();
+    if (ieq(name, iv_mathan)) { const tt_nls_locale *m = tt_nls_invariant_mathan(); fast_loc_remember(iv_mathan, m); return m; }
+    if (ieq(name, iv_mathan_h)) { const tt_nls_locale *m = tt_nls_invariant_mathan(); fast_loc_remember(iv_mathan_h, m); return m; }
     static const WCHAR sysdef[] = { '!', 'x', '-', 's', 'y', 's', '-', 'd', 'e', 'f', 'a', 'u', 'l', 't', '-', 'l', 'o', 'c', 'a', 'l', 'e', 0 };
-    if (ieq(name, sysdef)) return tt_nls_user();
-    if (tt_nls_locale *l = lookup_name(name)) return l;
-    char tag[100]; size_t n = 0;
-    for (; name[n]; n++) { if (name[n] > 0x7F || n + 1 >= sizeof tag) return nullptr; tag[n] = (char)name[n]; }
+    if (ieq(name, sysdef)) { const tt_nls_locale *u = tt_nls_user(); fast_loc_remember(sysdef, u); return u; }
+    if (tt_nls_locale *l = lookup_name(name)) { fast_loc_remember(l->name, l); return l; }
+    if (const NameAlias *a = lookup_name_alias(name)) { fast_loc_remember(a->key, a->loc); return a->loc; }
+    char tag[100]; WCHAR orig[86]; size_t n = 0;
+    for (; name[n]; n++) {
+        WCHAR c = name[n];
+        if (c > 0x7F || n + 1 >= sizeof tag) return nullptr;
+        tag[n] = (char)c;
+        if (n < 85) orig[n] = c;
+    }
     tag[n] = 0;
+    bool orig_ok = (n < 86);
+    if (orig_ok) orig[n] = 0;
     const char *coll = nullptr;
     size_t len = n;
     for (size_t k = len; k > 0; k--) {
@@ -425,7 +491,16 @@ const tt_nls_locale *tt_nls_from_name(const WCHAR *name)
         if (!m49_ok && (!uloc_getISO3Country(icu)[0] || strlen(region) != 2)) return nullptr;
     }
     if (coll) { size_t l = strlen(icu); snprintf(icu + l, sizeof icu - l, "@collation=%s", coll); }
-    return from_icu(icu, 0);
+    const tt_nls_locale *r = from_icu(icu, 0);
+    if (r && orig_ok) {
+        if (ieq(r->name, orig)) {
+            name_cache_promote(const_cast<tt_nls_locale *>(r));
+            fast_loc_remember(r->name, r);
+        } else if (const NameAlias *a = record_name_alias(orig, r)) {
+            fast_loc_remember(a->key, a->loc);
+        }
+    }
+    return r;
 }
 
 DWORD tt_nls_lcid(const tt_nls_locale *l) { return l->lcid; }
@@ -2086,10 +2161,19 @@ static bool bcp47_icu(const WCHAR *name, char (&icu)[100], bool *has_region_out)
 static const tt_nls_locale *from_bcp47_transient(const WCHAR *name)
 {
     if (!name || !name[0]) return nullptr;
-    if (tt_nls_locale *e = lookup_name(name, true)) return e;
+    WCHAR snap[100]; size_t n = 0;
+    for (; name[n]; n++) {
+        WCHAR c = name[n];
+        if (c > 0x7F || n + 1 >= sizeof snap / sizeof *snap) return nullptr;
+        snap[n] = c;
+    }
+    snap[n] = 0;
+    if (tt_nls_locale *e = lookup_name(snap, true)) { fast_loc_remember(e->name, e); return e; }
     char icu[100]; bool has_region;
-    if (!bcp47_icu(name, icu, &has_region)) return nullptr;
-    return add_locale(icu, name, 0x1000, !has_region, false, true);   /* all-ASCII: name is the tag */
+    if (!bcp47_icu(snap, icu, &has_region)) return nullptr;
+    tt_nls_locale *r = add_locale(icu, snap, 0x1000, !has_region, false, true);   /* all-ASCII: snap is the tag */
+    if (r) { name_cache_promote(r); fast_loc_remember(r->name, r); }
+    return r;
 }
 static bool valid_tag(const WCHAR *name) { char icu[100]; bool r; return bcp47_icu(name, icu, &r); }
 const tt_nls_locale *tt_nls_from_name_any(const WCHAR *name)
@@ -2382,9 +2466,33 @@ static inline __attribute__((always_inline)) const tt_nls_locale *nls_loc_fast(c
 {
     if (!loc) return user_loc.load(std::memory_order_acquire);
     uint16_t c0 = 0;
-    if (!tt_peek_u16(loc, &c0)) return nullptr;
+    if (__builtin_expect(!tt_peek_u16(loc, &c0), 0)) return nullptr;
     if (!c0) return invariant_loc.load(std::memory_order_acquire);
-    return nullptr;
+    const WCHAR *cname = fast_loc_name;
+    const tt_nls_locale *cand = fast_loc_ptr;
+    if (__builtin_expect(!cname, 0)) {
+        cand = user_loc.load(std::memory_order_acquire);
+        if (!cand) return nullptr;
+        cname = cand->name;
+    }
+    uintptr_t pl = ((uintptr_t)loc + 1u) >> 12;
+    uint16_t x = c0, y = cname[0];
+    for (size_t i = 0; ; ) {
+        if (x >= 'A' && x <= 'Z') x = (uint16_t)(x + 32u);
+        if (y >= 'A' && y <= 'Z') y = (uint16_t)(y + 32u);
+        if (x != y) return nullptr;
+        if (!x) return cand;
+        i++;
+        uintptr_t addr = (uintptr_t)(loc + i);
+        if (__builtin_expect(addr < (uintptr_t)loc || addr > UINTPTR_MAX - 1u, 0)) return nullptr;
+        if (__builtin_expect((addr >> 12) != pl || ((addr + 1u) >> 12) != pl, 0)) {
+            if (__builtin_expect(!tt_peek_u16((const void *)addr, &x), 0)) return nullptr;
+            pl = (addr + 1u) >> 12;
+        } else {
+            x = loc[i];
+        }
+        y = cname[i];
+    }
 }
 static inline __attribute__((always_inline)) bool nls_is_ascii_alnum(uint32_t c)
 {
@@ -2672,7 +2780,7 @@ static WINAPI __attribute__((noinline, cold)) int compare_ex_slow(const WCHAR *l
         if (sz != 12 && sz != 32) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     }
     uint16_t u0;
-    if (loc && !tt_peek_u16(loc, &u0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (loc && nls_probe_w(loc, -1, nullptr) < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!a || !b || (la != 0 && !tt_peek_u16(a, &u0)) || (lb != 0 && !tt_peek_u16(b, &u0))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -2781,6 +2889,7 @@ static WINAPI __attribute__((noinline, cold)) int lcmap_ex_slow(const WCHAR *loc
         if (sz != 12 && sz != 32) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     }
     /* Windows 11: kana and width mappings are locale-independent and accept any locale name */
+    if (loc && nls_probe_w(loc, -1, nullptr) < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     constexpr DWORD kana_width = LCMAP_HIRAGANA | LCMAP_KATAKANA | LCMAP_HALFWIDTH | LCMAP_FULLWIDTH;
     const tt_nls_locale *l = tt_nls_from_name(loc);
     if (!l) l = from_bcp47_transient(loc);

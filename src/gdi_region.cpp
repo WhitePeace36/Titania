@@ -126,7 +126,12 @@ static WINAPI HGDIOBJ tt_CreateRectRgn(int l, int t, int r, int b)
     if (r > l && b > t) pixman_region32_init_rect(&g->r, l, t, (unsigned)(r - l), (unsigned)(b - t));
     return gdi_add(g);
 }
-static WINAPI HGDIOBJ tt_CreateRectRgnIndirect(const RECT *r) { return r ? tt_CreateRectRgn(r->left, r->top, r->right, r->bottom) : nullptr; }
+static WINAPI HGDIOBJ tt_CreateRectRgnIndirect(const RECT *r)
+{
+    RECT rc;
+    if (!r || !tt_peek_copy(&rc, r, sizeof rc)) return nullptr;
+    return tt_CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
+}
 /* a region of one rectangle per row: more rows than this fail instead of exhausting memory */
 static bool region_rows_ok(long long t, long long b)
 {
@@ -162,7 +167,12 @@ static WINAPI HGDIOBJ tt_CreateEllipticRgn(int l, int t, int r, int b)
     if (!gdi_region_from_spans(&g->r, spans)) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return gdi_add(g);
 }
-static WINAPI HGDIOBJ tt_CreateEllipticRgnIndirect(const RECT *r) { return r ? tt_CreateEllipticRgn(r->left, r->top, r->right, r->bottom) : nullptr; }
+static WINAPI HGDIOBJ tt_CreateEllipticRgnIndirect(const RECT *r)
+{
+    RECT rc;
+    if (!r || !tt_peek_copy(&rc, r, sizeof rc)) return nullptr;
+    return tt_CreateEllipticRgn(rc.left, rc.top, rc.right, rc.bottom);
+}
 static WINAPI HGDIOBJ tt_CreateRoundRectRgn(int l, int t, int r, int b, int ew, int eh)
 {
     if (l > r) std::swap(l, r);
@@ -1504,8 +1514,19 @@ static WINAPI TT_NOSP int tt_ReleaseDC(HWND hwnd, HDC h)
     if (__builtin_expect(!h, 0)) return 0;
     return release_dc_impl(hwnd, h);
 }
+/* Exact G_DC lookup under gdi_shared_guard: only G_DC (never G_MEMDC/G_METADC/G_ENHMETADC) can have
+ * kind==1 or desktop==true, and G_DC is only ever mutated/destroyed under exclusive gdi_lock(). */
+static inline __attribute__((always_inline)) gdi_dc *gdi_get_shared_windc(HDC h)
+{
+    uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
+    if (__builtin_expect(!i, 0)) return nullptr;
+    const gdi_slot &sl = gdi_slots[i];
+    uint32_t meta = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((meta >> 16) != (v >> 16) || (int)(meta & 0xFFu) != G_DC, 0)) return nullptr;
+    return static_cast<gdi_dc *>(__atomic_load_n(&sl.obj, __ATOMIC_ACQUIRE));
+}
 HWND tt_gdi_dc_window(HDC h);
-HWND tt_gdi_dc_window(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc && dc->kind == 1 ? dc->hwnd : nullptr; }   /* opengl.cpp */
+HWND tt_gdi_dc_window(HDC h) { gdi_shared_guard g; gdi_dc *dc = gdi_get_shared_windc(h); return dc && dc->kind == 1 ? dc->hwnd : nullptr; }   /* opengl.cpp */
 /* the window a DC draws into; GetDC(NULL)'s screen DC belongs to the desktop window as on Windows
  * (ANGLE rejects a native display whose DC has no window: Chromium's GPU process then had no EGL) */
 static WINAPI __attribute__((noinline, cold)) HWND window_from_dc_desktop(void)
@@ -1517,8 +1538,8 @@ static WINAPI TT_NOSP HWND tt_WindowFromDC(HDC h)
     bool desktop = false;
     HWND w = nullptr;
     {
-        gdi_guard_ms g;
-        gdi_dc *dc = gdi_get_dc_nowait(h);
+        gdi_shared_guard_ms g;
+        gdi_dc *dc = gdi_get_shared_windc(h);
         if (dc) { desktop = dc->desktop; w = dc->kind == 1 ? dc->hwnd : nullptr; }
     }
     return __builtin_expect(desktop, 0) ? window_from_dc_desktop() : w;

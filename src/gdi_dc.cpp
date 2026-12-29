@@ -47,7 +47,6 @@ static void reset_memdc_in_place(gdi_dc *dc)
     dc->stock = false;
     dc->selected = 0;
     dc->doomed = false;
-    dc->fast_mu = 0;
     dc->kind = 0;
     dc->hwnd = nullptr;
     dc->whole_window = false;
@@ -407,7 +406,7 @@ enum {
     DC_FAST_TEXT = 0, DC_FAST_BK, DC_FAST_BKMODE, DC_FAST_ROP2, DC_FAST_POLYFILL,
     DC_FAST_STRETCH, DC_FAST_TEXTALIGN, DC_FAST_GRAPHICS, DC_FAST_MAPMODE,
     DC_FAST_DC_BRUSH, DC_FAST_DC_PEN, DC_FAST_ORG_X, DC_FAST_ORG_Y,
-    DC_FAST_COUNT, DC_FAST_LAYOUT = DC_FAST_COUNT,
+    DC_FAST_COUNT,
 };
 enum { DC_OBJ_PEN = 0, DC_OBJ_BRUSH, DC_OBJ_FONT, DC_OBJ_PAL, DC_OBJ_BITMAP, DC_OBJ_COUNT };
 struct alignas(64) dc_fast_slot {
@@ -537,7 +536,6 @@ static WINAPI __attribute__((noinline, cold)) uint32_t dc_get_state_slow(HDC h, 
         if (field == DC_FAST_MAPMODE) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return def;
     }
-    if (field == DC_FAST_LAYOUT) return dc->type == G_METADC ? def : dc->s.layout;
     dc_fast_publish(dc);
     if (reject_metadc && dc->type == G_METADC) return def;
     switch (field) {
@@ -978,7 +976,45 @@ static WINAPI COLORREF tt_SetDCPenColor(HDC h, COLORREF v)
     if (dc->mf && dc->type == G_ENHMETADC) tt_mf_dc_color(dc, true, v);
     return o;
 }
-static WINAPI int tt_GetTextCharacterExtra(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.charextra : (int)0x80000000; }
+/* Shared-lock reader for pure-read DC getters: acquires gdi_shared_guard_ms (or reuses an outer
+ * exclusive gdi_lock when stripe < 0). For G_MEMDC under shared mode, also takes dc->fast_mu and
+ * re-validates the slot so concurrent shared DeleteDC/CreateCompatibleDC or SelectObject cannot race.
+ * Callers snapshot POD fields before unlock and touch guest pointers only after this guard exits. */
+struct dc_shared_reader {
+    gdi_shared_guard_ms sg;
+    gdi_dc *dc = nullptr;
+    gdi_obj *fast_locked = nullptr;
+    __attribute__((always_inline)) explicit dc_shared_reader(HDC h)
+    {
+        uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
+        if (__builtin_expect(!i, 0)) return;
+        const gdi_slot &sl = gdi_slots[i];
+        uint32_t meta = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((meta >> 16) != (v >> 16), 0)) return;
+        int ty = (int)(meta & 0xFFu);
+        if (__builtin_expect(!gdi_type_matches(G_DC, ty), 0)) return;
+        gdi_obj *o = __atomic_load_n(&sl.obj, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!o, 0)) return;
+        if (sg.stripe >= 0 && ty == G_MEMDC) {
+            gdi_obj_fast_lock(o);
+            if (__builtin_expect(__atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE) != meta ||
+                                 __atomic_load_n(&sl.obj, __ATOMIC_RELAXED) != o, 0)) {
+                gdi_obj_fast_unlock(o);
+                return;
+            }
+            fast_locked = o;
+        }
+        dc = static_cast<gdi_dc *>(o);
+    }
+    __attribute__((always_inline)) ~dc_shared_reader()
+    {
+        if (fast_locked) gdi_obj_fast_unlock(fast_locked);
+    }
+    dc_shared_reader(const dc_shared_reader &) = delete;
+    dc_shared_reader &operator=(const dc_shared_reader &) = delete;
+};
+
+static WINAPI int tt_GetTextCharacterExtra(HDC h) { dc_shared_reader r(h); return r.dc ? r.dc->s.charextra : (int)0x80000000; }
 static WINAPI int tt_SetTextCharacterExtra(HDC h, int v)
 {
     if (v == (int)0x80000000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (int)0x80000000; }
@@ -987,11 +1023,12 @@ static WINAPI int tt_SetTextCharacterExtra(HDC h, int v)
     int o = dc->s.charextra; dc->s.charextra = v; return o;
 }
 /* layout is also mutated outside gdi_dc.cpp (SetLayoutWidth in gdi_opm_icm_dpi.cpp, WS_EX_LAYOUTRTL in gdi_region.cpp),
- * so read it via the cold MS-ABI helper while keeping tt_GetLayout TT_NOSP with 0 XMM6-15 spills. */
+ * so read it under the shared GDI reader lock while keeping tt_GetLayout TT_NOSP with 0 XMM6-15 spills. */
 static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetLayout(HDC h)
 {
     if (__builtin_expect(!h, 0)) return 0xFFFFFFFFu;
-    return dc_get_state_slow(h, DC_FAST_LAYOUT, 0xFFFFFFFFu, true);
+    dc_shared_reader r(h);
+    return (!r.dc || r.dc->type == G_METADC) ? 0xFFFFFFFFu : r.dc->s.layout;
 }
 static WINAPI DWORD tt_SetLayout(HDC h, DWORD v)
 {
@@ -1054,7 +1091,7 @@ static WINAPI TT_NOSP UINT tt_SetTextAlign(HDC h, UINT a)
     if (__builtin_expect(dc->type == G_METADC, 0)) return 1;
     UINT o = dc->s.textalign; dc->s.textalign = a; dc_fast_publish(dc); return o;
 }
-static WINAPI int tt_GetArcDirection(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.arcdir : 0; }
+static WINAPI int tt_GetArcDirection(HDC h) { dc_shared_reader r(h); return r.dc ? r.dc->s.arcdir : 0; }
 static WINAPI int tt_SetArcDirection(HDC h, int d)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
@@ -1078,7 +1115,7 @@ static WINAPI int tt_SetGraphicsMode(HDC h, int m)
     dc_fast_publish(dc);
     return o;
 }
-static WINAPI int tt_GetRelAbs(HDC h, DWORD f) { (void)f; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.relabs : 0; }
+static WINAPI int tt_GetRelAbs(HDC h, DWORD f) { (void)f; dc_shared_reader r(h); return r.dc ? r.dc->s.relabs : 0; }
 static WINAPI int tt_SetRelAbs(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return 0; int o = dc->s.relabs; dc->s.relabs = m; return o; }
 static WINAPI BOOL tt_SetMiterLimit(HDC h, float l, float *old)
 {
@@ -1091,21 +1128,40 @@ static WINAPI BOOL tt_SetMiterLimit(HDC h, float l, float *old)
     if (dc->mf && dc->type == G_ENHMETADC) tt_mf_miter(dc, l);
     return TRUE;
 }
-static WINAPI BOOL tt_GetMiterLimit(HDC h, float *l) { if (!l) return FALSE; if (!tt_mem_writable(l, sizeof *l)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return tt_poke_struct(l, dc->s.miter); }
+static WINAPI BOOL tt_GetMiterLimit(HDC h, float *l)
+{
+    if (!l) return FALSE;
+    if (!tt_mem_writable(l, sizeof *l)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    float miter;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        miter = r.dc->s.miter;
+    }
+    return tt_poke_struct(l, miter);
+}
 static WINAPI __attribute__((noinline, cold)) BOOL get_brush_org_ex_slow(HDC h, POINT *p)
 {
     if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE;
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
-    return poke_pt(p, dc->s.brush_org);
+    POINT v;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc) return FALSE;
+        v = r.dc->s.brush_org;
+    }
+    return poke_pt(p, v);
 }
 static WINAPI TT_NOSP BOOL tt_GetBrushOrgEx(HDC h, POINT *p)
 {
     if (__builtin_expect(!p || (((uintptr_t)p & 0xFFFu) > 0xFF8u), 0))
         return get_brush_org_ex_slow(h, p);
-    gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
-    if (!dc) return FALSE;
-    return tt_poke(&p->x, dc->s.brush_org.x) && tt_poke(&p->y, dc->s.brush_org.y);
+    POINT v;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc) return FALSE;
+        v = r.dc->s.brush_org;
+    }
+    return tt_poke(&p->x, v.x) && tt_poke(&p->y, v.y);
 }
 static WINAPI __attribute__((noinline, cold)) BOOL set_brush_org_ex_slow(HDC h, int x, int y, POINT *old)
 {
@@ -1130,22 +1186,29 @@ static WINAPI BOOL tt_SetTextJustification(HDC h, int extra, int count) { gdi_gu
 static WINAPI __attribute__((noinline, cold)) BOOL get_current_pos_ex_slow(HDC h, POINT *p)
 {
     if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE;
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || dc->type == G_METADC) return FALSE;
-    return poke_pt(p, POINT{ (LONG)lround(dc->s.cur_x), (LONG)lround(dc->s.cur_y) });
+    double cx, cy;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc || r.dc->type == G_METADC) return FALSE;
+        cx = r.dc->s.cur_x; cy = r.dc->s.cur_y;
+    }
+    return poke_pt(p, POINT{ (LONG)lround(cx), (LONG)lround(cy) });
 }
 static WINAPI TT_NOSP BOOL tt_GetCurrentPositionEx(HDC h, POINT *p)
 {
     if (__builtin_expect(!p || (((uintptr_t)p & 0xFFFu) > 0xFF8u), 0))
         return get_current_pos_ex_slow(h, p);
+    LONG ix = 0, iy = 0;
+    bool exact = false;
     {
-        gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
-        if (!dc || dc->type == G_METADC) return FALSE;
-        double cx = dc->s.cur_x, cy = dc->s.cur_y;
-        LONG ix = (LONG)cx, iy = (LONG)cy;
-        if (__builtin_expect((double)ix == cx && (double)iy == cy, 1))
-            return tt_poke(&p->x, ix) && tt_poke(&p->y, iy);
+        dc_shared_reader r(h);
+        if (!r.dc || r.dc->type == G_METADC) return FALSE;
+        double cx = r.dc->s.cur_x, cy = r.dc->s.cur_y;
+        ix = (LONG)cx; iy = (LONG)cy;
+        exact = ((double)ix == cx && (double)iy == cy);
     }
+    if (__builtin_expect(exact, 1))
+        return tt_poke(&p->x, ix) && tt_poke(&p->y, iy);
     return get_current_pos_ex_slow(h, p);
 }
 static WINAPI __attribute__((noinline, cold)) BOOL get_dc_org_ex_slow(HDC h, POINT *p)
@@ -1176,13 +1239,12 @@ static WINAPI TT_NOSP BOOL tt_GetDCOrgEx(HDC h, POINT *p)
 }
 
 /* ---- coordinates */
-static void mapping(const gdi_dc *dc, double *sx, double *sy, double *ox, double *oy)
+static void mapping_s(const gdi_dcstate &s, const RECT &vis, double *sx, double *sy, double *ox, double *oy)
 {
-    const gdi_dcstate &s = dc->s;
     double sx0 = s.wnd_ext.cx ? (double)s.vp_ext.cx / s.wnd_ext.cx : 1;
     double sy0 = s.wnd_ext.cy ? (double)s.vp_ext.cy / s.wnd_ext.cy : 1;
     if (s.layout & 1 /* LAYOUT_RTL */) {
-        int w = dc->vis.right - dc->vis.left;
+        int w = vis.right - vis.left;
         *sx = -sx0;
         *sy = sy0;
         *ox = (double)(w - 1) - s.vp_org.x - s.wnd_org.x * *sx;
@@ -1194,17 +1256,23 @@ static void mapping(const gdi_dc *dc, double *sx, double *sy, double *ox, double
         *oy = s.vp_org.y - s.wnd_org.y * sy0;
     }
 }
-TT_NOSP void gdi_lp_to_dp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
+static void mapping(const gdi_dc *dc, double *sx, double *sy, double *ox, double *oy)
 {
-    const gdi_dcstate &s = dc->s;
+    mapping_s(dc->s, dc->vis, sx, sy, ox, oy);
+}
+static void lp_to_dp_s(const gdi_dcstate &s, const RECT &vis, double x, double y, double *ox, double *oy)
+{
     { const gdi_xform &w = s.world; double nx = x * w.m11 + y * w.m21 + w.dx; y = x * w.m12 + y * w.m22 + w.dy; x = nx; }
-    double sx, sy, tx, ty; mapping(dc, &sx, &sy, &tx, &ty);
+    double sx, sy, tx, ty; mapping_s(s, vis, &sx, &sy, &tx, &ty);
     *ox = x * sx + tx; *oy = y * sy + ty;
 }
-TT_NOSP void gdi_dp_to_lp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
+TT_NOSP void gdi_lp_to_dp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
 {
-    const gdi_dcstate &s = dc->s;
-    double sx, sy, tx, ty; mapping(dc, &sx, &sy, &tx, &ty);
+    lp_to_dp_s(dc->s, dc->vis, x, y, ox, oy);
+}
+static void dp_to_lp_s(const gdi_dcstate &s, const RECT &vis, double x, double y, double *ox, double *oy)
+{
+    double sx, sy, tx, ty; mapping_s(s, vis, &sx, &sy, &tx, &ty);
     x = (x - tx) / sx; y = (y - ty) / sy;
     {
         const gdi_xform &w = s.world;
@@ -1213,19 +1281,23 @@ TT_NOSP void gdi_dp_to_lp(const gdi_dc *dc, double x, double y, double *ox, doub
     }
     *ox = x; *oy = y;
 }
+TT_NOSP void gdi_dp_to_lp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
+{
+    dp_to_lp_s(dc->s, dc->vis, x, y, ox, oy);
+}
 /* Observed Win11 DPtoLP/GetClipBox: the device-to-logical matrix keeps float coefficients and a
  * translation rounded to whole logical units. A half rounds up on an axis whose device-to-logical
  * scale is positive and down where it is negative (DPtoLP of 5.5 under a -0.5 scale gives 5); a
  * turned matrix rounds half up. */
-POINT gdi_dp_to_lp_api(const gdi_dc *dc, double x, double y)
+static POINT dp_to_lp_api_s(const gdi_dcstate &s, const RECT &vis, double x, double y)
 {
-    const gdi_xform &w = dc->s.world;
-    double sx, sy, tx, ty; mapping(dc, &sx, &sy, &tx, &ty);
+    const gdi_xform &w = s.world;
+    double sx, sy, tx, ty; mapping_s(s, vis, &sx, &sy, &tx, &ty);
     double a = w.m11 * sx, b = w.m12 * sy, c = w.m21 * sx, d = w.m22 * sy, e = w.dx * sx + tx, f = w.dy * sy + ty;
     double det = a * d - b * c;
     bool axis = !b && !c;
     double ox, oy;
-    if (det == 0) gdi_dp_to_lp(dc, x, y, &ox, &oy);
+    if (det == 0) dp_to_lp_s(s, vis, x, y, &ox, &oy);
     else {
         double ia = d / det, ib = -b / det, ic = -c / det, id = a / det;
         double tx0 = -(e * ia + f * ic), ty0 = -(e * ib + f * id);
@@ -1236,6 +1308,10 @@ POINT gdi_dp_to_lp_api(const gdi_dc *dc, double x, double y)
         oy = x * (float)ib + y * (float)id + ity;
     }
     return { (LONG)(long long)(axis && a < 0 ? ceil(ox - 0.5) : floor(ox + 0.5)), (LONG)(long long)(axis && d < 0 ? ceil(oy - 0.5) : floor(oy + 0.5)) };
+}
+POINT gdi_dp_to_lp_api(const gdi_dc *dc, double x, double y)
+{
+    return dp_to_lp_api_s(dc->s, dc->vis, x, y);
 }
 bool gdi_axis_aligned(const gdi_dc *dc) { return dc->s.world.m12 == 0 && dc->s.world.m21 == 0; }
 TT_NOSP double gdi_scale_x(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc, &sx, &sy, &ox, &oy); return fabs(sx * hypot(dc->s.world.m11, dc->s.world.m12)); }
@@ -1291,9 +1367,13 @@ static WINAPI __attribute__((noinline, cold)) BOOL lptodp_slow(HDC h, POINT *pts
             return FALSE;
         }
     }
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !pts) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return map_points(pts, n, [dc](POINT p) { double x, y; gdi_lp_to_dp(dc, p.x, p.y, &x, &y); return POINT{ (LONG)rnd(x), (LONG)rnd(y) }; });
+    gdi_dcstate st; RECT vis;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc || !pts) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        st = r.dc->s; vis = r.dc->vis;
+    }
+    return map_points(pts, n, [&](POINT p) { double x, y; lp_to_dp_s(st, vis, p.x, p.y, &x, &y); return POINT{ (LONG)rnd(x), (LONG)rnd(y) }; });
 }
 static WINAPI TT_NOSP BOOL tt_LPtoDP(HDC h, POINT *pts, int n)
 {
@@ -1303,23 +1383,28 @@ static WINAPI TT_NOSP BOOL tt_LPtoDP(HDC h, POINT *pts, int n)
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
+    bool is_id = false;
+    int64_t dx = 0, dy = 0;
     {
-        gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
-        if (__builtin_expect(!dc, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (__builtin_expect(dc_is_identity_scale(dc), 1)) {
-            int64_t dx = (int64_t)dc->s.vp_org.x - (int64_t)dc->s.wnd_org.x;
-            int64_t dy = (int64_t)dc->s.vp_org.y - (int64_t)dc->s.wnd_org.y;
-            if (dx == 0 && dy == 0) return TRUE;
-            for (int i = 0; i < n; i++) {
-                uint32_t ux, uy;
-                if (__builtin_expect(!tt_peek_u32(&pts[i].x, &ux) || !tt_peek_u32(&pts[i].y, &uy), 0)) return FALSE;
-                int64_t nx = (int64_t)(int32_t)ux + dx, ny = (int64_t)(int32_t)uy + dy;
-                if (nx < INT_MIN) nx = INT_MIN; else if (nx > INT_MAX) nx = INT_MAX;
-                if (ny < INT_MIN) ny = INT_MIN; else if (ny > INT_MAX) ny = INT_MAX;
-                if (__builtin_expect(!tt_poke(&pts[i].x, (LONG)nx) || !tt_poke(&pts[i].y, (LONG)ny), 0)) return FALSE;
-            }
-            return TRUE;
+        dc_shared_reader r(h);
+        if (__builtin_expect(!r.dc, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        is_id = dc_is_identity_scale(r.dc);
+        if (__builtin_expect(is_id, 1)) {
+            dx = (int64_t)r.dc->s.vp_org.x - (int64_t)r.dc->s.wnd_org.x;
+            dy = (int64_t)r.dc->s.vp_org.y - (int64_t)r.dc->s.wnd_org.y;
         }
+    }
+    if (__builtin_expect(is_id, 1)) {
+        if (dx == 0 && dy == 0) return TRUE;
+        for (int i = 0; i < n; i++) {
+            uint32_t ux, uy;
+            if (__builtin_expect(!tt_peek_u32(&pts[i].x, &ux) || !tt_peek_u32(&pts[i].y, &uy), 0)) return FALSE;
+            int64_t nx = (int64_t)(int32_t)ux + dx, ny = (int64_t)(int32_t)uy + dy;
+            if (nx < INT_MIN) nx = INT_MIN; else if (nx > INT_MAX) nx = INT_MAX;
+            if (ny < INT_MIN) ny = INT_MIN; else if (ny > INT_MAX) ny = INT_MAX;
+            if (__builtin_expect(!tt_poke(&pts[i].x, (LONG)nx) || !tt_poke(&pts[i].y, (LONG)ny), 0)) return FALSE;
+        }
+        return TRUE;
     }
     return lptodp_slow(h, pts, n);
 }
@@ -1332,9 +1417,13 @@ static WINAPI __attribute__((noinline, cold)) BOOL dptolp_slow(HDC h, POINT *pts
             return FALSE;
         }
     }
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !pts) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return map_points(pts, n, [dc](POINT p) { return gdi_dp_to_lp_api(dc, p.x, p.y); });
+    gdi_dcstate st; RECT vis;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc || !pts) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        st = r.dc->s; vis = r.dc->vis;
+    }
+    return map_points(pts, n, [&](POINT p) { return dp_to_lp_api_s(st, vis, p.x, p.y); });
 }
 static WINAPI TT_NOSP BOOL tt_DPtoLP(HDC h, POINT *pts, int n)
 {
@@ -1344,21 +1433,26 @@ static WINAPI TT_NOSP BOOL tt_DPtoLP(HDC h, POINT *pts, int n)
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
+    bool is_id = false;
+    int64_t dx = 0, dy = 0;
     {
-        gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
-        if (__builtin_expect(!dc, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (__builtin_expect(dc_is_identity_scale(dc), 1)) {
-            int64_t dx = (int64_t)dc->s.wnd_org.x - (int64_t)dc->s.vp_org.x;
-            int64_t dy = (int64_t)dc->s.wnd_org.y - (int64_t)dc->s.vp_org.y;
-            if (dx == 0 && dy == 0) return TRUE;
-            for (int i = 0; i < n; i++) {
-                uint32_t ux, uy;
-                if (__builtin_expect(!tt_peek_u32(&pts[i].x, &ux) || !tt_peek_u32(&pts[i].y, &uy), 0)) return FALSE;
-                LONG nx = (LONG)((int64_t)(int32_t)ux + dx), ny = (LONG)((int64_t)(int32_t)uy + dy);
-                if (__builtin_expect(!tt_poke(&pts[i].x, nx) || !tt_poke(&pts[i].y, ny), 0)) return FALSE;
-            }
-            return TRUE;
+        dc_shared_reader r(h);
+        if (__builtin_expect(!r.dc, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        is_id = dc_is_identity_scale(r.dc);
+        if (__builtin_expect(is_id, 1)) {
+            dx = (int64_t)r.dc->s.wnd_org.x - (int64_t)r.dc->s.vp_org.x;
+            dy = (int64_t)r.dc->s.wnd_org.y - (int64_t)r.dc->s.vp_org.y;
         }
+    }
+    if (__builtin_expect(is_id, 1)) {
+        if (dx == 0 && dy == 0) return TRUE;
+        for (int i = 0; i < n; i++) {
+            uint32_t ux, uy;
+            if (__builtin_expect(!tt_peek_u32(&pts[i].x, &ux) || !tt_peek_u32(&pts[i].y, &uy), 0)) return FALSE;
+            LONG nx = (LONG)((int64_t)(int32_t)ux + dx), ny = (LONG)((int64_t)(int32_t)uy + dy);
+            if (__builtin_expect(!tt_poke(&pts[i].x, nx) || !tt_poke(&pts[i].y, ny), 0)) return FALSE;
+        }
+        return TRUE;
     }
     return dptolp_slow(h, pts, n);
 }
@@ -1405,17 +1499,25 @@ static WINAPI int tt_SetMapMode(HDC h, int m)
 static WINAPI __attribute__((noinline, cold)) BOOL get_window_org_ex_slow(HDC h, POINT *p)
 {
     if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE;
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || dc->type == G_METADC) return FALSE;
-    return poke_pt(p, dc->s.wnd_org);
+    POINT v;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc || r.dc->type == G_METADC) return FALSE;
+        v = r.dc->s.wnd_org;
+    }
+    return poke_pt(p, v);
 }
 static WINAPI TT_NOSP BOOL tt_GetWindowOrgEx(HDC h, POINT *p)
 {
     if (__builtin_expect(!p || (((uintptr_t)p & 0xFFFu) > 0xFF8u), 0))
         return get_window_org_ex_slow(h, p);
-    gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
-    if (!dc || dc->type == G_METADC) return FALSE;
-    return tt_poke(&p->x, dc->s.wnd_org.x) && tt_poke(&p->y, dc->s.wnd_org.y);
+    POINT v;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc || r.dc->type == G_METADC) return FALSE;
+        v = r.dc->s.wnd_org;
+    }
+    return tt_poke(&p->x, v.x) && tt_poke(&p->y, v.y);
 }
 static WINAPI __attribute__((noinline, cold)) BOOL set_window_org_ex_slow(HDC h, int x, int y, POINT *old)
 {
@@ -1476,17 +1578,25 @@ slow:
 static WINAPI __attribute__((noinline, cold)) BOOL get_viewport_org_ex_slow(HDC h, POINT *p)
 {
     if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE;
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || dc->type == G_METADC) return FALSE;
-    return poke_pt(p, dc->s.vp_org);
+    POINT v;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc || r.dc->type == G_METADC) return FALSE;
+        v = r.dc->s.vp_org;
+    }
+    return poke_pt(p, v);
 }
 static WINAPI TT_NOSP BOOL tt_GetViewportOrgEx(HDC h, POINT *p)
 {
     if (__builtin_expect(!p || (((uintptr_t)p & 0xFFFu) > 0xFF8u), 0))
         return get_viewport_org_ex_slow(h, p);
-    gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
-    if (!dc || dc->type == G_METADC) return FALSE;
-    return tt_poke(&p->x, dc->s.vp_org.x) && tt_poke(&p->y, dc->s.vp_org.y);
+    POINT v;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc || r.dc->type == G_METADC) return FALSE;
+        v = r.dc->s.vp_org;
+    }
+    return tt_poke(&p->x, v.x) && tt_poke(&p->y, v.y);
 }
 static WINAPI __attribute__((noinline, cold)) BOOL set_viewport_org_ex_slow(HDC h, int x, int y, POINT *old)
 {
@@ -1547,32 +1657,48 @@ slow:
 static WINAPI __attribute__((noinline, cold)) BOOL get_window_ext_ex_slow(HDC h, SIZE *p)
 {
     if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE;
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || dc->type == G_METADC) return FALSE;
-    return poke_sz(p, dc->s.wnd_ext);
+    SIZE v;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc || r.dc->type == G_METADC) return FALSE;
+        v = r.dc->s.wnd_ext;
+    }
+    return poke_sz(p, v);
 }
 static WINAPI TT_NOSP BOOL tt_GetWindowExtEx(HDC h, SIZE *p)
 {
     if (__builtin_expect(!p || (((uintptr_t)p & 0xFFFu) > 0xFF8u), 0))
         return get_window_ext_ex_slow(h, p);
-    gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
-    if (!dc || dc->type == G_METADC) return FALSE;
-    return tt_poke(&p->cx, dc->s.wnd_ext.cx) && tt_poke(&p->cy, dc->s.wnd_ext.cy);
+    SIZE v;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc || r.dc->type == G_METADC) return FALSE;
+        v = r.dc->s.wnd_ext;
+    }
+    return tt_poke(&p->cx, v.cx) && tt_poke(&p->cy, v.cy);
 }
 static WINAPI __attribute__((noinline, cold)) BOOL get_viewport_ext_ex_slow(HDC h, SIZE *p)
 {
     if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE;
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || dc->type == G_METADC) return FALSE;
-    return poke_sz(p, dc->s.vp_ext);
+    SIZE v;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc || r.dc->type == G_METADC) return FALSE;
+        v = r.dc->s.vp_ext;
+    }
+    return poke_sz(p, v);
 }
 static WINAPI TT_NOSP BOOL tt_GetViewportExtEx(HDC h, SIZE *p)
 {
     if (__builtin_expect(!p || (((uintptr_t)p & 0xFFFu) > 0xFF8u), 0))
         return get_viewport_ext_ex_slow(h, p);
-    gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
-    if (!dc || dc->type == G_METADC) return FALSE;
-    return tt_poke(&p->cx, dc->s.vp_ext.cx) && tt_poke(&p->cy, dc->s.vp_ext.cy);
+    SIZE v;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc || r.dc->type == G_METADC) return FALSE;
+        v = r.dc->s.vp_ext;
+    }
+    return tt_poke(&p->cx, v.cx) && tt_poke(&p->cy, v.cy);
 }
 static WINAPI __attribute__((noinline, cold)) BOOL set_window_ext_ex_slow(HDC h, int x, int y, SIZE *old)
 {
@@ -1668,9 +1794,12 @@ static WINAPI BOOL tt_ScaleWindowExtEx(HDC h, int xn, int xd, int yn, int yd, SI
 static WINAPI BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)
 {
     if (!x || !tt_mem_writable(x, sizeof *x)) return FALSE;
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
-    const gdi_xform &w = dc->s.world;
+    gdi_xform w;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc) return FALSE;
+        w = r.dc->s.world;
+    }
     return tt_poke_struct(x, XFORM_{ (float)w.m11, (float)w.m12, (float)w.m21, (float)w.m22, (float)w.dx, (float)w.dy });
 }
 /* GetTransform (undocumented, used by gdiplus): 0x203 world-to-page, 0x304 page-to-device, 0x204 world-to-device,
@@ -1678,11 +1807,15 @@ static WINAPI BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)
 static WINAPI BOOL tt_GetTransform(HDC h, DWORD which, XFORM_ *x)
 {
     if (!x || !tt_mem_writable(x, sizeof *x)) return FALSE;
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
-    const gdi_xform &w = dc->s.world;
+    gdi_dcstate st; RECT vis;
+    {
+        dc_shared_reader r(h);
+        if (!r.dc) return FALSE;
+        st = r.dc->s; vis = r.dc->vis;
+    }
+    const gdi_xform &w = st.world;
     double sx, sy, tx, ty;
-    mapping(dc, &sx, &sy, &tx, &ty);
+    mapping_s(st, vis, &sx, &sy, &tx, &ty);
     gdi_xform page = { sx, 0, 0, sy, tx, ty };
     gdi_xform both = { w.m11 * page.m11, w.m12 * page.m22, w.m21 * page.m11, w.m22 * page.m22,
                        w.dx * page.m11 + page.dx, w.dy * page.m22 + page.dy };
