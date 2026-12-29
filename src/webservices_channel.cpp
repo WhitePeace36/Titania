@@ -2509,6 +2509,7 @@ struct WS_LISTENER {
     void *customInstance = nullptr;
 
     ~WS_LISTENER() {
+        tt::KeepErrno keep_errno;
         if (listenFd >= 0) close(listenFd);
         if (wakePipe[0] >= 0) close(wakePipe[0]);
         if (wakePipe[1] >= 0) close(wakePipe[1]);
@@ -5634,7 +5635,6 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
                                 const WS_LISTENER_PROPERTY *properties, ULONG propertyCount,
                                 const WS_SECURITY_DESCRIPTION *securityDescription,
                                 WS_LISTENER **listener, WS_ERROR *error) {
-    tt::KeepErrno keep_errno;
     if (!probe_write_t(listener) || !tt_poke(listener, (WS_LISTENER *)nullptr)) return E_INVALIDARG;
     if (channelBinding > WS_NAMEDPIPE_CHANNEL_BINDING) return E_INVALIDARG;
     if ((channelBinding == WS_HTTP_CHANNEL_BINDING && channelType != WS_CHANNEL_TYPE_REPLY) ||
@@ -5645,9 +5645,12 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
     if (!l) return E_OUTOFMEMORY;
     l->channelType = channelType;
     l->channelBinding = channelBinding;
-    if (pipe2(l->wakePipe, O_NONBLOCK | O_CLOEXEC) != 0) {
-        delete l;
-        return E_OUTOFMEMORY;
+    {
+        tt::KeepErrno keep_errno;
+        if (pipe2(l->wakePipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+            delete l;
+            return E_OUTOFMEMORY;
+        }
     }
     HRESULT hr = apply_listener_properties(l, properties, propertyCount, true);
     if (SUCCEEDED(hr)) hr = read_security(securityDescription, channelBinding, true, &l->security);
@@ -6957,10 +6960,14 @@ HRESULT WINAPI WsCreateServiceEndpointFromTemplate(WS_CHANNEL_TYPE channelType,
     if (addressUrl) {
         WS_STRING addrCopy{};
         std::u16string u16;
-        if (ws_take(addressUrl, &addrCopy) && SUCCEEDED(ws_take_u16(addrCopy, u16))) {
-            WS_STRING local{ (ULONG)u16.size(), u16.empty() ? nullptr : (WCHAR *)u16.data() };
-            HRESULT hr = heap_dup_ws_string(heap, local, &ep->address.url, true);
-            if (FAILED(hr)) return hr;
+        if (ws_take(addressUrl, &addrCopy)) {
+            HRESULT uhr = ws_take_u16(addrCopy, u16);
+            if (uhr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+            if (SUCCEEDED(uhr)) {
+                WS_STRING local{ (ULONG)u16.size(), u16.empty() ? nullptr : (WCHAR *)u16.data() };
+                HRESULT hr = heap_dup_ws_string(heap, local, &ep->address.url, true);
+                if (FAILED(hr)) return hr;
+            }
         }
     }
     HRESULT hr = read_template(templateType, templateValue, templateSize, templateDescription, templateDescriptionSize,
@@ -7423,30 +7430,31 @@ HRESULT WINAPI WsOpenServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_CO
 
 static void host_stop_all(WS_SERVICE_HOST *h, bool abortMode) {
     h->stopFlag.store(true, std::memory_order_release);
-    std::vector<WS_LISTENER *> listeners;
-    std::vector<pthread_t> toJoin;
-    bool haveLists = tt::try_vec_grow(listeners, h->endpoints.size()) &&
-                     tt::try_vec_grow(toJoin, h->endpoints.size());
     {
         tt::ScopedLock l(h->lock);
         for (auto *e : h->endpoints) {
             if (e->activeChannel) channel_abort_native(e->activeChannel);
-            if (haveLists) {
-                if (e->listener) listeners.push_back(e->listener);
-                if (e->threadRunning) {
-                    toJoin.push_back(e->thread);
-                    e->threadRunning = false;
-                }
-            }
         }
     }
 
-    for (auto *l : listeners) {
-        if (abortMode) WsAbortListener(l, nullptr);
-        else WsCloseListener(l, nullptr, nullptr);
+    for (auto *e : h->endpoints) {
+        if (e->listener) {
+            if (abortMode) WsAbortListener(e->listener, nullptr);
+            else WsCloseListener(e->listener, nullptr, nullptr);
+        }
     }
-    for (pthread_t t : toJoin) {
-        pthread_join(t, nullptr);
+    for (auto *e : h->endpoints) {
+        pthread_t t{};
+        bool join = false;
+        {
+            tt::ScopedLock l(h->lock);
+            if (e->threadRunning) {
+                t = e->thread;
+                e->threadRunning = false;
+                join = true;
+            }
+        }
+        if (join) pthread_join(t, nullptr);
     }
 }
 

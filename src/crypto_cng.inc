@@ -166,8 +166,8 @@ NTSTATUS_ put_bytes(const void *v, ULONG n, BYTE *out, ULONG cb, ULONG *res)
     if (!out) return tt_poke(res, n) ? ST_OK : ST_INVALID_PARAMETER;
     if (cb < n) return tt_poke(res, n) ? ST_BUFFER_TOO_SMALL : ST_INVALID_PARAMETER;
     if (n && !tt_mem_writable(out, n)) return ST_INVALID_PARAMETER;
-    if (!tt_poke(res, n)) return ST_INVALID_PARAMETER;
     if (n && !tt_poke_copy(out, v, n)) return ST_INVALID_PARAMETER;
+    if (!tt_poke(res, n)) return ST_INVALID_PARAMETER;
     return ST_OK;
 }
 NTSTATUS_ put_dword(DWORD v, BYTE *out, ULONG cb, ULONG *res) { return put_bytes(&v, 4, out, cb, res); }
@@ -182,14 +182,14 @@ NTSTATUS_ put_wstr(const char *s, BYTE *out, ULONG cb, ULONG *res)
     size_t chars = n / 2;
     if (chars <= 128) {
         for (size_t i = 0; i < chars; i++) tmp[i] = (WCHAR)(unsigned char)s[i];
-        if (!tt_poke(res, n) || !tt_poke_copy(out, tmp, n)) return ST_INVALID_PARAMETER;
+        if (!tt_poke_copy(out, tmp, n) || !tt_poke(res, n)) return ST_INVALID_PARAMETER;
         return ST_OK;
     }
-    if (!tt_poke(res, n)) return ST_INVALID_PARAMETER;
     for (ULONG i = 0; i < n / 2; i++) {
         WCHAR ch = (WCHAR)(unsigned char)s[i];
         if (!tt_poke_copy(out + i * 2, &ch, 2)) return ST_INVALID_PARAMETER;
     }
+    if (!tt_poke(res, n)) return ST_INVALID_PARAMETER;
     return ST_OK;
 }
 NTSTATUS_ put_lengths(DWORD lo, DWORD hi, DWORD inc, BYTE *out, ULONG cb, ULONG *res) { DWORD v[3] = { lo, hi, inc }; return put_bytes(v, 12, out, cb, res); }
