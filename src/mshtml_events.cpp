@@ -394,11 +394,10 @@ static std::unordered_set<const void *> g_html_ev_objs;
 static std::unordered_set<const void *> g_dom_ev_objs;
 
 template <class C>
-static inline bool try_hash_grow_ev(const C &c, size_t add = 1u, size_t extra_bytes = 0)
+static inline bool try_hash_grow_ev(const C &c, size_t add = 1u)
 {
-    size_t node_bytes = 0, need = 0, next_sz = 0;
-    if (!tt::checked_mul(add, sizeof(typename C::value_type) + 64u, &node_bytes) ||
-        !tt::checked_add(node_bytes, extra_bytes, &need) ||
+    size_t need = 0, next_sz = 0;
+    if (!tt::checked_mul(add, sizeof(typename C::value_type) + 64u, &need) ||
         !tt::checked_add(c.size(), add, &next_sz))
         return false;
     size_t bc = c.bucket_count();
@@ -410,6 +409,15 @@ static inline bool try_hash_grow_ev(const C &c, size_t add = 1u, size_t extra_by
             return false;
     }
     return tt::try_alloc_probe(need);
+}
+
+template <class V>
+static inline void drain_vec_ev(V &v)
+{
+    while (!v.empty()) {
+        auto tmp = std::move(v.back());
+        v.pop_back();
+    }
 }
 
 static void reg_html_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); if (try_hash_grow_ev(g_html_ev_objs)) g_html_ev_objs.insert(p); }
@@ -1415,7 +1423,7 @@ struct EvRemovedPtr {
         }
         return *this;
     }
-    ~EvRemovedPtr() { if (p) p->release(); }
+    ~EvRemovedPtr() { EvRemovedFlag *old = p; p = nullptr; if (old) old->release(); }
     explicit operator bool() const { return p != nullptr; }
     std::atomic<bool> *operator->() const { return &p->flag; }
     static EvRemovedPtr create() { return EvRemovedPtr(new (std::nothrow) EvRemovedFlag()); }
@@ -1495,8 +1503,8 @@ void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &
     };
     for (const auto &b : *snap_on.v) note_script(b->v.pdispVal);
     for (const auto &c : *snap_disp.v) note_script(c.get());
-    snap_on.v->clear();
-    snap_disp.v->clear();
+    drain_vec_ev(*snap_on.v);
+    drain_vec_ev(*snap_disp.v);
     if (script_ptrs->empty()) return;
 
     want_on = 0; want_disp = 0;
@@ -1546,6 +1554,8 @@ void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &
         st->listeners_.resize(w);
         break;
     }
+    drain_vec_ev(*drop_on.v);
+    drain_vec_ev(*drop_disp.v);
 }
 
 struct EvStorePin {
@@ -1718,7 +1728,6 @@ HRESULT tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore> &st, B
             stp->listeners_.push_back(DomListenerEntry{ std::move(pin->key), std::move(box), cap, std::move(rem) });
         }
     }
-    box.reset();
     return S_OK;
 }
 
@@ -2396,7 +2405,7 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
             const auto &node = chain[idx];
             if (!node.store) continue;
             auto &cap_list = dguard.st->cap_list;
-            cap_list.clear();
+            drain_vec_ev(cap_list);
             {
                 tt::ScopedLock l(node.store->mu_);
                 for (const auto &li : node.store->listeners_) {
@@ -2411,7 +2420,7 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
                 if (cb.is_removed()) continue;
                 invoke_event_handler(cb.disp.get(), node.this_disp, ie9_ev_arg, false, ie9, ev);
             }
-            cap_list.clear();
+            drain_vec_ev(cap_list);
         }
     }
 
@@ -2427,9 +2436,9 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
         auto &dom_list = dguard.st->dom_list;
         auto &cp_list = dguard.st->cp_list;
         on_h.reset();
-        att_list.clear();
-        dom_list.clear();
-        cp_list.clear();
+        drain_vec_ev(att_list);
+        drain_vec_ev(dom_list);
+        drain_vec_ev(cp_list);
 
         if (node.store) {
             tt::ScopedLock l(node.store->mu_);
@@ -2502,9 +2511,9 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
             }
         }
         on_h.reset();
-        att_list.clear();
-        dom_list.clear();
-        cp_list.clear();
+        drain_vec_ev(att_list);
+        drain_vec_ev(dom_list);
+        drain_vec_ev(cp_list);
     }
 
     dguard.on_unwind.back();
