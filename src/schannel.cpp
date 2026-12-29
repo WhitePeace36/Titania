@@ -2554,11 +2554,14 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, SecHandle *cred_h, ctx_re
         }
     } else {
         size_t used = 0;
+        bool peek_err = false;
         if (tin && tin->cbBuffer) {
             if (!tok_ok) return SEC_E_INVALID_TOKEN;
-            /* the client's answer to a HelloRequest: only reading begins the handshake. Anything else is no token and goes back
-             * whole (below), or DecryptMessage would miss it */
-            const bool answer = c->done && !c->is_dtls && !SSL_in_init(c->ssl) && SSL_renegotiate_pending(c->ssl) && tok[0] == 0x16;
+            /* a ClientHello on a finished TLS <= 1.2 connection (either answering our HelloRequest or client-initiated
+             * renegotiation, SCN-1): only reading begins the handshake. Anything else goes back whole so DecryptMessage sees it. */
+            const bool unasked = c->done && !c->closed && !c->is_dtls && !SSL_in_init(c->ssl) &&
+                                 SSL_version(c->ssl) <= TLS1_2_VERSION && !SSL_renegotiate_pending(c->ssl) && tok[0] == 0x16;
+            const bool answer = unasked || (c->done && !c->is_dtls && !SSL_in_init(c->ssl) && SSL_renegotiate_pending(c->ssl) && tok[0] == 0x16);
             if (c->is_dtls) {
                 BIO_write(c->rb, tok.data(), (int)tok.size());
             } else {
@@ -2573,28 +2576,50 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, SecHandle *cred_h, ctx_re
                 extra = tok.size() - used;
                 char b;
                 ERR_clear_error();
-                if (answer) SSL_peek(c->ssl, &b, 1);
-            }
-        }
-        ERR_clear_error();
-        int r = SSL_do_handshake(c->ssl);
-        if (r == 1) {
-            c->done = true;
-            if (!c->is_dtls) {
-                keep_overhead(c.get());
-                size_t rem = BIO_ctrl_pending(c->rb);
-                if (rem > 0 && rem <= used) {
-                    BIO_reset(c->rb);
-                    extra += rem;
+                if (answer) {
+                    if (unasked && (req & 0x2u /* ASC_REQ_MUTUAL_AUTH */)) {
+                        SSL_set_verify(c->ssl, SSL_VERIFY_PEER, [](int, X509_STORE_CTX *) { return 1; });
+                        SSL_set_options(c->ssl, SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION);
+                    }
+                    if (unasked) {
+                        SSL_clear_options(c->ssl, SSL_OP_NO_RENEGOTIATION);
+                        SSL_set_options(c->ssl, SSL_OP_ALLOW_CLIENT_RENEGOTIATION);
+                    }
+                    int pr = SSL_peek(c->ssl, &b, 1);
+                    if (unasked) {
+                        SSL_clear_options(c->ssl, SSL_OP_ALLOW_CLIENT_RENEGOTIATION);
+                        SSL_set_options(c->ssl, SSL_OP_NO_RENEGOTIATION);
+                    }
+                    if (pr <= 0) {
+                        int pe = SSL_get_error(c->ssl, pr);
+                        if (pe != SSL_ERROR_WANT_READ && pe != SSL_ERROR_WANT_WRITE) peek_err = true;
+                    }
                 }
             }
-            uint8_t exported[32] = {};
-            if (SSL_export_keying_material(c->ssl, exported, sizeof exported, "EXPORTER-titania-sspi-sig", 25, nullptr, 0, 0) == 1)
-                memcpy(c->sign_key, exported, sizeof c->sign_key);
-            explicit_bzero(exported, sizeof exported);
+        }
+        if (peek_err) {
+            st = SEC_E_ILLEGAL_MESSAGE;
         } else {
-            int e = SSL_get_error(c->ssl, r);
-            st = (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) ? SEC_I_CONTINUE_NEEDED : SEC_E_ILLEGAL_MESSAGE;
+            ERR_clear_error();
+            int r = SSL_do_handshake(c->ssl);
+            if (r == 1) {
+                c->done = true;
+                if (!c->is_dtls) {
+                    keep_overhead(c.get());
+                    size_t rem = BIO_ctrl_pending(c->rb);
+                    if (rem > 0 && rem <= used) {
+                        BIO_reset(c->rb);
+                        extra += rem;
+                    }
+                }
+                uint8_t exported[32] = {};
+                if (SSL_export_keying_material(c->ssl, exported, sizeof exported, "EXPORTER-titania-sspi-sig", 25, nullptr, 0, 0) == 1)
+                    memcpy(c->sign_key, exported, sizeof c->sign_key);
+                explicit_bzero(exported, sizeof exported);
+            } else {
+                int e = SSL_get_error(c->ssl, r);
+                st = (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) ? SEC_I_CONTINUE_NEEDED : SEC_E_ILLEGAL_MESSAGE;
+            }
         }
     }
     const std::vector<uint8_t> flight = peek_out(c->wb);
@@ -3244,7 +3269,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     }
 
     SecBufSnap in_s;
-    bool has_in = snap_bufdesc(in, in_s, false);
+    bool has_in = snap_bufdesc(in, in_s, false, true);
     int tin_i = has_in ? snap_find(in_s, SECBUFFER_TOKEN) : -1;
     const SecBuffer *tin = tin_i >= 0 ? &in_s.bufs[tin_i] : nullptr;
     std::vector<uint8_t> tok;
@@ -3267,7 +3292,19 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         const int r = SSL_do_handshake(c->ssl);
         if (r == 1 || SSL_get_error(c->ssl, r) != SSL_ERROR_WANT_READ) return SEC_E_INTERNAL_ERROR;
         st = SEC_I_CONTINUE_NEEDED;
-    } else if (!is_new && (!c->done || (c->closed && SSL_version(c->ssl) != TLS1_3_VERSION)) && !c->alert_pending && !c->is_dtls && (!tin || !tin->cbBuffer)) {
+    } else if (!is_new && c->done && !c->closed && !c->alert_pending && !c->is_dtls &&
+               !SSL_in_init(c->ssl) && SSL_version(c->ssl) <= TLS1_2_VERSION &&
+               (!in || has_in) && (!tin || !tin->cbBuffer) &&
+               has_out && (snap_find(out_s, SECBUFFER_TOKEN) >= 0 || snap_find(out_s, SECBUFFER_EMPTY) >= 0)) {
+        /* SCN-1 (Win11 26100 q1440.reneg.*): client-initiated TLS 1.2 renegotiation on a finished context;
+         * invalid null-pBuffers descriptors (tests/schannel.c:281) fail has_in/has_out and stay SEC_E_OK. */
+        c->accepted = false;
+        c->revocation_known = false; c->revocation_st = SEC_E_OK;
+        if (!renegotiate(c->ssl, SSL_renegotiate)) return SEC_E_INTERNAL_ERROR;
+        const int r = SSL_do_handshake(c->ssl);
+        if (r == 1 || SSL_get_error(c->ssl, r) != SSL_ERROR_WANT_READ) return SEC_E_INTERNAL_ERROR;
+        st = SEC_I_CONTINUE_NEEDED;
+    } else if (!is_new && (!c->done || SSL_in_init(c->ssl) || (c->closed && SSL_version(c->ssl) != TLS1_3_VERSION)) && !c->alert_pending && !c->is_dtls && (!tin || !tin->cbBuffer)) {
         return SEC_E_INCOMPLETE_MESSAGE;
     } else {
         if (c->is_dtls && !is_new && (!tin || !tin->cbBuffer) && !c->dtls_hello.empty() && !c->alert_pending) {
@@ -3493,7 +3530,7 @@ __attribute__((noinline)) SECURITY_STATUS tls_open(const SecHandle &h, uint8_t *
     if (c->manual && c->done) accept_peer(c.get());   /* before SSL_read: TLS 1.3 tickets arrive in it */
     int shut = -1;   /* a server's request for a new handshake: SSL_get_shutdown before it */
     if (__builtin_expect(rec[0] != 0x17, 0) && c->done && !c->closed && !c->is_dtls && SSL_version(c->ssl) <= TLS1_2_VERSION) {
-        if ((rec[0] == 0x16 || rec[0] == 0x14) && SSL_renegotiate_pending(c->ssl)) { *token = true; return SEC_I_RENEGOTIATE; }
+        if ((rec[0] == 0x16 || rec[0] == 0x14) && (SSL_renegotiate_pending(c->ssl) || (rec[0] == 0x16 && SSL_is_server(c->ssl)))) { *token = true; return SEC_I_RENEGOTIATE; }
         /* OpenSSL checks and drops handshake messages once it has sent a close_notify. Else it would refuse the request, or begin
          * the handshake here, and on Windows messages still go out until the program calls InitializeSecurityContext (recorded) */
         if (rec[0] == 0x16 && !SSL_is_server(c->ssl)) SSL_set_shutdown(c->ssl, (shut = SSL_get_shutdown(c->ssl)) | SSL_SENT_SHUTDOWN);

@@ -21131,3 +21131,10 @@ src/httpapi.cpp                       ^test_h33_p1_abi_http_d2d_1440\b
 src/d2d1_target.cpp                   ^test_h33_p1_abi_http_d2d_1440\b
 src/dxva2.cpp                         ^test_h33_p1_abi_http_d2d_1440\b
 tests/test_h33_p1_abi_http_d2d_1440.c ^test_h33_p1_abi_http_d2d_1440\b
+
+# test_p3_crs4_scn1_rbv6_1440: CRS-4 DefineDosDevice prefix persistence, SCN-1 TLS 1.2 client reneg, RBV-6 DebugActiveProcess CREATE_SUSPENDED
+src/kernel32_p3_ext.cpp               ^test_p3_crs4_scn1_rbv6_1440\b
+src/file_path.cpp                     ^test_p3_crs4_scn1_rbv6_1440\b
+src/schannel.cpp                      ^test_p3_crs4_scn1_rbv6_1440\b
+src/debugapi.cpp                      ^test_p3_crs4_scn1_rbv6_1440\b
+tests/test_p3_crs4_scn1_rbv6_1440.c   ^test_p3_crs4_scn1_rbv6_1440\b

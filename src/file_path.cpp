@@ -2280,6 +2280,7 @@ uint32_t tt_drive_links(void)
     } else if (errno != ENOENT) links = ~0u;
     return links;
 }
+extern "C" uint32_t tt_dos_device_drive_mask(void);
 static WINAPI DWORD tt_GetLogicalDrives(void)
 {
     const int saved = errno;   /* the program's: _getdrives keeps it */
@@ -2287,6 +2288,7 @@ static WINAPI DWORD tt_GetLogicalDrives(void)
     DWORD m = 0;
     const uint32_t links = tt_drive_links();
     for (int i = 0; i < 26; i++) if ((i == 2 || i == 25 || (links >> i & 1) || tt_no_z_exe_drive_root((char)('a' + i))) && drive_present(i)) m |= 1u << i;
+    m |= tt_dos_device_drive_mask();
     errno = saved;
     return m;
 }
@@ -2388,7 +2390,7 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
     bool letter = ((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':';
     if (!letter || (p[2] && p[2] != '\\' && p[2] != '/')) return 1;   /* not on a drive */
     int d = (p[0] | 0x20) - 'a';
-    if (!drive_present(d)) return 1;
+    if (!drive_present(d) && !(tt_dos_device_drive_mask() & (1u << d))) return 1;
     if (p[2] && p[3]) {   /* a directory below the root: it must exist and end in a separator */
         size_t n = 0;
         while (p[n]) n++;

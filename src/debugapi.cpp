@@ -64,6 +64,7 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "util/known_wait.h"
 #include "util/win_id.h"
 #include "util/open_eintr.h"
+#include "util/try_alloc.h"
 #include "util/wow64_out.h"
 #include <new>
 struct SD_;
@@ -523,6 +524,7 @@ void fill_dll(dbg_msg *m, const mod_info &i, DWORD tid)
 /* The debugger hears of each DLL once, though the list below is read at any moment of a load: `told` are those it was given with the
  * attach, whose own LOAD_DLL may still come; `leaving` those whose UNLOAD_DLL came before the list was read (event lock) */
 std::vector<const tt_module *> attach_told, attach_leaving;
+std::vector<DWORD> attach_tids_told;   /* RBV-6: tids reported by attach_events(), suppressed in tt_dbg_thread_start (event lock) */
 /* attach: for an attach, in a read section of the list, without the loader lock */
 std::vector<mod_info> modules_now(bool skip_main, bool attach = false)
 {
@@ -586,6 +588,7 @@ bool attach_events(void)
      * twice). Nothing below may take it */
     ev_lock();
     attach_told.clear();
+    attach_tids_told.clear();
     tt_freeze_others();
     struct th { DWORD tid; uint64_t teb, start; };
     std::vector<th> threads;
@@ -601,6 +604,7 @@ bool attach_events(void)
             else threads.insert(threads.begin() + have_main, e);
         }
     }
+    (void)tt::try_vec_grow(attach_tids_told, threads.size());
     std::vector<mod_info> mods;
     { tt::ModListRead rd; mods = modules_now(true, true); }
     attach_leaving.clear();
@@ -635,6 +639,7 @@ bool attach_events(void)
         int img;
         fill_process(&m, threads[0].tid, threads[0].teb, threads[0].tid == main_tid ? 0 : threads[0].start, &img);
         ok = send_snap(m, img);
+        if (ok && attach_tids_told.size() < attach_tids_told.capacity()) attach_tids_told.push_back(threads[0].tid);
         sent_any = true;
     }
     /* Vista+ order: ntdll.dll LOAD_DLL right after CREATE_PROCESS, before CREATE_THREADs */
@@ -648,6 +653,7 @@ bool attach_events(void)
         m.op = DBGM_EVENT; m.tid = threads[i].tid; m.code = 2;   /* CREATE_THREAD_DEBUG_EVENT */
         m.a[1] = threads[i].teb; m.a[2] = threads[i].start;
         ok = send_snap(m, -1);
+        if (ok && attach_tids_told.size() < attach_tids_told.capacity()) attach_tids_told.push_back(threads[i].tid);
         sent_any = true;
     }
     for (size_t i = 0; ok && i < mods.size(); i++) {
@@ -776,6 +782,8 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
         int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
         /* (start_sent again: the port can be the next debugger's by now, whose attach is still to come) */
         if (fd < 0 || (dll ? !dll_is_news(dll, m->code == 6) : m->code != 3 && !__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE))) { ev_unlock(); return none; }
+        if (m->code == 2 && std::erase(attach_tids_told, m->tid) != 0) { ev_unlock(); return none; }
+        if (m->code == 4) std::erase(attach_tids_told, m->tid);
         ev_wait w = {}; w.exc = m->code == 1;
         if (self && ctx) {
             pthread_mutex_lock(&state_lock);
@@ -1063,6 +1071,12 @@ void tt_dbg_thread_start(tt_thread *t)
 void tt_dbg_thread_exit(tt_thread *t, DWORD code)
 {
     if (!tt_dbg_on) return;
+    if (t && __atomic_load_n(&t->dbg_hidden, __ATOMIC_ACQUIRE)) {
+        ev_lock();
+        std::erase(attach_tids_told, (DWORD)t->tid);
+        ev_unlock();
+        return;
+    }
     dbg_msg m = {};
     m.op = DBGM_EVENT; m.tid = (DWORD)t->tid; m.code = 4; m.a[0] = code;   /* EXIT_THREAD_DEBUG_EVENT */
     alignas(16) CONTEXT c; capture(&c);

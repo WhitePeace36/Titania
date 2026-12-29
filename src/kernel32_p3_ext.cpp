@@ -43,12 +43,15 @@ extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
 #include "util/apc_hold.h"
 #include "util/dos_attrib.h"
 #include "util/fd_io.h"
+#include "util/flock_ns.h"
 #include "util/fnv1a.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
-#include "util/peek_len.h"
 #include "util/host_move.h"
+#include "util/keep_errno.h"
 #include "util/known_wait.h"
+#include "util/open_eintr.h"
+#include "util/peek_len.h"
 #include "util/poll_eintr.h"
 #include "util/run_dir.h"
 #include "util/sd_tail.h"
@@ -372,12 +375,283 @@ struct VolMountEntry {
 };
 static pthread_mutex_t g_dosdev_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_dosdev_drive_mask = 0;   /* atomic bit (drive - 'a') set iff "X:" is in g_dosdev_map */
+static uint32_t g_dosdev_disk_present = 0; /* atomic: 1 iff <tt_prefix>/.tt_dosdevices was present at last sync */
+static struct {
+    bool valid = false;
+    bool exists = false;
+    bool settled = false;
+    dev_t dev = 0;
+    ino_t ino = 0;
+    off_t size = 0;
+    struct timespec mtim = {};
+    struct timespec ctim = {};
+    std::string prefix;
+} g_dosdev_stat;
 static std::unordered_map<std::string, DosDevEntry> g_dosdev_map;
 static std::unordered_map<std::string, VolMountEntry> g_vol_mounts;
 static std::unordered_map<std::string, std::u16string> g_vol_labels;
 
+static void dosdev_recompute_mask_locked()
+{
+    uint32_t mask = 0;
+    for (const auto &[k, entry] : g_dosdev_map) {
+        if (!entry.targets.empty() && k.size() == 2 && k[0] >= 'a' && k[0] <= 'z' && k[1] == ':')
+            mask |= 1u << (k[0] - 'a');
+    }
+    __atomic_store_n(&g_dosdev_drive_mask, mask, __ATOMIC_RELEASE);
+}
+
+static bool dosdev_parse_blob(const uint8_t *data, size_t len, std::unordered_map<std::string, DosDevEntry> &out)
+{
+    if (len < 12 || memcmp(data, "TTDD\x01\0\0\0", 8) != 0) return false;
+    size_t off = 8;
+    auto rd32 = [&](uint32_t &v) -> bool {
+        if (len - off < 4) return false;
+        memcpy(&v, data + off, 4);
+        off += 4;
+        return true;
+    };
+    auto rd_str = [&](std::string &s) -> bool {
+        uint32_t slen = 0;
+        if (!rd32(slen) || slen > len - off) return false;
+        if (slen && memchr(data + off, 0, slen)) return false;
+        if (!tt::try_str_reserve(s, slen)) return false;
+        s.assign((const char *)(data + off), slen);
+        off += slen;
+        return true;
+    };
+    uint32_t count = 0;
+    if (!rd32(count) || count > (len - off) / 12) return false;
+    out.clear();
+    if (count) {
+        size_t buckets_probe = 0, nodes_probe = 0, total_probe = 0;
+        if (__builtin_mul_overflow((size_t)count + 8u, 3u * sizeof(void *), &buckets_probe) ||
+            __builtin_mul_overflow((size_t)count, sizeof(std::pair<const std::string, DosDevEntry>) + 4u * sizeof(void *), &nodes_probe) ||
+            __builtin_add_overflow(buckets_probe, nodes_probe, &total_probe) ||
+            !tt::try_alloc_probe(total_probe))
+            return false;
+        out.reserve(count);
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        std::string key;
+        DosDevEntry e;
+        uint32_t tcnt = 0;
+        if (!rd_str(key) || !rd_str(e.orig_name)) return false;
+        if (!rd32(tcnt) || tcnt > (len - off) / 4) return false;
+        if (!tt::try_vec_grow(e.targets, tcnt)) return false;
+        for (uint32_t j = 0; j < tcnt; j++) {
+            std::string t;
+            if (!rd_str(t)) return false;
+            e.targets.push_back(std::move(t));
+        }
+        if (!key.empty() && !e.targets.empty()) {
+            if (out.find(key) == out.end() &&
+                !tt::try_alloc_probe(sizeof(std::pair<const std::string, DosDevEntry>) + 4u * sizeof(void *)))
+                return false;
+            out[std::move(key)] = std::move(e);
+        }
+    }
+    return off == len;
+}
+
+static bool dosdev_serialize_locked(std::vector<uint8_t> &out)
+{
+    out.clear();
+    size_t total = 12;
+    uint32_t count = 0;
+    for (const auto &[k, entry] : g_dosdev_map) {
+        if (entry.targets.empty()) continue;
+        if (count == UINT32_MAX || k.size() > UINT32_MAX || entry.orig_name.size() > UINT32_MAX ||
+            entry.targets.size() > UINT32_MAX)
+            return false;
+        count++;
+        if (__builtin_add_overflow(total, (size_t)12, &total) ||
+            __builtin_add_overflow(total, k.size(), &total) ||
+            __builtin_add_overflow(total, entry.orig_name.size(), &total))
+            return false;
+        for (const auto &t : entry.targets) {
+            if (t.size() > UINT32_MAX ||
+                __builtin_add_overflow(total, (size_t)4, &total) ||
+                __builtin_add_overflow(total, t.size(), &total))
+                return false;
+        }
+    }
+    if (!tt::try_vec_grow(out, total)) return false;
+    auto put32 = [&](uint32_t v) {
+        uint8_t b[4];
+        memcpy(b, &v, 4);
+        out.insert(out.end(), b, b + 4);
+    };
+    auto put_str = [&](const std::string &s) {
+        put32((uint32_t)s.size());
+        out.insert(out.end(), s.begin(), s.end());
+    };
+    static const uint8_t hdr[8] = { 'T', 'T', 'D', 'D', 1, 0, 0, 0 };
+    out.insert(out.end(), hdr, hdr + 8);
+    put32(count);
+    for (const auto &[k, entry] : g_dosdev_map) {
+        if (entry.targets.empty()) continue;
+        put_str(k);
+        put_str(entry.orig_name);
+        put32((uint32_t)entry.targets.size());
+        for (const auto &t : entry.targets) put_str(t);
+    }
+    return true;
+}
+
+static void dosdev_record_stat_locked(const char *pfx, bool exists, const struct stat &st)
+{
+    if (g_dosdev_stat.prefix != pfx) {
+        size_t plen = strlen(pfx);
+        if (!tt::try_str_reserve(g_dosdev_stat.prefix, plen)) {
+            g_dosdev_stat.valid = false;
+            __atomic_store_n(&g_dosdev_disk_present, exists ? 1u : 0u, __ATOMIC_RELEASE);
+            return;
+        }
+        g_dosdev_stat.prefix.assign(pfx, plen);
+    }
+    g_dosdev_stat.valid = true;
+    g_dosdev_stat.exists = exists;
+    if (exists) {
+        struct timespec now{};
+        /* racy-clean check against filesystem wall-clock st_ctim (not a timeout) */
+        bool have_now = (clock_gettime(CLOCK_REALTIME, &now) == 0);
+        g_dosdev_stat.settled = have_now && (now.tv_sec > st.st_ctim.tv_sec + 1);
+        g_dosdev_stat.dev = st.st_dev;
+        g_dosdev_stat.ino = st.st_ino;
+        g_dosdev_stat.size = st.st_size;
+        g_dosdev_stat.mtim = st.st_mtim;
+        g_dosdev_stat.ctim = st.st_ctim;
+    } else {
+        g_dosdev_stat.settled = true;
+        g_dosdev_stat.dev = 0;
+        g_dosdev_stat.ino = 0;
+        g_dosdev_stat.size = 0;
+        g_dosdev_stat.mtim = {};
+        g_dosdev_stat.ctim = {};
+    }
+    __atomic_store_n(&g_dosdev_disk_present, exists ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+static void dosdev_reload_locked(const char *pfx, const char *path, bool force = false)
+{
+    struct stat st{};
+    bool exists = (lstat(path, &st) == 0 && S_ISREG(st.st_mode));
+    if (!force && g_dosdev_stat.valid && g_dosdev_stat.prefix == pfx && g_dosdev_stat.exists == exists) {
+        if (!exists) return;
+        if (g_dosdev_stat.settled &&
+            g_dosdev_stat.dev == st.st_dev && g_dosdev_stat.ino == st.st_ino &&
+            g_dosdev_stat.size == st.st_size &&
+            g_dosdev_stat.mtim.tv_sec == st.st_mtim.tv_sec && g_dosdev_stat.mtim.tv_nsec == st.st_mtim.tv_nsec &&
+            g_dosdev_stat.ctim.tv_sec == st.st_ctim.tv_sec && g_dosdev_stat.ctim.tv_nsec == st.st_ctim.tv_nsec)
+            return;
+    }
+    if (!exists) {
+        if (g_dosdev_stat.exists) {
+            g_dosdev_map.clear();
+            dosdev_recompute_mask_locked();
+        }
+        dosdev_record_stat_locked(pfx, false, st);
+        return;
+    }
+    int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            if (g_dosdev_stat.exists) {
+                g_dosdev_map.clear();
+                dosdev_recompute_mask_locked();
+            }
+            struct stat empty_st{};
+            dosdev_record_stat_locked(pfx, false, empty_st);
+        }
+        return;
+    }
+    struct stat fst{};
+    bool ok = (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode));
+    std::vector<uint8_t> buf;
+    if (ok && fst.st_size > 0) {
+        if ((uint64_t)fst.st_size > (uint64_t)SIZE_MAX || !tt::try_vec_grow(buf, (size_t)fst.st_size)) ok = false;
+    }
+    uint8_t chunk[4096];
+    while (ok) {
+        ssize_t nr;
+        do { nr = read(fd, chunk, sizeof chunk); } while (nr < 0 && errno == EINTR);
+        if (nr == 0) break;
+        if (nr < 0) { ok = false; break; }
+        size_t need = 0;
+        if (__builtin_add_overflow(buf.size(), (size_t)nr, &need) || !tt::try_vec_grow(buf, need)) { ok = false; break; }
+        buf.insert(buf.end(), chunk, chunk + nr);
+    }
+    close(fd);
+    if (!ok) return;
+    std::unordered_map<std::string, DosDevEntry> fresh;
+    if (dosdev_parse_blob(buf.data(), buf.size(), fresh)) {
+        g_dosdev_map.swap(fresh);
+        dosdev_recompute_mask_locked();
+        dosdev_record_stat_locked(pfx, true, fst);
+    }
+}
+
+static void dosdev_sync_if_needed()
+{
+    tt::KeepErrno keep_errno;   /* path resolution / Win32 calls must never clobber CRT errno */
+    const char *pfx = tt_prefix;
+    if (!pfx || !*pfx) return;
+    size_t plen = strlen(pfx);
+    static const char k_suf[] = "/.tt_dosdevices";
+    char sbuf[512];
+    std::string heap_path;
+    const char *path = sbuf;
+    if (plen + sizeof(k_suf) <= sizeof(sbuf)) {
+        memcpy(sbuf, pfx, plen);
+        memcpy(sbuf + plen, k_suf, sizeof(k_suf));
+    } else {
+        size_t need = 0;
+        if (__builtin_add_overflow(plen, sizeof(k_suf) - 1, &need) || !tt::try_str_reserve(heap_path, need)) return;
+        heap_path.assign(pfx, plen);
+        heap_path.append(k_suf, sizeof(k_suf) - 1);
+        path = heap_path.c_str();
+    }
+    struct stat st{};
+    bool exists = (lstat(path, &st) == 0 && S_ISREG(st.st_mode));
+    if (!exists && __atomic_load_n(&g_dosdev_disk_present, __ATOMIC_ACQUIRE) == 0) return;
+    tt::ScopedLock lk(g_dosdev_lock);
+    dosdev_reload_locked(pfx, path, false);
+}
+
+static void dosdev_save_locked()
+{
+    const char *pfx = tt_prefix;
+    if (!pfx || !*pfx) return;
+    size_t plen = strlen(pfx);
+    static const char k_suf[] = "/.tt_dosdevices";
+    std::string path;
+    size_t need = 0;
+    if (__builtin_add_overflow(plen, sizeof(k_suf) - 1, &need) || !tt::try_str_reserve(path, need)) return;
+    path.assign(pfx, plen);
+    path.append(k_suf, sizeof(k_suf) - 1);
+    bool any = false;
+    for (const auto &[k, entry] : g_dosdev_map) {
+        if (!entry.targets.empty()) { any = true; break; }
+    }
+    if (!any) {
+        (void)unlink(path.c_str());
+        struct stat empty_st{};
+        dosdev_record_stat_locked(pfx, false, empty_st);
+        return;
+    }
+    std::vector<uint8_t> blob;
+    if (!dosdev_serialize_locked(blob)) return;
+    if (tt_write_file_atomic(path.c_str(), blob.data(), blob.size(), 0644, true)) {
+        struct stat st{};
+        bool exists = (lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+        dosdev_record_stat_locked(pfx, exists, st);
+    }
+}
+
 static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, const std::u16string *tgt_w)
 {
+    tt::KeepErrno keep_errno;   /* prefix lock/reload/save must not clobber CRT errno */
     if (dev_w.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags & ~0x1Fu /* DDD_RAW_TARGET_PATH | REMOVE_DEFINITION | EXACT_MATCH_ON_REMOVE | NO_BROADCAST_SYSTEM | LUID_BROADCAST_DRIVE */) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -397,7 +671,32 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
         }
     }
 
+    tt::ScopedFlockFd flk;
+    const char *pfx = tt_prefix;
+    std::string spath;
+    if (pfx && *pfx) {
+        size_t plen = strlen(pfx);
+        static const char k_lsuf[] = "/.tt_dosdevices.lock";
+        static const char k_ssuf[] = "/.tt_dosdevices";
+        std::string lpath;
+        size_t lneed = 0, sneed = 0;
+        if (!__builtin_add_overflow(plen, sizeof(k_lsuf) - 1, &lneed) && tt::try_str_reserve(lpath, lneed)) {
+            lpath.assign(pfx, plen);
+            lpath.append(k_lsuf, sizeof(k_lsuf) - 1);
+            int lfd = tt_open_eintr(lpath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (lfd >= 0) {
+                flk.reset(lfd);
+                (void)flk.lock(LOCK_EX);
+            }
+        }
+        if (!__builtin_add_overflow(plen, sizeof(k_ssuf) - 1, &sneed) && tt::try_str_reserve(spath, sneed)) {
+            spath.assign(pfx, plen);
+            spath.append(k_ssuf, sizeof(k_ssuf) - 1);
+        }
+    }
+
     tt::ScopedLock lk(g_dosdev_lock);
+    if (!spath.empty()) dosdev_reload_locked(pfx, spath.c_str(), true);
     if (flags & 0x2u /* DDD_REMOVE_DEFINITION */) {
         auto it = g_dosdev_map.find(key);
         if (it == g_dosdev_map.end() || it->second.targets.empty()) {
@@ -420,6 +719,7 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
             if (key.size() == 2 && key[0] >= 'a' && key[0] <= 'z' && key[1] == ':')
                 __atomic_fetch_and(&g_dosdev_drive_mask, ~(1u << (key[0] - 'a')), __ATOMIC_RELEASE);
         }
+        dosdev_save_locked();
         return TRUE;
     }
 
@@ -433,6 +733,7 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
     entry.targets.push_back(std::move(stored));
     if (key.size() == 2 && key[0] >= 'a' && key[0] <= 'z' && key[1] == ':')
         __atomic_fetch_or(&g_dosdev_drive_mask, 1u << (key[0] - 'a'), __ATOMIC_RELEASE);
+    dosdev_save_locked();
     return TRUE;
 }
 
@@ -462,9 +763,16 @@ static WINAPI BOOL tt_DefineDosDeviceA(DWORD flags, const char *dev_name, const 
     return define_dos_device_impl(flags, dev_w, nullptr);
 }
 
+extern "C" uint32_t tt_dos_device_drive_mask(void)
+{
+    dosdev_sync_if_needed();
+    return __atomic_load_n(&g_dosdev_drive_mask, __ATOMIC_ACQUIRE);
+}
+
 extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t cap)
 {
     if (drive_lower < 'a' || drive_lower > 'z' || !out || !cap) return false;
+    dosdev_sync_if_needed();
     if (__builtin_expect(!(__atomic_load_n(&g_dosdev_drive_mask, __ATOMIC_ACQUIRE) & (1u << (drive_lower - 'a'))), 1))
         return false;
     char key[3] = { drive_lower, ':', 0 };
@@ -5915,6 +6223,7 @@ static WINAPI BOOL tt_I_ScUnregisterDeviceNotification(void *handle)
 
 bool tt_query_custom_dos_devices(const char *name, std::vector<std::string> &out)
 {
+    dosdev_sync_if_needed();
     tt::ScopedLock lk(g_dosdev_lock);
     if (name) {
         auto it = g_dosdev_map.find(to_lower_ascii(name));
