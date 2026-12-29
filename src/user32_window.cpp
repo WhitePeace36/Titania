@@ -645,6 +645,31 @@ static bool is_owned_borderless_popup(const tt_window *w)
     if (!(w->exstyle & 0x08000000u /* WS_EX_NOACTIVATE */)) return false;
     return !(w->cls && !wcscmp_ci(w->cls->name, (const WCHAR *)u"#32770"));
 }
+static TT_COLD_FN void trace_create_window_no_class(const void *cls_lookup, bool cls_lookup_uni)
+{
+    class_key k(cls_lookup, cls_lookup_uni);
+    TT_TRACE("CreateWindow: no class %s\n", tt::U8(k.name).c_str());
+}
+
+static TT_COLD_FN void trace_create_window_ok(HWND hwnd, const WCHAR *cls_name, DWORD style, int cx, int cy)
+{
+    static unsigned cw_traces;
+    if (tt_trace_budget(&cw_traces, "CreateWindow")) {
+        char *cn = tt_w2u(cls_name, -1);
+        TT_TRACE("CreateWindow %p class=%s style=%#x %dx%d\n", hwnd, cn ? cn : "", style, cx, cy);
+        free(cn);
+    }
+}
+
+static TT_COLD_FN void trace_show_window(HWND h, int cmd, tt_window *w)
+{
+    static unsigned sw_traces;
+    if (tt_trace_budget(&sw_traces, "ShowWindow")) {
+        RECT tr = tt_rect_load(&w->rect);
+        TT_TRACE("ShowWindow(%p, %d) style %#x ex %#x %ldx%ld\n", h, cmd, (DWORD)w->style, (DWORD)w->exstyle, (long)(tr.right - tr.left), (long)(tr.bottom - tr.top));
+    }
+}
+
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode, bool kind)
 {
@@ -700,7 +725,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     tt_class cls_now;
     tt_class *cls = find_or_system_class(class_key(cls_lookup, cls_lookup_uni, inst), true, &cls_now);
     if (!cls) {
-        if (tt_debug) { class_key k(cls_lookup, cls_lookup_uni); TT_TRACE("CreateWindow: no class %s\n", tt::U8(k.name).c_str()); }
+        if (__builtin_expect(tt_debug, 0)) trace_create_window_no_class(cls_lookup, cls_lookup_uni);
         tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL;
     }
     /* Windows loads uxtheme.dll on first window creation when visual styles are active (user32:class:2367) */
@@ -1122,14 +1147,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         send_notify(w->parent, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)(WM_CREATE | ((DWORD)(WORD)w->id << 16)), (LPARAM)w->hwnd);
         if (w->destroyed) return NULL;
     }
-    if (tt_debug) {
-        static unsigned cw_traces;
-        if (tt_trace_budget(&cw_traces, "CreateWindow")) {
-            char *cn = tt_w2u(cls->name, -1);
-            TT_TRACE("CreateWindow %p class=%s style=%#x %dx%d\n", w->hwnd, cn ? cn : "", style, cx, cy);
-            free(cn);
-        }
-    }
+    if (__builtin_expect(tt_debug, 0)) trace_create_window_ok(w->hwnd, cls->name, style, cx, cy);
     if ((style & WS_VISIBLE) && !w->visible) {
         w->style &= ~WS_VISIBLE;
         show_window(w->hwnd, 5 /* SW_SHOW */, false, nullptr, true);
@@ -2443,13 +2461,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
             __atomic_fetch_and(&g_startup_flags, ~1u, __ATOMIC_ACQ_REL);
         }
     }
-    if (tt_debug > 1) {
-        static unsigned sw_traces;
-        if (tt_trace_budget(&sw_traces, "ShowWindow")) {
-            RECT tr = tt_rect_load(&w->rect);
-            TT_TRACE("ShowWindow(%p, %d) style %#x ex %#x %ldx%ld\n", h, cmd, (DWORD)w->style, (DWORD)w->exstyle, (long)(tr.right - tr.left), (long)(tr.bottom - tr.top));
-        }
-    }
+    if (__builtin_expect(tt_debug > 1, 0)) trace_show_window(h, cmd, w);
     bool hide_no_activate = (from_swp && cmd == -1);
     if (hide_no_activate) cmd = SW_HIDE;
     constexpr int SW_NORMALNA = 0xCC;

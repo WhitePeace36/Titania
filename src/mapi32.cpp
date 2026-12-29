@@ -51,6 +51,11 @@ template <class F> static inline F mapi_k32(const char *n) { return (F)tt_builti
 
 namespace tt_mapi {
 
+/* Route class-inline COMDAT probes through out-of-line tt_probe_{peek,poke}_copy so no
+ * tt_peek_table relocations ever target COMDAT .text._ZN7tt_mapi* sections. */
+template <typename T>
+static inline bool mapi_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
+
 #ifndef SUCCEEDED
 #define SUCCEEDED(hr) (((HRESULT)(hr)) >= 0)
 #endif
@@ -1261,7 +1266,7 @@ struct IPropDataImpl final : IPropData_ {
         if (c) {
             out.reserve(c);
             out.resize(c);
-            if (!tt_peek_copy(out.data(), lpTags->aulPropTag, bytes)) return MAPI_E_INVALID_PARAMETER;
+            if (!tt_probe_peek_copy(out.data(), lpTags->aulPropTag, bytes)) return MAPI_E_INVALID_PARAMETER;
         }
         return S_OK;
     }
@@ -1297,7 +1302,7 @@ struct IPropDataImpl final : IPropData_ {
         if (sc != S_OK || !mem) return sc != S_OK ? sc : MAPI_E_NOT_ENOUGH_MEMORY;
         memset(mem, 0, sizeof(MapiError_));
         ((MapiError_ *)mem)->ulLowLevelError = (ULONG)hResult;
-        if (!tt_poke(lppMAPIError, mem)) {
+        if (!mapi_poke(lppMAPIError, mem)) {
             { tt::AppCall app; fn_free(mem); }
             return MAPI_E_INVALID_PARAMETER;
         }
@@ -1402,15 +1407,15 @@ struct IPropDataImpl final : IPropData_ {
                 ev.ulPropTag = CHANGE_PROP_TYPE(st->tags_out[i], PT_ERROR);
                 ev.dwAlignPad = 0;
                 ev.Value.err = MAPI_E_NOT_FOUND;
-                if (!tt_poke_copy(&out[i], &ev, sizeof(ev)))
+                if (!tt_probe_poke_copy(&out[i], &ev, sizeof(ev)))
                     return finish(MAPI_E_INVALID_PARAMETER);
                 had_err = true;
             }
         }
-        if (!tt_poke(lpcValues, count))
+        if (!mapi_poke(lpcValues, count))
             return finish(MAPI_E_INVALID_PARAMETER);
-        if (!tt_poke(lppProps, out)) {
-            (void)tt_poke(lpcValues, (ULONG)0);
+        if (!mapi_poke(lppProps, out)) {
+            (void)mapi_poke(lpcValues, (ULONG)0);
             return finish(MAPI_E_INVALID_PARAMETER);
         }
         st->out = nullptr;
@@ -1445,7 +1450,7 @@ struct IPropDataImpl final : IPropData_ {
         SPropTagArray *arr = (SPropTagArray *)mem;
         arr->cValues = (ULONG)st->tags.size();
         for (size_t i = 0; i < st->tags.size(); i++) arr->aulPropTag[i] = st->tags[i];
-        if (!tt_poke(lppTags, arr)) { call_free_(arr); return finish(MAPI_E_INVALID_PARAMETER); }
+        if (!mapi_poke(lppTags, arr)) { call_free_(arr); return finish(MAPI_E_INVALID_PARAMETER); }
         return finish(S_OK);
     }
 
@@ -1572,7 +1577,7 @@ struct IPropDataImpl final : IPropData_ {
                         SPropProblemArray *pa = (SPropProblemArray *)mem;
                         pa->cProblem = (ULONG)pvec->size();
                         memcpy(pa->aProblem, pvec->data(), pb);
-                        if (!tt_poke(lppProblems, pa)) { tt::AppCall app; fn_free(pa); }
+                        if (!mapi_poke(lppProblems, pa)) { tt::AppCall app; fn_free(pa); }
                     }
                     p_undo.end();
                     delete pvec;
@@ -1627,7 +1632,7 @@ struct IPropDataImpl final : IPropData_ {
                         SPropProblemArray *pa = (SPropProblemArray *)mem;
                         pa->cProblem = (ULONG)pvec->size();
                         memcpy(pa->aProblem, pvec->data(), pb);
-                        if (!tt_poke(lppProblems, pa)) { tt::AppCall app; fn_free(pa); }
+                        if (!mapi_poke(lppProblems, pa)) { tt::AppCall app; fn_free(pa); }
                     }
                     p_undo.end();
                     delete pvec;
@@ -1738,7 +1743,7 @@ struct IPropDataImpl final : IPropData_ {
         if (!tags.empty()) {
             acc.reserve(tags.size());
             acc.resize(tags.size());
-            if (!tt_peek_copy(acc.data(), rgulAccess, abytes)) return MAPI_E_INVALID_PARAMETER;
+            if (!tt_probe_peek_copy(acc.data(), rgulAccess, abytes)) return MAPI_E_INVALID_PARAMETER;
         }
         pthread_mutex_lock(&mu_);
         for (size_t i = 0; i < tags.size(); i++) {
@@ -1802,9 +1807,9 @@ struct IPropDataImpl final : IPropData_ {
             ta->aulPropTag[i] = st->tags[i];
             aa[i] = st->acc[i];
         }
-        if (!tt_poke(lppTags, ta)) return finish(MAPI_E_INVALID_PARAMETER);
-        if (!tt_poke(lprgulAccess, aa)) {
-            (void)tt_poke(lppTags, (SPropTagArray *)nullptr);
+        if (!mapi_poke(lppTags, ta)) return finish(MAPI_E_INVALID_PARAMETER);
+        if (!mapi_poke(lprgulAccess, aa)) {
+            (void)mapi_poke(lppTags, (SPropTagArray *)nullptr);
             return finish(MAPI_E_INVALID_PARAMETER);
         }
         st->tmem = nullptr;
@@ -2016,7 +2021,7 @@ struct MapiMemoryStream final : IStream_ {
                     break;
                 }
                 if (r == 0) break;
-                if (!tt_poke_copy(dst + got, chunk, (size_t)r)) {
+                if (!tt_probe_poke_copy(dst + got, chunk, (size_t)r)) {
                     hr = E_POINTER;
                     break;
                 }
@@ -2046,7 +2051,7 @@ struct MapiMemoryStream final : IStream_ {
                 }
                 pthread_mutex_unlock(&mu_);
                 if (!want) break;
-                if (!tt_poke_copy(dst + got, chunk, want)) {
+                if (!tt_probe_poke_copy(dst + got, chunk, want)) {
                     pthread_mutex_lock(&mu_);
                     if (pos_ >= want) pos_ -= want;
                     pthread_mutex_unlock(&mu_);
@@ -2056,7 +2061,7 @@ struct MapiMemoryStream final : IStream_ {
                 got += (ULONG)want;
             }
         }
-        if (pcbRead) (void)tt_poke(pcbRead, got);
+        if (pcbRead) (void)mapi_poke(pcbRead, got);
         if (FAILED(hr)) return hr;
         return got < cb ? S_FALSE : S_OK;
     }
@@ -2082,7 +2087,7 @@ struct MapiMemoryStream final : IStream_ {
                 }
 #endif
                 size_t want = std::min<size_t>((size_t)(cb - put), sizeof(chunk));
-                if (!tt_peek_copy(chunk, src + put, want)) {
+                if (!tt_probe_peek_copy(chunk, src + put, want)) {
                     hr = E_POINTER;
                     break;
                 }
@@ -2115,14 +2120,14 @@ struct MapiMemoryStream final : IStream_ {
             pthread_mutex_lock(&mu_);
             pos_ = cur_pos;
             pthread_mutex_unlock(&mu_);
-            if (pcbWritten) (void)tt_poke(pcbWritten, put);
+            if (pcbWritten) (void)mapi_poke(pcbWritten, put);
             return hr;
         }
         uint8_t *bounce = nullptr;
         if (cb) {
             bounce = (uint8_t *)malloc(cb);
             if (!bounce) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(bounce, pv, cb)) { free(bounce); return E_POINTER; }
+            if (!tt_probe_peek_copy(bounce, pv, cb)) { free(bounce); return E_POINTER; }
         }
         pthread_mutex_lock(&mu_);
         {
@@ -2261,7 +2266,7 @@ struct MapiMemoryStream final : IStream_ {
         STATSTG_ stg = {};
         stg.type = 2; /* STGTY_STREAM */
         stg.cbSize = sz;
-        if (!tt_poke_copy(pstat, &stg, sizeof stg)) return E_POINTER;
+        if (!tt_probe_poke_copy(pstat, &stg, sizeof stg)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Clone(IStream_ **ppstm) override {
@@ -2392,9 +2397,9 @@ struct MapiProgressWrapper final : IMAPIProgress_ {
     HRESULT WINAPI GetMin(ULONG *p) override { if (!p || !tt_mem_writable(p, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER; *p = min_; return S_OK; }
     HRESULT WINAPI SetLimits(ULONG *mn, ULONG *mx, ULONG *fl) override {
         ULONG v = 0;
-        if (mn) { if (!tt_peek_copy(&v, mn, sizeof(v))) return MAPI_E_INVALID_PARAMETER; min_ = v; }
-        if (mx) { if (!tt_peek_copy(&v, mx, sizeof(v))) return MAPI_E_INVALID_PARAMETER; max_ = v; }
-        if (fl) { if (!tt_peek_copy(&v, fl, sizeof(v))) return MAPI_E_INVALID_PARAMETER; flags_ = v; }
+        if (mn) { if (!tt_probe_peek_copy(&v, mn, sizeof(v))) return MAPI_E_INVALID_PARAMETER; min_ = v; }
+        if (mx) { if (!tt_probe_peek_copy(&v, mx, sizeof(v))) return MAPI_E_INVALID_PARAMETER; max_ = v; }
+        if (fl) { if (!tt_probe_peek_copy(&v, fl, sizeof(v))) return MAPI_E_INVALID_PARAMETER; flags_ = v; }
         return S_OK;
     }
 };
@@ -3894,7 +3899,7 @@ struct MapiTableViewImpl final : IMAPITable_ {
         ULONG_PTR id = next_cxn_++;
         sinks_.emplace(id, std::move(box));
         pthread_mutex_unlock(&mu_);
-        if (!tt_poke(lpCxn, id)) {
+        if (!mapi_poke(lpCxn, id)) {
             tt::ComBox<IMAPIAdviseSink_> drop;
             pthread_mutex_lock(&mu_);
             auto it = sinks_.find(id);
@@ -3933,7 +3938,7 @@ struct MapiTableViewImpl final : IMAPITable_ {
         if (c) {
             nc.reserve(c);
             nc.resize(c);
-            if (!tt_peek_copy(nc.data(), lpProps->aulPropTag, bytes)) return MAPI_E_INVALID_PARAMETER;
+            if (!tt_probe_peek_copy(nc.data(), lpProps->aulPropTag, bytes)) return MAPI_E_INVALID_PARAMETER;
         }
         pthread_mutex_lock(&mu_);
         cols_ = std::move(nc);
@@ -4739,7 +4744,7 @@ struct MapiTnefImpl final : ITnef_ {
             ULONG wr = 0;
             { tt::AppCall app; stream_->Write(hdr, (ULONG)sizeof(hdr), &wr); }
         }
-        if (lpKey) (void)tt_poke_copy(lpKey, &k_out, sizeof(k_out));
+        if (lpKey) (void)tt_probe_poke_copy(lpKey, &k_out, sizeof(k_out));
         undo.end();
         Release();
         return S_OK;

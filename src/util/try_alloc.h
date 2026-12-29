@@ -123,34 +123,67 @@ public:
     TryBuf(TryBuf &&o) noexcept { swap(o); }
     TryBuf &operator=(TryBuf &&o) noexcept { TryBuf t(static_cast<TryBuf &&>(o)); swap(t); return *this; }
     ~TryBuf() { free(p_); }
-    void swap(TryBuf &o)
+    void swap(TryBuf &o) noexcept
     {
         char *p = p_; size_t n = n_, c = cap_;
         p_ = o.p_; n_ = o.n_; cap_ = o.cap_;
         o.p_ = p; o.n_ = n; o.cap_ = c;
     }
-    const char *data() const { return p_; }
-    size_t size() const { return n_; }
+    char *data() noexcept { return p_; }
+    const char *data() const noexcept { return p_; }
+    uint8_t *bytes() noexcept { return reinterpret_cast<uint8_t *>(p_); }
+    const uint8_t *bytes() const noexcept { return reinterpret_cast<const uint8_t *>(p_); }
+    size_t size() const noexcept { return n_; }
+    size_t capacity() const noexcept { return cap_; }
+    bool empty() const noexcept { return n_ == 0; }
+    void clear() noexcept { n_ = 0; }
+    void reset() noexcept { free(p_); p_ = nullptr; n_ = 0; cap_ = 0; }
     /* false: nothing has changed */
-    bool append(const void *s, size_t k)
+    [[gnu::noinline]] bool reserve(size_t need) noexcept
+    {
+        if (need <= cap_) return true;
+        if (!can_alloc_hw(need)) return false;
+        size_t c = need;
+        if (cap_ && cap_ <= SIZE_MAX - cap_ / 2) {
+            size_t grown = cap_ + cap_ / 2;
+            if (grown > c && can_alloc_hw(grown)) c = grown;   /* (the first piece gets exactly its size) */
+        }
+        char *q = (char *)realloc(p_, c);
+        if (!q && c > need) q = (char *)realloc(p_, c = need);
+        if (!q) return false;
+        p_ = q; cap_ = c;
+        return true;
+    }
+    /* false: nothing has changed */
+    bool resize(size_t n) noexcept
+    {
+        if (n > cap_ && !reserve(n)) return false;
+        if (n > n_) memset(p_ + n_, 0, n - n_);
+        n_ = n;
+        return true;
+    }
+    /* false: nothing has changed */
+    bool assign(const void *s, size_t k) noexcept
+    {
+        if (!k) { n_ = 0; return true; }
+        if (k > cap_ && !reserve(k)) return false;
+        memmove(p_, s, k);
+        n_ = k;
+        return true;
+    }
+    /* false: nothing has changed */
+    bool append(const void *s, size_t k) noexcept
     {
         size_t need;
         if (!k) return true;
         if (__builtin_add_overflow(n_, k, &need)) return false;
-        if (need > cap_) {
-            size_t c = need;
-            if (cap_ && need < cap_ + cap_ / 2) c = cap_ + cap_ / 2;   /* (the first piece gets exactly its size) */
-            char *q = (char *)realloc(p_, c);
-            if (!q && c > need) q = (char *)realloc(p_, c = need);
-            if (!q) return false;
-            p_ = q; cap_ = c;
-        }
+        if (need > cap_ && !reserve(need)) return false;
         memcpy(p_ + n_, s, k);
         n_ = need;
         return true;
     }
     /* takes the first k bytes out; costs what is left behind them */
-    void drop_front(size_t k)
+    void drop_front(size_t k) noexcept
     {
         if (k >= n_) { n_ = 0; return; }
         memmove(p_, p_ + k, n_ - k);

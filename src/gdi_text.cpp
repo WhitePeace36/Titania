@@ -25,6 +25,7 @@
 #include "util/east_asian_fonts.h"
 #include "util/fnv1a.h"
 #include "util/open_eintr.h"
+#include "util/reg_list.h"
 #include "util/try_alloc.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -672,44 +673,26 @@ std::unordered_map<std::string, std::vector<subst_entry>> substitutes;   /* lowe
 std::unordered_map<std::string, std::vector<std::string>> font_links;    /* lower(face) -> linked faces */
 unsigned subst_generation;
 typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-typedef LONG (WINAPI *RegEnumValueW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
 typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
 template <class F> void enum_hklm_values(const char16_t *path, F fn)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     auto open = (RegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto enumv = (RegEnumValueW_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
     auto close = (RegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey");
     HANDLE k;
-    if (!open || !enumv || !close || open((HANDLE)(LONG_PTR)(LONG)0x80000002, (const WCHAR *)path, 0, 0x20019 /* KEY_READ */, &k)) return;
-    std::unique_ptr<WCHAR[]> name(new (std::nothrow) WCHAR[16384]);   /* value names are at most 16383 characters */
-    size_t data_cap = 4096;
-    std::unique_ptr<WCHAR[]> data(new (std::nothrow) WCHAR[data_cap]);
-    if (!name || !data) { close(k); return; }
-    for (DWORD i = 0;; i++) {
-        DWORD nl = 16384, dl = (DWORD)(data_cap * 2 - 2), type = 0;
-        LONG r = enumv(k, i, name.get(), &nl, nullptr, &type, (BYTE *)data.get(), &dl);
-        if (r == 234 /* ERROR_MORE_DATA */) {
-            size_t need = (size_t)(dl / 2) + 2;
-            if (need <= data_cap) {
-                if (!tt::checked_mul(data_cap, (size_t)2, &need)) break;
-            }
-            size_t need_bytes = 0;
-            if (!tt::checked_mul(need, sizeof(WCHAR), &need_bytes) || need_bytes - 2 > UINT32_MAX) break;
-            std::unique_ptr<WCHAR[]> next(new (std::nothrow) WCHAR[need]);
-            if (!next) break;
-            data = std::move(next);
-            data_cap = need;
-            i--;
-            continue;
-        }
-        if (r) break;
-        name[std::min<size_t>(nl, 16383)] = 0;
-        size_t chars = std::min<size_t>(dl / 2, data_cap - 1);
-        data[chars] = 0;
-        fn(std::u16string_view((const char16_t *)name.get()), type, std::u16string_view((const char16_t *)data.get(), chars));
-    }
+    if (!open || !close || open((HANDLE)(LONG_PTR)(LONG)0x80000002, (const WCHAR *)path, 0, 0x20019 /* KEY_READ */, &k)) return;
+    std::vector<tt_reg_item> items;
+    LONG r = tt_reg_list_values(k, items);
     close(k);
+    if (r != 0) return;
+    std::u16string data;
+    for (tt_reg_item &it : items) {
+        tt_reg_counted_name(&it.name);
+        size_t chars = it.data.size() / sizeof(char16_t);
+        if (!tt::try_str_reset_resize(data, chars)) continue;
+        if (chars) memcpy(&data[0], it.data.data(), chars * sizeof(char16_t));
+        fn(std::u16string_view(it.name), it.type, std::u16string_view(data));
+    }
 }
 std::string utf8_view(std::u16string_view s)
 {
