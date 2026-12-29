@@ -623,12 +623,16 @@ static bool mib_track(void *p)
 {
     if (!p) return false;
     tt::ScopedLock l(g_mib_lock);
-    size_t probe = 64u;
-    if (g_mib_tables.size() + 1 >= g_mib_tables.bucket_count()) {
-        size_t nb = g_mib_tables.bucket_count() ? g_mib_tables.bucket_count() * 2 + 16 : 32;
-        if (!tt::checked_mul(nb, sizeof(void *), &probe)) return false;
+    size_t next_sz = 0, need = sizeof(void *) + 64u;
+    if (!tt::checked_add(g_mib_tables.size(), (size_t)1u, &next_sz)) return false;
+    size_t bc = g_mib_tables.bucket_count();
+    if (next_sz >= bc) {
+        size_t rb = 0;
+        if (!tt::checked_mul(std::max<size_t>(bc, (size_t)16u), (size_t)3u * sizeof(void *), &rb) ||
+            !tt::checked_add(need, rb, &need))
+            return false;
     }
-    if (!tt::try_alloc_probe(probe)) return false;
+    if (!tt::try_alloc_probe(need)) return false;
     g_mib_tables.insert(p);
     return true;
 }
