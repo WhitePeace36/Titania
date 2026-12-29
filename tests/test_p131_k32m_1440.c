@@ -488,7 +488,7 @@ static void test_alim_kernelbase_state(void)
     BOOL   (WINAPI *pCloseState)(HANDLE) = (BOOL (WINAPI *)(HANDLE))(void *)GetProcAddress(kb, "CloseState");
     HANDLE (WINAPI *pCreateCtr)(HANDLE, DWORD, LPCWSTR, DWORD) = (HANDLE (WINAPI *)(HANDLE, DWORD, LPCWSTR, DWORD))(void *)GetProcAddress(kb, "CreateStateContainer");
     BOOL   (WINAPI *pCloseCtr)(HANDLE) = (BOOL (WINAPI *)(HANDLE))(void *)GetProcAddress(kb, "CloseStateContainer");
-    BOOL   (WINAPI *pWriteVal)(HANDLE, LPCWSTR, DWORD, const void *, UINT32) = (BOOL (WINAPI *)(HANDLE, LPCWSTR, DWORD, const void *, UINT32))(void *)GetProcAddress(kb, "WriteStateContainerValue");
+    BOOL   (WINAPI *pWriteVal)(HANDLE, LPCWSTR, DWORD, const void *, UINT32, DWORD) = (BOOL (WINAPI *)(HANDLE, LPCWSTR, DWORD, const void *, UINT32, DWORD))(void *)GetProcAddress(kb, "WriteStateContainerValue");
     BOOL   (WINAPI *pReadVal)(HANDLE, LPCWSTR, DWORD *, void *, UINT32 *) = (BOOL (WINAPI *)(HANDLE, LPCWSTR, DWORD *, void *, UINT32 *))(void *)GetProcAddress(kb, "ReadStateContainerValue");
     LONG   (WINAPI *pStmInit)(T_STM_STREAM *, void *, ULONG, ULONG, ULONG) = (LONG (WINAPI *)(T_STM_STREAM *, void *, ULONG, ULONG, ULONG))(void *)GetProcAddress(kb, "StmInitialize");
     LONG   (WINAPI *pStmWrite)(T_STM_STREAM *, const void *, ULONG) = (LONG (WINAPI *)(T_STM_STREAM *, const void *, ULONG))(void *)GetProcAddress(kb, "StmWrite");
@@ -519,14 +519,14 @@ static void test_alim_kernelbase_state(void)
                 WCHAR vname[32];
                 wsprintfW(vname, L"v_%d", i);
                 DWORD v = (DWORD)i;
-                if (pWriteVal(ctr, vname, 4, &v, sizeof(v))) ok_vals++;
+                if (pWriteVal(ctr, vname, 4, &v, sizeof(v), 0)) ok_vals++;
             }
             CHECK(ok_vals == 525, "SIB-ALIM-19 state values > 512: got %d/525", ok_vals);
 
             UINT32 big_sz = 80000u;
             uint8_t *big = (uint8_t *)malloc(big_sz);
             memset(big, 0x5A, big_sz);
-            CHECK(pWriteVal(ctr, L"BigVal", 3, big, big_sz) != 0, "SIB-ALIM-19 state value > 64 KiB write");
+            CHECK(pWriteVal(ctr, L"BigVal", 3, big, big_sz, 0) != 0, "SIB-ALIM-19 state value > 64 KiB write");
             DWORD rtype = 0;
             UINT32 rsz = big_sz;
             uint8_t *rbuf = (uint8_t *)calloc(1, big_sz);
@@ -604,11 +604,11 @@ static void test_alim_kernelbase_state(void)
 static void test_alim_kernelbase_appmodel(void)
 {
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
-    LONG (WINAPI *pUpdSt)(const WCHAR *, UINT32) = (LONG (WINAPI *)(const WCHAR *, UINT32))(void *)GetProcAddress(kb, "UpdatePackageStatus");
+    LONG (WINAPI *pUpdSt)(const WCHAR *, UINT32, UINT32) = (LONG (WINAPI *)(const WCHAR *, UINT32, UINT32))(void *)GetProcAddress(kb, "UpdatePackageStatus");
     LONG (WINAPI *pRemSt)(const WCHAR *) = (LONG (WINAPI *)(const WCHAR *))(void *)GetProcAddress(kb, "RemovePackageStatus");
     LONG (WINAPI *pOpenPkg)(const WCHAR *, UINT32, void **) = (LONG (WINAPI *)(const WCHAR *, UINT32, void **))(void *)GetProcAddress(kb, "OpenPackageInfoByFullName");
     LONG (WINAPI *pClosePkg)(void *) = (LONG (WINAPI *)(void *))(void *)GetProcAddress(kb, "ClosePackageInfo");
-    LONG (WINAPI *pSaveAltRoot)(const WCHAR *, UINT32) = (LONG (WINAPI *)(const WCHAR *, UINT32))(void *)GetProcAddress(kb, "SaveAlternatePackageRootPath");
+    LONG (WINAPI *pSaveAltRoot)(const WCHAR *) = (LONG (WINAPI *)(const WCHAR *))(void *)GetProcAddress(kb, "SaveAlternatePackageRootPath");
     LONG (WINAPI *pAddAliases)(const WCHAR *, UINT32, const WCHAR *const *) =
         (LONG (WINAPI *)(const WCHAR *, UINT32, const WCHAR *const *))(void *)GetProcAddress(kb, "AddPackageNameAliasesByPackageFullName");
 
@@ -617,7 +617,7 @@ static void test_alim_kernelbase_appmodel(void)
     for (int i = 0; i < 2060; i++) {
         WCHAR full[128];
         wsprintfW(full, L"Titania.AlimSt%d_1.0.0.0_x64__8wekyb3d8bbwe", i);
-        if (pUpdSt(full, 1u) == ERROR_SUCCESS) ok_st++;
+        if (pUpdSt(full, 1u, 0) == ERROR_SUCCESS) ok_st++;
     }
     CHECK(ok_st == 2060, "SIB-ALIM-19 UpdatePackageStatus > 2048: got %d/2060", ok_st);
     for (int i = 0; i < 2060; i++) {
@@ -652,7 +652,7 @@ static void test_alim_kernelbase_appmodel(void)
     for (int i = 0; i < 70; i++) {
         WCHAR rp[64];
         wsprintfW(rp, L"C:\\TitaniaAlimRoot%d", i);
-        if (pSaveAltRoot && pSaveAltRoot(rp, 0) == ERROR_SUCCESS) ok_roots++;
+        if (pSaveAltRoot && pSaveAltRoot(rp) == ERROR_SUCCESS) ok_roots++;
     }
     CHECK(ok_roots == 70, "SIB-ALIM-19 SaveAlternatePackageRootPath > 64: got %d/70", ok_roots);
 
@@ -734,33 +734,33 @@ static void test_alim_kernelbase_internal(void)
 static void test_alim_kernelbase_nls(void)
 {
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
-    HANDLE (WINAPI *pOpenMui)(DWORD) = (HANDLE (WINAPI *)(DWORD))(void *)GetProcAddress(kb, "_OpenMuiStringCache");
-    BOOL   (WINAPI *pAddMui)(HANDLE, const WCHAR *, const WCHAR *) = (BOOL (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *))(void *)GetProcAddress(kb, "_AddMUIStringToCache");
-    BOOL   (WINAPI *pGetMui)(HANDLE, const WCHAR *, WCHAR *, DWORD *) = (BOOL (WINAPI *)(HANDLE, const WCHAR *, WCHAR *, DWORD *))(void *)GetProcAddress(kb, "_GetMUIStringFromCache");
+    HANDLE (WINAPI *pOpenMui)(DWORD, void *, void *, void *, void *, void *) = (HANDLE (WINAPI *)(DWORD, void *, void *, void *, void *, void *))(void *)GetProcAddress(kb, "_OpenMuiStringCache");
+    BOOL   (WINAPI *pAddMui)(HANDLE, const WCHAR *, const WCHAR *, DWORD) = (BOOL (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD))(void *)GetProcAddress(kb, "_AddMUIStringToCache");
+    BOOL   (WINAPI *pGetMui)(HANDLE, const WCHAR *, WCHAR *, DWORD *, DWORD, void *) = (BOOL (WINAPI *)(HANDLE, const WCHAR *, WCHAR *, DWORD *, DWORD, void *))(void *)GetProcAddress(kb, "_GetMUIStringFromCache");
     LONG   (WINAPI *pWerRegProc)(DWORD, DWORD) = (LONG (WINAPI *)(DWORD, DWORD))(void *)GetProcAddress(kb, "WerRegisterAdditionalProcess");
     LONG   (WINAPI *pWerUnregProc)(DWORD) = (LONG (WINAPI *)(DWORD))(void *)GetProcAddress(kb, "WerUnregisterAdditionalProcess");
     LONG   (WINAPI *pWerRegExcl)(const void *, DWORD) = (LONG (WINAPI *)(const void *, DWORD))(void *)GetProcAddress(kb, "WerRegisterExcludedMemoryBlock");
     LONG   (WINAPI *pWerUnregExcl)(const void *) = (LONG (WINAPI *)(const void *))(void *)GetProcAddress(kb, "WerUnregisterExcludedMemoryBlock");
 
     /* >64 distinct MUI cache handles (handle #65 must not alias handle #0) */
-    HANDLE h0 = pOpenMui(0);
+    HANDLE h0 = pOpenMui(0, NULL, NULL, NULL, NULL, NULL);
     HANDLE h65 = NULL;
-    for (int i = 1; i <= 65; i++) h65 = pOpenMui(0);
+    for (int i = 1; i <= 65; i++) h65 = pOpenMui(0, NULL, NULL, NULL, NULL, NULL);
     CHECK(h0 && h65 && h65 != h0, "SIB-ALIM-19 _OpenMuiStringCache > 64 distinct handles (h0=%p h65=%p)", h0, h65);
 
     /* >512 entries without evicting entry #0, and >2048-char string value */
     WCHAR *long_val = (WCHAR *)malloc(3100 * sizeof(WCHAR));
     for (int i = 0; i < 3000; i++) long_val[i] = (WCHAR)(L'A' + (i % 26));
     long_val[3000] = 0;
-    CHECK(pAddMui(h0, L"alim_key_0", long_val) != 0, "SIB-ALIM-19 _AddMUIStringToCache > 2048 chars");
+    CHECK(pAddMui(h0, L"alim_key_0", long_val, 0) != 0, "SIB-ALIM-19 _AddMUIStringToCache > 2048 chars");
     for (int i = 1; i <= 530; i++) {
         WCHAR k[32];
         wsprintfW(k, L"alim_key_%d", i);
-        pAddMui(h0, k, L"v");
+        pAddMui(h0, k, L"v", 0);
     }
     WCHAR *out = (WCHAR *)calloc(3100, sizeof(WCHAR));
     DWORD cch = 3100;
-    BOOL got0 = pGetMui(h0, L"alim_key_0", out, &cch);
+    BOOL got0 = pGetMui(h0, L"alim_key_0", out, &cch, 0, NULL);
     CHECK(got0 && cch == 3001 && out[2999] == long_val[2999], "SIB-ALIM-19 MUI entry 0 survived >512 inserts & 3000 chars (got=%d cch=%lu)",
           got0, (unsigned long)cch);
     free(long_val);

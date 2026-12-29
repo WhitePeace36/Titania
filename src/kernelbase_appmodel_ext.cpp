@@ -1956,9 +1956,12 @@ static WINAPI HRESULT tt_AppXLookupDisplayName(void *sid, WCHAR **displayName)
 static WINAPI HRESULT tt_AppXGetApplicationData(const WCHAR *packageFullName,
                                                 const WCHAR *applicationId,
                                                 const WCHAR *propertyName,
-                                                WCHAR **value)
+                                                WCHAR **value,
+                                                void *reserved1, void *reserved2,
+                                                void *reserved3, void *reserved4)
 {
     SaveLastError save_le;
+    (void)reserved1; (void)reserved2; (void)reserved3; (void)reserved4;
     if (!value) return E_INVALIDARG;
     if (!tt_probe_write(value, sizeof(WCHAR *))) return hr_from_win32(ERROR_NOACCESS);
     *value = nullptr;
@@ -1976,20 +1979,17 @@ static WINAPI HRESULT tt_AppXGetApplicationData(const WCHAR *packageFullName,
 
 static WINAPI HRESULT tt_AppXGetPackageCapabilities(const WCHAR *packageMoniker,
                                                     UINT32 *capabilityCount, void **capabilitySids,
-                                                    UINT32 *deviceCapCount, void **deviceCapSids)
+                                                    void *reserved)
 {
     SaveLastError save_le;
-    if (!capabilityCount || !capabilitySids || !deviceCapCount || !deviceCapSids)
+    (void)reserved;
+    if (!capabilityCount || !capabilitySids)
         return E_INVALIDARG;
     if (!tt_probe_write(capabilityCount, sizeof(UINT32)) ||
-        !tt_probe_write(capabilitySids, sizeof(void *)) ||
-        !tt_probe_write(deviceCapCount, sizeof(UINT32)) ||
-        !tt_probe_write(deviceCapSids, sizeof(void *)))
+        !tt_probe_write(capabilitySids, sizeof(void *)))
         return hr_from_win32(ERROR_NOACCESS);
     *capabilityCount = 0;
     *capabilitySids  = nullptr;
-    *deviceCapCount  = 0;
-    *deviceCapSids   = nullptr;
 
     DWORD err = 0;
     std::u16string mon;
@@ -2003,9 +2003,10 @@ static WINAPI HRESULT tt_AppXGetPackageCapabilities(const WCHAR *packageMoniker,
 
 static WINAPI HRESULT tt_AppXUpdatePackageCapabilities(const WCHAR *packageMoniker,
                                                        UINT32 capCount, void *capSids,
-                                                       UINT32 devCapCount, void *devCapSids)
+                                                       DWORD flags)
 {
     SaveLastError save_le;
+    (void)flags;
     DWORD err = 0;
     std::u16string mon;
     if (!probe_copy_wstr(packageMoniker, mon, PKG_FULL_MAX_KB2, &err)) return hr_from_win32(err);
@@ -2016,22 +2017,17 @@ static WINAPI HRESULT tt_AppXUpdatePackageCapabilities(const WCHAR *packageMonik
         if (!tt::checked_mul<size_t>(capCount, sizeof(void *), &bytes) || !tt_probe_read(capSids, bytes))
             return hr_from_win32(ERROR_NOACCESS);
     }
-    if (devCapCount > 0) {
-        size_t bytes = 0;
-        if (!devCapSids) return E_INVALIDARG;
-        if (!tt::checked_mul<size_t>(devCapCount, sizeof(void *), &bytes) || !tt_probe_read(devCapSids, bytes))
-            return hr_from_win32(ERROR_NOACCESS);
-    }
     std::u16string path;
     if (reg_get_installed_path(mon, path)) return S_OK;
     return hr_from_win32(ERROR_NOT_FOUND_KB2);
 }
 
 static WINAPI HRESULT tt_AppXPreCreationExtension(void *token, const WCHAR *imagePath,
-                                                  void *secCaps, void *errCtx, void **appxCtx)
+                                                  void *secCaps, void *errCtx, void **appxCtx,
+                                                  void *reserved1, void *reserved2)
 {
     SaveLastError save_le;
-    (void)token; (void)imagePath; (void)secCaps; (void)errCtx;
+    (void)token; (void)imagePath; (void)secCaps; (void)errCtx; (void)reserved1; (void)reserved2;
     if (appxCtx) {
         if (!tt_probe_write(appxCtx, sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
         *appxCtx = nullptr;
@@ -2181,9 +2177,11 @@ static WINAPI NTSTATUS tt_PsmGetApplicationNameFromKey(const WCHAR *key, WCHAR *
     return give_wstr_nt(pk.app_name, nameBuffer, nameLength);
 }
 
-static WINAPI NTSTATUS tt_PsmGetKeyFromProcess(HANDLE processHandle, WCHAR *keyBuffer, ULONG *keyLength)
+static WINAPI NTSTATUS tt_PsmGetKeyFromProcess(HANDLE processHandle, WCHAR *keyBuffer, ULONG *keyLength,
+                                               void *reserved)
 {
     SaveLastError save_le;
+    (void)reserved;
     if (!keyLength) return ST_INVALID_PARAM_KB2;
     if (!tt_probe_write(keyLength, sizeof(ULONG))) return ST_ACCESS_VIOLATION_KB2;
     if (!keyBuffer && *keyLength > 0) return ST_INVALID_PARAM_KB2;
@@ -2193,9 +2191,11 @@ static WINAPI NTSTATUS tt_PsmGetKeyFromProcess(HANDLE processHandle, WCHAR *keyB
     return ST_NOT_FOUND_KB2;
 }
 
-static WINAPI NTSTATUS tt_PsmGetKeyFromToken(HANDLE tokenHandle, WCHAR *keyBuffer, ULONG *keyLength)
+static WINAPI NTSTATUS tt_PsmGetKeyFromToken(HANDLE tokenHandle, WCHAR *keyBuffer, ULONG *keyLength,
+                                             void *reserved)
 {
     SaveLastError save_le;
+    (void)reserved;
     if (!keyLength) return ST_INVALID_PARAM_KB2;
     if (!tt_probe_write(keyLength, sizeof(ULONG))) return ST_ACCESS_VIOLATION_KB2;
     if (!keyBuffer && *keyLength > 0) return ST_INVALID_PARAM_KB2;
@@ -2245,16 +2245,16 @@ static WINAPI LONG tt_GetCurrentPackageResourcesContext(UINT32 index, void *rese
     return current_pkg_ctx_impl(index, reserved, ctx);
 }
 
-static WINAPI LONG tt_GetCurrentPackageSecurityContext(UINT32 index, void *reserved, void **ctx)
+static WINAPI LONG tt_GetCurrentPackageSecurityContext(void *reserved, void **ctx)
 {
     SaveLastError save_le;
-    return current_pkg_ctx_impl(index, reserved, ctx);
+    return current_pkg_ctx_impl(0, reserved, ctx);
 }
 
-static WINAPI LONG tt_GetCurrentTargetPlatformContext(UINT32 index, void *reserved, void **ctx)
+static WINAPI LONG tt_GetCurrentTargetPlatformContext(void *reserved, void **ctx)
 {
     SaveLastError save_le;
-    return current_pkg_ctx_impl(index, reserved, ctx);
+    return current_pkg_ctx_impl(0, reserved, ctx);
 }
 
 /* --- 5B. Package Contexts from PACKAGE_INFO_REFERENCE (6) --- */
@@ -2305,16 +2305,16 @@ static WINAPI LONG tt_GetPackageResourcesContext(void *pkgInfoRef, UINT32 index,
     return pkg_ctx_from_ref(pkgInfoRef, index, reserved, ctx, PKGH_CTX_RES);
 }
 
-static WINAPI LONG tt_GetPackageSecurityContext(void *pkgInfoRef, UINT32 index, void *reserved, void **ctx)
+static WINAPI LONG tt_GetPackageSecurityContext(void *pkgInfoRef, void *reserved, void **ctx)
 {
     SaveLastError save_le;
-    return pkg_ctx_from_ref(pkgInfoRef, index, reserved, ctx, PKGH_CTX_SEC);
+    return pkg_ctx_from_ref(pkgInfoRef, 0, reserved, ctx, PKGH_CTX_SEC);
 }
 
-static WINAPI LONG tt_GetTargetPlatformContext(void *pkgInfoRef, UINT32 index, void *reserved, void **ctx)
+static WINAPI LONG tt_GetTargetPlatformContext(void *pkgInfoRef, void *reserved, void **ctx)
 {
     SaveLastError save_le;
-    return pkg_ctx_from_ref(pkgInfoRef, index, reserved, ctx, PKGH_CTX_PLATFORM);
+    return pkg_ctx_from_ref(pkgInfoRef, 0, reserved, ctx, PKGH_CTX_PLATFORM);
 }
 
 /* --- 5C. Package Properties (7) --- */
@@ -2415,10 +2415,10 @@ static WINAPI LONG tt_GetPackageApplicationPropertyString(void *appContext, UINT
 }
 
 static WINAPI LONG tt_GetPackageResourcesProperty(void *resContext, UINT32 propertyId,
-                                                  UINT32 *bufferSize, void *buffer)
+                                                  UINT32 *bufferSize, void *buffer, void *reserved)
 {
     SaveLastError save_le;
-    (void)propertyId;
+    (void)propertyId; (void)reserved;
     LONG pe = precheck_out_buf(bufferSize, buffer);
     if (pe != ERROR_SUCCESS) return pe;
     PkgInfoRecord snap;
@@ -2540,9 +2540,11 @@ static WINAPI LONG tt_GetEffectivePackageStatusForUser(void *userSid, const WCHA
     return ERROR_SUCCESS;
 }
 
-static WINAPI LONG tt_UpdatePackageStatus(const WCHAR *packageFullName, UINT32 packageStatus)
+static WINAPI LONG tt_UpdatePackageStatus(const WCHAR *packageFullName, UINT32 packageStatus,
+                                          UINT32 statusMask)
 {
     SaveLastError save_le;
+    (void)statusMask;
     DWORD err = 0;
     std::u16string full;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
@@ -2559,9 +2561,10 @@ static WINAPI LONG tt_UpdatePackageStatus(const WCHAR *packageFullName, UINT32 p
 }
 
 static WINAPI LONG tt_UpdatePackageStatusForUser(void *userSid, const WCHAR *packageFullName,
-                                                 UINT32 packageStatus)
+                                                 UINT32 packageStatus, UINT32 statusMask)
 {
     SaveLastError save_le;
+    (void)statusMask;
     DWORD err = 0;
     std::vector<BYTE> usid;
     if (userSid && !tt_sid_probe_copy(userSid, usid, &err)) return (LONG)err;
@@ -2732,10 +2735,9 @@ static WINAPI LONG tt_GetPackageVolumeSisPath(UINT32 volumeKey, UINT32 *pathLeng
     return give_wstr(u"C:\\Program Files\\WindowsApps", pathLength, path);
 }
 
-static WINAPI LONG tt_SaveAlternatePackageRootPath(const WCHAR *rootPath, UINT32 flags)
+static WINAPI LONG tt_SaveAlternatePackageRootPath(const WCHAR *rootPath)
 {
     SaveLastError save_le;
-    (void)flags;
     DWORD err = 0;
     std::u16string root;
     if (!probe_copy_wstr(rootPath, root, 32767, &err)) return (LONG)err;
@@ -2862,11 +2864,11 @@ static WINAPI LONG tt_GetSystemMetadataPathForPackageFamily(const WCHAR *package
 
 /* --- 5G. ProductId & PackageSid Conversions (8) --- */
 
-static WINAPI LONG tt_PackageSidFromFamilyName(const WCHAR *packageFamilyName,
-                                               UINT32 *sidLength, void *sid)
+static WINAPI LONG tt_PackageSidFromFamilyName(const WCHAR *packageFamilyName, void **sid)
 {
     SaveLastError save_le;
-    if (!sidLength) return ERROR_INVALID_PARAMETER;
+    if (!sid) return ERROR_INVALID_PARAMETER;
+    if (!tt_poke(sid, (void *)nullptr)) return ERROR_NOACCESS;
     DWORD err = 0;
     std::u16string fam;
     if (!probe_copy_wstr(packageFamilyName, fam, PKG_FAM_MAX_KB2, &err)) return (LONG)err;
@@ -2875,16 +2877,18 @@ static WINAPI LONG tt_PackageSidFromFamilyName(const WCHAR *packageFamilyName,
 
     BYTE raw[40];
     if (!derive_ac_sid_bytes(fam, raw)) return ERROR_INVALID_PARAMETER;
-    return give_bytes(raw, sizeof(raw), sidLength, sid);
+    void *mem = tt_heap_alloc(sizeof(raw), false);
+    if (!mem) return ERROR_NOT_ENOUGH_MEMORY;
+    memcpy(mem, raw, sizeof(raw));
+    if (!tt_poke(sid, mem)) { tt_heap_free(mem); return ERROR_NOACCESS; }
+    return ERROR_SUCCESS;
 }
 
-static WINAPI LONG tt_ProductIdFromPackageFamilyName(const WCHAR *packageFamilyName,
-                                                     UINT32 *productIdLength, WCHAR *productId)
+static WINAPI LONG tt_ProductIdFromPackageFamilyName(const WCHAR *packageFamilyName, void *productId)
 {
     SaveLastError save_le;
-    if (!productIdLength) return ERROR_INVALID_PARAMETER;
-    if (!tt_probe_write(productIdLength, sizeof(UINT32))) return ERROR_NOACCESS;
-    if (!productId && *productIdLength > 0) return ERROR_INVALID_PARAMETER;
+    if (!productId) return ERROR_INVALID_PARAMETER;
+    if (!tt_probe_write(productId, sizeof(void *))) return ERROR_NOACCESS;
     DWORD err = 0;
     std::u16string fam;
     if (!probe_copy_wstr(packageFamilyName, fam, PKG_FAM_MAX_KB2, &err)) return (LONG)err;
@@ -2915,9 +2919,11 @@ static WINAPI LONG tt_PackageFamilyNameFromProductId(const WCHAR *productId,
 
 static WINAPI LONG tt_PackageFullNameFromProductId(const WCHAR *productId,
                                                    UINT32 *packageFullNameLength,
-                                                   WCHAR *packageFullName)
+                                                   WCHAR *packageFullName,
+                                                   void *reserved1, void *reserved2)
 {
     SaveLastError save_le;
+    (void)reserved1; (void)reserved2;
     return from_product_id_wstr(productId, packageFullNameLength, packageFullName);
 }
 
@@ -2938,10 +2944,11 @@ static WINAPI LONG tt_ApplicationUserModelIdFromProductId(const WCHAR *productId
 }
 
 static WINAPI LONG tt_PackageIdFromProductId(const WCHAR *productId, UINT32 flags,
-                                             UINT32 *bufferLength, BYTE *buffer)
+                                             UINT32 *bufferLength, BYTE *buffer,
+                                             void *reserved1, void *reserved2)
 {
     SaveLastError save_le;
-    (void)flags;
+    (void)flags; (void)reserved1; (void)reserved2;
     if (!bufferLength) return ERROR_INVALID_PARAMETER;
     if (!tt_probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
     if (!buffer && *bufferLength > 0) return ERROR_INVALID_PARAMETER;
@@ -2952,13 +2959,11 @@ static WINAPI LONG tt_PackageIdFromProductId(const WCHAR *productId, UINT32 flag
     return ERROR_NOT_FOUND_KB2;
 }
 
-static WINAPI LONG tt_PackageSidFromProductId(const WCHAR *productId,
-                                              UINT32 *sidLength, void *sid)
+static WINAPI LONG tt_PackageSidFromProductId(const WCHAR *productId, void **sid)
 {
     SaveLastError save_le;
-    if (!sidLength) return ERROR_INVALID_PARAMETER;
-    if (!tt_probe_write(sidLength, sizeof(UINT32))) return ERROR_NOACCESS;
-    if (!sid && *sidLength > 0) return ERROR_INVALID_PARAMETER;
+    if (!sid) return ERROR_INVALID_PARAMETER;
+    if (!tt_poke(sid, (void *)nullptr)) return ERROR_NOACCESS;
     DWORD err = 0;
     std::u16string pid;
     if (!probe_copy_wstr(productId, pid, 128, &err)) return (LONG)err;
@@ -3421,9 +3426,9 @@ static WINAPI UINT32 tt_GetPackageGraphRevisionId(void)
     return g_pkg_graph_rev.load(std::memory_order_acquire);
 }
 
-static WINAPI HRESULT_W705 tt_AddDependencyToProcessPackageGraph(const WCHAR *pkgFullName, INT32 rank, DWORD flags)
+static WINAPI HRESULT_W705 tt_AddDependencyToProcessPackageGraph(const WCHAR *pkgFullName, INT32 rank, DWORD flags, void *reserved)
 {
-    (void)rank; (void)flags;
+    (void)rank; (void)flags; (void)reserved;
     std::u16string fn;
     if (!am_read_wstr(pkgFullName, fn, 256) || fn.empty()) return (HRESULT_W705)0x80070057;
     g_pkg_graph_rev.fetch_add(1, std::memory_order_acq_rel);
@@ -3515,15 +3520,17 @@ static WINAPI LONG tt_VerifyPackageNameA(const char *name)
     return ERROR_SUCCESS;
 }
 
-static WINAPI LONG tt_VerifyPackagePublisher(const WCHAR *pub)
+static WINAPI LONG tt_VerifyPackagePublisher(const WCHAR *pub, DWORD flags)
 {
+    (void)flags;
     std::u16string w;
     if (!am_read_wstr(pub, w, 8192) || w.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
-static WINAPI LONG tt_VerifyPackagePublisherA(const char *pub)
+static WINAPI LONG tt_VerifyPackagePublisherA(const char *pub, DWORD flags)
 {
+    (void)flags;
     std::string s;
     if (!am_read_astr(pub, s, 8192) || s.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
@@ -3735,8 +3742,9 @@ static WINAPI LONG tt_GetCurrentPackageInfo3(UINT32 flags, DWORD infoType, UINT3
     if (!buf && *bufLen > 0) return ERROR_INVALID_PARAMETER;
     return ERR_APPMODEL_NO_PKG;
 }
-static WINAPI LONG tt_GetCurrentPackageInfo_PackageNameAliases(UINT32 *bufLen, BYTE *buf, UINT32 *count)
+static WINAPI LONG tt_GetCurrentPackageInfo_PackageNameAliases(UINT32 flags, UINT32 *bufLen, BYTE *buf, UINT32 *count)
 {
+    (void)flags;
     if (!bufLen) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_writable(bufLen, sizeof(UINT32))) return ERROR_NOACCESS;
     if (count && !tt_mem_writable(count, sizeof(UINT32))) return ERROR_NOACCESS;
@@ -3773,10 +3781,9 @@ static WINAPI LONG tt_RefreshPackageInfo(HANDLE pkgRef)
 {
     return pkgRef ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
 }
-static WINAPI LONG tt_GetPackageNameAliasesByPackageFullName(const WCHAR *fullName, UINT32 *bufLen, BYTE *buf, UINT32 *count)
+static WINAPI LONG tt_GetPackageNameAliasesByPackageFullName(const WCHAR *fullName, UINT32 *bufLen, BYTE *buf)
 {
     if (bufLen && tt_mem_writable(bufLen, sizeof(UINT32))) *bufLen = 0;
-    if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
     (void)buf;
     std::u16string s;
     if (!am_read_wstr(fullName, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
@@ -3790,9 +3797,9 @@ static WINAPI LONG tt_GetEffectivePackageStatusForUserSid(const void *sid, const
 {
     return tt_GetEffectivePackageStatusForUser((void *)sid, fullName, status);
 }
-static WINAPI LONG tt_UpdatePackageStatusForUserSid(const void *sid, const WCHAR *fullName, UINT32 status)
+static WINAPI LONG tt_UpdatePackageStatusForUserSid(const void *sid, const WCHAR *fullName, UINT32 status, UINT32 statusMask)
 {
-    return tt_UpdatePackageStatusForUser((void *)sid, fullName, status);
+    return tt_UpdatePackageStatusForUser((void *)sid, fullName, status, statusMask);
 }
 static WINAPI LONG tt_GetCurrentPackageGlobalizationContext(DWORD idx, DWORD flags, void **ctxOut)
 {
@@ -3828,9 +3835,9 @@ static WINAPI LONG tt_GetPackageFamilyNameFromProgId(const WCHAR *progId, UINT32
     if (!am_read_wstr(progId, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_AM;
 }
-static WINAPI HRESULT_W705 tt_GetPackagedDataForFile(const WCHAR *path, DWORD flags, void **dataOut)
+static WINAPI HRESULT_W705 tt_GetPackagedDataForFile(const WCHAR *path, DWORD flags, void **dataOut, void *reserved)
 {
-    (void)flags;
+    (void)flags; (void)reserved;
     if (!dataOut || !tt_mem_writable(dataOut, sizeof(void *))) return (HRESULT_W705)0x80070057;
     *dataOut = nullptr;
     std::u16string s;
@@ -3846,8 +3853,9 @@ static WINAPI HRESULT_W705 tt_CheckIsMSIXPackage(const WCHAR *fullName, BOOL *is
     if (!am_read_wstr(fullName, s, 256) || s.empty()) return (HRESULT_W705)0x80070057;
     return 0;
 }
-static WINAPI HRESULT_W705 tt_MsixIsSystemPackageByAppUserModelId(const WCHAR *aumid, BOOL *isSys)
+static WINAPI HRESULT_W705 tt_MsixIsSystemPackageByAppUserModelId(const WCHAR *aumid, BOOL *isSys, void *reserved)
 {
+    (void)reserved;
     if (!isSys || !tt_mem_writable(isSys, sizeof(BOOL))) return (HRESULT_W705)0x80070057;
     *isSys = FALSE;
     std::u16string s;
@@ -3875,7 +3883,7 @@ static WINAPI LONG tt_GetSecureSystemAppDataFolder(const WCHAR *pfn, UINT32 *pLe
     (void)pfn; (void)out;
     return ERR_APPMODEL_NO_PKG;
 }
-static WINAPI BOOL tt_IsMrtResourceRedirectionEnabled(void) { return FALSE; }
+static WINAPI BOOL tt_IsMrtResourceRedirectionEnabled(void *arg1, void *arg2) { (void)arg1; (void)arg2; return FALSE; }
 static WINAPI HRESULT_W705 tt_IsOnDemandRegistrationSupportedForExtensionCategory(const WCHAR *cat, BOOL *supported)
 {
     (void)cat;
@@ -3891,9 +3899,9 @@ static WINAPI LONG tt_PackageIsEffectiveSupportedUsersMultiple(const WCHAR *full
     if (!am_read_wstr(fullName, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_PackagePublisherAddUserIfNecessary(const WCHAR *pub, HANDLE user)
+static WINAPI LONG tt_PackagePublisherAddUserIfNecessary(const WCHAR *pub, HANDLE user, DWORD flags)
 {
-    (void)user;
+    (void)user; (void)flags;
     std::u16string s;
     if (!am_read_wstr(pub, s, 512) || s.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
@@ -3949,46 +3957,55 @@ static WINAPI LONG tt_AddExtensionProgId(const WCHAR *progId, const WCHAR *extCa
         return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_RemoveExtensionProgIds(const WCHAR *extCat, const WCHAR *aumid)
+static WINAPI LONG tt_RemoveExtensionProgIds(const WCHAR *extCat)
 {
-    std::u16string a, b;
-    if (!am_read_wstr(extCat, a, 256) || !am_read_wstr(aumid, b, 256)) return ERROR_INVALID_PARAMETER;
+    std::u16string a;
+    if (!am_read_wstr(extCat, a, 256)) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_ExtensionProgIdExists(const WCHAR *progId, BOOL *exists)
+static WINAPI LONG tt_ExtensionProgIdExists(const WCHAR *progId, BOOL *exists, DWORD flags)
 {
+    (void)flags;
     if (!exists || !tt_mem_writable(exists, sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
     *exists = FALSE;
     std::u16string a;
     if (!am_read_wstr(progId, a, 256) || a.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_EnumerateExtensionNames(const WCHAR *extCat, UINT32 *count, WCHAR ***names)
+static WINAPI LONG tt_EnumerateExtensionNames(const WCHAR *extCat, UINT32 *count, WCHAR ***names,
+                                              void *reserved1, void *reserved2, void *reserved3)
 {
+    (void)reserved1; (void)reserved2; (void)reserved3;
     if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
     if (names && tt_mem_writable(names, sizeof(WCHAR **))) *names = nullptr;
     std::u16string a;
     if (!am_read_wstr(extCat, a, 256) || a.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_GetExtensionProgIds(const WCHAR *extCat, UINT32 *count, WCHAR ***progIds)
+static WINAPI LONG tt_GetExtensionProgIds(const WCHAR *extCat, UINT32 *count, WCHAR ***progIds,
+                                          void *reserved1, void *reserved2)
 {
+    (void)reserved1; (void)reserved2;
     if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
     if (progIds && tt_mem_writable(progIds, sizeof(WCHAR **))) *progIds = nullptr;
     std::u16string a;
     if (!am_read_wstr(extCat, a, 256) || a.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_GetExtensionApplicationUserModelId(const WCHAR *extCat, const WCHAR *extName, UINT32 *pLen, WCHAR *out)
+static WINAPI LONG tt_GetExtensionApplicationUserModelId(const WCHAR *extCat, const WCHAR *extName,
+                                                         UINT32 *pLen, WCHAR *out, void *reserved)
 {
+    (void)reserved;
     if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
     (void)out;
     std::u16string a, b;
     if (!am_read_wstr(extCat, a, 256) || !am_read_wstr(extName, b, 256)) return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_AM;
 }
-static WINAPI LONG tt_GetExtensionProperty(const WCHAR *extCat, const WCHAR *extName, const WCHAR *prop, UINT32 *pLen, WCHAR *out)
+static WINAPI LONG tt_GetExtensionProperty(const WCHAR *extCat, const WCHAR *extName, const WCHAR *prop,
+                                           UINT32 *pLen, WCHAR *out, void *reserved1, void *reserved2)
 {
+    (void)reserved1; (void)reserved2;
     if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
     (void)out;
     std::u16string a, b, c;
@@ -3996,36 +4013,45 @@ static WINAPI LONG tt_GetExtensionProperty(const WCHAR *extCat, const WCHAR *ext
         return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_AM;
 }
-static WINAPI LONG tt_GetExtensionProperty2(const WCHAR *extCat, const WCHAR *extName, const WCHAR *prop, DWORD flags, UINT32 *pLen, WCHAR *out)
+static WINAPI LONG tt_GetExtensionProperty2(const WCHAR *extCat, const WCHAR *extName, const WCHAR *prop,
+                                            DWORD flags, UINT32 *pLen, WCHAR *out,
+                                            void *reserved1, void *reserved2)
 {
     (void)flags;
-    return tt_GetExtensionProperty(extCat, extName, prop, pLen, out);
+    return tt_GetExtensionProperty(extCat, extName, prop, pLen, out, reserved1, reserved2);
 }
-static WINAPI LONG tt_SetExtensionProperty(const WCHAR *extCat, const WCHAR *extName, const WCHAR *prop, const WCHAR *val)
+static WINAPI LONG tt_SetExtensionProperty(const WCHAR *extCat, const WCHAR *extName, const WCHAR *prop,
+                                           const WCHAR *val, void *reserved1, void *reserved2)
 {
+    (void)reserved1; (void)reserved2;
     std::u16string a, b, c, d;
     if (!am_read_wstr(extCat, a, 256) || !am_read_wstr(extName, b, 256) || !am_read_wstr(prop, c, 256) || !am_read_wstr(val, d, 1024))
         return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_GetProtocolAumid(const WCHAR *scheme, UINT32 *pLen, WCHAR *out)
+static WINAPI LONG tt_GetProtocolAumid(const WCHAR *scheme, UINT32 *pLen, WCHAR *out, void *reserved)
 {
+    (void)reserved;
     if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
     (void)out;
     std::u16string a;
     if (!am_read_wstr(scheme, a, 256) || a.empty()) return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_AM;
 }
-static WINAPI LONG tt_GetProtocolProperty(const WCHAR *scheme, const WCHAR *prop, UINT32 *pLen, WCHAR *out)
+static WINAPI LONG tt_GetProtocolProperty(const WCHAR *scheme, const WCHAR *prop, UINT32 *pLen, WCHAR *out,
+                                          void *reserved1, void *reserved2)
 {
+    (void)reserved1; (void)reserved2;
     if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
     (void)out;
     std::u16string a, b;
     if (!am_read_wstr(scheme, a, 256) || !am_read_wstr(prop, b, 256)) return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_AM;
 }
-static WINAPI LONG tt_SetProtocolProperty(const WCHAR *scheme, const WCHAR *prop, const WCHAR *val)
+static WINAPI LONG tt_SetProtocolProperty(const WCHAR *scheme, const WCHAR *prop, const WCHAR *val,
+                                          void *reserved1, void *reserved2)
 {
+    (void)reserved1; (void)reserved2;
     std::u16string a, b, c;
     if (!am_read_wstr(scheme, a, 256) || !am_read_wstr(prop, b, 256) || !am_read_wstr(val, c, 1024))
         return ERROR_INVALID_PARAMETER;

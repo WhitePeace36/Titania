@@ -275,7 +275,7 @@ static void WINAPI state_change_cb(void *ctx)
 {
     if (ctx == (void *)(uintptr_t)0x1234) InterlockedIncrement(&g_state_cb_hits);
 }
-typedef BOOL (WINAPI *pAcquireStateLock_fn)(HANDLE, DWORD);
+typedef BOOL (WINAPI *pAcquireStateLock_fn)(HANDLE, DWORD, DWORD);
 struct sl_wait_arg {
     pAcquireStateLock_fn fn;
     HANDLE lk;
@@ -285,7 +285,7 @@ static DWORD WINAPI state_lock_waiter(void *p)
 {
     struct sl_wait_arg *a = (struct sl_wait_arg *)p;
     SetEvent(a->started);
-    a->fn(a->lk, INFINITE);
+    a->fn(a->lk, INFINITE, 0);
     return 0;
 }
 
@@ -337,13 +337,13 @@ static void test_bad_out_ptrs_and_state(void)
     if (kb) {
         typedef HANDLE (WINAPI *pOpenStateExplicit_t)(const WCHAR *, const WCHAR *);
         typedef BOOL (WINAPI *pCloseState_t)(HANDLE);
-        typedef HANDLE (WINAPI *pCreateStateLock_t)(HANDLE, const WCHAR *);
-        typedef BOOL (WINAPI *pAcquireStateLock_t)(HANDLE, DWORD);
+        typedef HANDLE (WINAPI *pCreateStateLock_t)(HANDLE);
+        typedef BOOL (WINAPI *pAcquireStateLock_t)(HANDLE, DWORD, DWORD);
         typedef BOOL (WINAPI *pReleaseStateLock_t)(HANDLE);
         typedef BOOL (WINAPI *pCloseStateLock_t)(HANDLE);
-        typedef HANDLE (WINAPI *pCreateStateChangeNotification_t)(HANDLE, const WCHAR *);
+        typedef HANDLE (WINAPI *pCreateStateChangeNotification_t)(HANDLE);
         typedef BOOL (WINAPI *pCloseStateChangeNotification_t)(HANDLE);
-        typedef BOOL (WINAPI *pSubscribe_t)(HANDLE, void (WINAPI *)(void *), void *, HANDLE *);
+        typedef HANDLE (WINAPI *pSubscribe_t)(HANDLE, void (WINAPI *)(void *), void *);
         typedef BOOL (WINAPI *pUnsubscribe_t)(HANDLE);
         typedef BOOL (WINAPI *pPublish_t)(HANDLE);
         typedef HRESULT (WINAPI *pBemCreateRef_t)(const GUID *, void *, void (WINAPI *)(void *), void **);
@@ -369,14 +369,14 @@ static void test_bad_out_ptrs_and_state(void)
             HANDLE st = pOpenState(L"S-1-5-21-1-2-3-1000", L"TestPkg_h31_1440");
             CHECK(st != NULL, "OpenStateExplicit err=%lu", GetLastError());
             if (st) {
-                HANDLE nf = pCreateNotif(st, L"h31_notif");
+                HANDLE nf = pCreateNotif(st);
                 CHECK(nf != NULL, "CreateStateChangeNotification err=%lu", GetLastError());
                 if (nf) {
-                    CHECK(!pSub(nf, state_change_cb, (void *)(uintptr_t)0x1234, (HANDLE *)ro) &&
+                    CHECK(pSub(nf, (void (WINAPI *)(void *))(uintptr_t)0x10, (void *)(uintptr_t)0x1234) == NULL &&
                           GetLastError() == ERROR_NOACCESS,
-                          "SubscribeStateChangeNotification RO out err=%lu", GetLastError());
-                    HANDLE sub = NULL;
-                    CHECK(pSub(nf, state_change_cb, (void *)(uintptr_t)0x1234, &sub) && sub != NULL,
+                          "SubscribeStateChangeNotification bad cb err=%lu", GetLastError());
+                    HANDLE sub = pSub(nf, state_change_cb, (void *)(uintptr_t)0x1234);
+                    CHECK(sub != NULL,
                           "SubscribeStateChangeNotification valid err=%lu", GetLastError());
                     g_state_cb_hits = 0;
                     CHECK(pPub(nf), "PublishStateChangeNotification err=%lu", GetLastError());
@@ -385,10 +385,10 @@ static void test_bad_out_ptrs_and_state(void)
                     pCloseNotif(nf);
                 }
                 if (pCreateLock && pAcquireLock && pReleaseLock && pCloseLock) {
-                    HANDLE lk = pCreateLock(st, L"h31_lock");
+                    HANDLE lk = pCreateLock(st);
                     CHECK(lk != NULL, "CreateStateLock err=%lu", GetLastError());
                     if (lk) {
-                        CHECK(pAcquireLock(lk, 1000), "AcquireStateLock main err=%lu", GetLastError());
+                        CHECK(pAcquireLock(lk, 1000, 0), "AcquireStateLock main err=%lu", GetLastError());
                         HANDLE sl_st = CreateEventW(NULL, TRUE, FALSE, NULL);
                         struct sl_wait_arg sla = { pAcquireLock, lk, sl_st };
                         HANDLE sl_th = CreateThread(NULL, 0, state_lock_waiter, &sla, 0, NULL);

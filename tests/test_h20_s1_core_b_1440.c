@@ -400,7 +400,7 @@ static void test_registry_and_kb_nls(void)
 
         /* reg_read_sz_guest > 1024 chars via GetUserOverrideString(LOCALE_SLIST) */
         typedef void *(WINAPI *pGetNamedLocaleHashNode)(const WCHAR *, DWORD);
-        typedef BOOL (WINAPI *pGetUserOverrideString)(void *, DWORD, WCHAR *, int);
+        typedef BOOL (WINAPI *pGetUserOverrideString)(void *, DWORD, WCHAR *, int, DWORD, void *);
         pGetNamedLocaleHashNode fnNode = (pGetNamedLocaleHashNode)GetProcAddress(kb, "GetNamedLocaleHashNode");
         pGetUserOverrideString fnOvStr = (pGetUserOverrideString)GetProcAddress(kb, "GetUserOverrideString");
         if (fnNode && fnOvStr) {
@@ -420,7 +420,7 @@ static void test_registry_and_kb_nls(void)
                 if (node) {
                     WCHAR out_val[2048];
                     memset(out_val, 0, sizeof(out_val));
-                    BOOL ok = fnOvStr(node, LOCALE_SLIST, out_val, 2048);
+                    BOOL ok = fnOvStr(node, LOCALE_SLIST, out_val, 2048, 0, NULL);
                     CHECK(ok && wcslen(out_val) == 1500 && memcmp(out_val, long_val, sizeof(long_val)) == 0,
                           "GetUserOverrideString > 1024 chars ok=%d len=%lu err=%lu", ok, (unsigned long)wcslen(out_val), GetLastError());
                 }

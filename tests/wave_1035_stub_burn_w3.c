@@ -515,7 +515,7 @@ static void test_policy(void)
     typedef HANDLE (WINAPI *enter_t)(BOOL);
     typedef BOOL (WINAPI *leave_t)(HANDLE);
     typedef DWORD (WINAPI *fsync_t)(const WCHAR *);
-    typedef BOOL (WINAPI *issync_t)(HANDLE, BOOL);
+    typedef BOOL (WINAPI *issync_t)(HANDLE, BOOL, DWORD);
     typedef BOOL (WINAPI *free_t)(void *);
     reg_t reg = (reg_t)sym("userenv.dll", "RegisterGPNotification");
     unreg_t unreg = (unreg_t)sym("userenv.dll", "UnregisterGPNotification");
@@ -574,7 +574,7 @@ static void test_policy(void)
     SetLastError(0); CHECK(!leave(h));   /* left already */
     SetLastError(0); CHECK(!leave(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
 
-    CHECK(fsync(NULL) == 0 && issync(NULL, TRUE));
+    CHECK(fsync(NULL) == 0 && issync(NULL, TRUE, 0));
     CHECK(freew(NULL) && freea(NULL));
 }
 

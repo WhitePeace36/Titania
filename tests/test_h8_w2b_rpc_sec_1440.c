@@ -388,8 +388,8 @@ static void test_h8h1_guest_writes_under_lock(void)
 
     typedef LONG (WINAPI *fn_GetPkgSt)(const WCHAR *, UINT32 *);
     typedef LONG (WINAPI *fn_GetPkgStU)(void *, const WCHAR *, UINT32 *);
-    typedef LONG (WINAPI *fn_UpdPkgSt)(const WCHAR *, UINT32);
-    typedef LONG (WINAPI *fn_UpdPkgStU)(void *, const WCHAR *, UINT32);
+    typedef LONG (WINAPI *fn_UpdPkgSt)(const WCHAR *, UINT32, UINT32);
+    typedef LONG (WINAPI *fn_UpdPkgStU)(void *, const WCHAR *, UINT32, UINT32);
 
     fn_GetPkgSt pGet = (fn_GetPkgSt)GetProcAddress(kb, "GetPackageStatus");
     fn_GetPkgStU pGetU = (fn_GetPkgStU)GetProcAddress(kb, "GetPackageStatusForUser");
@@ -400,8 +400,8 @@ static void test_h8h1_guest_writes_under_lock(void)
     if (!pGet || !pGetU || !pGetEff || !pUpd || !pUpdU) return;
 
     const WCHAR pkg[] = L"Titania.H8W2BTest_1.0.0.0_x64__8wekyb3d8bbwe";
-    CHECK(pUpd(pkg, 0x10u) == ERROR_SUCCESS, "UpdatePackageStatus");
-    CHECK(pUpdU(NULL, pkg, 0x20u) == ERROR_SUCCESS, "UpdatePackageStatusForUser");
+    CHECK(pUpd(pkg, 0x10u, 0) == ERROR_SUCCESS, "UpdatePackageStatus");
+    CHECK(pUpdU(NULL, pkg, 0x20u, 0) == ERROR_SUCCESS, "UpdatePackageStatusForUser");
 
     UINT32 v = 0;
     CHECK(pGet(pkg, &v) == ERROR_SUCCESS && v == 0x10u, "GetPackageStatus v=%#x", v);

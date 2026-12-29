@@ -294,8 +294,11 @@ static void test_package_info_and_contexts(void)
     typedef LONG (WINAPI *origin_t)(const WCHAR *, INT32 *);
     typedef LONG (WINAPI *staged_path_t)(const WCHAR *, UINT32 *, WCHAR *);
     typedef LONG (WINAPI *cur_ctx_t)(UINT32, void *, void **);
+    typedef LONG (WINAPI *cur_ctx2_t)(void *, void **);
     typedef LONG (WINAPI *pkg_ctx_t)(void *, UINT32, void *, void **);
+    typedef LONG (WINAPI *pkg_ctx3_t)(void *, void *, void **);
     typedef LONG (WINAPI *pkg_prop_t)(void *, UINT32, UINT32 *, void *);
+    typedef LONG (WINAPI *pkg_res_prop_t)(void *, UINT32, UINT32 *, void *, void *);
     typedef LONG (WINAPI *pkg_props_t)(void *, UINT32, UINT32 *, WCHAR *);
 
     open_t       pOpen      = (open_t)get_kb("OpenPackageInfoByFullName");
@@ -310,19 +313,19 @@ static void test_package_info_and_contexts(void)
     cur_ctx_t    pCurApp    = (cur_ctx_t)get_kb("GetCurrentPackageApplicationContext");
     cur_ctx_t    pCurAppRes = (cur_ctx_t)get_kb("GetCurrentPackageApplicationResourcesContext");
     cur_ctx_t    pCurRes    = (cur_ctx_t)get_kb("GetCurrentPackageResourcesContext");
-    cur_ctx_t    pCurSec    = (cur_ctx_t)get_kb("GetCurrentPackageSecurityContext");
-    cur_ctx_t    pCurTp     = (cur_ctx_t)get_kb("GetCurrentTargetPlatformContext");
+    cur_ctx2_t   pCurSec    = (cur_ctx2_t)get_kb("GetCurrentPackageSecurityContext");
+    cur_ctx2_t   pCurTp     = (cur_ctx2_t)get_kb("GetCurrentTargetPlatformContext");
     pkg_ctx_t    pGetPkgCtx = (pkg_ctx_t)get_kb("GetPackageContext");
     pkg_ctx_t    pGetAppCtx = (pkg_ctx_t)get_kb("GetPackageApplicationContext");
     pkg_ctx_t    pGetAppRC  = (pkg_ctx_t)get_kb("GetPackageApplicationResourcesContext");
     pkg_ctx_t    pGetResCtx = (pkg_ctx_t)get_kb("GetPackageResourcesContext");
-    pkg_ctx_t    pGetSecCtx = (pkg_ctx_t)get_kb("GetPackageSecurityContext");
-    pkg_ctx_t    pGetTpCtx  = (pkg_ctx_t)get_kb("GetTargetPlatformContext");
+    pkg_ctx3_t   pGetSecCtx = (pkg_ctx3_t)get_kb("GetPackageSecurityContext");
+    pkg_ctx3_t   pGetTpCtx  = (pkg_ctx3_t)get_kb("GetTargetPlatformContext");
     pkg_prop_t   pPkgProp   = (pkg_prop_t)get_kb("GetPackageProperty");
     pkg_props_t  pPkgPropS  = (pkg_props_t)get_kb("GetPackagePropertyString");
     pkg_prop_t   pAppProp   = (pkg_prop_t)get_kb("GetPackageApplicationProperty");
     pkg_props_t  pAppPropS  = (pkg_props_t)get_kb("GetPackageApplicationPropertyString");
-    pkg_prop_t   pResProp   = (pkg_prop_t)get_kb("GetPackageResourcesProperty");
+    pkg_res_prop_t pResProp = (pkg_res_prop_t)get_kb("GetPackageResourcesProperty");
     pkg_prop_t   pSecProp   = (pkg_prop_t)get_kb("GetPackageSecurityProperty");
     pkg_prop_t   pTpProp    = (pkg_prop_t)get_kb("GetPackageTargetPlatformProperty");
 
@@ -333,8 +336,8 @@ static void test_package_info_and_contexts(void)
     CHECK(pCurApp(0, NULL, &ctx) == APPMODEL_ERROR_NO_PACKAGE_, "GetCurrentPackageApplicationContext");
     CHECK(pCurAppRes(0, NULL, &ctx) == APPMODEL_ERROR_NO_PACKAGE_, "GetCurrentPackageApplicationResourcesContext");
     CHECK(pCurRes(0, NULL, &ctx) == APPMODEL_ERROR_NO_PACKAGE_, "GetCurrentPackageResourcesContext");
-    CHECK(pCurSec(0, NULL, &ctx) == APPMODEL_ERROR_NO_PACKAGE_, "GetCurrentPackageSecurityContext");
-    CHECK(pCurTp(0, NULL, &ctx) == APPMODEL_ERROR_NO_PACKAGE_, "GetCurrentTargetPlatformContext");
+    CHECK(pCurSec(NULL, &ctx) == APPMODEL_ERROR_NO_PACKAGE_, "GetCurrentPackageSecurityContext");
+    CHECK(pCurTp(NULL, &ctx) == APPMODEL_ERROR_NO_PACKAGE_, "GetCurrentTargetPlatformContext");
     CHECK(pCurPkg(0, (void *)1, &ctx) == ERROR_INVALID_PARAMETER, "GetCurrentPackageContext reserved!=0");
 
     /* Register a temporary test package in HKLM */
@@ -391,8 +394,8 @@ static void test_package_info_and_contexts(void)
     CHECK(pGetAppCtx(ref, 0, NULL, &actx) == ERROR_SUCCESS && actx != NULL, "GetPackageApplicationContext");
     CHECK(pGetAppRC(ref, 0, NULL, &arctx) == ERROR_SUCCESS && arctx != NULL, "GetPackageApplicationResourcesContext");
     CHECK(pGetResCtx(ref, 0, NULL, &rctx) == ERROR_SUCCESS && rctx != NULL, "GetPackageResourcesContext");
-    CHECK(pGetSecCtx(ref, 0, NULL, &sctx) == ERROR_SUCCESS && sctx != NULL, "GetPackageSecurityContext");
-    CHECK(pGetTpCtx(ref, 0, NULL, &tctx) == ERROR_SUCCESS && tctx != NULL, "GetTargetPlatformContext");
+    CHECK(pGetSecCtx(ref, NULL, &sctx) == ERROR_SUCCESS && sctx != NULL, "GetPackageSecurityContext");
+    CHECK(pGetTpCtx(ref, NULL, &tctx) == ERROR_SUCCESS && tctx != NULL, "GetTargetPlatformContext");
 
     WCHAR pstr[256];
     UINT32 plen = 256;
@@ -409,7 +412,7 @@ static void test_package_info_and_contexts(void)
     blen = sizeof(ibuf);
     CHECK(pAppProp(actx, 1, &blen, ibuf) == ERROR_SUCCESS, "GetPackageApplicationProperty");
     blen = sizeof(ibuf);
-    CHECK(pResProp(rctx, 1, &blen, ibuf) == ERROR_NOT_FOUND, "GetPackageResourcesProperty");
+    CHECK(pResProp(rctx, 1, &blen, ibuf, NULL) == ERROR_NOT_FOUND, "GetPackageResourcesProperty");
     BYTE psid[68];
     blen = sizeof(psid);
     CHECK(pSecProp(sctx, 1, &blen, psid) == ERROR_SUCCESS && blen == 40 && IsValidSid(psid), "GetPackageSecurityProperty SID");
@@ -472,13 +475,13 @@ static void test_appcontainer_and_acl_and_appx(void)
     typedef void    (WINAPI *appx_free_t)(void *);
     typedef HRESULT (WINAPI *appx_ver_t)(const WCHAR *, UINT64 *);
     typedef HRESULT (WINAPI *appx_dev_t)(const WCHAR *, DWORD *);
-    typedef HRESULT (WINAPI *appx_data_t)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR **);
-    typedef HRESULT (WINAPI *appx_caps_t)(const WCHAR *, UINT32 *, void **, UINT32 *, void **);
-    typedef HRESULT (WINAPI *appx_updcaps_t)(const WCHAR *, UINT32, void *, UINT32, void *);
-    typedef HRESULT (WINAPI *appx_pre_t)(void *, const WCHAR *, void *, void *, void **);
+    typedef HRESULT (WINAPI *appx_data_t)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR **, void *, void *, void *, void *);
+    typedef HRESULT (WINAPI *appx_caps_t)(const WCHAR *, UINT32 *, void **, void *);
+    typedef HRESULT (WINAPI *appx_updcaps_t)(const WCHAR *, UINT32, void *, DWORD);
+    typedef HRESULT (WINAPI *appx_pre_t)(void *, const WCHAR *, void *, void *, void **, void *, void *);
     typedef HRESULT (WINAPI *appx_post_t)(void *, void *);
     typedef void    (WINAPI *appx_rel_t)(void *);
-    typedef LONG    (WINAPI *pkg_sid_fam_t)(const WCHAR *, UINT32 *, void *);
+    typedef LONG    (WINAPI *pkg_sid_fam_t)(const WCHAR *, void **);
 
     derive_t        pDerive      = (derive_t)get_kb("AppContainerDeriveSidFromMoniker");
     ac_free_t       pAcFree      = (ac_free_t)get_kb("AppContainerFreeMemory");
@@ -513,12 +516,10 @@ static void test_appcontainer_and_acl_and_appx(void)
           "AppXGetPackageSid matches family SID");
 
     /* PackageSidFromFamilyName matches byte-for-byte */
-    BYTE sid_buf[64];
-    UINT32 slen = 0;
-    CHECK(pPkgSidFam(L"Titania.Container_8wekyb3d8bbwe", &slen, NULL) == ERROR_INSUFFICIENT_BUFFER && slen == 40,
-          "PackageSidFromFamilyName size");
-    CHECK(pPkgSidFam(L"Titania.Container_8wekyb3d8bbwe", &slen, sid_buf) == ERROR_SUCCESS && EqualSid(sid1, sid_buf),
+    void *sid_fam = NULL;
+    CHECK(pPkgSidFam(L"Titania.Container_8wekyb3d8bbwe", &sid_fam) == ERROR_SUCCESS && sid_fam != NULL && EqualSid(sid1, sid_fam),
           "PackageSidFromFamilyName matches");
+    if (sid_fam) pAcFree(sid_fam);
 
     /* Register / Lookup (both AppContainer* and AppX*) / Unregister */
     SetLastError(0x468ACu);
@@ -594,16 +595,16 @@ static void test_appcontainer_and_acl_and_appx(void)
     /* Remaining AppX APIs */
     SetLastError(0x579BDu);
     UINT64 ver64 = 0; DWORD devm = 0; WCHAR *val = NULL;
-    UINT32 cc = 0, dcc = 0; void *cs = NULL, *dcs = NULL, *appx_ctx = (void *)1;
+    UINT32 cc = 0; void *cs = NULL, *appx_ctx = (void *)1;
     CHECK(pAppxMax(NULL, &ver64) == HR_FROM_W32(APPMODEL_ERROR_NO_PACKAGE_), "AppXGetOSMaxVersionTested NULL");
     CHECK(pAppxMin(NULL, &ver64) == HR_FROM_W32(APPMODEL_ERROR_NO_PACKAGE_), "AppXGetOSMinVersion NULL");
     CHECK(pAppxDev(NULL, &devm) == HR_FROM_W32(APPMODEL_ERROR_NO_PACKAGE_), "AppXGetDevelopmentMode NULL");
-    CHECK(pAppxData(L"Titania.NoPkg_1.0.0.0_x64__8wekyb3d8bbwe", L"App", L"Prop", &val) == HR_FROM_W32(ERROR_NOT_FOUND), "AppXGetApplicationData");
-    CHECK(pAppxCaps(L"Titania.NoPkg_1.0.0.0_x64__8wekyb3d8bbwe", &cc, &cs, &dcc, &dcs) == HR_FROM_W32(ERROR_NOT_FOUND), "AppXGetPackageCapabilities");
-    CHECK(pAppxUpdCaps(L"Titania.NoPkg_1.0.0.0_x64__8wekyb3d8bbwe", 0, NULL, 0, NULL) == HR_FROM_W32(ERROR_NOT_FOUND), "AppXUpdatePackageCapabilities");
-    CHECK(pAppxUpdCaps(L"Titania.NoPkg_1.0.0.0_x64__8wekyb3d8bbwe", 1, (void *)(uintptr_t)0x1234, 0, NULL) == HR_FROM_W32(ERROR_NOACCESS),
+    CHECK(pAppxData(L"Titania.NoPkg_1.0.0.0_x64__8wekyb3d8bbwe", L"App", L"Prop", &val, NULL, NULL, NULL, NULL) == HR_FROM_W32(ERROR_NOT_FOUND), "AppXGetApplicationData");
+    CHECK(pAppxCaps(L"Titania.NoPkg_1.0.0.0_x64__8wekyb3d8bbwe", &cc, &cs, NULL) == HR_FROM_W32(ERROR_NOT_FOUND), "AppXGetPackageCapabilities");
+    CHECK(pAppxUpdCaps(L"Titania.NoPkg_1.0.0.0_x64__8wekyb3d8bbwe", 0, NULL, 0) == HR_FROM_W32(ERROR_NOT_FOUND), "AppXUpdatePackageCapabilities");
+    CHECK(pAppxUpdCaps(L"Titania.NoPkg_1.0.0.0_x64__8wekyb3d8bbwe", 1, (void *)(uintptr_t)0x1234, 0) == HR_FROM_W32(ERROR_NOACCESS),
           "AppXUpdatePackageCapabilities bad capSids ptr probed");
-    CHECK(pAppxPre(NULL, L"C:\\app.exe", NULL, NULL, &appx_ctx) == S_OK && appx_ctx == NULL, "AppXPreCreationExtension");
+    CHECK(pAppxPre(NULL, L"C:\\app.exe", NULL, NULL, &appx_ctx, NULL, NULL) == S_OK && appx_ctx == NULL, "AppXPreCreationExtension");
     CHECK(pAppxPost(GetCurrentProcess(), NULL) == S_OK, "AppXPostSuccessExtension");
     pAppxRel(NULL);
     CHECK(GetLastError() == 0x579BDu, "AppX APIs preserved LastError");
@@ -621,7 +622,7 @@ static void test_psm(void)
     typedef BOOLEAN (WINAPI *psm_pred1_t)(const WCHAR *);
     typedef BOOLEAN (WINAPI *psm_pred2_t)(const WCHAR *, const WCHAR *);
     typedef LONG    (WINAPI *psm_extract_t)(const WCHAR *, WCHAR *, ULONG *);
-    typedef LONG    (WINAPI *psm_from_h_t)(HANDLE, WCHAR *, ULONG *);
+    typedef LONG    (WINAPI *psm_from_h_t)(HANDLE, WCHAR *, ULONG *, void *);
 
     psm_create_t     pCreate    = (psm_create_t)get_kb("PsmCreateKey");
     psm_create_dyn_t pCreateDyn = (psm_create_dyn_t)get_kb("PsmCreateKeyWithDynamicId");
@@ -666,10 +667,10 @@ static void test_psm(void)
     CHECK(pGetApp(k2, out, &len) == ST_SUCCESS_ && wcscmp(out, L"App1") == 0, "PsmGetApplicationNameFromKey");
 
     len = 256;
-    CHECK(pFromProc(GetCurrentProcess(), out, &len) == ST_NOT_FOUND_, "PsmGetKeyFromProcess unpackaged");
-    CHECK(pFromProc((HANDLE)(ULONG_PTR)0xdead0, out, &len) == ST_INVALID_HANDLE_, "PsmGetKeyFromProcess bad handle");
-    CHECK(pFromTok((HANDLE)(LONG_PTR)-4, out, &len) == ST_NOT_FOUND_, "PsmGetKeyFromToken unpackaged");
-    CHECK(pFromTok((HANDLE)(ULONG_PTR)0xdead0, out, &len) == ST_INVALID_HANDLE_, "PsmGetKeyFromToken bad handle");
+    CHECK(pFromProc(GetCurrentProcess(), out, &len, NULL) == ST_NOT_FOUND_, "PsmGetKeyFromProcess unpackaged");
+    CHECK(pFromProc((HANDLE)(ULONG_PTR)0xdead0, out, &len, NULL) == ST_INVALID_HANDLE_, "PsmGetKeyFromProcess bad handle");
+    CHECK(pFromTok((HANDLE)(LONG_PTR)-4, out, &len, NULL) == ST_NOT_FOUND_, "PsmGetKeyFromToken unpackaged");
+    CHECK(pFromTok((HANDLE)(ULONG_PTR)0xdead0, out, &len, NULL) == ST_INVALID_HANDLE_, "PsmGetKeyFromToken bad handle");
     CHECK(GetLastError() == 0x68ACEu, "PSM APIs preserved LastError");
 }
 
@@ -678,8 +679,8 @@ static void test_status_folders_metadata_productid(void)
     printf("7. Status, Version, Volume/Roots, Folders, Metadata & ProductId (remaining Group 5)\n");
     typedef LONG (WINAPI *get_st_t)(const WCHAR *, UINT32 *);
     typedef LONG (WINAPI *get_stu_t)(void *, const WCHAR *, UINT32 *);
-    typedef LONG (WINAPI *upd_st_t)(const WCHAR *, UINT32);
-    typedef LONG (WINAPI *upd_stu_t)(void *, const WCHAR *, UINT32);
+    typedef LONG (WINAPI *upd_st_t)(const WCHAR *, UINT32, UINT32);
+    typedef LONG (WINAPI *upd_stu_t)(void *, const WCHAR *, UINT32, UINT32);
     typedef LONG (WINAPI *rem_st_t)(const WCHAR *);
     typedef LONG (WINAPI *rem_stu_t)(void *, const WCHAR *);
     typedef LONG (WINAPI *void_l_t)(void);
@@ -688,14 +689,16 @@ static void test_status_folders_metadata_productid(void)
     typedef LONG (WINAPI *pkg_bool_t)(const WCHAR *, BOOL *);
     typedef LONG (WINAPI *vol_path_t)(const WCHAR *, UINT32, UINT32 *, WCHAR *);
     typedef LONG (WINAPI *sis_path_t)(UINT32, UINT32 *, WCHAR *);
-    typedef LONG (WINAPI *save_root_t)(const WCHAR *, UINT32);
+    typedef LONG (WINAPI *save_root_t)(const WCHAR *);
     typedef LONG (WINAPI *get_str2_t)(UINT32 *, WCHAR *);
     typedef LONG (WINAPI *get_str3_t)(const WCHAR *, UINT32 *, WCHAR *);
+    typedef LONG (WINAPI *prod_from_fam_t)(const WCHAR *, void *);
+    typedef LONG (WINAPI *full_from_prod_t)(const WCHAR *, UINT32 *, WCHAR *, void *, void *);
     typedef LONG (WINAPI *folder3_t)(HANDLE, WCHAR *, UINT32 *);
     typedef LONG (WINAPI *folder4_t)(HANDLE, const WCHAR *, WCHAR *, UINT32 *);
     typedef LONG (WINAPI *syskey_t)(HANDLE, HKEY *, void *, void *);
-    typedef LONG (WINAPI *pid_id_t)(const WCHAR *, UINT32, UINT32 *, BYTE *);
-    typedef LONG (WINAPI *pid_sid_t)(const WCHAR *, UINT32 *, void *);
+    typedef LONG (WINAPI *pid_id_t)(const WCHAR *, UINT32, UINT32 *, BYTE *, void *, void *);
+    typedef LONG (WINAPI *pid_sid_t)(const WCHAR *, void **);
 
     get_st_t   pGetSt    = (get_st_t)get_kb("GetPackageStatus");
     get_stu_t  pGetStU   = (get_stu_t)get_kb("GetPackageStatusForUser");
@@ -723,9 +726,9 @@ static void test_status_folders_metadata_productid(void)
     get_str2_t pMeta     = (get_str2_t)get_kb("GetSystemMetadataPath");
     get_str3_t pMetaPkg  = (get_str3_t)get_kb("GetSystemMetadataPathForPackage");
     get_str3_t pMetaFam  = (get_str3_t)get_kb("GetSystemMetadataPathForPackageFamily");
-    get_str3_t pProdFromFam = (get_str3_t)get_kb("ProductIdFromPackageFamilyName");
+    prod_from_fam_t pProdFromFam = (prod_from_fam_t)get_kb("ProductIdFromPackageFamilyName");
     get_str3_t pFamFromProd = (get_str3_t)get_kb("PackageFamilyNameFromProductId");
-    get_str3_t pFullFromProd = (get_str3_t)get_kb("PackageFullNameFromProductId");
+    full_from_prod_t pFullFromProd = (full_from_prod_t)get_kb("PackageFullNameFromProductId");
     get_str3_t pPraidFromProd = (get_str3_t)get_kb("PackageRelativeApplicationIdFromProductId");
     get_str3_t pAumidFromProd = (get_str3_t)get_kb("ApplicationUserModelIdFromProductId");
     pid_id_t   pIdFromProd  = (pid_id_t)get_kb("PackageIdFromProductId");
@@ -738,8 +741,8 @@ static void test_status_folders_metadata_productid(void)
 
     /* Status round-trip */
     CHECK(pGetSt(full, &st) == ERROR_SUCCESS && st == 0, "GetPackageStatus default 0");
-    CHECK(pUpdSt(full, 0x04) == ERROR_SUCCESS, "UpdatePackageStatus");
-    CHECK(pUpdStU(NULL, full, 0x10) == ERROR_SUCCESS, "UpdatePackageStatusForUser");
+    CHECK(pUpdSt(full, 0x04, 0) == ERROR_SUCCESS, "UpdatePackageStatus");
+    CHECK(pUpdStU(NULL, full, 0x10, 0) == ERROR_SUCCESS, "UpdatePackageStatusForUser");
     CHECK(pGetSt(full, &st) == ERROR_SUCCESS && st == 0x04, "GetPackageStatus machine");
     CHECK(pGetStU(NULL, full, &st) == ERROR_SUCCESS && st == 0x10, "GetPackageStatusForUser");
     CHECK(pGetEff(NULL, full, &st) == ERROR_SUCCESS && st == 0x14, "GetEffectivePackageStatusForUser OR");
@@ -767,7 +770,7 @@ static void test_status_folders_metadata_productid(void)
     CHECK(pSisPath(99, (UINT32 *)(uintptr_t)0x1234, NULL) == ERROR_NOACCESS, "GetPackageVolumeSisPath bad len ptr before ERROR_NOT_FOUND");
     CHECK(pVolPath(full, 1, (UINT32 *)(uintptr_t)0x1234, NULL) == ERROR_NOACCESS, "GetPackagePathOnVolume bad len ptr before ERROR_NOT_FOUND");
 
-    CHECK(pSaveRt(L"D:\\AltApps", 0) == ERROR_SUCCESS, "SaveAlternatePackageRootPath");
+    CHECK(pSaveRt(L"D:\\AltApps") == ERROR_SUCCESS, "SaveAlternatePackageRootPath");
     len = 256;
     CHECK(pGetRts(&len, buf) == ERROR_SUCCESS && wcsstr(buf, L"D:\\AltApps") != NULL, "GetAlternatePackageRoots");
 
@@ -794,14 +797,15 @@ static void test_status_folders_metadata_productid(void)
     const WCHAR *guid = L"{11111111-2222-3333-4444-555555555555}";
     BYTE raw[64];
     len = 256;
-    CHECK(pProdFromFam(fam, &len, buf) == ERROR_NOT_FOUND, "ProductIdFromPackageFamilyName");
+    void *sid_out = NULL;
+    CHECK(pProdFromFam(fam, buf) == ERROR_NOT_FOUND, "ProductIdFromPackageFamilyName");
     CHECK(pFamFromProd(guid, &len, buf) == ERROR_NOT_FOUND, "PackageFamilyNameFromProductId");
-    CHECK(pFullFromProd(guid, &len, buf) == ERROR_NOT_FOUND, "PackageFullNameFromProductId");
+    CHECK(pFullFromProd(guid, &len, buf, NULL, NULL) == ERROR_NOT_FOUND, "PackageFullNameFromProductId");
     CHECK(pPraidFromProd(guid, &len, buf) == ERROR_NOT_FOUND, "PackageRelativeApplicationIdFromProductId");
     CHECK(pAumidFromProd(guid, &len, buf) == ERROR_NOT_FOUND, "ApplicationUserModelIdFromProductId");
     len = 64;
-    CHECK(pIdFromProd(guid, 0, &len, raw) == ERROR_NOT_FOUND, "PackageIdFromProductId");
-    CHECK(pSidFromProd(guid, &len, raw) == ERROR_NOT_FOUND, "PackageSidFromProductId");
+    CHECK(pIdFromProd(guid, 0, &len, raw, NULL, NULL) == ERROR_NOT_FOUND, "PackageIdFromProductId");
+    CHECK(pSidFromProd(guid, &sid_out) == ERROR_NOT_FOUND && sid_out == NULL, "PackageSidFromProductId");
     CHECK(GetLastError() == 0x79BDFu, "Group 5 APIs preserved LastError");
 }
 

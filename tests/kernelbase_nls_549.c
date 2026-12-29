@@ -268,7 +268,7 @@ static void test_ui_lang_and_indirect_strings(void)
     printf("4. GetUILanguageInfo, LoadStringByReference, SHLoadIndirectStringInternal, LoadStringBaseExW\n");
     typedef BOOL    (WINAPI *guil_t)(DWORD, const WCHAR *, WCHAR *, DWORD *, DWORD *);
     typedef BOOL    (WINAPI *lsbr_t)(DWORD, const WCHAR *, const WCHAR *, WCHAR *, ULONG, const WCHAR *, ULONG *);
-    typedef HRESULT (WINAPI *shli_t)(const WCHAR *, WCHAR *, UINT, void **, DWORD, const WCHAR *);
+    typedef HRESULT (WINAPI *shli_t)(const WCHAR *, WCHAR *, UINT, void **);
     typedef int     (WINAPI *lsbe_t)(HMODULE, UINT, WCHAR *, int, WORD);
 
     guil_t pGUIL = (guil_t)get_k32("GetUILanguageInfo");
@@ -350,7 +350,7 @@ static void test_ui_lang_and_indirect_strings(void)
 
                 memset(sbuf, 0, sizeof(sbuf));
                 SetLastError(0x55BB);
-                HRESULT hr_res = pSHLI(ref_str, sbuf, 128, NULL, 0, NULL);
+                HRESULT hr_res = pSHLI(ref_str, sbuf, 128, NULL);
                 CHECK(hr_res == S_OK && wcscmp(sbuf, res_txt) == 0 && GetLastError() == 0x55BB,
                       "SHLoadIndirectStringInternal real @pe,-101 got '%ls' hr=0x%lx", sbuf, (unsigned long)hr_res);
 
@@ -373,11 +373,11 @@ static void test_ui_lang_and_indirect_strings(void)
 
     /* SHLoadIndirectStringInternal plain + LastError preservation */
     SetLastError(0x55AA);
-    HRESULT hr = pSHLI(L"Direct String", sbuf, 128, NULL, 0, NULL);
+    HRESULT hr = pSHLI(L"Direct String", sbuf, 128, NULL);
     CHECK(hr == S_OK && wcscmp(sbuf, L"Direct String") == 0 && GetLastError() == 0x55AA, "SHLoadIndirectStringInternal plain & LE preserved");
-    hr = pSHLI(L"TooLongString", sbuf, 4, NULL, 0, NULL);
+    hr = pSHLI(L"TooLongString", sbuf, 4, NULL);
     CHECK(hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && wcscmp(sbuf, L"Too") == 0 && GetLastError() == 0x55AA, "SHLoadIndirectStringInternal small buf & LE preserved");
-    hr = pSHLI(NULL, sbuf, 128, NULL, 0, NULL);
+    hr = pSHLI(NULL, sbuf, 128, NULL);
     CHECK(hr == E_INVALIDARG && GetLastError() == 0x55AA, "SHLoadIndirectStringInternal NULL");
 
     /* LoadStringBaseExW missing resource, out-of-range uID (>= 0x10000) & bad pointer */
@@ -584,7 +584,7 @@ static void test_strchr_and_codepage(void)
 {
     printf("8. StrChrNIW, StrChrA_MB, GetCPFileNameFromRegistry, GetCPHashNode, SpecialMBToWC\n");
     typedef WCHAR *(WINAPI *strchrniw_t)(const WCHAR *, WCHAR, UINT);
-    typedef char  *(WINAPI *strchra_mb_t)(const char *, WORD);
+    typedef char  *(WINAPI *strchra_mb_t)(const char *, WORD, DWORD);
     typedef BOOL   (WINAPI *gcpfn_t)(UINT, WCHAR *, ULONG);
     typedef void  *(WINAPI *gcphn_t)(UINT);
     typedef int    (WINAPI *smb2wc_t)(void *, DWORD, const char *, int, WCHAR *, int);
@@ -609,18 +609,18 @@ static void test_strchr_and_codepage(void)
     /* StrChrA_MB (single-byte, sign-extended high byte, and DBCS little-endian if CP 932) */
     const char *as = "Alpha Beta";
     SetLastError(0x3232);
-    CHECK(pMB(as, 'B') == as + 6, "StrChrA_MB match");
-    CHECK(pMB(as, (WORD)(0xFF00u | (unsigned char)'B')) == as + 6, "StrChrA_MB ignores high byte on non-lead char");
-    CHECK(pMB(as, 'Z') == NULL, "StrChrA_MB miss");
-    CHECK(pMB((const char *)(uintptr_t)0x10, 'A') == NULL, "StrChrA_MB bad ptr safe");
+    CHECK(pMB(as, 'B', 0) == as + 6, "StrChrA_MB match");
+    CHECK(pMB(as, (WORD)(0xFF00u | (unsigned char)'B'), 0) == as + 6, "StrChrA_MB ignores high byte on non-lead char");
+    CHECK(pMB(as, 'Z', 0) == NULL, "StrChrA_MB miss");
+    CHECK(pMB((const char *)(uintptr_t)0x10, 'A', 0) == NULL, "StrChrA_MB bad ptr safe");
     if (GetACP() == 932) {
         /* Shift-JIS "SO" = 0x83 0x5C followed by literal '\\' (0x5C) */
         const char sjis[]      = { (char)0x83, (char)0x5C, '\\', 0 };
         const char sjis_only[] = { (char)0x83, (char)0x5C, 'A', 0 };
-        CHECK(pMB(sjis, '\\') == sjis + 2, "StrChrA_MB CP932 skips 0x5C trail byte");
-        CHECK(pMB(sjis, (WORD)(0xFF00u | '\\')) == sjis + 2, "StrChrA_MB CP932 masks high byte on non-lead char");
-        CHECK(pMB(sjis_only, (WORD)(0x83u | (0x5Cu << 8))) == sjis_only, "StrChrA_MB CP932 matches little-endian DBCS WORD");
-        CHECK(pMB(sjis_only, (WORD)(0x5Cu | (0x83u << 8))) == NULL, "StrChrA_MB CP932 rejects reversed DBCS WORD");
+        CHECK(pMB(sjis, '\\', 0) == sjis + 2, "StrChrA_MB CP932 skips 0x5C trail byte");
+        CHECK(pMB(sjis, (WORD)(0xFF00u | '\\'), 0) == sjis + 2, "StrChrA_MB CP932 masks high byte on non-lead char");
+        CHECK(pMB(sjis_only, (WORD)(0x83u | (0x5Cu << 8)), 0) == sjis_only, "StrChrA_MB CP932 matches little-endian DBCS WORD");
+        CHECK(pMB(sjis_only, (WORD)(0x5Cu | (0x83u << 8)), 0) == NULL, "StrChrA_MB CP932 rejects reversed DBCS WORD");
     }
     CHECK(GetLastError() == 0x3232, "StrChrA_MB preserved LE");
 
@@ -665,18 +665,18 @@ static void test_nls_locale_cal_etw_mui_internals(void)
     typedef void  *(WINAPI *gnlhn_t)(const WCHAR *, DWORD);
     typedef int    (WINAPI *glih_t)(void *, DWORD, WCHAR *, int);
     typedef int    (WINAPI *il2n_t)(DWORD, WCHAR *, int, DWORD);
-    typedef BOOL   (WINAPI *iesl_t)(void *, DWORD, LPARAM, BOOL, BOOL);
+    typedef BOOL   (WINAPI *iesl_t)(void *, DWORD, LPARAM, BOOL, BOOL, void *);
     typedef void  *(WINAPI *gcal_t)(void *, DWORD);
-    typedef const WCHAR *(WINAPI *gpcd_t)(void *, DWORD, DWORD);
-    typedef const WCHAR *(WINAPI *gpcda_t)(void *, DWORD, DWORD, DWORD);
+    typedef const WCHAR *(WINAPI *gpcd_t)(void *, DWORD, DWORD, DWORD);
+    typedef const WCHAR *(WINAPI *gpcda_t)(void *, DWORD, DWORD);
     typedef BOOL   (WINAPI *gera_t)(DWORD, DWORD, WCHAR *, DWORD);
     typedef int    (WINAPI *gui_t)(void *, DWORD, WCHAR *, int, BOOL);
-    typedef WORD   (WINAPI *guiw_t)(void *, DWORD);
-    typedef BOOL   (WINAPI *guos_t)(void *, DWORD, WCHAR *, int);
-    typedef BOOL   (WINAPI *guow_t)(void *, DWORD, WORD *);
-    typedef int    (WINAPI *gfdn_t)(const WCHAR *, WCHAR *, int, DWORD);
+    typedef WORD   (WINAPI *guiw_t)(void *, DWORD, DWORD);
+    typedef BOOL   (WINAPI *guos_t)(void *, DWORD, WCHAR *, int, DWORD, void *);
+    typedef BOOL   (WINAPI *guow_t)(void *, DWORD, WORD *, DWORD);
+    typedef const WCHAR *(WINAPI *gfdn_t)(const void *);
     typedef int    (WINAPI *gste_t)(UINT, WCHAR *, int, DWORD);
-    typedef BOOL   (WINAPI *ngacp_t)(DWORD, UINT *, DWORD);
+    typedef BOOL   (WINAPI *ngacp_t)(DWORD, UINT *);
     typedef BOOL   (WINAPI *ncp_t)(const WCHAR *, ULONG);
     typedef BOOL   (WINAPI *ndaep_t)(DWORD, void *, DWORD, const WCHAR *, const WCHAR *, DWORD, DWORD, LPARAM, DWORD);
     typedef void   (WINAPI *neddc_t)(T_EVENT_DATA_DESC *, const void *, ULONG, BYTE);
@@ -684,10 +684,10 @@ static void test_nls_locale_cal_etw_mui_internals(void)
     typedef BOOL   (WINAPI *niudl_t)(void *);
     typedef DWORD  (WINAPI *nul_t)(DWORD, DWORD);
     typedef ULONG  (WINAPI *nwee_t)(ULONGLONG, const void *, ULONG, const void *);
-    typedef void   (WINAPI *nrsc_t)(void);
-    typedef HANDLE (WINAPI *omsc_t)(DWORD);
-    typedef BOOL   (WINAPI *amsc_t)(HANDLE, const WCHAR *, const WCHAR *);
-    typedef BOOL   (WINAPI *gmsc_t)(HANDLE, const WCHAR *, WCHAR *, DWORD *);
+    typedef void   (WINAPI *nrsc_t)(DWORD);
+    typedef HANDLE (WINAPI *omsc_t)(DWORD, void *, void *, void *, void *, void *);
+    typedef BOOL   (WINAPI *amsc_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD);
+    typedef BOOL   (WINAPI *gmsc_t)(HANDLE, const WCHAR *, WCHAR *, DWORD *, DWORD, void *);
 
     ogk_t   pOGK   = (ogk_t)get_kb("OpenGlobalizationUserSettingsKey");
     cgk_t   pCGK   = (cgk_t)get_kb("CloseGlobalizationUserSettingsKey");
@@ -745,15 +745,15 @@ static void test_nls_locale_cal_etw_mui_internals(void)
     CHECK(r == 6 && wcscmp(buf, L"en-US") == 0, "InternalLcidToName(0x0409)='%ls'", buf);
 
     g_enum_loc_count = 0;
-    CHECK(pIESL((void *)enum_loc_w_cb, LCID_INSTALLED, 0, TRUE, FALSE) == TRUE && g_enum_loc_count > 0,
+    CHECK(pIESL((void *)enum_loc_w_cb, LCID_INSTALLED, 0, TRUE, FALSE, NULL) == TRUE && g_enum_loc_count > 0,
           "Internal_EnumSystemLocales invoked callback (%d)", g_enum_loc_count);
 
     /* Calendar internals */
     void *cal = pGCal(locNode, 1);
     CHECK(cal != NULL, "GetCalendar(en-US, 1)");
-    const WCHAR *calStr = pGPCD(locNode, 1, 1);
+    const WCHAR *calStr = pGPCD(locNode, 1, 1, 0);
     CHECK(calStr != NULL && wcscmp(calStr, L"A.D.") == 0, "GetPtrCalData era='%ls'", calStr ? calStr : L"(null)");
-    const WCHAR *mon0 = pGPCDA(locNode, 1, 2, 0);
+    const WCHAR *mon0 = pGPCDA(locNode, 1, 2);
     CHECK(mon0 != NULL && wcslen(mon0) > 0, "GetPtrCalDataArray month[0]='%ls'", mon0 ? mon0 : L"(null)");
     CHECK(pGEra(1, 1, buf, 64) == TRUE && wcscmp(buf, L"A.D.") == 0, "GetEraNameCountedString Gregorian='%ls'", buf);
     CHECK(pGEra(3, 5, buf, 64) == TRUE && wcscmp(buf, L"Reiwa") == 0, "GetEraNameCountedString Japanese='%ls'", buf);
@@ -762,7 +762,7 @@ static void test_nls_locale_cal_etw_mui_internals(void)
     r = pGUI(locNode, LOCALE_SDECIMAL, buf, 64, FALSE);
     CHECK(r > 0 && buf[0] != 0, "GetUserInfo SDECIMAL='%ls'", buf);
     SetLastError(0x4455);
-    WORD cpWord = pGUIW(locNode, LOCALE_IDEFAULTANSICODEPAGE);
+    WORD cpWord = pGUIW(locNode, LOCALE_IDEFAULTANSICODEPAGE, 0);
     CHECK(cpWord == 1252 && GetLastError() == 0x4455, "GetUserInfoWord(en-US, ACP)=%u & LE preserved", (unsigned)cpWord);
 
     /* Write temporary override under HKCU\Control Panel\International (save & restore cleanly) */
@@ -776,9 +776,9 @@ static void test_nls_locale_cal_etw_mui_internals(void)
         const WCHAR *ov_dig = L"3";
         RegSetValueExW(hk, L"sDecimal", 0, REG_SZ, (const BYTE *)ov_dec, (DWORD)((wcslen(ov_dec) + 1) * sizeof(WCHAR)));
         RegSetValueExW(hk, L"iDigits", 0, REG_SZ, (const BYTE *)ov_dig, (DWORD)((wcslen(ov_dig) + 1) * sizeof(WCHAR)));
-        CHECK(pGUOS(locNode, LOCALE_SDECIMAL, buf, 64) == TRUE && wcscmp(buf, L",") == 0, "GetUserOverrideString got '%ls'", buf);
+        CHECK(pGUOS(locNode, LOCALE_SDECIMAL, buf, 64, 0, NULL) == TRUE && wcscmp(buf, L",") == 0, "GetUserOverrideString got '%ls'", buf);
         WORD ov_w = 0;
-        CHECK(pGUOW(locNode, LOCALE_IDIGITS, &ov_w) == TRUE && ov_w == 3, "GetUserOverrideWord got %u", (unsigned)ov_w);
+        CHECK(pGUOW(locNode, LOCALE_IDIGITS, &ov_w, 0) == TRUE && ov_w == 3, "GetUserOverrideWord got %u", (unsigned)ov_w);
         DWORD ov_num = 0;
         CHECK(pGUI(locNode, LOCALE_IDIGITS | LOCALE_RETURN_NUMBER, (WCHAR *)&ov_num, 2, TRUE) == 2 && ov_num == 3,
               "GetUserInfo LOCALE_RETURN_NUMBER override got %lu", (unsigned long)ov_num);
@@ -789,13 +789,13 @@ static void test_nls_locale_cal_etw_mui_internals(void)
         RegCloseKey(hk);
     }
 
-    r = pGFDN(L"en-US", buf, 128, 0);
-    CHECK(r > 0 && wcslen(buf) > 0, "GetFallbackDisplayName='%ls'", buf);
+    const WCHAR *fdn = pGFDN(L"en-US");
+    CHECK(fdn != NULL && wcslen(fdn) > 0, "GetFallbackDisplayName='%ls'", fdn ? fdn : L"(null)");
     SetLastError(0);
     CHECK(pGSTE(65001, buf, 64, 0) == 0 && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND, "GetStringTableEntry missing id");
 
     UINT acp = 0;
-    CHECK(pNGACP(0x0409, &acp, 0) == TRUE && acp == 1252, "NlsGetACPFromLocale(0x0409)=%u", acp);
+    CHECK(pNGACP(0x0409, &acp) == TRUE && acp == 1252, "NlsGetACPFromLocale(0x0409)=%u", acp);
 
     /* NLS Policy, Dispatch, ETW, Cache Update Count */
     CHECK(pNCP(L"NonExistentKB4Policy", 0) == FALSE, "NlsCheckPolicy absent policy");
@@ -819,24 +819,24 @@ static void test_nls_locale_cal_etw_mui_internals(void)
     CHECK(pNIUDL(NULL) == TRUE && GetLastError() == 0x6677, "NlsIsUserDefaultLocale(NULL) == TRUE");
 
     /* MUI String Cache + NotifyRedirectedStringChange invalidation */
-    HANDLE hCache = pOMSC(0);
+    HANDLE hCache = pOMSC(0, NULL, NULL, NULL, NULL, NULL);
     CHECK(hCache != NULL, "_OpenMuiStringCache returned opaque handle");
-    CHECK(pAMSC(hCache, L"@shell32.dll,-1", L"Desktop") == TRUE, "_AddMUIStringToCache");
+    CHECK(pAMSC(hCache, L"@shell32.dll,-1", L"Desktop", 0) == TRUE, "_AddMUIStringToCache");
     DWORD mcch = 64;
-    CHECK(pGMSC(hCache, L"@shell32.dll,-1", buf, &mcch) == TRUE && wcscmp(buf, L"Desktop") == 0 && mcch == 8,
+    CHECK(pGMSC(hCache, L"@shell32.dll,-1", buf, &mcch, 0, NULL) == TRUE && wcscmp(buf, L"Desktop") == 0 && mcch == 8,
           "_GetMUIStringFromCache hit '%ls' (%lu)", buf, (unsigned long)mcch);
     DWORD small_mcch = 2;
     SetLastError(0);
-    CHECK(pGMSC(hCache, L"@shell32.dll,-1", buf, &small_mcch) == FALSE && GetLastError() == ERROR_INSUFFICIENT_BUFFER && small_mcch == 8,
+    CHECK(pGMSC(hCache, L"@shell32.dll,-1", buf, &small_mcch, 0, NULL) == FALSE && GetLastError() == ERROR_INSUFFICIENT_BUFFER && small_mcch == 8,
           "_GetMUIStringFromCache small buf");
 
     ULONG c_before = pNGCUC();
     SetLastError(0x7788);
-    pNRSC();
+    pNRSC(0);
     CHECK(pNGCUC() == c_before + 1 && GetLastError() == 0x7788, "NotifyRedirectedStringChange bumps count & preserves LE");
     mcch = 64;
     SetLastError(0);
-    CHECK(pGMSC(hCache, L"@shell32.dll,-1", buf, &mcch) == FALSE && GetLastError() == ERROR_FILE_NOT_FOUND,
+    CHECK(pGMSC(hCache, L"@shell32.dll,-1", buf, &mcch, 0, NULL) == FALSE && GetLastError() == ERROR_FILE_NOT_FOUND,
           "NotifyRedirectedStringChange cleared MUI cache");
 }
 

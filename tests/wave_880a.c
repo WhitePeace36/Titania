@@ -183,12 +183,12 @@ static void test_cfgmgr32_fault_safety(void)
 }
 
 typedef HANDLE (WINAPI *pTestCreate)(DWORD, DWORD, DWORD, DWORD, const void *, void *);
-typedef HANDLE (WINAPI *pTestOpen)(DWORD, DWORD, DWORD, void *);
+typedef HANDLE (WINAPI *pTestOpen)(DWORD, DWORD, DWORD, DWORD *, void *);
 typedef void   (WINAPI *pTestClose)(HANDLE);
 typedef HANDLE (WINAPI *pOpenStateExplicit)(HANDLE, const WCHAR *);
 typedef BOOL   (WINAPI *pCloseState)(HANDLE);
-typedef HANDLE (WINAPI *pCreateStateLock)(HANDLE, const WCHAR *);
-typedef BOOL   (WINAPI *pAcquireStateLock)(HANDLE, DWORD);
+typedef HANDLE (WINAPI *pCreateStateLock)(HANDLE);
+typedef BOOL   (WINAPI *pAcquireStateLock)(HANDLE, DWORD, DWORD);
 typedef BOOL   (WINAPI *pReleaseStateLock)(HANDLE);
 typedef BOOL   (WINAPI *pCloseStateLock)(HANDLE);
 
@@ -203,7 +203,7 @@ static DWORD WINAPI state_lock_contender(LPVOID p)
 {
     struct state_lock_arg *a = (struct state_lock_arg *)p;
     SetLastError(0);
-    a->ok = a->fn_acq(a->hlock, 40);
+    a->ok = a->fn_acq(a->hlock, 40, 0);
     a->err = GetLastError();
     return 0;
 }
@@ -225,13 +225,13 @@ static void test_kernelbase_state(void)
         void *ro = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
         if (ro) {
             /* Must not fault or wedge g_test_lock */
-            HANDLE hro = fnTestOpen(0x880A01u, 0, 0, ro);
+            HANDLE hro = fnTestOpen(0x880A01u, 0, 0, NULL, ro);
             CHECK(hro == ht, "TestOpen with RO guidOut safe");
-            HANDLE hbad = fnTestOpen(0x880A01u, 0, 0, (void *)(uintptr_t)0x1000);
+            HANDLE hbad = fnTestOpen(0x880A01u, 0, 0, NULL, (void *)(uintptr_t)0x1000);
             CHECK(hbad == ht, "TestOpen with unmapped guidOut safe");
             VirtualFree(ro, 0, MEM_RELEASE);
         }
-        HANDLE hok = fnTestOpen(0x880A01u, 0, 0, g2);
+        HANDLE hok = fnTestOpen(0x880A01u, 0, 0, NULL, g2);
         CHECK(hok == ht && memcmp(g1, g2, 16) == 0, "TestOpen valid guidOut after RO probe");
         fnTestClose(ht);
     }
@@ -248,10 +248,10 @@ static void test_kernelbase_state(void)
         HANDLE hst = fnOpenSt(NULL, L"Titania.Wave880A_1234567890abc");
         CHECK(hst != NULL, "OpenStateExplicit");
         if (hst) {
-            HANDLE hlk = fnCreateLk(hst, L"w880a_lock");
+            HANDLE hlk = fnCreateLk(hst);
             CHECK(hlk != NULL, "CreateStateLock");
             if (hlk) {
-                CHECK(fnAcqLk(hlk, 1000), "AcquireStateLock owner");
+                CHECK(fnAcqLk(hlk, 1000, 0), "AcquireStateLock owner");
                 struct state_lock_arg arg = { fnAcqLk, hlk, TRUE, 0 };
                 HANDLE th = CreateThread(NULL, 0, state_lock_contender, &arg, 0, NULL);
                 CHECK(th != NULL, "CreateThread state_lock_contender");

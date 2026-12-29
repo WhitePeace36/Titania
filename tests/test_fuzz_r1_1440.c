@@ -184,7 +184,7 @@ static void test_state(HMODULE kb) {
     typedef HANDLE (WINAPI *open_state_t)(void);
     typedef HANDLE (WINAPI *open_state_exp_t)(HANDLE, LPCWSTR);
     typedef BOOL   (WINAPI *close_state_t)(HANDLE);
-    typedef BOOL   (WINAPI *get_ver_t)(HANDLE, UINT32 *);
+    typedef BOOL   (WINAPI *get_ver_t)(HANDLE, UINT32 *, void *);
     typedef BOOL   (WINAPI *set_ver_t)(HANDLE, UINT32);
 
     open_state_t     pOpen    = (open_state_t)(void *)get_proc(kb, "OpenState");
@@ -204,7 +204,7 @@ static void test_state(HMODULE kb) {
     CHECK(h1 != NULL, "OpenStateExplicit failed");
     if (h1) {
         UINT32 v = 0;
-        CHECK(pSetVer(h1, 77u) && pGetVer(h1, &v) && v == 77u, "StateVersion roundtrip");
+        CHECK(pSetVer(h1, 77u) && pGetVer(h1, &v, NULL) && v == 77u, "StateVersion roundtrip");
         CHECK(pClose(h1), "CloseState(h1)");
         CHECK(!pClose(h1) && GetLastError() == ERROR_INVALID_HANDLE, "CloseState double close");
     }

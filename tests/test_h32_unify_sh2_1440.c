@@ -597,7 +597,7 @@ typedef HANDLE (WINAPI *pOpenStateExplicit)(HANDLE, LPCWSTR);
 typedef BOOL (WINAPI *pCloseState)(HANDLE);
 typedef HANDLE (WINAPI *pCreateStateContainer)(HANDLE, DWORD, LPCWSTR, DWORD);
 typedef BOOL (WINAPI *pCloseStateContainer)(HANDLE);
-typedef BOOL (WINAPI *pWriteStateContainerValue)(HANDLE, LPCWSTR, DWORD, const void *, UINT32);
+typedef BOOL (WINAPI *pWriteStateContainerValue)(HANDLE, LPCWSTR, DWORD, const void *, UINT32, DWORD);
 typedef BOOL (WINAPI *pReadStateContainerValue)(HANDLE, LPCWSTR, DWORD *, void *, UINT32 *);
 
 static void test_kernelbase_state(void)
@@ -625,7 +625,7 @@ static void test_kernelbase_state(void)
     CHECK(hc != NULL, "CreateStateContainer err=%lu", GetLastError());
     if (hc) {
         const BYTE payload[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-        CHECK(fWrite(hc, L"Val1", 12 /* Bytes */, payload, sizeof payload),
+        CHECK(fWrite(hc, L"Val1", 12 /* Bytes */, payload, sizeof payload, 0),
               "WriteStateContainerValue err=%lu", GetLastError());
         BYTE out[16];
         UINT32 sz = sizeof out;

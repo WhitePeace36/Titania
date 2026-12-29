@@ -1768,9 +1768,10 @@ static WINAPI int tt_SpecialMBToWC(void *pHashNode, DWORD dwFlags,
     return pMB(cp, dwFlags, lpMultiByteStr, cbMultiByte, lpWideCharStr, cchWideChar);
 }
 
-static WINAPI char *tt_StrChrA_MB(const char *pszStart, WORD wMatch)
+static WINAPI char *tt_StrChrA_MB(const char *pszStart, WORD wMatch, DWORD dwFlags)
 {
     SaveLastError save_le;
+    (void)dwFlags;
     if (!pszStart) return nullptr;
     const cp_table *tbl = tt_cp_find(tt_acp);
     bool dbcs = tbl && tbl->maxchar > 1;
@@ -1921,8 +1922,9 @@ static WINAPI int tt_InternalLcidToName(DWORD lcid, WCHAR *lpName, int cchName, 
 }
 
 static WINAPI BOOL tt_Internal_EnumSystemLocales(void *lpLocaleEnumProc, DWORD dwFlags, LPARAM lParam,
-                                                 BOOL fUnicode, BOOL fEx)
+                                                 BOOL fUnicode, BOOL fEx, void *lpReserved)
 {
+    (void)lpReserved;
     if (!lpLocaleEnumProc) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1984,8 +1986,9 @@ static WINAPI void *tt_GetCalendar(void *pLocaleHashNode, DWORD CalId)
     return res;
 }
 
-static WINAPI const WCHAR *tt_GetPtrCalData(void *pLocaleHashNode, DWORD CalId, DWORD CalDataOffset)
+static WINAPI const WCHAR *tt_GetPtrCalData(void *pLocaleHashNode, DWORD CalId, DWORD CalDataOffset, DWORD dwFlags)
 {
+    (void)dwFlags;
     bool valid = false;
     const tt_nls_locale *loc = locale_from_hash_node(pLocaleHashNode, &valid);
     if (!valid || !loc || CalId == 0 || CalId > 23u) {
@@ -2018,8 +2021,9 @@ static WINAPI const WCHAR *tt_GetPtrCalData(void *pLocaleHashNode, DWORD CalId, 
 }
 
 static WINAPI const WCHAR *tt_GetPtrCalDataArray(void *pLocaleHashNode, DWORD CalId,
-                                                 DWORD CalDataOffset, DWORD Index)
+                                                 DWORD CalDataOffset)
 {
+    const DWORD Index = 0;
     bool valid = false;
     const tt_nls_locale *loc = locale_from_hash_node(pLocaleHashNode, &valid);
     if (!valid || !loc || CalId == 0 || CalId > 23u) {
@@ -2124,8 +2128,11 @@ static const char16_t *intl_reg_value_for_lctype(DWORD lctype)
     }
 }
 
-static WINAPI BOOL tt_GetUserOverrideString(void *pLocaleHashNode, DWORD LCType, WCHAR *lpData, int cchData)
+static WINAPI BOOL tt_GetUserOverrideString(void *pLocaleHashNode, DWORD LCType, WCHAR *lpData,
+                                            int cchData, DWORD dwFlags, void *pReserved)
 {
+    (void)dwFlags;
+    (void)pReserved;
     bool valid = false;
     const tt_nls_locale *loc = locale_from_hash_node(pLocaleHashNode, &valid);
     if (!valid || !loc || cchData < 0 || (cchData > 0 && !lpData)) {
@@ -2156,8 +2163,9 @@ static WINAPI BOOL tt_GetUserOverrideString(void *pLocaleHashNode, DWORD LCType,
     return TRUE;
 }
 
-static WINAPI BOOL tt_GetUserOverrideWord(void *pLocaleHashNode, DWORD LCType, WORD *pwOut)
+static WINAPI BOOL tt_GetUserOverrideWord(void *pLocaleHashNode, DWORD LCType, WORD *pwOut, DWORD dwFlags)
 {
+    (void)dwFlags;
     bool valid = false;
     const tt_nls_locale *loc = locale_from_hash_node(pLocaleHashNode, &valid);
     if (!valid || !loc || !pwOut) {
@@ -2250,9 +2258,10 @@ static WINAPI int tt_GetUserInfo(void *pLocaleHashNode, DWORD LCType, WCHAR *lpD
     return query_locale_info_checked(loc, LCType, lpData, cchData);
 }
 
-static WINAPI WORD tt_GetUserInfoWord(void *pLocaleHashNode, DWORD LCType)
+static WINAPI WORD tt_GetUserInfoWord(void *pLocaleHashNode, DWORD LCType, DWORD dwFlags)
 {
     SaveLastError save_le;
+    (void)dwFlags;
     bool valid = false;
     const tt_nls_locale *loc = locale_from_hash_node(pLocaleHashNode, &valid);
     if (!valid || !loc) return 0;
@@ -2263,34 +2272,27 @@ static WINAPI WORD tt_GetUserInfoWord(void *pLocaleHashNode, DWORD LCType)
     return 0;
 }
 
-static WINAPI int tt_GetFallbackDisplayName(const WCHAR *lpLocaleName, WCHAR *lpDisplayName,
-                                            int cchDisplayName, DWORD dwFlags)
+static WINAPI const WCHAR *tt_GetFallbackDisplayName(const void *pLocaleOrName)
 {
-    (void)dwFlags;
-    if (cchDisplayName < 0 || (cchDisplayName > 0 && !lpDisplayName)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if (cchDisplayName > 0 && !tt_probe_write(lpDisplayName, (size_t)cchDisplayName * sizeof(WCHAR))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return 0;
-    }
-
     const tt_nls_locale *loc = nullptr;
-    if (!lpLocaleName) {
+    if (!pLocaleOrName) {
         loc = tt_nls_user();
     } else {
-        std::u16string lname;
-        DWORD perr = 0;
-        if (!probe_copy_wstr(lpLocaleName, lname, 128, &perr)) {
-            tt_set_last_error(perr);
-            return 0;
+        bool valid = false;
+        loc = locale_from_hash_node(const_cast<void *>(pLocaleOrName), &valid);
+        if (!valid || !loc) {
+            std::u16string lname;
+            DWORD perr = 0;
+            if (!probe_copy_wstr(reinterpret_cast<const WCHAR *>(pLocaleOrName), lname, 128, &perr)) {
+                tt_set_last_error(perr);
+                return nullptr;
+            }
+            loc = tt_nls_from_name(reinterpret_cast<const WCHAR *>(lname.c_str()));
         }
-        loc = tt_nls_from_name(reinterpret_cast<const WCHAR *>(lname.c_str()));
     }
     if (!loc) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return nullptr;
     }
 
     WCHAR tmp[256]{};
@@ -2305,13 +2307,10 @@ static WINAPI int tt_GetFallbackDisplayName(const WCHAR *lpLocaleName, WCHAR *lp
         tmp[len] = 0;
         r = (int)len + 1;
     }
-    if (cchDisplayName == 0) return r;
-    if (cchDisplayName < r) {
-        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    memcpy(lpDisplayName, tmp, (size_t)r * sizeof(WCHAR));
-    return r;
+    std::u16string val(reinterpret_cast<const char16_t *>(tmp), (r > 0) ? (size_t)(r - 1) : 0);
+    WCHAR *g = intern_guest_wstr(val);
+    if (!g) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return g;
 }
 
 static WINAPI int tt_GetStringTableEntry(UINT uID, WCHAR *lpBuffer, int cchBuffer, DWORD dwFlags)
@@ -2350,9 +2349,8 @@ static WINAPI int tt_GetStringTableEntry(UINT uID, WCHAR *lpBuffer, int cchBuffe
     return copy_n;
 }
 
-static WINAPI BOOL tt_NlsGetACPFromLocale(DWORD lcid, UINT *pAcpOut, DWORD dwFlags)
+static WINAPI BOOL tt_NlsGetACPFromLocale(DWORD lcid, UINT *pAcpOut)
 {
-    (void)dwFlags;
     if (!pAcpOut) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2530,9 +2528,10 @@ static WINAPI ULONG tt_NlsWriteEtwEvent(ULONGLONG EventId, const void *EventDesc
     return ERROR_SUCCESS;
 }
 
-static WINAPI void tt_NotifyRedirectedStringChange(void)
+static WINAPI void tt_NotifyRedirectedStringChange(DWORD dwFlags)
 {
     SaveLastError save_le;
+    (void)dwFlags;
     g_nls_cache_update_count.fetch_add(1, std::memory_order_acq_rel);
     clear_mui_string_cache();
 }
@@ -2578,11 +2577,9 @@ static WINAPI int tt_LoadStringBaseExW(HMODULE hModule, UINT uID, WCHAR *lpBuffe
 }
 
 static WINAPI HRESULT tt_SHLoadIndirectStringInternal(const WCHAR *pszSource, WCHAR *pszOutBuf,
-                                                      UINT cchOutBuf, void **ppvReserved,
-                                                      DWORD dwFlags, const WCHAR *pszDirectory)
+                                                      UINT cchOutBuf, void **ppvReserved)
 {
     SaveLastError save_le;
-    (void)dwFlags;
     if (!pszSource || !pszOutBuf || cchOutBuf == 0) return E_INVALIDARG;
     if ((size_t)cchOutBuf > SIZE_MAX / sizeof(WCHAR)) return E_INVALIDARG;
     if (!tt_probe_write(pszOutBuf, (size_t)cchOutBuf * sizeof(WCHAR))) return hr_from_win32_kb4(ERROR_NOACCESS);
@@ -2592,13 +2589,12 @@ static WINAPI HRESULT tt_SHLoadIndirectStringInternal(const WCHAR *pszSource, WC
     }
 
     DWORD perr = 0;
-    std::u16string src, dir;
+    std::u16string src;
     if (!probe_copy_wstr(pszSource, src, 32768, &perr)) return hr_from_win32_kb4(perr);
-    if (pszDirectory && !probe_copy_wstr(pszDirectory, dir, 32768, &perr)) return hr_from_win32_kb4(perr);
 
     std::u16string resolved;
     DWORD rerr = 0;
-    if (!resolve_indirect_string_impl(src, pszDirectory ? &dir : nullptr, 0, resolved, &rerr)) {
+    if (!resolve_indirect_string_impl(src, nullptr, 0, resolved, &rerr)) {
         pszOutBuf[0] = 0;
         return hr_from_win32_kb4(rerr ? rerr : ERROR_FILE_NOT_FOUND);
     }
@@ -2614,9 +2610,10 @@ static WINAPI HRESULT tt_SHLoadIndirectStringInternal(const WCHAR *pszSource, WC
     return S_OK;
 }
 
-static WINAPI HANDLE tt__OpenMuiStringCache(DWORD dwFlags)
+static WINAPI HANDLE tt__OpenMuiStringCache(DWORD dwFlags, void *pArg2, void *pArg3,
+                                            void *pArg4, void *pArg5, void *pArg6)
 {
-    (void)dwFlags;
+    (void)dwFlags; (void)pArg2; (void)pArg3; (void)pArg4; (void)pArg5; (void)pArg6;
     tt::ScopedLock lk(g_mui_cache_lock);
     constexpr uint32_t max_idx = (0x7FFFFFFCu - MUI_CACHE_BASE_KB4) >> 2;
     if (g_mui_handle_count >= max_idx) {
@@ -2627,8 +2624,10 @@ static WINAPI HANDLE tt__OpenMuiStringCache(DWORD dwFlags)
     return (HANDLE)(uintptr_t)(MUI_CACHE_BASE_KB4 + (idx << 2));
 }
 
-static WINAPI BOOL tt__AddMUIStringToCache(HANDLE hCache, const WCHAR *pszKey, const WCHAR *pszValue)
+static WINAPI BOOL tt__AddMUIStringToCache(HANDLE hCache, const WCHAR *pszKey,
+                                           const WCHAR *pszValue, DWORD dwFlags)
 {
+    (void)dwFlags;
     if (!is_valid_mui_cache_handle(hCache)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
@@ -2655,8 +2654,10 @@ static WINAPI BOOL tt__AddMUIStringToCache(HANDLE hCache, const WCHAR *pszKey, c
 }
 
 static WINAPI BOOL tt__GetMUIStringFromCache(HANDLE hCache, const WCHAR *pszKey,
-                                             WCHAR *pszOut, DWORD *pcchOut)
+                                             WCHAR *pszOut, DWORD *pcchOut,
+                                             DWORD dwFlags, void *pReserved)
 {
+    (void)dwFlags; (void)pReserved;
     if (!is_valid_mui_cache_handle(hCache)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
@@ -4022,8 +4023,9 @@ static WINAPI HRESULT_W705 tt_WerUnregisterExcludedMemoryBlock(const void *addr)
 /* ---- 6. KB-only NLS / Time / Console / Comm / DiskSpaceWCOS (12 APIs) ---- */
 /* SetThreadPreferredUILanguages2 / RestoreThreadPreferredUILanguages: kernel32_ext.cpp (the thread language state) */
 
-static WINAPI LONG tt_QueryGlobalizationUserSettingsStatus(DWORD *status)
+static WINAPI LONG tt_QueryGlobalizationUserSettingsStatus(DWORD flags, DWORD *status)
 {
+    (void)flags;
     if (!status || !tt_mem_writable(status, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     *status = 0;
     return ERROR_SUCCESS;
@@ -4118,8 +4120,10 @@ static WINAPI HANDLE tt_OpenCommPort(ULONG uPortNumber, DWORD dwDesiredAccess, D
     return cf(name, dwDesiredAccess, 0, nullptr, 3 /* OPEN_EXISTING */, dwFlagsAndAttributes, nullptr);
 }
 
-static WINAPI BOOL tt_GetDiskSpaceInformationWCOS(const WCHAR *rootPath, void *diskSpaceInfo)
+static WINAPI BOOL tt_GetDiskSpaceInformationWCOS(const WCHAR *rootPath, void *diskSpaceInfo,
+                                                  void *reserved1, void *reserved2)
 {
+    (void)reserved1; (void)reserved2;
     static void *s_;
     auto fn = (BOOL (WINAPI *)(const WCHAR *, void *))tt_cached_builtin(&s_, "kernel32", "GetDiskSpaceInformationW");
     return fn ? fn(rootPath, diskSpaceInfo) : FALSE;

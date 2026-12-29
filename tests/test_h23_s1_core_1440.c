@@ -666,14 +666,14 @@ static void test_h23_s1_10_no_caps(HMODULE nt, HMODULE kb)
         free(arr);
     }
 
-    typedef HRESULT (WINAPI *pAppxCap_t)(const WCHAR *, UINT32, void *, UINT32, void *);
+    typedef HRESULT (WINAPI *pAppxCap_t)(const WCHAR *, UINT32, void *, DWORD);
     pAppxCap_t pAppxCap = (pAppxCap_t)(void *)GetProcAddress(kb, "AppXUpdatePackageCapabilities");
     if (pAppxCap) {
         const UINT32 CAP_N = 4100u;
         void **caps = (void **)calloc(CAP_N, sizeof(void *));
         CHECK(caps != NULL, "H23-S1-10: alloc 4100 cap ptrs");
         if (caps) {
-            HRESULT hr = pAppxCap(L"NonExistentPkg_H23_S1_10", CAP_N, caps, 0, NULL);
+            HRESULT hr = pAppxCap(L"NonExistentPkg_H23_S1_10", CAP_N, caps, 0);
             CHECK(hr != E_INVALIDARG, "H23-S1-10: AppXUpdatePackageCapabilities(4100) not capped at 4096 (hr=0x%lx)", (unsigned long)hr);
             free(caps);
         }

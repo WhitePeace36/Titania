@@ -915,8 +915,8 @@ static void test_appmodel(void)
         (LONG (WINAPI *)(const PKG_ID_A_t *, UINT32 *, char *))GetProcAddress(hkb, "PackageFullNameFromIdA");
     LONG (WINAPI *pFamFromIdA)(const PKG_ID_A_t *, UINT32 *, char *) =
         (LONG (WINAPI *)(const PKG_ID_A_t *, UINT32 *, char *))GetProcAddress(hkb, "PackageFamilyNameFromIdA");
-    LONG (WINAPI *pUpdStatSid)(const void *, const WCHAR *, UINT32) =
-        (LONG (WINAPI *)(const void *, const WCHAR *, UINT32))GetProcAddress(hkb, "UpdatePackageStatusForUserSid");
+    LONG (WINAPI *pUpdStatSid)(const void *, const WCHAR *, UINT32, UINT32) =
+        (LONG (WINAPI *)(const void *, const WCHAR *, UINT32, UINT32))GetProcAddress(hkb, "UpdatePackageStatusForUserSid");
     LONG (WINAPI *pGetStatSid)(const void *, const WCHAR *, UINT32 *) =
         (LONG (WINAPI *)(const void *, const WCHAR *, UINT32 *))GetProcAddress(hkb, "GetPackageStatusForUserSid");
 
@@ -1001,9 +1001,9 @@ static void test_appmodel(void)
     /* StatusForUserSid persistence */
     const WCHAR *spkg = L"Titania.EdgePkg_1.0.0.0_x64__8wekyb3d8bbwe";
     UINT32 st_val = 0;
-    CHECK(pUpdStatSid(NULL, spkg, 0x10u) == ERROR_SUCCESS, "UpdatePackageStatusForUserSid");
+    CHECK(pUpdStatSid(NULL, spkg, 0x10u, 0) == ERROR_SUCCESS, "UpdatePackageStatusForUserSid");
     CHECK(pGetStatSid(NULL, spkg, &st_val) == ERROR_SUCCESS && st_val == 0x10u, "GetPackageStatusForUserSid persisted=0x%x", st_val);
-    CHECK(pUpdStatSid(NULL, spkg, 0u) == ERROR_SUCCESS, "UpdatePackageStatusForUserSid reset");
+    CHECK(pUpdStatSid(NULL, spkg, 0u, 0) == ERROR_SUCCESS, "UpdatePackageStatusForUserSid reset");
 }
 
 int main(void)

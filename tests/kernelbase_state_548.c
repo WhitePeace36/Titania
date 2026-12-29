@@ -98,7 +98,7 @@ static void WINAPI on_bem_free(void *iface)
 
 typedef struct {
     HANDLE lock;
-    BOOL (WINAPI *pAcquire)(HANDLE, DWORD);
+    BOOL (WINAPI *pAcquire)(HANDLE, DWORD, DWORD);
     DWORD timeout_ms;
     HANDLE started_ev;
     BOOL acquired;
@@ -110,7 +110,7 @@ static DWORD WINAPI lock_contender_thread(LPVOID param)
     LOCK_TEST_ARG *a = (LOCK_TEST_ARG *)param;
     if (a->started_ev) SetEvent(a->started_ev);
     SetLastError(0);
-    a->acquired = a->pAcquire(a->lock, a->timeout_ms);
+    a->acquired = a->pAcquire(a->lock, a->timeout_ms, 0);
     a->err = GetLastError();
     return 0;
 }
@@ -190,7 +190,7 @@ static void test_state_repository(void)
     HANDLE (WINAPI *pOpenStateForSidStr)(LPCWSTR, LPCWSTR) = get_kb("OpenStateExplicitForUserSidString");
     BOOL   (WINAPI *pCloseState)(HANDLE) = get_kb("CloseState");
     BOOL   (WINAPI *pResetState)(HANDLE) = get_kb("ResetState");
-    BOOL   (WINAPI *pGetVer)(HANDLE, UINT32 *) = get_kb("GetStateVersion");
+    BOOL   (WINAPI *pGetVer)(HANDLE, UINT32 *, void *) = get_kb("GetStateVersion");
     BOOL   (WINAPI *pSetVer)(HANDLE, UINT32) = get_kb("SetStateVersion");
     BOOL   (WINAPI *pGetFolder)(HANDLE, DWORD, LPWSTR, UINT32 *) = get_kb("GetStateFolder");
     BOOL   (WINAPI *pGetRoot)(HANDLE, LPWSTR, UINT32 *) = get_kb("GetStateRootFolder");
@@ -206,39 +206,39 @@ static void test_state_repository(void)
     HANDLE (WINAPI *pCreateCtr)(HANDLE, DWORD, LPCWSTR, DWORD) = get_kb("CreateStateContainer");
     HANDLE (WINAPI *pCreateSub)(HANDLE, LPCWSTR, DWORD) = get_kb("CreateStateSubcontainer");
     BOOL   (WINAPI *pCloseCtr)(HANDLE) = get_kb("CloseStateContainer");
-    BOOL   (WINAPI *pDeleteCtr)(HANDLE, DWORD, LPCWSTR) = get_kb("DeleteStateContainer");
+    BOOL   (WINAPI *pDeleteCtr)(HANDLE, LPCWSTR) = get_kb("DeleteStateContainer");
     HANDLE (WINAPI *pDupCtr)(HANDLE) = get_kb("DuplicateStateContainerHandle");
     BOOL   (WINAPI *pGetDepth)(HANDLE, UINT32 *) = get_kb("GetStateContainerDepth");
     BOOL   (WINAPI *pQueryCreated)(HANDLE, BOOL *) = get_kb("QueryStateContainerCreatedNew");
-    BOOL   (WINAPI *pWriteVal)(HANDLE, LPCWSTR, DWORD, const void *, UINT32) = get_kb("WriteStateContainerValue");
+    BOOL   (WINAPI *pWriteVal)(HANDLE, LPCWSTR, DWORD, const void *, UINT32, DWORD) = get_kb("WriteStateContainerValue");
     BOOL   (WINAPI *pReadVal)(HANDLE, LPCWSTR, DWORD *, void *, UINT32 *) = get_kb("ReadStateContainerValue");
     BOOL   (WINAPI *pDelVal)(HANDLE, LPCWSTR) = get_kb("DeleteStateContainerValue");
-    BOOL   (WINAPI *pQueryItem)(HANDLE, LPCWSTR, DWORD *, DWORD *, UINT32 *) = get_kb("QueryStateContainerItemInfo");
+    BOOL   (WINAPI *pQueryItem)(HANDLE, LPCWSTR, DWORD *) = get_kb("QueryStateContainerItemInfo");
     BOOL   (WINAPI *pEnumItems)(HANDLE, DWORD, void *, UINT32 *) = get_kb("EnumerateStateContainerItems");
 
     HANDLE (WINAPI *pCreateAtom)(HANDLE, LPCWSTR) = get_kb("CreateStateAtom");
     HANDLE (WINAPI *pOpenAtom)(HANDLE, LPCWSTR) = get_kb("OpenStateAtom");
     BOOL   (WINAPI *pCloseAtom)(HANDLE) = get_kb("CloseStateAtom");
-    BOOL   (WINAPI *pCommitAtom)(HANDLE) = get_kb("CommitStateAtom");
+    BOOL   (WINAPI *pCommitAtom)(HANDLE, DWORD, void *) = get_kb("CommitStateAtom");
     BOOL   (WINAPI *pWriteAtom)(HANDLE, LPCWSTR, DWORD, const void *, UINT32) = get_kb("WriteStateAtomValue");
     BOOL   (WINAPI *pReadAtom)(HANDLE, LPCWSTR, DWORD *, void *, UINT32 *) = get_kb("ReadStateAtomValue");
     BOOL   (WINAPI *pDelAtom)(HANDLE, LPCWSTR) = get_kb("DeleteStateAtomValue");
-    BOOL   (WINAPI *pQueryAtom)(HANDLE, LPCWSTR, DWORD *, UINT32 *) = get_kb("QueryStateAtomValueInfo");
+    BOOL   (WINAPI *pQueryAtom)(HANDLE, LPCWSTR, DWORD *) = get_kb("QueryStateAtomValueInfo");
     BOOL   (WINAPI *pEnumAtom)(HANDLE, void *, UINT32 *) = get_kb("EnumerateStateAtomValues");
 
-    BOOL   (WINAPI *pRegLock)(HANDLE, LPCWSTR) = get_kb("RegisterStateLock");
+    BOOL   (WINAPI *pRegLock)(HANDLE) = get_kb("RegisterStateLock");
     BOOL   (WINAPI *pUnregLock)(HANDLE, LPCWSTR) = get_kb("UnregisterStateLock");
-    HANDLE (WINAPI *pCreateLock)(HANDLE, LPCWSTR) = get_kb("CreateStateLock");
-    BOOL   (WINAPI *pAcquireLock)(HANDLE, DWORD) = get_kb("AcquireStateLock");
+    HANDLE (WINAPI *pCreateLock)(HANDLE) = get_kb("CreateStateLock");
+    BOOL   (WINAPI *pAcquireLock)(HANDLE, DWORD, DWORD) = get_kb("AcquireStateLock");
     BOOL   (WINAPI *pReleaseLock)(HANDLE) = get_kb("ReleaseStateLock");
     BOOL   (WINAPI *pCloseLock)(HANDLE) = get_kb("CloseStateLock");
 
     BOOL   (WINAPI *pRegNotif)(HANDLE, LPCWSTR) = get_kb("RegisterStateChangeNotification");
-    BOOL   (WINAPI *pUnregNotif)(HANDLE, LPCWSTR) = get_kb("UnregisterStateChangeNotification");
-    BOOL   (WINAPI *pCheckNotif)(HANDLE, LPCWSTR, BOOL *) = get_kb("CheckIfStateChangeNotificationExists");
-    HANDLE (WINAPI *pCreateNotif)(HANDLE, LPCWSTR) = get_kb("CreateStateChangeNotification");
+    BOOL   (WINAPI *pUnregNotif)(HANDLE) = get_kb("UnregisterStateChangeNotification");
+    BOOL   (WINAPI *pCheckNotif)(HANDLE, BOOL *) = get_kb("CheckIfStateChangeNotificationExists");
+    HANDLE (WINAPI *pCreateNotif)(HANDLE) = get_kb("CreateStateChangeNotification");
     BOOL   (WINAPI *pCloseNotif)(HANDLE) = get_kb("CloseStateChangeNotification");
-    BOOL   (WINAPI *pSubNotif)(HANDLE, void *, void *, HANDLE *) = get_kb("SubscribeStateChangeNotification");
+    HANDLE (WINAPI *pSubNotif)(HANDLE, void *, void *) = get_kb("SubscribeStateChangeNotification");
     BOOL   (WINAPI *pUnsubNotif)(HANDLE) = get_kb("UnsubscribeStateChangeNotification");
     BOOL   (WINAPI *pPubNotif)(HANDLE) = get_kb("PublishStateChangeNotification");
 
@@ -274,10 +274,10 @@ static void test_state_repository(void)
 
     /* Version & Roaming timestamps */
     UINT32 ver = 999;
-    CHECK(pGetVer(st, &ver) && ver == 0, "initial version 0");
+    CHECK(pGetVer(st, &ver, NULL) && ver == 0, "initial version 0");
     CHECK(pSetVer(st, 42), "SetStateVersion");
-    CHECK(pGetVer(st, &ver) && ver == 42, "updated version 42");
-    CHECK(!pGetVer(st, (UINT32 *)g_bad_page) && GetLastError() == ERROR_NOACCESS, "bad ver ptr");
+    CHECK(pGetVer(st, &ver, NULL) && ver == 42, "updated version 42");
+    CHECK(!pGetVer(st, (UINT32 *)g_bad_page, NULL) && GetLastError() == ERROR_NOACCESS, "bad ver ptr");
 
     FILETIME ft_in = { 0x11223344u, 0x01D90000u }, ft_out = { 0, 0 };
     CHECK(pSetRoamTime(st, &ft_in), "SetRoamingLastObservedChangeTime");
@@ -325,7 +325,7 @@ static void test_state_repository(void)
     HANDLE dup = pDupCtr(sub);
     CHECK(dup != NULL && dup != sub, "DuplicateStateContainerHandle");
     DWORD vol = 75;
-    CHECK(pWriteVal(sub, L"Volume", 4, &vol, sizeof(vol)), "WriteStateContainerValue");
+    CHECK(pWriteVal(sub, L"Volume", 4, &vol, sizeof(vol), 0), "WriteStateContainerValue");
     CHECK(pCloseCtr(sub), "CloseStateContainer sub");
     /* Duplicate handle stays alive after closing original */
     DWORD rtype = 0, rvol = 0;
@@ -340,13 +340,12 @@ static void test_state_repository(void)
     CHECK(!pReadVal(dup, L"Volume", &rtype, NULL, &rsz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && rsz == 4,
           "ReadStateContainerValue two-call size");
 
-    DWORD itype = 0, ivtype = 0;
-    UINT32 isz = 0;
-    CHECK(pQueryItem(dup, L"Volume", &itype, &ivtype, &isz) && itype == 1 && ivtype == 4 && isz == 4,
+    DWORD itype = 0;
+    CHECK(pQueryItem(dup, L"Volume", &itype) && itype == 1,
           "QueryStateContainerItemInfo value");
     HANDLE leaf = pCreateSub(dup, L"Eq", 1);
     CHECK(leaf != NULL, "CreateStateSubcontainer Eq");
-    CHECK(pQueryItem(dup, L"Eq", &itype, &ivtype, &isz) && itype == 2 && isz == 0,
+    CHECK(pQueryItem(dup, L"Eq", &itype) && itype == 2,
           "QueryStateContainerItemInfo subcontainer");
 
     UINT32 esz = 0;
@@ -371,12 +370,12 @@ static void test_state_repository(void)
     DWORD atype = 0, aval = 0;
     UINT32 asz = sizeof(aval);
     CHECK(pReadAtom(atom, L"Bass", &atype, &aval, &asz) && atype == 4 && aval == 0xCAFEBABEu, "ReadStateAtomValue");
-    CHECK(pQueryAtom(atom, L"Treble", &atype, &asz) && atype == 4 && asz == 4, "QueryStateAtomValueInfo");
+    CHECK(pQueryAtom(atom, L"Treble", &atype) && atype == 4, "QueryStateAtomValueInfo");
     UINT32 aesz = sizeof(ebuf);
     CHECK(pEnumAtom(atom, ebuf, &aesz) && aesz >= 2 * sizeof(T_STATE_ENUM_ITEM), "EnumerateStateAtomValues");
     CHECK(pDelAtom(atom, L"Treble"), "DeleteStateAtomValue");
     CHECK(!pDelAtom(atom, L"Treble") && GetLastError() == ERROR_FILE_NOT_FOUND, "DeleteStateAtomValue missing");
-    CHECK(pCommitAtom(atom), "CommitStateAtom");
+    CHECK(pCommitAtom(atom, 0, NULL), "CommitStateAtom");
     CHECK(pCloseAtom(atom), "CloseStateAtom");
 
     HANDLE atom2 = pOpenAtom(dup, L"AudioBundle");
@@ -391,25 +390,25 @@ static void test_state_repository(void)
     CHECK(pCloseCtr(leaf), "CloseStateContainer leaf");
     CHECK(pCloseCtr(dup), "CloseStateContainer dup");
     CHECK(pCloseCtr(root), "CloseStateContainer root");
-    CHECK(pDeleteCtr(st, 1, L"Prefs"), "DeleteStateContainer Prefs");
-    CHECK(!pDeleteCtr(st, 1, L"Prefs") && GetLastError() == ERROR_FILE_NOT_FOUND, "DeleteStateContainer again");
+    CHECK(pDeleteCtr(st, L"Prefs"), "DeleteStateContainer Prefs");
+    CHECK(!pDeleteCtr(st, L"Prefs") && GetLastError() == ERROR_FILE_NOT_FOUND, "DeleteStateContainer again");
 
     /* Roaming container + OverrideRoamingDataModificationTimesInRange */
     HANDLE rctr = pCreateCtr(st, 2, L"Sync", 1);
     CHECK(rctr != NULL, "CreateStateContainer Roaming");
-    CHECK(pWriteVal(rctr, L"Tag", 4, &vol, sizeof(vol)), "Write roaming val");
+    CHECK(pWriteVal(rctr, L"Tag", 4, &vol, sizeof(vol), 0), "Write roaming val");
     FILETIME ft_zero = { 0, 0 }, ft_max = { 0xFFFFFFFFu, 0x7FFFFFFFu }, ft_ov = { 0x1000u, 0x01D80000u };
     CHECK(pOverrideRoam(st, &ft_zero, &ft_max, &ft_ov), "OverrideRoamingDataModificationTimesInRange");
     CHECK(pCloseCtr(rctr), "CloseStateContainer rctr");
 
     /* State Locks + cross-thread timeout contention */
-    CHECK(pRegLock(st, L"ConfigLock"), "RegisterStateLock");
-    HANDLE lck = pCreateLock(st, L"ConfigLock");
+    CHECK(pRegLock(st), "RegisterStateLock");
+    HANDLE lck = pCreateLock(st);
     CHECK(lck != NULL, "CreateStateLock");
-    CHECK(pAcquireLock(lck, 100), "AcquireStateLock");
-    CHECK(pAcquireLock(lck, 0), "AcquireStateLock re-entrant");
+    CHECK(pAcquireLock(lck, 100, 0), "AcquireStateLock");
+    CHECK(pAcquireLock(lck, 0, 0), "AcquireStateLock re-entrant");
 
-    HANDLE lck2 = pCreateLock(st, L"ConfigLock");
+    HANDLE lck2 = pCreateLock(st);
     LOCK_TEST_ARG lta = { lck2, pAcquireLock, 25, NULL, TRUE, 0 };
     HANDLE th = CreateThread(NULL, 0, lock_contender_thread, &lta, 0, NULL);
     CHECK(th != NULL, "CreateThread lock contender");
@@ -418,7 +417,7 @@ static void test_state_repository(void)
     CHECK(lta.acquired == FALSE && lta.err == ERROR_TIMEOUT, "contender timed out (acq=%d err=%lu)", lta.acquired, (unsigned long)lta.err);
 
     /* R1 M1 regression: closing an unheld lock handle while another thread blocks in AcquireStateLock(INFINITE) wakes it */
-    HANDLE lck_wait = pCreateLock(st, L"ConfigLock");
+    HANDLE lck_wait = pCreateLock(st);
     HANDLE started_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     LOCK_TEST_ARG lta_inf = { lck_wait, pAcquireLock, INFINITE, started_ev, TRUE, 0 };
     HANDLE th_inf = CreateThread(NULL, 0, lock_contender_thread, &lta_inf, 0, NULL);
@@ -443,31 +442,31 @@ static void test_state_repository(void)
 
     /* State Change Notifications */
     BOOL exists = TRUE;
-    CHECK(pCheckNotif(st, L"DataChanged", &exists) && exists == FALSE, "notif does not exist yet");
+    CHECK(pCheckNotif(st, &exists) && exists == FALSE, "notif does not exist yet");
     CHECK(pRegNotif(st, L"DataChanged"), "RegisterStateChangeNotification");
-    CHECK(pCheckNotif(st, L"DataChanged", &exists) && exists == TRUE, "notif exists after register");
-    HANDLE nh = pCreateNotif(st, L"DataChanged");
+    CHECK(pCheckNotif(st, &exists) && exists == TRUE, "notif exists after register");
+    HANDLE nh = pCreateNotif(st);
     CHECK(nh != NULL, "CreateStateChangeNotification");
-    HANDLE subh = NULL;
     void *sentinel_ctx = (void *)(uintptr_t)0x55AA1234u;
     g_state_cb_hits = 0;
     g_state_cb_ctx = NULL;
-    CHECK(pSubNotif(nh, (void *)on_state_change, sentinel_ctx, &subh) && subh != NULL, "SubscribeStateChangeNotification");
+    HANDLE subh = pSubNotif(nh, (void *)on_state_change, sentinel_ctx);
+    CHECK(subh != NULL, "SubscribeStateChangeNotification");
     CHECK(pPubNotif(nh), "PublishStateChangeNotification");
     CHECK(g_state_cb_hits == 1 && g_state_cb_ctx == sentinel_ctx, "callback invoked with ctx");
     CHECK(pUnsubNotif(subh), "UnsubscribeStateChangeNotification");
     CHECK(pPubNotif(nh) && g_state_cb_hits == 1, "no callback after unsubscribe");
     /* R1 Minor 2 regression: Publish after Unregister must NOT re-insert the notification name */
-    CHECK(pUnregNotif(st, L"DataChanged"), "UnregisterStateChangeNotification");
+    CHECK(pUnregNotif(st), "UnregisterStateChangeNotification");
     CHECK(pPubNotif(nh), "PublishStateChangeNotification on unregistered name");
     exists = TRUE;
-    CHECK(pCheckNotif(st, L"DataChanged", &exists) && exists == FALSE,
+    CHECK(pCheckNotif(st, &exists) && exists == FALSE,
           "Publish must not re-insert unregistered notification");
     CHECK(pCloseNotif(nh), "CloseStateChangeNotification");
 
     /* ResetState */
     CHECK(pResetState(st), "ResetState");
-    CHECK(pGetVer(st, &ver) && ver == 0, "ResetState resets version");
+    CHECK(pGetVer(st, &ver, NULL) && ver == 0, "ResetState resets version");
     CHECK(pCloseState(st), "CloseState st");
 }
 
@@ -668,7 +667,7 @@ static void test_gp_internal(void)
     DWORD  (WINAPI *pGetNextFg)(LPCWSTR, T_POLICY_REFRESH_INFO *) = get_kb("GetNextFgPolicyRefreshInfoInternal");
     DWORD  (WINAPI *pGetPrevFg)(LPCWSTR, T_POLICY_REFRESH_INFO *) = get_kb("GetPreviousFgPolicyRefreshInfoInternal");
     DWORD  (WINAPI *pHasComp)(BOOL, HANDLE, LPCWSTR, BOOL *, DWORD *) = get_kb("HasPolicyForegroundProcessingCompletedInternal");
-    BOOL   (WINAPI *pIsSync)(HANDLE, BOOL) = get_kb("IsSyncForegroundPolicyRefresh");
+    BOOL   (WINAPI *pIsSync)(HANDLE, BOOL, DWORD) = get_kb("IsSyncForegroundPolicyRefresh");
     BOOL   (WINAPI *pRefresh)(BOOL) = get_kb("RefreshPolicyInternal");
     BOOL   (WINAPI *pRefreshEx)(BOOL, DWORD) = get_kb("RefreshPolicyExInternal");
     BOOL   (WINAPI *pRegGP)(HANDLE, BOOL) = get_kb("RegisterGPNotificationInternal");
@@ -733,10 +732,10 @@ static void test_gp_internal(void)
 
     T_POLICY_REFRESH_INFO ri = { 99, 99 };
     CHECK(pGetPrevFg(NULL, &ri) == ERROR_SUCCESS && ri.Reason == 0 && ri.Mode == 0, "GetPreviousFgPolicyRefreshInfoInternal");
-    CHECK(pIsSync(NULL, TRUE) == FALSE, "IsSyncForegroundPolicyRefresh initially FALSE");
+    CHECK(pIsSync(NULL, TRUE, 0) == FALSE, "IsSyncForegroundPolicyRefresh initially FALSE");
     CHECK(pForceSync(NULL) == ERROR_SUCCESS, "ForceSyncFgPolicyInternal");
     CHECK(pGetNextFg(NULL, &ri) == ERROR_SUCCESS && ri.Mode == 1, "GetNextFgPolicyRefreshInfoInternal reflects ForceSync");
-    CHECK(pIsSync(NULL, TRUE) == TRUE, "IsSyncForegroundPolicyRefresh TRUE after ForceSync");
+    CHECK(pIsSync(NULL, TRUE, 0) == TRUE, "IsSyncForegroundPolicyRefresh TRUE after ForceSync");
 
     BOOL comp = FALSE;
     DWORD st_code = 99;
@@ -813,7 +812,7 @@ static void test_i386_stdcall_arity(void)
     CHECK(check_stdcall_pop(get_kb("CloseState"), 1, 0, 0, 0, 0, 0, 0) == 0, "CloseState@4");
     CHECK(check_stdcall_pop(get_kb("OpenStateExplicit"), 2, 0, 0, 0, 0, 0, 0) == 0, "OpenStateExplicit@8");
     CHECK(check_stdcall_pop(get_kb("GetStateFolder"), 4, 0, 1, 0, (uintptr_t)&dummy, 0, 0) == 0, "GetStateFolder@16");
-    CHECK(check_stdcall_pop(get_kb("WriteStateContainerValue"), 5, 0, 0, 4, 0, 0, 0) == 0, "WriteStateContainerValue@20");
+    CHECK(check_stdcall_pop(get_kb("WriteStateContainerValue"), 6, 0, 0, 4, 0, 0, 0) == 0, "WriteStateContainerValue@24");
     /* Bem */
     CHECK(check_stdcall_pop(get_kb("BemCreateReference"), 4, 0, 0, 0, (uintptr_t)&outp, 0, 0) == 0, "BemCreateReference@16");
     CHECK(check_stdcall_pop(get_kb("BemCreateContractFrom"), 5, 0, 0, 0, 0, (uintptr_t)&outp, 0) == 0, "BemCreateContractFrom@20");

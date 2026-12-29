@@ -604,8 +604,8 @@ static void test_kernelbase_state_values(void)
     HANDLE (WINAPI *pCreateCtr)(HANDLE, DWORD, LPCWSTR, DWORD) =
         (HANDLE (WINAPI *)(HANDLE, DWORD, LPCWSTR, DWORD))GetProcAddress(kb, "CreateStateContainer");
     BOOL   (WINAPI *pCloseCtr)(HANDLE) = (BOOL (WINAPI *)(HANDLE))GetProcAddress(kb, "CloseStateContainer");
-    BOOL   (WINAPI *pWriteVal)(HANDLE, LPCWSTR, DWORD, const void *, UINT32) =
-        (BOOL (WINAPI *)(HANDLE, LPCWSTR, DWORD, const void *, UINT32))GetProcAddress(kb, "WriteStateContainerValue");
+    BOOL   (WINAPI *pWriteVal)(HANDLE, LPCWSTR, DWORD, const void *, UINT32, DWORD) =
+        (BOOL (WINAPI *)(HANDLE, LPCWSTR, DWORD, const void *, UINT32, DWORD))GetProcAddress(kb, "WriteStateContainerValue");
     BOOL   (WINAPI *pReadVal)(HANDLE, LPCWSTR, DWORD *, void *, UINT32 *) =
         (BOOL (WINAPI *)(HANDLE, LPCWSTR, DWORD *, void *, UINT32 *))GetProcAddress(kb, "ReadStateContainerValue");
     HANDLE (WINAPI *pCreateAtom)(HANDLE, LPCWSTR) =
@@ -626,7 +626,7 @@ static void test_kernelbase_state_values(void)
     CHECK(ctr != NULL, "CreateStateContainer");
     if (ctr) {
         const BYTE val[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-        CHECK(pWriteVal(ctr, L"k1", 12, val, sizeof val), "H21-S1-19: WriteStateContainerValue");
+        CHECK(pWriteVal(ctr, L"k1", 12, val, sizeof val, 0), "H21-S1-19: WriteStateContainerValue");
         BYTE out[16] = {0};
         DWORD vt = 0; UINT32 sz = sizeof out;
         pReadVal(ctr, L"k1", &vt, out, &sz);

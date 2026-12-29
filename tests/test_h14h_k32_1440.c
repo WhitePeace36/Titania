@@ -840,7 +840,7 @@ static void test_h14h_39_state_notify(void)
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
     HANDLE (WINAPI *pOpen)(LPCWSTR) = (HANDLE (WINAPI *)(LPCWSTR))GetProcAddress(kb, "OpenStateExplicit");
     BOOL (WINAPI *pClose)(HANDLE) = (BOOL (WINAPI *)(HANDLE))GetProcAddress(kb, "CloseState");
-    HANDLE (WINAPI *pCreateNotif)(HANDLE, LPCWSTR) = (HANDLE (WINAPI *)(HANDLE, LPCWSTR))GetProcAddress(kb, "CreateStateChangeNotification");
+    HANDLE (WINAPI *pCreateNotif)(HANDLE) = (HANDLE (WINAPI *)(HANDLE))GetProcAddress(kb, "CreateStateChangeNotification");
     BOOL (WINAPI *pCloseNotif)(HANDLE) = (BOOL (WINAPI *)(HANDLE))GetProcAddress(kb, "CloseStateChangeNotification");
     HANDLE (WINAPI *pSub)(HANDLE, void (WINAPI *)(void *), void *) =
         (HANDLE (WINAPI *)(HANDLE, void (WINAPI *)(void *), void *))GetProcAddress(kb, "SubscribeStateChangeNotification");
@@ -850,7 +850,7 @@ static void test_h14h_39_state_notify(void)
 
     HANDLE st = pOpen(L"H14H39.Pkg_1234567890abc");
     if (!st) return;
-    HANDLE nh = pCreateNotif(st, L"evt1");
+    HANDLE nh = pCreateNotif(st);
     if (nh) {
         HANDLE sh = pSub(nh, state_seh_cb, NULL);
         if (sh) {

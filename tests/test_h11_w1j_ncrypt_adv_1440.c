@@ -614,16 +614,16 @@ static void run_state_cb(void *p)
     CbTestArgs *a = (CbTestArgs *)p;
     HANDLE (WINAPI *pOpenSt)(DWORD, LPCWSTR) = (void *)GetProcAddress(a->kb, "OpenStateExplicit");
     BOOL   (WINAPI *pCloseSt)(HANDLE) = (void *)GetProcAddress(a->kb, "CloseState");
-    HANDLE (WINAPI *pCreateNotif)(HANDLE, LPCWSTR) = (void *)GetProcAddress(a->kb, "CreateStateChangeNotification");
+    HANDLE (WINAPI *pCreateNotif)(HANDLE) = (void *)GetProcAddress(a->kb, "CreateStateChangeNotification");
     BOOL   (WINAPI *pCloseNotif)(HANDLE) = (void *)GetProcAddress(a->kb, "CloseStateChangeNotification");
-    BOOL   (WINAPI *pSub)(HANDLE, void *, void *, HANDLE *) = (void *)GetProcAddress(a->kb, "SubscribeStateChangeNotification");
+    HANDLE (WINAPI *pSub)(HANDLE, void *, void *) = (void *)GetProcAddress(a->kb, "SubscribeStateChangeNotification");
     BOOL   (WINAPI *pUnsub)(HANDLE) = (void *)GetProcAddress(a->kb, "UnsubscribeStateChangeNotification");
     BOOL   (WINAPI *pPub)(HANDLE) = (void *)GetProcAddress(a->kb, "PublishStateChangeNotification");
     if (!pOpenSt || !pCreateNotif || !pSub || !pPub) { CHECK(0, "state exports missing"); return; }
     HANDLE st = pOpenSt(0, L"TitaniaH11S7Pkg");
-    HANDLE nh = st ? pCreateNotif(st, L"h11s7_ev") : NULL;
-    HANDLE sh = NULL;
-    CHECK(st && nh && pSub(nh, (void *)state_cb, (void *)(uintptr_t)0x57A7Eu, &sh) && sh, "SubscribeStateChangeNotification");
+    HANDLE nh = st ? pCreateNotif(st) : NULL;
+    HANDLE sh = nh ? pSub(nh, (void *)state_cb, (void *)(uintptr_t)0x57A7Eu) : NULL;
+    CHECK(st && nh && sh, "SubscribeStateChangeNotification");
     if (nh && sh) {
         CHECK(pPub(nh), "PublishStateChangeNotification");
         pUnsub(sh);

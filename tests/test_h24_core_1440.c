@@ -35,8 +35,8 @@ static int g_pass = 0, g_fail = 0;
 
 typedef HANDLE (WINAPI *fn_OpenStateExplicit)(LPCWSTR, LPCWSTR);
 typedef BOOL   (WINAPI *fn_CloseState)(HANDLE);
-typedef HANDLE (WINAPI *fn_CreateStateLock)(HANDLE, LPCWSTR);
-typedef BOOL   (WINAPI *fn_AcquireStateLock)(HANDLE, DWORD);
+typedef HANDLE (WINAPI *fn_CreateStateLock)(HANDLE);
+typedef BOOL   (WINAPI *fn_AcquireStateLock)(HANDLE, DWORD, DWORD);
 typedef BOOL   (WINAPI *fn_ReleaseStateLock)(HANDLE);
 typedef BOOL   (WINAPI *fn_CloseStateLock)(HANDLE);
 typedef HANDLE (WINAPI *fn_EnterCriticalPolicySectionInternal)(BOOL);
@@ -630,7 +630,7 @@ typedef struct {
 static DWORD WINAPI h07_sl_holder(void *arg)
 {
     h07_sl_ctx *c = (h07_sl_ctx *)arg;
-    if (c->pAcq(c->lock, INFINITE)) {
+    if (c->pAcq(c->lock, INFINITE, 0)) {
         SetEvent(c->ev_held);
         Sleep(60000);
     }
@@ -640,7 +640,7 @@ static DWORD WINAPI h07_sl_holder(void *arg)
 static DWORD WINAPI h07_sl_waiter(void *arg)
 {
     h07_sl_ctx *c = (h07_sl_ctx *)arg;
-    c->ok = c->pAcq(c->lock, c->timeout);
+    c->ok = c->pAcq(c->lock, c->timeout, 0);
     if (c->ok) c->pRel(c->lock);
     return 0;
 }
@@ -685,7 +685,7 @@ static void test_h07_dead_owner_recovery(HMODULE kb)
 
     /* StateLock INFINITE and finite timeout recovery */
     HANDLE st = pOpen(NULL, L"Titania.H24Core07_1234567890abc");
-    HANDLE lk = pCreateLock(st, L"dead_owner_lk");
+    HANDLE lk = pCreateLock(st);
     DWORD timeouts[2] = { INFINITE, 10000 };
     for (int i = 0; i < 2; i++) {
         HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
