@@ -22127,3 +22127,10 @@ src/security_internal.h               ^test_h45_p1_sib_sus_sync_1440\b
 src/process_suspend.cpp               ^test_h45_p1_sib_sus_sync_1440\b
 src/sync.cpp                          ^test_h45_p1_sib_sus_sync_1440\b
 tests/test_h45_p1_sib_sus_sync_1440.c ^test_h45_p1_sib_sus_sync_1440\b
+
+
+# test_h45_p1_pipe_reg_mfw_1440: Hunt 42/45 P1/P2 pipe.cpp, registry.cpp, mfwriter.cpp
+src/pipe.cpp                             ^test_h45_p1_pipe_reg_mfw_1440\b
+src/registry.cpp                         ^test_h45_p1_pipe_reg_mfw_1440\b
+src/mfwriter.cpp                         ^test_h45_p1_pipe_reg_mfw_1440\b
+tests/test_h45_p1_pipe_reg_mfw_1440.c    ^test_h45_p1_pipe_reg_mfw_1440\b

@@ -59,6 +59,7 @@ extern bool tt_stop_due(void);               /* process_suspend.cpp */
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
@@ -2331,6 +2332,13 @@ void hold_thread_gone(uint64_t serial)
  * answers its registration pipe with WriteFile and DisconnectNamedPipe at once, so Chromium's children ran
  * unregistered). sio: a synchronous handle's wait, which CancelSynchronousIo ends (ST_CANCELLED). */
 /* Synchronous poll that wakes on queued user APCs / NtAlertThread when opened with FILE_SYNCHRONOUS_IO_ALERT. */
+struct PipeEfdSlot {
+    int fd = -1;
+    ~PipeEfdSlot() { if (fd >= 0) { close(fd); fd = -1; } }
+};
+static thread_local PipeEfdSlot tl_sio_efd;
+static thread_local PipeEfdSlot tl_mqw_efd;
+
 int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t nfds, int timeout_ms)
 {
     if (!alertable || nfds > 3) return sio.poll(pfs, nfds, timeout_ms);
@@ -2351,7 +2359,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
     if (consume_alert()) { errno = ECANCELED; return -1; }
     int efd = -1;
     int prev = 0;
-    auto disarm = [&](bool fwd_prev) {
+    auto disarm = [&](bool fwd_prev, bool recycle) {
         if (efd < 0) return;
         int f = efd;
         efd = -1;
@@ -2366,10 +2374,15 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
                 nanosleep(&ts, nullptr);
             }
         }
-        close(f);
+        if (recycle && tl_sio_efd.fd < 0) {
+            pipe_efd_drain(f);
+            tl_sio_efd.fd = f;
+        } else {
+            close(f);
+        }
         if (fwd_prev && prev > 0) pipe_efd_signal(prev - 1);
     };
-    auto undo = [&]() { disarm(false); };
+    auto undo = [&]() { disarm(false, false); };
     std::optional<PipeHold<decltype(undo)>> hold;
     tt_wait_q_hook poll_wh;
     bool poll_wh_on = false;
@@ -2390,11 +2403,12 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
     bool alert_early = false;
     {
         tt::NoSuspend ns;
-        efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (tl_sio_efd.fd >= 0) { efd = tl_sio_efd.fd; tl_sio_efd.fd = -1; }
+        else efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (efd >= 0) {
             prev = __atomic_exchange_n(&me->msg_wake_fd1, efd + 1, __ATOMIC_SEQ_CST);
             if (has_alert()) {
-                disarm(false);
+                disarm(false, true);
                 alert_early = true;
             } else {
                 hold.emplace(undo);
@@ -2424,7 +2438,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
             uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
             if (now_ns >= deadline_ns) {
                 for (size_t i = 0; i < nfds; i++) pfs[i].revents = 0;
-                { tt::NoSuspend ns; pop_poll_wh(); hold.reset(); disarm(false); }
+                { tt::NoSuspend ns; pop_poll_wh(); hold.reset(); disarm(false, true); }
                 return 0;
             }
             uint64_t diff_ms = (deadline_ns - now_ns + 999999ull) / 1000000ull;
@@ -2443,7 +2457,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
         if (r > 0 && !any_user && (apfs[nfds].revents & POLLIN)) {
             pipe_efd_drain(efd);
             if (has_alert()) {
-                { tt::NoSuspend ns; pop_poll_wh(); hold.reset(); disarm(false); }
+                { tt::NoSuspend ns; pop_poll_wh(); hold.reset(); disarm(false, true); }
                 consume_alert();
                 errno = ECANCELED;
                 return -1;
@@ -2452,7 +2466,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
             if (prev > 0) pipe_efd_signal(prev - 1);
             continue;
         }
-        { tt::NoSuspend ns; pop_poll_wh(); hold.reset(); disarm(r >= 0 && (apfs[nfds].revents & POLLIN)); }
+        { tt::NoSuspend ns; pop_poll_wh(); hold.reset(); disarm(r >= 0 && (apfs[nfds].revents & POLLIN), true); }
         if ((r >= 0 ? !any_user : (saved_err == EINTR && !sio.cancelled())) && consume_alert()) {
             errno = ECANCELED;
             return -1;
@@ -2744,17 +2758,26 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
         if (was_front && p->msg_wq_head && p->msg_wq_head->efd >= 0)
             pipe_efd_signal(p->msg_wq_head->efd);
     };
-    auto msg_wq_leave = [&]() {
+    auto msg_wq_leave = [&](bool recycle) {
         if (!in_mqw) return;
         in_mqw = false;
         {
             tt::ScopedLock l(p->fd_lock);
             msg_wq_unlink_locked();
         }
-        if (mqw.efd >= 0) { close(mqw.efd); mqw.efd = -1; }
+        if (mqw.efd >= 0) {
+            int f = mqw.efd;
+            mqw.efd = -1;
+            if (recycle && tl_mqw_efd.fd < 0) {
+                pipe_efd_drain(f);
+                tl_mqw_efd.fd = f;
+            } else {
+                close(f);
+            }
+        }
     };
-    auto undo = [&]() { msg_qw_clear(); msg_wq_leave(); ds_abort(); m.take_back(p); m.drop(); pipe_fd_unref(p); };   /* the caller's pin */
-    struct MsgQwGuard { decltype(msg_qw_clear) &qw; decltype(msg_wq_leave) &wq; ~MsgQwGuard() { qw(); wq(); } } msg_qw_guard{ msg_qw_clear, msg_wq_leave };
+    auto undo = [&]() { msg_qw_clear(); msg_wq_leave(false); ds_abort(); m.take_back(p); m.drop(); pipe_fd_unref(p); };   /* the caller's pin */
+    struct MsgQwGuard { decltype(msg_qw_clear) &qw; decltype(msg_wq_leave) &wq; ~MsgQwGuard() { qw(); wq(true); } } msg_qw_guard{ msg_qw_clear, msg_wq_leave };
     std::optional<PipeHold<decltype(undo)>> hold;
     bool mqw_wh_on = false;
     tt_thread *self_th = tt_thread_has_teb() ? tt_current() : nullptr;
@@ -2793,20 +2816,50 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
     auto gone = [&]() { return client_dropped(p) ? ST_PIPE_DISCONNECTED : (waited || (block && *done)) ? ST_PIPE_BROKEN : ST_PIPE_CLOSING; };
     auto msg_wq_enter = [&]() -> NTSTATUS {
         if (in_mqw) return 0;
-        mqw.efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (mqw.efd < 0) return (NTSTATUS)0xC000009A;
         hold_on();
         bool is_front = false;
         {
-            tt::ScopedLock l(p->fd_lock);
-            mqw.prev = p->msg_wq_tail;
-            mqw.next = nullptr;
-            mqw.linked = true;
-            if (p->msg_wq_tail) p->msg_wq_tail->next = &mqw; else p->msg_wq_head = &mqw;
-            p->msg_wq_tail = &mqw;
-            __atomic_add_fetch(&p->msg_wq_n, 1u, __ATOMIC_RELEASE);
-            in_mqw = true;
-            is_front = (p->msg_wq_head == &mqw);
+            tt::NoSuspend ns;
+            int efd = -1;
+            for (;;) {
+                {
+                    tt::ScopedLock l(p->fd_lock);
+                    if (!p->msg_wq_tail) {
+                        /* Uncontended front writer: no eventfd needed since nobody will ever signal us. */
+                        mqw.efd = -1;
+                        mqw.prev = mqw.next = nullptr;
+                        mqw.linked = true;
+                        p->msg_wq_head = p->msg_wq_tail = &mqw;
+                        __atomic_add_fetch(&p->msg_wq_n, 1u, __ATOMIC_RELEASE);
+                        in_mqw = true;
+                        is_front = true;
+                        break;
+                    }
+                    if (efd < 0 && tl_mqw_efd.fd >= 0) {
+                        efd = tl_mqw_efd.fd;
+                        tl_mqw_efd.fd = -1;
+                    }
+                    if (efd >= 0) {
+                        mqw.efd = efd;
+                        efd = -1;
+                        mqw.prev = p->msg_wq_tail;
+                        mqw.next = nullptr;
+                        mqw.linked = true;
+                        p->msg_wq_tail->next = &mqw;
+                        p->msg_wq_tail = &mqw;
+                        __atomic_add_fetch(&p->msg_wq_n, 1u, __ATOMIC_RELEASE);
+                        in_mqw = true;
+                        is_front = false;
+                        break;
+                    }
+                }
+                efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+                if (efd < 0) return (NTSTATUS)0xC000009A;
+            }
+            if (efd >= 0) {
+                if (tl_mqw_efd.fd < 0) tl_mqw_efd.fd = efd;
+                else close(efd);
+            }
         }
         while (!is_front) {
             struct pollfd pfs[2] = { { mqw.efd, POLLIN, 0 }, { fd, own_close(p, POLLRDHUP), 0 } };
@@ -2850,7 +2903,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
         SidecarWatch qside;
         for (int e;;) {
             if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
-            if (!(e = msg_put(p, fd, b, n, m))) { msg_qw_clear(); msg_wq_leave(); break; }
+            if (!(e = msg_put(p, fd, b, n, m))) { msg_qw_clear(); msg_wq_leave(true); break; }
             if (e == EAGAIN && !block) return ST_PENDING;
             if (e == EAGAIN) {
                 hold_on();
@@ -3132,8 +3185,9 @@ struct rioc_ep {
 static pthread_mutex_t g_rioc_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<rioc_ep> g_rioc_eps;
 static std::unordered_map<int, size_t> g_rioc_idx;
-static int g_rioc_efd = -1;
-static bool g_rioc_started = false;
+static int g_rioc_epfd = -1;
+static int g_rioc_state = 0; /* 0 = off, 1 = starting, 2 = running */
+static pthread_cond_t g_rioc_cv = PTHREAD_COND_INITIALIZER;
 
 template <class M> static bool rioc_map_insert_oom_ok(const M &m)
 {
@@ -3154,45 +3208,33 @@ static void pipe_rioc_send(int fd, uint32_t op, uint64_t ov, uint32_t status, ui
     ssize_t r;
     do { r = send(fd, &m, sizeof m, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
 }
-static void *rioc_watcher_thread(void *)
+static void *rioc_watcher_thread(void *arg)
 {
-    std::vector<struct pollfd> pfds;
-    std::vector<int> snap_fds;
+    int epfd = (int)(intptr_t)arg;
+    struct PostItem { tt_object *port; ULONG_PTR key; uint64_t ov; DWORD status; ULONG_PTR bytes; };
+    std::vector<PostItem> posts;
+    struct epoll_event evs[64];
     for (;;) {
-        pfds.clear();
-        snap_fds.clear();
+        int n;
+        do { n = epoll_wait(epfd, evs, 64, -1); } while (n < 0 && errno == EINTR);
+        if (n <= 0) continue;
+        posts.clear();
+        int closes[64];
+        size_t ncloses = 0;
+        tt_object *drops[64];
+        size_t ndrops = 0;
         {
             tt::ScopedLock l(g_rioc_mu);
-            pfds.push_back({ g_rioc_efd, POLLIN, 0 });
-            for (const auto &ep : g_rioc_eps) {
-                pfds.push_back({ ep.fd, POLLIN, 0 });
-                snap_fds.push_back(ep.fd);
-            }
-        }
-        int pr;
-        do { pr = poll(pfds.data(), (nfds_t)pfds.size(), -1); } while (pr < 0 && errno == EINTR);
-        if (pr <= 0) continue;
-        if (pfds[0].revents & POLLIN) {
-            uint64_t v;
-            ssize_t rr;
-            do { rr = read(g_rioc_efd, &v, sizeof v); } while (rr < 0 && errno == EINTR);
-        }
-        struct PostItem { tt_object *port; ULONG_PTR key; uint64_t ov; DWORD status; ULONG_PTR bytes; };
-        std::vector<PostItem> posts;
-        std::vector<tt_object *> drops;
-        std::vector<int> closes;
-        {
-            tt::ScopedLock l(g_rioc_mu);
-            for (size_t i = 0; i < snap_fds.size(); i++) {
-                short rev = pfds[i + 1].revents;
+            for (int i = 0; i < n; i++) {
+                uint32_t rev = evs[i].events;
                 if (!rev) continue;
-                int fd = snap_fds[i];
+                int fd = evs[i].data.fd;
                 auto iit = g_rioc_idx.find(fd);
                 if (iit == g_rioc_idx.end()) continue;
                 size_t idx = iit->second;
                 rioc_ep &ep = g_rioc_eps[idx];
                 bool eof = false;
-                if (rev & POLLIN) {
+                if (rev & EPOLLIN) {
                     for (;;) {
                         rioc_msg m = {};
                         ssize_t r;
@@ -3208,8 +3250,10 @@ static void *rioc_watcher_thread(void *)
                             } else if (m.op == 2u) {
                                 auto ait = ep.armed.find(m.ov);
                                 if (ait != ep.armed.end() && --ait->second == 0) ep.armed.erase(ait);
-                                __atomic_add_fetch(&ep.port->refs, 1, __ATOMIC_ACQ_REL);
-                                posts.push_back({ ep.port, ep.key, m.ov, m.status, m.bytes });
+                                if (tt::try_vec_grow(posts, posts.size() + 1u)) {
+                                    __atomic_add_fetch(&ep.port->refs, 1, __ATOMIC_ACQ_REL);
+                                    posts.push_back({ ep.port, ep.key, m.ov, m.status, m.bytes });
+                                }
                             }
                         } else if (r == 0) {
                             eof = true;
@@ -3220,16 +3264,19 @@ static void *rioc_watcher_thread(void *)
                         }
                     }
                 }
-                if (!eof && (rev & (POLLHUP | POLLERR | POLLNVAL))) eof = true;
+                if (!eof && (rev & (EPOLLHUP | EPOLLERR | EPOLLRDHUP))) eof = true;
                 if (eof) {
                     for (const auto &kv : ep.armed) {
                         for (uint32_t c = 0; c < kv.second; c++) {
-                            __atomic_add_fetch(&ep.port->refs, 1, __ATOMIC_ACQ_REL);
-                            posts.push_back({ ep.port, ep.key, kv.first, (DWORD)ST_CANCELLED, 0 });
+                            if (tt::try_vec_grow(posts, posts.size() + 1u)) {
+                                __atomic_add_fetch(&ep.port->refs, 1, __ATOMIC_ACQ_REL);
+                                posts.push_back({ ep.port, ep.key, kv.first, (DWORD)ST_CANCELLED, 0 });
+                            }
                         }
                     }
-                    closes.push_back(ep.fd);
-                    drops.push_back(ep.port);
+                    epoll_ctl(epfd, EPOLL_CTL_DEL, ep.fd, nullptr);
+                    closes[ncloses++] = ep.fd;
+                    drops[ndrops++] = ep.port;
                     size_t last = g_rioc_eps.size() - 1;
                     if (idx != last) {
                         g_rioc_eps[idx] = std::move(g_rioc_eps[last]);
@@ -3244,40 +3291,78 @@ static void *rioc_watcher_thread(void *)
             tt_iocp_post(p.port, p.key, (void *)(uintptr_t)p.ov, p.status, p.bytes);
             tt_object_release(p.port);
         }
-        for (int cfd : closes) close(cfd);
-        for (tt_object *po : drops) tt_object_release(po);
+        for (size_t i = 0; i < ncloses; i++) close(closes[i]);
+        for (size_t i = 0; i < ndrops; i++) tt_object_release(drops[i]);
     }
     return nullptr;
 }
 static int pipe_rioc_create_relay(tt_object *port, ULONG_PTR key)
 {
+    tt::KeepErrno keep;
     int sv[2] = { -1, -1 };
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
-    tt::ScopedLock l(g_rioc_mu);
-    if (!g_rioc_started) {
-        g_rioc_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        if (g_rioc_efd < 0) { close(sv[0]); close(sv[1]); return -1; }
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_t th;
-        int rc = pthread_create(&th, &attr, rioc_watcher_thread, nullptr);
-        pthread_attr_destroy(&attr);
-        if (rc != 0) { close(g_rioc_efd); g_rioc_efd = -1; close(sv[0]); close(sv[1]); return -1; }
-        g_rioc_started = true;
+    int epfd = -1;
+    bool need_spawn = false;
+    {
+        tt::ScopedLock l(g_rioc_mu);
+        while (g_rioc_state == 1) tt_cond_wait_look(&g_rioc_cv, &g_rioc_mu);
+        if (g_rioc_state == 0) {
+            g_rioc_state = 1;
+            need_spawn = true;
+        } else {
+            epfd = g_rioc_epfd;
+        }
     }
-    if (!tt::try_vec_grow(g_rioc_eps, g_rioc_eps.size() + 1u) ||
-        (g_rioc_idx.find(sv[0]) == g_rioc_idx.end() && !rioc_map_insert_oom_ok(g_rioc_idx))) {
+    if (need_spawn) {
+        tt::NoSuspend ns;
+        int ne = epoll_create1(EPOLL_CLOEXEC);
+        int rc = -1;
+        if (ne >= 0) {
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_t th;
+            rc = pthread_create(&th, &attr, rioc_watcher_thread, (void *)(intptr_t)ne);
+            pthread_attr_destroy(&attr);
+        }
+        tt::ScopedLock l(g_rioc_mu);
+        if (ne >= 0 && rc == 0) {
+            g_rioc_epfd = ne;
+            g_rioc_state = 2;
+            epfd = ne;
+        } else {
+            if (ne >= 0) close(ne);
+            g_rioc_state = 0;
+        }
+        pthread_cond_broadcast(&g_rioc_cv);
+        if (epfd < 0) { close(sv[0]); close(sv[1]); return -1; }
+    }
+    bool added = false, ref_added = false;
+    {
+        tt::ScopedLock l(g_rioc_mu);
+        if (tt::try_vec_grow(g_rioc_eps, g_rioc_eps.size() + 1u) &&
+            (g_rioc_idx.find(sv[0]) != g_rioc_idx.end() || rioc_map_insert_oom_ok(g_rioc_idx))) {
+            __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
+            ref_added = true;
+            g_rioc_idx[sv[0]] = g_rioc_eps.size();
+            g_rioc_eps.push_back(rioc_ep{ sv[0], port, key, {} });
+            struct epoll_event ev = {};
+            ev.events = EPOLLIN;
+            ev.data.fd = sv[0];
+            if (epoll_ctl(epfd, EPOLL_CTL_ADD, sv[0], &ev) == 0) {
+                added = true;
+            } else {
+                g_rioc_eps.pop_back();
+                g_rioc_idx.erase(sv[0]);
+            }
+        }
+    }
+    if (!added) {
+        if (ref_added) tt_object_release(port);
         close(sv[0]);
         close(sv[1]);
         return -1;
     }
-    __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
-    g_rioc_idx[sv[0]] = g_rioc_eps.size();
-    g_rioc_eps.push_back(rioc_ep{ sv[0], port, key, {} });
-    uint64_t one = 1;
-    ssize_t wr;
-    do { wr = write(g_rioc_efd, &one, sizeof one); } while (wr < 0 && errno == EINTR);
     return sv[1];
 }
 /* iocp.cpp: relay completed overlapped pipe I/O to owning process's IOCP over remote_iocp_fd */
@@ -3481,13 +3566,13 @@ static void tt_pipe_fd_release(tt_object *o)
  * io_uring/worker completion to finish setting OVERLAPPED::Internal before returning. Zero overhead
  * when g_pend_rd_count == 0 (one atomic load). */
 struct PendRdKey {
-    std::string base;
+    ns *n;
     int slot;
-    bool operator==(const PendRdKey &o) const { return slot == o.slot && base == o.base; }
+    bool operator==(const PendRdKey &o) const { return n == o.n && slot == o.slot; }
 };
 struct PendRdKeyHash {
     size_t operator()(const PendRdKey &k) const {
-        return std::hash<std::string>{}(k.base) ^ ((size_t)(unsigned)k.slot * 0x9e3779b9u);
+        return std::hash<uintptr_t>{}((uintptr_t)k.n) ^ ((size_t)(unsigned)k.slot * 0x9e3779b9u);
     }
 };
 static pthread_mutex_t g_pend_rd_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3564,8 +3649,18 @@ uint64_t tt_pipe_read_pend_begin(tt_object *o, DWORD n)
     const uint64_t rd_gen = rd_pend_add(p, n);
     tt::ScopedLock lk(g_pend_rd_lock);
     __atomic_add_fetch(&p->pend_read_bytes, (uint64_t)n, __ATOMIC_RELEASE);
-    if (__atomic_add_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 1u && p->n && p->slot >= 0)
-        g_pend_rd_objs[{ p->n->base, p->slot }].push_back(o);
+    if (__atomic_add_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 1u && p->n && p->slot >= 0) {
+        PendRdKey key{ p->n, p->slot };
+        auto it = g_pend_rd_objs.find(key);
+        if (it == g_pend_rd_objs.end() && rioc_map_insert_oom_ok(g_pend_rd_objs))
+            it = g_pend_rd_objs.emplace(key, std::vector<tt_object *>{}).first;
+        if (it != g_pend_rd_objs.end()) {
+            if (tt::try_vec_grow(it->second, it->second.size() + 1u))
+                it->second.push_back(o);
+            else if (it->second.empty())
+                g_pend_rd_objs.erase(it);
+        }
+    }
     __atomic_add_fetch(&g_pend_rd_count, 1u, __ATOMIC_RELEASE);
     return rd_gen;
 }
@@ -3578,7 +3673,7 @@ void tt_pipe_read_pend_end(tt_object *o, DWORD n, uint64_t rd_gen)
         tt::ScopedLock lk(g_pend_rd_lock);
         __atomic_sub_fetch(&p->pend_read_bytes, (uint64_t)n, __ATOMIC_RELEASE);
         if (__atomic_sub_fetch(&p->pend_reads, 1u, __ATOMIC_ACQ_REL) == 0u && p->n && p->slot >= 0) {
-            auto bit = g_pend_rd_objs.find({ p->n->base, p->slot });
+            auto bit = g_pend_rd_objs.find({ p->n, p->slot });
             if (bit != g_pend_rd_objs.end()) {
                 auto &v = bit->second;
                 for (size_t i = 0; i < v.size(); i++) {
@@ -3600,7 +3695,7 @@ static uint64_t peer_pending_read_bytes(tt_pipe *p)
     ns_slot *sl = slot_of(p);
     uint64_t cur_gen = sl ? __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) : 0;
     tt::ScopedLock lk(g_pend_rd_lock);
-    auto bit = g_pend_rd_objs.find({ p->n->base, p->slot });
+    auto bit = g_pend_rd_objs.find({ p->n, p->slot });
     if (bit == g_pend_rd_objs.end()) return 0;
     for (tt_object *cand : bit->second) {
         tt_pipe *cp = cand->u.file.pipe;
@@ -3621,7 +3716,7 @@ PipePeerSync tt_pipe_peer_sync_begin(tt_object *o)
     ns_slot *sl = slot_of(p);
     uint64_t cur_gen = sl ? __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) : 0;
     tt::ScopedLock lk(g_pend_rd_lock);
-    auto bit = g_pend_rd_objs.find({ p->n->base, p->slot });
+    auto bit = g_pend_rd_objs.find({ p->n, p->slot });
     if (bit == g_pend_rd_objs.end()) return { nullptr, 0 };
     for (tt_object *cand : bit->second) {
         tt_pipe *cp = cand->u.file.pipe;
@@ -4733,6 +4828,11 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         conn_unref(c);
         if (st && st != ST_BUFFER_OVERFLOW) {
             if (st_out) *st_out = st;
+            if (ov && !apc) {
+                (void)tt_poke(&ov->InternalHigh, (ULONG_PTR)0);
+                if (tt_poke<true>(&ov->Internal, (ULONG_PTR)(DWORD)st))
+                    tt_ov_wake_if_needed(ov);
+            }
             tt_set_last_nt_error(st);
             if (write && st == ST_PIPE_CLOSING) tt_set_last_error(ERROR_NO_DATA_);
             return 0;
@@ -6691,7 +6791,15 @@ BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *o
     }
     PipeFdPin pin;
     NTSTATUS st = end_fd_pin(o, p, pin);
-    if (st) { tt_set_last_nt_error(st); return fail_trace(); }
+    if (st) {
+        if (ov) {
+            (void)tt_poke(&ov->InternalHigh, (ULONG_PTR)0);
+            if (tt_poke<true>(&ov->Internal, (ULONG_PTR)(DWORD)st))
+                tt_ov_wake_if_needed(ov);
+        }
+        tt_set_last_nt_error(st);
+        return fail_trace();
+    }
     BOOL r = pipe_io_on(h, o, pin.fd, buf, n, done, ov, write);
     return r ? TRUE : fail_trace();
 }
@@ -6761,7 +6869,8 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
         if (!leftover || tt_async_behind(o, false)) {   /* (the rest of a message is for the oldest read) */
             if (leftover) tt_test_io_pause(14);
             if (!write && buf && n) tt_vm_cow_materialize(buf, n);
-            bool track_rioc = (p->remote_iocp_fd >= 0 && !((uintptr_t)ov->hEvent & 1u));
+            void *hv = nullptr;
+            bool track_rioc = (p->remote_iocp_fd >= 0 && tt_peek_ptr(&ov->hEvent, &hv) && !((uintptr_t)hv & 1u));
             if (track_rioc) pipe_rioc_send(p->remote_iocp_fd, 1u, (uint64_t)(uintptr_t)ov, 0, 0);
             int r = tt_async_io(h, o, ov, buf, n, write, done, nullptr);
             if (track_rioc) {
@@ -6782,7 +6891,18 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
                : pipe_recv(p, fd, buf, n, !p->nowait, &got, sio, o);
     if (write && sync_woff > 0) got += sync_woff;
     if (st == ST_PENDING) st = write ? 0 : ST_PIPE_EMPTY;   /* PIPE_NOWAIT: nothing to read is ERROR_NO_DATA */
-    if (st && st != ST_BUFFER_OVERFLOW) { psync_guard.disarm(); tt_pipe_peer_sync_end(psync, false); tt_set_last_nt_error(st); if (write && st == ST_PIPE_CLOSING) tt_set_last_error(ERROR_NO_DATA_); return FALSE; }
+    if (st && st != ST_BUFFER_OVERFLOW) {
+        psync_guard.disarm();
+        tt_pipe_peer_sync_end(psync, false);
+        if (ov) {
+            (void)tt_poke(&ov->InternalHigh, (ULONG_PTR)0);
+            if (tt_poke<true>(&ov->Internal, (ULONG_PTR)(DWORD)st))
+                tt_ov_wake_if_needed(ov);
+        }
+        tt_set_last_nt_error(st);
+        if (write && st == ST_PIPE_CLOSING) tt_set_last_error(ERROR_NO_DATA_);
+        return FALSE;
+    }
     bool skip_done = ov_skip_pipe_done(ov);
     if (ov) tt_overlapped_complete(o, ov, (DWORD)st, got, !st);
     if (!skip_done) tt_pipe_transfer_done(o);

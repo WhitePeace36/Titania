@@ -9500,6 +9500,7 @@ finally:
 print("TEST_P0_BODYCAM_EAC_P6_1440 OK")
 '
 run "test_h45_p1_sib_sus_sync_1440 (Bug Hunt 44/45 P1/P2 siblings & ABA: LdrQueryImageFileExecutionOptions RW->RO no-clobber, live PEB->ImageBaseAddress + fault-safe TEB->Peb, NtImpersonateThread SecurityIdentification downgrade, asleep GetThreadContext re-check, SetHandleInformation atomic + KeepErrno)" "TEST_H45_P1_SIB_SUS_SYNC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h45_p1_sib_sus_sync_1440.exe
+run "test_h45_p1_pipe_reg_mfw_1440 (Hunt 42/45 P1/P2 pipe/registry/mfwriter: H42-NFI-03 PIPE_NOWAIT/broken ov->Internal wake, H45-PRF-04 zero-alloc PendRdKey, H45-PRF-07 TLS eventfd & epoll rioc, H42-NFI-04/H45-NFI-10 RegRestoreKey Ref/add_watch/pending_app_unloads, H45-DSE-07 IMFSinkWriter Finalize sample unwind/drain)" "TEST_H45_P1_PIPE_REG_MFW_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h45_p1_pipe_reg_mfw_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -21,6 +21,7 @@
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
 #include "util/box_vec.h"
+#include "util/try_alloc.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -1074,6 +1075,22 @@ public:
     {
         if (p && !tt_unwind_ending) ((Writer *)p)->unref();
     }
+    static void unwind_drop_samples(void *p)
+    {
+        if (!p) return;
+        auto *v = static_cast<std::vector<IMFSample_ *> *>(p);
+        if (!tt_unwind_ending && !v->empty()) {
+            tt::UnwindUndo rearm(v, unwind_drop_samples);
+            while (!v->empty()) {
+                IMFSample_ *sp = v->back();
+                v->pop_back();
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt::com_release_safe(sp);
+            }
+            rearm.end();
+        }
+        delete v;
+    }
     static void worker_thunk(void *p)
     {
         Writer *w = (Writer *)p;
@@ -1156,23 +1173,43 @@ public:
             case OP_FINALIZE: {
                 hr = err < 0 ? err : finish();
                 {
-                    tt::BoxVec<IMFSample_ *> drop_box;
-                    pthread_mutex_lock(&lock_);
-                    final_hr_ = hr;
-                    state_ = FINALIZED;
-                    for (auto &o : ops_) if (o.sample) {
-                        if (drop_box.v) drop_box.v->push_back(o.sample);
-                        o.sample = nullptr;
+                    auto *drop_v = new (std::nothrow) std::vector<IMFSample_ *>();
+                    tt::UnwindUndo drop_undo((void *)drop_v, unwind_drop_samples);
+                    /* Drain queued samples under armed UnwindUndo; fall back to off-lock single release on OOM. */
+                    for (;;) {
+                        IMFSample_ *one = nullptr;
+                        pthread_mutex_lock(&lock_);
+                        size_t n_smp = 0;
+                        for (const auto &o : ops_) if (o.sample) n_smp++;
+                        if (n_smp && (!drop_v || !tt::try_vec_grow(*drop_v, drop_v->size() + n_smp))) {
+                            for (auto &o : ops_) {
+                                if (o.sample) { one = o.sample; o.sample = nullptr; break; }
+                            }
+                            pthread_mutex_unlock(&lock_);
+                            if (one) {
+                                tt::com_release_safe(one);
+                                continue;
+                            }
+                        } else {
+                            final_hr_ = hr;
+                            state_ = FINALIZED;
+                            if (n_smp) {
+                                for (auto &o : ops_) if (o.sample) {
+                                    drop_v->push_back(o.sample);
+                                    o.sample = nullptr;
+                                }
+                            }
+                            ops_.clear();
+                            exited_ = true;   /* worker_thunk's internal ref keeps the writer alive until after OnFinalize */
+                            worker_undo.end();
+                            wake_throttled_all_locked();
+                            pthread_cond_broadcast(&cond_);
+                            pthread_mutex_unlock(&lock_);
+                            break;
+                        }
                     }
-                    ops_.clear();
-                    exited_ = true;   /* worker_thunk's internal ref keeps the writer alive until after OnFinalize */
-                    worker_undo.end();
-                    wake_throttled_all_locked();
-                    pthread_cond_broadcast(&cond_);
-                    pthread_mutex_unlock(&lock_);
-                    if (drop_box.v) {
-                        for (auto *sp : *drop_box.v) tt::com_release_safe(sp);
-                    }
+                    drop_undo.end();
+                    unwind_drop_samples(drop_v);
                 }
                 if (callback_) { tt::AppCall app; callback_->OnFinalize(hr); }
                 return;

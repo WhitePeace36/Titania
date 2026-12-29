@@ -4667,10 +4667,11 @@ void mount_handle_acquire(tt_object *o, Key *k)
     o->u.key.notify |= 0x20u;
 }
 
-Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false, DWORD want_access = 0, DWORD *access_out = nullptr)
+Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false, DWORD want_access = 0, DWORD *access_out = nullptr, tt::Ref *obj_out = nullptr)
 {
     key_err = ERROR_INVALID_HANDLE;
     if (access_out) *access_out = 0;
+    if (obj_out) *obj_out = tt::Ref();
     refresh_all();   /* other processes' changes first */
     if (predefined(h) == HKEY_CLASSES_ROOT && !hkcr_overridden()) {
         if (__builtin_expect(!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed, 0))
@@ -4727,13 +4728,16 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false
         if (k) ensure_values(k);
         if (m) ensure_values(m);
         if (cr) { cr->on = true; cr->user = k; cr->mach = m; }
-        return k ? k : m;
+        Key *ret = k ? k : m;
+        if (ret && obj_out) *obj_out = std::move(o);
+        return ret;
     }
     if (!k || k->deleted) { key_err = ERROR_KEY_DELETED; return nullptr; }
     if (k == &top_key && !top_ok) { key_err = ERROR_ACCESS_DENIED; return nullptr; }
     if (__builtin_expect(!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed && in_machine_classes(k), 0))
         ensure_classes_builtin_locked();
     ensure_values(k);
+    if (obj_out) *obj_out = std::move(o);
     return k;
 }
 /* Read-only key_of under RegRdLock: stays on rdlock whenever hive gen[] is current and no lazy
@@ -7647,6 +7651,7 @@ void drain_app_unloads_locked()
     std::vector<Key *> todo;
     {
         tt::ScopedLock wl(watches_lock);
+        if (!tt::try_vec_grow(todo, pending_app_unloads.size())) return;
         for (Key *r : pending_app_unloads) {
             auto it = std::find_if(app_refs.begin(), app_refs.end(), [&](const AppRef &a) { return a.root == r && a.refs == 0; });
             if (it != app_refs.end()) {
@@ -7828,30 +7833,52 @@ LONG save_key(HANDLE h, const char16_t *file, const void *sa, DWORD format = TT_
     return (LONG)e;
 }
 
-LONG restore_from(HANDLE h, const std::string &path, DWORD flags);
+LONG restore_from(HANDLE h, const std::string &path, DWORD flags, tt::Ref *pinned = nullptr);
 /* fd: the file itself (NtRestoreKey), else its name */
 LONG restore_key(HANDLE h, const char16_t *file, DWORD flags, int fd = -1)
 {
     if ((fd < 0 && (!file || !*file)) || (flags & ~0xFu /* REG_WHOLE_HIVE_VOLATILE|REFRESH_HIVE|NO_LAZY_FLUSH|FORCE_RESTORE */)) return ERROR_INVALID_PARAMETER;
     /* SeRestorePrivilege, then a handle that may write (one opened KEY_READ restores nothing), before the file is read */
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
+    tt::Ref pinned;
     {
         RegLock l;
         DWORD h_acc = 0;
-        Key *k = key_of(h, nullptr, nullptr, false, 0, &h_acc);
+        Key *k = key_of(h, nullptr, nullptr, false, 0, &h_acc, &pinned);
         if (!k) return ERROR_INVALID_HANDLE;
         if (LONG e = need(h, k, h_acc, KEY_SET)) return e;
     }
-    return restore_from(h, fd < 0 ? host_path(file) : "/proc/self/fd/" + std::to_string(fd), flags);
+    return restore_from(h, fd < 0 ? host_path(file) : "/proc/self/fd/" + std::to_string(fd), flags, &pinned);
 }
-LONG restore_from(HANDLE h, const std::string &path, DWORD flags)
+LONG restore_from(HANDLE h, const std::string &path, DWORD flags, tt::Ref *pinned)
 {
     Key tree;
     bool saw_sd = false, saw_link = false;
     LONG r = load_tree(path, &tree, &saw_sd, &saw_link);
     if (r) return r;
     RegLock l;
-    Key *k = key_of(h);
+    Key *k = nullptr;
+    if (pinned && *pinned) {
+        refresh_all();
+        tt_object *o = pinned->get();
+        if (o->u.key.cr) {
+            Key *uk = (Key *)o->u.key.node, *mk = (Key *)o->u.key.mnode;
+            Key *prim = o->u.key.cr_user ? uk : mk;
+            if (!prim || prim->deleted) { destroy_children(&tree); return ERROR_KEY_DELETED; }
+            if (uk && uk->deleted) uk = nullptr;
+            if (mk && mk->deleted) mk = nullptr;
+            k = uk ? uk : mk;
+        } else {
+            k = (Key *)o->u.key.node;
+            if (!k || k->deleted) { destroy_children(&tree); return ERROR_KEY_DELETED; }
+        }
+        if (k) ensure_values(k);
+    } else {
+        DWORD h_acc = 0;
+        k = key_of(h, nullptr, nullptr, false, 0, &h_acc);
+        if (!k) { destroy_children(&tree); return ERROR_INVALID_HANDLE; }
+        if (LONG e = need(h, k, h_acc, KEY_SET)) { destroy_children(&tree); return e; }
+    }
     if (!k) { destroy_children(&tree); return ERROR_INVALID_HANDLE; }
     {
         Txn t(k->hive);
@@ -8113,14 +8140,21 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     if (saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     DWORD g = 0;
     if (LONG e = compute_grant(root, &g)) { if (file_lfd >= 0) close(file_lfd); destroy(root); return e; }
-    key_ref(root);
-    mounts.push_back({ root, path, false, true, id, 0, false, file_lfd, want_excl, false });
+    if (!tt::try_vec_grow(mounts, mounts.size() + 1u)) { if (file_lfd >= 0) close(file_lfd); destroy(root); return ERROR_NO_SYSTEM_RESOURCES; }
+    bool app_ok = false;
     {
         tt::ScopedLock wl(watches_lock);
-        key_ref(root);
-        app_refs.push_back({ root, 0 });
-        __atomic_store_n(&app_refs_n, (uint32_t)app_refs.size(), __ATOMIC_RELEASE);
+        if (tt::try_vec_grow(app_refs, app_refs.size() + 1u) &&
+            tt::try_vec_grow(pending_app_unloads, app_refs.size() + 1u)) {
+            key_ref(root);
+            app_refs.push_back({ root, 0 });
+            __atomic_store_n(&app_refs_n, (uint32_t)app_refs.size(), __ATOMIC_RELEASE);
+            app_ok = true;
+        }
     }
+    if (!app_ok) { if (file_lfd >= 0) close(file_lfd); destroy(root); return ERROR_NO_SYSTEM_RESOURCES; }
+    key_ref(root);
+    mounts.push_back({ root, path, false, true, id, 0, false, file_lfd, want_excl, false });
     *out = new_handle(root, view, g);
     if (!*out) {
         {
@@ -9838,15 +9872,19 @@ static void start_watcher()
 static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref &ev, const NotifyDone &done)
 {
     tt_thread *thread = filter & 0x10000000u /* REG_NOTIFY_THREAD_AGNOSTIC */ ? nullptr : tt_current();
+    tt::Ref o;   /* released after RegLock unlocks to avoid lock recursion in tt_reg_key_closed */
     RegLock l;
     Cr cr, cr2;
     Key *second = sub ? key_of(sub, nullptr, &cr2) : nullptr;
     if (sub && !second) return no_key();
     DWORD h_acc = 0;
-    Key *key = key_of(k, nullptr, &cr, false, KEY_NOTIFY_, &h_acc);
+    Key *key = key_of(k, nullptr, &cr, false, KEY_NOTIFY_, &h_acc, &o);
     if (!key) return no_key();
     if (LONG e = need(k, key, h_acc, KEY_NOTIFY_)) return e;
-    tt::Ref o = tt::handle(k, TT_OBJ_KEY);   /* (none: a predefined key) */
+    {
+        tt::ScopedLock wl(watches_lock);
+        if (!tt::try_vec_grow(watches, watches.size() + 1u)) return ERROR_NO_SYSTEM_RESOURCES;
+    }
     if (o) {
         if (!(o->u.key.notify & 0x80u)) {
             o->u.key.watched = true;
@@ -9893,10 +9931,12 @@ void tt_reg_key_closed(tt_object *o)
             for (auto &a : app_refs) {
                 if (a.root == top) {
                     if (a.refs > 0 && --a.refs == 0) {
-                        key_ref(top);
-                        pending_app_unloads.push_back(top);
-                        __atomic_store_n(&pending_app_n, (uint32_t)pending_app_unloads.size(), __ATOMIC_RELEASE);
-                        need_drain = true;
+                        if (tt::try_vec_grow(pending_app_unloads, pending_app_unloads.size() + 1u)) {
+                            key_ref(top);
+                            pending_app_unloads.push_back(top);
+                            __atomic_store_n(&pending_app_n, (uint32_t)pending_app_unloads.size(), __ATOMIC_RELEASE);
+                            need_drain = true;
+                        }
                     }
                     break;
                 }
