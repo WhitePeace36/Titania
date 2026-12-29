@@ -20863,3 +20863,7 @@ src/mfformat.cpp                      ^test_h32_p285_comdat_1440\b
 src/mfplay.cpp                        ^test_h32_p285_comdat_1440\b
 src/d3drm.cpp                         ^test_h32_p285_comdat_1440\b
 tests/test_h32_p285_comdat_1440.c     ^test_h32_p285_comdat_1440\b
+# test_h32_p3_readdir_1440: Hunt 32 P3 H32-UNIFY-13 (tt_find_ci_entry_fd in util/readdir.h + taskschd.cpp)
+src/util/readdir.h                    ^test_h32_p3_readdir_1440\b
+src/taskschd.cpp                      ^test_h32_p3_readdir_1440\b
+tests/test_h32_p3_readdir_1440.c      ^test_h32_p3_readdir_1440\b

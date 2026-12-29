@@ -140,18 +140,6 @@ static size_t emit_jmp_abs(BYTE *p, const void *target)
     return 12;
 }
 
-static size_t emit_call_abs_ret(BYTE *p, const void *target)
-{
-    /* sub $0x28, %rsp; movabs $target, %rax; call *%rax; add $0x28, %rsp; ret */
-    p[0] = 0x48; p[1] = 0x83; p[2] = 0xEC; p[3] = 0x28;
-    p[4] = 0x48; p[5] = 0xB8;
-    memcpy(p + 6, &target, 8);
-    p[14] = 0xFF; p[15] = 0xD0;
-    p[16] = 0x48; p[17] = 0x83; p[18] = 0xC4; p[19] = 0x28;
-    p[20] = 0xC3;
-    return 21;
-}
-
 static void write_unwind_info(BYTE *ui, UINT handler_rva, UINT descr_rva)
 {
     /* UNWIND_INFO: Version=1, Flags=UNW_FLAG_EHANDLER|UNW_FLAG_UHANDLER (3), Prolog=4, Codes=1, FrameReg=0 */
@@ -194,7 +182,7 @@ static void test_h11c9_sib64(void)
     size_t len_outer = emit_wrapper_stub(g_eh_base + off_outer, NULL);
     size_t len_inner = emit_wrapper_stub(g_eh_base + off_inner, &inner_cont_rel);
     size_t len_dtor  = emit_wrapper_stub(g_eh_base + off_dtor, NULL);
-    emit_call_abs_ret(g_eh_base + off_catch, (const void *)on_inner_catch);
+    emit_jmp_abs(g_eh_base + off_catch, (const void *)on_inner_catch);
     emit_jmp_abs(g_eh_base + off_dtor_fn, (const void *)on_dtor_jump);
     emit_jmp_abs(g_eh_base + off_fh3_jmp, fh3);
 

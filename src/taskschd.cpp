@@ -24,6 +24,7 @@
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/k32_alloc.h"
+#include "util/readdir.h"
 #include "util/str_conv.h"
 #include "util/time64.h"
 #include "util/unwind_undo.h"
@@ -2289,25 +2290,6 @@ struct RegisteredTaskCollection final : Disp<RegisteredTaskCollection, IRegister
 };
 
 /* ------------------------------------------------------------------ folders */
-/* Case-insensitive entry lookup in an already-opened directory FD (no symlink traversal). */
-std::string find_ci_entry_fd(int dir_fd, const std::string &want)
-{
-    int dup_fd = fcntl(dir_fd, F_DUPFD_CLOEXEC, 0);
-    if (dup_fd < 0) return {};
-    DIR *d = fdopendir(dup_fd);
-    if (!d) { close(dup_fd); return {}; }
-    std::string match;
-    while (dirent *e = readdir(d)) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        if (!strcasecmp(e->d_name, want.c_str())) {
-            match = e->d_name;
-            if (match == want) break;
-        }
-    }
-    closedir(d);
-    return match;
-}
-
 struct TaskDirWalk {
     std::vector<int> fds;
     std::vector<std::pair<int, std::string>> made;
@@ -2337,7 +2319,7 @@ struct TaskDirWalk {
         fds.push_back(cur);
         std::string cur_path = root;
         for (size_t i = 0; i < count; i++) {
-            std::string match = find_ci_entry_fd(cur, p[i]);
+            std::string match = tt_find_ci_entry_fd(cur, p[i]);
             if (!match.empty()) {
                 int nxt;
                 do { nxt = openat(cur, match.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (nxt < 0 && errno == EINTR);
@@ -2743,7 +2725,7 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
     if (at.empty()) return TS_HR_WIN32(206);   /* ERROR_FILENAME_EXCED_RANGE */
     TaskDirWalk walk;
     if (HRESULT hr = walk.walk(at, p, p.size() - 1, ERR_PATH_NOT_FOUND)) return hr;
-    std::string leaf_match = find_ci_entry_fd(walk.leaf_fd, p.back());
+    std::string leaf_match = tt_find_ci_entry_fd(walk.leaf_fd, p.back());
     if (!leaf_match.empty()) {
         struct stat st = {};
         if (fstatat(walk.leaf_fd, leaf_match.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) {
