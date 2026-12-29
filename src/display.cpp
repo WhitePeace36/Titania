@@ -1039,7 +1039,7 @@ int tt_vk_gpu_names_main(void)
     if (out_fd < 0) _exit(1);
     int devnull = tt_open_eintr("/dev/null", O_WRONLY | O_CLOEXEC);
     if (devnull >= 0) {
-        dup2(devnull, 1);
+        while (dup2(devnull, 1) < 0 && errno == EINTR) {}
         close(devnull);
     }
     std::vector<vk_gpu_name_rec> recs;

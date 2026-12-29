@@ -3050,6 +3050,142 @@ void *tt_wl_child_detach(struct tt_wl_child *c)
     if (s || had_sub) flush();
     return s;
 }
+struct tt_wl_detached_role {
+    struct tt_wl_window *ww;
+    struct tt_wl_child *child;
+    struct wl_surface *s;
+    struct wl_subsurface *sub;
+    struct wp_viewport *vp;
+    struct wp_tearing_control_v1 *tearing;
+    struct wp_content_type_v1 *ctype;
+    struct wp_linux_drm_syncobj_surface_v1 *syncobj;
+};
+/* Unlink content surface role objects from ww without destroying them or wl_surface so tt_wl_destroy(ww)
+ * cannot race an active h_eglSwapBuffers(). Caller finishes teardown via tt_wl_finish_deferred_detach(). */
+struct tt_wl_detached_role *tt_wl_defer_detach_content_surface(struct tt_wl_window *ww, void *wls)
+{
+    if (!ww || !wl.ok) return NULL;
+    auto *r = new (std::nothrow) tt_wl_detached_role{};
+    if (!r) return NULL;
+    tt_wl_lock();
+    bool dropped_constraint = false, dropped_inhibit = false;
+    if (wls) {
+        for (auto **p = &ww->vk_extras; *p; p = &(*p)->next) {
+            if ((*p)->s == wls) {
+                tt_wl_window::vk_extra *x = *p;
+                *p = x->next;
+                r->ww = ww;
+                r->s = x->s;
+                r->sub = x->sub;
+                r->vp = x->vp;
+                r->ctype = x->ctype;
+                if (ww->fb_content && ww->fb_content->s == r->s) ww->fb_content = NULL;
+                if (wl.confined && wl.confined_surface == r->s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; dropped_constraint = true; }
+                if (wl.idle_inhibitor && wl.inhibit_surface == r->s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; dropped_inhibit = true; }
+                if (wl.locked && wl.locked_surface == r->s) { drop_lock(false); wl.locked_surface = NULL; dropped_constraint = true; }
+                delete x;
+                if (ww->local_presenters > 0) ww->local_presenters--;
+                __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
+                break;
+            }
+        }
+    }
+    if (!r->s && ww->vk_surface && (!wls || wls == ww->vk_surface)) {
+        r->ww = ww;
+        r->s = ww->vk_surface;
+        r->sub = ww->vk_sub;
+        r->vp = ww->vk_viewport;
+        r->tearing = ww->tearing;
+        r->ctype = ww->vk_ctype;
+        r->syncobj = ww->syncobj;
+        ww->vk_surface = NULL;
+        ww->vk_sub = NULL;
+        ww->vk_viewport = NULL;
+        ww->tearing = NULL;
+        ww->vk_ctype = NULL;
+        ww->syncobj = NULL;
+        ww->vk_opaque_state = -1;
+        dmabuf_fb_end(ww->content_fb);
+        if (!ww->vk_extras) {
+            pres_defer_remove(ww);
+            ww->pres_anchored = false;
+        }
+        if (ww->fb_content && ww->fb_content->s == r->s) ww->fb_content = NULL;
+        if (wl.confined && wl.confined_surface == r->s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; dropped_constraint = true; }
+        if (wl.idle_inhibitor && wl.inhibit_surface == r->s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; dropped_inhibit = true; }
+        if (wl.locked && wl.locked_surface == r->s) { drop_lock(false); wl.locked_surface = NULL; dropped_constraint = true; }
+        if (ww->local_presenters > 0) ww->local_presenters--;
+    }
+    if (r->s && (dropped_constraint || (!ww->local_presenters && !ww->remote_content))) update_constraint();
+    if (dropped_inhibit) sync_idle_inhibit_locked();
+    tt_wl_unlock();
+    if (!r->s) { delete r; return NULL; }
+    if (dropped_constraint || dropped_inhibit) flush();
+    return r;
+}
+struct tt_wl_detached_role *tt_wl_defer_detach_child(struct tt_wl_child *c)
+{
+    if (!c) return NULL;
+    auto *r = new (std::nothrow) tt_wl_detached_role{};
+    if (!r) return NULL;
+    tt_wl_lock();
+    r->ww = c->owner;
+    r->child = c;
+    if (c->owner) {
+        unlink_gl_child_locked(c->owner, c);
+        c->owner = NULL;
+    }
+    tt_wl_unlock();
+    return r;
+}
+void *tt_wl_finish_deferred_detach(struct tt_wl_detached_role *r)
+{
+    if (!r) return NULL;
+    if (!wl.ok) {
+        tt_wl_lock();
+        delete r->child;
+        delete r;
+        tt_wl_unlock();
+        return NULL;
+    }
+    tt_wl_lock();
+    if (r->child) {
+        struct tt_wl_child *c = r->child;
+        struct tt_wl_window *ww = r->ww;
+        bool had_sub = c->sub != NULL;
+        gl_child_teardown_role_locked(c);
+        if (had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+        struct wl_surface *s = c->s;
+        if (s) wl_surface_set_user_data(s, NULL);
+        delete c;
+        delete r;
+        tt_wl_unlock();
+        if (s || had_sub) flush();
+        return s;
+    }
+    struct wl_surface *s = r->s;
+    struct tt_wl_window *ww = r->ww;
+    bool had_sub = r->sub != NULL;
+    bool dropped_constraint = false, dropped_inhibit = false;
+    if (r->tearing) wp_tearing_control_v1_destroy(r->tearing);
+    if (r->ctype) wp_content_type_v1_destroy(r->ctype);
+    if (r->syncobj) wp_linux_drm_syncobj_surface_v1_destroy(r->syncobj);
+    if (r->vp) wp_viewport_destroy(r->vp);
+    if (r->sub) wl_subsurface_destroy(r->sub);
+    if (s) {
+        if (wl.confined && wl.confined_surface == s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; dropped_constraint = true; }
+        if (wl.idle_inhibitor && wl.inhibit_surface == s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; dropped_inhibit = true; }
+        if (wl.locked && wl.locked_surface == s) { drop_lock(false); wl.locked_surface = NULL; dropped_constraint = true; }
+        wl_surface_set_user_data(s, NULL);
+    }
+    if (had_sub && ww && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+    if (s && (dropped_constraint || (ww && !ww->local_presenters && !ww->remote_content))) update_constraint();
+    if (dropped_inhibit) sync_idle_inhibit_locked();
+    delete r;
+    tt_wl_unlock();
+    if (s || had_sub) flush();
+    return s;
+}
 void tt_wl_child_destroy(struct tt_wl_child *c)
 {
     if (!c) return;

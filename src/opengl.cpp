@@ -67,12 +67,16 @@ HWND tt_gdi_dc_window(HDC h);
 DWORD tt_gdi_glyph_outline(HDC h, UINT ch, UINT fmt, void *gm, DWORD n, void *buf, const void *mat);
 tt_thread *tt_ensure_thread(void);
 struct tt_wl_child;
+struct tt_wl_detached_role;
 struct tt_wl_child *tt_wl_child_create(struct tt_wl_window *ww, HWND hwnd, void **display);
 void *tt_wl_child_surface(struct tt_wl_child *c);
 bool  tt_wl_child_sync(struct tt_wl_child *c, struct tt_wl_window *new_ww);
 bool  tt_wl_child_frame(struct tt_wl_child *c, uint32_t *seq);
 void *tt_wl_child_detach(struct tt_wl_child *c);
 void  tt_wl_child_destroy(struct tt_wl_child *c);
+struct tt_wl_detached_role *tt_wl_defer_detach_content_surface(struct tt_wl_window *ww, void *wls);
+struct tt_wl_detached_role *tt_wl_defer_detach_child(struct tt_wl_child *c);
+void *tt_wl_finish_deferred_detach(struct tt_wl_detached_role *r);
 void  tt_vk_window_destroyed(HWND hwnd);
 
 /* the hand-written GL functions (gen_opengl.py SPECIAL) */
@@ -1287,6 +1291,7 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     struct wl_egl_window *ew = nullptr;
     struct tt_wl_window *ww = nullptr;
     struct tt_wl_child *wl_child = nullptr;
+    struct tt_wl_detached_role *detached_role = nullptr;
     void *wls = nullptr;
     void *detached_wls = nullptr;
     bool wayland = false;
@@ -1353,6 +1358,49 @@ static void creation_done(gl_share_group *g)
 
 /* gl_lock held */
 static void glsurf_ref_locked(glsurf *s) { if (s) s->refs++; }
+static void detach_wayland_locked(glsurf *s)
+{
+    if (!s->wayland || s->detached_wls || s->detached_role) { s->ww = nullptr; return; }
+    if (s->wl_child) {
+        struct tt_wl_child *ch = s->wl_child;
+        s->wl_child = nullptr;
+        s->detached_wls = tt_wl_child_detach(ch);
+    } else if (s->ww && s->wls) {
+        s->detached_wls = tt_wl_detach_content_surface(s->ww, s->wls);
+        s->wls = nullptr;
+    }
+    s->ww = nullptr;
+}
+static void defer_detach_wayland_locked(glsurf *s)
+{
+    if (!s->wayland || s->detached_wls || s->detached_role) { s->ww = nullptr; return; }
+    if (s->wl_child) {
+        if (auto *r = tt_wl_defer_detach_child(s->wl_child)) {
+            s->wl_child = nullptr;
+            s->detached_role = r;
+        } else {
+            detach_wayland_locked(s);
+        }
+    } else if (s->ww && s->wls) {
+        if (auto *r = tt_wl_defer_detach_content_surface(s->ww, s->wls)) {
+            s->wls = nullptr;
+            s->detached_role = r;
+        } else {
+            detach_wayland_locked(s);
+        }
+    }
+    s->ww = nullptr;
+}
+static void finish_swap_locked(glsurf *s)
+{
+    if (--s->in_swap != 0) return;
+    if (s->detached_role) {
+        struct tt_wl_detached_role *r = s->detached_role;
+        s->detached_role = nullptr;
+        s->detached_wls = tt_wl_finish_deferred_detach(r);
+    }
+    if (s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
+}
 static void glsurf_unref_locked(glsurf *s)
 {
     if (!s || --s->refs > 0) return;
@@ -1361,6 +1409,13 @@ static void glsurf_unref_locked(glsurf *s)
     if (s->gamma) { { tt::NoSuspend ns; tt_gl_gamma_free(s->gamma); } s->gamma = nullptr; }
     if (s->surf != EGL_NO_SURFACE) { h_eglDestroySurface(sdpy, s->surf); s->surf = EGL_NO_SURFACE; }
     if (s->ew) { h_wl_egl_window_destroy(s->ew); s->ew = nullptr; }
+    if (s->detached_role) {
+        struct tt_wl_detached_role *r = s->detached_role;
+        s->detached_role = nullptr;
+        void *wls = tt_wl_finish_deferred_detach(r);
+        if (wls && !s->detached_wls) s->detached_wls = wls;
+        else if (wls) tt_wl_destroy_detached_surface(wls);
+    }
     if (s->wl_child) {
         struct tt_wl_child *ch = s->wl_child;
         s->wl_child = nullptr;
@@ -2657,7 +2712,7 @@ static void gl_present_single_buf()
     if (swapped) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
     if (restore && saved.p) gl_upload_rgba_buffer(w, h, saved.p);
     pthread_mutex_lock(&gl_lock);
-    if (--s->in_swap == 0 && s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
+    finish_swap_locked(s);
     track_size(s);
     glsurf_unref_locked(s);
     pthread_mutex_unlock(&gl_lock);
@@ -2674,7 +2729,7 @@ static void gl_drain_cross_swap(glsurf *s)
     if (!__atomic_exchange_n(&s->cross_swap_pending, 0, __ATOMIC_ACQ_REL)) return;
     gl_sync_peer_if_needed();
     pthread_mutex_lock(&gl_lock);
-    if (s->dead || !s->wayland || s->surf == EGL_NO_SURFACE) {
+    if (s->dead || !s->ww || !s->wayland || s->surf == EGL_NO_SURFACE) {
         pthread_mutex_unlock(&gl_lock);
         return;
     }
@@ -2687,7 +2742,7 @@ static void gl_drain_cross_swap(glsurf *s)
     BOOL swapped = gamma_on ? egl_swap_surface(s, surf, hw) : h_eglSwapBuffers(cur_ctx->edpy, surf);
     if (swapped) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
     pthread_mutex_lock(&gl_lock);
-    if (--s->in_swap == 0 && s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
+    finish_swap_locked(s);
     track_size(s);
     glsurf_unref_locked(s);
     pthread_mutex_unlock(&gl_lock);
@@ -2705,7 +2760,7 @@ static void gl_claim_late_swap_locked(glsurf *s, glsurf **out_s, EGLSurface *out
     /* Full-barrier Dekker pair with egl_swap_surface(): clear bound_tid before consuming cross_swap_pending
      * via xchg so at most one thread claims the swap and neither thread can miss the other. */
     __atomic_exchange_n(&s->bound_tid, (pid_t)0, __ATOMIC_SEQ_CST);
-    if (!s->dead && s->wayland && s->surf != EGL_NO_SURFACE &&
+    if (!s->dead && s->ww && s->wayland && s->surf != EGL_NO_SURFACE &&
         __atomic_exchange_n(&s->cross_swap_pending, 0u, __ATOMIC_SEQ_CST) != 0u) {
         glsurf_ref_locked(s);
         s->in_swap++;
@@ -2719,7 +2774,7 @@ static void gl_finish_late_swap(glsurf *s, EGLSurface surf, HWND hw)
     if (!s) return;
     if (egl_swap_surface(s, surf, hw)) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
     pthread_mutex_lock(&gl_lock);
-    if (--s->in_swap == 0 && s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
+    finish_swap_locked(s);
     glsurf_unref_locked(s);
     pthread_mutex_unlock(&gl_lock);
 }
@@ -3329,7 +3384,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
             if (ok) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
             if (ok && sw_exch) gl_sw_exch_finish(s, ew, eh, &back_px);
             pthread_mutex_lock(&gl_lock);
-            if (--s->in_swap == 0 && s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
+            finish_swap_locked(s);
             track_size(s);
             glsurf_unref_locked(s);
             pthread_mutex_unlock(&gl_lock);
@@ -3375,6 +3430,16 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
+        if (!s->ww) {
+            track_size(s);
+            pthread_mutex_unlock(&gl_lock);
+            if (p_glFlush && cur_ctx) { tt::NoSuspend ns; p_glFlush(); }
+            gl_exchange_front_back(s);
+            pthread_mutex_lock(&gl_lock);
+            glsurf_unref_locked(s);
+            pthread_mutex_unlock(&gl_lock);
+            return TRUE;
+        }
         int post_st;
         if (s->wl_child) {
             bool vis = sync_child_locked(s);
@@ -3408,7 +3473,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
     if (ok) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
     if (ok && sw_exch) gl_sw_exch_finish(s, ew, eh, &back_px);
     pthread_mutex_lock(&gl_lock);
-    if (--s->in_swap == 0 && s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
+    finish_swap_locked(s);
     track_size(s);   /* the next frame gets the new size */
     glsurf_unref_locked(s);
     pthread_mutex_unlock(&gl_lock);
@@ -3499,20 +3564,13 @@ void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
         glsurf *s = it->second;
         if (keep_format && (cur_draw == s || cur_read == s) && cur_ctx) {
             /* Reparenting while bound: wait for any active swap, then detach wl_surface and keep the
-             * existing EGLSurface alive so rendering and SwapBuffers continue seamlessly. */
+             * existing EGLSurface alive so rendering and SwapBuffers continue seamlessly. If an active
+             * swap outlives the wait, unlink role ownership from ww now (so tt_wl_destroy never touches
+             * wl_surface/subsurface) and tear down those role objects once --s->in_swap == 0. */
             glsurf_ref_locked(s);
             wait_in_swap_locked(s);
-            if (s->wayland && !s->detached_wls) {
-                if (s->wl_child) {
-                    struct tt_wl_child *ch = s->wl_child;
-                    s->wl_child = nullptr;
-                    s->detached_wls = tt_wl_child_detach(ch);
-                } else if (s->ww && s->wls) {
-                    s->detached_wls = tt_wl_detach_content_surface(s->ww, s->wls);
-                    s->wls = nullptr;
-                }
-            }
-            s->ww = nullptr;
+            if (s->in_swap > 0) defer_detach_wayland_locked(s);
+            else detach_wayland_locked(s);
             s->frame_pending = false;
             glsurf_unref_locked(s);
             pthread_mutex_unlock(&gl_lock);
@@ -3546,16 +3604,13 @@ void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
         }
         /* If cur_draw == s (window destroyed while current on this thread) or another thread holds a ref,
          * keep s refcounted and detach its wl_surface so GL commands keep working with GL_NO_ERROR until
-         * wglMakeCurrent(NULL, NULL) drops the final ref and destroys s->surf + s->detached_wls. */
-        if (s->refs > 1 && s->wayland && !s->detached_wls) {
-            if (s->wl_child) {
-                struct tt_wl_child *ch = s->wl_child;
-                s->wl_child = nullptr;
-                s->detached_wls = tt_wl_child_detach(ch);
-            } else if (s->ww) {
-                s->detached_wls = tt_wl_detach_content_surface(s->ww, s->wls);
-                s->wls = nullptr;
-            }
+         * wglMakeCurrent(NULL, NULL) drops the final ref and destroys s->surf + s->detached_wls.
+         * Never tear down wl_subsurface/wp_viewport while h_eglSwapBuffers() is still executing: unlink
+         * ownership from ww before returning (so tt_wl_destroy/sync_gl_children never touch them) and
+         * destroy the role objects in finish_swap_locked() once --s->in_swap == 0. */
+        if (s->refs > 1 && s->wayland && !s->detached_wls && !s->detached_role) {
+            if (s->in_swap > 0) defer_detach_wayland_locked(s);
+            else detach_wayland_locked(s);
         }
         glsurf_unref_locked(s);   /* drop surfaces-map ref; EGLSurface/wl_egl_window/wl_surface go once refs hit 0 */
     }

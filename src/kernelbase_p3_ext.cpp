@@ -19,11 +19,14 @@
 #include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/k32_alloc.h"
+#include "util/keep_errno.h"
+#include "util/open_eintr.h"
 #include "util/pe_view.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
@@ -2069,6 +2072,7 @@ static bool stream_copy_range_fd(int src_fd, uint64_t src_off, int dst_fd, uint6
 
 static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
 {
+    tt::KeepErrno keep_errno;
     if (!hupd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ResUpdateCtx *ctx = nullptr;
     {
@@ -2303,11 +2307,11 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         return FALSE;
     }
 
-    /* Atomic stream-copy via temp sibling file + EINTR-retrying I/O + rename (C2). */
+    /* Atomic stream-copy via temp sibling file + EINTR-retrying I/O + CRS-1 fsync + rename (C2). */
     std::string tmp_path = ctx->unix_path + ".rsrc_tmp." + std::to_string((unsigned long)getpid()) + "." +
                            std::to_string((uintptr_t)ctx);
     int fd;
-    do { fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
+    do { fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         close(src_fd);
         delete ctx;
@@ -2333,6 +2337,7 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         do { tr = ftruncate(fd, (off_t)new_file_sz); } while (tr < 0 && errno == EINTR);
         if (tr != 0) write_ok = false;
     }
+    if (write_ok && tt_fd_sync(fd, false) != 0) write_ok = false;
     close(src_fd);
     if (close(fd) != 0) write_ok = false;
     struct stat dst_st{};
@@ -2342,6 +2347,17 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         delete ctx;
         tt_set_last_error(ERROR_WRITE_FAULT);
         return FALSE;
+    }
+    /* CRS-1: sync parent directory so rename() is crash-durable. */
+    {
+        size_t sl = ctx->unix_path.find_last_of('/');
+        while (sl != std::string::npos && sl > 0 && ctx->unix_path[sl - 1] == '/') sl--;
+        std::string dir = (sl == std::string::npos) ? std::string(".") : (sl == 0 ? std::string("/") : ctx->unix_path.substr(0, sl));
+        int dfd = tt_open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) {
+            (void)tt_fd_sync(dfd, false);
+            close(dfd);
+        }
     }
     delete ctx;
     return TRUE;

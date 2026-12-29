@@ -21843,3 +21843,11 @@ src/schannel.cpp                      ^test_h35_p1_sch_tp_fp_1440\b
 src/threadpool.cpp                    ^test_h35_p1_sch_tp_fp_1440\b
 src/file_path.cpp                     ^test_h35_p1_sch_tp_fp_1440\b
 tests/test_h35_p1_sch_tp_fp_1440.c    ^test_h35_p1_sch_tp_fp_1440\b
+# test_h35_p1_cio_res_gl_1440: Bug Hunt 35 P1/P2 (kernelbase_p3_ext, opengl, steam, display, file_reparse)
+src/kernelbase_p3_ext.cpp             ^test_h35_p1_cio_res_gl_1440\b
+src/opengl.cpp                        ^test_h35_p1_cio_res_gl_1440\b
+src/wayland_popup.cpp                 ^test_h35_p1_cio_res_gl_1440\b
+src/steam.cpp                         ^test_h35_p1_cio_res_gl_1440\b
+src/display.cpp                       ^test_h35_p1_cio_res_gl_1440\b
+src/file_reparse.cpp                  ^test_h35_p1_cio_res_gl_1440\b
+tests/test_h35_p1_cio_res_gl_1440.c   ^test_h35_p1_cio_res_gl_1440\b

@@ -561,7 +561,11 @@ static void wait_session1_prefix_procs(void)
                 if (steam_stop_sig) break;
         }
         for (int fd : fds) close(fd);
-        while (waitpid(-1, NULL, WNOHANG) > 0) {}
+        for (;;) {
+            pid_t wp = waitpid(-1, NULL, WNOHANG);
+            if (wp > 0 || (wp < 0 && errno == EINTR)) continue;
+            break;
+        }
     }
 }
 
