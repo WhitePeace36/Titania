@@ -889,32 +889,34 @@ static HRESULT mime_get_option(pthread_mutex_t &mu, std::unordered_map<DWORD, Mi
     return S_OK;
 }
 
-static std::vector<uint8_t> mime_decode_base64(const uint8_t *src, size_t len)
+static bool mime_decode_base64(const uint8_t *src, size_t len, std::vector<uint8_t> &out)
 {
-    std::vector<uint8_t> out;
-    if (!src || !len) return out;
+    out.clear();
+    if (!src || !len) return true;
     const void *eq = memchr(src, '=', len);
     size_t eff = eq ? (size_t)((const uint8_t *)eq - src) : len;
-    tt_base64_decode((const char *)src, eff, out, TT_B64_IGNORE_BAD);
-    return out;
+    return tt_base64_decode((const char *)src, eff, out, TT_B64_IGNORE_BAD);
 }
 
-static std::vector<uint8_t> mime_encode_base64(const uint8_t *src, size_t len)
+static bool mime_encode_base64(const uint8_t *src, size_t len, std::string &out)
 {
-    std::string s = tt_base64_encode(src, len);
-    return std::vector<uint8_t>(s.begin(), s.end());
+    out.clear();
+    if (!src || !len) return true;
+    out = tt_base64_encode(src, len);
+    return !out.empty();
 }
 
-static std::vector<uint8_t> mime_decode_qp(const uint8_t *src, size_t len)
+static bool mime_decode_qp(const uint8_t *src, size_t len, std::vector<uint8_t> &out)
 {
+    out.clear();
+    if (!src || !len) return true;
+    if (!tt::try_vec_grow(out, len)) return false;
     auto hex = [](uint8_t c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'A' && c <= 'F') return c - 'A' + 10;
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
         return -1;
     };
-    std::vector<uint8_t> out;
-    out.reserve(len);
     for (size_t i = 0; i < len; i++) {
         if (src[i] == '=' && i + 2 < len) {
             if (src[i + 1] == '\r' && src[i + 2] == '\n') { i += 2; continue; }
@@ -929,7 +931,7 @@ static std::vector<uint8_t> mime_decode_qp(const uint8_t *src, size_t len)
         }
         out.push_back(src[i]);
     }
-    return out;
+    return true;
 }
 
 static char *sat_guest_strdup_a(tt::CallRefs &refs, const std::string &s)
@@ -1134,12 +1136,10 @@ static bool mime_rfc1522_decode_str(const std::string &in, std::string &decoded,
                 std::vector<uint8_t> bytes;
                 bool ok = false;
                 if (enc == 'B' || enc == 'b') {
-                    bytes = mime_decode_base64((const uint8_t *)payload.data(), payload.size());
-                    ok = true;
+                    ok = mime_decode_base64((const uint8_t *)payload.data(), payload.size(), bytes);
                 } else if (enc == 'Q' || enc == 'q') {
                     for (char &ch : payload) if (ch == '_') ch = ' ';
-                    bytes = mime_decode_qp((const uint8_t *)payload.data(), payload.size());
-                    ok = true;
+                    ok = mime_decode_qp((const uint8_t *)payload.data(), payload.size(), bytes);
                 }
                 if (ok) {
                     if (charset_out.empty()) charset_out = cs;
@@ -2426,13 +2426,22 @@ struct MimeBodyImpl final : IMimeBody_sat {
         } else {
             const uint8_t *rp = reinterpret_cast<const uint8_t *>(raw->data());
             std::vector<uint8_t> decoded;
-            if (cur_enc == 1 /* IET_BASE64 */) decoded = mime_decode_base64(rp, raw->size());
-            else if (cur_enc == 3 /* IET_QP */) decoded = mime_decode_qp(rp, raw->size());
-            else decoded.assign(rp, rp + raw->size());
-            std::vector<uint8_t> out = (ietEncoding == 1 /* IET_BASE64 */)
-                ? mime_encode_base64(decoded.data(), decoded.size())
-                : std::move(decoded);
-            if (!vs->buf_.copy_bytes(out.data(), out.size())) { vs->Release(); return E_OUTOFMEMORY; }
+            const uint8_t *src_p = rp;
+            size_t src_n = raw->size();
+            if (cur_enc == 1 /* IET_BASE64 */) {
+                if (!mime_decode_base64(rp, raw->size(), decoded)) { vs->Release(); return E_OUTOFMEMORY; }
+                src_p = decoded.data(); src_n = decoded.size();
+            } else if (cur_enc == 3 /* IET_QP */) {
+                if (!mime_decode_qp(rp, raw->size(), decoded)) { vs->Release(); return E_OUTOFMEMORY; }
+                src_p = decoded.data(); src_n = decoded.size();
+            }
+            if (ietEncoding == 1 /* IET_BASE64 */) {
+                std::string enc;
+                if (!mime_encode_base64(src_p, src_n, enc)) { vs->Release(); return E_OUTOFMEMORY; }
+                if (!vs->buf_.copy_bytes(enc.data(), enc.size())) { vs->Release(); return E_OUTOFMEMORY; }
+            } else {
+                if (!vs->buf_.copy_bytes(src_p, src_n)) { vs->Release(); return E_OUTOFMEMORY; }
+            }
         }
         vs->body_ = true;
         IStream_sat *out_p = vs;
@@ -4461,12 +4470,14 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
             if (!target) return INET_E_RESOURCE_NOT_FOUND_;
 
             std::vector<uint8_t> decoded;
-            if (target->encoding_ == 1 /* IET_BASE64 */)
-                decoded = mime_decode_base64(target->data_.data(), target->data_.size());
-            else if (target->encoding_ == 3 /* IET_QP */)
-                decoded = mime_decode_qp(target->data_.data(), target->data_.size());
-            else
-                decoded = target->data_;
+            if (target->encoding_ == 1 /* IET_BASE64 */) {
+                if (!mime_decode_base64(target->data_.data(), target->data_.size(), decoded)) return E_OUTOFMEMORY;
+            } else if (target->encoding_ == 3 /* IET_QP */) {
+                if (!mime_decode_qp(target->data_.data(), target->data_.size(), decoded)) return E_OUTOFMEMORY;
+            } else {
+                if (!tt::try_vec_grow(decoded, target->data_.size())) return E_OUTOFMEMORY;
+                decoded.assign(target->data_.begin(), target->data_.end());
+            }
 
             std::string mime_a = target->pri_type_ + "/" + target->sub_type_;
             std::u16string mime_u16;
@@ -6356,12 +6367,29 @@ static WINAPI DWORD tt_CAPI_REGISTER(DWORD msgBufSize, DWORD maxConn, DWORD maxB
 {
     (void)msgBufSize; (void)maxConn; (void)maxBlocks; (void)maxDataLen;
     if (!pApplID || !tt_mem_writable(pApplID, sizeof(DWORD))) return 0x1004;
-    if (tt_CAPI_INSTALLED() != CAPI_NO_ERROR) { *pApplID = 0; return CAPI_ERR_NOT_INST; }
+    if (tt_CAPI_INSTALLED() != CAPI_NO_ERROR) {
+        DWORD zero = 0;
+        if (!tt_probe_poke_copy(pApplID, &zero, sizeof(zero))) return 0x1004;
+        return CAPI_ERR_NOT_INST;
+    }
     tt::ScopedLock lk2(g_misc_mu);
+    size_t bc = g_capi_apps.bucket_count();
+    if (g_capi_apps.size() + 1u >= bc) {
+        size_t probe_bkt = bc < 16u ? 16u : bc;
+        size_t bytes = 0;
+        if (__builtin_mul_overflow(probe_bkt, 3u * sizeof(void *), &bytes) ||
+            !tt::try_alloc_probe(bytes))
+            return 0x1008;
+    }
+    if (!tt::try_alloc_probe(64)) return 0x1008;
     DWORD id = g_next_capi_app++;
     g_capi_apps.insert(id);
     lk2.unlock();
-    *pApplID = id;
+    if (!tt_probe_poke_copy(pApplID, &id, sizeof(id))) {
+        tt::ScopedLock lk3(g_misc_mu);
+        g_capi_apps.erase(id);
+        return 0x1004;
+    }
     return CAPI_NO_ERROR;
 }
 
@@ -7569,26 +7597,58 @@ static WINAPI void tt_ATMFinish(void) { g_atm_loaded.store(false, std::memory_or
 static WINAPI LPWSTR tt_BrandingFormatString(LPCWSTR format)
 {
     if (!format) return nullptr;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(format, 32768, &len)) return nullptr;
-    std::u16string s((const char16_t *)format, len);
-    auto rep = [&](const std::u16string &tok, const std::u16string &val) {
-        size_t pos = 0;
-        while ((pos = s.find(tok, pos)) != std::u16string::npos) {
-            s.replace(pos, tok.size(), val);
-            pos += val.size();
-        }
+    std::u16string s;
+    if (!tt_peek_guest_wstr(format, s)) return nullptr;
+    struct BrandTok { const char16_t *tok; size_t tlen; const char16_t *val; size_t vlen; };
+    static constexpr BrandTok kToks[] = {
+        { u"%WINDOWS_LONG%",      14, u"Microsoft Windows 11 Pro", 24 },
+        { u"%WINDOWS_SHORT%",     15, u"Windows 11", 10 },
+        { u"%WINDOWS_PRODUCT%",   17, u"Windows 11", 10 },
+        { u"%WINDOWS_GENERIC%",   17, u"Windows", 7 },
+        { u"%WINDOWS_COPYRIGHT%", 19, u"Copyright Microsoft Corporation. All rights reserved.", 53 },
     };
-    rep(u"%WINDOWS_LONG%",      u"Microsoft Windows 11 Pro");
-    rep(u"%WINDOWS_SHORT%",     u"Windows 11");
-    rep(u"%WINDOWS_PRODUCT%",   u"Windows 11");
-    rep(u"%WINDOWS_GENERIC%",   u"Windows");
-    rep(u"%WINDOWS_COPYRIGHT%", u"Copyright Microsoft Corporation. All rights reserved.");
-    size_t bytes = (s.size() + 1) * sizeof(WCHAR);
+    std::u16string res;
+    if (!tt::try_str_reserve(res, s.size())) return nullptr;
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        size_t pct = s.find(u'%', i);
+        if (pct == std::u16string::npos) {
+            size_t tail = n - i, need = 0;
+            if (__builtin_add_overflow(res.size(), tail, &need) || !tt::try_str_reserve(res, need)) return nullptr;
+            res.append(s, i, tail);
+            break;
+        }
+        if (pct > i) {
+            size_t seg = pct - i, need = 0;
+            if (__builtin_add_overflow(res.size(), seg, &need) || !tt::try_str_reserve(res, need)) return nullptr;
+            res.append(s, i, seg);
+        }
+        bool matched = false;
+        for (const auto &t : kToks) {
+            if (n - pct >= t.tlen && memcmp(s.data() + pct, t.tok, t.tlen * sizeof(char16_t)) == 0) {
+                size_t need = 0;
+                if (__builtin_add_overflow(res.size(), t.vlen, &need) || !tt::try_str_reserve(res, need)) return nullptr;
+                res.append(t.val, t.vlen);
+                i = pct + t.tlen;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            size_t need = 0;
+            if (__builtin_add_overflow(res.size(), (size_t)1, &need) || !tt::try_str_reserve(res, need)) return nullptr;
+            res.push_back(u'%');
+            i = pct + 1;
+        }
+    }
+    size_t chars = 0, bytes = 0;
+    if (__builtin_add_overflow(res.size(), (size_t)1, &chars) ||
+        __builtin_mul_overflow(chars, sizeof(WCHAR), &bytes))
+        return nullptr;
     LPWSTR out = (LPWSTR)tt_GlobalAlloc(0x0040 /* GPTR */, bytes);
     if (!out) return nullptr;
-    memcpy(out, s.c_str(), s.size() * sizeof(WCHAR));
-    out[s.size()] = 0;
+    if (!res.empty()) memcpy(out, res.data(), res.size() * sizeof(WCHAR));
+    out[res.size()] = 0;
     return out;
 }
 

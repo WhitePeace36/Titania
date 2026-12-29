@@ -13,6 +13,7 @@
 #include "com.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include <errno.h>
@@ -1277,13 +1278,17 @@ static Transaction *active_tx = nullptr; /* holds a ref while active */
 UINT begin_tx_impl(const ustr &name, DWORD attrs, DWORD *ph_tx, HANDLE *ph_event)
 {
     if (name.empty() || !ph_tx || !ph_event) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(ph_tx, sizeof(DWORD)) || !tt_mem_writable(ph_event, sizeof(HANDLE)))
+    DWORD zero_tx = 0;
+    HANDLE null_ev = nullptr;
+    if (!tt_mem_writable(ph_tx, sizeof(DWORD)) || !tt_mem_writable(ph_event, sizeof(HANDLE)) ||
+        !tt_probe_poke_copy(ph_tx, &zero_tx, sizeof(DWORD)) ||
+        !tt_probe_poke_copy(ph_event, &null_ev, sizeof(HANDLE)))
         return ERROR_INVALID_PARAMETER;
-    *ph_tx = 0;
-    *ph_event = nullptr;
 
     DWORD h = 0;
     HANDLE ev = nullptr;
+    tt::Ref ev_ref;
+    Ptr<Transaction> created;
     {
         tt::ScopedLock l(tx_lock);
         if (active_tx) return E_INSTALL_ALREADY_RUNNING;
@@ -1292,18 +1297,20 @@ UINT begin_tx_impl(const ustr &name, DWORD attrs, DWORD *ph_tx, HANDLE *ph_event
         auto create_ev = api<cev_t>("kernel32", "CreateEventW");
         ev = create_ev ? create_ev(nullptr, TRUE, FALSE, nullptr) : nullptr;
         if (!ev) return E_CREATE_FAILED;
+        ev_ref = tt::handle(ev, TT_OBJ_EVENT);
         HANDLE internal_ev = dup_event_handle(ev);
         if (!internal_ev) {
-            close_win_handle(ev);
+            tt_handle_close_if(ev, ev_ref.get());
             return E_CREATE_FAILED;
         }
 
         Transaction *tx = new (std::nothrow) Transaction();
         if (!tx) {
             close_win_handle(internal_ev);
-            close_win_handle(ev);
+            tt_handle_close_if(ev, ev_ref.get());
             return 14 /* ERROR_OUTOFMEMORY */;
         }
+        created = Ptr<Transaction>(tx);
         tx->name = name;
         tx->attrs = attrs;
         tx->owner_event = internal_ev;
@@ -1312,10 +1319,27 @@ UINT begin_tx_impl(const ustr &name, DWORD attrs, DWORD *ph_tx, HANDLE *ph_event
         active_tx = tx;
 
         h = handle_new(tx);
-        tx->release();
     }
-    *ph_tx = h;
-    *ph_event = ev;
+    if (!tt_probe_poke_copy(ph_event, &ev, sizeof(HANDLE)) ||
+        !tt_probe_poke_copy(ph_tx, &h, sizeof(DWORD))) {
+        (void)tt_probe_poke_copy(ph_event, &null_ev, sizeof(HANDLE));
+        (void)tt_probe_poke_copy(ph_tx, &zero_tx, sizeof(DWORD));
+        Transaction *drop = nullptr;
+        {
+            tt::ScopedLock l(tx_lock);
+            if (active_tx == created.get()) {
+                active_tx->active = false;
+                close_win_handle(active_tx->owner_event);
+                active_tx->owner_event = nullptr;
+                drop = active_tx;
+                active_tx = nullptr;
+            }
+        }
+        if (drop) drop->release();
+        handle_close(h);
+        tt_handle_close_if(ev, ev_ref.get());
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -1364,7 +1388,9 @@ HRESULT get_file_sig_info_impl(const ustr &path, DWORD flags, const void **pp_ce
         return (HRESULT)0x80070057u;
     if (flags & ~1u) /* MSI_INVALID_HASH_IS_FATAL = 1 */
         return (HRESULT)0x80070057u;
-    *pp_cert = nullptr;
+    const void *null_cert = nullptr;
+    if (!tt_probe_poke_copy(pp_cert, &null_cert, sizeof(null_cert)))
+        return (HRESULT)0x80070057u;
 
     std::string upath = unix_path(path);
     struct stat st;
@@ -1472,24 +1498,47 @@ HRESULT get_file_sig_info_impl(const ustr &path, DWORD flags, const void **pp_ce
             return (HRESULT)0x80004005u;
         }
         if (!hash_buf) {
-            *hash_len = need;
-        } else if (*hash_len < need) {
-            *hash_len = need;
-            pFree(signer_cert);
-            return (HRESULT)0x800700EAu; /* HRESULT_FROM_WIN32(ERROR_MORE_DATA) */
+            if (!tt_probe_poke_copy(hash_len, &need, sizeof(DWORD))) {
+                pFree(signer_cert);
+                return (HRESULT)0x80070057u;
+            }
         } else {
+            DWORD avail = 0;
+            if (!tt_probe_peek_copy(&avail, hash_len, sizeof(DWORD))) {
+                pFree(signer_cert);
+                return (HRESULT)0x80070057u;
+            }
+            if (avail < need) {
+                (void)tt_probe_poke_copy(hash_len, &need, sizeof(DWORD));
+                pFree(signer_cert);
+                return (HRESULT)0x800700EAu; /* HRESULT_FROM_WIN32(ERROR_MORE_DATA) */
+            }
             if (!tt_mem_writable(hash_buf, need)) {
                 pFree(signer_cert);
                 return (HRESULT)0x80070057u;
             }
-            if (!pProp(signer_cert, 3 /* CERT_SHA1_HASH_PROP_ID */, hash_buf, hash_len)) {
+            tt::TryBuf htmp;
+            if (!htmp.resize(need)) {
+                pFree(signer_cert);
+                return (HRESULT)0x8007000Eu; /* E_OUTOFMEMORY */
+            }
+            DWORD got = need;
+            if (!pProp(signer_cert, 3 /* CERT_SHA1_HASH_PROP_ID */, htmp.data(), &got)) {
                 pFree(signer_cert);
                 return (HRESULT)0x80004005u;
+            }
+            if ((got && !tt_probe_poke_copy(hash_buf, htmp.data(), got)) ||
+                !tt_probe_poke_copy(hash_len, &got, sizeof(DWORD))) {
+                pFree(signer_cert);
+                return (HRESULT)0x80070057u;
             }
         }
     }
 
-    *pp_cert = signer_cert;
+    if (!tt_probe_poke_copy(pp_cert, &signer_cert, sizeof(signer_cert))) {
+        pFree(signer_cert);
+        return (HRESULT)0x80070057u;
+    }
     return out_hr;
 }
 
@@ -1592,14 +1641,20 @@ static WINAPI UINT tt_MsiCreateTransformSummaryInfoA(DWORD hdb, DWORD href, cons
 
 static WINAPI UINT tt_MsiEnableUIPreview(DWORD hdb, DWORD *ph_preview)
 {
-    if (!ph_preview || !tt_mem_writable(ph_preview, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    *ph_preview = 0;
+    DWORD zero = 0;
+    if (!ph_preview || !tt_mem_writable(ph_preview, sizeof(DWORD)) ||
+        !tt_probe_poke_copy(ph_preview, &zero, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
     Ptr<Database> db = get_obj<Database>(hdb, O_DB);
     if (!db || (in_custom_action() && db->pkg_props_cb)) return ERROR_INVALID_HANDLE;
     Ptr<Preview> pv(new (std::nothrow) Preview());
     if (!pv) return 14 /* ERROR_OUTOFMEMORY */;
     pv->db = db;
-    *ph_preview = handle_new(pv.get());
+    DWORD h = handle_new(pv.get());
+    if (!tt_probe_poke_copy(ph_preview, &h, sizeof(DWORD))) {
+        handle_close(h);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiPreviewDialogW(DWORD hprev, const WCHAR *dlg)
@@ -1647,31 +1702,59 @@ static WINAPI UINT tt_MsiBeginTransactionA(const char *name, DWORD attrs, DWORD 
 }
 static WINAPI UINT tt_MsiJoinTransaction(DWORD h_tx, DWORD attrs, HANDLE *ph_event)
 {
-    if ((attrs & ~1u) || !ph_event || !tt_mem_writable(ph_event, sizeof(HANDLE))) return ERROR_INVALID_PARAMETER;
-    *ph_event = nullptr;
+    HANDLE null_ev = nullptr;
+    if ((attrs & ~1u) || !ph_event || !tt_mem_writable(ph_event, sizeof(HANDLE)) ||
+        !tt_probe_poke_copy(ph_event, &null_ev, sizeof(HANDLE)))
+        return ERROR_INVALID_PARAMETER;
     Ptr<Transaction> tx = get_obj<Transaction>(h_tx, O_TRANSACTION);
     if (!tx) return ERROR_INVALID_HANDLE;
-
-    tt::ScopedLock l(tx_lock);
-    if (!tx->active || active_tx != tx.get()) return E_INVALID_HANDLE_STATE;
 
     typedef BOOL (WINAPI *sev_t)(HANDLE);
     typedef HANDLE (WINAPI *cev_t)(void *, BOOL, BOOL, const WCHAR *);
     auto set_ev = api<sev_t>("kernel32", "SetEvent");
     auto create_ev = api<cev_t>("kernel32", "CreateEventW");
-    HANDLE nev = create_ev ? create_ev(nullptr, TRUE, FALSE, nullptr) : nullptr;
-    if (!nev) return E_CREATE_FAILED;
-    HANDLE ndup = dup_event_handle(nev);
-    if (!ndup) {
-        close_win_handle(nev);
-        return E_CREATE_FAILED;
+    HANDLE nev = nullptr, ndup = nullptr, old_ev = nullptr;
+    tt::Ref nev_ref;
+    {
+        tt::ScopedLock l(tx_lock);
+        if (!tx->active || active_tx != tx.get()) return E_INVALID_HANDLE_STATE;
+
+        nev = create_ev ? create_ev(nullptr, TRUE, FALSE, nullptr) : nullptr;
+        if (!nev) return E_CREATE_FAILED;
+        nev_ref = tt::handle(nev, TT_OBJ_EVENT);
+        ndup = dup_event_handle(nev);
+        if (!ndup) {
+            tt_handle_close_if(nev, nev_ref.get());
+            return E_CREATE_FAILED;
+        }
+        old_ev = tx->owner_event;
+        tx->owner_event = ndup;
     }
-    if (tx->owner_event) {
-        if (set_ev) set_ev(tx->owner_event);
-        close_win_handle(tx->owner_event);
+    if (!tt_probe_poke_copy(ph_event, &nev, sizeof(HANDLE))) {
+        bool restored = false;
+        bool signal_old = false;
+        {
+            tt::ScopedLock l(tx_lock);
+            if (tx->owner_event == ndup) {
+                tx->owner_event = old_ev;
+                restored = true;
+            } else {
+                signal_old = (tx->active && active_tx == tx.get());
+            }
+        }
+        if (restored) {
+            close_win_handle(ndup);
+        } else if (old_ev) {
+            if (signal_old && set_ev) set_ev(old_ev);
+            close_win_handle(old_ev);
+        }
+        tt_handle_close_if(nev, nev_ref.get());
+        return ERROR_INVALID_PARAMETER;
     }
-    tx->owner_event = ndup;
-    *ph_event = nev;
+    if (old_ev) {
+        if (set_ev) set_ev(old_ev);
+        close_win_handle(old_ev);
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiEndTransaction(DWORD state)

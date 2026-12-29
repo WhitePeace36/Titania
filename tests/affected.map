@@ -21087,3 +21087,12 @@ src/ntdll_syscalls_ext.cpp            ^test_h33_p1_nt_env_ws2_1440\b
 src/process_env.cpp                   ^test_h33_p1_nt_env_ws2_1440\b
 src/ws2_32_ext.cpp                    ^test_h33_p1_nt_env_ws2_1440\b
 tests/test_h33_p1_nt_env_ws2_1440.c   ^test_h33_p1_nt_env_ws2_1440\b
+src/wevtapi.cpp                       ^test_h33_p1_wevt_msi_sat_1440\b
+src/msi_ext.cpp                       ^test_h33_p1_wevt_msi_sat_1440\b
+src/p4_satellites.cpp                 ^test_h33_p1_wevt_msi_sat_1440\b
+src/xinput.cpp                        ^test_h33_p1_wevt_msi_sat_1440\b
+src/p4_tail_w4.cpp                    ^test_h33_p1_wevt_msi_sat_1440\b
+src/kernel32_ext.cpp                  ^test_h33_p1_wevt_msi_sat_1440\b
+src/skeleton.cpp                      ^test_h33_p1_wevt_msi_sat_1440\b
+src/activeds.cpp                      ^test_h33_p1_wevt_msi_sat_1440\b
+tests/test_h33_p1_wevt_msi_sat_1440.c ^test_h33_p1_wevt_msi_sat_1440\b

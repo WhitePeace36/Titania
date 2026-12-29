@@ -23,6 +23,7 @@
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
 #include <atomic>
+#include <limits.h>
 #include <memory>
 #include <new>
 #include <string>
@@ -71,22 +72,13 @@ static std::unordered_set<void *> g_ads_sd_live;
 
 static WCHAR *ads_alloc_bstr(const std::u16string &s)
 {
-    std::vector<WCHAR> tmp(s.size() + 1, 0);
-    for (size_t i = 0; i < s.size(); i++) tmp[i] = (WCHAR)s[i];
-    return tt_SysAllocString(tmp.data());
+    if (s.size() > (size_t)UINT_MAX) return nullptr;
+    return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(s.data()), (UINT)s.size());
 }
 
 static bool ads_read_bstr(const WCHAR *s, std::u16string &out)
 {
     return tt_read_guest_wstr(s, out, 4096, true);
-}
-
-static std::u16string ads_sid_to_u16(const BYTE *sid)
-{
-    if (!sid || !tt_mem_readable(sid, 8)) return {};
-    size_t sz = tt_sid_byte_len(sid);
-    if (!sz || !tt_mem_readable(sid, sz)) return {};
-    return tt_sid_format_u16(sid, sz);
 }
 
 static void *ads_probe_com_slot(void *o, size_t slot)
@@ -148,8 +140,8 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         if (norm.empty()) return false;
         revision_ = sd[0];
         control_ = (LONG)(v.ctrl | 0x8000u);
-        owner_ = ads_sid_to_u16(v.part[0]);
-        group_ = ads_sid_to_u16(v.part[1]);
+        owner_ = v.part[0] ? tt_sid_format_u16(v.part[0], tt_sid_byte_len(v.part[0])) : std::u16string{};
+        group_ = v.part[1] ? tt_sid_format_u16(v.part[1], tt_sid_byte_len(v.part[1])) : std::u16string{};
         raw_sd_ = std::move(norm);
         return true;
     }
@@ -948,11 +940,14 @@ static WINAPI HRESULT tt_ConvertSecDescriptorToVariant(const WCHAR *server, void
     BYTE *sd, DWORD sd_len, VARIANT_ *out_var)
 {
     (void)server; (void)creds; (void)flags;
-    if (!out_var || !tt_mem_writable(out_var, sizeof(*out_var))) return E_ADS_BAD_PARAMETER;
-    memset(out_var, 0, sizeof(*out_var));
+    VARIANT_ zero_var{};
+    if (!out_var || !tt_mem_writable(out_var, sizeof(*out_var)) ||
+        !tt_probe_poke_copy(out_var, &zero_var, sizeof(zero_var)))
+        return E_ADS_BAD_PARAMETER;
     if (!sd || sd_len < 20 || !tt_mem_readable(sd, sd_len)) return E_ADS_BAD_PARAMETER;
     tt::TryBuf copy;
-    if (!copy.append(sd, sd_len)) return E_OUTOFMEMORY;
+    if (!copy.resize(sd_len)) return E_OUTOFMEMORY;
+    if (!tt_probe_peek_copy(copy.data(), sd, sd_len)) return E_ADS_BAD_PARAMETER;
     auto *obj = new (std::nothrow) tt_activeds::ADsSecurityDescriptorObj();
     if (!obj) return E_OUTOFMEMORY;
     if (!obj->init_from_sd((const BYTE *)copy.data(), (DWORD)copy.size())) {
@@ -960,8 +955,13 @@ static WINAPI HRESULT tt_ConvertSecDescriptorToVariant(const WCHAR *server, void
         return E_ADS_BAD_PARAMETER;
     }
     obj->publish();
-    out_var->vt = 9 /* VT_DISPATCH */;
-    out_var->byref = static_cast<tt_activeds::IDispatch_ads *>(obj);
+    VARIANT_ res{};
+    res.vt = 9 /* VT_DISPATCH */;
+    res.byref = static_cast<tt_activeds::IDispatch_ads *>(obj);
+    if (!tt_probe_poke_copy(out_var, &res, sizeof(res))) {
+        obj->Release();
+        return E_ADS_BAD_PARAMETER;
+    }
     return S_OK;
 }
 

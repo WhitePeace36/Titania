@@ -2133,20 +2133,36 @@ static WINAPI HRESULT tt_wiasParseEndorserString(BYTE *pWiasContext, LONG lFlags
     snprintf(d_mon, sizeof(d_mon), "%02d", tmv.tm_mon + 1);
     snprintf(d_yr, sizeof(d_yr), "%04d", tmv.tm_year + 1900);
     snprintf(d_pg, sizeof(d_pg), "%lu", (unsigned long)ei.ulPageCount);
-    static constexpr size_t kMaxEndorserLen = 65536u;
-    if (tmpl.size() > kMaxEndorserLen) return E_OUTOFMEMORY;
-    bool overflowed = false;
+    bool oom = false;
     auto rep = [&](const std::string &tok, const std::string &val) {
-        if (tok.empty() || overflowed) return;
-        size_t pos = 0;
-        while ((pos = tmpl.find(tok, pos)) != std::string::npos) {
-            if (val.size() > tok.size() && val.size() - tok.size() > kMaxEndorserLen - tmpl.size()) {
-                overflowed = true;
+        if (tok.empty() || oom) return;
+        size_t pos = tmpl.find(tok);
+        if (pos == std::string::npos) return;
+        std::string next;
+        if (!tt::try_str_reserve(next, tmpl.size())) { oom = true; return; }
+        size_t cur = 0;
+        for (;;) {
+            size_t seg = pos - cur, need = 0;
+            if (__builtin_add_overflow(next.size(), seg, &need) ||
+                __builtin_add_overflow(need, val.size(), &need) ||
+                !tt::try_str_reserve(next, need)) {
+                oom = true;
                 return;
             }
-            tmpl.replace(pos, tok.size(), val);
-            pos += val.size();
+            next.append(tmpl, cur, seg);
+            next.append(val);
+            cur = pos + tok.size();
+            pos = tmpl.find(tok, cur);
+            if (pos == std::string::npos) break;
         }
+        size_t tail = tmpl.size() - cur, need = 0;
+        if (__builtin_add_overflow(next.size(), tail, &need) ||
+            !tt::try_str_reserve(next, need)) {
+            oom = true;
+            return;
+        }
+        next.append(tmpl, cur, tail);
+        tmpl.swap(next);
     };
     rep("$DATE$", d_date);
     rep("$TIME$", d_time);
@@ -2155,11 +2171,17 @@ static WINAPI HRESULT tt_wiasParseEndorserString(BYTE *pWiasContext, LONG lFlags
     rep("$YEAR$", d_yr);
     rep("$PAGE_COUNT$", d_pg);
     for (const auto &kv : custom) rep(kv.first, kv.second);
-    if (overflowed) return E_OUTOFMEMORY;
+    if (oom) return E_OUTOFMEMORY;
     if (pOutputString) {
         std::u16string wout = tt_utf8_to_u16(tmpl.c_str(), tmpl.size());
-        *pOutputString = tt_SysAllocStringLen((const WCHAR *)wout.c_str(), (UINT)wout.size());
-        if (!*pOutputString) return E_OUTOFMEMORY;
+        if (!tmpl.empty() && wout.empty()) return E_OUTOFMEMORY;
+        if (wout.size() > (size_t)UINT_MAX) return E_OUTOFMEMORY;
+        BSTR b = tt_SysAllocStringLen((const WCHAR *)wout.c_str(), (UINT)wout.size());
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(pOutputString, &b, sizeof(b))) {
+            tt_SysFreeString(b);
+            return E_POINTER;
+        }
     }
     return S_OK;
 }

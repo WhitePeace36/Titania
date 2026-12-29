@@ -630,7 +630,7 @@ static void test_h11o_5_alloc_caps(void)
                 CHECK(SUCCEEDED(hr) && out && wcscmp(out, L"OK") == 0, "small endorser failed hr=0x%08lx", (unsigned long)hr);
                 if (out) SysFreeString(out);
 
-                /* Exponential chained blowup: $A$ -> 200*"$B$", $B$ -> 500*"C" => 100,000 bytes > 64 KiB cap */
+                /* Chained expansion: $A$ -> 200*"$B$", $B$ -> 500*"C" => 100,000 WCHARs (H33-SC-08: linear O(N), no 64 KiB cap) */
                 static WCHAR valA[601];
                 static WCHAR valB[501];
                 for (int i = 0; i < 200; i++) { valA[i * 3] = L'$'; valA[i * 3 + 1] = L'B'; valA[i * 3 + 2] = L'$'; }
@@ -641,7 +641,8 @@ static void test_h11o_5_alloc_caps(void)
                 WIA_EI big_ei = { 1, 2, big_ev };
                 out = NULL;
                 hr = fnParse(ctx, 0, &big_ei, &out);
-                CHECK(hr == E_OUTOFMEMORY && out == NULL, "endorser blowup expected E_OUTOFMEMORY got 0x%08lx len=%u",
+                CHECK(hr == S_OK && out != NULL && SysStringLen(out) == 100000u && out[0] == L'C' && out[99999] == L'C',
+                      "endorser >64KiB expected S_OK len=100000 got 0x%08lx len=%u",
                       (unsigned long)hr, out ? (unsigned)SysStringLen(out) : 0u);
                 if (out) SysFreeString(out);
             }

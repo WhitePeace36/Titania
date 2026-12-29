@@ -33,6 +33,7 @@
 #include "hid.h"
 #include "util/stdcall_takes.h"
 #include "util/fd_io.h"
+#include "util/open_eintr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/poll_eintr.h"
@@ -380,13 +381,13 @@ bool hid_generic_ds_axes(const Pad &p)
 {
     if (p.syspath.empty()) return false;
     std::string dir = p.syspath;
-    int fd = open((dir + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr((dir + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         char *real = realpath((p.syspath + "/device").c_str(), nullptr);
         if (!real) return false;
         dir = real;
         free(real);
-        fd = open((dir + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
+        fd = tt_open_eintr((dir + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) return false;
     }
     std::unique_ptr<char[]> drv(new (std::nothrow) char[PATH_MAX]);
@@ -1060,10 +1061,10 @@ void open_device(const std::string &path)
             do { rc = connect(p->fd, (struct sockaddr *)&a, sizeof a); } while (rc < 0 && errno == EINTR);
             if (rc < 0 && errno != EISCONN) { close(p->fd); p->fd = -1; }
         }
-    } else if (p->synthetic) p->fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    } else if (p->synthetic) p->fd = tt_open_eintr(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     else {
-        p->fd = open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);   /* write access is only needed for rumble */
-        if (p->fd < 0) p->fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        p->fd = tt_open_eintr(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);   /* write access is only needed for rumble */
+        if (p->fd < 0) p->fd = tt_open_eintr(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     }
     if (p->fd < 0 || !(p->synthetic ? probe_synthetic(*p) : probe_evdev(*p))) {
         if (p->fd >= 0) close(p->fd);
@@ -1274,7 +1275,15 @@ void *input_thread(void *)
         if (tt_poll_eintr(pf.data(), pf.size(), wait_ms) <= 0) continue;
         for (size_t i = 0; i < pf.size(); i++) {
             if (!pf[i].revents) continue;
-            if (pf[i].fd == xi.wake) { uint64_t v; (void)!read(xi.wake, &v, 8); continue; }
+            if (pf[i].fd == xi.wake) {
+                for (;;) {
+                    uint64_t v;
+                    ssize_t dr = read(xi.wake, &v, sizeof v);
+                    if (dr > 0 || (dr < 0 && errno == EINTR)) continue;
+                    break;
+                }
+                continue;
+            }
             if (!who[i]) {   /* inotify: new or changed nodes, or SteamVirtualGamepadInfo file changed */
                 alignas(struct inotify_event) char buf[4096];
                 ssize_t n = tt_read_some_fd(xi.ino, buf, sizeof buf);
@@ -1307,7 +1316,7 @@ void *input_thread(void *)
             }
             Pad *p = who[i];
             struct input_event evs[64];
-            ssize_t r = read(p->fd, evs, sizeof evs);
+            ssize_t r = tt_read_some_fd(p->fd, evs, sizeof evs);
             pthread_mutex_lock(&xi.lock);
             bool alive = false;
             for (Pad *q : xi.pads) alive = alive || q == p;

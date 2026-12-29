@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "util/crc32.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/file_stamp.h"
 #include "util/filetime.h"
 #include "util/flock_ns.h"
@@ -1493,33 +1494,90 @@ int open_eintr(const char *path, int flags, mode_t mode = 0)
     return fd;
 }
 
+void sync_parent_dir(const char *path)
+{
+    const char *sl = strrchr(path, '/');
+    std::string dir = !sl ? "." : (sl == path ? "/" : std::string(path, (size_t)(sl - path)));
+    int dfd = open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        (void)tt_fd_sync(dfd, false);
+        ::close(dfd);
+    }
+}
+
 DWORD write_empty_evtx_file(const std::u16string &win_path)
 {
     std::string u8 = u16_to_utf8(win_path);
     if (u8.empty()) return ERROR_INVALID_PARAMETER;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return ERROR_PATH_NOT_FOUND;
+    struct stat existing = {};
+    if (::lstat(up, &existing) == 0) {
+        free(up);
+        return ERROR_FILE_EXISTS;
+    }
+    if (errno != ENOENT) {
+        int e = errno;
+        free(up);
+        if (e == ENOTDIR) return ERROR_PATH_NOT_FOUND;
+        return ERROR_ACCESS_DENIED;
+    }
     std::unique_ptr<uint8_t[]> hdr(new (std::nothrow) uint8_t[4096]);
     if (!hdr) {
         free(up);
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    int fd = open_eintr(up, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    static uint64_t evtx_tmp_seq = 0;
+    const char *sl = strrchr(up, '/');
+    size_t dir_len = sl ? (size_t)(sl - up + 1) : 0;
+    size_t base_len = strlen(up + dir_len);
+    std::string tmp;
+    int fd = -1;
+    int open_err = EEXIST;
+    for (int tries = 0; tries < 16; tries++) {
+        char sfx[48];
+        snprintf(sfx, sizeof sfx, ".evtx-tmp.%d.%llu", (int)getpid(),
+                 (unsigned long long)__atomic_add_fetch(&evtx_tmp_seq, 1, __ATOMIC_RELAXED));
+        if (base_len <= 200) tmp = std::string(up) + sfx;
+        else tmp = std::string(up, dir_len) + sfx;
+        fd = open_eintr(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        open_err = errno;
+        if (open_err != EEXIST) break;
+    }
     if (fd < 0) {
-        int e = errno;
         free(up);
-        if (e == EEXIST) return ERROR_FILE_EXISTS;
-        if (e == ENOENT || e == ENOTDIR) return ERROR_PATH_NOT_FOUND;
+        if (open_err == ENOENT || open_err == ENOTDIR) return ERROR_PATH_NOT_FOUND;
         return ERROR_ACCESS_DENIED;
     }
     build_empty_evtx_header(hdr.get());
-    bool ok = pwrite_all(fd, hdr.get(), 4096, 0);
-    ::close(fd);
+    bool ok = pwrite_all(fd, hdr.get(), 4096, 0) && tt_fd_sync(fd, false) == 0;
+    if (::close(fd) != 0) ok = false;
+    int place_err = 0;
+    if (ok) {
+        if (::renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, up, RENAME_NOREPLACE) != 0) {
+            place_err = errno;
+            if (place_err == EINVAL || place_err == ENOSYS || place_err == EOPNOTSUPP) {
+                place_err = 0;
+                if (::link(tmp.c_str(), up) == 0) {
+                    ::unlink(tmp.c_str());
+                } else if (errno != EPERM && errno != ENOSYS && errno != EOPNOTSUPP) {
+                    place_err = errno;
+                } else if (::rename(tmp.c_str(), up) != 0) {
+                    place_err = errno;
+                }
+            }
+            if (place_err) ok = false;
+        }
+    }
     if (!ok) {
-        ::unlink(up);
+        ::unlink(tmp.c_str());
         free(up);
+        if (place_err == EEXIST) return ERROR_FILE_EXISTS;
+        if (place_err == ENOENT || place_err == ENOTDIR) return ERROR_PATH_NOT_FOUND;
         return ERROR_ACCESS_DENIED;
     }
+    sync_parent_dir(up);
     free(up);
     return ERROR_SUCCESS;
 }
@@ -1541,26 +1599,23 @@ DWORD inspect_evtx_file(const std::u16string &win_path, LogInfoData &info)
     if (u8.empty()) return ERROR_INVALID_PARAMETER;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return ERROR_PATH_NOT_FOUND;
-    int fd = open_eintr(up, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    tt::ScopedFlockFd lk(open_eintr(up, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     int open_err = errno;
     free(up);
-    if (fd < 0) {
+    if (lk.fd() < 0) {
         if (open_err == ENOENT) return ERROR_FILE_NOT_FOUND;
         if (open_err == ENOTDIR) return ERROR_PATH_NOT_FOUND;
         return ERROR_ACCESS_DENIED;
     }
+    (void)lk.lock(LOCK_SH);
     struct stat st = {};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        ::close(fd);
+    if (fstat(lk.fd(), &st) != 0 || !S_ISREG(st.st_mode))
         return ERROR_ACCESS_DENIED;
-    }
-    if (st.st_size < 4096) {
-        ::close(fd);
+    if (st.st_size < 4096)
         return ERROR_EVT_INVALID_EVENT_DATA_;
-    }
     uint8_t hdr[128] = {};
-    bool ok = pread_all(fd, hdr, sizeof(hdr), 0);
-    ::close(fd);
+    bool ok = pread_all(lk.fd(), hdr, sizeof(hdr), 0);
+    lk.close();
     if (!ok || memcmp(hdr, "ElfFile\0", 8) != 0)
         return ERROR_EVT_INVALID_EVENT_DATA_;
 
@@ -1661,7 +1716,7 @@ DWORD clear_classic_evt_log(const std::u16string &canonical)
             if (ok) {
                 int tr;
                 do { tr = ftruncate(lk.fd(), 88); } while (tr < 0 && errno == EINTR);
-                ok = (tr == 0);
+                ok = (tr == 0) && tt_fd_sync(lk.fd(), false) == 0;
             }
             return ok ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
         }
@@ -2164,7 +2219,9 @@ struct XPathEval {
                 full = ctx + u"/" + path;
             }
         }
-        while (!full.empty() && full[0] == u'/') full.erase(full.begin());
+        size_t sl_off = full.find_first_not_of(u'/');
+        if (sl_off == std::u16string::npos) full.clear();
+        else if (sl_off) full.erase(0, sl_off);
         if (full.size() >= 6 && eq_ci(full.substr(0, 6), u"Event/")) full.erase(0, 6);
         if (full.size() >= 2 && full[0] == u'*' && full[1] == u'/') full.erase(0, 2);
 
@@ -2473,17 +2530,18 @@ void load_local_evtx_records(const std::u16string &win_path, bool reverse, std::
     if (u8.empty()) return;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return;
-    int fd = open_eintr(up, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    tt::ScopedFlockFd lk(open_eintr(up, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     free(up);
-    if (fd < 0) return;
+    if (lk.fd() < 0) return;
+    (void)lk.lock(LOCK_SH);
     struct stat st = {};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 4096) { ::close(fd); return; }
+    if (fstat(lk.fd(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 4096) return;
     off_t off = 4096;
     uint64_t seq = 1;
     std::vector<char16_t> buf;
     while (off + 8 <= st.st_size) {
         uint32_t hdr[2] = {};
-        if (!pread_all(fd, hdr, sizeof hdr, off) || hdr[0] != LOCAL_EVTX_REC_MAGIC) break;
+        if (!pread_all(lk.fd(), hdr, sizeof hdr, off) || hdr[0] != LOCAL_EVTX_REC_MAGIC) break;
         uint32_t nchars = hdr[1];
         size_t nbytes = 0;
         if (!nchars || !tt::checked_mul((size_t)nchars, sizeof(char16_t), &nbytes) ||
@@ -2491,7 +2549,7 @@ void load_local_evtx_records(const std::u16string &win_path, bool reverse, std::
             break;
         if (!tt::try_vec_grow(buf, nchars)) break;
         buf.resize(nchars);
-        if (!pread_all(fd, buf.data(), nbytes, off + 8)) break;
+        if (!pread_all(lk.fd(), buf.data(), nbytes, off + 8)) break;
         std::u16string xml(buf.data(), nchars);
         EvtEventData ev;
         if (parse_event_xml_record(xml, ev)) {
@@ -2501,7 +2559,7 @@ void load_local_evtx_records(const std::u16string &win_path, bool reverse, std::
         seq++;
         off += (off_t)(8 + nbytes);
     }
-    ::close(fd);
+    lk.close();
     if (reverse && out.size() > 1) {
         for (size_t i = 0, j = out.size() - 1; i < j; i++, j--) std::swap(out[i], out[j]);
     }
@@ -5066,51 +5124,69 @@ static WINAPI BOOL tt_EvtIntWriteXmlEventToLocalLogfile(HANDLE logfile, const WC
         return FALSE;
     }
     DWORD io_err = ERROR_SUCCESS;
+    std::u16string log_path;
+    bool log_is_file = false;
     {
         tt::ScopedLock lk(obj->lock);
-        if (!obj->log_is_file || obj->log_path.empty()) {
-            io_err = ERROR_INVALID_HANDLE;
+        log_is_file = obj->log_is_file;
+        log_path = obj->log_path;
+    }
+    if (!log_is_file || log_path.empty()) {
+        io_err = ERROR_INVALID_HANDLE;
+    } else {
+        std::string u8 = u16_to_utf8(log_path);
+        char *up = u8.empty() ? nullptr : tt_win_to_unix(u8.c_str());
+        if (!up) {
+            io_err = ERROR_PATH_NOT_FOUND;
         } else {
-            std::string u8 = u16_to_utf8(obj->log_path);
-            char *up = u8.empty() ? nullptr : tt_win_to_unix(u8.c_str());
-            if (!up) {
-                io_err = ERROR_PATH_NOT_FOUND;
+            int fd = open_eintr(up, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            int open_errno = errno;
+            free(up);
+            if (fd < 0) {
+                io_err = (open_errno == ENOENT) ? ERROR_FILE_NOT_FOUND :
+                         (open_errno == EACCES || open_errno == EPERM) ? ERROR_ACCESS_DENIED : 29u /* ERROR_WRITE_FAULT */;
+            } else if (tt_flock_lock_ns(fd, LOCK_EX) != 0) {
+                ::close(fd);
+                io_err = 29u /* ERROR_WRITE_FAULT */;
             } else {
-                int fd = open_eintr(up, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-                int open_errno = errno;
-                free(up);
-                if (fd < 0) {
-                    io_err = (open_errno == ENOENT) ? ERROR_FILE_NOT_FOUND :
-                             (open_errno == EACCES || open_errno == EPERM) ? ERROR_ACCESS_DENIED : 29u /* ERROR_WRITE_FAULT */;
+                struct stat st = {};
+                uint8_t hdr[128] = {};
+                if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4096 ||
+                    !pread_all(fd, hdr, sizeof hdr, 0) || memcmp(hdr, "ElfFile\0", 8) != 0) {
+                    io_err = ERROR_EVT_INVALID_EVENT_DATA_;
                 } else {
-                    struct stat st = {};
-                    uint8_t hdr[128] = {};
-                    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4096 ||
-                        !pread_all(fd, hdr, sizeof hdr, 0) || memcmp(hdr, "ElfFile\0", 8) != 0) {
-                        io_err = ERROR_EVT_INVALID_EVENT_DATA_;
+                    uint32_t rec_hdr[2] = { LOCAL_EVTX_REC_MAGIC, (uint32_t)s.size() };
+                    off_t pos = st.st_size;
+                    size_t nbytes = s.size() * sizeof(char16_t);
+                    if (!pwrite_all(fd, rec_hdr, sizeof rec_hdr, pos) ||
+                        (nbytes && !pwrite_all(fd, s.data(), nbytes, pos + 8))) {
+                        int tr;
+                        do { tr = ::ftruncate(fd, pos); } while (tr < 0 && errno == EINTR);
+                        io_err = 29u /* ERROR_WRITE_FAULT */;
                     } else {
-                        uint32_t rec_hdr[2] = { LOCAL_EVTX_REC_MAGIC, (uint32_t)s.size() };
-                        off_t pos = st.st_size;
-                        size_t nbytes = s.size() * sizeof(char16_t);
-                        if (!pwrite_all(fd, rec_hdr, sizeof rec_hdr, pos) ||
-                            (nbytes && !pwrite_all(fd, s.data(), nbytes, pos + 8))) {
+                        uint8_t new_hdr[128];
+                        memcpy(new_hdr, hdr, sizeof hdr);
+                        uint64_t next_rec = 1;
+                        uint16_t num_chunks = 0;
+                        memcpy(&next_rec, new_hdr + 24, 8);
+                        memcpy(&num_chunks, new_hdr + 42, 2);
+                        next_rec++;
+                        if (num_chunks == 0) num_chunks = 1;
+                        memcpy(new_hdr + 24, &next_rec, 8);
+                        memcpy(new_hdr + 42, &num_chunks, 2);
+                        uint32_t crc = tt_crc32(new_hdr, 120);
+                        memcpy(new_hdr + 124, &crc, 4);
+                        if (!pwrite_all(fd, new_hdr, sizeof new_hdr, 0) || tt_fd_sync(fd, false) != 0) {
+                            (void)pwrite_all(fd, hdr, sizeof hdr, 0);
+                            int tr;
+                            do { tr = ::ftruncate(fd, pos); } while (tr < 0 && errno == EINTR);
+                            (void)tt_fd_sync(fd, false);
                             io_err = 29u /* ERROR_WRITE_FAULT */;
-                        } else {
-                            uint64_t next_rec = 1;
-                            uint16_t num_chunks = 0;
-                            memcpy(&next_rec, hdr + 24, 8);
-                            memcpy(&num_chunks, hdr + 42, 2);
-                            next_rec++;
-                            if (num_chunks == 0) num_chunks = 1;
-                            memcpy(hdr + 24, &next_rec, 8);
-                            memcpy(hdr + 42, &num_chunks, 2);
-                            uint32_t crc = tt_crc32(hdr, 120);
-                            memcpy(hdr + 124, &crc, 4);
-                            if (!pwrite_all(fd, hdr, sizeof hdr, 0)) io_err = 29u /* ERROR_WRITE_FAULT */;
                         }
                     }
-                    ::close(fd);
                 }
+                if (tt_flock_close_ns(fd) != 0 && io_err == ERROR_SUCCESS)
+                    io_err = 29u /* ERROR_WRITE_FAULT */;
             }
         }
     }

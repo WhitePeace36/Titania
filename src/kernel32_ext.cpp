@@ -5872,20 +5872,13 @@ static WINAPI LONG tt_WerSetFlags(DWORD f)
 {
     tt::ScopedLock lk(wer_lock);
     __atomic_store_n(&wer_flags, f, __ATOMIC_RELAXED);
-    char path[300], tmp[320];
+    char path[300];
     pid_t self = (pid_t)tt_self_pid();
     if (wer_flags_file(self, path, sizeof path)) {
         uint64_t st = tt_proc_start(self);
-        int tr = st ? snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, (int)gettid()) : -1;
-        if (tr > 0 && (size_t)tr < sizeof tmp) {
+        if (st) {
             wer_shared_rec rec = { st, f, 0 };
-            int fd;
-            do { fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
-            if (fd >= 0) {
-                bool ok = tt_write_all_fd(fd, &rec, sizeof rec);
-                close(fd);
-                if (!ok || rename(tmp, path) != 0) unlink(tmp);
-            }
+            (void)tt_write_file_atomic(path, &rec, sizeof rec, 0600, false);
         }
     }
     return 0;

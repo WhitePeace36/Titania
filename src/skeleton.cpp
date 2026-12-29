@@ -153,15 +153,8 @@ bool write_missing_at(int dfd, const std::string &name, const char *data, size_t
     unlinkat(dfd, tmp, 0);   /* ours, left by a process of this pid that died */
     int fd = tt_openat_eintr(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return lasting_error(errno);
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(fd, (const char *)data + off, len - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) break;
-        off += (size_t)w;
-    }
-    bool ok = off == len;
-    if (close(fd)) ok = false;
+    bool ok = tt_write_all_fd(fd, data, len);
+    if (close(fd) != 0) ok = false;
     /* never over a file another process made meanwhile: link fails with EEXIST then */
     if (ok && linkat(dfd, tmp, dfd, name.c_str(), 0) && errno != EEXIST) {
         if (!renameat2(dfd, tmp, dfd, name.c_str(), RENAME_NOREPLACE)) return true;   /* renamed: no temporary left */
@@ -218,10 +211,10 @@ void tt_skeleton_prefix_init(const char *prefix)
     std::string have(stamp.size() + 1, 0);
     int sfd = tt_open_regular_ro(sp.c_str());
     if (sfd >= 0) {
-        ssize_t r;
-        do { r = read(sfd, &have[0], have.size()); } while (r < 0 && errno == EINTR);
+        size_t got = 0;
+        bool rok = tt_read_all_fd(sfd, &have[0], have.size(), &got);
         close(sfd);
-        if (r == (ssize_t)stamp.size() && !memcmp(have.data(), stamp.data(), stamp.size())) return;
+        if (rok && got == stamp.size() && !memcmp(have.data(), stamp.data(), stamp.size())) return;
     }
     /* a prefix whose stamp cannot be written (read-only, another user's): no walk at every start; the check lists what
      * it lacks */
@@ -248,13 +241,7 @@ void tt_skeleton_prefix_init(const char *prefix)
     }
     close(root);
     if (failed) return;   /* tried again at the next start (not for lasting_error: those stay missing) */
-    static uint64_t stamp_seq;
-    std::string tmp = sp + ".tt-" + std::to_string((int)getpid()) + "-" + std::to_string(__atomic_add_fetch(&stamp_seq, 1, __ATOMIC_RELAXED));
-    int fd = tt_open_eintr(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) return;
-    bool ok = tt_write_all_fd(fd, stamp.data(), stamp.size());
-    if (close(fd)) ok = false;
-    if (!ok || rename(tmp.c_str(), sp.c_str())) unlink(tmp.c_str());
+    (void)tt_write_file_atomic(sp.c_str(), stamp.data(), stamp.size(), 0644, false);
 }
 
 /* ------------------------------------------------------------------ titania --check-prefix */
