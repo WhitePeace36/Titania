@@ -517,27 +517,54 @@ public:
     LONGLONG preroll_dur_ = 0;
     bool preroll_has_dur_ = false;
     pthread_t presenter_tid_ = 0;
+    struct RenderToken {
+        Sink *sink = nullptr;
+        pthread_t tid = 0;
+        RenderToken *next_retired = nullptr;
+        static inline RenderToken *retired_head = nullptr;
+        static void drain_retired()
+        {
+            if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
+            RenderToken *list = __atomic_exchange_n(&retired_head, (RenderToken *)nullptr, __ATOMIC_ACQ_REL);
+            while (list) {
+                RenderToken *n = list->next_retired;
+                Sink *s = list->sink;
+                delete list;
+                if (s) s->unref();
+                list = n;
+            }
+        }
+        void retire()
+        {
+            RenderToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+            do { next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_head, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }
+    };
     std::vector<pthread_t> render_tids_;   /* threads currently inside r_->render() */
-    void render_over_locked()
+    void render_over_locked(pthread_t tid, bool plain = false)
     {
         for (size_t i = 0; i < render_tids_.size(); i++) {
-            if (pthread_equal(render_tids_[i], pthread_self())) {
+            if (pthread_equal(render_tids_[i], tid)) {
                 render_tids_.erase(render_tids_.begin() + (long)i);
                 break;
             }
         }
         if (shutdown_ && render_tids_.empty()) {
-            if (tt_unwind_ending) cond_broadcast_plain();
+            if (plain || tt_unwind_ending) cond_broadcast_plain();
             else cond_broadcast();
         }
     }
-    /* an exception left r_->render(): Shutdown waits for it no longer */
+    /* at_end=true safe: an exception, longjmp, or TerminateThread left r_->render() */
     static void render_unwound(void *p)
     {
-        if (!p) return;
-        Sink *s = static_cast<Sink *>(p);
-        tt::ScopedLock l(s->lock_);
-        s->render_over_locked();
+        auto *tok = static_cast<RenderToken *>(p);
+        if (!tok) return;
+        if (Sink *s = tok->sink) {
+            tt::PlainLock l(s->lock_);
+            s->render_over_locked(tok->tid, /*plain=*/true);
+        }
+        tok->retire();
     }
     int outstanding_ = 0;   /* sample requests not yet answered */
     tt_mf_ifaces::SinkExtState *ext_ = nullptr;
@@ -843,7 +870,7 @@ public:
             }
             {
                 tt::UnwindLock l(lock_);
-                if (d == Renderer::RENDER) render_over_locked();
+                if (d == Renderer::RENDER) render_over_locked(pthread_self());
                 request_more();
             }
         }
@@ -1107,6 +1134,7 @@ public:
                 if (!i.sample) marker_done(i, E_ABORT_);
         }
         if (t_box && k_box) { tt::AppCall app; t_box->ptr->CancelTimer(k_box->ptr); }
+        RenderToken::drain_retired();
         return S_OK;
     }
 };
@@ -1418,7 +1446,8 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
     tt::CallRefs refs;
     sink->ref();
     refs.hold(sink, [](void *p) { static_cast<Sink *>(p)->unref(); });
-    tt::CallEntry render_u(Sink::render_unwound);
+    Sink::RenderToken::drain_retired();
+    tt::UnwindUndo render_u(nullptr, Sink::render_unwound, /*at_end=*/true);
     { tt::AppCall app; sample->AddRef(); }
     refs.hold(sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
     LONGLONG sample_dur = 0;
@@ -1426,9 +1455,12 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
     { tt::AppCall app; dhr = sample->GetSampleDuration(&sample_dur); }
     bool sample_has_dur = (dhr >= 0 && sample_dur > 0);
     LONGLONG due_t = sink->r_->use_clock_timer() ? sink->r_->sample_due_time(sample) : 0;
+    Sink::RenderToken *tok = sink->r_->rateless() ? new (std::nothrow) Sink::RenderToken() : nullptr;
+    if (tok) refs.hold(tok, [](void *p) { delete static_cast<Sink::RenderToken *>(p); });
     HRESULT hr = S_OK;
     bool render_sync = false;
     bool drop_stopped = false;
+    bool arm_ns = false;
     {
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) hr = MF_E_STREAMSINK_REMOVED;
@@ -1474,15 +1506,18 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             /* Rateless sinks (e.g. SampleGrabber with ignore_clock) render synchronously in both
              * RUNNING and PAUSED states (verified: Wine mf.c:6060-6068), while deferring request_more()
              * until RUNNING. Track render_tids_ so Shutdown() waits for any in-flight sync render. */
-            if (!tt::try_vec_grow(sink->render_tids_, sink->render_tids_.size() + 1)) {
+            if (!tok || !tt::try_vec_grow(sink->render_tids_, sink->render_tids_.size() + 1)) {
                 hr = E_OUTOFMEMORY;
             } else {
                 if (sink->outstanding_) sink->outstanding_--;
-                {
-                    tt::NoStop ns;
-                    sink->render_tids_.push_back(pthread_self());
-                    render_u.held(sink);
-                }
+                tt_nosuspend_enter();
+                arm_ns = true;
+                refs.give(tok);
+                sink->ref();
+                tok->sink = sink;
+                tok->tid = pthread_self();
+                sink->render_tids_.push_back(tok->tid);
+                render_u.held(tok);
                 render_sync = true;
             }
         } else {
@@ -1503,6 +1538,8 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             }
         }
     }
+    if (arm_ns) tt_nosuspend_leave();
+    if (!render_sync && tok) { refs.undo(tok); tok = nullptr; }
     if (hr < 0 || drop_stopped) refs.undo(sample);
     else if (render_sync) {
         sink->r_->render(sample);
@@ -1511,8 +1548,9 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             tt::UnwindLock l(sink->lock_);
             {
                 tt::NoStop ns;
-                sink->render_over_locked();
+                sink->render_over_locked(tok->tid);
                 render_u.held(nullptr);
+                render_u.end();
             }
             if (!sink->shutdown_ && (sink->state_ == Sink::RUNNING || (sink->r_->is_grabber() && sink->state_ == Sink::PAUSED))) {
                 if (sink->r_->is_grabber()) {
@@ -1523,7 +1561,8 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
                 }
             }
         }
-        render_u.pop();
+        delete tok;
+        sink->unref();
     } else sink->schedule_timer();
     return hr;
 }
@@ -1849,11 +1888,14 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
             tt::com_release_safe(st);
         }
     }
-    tt::CallEntry render_u(Sink::render_unwound);
+    Sink::RenderToken::drain_retired();
+    tt::UnwindUndo render_u(nullptr, Sink::render_unwound, /*at_end=*/true);
     if (st_obj) refs.hold(st_obj);
     ComRef<tt::IUnknown> old_key;
     IMFSample_ *smp = nullptr;
-    bool stale = false, resched = false;
+    Sink::RenderToken *tok = new (std::nothrow) Sink::RenderToken();
+    if (tok) refs.hold(tok, [](void *p) { delete static_cast<Sink::RenderToken *>(p); });
+    bool stale = false, resched = false, arm_ns = false;
     {
         tt::UnwindLock l(sink->lock_);
         if (st_obj && st_obj->gen != sink->timer_gen_) {
@@ -1870,12 +1912,17 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
                     sink->marker_done(m, S_OK);
                 }
                 if (!sink->items_.empty()) {
-                    if (tt::try_vec_grow(sink->render_tids_, sink->render_tids_.size() + 1)) {
+                    if (tok && tt::try_vec_grow(sink->render_tids_, sink->render_tids_.size() + 1)) {
                         smp = sink->items_.front().sample;
                         sink->items_.pop_front();
-                        tt::NoStop ns;
-                        sink->render_tids_.push_back(pthread_self());
-                        render_u.held(sink);
+                        tt_nosuspend_enter();
+                        arm_ns = true;
+                        refs.give(tok);
+                        sink->ref();
+                        tok->sink = sink;
+                        tok->tid = pthread_self();
+                        sink->render_tids_.push_back(tok->tid);
+                        render_u.held(tok);
                     } else {
                         resched = true;
                     }
@@ -1883,6 +1930,8 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
             }
         }
     }
+    if (arm_ns) tt_nosuspend_leave();
+    if (!smp && tok) { refs.undo(tok); tok = nullptr; }
     if (smp) refs.hold(smp, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
     auto *old_kbox = old_key.take_box();
     if (old_kbox) refs.hold(old_kbox, [](void *p) { static_cast<ComBox<tt::IUnknown> *>(p)->drop(); });
@@ -1896,8 +1945,9 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
             tt::UnwindLock l(sink->lock_);
             {
                 tt::NoStop ns;
-                sink->render_over_locked();
+                sink->render_over_locked(tok->tid);
                 render_u.held(nullptr);
+                render_u.end();
             }
             if (!sink->shutdown_ && sink->state_ == Sink::RUNNING) {
                 if (sink->r_->is_grabber()) {
@@ -1908,7 +1958,8 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
                 }
             }
         }
-        render_u.pop();
+        delete tok;
+        sink->unref();
         sink->schedule_timer();
     } else if (resched) {
         sink->schedule_timer();
@@ -2302,7 +2353,7 @@ public:
         if (!client_) return;
         IAudioClock_ *c = nullptr;
         UINT64 f = 0;
-        if (client_->GetService(IID_IAudioClock_mf, (void **)&c) >= 0 && c) {
+        if (client_->GetService(StackGuid(IID_IAudioClock_mf), (void **)&c) >= 0 && c) {
             if (c->GetFrequency(&f) >= 0 && f) { aud_clk_ = c; aud_freq_ = f; }
             else c->Release();
         }
@@ -2419,7 +2470,7 @@ public:
         }
         en->Release();
         if (!dev) return MF_E_NO_AUDIO_PLAYBACK_DEVICE;
-        HRESULT hr = dev->Activate(IID_IAudioClient_mf, 1, nullptr, (void **)&client_);
+        HRESULT hr = dev->Activate(StackGuid(IID_IAudioClient_mf), 1, nullptr, (void **)&client_);
         if (pinned_dev) keep_.spec.dev = dev; else { keep_.spec.role = (int)role; dev->Release(); }
         if (hr < 0 || !client_) { client_ = nullptr; return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
         WAVEFORMATEX_ *mf = nullptr;
@@ -2446,12 +2497,12 @@ public:
         hr = client_->Initialize(0 /* shared */, spec.flags, spec.dur, 0, &f.Format, &spec.session);
         if (hr >= 0) tt_audio_client_rests(client_);
         if (hr >= 0) hr = client_->GetBufferSize(&bufsize_);
-        if (hr >= 0) hr = client_->GetService(IID_IAudioRenderClient_mf, (void **)&render_);
+        if (hr >= 0) hr = client_->GetService(StackGuid(IID_IAudioRenderClient_mf), (void **)&render_);
         if (hr < 0) { tt_log("mf: the audio renderer cannot open its WASAPI stream (0x%08x)\n", (unsigned)hr); return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
         tt_wasapi::ISimpleAudioVolume *sv = nullptr;
         tt_wasapi::IAudioSessionControl *sc = nullptr;
-        client_->GetService(tt_wasapi::IID_ISimpleAudioVolume, (void **)&sv);
-        client_->GetService(tt_wasapi::IID_IAudioSessionControl, (void **)&sc);
+        client_->GetService(StackGuid(tt_wasapi::IID_ISimpleAudioVolume), (void **)&sv);
+        client_->GetService(StackGuid(tt_wasapi::IID_IAudioSessionControl), (void **)&sc);
         ComRef<tt_wasapi::ISimpleAudioVolume>::adopt(sv, vol_);
         ComRef<tt_wasapi::IAudioSessionControl>::adopt(sc, sess_ctl_);
         IAudioClock_ *drop_clk = nullptr;
@@ -2585,8 +2636,8 @@ public:
             if (!lost) {
                 tt_wasapi::ISimpleAudioVolume *nv = nullptr;
                 tt_wasapi::IAudioSessionControl *nc = nullptr;
-                client_->GetService(tt_wasapi::IID_ISimpleAudioVolume, (void **)&nv);
-                client_->GetService(tt_wasapi::IID_IAudioSessionControl, (void **)&nc);
+                client_->GetService(StackGuid(tt_wasapi::IID_ISimpleAudioVolume), (void **)&nv);
+                client_->GetService(StackGuid(tt_wasapi::IID_IAudioSessionControl), (void **)&nc);
                 if (nv) {
                     if (auto *vb = new (std::nothrow) ComBox<tt_wasapi::ISimpleAudioVolume>(nv)) {
                         old_sv.swap(vol_);

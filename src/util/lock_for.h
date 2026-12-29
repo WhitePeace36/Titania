@@ -28,6 +28,7 @@ static inline int tt_mutex_lock_for(pthread_mutex_t *m, unsigned ms)
         tt_ns_blocked--;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_blocked_futex = prev_futex;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_nosuspend_leave(); tt_nosuspend_enter();
         tt_blocked_futex = futex;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -39,6 +40,7 @@ static inline int tt_mutex_lock_for(pthread_mutex_t *m, unsigned ms)
     tt_ns_blocked--;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_blocked_futex = prev_futex;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (r && r != EOWNERDEAD) tt_nosuspend_leave();
     return r;
 }

@@ -22475,3 +22475,11 @@ src/dshow_classes.cpp                 ^test_h46_p0_av01_02_dsh_rtl_1440\b
 src/ntdll_rtl_ext.cpp                 ^test_h46_p0_av01_02_dsh_rtl_1440\b
 src/ntdll_memstream.cpp               ^test_h46_p0_av01_02_dsh_rtl_1440\b
 tests/test_h46_p0_av01_02_dsh_rtl_1440.c ^test_h46_p0_av01_02_dsh_rtl_1440\b
+# test_h46_p1_dlk01_04_all_1440: Bug Hunt 46 P1 H46-DLK-01..04 + H46-UNW-10/H46-PKO-04/H46-UNW-11/H46-APC-07
+src/dshow_render.cpp                  ^test_h46_p1_dlk01_04_all_1440\b
+src/mfsinks.cpp                       ^test_h46_p1_dlk01_04_all_1440\b
+src/util/audio_keep.h                 ^test_h46_p1_dlk01_04_all_1440\b
+src/process_suspend.cpp               ^test_h46_p1_dlk01_04_all_1440\b
+src/util/lock_for.h                   ^test_h46_p1_dlk01_04_all_1440\b
+src/oleaut32_ext.cpp                  ^test_h46_p1_dlk01_04_all_1440\b
+tests/test_h46_p1_dlk01_04_all_1440.c ^test_h46_p1_dlk01_04_all_1440\b

@@ -53,10 +53,16 @@ struct AudioSpec {
             en->Release();
             if (!d) return E_FAIL;
         }
-        HRESULT hr = d->Activate(tt_wasapi::IID_IAudioClient, 1 /* CLSCTX_INPROC_SERVER */, nullptr, (void **)&c);
+        GUID iid_ac = tt_wasapi::IID_IAudioClient;
+        asm volatile("" : "+m"(iid_ac));
+        HRESULT hr = d->Activate(iid_ac, 1 /* CLSCTX_INPROC_SERVER */, nullptr, (void **)&c);
         d->Release();
         if (hr == S_OK) hr = c->Initialize(0 /* shared */, flags, dur, 0, &fmt.Format, &session);
-        if (hr == S_OK) hr = c->GetService(flow ? tt_wasapi::IID_IAudioCaptureClient : tt_wasapi::IID_IAudioRenderClient, service);
+        if (hr == S_OK) {
+            GUID iid_svc = flow ? tt_wasapi::IID_IAudioCaptureClient : tt_wasapi::IID_IAudioRenderClient;
+            asm volatile("" : "+m"(iid_svc));
+            hr = c->GetService(iid_svc, service);
+        }
         if (hr == S_OK && rests) tt_audio_client_rests(c);
         if (hr == S_OK) *client = c;
         else if (c) c->Release();
@@ -106,6 +112,7 @@ class AudioStandIn final : public tt_wasapi::IAudioClient, public tt_wasapi::IAu
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tt_blocked_futex = prev_futex;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
             }
         }
         static TT_COLD_FN void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 1); }

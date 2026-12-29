@@ -2514,6 +2514,7 @@ int tt_mutex_lock_blocked(pthread_mutex_t *m)
         tt_ns_blocked--;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_blocked_futex = prev_futex;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_nosuspend_leave(); tt_nosuspend_enter();
         tt_blocked_futex = futex;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -2539,6 +2540,7 @@ int tt_mutex_lock_blocked(pthread_mutex_t *m)
     tt_ns_blocked--;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_blocked_futex = prev_futex;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     return r;
 }
 /* Whoever comes first takes a free lock, also ahead of the thread that was woken for it: no switch of threads for each short call.
@@ -2574,6 +2576,7 @@ WINAPI bool tt::CallMutex::wait()
         tt_ns_blocked--;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_blocked_futex = prev_futex;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (is_late) { tt_count_lock_wait = NULL; late.fetch_sub(2, std::memory_order_relaxed); }
         if (stop) return false;
     }
@@ -2613,9 +2616,9 @@ int tt_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock, co
     tt_nosuspend_enter();
     tt_cond_wait_word = NULL;
     __atomic_sub_fetch(&w[1], 1u, __ATOMIC_SEQ_CST);
-    tt_nosuspend_leave();
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_blocked_futex = prev_futex;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_nosuspend_leave();
     pthread_mutex_lock(m);
     return (e == ETIMEDOUT || e == EINVAL) ? e : 0;
 }
@@ -2683,9 +2686,9 @@ bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_n
     __atomic_sub_fetch(&tt_look_waiters, 1u, __ATOMIC_SEQ_CST);
     tt_cond_wait_word = NULL;
     __atomic_sub_fetch(&w[1], 1u, __ATOMIC_SEQ_CST);
-    tt_nosuspend_leave();
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_blocked_futex = prev_futex;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_nosuspend_leave();
     pthread_mutex_lock(m);
     if (r < 0 && e != EAGAIN && e != EINTR && e != ETIMEDOUT &&
         __atomic_load_n(&w[0], __ATOMIC_ACQUIRE) == seq &&

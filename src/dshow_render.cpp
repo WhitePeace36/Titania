@@ -525,26 +525,21 @@ struct QuartzUiInit {
     std::atomic<int> refs{2};
 };
 static QuartzUiInit *g_retired_ui_inits = nullptr;
-/* at_end=true safe: strictly atomic + PlainLock(g_ui_lock) intrusive retire (no tt_handle_close/delete/ScopedLock). */
+/* at_end=true & NoStop safe: lock-free atomic retire (no mutex/tt_handle_close/delete). */
 static void quartz_ui_init_retire(void *p)
 {
     auto *q = static_cast<QuartzUiInit *>(p);
     if (!q) return;
     if (q->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        tt_mutex_lock_plain(&g_ui_lock);
-        q->next_retired = g_retired_ui_inits;
-        g_retired_ui_inits = q;
-        tt_mutex_unlock_plain(&g_ui_lock);
+        QuartzUiInit *h = __atomic_load_n(&g_retired_ui_inits, __ATOMIC_RELAXED);
+        do { q->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_ui_inits, &h, q, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     }
 }
 static void quartz_ui_drain_retired()
 {
-    QuartzUiInit *list = nullptr;
-    {
-        tt::ScopedLock l(g_ui_lock);
-        list = g_retired_ui_inits;
-        g_retired_ui_inits = nullptr;
-    }
+    if (__builtin_expect(!__atomic_load_n(&g_retired_ui_inits, __ATOMIC_ACQUIRE), 1)) return;
+    QuartzUiInit *list = __atomic_exchange_n(&g_retired_ui_inits, (QuartzUiInit *)nullptr, __ATOMIC_ACQ_REL);
     while (list) {
         QuartzUiInit *next = list->next_retired;
         if (list->th) tt_handle_close(list->th);
