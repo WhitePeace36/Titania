@@ -4,6 +4,7 @@
 #include "util/handle_rights.h"
 #include "nls.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/wow64_out.h"
@@ -728,38 +729,71 @@ static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR
 
 /* ------------------------------------------------------------------ restricted tokens, impersonation, logons */
 
+/* Close a newly minted custom handle safely if poking it back to guest *out faults. */
+static void close_new_custom_handle(HANDLE h, int kind, const void *data)
+{
+    tt::Ref hr = tt::handle(h, TT_OBJ_CUSTOM);
+    if (hr && hr->u.custom.kind == kind && (!data || hr->u.custom.data == data))
+        tt_handle_close_if(h, hr.get());
+}
+
+/* Snapshot a SID_AND_ATTRIBUTES array into out_buf (sid_buf entries, invalid SIDs stored as zeros). */
+static DWORD read_sid_attr_arr(DWORD cnt, const void *arr, tt::TryBuf &out_buf)
+{
+    if (!cnt || !arr) return 0;
+    const size_t sa = 2 * sizeof(void *);
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)cnt, sa, &bytes) || !tt_mem_readable(arr, bytes))
+        return 998 /* ERROR_NOACCESS */;
+    for (DWORD i = 0; i < cnt; i++) {
+        const void *s = nullptr;
+        if (!tt_peek_copy(&s, (const BYTE *)arr + (size_t)i * sa, sizeof s) || !s)
+            return 998 /* ERROR_NOACCESS */;
+        BYTE hdr[8];
+        if (!tt_peek_copy(hdr, s, sizeof hdr))
+            return 998 /* ERROR_NOACCESS */;
+        sid_buf b = {};
+        if (hdr[0] == 1 && hdr[1] <= 15) {
+            size_t slen = 8u + 4u * (size_t)hdr[1];
+            if (!tt_peek_copy(b.b, s, slen)) return 998 /* ERROR_NOACCESS */;
+            b.b[0] = 1;
+            b.b[1] = hdr[1];
+        } else {
+            if (hdr[1] <= 15 && !tt_mem_readable(s, 8u + 4u * (size_t)hdr[1]))
+                return 998 /* ERROR_NOACCESS */;
+        }
+        if (!out_buf.append(&b, sizeof b)) return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    return 0;
+}
+
+/* Snapshot an LUID_AND_ATTRIBUTES array into out_buf (DWORD low parts where high part == 0). */
+static DWORD read_del_priv_arr(DWORD cnt, const void *arr, tt::TryBuf &out_buf)
+{
+    if (!cnt || !arr) return 0;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)cnt, (size_t)12, &bytes) || !tt_mem_readable(arr, bytes))
+        return 998 /* ERROR_NOACCESS */;
+    for (DWORD i = 0; i < cnt; i++) {
+        DWORD e[3];
+        if (!tt_peek_copy(e, (const BYTE *)arr + (size_t)i * 12u, sizeof e))
+            return 998 /* ERROR_NOACCESS */;
+        if (!e[1] && !out_buf.append(&e[0], sizeof(DWORD)))
+            return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    return 0;
+}
+
 /* CreateRestrictedToken: a copy with the SIDs to disable as deny-only groups, the privileges deleted
  * and the restricting SIDs recorded (AccessCheck checks them in a second pass) */
 static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, void *dis, DWORD ndel, void *del, DWORD nres, void *res, HANDLE *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    const size_t sa = 2 * sizeof(void *);   /* SID_AND_ATTRIBUTES */
-    /* the SIDs an array names, an invalid one as zeros; 0: ok, else ERROR_NOACCESS / ERROR_NOT_ENOUGH_MEMORY */
-    auto read_sid_arr = [sa](DWORD cnt, void *arr, std::vector<sid_buf> &sids) -> DWORD {
-        if (!cnt || !arr) return 0;
-        size_t bytes = 0;
-        if (!tt::checked_mul((size_t)cnt, sa, &bytes) || !tt_mem_readable(arr, bytes)) return 998 /* ERROR_NOACCESS */;
-        for (DWORD i = 0; i < cnt; i++) {
-            const void *s;
-            tt_read_once(s, (const BYTE *)arr + (size_t)i * sa);
-            if (!s || !tt_mem_readable(s, 8)) return 998 /* ERROR_NOACCESS */;
-            sid_buf b;
-            if (!sid_copy(b, s)) {
-                uint8_t sub = 0;
-                if (!tt_peek_u8((const BYTE *)s + 1, &sub) || (sub <= 15 && !tt_mem_readable(s, 8u + 4u * sub))) return 998 /* ERROR_NOACCESS */;
-                b = {};
-            }
-            if (!tt::try_vec_grow(sids, sids.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
-            sids.push_back(b);
-        }
-        return 0;
-    };
-    std::vector<sid_buf> dis_sids, res_sids;
-    DWORD arr_err = read_sid_arr(ndis, dis, dis_sids);
-    if (!arr_err) arr_err = read_sid_arr(nres, res, res_sids);
-    size_t del_bytes = 0;
-    if (!arr_err && ndel && del && (!tt::checked_mul((size_t)ndel, (size_t)12, &del_bytes) || !tt_mem_readable(del, del_bytes)))
-        arr_err = 998 /* ERROR_NOACCESS */;
+    if (flags & ~0xFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::TryBuf dis_buf, res_buf, del_buf;
+    DWORD arr_err = read_sid_attr_arr(ndis, dis, dis_buf);
+    if (!arr_err) arr_err = read_sid_attr_arr(nres, res, res_buf);
+    if (!arr_err) arr_err = read_del_priv_arr(ndel, del, del_buf);
     if (arr_err) {
         tt_set_last_error(arr_err);
         return FALSE;
@@ -772,40 +806,67 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
     token *n = token_copy(src.t, src->kind);
     if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { n };
+    const sid_buf *dis_ptr = (const sid_buf *)dis_buf.data();
+    const size_t dis_n = dis_buf.size() / sizeof(sid_buf);
+    const sid_buf *res_ptr = (const sid_buf *)res_buf.data();
+    const size_t res_n = res_buf.size() / sizeof(sid_buf);
+    const DWORD *del_ptr = (const DWORD *)del_buf.data();
+    const size_t del_n = del_buf.size() / sizeof(DWORD);
     const bool was_plain = !n->filtered || n->lua;
     if ((flags & ~2u /* SANDBOX_INERT: sweep434 */) || ndis || ndel || nres) n->filtered = true;   /* (sweep168, refused.token.restricted.no_SID: nothing done, no restrictions) */
-    for (const sid_buf &b : res_sids) if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!res_sids.empty()) {
-        size_t rb = 0;
-        if (res_sids.size() > (size_t)INT_MAX || !tt::checked_mul(res_sids.size(), sizeof(sid_buf), &rb) || !tt::try_alloc_probe(rb)) {
+    for (size_t i = 0; i < res_n; i++) if (!sid_valid(res_ptr[i].b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<sid_buf> res_sids;
+    if (res_n) {
+        if (res_n > (size_t)INT_MAX || !tt::try_vec_grow(res_sids, res_n)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
+        res_sids.assign(res_ptr, res_ptr + res_n);
     }
     if (!token_restrict(n, flags, res_sids)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const bool other_res = (flags & (1u | 8u)) || ndis || ndel || nres;
     if (other_res) n->lua = false;
     if (flags & 4u /* LUA_TOKEN */) token_apply_lua(n, !other_res && was_plain);
     /* SidsToDisable: those of the user and its groups become deny-only (unknown SIDs are ignored) */
-    for (const sid_buf &b : dis_sids) {
-        if (!sid_valid(b.b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        token_deny_sid(n, b.b);
+    for (size_t i = 0; i < dis_n; i++) {
+        if (!sid_valid(dis_ptr[i].b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        token_deny_sid(n, dis_ptr[i].b);
     }
     /* PrivilegesToDelete, or all but SeChangeNotifyPrivilege (DISABLE_MAX_PRIVILEGE) */
     auto drop = [&](DWORD luid) { int k = priv_index(n, luid); if (k >= 0) { memmove(&n->p[k], &n->p[k + 1], sizeof n->p[0] * (n->nprivs - k - 1)); n->nprivs--; } };
     if (flags & 1 /* DISABLE_MAX_PRIVILEGE */) { for (int k = n->nprivs; k-- > 0; ) if (n->p[k].luid != 23) drop(n->p[k].luid); }
-    else for (DWORD i = 0; i < ndel; i++) {
-        const BYTE *e = (const BYTE *)del + (size_t)i * 12u;
-        uint32_t lo = 0, hi = 0;
-        if (!tt_peek_u32(e, &lo) || !tt_peek_u32(e + 4u, &hi)) {
-            tt_set_last_error(998 /* ERROR_NOACCESS */);
-            return FALSE;
-        }
-        if (!hi) drop(lo);
+    else for (size_t i = 0; i < del_n; i++) drop(del_ptr[i]);
+    /* Inherit source handle's access rights (H41-SCB-01: never escalate TOKEN_DUPLICATE-only handles to TOKEN_ALL_ACCESS). */
+    DWORD have = src.granted;
+    DWORD out_acc = have ? (have == 0x80000000u ? 0u : (have & 0x01FFFFFFu)) : 0xF01FFu;
+    HANDLE h_out = token_handle(n, out_acc);
+    if (!h_out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!tt_poke(out, h_out)) {
+        close_new_custom_handle(h_out, 'K', n);
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
     }
-    *out = token_handle(n, 0xF01FF);
-    if (!*out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
+}
+/* Unrestricted elevated High-IL admin, SYSTEM service, or (when allow_tcb) enabled SeTcbPrivilege.
+ * Blocks UAC/Medium-IL, Low-IL, Untrusted, Restricted, AppContainer, LocalService, NetworkService,
+ * Anonymous, and Identification-level impersonation callers (H42-SEC-04 / H43-SNI-02). */
+static bool caller_is_privileged_admin(bool allow_tcb)
+{
+    if (tt_caller_is_system_service()) return true;
+    TokRef cur((HANDLE)(LONG_PTR)-6);
+    if (!cur) return false;
+    tt::ScopedLock l(cur->lock);
+    if (cur->kind & IMP_ANONYMOUS) return false;
+    if (token_type_imp(cur.t) && (cur->kind & 0xFFu) < 2u /* SecurityImpersonation */) return false;
+    if (cur->appcontainer || cur->nrestrict || cur->write_restricted || cur->deny_only || cur->filtered)
+        return false;
+    if (token_il(cur.t) < 12288u /* SECURITY_MANDATORY_HIGH_RID */) return false;
+    if (allow_tcb) {
+        int pi = priv_index(cur.t, 7 /* SeTcbPrivilege */);
+        if (pi >= 0 && (cur->p[pi].attrs & 2u /* SE_PRIVILEGE_ENABLED */)) return true;
+    }
+    return cur->elevated && (cur->acct == TOK_ACCT_SYSTEM || cur->acct == TOK_ACCT_USER);
 }
 static bool ascii_ieq_u16(std::u16string_view w, const char *a)
 {
@@ -906,6 +967,10 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
         tt_set_last_error(1326 /* ERROR_LOGON_FAILURE */);
         return FALSE;
     }
+    if (svc_acct != TOK_ACCT_USER && !caller_is_privileged_admin(true)) {
+        tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD);
+        return FALSE;
+    }
     if (!tok_out) {
         if (allow_null_tok) { tt_set_last_error(0); return TRUE; }
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -957,12 +1022,18 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
         return FALSE;
     }
     HANDLE h = token_handle(t, 0xF01FF /* TOKEN_ALL_ACCESS */);
-    token_unref(t);
     if (!h) {
+        token_unref(t);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    memcpy(tok_out, &h, sizeof h);
+    if (!tt_poke(tok_out, h)) {
+        close_new_custom_handle(h, 'K', t);
+        token_unref(t);
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    token_unref(t);
     tt_set_last_error(0);
     return TRUE;
 }
@@ -971,12 +1042,10 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
 static WINAPI BOOL tt_LogonUserW(const WCHAR *user, const WCHAR *dom, const WCHAR *pw, DWORD type, DWORD prov, HANDLE *tok)
 {
     if (tok) {
-        if (!tt_mem_writable(tok, sizeof(HANDLE))) {
+        if (!tt_poke(tok, (HANDLE)NULL)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        HANDLE null_h = NULL;
-        memcpy(tok, &null_h, sizeof null_h);
     }
 
     size_t ulen = 0, dlen = 0, plen = 0;
@@ -1000,9 +1069,13 @@ static WINAPI BOOL tt_LogonUserW(const WCHAR *user, const WCHAR *dom, const WCHA
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    memcpy(uname.data(), user, ulen * sizeof(WCHAR));
-    if (dom && dlen) memcpy(dname.data(), dom, dlen * sizeof(WCHAR));
-    if (pw && plen) memcpy(pname.data(), pw, plen * sizeof(WCHAR));
+    if (!tt_peek_copy(uname.data(), user, ulen * sizeof(WCHAR)) ||
+        (dom && dlen && !tt_peek_copy(dname.data(), dom, dlen * sizeof(WCHAR))) ||
+        (pw && plen && !tt_peek_copy(pname.data(), pw, plen * sizeof(WCHAR)))) {
+        if (!pname.empty()) explicit_bzero(pname.data(), pname.size() * sizeof(char16_t));
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     BOOL ok = logon_user_u16(uname, dom != nullptr, dname, pw != nullptr, pname, type, prov, tok, false);
     if (!pname.empty()) explicit_bzero(pname.data(), pname.size() * sizeof(char16_t));
     return ok;
@@ -1010,12 +1083,10 @@ static WINAPI BOOL tt_LogonUserW(const WCHAR *user, const WCHAR *dom, const WCHA
 static WINAPI BOOL tt_LogonUserA(const char *user, const char *dom, const char *pw, DWORD type, DWORD prov, HANDLE *tok)
 {
     if (tok) {
-        if (!tt_mem_writable(tok, sizeof(HANDLE))) {
+        if (!tt_poke(tok, (HANDLE)NULL)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        HANDLE null_h = NULL;
-        memcpy(tok, &null_h, sizeof null_h);
     }
 
     size_t ulen = 0, dlen = 0, plen = 0;
@@ -1553,26 +1624,28 @@ static LONG lsa_parse_rights_array(const void *rights_in, ULONG count, std::vect
     out.clear();
     if (!rights_in || count == 0) return ST_LSA_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
-    size_t arr_bytes = 0, vec_bytes = 0;
+    size_t arr_bytes = 0;
     if (!tt::checked_mul((size_t)count, sizeof(LSA_UNICODE_STRING_), &arr_bytes))
         return (LONG)0xC0000005;
     if (!tt_probe_read_range(rights_in, arr_bytes, &pst))
         return (LONG)pst;
-    if (!tt::checked_mul((size_t)count, sizeof(std::u16string), &vec_bytes) ||
-        !tt::try_alloc_probe(vec_bytes))
+    if (!tt::try_vec_grow(out, count))
         return ST_LSA_INSUFFICIENT_RESOURCES_;
     const auto *arr = (const LSA_UNICODE_STRING_ *)rights_in;
-    out.reserve(count);
     for (ULONG i = 0; i < count; i++) {
         LSA_UNICODE_STRING_ u{};
-        tt_read_once(u, arr + i);
+        if (!tt_peek_copy(&u, arr + i, sizeof u))
+            return (LONG)0xC0000005;
         if (u.Length == 0 || (u.Length & 1u) != 0 || u.Length > u.MaximumLength || !u.Buffer)
             return ST_LSA_INVALID_PARAMETER_;
         if (!tt_probe_read_range(u.Buffer, u.Length, &pst))
             return (LONG)pst;
         size_t chars = u.Length / 2;
-        std::u16string s(chars, u'\0');
-        memcpy(s.data(), u.Buffer, u.Length);
+        std::u16string s;
+        if (!tt::try_str_reset_resize(s, chars))
+            return ST_LSA_INSUFFICIENT_RESOURCES_;
+        if (!tt_peek_copy(s.data(), u.Buffer, u.Length))
+            return (LONG)0xC0000005;
         /* Reject embedded NULs so REG_MULTI_SZ serialization stays unambiguous */
         if (s.find(u'\0') != std::u16string::npos) return ST_LSA_INVALID_PARAMETER_;
         out.push_back(std::move(s));
@@ -1580,9 +1653,10 @@ static LONG lsa_parse_rights_array(const void *rights_in, ULONG count, std::vect
     return 0;
 }
 
-static bool lsa_reg_read_rights(const std::u16string &subkey, std::vector<std::u16string> &out)
+static bool lsa_reg_read_rights(const std::u16string &subkey, std::vector<std::u16string> &out, bool *oom_out = nullptr)
 {
     out.clear();
+    if (oom_out) *oom_out = false;
     tt_reg_system reg_sys_;
     typedef LONG (WINAPI *open_t)(HANDLE, const char16_t *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *query_t)(HANDLE, const char16_t *, DWORD *, DWORD *, BYTE *, DWORD *);
@@ -1599,23 +1673,40 @@ static bool lsa_reg_read_rights(const std::u16string &subkey, std::vector<std::u
 
     DWORD type = 0, cb = 0;
     LONG r = reg_query(hk, u"Rights", NULL, &type, NULL, &cb);
-    if (r != 0 || type != 7 /* REG_MULTI_SZ */ || cb < 2 || !tt::try_alloc_probe(cb)) {
+    if (r != 0 || type != 7 /* REG_MULTI_SZ */ || cb < 2) {
         reg_close(hk);
         return false;
     }
-    std::vector<BYTE> raw(cb);
-    r = reg_query(hk, u"Rights", NULL, &type, raw.data(), &cb);
+    tt::TryBuf raw;
+    if (!raw.resize(cb)) {
+        reg_close(hk);
+        if (oom_out) *oom_out = true;
+        return false;
+    }
+    r = reg_query(hk, u"Rights", NULL, &type, raw.bytes(), &cb);
     reg_close(hk);
     if (r != 0 || type != 7 || cb < 2) return false;
 
     size_t nw = cb / 2;
-    const char16_t *w = (const char16_t *)raw.data();
+    const char16_t *w = (const char16_t *)raw.bytes();
     size_t i = 0;
     while (i < nw) {
         size_t j = i;
         while (j < nw && w[j] != u'\0') j++;
         if (j == i) break;
-        out.emplace_back(w + i, j - i);
+        if (!tt::try_vec_grow(out, out.size() + 1u)) {
+            out.clear();
+            if (oom_out) *oom_out = true;
+            return false;
+        }
+        std::u16string item;
+        if (!tt::try_str_reset_resize(item, j - i)) {
+            out.clear();
+            if (oom_out) *oom_out = true;
+            return false;
+        }
+        memcpy(item.data(), w + i, (j - i) * sizeof(char16_t));
+        out.push_back(std::move(item));
         i = j + 1;
     }
     return !out.empty();
@@ -1685,13 +1776,13 @@ static WINAPI LONG tt_LsaOpenPolicy(void *system, void *attrs, DWORD access, HAN
     if (!out) return ST_LSA_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (LONG)pst;
-    *out = NULL;   /* every failure returns a NULL handle (Win11) */
+    if (!tt_poke(out, (HANDLE)NULL)) return (LONG)0xC0000005;   /* every failure returns a NULL handle (Win11) */
     if (!attrs) return ST_LSA_INVALID_PARAMETER_;
     if (!tt_probe_read_range(attrs, sizeof(LSA_OBJECT_ATTRIBUTES_), &pst)) return (LONG)pst;
     if (system) {
         if (!tt_probe_read_range(system, sizeof(LSA_UNICODE_STRING_), &pst)) return (LONG)pst;
         LSA_UNICODE_STRING_ sys{};
-        tt_read_once(sys, system);
+        if (!tt_peek_copy(&sys, system, sizeof sys)) return (LONG)0xC0000005;
         if (sys.Length > 0 && sys.Buffer) {   /* no buffer: the local machine */
             /* a malformed name is taken as a remote one nobody answers */
             if ((sys.Length & 1u) != 0 || sys.Length > sys.MaximumLength) return (LONG)0xC0020017 /* RPC_NT_SERVER_UNAVAILABLE */;
@@ -1702,10 +1793,25 @@ static WINAPI LONG tt_LsaOpenPolicy(void *system, void *attrs, DWORD access, HAN
         return ST_LSA_ACCESS_DENIED_;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
         return ST_PRIVILEGE_NOT_HELD_;
-    DWORD granted = lsa_map_policy_access(access);
+    /* H43-SNI-02: gate administrative/mutating LSA policy rights behind elevated admin/SYSTEM non-sandboxed caller. */
+    DWORD granted = 0;
+    if (caller_is_privileged_admin(false)) {
+        granted = lsa_map_policy_access(access);
+    } else {
+        constexpr DWORD nonadmin_ok = LSA_POLICY_EXECUTE_ | 0x01000000u; /* READ_CONTROL | VIEW_LOCAL | LOOKUP_NAMES | ACCESS_SYSTEM_SECURITY */
+        DWORD explicit_req = lsa_map_policy_access(access & ~0x02000000u /* MAXIMUM_ALLOWED */);
+        if ((explicit_req & ~nonadmin_ok) != 0)
+            return ST_LSA_ACCESS_DENIED_;
+        granted = explicit_req;
+        if (access & 0x02000000u /* MAXIMUM_ALLOWED */)
+            granted |= LSA_POLICY_EXECUTE_;
+    }
     HANDLE h = scm_handle('L', (intptr_t)(uintptr_t)granted);
     if (!h) return (LONG)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES: handle table full (as LsaOpenPolicy's sibling in advapi32_lsa_efs_safer.cpp) */
-    *out = h;
+    if (!tt_poke(out, h)) {
+        close_new_custom_handle(h, 'L', (void *)(uintptr_t)granted);
+        return (LONG)0xC0000005;
+    }
     return 0;
 }
 static WINAPI LONG tt_LsaClose(HANDLE h)
@@ -1731,6 +1837,7 @@ static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, U
     DWORD granted = 0;
     LONG st = lsa_check_policy(pol, LSA_POLICY_LOOKUP_NAMES_, &granted);
     if (st) return st;
+    if (!caller_is_privileged_admin(false)) return ST_LSA_ACCESS_DENIED_;
     std::u16string subkey;
     st = lsa_validate_sid_subkey(sid, subkey);
     if (st) return st;
@@ -1740,7 +1847,9 @@ static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, U
 
     tt::ScopedLock lk(lsa_rights_lock);
     std::vector<std::u16string> cur;
-    bool existed = lsa_reg_read_rights(subkey, cur);
+    bool oom = false;
+    bool existed = lsa_reg_read_rights(subkey, cur, &oom);
+    if (oom) return ST_LSA_INSUFFICIENT_RESOURCES_;
     if (!existed && (granted & LSA_POLICY_CREATE_ACCOUNT_) == 0)
         return ST_LSA_ACCESS_DENIED_;
     for (const auto &r : to_add) {
@@ -1748,7 +1857,13 @@ static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, U
         for (const auto &e : cur) {
             if (lsa_right_ieq(e, r)) { exists = true; break; }
         }
-        if (!exists) cur.push_back(r);
+        if (!exists) {
+            if (!tt::try_vec_grow(cur, cur.size() + 1u)) return ST_LSA_INSUFFICIENT_RESOURCES_;
+            std::u16string copy;
+            if (!tt::try_str_reset_resize(copy, r.size())) return ST_LSA_INSUFFICIENT_RESOURCES_;
+            if (!r.empty()) memcpy(copy.data(), r.data(), r.size() * sizeof(char16_t));
+            cur.push_back(std::move(copy));
+        }
     }
     if (!lsa_reg_write_rights(subkey, cur)) return ST_LSA_INSUFFICIENT_RESOURCES_;
     return 0;
@@ -1757,6 +1872,7 @@ static WINAPI LONG tt_LsaRemoveAccountRights(HANDLE pol, void *sid, BOOLEAN all,
 {
     LONG st = lsa_check_policy(pol, LSA_POLICY_LOOKUP_NAMES_);
     if (st) return st;
+    if (!caller_is_privileged_admin(false)) return ST_LSA_ACCESS_DENIED_;
     std::u16string subkey;
     st = lsa_validate_sid_subkey(sid, subkey);
     if (st) return st;
@@ -1768,19 +1884,21 @@ static WINAPI LONG tt_LsaRemoveAccountRights(HANDLE pol, void *sid, BOOLEAN all,
 
     tt::ScopedLock lk(lsa_rights_lock);
     std::vector<std::u16string> cur;
-    if (!lsa_reg_read_rights(subkey, cur)) return ST_LSA_OBJECT_NAME_NOT_FOUND_;
+    bool oom = false;
+    if (!lsa_reg_read_rights(subkey, cur, &oom))
+        return oom ? ST_LSA_INSUFFICIENT_RESOURCES_ : ST_LSA_OBJECT_NAME_NOT_FOUND_;
     if (all) {
         lsa_reg_delete_rights(subkey);
         return 0;
     }
     std::vector<std::u16string> kept;
-    kept.reserve(cur.size());
-    for (const auto &e : cur) {
+    if (!tt::try_vec_grow(kept, cur.size())) return ST_LSA_INSUFFICIENT_RESOURCES_;
+    for (auto &e : cur) {
         bool drop = false;
         for (const auto &r : to_rm) {
             if (lsa_right_ieq(e, r)) { drop = true; break; }
         }
-        if (!drop) kept.push_back(e);
+        if (!drop) kept.push_back(std::move(e));
     }
     if (kept.empty()) {
         lsa_reg_delete_rights(subkey);
@@ -1796,8 +1914,7 @@ static WINAPI LONG tt_LsaEnumerateAccountRights(HANDLE pol, void *sid, void **ri
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(rights, sizeof(void *), &pst)) return (LONG)pst;
     if (!tt_probe_write_range(n, sizeof(ULONG), &pst)) return (LONG)pst;
-    *rights = NULL;
-    *n = 0;
+    if (!tt_poke(rights, (void *)NULL) || !tt_poke(n, (ULONG)0)) return (LONG)0xC0000005;
 
     LONG st = lsa_check_policy(pol, LSA_POLICY_LOOKUP_NAMES_);
     if (st) return st;
@@ -1808,8 +1925,9 @@ static WINAPI LONG tt_LsaEnumerateAccountRights(HANDLE pol, void *sid, void **ri
     std::vector<std::u16string> cur;
     {
         tt::ScopedLock lk(lsa_rights_lock);
-        if (!lsa_reg_read_rights(subkey, cur) || cur.empty())
-            return ST_LSA_OBJECT_NAME_NOT_FOUND_;
+        bool oom = false;
+        if (!lsa_reg_read_rights(subkey, cur, &oom) || cur.empty())
+            return oom ? ST_LSA_INSUFFICIENT_RESOURCES_ : ST_LSA_OBJECT_NAME_NOT_FOUND_;
     }
 
     size_t arr_bytes = 0, str_bytes = 0, total = 0;
@@ -1835,8 +1953,19 @@ static WINAPI LONG tt_LsaEnumerateAccountRights(HANDLE pol, void *sid, void **ri
         arr[i].Buffer        = wp;
         wp += len + 1;
     }
-    *rights = arr;
-    *n = (ULONG)cur.size();
+    if (!tt_mem_writable(rights, sizeof(void *)) || !tt_mem_writable(n, sizeof(ULONG))) {
+        tt_heap_free(buf);
+        return (LONG)0xC0000005;
+    }
+    if (!tt_poke(n, (ULONG)cur.size())) {
+        tt_heap_free(buf);
+        return (LONG)0xC0000005;
+    }
+    if (!tt_poke(rights, (void *)arr)) {
+        tt_poke(n, (ULONG)0);
+        tt_heap_free(buf);
+        return (LONG)0xC0000005;
+    }
     return 0;
 }
 static WINAPI ULONG tt_LsaNtStatusToWinError(LONG st)
@@ -1896,13 +2025,13 @@ static NTSTATUS_S nt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, 
     int level = 0;
     if (oa) {
         if (!tt_probe_read_range(oa, sizeof local_oa, &pst)) return (NTSTATUS_S)pst;
-        tt_read_once(local_oa, oa);
+        if (!tt_peek_copy(&local_oa, oa, sizeof local_oa)) return (NTSTATUS_S)0xC0000005;
         has_oa = true;
         if (local_oa.sd && !probe_sd_read((const SD_ *)local_oa.sd, &pst)) return (NTSTATUS_S)pst;
         if (local_oa.qos) {
             if (!tt_probe_read_range(local_oa.qos, 12, &pst)) return (NTSTATUS_S)pst;
             DWORD qos[3];
-            memcpy(qos, local_oa.qos, sizeof qos);
+            if (!tt_peek_copy(qos, local_oa.qos, sizeof qos)) return (NTSTATUS_S)0xC0000005;
             level = (int)qos[1];   /* SECURITY_QUALITY_OF_SERVICE { Length, ImpersonationLevel, ... } */
         }
     }
@@ -1925,7 +2054,10 @@ static NTSTATUS_S nt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, 
                                  (has_oa && local_oa.sd) ? &own.own : nullptr,
                                  has_oa && (local_oa.attrs & 2 /* OBJ_INHERIT */));
     if (!e) {
-        memcpy(out, &h_out, sizeof h_out);
+        if (!tt_poke(out, h_out)) {
+            close_new_custom_handle(h_out, 'K', nullptr);
+            return (NTSTATUS_S)0xC0000005;
+        }
         return 0;
     }
     switch (e) {
@@ -2224,6 +2356,30 @@ static WINAPI NTSTATUS_S tt_NtAdjustGroupsToken(HANDLE token_h, BOOLEAN reset_to
     return 0;
 }
 
+/* H42-SEC-05: an existing AppContainer token cannot forge another package SID or add capabilities.
+ * Only deriving a valid child AppContainer (S-1-15-2-<7 parent subauths>-<4 child subauths>)
+ * from a root AppContainer (8 subauths) with a subset of src->caps is permitted. */
+static bool lowbox_can_derive(token *src, const sid_buf &pkg, const std::vector<group_def> &caps)
+{
+    tt::ScopedLock l(src->lock);
+    if (!src->appcontainer) return true;
+    static const BYTE kAppAuth[6] = { 0, 0, 0, 0, 0, 15 };
+    const BYTE *pb = src->pkg_sid.b;
+    const BYTE *nb = pkg.b;
+    if (pb[0] != 1 || pb[1] != 8 || memcmp(pb + 2, kAppAuth, 6) != 0 || tt_rd32_le(pb + 8) != 2u)
+        return false;
+    if (nb[0] != 1 || nb[1] != 12 || memcmp(nb + 2, pb + 2, 6 + 8 * 4) != 0)
+        return false;
+    for (const auto &want : caps) {
+        bool found = false;
+        for (const auto &have : src->caps) {
+            if (sid_eq(have.sid.b, want.sid.b)) { found = true; break; }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 static token *lowbox_make(token *src, const sid_buf &pkg, std::vector<group_def> caps)
 {
     token *n = token_copy(src, src->kind);
@@ -2251,7 +2407,8 @@ NTSTATUS tt_create_lowbox_token_internal(HANDLE base_token, const BYTE *pkg_byte
     sid_buf pkg = {};
     memcpy(pkg.b, pkg_bytes, pkg_len);
     std::vector<group_def> caps;
-    caps.reserve(cap_in.size());
+    if (!cap_in.empty() && !tt::try_vec_grow(caps, cap_in.size()))
+        return (NTSTATUS)0xC000009Au;
     for (const auto &ci : cap_in) {
         if (ci.first.size() < 8 || ci.first.size() > sizeof(sid_buf) || !sid_valid(ci.first.data()) ||
             sid_len(ci.first.data()) != ci.first.size())
@@ -2261,13 +2418,15 @@ NTSTATUS tt_create_lowbox_token_internal(HANDLE base_token, const BYTE *pkg_byte
         g.attrs = ci.second;
         caps.push_back(g);
     }
-    DWORD err = 0;
-    token *src = token_of(base_token, 0x2 /* TOKEN_DUPLICATE */, &err);
+    DWORD err = 0, have = 0;
+    token *src = token_of(base_token, 0x2 /* TOKEN_DUPLICATE */, &err, &have);
     if (!src) return (NTSTATUS)token_err_to_nt(base_token, err);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { src };
+    if (!lowbox_can_derive(src, pkg, caps)) return (NTSTATUS)0xC0000022u;
     token *n = lowbox_make(src, pkg, std::move(caps));
     if (!n) return (NTSTATUS)0xC000009Au;
-    HANDLE h = token_handle(n, 0xF01FFu);
+    DWORD eff = have ? (have == 0x80000000u ? 0u : (have & 0x01FFFFFFu)) : 0xF01FFu;
+    HANDLE h = token_handle(n, eff);
     token_unref(n);
     if (!h) return (NTSTATUS)0xC000009Au;
     *out = h;
@@ -2283,7 +2442,7 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
     obj_attrs_ oa_copy = {};
     if (oa) {
         if (!tt_probe_read_range(oa, sizeof oa_copy, &pst)) return (NTSTATUS_S)pst;
-        tt_read_once(oa_copy, oa);
+        if (!tt_peek_copy(&oa_copy, oa, sizeof oa_copy)) return (NTSTATUS_S)0xC0000005;
         if (oa_copy.sd && !probe_sd_read((const SD_ *)oa_copy.sd, &pst)) return (NTSTATUS_S)pst;
     }
     sid_buf pkg = {};
@@ -2299,13 +2458,10 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
         size_t cap_bytes = 0;
         if (!caps || !tt::checked_mul((size_t)cap_count, sizeof(SID_ATTR_LB_), &cap_bytes)) return (NTSTATUS_S)0xC0000005;
         if (!tt_probe_read_range(caps, cap_bytes, &pst)) return (NTSTATUS_S)pst;   /* a guard page keeps its status */
-        size_t vec_bytes = 0;
-        if (!tt::checked_mul((size_t)cap_count, sizeof(group_def), &vec_bytes) ||
-            !tt::try_alloc_probe(vec_bytes)) return (NTSTATUS_S)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
-        cap_list.reserve(cap_count);
+        if (!tt::try_vec_grow(cap_list, cap_count)) return (NTSTATUS_S)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
         for (ULONG i = 0; i < cap_count; i++) {
             SID_ATTR_LB_ sa = {};
-            tt_read_once(sa, (const SID_ATTR_LB_ *)caps + i);
+            if (!tt_peek_copy(&sa, (const SID_ATTR_LB_ *)caps + i, sizeof sa)) return (NTSTATUS_S)0xC0000005;
             sid_buf cs = {};
             if (!sid_copy(cs, sa.Sid, &pst)) {
                 if (pst) return (NTSTATUS_S)pst;
@@ -2332,14 +2488,19 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
 
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
         return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    if (!lowbox_can_derive(src, pkg, cap_list)) return (NTSTATUS_S)0xC0000022; /* STATUS_ACCESS_DENIED */
     token *n = lowbox_make(src, pkg, std::move(cap_list));
     if (!n) return (NTSTATUS_S)0xC000009A;
     DWORD eff = access ? access : (have ? (have == 0x80000000u ? 0u : (have & 0x01FFFFFFu)) : 0xF01FFu);
     HANDLE h = token_handle_sa(n, eff, (oa && oa_copy.sd) ? &own.own : nullptr,
                                oa && (oa_copy.attrs & 2 /* OBJ_INHERIT */));
+    if (!h) { token_unref(n); return (NTSTATUS_S)0xC000009A; }
+    if (!tt_poke(out, h)) {
+        close_new_custom_handle(h, 'K', n);
+        token_unref(n);
+        return (NTSTATUS_S)0xC0000005;
+    }
     token_unref(n);
-    if (!h) return (NTSTATUS_S)0xC000009A;
-    memcpy(out, &h, sizeof h);
     return 0;
 }
 
@@ -2364,7 +2525,7 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     if (groups) {
         if (!tt_probe_read_range(groups, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
         DWORD gcnt = 0;
-        tt_read_once(gcnt, groups);
+        if (!tt_peek_copy(&gcnt, groups, sizeof gcnt)) return (NTSTATUS_S)0xC0000005;
         struct SID_ATTR_T_ { void *Sid; DWORD Attributes; };
         struct TOK_GRPS_T_ { DWORD c; SID_ATTR_T_ g[1]; };
         constexpr size_t goff = offsetof(TOK_GRPS_T_, g);
@@ -2378,7 +2539,7 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     if (privs) {
         if (!tt_probe_read_range(privs, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
         DWORD pcnt = 0;
-        tt_read_once(pcnt, privs);
+        if (!tt_peek_copy(&pcnt, privs, sizeof pcnt)) return (NTSTATUS_S)0xC0000005;
         size_t pbytes = 0;
         if (pcnt && (!tt::checked_mul((size_t)pcnt, 12u, &pbytes) ||
                      !tt::checked_add((size_t)4u, pbytes, &pbytes)))
@@ -2390,23 +2551,23 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     int level = 2; /* SecurityImpersonation */
     if (oa) {
         if (!tt_probe_read_range(oa, sizeof oa_copy, &pst)) return (NTSTATUS_S)pst;
-        tt_read_once(oa_copy, oa);
+        if (!tt_peek_copy(&oa_copy, oa, sizeof oa_copy)) return (NTSTATUS_S)0xC0000005;
         if (oa_copy.sd && !probe_sd_read((const SD_ *)oa_copy.sd, &pst)) return (NTSTATUS_S)pst;
         if (oa_copy.qos) {
             if (!tt_probe_read_range(oa_copy.qos, 12, &pst)) return (NTSTATUS_S)pst;
             DWORD qos[3];
-            memcpy(qos, oa_copy.qos, sizeof qos);
+            if (!tt_peek_copy(qos, oa_copy.qos, sizeof qos)) return (NTSTATUS_S)0xC0000005;
             level = (int)qos[1];
             if (level < 0 || level > 3) return (NTSTATUS_S)0xC00000A5;
         }
     }
     const void *user_sid_p = nullptr;
-    tt_read_once(user_sid_p, user);
+    if (!tt_peek_copy(&user_sid_p, user, sizeof user_sid_p)) return (NTSTATUS_S)0xC0000005;
     if (!user_sid_p) return (NTSTATUS_S)0xC0000078;
-    if (!probe_sid_read(user_sid_p, &pst)) return (NTSTATUS_S)pst;
-    if (!sid_valid(user_sid_p)) return (NTSTATUS_S)0xC0000078;
+    sid_buf user_sid_snap;
+    if (!sid_copy(user_sid_snap, user_sid_p, &pst)) return pst ? (NTSTATUS_S)pst : (NTSTATUS_S)0xC0000078;
     const void *pg_sid_p = nullptr;
-    tt_read_once(pg_sid_p, primary_group);
+    if (!tt_peek_copy(&pg_sid_p, primary_group, sizeof pg_sid_p)) return (NTSTATUS_S)0xC0000005;
     if (!pg_sid_p) return (NTSTATUS_S)0xC0000078;
     sid_buf pg_sid;
     if (!sid_copy(pg_sid, pg_sid_p, &pst)) return pst ? (NTSTATUS_S)pst : (NTSTATUS_S)0xC0000078;
@@ -2423,7 +2584,7 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     if (default_dacl) {
         if (!tt_probe_read_range(default_dacl, sizeof(void *), &pst)) { token_unref(n); return (NTSTATUS_S)pst; }
         const ACL_ *acl = nullptr;
-        tt_read_once(acl, default_dacl);
+        if (!tt_peek_copy(&acl, default_dacl, sizeof acl)) { token_unref(n); return (NTSTATUS_S)0xC0000005; }
         if (acl) {
             auto *nd = new (std::nothrow) std::vector<BYTE>;
             if (!nd) { token_unref(n); return (NTSTATUS_S)0xC000009A; }
@@ -2434,9 +2595,13 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     }
     HANDLE h = token_handle_sa(n, access ? access : 0xF01FF, (oa && oa_copy.sd) ? &own.own : nullptr,
                                oa && (oa_copy.attrs & 2 /* OBJ_INHERIT */));
+    if (!h) { token_unref(n); return (NTSTATUS_S)0xC000009A; }
+    if (!tt_poke(out, h)) {
+        close_new_custom_handle(h, 'K', n);
+        token_unref(n);
+        return (NTSTATUS_S)0xC0000005;
+    }
     token_unref(n);
-    if (!h) return (NTSTATUS_S)0xC000009A;
-    memcpy(out, &h, sizeof h);
     return 0;
 }
 

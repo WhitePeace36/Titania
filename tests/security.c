@@ -5630,7 +5630,31 @@ int main(int argc, char **argv)
         }
     }
     /* Topic 398: advapi32 LsaAddAccountRights / LsaRemoveAccountRights / LsaEnumerateAccountRights */
-    {
+    if (uac) {
+        /* H43-SNI-02: unelevated UAC caller is denied admin LSA policy rights; read/lookup succeeds (Win11) */
+        LSA_OBJECT_ATTRIBUTES oa;
+        memset(&oa, 0, sizeof oa);
+        oa.Length = sizeof oa;
+        LSA_HANDLE pol = (LSA_HANDLE)(ULONG_PTR)0xdeadbeef;
+        CHECK(LsaOpenPolicy(NULL, &oa, POLICY_ALL_ACCESS, &pol) == (NTSTATUS)0xC0000022 && pol == NULL);
+        CHECK(LsaOpenPolicy(NULL, &oa, GENERIC_ALL, &pol) == (NTSTATUS)0xC0000022 && pol == NULL);
+        CHECK(LsaOpenPolicy(NULL, &oa, POLICY_CREATE_ACCOUNT, &pol) == (NTSTATUS)0xC0000022 && pol == NULL);
+        CHECK(LsaOpenPolicy(NULL, &oa, POLICY_VIEW_LOCAL_INFORMATION, &pol) == 0 && pol != NULL);
+        if (pol) CHECK(LsaClose(pol) == 0);
+        pol = NULL;
+        CHECK(LsaOpenPolicy(NULL, &oa, POLICY_LOOKUP_NAMES, &pol) == 0 && pol != NULL);
+        if (pol) {
+            SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
+            PSID test_sid = NULL;
+            CHECK(AllocateAndInitializeSid(&nt_auth, 5, 21, 398000001, 398000002, 398000003, 1099, 0, 0, 0, &test_sid));
+            static WCHAR r1[] = L"SeServiceLogonRight";
+            LSA_UNICODE_STRING add1 = { (USHORT)(wcslen(r1) * sizeof(WCHAR)), (USHORT)((wcslen(r1) + 1) * sizeof(WCHAR)), r1 };
+            CHECK(LsaAddAccountRights(pol, test_sid, &add1, 1) == (NTSTATUS)0xC0000022);
+            CHECK(LsaRemoveAccountRights(pol, test_sid, TRUE, NULL, 0) == (NTSTATUS)0xC0000022);
+            FreeSid(test_sid);
+            CHECK(LsaClose(pol) == 0);
+        }
+    } else {
         LSA_OBJECT_ATTRIBUTES oa;
         memset(&oa, 0, sizeof oa);
         oa.Length = sizeof oa;

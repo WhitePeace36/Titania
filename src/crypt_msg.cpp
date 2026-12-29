@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <new>
 #include <string_view>
+#include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/pkcs7.h>
 #include <openssl/rsa.h>
@@ -820,6 +821,33 @@ bool dpapi_open(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aa
     return ok;
 }
 }
+static bool dpapi_gcm_feed_guest(EVP_CIPHER_CTX *c, bool enc, BYTE *dst, const BYTE *guest_src,
+                                 size_t len, size_t *out_written, bool *faulted)
+{
+    BYTE chunk[8192];
+    size_t off = 0, w = 0;
+    bool ok = true;
+    while (off < len) {
+        size_t take = (len - off) > sizeof chunk ? sizeof chunk : (len - off);
+        if (!tt_peek_copy(chunk, guest_src + off, take)) {
+            if (faulted) *faulted = true;
+            ok = false;
+            break;
+        }
+        int l = 0;
+        if (!(enc ? EVP_EncryptUpdate(c, dst ? dst + w : NULL, &l, chunk, (int)take)
+                  : EVP_DecryptUpdate(c, dst ? dst + w : NULL, &l, chunk, (int)take))) {
+            ERR_clear_error();
+            ok = false;
+            break;
+        }
+        if (dst && l > 0) w += (size_t)l;
+        off += take;
+    }
+    OPENSSL_cleanse(chunk, sizeof chunk);
+    if (out_written) *out_written = w;
+    return ok;
+}
 /* blob: Windows' DPAPI_BLOB start (dwVersion 1, the DPAPI provider GUID: what programs test to tell a protected blob)
  * | "TTDP" | u32 desc bytes | desc (UTF-16) | nonce[12] | tag[16] | ciphertext; "TTDP" on is authenticated with the
  * entropy. Blobs from before the prefix (bare "TTDP") still open. */
@@ -832,22 +860,16 @@ static WINAPI BOOL tt_CryptProtectData(DATA_BLOB_ *in, const WCHAR *desc, DATA_B
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_mem_readable(in, sizeof *in) || !tt_mem_writable(out, sizeof *out) ||
+    DATA_BLOB_ in_s = {};
+    if (!tt_peek_copy(&in_s, in, sizeof in_s) || !tt_mem_writable(out, sizeof *out) ||
         (prompt && !tt_mem_readable(prompt, sizeof(DWORD)))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    DATA_BLOB_ in_s = {};
-    memcpy(&in_s, in, sizeof in_s);
-    asm volatile("" : "+m"(in_s));
     DATA_BLOB_ ent_s = {};
-    if (entropy) {
-        if (!tt_mem_readable(entropy, sizeof *entropy)) {
-            tt_set_last_error(ERROR_NOACCESS);
-            return FALSE;
-        }
-        memcpy(&ent_s, entropy, sizeof ent_s);
-        asm volatile("" : "+m"(ent_s));
+    if (entropy && !tt_peek_copy(&ent_s, entropy, sizeof ent_s)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
     }
     /* no input buffer fails even for 0 bytes (Win11 26100) */
     if (!in_s.pbData || (entropy && ent_s.cbData && !ent_s.pbData)) {
@@ -858,10 +880,10 @@ static WINAPI BOOL tt_CryptProtectData(DATA_BLOB_ *in, const WCHAR *desc, DATA_B
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    size_t dlen = 0;
     uint64_t dl64 = 0;
     if (desc) {
         constexpr size_t max_dlen = (size_t)((INT32_MAX - 36) / 2);
-        size_t dlen = 0;
         if (!tt_safe_wcsnlen(desc, max_dlen + 1, &dlen)) {
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
@@ -887,17 +909,48 @@ static WINAPI BOOL tt_CryptProtectData(DATA_BLOB_ *in, const WCHAR *desc, DATA_B
     if (!blob) { OPENSSL_cleanse(key, 32); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BYTE *b = blob + sizeof dpapi_prefix;
     memcpy(blob, dpapi_prefix, sizeof dpapi_prefix);
-    memcpy(b, local_machine ? "TTDM" : "TTDP", 4); memcpy(b + 4, &dl, 4); if (dl) memcpy(b + 8, desc, dl);
+    memcpy(b, local_machine ? "TTDM" : "TTDP", 4);
+    memcpy(b + 4, &dl, 4);
+    if (dl) {
+        if (dlen && !tt_peek_copy(b + 8, desc, dlen * sizeof(WCHAR))) {
+            OPENSSL_cleanse(key, 32);
+            tt_heap_free(blob);
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        WCHAR nul = 0;
+        memcpy(b + 8 + dlen * sizeof(WCHAR), &nul, sizeof nul);
+    }
     BYTE *nonce = b + hdr, *tag = nonce + 12, *ct = tag + 16;
     if (!fill_random(nonce, 12)) { OPENSSL_cleanse(key, 32); tt_heap_free(blob); return FALSE; }
-    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, l2 = 0;
-    int ok = c != NULL && EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_EncryptUpdate(c, NULL, &l, b, (int)hdr);
-    if (ok && entropy && ent_s.cbData) ok = EVP_EncryptUpdate(c, NULL, &l, ent_s.pbData, (int)ent_s.cbData);
-    l = 0;
-    ok = ok && (!in_s.cbData || EVP_EncryptUpdate(c, ct, &l, in_s.pbData, (int)in_s.cbData)) && EVP_EncryptFinal_ex(c, ct + l, &l2) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, tag);
-    EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
-    if (!ok) { tt_heap_free(blob); tt_set_last_error(NTE_BAD_KEY_); return FALSE; }
-    out->cbData = total; out->pbData = blob;
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+    int l = 0, l2 = 0;
+    size_t ct_written = 0;
+    bool faulted = false;
+    bool ok = c != NULL && EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) == 1 &&
+              EVP_EncryptUpdate(c, NULL, &l, b, (int)hdr) == 1;
+    if (ok && entropy && ent_s.cbData)
+        ok = dpapi_gcm_feed_guest(c, true, NULL, ent_s.pbData, ent_s.cbData, NULL, &faulted);
+    if (ok && in_s.cbData)
+        ok = dpapi_gcm_feed_guest(c, true, ct, in_s.pbData, in_s.cbData, &ct_written, &faulted);
+    if (ok) {
+        ok = EVP_EncryptFinal_ex(c, ct + ct_written, &l2) == 1 &&
+             EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, tag) == 1;
+    }
+    EVP_CIPHER_CTX_free(c);
+    OPENSSL_cleanse(key, 32);
+    if (!ok) {
+        ERR_clear_error();
+        tt_heap_free(blob);
+        tt_set_last_error(faulted ? ERROR_NOACCESS : NTE_BAD_KEY_);
+        return FALSE;
+    }
+    DATA_BLOB_ out_blob = { total, blob };
+    if (!tt_poke_copy(out, &out_blob, sizeof out_blob)) {
+        tt_heap_free(blob);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     tt_set_last_error(0 /* ERROR_SUCCESS */);
     return TRUE;
 }
@@ -906,59 +959,137 @@ static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB
     (void)res; (void)flags;
     unsigned char key[32];
     if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_readable(in, sizeof *in) || !tt_mem_writable(out, sizeof *out) ||
+    DATA_BLOB_ in_s = {};
+    if (!tt_peek_copy(&in_s, in, sizeof in_s) || !tt_mem_writable(out, sizeof *out) ||
         (desc && !tt_mem_writable(desc, sizeof *desc)) ||
         (prompt && !tt_mem_readable(prompt, sizeof(DWORD)))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    DATA_BLOB_ in_s = {};
-    memcpy(&in_s, in, sizeof in_s);
-    asm volatile("" : "+m"(in_s));
     if (!in_s.pbData || !in_s.cbData) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (in_s.cbData > (DWORD)INT32_MAX) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (!tt_mem_readable(in_s.pbData, in_s.cbData)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     DATA_BLOB_ ent_s = {};
-    if (entropy) {
-        if (!tt_mem_readable(entropy, sizeof *entropy)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        memcpy(&ent_s, entropy, sizeof ent_s);
-        asm volatile("" : "+m"(ent_s));
+    if (entropy && !tt_peek_copy(&ent_s, entropy, sizeof ent_s)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
     }
-    const BYTE *bp = in_s.pbData; DWORD bn = in_s.cbData;
-    if (bn >= sizeof dpapi_prefix && !memcmp(bp, dpapi_prefix, sizeof dpapi_prefix)) { bp += sizeof dpapi_prefix; bn -= sizeof dpapi_prefix; }
+    BYTE head[sizeof dpapi_prefix + 8];
+    size_t head_n = in_s.cbData < sizeof head ? in_s.cbData : sizeof head;
+    if (!tt_peek_copy(head, in_s.pbData, head_n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    const BYTE *bp = in_s.pbData;
+    DWORD bn = in_s.cbData;
+    const BYTE *hp = head;
+    size_t hn = head_n;
+    if (bn >= sizeof dpapi_prefix && !memcmp(hp, dpapi_prefix, sizeof dpapi_prefix)) {
+        bp += sizeof dpapi_prefix;
+        bn -= sizeof dpapi_prefix;
+        hp += sizeof dpapi_prefix;
+        hn -= sizeof dpapi_prefix;
+    }
     /* Non-DPAPI short blobs (< 56B = 20B prefix + 36B header/nonce/tag): ERROR_INVALID_PARAMETER (Win11 26100 S124-CSR-18);
      * longer non-matching blobs (e.g. 96B garbage in wave_1016_sweep71_72): ERROR_INVALID_DATA */
-    bool is_user = bn >= 36 && !memcmp(bp, "TTDP", 4);
-    bool is_machine = bn >= 36 && !memcmp(bp, "TTDM", 4);
+    bool is_user = bn >= 36 && hn >= 8 && !memcmp(hp, "TTDP", 4);
+    bool is_machine = bn >= 36 && hn >= 8 && !memcmp(hp, "TTDM", 4);
     if (!is_user && !is_machine) {
         tt_set_last_error(in_s.cbData < sizeof dpapi_prefix + 36 ? ERROR_INVALID_PARAMETER : ERROR_INVALID_DATA);
         return FALSE;
     }
     if (entropy && ent_s.cbData && (!ent_s.pbData || ent_s.cbData > (DWORD)INT32_MAX)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (entropy && ent_s.cbData && !tt_mem_readable(ent_s.pbData, ent_s.cbData)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    DWORD dl; memcpy(&dl, bp + 4, 4);
+    DWORD dl = 0;
+    memcpy(&dl, hp + 4, 4);
     if (dl > bn - 36 || dl > (DWORD)(INT32_MAX - 8)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     DWORD hdr = 8 + dl;
     DWORD clen = bn - hdr - 28;
     if (clen > (DWORD)INT32_MAX) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
-    if (!dpapi_scope_key(is_machine, key)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    const BYTE *nonce = bp + hdr, *tag = nonce + 12, *ct = tag + 16;
-    BYTE *p = (BYTE *)tt_local_alloc(clen ? clen : 1, false);
-    if (!p) { OPENSSL_cleanse(key, 32); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, l2 = 0;
-    int ok = c != NULL && EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_DecryptUpdate(c, NULL, &l, bp, (int)hdr);
-    if (ok && entropy && ent_s.cbData) ok = EVP_DecryptUpdate(c, NULL, &l, ent_s.pbData, (int)ent_s.cbData);
-    l = 0;
-    ok = ok && (!clen || EVP_DecryptUpdate(c, p, &l, ct, (int)clen)) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, (void *)tag) && EVP_DecryptFinal_ex(c, p + l, &l2);
-    EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
-    if (!ok) { if (clen) OPENSSL_cleanse(p, clen); tt_heap_free(p); tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
-    if (desc) {
-        WCHAR *d = (WCHAR *)tt_local_alloc(dl ? dl : 2, true);
-        if (!d) { if (clen) OPENSSL_cleanse(p, clen); tt_heap_free(p); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        if (dl) memcpy(d, bp + 8, dl);
-        *desc = d;
+    /* Snapshot authenticated header + nonce + tag once into host memory before GCM auth (H42-SEC-10). */
+    tt::TryBuf hdr_snap;
+    if (!hdr_snap.resize((size_t)hdr + 28u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!tt_peek_copy(hdr_snap.bytes(), bp, (size_t)hdr + 28u)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    const BYTE *snap_b = hdr_snap.bytes();
+    DWORD dl2 = 0;
+    memcpy(&dl2, snap_b + 4, 4);
+    if (memcmp(snap_b, is_machine ? "TTDM" : "TTDP", 4) != 0 || dl2 != dl) {
+        OPENSSL_cleanse(hdr_snap.bytes(), hdr_snap.size());
+        tt_set_last_error(ERROR_INVALID_DATA);
+        return FALSE;
     }
-    out->cbData = clen; out->pbData = p;
+    if (!dpapi_scope_key(is_machine, key)) {
+        OPENSSL_cleanse(hdr_snap.bytes(), hdr_snap.size());
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    const BYTE *nonce = snap_b + hdr, *tag = nonce + 12, *ct = bp + hdr + 28;
+    BYTE *p = (BYTE *)tt_local_alloc(clen ? clen : 1, false);
+    if (!p) {
+        OPENSSL_cleanse(key, 32);
+        OPENSSL_cleanse(hdr_snap.bytes(), hdr_snap.size());
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+    int l = 0, l2 = 0;
+    size_t pt_written = 0;
+    bool faulted = false;
+    bool ok = c != NULL && EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) == 1 &&
+              EVP_DecryptUpdate(c, NULL, &l, snap_b, (int)hdr) == 1;
+    if (ok && entropy && ent_s.cbData)
+        ok = dpapi_gcm_feed_guest(c, false, NULL, ent_s.pbData, ent_s.cbData, NULL, &faulted);
+    if (ok && clen)
+        ok = dpapi_gcm_feed_guest(c, false, p, ct, clen, &pt_written, &faulted);
+    if (ok) {
+        ok = EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, (void *)tag) == 1 &&
+             EVP_DecryptFinal_ex(c, p + pt_written, &l2) == 1;
+    }
+    EVP_CIPHER_CTX_free(c);
+    OPENSSL_cleanse(key, 32);
+    if (!ok) {
+        ERR_clear_error();
+        if (clen) OPENSSL_cleanse(p, clen);
+        tt_heap_free(p);
+        OPENSSL_cleanse(hdr_snap.bytes(), hdr_snap.size());
+        tt_set_last_error(faulted ? ERROR_NOACCESS : ERROR_INVALID_DATA);
+        return FALSE;
+    }
+    WCHAR *d = nullptr;
+    if (desc) {
+        d = (WCHAR *)tt_local_alloc(dl ? dl : 2, true);
+        if (!d) {
+            if (clen) OPENSSL_cleanse(p, clen);
+            tt_heap_free(p);
+            OPENSSL_cleanse(hdr_snap.bytes(), hdr_snap.size());
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (dl) memcpy(d, snap_b + 8, dl);
+    }
+    OPENSSL_cleanse(hdr_snap.bytes(), hdr_snap.size());
+    if (!tt_mem_writable(out, sizeof *out) || (desc && !tt_mem_writable(desc, sizeof *desc))) {
+        if (d) tt_heap_free(d);
+        if (clen) OPENSSL_cleanse(p, clen);
+        tt_heap_free(p);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    DATA_BLOB_ out_blob = { clen, p };
+    if (!tt_poke_copy(out, &out_blob, sizeof out_blob)) {
+        if (d) tt_heap_free(d);
+        if (clen) OPENSSL_cleanse(p, clen);
+        tt_heap_free(p);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (desc && !tt_poke(desc, d)) {
+        DATA_BLOB_ zero_blob = { 0, nullptr };
+        if (tt_poke_copy(out, &zero_blob, sizeof zero_blob)) {
+            if (clen) OPENSSL_cleanse(p, clen);
+            tt_heap_free(p);
+        }
+        tt_heap_free(d);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     tt_set_last_error(0 /* ERROR_SUCCESS */);
     return TRUE;
 }
@@ -2453,6 +2584,7 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
     if (m) *m = NULL;
     if (c) *c = NULL;
     FileView data;
+    tt::TryBuf blob_snap;
     SubjectFd sf;
     bool stream_pe = false;
     if (t == 1 /* CERT_QUERY_OBJECT_FILE */) {
@@ -2492,7 +2624,15 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
             tt_set_last_error(E_INVALIDARG_);
             return FALSE;
         }
-        data.borrow(Bytes(b.pbData, b.cbData));
+        if (!blob_snap.resize(b.cbData)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (!tt_peek_copy(blob_snap.bytes(), b.pbData, b.cbData)) {
+            tt_set_last_error(E_INVALIDARG_);
+            return FALSE;
+        }
+        data.borrow(Bytes(blob_snap.bytes(), blob_snap.size()));
     }
     else {
         if (__builtin_expect(tt_debug, 0)) TT_TRACE("CryptQueryObject: invalid args type=%u obj=%p\n", (unsigned)t, o);

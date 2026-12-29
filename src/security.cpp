@@ -1018,6 +1018,45 @@ static WINAPI BOOL tt_ImpersonateSelf(int level)
     return TRUE;
 }
 static WINAPI BOOL tt_RevertToSelf(void) { set_thread_token(tt_current(), nullptr); return TRUE; }
+/* Windows SeTokenCanImpersonate policy (H42-SEC-06): preserve same-user same-IL behavior (PCP-6),
+ * and downgrade >= SecurityImpersonation to SecurityIdentification when the calling process lacks
+ * enabled SeImpersonatePrivilege (29) and the target has higher IL, fewer restrictions, or another account SID. */
+static bool impersonation_needs_downgrade(token *target)
+{
+    if (!target) return false;
+    DWORD lvl = target->kind & 0xFFu;
+    if (lvl < 2u /* SecurityImpersonation */ || (target->kind & IMP_ANONYMOUS)) return false;
+    token *caller = process_token();
+    if (!caller || caller == target) return false;
+    token *lo = caller < target ? caller : target;
+    token *hi = caller < target ? target : caller;
+    tt::ScopedLock l1(lo->lock), l2(hi->lock);
+    if (!(caller->kind & IMP_ANONYMOUS)) {
+        int pi = priv_index(caller, 29 /* SeImpersonatePrivilege */);
+        if (pi >= 0 && (caller->p[pi].attrs & 2u /* SE_PRIVILEGE_ENABLED */)) return false;
+    }
+    if (token_il(target) > token_il(caller)) return true;
+    if (!caller->elevated && target->elevated) return true;
+    if (caller->appcontainer && (!target->appcontainer || !sid_eq(caller->pkg_sid.b, target->pkg_sid.b)))
+        return true;
+    bool caller_res = caller->nrestrict > 0 || caller->write_restricted || caller->deny_only != 0;
+    bool target_res = target->nrestrict > 0 || target->write_restricted || target->deny_only != 0;
+    if (caller_res && !target_res) return true;
+    if (caller->filtered && !target->filtered) return true;
+    return !sid_eq(token_user_sid(caller).b, token_user_sid(target).b);
+}
+static token *impersonation_apply_downgrade(token *k, bool copy_on_downgrade)
+{
+    if (!k || !impersonation_needs_downgrade(k)) return k;
+    DWORD dk = imp_kind(1 /* SecurityIdentification */) | (k->kind & IMP_ANONYMOUS);
+    if (!copy_on_downgrade) {
+        k->kind = dk;
+        return k;
+    }
+    token *d = token_copy(k, dk);
+    token_unref(k);
+    return d;
+}
 /* SetThreadToken: NULL thread = the calling one, NULL token = stop impersonating; the thread gets
  * the token object itself */
 extern DWORD tt_rthread_set_token(tt_object *t, const uint8_t *blob, uint32_t size);   /* spawn.cpp */
@@ -1042,6 +1081,8 @@ static WINAPI BOOL tt_SetThreadToken(HANDLE *th, HANDLE t)
         k = token_of(t, 0x4 /* TOKEN_IMPERSONATE */, &err);
         if (!k) { tt_set_last_error(err); return FALSE; }
         if (!token_type_imp(k)) { token_unref(k); tt_set_last_error(ERROR_BAD_TOKEN_TYPE_); return FALSE; }
+        k = impersonation_apply_downgrade(k, true);
+        if (!k) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
     /* the primary thread of a child that has not started (Chromium's sandbox: its target's initial token).
      * OpenThreadToken on it keeps giving this token after the child reverted (Windows: ERROR_NO_TOKEN) - enough for Chromium */
@@ -1074,10 +1115,15 @@ static WINAPI BOOL tt_ImpersonateLoggedOnUser(HANDLE t)
     DWORD granted = k.granted, need = token_type_imp(k.t) ? 0x4 : 0x2;
     if (granted && (granted & need) != need) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     token *imp;
-    if (token_type_imp(k.t)) { imp = k.t; token_ref(imp); }
-    else {
+    if (token_type_imp(k.t)) {
+        imp = k.t;
+        token_ref(imp);
+        imp = impersonation_apply_downgrade(imp, true);
+        if (!imp) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    } else {
         imp = token_copy(k.t, imp_kind(2) | (k->kind & IMP_ANONYMOUS));
         if (!imp) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        imp = impersonation_apply_downgrade(imp, false);
     }
     set_thread_token(tt_current(), imp);
     return TRUE;
@@ -1162,6 +1208,7 @@ extern "C++" BOOL tt_sec_impersonate_token(void *tok)
     token *src = (token *)tok;
     token *t = token_copy(src, src->kind);
     if (!t) return FALSE;
+    t = impersonation_apply_downgrade(t, false);
     set_thread_token(tt_current(), t);
     return TRUE;
 }
@@ -1182,6 +1229,7 @@ static WINAPI BOOL tt_ImpersonateNamedPipeClient(HANDLE pipe)
     token *t = token_copy((token *)ctok, ((token *)ctok)->kind);
     token_unref((token *)ctok);
     if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    t = impersonation_apply_downgrade(t, false);
     set_thread_token(tt_current(), t);
     return TRUE;
 }

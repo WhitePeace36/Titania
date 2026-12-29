@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <algorithm>
@@ -46,7 +47,7 @@ namespace {
 enum : DWORD {
     T_NOT_TIME_VALID = 0x1, T_REVOKED = 0x4, T_NOT_SIGNATURE_VALID = 0x8, T_NOT_VALID_FOR_USAGE = 0x10, T_UNTRUSTED_ROOT = 0x20,
     T_REV_UNKNOWN = 0x40, T_CYCLIC = 0x80, T_INVALID_EXTENSION = 0x100, T_INVALID_POLICY = 0x200, T_INVALID_BASIC_CONSTRAINTS = 0x400,
-    T_INVALID_NAME_CONSTRAINTS = 0x800, T_EXCLUDED_NC = 0x2000, T_NOT_PERMITTED_NC = 0x4000,
+    T_INVALID_NAME_CONSTRAINTS = 0x800, T_EXCLUDED_NC = 0x8000, T_NOT_PERMITTED_NC = 0x4000,
     T_PARTIAL = 0x10000, T_OFFLINE_REV = 0x1000000, T_EXPLICIT_DISTRUST = 0x4000000,
     T_UNSUPPORTED_CRITICAL = 0x8000000, T_HAS_WEAK_SIGNATURE = 0x100000,
     I_EXACT = 0x1, I_KEY = 0x2, I_NAME = 0x4, I_SELF_SIGNED = 0x8, I_PREFERRED = 0x100, I_VALID_NC = 0x400, I_PEER_TRUSTED = 0x800, I_EXCLUSIVE = 0x2000,
@@ -1058,9 +1059,13 @@ again:
         if (max_path > 0 && !(self_issued(c) && !is_root)) max_path--;
         if (bc && bc->fPathLenConstraint && (max_path < 0 || (int64_t)bc->dwPathLenConstraint < max_path)) { max_path = (int64_t)bc->dwPathLenConstraint; max_path_owner = k; }
         if (bc) tt_heap_free(bc);
-        if (BITBLOB *ku = decode_ext<BITBLOB>(find_ext(c->pCertInfo, "2.5.29.15"), 14)) {
-            if (ku->cbData && !(ku->pbData[0] & 0x04 /* keyCertSign */)) errs[k] |= T_NOT_VALID_FOR_USAGE;
-            tt_heap_free(ku);
+        if (const EXT *kue = find_ext(c->pCertInfo, "2.5.29.15")) {
+            BITBLOB *ku = decode_ext<BITBLOB>(kue, 14);
+            if (!ku || !ku->cbData || !(ku->pbData[0] & 0x04 /* keyCertSign */)) {
+                errs[k] |= T_NOT_VALID_FOR_USAGE;
+                if (!ku) errs[k] |= T_INVALID_EXTENSION;
+            }
+            if (ku) tt_heap_free(ku);
         }
     }
     if (n >= 1) {   /* the end certificate's basic constraints must decode; CA:FALSE + keyCertSign violates RFC 5280 §4.2.1.3 */
@@ -1070,9 +1075,13 @@ again:
             if (!b) errs[0] |= T_INVALID_BASIC_CONSTRAINTS;
             else {
                 if (!b->fCA) {
-                    if (BITBLOB *ku = decode_ext<BITBLOB>(find_ext(path[0]->pCertInfo, "2.5.29.15"), 14)) {
-                        if (ku->cbData && (ku->pbData[0] & 0x04 /* keyCertSign */)) errs[0] |= T_NOT_VALID_FOR_USAGE;
-                        tt_heap_free(ku);
+                    if (const EXT *kue = find_ext(path[0]->pCertInfo, "2.5.29.15")) {
+                        BITBLOB *ku = decode_ext<BITBLOB>(kue, 14);
+                        if (!ku) errs[0] |= T_INVALID_EXTENSION;
+                        else {
+                            if (ku->cbData && (ku->pbData[0] & 0x04 /* keyCertSign */)) errs[0] |= T_NOT_VALID_FOR_USAGE;
+                            tt_heap_free(ku);
+                        }
                     }
                 }
                 tt_heap_free(b);
@@ -1151,12 +1160,36 @@ again:
         default: return false;
         }
     };
+    auto nc_choice_supported = [](DWORD ch) -> bool { return ch == 2 || ch == 3 || ch == 5 || ch == 7 || ch == 8; };
+    auto nc_cn_is_dns = [](const WCHAR *wp, size_t wlen) -> bool {
+        if (!wlen) return false;
+        for (size_t i = 0; i < wlen; i++) {
+            WCHAR ch = wp[i];
+            if (ch == 0 || ch > 0x7F) return false;
+            bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                      (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_' || ch == '*';
+            if (!ok) return false;
+        }
+        return true;
+    };
     for (size_t k = n; k-- > 1;) {
         const EXT *nce = find_ext(path[k]->pCertInfo, "2.5.29.30");
         if (!nce) continue;
         NAME_CONSTR *nc = decode_ext<NAME_CONSTR>(nce, 55);
         if (!nc) { errs[k] |= T_INVALID_NAME_CONSTRAINTS | T_INVALID_EXTENSION; continue; }
         bool nc_bad = false;
+        for (DWORD x = 0; x < nc->cExcludedSubtree; x++) {
+            const auto &st = nc->rgExcludedSubtree[x];
+            if (st.Base.dwAltNameChoice == 0 || st.dwMinimum != 0 || st.fMaximum) {
+                errs[k] |= T_INVALID_NAME_CONSTRAINTS; nc_bad = true;
+            }
+        }
+        for (DWORD x = 0; x < nc->cPermittedSubtree; x++) {
+            const auto &st = nc->rgPermittedSubtree[x];
+            if (st.Base.dwAltNameChoice == 0 || st.dwMinimum != 0 || st.fMaximum) {
+                errs[k] |= T_INVALID_NAME_CONSTRAINTS; nc_bad = true;
+            }
+        }
         for (size_t j = 0; j < k; j++) {
             const CERT_CONTEXT *sub = path[j];
             std::vector<ALT_ENTRY> names;
@@ -1168,11 +1201,15 @@ again:
             const EXT *san = find_ext(sub->pCertInfo, "2.5.29.17");
             if (!san) san = find_ext(sub->pCertInfo, "2.5.29.7");
             ALT_INFO *ai = nullptr;
+            bool has_san_dns = false;
             if (san) {
                 ai = decode_ext<ALT_INFO>(san, 12);
                 if (!ai) { errs[k] |= T_INVALID_NAME_CONSTRAINTS | T_INVALID_EXTENSION; nc_bad = true; }
                 else {
-                    for (DWORD e = 0; e < ai->cAltEntry; e++) names.push_back(ai->rgAltEntry[e]);
+                    for (DWORD e = 0; e < ai->cAltEntry; e++) {
+                        if (ai->rgAltEntry[e].dwAltNameChoice == 3) has_san_dns = true;
+                        names.push_back(ai->rgAltEntry[e]);
+                    }
                 }
             }
             DWORD err_dn = 0;
@@ -1187,20 +1224,40 @@ again:
                             owned_w.back().push_back(0);
                             ALT_ENTRY em{}; em.dwAltNameChoice = 2; em.pwsz = owned_w.back().data();
                             names.push_back(em);
+                        } else if (j == 0 && !has_san_dns && !strcmp(ra.pszObjId, "2.5.4.3") && ra.Value.pbData && ra.Value.cbData) {
+                            const WCHAR *wp = (const WCHAR *)ra.Value.pbData;
+                            size_t wlen = ra.Value.cbData / 2;
+                            if (wlen && wp[wlen - 1] == 0) wlen--;
+                            bool emb_nul = false;
+                            for (size_t q = 0; q < wlen; q++) if (wp[q] == 0) { emb_nul = true; break; }
+                            if (emb_nul) {
+                                errs[k] |= T_INVALID_NAME_CONSTRAINTS | T_INVALID_EXTENSION;
+                                nc_bad = true;
+                            } else if (nc_cn_is_dns(wp, wlen)) {
+                                owned_w.emplace_back(wp, wp + wlen);
+                                owned_w.back().push_back(0);
+                                ALT_ENTRY cn{}; cn.dwAltNameChoice = 3; cn.pwsz = owned_w.back().data();
+                                names.push_back(cn);
+                            }
                         }
                     }
                 tt_heap_free(dni);
             }
             for (const ALT_ENTRY &nm : names) {
                 for (DWORD x = 0; x < nc->cExcludedSubtree; x++) {
-                    if (nc_match(nm, nc->rgExcludedSubtree[x].Base)) { errs[k] |= T_EXCLUDED_NC; nc_bad = true; }
+                    const ALT_ENTRY &ex = nc->rgExcludedSubtree[x].Base;
+                    if (nm.dwAltNameChoice == ex.dwAltNameChoice &&
+                        (!nc_choice_supported(ex.dwAltNameChoice) || nc_match(nm, ex))) {
+                        errs[k] |= T_EXCLUDED_NC; nc_bad = true;
+                    }
                 }
                 if (nc->cPermittedSubtree > 0) {
                     bool any_same_type = false, matched = false;
                     for (DWORD x = 0; x < nc->cPermittedSubtree; x++) {
-                        if (nc->rgPermittedSubtree[x].Base.dwAltNameChoice == nm.dwAltNameChoice) {
+                        const ALT_ENTRY &pm = nc->rgPermittedSubtree[x].Base;
+                        if (pm.dwAltNameChoice == nm.dwAltNameChoice) {
                             any_same_type = true;
-                            if (nc_match(nm, nc->rgPermittedSubtree[x].Base)) matched = true;
+                            if (nc_choice_supported(nm.dwAltNameChoice) && nc_match(nm, pm)) matched = true;
                         }
                     }
                     if (any_same_type && !matched) { errs[k] |= T_NOT_PERMITTED_NC; nc_bad = true; }
@@ -1298,7 +1355,12 @@ again:
     h->simple_p = &h->simple;
     memset(&h->ctx, 0, sizeof h->ctx);
     h->ctx.cbSize = sizeof h->ctx; h->ctx.TrustStatus = { all_err, all_info }; h->ctx.cChain = 1; h->ctx.rgpChain = &h->simple_p; h->ctx.dwCreateFlags = flags;
-    RAND_bytes((unsigned char *)&h->ctx.ChainId, sizeof h->ctx.ChainId);
+    if (RAND_bytes((unsigned char *)&h->ctx.ChainId, sizeof h->ctx.ChainId) != 1) {
+        ERR_clear_error();
+        for (const CERT_CONTEXT *p : path) cert_free(p);
+        delete h;
+        return nullptr;
+    }
     { tt::ScopedWrLock l(g_chains_lock); g_chains.insert(h); }
     return h;
 }
