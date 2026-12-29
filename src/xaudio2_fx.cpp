@@ -33,6 +33,67 @@ inline float finite_in(float v) { return (v >= -1e6f && v <= 1e6f) ? v : (isfini
 inline size_t next_pow2(size_t n) { size_t p = 1; while (p < n && p < (SIZE_MAX >> 1)) p <<= 1; return p; }
 inline double sqrt_d(double v) { return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(v))); }
 
+/* Non-COMDAT WINAPI safe guest probe/copy/poke helpers: 0 COMDAT tt_peek_table relocs & 0 XMM6-15 spills.
+ * Non-cold fx_probe_r_pages keeps XAPO/X3DAudio callers in .text (avoiding cold-cloning out of .text). */
+static WINAPI TT_NOSP __attribute__((noinline, noipa, used, section(".text"))) bool fx_probe_r_pages(uintptr_t a, uintptr_t last)
+{
+    for (;;) {
+        uint8_t b;
+        if (!tt_peek_u8((const void *)a, &b)) return false;
+        if ((a | 4095u) >= last) return true;
+        a = (a | 4095u) + 1;
+    }
+}
+static inline bool fx_probe_r(const void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (last < a) return false;
+    return fx_probe_r_pages(a, last);
+}
+static WINAPI TT_NOSP __attribute__((noinline, noipa, used, section(".text"))) bool fx_peek_guid(GUID *dst, const GUID *src) { return tt_peek_copy(dst, src, sizeof(GUID)); }
+static WINAPI TT_NOSP __attribute__((noinline, noipa, used, section(".text"))) bool wr_ptr(void *dst, void *val) { return tt_poke_copy(dst, &val, sizeof(val)); }
+static WINAPI TT_NOSP __attribute__((noinline, noipa, used, section(".text"))) bool fx_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy(dst, src, n); }
+static WINAPI TT_NOSP __attribute__((noinline, noipa, used, section(".text"))) bool fx_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
+static WINAPI __attribute__((noinline, cold)) void com_release_cold(tt::IUnknown *u) { u->Release(); }
+
+static inline __attribute__((always_inline)) void copy_bytes_inline(void *dst, const void *src, size_t n)
+{
+    auto *d = (BYTE *)dst;
+    const auto *s = (const BYTE *)src;
+    for (size_t i = 0; i < n; i++) {
+        d[i] = s[i];
+        __asm__ volatile("" : : : "memory");
+    }
+}
+
+/* 0-spill unwind-safe lock guard backed by tt::CallMutex (all inline CAS; WINAPI cold contention wait). */
+struct FxLockHold {
+    tt::CallMutex *m;
+    tt::CallEntry entry;
+    static void drop(void *v) { if (v) static_cast<tt::CallMutex *>(v)->unlock(); }
+    __attribute__((always_inline)) explicit FxLockHold(tt::CallMutex &x) : m(&x), entry(drop) { entry.lock(m, m); }
+    __attribute__((always_inline)) ~FxLockHold() { entry.unlock(m); }
+    FxLockHold(const FxLockHold &) = delete;
+    FxLockHold &operator=(const FxLockHold &) = delete;
+};
+
+static WINAPI TT_NOSP __attribute__((noinline)) bool xapo_float_fmt(const WAVEFORMATEX *f, WAVEFORMATEX *snap = nullptr)
+{
+    if (__builtin_expect(!f || !fx_probe_r(f, sizeof(WAVEFORMATEX)), 0)) return false;
+    WAVEFORMATEX w = {};
+    if (__builtin_expect(!fx_peek_copy(&w, f, sizeof(w)), 0)) return false;
+    if (w.wBitsPerSample != 32) return false;
+    if (w.wFormatTag == 3) { if (snap) *snap = w; return true; }
+    if (w.wFormatTag != 0xFFFE || w.cbSize < 22 || !fx_probe_r(f, sizeof(WAVEFORMATEXTENSIBLE))) return false;
+    WAVEFORMATEXTENSIBLE ext = {};
+    if (__builtin_expect(!fx_peek_copy(&ext, f, sizeof(ext)), 0)) return false;
+    if (ext.SubFormat != KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_) return false;
+    if (snap) *snap = w;
+    return true;
+}
+
 /* common XAPO base: registration, format checks, locking; Derived implements process() */
 template <class D> class XapoBase : public tt::Com<D, IXAPO> {
 protected:
@@ -43,54 +104,39 @@ protected:
     UINT32 flags_;
 public:
     XapoBase(const GUID &clsid, const char *name, UINT32 flags) : clsid_(clsid), name_(name), flags_(flags) {}
-    HRESULT WINAPI GetRegistrationProperties(XAPO_REGISTRATION_PROPERTIES **out) override
+    HRESULT WINAPI TT_NOSP GetRegistrationProperties(XAPO_REGISTRATION_PROPERTIES **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (__builtin_expect(!out || !probe_w(out, sizeof(*out)), 0)) return E_POINTER;
         auto *p = (XAPO_REGISTRATION_PROPERTIES *)tt_CoTaskMemAlloc(sizeof(XAPO_REGISTRATION_PROPERTIES));
-        if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
-        memset(p, 0, sizeof(XAPO_REGISTRATION_PROPERTIES));
+        if (!p) { wr_ptr(out, nullptr); return E_OUTOFMEMORY; }
+        auto *zb = (BYTE *)p;
+        for (size_t i = 0; i < sizeof(*p); i++) { zb[i] = 0; __asm__ volatile("" : : : "memory"); }
         p->clsid = clsid_;
         for (int i = 0; name_[i] && i < 255; i++) p->FriendlyName[i] = (WCHAR)name_[i];
         p->MajorVersion = 1; p->Flags = flags_;
         p->MinInputBufferCount = p->MaxInputBufferCount = p->MinOutputBufferCount = p->MaxOutputBufferCount = 1;
-        *out = p;
+        wr_ptr(out, p);
         return S_OK;
     }
-    static bool float_fmt(const WAVEFORMATEX *f, WAVEFORMATEX *snap = nullptr)
+    static bool float_fmt(const WAVEFORMATEX *f, WAVEFORMATEX *snap = nullptr) { return xapo_float_fmt(f, snap); }
+    HRESULT WINAPI TT_NOSP IsInputFormatSupported(const WAVEFORMATEX *, const WAVEFORMATEX *in, WAVEFORMATEX **supported) override
     {
-        if (!f || !tt_mem_readable(f, sizeof(WAVEFORMATEX))) return false;
-        WAVEFORMATEX w = {};
-        tt_read_once(w, f);
-        if (w.wBitsPerSample != 32) return false;
-        if (w.wFormatTag == 3) { if (snap) *snap = w; return true; }
-        if (w.wFormatTag != 0xFFFE || w.cbSize < 22 || !tt_mem_readable(f, sizeof(WAVEFORMATEXTENSIBLE))) return false;
-        WAVEFORMATEXTENSIBLE ext = {};
-        tt_read_once(ext, f);
-        if (ext.SubFormat != KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_) return false;
-        if (snap) *snap = w;
-        return true;
+        if (supported && (!probe_w(supported, sizeof(*supported)) || !wr_ptr(supported, nullptr))) return E_POINTER;
+        return xapo_float_fmt(in) ? S_OK : XAPO_E_FORMAT_UNSUPPORTED;
     }
-    HRESULT WINAPI IsInputFormatSupported(const WAVEFORMATEX *, const WAVEFORMATEX *in, WAVEFORMATEX **supported) override
+    HRESULT WINAPI TT_NOSP IsOutputFormatSupported(const WAVEFORMATEX *, const WAVEFORMATEX *out, WAVEFORMATEX **supported) override
     {
-        if (supported && !tt_mem_writable(supported, sizeof(*supported))) return E_POINTER;
-        if (supported) *supported = nullptr;
-        return float_fmt(in) ? S_OK : XAPO_E_FORMAT_UNSUPPORTED;
-    }
-    HRESULT WINAPI IsOutputFormatSupported(const WAVEFORMATEX *, const WAVEFORMATEX *out, WAVEFORMATEX **supported) override
-    {
-        if (supported && !tt_mem_writable(supported, sizeof(*supported))) return E_POINTER;
-        if (supported) *supported = nullptr;
-        return float_fmt(out) ? S_OK : XAPO_E_FORMAT_UNSUPPORTED;
+        if (supported && (!probe_w(supported, sizeof(*supported)) || !wr_ptr(supported, nullptr))) return E_POINTER;
+        return xapo_float_fmt(out) ? S_OK : XAPO_E_FORMAT_UNSUPPORTED;
     }
     HRESULT WINAPI Initialize(const void *, UINT32) override { return S_OK; }
-    HRESULT WINAPI LockForProcess(UINT32 nin, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *in, UINT32 nout, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *out) override
+    HRESULT WINAPI TT_NOSP LockForProcess(UINT32 nin, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *in, UINT32 nout, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *out) override
     {
-        if (nin != 1 || nout != 1 || !in || !out || !tt_mem_readable(in, sizeof(*in)) || !tt_mem_readable(out, sizeof(*out))) return E_INVALIDARG;
+        if (__builtin_expect(nin != 1 || nout != 1 || !in || !out || !fx_probe_r(in, sizeof(*in)) || !fx_probe_r(out, sizeof(*out)), 0)) return E_INVALIDARG;
         XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS in_s = {}, out_s = {};
-        tt_read_once(in_s, in);
-        tt_read_once(out_s, out);
+        if (__builtin_expect(!fx_peek_copy(&in_s, in, sizeof(in_s)) || !fx_peek_copy(&out_s, out, sizeof(out_s)), 0)) return E_INVALIDARG;
         WAVEFORMATEX wi = {}, wo = {};
-        if (!float_fmt(in_s.pFormat, &wi) || !float_fmt(out_s.pFormat, &wo)) return E_INVALIDARG;
+        if (!xapo_float_fmt(in_s.pFormat, &wi) || !xapo_float_fmt(out_s.pFormat, &wo)) return E_INVALIDARG;
         if (wi.nSamplesPerSec != wo.nSamplesPerSec) return E_INVALIDARG;
         if (wi.nSamplesPerSec < XAUDIO2_MIN_SAMPLE_RATE || wi.nSamplesPerSec > XAUDIO2_MAX_SAMPLE_RATE) return E_INVALIDARG;
         UINT32 ich = wi.nChannels, och = wo.nChannels;
@@ -113,47 +159,53 @@ public:
     UINT32 WINAPI CalcOutputFrames(UINT32 n) override { return n; }
 };
 
-[[gnu::noinline, gnu::used]] static bool fx_peek_guid(GUID *dst, const GUID *src) { return tt_peek_copy(dst, src, sizeof(GUID)); }
-[[gnu::noinline, gnu::used]] static bool wr_ptr(void *dst, void *val) { return tt_poke_copy(dst, &val, sizeof(val)); }
-
 /* the IXAPOParameters side of a builtin effect (tear-off) */
 template <class D> class XapoParams final : public tt::Com<XapoParams<D>, IXAPOParameters> {
     D *d_;
 public:
     explicit XapoParams(D *d) : d_(d) { d_->AddRef(); }
     ~XapoParams() { d_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    static WINAPI __attribute__((noinline, cold)) XapoParams *create(D *d) { return new (std::nothrow) XapoParams(d); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
+        if (__builtin_expect(!out || !probe_w(out, sizeof(*out)) || !wr_ptr(out, nullptr), 0)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g;
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !fx_peek_guid(&g, piid)) return E_POINTER;
+        if (__builtin_expect(!piid || !fx_probe_r(piid, sizeof(GUID)) || !fx_peek_guid(&g, piid), 0)) return E_POINTER;
         if (g == IID_IXAPOParameters) {
             this->AddRef();
-            if (!wr_ptr(out, static_cast<IXAPOParameters *>(this))) { this->Release(); return E_POINTER; }
+            if (__builtin_expect(!wr_ptr(out, static_cast<IXAPOParameters *>(this)), 0)) { com_release_cold(this); return E_POINTER; }
             return S_OK;
         }
         return d_->QueryInterface(g, out);
     }
-    void WINAPI SetParameters(const void *p, UINT32 n) override { d_->set_params(p, n); }
-    void WINAPI GetParameters(void *p, UINT32 n) override { d_->get_params(p, n); }
+    void WINAPI TT_NOSP SetParameters(const void *p, UINT32 n) override { d_->set_params(p, n); }
+    void WINAPI TT_NOSP GetParameters(void *p, UINT32 n) override { d_->get_params(p, n); }
 };
 
 constexpr UINT32 FX_CHUNK = 256;   /* samples an effect processes per bounce copy (keeps Process stack frames < 4 KiB) */
 
 /* Test-only hook (TITANIA_TEST_HOOKS=1 + TITANIA_TEST_FX_HOLD_MS=<ms>): holds parameter lock_
  * on the game thread inside set_params() to prove RT Process() never blocks on it. Zero cost off. */
-static inline void fx_test_hold_if_armed()
+static std::atomic<int> g_fx_hold_ms{-1};
+static WINAPI __attribute__((noinline, cold)) void fx_test_hold_slow()
 {
-    static const int hold_ms = []() {
+    int v = g_fx_hold_ms.load(std::memory_order_acquire);
+    if (v < 0) {
         const char *h = getenv("TITANIA_TEST_HOOKS"), *m = getenv("TITANIA_TEST_FX_HOLD_MS");
-        int v = (h && !strcmp(h, "1") && m) ? atoi(m) : 0;
-        return v > 0 && v <= 500 ? v : 0;
-    }();
-    if (__builtin_expect(hold_ms != 0, 0)) {
-        struct timespec ts = { 0, (long)hold_ms * 1000000L };
+        int parsed = (h && !strcmp(h, "1") && m) ? atoi(m) : 0;
+        v = (parsed > 0 && parsed <= 500) ? parsed : 0;
+        g_fx_hold_ms.store(v, std::memory_order_release);
+    }
+    if (v > 0) {
+        struct timespec ts = { 0, (long)v * 1000000L };
         nanosleep(&ts, nullptr);
     }
+}
+static inline __attribute__((always_inline)) void fx_test_hold_if_armed()
+{
+    if (__builtin_expect(g_fx_hold_ms.load(std::memory_order_relaxed) != 0, 0))
+        fx_test_hold_slow();
 }
 
 class VolumeMeter final : public XapoBase<VolumeMeter> {
@@ -162,21 +214,21 @@ class VolumeMeter final : public XapoBase<VolumeMeter> {
     static float u2f(uint32_t u) { float f; memcpy(&f, &u, sizeof f); return f; }
 public:
     VolumeMeter(const GUID &clsid) : XapoBase(clsid, "AudioVolumeMeter", XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_REQUIRED) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
+        if (__builtin_expect(!out || !probe_w(out, sizeof(*out)) || !wr_ptr(out, nullptr), 0)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g;
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !fx_peek_guid(&g, piid)) return E_POINTER;
+        if (__builtin_expect(!piid || !fx_probe_r(piid, sizeof(GUID)) || !fx_peek_guid(&g, piid), 0)) return E_POINTER;
         if (g == IID_IXAPOParameters) {
-            auto *p = new (std::nothrow) XapoParams<VolumeMeter>(this);
+            auto *p = XapoParams<VolumeMeter>::create(this);
             if (!p) return E_OUTOFMEMORY;
-            if (!wr_ptr(out, static_cast<IXAPOParameters *>(p))) { p->Release(); return E_POINTER; }
+            if (__builtin_expect(!wr_ptr(out, static_cast<IXAPOParameters *>(p)), 0)) { com_release_cold(p); return E_POINTER; }
             return S_OK;
         }
         if (g == IID_IUnknown || g == IID_IXAPO) {
             AddRef();
-            if (!wr_ptr(out, static_cast<IXAPO *>(this))) { Release(); return E_POINTER; }
+            if (__builtin_expect(!wr_ptr(out, static_cast<IXAPO *>(this)), 0)) { com_release_cold(this); return E_POINTER; }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -231,13 +283,13 @@ public:
             __atomic_store_n(&rms_[c], f2u(rv), __ATOMIC_RELAXED);
         }
     }
-    void set_params(const void *, UINT32) {}
-    void get_params(void *p, UINT32 n)
+    void WINAPI TT_NOSP set_params(const void *, UINT32) {}
+    void WINAPI TT_NOSP get_params(void *p, UINT32 n)
     {
         constexpr UINT32 LV_SIZE = TT_64 ? 20u : 12u;   /* the SDK packs XAUDIO2FX_VOLUMEMETER_LEVELS: 20 bytes on x86-64, 12 on x86 */
-        if (!p || n < LV_SIZE || !tt_mem_readable(p, LV_SIZE)) return;
+        if (__builtin_expect(!p || n < LV_SIZE || !fx_probe_r(p, LV_SIZE), 0)) return;
         XAUDIO2FX_VOLUMEMETER_LEVELS lv = {};
-        memcpy(&lv, p, LV_SIZE);
+        if (__builtin_expect(!fx_peek_copy(&lv, p, LV_SIZE), 0)) return;
         UINT32 ch = lv.ChannelCount < in_ch_ ? lv.ChannelCount : in_ch_;
         float peak[XAUDIO2_MAX_AUDIO_CHANNELS], rms[XAUDIO2_MAX_AUDIO_CHANNELS];
         for (UINT32 c = 0; c < ch; c++) {
@@ -245,8 +297,8 @@ public:
             rms[c] = u2f(__atomic_load_n(&rms_[c], __ATOMIC_RELAXED));
         }
         size_t bytes = (size_t)ch * sizeof(float);
-        if (lv.pPeakLevels && bytes && tt_mem_writable(lv.pPeakLevels, bytes)) memcpy(lv.pPeakLevels, peak, bytes);
-        if (lv.pRMSLevels && bytes && tt_mem_writable(lv.pRMSLevels, bytes)) memcpy(lv.pRMSLevels, rms, bytes);
+        if (lv.pPeakLevels && bytes && probe_w(lv.pPeakLevels, bytes)) fx_poke_copy(lv.pPeakLevels, peak, bytes);
+        if (lv.pRMSLevels && bytes && probe_w(lv.pRMSLevels, bytes)) fx_poke_copy(lv.pRMSLevels, rms, bytes);
     }
 };
 
@@ -317,7 +369,7 @@ class Reverb final : public XapoBase<Reverb> {
     float er_self_[2] = {}, er_cross_[2] = {}, late_in_gain_[2] = { 1.0f, 1.0f };
     bool disable_late_ = false;
     bool dirty_ = false;   /* atomic: pending_ updated by game thread */
-    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    tt::CallMutex lock_;
 
     static void clamp_params(XAUDIO2FX_REVERB_PARAMETERS &p)
     {
@@ -425,30 +477,30 @@ public:
         p_.RoomFilterHF = 0.0f; p_.ReflectionsGain = 0.0f; p_.ReverbGain = 0.0f; p_.DecayTime = 1.0f; p_.Density = 100.0f; p_.RoomSize = 100.0f;
         pending_ = p_;
     }
-    ~Reverb() { pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    __attribute__((noinline)) ~Reverb() = default;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
+        if (__builtin_expect(!out || !probe_w(out, sizeof(*out)) || !wr_ptr(out, nullptr), 0)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g;
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !fx_peek_guid(&g, piid)) return E_POINTER;
+        if (__builtin_expect(!piid || !fx_probe_r(piid, sizeof(GUID)) || !fx_peek_guid(&g, piid), 0)) return E_POINTER;
         if (g == IID_IXAPOParameters) {
-            auto *p = new (std::nothrow) XapoParams<Reverb>(this);
+            auto *p = XapoParams<Reverb>::create(this);
             if (!p) return E_OUTOFMEMORY;
-            if (!wr_ptr(out, static_cast<IXAPOParameters *>(p))) { p->Release(); return E_POINTER; }
+            if (__builtin_expect(!wr_ptr(out, static_cast<IXAPOParameters *>(p)), 0)) { com_release_cold(p); return E_POINTER; }
             return S_OK;
         }
         if (g == IID_IUnknown || g == IID_IXAPO) {
             AddRef();
-            if (!wr_ptr(out, static_cast<IXAPO *>(this))) { Release(); return E_POINTER; }
+            if (__builtin_expect(!wr_ptr(out, static_cast<IXAPO *>(this)), 0)) { com_release_cold(this); return E_POINTER; }
             return S_OK;
         }
         return E_NOINTERFACE;
     }
-    bool locked()
+    bool WINAPI locked()
     {
         {
-            tt::ScopedLock l(lock_);
+            FxLockHold l(lock_);
             p_ = pending_;
             __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
         }
@@ -474,12 +526,17 @@ public:
     WINAPI __attribute__((noinline, cold)) void sync_params_slow()
     {
         /* never wait for the app on the RT audio thread: a busy lock keeps the last parameters */
-        if (pthread_mutex_trylock(&lock_) == 0) {
-            p_ = pending_;
-            __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
-            pthread_mutex_unlock(&lock_);
-            tune();
+        bool got = false;
+        {
+            tt::NoStop ns;
+            if (lock_.try_lock()) {
+                p_ = pending_;
+                __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
+                lock_.unlock();
+                got = true;
+            }
         }
+        if (got) tune();
     }
     void WINAPI TT_NOSP Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
@@ -603,41 +660,43 @@ public:
         }
         return true;
     }
-    void set_params(const void *p, UINT32 n)
+    void WINAPI TT_NOSP set_params(const void *p, UINT32 n)
     {
-        if (!p || n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) - sizeof(BOOL)) return;
+        if (__builtin_expect(!p || n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) - sizeof(BOOL), 0)) return;
         UINT32 cp = n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) ? n : (UINT32)sizeof(XAUDIO2FX_REVERB_PARAMETERS);
-        if (!tt_mem_readable(p, cp)) return;
+        if (__builtin_expect(!fx_probe_r(p, cp), 0)) return;
         BYTE raw[sizeof(XAUDIO2FX_REVERB_PARAMETERS)];
-        memcpy(raw, p, cp);
+        if (__builtin_expect(!fx_peek_copy(raw, p, cp), 0)) return;
         XAUDIO2FX_REVERB_PARAMETERS v = {};
         if (n == REVERB_PARAMS_28_SIZE) {
-            memcpy(&v, raw, 10);
+            copy_bytes_inline(&v, raw, 10);
             v.SideDelay = 5;   /* XAUDIO2FX_REVERB_DEFAULT_7POINT1_SIDE_DELAY */
-            memcpy((BYTE *)&v + 11, raw + 10, sizeof(v) - 11);
+            copy_bytes_inline((BYTE *)&v + 11, raw + 10, sizeof(v) - 11);
         } else {
-            memcpy(&v, raw, cp);
+            copy_bytes_inline(&v, raw, cp);
         }
         clamp_params(v);
-        tt::ScopedLock l(lock_);
+        FxLockHold l(lock_);
         if (n != REVERB_PARAMS_28_SIZE && cp < sizeof(v))
-            memcpy((BYTE *)&v + cp, (const BYTE *)&pending_ + cp, sizeof(v) - cp);
+            copy_bytes_inline((BYTE *)&v + cp, (const BYTE *)&pending_ + cp, sizeof(v) - cp);
         pending_ = v;
         __atomic_store_n(&dirty_, true, __ATOMIC_RELEASE);
         fx_test_hold_if_armed();
     }
-    void get_params(void *p, UINT32 n)
+    void WINAPI TT_NOSP get_params(void *p, UINT32 n)
     {
-        if (!p || !n) return;
+        if (__builtin_expect(!p || !n, 0)) return;
         UINT32 cp = n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) ? n : (UINT32)sizeof(XAUDIO2FX_REVERB_PARAMETERS);
-        if (!tt_mem_writable(p, cp)) return;
+        if (__builtin_expect(!probe_w(p, cp), 0)) return;
         XAUDIO2FX_REVERB_PARAMETERS v;
-        { tt::ScopedLock l(lock_); v = pending_; }
+        { FxLockHold l(lock_); v = pending_; }
         if (n == REVERB_PARAMS_28_SIZE) {
-            memcpy(p, &v, 10);
-            memcpy((BYTE *)p + 10, (const BYTE *)&v + 11, sizeof(v) - 11);
+            BYTE out28[REVERB_PARAMS_28_SIZE];
+            copy_bytes_inline(out28, &v, 10);
+            copy_bytes_inline(out28 + 10, (const BYTE *)&v + 11, sizeof(v) - 11);
+            fx_poke_copy(p, out28, sizeof(out28));
         } else {
-            memcpy(p, &v, cp);
+            fx_poke_copy(p, &v, cp);
         }
     }
 };
@@ -661,53 +720,52 @@ template <class D, class P> class FxXapo : public XapoBase<D> {
 protected:
     P pending_, p_;   /* pending_: under lock_; p_: RT-owned copy */
     bool dirty_ = false;
-    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    tt::CallMutex lock_;
 public:
     FxXapo(const GUID &clsid, const char *name, const P &def)
         : XapoBase<D>(clsid, name, XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_SUPPORTED), pending_(def), p_(def) {}
-    ~FxXapo() { pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
+        if (__builtin_expect(!out || !probe_w(out, sizeof(*out)) || !wr_ptr(out, nullptr), 0)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g;
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID)) || !fx_peek_guid(&g, piid)) return E_POINTER;
+        if (__builtin_expect(!piid || !fx_probe_r(piid, sizeof(GUID)) || !fx_peek_guid(&g, piid), 0)) return E_POINTER;
         if (g == IID_IXAPOParameters) {
-            auto *p = new (std::nothrow) XapoParams<D>(static_cast<D *>(this));
+            auto *p = XapoParams<D>::create(static_cast<D *>(this));
             if (!p) return E_OUTOFMEMORY;
-            if (!wr_ptr(out, static_cast<IXAPOParameters *>(p))) { p->Release(); return E_POINTER; }
+            if (__builtin_expect(!wr_ptr(out, static_cast<IXAPOParameters *>(p)), 0)) { com_release_cold(p); return E_POINTER; }
             return S_OK;
         }
         if (g == IID_IUnknown || g == IID_IXAPO) {
             this->AddRef();
-            if (!wr_ptr(out, static_cast<IXAPO *>(this))) { this->Release(); return E_POINTER; }
+            if (__builtin_expect(!wr_ptr(out, static_cast<IXAPO *>(this)), 0)) { com_release_cold(this); return E_POINTER; }
             return S_OK;
         }
         return E_NOINTERFACE;
     }
-    void set_params(const void *p, UINT32 n)
+    void WINAPI TT_NOSP set_params(const void *p, UINT32 n)
     {
-        if (!p || n != sizeof(P) || !tt_mem_readable(p, sizeof(P))) return;
+        if (__builtin_expect(!p || n != sizeof(P) || !fx_probe_r(p, sizeof(P)), 0)) return;
         P v;
-        memcpy(&v, p, sizeof v);
-        tt::ScopedLock l(lock_);
+        if (__builtin_expect(!fx_peek_copy(&v, p, sizeof v), 0)) return;
+        FxLockHold l(lock_);
         static_cast<D *>(this)->clamp(v);
         pending_ = v;
         __atomic_store_n(&dirty_, true, __ATOMIC_RELEASE);
         fx_test_hold_if_armed();
     }
-    void get_params(void *p, UINT32 n)
+    void WINAPI TT_NOSP get_params(void *p, UINT32 n)
     {
-        if (!p || n != sizeof(P) || !tt_mem_writable(p, sizeof(P))) return;
+        if (__builtin_expect(!p || n != sizeof(P) || !probe_w(p, sizeof(P)), 0)) return;
         P v;
-        { tt::ScopedLock l(lock_); v = pending_; }
-        memcpy(p, &v, sizeof v);
+        { FxLockHold l(lock_); v = pending_; }
+        fx_poke_copy(p, &v, sizeof v);
     }
     bool idle() { return false; }   /* the effect leaves the samples as they are */
-    bool locked()
+    bool WINAPI locked()
     {
         {
-            tt::ScopedLock l(lock_);
+            FxLockHold l(lock_);
             p_ = pending_;
             __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
         }
@@ -718,12 +776,17 @@ public:
     WINAPI __attribute__((noinline, cold)) void sync_params_slow()
     {
         /* never wait for the app on the RT audio thread: a busy lock keeps the last parameters */
-        if (pthread_mutex_trylock(&lock_) == 0) {
-            p_ = pending_;
-            __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
-            pthread_mutex_unlock(&lock_);
-            static_cast<D *>(this)->tune();
+        bool got = false;
+        {
+            tt::NoStop ns;
+            if (lock_.try_lock()) {
+                p_ = pending_;
+                __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
+                lock_.unlock();
+                got = true;
+            }
         }
+        if (got) static_cast<D *>(this)->tune();
     }
     void WINAPI TT_NOSP Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
@@ -821,16 +884,16 @@ class FXEcho final : public FxXapo<FXEcho, FXECHO_PARAMETERS> {
 public:
     explicit FXEcho(const GUID &c) : FxXapo(c, "FXEcho", { 0.5f, 0.5f, 500 }) {}
     ~FXEcho() { free(line_); }
-    HRESULT WINAPI Initialize(const void *data, UINT32 size) override
+    HRESULT WINAPI TT_NOSP Initialize(const void *data, UINT32 size) override
     {
         if (!data) return S_OK;
         if (size != sizeof(FXECHO_INITDATA)) return E_INVALIDARG;
-        if (!tt_mem_readable(data, sizeof(FXECHO_INITDATA))) return E_POINTER;
+        if (!fx_probe_r(data, sizeof(FXECHO_INITDATA))) return E_POINTER;
         FXECHO_INITDATA init_d;
-        memcpy(&init_d, data, sizeof(init_d));
+        if (!fx_peek_copy(&init_d, data, sizeof(init_d))) return E_POINTER;
         float m = init_d.MaxDelay;
         if (!(m >= 1 && m <= 2000)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        FxLockHold l(lock_);
         max_delay_ = m;
         clamp(pending_);
         __atomic_store_n(&dirty_, true, __ATOMIC_RELEASE);
@@ -940,6 +1003,7 @@ class FXReverbFx final : public FxXapo<FXReverbFx, FXREVERB_PARAMETERS> {
     float fb_[4] = {}, apg_ = 0.5f;
 public:
     explicit FXReverbFx(const GUID &c) : FxXapo(c, "FXReverb", { 0.9f, 0.6f }) {}
+    __attribute__((noinline)) ~FXReverbFx() = default;
     void clamp(FXREVERB_PARAMETERS &p) const { p.Diffusion = clampf(p.Diffusion, 0, 1); p.RoomSize = clampf(p.RoomSize, 0.0001f, 1); }
     bool reset_state()
     {
@@ -1028,10 +1092,11 @@ constexpr float X3D_PI = 3.14159265358979f;
  * double polynomials (error < 1e-11 before the rounding to float) */
 float sqrt_(float v) { return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(v))); }
 double sqrtd(double v) { return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(v))); }
-void sincos_(float x, float *s, float *c)
+WINAPI __attribute__((noinline, cold)) void sincos_slow(float x, float *s, float *c) { *s = sinf(x); *c = cosf(x); }
+WINAPI TT_NOSP void sincos_(float x, float *s, float *c)
 {
     double q = x * 0.63661977236758134, aq = q < 0 ? -q : q;   /* quadrants: x / (pi / 2) */
-    if (__builtin_expect(!(aq < 1e9), 0)) { *s = sinf(x); *c = cosf(x); return; }   /* NaN, infinities, no audio angle */
+    if (__builtin_expect(!(aq < 1e9), 0)) { sincos_slow(x, s, c); return; }   /* NaN, infinities, no audio angle */
     int k = (int)(q + (q < 0 ? -0.5 : 0.5));
     double r = (x - k * 1.5707963267948966) - k * 6.123233995736766e-17, r2 = r * r;
     double sn = r * (1 + r2 * (-1.0 / 6 + r2 * (1.0 / 120 + r2 * (-1.0 / 5040 + r2 * (1.0 / 362880 + r2 * (-1.0 / 39916800))))));
@@ -1041,7 +1106,7 @@ void sincos_(float x, float *s, float *c)
     *c = (float)sv[(k + 1) & 3];
 }
 /* atan of t >= 0: two halvings (atan t = 2 atan(t / (1 + sqrt(1 + t^2)))) leave t <= tan(pi/16) for the series */
-double atan_pos(double t)
+inline double atan_pos(double t)
 {
     bool inv = t > 1;
     if (inv) t = 1 / t;
@@ -1052,7 +1117,7 @@ double atan_pos(double t)
     return inv ? 1.5707963267948966 - a : a;
 }
 /* atan2 with C's signs (atan2(+-0, -0) = +-pi) */
-float atan2_(double y, double x)
+WINAPI TT_NOSP float atan2_(double y, double x)
 {
     double ay = y < 0 ? -y : y, ax = x < 0 ? -x : x;
     double a = ax == ay ? (ax == 0 ? 0 : 0.7853981633974483) : atan_pos(ay / ax);   /* (inf, inf): pi/4 */
@@ -1070,7 +1135,7 @@ X3DVEC scale(X3DVEC a, float s) { return { a.x * s, a.y * s, a.z * s }; }
 X3DVEC norm(X3DVEC a) { float l = len(a); return l > 1e-7f ? scale(a, 1.0f / l) : X3DVEC{ 0, 0, 0 }; }
 
 /* piecewise linear in distance / scaler; the default volume curve is the inverse law */
-float curve_pts(const X3DAUDIO_DISTANCE_CURVE_POINT *p, UINT32 n, float nd)
+WINAPI TT_NOSP float curve_pts(const X3DAUDIO_DISTANCE_CURVE_POINT *p, UINT32 n, float nd)
 {
     if (!p || !n) return 1.0f;
     if (nd <= p[0].Distance) return p[0].DSPSetting;
@@ -1121,31 +1186,30 @@ void pan(float a, const float *az, const bool *skip, UINT32 n, float gain, float
 }
 } // namespace
 
-static HRESULT x3d_init(UINT32 mask, float speed, BYTE *handle)
+static CDECL TT_NOSP HRESULT tt_X3DAudioInitialize(UINT32 mask, float speed, BYTE *handle)
 {
-    if (!handle || !tt_mem_writable(handle, sizeof(X3DHandle)) || !(speed >= 0.000001f)) return E_INVALIDARG;   /* FLT_MIN and up */
-    UINT32 n = __builtin_popcount(mask & 0x3FFFF);
-    if (!n) return E_INVALIDARG;
+    if (__builtin_expect(!handle || !probe_w(handle, sizeof(X3DHandle)) || !(speed >= 0.000001f), 0)) return E_INVALIDARG;   /* FLT_MIN and up */
+    UINT32 m = mask & 0x3FFFFu, n = 0;
+    for (; m; m &= m - 1) n++;
+    if (__builtin_expect(!n, 0)) return E_INVALIDARG;
     X3DHandle h = { mask, speed, n, { 0, 0 } };
-    memcpy(handle, &h, sizeof h);
-    return S_OK;
+    return fx_poke_copy(handle, &h, sizeof h) ? S_OK : E_INVALIDARG;
 }
-static CDECL HRESULT tt_X3DAudioInitialize(UINT32 mask, float speed, BYTE *handle) { return x3d_init(mask, speed, handle); }
 
-static bool x3d_eval_guest_curve(const X3DAUDIO_DISTANCE_CURVE *c, float nd, float *out)
+static WINAPI TT_NOSP __attribute__((noinline)) bool x3d_eval_guest_curve(const X3DAUDIO_DISTANCE_CURVE *c, float nd, float *out)
 {
     if (!c) return false;
     X3DAUDIO_DISTANCE_CURVE snap = {};
-    if (!tt_peek_copy(&snap, c, sizeof(snap))) return false;
+    if (!fx_peek_copy(&snap, c, sizeof(snap))) return false;
     size_t bytes = 0;
     if (!snap.pPoints || !snap.PointCount ||
         !tt::checked_mul((size_t)snap.PointCount, sizeof(X3DAUDIO_DISTANCE_CURVE_POINT), &bytes) ||
-        !tt_mem_readable(snap.pPoints, bytes))
+        !fx_probe_r(snap.pPoints, bytes))
         return false;
     X3DAUDIO_DISTANCE_CURVE_POINT pts[32], prev = {};
     for (size_t base = 0; base < (size_t)snap.PointCount; ) {
         UINT32 m = (size_t)snap.PointCount - base < 32u ? (UINT32)((size_t)snap.PointCount - base) : 32u;
-        if (!tt_peek_copy(pts, snap.pPoints + base, (size_t)m * sizeof(pts[0]))) return false;
+        if (!fx_peek_copy(pts, snap.pPoints + base, (size_t)m * sizeof(pts[0]))) return false;
         UINT32 start = 0;
         if (base == 0) {
             if (nd <= pts[0].Distance) { *out = pts[0].DSPSetting; return true; }
@@ -1168,19 +1232,17 @@ static bool x3d_eval_guest_curve(const X3DAUDIO_DISTANCE_CURVE *c, float nd, flo
     return true;
 }
 
-static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT32 flags, X3DAUDIO_DSP_SETTINGS *dsp)
+static CDECL TT_NOSP void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT32 flags, X3DAUDIO_DSP_SETTINGS *dsp)
 {
-    if (!handle || !l || !e || !dsp) return;
-    if (!tt_mem_readable(handle, sizeof(X3DHandle)) || !tt_mem_readable(l, sizeof(*l)) ||
-        !tt_mem_readable(e, sizeof(*e)) || !tt_mem_writable(dsp, sizeof(*dsp))) return;
+    if (__builtin_expect(!handle || !l || !e || !dsp, 0)) return;
+    if (__builtin_expect(!fx_probe_r(handle, sizeof(X3DHandle)) || !fx_probe_r(l, sizeof(*l)) ||
+                         !fx_probe_r(e, sizeof(*e)) || !probe_w(dsp, sizeof(*dsp)), 0)) return;
     X3DHandle h;
     X3DAUDIO_LISTENER ls;
     X3DAUDIO_EMITTER es;
     X3DAUDIO_DSP_SETTINGS ds;
-    tt_read_once(h, handle);
-    tt_read_once(ls, l);
-    tt_read_once(es, e);
-    tt_read_once(ds, dsp);
+    if (__builtin_expect(!fx_peek_copy(&h, handle, sizeof(h)) || !fx_peek_copy(&ls, l, sizeof(ls)) ||
+                         !fx_peek_copy(&es, e, sizeof(es)) || !fx_peek_copy(&ds, dsp, sizeof(ds)), 0)) return;
     const UINT32 dst_ch = ds.DstChannelCount;
     float *const mat = ds.pMatrixCoefficients;
     float *const delays = ds.pDelayTimes;
@@ -1196,21 +1258,23 @@ static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const
     /* listener and emitter cones */
     X3DVEC to_listener = norm(scale(d, -1.0f)), to_emitter = norm(d);
     float cone_vol = 1, cone_lpf = 1, cone_rev = 1;
-    if (es.pCone && tt_mem_readable(es.pCone, sizeof(*es.pCone)) && dist > 0) {
+    if (es.pCone && fx_probe_r(es.pCone, sizeof(*es.pCone)) && dist > 0) {
         X3DAUDIO_CONE ec;
-        tt_read_once(ec, es.pCone);
-        float a = acos_(clamp(dot(norm(es.OrientFront), to_listener), -1, 1));
-        cone_vol *= cone_value(&ec, a, ec.InnerVolume, ec.OuterVolume);
-        cone_lpf *= cone_value(&ec, a, ec.InnerLPF, ec.OuterLPF);
-        cone_rev *= cone_value(&ec, a, ec.InnerReverb, ec.OuterReverb);
+        if (fx_peek_copy(&ec, es.pCone, sizeof(ec))) {
+            float a = acos_(clamp(dot(norm(es.OrientFront), to_listener), -1, 1));
+            cone_vol *= cone_value(&ec, a, ec.InnerVolume, ec.OuterVolume);
+            cone_lpf *= cone_value(&ec, a, ec.InnerLPF, ec.OuterLPF);
+            cone_rev *= cone_value(&ec, a, ec.InnerReverb, ec.OuterReverb);
+        }
     }
-    if (ls.pCone && tt_mem_readable(ls.pCone, sizeof(*ls.pCone)) && dist > 0) {
+    if (ls.pCone && fx_probe_r(ls.pCone, sizeof(*ls.pCone)) && dist > 0) {
         X3DAUDIO_CONE lc;
-        tt_read_once(lc, ls.pCone);
-        float a = acos_(clamp(dot(front, to_emitter), -1, 1));
-        cone_vol *= cone_value(&lc, a, lc.InnerVolume, lc.OuterVolume);
-        cone_lpf *= cone_value(&lc, a, lc.InnerLPF, lc.OuterLPF);
-        cone_rev *= cone_value(&lc, a, lc.InnerReverb, lc.OuterReverb);
+        if (fx_peek_copy(&lc, ls.pCone, sizeof(lc))) {
+            float a = acos_(clamp(dot(front, to_emitter), -1, 1));
+            cone_vol *= cone_value(&lc, a, lc.InnerVolume, lc.OuterVolume);
+            cone_lpf *= cone_value(&lc, a, lc.InnerLPF, lc.OuterLPF);
+            cone_rev *= cone_value(&lc, a, lc.InnerReverb, lc.OuterReverb);
+        }
     }
     if (flags & X3D_MATRIX && mat) {
         float az[18]; bool lfe[18], skip[18];
@@ -1219,18 +1283,18 @@ static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const
         if (src <= XAUDIO2_MAX_AUDIO_CHANNELS && dst_ch <= XAUDIO2_MAX_AUDIO_CHANNELS &&
             tt::checked_mul((size_t)src, (size_t)dst_ch, &mat_elems) &&
             tt::checked_mul(mat_elems, sizeof(float), &mat_bytes) &&
-            tt_mem_writable(mat, mat_bytes)) {
+            probe_w(mat, mat_bytes)) {
             for (UINT32 i = 0; i < n; i++) skip[i] = lfe[i] || ((flags & X3D_ZEROCENTER) && az[i] == 0 && (h.mask & 4) && i == (h.mask & 1) + (h.mask >> 1 & 1));
-            memset(mat, 0, mat_bytes);
+            zero_floats(mat, mat_elems);
             float lfe_gain = att;
             x3d_eval_guest_curve(es.pLFECurve, nd, &lfe_gain);
             X3DVEC etop = norm(es.OrientTop), efront = norm(es.OrientFront), eright = cross(etop, efront);
-            bool az_ok = es.pChannelAzimuths && tt_mem_readable(es.pChannelAzimuths, (size_t)src * sizeof(float));
+            bool az_ok = es.pChannelAzimuths && fx_probe_r(es.pChannelAzimuths, (size_t)src * sizeof(float));
             for (UINT32 s = 0; s < src; s++) {
                 X3DVEC p = d;
                 if (src > 1) {   /* multichannel emitters: channels on a circle around the emitter */
                     float ca = 0, sn, cs;
-                    if (az_ok && !tt_peek_copy(&ca, &es.pChannelAzimuths[s], sizeof(ca))) { az_ok = false; ca = 0; }
+                    if (az_ok && !fx_peek_copy(&ca, &es.pChannelAzimuths[s], sizeof(ca))) { az_ok = false; ca = 0; }
                     sincos_(ca, &sn, &cs);
                     p = { d.x + (eright.x * sn + efront.x * cs) * es.ChannelRadius, d.y + (eright.y * sn + efront.y * cs) * es.ChannelRadius,
                           d.z + (eright.z * sn + efront.z * cs) * es.ChannelRadius };
@@ -1257,7 +1321,7 @@ static CDECL __attribute__((no_stack_protector)) void tt_X3DAudioCalculate(const
         }
     }
     if (flags & X3D_DELAY && delays && dst_ch <= XAUDIO2_MAX_AUDIO_CHANNELS &&
-        tt_mem_writable(delays, (size_t)dst_ch * sizeof(float))) {   /* interaural delay, stereo only */
+        probe_w(delays, (size_t)dst_ch * sizeof(float))) {   /* interaural delay, stereo only */
         for (UINT32 i = 0; i < dst_ch; i++) delays[i] = 0;
         if (h.mask == 3 && dist > 0 && dst_ch >= 2 && h.speed_of_sound > 0.0f) {
             float x = dot(d, right) / dist, itd = 1000.0f * 0.0875f * fabsf(x) / h.speed_of_sound;
@@ -1338,10 +1402,11 @@ static WINAPI HRESULT tt_CreateAudioReverb(tt::IUnknown **out)
 }
 /* CreateFX of xaudio2_8/2_9: only the 4 XAPOFX CLSIDs (FXEQ, FXEcho, FXMasteringLimiter, FXReverb).
  * Win11 26100 xaudio2_9!CreateFX returns E_OUTOFMEMORY for any unrecognized CLSID (including AudioVolumeMeter/AudioReverb). */
-static HRESULT create_fx(const GUID *clsid, tt::IUnknown **out, const void *init, UINT32 size)
+static CDECL TT_NOSP HRESULT tt_CreateFX(const GUID *clsid, tt::IUnknown **out, const void *init, UINT32 size)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !wr_ptr(out, nullptr)) return E_POINTER;
-    if (!clsid || !tt_mem_readable(clsid, sizeof(*clsid))) return E_POINTER;
+    if (__builtin_expect(!out, 0)) return E_POINTER;
+    if (__builtin_expect(!probe_w(out, sizeof(*out)) || !wr_ptr(out, nullptr), 0)) return E_POINTER;
+    if (__builtin_expect(!clsid || !fx_probe_r(clsid, sizeof(*clsid)), 0)) return E_POINTER;
     GUID id;
     if (!fx_peek_guid(&id, clsid)) return E_POINTER;
     tt::IUnknown *x = nullptr;
@@ -1359,7 +1424,6 @@ static HRESULT create_fx(const GUID *clsid, tt::IUnknown **out, const void *init
     if (!wr_ptr(out, x)) { x->Release(); return E_POINTER; }
     return S_OK;
 }
-static CDECL HRESULT tt_CreateFX(const GUID *clsid, tt::IUnknown **out, const void *init, UINT32 size) { return create_fx(clsid, out, init, size); }
 #define XA2_29_EXPORTS TT_X(XAudio2Create), TT_X(CreateAudioVolumeMeter), TT_X(CreateAudioReverb), TT_X(CreateFX), \
     TT_X(X3DAudioInitialize), TT_X(X3DAudioCalculate), TT_X(XAudio2CreateWithVersionInfo), \
     { "#1", (void *)tt_XAudio2Create }, { "#2", (void *)tt_CreateAudioReverb }, { "#3", (void *)tt_CreateAudioVolumeMeter }, \

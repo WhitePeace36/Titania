@@ -22045,3 +22045,7 @@ src/mshtml_location.cpp                   ^test_h41_p0_wbem_loc_siw06_1440\b
 src/kernel32_p3_ext.cpp                   ^test_h41_p0_wbem_loc_siw06_1440\b
 src/file_path.cpp                         ^test_h41_p0_wbem_loc_siw06_1440\b
 tests/test_h41_p0_wbem_loc_siw06_1440.c   ^test_h41_p0_wbem_loc_siw06_1440\b
+# test_h35_p1_xaudio_fx_1440: Bug Hunt 35 P1 H35-PERF-05 (xaudio2_voice, xaudio2_fx 0-XMM-spill fast paths)
+src/xaudio2_voice.cpp                 ^test_h35_p1_xaudio_fx_1440\b
+src/xaudio2_fx.cpp                    ^test_h35_p1_xaudio_fx_1440\b
+tests/test_h35_p1_xaudio_fx_1440.c    ^test_h35_p1_xaudio_fx_1440\b
