@@ -764,8 +764,7 @@ public:
     }
     HRESULT WINAPI GetNativeMediaType(DWORD index, DWORD type_index, IMFMediaType_ **type) override
     {
-        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-        *type = nullptr;
+        if (!tt_probe_out_ptr((void **)type)) return E_POINTER;
         UnwindLock l(lock_);
         Stream *s = stream(index);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
@@ -773,20 +772,19 @@ public:
         IMFMediaType_ *copy = nullptr;   /* the caller may change it */
         if (HRESULT hr = tt_mf_create_media_type(&copy); hr < 0) return hr;
         s->native->CopyAllItems(copy);
-        *type = copy;
+        if (!tt_poke(type, copy)) { copy->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetCurrentMediaType(DWORD index, IMFMediaType_ **type) override
     {
-        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-        *type = nullptr;
+        if (!tt_probe_out_ptr((void **)type)) return E_POINTER;
         UnwindLock l(lock_);
         Stream *s = stream(index);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
         IMFMediaType_ *copy = nullptr;
         if (HRESULT hr = tt_mf_create_media_type(&copy); hr < 0) return hr;
         s->current->CopyAllItems(copy);
-        *type = copy;
+        if (!tt_poke(type, copy)) { copy->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetCurrentMediaType(DWORD index, DWORD *reserved, IMFMediaType_ *type) override
@@ -1560,25 +1558,26 @@ public:
     }
     HRESULT WINAPI GetNativeMediaType(DWORD idx, DWORD ti, IMFMediaType_ **type) override
     {
-        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-        *type = nullptr;
+        if (!tt_probe_out_ptr((void **)type)) return E_POINTER;
         if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
         if (ti != 0) return MF_E_NO_MORE_TYPES;
-        HRESULT hr = tt_mf_create_media_type(type);
-        if (hr >= 0) native_->CopyAllItems(*type);
-        return hr;
+        IMFMediaType_ *copy = nullptr;
+        HRESULT hr = tt_mf_create_media_type(&copy);
+        if (hr < 0) return hr;
+        native_->CopyAllItems(copy);
+        if (!tt_poke(type, copy)) { copy->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetCurrentMediaType(DWORD idx, IMFMediaType_ **type) override
     {
-        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-        *type = nullptr;
+        if (!tt_probe_out_ptr((void **)type)) return E_POINTER;
         if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
         IMFMediaType_ *copy = nullptr;
         HRESULT hr = tt_mf_create_media_type(&copy);
         if (hr < 0) return hr;
         { tt::ScopedLock l(lock_); current_->CopyAllItems(copy); }
-        *type = copy;
-        return hr;
+        if (!tt_poke(type, copy)) { copy->Release(); return E_POINTER; }
+        return S_OK;
     }
     static double read_pcm_sample(const BYTE *p, bool is_float, UINT32 bits)
     {
@@ -2544,36 +2543,51 @@ public:
     }
     HRESULT WINAPI GetNativeMediaType(DWORD index, DWORD mt_idx, IMFMediaType_ **type) override
     {
-        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-        *type = nullptr;
+        if (!tt_probe_out_ptr((void **)type)) return E_POINTER;
+        tt::SelfPin<GenericSourceReader> self_pin(this);
         /* streams_, sd, and native are immutable after init() */
         StreamInfo *s = stream_of(index);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
         if (mt_idx == 0xFFFFFFFFu /* MF_SOURCE_READER_CURRENT_TYPE_INDEX */) mt_idx = 0;
         IMFStreamDescriptor_ *sd = s->sd;
         IMFMediaType_ *nat = s->native;
+        tt::CallRefs crefs;
         HRESULT hr = MF_E_NO_MORE_TYPES;
-        if (sd) {
+        if (sd && tt_probe_com_slots(sd, { 34 }, false)) {
             IMFMediaTypeHandler_ *mth = nullptr;
-            if (sd->GetMediaTypeHandler(&mth) >= 0 && mth) {
-                IMFMediaType_ *mt = nullptr;
-                hr = mth->GetMediaTypeByIndex(mt_idx, &mt);
-                if (hr >= 0 && mt) {
-                    IMFMediaType_ *clone = nullptr;
-                    if (tt_mf_create_media_type(&clone) >= 0 && clone) {
-                        mt->CopyAllItems(clone);
-                        *type = clone;
-                    } else hr = E_OUTOFMEMORY;
-                    mt->Release();
+            HRESULT ghr;
+            { tt::AppCall app; ghr = sd->GetMediaTypeHandler(&mth); }
+            if (ghr >= 0 && mth) {
+                crefs.hold(mth, [](void *p) { tt::com_release_safe(static_cast<IMFMediaTypeHandler_ *>(p)); });
+                if (tt_probe_com_slots(mth, { 5 }, false)) {
+                    IMFMediaType_ *mt = nullptr;
+                    { tt::AppCall app; hr = mth->GetMediaTypeByIndex(mt_idx, &mt); }
+                    if (hr >= 0 && mt) {
+                        crefs.hold(mt, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                        IMFMediaType_ *clone = nullptr;
+                        if (tt_mf_create_media_type(&clone) >= 0 && clone) {
+                            crefs.hold(clone);
+                            if (tt_probe_com_slots(mt, { 32 }, false)) {
+                                tt::AppCall app;
+                                mt->CopyAllItems(clone);
+                            }
+                            if (!tt_poke(type, clone)) return E_POINTER;
+                            crefs.give(clone);
+                        } else hr = E_OUTOFMEMORY;
+                    }
                 }
-                mth->Release();
             }
         }
         if (hr < 0 && mt_idx == 0 && nat) {
             IMFMediaType_ *clone = nullptr;
             if (tt_mf_create_media_type(&clone) >= 0 && clone) {
-                nat->CopyAllItems(clone);
-                *type = clone;
+                crefs.hold(clone);
+                if (tt_probe_com_slots(nat, { 32 }, false)) {
+                    tt::AppCall app;
+                    nat->CopyAllItems(clone);
+                }
+                if (!tt_poke(type, clone)) return E_POINTER;
+                crefs.give(clone);
                 hr = S_OK;
             }
         }
@@ -2581,8 +2595,8 @@ public:
     }
     HRESULT WINAPI GetCurrentMediaType(DWORD index, IMFMediaType_ **type) override
     {
-        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-        *type = nullptr;
+        if (!tt_probe_out_ptr((void **)type)) return E_POINTER;
+        tt::SelfPin<GenericSourceReader> self_pin(this);
         MtBox *box = nullptr;
         IMFMediaType_ *nat = nullptr;
         {
@@ -2604,8 +2618,8 @@ public:
                 tt::AppCall app;
                 cur->CopyAllItems(clone);
             }
+            if (!tt_poke(type, clone)) return E_POINTER;
             crefs.give(clone);
-            *type = clone;
         }
         return hr;
     }

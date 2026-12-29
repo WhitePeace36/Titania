@@ -21872,3 +21872,8 @@ src/security.cpp                      ^test_h42_p0_sec_acc_4p0_1440\b
 src/crypt_chain.cpp                   ^test_h42_p0_sec_acc_4p0_1440\b
 src/crypt_msg.cpp                     ^test_h42_p0_sec_acc_4p0_1440\b
 tests/test_h42_p0_sec_acc_4p0_1440.c  ^test_h42_p0_sec_acc_4p0_1440\b
+# test_h42_p0_gfx_dw_wic_1440: Bug Hunt 42 P0/P1 GFX/Media (dwrite_layout, wic, mfreader)
+src/dwrite_layout.cpp                 ^test_h42_p0_gfx_dw_wic_1440\b
+src/wic.cpp                           ^test_h42_p0_gfx_dw_wic_1440\b
+src/mfreader.cpp                      ^test_h42_p0_gfx_dw_wic_1440\b
+tests/test_h42_p0_gfx_dw_wic_1440.c   ^test_h42_p0_gfx_dw_wic_1440\b

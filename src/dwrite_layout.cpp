@@ -49,9 +49,18 @@ static __attribute__((noinline, used)) bool WINAPI TT_NOSP dw_mem_writable(void 
         a = (a | 4095u) + 1;
     }
 }
+static __attribute__((noinline, used)) bool WINAPI TT_NOSP dw_peek_copy(void *dst, const void *src, size_t n)
+{
+    return tt_peek_copy(dst, src, n);
+}
 static __attribute__((noinline, used)) bool WINAPI TT_NOSP dw_poke_copy(void *dst, const void *src, size_t n)
 {
     return tt_poke_copy(dst, src, n);
+}
+static __attribute__((noinline, used)) bool WINAPI TT_NOSP dw_poke_zero(void *dst, size_t n)
+{
+    size_t written = 0;
+    return tt_poke_zero(dst, n, &written) && written == n;
 }
 static __attribute__((noinline, used)) bool WINAPI TT_NOSP dw_poke_u32(void *dst, uint32_t v)
 {
@@ -101,38 +110,102 @@ TT_GUID(IID_IDWriteInlineObject, 0x8339fde3, 0x106f, 0x47ab, 0x83, 0x73, 0x1c, 0
 namespace tt_dwrite_layout {
 
 typedef std::u16string ws;
-ws W(const WCHAR *s)
+bool read_wstr(const WCHAR *s, ws &out, bool *oom = nullptr)
 {
-    ws r = s ? ws((const char16_t *)s) : ws();
-    r.resize(std::char_traits<char16_t>::length(r.c_str()));   /* the program may have changed it between the count and the copy */
-    return r;
+    if (oom) *oom = false;
+    out.clear();
+    if (!s) return true;
+    return tt_peek_guest_wstr(s, out, false, oom);
 }
 /* a locale name of the program in lower case, each character read once. false: Windows 11 refuses it (q1440.locale.*): parts of 1
  * to 8 letters or digits with one - or _ between them, the first of letters; as many as wanted, or none */
-bool read_locale(const WCHAR *s, ws &out)
+bool read_locale(const WCHAR *s, ws &out, bool *oom = nullptr)
 {
+    if (oom) *oom = false;
+    out.clear();
+    if (!s || !tt_peek_guest_wstr(s, out, false, oom)) return false;
     size_t part = 0;
     bool first = true;
-    for (WCHAR c; tt_read_once(c, s), c; s++) {
+    for (char16_t &ch : out) {
+        WCHAR c = (WCHAR)ch;
         WCHAR low = c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
         if (c == '-' || c == '_') {
             if (!part) return false;
             part = 0; first = false;
         } else if (!((low >= 'a' && low <= 'z') || (!first && c >= '0' && c <= '9')) || ++part > 8) return false;
-        out.push_back(low);
+        ch = (char16_t)low;
     }
     return part || out.empty();
 }
 static __attribute__((noinline)) HRESULT WINAPI TT_NOSP copy_out(const ws &s, WCHAR *buf, UINT32 size)
 {
-    if (!buf || size < s.size() + 1) { if (buf && size) buf[0] = 0; return E_NOT_SUFFICIENT_BUFFER_; }
-    const char16_t *src = s.c_str();
-    size_t n = s.size() + 1;
-    for (size_t i = 0; i < n; i++) {
-        buf[i] = (WCHAR)src[i];
-        __asm__ volatile("" : "+r"(buf) :: "memory");
+    if (!buf || size < s.size() + 1) {
+        if (buf && size) {
+            WCHAR z = 0;
+            if (!dw_poke_copy(buf, &z, sizeof(z))) return E_INVALIDARG;
+        }
+        return E_NOT_SUFFICIENT_BUFFER_;
     }
-    return S_OK;
+    size_t bytes = 0;
+    if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes) || !dw_mem_writable(buf, bytes))
+        return E_INVALIDARG;
+    return dw_poke_copy(buf, s.c_str(), bytes) ? S_OK : E_INVALIDARG;
+}
+static __attribute__((noinline)) HRESULT WINAPI TT_NOSP copy_out_range(
+    const ws &s, WCHAR *buf, UINT32 size, DWRITE_TEXT_RANGE_ *r, const DWRITE_TEXT_RANGE_ *rv, bool require_buf)
+{
+    if (require_buf && !buf) return E_INVALIDARG;
+    if (r && !dw_mem_writable(r, sizeof(*r))) return E_INVALIDARG;
+    if (buf && size >= s.size() + 1) {
+        size_t bytes = 0;
+        if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes) || !dw_mem_writable(buf, bytes))
+            return E_INVALIDARG;
+    } else if (buf && size && !dw_mem_writable(buf, sizeof(WCHAR))) {
+        return E_INVALIDARG;
+    }
+    DWRITE_TEXT_RANGE_ old_r = {};
+    bool have_old_r = r && dw_peek_copy(&old_r, r, sizeof(old_r));
+    if (r && !dw_poke_copy(r, rv, sizeof(*rv))) return E_INVALIDARG;
+    HRESULT hr = copy_out(s, buf, size);
+    if (hr == E_INVALIDARG && r && have_old_r) (void)dw_poke_copy(r, &old_r, sizeof(old_r));
+    return hr;
+}
+static __attribute__((noinline)) bool WINAPI TT_NOSP dw_poke_u32_range(
+    uint32_t *out, uint32_t val, DWRITE_TEXT_RANGE_ *r, const DWRITE_TEXT_RANGE_ *rv)
+{
+    if (!out || !dw_mem_writable(out, sizeof(*out)) || (r && !dw_mem_writable(r, sizeof(*r)))) return false;
+    DWRITE_TEXT_RANGE_ old_r = {};
+    bool have_old_r = r && dw_peek_copy(&old_r, r, sizeof(old_r));
+    if (r && !dw_poke_copy(r, rv, sizeof(*rv))) return false;
+    if (!dw_poke_u32(out, val)) {
+        if (r && have_old_r) (void)dw_poke_copy(r, &old_r, sizeof(old_r));
+        return false;
+    }
+    return true;
+}
+static __attribute__((noinline)) bool WINAPI TT_NOSP dw_poke_3f_range(
+    FLOAT *a, FLOAT va, FLOAT *b, FLOAT vb, FLOAT *c, FLOAT vc, DWRITE_TEXT_RANGE_ *r, const DWRITE_TEXT_RANGE_ *rv)
+{
+    if (!a || !b || !c || !dw_mem_writable(a, sizeof(*a)) || !dw_mem_writable(b, sizeof(*b)) ||
+        !dw_mem_writable(c, sizeof(*c)) || (r && !dw_mem_writable(r, sizeof(*r))))
+        return false;
+    FLOAT oa = 0, ob = 0; DWRITE_TEXT_RANGE_ old_r = {};
+    bool ha = dw_peek_copy(&oa, a, sizeof(oa)), hb = dw_peek_copy(&ob, b, sizeof(ob));
+    bool hr = r && dw_peek_copy(&old_r, r, sizeof(old_r));
+    if (r && !dw_poke_copy(r, rv, sizeof(*rv))) return false;
+    if (!layout_poke(a, va)) { if (r && hr) (void)dw_poke_copy(r, &old_r, sizeof(old_r)); return false; }
+    if (!layout_poke(b, vb)) {
+        if (ha) (void)layout_poke(a, oa);
+        if (r && hr) (void)dw_poke_copy(r, &old_r, sizeof(old_r));
+        return false;
+    }
+    if (!layout_poke(c, vc)) {
+        if (hb) (void)layout_poke(b, ob);
+        if (ha) (void)layout_poke(a, oa);
+        if (r && hr) (void)dw_poke_copy(r, &old_r, sizeof(old_r));
+        return false;
+    }
+    return true;
 }
 static __attribute__((noinline)) void *WINAPI dw_addref_raw(void *p)
 {
@@ -150,19 +223,72 @@ static __attribute__((noinline)) IDWriteFontCollection *WINAPI dw_system_collect
 }
 template <class T> static inline T *addref(T *p) { return p ? static_cast<T *>(dw_addref_raw(p)) : nullptr; }
 template <class T> static inline void release(T *p) { if (p) dw_release_raw(p); }
+/* Host-refcounted pin box so getters can snapshot a COM pointer under mu without calling guest AddRef() under the lock,
+ * while preserving exact per-AppPtr guest AddRef/Release counts on copy/destroy. */
+struct ObjBox {
+    LONG rc;
+    void *p;
+    static ObjBox *make(void *p) { return p ? new (std::nothrow) ObjBox{ 1, p } : nullptr; }
+    void pin() { __atomic_add_fetch(&rc, 1, __ATOMIC_RELAXED); }
+    static void drop(ObjBox *b)
+    {
+        if (!b) return;
+        if (__atomic_sub_fetch(&b->rc, 1, __ATOMIC_ACQ_REL) == 0) {
+            void *p = b->p;
+            delete b;
+            if (p) dw_release_raw(p);
+        }
+    }
+};
+static __attribute__((noinline)) HRESULT WINAPI dw_publish_com_out(
+    tt::IUnknown *self, ObjBox *pin, void *fallback_raw, bool use_sys_coll,
+    void **out_ptr, void *aux_dst, const void *aux_src, size_t aux_sz)
+{
+    tt::UnwindUndo pin_undo(pin, [](void *x) { ObjBox::drop(static_cast<ObjBox *>(x)); });
+    tt::UnwindUndo self_undo(self, [](void *x) { if (x) static_cast<tt::IUnknown *>(x)->Release(); });
+    void *target = pin ? pin->p : (use_sys_coll ? (void *)dw_system_collection() : fallback_raw);
+    void *raw = target ? dw_addref_raw(target) : nullptr;
+    pin_undo.end();
+    ObjBox::drop(pin);
+    self_undo.end();
+    if (self) self->Release();
+    if (!dw_mem_writable(out_ptr, sizeof(*out_ptr)) || (aux_dst && !dw_mem_writable(aux_dst, aux_sz))) {
+        if (raw) dw_release_raw(raw);
+        return E_INVALIDARG;
+    }
+    uint8_t old_aux[16] = {};
+    bool have_old = aux_dst && aux_sz <= sizeof(old_aux) && dw_peek_copy(old_aux, aux_dst, aux_sz);
+    if (aux_dst && !dw_poke_copy(aux_dst, aux_src, aux_sz)) {
+        if (raw) dw_release_raw(raw);
+        return E_INVALIDARG;
+    }
+    if (!layout_poke(out_ptr, raw)) {
+        if (aux_dst && have_old) (void)dw_poke_copy(aux_dst, old_aux, aux_sz);
+        if (raw) dw_release_raw(raw);
+        return E_INVALIDARG;
+    }
+    return S_OK;
+}
 /* owning pointer to an object of the program: its AddRef and Release run under the layout's lock (copies of the formatting)
  * and may change the layout, and not any more in a thread that was ended (tt::CallOut). A move calls neither. */
 template <class T> class AppPtr {
     T *p_ = nullptr;
+    ObjBox *b_ = nullptr;
 public:
     AppPtr() = default;
-    explicit AppPtr(T *p) : p_(p) {}   /* adopts the reference */
-    AppPtr(const AppPtr &o) : p_(addref(o.p_)) {}
-    AppPtr(AppPtr &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
+    explicit AppPtr(T *p) : p_(p), b_(ObjBox::make(p)) {}   /* adopts the reference */
+    AppPtr(const AppPtr &o) : p_(addref(o.p_)), b_(ObjBox::make(p_)) {}
+    AppPtr(AppPtr &&o) noexcept : p_(o.p_), b_(o.b_) { o.p_ = nullptr; o.b_ = nullptr; }
     AppPtr &operator=(AppPtr o) noexcept { swap(o); return *this; }
-    void swap(AppPtr &o) noexcept { std::swap(p_, o.p_); }
-    ~AppPtr() { if (T *p = p_) { p_ = nullptr; release(p); } }
-    T *detach() noexcept { return std::exchange(p_, nullptr); }
+    void swap(AppPtr &o) noexcept { std::swap(p_, o.p_); std::swap(b_, o.b_); }
+    ~AppPtr()
+    {
+        T *p = p_; ObjBox *b = b_;
+        p_ = nullptr; b_ = nullptr;
+        if (b) ObjBox::drop(b);
+        else if (p) release(p);
+    }
+    ObjBox *pin_host() const noexcept { if (b_) { b_->pin(); return b_; } return nullptr; }
     T *operator->() const { return p_; }
     T *get() const { return p_; }
     explicit operator bool() const { return p_ != nullptr; }
@@ -262,8 +388,9 @@ struct AxisBuf {
     bool empty() const { return !p || !p->n; }
     const DWRITE_FONT_AXIS_VALUE_ *data() const { return p ? p->a : nullptr; }
     const DWRITE_FONT_AXIS_VALUE_ &operator[](size_t i) const { return p->a[i]; }
-    bool try_assign(const DWRITE_FONT_AXIS_VALUE_ *src, size_t n)
+    bool try_assign(const DWRITE_FONT_AXIS_VALUE_ *src, size_t n, bool *faulted = nullptr)
     {
+        if (faulted) *faulted = false;
         reset();
         if (!n) return true;
         size_t abytes = 0, total = 0;
@@ -272,7 +399,11 @@ struct AxisBuf {
         Impl *q = (Impl *)malloc(total);
         if (!q) return false;
         q->rc = 1; q->n = n;
-        memcpy(q->a, src, abytes);
+        if (!dw_peek_copy(q->a, src, abytes)) {
+            free(q);
+            if (faulted) *faulted = true;
+            return false;
+        }
         p = q;
         return true;
     }
@@ -372,10 +503,9 @@ template <class I> struct FormatImpl : I {
     HRESULT WINAPI TT_NOSP SetIncrementalTabStop(FLOAT t) override { LockGuard g(mu); if (!(t > 0)) return E_INVALIDARG; fd.tab = t; relayout = true; return S_OK; }
     HRESULT WINAPI SetTrimming(const DWRITE_TRIMMING_ *t, IDWriteInlineObject *sign) override
     {
-        if (!t || !tt_mem_readable(t, sizeof *t)) return E_INVALIDARG;
+        DWRITE_TRIMMING_ tv{};
+        if (!t || !dw_peek_copy(&tv, t, sizeof tv)) return E_INVALIDARG;
         if (sign && !tt_probe_com_slots(sign, { 4, 5, 6 })) return E_INVALIDARG;
-        DWRITE_TRIMMING_ tv;
-        tt_read_once(tv, t);
         if (tv.granularity < 0 || tv.granularity > 2) return E_INVALIDARG;
         AppPtr<IDWriteInlineObject> s = ref(sign);
         AppPtr<IDWriteInlineObject> old;
@@ -399,37 +529,46 @@ template <class I> struct FormatImpl : I {
     FLOAT WINAPI TT_NOSP GetIncrementalTabStop() override { LockGuard g(mu); return fd.tab; }
     HRESULT WINAPI TT_NOSP GetTrimming(DWRITE_TRIMMING_ *t, IDWriteInlineObject **sign) override
     {
-        if (!t || !sign || !dw_mem_writable(t, sizeof *t) || !dw_mem_writable(sign, sizeof *sign)) return E_INVALIDARG;
-        *sign = NULL;
-        DWRITE_TRIMMING_ tv;
-        IDWriteInlineObject *raw = nullptr;
+        if (!t || !sign || !dw_mem_writable(t, sizeof *t) || !dw_probe_out_ptr((void **)sign)) return E_INVALIDARG;
+        DWRITE_TRIMMING_ tv{};
+        ObjBox *pin = nullptr;
+        void *fallback_raw = nullptr;
+        tt::IUnknown *self = static_cast<IDWriteTextFormat3 *>(this);
+        self->AddRef();
         {
             LockGuard g(mu);
-            tv = fd.trim; raw = addref(fd.sign.get());
+            tv = fd.trim;
+            pin = fd.sign.pin_host();
+            if (!pin) fallback_raw = fd.sign.get();
         }
-        if (!dw_poke_copy(t, &tv, sizeof tv) || !layout_poke(sign, raw)) {
-            if (raw) release(raw);
-            return E_INVALIDARG;
-        }
-        return S_OK;
+        return dw_publish_com_out(self, pin, fallback_raw, false, (void **)sign, t, &tv, sizeof tv);
     }
     HRESULT WINAPI TT_NOSP GetLineSpacing(int *method, FLOAT *spacing, FLOAT *baseline) override
     {
-        if (!method || !spacing || !baseline) return E_INVALIDARG;
+        if (!method || !spacing || !baseline ||
+            !dw_mem_writable(method, sizeof *method) || !dw_mem_writable(spacing, sizeof *spacing) || !dw_mem_writable(baseline, sizeof *baseline))
+            return E_INVALIDARG;
         int m; FLOAT sp, bl;
         {
             LockGuard g(mu);
             m = fd.spacing_method; sp = fd.spacing; bl = fd.baseline;
         }
-        *method = m; *spacing = sp; *baseline = bl;
+        int om = 0; FLOAT osp = 0;
+        bool hm = dw_peek_copy(&om, method, sizeof om), hsp = dw_peek_copy(&osp, spacing, sizeof osp);
+        if (!layout_poke(method, m)) return E_INVALIDARG;
+        if (!layout_poke(spacing, sp)) { if (hm) (void)layout_poke(method, om); return E_INVALIDARG; }
+        if (!layout_poke(baseline, bl)) {
+            if (hsp) (void)layout_poke(spacing, osp);
+            if (hm) (void)layout_poke(method, om);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     /* IDWriteTextFormat2, IDWriteTextLayout3 (the three-value form above keeps leadingBefore and the gap usage) */
     HRESULT WINAPI SetLineSpacing(const DWRITE_LINE_SPACING_ *s) override
     {
-        if (!s || !tt_mem_readable(s, sizeof *s)) return E_INVALIDARG;
-        DWRITE_LINE_SPACING_ sv;
-        tt_read_once(sv, s);
+        DWRITE_LINE_SPACING_ sv{};
+        if (!s || !dw_peek_copy(&sv, s, sizeof sv)) return E_INVALIDARG;
         if (sv.method < 0 || sv.method > 2 || !(sv.height >= 0) || isnan(sv.baseline) || !(sv.leadingBefore >= 0 && sv.leadingBefore <= 1))
             return E_INVALIDARG;
         LockGuard g(mu);
@@ -439,38 +578,51 @@ template <class I> struct FormatImpl : I {
     }
     HRESULT WINAPI TT_NOSP GetLineSpacing(DWRITE_LINE_SPACING_ *s) override
     {
-        if (!s) return E_INVALIDARG;
+        if (!s || !dw_mem_writable(s, sizeof *s)) return E_INVALIDARG;
         DWRITE_LINE_SPACING_ sv;
         {
             LockGuard g(mu);
             sv = { fd.spacing_method, fd.spacing, fd.baseline, fd.leading_before, fd.gap_usage };
         }
-        *s = sv;
-        return S_OK;
+        return dw_poke_copy(s, &sv, sizeof sv) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI TT_NOSP GetFontCollection(IDWriteFontCollection **c) override
     {
-        if (!c || !dw_mem_writable(c, sizeof *c)) return E_INVALIDARG;
-        *c = NULL;
-        IDWriteFontCollection *raw = nullptr;
+        if (!dw_probe_out_ptr((void **)c)) return E_INVALIDARG;
+        ObjBox *pin = nullptr;
+        void *fallback_raw = nullptr;
+        bool use_sys = false;
+        tt::IUnknown *self = static_cast<IDWriteTextFormat3 *>(this);
+        self->AddRef();
         {
             LockGuard g(mu);
-            raw = addref(fd.coll ? fd.coll.get() : dw_system_collection());
+            pin = fd.coll.pin_host();
+            if (!pin) {
+                fallback_raw = fd.coll.get();
+                if (!fallback_raw) use_sys = true;
+            }
         }
-        if (!layout_poke(c, raw)) {
-            if (raw) release(raw);
-            return E_INVALIDARG;
-        }
-        return S_OK;
+        return dw_publish_com_out(self, pin, fallback_raw, use_sys, (void **)c, nullptr, nullptr, 0);
     }
     UINT32 WINAPI TT_NOSP GetFontFamilyNameLength() override { LockGuard g(mu); return (UINT32)fd.family.size(); }
-    HRESULT WINAPI TT_NOSP GetFontFamilyName(WCHAR *name, UINT32 size) override { LockGuard g(mu); return copy_out(fd.family, name, size); }
+    __attribute__((noinline)) HRESULT WINAPI get_fmt_str_impl(ws FormatData::*field, WCHAR *name, UINT32 size)
+    {
+        ws snap;
+        {
+            LockGuard g(mu);
+            const ws &src = fd.*field;
+            if (!src.empty() && !tt::try_str_reserve(snap, src.size())) return E_OUTOFMEMORY;
+            snap = src;
+        }
+        return copy_out(snap, name, size);
+    }
+    HRESULT WINAPI TT_NOSP GetFontFamilyName(WCHAR *name, UINT32 size) override { return get_fmt_str_impl(&FormatData::family, name, size); }
     int WINAPI TT_NOSP GetFontWeight() override { LockGuard g(mu); return fd.weight; }
     int WINAPI TT_NOSP GetFontStyle() override { LockGuard g(mu); return fd.style; }
     int WINAPI TT_NOSP GetFontStretch() override { LockGuard g(mu); return fd.stretch; }
     FLOAT WINAPI TT_NOSP GetFontSize() override { LockGuard g(mu); return fd.size; }
     UINT32 WINAPI TT_NOSP GetLocaleNameLength() override { LockGuard g(mu); return (UINT32)fd.locale.size(); }
-    HRESULT WINAPI TT_NOSP GetLocaleName(WCHAR *name, UINT32 size) override { LockGuard g(mu); return copy_out(fd.locale, name, size); }
+    HRESULT WINAPI TT_NOSP GetLocaleName(WCHAR *name, UINT32 size) override { return get_fmt_str_impl(&FormatData::locale, name, size); }
     /* IDWriteTextFormat1 */
     HRESULT WINAPI TT_NOSP SetVerticalGlyphOrientation(int o) override { LockGuard g(mu); if (o < 0 || o > 1) return E_INVALIDARG; fd.vorient = o; dirty = true; return S_OK; }
     int WINAPI TT_NOSP GetVerticalGlyphOrientation() override { LockGuard g(mu); return fd.vorient; }
@@ -488,18 +640,17 @@ template <class I> struct FormatImpl : I {
     }
     HRESULT WINAPI TT_NOSP GetFontFallback(IDWriteFontFallback **f) override
     {
-        if (!f || !dw_mem_writable(f, sizeof *f)) return E_INVALIDARG;
-        *f = NULL;
-        IDWriteFontFallback *raw = nullptr;
+        if (!dw_probe_out_ptr((void **)f)) return E_INVALIDARG;
+        ObjBox *pin = nullptr;
+        void *fallback_raw = nullptr;
+        tt::IUnknown *self = static_cast<IDWriteTextFormat3 *>(this);
+        self->AddRef();
         {
             LockGuard g(mu);
-            raw = addref(fd.fallback.get());
+            pin = fd.fallback.pin_host();
+            if (!pin) fallback_raw = fd.fallback.get();
         }
-        if (!layout_poke(f, raw)) {
-            if (raw) release(raw);
-            return E_INVALIDARG;
-        }
-        return S_OK;
+        return dw_publish_com_out(self, pin, fallback_raw, false, (void **)f, nullptr, nullptr, 0);
     }
     /* IDWriteTextFormat3 */
     HRESULT WINAPI SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count) override
@@ -508,7 +659,8 @@ template <class I> struct FormatImpl : I {
         if (count && (!values || !tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(values, cb)))
             return E_INVALIDARG;
         AxisBuf copy;
-        if (count && !copy.try_assign(values, count)) return E_OUTOFMEMORY;
+        bool faulted = false;
+        if (count && !copy.try_assign(values, count, &faulted)) return faulted ? E_INVALIDARG : E_OUTOFMEMORY;
         LockGuard g(mu);
         fd.axes = std::move(copy);
         dirty = true;
@@ -526,11 +678,12 @@ template <class I> struct FormatImpl : I {
         }
         size_t total_cb = 0;
         if (count) {
-            if (!tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_AXIS_VALUE_), &total_cb) || !tt_mem_writable(values, total_cb))
+            if (!tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_AXIS_VALUE_), &total_cb) || !dw_mem_writable(values, total_cb))
                 return E_INVALIDARG;
-            memset(values, 0, total_cb);
+            if (!dw_poke_zero(values, total_cb)) return E_INVALIDARG;
         }
-        if (!copy.empty()) memcpy(values, copy.data(), copy.size() * sizeof(DWRITE_FONT_AXIS_VALUE_));
+        if (!copy.empty() && !dw_poke_copy(values, copy.data(), copy.size() * sizeof(DWRITE_FONT_AXIS_VALUE_)))
+            return E_INVALIDARG;
         return S_OK;
     }
     DWRITE_AUTOMATIC_FONT_AXES_ WINAPI TT_NOSP GetAutomaticFontAxes() override { LockGuard g(mu); return fd.auto_axes; }
@@ -634,8 +787,10 @@ HRESULT read_format(IDWriteTextFormat *f, FormatData &d)
             d.vorient = f1->GetVerticalGlyphOrientation(); d.last_wrap = f1->GetLastLineWrapping(); d.optical = f1->GetOpticalAlignment();
             fbhr = f1->GetFontFallback(&fb);
         }
+        tt::UnwindUndo fb_undo((fbhr == S_OK && fb) ? fb : nullptr, [](void *x) { if (x) release(static_cast<IDWriteFontFallback *>(x)); });
         f1_undo.end();
         release(f1);
+        fb_undo.end();
         if (fbhr == S_OK && fb) {
             if (!tt_probe_com_iface(fb, 4, true)) {
                 if (tt_probe_com_iface(fb, 3, true)) release(fb);
@@ -1112,14 +1267,24 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     /* an analysis that was left half way may have left L as anything: it stays behind */
     void settle() { if (__builtin_expect(mu.aborted, 0)) renew(); }
     __attribute__((noinline, cold)) void WINAPI renew() { mu.aborted = false; dirty = 1; new (&L) LaidRef(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    static __attribute__((noinline, cold)) void WINAPI release_cold(TextLayout *l) { l->Release(); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
+        if (!dw_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (out && piid && (*piid == IID_IDWriteTextFormat || *piid == IID_IDWriteTextFormat1 || *piid == IID_IDWriteTextFormat2 || *piid == IID_IDWriteTextFormat3)) {
-            AddRef(); *out = static_cast<IDWriteTextFormat3 *>(this); return S_OK;
+        GUID gval{};
+        if (!dw_peek_guid(piid, &gval)) return E_POINTER;
+        if (gval == IID_IDWriteTextFormat || gval == IID_IDWriteTextFormat1 || gval == IID_IDWriteTextFormat2 || gval == IID_IDWriteTextFormat3) {
+            AddRef();
+            void *res = static_cast<IDWriteTextFormat3 *>(this);
+            if (!layout_poke(out, res)) { release_cold(this); return E_POINTER; }
+            return S_OK;
         }
-        return qi(iid, out, { &IID_IDWriteTextLayout, &IID_IDWriteTextLayout1,
+        void *res = nullptr;
+        HRESULT hr = qi(gval, &res, { &IID_IDWriteTextLayout, &IID_IDWriteTextLayout1,
             &IID_IDWriteTextLayout2, &IID_IDWriteTextLayout3, &IID_IDWriteTextLayout4 });
+        if (hr == S_OK && !layout_poke(out, res)) { release_cold(this); return E_POINTER; }
+        return hr;
     }
     HRESULT WINAPI SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_ axes) override
     { LockGuard g(mu);
@@ -1229,8 +1394,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             else i1 = (i0n == spans.end() ? end == UINT32_MAX : i0n->first == end) ? i0n : i0;
             if (i0->first != start && !hold(o0 ? *o0 : o0.emplace(), i0->second)) continue;
             if (i1 != spans.end() && i1->first != end && !hold(o1 ? *o1 : o1.emplace(), i1->second)) continue;
-            ready(i0, one ? i0 : i1, end);
+            if (!ready(i0, one ? i0 : i1, end)) return E_OUTOFMEMORY;
         }
+        size_t need_nodes = (i0->first != start ? 1u : 0u) + (i1 != spans.end() && i1->first != end ? 1u : 0u);
+        if (need_nodes && !tt::try_alloc_probe(need_nodes * (sizeof(std::map<UINT32, Props>::value_type) + 64u)))
+            return E_OUTOFMEMORY;
         changes++;
         if (start < len() || (len() == 0 && start == 0)) dirty = true;
         if (i0->first != start) { bool both = i0 == i1; i0 = cut(i0, i0n, start, *o0); if (both) i1 = i0; }
@@ -1245,12 +1413,16 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             last = nxt == i1;
             if (nxt->second.same_font(cur->second)) {
                 if (ngone < 2) gone[ngone++] = spans.extract(nxt);
-                else (more ? *more : more.emplace()).push_back(spans.extract(nxt));
+                else {
+                    auto &mv = more ? *more : more.emplace();
+                    if (!tt::try_vec_grow(mv, mv.size() + 1)) break;
+                    mv.push_back(spans.extract(nxt));
+                }
             } else cur = nxt;
         }
         return S_OK;
     }
-    template <class F> __attribute__((always_inline)) HRESULT set_range(DWRITE_TEXT_RANGE_ r, F apply) { return set_range(r, apply, [](auto, auto, UINT32) {}); }
+    template <class F> __attribute__((always_inline)) HRESULT set_range(DWRITE_TEXT_RANGE_ r, F apply) { return set_range(r, apply, [](auto, auto, UINT32) { return true; }); }
     /* an object for the range */
     __attribute__((noinline)) HRESULT WINAPI set_range_val(DWRITE_TEXT_RANGE_ r, void (*apply)(Props &, const void *), const void *ctx)
     {
@@ -1261,11 +1433,19 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         AppPtr<T> one;   /* a reference for each span, then what the span had; more than one is rare: no memory for it */
         std::optional<std::vector<AppPtr<T>>> more;
         size_t have = 0, used = 0;
-        return set_range(r, [&](Props &p) { (p.*m).swap(used ? (*more)[used - 1] : one); used++; }, [&](auto i0, auto i1, UINT32 end) __attribute__((always_inline)) {
+        return set_range(r, [&](Props &p) { (p.*m).swap(used ? (*more)[used - 1] : one); used++; }, [&](auto i0, auto i1, UINT32 end) __attribute__((always_inline)) -> bool {
             const unsigned c = changes;
             size_t n = 1;
             if (i0 != i1) for (auto it = std::next(i0); it != spans.end() && it->first < end; ++it) n++;
-            for (; have < n && c == changes; have++) { if (!have) one = ref(o); else (more ? *more : more.emplace()).push_back(ref(o)); }
+            for (; have < n && c == changes; have++) {
+                if (!have) one = ref(o);
+                else {
+                    auto &mv = more ? *more : more.emplace();
+                    if (!tt::try_vec_grow(mv, mv.size() + 1)) return false;
+                    mv.push_back(ref(o));
+                }
+            }
+            return true;
         });
     }
     /* the value at pos and the unified formatting run containing it (to ~0u when it runs to the end, as on Windows) */
@@ -1301,8 +1481,18 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     }
     __attribute__((noinline)) HRESULT WINAPI set_font_family_impl(const WCHAR *name, DWRITE_TEXT_RANGE_ r)
     {
-        ws n = W(name);
-        return set_range(r, [&](Props &p) { p.family = n; });
+        ws n;
+        bool oom = false;
+        if (!read_wstr(name, n, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        return set_range(r, [&](Props &p) { p.family = n; }, [&](auto i0, auto i1, UINT32 end) -> bool {
+            if (n.empty()) return true;
+            if (!tt::try_str_reserve(i0->second.family, n.size())) return false;
+            if (i0 != i1) {
+                for (auto it = std::next(i0); it != spans.end() && it->first < end; ++it)
+                    if (!tt::try_str_reserve(it->second.family, n.size())) return false;
+            }
+            return true;
+        });
     }
     HRESULT WINAPI TT_NOSP SetFontFamilyName(const WCHAR *name, DWRITE_TEXT_RANGE_ r) override
     {
@@ -1369,8 +1559,17 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     __attribute__((noinline)) HRESULT WINAPI set_locale_impl(const WCHAR *name, DWRITE_TEXT_RANGE_ r)
     {
         ws l;
-        if (!read_locale(name, l)) return E_INVALIDARG;
-        return set_range(r, [&](Props &p) { p.locale = l; });
+        bool oom = false;
+        if (!read_locale(name, l, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        return set_range(r, [&](Props &p) { p.locale = l; }, [&](auto i0, auto i1, UINT32 end) -> bool {
+            if (l.empty()) return true;
+            if (!tt::try_str_reserve(i0->second.locale, l.size())) return false;
+            if (i0 != i1) {
+                for (auto it = std::next(i0); it != spans.end() && it->first < end; ++it)
+                    if (!tt::try_str_reserve(it->second.locale, l.size())) return false;
+            }
+            return true;
+        });
     }
     HRESULT WINAPI TT_NOSP SetLocaleName(const WCHAR *name, DWRITE_TEXT_RANGE_ r) override
     {
@@ -1381,97 +1580,152 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     FLOAT WINAPI TT_NOSP GetMaxHeight() override { LockGuard g(mu); return maxh; }
     HRESULT WINAPI TT_NOSP GetFontCollection(UINT32 pos, IDWriteFontCollection **c, DWRITE_TEXT_RANGE_ *r) override
     {
-        if (!c || !dw_mem_writable(c, sizeof *c) || (r && !dw_mem_writable(r, sizeof *r))) return E_INVALIDARG;
-        *c = NULL;
+        if (!c || (r && !dw_mem_writable(r, sizeof *r)) || !dw_probe_out_ptr((void **)c)) return E_INVALIDARG;
         DWRITE_TEXT_RANGE_ rv = {};
-        IDWriteFontCollection *raw = nullptr;
+        ObjBox *pin = nullptr;
+        void *fallback_raw = nullptr;
+        bool use_sys = false;
+        tt::IUnknown *self = static_cast<IDWriteTextLayout4 *>(this);
+        self->AddRef();
         {
             LockGuard g(mu);
             const Props &p = get_range(pos, r ? &rv : nullptr);
-            raw = addref(p.coll ? p.coll.get() : dw_system_collection());
+            pin = p.coll.pin_host();
+            if (!pin) {
+                fallback_raw = p.coll.get();
+                if (!fallback_raw) use_sys = true;
+            }
         }
-        if ((r && !dw_poke_copy(r, &rv, sizeof rv)) || !layout_poke(c, raw)) {
-            if (raw) release(raw);
-            return E_INVALIDARG;
-        }
-        return S_OK;
+        return dw_publish_com_out(self, pin, fallback_raw, use_sys, (void **)c, r, &rv, sizeof rv);
     }
     HRESULT WINAPI TT_NOSP GetFontFamilyNameLength(UINT32 pos, UINT32 *n, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu);
-        if (!n) return E_INVALIDARG;
-        *n = (UINT32)get_range(pos, r).family.size();
-        return S_OK;
-    }
-    HRESULT WINAPI TT_NOSP GetFontFamilyName(UINT32 pos, WCHAR *name, UINT32 size, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); return copy_out(get_range(pos, r).family, name, size); }
-    HRESULT WINAPI TT_NOSP GetFontWeight(UINT32 pos, int *w, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!w) return E_INVALIDARG; *w = get_range(pos, r).weight; return S_OK; }
-    HRESULT WINAPI TT_NOSP GetFontStyle(UINT32 pos, int *s, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!s) return E_INVALIDARG; *s = get_range(pos, r).style; return S_OK; }
-    HRESULT WINAPI TT_NOSP GetFontStretch(UINT32 pos, int *s, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!s) return E_INVALIDARG; *s = get_range(pos, r).stretch; return S_OK; }
-    HRESULT WINAPI TT_NOSP GetFontSize(UINT32 pos, FLOAT *s, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!s) return E_INVALIDARG; *s = get_range(pos, r).size; return S_OK; }
-    HRESULT WINAPI TT_NOSP GetUnderline(UINT32 pos, BOOL *u, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!u) return E_INVALIDARG; *u = get_range(pos, r).underline; return S_OK; }
-    HRESULT WINAPI TT_NOSP GetStrikethrough(UINT32 pos, BOOL *s, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!s) return E_INVALIDARG; *s = get_range(pos, r).strike; return S_OK; }
-    HRESULT WINAPI TT_NOSP GetDrawingEffect(UINT32 pos, tt::IUnknown **e, DWRITE_TEXT_RANGE_ *r) override
     {
-        if (!e || !dw_mem_writable(e, sizeof *e) || (r && !dw_mem_writable(r, sizeof *r))) return E_INVALIDARG;
-        *e = NULL;
-        DWRITE_TEXT_RANGE_ rv = {};
-        tt::IUnknown *raw = nullptr;
+        if (!n) return E_INVALIDARG;
+        UINT32 val = 0; DWRITE_TEXT_RANGE_ rv = {};
         {
             LockGuard g(mu);
-            raw = addref(get_range(pos, r ? &rv : nullptr).effect.get());
+            val = (UINT32)get_range(pos, r ? &rv : nullptr).family.size();
         }
-        if ((r && !dw_poke_copy(r, &rv, sizeof rv)) || !layout_poke(e, raw)) {
-            if (raw) release(raw);
-            return E_INVALIDARG;
+        return dw_poke_u32_range(n, val, r, &rv) ? S_OK : E_INVALIDARG;
+    }
+    __attribute__((noinline)) HRESULT WINAPI get_range_str_impl(UINT32 pos, ws RangeValues::*field, WCHAR *name, UINT32 size, DWRITE_TEXT_RANGE_ *r, bool require_buf)
+    {
+        if (require_buf && !name) return E_INVALIDARG;
+        if (r && !dw_mem_writable(r, sizeof *r)) return E_INVALIDARG;
+        ws snap; DWRITE_TEXT_RANGE_ rv = {};
+        {
+            LockGuard g(mu);
+            const ws &src = get_range(pos, r ? &rv : nullptr).*field;
+            if (!src.empty() && !tt::try_str_reserve(snap, src.size())) return E_OUTOFMEMORY;
+            snap = src;
         }
-        return S_OK;
+        return copy_out_range(snap, name, size, r, &rv, require_buf);
+    }
+    HRESULT WINAPI TT_NOSP GetFontFamilyName(UINT32 pos, WCHAR *name, UINT32 size, DWRITE_TEXT_RANGE_ *r) override
+    { return get_range_str_impl(pos, &RangeValues::family, name, size, r, false); }
+    HRESULT WINAPI TT_NOSP GetFontWeight(UINT32 pos, int *w, DWRITE_TEXT_RANGE_ *r) override
+    {
+        if (!w) return E_INVALIDARG;
+        uint32_t val = 0; DWRITE_TEXT_RANGE_ rv = {};
+        { LockGuard g(mu); val = (uint32_t)get_range(pos, r ? &rv : nullptr).weight; }
+        return dw_poke_u32_range((uint32_t *)w, val, r, &rv) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI TT_NOSP GetFontStyle(UINT32 pos, int *s, DWRITE_TEXT_RANGE_ *r) override
+    {
+        if (!s) return E_INVALIDARG;
+        uint32_t val = 0; DWRITE_TEXT_RANGE_ rv = {};
+        { LockGuard g(mu); val = (uint32_t)get_range(pos, r ? &rv : nullptr).style; }
+        return dw_poke_u32_range((uint32_t *)s, val, r, &rv) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI TT_NOSP GetFontStretch(UINT32 pos, int *s, DWRITE_TEXT_RANGE_ *r) override
+    {
+        if (!s) return E_INVALIDARG;
+        uint32_t val = 0; DWRITE_TEXT_RANGE_ rv = {};
+        { LockGuard g(mu); val = (uint32_t)get_range(pos, r ? &rv : nullptr).stretch; }
+        return dw_poke_u32_range((uint32_t *)s, val, r, &rv) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI TT_NOSP GetFontSize(UINT32 pos, FLOAT *s, DWRITE_TEXT_RANGE_ *r) override
+    {
+        if (!s) return E_INVALIDARG;
+        FLOAT fval = 0; DWRITE_TEXT_RANGE_ rv = {};
+        { LockGuard g(mu); fval = get_range(pos, r ? &rv : nullptr).size; }
+        uint32_t u = 0; memcpy(&u, &fval, 4);
+        return dw_poke_u32_range((uint32_t *)s, u, r, &rv) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI TT_NOSP GetUnderline(UINT32 pos, BOOL *u, DWRITE_TEXT_RANGE_ *r) override
+    {
+        if (!u) return E_INVALIDARG;
+        uint32_t val = 0; DWRITE_TEXT_RANGE_ rv = {};
+        { LockGuard g(mu); val = (uint32_t)get_range(pos, r ? &rv : nullptr).underline; }
+        return dw_poke_u32_range((uint32_t *)u, val, r, &rv) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI TT_NOSP GetStrikethrough(UINT32 pos, BOOL *s, DWRITE_TEXT_RANGE_ *r) override
+    {
+        if (!s) return E_INVALIDARG;
+        uint32_t val = 0; DWRITE_TEXT_RANGE_ rv = {};
+        { LockGuard g(mu); val = (uint32_t)get_range(pos, r ? &rv : nullptr).strike; }
+        return dw_poke_u32_range((uint32_t *)s, val, r, &rv) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI TT_NOSP GetDrawingEffect(UINT32 pos, tt::IUnknown **e, DWRITE_TEXT_RANGE_ *r) override
+    {
+        if (!e || (r && !dw_mem_writable(r, sizeof *r)) || !dw_probe_out_ptr((void **)e)) return E_INVALIDARG;
+        DWRITE_TEXT_RANGE_ rv = {};
+        ObjBox *pin = nullptr;
+        void *fallback_raw = nullptr;
+        tt::IUnknown *self = static_cast<IDWriteTextLayout4 *>(this);
+        self->AddRef();
+        {
+            LockGuard g(mu);
+            const Props &p = get_range(pos, r ? &rv : nullptr);
+            pin = p.effect.pin_host();
+            if (!pin) fallback_raw = p.effect.get();
+        }
+        return dw_publish_com_out(self, pin, fallback_raw, false, (void **)e, r, &rv, sizeof rv);
     }
     HRESULT WINAPI TT_NOSP GetInlineObject(UINT32 pos, IDWriteInlineObject **o, DWRITE_TEXT_RANGE_ *r) override
     {
-        if (!o || !dw_mem_writable(o, sizeof *o) || (r && !dw_mem_writable(r, sizeof *r))) return E_INVALIDARG;
-        *o = NULL;
+        if (!o || (r && !dw_mem_writable(r, sizeof *r)) || !dw_probe_out_ptr((void **)o)) return E_INVALIDARG;
         DWRITE_TEXT_RANGE_ rv = {};
-        IDWriteInlineObject *raw = nullptr;
+        ObjBox *pin = nullptr;
+        void *fallback_raw = nullptr;
+        tt::IUnknown *self = static_cast<IDWriteTextLayout4 *>(this);
+        self->AddRef();
         {
             LockGuard g(mu);
-            raw = addref(get_range(pos, r ? &rv : nullptr).inl.get());
+            const Props &p = get_range(pos, r ? &rv : nullptr);
+            pin = p.inl.pin_host();
+            if (!pin) fallback_raw = p.inl.get();
         }
-        if ((r && !dw_poke_copy(r, &rv, sizeof rv)) || !layout_poke(o, raw)) {
-            if (raw) release(raw);
-            return E_INVALIDARG;
-        }
-        return S_OK;
+        return dw_publish_com_out(self, pin, fallback_raw, false, (void **)o, r, &rv, sizeof rv);
     }
     HRESULT WINAPI TT_NOSP GetTypography(UINT32 pos, IDWriteTypography **t, DWRITE_TEXT_RANGE_ *r) override
     {
-        if (!t || !dw_mem_writable(t, sizeof *t) || (r && !dw_mem_writable(r, sizeof *r))) return E_INVALIDARG;
-        *t = NULL;
+        if (!t || (r && !dw_mem_writable(r, sizeof *r)) || !dw_probe_out_ptr((void **)t)) return E_INVALIDARG;
         DWRITE_TEXT_RANGE_ rv = {};
-        IDWriteTypography *raw = nullptr;
+        ObjBox *pin = nullptr;
+        void *fallback_raw = nullptr;
+        tt::IUnknown *self = static_cast<IDWriteTextLayout4 *>(this);
+        self->AddRef();
         {
             LockGuard g(mu);
-            raw = addref(get_range(pos, r ? &rv : nullptr).typo.get());
+            const Props &p = get_range(pos, r ? &rv : nullptr);
+            pin = p.typo.pin_host();
+            if (!pin) fallback_raw = p.typo.get();
         }
-        if ((r && !dw_poke_copy(r, &rv, sizeof rv)) || !layout_poke(t, raw)) {
-            if (raw) release(raw);
-            return E_INVALIDARG;
-        }
-        return S_OK;
+        return dw_publish_com_out(self, pin, fallback_raw, false, (void **)t, r, &rv, sizeof rv);
     }
     HRESULT WINAPI TT_NOSP GetLocaleNameLength(UINT32 pos, UINT32 *n, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu);
+    {
         if (!n) return E_INVALIDARG;
-        *n = (UINT32)get_range(pos, r).locale.size();
-        return S_OK;
+        UINT32 val = 0; DWRITE_TEXT_RANGE_ rv = {};
+        {
+            LockGuard g(mu);
+            val = (UINT32)get_range(pos, r ? &rv : nullptr).locale.size();
+        }
+        return dw_poke_u32_range(n, val, r, &rv) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI TT_NOSP GetLocaleName(UINT32 pos, WCHAR *name, UINT32 size, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!name) return E_INVALIDARG; return copy_out(get_range(pos, r).locale, name, size); }
+    { return get_range_str_impl(pos, &RangeValues::locale, name, size, r, true); }
 
     /* ---------------- analysis */
     /* (the direction L is made for: the program's objects may set another meanwhile) */
@@ -1586,6 +1840,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         auto &out = *out_ptr;
         for (Run &orig : L->runs) {
             if (orig.len <= max || L->spans[orig.props].p.inl) {
+                if (!tt::try_vec_grow(out, out.size() + 1)) { drain_runs(out); out_undo.end(); delete out_ptr; return E_OUTOFMEMORY; }
                 out.push_back(std::move(orig));
                 continue;
             }
@@ -1609,6 +1864,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 piece.rtl = orig.rtl; piece.side = orig.side; piece.angle = orig.angle; piece.em = orig.em;
                 piece.face = first ? std::move(orig.face) : out.back().face;
                 first = false;
+                if (!tt::try_vec_grow(out, out.size() + 1)) { drain_runs(out); out_undo.end(); delete out_ptr; return E_OUTOFMEMORY; }
                 out.push_back(std::move(piece));
                 cur_start += cut;
                 rem_len -= cut;
@@ -1618,6 +1874,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             last.sa = orig.sa; last.level = orig.level;
             last.rtl = orig.rtl; last.side = orig.side; last.angle = orig.angle; last.em = orig.em;
             last.face = first ? std::move(orig.face) : out.back().face;
+            if (!tt::try_vec_grow(out, out.size() + 1)) { drain_runs(out); out_undo.end(); delete out_ptr; return E_OUTOFMEMORY; }
             out.push_back(std::move(last));
         }
         L->runs.swap(out);
@@ -1638,8 +1895,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         L->sign_m = L->sign && fd.trim.granularity ? object_metrics(L->sign.get()) : DWRITE_INLINE_OBJECT_METRICS_{};   /* it may change the box */
         L->lines.clear(); L->inked = false;
         for (Cluster &c : L->cl) c.width = c.natural;   /* tabs and justification change widths in place */
-        break_lines();
-        place_lines();
+        if (!break_lines() || !place_lines()) return E_OUTOFMEMORY;
         return S_OK;
     }
     /* text and formatting changes redo everything; the box, alignment, wrapping, trimming and line
@@ -1696,7 +1952,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (all) {
             if (!L.shared()) now->swap(L->spans);
             drain_spans(now);
-            copy_ranges(*now);
+            if (!copy_ranges(*now)) { dirty = 1; return E_OUTOFMEMORY; }
             if (conflict()) { dirty = 1; return DWRITE_E_FLOWDIRECTIONCONFLICTS; }
         }
         HRESULT hr = S_OK;
@@ -1709,17 +1965,19 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     /* The ranges with references to their objects, one after the other, each with the values it has before its AddRef: a
      * change that an AddRef or Release makes meanwhile counts from the next range on, and is taken as seen, as on Windows
      * (q1440.effect.GetMetrics.AddRef and .Release, SetFontSize_40 and SetFontFamilyName) */
-    void copy_ranges(std::vector<Span> &now)
+    bool copy_ranges(std::vector<Span> &now)
     {
-        now.reserve(spans.size());
+        if (!tt::try_vec_grow(now, spans.size())) return false;
         for (UINT32 at = 0, next; ; at = next) {
             auto it = span_at(at), after = std::next(it);
             next = after == spans.end() ? 0 : after->first;
+            if (!tt::try_vec_grow(now, now.size() + 1)) return false;
             Span &s = now.emplace_back();
             s.start = at; static_cast<RangeValues &>(s.p) = it->second;
             while (!hold(s.p, it->second, true)) it = span_at(at);
             if (!next) break;
         }
+        return true;
     }
     HRESULT analyze_all(std::vector<Span> &now, FLOAT w, FLOAT h)
     {
@@ -1787,6 +2045,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     L->spans[L->runs.back().props].p.inl.get() == p.inl.get()) {
                     L->runs.back().len += s1 - s0;
                 } else {
+                    if (!tt::try_vec_grow(L->runs, L->runs.size() + 1)) return E_OUTOFMEMORY;
                     Run r; r.start = s0; r.len = s1 - s0; r.props = (int)si; r.sa = { 0, 0 }; r.level = a.level[s0]; r.rtl = a.rtl[s0]; r.em = p.size;
                     L->runs.push_back(std::move(r));
                 }
@@ -1812,7 +2071,11 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             auto &primary = wk->primary;
             primary = AppPtr<IDWriteFontFace>();
             for (const Pick &k : prim) if (same_req(*k.p, p)) { primary = k.face; break; }
-            if (!primary) { primary = AppPtr<IDWriteFontFace>(face_for(coll, p.family, p.weight, p.style, p.stretch, 0)); prim.push_back({ &p, primary }); }
+            if (!primary) {
+                primary = AppPtr<IDWriteFontFace>(face_for(coll, p.family, p.weight, p.style, p.stretch, 0));
+                if (!tt::try_vec_grow(prim, prim.size() + 1)) return E_OUTOFMEMORY;
+                prim.push_back({ &p, primary });
+            }
             auto &fb_face = wk->fb_face;   /* the format fallback's last answer, good up to fb_end */
             fb_face = AppPtr<IDWriteFontFace>();
             FLOAT fb_em = 0; UINT32 fb_end = s0;
@@ -1875,13 +2138,14 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                             raw_undo.end();
                             if (fg) {
                                 face = raw_f;   /* mru keeps it */
+                                if (!tt::try_vec_grow(mru, mru.size() + 1)) { release(raw_f); return E_OUTOFMEMORY; }
                                 mru.insert(mru.begin(), { &p, AppPtr<IDWriteFontFace>(raw_f) });
                                 if (mru.size() > 8) mru.pop_back();
                             } else {
                                 release(raw_f);
-                                if (missing.size() < 64) missing.push_back(cp);
+                                if (missing.size() < 64 && tt::try_vec_grow(missing, missing.size() + 1)) missing.push_back(cp);
                             }
-                        } else if (missing.size() < 64) missing.push_back(cp);
+                        } else if (missing.size() < 64 && tt::try_vec_grow(missing, missing.size() + 1)) missing.push_back(cp);
                     }
                     if (!face) face = primary.get();
                 }
@@ -1897,6 +2161,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     joins = true;
                 if (joins) last->len += step;
                 else {
+                    if (!tt::try_vec_grow(L->runs, L->runs.size() + 1)) return E_OUTOFMEMORY;
                     Run r; r.start = i; r.len = step; r.props = (int)si; r.face = ref(face); r.sa = a.script[i]; r.level = a.level[i];
                     r.rtl = a.rtl[i]; r.side = a.side[i]; r.angle = a.angle[i]; r.em = em;
                     L->runs.push_back(std::move(r));
@@ -1929,6 +2194,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 UINT32 next = r.start + r.len;
                 if (next < n && !L->spans[L->runs[ri + 1].props].p.inl) after = combine(after, a.breaks[next].breakConditionBefore);
                 Cluster c = { r.start, r.len, ri, 0, 0, r.obj_width, r.obj_width, after != DWRITE_BREAK_MAY_NOT, all_ws, false, false, (r.level & 1) != 0, r.level };
+                if (!tt::try_vec_grow(L->cl, L->cl.size() + 1)) return E_OUTOFMEMORY;
                 L->cl.push_back(c);
                 continue;
             }
@@ -1938,6 +2204,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 UINT32 g1 = j < r.len ? r.clusters[j] : (UINT32)r.glyphs.size();
                 /* Split CRLF into two separate 1-char clusters: CR has isNewline=0, LF has isNewline=1 (Win11). */
                 if (j - i == 2 && text[r.start + i] == u'\r' && text[r.start + i + 1] == u'\n') {
+                    if (!tt::try_vec_grow(L->cl, L->cl.size() + 2)) return E_OUTOFMEMORY;
                     for (UINT32 step = 0; step < 2; step++) {
                         Cluster c = {};
                         c.start = r.start + i + step; c.len = 1; c.run = ri;
@@ -1961,13 +2228,13 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 c.soft_hyphen = a.breaks[c.start].isSoftHyphen;
                 c.rtl = r.level & 1; c.level = r.level;
                 if (c.newline) c.width = c.natural = 0;
+                if (!tt::try_vec_grow(L->cl, L->cl.size() + 1)) return E_OUTOFMEMORY;
                 L->cl.push_back(c);
                 i = j;
             }
         }
         if (!L->cl.empty()) L->cl.back().can_wrap = true;
-        relayout_lines(w, h);
-        return S_OK;
+        return relayout_lines(w, h);
     }
 
     /* the default line height: the face of the format (for empty lines) */
@@ -1984,7 +2251,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (vert()) *asc = *desc = (r.ascent + r.descent) / 2;   /* centred, as shape_run's runs */
     }
 
-    void break_lines()
+    bool break_lines()
     {
         auto &runs = L->runs;
         auto &cl = L->cl;
@@ -2028,22 +2295,29 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             }
             Line l = {};
             l.c0 = start; l.c1 = end;
+            if (!tt::try_vec_grow(lines, lines.size() + 1)) return false;
             lines.push_back(l);
             i = end;
         }
         /* a final empty line after a trailing newline, or for no text */
-        if (lines.empty() || cl[lines.back().c1 - 1].newline) { Line l = {}; l.c0 = l.c1 = n; lines.push_back(l); }
+        if (lines.empty() || cl[lines.back().c1 - 1].newline) {
+            if (!tt::try_vec_grow(lines, lines.size() + 1)) return false;
+            Line l = {}; l.c0 = l.c1 = n; lines.push_back(l);
+        }
+        return true;
     }
 
-    void place_lines()
+    bool place_lines()
     {
         measure_lines();
         if (!fd.last_wrap && unwrap_last_line()) measure_lines();
         FLOAT box = para_max();
         L->top = fd.palign == 1 ? box - L->height : fd.palign == 2 ? (box - L->height) / 2 : 0;
         trim();
-        for (UINT32 li = 0; li < L->lines.size(); li++) order_line(li);
+        for (UINT32 li = 0; li < L->lines.size(); li++)
+            if (!order_line(li)) return false;
         text_metrics();
+        return true;
     }
     /* SetLastLineWrapping(FALSE): the last line that fits the box takes the rest of its paragraph unwrapped */
     bool unwrap_last_line()
@@ -2230,7 +2504,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     }
 
     /* visual order and positions of a line's clusters */
-    void order_line(UINT32 li)
+    bool order_line(UINT32 li)
     {
         auto &cl = L->cl;
         auto &lines = L->lines;
@@ -2238,7 +2512,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         l.segs.clear();
         UINT8 para = rtl_para() ? 1 : 0;
         /* trailing whitespace takes the paragraph level (UAX #9 L1) */
-        std::vector<UINT8> lv(l.c1 - l.c0);
+        std::vector<UINT8> lv;
+        if (l.c1 > l.c0 && !tt::try_vec_grow(lv, l.c1 - l.c0)) return false;
+        lv.resize(l.c1 - l.c0);
         for (UINT32 k = l.c0; k < l.c1; k++) lv[k - l.c0] = cl[k].level;
         for (UINT32 k = l.c1; k > l.c0 && (cl[k - 1].ws || cl[k - 1].newline); k--) lv[k - 1 - l.c0] = para;
         UINT32 vend = l.visible_end;
@@ -2248,6 +2524,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             while (j < vend && cl[j].run == cl[k].run && lv[j - l.c0] == lv[k - l.c0]) j++;
             Seg s = { cl[k].run, k, j, lv[k - l.c0], 0, 0 };
             for (UINT32 m = k; m < j; m++) s.width += cl[m].width;
+            if (!tt::try_vec_grow(l.segs, l.segs.size() + 1)) return false;
             l.segs.push_back(s);
             k = j;
         }
@@ -2315,6 +2592,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (l.hidden) for (UINT32 k = l.c0; k < l.c1; k++) cl[k].x = x0;
         l.adjusted = false;
         for (UINT32 k = l.c0; k < l.c1; k++) if (cl[k].width != cl[k].natural) { l.adjusted = true; break; }
+        return true;
     }
 
     /* ---------------- drawing */
@@ -2429,6 +2707,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             FLOAT ly = oy + top + l.top, by = snap(ly + l.baseline);
             FLOAT vb = top + l.top + l.baseline;   /* vertical: the baseline across the lines */
             /* Windows draws all glyph runs first (in logical order), then inline objects, then underlines/strikethroughs. */
+            if (!tt::try_vec_grow(seg_order, l.segs.size())) return E_OUTOFMEMORY;
             seg_order.resize(l.segs.size());
             for (size_t si = 0; si < l.segs.size(); si++) seg_order[si] = si;
             std::sort(seg_order.begin(), seg_order.end(), [&](size_t a, size_t b) { return l.segs[a].c0 < l.segs[b].c0; });
@@ -2623,7 +2902,12 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return set_range_val(r, [](Props &p, const void *ctx) { p.kern = *(const BOOL *)ctx != 0; }, &k);
     }
     HRESULT WINAPI TT_NOSP GetPairKerning(UINT32 pos, BOOL *k, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu); if (!k) return E_INVALIDARG; *k = get_range(pos, r).kern; return S_OK; }
+    {
+        if (!k) return E_INVALIDARG;
+        uint32_t val = 0; DWRITE_TEXT_RANGE_ rv = {};
+        { LockGuard g(mu); val = (uint32_t)get_range(pos, r ? &rv : nullptr).kern; }
+        return dw_poke_u32_range((uint32_t *)k, val, r, &rv) ? S_OK : E_INVALIDARG;
+    }
     HRESULT WINAPI TT_NOSP SetCharacterSpacing(FLOAT lead, FLOAT trail, FLOAT min_adv, DWRITE_TEXT_RANGE_ r) override
     {
         if (!isfinite(lead) || !isfinite(trail) || !(min_adv >= 0) || !isfinite(min_adv) || r.length > UINT32_MAX - r.startPosition) return E_INVALIDARG;
@@ -2634,11 +2918,15 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         }, &cs);
     }
     HRESULT WINAPI TT_NOSP GetCharacterSpacing(UINT32 pos, FLOAT *lead, FLOAT *trail, FLOAT *min_adv, DWRITE_TEXT_RANGE_ *r) override
-    { LockGuard g(mu);
+    {
         if (!lead || !trail || !min_adv) return E_INVALIDARG;
-        const Props &p = get_range(pos, r);
-        *lead = p.lead; *trail = p.trail; *min_adv = p.min_adv;
-        return S_OK;
+        FLOAT vl = 0, vt = 0, vm = 0; DWRITE_TEXT_RANGE_ rv = {};
+        {
+            LockGuard g(mu);
+            const Props &p = get_range(pos, r ? &rv : nullptr);
+            vl = p.lead; vt = p.trail; vm = p.min_adv;
+        }
+        return dw_poke_3f_range(lead, vl, trail, vt, min_adv, vm, r, &rv) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI TT_NOSP GetMetrics(DWRITE_TEXT_METRICS1_ *m) override
     { Reading g(*this);
@@ -2658,7 +2946,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (count && (!values || !tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(values, cb)))
             return E_INVALIDARG;
         AxisBuf copy;
-        if (count && !copy.try_assign(values, count)) return E_OUTOFMEMORY;
+        bool faulted = false;
+        if (count && !copy.try_assign(values, count, &faulted)) return faulted ? E_INVALIDARG : E_OUTOFMEMORY;
         return set_range(r, [&](Props &p) { p.axes = copy; });
     }
     HRESULT WINAPI TT_NOSP SetFontAxisValues(const DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count, DWRITE_TEXT_RANGE_ r) override
@@ -2682,12 +2971,14 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         }
         size_t total_cb = 0;
         if (count) {
-            if (!tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_AXIS_VALUE_), &total_cb) || !tt_mem_writable(values, total_cb))
+            if (!tt::checked_mul((size_t)count, sizeof(DWRITE_FONT_AXIS_VALUE_), &total_cb) || !dw_mem_writable(values, total_cb))
                 return E_INVALIDARG;
-            memset(values, 0, total_cb);
         }
-        if (!copy.empty()) memcpy(values, copy.data(), copy.size() * sizeof(DWRITE_FONT_AXIS_VALUE_));
-        if (r) *r = out_r;
+        if (r && !dw_mem_writable(r, sizeof *r)) return E_INVALIDARG;
+        if (count && !dw_poke_zero(values, total_cb)) return E_INVALIDARG;
+        if (!copy.empty() && !dw_poke_copy(values, copy.data(), copy.size() * sizeof(DWRITE_FONT_AXIS_VALUE_)))
+            return E_INVALIDARG;
+        if (r && !dw_poke_copy(r, &out_r, sizeof out_r)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP GetFontAxisValues(UINT32 pos, DWRITE_FONT_AXIS_VALUE_ *values, UINT32 count, DWRITE_TEXT_RANGE_ *r) override
@@ -2946,13 +3237,16 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         /* the line's clusters in visual order */
         std::vector<UINT32> vis;
         for (const Seg &s : l.segs) {
+            if (!tt::try_vec_grow(vis, vis.size() + (size_t)(s.c1 - s.c0))) return E_OUTOFMEMORY;
             if (s.level & 1) for (UINT32 k = s.c1; k > s.c0; k--) vis.push_back(k - 1);
             else for (UINT32 k = s.c0; k < s.c1; k++) vis.push_back(k);
         }
         DWRITE_HIT_TEST_METRICS_ om = {};
         if (vis.empty()) {
-            if (l.c0 < l.c1) vis.push_back(l.c0);
-            else {   /* an empty line: Win11 counts its zero-width box (edges included) and reports isText */
+            if (l.c0 < l.c1) {
+                if (!tt::try_vec_grow(vis, vis.size() + 1)) return E_OUTOFMEMORY;
+                vis.push_back(l.c0);
+            } else {   /* an empty line: Win11 counts its zero-width box (edges included) and reports isText */
                 BOOL tr = FALSE, ins = in && x == l.x;
                 om = { l.start, 0, l.x, top + l.top, 0, l.height, rtl_para() ? 1u : 0u, TRUE, FALSE };
                 if (vert()) page_rect(*L.get(), om);
@@ -2999,7 +3293,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     }
     __attribute__((noinline)) HRESULT WINAPI hit_test_range_impl(UINT32 pos, UINT32 n, FLOAT ox, FLOAT oy, DWRITE_HIT_TEST_METRICS_ *m, UINT32 max, UINT32 *count)
     { Reading g(*this);
-        *count = 0;
+        if (!layout_poke(count, (UINT32)0)) return E_INVALIDARG;
         HRESULT hr = analyze();
         if (hr) return hr;
         auto &runs = L->runs;
@@ -3011,6 +3305,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             FLOAT x, y; DWRITE_HIT_TEST_METRICS_ h;
             HitTestTextPosition(pos, FALSE, &x, &y, &h);
             h.width = 0; h.left = x; h.length = 0;   /* an empty range is a caret, length 0 (Win11 26100) */
+            if (!tt::try_vec_grow(out, out.size() + 1)) return E_OUTOFMEMORY;
             out.push_back(h);
         } else {
             UINT32 end = n > len() - pos ? len() : pos + n;
@@ -3018,13 +3313,19 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 if (l.hidden) continue;
                 /* visible clusters of the range in visual order, merged when adjacent */
                 bool open = false; DWRITE_HIT_TEST_METRICS_ cur = {};
-                auto flush = [&]() { if (open) out.push_back(cur); open = false; };
+                auto flush = [&]() -> bool {
+                    if (!open) return true;
+                    if (!tt::try_vec_grow(out, out.size() + 1)) return false;
+                    out.push_back(cur);
+                    open = false;
+                    return true;
+                };
                 for (const Seg &s : l.segs) {
                     bool rtl = s.level & 1;
                     for (UINT32 i = 0; i < s.c1 - s.c0; i++) {
                         UINT32 k = rtl ? s.c1 - 1 - i : s.c0 + i;
                         const Cluster &c = cl[k];
-                        if (c.start + c.len <= pos || c.start >= end) { flush(); continue; }
+                        if (c.start + c.len <= pos || c.start >= end) { if (!flush()) return E_OUTOFMEMORY; continue; }
                         const Run &run = runs[c.run];
                         BOOL is_txt = !run.inline_obj;
                         FLOAT ct = run.inline_obj ? (top + l.top + l.baseline - run.obj_baseline) : (top + l.top);
@@ -3033,13 +3334,13 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                             fabsf(cur.top - ct) < 1e-3f && fabsf(cur.height - ch) < 1e-3f) {
                             cur.width += c.width; cur.length += c.len; cur.textPosition = std::min(cur.textPosition, c.start);
                         } else {
-                            flush();
+                            if (!flush()) return E_OUTOFMEMORY;
                             cur = { c.start, c.len, c.x, ct, c.width, ch, c.level, is_txt, FALSE };
                             open = true;
                         }
                     }
                 }
-                flush();
+                if (!flush()) return E_OUTOFMEMORY;
             }
             if (vert()) for (auto &h : out) page_rect(*L.get(), h);   /* the empty range's caret came from HitTestTextPosition */
         }
@@ -3056,15 +3357,16 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
 HRESULT dwrite_create_text_format(const WCHAR *family, IDWriteFontCollection *c, int weight, int style, int stretch, FLOAT size, const WCHAR *locale, void **out)
 {
     using namespace tt_dwrite_layout;
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = NULL;
+    if (!out || !dw_mem_writable(out, sizeof *out) || !layout_poke(out, (void *)NULL)) return E_INVALIDARG;
     if (!family || !locale || !(size > 0) || !valid_weight(weight) || !valid_style(style) || !valid_stretch(stretch)) return E_INVALIDARG;
     if (c && !tt_probe_com_slots(c, { 4, 5 })) return E_INVALIDARG;
-    ws loc;
-    if (!read_locale(locale, loc)) return E_INVALIDARG;
+    ws fam, loc;
+    bool oom = false;
+    if (!read_wstr(family, fam, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (!read_locale(locale, loc, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     auto *f = new (std::nothrow) TextFormat();
     if (!f) return E_OUTOFMEMORY;
-    f->fd.family = W(family); f->fd.locale = std::move(loc);
+    f->fd.family = std::move(fam); f->fd.locale = std::move(loc);
     f->fd.weight = weight; f->fd.style = style; f->fd.stretch = stretch; f->fd.size = size; f->fd.tab = size * 4;
     {
         tt::UnwindUndo f_undo(f, [](void *p) { static_cast<TextFormat *>(p)->Release(); });
@@ -3080,22 +3382,24 @@ HRESULT dwrite_create_text_format3(const WCHAR *family, IDWriteFontCollection *c
     FLOAT size, const WCHAR *locale, IDWriteTextFormat3 **out)
 {
     using namespace tt_dwrite_layout;
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = NULL;
+    if (!out || !dw_mem_writable(out, sizeof *out) || !layout_poke(out, (IDWriteTextFormat3 *)NULL)) return E_INVALIDARG;
     size_t cb = 0;
     if (!family || !locale || !(size > 0) ||
         (num_axis && (!axis_values || !tt::checked_mul((size_t)num_axis, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))))
         return E_INVALIDARG;
     if (c && !tt_probe_com_slots(c, { 4, 5 })) return E_INVALIDARG;
     AxisBuf copy;
-    if (num_axis && !copy.try_assign(axis_values, num_axis)) return E_OUTOFMEMORY;
-    ws loc;
-    if (!read_locale(locale, loc)) return E_INVALIDARG;
+    bool faulted = false;
+    if (num_axis && !copy.try_assign(axis_values, num_axis, &faulted)) return faulted ? E_INVALIDARG : E_OUTOFMEMORY;
+    ws fam, loc;
+    bool oom = false;
+    if (!read_wstr(family, fam, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (!read_locale(locale, loc, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     int weight = 400, stretch = 5, style = 0;
     if (num_axis) dwrite_axes_to_wss(copy.data(), num_axis, &weight, &stretch, &style);
     auto *f = new (std::nothrow) TextFormat();
     if (!f) return E_OUTOFMEMORY;
-    f->fd.family = W(family); f->fd.locale = std::move(loc);
+    f->fd.family = std::move(fam); f->fd.locale = std::move(loc);
     f->fd.weight = weight; f->fd.style = style; f->fd.stretch = stretch; f->fd.size = size; f->fd.tab = size * 4;
     f->fd.axes = std::move(copy);
     {
@@ -3143,6 +3447,7 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
         p.coll = l->fd.coll; p.family = l->fd.family; p.locale = l->fd.locale;
         p.weight = l->fd.weight; p.style = l->fd.style; p.stretch = l->fd.stretch; p.size = l->fd.size;
         p.axes = l->fd.axes;
+        if (!tt::try_alloc_probe(sizeof(std::map<UINT32, Props>::value_type) + 64u)) { l_undo.end(); l->Release(); return E_OUTOFMEMORY; }
         l->spans.emplace(0, std::move(p));
         l_undo.end();
     }
@@ -3153,8 +3458,7 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
 HRESULT dwrite_create_ellipsis_sign(void *format, void **out)
 {
     using namespace tt_dwrite_layout;
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = NULL;
+    if (!out || !dw_mem_writable(out, sizeof *out) || !layout_poke(out, (void *)NULL)) return E_INVALIDARG;
     if (!format) return E_INVALIDARG;
     auto *d = new (std::nothrow) FormatData();
     if (!d) return E_OUTOFMEMORY;
