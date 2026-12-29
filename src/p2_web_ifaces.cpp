@@ -121,7 +121,7 @@ static bool probe_vtable(const void *obj, size_t min_slots)
     return tt_probe_com_iface(obj, min_slots, true);
 }
 
-static bool safe_read_wstr(const WCHAR *p, std::u16string *out, bool allow_null = true)
+[[gnu::noinline]] static bool safe_read_wstr(const WCHAR *p, std::u16string *out, bool allow_null = true)
 {
     if (!out) return false;
     out->clear();
@@ -129,41 +129,23 @@ static bool safe_read_wstr(const WCHAR *p, std::u16string *out, bool allow_null 
     size_t len = 0;
     if (!tt_peek_len(p, &len)) return false;
     if (!len) return true;
-    if (len > out->max_size()) return false;
     size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (len > out->capacity()) {
-        std::u16string().swap(*out);
-        if (bytes >= 65536u) {
-            size_t probe_sz = 0;
-            if (!tt::checked_add(bytes, sizeof(WCHAR) + 32u, &probe_sz) || !tt::try_alloc_probe(probe_sz))
-                return false;
-        }
-    }
-    out->resize(len);
+    if (!tt::try_str_reset_resize(*out, len)) return false;
     if (!tt_peek_copy(&(*out)[0], p, bytes)) { out->clear(); return false; }
     return true;
 }
 
-static bool safe_read_wstr_len(const WCHAR *p, int32_t n, std::u16string *out)
+[[gnu::noinline]] static bool safe_read_wstr_len(const WCHAR *p, int32_t n, std::u16string *out)
 {
     if (n == -1) return safe_read_wstr(p, out, true);
     if (n < 0 || !out) return false;
     out->clear();
     if (!n) return true;
     const size_t len = (size_t)n;
-    if (len > out->max_size()) return false;
     size_t bytes = 0;
     if (!p || !tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
-    if (len > out->capacity()) {
-        std::u16string().swap(*out);
-        if (bytes >= 65536u) {
-            size_t probe_sz = 0;
-            if (!tt::checked_add(bytes, sizeof(WCHAR) + 32u, &probe_sz) || !tt::try_alloc_probe(probe_sz))
-                return false;
-        }
-    }
-    out->resize(len);
+    if (!tt::try_str_reset_resize(*out, len)) return false;
     if (!tt_peek_copy(&(*out)[0], p, bytes)) { out->clear(); return false; }
     return true;
 }

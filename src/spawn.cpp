@@ -653,9 +653,9 @@ static bool object_export_obj(HANDLE h, DWORD rights, tt_object *o, tt_inherit_e
         if (path->empty() && src >= 0) {
             struct stat fst;
             if (!fstat(src, &fst)) {
-                if (S_ISFIFO(fst.st_mode) && tt_object_sd_export(o, path))
+                if ((S_ISFIFO(fst.st_mode) || S_ISSOCK(fst.st_mode) || o->u.file.sock) && tt_object_sd_export(o, path))
                     e->flags |= (1u << 24);
-                else if (S_ISSOCK(fst.st_mode) && !(e->flags & 0x80000000u)) {
+                if (S_ISSOCK(fst.st_mode) && !(e->flags & 0x80000000u)) {
                     e->flags |= 0x80000000u;
                     e->b = o->u.file.overlapped ? 1u : 17u;
                 }
@@ -1256,7 +1256,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
 namespace {
 struct child_il_entry { uint64_t start; DWORD il; };
 std::unordered_map<pid_t, child_il_entry> child_ils;
-std::deque<pid_t> child_il_order;
+size_t child_il_next_prune = 256;
 pthread_mutex_t child_il_lock = PTHREAD_MUTEX_INITIALIZER;
 }
 /* (called with child_il_lock held since before posix_spawn: the broker's lookup of a child that asks at once waits for
@@ -1265,20 +1265,33 @@ static void child_il_record_locked(pid_t pid, DWORD il)
 {
     extern uint64_t tt_proc_start(pid_t pid);
     uint64_t start = tt_proc_start(pid);
+    if (child_ils.size() >= child_il_next_prune) {
+        for (auto it = child_ils.begin(); it != child_ils.end(); ) {
+            if (it->first != pid && (!it->second.start || tt_proc_start(it->first) != it->second.start))
+                it = child_ils.erase(it);
+            else
+                ++it;
+        }
+        size_t sz = child_ils.size();
+        child_il_next_prune = sz < 128 ? 256 : (sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
+    }
+    child_ils[pid] = child_il_entry{ start, il };
+}
+static void child_il_forget(pid_t pid)
+{
+    extern uint64_t tt_proc_start(pid_t pid);
+    uint64_t start = 0;
+    {
+        tt::ScopedLock l(child_il_lock);
+        auto it = child_ils.find(pid);
+        if (it == child_ils.end()) return;
+        start = it->second.start;
+    }
+    if (start && tt_proc_start(pid) == start) return;
+    tt::ScopedLock l(child_il_lock);
     auto it = child_ils.find(pid);
-    if (it != child_ils.end()) {
-        it->second = { start, il };
-        auto q = std::find(child_il_order.begin(), child_il_order.end(), pid);
-        if (q != child_il_order.end()) child_il_order.erase(q);
-        child_il_order.push_back(pid);
-        return;
-    }
-    while (child_ils.size() >= 4096 && !child_il_order.empty()) {
-        child_ils.erase(child_il_order.front());
-        child_il_order.pop_front();
-    }
-    child_ils.emplace(pid, child_il_entry{ start, il });
-    child_il_order.push_back(pid);
+    if (it != child_ils.end() && it->second.start == start)
+        child_ils.erase(it);
 }
 /* the level recorded for pid when it is a child of ours (still the same process); false: not one */
 bool tt_spawn_child_il(pid_t pid, DWORD *il)
@@ -1974,6 +1987,7 @@ static void process_finish(tt_object *o, bool from_monitor)
         tt_object_release(mt);
     }
     tt_hbroker_forget(o->u.process.pid);
+    child_il_forget(o->u.process.pid);
     if (from_monitor) tt_object_release(o);   /* the monitor's reference */
 }
 static void *monitor_main(void *)
@@ -3411,6 +3425,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         tt_log("CreateProcess: pidfd_open failed (%s)%s\n", strerror(errno), errno == EMFILE || errno == ENFILE || errno == ENOMEM ? "" : ": Titania needs that call, a container or its seccomp profile must allow it");
         kill(pid, SIGKILL);   /* (our own child, not reaped: the pid is still its) */
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
+        child_il_forget(pid);
         discard_inh_sds(); close(mfd); close_end_pipe(); munmap(sh, size);
         return why;
     }
@@ -3421,6 +3436,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         if (o) tt_object_release(o);
         kill(pid, SIGKILL);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
+        child_il_forget(pid);
         discard_inh_sds(); close(pfd); close(mfd); close_end_pipe(); munmap(sh, size);
         return ERROR_NOT_ENOUGH_MEMORY;
     }

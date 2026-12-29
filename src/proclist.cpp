@@ -18,6 +18,7 @@
 #include "util/exit_code.h"
 #include "util/fd_io.h"
 #include "util/open_eintr.h"
+#include "util/readdir.h"
 #include "util/filetime.h"
 #include "util/host_clock.h"
 #include "util/proc_id.h"
@@ -125,19 +126,16 @@ static void sync_own_extra_tids_locked(tt_proc_page *p)
         __atomic_fetch_and(&p->sds, ~SDS_EXTRA_TIDS, __ATOMIC_RELEASE);
         return;
     }
-    std::string tmp = path + ".tmp";
-    int fd = -1;
-    do { fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return;
-    uint32_t hdr[2] = { EXTRA_TIDS_MAGIC, (uint32_t)own_extra_tids.size() };
-    size_t bytes = own_extra_tids.size() * sizeof(uint32_t);
-    bool ok = tt_pwrite_all(fd, hdr, sizeof hdr, 0) && tt_pwrite_all(fd, own_extra_tids.data(), bytes, sizeof hdr);
-    close(fd);
-    if (ok && rename(tmp.c_str(), path.c_str()) == 0) {
+    std::vector<uint32_t> buf;
+    size_t total_elems = 0;
+    if (__builtin_add_overflow(own_extra_tids.size(), (size_t)2, &total_elems) ||
+        !tt::try_vec_grow(buf, total_elems))
+        return;
+    buf.push_back(EXTRA_TIDS_MAGIC);
+    buf.push_back((uint32_t)own_extra_tids.size());
+    buf.insert(buf.end(), own_extra_tids.begin(), own_extra_tids.end());
+    if (tt_write_file_atomic(path.c_str(), buf.data(), buf.size() * sizeof(uint32_t), 0600, false))
         __atomic_fetch_or(&p->sds, SDS_EXTRA_TIDS, __ATOMIC_RELEASE);
-    } else {
-        unlink(tmp.c_str());
-    }
 }
 
 static void extra_tids_add(tt_proc_page *p, uint32_t tid)
@@ -528,24 +526,17 @@ static bool write_entry(const std::string &f, const char *suffix, const tt_proci
     std::string tmp = f + suffix;   /* only ever ours: the name is the process's identity, the suffix says who writes it */
     unlink(tmp.c_str());
     int fd = tt_open_eintr(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    bool ok = fd >= 0 && tt_fd_fill(fd, data.size());   /* (a write alone may take a huge page) */
-    if (ok) {
-        size_t off = 0;
-        while (off < data.size()) {
-            ssize_t w = write(fd, data.data() + off, data.size() - off);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) { ok = false; break; }
-            off += (size_t)w;
-        }
-    }
-    ok = ok && !(replace ? rename(tmp.c_str(), f.c_str()) : renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, f.c_str(), RENAME_NOREPLACE));
-    if (!ok) {
-        bool there = fd >= 0 && errno == EEXIST;   /* (no replacing: the child was faster) */
+    const bool created = fd >= 0;
+    bool ok = created && tt_fd_fill(fd, data.size());   /* (a write alone may take a huge page) */
+    if (ok) ok = tt_write_all_fd(fd, data.data(), data.size());
+    if (created && close(fd) != 0) ok = false;
+    bool renamed = ok && !(replace ? rename(tmp.c_str(), f.c_str()) : renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, f.c_str(), RENAME_NOREPLACE));
+    if (!renamed) {
+        bool there = ok && errno == EEXIST;   /* (no replacing: the child was faster) */
         if (!there) TT_TRACE("process list: %s: %s: other processes do not see pid %u\n", f.c_str(), strerror(errno), (unsigned)p.pid);
-        if (fd >= 0) unlink(tmp.c_str());
+        if (created) unlink(tmp.c_str());
     }
-    if (fd >= 0) close(fd);
-    return ok;
+    return renamed;
 }
 static std::string one_line(char *s)   /* takes s (malloc'd, may be NULL) */
 {
@@ -765,7 +756,7 @@ template <class F> static bool each_member(F f)
     DIR *dir = d.empty() ? nullptr : opendir(d.c_str());
     if (!dir) return false;
     uint64_t ns = tt_pidns_id();
-    while (dirent *e = readdir(dir)) {
+    while (dirent *e = tt_readdir(dir)) {
         char *p; unsigned long pid = strtoul(e->d_name, &p, 10);
         if (e->d_name[0] < '1' || e->d_name[0] > '9' || *p != '-' || pid > 0x7FFFFFFF) continue;
         uint64_t ens = strtoull(p + 1, &p, 16), start;

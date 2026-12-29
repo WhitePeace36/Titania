@@ -10,7 +10,9 @@
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/random.h"
+#include "util/str_conv.h"
 #include "util/svc_main.h"
 #include "util/try_alloc.h"
 #include <arpa/inet.h>
@@ -329,23 +331,19 @@ bool dhcp_tracked_free(void *p)
 }
 
 /* ---- Safe guest string reading ---- */
-bool safe_read_wstr(const WCHAR *ws, std::string &out, size_t max_chars = 1024)
+[[gnu::noinline]] bool safe_read_wstr(const WCHAR *ws, std::string &out)
 {
     out.clear();
     if (!ws) return false;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(ws, max_chars, &len)) return false;
-    if (len == max_chars) {
-        WCHAR nul = 1;
-        if (!tt_mem_readable(ws + len, sizeof(WCHAR))) return false;
-        nul = ws[len];
-        if (nul != 0) return false;
-    }
+    if (!tt_peek_len(ws, &len)) return false;
     if (len == 0) return true;
-    int need = tt_utf16_to_utf8(ws, (int)len, nullptr, 0);
-    if (need <= 0) return true;
-    out.resize((size_t)need);
-    tt_utf16_to_utf8(ws, (int)len, &out[0], need);
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    std::u16string tmp;
+    if (!tt::try_str_reset_resize(tmp, len)) return false;
+    if (!tt_peek_copy(&tmp[0], ws, bytes)) return false;
+    if (!tt_u16_to_utf8(tmp, out)) { out.clear(); return false; }
     return true;
 }
 

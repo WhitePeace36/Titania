@@ -15,6 +15,8 @@
 #include "util/run_dir.h"
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
+#include "util/open_eintr.h"
+#include "util/readdir.h"
 #include "util/xattr_copy.h"
 #include <dirent.h>
 #include <errno.h>
@@ -130,7 +132,7 @@ bool rm_contents_at(int dfd, int depth, const char *keep_entry_ci)
     if (!d) { close(dupfd); return false; }
     rewinddir(d);
     std::vector<std::string> names;
-    while (struct dirent *de = readdir(d)) {
+    while (struct dirent *de = tt_readdir(d)) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         if (keep_entry_ci && !strcasecmp(de->d_name, keep_entry_ci)) continue;
         names.emplace_back(de->d_name);
@@ -144,10 +146,10 @@ bool rm_contents_at(int dfd, int depth, const char *keep_entry_ci)
             continue;
         }
         if (S_ISDIR(st.st_mode)) {
-            int sub = openat(dfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            int sub = tt_openat_eintr(dfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (sub < 0 && errno == EACCES) {
                 /* Symlink-safe chmod via O_PATH + /proc/self/fd/<fd> for owner-unreadable directories. */
-                int pfd = openat(dfd, name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+                int pfd = tt_openat_eintr(dfd, name.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
                 if (pfd >= 0) {
                     struct stat pst;
                     if (fstat(pfd, &pst) == 0 && S_ISDIR(pst.st_mode)) {
@@ -157,7 +159,7 @@ bool rm_contents_at(int dfd, int depth, const char *keep_entry_ci)
                     }
                     close(pfd);
                 }
-                sub = openat(dfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                sub = tt_openat_eintr(dfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             }
             if (sub >= 0) {
                 if ((st.st_mode & 0700) != 0700) (void)fchmod(sub, (st.st_mode & 07777) | 0700);
@@ -176,7 +178,7 @@ bool rm_contents_at(int dfd, int depth, const char *keep_entry_ci)
 
 void rm_tree_path(const std::string &path)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = tt_open_eintr(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd >= 0) {
         rm_contents_at(fd, 0, nullptr);
         close(fd);
@@ -226,8 +228,7 @@ void rm_tree_path(const std::string &path)
 
 [[gnu::noinline]] bool clone_regular_file(int src_dfd, int dst_dfd, const char *name)
 {
-    int sfd;
-    do { sfd = openat(src_dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (sfd < 0 && errno == EINTR);
+    int sfd = tt_openat_eintr(src_dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (sfd < 0) return false;
     struct stat fst;
     if (fstat(sfd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
@@ -235,7 +236,7 @@ void rm_tree_path(const std::string &path)
         return false;
     }
     mode_t orig_mode = fst.st_mode & 07777;
-    int dfd = openat(dst_dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, orig_mode | 0600);
+    int dfd = tt_openat_eintr(dst_dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, orig_mode | 0600);
     if (dfd < 0) {
         close(sfd);
         return false;
@@ -288,8 +289,7 @@ bool clone_dir_fd(int src_dfd, int dst_dfd, int depth, bool is_prefix_root, bool
     rewinddir(d);
     bool ok = true;
     while (ok) {
-        errno = 0;
-        struct dirent *de = readdir(d);
+        struct dirent *de = tt_readdir(d);
         if (!de) { if (errno) ok = false; break; }
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         struct stat st;
@@ -308,9 +308,9 @@ bool clone_dir_fd(int src_dfd, int dst_dfd, int depth, bool is_prefix_root, bool
         } else if (S_ISDIR(st.st_mode)) {
             mode_t orig_mode = st.st_mode & 07777;
             if (mkdirat(dst_dfd, de->d_name, orig_mode | 0700) != 0) { ok = false; break; }
-            int ssub = openat(src_dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            int ssub = tt_openat_eintr(src_dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (ssub < 0) { ok = false; break; }
-            int dsub = openat(dst_dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            int dsub = tt_openat_eintr(dst_dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (dsub < 0) { close(ssub); ok = false; break; }
             bool child_in_drive_c = in_drive_c || (is_prefix_root && !strcasecmp(de->d_name, "drive_c"));
             ok = clone_dir_fd(ssub, dsub, depth + 1, false, child_in_drive_c);
@@ -369,7 +369,7 @@ int cmd_clone_prefix(const char *src_arg, const char *dst_arg)
         return 1;
     }
 
-    int src_fd = open(canon_src.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int src_fd = tt_open_eintr(canon_src.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (src_fd < 0) {
         fprintf(stderr, "titania: --clone-prefix: cannot open %s: %s\n", canon_src.c_str(), strerror(errno));
         return 1;
@@ -381,7 +381,7 @@ int cmd_clone_prefix(const char *src_arg, const char *dst_arg)
         fprintf(stderr, "titania: --clone-prefix: cannot create %s: %s\n", canon_dst.c_str(), strerror(err));
         return 1;
     }
-    int dst_fd = open(canon_dst.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int dst_fd = tt_open_eintr(canon_dst.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dst_fd < 0) {
         int err = errno;
         close(src_fd);
@@ -413,7 +413,7 @@ std::string proc_prefix_of(pid_t pid)
 {
     char ep[64];
     snprintf(ep, sizeof ep, "/proc/%d/environ", (int)pid);
-    int fd = open(ep, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(ep, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return "";
     std::string raw;
     char buf[8192];
@@ -458,11 +458,14 @@ Prefix proc_prefix(pid_t pid, const std::string &canon_pfx, const struct stat &o
     const std::string pfx = proc_prefix_of(pid);
     char rp[64];
     snprintf(rp, sizeof rp, "/proc/%d/root", (int)pid);
-    int root = pfx[0] != '/' ? -1 : open(rp, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int root = pfx[0] != '/' ? -1 : tt_open_eintr(rp, O_PATH | O_DIRECTORY | O_CLOEXEC);
     struct open_how how = {};
     how.flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
     how.resolve = RESOLVE_IN_ROOT;
-    int fd = root < 0 ? -1 : (int)syscall(SYS_openat2, root, pfx.c_str(), &how, sizeof how);
+    int fd = -1;
+    if (root >= 0) {
+        do { fd = (int)syscall(SYS_openat2, root, pfx.c_str(), &how, sizeof how); } while (fd < 0 && errno == EINTR);
+    }
     const bool refused = root >= 0 && fd < 0 && (errno == ENOSYS || errno == EPERM);
     struct stat st, ns, our_ns, rt, our_rt;
     bool have = fd >= 0 && !fstat(fd, &st);
@@ -506,11 +509,11 @@ bool target_alive(const KillTarget &t)
 
 void cleanup_stale_sockets_in(const std::string &dir, bool unlink_all_socks)
 {
-    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int dfd = tt_open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0) return;
     DIR *d = fdopendir(dfd);
     if (!d) { close(dfd); return; }
-    while (struct dirent *de = readdir(d)) {
+    while (struct dirent *de = tt_readdir(d)) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         struct stat st;
         if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
@@ -521,11 +524,11 @@ void cleanup_stale_sockets_in(const std::string &dir, bool unlink_all_socks)
 
 void cleanup_dead_procs_in(const std::string &pdir, uint64_t my_ns)
 {
-    int dfd = open(pdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int dfd = tt_open_eintr(pdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0) return;
     DIR *d = fdopendir(dfd);
     if (!d) { close(dfd); return; }
-    while (struct dirent *de = readdir(d)) {
+    while (struct dirent *de = tt_readdir(d)) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
         unsigned pid = 0;
         unsigned long long ns = 0, st_t = 0;
@@ -567,11 +570,11 @@ int kill_prefix_impl(const std::string &canon_pfx)
     bool have_rdir = tt_prefix_run_dir_for(canon_pfx.c_str(), rdir, sizeof rdir, false);
     if (have_rdir) {
         std::string pdir = std::string(rdir) + "/procs";
-        int dfd = open(pdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int dfd = tt_open_eintr(pdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (dfd >= 0) {
             DIR *d = fdopendir(dfd);
             if (d) {
-                while (struct dirent *de = readdir(d)) {
+                while (struct dirent *de = tt_readdir(d)) {
                     if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
                     if (ends_with(de->d_name, ".t") || ends_with(de->d_name, ".tmp") || ends_with(de->d_name, ".ptmp")) continue;
                     unsigned pid = 0;
@@ -591,7 +594,7 @@ int kill_prefix_impl(const std::string &canon_pfx)
     /* 2. Scan /proc for any live Titania runtime belonging to canon_pfx (catches early-startup or service processes). */
     tt_runtime_exe_init();
     if (DIR *pd = tt_proc_ours() ? opendir("/proc") : nullptr) {   /* (else: its numbers are another namespace's) */
-        while (struct dirent *de = readdir(pd)) {
+        while (struct dirent *de = tt_readdir(pd)) {
             if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
             char *end = nullptr;
             unsigned long v = strtoul(de->d_name, &end, 10);
@@ -658,7 +661,7 @@ int kill_prefix_impl(const std::string &canon_pfx)
     if (have_rdir) {
         /* Only sweep prefix runtime sockets when no live process holds prefix-live.lock. */
         std::string lockp = std::string(rdir) + "/prefix-live.lock";
-        int lfd = open(lockp.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        int lfd = tt_open_eintr(lockp.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
         if (lfd >= 0) {
             idle = tt_prefix_live_try(lfd);
             if (idle) tt_nosuspend_leave();
@@ -771,7 +774,7 @@ int cmd_reset_prefix(int argc, char **argv, int ai)
     /* Stop any live processes in this prefix before resetting files. */
     if (kill_prefix_impl(canon)) return 1;
 
-    int pfd = open(canon.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int pfd = tt_open_eintr(canon.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (pfd < 0) {
         fprintf(stderr, "titania: --reset-prefix: cannot open %s: %s\n", canon.c_str(), strerror(errno));
         return 1;
@@ -779,7 +782,7 @@ int cmd_reset_prefix(int argc, char **argv, int ai)
     bool ok = true;
     if (keep_users) {
         ok = rm_contents_at(pfd, 0, "drive_c");
-        int dcfd = openat(pfd, "drive_c", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int dcfd = tt_openat_eintr(pfd, "drive_c", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (dcfd >= 0) {
             if (!rm_contents_at(dcfd, 1, "users")) ok = false;
             close(dcfd);
@@ -797,14 +800,8 @@ int cmd_reset_prefix(int argc, char **argv, int ai)
 
     /* Re-initialize fresh prefix skeleton cleanly. */
     tt_prefix_init_for(canon.c_str());
-    int mfd = open((canon + "/.titania-prefix").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (mfd >= 0) {
-        static const char tag[] = "titania prefix\n";
-        ssize_t w;
-        do w = write(mfd, tag, sizeof tag - 1); while (w < 0 && errno == EINTR);
-        (void)w;
-        close(mfd);
-    }
+    static const char tag[] = "titania prefix\n";
+    (void)tt_write_file_atomic((canon + "/.titania-prefix").c_str(), tag, sizeof tag - 1, 0644, false);
     return 0;
 }
 
@@ -841,7 +838,7 @@ struct tt_landlock_ruleset_attr {
 void landlock_add_path(int ruleset_fd, const char *path, uint64_t handled, bool rw, bool exec)
 {
     if (!path || !*path) return;
-    int fd = open(path, O_PATH | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_PATH | O_CLOEXEC);
     if (fd < 0) return;
     struct stat st;
     if (fstat(fd, &st) != 0) { close(fd); return; }
@@ -871,7 +868,7 @@ void landlock_add_path(int ruleset_fd, const char *path, uint64_t handled, bool 
 void landlock_add_dir_list_only(int ruleset_fd, const char *path, uint64_t handled)
 {
     if (!path || !*path) return;
-    int fd = open(path, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return;
     uint64_t allowed = LANDLOCK_ACCESS_FS_READ_DIR & handled;
     if (allowed) {
@@ -885,7 +882,7 @@ void landlock_add_dir_list_only(int ruleset_fd, const char *path, uint64_t handl
 
 bool evdev_is_controller(const char *path)
 {
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     uint8_t keyb[KEY_CNT / 8 + 1] = {}, absb[ABS_CNT / 8 + 1] = {};
     bool ok = ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keyb), keyb) >= 0 &&
@@ -901,7 +898,7 @@ bool hidraw_is_controller(const char *dev_name)
 {
     char p[PATH_MAX];
     if ((size_t)snprintf(p, sizeof p, "/sys/class/hidraw/%s/device/report_descriptor", dev_name) >= sizeof p) return false;
-    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     uint8_t buf[4096];
     ssize_t n = tt_read_some_fd(fd, buf, sizeof buf);
@@ -1222,7 +1219,7 @@ bool tt_landlock_apply(const char *exe_unix)
 
     /* NVIDIA device nodes (/dev/nvidia*) and game-controller hidraw nodes (never keyboards/mice/security keys). */
     if (DIR *dd = opendir("/dev")) {
-        while (struct dirent *de = readdir(dd)) {
+        while (struct dirent *de = tt_readdir(dd)) {
             if (!strncmp(de->d_name, "nvidia", 6)) {
                 landlock_add_path(rfd, (std::string("/dev/") + de->d_name).c_str(), handled, true, false);
             } else if (!strncmp(de->d_name, "hidraw", 6) && hidraw_is_controller(de->d_name)) {
@@ -1238,7 +1235,7 @@ bool tt_landlock_apply(const char *exe_unix)
     if (in_dir.empty()) in_dir = "/dev/input";
     landlock_add_dir_list_only(rfd, in_dir.c_str(), handled);
     if (DIR *id = opendir(in_dir.c_str())) {
-        while (struct dirent *de = readdir(id)) {
+        while (struct dirent *de = tt_readdir(id)) {
             if (!strncmp(de->d_name, "js", 2)) {
                 landlock_add_path(rfd, (in_dir + "/" + de->d_name).c_str(), handled, true, false);
             } else if (!strncmp(de->d_name, "event", 5)) {

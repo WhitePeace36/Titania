@@ -20460,3 +20460,14 @@ src/util/sd_tail.h                    ^test_h32_cont_io_1440\b
 src/ntdll_vm.cpp                      ^test_h32_cont_io_1440\b
 src/writewatch.cpp                    ^test_h32_cont_io_1440\b
 tests/test_h32_cont_io_1440.c         ^test_h32_cont_io_1440\b
+
+# test_h32_abi_crs1_1440: Bug Hunt 32 P1 ABI/IPC/CRS-1/String-Probe
+src/spawn.cpp                         ^test_h32_abi_crs1_1440\b
+src/security_objects.cpp              ^test_h32_abi_crs1_1440\b
+src/proton.cpp                        ^test_h32_abi_crs1_1440\b
+src/proclist.cpp                      ^test_h32_abi_crs1_1440\b
+src/redist.cpp                        ^test_h32_abi_crs1_1440\b
+src/prefix_tools.cpp                  ^test_h32_abi_crs1_1440\b
+src/dhcpcsvc.cpp                      ^test_h32_abi_crs1_1440\b
+src/p2_web_ifaces.cpp                 ^test_h32_abi_crs1_1440\b
+tests/test_h32_abi_crs1_1440.c        ^test_h32_abi_crs1_1440\b

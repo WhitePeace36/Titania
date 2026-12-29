@@ -62,6 +62,8 @@
 #include "util/fd_sync.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
+#include "util/open_eintr.h"
+#include "util/readdir.h"
 #include "util/stale_temp.h"
 #include "util/vdf.h"
 #include <algorithm>
@@ -130,7 +132,7 @@ static void scan(const std::string &dir, const char *prefix, std::string &best, 
 {
     DIR *d = opendir(dir.c_str());
     if (!d) return;
-    while (dirent *e = readdir(d)) {
+    while (dirent *e = tt_readdir(d)) {
         if (e->d_name[0] == '.' || (prefix && strncmp(e->d_name, prefix, strlen(prefix)))) continue;
         std::string f = files_dir(dir + "/" + e->d_name);
         if (f.empty()) continue;
@@ -300,7 +302,7 @@ static bool nvidia_gpu(void)
     }
     if (DIR *d = opendir(root)) {
         bool hit = false;
-        for (dirent *e = readdir(d); !hit && e; e = readdir(d)) {
+        for (dirent *e = tt_readdir(d); !hit && e; e = tt_readdir(d)) {
             if (strncmp(e->d_name, "card", 4) || !e->d_name[4]) continue;
             bool digits = true;
             for (const char *q = e->d_name + 4; *q; q++) if (*q < '0' || *q > '9') { digits = false; break; }
@@ -354,7 +356,7 @@ struct StageLock {
         pthread_mutex_lock(&mu);
         if (prefix && *prefix) {
             std::string lp = std::string(prefix) + "/.titania-stage.lock";
-            fd = open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+            fd = tt_open_eintr(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
             if (fd >= 0) tt_flock_eintr_blocked(fd, LOCK_EX);
         }
     }
@@ -374,7 +376,7 @@ static bool stage_copy_at(int dirfd, const char *src, char (&tmp)[128], struct s
     static uint64_t seq;
     snprintf(tmp, sizeof tmp, ".titania-stage.%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
     unlinkat(dirfd, tmp, 0);
-    int dfd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int dfd = tt_openat_eintr(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (dfd < 0) { close(sfd); return false; }
     bool ok = ioctl(dfd, FICLONE, sfd) == 0;
     if (!ok) {
@@ -447,24 +449,21 @@ static std::vector<StageRec> read_manifest(const std::string &path)
 static bool write_manifest(const std::string &path, const std::vector<StageRec> &recs)
 {
     if (recs.empty()) return !unlink(path.c_str()) || errno == ENOENT;
-    static uint64_t seq;
-    char tmp[4200];
-    snprintf(tmp, sizeof tmp, "%s.%d-%llu.tmp", path.c_str(), (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
-    unlink(tmp);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) return false;
-    FILE *f = fdopen(fd, "w");
-    if (!f) { close(fd); unlink(tmp); return false; }
-    bool ok = true;
+    std::string body;
     for (const StageRec &r : recs) {
         if (r.name.find_first_of("\t\n\r") != std::string::npos || r.src.find_first_of("\t\n\r") != std::string::npos) continue;
-        if (fprintf(f, "%s\t%s\t%llu\t%lld\t%lld:%llu:%lld:%lld\t%llu\t%lld\t%lld\t%llu\n",
-                    r.name.c_str(), r.src.c_str(), (unsigned long long)r.src_size,
-                    (long long)r.src_sec, (long long)r.src_nsec, r.src_ino, r.src_csec, r.src_cnsec, (unsigned long long)r.dst_size,
-                    (long long)r.dst_sec, (long long)r.dst_nsec, (unsigned long long)r.dst_ino) < 0) { ok = false; break; }
+        char nums[256];
+        int n = snprintf(nums, sizeof nums, "\t%llu\t%lld\t%lld:%llu:%lld:%lld\t%llu\t%lld\t%lld\t%llu\n",
+                         (unsigned long long)r.src_size, (long long)r.src_sec, (long long)r.src_nsec,
+                         r.src_ino, r.src_csec, r.src_cnsec, (unsigned long long)r.dst_size,
+                         (long long)r.dst_sec, (long long)r.dst_nsec, (unsigned long long)r.dst_ino);
+        if (n < 0 || (size_t)n >= sizeof nums) return false;
+        body += r.name;
+        body += '\t';
+        body += r.src;
+        body.append(nums, (size_t)n);
     }
-    if (fclose(f) || !ok || rename(tmp, path.c_str())) { unlink(tmp); return false; }
-    return true;
+    return tt_write_file_atomic(path.c_str(), body.data(), body.size(), 0644, false);
 }
 /* the end of a round that changed something, under the StageLock */
 static void stage_done(int dirfd, const std::string &mp, const std::vector<StageRec> &recs)
@@ -742,15 +741,7 @@ static bool stage_sig_parse(const char *t, StageStatSig &s)
 }
 static void stage_stamp_write_file(const std::string &path, const std::string &body)
 {
-    static uint64_t seq;
-    char tmp[4200];
-    snprintf(tmp, sizeof tmp, "%s.%d-%llu.tmp", path.c_str(), (int)getpid(),
-             (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
-    unlink(tmp);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) return;
-    bool ok = tt_write_all_fd(fd, body.data(), body.size());
-    if (close(fd) || !ok || rename(tmp, path.c_str())) unlink(tmp);
+    (void)tt_write_file_atomic(path.c_str(), body.data(), body.size(), 0644, false);
 }
 static uint64_t stage_hash_str(uint64_t h, const char *s)
 {
@@ -1088,7 +1079,7 @@ static bool proton_stage_one(const char *fname, const char *src, char *out, size
     std::string mp = std::string(tt_prefix) + "/" + proton_manifest_name();
     if (!src && access(mp.c_str(), F_OK)) return false;
     StageLock lk(tt_prefix);
-    int dirfd = open(sys.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dirfd = tt_open_eintr(sys.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0) return false;
     std::vector<StageRec> recs = read_manifest(mp);
     bool dirty = false;
@@ -1130,7 +1121,7 @@ static void proton_stage_sync(void)
     }
 
     StageLock lk(tt_prefix);
-    int dirfd = open(sys.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dirfd = tt_open_eintr(sys.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0) return;
     std::vector<StageRec> recs = read_manifest(mp);
     bool dirty = false, copy_fail = false;
@@ -1437,7 +1428,7 @@ static void nvngx_stage(const std::string &sys, const std::string &drv, bool wri
         }
         close(fd);
     }
-    int dirfd = open(sys.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dirfd = tt_open_eintr(sys.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0) return;
     std::vector<StageRec> recs = read_manifest(mp);
     bool dirty = false, copy_fail = false;

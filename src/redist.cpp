@@ -47,7 +47,10 @@
 #include "titania.h"
 #include "proclist.h"
 #include "ms_roots.h"
+#include "util/dir_rm.h"
 #include "util/fd_io.h"
+#include "util/open_eintr.h"
+#include "util/readdir.h"
 #include "util/runtime_exe.h"
 #include "util/flock_ns.h"
 #include "util/poll_eintr.h"
@@ -111,26 +114,19 @@ void mkdirs(const std::string &p)
     for (size_t i = 1; i < p.size(); i++) if (p[i] == '/') mkdir(p.substr(0, i).c_str(), 0755);
     mkdir(p.c_str(), 0755);
 }
-int open_eintr(const char *p, int fl, mode_t m = 0) { int fd; do { fd = open(p, fl | O_CLOEXEC, m); } while (fd < 0 && errno == EINTR); return fd; }
-int openat_eintr(int d, const char *p, int fl, mode_t m = 0) { int fd; do { fd = openat(d, p, fl | O_CLOEXEC, m); } while (fd < 0 && errno == EINTR); return fd; }
+int open_eintr(const char *p, int fl, mode_t m = 0) { return tt_open_eintr(p, fl | O_CLOEXEC, m); }
+int openat_eintr(int d, const char *p, int fl, mode_t m = 0) { return tt_openat_eintr(d, p, fl | O_CLOEXEC, m); }
 int flock_eintr(int fd, int op) { int r; do { r = flock(fd, op); } while (r < 0 && errno == EINTR); return r; }
 /* a directory tree Titania made inside a prefix (an unpacked installer): unlinkat without following
  * symbolic links; a file or a link in its place goes as such */
-void remove_tree_at(int dfd, const char *name, int depth = 0)
+void remove_tree_at(int dfd, const char *name)
 {
-    if (depth > 64) return;
-    int fd = openat_eintr(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = tt_openat_eintr(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOTDIR || errno == ELOOP) unlinkat(dfd, name, 0);
         return;
     }
-    if (DIR *d = fdopendir(fd)) {
-        while (struct dirent *de = readdir(d)) {
-            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-            if (unlinkat(fd, de->d_name, 0)) remove_tree_at(fd, de->d_name, depth + 1);
-        }
-        closedir(d);
-    } else close(fd);
+    tt_dir_remove_contents_fd(fd, 0, INT_MAX - 1);
     unlinkat(dfd, name, AT_REMOVEDIR);
 }
 /* drive_c/windows/temp of a prefix, opened one component at a time without following symbolic links
@@ -145,7 +141,7 @@ int open_prefix_temp(const std::string &prefix)
         int dfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
         if (dfd >= 0) {
             if (DIR *d = fdopendir(dfd)) {
-                while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, c)) { name = de->d_name; if (!strcmp(de->d_name, c)) break; }
+                while (struct dirent *de = tt_readdir(d)) if (!strcasecmp(de->d_name, c)) { name = de->d_name; if (!strcmp(de->d_name, c)) break; }
                 closedir(d);
             } else close(dfd);
         }
@@ -201,15 +197,7 @@ bool read_text(const std::string &path, std::string &out)
 }
 bool write_atomic(const std::string &path, const std::string &data)
 {
-    static uint64_t seq;
-    std::string tmp = path + ".tmp-" + std::to_string(getpid()) + "-" + std::to_string(__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
-    int fd = open_eintr(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return false;
-    bool ok = write_all(fd, data.data(), data.size());
-    ok = !close(fd) && ok;
-    if (ok && !rename(tmp.c_str(), path.c_str())) return true;
-    unlink(tmp.c_str());
-    return false;
+    return tt_write_file_atomic(path.c_str(), data.data(), data.size(), 0644, false);
 }
 /* key=value lines */
 std::string kv_get(const std::string &text, const char *key)
@@ -301,10 +289,10 @@ bool zip_extract(const std::string &zip, const char *member, const std::string &
             if (!ok) { why = std::string(member) + " is damaged in the package"; return false; }
         } else { why = std::string(member) + ": unsupported compression method " + std::to_string(method); return false; }
         if ((uint32_t)crc32(0, (const Bytef *)buf.data(), (uInt)buf.size()) != crc) { why = std::string(member) + " fails its CRC check"; return false; }
-        int fd = open_eintr(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd < 0) { why = "cannot write " + out + ": " + strerror(errno); return false; }
-        bool ok = write_all(fd, buf.data(), buf.size());
-        if (close(fd) || !ok) { unlink(out.c_str()); why = "cannot write " + out; return false; }
+        if (!tt_write_file_atomic(out.c_str(), buf.data(), buf.size(), 0600, false)) {
+            why = "cannot write " + out + ": " + strerror(errno);
+            return false;
+        }
         return true;
     }
     why = std::string("the package has no ") + member;
@@ -1355,7 +1343,7 @@ std::string file_ci_name(const std::string &dir, const char *name)
     DIR *d = opendir(dir.c_str());
     if (!d) return "";
     std::string found;
-    while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, name)) { found = de->d_name; break; }
+    while (struct dirent *de = tt_readdir(d)) if (!strcasecmp(de->d_name, name)) { found = de->d_name; break; }
     closedir(d);
     return found;
 }
@@ -1384,14 +1372,14 @@ std::string sxs_installed(const std::string &prefix, const char *arch, const cha
     std::string root = tt_prefix_path(rb, sizeof rb, prefix.c_str(), "drive_c/windows"), sxs, best;
     DIR *d = root.empty() ? NULL : opendir(root.c_str());
     if (!d) return "";
-    while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, "winsxs")) sxs = root + "/" + de->d_name;
+    while (struct dirent *de = tt_readdir(d)) if (!strcasecmp(de->d_name, "winsxs")) sxs = root + "/" + de->d_name;
     closedir(d);
     if (sxs.empty() || !(d = opendir(sxs.c_str()))) return "";
     std::string pre = std::string(!strcmp(arch, "x64") ? "amd64_" : "x86_") + name + "_";
     std::string mdir;
-    while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, "manifests")) mdir = sxs + "/" + de->d_name;
+    while (struct dirent *de = tt_readdir(d)) if (!strcasecmp(de->d_name, "manifests")) mdir = sxs + "/" + de->d_name;
     rewinddir(d);
-    while (struct dirent *de = readdir(d)) {
+    while (struct dirent *de = tt_readdir(d)) {
         if (strncasecmp(de->d_name, pre.c_str(), pre.size())) continue;
         const char *tok = de->d_name + pre.size(), *v = strchr(tok, '_');   /* <token>_<version>_... */
         if (!v) continue;
@@ -1416,7 +1404,7 @@ std::string path_ci(const std::string &dir, const char *rel)
         DIR *d = opendir(cur.c_str());
         if (!d) return "";
         std::string hit;
-        while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, comp.c_str())) { hit = de->d_name; break; }
+        while (struct dirent *de = tt_readdir(d)) if (!strcasecmp(de->d_name, comp.c_str())) { hit = de->d_name; break; }
         closedir(d);
         if (hit.empty()) return "";
         cur += "/" + hit;
@@ -1480,7 +1468,7 @@ void sweep_copies(const std::string &prefix, Out &out)
     DIR *dp = dfd >= 0 ? fdopendir(dfd) : nullptr;
     if (!dp) { if (dfd >= 0) close(dfd); close(tfd); return; }
     std::vector<std::string> names;
-    while (struct dirent *d = readdir(dp))
+    while (struct dirent *d = tt_readdir(dp))
         if (!strncmp(d->d_name, "titania-redist.", 15) && strlen(d->d_name) == 21) names.push_back(d->d_name);
     closedir(dp);
     for (const std::string &n : names) {
@@ -1490,7 +1478,7 @@ void sweep_copies(const std::string &prefix, Out &out)
         if (dfd < 0) continue;
         if (DIR *sd = fdopendir(dfd)) {
             std::vector<std::string> files;
-            while (struct dirent *f = readdir(sd)) if (strcmp(f->d_name, ".") && strcmp(f->d_name, "..")) files.push_back(f->d_name);
+            while (struct dirent *f = tt_readdir(sd)) if (strcmp(f->d_name, ".") && strcmp(f->d_name, "..")) files.push_back(f->d_name);
             for (const std::string &f : files) {
                 struct stat fs;
                 if (!fstatat(dirfd(sd), f.c_str(), &fs, AT_SYMLINK_NOFOLLOW) && !S_ISDIR(fs.st_mode)) unlinkat(dirfd(sd), f.c_str(), 0);
@@ -1515,7 +1503,7 @@ std::string verify_tree(const Entry &e, const std::string &dir, const std::strin
     DIR *d = fdopendir(dfd);
     if (!d) { close(dfd); why = "unreadable"; return rel.empty() ? "." : rel; }
     std::vector<std::string> names;
-    while (struct dirent *f = readdir(d)) if (strcmp(f->d_name, ".") && strcmp(f->d_name, "..")) names.push_back(f->d_name);
+    while (struct dirent *f = tt_readdir(d)) if (strcmp(f->d_name, ".") && strcmp(f->d_name, "..")) names.push_back(f->d_name);
     std::string bad;
     for (const std::string &n : names) {
         std::string path = dir + "/" + n, r = rel.empty() ? n : rel + "\\" + n;
@@ -1995,8 +1983,7 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
 
 int try_lock_prefix(const std::string &prefix)
 {
-    int lk;
-    do { lk = open(lock_path(prefix).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644); } while (lk < 0 && errno == EINTR);
+    int lk = tt_open_eintr(lock_path(prefix).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lk < 0) return -1;
     int r;
     do { r = flock(lk, LOCK_EX | LOCK_NB); } while (r < 0 && errno == EINTR);
@@ -2604,7 +2591,7 @@ void tt_vcredist_cache_clean(void)
     DIR *dp = opendir(d.c_str());
     if (!dp) return;
     unsigned n = 0; uint64_t bytes = 0;
-    while (struct dirent *de = readdir(dp)) {
+    while (struct dirent *de = tt_readdir(dp)) {
         const char *s = de->d_name;
         bool ours = false;
         for (const Entry &e : ENTRIES) {

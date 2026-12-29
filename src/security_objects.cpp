@@ -446,7 +446,7 @@ static std::vector<BYTE> kobj_read_sd(tt_object *o, HANDLE pseudo_h = nullptr)
         } else if (o->u.custom.kind == 'J') {
             extern bool tt_job_get_sd(const tt_object *o, std::vector<BYTE> *out);
             if (tt_job_get_sd(o, &st)) return st;
-        } else if (o->u.custom.kind == 0x4C504343 || o->u.custom.kind == 0x4C504357 /* KIND_PORT_CONN, KIND_PORT_WAITABLE */) {
+        } else if (o->u.custom.kind == 0x4C504343 || o->u.custom.kind == 0x4C50434D || o->u.custom.kind == 0x4C504357 /* KIND_PORT_CONN, KIND_PORT_COMM, KIND_PORT_WAITABLE */) {
             extern void tt_port_get_sd(const tt_object *o, std::vector<BYTE> *out);
             tt_port_get_sd(o, &st);
             return st;
@@ -527,7 +527,7 @@ static DWORD kobj_put(tt_object *o, std::vector<BYTE> b, HANDLE pseudo_h = nullp
         } else if (o->u.custom.kind == 'J') {
             extern bool tt_job_set_sd(tt_object *o, const std::vector<BYTE> &sd);
             kept = tt_job_set_sd(o, b);
-        } else if (o->u.custom.kind == 0x4C504343 || o->u.custom.kind == 0x4C504357) {
+        } else if (o->u.custom.kind == 0x4C504343 || o->u.custom.kind == 0x4C50434D || o->u.custom.kind == 0x4C504357) {
             extern void tt_port_set_sd(tt_object *o, const std::vector<BYTE> &sd);
             tt_port_set_sd(o, b);
         }
