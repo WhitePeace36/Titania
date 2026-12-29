@@ -1336,10 +1336,17 @@ static WINAPI HRESULT tt_OleQueryLinkFromData(IDataObject_ *d)
     if (hr < 0) return hr;
     return link ? S_OK : S_FALSE;
 }
-static WINAPI BOOL tt_IsEqualGUID(const GUID *a, const GUID *b)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static WINAPI TT_NOSP BOOL tt_IsEqualGUID(const GUID *a, const GUID *b)
 {
-    GUID ga{}, gb{};
-    return tt_probe_read_guid(a, &ga) && tt_probe_read_guid(b, &gb) && tt_guid_eq(ga, gb);
+    if (!a || !b) return FALSE;
+    int64_t a0, a1, b0, b1;
+    if (!tt_peek_i64(a, &a0) || !tt_peek_i64((const char *)a + 8, &a1) ||
+        !tt_peek_i64(b, &b0) || !tt_peek_i64((const char *)b + 8, &b1))
+        return FALSE;
+    return (a0 == b0 && a1 == b1) ? TRUE : FALSE;
 }
 static WINAPI HRESULT tt_StringFromIID(const GUID *iid, WCHAR **out)
 {

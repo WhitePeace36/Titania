@@ -21252,3 +21252,9 @@ tests/test_p3_process_teb_sus_1440.c  ^test_p3_process_teb_sus_1440\b
 src/process_suspend.cpp               ^test_p0_iocp_qwave_rgn_1440\b
 src/process_suspend.cpp               ^test_h16f_pipe_1440\b
 src/process_suspend.cpp               ^test_h16_sib_core_1440\b
+# test_h35_p1_dlk_dns_1440: Bug Hunt 35 (H35-DLK-03 ws2_32_dns unwind, H35-PERF-07 vblank timerslack, H35-PERF-09 ole32/rpcrt4 0-spill)
+src/ws2_32_dns.cpp                    ^test_h35_p1_dlk_dns_1440\b
+src/vblank.cpp                        ^test_h35_p1_dlk_dns_1440\b
+src/ole32_ole.cpp                     ^test_h35_p1_dlk_dns_1440\b
+src/rpcrt4.cpp                        ^test_h35_p1_dlk_dns_1440\b
+tests/test_h35_p1_dlk_dns_1440.c      ^test_h35_p1_dlk_dns_1440\b

@@ -8,6 +8,8 @@
 #include "util/idn.h"
 #include "util/rwlock.h"
 #include "util/io_threads.h"
+#include "util/plain_lock.h"
+#include "util/unwind_undo.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include <array>
@@ -1246,15 +1248,95 @@ struct gai_req {
     int64_t timeout_ms;                       /* -1: none */
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; pthread_cond_t c = PTHREAD_COND_INITIALIZER;
     bool looked_up = false, cancelled = false, abandoned = false, completing = false, cancel_claimed = false, ov_done = false;
+    bool lookup_started = false, worker_creating = false, worker_started = false;
     tt::Ref worker;
     int err = 0; ws_addrinfoexw *res = nullptr;
     int refs = 3;                             /* lookup thread, waiter thread, and creator until worker is stored */
-    ~gai_req() { free(name); free(service); pthread_cond_destroy(&c); pthread_mutex_destroy(&m); }
+    gai_req *next_retire = nullptr;
+    bool retire_queued = false;
+    int retired_refs = 0;
+    ~gai_req() { if (res) tt_FreeAddrInfoExW(res); free(name); free(service); pthread_cond_destroy(&c); pthread_mutex_destroy(&m); }
 };
 pthread_mutex_t gai_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<gai_req *> gai_pending;
+gai_req *gai_retired = nullptr;
 uintptr_t gai_next = 1;
 void gai_unref(gai_req *q) { if (!__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) delete q; }
+void gai_unlink_locked(gai_req *q)
+{
+    for (size_t i = 0; i < gai_pending.size(); i++)
+        if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; }
+}
+void gai_retire_locked(gai_req *q, int n)
+{
+    if (n <= 0) return;
+    q->retired_refs += n;
+    if (!q->retire_queued) {
+        q->retire_queued = true;
+        q->next_retire = gai_retired;
+        __atomic_store_n(&gai_retired, q, __ATOMIC_RELEASE);
+    }
+}
+void gai_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&gai_retired, __ATOMIC_ACQUIRE), 1)) return;
+    for (;;) {
+        gai_req *q = nullptr;
+        int n = 0;
+        {
+            tt::ScopedLock l(gai_lock);
+            q = gai_retired;
+            if (!q) break;
+            __atomic_store_n(&gai_retired, q->next_retire, __ATOMIC_RELEASE);
+            q->next_retire = nullptr;
+            q->retire_queued = false;
+            n = q->retired_refs;
+            q->retired_refs = 0;
+        }
+        if (n > 0 && !__atomic_sub_fetch(&q->refs, n, __ATOMIC_ACQ_REL)) delete q;
+    }
+}
+void gai_worker_unwind(void *p)
+{
+    if (!p) return;
+    gai_req *q = (gai_req *)p;
+    {
+        tt::PlainLock lk(q->m);
+        q->abandoned = true;
+        q->completing = true;
+        q->ov_done = true;
+        pthread_cond_broadcast(&q->c);
+    }
+    {
+        tt::PlainLock l(gai_lock);
+        gai_unlink_locked(q);
+        gai_retire_locked(q, 1);
+    }
+}
+void gai_spawn_unwind(void *p)
+{
+    if (!p) return;
+    gai_req *q = (gai_req *)p;
+    bool abort_req = false;
+    int drop_refs = 1;
+    {
+        tt::PlainLock lk(q->m);
+        if (!q->worker_started) {
+            abort_req = true;
+            q->abandoned = true;
+            q->completing = true;
+            q->ov_done = true;
+            if (!q->lookup_started) drop_refs++;
+            if (!q->worker_creating) drop_refs++;
+            pthread_cond_broadcast(&q->c);
+        }
+    }
+    {
+        tt::PlainLock l(gai_lock);
+        if (abort_req) gai_unlink_locked(q);
+        gai_retire_locked(q, drop_refs);
+    }
+}
 }
 static void *gai_lookup(void *p)   /* native thread: no TEB */
 {
@@ -1281,57 +1363,76 @@ static void *gai_lookup(void *p)   /* native thread: no TEB */
 static WINAPI DWORD gai_thread(void *p)
 {
     gai_req *q = (gai_req *)p;
-    int64_t deadline_ns = -1;
-    if (q->timeout_ms >= 0) {
-        tt_host_time t = tt_host_clock(CLOCK_MONOTONIC);
-        int64_t now_ns = t.sec * 1000000000LL + t.nsec;
-        uint64_t add_ns = (uint64_t)q->timeout_ms * 1000000ULL;
-        if (now_ns >= 0 && add_ns <= (uint64_t)(std::numeric_limits<int64_t>::max() - now_ns))
-            deadline_ns = now_ns + (int64_t)add_ns;
-    }
-    int r = 0; ws_addrinfoexw *res = nullptr; ws_addrinfoexw *drop = nullptr;
+    int r = 0;
+    gai_cb cb = nullptr;
+    WSAOV *ov = nullptr;
     {
-        tt::ScopedLock lk(q->m);
-        for (;;) {
-            if (q->cancelled || tt_process_is_terminating()) {
-                r = 10111; /* WSA_E_CANCELLED */
-                q->abandoned = true;
-                if (q->looked_up) { drop = q->res; q->res = nullptr; }
-                q->completing = true;
-                break;
-            }
-            if (q->looked_up) { r = q->err; res = q->res; q->completing = true; break; }
-            if (!tt_cond_wait_look(&q->c, &q->m, deadline_ns)) {
-                if (!q->looked_up && !q->cancelled) { r = WSAETIMEDOUT; q->abandoned = true; q->completing = true; break; }
+        tt::UnwindUndo q_undo(q, gai_worker_unwind, /*at_end=*/true);
+        int64_t deadline_ns = -1;
+        if (q->timeout_ms >= 0) {
+            tt_host_time t = tt_host_clock(CLOCK_MONOTONIC);
+            int64_t now_ns = t.sec * 1000000000LL + t.nsec;
+            uint64_t add_ns = (uint64_t)q->timeout_ms * 1000000ULL;
+            if (now_ns >= 0 && add_ns <= (uint64_t)(std::numeric_limits<int64_t>::max() - now_ns))
+                deadline_ns = now_ns + (int64_t)add_ns;
+        }
+        ws_addrinfoexw *res = nullptr; ws_addrinfoexw *drop = nullptr;
+        bool aborted = false;
+        {
+            tt::ScopedLock lk(q->m);
+            if (q->ov_done) {
+                aborted = true;
+                q_undo.end();
+            } else {
+                q->worker_started = true;
+                for (;;) {
+                    if (q->cancelled || tt_process_is_terminating()) {
+                        r = 10111; /* WSA_E_CANCELLED */
+                        q->abandoned = true;
+                        if (q->looked_up) { drop = q->res; q->res = nullptr; }
+                        q->completing = true;
+                        tt_nosuspend_enter();
+                        break;
+                    }
+                    if (q->looked_up) { r = q->err; res = q->res; q->res = nullptr; q->completing = true; tt_nosuspend_enter(); break; }
+                    if (!tt_cond_wait_look(&q->c, &q->m, deadline_ns)) {
+                        if (!q->looked_up && !q->cancelled) { r = WSAETIMEDOUT; q->abandoned = true; q->completing = true; tt_nosuspend_enter(); break; }
+                    }
+                }
             }
         }
-    }
-    if (drop) tt_FreeAddrInfoExW(drop);
-    /* Fault-safe guest writes + completion fence: keep q in gai_pending until ov_done is set so any
-     * concurrent GetAddrInfoExCancel waits for all result/OVERLAPPED writes to finish before returning. */
-    tt_nosuspend_enter();
-    if (!tt_poke(q->result, res) && res) tt_FreeAddrInfoExW(res);
-    tt::Ref ev;
-    if (!q->cb) {
-        void *hevp = nullptr;
-        if (tt_peek_ptr(&q->ov->hEvent, &hevp)) {
-            HANDLE h = (HANDLE)((uintptr_t)hevp & ~(uintptr_t)1);
-            if (h) ev = tt::handle(h, TT_OBJ_EVENT);
+        if (aborted) { gai_unref(q); return 0; }
+        /* Fault-safe guest writes + completion fence under tt_nosuspend (entered before dropping q->m):
+         * keep q in gai_pending until ov_done is set so concurrent GetAddrInfoExCancel waits for completion. */
+        if (!tt_poke(q->result, res) && res) drop = res;
+        tt::Ref ev;
+        if (!q->cb) {
+            void *hevp = nullptr;
+            if (tt_peek_ptr(&q->ov->hEvent, &hevp)) {
+                HANDLE h = (HANDLE)((uintptr_t)hevp & ~(uintptr_t)1);
+                if (h) ev = tt::handle(h, TT_OBJ_EVENT);
+            }
         }
+        tt_poke<true>(&q->ov->Internal, (ULONG_PTR)r);
+        tt_ov_wake_if_needed(q->ov);
+        cb = q->cb;
+        ov = q->ov;
+        if (ev) tt_event_set(ev.get());
+        ev = tt::Ref();
+        {
+            tt::PlainLock lk(q->m);
+            q->ov_done = true;
+            pthread_cond_broadcast(&q->c);
+        }
+        {
+            tt::PlainLock l(gai_lock);
+            gai_unlink_locked(q);
+        }
+        q_undo.end();
+        tt_nosuspend_leave();
+        gai_unref(q);
+        if (drop) tt_FreeAddrInfoExW(drop);
     }
-    tt_poke<true>(&q->ov->Internal, (ULONG_PTR)r);
-    tt_ov_wake_if_needed(q->ov);
-    gai_cb cb = q->cb;
-    WSAOV *ov = q->ov;
-    if (ev) tt_event_set(ev.get());
-    ev = tt::Ref();
-    pthread_mutex_lock(&q->m);
-    q->ov_done = true;
-    pthread_cond_broadcast(&q->c);
-    pthread_mutex_unlock(&q->m);
-    tt_nosuspend_leave();
-    { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
-    gai_unref(q);
     if (cb && tt_code_callable((const void *)cb)) { tt::AppCall app; cb((DWORD)r, 0, ov); }
     return 0;
 }
@@ -1390,6 +1491,10 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     if (cb && ov_ev) { free(name_snap); free(serv_snap); set_wsa(WSAEINVAL); return WSAEINVAL; }   /* a completion routine or an event, not both (documented) */
     if (cb && !tt_code_callable((const void *)cb)) { free(name_snap); free(serv_snap); set_wsa(WSAEFAULT); return WSAEFAULT; }
     if (!name && !service) { *result = nullptr; set_wsa(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND; }   /* nothing to look up: fails at once, no completion */
+    gai_drain_retired();
+    /* Prime cached host/computer names on this Windows thread before publishing q so gai_lookup
+     * (native pthread, no TEB) never triggers first-time registry access / token_of(-6) -> tt_teb(). */
+    (void)tt_fp::dns_host_name(); (void)tt_fp::computer_name();
     ov->Pointer = result;   /* as Windows leaves it */
     gai_req *q = new (std::nothrow) gai_req();
     if (!q) { free(name_snap); free(serv_snap); *result = nullptr; set_wsa(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
@@ -1400,25 +1505,34 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     *result = nullptr;
     if (!cb) tt_overlapped_start(ov);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAEINPROGRESS, __ATOMIC_RELEASE);
-    { tt::ScopedLock l(gai_lock); q->id = gai_next++; gai_pending.push_back(q); }
+    tt::UnwindUndo spawn_undo((void *)nullptr, gai_spawn_unwind, /*at_end=*/true);
+    { tt::ScopedLock l(gai_lock); q->id = gai_next++; gai_pending.push_back(q); spawn_undo.held(q); }
     if (cancel) *cancel = (HANDLE)q->id;
-    /* Prime cached host/computer names on this Windows thread so gai_lookup (native pthread, no TEB)
-     * never triggers first-time registry access / token_of(-6) -> tt_teb(). */
-    (void)tt_fp::dns_host_name(); (void)tt_fp::computer_name();
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    tt_nosuspend_enter();
     int pr = pthread_create(&t, &a, gai_lookup, q);
+    if (!pr) { tt::PlainLock lk(q->m); q->lookup_started = true; }
+    tt_nosuspend_leave();
     pthread_attr_destroy(&a);
+    if (!pr) { tt::ScopedLock lk(q->m); q->worker_creating = true; }
     HANDLE th = pr ? nullptr : k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(nullptr, 0, gai_thread, q, 0, nullptr);
     if (!th) {
+        tt_nosuspend_enter();
         __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAENOBUFS, __ATOMIC_SEQ_CST);
         tt_ov_wake_if_needed(ov);
-        pthread_mutex_lock(&q->m);
-        q->abandoned = true;
-        q->completing = true;
-        q->ov_done = true;
-        pthread_cond_broadcast(&q->c);
-        pthread_mutex_unlock(&q->m);
-        { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
+        {
+            tt::PlainLock lk(q->m);
+            q->abandoned = true;
+            q->completing = true;
+            q->ov_done = true;
+            pthread_cond_broadcast(&q->c);
+        }
+        {
+            tt::PlainLock l(gai_lock);
+            gai_unlink_locked(q);
+        }
+        spawn_undo.end();
+        tt_nosuspend_leave();
         if (pr) gai_unref(q);
         gai_unref(q);
         gai_unref(q);
@@ -1427,10 +1541,10 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     }
     {
         tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
-        pthread_mutex_lock(&q->m);
+        tt::ScopedLock lk(q->m);
         q->worker = std::move(tr);
         pthread_cond_broadcast(&q->c);
-        pthread_mutex_unlock(&q->m);
+        spawn_undo.end();
     }
     gai_unref(q);
     tt_handle_close(th);
@@ -1439,6 +1553,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
 }
 static WINAPI int tt_GetAddrInfoExCancel(HANDLE *h)
 {
+    gai_drain_retired();
     if (!h) return 6 /* WSA_INVALID_HANDLE */;
     HANDLE hv = nullptr;
     if (!tt_poke_copy(&hv, h, sizeof hv)) { set_wsa(WSAEFAULT); return WSAEFAULT; }

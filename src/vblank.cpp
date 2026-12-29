@@ -350,8 +350,12 @@ int64_t tt_vblank_now(void) { return mono_ns(); }
  * DwmFlush-paced loop rendered an extra frame at every such re-anchor. */
 void tt_vblank_wait(int mon, int64_t after_ns)
 {
-    int slack = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
-    if (slack > 1000) prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
+    static __thread bool slack_low = false;
+    if (__builtin_expect(!slack_low, 0)) {
+        int slack = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
+        if (slack > 1000) prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
+        slack_low = true;
+    }
     tt_vblank_info v;
     void *orig_out = __atomic_load_n(&tt_wl_monitor(mon)->output, __ATOMIC_ACQUIRE);
     tt_vblank_query(mon, after_ns, &v);
@@ -368,7 +372,6 @@ void tt_vblank_wait(int mon, int64_t after_ns)
         tt_wait_syscall(SYS_futex, &wake_word, FUTEX_WAIT_BITSET_PRIVATE, w, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
     }
     __atomic_sub_fetch(&vblank_waiters, 1, __ATOMIC_RELEASE);
-    if (slack > 1000) prctl(PR_SET_TIMERSLACK, (unsigned long)slack, 0, 0, 0);
 }
 
 /* Unified vertical timing + scanline computation (TIME-11: shared by D3DKMTGetScanLine and DirectDraw).

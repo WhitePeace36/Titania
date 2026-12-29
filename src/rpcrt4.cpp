@@ -39,18 +39,65 @@ void format(const GUID *g, char out[37])
     tt_guid_format_a(*g, out, 37, false, false);
 }
 const GUID nil = {};
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static inline __attribute__((always_inline)) bool peek_guid_words(const GUID *p, uint64_t *lo, uint64_t *hi)
+{
+    int64_t w0, w1;
+    if (!tt_peek_i64(p, &w0) || !tt_peek_i64((const char *)p + 8, &w1)) return false;
+    *lo = (uint64_t)w0;
+    *hi = (uint64_t)w1;
+    return true;
+}
+static inline __attribute__((always_inline)) bool poke_guid_words(GUID *u, uint64_t lo, uint64_t hi)
+{
+    if (__builtin_expect(((uintptr_t)u & 0xFFFu) > 0xFF0u, 0)) {
+        if (!tt_touch_write_byte(u) || !tt_touch_write_byte((uint8_t *)u + 15)) return false;
+    }
+#if TT_64
+    return tt_poke((uint64_t *)u, lo) && tt_poke((uint64_t *)u + 1, hi);
+#else
+    return tt_poke((uint32_t *)u, (uint32_t)lo) && tt_poke((uint32_t *)u + 1, (uint32_t)(lo >> 32)) &&
+           tt_poke((uint32_t *)u + 2, (uint32_t)hi) && tt_poke((uint32_t *)u + 3, (uint32_t)(hi >> 32));
+#endif
+}
+static inline __attribute__((always_inline)) bool getrandom_stack_fast(void *buf, size_t len)
+{
+#ifdef __x86_64__
+    uint8_t *p = (uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        long r;
+        __asm__ volatile("syscall"
+            : "=a"(r)
+            : "a"((long)SYS_getrandom), "D"(p + off), "S"(len - off), "d"(0UL)
+            : "rcx", "r11", "memory");
+        if (r < 0) {
+            if (r == -EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        off += (size_t)r;
+    }
+    return true;
+#else
+    return tt_getrandom_full(buf, len);
+#endif
+}
 } // namespace
 
+extern WINAPI void tt_heap_free_ms(void *p);
+
 /* version 4 (random) UUIDs, as Windows has produced since Windows 2000 */
-static WINAPI LONG tt_UuidCreate(GUID *u)
+static WINAPI TT_NOSP LONG tt_UuidCreate(GUID *u)
 {
-    if (!u || !tt_mem_writable(u, sizeof *u)) return 87;
-    GUID tmp;
-    if (!tt_getrandom_full(&tmp, sizeof tmp)) return RPC_S_OUT_OF_MEMORY;
-    tmp.d3 = (WORD)((tmp.d3 & 0x0FFF) | 0x4000);
-    tmp.d4[0] = (uint8_t)((tmp.d4[0] & 0x3F) | 0x80);
-    *u = tmp;
-    return RPC_S_OK;
+    if (!u) return 87;
+    uint64_t tmp[2];
+    if (!getrandom_stack_fast(tmp, sizeof tmp)) return RPC_S_OUT_OF_MEMORY;
+    tmp[0] = (tmp[0] & 0x0FFFFFFFFFFFFFFFull) | 0x4000000000000000ull;
+    tmp[1] = (tmp[1] & 0xFFFFFFFFFFFFFF3Full) | 0x0000000000000080ull;
+    return poke_guid_words(u, tmp[0], tmp[1]) ? RPC_S_OK : 87;
 }
 /* version 1 (time-based) UUIDs; the node is a random multicast address (no MAC is exposed), so
  * Windows' answer for that case applies: RPC_S_UUID_LOCAL_ONLY */
@@ -112,59 +159,57 @@ static WINAPI LONG tt_UuidCreateSequential(GUID *u)
     *u = tmp;
     return st;
 }
-static WINAPI LONG tt_UuidCreateNil(GUID *u) { if (u && tt_mem_writable(u, sizeof *u)) *u = nil; return RPC_S_OK; }
-static WINAPI int tt_UuidIsNil(const GUID *u, LONG *st)
+static WINAPI TT_NOSP LONG tt_UuidCreateNil(GUID *u) { if (u) (void)poke_guid_words(u, 0, 0); return RPC_S_OK; }
+static WINAPI TT_NOSP int tt_UuidIsNil(const GUID *u, LONG *st)
 {
-    if (st && !tt_mem_writable(st, sizeof *st)) return 0;
-    GUID g = nil;
-    if (u && !tt_peek_copy(&g, u, sizeof g)) {
+    uint64_t lo = 0, hi = 0;
+    if (u && !peek_guid_words(u, &lo, &hi)) {
         if (st) (void)tt_poke(st, (LONG)87);
         return 0;
     }
     if (st && !tt_poke(st, (LONG)RPC_S_OK)) return 0;
-    return !memcmp(&g, &nil, sizeof nil);
+    return (lo | hi) == 0;
 }
 /* UuidCompare orders by fields, as Windows does (Data1, Data2, Data3, then Data4 bytes) */
-static WINAPI int tt_UuidCompare(const GUID *a, const GUID *b, LONG *st)
+static WINAPI TT_NOSP int tt_UuidCompare(const GUID *a, const GUID *b, LONG *st)
 {
-    if (st && !tt_mem_writable(st, sizeof *st)) return 0;
-    GUID ga = nil, gb = nil;
-    if ((a && !tt_peek_copy(&ga, a, sizeof ga)) || (b && !tt_peek_copy(&gb, b, sizeof gb))) {
+    uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+    if ((a && !peek_guid_words(a, &a0, &a1)) || (b && !peek_guid_words(b, &b0, &b1))) {
         if (st) (void)tt_poke(st, (LONG)87);
         return 0;
     }
     if (st && !tt_poke(st, (LONG)RPC_S_OK)) return 0;
-    if (ga.d1 != gb.d1) return ga.d1 < gb.d1 ? -1 : 1;
-    if (ga.d2 != gb.d2) return ga.d2 < gb.d2 ? -1 : 1;
-    if (ga.d3 != gb.d3) return ga.d3 < gb.d3 ? -1 : 1;
-    for (int i = 0; i < 8; i++) if (ga.d4[i] != gb.d4[i]) return ga.d4[i] < gb.d4[i] ? -1 : 1;
+    uint32_t ad1 = (uint32_t)a0, bd1 = (uint32_t)b0;
+    if (ad1 != bd1) return ad1 < bd1 ? -1 : 1;
+    uint16_t ad2 = (uint16_t)(a0 >> 32), bd2 = (uint16_t)(b0 >> 32);
+    if (ad2 != bd2) return ad2 < bd2 ? -1 : 1;
+    uint16_t ad3 = (uint16_t)(a0 >> 48), bd3 = (uint16_t)(b0 >> 48);
+    if (ad3 != bd3) return ad3 < bd3 ? -1 : 1;
+    uint64_t ad4 = __builtin_bswap64(a1), bd4 = __builtin_bswap64(b1);
+    if (ad4 != bd4) return ad4 < bd4 ? -1 : 1;
     return 0;
 }
-static WINAPI int tt_UuidEqual(const GUID *a, const GUID *b, LONG *st)
+static WINAPI TT_NOSP int tt_UuidEqual(const GUID *a, const GUID *b, LONG *st)
 {
-    if (st && !tt_mem_writable(st, sizeof *st)) return 0;
-    GUID ga = nil, gb = nil;
-    if ((a && !tt_peek_copy(&ga, a, sizeof ga)) || (b && !tt_peek_copy(&gb, b, sizeof gb))) {
+    uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+    if ((a && !peek_guid_words(a, &a0, &a1)) || (b && !peek_guid_words(b, &b0, &b1))) {
         if (st) (void)tt_poke(st, (LONG)87);
         return 0;
     }
     if (st && !tt_poke(st, (LONG)RPC_S_OK)) return 0;
-    return !memcmp(&ga, &gb, sizeof ga);
+    return a0 == b0 && a1 == b1;
 }
-static WINAPI WORD tt_UuidHash(const GUID *u, LONG *st)
+static WINAPI TT_NOSP WORD tt_UuidHash(const GUID *u, LONG *st)
 {
-    if (st && !tt_mem_writable(st, sizeof *st)) return 0;
-    if (!u) {
-        if (st) (void)tt_poke(st, (LONG)RPC_S_OK);
-        return 0;
-    }
-    WORD w[8];
-    if (!tt_peek_copy(w, u, sizeof w)) {
+    uint64_t lo = 0, hi = 0;
+    if (u && !peek_guid_words(u, &lo, &hi)) {
         if (st) (void)tt_poke(st, (LONG)87);
         return 0;
     }
     if (st && !tt_poke(st, (LONG)RPC_S_OK)) return 0;
-    return (WORD)(w[0] ^ w[1] ^ w[2] ^ w[3] ^ w[4] ^ w[5] ^ w[6] ^ w[7]);
+    uint64_t x = lo ^ hi;
+    uint32_t y = (uint32_t)x ^ (uint32_t)(x >> 32);
+    return (WORD)(y ^ (y >> 16));
 }
 /* Win11 26100 formats the UUID unchecked: a NULL one faults (UuidHash and friends take NULL as nil) */
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -226,26 +271,20 @@ static WINAPI LONG tt_UuidFromStringW(const WCHAR *s, GUID *u)
     if (r != RPC_S_OK) return r;
     return tt_poke_copy(u, &out, sizeof out) ? RPC_S_OK : 87;
 }
-static WINAPI LONG tt_RpcStringFreeA(char **s)
+static WINAPI TT_NOSP LONG tt_RpcStringFreeA(char **s)
 {
-    if (!s || !tt_mem_writable(s, sizeof *s)) return 87; /* RPC_S_INVALID_ARG */
-    char *p = nullptr;
-    if (!tt_peek_copy(&p, s, sizeof p)) return 87;
-    if (p) {
-        if (!tt_poke(s, (char *)nullptr)) return 87;
-        tt_heap_free(p);
-    }
+    if (!s) return 87; /* RPC_S_INVALID_ARG */
+    void *p = nullptr;
+    if (!tt_peek_ptr(s, &p) || !tt_poke(s, (char *)nullptr)) return 87;
+    if (p) tt_heap_free_ms(p);
     return RPC_S_OK;
 }
-static WINAPI LONG tt_RpcStringFreeW(WCHAR **s)
+static WINAPI TT_NOSP LONG tt_RpcStringFreeW(WCHAR **s)
 {
-    if (!s || !tt_mem_writable(s, sizeof *s)) return 87; /* RPC_S_INVALID_ARG */
-    WCHAR *p = nullptr;
-    if (!tt_peek_copy(&p, s, sizeof p)) return 87;
-    if (p) {
-        if (!tt_poke(s, (WCHAR *)nullptr)) return 87;
-        tt_heap_free(p);
-    }
+    if (!s) return 87; /* RPC_S_INVALID_ARG */
+    void *p = nullptr;
+    if (!tt_peek_ptr(s, &p) || !tt_poke(s, (WCHAR *)nullptr)) return 87;
+    if (p) tt_heap_free_ms(p);
     return RPC_S_OK;
 }
 /* MIDL stubs' __except filter (shared by I_RpcExceptionFilter and RpcExceptionFilter):
