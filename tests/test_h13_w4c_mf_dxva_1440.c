@@ -712,7 +712,7 @@ static void test_h13m12_dxva2_toctou_and_appcall(void)
 }
 
 /* ==================================================================
- * H13M-13: mfplay MediaItem stream_sinks_ <= 1024 cap + fallible alloc
+ * H13M-13: mfplay MediaItem sparse stream_sinks_ (no 1024 cap, no huge alloc)
  * ================================================================== */
 typedef struct {
     IMFPresentationDescriptor iface;
@@ -801,7 +801,8 @@ static void test_h13m13_mfplay_stream_cap(void)
     if (item) {
         CHECKHR(IMFPMediaItem_SetStreamSink(item, 0, NULL), S_OK);
         CHECKHR(IMFPMediaItem_SetStreamSink(item, 1023, NULL), S_OK);
-        CHECKHR(IMFPMediaItem_SetStreamSink(item, 1024, NULL), E_INVALIDARG);
+        CHECKHR(IMFPMediaItem_SetStreamSink(item, 1024, NULL), S_OK);
+        CHECKHR(IMFPMediaItem_SetStreamSink(item, 0x20000000u, NULL), E_INVALIDARG);
         BOOL hv = TRUE, sv = TRUE;
         CHECKHR(IMFPMediaItem_HasVideo(item, &hv, &sv), S_OK);
         CHECK(hv == FALSE && sv == FALSE);

@@ -21362,3 +21362,10 @@ src/ntdll_sec_ext.cpp                 ^test_h38_p1_wicf_ocl_sec_1440\b
 src/p3_nobuiltin_a.cpp                ^test_h38_p1_wicf_ocl_sec_1440\b
 src/p3_nobuiltin_c.cpp                ^test_h38_p1_wicf_ocl_sec_1440\b
 tests/test_h38_p1_wicf_ocl_sec_1440.c ^test_h38_p1_wicf_ocl_sec_1440\b
+src/iphlpapi.cpp                     ^test_h33_p2_iph_wt_mf_d3d_1440\b
+src/wintrust_cat.cpp                 ^test_h33_p2_iph_wt_mf_d3d_1440\b
+src/advapi32_lsa_efs_safer.cpp       ^test_h33_p2_iph_wt_mf_d3d_1440\b
+src/mfplay.cpp                       ^test_h33_p2_iph_wt_mf_d3d_1440\b
+src/d3drm.cpp                        ^test_h33_p2_iph_wt_mf_d3d_1440\b
+src/shfileinfo.cpp                   ^test_h33_p2_iph_wt_mf_d3d_1440\b
+tests/test_h33_p2_iph_wt_mf_d3d_1440.c ^test_h33_p2_iph_wt_mf_d3d_1440\b

@@ -13,6 +13,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/keep_errno.h"
 #include "util/peek_len.h"
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
@@ -318,6 +319,42 @@ static std::atomic<LONG> g_dll_objects{0};
 static std::atomic<LONG> g_server_locks{0};
 static pthread_mutex_t g_d3drm_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Guard against Linux vm.overcommit_memory=1 + zram swap inflating totalram+totalswap
+ * above real commit capacity: enforce max(MemAvailable, CommitLimit - Committed_AS). */
+static bool d3drm_can_commit(size_t bytes) noexcept
+{
+    if (!tt::can_alloc_hw(bytes)) return false;
+    if (bytes < (16u << 20)) return true;
+    tt::KeepErrno ke;
+    int fd;
+    do { fd = ::open("/proc/meminfo", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return true;
+    char buf[4096];
+    size_t got = 0;
+    bool ok = tt_read_all_fd(fd, buf, sizeof(buf) - 1, &got);
+    ::close(fd);
+    if (!ok) return true;
+    buf[got] = '\0';
+    uint64_t avail_kb = 0, lim_kb = 0, as_kb = 0;
+    bool have_avail = false, have_lim = false;
+    for (const char *p = buf; *p; ) {
+        const char *eol = strchr(p, '\n');
+        if (!eol) break;
+        if (!strncmp(p, "MemAvailable:", 13)) { avail_kb = strtoull(p + 13, nullptr, 10); have_avail = true; }
+        else if (!strncmp(p, "CommitLimit:", 12)) { lim_kb = strtoull(p + 12, nullptr, 10); have_lim = true; }
+        else if (!strncmp(p, "Committed_AS:", 13)) { as_kb = strtoull(p + 13, nullptr, 10); }
+        p = eol + 1;
+    }
+    if (have_avail || have_lim) {
+        uint64_t rem_kb = (have_lim && lim_kb > as_kb) ? (lim_kb - as_kb) : 0;
+        uint64_t cap_kb = (have_avail && avail_kb > rem_kb) ? avail_kb : rem_kb;
+        uint64_t cap_bytes = 0;
+        if (!__builtin_mul_overflow(cap_kb, (uint64_t)1024u, &cap_bytes) && (uint64_t)bytes > cap_bytes)
+            return false;
+    }
+    return true;
+}
+
 /* Fallible realloc-backed array for trivially-copyable guest-sized geometry buffers (no SIGABRT under -fno-exceptions). */
 struct UvPair { D3DVALUE first, second; };
 template <typename T>
@@ -365,13 +402,13 @@ public:
         size_t c = need;
         if (cap_ && need < cap_ + cap_ / 2) c = cap_ + cap_ / 2;
         size_t bytes = 0;
-        if (!tt::checked_mul(c, sizeof(T), &bytes) || !tt::can_alloc_hw(bytes)) {
+        if (!tt::checked_mul(c, sizeof(T), &bytes) || !d3drm_can_commit(bytes)) {
             c = need;
-            if (!tt::checked_mul(c, sizeof(T), &bytes) || !tt::can_alloc_hw(bytes)) return false;
+            if (!tt::checked_mul(c, sizeof(T), &bytes) || !d3drm_can_commit(bytes)) return false;
         }
         T *q = (T *)realloc(p_, bytes);
         if (!q && c > need) {
-            if (!tt::checked_mul(need, sizeof(T), &bytes) || !tt::can_alloc_hw(bytes)) return false;
+            if (!tt::checked_mul(need, sizeof(T), &bytes) || !d3drm_can_commit(bytes)) return false;
             c = need;
             q = (T *)realloc(p_, bytes);
         }
@@ -1572,6 +1609,10 @@ public:
     HRESULT WINAPI AddVertex(D3DVALUE x, D3DVALUE y, D3DVALUE z) override
     {
         tt::ScopedLock l(st_.mu);
+        if (!tt::try_vec_grow(verts_, verts_.size() + 1) ||
+            !tt::try_vec_grow(norms_, norms_.size() + 1) ||
+            !tt::try_vec_grow(uvs_, uvs_.size() + 1))
+            return E_OUTOFMEMORY;
         verts_.push_back({ x, y, z });
         norms_.push_back({ 0.0f, 0.0f, 0.0f });
         uvs_.push_back({ 0.0f, 0.0f });
@@ -1830,7 +1871,7 @@ public:
         if (!ret || !tt_mem_writable(ret, sizeof *ret)) return E_INVALIDARG;
         size_t vbytes = 0;
         if (!tt::checked_mul((size_t)vc, sizeof(D3DRMVERTEX_), &vbytes) ||
-            (vbytes && !tt::can_alloc_hw(vbytes)))
+            (vbytes && !d3drm_can_commit(vbytes)))
             return E_OUTOFMEMORY;
         Group g;
         if (!g.verts.try_resize(vc)) return E_OUTOFMEMORY;
@@ -1842,7 +1883,7 @@ public:
                     !tt::checked_add(vbytes, fbytes, &combined))
                     return E_OUTOFMEMORY;
                 if (!tt_probe_read_array(fdata, total, sizeof(unsigned))) return E_INVALIDARG;
-                if (!tt::can_alloc_hw(combined)) return E_OUTOFMEMORY;
+                if (!d3drm_can_commit(combined)) return E_OUTOFMEMORY;
                 if (!g.face_data.try_assign(fdata, total)) return E_OUTOFMEMORY;
             } else {
                 size_t idx = 0;
@@ -2912,7 +2953,6 @@ public:
     }
     HRESULT add_faces_impl(DWORD vc, D3DVECTOR_ *v, DWORD nc, D3DVECTOR_ *n, DWORD *fdata, ID3DRMArray **arr)
     {
-        if (vc > 0x1000000u || nc > 0x1000000u) return E_OUTOFMEMORY;
         if (arr && !tt_probe_out_ptr((void **)arr)) return E_INVALIDARG;
         if (vc && !tt_probe_read_array(v, vc, sizeof(D3DVECTOR_))) return E_INVALIDARG;
         if (nc && !tt_probe_read_array(n, nc, sizeof(D3DVECTOR_))) return E_INVALIDARG;
@@ -2924,32 +2964,46 @@ public:
         size_t pos = 0;
         std::vector<ComBox<ID3DRMFace2>> created_faces;
         while (true) {
-            if (!tt_mem_readable(fdata + pos, sizeof(DWORD))) return E_INVALIDARG;
+            size_t pos_bytes = 0;
+            if (!tt::checked_mul(pos, sizeof(DWORD), &pos_bytes) ||
+                !tt_mem_readable((const BYTE *)fdata + pos_bytes, sizeof(DWORD)))
+                return E_INVALIDARG;
             DWORD nverts = fdata[pos];
             if (nverts == 0) { if (!parsed.try_push_back(0)) return E_OUTOFMEMORY; break; }
-            if (nverts > 0x10000u || pos + 1 + (size_t)nverts * 2 > 0x1000000u) return D3DRMERR_BADVALUE_;
-            size_t need = 1 + (size_t)nverts * (nc ? 2u : 1u);
+            size_t mul_n = 0, need = 0, next_pos = 0;
+            if (!tt::checked_mul((size_t)nverts, (size_t)(nc ? 2u : 1u), &mul_n) ||
+                !tt::checked_add((size_t)1, mul_n, &need) ||
+                !tt::checked_add(pos, need, &next_pos))
+                return D3DRMERR_BADVALUE_;
             if (!tt_probe_read_array(fdata + pos, need, sizeof(DWORD))) return E_INVALIDARG;
             auto *face = new (std::nothrow) D3DRMFace();
             if (!face) return E_OUTOFMEMORY;
             for (DWORD i = 0; i < nverts; i++) {
-                DWORD vi = fdata[pos + 1 + (nc ? i * 2 : i)];
-                if (vi < vc) face->AddVertex(vsnap[vi].x, vsnap[vi].y, vsnap[vi].z);
+                DWORD vi = fdata[pos + 1 + (nc ? (size_t)i * 2u : (size_t)i)];
+                if (vi < vc && face->AddVertex(vsnap[vi].x, vsnap[vi].y, vsnap[vi].z) < 0) {
+                    face->Release();
+                    return E_OUTOFMEMORY;
+                }
             }
             ComBox<ID3DRMFace2> fbox = adopt_com(static_cast<ID3DRMFace2 *>(face));
             if (!fbox) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(created_faces, created_faces.size() + 1)) return E_OUTOFMEMORY;
             created_faces.push_back(std::move(fbox));
             if (!parsed.try_append(fdata + pos, need)) return E_OUTOFMEMORY;
-            pos += need;
+            pos = next_pos;
         }
         for (;;) {
-            size_t need_v = 0, need_n = 0, need_f = 0;
+            size_t need_v = 0, need_n = 0, need_f = 0, need_faces = 0;
             {
                 tt::ScopedLock l(st_.mu);
-                size_t tv = verts_.size() + vc, tn = norms_.size() + nc, tf = face_data_.size() + parsed.size();
-                if (tv > 0x1000000u || tn > 0x1000000u || tf > 0x1000000u) return E_OUTOFMEMORY;
+                size_t tv = 0, tn = 0, tf = 0, tfc = 0;
+                if (!tt::checked_add(verts_.size(), (size_t)vc, &tv) || tv > UINT32_MAX ||
+                    !tt::checked_add(norms_.size(), (size_t)nc, &tn) || tn > UINT32_MAX ||
+                    !tt::checked_add(face_data_.size(), parsed.size(), &tf) || tf > UINT32_MAX ||
+                    !tt::checked_add(faces_.size(), created_faces.size(), &tfc))
+                    return E_OUTOFMEMORY;
                 if (tv <= verts_.capacity() && tv <= uvs_.capacity() && tv <= vcolors_.capacity() &&
-                    tn <= norms_.capacity() && tf <= face_data_.capacity()) {
+                    tn <= norms_.capacity() && tf <= face_data_.capacity() && tfc <= faces_.capacity()) {
                     verts_.try_append(vsnap.data(), vc);
                     uvs_.try_resize(verts_.size(), { 0.0f, 0.0f });
                     vcolors_.try_resize(verts_.size(), color_);
@@ -2958,25 +3012,33 @@ public:
                     for (auto &f : created_faces) faces_.push_back(f);
                     break;
                 }
-                need_v = tv; need_n = tn; need_f = tf;
+                need_v = tv; need_n = tn; need_f = tf; need_faces = tfc;
             }
             TryVec<D3DVECTOR_> nv, nn;
             TryVec<UvPair> nuv;
             TryVec<D3DCOLOR> ncol;
             TryVec<DWORD> nfd;
+            std::vector<ComBox<ID3DRMFace2>> nfaces;
             if ((need_v && (!nv.try_reserve(need_v) || !nuv.try_reserve(need_v) || !ncol.try_reserve(need_v))) ||
                 (need_n && !nn.try_reserve(need_n)) ||
-                (need_f && !nfd.try_reserve(need_f)))
+                (need_f && !nfd.try_reserve(need_f)) ||
+                (need_faces && !tt::try_vec_grow(nfaces, need_faces)))
                 return E_OUTOFMEMORY;
             {
                 tt::ScopedLock l(st_.mu);
-                size_t tv = verts_.size() + vc, tn = norms_.size() + nc, tf = face_data_.size() + parsed.size();
-                if (tv > nv.capacity() || tn > nn.capacity() || tf > nfd.capacity()) continue;
+                size_t tv = 0, tn = 0, tf = 0, tfc = 0;
+                if (!tt::checked_add(verts_.size(), (size_t)vc, &tv) || tv > UINT32_MAX ||
+                    !tt::checked_add(norms_.size(), (size_t)nc, &tn) || tn > UINT32_MAX ||
+                    !tt::checked_add(face_data_.size(), parsed.size(), &tf) || tf > UINT32_MAX ||
+                    !tt::checked_add(faces_.size(), created_faces.size(), &tfc))
+                    return E_OUTOFMEMORY;
+                if (tv > nv.capacity() || tn > nn.capacity() || tf > nfd.capacity() || tfc > nfaces.capacity()) continue;
                 if (tv > verts_.capacity()) { nv.try_copy_from(verts_); verts_.swap(nv); }
                 if (tv > uvs_.capacity()) { nuv.try_copy_from(uvs_); uvs_.swap(nuv); }
                 if (tv > vcolors_.capacity()) { ncol.try_copy_from(vcolors_); vcolors_.swap(ncol); }
                 if (tn > norms_.capacity()) { nn.try_copy_from(norms_); norms_.swap(nn); }
                 if (tf > face_data_.capacity()) { nfd.try_copy_from(face_data_); face_data_.swap(nfd); }
+                if (tfc > faces_.capacity()) { nfaces.assign(faces_.begin(), faces_.end()); faces_.swap(nfaces); }
                 verts_.try_append(vsnap.data(), vc);
                 uvs_.try_resize(verts_.size(), { 0.0f, 0.0f });
                 vcolors_.try_resize(verts_.size(), color_);
@@ -2988,11 +3050,11 @@ public:
         }
         if (arr) {
             std::vector<tt::IUnknown *> items;
-            items.reserve(created_faces.size());
+            if (!tt::try_vec_grow(items, created_faces.size())) return E_OUTOFMEMORY;
             for (auto &f : created_faces) { f->ptr->AddRef(); items.push_back(f->ptr); }
             auto *a = new (std::nothrow) D3DRMArray(IID_IDirect3DRMFaceArray_, std::move(items));
             if (!a) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
-            *arr = a;
+            if (!d3drm_poke(arr, static_cast<ID3DRMArray *>(a))) { a->Release(); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -3637,7 +3699,7 @@ public:
                 !tt::checked_mul((size_t)fc, sizeof(ComBox<ID3DRMFace2>), &fbytes) ||
                 !tt::checked_add(vbytes, nbytes, &total) ||
                 !tt::checked_add(total, fbytes, &total) ||
-                (total && !tt::can_alloc_hw(total)))
+                (total && !d3drm_can_commit(total)))
                 return E_OUTOFMEMORY;
             TryVec<D3DVECTOR_> nv, nn;
             TryVec<UvPair> nuv;
@@ -3946,7 +4008,7 @@ public:
         HRESULT WINAPI AddTriangles(DWORD, DWORD format, DWORD vcount, void *data) override
         {
             if (vcount == 0) return D3DRM_OK_;
-            if (!data || vcount > 0x100000u) return E_INVALIDARG;
+            if (!data) return E_INVALIDARG;
             size_t stride = sizeof(D3DVECTOR_);
             if (format == 1 /* D3DRMFVF_NORMAL-like */ || format == 2) stride = sizeof(D3DVECTOR_) * 2;
             if (!tt_probe_read_array(data, vcount, stride)) return E_INVALIDARG;
@@ -3955,28 +4017,36 @@ public:
             for (DWORD i = 0; i < vcount; ++i)
                 memcpy(&vs[i], (const BYTE *)data + (size_t)i * stride, sizeof(D3DVECTOR_));
             tt::ScopedLock l(b->st_.mu);
-            size_t base_sz = b->verts_.size();
-            if (base_sz + vcount > 0x1000000u ||
-                !b->verts_.try_reserve(base_sz + vcount) ||
-                !b->uvs_.try_reserve(base_sz + vcount) ||
-                !b->vcolors_.try_reserve(base_sz + vcount))
+            size_t base_sz = b->verts_.size(), total = 0, tri_cnt = vcount / 3u, new_faces = 0, tri_bytes = 0;
+            if (!tt::checked_add(base_sz, (size_t)vcount, &total) || total > UINT32_MAX ||
+                !tt::checked_add(b->loaded_faces_.size(), tri_cnt, &new_faces) ||
+                (tri_cnt && (!tt::checked_mul(tri_cnt, 3u * sizeof(DWORD), &tri_bytes) || !tt::try_alloc_probe(tri_bytes))) ||
+                !b->verts_.try_reserve(total) ||
+                !b->uvs_.try_reserve(total) ||
+                !b->vcolors_.try_reserve(total) ||
+                !tt::try_vec_grow(b->loaded_faces_, new_faces))
                 return E_OUTOFMEMORY;
             DWORD base = (DWORD)base_sz;
             b->verts_.try_append(vs.data(), vcount);
-            b->uvs_.try_resize(base_sz + vcount, { 0.0f, 0.0f });
-            b->vcolors_.try_resize(base_sz + vcount, b->color_);
-            for (DWORD i = 0; i + 2 < vcount; i += 3) {
+            b->uvs_.try_resize(total, { 0.0f, 0.0f });
+            b->vcolors_.try_resize(total, b->color_);
+            for (size_t i = 0; i + 2 < (size_t)vcount; i += 3) {
                 LoadedFace lf;
-                lf.vidx = { base + i, base + i + 1, base + i + 2 };
+                if (tt::try_vec_grow(lf.vidx, 3)) {
+                    lf.vidx.push_back((DWORD)(base + i));
+                    lf.vidx.push_back((DWORD)(base + i + 1));
+                    lf.vidx.push_back((DWORD)(base + i + 2));
+                }
                 b->loaded_faces_.push_back(std::move(lf));
             }
             return D3DRM_OK_;
         }
         HRESULT WINAPI SetVertices(DWORD start, DWORD cnt, D3DVECTOR_ *v) override
         {
-            if ((uint64_t)start + cnt > 0x1000000u) return E_OUTOFMEMORY;
+            size_t need = 0;
+            if ((uint64_t)start + cnt > UINT32_MAX || !tt::checked_add((size_t)start, (size_t)cnt, &need))
+                return E_OUTOFMEMORY;
             if (cnt && !tt_probe_read_array(v, cnt, sizeof(D3DVECTOR_))) return E_INVALIDARG;
-            size_t need = (size_t)start + cnt;
             TryVec<D3DVECTOR_> snap;
             if (cnt && !snap.try_assign(v, cnt)) return E_OUTOFMEMORY;
             for (;;) {
@@ -4042,9 +4112,10 @@ public:
         }
         HRESULT WINAPI SetNormals(DWORD start, DWORD cnt, D3DVECTOR_ *n) override
         {
-            if ((uint64_t)start + cnt > 0x1000000u) return E_OUTOFMEMORY;
+            size_t need = 0;
+            if ((uint64_t)start + cnt > UINT32_MAX || !tt::checked_add((size_t)start, (size_t)cnt, &need))
+                return E_OUTOFMEMORY;
             if (cnt && !tt_probe_read_array(n, cnt, sizeof(D3DVECTOR_))) return E_INVALIDARG;
-            size_t need = (size_t)start + cnt;
             TryVec<D3DVECTOR_> snap;
             if (cnt && !snap.try_assign(n, cnt)) return E_OUTOFMEMORY;
             for (;;) {
@@ -4350,6 +4421,7 @@ public:
         /* Prevent cycles in the scene graph (this being a descendant of c). */
         for (D3DRMFrame *p = parent_; p; p = p->parent_)
             if (p == c) return D3DRMERR_BADVALUE_;
+        if (!tt::try_vec_grow(children_, children_.size() + 1)) return E_OUTOFMEMORY;
         if (c->parent_) {
             auto &v = c->parent_->children_;
             v.erase(std::remove(v.begin(), v.end(), c), v.end());
@@ -4509,10 +4581,16 @@ public:
         tt::IUnknown *res = nullptr;
         {
             tt::ScopedLock l(g_d3drm_lock);
-            D3DRMFrame *cur = this;
-            while (cur->parent_) cur = cur->parent_;
-            if (cur->st_.try_addref())
-                res = v3 ? static_cast<tt::IUnknown *>(&cur->i3) : static_cast<tt::IUnknown *>(&cur->i2);
+            D3DRMFrame *slow = this, *fast = this;
+            while (fast->parent_) {
+                fast = fast->parent_;
+                if (!fast->parent_) break;
+                fast = fast->parent_;
+                slow = slow->parent_;
+                if (fast == slow) { fast = nullptr; break; }
+            }
+            if (fast && fast->st_.try_addref())
+                res = v3 ? static_cast<tt::IUnknown *>(&fast->i3) : static_cast<tt::IUnknown *>(&fast->i2);
         }
         *out = res;
         return res ? D3DRM_OK_ : D3DRMERR_BADOBJECT_;
@@ -4522,10 +4600,18 @@ public:
         std::vector<D3DRMFrame *> chain;
         {
             tt::ScopedLock l(g_d3drm_lock);
+            D3DRMFrame *slow = this, *fast = this;
             for (D3DRMFrame *cur = this; cur; cur = cur->parent_) {
-                if (cur->st_.try_addref()) chain.push_back(cur);
-                else break;
-                if (chain.size() > 1024) break;
+                if (!tt::try_vec_grow(chain, chain.size() + 1)) break;
+                if (!cur->st_.try_addref()) break;
+                chain.push_back(cur);
+                if (fast && fast->parent_) {
+                    fast = fast->parent_->parent_;
+                    slow = slow->parent_;
+                    if (fast && fast == slow) break;
+                } else {
+                    fast = nullptr;
+                }
             }
         }
         mat_identity(out);
@@ -4539,10 +4625,15 @@ public:
     D3DRMFrame *grab_root_scene()
     {
         tt::ScopedLock l(g_d3drm_lock);
-        D3DRMFrame *cur = this;
-        int guard = 0;
-        while (cur->parent_ && guard++ < 1024) cur = cur->parent_;
-        return cur->st_.try_addref() ? cur : nullptr;
+        D3DRMFrame *slow = this, *fast = this;
+        while (fast->parent_) {
+            fast = fast->parent_;
+            if (!fast->parent_) return fast->st_.try_addref() ? fast : nullptr;
+            fast = fast->parent_;
+            slow = slow->parent_;
+            if (fast == slow) return nullptr;
+        }
+        return fast->st_.try_addref() ? fast : nullptr;
     }
     HRESULT look_at_impl(tt::IUnknown *target_u, tt::IUnknown *ref_u, DWORD constraint)
     {

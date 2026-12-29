@@ -516,19 +516,24 @@ struct lsa_acct_ref {
     ~lsa_acct_ref() { reset(); }
     lsa_acct_ref &operator=(const lsa_acct_ref &o) {
         if (this != &o) {
-            if (o.p) __atomic_add_fetch(&o.p->refs, 1, __ATOMIC_RELAXED);
-            reset();
-            p = o.p;
+            lsa_account_record *np = o.p;
+            if (np) __atomic_add_fetch(&np->refs, 1, __ATOMIC_RELAXED);
+            reset(np);
         }
         return *this;
     }
     lsa_acct_ref &operator=(lsa_acct_ref &&o) noexcept {
-        if (this != &o) { reset(); p = o.p; o.p = nullptr; }
+        if (this != &o) {
+            lsa_account_record *np = o.p;
+            o.p = nullptr;
+            reset(np);
+        }
         return *this;
     }
-    void reset() {
-        if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0) delete p;
-        p = nullptr;
+    void reset(lsa_account_record *raw = nullptr) {
+        lsa_account_record *old = p;
+        p = raw;
+        if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) delete old;
     }
     lsa_account_record *operator->() const { return p; }
     explicit operator bool() const { return p != nullptr; }

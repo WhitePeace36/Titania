@@ -1204,7 +1204,9 @@ bool catalog_match_member(Bytes cat_bytes, const WCHAR *member_tag,
             for (DWORD v = 0; v < at.cValue; v++) {
                 const BLOB &b = at.rgValue[v];
                 if (!b.pbData || !b.cbData) continue;
-                std::vector<unsigned char> dv(b.pbData, b.pbData + b.cbData), dig;
+                std::vector<unsigned char> dv, dig;
+                if (!tt::try_vec_grow(dv, b.cbData)) continue;
+                dv.assign(b.pbData, b.pbData + b.cbData);
                 const EVP_MD *md = nullptr;
                 if (indirect_digest_der(dv, &md, dig) && dig.size() == hl && memcmp(dig.data(), h, hl) == 0)
                     return true;
@@ -1232,7 +1234,9 @@ bool catalog_match_member(Bytes cat_bytes, const WCHAR *member_tag,
             for (DWORD v = 0; v < at.cValue && !found; v++) {
                 const BLOB &b = at.rgValue[v];
                 if (!b.pbData || !b.cbData) continue;
-                std::vector<unsigned char> dv(b.pbData, b.pbData + b.cbData), dig;
+                std::vector<unsigned char> dv, dig;
+                if (!tt::try_vec_grow(dv, b.cbData)) continue;
+                dv.assign(b.pbData, b.pbData + b.cbData);
                 const EVP_MD *md = nullptr;
                 if (indirect_digest_der(dv, &md, dig) && md && !dig.empty()) {
                     saw_indirect = true;
@@ -2289,20 +2293,25 @@ static WINAPI LONG tt_FindCertsByIssuer(CERT_CHAIN_ *pCertChains, DWORD *pcbCert
             if (fn_get_prop) {
                 DWORD ksz = 0;
                 if (fn_get_prop(c, 2 /* CERT_KEY_PROV_INFO_PROP_ID */, nullptr, &ksz) && ksz >= sizeof(KEY_PROV_INFO)) {
-                    std::vector<BYTE> kbuf(ksz);
-                    if (fn_get_prop(c, 2, kbuf.data(), &ksz)) {
-                        const KEY_PROV_INFO *kpi = (const KEY_PROV_INFO *)kbuf.data();
-                        mc.has_kpi = true;
-                        mc.prov_type = kpi->dwProvType;
-                        mc.prov_flags = kpi->dwFlags;
-                        mc.key_spec = kpi->dwKeySpec;
-                        if (kpi->pwszContainerName) {
-                            size_t cl = 0; while (kpi->pwszContainerName[cl]) cl++;
-                            mc.container_w.assign(kpi->pwszContainerName, kpi->pwszContainerName + cl + 1);
-                        }
-                        if (kpi->pwszProvName) {
-                            size_t pl = 0; while (kpi->pwszProvName[pl]) pl++;
-                            mc.prov_w.assign(kpi->pwszProvName, kpi->pwszProvName + pl + 1);
+                    std::vector<BYTE> kbuf;
+                    if (tt::try_vec_grow(kbuf, ksz)) {
+                        kbuf.resize(ksz);
+                        if (fn_get_prop(c, 2, kbuf.data(), &ksz)) {
+                            const KEY_PROV_INFO *kpi = (const KEY_PROV_INFO *)kbuf.data();
+                            mc.has_kpi = true;
+                            mc.prov_type = kpi->dwProvType;
+                            mc.prov_flags = kpi->dwFlags;
+                            mc.key_spec = kpi->dwKeySpec;
+                            if (kpi->pwszContainerName) {
+                                size_t cl = 0; while (kpi->pwszContainerName[cl]) cl++;
+                                if (tt::try_vec_grow(mc.container_w, cl + 1))
+                                    mc.container_w.assign(kpi->pwszContainerName, kpi->pwszContainerName + cl + 1);
+                            }
+                            if (kpi->pwszProvName) {
+                                size_t pl = 0; while (kpi->pwszProvName[pl]) pl++;
+                                if (tt::try_vec_grow(mc.prov_w, pl + 1))
+                                    mc.prov_w.assign(kpi->pwszProvName, kpi->pwszProvName + pl + 1);
+                            }
                         }
                     }
                 }
@@ -2533,6 +2542,35 @@ static WINAPI BOOL tt_CryptCATAdminPauseServiceForBackup(DWORD dwFlags, BOOL fRe
     g_cat_backup_paused.store(fResume == FALSE, std::memory_order_relaxed);
     return TRUE;
 }
+static BOOL register_and_poke_cat_admin(cat_admin *c, void **out)
+{
+    uint64_t cid = 0;
+    {
+        tt::ScopedLock l(cat_lock);
+        cid = g_next_cat_admin_id++;
+        c->id = cid;
+        if (!g_cat_admins) g_cat_admins = new (std::nothrow) std::vector<cat_admin *>();
+        if (!g_cat_admins || !tt::try_vec_grow(*g_cat_admins, g_cat_admins->size() + 1)) {
+            delete c;
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        g_cat_admins->push_back(c);
+    }
+    if (!tt_poke(out, (void *)c)) {
+        bool erased = false;
+        {
+            tt::ScopedLock l(cat_lock);
+            if (g_cat_admins) {
+                for (auto it = g_cat_admins->begin(); it != g_cat_admins->end(); ++it) {
+                    if (*it == c && (*it)->id == cid) { g_cat_admins->erase(it); erased = true; break; }
+                }
+            }
+        }
+        if (erased) delete c;
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    return TRUE;
+}
 static WINAPI BOOL tt_CryptCATAdminAcquireContext(void **out, const GUID_ *subsystem, DWORD flags)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
@@ -2548,15 +2586,7 @@ static WINAPI BOOL tt_CryptCATAdminAcquireContext(void **out, const GUID_ *subsy
     if (!c) return fail(ERROR_NOT_ENOUGH_MEMORY);
     if (has_sub) c->subsystem = sub_snap;
     ensure_catroot_dirs(c->subsystem);
-    {
-        tt::ScopedLock l(cat_lock);
-        c->id = g_next_cat_admin_id++;
-        if (!g_cat_admins) g_cat_admins = new (std::nothrow) std::vector<cat_admin *>();
-        if (!g_cat_admins) { delete c; return fail(ERROR_NOT_ENOUGH_MEMORY); }
-        g_cat_admins->push_back(c);
-    }
-    *out = c;
-    return TRUE;
+    return register_and_poke_cat_admin(c, out);
 }
 
 static WINAPI BOOL tt_CryptCATAdminAcquireContext2(void **out, const GUID_ *subsystem, const WCHAR *alg, const void *policy, DWORD flags)
@@ -2584,15 +2614,7 @@ static WINAPI BOOL tt_CryptCATAdminAcquireContext2(void **out, const GUID_ *subs
     c->md = md;
     if (has_sub) c->subsystem = sub_snap;
     ensure_catroot_dirs(c->subsystem);
-    {
-        tt::ScopedLock l(cat_lock);
-        c->id = g_next_cat_admin_id++;
-        if (!g_cat_admins) g_cat_admins = new (std::nothrow) std::vector<cat_admin *>();
-        if (!g_cat_admins) { delete c; return fail(ERROR_NOT_ENOUGH_MEMORY); }
-        g_cat_admins->push_back(c);
-    }
-    *out = c;
-    return TRUE;
+    return register_and_poke_cat_admin(c, out);
 }
 
 static WINAPI BOOL tt_CryptCATAdminReleaseContext(void *h, DWORD flags)
@@ -2699,7 +2721,7 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
         cat_admin *c = find_cat_admin_locked(h);
         if (!c || c->id != admin_id) { delete ci; return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER); }
         if (!g_cat_infos) g_cat_infos = new (std::nothrow) std::vector<cat_info *>();
-        if (!g_cat_infos) { delete ci; return (void *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY); }
+        if (!g_cat_infos || !tt::try_vec_grow(*g_cat_infos, g_cat_infos->size() + 1)) { delete ci; return (void *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY); }
         g_cat_infos->push_back(ci);
     }
     TT_TRACE("CryptCATAdminAddCatalog -> %s\n", win_full.c_str());
@@ -2889,7 +2911,7 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
             insert_err = ERROR_INVALID_PARAMETER;
         } else {
             if (!g_cat_infos) g_cat_infos = new (std::nothrow) std::vector<cat_info *>();
-            if (!g_cat_infos) insert_err = ERROR_NOT_ENOUGH_MEMORY;
+            if (!g_cat_infos || !tt::try_vec_grow(*g_cat_infos, g_cat_infos->size() + 1)) insert_err = ERROR_NOT_ENOUGH_MEMORY;
             else g_cat_infos->push_back(ci);
         }
     }
@@ -3054,7 +3076,7 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
         tt::ScopedLock l(catstore_lock);
         s->id = g_next_cat_store_id++;
         if (!g_cat_stores) g_cat_stores = new (std::nothrow) std::vector<CatStore *>();
-        if (!g_cat_stores) { delete s; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(intptr_t)-1; }
+        if (!g_cat_stores || !tt::try_vec_grow(*g_cat_stores, g_cat_stores->size() + 1)) { delete s; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(intptr_t)-1; }
         g_cat_stores->push_back(s);
     }
     tt_set_last_error(0);
@@ -3090,8 +3112,19 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATAllocSortedMemberInfo(HANDLE hCatalog,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    std::vector<WCHAR> tag_copy(pwszReferenceTag, pwszReferenceTag + tl);
-    tag_copy.push_back(0);
+    size_t tag_need = 0, tag_bytes = 0;
+    std::vector<WCHAR> tag_copy;
+    if (!tt::checked_add(tl, (size_t)1, &tag_need) ||
+        !tt::checked_mul(tl, sizeof(WCHAR), &tag_bytes) ||
+        !tt::try_vec_grow(tag_copy, tag_need)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    tag_copy.resize(tag_need, 0);
+    if (!tt_peek_copy(tag_copy.data(), pwszReferenceTag, tag_bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
 
     SortedMemberAlloc *alloc = nullptr;
     {
@@ -3131,7 +3164,7 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATAllocSortedMemberInfo(HANDLE hCatalog,
     {
         tt::ScopedLock l(sorted_member_lock);
         if (!g_sorted_members) g_sorted_members = new (std::nothrow) std::vector<SortedMemberAlloc *>();
-        if (!g_sorted_members) { delete alloc; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        if (!g_sorted_members || !tt::try_vec_grow(*g_sorted_members, g_sorted_members->size() + 1)) { delete alloc; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         g_sorted_members->push_back(alloc);
     }
     return &alloc->entry.pub;
@@ -3581,8 +3614,12 @@ static BOOL persist_cat_store(HANDLE hCatalog, uint64_t expected_id = 0)
             std::vector<BLOB> blobs;
             std::vector<ATTR> attrs;
         };
-        std::vector<BuiltEntry> built(s->members.size());
-        std::vector<CTL_ENTRY> entries(s->members.size());
+        std::vector<BuiltEntry> built;
+        std::vector<CTL_ENTRY> entries;
+        if (!tt::try_vec_grow(built, s->members.size()) || !tt::try_vec_grow(entries, s->members.size()))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        built.resize(s->members.size());
+        entries.resize(s->members.size());
 
         for (size_t i = 0; i < s->members.size(); i++) {
             const CatMemberEntry &m = *s->members[i];
@@ -4024,7 +4061,7 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
         tt::ScopedLock l(catcdf_lock);
         cdf->id = g_next_cat_cdf_id++;
         if (!g_cat_cdfs) g_cat_cdfs = new (std::nothrow) std::vector<CatCdf *>();
-        if (g_cat_cdfs) {
+        if (g_cat_cdfs && tt::try_vec_grow(*g_cat_cdfs, g_cat_cdfs->size() + 1)) {
             g_cat_cdfs->push_back(cdf);
             registered = true;
         }

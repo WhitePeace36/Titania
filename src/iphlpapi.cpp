@@ -2118,6 +2118,7 @@ size_t socket_inodes(DWORD pid, std::vector<std::pair<unsigned long, DWORD>> &ou
         count++;
         if (n <= 8 || strncmp(t, "socket:[", 8)) continue;
         t[n] = 0;
+        if (!tt::try_vec_grow(out, out.size() + 1)) break;
         out.push_back({ strtoul(t + 8, nullptr, 10), pid });
     }
     closedir(fd);
@@ -2132,52 +2133,101 @@ size_t socket_inodes(DWORD pid, std::vector<std::pair<unsigned long, DWORD>> &ou
  * process holds them, Windows reports PID 0 too). Bug: this process's fds were read on every call (6.5 ms at 1,500 fds).
  * shortcut: with more than MANY descriptors in all processes together only this process's are read when the cache is
  * younger than 100 ms (bug: always, a helper's new listener had owner 0), count sockets in tt_proc_page if that shows */
+struct OwnerSnap {
+    std::atomic<int> refs{ 1 };
+    std::vector<std::pair<unsigned long, DWORD>> owned;   /* (inode, pid), sorted */
+    std::vector<unsigned long> unowned;                   /* ownerless at a full refresh, sorted */
+    int64_t owned_at = 0;
+    size_t held = 0;
+};
+static void owner_snap_release(OwnerSnap *p)
+{
+    if (p && p->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete p;
+}
 void find_owners(std::vector<conn> &v)
 {
     if (v.empty()) return;
     static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
-    static std::vector<std::pair<unsigned long, DWORD>> *owned;   /* lk: (inode, pid), sorted */
-    static std::vector<unsigned long> *unowned;                   /* lk: ownerless at a full refresh, sorted */
-    static int64_t owned_at; static bool have;                    /* lk: the last full refresh */
-    static size_t held;                                           /* lk: the descriptors it read */
+    static OwnerSnap *cache;
     const size_t MANY = 4096;
     timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t now = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
     DWORD self = (DWORD)getpid();
-    tt::ScopedLock l(lk);
-    if (!owned) {
-        auto *o = new (std::nothrow) std::vector<std::pair<unsigned long, DWORD>>();
-        auto *u = o ? new (std::nothrow) std::vector<unsigned long>() : nullptr;
-        if (!o || !u) { delete o; delete u; return; }
-        owned = o; unowned = u;
+
+    OwnerSnap *snap = nullptr;
+    {
+        tt::ScopedLock l(lk);
+        if (cache) {
+            cache->refs.fetch_add(1, std::memory_order_relaxed);
+            snap = cache;
+        }
     }
-    auto refresh = [&](bool full) {
-        if (full) {
-            owned->clear(); unowned->clear();
-            held = socket_inodes(self, *owned);
-            for (const tt_procinfo &p : tt_proclist()) if (p.pid != self) held += socket_inodes(p.pid, *owned);
-            owned_at = now; have = true;
-        } else socket_inodes(self, *owned);   /* (duplicates are harmless: lookup takes the first) */
-        std::sort(owned->begin(), owned->end());
-    };
-    auto lookup = [&](bool remember) {   /* whether a socket without owner is new since the last full refresh */
+
+    auto lookup_const = [&](const OwnerSnap &s) -> bool {
         bool fresh_missing = false;
         for (conn &c : v) {
             if (c.pid || !c.inode) continue;
-            auto it = std::lower_bound(owned->begin(), owned->end(), std::make_pair(c.inode, (DWORD)0));
-            if (it != owned->end() && it->first == c.inode) { c.pid = it->second; continue; }
-            auto u = std::lower_bound(unowned->begin(), unowned->end(), c.inode);
-            if (u != unowned->end() && *u == c.inode) continue;
-            if (remember) unowned->insert(u, c.inode);
-            else fresh_missing = true;
+            auto it = std::lower_bound(s.owned.begin(), s.owned.end(), std::make_pair(c.inode, (DWORD)0));
+            if (it != s.owned.end() && it->first == c.inode) { c.pid = it->second; continue; }
+            auto u = std::lower_bound(s.unowned.begin(), s.unowned.end(), c.inode);
+            if (u != s.unowned.end() && *u == c.inode) continue;
+            fresh_missing = true;
         }
         return fresh_missing;
     };
-    if (!have || now - owned_at >= 1000000000 || now < owned_at) { refresh(true); lookup(true); return; }
-    if (!lookup(false)) return;
-    bool full = held <= MANY || now - owned_at >= 100000000;
-    refresh(full);
-    lookup(full);
+
+    bool full = true;
+    if (snap && now >= snap->owned_at && now - snap->owned_at < 1000000000) {
+        if (!lookup_const(*snap)) { owner_snap_release(snap); return; }
+        full = snap->held <= MANY || now - snap->owned_at >= 100000000;
+    }
+
+    /* Build refreshed snapshot off-lock so /proc/<pid>/fd I/O and sorting never stall other callers. */
+    OwnerSnap *ns = new (std::nothrow) OwnerSnap();
+    if (!ns) { owner_snap_release(snap); return; }
+    if (full) {
+        ns->held = socket_inodes(self, ns->owned);
+        for (const tt_procinfo &p : tt_proclist())
+            if (p.pid != self) ns->held += socket_inodes(p.pid, ns->owned);
+        ns->owned_at = now;
+    } else {
+        if (!tt::try_vec_grow(ns->owned, snap->owned.size()) ||
+            !tt::try_vec_grow(ns->unowned, snap->unowned.size())) {
+            owner_snap_release(ns);
+            owner_snap_release(snap);
+            return;
+        }
+        ns->owned.assign(snap->owned.begin(), snap->owned.end());
+        ns->unowned.assign(snap->unowned.begin(), snap->unowned.end());
+        ns->owned_at = snap->owned_at;
+        ns->held = snap->held;
+        socket_inodes(self, ns->owned);
+    }
+    std::sort(ns->owned.begin(), ns->owned.end());
+    ns->owned.erase(std::unique(ns->owned.begin(), ns->owned.end()), ns->owned.end());
+
+    for (conn &c : v) {
+        if (c.pid || !c.inode) continue;
+        auto it = std::lower_bound(ns->owned.begin(), ns->owned.end(), std::make_pair(c.inode, (DWORD)0));
+        if (it != ns->owned.end() && it->first == c.inode) { c.pid = it->second; continue; }
+        if (full && tt::try_vec_grow(ns->unowned, ns->unowned.size() + 1))
+            ns->unowned.push_back(c.inode);
+    }
+    if (full && !ns->unowned.empty()) {
+        std::sort(ns->unowned.begin(), ns->unowned.end());
+        ns->unowned.erase(std::unique(ns->unowned.begin(), ns->unowned.end()), ns->unowned.end());
+    }
+
+    OwnerSnap *drop = ns;
+    {
+        tt::ScopedLock l(lk);
+        if ((full && (!cache || ns->owned_at >= cache->owned_at)) || (!full && cache == snap)) {
+            drop = cache;
+            cache = ns;
+        }
+    }
+    owner_snap_release(drop);
+    owner_snap_release(snap);
 }
 bool by_local(const conn &a, const conn &b)
 {
@@ -5734,19 +5784,29 @@ static WINAPI DWORD tt_DeleteCompartment(const void *row)
     }
     return 1168u /* ERROR_NOT_FOUND */;
 }
+static DWORD publish_iph_handle(std::set<uintptr_t> *&set, void **out)
+{
+    uintptr_t h = 0;
+    {
+        tt::ScopedLock l(g_iphlp_extra_lock);
+        if (!set) set = new (std::nothrow) std::set<uintptr_t>;
+        if (!set || !tt::try_alloc_probe(64)) return ERROR_NOT_ENOUGH_MEMORY;
+        h = g_iph26_next++;
+        set->insert(h);
+    }
+    if (!tt_poke(out, (void *)h)) {
+        tt::ScopedLock l(g_iphlp_extra_lock);
+        if (set) set->erase(h);
+        return ERR_INVALID_PARAMETER;
+    }
+    return NO_ERROR_;
+}
 static WINAPI DWORD tt_OpenCompartment(const IP_GUID *guid, HANDLE *out)
 {
     if (!guid || !tt_mem_readable(guid, sizeof *guid) || !out || !tt_mem_writable(out, sizeof *out))
         return ERR_INVALID_PARAMETER;
-    *out = nullptr;
-    tt::ScopedLock l(g_iphlp_extra_lock);
-    if (!g_comp_handles) g_comp_handles = new (std::nothrow) std::set<uintptr_t>;
-    if (!g_comp_handles) return ERROR_NOT_ENOUGH_MEMORY;
-    uintptr_t h = g_iph26_next++;
-    g_comp_handles->insert(h);
-    l.unlock();
-    *out = (HANDLE)h;
-    return NO_ERROR_;
+    if (!tt_poke(out, (HANDLE)nullptr)) return ERR_INVALID_PARAMETER;
+    return publish_iph_handle(g_comp_handles, out);
 }
 static WINAPI DWORD tt_CloseCompartment(HANDLE h)
 {
@@ -5765,15 +5825,8 @@ static WINAPI DWORD tt_NotifyCompartmentChange(void (WINAPI *cb)(void *, void *,
 {
     (void)ctx; (void)init;
     if (!cb || !tt_code_callable((const void *)cb) || !nh || !tt_mem_writable(nh, sizeof *nh)) return ERR_INVALID_PARAMETER;
-    *nh = nullptr;
-    tt::ScopedLock l(g_iphlp_extra_lock);
-    if (!g_comp_notify_handles) g_comp_notify_handles = new (std::nothrow) std::set<uintptr_t>;
-    if (!g_comp_notify_handles) return ERROR_NOT_ENOUGH_MEMORY;
-    uintptr_t h = g_iph26_next++;
-    g_comp_notify_handles->insert(h);
-    l.unlock();
-    *nh = (HANDLE)h;
-    return NO_ERROR_;
+    if (!tt_poke(nh, (HANDLE)nullptr)) return ERR_INVALID_PARAMETER;
+    return publish_iph_handle(g_comp_notify_handles, nh);
 }
 
 /* Timestamp Capabilities & Notifications (9) */
@@ -5860,15 +5913,8 @@ static WINAPI DWORD tt_RegisterInterfaceTimestampConfigChange(void (WINAPI *cb)(
 {
     (void)ctx;
     if (!cb || !tt_code_callable((const void *)cb) || !nh || !tt_mem_writable(nh, sizeof *nh)) return ERR_INVALID_PARAMETER;
-    *nh = nullptr;
-    tt::ScopedLock l(g_iphlp_extra_lock);
-    if (!g_ts_notify_handles) g_ts_notify_handles = new (std::nothrow) std::set<uintptr_t>;
-    if (!g_ts_notify_handles) return ERROR_NOT_ENOUGH_MEMORY;
-    uintptr_t h = g_iph26_next++;
-    g_ts_notify_handles->insert(h);
-    l.unlock();
-    *nh = (HANDLE)h;
-    return NO_ERROR_;
+    if (!tt_poke(nh, (HANDLE)nullptr)) return ERR_INVALID_PARAMETER;
+    return publish_iph_handle(g_ts_notify_handles, nh);
 }
 static WINAPI void tt_UnregisterInterfaceTimestampConfigChange(HANDLE nh)
 {
@@ -6038,11 +6084,11 @@ static WINAPI DWORD tt_GetFlVirtualInterface(void *row)
 static WINAPI DWORD tt_GetFlVirtualInterfaceTable(USHORT family, void **tbl)
 {
     if (!family_arg(family) || !tbl || !tt_mem_writable(tbl, sizeof *tbl)) return ERR_INVALID_PARAMETER;
-    *tbl = nullptr;
+    if (!tt_poke(tbl, (void *)nullptr)) return ERR_INVALID_PARAMETER;
     DWORD *out = (DWORD *)calloc(1, 16);
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
     mib_track(out);
-    *tbl = out;
+    if (!tt_poke(tbl, (void *)out)) { tt_FreeMibTable(out); return ERR_INVALID_PARAMETER; }
     return NO_ERROR_;
 }
 
@@ -6091,18 +6137,10 @@ static WINAPI DWORD tt_InternalGetIPPhysicalInterfaceForDestination(const void *
                                                                      void *a4, void *a5, void *a6, void *a7)
 {
     (void)a4; (void)a5; (void)a6; (void)a7;
-    if (handle) { if (!tt_mem_writable(handle, sizeof *handle)) return ERR_INVALID_PARAMETER; *handle = nullptr; }
+    if (handle) { if (!tt_mem_writable(handle, sizeof *handle) || !tt_poke(handle, (void *)nullptr)) return ERR_INVALID_PARAMETER; }
     DWORD err = tt_GetBestInterfaceEx(dst, if_idx);
     if (err) return err;
-    if (handle) {
-        tt::ScopedLock l(g_iphlp_extra_lock);
-        if (!g_phys_if_handles) g_phys_if_handles = new (std::nothrow) std::set<uintptr_t>;
-        if (!g_phys_if_handles) return ERROR_NOT_ENOUGH_MEMORY;
-        uintptr_t h = g_iph26_next++;
-        g_phys_if_handles->insert(h);
-        l.unlock();
-        *handle = (void *)h;
-    }
+    if (handle) return publish_iph_handle(g_phys_if_handles, handle);
     return NO_ERROR_;
 }
 static WINAPI void tt_CloseGetIPPhysicalInterfaceForDestination(void *handle)
