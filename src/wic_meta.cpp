@@ -344,26 +344,10 @@ static bool push_item_ref(std::vector<ItemRef *> &dst, const wic_item &it)
 [[gnu::noinline]] static bool wic_meta_read_guid(const GUID *p, GUID *out) { return tt_probe_read_guid(p, out); }
 [[gnu::noinline]] static bool wic_meta_poke_ptr(void **out, void *val) { return tt_poke(out, val); }
 
-template <class D, class I> struct WicMetaCom : tt::Com<D, I> {
-    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
-    {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!wic_meta_poke_ptr(out, nullptr)) return E_POINTER;
-        GUID g{};
-        if (!wic_meta_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
-        bool match = g == IID_IUnknown;
-        for (const GUID *x : iids) match = match || g == *x;
-        if (!match) return E_NOINTERFACE;
-        this->AddRef();
-        if (!wic_meta_poke_ptr(out, static_cast<I *>(this))) { this->Release(); return E_POINTER; }
-        return S_OK;
-    }
-};
-
 class MetaReader;
 class EnumItems;
 
-class MetaReader final : public WicMetaCom<MetaReader, IWICMetadataWriter_> {
+class MetaReader final : public tt::Com<MetaReader, IWICMetadataWriter_> {
 public:
     struct PersistSub final : IWICPersistStream_ {
         MetaReader *outer;
@@ -1688,7 +1672,7 @@ public:
     uint64_t items_gen = 0;
 };
 
-class EnumItems final : public WicMetaCom<EnumItems, IWICEnumMetadataItem_> {
+class EnumItems final : public tt::Com<EnumItems, IWICEnumMetadataItem_> {
 public:
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     MetaReader *owner; size_t pos = 0;
@@ -1786,7 +1770,7 @@ HRESULT WINAPI MetaReader::GetEnumerator(IWICEnumMetadataItem_ **e)
     return S_OK;
 }
 
-class EnumStrings final : public WicMetaCom<EnumStrings, IEnumString_> {
+class EnumStrings final : public tt::Com<EnumStrings, IEnumString_> {
 public:
     std::vector<std::u16string> s; size_t pos = 0;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IEnumString_ }); }
@@ -2061,7 +2045,7 @@ static bool wic_meta_count_ok(UINT cnt, size_t elem_sz)
     return cnt <= 1024u || tt::try_alloc_probe(est);
 }
 
-class QueryReader final : public WicMetaCom<QueryReader, IWICMetadataQueryReader_> {
+class QueryReader final : public tt::Com<QueryReader, IWICMetadataQueryReader_> {
     LONG own_refs_ = 1;
 public:
     GUID container;
@@ -2490,7 +2474,7 @@ public:
     }
 };
 
-class BlockReader final : public WicMetaCom<BlockReader, IWICMetadataBlockReader_> {
+class BlockReader final : public tt::Com<BlockReader, IWICMetadataBlockReader_> {
 public:
     tt::IUnknown *owner; GUID container; std::vector<IWICMetadataReader_ *> blocks;
     ~BlockReader() { for (auto *b : blocks) b->Release(); owner->Release(); }
@@ -2545,7 +2529,7 @@ struct QwItem {
     }
 };
 
-class QueryWriter final : public WicMetaCom<QueryWriter, IWICMetadataQueryWriter_> {
+class QueryWriter final : public tt::Com<QueryWriter, IWICMetadataQueryWriter_> {
     LONG own_refs_ = 1;
 public:
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -3282,7 +3266,7 @@ static MetaReader *make_handler(const MetaHandlerDef *h)
     return r;
 }
 
-template <class D, class I> class MetaInfoBase : public WicMetaCom<D, I> {
+template <class D, class I> class MetaInfoBase : public tt::Com<D, I> {
 public:
     const MetaHandlerDef *h;
     explicit MetaInfoBase(const MetaHandlerDef *hd) : h(hd) {}

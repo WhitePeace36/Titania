@@ -39,6 +39,7 @@
 #include "util/live_com.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -5485,6 +5486,27 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
             delete this;
     }
+    /* Host-only drop for at_end=true undo: never runs ~DirectMusicPerformanceObj() on terminator thread. */
+    void drop_life_ref_if_not_last()
+    {
+        uint32_t cur = life_refs_.load(std::memory_order_acquire);
+        while (cur > 1u) {
+            if (life_refs_.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+                return;
+        }
+    }
+    static void undo_player_spawn(void *p)
+    {
+        if (!p) return;
+        auto *self = static_cast<DirectMusicPerformanceObj *>(p);
+        {
+            tt::PlainLock l(self->mtx_);
+            self->player_spawning_ = false;
+            self->player_gen_++;
+            pthread_cond_broadcast(&self->player_cv_);
+        }
+        self->drop_life_ref_if_not_last();
+    }
 
     static bool is_parked_play(const ActivePlay &p)
     {
@@ -5732,6 +5754,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
 
         bool need_spawn = false;
         uint64_t spawn_gen = 0;
+        tt::UnwindUndo spawn_undo(nullptr, undo_player_spawn, /*at_end=*/true);
         {
             tt::ScopedLock l(mtx_);
             if (!inited_ || st->is_finished()) return;
@@ -5741,6 +5764,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                 spawn_gen = player_gen_;
                 add_life_ref(); /* owned by player_thread_entry */
                 add_life_ref(); /* owned by this spawner until post-spawn cleanup completes */
+                spawn_undo.held(this);
                 need_spawn = true;
             }
             pthread_cond_signal(&player_cv_);
@@ -5761,17 +5785,20 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                     if (!player_stop_ && player_gen_ == spawn_gen) {
                         player_thr_ = h;
                         player_spawning_ = false;
+                        spawn_undo.held(nullptr);
                         pthread_cond_broadcast(&player_cv_);
                     } else {
                         stale = h;
                         join_stale = !tt_process_in_exit_process();
                         if (!join_stale) {
                             player_spawning_ = false;
+                            spawn_undo.held(nullptr);
                             pthread_cond_broadcast(&player_cv_);
                         }
                     }
                 } else {
                     player_spawning_ = false;
+                    spawn_undo.held(nullptr);
                     pthread_cond_broadcast(&player_cv_);
                 }
             }
@@ -5786,6 +5813,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                 if (join_stale) {
                     tt::ScopedLock l(mtx_);
                     player_spawning_ = false;
+                    spawn_undo.held(nullptr);
                     pthread_cond_broadcast(&player_cv_);
                 }
             }
