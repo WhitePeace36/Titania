@@ -913,7 +913,8 @@ void notify(Key *k, DWORD what, bool same = false)
     if (what & NOTIFY_NAME) key_births++;
     if (!__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock wl(watches_lock);
-    for (size_t i = 0; i < watches.size();) {
+    size_t out = 0;
+    for (size_t i = 0; i < watches.size(); i++) {
         Watch &w = watches[i];
         if (w.cr && (!w.key2 || w.key2->deleted) && w.gen != key_births && !w.key->deleted) {
             w.gen = key_births;
@@ -928,12 +929,15 @@ void notify(Key *k, DWORD what, bool same = false)
             else if (w.subtree) for (Key *a = k->parent; a && !hit; a = a->parent) hit = a == w.key || (w.key2 && a == w.key2);
         }
         if (hit) {
-            Watch fired = w; watches.erase(watches.begin() + (long)i);
+            Watch fired = w;
             key_unref_wl_held(fired.key); key_unref_wl_held(fired.key2);
             fire_watch(fired);
+        } else {
+            if (out != i) watches[out] = w;
+            out++;
         }
-        else i++;
     }
+    watches.erase(watches.begin() + (long)out, watches.end());
     __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
 }
 /* a deleted key completes every notification pending on it */
@@ -941,14 +945,18 @@ void notify_deleted(Key *k)
 {
     if (!__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock wl(watches_lock);
-    for (size_t i = 0; i < watches.size();) {
+    size_t out = 0;
+    for (size_t i = 0; i < watches.size(); i++) {
         if (watches[i].key == k || watches[i].key2 == k) {
             Watch fired = watches[i];
-            watches.erase(watches.begin() + (long)i);
             key_unref_wl_held(fired.key); key_unref_wl_held(fired.key2);
             fire_watch(fired);
-        } else i++;
+        } else {
+            if (out != i) watches[out] = watches[i];
+            out++;
+        }
     }
+    watches.erase(watches.begin() + (long)out, watches.end());
     __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
 }
 
@@ -9602,14 +9610,18 @@ void tt_reg_key_closed(tt_object *o)
     bool need_drain = false;
     if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE) || (o->u.key.notify & 0x60u)) {
         tt::ScopedLock wl(watches_lock);
-        for (size_t i = 0; i < watches.size();) {
+        size_t out = 0;
+        for (size_t i = 0; i < watches.size(); i++) {
             if (watches[i].handle == o) {
                 Watch fired = watches[i];
-                watches.erase(watches.begin() + (long)i);
                 key_unref_wl_held(fired.key); key_unref_wl_held(fired.key2);
                 fire_watch(fired, NOTIFY_CLEANUP);
-            } else i++;
+            } else {
+                if (out != i) watches[out] = watches[i];
+                out++;
+            }
         }
+        watches.erase(watches.begin() + (long)out, watches.end());
         __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
         if ((o->u.key.notify & 0x40u) && o->u.key.node) {
             Key *top = (Key *)o->u.key.node;
@@ -9673,16 +9685,21 @@ void tt_reg_thread_exit(tt_thread *t)
 {
     if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) {
         tt::ScopedLock wl(watches_lock);
-        for (size_t i = 0; i < watches.size();)
+        size_t out = 0;
+        for (size_t i = 0; i < watches.size(); i++) {
             if (watches[i].thread == t) {
                 watches[i].thread = nullptr;
                 watches[i].done.apc = nullptr;
                 if (on_thread_stack(t, watches[i].done.io, 2 * sizeof(ULONG_PTR))) watches[i].done.io = nullptr;
                 Watch fired = watches[i];
-                watches.erase(watches.begin() + (long)i);
                 key_unref_wl_held(fired.key); key_unref_wl_held(fired.key2);
                 fire_watch(fired, NOTIFY_CLEANUP);
-            } else i++;
+            } else {
+                if (out != i) watches[out] = watches[i];
+                out++;
+            }
+        }
+        watches.erase(watches.begin() + (long)out, watches.end());
         __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
     }
     drain_retired_sync_watches();

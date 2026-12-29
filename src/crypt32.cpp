@@ -1056,7 +1056,7 @@ void reg_load(store *s)   /* a store that nobody else sees yet */
      * whose file could not be read */
     DWORD bad = (DWORD)tt_reg_load_error(s->hkey);
     auto failed = [&](DWORD e) { if (e && e != ERROR_FILE_NOT_FOUND && e != 1018 /* ERROR_KEY_DELETED */ && !bad) bad = e; return e != 0; };
-    std::vector<std::string> from_files;   /* uppercase SHA-1s: a leftover registry copy of one is not loaded twice */
+    std::unordered_set<std::string> from_files;   /* uppercase SHA-1s: a leftover registry copy of one is not loaded twice */
     if (!s->cert_dir.empty()) {
         DIR *dir = opendir(s->cert_dir.c_str());
         if (!dir && errno != ENOENT) failed(save_err(errno));
@@ -1073,7 +1073,7 @@ void reg_load(store *s)   /* a store that nobody else sees yet */
                 if (!load_element(s, CT_CERT, (const BYTE *)blob.data(), blob.size(), e->d_name)) failed(ERROR_INVALID_DATA);
                 std::string u = e->d_name;
                 for (char &ch : u) ch = (char)tt_ascii_toupper((unsigned char)ch);
-                from_files.push_back(u);
+                from_files.insert(std::move(u));
             }
             closedir(dir);
         }
@@ -1089,7 +1089,7 @@ void reg_load(store *s)   /* a store that nobody else sees yet */
             if (t == CT_CERT && !from_files.empty()) {
                 std::string u = w2u(name);
                 for (char &ch : u) ch = (char)tt_ascii_toupper((unsigned char)ch);
-                if (std::find(from_files.begin(), from_files.end(), u) != from_files.end()) continue;
+                if (from_files.count(u)) continue;
             }
             HANDLE k = nullptr;
             if (failed((DWORD)api<reg_open_t>("advapi32", "RegOpenKeyExW")(sub, name, 0, 0x20019, &k))) continue;
@@ -2166,9 +2166,9 @@ static bool coll_contains(store *root, store *target, std::vector<store *> &pinn
     if (!root || !target) return false;
     if (root == target) return true;
     std::vector<store *> stack;
-    std::vector<store *> visited;
+    std::unordered_set<store *> visited;
     stack.push_back(root);
-    visited.push_back(root);
+    visited.insert(root);
     while (!stack.empty()) {
         store *cur = stack.back();
         stack.pop_back();
@@ -2186,14 +2186,8 @@ static bool coll_contains(store *root, store *target, std::vector<store *> &pinn
         for (store *ch : children) {
             pinned.push_back(ch);   /* keep alive across DFS; released after coll_graph_lock unlocks */
             if (ch == target) found = true;
-            if (!found) {
-                bool seen = false;
-                for (store *v : visited) if (v == ch) { seen = true; break; }
-                if (!seen) {
-                    visited.push_back(ch);
-                    stack.push_back(ch);
-                }
-            }
+            if (!found && visited.insert(ch).second)
+                stack.push_back(ch);
         }
         if (found) return true;
     }

@@ -5449,7 +5449,11 @@ class PropertyChangeArrayImpl final : public IPropertyChangeArray_ps {
 public:
     ~PropertyChangeArrayImpl()
     {
-        while (!items_.empty()) { auto *p = items_.front(); items_.erase(items_.begin()); drop(p); }
+        while (!items_.empty()) {
+            std::vector<IPropertyChange_ps *> doomed;
+            doomed.swap(items_);
+            for (auto *p : doomed) drop(p);
+        }
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {

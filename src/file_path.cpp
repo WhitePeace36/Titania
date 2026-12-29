@@ -40,6 +40,7 @@
 extern bool tt_drive_root_path(const char *u);
 extern void tt_ci_cache_invalidate_dir(const char *unix_path);
 extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags, std::string *name);
+static bool has_streams(const char *u, bool copying);
 /* fn(path, stream) for each host file "<file>:<stream>" of the file base, until it returns true. A file keeps its streams when its name gets another
  * case (bug: only those with exactly its name were found), so the case does not count, unless another file has that very name.
  * 0, or errno when the folder could not be read to its end: there may be more. */
@@ -251,11 +252,13 @@ DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, c
     }
     if (!*bu || bu[strlen(bu) - 1] == '/' || tt_drive_root_path(bu)) { free(bu); return 123 /* ERROR_INVALID_NAME */; }
     std::string resolved;
-    each_stream(bu, [&](const std::string &path, const char *stream) {
-        if (!tt_name_eq(stream, strlen(stream), sname.c_str(), sname.size())) return false;
-        resolved = path;
-        return !strncmp(path.c_str(), bu, strlen(bu));   /* the exact name of the file goes first */
-    });
+    if (has_streams(bu, false)) {
+        each_stream(bu, [&](const std::string &path, const char *stream) {
+            if (!tt_name_eq(stream, strlen(stream), sname.c_str(), sname.size())) return false;
+            resolved = path;
+            return !strncmp(path.c_str(), bu, strlen(bu));   /* the exact name of the file goes first */
+        });
+    }
     if (resolved.empty()) resolved = std::string(bu) + ":" + sname;
     if (out_unix) {
         *out_unix = strdup(resolved.c_str());
@@ -3611,14 +3614,16 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
 
     std::vector<std::pair<int64_t, std::u16string>> items;
     if (!S_ISDIR(st.st_mode)) items.emplace_back((LONGLONG)st.st_size, std::u16string(u"::$DATA"));
-    each_stream(u, [&](const std::string &path, const char *stream) {
-        struct stat sst;
-        if (lstat(path.c_str(), &sst) == 0 && S_ISREG(sst.st_mode) && tt_ads_sidecar_ours(path.c_str())) {
-            tt::U16 ws((":" + std::string(stream) + ":$DATA").c_str());
-            items.emplace_back((LONGLONG)sst.st_size, std::u16string((const char16_t *)ws.c_str()));
-        }
-        return false;
-    });
+    if (has_streams(u, false)) {
+        each_stream(u, [&](const std::string &path, const char *stream) {
+            struct stat sst;
+            if (lstat(path.c_str(), &sst) == 0 && S_ISREG(sst.st_mode) && tt_ads_sidecar_ours(path.c_str())) {
+                tt::U16 ws((":" + std::string(stream) + ":$DATA").c_str());
+                items.emplace_back((LONGLONG)sst.st_size, std::u16string((const char16_t *)ws.c_str()));
+            }
+            return false;
+        });
+    }
     /* in the order of the names, as NTFS keeps them (sweep237 after.old_to_-x.*) */
     std::sort(items.begin() + !S_ISDIR(st.st_mode), items.end(), [](const auto &a, const auto &b) {
         return std::lexicographical_compare(a.second.begin(), a.second.end(), b.second.begin(), b.second.end(), [](char16_t x, char16_t y) { return tt_upcase16(x) < tt_upcase16(y); });
@@ -3696,7 +3701,7 @@ bool tt_serialize_file_streams(const char *unix_path, const struct stat *st, voi
     std::vector<stream_rec> items;
     if (!S_ISDIR(use_st.st_mode))
         items.push_back({ (int64_t)use_st.st_size, alloc_of(use_st), u"::$DATA" });
-    if (base_path) {
+    if (base_path && has_streams(base_path, false)) {
         each_stream(base_path, [&](const std::string &spath, const char *stream) {
             struct stat sst{};
             if (lstat(spath.c_str(), &sst) == 0 && S_ISREG(sst.st_mode) && tt_ads_sidecar_ours(spath.c_str())) {

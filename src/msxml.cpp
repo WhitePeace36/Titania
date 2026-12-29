@@ -7436,49 +7436,48 @@ static bool xsl_ns_registered(const std::string &ns, const std::string &prefix)
     return false;
 }
 
-static bool xsl_try_rewrite_cmp(const std::string &pred, const std::string &ns, std::string &out_xp, bool *bad, int depth)
+static bool xsl_try_rewrite_cmp(const std::string &e, size_t lo, size_t hi, const std::vector<size_t> &match,
+                                const std::string &ns, std::string &out_xp, bool *bad, int depth)
 {
-    std::string s = pred;
-    size_t a = 0, b = s.size();
-    while (a < b && isspace((unsigned char)s[a])) a++;
-    while (b > a && isspace((unsigned char)s[b - 1])) b--;
-    s = s.substr(a, b - a);
-    if (s.empty()) return false;
+    while (lo < hi && isspace((unsigned char)e[lo])) lo++;
+    while (hi > lo && isspace((unsigned char)e[hi - 1])) hi--;
+    if (lo >= hi) return false;
 
     int all_mode = 0;
-    if (s.size() >= 5 && s[0] == '$' && s[4] == '$') {
-        std::string q = s.substr(1, 3);
+    if (hi - lo >= 5 && e[lo] == '$' && e[lo + 4] == '$') {
+        std::string q = e.substr(lo + 1, 3);
         for (char &ch : q) ch = (char)tolower((unsigned char)ch);
         if (q == "all" || q == "any") {
             all_mode = (q == "all") ? 1 : 0;
-            size_t p = 5;
-            while (p < s.size() && isspace((unsigned char)s[p])) p++;
-            s = s.substr(p);
+            lo += 5;
+            while (lo < hi && isspace((unsigned char)e[lo])) lo++;
         }
     }
 
     /* Find top-level comparison operator ($ieq$/$ine$/$ilt$/$ile$/$igt$/$ige$ or != / <= / >= / < / > / =) */
-    int dep = 0;
     size_t op_pos = std::string::npos, op_len = 0;
     std::string op_norm;
     int ci_mode = 0;
-    for (size_t i = 0; i < s.size(); i++) {
-        char c = s[i];
+    for (size_t i = lo; i < hi; i++) {
+        char c = e[i];
         if (c == '\'' || c == '"') {
-            size_t q = s.find(c, i + 1);
-            if (q == std::string::npos) break;
+            size_t q = e.find(c, i + 1);
+            if (q == std::string::npos || q >= hi) break;
             i = q; continue;
         }
-        if (c == '(' || c == '[') { dep++; continue; }
-        if (c == ')' || c == ']') { if (dep > 0) dep--; continue; }
-        if (dep != 0) continue;
-        if ((c == '|' && i + 1 < s.size() && s[i + 1] == '|') ||
-            (c == '&' && i + 1 < s.size() && s[i + 1] == '&'))
+        if (c == '(' || c == '[') {
+            if (match[i] == std::string::npos || match[i] >= hi) return false;
+            i = match[i];
+            continue;
+        }
+        if (c == ')' || c == ']') continue;
+        if ((c == '|' && i + 1 < hi && e[i + 1] == '|') ||
+            (c == '&' && i + 1 < hi && e[i + 1] == '&'))
             return false; /* compound boolean expression: leave to outer translator */
         if (c == '$') {
-            size_t j = s.find('$', i + 1);
-            if (j != std::string::npos && j > i + 1) {
-                std::string tok = s.substr(i + 1, j - i - 1);
+            size_t j = e.find('$', i + 1);
+            if (j != std::string::npos && j < hi && j > i + 1) {
+                std::string tok = e.substr(i + 1, j - i - 1);
                 for (char &ch : tok) ch = (char)tolower((unsigned char)ch);
                 if (tok == "and" || tok == "or") return false;
                 const char *mapped = nullptr;
@@ -7496,13 +7495,13 @@ static bool xsl_try_rewrite_cmp(const std::string &pred, const std::string &ns, 
                 }
             }
         }
-        if (c == '!' && i + 1 < s.size() && s[i + 1] == '=') {
+        if (c == '!' && i + 1 < hi && e[i + 1] == '=') {
             if (op_pos != std::string::npos) return false;
             op_pos = i; op_len = 2; op_norm = "!="; i++; continue;
         }
-        if ((c == '<' || c == '>') && i + 1 < s.size() && s[i + 1] == '=') {
+        if ((c == '<' || c == '>') && i + 1 < hi && e[i + 1] == '=') {
             if (op_pos != std::string::npos) return false;
-            op_pos = i; op_len = 2; op_norm = s.substr(i, 2); i++; continue;
+            op_pos = i; op_len = 2; op_norm = e.substr(i, 2); i++; continue;
         }
         if (c == '<' || c == '>' || c == '=') {
             if (op_pos != std::string::npos) return false;
@@ -7511,20 +7510,18 @@ static bool xsl_try_rewrite_cmp(const std::string &pred, const std::string &ns, 
     }
     if (op_pos == std::string::npos) return false;
 
-    std::string lhs = s.substr(0, op_pos);
-    std::string rhs = s.substr(op_pos + op_len);
-    size_t la = 0; while (la < lhs.size() && isspace((unsigned char)lhs[la])) la++;
-    size_t ra = 0; while (ra < rhs.size() && isspace((unsigned char)rhs[ra])) ra++;
-    bool lhs_paren = (la < lhs.size() && lhs[la] == '(');
-    bool rhs_is_str = (ra < rhs.size() && (rhs[ra] == '\'' || rhs[ra] == '"'));
+    size_t la = lo; while (la < op_pos && isspace((unsigned char)e[la])) la++;
+    size_t ra = op_pos + op_len; while (ra < hi && isspace((unsigned char)e[ra])) ra++;
+    bool lhs_paren = (la < op_pos && e[la] == '(');
+    bool rhs_is_str = (ra < hi && (e[ra] == '\'' || e[ra] == '"'));
     bool need_custom = ci_mode || all_mode ||
                        (rhs_is_str && (op_norm == "<" || op_norm == "<=" || op_norm == ">" || op_norm == ">=")) ||
                        (lhs_paren && (op_norm == "=" || op_norm == "!="));
     if (!need_custom) return false;
 
     bool b1 = false, b2 = false;
-    std::string lxp = xsl_pattern_to_xpath(lhs, ns, &b1, depth + 1);
-    std::string rxp = xsl_pattern_to_xpath(rhs, ns, &b2, depth + 1);
+    std::string lxp = xsl_pattern_to_xpath(e.substr(lo, op_pos - lo), ns, &b1, depth + 1);
+    std::string rxp = xsl_pattern_to_xpath(e.substr(op_pos + op_len, hi - (op_pos + op_len)), ns, &b2, depth + 1);
     if ((b1 || b2) && bad) *bad = true;
     out_xp = "__xsl_cmp(" + lxp + "," + rxp + ",'" + op_norm + "'," + (ci_mode ? "1" : "0") + "," + (all_mode ? "1" : "0") + ")";
     return true;
@@ -7533,6 +7530,29 @@ static bool xsl_try_rewrite_cmp(const std::string &pred, const std::string &ns, 
 static std::string xsl_pattern_to_xpath(const std::string &e, const std::string &ns, bool *bad, int depth)
 {
     if (depth > 64) { if (bad) *bad = true; return ""; }
+    /* Precompute matching '('->')' and '['->']' in O(N) to avoid O(N^2) scans on unmatched/nested delimiters */
+    std::vector<size_t> match(e.size(), std::string::npos);
+    {
+        std::vector<size_t> pst, bst;
+        for (size_t p = 0; p < e.size(); p++) {
+            char ch = e[p];
+            if (ch == '\'' || ch == '"') {
+                size_t q = e.find(ch, p + 1);
+                if (q == std::string::npos) break;
+                p = q;
+            } else if (ch == '(') {
+                pst.push_back(p);
+            } else if (ch == ')') {
+                if (!pst.empty()) { match[pst.back()] = p; pst.pop_back(); }
+            } else if (ch == '[') {
+                bst.push_back(p);
+            } else if (ch == ']') {
+                if (!bst.empty()) { match[bst.back()] = p; bst.pop_back(); }
+            }
+        }
+    }
+    size_t no_close_paren_from = std::string::npos;
+    size_t cached_rp = std::string::npos;
     std::string o;
     char prev = 0;   /* last significant character emitted */
     for (size_t i = 0; i < e.size();) {
@@ -7602,47 +7622,24 @@ static std::string xsl_pattern_to_xpath(const std::string &e, const std::string 
         }
         if (c == '(' && prev == '/') {
             /* XSLPattern parenthesized step like root//(elem)[0] -> root//elem[position()=1] */
-            int dep = 1;
-            size_t j = i + 1;
-            while (j < e.size() && dep > 0) {
-                if (e[j] == '\'' || e[j] == '"') {
-                    size_t q = e.find(e[j], j + 1);
-                    if (q == std::string::npos) break;
-                    j = q + 1; continue;
-                }
-                if (e[j] == '(') dep++;
-                else if (e[j] == ')') dep--;
-                j++;
-            }
-            if (dep == 0) {
+            size_t rp = match[i];
+            if (rp != std::string::npos) {
                 bool sub_bad = false;
-                std::string inner = xsl_pattern_to_xpath(e.substr(i + 1, j - i - 2), ns, &sub_bad, depth + 1);
+                std::string inner = xsl_pattern_to_xpath(e.substr(i + 1, rp - i - 1), ns, &sub_bad, depth + 1);
                 if (sub_bad && bad) *bad = true;
                 o += inner;
-                i = j; prev = 'a';
+                i = rp + 1; prev = 'a';
                 continue;
             }
         }
         if (c == '[') {
             /* Find matching ']' for custom XSLPattern comparison/quantifier rewrite */
-            int dep = 1;
-            size_t rb = i + 1;
-            while (rb < e.size() && dep > 0) {
-                if (e[rb] == '\'' || e[rb] == '"') {
-                    size_t q = e.find(e[rb], rb + 1);
-                    if (q == std::string::npos) break;
-                    rb = q + 1; continue;
-                }
-                if (e[rb] == '[') dep++;
-                else if (e[rb] == ']') dep--;
-                rb++;
-            }
-            if (dep == 0) {
-                std::string pbody = e.substr(i + 1, rb - i - 2);
+            size_t rb_pos = match[i];
+            if (rb_pos != std::string::npos) {
                 std::string rewritten;
-                if (xsl_try_rewrite_cmp(pbody, ns, rewritten, bad, depth + 1)) {
+                if (xsl_try_rewrite_cmp(e, i + 1, rb_pos, match, ns, rewritten, bad, depth + 1)) {
                     o += "[" + rewritten + "]";
-                    i = rb; prev = ']';
+                    i = rb_pos + 1; prev = ']';
                     continue;
                 }
             }
@@ -7708,29 +7705,34 @@ static std::string xsl_pattern_to_xpath(const std::string &e, const std::string 
             if (func && (name == "attribute" || name == "element" || name == "pi" || name == "textnode" ||
                          name == "cdata" || name == "index" || name == "end" || name == "nodeName")) {
                 size_t rp = std::string::npos;
-                for (size_t s = k + 1; s < e.size(); s++) {
-                    if (e[s] == '\'' || e[s] == '"') {
-                        size_t q = e.find(e[s], s + 1);
-                        if (q == std::string::npos) break;
-                        s = q;
-                    } else if (e[s] == ')') { rp = s; break; }
+                if (cached_rp != std::string::npos && k + 1 <= cached_rp) {
+                    rp = cached_rp;
+                } else if (k + 1 < no_close_paren_from) {
+                    for (size_t s = k + 1; s < e.size(); s++) {
+                        if (e[s] == '\'' || e[s] == '"') {
+                            size_t q = e.find(e[s], s + 1);
+                            if (q == std::string::npos) break;
+                            s = q;
+                        } else if (e[s] == ')') { rp = s; break; }
+                    }
+                    if (rp == std::string::npos) no_close_paren_from = k + 1;
+                    else cached_rp = rp;
                 }
                 if (rp != std::string::npos) {
-                    std::string arg = e.substr(k + 1, rp - (k + 1));
-                    size_t a0 = 0, a1 = arg.size();
-                    while (a0 < a1 && isspace((unsigned char)arg[a0])) a0++;
-                    while (a1 > a0 && isspace((unsigned char)arg[a1 - 1])) a1--;
-                    arg = arg.substr(a0, a1 - a0);
-                    if (name == "index" && arg.empty()) { o += "(position()-1)"; i = rp + 1; prev = ')'; continue; }
-                    if (name == "end" && arg.empty()) { o += "(position()=last())"; i = rp + 1; prev = ')'; continue; }
-                    if (name == "nodeName" && arg.empty()) { o += "name()"; i = rp + 1; prev = ')'; continue; }
-                    if (name == "textnode" && arg.empty()) { o += "text()"; i = rp + 1; prev = ')'; continue; }
-                    if (name == "cdata" && arg.empty()) { o += "text()[nodeType()=4]"; i = rp + 1; prev = ')'; continue; }
-                    if (name == "attribute" || name == "element" || name == "pi") {
-                        bool quoted = arg.size() >= 2 && (arg.front() == '\'' || arg.front() == '"') &&
-                                      arg.find(arg.front(), 1) == arg.size() - 1;
-                        if (!arg.empty() && !quoted) { if (bad) *bad = true; return ""; }
-                        std::string inner = quoted ? arg.substr(1, arg.size() - 2) : "";
+                    size_t a0 = k + 1, a1 = rp;
+                    while (a0 < a1 && isspace((unsigned char)e[a0])) a0++;
+                    if (name == "index")         { if (a0 == a1) { o += "(position()-1)"; i = rp + 1; prev = ')'; continue; } }
+                    else if (name == "end")      { if (a0 == a1) { o += "(position()=last())"; i = rp + 1; prev = ')'; continue; } }
+                    else if (name == "nodeName") { if (a0 == a1) { o += "name()"; i = rp + 1; prev = ')'; continue; } }
+                    else if (name == "textnode") { if (a0 == a1) { o += "text()"; i = rp + 1; prev = ')'; continue; } }
+                    else if (name == "cdata")    { if (a0 == a1) { o += "text()[nodeType()=4]"; i = rp + 1; prev = ')'; continue; } }
+                    else { /* attribute / element / pi */
+                        while (a1 > a0 && isspace((unsigned char)e[a1 - 1])) a1--;
+                        size_t alen = a1 - a0;
+                        bool quoted = alen >= 2 && (e[a0] == '\'' || e[a0] == '"') &&
+                                      e.find(e[a0], a0 + 1) == a1 - 1;
+                        if (alen && !quoted) { if (bad) *bad = true; return ""; }
+                        std::string inner = quoted ? e.substr(a0 + 1, alen - 2) : "";
                         if (inner.find('\'') != std::string::npos || inner.find('"') != std::string::npos) {
                             if (bad) *bad = true;
                             return "";

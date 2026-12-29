@@ -20445,3 +20445,11 @@ src/mfsession.cpp                     ^test_h30_dshow_mf_base_1440\b
 src/dshow_base.cpp                    ^test_h30_dshow_mf_base_1440\b
 src/d2d1_ink.cpp                      ^test_h30_dshow_mf_base_1440\b
 tests/test_h30_dshow_mf_base_1440.c   ^test_h30_dshow_mf_base_1440\b
+# test_h32_scale_core_1440: Bug Hunt 32 P1/P2 Scaling core (file_path, esent, registry, crypt32, msxml, propsys)
+src/file_path.cpp                     ^test_h32_scale_core_1440\b
+src/esent.cpp                         ^test_h32_scale_core_1440\b
+src/registry.cpp                      ^test_h32_scale_core_1440\b
+src/crypt32.cpp                       ^test_h32_scale_core_1440\b
+src/msxml.cpp                         ^test_h32_scale_core_1440\b
+src/propsys.cpp                       ^test_h32_scale_core_1440\b
+tests/test_h32_scale_core_1440.c      ^test_h32_scale_core_1440\b
