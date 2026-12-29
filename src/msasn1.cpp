@@ -4771,21 +4771,49 @@ static WINAPI int tt_ASN1PERDecBit(ASN1decoding_t dec, ASN1uint32_t *out)
     if (!out || !tt_mem_writable(out, sizeof(ASN1uint32_t))) { dec->err = ASN1_ERR_BADARGS_; return 0; }
     return per_dec_get_bit(dec, out) ? 1 : 0;
 }
+static bool per_dec_bits_u64(ASN1decoding_t dec, uint64_t nbits, ASN1octet_t *out)
+{
+    if (!nbits) return true;
+    size_t nbytes = 0;
+    if (!per_bits_to_bytes(nbits, &nbytes)) { dec->err = ASN1_ERR_OVERFLOW_; return false; }
+    if (!out || !tt_mem_writable(out, nbytes)) { dec->err = ASN1_ERR_BADARGS_; return false; }
+    if (!per_dec_has_bits(dec, nbits)) return false;
+    if (dec->bit == 0) {
+        size_t full = (size_t)(nbits >> 3);
+        if (full) {
+            memcpy(out, dec->pos, full);
+            dec->pos += full;
+        }
+        uint32_t rem = (uint32_t)(nbits & 7ULL);
+        if (rem) {
+            out[full] = (ASN1octet_t)(*dec->pos & (uint8_t)(0xFFu << (8u - rem)));
+            dec->bit = rem;
+        }
+        dec->len = (ASN1uint32_t)(dec->pos - dec->buf);
+        return true;
+    }
+    memset(out, 0, nbytes);
+    size_t full = (size_t)(nbits >> 3);
+    uint32_t shift = dec->bit;
+    for (size_t b = 0; b < full; b++) {
+        uint8_t hi = dec->pos[0];
+        uint8_t lo = dec->pos[1];
+        out[b] = (ASN1octet_t)((hi << shift) | (lo >> (8u - shift)));
+        dec->pos++;
+    }
+    uint32_t rem = (uint32_t)(nbits & 7ULL);
+    for (uint32_t r = 0; r < rem; r++) {
+        ASN1uint32_t bit = 0;
+        if (!per_dec_get_bit(dec, &bit)) return false;
+        if (bit) out[full] |= (ASN1octet_t)(1u << (7u - r));
+    }
+    dec->len = (ASN1uint32_t)(dec->pos - dec->buf);
+    return true;
+}
 static WINAPI int tt_ASN1PERDecBits(ASN1decoding_t dec, ASN1uint32_t nbits, ASN1octet_t *out)
 {
     if (!valid_dec(dec)) return 0;
-    if (!nbits) return 1;
-    size_t nbytes = 0;
-    if (!per_bits_to_bytes(nbits, &nbytes)) { dec->err = ASN1_ERR_OVERFLOW_; return 0; }
-    if (!out || !tt_mem_writable(out, nbytes)) { dec->err = ASN1_ERR_BADARGS_; return 0; }
-    if (!per_dec_has_bits(dec, nbits)) return 0;
-    memset(out, 0, nbytes);
-    for (ASN1uint32_t i = 0; i < nbits; i++) {
-        ASN1uint32_t b = 0;
-        if (!per_dec_get_bit(dec, &b)) return 0;
-        if (b) out[i / 8u] |= (ASN1octet_t)(1u << (7u - (i & 7u)));
-    }
-    return 1;
+    return per_dec_bits_u64(dec, (uint64_t)nbits, out) ? 1 : 0;
 }
 static WINAPI int tt_ASN1PERDecBoolean(ASN1decoding_t dec, ASN1bool_t *out)
 {
@@ -5034,7 +5062,7 @@ static WINAPI int tt_ASN1PERDecFragmented(ASN1decoding_t dec, ASN1uint32_t *out_
     if (!per_dec_has_bits(dec, nbits)) return 0;
     ASN1octet_t *buf = nbytes ? (ASN1octet_t *)dec_alloc_impl(dec, nbytes) : nullptr;
     if (nbytes && !buf) return 0;
-    if (nbits && !tt_ASN1PERDecBits(dec, (ASN1uint32_t)nbits, buf)) { per_dec_free_on_err(dec, buf); return 0; }
+    if (nbits && !per_dec_bits_u64(dec, nbits, buf)) { per_dec_free_on_err(dec, buf); return 0; }
     *out_len = len; *out_buf = buf;
     return 1;
 }

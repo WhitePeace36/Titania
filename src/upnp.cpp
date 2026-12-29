@@ -625,6 +625,16 @@ public:
     HRESULT WINAPI StartAsyncFind(LONG lFindData) override
     {
         AsyncFindJob *job = nullptr;
+        /* H33-DLK-04: wake async_find_worker if caller terminates before job->ready is signaled. */
+        tt::UnwindUndo start_undo(nullptr, [](void *p) {
+            if (!p) return;
+            auto *j = static_cast<AsyncFindJob *>(p);
+            j->cancelled.store(true, std::memory_order_release);
+            tt_mutex_lock_plain(&j->start_mu);
+            j->ready = true;
+            pthread_cond_signal(&j->start_cv);
+            tt_mutex_unlock_plain(&j->start_mu);
+        }, /*at_end=*/true);
         {
             tt::ScopedLock l(mu_);
             auto it = jobs_.find(lFindData);
@@ -632,12 +642,14 @@ public:
             job = it->second;
             job->started = true;
             job->addref();
+            start_undo.held(job);
         }
         using get_tid_t = DWORD (WINAPI *)(HANDLE);
         static get_tid_t gtid = (get_tid_t)tt_builtin_lookup("kernel32", "GetThreadId");
         DWORD err = 0;
         HANDLE t = tt_thread_create_native((void *)async_find_worker, job, &err);
         if (!t) {
+            start_undo.end();
             {
                 tt::ScopedLock l(mu_);
                 auto it = jobs_.find(lFindData);
@@ -663,7 +675,9 @@ public:
             tt::ScopedLock sl(job->start_mu);
             job->ready = true;
             pthread_cond_signal(&job->start_cv);
+            start_undo.held(nullptr);
         }
+        start_undo.end();
         if (!keep) drain_job_off_lock(tid, t);
         return S_OK;
     }

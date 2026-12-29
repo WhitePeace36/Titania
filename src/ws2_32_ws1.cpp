@@ -1750,13 +1750,16 @@ static int class_info(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf, bool wi
 static WINAPI int tt_WSAGetServiceClassInfoW(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf) { return class_info(prov, id, len, buf, true); }
 static WINAPI int tt_WSAGetServiceClassInfoA(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf) { return class_info(prov, id, len, buf, false); }
 
+namespace tt_ws2 { bool ov_init_pending_locked(WSAOV *ov, bool has_cb, bool zero_high); }
 /* WSAProviderConfigChange: the catalogue never changes here; the first call makes the handle,
- * later ones wait (overlapped: stay pending) for a change that does not come */
+ * later ones wait (overlapped: stay pending in s->notes until CancelIo(Ex)/CloseHandle/thread exit) */
 static WINAPI int tt_WSAProviderConfigChange(HANDLE *h, WSAOV *ov, void *cb)
 {
     if (!h || !user_writable(h, sizeof *h)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (not_started()) return SOCKET_ERROR;
-    if (!*h) {
+    HANDLE cur = nullptr;
+    if (!tt_peek_ptr(h, &cur)) return fault();
+    if (!cur) {
         int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (fd < 0) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
         tt_object *o = tt_object_new(TT_OBJ_FILE);
@@ -1764,17 +1767,32 @@ static WINAPI int tt_WSAProviderConfigChange(HANDLE *h, WSAOV *ov, void *cb)
         o->u.file.fd = fd;
         o->u.file.overlapped = true;
         o->nt_busy = 1;
-        *h = tt_handle_alloc(o);
-        if (!*h) { tt_object_release(o); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+        if (!sock_new(o, 0, 0, 0)) { o->u.file.fd = -1; close(fd); tt_object_release(o); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+        tt::Ref hold(tt_object_try_ref(o) ? o : nullptr);
+        HANDLE nh = tt_handle_alloc(o);
+        if (!nh) { tt_object_release(o); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+        if (!tt_poke(h, nh)) { tt_handle_close_if(nh, hold.get()); return fault(); }
         return 0;
     }
+    tt::Ref o = tt::handle(cur, TT_OBJ_FILE);
+    tt_sock *s = o ? __atomic_load_n(&o->u.file.sock, __ATOMIC_ACQUIRE) : nullptr;
+    if (!o || !s) { set_wsa(WSA_INVALID_HANDLE); return SOCKET_ERROR; }
     if (ov) {
         if (!user_writable(ov, sizeof *ov)) return fault();
-        if (!cb) tt_overlapped_start(ov);
-        ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+        if (cb && !tt_code_callable(cb)) return fault();
+        sock_op *op = new_op(o.get(), ov, cb);
+        if (!op) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+        pthread_mutex_lock(&s->m);
+        if (s->closed) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSA_INVALID_HANDLE); return SOCKET_ERROR; }
+        if (!ov_init_pending_locked(ov, cb != nullptr, true)) {
+            pthread_mutex_unlock(&s->m); discard(op); return fault();
+        }
+        s->notes.push_back(op);
+        op_mark_busy(op);
+        pthread_mutex_unlock(&s->m);
         set_wsa(WSA_IO_PENDING); return SOCKET_ERROR;
     }
-    k32<DWORD (WINAPI *)(HANDLE, DWORD, BOOL)>("WaitForSingleObjectEx")(*h, 0xFFFFFFFF, TRUE);   /* alertable: an APC ends it */
+    k32<DWORD (WINAPI *)(HANDLE, DWORD, BOOL)>("WaitForSingleObjectEx")(cur, 0xFFFFFFFF, TRUE);   /* alertable: an APC ends it */
     set_wsa(WSAEINTR);
     return SOCKET_ERROR;
 }

@@ -7,8 +7,13 @@
  * any, or when its time is over (STATUS_TIMEOUT), it is cancelled, or its handle is closed. The handle it is issued on
  * is a socket or \Device\Afd itself, which is a socket object of no family here, so cancelling and closing it work alike.
  *
- * Locks: tt_sock.m -> afd_lock. afd_lock guards the list of polls and every socket's list of the polls watching it.
- * A completion runs without either.
+ * Locks (strictly non-nested):
+ *   - tt_sock.m: guards s->afd_polls, s->afd_main, s->afd_want, and each afd_ent's in_sock link on s.
+ *   - owner_shards[64].m: guards intrusive per-owner handle buckets (afd_cancel, \Device\Afd close).
+ *   - issuer_shards[64].m: guards intrusive per-issuer thread buckets (tt_afd_thread_exit, cancel_on_exit only).
+ *   - timer_lock: guards timed_heap and afd_next (timed polls only).
+ * Atomic afd_poll::claim (0 -> 1, paired with finishing_begin() before CAS) picks the single winner; detach_poll
+ * unlinks all remaining structures with no lock nesting before complete() runs.
  */
 #include "ws2_32_internal.h"
 #include "util/filetime.h"
@@ -27,25 +32,57 @@ struct poll_params { int64_t timeout; ULONG count; BYTE exclusive, pad[3]; };
 static_assert(sizeof(poll_params) == 16 && sizeof(poll_sock) == sizeof(ULONG_PTR) + 8);
 constexpr NTSTATUS STATUS_INVALID_PARAMETER = (NTSTATUS)0xC000000D;
 }
-struct tt_ws2::afd_ent { tt_ws2::afd_poll *p; tt_object *o; ULONG_PTR h; int mask, flags, status; afd_ent *next; };
+struct tt_ws2::afd_ent { tt_ws2::afd_poll *p; tt_object *o; ULONG_PTR h; int mask, flags, status; afd_ent *next; bool in_sock; bool detached; };
 struct tt_ws2::afd_poll {
     void *ov; tt_object *owner;            /* the request and the handle it was issued on (a reference) */
     uint64_t issuer;                       /* tt_issuer(): CancelIo + synchronous thread-exit cancellation */
     void *out; poll_params head;
     uint64_t deadline;                     /* CLOCK_MONOTONIC ns, 0: none */
     size_t n; afd_ent *e;
-    bool linked;                           /* in the list: whoever takes it out (afd_lock) completes it */
+    uint32_t claim;                        /* atomic: 0 = live, 1 = claimed by single winner */
+    int32_t refs;                          /* atomic: 2 while afd_poll_ioctl registers, 1 for winner */
     bool cancel_on_exit;                   /* true unless IOCP + apc_context + !event (Windows async thread-exit rule) */
     uint8_t done_mode;                     /* 0: normal, 1: IOCP-only cancel (keep IOSB), 2: silent abandon */
-    DWORD status; afd_poll *next, *prev;
+    DWORD status;
+    bool in_owner, owner_detached;
+    bool in_issuer, issuer_detached;
+    bool timer_detached;
+    afd_poll *owner_next, *owner_prev;
+    afd_poll *issuer_next, *issuer_prev;
     size_t heap_idx;                       /* index in timed_heap, SIZE_MAX if untimed/unlinked */
     afd_ent inline_ent;                    /* inline entry when n == 1 (avoids 2nd heap alloc) */
 };
 namespace {
-pthread_mutex_t afd_lock = PTHREAD_MUTEX_INITIALIZER;
-afd_poll *polls;
-std::vector<afd_poll *> timed_heap;        /* min-heap of linked timed polls by deadline (afd_lock) */
-uint32_t afd_exit_watch;                   /* atomic count of linked polls with cancel_on_exit */
+constexpr size_t AFD_SHARDS = 64;
+constexpr size_t OWNER_BUCKETS = 64;
+constexpr size_t ISSUER_BUCKETS = 16;
+struct alignas(64) afd_owner_shard {
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t count = 0;                    /* atomic: active polls in this shard */
+    afd_poll *buckets[OWNER_BUCKETS] = {};
+};
+struct alignas(64) afd_issuer_shard {
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t count = 0;                    /* atomic: active cancel_on_exit polls in this shard */
+    afd_poll *buckets[ISSUER_BUCKETS] = {};
+};
+afd_owner_shard owner_shards[AFD_SHARDS];
+afd_issuer_shard issuer_shards[AFD_SHARDS];
+alignas(64) pthread_mutex_t timer_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<afd_poll *> timed_heap;        /* min-heap of live timed polls by deadline (timer_lock) */
+uint32_t afd_exit_watch;                   /* atomic count of active polls with cancel_on_exit */
+
+static inline size_t owner_hash(const tt_object *o)
+{
+    uintptr_t v = (uintptr_t)o;
+    v ^= v >> 16;
+    v *= (uintptr_t)0x9E3779B9u;
+    return (size_t)(v ^ (v >> 16));
+}
+static inline size_t owner_shard_idx(const tt_object *o) { return owner_hash(o) & (AFD_SHARDS - 1); }
+static inline size_t owner_bucket_idx(const tt_object *o) { return (owner_hash(o) >> 6) & (OWNER_BUCKETS - 1); }
+static inline size_t issuer_shard_idx(uint64_t issuer) { return (size_t)(issuer & (AFD_SHARDS - 1)); }
+static inline size_t issuer_bucket_idx(uint64_t issuer) { return (size_t)((issuer >> 6) & (ISSUER_BUCKETS - 1)); }
 }
 uint64_t tt_ws2::afd_next;                 /* atomic: the earliest deadline, 0: none (the reactor's timeout) */
 
@@ -86,7 +123,9 @@ static int afd_flags(tt_sock *s, int *status, int *rev_out = nullptr)
         return P_CONNECT_ERR;
     }
     pollfd pf = { fd, POLLIN | POLLPRI | POLLOUT | POLLRDHUP, 0 };
-    if (poll(&pf, 1, 0) < 0) return 0;
+    int pr;
+    do { pr = poll(&pf, 1, 0); } while (pr < 0 && errno == EINTR);
+    if (pr < 0) return 0;
     int r = pf.revents;
     if (rev_out) *rev_out = r;
     if (s->state == ST_LISTENING) return (r & POLLIN) || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0 ? P_ACCEPT : 0;
@@ -104,11 +143,12 @@ static int afd_flags(tt_sock *s, int *status, int *rev_out = nullptr)
     bool reset = s->dead || s->peek_err != 0 || __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE) != 0;
     if (r & (POLLIN | POLLERR | POLLHUP | POLLRDHUP)) {
         char c;
-        ssize_t k = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        ssize_t k;
+        do { k = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT); } while (k < 0 && errno == EINTR);
         if (k > 0) {
             f |= P_READ;
             if (r & POLLERR) reset = true;
-        } else if (k < 0 && errno != EAGAIN && errno != EINTR) {
+        } else if (k < 0 && errno != EAGAIN) {
             int e = errno;
             note_stream_rst(s, e);
             if (!s->peek_err) s->peek_err = e;
@@ -130,7 +170,7 @@ static int afd_flags(tt_sock *s, int *status, int *rev_out = nullptr)
     }
     return r & POLLOUT ? f | P_WRITE : f;
 }
-/* afd_lock held: what the reactor has to watch for the polls on a socket (precise bits to avoid spinning on idle sockets) */
+/* s->m held: what the reactor has to watch for the polls on a socket (precise bits to avoid spinning on idle sockets) */
 static void want_locked(tt_sock *s)
 {
     uint32_t w = 0;
@@ -143,13 +183,45 @@ static void want_locked(tt_sock *s)
     }
     __atomic_store_n(&s->afd_want, w, __ATOMIC_RELEASE);
 }
-static void unlink_ent(afd_ent *e)
+/* s->m held */
+static void unlink_ent_locked(tt_sock *s, afd_ent *e)
 {
-    tt_sock *s = e->o ? e->o->u.file.sock : nullptr;
-    if (!s) return;
+    if (!e->in_sock) return;
+    e->in_sock = false;
     for (afd_ent **p = &s->afd_polls; *p; p = &(*p)->next) if (*p == e) { *p = e->next; break; }
+    e->next = nullptr;
     if (s->afd_main == e->p) s->afd_main = nullptr;
     want_locked(s);
+}
+/* Atomically claim a poll; publishes finishing_begin() before CAS so concurrent cancel/exit drains cleanly. */
+static bool claim_poll(afd_poll *p)
+{
+    finishing_begin();
+    uint32_t expected = 0;
+    if (__atomic_compare_exchange_n(&p->claim, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return true;
+    finishing_end();
+    return false;
+}
+static void owner_unlink_locked(afd_owner_shard &sh, afd_poll *p)
+{
+    if (!p->in_owner) return;
+    p->in_owner = false;
+    size_t b = owner_bucket_idx(p->owner);
+    if (p->owner_prev) p->owner_prev->owner_next = p->owner_next; else sh.buckets[b] = p->owner_next;
+    if (p->owner_next) p->owner_next->owner_prev = p->owner_prev;
+    p->owner_prev = p->owner_next = nullptr;
+    __atomic_sub_fetch(&sh.count, 1u, __ATOMIC_RELEASE);
+}
+static void issuer_unlink_locked(afd_issuer_shard &sh, afd_poll *p)
+{
+    if (!p->in_issuer) return;
+    p->in_issuer = false;
+    size_t b = issuer_bucket_idx(p->issuer);
+    if (p->issuer_prev) p->issuer_prev->issuer_next = p->issuer_next; else sh.buckets[b] = p->issuer_next;
+    if (p->issuer_next) p->issuer_next->issuer_prev = p->issuer_prev;
+    p->issuer_prev = p->issuer_next = nullptr;
+    __atomic_sub_fetch(&sh.count, 1u, __ATOMIC_RELEASE);
 }
 static void heap_swap(size_t a, size_t b)
 {
@@ -202,18 +274,36 @@ static void timed_erase_locked(afd_poll *p)
     }
     __atomic_store_n(&afd_next, timed_heap.empty() ? 0 : timed_heap[0]->deadline, __ATOMIC_RELEASE);
 }
-/* afd_lock held: out of every list, to be completed with this status once no lock is held */
-static void take_locked(afd_poll *p, DWORD status, std::vector<afd_poll *> &out)
+/* no lock held: detach a claimed poll from every remaining index and socket before completing/freeing */
+static void detach_poll(afd_poll *p)
 {
-    if (!p->linked) return;
-    p->linked = false; p->status = status;
-    /* publish finishing before unlinking polls so afd_cancel/afd_thread_exit cannot race ahead of wait_reactor_finishing */
-    finishing_begin();
-    if (p->prev) p->prev->next = p->next; else __atomic_store_n(&polls, p->next, __ATOMIC_RELEASE);
-    if (p->next) p->next->prev = p->prev;
-    for (size_t i = 0; i < p->n; i++) unlink_ent(&p->e[i]);
-    if (p->heap_idx != SIZE_MAX) timed_erase_locked(p);
-    out.push_back(p);
+    for (size_t i = 0; i < p->n; i++) {
+        afd_ent &ent = p->e[i];
+        if (ent.detached) continue;
+        tt_sock *s = ent.o ? ent.o->u.file.sock : nullptr;
+        if (!s) continue;
+        pthread_mutex_lock(&s->m);
+        unlink_ent_locked(s, &ent);
+        pthread_mutex_unlock(&s->m);
+        ent.detached = true;
+    }
+    if (!p->owner_detached) {
+        afd_owner_shard &sh = owner_shards[owner_shard_idx(p->owner)];
+        tt::ScopedLock l(sh.m);
+        owner_unlink_locked(sh, p);
+        p->owner_detached = true;
+    }
+    if (p->cancel_on_exit && !p->issuer_detached) {
+        afd_issuer_shard &sh = issuer_shards[issuer_shard_idx(p->issuer)];
+        tt::ScopedLock l(sh.m);
+        issuer_unlink_locked(sh, p);
+        p->issuer_detached = true;
+    }
+    if (p->deadline && !p->timer_detached) {
+        tt::ScopedLock l(timer_lock);
+        timed_erase_locked(p);
+        p->timer_detached = true;
+    }
 }
 static void free_poll(afd_poll *p)
 {
@@ -222,17 +312,21 @@ static void free_poll(afd_poll *p)
     if (p->e != &p->inline_ent) free(p->e);
     delete p;
 }
+static inline void poll_release(afd_poll *p)
+{
+    if (__atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0) free_poll(p);
+}
 /* any thread, no lock held */
 static void complete(afd_poll *p, bool sync)
 {
     if (p->done_mode == 1 && tt_is_nt_req(p->ov)) {
         tt_nt_req_complete_iocp_only(p->owner, (tt_nt_req *)p->ov, p->status, 0);
-        free_poll(p);
+        poll_release(p);
         return;
     }
     if (p->done_mode == 2 && tt_is_nt_req(p->ov)) {
         tt_nt_req_abandon((tt_nt_req *)p->ov);
-        free_poll(p);
+        poll_release(p);
         return;
     }
     ULONG_PTR len = 0;
@@ -251,12 +345,13 @@ static void complete(afd_poll *p, bool sync)
         }
     }
     tt_overlapped_complete(p->owner, p->ov, p->status, len, sync);
-    free_poll(p);
+    poll_release(p);
 }
 void tt_ws2::afd_finish(std::vector<afd_poll *> &v)
 {
     if (v.empty()) return;
     for (afd_poll *p : v) {
+        detach_poll(p);
         bool coe = p->cancel_on_exit;
         complete(p, false);
         if (coe) __atomic_sub_fetch(&afd_exit_watch, 1, __ATOMIC_RELEASE);
@@ -265,17 +360,21 @@ void tt_ws2::afd_finish(std::vector<afd_poll *> &v)
     v.clear();
 }
 
+/* s->m held: no global lock needed on readiness */
 static void afd_ready_flags(tt_sock *s, int f, int status, int rev, uint32_t ev, std::vector<afd_poll *> &out)
 {
     size_t before = out.size();
     if (f) {
-        tt::ScopedLock l(afd_lock);
         for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
             nx = e->next;
             if (!(f & e->mask)) continue;
+            afd_poll *p = e->p;
+            if (!claim_poll(p)) continue;
             e->flags = f & e->mask; e->status = status;
-            while (nx && nx->p == e->p) nx = nx->next;   /* the same socket multiple times in one poll: take_locked unlinks all */
-            take_locked(e->p, 0, out);
+            p->status = 0;
+            e->detached = true;
+            unlink_ent_locked(s, e);
+            out.push_back(p);
         }
     }
     if (ev && out.size() == before) {
@@ -303,9 +402,17 @@ int tt_ws2::afd_timeouts(std::vector<afd_poll *> &out)
         uint64_t d = (next - now + 999999) / 1000000;
         return d > 0x7FFFFFFF ? 0x7FFFFFFF : (int)d;
     }
-    tt::ScopedLock l(afd_lock);
-    while (!timed_heap.empty() && timed_heap[0]->deadline <= now)
-        take_locked(timed_heap[0], 0x102 /* STATUS_TIMEOUT */, out);
+    tt::ScopedLock l(timer_lock);
+    while (!timed_heap.empty() && timed_heap[0]->deadline <= now) {
+        afd_poll *p = timed_heap[0];
+        bool won = claim_poll(p);
+        timed_erase_locked(p);
+        if (won) {
+            p->timer_detached = true;
+            p->status = 0x102 /* STATUS_TIMEOUT */;
+            out.push_back(p);
+        }
+    }
     uint64_t t = timed_heap.empty() ? 0 : timed_heap[0]->deadline;
     if (!t) return -1;
     uint64_t d = t <= now ? 0 : (t - now + 999999) / 1000000;
@@ -315,29 +422,49 @@ int tt_ws2::afd_timeouts(std::vector<afd_poll *> &out)
 void tt_afd_thread_exit(uint64_t issuer_serial)
 {
     if (!issuer_serial || !__atomic_load_n(&afd_exit_watch, __ATOMIC_ACQUIRE)) return;
+    afd_issuer_shard &sh = issuer_shards[issuer_shard_idx(issuer_serial)];
+    if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) {
+        wait_reactor_finishing();
+        return;
+    }
     std::vector<afd_poll *> out;
     {
-        tt::ScopedLock l(afd_lock);
-        for (afd_poll *p = polls, *nx; p; p = nx) {
-            nx = p->next;
-            if (p->cancel_on_exit && p->issuer == issuer_serial) take_locked(p, S_CANCELLED, out);
+        tt::ScopedLock l(sh.m);
+        size_t b = issuer_bucket_idx(issuer_serial);
+        for (afd_poll *p = sh.buckets[b], *nx; p; p = nx) {
+            nx = p->issuer_next;
+            if (p->cancel_on_exit && p->issuer == issuer_serial && claim_poll(p)) {
+                issuer_unlink_locked(sh, p);
+                p->issuer_detached = true;
+                p->status = S_CANCELLED;
+                out.push_back(p);
+            }
         }
     }
     afd_finish(out);
     wait_reactor_finishing();
 }
+static void afd_cancel_owner(tt_object *o, void *ov, tt_thread *only, std::vector<afd_poll *> &out)
+{
+    afd_owner_shard &sh = owner_shards[owner_shard_idx(o)];
+    if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock l(sh.m);
+    size_t b = owner_bucket_idx(o);
+    for (afd_poll *p = sh.buckets[b], *nx; p; p = nx) {
+        nx = p->owner_next;
+        if (p->owner == o && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && claim_poll(p)) {
+            owner_unlink_locked(sh, p);
+            p->owner_detached = true;
+            p->status = S_CANCELLED;
+            out.push_back(p);
+        }
+    }
+}
 /* the polls issued on a handle (CancelIo(Ex), or its last close: all) */
 bool tt_ws2::afd_cancel(tt_object *o, void *ov, tt_thread *only)
 {
-    if (!__atomic_load_n(&polls, __ATOMIC_ACQUIRE)) return false;
     std::vector<afd_poll *> out;
-    {
-        tt::ScopedLock l(afd_lock);
-        for (afd_poll *p = polls, *nx; p; p = nx) {
-            nx = p->next;
-            if (p->owner == o && (!ov || p->ov == ov) && (!only || p->issuer == only->serial)) take_locked(p, S_CANCELLED, out);
-        }
-    }
+    afd_cancel_owner(o, ov, only, out);
     bool any = !out.empty();
     afd_finish(out);
     return any;
@@ -345,28 +472,50 @@ bool tt_ws2::afd_cancel(tt_object *o, void *ov, tt_thread *only)
 /* s->m held: arming the socket failed: the polls watching it end with the error */
 void tt_ws2::afd_failed(tt_sock *s, DWORD status, std::vector<afd_poll *> &out)
 {
-    tt::ScopedLock l(afd_lock);
-    while (afd_ent *e = s->afd_polls) take_locked(e->p, status, out);
+    for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
+        nx = e->next;
+        afd_poll *p = e->p;
+        bool won = claim_poll(p);
+        if (won) {
+            e->detached = true;
+            p->status = status;
+        }
+        unlink_ent_locked(s, e);
+        if (won) out.push_back(p);
+    }
 }
 /* s->m held: the socket is closed under the polls watching it */
 void tt_ws2::afd_closed(tt_sock *s, std::vector<afd_poll *> &out)
 {
-    tt::ScopedLock l(afd_lock);
-    while (afd_ent *e = s->afd_polls) {
-        e->flags = P_CLOSE;
-        take_locked(e->p, 0, out);
+    for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
+        nx = e->next;
+        afd_poll *p = e->p;
+        bool won = claim_poll(p);
+        if (won) {
+            e->detached = true;
+            e->flags = P_CLOSE;
+            p->status = 0;
+        }
+        unlink_ent_locked(s, e);
+        if (won) out.push_back(p);
     }
 }
 /* s->m held: this process closed its last handle while another process still holds the socket */
 void tt_ws2::afd_close_shared(tt_sock *s, tt_object *owner, std::vector<afd_poll *> &out)
 {
-    tt::ScopedLock l(afd_lock);
-    while (afd_ent *e = s->afd_polls) {
+    for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
+        nx = e->next;
         afd_poll *p = e->p;
-        bool iocp_only = (p->owner == owner && tt_is_nt_req(p->ov) && owner->port != nullptr &&
-                          ((tt_nt_req *)p->ov)->ctx != nullptr && ((tt_nt_req *)p->ov)->ev == nullptr);
-        p->done_mode = iocp_only ? 1 : 2;
-        take_locked(p, S_CANCELLED, out);
+        bool won = claim_poll(p);
+        if (won) {
+            e->detached = true;
+            bool iocp_only = (p->owner == owner && tt_is_nt_req(p->ov) && owner->port != nullptr &&
+                              ((tt_nt_req *)p->ov)->ctx != nullptr && ((tt_nt_req *)p->ov)->ev == nullptr);
+            p->done_mode = iocp_only ? 1 : 2;
+            p->status = S_CANCELLED;
+        }
+        unlink_ent_locked(s, e);
+        if (won) out.push_back(p);
     }
 }
 static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG inl, void *out, ULONG outl, DWORD *err)
@@ -437,7 +586,8 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     bool keep_on_exit = (o->port != nullptr && r->ctx != nullptr && r->ev == nullptr);
     uint64_t issuer = tt_issuer();
     bool cancel_on_exit = !keep_on_exit && issuer != 0;
-    afd_poll *p = new (std::nothrow) afd_poll{ &r->ov, o, issuer, out, h, 0, h.count, nullptr, false, cancel_on_exit, 0, 0, nullptr, nullptr, SIZE_MAX, {} };
+    afd_poll *p = new (std::nothrow) afd_poll{ &r->ov, o, issuer, out, h, 0, h.count, nullptr, 0, 2, cancel_on_exit, 0, 0,
+                                               false, false, false, false, false, nullptr, nullptr, nullptr, nullptr, SIZE_MAX, {} };
     if (!p) return (NTSTATUS)0xC000009A;
     if (h.count == 1) {
         p->e = &p->inline_ent;
@@ -447,7 +597,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     }
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     for (ULONG i = 0; i < h.count; i++) {
-        p->e[i] = { p, items[i].o, items[i].h, items[i].mask, 0, 0, nullptr };
+        p->e[i] = { p, items[i].o, items[i].h, items[i].mask, 0, 0, nullptr, false, false };
         __atomic_add_fetch(&items[i].o->refs, 1, __ATOMIC_ACQ_REL);   /* 2nd ref: p->e[i] owns 1, arm loop below owns 1 */
     }
     if (h.timeout != INT64_MAX) {
@@ -457,36 +607,78 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     std::vector<afd_poll *> done;
     bool wake = false;
     __atomic_store_n(&r->ov.Internal, (ULONG_PTR)0x103 /* STATUS_PENDING */, __ATOMIC_RELEASE);
+    if (p->cancel_on_exit) __atomic_add_fetch(&afd_exit_watch, 1, __ATOMIC_ACQ_REL);
     {
-        tt::ScopedLock l(afd_lock);
-        p->linked = true;
-        p->next = polls; if (polls) polls->prev = p;
-        __atomic_store_n(&polls, p, __ATOMIC_RELEASE);
-        for (ULONG i = 0; i < h.count; i++) {
-            tt_sock *s = p->e[i].o->u.file.sock;
-            /* a socket's first exclusive poll ends when the next exclusive one comes */
-            if (s->afd_main && s->afd_main != p && s->afd_main->head.exclusive && h.exclusive) take_locked(s->afd_main, 0, done);
-            if (!s->afd_main) s->afd_main = p;
-            p->e[i].next = s->afd_polls; s->afd_polls = &p->e[i];
-            want_locked(s);
+        afd_owner_shard &sh = owner_shards[owner_shard_idx(o)];
+        tt::ScopedLock l(sh.m);
+        size_t b = owner_bucket_idx(o);
+        p->owner_next = sh.buckets[b];
+        if (sh.buckets[b]) sh.buckets[b]->owner_prev = p;
+        sh.buckets[b] = p;
+        p->in_owner = true;
+        __atomic_add_fetch(&sh.count, 1u, __ATOMIC_RELEASE);
+    }
+    if (p->cancel_on_exit) {
+        afd_issuer_shard &sh = issuer_shards[issuer_shard_idx(issuer)];
+        tt::ScopedLock l(sh.m);
+        if (__atomic_load_n(&p->claim, __ATOMIC_ACQUIRE) == 0) {
+            size_t b = issuer_bucket_idx(issuer);
+            p->issuer_next = sh.buckets[b];
+            if (sh.buckets[b]) sh.buckets[b]->issuer_prev = p;
+            sh.buckets[b] = p;
+            p->in_issuer = true;
+            __atomic_add_fetch(&sh.count, 1u, __ATOMIC_RELEASE);
         }
-        if (p->cancel_on_exit) __atomic_add_fetch(&afd_exit_watch, 1, __ATOMIC_ACQ_REL);
-        if (p->deadline) {
+    }
+    if (p->deadline) {
+        tt::ScopedLock l(timer_lock);
+        if (__atomic_load_n(&p->claim, __ATOMIC_ACQUIRE) == 0) {
             uint64_t prev_next = afd_next;
             timed_push_locked(p);
             if (!prev_next || p->deadline < prev_next) wake = true;
         }
     }
-    /* (level-triggered from here: what happened since the look above arrives as soon as the fd is armed) */
+    /* (level-triggered from here: link each socket under its own s->m, re-check readiness, and arm) */
     for (ULONG i = 0; i < h.count; i++) {
         tt_object *so = items[i].o;
         tt_sock *s = so->u.file.sock;
         pthread_mutex_lock(&s->m);
-        if (s->closed) {
-            if (__atomic_load_n(&s->dup_other_proc, __ATOMIC_ACQUIRE)) afd_close_shared(s, so, done);
-            else afd_closed(s, done);
+        if (__atomic_load_n(&p->claim, __ATOMIC_ACQUIRE) != 0) {
+            pthread_mutex_unlock(&s->m);
+        } else if (s->closed) {
+            if (claim_poll(p)) {
+                if (__atomic_load_n(&s->dup_other_proc, __ATOMIC_ACQUIRE)) {
+                    bool iocp_only = (p->owner == so && tt_is_nt_req(p->ov) && so->port != nullptr &&
+                                      ((tt_nt_req *)p->ov)->ctx != nullptr && ((tt_nt_req *)p->ov)->ev == nullptr);
+                    p->done_mode = iocp_only ? 1 : 2;
+                    p->status = S_CANCELLED;
+                } else {
+                    p->e[i].flags = P_CLOSE;
+                    p->status = 0;
+                }
+                done.push_back(p);
+            }
             pthread_mutex_unlock(&s->m);
         } else {
+            /* a socket's first exclusive poll ends when the next exclusive one comes */
+            if (s->afd_main && s->afd_main != p && s->afd_main->head.exclusive && h.exclusive) {
+                afd_poll *old = s->afd_main;
+                if (claim_poll(old)) {
+                    for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
+                        nx = e->next;
+                        if (e->p == old) { e->detached = true; unlink_ent_locked(s, e); }
+                    }
+                    old->status = 0;
+                    done.push_back(old);
+                } else {
+                    s->afd_main = nullptr;
+                }
+            }
+            if (!s->afd_main) s->afd_main = p;
+            p->e[i].next = s->afd_polls;
+            s->afd_polls = &p->e[i];
+            p->e[i].in_sock = true;
+            want_locked(s);
             s->afd_mute = 0;
             int st = 0, rev = 0;
             int f = afd_flags(s, &st, &rev);
@@ -497,14 +689,15 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         tt_object_release(so);
     }
     /* if \Device\Afd's last handle closed concurrently while linking, cancel the poll now */
-    if (o->u.file.sock && !o->u.file.sock->type && __atomic_load_n(&o->u.file.sock->closed, __ATOMIC_SEQ_CST)) {
-        tt::ScopedLock l(afd_lock);
-        for (afd_poll *q = polls, *nx; q; q = nx) {
-            nx = q->next;
-            if (q->owner == o) take_locked(q, S_CANCELLED, done);
-        }
+    if (o->u.file.sock && !o->u.file.sock->type && __atomic_load_n(&o->u.file.sock->closed, __ATOMIC_SEQ_CST))
+        afd_cancel_owner(o, nullptr, nullptr, done);
+    poll_release(p);
+    if (wake) {
+        uint64_t one = 1;
+        ssize_t w;
+        do { w = write(ep_wake, &one, 8); } while (w < 0 && errno == EINTR);
+        (void)w;
     }
-    if (wake) { uint64_t one = 1; ssize_t w = write(ep_wake, &one, 8); (void)w; }
     afd_finish(done);
     *err = 997;
     return 0x103;
@@ -685,7 +878,9 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
             /* without AFD_OVERLAPPED a non-blocking socket says at once that it would have to wait */
             if (!(x.afd & 2) && r.s->nonblock) {
                 pollfd pf = { r.fd, (short)(fn == A_SEND ? POLLOUT : fl & MSG_OOB ? POLLPRI : POLLIN), 0 };
-                if (poll(&pf, 1, 0) == 0) { st = (NTSTATUS)0xC00000A3; break; }   /* STATUS_DEVICE_NOT_READY */
+                int pr;
+                do { pr = poll(&pf, 1, 0); } while (pr < 0 && errno == EINTR);
+                if (pr == 0) { st = (NTSTATUS)0xC00000A3; break; }   /* STATUS_DEVICE_NOT_READY */
             }
             int k = fn == A_RECV ? submit_recv_ov(r.o.get(), r.s, x.bufs, x.n, fl, nullptr, nullptr, nullptr, (WSAOV *)&q->ov, nullptr, &n)
                                  : submit_send_ov(r.o.get(), r.s, x.bufs, x.n, fl | MSG_NOSIGNAL, nullptr, 0, nullptr, 0, (WSAOV *)&q->ov, nullptr, &n);

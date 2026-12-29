@@ -690,9 +690,12 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class
         if (!si.In.ThreadHandle) return ST_INVALID_HANDLE;
         if ((LONG_PTR)si.In.ThreadHandle != -2) {
             if (is_pseudo_handle(si.In.ThreadHandle)) return ST_OBJECT_TYPE_MISMATCH;
-            tt::Ref tr = tt::handle(si.In.ThreadHandle, 0);
+            DWORD trights = 0;
+            tt::Ref tr = tt_ref_rights(si.In.ThreadHandle, 0, &trights);
             if (!tr) return ST_INVALID_HANDLE;
             if (tr->type != TT_OBJ_THREAD) return ST_OBJECT_TYPE_MISMATCH;
+            if (!tt_rights_any(trights, 0x0040u /* THREAD_QUERY_INFORMATION */ | 0x0800u /* THREAD_QUERY_LIMITED_INFORMATION */))
+                return ST_ACCESS_DENIED;
         }
         if (port_h) {
             std::shared_ptr<PortChannel> ch;

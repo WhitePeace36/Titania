@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "fingerprint.h"
 #include "http.h"
 #include "orpc.h"
 #include "util/ascii.h"
@@ -19,6 +20,7 @@
 #include "util/crc32.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/file_url.h"
 #include "util/filetime.h"
 #include "util/flock_ns.h"
@@ -375,6 +377,17 @@ static bool bits_pid_alive(uint32_t opid)
     return rp[2] != 'Z' && rp[2] != 'X';
 }
 
+static void bits_sync_dir(const std::string &dir)
+{
+    int dfd;
+    do dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    while (dfd < 0 && errno == EINTR);
+    if (dfd >= 0) {
+        (void)tt_fd_sync(dfd, false);
+        close(dfd);
+    }
+}
+
 static bool bits_unpersist_job(const GUID &id)
 {
     std::string dir = bits_store_dir();
@@ -382,7 +395,8 @@ static bool bits_unpersist_job(const GUID &id)
     tt::ScopedFlockFd fl;
     if (!bits_lock_store(dir, fl)) return false;
     std::string final_p = dir + "/" + tt_guid_format_a(id, false, false) + ".job";
-    return unlink(final_p.c_str()) == 0 || errno == ENOENT;
+    if (unlink(final_p.c_str()) == 0) { bits_sync_dir(dir); return true; }
+    return errno == ENOENT;
 }
 
 struct NotifyRef {
@@ -687,6 +701,7 @@ static bool bits_write_job_file_locked(const std::string &dir, const GUID &id, c
     while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     bool ok = tt_write_all_fd(fd, buf.data(), buf.size());
+    if (ok && tt_fd_sync(fd, false) != 0) ok = false;
     struct stat st{};
     if (ok && out_st && fstat(fd, &st) != 0) memset(&st, 0, sizeof(st));
     if (close(fd) != 0) ok = false;
@@ -694,6 +709,7 @@ static bool bits_write_job_file_locked(const std::string &dir, const GUID &id, c
         unlink(tmp_p.c_str());
         return false;
     }
+    bits_sync_dir(dir);
     if (out_st) *out_st = st;
     return true;
 }
@@ -712,8 +728,10 @@ static bool bits_persist_job_data(JobData &job, bool claim_owner)
         terminal = is_terminal(job.state);
     }
     std::string final_p = dir + "/" + tt_guid_format_a(id, false, false) + ".job";
-    if (terminal)
-        return unlink(final_p.c_str()) == 0 || errno == ENOENT;
+    if (terminal) {
+        if (unlink(final_p.c_str()) == 0) { bits_sync_dir(dir); return true; }
+        return errno == ENOENT;
+    }
     JobData disk;
     bool disk_owner_dead = false, disk_missing = false;
     bool has_disk = bits_read_job_file(final_p, id, disk, &disk_owner_dead, &disk_missing);
@@ -743,8 +761,10 @@ static bool bits_persist_job_data(JobData &job, bool claim_owner)
             if (!bits_serialize_job_locked(staged, buf)) return false;
         }
     }
-    if (terminal)
-        return unlink(final_p.c_str()) == 0 || errno == ENOENT;
+    if (terminal) {
+        if (unlink(final_p.c_str()) == 0) { bits_sync_dir(dir); return true; }
+        return errno == ENOENT;
+    }
     struct stat st{};
     if (!bits_write_job_file_locked(dir, id, buf, &st)) return false;
     {
@@ -1496,7 +1516,9 @@ public:
     {
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
         *pVal = nullptr;
-        return dup_cotask_u16(u"S-1-5-21-0-0-0-1000", pVal);
+        std::string sid = tt_fp::user_sid_string();
+        std::u16string sid16(sid.begin(), sid.end());
+        return dup_cotask_u16(sid16, pVal);
     }
     HRESULT WINAPI SetDisplayName(LPCWSTR Val) override
     {

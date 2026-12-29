@@ -2085,7 +2085,7 @@ void part_destroy(void *p)
 bool part_sd_allows(tt_object *o, DWORD access, DWORD *rights)
 {
     DWORD granted = 0;
-    if (!o->sd) return true;
+    if (!__atomic_load_n(&o->sd, __ATOMIC_ACQUIRE)) return true;
     if (tt_object_access_check(o, access, false, &granted)) return false;
     if (access & 0x02000000u /* MAXIMUM_ALLOWED */) *rights = granted ? granted : 0x00800000u;
     return true;
@@ -3186,12 +3186,15 @@ static WINAPI NTSTATUS tt_NtOpenPartition(HANDLE *out_handle, DWORD desired_acce
     }
     bool ci = (poa.oa.Attributes & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
     std::u16string key_ci = part_norm_name(name, true);
+    if ((desired_access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     DWORD granted = map_part_access(desired_access);
 
     const bool inherit = (poa.oa.Attributes & OBJ_INHERIT) != 0;
     if (key_ci == u"\\kernelobjects\\memorypartition0") {
         tt_object *sys_o = get_system_partition();
         if (!sys_o) return ST_NO_MEMORY;
+        if (!part_sd_allows(sys_o, desired_access, &granted)) return ST_ACCESS_DENIED;
         __atomic_add_fetch(&sys_o->refs, 2, __ATOMIC_ACQ_REL);
         HANDLE h = tt_handle_alloc_flags_access(sys_o, inherit ? 1u : 0u, granted);
         if (!h) { tt_object_release(sys_o); tt_object_release(sys_o); return ST_NO_MEMORY; }

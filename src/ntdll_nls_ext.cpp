@@ -10,6 +10,7 @@
 #include "util/dos_wild.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/sd_probe.h"
 #include "util/sid.h"
 #include "nt_internal.h"
 #include "codepage.h"
@@ -1524,13 +1525,14 @@ static WINAPI NTSTATUS tt_RtlStringFromGUIDEx(const void *guid, UNICODE_STRING *
 static WINAPI NTSTATUS tt_RtlLengthSidAsUnicodeString(const void *sid, ULONG *len_bytes)
 {
     if (!sid || !len_bytes) return ST_INVALID_PARAMETER;
-    if (!tt_mem_readable(sid, 8)) return ST_ACCESS_VIOLATION;
-    size_t sz = tt_sid_byte_len(sid);
-    if (!sz) return (NTSTATUS)0xC0000078;
-    if (!tt_mem_readable(sid, sz) || !tt_mem_writable(len_bytes, sizeof *len_bytes))
-        return ST_ACCESS_VIOLATION;
+    DWORD err = 0;
+    std::vector<BYTE> copy;
+    if (!tt_sid_probe_copy(sid, copy, &err))
+        return err == 998u /* ERROR_NOACCESS */ ? ST_ACCESS_VIOLATION : (NTSTATUS)0xC0000078 /* STATUS_INVALID_SID */;
+    NTSTATUS st = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(len_bytes, sizeof *len_bytes, &st)) return st;
     char tmp[256];
-    int n = tt_sid_format_a(sid, tmp, sizeof tmp);
+    int n = tt_sid_format_a(copy.data(), tmp, sizeof tmp);
     if (n < 0) return (NTSTATUS)0xC0000078;
     ULONG v = (ULONG)(n * 2);
     if (!tt_poke_copy(len_bytes, &v, sizeof(v))) return ST_ACCESS_VIOLATION;

@@ -20915,3 +20915,14 @@ src/wpcap.cpp                         ^test_h33_p1_av_lock_aba_1440\b
 src/gdi_opm_icm_dpi.cpp               ^test_h33_p1_av_lock_aba_1440\b
 src/webauthn.cpp                      ^test_h33_p1_av_lock_aba_1440\b
 tests/test_h33_p1_av_lock_aba_1440.c  ^test_h33_p1_av_lock_aba_1440\b
+
+# test_h33_p1_afd_qmgr_abi_1440: Bug Hunt 33 P1/P2 Wave 3 (ws2_32_afd, ws2_32_ws1, qmgr, upnp, ntdll_vm, msasn1, ntdll_alpc_ext, ntdll_nls_ext)
+src/ws2_32_afd.cpp                    ^test_h33_p1_afd_qmgr_abi_1440\b
+src/ws2_32_ws1.cpp                    ^test_h33_p1_afd_qmgr_abi_1440\b
+src/qmgr.cpp                          ^test_h33_p1_afd_qmgr_abi_1440\b
+src/upnp.cpp                          ^test_h33_p1_afd_qmgr_abi_1440\b
+src/ntdll_vm.cpp                      ^test_h33_p1_afd_qmgr_abi_1440\b
+src/msasn1.cpp                        ^test_h33_p1_afd_qmgr_abi_1440\b
+src/ntdll_alpc_ext.cpp                ^test_h33_p1_afd_qmgr_abi_1440\b
+src/ntdll_nls_ext.cpp                 ^test_h33_p1_afd_qmgr_abi_1440\b
+tests/test_h33_p1_afd_qmgr_abi_1440.c ^test_h33_p1_afd_qmgr_abi_1440\b
