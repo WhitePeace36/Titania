@@ -56,8 +56,72 @@ void live_unreg(const void *iface)
     tt::ScopedWrLock l(s.lock);
     s.map.erase(iface);
 }
-thread_local Factory *t_flock_factory = nullptr;
-thread_local QiScope *t_qi_top = nullptr;
+__thread Factory *t_flock_factory = nullptr;
+__thread QiScope *t_qi_top = nullptr;
+
+void WINAPI __attribute__((noinline, cold)) qi_note_addref(void *iface)
+{
+    for (QiScope *s = t_qi_top; s; s = s->prev)
+        if (s->token == iface) s->net_refs++;
+}
+void WINAPI __attribute__((noinline, cold)) qi_note_release(void *iface)
+{
+    for (QiScope *s = t_qi_top; s; s = s->prev)
+        if (s->token == iface && --s->net_refs <= 0) {
+            s->token = nullptr;
+            s->released = iface;
+        }
+}
+bool WINAPI TT_NOSP __attribute__((noinline)) d2d_peek_copy_ms(void *dst, const void *src, size_t n)
+{
+    return src && tt_peek_copy(dst, src, n);
+}
+bool WINAPI TT_NOSP __attribute__((noinline)) d2d_poke_copy_ms(void *dst, const void *src, size_t n)
+{
+    if (!n) return true;
+    if (!dst) return false;
+    uintptr_t a = (uintptr_t)dst;
+    uintptr_t last = a + n - 1u;
+    if (__builtin_expect(last < a || ((a ^ last) >> 12) != 0, 0)) {
+        if (last < a) return false;
+        uintptr_t p = a & ~(uintptr_t)4095u;
+        uintptr_t end_p = last & ~(uintptr_t)4095u;
+        for (;;) {
+            if (!tt_touch_write_byte((void *)(p == (a & ~(uintptr_t)4095u) ? a : p))) return false;
+            if (p == end_p) break;
+            p += 4096u;
+        }
+    }
+    return tt_poke_copy(dst, src, n);
+}
+bool WINAPI TT_NOSP __attribute__((noinline)) d2d_poke_ptr_ms(void *dst, void *val)
+{
+    return dst && tt_poke(reinterpret_cast<void **>(dst), val);
+}
+void WINAPI TT_NOSP __attribute__((noinline)) d2d_get_iface_ms(tt::IUnknown *obj, void **out)
+{
+    if (!out) return;
+    if (obj) obj->AddRef();
+    if (!tt_poke(out, static_cast<void *>(obj)) && obj) obj->Release();
+}
+HRESULT WINAPI TT_NOSP __attribute__((noinline)) d2d_qi_ms(tt::IUnknown *self, const GUID *piid, void **out,
+                                                           const GUID *const *iids, size_t n_iids,
+                                                           const GUID *qi_token_iid)
+{
+    if (!out || !tt_poke(out, static_cast<void *>(nullptr))) return E_POINTER;
+    GUID gval;
+    if (!piid || !tt_peek_copy(&gval, piid, sizeof gval)) return E_POINTER;
+    bool match = gval == IID_IUnknown;
+    for (size_t i = 0; !match && i < n_iids; i++) match = (gval == *iids[i]);
+    if (!match) return E_NOINTERFACE;
+    self->AddRef();
+    if (!tt_poke(out, static_cast<void *>(self))) { self->Release(); return E_POINTER; }
+    if (__builtin_expect(qi_token_iid != nullptr && t_qi_top != nullptr, 0) && gval == *qi_token_iid) {
+        t_qi_top->token = self;
+        t_qi_top->net_refs = 1;
+    }
+    return S_OK;
+}
 void pin_release(tt::IUnknown *u)
 {
     if (!u) return;
@@ -97,10 +161,9 @@ void factory_addref(Factory *f) { f->AddRef(); }
 void factory_release(Factory *f) { f->Release(); }
 ID2D1Factory *factory_iface(Factory *f) { return f; }
 
-HRESULT WINAPI Factory::QueryInterface(const GUID &iid, void **out)
+HRESULT WINAPI TT_NOSP Factory::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     GUID g;
     if (!piid || !tt_peek_copy(&g, piid, sizeof g)) return E_POINTER;
@@ -111,12 +174,11 @@ HRESULT WINAPI Factory::QueryInterface(const GUID &iid, void **out)
         if (!tt_poke(out, p)) { mt->Release(); return E_POINTER; }
         return S_OK;
     }
-    void *res = nullptr;
-    HRESULT hr = qi(g, &res, { &IID_ID2D1Factory, &IID_ID2D1Factory1, &IID_ID2D1Factory2, &IID_ID2D1Factory3, &IID_ID2D1Factory4,
-                               &IID_ID2D1Factory5, &IID_ID2D1Factory6, &IID_ID2D1Factory7, &IID_ID2D1Factory8 });
-    if (FAILED(hr)) return hr;
-    if (!tt_poke(out, res)) { static_cast<tt::IUnknown *>(res)->Release(); return E_POINTER; }
-    return S_OK;
+    static constexpr const GUID *const k_iids[] = {
+        &IID_ID2D1Factory, &IID_ID2D1Factory1, &IID_ID2D1Factory2, &IID_ID2D1Factory3, &IID_ID2D1Factory4,
+        &IID_ID2D1Factory5, &IID_ID2D1Factory6, &IID_ID2D1Factory7, &IID_ID2D1Factory8
+    };
+    return d2d_qi_ms(static_cast<ID2D1Factory8 *>(this), &g, out, k_iids, sizeof(k_iids) / sizeof(k_iids[0]));
 }
 
 UINT system_dpi()

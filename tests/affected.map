@@ -21264,3 +21264,12 @@ src/crypt_cmsg_encode.cpp             ^test_h37_p0_crypt_msg_1440\b
 src/crypt_cmsg_param.cpp              ^test_h37_p0_crypt_msg_1440\b
 src/cryptxml.cpp                      ^test_h37_p0_crypt_msg_1440\b
 tests/test_h37_p0_crypt_msg_1440.c    ^test_h37_p0_crypt_msg_1440\b
+# test_h34_p1_d2d_iocp_g_1440: Bug Hunt 34+35 P1/P2 (d2d1 H34-PERF-02/07, iocp H34-CIO-01/07, dcomp H34-PERF-10, d3d10 H34-AV-04/H35-SC-08, global 0-COMDAT tt_peek_table)
+tools/audit_guardrails.py             ^test_h34_p1_d2d_iocp_g_1440\b
+src/d2d1.h                            ^test_h34_p1_d2d_iocp_g_1440\b
+src/d2d1_internal.h                   ^test_h34_p1_d2d_iocp_g_1440\b
+src/d2d1.cpp                          ^test_h34_p1_d2d_iocp_g_1440\b
+src/iocp.cpp                          ^test_h34_p1_d2d_iocp_g_1440\b
+src/dcomp.cpp                         ^test_h34_p1_d2d_iocp_g_1440\b
+src/d3d10.cpp                         ^test_h34_p1_d2d_iocp_g_1440\b
+tests/test_h34_p1_d2d_iocp_g_1440.c   ^test_h34_p1_d2d_iocp_g_1440\b

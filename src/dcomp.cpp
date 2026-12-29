@@ -477,13 +477,16 @@ using namespace tt_dcomp;
 constexpr UINT MAX_D3D11_TEX = 16384u;
 constexpr UINT MAX_VIRT_SURFACE = 16777216u; /* Win11 IDCompositionVirtualSurface max dimension */
 constexpr UINT VIRT_TILE = 512u;             /* fixed-size sparse tile grid cell */
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 template <class T> inline const T *dcomp_ref_ptr(const T &r)
 {
     const T *p = &r;
     __asm__("" : "+r"(p));
     return p;
 }
-bool dcomp_copy_in(void *dst, const void *src, size_t n)
+static bool WINAPI TT_NOSP __attribute__((noinline)) dcomp_copy_in(void *dst, const void *src, size_t n)
 {
     if (!n) return true;
     if (!src) return false;
@@ -2216,18 +2219,18 @@ struct Core {
     uint64_t gen = 1;   /* bumped by every change of its objects (under the lock): Commit composes the targets not composed since */
     DeviceDesktop *desktop; DeviceV1 *v1; DeviceV3 *v3;
 };
-void core_release(Core *c);
-HRESULT core_qi(Core *c, const GUID &iid, void **out);
-HRESULT core_commit(Core *c);
-HRESULT core_stats(FrameStats *s);
+void WINAPI __attribute__((noinline, cold)) core_release(Core *c);
+HRESULT WINAPI TT_NOSP core_qi(Core *c, const GUID &iid, void **out);
+HRESULT WINAPI TT_NOSP core_commit(Core *c);
+HRESULT WINAPI TT_NOSP core_stats(FrameStats *s);
 int64_t next_frame();
-HRESULT core_visual(Core *c, IDCompVisual **out);
-HRESULT core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out);   /* d3d: its rendering device */
-HRESULT core_surface_factory(Core *c, tt::IUnknown *dev, void **out);
-HRESULT core_clip(Core *c, IDCompRectClip **out);
-HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out);
-HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out);
-HRESULT core_surface_from_hwnd(Core *c, HWND h, tt::IUnknown **out);
+HRESULT WINAPI core_visual(Core *c, IDCompVisual **out);
+HRESULT WINAPI core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out);   /* d3d: its rendering device */
+HRESULT WINAPI core_surface_factory(Core *c, tt::IUnknown *dev, void **out);
+HRESULT WINAPI core_clip(Core *c, IDCompRectClip **out);
+HRESULT WINAPI core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out);
+HRESULT WINAPI core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out);
+HRESULT WINAPI core_surface_from_hwnd(Core *c, HWND h, tt::IUnknown **out);
 enum XKind { X_TRANSLATE, X_SCALE, X_ROTATE, X_SKEW, X_MATRIX, X_GROUP };
 enum FilterKind {
     F_GAUSSIAN_BLUR, F_BRIGHTNESS, F_COLOR_MATRIX, F_SHADOW,
@@ -2243,12 +2246,12 @@ HRESULT core_xform(Core *c, XKind kind, bool d3, void **out);
 HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out);
 
 #define TT_DEV2_COMMON \
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&core->refs, 1, __ATOMIC_ACQ_REL); } \
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&core->refs, 1, __ATOMIC_ACQ_REL); if (!r) core_release(core); return (ULONG)r; } \
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return core_qi(core, iid, out); } \
-    HRESULT WINAPI Commit() override { return core_commit(core); } \
-    HRESULT WINAPI WaitForCommitCompletion() override { return S_OK; } \
-    HRESULT WINAPI GetFrameStatistics(FrameStats *s) override { return core_stats(s); } \
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&core->refs, 1, __ATOMIC_ACQ_REL); } \
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&core->refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) core_release(core); return (ULONG)r; } \
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return core_qi(core, iid, out); } \
+    HRESULT WINAPI TT_NOSP Commit() override { return core_commit(core); } \
+    HRESULT WINAPI TT_NOSP WaitForCommitCompletion() override { return S_OK; } \
+    HRESULT WINAPI TT_NOSP GetFrameStatistics(FrameStats *s) override { return core_stats(s); } \
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT f, UINT a, IDCompSurface **out) override { return core_surface(core, core->d3d, w, h, f, a, false, (void **)out); } \
     HRESULT WINAPI CreateVirtualSurface(UINT w, UINT h, UINT f, UINT a, IDCompVirtualSurface **out) override { return core_surface(core, core->d3d, w, h, f, a, true, (void **)out); } \
     HRESULT WINAPI CreateTranslateTransform(void **out) override { return core_xform(core, X_TRANSLATE, false, out); } \
@@ -2310,16 +2313,17 @@ struct DeviceV1 final : IDCompDevice1 {
 };
 #undef TT_DEV2_COMMON
 
-HRESULT core_qi(Core *c, const GUID &iid, void **out)
+HRESULT WINAPI TT_NOSP core_qi(Core *c, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!out || !tt_poke(out, static_cast<void *>(NULL))) return E_POINTER;
+    const GUID *piid = dcomp_ref_ptr(iid);
     GUID gid;
-    if (!dcomp_read_ref(iid, &gid)) { *out = NULL; return E_POINTER; }
+    if (!piid || !tt_peek_copy(&gid, piid, sizeof gid)) return E_POINTER;
     void *r = NULL;
     if (gid == IID_IUnknown || gid == IID_IDCompositionDesktopDevice || gid == IID_IDCompositionDevice2) r = c->desktop;
     else if (gid == IID_IDCompositionDevice3) r = c->v3;
     else if (gid == IID_IDCompositionDevice) r = c->v1;
-    if (!r) { *out = NULL; return E_NOINTERFACE; }   /* IDCompositionDevice4 and later: not offered */
+    if (!r) return E_NOINTERFACE;   /* IDCompositionDevice4 and later: not offered */
     __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
     if (!tt_poke(out, r)) {
         if (!__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) core_release(c);
@@ -2327,12 +2331,44 @@ HRESULT core_qi(Core *c, const GUID &iid, void **out)
     }
     return S_OK;
 }
-void core_release(Core *c)
+void WINAPI __attribute__((noinline, cold)) core_release(Core *c)
 {
     void *d3d = c->d3d;
     delete c->desktop; delete c->v1; delete c->v3;
     delete c;
     rel(d3d);
+}
+
+static HRESULT WINAPI TT_NOSP __attribute__((noinline)) dcomp_obj_set_ms(Core *c, Val *p, float f)
+{
+    if (!isfinite(f)) return E_INVALIDARG;
+    Lock l;
+    c->gen++;
+    p->set(f);
+    return S_OK;
+}
+static HRESULT WINAPI __attribute__((noinline)) dcomp_obj_follow_ms(Core *c, Val *p, void *animation)
+{
+    std::shared_ptr<const Curve> cv = curve_of(animation, c);
+    if (!cv) return E_INVALIDARG;   /* none, another device's, or one without segments */
+    int64_t nf = next_frame();
+    Lock l;
+    c->gen++;
+    p->set(std::move(cv), nf);
+    return S_OK;
+}
+static HRESULT WINAPI TT_NOSP __attribute__((noinline)) dcomp_obj_answer_ms(
+    tt::IUnknown *self, const GUID *piid, void **out, const GUID *const *iids, size_t n)
+{
+    if (!out || !tt_poke(out, static_cast<void *>(NULL))) return E_POINTER;
+    GUID gid;
+    if (!piid || !tt_peek_copy(&gid, piid, sizeof gid)) return E_POINTER;
+    bool m = gid == IID_IUnknown;
+    for (size_t i = 0; !m && i < n; i++) m = (gid == *iids[i]);
+    if (!m) return E_NOINTERFACE;
+    self->AddRef();
+    if (!tt_poke(out, static_cast<void *>(self))) { self->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 /* ------------------------------------------------------------------ objects of a device */
@@ -2346,45 +2382,31 @@ template <class I, DCompKind K> struct Obj : I {
         if constexpr (K != DCompKind::None)
             dcomp_live_reg(static_cast<I *>(this), static_cast<I *>(this), &refs, K);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    void WINAPI __attribute__((noinline, cold)) release_cold()
+    {
+        dcomp_live_unreg(static_cast<I *>(this), &refs);
+        Core *c = core;
+        destroy();
+        if (!__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) core_release(c);
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            dcomp_live_unreg(static_cast<I *>(this), &refs);
-            Core *c = core;
-            destroy();
-            if (!__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) core_release(c);
-        }
+        if (__builtin_expect(!r, 0)) release_cold();
         return (ULONG)r;
     }
     virtual void destroy() = 0;   /* after the interface's methods: not part of the COM vtable the program sees */
     void touch() { core->gen++; }   /* under the lock */
-    HRESULT set(Val &p, float f) { if (!isfinite(f)) return E_INVALIDARG; Lock l; touch(); p.set(f); return S_OK; }
-    HRESULT follow(Val &p, void *animation)
-    {
-        std::shared_ptr<const Curve> c = curve_of(animation, core);
-        if (!c) return E_INVALIDARG;   /* none, another device's, or one without segments */
-        int64_t nf = next_frame();
-        Lock l;
-        touch(); p.set(std::move(c), nf);
-        return S_OK;
-    }
+    HRESULT TT_NOSP set(Val &p, float f) { return dcomp_obj_set_ms(core, &p, f); }
+    HRESULT follow(Val &p, void *animation) { return dcomp_obj_follow_ms(core, &p, animation); }
     HRESULT answer_gid(const GUID &gid, void **out, std::initializer_list<const GUID *> iids)
     {
-        bool m = gid == IID_IUnknown;
-        for (const GUID *g : iids) m = m || gid == *g;
-        if (!m) { *out = NULL; return E_NOINTERFACE; }
-        AddRef();
-        *out = static_cast<I *>(this);
-        return S_OK;
+        return dcomp_obj_answer_ms(static_cast<I *>(this), &gid, out, iids.begin(), iids.size());
     }
-    HRESULT answer(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    HRESULT TT_NOSP answer(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        GUID gid;
-        if (!dcomp_read_ref(iid, &gid)) { *out = NULL; return E_POINTER; }
-        return answer_gid(gid, out, iids);
+        return dcomp_obj_answer_ms(static_cast<I *>(this), dcomp_ref_ptr(iid), out, iids.begin(), iids.size());
     }
 };
 
@@ -2856,7 +2878,7 @@ struct SurfaceFactory final : Obj<IDCompSurfaceFactory, DCompKind::SurfaceFactor
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT f, UINT a, IDCompSurface **out) override { return core_surface(core, d3d, w, h, f, a, false, (void **)out); }
     HRESULT WINAPI CreateVirtualSurface(UINT w, UINT h, UINT f, UINT a, IDCompVirtualSurface **out) override { return core_surface(core, d3d, w, h, f, a, true, (void **)out); }
 };
-HRESULT core_surface_factory(Core *c, tt::IUnknown *dev, void **out)
+HRESULT WINAPI core_surface_factory(Core *c, tt::IUnknown *dev, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
@@ -3311,6 +3333,8 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
      * one; at cover_after a new one is made (twice as many after each change back, for trees that keep changing) */
     bool alpha = false; UINT covered = 0, cover_after = 30;
     Scene scene;
+    Scene spare_scene;                      /* double-buffered reusable commit scratch (nodes always empty off-lock) */
+    std::vector<Visual *> commit_vis_order; /* reusable scratch for snapshot/resolve_transform_parents under lock */
     uint64_t scene_gen = 0, composed_gen = 0;   /* core->gen of the Commit that made scene; scene_gen when last composed */
     /* one compose + present of chain at a time, in order (review 107 R-M2): set under the lock when compose hands the
      * chain out, cleared under the lock after its Present; others wait (idle_cv). pending: a compose that could not
@@ -4978,35 +5002,62 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
 }
 /* the device's targets show their trees as they are now; those not composed since (review 107 M3), or whose window
  * was resized, are composed */
-HRESULT core_commit(Core *c)
+HRESULT WINAPI TT_NOSP core_commit(Core *c)
 {
     static uint64_t snapshots;
-    /* released right after the lock and before show_targets (so an SEH unwind in show_targets cannot leak old scenes) */
+    /* Release old scene node contents right after the lock and before show_targets (so an SEH unwind in
+     * show_targets cannot leak them), while preserving spare_scene & commit_vis_order capacities across frames. */
+    HRESULT hr = S_OK;
     {
-        Scene old0;
-        std::vector<Scene> old;
-        bool any = false;
-        Lock l;
-        Begin begin;
-        for (Target *t : targets) {
-            if (t->core != c || t->scene_gen == c->gen) continue;
-            Scene s;
-            s.nodes.reserve(t->scene.nodes.size());
-            if (t->root) {
-                std::vector<Visual *> vis_order;
-                vis_order.reserve(t->scene.nodes.size());
-                snapshot(s, t->root, -1, ++snapshots, begin, 0, vis_order);
-                resolve_transform_parents(s, vis_order);
+        tt::IUnknown *drop_sbo[32];
+        size_t drop_n = 0;
+        std::vector<tt::IUnknown *> drop_extra;
+        Scene fallback_old;
+        {
+            Lock l;
+            Begin begin;
+            for (Target *t : targets) {
+                if (t->core != c || t->scene_gen == c->gen) continue;
+                Scene &s = t->spare_scene;
+                s.nodes.clear(); s.cuts.clear(); s.layers.clear(); s.xforms.clear(); s.sources.clear();
+                s.next = never;
+                t->commit_vis_order.clear();
+                if (t->root) {
+                    snapshot(s, t->root, -1, ++snapshots, begin, 0, t->commit_vis_order);
+                    resolve_transform_parents(s, t->commit_vis_order);
+                    t->commit_vis_order.clear();
+                }
+                if (s.next == never) place(s);
+                else advance(s, s.next);
+                std::swap(t->scene, s);
+                t->scene_gen = c->gen;
+                bool oom = false;
+                for (Node &n : s.nodes) {
+                    if (!n.content) continue;
+                    if (drop_n < 32) {
+                        drop_sbo[drop_n++] = n.content;
+                    } else if (tt::try_vec_grow(drop_extra, drop_extra.size() + 1u)) {
+                        drop_extra.push_back(n.content);
+                    } else {
+                        oom = true;
+                        break;
+                    }
+                    n.content = NULL;
+                }
+                if (__builtin_expect(oom, 0)) {
+                    fallback_old = std::move(s);
+                    s = Scene();
+                    hr = E_OUTOFMEMORY;
+                    break;
+                }
+                s.nodes.clear(); s.cuts.clear(); s.layers.clear(); s.xforms.clear(); s.sources.clear();
+                s.next = never;
             }
-            if (s.next == never) place(s);
-            else advance(s, s.next);
-            if (!any) old0 = std::move(t->scene);
-            else old.push_back(std::move(t->scene));
-            any = true;
-            t->scene = std::move(s);
-            t->scene_gen = c->gen;
         }
+        for (size_t i = 0; i < drop_n; i++) drop_sbo[i]->Release();
+        for (tt::IUnknown *u : drop_extra) u->Release();
     }
+    if (hr < 0) return hr;
     show_targets([c](Target *t) { return t->core == c && (t->composed_gen != t->scene_gen || resized(t) || (t->scene.next != never && t->may != Target::YES)); }, { 0, false, false });
     return S_OK;
 }
@@ -5017,9 +5068,12 @@ int clock_monitor()
 }
 /* the refresh of the output of this process's focus window (without the focus: tt_wl_focus_monitor), 60 Hz without outputs
  * (review 107 L8); times in QPC units */
-HRESULT core_stats(FrameStats *s)
+HRESULT WINAPI TT_NOSP core_stats(FrameStats *s)
 {
-    if (!s || !tt_mem_writable(s, sizeof(*s))) return E_INVALIDARG;
+    if (!s) return E_INVALIDARG;
+    uintptr_t a = (uintptr_t)s, last = a + sizeof(FrameStats) - 1u;
+    if (__builtin_expect(last < a || (((a ^ last) >> 12) != 0 && !tt_touch_write_byte((void *)last)), 0))
+        return E_INVALIDARG;
     int64_t mono = tt_vblank_now(), bias = tt_suspend_bias_ns_at(mono);
     int64_t now = (mono + bias) / 100;
     FrameStats out = {};
@@ -5036,10 +5090,10 @@ HRESULT core_stats(FrameStats *s)
             out.next = out.last + vi.period_ns / 100;
         }
     }
-    *s = out;
+    if (!tt_poke_copy(s, &out, sizeof out)) return E_INVALIDARG;
     return S_OK;
 }
-HRESULT core_visual(Core *c, IDCompVisual **out)
+HRESULT WINAPI core_visual(Core *c, IDCompVisual **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
@@ -5049,7 +5103,7 @@ HRESULT core_visual(Core *c, IDCompVisual **out)
     *out = v;
     return S_OK;
 }
-HRESULT core_clip(Core *c, IDCompRectClip **out)
+HRESULT WINAPI core_clip(Core *c, IDCompRectClip **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
@@ -5059,7 +5113,7 @@ HRESULT core_clip(Core *c, IDCompRectClip **out)
     *out = rc;
     return S_OK;
 }
-HRESULT core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out)
+HRESULT WINAPI core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
@@ -5090,7 +5144,7 @@ HRESULT core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, b
     }
     return S_OK;
 }
-HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out)
+HRESULT WINAPI core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
@@ -5109,7 +5163,7 @@ HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out)
     *out = t;
     return S_OK;
 }
-HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
+HRESULT WINAPI core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (tt::IUnknown *)NULL)) return E_POINTER;
     if (!h) return (HRESULT)0x80070006;   /* E_HANDLE */
@@ -5126,7 +5180,7 @@ HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
     }
     return S_OK;
 }
-HRESULT core_surface_from_hwnd(Core *c, HWND h, tt::IUnknown **out)
+HRESULT WINAPI core_surface_from_hwnd(Core *c, HWND h, tt::IUnknown **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;

@@ -221,6 +221,11 @@ recurring across new code:
        declaration text (structs, enums, constants, or lock-slot functions) changed while its
        version number (name, magic, scheme constant) did not.
        Not seen: a field reused under its old name (rename it), text protocols, unlisted layouts.
+ 49. comdat-peek-table:
+       Scans every compiled ELF object in `--obj` and `<obj>32` (x86_64 and i386) and enforces
+       0 relocations from `tt_peek_table` into COMDAT (`GRP_COMDAT`) sections. Relocations from
+       non-COMDAT `tt_peek_table` into discarded COMDAT sections fail linking or resolve to 0;
+       move `tt_peek*`/`tt_poke*` to a non-COMDAT helper or use `tt_probe_peek_copy`/`tt_probe_poke_copy`.
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -1759,6 +1764,168 @@ def check_vk32_rep(obj_dir: str) -> Tuple[List[Finding], List[str]]:
     out = [Finding(check, path, 0, f"{f}:missing", f"`{f}` not found in `{path}` (renamed or inlined?)") for f in VK32_CONVERTERS if f not in found]
     out += [Finding(check, path, 0, f, f"`{f}` has {n} `rep movs`/`rep stos` (use vk32_copy/vk32_clear)") for f, n in sorted(found.items()) if n]
     return out, []
+
+
+# ---------------------------------------------------------------------------
+# Check 49: 0 COMDAT tt_peek_table relocations repo-wide (x86_64 & i386)
+# ---------------------------------------------------------------------------
+
+def _scan_comdat_peek_table_obj(path: str) -> Dict[str, int]:
+    """Return {comdat_section_name: reloc_count} for any tt_peek_table reloc targeting a GRP_COMDAT section."""
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(64)
+            if len(hdr) < 52 or hdr[:4] != b"\x7fELF":
+                return {}
+            ei_class = hdr[4]
+            if ei_class == 2:  # ELF64
+                if len(hdr) < 64:
+                    return {}
+                e_shoff = struct.unpack_from("<Q", hdr, 40)[0]
+                e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", hdr, 58)
+            elif ei_class == 1:  # ELF32
+                e_shoff = struct.unpack_from("<I", hdr, 32)[0]
+                e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", hdr, 46)
+            else:
+                return {}
+            if e_shoff == 0 or e_shentsize == 0:
+                return {}
+            if e_shnum == 0:
+                f.seek(e_shoff)
+                sh0 = f.read(e_shentsize)
+                if len(sh0) < e_shentsize:
+                    return {}
+                e_shnum = struct.unpack_from("<Q", sh0, 32)[0] if ei_class == 2 else struct.unpack_from("<I", sh0, 20)[0]
+                if e_shnum == 0:
+                    return {}
+            f.seek(e_shoff)
+            sh_raw = f.read(e_shnum * e_shentsize)
+            if len(sh_raw) < e_shnum * e_shentsize:
+                return {}
+            secs = []
+            if ei_class == 2:
+                for i in range(e_shnum):
+                    sh_name, sh_type, _, _, sh_offset, sh_size, sh_link, sh_info, _, sh_entsize = struct.unpack_from(
+                        "<IIQQQQIIQQ", sh_raw, i * e_shentsize
+                    )
+                    secs.append((sh_name, sh_type, sh_offset, sh_size, sh_link, sh_info, sh_entsize))
+            else:
+                for i in range(e_shnum):
+                    sh_name, sh_type, _, _, sh_offset, sh_size, sh_link, sh_info, _, sh_entsize = struct.unpack_from(
+                        "<IIIIIIIIII", sh_raw, i * e_shentsize
+                    )
+                    secs.append((sh_name, sh_type, sh_offset, sh_size, sh_link, sh_info, sh_entsize))
+            if e_shstrndx == 0xFFFF:
+                e_shstrndx = secs[0][4]
+            if e_shstrndx >= len(secs):
+                return {}
+            _, _, shstr_off, shstr_sz, _, _, _ = secs[e_shstrndx]
+            f.seek(shstr_off)
+            shstr = f.read(shstr_sz)
+
+            def sec_name(idx: int) -> str:
+                if idx >= len(secs):
+                    return ""
+                off = secs[idx][0]
+                end = shstr.find(b"\x00", off)
+                return shstr[off:end].decode("ascii", "replace") if end >= 0 else ""
+
+            peek_rel_secs = []
+            for idx, s in enumerate(secs):
+                if s[1] in (4, 9):  # SHT_RELA, SHT_REL
+                    target_idx = s[5]
+                    if sec_name(target_idx) == "tt_peek_table" or sec_name(idx) in (".rela.tt_peek_table", ".rel.tt_peek_table"):
+                        peek_rel_secs.append(s)
+            if not peek_rel_secs:
+                return {}
+
+            comdat_secs: Set[int] = set()
+            shndx_by_symtab: Dict[int, bytes] = {}
+            for s in secs:
+                if s[1] == 17:  # SHT_GROUP
+                    f.seek(s[2])
+                    gdata = f.read(s[3])
+                    if len(gdata) >= 4 and (struct.unpack_from("<I", gdata, 0)[0] & 1):  # GRP_COMDAT
+                        cnt = (len(gdata) - 4) // 4
+                        if cnt > 0:
+                            comdat_secs.update(struct.unpack_from(f"<{cnt}I", gdata, 4))
+                elif s[1] == 18:  # SHT_SYMTAB_SHNDX
+                    f.seek(s[2])
+                    shndx_by_symtab[s[4]] = f.read(s[3])
+            if not comdat_secs:
+                return {}
+
+            bad: Dict[str, int] = {}
+            for rs in peek_rel_secs:
+                symtab_idx = rs[4]
+                if symtab_idx >= len(secs):
+                    continue
+                st = secs[symtab_idx]
+                f.seek(st[2])
+                sym_raw = f.read(st[3])
+                sym_entsz = st[6] or (24 if ei_class == 2 else 16)
+                xshndx = shndx_by_symtab.get(symtab_idx)
+
+                f.seek(rs[2])
+                rel_raw = f.read(rs[3])
+                is_rela = rs[1] == 4
+                rent = rs[6] or ((24 if is_rela else 16) if ei_class == 2 else (12 if is_rela else 8))
+                nrel = len(rel_raw) // rent
+                for ri in range(nrel):
+                    ro = ri * rent
+                    if ei_class == 2:
+                        sym_idx = struct.unpack_from("<Q", rel_raw, ro + 8)[0] >> 32
+                        so = sym_idx * sym_entsz
+                        if so + 8 > len(sym_raw):
+                            continue
+                        st_shndx = struct.unpack_from("<H", sym_raw, so + 6)[0]
+                    else:
+                        sym_idx = struct.unpack_from("<I", rel_raw, ro + 4)[0] >> 8
+                        so = sym_idx * sym_entsz
+                        if so + 16 > len(sym_raw):
+                            continue
+                        st_shndx = struct.unpack_from("<H", sym_raw, so + 14)[0]
+                    if st_shndx == 0xFFFF and xshndx is not None and (sym_idx + 1) * 4 <= len(xshndx):
+                        st_shndx = struct.unpack_from("<I", xshndx, sym_idx * 4)[0]
+                    if st_shndx in comdat_secs:
+                        sname = sec_name(st_shndx) or f"sec#{st_shndx}"
+                        bad[sname] = bad.get(sname, 0) + 1
+            return bad
+    except OSError:
+        return {}
+
+
+def check_comdat_peek_table(obj_dir: str) -> Tuple[List[Finding], List[str]]:
+    check = "comdat-peek-table"
+    findings: List[Finding] = []
+    notes: List[str] = []
+    norm = os.path.normpath(obj_dir)
+    dirs = [norm]
+    d32 = norm + "32"
+    if os.path.isdir(d32):
+        dirs.append(d32)
+    else:
+        notes.append(f"{check}: skipped missing {d32}")
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        dlabel = os.path.basename(d)
+        for obj_path in sorted(glob.glob(os.path.join(d, "*.o"))):
+            bad = _scan_comdat_peek_table_obj(obj_path)
+            if bad:
+                rel = os.path.join(dlabel, os.path.basename(obj_path))
+                for sname, cnt in sorted(bad.items()):
+                    findings.append(Finding(
+                        check=check,
+                        path=rel,
+                        line=0,
+                        key=f"{rel}:{sname}",
+                        message=(
+                            f"COMDAT section `{sname}` has {cnt} `tt_peek_table` relocation(s) "
+                            "(move `tt_peek*`/`tt_poke*` to a non-COMDAT helper or use `tt_probe_peek_copy`/`tt_probe_poke_copy`)"
+                        ),
+                    ))
+    return findings, notes
 
 
 # ---------------------------------------------------------------------------
@@ -6240,6 +6407,9 @@ def run_audit(
         notes.extend(rep_notes)
         all_findings.extend(check_hot_clock_path(obj_dir))
         all_findings.extend(check_split_return_address(obj_dir, files, cache))
+        comdat_findings, comdat_notes = check_comdat_peek_table(obj_dir)
+        all_findings.extend(comdat_findings)
+        notes.extend(comdat_notes)
 
     all_findings.extend(check_cond_monotonic(files, cache))
     all_findings.extend(check_hot_process_vm_probe(files, cache))
@@ -7646,6 +7816,40 @@ def run_self_test() -> int:
                 c44 == ["clk/kernel32.o:tt_GetTickCount:division", "clk/kernel32.o:tt_GetTickCount:rdtsc", "clk/kuser.o:update_lock"],
                 f"check 44 catches a clock without rdtsc, libgcc's division and a lock on the flag's cache line (got: {c44})",
             )
+
+            # Check 49: COMDAT tt_peek_table relocation enforcement (passes non-COMDAT .text, catches COMDAT template)
+            c49_dir = os.path.join(tmp, "comdat49")
+            os.makedirs(c49_dir, exist_ok=True)
+            _write(c49_dir, "syn_c49.cpp",
+                   'static __attribute__((noinline, used)) int ok_noncomdat(volatile int *p) {\n'
+                   '    int v;\n'
+                   '    __asm__ goto("1: mov (%1), %0\\n"\n'
+                   '                 ".pushsection tt_peek_table,\\"aR\\"\\n.balign 4\\n.long 1b - .\\n.long %l[fault] - .\\n.popsection\\n"\n'
+                   '                 : "=r"(v) : "r"(p) : "memory" : fault);\n'
+                   '    return v;\n'
+                   'fault:\n'
+                   '    return -1;\n'
+                   '}\n'
+                   'template <typename T> __attribute__((noinline)) T bad_comdat_fn(volatile T *p) {\n'
+                   '    T v;\n'
+                   '    __asm__ goto("1: mov (%1), %0\\n"\n'
+                   '                 ".pushsection tt_peek_table,\\"aR\\"\\n.balign 4\\n.long 1b - .\\n.long %l[fault] - .\\n.popsection\\n"\n'
+                   '                 : "=r"(v) : "r"(p) : "memory" : fault);\n'
+                   '    return v;\n'
+                   'fault:\n'
+                   '    return 0;\n'
+                   '}\n'
+                   'int use_c49(volatile int *p) { return ok_noncomdat(p) + bad_comdat_fn<int>(p); }\n')
+            p49 = subprocess.run([gcc, "-O2", "-c", os.path.join(c49_dir, "syn_c49.cpp"), "-o", os.path.join(c49_dir, "syn_c49.o")],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            if p49.returncode == 0:
+                c49_f, _ = check_comdat_peek_table(c49_dir)
+                expect(
+                    len(c49_f) == 1 and "bad_comdat_fn" in c49_f[0].key and "ok_noncomdat" not in c49_f[0].key,
+                    f"check 49 catches COMDAT template tt_peek_table reloc while passing non-COMDAT .text (got: {[f.key for f in c49_f]})",
+                )
+            else:
+                print(f"  [SKIP] check 49 synthetic compile failed: {p49.stderr.strip()}")
         else:
             print("  [SKIP] checks 1 and 44: synthetic ELF test (gcc/objdump unavailable)")
 

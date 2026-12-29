@@ -380,9 +380,13 @@ void mask_layer(const Mask &count, int layer, Mask &out);   /* where the count i
 void poly_bounds(const std::vector<Poly> &polys, D2D1_RECT_F *r);
 bool polys_contain(const std::vector<Poly> &polys, bool nonzero, Pt p, float tol);
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 /* Reference-counted COM base with lock-free CAS try_addref() for safe live-map pinning. */
 struct Factory;
-extern thread_local Factory *t_flock_factory;
+extern __thread Factory *t_flock_factory;
 void pin_release(tt::IUnknown *u);
 
 struct QiScope {
@@ -391,38 +395,39 @@ struct QiScope {
     void *released = nullptr;
     int net_refs = 0;
 };
-extern thread_local QiScope *t_qi_top;
-inline void qi_note_addref(void *iface)
-{
-    for (QiScope *s = t_qi_top; s; s = s->prev)
-        if (s->token == iface) s->net_refs++;
-}
-inline void qi_note_release(void *iface)
-{
-    for (QiScope *s = t_qi_top; s; s = s->prev)
-        if (s->token == iface && --s->net_refs <= 0) {
-            s->token = nullptr;
-            s->released = iface;
-        }
-}
+extern __thread QiScope *t_qi_top;
+void WINAPI __attribute__((noinline, cold)) qi_note_addref(void *iface);
+void WINAPI __attribute__((noinline, cold)) qi_note_release(void *iface);
+
+/* Non-COMDAT WINAPI fault-safe guest memory & QI helpers (defined in src/d2d1.cpp):
+ * zero COMDAT tt_peek_table relocs, zero redundant tt_mem_* syscalls, zero XMM6-15 spills. */
+bool WINAPI TT_NOSP d2d_peek_copy_ms(void *dst, const void *src, size_t n);
+bool WINAPI TT_NOSP d2d_poke_copy_ms(void *dst, const void *src, size_t n);
+bool WINAPI TT_NOSP d2d_poke_ptr_ms(void *dst, void *val);
+void WINAPI TT_NOSP d2d_get_iface_ms(tt::IUnknown *obj, void **out);
+HRESULT WINAPI TT_NOSP d2d_qi_ms(tt::IUnknown *self, const GUID *piid, void **out,
+                                 const GUID *const *iids, size_t n_iids,
+                                 const GUID *qi_token_iid = nullptr);
 
 template <class Derived, class I> class Com : public I {
     LONG refs_ = 1;
+    void WINAPI __attribute__((noinline, cold)) destroy_cold()
+    {
+        static_cast<Derived *>(this)->unpublish();
+        delete static_cast<Derived *>(this);
+    }
 public:
     void unpublish() {}
-    ULONG WINAPI AddRef() override
+    ULONG WINAPI TT_NOSP AddRef() override
     {
         if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(static_cast<void *>(static_cast<I *>(this)));
         return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
     }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<I *>(this)));
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            static_cast<Derived *>(this)->unpublish();
-            delete static_cast<Derived *>(this);
-        }
+        if (__builtin_expect(!r, 0)) destroy_cold();
         return (ULONG)r;
     }
     bool try_addref()
@@ -435,21 +440,10 @@ public:
         return false;
     }
 protected:
-    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    HRESULT TT_NOSP qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids,
+                       const GUID *qi_token_iid = nullptr)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        void *z = nullptr;
-        if (!tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        GUID gval;
-        if (!piid || !tt_mem_readable(piid, sizeof(gval)) || !tt_probe_peek_copy(&gval, piid, sizeof(gval))) return E_POINTER;
-        bool match = gval == IID_IUnknown;
-        for (const GUID *g : iids) match = match || gval == *g;
-        if (!match) return E_NOINTERFACE;
-        AddRef();
-        void *res = static_cast<I *>(this);
-        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { Release(); return E_POINTER; }
-        return S_OK;
+        return d2d_qi_ms(static_cast<I *>(this), tt_refiid_ptr(iid), out, iids.begin(), iids.size(), qi_token_iid);
     }
 };
 

@@ -1221,12 +1221,15 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     }
     HRESULT init(void *d3d_dev);
     void *sampler(bool linear, UINT ex, UINT ey);
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Device, &IID_ID2D1Device1, &IID_ID2D1Device2, &IID_ID2D1Device3,
-                              &IID_ID2D1Device4, &IID_ID2D1Device5, &IID_ID2D1Device6, &IID_ID2D1Device7 });
+        static constexpr const GUID *const k_iids[] = {
+            &IID_ID2D1Resource_, &IID_ID2D1Device, &IID_ID2D1Device1, &IID_ID2D1Device2, &IID_ID2D1Device3,
+            &IID_ID2D1Device4, &IID_ID2D1Device5, &IID_ID2D1Device6, &IID_ID2D1Device7
+        };
+        return d2d_qi_ms(static_cast<ID2D1Device7 *>(this), tt_refiid_ptr(iid), out, k_iids, sizeof(k_iids) / sizeof(k_iids[0]));
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; ID2D1Factory *v = factory; v->AddRef(); if (!tt_probe_poke_copy(f, &v, sizeof v)) v->Release(); }
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(factory, reinterpret_cast<void **>(f)); }
     HRESULT WINAPI CreateDeviceContext(UINT32 options, ID2D1DeviceContext **out) override { return CreateDeviceContext1(options, (ID2D1DeviceContext1 **)out); }
     HRESULT WINAPI CreateDeviceContext1(UINT32 options, ID2D1DeviceContext1 **out) override;
     HRESULT WINAPI CreatePrintControl(tt::IUnknown *wic, tt::IUnknown *target, const void *props, tt::IUnknown **out) override;
@@ -1303,15 +1306,11 @@ struct ColorContext final : Com<ColorContext, ID2D1ColorContext1> {
     void publish() { live_reg_obj(static_cast<ID2D1ColorContext1 *>(this), this, this, ObjKind::ColorContext); }
     void unpublish() { live_unreg(static_cast<ID2D1ColorContext1 *>(this)); }
     ~ColorContext() { unpublish(); factory->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1ColorContext, &IID_ID2D1ColorContext1 });
+        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1ColorContext, &IID_ID2D1ColorContext1 });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; ID2D1Factory *v = factory; v->AddRef(); if (!tt_probe_poke_copy(f, &v, sizeof v)) v->Release(); }
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(factory, reinterpret_cast<void **>(f)); }
     UINT32 WINAPI GetColorSpace() override { return space; }
     UINT32 WINAPI GetProfileSize() override { return profile_size; }
     HRESULT WINAPI GetProfile(BYTE *out, UINT32 n) override
@@ -1353,25 +1352,19 @@ struct Bitmap final : Com<Bitmap, ID2D1Bitmap1> {
         d3d::release(rtv); d3d::release(srv); d3d::release(tex);
         dev->Release();
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        HRESULT hr = qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1Bitmap, &IID_ID2D1Bitmap1 });
-        if (SUCCEEDED(hr) && *piid == IID_ID2D1Image && t_qi_top) { t_qi_top->token = *out; t_qi_top->net_refs = 1; }
-        return hr;
+        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1Bitmap, &IID_ID2D1Bitmap1 }, &IID_ID2D1Image);
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; ID2D1Factory *v = dev->factory; v->AddRef(); if (!tt_probe_poke_copy(f, &v, sizeof v)) v->Release(); }
-    D2D1_SIZE_F *WINAPI GetSize(D2D1_SIZE_F *r) override { if (r && tt_mem_writable(r, sizeof *r)) { D2D1_SIZE_F v = { w * 96.f / dpix, h * 96.f / dpiy }; tt_probe_poke_copy(r, &v, sizeof v); } return r; }
-    D2D1_SIZE_U *WINAPI GetPixelSize(D2D1_SIZE_U *r) override { if (r && tt_mem_writable(r, sizeof *r)) { D2D1_SIZE_U v = { w, h }; tt_probe_poke_copy(r, &v, sizeof v); } return r; }
-    D2D1_PIXEL_FORMAT *WINAPI GetPixelFormat(D2D1_PIXEL_FORMAT *r) override { if (r && tt_mem_writable(r, sizeof *r)) tt_probe_poke_copy(r, &pf, sizeof pf); return r; }
-    void WINAPI GetDpi(FLOAT *x, FLOAT *y) override { if (x && tt_mem_writable(x, sizeof *x)) tt_probe_poke_copy(x, &dpix, sizeof dpix); if (y && tt_mem_writable(y, sizeof *y)) tt_probe_poke_copy(y, &dpiy, sizeof dpiy); }
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(dev->factory, reinterpret_cast<void **>(f)); }
+    D2D1_SIZE_F *WINAPI TT_NOSP GetSize(D2D1_SIZE_F *r) override { if (r) { D2D1_SIZE_F v = { w * 96.f / dpix, h * 96.f / dpiy }; d2d_poke_copy_ms(r, &v, sizeof v); } return r; }
+    D2D1_SIZE_U *WINAPI TT_NOSP GetPixelSize(D2D1_SIZE_U *r) override { if (r) { D2D1_SIZE_U v = { w, h }; d2d_poke_copy_ms(r, &v, sizeof v); } return r; }
+    D2D1_PIXEL_FORMAT *WINAPI TT_NOSP GetPixelFormat(D2D1_PIXEL_FORMAT *r) override { if (r) d2d_poke_copy_ms(r, &pf, sizeof pf); return r; }
+    void WINAPI TT_NOSP GetDpi(FLOAT *x, FLOAT *y) override { if (x) d2d_poke_copy_ms(x, &dpix, sizeof dpix); if (y) d2d_poke_copy_ms(y, &dpiy, sizeof dpiy); }
     HRESULT WINAPI CopyFromBitmap(const D2D1_POINT_2U *dst, ID2D1Bitmap *bmp, const D2D1_RECT_U *src) override;
     HRESULT WINAPI CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnknown *rt, const D2D1_RECT_U *src) override;
     HRESULT WINAPI CopyFromMemory(const D2D1_RECT_U *dst, const void *data, UINT32 pitch) override;
-    void WINAPI GetColorContext(ID2D1ColorContext **c) override { if (!c || !tt_mem_writable(c, sizeof *c)) return; ID2D1ColorContext *v = color; if (v) v->AddRef(); if (!tt_probe_poke_copy(c, &v, sizeof v) && v) v->Release(); }
+    void WINAPI TT_NOSP GetColorContext(ID2D1ColorContext **c) override { d2d_get_iface_ms(color, reinterpret_cast<void **>(c)); }
     UINT32 WINAPI GetOptions() override { return options; }
     HRESULT WINAPI GetSurface(tt::IUnknown **s) override
     {
@@ -1423,17 +1416,17 @@ struct GradientStops final : Com<GradientStops, ID2D1GradientStopCollection1> {
     void publish() { live_reg_obj(static_cast<ID2D1GradientStopCollection1 *>(this), this, this, ObjKind::GradientStops); }
     void unpublish() { live_unreg(static_cast<ID2D1GradientStopCollection1 *>(this)); }
     ~GradientStops() { unpublish(); for (auto &r : ramps) { d3d::release(r.srv); d3d::release(r.tex); d3d::release(r.dev); } factory->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1GradientStopCollection, &IID_ID2D1GradientStopCollection1 });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; ID2D1Factory *v = factory; v->AddRef(); if (!tt_probe_poke_copy(f, &v, sizeof v)) v->Release(); }
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(factory, reinterpret_cast<void **>(f)); }
     UINT32 WINAPI GetGradientStopCount() override { return (UINT32)stops.size(); }
-    void WINAPI GetGradientStops(D2D1_GRADIENT_STOP *s, UINT32 n) override
+    void WINAPI TT_NOSP GetGradientStops(D2D1_GRADIENT_STOP *s, UINT32 n) override
     {
         size_t cnt = std::min<size_t>(n, stops.size()), bytes = 0;
-        if (!s || !cnt || !tt::checked_mul(cnt, sizeof(*s), &bytes) || !tt_mem_writable(s, bytes)) return;
-        tt_probe_poke_copy(s, stops.data(), bytes);
+        if (!s || !cnt || !tt::checked_mul(cnt, sizeof(*s), &bytes)) return;
+        d2d_poke_copy_ms(s, stops.data(), bytes);
     }
     UINT32 WINAPI GetColorInterpolationGamma() override { return gamma; }
     UINT32 WINAPI GetExtendMode() override { return extend; }
@@ -1550,63 +1543,46 @@ template <class D, class I> struct BrushT : Com<D, I> {
     void publish() { live_reg_obj(static_cast<ID2D1Brush *>(this), &core, static_cast<D *>(this), ObjKind::Brush); }
     void unpublish() { live_unreg(static_cast<ID2D1Brush *>(this)); }
     ~BrushT() { unpublish(); if (core.stops) core.stops->Release(); if (core.bmp) core.bmp->Release(); if (core.img) core.img->Release(); core.factory->Release(); }
-    HRESULT brush_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> extra)
-    {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        void *z = nullptr;
-        if (!tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        GUID gval;
-        if (!piid || !tt_mem_readable(piid, sizeof(gval)) || !tt_probe_peek_copy(&gval, piid, sizeof(gval))) return E_POINTER;
-        if (gval == IID_ID2D1Resource_ || gval == IID_ID2D1Brush) {
-            this->AddRef();
-            void *res = static_cast<I *>(this);
-            if (!tt_probe_poke_copy(out, &res, sizeof(res))) { this->Release(); return E_POINTER; }
-            if (gval == IID_ID2D1Brush && t_qi_top) { t_qi_top->token = res; t_qi_top->net_refs = 1; }
-            return S_OK;
-        }
-        return this->qi(gval, out, extra);
-    }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; ID2D1Factory *v = core.factory; v->AddRef(); if (!tt_probe_poke_copy(f, &v, sizeof v)) v->Release(); }
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(core.factory, reinterpret_cast<void **>(f)); }
     void WINAPI SetOpacity(FLOAT o) override { if (core.frozen) return; core.opacity = o; }
-    void WINAPI SetTransform(const D2D1_MATRIX_3X2_F *m) override { if (core.frozen || !m || !tt_mem_readable(m, sizeof *m)) return; Mat v; if (tt_probe_peek_copy(&v, m, sizeof v)) core.xf = v; }
+    void WINAPI TT_NOSP SetTransform(const D2D1_MATRIX_3X2_F *m) override { if (core.frozen || !m) return; Mat v; if (d2d_peek_copy_ms(&v, m, sizeof v)) core.xf = v; }
     FLOAT WINAPI GetOpacity() override { return core.opacity; }
-    void WINAPI GetTransform(D2D1_MATRIX_3X2_F *m) override { if (m && tt_mem_writable(m, sizeof *m)) tt_probe_poke_copy(m, &core.xf, sizeof core.xf); }
+    void WINAPI TT_NOSP GetTransform(D2D1_MATRIX_3X2_F *m) override { if (m) d2d_poke_copy_ms(m, &core.xf, sizeof core.xf); }
 };
 struct SolidBrush final : BrushT<SolidBrush, ID2D1SolidColorBrush> {
     SolidBrush(Factory *f, const D2D1_COLOR_F &c, const D2D1_BRUSH_PROPERTIES *p) : BrushT(f, BR_SOLID, p) { core.color = c; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return brush_qi(iid, out, { &IID_ID2D1SolidColorBrush }); }
-    void WINAPI SetColor(const D2D1_COLOR_F *c) override { if (core.frozen || !c || !tt_mem_readable(c, sizeof *c)) return; D2D1_COLOR_F v; if (tt_probe_peek_copy(&v, c, sizeof v)) core.color = v; }
-    D2D1_COLOR_F *WINAPI GetColor(D2D1_COLOR_F *r) override { if (r && tt_mem_writable(r, sizeof *r)) tt_probe_poke_copy(r, &core.color, sizeof core.color); return r; }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Brush, &IID_ID2D1SolidColorBrush }, &IID_ID2D1Brush); }
+    void WINAPI TT_NOSP SetColor(const D2D1_COLOR_F *c) override { if (core.frozen || !c) return; D2D1_COLOR_F v; if (d2d_peek_copy_ms(&v, c, sizeof v)) core.color = v; }
+    D2D1_COLOR_F *WINAPI TT_NOSP GetColor(D2D1_COLOR_F *r) override { if (r) d2d_poke_copy_ms(r, &core.color, sizeof core.color); return r; }
 };
 struct LinearBrush final : BrushT<LinearBrush, ID2D1LinearGradientBrush> {
     LinearBrush(Factory *f, const D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES &lp, const D2D1_BRUSH_PROPERTIES *p, GradientStops *g) : BrushT(f, BR_LINEAR, p)
     { core.p0 = lp.startPoint; core.p1 = lp.endPoint; core.stops = g; g->AddRef(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return brush_qi(iid, out, { &IID_ID2D1LinearGradientBrush }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Brush, &IID_ID2D1LinearGradientBrush }, &IID_ID2D1Brush); }
     void WINAPI SetStartPoint(D2D1_POINT_2F p) override { if (core.frozen) return; core.p0 = p; }
     void WINAPI SetEndPoint(D2D1_POINT_2F p) override { if (core.frozen) return; core.p1 = p; }
-    D2D1_POINT_2F *WINAPI GetStartPoint(D2D1_POINT_2F *r) override { if (r && tt_mem_writable(r, sizeof *r)) tt_probe_poke_copy(r, &core.p0, sizeof core.p0); return r; }
-    D2D1_POINT_2F *WINAPI GetEndPoint(D2D1_POINT_2F *r) override { if (r && tt_mem_writable(r, sizeof *r)) tt_probe_poke_copy(r, &core.p1, sizeof core.p1); return r; }
-    void WINAPI GetGradientStopCollection(ID2D1GradientStopCollection **g) override { if (!g || !tt_mem_writable(g, sizeof *g)) return; ID2D1GradientStopCollection *v = core.stops; if (v) v->AddRef(); if (!tt_probe_poke_copy(g, &v, sizeof v) && v) v->Release(); }
+    D2D1_POINT_2F *WINAPI TT_NOSP GetStartPoint(D2D1_POINT_2F *r) override { if (r) d2d_poke_copy_ms(r, &core.p0, sizeof core.p0); return r; }
+    D2D1_POINT_2F *WINAPI TT_NOSP GetEndPoint(D2D1_POINT_2F *r) override { if (r) d2d_poke_copy_ms(r, &core.p1, sizeof core.p1); return r; }
+    void WINAPI TT_NOSP GetGradientStopCollection(ID2D1GradientStopCollection **g) override { d2d_get_iface_ms(core.stops, reinterpret_cast<void **>(g)); }
 };
 struct RadialBrush final : BrushT<RadialBrush, ID2D1RadialGradientBrush> {
     RadialBrush(Factory *f, const D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES &rp, const D2D1_BRUSH_PROPERTIES *p, GradientStops *g) : BrushT(f, BR_RADIAL, p)
     { core.p0 = rp.center; core.p1 = rp.gradientOriginOffset; core.rx = rp.radiusX; core.ry = rp.radiusY; core.stops = g; g->AddRef(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return brush_qi(iid, out, { &IID_ID2D1RadialGradientBrush }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Brush, &IID_ID2D1RadialGradientBrush }, &IID_ID2D1Brush); }
     void WINAPI SetCenter(D2D1_POINT_2F p) override { if (core.frozen) return; core.p0 = p; }
     void WINAPI SetGradientOriginOffset(D2D1_POINT_2F p) override { if (core.frozen) return; core.p1 = p; }
     void WINAPI SetRadiusX(FLOAT r) override { if (core.frozen) return; core.rx = r; }
     void WINAPI SetRadiusY(FLOAT r) override { if (core.frozen) return; core.ry = r; }
-    D2D1_POINT_2F *WINAPI GetCenter(D2D1_POINT_2F *r) override { if (r && tt_mem_writable(r, sizeof *r)) tt_probe_poke_copy(r, &core.p0, sizeof core.p0); return r; }
-    D2D1_POINT_2F *WINAPI GetGradientOriginOffset(D2D1_POINT_2F *r) override { if (r && tt_mem_writable(r, sizeof *r)) tt_probe_poke_copy(r, &core.p1, sizeof core.p1); return r; }
+    D2D1_POINT_2F *WINAPI TT_NOSP GetCenter(D2D1_POINT_2F *r) override { if (r) d2d_poke_copy_ms(r, &core.p0, sizeof core.p0); return r; }
+    D2D1_POINT_2F *WINAPI TT_NOSP GetGradientOriginOffset(D2D1_POINT_2F *r) override { if (r) d2d_poke_copy_ms(r, &core.p1, sizeof core.p1); return r; }
     FLOAT WINAPI GetRadiusX() override { return core.rx; }
     FLOAT WINAPI GetRadiusY() override { return core.ry; }
-    void WINAPI GetGradientStopCollection(ID2D1GradientStopCollection **g) override { if (!g || !tt_mem_writable(g, sizeof *g)) return; ID2D1GradientStopCollection *v = core.stops; if (v) v->AddRef(); if (!tt_probe_poke_copy(g, &v, sizeof v) && v) v->Release(); }
+    void WINAPI TT_NOSP GetGradientStopCollection(ID2D1GradientStopCollection **g) override { d2d_get_iface_ms(core.stops, reinterpret_cast<void **>(g)); }
 };
 struct BitmapBrush final : BrushT<BitmapBrush, ID2D1BitmapBrush1> {
     BitmapBrush(Factory *f, Bitmap *b, UINT32 ex, UINT32 ey, UINT32 interp, const D2D1_BRUSH_PROPERTIES *p) : BrushT(f, BR_BITMAP, p)
     { core.bmp = b; if (b) b->AddRef(); core.exx = ex; core.exy = ey; core.interp = interp; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return brush_qi(iid, out, { &IID_ID2D1BitmapBrush, &IID_ID2D1BitmapBrush1 }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Brush, &IID_ID2D1BitmapBrush, &IID_ID2D1BitmapBrush1 }, &IID_ID2D1Brush); }
     void WINAPI SetExtendModeX(UINT32 m) override { if (core.frozen) return; if (m <= 2) core.exx = m; }
     void WINAPI SetExtendModeY(UINT32 m) override { if (core.frozen) return; if (m <= 2) core.exy = m; }
     void WINAPI SetInterpolationMode(UINT32 m) override { if (core.frozen) return; if (m <= 1) core.interp = m; }
@@ -1620,7 +1596,7 @@ struct BitmapBrush final : BrushT<BitmapBrush, ID2D1BitmapBrush1> {
     UINT32 WINAPI GetExtendModeX() override { return core.exx; }
     UINT32 WINAPI GetExtendModeY() override { return core.exy; }
     UINT32 WINAPI GetInterpolationMode() override { return core.interp > 1 ? 1 : core.interp; }
-    void WINAPI GetBitmap(ID2D1Bitmap **b) override { if (!b || !tt_mem_writable(b, sizeof *b)) return; ID2D1Bitmap *v = core.bmp; if (v) v->AddRef(); if (!tt_probe_poke_copy(b, &v, sizeof v) && v) v->Release(); }
+    void WINAPI TT_NOSP GetBitmap(ID2D1Bitmap **b) override { d2d_get_iface_ms(core.bmp, reinterpret_cast<void **>(b)); }
     void WINAPI SetInterpolationMode1(UINT32 m) override { if (core.frozen) return; if (m <= 5) core.interp = m; }
     UINT32 WINAPI GetInterpolationMode1() override { return core.interp; }
 };
@@ -1631,7 +1607,7 @@ ID2D1Image *image_retain_or_qi(ID2D1Image *img);
 struct ImageBrush final : BrushT<ImageBrush, ID2D1ImageBrush> {
     ImageBrush(Factory *f, ID2D1Image *img, const D2D1_IMAGE_BRUSH_PROPERTIES &ip, const D2D1_BRUSH_PROPERTIES *p) : BrushT(f, BR_IMAGE, p)
     { core.img = img; if (img) img->AddRef(); core.src = ip.sourceRectangle; core.exx = ip.extendModeX; core.exy = ip.extendModeY; core.interp = ip.interpolationMode; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return brush_qi(iid, out, { &IID_ID2D1ImageBrush }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Brush, &IID_ID2D1ImageBrush }, &IID_ID2D1Brush); }
     void WINAPI SetImage(ID2D1Image *img) override
     { if (core.frozen) return;
         if (img && !is_image(img)) return;
@@ -1642,12 +1618,12 @@ struct ImageBrush final : BrushT<ImageBrush, ID2D1ImageBrush> {
     void WINAPI SetExtendModeX(UINT32 m) override { if (core.frozen) return; if (m <= 2) core.exx = m; }
     void WINAPI SetExtendModeY(UINT32 m) override { if (core.frozen) return; if (m <= 2) core.exy = m; }
     void WINAPI SetInterpolationMode(UINT32 m) override { if (core.frozen) return; if (m <= 5) core.interp = m; }
-    void WINAPI SetSourceRectangle(const D2D1_RECT_F *r) override { if (core.frozen || !r || !tt_mem_readable(r, sizeof *r)) return; D2D1_RECT_F v; if (tt_probe_peek_copy(&v, r, sizeof v)) core.src = v; }
-    void WINAPI GetImage(ID2D1Image **img) override { if (!img || !tt_mem_writable(img, sizeof *img)) return; ID2D1Image *v = core.img; if (v) v->AddRef(); if (!tt_probe_poke_copy(img, &v, sizeof v) && v) v->Release(); }
+    void WINAPI TT_NOSP SetSourceRectangle(const D2D1_RECT_F *r) override { if (core.frozen || !r) return; D2D1_RECT_F v; if (d2d_peek_copy_ms(&v, r, sizeof v)) core.src = v; }
+    void WINAPI TT_NOSP GetImage(ID2D1Image **img) override { d2d_get_iface_ms(core.img, reinterpret_cast<void **>(img)); }
     UINT32 WINAPI GetExtendModeX() override { return core.exx; }
     UINT32 WINAPI GetExtendModeY() override { return core.exy; }
     UINT32 WINAPI GetInterpolationMode() override { return core.interp; }
-    void WINAPI GetSourceRectangle(D2D1_RECT_F *r) override { if (r && tt_mem_writable(r, sizeof *r)) tt_probe_poke_copy(r, &core.src, sizeof core.src); }
+    void WINAPI TT_NOSP GetSourceRectangle(D2D1_RECT_F *r) override { if (r) d2d_poke_copy_ms(r, &core.src, sizeof core.src); }
 };
 
 struct Layer final : Com<Layer, ID2D1Layer> {
@@ -1658,15 +1634,15 @@ struct Layer final : Com<Layer, ID2D1Layer> {
     void publish() { live_reg_obj(static_cast<ID2D1Layer *>(this), this, this, ObjKind::Layer); }
     void unpublish() { live_unreg(static_cast<ID2D1Layer *>(this)); }
     ~Layer() { unpublish(); factory->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Layer });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; ID2D1Factory *v = factory; v->AddRef(); if (!tt_probe_poke_copy(f, &v, sizeof v)) v->Release(); }
-    D2D1_SIZE_F *WINAPI GetSize(D2D1_SIZE_F *r) override { if (r && tt_mem_writable(r, sizeof *r)) tt_probe_poke_copy(r, &size, sizeof size); return r; }
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(factory, reinterpret_cast<void **>(f)); }
+    D2D1_SIZE_F *WINAPI TT_NOSP GetSize(D2D1_SIZE_F *r) override { if (r) d2d_poke_copy_ms(r, &size, sizeof size); return r; }
 };
 /* Non-COMDAT out-of-line poke helper (tt_poke emits tt_peek_table relocations invalid in COMDAT). */
-[[gnu::noinline, gnu::used]] static bool d2d_poke_ptr(void *dst, void *val) { return tt_poke_copy(dst, &val, sizeof val); }
+static inline bool d2d_poke_ptr(void *dst, void *val) { return d2d_poke_ptr_ms(dst, val); }
 
 struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
     Factory *factory;
@@ -1676,15 +1652,11 @@ struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
     void publish() { live_reg_obj(static_cast<ID2D1DrawingStateBlock1 *>(this), this, this, ObjKind::StateBlock); }
     void unpublish() { live_unreg(static_cast<ID2D1DrawingStateBlock1 *>(this)); }
     ~StateBlock() { unpublish(); params.reset(); factory->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1DrawingStateBlock, &IID_ID2D1DrawingStateBlock1 });
+        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1DrawingStateBlock, &IID_ID2D1DrawingStateBlock1 });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; ID2D1Factory *v = factory; v->AddRef(); if (!tt_probe_poke_copy(f, &v, sizeof v)) v->Release(); }
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(factory, reinterpret_cast<void **>(f)); }
     void WINAPI GetDescription(D2D1_DRAWING_STATE_DESCRIPTION *o) override
     {
         if (!o || !tt_mem_writable(o, sizeof *o)) return;
@@ -1765,11 +1737,11 @@ struct Realization final : Com<Realization, ID2D1GeometryRealization> {
     void publish() { live_reg_obj(static_cast<ID2D1GeometryRealization *>(this), this, this, ObjKind::Realization); }
     void unpublish() { live_unreg(static_cast<ID2D1GeometryRealization *>(this)); }
     ~Realization() { unpublish(); if (style) style->Release(); geometry->Release(); dev->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1GeometryRealization });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; ID2D1Factory *v = dev->factory; v->AddRef(); if (!tt_probe_poke_copy(f, &v, sizeof v)) v->Release(); }
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(dev->factory, reinterpret_cast<void **>(f)); }
 };
 /* ---- command lists (src/d2d1_list.cpp) ---- */
 /* the drawing state of a render target; a list records it when a drawing call finds it changed */
@@ -1809,17 +1781,11 @@ struct CommandList final : Com<CommandList, ID2D1CommandList> {
     void publish() { live_reg_obj(static_cast<ID2D1CommandList *>(this), this, this, ObjKind::CommandList); }
     void unpublish() { live_unreg(static_cast<ID2D1CommandList *>(this)); }
     ~CommandList();
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        HRESULT hr = qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1CommandList });
-        if (SUCCEEDED(hr) && *piid == IID_ID2D1Image && t_qi_top) { t_qi_top->token = *out; t_qi_top->net_refs = 1; }
-        return hr;
+        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1CommandList }, &IID_ID2D1Image);
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; ID2D1Factory *v = dev->factory; v->AddRef(); if (!tt_probe_poke_copy(f, &v, sizeof v)) v->Release(); }
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(dev->factory, reinterpret_cast<void **>(f)); }
     HRESULT WINAPI Stream(ID2D1CommandSink *sink) override;
     HRESULT WINAPI Close() override;
     /* recording; a failure is the drawing call's error */

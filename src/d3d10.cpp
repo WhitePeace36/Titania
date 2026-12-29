@@ -1657,18 +1657,21 @@ static HRESULT fx_vec_xfer(EffectVarImpl *v, bool ok, void *d, UINT caller_ty, U
 {
     if (!ok || !v->valid || !v->type) return E_FAIL;
     if (n == 0) return S_OK;
-    if (!d || comps == 0 || comps > 4 || n > 0x04000000u || off > 0x04000000u) return E_INVALIDARG;
-    size_t caller_bytes = (size_t)n * comps * 4u;
-    if (write ? !user_readable(d, caller_bytes) : !user_writable(d, caller_bytes)) return E_INVALIDARG;
+    if (!d || comps == 0 || comps > 4) return E_INVALIDARG;
+    size_t elem_bytes = (size_t)comps * 4u;
+    size_t caller_bytes = 0;
+    if (!tt::checked_mul((size_t)n, elem_bytes, &caller_bytes)) return E_INVALIDARG;
     size_t avail = 0;
     BYTE *base = v->storage(&avail);
     if (!base) return E_INVALIDARG;
     size_t stride = v->type->stride ? v->type->stride : 16u;
-    size_t last_idx = (size_t)off + (size_t)(n - 1);
-    if ((size_t)comps * 4u > avail || last_idx > (avail - (size_t)comps * 4u) / stride) return E_INVALIDARG;
+    size_t last_idx = 0;
+    if (!tt::checked_add((size_t)off, (size_t)(n - 1u), &last_idx)) return E_INVALIDARG;
+    if (elem_bytes > avail || last_idx > (avail - elem_bytes) / stride) return E_INVALIDARG;
+    if (write ? !user_readable(d, caller_bytes) : !user_writable(d, caller_bytes)) return E_INVALIDARG;
     BYTE *cbuf = (BYTE *)d;
     for (UINT i = 0; i < n; i++) {
-        size_t eoff = (size_t)(off + i) * stride;
+        size_t eoff = ((size_t)off + (size_t)i) * stride;
         for (UINT c = 0; c < comps; c++) {
             BYTE *elem = base + eoff + (size_t)c * 4u;
             BYTE *celem = cbuf + ((size_t)i * comps + c) * 4u;
@@ -1684,22 +1687,28 @@ static HRESULT fx_matrix_xfer(EffectVarImpl *v, bool ok, float *d, UINT off, UIN
 {
     if (!ok || !v->valid || !v->type) return E_FAIL;
     if (n == 0) return S_OK;
-    if (!d || n > 0x01000000u || off > 0x01000000u) return E_INVALIDARG;
+    if (!d) return E_INVALIDARG;
     UINT rows = v->type->rows, cols = v->type->cols;
     if (rows == 0 || rows > 4 || cols == 0 || cols > 4) return E_FAIL;
-    size_t max_fi = (size_t)(n - 1) * 16u + (transpose ? ((size_t)(cols - 1) * 4u + (rows - 1)) : ((size_t)(rows - 1) * 4u + (cols - 1)));
-    size_t caller_bytes = (max_fi + 1u) * 4u;
-    if (write ? !user_readable(d, caller_bytes) : !user_writable(d, caller_bytes)) return E_INVALIDARG;
     size_t avail = 0;
     BYTE *base = v->storage(&avail);
     if (!base) return E_INVALIDARG;
     bool row_major = (v->type->cls == 2 /* D3D10_SVC_MATRIX_ROWS */);
     size_t elem_stride = v->type->stride ? v->type->stride : (size_t)(row_major ? rows : cols) * 16u;
     size_t last_cell_rel = row_major ? ((size_t)(rows - 1) * 16u + (size_t)(cols - 1) * 4u) : ((size_t)(cols - 1) * 16u + (size_t)(rows - 1) * 4u);
-    size_t last_k = (size_t)off + (size_t)(n - 1);
+    size_t last_k = 0;
+    if (!tt::checked_add((size_t)off, (size_t)(n - 1u), &last_k)) return E_INVALIDARG;
     if (last_cell_rel + 4u > avail || last_k > (avail - (last_cell_rel + 4u)) / elem_stride) return E_INVALIDARG;
+    size_t span_floats = 0, max_fi = 0, caller_floats = 0, caller_bytes = 0;
+    size_t tail_fi = transpose ? ((size_t)(cols - 1) * 4u + (rows - 1)) : ((size_t)(rows - 1) * 4u + (cols - 1));
+    if (!tt::checked_mul((size_t)(n - 1u), 16u, &span_floats) ||
+        !tt::checked_add(span_floats, tail_fi, &max_fi) ||
+        !tt::checked_add(max_fi, 1u, &caller_floats) ||
+        !tt::checked_mul(caller_floats, 4u, &caller_bytes))
+        return E_INVALIDARG;
+    if (write ? !user_readable(d, caller_bytes) : !user_writable(d, caller_bytes)) return E_INVALIDARG;
     for (UINT k = 0; k < n; k++) {
-        size_t eoff = (size_t)(off + k) * elem_stride;
+        size_t eoff = ((size_t)off + (size_t)k) * elem_stride;
         for (UINT r = 0; r < rows; r++) {
             for (UINT c = 0; c < cols; c++) {
                 size_t cell = eoff + (row_major ? ((size_t)r * 16u + (size_t)c * 4u) : ((size_t)c * 16u + (size_t)r * 4u));

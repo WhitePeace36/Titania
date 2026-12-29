@@ -47,6 +47,7 @@
 #include "util/apc_hold.h"
 #include "util/guest_copy.h"
 #include "util/poll_eintr.h"
+#include "util/keep_errno.h"
 #include "util/io_threads.h"
 #include "stack_room.h"
 extern bool tt_process_is_terminating(void);
@@ -2071,6 +2072,24 @@ inline void pend_push_locked(PendShard &S, pending *p)
     p->in_shard = true;
     __atomic_add_fetch(&S.active, 1u, __ATOMIC_SEQ_CST);
 }
+static inline bool iocp_signal_eventfd(int fd)
+{
+    tt::KeepErrno ke;
+    uint64_t one = 1;
+    ssize_t w;
+    do { w = write(fd, &one, sizeof one); } while (w < 0 && errno == EINTR);
+    return w == (ssize_t)sizeof one || (w < 0 && errno == EAGAIN);
+}
+static inline void iocp_drain_eventfd(int fd)
+{
+    tt::KeepErrno ke;
+    uint64_t evv = 0;
+    for (;;) {
+        ssize_t r = read(fd, &evv, sizeof evv);
+        if (r > 0 || (r < 0 && errno == EINTR)) continue;
+        break;
+    }
+}
 inline void pend_unlink_chain_locked(pending *p)
 {
     pending *a = p->ahead, *b = p->behind;
@@ -2078,10 +2097,8 @@ inline void pend_unlink_chain_locked(pending *p)
     if (a) a->behind = b;
     if (b) {
         b->ahead = a;
-        if (!a && !b->cancelled) {
-            uint64_t one = 1;
-            (void)!write(b->cancel, &one, 8);
-        }
+        if (!a && !b->cancelled)
+            (void)iocp_signal_eventfd(b->cancel);
     }
 }
 inline void pend_erase_locked(PendShard &S, pending *p)
@@ -2400,14 +2417,12 @@ void *worker(void *arg)
             }
             struct pollfd cpf = { p->cancel, POLLIN, 0 };
             if (poll(&cpf, 1, -1) < 0) { if (errno == EINTR) continue; status = 0xC0000185; pre_cancelled = true; break; }
-            uint64_t evv = 0;
-            while (read(p->cancel, &evv, sizeof evv) == (ssize_t)sizeof evv) {}
+            iocp_drain_eventfd(p->cancel);
             p->untried = true;
         }
         if (!pre_cancelled) {
             /* Drain any ahead->0 wakeup left in p->cancel before entering tt_pipe_xpw_wait or poll(). */
-            uint64_t evv = 0;
-            while (read(p->cancel, &evv, sizeof evv) == (ssize_t)sizeof evv) {}
+            iocp_drain_eventfd(p->cancel);
             {
                 tt::ScopedLock l(S.lock);
                 if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); pre_cancelled = true; }
@@ -2433,8 +2448,7 @@ void *worker(void *arg)
             if (pipe_end && p->write && tt_pipe_xpw_write_busy(p->o)) {
                 /* Do not busy-poll POLLOUT while an active xpw sidecar/queue holds FIFO order. */
                 if (tt_pipe_xpw_wait(p->o, p->cancel)) {
-                    uint64_t evv = 0;
-                    while (read(p->cancel, &evv, sizeof evv) == (ssize_t)sizeof evv) {}
+                    iocp_drain_eventfd(p->cancel);
                     tt::ScopedLock l(S.lock);
                     if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
                 }
@@ -2447,8 +2461,7 @@ void *worker(void *arg)
                 }
                 if (tt_pipe_quota_wait(p->o, fd, p->n - p->done, p->cancel, !quota_retried)) {
                     quota_retried = true;
-                    uint64_t evv = 0;
-                    while (read(p->cancel, &evv, sizeof evv) == (ssize_t)sizeof evv) {}
+                    iocp_drain_eventfd(p->cancel);
                     {
                         tt::ScopedLock l(S.lock);
                         if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
@@ -2461,8 +2474,7 @@ void *worker(void *arg)
             struct pollfd pf[2] = { { fd, (short)(p->write ? POLLOUT : POLLIN), 0 }, { p->cancel, POLLIN, 0 } };
             if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; status = 0xC0000185; break; }
             if (pf[1].revents) {
-                uint64_t evv = 0;
-                while (read(p->cancel, &evv, sizeof evv) == (ssize_t)sizeof evv) {}
+                iocp_drain_eventfd(p->cancel);
                 tt::ScopedLock l(S.lock);
                 if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
                 continue;
@@ -2889,7 +2901,7 @@ static bool cancel_shard(PendShard &S, tt_object *o, OVERLAPPED_ *ov, tt_thread 
             }
             __atomic_store_n(&p->cancel_status, status, __ATOMIC_RELEASE);
             if (p->ahead) pend_unlink_chain_locked(p);
-            uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true;
+            if (iocp_signal_eventfd(p->cancel)) any = true;
         }
     return any;
 }
