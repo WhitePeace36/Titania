@@ -1349,7 +1349,8 @@ void append_comments(std::string &out, const char *comments);
 HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const char *comments, ID3DBlob_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
-    *out = nullptr;
+    ID3DBlob_ *z = nullptr;
+    if (!tt_poke(out, z)) return E_INVALIDARG_;
     if (!data) return D3DERR_INVALIDCALL_;
     if (!size) return E_INVALIDARG_;
     DxbcBuf snap;
@@ -1365,10 +1366,11 @@ HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const c
     if (snap.size() >= 4 && rd32(snap.data()) == TAG_DXBC && parse_dxbc(snap.data(), snap.size(), cs) && cs.empty())
         return E_FAIL_;           /* a container without chunks (Win11 26100) */
     if (!load() || !vk.disassemble) return MOD_NOT_FOUND;
-    HRESULT hr = vk.disassemble(snap.data(), snap.size(), flags, cmt.empty() ? nullptr : cmt.c_str(), out);
-    if (hr == S_OK && *out && !cmt.empty()) {
-        const char *txt = (const char *)(*out)->GetBufferPointer();
-        SIZE_T len = (*out)->GetBufferSize();
+    ID3DBlob_ *local = nullptr;
+    HRESULT hr = vk.disassemble(snap.data(), snap.size(), flags, cmt.empty() ? nullptr : cmt.c_str(), &local);
+    if (hr == S_OK && local && !cmt.empty()) {
+        const char *txt = (const char *)local->GetBufferPointer();
+        SIZE_T len = local->GetBufferSize();
         size_t slen = (txt && len) ? (txt[len - 1] == '\0' ? len - 1 : len) : 0;
         std::string body(txt ? txt : "", slen);
         if (body.find(cmt) == std::string::npos) {
@@ -1383,10 +1385,16 @@ HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const c
                     memcpy(dst, prefix.data(), prefix.size());
                     if (slen) memcpy(dst + prefix.size(), body.data(), slen);
                     dst[total] = '\0';
-                    (*out)->Release();
-                    *out = wrapped;
+                    local->Release();
+                    local = wrapped;
                 }
             }
+        }
+    }
+    if (local) {
+        if (!tt_poke(out, local)) {
+            local->Release();
+            return E_INVALIDARG_;
         }
     }
     return hr;
@@ -1892,10 +1900,16 @@ static WINAPI HRESULT tt_D3DReadFileToBlob(const WCHAR *file, ID3DBlob_ **out)
     DWORD e = 0;
     if (!read_file(wfile, data, &e)) return hr_from_win32(e);
     if (!out) return E_INVALIDARG_;
-    *out = nullptr;
-    HRESULT hr = tt_D3DCreateBlob(data.size(), out);
-    if (hr == S_OK && data.size()) memcpy((*out)->GetBufferPointer(), data.data(), data.size());
-    return hr;
+    ID3DBlob_ *z = nullptr;
+    if (!tt_poke(out, z)) return E_INVALIDARG_;
+    ID3DBlob_ *local = nullptr;
+    HRESULT hr = new_blob_impl(data.data(), data.size(), &local);
+    if (hr != S_OK) return hr;
+    if (!tt_poke(out, local)) {
+        local->Release();
+        return E_INVALIDARG_;
+    }
+    return S_OK;
 }
 static WINAPI HRESULT tt_D3DWriteBlobToFile(ID3DBlob_ *blob, const WCHAR *file, BOOL overwrite)
 {

@@ -20,9 +20,11 @@
 #include "util/host_name.h"
 #include "util/win_path.h"
 #include "util/locked_copy.h"
+#include "util/box_vec.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "shell32_ns.h"
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -1655,6 +1657,7 @@ struct BrowseDlgState {
     void *sel_pidl = nullptr;
     HWND edit_hwnd = nullptr;
     wstr pending_folder;
+    wstr title;
     bool renaming = false;
     bool done = false;
     bool ok = false;
@@ -1758,40 +1761,50 @@ static LRESULT WINAPI browse_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             WORD code = (WORD)((wp >> 16) & 0xFFFFu);
             if (id == IDD_MAKENEWFOLDER_) {
                 browse_commit_rename(st);
-                wstr parent = !st->sel_path.empty() ? st->sel_path : st->root_path;
-                if (!parent.empty()) {
-                    if (parent.back() == '\\' || parent.back() == '/') {
-                        if (!(parent.size() == 3 && parent[1] == ':')) parent.pop_back();
-                    }
-                    auto cdw = (BOOL (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "CreateDirectoryW");
-                    wstr name = (const WCHAR *)u"New Folder";
-                    wstr full;
-                    for (int idx = 1; idx < 1000; idx++) {
-                        wstr n = idx == 1 ? name : (name + (const WCHAR *)u" (" + to_w(std::to_string(idx)) + (const WCHAR *)u")");
-                        wstr cand = parent;
-                        if (cand.back() != '\\' && cand.back() != '/') cand.push_back('\\');
-                        cand += n;
-                        if (cdw && cdw(cand.c_str(), nullptr)) { name = n; full = cand; break; }
-                    }
-                    if (!full.empty()) {
-                        st->pending_folder = full;
-                        st->sel_path = full;
-                        browse_free_pidl(st->sel_pidl);
-                        st->sel_pidl = pidl_for(full);
-                        auto cw = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *))tt_builtin_lookup("user32", "CreateWindowExW");
-                        auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW");
-                        auto smw = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
-                        auto sf = (HWND (WINAPI *)(HWND))tt_builtin_lookup("user32", "SetFocus");
-                        if (!st->edit_hwnd && cw) {
-                            st->edit_hwnd = cw(0, (const WCHAR *)u"Edit", name.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE */, 0, 0, 200, 24, hwnd, (HMENU)(intptr_t)0x3747, nullptr, nullptr);
-                        } else if (st->edit_hwnd && swt) {
-                            swt(st->edit_hwnd, name.c_str());
+                WCHAR name_buf[32] = {};
+                bool created = false;
+                {
+                    wstr parent = !st->sel_path.empty() ? st->sel_path : st->root_path;
+                    if (!parent.empty()) {
+                        if (parent.back() == '\\' || parent.back() == '/') {
+                            if (!(parent.size() == 3 && parent[1] == ':')) parent.pop_back();
                         }
-                        if (st->edit_hwnd) {
-                            if (smw) smw(st->edit_hwnd, 0x00B1 /* EM_SETSEL */, 0, (LPARAM)-1);
-                            if (sf) sf(st->edit_hwnd);
-                            if (!st->destroyed) st->renaming = true;
+                        auto cdw = (BOOL (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "CreateDirectoryW");
+                        wstr name = (const WCHAR *)u"New Folder";
+                        wstr full;
+                        for (int idx = 1; idx < 1000; idx++) {
+                            wstr n = idx == 1 ? name : (name + (const WCHAR *)u" (" + to_w(std::to_string(idx)) + (const WCHAR *)u")");
+                            wstr cand = parent;
+                            if (cand.back() != '\\' && cand.back() != '/') cand.push_back('\\');
+                            cand += n;
+                            if (cdw && cdw(cand.c_str(), nullptr)) { name = n; full = cand; break; }
                         }
+                        if (!full.empty()) {
+                            st->pending_folder = full;
+                            st->sel_path = full;
+                            browse_free_pidl(st->sel_pidl);
+                            st->sel_pidl = pidl_for(full);
+                            size_t nlen = std::min<size_t>(name.size(), (sizeof name_buf / sizeof name_buf[0]) - 1);
+                            memcpy(name_buf, name.data(), nlen * sizeof(WCHAR));
+                            name_buf[nlen] = 0;
+                            created = true;
+                        }
+                    }
+                }
+                if (created) {
+                    auto cw = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *))tt_builtin_lookup("user32", "CreateWindowExW");
+                    auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW");
+                    auto smw = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
+                    auto sf = (HWND (WINAPI *)(HWND))tt_builtin_lookup("user32", "SetFocus");
+                    if (!st->edit_hwnd && cw) {
+                        st->edit_hwnd = cw(0, (const WCHAR *)u"Edit", name_buf, 0x50000000u /* WS_CHILD|WS_VISIBLE */, 0, 0, 200, 24, hwnd, (HMENU)(intptr_t)0x3747, nullptr, nullptr);
+                    } else if (st->edit_hwnd && swt) {
+                        swt(st->edit_hwnd, name_buf);
+                    }
+                    if (st->edit_hwnd) {
+                        if (smw) smw(st->edit_hwnd, 0x00B1 /* EM_SETSEL */, 0, (LPARAM)-1);
+                        if (sf) sf(st->edit_hwnd);
+                        if (!st->destroyed) st->renaming = true;
                     }
                 }
                 return 0;
@@ -1845,8 +1858,9 @@ void *browse_headless(BROWSEINFO_ *bi, const BROWSEINFO_ &snap, const void *root
     }
     tt::UnwindUndo unwind_guard(static_cast<void *>(st), browse_headless_unwind);
 
-    wstr title = str_in(snap.lpszTitle, wide);
-    HWND w = cw(0, (const WCHAR *)u"Static", title.c_str(), 0x80000000u /* WS_POPUP */, 0, 0, 320, 240, snap.hwndOwner, nullptr, nullptr, nullptr);
+    st->title = str_in(snap.lpszTitle, wide);
+    HWND w = cw(0, (const WCHAR *)u"Static", st->title.c_str(), 0x80000000u /* WS_POPUP */, 0, 0, 320, 240, snap.hwndOwner, nullptr, nullptr, nullptr);
+    st->title.clear();
     if (!w) {
         unwind_guard.end();
         st->release();
@@ -2227,11 +2241,25 @@ protected:
     }
     void fill_events(std::vector<IFileDialogEvents_ *> &snap)
     {
-        snap.reserve(events_.size());
-        for (auto &e : events_) {
-            if (!tt_probe_com_iface(e.second, 3, true)) continue;
-            { tt::AppCall app; e.second->AddRef(); }
-            snap.push_back(e.second);
+        if (events_.empty()) return;
+        tt::BoxVec<std::pair<DWORD, IFileDialogEvents_ *>> raw;
+        if (!raw.v) return;
+        if (!tt::try_vec_grow(*raw.v, events_.size()) ||
+            !tt::try_vec_grow(snap, snap.size() + events_.size()))
+            return;
+        raw.v->assign(events_.begin(), events_.end());
+        for (size_t i = 0; i < raw.v->size(); i++) {
+            const auto [cookie, ev] = (*raw.v)[i];
+            if (i > 0) {
+                bool still_advised = false;
+                for (const auto &cur : events_) {
+                    if (cur.first == cookie && cur.second == ev) { still_advised = true; break; }
+                }
+                if (!still_advised) continue;
+            }
+            if (!tt_probe_com_iface(ev, 3, true)) continue;
+            { tt::AppCall app; ev->AddRef(); }
+            snap.push_back(ev);
         }
     }
 
@@ -2652,9 +2680,10 @@ public:
                                                                  : FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR) {}
     virtual ~DialogBase()
     {
+        std::reverse(events_.begin(), events_.end());
         while (!events_.empty()) {
-            IFileDialogEvents_ *ev = events_.front().second;
-            events_.erase(events_.begin());
+            IFileDialogEvents_ *ev = events_.back().second;
+            events_.pop_back();
             tt::AppCall app;
             ev->Release();
         }

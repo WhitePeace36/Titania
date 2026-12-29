@@ -14,6 +14,7 @@
 #include "util/handle_rights.h"
 #include "util/host_clock.h"
 #include "util/muldiv64.h"
+#include "util/open_eintr.h"
 #include "util/poll_eintr.h"
 #include "util/run_dir.h"
 #include "util/rwlock.h"
@@ -36,6 +37,7 @@
 #include <unistd.h>
 #include <new>
 #include <unordered_map>
+#include <unordered_set>
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -1306,14 +1308,14 @@ static WINAPI BOOL tt_GetUserObjectInformationW(HANDLE h, int index, void *buf, 
     }
     if (!TT_64 && (index < 1 || index > 6)) return FALSE;   /* WoW64 thunk rejects unknown indices before touching last error or *needed */
     if (needed && !tt_mem_writable(needed, sizeof *needed)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (needed) *needed = 0;
     BYTE tmp[256]; DWORD n = 0;
+    auto zero_needed = [&]() { DWORD z = 0; if (needed) (void)tt_poke(needed, z); };
     switch (index) {
     case 1: { DWORD f[3] = { (DWORD)h_inherit, FALSE, copy.desktop ? 0u : (copy.interactive ? 1u /* WSF_VISIBLE */ : 0u) }; memcpy(tmp, f, 12); n = 12; break; }
     case 2: case 3: {
         const char *s = index == 2 ? copy.name : copy.desktop ? "Desktop" : "WindowStation";
         WCHAR *w = tt_u2w(s, -1);
-        if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!w) { zero_needed(); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         n = (DWORD)(tt_wcslen(w) + 1) * 2;
         if (n > sizeof tmp) n = sizeof tmp;
         memcpy(tmp, w, n);
@@ -1327,32 +1329,50 @@ static WINAPI BOOL tt_GetUserObjectInformationW(HANDLE h, int index, void *buf, 
         break;
     }
     case 5: case 6:   /* UOI_HEAPSIZE, UOI_IO: desktops only */
-        if (!copy.desktop) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+        if (!copy.desktop) { zero_needed(); tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
         *(DWORD *)tmp = index == 5 ? 3072 : (obj_idx == cur_input); n = 4;
         break;
-    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    default: zero_needed(); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    if (needed) *needed = n;
-    if (len < n || (n && !buf)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (len < n || (n && !buf)) {
+        if (needed && !tt_poke(needed, n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
     if (n && !tt_mem_writable(buf, n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (n) memcpy(buf, tmp, n);
+    if (n && !tt_poke_copy(buf, tmp, n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (needed && !tt_poke(needed, n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetUserObjectInformationA(HANDLE h, int index, void *buf, DWORD len, DWORD *needed)
 {
     if (index != 2 && index != 3) return tt_GetUserObjectInformationW(h, index, buf, len, needed);
-    WCHAR w[128]; DWORD wn = 0;
-    if (!tt_GetUserObjectInformationW(h, index, w, sizeof w, &wn)) return FALSE;
-    char *a = tt_w2acp(w, -1);
+    WCHAR wstack[128];
+    std::vector<WCHAR> wheap;
+    const WCHAR *wp = wstack;
+    DWORD wn = 0;
+    if (!tt_GetUserObjectInformationW(h, index, wstack, sizeof wstack, &wn)) {
+        if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER || wn <= sizeof wstack) return FALSE;
+        size_t wchars = ((size_t)wn + 1u) / 2u;
+        if (!tt::try_vec_grow(wheap, wchars)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        wheap.resize(wchars);
+        if (!tt_GetUserObjectInformationW(h, index, wheap.data(), (DWORD)(wheap.size() * sizeof(WCHAR)), &wn)) return FALSE;
+        wp = wheap.data();
+    }
+    char *a = tt_w2acp(wp, -1);
     if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD n = (DWORD)strlen(a) + 1;
     if (needed && !tt_mem_writable(needed, sizeof *needed)) { free(a); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     BOOL ok = buf && len >= n;
-    if (needed) *needed = ok ? n : wn;   /* too small a buffer: Windows answers the Unicode size */
     if (ok) {
-        if (!tt_mem_writable(buf, n)) { free(a); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        memcpy(buf, a, n);
-    } else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        if (!tt_mem_writable(buf, n) || !tt_poke_copy(buf, a, n)) {
+            free(a); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+        }
+        if (needed && !tt_poke(needed, n)) { free(a); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    } else {
+        if (needed && !tt_poke(needed, wn)) { free(a); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    }
     free(a);
     return ok;
 }
@@ -1983,7 +2003,7 @@ static bool image_is_console_pe(const char *win_path)
     if (!win_path || !win_path[0]) return false;
     char *up = tt_win_to_unix(win_path);
     if (!up) return false;
-    int fd = open(up, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = tt_open_eintr(up, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     free(up);
     if (fd < 0) return false;
     struct stat st = {};
@@ -2014,7 +2034,7 @@ static bool read_remote_u32(pid_t pid, uint64_t addr, uint32_t *out)
     if (addr > 0xFFFFFFFFull - sizeof(*out)) {
         char path[32];
         snprintf(path, sizeof path, "/proc/%d/mem", (int)pid);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) return false;
         ssize_t r;
         do { r = pread64(fd, out, sizeof *out, (off64_t)addr); } while (r < 0 && errno == EINTR);
@@ -2073,7 +2093,7 @@ static uint64_t read_proc_starttime(pid_t pid, bool require_live)
 {
     char path[64], buf[512];
     snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     ssize_t n = tt_read_some_fd(fd, buf, sizeof buf - 1);
     close(fd);
@@ -2126,7 +2146,7 @@ static tt_idle_shm *idle_shm_ensure(void)
     std::string tmp = dir + "/.tmp." + std::to_string((int)me) + "." + std::to_string(++idle_tmp_seq);
     if (path.size() >= sizeof idle_shm_path || tmp.size() >= PATH_MAX) return nullptr;
     unlink(tmp.c_str());
-    int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = tt_open_eintr(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return nullptr;
     uint8_t init_buf[64] = {};
     tt_idle_shm init_s = {};
@@ -2202,7 +2222,7 @@ WINAPI __attribute__((noinline)) void tt_user32::idle_peek_got_msg(void)
 static bool target_is_idle(const std::string &dir, pid_t pid, uint64_t start_time)
 {
     std::string path = dir + "/" + std::to_string((int)pid);
-    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = tt_open_eintr(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return false;
     tt_idle_shm s = {};
     bool ok = tt_pread_all(fd, &s, sizeof s, 0);
@@ -3864,51 +3884,79 @@ struct dwp_entry { HWND h, after; int x, y, cx, cy; UINT flags; };
 BOOL end_defer_window_pos_batch(dwp_entry *entries, size_t count);
 }
 using defer_entry = tt_user32::dwp_entry;
-struct defer_set { DWORD magic; std::vector<defer_entry> v; };
+struct defer_set {
+    DWORD magic;
+    std::vector<defer_entry> v;
+    std::unordered_map<HWND, size_t> index; /* promoted past 8 entries for O(1) duplicate lookup */
+};
 #define ERROR_INVALID_DWP_HANDLE 1405
-static std::vector<defer_set *> dwp_live;                    /* valid HDWPs (win_lock): never dereference a bad one */
+static std::unordered_set<defer_set *> dwp_live;             /* valid HDWPs (win_lock): never dereference a bad one */
 static defer_set *dwp_take_locked(HANDLE d)
 {
-    for (size_t i = 0; i < dwp_live.size(); i++) {
-        if ((HANDLE)dwp_live[i] == d) {
-            defer_set *s = dwp_live[i];
-            dwp_live.erase(dwp_live.begin() + (long)i);
-            return s;
-        }
-    }
-    return nullptr;
+    auto it = dwp_live.find((defer_set *)d);
+    if (it == dwp_live.end()) return nullptr;
+    defer_set *s = *it;
+    dwp_live.erase(it);
+    return s;
 }
 static WINAPI HANDLE tt_BeginDeferWindowPos(int n)
 {
     if (n < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    if (n > 0x100000) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    size_t need_bytes = 0;
+    if (n > 0 && (!tt::checked_mul((size_t)n, sizeof(defer_entry), &need_bytes) ||
+                  need_bytes > UINT32_MAX || !tt::try_alloc_probe(need_bytes))) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
     defer_set *s = new (std::nothrow) defer_set();
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    s->magic = 0x50574420; s->v.reserve(std::min<size_t>((size_t)n, 4096));
-    pthread_mutex_lock(&win_lock); dwp_live.push_back(s); pthread_mutex_unlock(&win_lock);
+    s->magic = 0x50574420;
+    size_t init_cap = std::min<size_t>((size_t)n, 4096u);
+    if (init_cap && !tt::try_vec_grow(s->v, init_cap)) {
+        delete s;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    pthread_mutex_lock(&win_lock);
+    dwp_live.insert(s);
+    pthread_mutex_unlock(&win_lock);
     return (HANDLE)s;
 }
 static WINAPI HANDLE tt_DeferWindowPos(HANDLE d, HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
-    bool found = false, bad_win = false;
+    bool found = false, bad_win = false, oom = false;
     pthread_mutex_lock(&win_lock);
-    defer_set *s = nullptr;
-    for (defer_set *cur : dwp_live) if ((HANDLE)cur == d) { s = cur; break; }
-    if (s) {
+    auto dit = dwp_live.find((defer_set *)d);
+    if (dit != dwp_live.end()) {
+        defer_set *s = *dit;
         found = true;
         if (!tt_window_get(h)) {                                /* Win11 leaves hdwp valid on bad hwnd */
             bad_win = true;
         } else {
-            bool updated = false;
-            for (auto &e : s->v) if (e.h == h) {                /* the same window again: the new values win */
-                if (!(flags & 0x0001 /* SWP_NOSIZE */)) { e.cx = cx; e.cy = cy; e.flags &= ~0x0001u; }
-                if (!(flags & 0x0002 /* SWP_NOMOVE */)) { e.x = x; e.y = y; e.flags &= ~0x0002u; }
-                if (!(flags & 0x0004 /* SWP_NOZORDER */)) { e.after = after; e.flags &= ~0x0004u; }
-                e.flags |= flags & ~0x0007u;
-                updated = true;
-                break;
+            defer_entry *existing = nullptr;
+            if (!s->index.empty()) {
+                auto it = s->index.find(h);
+                if (it != s->index.end()) existing = &s->v[it->second];
+            } else {
+                for (auto &e : s->v) if (e.h == h) { existing = &e; break; }
             }
-            if (!updated) s->v.push_back({ h, after, x, y, cx, cy, flags });
+            if (existing) {                                     /* the same window again: the new values win */
+                if (!(flags & 0x0001 /* SWP_NOSIZE */)) { existing->cx = cx; existing->cy = cy; existing->flags &= ~0x0001u; }
+                if (!(flags & 0x0002 /* SWP_NOMOVE */)) { existing->x = x; existing->y = y; existing->flags &= ~0x0002u; }
+                if (!(flags & 0x0004 /* SWP_NOZORDER */)) { existing->after = after; existing->flags &= ~0x0004u; }
+                existing->flags |= flags & ~0x0007u;
+            } else if (!tt::try_vec_grow(s->v, s->v.size() + 1u)) {
+                oom = true;
+            } else {
+                size_t pos = s->v.size();
+                s->v.push_back({ h, after, x, y, cx, cy, flags });
+                if (!s->index.empty()) {
+                    s->index[h] = pos;
+                } else if (s->v.size() > 8u) {
+                    s->index.reserve(16u);
+                    for (size_t i = 0; i < s->v.size(); i++) s->index[s->v[i].h] = i;
+                }
+            }
         }
     }
     pthread_mutex_unlock(&win_lock);
@@ -3917,6 +3965,7 @@ static WINAPI HANDLE tt_DeferWindowPos(HANDLE d, HWND h, HWND after, int x, int 
         if (h != tt_GetDesktopWindow()) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return NULL;
     }
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     return d;
 }
 static WINAPI BOOL tt_EndDeferWindowPos(HANDLE d)

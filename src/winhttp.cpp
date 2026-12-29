@@ -3445,7 +3445,7 @@ static bool detect_wpad_dns_a(std::string &url_out, tt::TryBuf *body_out)
             d.erase(0, dot + 1);
         }
     };
-    if (FILE *f = fopen("/etc/resolv.conf", "r")) {
+    if (FILE *f = fopen("/etc/resolv.conf", "re")) {
         char line[512];
         while (fgets(line, sizeof line, f)) {
             const char *p = line;

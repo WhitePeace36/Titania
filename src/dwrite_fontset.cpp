@@ -2043,7 +2043,8 @@ void dwrite_prime_system_font_set(void)
 HRESULT dwrite_create_system_font_set_instance(IDWriteFontSet2 **out, tt::IUnknown *owner, void (*detach)(void *, IDWriteFontSet2 *), void *detach_ctx)
 {
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    IDWriteFontSet2 *z = nullptr;
+    if (!tt_poke(out, z)) return E_POINTER;
     pthread_once(&tt_dwrite_fontset::system_fontset_once, tt_dwrite_fontset::build_system_fontset);
     if (!tt_dwrite_fontset::system_fontset) return E_OUTOFMEMORY;
     auto *fs = new (std::nothrow) tt_dwrite_fontset::FontSet();
@@ -2054,7 +2055,8 @@ HRESULT dwrite_create_system_font_set_instance(IDWriteFontSet2 **out, tt::IUnkno
     fs->detach_fn = detach;
     fs->detach_ctx = detach_ctx;
     fs->publish();
-    *out = fs;
+    IDWriteFontSet2 *res = fs;
+    if (!tt_poke(out, res)) { fs->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -2066,55 +2068,73 @@ bool dwrite_font_set_try_addref(IDWriteFontSet2 *fs)
 HRESULT dwrite_get_system_font_set(IDWriteFontSet **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    IDWriteFontSet *z = nullptr;
+    if (!tt_poke(out, z)) return E_POINTER;
     pthread_once(&tt_dwrite_fontset::system_fontset_once, tt_dwrite_fontset::build_system_fontset);
     if (!tt_dwrite_fontset::system_fontset) return E_OUTOFMEMORY;
-    *out = tt_dwrite_fontset::system_fontset;
-    (*out)->AddRef();
+    IDWriteFontSet *fs = tt_dwrite_fontset::system_fontset;
+    fs->AddRef();
+    if (!tt_poke(out, fs)) { fs->Release(); return E_POINTER; }
     return S_OK;
 }
 
 HRESULT dwrite_get_system_font_set1(IDWriteFontSet1 **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    IDWriteFontSet1 *z = nullptr;
+    if (!tt_poke(out, z)) return E_POINTER;
     pthread_once(&tt_dwrite_fontset::system_fontset_once, tt_dwrite_fontset::build_system_fontset);
     if (!tt_dwrite_fontset::system_fontset) return E_OUTOFMEMORY;
-    *out = tt_dwrite_fontset::system_fontset;
-    (*out)->AddRef();
+    IDWriteFontSet1 *fs = tt_dwrite_fontset::system_fontset;
+    fs->AddRef();
+    if (!tt_poke(out, fs)) { fs->Release(); return E_POINTER; }
     return S_OK;
 }
 
 HRESULT dwrite_get_system_font_set2(IDWriteFontSet2 **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = NULL;
+    IDWriteFontSet2 *z = nullptr;
+    if (!tt_poke(out, z)) return E_POINTER;
     pthread_once(&tt_dwrite_fontset::system_fontset_once, tt_dwrite_fontset::build_system_fontset);
     if (!tt_dwrite_fontset::system_fontset) return E_OUTOFMEMORY;
-    *out = tt_dwrite_fontset::system_fontset;
-    (*out)->AddRef();
+    IDWriteFontSet2 *fs = tt_dwrite_fontset::system_fontset;
+    fs->AddRef();
+    if (!tt_poke(out, fs)) { fs->Release(); return E_POINTER; }
     return S_OK;
 }
 
 HRESULT dwrite_create_font_set_builder(IDWriteFontSetBuilder **out, tt::IUnknown *factory)
 {
     if (!out) return E_INVALIDARG;
-    *out = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder(factory);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    IDWriteFontSetBuilder *z = nullptr;
+    if (!tt_poke(out, z)) return E_POINTER;
+    IDWriteFontSetBuilder *b = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder(factory);
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt_poke(out, b)) { b->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 HRESULT dwrite_create_font_set_builder1(IDWriteFontSetBuilder1 **out, tt::IUnknown *factory)
 {
     if (!out) return E_INVALIDARG;
-    *out = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder(factory);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    IDWriteFontSetBuilder1 *z = nullptr;
+    if (!tt_poke(out, z)) return E_POINTER;
+    IDWriteFontSetBuilder1 *b = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder(factory);
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt_poke(out, b)) { b->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 HRESULT dwrite_create_font_set_builder2(IDWriteFontSetBuilder2 **out, tt::IUnknown *factory)
 {
     if (!out) return E_INVALIDARG;
-    *out = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder(factory);
-    return *out ? S_OK : E_OUTOFMEMORY;
+    IDWriteFontSetBuilder2 *z = nullptr;
+    if (!tt_poke(out, z)) return E_POINTER;
+    IDWriteFontSetBuilder2 *b = new (std::nothrow) tt_dwrite_fontset::FontSetBuilder(factory);
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt_poke(out, b)) { b->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteFontCollection1 **out, DWRITE_FONT_FAMILY_MODEL_ model)
