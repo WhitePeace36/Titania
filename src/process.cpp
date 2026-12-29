@@ -416,9 +416,9 @@ int tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel)
 }
 int tt_futex_wake(uint32_t *addr, int n) { return (int)tt_wake_syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, n, NULL, NULL, 0); }
 
-uint64_t tt_monotonic_100ns(void) { return tt_host_monotonic_100ns(); }
+__attribute__((no_stack_protector)) uint64_t tt_monotonic_100ns(void) { return tt_host_monotonic_100ns(); }
 int32_t tt_suspend_test_ms;   /* kuser.cpp: TITANIA_TEST_SUSPEND_OFFSET_MS; written once, by one thread */
-uint64_t tt_boottime_100ns(void) { return tt_host_boottime_100ns(); }
+__attribute__((no_stack_protector)) uint64_t tt_boottime_100ns(void) { return tt_host_boottime_100ns(); }
 
 /* CLOCK_BOOTTIME - CLOCK_MONOTONIC in ns (include/titania.h). The kernel keeps the difference constant between
  * two suspends, so it is measured once and cached: converted time stamps then differ by exactly what the
@@ -430,12 +430,12 @@ uint64_t tt_boottime_100ns(void) { return tt_host_boottime_100ns(); }
  * us apart, far below the threshold. The KUSER_SHARED_DATA updater (kuser.cpp) calls it for the page's
  * InterruptTimeBias when its tick's own two clock reads say the difference moved. */
 uint32_t tt_test_clock_slow_ns;   /* TITANIA_TEST_SLOW_CLOCK_US (tests, kuser.cpp): the bias' clock reads take that long, as with hpet */
-static __attribute__((noinline, cold)) void clock_spin(uint32_t ns)
+static __attribute__((noinline, cold, no_stack_protector)) void clock_spin(uint32_t ns)
 {
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC_RAW, &a);
     do { __builtin_ia32_pause(); clock_gettime(CLOCK_MONOTONIC_RAW, &b); } while ((b.tv_sec - a.tv_sec) * 1000000000LL + (b.tv_nsec - a.tv_nsec) < (long long)ns);
 }
-static inline int64_t clock_ns(clockid_t id)
+static inline __attribute__((no_stack_protector)) int64_t clock_ns(clockid_t id)
 {
     uint32_t slow = tt_test_clock_slow_ns;
     struct timespec ts;
@@ -444,7 +444,7 @@ static inline int64_t clock_ns(clockid_t id)
     if (__builtin_expect(slow != 0, 0)) clock_spin(slow / 2);
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
-static inline int64_t boot_ns(void)
+static inline __attribute__((no_stack_protector)) int64_t boot_ns(void)
 {
     int32_t ms = __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED);
     return clock_ns(CLOCK_BOOTTIME) + (int64_t)ms * 1000000 + (ms ? tt_suspend_test_sub_ns : 0);
@@ -499,7 +499,7 @@ static __attribute__((noinline, cold)) int64_t suspend_bias_refresh(int64_t seen
         /* CAS failed: seen now holds the current suspend_bias; re-check against it. */
     }
 }
-int64_t tt_suspend_bias_ns_at(int64_t mono_ns)
+__attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns_at(int64_t mono_ns)
 {
     int64_t b = boot_ns();
     int64_t cached = __atomic_load_n(&suspend_bias, __ATOMIC_ACQUIRE);
@@ -509,7 +509,7 @@ int64_t tt_suspend_bias_ns_at(int64_t mono_ns)
     }
     return suspend_bias_refresh(cached);
 }
-int64_t tt_suspend_bias_ns(void) { return tt_suspend_bias_ns_at(clock_ns(CLOCK_MONOTONIC)); }
+__attribute__((no_stack_protector)) int64_t tt_suspend_bias_ns(void) { return tt_suspend_bias_ns_at(clock_ns(CLOCK_MONOTONIC)); }
 
 /* ------------------------------------------------------------------ unicode */
 

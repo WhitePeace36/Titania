@@ -267,17 +267,36 @@ static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v)
     v->dwOSVersionInfoSize = sz;
     return 0;
 }
-static WINAPI DWORD tt_GetVersion(void)
+static WINAPI __attribute__((noinline, cold)) DWORD get_version_slow_ms(const void *ra)
 {
     uint8_t *peb = live_peb();
     DWORD maj = peb ? *(volatile ULONG *)(peb + PEB_OSMajorVersion) : (DWORD)TT_WIN_MAJOR;
     DWORD min = peb ? *(volatile ULONG *)(peb + PEB_OSMinorVersion) : (DWORD)TT_WIN_MINOR;
     DWORD bld = peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber) : (DWORD)TT_WIN_BUILD;
     DWORD plat = peb ? *(volatile ULONG *)(peb + PEB_OSPlatformId) : 2u;
-    if (const tt_version3 *told = tt_version_told_to(__builtin_return_address(0))) { maj = told->major; min = told->minor; bld = told->build; }
+    if (const tt_version3 *told = tt_version_told_to(ra)) { maj = told->major; min = told->minor; bld = told->build; }
     DWORD r = (bld << 16) | ((min & 0xFFu) << 8) | (maj & 0xFFu);
     if (plat != 2u) r |= 0x80000000u;
     return r;
+}
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetVersion(void)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_told_version.major, __ATOMIC_RELAXED) == 0, 1)) {
+        uint8_t *teb = tt_teb();
+        uint8_t *peb = teb ? *(uint8_t *volatile *)(teb + TEB_Peb) : tt_peb;
+        uint32_t maj, min, plat;
+        uint16_t bld;
+        if (__builtin_expect(peb != nullptr && peb == tt_peb &&
+                             tt_peek_u32(peb + PEB_OSMajorVersion, &maj) &&
+                             tt_peek_u32(peb + PEB_OSMinorVersion, &min) &&
+                             tt_peek_u16(peb + PEB_OSBuildNumber, &bld) &&
+                             tt_peek_u32(peb + PEB_OSPlatformId, &plat), 1)) {
+            DWORD r = ((DWORD)bld << 16) | ((min & 0xFFu) << 8) | (maj & 0xFFu);
+            if (plat != 2u) r |= 0x80000000u;
+            return r;
+        }
+    }
+    return get_version_slow_ms(__builtin_return_address(0));
 }
 /* VerSetConditionMask: three bits of condition per VER_* type bit, in bit order; Windows 10+ also sets bit 63 on
  * every mask it changes (VerifyVersionInfo reads only the condition bits) */
@@ -298,7 +317,7 @@ static bool ver_cmp(uint64_t have, uint64_t want, int cond)
 }
 /* the comparison: 0 (STATUS_SUCCESS), STATUS_INVALID_PARAMETER (no structure, no types or no conditions) or
  * STATUS_REVISION_MISMATCH */
-static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask, const tt_version3 *told)
+static WINAPI NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask, const tt_version3 *told)
 {
     if (!v || !types || !mask) return (NTSTATUS)0xC000000D;
     if (!tt_mem_readable(v, sizeof *v)) return (NTSTATUS)0xC0000005;
@@ -383,7 +402,7 @@ static WINAPI void tt_RtlGetDeviceFamilyInfoEnum(ULONGLONG *uap, DWORD *family, 
  * the host name, src/fingerprint.cpp), the same in WMI, LookupAccountSid and GetUserNameEx (bug: "TITANIA" here and
  * the live host name there). A workgroup machine: the DNS domain is empty.
  * Too small a buffer: the size with the terminator, ERROR_MORE_DATA (GetComputerNameA/W: ERROR_BUFFER_OVERFLOW). */
-static BOOL computer_name_ex(int type, LPWSTR b, DWORD *n)
+static WINAPI BOOL computer_name_ex(int type, LPWSTR b, DWORD *n)
 {
     if (type < 0 || type > 7 /* ComputerNamePhysicalDnsFullyQualified */ || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* NetBIOS forms (0, 4): the computer name; DNS host name and fully qualified forms (1, 3, 5, 7): the DNS host
@@ -395,7 +414,7 @@ static BOOL computer_name_ex(int type, LPWSTR b, DWORD *n)
     b[len] = 0; *n = len;
     return TRUE;
 }
-static __attribute__((noinline)) BOOL computer_name_a(LPSTR b, DWORD *n)
+static WINAPI __attribute__((noinline)) BOOL computer_name_a(LPSTR b, DWORD *n)
 {
     WCHAR w[64]; DWORD wn = 64;
     if (!computer_name_ex(0, w, &wn)) return FALSE;   /* the name is ASCII */
@@ -722,10 +741,9 @@ static WINAPI BOOL tt_GetSystemTimes(FILETIME *idle, FILETIME *kern, FILETIME *u
  * user time in 100 ns units (getrusage for the calling process/thread, /proc ticks for others). They
  * reported creation time 0 (1601) and all CPU time as user time: 4Classic logs "login screen up
  * 13440522713044 ms after process start". */
-static bool put_ft(FILETIME *f, uint64_t v)
+static inline __attribute__((no_stack_protector)) bool put_ft(FILETIME *f, uint64_t v)
 {
-    FILETIME tmp = { (DWORD)v, (DWORD)(v >> 32) };
-    return tt_poke_copy(f, &tmp, sizeof tmp);
+    return tt_poke(&f->dwLowDateTime, (DWORD)v) && tt_poke(&f->dwHighDateTime, (DWORD)(v >> 32));
 }
 static uint64_t tv_100ns(const struct timeval &t) { return (uint64_t)t.tv_sec * 10000000ull + (uint64_t)t.tv_usec * 10; }
 /* fields 14 (utime), 15 (stime), 22 (starttime) of a /proc stat file; false when the task is gone */

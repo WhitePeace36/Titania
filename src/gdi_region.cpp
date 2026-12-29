@@ -10,6 +10,10 @@
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
+static inline TT_NOSP bool poke_rect(RECT *p, RECT r)
+{
+    return tt_poke(&p->left, r.left) && tt_poke(&p->top, r.top) && tt_poke(&p->right, r.right) && tt_poke(&p->bottom, r.bottom);
+}
 
 /* ------------------------------------------------------------------ the scanline rasteriser */
 
@@ -309,7 +313,7 @@ static WINAPI __attribute__((noinline, cold)) int get_rgn_box_slow(HGDIOBJ h, RE
     if (!r) return 0;
     pixman_box32_t *e = pixman_region32_extents(&r->r);
     bool some = pixman_region32_not_empty(&r->r);
-    return tt_poke_struct(out, some ? RECT{ e->x1, e->y1, e->x2, e->y2 } : RECT{}) ? region_type(&r->r) : 0;
+    return poke_rect(out, some ? RECT{ e->x1, e->y1, e->x2, e->y2 } : RECT{}) ? region_type(&r->r) : 0;
 }
 static WINAPI TT_NOSP int tt_GetRgnBox(HGDIOBJ h, RECT *out)
 {
@@ -670,7 +674,7 @@ static WINAPI __attribute__((noinline, cold)) int get_clip_box_slow(HDC h, RECT 
         if (t == 2 && !gdi_axis_aligned(dc)) t = 3;   /* Win11 reports a turned box as complex */
     }
     pixman_region32_fini(&c);
-    return tt_poke_struct(out, box) ? t : 0;
+    return poke_rect(out, box) ? t : 0;
 }
 static WINAPI TT_NOSP int tt_GetClipBox(HDC h, RECT *out)
 {

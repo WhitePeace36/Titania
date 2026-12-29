@@ -21193,3 +21193,10 @@ src/gdi_ddi_local_ext.cpp             ^test_p3_stack_bytes_w4_1440\b
 src/gdi_ext.cpp                       ^test_p3_stack_bytes_w4_1440\b
 src/gdi_font_emf_ext.cpp              ^test_p3_stack_bytes_w4_1440\b
 tests/test_p3_stack_bytes_w4_1440.c   ^test_p3_stack_bytes_w4_1440\b
+src/util/host_clock.h                 ^test_h35_p1_perf04_gdi_1440\b
+src/process.cpp                       ^test_h35_p1_perf04_gdi_1440\b
+src/gdi_dc.cpp                        ^test_h35_p1_perf04_gdi_1440\b
+src/gdi_region.cpp                    ^test_h35_p1_perf04_gdi_1440\b
+src/kernel32_sysinfo.cpp              ^test_h35_p1_perf04_gdi_1440\b
+src/gdi_misc.cpp                      ^test_h35_p1_perf04_gdi_1440\b
+tests/test_h35_p1_perf04_gdi_1440.c   ^test_h35_p1_perf04_gdi_1440\b

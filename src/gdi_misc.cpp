@@ -308,7 +308,7 @@ static WINAPI BOOL tt_ExtFloodFill(HDC h, int x, int y, COLORREF c, UINT type)
     };
     if (!inside(sx, sy)) { pixman_region32_fini(&clip); gdi_end(dc, nullptr); return FALSE; }
     uint64_t npix = (uint64_t)v.w * (uint64_t)v.h;
-    if (npix == 0 || npix > (1ULL << 26) || npix > SIZE_MAX) {
+    if (npix == 0 || npix > SIZE_MAX) {
         pixman_region32_fini(&clip); gdi_end(dc, nullptr); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
     }
     uint8_t *seen = (uint8_t *)calloc((size_t)npix, 1);
@@ -713,8 +713,9 @@ static WINAPI int tt_Escape(HDC h, int esc, int n, const void *in, void *out)
         std::string name;
         if (in && n > 0) {
             size_t nlen = 0;
-            if (!tt_safe_strnlen(in, 1, (size_t)std::min(n, 65536), &nlen)) return 0;
-            name.assign((const char *)in, nlen);
+            if (!tt_safe_strnlen(in, 1, (size_t)n, &nlen)) return 0;
+            if (!tt_probe_try_resize_str(name, nlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return SP_OUTOFMEMORY_; }
+            if (nlen && !tt_peek_copy(&name[0], in, nlen)) return 0;
         }
         if (out && !tt_mem_readable(out, sizeof(DOCINFOA_))) return 0;
         DOCINFOA_ di = { sizeof(DOCINFOA_), name.c_str(), out ? ((const DOCINFOA_ *)out)->lpszOutput : nullptr, nullptr, 0 };
@@ -782,8 +783,13 @@ static WINAPI BOOL tt_GetICMProfileA(HDC h, DWORD *n, LPSTR name)
     return TRUE;
 }
 static std::unordered_map<HDC, int> gdi_icm_modes;
-extern "C" void tt_gdi_icm_mode_erase(HDC h) { if (!gdi_icm_modes.empty()) gdi_icm_modes.erase(h); }
-extern "C" bool tt_gdi_icm_has_entries(void) { return !gdi_icm_modes.empty(); }
+static uint32_t gdi_icm_count;
+extern "C" void tt_gdi_icm_mode_erase(HDC h)
+{
+    if (!gdi_icm_modes.empty() && gdi_icm_modes.erase(h))
+        __atomic_store_n(&gdi_icm_count, (uint32_t)gdi_icm_modes.size(), __ATOMIC_RELEASE);
+}
+extern "C" bool tt_gdi_icm_has_entries(void) { return __atomic_load_n(&gdi_icm_count, __ATOMIC_RELAXED) != 0u; }
 static WINAPI int tt_SetICMMode(HDC h, int m)
 {
     gdi_guard g;
@@ -794,7 +800,9 @@ static WINAPI int tt_SetICMMode(HDC h, int m)
     if (m == 3 /* ICM_QUERY */) return cur;
     if (m == 1 /* ICM_OFF */ || m == 2 /* ICM_ON */ || m == 4 /* ICM_DONE_OUTSIDEDC */) {
         if (dc->mf && dc->type == G_ENHMETADC) tt_mf_icm(dc, m);
-        gdi_icm_modes[dc->handle] = m;
+        if (m == 1 /* ICM_OFF */) gdi_icm_modes.erase(dc->handle);
+        else gdi_icm_modes[dc->handle] = m;
+        __atomic_store_n(&gdi_icm_count, (uint32_t)gdi_icm_modes.size(), __ATOMIC_RELEASE);
         return cur;
     }
     return 0;
@@ -1069,17 +1077,17 @@ static WINAPI BOOL tt_DrawFrameControl(HDC h, RECT *r, UINT type, UINT state)
     bool pushed = state & 0x200 /* DFCS_PUSHED */, flat = state & 0x4000 /* DFCS_FLAT */, inactive = state & 0x100 /* DFCS_INACTIVE */;
     if (type == 3 /* DFC_SCROLL */ && (kind == 8 || kind == 0x10) /* DFCS_SCROLLSIZEGRIP(RIGHT) */) {
         HGDIOBJ face = tt_CreateSolidBrush(gsc(15));
+        HGDIOBJ hi = tt_CreateSolidBrush(gsc(20)), sh = tt_CreateSolidBrush(gsc(16));
         tt_FillRect(h, &rc, face); tt_DeleteObject(face);
         for (int k = 0; k < 3; k++) {   /* three diagonal ridges in the corner */
             for (int i = 0; i < s; i++) {
                 int d = 4 * k + 2, x = rc.right - 1 - i, y = rc.bottom - 1 - (d - i);
                 if (d - i < 0 || d - i >= s) continue;
                 RECT a = { x, y, x + 1, y + 1 }, b2 = { x, y + 1, x + 1, y + 2 };
-                HGDIOBJ hi = tt_CreateSolidBrush(gsc(20)), sh = tt_CreateSolidBrush(gsc(16));
                 tt_FillRect(h, &a, hi); if (b2.bottom <= rc.bottom) tt_FillRect(h, &b2, sh);
-                tt_DeleteObject(hi); tt_DeleteObject(sh);
             }
         }
+        tt_DeleteObject(hi); tt_DeleteObject(sh);
         return TRUE;
     }
     bool adjust = (state & 0x2000 /* DFCS_ADJUSTRECT */) != 0;
@@ -1118,20 +1126,31 @@ static COLORREF sys_colors[31] = {
 };
 static HGDIOBJ sys_brushes[31];
 static WINAPI DWORD tt_GetSysColor(int i) { if (i < 0 || i >= 31) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } return sys_colors[i]; }
-static WINAPI HGDIOBJ tt_GetSysColorBrush(int i)
+static WINAPI __attribute__((noinline, cold)) HGDIOBJ get_sys_color_brush_init(int i)
 {
-    if (i < 0 || i >= 31) return nullptr;
     gdi_guard g;
-    if (!sys_brushes[i]) {   /* stock-like: DeleteObject leaves them alone */
-        sys_brushes[i] = tt_CreateSolidBrush(sys_colors[i]);
-        if (gdi_obj *o = gdi_get(sys_brushes[i])) o->stock = true;
+    HGDIOBJ b = __atomic_load_n(&sys_brushes[i], __ATOMIC_ACQUIRE);
+    if (!b) {   /* stock-like: DeleteObject leaves them alone */
+        b = tt_CreateSolidBrush(sys_colors[i]);
+        if (gdi_obj *o = gdi_get(b)) o->stock = true;
+        __atomic_store_n(&sys_brushes[i], b, __ATOMIC_RELEASE);
     }
-    return sys_brushes[i];
+    return b;
+}
+static WINAPI __attribute__((no_stack_protector)) HGDIOBJ tt_GetSysColorBrush(int i)
+{
+    if (__builtin_expect((unsigned)i >= 31u, 0)) return nullptr;
+    if (HGDIOBJ b = __atomic_load_n(&sys_brushes[i], __ATOMIC_ACQUIRE)) return b;
+    return get_sys_color_brush_init(i);
 }
 static WINAPI BOOL tt_SetSysColors(int n, const INT *idx, const COLORREF *c)
 {
     if (n == 0) return TRUE;
-    bool ok = n > 0 && n <= 0x10000 && idx && c;
+    size_t ib = 0, cb = 0;
+    bool ok = n > 0 && idx && c &&
+              tt::checked_mul((size_t)n, sizeof(INT), &ib) &&
+              tt::checked_mul((size_t)n, sizeof(COLORREF), &cb) &&
+              tt_mem_readable(idx, ib) && tt_mem_readable(c, cb);
     tt::guest_array<INT, 32> which(ok ? (size_t)n : 0);
     tt::guest_array<COLORREF, 32> colors(ok ? (size_t)n : 0);
     if (!ok || !which.p || !colors.p || !which.read(idx, (size_t)n) || !colors.read(c, (size_t)n)) {
@@ -1141,7 +1160,8 @@ static WINAPI BOOL tt_SetSysColors(int n, const INT *idx, const COLORREF *c)
     gdi_guard g;
     for (int k = 0; k < n; k++) if (int i = which.p[k]; i >= 0 && i < 31) {
         sys_colors[i] = colors.p[k] & 0xFFFFFF;
-        if (gdi_brush *b = static_cast<gdi_brush *>(gdi_get(sys_brushes[i], G_BRUSH))) b->color = sys_colors[i];
+        HGDIOBJ h = __atomic_load_n(&sys_brushes[i], __ATOMIC_RELAXED);
+        if (gdi_brush *b = static_cast<gdi_brush *>(gdi_get(h, G_BRUSH))) b->color = sys_colors[i];
     }
     return TRUE;
 }
