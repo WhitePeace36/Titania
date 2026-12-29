@@ -66,6 +66,7 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "util/volume.h"
 #include "util/leaf.h"
 #include "util/try_shared.h"
+#include "util/retire_obj.h"
 #include <dirent.h>
 #include <signal.h>
 #include <poll.h>
@@ -7853,24 +7854,155 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             SIZE_T step = 2 * sizeof(void *);
             SIZE_T count = len / step;
             SIZE_T n = count * step;
-            uint8_t *eb = (uint8_t *)buf;
-            for (SIZE_T i = 0; i < count; i++, eb += step) {
-                void *va = nullptr;
-                memcpy(&va, eb, sizeof va);
-                ULONG_PTR attrs = 0;
-                if (va) {
-                    tt_vm_mbi v = {};
-                    uint64_t is_priv = 0;
-                    if (tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)va, 0, 0, 0, 0, &is_priv, &v) == 0 &&
-                        v.state == 0x1000 /* MEM_COMMIT */ && !(v.protect & 0x101u)) {
-                        bool shared = !is_priv && v.type != 0x20000 /* MEM_PRIVATE */;
-                        attrs = 1u | ((ULONG_PTR)(v.protect & 0x7FFu) << 4) |
-                                (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
+            char pm_path[64];
+            snprintf(pm_path, sizeof pm_path, "/proc/%d/pagemap", (int)pid);
+            int pm_fd = tt_open_eintr(pm_path, O_RDONLY | O_CLOEXEC);
+            struct pm_region_ { uint64_t start, end, categories; };
+            struct pm_scan_ {
+                uint64_t size, flags, start, end, walk_end, vec, vec_len, max_pages;
+                uint64_t category_inverted, category_mask, category_anyof_mask, return_mask;
+            };
+            static_assert(sizeof(pm_scan_) == 96 && sizeof(pm_region_) == 24, "PAGEMAP_SCAN");
+            const unsigned long pm_scan_cmd = _IOWR('f', 16, pm_scan_);
+            int scan_ok = pm_fd >= 0 ? 0 : -1;   /* 0 unknown, 1 PAGEMAP_SCAN works, -1 use pread */
+            std::vector<std::pair<uintptr_t, uintptr_t>> none_vmas;
+            bool none_loaded = false;
+            auto page_is_prot_none = [&](uintptr_t pg) -> bool {
+                if (!none_loaded) {
+                    none_loaded = true;
+                    char mp[64];
+                    snprintf(mp, sizeof mp, "/proc/%d/maps", (int)pid);
+                    int mfd = tt_open_eintr(mp, O_RDONLY | O_CLOEXEC);
+                    if (mfd >= 0) {
+                        FILE *fp = fdopen(mfd, "r");
+                        if (!fp) close(mfd);
+                        else {
+                            char line[256];
+                            bool at_bol = true;
+                            while (fgets(line, sizeof line, fp)) {
+                                if (at_bol) {
+                                    unsigned long long lo = 0, hi = 0;
+                                    char perms[8] = {};
+                                    if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) == 3 &&
+                                        perms[0] == '-' && perms[1] == '-' && perms[2] == '-' &&
+                                        lo < hi && lo <= UINTPTR_MAX) {
+                                        uintptr_t ehi = hi > (unsigned long long)UINTPTR_MAX ? UINTPTR_MAX : (uintptr_t)hi;
+                                        if (tt::try_vec_grow(none_vmas, none_vmas.size() + 1))
+                                            none_vmas.push_back({ (uintptr_t)lo, ehi });
+                                    }
+                                }
+                                size_t sl = strlen(line);
+                                at_bol = (sl == 0 || line[sl - 1] == '\n');
+                            }
+                            fclose(fp);
+                        }
                     }
                 }
-                memcpy(eb + sizeof(void *), &attrs, sizeof attrs);
+                if (none_vmas.empty()) return false;
+                auto it = std::upper_bound(none_vmas.begin(), none_vmas.end(), pg,
+                    [](uintptr_t a, const std::pair<uintptr_t, uintptr_t> &r) { return a < r.first; });
+                if (it == none_vmas.begin()) return false;
+                --it;
+                return pg >= it->first && pg < it->second;
+            };
+            auto remote_page_resident = [&](uintptr_t pg) -> bool {
+                if (pm_fd < 0) return true;
+                bool present = false, huge = false;
+                if (scan_ok >= 0) {
+                    pm_region_ reg = {};
+                    pm_scan_ arg = {};
+                    arg.size = sizeof arg;
+                    arg.start = (uint64_t)pg;
+                    arg.end = (uint64_t)pg + 4096ull;
+                    arg.vec = (uint64_t)(uintptr_t)&reg;
+                    arg.vec_len = 1;
+                    arg.category_mask = 1ull << 3;   /* PAGE_IS_PRESENT */
+                    arg.return_mask = (1ull << 3) | (1ull << 6);   /* PAGE_IS_PRESENT | PAGE_IS_HUGE */
+                    int r;
+                    do { r = ioctl(pm_fd, pm_scan_cmd, &arg); } while (r < 0 && errno == EINTR);
+                    if (r >= 0) {
+                        scan_ok = 1;
+                        present = r > 0 && reg.start == (uint64_t)pg && ((reg.categories & (1ull << 3)) != 0);
+                        huge = present && ((reg.categories & (1ull << 6)) != 0);
+                    } else if (errno == ENOTTY || errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS) {
+                        scan_ok = -1;
+                    } else {
+                        return false;
+                    }
+                }
+                if (scan_ok < 0) {
+                    uint64_t pme = 0;
+                    ssize_t pr;
+                    off_t off = (off_t)((uint64_t)(pg >> 12) * 8ull);
+                    do { pr = pread(pm_fd, &pme, sizeof pme, off); } while (pr < 0 && errno == EINTR);
+                    if (pr != (ssize_t)sizeof pme) return false;
+                    present = (pme & (UINT64_C(1) << 63)) != 0;
+                }
+                if (!present) return false;
+                if (page_is_prot_none(pg)) return false;
+                if (huge) {
+                    /* Match local ws_page_all_zero: an untouched zero 4 KiB subpage inside a 2 MiB THP is not resident. */
+                    alignas(8) uint64_t zbuf[512];
+                    struct iovec liov = { zbuf, sizeof zbuf };
+                    struct iovec riov = { (void *)pg, sizeof zbuf };
+                    ssize_t nr;
+                    do { nr = process_vm_readv(pid, &liov, 1, &riov, 1, 0); } while (nr < 0 && errno == EINTR);
+                    if (nr == (ssize_t)sizeof zbuf) {
+                        uint64_t acc = 0;
+                        for (uint64_t w : zbuf) acc |= w;
+                        if (acc == 0) return false;
+                    }
+                }
+                return true;
+            };
+            uint8_t *eb = (uint8_t *)buf;
+            NTSTATUS_ wse_st = ST_SUCCESS;
+            for (SIZE_T i = 0; i < count; i++, eb += step) {
+                void *va = nullptr;
+                if (!tt_peek_copy(&va, eb, sizeof va)) { wse_st = ST_ACCESS_VIOLATION; break; }
+                ULONG_PTR attrs = 0;
+                if (va) {
+                    uintptr_t pg = (uintptr_t)va & ~(uintptr_t)0xFFF;
+                    bool handled = false;
+#ifdef __x86_64__
+                    if ((uintptr_t)va >= UINT64_C(0x100000000)) {
+                        MBI_ hm = {};
+                        if (tt_k32_wow64_host_mod_at(p, pid, va, nullptr, nullptr, nullptr, 0, &hm)) {
+                            if (hm.State == 0x1000 /* MEM_COMMIT */) {
+                                const DWORD bp = hm.Protect & 0xFFu;
+                                const bool priv = hm.Type == 0x20000 /* MEM_PRIVATE */ ||
+                                                  (hm.Type == 0x1000000 /* MEM_IMAGE */ && (bp == 0x04u || bp == 0x40u));
+                                const bool shared = !priv;
+                                if (!(hm.Protect & 0x101u))
+                                    attrs = 1u | ((ULONG_PTR)(hm.Protect & 0x7FFu) << 4) |
+                                            (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
+                                else if (shared)
+                                    attrs = (ULONG_PTR)1u << 15;
+                            }
+                            handled = true;
+                        }
+                    }
+#endif
+                    if (!handled) {
+                        tt_vm_mbi v = {};
+                        uint64_t is_priv = 0;
+                        if (tt_hbroker_vm(pid, TT_VM_QUERY, pg, 0, 0, 0, 0, &is_priv, &v) == 0 &&
+                            v.state == 0x1000 /* MEM_COMMIT */) {
+                            const bool shared = !is_priv && v.type != 0x20000 /* MEM_PRIVATE */;
+                            const bool accessible = !(v.protect & 0x101u);
+                            if (accessible && remote_page_resident(pg))
+                                attrs = 1u | ((ULONG_PTR)(v.protect & 0x7FFu) << 4) |
+                                        (shared ? ((ULONG_PTR)1u << 1) | ((ULONG_PTR)1u << 15) : 0);
+                            else if (shared)
+                                attrs = (ULONG_PTR)1u << 15;
+                        }
+                    }
+                }
+                if (!tt_poke_copy(eb + sizeof(void *), &attrs, sizeof attrs)) { wse_st = ST_ACCESS_VIOLATION; break; }
             }
-            if (ret) memcpy(ret, &n, sizeof n);
+            if (pm_fd >= 0) close(pm_fd);
+            if (wse_st != ST_SUCCESS) return wse_st;
+            if (ret && !tt_poke_copy(ret, &n, sizeof n)) return ST_ACCESS_VIOLATION;
             return ST_SUCCESS;
         }
         case 5: {   /* MemorySharedCommitInformation on remote process (x64) */
@@ -8713,11 +8845,17 @@ static WINAPI NTSTATUS_ tt_NtNotifyChangeMultipleKeys(HANDLE k, ULONG count, OBJ
         if (NTSTATUS_ est = tt_nt_ref(event, TT_OBJ_EVENT, ev_ref)) return est;
     }
     if ((filter & 0x10000000u) && (apc || !event)) return ST_INVALID_PARAMETER;   /* (Win11 26100, q1440.notify.*.thread_agnostic.<nothing|APC|event_and_APC>.*) */
+    tt_retire_obj_drain();
     HANDLE sub = NULL;   /* a second key that completes the same call */
     if (count) if (NTSTATUS_ st = nt_open_key_ex_impl(&sub, 0x10 /* KEY_NOTIFY */, subs, 0, false, true)) return st;
     tt::Ref sub_obj = sub ? tt::handle(sub, TT_OBJ_KEY) : tt::Ref();
     extern NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE event, bool async, void *apc, void *ctx, void *io);   /* registry.cpp */
-    NTSTATUS_ st = (NTSTATUS_)tt_reg_notify(k, sub, subtree, filter, event, async, apc, ctx, io);
+    NTSTATUS_ st;
+    {
+        tt::ObjRetireGuard sub_guard(sub_obj.get(), sub);
+        st = (NTSTATUS_)tt_reg_notify(k, sub, subtree, filter, event, async, apc, ctx, io);
+        sub_guard.disarm();
+    }
     if (sub && sub_obj) tt_handle_close_if(sub, sub_obj.get());
     if (((ULONG)st & 0xFFFF0000u) == 0xC0070000u) return reg_status((LONG)((ULONG)st & 0xFFFF));
     if (async) return st;

@@ -2059,7 +2059,7 @@ static const char *user_name(void) { return tt_user_name(); }
  * files, licence data) are copied to SysWOW64, with their subdirectories (not the exempt ones, which
  * redirection leaves alone). Copied, never moved or deleted: 64-bit programs keep seeing them in
  * system32. A copy lands under a temporary name and is renamed without replacing anything. Symbolic
- * links, special files and files over 256 MB are left alone. The marker file wow64-migrated in the
+ * links and special files are left alone. The marker file wow64-migrated in the
  * prefix records it (with the count); a new prefix only gets the marker. */
 static bool is_64bit_image(int dfd, const char *name)
 {
@@ -2159,7 +2159,7 @@ static int migrate_dir(int from, int to, const std::string &rel, int depth)
             if (f2 >= 0) close(f2);
             if (t2 >= 0) close(t2);
         } else if (S_ISREG(st.st_mode)) {
-            if (find(n) || st.st_size > (off_t)256 << 20 || is_64bit_image(from, n)) continue;
+            if (find(n) || is_64bit_image(from, n)) continue;
             if (migrate_copy(from, n, to, st.st_mode)) copied++;
         }
     }
@@ -4319,7 +4319,9 @@ static bool live_byte(int fd, int cmd, short type, off_t at)   /* F_OFD_GETLK: a
 {
     struct flock l = {};
     l.l_type = type; l.l_whence = SEEK_SET; l.l_start = at; l.l_len = 1;
-    return !fcntl(fd, cmd, &l) && (cmd != F_OFD_GETLK || l.l_type != F_UNLCK);
+    int r;
+    do { r = fcntl(fd, cmd, &l); } while (r < 0 && errno == EINTR);
+    return !r && (cmd != F_OFD_GETLK || l.l_type != F_UNLCK);
 }
 bool tt_prefix_live_session0(int fd) { return live_byte(fd, F_OFD_GETLK, F_WRLCK, 0); }
 /* true: no program of the user's session; fd has the lock exclusively (tt_flock_close_ns, or downgrade it) */
@@ -4337,7 +4339,8 @@ bool tt_prefix_live_try(int fd)
 /* a process of session 0 took the lock as a program at first: so it waits for a boot or a sweep of the prefix, too */
 static void prefix_live_session0(void)
 {
-    if (prefix_live_fd >= 0 && live_byte(prefix_live_fd, F_OFD_SETLK, F_RDLCK, 0)) flock(prefix_live_fd, LOCK_UN);
+    if (prefix_live_fd >= 0 && live_byte(prefix_live_fd, F_OFD_SETLK, F_RDLCK, 0))
+        while (flock(prefix_live_fd, LOCK_UN) < 0 && errno == EINTR) {}
 }
 void tt_prefix_live_passive(void) { prefix_live_session0(); }
 /* Acquired by CreateProcess children in main() before tt_spawn_publish_tid_early() wakes the parent,

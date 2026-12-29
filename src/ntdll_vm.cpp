@@ -1859,17 +1859,22 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
     }
 }
 
-static void ws_record_pages(uintptr_t base, size_t count, ULONG_PTR mm, unsigned char *vec, char *out, SIZE_T cap, SIZE_T *n)
+static void ws_record_pages(uintptr_t base, size_t count, ULONG_PTR mm, bool check_shared, unsigned char *vec, char *out, SIZE_T cap, SIZE_T *n)
 {
+    extern bool tt_vm_page_is_private(const void *va);
+    auto record_one = [&](uintptr_t pg) {
+        if (*n < cap) {
+            ULONG_PTR flags = mm;
+            if (check_shared && !tt_vm_page_is_private((const void *)pg))
+                flags |= (1u << 5) | (1u << 8);   /* shared image/view: ShareCount=1, Shared=1 */
+            ULONG_PTR entry = pg | flags;
+            memcpy(out + (*n) * sizeof(ULONG_PTR), &entry, sizeof entry);
+        }
+        (*n)++;
+    };
     auto emit = [&](uintptr_t a, size_t cnt) {
         for (size_t i = 0; i < cnt; i++)
-            if (vec[i] & 1) {
-                if (*n < cap) {
-                    ULONG_PTR entry = (a + i * 4096) | mm;
-                    memcpy(out + (*n) * sizeof(ULONG_PTR), &entry, sizeof entry);
-                }
-                (*n)++;
-            }
+            if (vec[i] & 1) record_one(a + i * 4096);
     };
     if (!mincore((void *)base, count * 4096, vec)) { emit(base, count); return; }
     if (errno != ENOMEM || count <= 1) return;
@@ -1882,13 +1887,8 @@ static void ws_record_pages(uintptr_t base, size_t count, ULONG_PTR mm, unsigned
         else if (errno == ENOMEM && sub > 1) {
             for (size_t i = 0; i < sub; i++) {
                 unsigned char b = 0;
-                if (!mincore((void *)(a + i * 4096), 4096, &b) && (b & 1)) {
-                    if (*n < cap) {
-                        ULONG_PTR entry = (a + i * 4096) | mm;
-                        memcpy(out + (*n) * sizeof(ULONG_PTR), &entry, sizeof entry);
-                    }
-                    (*n)++;
-                }
+                if (!mincore((void *)(a + i * 4096), 4096, &b) && (b & 1))
+                    record_one(a + i * 4096);
             }
         }
         off += sub;
@@ -1921,8 +1921,7 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
         ULONG_PTR mm = p == 0x02 ? 1 : p == 0x10 ? 2 : p == 0x20 ? 3 : p == 0x04 ? 4 : p == 0x08 ? 5 : p == 0x40 ? 6 : p == 0x80 ? 7 : 0;
         if (base <= top && m.State == MEM_COMMIT_ && !(m.Protect & 0x100 /* PAGE_GUARD */) && mm) {
             if (m.Protect & 0x400 /* PAGE_WRITECOMBINE */) mm |= 0x18; else if (m.Protect & 0x200 /* PAGE_NOCACHE */) mm |= 0x08;
-            extern bool tt_vm_page_is_private(const void *va);
-            if (m.Type != MEM_PRIVATE_ && !tt_vm_page_is_private((const void *)base)) mm |= 1u << 5 | 1u << 8;   /* shared image/view */
+            const bool check_shared = (m.Type != MEM_PRIVATE_);
             /* Drive the inner walk by remaining pages (never a += 4 MiB, which wraps modulo 2^32 for regions >= 0xFFC00000
              * on i386 LAA processes) and clamp to [base, top]. */
             size_t avail = (size_t)((top - base) / 4096) + 1;
@@ -1930,7 +1929,7 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
             if (rem > avail) rem = avail;
             for (uintptr_t a = base; rem; ) {
                 size_t pages = rem < sizeof vec ? rem : sizeof vec;
-                ws_record_pages(a, pages, mm, vec, out, cap, &n);
+                ws_record_pages(a, pages, mm, check_shared, vec, out, cap, &n);
                 rem -= pages;
                 if (!rem) break;
                 a += pages * 4096;
@@ -2121,10 +2120,11 @@ void part_last_close(void *p)
         tt::ScopedLock lk(g_part_lock);
         if (!tt_object_is_permanent(mp->owner) && __atomic_load_n(&mp->owner->handles, __ATOMIC_ACQUIRE) <= 0) {
             auto &v = named_parts();
-            for (auto it = v.begin(); it != v.end(); ++it) {
-                if (it->obj == mp->owner) {
-                    drop = it->obj;
-                    v.erase(it);
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (v[i].obj == mp->owner) {
+                    drop = v[i].obj;
+                    if (i + 1 < v.size()) v[i] = std::move(v.back());
+                    v.pop_back();
                     break;
                 }
             }
@@ -2227,9 +2227,9 @@ std::unordered_map<ULONG_PTR, awe_pfn_info> &awe_pfn_to_slot()
     return m;
 }
 struct awe_va_entry { ULONG_PTR pfn; uint64_t gen; };
-std::unordered_map<uintptr_t, awe_va_entry> &awe_va_to_pfn()
+std::map<uintptr_t, awe_va_entry> &awe_va_to_pfn()
 {
-    static std::unordered_map<uintptr_t, awe_va_entry> m;
+    static std::map<uintptr_t, awe_va_entry> m;
     return m;
 }
 std::unordered_map<ULONG_PTR, std::vector<uintptr_t>> &awe_pfn_to_vas()
@@ -2242,6 +2242,43 @@ std::vector<awe_busy_range> &awe_busy_ranges()
 {
     static std::vector<awe_busy_range> v;
     return v;
+}
+size_t g_awe_active = 0;   /* atomic: awe_va_to_pfn().size() + awe_busy_ranges().size() */
+inline void awe_sync_active_locked()
+{
+    __atomic_store_n(&g_awe_active, awe_va_to_pfn().size() + awe_busy_ranges().size(), __ATOMIC_RELEASE);
+}
+void awe_zero_slots(int fd, uint64_t *slots, size_t n)
+{
+    if (fd < 0 || !n) return;
+    std::sort(slots, slots + n);
+    static const uint8_t zeros[65536] = {};
+    for (size_t i = 0; i < n; ) {
+        uint64_t s0 = slots[i];
+        size_t j = i + 1;
+        while (j < n && slots[j] == s0 + (j - i)) j++;
+        uint64_t poff = s0 * 4096ull;
+        uint64_t prem = (uint64_t)(j - i) * 4096ull;
+        bool punched = true;
+        while (prem > 0) {
+            uint64_t chunk = prem > (128ull << 20) ? (128ull << 20) : prem;
+            int r;
+            do { r = fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)poff, (off_t)chunk); }
+            while (r < 0 && errno == EINTR);
+            if (r < 0) { punched = false; break; }
+            poff += chunk;
+            prem -= chunk;
+        }
+        if (!punched) {
+            while (prem > 0) {
+                size_t chunk = prem > sizeof(zeros) ? sizeof(zeros) : (size_t)prem;
+                (void)tt_pwrite_all(fd, zeros, chunk, poff);
+                poff += chunk;
+                prem -= chunk;
+            }
+        }
+        i = j;
+    }
 }
 uint64_t g_awe_busy_owner = 0;
 ULONG_PTR g_awe_next_pfn = 0x1000;
@@ -2288,6 +2325,7 @@ void awe_va_unbind_locked(uintptr_t va)
     ULONG_PTR pfn = it->second.pfn;
     v2p.erase(it);
     awe_p2v_remove_va_locked(pfn, va);
+    awe_sync_active_locked();
 }
 void awe_va_bind_locked(uintptr_t va, ULONG_PTR pfn, uint64_t gen)
 {
@@ -2299,6 +2337,7 @@ void awe_va_bind_locked(uintptr_t va, ULONG_PTR pfn, uint64_t gen)
         it->second = { pfn, gen };
     } else {
         v2p[va] = { pfn, gen };
+        awe_sync_active_locked();
     }
     awe_pfn_to_vas()[pfn].push_back(va);
 }
@@ -2318,6 +2357,7 @@ uint64_t awe_busy_add_one_locked(uintptr_t lo, uintptr_t hi)
 {
     if (!++g_awe_busy_owner) ++g_awe_busy_owner;
     awe_busy_ranges().push_back({ lo, hi, g_awe_busy_owner });
+    awe_sync_active_locked();
     return g_awe_busy_owner;
 }
 uint64_t awe_busy_add_many_locked(const std::vector<std::pair<uintptr_t, uintptr_t>> &ivs)
@@ -2327,6 +2367,7 @@ uint64_t awe_busy_add_many_locked(const std::vector<std::pair<uintptr_t, uintptr
     uint64_t owner = g_awe_busy_owner;
     auto &br = awe_busy_ranges();
     for (const auto &iv : ivs) br.push_back({ iv.first, iv.second, owner });
+    awe_sync_active_locked();
     return owner;
 }
 void awe_busy_remove_locked(uint64_t owner)
@@ -2337,6 +2378,7 @@ void awe_busy_remove_locked(uint64_t owner)
             if (br[i].owner == owner) { br[i] = br.back(); br.pop_back(); }
             else i++;
         }
+        awe_sync_active_locked();
     }
     if (g_awe_waiters) pthread_cond_broadcast(&g_awe_cv);
 }
@@ -2526,27 +2568,29 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                     std::sort(unmap_vas.begin(), unmap_vas.end());
                     awe_coalesce_vas(unmap_vas.data(), unmap_vas.size(), ivs);
                     owner = awe_busy_add_many_locked(ivs);
-                    tt_nosuspend_enter();   /* protect VA busy pin & detached ret_slots across unlocked unmap+zero */
+                    tt_nosuspend_enter();   /* protect VA busy pin across unlocked unmap */
                 } else {
+                    awe_sync_active_locked();
                     auto &slots = awe_free_slots();
-                    slots.insert(slots.end(), ret_slots.begin(), ret_slots.end());
+                    if (tt::try_vec_grow(slots, slots.size() + ret_slots.size()))
+                        slots.insert(slots.end(), ret_slots.begin(), ret_slots.end());
                 }
                 break;
             }
         }
         if (!unmap_ops.empty()) {
             (void)tt_vm_awe_remap_locked(nullptr, 0, unmap_ops.data(), unmap_ops.size(), true);
-            /* Zero rolled-back slots that were concurrently mapped so fresh allocations never see stale bytes. */
-            if (rb_fd >= 0) {
-                static const uint8_t zeros[4096] = {};
-                for (uint64_t slot : ret_slots)
-                    (void)tt_pwrite_all(rb_fd, zeros, sizeof(zeros), slot * 4096ull);
+            {
+                tt::ScopedLock lk(g_awe_lock);
+                if (owner) awe_busy_remove_locked(owner);
+                tt_nosuspend_leave();
             }
+            /* Punch/zero rolled-back slots off tt_nosuspend so fresh allocations never see stale bytes. */
+            awe_zero_slots(rb_fd, ret_slots.data(), ret_slots.size());
             tt::ScopedLock lk(g_awe_lock);
             auto &slots = awe_free_slots();
-            slots.insert(slots.end(), ret_slots.begin(), ret_slots.end());
-            if (owner) awe_busy_remove_locked(owner);
-            tt_nosuspend_leave();
+            if (tt::try_vec_grow(slots, slots.size() + ret_slots.size()))
+                slots.insert(slots.end(), ret_slots.begin(), ret_slots.end());
         }
         return ST_ACCESS_VIOLATION;
     }
@@ -2689,11 +2733,16 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
             if (bad) break;
             if (conflict) { awe_wait_locked(); continue; }
 
-            if ((unmap_n && !unmap_ops.alloc(unmap_n)) || !freed_slots.alloc((size_t)count))
+            size_t busy_need = 0;
+            if ((unmap_n && (!unmap_ops.alloc(unmap_n) ||
+                             !tt::try_vec_grow(unmap_vas, unmap_n) ||
+                             !tt::try_vec_grow(ivs, unmap_n) ||
+                             !tt::checked_add(awe_busy_ranges().size(), unmap_n, &busy_need) ||
+                             !tt::try_vec_grow(awe_busy_ranges(), busy_need))) ||
+                !freed_slots.alloc((size_t)count))
                 return ST_NO_MEMORY;
 
             size_t ui = 0;
-            if (unmap_n) unmap_vas.reserve(unmap_n);
             for (size_t i = 0; i < (size_t)count; i++) {
                 auto vit = p2v.find(pfns.p[i]);
                 if (vit != p2v.end()) {
@@ -2716,9 +2765,11 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
                 std::sort(unmap_vas.begin(), unmap_vas.end());
                 awe_coalesce_vas(unmap_vas.data(), unmap_vas.size(), ivs);
                 busy_owner = awe_busy_add_many_locked(ivs);
+                tt_nosuspend_enter();   /* protect VA busy pin across unlocked unmap */
+            } else {
+                awe_sync_active_locked();
             }
             awe_fd = g_awe_fd;
-            if (unmap_n || freed_n) tt_nosuspend_enter();   /* protect VA busy pin & detached freed_slots across unlocked unmap+zero */
             break;
         }
     }
@@ -2727,18 +2778,15 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
             (void)tt_vm_awe_remap_locked(nullptr, 0, unmap_ops.p, unmap_n, true);
             tt::ScopedLock lk(g_awe_lock);
             awe_busy_remove_locked(busy_owner);
+            tt_nosuspend_leave();
         }
-        if (freed_n && awe_fd >= 0) {
-            static const uint8_t zeros[4096] = {};
-            for (size_t i = 0; i < freed_n; i++)
-                (void)tt_pwrite_all(awe_fd, zeros, sizeof(zeros), freed_slots.p[i] * 4096ull);
-        }
-        tt::ScopedLock lk(g_awe_lock);
         if (freed_n) {
+            awe_zero_slots(awe_fd, freed_slots.p, freed_n);
+            tt::ScopedLock lk(g_awe_lock);
             auto &slots = awe_free_slots();
-            slots.insert(slots.end(), freed_slots.p, freed_slots.p + freed_n);
+            if (tt::try_vec_grow(slots, slots.size() + freed_n))
+                slots.insert(slots.end(), freed_slots.p, freed_slots.p + freed_n);
         }
-        tt_nosuspend_leave();
     }
     if (bad) {
         ULONG_PTR z = 0;
@@ -2772,6 +2820,10 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
         {
             tt::ScopedLock lk(g_awe_lock);
             while (awe_busy_overlaps_locked(lo, hi)) awe_wait_locked();
+            size_t busy_need = 0;
+            if (!tt::checked_add(awe_busy_ranges().size(), (size_t)1u, &busy_need) ||
+                !tt::try_vec_grow(awe_busy_ranges(), busy_need))
+                return ST_NO_MEMORY;
             owner = awe_busy_add_one_locked(lo, hi);
             tt_nosuspend_enter();   /* protect VA busy pin across unlocked remap */
         }
@@ -2794,6 +2846,10 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
     awe_buf<uint64_t> slots, gens;
     awe_buf<tt_awe_map_op> ops;
     if (!pfns.alloc(n) || !sorted_pfns.alloc(n) || !prev_pfns.zalloc(n) || !slots.alloc(n) || !ops.alloc(n) || !gens.zalloc(n))
+        return ST_NO_MEMORY;
+    size_t map_bytes = 0;
+    if (!tt::checked_mul(n, sizeof(std::pair<const uintptr_t, awe_va_entry>) + 96u, &map_bytes) ||
+        !tt::try_alloc_probe(map_bytes))
         return ST_NO_MEMORY;
     if (!tt_peek_copy(pfns.p, pfn_array, pfn_bytes)) return ST_ACCESS_VIOLATION;
     memcpy(sorted_pfns.p, pfns.p, pfn_bytes);
@@ -2819,6 +2875,10 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
             if (it == p2s.end()) return ST_INVALID_PARAMETER;
             slots.p[i] = it->second.slot;
         }
+        size_t busy_need = 0;
+        if (!tt::checked_add(awe_busy_ranges().size(), (size_t)1u, &busy_need) ||
+            !tt::try_vec_grow(awe_busy_ranges(), busy_need))
+            return ST_NO_MEMORY;
         for (size_t i = 0; i < n; i++) {
             p2s[pfns.p[i]].busy++;
             int prev_fd = -1;
@@ -2887,6 +2947,10 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
         return ST_NO_MEMORY;
     if (pfn_array && (!pfns.alloc(n) || !sorted_pfns.alloc(n) || !has_slot.zalloc(n) || !target_slot.zalloc(n) || !gens.zalloc(n)))
         return ST_NO_MEMORY;
+    size_t map_bytes = 0;
+    if (pfn_array && (!tt::checked_mul(n, sizeof(std::pair<const uintptr_t, awe_va_entry>) + 96u, &map_bytes) ||
+                      !tt::try_alloc_probe(map_bytes)))
+        return ST_NO_MEMORY;
 
     if (!tt_peek_copy(vas.p, virtual_addrs, va_bytes)) return ST_ACCESS_VIOLATION;
     if (pfn_array && !tt_peek_copy(pfns.p, pfn_array, pfn_bytes)) return ST_ACCESS_VIOLATION;
@@ -2918,6 +2982,7 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
     }
 
     std::vector<std::pair<uintptr_t, uintptr_t>> ivs;
+    if (!tt::try_vec_grow(ivs, n)) return ST_NO_MEMORY;
     awe_coalesce_vas(sorted_vas.p, n, ivs);
     uint64_t owner = 0;
     {
@@ -2927,6 +2992,10 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
         auto &p2s = awe_pfn_to_slot();
 
         if (!pfn_array) {
+            size_t busy_need = 0;
+            if (!tt::checked_add(awe_busy_ranges().size(), ivs.size(), &busy_need) ||
+                !tt::try_vec_grow(awe_busy_ranges(), busy_need))
+                return ST_NO_MEMORY;
             for (size_t i = 0; i < n; i++) {
                 int prev_fd = -1;
                 uint64_t prev_off = 0;
@@ -2953,6 +3022,10 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
                 has_slot.p[i] = 1;
                 target_slot.p[i] = it->second.slot;
             }
+            size_t busy_need = 0;
+            if (!tt::checked_add(awe_busy_ranges().size(), ivs.size(), &busy_need) ||
+                !tt::try_vec_grow(awe_busy_ranges(), busy_need))
+                return ST_NO_MEMORY;
             for (size_t i = 0; i < n; i++) {
                 if (has_slot.p[i]) p2s[pfns.p[i]].busy++;
                 int prev_fd = -1;
@@ -3022,17 +3095,21 @@ NTSTATUS tt_nt_awe_map(void *addr, ULONG_PTR num_pages, const ULONG_PTR *pfn_arr
 void tt_awe_on_virtual_free(void *base, size_t size, uint64_t gen)
 {
     if (!base || !size) return;
+    if (__atomic_load_n(&g_awe_active, __ATOMIC_ACQUIRE) == 0) return;
     uintptr_t lo = (uintptr_t)base;
     uintptr_t hi = (lo <= UINTPTR_MAX - size) ? (lo + size) : UINTPTR_MAX;
     tt::ScopedLock lk(g_awe_lock);
     while (awe_busy_overlaps_locked(lo, hi)) awe_wait_locked();
     auto &v2p = awe_va_to_pfn();
-    for (auto it = v2p.begin(); it != v2p.end(); ) {
-        if (it->first >= lo && it->first < hi && it->second.gen == gen) {
+    bool erased = false;
+    for (auto it = v2p.lower_bound(lo); it != v2p.end() && it->first < hi; ) {
+        if (it->second.gen == gen) {
             awe_p2v_remove_va_locked(it->second.pfn, it->first);
             it = v2p.erase(it);
+            erased = true;
         } else ++it;
     }
+    if (erased) awe_sync_active_locked();
 }
 
 /* x86 has four arguments (its stub: ret 16). Which one x64 has besides is not proven: the last one is left out */
@@ -3095,46 +3172,58 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
         {
         tt::ScopedLock lk(g_part_lock);
         auto &v = named_parts();
-        for (auto it = v.begin(); it != v.end(); ) {
-            if (!tt_object_is_permanent(it->obj) && __atomic_load_n(&it->obj->handles, __ATOMIC_ACQUIRE) <= 0) {
-                dead.push_back(it->obj);
-                it = v.erase(it);
+        for (size_t i = 0; i < v.size(); ) {
+            if (!tt_object_is_permanent(v[i].obj) && __atomic_load_n(&v[i].obj->handles, __ATOMIC_ACQUIRE) <= 0) {
+                if (tt::try_vec_grow(dead, dead.size() + 1)) {
+                    dead.push_back(v[i].obj);
+                    if (i + 1 < v.size()) v[i] = std::move(v.back());
+                    v.pop_back();
+                    continue;
+                }
+                ++i;
                 continue;
             }
-            if (part_norm_name(it->name, ci) == key) {
-                if (tt_object_handle_pin(it->obj)) {
+            if (part_norm_name(v[i].name, ci) == key) {
+                if (tt_object_handle_pin(v[i].obj)) {
                     if (!(poa.oa.Attributes & OBJ_OPENIF)) {
-                        unpin_obj = it->obj;
+                        unpin_obj = v[i].obj;
                         out_st = ST_OBJECT_NAME_COLLISION;
-                    } else if (!part_sd_allows(it->obj, desired_access, &granted)) {
-                        unpin_obj = it->obj;
+                    } else if (!part_sd_allows(v[i].obj, desired_access, &granted)) {
+                        unpin_obj = v[i].obj;
                         out_st = ST_ACCESS_DENIED;
                     } else {
-                        found_obj = it->obj;
+                        found_obj = v[i].obj;
                         out_st = ST_OBJECT_NAME_EXISTS;
                     }
                     break;
                 }
-                if (!tt_object_is_permanent(it->obj)) {
-                    dead.push_back(it->obj);
-                    it = v.erase(it);
+                if (!tt_object_is_permanent(v[i].obj)) {
+                    if (tt::try_vec_grow(dead, dead.size() + 1)) {
+                        dead.push_back(v[i].obj);
+                        if (i + 1 < v.size()) v[i] = std::move(v.back());
+                        v.pop_back();
+                        continue;
+                    }
+                    ++i;
                     continue;
                 }
                 if (!(poa.oa.Attributes & OBJ_OPENIF)) {
                     out_st = ST_OBJECT_NAME_COLLISION;
-                } else if (!part_sd_allows(it->obj, desired_access, &granted)) {
+                } else if (!part_sd_allows(v[i].obj, desired_access, &granted)) {
                     out_st = ST_ACCESS_DENIED;
                 } else {
-                    __atomic_add_fetch(&it->obj->refs, 1, __ATOMIC_ACQ_REL);
-                    __atomic_add_fetch(&it->obj->handles, 1, __ATOMIC_ACQ_REL);
-                    found_obj = it->obj;
+                    __atomic_add_fetch(&v[i].obj->refs, 1, __ATOMIC_ACQ_REL);
+                    __atomic_add_fetch(&v[i].obj->handles, 1, __ATOMIC_ACQ_REL);
+                    found_obj = v[i].obj;
                     out_st = ST_OBJECT_NAME_EXISTS;
                 }
                 break;
             }
-            ++it;
+            ++i;
         }
         if (out_st == ST_SUCCESS) {
+            if (!tt::try_vec_grow(v, v.size() + 1)) { out_st = ST_NO_MEMORY; }
+            else {
             tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
             if (!o) { out_st = ST_NO_MEMORY; }
             else {
@@ -3164,6 +3253,7 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
                         pin_obj = o;
                     }
                 }
+            }
             }
         }
         }
@@ -3267,39 +3357,49 @@ static WINAPI NTSTATUS tt_NtOpenPartition(HANDLE *out_handle, DWORD desired_acce
     {
         tt::ScopedLock lk(g_part_lock);
         auto &v = named_parts();
-        for (auto it = v.begin(); it != v.end(); ) {
-            if (!tt_object_is_permanent(it->obj) && __atomic_load_n(&it->obj->handles, __ATOMIC_ACQUIRE) <= 0) {
-                dead.push_back(it->obj);
-                it = v.erase(it);
+        for (size_t i = 0; i < v.size(); ) {
+            if (!tt_object_is_permanent(v[i].obj) && __atomic_load_n(&v[i].obj->handles, __ATOMIC_ACQUIRE) <= 0) {
+                if (tt::try_vec_grow(dead, dead.size() + 1)) {
+                    dead.push_back(v[i].obj);
+                    if (i + 1 < v.size()) v[i] = std::move(v.back());
+                    v.pop_back();
+                    continue;
+                }
+                ++i;
                 continue;
             }
-            if (part_norm_name(it->name, ci) == key) {
-                if (tt_object_handle_pin(it->obj)) {
-                    if (!part_sd_allows(it->obj, desired_access, &granted)) {
-                        unpin_obj = it->obj;
+            if (part_norm_name(v[i].name, ci) == key) {
+                if (tt_object_handle_pin(v[i].obj)) {
+                    if (!part_sd_allows(v[i].obj, desired_access, &granted)) {
+                        unpin_obj = v[i].obj;
                         out_st = ST_ACCESS_DENIED;
                     } else {
-                        found_obj = it->obj;
+                        found_obj = v[i].obj;
                         out_st = ST_SUCCESS;
                     }
                     break;
                 }
-                if (!tt_object_is_permanent(it->obj)) {
-                    dead.push_back(it->obj);
-                    it = v.erase(it);
+                if (!tt_object_is_permanent(v[i].obj)) {
+                    if (tt::try_vec_grow(dead, dead.size() + 1)) {
+                        dead.push_back(v[i].obj);
+                        if (i + 1 < v.size()) v[i] = std::move(v.back());
+                        v.pop_back();
+                        continue;
+                    }
+                    ++i;
                     continue;
                 }
-                if (!part_sd_allows(it->obj, desired_access, &granted)) {
+                if (!part_sd_allows(v[i].obj, desired_access, &granted)) {
                     out_st = ST_ACCESS_DENIED;
                 } else {
-                    __atomic_add_fetch(&it->obj->refs, 1, __ATOMIC_ACQ_REL);
-                    __atomic_add_fetch(&it->obj->handles, 1, __ATOMIC_ACQ_REL);
-                    found_obj = it->obj;
+                    __atomic_add_fetch(&v[i].obj->refs, 1, __ATOMIC_ACQ_REL);
+                    __atomic_add_fetch(&v[i].obj->handles, 1, __ATOMIC_ACQ_REL);
+                    found_obj = v[i].obj;
                     out_st = ST_SUCCESS;
                 }
                 break;
             }
-            ++it;
+            ++i;
         }
     }
     for (tt_object *d : dead) tt_object_release(d);

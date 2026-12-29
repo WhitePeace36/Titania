@@ -7167,7 +7167,7 @@ SHARED_LAYOUTS: Tuple[str, ...] = (
     'registry, second line of a new log | src/registry.cpp | - | FileId Before before_text parse_before stamp | 293909d254b4',
     'cache files | src/util/cache_file.h | - | tt_cache_head TT_CACHE_MAGIC | 15a3ebba2bd0',
     'time zones, behind the counters of registry.gen | src/registry.cpp | - | tt_zone_page TT_ZONE_PAGE_AT | 4649013a92b0',
-    'programs of a prefix, bytes of prefix-live.lock | src/process_env.cpp | "%s/prefix-live.lock" | live_byte tt_prefix_live_session0 tt_prefix_live_try prefix_live_session0 | dbbf1fb8b50b',
+    'programs of a prefix, bytes of prefix-live.lock | src/process_env.cpp | "%s/prefix-live.lock" | live_byte tt_prefix_live_session0 tt_prefix_live_try prefix_live_session0 | 501a3613eab2',
     'last input of the session | src/user32.cpp | "/titania-%u-input" | input_clock_ms raise_word | 066cb876f8f4',
 )
 
