@@ -21066,3 +21066,8 @@ src/mf_ext.cpp                        ^test_h33_p1_dom_inet_dsh_1440\b
 src/dsound_ds.cpp                     ^test_h33_p1_dom_inet_dsh_1440\b
 src/util/audio_keep.h                 ^test_h33_p1_dom_inet_dsh_1440\b
 tests/test_h33_p1_dom_inet_dsh_1440.c ^test_h33_p1_dom_inet_dsh_1440\b
+src/user32_misc.cpp                   ^test_p3_sec24_rep2_u32m_1440\b
+src/ntdll_ktm_syscalls.cpp            ^test_p3_sec24_rep2_u32m_1440\b
+src/util/sd_tail.h                    ^test_p3_sec24_rep2_u32m_1440\b
+src/shlwapi.cpp                       ^test_p3_sec24_rep2_u32m_1440\b
+tests/test_p3_sec24_rep2_u32m_1440.c  ^test_p3_sec24_rep2_u32m_1440\b
