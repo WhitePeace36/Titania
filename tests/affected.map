@@ -21796,3 +21796,7 @@ src/unixlib.cpp                       ^test_p0_bodycam_eac_p4_1440\b
 src/loader.cpp                        ^test_p0_bodycam_eac_p4_1440\b
 src/process.cpp                       ^test_p0_bodycam_eac_p4_1440\b
 tests/test_p0_bodycam_eac_p4_1440.c   ^test_p0_bodycam_eac_p4_1440\b
+# test_h43_p1_wininet_http_1440: Bug Hunt 43 P1/P2 & Hunt 42 P1 (wininet.cpp, httpapi.cpp)
+src/wininet.cpp                       ^test_h43_p1_wininet_http_1440\b
+src/httpapi.cpp                       ^test_h43_p1_wininet_http_1440\b
+tests/test_h43_p1_wininet_http_1440.c ^test_h43_p1_wininet_http_1440\b
