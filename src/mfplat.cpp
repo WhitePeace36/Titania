@@ -830,8 +830,24 @@ static HRESULT create_memory_buffer(DWORD max, DWORD align, IMFMediaBuffer_ **ou
     *out = mb;
     return S_OK;
 }
-HRESULT tt_mf_create_media_type(IMFMediaType_ **out) { if (!out) return E_POINTER; *out = new (std::nothrow) MediaType; return *out ? S_OK : E_OUTOFMEMORY; }
-HRESULT tt_mf_create_sample(IMFSample_ **out) { if (!out) return E_POINTER; *out = new (std::nothrow) Sample; return *out ? S_OK : E_OUTOFMEMORY; }
+HRESULT tt_mf_create_media_type(IMFMediaType_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!tt_poke(out, (IMFMediaType_ *)nullptr)) return E_POINTER;
+    MediaType *mt = new (std::nothrow) MediaType;
+    if (!mt) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFMediaType_ *>(mt))) { mt->Release(); return E_POINTER; }
+    return S_OK;
+}
+HRESULT tt_mf_create_sample(IMFSample_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!tt_poke(out, (IMFSample_ *)nullptr)) return E_POINTER;
+    Sample *s = new (std::nothrow) Sample;
+    if (!s) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFSample_ *>(s))) { s->Release(); return E_POINTER; }
+    return S_OK;
+}
 HRESULT tt_mf_create_memory_buffer(DWORD max, IMFMediaBuffer_ **out) { return create_memory_buffer(max, 15, out); }
 
 static WINAPI HRESULT tt_MFCreateAttributes(IMFAttributes_ **out, UINT size) { (void)size; if (!out) return E_POINTER; AttributeStore *a = new (std::nothrow) AttributeStore; if (!a) { *out = nullptr; return E_OUTOFMEMORY; } *out = a; return S_OK; }
@@ -1421,7 +1437,15 @@ public:
     }
 };
 }
-HRESULT tt_mf_create_collection(IMFCollection_ **out) { if (!out) return E_POINTER; *out = new (std::nothrow) Collection; return *out ? S_OK : E_OUTOFMEMORY; }
+HRESULT tt_mf_create_collection(IMFCollection_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!tt_poke(out, (IMFCollection_ *)nullptr)) return E_POINTER;
+    Collection *c = new (std::nothrow) Collection;
+    if (!c) return E_OUTOFMEMORY;
+    if (!tt_poke(out, static_cast<IMFCollection_ *>(c))) { c->Release(); return E_POINTER; }
+    return S_OK;
+}
 static WINAPI HRESULT tt_MFCreateCollection(IMFCollection_ **out) { return tt_mf_create_collection(out); }
 
 /* ================================================================== audio formats */
@@ -1677,8 +1701,8 @@ public:
         if (!data && !len) return E_POINTER;
         if (data && !tt_mem_writable(data, sizeof(*data))) return E_POINTER;
         if (len && !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
-        if (data) *data = nullptr;
-        if (len) *len = 0;
+        if (data && !tt_poke(data, (BYTE *)nullptr)) return E_POINTER;
+        if (len && !tt_poke(len, (DWORD)0)) return E_POINTER;
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMediaBuffer_ *>(this));
@@ -1716,11 +1740,21 @@ public:
             { tt::AppCall app; hr = buf_->GetCurrentLength(&cur); }
             if (hr < 0) return hr;
         }
-        if (data) {
-            if (!base && offset_) return E_INVALIDARG;
-            if (!tt_poke(data, base + offset_)) return E_POINTER;
+        if (data && !base && offset_) return E_INVALIDARG;
+        DWORD out_len = cur > offset_ ? cur - offset_ : (DWORD)0;
+        BYTE *out_data = data ? (base + offset_) : nullptr;
+        if ((len && !tt_mem_writable(len, sizeof(*len))) ||
+            (data && !tt_mem_writable(data, sizeof(*data))))
+            return E_POINTER;
+        bool wrote_len = false;
+        if (len) {
+            if (!tt_poke(len, out_len)) return E_POINTER;
+            wrote_len = true;
         }
-        if (len && !tt_poke(len, cur > offset_ ? cur - offset_ : (DWORD)0)) return E_POINTER;
+        if (data && !tt_poke(data, out_data)) {
+            if (wrote_len) tt_poke(len, (DWORD)0);
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -1774,16 +1808,31 @@ public:
             { tt::AppCall app; inner_->Unlock(); }
             return E_INVALIDARG;
         }
-        *data = base + offset_;
-        if (max) *max = max_;
-        if (cur) *cur = cur_;
+        BYTE *out_data = base + offset_;
+        DWORD prev_max = 0, prev_cur = 0;
+        bool have_max = max && tt_peek_copy(&prev_max, max, sizeof(prev_max));
+        bool have_cur = cur && tt_peek_copy(&prev_cur, cur, sizeof(prev_cur));
+        bool ok = tt_mem_writable(data, sizeof(*data)) &&
+                  (!max || tt_mem_writable(max, sizeof(*max))) &&
+                  (!cur || tt_mem_writable(cur, sizeof(*cur)));
+        bool wrote_max = false, wrote_cur = false;
+        if (ok && max) { ok = tt_poke(max, max_); wrote_max = ok; }
+        if (ok && cur) { ok = tt_poke(cur, cur_); wrote_cur = ok; }
+        if (ok) ok = tt_poke(data, out_data);
+        if (!ok) {
+            if (wrote_cur && have_cur) tt_poke(cur, prev_cur);
+            if (wrote_max && have_max) tt_poke(max, prev_max);
+            lk_undo.end();
+            { tt::AppCall app; inner_->Unlock(); }
+            return E_POINTER;
+        }
         lk_undo.end();
         return S_OK;
     }
     HRESULT WINAPI Unlock() override { tt::AppCall app; return inner_->Unlock(); }
-    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER; *len = cur_; return S_OK; }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len || !tt_mem_writable(len, sizeof(*len)) || !tt_poke(len, cur_)) return E_POINTER; return S_OK; }
     HRESULT WINAPI SetCurrentLength(DWORD len) override { if (len > max_) return E_INVALIDARG; cur_ = len; return S_OK; }
-    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER; *len = max_; return S_OK; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len || !tt_mem_writable(len, sizeof(*len)) || !tt_poke(len, max_)) return E_POINTER; return S_OK; }
 };
 
 constexpr uint32_t MF_ATTR_STREAM_MAGIC = 0x41464D54u;   /* "TMFA" */
@@ -2466,6 +2515,7 @@ class MFPropertyStore final : public tt::Com<MFPropertyStore, IPropertyStore_> {
         ~Holder() { clear_pv(&val); }
         void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
         void drop() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
+        static void drop_cb(void *p) { if (p) static_cast<Holder *>(p)->drop(); }
     };
     struct Entry {
         PROPERTYKEY key{};
@@ -2523,7 +2573,9 @@ public:
             }
         }
         if (!snap) return S_FALSE;
+        tt::UnwindUndo snap_u(snap, Holder::drop_cb, false);
         HRESULT hr = copy_pv(pv, &snap->val);
+        snap_u.end();
         snap->drop();
         return hr;
     }
@@ -2532,10 +2584,12 @@ public:
         PROPERTYKEY k{};
         if (!key || !tt_probe_peek_copy(&k, key, sizeof(k)) || !pv || !tt_mem_readable(pv, sizeof(PROPVARIANT)))
             return E_INVALIDARG;
+        tt::SelfPin<MFPropertyStore> pin(this);
         Holder *holder = new (std::nothrow) Holder;
         if (!holder) return E_OUTOFMEMORY;
+        tt::UnwindUndo holder_u(holder, Holder::drop_cb, false);
         HRESULT hr = copy_pv(&holder->val, pv);
-        if (hr < 0) { holder->drop(); return hr; }
+        if (hr < 0) { holder_u.end(); holder->drop(); return hr; }
         Holder *old = nullptr;
         bool full = false;
         {
@@ -2553,6 +2607,7 @@ public:
                 else { items_.push_back({ k, holder }); holder = nullptr; }
             }
         }
+        holder_u.end();
         if (old) old->drop();
         if (holder) holder->drop();
         return full ? E_OUTOFMEMORY : S_OK;
@@ -2619,8 +2674,12 @@ public:
         size_t len = 0;
         if (!tt_safe_cwcsnlen(selector, 4096, &len)) return E_POINTER;
         if (!len) return E_INVALIDARG;
-        std::vector<WCHAR> sel(selector, selector + len + 1);
+        std::vector<WCHAR> sel;
+        if (!tt::try_vec_grow(sel, len + 1)) return E_OUTOFMEMORY;
+        sel.resize(len + 1);
+        if (!tt_peek_copy(sel.data(), selector, len * sizeof(WCHAR))) return E_POINTER;
         sel[len] = 0;
+        if (!sel[0]) return E_INVALIDARG;
         GUID found;
         bool ok = false;
         {
@@ -2633,36 +2692,51 @@ public:
                 }
         }
         if (!ok) return MF_E_NOT_FOUND;
-        memcpy(clsid, &found, sizeof(GUID));
+        if (!tt_poke_copy(clsid, &found, sizeof(GUID))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetPreferredClsidByIndex(DWORD type, DWORD index, WCHAR **selector, GUID *clsid) override
     {
         if (!selector || !clsid || !tt_mem_writable(selector, sizeof(*selector)) || !tt_mem_writable(clsid, sizeof(GUID)))
             return E_POINTER;
-        *selector = nullptr;
+        if (!tt_poke(selector, (WCHAR *)nullptr)) return E_POINTER;
         if (!valid_plugin_type(type)) return E_INVALIDARG;
         std::vector<WCHAR> sel;
         GUID found;
-        bool ok = false;
+        bool ok = false, oom = false;
         {
             tt::ScopedLock l(plugin_lock);
             DWORD cur = 0;
             for (const auto &e : preferred_plugins()) {
                 if (e.type != type) continue;
                 if (cur++ == index) {
-                    sel = e.selector;
+                    if (!tt::try_vec_grow(sel, e.selector.size())) { oom = true; break; }
+                    sel.assign(e.selector.begin(), e.selector.end());
                     found = e.clsid;
                     ok = true;
                     break;
                 }
             }
         }
+        if (oom) return E_OUTOFMEMORY;
         if (!ok) return (HRESULT)0x80070103;   /* HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS) */
         WCHAR *dup = tt_co_wcsdup(sel.data());
         if (!dup) return E_OUTOFMEMORY;
-        *selector = dup;
-        memcpy(clsid, &found, sizeof(GUID));
+        if (!tt_mem_writable(clsid, sizeof(GUID)) || !tt_mem_writable(selector, sizeof(*selector))) {
+            tt_CoTaskMemFree(dup);
+            return E_POINTER;
+        }
+        GUID prev_clsid{};
+        bool have_prev = tt_peek_copy(&prev_clsid, clsid, sizeof(GUID));
+        if (!tt_poke_copy(clsid, &found, sizeof(GUID))) {
+            tt_CoTaskMemFree(dup);
+            return E_POINTER;
+        }
+        if (!tt_poke(selector, dup)) {
+            if (have_prev) tt_poke_copy(clsid, &prev_clsid, sizeof(GUID));
+            tt_CoTaskMemFree(dup);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetPreferredClsid(DWORD type, const WCHAR *selector, const GUID *clsid) override
@@ -2673,11 +2747,14 @@ public:
         if (!len) return E_INVALIDARG;
         GUID g = {};
         if (clsid) {
-            if (!tt_mem_readable(clsid, sizeof(GUID))) return E_POINTER;
-            memcpy(&g, clsid, sizeof(GUID));
+            if (!tt_peek_copy(&g, clsid, sizeof(GUID))) return E_POINTER;
         }
-        std::vector<WCHAR> sel(selector, selector + len + 1);
+        std::vector<WCHAR> sel;
+        if (!tt::try_vec_grow(sel, len + 1)) return E_OUTOFMEMORY;
+        sel.resize(len + 1);
+        if (!tt_peek_copy(sel.data(), selector, len * sizeof(WCHAR))) return E_POINTER;
         sel[len] = 0;
+        if (!sel[0]) return E_INVALIDARG;
         tt::ScopedLock l(plugin_lock);
         auto &prefs = preferred_plugins();
         for (size_t i = 0; i < prefs.size(); i++) {
@@ -2688,6 +2765,7 @@ public:
             }
         }
         if (!clsid) return S_OK;
+        if (!tt::try_vec_grow(prefs, prefs.size() + 1)) return E_OUTOFMEMORY;
         PreferredPlugin p;
         p.type = type;
         p.selector = std::move(sel);
@@ -2697,10 +2775,9 @@ public:
     }
     HRESULT WINAPI IsDisabled(DWORD type, const GUID *clsid) override
     {
-        if (!clsid || !tt_mem_readable(clsid, sizeof(GUID))) return E_POINTER;
-        if (!valid_plugin_type(type)) return E_INVALIDARG;
         GUID g;
-        memcpy(&g, clsid, sizeof g);
+        if (!clsid || !tt_peek_copy(&g, clsid, sizeof g)) return E_POINTER;
+        if (!valid_plugin_type(type)) return E_INVALIDARG;
         if (!__atomic_load_n(&disabled_plugin_count, __ATOMIC_ACQUIRE)) return MF_E_NOT_FOUND;
         tt::ScopedLock l(plugin_lock);
         for (const auto &e : disabled_plugins())
@@ -2726,15 +2803,14 @@ public:
             }
         }
         if (!ok) return (HRESULT)0x80070103;   /* HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS) */
-        memcpy(clsid, &found, sizeof(GUID));
+        if (!tt_poke_copy(clsid, &found, sizeof(GUID))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetDisabled(DWORD type, const GUID *clsid, BOOL disable) override
     {
-        if (!clsid || !tt_mem_readable(clsid, sizeof(GUID))) return E_POINTER;
-        if (!valid_plugin_type(type)) return E_INVALIDARG;
         GUID g;
-        memcpy(&g, clsid, sizeof g);
+        if (!clsid || !tt_peek_copy(&g, clsid, sizeof g)) return E_POINTER;
+        if (!valid_plugin_type(type)) return E_INVALIDARG;
         tt::ScopedLock l(plugin_lock);
         auto &dis = disabled_plugins();
         for (size_t i = 0; i < dis.size(); i++) {
@@ -2747,6 +2823,7 @@ public:
             }
         }
         if (disable) {
+            if (!tt::try_vec_grow(dis, dis.size() + 1)) return E_OUTOFMEMORY;
             dis.push_back({ type, g });
             __atomic_store_n(&disabled_plugin_count, dis.size(), __ATOMIC_RELEASE);
         }

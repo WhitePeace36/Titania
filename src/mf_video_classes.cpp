@@ -559,38 +559,40 @@ public:
     HRESULT WINAPI CreateInstanceFromURL(const GUID &clsid, const WCHAR *url,
                                          IMFAttributes_ *attrs, const GUID &riid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!probe_out_ptr(out)) return E_POINTER;
         const GUID *pclsid = tt_refiid_ptr(clsid);
         const GUID *priid = tt_refiid_ptr(riid);
-        if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID)) ||
-            !priid || !tt_mem_readable(priid, sizeof(GUID)))
+        GUID clsid_g{}, iid_g{};
+        if (!pclsid || !tt_probe_peek_copy(&clsid_g, pclsid, sizeof(GUID)) ||
+            !priid || !tt_probe_peek_copy(&iid_g, priid, sizeof(GUID)))
             return E_INVALIDARG;
         if (!url) return E_POINTER;
         size_t len = 0;
         if (!tt_safe_wcsnlen(url, 32767, &len) || len == 0 || len >= 32767) return E_INVALIDARG;
         if (attrs && !probe_obj(attrs)) return E_INVALIDARG;
 
-        if (*pclsid == CLSID_MFSourceReader_) {
+        if (clsid_g == CLSID_MFSourceReader_) {
             typedef HRESULT (WINAPI *fn_t)(const WCHAR *, IMFAttributes_ *, IMFSourceReader_ **);
             fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSourceReaderFromURL");
             if (!fn) return E_NOTIMPL;
             IMFSourceReader_ *sr = nullptr;
             HRESULT hr = fn(url, attrs, &sr);
             if (hr < 0 || !sr) return hr < 0 ? hr : E_FAIL;
-            hr = sr->QueryInterface(*priid, out);
-            sr->Release();
+            tt::CallRefs refs;
+            refs.hold(sr, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
+            { tt::AppCall app; hr = sr->QueryInterface(StackGuid(iid_g), out); }
             return hr;
         }
-        if (*pclsid == CLSID_MFSinkWriter_) {
+        if (clsid_g == CLSID_MFSinkWriter_) {
             typedef HRESULT (WINAPI *fn_t)(const WCHAR *, IMFByteStream_ *, IMFAttributes_ *, tt::IUnknown **);
             fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSinkWriterFromURL");
             if (!fn) return E_NOTIMPL;
             tt::IUnknown *sw = nullptr;
             HRESULT hr = fn(url, nullptr, attrs, &sw);
             if (hr < 0 || !sw) return hr < 0 ? hr : E_FAIL;
-            hr = sw->QueryInterface(*priid, out);
-            sw->Release();
+            tt::CallRefs refs;
+            refs.hold(sw, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
+            { tt::AppCall app; hr = sw->QueryInterface(StackGuid(iid_g), out); }
             return hr;
         }
         return CLASS_E_CLASSNOTAVAILABLE_v;
@@ -1391,10 +1393,11 @@ public:
     {
         if (flags != 0) return E_INVALIDARG;
         if (!bufs || !status) return E_POINTER;
-        if (!tt_mem_writable(status, sizeof(*status))) return E_POINTER;
-        *status = 0;
+        if (!tt_mem_writable(status, sizeof(*status)) || !tt_mem_writable(bufs, sizeof(*bufs)))
+            return E_POINTER;
+        DWORD z0 = 0;
+        if (!tt_probe_poke_copy(status, &z0, sizeof(z0))) return E_POINTER;
         if (n < 1) return E_INVALIDARG;
-        if (!tt_mem_writable(bufs, sizeof(*bufs))) return E_POINTER;
         MFT_OUTPUT_DATA_BUFFER_ out_buf = {};
         if (!tt_probe_peek_copy(&out_buf, bufs, sizeof(out_buf))) return E_POINTER;
         if (out_buf.dwStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
@@ -1580,16 +1583,17 @@ public:
                 hr = E_POINTER;
             } else if (lock_max < payload->size()) {
                 hr = MF_E_BUFFERTOOSMALL;
-            } else if (!tt_mem_writable(dst, payload->size())) {
-                hr = E_POINTER;
             } else {
                 DWORD out_sz = (DWORD)payload->size();
-                memcpy(dst, payload->data(), out_sz);
-                refs.undo(payload);
-                payload = nullptr;
-                refs.undo(buf);   /* unlocks buf before SetCurrentLength */
-                unlocked = true;
-                { tt::AppCall app; hr = buf->SetCurrentLength(out_sz); }
+                if (out_sz && !tt_probe_poke_copy(dst, payload->data(), out_sz)) {
+                    hr = E_POINTER;
+                } else {
+                    refs.undo(payload);
+                    payload = nullptr;
+                    refs.undo(buf);   /* unlocks buf before SetCurrentLength */
+                    unlocked = true;
+                    { tt::AppCall app; hr = buf->SetCurrentLength(out_sz); }
+                }
             }
             if (!unlocked) refs.undo(buf);
         }
@@ -1604,7 +1608,15 @@ public:
         out_buf.pEvents = nullptr;
         if (created) out_buf.pSample = out_sample;
         DWORD st0 = 0;
-        if (!tt_probe_poke_copy(status, &st0, sizeof(st0)) || !tt_probe_poke_copy(bufs, &out_buf, sizeof(out_buf))) return E_POINTER;
+        if (!tt_mem_writable(status, sizeof(st0)) || !tt_mem_writable(bufs, sizeof(out_buf)))
+            return E_POINTER;
+        DWORD prev_st = 0;
+        bool have_prev_st = tt_probe_peek_copy(&prev_st, status, sizeof(prev_st));
+        if (!tt_probe_poke_copy(status, &st0, sizeof(st0))) return E_POINTER;
+        if (!tt_probe_poke_copy(bufs, &out_buf, sizeof(out_buf))) {
+            if (have_prev_st) tt_probe_poke_copy(status, &prev_st, sizeof(prev_st));
+            return E_POINTER;
+        }
         if (created) refs.give(out_sample);
         return S_OK;
     }
@@ -1831,15 +1843,21 @@ static WINAPI HRESULT tt_MFCreateSAMIByteStreamPlugin(const GUID *riid, void **p
 static WINAPI HRESULT tt_MFCreateRemoteDesktopPlugin(tt_mf_video::IMFRemoteDesktopPlugin_ **ppPlugin)
 {
     if (!ppPlugin || !tt_mem_writable(ppPlugin, sizeof(*ppPlugin))) return E_POINTER;
-    *ppPlugin = new (std::nothrow) tt_mf_video::RemoteDesktopPlugin;
-    return *ppPlugin ? S_OK : E_OUTOFMEMORY;
+    if (!tt_poke(ppPlugin, (tt_mf_video::IMFRemoteDesktopPlugin_ *)nullptr)) return E_POINTER;
+    auto *obj = new (std::nothrow) tt_mf_video::RemoteDesktopPlugin;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppPlugin, static_cast<tt_mf_video::IMFRemoteDesktopPlugin_ *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_MFCreateMediaProcessor(tt::IUnknown **ppProcessor)
 {
     if (!ppProcessor || !tt_mem_writable(ppProcessor, sizeof(*ppProcessor))) return E_POINTER;
-    *ppProcessor = new (std::nothrow) tt_mf_video::SimpleMfObject;
-    return *ppProcessor ? S_OK : E_OUTOFMEMORY;
+    if (!tt_poke(ppProcessor, (tt::IUnknown *)nullptr)) return E_POINTER;
+    auto *obj = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppProcessor, static_cast<tt::IUnknown *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_MFCreateAppSourceProxy(tt::IUnknown *src, const GUID *riid, void **ppv)
@@ -2288,8 +2306,10 @@ static HRESULT asf_find_header_subobj(const BYTE *hdr, DWORD hdr_len, const GUID
 static WINAPI HRESULT tt_ASFCreateLibrary(void **ppLib)
 {
     if (!tt_mf_video::probe_out_ptr(ppLib)) return E_POINTER;
-    *ppLib = new (std::nothrow) tt_mf_video::SimpleMfObject;
-    return *ppLib ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppLib, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_ASFGetRootObject(const BYTE *buf, DWORD len, const GUID *target,
@@ -2366,43 +2386,55 @@ static WINAPI HRESULT tt_CreateAsfCellPoolAllocator(DWORD cell_size, DWORD pool_
 {
     (void)cell_size; (void)pool_count;
     if (!tt_mf_video::probe_out_ptr(ppAlloc)) return E_POINTER;
-    *ppAlloc = new (std::nothrow) tt_mf_video::SimpleMfObject;
-    return *ppAlloc ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppAlloc, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_ASFCreateIndexMaker(void **ppMaker)
 {
     if (!tt_mf_video::probe_out_ptr(ppMaker)) return E_POINTER;
-    *ppMaker = new (std::nothrow) tt_mf_video::SimpleMfObject;
-    return *ppMaker ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppMaker, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_ASFCreateIndexMakerFileSink(void **ppSink)
 {
     if (!tt_mf_video::probe_out_ptr(ppSink)) return E_POINTER;
-    *ppSink = new (std::nothrow) tt_mf_video::SimpleMfObject;
-    return *ppSink ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppSink, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_ASFCreateMediaObjectIndexMaker(void **ppMaker)
 {
     if (!tt_mf_video::probe_out_ptr(ppMaker)) return E_POINTER;
-    *ppMaker = new (std::nothrow) tt_mf_video::SimpleMfObject;
-    return *ppMaker ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppMaker, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_ASFCreateBitrateTracker(void **ppTracker)
 {
     if (!tt_mf_video::probe_out_ptr(ppTracker)) return E_POINTER;
-    *ppTracker = new (std::nothrow) tt_mf_video::SimpleMfObject;
-    return *ppTracker ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppTracker, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_ASFCreateIOMonitor(void **ppMonitor)
 {
     if (!tt_mf_video::probe_out_ptr(ppMonitor)) return E_POINTER;
-    *ppMonitor = new (std::nothrow) tt_mf_video::SimpleMfObject;
-    return *ppMonitor ? S_OK : E_OUTOFMEMORY;
+    auto *obj = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    if (!obj) return E_OUTOFMEMORY;
+    if (!tt_poke(ppMonitor, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_ASFCreateStreamSelector(void *pProfile, void **ppSelector)
@@ -2463,8 +2495,8 @@ static WINAPI HRESULT tt_ASFReadHeaderFromFileHandle(HANDLE hFile, BYTE **ppHead
     if (!ppHeader || !pcbHeader) return E_POINTER;
     if (!tt_mem_writable(ppHeader, sizeof(*ppHeader)) || !tt_mem_writable(pcbHeader, sizeof(*pcbHeader)))
         return E_POINTER;
-    *ppHeader = nullptr;
-    *pcbHeader = 0;
+    if (!tt_poke(ppHeader, (BYTE *)nullptr) || !tt_poke(pcbHeader, (DWORD)0))
+        return E_POINTER;
     if (!hFile || hFile == INVALID_HANDLE_VALUE) return E_INVALIDARG;
 
     typedef BOOL (WINAPI *read_fn_t)(HANDLE, void *, DWORD, DWORD *, void *);
@@ -2503,8 +2535,20 @@ static WINAPI HRESULT tt_ASFReadHeaderFromFileHandle(HANDLE hFile, BYTE **ppHead
         }
         read_done += got2;
     }
-    *ppHeader = buf;
-    *pcbHeader = (DWORD)sz;
+    DWORD out_sz = (DWORD)sz;
+    if (!tt_mem_writable(pcbHeader, sizeof(*pcbHeader)) || !tt_mem_writable(ppHeader, sizeof(*ppHeader))) {
+        tt_CoTaskMemFree(buf);
+        return E_POINTER;
+    }
+    if (!tt_poke(pcbHeader, out_sz)) {
+        tt_CoTaskMemFree(buf);
+        return E_POINTER;
+    }
+    if (!tt_poke(ppHeader, buf)) {
+        tt_poke(pcbHeader, (DWORD)0);
+        tt_CoTaskMemFree(buf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -2513,8 +2557,8 @@ static WINAPI HRESULT tt_ASFReadHeaderFromFile(const WCHAR *filename, BYTE **ppH
     if (!ppHeader || !pcbHeader) return E_POINTER;
     if (!tt_mem_writable(ppHeader, sizeof(*ppHeader)) || !tt_mem_writable(pcbHeader, sizeof(*pcbHeader)))
         return E_POINTER;
-    *ppHeader = nullptr;
-    *pcbHeader = 0;
+    if (!tt_poke(ppHeader, (BYTE *)nullptr) || !tt_poke(pcbHeader, (DWORD)0))
+        return E_POINTER;
     if (!filename) return E_INVALIDARG;
     size_t len = 0;
     if (!tt_safe_wcsnlen(filename, 32767, &len) || len == 0 || len >= 32767) return E_INVALIDARG;

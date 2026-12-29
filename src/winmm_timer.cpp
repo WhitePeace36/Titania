@@ -116,89 +116,88 @@ DWORD WINAPI timer_thread(void *)
     /* the test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_TIMER_CALL_MS ms between the check of a callback and its call, and before an event is signalled */
     const char *hooks = getenv("TITANIA_TEST_HOOKS"), *hold = getenv("TITANIA_TEST_TIMER_CALL_MS");
     const int hold_ms = hooks && hooks[0] == '1' && hold ? atoi(hold) : 0;
-    struct UnlockGuard {
-        pthread_mutex_t &m;
-        explicit UnlockGuard(pthread_mutex_t &mu) : m(mu) { pthread_mutex_unlock(&m); }
-        ~UnlockGuard() { pthread_mutex_lock(&m); }
-    };
-    tt::ScopedLock l(lock);
     for (;;) {
-        if (tt_process_only_exiter()) break;
-        MmTimer *next = nullptr;
-        for (MmTimer &t : timers)
-            if (t.id && !t.firing && (!next || t.due_ns < next->due_ns)) next = &t;
-        if (!next) { tt_cond_wait_look(&wake, &lock); continue; }
-        int64_t now = mono_ns();
-        if (now < next->due_ns) { tt_cond_wait_look(&wake, &lock, next->due_ns); continue; }   /* re-evaluated: timers may have changed */
-        MmTimer t = *next;
-        if (t.flags & TIME_PERIODIC) {
-            int64_t period_ns = (int64_t)t.delay * 1000000LL;
-            next->due_ns += period_ns;
-            int64_t cap = period_ns * 4 > 50000000LL ? period_ns * 4 : 50000000LL;
-            if (now - next->due_ns > cap) next->due_ns = now + period_ns;   /* avoid catch-up storm after hitch/suspend */
-        }
-        /* a one-shot timer is gone once its callback returns: during the callback its ID is still
-         * valid, so timeKillEvent from the callback succeeds, as on Windows (bug: TIMERR_NOCANDO,
-         * Wine's timer.c test_timer_lifetime) */
-        else if (t.flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE)) { next->id = 0; next->period = 0; }   /* gone before the event wakes anyone */
-        else next->firing = true;
-        /* TIME_KILL_SYNCHRONOUS: marked before the timer lock goes, so a timeKillEvent that finds the timer
-         * still set waits for this callback. (bug: a lock held around the callback: once the program had ended
-         * the thread in one, the kill of every synchronous timer hung) */
-        bool fn = !(t.flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE));
-        bool sync = t.flags & TIME_KILL_SYNCHRONOUS;   /* (an event's signal, too: bug, it came after the kill, also to the next event with that handle value) */
-        if (sync) sync_id = t.id;
-        bool bad_cb = false;
+        MmTimer t{};
+        MmTimer *slot = nullptr;
+        bool fn = false, sync = false;
         {
-            UnlockGuard u(lock);
-            if (__builtin_expect(hold_ms, 0) && !fn) usleep(hold_ms * 1000);
-            if (t.flags & TIME_CALLBACK_EVENT_SET) set_event((HANDLE)t.func);
-            else if (t.flags & TIME_CALLBACK_EVENT_PULSE) pulse_event((HANDLE)t.func);
-            else {
-                const uint64_t *vg = vm_gen_ptr();
-                uint64_t gen = vg ? __atomic_load_n(vg, __ATOMIC_ACQUIRE) : 0;
-                CbCache &cc = cb_cache[t.id % MAX_TIMERS];
-                bool exec_ok;
-                if (vg && cc.id == t.id && cc.func == t.func && cc.gen == gen) {
-                    exec_ok = cc.ok;
-                } else {
-                    exec_ok = tt_code_executable(t.func);
-                    if (vg) { cc.id = t.id; cc.func = t.func; cc.gen = gen; cc.ok = exec_ok; }
-                }
-                if (__builtin_expect(hold_ms, 0)) usleep(hold_ms * 1000);
-                bad_cb = !exec_ok || !tt_seh_guard(call_timer, &t, call_page_gone, &t, nullptr);
+            tt::ScopedLock l(lock);
+            if (tt_process_only_exiter()) break;
+            MmTimer *next = nullptr;
+            for (MmTimer &x : timers)
+                if (x.id && !x.firing && (!next || x.due_ns < next->due_ns)) next = &x;
+            if (!next) { tt_cond_wait_look(&wake, &lock); continue; }
+            int64_t now = mono_ns();
+            if (now < next->due_ns) { tt_cond_wait_look(&wake, &lock, next->due_ns); continue; }   /* re-evaluated: timers may have changed */
+            slot = next;
+            t = *next;
+            if (t.flags & TIME_PERIODIC) {
+                int64_t period_ns = (int64_t)t.delay * 1000000LL;
+                next->due_ns += period_ns;
+                int64_t cap = period_ns * 4 > 50000000LL ? period_ns * 4 : 50000000LL;
+                if (now - next->due_ns > cap) next->due_ns = now + period_ns;   /* avoid catch-up storm after hitch/suspend */
+            }
+            /* a one-shot timer is gone once its callback returns: during the callback its ID is still
+             * valid, so timeKillEvent from the callback succeeds, as on Windows (bug: TIMERR_NOCANDO,
+             * Wine's timer.c test_timer_lifetime) */
+            else if (t.flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE)) { next->id = 0; next->period = 0; }   /* gone before the event wakes anyone */
+            else next->firing = true;
+            /* TIME_KILL_SYNCHRONOUS: marked before the timer lock goes, so a timeKillEvent that finds the timer
+             * still set waits for this callback. (bug: a lock held around the callback: once the program had ended
+             * the thread in one, the kill of every synchronous timer hung) */
+            fn = !(t.flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE));
+            sync = (t.flags & TIME_KILL_SYNCHRONOUS) != 0;   /* (an event's signal, too: bug, it came after the kill, also to the next event with that handle value) */
+            if (sync) sync_id = t.id;
+        }
+        bool bad_cb = false;
+        if (__builtin_expect(hold_ms, 0) && !fn) usleep(hold_ms * 1000);
+        if (t.flags & TIME_CALLBACK_EVENT_SET) set_event((HANDLE)t.func);
+        else if (t.flags & TIME_CALLBACK_EVENT_PULSE) pulse_event((HANDLE)t.func);
+        else {
+            const uint64_t *vg = vm_gen_ptr();
+            uint64_t gen = vg ? __atomic_load_n(vg, __ATOMIC_ACQUIRE) : 0;
+            CbCache &cc = cb_cache[t.id % MAX_TIMERS];
+            bool exec_ok;
+            if (vg && cc.id == t.id && cc.func == t.func && cc.gen == gen) {
+                exec_ok = cc.ok;
+            } else {
+                exec_ok = tt_code_executable(t.func);
+                if (vg) { cc.id = t.id; cc.func = t.func; cc.gen = gen; cc.ok = exec_ok; }
+            }
+            if (__builtin_expect(hold_ms, 0)) usleep(hold_ms * 1000);
+            bad_cb = !exec_ok || !tt_seh_guard(call_timer, &t, call_page_gone, &t, nullptr);
+        }
+        UINT drop_period = 0;
+        {
+            tt::ScopedLock l(lock);
+            if (sync) { sync_id = 0; pthread_cond_broadcast(&sync_done); }
+            if (bad_cb && slot->id == t.id) {
+                drop_period = slot->period;
+                slot->id = 0; slot->period = 0; slot->firing = false;
+            } else if (!(t.flags & TIME_PERIODIC) && !fn) {
+                drop_period = t.period;
+            } else if (!(t.flags & TIME_PERIODIC) && slot->id == t.id) {   /* not killed by its callback (which released it) */
+                drop_period = slot->period;
+                slot->id = 0; slot->period = 0; slot->firing = false;
             }
         }
-        if (sync) { sync_id = 0; pthread_cond_broadcast(&sync_done); }
-        if (bad_cb && next->id == t.id) {
-            UINT p = next->period;
-            next->id = 0; next->period = 0; next->firing = false;
-            UnlockGuard u(lock);
-            period_ref(p, false);
-        } else if (!(t.flags & TIME_PERIODIC) && !fn) {
-            UnlockGuard u(lock);
-            period_ref(t.period, false);
-        } else if (!(t.flags & TIME_PERIODIC) && next->id == t.id) {   /* not killed by its callback (which released it) */
-            UINT p = next->period;
-            next->id = 0; next->period = 0; next->firing = false;
-            UnlockGuard u(lock);
-            period_ref(p, false);
-        }
+        if (drop_period) period_ref(drop_period, false);
     }
     return 0;
 }
 
-struct OptLock {
-    bool held = false;
-    explicit OptLock(bool try_only)
-    {
-        held = try_only ? (pthread_mutex_trylock(&lock) == 0) : (pthread_mutex_lock(&lock), true);
+template <class F> bool with_timer_lock(bool try_only, F &&fn)
+{
+    if (!try_only) {
+        tt::ScopedLock l(lock);
+        fn();
+        return true;
     }
-    ~OptLock() { if (held) pthread_mutex_unlock(&lock); }
-    explicit operator bool() const { return held; }
-    OptLock(const OptLock &) = delete;
-    OptLock &operator=(const OptLock &) = delete;
-};
+    if (pthread_mutex_trylock(&lock) != 0) return false;
+    struct TryRelease { ~TryRelease() { pthread_mutex_unlock(&lock); } } rel;
+    fn();
+    return true;
+}
 
 }   // namespace
 
@@ -217,26 +216,23 @@ static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWOR
     period_ref(req_period, true);   /* before publishing t.id so a concurrent kill/expiry cannot release before acquire */
     UINT id = 0;
     HANDLE started = nullptr;
-    {
-        OptLock l(down);
-        if (l) {   /* a frozen thread may hold it */
-            UINT i = 0;
-            while (i < MAX_TIMERS && timers[i].id) i++;
-            if (i < MAX_TIMERS) {   /* Windows' limit (Wine's tests: the 17th fails) */
-                /* fresh 16-bit IDs (bug: they outgrew a WORD after ~4096 timers); i stays id % 16 */
-                do id = (WORD)(MAX_TIMERS * ++created + i); while (!id);
-                MmTimer &t = timers[i];
-                t.id = id; t.delay = delay; t.flags = flags; t.func = func; t.user = user; t.firing = false;
-                t.period = req_period;
-                t.due_ns = mono_ns() + (int64_t)delay * 1000000LL;
-                if (!thread) {
-                    DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
-                    thread = started = tt_thread_create_internal(0, timer_thread, nullptr, 0, &thread_id, &err);
-                    if (!thread) { t.id = 0; t.period = 0; id = 0; }
-                }
+    with_timer_lock(down, [&] {   /* a frozen thread may hold it during shutdown */
+        UINT i = 0;
+        while (i < MAX_TIMERS && timers[i].id) i++;
+        if (i < MAX_TIMERS) {   /* Windows' limit (Wine's tests: the 17th fails) */
+            /* fresh 16-bit IDs (bug: they outgrew a WORD after ~4096 timers); i stays id % 16 */
+            do id = (WORD)(MAX_TIMERS * ++created + i); while (!id);
+            MmTimer &t = timers[i];
+            t.id = id; t.delay = delay; t.flags = flags; t.func = func; t.user = user; t.firing = false;
+            t.period = req_period;
+            t.due_ns = mono_ns() + (int64_t)delay * 1000000LL;
+            if (!thread) {
+                DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
+                thread = started = tt_thread_create_internal(0, timer_thread, nullptr, 0, &thread_id, &err);
+                if (!thread) { t.id = 0; t.period = 0; id = 0; }
             }
         }
-    }
+    });
     if (!id) { period_ref(req_period, false); return 0; }
     if (started) k32<BOOL (WINAPI *)(HANDLE, int)>("SetThreadPriority")(started, 15 /* THREAD_PRIORITY_TIME_CRITICAL */);
     pthread_cond_signal(&wake);
@@ -249,14 +245,15 @@ static WINAPI UINT tt_timeKillEvent(UINT id)
     pthread_once(&wake_once, init_wake);
     UINT flags, period;
     bool down = shutting_down();
-    {
-        OptLock l(down);
-        if (!l) return TIMERR_NOCANDO;
+    bool found = false;
+    bool locked = with_timer_lock(down, [&] {
         MmTimer &t = timers[id % MAX_TIMERS];
-        if (!id || t.id != id) return TIMERR_NOCANDO;
+        if (!id || t.id != id) return;
         flags = t.flags; period = t.period;
         t.id = 0; t.period = 0; t.firing = false;
-    }
+        found = true;
+    });
+    if (!locked || !found) return TIMERR_NOCANDO;
     pthread_cond_signal(&wake);
     /* during shutdown the timer thread is frozen, maybe inside a callback: no wait
      * (bug: timeKillEvent from DLL_PROCESS_DETACH blocked until the exit watchdog, 5 s) */

@@ -21710,3 +21710,10 @@ src/dcomp_effects.inc                 ^test_h43_p1_cns_dcomp_dxva_1440\b
 src/dxva2.cpp                         ^test_h43_p1_cns_dcomp_dxva_1440\b
 src/iocp.cpp                          ^test_h43_p1_cns_dcomp_dxva_1440\b
 tests/test_h43_p1_cns_dcomp_dxva_1440.c ^test_h43_p1_cns_dcomp_dxva_1440\b
+
+# test_h43_p0_oleole_mfplat_1440: Hunt 43 P0/P1 ole32_ole, mfplat, mf_video_classes, winmm_timer
+src/ole32_ole.cpp                     ^test_h43_p0_oleole_mfplat_1440\b
+src/mfplat.cpp                        ^test_h43_p0_oleole_mfplat_1440\b
+src/mf_video_classes.cpp              ^test_h43_p0_oleole_mfplat_1440\b
+src/winmm_timer.cpp                   ^test_h43_p0_oleole_mfplat_1440\b
+tests/test_h43_p0_oleole_mfplat_1440.c ^test_h43_p0_oleole_mfplat_1440\b

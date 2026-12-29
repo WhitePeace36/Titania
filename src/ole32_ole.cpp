@@ -246,22 +246,26 @@ bool builtin_class(const GUID &c) { return c == CLSID_StdFont_ole || c == CLSID_
 static WINAPI HRESULT tt_OleRegGetUserType(const GUID *clsid, DWORD form, WCHAR **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
-    *out = nullptr;
+    if (!tt_poke(out, (WCHAR *)nullptr)) return E_POINTER_;
     GUID c;
     if (!tt_probe_read_guid(clsid, &c)) return E_INVALIDARG_;
     HKEY k;
     if (open_clsid_key(c, nullptr, 0x20019 /* KEY_READ */, &k)) {
         if (!builtin_class(c)) return REGDB_E_CLASSNOTREG;
-        *out = co_strdup((const WCHAR *)(c == CLSID_StdFont_ole ? u"Standard Font" : u"Standard Picture"));
-        return *out ? S_OK : E_OUTOFMEMORY_;
+        WCHAR *s = co_strdup((const WCHAR *)(c == CLSID_StdFont_ole ? u"Standard Font" : u"Standard Picture"));
+        if (!s) return E_OUTOFMEMORY_;
+        if (!tt_poke(out, s)) { tt_CoTaskMemFree(s); return E_POINTER_; }
+        return S_OK;
     }
     std::u16string v; bool ok = false;
     if (form != 1 /* USERCLASSTYPE_FULL */) { char sub[32]; snprintf(sub, sizeof sub, "AuxUserType\\%u", (unsigned)form); ok = key_default(k, sub, &v) && !v.empty(); }
     if (!ok) ok = key_default(k, nullptr, &v) && !v.empty();      /* the full name stands in for the others */
     close_key(k);
     if (!ok) return REGDB_E_READREGDB;
-    *out = co_strdup((const WCHAR *)v.c_str());
-    return *out ? S_OK : E_OUTOFMEMORY_;
+    WCHAR *s = co_strdup((const WCHAR *)v.c_str());
+    if (!s) return E_OUTOFMEMORY_;
+    if (!tt_poke(out, s)) { tt_CoTaskMemFree(s); return E_POINTER_; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_OleRegGetMiscStatus(const GUID *clsid, DWORD aspect, DWORD *status)
 {
@@ -809,14 +813,30 @@ static WINAPI HRESULT tt_OleLoadFromStream(IStream_ *stm, const GUID *iid, void 
 /* ------------------------------------------------------------------ advise holders */
 namespace {
 class StatEnum final : public tt::Com<StatEnum, IEnumSTATDATA_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<STATDATA_> v_; size_t pos_ = 0;
     explicit StatEnum(std::vector<STATDATA_> v, size_t pos) : v_(std::move(v)), pos_(pos) {}
+    static void drop_staged(void *p)
+    {
+        auto *sv = static_cast<std::vector<STATDATA_> *>(p);
+        if (!sv) return;
+        while (!sv->empty()) {
+            IAdviseSink_ *sink = sv->back().pAdvSink;
+            sv->pop_back();
+            tt::com_release_safe(sink);
+        }
+        delete sv;
+    }
 public:
     /* the enumerator owns its copy before any sink is called (a sink that raises leaves no buffer behind; the
      * enumerator's Release gives back the references taken so far); a sink that is gone is listed as null */
     static StatEnum *create(const std::vector<STATDATA_> &src, size_t pos = 0)
     {
-        std::vector<STATDATA_> v(src);
+        std::vector<STATDATA_> v;
+        if (!src.empty()) {
+            if (!tt::try_vec_grow(v, src.size())) return nullptr;
+            v.assign(src.begin(), src.end());
+        }
         for (auto &s : v) s.pAdvSink = nullptr;
         StatEnum *e = new (std::nothrow) StatEnum(std::move(v), pos);
         if (!e) return nullptr;
@@ -827,7 +847,7 @@ public:
         refs.give(e);
         return e;
     }
-    ~StatEnum() { for (auto &s : v_) tt::com_release_safe(s.pAdvSink); }
+    ~StatEnum() { for (auto &s : v_) tt::com_release_safe(s.pAdvSink); pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATDATA_ }); }
 struct OleSelfPin {
     tt::IUnknown *self_;
@@ -852,29 +872,91 @@ struct OleSelfPin {
         size_t out_bytes = 0;
         if (n && (!tt::checked_mul((size_t)n, sizeof(STATDATA_), &out_bytes) || !tt_mem_writable(out, out_bytes)))
             return E_POINTER_;
-        OleSelfPin pin(this);
-        ULONG k = 0;
-        for (; k < n && pos_ < v_.size(); k++) {
-            STATDATA_ item = v_[pos_];
-            if (item.pAdvSink && tt_probe_com_iface(item.pAdvSink, 3, true)) { tt::AppCall app; item.pAdvSink->AddRef(); }
-            if (!tt_poke_copy(out + k, &item, sizeof item)) {
-                if (item.pAdvSink && tt_probe_com_iface(item.pAdvSink, 3, true)) { tt::AppCall app; item.pAdvSink->Release(); }
-                if (fetched) tt_poke(fetched, k);
-                return E_POINTER_;
-            }
-            pos_++;
+        if (n == 0) {
+            if (fetched && !tt_poke(fetched, (ULONG)0)) return E_POINTER_;
+            return S_OK;
         }
-        if (fetched && !tt_poke(fetched, k)) return E_POINTER_;
+        OleSelfPin pin(this);
+        size_t start = 0;
+        {
+            tt::ScopedLock l(lock_);
+            start = pos_;
+        }
+        size_t avail = start < v_.size() ? v_.size() - start : 0;
+        size_t take = (size_t)n < avail ? (size_t)n : avail;
+        if (take == 0) {
+            if (fetched && !tt_poke(fetched, (ULONG)0)) return E_POINTER_;
+            return S_FALSE;
+        }
+        auto *staged = new (std::nothrow) std::vector<STATDATA_>();
+        if (!staged) return E_OUTOFMEMORY_;
+        tt::UnwindUndo staged_u(staged, drop_staged, false);
+        if (!tt::try_vec_grow(*staged, take)) {
+            staged_u.end();
+            delete staged;
+            return E_OUTOFMEMORY_;
+        }
+        for (size_t i = 0; i < take; i++) {
+            STATDATA_ item = v_[start + i];
+            if (item.pAdvSink && !tt::com_addref_safe(item.pAdvSink)) item.pAdvSink = nullptr;
+            staged->push_back(item);
+        }
+        size_t copy_bytes = take * sizeof(STATDATA_);
+        ULONG k = (ULONG)take;
+        ULONG prev_fetched = 0;
+        bool have_prev = fetched && tt_peek_copy(&prev_fetched, fetched, sizeof(prev_fetched));
+        bool ok = tt_mem_writable(out, copy_bytes) && (!fetched || tt_mem_writable(fetched, sizeof *fetched));
+        if (ok && fetched) ok = tt_poke(fetched, k);
+        size_t done = 0;
+        if (ok) {
+            ok = tt_poke_copy(out, staged->data(), copy_bytes, &done);
+            if (!ok) {
+                if (done) tt_poke_zero(out, done);
+                if (fetched && have_prev) tt_poke(fetched, prev_fetched);
+            }
+        }
+        if (!ok) {
+            while (!staged->empty()) {
+                IAdviseSink_ *sink = staged->back().pAdvSink;
+                staged->pop_back();
+                tt::com_release_safe(sink);
+            }
+            staged_u.end();
+            delete staged;
+            return E_POINTER_;
+        }
+        staged_u.end();
+        delete staged;
+        {
+            tt::ScopedLock l(lock_);
+            if (pos_ == start) pos_ = start + take;
+        }
         return k == n ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { if (n > v_.size() - pos_) { pos_ = v_.size(); return S_FALSE; } pos_ += n; return S_OK; }
-    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Skip(ULONG n) override
+    {
+        tt::ScopedLock l(lock_);
+        if (n > v_.size() - pos_) { pos_ = v_.size(); return S_FALSE; }
+        pos_ += n;
+        return S_OK;
+    }
+    HRESULT WINAPI Reset() override
+    {
+        tt::ScopedLock l(lock_);
+        pos_ = 0;
+        return S_OK;
+    }
     HRESULT WINAPI Clone(IEnumSTATDATA_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER_;
-        tt_poke(out, (IEnumSTATDATA_ *)nullptr);
+        if (!tt_poke(out, (IEnumSTATDATA_ *)nullptr)) return E_POINTER_;
         OleSelfPin pin(this);
-        StatEnum *e = StatEnum::create(v_, pos_);
+        size_t pos;
+        {
+            tt::ScopedLock l(lock_);
+            pos = pos_;
+        }
+        StatEnum *e = StatEnum::create(v_, pos);
         if (!e) return E_OUTOFMEMORY_;
         if (!tt_poke(out, static_cast<IEnumSTATDATA_ *>(e))) { e->Release(); return E_POINTER_; }
         return S_OK;
@@ -1086,14 +1168,20 @@ public:
 static WINAPI HRESULT tt_CreateDataAdviseHolder(IDataAdviseHolder_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
-    *out = new (std::nothrow) DataAdviseHolder();
-    return *out ? S_OK : E_OUTOFMEMORY_;
+    if (!tt_poke(out, (IDataAdviseHolder_ *)nullptr)) return E_POINTER_;
+    auto *h = new (std::nothrow) DataAdviseHolder();
+    if (!h) return E_OUTOFMEMORY_;
+    if (!tt_poke(out, static_cast<IDataAdviseHolder_ *>(h))) { h->Release(); return E_POINTER_; }
+    return S_OK;
 }
 static WINAPI HRESULT tt_CreateOleAdviseHolder(IOleAdviseHolder_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
-    *out = new (std::nothrow) OleAdviseHolder();
-    return *out ? S_OK : E_OUTOFMEMORY_;
+    if (!tt_poke(out, (IOleAdviseHolder_ *)nullptr)) return E_POINTER_;
+    auto *h = new (std::nothrow) OleAdviseHolder();
+    if (!h) return E_OUTOFMEMORY_;
+    if (!tt_poke(out, static_cast<IOleAdviseHolder_ *>(h))) { h->Release(); return E_POINTER_; }
+    return S_OK;
 }
 
 /* ------------------------------------------------------------------ in-place menus, accelerators */
