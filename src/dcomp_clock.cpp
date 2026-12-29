@@ -112,11 +112,11 @@ static WINAPI HRESULT tt_DCompositionGetStatistics(uint64_t id, FrameStats *stat
     const int64_t bias = tt_suspend_bias_ns_at(now);
     const UINT64 start = (UINT64)(f.start + bias) / 100, period = (UINT64)f.period / 100;
     FrameStats s = { start, start + period, period };
-    if (!tt_poke_copy(stats, &s, sizeof s)) return E_INVALIDARG;
+    TargetId stack_t[16];
+    std::vector<TargetId> heap_t;
+    TargetId *dst_t = stack_t;
+    size_t t_bytes = (size_t)fill * sizeof(TargetId);
     if (fill) {
-        TargetId stack_t[16];
-        std::vector<TargetId> heap_t;
-        TargetId *dst_t = stack_t;
         if (fill > 16) {
             if (!tt::try_vec_grow(heap_t, fill)) return E_OUTOFMEMORY;
             heap_t.resize(fill);
@@ -124,10 +124,24 @@ static WINAPI HRESULT tt_DCompositionGetStatistics(uint64_t id, FrameStats *stat
         }
         TargetId t = target_of(0);
         for (UINT i = 0; i < fill; i++) { t.source = t.target = i; t.unique = i + 1; dst_t[i] = t; }
-        size_t t_bytes = (size_t)fill * sizeof(TargetId);
-        if (!tt_mem_writable(targets, t_bytes) || !tt_poke_copy(targets, dst_t, t_bytes)) return E_INVALIDARG;
     }
-    if (total && !tt_poke_copy(total, &mons, sizeof mons)) return E_INVALIDARG;
+    FrameStats old_stats;
+    UINT old_total = 0;
+    if (!tt_peek_copy(&old_stats, stats, sizeof old_stats)) return E_INVALIDARG;
+    if (total && !tt_peek_copy(&old_total, total, sizeof old_total)) return E_INVALIDARG;
+    if (!tt_mem_writable(stats, sizeof s) || (fill && !tt_mem_writable(targets, t_bytes)) ||
+        (total && !tt_mem_writable(total, sizeof mons)))
+        return E_INVALIDARG;
+    if (!tt_poke_copy(stats, &s, sizeof s)) return E_INVALIDARG;
+    if (total && !tt_poke_copy(total, &mons, sizeof mons)) {
+        tt_poke_copy(stats, &old_stats, sizeof old_stats);
+        return E_INVALIDARG;
+    }
+    if (fill && !tt_poke_copy(targets, dst_t, t_bytes)) {
+        tt_poke_copy(stats, &old_stats, sizeof old_stats);
+        if (total) tt_poke_copy(total, &old_total, sizeof old_total);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 

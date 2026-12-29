@@ -204,17 +204,28 @@ static void com_release(IUnknown_Obj *&p)
     if (p) {
         IUnknown_Obj *t = p;
         p = nullptr;
-        if (tt_probe_com_slots(t, { 2 }, false)) {
+        typedef ULONG (WINAPI *rel_t)(void *);
+        const void *const *vtbl = nullptr;
+        rel_t fn = nullptr;
+        if (tt_probe_com_slots(t, { 2 }, false) &&
+            tt_peek_copy(&vtbl, t, sizeof vtbl) && vtbl &&
+            tt_peek_copy(&fn, vtbl + 2, sizeof fn) && tt_code_callable((const void *)fn)) {
             tt::AppCall app;
-            t->lpVtbl->Release(t);
+            fn(t);
         }
     }
 }
 static bool com_addref(IUnknown_Obj *p)
 {
     if (!p || !tt_probe_com_slots(p, { 1 }, false)) return false;
+    typedef ULONG (WINAPI *addref_t)(void *);
+    const void *const *vtbl = nullptr;
+    addref_t fn = nullptr;
+    if (!tt_peek_copy(&vtbl, p, sizeof vtbl) || !vtbl ||
+        !tt_peek_copy(&fn, vtbl + 1, sizeof fn) || !tt_code_callable((const void *)fn))
+        return false;
     tt::AppCall app;
-    p->lpVtbl->AddRef(p);
+    fn(p);
     return true;
 }
 static void com_release_undo(void *p)
