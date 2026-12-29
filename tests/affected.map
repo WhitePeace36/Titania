@@ -22168,3 +22168,7 @@ src/dsound_fx.cpp                    ^test_h45_p0_aud_xa2_fx_1440\b
 src/xaudio2_internal.h               ^test_h45_p0_aud_xa2_fx_1440\b
 src/xaudio2_voice.cpp                ^test_h45_p0_aud_xa2_fx_1440\b
 tests/test_h45_p0_aud_xa2_fx_1440.c  ^test_h45_p0_aud_xa2_fx_1440\b
+# test_h45_p0_dsh_comdlg_1440: Hunt 45 P0/P1 H45-MA-02/H45-MA-01/H45-DSE-04/H45-GGU-05/H45-DSE-05 (dshow_source & comdlg)
+src/dshow_source.cpp                  ^test_h45_p0_dsh_comdlg_1440\b
+src/comdlg.cpp                        ^test_h45_p0_dsh_comdlg_1440\b
+tests/test_h45_p0_dsh_comdlg_1440.c   ^test_h45_p0_dsh_comdlg_1440\b

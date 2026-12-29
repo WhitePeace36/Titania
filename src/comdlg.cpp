@@ -2010,6 +2010,7 @@ struct HeadlessDlgState {
 static void headless_dlg_unwind(void *p)
 {
     auto *st = static_cast<HeadlessDlgState *>(p);
+    if (!st || tt_unwind_ending) return;
     if (st->on_unwind_detach && st->cmd_ctx)
         st->on_unwind_detach(st->cmd_ctx, st);
     st->cmd_ctx = nullptr;
@@ -2216,14 +2217,20 @@ protected:
         static void unwind(void *p)
         {
             auto *snap = static_cast<EventSnap *>(p);
-            for (auto *ev : snap->evs)
+            if (!snap || tt_unwind_ending) return;
+            tt::UnwindUndo cont(snap, unwind);
+            while (!snap->evs.empty()) {
+                IFileDialogEvents_ *ev = snap->evs.back();
+                snap->evs.pop_back();
                 if (ev && tt_probe_com_iface(ev, 3, true)) { tt::AppCall app; ev->Release(); }
+            }
+            cont.end();
             delete snap;
         }
     };
     static void com_unwind_release(void *p)
     {
-        if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<tt::IUnknown *>(p)->Release(); }
+        if (p && !tt_unwind_ending && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<tt::IUnknown *>(p)->Release(); }
     }
     void fill_events(std::vector<IFileDialogEvents_ *> &snap)
     {
@@ -2260,13 +2267,15 @@ protected:
     static void show_unwind(void *p)
     {
         auto *self = static_cast<DialogBase *>(p);
+        if (!self) return;
         self->showing_ = false;
-        self->Release();
+        if (!tt_unwind_ending) self->Release();
     }
 
     /* the program's answer: 0 = the dialog asks, 1 = replace, 2 = do not */
     int ask_overwrite(const wstr &full)
     {
+        tt::SelfPin<I> self_pin(static_cast<I *>(this));
         IShellItem_ *item = nullptr;
         int answer = 0;
         if (item_out(full, IID_IShellItem, (void **)&item) != S_OK || !item) return 0;
@@ -2295,6 +2304,8 @@ protected:
     static void handle_headless_command(void *ctx, WPARAM wp, LPARAM lp)
     {
         auto *self = static_cast<DialogBase *>(ctx);
+        if (!self) return;
+        tt::SelfPin<I> self_pin(static_cast<I *>(self));
         HeadlessDlgState *st = self->active_state_;
         DWORD cid = (DWORD)(wp & 0xFFFFu);
         DWORD notify = (DWORD)((wp >> 16) & 0xFFFFu);
@@ -2309,9 +2320,9 @@ protected:
                         self->fill_events(snap->evs);
                         for (size_t i = 0; i < snap->evs.size(); i++) {
                             IFileDialogEvents_ *ev = snap->evs[i];
-                            { tt::AppCall app; ev->OnTypeChange(static_cast<IFileDialog_ *>(self)); }
+                            if (tt_probe_com_iface(ev, 9, true)) { tt::AppCall app; ev->OnTypeChange(static_cast<IFileDialog_ *>(self)); }
                             snap->evs[i] = nullptr;
-                            { tt::AppCall app; ev->Release(); }
+                            if (tt_probe_com_iface(ev, 3, true)) { tt::AppCall app; ev->Release(); }
                         }
                         ev_guard.end();
                         delete snap;
@@ -2344,9 +2355,10 @@ protected:
             for (size_t i = 0; i < snap->evs.size(); i++) {
                 IFileDialogEvents_ *ev = snap->evs[i];
                 IFileDialogControlEvents *ce = nullptr;
-                HRESULT qhr;
+                HRESULT qhr = E_NOINTERFACE;
                 GUID iid_ce = IID_IFileDialogControlEvents;
-                { tt::AppCall app; qhr = ev->QueryInterface(iid_ce, (void **)&ce); }
+                asm volatile("" : "+m"(iid_ce));
+                if (tt_probe_com_iface(ev, 3, true)) { tt::AppCall app; qhr = ev->QueryInterface(iid_ce, (void **)&ce); }
                 if (qhr == S_OK && ce) {
                     {
                         tt::UnwindUndo ce_guard(ce, com_unwind_release);
@@ -2365,7 +2377,7 @@ protected:
                     if (tt_probe_com_iface(ce, 3, true)) { tt::AppCall app; ce->Release(); }
                 }
                 snap->evs[i] = nullptr;
-                { tt::AppCall app; ev->Release(); }
+                if (tt_probe_com_iface(ev, 3, true)) { tt::AppCall app; ev->Release(); }
             }
             ev_guard.end();
             delete snap;
@@ -2843,8 +2855,7 @@ public:
         if (!ev || !cookie) return E_INVALIDARG;
         if (!tt_probe_write_obj(cookie)) return E_POINTER;
         if (!tt_probe_com_iface(ev, 10, true)) return E_INVALIDARG;
-        tt::UnwindUndo self_undo(static_cast<I *>(this), [](void *p) { static_cast<I *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<I> self_pin(static_cast<I *>(this));
         DWORD c = next_cookie_++;
         { tt::AppCall app; ev->AddRef(); }
         events_.push_back({ c, ev });
@@ -2861,8 +2872,6 @@ public:
             if (drop) { tt::AppCall app; drop->Release(); }
             hr = E_POINTER;
         }
-        self_undo.end();
-        Release();
         return hr;
     }
     HRESULT WINAPI Unadvise(DWORD cookie) override
@@ -2887,23 +2896,17 @@ public:
     HRESULT WINAPI SetDefaultFolder(IShellItem_ *si) override
     {
         if (!si) { default_folder_.clear(); return S_OK; }
-        tt::UnwindUndo self_undo(static_cast<I *>(this), [](void *p) { static_cast<I *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<I> self_pin(static_cast<I *>(this));
         wstr path = item_path(si);
         default_folder_ = std::move(path);
-        self_undo.end();
-        Release();
         return S_OK;
     }
     HRESULT WINAPI SetFolder(IShellItem_ *si) override
     {
         if (!si) { folder_.clear(); return S_OK; }
-        tt::UnwindUndo self_undo(static_cast<I *>(this), [](void *p) { static_cast<I *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<I> self_pin(static_cast<I *>(this));
         wstr path = item_path(si);
         folder_ = std::move(path);
-        self_undo.end();
-        Release();
         return S_OK;
     }
     HRESULT WINAPI GetFolder(IShellItem_ **si) override
@@ -2990,8 +2993,7 @@ public:
     HRESULT WINAPI SetFilter(void *pFilter) override
     {
         if (pFilter && !tt_probe_com_iface(pFilter, 3, true)) return E_INVALIDARG;
-        tt::UnwindUndo self_undo(static_cast<I *>(this), [](void *p) { static_cast<I *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<I> self_pin(static_cast<I *>(this));
         IShellItemFilter *nf = nullptr;
         HRESULT hr = S_OK;
         if (pFilter) {
@@ -3002,9 +3004,10 @@ public:
                 if (!nf_out) {
                     hr = E_OUTOFMEMORY;
                 } else {
-                    tt::UnwindUndo gs_undo(nf_out.heap ? (void *)nf_out.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+                    tt::UnwindUndo gs_undo(nf_out.heap ? (void *)nf_out.get() : nullptr, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
                     *nf_out.get() = nullptr;
                     GUID iid_flt = IID_IShellItemFilter;
+                    asm volatile("" : "+m"(iid_flt));
                     { tt::AppCall app; qhr = unk->QueryInterface(iid_flt, (void **)nf_out.get()); }
                     nf = *nf_out.get();
                 }
@@ -3013,9 +3016,7 @@ public:
                 if (qhr < 0 || !nf) {
                     hr = E_NOINTERFACE;
                 } else {
-                    tt::UnwindUndo nf_undo(nf, [](void *p) {
-                        if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IShellItemFilter *>(p)->Release(); }
-                    });
+                    tt::UnwindUndo nf_undo(nf, com_unwind_release);
                     if (!tt_probe_com_iface(nf, 5, true)) {
                         nf_undo.end();
                         if (tt_probe_com_iface(nf, 3, true)) { tt::AppCall app; nf->Release(); }
@@ -3033,8 +3034,6 @@ public:
             item_filter_ = nullptr;
             if (old) { tt::AppCall app; old->Release(); }
         }
-        self_undo.end();
-        Release();
         return hr;
     }
 
@@ -3320,11 +3319,22 @@ class SaveDialog final : public DialogBase<SaveDialog, IFileSaveDialog_> {
 public:
     SaveDialog() : DialogBase(true) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi_common(iid, out, IID_IFileSaveDialog); }
+    static void pv_unwind_cleanup(void *p)
+    {
+        if (!p || tt_unwind_ending) return;
+        auto *v = static_cast<PROPVARIANT *>(p);
+        /* Re-arm free-only guard so chained SEH inside guest Release() still frees v. */
+        tt::UnwindUndo free_guard(v, [](void *q) { if (q && !tt_unwind_ending) tt_heap_free(q); });
+        PROPVARIANT tmp = *v;
+        memset(v, 0, sizeof(*v));
+        if (tmp.vt != 0 /* VT_EMPTY */) tt_PropVariantClear(&tmp);
+        free_guard.end();
+        tt_heap_free(v);
+    }
     HRESULT WINAPI SetSaveAsItem(IShellItem_ *si) override
     {
         if (!si) { name_.clear(); has_name_ = false; return S_OK; }
-        tt::UnwindUndo self_undo(static_cast<IFileSaveDialog_ *>(this), [](void *p) { static_cast<IFileSaveDialog_ *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<IFileSaveDialog_> self_pin(this);
         HRESULT hr = S_OK;
         {
             wstr p = item_path(si);
@@ -3341,8 +3351,6 @@ public:
                 }
             }
         }
-        self_undo.end();
-        Release();
         return hr;
     }
     HRESULT WINAPI SetProperties(void *pStore) override
@@ -3350,8 +3358,7 @@ public:
         tt_undo_left();
         if (!pStore) { props_.reset(); return S_OK; }
         if (!tt_probe_com_slots(pStore, { 0, 1, 2 }, false)) return E_INVALIDARG;
-        tt::UnwindUndo self_undo(static_cast<IFileSaveDialog_ *>(this), [](void *p) { static_cast<IFileSaveDialog_ *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<IFileSaveDialog_> self_pin(this);
         GUID g = comdlg_shell::IID_IPropertyStore_cd;
         asm volatile("" : "+m"(g));
         comdlg_shell::IPropertyStore_cd *ps = nullptr;
@@ -3369,8 +3376,6 @@ public:
             if (!box) ret = E_OUTOFMEMORY;
             else props_ = std::move(box);
         }
-        self_undo.end();
-        Release();
         return ret;
     }
     HRESULT WINAPI SetCollectedProperties(void *pList, BOOL append_default) override
@@ -3401,12 +3406,9 @@ public:
             props_ = std::move(box);
         }
         comdlg_shell::IPropertyStore_cd *ps = props_.get();
-        tt::UnwindUndo self_undo(static_cast<IFileSaveDialog_ *>(this), [](void *p) { static_cast<IFileSaveDialog_ *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<IFileSaveDialog_> self_pin(this);
         if (tt_probe_com_slots(ps, { 1 }, false)) { tt::AppCall app; ps->AddRef(); }
         *ppStore = ps;
-        self_undo.end();
-        Release();
         return S_OK;
     }
     HRESULT WINAPI ApplyProperties(IShellItem_ *psi, void *pStore, HWND, void *) override
@@ -3414,8 +3416,7 @@ public:
         tt_undo_left();
         if (!tt_probe_com_slots(psi, { 0, 1, 2 }, false) || !tt_probe_com_slots(pStore, { 0, 1, 2 }, false))
             return E_INVALIDARG;
-        tt::UnwindUndo self_undo(static_cast<IFileSaveDialog_ *>(this), [](void *p) { static_cast<IFileSaveDialog_ *>(p)->Release(); });
-        AddRef();
+        tt::SelfPin<IFileSaveDialog_> self_pin(this);
         HRESULT ret = S_OK;
         {
             tt::CallRefs refs;
@@ -3426,9 +3427,9 @@ public:
             comdlg_shell::IShellItem2_cd *si2 = nullptr;
             HRESULT q1 = E_NOINTERFACE, q2 = E_NOINTERFACE;
             { tt::AppCall app; q1 = static_cast<tt::IUnknown *>(pStore)->QueryInterface(g_ps, (void **)&src_ps); }
-            if (q1 >= 0 && src_ps) refs.hold(src_ps);
+            if (q1 >= 0 && src_ps) refs.hold(src_ps, com_unwind_release);
             { tt::AppCall app; q2 = psi->QueryInterface(g_si2, (void **)&si2); }
-            if (q2 >= 0 && si2) refs.hold(si2);
+            if (q2 >= 0 && si2) refs.hold(si2, com_unwind_release);
             if (q1 < 0 && q1 != E_NOINTERFACE) {
                 ret = q1;
             } else if (q2 < 0 && q2 != E_NOINTERFACE) {
@@ -3443,7 +3444,7 @@ public:
                     if (ghr < 0 || !dst_ps) {
                         ret = ghr < 0 ? ghr : E_FAIL;
                     } else {
-                        refs.hold(dst_ps);
+                        refs.hold(dst_ps, com_unwind_release);
                         if (!tt_probe_com_slots(dst_ps, { 6, 7 }, false)) {
                             ret = E_INVALIDARG;
                         } else {
@@ -3458,22 +3459,24 @@ public:
                                     HRESULT ahr = E_FAIL, vhr = E_FAIL;
                                     { tt::AppCall app; ahr = src_ps->GetAt(i, &pk); }
                                     if (ahr < 0) { ret = ahr; break; }
-                                    auto *pv = new (std::nothrow) PROPVARIANT{};
+                                    /* Stage in <2 GiB guest heap for non-LAA i386 guest GetValue/SetValue. */
+                                    auto *pv = static_cast<PROPVARIANT *>(tt_heap_alloc(sizeof(PROPVARIANT), true));
                                     if (!pv) { ret = E_OUTOFMEMORY; break; }
-                                    tt::UnwindUndo pv_undo(pv, [](void *p) { auto *v = static_cast<PROPVARIANT *>(p); tt_PropVariantClear(v); delete v; });
+                                    tt::UnwindUndo pv_undo(pv, pv_unwind_cleanup);
                                     { tt::AppCall app; vhr = src_ps->GetValue(&pk, pv); }
-                                    if (vhr < 0) {
-                                        pv_undo.end();
-                                        tt_PropVariantClear(pv);
-                                        delete pv;
-                                        ret = vhr;
-                                        break;
-                                    }
                                     HRESULT shr = S_OK;
-                                    { tt::AppCall app; shr = dst_ps->SetValue(&pk, pv); }
+                                    if (vhr >= 0) {
+                                        { tt::AppCall app; shr = dst_ps->SetValue(&pk, pv); }
+                                    }
+                                    /* Detach & clear while pv_undo stays armed so SEH in PropVariantClear still frees pv. */
+                                    {
+                                        PROPVARIANT tmp = *pv;
+                                        memset(pv, 0, sizeof(*pv));
+                                        if (tmp.vt != 0 /* VT_EMPTY */) tt_PropVariantClear(&tmp);
+                                    }
                                     pv_undo.end();
-                                    tt_PropVariantClear(pv);
-                                    delete pv;
+                                    tt_heap_free(pv);
+                                    if (vhr < 0) { ret = vhr; break; }
                                     if (shr < 0) { ret = shr; break; }
                                 }
                                 if (ret >= 0) {
@@ -3487,8 +3490,6 @@ public:
                 }
             }
         }
-        self_undo.end();
-        Release();
         return ret;
     }
 };

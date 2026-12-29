@@ -23,6 +23,7 @@
 #include "util/com_slots.h"
 #include "util/dib.h"
 #include "util/file_url.h"
+#include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/plain_lock.h"
@@ -178,12 +179,13 @@ public:
     AM_MEDIA_TYPE type_ = {};
     pthread_mutex_t io_lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t io_cond_ = PTHREAD_COND_INITIALIZER;
-    std::deque<std::pair<IMediaSample_ *, DWORD_PTR>> done_;
+    std::vector<std::pair<IMediaSample_ *, DWORD_PTR>> done_;
+    size_t done_head_ = 0;
     bool flushing_ = false;
     AsyncReaderFilter() : BaseFilter(CLSID_AsyncReader) {}
     ~AsyncReaderFilter()
     {
-        for (auto &d : done_) tt::com_release_safe(d.first);
+        for (size_t i = done_head_; i < done_.size(); ++i) tt::com_release_safe(done_[i].first);
         if (file_) w32.CloseHandle(file_);
         if (path_) tt_CoTaskMemFree(path_);
         mt_free(&type_);
@@ -343,33 +345,53 @@ ULONG AsyncReader::Release() { return pin_->Release(); }
 HRESULT AsyncReader::RequestAllocator(IMemAllocator_ *preferred, ALLOCATOR_PROPERTIES *props, IMemAllocator_ **actual)
 {
     if (!props || !actual) return E_POINTER;
-    *actual = nullptr;
+    if (!tt_mem_readable(props, sizeof(*props)) || !tt_mem_writable(actual, sizeof(*actual)))
+        return E_POINTER;
+    IMemAllocator_ *null_a = nullptr;
+    if (!tt_probe_poke_copy(actual, &null_a, sizeof(null_a))) return E_POINTER;
+    ALLOCATOR_PROPERTIES req{}, got{};
+    if (!tt_probe_peek_copy(&req, props, sizeof(req))) return E_POINTER;
     if (preferred && !tt_probe_com_iface(preferred, 4, true)) return E_INVALIDARG;
-    ALLOCATOR_PROPERTIES req = *props, got;
     if (req.cbAlign < 1) req.cbAlign = 1;
     if (preferred) {
+        FilterPin self_pin(pin_->filter_);
         HRESULT phr;
         { tt::AppCall app; phr = preferred->SetProperties(&req, &got); }
-        if (phr >= 0) { { tt::AppCall app; preferred->AddRef(); } *actual = preferred; return S_OK; }
+        if (phr >= 0) {
+            { tt::AppCall app; preferred->AddRef(); }
+            if (!tt_probe_poke_copy(actual, &preferred, sizeof(preferred))) {
+                tt::com_release_safe(preferred);
+                return E_POINTER;
+            }
+            return S_OK;
+        }
     }
-    IMemAllocator_ *a;
+    IMemAllocator_ *a = nullptr;
     HRESULT hr = create_mem_allocator(&a);
     if (hr < 0) return hr;
     hr = a->SetProperties(&req, &got);
     if (hr < 0) { a->Release(); return hr; }
-    *actual = a;
+    if (!tt_probe_poke_copy(actual, &a, sizeof(a))) {
+        a->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 static HRESULT sample_range(IMediaSample_ *s, LONGLONG *pos, LONG *len)
 {
-    REFERENCE_TIME st, en;
+    REFERENCE_TIME st = 0, en = 0;
     HRESULT ghr;
     { tt::AppCall app; ghr = s->GetTime(&st, &en); }
     if (ghr < 0) return VFW_E_SAMPLE_TIME_NOT_SET_;
-    *pos = st / 10000000; *len = (LONG)((en - st) / 10000000);
-    LONG sz;
+    if (st < 0) return E_INVALIDARG;
+    if (en < st) return VFW_E_BUFFER_OVERFLOW;
+    LONGLONG p = st / 10000000;
+    LONGLONG l64 = (en - st) / 10000000;
+    LONG sz = 0;
     { tt::AppCall app; sz = s->GetSize(); }
-    if (*len > sz || *len < 0) return VFW_E_BUFFER_OVERFLOW;
+    if (sz < 0 || l64 > (LONGLONG)sz) return VFW_E_BUFFER_OVERFLOW;
+    *pos = p;
+    *len = (LONG)l64;
     return S_OK;
 }
 HRESULT AsyncReader::Request(IMediaSample_ *s, DWORD_PTR user)
@@ -392,32 +414,70 @@ HRESULT AsyncReader::Request(IMediaSample_ *s, DWORD_PTR user)
     hr = f->read(pos, len, p, &got);
     if (hr < 0) return hr;
     { tt::AppCall app; s->SetActualDataLength(got); s->AddRef(); }
-    tt::ScopedLock l(f->io_lock_);
-    f->done_.push_back({ s, user });
-    pthread_cond_broadcast(&f->io_cond_);
+    bool queued = false;
+    {
+        tt::ScopedLock l(f->io_lock_);
+        if (f->done_head_ >= f->done_.size()) {
+            f->done_.clear();
+            f->done_head_ = 0;
+        } else if (f->done_head_ > 64 && f->done_head_ * 2 >= f->done_.size()) {
+            f->done_.erase(f->done_.begin(), f->done_.begin() + (ptrdiff_t)f->done_head_);
+            f->done_head_ = 0;
+        }
+        if (tt::try_vec_grow(f->done_, f->done_.size() + 1)) {
+            f->done_.push_back({ s, user });
+            pthread_cond_broadcast(&f->io_cond_);
+            queued = true;
+        }
+    }
+    if (!queued) {
+        tt::com_release_safe(s);
+        return E_OUTOFMEMORY;
+    }
     return S_OK;
 }
 HRESULT AsyncReader::WaitForNext(DWORD timeout, IMediaSample_ **s, DWORD_PTR *user)
 {
-    if (!s || !user) return E_POINTER;
-    *s = nullptr; *user = 0;
+    if (!s || !user || !tt_mem_writable(s, sizeof(*s)) || !tt_mem_writable(user, sizeof(*user)))
+        return E_POINTER;
+    IMediaSample_ *null_s = nullptr;
+    DWORD_PTR zero_u = 0;
+    if (!tt_probe_poke_copy(s, &null_s, sizeof(null_s)) ||
+        !tt_probe_poke_copy(user, &zero_u, sizeof(zero_u)))
+        return E_POINTER;
     AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
-    pthread_mutex_lock(&f->io_lock_);
-    int64_t deadline_ns = -1;
-    if (timeout != 0xFFFFFFFF) {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)timeout * 1000000LL;
-    }
-    while (f->done_.empty() && !f->flushing_ && !tt_process_only_exiter()) {
-        if (!tt_cond_wait_look(&f->io_cond_, &f->io_lock_, deadline_ns)) break;
-    }
-    const bool got = !f->done_.empty();
+    bool got = false;
     std::pair<IMediaSample_ *, DWORD_PTR> d{ nullptr, 0 };
-    if (got) { d = f->done_.front(); f->done_.pop_front(); }
-    HRESULT hr = f->flushing_ ? VFW_E_WRONG_STATE : got ? S_OK : VFW_E_TIMEOUT;
-    pthread_mutex_unlock(&f->io_lock_);
-    if (got) { *s = d.first; *user = d.second; }
+    HRESULT hr = VFW_E_TIMEOUT;
+    {
+        tt::ScopedLock l(f->io_lock_);
+        int64_t deadline_ns = -1;
+        if (timeout != 0xFFFFFFFF) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)timeout * 1000000LL;
+        }
+        while (f->done_head_ >= f->done_.size() && !f->flushing_ && !tt_process_only_exiter()) {
+            if (!tt_cond_wait_look(&f->io_cond_, &f->io_lock_, deadline_ns)) break;
+        }
+        got = f->done_head_ < f->done_.size();
+        if (got) {
+            d = f->done_[f->done_head_++];
+            if (f->done_head_ >= f->done_.size()) {
+                f->done_.clear();
+                f->done_head_ = 0;
+            }
+        }
+        hr = f->flushing_ ? VFW_E_WRONG_STATE : got ? S_OK : VFW_E_TIMEOUT;
+    }
+    if (got) {
+        if (!tt_probe_poke_copy(s, &d.first, sizeof(d.first)) ||
+            !tt_probe_poke_copy(user, &d.second, sizeof(d.second))) {
+            tt_probe_poke_copy(s, &null_s, sizeof(null_s));
+            tt::com_release_safe(d.first);
+            return E_POINTER;
+        }
+    }
     return hr;
 }
 HRESULT AsyncReader::SyncReadAligned(IMediaSample_ *s)
@@ -448,7 +508,8 @@ HRESULT AsyncReader::SyncRead(LONGLONG pos, LONG len, BYTE *buf)
 }
 HRESULT AsyncReader::Length(LONGLONG *total, LONGLONG *avail)
 {
-    if (!total || !avail) return E_POINTER;
+    if (!total || !avail || !tt_mem_writable(total, sizeof(*total)) || !tt_mem_writable(avail, sizeof(*avail)))
+        return E_POINTER;
     AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
     LONGLONG n = 0;
     {
@@ -456,7 +517,8 @@ HRESULT AsyncReader::Length(LONGLONG *total, LONGLONG *avail)
         if (!f->file_) return E_UNEXPECTED;
         w32.GetFileSizeEx(f->file_, &n);
     }
-    *total = *avail = n;
+    if (!tt_probe_poke_copy(total, &n, sizeof(n)) || !tt_probe_poke_copy(avail, &n, sizeof(n)))
+        return E_POINTER;
     return S_OK;
 }
 HRESULT AsyncReader::BeginFlush()
@@ -478,44 +540,91 @@ HRESULT FileSource::QueryInterface(const GUID &iid, void **out) { return f_->Que
 ULONG FileSource::AddRef() { return f_->AddRef(); }
 ULONG FileSource::Release() { return f_->Release(); }
 HRESULT FileSource::Load(const WCHAR *file, const AM_MEDIA_TYPE *mt) { return f_->load(file, mt); }
+static bool zero_out(WCHAR **p) { WCHAR *z = nullptr; return tt_probe_poke_copy(p, &z, sizeof(z)); }
 HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
 {
-    if (!file) return E_POINTER;
-    std::u16string path_copy;
-    bool has_path = false;
+    if (!file || !tt_mem_writable(file, sizeof(*file))) return E_POINTER;
+    if (mt && !tt_mem_writable(mt, sizeof(*mt))) return E_POINTER;
+    if (!zero_out(file)) return E_POINTER;
+    FilterPin self_pin(f_);
+    WCHAR *dup = nullptr;
     AM_MEDIA_TYPE type_snap{};
     tt::IUnknown *unk = nullptr;
-    std::vector<BYTE> fmt_bytes;
+    bool has_path = false;
+    bool oom = false;
     {
-        tt::ScopedLock l(f_->lock_);
-        if (f_->path_) {
-            has_path = true;
-            path_copy = (const char16_t *)f_->path_;
-            if (mt) {
-                type_snap = f_->type_;
-                unk = f_->type_.pUnk;
-                type_snap.pUnk = nullptr;
-                type_snap.pbFormat = nullptr;
-                if (f_->type_.cbFormat && f_->type_.pbFormat)
-                    fmt_bytes.assign(f_->type_.pbFormat, f_->type_.pbFormat + f_->type_.cbFormat);
-                else
-                    type_snap.cbFormat = 0;
+        std::u16string path_copy;
+        std::vector<BYTE> fmt_bytes;
+        {
+            tt::ScopedLock l(f_->lock_);
+            if (f_->path_) {
+                has_path = true;
+                size_t plen = tt_wcslen(f_->path_);
+                if (!tt::try_str_reset_resize(path_copy, plen)) {
+                    oom = true;
+                } else {
+                    if (plen) memcpy(&path_copy[0], f_->path_, plen * sizeof(WCHAR));
+                    if (mt) {
+                        type_snap = f_->type_;
+                        unk = f_->type_.pUnk;
+                        type_snap.pUnk = nullptr;
+                        type_snap.pbFormat = nullptr;
+                        if (f_->type_.cbFormat && f_->type_.pbFormat) {
+                            if (!tt::try_vec_grow(fmt_bytes, f_->type_.cbFormat))
+                                oom = true;
+                            else
+                                fmt_bytes.assign(f_->type_.pbFormat, f_->type_.pbFormat + f_->type_.cbFormat);
+                        } else {
+                            type_snap.cbFormat = 0;
+                        }
+                    }
+                }
             }
         }
-    }
-    if (!has_path) { *file = nullptr; if (mt) memset(mt, 0, sizeof *mt); return S_OK; }
-    WCHAR *dup = co_wcsdup((const WCHAR *)path_copy.c_str());
-    if (!dup) { *file = nullptr; return E_OUTOFMEMORY; }
-    if (mt) {
-        if (!fmt_bytes.empty()) {
+        if (oom) return E_OUTOFMEMORY;
+        if (!has_path) {
+            if (mt) {
+                AM_MEDIA_TYPE zero_mt{};
+                if (!tt_probe_poke_copy(mt, &zero_mt, sizeof(zero_mt))) return E_POINTER;
+            }
+            return S_OK;
+        }
+        dup = co_wcsdup((const WCHAR *)path_copy.c_str());
+        if (!dup) return E_OUTOFMEMORY;
+        if (mt && !fmt_bytes.empty()) {
             type_snap.pbFormat = (BYTE *)tt_CoTaskMemAlloc(fmt_bytes.size());
-            if (!type_snap.pbFormat) { tt_CoTaskMemFree(dup); *file = nullptr; return E_OUTOFMEMORY; }
+            if (!type_snap.pbFormat) {
+                tt_CoTaskMemFree(dup);
+                return E_OUTOFMEMORY;
+            }
             memcpy(type_snap.pbFormat, fmt_bytes.data(), fmt_bytes.size());
         }
-        if (unk && tt::com_addref_safe(unk)) type_snap.pUnk = unk;
-        *mt = type_snap;
     }
-    *file = dup;
+    tt::UnwindUndo dup_undo(dup, [](void *p) { if (p && !tt_unwind_ending) tt_CoTaskMemFree(p); });
+    tt::UnwindUndo fmt_undo(type_snap.pbFormat, [](void *p) { if (p && !tt_unwind_ending) tt_CoTaskMemFree(p); });
+    if (mt && unk && tt::com_addref_safe(unk)) type_snap.pUnk = unk;
+    if (mt && !tt_probe_poke_copy(mt, &type_snap, sizeof(type_snap))) {
+        fmt_undo.end();
+        dup_undo.end();
+        if (type_snap.pbFormat) tt_CoTaskMemFree(type_snap.pbFormat);
+        tt_CoTaskMemFree(dup);
+        if (type_snap.pUnk) tt::com_release_safe(type_snap.pUnk);
+        return E_POINTER;
+    }
+    if (!tt_probe_poke_copy(file, &dup, sizeof(dup))) {
+        if (mt) {
+            AM_MEDIA_TYPE zero_mt{};
+            tt_probe_poke_copy(mt, &zero_mt, sizeof(zero_mt));
+        }
+        fmt_undo.end();
+        dup_undo.end();
+        if (type_snap.pbFormat) tt_CoTaskMemFree(type_snap.pbFormat);
+        tt_CoTaskMemFree(dup);
+        if (type_snap.pUnk) tt::com_release_safe(type_snap.pUnk);
+        return E_POINTER;
+    }
+    fmt_undo.end();
+    dup_undo.end();
     return S_OK;
 }
 
@@ -786,10 +895,18 @@ public:
     {
         Splitter *s = (Splitter *)opaque;
         if (!s->reader_ || !tt_probe_com_slots(s->reader_, { 7 })) return AVERROR(EIO);
+        if (n <= 0) return 0;
         if (s->io_pos_ >= s->io_len_) return AVERROR_EOF;
         LONG len = (LONG)(s->io_len_ - s->io_pos_ < n ? s->io_len_ - s->io_pos_ : n);
+        /* Stage in <2 GiB guest heap so non-LAA i386 guest SyncRead never sees host av_malloc memory. */
+        BYTE *gbuf = static_cast<BYTE *>(tt_heap_alloc((size_t)len, false));
+        if (!gbuf) return AVERROR(ENOMEM);
+        tt::UnwindUndo gbuf_undo(gbuf, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = s->reader_->SyncRead(s->io_pos_, len, buf); }
+        { tt::AppCall app; hr = s->reader_->SyncRead(s->io_pos_, len, gbuf); }
+        if (hr == S_OK) memcpy(buf, gbuf, (size_t)len);
+        gbuf_undo.end();
+        tt_heap_free(gbuf);
         if (hr < 0) return AVERROR(EIO);
         if (hr != S_OK) return AVERROR_EOF;   /* short: the file shrank, the buffer holds no valid count */
         s->io_pos_ += len;
@@ -810,10 +927,19 @@ public:
     {
         if (!r || !tt_probe_com_slots(r, { 7, 8 })) return VFW_E_TYPE_NOT_ACCEPTED;
         if (!tt_av_load()) return VFW_E_TYPE_NOT_ACCEPTED;
-        LONGLONG avail = 0;
         HRESULT lhr = E_FAIL;
-        { tt::AppCall app; lhr = r->Length(&io_len_, &avail); }
-        if (lhr < 0 || io_len_ < 0) return VFW_E_TYPE_NOT_ACCEPTED;
+        LONGLONG total_len = -1;
+        {
+            struct LenPair { LONGLONG total, avail; };
+            tt::GuestScratch<LenPair> lp;
+            if (!lp) return E_OUTOFMEMORY;
+            tt::UnwindUndo lp_undo(lp.heap ? (void *)lp.get() : nullptr, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
+            { tt::AppCall app; lhr = r->Length(&lp->total, &lp->avail); }
+            total_len = lp->total;
+            lp_undo.end();
+        }
+        if (lhr < 0 || total_len < 0) return VFW_E_TYPE_NOT_ACCEPTED;
+        io_len_ = total_len;
         { tt::AppCall app; r->AddRef(); }
         reader_ = r;
         io_pos_ = 0;
@@ -907,27 +1033,28 @@ public:
     {
         Splitter *s = (Splitter *)p;
         tt::UnwindUndo undo(s, demux_undo, /*at_end=*/true);
-        std::vector<SplitOut *> act = s->streams_;
+        const auto &act = s->streams_;
         for (;;) {
             pthread_mutex_lock(&s->q_lock_);
             bool any_open = false;
             for (;;) {
-                if (s->quit_) break;
+                if (s->quit_ || tt_process_only_exiter()) break;
                 size_t total = 0;
                 bool starving = false;
                 any_open = false;
                 for (auto *o : act) {
-                    total += o->q_.size();
                     if (!o->eof_) {
+                        total += o->q_.size();
                         any_open = true;
                         if (o->q_.empty()) starving = true;
                     }
                 }
                 if (!any_open) break;
-                if ((!starving && total >= 64) || total >= 4096) pthread_cond_wait(&s->q_cond_, &s->q_lock_);
+                if ((!starving && total >= 64) || total >= 4096)
+                    tt_cond_wait_look(&s->q_cond_, &s->q_lock_);
                 else break;
             }
-            if (s->quit_ || !any_open) { pthread_mutex_unlock(&s->q_lock_); break; }
+            if (s->quit_ || !any_open || tt_process_only_exiter()) { pthread_mutex_unlock(&s->q_lock_); break; }
             pthread_mutex_unlock(&s->q_lock_);
             AVPacket *pkt = av.av_packet_alloc();
             {
@@ -1634,8 +1761,9 @@ void SplitOut::thread(void *p)
     bool eos = false;
     for (;;) {
         pthread_mutex_lock(&s->q_lock_);
-        while (!s->quit_ && o->q_.empty() && !o->eof_) pthread_cond_wait(&s->q_cond_, &s->q_lock_);
-        if (s->quit_) { pthread_mutex_unlock(&s->q_lock_); break; }
+        while (!s->quit_ && o->q_.empty() && !o->eof_ && !tt_process_only_exiter())
+            tt_cond_wait_look(&s->q_cond_, &s->q_lock_);
+        if (s->quit_ || tt_process_only_exiter()) { pthread_mutex_unlock(&s->q_lock_); break; }
         AVPacket *pkt = nullptr;
         if (!o->q_.empty()) { pkt = o->q_.front(); o->q_.pop_front(); o->cur_pkt_ = pkt; pthread_cond_broadcast(&s->q_cond_); }
         pthread_mutex_unlock(&s->q_lock_);
