@@ -21050,3 +21050,9 @@ src/ntdll_proc_rtl.cpp                ^test_h33_p1_winrt_svc_rcu_1440\b
 src/advapi32_ext.cpp                  ^test_h33_p1_winrt_svc_rcu_1440\b
 src/ole32_moniker.cpp                 ^test_h33_p1_winrt_svc_rcu_1440\b
 tests/test_h33_p1_winrt_svc_rcu_1440.c ^test_h33_p1_winrt_svc_rcu_1440\b
+
+# test_p3_heap_crt_sec_w3u_1440: H33-PERF-16 HeapLock/Unlock, CRTN-3/3b math, RMB-3 NtGdiGetDCObject
+src/kernel32_heap.cpp                 ^test_p3_heap_crt_sec_w3u_1440\b
+src/msvcrt.cpp                        ^test_p3_heap_crt_sec_w3u_1440\b
+src/win32u_ext.cpp                    ^test_p3_heap_crt_sec_w3u_1440\b
+tests/test_p3_heap_crt_sec_w3u_1440.c ^test_p3_heap_crt_sec_w3u_1440\b

@@ -4852,12 +4852,16 @@ extern "C" ULONG tt_collect_process_heaps_info(tt_heap_debug_info *out, ULONG ma
  * the holder's own heap calls go through, other threads' wait. A HEAP_NO_SERIALIZE heap has no lock on Windows:
  * both calls succeed and hold nothing (bug: other threads' calls waited for a lock the program was told is not
  * there). */
-static WINAPI BOOL tt_HeapLock(HANDLE h)
+static __thread pthread_t tl_heap_self;
+static WINAPI __attribute__((noinline, cold)) BOOL heap_err_false(DWORD err)
 {
-    xheap *x = xheap_lookup(h);
-    if (!x) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (x->flags & 1 /* HEAP_NO_SERIALIZE */) return TRUE;
-    pthread_t me = pthread_self();
+    tt_set_last_error(err);
+    return FALSE;
+}
+static WINAPI __attribute__((noinline)) BOOL heap_lock_slow(xheap *x)
+{
+    pthread_t me = tl_heap_self;
+    if (__builtin_expect(!me, 0)) me = tl_heap_self = pthread_self();
     if (__atomic_load_n(&x->owner, __ATOMIC_RELAXED) == me) { x->locks++; return TRUE; }
     tt_mutex_lock_plain(&x->lock);
     pthread_mutex_lock(&x->inner);
@@ -4875,13 +4879,8 @@ static WINAPI BOOL tt_HeapLock(HANDLE h)
     pthread_mutex_unlock(&x->inner);
     return TRUE;
 }
-static WINAPI BOOL tt_HeapUnlock(HANDLE h)
+static WINAPI __attribute__((noinline)) BOOL heap_unlock_slow(xheap *x)
 {
-    xheap *x = xheap_lookup(h);
-    if (!x) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (x->flags & 1 /* HEAP_NO_SERIALIZE */) return TRUE;
-    if (__atomic_load_n(&x->owner, __ATOMIC_RELAXED) != pthread_self()) { tt_set_last_error(ERROR_NOT_OWNER); return FALSE; }
-    if (--x->locks) return TRUE;
     pthread_mutex_lock(&x->inner);   /* a HEAP_NO_SERIALIZE call beside this HeapLock ends first */
     if (lfh_state *lfh = __atomic_load_n(&x->lfh, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&lfh->slabs_lock);   /* lfh_retire_slabs_ctx sees either no owner or its slabs are seen here */
@@ -4900,6 +4899,25 @@ static WINAPI BOOL tt_HeapUnlock(HANDLE h)
     if (__builtin_expect(dead_segs != NULL, 0)) xh_keep(dead_segs);
     if (__builtin_expect(dead_lfh != NULL, 0)) lfh_free_slabs(dead_lfh);
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_HeapLock(HANDLE h)
+{
+    xheap *x = xheap_lookup(h);
+    if (__builtin_expect(!x, 0)) return heap_err_false(ERROR_INVALID_HANDLE);
+    if (x->flags & 1 /* HEAP_NO_SERIALIZE */) return TRUE;
+    pthread_t o = __atomic_load_n(&x->owner, __ATOMIC_RELAXED);
+    if (o && o == tl_heap_self) { x->locks++; return TRUE; }
+    return heap_lock_slow(x);
+}
+static WINAPI TT_NOSP BOOL tt_HeapUnlock(HANDLE h)
+{
+    xheap *x = xheap_lookup(h);
+    if (__builtin_expect(!x, 0)) return heap_err_false(ERROR_INVALID_HANDLE);
+    if (x->flags & 1 /* HEAP_NO_SERIALIZE */) return TRUE;
+    pthread_t o = __atomic_load_n(&x->owner, __ATOMIC_RELAXED);
+    if (__builtin_expect(!o || o != tl_heap_self, 0)) return heap_err_false(ERROR_NOT_OWNER);
+    if (--x->locks) return TRUE;
+    return heap_unlock_slow(x);
 }
 /* HeapWalk: a heap's backend segments (PROCESS_HEAP_REGION + busy/free blocks) and LFH slabs
  * (PROCESS_HEAP_REGION + bumped slots), in order; then ERROR_NO_MORE_ITEMS. */
@@ -5514,8 +5532,25 @@ static WINAPI HANDLE tt_RtlDestroyHeap(HANDLE h)
     }
     return nullptr;
 }
-static WINAPI BOOLEAN tt_RtlLockHeap(HANDLE h) { HeapKeepLastError keep; return (BOOLEAN)tt_HeapLock(h); }
-static WINAPI BOOLEAN tt_RtlUnlockHeap(HANDLE h) { HeapKeepLastError keep; return (BOOLEAN)tt_HeapUnlock(h); }
+static WINAPI TT_NOSP BOOLEAN tt_RtlLockHeap(HANDLE h)
+{
+    xheap *x = xheap_lookup(h);
+    if (__builtin_expect(!x, 0)) return FALSE;
+    if (x->flags & 1 /* HEAP_NO_SERIALIZE */) return TRUE;
+    pthread_t o = __atomic_load_n(&x->owner, __ATOMIC_RELAXED);
+    if (o && o == tl_heap_self) { x->locks++; return TRUE; }
+    return (BOOLEAN)heap_lock_slow(x);
+}
+static WINAPI TT_NOSP BOOLEAN tt_RtlUnlockHeap(HANDLE h)
+{
+    xheap *x = xheap_lookup(h);
+    if (__builtin_expect(!x, 0)) return FALSE;
+    if (x->flags & 1 /* HEAP_NO_SERIALIZE */) return TRUE;
+    pthread_t o = __atomic_load_n(&x->owner, __ATOMIC_RELAXED);
+    if (__builtin_expect(!o || o != tl_heap_self, 0)) return FALSE;
+    if (--x->locks) return TRUE;
+    return (BOOLEAN)heap_unlock_slow(x);
+}
 static WINAPI ULONG tt_RtlCompactHeap(HANDLE h, ULONG f) { HeapKeepLastError keep; return (ULONG)tt_HeapCompact(h, f); }
 static WINAPI BOOLEAN tt_RtlValidateHeap(HANDLE h, ULONG f, const void *p) { HeapKeepLastError keep; return (BOOLEAN)tt_HeapValidate(h, f, p); }
 

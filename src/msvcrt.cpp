@@ -1463,9 +1463,20 @@ M1_NAN_EDOM_FAST(exp, bits_abs_le(x, 700.0)) MC1_FAST(exp2, bits_abs_le(x, 1020.
 M1_FAST(log, bits_pos_finite(x)) M1_FAST(log10, bits_pos_finite(x)) M1_FAST(log2, bits_pos_finite(x)) MC1_FAST(log1p, fast_log1p_ok(x)) M1_FAST(cbrt, bits_normal_or_zero(x))
 COLD_SLOW M1_AS(slow_ucrt_exp, exp)
 static CDECL TT_NOSP double ucrt_m_exp(double x) { if (__builtin_expect(bits_abs_le(x, 700.0), 1)) { X87LibmPrecision p; return p.out(exp(p.in(x))); } return slow_ucrt_exp(x); }
-M1_FAST(erf, bits_normal_or_zero(x)) M1(erfc) M1(tgamma) M1(lgamma) M1_FAST(logb, bits_finite(x) && bits_abs(x) != 0)
+M1_FAST(erf, bits_normal_or_zero(x)) M1(erfc) M1(tgamma) M1(lgamma)
+FAST1(logb, double, M1_AS, (bits_exp(x) - 1u) < (exp_max<double> - 1u), (double)((int)bits_exp(x) - (int)exp_bias<double>))
 M2_FAST(pow, fast_pow_ok(x, y)) M2_FAST(atan2, fast_atan2_ok(x, y)) M2_FAST(fmod, fast_fmod_ok(x, y))
-M2_FAST(hypot, fast_hypot_ok(x, y)) M2_FAST(remainder, fast_fmod_ok(x, y)) M2(nextafter) M2(fdim)
+M2_FAST(hypot, fast_hypot_ok(x, y)) M2_FAST(remainder, fast_fmod_ok(x, y)) M2(nextafter)
+SLOW M2_AS(slow_fdim, fdim)
+static CDECL TT_NOSP double tt_m_fdim(double x, double y)
+{
+    if (__builtin_expect(bits_finite(x) && bits_finite(y), 1)) {
+        if (x <= y) return 0.0;
+        double d = x - y;
+        if (__builtin_expect(bits_finite(d), 1)) return d;
+    }
+    return slow_fdim(x, y);
+}
 #ifdef __x86_64__
 COLD_SLOW static CDECL double slow_ucrt_pow(double x, double y)
 {
@@ -1535,9 +1546,23 @@ static CDECL double ucrt_ldexp(double x, int e)
 }
 /* msvcrt.dll's ldexp (and _scalb): a NaN is a domain error (EDOM, _matherr); the UCRT's passes it quietly (Win11 26100) */
 static CDECL double tt_ldexp(double x, int e) { return isnan(x) ? crt_math_error(1 /* _DOMAIN */, "ldexp", x, (double)e, x, errno) : ucrt_ldexp(x, e); }
-static CDECL double ucrt_frexp(double x, int *e) { if (!isfinite(x)) { if (e) *e = -1; return x; } return frexp(x, e); }
+template <class T> static inline __attribute__((always_inline)) bool crt_frexp_fast(T x, int *e, T *out)
+{
+    unsigned ex = bits_exp(x);
+    if (__builtin_expect((ex - 1u) < (exp_max<T> - 1u) && e != nullptr, 1)) {
+        *e = (int)ex - (int)exp_bias<T> + 1;
+        constexpr bits_of<T> exp_mask = (bits_of<T>)exp_max<T> << mant_bits<T>;
+        constexpr bits_of<T> half_exp = (bits_of<T>)(exp_bias<T> - 1u) << mant_bits<T>;
+        *out = __builtin_bit_cast(T, (bits_of<T>)((to_bits(x) & ~exp_mask) | half_exp));
+        return true;
+    }
+    return false;
+}
+SLOW static CDECL double slow_ucrt_frexp(double x, int *e) { if (!isfinite(x)) { if (e) *e = -1; return x; } return frexp(x, e); }
+static CDECL TT_NOSP double ucrt_frexp(double x, int *e) { double r; return crt_frexp_fast(x, e, &r) ? r : slow_ucrt_frexp(x, e); }
 /* msvcrt.dll's frexp: -0 gives +0, an infinity the x86 default NaN (Win11 26100: frexp(-Inf) 0xFFF8..., exponent -1) */
-static CDECL double tt_frexp(double x, int *e) { return ucrt_frexp(x == 0.0 ? 0.0 : isinf(x) ? -(double)NAN : x, e); }
+SLOW static CDECL double slow_tt_frexp(double x, int *e) { return slow_ucrt_frexp(x == 0.0 ? 0.0 : isinf(x) ? -(double)NAN : x, e); }
+static CDECL TT_NOSP double tt_frexp(double x, int *e) { double r; return crt_frexp_fast(x, e, &r) ? r : slow_tt_frexp(x, e); }
 SLOW static CDECL double slow_modf(double x, double *i) { return modf(x, i); }
 SLOW static CDECL float slow_modf(float x, float *i) { return modff(x, i); }
 /* no float through double: with the denormal exception unmasked the conversion raises it */
@@ -1565,7 +1590,8 @@ static CDECL float tt_ldexpf(float x, int e)
     if (x != 0.0f && isfinite(x) && r == 0.0f) return (float)crt_math_error(4 /* _UNDERFLOW */, "ldexpf", (double)x, (double)e, (double)r, saved);
     return r;
 }
-static CDECL float tt_frexpf(float x, int *e) { if (!isfinite(x)) { if (e) *e = -1; return x; } return frexpf(x, e); }
+SLOW static CDECL float slow_frexpf(float x, int *e) { if (!isfinite(x)) { if (e) *e = -1; return x; } return frexpf(x, e); }
+static CDECL TT_NOSP float tt_frexpf(float x, int *e) { float r; return crt_frexp_fast(x, e, &r) ? r : slow_frexpf(x, e); }
 static CDECL double tt__scalb(double x, LONG e) { return tt_ldexp(x, (int)e); }
 static int crt_sse2_enabled = 1;
 static CDECL int tt__set_SSE2_enable(int flag)
@@ -1611,25 +1637,35 @@ static CDECL float tt_fmaf(float a, float b, float c) { X87LibmPrecision p; retu
  * lrint(DBL_MAX), lrint(-Inf), lrint(NaN) 0; the host's give the type's minimum, or its low bits for a long on x64) */
 static LONG crt_long_or_0(double r) { return r >= -2147483648.0 && r <= 2147483647.0 ? (LONG)r : 0; }
 static long long crt_llong_or_0(double r) { return r >= -9223372036854775808.0 && r < 9223372036854775808.0 ? (long long)r : 0; }
-static CDECL LONG tt_lround(double x) { return crt_long_or_0(round(x)); }
+SLOW static CDECL LONG slow_lround(double x) { return crt_long_or_0(round(x)); }
+static CDECL TT_NOSP LONG tt_lround(double x) { return __builtin_expect(crt_sse41, 1) ? crt_long_or_0(sse_half_away(x)) : slow_lround(x); }
 template <class T> static T crt_rint(T x) { return crt_sse41 ? sse_round<4>(x) : (T)rint(x); }
 static CDECL LONG tt_lrint(double x) { TT_LEAF(); return crt_long_or_0(crt_rint(x)); }
-static CDECL long long tt_llround(double x) { return crt_llong_or_0(round(x)); }
+SLOW static CDECL long long slow_llround(double x) { return crt_llong_or_0(round(x)); }
+static CDECL TT_NOSP long long tt_llround(double x) { return __builtin_expect(crt_sse41, 1) ? crt_llong_or_0(sse_half_away(x)) : slow_llround(x); }
 static CDECL long long tt_llrint(double x) { TT_LEAF(); return crt_llong_or_0(crt_rint(x)); }
-static CDECL LONG tt_lroundf(float x) { return crt_long_or_0(roundf(x)); }
+SLOW static CDECL LONG slow_lroundf(float x) { return crt_long_or_0(roundf(x)); }
+static CDECL TT_NOSP LONG tt_lroundf(float x) { return __builtin_expect(crt_sse41, 1) ? crt_long_or_0(sse_half_away(x)) : slow_lroundf(x); }
 static CDECL LONG tt_lrintf(float x) { TT_LEAF(); return crt_long_or_0(crt_rint(x)); }
-static CDECL long long tt_llroundf(float x) { return crt_llong_or_0(roundf(x)); }
+SLOW static CDECL long long slow_llroundf(float x) { return crt_llong_or_0(roundf(x)); }
+static CDECL TT_NOSP long long tt_llroundf(float x) { return __builtin_expect(crt_sse41, 1) ? crt_llong_or_0(sse_half_away(x)) : slow_llroundf(x); }
 static CDECL long long tt_llrintf(float x) { TT_LEAF(); return crt_llong_or_0(crt_rint(x)); }
 static CDECL double tt__copysign(double x, double y) { TT_LEAF(); return copysign(x, y); }
 static CDECL double tt__chgsign(double x) { TT_LEAF(); return -x; }
 static CDECL double tt__hypot(double x, double y) { X87LibmPrecision p; return p.out(hypot(p.in(x), p.in(y))); }
 static CDECL float tt__hypotf(float x, float y) { X87LibmPrecision p; return p.out(hypotf(p.in(x), p.in(y))); }
 /* _logb: a NaN is a domain error (EDOM, _matherr), an infinity comes back unchanged (Win11 26100: _logb(-Inf) -Inf) */
-static CDECL double tt__logb(double x)
+SLOW static CDECL double slow__logb(double x)
 {
     int s = errno;
     if (isnan(x)) return crt_math_error(1 /* _DOMAIN */, "_logb", x, 0.0, x, s);
     return isinf(x) ? x : math_check1("_logb", x, logb(x), s);
+}
+static CDECL TT_NOSP double tt__logb(double x)
+{
+    unsigned e = bits_exp(x);
+    if (__builtin_expect((e - 1u) < (exp_max<double> - 1u), 1)) return (double)((int)e - (int)exp_bias<double>);
+    return slow__logb(x);
 }
 static CDECL double tt__nextafter(double x, double y) { return nextafter(x, y); }
 static CDECL int tt__fdclass(float x);

@@ -209,12 +209,13 @@ constexpr NTSTATUS W32_ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005;
 
 /* GDI/User32 constants */
 constexpr UINT W32_OBJ_PEN = 1, W32_OBJ_BRUSH = 2, W32_OBJ_DC = 3, W32_OBJ_METADC = 4, W32_OBJ_PAL = 5,
-               W32_OBJ_FONT = 6, W32_OBJ_BITMAP = 7, W32_OBJ_MEMDC = 10, W32_OBJ_EXTPEN = 11, W32_OBJ_ENHMETADC = 12;
+               W32_OBJ_FONT = 6, W32_OBJ_BITMAP = 7, W32_OBJ_MEMDC = 10, W32_OBJ_EXTPEN = 11, W32_OBJ_ENHMETADC = 12,
+               W32_OBJ_COLORSPACE = 14;
 static inline bool w32_is_dc_type(DWORD ot)
 {
     return ot == W32_OBJ_DC || ot == W32_OBJ_MEMDC || ot == W32_OBJ_METADC || ot == W32_OBJ_ENHMETADC;
 }
-constexpr UINT W32_NTGDI_OBJ_SURF = 0x050000, W32_NTGDI_OBJ_PAL = 0x080000, W32_NTGDI_OBJ_BITMAP = 0x090000,
+constexpr UINT W32_NTGDI_OBJ_SURF = 0x050000, W32_NTGDI_OBJ_PAL = 0x080000, W32_NTGDI_OBJ_COLORSPACE = 0x090000,
                W32_NTGDI_OBJ_FONT = 0x0a0000, W32_NTGDI_OBJ_BRUSH = 0x100000,
                W32_NTGDI_OBJ_PEN = 0x300000, W32_NTGDI_OBJ_EXTPEN = 0x500000;
 
@@ -1124,8 +1125,8 @@ static WINAPI HANDLE tt_NtGdiGetDCObject(HDC hdc, UINT type)
     case W32_NTGDI_OBJ_BRUSH:  obj_type = W32_OBJ_BRUSH; break;
     case W32_NTGDI_OBJ_PAL:    obj_type = W32_OBJ_PAL; break;
     case W32_NTGDI_OBJ_FONT:   obj_type = W32_OBJ_FONT; break;
-    case W32_NTGDI_OBJ_SURF:
-    case W32_NTGDI_OBJ_BITMAP: obj_type = W32_OBJ_BITMAP; break;
+    case W32_NTGDI_OBJ_SURF:       obj_type = W32_OBJ_BITMAP; break;
+    case W32_NTGDI_OBJ_COLORSPACE: obj_type = W32_OBJ_COLORSPACE; break;
     default: break;
     }
     W32_FN(HANDLE, "gdi32", GetCurrentObject, HDC, UINT);
