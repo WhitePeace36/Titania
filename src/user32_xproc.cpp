@@ -1,5 +1,6 @@
 /* user32_xproc.cpp: messages to other processes' windows, the watcher of other processes, their windows in the window tree (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/box_vec.h"
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
@@ -7,26 +8,6 @@
 #include <limits.h>
 
 extern void tt_xm_release_plain(int fd);   /* xwindow.cpp */
-
-/* Heap-boxed container guarded by UnwindUndo on Windows threads (safe on TEB-less native threads too). */
-template <class T> struct XprocBox {
-    T *p;
-    bool armed;
-    alignas(tt::UnwindUndo) unsigned char u_buf[sizeof(tt::UnwindUndo)];
-    __attribute__((always_inline)) XprocBox() : p(new (std::nothrow) T()), armed(p && tt_thread_has_teb()) {
-        if (armed) new (u_buf) tt::UnwindUndo(p, [](void *q) { delete static_cast<T *>(q); });
-    }
-    __attribute__((always_inline)) ~XprocBox() {
-        if (armed) {
-            auto *u = reinterpret_cast<tt::UnwindUndo *>(u_buf);
-            u->end();
-            u->~UnwindUndo();
-        }
-        delete p;
-    }
-    XprocBox(const XprocBox &) = delete;
-    XprocBox &operator=(const XprocBox &) = delete;
-};
 
 /* ------------------------------------------------------------------ messages to other processes' windows
  * Windows marshals the parameters of the system messages that point at memory between processes; the
@@ -211,7 +192,7 @@ static bool trybuf_to_vec(const tt::TryBuf &tb, std::vector<uint8_t> *out)
 }
 static bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std::vector<uint8_t> *out)
 {
-    XprocBox<tt::TryBuf> tb_box;
+    tt::Box<tt::TryBuf> tb_box;
     if (!tb_box.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     std::vector<uint8_t>().swap(*out);
     if (!xm_wait_reply(fd, flags, timeout, rep, tb_box.p)) return false;
@@ -341,7 +322,7 @@ static bool xm_call_try(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_x
 }
 bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_xm_hdr *rep, std::vector<uint8_t> *out, UINT flags, UINT timeout)
 {
-    XprocBox<tt::TryBuf> tb_box;
+    tt::Box<tt::TryBuf> tb_box;
     if (!tb_box.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     std::vector<uint8_t>().swap(*out);
     if (!xm_call_try(h, req, data, n, rep, tb_box.p, flags, timeout)) return false;
@@ -361,8 +342,8 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
     tt_xm_hdr req = {}, rep = {};
     req.op = XM_SEND; req.msg = m; req.from = kind == MK_RAW || kind == MK_GETSEL ? (from ? from : 2) : 2;
     req.wp = (uint64_t)wp; req.lp = (uint64_t)(int64_t)lp;
-    XprocBox<std::vector<uint8_t>> data_box;
-    XprocBox<tt::TryBuf> out_box;
+    tt::Box<std::vector<uint8_t>> data_box;
+    tt::Box<tt::TryBuf> out_box;
     if (!data_box.p || !out_box.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     std::vector<uint8_t> &data = *data_box.p;
     tt::TryBuf &out = *out_box.p;
@@ -920,7 +901,7 @@ bool tt_user32::xproc_print_window(HWND h, HDC dc, UINT flags)
 {
     tt_xm_hdr req = {}, rep = {};
     req.op = XM_CALL; req.msg = XC_PRINTWINDOW; req.wp = flags;
-    XprocBox<tt::TryBuf> buf_box;
+    tt::Box<tt::TryBuf> buf_box;
     if (!buf_box.p) return false;
     tt::TryBuf &buf = *buf_box.p;
     if (!xm_call_try(h, &req, NULL, 0, &rep, &buf, 0, XM_NO_TIMEOUT)) return false;
@@ -948,7 +929,7 @@ bool tt_user32::xproc_get_placement(HWND h, xm_placement *out)
     if (!out) return false;
     tt_xm_hdr req = {}, rep = {};
     req.op = XM_QUERY; req.msg = 4;
-    XprocBox<std::vector<uint8_t>> buf_box;
+    tt::Box<std::vector<uint8_t>> buf_box;
     if (!buf_box.p) return false;
     if (!xm_call(h, &req, NULL, 0, &rep, buf_box.p, 0, XM_NO_TIMEOUT)) return false;
     if (buf_box.p->size() < sizeof *out) return false;
@@ -961,7 +942,7 @@ extern "C" bool tt_xproc_real_class(HWND h, char *out, size_t cap)
     if (!out || cap < 2) return false;
     tt_xm_hdr req = {}, rep = {};
     req.op = XM_QUERY; req.msg = 3;
-    XprocBox<std::vector<uint8_t>> buf_box;
+    tt::Box<std::vector<uint8_t>> buf_box;
     if (!buf_box.p) return false;
     if (!xm_call(h, &req, NULL, 0, &rep, buf_box.p, 0, XM_NO_TIMEOUT)) return false;
     size_t n = buf_box.p->size();
@@ -975,7 +956,7 @@ extern "C" bool tt_xproc_scroll_query(HWND h, uint32_t kind, uint32_t bar_or_obj
 {
     tt_xm_hdr req = {}, rep = {};
     req.op = XM_QUERY; req.msg = kind; req.wp = bar_or_obj; req.lp = fmask;
-    XprocBox<std::vector<uint8_t>> out_box;
+    tt::Box<std::vector<uint8_t>> out_box;
     if (!out_box.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     if (!xm_call(h, &req, NULL, 0, &rep, out_box.p, 0, XM_NO_TIMEOUT)) return false;
     if (out_box.p->size() < out_cap) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
@@ -1234,7 +1215,7 @@ static bool xm_send_one_peer(pid_t pid, const tt_xm_hdr &req, const void *payloa
         bool ok = false;
         bool stale_eof = false;
         if (wrote) {
-            XprocBox<tt::TryBuf> dummy_box;
+            tt::Box<tt::TryBuf> dummy_box;
             if (!dummy_box.p) {
                 stale_eof = true;
             } else if (tt_thread_has_teb()) {
@@ -1301,7 +1282,7 @@ void tt_user32::xproc_notify_foreground(HWND h)
     xproc_fg_clear();
     if (!h) return;
     tt_shm_fg_publish(tt_self_pid(), (uint32_t)(uintptr_t)h);
-    XprocBox<std::vector<pid_t>> pids_box;
+    tt::Box<std::vector<pid_t>> pids_box;
     if (!pids_box.p) return;
     tt_xwin_pids(pids_box.p);
     if (pids_box.p->empty()) return;
@@ -1351,7 +1332,7 @@ static bool broadcast_raw_fg_first(const std::vector<pid_t> &pids, tt_xm_hdr &re
 static bool broadcast_raw_mouse_impl(LONG dx, LONG dy, USHORT usFlags, USHORT btn_flags, USHORT btn_data,
                                      bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
 {
-    XprocBox<std::vector<pid_t>> pids_box;
+    tt::Box<std::vector<pid_t>> pids_box;
     if (!pids_box.p) return false;
     collect_watch_peers(0 /* RAW_MOUSE */, pids_box.p);
     if (pids_box.p->empty()) return false;
@@ -1377,7 +1358,7 @@ extern "C" void tt_xproc_broadcast_raw_mouse_btn(USHORT btn_flags, USHORT btn_da
 
 extern "C" bool tt_xproc_broadcast_raw_kbd(uint8_t scan, bool ext, uint8_t vk, bool down, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
 {
-    XprocBox<std::vector<pid_t>> pids_box;
+    tt::Box<std::vector<pid_t>> pids_box;
     if (!pids_box.p) return false;
     collect_watch_peers(1 /* RAW_KBD */, pids_box.p);
     if (pids_box.p->empty()) return false;
@@ -1392,7 +1373,7 @@ extern "C" bool tt_xproc_broadcast_raw_kbd(uint8_t scan, bool ext, uint8_t vk, b
 
 extern "C" bool tt_xproc_ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt, bool injected, uint64_t extra)
 {
-    XprocBox<std::vector<pid_t>> pids_box;
+    tt::Box<std::vector<pid_t>> pids_box;
     if (!pids_box.p) return false;
     collect_watch_peers(2 /* LL_KBD */, pids_box.p);
     if (pids_box.p->empty()) return false;
@@ -1419,7 +1400,7 @@ extern "C" bool tt_xproc_ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool dow
 
 extern "C" bool tt_xproc_ll_mouse_eaten(UINT msg, LONG x, LONG y, DWORD mouse_data, bool injected, uint64_t extra)
 {
-    XprocBox<std::vector<pid_t>> pids_box;
+    tt::Box<std::vector<pid_t>> pids_box;
     if (!pids_box.p) return false;
     collect_watch_peers(3 /* LL_MOUSE */, pids_box.p);
     if (pids_box.p->empty()) return false;
@@ -1445,7 +1426,7 @@ extern "C" bool tt_xproc_ll_mouse_eaten(UINT msg, LONG x, LONG y, DWORD mouse_da
 
 extern "C" bool tt_xproc_hotkey_pressed(uint8_t vk, UINT mods, bool repeat)
 {
-    XprocBox<std::vector<pid_t>> pids_box;
+    tt::Box<std::vector<pid_t>> pids_box;
     if (!pids_box.p) return false;
     collect_watch_peers(4 /* HOTKEY */, pids_box.p);
     if (pids_box.p->empty()) return false;
@@ -1501,7 +1482,7 @@ extern "C" bool tt_xproc_send_input_mouse(pid_t pid, HWND hwnd, LONG dx, LONG dy
 extern "C" bool tt_xproc_send_input_mouse_any(pid_t skip_pid, LONG dx, LONG dy, DWORD data, DWORD flags, DWORD time_ms,
                                               uint64_t extra, LONG tx, LONG ty)
 {
-    XprocBox<std::vector<pid_t>> pids_box;
+    tt::Box<std::vector<pid_t>> pids_box;
     if (!pids_box.p) return false;
     tt_xwin_pids(pids_box.p);
     for (pid_t p : *pids_box.p) {

@@ -136,30 +136,8 @@ static Fn lookup_api(const char *dll, const char *name)
 /* BaseSetLastNTError: Windows' table (bug: a short list here sent every other status to ERROR_INVALID_PARAMETER) */
 static DWORD ntstatus_to_win32_sec(NTSTATUS st) { return tt_ntstatus_to_dos_error(st); }
 
-static bool safe_read_astr(const char *s, size_t, std::string &out)
-{
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
-    if (!len) return true;
-    if (!tt::try_str_reset_resize(out, len)) return false;
-    if (!tt_peek_copy(&out[0], s, len)) { out.clear(); return false; }
-    return true;
-}
-static bool safe_read_wstr(const WCHAR *s, size_t, std::u16string &out)
-{
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
-    if (!len) return true;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (!tt::try_str_reset_resize(out, len)) return false;
-    if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
-    return true;
-}
+static bool safe_read_astr(const char *s, size_t, std::string &out) { return tt_peek_guest_astr(s, out); }
+static bool safe_read_wstr(const WCHAR *s, size_t, std::u16string &out) { return tt_peek_guest_wstr(s, out); }
 
 static std::u16string to_lower_u16(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 

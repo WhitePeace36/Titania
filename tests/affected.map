@@ -20670,3 +20670,16 @@ src/ntdll.cpp                         ^test_h32_core_perf_io_1440\b
 src/iocp.cpp                          ^test_h32_core_perf_io_1440\b
 src/ws2_32_ws1.cpp                    ^test_h32_core_perf_io_1440\b
 tests/test_h32_core_perf_io_1440.c    ^test_h32_core_perf_io_1440\b
+
+# test_h32_unify_p1p2_1440: Bug Hunt 32 P1/P2 canonical helpers (Box, ComBoxPin/SelfPin, tt_peek_guest_*, wevtapi reg_list/filetime, user32_xproc)
+src/util/box_vec.h                    ^test_h32_unify_p1p2_1440\b
+src/util/com_box.h                    ^test_h32_unify_p1p2_1440\b
+src/util/guest_probe.h                ^test_h32_unify_p1p2_1440\b
+src/user32_xproc.cpp                  ^test_h32_unify_p1p2_1440\b
+src/advapi32_sec_audit_ext.cpp        ^test_h32_unify_p1p2_1440\b
+src/fwpuclnt.cpp                      ^test_h32_unify_p1p2_1440\b
+src/hlink.cpp                         ^test_h32_unify_p1p2_1440\b
+src/p3_nobuiltin_c.cpp                ^test_h32_unify_p1p2_1440\b
+src/p4_tail_w2.cpp                    ^test_h32_unify_p1p2_1440\b
+src/wevtapi.cpp                       ^test_h32_unify_p1p2_1440\b
+tests/test_h32_unify_p1p2_1440.c      ^test_h32_unify_p1p2_1440\b

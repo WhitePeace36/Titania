@@ -16,7 +16,6 @@
 #include "util/k32_alloc.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
-#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "com.h"
 #include "com_server.h"
@@ -282,18 +281,7 @@ tt::ComBox<T> make_com_ref_hl(T *p, bool addref = true)
     return addref ? tt::ComBox<T>::retain(p) : tt::ComBox<T>::adopt(p);
 }
 
-bool read_guest_wstr_hl(const WCHAR *p, std::u16string &out)
-{
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_peek_len(p, &len)) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (bytes && !tt::try_alloc_probe(bytes)) return false;
-    out.resize(len);
-    if (bytes && !tt_peek_copy(out.data(), p, bytes)) { out.clear(); return false; }
-    return true;
-}
+bool read_guest_wstr_hl(const WCHAR *p, std::u16string &out) { return tt_peek_guest_wstr(p, out); }
 
 WCHAR *co_dup_u16(const std::u16string &s)
 {

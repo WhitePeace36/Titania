@@ -214,6 +214,55 @@ static inline bool tt_read_guest_wstr_n(const WCHAR *p, size_t n, std::u16string
     return true;
 }
 
+/* Unbounded fault-safe guest string readers (non-COMDAT length + copy + OOM-safe resize). */
+static inline bool tt_peek_guest_wstr(const WCHAR *p, std::u16string &out, bool allow_null = false, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if (!p) return allow_null;
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(p, SIZE_MAX / sizeof(WCHAR), &len)) return false;
+    if (!len) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt_probe_try_resize_str(out, len)) {
+        if (oom) *oom = true;
+        return false;
+    }
+    if (!tt_probe_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
+    return true;
+}
+
+static inline bool tt_peek_guest_astr(const char *p, std::string &out, bool allow_null = false, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if (!p) return allow_null;
+    size_t len = 0;
+    if (!tt_safe_cstrnlen(p, SIZE_MAX, &len)) return false;
+    if (!len) return true;
+    if (!tt_probe_try_resize_str(out, len)) {
+        if (oom) *oom = true;
+        return false;
+    }
+    if (!tt_probe_peek_copy(&out[0], p, len)) { out.clear(); return false; }
+    return true;
+}
+
+static inline bool tt_peek_guest_wstr_n(const WCHAR *p, size_t n, std::u16string &out, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if (!n) return true;
+    size_t bytes = 0;
+    if (!p || !tt::checked_mul(n, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
+    if (!tt_probe_try_resize_str(out, n)) {
+        if (oom) *oom = true;
+        return false;
+    }
+    if (!tt_probe_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
+    return true;
+}
+
 static inline bool tt_probe_read_array(const void *p, size_t count, size_t elem)
 {
     if (!count) return true;

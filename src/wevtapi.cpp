@@ -13,8 +13,9 @@
 #include "util/filetime.h"
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
-#include "util/peek_len.h"
+#include "util/reg_list.h"
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -379,42 +380,17 @@ bool eq_ci(const std::u16string &a, const std::u16string &b)
     return true;
 }
 
-bool read_guest_wstr(const WCHAR *p, size_t max_chars, std::u16string &out, DWORD *err)
+bool read_guest_wstr(const WCHAR *p, size_t /*max_chars*/, std::u16string &out, DWORD *err)
 {
     out.clear();
     if (!p) {
         if (err) *err = ERROR_INVALID_PARAMETER;
         return false;
     }
-    size_t len = 0;
-    if (max_chars == SIZE_MAX) {
-        if (!tt_peek_len(p, &len)) {
-            if (err) *err = ERROR_NOACCESS;
-            return false;
-        }
-    } else {
-        size_t probe_lim = max_chars;
-        tt::checked_add(max_chars, (size_t)1, &probe_lim);
-        if (!tt_safe_wcsnlen(p, probe_lim, &len)) {
-            if (err) *err = ERROR_NOACCESS;
-            return false;
-        }
-        if (len > max_chars) {
-            if (err) *err = ERROR_INVALID_PARAMETER;
-            return false;
-        }
-    }
-    if (len > 0) {
-        size_t bytes = 0;
-        if (!tt::checked_mul(len, sizeof(char16_t), &bytes) || !tt::try_str_reset_resize(out, len)) {
-            if (err) *err = ERROR_OUTOFMEMORY;
-            return false;
-        }
-        if (!tt_peek_copy(out.data(), p, bytes)) {
-            out.clear();
-            if (err) *err = ERROR_NOACCESS;
-            return false;
-        }
+    bool oom = false;
+    if (!tt_peek_guest_wstr(p, out, false, &oom)) {
+        if (err) *err = oom ? ERROR_OUTOFMEMORY : ERROR_NOACCESS;
+        return false;
     }
     return true;
 }
@@ -1013,7 +989,6 @@ std::u16string get_extended_status()
 
 typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
 typedef LONG (WINAPI *RegCreateKeyExW_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
-typedef LONG (WINAPI *RegEnumKeyExW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
 typedef LONG (WINAPI *RegQueryValueExW_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, void *, DWORD *);
 typedef LONG (WINAPI *RegSetValueExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, const void *, DWORD);
 typedef LONG (WINAPI *RegDeleteValueW_t)(HANDLE, const WCHAR *);
@@ -1199,34 +1174,16 @@ void enum_registry_subkeys(const char16_t *key_path, std::vector<std::u16string>
 {
     tt_reg_system reg_sys_;
     auto open = lookup_api<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
-    auto en = lookup_api<RegEnumKeyExW_t>("advapi32", "RegEnumKeyExW");
     auto close = lookup_api<RegCloseKey_t>("advapi32", "RegCloseKey");
-    if (!open || !en || !close) return;
+    if (!open || !close) return;
     HANDLE k = nullptr;
     if (open(reg_hklm(), (const WCHAR *)key_path, 0, REG_KEY_READ_, &k) != 0) return;
-    std::vector<WCHAR> name;
-    if (!tt::try_vec_grow(name, 260u)) { close(k); return; }
-    name.resize(260u);
-    for (DWORD i = 0; ; i++) {
-        DWORD n = (DWORD)(name.size() - 1u);
-        LONG rc = en(k, i, name.data(), &n, nullptr, nullptr, nullptr, nullptr);
-        while (rc == 234 /* ERROR_MORE_DATA */) {
-            size_t next_sz = 0;
-            if (!tt::checked_mul(name.size(), (size_t)2, &next_sz) || next_sz > (size_t)UINT32_MAX ||
-                !tt::try_vec_grow(name, next_sz)) {
-                close(k);
-                return;
-            }
-            name.resize(next_sz);
-            n = (DWORD)(name.size() - 1u);
-            rc = en(k, i, name.data(), &n, nullptr, nullptr, nullptr, nullptr);
+    std::vector<std::u16string> names;
+    if (tt_reg_list_keys(k, names) == 0) {
+        for (auto &s : names) {
+            if (!tt::try_vec_grow(out, out.size() + 1u)) break;
+            out.push_back(std::move(s));
         }
-        if (rc != 0) break;
-        std::u16string s;
-        if (!tt::try_str_reserve(s, n) || !tt::try_vec_grow(out, out.size() + 1u)) break;
-        s.assign((const char16_t *)name.data(), n);
-        out.push_back(std::move(s));
-        if (i == UINT32_MAX) break;
     }
     close(k);
 }
@@ -1925,9 +1882,10 @@ bool parse_iso8601_ft(const std::u16string &s, uint64_t *out)
     }
     int64_t days = tt_days_from_civil(Y, (unsigned)M, (unsigned)D);
     int64_t unix_sec = days * 86400LL + (int64_t)h * 3600LL + (int64_t)m * 60LL + (int64_t)sec;
-    if (unix_sec < -11644473600LL) return false;
-    uint64_t ft = (uint64_t)(unix_sec + 11644473600LL) * TT_FT_TICKS_PER_SEC + frac;
-    *out = ft;
+    if (unix_sec < -TT_FT_EPOCH_SEC || unix_sec > TT_FT_MAX_UNIX_SEC) return false;
+    uint64_t base = tt_unix_sec_to_ft100(unix_sec);
+    if (base > UINT64_MAX - frac) return false;
+    *out = base + frac;
     return true;
 }
 

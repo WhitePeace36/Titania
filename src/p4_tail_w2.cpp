@@ -12,9 +12,8 @@
 #include "util/ascii.h"
 #include "util/code_ptr.h"
 #include "util/fd_io.h"
-#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
-#include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/sized_read.h"
 #include "util/try_alloc.h"
@@ -56,48 +55,9 @@ static constexpr HRESULT HR_CANCELLED_         = (HRESULT)0x800704C7u;
 static constexpr HRESULT HR_INSUFFICIENT_BUF_  = (HRESULT)0x8007007Au;
 static constexpr HRESULT HR_FILE_NOT_FOUND_    = (HRESULT)0x80070002u;
 
-static bool probe_read_wstr(LPCWSTR s, size_t /*max_ch*/, std::u16string &out)
-{
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
-    if (len > out.max_size()) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (len > out.capacity()) {
-        std::u16string().swap(out);
-        size_t probe = 0;
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe)) return false;
-    }
-    out.resize(len);
-    if (bytes && !tt_peek_copy(out.data(), s, bytes)) { std::u16string().swap(out); return false; }
-    return true;
-}
-
-static bool probe_read_opt_wstr(LPCWSTR s, size_t max_ch, std::u16string &out)
-{
-    out.clear();
-    if (!s) return true;
-    return probe_read_wstr(s, max_ch, out);
-}
-
-static bool probe_read_astr(LPCSTR s, size_t /*max_ch*/, std::string &out)
-{
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
-    if (len > out.max_size()) return false;
-    if (len > out.capacity()) {
-        std::string().swap(out);
-        size_t probe = 0;
-        if (!tt::checked_add(len, (size_t)65u, &probe) || !tt::try_alloc_probe(probe)) return false;
-    }
-    out.resize(len);
-    if (len && !tt_peek_copy(out.data(), s, len)) { std::string().swap(out); return false; }
-    return true;
-}
+static bool probe_read_wstr(LPCWSTR s, size_t /*max_ch*/, std::u16string &out) { return tt_peek_guest_wstr(s, out); }
+static bool probe_read_opt_wstr(LPCWSTR s, size_t /*max_ch*/, std::u16string &out) { return tt_peek_guest_wstr(s, out, true); }
+static bool probe_read_astr(LPCSTR s, size_t /*max_ch*/, std::string &out) { return tt_peek_guest_astr(s, out); }
 
 static bool valid_opt_hwnd(HWND hwnd)
 {

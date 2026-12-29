@@ -1192,30 +1192,9 @@ bool probe_read_wstr(const WCHAR *p, std::u16string &out, DWORD &err)
 {
     out.clear();
     if (!p) { err = FWP_E_NULL_POINTER_; return false; }
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(p, SIZE_MAX / sizeof(WCHAR), &len)) {
-        err = FWP_E_INVALID_PARAMETER_;
-        return false;
-    }
-    if (!len) return true;
-    size_t bytes = 0;
-    if (len > out.max_size() || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) {
-        err = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
-        return false;
-    }
-    if (len > out.capacity()) {
-        std::u16string().swap(out);
-        size_t sso2 = out.capacity() * 2, cap = len < sso2 ? sso2 : len, ac = 0, ab = 0;
-        if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(WCHAR), &ab) ||
-            !tt::try_alloc_probe(ab)) {
-            err = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
-            return false;
-        }
-    }
-    out.resize(len);
-    if (!tt_peek_copy(out.data(), p, bytes)) {
-        out.clear();
-        err = FWP_E_INVALID_PARAMETER_;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(p, out, false, &oom)) {
+        err = oom ? 8u /* ERROR_NOT_ENOUGH_MEMORY */ : FWP_E_INVALID_PARAMETER_;
         return false;
     }
     return true;

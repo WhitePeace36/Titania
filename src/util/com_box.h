@@ -10,10 +10,13 @@
 #include "titania.h"
 #include "guest_probe.h"
 #include "code_ptr.h"
+#include "unwind_undo.h"
 #include <cstddef>
 #include <new>
 #include <stdint.h>
 #include <string.h>
+
+extern __thread bool tt_unwind_ending;
 
 namespace tt {
 
@@ -118,8 +121,81 @@ public:
     bool operator!=(const ComBox &o) const { return get() != o.get(); }
     T *get() const { return h_ ? h_->ptr : nullptr; }
     T *operator->() const { return h_ ? h_->ptr : nullptr; }
+    ComBoxNode<T> *node() const noexcept { return h_; }
+    ComBoxNode<T> *detach() noexcept { ComBoxNode<T> *r = h_; h_ = nullptr; return r; }
     static ComBox adopt(T *owned) { return ComBox(ComBoxNode<T>::adopt(owned)); }
     static ComBox retain(T *p) { return ComBox(ComBoxNode<T>::retain(p)); }
+};
+
+/* Unwind-safe stack pin for a ComBoxNode<T> across guest callbacks (declare on the calling frame). */
+template <typename T>
+struct ComBoxPin {
+    ComBoxNode<T> *h_ = nullptr;
+    UnwindUndo u_;
+    static void drop(void *p) { if (p && !tt_unwind_ending) static_cast<ComBoxNode<T> *>(p)->release(); }
+    __attribute__((always_inline)) ComBoxPin() : u_(nullptr, drop) {}
+    __attribute__((always_inline)) explicit ComBoxPin(ComBoxNode<T> *h) : h_(h), u_(h, drop) {}
+    __attribute__((always_inline)) explicit ComBoxPin(ComBox<T> &&box) : h_(box.detach()), u_(h_, drop) {}
+    __attribute__((always_inline)) explicit ComBoxPin(const ComBox<T> &box) : h_(box.node()), u_(nullptr, drop)
+    {
+        if (h_) { h_->pin(); u_.held(h_); }
+    }
+    __attribute__((always_inline)) ~ComBoxPin()
+    {
+        u_.end();
+        if (h_) { ComBoxNode<T> *old = h_; h_ = nullptr; old->release(); }
+    }
+    void set(ComBoxNode<T> *h)
+    {
+        ComBoxNode<T> *old = h_;
+        h_ = h;
+        u_.held(h_);
+        if (old) old->release();
+    }
+    void set(ComBox<T> &&box) { set(box.detach()); }
+    void reset()
+    {
+        if (h_) { ComBoxNode<T> *old = h_; h_ = nullptr; u_.held(nullptr); old->release(); }
+    }
+    ComBox<T> take() noexcept
+    {
+        ComBoxNode<T> *r = h_;
+        h_ = nullptr;
+        u_.held(nullptr);
+        return ComBox<T>(r);
+    }
+    ComBoxNode<T> *detach() noexcept
+    {
+        ComBoxNode<T> *r = h_;
+        h_ = nullptr;
+        u_.held(nullptr);
+        return r;
+    }
+    explicit operator bool() const noexcept { return h_ != nullptr && h_->ptr != nullptr; }
+    T *get() const noexcept { return h_ ? h_->ptr : nullptr; }
+    T *operator->() const noexcept { return h_ ? h_->ptr : nullptr; }
+    ComBoxNode<T> *node() const noexcept { return h_; }
+    ComBoxPin(const ComBoxPin &) = delete;
+    ComBoxPin &operator=(const ComBoxPin &) = delete;
+};
+
+/* Unwind-safe self-pin for host COM objects across guest callbacks (ends undo before Release()). */
+template <typename T>
+struct SelfPin {
+    T *p_;
+    UnwindUndo u_;
+    static void drop(void *v) { if (v && !tt_unwind_ending) static_cast<T *>(v)->Release(); }
+    __attribute__((always_inline)) explicit SelfPin(T *p) : p_(p), u_(nullptr, drop)
+    {
+        if (p_) { p_->AddRef(); u_.held(p_); }
+    }
+    __attribute__((always_inline)) ~SelfPin()
+    {
+        u_.end();
+        if (p_) p_->Release();
+    }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
 };
 
 } /* namespace tt */
