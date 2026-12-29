@@ -575,7 +575,7 @@ UINT dxgi_format(DWORD code)
 
 class Allocator final : public tt::Com<Allocator, IMFVideoSampleAllocatorEx_> {
 public:
-    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     AllocCallback callback_{ this };
     Tracking tracking_{ this };
     bool ex_;                                   /* mfplat's (IMFVideoSampleAllocatorEx) or evr's */

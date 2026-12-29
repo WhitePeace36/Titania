@@ -23,6 +23,7 @@
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: skips DLL_THREAD_ATTACH/DETACH */
 extern bool tt_stop_due(void);                                               /* process_suspend.cpp */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 
 namespace tt {
 
@@ -93,17 +94,21 @@ class AudioStandIn final : public tt_wasapi::IAudioClient, public tt_wasapi::IAu
             for (;;) {
                 if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
                 tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                while (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
-                    tt_ns_blocked--;
+                if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
                     tt_nosuspend_leave(); tt_nosuspend_enter();
-                    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    continue;
                 }
-                if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
-                    tt_futex_wait(lk, 2u, NULL);
+                uintptr_t prev_futex = tt_blocked_futex;
+                tt_blocked_futex = (uintptr_t)lk;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_futex_wait(lk, 2u, NULL);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_blocked_futex = prev_futex;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
             }
         }
-        static TT_COLD_FN void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 0x7fffffff); }
+        static TT_COLD_FN void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 1); }
         static TT_COLD_FN void nosuspend_leave_slow() { tt_nosuspend_leave_slow(); }
         __attribute__((always_inline)) void lock()
         {
@@ -117,8 +122,11 @@ class AudioStandIn final : public tt_wasapi::IAudioClient, public tt_wasapi::IAu
             if (__builtin_expect(__atomic_exchange_n(&w, 0u, __ATOMIC_RELEASE) != 1u, 0))
                 unlock_wake(&w);
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
-                nosuspend_leave_slow();
+            if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (__builtin_expect(tt_suspend_pending != 0, 0))
+                    nosuspend_leave_slow();
+            }
         }
     };
     struct StandInGuard {

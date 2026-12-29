@@ -289,6 +289,16 @@ public:
     Obj() { __atomic_add_fetch(&live, 1, __ATOMIC_ACQ_REL); }
     ~Obj() { __atomic_sub_fetch(&live, 1, __ATOMIC_ACQ_REL); }
 };
+template <class T> struct ExpSelfPin {
+    static T *pin_add(T *p) { p->AddRef(); return p; }
+    T *s;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit ExpSelfPin(T *p)
+        : s(pin_add(p)), undo(s, [](void *x) { static_cast<T *>(x)->Release(); }) {}
+    __attribute__((always_inline)) ~ExpSelfPin() { undo.end(); s->Release(); }
+    ExpSelfPin(const ExpSelfPin &) = delete;
+    ExpSelfPin &operator=(const ExpSelfPin &) = delete;
+};
 template <class T> static bool exp_poke_val(T *dst, const T &v) { return dst && tt_probe_poke_copy(dst, &v, sizeof v); }
 static bool exp_fill_unknown_ids(UINT n, LONG *ids)
 {
@@ -1009,15 +1019,7 @@ public:
     HRESULT WINAPI PutProperty(WCHAR *prop, VAR val) override
     {
         if (!prop) return E_INVALIDARG;
-        struct SelfPin {
-            static DesktopDispatch *pin_add(DesktopDispatch *p) { p->AddRef(); return p; }
-            DesktopDispatch *s;
-            tt::UnwindUndo undo;
-            __attribute__((always_inline)) explicit SelfPin(DesktopDispatch *p)
-                : s(pin_add(p)), undo(s, [](void *x) { static_cast<DesktopDispatch *>(x)->Release(); }) {}
-            __attribute__((always_inline)) ~SelfPin() { undo.end(); s->Release(); }
-        };
-        SelfPin pin(this);
+        ExpSelfPin<DesktopDispatch> pin(this);
         auto *kp = new (std::nothrow) std::u16string();
         if (!kp) return E_OUTOFMEMORY;
         if (!exp_read_wstr(prop, *kp) || kp->empty()) { delete kp; return E_INVALIDARG; }
@@ -1132,7 +1134,7 @@ struct ExpDispRef {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             IDispatch_ *p = ptr;
             delete this;
-            if (p) { tt::AppCall app; p->Release(); }
+            tt::com_release_safe(p);
         }
     }
 };
@@ -1209,6 +1211,10 @@ public:
         if (snap) {
             IDispatch_ *d = snap->ptr;
             if (d) {
+                if (!tt_probe_com_iface(d, 3, true)) {
+                    snap->drop();
+                    return E_INVALIDARG;
+                }
                 tt::UnwindUndo undo_snap(snap, [](void *p) { static_cast<ExpDispRef *>(p)->drop(); });
                 { tt::AppCall app; d->AddRef(); }
                 if (!tt_poke_copy(o, &d, sizeof d)) {
@@ -1243,7 +1249,9 @@ public:
                 if (!rgvar || !tt::checked_mul((size_t)celt, sizeof(VAR), &bytes) || !tt_mem_writable(rgvar, bytes))
                     return E_POINTER;
             }
-            size_t cur = pos_;
+            ExpSelfPin<SwEnumVar> pin(this);
+            size_t start_pos = pos_;
+            size_t cur = start_pos;
             ULONG n = 0;
             tt::CallRefs refs;
             while (n < celt && cur < items_.size()) {
@@ -1251,6 +1259,10 @@ public:
                 ExpDispRef *r = items_[cur];
                 if (r && r->ptr) {
                     IDispatch_ *d = r->ptr;
+                    if (!tt_probe_com_iface(d, 3, true)) {
+                        if (n) tt_poke_zero(rgvar, (size_t)n * sizeof(VAR));
+                        return E_INVALIDARG;
+                    }
                     { tt::AppCall app; d->AddRef(); }
                     refs.hold(d, [](void *p) { tt::com_release_safe(static_cast<IDispatch_ *>(p)); });
                     v.vt = 9 /* VT_DISPATCH */;
@@ -1267,7 +1279,7 @@ public:
                 if (n) tt_poke_zero(rgvar, (size_t)n * sizeof(VAR));
                 return E_POINTER;
             }
-            for (size_t i = pos_; i < cur; i++) {
+            for (size_t i = start_pos; i < cur; i++) {
                 if (items_[i] && items_[i]->ptr) refs.give(items_[i]->ptr);
             }
             pos_ = cur;
@@ -1282,30 +1294,36 @@ public:
         HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
         HRESULT WINAPI Clone(IEnumVARIANT_exp **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof *pp)) return E_POINTER;
-            std::vector<ExpDispRef *> cp = items_;
+            if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
+            std::vector<ExpDispRef *> cp;
+            if (!items_.empty()) {
+                if (!tt::try_vec_grow(cp, items_.size())) return E_OUTOFMEMORY;
+                cp.assign(items_.begin(), items_.end());
+            }
             for (auto *r : cp) if (r) r->grab();
-            *pp = new (std::nothrow) SwEnumVar(std::move(cp), pos_);
-            if (!*pp) { for (auto *r : cp) if (r) r->drop(); return E_OUTOFMEMORY; }
+            IEnumVARIANT_exp *e = new (std::nothrow) SwEnumVar(std::move(cp), pos_);
+            if (!e) { for (auto *r : cp) if (r) r->drop(); return E_OUTOFMEMORY; }
+            if (!tt_probe_poke_copy(pp, &e, sizeof e)) { e->Release(); return E_POINTER; }
             return S_OK;
         }
     };
     HRESULT WINAPI _NewEnum(tt::IUnknown **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof *o)) return E_POINTER;
-        *o = nullptr;
+        if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
         std::vector<ExpDispRef *> snap;
         {
             tt::ScopedLock l(g_sw_lock);
+            if (!g_sw_entries.empty() && !tt::try_vec_grow(snap, g_sw_entries.size())) return E_OUTOFMEMORY;
             for (const auto &e : g_sw_entries) {
                 if (e.disp) { e.disp->grab(); snap.push_back(e.disp); }
             }
         }
-        *o = new (std::nothrow) SwEnumVar(std::move(snap));
-        if (!*o) {
+        tt::IUnknown *e = new (std::nothrow) SwEnumVar(std::move(snap));
+        if (!e) {
             for (auto *r : snap) if (r) r->drop();
             return E_OUTOFMEMORY;
         }
+        if (!tt_probe_poke_copy(o, &e, sizeof e)) { e->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Register(IDispatch_ *disp, LONG hwnd, int cls, LONG *c) override
@@ -1447,6 +1465,7 @@ public:
             if (!out) { snap->drop(); return E_POINTER; }
             IDispatch_ *d = snap->ptr;
             if (d) {
+                if (!tt_probe_com_iface(d, 3, true)) { snap->drop(); return E_INVALIDARG; }
                 tt::UnwindUndo undo_snap(snap, [](void *p) { static_cast<ExpDispRef *>(p)->drop(); });
                 { tt::AppCall app; d->AddRef(); }
                 undo_snap.end();

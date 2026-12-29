@@ -830,7 +830,7 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
 NTSTATUS tt_alpc_cl_register_port(HANDLE port_h, void *buf, ULONG size, ULONG concurrency, ULONG attr_flags)
 {
     std::shared_ptr<PortChannel> ch;
-    NTSTATUS st = get_port_chan(port_h, true, true, ch);
+    NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch);
     if (st != ST_OK || !ch) return st ? st : ST_INVALID_HANDLE;
     tt::ScopedLock l(ch->mu);
     st = tt_alpc_cl_register_channel(ch.get(), buf, size, concurrency, attr_flags);
@@ -844,7 +844,7 @@ NTSTATUS tt_alpc_cl_register_port(HANDLE port_h, void *buf, ULONG size, ULONG co
 NTSTATUS tt_alpc_cl_unregister_port(HANDLE port_h)
 {
     std::shared_ptr<PortChannel> ch;
-    NTSTATUS st = get_port_chan(port_h, true, true, ch);
+    NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch);
     if (st != ST_OK || !ch) return st ? st : ST_INVALID_HANDLE;
     tt::ScopedLock l(ch->mu);
     ch->has_completion_list = false;
@@ -854,7 +854,7 @@ NTSTATUS tt_alpc_cl_unregister_port(HANDLE port_h)
 NTSTATUS tt_alpc_cl_rundown_port(HANDLE port_h)
 {
     std::shared_ptr<PortChannel> ch;
-    NTSTATUS st = get_port_chan(port_h, true, true, ch);
+    NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch);
     if (st != ST_OK || !ch) return st ? st : ST_INVALID_HANDLE;
     return tt_alpc_cl_rundown_channel(ch.get());
 }
@@ -862,7 +862,7 @@ NTSTATUS tt_alpc_cl_rundown_port(HANDLE port_h)
 NTSTATUS tt_alpc_cl_adjust_concurrency_port(HANDLE port_h, ULONG count)
 {
     std::shared_ptr<PortChannel> ch;
-    NTSTATUS st = get_port_chan(port_h, true, true, ch);
+    NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch);
     if (st != ST_OK || !ch) return st ? st : ST_INVALID_HANDLE;
     tt::ScopedLock l(ch->mu);
     st = tt_alpc_cl_adjust_concurrency_channel(ch.get(), count);

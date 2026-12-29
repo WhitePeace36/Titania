@@ -21740,3 +21740,10 @@ src/winmm_wave.cpp                    ^test_h34_p1_dlk_abi_1440\b
 src/gdiplus_metafile.cpp              ^test_h34_p1_dlk_abi_1440\b
 src/user32_events.cpp                 ^test_h34_p1_dlk_abi_1440\b
 tests/test_h34_p1_dlk_abi_1440.c      ^test_h34_p1_dlk_abi_1440\b
+# test_h36_p0_exp_dlk_fx_1440: Bug Hunt 36 P0/P1 (explorer H36-AV-01 #4, mfbuffer H36-DLK-04, audio_keep H36-CONT-02/DLK-05, dsound_fx H36-PERF-06/UNIFY-04, ntdll_alpc_ext H36-ABI-02)
+src/explorer.cpp                      ^test_h36_p0_exp_dlk_fx_1440\b
+src/mfbuffer.cpp                      ^test_h36_p0_exp_dlk_fx_1440\b
+src/util/audio_keep.h                 ^test_h36_p0_exp_dlk_fx_1440\b
+src/dsound_fx.cpp                     ^test_h36_p0_exp_dlk_fx_1440\b
+src/ntdll_alpc_ext.cpp                ^test_h36_p0_exp_dlk_fx_1440\b
+tests/test_h36_p0_exp_dlk_fx_1440.c   ^test_h36_p0_exp_dlk_fx_1440\b

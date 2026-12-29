@@ -128,20 +128,56 @@ template <bool Flanger> struct ModCore final : FxCore {
     void update() {}
     void process(float *buf, UINT32 frames) override
     {
-        float mix = p.fWetDryMix / 100, fb = p.fFeedback / 100, base = p.fDelay * rate / 1000, depth = p.fDepth / 100;
-        double inc = p.fFrequency / rate, off = (p.lPhase - 2) * 0.25;   /* -180 .. +180 degrees between the channels */
-        for (UINT32 i = 0; i < frames; i++) {
-            for (unsigned c = 0; c < ch; c++) {
-                double ph = phase + (c & 1 ? off : 0);
-                ph -= floor(ph);
-                float lfo = p.lWaveform ? sinf(2 * PI_F * (float)ph) : (float)(ph < 0.5 ? 4 * ph - 1 : 3 - 4 * ph);
-                float x = buf[i * ch + c], wet = d.tap(base * (1 + 0.5f * depth * lfo) + 1, c);
-                d.put(x + fb * wet, c);
-                buf[i * ch + c] = x * (1 - mix) + wet * mix;
+        if (!frames) return;
+        float mix = p.fWetDryMix / 100, one_m_mix = 1 - mix, fb = p.fFeedback / 100;
+        float base = p.fDelay * rate / 1000, half_depth = 0.5f * (p.fDepth / 100);
+        double inc = p.fFrequency / rate;
+        if (p.lWaveform) {
+            constexpr double TWO_PI = 6.283185307179586476925;
+            double ang = TWO_PI * phase, step = TWO_PI * inc;
+            double s = sin(ang), co = cos(ang), ds = sin(step), dc = cos(step);
+            LONG ph_mode = p.lPhase;   /* 0:-180, 1:-90, 2:0, 3:+90, 4:+180 deg */
+            for (UINT32 i = 0; i < frames; i++) {
+                float lfo0 = (float)s;
+                float lfo1 = ph_mode == 2 ? lfo0 : ph_mode == 1 ? (float)(-co) : ph_mode == 3 ? (float)co : -lfo0;
+                for (unsigned c = 0; c < ch; c++) {
+                    float lfo = (c & 1) ? lfo1 : lfo0;
+                    float x = buf[i * ch + c], wet = d.tap(base * (1 + half_depth * lfo) + 1, c);
+                    d.put(x + fb * wet, c);
+                    buf[i * ch + c] = x * one_m_mix + wet * mix;
+                }
+                d.advance();
+                double ns = s * dc + co * ds;
+                co = co * dc - s * ds;
+                s = ns;
+                if ((i & 1023u) == 1023u) {
+                    double r = 0.5 * (3.0 - (s * s + co * co));
+                    s *= r; co *= r;
+                }
             }
-            d.advance();
-            phase += inc;
-            if (phase >= 1) phase -= 1;
+            phase += inc * frames;
+            phase -= floor(phase);
+        } else {
+            double off = (p.lPhase - 2) * 0.25;   /* -180 .. +180 degrees between the channels */
+            for (UINT32 i = 0; i < frames; i++) {
+                float lfo0 = (float)(phase < 0.5 ? 4 * phase - 1 : 3 - 4 * phase);
+                float lfo1 = lfo0;
+                if (ch > 1 && off != 0) {
+                    double ph1 = phase + off;
+                    if (ph1 < 0) ph1 += 1;
+                    else if (ph1 >= 1) ph1 -= 1;
+                    lfo1 = (float)(ph1 < 0.5 ? 4 * ph1 - 1 : 3 - 4 * ph1);
+                }
+                for (unsigned c = 0; c < ch; c++) {
+                    float lfo = (c & 1) ? lfo1 : lfo0;
+                    float x = buf[i * ch + c], wet = d.tap(base * (1 + half_depth * lfo) + 1, c);
+                    d.put(x + fb * wet, c);
+                    buf[i * ch + c] = x * one_m_mix + wet * mix;
+                }
+                d.advance();
+                phase += inc;
+                if (phase >= 1) phase -= (int)phase;
+            }
         }
     }
 };
@@ -226,7 +262,7 @@ struct DistortionCore final : FxCore {
 struct CompressorCore final : FxCore {
     DSFXCompressor p = { 0, 10, 200, -20, 3, 4 };
     Delay pre;
-    float env = 0, att = 0, rel = 0, makeup = 1;
+    float env = 0, att = 0, rel = 0, makeup = 1, thresh_lin = 0.1f, inv_thresh = 10.0f, slope = -2.0f / 3.0f;
     static bool valid(const DSFXCompressor &q)
     {
         return in(q.fGain, -60, 60) && in(q.fAttack, 0.01f, 500) && in(q.fRelease, 50, 3000) && in(q.fThreshold, -60, 0) &&
@@ -249,6 +285,9 @@ struct CompressorCore final : FxCore {
         att = expf(-1000.0f / (p.fAttack * rate));
         rel = expf(-1000.0f / (p.fRelease * rate));
         makeup = db_gain(p.fGain);
+        thresh_lin = db_gain(p.fThreshold);
+        inv_thresh = 1.0f / thresh_lin;
+        slope = (1.0f / p.fRatio) - 1.0f;
     }
     void process(float *buf, UINT32 frames) override
     {
@@ -257,9 +296,8 @@ struct CompressorCore final : FxCore {
             float peak = 0;
             for (unsigned c = 0; c < ch; c++) { float a = fabsf(buf[i * ch + c]); if (a > peak) peak = a; }
             env = peak > env ? att * env + (1 - att) * peak : rel * env + (1 - rel) * peak;
-            float lvl = 20 * log10f(env + 1e-9f), g = 0;
-            if (lvl > p.fThreshold) g = (p.fThreshold + (lvl - p.fThreshold) / p.fRatio) - lvl;
-            float k = db_gain(g) * makeup;
+            float e = env + 1e-9f;
+            float k = (e > thresh_lin && slope != 0.0f) ? powf(e * inv_thresh, slope) * makeup : makeup;
             for (unsigned c = 0; c < ch; c++) {   /* the gain follows the side chain; the audio lags by the predelay */
                 float x = buf[i * ch + c];
                 pre.put(x, c);
@@ -1059,8 +1097,7 @@ public:
     }
     HRESULT WINAPI Clone(IMediaObjectInPlace **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         tt::IUnknown *o = nullptr;
         HRESULT hr = st->clone(st->owner, &o);
         if (hr != S_OK) return hr;
@@ -1074,21 +1111,30 @@ public:
         }
         if (mo && in_set) {   /* the types carry over */
             DMO_MEDIA_TYPE mt;
-            if (DmoState::fill(&mt, in_fmt) == S_OK) {
-                mo->SetInputType(0, &mt, 0);
-                if (out_set) mo->SetOutputType(0, &mt, 0);
-                tt_CoTaskMemFree(mt.pbFormat);
+            if (DmoState::fill(&mt, in_fmt) != S_OK) {
+                mo->Release();
+                o->Release();
+                return E_OUTOFMEMORY;
             }
+            mo->SetInputType(0, &mt, 0);
+            if (out_set) mo->SetOutputType(0, &mt, 0);
+            tt_CoTaskMemFree(mt.pbFormat);
         }
         if (mo) mo->Release();
-        hr = o->QueryInterface(IID_IMediaObjectInPlace_, (void **)out);
+        IMediaObjectInPlace *cloned = nullptr;
+        hr = o->QueryInterface(IID_IMediaObjectInPlace_, (void **)&cloned);
         o->Release();
-        return hr;
+        if (hr != S_OK) return hr;
+        if (!tt_probe_poke_copy(out, &cloned, sizeof(cloned))) {
+            cloned->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI GetLatency(REFERENCE_TIME *lat) override
     {
-        if (!lat) return E_POINTER;
-        *lat = 0;
+        REFERENCE_TIME z = 0;
+        if (!tt_probe_write_obj(lat) || !tt_probe_poke_copy(lat, &z, sizeof(z))) return E_POINTER;
         return S_OK;
     }
 };
