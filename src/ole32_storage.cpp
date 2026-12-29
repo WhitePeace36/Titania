@@ -18,6 +18,7 @@
  *    STGM_CONVERT wraps an existing file's bytes in a "\1CONTENTS" stream (STG_S_CONVERTED).
  */
 #include "ole32_storage.h"
+#include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/guest_copy.h"
@@ -268,28 +269,56 @@ struct LockBytesBacking final : cfb::Backing {
             if (off >= end) return S_OK;
             if (n > end - off) n = (size_t)(end - off);
         }
+        if (!n) return S_OK;
+        uint8_t *bounce = nullptr;
+        size_t bcap = 0;
+        if (!own) {
+            bcap = std::min<size_t>(n, 65536u);
+            bounce = (uint8_t *)tt_heap_alloc(bcap, false);
+            if (!bounce) return cfb::STG_E_INSUFFICIENTMEMORY;
+        }
+        tt::UnwindUndo b_u(bounce, tt_heap_free, false);
+        HRESULT res = S_OK;
         while (n) {
-            ULONG k = (ULONG)std::min<size_t>(n, 1u << 30), r = 0;
-            HRESULT hr = call([&] { return lb->ReadAt(off, buf, k, &r); });
-            if (hr < 0) return hr;
+            ULONG k = (ULONG)std::min<size_t>(n, own ? (size_t)(1u << 30) : bcap), r = 0;
+            void *dst = own ? buf : (void *)bounce;
+            HRESULT hr = call([&] { return lb->ReadAt(off, dst, k, &r); });
+            if (hr < 0) { res = hr; break; }
             if (r > k) r = k;
+            if (!own && r) memcpy(buf, bounce, r);
             *got += r; off += r; n -= r; buf = (uint8_t *)buf + r;
             if (r < k) break;   /* the end: no ReadAt at it (bug: one more, the Guild Wars 2 crash class) */
         }
-        return S_OK;
+        b_u.end();
+        if (bounce) tt_heap_free(bounce);
+        return res;
     }
     HRESULT write(uint64_t off, const void *buf, size_t n) override
     {
+        if (!n) return S_OK;
+        uint8_t *bounce = nullptr;
+        size_t bcap = 0;
+        if (!own) {
+            bcap = std::min<size_t>(n, 65536u);
+            bounce = (uint8_t *)tt_heap_alloc(bcap, false);
+            if (!bounce) return cfb::STG_E_INSUFFICIENTMEMORY;
+        }
+        tt::UnwindUndo b_u(bounce, tt_heap_free, false);
+        HRESULT res = S_OK;
         while (n) {
-            ULONG k = (ULONG)std::min<size_t>(n, 1u << 30), w = 0;
-            HRESULT hr = call([&] { return lb->WriteAt(off, buf, k, &w); });
-            if (hr < 0) return hr;
-            if (!w) return cfb::STG_E_WRITEFAULT;
+            ULONG k = (ULONG)std::min<size_t>(n, own ? (size_t)(1u << 30) : bcap), w = 0;
+            if (!own) memcpy(bounce, buf, k);
+            const void *src = own ? buf : (const void *)bounce;
+            HRESULT hr = call([&] { return lb->WriteAt(off, src, k, &w); });
+            if (hr < 0) { res = hr; break; }
+            if (!w) { res = cfb::STG_E_WRITEFAULT; break; }
             if (w > k) w = k;
             off += w; n -= w; buf = (const uint8_t *)buf + w;
             if (end_known && off > end) end = off;
         }
-        return S_OK;
+        b_u.end();
+        if (bounce) tt_heap_free(bounce);
+        return res;
     }
     HRESULT size(uint64_t *n) override
     {
@@ -335,11 +364,15 @@ struct KeepOld final : cfb::Backing {
     HRESULT keep(uint64_t off, uint64_t n)
     {
         if (off >= old_size || !n) return S_OK;
-        std::vector<uint8_t> v((size_t)std::min(n, old_size - off));
+        size_t len = (size_t)std::min<uint64_t>(n, old_size - off);
+        std::vector<uint8_t> v;
+        if (!tt::try_vec_grow(v, len)) return cfb::STG_E_INSUFFICIENTMEMORY;
+        v.resize(len);
         size_t got = 0;
         HRESULT hr = b->read(off, v.data(), v.size(), &got);
         if (hr < 0) return hr;
         v.resize(got);
+        if (!tt::try_vec_grow(was, was.size() + 1)) return cfb::STG_E_INSUFFICIENTMEMORY;
         was.push_back({ off, std::move(v) });
         return S_OK;
     }
@@ -448,27 +481,21 @@ struct Lock2 {
 ustr wstr(const WCHAR *s) { ustr r; if (s) while (*s) r += (char16_t)*s++; return r; }
 bool read_wstr_safe(const WCHAR *s, ustr &out)
 {
-    out.clear();
-    if (!s) return false;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(s, 32768, &len)) return false;
-    out.assign((const char16_t *)s, len);
-    return true;
+    return tt_peek_guest_wstr(s, out);
 }
 bool read_snb_safe(SNB snb, std::vector<ustr> &out)
 {
     out.clear();
     if (!snb) return true;
-    for (size_t i = 0; i < 65536; i++) {
+    for (size_t i = 0; ; i++) {
         WCHAR *p = nullptr;
-        if (!tt_mem_readable(snb + i, sizeof(p))) return false;
-        memcpy(&p, snb + i, sizeof(p));
+        if (!tt_peek_ptr(snb + i, (void **)&p)) return false;
         if (!p) return true;
         ustr nm;
         if (!read_wstr_safe(p, nm)) return false;
+        if (!tt::try_vec_grow(out, out.size() + 1)) return false;
         out.push_back(std::move(nm));
     }
-    return false;
 }
 WCHAR *co_name(const ustr &s)
 {
@@ -522,6 +549,11 @@ public:
         __atomic_store_n(&stream_vtbl, *(void **)static_cast<IStream *>(this), __ATOMIC_RELEASE);
         doc->ref();
         doc->open.push_back(&e);
+    }
+    static Stream *create(Doc *d, const ElemRef &r, DWORD m, bool sc = false)
+    {
+        if (!tt::try_vec_grow(d->open, d->open.size() + 1)) return nullptr;
+        return new (std::nothrow) Stream(d, r, m, sc);
     }
     ~Stream() { { Lock l(doc); doc->forget(&e); } magic = 0; doc->unref(); }
     bool valid() const { return !doc->broken && e.valid(); }   /* (Stat and Seek work without: they only look at the element) */
@@ -773,7 +805,7 @@ public:
         {
             Lock l(doc);
             if (!valid()) return cfb::STG_E_REVERTED;
-            s = new (std::nothrow) Stream(doc, e, mode);
+            s = Stream::create(doc, e, mode);
             if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
             s->pos = pos;
         }
@@ -821,6 +853,7 @@ public:
     }
     static Storage *create(Doc *d, const ElemRef &r, DWORD m, bool is_root)
     {
+        if (!is_root && !tt::try_vec_grow(d->open, d->open.size() + 1)) return nullptr;
         auto sc = tt::try_make_shared<Scope>();
         if (!sc) return nullptr;
         std::unique_ptr<cfb::Overlay> ov;
@@ -830,10 +863,20 @@ public:
         }
         return new (std::nothrow) Storage(d, r, m, is_root, std::move(ov), std::move(sc));
     }
-    void publish()
+    bool publish()
     {
         tt::ScopedLock l(live_storage_lock);
+        size_t need = 64u;
+        size_t bc = live_storages.bucket_count();
+        if (!bc || (float)(live_storages.size() + 1) >= live_storages.max_load_factor() * (float)bc) {
+            size_t nb = bc ? bc * 2 + 16 : 32;
+            size_t bytes = 0;
+            if (!tt::checked_mul(nb, sizeof(void *), &bytes)) return false;
+            need += bytes;
+        }
+        if (!tt::try_alloc_probe(need)) return false;
         live_storages[static_cast<const void *>(static_cast<IStorage *>(this))] = this;
+        return true;
     }
     void unpublish()
     {
@@ -915,11 +958,10 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IPropertySetStorage) {
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        GUID giid{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &giid)) return E_POINTER;
+        if (giid == IID_IPropertySetStorage) {
             void *ps = __atomic_load_n(&propset_, __ATOMIC_ACQUIRE);
             if (!ps) {
                 Lock l(doc);
@@ -931,17 +973,17 @@ public:
                 }
             }
             AddRef();
-            *out = ps;
+            if (!tt_poke(out, ps)) { Release(); return E_POINTER; }
             return S_OK;
         }
-        if (*piid == tt_stg_dwl::IID_IDirectWriterLock_ && root && (mode & STGM_DIRECT_SWMR) && can_write(mode)) {
+        if (giid == tt_stg_dwl::IID_IDirectWriterLock_ && root && (mode & STGM_DIRECT_SWMR) && can_write(mode)) {
             AddRef();
-            *out = static_cast<tt_stg_dwl::IDirectWriterLock_ *>(&dw_lock_);
+            if (!tt_poke(out, static_cast<void *>(static_cast<tt_stg_dwl::IDirectWriterLock_ *>(&dw_lock_)))) { Release(); return E_POINTER; }
             return S_OK;
         }
-        if (*piid == IID_TitaniaSelf || *piid == IID_IUnknown || *piid == IID_IStorage) {
+        if (giid == IID_TitaniaSelf || giid == IID_IUnknown || giid == IID_IStorage) {
             AddRef();
-            *out = static_cast<IStorage *>(this);
+            if (!tt_poke(out, static_cast<void *>(static_cast<IStorage *>(this)))) { Release(); return E_POINTER; }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -1023,8 +1065,7 @@ public:
     HRESULT WINAPI CreateStream(const WCHAR *name, DWORD m, DWORD r1, DWORD r2, IStream **out) override
     {
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (IStream *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
         if (!name) return cfb::STG_E_INVALIDNAME;
         ustr nm;
         if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
@@ -1041,18 +1082,17 @@ public:
             if (doc->simple && (m & STGM_CREATE)) return cfb::STG_E_INVALIDFLAG;
             uint32_t n;
             if ((hr = create_elem(nm, m, cfb::T_STREAM, &n)) < 0) return hr;
-            st = new (std::nothrow) Stream(doc, child(n), m & ~STGM_CREATE, doc->simple);
+            st = Stream::create(doc, child(n), m & ~STGM_CREATE, doc->simple);
             if (!st) { vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
         }
         st->publish();
-        *out = st;
+        if (!tt_poke(out, static_cast<IStream *>(st))) { st->Release(); return cfb::STG_E_INVALIDPOINTER; }
         return S_OK;
     }
     HRESULT WINAPI OpenStream(const WCHAR *name, void *r1, DWORD m, DWORD r2, IStream **out) override
     {
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (IStream *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
         if (!name) return cfb::STG_E_INVALIDNAME;
         ustr nm;
         if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
@@ -1068,18 +1108,17 @@ public:
             if (vt->find(vn, nm, &n) < 0) return cfb::STG_E_FILENOTFOUND;
             if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;   /* Win11: open beats the wrong type */
             if (vt->info(n, in) < 0 || in.type != cfb::T_STREAM) return cfb::STG_E_FILENOTFOUND;
-            st = new (std::nothrow) Stream(doc, child(n), m);
+            st = Stream::create(doc, child(n), m);
             if (!st) return cfb::STG_E_INSUFFICIENTMEMORY;
         }
         st->publish();
-        *out = st;
+        if (!tt_poke(out, static_cast<IStream *>(st))) { st->Release(); return cfb::STG_E_INVALIDPOINTER; }
         return S_OK;
     }
     HRESULT WINAPI CreateStorage(const WCHAR *name, DWORD m, DWORD r1, DWORD r2, IStorage **out) override
     {
         if (r1 || r2) return cfb::STG_E_INVALIDPARAMETER;
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (IStorage *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
         if (!name) return cfb::STG_E_INVALIDNAME;
         ustr nm;
         if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
@@ -1098,16 +1137,15 @@ public:
             if ((hr = create_elem(nm, m, cfb::T_STORAGE, &n)) < 0) return hr;
             s = Storage::create(doc, child(n), m & ~STGM_CREATE, false);
             if (!s) { vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
-            s->publish();
+            if (!s->publish()) { s->Release(); vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
         }
-        *out = s;
+        if (!tt_poke(out, static_cast<IStorage *>(s))) { s->Release(); return cfb::STG_E_INVALIDPOINTER; }
         return S_OK;
     }
     HRESULT WINAPI OpenStorage(const WCHAR *name, IStorage *priority, DWORD m, SNB exclude, DWORD r, IStorage **out) override
     {
         if (r) return cfb::STG_E_INVALIDPARAMETER;
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (IStorage *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
         if (!name) return cfb::STG_E_INVALIDNAME;
         ustr nm;
         if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
@@ -1132,9 +1170,9 @@ public:
             s = Storage::create(doc, child(n), m, false);
             if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
             if (!excl.empty()) s->apply_exclude(excl);
-            s->publish();
+            if (!s->publish()) { s->Release(); return cfb::STG_E_INSUFFICIENTMEMORY; }
         }
-        *out = s;
+        if (!tt_poke(out, static_cast<IStorage *>(s))) { s->Release(); return cfb::STG_E_INVALIDPOINTER; }
         return S_OK;
     }
     /* snbExclude: the named elements open empty */
@@ -1153,6 +1191,7 @@ public:
     Copied *copying(const ElemRef &src)
     {
         Lock l(doc);
+        if (!tt::try_alloc_probe(sizeof(Copied) + 2 * sizeof(void *) + 32u)) return nullptr;
         hold();
         return &doc->copying.emplace_back(Copied{ src, this });
     }
@@ -1207,6 +1246,7 @@ public:
                 bool skip = false;
                 for (const ustr &sn : skip_names) if (!cfb::name_cmp(sn, ci.name)) { skip = true; break; }
                 if (skip) continue;
+                if (!tt::try_vec_grow(*children, children->size() + 1)) { ch_u.end(); delete children; return cfb::STG_E_INSUFFICIENTMEMORY; }
                 children->push_back({ n, t->gen(n), std::move(ci) });
             }
         }
@@ -1267,7 +1307,7 @@ public:
         bool no_stg = false, no_stm = false;
         for (DWORD i = 0; i < niid; i++) {
             GUID g;
-            memcpy(&g, iids + i, sizeof(g));
+            if (!tt_peek_copy(&g, iids + i, sizeof(g))) return cfb::STG_E_INVALIDPOINTER;
             if (g == IID_IStorage) no_stg = true;
             if (g == IID_IStream) no_stm = true;
         }
@@ -1299,8 +1339,11 @@ public:
                 /* (not known whose it is, a wrapper with its own Stat or a proxy: then the target refuses. In the source at the first element, not
                  * for a proxy to another thread (in_a_copy); around it when its class, its state and the elements before are set already) */
                 Copied *c = copying(fc->src);
-                { tt_unwind_entry u(c, copied); c->in(&asked); hr = copy_foreign(fc->src.in, fc->src.tree, fc->src.node, fc->src.gen, dst, no_stg, no_stm, fc->skip); left(c); }
-                copied(c);
+                if (!c) { hr = cfb::STG_E_INSUFFICIENTMEMORY; }
+                else {
+                    { tt_unwind_entry u(c, copied); c->in(&asked); hr = copy_foreign(fc->src.in, fc->src.tree, fc->src.node, fc->src.gen, dst, no_stg, no_stm, fc->skip); left(c); }
+                    copied(c);
+                }
             }
             fc_u.end();
             delete fc;
@@ -1351,17 +1394,20 @@ public:
             }
             if (hr >= 0) {
                 Copied *c = copying(fm->src);
-                {
-                    tt_unwind_entry u(c, copied);
-                    c->in(&asked);
-                    hr = copy_one_foreign(fm->src.in, fm->src.tree, n, fm->src.gen, fm->in, dst, (const WCHAR *)fm->nn.c_str(), flags == 1 ? Over::replace : Over::no);
-                    if (hr >= 0 && flags == 0) {   /* before the others go on: one that destroyed the source first would make a whole move fail */
-                        Lock l(doc);
-                        hr = valid() && fm->src.valid() ? fm->src.tree->destroy(n) : cfb::STG_E_REVERTED;
+                if (!c) { hr = cfb::STG_E_INSUFFICIENTMEMORY; }
+                else {
+                    {
+                        tt_unwind_entry u(c, copied);
+                        c->in(&asked);
+                        hr = copy_one_foreign(fm->src.in, fm->src.tree, n, fm->src.gen, fm->in, dst, (const WCHAR *)fm->nn.c_str(), flags == 1 ? Over::replace : Over::no);
+                        if (hr >= 0 && flags == 0) {   /* before the others go on: one that destroyed the source first would make a whole move fail */
+                            Lock l(doc);
+                            hr = valid() && fm->src.valid() ? fm->src.tree->destroy(n) : cfb::STG_E_REVERTED;
+                        }
+                        left(c);
                     }
-                    left(c);
+                    copied(c);
                 }
-                copied(c);
             }
             fm_u.end();
             delete fm;
@@ -1501,7 +1547,9 @@ public:
             /* another writer committed (STGM_SHARE_DENY_NONE): refuse, or replace its version with ours */
             if (flags & STGC_ONLYIFCURRENT) return cfb::STG_E_NOTCURRENT;
             if ((hr = ov->detach()) < 0) return hr;
-            std::vector<uint32_t> g(1, f.gens()[0]);
+            std::vector<uint32_t> g;
+            if (!tt::try_vec_grow(g, g.size() + 1)) return cfb::STG_E_INSUFFICIENTMEMORY;
+            g.push_back(f.gens()[0]);
             if ((hr = f.reload(g)) < 0) { doc->broken = true; return hr; }
         }
         auto *old = new (std::nothrow) KeepOld(f, ov, &doc->broken);
@@ -1544,8 +1592,7 @@ public:
     }
     HRESULT WINAPI EnumElements(DWORD r1, void *r2, DWORD r3, IEnumSTATSTG **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (IEnumSTATSTG *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
         if (r1 || r2 || r3) return cfb::STG_E_INVALIDPARAMETER;
         IEnumSTATSTG *en = nullptr;
         {
@@ -1555,7 +1602,7 @@ public:
             en = make_stat_enum(this);
             if (!en) return cfb::STG_E_INSUFFICIENTMEMORY;
         }
-        *out = en;
+        if (!tt_poke(out, en)) { en->Release(); return cfb::STG_E_INVALIDPOINTER; }
         return S_OK;
     }
     HRESULT WINAPI DestroyElement(const WCHAR *name) override
@@ -1596,11 +1643,12 @@ public:
     HRESULT WINAPI SetElementTimes(const WCHAR *name, const FILETIME_ *c, const FILETIME_ *a, const FILETIME_ *m) override
     {
         (void)a;
-        if (c && !tt_mem_readable(c, sizeof(*c))) return cfb::STG_E_INVALIDPOINTER;
-        if (m && !tt_mem_readable(m, sizeof(*m))) return cfb::STG_E_INVALIDPOINTER;
+        FILETIME_ cf{}, mf{};
+        if (c && !tt_peek_copy(&cf, c, sizeof(cf))) return cfb::STG_E_INVALIDPOINTER;
+        if (m && !tt_peek_copy(&mf, m, sizeof(mf))) return cfb::STG_E_INVALIDPOINTER;
         ustr nm;
         if (name && !read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
-        uint64_t cv = c ? ft64(*c) : 0, mv = m ? ft64(*m) : 0;
+        uint64_t cv = c ? ft64(cf) : 0, mv = m ? ft64(mf) : 0;
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
         if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
@@ -1616,9 +1664,8 @@ public:
     }
     HRESULT WINAPI SetClass(const GUID &clsid) override
     {
-        const GUID *pc = tt_refiid_ptr(clsid);
-        if (!pc || !tt_mem_readable(pc, sizeof(GUID))) return cfb::STG_E_INVALIDPOINTER;
-        GUID g = *pc;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(clsid), &g)) return cfb::STG_E_INVALIDPOINTER;
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
         if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
@@ -1665,7 +1712,10 @@ public:
             }
         }
         if (need_name && !(tmp.pwcsName = co_name(name))) return cfb::STG_E_INSUFFICIENTMEMORY;
-        *st = tmp;
+        if (!tt_poke_copy(st, &tmp, sizeof tmp)) {
+            if (tmp.pwcsName) tt_CoTaskMemFree(tmp.pwcsName);
+            return cfb::STG_E_INVALIDPOINTER;
+        }
         return S_OK;
     }
 
@@ -1694,22 +1744,23 @@ class StatEnum final : public tt::Com<StatEnum, IEnumSTATSTG> {
     Storage *stg;
     cfb::ustr last;
     bool started = false;
-    /* steps to the next element; false: no more */
-    bool step(const std::vector<uint32_t> &kids, cfb::Info &in)
+    /* steps to the next element; false: no more (or OOM when *oom is set) */
+    bool step(const std::vector<uint32_t> &kids, cfb::Info &in, bool *oom = nullptr)
     {
+        if (oom) *oom = false;
         auto at = started
             ? std::partition_point(kids.begin(), kids.end(), [&](uint32_t c) { return stg->vt->info(c, in) >= 0 && cfb::name_cmp(in.name, last) <= 0; })
             : kids.begin();
         /* a damaged directory may be unsorted: names only ever go up, so that this ends */
         for (; at != kids.end(); ++at)
             if (stg->vt->info(*at, in) >= 0 && (!started || cfb::name_cmp(in.name, last) > 0)) {
+                if (!tt::try_str_reserve(last, in.name.size())) { if (oom) *oom = true; return false; }
                 last = in.name; started = true; return true;
             }
         return false;
     }
 public:
     explicit StatEnum(Storage *s) : stg(s) { stg->hold(); }
-    StatEnum(const StatEnum &o) : stg(o.stg), last(o.last), started(o.started) { stg->hold(); }
     ~StatEnum() { stg->unhold(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATSTG }); }
     HRESULT WINAPI Next(ULONG n, STATSTG *out, ULONG *fetched) override
@@ -1725,6 +1776,7 @@ public:
         {
             Lock l(stg->doc);
             if (!stg->valid()) return cfb::STG_E_REVERTED;
+            if (!tt::try_str_reserve(orig_last, last.size())) return cfb::STG_E_INSUFFICIENTMEMORY;
             orig_last = last;
             orig_started = started;
             /* shortcut: each call lists all the children, so reading n elements one by one is O(n^2); a tree change counter would let the list be kept */
@@ -1737,7 +1789,14 @@ public:
                     last = std::move(orig_last); started = orig_started;
                     return cfb::STG_E_INSUFFICIENTMEMORY;
                 }
-                if (!step(kids, in)) break;
+                bool oom = false;
+                if (!step(kids, in, &oom)) {
+                    if (oom) {
+                        last = std::move(orig_last); started = orig_started;
+                        return cfb::STG_E_INSUFFICIENTMEMORY;
+                    }
+                    break;
+                }
                 found.push_back(std::move(in));
             }
         }
@@ -1783,7 +1842,9 @@ public:
         HRESULT hr = stg->vt->kids(stg->vn, kids);
         if (hr < 0) return hr;
         cfb::Info in;
-        while (n && step(kids, in)) n--;
+        bool oom = false;
+        while (n && step(kids, in, &oom)) n--;
+        if (oom) return cfb::STG_E_INSUFFICIENTMEMORY;
         return n ? S_FALSE : S_OK;
     }
     HRESULT WINAPI Reset() override
@@ -1801,8 +1862,11 @@ public:
         StatEnum *e = nullptr;
         {
             Lock l(stg->doc);   /* (last) */
-            e = new (std::nothrow) StatEnum(*this);
+            e = new (std::nothrow) StatEnum(stg);
             if (!e) return cfb::STG_E_INSUFFICIENTMEMORY;
+            if (!tt::try_str_reserve(e->last, last.size())) { e->Release(); return cfb::STG_E_INSUFFICIENTMEMORY; }
+            e->last = last;
+            e->started = started;
         }
         IEnumSTATSTG *res = e;
         if (!tt_probe_poke_copy(out, &res, sizeof(res))) { e->Release(); return cfb::STG_E_INVALIDPOINTER; }
@@ -1901,7 +1965,7 @@ IStorage *make_root(Doc *doc, DWORD mode)
     Storage *s = __builtin_expect(test_oom, 0) ? nullptr
         : Storage::create(doc, r, mode & ~(STGM_CREATE | STGM_CONVERT), true);
     doc->unref();   /* the root holds it now */
-    if (s) s->publish();
+    if (s && !s->publish()) { s->Release(); return nullptr; }
     return s;
 }
 
@@ -2032,7 +2096,7 @@ HRESULT create_docfile(const WCHAR *name, DWORD mode, int version, IStorage **ou
     }
     IStorage *s = make_root(doc, mode);
     if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
-    *out = s;
+    if (!tt_poke(out, s)) { s->Release(); return cfb::STG_E_INVALIDPOINTER; }
     return converted ? cfb::STG_S_CONVERTED : S_OK;
 }
 
@@ -2046,7 +2110,7 @@ HRESULT open_doc(Doc *doc, DWORD mode, SNB exclude, IStorage **out)
     IStorage *s = make_root(doc, mode);
     if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
     if (!excl.empty()) static_cast<Storage *>(s)->apply_exclude(excl);
-    *out = s;
+    if (!tt_poke(out, s)) { s->Release(); return cfb::STG_E_INVALIDPOINTER; }
     return S_OK;
 }
 
@@ -2096,94 +2160,104 @@ HRESULT root_as(IStorage *s, HRESULT ok, const GUID *iid, void **out)
 
 static WINAPI HRESULT tt_StgCreateDocfile(const WCHAR *name, DWORD mode, DWORD reserved, IStorage **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
-    *out = nullptr;
-    if (name) { size_t nlen = 0; if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return cfb::STG_E_INVALIDPOINTER; }
+    if (!out || !tt_poke(out, (IStorage *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
+    ustr nm;
+    if (name && !read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
-    return create_docfile(name, mode, 3, out);
+    return create_docfile(name ? (const WCHAR *)nm.c_str() : nullptr, mode, 3, out);
 }
 
 static WINAPI HRESULT tt_StgOpenStorage(const WCHAR *name, IStorage *priority, DWORD mode, SNB exclude, DWORD reserved, IStorage **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
-    *out = nullptr;
-    if (name) { size_t nlen = 0; if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return cfb::STG_E_INVALIDPOINTER; }
+    if (!out || !tt_poke(out, (IStorage *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
+    ustr nm;
+    bool has_name = (name != nullptr);
+    if (has_name && !read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
     if (priority && !tt_probe_com_iface(priority, 18, true)) return cfb::STG_E_INVALIDPOINTER;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
-    if (!priority) return open_docfile(name, mode, exclude, out);
+    if (!priority) return open_docfile(has_name ? (const WCHAR *)nm.c_str() : nullptr, mode, exclude, out);
     /* the file of an earlier STGM_PRIORITY open, which is closed by this */
+    tt::Box<ustr> path_b;
+    if (!path_b) return cfb::STG_E_INSUFFICIENTMEMORY;
+    if (has_name) *path_b = std::move(nm);
     STATSTG st = {};
     HRESULT hr;
     { tt::AppCall app; hr = priority->Stat(&st, 0 /* STATFLAG_DEFAULT */); }
     if (hr < 0) return hr;
+    bool have_path = has_name;
     if (st.pwcsName) {
-        size_t plen = 0;
-        if (!tt_safe_cwcsnlen(st.pwcsName, 32768, &plen)) {
+        bool ok = read_wstr_safe(st.pwcsName, *path_b);
+        tt_CoTaskMemFree(st.pwcsName);
+        if (!ok) {
             { tt::AppCall app; priority->Release(); }
             return cfb::STG_E_INVALIDPOINTER;
         }
+        have_path = true;
     }
-    const WCHAR *p = st.pwcsName ? st.pwcsName : name;
-    ustr path = wstr(p);
-    tt_CoTaskMemFree(st.pwcsName);
     { tt::AppCall app; priority->Release(); }
-    return open_docfile(p ? (const WCHAR *)path.c_str() : nullptr, mode, exclude, out);
+    return open_docfile(have_path ? (const WCHAR *)path_b->c_str() : nullptr, mode, exclude, out);
 }
 
 static WINAPI HRESULT tt_StgCreateStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, STGOPTIONS_ *opt, void *sd, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !iid || !tt_mem_readable(iid, sizeof(*iid))) return cfb::STG_E_INVALIDPOINTER;
-    *out = nullptr;
-    if (name) { size_t nlen = 0; if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return cfb::STG_E_INVALIDPOINTER; }
+    if (!out || !tt_poke(out, (void *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
+    GUID giid{};
+    if (!iid || !tt_probe_read_guid(iid, &giid)) return cfb::STG_E_INVALIDPOINTER;
+    ustr nm;
+    if (name && !read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
+    STGOPTIONS_ opt_snap{};
     if (opt) {
-        if (!tt_mem_readable(opt, offsetof(STGOPTIONS_, pwcsTemplateFile))) return cfb::STG_E_INVALIDPOINTER;
-        if (opt->usVersion == 2 && !tt_mem_readable(opt, sizeof(*opt))) return cfb::STG_E_INVALIDPOINTER;
-    }
-    if (sd) return cfb::STG_E_INVALIDPARAMETER;
-    if (!attrs_ok(attrs, fmt)) return cfb::STG_E_INVALIDPARAMETER;
-    if (fmt != STGFMT_STORAGE && fmt != STGFMT_DOCFILE && fmt != STGFMT_ANY) return fmt == STGFMT_FILE ? cfb::STG_E_INVALIDPARAMETER : cfb::STG_E_INVALIDPARAMETER;
-    int version = 3;
-    if (opt) {
-        if (opt->usVersion < 1 || opt->usVersion > 2 || opt->reserved) return cfb::STG_E_INVALIDPARAMETER;
-        if (opt->ulSectorSize == 4096) { if (fmt != STGFMT_DOCFILE) return cfb::STG_E_INVALIDPARAMETER; version = 4; }
-        else if (opt->ulSectorSize != 512) return cfb::STG_E_INVALIDPARAMETER;
-        if (opt->usVersion == 2 && opt->pwcsTemplateFile) return cfb::STG_E_INVALIDPARAMETER;
-    }
-    if (*iid != IID_IStorage && *iid != IID_IPropertySetStorage && *iid != IID_IUnknown) return E_NOINTERFACE;
-    IStorage *s = nullptr;
-    HRESULT hr = create_docfile(name, mode, version, &s);
-    if (hr < 0) return hr;
-    return root_as(s, hr, iid, out);
-}
-
-static WINAPI HRESULT tt_StgOpenStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, STGOPTIONS_ *opt, void *sd, const GUID *iid, void **out)
-{
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !iid || !tt_mem_readable(iid, sizeof(*iid))) return cfb::STG_E_INVALIDPOINTER;
-    *out = nullptr;
-    if (name) { size_t nlen = 0; if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return cfb::STG_E_INVALIDPOINTER; }
-    if (opt) {
-        if (!tt_mem_readable(opt, offsetof(STGOPTIONS_, pwcsTemplateFile))) return cfb::STG_E_INVALIDPOINTER;
-        if (opt->usVersion == 2 && !tt_mem_readable(opt, sizeof(*opt))) return cfb::STG_E_INVALIDPOINTER;
+        if (!tt_peek_copy(&opt_snap, opt, offsetof(STGOPTIONS_, pwcsTemplateFile))) return cfb::STG_E_INVALIDPOINTER;
+        if (opt_snap.usVersion == 2 && !tt_peek_copy(&opt_snap, opt, sizeof(opt_snap))) return cfb::STG_E_INVALIDPOINTER;
     }
     if (sd) return cfb::STG_E_INVALIDPARAMETER;
     if (!attrs_ok(attrs, fmt)) return cfb::STG_E_INVALIDPARAMETER;
     if (fmt != STGFMT_STORAGE && fmt != STGFMT_DOCFILE && fmt != STGFMT_ANY) return cfb::STG_E_INVALIDPARAMETER;
-    if (opt && (opt->usVersion < 1 || opt->usVersion > 2 || opt->reserved)) return cfb::STG_E_INVALIDPARAMETER;
-    if (*iid != IID_IStorage && *iid != IID_IPropertySetStorage && *iid != IID_IUnknown) return E_NOINTERFACE;
+    int version = 3;
+    if (opt) {
+        if (opt_snap.usVersion < 1 || opt_snap.usVersion > 2 || opt_snap.reserved) return cfb::STG_E_INVALIDPARAMETER;
+        if (opt_snap.ulSectorSize == 4096) { if (fmt != STGFMT_DOCFILE) return cfb::STG_E_INVALIDPARAMETER; version = 4; }
+        else if (opt_snap.ulSectorSize != 512) return cfb::STG_E_INVALIDPARAMETER;
+        if (opt_snap.usVersion == 2 && opt_snap.pwcsTemplateFile) return cfb::STG_E_INVALIDPARAMETER;
+    }
+    if (giid != IID_IStorage && giid != IID_IPropertySetStorage && giid != IID_IUnknown) return E_NOINTERFACE;
     IStorage *s = nullptr;
-    HRESULT hr = open_docfile(name, mode, nullptr, &s);
+    HRESULT hr = create_docfile(name ? (const WCHAR *)nm.c_str() : nullptr, mode, version, &s);
     if (hr < 0) return hr;
-    return root_as(s, hr, iid, out);
+    return root_as(s, hr, &giid, out);
+}
+
+static WINAPI HRESULT tt_StgOpenStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, STGOPTIONS_ *opt, void *sd, const GUID *iid, void **out)
+{
+    if (!out || !tt_poke(out, (void *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
+    GUID giid{};
+    if (!iid || !tt_probe_read_guid(iid, &giid)) return cfb::STG_E_INVALIDPOINTER;
+    ustr nm;
+    if (name && !read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
+    STGOPTIONS_ opt_snap{};
+    if (opt) {
+        if (!tt_peek_copy(&opt_snap, opt, offsetof(STGOPTIONS_, pwcsTemplateFile))) return cfb::STG_E_INVALIDPOINTER;
+        if (opt_snap.usVersion == 2 && !tt_peek_copy(&opt_snap, opt, sizeof(opt_snap))) return cfb::STG_E_INVALIDPOINTER;
+    }
+    if (sd) return cfb::STG_E_INVALIDPARAMETER;
+    if (!attrs_ok(attrs, fmt)) return cfb::STG_E_INVALIDPARAMETER;
+    if (fmt != STGFMT_STORAGE && fmt != STGFMT_DOCFILE && fmt != STGFMT_ANY) return cfb::STG_E_INVALIDPARAMETER;
+    if (opt && (opt_snap.usVersion < 1 || opt_snap.usVersion > 2 || opt_snap.reserved)) return cfb::STG_E_INVALIDPARAMETER;
+    if (giid != IID_IStorage && giid != IID_IPropertySetStorage && giid != IID_IUnknown) return E_NOINTERFACE;
+    IStorage *s = nullptr;
+    HRESULT hr = open_docfile(name ? (const WCHAR *)nm.c_str() : nullptr, mode, nullptr, &s);
+    if (hr < 0) return hr;
+    return root_as(s, hr, &giid, out);
 }
 
 static WINAPI HRESULT tt_StgIsStorageFile(const WCHAR *name)
 {
     tt::KeepErrno keep_errno;
     if (!name) return cfb::STG_E_INVALIDNAME;
-    size_t nlen = 0;
-    if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return cfb::STG_E_INVALIDPOINTER;
+    ustr nm;
+    if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
     HRESULT hr;
-    HANDLE h = open_file(name, false, 3, 3, &hr);
+    HANDLE h = open_file((const WCHAR *)nm.c_str(), false, 3, 3, &hr);
     if (!h) return hr;
     FileBacking b(h);
     uint8_t sig[8] = {};
@@ -2211,8 +2285,7 @@ static WINAPI HRESULT tt_StgIsStorageILockBytes(ILockBytes *lb)
 
 static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode, DWORD reserved, IStorage **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
-    *out = nullptr;
+    if (!out || !tt_poke(out, (IStorage *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
     if (!lb || !tt_probe_com_iface(lb, 10, true)) return cfb::STG_E_INVALIDPOINTER;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
     /* Win11 26100 creates a read-only root on an ILockBytes (the header is written; the root denies writes) */
@@ -2230,14 +2303,13 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
     if ((hr = doc->file.create(doc->bk.get(), 3, (mode & STGM_TRANSACTED) != 0)) < 0) { doc->bk.reset(); delete doc; return hr; }
     IStorage *s = make_root(doc, mode);
     if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
-    *out = s;
+    if (!tt_poke(out, s)) { s->Release(); return cfb::STG_E_INVALIDPOINTER; }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_StgOpenStorageOnILockBytes(ILockBytes *lb, IStorage *priority, DWORD mode, SNB exclude, DWORD reserved, IStorage **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
-    *out = nullptr;
+    if (!out || !tt_poke(out, (IStorage *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
     if (!lb || !tt_probe_com_iface(lb, 10, true)) return cfb::STG_E_INVALIDPOINTER;
     if (priority && !tt_probe_com_iface(priority, 18, true)) return cfb::STG_E_INVALIDPOINTER;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
@@ -2261,12 +2333,18 @@ static WINAPI HRESULT tt_StgSetTimes(const WCHAR *name, const FILETIME_ *c, cons
 {
     tt::KeepErrno keep_errno;
     if (!name) return cfb::STG_E_INVALIDNAME;
+    ustr nm;
+    if (!read_wstr_safe(name, nm)) return cfb::STG_E_INVALIDPOINTER;
+    FILETIME_ cs{}, as{}, ms{};
+    if (c && !tt_peek_copy(&cs, c, sizeof cs)) return cfb::STG_E_INVALIDPOINTER;
+    if (a && !tt_peek_copy(&as, a, sizeof as)) return cfb::STG_E_INVALIDPOINTER;
+    if (m && !tt_peek_copy(&ms, m, sizeof ms)) return cfb::STG_E_INVALIDPOINTER;
     HRESULT hr;
     K32(CreateFileW, HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
-    HANDLE h = CreateFileW_(name, 0x100 /* FILE_WRITE_ATTRIBUTES */, 3, nullptr, 3, 0x80, nullptr);
+    HANDLE h = CreateFileW_((const WCHAR *)nm.c_str(), 0x100 /* FILE_WRITE_ATTRIBUTES */, 3, nullptr, 3, 0x80, nullptr);
     if (h == (HANDLE)(intptr_t)-1) return stg_from_win32(last_error());
     K32(SetFileTime, BOOL (WINAPI *)(HANDLE, const FILETIME_ *, const FILETIME_ *, const FILETIME_ *));
-    hr = SetFileTime_(h, c, a, m) ? S_OK : stg_from_win32(last_error());
+    hr = SetFileTime_(h, c ? &cs : nullptr, a ? &as : nullptr, m ? &ms : nullptr) ? S_OK : stg_from_win32(last_error());
     K32(CloseHandle, BOOL (WINAPI *)(HANDLE));
     CloseHandle_(h);
     return hr;

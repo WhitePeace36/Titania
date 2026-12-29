@@ -21992,3 +21992,9 @@ src/anticheat.cpp                     ^test_p0_bodycam_eac_p5_1440\b
 Makefile                              ^test_p0_bodycam_eac_p5_1440\b
 tests/anticheat_unix.c                ^test_p0_bodycam_eac_p5_1440\b
 tests/test_p0_bodycam_eac_p5_1440.c   ^test_p0_bodycam_eac_p5_1440\b
+
+# test_h45_p0_com_stor_1440: Bug Hunt 45 P0/P1 (H45-CS-01..05)
+src/ole32_propset.cpp                     ^test_h45_p0_com_stor_1440\b
+src/ole32_storage.cpp                     ^test_h45_p0_com_stor_1440\b
+src/ole32_ole.cpp                         ^test_h45_p0_com_stor_1440\b
+tests/test_h45_p0_com_stor_1440.c         ^test_h45_p0_com_stor_1440\b

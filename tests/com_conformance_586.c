@@ -1178,12 +1178,13 @@ static void test_small(void)
     CHECK(IEnumSTATSTG_Clone(e, &e2) == S_OK);
     void *bad = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
     void *h = AddVectoredExceptionHandler(1, bad_out_fault);
+    volatile HRESULT hr = S_OK;
     int faulted = setjmp(g_jmp);
-    if (!faulted) IEnumSTATSTG_Next(e, 1, bad, NULL);
+    if (!faulted) hr = IEnumSTATSTG_Next(e, 1, bad, NULL);
     RemoveVectoredExceptionHandler(h);
     DWORD code = 99;
     HANDLE t = CreateThread(NULL, 0, storage_probe, stg, 0, NULL);
-    CHECK(faulted && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 0);
+    CHECK((faulted || hr == STG_E_INVALIDPOINTER) && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 0);
     CloseHandle(t);
     VirtualFree(bad, 0, MEM_RELEASE);
     IEnumSTATSTG_Release(e2);

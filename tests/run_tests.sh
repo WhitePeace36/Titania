@@ -9406,6 +9406,7 @@ finally:
     os.unlink(lg.name)
 print("TEST_P0_BODYCAM_EAC_P5_1440 OK")
 '
+run "test_h45_p0_com_stor_1440 (Bug Hunt 45 P0/P1: ole32_propset WriteMultiple SEH drain + pv_copy/ReadPropertyNames RO rollback, ole32_storage <2GiB ILockBytes + RO out rollback, ole32_ole ReadFmtUserTypeStg RW->RO + DataAdviseHolder prime RO)" "TEST_H45_P0_COM_STOR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h45_p0_com_stor_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
