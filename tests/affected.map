@@ -21559,3 +21559,8 @@ src/webservices_xml.cpp               ^test_h35_p2_abi08_2_1440\b
 src/d2d1_effect.cpp                   ^test_h35_p2_abi08_2_1440\b
 src/mscms.cpp                         ^test_h35_p2_abi08_2_1440\b
 tests/test_h35_p2_abi08_2_1440.c      ^test_h35_p2_abi08_2_1440\b
+# test_h35_p1_rtwq_uia_u32_1440: H35-AV-06 rtworkq/uiautomation SEH unwind safety & H36-CONT-08 tt_msgq cache-line isolation
+src/rtworkq.cpp                       ^test_h35_p1_rtwq_uia_u32_1440\b
+src/uiautomation.cpp                  ^test_h35_p1_rtwq_uia_u32_1440\b
+src/user32_internal.h                 ^test_h35_p1_rtwq_uia_u32_1440\b
+tests/test_h35_p1_rtwq_uia_u32_1440.c ^test_h35_p1_rtwq_uia_u32_1440\b

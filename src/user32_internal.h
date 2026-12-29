@@ -202,17 +202,22 @@ struct msgq_entry {
     uint8_t hw;                /* 1: mouse input still to be hit-tested (WM_NCHITTEST) when retrieved */
 };
 struct tt_msgq {
+    /* Cache-line isolation (H36-CONT-08): explicit >=64B padding rather than alignas(64) because
+     * user32.cpp allocates tt_msgq via calloc(1, sizeof *q) (8B aligned on i386, 16B on x64),
+     * guaranteeing distinct 64B cache lines on both arches with zero over-aligned UB. */
     uint32_t qlock;            /* 3-state futex mutex (0=free, 1=held, 2=contended; msgq_lock/unlock) */
+    uint8_t qlock_pad_[60];
+    int head, tail;            /* (equal: empty; read without the lock, too) */
     int mask;                  /* entries of the ring - 1 */
     struct msgq_entry *e;      /* the ring (malloc; msgq_grow): only under the lock */
-    int head, tail;            /* (equal: empty; read without the lock, too) */
     int n_of[14];              /* entries in the ring per QS_* bit (msgq_count) */
     int coalesce_mm_idx;       /* ring slot of last coalescable hardware WM_MOUSEMOVE (-1: none) */
     bool coalesce_mm_peeked;   /* true once PeekMessage(PM_NOREMOVE) exposed coalesce_mm_idx (blocks RIDEV_NOLEGACY drop while keeping coalescing) */
     uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' low word) */
+    uint8_t changed_pad_[60];
     /* (times: tt_awake_fast_100ns, which stands still while the PC sleeps) */
-    alignas(8) uint64_t timers_seen;      /* timers due before this time were reported in `changed` already */
     alignas(8) uint64_t earliest_due;     /* the soonest timer's due time (~0: none), kept under lock, read without it */
+    alignas(8) uint64_t timers_seen;      /* timers due before this time were reported in `changed` already */
     alignas(8) uint64_t last_pump_100ns;  /* last queue pump / retrieval */
     bool quit; int quit_code;
     struct tt_timer_store *timer_store;
@@ -226,12 +231,17 @@ struct tt_msgq {
     tt_sent *wev_loc;          /* the last LOCATIONCHANGE queued, while it waits (coalescing) */
     tt_thread *owner;
     int paint_hint;            /* set when a window of this thread may need WM_PAINT (see peek) */
+    uint8_t users_pad_[60];
     int users;                 /* other threads using it now (queue_ref): a retired queue is freed at 0 */
     int xwait_fd1;             /* eventfd + 1 (0: none yet; fd 0 is valid): wakes the thread while it waits for another process's reply */
     int xwaiting;              /* 1 while it does: queue_sent writes xwait_fd */
     uint8_t sync_keys[256];    /* thread's synchronous key state (GetKeyState / GetKeyboardState / SetKeyboardState) */
     uint64_t sync_key_seq[256];/* last global key_async_seq[] observed or queued for this thread */
 };
+static_assert(alignof(tt_msgq) <= 8, "tt_msgq is calloc-allocated (8B i386 / 16B x64); do not over-align");
+static_assert(__builtin_offsetof(tt_msgq, head) - __builtin_offsetof(tt_msgq, qlock) >= 64, "tt_msgq::qlock must not share a cache line with head/tail/n_of");
+static_assert(__builtin_offsetof(tt_msgq, earliest_due) - __builtin_offsetof(tt_msgq, changed) >= 64, "tt_msgq::earliest_due must not share a cache line with changed");
+static_assert(__builtin_offsetof(tt_msgq, users) - __builtin_offsetof(tt_msgq, paint_hint) >= 64, "tt_msgq::users must not share a cache line with paint_hint");
 
 #define MAX_WINDOWS TT_XWIN_MAX   /* indexes of the session's HWND table (xwindow.cpp): this process's windows are filled in */
 #define FOR_WINDOWS(c) for (tt_window *c = __atomic_load_n(&win_first, __ATOMIC_ACQUIRE); c; c = __atomic_load_n(&c->lnext, __ATOMIC_ACQUIRE))

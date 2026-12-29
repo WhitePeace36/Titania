@@ -327,7 +327,9 @@ bool queue_work_host(void (*fn)(void *), void *ctx)
 void invoke_result(void *p)
 {
     IMFAsyncResult_ *r = (IMFAsyncResult_ *)p;
+    tt::UnwindUndo r_u(r, [](void *x) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(x)); });
     if (IMFAsyncCallback_ *cb = result_callback(r)) { tt::AppCall app; cb->Invoke(r); }
+    r_u.end();
     if (tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
 }
 
@@ -420,9 +422,14 @@ TT_FAR_FN uintptr_t AsyncResult::destroy_self(uintptr_t p, uintptr_t)
     /* Return to typed slab without running ~AsyncResult/free so *(void **)self stays async_result_vtbl
      * and concurrent Release vs InvokeCallback/PutWorkItem can never fall through to AR_FOREIGN. */
     ar_pool_free(self);
-    if (o && tt_probe_com_slots(o, { 2 }, false)) { tt::AppCall app; o->Release(); }
-    if (s && tt_probe_com_slots(s, { 2 }, false)) { tt::AppCall app; s->Release(); }
-    if (cb && tt_probe_com_slots(cb, { 2 }, false)) { tt::AppCall app; cb->Release(); }
+    auto rel_com = [](void *q) { if (q && tt_probe_com_slots(q, { 2 }, false)) { tt::AppCall app; static_cast<tt::IUnknown *>(q)->Release(); } };
+    tt::UnwindUndo cb_u(cb, rel_com);
+    tt::UnwindUndo s_u(s, rel_com);
+    rel_com(o);
+    s_u.end();
+    rel_com(s);
+    cb_u.end();
+    rel_com(cb);
     return 0;
 }
 __thread int in_platform_transition = 0;
@@ -760,20 +767,19 @@ DWORD alloc_queue_id_locked(void)
 
 bool user_queues_can_insert_locked(void)
 {
-    size_t need = 3u * sizeof(void *);
+    /* Cover libstdc++ _Hash_node (next + value + optional hash + malloc hdr) and >2x prime bucket jumps. */
+    size_t need = sizeof(std::pair<const DWORD, UserQueue *>) + 2u * sizeof(void *) + 64u;
     size_t sz = user_queues.size();
     size_t bc = user_queues.bucket_count();
     size_t next_sz = 0;
     if (__builtin_add_overflow(sz, (size_t)1, &next_sz)) return false;
     if (next_sz >= bc) {
-        size_t next_bc = 16;
-        if (bc > 0) {
-            if (__builtin_mul_overflow(bc, (size_t)2, &next_bc)) return false;
-            if (next_bc < 16) next_bc = 16;
-        }
-        size_t bkt_bytes = 0;
-        if (__builtin_mul_overflow(next_bc, sizeof(void *), &bkt_bytes)) return false;
-        if (__builtin_add_overflow(need, bkt_bytes, &need)) return false;
+        size_t base_bc = bc > 16u ? bc : 16u;
+        size_t next_bc = 0, bkt_bytes = 0;
+        if (__builtin_mul_overflow(base_bc, (size_t)3u, &next_bc) ||
+            __builtin_mul_overflow(next_bc, sizeof(void *), &bkt_bytes) ||
+            __builtin_add_overflow(need, bkt_bytes, &need))
+            return false;
     }
     return tt::try_alloc_probe(need);
 }
@@ -1077,17 +1083,24 @@ public:
     void detach_inner() { inner_ = nullptr; }
     ~SerialStepCallback()
     {
-        /* If the target queue was shut down before Invoke ran, release the inner item and
-         * clear the serial queue's draining flag cleanly. */
+        /* If the target queue was shut down before Invoke ran, clear draining first and guard
+         * sq_ unref so a guest SEH unwind inside drop->Release() cannot leak sq_ or stall destroy_queue. */
+        UserQueue *sq = sq_;
         if (inner_) {
             IMFAsyncResult_ *drop = inner_;
             inner_ = nullptr;
+            {
+                tt::ScopedLock l(sq->m);
+                sq->draining = false;
+                if (sq->dead) pthread_cond_broadcast(&sq->idle);
+            }
+            tt::UnwindUndo q_u(sq, [](void *p) { if (p) unref_queue((UserQueue *)p); });
+            tt::UnwindUndo q_hu(sq, [](void *p) { if (p && tt_unwind_ending) unref_queue_host_only((UserQueue *)p); }, true);
             if (tt_probe_com_slots(drop, { 2 }, false)) { tt::AppCall app; drop->Release(); }
-            tt::ScopedLock l(sq_->m);
-            sq_->draining = false;
-            if (sq_->dead) pthread_cond_broadcast(&sq_->idle);
+            q_hu.end();
+            q_u.end();
         }
-        unref_queue(sq_);
+        unref_queue(sq);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
     HRESULT WINAPI GetParameters(DWORD *flags, DWORD *queue) override
@@ -1250,10 +1263,12 @@ HRESULT put_result(DWORD queue, IMFAsyncResult_ *r, LONG priority)
 
 void invoke_async_take(IMFAsyncResult_ *r, LONG priority = 0, IMFAsyncCallback_ *cb_hint = nullptr)
 {
+    tt::UnwindUndo r_u(r, [](void *x) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(x)); });
     DWORD flags = 0, queue = 1 /* RTWQ_CALLBACK_QUEUE_STANDARD */;
     IMFAsyncCallback_ *cb = cb_hint ? cb_hint : result_callback(r);
     HRESULT hr = E_FAIL;
     if (cb && tt_probe_com_slots(cb, { 3 }, false)) { tt::AppCall app; hr = cb->GetParameters(&flags, &queue); }   /* callers can hold their own locks */
+    r_u.end();
     if (hr < 0) queue = 1;
     if (put_result(queue, r, priority) < 0 && put_result(1, r, priority) < 0) {
         if (tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
@@ -1384,9 +1399,14 @@ bool take_item(TimedItem *it)
 
 void free_item(TimedItem *it)
 {
-    if (it->r && tt_probe_com_slots(it->r, { 2 }, false)) { tt::AppCall app; it->r->Release(); }
-    if (it->ctx && tt_probe_com_slots(it->ctx, { 2 }, false)) { tt::AppCall app; it->ctx->Release(); }
+    IMFAsyncResult_ *r = it->r;
+    tt::IUnknown *ctx = it->ctx;
     delete it;
+    auto rel_com = [](void *q) { if (q && tt_probe_com_slots(q, { 2 }, false)) { tt::AppCall app; static_cast<tt::IUnknown *>(q)->Release(); } };
+    tt::UnwindUndo ctx_u(ctx, rel_com);
+    rel_com(r);
+    ctx_u.end();
+    rel_com(ctx);
 }
 
 void periodic_mem_unref(TimedItem *it)
@@ -1428,8 +1448,8 @@ void fire_item(TimedItem *it, bool wait)
     IMFAsyncResult_ *r = it->r;
     LONG prio = it->priority;
     it->r = nullptr;
-    invoke_async_take(r, prio);
     free_item(it);
+    invoke_async_take(r, prio);
 }
 
 WINAPI void timer_cb(void *, void *ctx, void *) { fire_item((TimedItem *)ctx, false); }
@@ -1545,8 +1565,12 @@ HRESULT cancel_item(bool (*match)(const TimedItem *, ULONGLONG), ULONGLONG key)
         IMFAsyncResult_ *r = it->r;
         LONG prio = it->priority;
         it->r = nullptr;
+        drop_item(it);
+        tt::UnwindUndo r_u(r, [](void *x) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(x)); });
         if (tt_probe_com_slots(r, { 5 }, false)) { tt::AppCall app; r->SetStatus(RTWQ_E_OPERATION_CANCELLED); }
+        r_u.end();
         invoke_async_take(r, prio);
+        return S_OK;
     }
     drop_item(it);
     return S_OK;

@@ -1143,11 +1143,25 @@ static bool lres_contains_locked(LRESULT tok)
 }
 static void lres_release_list(UiaLresNode *head)
 {
+    tt::UnwindUndo u(head, [](void *p) { if (p) lres_release_list(static_cast<UiaLresNode *>(p)); });
     while (head) {
         UiaLresNode *nx = head->next;
-        if (head->holder) head->holder->release();
+        ProviderHolder *h = head->holder;
         delete head;
         head = nx;
+        u.held(head);
+        if (h) h->release();
+    }
+    u.end();
+}
+static void uia_unwind_node(void *p) { if (p) tt_UiaNodeRelease(p); }
+static void drop_provider_holders(std::vector<ProviderHolder *> *v)
+{
+    for (size_t i = 0; i < v->size(); ++i) {
+        ProviderHolder *h = (*v)[i];
+        if (!h) continue;
+        (*v)[i] = nullptr;
+        h->release();
     }
 }
 UiaProviderCallback_ g_provider_callback = nullptr;
@@ -1849,10 +1863,12 @@ public:
     AccFragmentRootTearOff froot_to_{ this };
     AccWinEventTearOff winev_to_{ this };
     UiaIAccessibleProvider(IAccessible_uia_ *acc, LONG cid, IAccessible_uia_ *pacc = nullptr, LONG cidx = 0)
-        : acc_(acc), child_id_(cid), parent_acc_(pacc), child_index_(cidx)
+        : acc_(nullptr), child_id_(cid), parent_acc_(nullptr), child_index_(cidx)
     {
-        if (acc_ && !tt::com_addref_safe(acc_)) acc_ = nullptr;
-        if (parent_acc_ && !tt::com_addref_safe(parent_acc_)) parent_acc_ = nullptr;
+        tt::UnwindUndo self_u(this, [](void *p) { delete static_cast<UiaIAccessibleProvider *>(p); });
+        if (acc && tt::com_addref_safe(acc)) acc_ = acc;
+        if (pacc && tt::com_addref_safe(pacc)) parent_acc_ = pacc;
+        self_u.end();
     }
     ~UiaIAccessibleProvider()
     {
@@ -2257,8 +2273,10 @@ HRESULT WINAPI LegacyAccTearOff::GetSelection(SAFEARRAY **pvarSelectedChildren)
                 tt::UnwindUndo sa_u(sa_acc, uia_unwind_release);
                 need_item = true;
                 item = new (std::nothrow) UiaIAccessibleProvider(sa_acc, 0);
+                tt::UnwindUndo item_u(static_cast<IUnknown *>(item), uia_unwind_release);
                 sa_u.end();
                 tt::com_release_safe(sa_acc);
+                item_u.end();
             }
         }
         if (need_item && !item) {
@@ -2492,8 +2510,12 @@ HRESULT WINAPI AccFragmentTearOff::get_FragmentRoot(IRawElementProviderFragmentR
             if (pAofw) pAofw(h, (DWORD)-4 /* OBJID_CLIENT */, &IID_IAccessible_, (void **)&root_acc);
         }
     }
+    tt::UnwindUndo ra_u(root_acc, uia_unwind_release);
     auto *rp = new (std::nothrow) UiaIAccessibleProvider(root_acc ? root_acc : owner_->acc_, 0);
+    tt::UnwindUndo rp_u(static_cast<IUnknown *>(rp), uia_unwind_release);
+    ra_u.end();
     tt::com_release_safe(root_acc);
+    rp_u.end();
     if (!rp) return E_OUTOFMEMORY;
     IRawElementProviderFragmentRoot_ *fr = nullptr;
     HRESULT hr = rp->QueryInterface(IID_IRawElementProviderFragmentRoot_, (void **)&fr);
@@ -3077,34 +3099,50 @@ HRESULT build_single_node_cache(void *hnode, const std::vector<int> &props, SAFE
 }
 
 /* Build a 2D SAFEARRAY [N][1 + props.size()] and matching tree_struct respecting TreeScope */
+struct ScopedCacheNodeKey {
+    uintptr_t prov;
+    uintptr_t hwnd;
+    bool operator==(const ScopedCacheNodeKey &o) const { return prov == o.prov && hwnd == o.hwnd; }
+};
+struct ScopedCacheNodeKeyHash {
+    size_t operator()(const ScopedCacheNodeKey &k) const { return (size_t)(k.prov ^ (k.hwnd * 0x9e3779b9u)); }
+};
+struct ScopedCacheState {
+    std::vector<void *> nodes;
+    std::u16string ts;
+    std::unordered_set<ScopedCacheNodeKey, ScopedCacheNodeKeyHash> seen;
+    SAFEARRAY *sa = nullptr;
+};
+static void drop_scoped_cache_state(ScopedCacheState *st)
+{
+    if (st->sa) { SAFEARRAY *s = st->sa; st->sa = nullptr; sa_destroy(s); }
+    for (size_t i = 0; i < st->nodes.size(); ++i) {
+        void *m = st->nodes[i];
+        if (!m) continue;
+        st->nodes[i] = nullptr;
+        tt_UiaNodeRelease(m);
+    }
+}
+
 HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond,
                            const std::vector<int> &props, SAFEARRAY **out_req, BSTR *tree_struct)
 {
     if (scope == 0 || scope == Scope_Element)
         return build_single_node_cache(root, props, out_req, tree_struct);
 
-    std::vector<void *> nodes;
-    std::u16string ts;
-    struct NodeKey {
-        uintptr_t prov;
-        uintptr_t hwnd;
-        bool operator==(const NodeKey &o) const { return prov == o.prov && hwnd == o.hwnd; }
-    };
-    struct NodeKeyHash {
-        size_t operator()(const NodeKey &k) const { return (size_t)(k.prov ^ (k.hwnd * 0x9e3779b9u)); }
-    };
-    std::unordered_set<NodeKey, NodeKeyHash> seen;
+    tt::Box<ScopedCacheState, drop_scoped_cache_state> st;
+    if (!st) return E_OUTOFMEMORY;
     int visited = 0;
-    auto read_node_key = [](UiaNode *u) -> NodeKey {
+    auto read_node_key = [](UiaNode *u) -> ScopedCacheNodeKey {
         pthread_mutex_lock(&g_uia_lock);
-        NodeKey k{ u->prov_holder ? (uintptr_t)u->prov_holder->prov : 0, (uintptr_t)u->hwnd };
+        ScopedCacheNodeKey k{ u->prov_holder ? (uintptr_t)u->prov_holder->prov : 0, (uintptr_t)u->hwnd };
         pthread_mutex_unlock(&g_uia_lock);
         return k;
     };
-    auto node_key = [&](void *h) -> NodeKey {
+    auto node_key = [&](void *h) -> ScopedCacheNodeKey {
         UiaNode *u = acquire_node(h);
         if (!u) return { 0, 0 };
-        NodeKey k = read_node_key(u);
+        ScopedCacheNodeKey k = read_node_key(u);
         tt_UiaNodeRelease(u);
         return k;
     };
@@ -3113,8 +3151,10 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
         if (tt_stack_ends(65536)) return;
         UiaNode *n = acquire_node(cur);
         if (!n) return;
-        NodeKey key = read_node_key(n);
-        if ((key.prov || key.hwnd) && !seen.insert(key).second) {
+        tt::UnwindUndo n_u(n, uia_unwind_node);
+        ScopedCacheNodeKey key = read_node_key(n);
+        if ((key.prov || key.hwnd) && !st->seen.insert(key).second) {
+            n_u.end();
             tt_UiaNodeRelease(n);
             return;
         }
@@ -3127,42 +3167,45 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
                                       : ((scope & Scope_Descendants) != 0);
 
         if (self_ok) {
-            nodes.push_back(n);
-            ts.push_back(u'P');
+            st->nodes.push_back(n);
+            n_u.end();
+            st->ts.push_back(u'P');
         } else {
+            n_u.end();
             tt_UiaNodeRelease(n);
         }
         if (want_kids) {
-            size_t before = nodes.size();
-            std::u16string child_ts;
-            size_t ts_mark = ts.size();
+            size_t before = st->nodes.size();
+            size_t ts_mark = st->ts.size();
             void *ch = navigate_one_step(cur, Nav_FirstChild);
+            tt::UnwindUndo ch_u(ch, uia_unwind_node);
             while (ch) {
-                NodeKey ck = node_key(ch);
-                if ((ck.prov || ck.hwnd) && seen.count(ck)) {
+                ScopedCacheNodeKey ck = node_key(ch);
+                if ((ck.prov || ck.hwnd) && st->seen.count(ck)) {
+                    ch_u.end();
                     tt_UiaNodeRelease(ch);
                     ch = nullptr;
                     break;
                 }
                 self(self, ch, depth + 1);
                 void *nx = navigate_one_step(ch, Nav_NextSibling);
-                tt_UiaNodeRelease(ch);
+                void *old = ch;
                 ch = nx;
+                ch_u.held(ch);
+                tt_UiaNodeRelease(old);
             }
-            if (ch) tt_UiaNodeRelease(ch);
-            if (nodes.size() > before) {
-                child_ts = ts.substr(ts_mark);
-                ts.resize(ts_mark);
-                ts.push_back(u'(');
-                ts += child_ts;
-                ts.push_back(u')');
+            if (ch) { ch_u.end(); tt_UiaNodeRelease(ch); }
+            else ch_u.end();
+            if (st->nodes.size() > before) {
+                st->ts.insert(ts_mark, 1, u'(');
+                st->ts.push_back(u')');
             }
         }
-        if (self_ok) ts.push_back(u')');
+        if (self_ok) st->ts.push_back(u')');
     };
     walk(walk, root, 0);
 
-    if (nodes.empty()) {
+    if (st->nodes.empty()) {
         BSTR empty_bstr = bstr_lit(u"");
         if (!empty_bstr) return E_OUTOFMEMORY;
         SAFEARRAY *z = nullptr;
@@ -3174,39 +3217,43 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
     }
 
     SAFEARRAYBOUND bounds[2];
-    bounds[0].cElements = (ULONG)nodes.size();
+    bounds[0].cElements = (ULONG)st->nodes.size();
     bounds[0].lLbound = 0;
     bounds[1].cElements = (ULONG)(1 + props.size());
     bounds[1].lLbound = 0;
 
     SAFEARRAY *sa = sa_create(VT_VARIANT, 2, bounds);
-    if (!sa) {
-        for (void *m : nodes) tt_UiaNodeRelease(m);
-        return E_OUTOFMEMORY;
-    }
+    if (!sa) return E_OUTOFMEMORY;
+    st->sa = sa;
 
     HRESULT hr = S_OK;
-    for (ULONG r = 0; r < (ULONG)nodes.size() && hr == S_OK; ++r) {
+    for (ULONG r = 0; r < (ULONG)st->nodes.size() && hr == S_OK; ++r) {
         VARIANT v = {};
         v.vt = VT_UNKNOWN;
-        v.punkVal = static_cast<tt::IUnknown *>(nodes[r]);
+        v.punkVal = static_cast<tt::IUnknown *>(st->nodes[r]);
         LONG idx[2] = { (LONG)r, 0 };
         hr = sa_put_elem(sa, idx, &v);
         for (size_t i = 0; i < props.size() && hr == S_OK; ++i) {
             VARIANT pv = {};
             tt_VariantInit(&pv);
-            tt_UiaGetPropertyValue(nodes[r], props[i], &pv);
+            tt_UiaGetPropertyValue(st->nodes[r], props[i], &pv);
             idx[0] = (LONG)r;
             idx[1] = (LONG)(1 + i);
             hr = sa_put_elem(sa, idx, &pv);
             tt_VariantClear(&pv);
         }
     }
-    for (void *m : nodes) tt_UiaNodeRelease(m);
-    if (hr < 0) { sa_destroy(sa); return hr; }
+    for (size_t i = 0; i < st->nodes.size(); ++i) {
+        void *m = st->nodes[i];
+        if (!m) continue;
+        st->nodes[i] = nullptr;
+        tt_UiaNodeRelease(m);
+    }
+    if (hr < 0) return hr;
 
-    BSTR ts_bstr = tt_SysAllocStringLen((const WCHAR *)ts.c_str(), (UINT)ts.size());
-    if (!ts_bstr) { sa_destroy(sa); return E_OUTOFMEMORY; }
+    BSTR ts_bstr = tt_SysAllocStringLen((const WCHAR *)st->ts.c_str(), (UINT)st->ts.size());
+    if (!ts_bstr) return E_OUTOFMEMORY;
+    st->sa = nullptr;
     if (!uia_poke(out_req, sa) || !uia_poke(tree_struct, ts_bstr)) {
         SAFEARRAY *z = nullptr;
         uia_poke(out_req, z);
@@ -3892,25 +3939,30 @@ struct AdoptTag {};
 template <class Iface, const GUID *IID_This>
 class ComMultiCondition final : public tt::Com<ComMultiCondition<Iface, IID_This>, Iface> {
     tt::TryBuf children_;
+    size_t owned_n_ = 0;
     size_t child_count() const { return children_.size() / sizeof(IUIAutomationCondition_ *); }
     IUIAutomationCondition_ *child_at(size_t i) const
     {
         return reinterpret_cast<IUIAutomationCondition_ *const *>(children_.data())[i];
     }
 public:
-    explicit ComMultiCondition(tt::TryBuf c) : children_(std::move(c))
+    explicit ComMultiCondition(tt::TryBuf c) : children_(std::move(c)), owned_n_(0)
     {
+        tt::UnwindUndo self_u(this, [](void *p) { delete static_cast<ComMultiCondition *>(p); });
         size_t n = child_count();
         auto *arr = const_cast<IUIAutomationCondition_ **>(
             reinterpret_cast<IUIAutomationCondition_ *const *>(children_.data()));
-        for (size_t i = 0; i < n; ++i) if (arr[i] && !tt::com_addref_safe(arr[i])) arr[i] = nullptr;
+        for (size_t i = 0; i < n; ++i) {
+            if (arr[i] && !tt::com_addref_safe(arr[i])) arr[i] = nullptr;
+            owned_n_ = i + 1;
+        }
+        self_u.end();
     }
     explicit ComMultiCondition(AdoptTag) {}
-    void adopt_children(tt::TryBuf c) { children_ = std::move(c); }
+    void adopt_children(tt::TryBuf c) { children_ = std::move(c); owned_n_ = child_count(); }
     ~ComMultiCondition()
     {
-        size_t n = child_count();
-        for (size_t i = 0; i < n; ++i) tt::com_release_safe(child_at(i));
+        for (size_t i = 0; i < owned_n_; ++i) tt::com_release_safe(child_at(i));
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -3996,9 +4048,13 @@ using ComOrCondition  = ComMultiCondition<IUIAutomationOrCondition_,  &IID_IUIAu
 class ComNotCondition final : public tt::Com<ComNotCondition, IUIAutomationNotCondition_> {
     IUIAutomationCondition_ *child_;
 public:
-    explicit ComNotCondition(IUIAutomationCondition_ *c) : child_(c)
+    explicit ComNotCondition(IUIAutomationCondition_ *c) : child_(nullptr)
     {
-        if (child_ && !tt::com_addref_safe(child_)) child_ = nullptr;
+        if (c) {
+            tt::UnwindUndo self_u(this, [](void *p) { delete static_cast<ComNotCondition *>(p); });
+            if (tt::com_addref_safe(c)) child_ = c;
+            self_u.end();
+        }
     }
     ~ComNotCondition() { tt::com_release_safe(child_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -4363,6 +4419,15 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
         return ok ? S_OK : E_POINTER;
     }
 
+    static void drop_elem_vec(std::vector<IUIAutomationElement_ *> *v)
+    {
+        for (size_t i = 0; i < v->size(); ++i) {
+            IUIAutomationElement_ *e = (*v)[i];
+            if (!e) continue;
+            (*v)[i] = nullptr;
+            e->Release();
+        }
+    }
     void collect_matches_rec(void *cur, int scope, IUIAutomationCondition_ *cond, bool first_only,
                              int depth, std::unordered_set<UiaNodeKey, UiaNodeKeyHash> &seen,
                              std::vector<IUIAutomationElement_ *> &out)
@@ -4376,31 +4441,36 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
         }
         if ((scope & Scope_Children) || (scope & Scope_Descendants)) {
             void *ch = navigate_one_step(cur, Nav_FirstChild);
+            tt::UnwindUndo ch_u(ch, uia_unwind_node);
             while (ch) {
                 UiaNodeKey k = uia_node_key(ch);
-                if ((k.prov || k.hwnd) && !seen.insert(k).second) { tt_UiaNodeRelease(ch); ch = nullptr; break; }
+                if ((k.prov || k.hwnd) && !seen.insert(k).second) { ch_u.end(); tt_UiaNodeRelease(ch); ch = nullptr; break; }
                 if (eval_com_condition(ch, cond, 0)) {
                     out.push_back(make_com_element_from_node(ch, is_v8_));
-                    if (first_only) { tt_UiaNodeRelease(ch); return; }
+                    if (first_only) { ch_u.end(); tt_UiaNodeRelease(ch); return; }
                 }
                 if (scope & Scope_Descendants) {
                     collect_matches_rec(ch, Scope_Descendants, cond, first_only, depth + 1, seen, out);
-                    if (first_only && !out.empty()) { tt_UiaNodeRelease(ch); return; }
+                    if (first_only && !out.empty()) { ch_u.end(); tt_UiaNodeRelease(ch); return; }
                 }
                 void *next = navigate_one_step(ch, Nav_NextSibling);
-                tt_UiaNodeRelease(ch);
+                void *old = ch;
                 ch = next;
+                ch_u.held(ch);
+                tt_UiaNodeRelease(old);
             }
-            if (ch) tt_UiaNodeRelease(ch);
+            if (ch) { ch_u.end(); tt_UiaNodeRelease(ch); }
+            else ch_u.end();
         }
     }
     void collect_matches(void *cur, int scope, IUIAutomationCondition_ *cond, bool first_only,
                          int depth, std::vector<IUIAutomationElement_ *> &out)
     {
-        std::unordered_set<UiaNodeKey, UiaNodeKeyHash> seen;
+        tt::Box<std::unordered_set<UiaNodeKey, UiaNodeKeyHash>> seen;
+        if (!seen) return;
         UiaNodeKey rk = uia_node_key(cur);
-        if (rk.prov || rk.hwnd) seen.insert(rk);
-        collect_matches_rec(cur, scope, cond, first_only, depth, seen, out);
+        if (rk.prov || rk.hwnd) seen->insert(rk);
+        collect_matches_rec(cur, scope, cond, first_only, depth, *seen, out);
     }
 
     IUIAutomationElement_ *cached_parent_ = nullptr;
@@ -4544,22 +4614,28 @@ public:
             tmp.vt = VT_UNKNOWN;
             tmp.punkVal = static_cast<tt::IUnknown *>(el);
         } else if (is_element_array_prop(pid) && tmp.vt == (VARTYPE)(VT_ARRAY | VT_UNKNOWN) && tmp.parray) {
+            SAFEARRAY *src_sa = tmp.parray;
+            tmp.vt = VT_EMPTY;
+            tmp.parray = nullptr;
+            tt::UnwindUndo sa_u(src_sa, [](void *p) { if (p) sa_destroy(static_cast<SAFEARRAY *>(p)); });
+            tt::Box<std::vector<IUIAutomationElement_ *>, drop_elem_vec> elems;
+            if (!elems) { sa_u.end(); sa_destroy(src_sa); return E_OUTOFMEMORY; }
             LONG lb = 0, ub = -1;
-            std::vector<IUIAutomationElement_ *> elems;
-            if (sa_get_lbound(tmp.parray, 1, &lb) == S_OK && sa_get_ubound(tmp.parray, 1, &ub) == S_OK && ub >= lb) {
+            if (sa_get_lbound(src_sa, 1, &lb) == S_OK && sa_get_ubound(src_sa, 1, &ub) == S_OK && ub >= lb) {
                 size_t count = (size_t)((int64_t)ub - (int64_t)lb + 1);
                 for (size_t i = 0; i < count; ++i) {
                     LONG idx = lb + (LONG)i;
                     tt::IUnknown *ch_hn = nullptr;
-                    if (sa_get_elem(tmp.parray, &idx, &ch_hn) == S_OK && ch_hn) {
-                        if (IUIAutomationElement_ *el = make_com_element_from_node(ch_hn, is_v8_)) elems.push_back(el);
+                    if (sa_get_elem(src_sa, &idx, &ch_hn) == S_OK && ch_hn) {
+                        if (IUIAutomationElement_ *el = make_com_element_from_node(ch_hn, is_v8_)) elems->push_back(el);
                         tt_UiaNodeRelease(ch_hn);
                     }
                 }
             }
-            tt_VariantClear(&tmp);
-            auto *arr = new (std::nothrow) ComElementArray(std::move(elems));
-            if (!arr) { for (auto *e : elems) if (e) e->Release(); return E_OUTOFMEMORY; }
+            sa_u.end();
+            sa_destroy(src_sa);
+            auto *arr = new (std::nothrow) ComElementArray(std::move(*elems));
+            if (!arr) { drop_elem_vec(elems.p); return E_OUTOFMEMORY; }
             tmp.vt = VT_UNKNOWN;
             tmp.punkVal = static_cast<tt::IUnknown *>(arr);
         } else if (ignoreDef && tmp.vt == VT_EMPTY) {
@@ -4892,19 +4968,24 @@ public:
         if (!found || !tt_mem_writable(found, sizeof *found)) return E_POINTER;
         *found = nullptr;
         if (!cond) return E_INVALIDARG;
+        UiaSelfPin<ComElement> self_pin(this);
         void *start = hnode_;
         UiaNode *root_n = root ? acquire_node_from_com_element(root) : nullptr;
         if (root && !root_n) return E_INVALIDARG;
+        tt::UnwindUndo rn_u(root_n, uia_unwind_node);
         if (root_n) start = static_cast<void *>(root_n);
-        std::vector<IUIAutomationElement_ *> res;
+        tt::Box<std::vector<IUIAutomationElement_ *>, drop_elem_vec> res;
+        if (!res) { rn_u.end(); if (root_n) root_n->Release(); return E_OUTOFMEMORY; }
         bool reverse = (traversalOptions & 2 /* LastToFirstOrder */) != 0;
-        collect_matches(start, scope, cond, !reverse, 0, res);
+        collect_matches(start, scope, cond, !reverse, 0, *res);
+        rn_u.end();
         if (root_n) root_n->Release();
-        if (!res.empty()) {
-            size_t pick = reverse ? (res.size() - 1) : 0;
-            IUIAutomationElement_ *el = res[pick];
+        if (!res->empty()) {
+            size_t pick = reverse ? (res->size() - 1) : 0;
+            IUIAutomationElement_ *el = (*res)[pick];
             bool ok = uia_poke(found, el);
-            for (size_t i = 0; i < res.size(); ++i) if ((i != pick || !ok) && res[i]) res[i]->Release();
+            if (ok) (*res)[pick] = nullptr;
+            drop_elem_vec(res.p);
             if (!ok) return E_POINTER;
         }
         return S_OK;
@@ -4915,16 +4996,20 @@ public:
         if (!found || !tt_mem_writable(found, sizeof *found)) return E_POINTER;
         *found = nullptr;
         if (!cond) return E_INVALIDARG;
+        UiaSelfPin<ComElement> self_pin(this);
         void *start = hnode_;
         UiaNode *root_n = root ? acquire_node_from_com_element(root) : nullptr;
         if (root && !root_n) return E_INVALIDARG;
+        tt::UnwindUndo rn_u(root_n, uia_unwind_node);
         if (root_n) start = static_cast<void *>(root_n);
-        std::vector<IUIAutomationElement_ *> res;
-        collect_matches(start, scope, cond, false, 0, res);
+        tt::Box<std::vector<IUIAutomationElement_ *>, drop_elem_vec> res;
+        if (!res) { rn_u.end(); if (root_n) root_n->Release(); return E_OUTOFMEMORY; }
+        collect_matches(start, scope, cond, false, 0, *res);
+        rn_u.end();
         if (root_n) root_n->Release();
-        if (traversalOptions & 2 /* LastToFirstOrder */) std::reverse(res.begin(), res.end());
-        IUIAutomationElementArray_ *arr = new (std::nothrow) ComElementArray(std::move(res));
-        if (!arr) { for (auto *e : res) if (e) e->Release(); return E_OUTOFMEMORY; }
+        if (traversalOptions & 2 /* LastToFirstOrder */) std::reverse(res->begin(), res->end());
+        IUIAutomationElementArray_ *arr = new (std::nothrow) ComElementArray(std::move(*res));
+        if (!arr) { drop_elem_vec(res.p); return E_OUTOFMEMORY; }
         if (!uia_poke(found, arr)) { arr->Release(); return E_POINTER; }
         return S_OK;
     }
@@ -5188,8 +5273,10 @@ public:
         if (!tt_probe_com_iface(el1, 5, true) || !tt_probe_com_iface(el2, 5, true)) return E_INVALIDARG;
         SAFEARRAY *r1 = nullptr, *r2 = nullptr;
         { tt::AppCall app; el1->GetRuntimeId(&r1); }
+        tt::UnwindUndo r1_u(r1, [](void *p) { if (p) sa_destroy(static_cast<SAFEARRAY *>(p)); });
         { tt::AppCall app; el2->GetRuntimeId(&r2); }
         BOOL same = (r1 && r2 && compare_int_safearrays(r1, r2)) ? TRUE : FALSE;
+        r1_u.end();
         if (r1) sa_destroy(r1);
         if (r2) sa_destroy(r2);
         return uia_poke(areSame, same) ? S_OK : E_POINTER;
@@ -5524,6 +5611,24 @@ public:
         if (!uia_poke(out, res)) { res->Release(); return E_POINTER; }
         return S_OK;
     }
+    static void drop_event_subs(std::vector<UiaEventSub *> *v)
+    {
+        for (size_t i = 0; i < v->size(); ++i) {
+            UiaEventSub *s = (*v)[i];
+            if (!s) continue;
+            (*v)[i] = nullptr;
+            s->release();
+        }
+    }
+    struct HandlerGroupSnap {
+        std::vector<ComEventHandlerGroup::EvItem> ev;
+        std::vector<ComEventHandlerGroup::PropItem> pr;
+        std::vector<ComEventHandlerGroup::StructItem> st;
+        std::vector<ComEventHandlerGroup::TextEditItem> te;
+        std::vector<ComEventHandlerGroup::ChangesItem> ch;
+        std::vector<ComEventHandlerGroup::NotifItem> nf;
+        std::vector<ComEventHandlerGroup::ActiveTextItem> at;
+    };
     HRESULT WINAPI CreateNotCondition(IUIAutomationCondition_ *c, IUIAutomationCondition_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -5533,8 +5638,12 @@ public:
         IUIAutomationCondition_ *q = nullptr;
         HRESULT hr = uia_qi_local(c, IID_IUIAutomationCondition_, &q);
         if (hr != S_OK || !tt_probe_com_iface(q, 3, true)) return E_FAIL;
+        tt::UnwindUndo q_u(q, uia_unwind_release);
         IUIAutomationCondition_ *res = new (std::nothrow) ComNotCondition(q);
+        tt::UnwindUndo res_u(res, uia_unwind_release);
+        q_u.end();
         { tt::AppCall app; q->Release(); }
+        res_u.end();
         if (!res) return E_OUTOFMEMORY;
         if (!uia_poke(out, res)) { res->Release(); return E_POINTER; }
         return S_OK;
@@ -5574,7 +5683,8 @@ public:
                 n->Release();
             }
         }
-        std::vector<UiaEventSub *> removed;
+        tt::Box<std::vector<UiaEventSub *>, drop_event_subs> removed;
+        if (!removed) { if (el_prov) tt::com_release_safe(el_prov); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_events.begin(); it != g_events.end(); ) {
             bool match_h = (it->second->com_ev_handler == handler) ||
@@ -5582,15 +5692,15 @@ public:
                             (void *)it->second->com_focus_handler == (void *)handler);
             if (it->second->event_id == eventId && match_h &&
                 sub_matches_element(it->second, el_hwnd, el_prov)) {
-                removed.push_back(it->second);
+                removed->push_back(it->second);
                 it = g_events.erase(it);
                 __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
             } else ++it;
         }
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_dec((int)removed->size());
         if (el_prov) tt::com_release_safe(el_prov);
-        uia_com_event_hook_dec((int)removed.size());
-        for (auto *s : removed) s->release();
+        drop_event_subs(removed.p);
         return S_OK;
     }
     HRESULT WINAPI AddPropertyChangedEventHandlerNativeArray(IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *, IUIAutomationPropertyChangedEventHandler_ *handler, int *props, int cnt) override
@@ -5659,20 +5769,21 @@ public:
                 n->Release();
             }
         }
-        std::vector<UiaEventSub *> removed;
+        tt::Box<std::vector<UiaEventSub *>, drop_event_subs> removed;
+        if (!removed) { if (el_prov) tt::com_release_safe(el_prov); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_events.begin(); it != g_events.end(); ) {
             if (it->second->com_prop_handler == handler &&
                 sub_matches_element(it->second, el_hwnd, el_prov)) {
-                removed.push_back(it->second);
+                removed->push_back(it->second);
                 it = g_events.erase(it);
                 __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
             } else ++it;
         }
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_dec((int)removed->size());
         if (el_prov) tt::com_release_safe(el_prov);
-        uia_com_event_hook_dec((int)removed.size());
-        for (auto *s : removed) s->release();
+        drop_event_subs(removed.p);
         return S_OK;
     }
     HRESULT WINAPI AddStructureChangedEventHandler(IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *, IUIAutomationStructureChangedEventHandler_ *handler) override
@@ -5709,20 +5820,21 @@ public:
                 n->Release();
             }
         }
-        std::vector<UiaEventSub *> removed;
+        tt::Box<std::vector<UiaEventSub *>, drop_event_subs> removed;
+        if (!removed) { if (el_prov) tt::com_release_safe(el_prov); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_events.begin(); it != g_events.end(); ) {
             if (it->second->com_struct_handler == handler &&
                 sub_matches_element(it->second, el_hwnd, el_prov)) {
-                removed.push_back(it->second);
+                removed->push_back(it->second);
                 it = g_events.erase(it);
                 __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
             } else ++it;
         }
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_dec((int)removed->size());
         if (el_prov) tt::com_release_safe(el_prov);
-        uia_com_event_hook_dec((int)removed.size());
-        for (auto *s : removed) s->release();
+        drop_event_subs(removed.p);
         return S_OK;
     }
     HRESULT WINAPI AddFocusChangedEventHandler(IUIAutomationCacheRequest_ *, IUIAutomationFocusChangedEventHandler_ *handler) override
@@ -5751,35 +5863,37 @@ public:
     HRESULT WINAPI RemoveFocusChangedEventHandler(IUIAutomationFocusChangedEventHandler_ *handler) override
     {
         if (!handler) return S_OK;
-        std::vector<UiaEventSub *> removed;
+        tt::Box<std::vector<UiaEventSub *>, drop_event_subs> removed;
+        if (!removed) return E_OUTOFMEMORY;
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_events.begin(); it != g_events.end(); ) {
             if (it->second->com_focus_handler == handler) {
-                removed.push_back(it->second);
+                removed->push_back(it->second);
                 it = g_events.erase(it);
                 __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
             } else ++it;
         }
         pthread_mutex_unlock(&g_uia_lock);
-        uia_com_event_hook_dec((int)removed.size());
-        for (auto *s : removed) s->release();
+        uia_com_event_hook_dec((int)removed->size());
+        drop_event_subs(removed.p);
         return S_OK;
     }
     HRESULT WINAPI RemoveAllEventHandlers() override
     {
-        std::vector<UiaEventSub *> removed;
+        tt::Box<std::vector<UiaEventSub *>, drop_event_subs> removed;
+        if (!removed) return E_OUTOFMEMORY;
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_events.begin(); it != g_events.end(); ) {
             UiaEventSub *s = it->second;
             if (s->has_com_handler()) {
-                removed.push_back(s);
+                removed->push_back(s);
                 it = g_events.erase(it);
                 __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
             } else ++it;
         }
         pthread_mutex_unlock(&g_uia_lock);
-        uia_com_event_hook_dec((int)removed.size());
-        for (auto *s : removed) s->release();
+        uia_com_event_hook_dec((int)removed->size());
+        drop_event_subs(removed.p);
         return S_OK;
     }
     HRESULT WINAPI IntNativeArrayToSafeArray(int *arr, int cnt, SAFEARRAY **out) override
@@ -5886,8 +6000,12 @@ public:
         HRESULT qhr = uia_qi_local(factory, IID_IUIAutomationProxyFactory_, &pf);
         if (qhr != S_OK || !tt_probe_com_iface(pf, 3, true))
             return E_INVALIDARG;
+        tt::UnwindUndo pf_u(pf, uia_unwind_release);
         auto *e = new (std::nothrow) ComProxyFactoryEntry(pf);
+        tt::UnwindUndo e_u(static_cast<IUnknown *>(e), uia_unwind_release);
+        pf_u.end();
         { tt::AppCall app; pf->Release(); }
+        e_u.end();
         if (!e) return E_OUTOFMEMORY;
         IUnknown *res = static_cast<IUnknown *>(e);
         if (!uia_poke(out, res)) { e->Release(); return E_POINTER; }
@@ -6105,20 +6223,21 @@ public:
                 n->Release();
             }
         }
-        std::vector<UiaEventSub *> removed;
+        tt::Box<std::vector<UiaEventSub *>, drop_event_subs> removed;
+        if (!removed) { if (el_prov) tt::com_release_safe(el_prov); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_events.begin(); it != g_events.end(); ) {
             if (it->second->com_textedit_handler == handler &&
                 sub_matches_element(it->second, el_hwnd, el_prov)) {
-                removed.push_back(it->second);
+                removed->push_back(it->second);
                 it = g_events.erase(it);
                 __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
             } else ++it;
         }
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_dec((int)removed->size());
         if (el_prov) tt::com_release_safe(el_prov);
-        uia_com_event_hook_dec((int)removed.size());
-        for (auto *s : removed) s->release();
+        drop_event_subs(removed.p);
         return S_OK;
     }
     /* IUIAutomation4 methods */
@@ -6168,20 +6287,21 @@ public:
                 n->Release();
             }
         }
-        std::vector<UiaEventSub *> removed;
+        tt::Box<std::vector<UiaEventSub *>, drop_event_subs> removed;
+        if (!removed) { if (el_prov) tt::com_release_safe(el_prov); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_events.begin(); it != g_events.end(); ) {
             if (it->second->com_changes_handler == handler &&
                 sub_matches_element(it->second, el_hwnd, el_prov)) {
-                removed.push_back(it->second);
+                removed->push_back(it->second);
                 it = g_events.erase(it);
                 __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
             } else ++it;
         }
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_dec((int)removed->size());
         if (el_prov) tt::com_release_safe(el_prov);
-        uia_com_event_hook_dec((int)removed.size());
-        for (auto *s : removed) s->release();
+        drop_event_subs(removed.p);
         return S_OK;
     }
     /* IUIAutomation5 methods */
@@ -6222,20 +6342,21 @@ public:
                 n->Release();
             }
         }
-        std::vector<UiaEventSub *> removed;
+        tt::Box<std::vector<UiaEventSub *>, drop_event_subs> removed;
+        if (!removed) { if (el_prov) tt::com_release_safe(el_prov); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_events.begin(); it != g_events.end(); ) {
             if (it->second->com_notif_handler == handler &&
                 sub_matches_element(it->second, el_hwnd, el_prov)) {
-                removed.push_back(it->second);
+                removed->push_back(it->second);
                 it = g_events.erase(it);
                 __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
             } else ++it;
         }
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_dec((int)removed->size());
         if (el_prov) tt::com_release_safe(el_prov);
-        uia_com_event_hook_dec((int)removed.size());
-        for (auto *s : removed) s->release();
+        drop_event_subs(removed.p);
         return S_OK;
     }
     /* IUIAutomation6 methods */
@@ -6250,24 +6371,28 @@ public:
         if (!el || !group) return E_POINTER;
         ComEventHandlerGroup *g = ComEventHandlerGroup::acquire_group(group);
         if (!g) return E_INVALIDARG;
+        tt::UnwindUndo g_u(static_cast<IUnknown *>(g), uia_unwind_release);
+        tt::Box<HandlerGroupSnap> snap;
+        if (!snap) { g_u.end(); g->Release(); return E_OUTOFMEMORY; }
         /* Group entries are append-only until ~ComEventHandlerGroup, so holding `g` keeps every handler alive. */
         pthread_mutex_lock(&g->mu);
-        auto ev = g->ev_items;
-        auto pr = g->prop_items;
-        auto st = g->struct_items;
-        auto te = g->textedit_items;
-        auto ch = g->changes_items;
-        auto nf = g->notif_items;
-        auto at = g->activetext_items;
+        snap->ev = g->ev_items;
+        snap->pr = g->prop_items;
+        snap->st = g->struct_items;
+        snap->te = g->textedit_items;
+        snap->ch = g->changes_items;
+        snap->nf = g->notif_items;
+        snap->at = g->activetext_items;
         pthread_mutex_unlock(&g->mu);
         HRESULT hr = S_OK;
-        for (auto &x : ev) if (hr == S_OK) hr = AddAutomationEventHandler(x.eventId, el, x.scope, nullptr, x.h);
-        for (auto &x : pr) if (hr == S_OK) hr = AddPropertyChangedEventHandlerNativeArray(el, x.scope, nullptr, x.h, x.props.empty() ? nullptr : x.props.data(), (int)x.props.size());
-        for (auto &x : st) if (hr == S_OK) hr = AddStructureChangedEventHandler(el, x.scope, nullptr, x.h);
-        for (auto &x : te) if (hr == S_OK) hr = AddTextEditTextChangedEventHandler(el, x.scope, x.changeType, nullptr, x.h);
-        for (auto &x : ch) if (hr == S_OK) hr = AddChangesEventHandler(el, x.scope, x.types.empty() ? nullptr : x.types.data(), (int)x.types.size(), nullptr, x.h);
-        for (auto &x : nf) if (hr == S_OK) hr = AddNotificationEventHandler(el, x.scope, nullptr, x.h);
-        for (auto &x : at) if (hr == S_OK) hr = AddActiveTextPositionChangedEventHandler(el, x.scope, nullptr, x.h);
+        for (auto &x : snap->ev) if (hr == S_OK) hr = AddAutomationEventHandler(x.eventId, el, x.scope, nullptr, x.h);
+        for (auto &x : snap->pr) if (hr == S_OK) hr = AddPropertyChangedEventHandlerNativeArray(el, x.scope, nullptr, x.h, x.props.empty() ? nullptr : x.props.data(), (int)x.props.size());
+        for (auto &x : snap->st) if (hr == S_OK) hr = AddStructureChangedEventHandler(el, x.scope, nullptr, x.h);
+        for (auto &x : snap->te) if (hr == S_OK) hr = AddTextEditTextChangedEventHandler(el, x.scope, x.changeType, nullptr, x.h);
+        for (auto &x : snap->ch) if (hr == S_OK) hr = AddChangesEventHandler(el, x.scope, x.types.empty() ? nullptr : x.types.data(), (int)x.types.size(), nullptr, x.h);
+        for (auto &x : snap->nf) if (hr == S_OK) hr = AddNotificationEventHandler(el, x.scope, nullptr, x.h);
+        for (auto &x : snap->at) if (hr == S_OK) hr = AddActiveTextPositionChangedEventHandler(el, x.scope, nullptr, x.h);
+        g_u.end();
         g->Release();
         return hr;
     }
@@ -6276,22 +6401,26 @@ public:
         if (!el || !group) return E_POINTER;
         ComEventHandlerGroup *g = ComEventHandlerGroup::acquire_group(group);
         if (!g) return E_INVALIDARG;
+        tt::UnwindUndo g_u(static_cast<IUnknown *>(g), uia_unwind_release);
+        tt::Box<HandlerGroupSnap> snap;
+        if (!snap) { g_u.end(); g->Release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g->mu);
-        auto ev = g->ev_items;
-        auto pr = g->prop_items;
-        auto st = g->struct_items;
-        auto te = g->textedit_items;
-        auto ch = g->changes_items;
-        auto nf = g->notif_items;
-        auto at = g->activetext_items;
+        snap->ev = g->ev_items;
+        snap->pr = g->prop_items;
+        snap->st = g->struct_items;
+        snap->te = g->textedit_items;
+        snap->ch = g->changes_items;
+        snap->nf = g->notif_items;
+        snap->at = g->activetext_items;
         pthread_mutex_unlock(&g->mu);
-        for (auto &x : ev) RemoveAutomationEventHandler(x.eventId, el, x.h);
-        for (auto &x : pr) RemovePropertyChangedEventHandler(el, x.h);
-        for (auto &x : st) RemoveStructureChangedEventHandler(el, x.h);
-        for (auto &x : te) RemoveTextEditTextChangedEventHandler(el, x.h);
-        for (auto &x : ch) RemoveChangesEventHandler(el, x.h);
-        for (auto &x : nf) RemoveNotificationEventHandler(el, x.h);
-        for (auto &x : at) RemoveActiveTextPositionChangedEventHandler(el, x.h);
+        for (auto &x : snap->ev) RemoveAutomationEventHandler(x.eventId, el, x.h);
+        for (auto &x : snap->pr) RemovePropertyChangedEventHandler(el, x.h);
+        for (auto &x : snap->st) RemoveStructureChangedEventHandler(el, x.h);
+        for (auto &x : snap->te) RemoveTextEditTextChangedEventHandler(el, x.h);
+        for (auto &x : snap->ch) RemoveChangesEventHandler(el, x.h);
+        for (auto &x : snap->nf) RemoveNotificationEventHandler(el, x.h);
+        for (auto &x : snap->at) RemoveActiveTextPositionChangedEventHandler(el, x.h);
+        g_u.end();
         g->Release();
         return S_OK;
     }
@@ -6356,20 +6485,21 @@ public:
                 n->Release();
             }
         }
-        std::vector<UiaEventSub *> removed;
+        tt::Box<std::vector<UiaEventSub *>, drop_event_subs> removed;
+        if (!removed) { if (el_prov) tt::com_release_safe(el_prov); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_events.begin(); it != g_events.end(); ) {
             if (it->second->com_activetext_handler == handler &&
                 sub_matches_element(it->second, el_hwnd, el_prov)) {
-                removed.push_back(it->second);
+                removed->push_back(it->second);
                 it = g_events.erase(it);
                 __atomic_sub_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
             } else ++it;
         }
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_dec((int)removed->size());
         if (el_prov) tt::com_release_safe(el_prov);
-        uia_com_event_hook_dec((int)removed.size());
-        for (auto *s : removed) s->release();
+        drop_event_subs(removed.p);
         return S_OK;
     }
 };
@@ -6965,11 +7095,13 @@ static WINAPI HRESULT tt_UiaGetUpdatedCache(void *huianode, UiaCacheRequest_ *ca
         return E_INVALIDARG;
     }
 
-    std::vector<int> props;
+    tt::UnwindUndo node_u(node, uia_unwind_node);
+    tt::BoxVec<int> props;
+    if (!props.v) { node_u.end(); node->Release(); return E_OUTOFMEMORY; }
     if (cr.cProperties > 0) {
-        if (!tt::try_alloc_probe(pbytes)) { node->Release(); return E_OUTOFMEMORY; }
-        props.resize((size_t)cr.cProperties);
-        if (!tt_peek_copy(props.data(), cr.pProperties, pbytes)) { node->Release(); return E_INVALIDARG; }
+        if (!tt::try_vec_grow(*props.v, (size_t)cr.cProperties)) { node_u.end(); node->Release(); return E_OUTOFMEMORY; }
+        props.v->resize((size_t)cr.cProperties);
+        if (!tt_peek_copy(props.v->data(), cr.pProperties, pbytes)) { node_u.end(); node->Release(); return E_INVALIDARG; }
     }
 
     const UiaCondition_ *cond = nullptr;
@@ -6977,26 +7109,33 @@ static WINAPI HRESULT tt_UiaGetUpdatedCache(void *huianode, UiaCacheRequest_ *ca
     case Norm_None:   cond = nullptr; break;
     case Norm_View:   cond = cr.pViewCondition; break;
     case Norm_Custom: cond = normalize_cond; break;
-    default:          node->Release(); return E_INVALIDARG;
+    default:          node_u.end(); node->Release(); return E_INVALIDARG;
     }
 
     void *target = huianode;
     void *owned_target = nullptr;
+    tt::UnwindUndo owned_u(nullptr, uia_unwind_node);
     if (cond && !eval_condition(target, cond, 0)) {
         /* Walk upward until normalized condition holds */
+        tt::Box<std::unordered_set<UiaNodeKey, UiaNodeKeyHash>> up_seen;
+        if (!up_seen) { node_u.end(); node->Release(); return E_OUTOFMEMORY; }
         void *cur = navigate_one_step(target, Nav_Parent);
-        std::unordered_set<UiaNodeKey, UiaNodeKeyHash> up_seen;
+        owned_u.held(cur);
         bool matched = false;
         while (cur) {
             UiaNodeKey k = uia_node_key(cur);
-            if ((k.prov || k.hwnd) && !up_seen.insert(k).second) break;
+            if ((k.prov || k.hwnd) && !up_seen->insert(k).second) break;
             if (eval_condition(cur, cond, 0)) { matched = true; break; }
             void *p = navigate_one_step(cur, Nav_Parent);
-            tt_UiaNodeRelease(cur);
+            void *old = cur;
             cur = p;
+            owned_u.held(cur);
+            tt_UiaNodeRelease(old);
         }
         if (!matched) {
+            owned_u.end();
             if (cur) tt_UiaNodeRelease(cur);
+            node_u.end();
             node->Release();
             BSTR empty_ts = bstr_lit(u"");
             if (!empty_ts) return E_OUTOFMEMORY;
@@ -7007,8 +7146,10 @@ static WINAPI HRESULT tt_UiaGetUpdatedCache(void *huianode, UiaCacheRequest_ *ca
         target = cur;
     }
 
-    HRESULT hr = build_scoped_cache(target, cr.Scope, cr.pViewCondition, props, out_req, tree_struct);
+    HRESULT hr = build_scoped_cache(target, cr.Scope, cr.pViewCondition, *props.v, out_req, tree_struct);
+    owned_u.end();
     if (owned_target) tt_UiaNodeRelease(owned_target);
+    node_u.end();
     node->Release();
     return hr;
 }
@@ -7028,19 +7169,24 @@ static WINAPI HRESULT tt_UiaNavigate(void *huianode, int dir, UiaCondition_ *nav
     if (!node) return E_INVALIDARG;
     node->Release();
 
+    tt::Box<std::unordered_set<UiaNodeKey, UiaNodeKeyHash>> nav_seen;
+    if (!nav_seen) return E_OUTOFMEMORY;
     void *cur = navigate_one_step(huianode, dir);
-    std::unordered_set<UiaNodeKey, UiaNodeKeyHash> nav_seen;
+    tt::UnwindUndo cur_u(cur, uia_unwind_node);
     bool matched = false;
     while (cur) {
         UiaNodeKey k = uia_node_key(cur);
-        if ((k.prov || k.hwnd) && !nav_seen.insert(k).second) break;
+        if ((k.prov || k.hwnd) && !nav_seen->insert(k).second) break;
         if (!nav_condition || eval_condition(cur, nav_condition, 0)) { matched = true; break; }
         int step = (dir == Nav_FirstChild) ? Nav_NextSibling : (dir == Nav_LastChild ? Nav_PreviousSibling : dir);
         void *next = navigate_one_step(cur, step);
-        tt_UiaNodeRelease(cur);
+        void *old = cur;
         cur = next;
+        cur_u.held(cur);
+        tt_UiaNodeRelease(old);
     }
     if (!matched) {
+        cur_u.end();
         if (cur) tt_UiaNodeRelease(cur);
         BSTR empty_ts = bstr_lit(u"");
         if (!empty_ts) return E_OUTOFMEMORY;
@@ -7049,6 +7195,7 @@ static WINAPI HRESULT tt_UiaNavigate(void *huianode, int dir, UiaCondition_ *nav
     }
 
     HRESULT hr = tt_UiaGetUpdatedCache(cur, cache_req, Norm_None, nullptr, out_req, tree_struct);
+    cur_u.end();
     tt_UiaNodeRelease(cur);
     return hr;
 }
@@ -7378,7 +7525,8 @@ static WINAPI HRESULT tt_UiaDisconnectProvider(IRawElementProviderSimple_ *elpro
 {
     if (!tt_probe_com_iface(elprov, 3, true)) return E_INVALIDARG;
 
-    std::vector<ProviderHolder *> to_release;
+    tt::Box<std::vector<ProviderHolder *>, drop_provider_holders> to_release;
+    if (!to_release) return E_OUTOFMEMORY;
     UiaLresNode *lres_drop = nullptr;
     pthread_mutex_lock(&g_uia_lock);
     for (size_t b = 0; b < kLresBuckets; ++b) {
@@ -7396,35 +7544,36 @@ static WINAPI HRESULT tt_UiaDisconnectProvider(IRawElementProviderSimple_ *elpro
     }
     for (UiaNode *n : g_live_nodes) {
         if (n->prov_holder && n->prov_holder->prov == elprov) {
-            to_release.push_back(n->prov_holder);
+            to_release->push_back(n->prov_holder);
             n->prov_holder = nullptr;
             n->disconnected = true;
         }
         if (n->nc_holder && n->nc_holder->prov == elprov) {
-            to_release.push_back(n->nc_holder);
+            to_release->push_back(n->nc_holder);
             n->nc_holder = nullptr;
         }
         if (n->hwnd_holder && n->hwnd_holder->prov == elprov) {
-            to_release.push_back(n->hwnd_holder);
+            to_release->push_back(n->hwnd_holder);
             n->hwnd_holder = nullptr;
         }
     }
     for (auto &kv : g_events) {
         if (kv.second && kv.second->root_prov_holder && kv.second->root_prov_holder->prov == elprov) {
-            to_release.push_back(kv.second->root_prov_holder);
+            to_release->push_back(kv.second->root_prov_holder);
             kv.second->root_prov_holder = nullptr;
         }
     }
     pthread_mutex_unlock(&g_uia_lock);
 
     lres_release_list(lres_drop);
-    for (auto *h : to_release) if (h) h->release();
+    drop_provider_holders(to_release.p);
     return S_OK;
 }
 
 static WINAPI HRESULT tt_UiaDisconnectAllProviders(void)
 {
-    std::vector<ProviderHolder *> to_release;
+    tt::Box<std::vector<ProviderHolder *>, drop_provider_holders> to_release;
+    if (!to_release) return E_OUTOFMEMORY;
     UiaLresNode *lres_drop = nullptr;
     pthread_mutex_lock(&g_uia_lock);
     for (size_t b = 0; b < kLresBuckets; ++b) {
@@ -7438,21 +7587,21 @@ static WINAPI HRESULT tt_UiaDisconnectAllProviders(void)
         }
     }
     for (UiaNode *n : g_live_nodes) {
-        if (n->prov_holder) { to_release.push_back(n->prov_holder); n->prov_holder = nullptr; }
-        if (n->nc_holder) { to_release.push_back(n->nc_holder); n->nc_holder = nullptr; }
-        if (n->hwnd_holder) { to_release.push_back(n->hwnd_holder); n->hwnd_holder = nullptr; }
+        if (n->prov_holder) { to_release->push_back(n->prov_holder); n->prov_holder = nullptr; }
+        if (n->nc_holder) { to_release->push_back(n->nc_holder); n->nc_holder = nullptr; }
+        if (n->hwnd_holder) { to_release->push_back(n->hwnd_holder); n->hwnd_holder = nullptr; }
         n->disconnected = true;
     }
     for (auto &kv : g_events) {
         if (kv.second && kv.second->root_prov_holder) {
-            to_release.push_back(kv.second->root_prov_holder);
+            to_release->push_back(kv.second->root_prov_holder);
             kv.second->root_prov_holder = nullptr;
         }
     }
     pthread_mutex_unlock(&g_uia_lock);
 
     lres_release_list(lres_drop);
-    for (auto *h : to_release) if (h) h->release();
+    drop_provider_holders(to_release.p);
     return S_OK;
 }
 
@@ -8164,9 +8313,13 @@ class UiaProviderIAccessible final : public IAccessible_uia_ {
     }
 
 public:
-    explicit UiaProviderIAccessible(IRawElementProviderSimple_ *p, bool attached = true) : prov_(p), attached_(attached)
+    explicit UiaProviderIAccessible(IRawElementProviderSimple_ *p, bool attached = true) : prov_(nullptr), attached_(attached)
     {
-        if (prov_ && tt_probe_com_slots(prov_, {1})) { tt::AppCall app; prov_->AddRef(); }
+        if (p) {
+            tt::UnwindUndo self_u(this, [](void *q) { delete static_cast<UiaProviderIAccessible *>(q); });
+            if (tt::com_addref_safe(p)) prov_ = p;
+            self_u.end();
+        }
     }
     ~UiaProviderIAccessible()
     {
@@ -8245,8 +8398,10 @@ public:
         tt::UnwindUndo ps_u(psimp, uia_unwind_release);
         bool attached = uia_provider_has_host_or_root(psimp);
         auto *wrap = new (std::nothrow) UiaProviderIAccessible(psimp, attached);
+        tt::UnwindUndo wrap_u(static_cast<IUnknown *>(wrap), uia_unwind_release);
         ps_u.end();
         tt::com_release_safe(psimp);
+        wrap_u.end();
         if (!wrap) return E_OUTOFMEMORY;
         IDispatch *disp = static_cast<IDispatch *>(wrap);
         if (!uia_poke(ppdispParent, disp)) {
@@ -8350,8 +8505,10 @@ public:
         tt::UnwindUndo ps_u(psimp, uia_unwind_release);
         bool attached = uia_provider_has_host_or_root(psimp);
         auto *wrap = new (std::nothrow) UiaProviderIAccessible(psimp, attached);
+        tt::UnwindUndo wrap_u(static_cast<IUnknown *>(wrap), uia_unwind_release);
         ps_u.end();
         tt::com_release_safe(psimp);
+        wrap_u.end();
         if (!wrap) return E_OUTOFMEMORY;
         IDispatch *disp = static_cast<IDispatch *>(wrap);
         if (!uia_poke(ppdispChild, disp)) {
