@@ -1391,6 +1391,7 @@ typedef struct alignas(8) tt_object {
         uint64_t refs_handles;
     };
     int type;
+    uint32_t life_seq;                        /* seqlock: odd during object_destroy/recycle, even while live (sync.cpp zero-RMW fast paths) */
     bool name_released;                       /* the last handle closed: the name is gone though references remain (sync.cpp) */
     char *name;
     /* per-object lock: guards the waitable state and the waiter list (tt_obj_lock; sync.cpp) */

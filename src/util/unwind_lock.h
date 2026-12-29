@@ -25,7 +25,8 @@ struct CallMutex {
         uintptr_t self = (uintptr_t)&tt_unwind_locks;
         if (__builtin_expect(owner.load(std::memory_order_relaxed) == self, 0)) { depth++; return true; }
         uint32_t c = 0;
-        if (__builtin_expect(!state.compare_exchange_strong(c, 1, std::memory_order_acquire), 0)) return false;
+        if (__builtin_expect(state.load(std::memory_order_relaxed) != 0 ||
+                             !state.compare_exchange_strong(c, 1, std::memory_order_acquire, std::memory_order_relaxed), 0)) return false;
         owner.store(self, std::memory_order_relaxed);
         depth = 1;
         return true;

@@ -1392,7 +1392,7 @@ static int host_sigaction(int sig, const struct sigaction *act, struct sigaction
     sigfillset(&all);
     for (int s : { SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP }) sigdelset(&all, s);
     pthread_sigmask(SIG_BLOCK, &all, &mask);
-    while (__atomic_exchange_n(&hact_lock, 1, __ATOMIC_ACQUIRE)) sched_yield();
+    while (__atomic_load_n(&hact_lock, __ATOMIC_RELAXED) || __atomic_exchange_n(&hact_lock, 1, __ATOMIC_ACQUIRE)) sched_yield();
     struct sigaction k, prev = hact[sig];
     int r = real_sigaction(sig, NULL, &k);
     if (one_shot && !(is_fn(act_fn(&prev)) && (prev.sa_flags & SA_RESETHAND))) act = nullptr;

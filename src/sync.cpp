@@ -357,6 +357,7 @@ tt_object *tt_object_new(int type)
         memset((char *)o + offsetof(tt_object, name), 0, sizeof *o - offsetof(tt_object, name));
         o->type = type;
         o->name_released = false;
+        __atomic_store_n(&o->life_seq, o->life_seq + 1u, __ATOMIC_RELEASE);   /* odd -> even: live with initialized type & u */
         __atomic_store_n(&o->refs_handles, 1ULL, __ATOMIC_RELEASE);
         return o;
     }
@@ -407,6 +408,8 @@ static void name_last_close(tt_object *o)
 }
 static void object_destroy(tt_object *o)
 {
+    __atomic_store_n(&o->life_seq, o->life_seq + 1u, __ATOMIC_RELEASE);   /* even -> odd: tearing down u.* */
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (o->name) named_unregister(o);
     extern void tt_file_object_destroy(tt_object *o);
     if (o->type == TT_OBJ_FILE || o->type == TT_OBJ_FIND || o->type == TT_OBJ_MAPPING) tt_file_object_destroy(o);
@@ -2490,8 +2493,8 @@ static TT_AI void satisfy(tt_object *o, pid_t tid, tt_thread *t)
     }
 }
 
-/* a wait-all waiter, seen from one of its objects (o, locked with its page) */
-static WINAPI __attribute__((noinline)) void wake_all_try(tt_wait_q *q, tt_object *o)
+/* a wait-all waiter, seen from one of its objects (o, locked with its page); true iff satisfied */
+static WINAPI __attribute__((noinline)) bool wake_all_try(tt_wait_q *q, tt_object *o, bool pulse = false)
 {
     /* q, its objs array and the other objects belong to the waiter: once the result is published
      * it may return, close the handles and free the objects, so everything of q is read and every
@@ -2509,9 +2512,15 @@ static WINAPI __attribute__((noinline)) void wake_all_try(tt_wait_q *q, tt_objec
     }
     if (ok) {
         bool all = true, ab = false;
-        for (k = 0; k < n && all; k++) { all = obj_signaled(objs[k], q->tid); ab |= obj_abandoned(objs[k]); }
+        for (k = 0; k < n && all; k++) {
+            all = (pulse && objs[k] == o) ? true : obj_signaled(objs[k], q->tid);
+            ab |= obj_abandoned(objs[k]);
+        }
         if (all && q_claim(q, Q_CLAIMING)) {
-            for (k = 0; k < n; k++) { satisfy(objs[k], q->tid, th); q_unlink_held(q, objs[k], k); }
+            for (k = 0; k < n; k++) {
+                if (!(pulse && objs[k] == o)) satisfy(objs[k], q->tid, th);
+                q_unlink_held(q, objs[k], k);
+            }
             result = ab ? Q_ABANDONED : 0;
         }
     }
@@ -2522,11 +2531,12 @@ static WINAPI __attribute__((noinline)) void wake_all_try(tt_wait_q *q, tt_objec
     }
     if (result != Q_PENDING) __atomic_store_n(&q->signaled, result, __ATOMIC_RELEASE);
     if (result != Q_PENDING || !ok) wake_deferred(th);   /* !ok: contended, it retries under its own ordered locking */
+    return result != Q_PENDING;
 }
 
 /* WaitCompletionPacket (WCP) entry hooked directly onto a waitable object's wait list
  * (e->q low bit 1 distinguishes WCP entries from thread tt_wait_q entries). */
-static WINAPI __attribute__((noinline, cold)) void wcp_wake_entry_locked(tt_object *o, tt_wait_entry *e);
+static WINAPI __attribute__((noinline, cold)) bool wcp_wake_entry_locked(tt_object *o, tt_wait_entry *e, bool pulse = false);
 
 /* What a stopped thread does not take, others can have it: events, semaphores, synchronization timers (q1440.susp.*) and mutexes
  * (q1440.suspended.mutex.released); all of them for a wait for several, which takes the lowest index when it looks. The other kinds are not used up by a wait: it gets them as before. */
@@ -2563,6 +2573,36 @@ static WINAPI void wake_locked(tt_object *o)
     for (tt_wait_entry *e = o->wait_head, *next; e; e = next) {
         next = e->next;   /* e may be unlinked below (only entries of e's own wait block are) */
         if (wake_entry(o, e) && !obj_has_more(o)) break;
+    }
+}
+/* o locked, local TT_OBJ_EVENT, signaled already false: pulse currently queued waiters without
+ * ever flipping o->u.event.signaled to true (prevents spurious zero-RMW WAIT_OBJECT_0 and lost SetEvent). */
+static WINAPI __attribute__((noinline, cold)) void wake_pulse_locked(tt_object *o)
+{
+    const bool manual = o->u.event.manual;
+    for (tt_wait_entry *e = o->wait_head, *next; e; e = next) {
+        next = e->next;
+        bool consumed = false;
+        if (__builtin_expect(((uintptr_t)e->q & 1u) != 0, 0)) {
+            consumed = wcp_wake_entry_locked(o, e, true);
+        } else {
+            tt_wait_q *q = e->q;
+            if (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) != Q_PENDING) continue;
+            if (__builtin_expect((__atomic_load_n(&q->thread->susp_in, __ATOMIC_ACQUIRE) & 3) == 1, 0) && !stopped_takes(q, o)) continue;
+            if (q->all == 2) {
+                wake_deferred(q->thread);
+            } else if (q->all) {
+                consumed = wake_all_try(q, o, true);
+            } else if (q_claim(q, Q_CLAIMING)) {
+                int v = e->index;
+                tt_thread *th = q->thread;
+                entry_unlink(o, e);
+                __atomic_store_n(&q->signaled, v, __ATOMIC_RELEASE);
+                wake_deferred(th);
+                consumed = true;
+            }
+        }
+        if (consumed && !manual) break;
     }
 }
 /* PulseEvent of an event that other processes share: they look at the page when the event is reset already, so the page counts
@@ -2678,14 +2718,14 @@ static WINAPI __attribute__((noinline)) bool event_op_shared_locked(tt_object *o
     ms_page_lock(o);
     if (op == 2 && o->wait_head) pulses_look(o);   /* another process' pulse first, which the relay thread has not looked at yet (SDR2-2) */
     bool prev = tt_evs(o)->signaled;
-    __atomic_store_n(&tt_evs(o)->signaled, op != 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&tt_evs(o)->signaled, op != 1, __ATOMIC_RELEASE);
     if (op != 1 && o->wait_head) wake_locked(o);
     if (op == 2) {
         ev_page *p = evp(o);
         p->pulses++;
         p->open = p->open << 1 | (!p->ev.manual && p->ev.signaled);
         for (tt_wait_entry *e = o->wait_head; e; e = e->next) e->pulses = p->pulses;   /* (this process's have had it) */
-        __atomic_store_n(&p->ev.signaled, false, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->ev.signaled, false, __ATOMIC_RELEASE);
     }
     overlay_sync(o, tt_evs(o)->signaled);
     ms_page_unlock(o);
@@ -2695,9 +2735,20 @@ static WINAPI __attribute__((noinline)) bool event_op_shared_locked(tt_object *o
 }
 void tt_event_set(tt_object *o)
 {
+    if (__builtin_expect(!to_stopped && !__atomic_load_n(&o->sh, __ATOMIC_ACQUIRE) &&
+                         __atomic_load_n(&o->u.event.manual, __ATOMIC_RELAXED) &&
+                         __atomic_load_n(&o->u.event.signaled, __ATOMIC_RELAXED) &&
+                         o != __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED), 0)) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* Dekker pair with wait_core entry_link */
+        if (__atomic_load_n(&o->u.event.signaled, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&o->wait_head, __ATOMIC_ACQUIRE) == NULL) {
+            __atomic_signal_fence(__ATOMIC_ACQ_REL);
+            if (__builtin_expect(!__atomic_load_n(&o->sh, __ATOMIC_ACQUIRE), 1)) return;
+        }
+    }
     olock(o);
     if (__builtin_expect(o->sh != NULL, 0)) { event_op_shared_locked(o, 0); return; }
-    __atomic_store_n(&o->u.event.signaled, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&o->u.event.signaled, true, __ATOMIC_RELEASE);
     if (o->wait_head) wake_locked(o);
     ounlock(o);
 }
@@ -2705,9 +2756,15 @@ void tt_event_set(tt_object *o)
 void tt_event_set_own(tt_object *o) { to_stopped = true; tt_event_set(o); to_stopped = false; }
 void tt_event_reset(tt_object *o)
 {
+    if (__builtin_expect(!__atomic_load_n(&o->sh, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&o->u.event.signaled, __ATOMIC_ACQUIRE) &&
+                         o != __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED), 1)) {
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        if (__builtin_expect(!__atomic_load_n(&o->sh, __ATOMIC_ACQUIRE), 1)) return;
+    }
     olock(o);
     if (__builtin_expect(o->sh != NULL, 0)) { event_op_shared_locked(o, 1); return; }
-    __atomic_store_n(&o->u.event.signaled, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&o->u.event.signaled, false, __ATOMIC_RELEASE);
     ounlock(o);
 }
 
@@ -2716,7 +2773,7 @@ void tt_event_reset(tt_object *o)
 static WINAPI bool signal_apply_locked(tt_object *o, tt_thread *me, DWORD *err, bool *freed)
 {
     switch (o->type) {
-    case TT_OBJ_EVENT: __atomic_store_n(&tt_evs(o)->signaled, true, __ATOMIC_RELAXED); overlay_sync(o, true); return true;
+    case TT_OBJ_EVENT: __atomic_store_n(&tt_evs(o)->signaled, true, __ATOMIC_RELEASE); overlay_sync(o, true); return true;
     case TT_OBJ_SEMAPHORE: {
         tt_sem_state *s = tt_sms(o);
         if (s->count >= s->max) { *err = ERROR_TOO_MANY_POSTS; return false; }
@@ -3238,7 +3295,14 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
     if (!sig && !skip_try) {
         /* Windows: a queued user APC ends an alertable wait before a signaled object is taken (it stays signaled) */
         if (alertable && apc_pending(me)) { q.signaled = Q_ALERTED; goto done; }
-        if (all) { if (count && (!extra || ms_call_extra(extra))) { all_lock(&al); all_try_locked(&q); all_unlock(&al); } }
+        if (all) {
+            if (count && (!extra || ms_call_extra(extra))) {
+                bool maybe_all = true;
+                for (DWORD i = 0; i < count; i++)
+                    if (!obj_maybe_signaled(objs[i], q.tid)) { maybe_all = false; break; }
+                if (maybe_all) { all_lock(&al); all_try_locked(&q); all_unlock(&al); }
+            }
+        }
         else for (DWORD i = 0; i < count && q.signaled == Q_PENDING; i++) if (obj_maybe_signaled(objs[i], q.tid)) any_try(&q, i);
         if (q.signaled != Q_PENDING) goto done;
         if (alertable) {
@@ -3567,6 +3631,167 @@ TT_BEHIND NTSTATUS wait_ref_behind(HANDLE h, tt_object **o)
     oref_drop(*o);
     return (NTSTATUS)0xC0000022;
 }
+/* Zero-RMW read-only state evaluation for a local, type-stable tt_object at handles[idx]
+ * (H45-SIB-10, H46-RMW-02, H46-RMW-03). Gated on even life_seq seqlock + slot/access/refs
+ * re-verification to prevent cross-type ABA and handle-access TOCTOU. Never dereferences
+ * non-type-stable heap pointers (u.iocp.port, u.file.sock, u.custom.data).
+ * *state_out: 0 = signaled non-consuming, 1 = unsignaled. */
+static TT_AI bool obj_ro_eval(tt_object *o, uint32_t idx, uint32_t seq0, DWORD acc, pid_t tid, bool immediate, int *state_out)
+{
+    if (__builtin_expect(__atomic_load_n(&o->sh, __ATOMIC_ACQUIRE) != NULL, 0)) return false;
+    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) return false;
+    int type = __atomic_load_n(&o->type, __ATOMIC_ACQUIRE);
+    int st = -1;
+    switch (type) {
+    case TT_OBJ_EVENT: {
+        bool sig = __atomic_load_n(&o->u.event.signaled, __ATOMIC_ACQUIRE);
+        bool man = __atomic_load_n(&o->u.event.manual, __ATOMIC_RELAXED);
+        if (sig) { if (man) st = 0; }
+        else if (immediate) st = 1;
+        break;
+    }
+    case TT_OBJ_SEMAPHORE:
+        if (immediate && __atomic_load_n(&o->u.sem.count, __ATOMIC_ACQUIRE) <= 0) st = 1;
+        break;
+    case TT_OBJ_MUTEX:
+        if (immediate) {
+            pid_t ow = __atomic_load_n(&o->u.mutex.owner, __ATOMIC_ACQUIRE);
+            if (ow != 0 && ow != tid) st = 1;
+        }
+        break;
+    case TT_OBJ_IOCP: {
+        uint32_t q = __atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE);
+        if (q != 0) st = 0;
+        else if (immediate) st = 1;
+        break;
+    }
+    case TT_OBJ_PROCESS:
+        if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) st = 0;
+        break;
+    case TT_OBJ_THREAD: {
+        tt_thread *t = __atomic_load_n(&o->u.thread.t, __ATOMIC_ACQUIRE);
+        if (!t) return false;
+        /* Verify life_seq + slot + liveness BEFORE dereferencing type-stable tt_thread* (prevents cross-type union ABA). */
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        if (__builtin_expect(__atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) != seq0 ||
+                             __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE) != o ||
+                             __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) <= 0, 0))
+            return false;
+        int fin = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE);
+        if (fin == 1) st = 0;
+        else if (immediate) st = 1;
+        break;
+    }
+    case TT_OBJ_TIMER: {
+        bool sig = __atomic_load_n(&o->u.timer.st.signaled, __ATOMIC_ACQUIRE);
+        bool man = __atomic_load_n(&o->u.timer.st.manual, __ATOMIC_RELAXED);
+        if (sig) { if (man) st = 0; }
+        else if (immediate) st = 1;
+        break;
+    }
+    default:
+        return false;
+    }
+    if (st < 0) return false;
+    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+    if (__builtin_expect(__atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) != seq0 ||
+                         __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE) != o ||
+                         __atomic_load_n(&handle_access[idx], __ATOMIC_ACQUIRE) != acc ||
+                         __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) <= 0 ||
+                         __atomic_load_n(&o->sh, __ATOMIC_ACQUIRE) != NULL ||
+                         __atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0))
+        return false;
+    *state_out = st;
+    return true;
+}
+
+static TT_AI bool wait_single_ro_fast(HANDLE h, bool immediate, bool alertable, DWORD *out)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (__builtin_expect(v < 4 || v / 4 >= MAX_HANDLES, 0)) return false;
+    tt_thread *me = tt_current();
+    if (__builtin_expect(!me || special_apc_pending(me), 0)) return false;
+    if (alertable && __builtin_expect(apc_pending(me) || alert_pending(me), 0)) return false;
+    uint32_t idx = (uint32_t)(v / 4);
+    tt_object *o = __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!o, 0)) return false;
+    uint32_t seq0 = __atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(seq0 & 1u, 0)) return false;
+    DWORD acc = __atomic_load_n(&handle_access[idx], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(acc && !(acc & 0x100000u /* SYNCHRONIZE */), 0)) return false;
+    int st;
+    if (!obj_ro_eval(o, idx, seq0, acc, me->tid, immediate, &st)) return false;
+    *out = st == 0 ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+    return true;
+}
+
+static WINAPI __attribute__((noinline)) TT_NOSP bool wait_multi_ro_fast(DWORD count, const HANDLE *hs, bool peek_hs, bool all, bool immediate, bool alertable, bool has_extra, DWORD *out)
+{
+    tt_thread *me = tt_current();
+    if (__builtin_expect(!me || special_apc_pending(me), 0)) return false;
+    if (alertable && __builtin_expect(apc_pending(me) || alert_pending(me), 0)) return false;
+    tt_object *objs[64];
+    uint32_t idxs[64];
+    uint32_t seqs[64];
+    DWORD accs[64];
+    int first_sig = -1;
+    bool any_unsig = false;
+    for (DWORD i = 0; i < count; i++) {
+        HANDLE h;
+        if (peek_hs) {
+            void *hv = NULL;
+            if (__builtin_expect(!tt_peek_ptr(&hs[i], &hv), 0)) return false;
+            h = (HANDLE)hv;
+        } else {
+            h = hs[i];
+        }
+        uintptr_t v = (uintptr_t)h;
+        if (__builtin_expect(v < 4 || v / 4 >= MAX_HANDLES, 0)) return false;
+        uint32_t idx = (uint32_t)(v / 4);
+        tt_object *o = __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!o, 0)) return false;
+        uint32_t seq0 = __atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(seq0 & 1u, 0)) return false;
+        DWORD acc = __atomic_load_n(&handle_access[idx], __ATOMIC_ACQUIRE);
+        if (__builtin_expect(acc && !(acc & 0x100000u /* SYNCHRONIZE */), 0)) return false;
+        if (all) {
+            for (DWORD k = 0; k < i; k++)
+                if (__builtin_expect(objs[k] == o, 0)) return false;
+        }
+        int st;
+        if (!obj_ro_eval(o, idx, seq0, acc, me->tid, true, &st)) return false;
+        objs[i] = o;
+        idxs[i] = idx;
+        seqs[i] = seq0;
+        accs[i] = acc;
+        if (st == 0) { if (first_sig < 0) first_sig = (int)i; }
+        else any_unsig = true;
+    }
+    DWORD res;
+    if (all) {
+        if (any_unsig && immediate) res = WAIT_TIMEOUT;
+        else if (!any_unsig && count == 1 && !has_extra) res = WAIT_OBJECT_0;
+        else return false;   /* WaitAll signaled for count > 1 requires simultaneous check under all_lock */
+    } else {
+        if (has_extra) return false;
+        if (first_sig >= 0) res = WAIT_OBJECT_0 + (DWORD)first_sig;
+        else if (immediate) res = WAIT_TIMEOUT;
+        else return false;
+    }
+    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+    for (DWORD i = 0; i < count; i++) {
+        tt_object *o = objs[i];
+        uint32_t idx = idxs[i];
+        if (__builtin_expect(__atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) != seqs[i] ||
+                             __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE) != o ||
+                             __atomic_load_n(&handle_access[idx], __ATOMIC_ACQUIRE) != accs[i] ||
+                             __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) <= 0, 0))
+            return false;
+    }
+    *out = res;
+    return true;
+}
+
 /* the MS ABI core of WaitForMultipleObjects(Ex), NtWaitForMultipleObjects, MsgWaitForMultipleObjects */
 static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, const HANDLE *hs, bool all, DWORD timeout, bool alertable, bool (*extra)(void), bool kernel32)
 {
@@ -3576,6 +3801,10 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
         uintptr_t a = (uintptr_t)hs, bytes = (uintptr_t)count * sizeof(HANDLE);
         if (__builtin_expect(!a || a > UINTPTR_MAX - bytes, 0))
             return ms_wait_fail_nt((NTSTATUS)0xC0000005 /* STATUS_ACCESS_VIOLATION */);
+        DWORD fast_r = 0;
+        if ((!extra || (all && timeout == 0)) &&
+            wait_multi_ro_fast(count, hs, true, all, timeout == 0, alertable, extra != NULL, &fast_r))
+            return fast_r;
     }
     tt_object *objs[64];
     for (DWORD i = 0; i < count; i++) {
@@ -3621,6 +3850,8 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
 /* WaitForSingleObject(Ex): the uncontended paths stay inline and lock one object */
 static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool kernel32)
 {
+    DWORD fast_r;
+    if (wait_single_ro_fast(h, timeout == 0, alertable, &fast_r)) return fast_r;
     tt_object *o = href(h, 0);
     if (!o) {
         if (kernel32) { HANDLE t = std_translate(h); if (t != h) { o = href(t, 0); h = t; } }
@@ -3690,8 +3921,10 @@ static TT_AI NTSTATUS tt_wait_single_nt_any(HANDLE h, bool alertable, const LONG
     if (timeout) {
         NTSTATUS pst = 0;
         if (!tt_probe_read_i64(timeout, &v, &pst)) return pst;
-        prel = nt_timeout_val_to_rel(v, &ts);
     }
+    DWORD fast_r;
+    if (wait_single_ro_fast(h, timeout != NULL && v == 0, alertable, &fast_r)) return (NTSTATUS)fast_r;
+    if (timeout) prel = nt_timeout_val_to_rel(v, &ts);
     LONG_PTR hv = (LONG_PTR)h;
     if (__builtin_expect(hv == -4 || hv == -5 || hv == -6, 0))
         return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE (Win11 26100: token pseudo-handles not valid for wait) */
@@ -3755,8 +3988,11 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
     if (timeout) {
         NTSTATUS pst = 0;
         if (!tt_probe_read_i64(timeout, &v, &pst)) return pst;
-        prel = nt_timeout_val_to_rel(v, &ts);
     }
+    DWORD fast_r = 0;
+    if (wait_multi_ro_fast(count, hs, false, all, timeout != NULL && v == 0, alertable, false, &fast_r))
+        return (NTSTATUS)fast_r;
+    if (timeout) prel = nt_timeout_val_to_rel(v, &ts);
     tt_object *objs[64];
     for (DWORD i = 0; i < count; i++) {
         HANDLE h = hs[i];
@@ -4712,18 +4948,62 @@ static WINAPI __attribute__((noinline, cold)) BOOL ms_bool_fail_nt(NTSTATUS st)
     tt_set_last_nt_error(st);
     return FALSE;
 }
+/* Zero-RMW no-op fast path for local ResetEvent/NtResetEvent/NtClearEvent (op == 1, already
+ * unsignaled) and SetEvent/NtSetEvent (op == 0, already signaled manual-reset with wait_head == NULL)
+ * (H46-RMW-05). Caller must have probed prev (NT) first. */
+static TT_AI bool event_op_noop_fast(HANDLE h, int op, LONG *prev_out)
+{
+    if (op != 0 && op != 1) return false;
+    uintptr_t v = (uintptr_t)h;
+    if (__builtin_expect(v < 4 || v / 4 >= MAX_HANDLES, 0)) return false;
+    uint32_t idx = (uint32_t)(v / 4);
+    tt_object *o = __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!o, 0)) return false;
+    uint32_t seq0 = __atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(seq0 & 1u, 0)) return false;
+    DWORD acc = __atomic_load_n(&handle_access[idx], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(acc && !(acc & 0x2u /* EVENT_MODIFY_STATE */), 0)) return false;
+    if (__builtin_expect(__atomic_load_n(&o->type, __ATOMIC_ACQUIRE) != TT_OBJ_EVENT, 0)) return false;
+    if (__builtin_expect(__atomic_load_n(&o->sh, __ATOMIC_ACQUIRE) != NULL, 0)) return false;
+    if (__builtin_expect(o == __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED), 0)) return false;
+    if (op == 1) {
+        if (__atomic_load_n(&o->u.event.signaled, __ATOMIC_ACQUIRE)) return false;
+    } else {
+        if (!__atomic_load_n(&o->u.event.manual, __ATOMIC_RELAXED) ||
+            !__atomic_load_n(&o->u.event.signaled, __ATOMIC_RELAXED))
+            return false;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* Dekker pair with wait_core entry_link */
+        if (!__atomic_load_n(&o->u.event.signaled, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&o->wait_head, __ATOMIC_ACQUIRE) != NULL)
+            return false;
+    }
+    __atomic_signal_fence(__ATOMIC_ACQ_REL);
+    if (__builtin_expect(__atomic_load_n(&o->life_seq, __ATOMIC_ACQUIRE) != seq0 ||
+                         __atomic_load_n(&handles[idx], __ATOMIC_ACQUIRE) != o ||
+                         __atomic_load_n(&handle_access[idx], __ATOMIC_ACQUIRE) != acc ||
+                         __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) <= 0 ||
+                         __atomic_load_n(&o->sh, __ATOMIC_ACQUIRE) != NULL, 0))
+        return false;
+    if (prev_out) *prev_out = (op == 0) ? 1 : 0;
+    return true;
+}
 /* op: 0 SetEvent, 1 ResetEvent, 2 PulseEvent (satisfies the threads waiting right now, then resets) */
 static TT_AI BOOL event_op(HANDLE h, int op)
 {
+    if (event_op_noop_fast(h, op, NULL)) return TRUE;
     tt_object *o = href(h, TT_OBJ_EVENT);
     if (!o) return ms_bool_fail_nt((NTSTATUS)0xC0000008);
     if (!handle_has_right(h, 0x2u /* EVENT_MODIFY_STATE */)) { oref_drop(o); return ms_bool_fail_nt((NTSTATUS)0xC0000022); }
     olock(o);
     if (__builtin_expect(o->sh != NULL, 0)) event_op_shared_locked(o, op);
     else {
-        __atomic_store_n(&o->u.event.signaled, op != 1, __ATOMIC_RELAXED);
-        if (op != 1 && o->wait_head) wake_locked(o);
-        if (op == 2) __atomic_store_n(&o->u.event.signaled, false, __ATOMIC_RELAXED);
+        if (op == 2) {
+            __atomic_store_n(&o->u.event.signaled, false, __ATOMIC_RELEASE);
+            if (o->wait_head) wake_pulse_locked(o);
+        } else {
+            __atomic_store_n(&o->u.event.signaled, op == 0, __ATOMIC_RELEASE);
+            if (op == 0 && o->wait_head) wake_locked(o);
+        }
         ounlock(o);
     }
     oref_drop(o);
@@ -4895,6 +5175,11 @@ static TT_AI NTSTATUS tt_nt_event_op_any(HANDLE h, int op, LONG *prev)
 {
     NTSTATUS pst = 0;
     if (prev && __builtin_expect(!tt_probe_write_aligned(prev, sizeof(LONG), 4, &pst), 0)) return pst;
+    LONG prev_val = 0;
+    if (event_op_noop_fast(h, op, prev ? &prev_val : NULL)) {
+        if (prev) memcpy(prev, &prev_val, sizeof prev_val);
+        return 0;
+    }
     tt_object *o = href(h, 0);
     if (__builtin_expect(!o, 0)) return ms_nt_bad_handle(h);
     if (__builtin_expect(o->type != TT_OBJ_EVENT, 0)) { oref_drop(o); return (NTSTATUS)0xC0000024; }
@@ -4905,9 +5190,13 @@ static TT_AI NTSTATUS tt_nt_event_op_any(HANDLE h, int op, LONG *prev)
         was = event_op_shared_locked(o, op);
     } else {
         was = o->u.event.signaled;
-        __atomic_store_n(&o->u.event.signaled, op != 1, __ATOMIC_RELAXED);
-        if (op != 1 && o->wait_head) wake_locked(o);
-        if (op == 2) __atomic_store_n(&o->u.event.signaled, false, __ATOMIC_RELAXED);
+        if (op == 2) {
+            __atomic_store_n(&o->u.event.signaled, false, __ATOMIC_RELEASE);
+            if (o->wait_head) wake_pulse_locked(o);
+        } else {
+            __atomic_store_n(&o->u.event.signaled, op == 0, __ATOMIC_RELEASE);
+            if (op == 0 && o->wait_head) wake_locked(o);
+        }
         overlay_sync(o, o->u.event.signaled);
         ounlock(o);
     }
@@ -5366,7 +5655,7 @@ static int64_t timer_period_ns(tt_object *o)
 static void timer_expire_locked(tt_object *o, int64_t now)
 {
     tt_timer_state *s = tt_tms(o);
-    __atomic_store_n(&s->signaled, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->signaled, true, __ATOMIC_RELEASE);
     s->fires++;
     int64_t pns = timer_period_ns(o);
     if (pns > 0) {   /* drift-free: from the previous due time */
@@ -5403,7 +5692,7 @@ static WINAPI __attribute__((noinline)) int64_t timer_look(tt_object *o, uint32_
             /* the first one was for a waiter (a busy one), the others are still to be had. Not when this thread was suspended in its wait
              * meanwhile: nobody took the first one, so they are one signal (a stop cannot come under the lock) */
             if (missed && !s->signaled && tt_stops == stops) {
-                __atomic_store_n(&s->signaled, true, __ATOMIC_RELAXED);
+                __atomic_store_n(&s->signaled, true, __ATOMIC_RELEASE);
                 tt_obj_wake_locked(o);
             }
         }
@@ -5801,19 +6090,20 @@ static void wcp_wait_fired(tt_wcp *w)
     pthread_mutex_unlock(&w->lock);
     tt_futex_wait(&w->state, (uint32_t)WCP_FIRING_WAITED, NULL);
 }
-static WINAPI __attribute__((noinline, cold)) void wcp_wake_entry_locked(tt_object *o, tt_wait_entry *e)
+static WINAPI __attribute__((noinline, cold)) bool wcp_wake_entry_locked(tt_object *o, tt_wait_entry *e, bool pulse)
 {
     tt_wcp *w = (tt_wcp *)((uintptr_t)e->q & ~(uintptr_t)1u);
-    if (!obj_signaled(o, 0)) return;
+    if (!pulse && !obj_signaled(o, 0)) return false;
     uint32_t exp = WCP_WAITING;
     if (!__atomic_compare_exchange_n(&w->state, &exp, (uint32_t)WCP_FIRING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return;
-    satisfy(o, 0, NULL);
+        return false;
+    if (!pulse) satisfy(o, 0, NULL);
     entry_unlink(o, e);
     w->pend_next = NULL;
     if (pend_wcp_tail) pend_wcp_tail->pend_next = w;
     else pend_wcp_head = w;
     pend_wcp_tail = w;
+    return true;
 }
 static WINAPI __attribute__((noinline, cold)) void flush_wcp_list(void)
 {
@@ -6286,6 +6576,7 @@ static WINAPI BOOL tt_TryEnterCriticalSection(CRITICAL_SECTION *cs)
     if (__builtin_expect(!cs, 0)) { ms_bad_param(); return FALSE; }
     DWORD tid = cur_tid();
     if ((DWORD)(uintptr_t)__atomic_load_n(&cs->OwningThread, __ATOMIC_RELAXED) == tid) { __atomic_store_n(&cs->RecursionCount, cs->RecursionCount + 1, __ATOMIC_RELAXED); return TRUE; }
+    if (__atomic_load_n(CS_FUTEX(cs), __ATOMIC_RELAXED) != 0) return FALSE;
     uint32_t z = 0;
     if (!__atomic_compare_exchange_n(CS_FUTEX(cs), &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return FALSE;
     cs_take(cs, tid);
@@ -6362,7 +6653,8 @@ static WINAPI NTSTATUS tt_EnterCriticalSection(CRITICAL_SECTION *cs)
     DWORD tid = cur_tid();
     if ((DWORD)(uintptr_t)__atomic_load_n(&cs->OwningThread, __ATOMIC_RELAXED) == tid) { __atomic_store_n(&cs->RecursionCount, cs->RecursionCount + 1, __ATOMIC_RELAXED); return 0; }
     uint32_t c = 0;
-    if (__builtin_expect(!__atomic_compare_exchange_n(CS_FUTEX(cs), &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) {
+    if (__builtin_expect(__atomic_load_n(CS_FUTEX(cs), __ATOMIC_RELAXED) != 0 ||
+                         !__atomic_compare_exchange_n(CS_FUTEX(cs), &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) {
         TT_COLD_CALL(cs_enter_slow, cs, 0);
         cs_take(cs, tid);   /* here and below, not behind the if: the uncontended path needs no stack frame */
         return 0;
@@ -6721,7 +7013,8 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintpt
 static WINAPI TT_NOSP void tt_AcquireSRWLockExclusive(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l, z = 0;
-    if (__builtin_expect(__atomic_compare_exchange_n(s, &z, SRW_EXCL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1))
+    if (__builtin_expect(__atomic_load_n(s, __ATOMIC_RELAXED) == 0 &&
+                         __atomic_compare_exchange_n(s, &z, SRW_EXCL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1))
         return;
     TT_COLD_CALL(srw_acquire_excl_slow, s, 0);
 }
