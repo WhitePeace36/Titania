@@ -593,24 +593,27 @@ const char *canonical_core_family(const std::string &lface)
 /* fontconfig knows a family by exactly this name (or the program added it) */
 GenCache<std::string, bool, 1024> installed_names;
 unsigned installed_generation;
+struct private_ref { size_t idx; bool is_fam; };
 std::unordered_set<std::string> private_family_set;   /* lower(p.family) for installed_family() */
-std::unordered_set<std::string> private_known_set;    /* lower_u(family/sec_family/full) for known_family() */
+std::unordered_map<std::string, std::vector<private_ref>> private_by_name;   /* lower_u(family/sec_family/full) */
 unsigned private_sets_generation;
 static void sync_private_sets_locked()
 {
     if (private_sets_generation == font_generation) return;
     private_family_set.clear();
-    private_known_set.clear();
-    for (const private_font &p : private_fonts) {
+    private_by_name.clear();
+    for (size_t i = 0; i < private_fonts.size(); i++) {
+        const private_font &p = private_fonts[i];
         if (!p.family.empty()) {
             private_family_set.insert(lower(p.family));
-            private_known_set.insert(lower_u(p.family));
+            private_by_name[lower_u(p.family)].push_back({ i, true });
         }
-        if (!p.sec_family.empty()) private_known_set.insert(lower_u(p.sec_family));
+        if (!p.sec_family.empty()) private_by_name[lower_u(p.sec_family)].push_back({ i, true });
         if (!p.full.empty()) {
             std::string lf = lower_u(p.full);
-            private_known_set.insert(trunc_utf8_wchars(lf, 31));
-            private_known_set.insert(std::move(lf));
+            std::string lf31 = trunc_utf8_wchars(lf, 31);
+            if (lf31 != lf) private_by_name[lf31].push_back({ i, false });
+            private_by_name[std::move(lf)].push_back({ i, false });
         }
     }
     private_sets_generation = font_generation;
@@ -794,18 +797,27 @@ bool find_file_uncached(const std::string &family, int weight, bool italic, int 
 {
     *mem = nullptr;
     if (!need_char) {   /* the program's fonts: the closest weight, then the right slant */
-        const private_font *best = nullptr; int best_score = 0;
         std::string l = lower_u(family);
-        std::string l31 = trunc_utf8_wchars(l, 31);
-        for (const private_font &p : private_fonts) {
-            std::string pf = lower_u(p.family), ps = lower_u(p.sec_family), pfull = lower_u(p.full);
-            bool fam_hit = (pf == l || pf == l31 || (!ps.empty() && (ps == l || ps == l31)));
-            bool full_hit = (!pfull.empty() && (pfull == l || trunc_utf8_wchars(pfull, 31) == l));
-            if (!fam_hit && !full_hit) continue;
-            int score = abs(p.weight - (weight ? weight : 400)) + (p.italic != italic ? 1000 : 0) + (fam_hit ? 0 : 10);
-            if (!best || score < best_score) { best = &p; best_score = score; }
+        sync_private_sets_locked();
+        if (!l.empty() && !private_by_name.empty()) {
+            const private_font *best = nullptr; int best_score = 0; size_t best_idx = 0;
+            auto consider = [&](const std::string &key, bool fam_only) {
+                auto it = private_by_name.find(key);
+                if (it == private_by_name.end()) return;
+                for (const private_ref &r : it->second) {
+                    if (fam_only && !r.is_fam) continue;
+                    const private_font &p = private_fonts[r.idx];
+                    int score = abs(p.weight - (weight ? weight : 400)) + (p.italic != italic ? 1000 : 0) + (r.is_fam ? 0 : 10);
+                    if (!best || score < best_score || (score == best_score && r.idx < best_idx)) {
+                        best = &p; best_score = score; best_idx = r.idx;
+                    }
+                }
+            };
+            consider(l, false);
+            std::string l31 = trunc_utf8_wchars(l, 31);
+            if (l31 != l) consider(l31, true);
+            if (best) { *path = best->path; *index = best->index; *mem = best->mem; return true; }
         }
-        if (best) { *path = best->path; *index = best->index; *mem = best->mem; return true; }
         if (!l.empty() && find_enum_fullname(l, weight == 0 && !italic, path, index, allow_unlock)) return true;
     }
     std::string req_family = family.substr(!family.empty() && family[0] == '@');   /* the vertical face is in the same file */
@@ -4418,7 +4430,7 @@ static bool known_family(const WCHAR *face)
     if (known_generation != font_generation) { known_names.clear(); known_generation = font_generation; }
     if (bool *hit = known_names.find(l)) return *hit;
     sync_private_sets_locked();
-    bool found = private_known_set.count(l) != 0;
+    bool found = private_by_name.count(l) != 0;
     unsigned gen = font_generation;
     if (!found) {
         std::string fam_copy = u.c_str();
@@ -4811,15 +4823,18 @@ static int add_faces(const char *unix_path, mem_font *mem, bool enumerable, bool
 }
 static int remove_resource(uintptr_t resource)
 {
-    int n = 0;
-    for (size_t i = 0; i < private_fonts.size(); ) {
+    size_t w = 0;
+    for (size_t i = 0; i < private_fonts.size(); i++) {
         private_font &p = private_fonts[i];
-        if (p.resource != resource) { i++; continue; }
-        if (p.mem && !--p.mem->refs) delete p.mem;
-        private_fonts.erase(private_fonts.begin() + (long)i);
-        n++;
+        if (p.resource == resource) {
+            if (p.mem && !--p.mem->refs) delete p.mem;
+            continue;
+        }
+        if (w != i) private_fonts[w] = std::move(p);
+        w++;
     }
-    if (n) font_generation++;
+    int n = (int)(private_fonts.size() - w);
+    if (n) { private_fonts.resize(w); font_generation++; }
     return n;
 }
 /* a font file name: Win11 bare filename order is Fonts -> cwd -> system32 */

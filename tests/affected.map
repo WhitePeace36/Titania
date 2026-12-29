@@ -22068,3 +22068,8 @@ tests/test_h38_p1_probe_winapi_1440.c ^test_h38_p1_probe_winapi_1440\b
 src/cryptxml.cpp                      ^test_h44_p1_scw_cxml_cat_1440\b
 src/wintrust_cat.cpp                  ^test_h44_p1_scw_cxml_cat_1440\b
 tests/test_h44_p1_scw_cxml_cat_1440.c ^test_h44_p1_scw_cxml_cat_1440\b
+# test_p3_gditext_flk_1440: P3 scaling/caps (gdi_text H32-SC-12, file_lock H32-SC-13, shell32_folder SIB-P135-SH32-PIDL)
+src/gdi_text.cpp                      ^test_p3_gditext_flk_1440\b
+src/file_lock.cpp                     ^test_p3_gditext_flk_1440\b
+src/shell32_folder.cpp                ^test_p3_gditext_flk_1440\b
+tests/test_p3_gditext_flk_1440.c      ^test_p3_gditext_flk_1440\b
