@@ -400,7 +400,7 @@ static void test_h27_core_04_fiber_fls_unwind(void)
     ConvertFiberToThread();
 }
 
-/* ---- H27-CORE-05: NtContinue / NtContinueEx debug-reg-only returns STATUS_SUCCESS (0) ---- */
+/* ---- H27-CORE-05: NtContinue / NtContinueEx debug-reg-only returns Win11 26100 status (0 on x64, 1 on WOW64 x86) ---- */
 static void test_h27_core_05_ntcontinue_dr_only(HMODULE nt)
 {
     fn_NtContinue pCont = (fn_NtContinue)(void *)GetProcAddress(nt, "NtContinue");
@@ -408,15 +408,16 @@ static void test_h27_core_05_ntcontinue_dr_only(HMODULE nt)
     CHECK(pCont && pContEx, "NtContinue/NtContinueEx missing");
     if (!pCont || !pContEx) return;
 
+    const NTSTATUS_ want = sizeof(void *) == 8 ? 0 : 1;
     CONTEXT ctx;
     memset(&ctx, 0, sizeof ctx);
     ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     NTSTATUS_ st1 = pCont(&ctx, FALSE);
-    CHECK(st1 == 0, "NtContinue(CONTEXT_DEBUG_REGISTERS) got 0x%08lx (expected 0)", (unsigned long)st1);
+    CHECK(st1 == want, "NtContinue(CONTEXT_DEBUG_REGISTERS) got 0x%08lx (expected 0x%08lx)", (unsigned long)st1, (unsigned long)want);
 
     ctx.ContextFlags = 0x10u;
     NTSTATUS_ st2 = pContEx(&ctx, NULL);
-    CHECK(st2 == 0, "NtContinueEx(0x10) got 0x%08lx (expected 0)", (unsigned long)st2);
+    CHECK(st2 == want, "NtContinueEx(0x10) got 0x%08lx (expected 0x%08lx)", (unsigned long)st2, (unsigned long)want);
 }
 
 /* ---- H27-CORE-06: NtAllocateVirtualMemoryEx accepts MEM_RESET_UNDO ---- */

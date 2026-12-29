@@ -575,6 +575,7 @@ void w32_load(void);
 
 /* a Windows thread that can be joined (filters' streaming threads call into application objects) */
 HANDLE thread_start(void (*fn)(void *), void *ctx);
+void thread_wait(HANDLE h);
 void thread_join(HANDLE h);
 /* waits on `cond` for at most `ms` */
 void cond_wait_ms(pthread_cond_t *cond, pthread_mutex_t *lock, DWORD ms);

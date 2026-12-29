@@ -252,7 +252,7 @@ static inline uint16_t tt_upnp_test_ssdp_port()
     char v[32] = {};
     if (ev && *ev) {
         snprintf(v, sizeof v, "%s", ev);
-    } else if (tt_teb()) {
+    } else if (tt_thread_has_teb()) {
         typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
         gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
         DWORD n = gev ? gev("TITANIA_TEST_SSDP_PORT", v, sizeof v) : 0;

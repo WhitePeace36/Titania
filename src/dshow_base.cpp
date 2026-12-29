@@ -289,14 +289,19 @@ HANDLE thread_start(void (*fn)(void *), void *ctx)
     if (!h) delete t;
     return h;
 }
-void thread_join(HANDLE h)
+void thread_wait(HANDLE h)
 {
     if (!h) return;
-    tt::UnwindUndo u(h, [](void *p) { w32.CloseHandle((HANDLE)p); });
     /* the thread itself dropped the last reference: it ends after returning */
     if (!tt_process_only_exiter() && (!w32.GetThreadId || w32.GetThreadId(h) != w32.GetCurrentThreadId()))
         while (w32.WaitForSingleObject(h, 10) == 0x102 /* WAIT_TIMEOUT */ && !tt_process_only_exiter())
             tt::answer_sent_messages();   /* it delivers to the program */
+}
+void thread_join(HANDLE h)
+{
+    if (!h) return;
+    tt::UnwindUndo u(h, [](void *p) { w32.CloseHandle((HANDLE)p); });
+    thread_wait(h);
     u.end();
     w32.CloseHandle(h);
 }

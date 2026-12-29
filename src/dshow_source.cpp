@@ -1065,7 +1065,7 @@ public:
             pthread_cond_broadcast(&q_cond_);
             pthread_mutex_unlock(&q_lock_);
         }
-        /* Clear each handle only after thread_join returns so SEH unwind inside message pumping never leaks live threads. */
+        /* Wait without closing on SEH unwind: keep each handle open in demux_/o->thread_ until thread_wait returns. */
         for (;;) {
             HANDLE h = nullptr;
             {
@@ -1076,10 +1076,14 @@ public:
                 }
             }
             if (!h) break;
-            thread_join(h);
-            tt::ScopedLock l(lock_);
-            if (demux_ == h) demux_ = nullptr;
-            else for (auto *o : outs_) if (o->thread_ == h) { o->thread_ = nullptr; break; }
+            thread_wait(h);
+            bool own = false;
+            {
+                tt::ScopedLock l(lock_);
+                if (demux_ == h) { demux_ = nullptr; own = true; }
+                else for (auto *o : outs_) if (o->thread_ == h) { o->thread_ = nullptr; own = true; break; }
+            }
+            if (own) w32.CloseHandle(h);
         }
         {
             tt::ScopedLock l(lock_);

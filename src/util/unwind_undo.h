@@ -58,6 +58,7 @@ static inline __attribute__((always_inline)) void tt_undo_left_below(void)
     if (__builtin_expect(tt_undos.top != tt_undos.e, 0)) tt_undo_left_slow((uintptr_t)__builtin_frame_address(0));
 }
 #if !TT_64
+namespace tt_process { extern __thread tt_thread *bound_thread; }
 extern "C" __attribute__((cdecl, visibility("hidden"))) int tt_undo_record_handler(void *, void *, void *, void *);   /* seh32.cpp */
 /* e came off the list and its call is over: whatever still names its record names what follows it. below: so is all below the record */
 extern "C" __attribute__((visibility("hidden"))) void tt_undo_unlink(const tt_undo_list::entry *e, bool below);
@@ -126,9 +127,9 @@ public:
         void *obj;
         if constexpr (std::is_invocable_v<Obj &>) obj = get(); else obj = get;
 #if !TT_64
-        uintptr_t next = tt_undo_chain();
+        uintptr_t next = (record && __builtin_expect(tt_process::bound_thread != nullptr, 1)) ? tt_undo_chain() : 0;
         rec_[1] = (uintptr_t)tt_undo_record_handler; rec_[2] = (uintptr_t)__builtin_frame_address(0);
-        if (!record || __builtin_expect(next <= (uintptr_t)this, 0)) next = 0;
+        if (__builtin_expect(next <= (uintptr_t)this, 0)) next = 0;
         rec_[0] = next;
 #endif
         if (__builtin_expect(t != nullptr, 1)) {

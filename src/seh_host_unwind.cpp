@@ -408,6 +408,7 @@ extern "C" void tt_undo_take(unsigned i, [[maybe_unused]] bool below)
  * one frame go back in the wrong order.) true: one ran */
 static bool undo_left(uintptr_t sp, uintptr_t self)
 {
+    if (!tt_thread_has_teb()) return false;
     const uint8_t *teb = (const uint8_t *)tt_teb();
     if (!teb) return false;
     uintptr_t lo = tt_low_in_room(tt_stack_low(teb)), hi = *(const uintptr_t *)(teb + TEB_StackBase);
