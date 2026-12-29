@@ -7738,9 +7738,9 @@ static bool dev_resolve_aqs_prop(const std::u16string &raw, DevPropKey_ &key, Aq
     return false;
 }
 
-struct AqsExpr {
+struct AqsNode {
     enum Kind { All, Or, And, Not, Pred } kind = All;
-    std::unique_ptr<AqsExpr> lhs, rhs;
+    uint32_t lhs = 0, rhs = 0;
     enum Op { Eq, Ne, Lt, Gt } op = Eq;
     enum RhsKind { Empty, Bool, Guid, String } rhs_kind = Empty;
     DevPropKey_ prop_key{};
@@ -7749,45 +7749,85 @@ struct AqsExpr {
     GUID gval{};
     std::u16string sval;
 
-    bool eval(const DevObject_ &obj) const
+    bool eval_pred(const DevObject_ &obj) const
     {
-        switch (kind) {
-        case All: return true;
-        case Or:  return lhs->eval(obj) || rhs->eval(obj);
-        case And: return lhs->eval(obj) && rhs->eval(obj);
-        case Not: return !lhs->eval(obj);
-        case Pred: {
-            const DevProperty_ *found = nullptr;
-            for (ULONG i = 0; i < obj.cPropertyCount; i++) {
-                if (dev_key_eq(obj.pProperties[i].CompKey.Key, prop_key)) { found = &obj.pProperties[i]; break; }
-            }
-            bool present = found && found->Type != 0 && found->Buffer && found->BufferSize > 0;
-            if (rhs_kind == Empty) return (op == Eq) ? !present : present;
-            if (!present) return (op == Ne);
-            if (rhs_kind == Bool) {
-                bool v = (found->Type == 17 /* DEVPROP_TYPE_BOOLEAN */) && (*(const uint8_t *)found->Buffer != 0);
-                return (op == Eq) ? (v == bval) : (op == Ne) ? (v != bval) : false;
-            }
-            if (rhs_kind == Guid) {
-                if (op == Lt || op == Gt) return false;
-                if (found->Type != 13 /* DEVPROP_TYPE_GUID */ || found->BufferSize < sizeof(GUID)) return (op == Ne);
-                GUID g{}; memcpy(&g, found->Buffer, sizeof(GUID));
-                bool eq = (memcmp(&g, &gval, sizeof(GUID)) == 0);
-                return (op == Eq) ? eq : !eq;
-            }
-            if (rhs_kind == String) {
-                if ((found->Type != 18 && found->Type != 19) || found->BufferSize < 2) return (op == Ne);
-                size_t chars = found->BufferSize / 2;
-                const char16_t *w = (const char16_t *)found->Buffer;
-                while (chars > 0 && w[chars - 1] == 0) --chars;
-                std::u16string sv(w, chars);
-                bool eq = (tt_u16_icmp(sv, sval) == 0);
-                return (op == Eq) ? eq : (op == Ne) ? !eq : false;
-            }
-            return false;
+        const DevProperty_ *found = nullptr;
+        for (ULONG i = 0; i < obj.cPropertyCount; i++) {
+            if (dev_key_eq(obj.pProperties[i].CompKey.Key, prop_key)) { found = &obj.pProperties[i]; break; }
         }
+        bool present = found && found->Type != 0 && found->Buffer && found->BufferSize > 0;
+        if (rhs_kind == Empty) return (op == Eq) ? !present : present;
+        if (!present) return (op == Ne);
+        if (rhs_kind == Bool) {
+            bool v = (found->Type == 17 /* DEVPROP_TYPE_BOOLEAN */) && (*(const uint8_t *)found->Buffer != 0);
+            return (op == Eq) ? (v == bval) : (op == Ne) ? (v != bval) : false;
+        }
+        if (rhs_kind == Guid) {
+            if (op == Lt || op == Gt) return false;
+            if (found->Type != 13 /* DEVPROP_TYPE_GUID */ || found->BufferSize < sizeof(GUID)) return (op == Ne);
+            GUID g{}; memcpy(&g, found->Buffer, sizeof(GUID));
+            bool eq = (memcmp(&g, &gval, sizeof(GUID)) == 0);
+            return (op == Eq) ? eq : !eq;
+        }
+        if (rhs_kind == String) {
+            if ((found->Type != 18 && found->Type != 19) || found->BufferSize < 2) return (op == Ne);
+            size_t chars = found->BufferSize / 2;
+            const char16_t *w = (const char16_t *)found->Buffer;
+            while (chars > 0 && w[chars - 1] == 0) --chars;
+            std::u16string sv;
+            if (!tt::try_str_reset_resize(sv, chars)) return false;
+            if (chars) memcpy(sv.data(), w, chars * sizeof(char16_t));
+            bool eq = (tt_u16_icmp(sv, sval) == 0);
+            return (op == Eq) ? eq : (op == Ne) ? !eq : false;
         }
         return false;
+    }
+};
+
+/* Flat arena-backed AQS AST: zero recursion in parse, eval, or destruction (no artificial node/depth caps). */
+struct AqsExpr {
+    std::vector<AqsNode> nodes;
+    uint32_t root = 0;
+
+    bool eval(const DevObject_ &obj) const
+    {
+        if (nodes.empty() || root >= nodes.size()) return true;
+        struct Frame { uint32_t idx; uint8_t stage; };
+        std::vector<Frame> st;
+        if (!tt::try_vec_grow(st, 1)) return false;
+        st.push_back({ root, 0 });
+        bool val = false;
+        while (!st.empty()) {
+            Frame f = st.back();
+            st.pop_back();
+            const AqsNode &n = nodes[f.idx];
+            if (n.kind == AqsNode::All) {
+                val = true;
+            } else if (n.kind == AqsNode::Pred) {
+                val = n.eval_pred(obj);
+            } else if (n.kind == AqsNode::Not) {
+                if (f.stage == 0) {
+                    if (!tt::try_vec_grow(st, st.size() + 2)) return false;
+                    st.push_back({ f.idx, 1 });
+                    st.push_back({ n.lhs, 0 });
+                } else {
+                    val = !val;
+                }
+            } else if (n.kind == AqsNode::Or || n.kind == AqsNode::And) {
+                if (f.stage == 0) {
+                    if (!tt::try_vec_grow(st, st.size() + 2)) return false;
+                    st.push_back({ f.idx, 1 });
+                    st.push_back({ n.lhs, 0 });
+                } else {
+                    bool short_circuit = (n.kind == AqsNode::Or) ? val : !val;
+                    if (!short_circuit) {
+                        if (!tt::try_vec_grow(st, st.size() + 1)) return false;
+                        st.push_back({ n.rhs, 0 });
+                    }
+                }
+            }
+        }
+        return val;
     }
 };
 
@@ -7800,28 +7840,26 @@ struct AqsParseResult {
 static AqsParseResult parse_aqs_filter(const std::u16string &s)
 {
     AqsParseResult res;
-    if (s.empty()) {
+    auto make_all = [&]() {
         res.expr.reset(new (std::nothrow) AqsExpr());
-        if (!res.expr) res.hr = E_OUTOFMEMORY;
-        return res;
-    }
+        if (!res.expr || !tt::try_vec_grow(res.expr->nodes, 1)) {
+            res.expr.reset();
+            res.hr = E_OUTOFMEMORY;
+            return;
+        }
+        res.expr->nodes.emplace_back();
+        res.expr->root = 0;
+    };
+    if (s.empty()) { make_all(); return res; }
     size_t i = 0;
     auto is_ws = [](char16_t c) { return c == u' ' || c == u'\t' || c == u'\r' || c == u'\n'; };
     auto skip_ws = [&]() { while (i < s.size() && is_ws(s[i])) ++i; };
     skip_ws();
-    if (i >= s.size()) {
-        res.ws_only = true;
-        res.expr.reset(new (std::nothrow) AqsExpr());
-        if (!res.expr) res.hr = E_OUTOFMEMORY;
-        return res;
-    }
+    if (i >= s.size()) { res.ws_only = true; make_all(); return res; }
 
-    auto peek_word = [&]() -> std::u16string {
-        skip_ws();
-        size_t p = i;
-        while (p < s.size() && !is_ws(s[p]) && s[p] != u'(' && s[p] != u')' && s[p] != u':') ++p;
-        return s.substr(i, p - i);
-    };
+    res.expr.reset(new (std::nothrow) AqsExpr());
+    if (!res.expr) { res.hr = E_OUTOFMEMORY; return res; }
+
     auto consume_kw = [&](const char16_t *kw) -> bool {
         skip_ws();
         size_t len = 0; while (kw[len]) ++len;
@@ -7832,143 +7870,189 @@ static AqsParseResult parse_aqs_filter(const std::u16string &s)
         return true;
     };
 
-    bool bad = false;
-    size_t nodes = 0;
-    auto make_node = [&]() -> std::unique_ptr<AqsExpr> {
-        if (++nodes > 1024) { bad = true; return nullptr; }
-        std::unique_ptr<AqsExpr> n(new (std::nothrow) AqsExpr());
-        if (!n) { bad = true; return nullptr; }
-        return n;
+    bool bad = false, oom = false;
+    auto &nodes = res.expr->nodes;
+    auto add_node = [&](AqsNode &&n, uint32_t &idx_out) -> bool {
+        if (nodes.size() >= UINT32_MAX || !tt::try_vec_grow(nodes, nodes.size() + 1)) { oom = true; return false; }
+        idx_out = (uint32_t)nodes.size();
+        nodes.push_back(std::move(n));
+        return true;
     };
-    auto parse_pred = [&]() -> std::unique_ptr<AqsExpr> {
+
+    auto parse_pred = [&](uint32_t &idx_out) -> bool {
         skip_ws();
-        if (i >= s.size() || s[i] == u':' || s[i] == u')') { bad = true; return nullptr; }
+        if (i >= s.size() || s[i] == u':' || s[i] == u')') { bad = true; return false; }
         size_t pstart = i;
         while (i < s.size() && !is_ws(s[i]) && s[i] != u':' && s[i] != u'(' && s[i] != u')') ++i;
-        std::u16string pname = s.substr(pstart, i - pstart);
+        std::u16string pname;
+        if (!tt::try_str_reset_resize(pname, i - pstart)) { oom = true; return false; }
+        if (i > pstart) memcpy(pname.data(), s.data() + pstart, (i - pstart) * sizeof(char16_t));
         DevPropKey_ pkey{};
         AqsPropType ptype = AqsPropType::Unknown;
-        if (pname.empty() || !dev_resolve_aqs_prop(pname, pkey, ptype)) { bad = true; return nullptr; }
+        if (pname.empty() || !dev_resolve_aqs_prop(pname, pkey, ptype)) { bad = true; return false; }
 
         skip_ws();
-        if (i >= s.size() || s[i] != u':') { bad = true; return nullptr; }
+        if (i >= s.size() || s[i] != u':') { bad = true; return false; }
         ++i;
-        AqsExpr::Op op = AqsExpr::Eq;
-        if (i < s.size() && s[i] == u'=') { op = AqsExpr::Eq; ++i; }
-        else if (i + 1 < s.size() && s[i] == u'<' && s[i + 1] == u'>') { op = AqsExpr::Ne; i += 2; }
-        else if (i < s.size() && s[i] == u'-') { op = AqsExpr::Ne; ++i; }
-        else if (i < s.size() && s[i] == 0x2260) { op = AqsExpr::Ne; ++i; }
-        else if (i < s.size() && s[i] == u'<') { op = AqsExpr::Lt; ++i; }
-        else if (i < s.size() && s[i] == u'>') { op = AqsExpr::Gt; ++i; }
+        AqsNode::Op op = AqsNode::Eq;
+        if (i < s.size() && s[i] == u'=') { op = AqsNode::Eq; ++i; }
+        else if (i + 1 < s.size() && s[i] == u'<' && s[i + 1] == u'>') { op = AqsNode::Ne; i += 2; }
+        else if (i < s.size() && s[i] == u'-') { op = AqsNode::Ne; ++i; }
+        else if (i < s.size() && s[i] == 0x2260) { op = AqsNode::Ne; ++i; }
+        else if (i < s.size() && s[i] == u'<') { op = AqsNode::Lt; ++i; }
+        else if (i < s.size() && s[i] == u'>') { op = AqsNode::Gt; ++i; }
         else if (i + 3 <= s.size() && s[i] == u'N' && s[i + 1] == u'O' && s[i + 2] == u'T' &&
                  (i + 3 == s.size() || is_ws(s[i + 3]) || s[i + 3] == u'[' || s[i + 3] == u'"' || s[i + 3] == u'{')) {
-            op = AqsExpr::Ne; i += 3;
+            op = AqsNode::Ne; i += 3;
         } else if (i < s.size() && !is_ws(s[i]) && s[i] != u'[' && s[i] != u'"' && s[i] != u'{') {
-            bad = true; return nullptr;
+            bad = true; return false;
         }
 
         skip_ws();
-        if (i >= s.size() || s[i] == u')' || s[i] == u':') { bad = true; return nullptr; }
-        auto node = make_node();
-        if (!node) return nullptr;
-        node->kind = AqsExpr::Pred;
-        node->op = op;
-        node->prop_key = pkey;
-        node->prop_type = ptype;
+        if (i >= s.size() || s[i] == u')' || s[i] == u':') { bad = true; return false; }
+        AqsNode node;
+        node.kind = AqsNode::Pred;
+        node.op = op;
+        node.prop_key = pkey;
+        node.prop_type = ptype;
 
         if (i + 1 < s.size() && s[i] == u'[' && s[i + 1] == u']') {
             i += 2;
-            node->rhs_kind = AqsExpr::Empty;
+            node.rhs_kind = AqsNode::Empty;
         } else if (s[i] == u'"') {
             ++i;
-            std::u16string v;
+            size_t vs = i;
             bool closed = false;
             while (i < s.size()) {
-                if (s[i] == u'"') { ++i; closed = true; break; }
-                v.push_back(s[i++]);
+                if (s[i] == u'"') { closed = true; break; }
+                ++i;
             }
-            if (!closed || ptype != AqsPropType::String) { bad = true; return nullptr; }
-            node->rhs_kind = AqsExpr::String;
-            node->sval = std::move(v);
+            if (!closed || ptype != AqsPropType::String) { bad = true; return false; }
+            size_t vlen = i - vs;
+            ++i;
+            if (!tt::try_str_reset_resize(node.sval, vlen)) { oom = true; return false; }
+            if (vlen) memcpy(node.sval.data(), s.data() + vs, vlen * sizeof(char16_t));
+            node.rhs_kind = AqsNode::String;
         } else {
             size_t vs = i;
             while (i < s.size() && !is_ws(s[i]) && s[i] != u')' && s[i] != u'(' && s[i] != u':') ++i;
-            std::u16string tok = s.substr(vs, i - vs);
-            if (tok.empty()) { bad = true; return nullptr; }
+            size_t tlen = i - vs;
+            if (tlen == 0) { bad = true; return false; }
+            std::u16string tok;
+            if (!tt::try_str_reset_resize(tok, tlen)) { oom = true; return false; }
+            memcpy(tok.data(), s.data() + vs, tlen * sizeof(char16_t));
             GUID g{};
             if (tt_u16_ascii_ieq(tok, "System.StructuredQueryType.Boolean#True")) {
-                if (ptype != AqsPropType::Bool) { bad = true; return nullptr; }
-                node->rhs_kind = AqsExpr::Bool; node->bval = true;
+                if (ptype != AqsPropType::Bool) { bad = true; return false; }
+                node.rhs_kind = AqsNode::Bool; node.bval = true;
             } else if (tt_u16_ascii_ieq(tok, "System.StructuredQueryType.Boolean#False")) {
-                if (ptype != AqsPropType::Bool) { bad = true; return nullptr; }
-                node->rhs_kind = AqsExpr::Bool; node->bval = false;
+                if (ptype != AqsPropType::Bool) { bad = true; return false; }
+                node.rhs_kind = AqsNode::Bool; node.bval = false;
             } else if (tt_guid_parse_w(tok.data(), tok.size(), &g, TT_GUID_BRACED_ONLY)) {
-                if (ptype != AqsPropType::Guid) { bad = true; return nullptr; }
-                node->rhs_kind = AqsExpr::Guid; node->gval = g;
+                if (ptype != AqsPropType::Guid) { bad = true; return false; }
+                node.rhs_kind = AqsNode::Guid; node.gval = g;
             } else {
-                if (ptype != AqsPropType::String) { bad = true; return nullptr; }
-                node->rhs_kind = AqsExpr::String; node->sval = std::move(tok);
+                if (ptype != AqsPropType::String) { bad = true; return false; }
+                node.rhs_kind = AqsNode::String; node.sval = std::move(tok);
             }
         }
-        return node;
+        return add_node(std::move(node), idx_out);
     };
 
-    auto parse_or = [&](auto &self_or, int depth) -> std::unique_ptr<AqsExpr> {
-        if (depth > 64) { bad = true; return nullptr; }
-        auto parse_not = [&](auto &self_not, int d) -> std::unique_ptr<AqsExpr> {
-            if (d > 64) { bad = true; return nullptr; }
-            skip_ws();
+    enum OpTok : uint8_t { OpLParen, OpOr, OpAnd, OpNot };
+    std::vector<OpTok> ops;
+    std::vector<uint32_t> vals;
+    auto reduce_top = [&]() -> bool {
+        OpTok op = ops.back();
+        ops.pop_back();
+        AqsNode n;
+        if (op == OpNot) {
+            if (vals.empty()) { bad = true; return false; }
+            n.kind = AqsNode::Not;
+            n.lhs = vals.back();
+            vals.pop_back();
+        } else {
+            if (vals.size() < 2) { bad = true; return false; }
+            n.kind = (op == OpAnd) ? AqsNode::And : AqsNode::Or;
+            n.rhs = vals.back(); vals.pop_back();
+            n.lhs = vals.back(); vals.pop_back();
+        }
+        uint32_t idx = 0;
+        if (!add_node(std::move(n), idx)) return false;
+        if (!tt::try_vec_grow(vals, vals.size() + 1)) { oom = true; return false; }
+        vals.push_back(idx);
+        return true;
+    };
+
+    bool expect_operand = true;
+    while (!bad && !oom) {
+        skip_ws();
+        if (expect_operand) {
+            if (i >= s.size()) { bad = true; break; }
             if (consume_kw(u"NOT")) {
-                auto sub = self_not(self_not, d + 1);
-                if (!sub || bad) { bad = true; return nullptr; }
-                auto n = make_node();
-                if (!n) return nullptr;
-                n->kind = AqsExpr::Not; n->lhs = std::move(sub);
-                return n;
-            }
-            if (i < s.size() && s[i] == u'(') {
+                if (!tt::try_vec_grow(ops, ops.size() + 1)) { oom = true; break; }
+                ops.push_back(OpNot);
+            } else if (s[i] == u'(') {
                 ++i;
-                auto sub = self_or(self_or, d + 1);
-                skip_ws();
-                if (!sub || bad || i >= s.size() || s[i] != u')') { bad = true; return nullptr; }
+                if (!tt::try_vec_grow(ops, ops.size() + 1)) { oom = true; break; }
+                ops.push_back(OpLParen);
+            } else {
+                uint32_t pidx = 0;
+                if (!parse_pred(pidx)) break;
+                if (!tt::try_vec_grow(vals, vals.size() + 1)) { oom = true; break; }
+                vals.push_back(pidx);
+                expect_operand = false;
+            }
+        } else {
+            if (i >= s.size()) break;
+            if (s[i] == u')') {
                 ++i;
-                return sub;
+                while (!ops.empty() && ops.back() != OpLParen) {
+                    if (!reduce_top()) break;
+                }
+                if (bad || oom) break;
+                if (ops.empty()) { bad = true; break; }
+                ops.pop_back();
+            } else if (consume_kw(u"OR")) {
+                while (!ops.empty() && ops.back() != OpLParen) {
+                    if (!reduce_top()) break;
+                }
+                if (bad || oom) break;
+                if (!tt::try_vec_grow(ops, ops.size() + 1)) { oom = true; break; }
+                ops.push_back(OpOr);
+                expect_operand = true;
+            } else {
+                (void)consume_kw(u"AND");
+                while (!ops.empty() && (ops.back() == OpNot || ops.back() == OpAnd)) {
+                    if (!reduce_top()) break;
+                }
+                if (bad || oom) break;
+                if (!tt::try_vec_grow(ops, ops.size() + 1)) { oom = true; break; }
+                ops.push_back(OpAnd);
+                expect_operand = true;
             }
-            return parse_pred();
-        };
-        auto parse_and = [&](int d) -> std::unique_ptr<AqsExpr> {
-            auto left = parse_not(parse_not, d + 1);
-            if (!left || bad) return nullptr;
-            for (;;) {
-                skip_ws();
-                if (i >= s.size() || s[i] == u')') break;
-                if (peek_word() == u"OR") break;
-                consume_kw(u"AND");
-                auto right = parse_not(parse_not, d + 1);
-                if (!right || bad) { bad = true; return nullptr; }
-                auto n = make_node();
-                if (!n) return nullptr;
-                n->kind = AqsExpr::And; n->lhs = std::move(left); n->rhs = std::move(right);
-                left = std::move(n);
-            }
-            return left;
-        };
-        auto left = parse_and(depth + 1);
-        if (!left || bad) return nullptr;
-        while (consume_kw(u"OR")) {
-            auto right = parse_and(depth + 1);
-            if (!right || bad) { bad = true; return nullptr; }
-            auto n = make_node();
-            if (!n) return nullptr;
-            n->kind = AqsExpr::Or; n->lhs = std::move(left); n->rhs = std::move(right);
-            left = std::move(n);
         }
-        return left;
-    };
-
-    res.expr = parse_or(parse_or, 0);
+    }
+    if (!bad && !oom) {
+        if (expect_operand) {
+            bad = true;
+        } else {
+            while (!ops.empty()) {
+                if (ops.back() == OpLParen) { bad = true; break; }
+                if (!reduce_top()) break;
+            }
+        }
+    }
     skip_ws();
-    if (bad || !res.expr || i != s.size()) { res.hr = E_INVALIDARG; res.expr.reset(); }
+    if (oom) {
+        res.hr = E_OUTOFMEMORY;
+        res.expr.reset();
+    } else if (bad || vals.size() != 1 || i != s.size()) {
+        res.hr = E_INVALIDARG;
+        res.expr.reset();
+    } else {
+        res.expr->root = vals[0];
+    }
     return res;
 }
 
@@ -8202,6 +8286,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         DWORD worker_tid = 0;
         bool worker_ready = false;
         int32_t worker_cb_active = 0;
+        DWORD worker_cb_tid = 0;
         int32_t status = 0; /* Created */
         bool stop_req = false;
         bool destroyed = false;
@@ -8328,20 +8413,35 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         snap_u.end();
         delete snap;
     }
+    static void abort_start_plain(void *p)
+    {
+        if (!p) return;
+        Core *c = static_cast<Core *>(p);
+        tt::PlainLock l(c->mu);
+        c->stop_req = true;
+        c->worker_ready = true;
+        if (c->status == 1) c->status = 4; /* Stopped */
+        pthread_cond_broadcast(&c->cv);
+    }
     static void end_worker_cb_plain(void *p)
     {
         if (!p) return;
         Core *c = static_cast<Core *>(p);
         tt::PlainLock l(c->mu);
+        c->worker_cb_tid = 0;
         __atomic_store_n(&c->worker_cb_active, 0, __ATOMIC_RELEASE);
         pthread_cond_broadcast(&c->cv);
     }
     static void fire_with_self(Core *core, std::vector<HandlerEntry> Core::*member, tt::IInspectable *arg)
     {
+        typedef DWORD (WINAPI *gtid_fn)(void);
+        auto pGTID = (gtid_fn)tt_builtin_lookup("kernel32", "GetCurrentThreadId");
+        DWORD me = pGTID ? pGTID() : 0;
         tt::UnwindUndo cb_undo(nullptr, end_worker_cb_plain, true);
         {
             tt::ScopedLock l(core->mu);
             if (core->destroyed) return;
+            core->worker_cb_tid = me;
             __atomic_store_n(&core->worker_cb_active, 1, __ATOMIC_RELEASE);
             cb_undo.held(core);
         }
@@ -8355,6 +8455,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         }
         {
             tt::ScopedLock l(core->mu);
+            core->worker_cb_tid = 0;
             __atomic_store_n(&core->worker_cb_active, 0, __ATOMIC_RELEASE);
             pthread_cond_broadcast(&core->cv);
             cb_undo.end();
@@ -8371,7 +8472,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         /* Wait for Start() to publish worker_thread/worker_tid before running callbacks */
         {
             tt::ScopedLock l(core->mu);
-            while (!core->worker_ready && !core->destroyed && !tt_process_only_exiter())
+            while (!core->worker_ready && !core->stop_req && !core->destroyed && !tt_process_only_exiter())
                 tt_cond_wait_look(&core->cv, &core->mu);
         }
 
@@ -8522,7 +8623,7 @@ public:
                 DWORD me = pGTID ? pGTID() : 0;
                 tt::ScopedLock l(c->mu);
                 while (__atomic_load_n(&c->worker_cb_active, __ATOMIC_ACQUIRE) &&
-                       c->worker_tid != me && !tt_process_only_exiter())
+                       c->worker_cb_tid != me && !tt_process_only_exiter())
                     tt_cond_wait_look(&c->cv, &c->mu);
             }
             c->release();
@@ -8574,6 +8675,7 @@ public:
     {
         HANDLE prev_h = nullptr;
         DWORD prev_tid = 0;
+        tt::UnwindUndo start_undo(nullptr, abort_start_plain, /*at_end=*/true);
         {
             tt::ScopedLock l(core_->mu);
             if (core_->status == 1 || core_->status == 2 || core_->status == 3)
@@ -8586,6 +8688,7 @@ public:
             core_->worker_ready = false;
             core_->status = 1; /* Started */
             core_->stop_req = false;
+            start_undo.held(core_);
         }
         join_worker_handle(prev_h, prev_tid);
         typedef DWORD (WINAPI *gtid_fn)(HANDLE);
@@ -8599,6 +8702,7 @@ public:
             core_->worker_ready = true;
             core_->status = 4;
             pthread_cond_broadcast(&core_->cv);
+            start_undo.end();
             return E_FAIL;
         }
         DWORD tid = pGTID ? pGTID(th) : 0;
@@ -8615,6 +8719,7 @@ public:
                 core_->worker_tid = tid;
             }
             pthread_cond_broadcast(&core_->cv);
+            start_undo.end();
         }
         if (stale_h) join_worker_handle(stale_h, stale_tid);
         return S_OK;
@@ -22464,17 +22569,34 @@ static bool get_local_appdata_u16(std::u16string &out)
     out.clear();
     auto fn = lookup_api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetEnvironmentVariableW");
     if (!fn) return false;
-    WCHAR buf[1024];
-    DWORD n = fn((const WCHAR *)u"LOCALAPPDATA", buf, 1024);
-    if (n == 0 || n >= 1024) return false;
-    out.assign((const char16_t *)buf, n);
+    WCHAR sbo[1024];
+    DWORD n = fn((const WCHAR *)u"LOCALAPPDATA", sbo, 1024);
+    if (n == 0) return false;
+    if (n < 1024) {
+        if (!tt::try_str_reset_resize(out, n)) return false;
+        memcpy(out.data(), sbo, (size_t)n * sizeof(char16_t));
+    } else {
+        std::vector<WCHAR> heap;
+        DWORD cap = n;
+        for (;;) {
+            if (cap >= 0xFFFFFFFEu || !tt::try_vec_grow(heap, (size_t)cap + 1u)) return false;
+            heap.resize((size_t)cap + 1u);
+            n = fn((const WCHAR *)u"LOCALAPPDATA", heap.data(), (DWORD)heap.size());
+            if (n == 0) return false;
+            if (n < (DWORD)heap.size()) {
+                if (!tt::try_str_reset_resize(out, n)) return false;
+                memcpy(out.data(), heap.data(), (size_t)n * sizeof(char16_t));
+                break;
+            }
+            cap = n;
+        }
+    }
     while (!out.empty() && (out.back() == u'\\' || out.back() == u'/')) out.pop_back();
     return !out.empty();
 }
 
-static void cleanup_dir_contents(const std::u16string &dir, int depth)
+static void cleanup_dir_contents(const std::u16string &dir)
 {
-    if (depth > 16) return;
     auto attrs      = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
     auto find_first = lookup_api<HANDLE (WINAPI *)(const WCHAR *, Win32FindDataW_ *)>("kernel32", "FindFirstFileW");
     auto find_next  = lookup_api<BOOL (WINAPI *)(HANDLE, Win32FindDataW_ *)>("kernel32", "FindNextFileW");
@@ -22487,27 +22609,75 @@ static void cleanup_dir_contents(const std::u16string &dir, int depth)
     DWORD da = attrs((const WCHAR *)dir.c_str());
     if (da == 0xFFFFFFFFu || !(da & 0x10u) || (da & 0x400u)) return;
 
-    std::u16string pat = dir + u"\\*";
-    Win32FindDataW_ fd{};
-    HANDLE h = find_first((const WCHAR *)pat.c_str(), &fd);
-    if (h == (HANDLE)(intptr_t)-1) return;
-    do {
-        const char16_t *nm = (const char16_t *)fd.cFileName;
-        if (!is_safe_child_name(nm)) continue;
-        if (fd.dwFileAttributes & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) continue;
-        std::u16string child = dir + u"\\" + nm;
-        DWORD ca = attrs((const WCHAR *)child.c_str());
-        if (ca == 0xFFFFFFFFu || (ca & 0x400u)) continue;
-        if ((fd.dwFileAttributes & 0x10u) || (ca & 0x10u)) {
-            cleanup_dir_contents(child, depth + 1);
-            rm_dir((const WCHAR *)child.c_str());
-        } else {
-            if ((ca & 0x1u /* FILE_ATTRIBUTE_READONLY */) && set_attrs)
-                set_attrs((const WCHAR *)child.c_str(), 0x80u /* FILE_ATTRIBUTE_NORMAL */);
-            del_file((const WCHAR *)child.c_str());
+    /* Explicit heap work-stack removes arbitrarily deep trees with at most one open FindFirst handle. */
+    struct Frame {
+        std::u16string path;
+        bool remove_self = false;
+        bool expanded = false;
+    };
+    std::vector<Frame> stack;
+    if (!tt::try_vec_grow(stack, 1)) return;
+    {
+        Frame root;
+        if (!tt::try_str_reset_resize(root.path, dir.size())) return;
+        memcpy(root.path.data(), dir.data(), dir.size() * sizeof(char16_t));
+        stack.push_back(std::move(root));
+    }
+
+    while (!stack.empty()) {
+        if (stack.back().expanded) {
+            std::u16string done_dir = std::move(stack.back().path);
+            bool rm = stack.back().remove_self;
+            stack.pop_back();
+            if (rm) rm_dir((const WCHAR *)done_dir.c_str());
+            continue;
         }
-    } while (find_next(h, &fd));
-    find_close(h);
+        stack.back().expanded = true;
+        std::u16string cur;
+        if (!tt::try_str_reset_resize(cur, stack.back().path.size())) return;
+        memcpy(cur.data(), stack.back().path.data(), cur.size() * sizeof(char16_t));
+
+        std::u16string pat;
+        size_t pat_len = 0;
+        if (!tt::checked_add(cur.size(), (size_t)2, &pat_len) || !tt::try_str_reset_resize(pat, pat_len)) continue;
+        memcpy(pat.data(), cur.data(), cur.size() * sizeof(char16_t));
+        pat[cur.size()] = u'\\';
+        pat[cur.size() + 1] = u'*';
+
+        Win32FindDataW_ fd{};
+        HANDLE h = find_first((const WCHAR *)pat.c_str(), &fd);
+        if (h == (HANDLE)(intptr_t)-1) continue;
+        std::vector<std::u16string> subdirs;
+        do {
+            const char16_t *nm = (const char16_t *)fd.cFileName;
+            if (!is_safe_child_name(nm)) continue;
+            if (fd.dwFileAttributes & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) continue;
+            size_t nlen = 0;
+            while (nlen < 260 && nm[nlen]) ++nlen;
+            size_t clen = 0;
+            std::u16string child;
+            if (!tt::checked_add(cur.size() + 1, nlen, &clen) || !tt::try_str_reset_resize(child, clen)) continue;
+            memcpy(child.data(), cur.data(), cur.size() * sizeof(char16_t));
+            child[cur.size()] = u'\\';
+            memcpy(child.data() + cur.size() + 1, nm, nlen * sizeof(char16_t));
+            DWORD ca = attrs((const WCHAR *)child.c_str());
+            if (ca == 0xFFFFFFFFu || (ca & 0x400u)) continue;
+            if ((fd.dwFileAttributes & 0x10u) || (ca & 0x10u)) {
+                if (tt::try_vec_grow(subdirs, subdirs.size() + 1))
+                    subdirs.push_back(std::move(child));
+            } else {
+                if ((ca & 0x1u /* FILE_ATTRIBUTE_READONLY */) && set_attrs)
+                    set_attrs((const WCHAR *)child.c_str(), 0x80u /* FILE_ATTRIBUTE_NORMAL */);
+                del_file((const WCHAR *)child.c_str());
+            }
+        } while (find_next(h, &fd));
+        find_close(h);
+
+        for (auto &sub : subdirs) {
+            if (!tt::try_vec_grow(stack, stack.size() + 1)) break;
+            stack.push_back({ std::move(sub), true, false });
+        }
+    }
 }
 
 /* ---- appxdeploymentclient state ---- */
@@ -23043,7 +23213,7 @@ static WINAPI HRESULT tt_appdata_CleanupTemporaryState(void)
         if (!tt_winrt_ext::is_non_reparse_dir(attrs, p_pkg)) continue;
         std::u16string ts = p_pkg + u"\\TempState";
         if (tt_winrt_ext::is_non_reparse_dir(attrs, ts))
-            tt_winrt_ext::cleanup_dir_contents(ts, 0);
+            tt_winrt_ext::cleanup_dir_contents(ts);
     } while (find_next(h, &fd));
     find_close(h);
     return S_OK;

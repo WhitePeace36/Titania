@@ -1557,6 +1557,24 @@ enum DomNodeType : LONG {
     DOM_NODE_DOCUMENT_FRAGMENT = 11,
 };
 
+/* Pre-parsed simple selector for querySelector / querySelectorAll / msMatchesSelector / <style> cache */
+struct ParsedAttrCheck {
+    std::u16string name;
+    bool has_val = false;
+    std::u16string val;
+};
+struct ParsedSimpleSelector {
+    bool has_tag = false;
+    std::u16string tag_upper;
+    std::vector<std::u16string> ids;
+    std::vector<std::u16string> classes;
+    std::vector<ParsedAttrCheck> attrs;
+};
+struct ParsedStyleRule {
+    std::vector<ParsedSimpleSelector> clauses;
+    std::u16string body;
+};
+
 struct DomTree : std::enable_shared_from_this<DomTree> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     IMshtmlDocumentHost *host_ = nullptr; /* non-owning weak ptr, cleared in ~HtmlDocumentObj */
@@ -1568,11 +1586,28 @@ struct DomTree : std::enable_shared_from_this<DomTree> {
     LONG next_unique_num_ = 1;
     size_t node_count_ = 0;
     size_t max_attrs_ = SIZE_MAX;   /* 0 in tt_mshtml_html_to_text (attrs unused for plain-text render) */
-    uint64_t dom_gen_ = 1;          /* bumped on every structural/attribute mutation while mu_ is held */
+    uint64_t dom_gen_ = 1;          /* bumped on every structural/attribute/text mutation while mu_ is held */
     DomNode *root_ = nullptr;     /* strong ref owned by DomTree, detached in teardown */
     std::u16string raw_xmlview_body_; /* preserved verbatim for CLSID_XMLView */
     std::u16string selection_type_ = u"None";
     std::unordered_set<std::u16string> loaded_img_urls_;
+    /* Cached parsed <style> rules + selector bucket index, keyed by dom_gen_ (protected by mu_) */
+    uint64_t style_cache_gen_ = 0;
+    std::vector<ParsedStyleRule> style_rules_;
+    std::unordered_map<std::u16string, std::vector<size_t>> style_by_id_;
+    std::unordered_map<std::u16string, std::vector<size_t>> style_by_class_;
+    std::unordered_map<std::u16string, std::vector<size_t>> style_by_tag_;
+    std::vector<size_t> style_universal_;
+
+    void clear_style_cache_locked()
+    {
+        style_cache_gen_ = 0;
+        style_rules_.clear();
+        style_by_id_.clear();
+        style_by_class_.clear();
+        style_by_tag_.clear();
+        style_universal_.clear();
+    }
 
     DomTree(IMshtmlDocumentHost *host, bool is_xmlview) : host_(host), is_xmlview_(is_xmlview) {}
     ~DomTree();
@@ -2084,6 +2119,7 @@ struct ITypedElemSub {
 
 static std::unique_ptr<ITypedElemSub> create_typed_elem_sub(DomNode *node, const std::u16string &tag_upper);
 static bool element_matches_simple_selector_locked(DomNode *el, const std::u16string &sel);
+static void style_collect_matching_rules_locked(DomTree *tree, DomNode *el, std::vector<std::u16string> &decls_out);
 
 class DomNode final : public IHTMLDOMNode_d {
     std::shared_ptr<DomTree> tree_priv_;
@@ -2101,6 +2137,9 @@ public:
     }
     void store_tree_locked(const std::shared_ptr<DomTree> &t)
     {
+        style_match_tree_ = nullptr;
+        style_match_gen_ = 0;
+        style_match_idxs_.clear();
         pthread_mutex_t &m = dom_tree_bind_mu(this);
         pthread_mutex_lock(&m);
         std::shared_ptr<DomTree> old = tree_priv_;
@@ -2143,6 +2182,9 @@ public:
     std::shared_ptr<CssStyleStore> inline_style_;
     std::shared_ptr<CssStyleStore> runtime_style_;
     bool style_attr_dirty_ = true;
+    const DomTree *style_match_tree_ = nullptr;
+    uint64_t style_match_gen_ = 0;
+    std::vector<size_t> style_match_idxs_;
     std::shared_ptr<EventTargetStore> ev_store_ = tt_mshtml_create_event_store();
     bool script_executed_ = false;
     bool ax_attempted_ = false;
@@ -2537,6 +2579,7 @@ public:
             DomTreeLock _tlk(n_);
             if (n_->type_ == DOM_NODE_TEXT || n_->type_ == DOM_NODE_COMMENT || n_->type_ == DOM_NODE_CDATA_SECTION) {
                 n_->data_ = std::move(s);
+                _tlk->dom_gen_++;
             } else if (n_->type_ == DOM_NODE_ELEMENT || n_->type_ == DOM_NODE_DOCUMENT_FRAGMENT) {
                 for (DomNode *ch : n_->children_) { ch->parent_ = nullptr; drop.push_back(ch); }
                 n_->children_.clear();
@@ -2704,6 +2747,7 @@ public:
             if (!read_bstr_d(v, s)) return E_INVALIDARG;
             DomTreeLock _tlk(n_);
             n_->data_ = std::move(s);
+            _tlk->dom_gen_++;
             _tlk.unlock();
             return S_OK;
         }
@@ -2734,16 +2778,16 @@ public:
                 return E_INVALIDARG;
             }
             std::u16string tail = n_->data_.substr((size_t)offset);
-            n_->data_.resize((size_t)offset);
             DomNode *nn = create_node_locked(_tlk.ptr(), DOM_NODE_TEXT, u"#text", tail);
             if (!nn) { _tlk.unlock(); return E_OUTOFMEMORY; }
+            n_->data_.resize((size_t)offset);
+            _tlk->dom_gen_++;
             if (n_->parent_) {
                 auto &sibs = n_->parent_->children_;
                 auto it = std::find(sibs.begin(), sibs.end(), n_);
                 nn->parent_ = n_->parent_;
                 if (it != sibs.end()) sibs.insert(it + 1, nn);
                 else sibs.push_back(nn);
-                _tlk->dom_gen_++;
                 nn->add_ref(); /* extra ref for caller; parent owns initial ref */
             }
             _tlk.unlock();
@@ -2781,6 +2825,7 @@ public:
             if (!read_bstr_d(str, s)) return E_INVALIDARG;
             DomTreeLock _tlk(n_);
             n_->data_ += s;
+            _tlk->dom_gen_++;
             _tlk.unlock();
             return S_OK;
         }
@@ -2794,6 +2839,7 @@ public:
                 return E_INVALIDARG;
             }
             n_->data_.insert((size_t)offset, s);
+            _tlk->dom_gen_++;
             _tlk.unlock();
             return S_OK;
         }
@@ -2805,6 +2851,7 @@ public:
                 return E_INVALIDARG;
             }
             n_->data_.erase((size_t)offset, (size_t)count);
+            _tlk->dom_gen_++;
             _tlk.unlock();
             return S_OK;
         }
@@ -2818,6 +2865,7 @@ public:
                 return E_INVALIDARG;
             }
             n_->data_.replace((size_t)offset, (size_t)count, s);
+            _tlk->dom_gen_++;
             _tlk.unlock();
             return S_OK;
         }
@@ -2871,6 +2919,7 @@ public:
                 s = s.substr(4, s.size() - 7);
             DomTreeLock _tlk(n_);
             n_->data_ = std::move(s);
+            _tlk->dom_gen_++;
             _tlk.unlock();
             return S_OK;
         }
@@ -3935,34 +3984,8 @@ public:
         {
             DomTreeLock _tlk(n_);
             if (!_tlk) return;
-            if (_tlk->root_ && n_->type_ == DOM_NODE_ELEMENT) {
-                std::vector<DomNode *> st;
-                for (size_t i = _tlk->root_->children_.size(); i > 0; i--)
-                    st.push_back(_tlk->root_->children_[i - 1]);
-                while (!st.empty()) {
-                    DomNode *cur = st.back(); st.pop_back();
-                    if (cur->type_ == DOM_NODE_ELEMENT && cur->name_ == u"STYLE") {
-                        std::u16string dis;
-                        if (!cur->get_attr_locked(u"disabled", dis)) {
-                            std::u16string css = collect_text_locked(cur);
-                            size_t pos = 0;
-                            while (pos < css.size()) {
-                                size_t lb = css.find(u'{', pos);
-                                if (lb == std::u16string::npos) break;
-                                size_t rb = css.find(u'}', lb + 1);
-                                if (rb == std::u16string::npos) break;
-                                std::u16string sel = trim_u16(css.substr(pos, lb - pos));
-                                std::u16string body = css.substr(lb + 1, rb - lb - 1);
-                                if (!sel.empty() && element_matches_simple_selector_locked(n_, sel))
-                                    decls_out.push_back(std::move(body));
-                                pos = rb + 1;
-                            }
-                        }
-                    }
-                    for (size_t i = cur->children_.size(); i > 0; i--)
-                        st.push_back(cur->children_[i - 1]);
-                }
-            }
+            if (_tlk->root_ && n_->type_ == DOM_NODE_ELEMENT)
+                style_collect_matching_rules_locked(_tlk.ptr().get(), n_, decls_out);
             _tlk.unlock();
         }
     };
@@ -4824,6 +4847,7 @@ public:
         if (adj) {
             old_s = adj->data_;
             adj->data_ = nt;
+            _tlk->dom_gen_++;
         } else if (!nt.empty()) {
             DomNode *tn = new (std::nothrow) DomNode(_tlk.ptr(), DOM_NODE_TEXT, u"#text", nt);
             if (!tn) { _tlk.unlock(); return E_OUTOFMEMORY; }
@@ -5574,6 +5598,7 @@ public:
         if (!variant_to_u16(v, s)) return E_INVALIDARG;
         DomTreeLock _tlk(this);
         data_ = std::move(s);
+        _tlk->dom_gen_++;
         _tlk.unlock();
         return S_OK;
     }
@@ -5713,6 +5738,7 @@ void DomTree::detach_host_and_teardown()
     host_ = nullptr;
     old_root = root_;
     root_ = nullptr;
+    clear_style_cache_locked();
     dom_gen_++;
     pthread_mutex_unlock(&mu_);
     if (old_root) old_root->Release();
@@ -6915,20 +6941,6 @@ static bool element_has_class_tokens_locked(DomNode *el, const std::vector<std::
     return true;
 }
 
-/* Pre-parsed simple selector for querySelector / querySelectorAll / msMatchesSelector */
-struct ParsedAttrCheck {
-    std::u16string name;
-    bool has_val = false;
-    std::u16string val;
-};
-struct ParsedSimpleSelector {
-    bool has_tag = false;
-    std::u16string tag_upper;
-    std::vector<std::u16string> ids;
-    std::vector<std::u16string> classes;
-    std::vector<ParsedAttrCheck> attrs;
-};
-
 static bool parse_simple_selector_list_try(const std::u16string &sel_raw, std::vector<ParsedSimpleSelector> &out)
 {
     out.clear();
@@ -7069,6 +7081,175 @@ static bool element_matches_simple_selector_locked(DomNode *el, const std::u16st
 {
     auto clauses = parse_simple_selector_list(sel_raw);
     return element_matches_parsed_selector_locked(el, clauses);
+}
+
+static bool style_bucket_push(std::unordered_map<std::u16string, std::vector<size_t>> &map,
+                              const std::u16string &key, size_t rule_idx)
+{
+    auto it = map.find(key);
+    if (it == map.end()) {
+        size_t need_bytes = 0;
+        if (map.size() + 1u >= map.bucket_count()) {
+            size_t bc = std::max<size_t>(map.bucket_count(), 16u);
+            if (!tt::checked_mul(bc, 3u * sizeof(void *), &need_bytes) || !tt::try_alloc_probe(need_bytes))
+                return false;
+        }
+        std::u16string kcopy;
+        if (!try_u16_assign(kcopy, key.data(), key.size())) return false;
+        auto ins = map.emplace(std::move(kcopy), std::vector<size_t>());
+        it = ins.first;
+    }
+    if (!it->second.empty() && it->second.back() == rule_idx) return true;
+    if (!tt::try_vec_grow(it->second, it->second.size() + 1)) return false;
+    it->second.push_back(rule_idx);
+    return true;
+}
+
+static bool ensure_style_cache_locked(DomTree *tree)
+{
+    if (!tree) return false;
+    if (tree->style_cache_gen_ == tree->dom_gen_) return true;
+    tree->clear_style_cache_locked();
+    if (!tree->root_) {
+        tree->style_cache_gen_ = tree->dom_gen_;
+        return true;
+    }
+    std::vector<DomNode *> st;
+    if (!tt::try_vec_grow(st, tree->root_->children_.size())) return false;
+    for (size_t i = tree->root_->children_.size(); i > 0; i--)
+        st.push_back(tree->root_->children_[i - 1]);
+    while (!st.empty()) {
+        DomNode *cur = st.back(); st.pop_back();
+        if (cur->type_ == DOM_NODE_ELEMENT && cur->name_ == u"STYLE") {
+            if (!cur->has_attr_locked(u"disabled")) {
+                std::u16string css = collect_text_locked(cur);
+                size_t pos = 0;
+                while (pos < css.size()) {
+                    size_t lb = css.find(u'{', pos);
+                    if (lb == std::u16string::npos) break;
+                    size_t rb = css.find(u'}', lb + 1);
+                    if (rb == std::u16string::npos) break;
+                    std::u16string sel_raw;
+                    if (!try_u16_assign(sel_raw, css.data() + pos, lb - pos)) { tree->clear_style_cache_locked(); return false; }
+                    std::vector<ParsedSimpleSelector> clauses;
+                    if (!parse_simple_selector_list_try(sel_raw, clauses)) { tree->clear_style_cache_locked(); return false; }
+                    if (!clauses.empty()) {
+                        ParsedStyleRule rule;
+                        rule.clauses = std::move(clauses);
+                        if (!try_u16_assign(rule.body, css.data() + lb + 1, rb - lb - 1) ||
+                            !tt::try_vec_grow(tree->style_rules_, tree->style_rules_.size() + 1)) {
+                            tree->clear_style_cache_locked();
+                            return false;
+                        }
+                        size_t ridx = tree->style_rules_.size();
+                        tree->style_rules_.push_back(std::move(rule));
+                        for (const auto &c : tree->style_rules_[ridx].clauses) {
+                            bool ok = true;
+                            if (!c.ids.empty()) {
+                                ok = style_bucket_push(tree->style_by_id_, c.ids[0], ridx);
+                            } else if (!c.classes.empty()) {
+                                ok = style_bucket_push(tree->style_by_class_, c.classes[0], ridx);
+                            } else if (c.has_tag) {
+                                ok = style_bucket_push(tree->style_by_tag_, c.tag_upper, ridx);
+                            } else {
+                                if (tree->style_universal_.empty() || tree->style_universal_.back() != ridx) {
+                                    ok = tt::try_vec_grow(tree->style_universal_, tree->style_universal_.size() + 1);
+                                    if (ok) tree->style_universal_.push_back(ridx);
+                                }
+                            }
+                            if (!ok) { tree->clear_style_cache_locked(); return false; }
+                        }
+                    }
+                    pos = rb + 1;
+                }
+            }
+        }
+        if (!cur->children_.empty()) {
+            size_t need = 0;
+            if (!tt::checked_add(st.size(), cur->children_.size(), &need) || !tt::try_vec_grow(st, need)) {
+                tree->clear_style_cache_locked();
+                return false;
+            }
+            for (size_t i = cur->children_.size(); i > 0; i--)
+                st.push_back(cur->children_[i - 1]);
+        }
+    }
+    tree->style_cache_gen_ = tree->dom_gen_;
+    return true;
+}
+
+static void style_collect_matching_rules_locked(DomTree *tree, DomNode *el, std::vector<std::u16string> &decls_out)
+{
+    if (!tree || !el || el->type_ != DOM_NODE_ELEMENT) return;
+    if (!ensure_style_cache_locked(tree) || tree->style_rules_.empty()) return;
+    if (el->style_match_tree_ != tree || el->style_match_gen_ != tree->dom_gen_) {
+        el->style_match_idxs_.clear();
+        std::vector<size_t> cands;
+        auto append_bucket = [&](const std::vector<size_t> &b) -> bool {
+            if (b.empty()) return true;
+            size_t need = 0;
+            if (!tt::checked_add(cands.size(), b.size(), &need) || !tt::try_vec_grow(cands, need)) return false;
+            cands.insert(cands.end(), b.begin(), b.end());
+            return true;
+        };
+        bool ok = append_bucket(tree->style_universal_);
+        if (ok) {
+            auto it = tree->style_by_tag_.find(el->name_);
+            if (it != tree->style_by_tag_.end()) ok = append_bucket(it->second);
+        }
+        if (ok && !tree->style_by_id_.empty()) {
+            if (DomAttr *ia = el->find_attr_locked(u"id")) {
+                auto it = tree->style_by_id_.find(ia->value_locked());
+                if (it != tree->style_by_id_.end()) ok = append_bucket(it->second);
+            }
+        }
+        if (ok && !tree->style_by_class_.empty()) {
+            if (DomAttr *ca = el->find_attr_locked(u"class")) {
+                const std::u16string &cv = ca->value_locked();
+                std::u16string tok;
+                size_t i = 0;
+                while (ok && i < cv.size()) {
+                    while (i < cv.size() && is_html_space(cv[i])) i++;
+                    size_t st = i;
+                    while (i < cv.size() && !is_html_space(cv[i])) i++;
+                    if (i > st) {
+                        if (!try_u16_assign(tok, cv.data() + st, i - st)) { ok = false; break; }
+                        auto it = tree->style_by_class_.find(tok);
+                        if (it != tree->style_by_class_.end()) ok = append_bucket(it->second);
+                    }
+                }
+            }
+        }
+        if (!ok) { el->style_match_tree_ = nullptr; el->style_match_gen_ = 0; return; }
+        if (cands.size() > 1) {
+            std::sort(cands.begin(), cands.end());
+            cands.erase(std::unique(cands.begin(), cands.end()), cands.end());
+        }
+        for (size_t ridx : cands) {
+            if (element_matches_parsed_selector_locked(el, tree->style_rules_[ridx].clauses)) {
+                if (!tt::try_vec_grow(el->style_match_idxs_, el->style_match_idxs_.size() + 1)) {
+                    el->style_match_idxs_.clear();
+                    el->style_match_tree_ = nullptr;
+                    el->style_match_gen_ = 0;
+                    return;
+                }
+                el->style_match_idxs_.push_back(ridx);
+            }
+        }
+        el->style_match_tree_ = tree;
+        el->style_match_gen_ = tree->dom_gen_;
+    }
+    if (!el->style_match_idxs_.empty()) {
+        size_t need = 0;
+        if (!tt::checked_add(decls_out.size(), el->style_match_idxs_.size(), &need) || !tt::try_vec_grow(decls_out, need))
+            return;
+        for (size_t ridx : el->style_match_idxs_) {
+            std::u16string body;
+            const std::u16string &src = tree->style_rules_[ridx].body;
+            if (!try_u16_assign(body, src.data(), src.size())) return;
+            decls_out.push_back(std::move(body));
+        }
+    }
 }
 
 HRESULT WINAPI DomNode::Elem6Sub::msMatchesSelector(BSTR v, VARIANT_BOOL *p)

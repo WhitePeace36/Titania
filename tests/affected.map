@@ -21512,3 +21512,9 @@ src/taskschd.cpp                      ^test_h35_p0_av02_toctou_1440\b
 src/resutils.cpp                      ^test_h35_p0_av02_toctou_1440\b
 src/shell32_pidl.cpp                  ^test_h35_p0_av02_toctou_1440\b
 tests/test_h35_p0_av02_toctou_1440.c  ^test_h35_p0_av02_toctou_1440\b
+
+# test_h34_p1_dom_winrt_inet_1440: Bug Hunt 34+35 P1/P2 (mshtml_dom, winrt_classes_ext, wininet)
+src/mshtml_dom.cpp                    ^test_h34_p1_dom_winrt_inet_1440\b
+src/winrt_classes_ext.cpp             ^test_h34_p1_dom_winrt_inet_1440\b
+src/wininet.cpp                       ^test_h34_p1_dom_winrt_inet_1440\b
+tests/test_h34_p1_dom_winrt_inet_1440.c ^test_h34_p1_dom_winrt_inet_1440\b

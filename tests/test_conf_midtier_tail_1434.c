@@ -930,8 +930,8 @@ static void test_winrt_devices(void)
         if (s1) {
             DevStat1Vtbl *sv = *(DevStat1Vtbl **)s1;
 
-            /* Invalid AQS filters (including >1024 flat AND nodes) must return E_INVALIDARG */
-            HSTRING_T bad1 = NULL, bad2 = NULL, bad_long = NULL;
+            /* Invalid AQS filters must return E_INVALIDARG; valid >1024-node AQS succeeds (H34-SC-08 iterative AST) */
+            HSTRING_T bad1 = NULL, bad2 = NULL, big_aqs = NULL;
             pMkStr(L"   ", 3, &bad1);
             pMkStr(L":= \"foo\"", 8, &bad2);
             void *op = NULL;
@@ -941,7 +941,7 @@ static void test_winrt_devices(void)
                 const WCHAR *term = L"System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True";
                 const WCHAR *sep = L" AND ";
                 size_t tlen = wcslen(term), slen = wcslen(sep);
-                int reps = 600; /* 600 preds + 599 AND nodes = 1199 > 1024 cap */
+                int reps = 600; /* 600 preds + 599 AND nodes = 1199 nodes (no artificial 1024 cap) */
                 size_t total = (size_t)reps * tlen + (size_t)(reps - 1) * slen;
                 WCHAR *big = (WCHAR *)malloc((total + 1) * sizeof(WCHAR));
                 if (big) {
@@ -951,9 +951,11 @@ static void test_winrt_devices(void)
                         memcpy(p, term, tlen * sizeof(WCHAR)); p += tlen;
                     }
                     *p = 0;
-                    pMkStr(big, (UINT32)total, &bad_long);
-                    CHECK(sv->FindAllAsyncAqs(s1, bad_long, &op) == E_INVALIDARG, "FindAllAsyncAqs >1024 nodes");
-                    pDelStr(bad_long);
+                    pMkStr(big, (UINT32)total, &big_aqs);
+                    op = NULL;
+                    CHECK(sv->FindAllAsyncAqs(s1, big_aqs, &op) == S_OK && op != NULL, "FindAllAsyncAqs >1024 nodes");
+                    if (op) ((IUnknown *)op)->lpVtbl->Release((IUnknown *)op);
+                    pDelStr(big_aqs);
                     free(big);
                 }
             }
