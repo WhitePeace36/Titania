@@ -3158,73 +3158,6 @@ static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider_wrap(void **out, const WC
     return tt_BCryptOpenAlgorithmProvider(out, id, impl, flags);
 }
 
-static WINAPI NTSTATUS_ tt_BCryptGetProperty_wrap(void *h, const WCHAR *prop, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
-{
-    size_t plen = 0;
-    if (!flags && prop && res && tt_mem_writable(res, sizeof *res) && tt_safe_cwcsnlen(prop, 256, &plen) && plen > 0) {
-        std::vector<WCHAR> pbuf(plen + 1, 0);
-        memcpy(pbuf.data(), prop, plen * sizeof(WCHAR));
-        const WCHAR *pname = pbuf.data();
-        if (ref<cng_akey> k{ akey_get(h) }) {
-            if (k->kind == AK_MLKEM) {
-                int ps = 0;
-                {
-                    tt::ScopedLock l(k->lock);
-                    ps = k->mlkem_set;
-                }
-                if (is(pname, "ParameterSetName")) {
-                    const char *psn = mlkem_ps_name(ps);
-                    if (!psn) return ST_NOT_SUPPORTED;
-                    return put_wstr(psn, out, cb, res);
-                }
-                if (is(pname, "SignatureLength")) return ST_NOT_SUPPORTED;
-                if (is(pname, "SharedSecretLength")) return put_dword(32u, out, cb, res);
-                if (is(pname, "CipherTextLength") && ps) return put_dword(mlkem_ct_bytes(ps), out, cb, res);
-                if (is(pname, "EncapsulationKeyLength") && ps) return put_dword(mlkem_ek_bytes(ps), out, cb, res);
-                if (is(pname, "DecapsulationKeyLength") && ps) return put_dword(mlkem_dk_bytes(ps), out, cb, res);
-            }
-        }
-    }
-    return tt_BCryptGetProperty(h, prop, out, cb, res, flags);
-}
-
-static WINAPI NTSTATUS_ tt_BCryptSetProperty_wrap(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
-{
-    size_t plen = 0;
-    if (prop && tt_safe_cwcsnlen(prop, 256, &plen) && plen > 0 && !small_handle(h)) {
-        std::vector<WCHAR> pbuf(plen + 1, 0);
-        memcpy(pbuf.data(), prop, plen * sizeof(WCHAR));
-        const WCHAR *pname = pbuf.data();
-        if (is(pname, "ParameterSetName")) {
-            if (ref<cng_akey> k{ akey_get(h) }) {
-                if (flags) return ST_INVALID_PARAMETER;
-                if (!in) return ST_INVALID_PARAMETER;
-                if (cb && (cb > 256 || !tt_mem_readable(in, cb))) return ST_INVALID_PARAMETER;
-                if (!cb && !tt_safe_cwcsnlen((const WCHAR *)in, 128, nullptr)) return ST_INVALID_PARAMETER;
-                int ps = mlkem_parse_ps(prop_str(in, cb));
-                tt::ScopedLock l(k->lock);
-                if (k->kind != AK_MLKEM) return ST_NOT_SUPPORTED;
-                if (k->finalized) return ST_INVALID_HANDLE;
-                if (!ps) return ST_INVALID_PARAMETER;
-                k->mlkem_set = ps;
-                k->bits = ps;
-                return ST_OK;
-            }
-        }
-        if (is(pname, "ECCParameters")) {
-            if (ref<cng_akey> k{ akey_get(h) }) {
-                if (flags) return ST_INVALID_PARAMETER;
-                if (!in || !cb || !tt_mem_readable(in, cb)) return ST_INVALID_PARAMETER;
-                if (!tt::try_alloc_probe(cb)) return ST_NO_MEMORY;
-                std::vector<BYTE> snap(in, in + cb);
-                tt::ScopedLock l(k->lock);
-                return set_ecc_explicit_params(k.get(), snap.data(), cb);
-            }
-        }
-    }
-    return tt_BCryptSetProperty(h, prop, in, cb, flags);
-}
-
 static WINAPI NTSTATUS_ tt_BCryptEncapsulate(void *hKey, BYTE *pbSecretKey, ULONG cbSecretKey, ULONG *pcbSecretKey,
                                              BYTE *pbCipherText, ULONG cbCipherText, ULONG *pcbCipherText, ULONG dwFlags)
 {
@@ -3966,7 +3899,7 @@ static WINAPI LONG tt_SslUnprotectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey,
 static WINAPI NTSTATUS_ bcp_open(void **out, const WCHAR *id, ULONG flags) { return tt_BCryptOpenAlgorithmProvider_wrap(out, id, nullptr, flags); }
 namespace {
 struct bcp_table { USHORT major, minor; void *fn[14]; };
-#define BCP_PROV (void *)bcp_open, (void *)tt_BCryptGetProperty_wrap, (void *)tt_BCryptSetProperty_wrap, (void *)tt_BCryptCloseAlgorithmProvider
+#define BCP_PROV (void *)bcp_open, (void *)tt_BCryptGetProperty, (void *)tt_BCryptSetProperty, (void *)tt_BCryptCloseAlgorithmProvider
 const bcp_table bcp_tables[] = {   /* indexed by kind - 1: the CLS_* order, then 8 = key encapsulation */
     { 1, 0, { BCP_PROV, (void *)tt_BCryptGenerateSymmetricKey, (void *)tt_BCryptEncrypt, (void *)tt_BCryptDecrypt,
               (void *)tt_BCryptImportKey, (void *)tt_BCryptExportKey, (void *)tt_BCryptDuplicateKey, (void *)tt_BCryptDestroyKey } },
@@ -4014,7 +3947,7 @@ extern "C" NTSTATUS tt_bcp_get_interface(int kind, const WCHAR *alg, void **out)
 
 TT_EXPORTS("bcrypt", bcrypt_cng,
     { "BCryptOpenAlgorithmProvider", (void *)tt_BCryptOpenAlgorithmProvider_wrap }, TT_X(BCryptCloseAlgorithmProvider),
-    { "BCryptGetProperty", (void *)tt_BCryptGetProperty_wrap }, { "BCryptSetProperty", (void *)tt_BCryptSetProperty_wrap },
+    TT_X(BCryptGetProperty), TT_X(BCryptSetProperty),
     TT_X(BCryptCreateHash), TT_X(BCryptCreateMultiHash), TT_X(BCryptHashData), TT_X(BCryptFinishHash),
     TT_X(BCryptProcessMultiOperations), { "BCryptDestroyHash", (void *)tt_BCryptDestroyHash_wrap }, TT_X(BCryptDuplicateHash),
     TT_X(BCryptEncapsulate), TT_X(BCryptDecapsulate),
@@ -4072,7 +4005,7 @@ TT_EXPORTS("ncrypt", ncrypt,
     TT_X(SslGetSessionTicketProtectionHeaderSize), TT_X(SslProtectSessionTicket), TT_X(SslUnprotectSessionTicket),
     /* BCRYPT.* forwarders exported by ncrypt.dll on Windows 10.0.26100 (60 exports) */
     { "BCryptOpenAlgorithmProvider", (void *)tt_BCryptOpenAlgorithmProvider_wrap }, TT_X(BCryptCloseAlgorithmProvider),
-    { "BCryptGetProperty", (void *)tt_BCryptGetProperty_wrap }, { "BCryptSetProperty", (void *)tt_BCryptSetProperty_wrap },
+    TT_X(BCryptGetProperty), TT_X(BCryptSetProperty),
     TT_X(BCryptCreateHash), TT_X(BCryptCreateMultiHash), TT_X(BCryptHashData), TT_X(BCryptFinishHash),
     TT_X(BCryptProcessMultiOperations), { "BCryptDestroyHash", (void *)tt_BCryptDestroyHash_wrap }, TT_X(BCryptDuplicateHash),
     TT_X(BCryptEncapsulate), TT_X(BCryptDecapsulate),

@@ -1245,7 +1245,7 @@ struct gai_req {
     ws_addrinfoexw hints; ws_addrinfoexw **result; WSAOV *ov; gai_cb cb; uintptr_t id;
     int64_t timeout_ms;                       /* -1: none */
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; pthread_cond_t c = PTHREAD_COND_INITIALIZER;
-    bool looked_up = false, cancelled = false, abandoned = false, ov_done = false;
+    bool looked_up = false, cancelled = false, abandoned = false, completing = false, cancel_claimed = false, ov_done = false;
     tt::Ref worker;
     int err = 0; ws_addrinfoexw *res = nullptr;
     int refs = 3;                             /* lookup thread, waiter thread, and creator until worker is stored */
@@ -1289,20 +1289,26 @@ static WINAPI DWORD gai_thread(void *p)
         if (now_ns >= 0 && add_ns <= (uint64_t)(std::numeric_limits<int64_t>::max() - now_ns))
             deadline_ns = now_ns + (int64_t)add_ns;
     }
-    int r = 0; ws_addrinfoexw *res = nullptr;
+    int r = 0; ws_addrinfoexw *res = nullptr; ws_addrinfoexw *drop = nullptr;
     {
         tt::ScopedLock lk(q->m);
         for (;;) {
-            if (q->looked_up) { r = q->err; res = q->res; break; }
-            if (q->cancelled || tt_process_is_terminating()) { r = 10111; /* WSA_E_CANCELLED */ q->abandoned = true; break; }
+            if (q->cancelled || tt_process_is_terminating()) {
+                r = 10111; /* WSA_E_CANCELLED */
+                q->abandoned = true;
+                if (q->looked_up) { drop = q->res; q->res = nullptr; }
+                q->completing = true;
+                break;
+            }
+            if (q->looked_up) { r = q->err; res = q->res; q->completing = true; break; }
             if (!tt_cond_wait_look(&q->c, &q->m, deadline_ns)) {
-                if (!q->looked_up && !q->cancelled) { r = WSAETIMEDOUT; q->abandoned = true; break; }
+                if (!q->looked_up && !q->cancelled) { r = WSAETIMEDOUT; q->abandoned = true; q->completing = true; break; }
             }
         }
     }
-    { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
-    /* Fault-safe guest writes + completion fence: GetAddrInfoExCancel waits for ov_done before
-     * returning 0 so the caller can safely free/unmap result and ov immediately after cancel. */
+    if (drop) tt_FreeAddrInfoExW(drop);
+    /* Fault-safe guest writes + completion fence: keep q in gai_pending until ov_done is set so any
+     * concurrent GetAddrInfoExCancel waits for all result/OVERLAPPED writes to finish before returning. */
     tt_nosuspend_enter();
     if (!tt_poke(q->result, res) && res) tt_FreeAddrInfoExW(res);
     tt::Ref ev;
@@ -1324,6 +1330,7 @@ static WINAPI DWORD gai_thread(void *p)
     pthread_cond_broadcast(&q->c);
     pthread_mutex_unlock(&q->m);
     tt_nosuspend_leave();
+    { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
     gai_unref(q);
     if (cb && tt_code_callable((const void *)cb)) { tt::AppCall app; cb((DWORD)r, 0, ov); }
     return 0;
@@ -1403,14 +1410,15 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     pthread_attr_destroy(&a);
     HANDLE th = pr ? nullptr : k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(nullptr, 0, gai_thread, q, 0, nullptr);
     if (!th) {
-        { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
         __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAENOBUFS, __ATOMIC_SEQ_CST);
         tt_ov_wake_if_needed(ov);
         pthread_mutex_lock(&q->m);
         q->abandoned = true;
+        q->completing = true;
         q->ov_done = true;
         pthread_cond_broadcast(&q->c);
         pthread_mutex_unlock(&q->m);
+        { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
         if (pr) gai_unref(q);
         gai_unref(q);
         gai_unref(q);
@@ -1421,6 +1429,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
         tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
         pthread_mutex_lock(&q->m);
         q->worker = std::move(tr);
+        pthread_cond_broadcast(&q->c);
         pthread_mutex_unlock(&q->m);
     }
     gai_unref(q);
@@ -1440,23 +1449,27 @@ static WINAPI int tt_GetAddrInfoExCancel(HANDLE *h)
             if (gai_pending[i]->id == (uintptr_t)hv) {
                 found = gai_pending[i];
                 __atomic_add_fetch(&found->refs, 1, __ATOMIC_ACQ_REL);
-                gai_pending.erase(gai_pending.begin() + (long)i);
                 break;
             }
         }
     }
-    if (!found) return 6 /* WSA_INVALID_HANDLE */;   /* already finished or cancelled */
+    if (!found) return 6 /* WSA_INVALID_HANDLE */;   /* already finished and drained */
+    bool won_cancel = false;
     {
         tt::ScopedLock lk(found->m);
-        found->cancelled = true;
-        pthread_cond_broadcast(&found->c);
+        if (!found->completing && !found->looked_up && !found->cancel_claimed) {
+            found->cancel_claimed = true;
+            found->cancelled = true;
+            won_cancel = true;
+            pthread_cond_broadcast(&found->c);
+        }
         while (!found->ov_done && !tt_process_is_terminating() && !tt_process_only_exiter()) {
             if (found->worker && __atomic_load_n(&found->worker->u.thread.t->finished, __ATOMIC_ACQUIRE)) break;
             tt_cond_wait_look(&found->c, &found->m);
         }
     }
     gai_unref(found);
-    return 0;
+    return won_cancel ? 0 : 6 /* WSA_INVALID_HANDLE */;
 }
 /* GetAddrInfoExA: synchronous only, as on Windows; ADDRINFOEXA has the same layout with char names */
 static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD ns, WS_GUID *nsid, const ws_addrinfoexw *hints,

@@ -92,9 +92,11 @@ private:
     uint64_t total_ = 0;
     struct Set { uint64_t time, total, index, left, gap, next, next_end; };
     static constexpr size_t WORDS = sizeof(Set) / 8;
-    alignas(8) uint64_t set_[WORDS] = {}, start_ = 0;
-    uint32_t seq_ = 0;   /* odd while the server thread writes */
-    Set seen_ = {};      /* the reader's */
+    /* RT writer publishes seq_ + set_ on one 64B line; reader writes seen_ (and start_) on its own line. */
+    alignas(64) uint32_t seq_ = 0;   /* odd while the server thread writes */
+    alignas(8) uint64_t set_[WORDS] = {};
+    alignas(64) Set seen_ = {};      /* the reader's */
+    uint64_t start_ = 0;             /* written by client start(), read by client heard()/total_since_start() */
     void publish(const Set &v)
     {
         uint64_t w[WORDS];

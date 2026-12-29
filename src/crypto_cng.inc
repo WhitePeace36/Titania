@@ -14,6 +14,9 @@
  * (cr::legacy_libctx), MD2 and RC4 are implemented here. */
 #include <atomic>
 #include <unordered_set>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 namespace {
 
@@ -95,6 +98,20 @@ template <class T> T *obj_get(void *h, DWORD magic)
     T *o = (T *)h;
     if (o->magic.load(std::memory_order_acquire) != magic) return nullptr;
     if (!o->immortal) o->refs.fetch_add(1, std::memory_order_relaxed);
+    return o;
+}
+template <DWORD M1, DWORD M2 = 0, DWORD M3 = 0, DWORD M4 = 0>
+cng_obj *obj_get_any(void *h, DWORD *magic_out)
+{
+    if (small_handle(h) || ((uintptr_t)h & 3)) return nullptr;
+    CngShard &sh = cng_shard(h);
+    CryptoRdLock l(sh.lock);
+    if (!sh.set || !sh.set->count(h)) return nullptr;
+    cng_obj *o = (cng_obj *)h;
+    DWORD m = o->magic.load(std::memory_order_acquire);
+    if (m != M1 && (!M2 || m != M2) && (!M3 || m != M3) && (!M4 || m != M4)) return nullptr;
+    if (!o->immortal) o->refs.fetch_add(1, std::memory_order_relaxed);
+    *magic_out = m;
     return o;
 }
 template <class T> void obj_put(T *o) { if (o && !o->immortal && o->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete o; }
@@ -584,7 +601,7 @@ static WINAPI NTSTATUS_ tt_BCryptCloseAlgorithmProvider(void *h, ULONG flags)
 }
 /* BCryptGenRandom: the system RNG; an algorithm handle must be an RNG provider (or the pseudo-handle)
  * unless BCRYPT_USE_SYSTEM_PREFERRED_RNG */
-static WINAPI NTSTATUS_ tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n, ULONG flags)
+static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_gen_random_ms(void *alg, BYTE *buf, ULONG n, ULONG flags)
 {
     /* BCRYPT_RNG_USE_ENTROPY_IN_BUFFER is ignored, as on Windows 8+ */
     if (flags & 0x2) {
@@ -598,6 +615,15 @@ static WINAPI NTSTATUS_ tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n, ULONG 
     if (!buf || (n && !tt_mem_writable(buf, n))) return ST_INVALID_PARAMETER;   /* even for 0 bytes (Wine's tests record it) */
     if (!tt_getrandom_full(buf, n)) return ST_UNSUCCESSFUL;
     return ST_OK;
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n, ULONG flags)
+{
+    if (flags & 0x2u) {
+        if (alg != nullptr || (flags & ~0x3u) || !buf) return ST_INVALID_PARAMETER;
+    } else if (!alg) {
+        return ST_INVALID_HANDLE;
+    }
+    return bcrypt_gen_random_ms(alg, buf, n, flags);
 }
 static WINAPI NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { if (!on || !tt_mem_writable(on, sizeof *on)) return ST_INVALID_PARAMETER; *on = FALSE; return ST_OK; }
 
@@ -623,7 +649,7 @@ static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYT
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
-static WINAPI NTSTATUS_ tt_BCryptCreateHash(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
+static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_create_hash_ms(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
     if (out && tt_mem_writable(out, sizeof(void *))) { void *z = nullptr; memcpy(out, &z, sizeof z); }
     cng_alg *a = alg_get(alg);
@@ -631,6 +657,10 @@ static WINAPI NTSTATUS_ tt_BCryptCreateHash(void *alg, void **out, BYTE *obj, UL
     NTSTATUS_ st = create_hash(a, out, cbobj, obj, secret, cbsecret, flags);
     obj_put(a);
     return st;
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_BCryptCreateHash(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
+{
+    return bcrypt_create_hash_ms(alg, out, obj, cbobj, secret, cbsecret, flags);
 }
 static NTSTATUS_ hash_update(cng_hash *x, const BYTE *in, ULONG n)
 {
@@ -641,13 +671,18 @@ static NTSTATUS_ hash_update(cng_hash *x, const BYTE *in, ULONG n)
     if (x->d->hash == H_AES_GMAC) return ST_INVALID_PARAMETER;   /* no nonce yet */
     return x->dg.update(in, n) ? ST_OK : ST_INVALID_PARAMETER;
 }
-static WINAPI NTSTATUS_ tt_BCryptHashData(void *h, BYTE *in, ULONG n, ULONG flags)
+static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_hash_data_ms(void *h, BYTE *in, ULONG n, ULONG flags)
 {
     ref<cng_hash> x(hash_get(h));
     if (!x) return ST_INVALID_HANDLE;
     if (flags) return ST_INVALID_PARAMETER;
     obj_lock l(x.get());
     return hash_update(x.get(), in, n);
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_BCryptHashData(void *h, BYTE *in, ULONG n, ULONG flags)
+{
+    if (small_handle(h) || ((uintptr_t)h & 3)) return ST_INVALID_HANDLE;
+    return bcrypt_hash_data_ms(h, in, n, flags);
 }
 static NTSTATUS_ hash_finish(cng_hash *x, BYTE *out, ULONG cb)
 {
@@ -664,13 +699,18 @@ static NTSTATUS_ hash_finish(cng_hash *x, BYTE *out, ULONG cb)
     if (x->reusable && !x->start()) return ST_NO_MEMORY;
     return ST_OK;
 }
-static WINAPI NTSTATUS_ tt_BCryptFinishHash(void *h, BYTE *out, ULONG cb, ULONG flags)
+static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_finish_hash_ms(void *h, BYTE *out, ULONG cb, ULONG flags)
 {
     ref<cng_hash> x(hash_get(h));
     if (!x) return ST_INVALID_HANDLE;
     if (flags) return ST_INVALID_PARAMETER;
     obj_lock l(x.get());
     return hash_finish(x.get(), out, cb);
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_BCryptFinishHash(void *h, BYTE *out, ULONG cb, ULONG flags)
+{
+    if (small_handle(h) || ((uintptr_t)h & 3)) return ST_INVALID_HANDLE;
+    return bcrypt_finish_hash_ms(h, out, cb, flags);
 }
 /* Windows: STATUS_INVALID_PARAMETER for a handle that is not a hash (NULL, destroyed) */
 static WINAPI NTSTATUS_ tt_BCryptDestroyHash(void *h) { return obj_destroy<cng_hash>(h, MAGIC_HASH) ? ST_OK : ST_INVALID_PARAMETER; }
@@ -695,7 +735,7 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateHash(void *h, void **out, BYTE *obj, U
     return ST_OK;
 }
 /* BCryptHash: one call; plain digests skip the hash object */
-static WINAPI NTSTATUS_ tt_BCryptHash(void *alg, BYTE *secret, ULONG cbsecret, BYTE *in, ULONG cbin, BYTE *out, ULONG cbout)
+static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_hash_ms(void *alg, BYTE *secret, ULONG cbsecret, BYTE *in, ULONG cbin, BYTE *out, ULONG cbout)
 {
     ref<cng_alg> held(small_handle(alg) ? nullptr : alg_get(alg));
     cng_alg *a = small_handle(alg) ? pseudo_alg((uintptr_t)alg) : held.get();
@@ -715,4 +755,8 @@ static WINAPI NTSTATUS_ tt_BCryptHash(void *alg, BYTE *secret, ULONG cbsecret, B
     if (!(s = hash_update(x, in, cbin))) s = hash_finish(x, out, cbout);
     obj_destroy<cng_hash>(h, MAGIC_HASH);
     return s;
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_BCryptHash(void *alg, BYTE *secret, ULONG cbsecret, BYTE *in, ULONG cbin, BYTE *out, ULONG cbout)
+{
+    return bcrypt_hash_ms(alg, secret, cbsecret, in, cbin, out, cbout);
 }

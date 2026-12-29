@@ -585,30 +585,37 @@ public:
     bool capture_;
     unsigned block_, rate_;
     uint32_t period_;
-    /* the ring: frames; w_ is advanced by the producer, r_ by the consumer only */
+    /* the ring: frames; separate producer, consumer, RT-notify, and waiter hot atomics onto distinct 64B cache lines */
     BYTE *ring_ = nullptr;
     uint32_t cap_;
-    uint64_t w_ = 0, r_ = 0;
-    uint64_t drop_to_ = 0;        /* render flush: the consumer skips to this write position */
-    uint32_t flush_seq_ = 0, flush_done_ = 0;
-    StreamClock clock_;
-    uint64_t delay_ = 0;          /* server thread: from the stream to the device, as it was told last */
-    uint32_t quantum_ = 0;
-    uint32_t wake_seq_ = 0;       /* futex word: bumped on RT process(), invalidate(), or wake() */
-    uint32_t rt_seq_ = 0;         /* bumped ONLY on RT process() */
-    uint32_t underrun_seq_ = 0;   /* bumped on RT render underrun (avail < quantum) */
-    uint32_t waiters_ = 0;        /* sleeper count for waiter-gated futex_wake */
+    BYTE silence_;
     bool rest_ = false;           /* atomic: see Stream::rest */
     bool invalidated_ = false;    /* atomic: true after core_error / stream error / unexpected disconnect */
     bool connected_ = false;      /* loop thread: stream reached PAUSED or STREAMING */
     bool registered_ = false;     /* loop thread: added to active_streams */
     bool destroying_ = false;     /* loop thread: ~PwStream() is tearing down s_ */
     pw_stream_state state_ = PW_STREAM_STATE_CONNECTING;
-    BYTE silence_;
+
+    alignas(64) uint64_t w_ = 0;  /* producer cursor */
+    uint64_t drop_to_ = 0;        /* render flush: the consumer skips to this write position */
+    uint32_t flush_seq_ = 0;
+
+    alignas(64) uint64_t r_ = 0;  /* consumer cursor */
+    uint32_t flush_done_ = 0;
+
+    alignas(64) uint32_t wake_seq_ = 0;   /* futex word: bumped on RT process(), invalidate(), or wake() */
+    uint32_t rt_seq_ = 0;                 /* bumped ONLY on RT process() */
+    uint32_t underrun_seq_ = 0;           /* bumped on RT render underrun (avail < quantum) */
+    uint32_t quantum_ = 0;
+    uint64_t delay_ = 0;                  /* server thread: from the stream to the device, as it was told last */
+
+    alignas(64) uint32_t waiters_ = 0;    /* sleeper count for waiter-gated futex_wake */
+
+    StreamClock clock_;
 
     PwStream(bool capture, const StreamFormat &f, uint32_t period, bool low_latency)
         : capture_(capture), block_(f.block), rate_(f.rate), period_(period),
-          quantum_(seed_quantum(period, f.rate, low_latency)), silence_(f.fmt == FMT_U8 ? 0x80 : 0)
+          silence_(f.fmt == FMT_U8 ? 0x80 : 0), quantum_(seed_quantum(period, f.rate, low_latency))
     {
         uint32_t cap_q = quantum_;
         uint32_t maxq = scale_graph_quantum(__atomic_load_n(&clock_max_quantum, __ATOMIC_ACQUIRE), f.rate);
@@ -886,6 +893,8 @@ public:
         return 0;
     }
 };
+static_assert(alignof(StreamClock) >= 64, "StreamClock must be cache-line aligned");
+static_assert(alignof(PwStream) >= 64, "PwStream must be cache-line aligned");
 
 void invalidate_stream(PwStream *s) { s->invalidate(); }
 void invalidate_pinned_streams(int flow, const std::string &name)

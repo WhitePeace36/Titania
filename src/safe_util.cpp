@@ -6,6 +6,7 @@
  *   - tt_nt_timeout_to_rel_ns / tt_nt_timeout_to_ms: overflow-safe single-clock NT timeout conversion
  */
 #include "titania.h"
+#include "util/fd_sync.h"
 #include "util/filetime.h"
 #include "nt_due.h"
 #include <errno.h>
@@ -116,12 +117,10 @@ bool tt_write_file_atomic(const char *path, const void *data, size_t n, unsigned
         done += static_cast<size_t>(w);
     }
     if (ok && do_fsync) {
-        while (fsync(fd) != 0) {
-            if (errno == EINTR) continue;
-            if (errno == EINVAL) break;   /* filesystem does not support fsync */
-            saved_err = errno;
+        int e = tt_fd_sync(fd, false);
+        if (e) {
+            saved_err = e;
             ok = false;
-            break;
         }
     }
     if (close(fd) != 0) {
@@ -133,6 +132,21 @@ bool tt_write_file_atomic(const char *path, const void *data, size_t n, unsigned
         unlink(tmp.c_str());
         errno = saved_err;
         return false;
+    }
+    if (do_fsync) {
+        std::string dir = dir_len ? std::string(path, dir_len) : std::string(".");
+        int dfd;
+        do {
+            dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        } while (dfd < 0 && errno == EINTR);
+        if (dfd >= 0) {
+            int e = tt_fd_sync(dfd, false);
+            close(dfd);
+            if (e && e != EROFS) {
+                errno = e;
+                return false;
+            }
+        }
     }
     return true;
 }

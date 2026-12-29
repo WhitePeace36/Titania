@@ -377,29 +377,50 @@ NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
 
 /* ---- file information ---- */
 struct file_info { struct stat st; tt_btime birth; std::string path; bool ok; DWORD reparse; };
-file_info stat_handle(HANDLE h)
+static file_info stat_obj(tt_object *o, const struct stat *pre_st, const tt_btime *pre_birth, bool want_birth, bool want_reparse, bool want_path)
 {
     file_info fi{}; fi.ok = false;
-    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
-    if (!o) return fi;
-    tt::Malloc<char> fp(tt_file_path_dup(o.get()));
-    if (o->u.file.fd >= 0 ? tt_stat_birth(o->u.file.fd, "", AT_EMPTY_PATH, &fi.st, &fi.birth) == 0
-                          : (fp && tt_stat_birth(AT_FDCWD, fp, 0, &fi.st, &fi.birth) == 0)) fi.ok = true;
-    fi.reparse = fi.ok && o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &fi.st) : 0;   /* the link itself */
-    if (fi.ok && !fi.reparse && ::tt_reparse_custom_get(fi.st.st_dev, fi.st.st_ino, nullptr))
-        fi.reparse = 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */;
-    if (fi.ok && o->u.file.fd >= 0 && (o->u.file.link == 0 || o->u.file.link == TT_FILE_VIA_LINK) && !o->u.file.pipe && !o->u.file.sock) {
-        std::string cur;
-        if (::tt_fd_path(o->u.file.fd, &cur)) fi.path = std::move(cur);
+    if (!o || o->type != TT_OBJ_FILE) return fi;
+    tt::Malloc<char> fp(o->u.file.fd < 0 ? tt_file_path_dup(o) : nullptr);
+    if (o->u.file.fd >= 0) {
+        if (pre_st && (!want_birth || pre_birth)) {
+            fi.st = *pre_st;
+            if (pre_birth) fi.birth = *pre_birth;
+            fi.ok = true;
+        } else if (want_birth) {
+            fi.ok = tt_stat_birth(o->u.file.fd, "", AT_EMPTY_PATH, &fi.st, &fi.birth) == 0;
+        } else {
+            fi.ok = fstat(o->u.file.fd, &fi.st) == 0;
+        }
+    } else if (fp) {
+        fi.ok = want_birth ? (tt_stat_birth(AT_FDCWD, fp, 0, &fi.st, &fi.birth) == 0)
+                           : (stat(fp, &fi.st) == 0);
     }
-    if (fi.path.empty() && fp) fi.path = fp.get();
+    if (fi.ok && o->u.file.link == TT_FILE_LINK) fi.reparse = tt_file_link_stat(o, &fi.st);   /* the link itself */
+    if (want_reparse && fi.ok && !fi.reparse && ::tt_reparse_custom_get(fi.st.st_dev, fi.st.st_ino, nullptr))
+        fi.reparse = 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */;
+    if (want_path) {
+        if (fi.ok && o->u.file.fd >= 0 && (o->u.file.link == 0 || o->u.file.link == TT_FILE_VIA_LINK) && !o->u.file.pipe && !o->u.file.sock) {
+            std::string cur;
+            if (::tt_fd_path(o->u.file.fd, &cur)) fi.path = std::move(cur);
+        }
+        if (fi.path.empty()) {
+            if (fp) fi.path = fp.get();
+            else if (tt::Malloc<char> fp2{ tt_file_path_dup(o) }) fi.path = fp2.get();
+        }
+    }
     return fi;
 }
 /* the serial of the volume the file is on, as GetVolumeInformation and GetFileInformationByHandle say */
-static __attribute__((noinline)) uint32_t vol_serial(HANDLE h, const file_info &fi)
+static __attribute__((noinline)) uint32_t vol_serial(tt_object *o, const file_info &fi)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
-    return tt_fp::volume_serial(fi.st.st_dev, o ? o->u.file.fd : -1, fi.path.empty() ? nullptr : fi.path.c_str());
+    return tt_fp::volume_serial(fi.st.st_dev, (o && o->type == TT_OBJ_FILE) ? o->u.file.fd : -1, fi.path.empty() ? nullptr : fi.path.c_str());
+}
+static int ntdll_fstatvfs(int fd, struct statvfs *s)
+{
+    const int r = fstatvfs(fd, s);
+    if (!r && !s->f_blocks) { s->f_bsize = s->f_frsize = 4096; s->f_blocks = s->f_bfree = s->f_bavail = 1u << 28; }
+    return r;
 }
 /* birth: takes the creation time a program set */
 DWORD attrs_of(const struct stat &st, const char *path, tt_btime *birth = nullptr)
@@ -1721,10 +1742,22 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     tt::Ref o; DWORD rights;
     if (NTSTATUS_ st = file_ref(h, o, &rights)) return st;
     if (!tt_rights_all(rights, qd.need_acc)) return ST_ACCESS_DENIED;
+    const bool no_stat_cls = (cls == 8 || cls == 14 || cls == 16 || cls == 41 || cls == 43 || cls == 47 || cls == 51);
+    const bool want_birth = (cls == 4 || cls == 18 || cls == 34 || cls == 68 || cls == 70);
     bool is_pipe = o->u.file.pipe != nullptr;
-    if (!is_pipe && o->u.file.fd >= 0) {
-        struct stat pst_;
-        if (!fstat(o->u.file.fd, &pst_) && S_ISFIFO(pst_.st_mode)) is_pipe = true;
+    struct stat init_st{};
+    tt_btime init_birth{};
+    bool have_st = false, have_birth = false;
+    if (!is_pipe && !no_stat_cls && o->u.file.fd >= 0) {
+        if (want_birth) {
+            if (tt_stat_birth(o->u.file.fd, "", AT_EMPTY_PATH, &init_st, &init_birth) == 0) {
+                have_st = have_birth = true;
+                if (S_ISFIFO(init_st.st_mode)) is_pipe = true;
+            }
+        } else if (!fstat(o->u.file.fd, &init_st)) {
+            have_st = true;
+            if (S_ISFIFO(init_st.st_mode)) is_pipe = true;
+        }
     }
     if (qd.kind == 2) {
         if (is_pipe) return ST_INVALID_PARAMETER;
@@ -1812,18 +1845,20 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
             return io->Status = s;
         }
     }
-    file_info fi = is_pipe ? file_info{} : stat_handle(h);
-    if (!is_pipe && !fi.ok && cls != 14 && cls != 16 && cls != 8 && cls != 41 && cls != 43 && cls != 47 && cls != 51 && cls != 53 && cls != 58)
+    const bool want_reparse = (cls == 4 || cls == 18 || cls == 34 || cls == 35 || cls == 68 || cls == 70);
+    const bool want_path = (cls == 4 || cls == 9 || cls == 18 || cls == 21 || cls == 22 || cls == 34 ||
+                            cls == 35 || cls == 46 || cls == 48 || cls == 58 || cls == 59 || cls == 68 || cls == 70);
+    file_info fi = (is_pipe || no_stat_cls) ? file_info{}
+                 : stat_obj(o.get(), have_st ? &init_st : nullptr, have_birth ? &init_birth : nullptr, want_birth, want_reparse, want_path);
+    if (!is_pipe && !no_stat_cls && !fi.ok && cls != 53 && cls != 58)
         return io->Status = ST_INVALID_HANDLE;
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (len < n) { io->Status = ST_INFO_LENGTH_MISMATCH; return false; } io->Information = n; return true; };
-    std::u16string rel;
-    if (is_pipe) {
-        rel = o->u.file.pipe ? (u"\\" + wide(tt_pipe_get_name(o.get()))) : u"";
-    } else {
+    auto get_rel = [&]() -> std::u16string {
+        if (is_pipe) return o->u.file.pipe ? (u"\\" + wide(tt_pipe_get_name(o.get()))) : u"";
         std::u16string wn = fi.path.empty() ? u"" : win_name(fi.path);
-        rel = wn.size() > 2 && wn[1] == u':' ? wn.substr(2) : wn;   /* FileNameInformation omits the drive */
-    }
+        return wn.size() > 2 && wn[1] == u':' ? wn.substr(2) : wn;   /* FileNameInformation omits the drive */
+    };
     auto fill_pipe_basic = [&](FBASIC *fb) { memset(fb, 0, sizeof *fb); fb->Attributes = pipe_dir ? 0x10u : 0x80u; };
     auto fill_pipe_std = [&](FSTANDARD *fs) {
         memset(fs, 0, sizeof *fs);
@@ -1863,6 +1898,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     }
     case 8: if (!need(4)) return io->Status; tt_wr32_le(b, handle_granted_access(rights, o.get())); break;    /* FileAccessInformation */
     case 9: case 48: {                                                                                  /* FileNameInformation / NormalizedName */
+        std::u16string rel = get_rel();
         ULONG w; NTSTATUS_ s = put_name(rel, b + 4, len - 4, b, &w);
         io->Information = 4 + w;
         return io->Status = s;
@@ -1892,11 +1928,13 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         off_t p = (!is_pipe && o->u.file.fd >= 0) ? lseek(o->u.file.fd, 0, SEEK_CUR) : 0;
         tt_wr64_le(b + 80, p < 0 ? 0ull : (uint64_t)p);
         tt_wr32_le(b + 88, tt_file_get_mode_flags(o.get()));
+        std::u16string rel = get_rel();
         ULONG w; NTSTATUS_ s = put_name(rel, b + fixed, len - fixed, b + 96, &w);
         io->Information = fixed + w;
         return io->Status = s;
     }
     case 21: {                                                                                          /* FileAlternateNameInformation */
+        std::u16string rel = get_rel();
         size_t sl = rel.find_last_of(u'\\');
         std::u16string base = sl == std::u16string::npos ? rel : rel.substr(sl + 1);
         ULONG w; NTSTATUS_ s = put_name(base, b + 4, len - 4, b, &w);
@@ -1948,6 +1986,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     case 41: if (!need(4)) return io->Status; { uint8_t pf = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE); tt_wr32_le(b, (pf & 3u) | ((pf & 0x10u) ? 4u : 0u)); } break; /* FileIoCompletionNotificationInformation */
     case 43: if (!need(4)) return io->Status; tt_wr32_le(b, 2u /* IoPriorityNormal */); break;            /* FileIoPriorityHintInformation */
     case 46: {                                                                                          /* FileHardLinkInformation */
+        std::u16string rel = get_rel();
         size_t sl = rel.find_last_of(u'\\');
         std::u16string base = sl == std::u16string::npos ? rel : rel.substr(sl + 1);
         ULONG nchars = (ULONG)base.size();
@@ -1989,8 +2028,8 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         } else {
             char drv = 'C';
             if (!fi.path.empty()) {
-                std::u16string w = win_name(fi.path.c_str());
-                if (w.size() >= 2 && w[1] == u':') drv = (char)w[0];
+                tt::Malloc<char> wp(tt_unix_to_win(fi.path.c_str()));
+                if (wp && wp[0] && wp[1] == ':') drv = wp[0];
             }
             vn = wide(tt_fp::nt_volume(drv));
         }
@@ -1998,7 +2037,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         io->Information = 4 + w;
         return io->Status = s;
     }
-    case 59: if (!need(24)) return io->Status; tt_wr64_le(b, vol_serial(h, fi)); tt_wr64_le(b + 8, (uint64_t)fi.st.st_ino); tt_wr64_le(b + 16, 0ull); break; /* FileIdInformation */
+    case 59: if (!need(24)) return io->Status; tt_wr64_le(b, vol_serial(o.get(), fi)); tt_wr64_le(b + 8, (uint64_t)fi.st.st_ino); tt_wr64_le(b + 16, 0ull); break; /* FileIdInformation */
     case 67: if (!need(8)) return io->Status; memset(b, 0, 8); break;                                   /* FileStorageReserveIdInformation */
     case 68: case 70: {                                                                                 /* FileStatInformation (72B) / FileStatLxInformation (96B) */
         ULONG sz = cls == 70 ? 96u : 72u;
@@ -2408,9 +2447,13 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     if (!o) return ST_INVALID_HANDLE;
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
     bool is_pipe = (o->type == TT_OBJ_FILE && o->u.file.pipe != nullptr);
+    struct stat pst_{};
+    bool have_st = false;
     if (!is_pipe && o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
-        struct stat pst_;
-        if (!fstat(o->u.file.fd, &pst_) && S_ISFIFO(pst_.st_mode)) is_pipe = true;
+        if (!fstat(o->u.file.fd, &pst_)) {
+            have_st = true;
+            if (S_ISFIFO(pst_.st_mode)) is_pipe = true;
+        }
     }
     if (cls == 9) return ST_OBJECT_NAME_INVALID;   /* FileFsDriverPathInformation (0xC0000033): leaves io unchanged */
     if (is_pipe && (cls == 6 || cls == 8 || cls >= 10)) return ST_NOT_SUPPORTED;
@@ -2419,28 +2462,37 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     if (cls == 4) {   /* FileFsDeviceInformation: what kind of object is behind the handle */
         ULONG type = 0x7 /* FILE_DEVICE_DISK */, ch = 0;
         if (is_pipe) type = 0x11;   /* FILE_DEVICE_NAMED_PIPE */
-        else if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
-            struct stat st;
-            if (!fstat(o->u.file.fd, &st)) {
-                if (S_ISFIFO(st.st_mode) || (S_ISSOCK(st.st_mode) && !o->u.file.path)) type = 0x11;   /* FILE_DEVICE_NAMED_PIPE */
-                else if (S_ISCHR(st.st_mode)) type = isatty(o->u.file.fd) ? 0x50 /* CONSOLE */ : 0x15 /* NULL */;
-            }
+        else if (have_st) {
+            if (S_ISFIFO(pst_.st_mode) || (S_ISSOCK(pst_.st_mode) && !o->u.file.path)) type = 0x11;   /* FILE_DEVICE_NAMED_PIPE */
+            else if (S_ISCHR(pst_.st_mode)) type = isatty(o->u.file.fd) ? 0x50 /* CONSOLE */ : 0x15 /* NULL */;
         } else if (o->type == TT_OBJ_SOCKET) type = 0x12;   /* FILE_DEVICE_NETWORK */
         ((ULONG *)b)[0] = type; ((ULONG *)b)[1] = ch;
         io->Information = 8;
         return io->Status = ST_SUCCESS;
     }
-    file_info fi = stat_handle(h);
-    struct statvfs vs;
-    if (!fi.ok || tt_statvfs(fi.path.empty() ? "/" : fi.path.c_str(), &vs)) memset(&vs, 0, sizeof vs);
     const char16_t *fat = (cls == 5 || cls == 11) && !is_pipe && o->type == TT_OBJ_FILE && o->u.file.fd >= 0 ? tt_fat_name(o->u.file.fd) : nullptr;
-    ULONG sector = 512, per = vs.f_frsize >= 512 ? (ULONG)(vs.f_frsize / 512) : 8;
+    ULONG sector = 512;
+    auto query_statvfs = [&](struct statvfs *vs_out, ULONG *per_out) {
+        bool ok_vs = false;
+        if (o->type == TT_OBJ_FILE) {
+            if (o->u.file.fd >= 0) {
+                ok_vs = (have_st || fstat(o->u.file.fd, &pst_) == 0) && ntdll_fstatvfs(o->u.file.fd, vs_out) == 0;
+            } else {
+                tt::Malloc<char> fp(tt_file_path_dup(o.get()));
+                struct stat st{};
+                ok_vs = fp && stat(fp, &st) == 0 && tt_statvfs(fp, vs_out) == 0;
+            }
+        }
+        if (!ok_vs) memset(vs_out, 0, sizeof *vs_out);
+        *per_out = vs_out->f_frsize >= 512 ? (ULONG)(vs_out->f_frsize / 512) : 8;
+    };
     switch (cls) {
     case 1: {   /* FileFsVolumeInformation */
+        file_info fi = stat_obj(o.get(), have_st ? &pst_ : nullptr, nullptr, false, false, true);
         memset(b, 0, 18);
         int64_t vct = 132539328000000000LL; /* 2021-01-01 00:00:00 UTC */
         memcpy(b, &vct, 8);
-        *(ULONG *)(b + 8) = vol_serial(h, fi);   /* VolumeSerialNumber: GetVolumeInformation's (was st_dev) */
+        *(ULONG *)(b + 8) = vol_serial(o.get(), fi);   /* VolumeSerialNumber: GetVolumeInformation's (was st_dev) */
         b[16] = 1; /* SupportsObjects = TRUE (NTFS) */
         std::u16string label;
         if (!fi.path.empty()) {
@@ -2459,6 +2511,8 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
         return io->Status = s;
     }
     case 3: case 7: {   /* FileFsSizeInformation / FileFsFullSizeInformation */
+        struct statvfs vs{}; ULONG per = 8;
+        query_statvfs(&vs, &per);
         ULONG n = cls == 3 ? 24 : 32;
         int64_t *q = (int64_t *)b;
         q[0] = (int64_t)vs.f_blocks;
@@ -2487,6 +2541,8 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     }
     case 12: *(ULONG *)b = 0; io->Information = 4; return io->Status = ST_SUCCESS;    /* FileFsDataCopyInformation */
     case 14: {   /* FileFsFullSizeInformationEx (96B) */
+        struct statvfs vs{}; ULONG per = 8;
+        query_statvfs(&vs, &per);
         memset(b, 0, 96);
         uint64_t *q = (uint64_t *)b;
         q[0] = (uint64_t)vs.f_blocks; q[1] = (uint64_t)vs.f_bavail;

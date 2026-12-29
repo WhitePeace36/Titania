@@ -591,7 +591,7 @@ NTSTATUS_ padded_decrypt(cng_key *k, const BYTE *in, ULONG cbin, BYTE *iv, BYTE 
 }
 NTSTATUS_ sym_crypt(cng_key *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
 {
-    if (!res || !tt_mem_writable(res, sizeof *res)) return ST_INVALID_PARAMETER;
+    if (!res) return ST_INVALID_PARAMETER;   /* callers probe res writable once */
     if (flags & ~PAD_BLOCK) return ST_INVALID_PARAMETER;
     if (cbin && (!in || !tt_mem_readable(in, cbin))) return ST_INVALID_PARAMETER;
     bool raise_iv_av = false;

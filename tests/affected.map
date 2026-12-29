@@ -20891,3 +20891,15 @@ src/comctl32.cpp                      ^test_h33_p1_wire_str_tdh_1440\b
 src/toolbar.cpp                       ^test_h33_p1_wire_str_tdh_1440\b
 src/tdh.cpp                           ^test_h33_p1_wire_str_tdh_1440\b
 tests/test_h33_p1_wire_str_tdh_1440.c ^test_h33_p1_wire_str_tdh_1440\b
+
+# test_h33_p1_io_crypto_pw_1440: Bug Hunt 33 P1 Wave 1 (ws2_32_dns cancel fence, safe_util parent-dir fsync, audio_pw/audio_be cache-line alignment, ntdll file/vol info, crypto CNG single-lookup & 0-XMM)
+src/ws2_32_dns.cpp                       ^test_h33_p1_io_crypto_pw_1440\b
+src/safe_util.cpp                        ^test_h33_p1_io_crypto_pw_1440\b
+src/audio_pw.cpp                         ^test_h33_p1_io_crypto_pw_1440\b
+src/audio_be.h                           ^test_h33_p1_io_crypto_pw_1440\b
+src/ntdll.cpp                            ^test_h33_p1_io_crypto_pw_1440\b
+src/crypto.cpp                           ^test_h33_p1_io_crypto_pw_1440\b
+src/crypto_cng.inc                       ^test_h33_p1_io_crypto_pw_1440\b
+src/crypto_cng_sym.inc                   ^test_h33_p1_io_crypto_pw_1440\b
+src/crypto_cng_props.inc                 ^test_h33_p1_io_crypto_pw_1440\b
+tests/test_h33_p1_io_crypto_pw_1440.c    ^test_h33_p1_io_crypto_pw_1440\b

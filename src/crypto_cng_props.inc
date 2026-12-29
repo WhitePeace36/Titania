@@ -26,29 +26,61 @@ static void trace_sym(const char *what, cng_key *k, ULONG cbin, void *pad, ULONG
              k->d->name, mode_name(k->mode), (unsigned)k->key.size() * 8, cbin, cbout, cbiv,
              ai ? ai->cbNonce : 0, ai ? ai->cbAuthData : 0, ai ? ai->cbTag : 0, ai ? ai->dwFlags : 0, flags, (unsigned)st, res ? *res : 0);
 }
-static WINAPI NTSTATUS_ tt_BCryptEncrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
+static __attribute__((noinline, cold)) void trace_encrypt_pre_cold(const BYTE *in, ULONG cbin, const BYTE *out)
 {
-    if (!res || !tt_mem_writable(res, sizeof *res)) return ST_INVALID_PARAMETER;
-    if (ref<cng_akey> a{ akey_get(k) }) return rsa_crypt(a.get(), true, in, cbin, pad, out, cbout, res, flags);
-    ref<cng_key> x(key_get(k));
-    if (!x) return ST_INVALID_HANDLE;
-    if (x->d->cls != CLS_CIPHER) return ST_NOT_SUPPORTED;
-    if (tt_debug > 2 && in && out && (!cbin || tt_mem_readable(in, cbin))) trace_shape("BCryptEncrypt", in, cbin);
-    NTSTATUS_ st = sym_crypt(x.get(), true, in, cbin, pad, iv, cbiv, out, cbout, res, flags);
-    if (tt_debug) trace_sym("BCryptEncrypt", x.get(), cbin, pad, cbiv, cbout, flags, st, res);
-    return st;
+    if (in && out && (!cbin || tt_mem_readable(in, cbin))) trace_shape("BCryptEncrypt", in, cbin);
 }
-static WINAPI NTSTATUS_ tt_BCryptDecrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
+static __attribute__((noinline, cold)) void trace_crypt_post_cold(bool enc, cng_key *k, ULONG cbin, void *pad, ULONG cbiv, BYTE *out, ULONG cbout, ULONG flags, NTSTATUS_ st, ULONG *res)
 {
-    if (!res || !tt_mem_writable(res, sizeof *res)) return ST_INVALID_PARAMETER;
-    if (ref<cng_akey> a{ akey_get(k) }) return rsa_crypt(a.get(), false, in, cbin, pad, out, cbout, res, flags);
-    ref<cng_key> x(key_get(k));
-    if (!x) return ST_INVALID_HANDLE;
-    if (x->d->cls != CLS_CIPHER) return ST_NOT_SUPPORTED;
-    NTSTATUS_ st = sym_crypt(x.get(), false, in, cbin, pad, iv, cbiv, out, cbout, res, flags);
-    if (tt_debug) trace_sym("BCryptDecrypt", x.get(), cbin, pad, cbiv, cbout, flags, st, res);
-    if (tt_debug > 2 && !st && out && res) trace_shape("BCryptDecrypt", out, *res);
-    return st;
+    trace_sym(enc ? "BCryptEncrypt" : "BCryptDecrypt", k, cbin, pad, cbiv, cbout, flags, st, res);
+    if (!enc && tt_debug > 2 && !st && out && res) trace_shape("BCryptDecrypt", out, *res);
+}
+static inline __attribute__((always_inline)) bool probe_res_writable(ULONG *res)
+{
+    ULONG cur = 0;
+    return res && tt_peek_u32(res, &cur) && tt_poke(res, cur);
+}
+static inline bool peek_prop_name(const WCHAR *prop, WCHAR out[256], size_t *len_out)
+{
+    if (!prop) return false;
+    for (size_t i = 0; i < 256; i++) {
+        uint16_t ch = 0;
+        if (!tt_peek_u16(prop + i, &ch)) return false;
+        out[i] = ch;
+        if (!ch) {
+            if (len_out) *len_out = i;
+            return true;
+        }
+    }
+    return false;
+}
+static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_crypt_ms(bool enc, void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
+{
+    DWORD magic = 0;
+    cng_obj *o = obj_get_any<MAGIC_KEY, MAGIC_AKEY>(k, &magic);
+    if (!o) return ST_INVALID_HANDLE;
+    if (__builtin_expect(magic == MAGIC_KEY, 1)) {
+        ref<cng_key> x((cng_key *)o);
+        if (x->d->cls != CLS_CIPHER) return ST_NOT_SUPPORTED;
+        if (__builtin_expect(enc && tt_debug > 2, 0)) trace_encrypt_pre_cold(in, cbin, out);
+        NTSTATUS_ st = sym_crypt(x.get(), enc, in, cbin, pad, iv, cbiv, out, cbout, res, flags);
+        if (__builtin_expect(tt_debug != 0, 0)) trace_crypt_post_cold(enc, x.get(), cbin, pad, cbiv, out, cbout, flags, st, res);
+        return st;
+    }
+    ref<cng_akey> a((cng_akey *)o);
+    return rsa_crypt(a.get(), enc, in, cbin, pad, out, cbout, res, flags);
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_BCryptEncrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
+{
+    if (!probe_res_writable(res)) return ST_INVALID_PARAMETER;
+    if (small_handle(k) || ((uintptr_t)k & 3)) return ST_INVALID_HANDLE;
+    return bcrypt_crypt_ms(true, k, in, cbin, pad, iv, cbiv, out, cbout, res, flags);
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_BCryptDecrypt(void *k, BYTE *in, ULONG cbin, void *pad, BYTE *iv, ULONG cbiv, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
+{
+    if (!probe_res_writable(res)) return ST_INVALID_PARAMETER;
+    if (small_handle(k) || ((uintptr_t)k & 3)) return ST_INVALID_HANDLE;
+    return bcrypt_crypt_ms(false, k, in, cbin, pad, iv, cbiv, out, cbout, res, flags);
 }
 
 /* ---- properties */
@@ -241,6 +273,19 @@ NTSTATUS_ akey_property_stage(cng_akey *k, const WCHAR *prop, std::vector<BYTE> 
         }
         return ST_OK;
     };
+    if (k->kind == AK_MLKEM) {
+        int ps = k->mlkem_set;
+        if (is(prop, "ParameterSetName")) {
+            const char *psn = mlkem_ps_name(ps);
+            if (!psn) return ST_NOT_SUPPORTED;
+            return set_wstr(psn);
+        }
+        if (is(prop, "SignatureLength")) return ST_NOT_SUPPORTED;
+        if (is(prop, "SharedSecretLength")) return set_dword(32u);
+        if (is(prop, "CipherTextLength") && ps) return set_dword(mlkem_ct_bytes(ps));
+        if (is(prop, "EncapsulationKeyLength") && ps) return set_dword(mlkem_ek_bytes(ps));
+        if (is(prop, "DecapsulationKeyLength") && ps) return set_dword(mlkem_dk_bytes(ps));
+    }
     if (is(prop, "AlgorithmName")) return set_wstr(k->alg.c_str());
     if (is(prop, "ProviderHandle")) { if (!k->prov) return ST_NOT_SUPPORTED; void *p = k->prov; return set_bytes(&p, sizeof p); }
     if (k->kind != AK_RSA && k->kind != AK_DH && k->kind != AK_DSA && k->curve < 0 && k->pk) k->curve = curve_from_pkey(k->pk);
@@ -304,32 +349,41 @@ NTSTATUS_ hash_property(cng_hash *h, const WCHAR *prop, BYTE *out, ULONG cb, ULO
 }
 } // namespace
 
-static WINAPI NTSTATUS_ tt_BCryptGetProperty(void *h, const WCHAR *prop, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
+static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_get_property_ms(void *h, const WCHAR *prop, BYTE *out, ULONG cb, ULONG *res)
 {
+    WCHAR pbuf[256];
     size_t plen = 0;
-    if (flags || !prop || !res || !tt_mem_writable(res, sizeof *res) || !tt_safe_cwcsnlen(prop, 256, &plen) || plen == 0) return ST_INVALID_PARAMETER;
-    std::vector<WCHAR> pbuf(plen + 1, 0);
-    memcpy(pbuf.data(), prop, plen * sizeof(WCHAR));
-    const WCHAR *pname = pbuf.data();
+    if (!peek_prop_name(prop, pbuf, &plen) || plen == 0) return ST_INVALID_PARAMETER;
     if (small_handle(h)) {
         cng_alg *a = pseudo_alg((uintptr_t)h);
         if (!a) return ST_INVALID_HANDLE;
-        return alg_property(a, pname, out, cb, res);
+        return alg_property(a, pbuf, out, cb, res);
     }
-    if (ref<cng_alg> a{ obj_get<cng_alg>(h, MAGIC_ALG) }) return alg_property(a.get(), pname, out, cb, res);
-    if (ref<cng_key> k{ key_get(h) }) return key_property(k.get(), pname, out, cb, res);
-    if (ref<cng_akey> k{ akey_get(h) }) {
+    DWORD magic = 0;
+    cng_obj *o = obj_get_any<MAGIC_ALG, MAGIC_KEY, MAGIC_AKEY, MAGIC_HASH>(h, &magic);
+    if (!o) return ST_INVALID_HANDLE;
+    switch (magic) {
+    case MAGIC_ALG: { ref<cng_alg> a((cng_alg *)o); return alg_property(a.get(), pbuf, out, cb, res); }
+    case MAGIC_KEY: { ref<cng_key> k((cng_key *)o); return key_property(k.get(), pbuf, out, cb, res); }
+    case MAGIC_AKEY: {
+        ref<cng_akey> k((cng_akey *)o);
         std::vector<BYTE> staged;
         NTSTATUS_ st;
         {
             tt::ScopedLock l(k->lock);   /* bits/curve/params change under it (SetProperty, FinalizeKeyPair) */
-            st = akey_property_stage(k.get(), pname, staged);
+            st = akey_property_stage(k.get(), pbuf, staged);
         }
         if (st) return st;
         return put_bytes(staged.data(), (ULONG)staged.size(), out, cb, res);
     }
-    if (ref<cng_hash> x{ hash_get(h) }) return hash_property(x.get(), pname, out, cb, res);
-    return ST_INVALID_HANDLE;
+    case MAGIC_HASH: { ref<cng_hash> x((cng_hash *)o); return hash_property(x.get(), pbuf, out, cb, res); }
+    default: return ST_INVALID_HANDLE;
+    }
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_BCryptGetProperty(void *h, const WCHAR *prop, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
+{
+    if (flags || !prop || !probe_res_writable(res)) return ST_INVALID_PARAMETER;
+    return bcrypt_get_property_ms(h, prop, out, cb, res);
 }
 
 namespace {
@@ -505,45 +559,95 @@ NTSTATUS_ set_alg_property(cng_alg *a, const WCHAR *prop, const BYTE *in, ULONG 
 }
 } // namespace
 
+static __attribute__((noinline, cold)) void trace_set_prop_cold(const WCHAR *prop, const BYTE *in, ULONG cb, NTSTATUS_ st)
+{
+    size_t plen = 0;
+    bool pok = prop && tt_safe_cwcsnlen(prop, 256, &plen);
+    bool str = in && cb >= 2 && !(cb & 1) && cb <= 512 && tt_mem_readable(in, cb) && !((const WCHAR *)in)[cb / 2 - 1];
+    TT_TRACE("BCryptSetProperty(%s, %s, %u bytes) -> %#x\n", pok ? wstr8(prop).c_str() : "<bad>", str ? wstr8((const WCHAR *)in).c_str() : "<binary>", cb, (unsigned)st);
+}
 static NTSTATUS_ set_property(void *h, const WCHAR *prop, const BYTE *in, ULONG cb, ULONG flags)
 {
-    (void)flags;
-    if (!prop) return ST_INVALID_PARAMETER;
+    WCHAR pbuf[256];
     size_t plen = 0;
-    if (!tt_safe_cwcsnlen(prop, 256, &plen)) return ST_INVALID_PARAMETER;
-    std::vector<WCHAR> pbuf(plen + 1, 0);
-    if (plen) memcpy(pbuf.data(), prop, plen * sizeof(WCHAR));
-    const WCHAR *pname = pbuf.data();
+    if (!peek_prop_name(prop, pbuf, &plen)) return ST_INVALID_PARAMETER;
+    const WCHAR *pname = pbuf;
     if (is_pseudo(h)) return pseudo_alg((uintptr_t)h) ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;   /* shared and fixed */
     if (small_handle(h)) return ST_INVALID_HANDLE;
+    BYTE in_sbo[128];
+    size_t in_sbo_len = 0;
     tt::TryBuf in_buf;
-    struct CleanseTryBuf {
-        tt::TryBuf &b;
-        ~CleanseTryBuf() { if (b.size()) OPENSSL_cleanse(const_cast<char *>(b.data()), b.size()); }
-    } cleanse_in{ in_buf };
+    struct CleanseIn {
+        BYTE *sbo; size_t &sbo_len; tt::TryBuf &b;
+        ~CleanseIn() {
+            if (sbo_len) OPENSSL_cleanse(sbo, sbo_len);
+            if (b.size()) OPENSSL_cleanse(const_cast<char *>(b.data()), b.size());
+        }
+    } cleanse_in{ in_sbo, in_sbo_len, in_buf };
     const BYTE *in_ptr = nullptr;
     ULONG in_cb = cb;
+    bool is_psn = is(pname, "ParameterSetName");
     if (in) {
         if (cb > 0) {
-            if (!tt_mem_readable(in, cb)) return ST_INVALID_PARAMETER;
-            if (!tt::can_alloc_hw(cb) || !in_buf.append(in, cb)) return ST_NO_MEMORY;
-            in_ptr = (const BYTE *)in_buf.data();
-        } else if (is(pname, "ChainingMode") || is(pname, "HkdfHashAlgorithm") || is(pname, "ECCCurveName")) {
+            if (cb <= sizeof in_sbo) {
+                in_sbo_len = cb;
+                if (!tt_peek_copy(in_sbo, in, cb)) return ST_INVALID_PARAMETER;
+                in_ptr = in_sbo;
+            } else {
+                if (!tt_mem_readable(in, cb)) return ST_INVALID_PARAMETER;
+                if (!tt::can_alloc_hw(cb) || !in_buf.append(in, cb)) return ST_NO_MEMORY;
+                in_ptr = (const BYTE *)in_buf.data();
+            }
+        } else if (is(pname, "ChainingMode") || is(pname, "HkdfHashAlgorithm") || is(pname, "ECCCurveName") || is_psn) {
             size_t slen = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)in, 256, &slen)) return ST_INVALID_PARAMETER;
-            WCHAR nul = 0;
-            if ((slen && !in_buf.append(in, slen * sizeof(WCHAR))) || !in_buf.append(&nul, sizeof nul))
-                return ST_NO_MEMORY;
-            in_ptr = (const BYTE *)in_buf.data();
-            in_cb = (ULONG)in_buf.size();
+            if (!tt_safe_cwcsnlen((const WCHAR *)in, is_psn ? 128 : 256, &slen)) return ST_INVALID_PARAMETER;
+            size_t nbytes = (slen + 1) * sizeof(WCHAR);
+            if (nbytes <= sizeof in_sbo) {
+                in_sbo_len = nbytes;
+                if (slen && !tt_peek_copy(in_sbo, in, slen * sizeof(WCHAR))) return ST_INVALID_PARAMETER;
+                in_sbo[slen * 2] = 0; in_sbo[slen * 2 + 1] = 0;
+                in_ptr = in_sbo;
+                in_cb = (ULONG)nbytes;
+            } else {
+                WCHAR nul = 0;
+                if ((slen && !in_buf.append(in, slen * sizeof(WCHAR))) || !in_buf.append(&nul, sizeof nul))
+                    return ST_NO_MEMORY;
+                in_ptr = (const BYTE *)in_buf.data();
+                in_cb = (ULONG)in_buf.size();
+            }
         } else {
             in_ptr = (const BYTE *)"";
         }
     }
-    if (ref<cng_alg> a{ obj_get<cng_alg>(h, MAGIC_ALG) }) return set_alg_property(a.get(), pname, in_ptr, in_cb);
-    if (ref<cng_key> k{ key_get(h) }) return set_key_property(k.get(), pname, in_ptr, in_cb);
-    if (ref<cng_akey> k{ akey_get(h) }) { tt::ScopedLock l(k->lock); return set_akey_property(k.get(), pname, in_ptr, in_cb); }
-    if (ref<cng_hash> x{ hash_get(h) }) {
+    DWORD magic = 0;
+    cng_obj *o = obj_get_any<MAGIC_ALG, MAGIC_KEY, MAGIC_AKEY, MAGIC_HASH>(h, &magic);
+    if (!o) return ST_INVALID_HANDLE;
+    switch (magic) {
+    case MAGIC_ALG: { ref<cng_alg> a((cng_alg *)o); return set_alg_property(a.get(), pname, in_ptr, in_cb); }
+    case MAGIC_KEY: { ref<cng_key> k((cng_key *)o); return set_key_property(k.get(), pname, in_ptr, in_cb); }
+    case MAGIC_AKEY: {
+        ref<cng_akey> k((cng_akey *)o);
+        if (is_psn) {
+            if (flags || !in || (cb && cb > 256)) return ST_INVALID_PARAMETER;
+            int ps = mlkem_parse_ps(prop_str(in_ptr, in_cb));
+            tt::ScopedLock l(k->lock);
+            if (k->kind != AK_MLKEM) return ST_NOT_SUPPORTED;
+            if (k->finalized) return ST_INVALID_HANDLE;
+            if (!ps) return ST_INVALID_PARAMETER;
+            k->mlkem_set = ps;
+            k->bits = ps;
+            return ST_OK;
+        }
+        if (is(pname, "ECCParameters")) {
+            if (flags || !in || !cb) return ST_INVALID_PARAMETER;
+            tt::ScopedLock l(k->lock);
+            return set_ecc_explicit_params(k.get(), in_ptr, in_cb);
+        }
+        tt::ScopedLock l(k->lock);
+        return set_akey_property(k.get(), pname, in_ptr, in_cb);
+    }
+    case MAGIC_HASH: {
+        ref<cng_hash> x((cng_hash *)o);
         if (x->d->hash == H_AES_GMAC && is(pname, "IV")) {   /* AES-GMAC's nonce, before any data */
             if (!in_ptr || in_cb != 12) return ST_INVALID_PARAMETER;
             obj_lock l(x.get());
@@ -552,18 +656,19 @@ static NTSTATUS_ set_property(void *h, const WCHAR *prop, const BYTE *in, ULONG 
         }
         return ST_NOT_SUPPORTED;
     }
-    return ST_INVALID_HANDLE;
+    default: return ST_INVALID_HANDLE;
+    }
 }
-static WINAPI NTSTATUS_ tt_BCryptSetProperty(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
+static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_set_property_ms(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
 {
     NTSTATUS_ st = set_property(h, prop, in, cb, flags);
-    if (tt_debug) {
-        size_t plen = 0;
-        bool pok = prop && tt_safe_cwcsnlen(prop, 256, &plen);
-        bool str = in && cb >= 2 && !(cb & 1) && cb <= 512 && tt_mem_readable(in, cb) && !((const WCHAR *)in)[cb / 2 - 1];
-        TT_TRACE("BCryptSetProperty(%s, %s, %u bytes) -> %#x\n", pok ? wstr8(prop).c_str() : "<bad>", str ? wstr8((const WCHAR *)in).c_str() : "<binary>", cb, (unsigned)st);
-    }
+    if (__builtin_expect(tt_debug != 0, 0)) trace_set_prop_cold(prop, in, cb, st);
     return st;
+}
+static WINAPI TT_NOSP NTSTATUS_ tt_BCryptSetProperty(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
+{
+    if (!prop) return ST_INVALID_PARAMETER;
+    return bcrypt_set_property_ms(h, prop, in, cb, flags);
 }
 
 /* BCryptEnumAlgorithms: BCRYPT_ALGORITHM_IDENTIFIER { LPWSTR pszName; ULONG dwClass; ULONG dwFlags } in one
