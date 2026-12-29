@@ -6840,21 +6840,12 @@ static void builtin_richedit_attach(const char *lname)
         tt_richedit_attach(lname);
     }
 }
-static __thread int tl_loader_callout_depth;
-static void loader_callout_dec_undo(void *) { if (tl_loader_callout_depth > 0) tl_loader_callout_depth--; }
+__thread int tt_loader::tl_loader_callout_depth;
+void tt_loader::loader_callout_dec_undo(void *) { if (tl_loader_callout_depth > 0) tl_loader_callout_depth--; }
 bool tt_loader_in_callout(void)
 {
     tt_undo_left();
-    return tl_loader_callout_depth > 0;
-}
-static __attribute__((noinline)) void notify_dll_callout(tt_module *m, ULONG reason)
-{
-    tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
-    tl_loader_callout_depth++;
-    tt_loader::notify_dll(m, reason);
-    callout_undo.back();
-    callout_undo.end();
-    if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+    return tt_loader::tl_loader_callout_depth > 0;
 }
 
 /* one reference more to a builtin; from 0 it is loaded anew */
@@ -6869,7 +6860,7 @@ static void builtin_ref(tt_module *m, bool dependency)
     /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
     if (m->ldr) m->ldr->LoadReason = (ULONG)(dependency ? LoadReasonStaticDependency : LoadReasonDynamicLoad);
     builtin_listed(m, true);
-    notify_dll_callout(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+    notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
     char lname[64];
     base_name_lower(m->name, lname, sizeof lname, true);
     if (m != __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE)) builtin_load_deps(m, lname);
@@ -6900,7 +6891,7 @@ static void builtin_load_deps(tt_module *m, const char *lname)
         else if (t) { module_ref(t); ldr_sync_refs(t); }
         else {
             t = builtin_module(dl, nullptr, true, names[i]);
-            notify_dll_callout(t, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+            notify_dll(t, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
             made.push_back(t);
         }
         deps[i] = t;
@@ -8446,7 +8437,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             protect_sections(m);
             if (!m->initialized && m->ldr && m->ldr->DdagNode)
                 __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
-            if (!no_resolve) notify_dll_callout(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+            if (!no_resolve) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
     } else if (((builtin_group(lname) && ovr != OVR_NATIVE_ONLY) && (by_path || allow_sys_builtin)) || only_builtin) {
         const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
@@ -8459,7 +8450,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             free(ags_file);
             ags_file = nullptr;
             new_builtin = true;
-            if (m) notify_dll_callout(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+            if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
             if (m) builtin_load_deps(m, blname);
             if (m) builtin_richedit_attach(blname);
             if (had_ags) comctl32_v6 = true;   /* sys_file = false below */
@@ -8477,7 +8468,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         auto ensure_fwd_target = [](const char *target) {
             if (!builtin_by_lname(target)) {
                 tt_module *tm = builtin_module(target);
-                if (tm) notify_dll_callout(tm, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+                if (tm) notify_dll(tm, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
                 if (tm) builtin_load_deps(tm, target);
             }
         };

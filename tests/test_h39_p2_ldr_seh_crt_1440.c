@@ -60,12 +60,17 @@ static PIMAGE_TLS_CALLBACK p_test_tls_cb = test_tls_callback;
 #endif
 
 static volatile LONG g_notif_hits, g_notif_val = -1;
+static volatile LONG g_notif_unload_hits, g_notif_unload_val = -1;
 static void WINAPI test_dll_notif(ULONG reason, const void *data, void *ctx)
 {
     (void)data; (void)ctx;
-    if (reason == 1 && g_pIsWithinCallout) {
+    if (!g_pIsWithinCallout) return;
+    if (reason == 1) {
         g_notif_val = (int)g_pIsWithinCallout();
         InterlockedIncrement(&g_notif_hits);
+    } else if (reason == 2) {
+        g_notif_unload_val = (int)g_pIsWithinCallout();
+        InterlockedIncrement(&g_notif_unload_hits);
     }
 }
 
@@ -211,17 +216,19 @@ static void test_h39_par_12(void)
     CHECK(write_tiny_dll(dll2), "write_tiny_dll exc");
 
     g_notif_hits = 0; g_notif_val = -1;
+    g_notif_unload_hits = 0; g_notif_unload_val = -1;
     g_dm_pa_seen = 0; g_dm_pa_val = -1;
     g_dm_pd_seen = 0; g_dm_pd_val = -1;
     g_dm_throw_on_attach = 0;
     HMODULE h1 = LoadLibraryA(dll1);
     CHECK(h1 != NULL, "LoadLibraryA(dll1) failed err=%lu", GetLastError());
-    CHECK(g_notif_hits >= 1 && g_notif_val == 1, "DLL notification callout: hits=%ld val=%ld", g_notif_hits, g_notif_val);
+    CHECK(g_notif_hits >= 1 && g_notif_val == 1, "DLL notification LOADED callout: hits=%ld val=%ld", g_notif_hits, g_notif_val);
     CHECK(g_dm_pa_seen == 1 && g_dm_pa_val == 1, "DllMain PROCESS_ATTACH callout: seen=%ld val=%ld", g_dm_pa_seen, g_dm_pa_val);
     CHECK(g_pIsWithinCallout() == 0, "after LoadLibraryA must be 0");
     if (h1) {
         CHECK(FreeLibrary(h1), "FreeLibrary(dll1)");
         CHECK(g_dm_pd_seen == 1 && g_dm_pd_val == 1, "DllMain PROCESS_DETACH callout: seen=%ld val=%ld", g_dm_pd_seen, g_dm_pd_val);
+        CHECK(g_notif_unload_hits >= 1 && g_notif_unload_val == 1, "DLL notification UNLOADED callout: hits=%ld val=%ld", g_notif_unload_hits, g_notif_unload_val);
         CHECK(g_pIsWithinCallout() == 0, "after FreeLibrary must be 0");
     }
 

@@ -130,9 +130,23 @@ static TT_COLD_FN HMODULE u8_load_hooked_builtin(tt_module *m)
     }
     if (fn) {
         BOOL ok;
-        { tt::AppCall app; ok = fn((HMODULE)m->base, 1 /* DLL_PROCESS_ATTACH */, nullptr); }
+        {
+            tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
+            tl_loader_callout_depth++;
+            { tt::AppCall app; ok = fn((HMODULE)m->base, 1 /* DLL_PROCESS_ATTACH */, nullptr); }
+            callout_undo.back();
+            callout_undo.end();
+            if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+        }
         if (!ok) {
-            { tt::AppCall app; fn((HMODULE)m->base, 0 /* DLL_PROCESS_DETACH */, nullptr); }
+            {
+                tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
+                tl_loader_callout_depth++;
+                { tt::AppCall app; fn((HMODULE)m->base, 0 /* DLL_PROCESS_DETACH */, nullptr); }
+                callout_undo.back();
+                callout_undo.end();
+                if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+            }
             {
                 tt::UnwindLock lk(tt_loader_lock);
                 hooked_builtin_drop(m);
@@ -681,11 +695,18 @@ void tt_loader::notify_dll(tt_module *m, ULONG reason)
         size_t i = 0;
         for (dll_notif *n = dll_notifs; n && i < cap; n = n->next) snap[i++] = *n;
         tt::UnwindUndo undo_snap(heap_buf, free_if_nonnull);
-        for (size_t j = 0; j < i; j++) {
-            const dll_notif &n = snap[j];
-            bool live = false;
-            for (dll_notif *k = dll_notifs; k && !live; k = k->next) live = k->fn == n.fn && k->ctx == n.ctx;
-            if (live && tt_code_callable((const void *)n.fn)) { tt::AppCall app; n.fn(reason, &d, n.ctx); }
+        {
+            tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
+            tl_loader_callout_depth++;
+            for (size_t j = 0; j < i; j++) {
+                const dll_notif &n = snap[j];
+                bool live = false;
+                for (dll_notif *k = dll_notifs; k && !live; k = k->next) live = k->fn == n.fn && k->ctx == n.ctx;
+                if (live && tt_code_callable((const void *)n.fn)) { tt::AppCall app; n.fn(reason, &d, n.ctx); }
+            }
+            callout_undo.back();
+            callout_undo.end();
+            if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
         }
         undo_snap.end();
         free(heap_buf);
@@ -1078,11 +1099,22 @@ bool tt_loader::release_module(tt_module *m)
                 struct detach_call { void *fn; HMODULE h; };
                 detach_call dc = { ep, (HMODULE)m->base };
                 DWORD code = 0;
-                tt::AppCall app;
-                if (!tt_seh_guard([](void *p) {
-                        auto *c = (detach_call *)p;
-                        ((BOOL (WINAPI *)(HMODULE, DWORD, void *))c->fn)(c->h, 0 /* DLL_PROCESS_DETACH */, nullptr);
-                    }, &dc, nullptr, nullptr, &code))
+                bool ok;
+                {
+                    tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
+                    tl_loader_callout_depth++;
+                    {
+                        tt::AppCall app;
+                        ok = tt_seh_guard([](void *p) {
+                            auto *c = (detach_call *)p;
+                            ((BOOL (WINAPI *)(HMODULE, DWORD, void *))c->fn)(c->h, 0 /* DLL_PROCESS_DETACH */, nullptr);
+                        }, &dc, nullptr, nullptr, &code);
+                    }
+                    callout_undo.back();
+                    callout_undo.end();
+                    if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+                }
+                if (!ok)
                     tt_log("%s: exception %08x in hooked builtin DllMain(DLL_PROCESS_DETACH)\n", m->name, (unsigned)code);
             }
             if (!strcmp(m->name, "riched20.dll") || !strcmp(m->name, "riched32.dll") || !strcmp(m->name, "msftedit.dll"))

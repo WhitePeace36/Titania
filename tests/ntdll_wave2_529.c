@@ -590,7 +590,7 @@ static void test_group1(void)
     CHECK(p_RtlIsThreadWithinLoaderCallout() == FALSE, "RtlIsThreadWithinLoaderCallout outside lock");
     ULONG disp = 0; ULONG_PTR cookie = 0;
     if (p_LdrLockLoaderLock(0, &disp, &cookie) == STATUS_SUCCESS) {
-        CHECK(p_RtlIsThreadWithinLoaderCallout() == TRUE, "RtlIsThreadWithinLoaderCallout inside lock");
+        CHECK(p_RtlIsThreadWithinLoaderCallout() == FALSE, "RtlIsThreadWithinLoaderCallout inside lock outside callout");
         p_LdrUnlockLoaderLock(0, cookie);
     }
     CHECK(p_RtlIsThreadWithinLoaderCallout() == FALSE, "RtlIsThreadWithinLoaderCallout after unlock");
