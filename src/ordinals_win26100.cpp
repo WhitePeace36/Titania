@@ -382,29 +382,91 @@ static WINAPI HRESULT ord_s32_SHCreateDefClassObject(const GUID *riid, void **pp
     return S_OK;
 }
 
-/* #653 PathProcessCommand: where cand (< MAX_PATH) names an existing file, or directory without PPCF_NODIRECTORIES
+/* #653 PathProcessCommand: where cand names an existing file, or directory without PPCF_NODIRECTORIES
  * (0x10), as typed or found along PATH with the program extensions: its path into out, qualified when relative or
  * with PPCF_FORCEQUALIFY (0x40) */
-static bool ppc_find(const WCHAR *cand, DWORD flags, WCHAR out[260])
+static bool ppc_full_path(const std::u16string &in, std::u16string &out)
+{
+    auto full = TT_BUILTIN_FN("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    if (!full) return false;
+    WCHAR sbuf[1024];
+    DWORD m = full((const WCHAR *)in.c_str(), 1024, sbuf, nullptr);
+    if (!m) return false;
+    if (m < 1024) { out.assign((const char16_t *)sbuf, m); return true; }
+    for (int tries = 0; tries < 4; tries++) {
+        if (!tt::try_str_reset_resize(out, m)) return false;
+        DWORD r = full((const WCHAR *)in.c_str(), m, (WCHAR *)&out[0], nullptr);
+        if (!r) return false;
+        if (r < m) { out.resize(r); return true; }
+        m = r;
+    }
+    return false;
+}
+static bool ppc_search_path(const std::u16string &cand, const WCHAR *ext, std::u16string &out)
+{
+    auto search = TT_BUILTIN_FN("kernel32", SearchPathW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    if (!search) return false;
+    WCHAR sbuf[1024];
+    DWORD m = search(nullptr, (const WCHAR *)cand.c_str(), ext, 1024, sbuf, nullptr);
+    if (!m) return false;
+    if (m < 1024) { out.assign((const char16_t *)sbuf, m); return true; }
+    for (int tries = 0; tries < 4; tries++) {
+        if (!tt::try_str_reset_resize(out, m)) return false;
+        DWORD r = search(nullptr, (const WCHAR *)cand.c_str(), ext, m, (WCHAR *)&out[0], nullptr);
+        if (!r) return false;
+        if (r < m) { out.resize(r); return true; }
+        m = r;
+    }
+    return false;
+}
+static bool ppc_find(const std::u16string &cand, DWORD flags, std::u16string &out)
 {
     auto attrs = TT_BUILTIN_FN("kernel32", GetFileAttributesW, DWORD, const WCHAR *);
-    auto full = TT_BUILTIN_FN("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **);
     auto resolve = TT_BUILTIN_FN("shell32", PathResolve, int, WCHAR *, const WCHAR **, UINT);
-    if (!attrs || !full || !resolve) return false;
-    memcpy(out, cand, (tt_wcslen(cand) + 1) * sizeof(WCHAR));
-    DWORD a = attrs(out);
+    if (!attrs) return false;
+    out = cand;
+    DWORD a = attrs((const WCHAR *)out.c_str());
     bool typed = a != 0xFFFFFFFFu;
     if (!typed) {
-        if (!resolve(out, nullptr, 0x3 /* PRF_TRYPROGRAMEXTENSIONS */)) return false;
-        a = attrs(out);
-        if (a == 0xFFFFFFFFu) return false;
+        bool resolved = false;
+        if (resolve && cand.size() < 260) {
+            WCHAR tmp[260];
+            memcpy(tmp, cand.c_str(), (cand.size() + 1) * sizeof(WCHAR));
+            if (resolve(tmp, nullptr, 0x3 /* PRF_TRYPROGRAMEXTENSIONS */)) {
+                out.assign((const char16_t *)tmp);
+                a = attrs((const WCHAR *)out.c_str());
+                resolved = (a != 0xFFFFFFFFu);
+            }
+        }
+        if (!resolved) {
+            static const char16_t *const exts[] = { u"", u".pif", u".com", u".exe", u".bat", u".lnk", u".cmd" };
+            size_t sl = cand.find_last_of(u"\\/");
+            size_t dt = cand.rfind(u'.');
+            bool has_ext = (dt != std::u16string::npos && (sl == std::u16string::npos || dt > sl));
+            size_t limit = has_ext ? 1 : (sizeof(exts) / sizeof(exts[0]));
+            bool qualified = (cand.size() >= 2 && cand[1] == u':') ||
+                             (cand.size() >= 2 && (cand[0] == u'\\' || cand[0] == u'/') && (cand[1] == u'\\' || cand[1] == u'/'));
+            for (size_t i = 0; i < limit && !resolved; i++) {
+                if (qualified) {
+                    std::u16string probe = cand + exts[i];
+                    a = attrs((const WCHAR *)probe.c_str());
+                    if (a != 0xFFFFFFFFu) { out = std::move(probe); resolved = true; }
+                } else {
+                    const WCHAR *ext = exts[i][0] ? (const WCHAR *)exts[i] : nullptr;
+                    if (ppc_search_path(cand, ext, out)) {
+                        a = attrs((const WCHAR *)out.c_str());
+                        if (a != 0xFFFFFFFFu) resolved = true;
+                    }
+                }
+            }
+            if (!resolved) return false;
+        }
     }
     if ((a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) && (flags & 0x10)) return false;
-    if ((flags & 0x40) || ord_s32_PathIsRelativeW(out)) {
-        WCHAR q[260];
-        DWORD m = full(out, 260, q, nullptr);
-        if (!m || m >= 260) return false;
-        memcpy(out, q, (m + 1) * sizeof(WCHAR));
+    if ((flags & 0x40) || ord_s32_PathIsRelativeW((const WCHAR *)out.c_str())) {
+        std::u16string q;
+        if (!ppc_full_path(out, q)) return false;
+        out = std::move(q);
     }
     return true;
 }
@@ -418,16 +480,15 @@ static WINAPI LONG ord_s32_PathProcessCommand(const WCHAR *src, WCHAR *buf, int 
     if (!src || !tt_read_guest_wstr(src, snap, 0x8000)) return -1;
     const WCHAR *s = (const WCHAR *)snap.c_str();
     while (*s == ' ') s++;
-    WCHAR prog[260], cand[260];
+    std::u16string prog, cand;
     const WCHAR *args = nullptr;
     bool found = false;
     if (*s == '"') {
         const WCHAR *end = s + 1;
         while (*end && *end != '"') end++;
         size_t n = (size_t)(end - s - 1);
-        if (n && n < 260) {
-            memcpy(cand, s + 1, n * sizeof(WCHAR));
-            cand[n] = 0;
+        if (n) {
+            cand.assign((const char16_t *)(s + 1), n);
             found = ppc_find(cand, flags, prog);
             args = *end ? end + 1 : end;
         }
@@ -436,13 +497,11 @@ static WINAPI LONG ord_s32_PathProcessCommand(const WCHAR *src, WCHAR *buf, int 
             if (*p && *p != ' ') continue;
             size_t n = (size_t)(p - s);
             while (n && s[n - 1] == ' ') n--;
-            if (n >= 260) break;
             if (n) {
-                WCHAR hit[260];
-                memcpy(cand, s, n * sizeof(WCHAR));
-                cand[n] = 0;
+                std::u16string hit;
+                cand.assign((const char16_t *)s, n);
                 if (ppc_find(cand, flags, hit)) {
-                    memcpy(prog, hit, sizeof hit);
+                    prog = std::move(hit);
                     found = true;
                     args = p;
                     if (!(flags & 0x80)) break;
@@ -453,16 +512,16 @@ static WINAPI LONG ord_s32_PathProcessCommand(const WCHAR *src, WCHAR *buf, int 
     }
     if (!found) return -1;
     while (*args == ' ') args++;
-    size_t plen = tt_wcslen(prog), alen = (flags & 0x02) ? tt_wcslen(args) : 0;
+    size_t plen = prog.size(), alen = (flags & 0x02) ? tt_wcslen(args) : 0;
     bool quote = false;
     if (flags & 0x01)
-        for (size_t i = 0; i < plen; i++) quote = quote || prog[i] == ' ';
+        for (size_t i = 0; i < plen; i++) quote = quote || prog[i] == u' ';
     size_t need = plen + (quote ? 2 : 0) + (alen ? alen + 1 : 0) + 1;
     if (!buf) return (LONG)need;
     if (cch <= 0 || need > (size_t)cch || !tt_mem_writable(buf, need * sizeof(WCHAR))) return -1;
     WCHAR *o = buf;
     if (quote) *o++ = '"';
-    memcpy(o, prog, plen * sizeof(WCHAR));
+    memcpy(o, prog.c_str(), plen * sizeof(WCHAR));
     o += plen;
     if (quote) *o++ = '"';
     if (alen) { *o++ = ' '; memcpy(o, args, alen * sizeof(WCHAR)); o += alen; }

@@ -30,8 +30,8 @@
  */
 #include "dwrite.h"
 #include "util/com_slots.h"
-#include "util/guest_copy.h"
 #include "util/guest_probe.h"
+template <typename T> static inline bool layout_poke(T *p, T v) { return tt_probe_poke_copy(p, &v, sizeof(v)); }
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/read_once.h"
@@ -340,7 +340,7 @@ template <class I> struct FormatImpl : I {
             tv = fd.trim; s = fd.sign;
         }
         IDWriteInlineObject *raw = s.detach();
-        if (!tt_poke_copy(t, &tv, sizeof tv) || !tt_poke(sign, raw)) {
+        if (!tt_probe_poke_copy(t, &tv, sizeof tv) || !layout_poke(sign, raw)) {
             if (raw) release(raw);
             return E_INVALIDARG;
         }
@@ -391,7 +391,7 @@ template <class I> struct FormatImpl : I {
             fc = fd.coll ? fd.coll : ref(dwrite_system_collection());
         }
         IDWriteFontCollection *raw = fc.detach();
-        if (!tt_poke(c, raw)) {
+        if (!layout_poke(c, raw)) {
             if (raw) release(raw);
             return E_INVALIDARG;
         }
@@ -430,7 +430,7 @@ template <class I> struct FormatImpl : I {
             fb = fd.fallback;
         }
         IDWriteFontFallback *raw = fb.detach();
-        if (!tt_poke(f, raw)) {
+        if (!layout_poke(f, raw)) {
             if (raw) release(raw);
             return E_INVALIDARG;
         }
@@ -853,7 +853,7 @@ struct Analysis final : IDWriteTextAnalysisSource1 {
         *s = NULL;
         UINT32 tlen = text ? (UINT32)text->size() : 0;
         UINT32 out_n = pos < tlen ? tlen - pos : 0;
-        if (!tt_poke(n, out_n) || !tt_poke(s, (IDWriteNumberSubstitution *)NULL)) return E_INVALIDARG;
+        if (!layout_poke(n, out_n) || !layout_poke(s, (IDWriteNumberSubstitution *)NULL)) return E_INVALIDARG;
         return S_OK;
     }
     /* the format's orientation over runs of one bidi level */
@@ -1187,7 +1187,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             const Props &p = get_range(pos, r ? &rv : nullptr);
             raw = addref(p.coll ? p.coll.get() : dwrite_system_collection());
         }
-        if ((r && !tt_poke_copy(r, &rv, sizeof rv)) || !tt_poke(c, raw)) {
+        if ((r && !tt_probe_poke_copy(r, &rv, sizeof rv)) || !layout_poke(c, raw)) {
             if (raw) release(raw);
             return E_INVALIDARG;
         }
@@ -1223,7 +1223,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             LockGuard g(mu);
             raw = addref(get_range(pos, r ? &rv : nullptr).effect.get());
         }
-        if ((r && !tt_poke_copy(r, &rv, sizeof rv)) || !tt_poke(e, raw)) {
+        if ((r && !tt_probe_poke_copy(r, &rv, sizeof rv)) || !layout_poke(e, raw)) {
             if (raw) release(raw);
             return E_INVALIDARG;
         }
@@ -1239,7 +1239,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             LockGuard g(mu);
             raw = addref(get_range(pos, r ? &rv : nullptr).inl.get());
         }
-        if ((r && !tt_poke_copy(r, &rv, sizeof rv)) || !tt_poke(o, raw)) {
+        if ((r && !tt_probe_poke_copy(r, &rv, sizeof rv)) || !layout_poke(o, raw)) {
             if (raw) release(raw);
             return E_INVALIDARG;
         }
@@ -1255,7 +1255,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             LockGuard g(mu);
             raw = addref(get_range(pos, r ? &rv : nullptr).typo.get());
         }
-        if ((r && !tt_poke_copy(r, &rv, sizeof rv)) || !tt_poke(t, raw)) {
+        if ((r && !tt_probe_poke_copy(r, &rv, sizeof rv)) || !layout_poke(t, raw)) {
             if (raw) release(raw);
             return E_INVALIDARG;
         }
@@ -2347,14 +2347,14 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     { Reading g(*this);
         if (!count || !tt_mem_writable(count, sizeof *count)) return E_INVALIDARG;
         HRESULT hr = analyze();
-        if (hr) { tt_poke(count, (UINT32)0); return hr; }   /* Win11 */
+        if (hr) { layout_poke(count, (UINT32)0); return hr; }   /* Win11 */
         auto &lines = L->lines;
-        if (!tt_poke(count, (UINT32)lines.size())) return E_INVALIDARG;
+        if (!layout_poke(count, (UINT32)lines.size())) return E_INVALIDARG;
         if (max < lines.size() || !m) return E_NOT_SUFFICIENT_BUFFER_;
         for (size_t i = 0; i < lines.size(); i++) {
             const Line &l = lines[i];
             DWRITE_LINE_METRICS_ lm = { l.len, l.trailing_ws, l.newline_len, l.height, l.baseline, l.trimmed };
-            if (!tt_poke_copy(m + i, &lm, sizeof lm)) return E_INVALIDARG;
+            if (!tt_probe_poke_copy(m + i, &lm, sizeof lm)) return E_INVALIDARG;
         }
         return S_OK;
     }
@@ -2363,7 +2363,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (!m || !tt_mem_writable(m, sizeof *m)) return E_INVALIDARG;
         HRESULT hr = analyze();
         if (hr) return hr;
-        return tt_poke_copy(m, &L->tm, sizeof L->tm) ? S_OK : E_INVALIDARG;
+        return tt_probe_poke_copy(m, &L->tm, sizeof L->tm) ? S_OK : E_INVALIDARG;
     }
 
     /* ---------------- IDWriteTextLayout1-3 */
@@ -2390,7 +2390,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         DWRITE_TEXT_METRICS1_ out_m = {};
         static_cast<DWRITE_TEXT_METRICS_ &>(out_m) = L->tm;
         out_m.heightIncludingTrailingWhitespace = L->height_ws;
-        return tt_poke_copy(m, &out_m, sizeof out_m) ? S_OK : E_INVALIDARG;
+        return tt_probe_poke_copy(m, &out_m, sizeof out_m) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI TT_NOSP InvalidateLayout() override { LockGuard g(mu); dirty = true; return S_OK; }
     /* ---- IDWriteTextLayout4 */
@@ -2433,14 +2433,14 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     { Reading g(*this);
         if (!count || !tt_mem_writable(count, sizeof *count)) return E_INVALIDARG;
         HRESULT hr = analyze();
-        if (hr) { tt_poke(count, (UINT32)0); return hr; }   /* Win11 */
+        if (hr) { layout_poke(count, (UINT32)0); return hr; }   /* Win11 */
         auto &lines = L->lines;
-        if (!tt_poke(count, (UINT32)lines.size())) return E_INVALIDARG;
+        if (!layout_poke(count, (UINT32)lines.size())) return E_INVALIDARG;
         if (max < lines.size() || !m) return E_NOT_SUFFICIENT_BUFFER_;
         for (size_t i = 0; i < lines.size(); i++) {
             const Line &l = lines[i];
             DWRITE_LINE_METRICS1_ lm = { { l.len, l.trailing_ws, l.newline_len, l.height, l.baseline, l.trimmed }, l.lead_before, l.lead_after };
-            if (!tt_poke_copy(m + i, &lm, sizeof lm)) return E_INVALIDARG;
+            if (!tt_probe_poke_copy(m + i, &lm, sizeof lm)) return E_INVALIDARG;
         }
         return S_OK;
     }
@@ -2531,22 +2531,22 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         DWRITE_OVERHANG_METRICS_ om = (ink.any && L->reading < 2)
             ? DWRITE_OVERHANG_METRICS_{ -ink.l, -ink.t, ink.r - tm.layoutWidth, ink.b - tm.layoutHeight }
             : DWRITE_OVERHANG_METRICS_{ -tm.left, -tm.top, tm.left + tm.width - tm.layoutWidth, tm.top + tm.height - tm.layoutHeight };
-        return tt_poke_copy(m, &om, sizeof om) ? S_OK : E_INVALIDARG;
+        return tt_probe_poke_copy(m, &om, sizeof om) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetClusterMetrics(DWRITE_CLUSTER_METRICS_ *m, UINT32 max, UINT32 *count) override
     { Reading g(*this);
         if (!count || !tt_mem_writable(count, sizeof *count)) return E_INVALIDARG;
         HRESULT hr = analyze();
-        if (hr) { tt_poke(count, (UINT32)0); return hr; }   /* Win11 */
+        if (hr) { layout_poke(count, (UINT32)0); return hr; }   /* Win11 */
         auto &cl = L->cl;
-        if (!tt_poke(count, (UINT32)cl.size())) return E_INVALIDARG;
+        if (!layout_poke(count, (UINT32)cl.size())) return E_INVALIDARG;
         UINT32 copy = m ? std::min<UINT32>(max, (UINT32)cl.size()) : 0;
         for (UINT32 i = 0; i < copy; i++) {
             const Cluster &c = cl[i];
             DWRITE_CLUSTER_METRICS_ cm = {};
             cm.width = c.width; cm.length = (UINT16)c.len;
             cm.canWrapLineAfter = c.can_wrap; cm.isWhitespace = c.ws; cm.isNewline = c.newline; cm.isSoftHyphen = c.soft_hyphen; cm.isRightToLeft = c.rtl;
-            if (!tt_poke_copy(m + i, &cm, sizeof cm)) return E_INVALIDARG;
+            if (!tt_probe_poke_copy(m + i, &cm, sizeof cm)) return E_INVALIDARG;
         }
         if (max < cl.size() || (!m && !cl.empty())) return E_NOT_SUFFICIENT_BUFFER_;
         return S_OK;
@@ -2565,7 +2565,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             best = std::max(best, cur);
             if (c.can_wrap || c.newline) { cur = 0; ws_run = 0; }
         }
-        return tt_poke(w, best) ? S_OK : E_INVALIDARG;
+        return layout_poke(w, best) ? S_OK : E_INVALIDARG;
     }
 
     /* ---------------- hit testing */
@@ -2649,13 +2649,13 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             to_page(*L.get(), nullptr, u, 0, &ox, &oy);
             ox = om.left;
         }
-        return (tt_poke(x, ox) && tt_poke(y, oy) && tt_poke_copy(m, &om, sizeof om)) ? S_OK : E_INVALIDARG;
+        return (layout_poke(x, ox) && layout_poke(y, oy) && tt_probe_poke_copy(m, &om, sizeof om)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI HitTestPoint(FLOAT x, FLOAT y, BOOL *trailing, BOOL *inside, DWRITE_HIT_TEST_METRICS_ *m) override
     { Reading g(*this);
         if (!trailing || !inside || !m || !tt_mem_writable(trailing, sizeof *trailing) || !tt_mem_writable(inside, sizeof *inside) || !tt_mem_writable(m, sizeof *m)) return E_INVALIDARG;
         HRESULT hr = analyze();
-        if (hr) { DWRITE_HIT_TEST_METRICS_ z = {}; tt_poke(trailing, (BOOL)FALSE); tt_poke(inside, (BOOL)FALSE); tt_poke_copy(m, &z, sizeof z); return hr; }   /* Win11 */
+        if (hr) { DWRITE_HIT_TEST_METRICS_ z = {}; layout_poke(trailing, (BOOL)FALSE); layout_poke(inside, (BOOL)FALSE); tt_probe_poke_copy(m, &z, sizeof z); return hr; }   /* Win11 */
         auto &cl = L->cl;
         auto &lines = L->lines;
         FLOAT &top = L->top;
@@ -2681,7 +2681,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                 BOOL tr = FALSE, ins = in && x == l.x;
                 om = { l.start, 0, l.x, top + l.top, 0, l.height, rtl_para() ? 1u : 0u, TRUE, FALSE };
                 if (vert()) page_rect(*L.get(), om);
-                return (tt_poke(trailing, tr) && tt_poke(inside, ins) && tt_poke_copy(m, &om, sizeof om)) ? S_OK : E_INVALIDARG;
+                return (layout_poke(trailing, tr) && layout_poke(inside, ins) && tt_probe_poke_copy(m, &om, sizeof om)) ? S_OK : E_INVALIDARG;
             }
         }
         bool has_sign_box = l.trimmed && l.sign && l.visible_end < l.c1;
@@ -2693,7 +2693,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             UINT32 t1 = cl[l.c1 - 1].start + cl[l.c1 - 1].len;
             om = { t0, t1 - t0, l.sign_x, top + l.top + l.baseline - sm.baseline, sw, sm.height, cl[l.visible_end].level, FALSE, TRUE };   /* its own box (q1440.sign.sign.HitTestPoint.GetMetrics.SetMaxWidth_60) */
             if (vert()) page_rect(*L.get(), om);
-            return (tt_poke(trailing, (BOOL)tr) && tt_poke(inside, (BOOL)ins) && tt_poke_copy(m, &om, sizeof om)) ? S_OK : E_INVALIDARG;
+            return (layout_poke(trailing, (BOOL)tr) && layout_poke(inside, (BOOL)ins) && tt_probe_poke_copy(m, &om, sizeof om)) ? S_OK : E_INVALIDARG;
         };
         if (has_sign_box) {
             if (sign_left && x < l.sign_x) return hit_sign(true, false);
@@ -2715,7 +2715,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         cluster_metrics(k, &om);
         if (cl[k].newline) om.length = 1;
         if (vert()) page_rect(*L.get(), om);
-        return (tt_poke(trailing, (BOOL)trail) && tt_poke(inside, (BOOL)in) && tt_poke_copy(m, &om, sizeof om)) ? S_OK : E_INVALIDARG;
+        return (layout_poke(trailing, (BOOL)trail) && layout_poke(inside, (BOOL)in) && tt_probe_poke_copy(m, &om, sizeof om)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI HitTestTextRange(UINT32 pos, UINT32 n, FLOAT ox, FLOAT oy, DWRITE_HIT_TEST_METRICS_ *m, UINT32 max, UINT32 *count) override
     { Reading g(*this);
@@ -2765,9 +2765,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             if (vert()) for (auto &h : out) page_rect(*L.get(), h);   /* the empty range's caret came from HitTestTextPosition */
         }
         for (auto &h : out) { h.left += ox; h.top += oy; }
-        if (!tt_poke(count, (UINT32)out.size())) return E_INVALIDARG;
+        if (!layout_poke(count, (UINT32)out.size())) return E_INVALIDARG;
         if (max < out.size() || !m) return E_NOT_SUFFICIENT_BUFFER_;
-        if (!out.empty() && !tt_poke_copy(m, out.data(), out.size() * sizeof *m)) return E_INVALIDARG;
+        if (!out.empty() && !tt_probe_poke_copy(m, out.data(), out.size() * sizeof *m)) return E_INVALIDARG;
         return S_OK;
     }
 };
@@ -2793,7 +2793,7 @@ HRESULT dwrite_create_text_format(const WCHAR *family, IDWriteFontCollection *c,
         f_undo.end();
     }
     publish(f);
-    if (!tt_poke(out, static_cast<void *>(static_cast<IDWriteTextFormat *>(f)))) { f->Release(); return E_INVALIDARG; }
+    if (!layout_poke(out, static_cast<void *>(static_cast<IDWriteTextFormat *>(f)))) { f->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -2825,7 +2825,7 @@ HRESULT dwrite_create_text_format3(const WCHAR *family, IDWriteFontCollection *c
         f_undo.end();
     }
     publish(f);
-    if (!tt_poke(out, static_cast<IDWriteTextFormat3 *>(f))) { f->Release(); return E_INVALIDARG; }
+    if (!layout_poke(out, static_cast<IDWriteTextFormat3 *>(f))) { f->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -2833,7 +2833,7 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
 {
     using namespace tt_dwrite_layout;
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    if (!tt_poke(out, (void *)NULL)) return E_INVALIDARG;
+    if (!layout_poke(out, (void *)NULL)) return E_INVALIDARG;
     if (!format || !s || !(w >= 0) || !(h >= 0)) return E_INVALIDARG;
     size_t sb = 0;
     if (len) {
@@ -2848,7 +2848,7 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
         if (!tt_mem_readable(s, sb)) return E_INVALIDARG;
     }
     DWRITE_MATRIX_ xform = {};
-    if (t && !tt_peek_copy(&xform, t, sizeof xform)) return E_INVALIDARG;
+    if (t && !tt_probe_peek_copy(&xform, t, sizeof xform)) return E_INVALIDARG;
     auto *l = new (std::nothrow) TextLayout();
     if (!l || !l->L.get()) { if (l) l->Release(); return E_OUTOFMEMORY; }
     {
@@ -2856,7 +2856,7 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
         if (HRESULT hr = read_format((IDWriteTextFormat *)format, l->fd)) { l_undo.end(); l->Release(); return hr; }
         if (len) {
             if (!tt::try_str_reset_resize(l->text, (size_t)len)) { l_undo.end(); l->Release(); return E_OUTOFMEMORY; }
-            if (!tt_peek_copy(&l->text[0], s, sb)) { l_undo.end(); l->Release(); return E_INVALIDARG; }
+            if (!tt_probe_peek_copy(&l->text[0], s, sb)) { l_undo.end(); l->Release(); return E_INVALIDARG; }
         }
         l->maxw = w; l->maxh = h; l->mode = mode; l->ppd = ppd > 0 ? ppd : 1;
         if (t) { l->xform = xform; l->has_xform = true; }
@@ -2867,7 +2867,7 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
         l->spans.emplace(0, std::move(p));
         l_undo.end();
     }
-    if (!tt_poke(out, static_cast<void *>(static_cast<IDWriteTextLayout *>(l)))) { l->Release(); return E_INVALIDARG; }
+    if (!layout_poke(out, static_cast<void *>(static_cast<IDWriteTextLayout *>(l)))) { l->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -2907,6 +2907,6 @@ HRESULT dwrite_create_ellipsis_sign(void *format, void **out)
         }
     }
     e_undo.end();
-    if (!tt_poke(out, static_cast<void *>(static_cast<IDWriteInlineObject *>(e)))) { e->Release(); return E_INVALIDARG; }
+    if (!layout_poke(out, static_cast<void *>(static_cast<IDWriteInlineObject *>(e)))) { e->Release(); return E_INVALIDARG; }
     return S_OK;
 }

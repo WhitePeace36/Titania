@@ -569,7 +569,11 @@ static bool dbgprint_filter(const EXCEPTION_RECORD *rec, void *) { return rec->E
 static __thread bool in_dbgprint;   /* fallback for TEB-less threads; TEB.SameTebFlags.InDbgPrint is authoritative */
 static NTSTATUS dbg_vprint(const char *prefix, ULONG component, ULONG level, const char *fmt, const void *args)
 {
-    uint16_t *sf = tt_thread_has_teb() ? (uint16_t *)(tt_teb() + TEB_SameTebFlags) : nullptr;
+    uint8_t *teb = tt_thread_has_teb() ? tt_teb() : nullptr;
+    uint16_t *sf = teb ? (uint16_t *)(teb + TEB_SameTebFlags) : nullptr;
+#if !TT_64
+    uint16_t *sf64 = teb ? (uint16_t *)(tt_teb64_of(teb) + TEB64_SameTebFlags) : nullptr;
+#endif
     if (sf ? (__atomic_load_n(sf, __ATOMIC_ACQUIRE) & TEB_STF_IN_DEBUG_PRINT) : in_dbgprint) return 0;
     extern uint8_t *tt_current_peb(void);
     uint8_t *peb = tt_current_peb();
@@ -600,8 +604,14 @@ static NTSTATUS dbg_vprint(const char *prefix, ULONG component, ULONG level, con
     DWORD code;
     in_dbgprint = true;
     if (sf) __atomic_fetch_or(sf, (uint16_t)TEB_STF_IN_DEBUG_PRINT, __ATOMIC_RELEASE);
+#if !TT_64
+    if (sf64) __atomic_fetch_or(sf64, (uint16_t)TEB_STF_IN_DEBUG_PRINT, __ATOMIC_RELEASE);
+#endif
     bool handled = tt_seh_guard(dbgprint_raise_call, &dr, dbgprint_filter, nullptr, &code);
     if (sf) __atomic_fetch_and(sf, (uint16_t)~TEB_STF_IN_DEBUG_PRINT, __ATOMIC_RELEASE);
+#if !TT_64
+    if (sf64) __atomic_fetch_and(sf64, (uint16_t)~TEB_STF_IN_DEBUG_PRINT, __ATOMIC_RELEASE);
+#endif
     in_dbgprint = false;
     if (!handled && tt_debug) tt_log("DbgPrint: %s", buf);
     return 0;

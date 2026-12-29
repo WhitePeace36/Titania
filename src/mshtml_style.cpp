@@ -5,8 +5,7 @@
  */
 #include "mshtml_internal.h"
 #include "util/ascii.h"
-#include "util/guest_copy.h"
-#include "util/peek_len.h"
+#include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -107,7 +106,7 @@ static inline bool read_guest_wstr_s(const WCHAR *w, std::u16string &out)
     std::u16string().swap(out);
     if (!w) return false;
     size_t len = 0;
-    if (!tt_peek_len(w, &len)) return false;
+    if (!tt_safe_cwcsnlen(w, SIZE_MAX, &len)) return false;
     if (!len) return true;
     size_t bytes = 0, chars = 0, probe_bytes = 0;
     if (len > out.max_size() || !tt::checked_mul(len, sizeof(WCHAR), &bytes) ||
@@ -115,7 +114,7 @@ static inline bool read_guest_wstr_s(const WCHAR *w, std::u16string &out)
         return false;
     if (len > 7 && !tt::try_alloc_probe(probe_bytes)) return false;
     std::u16string tmp(len, u'\0');
-    if (!tt_peek_copy(&tmp[0], w, bytes)) return false;
+    if (!tt_probe_peek_copy(&tmp[0], w, bytes)) return false;
     size_t nul = tmp.find(char16_t(0));
     if (nul != std::u16string::npos) tmp.resize(nul);
     out.swap(tmp);

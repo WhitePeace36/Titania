@@ -13,6 +13,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include <limits.h>
 #include <algorithm>
 #include <map>
 #include <memory>
@@ -603,11 +604,12 @@ static WINAPI GpStatus tt_GdipMeasureCharacterRanges(GpGraphics *g, const WCHAR 
     if (!g || !s || !font || !rect || !fmt || !regions || !tt_mem_readable(rect, sizeof(*rect))) return InvalidParameter;
     if (n == -1) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen(s, 1 << 20, &slen)) return InvalidParameter;
+        if (!tt_safe_wcsnlen(s, (size_t)INT_MAX, &slen) || slen >= (size_t)INT_MAX) return InvalidParameter;
         n = (INT)slen;
     }
-    if (n < 0 || n > (1 << 20)) return InvalidParameter;
-    if (n && !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) return InvalidParameter;
+    if (n < 0) return InvalidParameter;
+    size_t sbytes = 0;
+    if (n && (!tt::checked_mul((size_t)n, sizeof(WCHAR), &sbytes) || !tt_mem_readable(s, sbytes))) return InvalidParameter;
     GP_LOCK(g);
     if (!gp_obj_valid(font, GP_KIND_FONT) || !gp_obj_valid(fmt, GP_KIND_STRFMT)) return InvalidParameter;
     if (count < (INT)fmt->ranges.size()) return InvalidParameter;
@@ -816,11 +818,12 @@ static WINAPI GpStatus tt_GdipAddPathString(GpPath *path, const WCHAR *s, INT n,
     if (!path || !s || !fam || !rect || !tt_mem_readable(rect, sizeof(*rect))) return InvalidParameter;
     if (n == -1) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen(s, 1 << 20, &slen)) return InvalidParameter;
+        if (!tt_safe_wcsnlen(s, (size_t)INT_MAX, &slen) || slen >= (size_t)INT_MAX) return InvalidParameter;
         n = (INT)slen;
     }
-    if (n < 0 || n > (1 << 20)) return InvalidParameter;
-    if (n && !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) return InvalidParameter;
+    if (n < 0) return InvalidParameter;
+    size_t sbytes = 0;
+    if (n && (!tt::checked_mul((size_t)n, sizeof(WCHAR), &sbytes) || !tt_mem_readable(s, sbytes))) return InvalidParameter;
     if (!n || rect->Width < 0 || em == 0) return Ok;   /* Win11: a zero em size adds nothing */
     const REAL ref = 1024;   /* outlines at a 1024 pixel em, scaled to em world units */
     FontDC fd(fam->name, ref, style);

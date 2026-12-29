@@ -12,7 +12,7 @@
 #include "util/call_refs.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
-#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -1155,7 +1155,7 @@ public:
             safe_release_com(disp);
             return (hr < 0) ? hr : E_FAIL;
         }
-        if (!tt_poke(out_disp, disp)) {
+        if (!tt_probe_poke_copy(out_disp, &disp, sizeof(disp))) {
             safe_release_com(disp);
             return E_POINTER;
         }
@@ -1318,7 +1318,7 @@ public:
                         disp_map_.push_back(MappedDisp{ i, inner, std::move(canonical) });
                     }
                 }
-                if (!tt_poke(out_id, mapped)) return E_POINTER;
+                if (!tt_probe_poke_copy(out_id, &mapped, sizeof(mapped))) return E_POINTER;
                 return S_OK;
             }
             if (sdx) refs.undo(sdx);

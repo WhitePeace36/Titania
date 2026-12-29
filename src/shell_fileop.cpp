@@ -384,7 +384,17 @@ static ws full(const ws &p)
 {
     WCHAR buf[1024];
     DWORD n = K().GetFullPathNameW(W(p), 1024, buf, nullptr);
-    return n && n < 1024 ? ws((const char16_t *)buf, n) : p;
+    if (!n) return p;
+    if (n < 1024) return ws((const char16_t *)buf, n);
+    for (int tries = 0; tries < 4; tries++) {
+        ws out;
+        if (!tt::try_str_reset_resize(out, n)) return p;
+        DWORD m = K().GetFullPathNameW(W(p), n, (WCHAR *)&out[0], nullptr);
+        if (!m) return p;
+        if (m < n) { out.resize(m); return out; }
+        n = m;
+    }
+    return p;
 }
 /* a \\?\ name that the normalisation changes ("\\?\C:\d\x." is x then, "\\?\C:\d\ " the folder): refused, not its neighbour */
 static bool verbatim_changes(const ws &p) { return !p.compare(0, 4, u"\\\\?\\") && full(p) != p; }
@@ -1233,9 +1243,7 @@ static DWORD run_copy_move(op_state &o, UINT func, const std::vector<ws> &from, 
     size_t n = from.size(), m = to.size();
     bool multi = o.req->fFlags & FOF_MULTIDESTFILES;
     bool pairwise = multi && n == m, spread = multi && n > 1 && n != m;
-    WCHAR cwdbuf[1024];
-    DWORD cl = K().GetFullPathNameW((const WCHAR *)u".", 1024, cwdbuf, nullptr);
-    ws cwd = cl && cl < 1024 ? ws((const char16_t *)cwdbuf, cl) : ws(u".");
+    ws cwd = full(u".");
     auto dest = [&](size_t i) -> ws { size_t k = pairwise || spread ? i : 0; return k < m ? full(to[k]) : cwd; };
     /* the targets that are used: no wildcards; exact pairs no longer than MAX_PATH */
     for (size_t i = 0; i < n; i++) {

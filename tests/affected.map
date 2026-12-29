@@ -20542,3 +20542,17 @@ src/shell32_ns.h                      ^test_h32_comdat_hdr_1440\b
 src/webservices_internal.h            ^test_h32_comdat_hdr_1440\b
 src/xaudio2_internal.h                ^test_h32_comdat_hdr_1440\b
 tests/test_h32_comdat_hdr_1440.c      ^test_h32_comdat_hdr_1440\b
+
+# test_h32_comdat_misc_1440: Bug Hunt 32 COMDAT tt_peek_table, GDI+ caps, long paths, WoW64 TEB64, VM Discard/FlushPWB
+src/dwrite_layout.cpp                 ^test_h32_comdat_misc_1440\b
+src/mf_dxva_ifaces.cpp                ^test_h32_comdat_misc_1440\b
+src/combase_proxy_ext.cpp             ^test_h32_comdat_misc_1440\b
+src/mshtml_script.cpp                 ^test_h32_comdat_misc_1440\b
+src/mshtml_style.cpp                  ^test_h32_comdat_misc_1440\b
+src/gdiplus_text.cpp                  ^test_h32_comdat_misc_1440\b
+src/shell_fileop.cpp                  ^test_h32_comdat_misc_1440\b
+src/ole32_storage.cpp                 ^test_h32_comdat_misc_1440\b
+src/ordinals_win26100.cpp             ^test_h32_comdat_misc_1440\b
+src/kernel32_more.cpp                 ^test_h32_comdat_misc_1440\b
+src/kernel32_vm.cpp                   ^test_h32_comdat_misc_1440\b
+tests/test_h32_comdat_misc_1440.c     ^test_h32_comdat_misc_1440\b

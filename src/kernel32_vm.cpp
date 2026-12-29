@@ -9040,21 +9040,40 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
         }
     };
     DWORD err = 0;
-    /* Preserve dirty write-watch pages before MADV_DONTNEED and re-arm WP markers after, skipping away.take
-     * (mremap MREMAP_DONTUNMAP) so vm_userfaultfd_ctx is never stripped on >= 4 MiB watched ranges. */
-    if (discard && has_watch) {
-        extern void tt_write_watch_on_protect(void *addr, size_t size);
-        each_ww(tt_write_watch_on_protect);
-    }
-    if (discard && !used_host && !has_watch && !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED)) away.take((uint8_t *)addr, size);   /* (taking would undo a VirtualLock) */
-    if (discard && madvise(addr, size, MADV_DONTNEED) != 0) {
-        /* Linux returns EINVAL for mlock'd (VirtualLock) pages without discarding — benign for Windows
-         * DiscardVirtualMemory, whereas ENOMEM means part of the range is unmapped. */
-        if (errno != EINVAL) err = ERROR_INVALID_PARAMETER;
-    }
-    if (discard && has_watch && !err) {
-        extern void tt_write_watch_rearm(void *addr, size_t size);
-        each_ww(tt_write_watch_rearm);
+    if (discard) {
+        /* Preserve dirty write-watch pages before MADV_DONTNEED and re-arm WP markers after, skipping away.take
+         * (mremap MREMAP_DONTUNMAP) so vm_userfaultfd_ctx is never stripped on >= 4 MiB watched ranges. */
+        if (has_watch) {
+            extern void tt_write_watch_on_protect(void *addr, size_t size);
+            each_ww(tt_write_watch_on_protect);
+        }
+        vm_away::span spans[16];
+        int nspans = (!used_host && !has_watch && !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED))
+                         ? away.collect_committed((uint8_t *)addr, (uint8_t *)addr + size, spans, 16) : 0;   /* (taking would undo a VirtualLock) */
+        bool pinned = (size >= VM_OFFLOCK_MIN || nspans > 0 ||
+                       __atomic_load_n(&mem_lock, __ATOMIC_RELAXED) > 1) &&
+                      vm_busy_add_locked(a, end);
+        if (pinned) {
+            tt_nosuspend_enter();
+            mem_lock_leave();
+        }
+        for (int i = 0; i < nspans; i++) away.take_mapped(spans[i].lo, spans[i].sz);
+        int mr = madvise(addr, size, MADV_DONTNEED);
+        int me = mr != 0 ? errno : 0;
+        if (pinned) {
+            mem_lock_enter();
+            tt_nosuspend_leave();
+        }
+        if (mr != 0 && me != EINVAL) {
+            /* Linux returns EINVAL for mlock'd (VirtualLock) pages without discarding — benign for Windows
+             * DiscardVirtualMemory, whereas ENOMEM means part of the range is unmapped. */
+            err = ERROR_INVALID_PARAMETER;
+        }
+        if (has_watch && !err) {
+            extern void tt_write_watch_rearm(void *addr, size_t size);
+            each_ww(tt_write_watch_rearm);
+        }
+        if (pinned) vm_busy_remove_locked(a, end);
     }
     mem_lock_leave();
     return err;
@@ -9151,24 +9170,59 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_FlushInstructionCache(
  * of a touched page does the same: the TLB shootdown IPIs every CPU that runs one of our threads. Bug: sent
  * GLOBAL_EXPEDITED, which reaches only processes registered for it (none here): a local fence only. */
 static pthread_mutex_t fpwb_lock = PTHREAD_MUTEX_INITIALIZER;
-static char *fpwb_page_init()   /* NULL: membarrier works; MAP_FAILED: neither works (a fence is all there is) */
+static int fpwb_state;   /* 0: uninit, 1: membarrier, 2: mprotect page, 3: fence-only */
+static char *fpwb_page;
+static inline __attribute__((always_inline)) long vm_membarrier_raw(int cmd)
 {
-    if (syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0) return NULL;
-    char *p = (char *)mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p != MAP_FAILED) tt_vm_hide_range(p, 4096);
-    return p;
+#if defined(__x86_64__)
+    long r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "a"((long)SYS_membarrier), "D"((long)cmd), "S"(0L), "d"(0L)
+                     : "rcx", "r11", "memory");
+    return r;
+#else
+    return syscall(SYS_membarrier, cmd, 0, 0);
+#endif
 }
-static WINAPI void tt_FlushProcessWriteBuffers(void)
+static WINAPI __attribute__((noinline, cold)) void fpwb_slow(void)
 {
-    static char *const page = fpwb_page_init();
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!page) { syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0); return; }
-    if (page == MAP_FAILED) return;
-    pthread_mutex_lock(&fpwb_lock);
+    int st = __atomic_load_n(&fpwb_state, __ATOMIC_ACQUIRE);
+    if (st == 0) {
+        tt::ScopedLock l(fpwb_lock);
+        st = __atomic_load_n(&fpwb_state, __ATOMIC_RELAXED);
+        if (st == 0) {
+            if (syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0) {
+                st = 1;
+            } else {
+                char *p = (char *)mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p != MAP_FAILED) {
+                    tt_vm_hide_range(p, 4096);
+                    fpwb_page = p;
+                    st = 2;
+                } else {
+                    st = 3;
+                }
+            }
+            __atomic_store_n(&fpwb_state, st, __ATOMIC_RELEASE);
+        }
+    }
+    if (st == 1) { syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0); return; }
+    if (st == 3) return;
+    tt::ScopedLock l(fpwb_lock);
+    char *page = fpwb_page;
     mprotect(page, 4096, PROT_READ | PROT_WRITE);
     __atomic_add_fetch(page, 1, __ATOMIC_SEQ_CST);   /* the page in the TLB, so taking access must flush it everywhere */
     mprotect(page, 4096, PROT_NONE);
-    pthread_mutex_unlock(&fpwb_lock);
+}
+static WINAPI TT_NOSP void tt_FlushProcessWriteBuffers(void)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&fpwb_state, __ATOMIC_ACQUIRE) == 1, 1)) {
+        vm_membarrier_raw(MEMBARRIER_CMD_PRIVATE_EXPEDITED);
+        return;
+    }
+    fpwb_slow();
 }
 static WINAPI SIZE_T tt_GetLargePageMinimum(void)
 {

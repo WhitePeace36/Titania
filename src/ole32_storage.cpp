@@ -1859,8 +1859,17 @@ ustr full_path(const WCHAR *name)
     K32(GetFullPathNameW, DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **));
     WCHAR buf[1024];
     DWORD n = GetFullPathNameW_(name, 1024, buf, nullptr);
-    if (!n || n >= 1024) return wstr(name);
-    return wstr(buf);
+    if (!n) return wstr(name);
+    if (n < 1024) return ustr((const char16_t *)buf, n);
+    for (int tries = 0; tries < 4; tries++) {
+        ustr out;
+        if (!tt::try_str_reset_resize(out, n)) return wstr(name);
+        DWORD m = GetFullPathNameW_(name, n, (WCHAR *)&out[0], nullptr);
+        if (!m) return wstr(name);
+        if (m < n) { out.resize(m); return out; }
+        n = m;
+    }
+    return wstr(name);
 }
 
 HANDLE open_file(const WCHAR *name, bool write, DWORD share, DWORD disp, HRESULT *hr)
@@ -1879,15 +1888,56 @@ HRESULT create_docfile(const WCHAR *name, DWORD mode, int version, IStorage **ou
     std::unique_ptr<WCHAR[]> tmp_buf;
     if (!name) {
         /* a temporary compound file with a unique name, gone after the last Release */
-        tmp_buf.reset(new (std::nothrow) WCHAR[2048]);
-        if (!tmp_buf) return cfb::STG_E_INSUFFICIENTMEMORY;
-        WCHAR *tmp = tmp_buf.get();
-        WCHAR *dir = tmp + 1024;
         K32(GetTempPathW, DWORD (WINAPI *)(DWORD, WCHAR *));
         K32(GetTempFileNameW, UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *));
         static const WCHAR pfx[] = { 'S', 'T', 'O', 0 };
-        DWORD n = GetTempPathW_(1024, dir);
-        if (!n || n >= 1024 || !GetTempFileNameW_(dir, pfx, 0, tmp)) return cfb::STG_E_INSUFFICIENTMEMORY;
+        ustr dir;
+        DWORD cap = 1024;
+        for (int tries = 0; tries < 4; tries++) {
+            if (!tt::try_str_reset_resize(dir, cap)) return cfb::STG_E_INSUFFICIENTMEMORY;
+            DWORD n = GetTempPathW_(cap, (WCHAR *)&dir[0]);
+            if (!n) return cfb::STG_E_INSUFFICIENTMEMORY;
+            if (n < cap) { dir.resize(n); break; }
+            cap = n;
+            if (tries == 3) return cfb::STG_E_INSUFFICIENTMEMORY;
+        }
+        size_t tmp_cap = std::max<size_t>(dir.size() + 48, 260);
+        tmp_buf.reset(new (std::nothrow) WCHAR[tmp_cap]);
+        if (!tmp_buf) return cfb::STG_E_INSUFFICIENTMEMORY;
+        WCHAR *tmp = tmp_buf.get();
+        if (!GetTempFileNameW_((const WCHAR *)dir.c_str(), pfx, 0, tmp)) {
+            /* GetTempFileNameW is capped at MAX_PATH - 14 by Win32 ABI; create directly on long Z: TMP dirs. */
+            if (!dir.empty() && dir.back() != u'\\' && dir.back() != u'/') dir.push_back(u'\\');
+            K32(CreateFileW, HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+            K32(CloseHandle, BOOL (WINAPI *)(HANDLE));
+            static uint32_t stg_tmp_seq = 0;
+            static const char hex[] = "0123456789ABCDEF";
+            bool ok = false;
+            for (int tries = 0; tries < 64; tries++) {
+                uint32_t seq = __atomic_add_fetch(&stg_tmp_seq, 1, __ATOMIC_RELAXED);
+                uint32_t pid = (uint32_t)getpid();
+                ustr cand = dir;
+                cand.append(u"STO");
+                for (int s = 28; s >= 0; s -= 4) cand.push_back((char16_t)hex[(pid >> s) & 15u]);
+                cand.push_back(u'_');
+                for (int s = 28; s >= 0; s -= 4) cand.push_back((char16_t)hex[(seq >> s) & 15u]);
+                cand.append(u".tmp");
+                HANDLE th = CreateFileW_((const WCHAR *)cand.c_str(), 0x40000000u, 0, nullptr, 1 /* CREATE_NEW */, 0x80, nullptr);
+                if (th != (HANDLE)(intptr_t)-1) {
+                    CloseHandle_(th);
+                    if (cand.size() + 1 > tmp_cap) {
+                        tmp_cap = cand.size() + 1;
+                        tmp_buf.reset(new (std::nothrow) WCHAR[tmp_cap]);
+                        if (!tmp_buf) return cfb::STG_E_INSUFFICIENTMEMORY;
+                        tmp = tmp_buf.get();
+                    }
+                    memcpy(tmp, cand.c_str(), (cand.size() + 1) * sizeof(WCHAR));
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok) return cfb::STG_E_INSUFFICIENTMEMORY;
+        }
         name = tmp;
         mode |= STGM_CREATE | STGM_DELETEONRELEASE;
     } else if (!*name) return cfb::STG_E_INVALIDNAME;
