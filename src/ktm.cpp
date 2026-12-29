@@ -6,6 +6,7 @@
  */
 #include "titania.h"
 #include "ktm_internal.h"
+#include "util/handle_rights.h"
 #include "util/named_object.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
@@ -79,11 +80,11 @@ static bool valid_ktm_sa(const void *&sa, tt_sa_copy &own)
     return true;
 }
 
-/* Open...: a handle to `o` (handle-pinned reference, taken over), as its descriptor allows. Without one it has every right, whatever was asked for. */
+/* Open...: a handle to `o` (handle-pinned reference, taken over), with the requested/allowed rights. */
 static HANDLE open_existing(tt_object *o, DWORD access)
 {
     DWORD rights = 0;
-    if (o->sd) if (DWORD e = tt_ktm_open_rights(o, access, &rights)) { tt_object_handle_unpin(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    if (DWORD e = tt_ktm_open_rights(o, access, &rights)) { tt_object_handle_unpin(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
     HANDLE h = tt_handle_alloc_counted(o, rights, false, true);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     return h;
@@ -104,43 +105,47 @@ static_assert(KTM_OVERLAPPED_SIZE == (TT_64 ? 32 : 20), "OVERLAPPED ABI size");
 
 } // namespace
 
-static KtmRef<tx_state> tx_get(HANDLE h)
+template <class T>
+static DWORD ktm_ref(HANDLE h, int kind, void (*destroy_fn)(void *), DWORD req_right, KtmRef<T> &out, DWORD *rights_out = nullptr)
 {
-    tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!r || r->u.custom.kind != 'T' || r->u.custom.destroy != tx_destroy) return {};
-    auto *p = (tx_state *)r->u.custom.data;
-    return { std::move(r), p };
+    if (tt_is_pseudo_handle(h)) return ERROR_INVALID_HANDLE;
+    DWORD granted = 0;
+    tt::Ref r = tt_ref_rights(h, TT_OBJ_CUSTOM, &granted);
+    if (!r || r->u.custom.kind != kind || r->u.custom.destroy != destroy_fn || !r->u.custom.data)
+        return ERROR_INVALID_HANDLE;
+    if (req_right && !tt_rights_all(granted, req_right))
+        return ERROR_ACCESS_DENIED;
+    if (rights_out) *rights_out = granted;
+    out.ptr = (T *)r->u.custom.data;
+    out.obj = std::move(r);
+    return 0;
 }
 
-static KtmRef<tm_state> tm_get(HANDLE h)
+static DWORD tx_get(HANDLE h, DWORD req_right, KtmRef<tx_state> &out)
 {
-    tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!r || r->u.custom.kind != 'M' || r->u.custom.destroy != tm_destroy) return {};
-    auto *p = (tm_state *)r->u.custom.data;
-    return { std::move(r), p };
+    return ktm_ref(h, tt_ktm::KIND_TX, tx_destroy, req_right, out);
 }
 
-static KtmRef<rm_state> rm_get(HANDLE h)
+static DWORD tm_get(HANDLE h, DWORD req_right, KtmRef<tm_state> &out)
 {
-    tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!r || r->u.custom.kind != 'R' || r->u.custom.destroy != rm_destroy) return {};
-    auto *p = (rm_state *)r->u.custom.data;
-    return { std::move(r), p };
+    return ktm_ref(h, tt_ktm::KIND_TM, tm_destroy, req_right, out);
 }
 
-static KtmRef<enlist_state> enlist_get(HANDLE h)
+static DWORD rm_get(HANDLE h, DWORD req_right, KtmRef<rm_state> &out)
 {
-    tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!r || r->u.custom.kind != 'E' || r->u.custom.destroy != enlist_destroy) return {};
-    auto *p = (enlist_state *)r->u.custom.data;
-    return { std::move(r), p };
+    return ktm_ref(h, tt_ktm::KIND_RM, rm_destroy, req_right, out);
+}
+
+static DWORD enlist_get(HANDLE h, DWORD req_right, KtmRef<enlist_state> &out, DWORD *rights_out = nullptr)
+{
+    return ktm_ref(h, tt_ktm::KIND_EN, enlist_destroy, req_right, out, rights_out);
 }
 
 /* Returns 0 (active), 1 (committed), 2 (rolled back), or -1 (not a KTM transaction handle). */
 int tt_ktm_tx_state(HANDLE h)
 {
-    auto t = tx_get(h);
-    if (!t) return -1;
+    KtmRef<tx_state> t;
+    if (tx_get(h, 0, t)) return -1;
     auto &reg = ktm_reg();
     tt::ScopedLock lk(reg.mu);
     return (int)t->state;
@@ -208,7 +213,7 @@ static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD
             return INVALID_HANDLE_VALUE;
         }
     }
-    HANDLE h = tt_handle_alloc_counted(o, 0, tt_sa_inherit(sa_p), true);
+    HANDLE h = tt_handle_alloc_counted(o, tt_ktm::TX_ALL_ACCESS, tt_sa_inherit(sa_p), true);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -247,8 +252,8 @@ static WINAPI HANDLE tt_OpenTransaction(DWORD desired_access, void *tx_id)
 
 static WINAPI BOOL tt_CommitTransaction(HANDLE h)
 {
-    auto t = tx_get(h);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<tx_state> t;
+    if (DWORD err = tx_get(h, tt_ktm::TX_COMMIT, t)) { tt_set_last_error(err); return FALSE; }
     KtmGuid tx_id{};
     std::unordered_map<std::string, tt_ktm::TxStagedFile> staged;
     std::vector<std::pair<tt_object *, tt_ktm::KtmNotification>> pending_notifs;
@@ -291,8 +296,8 @@ static WINAPI BOOL tt_CommitTransactionAsync(HANDLE h) { return tt_CommitTransac
 
 static WINAPI BOOL tt_RollbackTransaction(HANDLE h)
 {
-    auto t = tx_get(h);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<tx_state> t;
+    if (DWORD err = tx_get(h, tt_ktm::TX_ROLLBACK, t)) { tt_set_last_error(err); return FALSE; }
     KtmGuid tx_id{};
     std::unordered_map<std::string, tt_ktm::TxStagedFile> staged;
     {
@@ -313,8 +318,8 @@ static WINAPI BOOL tt_RollbackTransactionAsync(HANDLE h) { return tt_RollbackTra
 
 static WINAPI BOOL tt_GetTransactionId(HANDLE h, void *out_id)
 {
-    auto t = tx_get(h);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<tx_state> t;
+    if (DWORD err = tx_get(h, tt_ktm::TX_QUERY_INFORMATION, t)) { tt_set_last_error(err); return FALSE; }
     if (!out_id || !tt_mem_writable(out_id, sizeof(KtmGuid))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
@@ -326,8 +331,8 @@ static WINAPI BOOL tt_GetTransactionId(HANDLE h, void *out_id)
 /* TRANSACTION_OUTCOME: 1 undetermined, 2 committed, 3 aborted */
 static WINAPI BOOL tt_GetTransactionInformation(HANDLE h, DWORD *outcome, DWORD *iso, DWORD *isof, DWORD *timeout, DWORD n, LPWSTR desc)
 {
-    auto t = tx_get(h);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<tx_state> t;
+    if (DWORD err = tx_get(h, tt_ktm::TX_QUERY_INFORMATION, t)) { tt_set_last_error(err); return FALSE; }
     if ((outcome && !tt_mem_writable(outcome, sizeof(DWORD))) ||
         (iso && !tt_mem_writable(iso, sizeof(DWORD))) ||
         (isof && !tt_mem_writable(isof, sizeof(DWORD))) ||
@@ -373,8 +378,8 @@ static WINAPI BOOL tt_GetTransactionInformation(HANDLE h, DWORD *outcome, DWORD 
 
 static WINAPI BOOL tt_SetTransactionInformation(HANDLE h, DWORD iso, DWORD isof, DWORD timeout, LPWSTR desc)
 {
-    auto t = tx_get(h);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<tx_state> t;
+    if (DWORD err = tx_get(h, tt_ktm::TX_SET_INFORMATION, t)) { tt_set_last_error(err); return FALSE; }
     std::u16string dstr;
     if (desc && !read_optional_wstr(desc, dstr)) {
         tt_set_last_error(KTM_ERR_NOACCESS);
@@ -440,7 +445,7 @@ static WINAPI HANDLE tt_CreateTransactionManager(void *sa, LPWSTR log_file_name,
         tt::ScopedLock lk(reg.mu);
         reg_insert_locked(reg.tms, m->id, o);
     }
-    HANDLE h = tt_handle_alloc_counted(o, 0, tt_sa_inherit(sa_p), true);
+    HANDLE h = tt_handle_alloc_counted(o, tt_ktm::TM_ALL_ACCESS, tt_sa_inherit(sa_p), true);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -507,8 +512,8 @@ static WINAPI HANDLE tt_OpenTransactionManagerById(void *tm_id, DWORD desired_ac
 
 static WINAPI BOOL tt_GetTransactionManagerId(HANDLE h, void *out_id)
 {
-    auto m = tm_get(h);
-    if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<tm_state> m;
+    if (DWORD err = tm_get(h, tt_ktm::TM_QUERY_INFORMATION, m)) { tt_set_last_error(err); return FALSE; }
     if (!out_id || !tt_mem_writable(out_id, sizeof(KtmGuid))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
@@ -519,8 +524,8 @@ static WINAPI BOOL tt_GetTransactionManagerId(HANDLE h, void *out_id)
 
 static WINAPI BOOL tt_GetCurrentClockTransactionManager(HANDLE h, void *vclock_out)
 {
-    auto m = tm_get(h);
-    if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<tm_state> m;
+    if (DWORD err = tm_get(h, tt_ktm::TM_QUERY_INFORMATION, m)) { tt_set_last_error(err); return FALSE; }
     if (!vclock_out || !tt_mem_writable(vclock_out, sizeof(int64_t))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
@@ -537,8 +542,8 @@ static WINAPI BOOL tt_GetCurrentClockTransactionManager(HANDLE h, void *vclock_o
 
 static WINAPI BOOL tt_RecoverTransactionManager(HANDLE h)
 {
-    auto m = tm_get(h);
-    if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<tm_state> m;
+    if (DWORD err = tm_get(h, tt_ktm::TM_RECOVER, m)) { tt_set_last_error(err); return FALSE; }
     auto &reg = ktm_reg();
     tt::ScopedLock lk(reg.mu);
     if (m->volatile_tm) {
@@ -551,8 +556,8 @@ static WINAPI BOOL tt_RecoverTransactionManager(HANDLE h)
 
 static WINAPI BOOL tt_RollforwardTransactionManager(HANDLE h, void *vclock_in)
 {
-    auto m = tm_get(h);
-    if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<tm_state> m;
+    if (DWORD err = tm_get(h, tt_ktm::TM_RECOVER, m)) { tt_set_last_error(err); return FALSE; }
     int64_t vc = 0;
     bool has_vc = false;
     if (vclock_in) {
@@ -597,8 +602,8 @@ static WINAPI BOOL tt_RenameTransactionManager(LPWSTR log_file_name, void *exist
 
 static WINAPI BOOL tt_PrivIsLogWritableTransactionManager(HANDLE h)
 {
-    auto m = tm_get(h);
-    if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<tm_state> m;
+    if (DWORD err = tm_get(h, tt_ktm::TM_QUERY_INFORMATION, m)) { tt_set_last_error(err); return FALSE; }
     return !m->volatile_tm ? TRUE : FALSE;
 }
 
@@ -607,9 +612,9 @@ static WINAPI BOOL tt_PrivIsLogWritableTransactionManager(HANDLE h)
 static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD create_opts, HANDLE tm_handle, LPWSTR desc)
 {
     tt_ktm::rm_drain_retired();
-    auto m = tm_get(tm_handle);
-    if (!m) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
+    KtmRef<tm_state> m;
+    if (DWORD err = tm_get(tm_handle, tt_ktm::TM_CREATE_RM, m)) {
+        tt_set_last_error(err);
         return INVALID_HANDLE_VALUE;
     }
     KtmGuid id = make_guid();
@@ -665,7 +670,7 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
             return INVALID_HANDLE_VALUE;
         }
     }
-    HANDLE h = tt_handle_alloc_counted(o, 0, tt_sa_inherit(sa_p), true);
+    HANDLE h = tt_handle_alloc_counted(o, tt_ktm::RM_ALL_ACCESS, tt_sa_inherit(sa_p), true);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -676,9 +681,9 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
 
 static WINAPI HANDLE tt_OpenResourceManager(DWORD desired_access, HANDLE tm_handle, void *rm_guid)
 {
-    auto m = tm_get(tm_handle);
-    if (!m) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
+    KtmRef<tm_state> m;
+    if (DWORD err = tm_get(tm_handle, 0, m)) {
+        tt_set_last_error(err);
         return INVALID_HANDLE_VALUE;
     }
     if (!rm_guid || !tt_mem_readable(rm_guid, sizeof(KtmGuid))) {
@@ -703,8 +708,8 @@ static WINAPI HANDLE tt_OpenResourceManager(DWORD desired_access, HANDLE tm_hand
 
 static WINAPI BOOL tt_RecoverResourceManager(HANDLE h)
 {
-    auto r = rm_get(h);
-    if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<rm_state> r;
+    if (DWORD err = rm_get(h, tt_ktm::RM_RECOVER, r)) { tt_set_last_error(err); return FALSE; }
     bool first = false;
     {
         auto &reg = ktm_reg();
@@ -724,11 +729,16 @@ static WINAPI BOOL tt_RecoverResourceManager(HANDLE h)
 
 static WINAPI BOOL tt_SetResourceManagerCompletionPort(HANDLE h, HANDLE iocp, ULONG_PTR key)
 {
-    auto r = rm_get(h);
-    if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<rm_state> r;
+    if (DWORD err = rm_get(h, tt_ktm::RM_SET_INFORMATION, r)) { tt_set_last_error(err); return FALSE; }
     tt::Ref iocp_ref;
-    if (!iocp || tt_nt_ref(iocp, TT_OBJ_IOCP, iocp_ref) != 0) {
+    DWORD iocp_rights = 0;
+    if (!iocp || tt_nt_ref_rights(iocp, TT_OBJ_IOCP, iocp_ref, &iocp_rights) != 0) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!tt_rights_any(iocp_rights, 0x0002u /* IO_COMPLETION_MODIFY_STATE */)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
     pthread_mutex_lock(&r->nq_mu);
@@ -744,8 +754,8 @@ static WINAPI BOOL tt_SetResourceManagerCompletionPort(HANDLE h, HANDLE iocp, UL
 static WINAPI BOOL tt_GetNotificationResourceManager(HANDLE h, void *notif, ULONG notif_len, DWORD timeout_ms, ULONG *ret_len)
 {
     tt_ktm::rm_drain_retired();
-    auto r = rm_get(h);
-    if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<rm_state> r;
+    if (DWORD err = rm_get(h, tt_ktm::RM_GET_NOTIFICATION, r)) { tt_set_last_error(err); return FALSE; }
     if (ret_len && !tt_mem_writable(ret_len, sizeof(ULONG))) {
         tt_set_last_error(KTM_ERR_NOACCESS);
         return FALSE;
@@ -840,8 +850,8 @@ static WINAPI BOOL tt_GetNotificationResourceManager(HANDLE h, void *notif, ULON
 
 static WINAPI BOOL tt_GetNotificationResourceManagerAsync(HANDLE h, void *notif, ULONG notif_len, ULONG *ret_len, void *ov)
 {
-    auto r = rm_get(h);
-    if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<rm_state> r;
+    if (DWORD err = rm_get(h, tt_ktm::RM_GET_NOTIFICATION, r)) { tt_set_last_error(err); return FALSE; }
     if (ret_len && !tt_mem_writable(ret_len, sizeof(ULONG))) {
         tt_set_last_error(KTM_ERR_NOACCESS);
         return FALSE;
@@ -866,8 +876,8 @@ static WINAPI BOOL tt_GetNotificationResourceManagerAsync(HANDLE h, void *notif,
 
 static WINAPI BOOL tt_PrivPropagationComplete(HANDLE h, ULONG request_cookie, ULONG buf_len, void *buf)
 {
-    auto r = rm_get(h);
-    if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<rm_state> r;
+    if (DWORD err = rm_get(h, tt_ktm::RM_COMPLETE_PROPAGATION, r)) { tt_set_last_error(err); return FALSE; }
     if (buf_len && (!buf || !tt_mem_readable(buf, buf_len))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
@@ -878,16 +888,16 @@ static WINAPI BOOL tt_PrivPropagationComplete(HANDLE h, ULONG request_cookie, UL
 
 static WINAPI BOOL tt_PrivPropagationFailed(HANDLE h, ULONG request_cookie)
 {
-    auto r = rm_get(h);
-    if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<rm_state> r;
+    if (DWORD err = rm_get(h, tt_ktm::RM_COMPLETE_PROPAGATION, r)) { tt_set_last_error(err); return FALSE; }
     (void)request_cookie;
     return TRUE;
 }
 
 static WINAPI BOOL tt_PrivRegisterProtocolAddressInformation(HANDLE h, void *protocol_id, ULONG info_size, void *info, ULONG create_opts)
 {
-    auto r = rm_get(h);
-    if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<rm_state> r;
+    if (DWORD err = rm_get(h, tt_ktm::RM_REGISTER_PROTOCOL, r)) { tt_set_last_error(err); return FALSE; }
     if (!protocol_id || !tt_mem_readable(protocol_id, sizeof(KtmGuid))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
@@ -910,10 +920,10 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    auto r = rm_get(rm_handle);
-    if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE; }
-    auto t = tx_get(tx_handle);
-    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE; }
+    KtmRef<rm_state> r;
+    if (DWORD err = rm_get(rm_handle, tt_ktm::RM_ENLIST, r)) { tt_set_last_error(err); return INVALID_HANDLE_VALUE; }
+    KtmRef<tx_state> t;
+    if (DWORD err = tx_get(tx_handle, tt_ktm::TX_ENLIST, t)) { tt_set_last_error(err); return INVALID_HANDLE_VALUE; }
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
@@ -950,7 +960,7 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
         tt::ScopedLock lk(reg.mu);
         reg_insert_locked(reg.enlists, e->id, o);
     }
-    HANDLE h = tt_handle_alloc_counted(o, 0, tt_sa_inherit(sa_p), true);
+    HANDLE h = tt_handle_alloc_counted(o, tt_ktm::EN_ALL_ACCESS, tt_sa_inherit(sa_p), true);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -961,8 +971,8 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
 
 static WINAPI HANDLE tt_OpenEnlistment(DWORD desired_access, HANDLE rm_handle, void *enlist_id)
 {
-    auto r = rm_get(rm_handle);
-    if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE; }
+    KtmRef<rm_state> r;
+    if (DWORD err = rm_get(rm_handle, 0, r)) { tt_set_last_error(err); return INVALID_HANDLE_VALUE; }
     if (!enlist_id || !tt_mem_readable(enlist_id, sizeof(KtmGuid))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
@@ -985,8 +995,8 @@ static WINAPI HANDLE tt_OpenEnlistment(DWORD desired_access, HANDLE rm_handle, v
 
 static WINAPI BOOL tt_GetEnlistmentId(HANDLE h, void *out_id)
 {
-    auto e = enlist_get(h);
-    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<enlist_state> e;
+    if (DWORD err = enlist_get(h, tt_ktm::EN_QUERY_INFORMATION, e)) { tt_set_last_error(err); return FALSE; }
     if (!out_id || !tt_mem_writable(out_id, sizeof(KtmGuid))) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
@@ -997,8 +1007,8 @@ static WINAPI BOOL tt_GetEnlistmentId(HANDLE h, void *out_id)
 
 static WINAPI BOOL tt_SetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size, void *buf)
 {
-    auto e = enlist_get(h);
-    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<enlist_state> e;
+    if (DWORD err = enlist_get(h, tt_ktm::EN_SET_INFORMATION, e)) { tt_set_last_error(err); return FALSE; }
     if (buf_size && !buf) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
@@ -1038,8 +1048,8 @@ static WINAPI BOOL tt_SetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size,
 
 static WINAPI BOOL tt_GetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size, void *buf, ULONG *buf_used)
 {
-    auto e = enlist_get(h);
-    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<enlist_state> e;
+    if (DWORD err = enlist_get(h, tt_ktm::EN_QUERY_INFORMATION, e)) { tt_set_last_error(err); return FALSE; }
     BYTE *copy = nullptr;
     ULONG need = 0;
     bool oom = false;
@@ -1080,18 +1090,23 @@ static WINAPI BOOL tt_GetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size,
 
 static WINAPI BOOL tt_RecoverEnlistment(HANDLE h, void *enlist_key)
 {
-    auto e = enlist_get(h);
-    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<enlist_state> e;
+    if (DWORD err = enlist_get(h, tt_ktm::EN_RECOVER, e)) { tt_set_last_error(err); return FALSE; }
     auto &reg = ktm_reg();
     tt::ScopedLock lk(reg.mu);
     e->key = enlist_key;
     return TRUE;
 }
 
-static BOOL enlist_phase_op(HANDLE h, void *vclock, DWORD target_phase, bool require_superior, ULONG next_notif = 0)
+static BOOL enlist_phase_op(HANDLE h, void *vclock, DWORD target_phase, bool require_superior, DWORD req_right, ULONG next_notif = 0)
 {
-    auto e = enlist_get(h);
-    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    KtmRef<enlist_state> e;
+    DWORD granted = 0;
+    if (DWORD err = enlist_get(h, req_right, e, &granted)) { tt_set_last_error(err); return FALSE; }
+    if (!req_right && !tt_rights_any(granted, tt_ktm::EN_SUBORDINATE_RIGHTS | tt_ktm::EN_SUPERIOR_RIGHTS)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     if (vclock && !tt_mem_readable(vclock, sizeof(int64_t))) {
         tt_set_last_error(KTM_ERR_NOACCESS);
         return FALSE;
@@ -1137,17 +1152,17 @@ static BOOL enlist_phase_op(HANDLE h, void *vclock, DWORD target_phase, bool req
     return TRUE;
 }
 
-static WINAPI BOOL tt_PrePrepareEnlistment(HANDLE h, void *vc) { return enlist_phase_op(h, vc, 1, true); }
-static WINAPI BOOL tt_PrepareEnlistment(HANDLE h, void *vc)    { return enlist_phase_op(h, vc, 2, true); }
-static WINAPI BOOL tt_CommitEnlistment(HANDLE h, void *vc)     { return enlist_phase_op(h, vc, 3, true); }
-static WINAPI BOOL tt_RollbackEnlistment(HANDLE h, void *vc)   { return enlist_phase_op(h, vc, 4, false); }
-static WINAPI BOOL tt_ReadOnlyEnlistment(HANDLE h, void *vc)   { return enlist_phase_op(h, vc, 5, false); }
+static WINAPI BOOL tt_PrePrepareEnlistment(HANDLE h, void *vc) { return enlist_phase_op(h, vc, 1, true, tt_ktm::EN_SUPERIOR_RIGHTS); }
+static WINAPI BOOL tt_PrepareEnlistment(HANDLE h, void *vc)    { return enlist_phase_op(h, vc, 2, true, tt_ktm::EN_SUPERIOR_RIGHTS); }
+static WINAPI BOOL tt_CommitEnlistment(HANDLE h, void *vc)     { return enlist_phase_op(h, vc, 3, true, tt_ktm::EN_SUPERIOR_RIGHTS); }
+static WINAPI BOOL tt_RollbackEnlistment(HANDLE h, void *vc)   { return enlist_phase_op(h, vc, 4, false, 0); }
+static WINAPI BOOL tt_ReadOnlyEnlistment(HANDLE h, void *vc)   { return enlist_phase_op(h, vc, 5, false, tt_ktm::EN_SUBORDINATE_RIGHTS); }
 
-static WINAPI BOOL tt_PrePrepareComplete(HANDLE h, void *vc)   { return enlist_phase_op(h, vc, 1, false, tt_ktm::NOTIFY_PREPARE); }
-static WINAPI BOOL tt_PrepareComplete(HANDLE h, void *vc)      { return enlist_phase_op(h, vc, 2, false, tt_ktm::NOTIFY_COMMIT); }
-static WINAPI BOOL tt_CommitComplete(HANDLE h, void *vc)       { return enlist_phase_op(h, vc, 3, false); }
-static WINAPI BOOL tt_RollbackComplete(HANDLE h, void *vc)     { return enlist_phase_op(h, vc, 4, false); }
-static WINAPI BOOL tt_SinglePhaseReject(HANDLE h, void *vc)    { return enlist_phase_op(h, vc, 4, false); }
+static WINAPI BOOL tt_PrePrepareComplete(HANDLE h, void *vc)   { return enlist_phase_op(h, vc, 1, false, tt_ktm::EN_SUBORDINATE_RIGHTS, tt_ktm::NOTIFY_PREPARE); }
+static WINAPI BOOL tt_PrepareComplete(HANDLE h, void *vc)      { return enlist_phase_op(h, vc, 2, false, tt_ktm::EN_SUBORDINATE_RIGHTS, tt_ktm::NOTIFY_COMMIT); }
+static WINAPI BOOL tt_CommitComplete(HANDLE h, void *vc)       { return enlist_phase_op(h, vc, 3, false, tt_ktm::EN_SUBORDINATE_RIGHTS); }
+static WINAPI BOOL tt_RollbackComplete(HANDLE h, void *vc)     { return enlist_phase_op(h, vc, 4, false, tt_ktm::EN_SUBORDINATE_RIGHTS); }
+static WINAPI BOOL tt_SinglePhaseReject(HANDLE h, void *vc)    { return enlist_phase_op(h, vc, 4, false, tt_ktm::EN_SUBORDINATE_RIGHTS); }
 
 TT_EXPORTS("ktmw32", ktm,
     TT_X(CommitComplete),

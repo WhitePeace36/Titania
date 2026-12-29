@@ -22193,3 +22193,7 @@ src/shlwapi_ext.cpp                       ^test_h45_p1_shl_mshtml_dhcp_1440\b
 src/mshtml_dom.cpp                        ^test_h45_p1_shl_mshtml_dhcp_1440\b
 src/dhcpcsvc.cpp                          ^test_h45_p1_shl_mshtml_dhcp_1440\b
 tests/test_h45_p1_shl_mshtml_dhcp_1440.c  ^test_h45_p1_shl_mshtml_dhcp_1440\b
+# test_h45_p1_ktm_access_1440: Bug Hunt 45 P1 H45-NFI-02 + Hunt 46 P1 H46-UNI-07 KTM access & recovery log
+src/ktm.cpp                           ^test_h45_p1_ktm_access_1440\b
+src/ntdll_ktm_syscalls.cpp            ^test_h45_p1_ktm_access_1440\b
+tests/test_h45_p1_ktm_access_1440.c   ^test_h45_p1_ktm_access_1440\b

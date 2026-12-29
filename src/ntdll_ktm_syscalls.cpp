@@ -886,8 +886,10 @@ static bool carry_on(const std::vector<uint8_t> &log)
         for (std::string &s : f) {
             const void *nul = at < log.size() ? memchr(&log[at], 0, log.size() - at) : nullptr;
             if (!nul) return true;
-            s.assign((const char *)&log[at]);
-            at += s.size() + 1;
+            size_t len = (const uint8_t *)nul - &log[at];
+            if (!tt::try_str_reserve(s, len)) return false;
+            s.assign((const char *)&log[at], len);
+            at += len + 1;
         }
         Rec r{};
         if (sscanf(f[0].c_str(), "%d %d %llu %llu %llu %llu %lld %ld",
@@ -901,6 +903,7 @@ static bool carry_on(const std::vector<uint8_t> &log)
         r.target = std::move(f[1]);
         r.stage = std::move(f[2]);
         r.name = std::move(f[3]);
+        if (!tt::try_vec_grow(recs, recs.size() + 1u)) return false;
         recs.push_back(std::move(r));
     }
     if (recs.empty()) return true;
@@ -968,7 +971,10 @@ static void tx_recover(void)
     std::vector<std::string> logs;
     while (struct dirent *e = tt_readdir(d)) {
         const char *ext = strrchr(e->d_name, '.');
-        if (ext && strcmp(ext, ".log") == 0) logs.push_back(dir + e->d_name);
+        if (ext && strcmp(ext, ".log") == 0) {
+            if (!tt::try_vec_grow(logs, logs.size() + 1u)) break;
+            logs.push_back(dir + e->d_name);
+        }
     }
     closedir(d);
     for (const std::string &p : logs) {
@@ -981,7 +987,7 @@ static void tx_recover(void)
             fl = flock(fd, LOCK_EX | LOCK_NB);
         } while (fl < 0 && errno == EINTR);
         if (!fl && !fstat(fd, &st) && st.st_nlink &&
-            tt_read_regular_file(p.c_str(), log, 64u << 20) && carry_on(log))
+            tt_read_regular_file(p.c_str(), log, SIZE_MAX, /*nofollow=*/true) && carry_on(log))
             (void)unlink(p.c_str());
         close(fd);
     }
