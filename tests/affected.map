@@ -21647,3 +21647,11 @@ src/loader.cpp                        ^test_h40_p0_ldr_tls_wl_1440\b
 src/ntdll_ldr.cpp                     ^test_h40_p0_ldr_tls_wl_1440\b
 src/wayland.cpp                       ^test_h40_p0_ldr_tls_wl_1440\b
 tests/test_h40_p0_ldr_tls_wl_1440.c   ^test_h40_p0_ldr_tls_wl_1440\b
+
+# test_h38_p2_dml_shf_d2d_1440: Hunt 37+38 P2 DirectML + ShellFileOp + D2D1Clip + AmdGpu + ComDlgExtra
+src/directml.cpp                        ^test_h38_p2_dml_shf_d2d_1440\b
+src/shell_fileop.cpp                    ^test_h38_p2_dml_shf_d2d_1440\b
+src/d2d1_clip.cpp                       ^test_h38_p2_dml_shf_d2d_1440\b
+src/amd_gpu.cpp                         ^test_h38_p2_dml_shf_d2d_1440\b
+src/comdlg_extra.cpp                    ^test_h38_p2_dml_shf_d2d_1440\b
+tests/test_h38_p2_dml_shf_d2d_1440.c    ^test_h38_p2_dml_shf_d2d_1440\b

@@ -136,10 +136,10 @@ static WINAPI BOOL tt_GetDiskFreeSpaceW(LPCWSTR root, DWORD *spc, DWORD *bps, DW
         if (!tt_read_guest_wstr(root, wroot)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         if (wroot.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     }
-    if ((spc && !tt_mem_writable(spc, sizeof(DWORD))) ||
-        (bps && !tt_mem_writable(bps, sizeof(DWORD))) ||
-        (free_clusters && !tt_mem_writable(free_clusters, sizeof(DWORD))) ||
-        (total_clusters && !tt_mem_writable(total_clusters, sizeof(DWORD)))) {
+    if ((spc && !tt_mem_writable_ms(spc, sizeof(DWORD))) ||
+        (bps && !tt_mem_writable_ms(bps, sizeof(DWORD))) ||
+        (free_clusters && !tt_mem_writable_ms(free_clusters, sizeof(DWORD))) ||
+        (total_clusters && !tt_mem_writable_ms(total_clusters, sizeof(DWORD)))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
@@ -167,7 +167,11 @@ static WINAPI BOOL tt_GetDiskFreeSpaceW(LPCWSTR root, DWORD *spc, DWORD *bps, DW
     DWORD spc_v = 8, bps_v = 512;
     DWORD free_v = f > 0xFFFFFFFFull ? 0xFFFFFFFFu : (DWORD)f;
     DWORD tot_v = t > 0xFFFFFFFFull ? 0xFFFFFFFFu : (DWORD)t;
-    if ((spc && !tt_poke_copy(spc, &spc_v, sizeof spc_v)) ||
+    if ((spc && !tt_mem_writable_ms(spc, sizeof(DWORD))) ||
+        (bps && !tt_mem_writable_ms(bps, sizeof(DWORD))) ||
+        (free_clusters && !tt_mem_writable_ms(free_clusters, sizeof(DWORD))) ||
+        (total_clusters && !tt_mem_writable_ms(total_clusters, sizeof(DWORD))) ||
+        (spc && !tt_poke_copy(spc, &spc_v, sizeof spc_v)) ||
         (bps && !tt_poke_copy(bps, &bps_v, sizeof bps_v)) ||
         (free_clusters && !tt_poke_copy(free_clusters, &free_v, sizeof free_v)) ||
         (total_clusters && !tt_poke_copy(total_clusters, &tot_v, sizeof tot_v))) {
@@ -754,11 +758,36 @@ static std::string trash_dir()
     if (h && *h == '/') return std::string(h) + "/.local/share/Trash";
     return "";
 }
-static void mkdirs_host(const std::string &p, mode_t m)
+/* Iterative O_NOFOLLOW|O_DIRECTORY mkdir -p: never traverses symlinks, rejects '..' and EEXIST-on-file. */
+static bool mkdirs_host(const std::string &p, mode_t m)
 {
-    std::string c = p;
-    for (size_t i = 1; i < c.size(); i++) if (c[i] == '/') { c[i] = 0; mkdir(c.c_str(), m); c[i] = '/'; }
-    mkdir(c.c_str(), m);
+    if (p.empty() || p[0] != '/') return false;
+    int cur;
+    do { cur = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (cur < 0 && errno == EINTR);
+    if (cur < 0) return false;
+    size_t i = 0;
+    while (i < p.size()) {
+        while (i < p.size() && p[i] == '/') i++;
+        if (i >= p.size()) break;
+        size_t j = i;
+        while (j < p.size() && p[j] != '/') j++;
+        std::string comp(p, i, j - i);
+        i = j;
+        if (comp == ".") continue;
+        if (comp == "..") { close(cur); return false; }
+        int next;
+        do { next = openat(cur, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next < 0 && errno == EINTR);
+        if (next < 0 && errno == ENOENT) {
+            if (mkdirat(cur, comp.c_str(), m) == 0 || errno == EEXIST) {
+                do { next = openat(cur, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next < 0 && errno == EINTR);
+            }
+        }
+        if (next < 0) { close(cur); return false; }
+        close(cur);
+        cur = next;
+    }
+    close(cur);
+    return true;
 }
 /* test hook (TITANIA_TEST_HOOKS=1, process variable TITANIA_TEST_TRASH_NOMODES=1): trash folders behave as on a file
  * system without POSIX modes (every folder reads 0777, chmod changes nothing) */
@@ -833,8 +862,10 @@ static std::string trash_for(const std::string &r, std::string &topdir)
         std::string e = home;
         while (stat(e.c_str(), &ts)) { size_t k = e.rfind('/'); if (!k || k == std::string::npos) { e = "/"; break; } e.resize(k); }
         if (same_mount(e, r)) {
-            mkdirs_host(home, 0700);
-            char *rh = realpath(home.c_str(), nullptr);   /* a home trash linked to another disk is followed (L9, as GIO) */
+            struct stat hls;
+            /* Preserve review 227 L9 (pre-existing symlinked home trash); otherwise create with O_NOFOLLOW + S_ISDIR. */
+            bool ok = (!lstat(home.c_str(), &hls) && S_ISLNK(hls.st_mode)) || mkdirs_host(home, 0700);
+            char *rh = ok ? realpath(home.c_str(), nullptr) : nullptr;   /* a home trash linked to another disk is followed (L9, as GIO) */
             std::string h = rh ? rh : "";
             free(rh);
             if (!h.empty() && same_mount(h, r) && own_trash(h, false)) return h;
@@ -1328,9 +1359,11 @@ static void *build_mappings(const std::vector<std::pair<ws, ws>> &maps, bool ans
 static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi, bool skip = false)
 {
     SHFILEOPSTRUCTW_ snap{};
-    if (!req || !tt_mem_writable(req, sizeof(*req)) || !tt_peek_copy(&snap, req, sizeof snap) || !snap.pFrom)
+    if (!req || !tt_mem_writable_ms(req, sizeof(*req)) || !tt_peek_copy(&snap, req, sizeof snap) || !snap.pFrom)
         return ERROR_INVALID_PARAMETER;
-    req->fAnyOperationsAborted = FALSE;
+    BOOL init_aborted = FALSE;
+    if (!tt_poke_copy(&req->fAnyOperationsAborted, &init_aborted, sizeof init_aborted))
+        return ERROR_INVALID_PARAMETER;
     UINT func = snap.wFunc;
     if (func < FO_MOVE || func > FO_RENAME) return ERROR_INVALID_PARAMETER;
     if (func != FO_DELETE && !snap.pTo) return ERROR_ACCESS_DENIED;
@@ -1360,8 +1393,19 @@ static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi, bool skip = false)
         for (const char *c = msg; *c; c++) m += (char16_t)*c;
         K().MessageBoxW(snap.hwnd, W(m), (const WCHAR *)u"Error", 0x10 /* MB_ICONERROR */);
     }
-    req->fAnyOperationsAborted = o.aborted;
-    if (o.f & FOF_WANTMAPPINGHANDLE) req->hNameMappings = build_mappings(o.maps, ansi);
+    BOOL aborted_v = o.aborted ? TRUE : FALSE;
+    void *maps_h = (o.f & FOF_WANTMAPPINGHANDLE) ? build_mappings(o.maps, ansi) : nullptr;
+    if (tt_mem_writable_ms(&req->fAnyOperationsAborted, sizeof req->fAnyOperationsAborted))
+        (void)tt_poke_copy(&req->fAnyOperationsAborted, &aborted_v, sizeof aborted_v);
+    if (o.f & FOF_WANTMAPPINGHANDLE) {
+        if (!tt_mem_writable_ms(&req->hNameMappings, sizeof req->hNameMappings) ||
+            !tt_poke_copy(&req->hNameMappings, &maps_h, sizeof maps_h)) {
+            if (maps_h) {
+                tt_LocalFree(((mappings_hdr *)maps_h)->items);
+                tt_LocalFree(maps_h);
+            }
+        }
+    }
     tt_set_last_error(0);
     return (int)r;
 }
@@ -1383,7 +1427,7 @@ static WINAPI int tt_SHFileOperationW(SHFILEOPSTRUCTW_ *op) { return fileop::fil
 static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
 {
     SHFILEOPSTRUCTW_ w{};
-    if (!op || !tt_mem_writable(op, sizeof(*op)) || !tt_peek_copy(&w, op, sizeof w) || !w.pFrom)
+    if (!op || !tt_mem_writable_ms(op, sizeof(*op)) || !tt_peek_copy(&w, op, sizeof w) || !w.pFrom)
         return ERROR_INVALID_PARAMETER;
     bool del = w.wFunc == FO_DELETE;
     WCHAR *f = nullptr, *t = nullptr;
@@ -1391,13 +1435,22 @@ static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
     if (!del && w.pTo && !fileop::read_list_a(w.pTo, &t)) { free(f); return ERROR_INVALID_PARAMETER; }
     tt::UnwindUndo u_f(f, free);
     tt::UnwindUndo u_t(t, free);
-    w.pFrom = f; w.pTo = t;
+    w.pFrom = f; w.pTo = t; w.hNameMappings = nullptr;
     int r = fileop::file_operation(&w, true);
     u_t.end();
     u_f.end();
     free(t); free(f);
-    op->fAnyOperationsAborted = w.fAnyOperationsAborted;
-    if (w.fFlags & FOF_WANTMAPPINGHANDLE) op->hNameMappings = w.hNameMappings;
+    if (tt_mem_writable_ms(&op->fAnyOperationsAborted, sizeof op->fAnyOperationsAborted))
+        (void)tt_poke_copy(&op->fAnyOperationsAborted, &w.fAnyOperationsAborted, sizeof w.fAnyOperationsAborted);
+    if (w.fFlags & FOF_WANTMAPPINGHANDLE) {
+        if (!tt_mem_writable_ms(&op->hNameMappings, sizeof op->hNameMappings) ||
+            !tt_poke_copy(&op->hNameMappings, &w.hNameMappings, sizeof w.hNameMappings)) {
+            if (w.hNameMappings) {
+                tt_LocalFree(((fileop::mappings_hdr *)w.hNameMappings)->items);
+                tt_LocalFree(w.hNameMappings);
+            }
+        }
+    }
     return r;
 }
 static WINAPI void tt_SHFreeNameMappings(void *h)

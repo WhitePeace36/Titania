@@ -36,6 +36,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <poll.h>
 #include <signal.h>
@@ -374,7 +375,8 @@ bool tt_vk_seen_device(void)
 {
     if (__atomic_load_n(&vk_present, __ATOMIC_ACQUIRE) < 0) {
         std::string p = vk_yes_file();
-        if (!p.empty() && !access(p.c_str(), F_OK))
+        struct stat st;
+        if (!p.empty() && !lstat(p.c_str(), &st) && S_ISREG(st.st_mode))
             __atomic_store_n(&vk_present, 1, __ATOMIC_RELEASE);
     }
     return __atomic_load_n(&vk_present, __ATOMIC_ACQUIRE) > 0;
@@ -441,8 +443,12 @@ bool tt_vk_has_device(void)
             if (eof && n && buf[0] >= '0' && buf[0] <= '9') {
                 c = atoi(buf) > 0;
                 std::string p = c ? vk_yes_file() : std::string();
-                int f = !p.empty() ? tt_open_eintr(p.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
-                if (f >= 0) close(f);
+                int f = !p.empty() ? tt_open_eintr(p.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600) : -1;
+                if (f >= 0) {
+                    struct stat st;
+                    (void)(fstat(f, &st) == 0 && S_ISREG(st.st_mode));
+                    close(f);
+                }
             }
             TT_TRACE("d7vk: titania --vk-devices said \"%.*s\"%s\n", (int)strcspn(buf, "\n"), buf, eof ? "" : " (no answer in 10 s)");
         }

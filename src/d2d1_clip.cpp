@@ -16,8 +16,11 @@
  * Design: docs/arch/graphics.md, "Direct2D".
  */
 #include "d2d1.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <set>
+#include <string.h>
+#include <type_traits>
 
 namespace d2d {
 namespace {
@@ -28,6 +31,92 @@ constexpr uint64_t MAX_WORK = 1ull << 30;        /* about a second */
 constexpr int MAX_ROUNDS = 64;
 constexpr uint32_t NONE = ~0u;
 constexpr UINT32 REVERSE_EXCLUDE = 4;            /* besides D2D1_COMBINE_MODE: the second without the first */
+
+/* Stack-buffered small vector with fallible tt::try_vec_grow heap fallback (-fno-exceptions safe). */
+template <typename T, size_t N>
+class SmallBuf {
+    static_assert(std::is_trivially_copyable_v<T>);
+    T inline_[N];
+    std::vector<T> heap_;
+    size_t n_ = 0;
+    bool on_heap_ = false;
+public:
+    T *data() { return on_heap_ ? heap_.data() : inline_; }
+    const T *data() const { return on_heap_ ? heap_.data() : inline_; }
+    size_t size() const { return on_heap_ ? heap_.size() : n_; }
+    bool empty() const { return size() == 0; }
+    T *begin() { return data(); }
+    T *end() { return data() + size(); }
+    const T *begin() const { return data(); }
+    const T *end() const { return data() + size(); }
+    T &operator[](size_t i) { return data()[i]; }
+    const T &operator[](size_t i) const { return data()[i]; }
+    T &back() { return data()[size() - 1]; }
+    const T &back() const { return data()[size() - 1]; }
+    void clear() { if (on_heap_) heap_.clear(); else n_ = 0; }
+    void pop_back() { if (on_heap_) heap_.pop_back(); else n_--; }
+    void shrink(size_t want) { if (on_heap_) heap_.resize(want); else n_ = want; }
+    void release() { std::vector<T>().swap(heap_); n_ = 0; on_heap_ = false; }
+
+    bool reserve(size_t want)
+    {
+        if (!on_heap_ && want <= N) return true;
+        if (!on_heap_) {
+            if (!tt::try_vec_grow(heap_, want)) return false;
+            heap_.resize(n_);
+            if (n_) memcpy(heap_.data(), inline_, n_ * sizeof(T));
+            on_heap_ = true;
+            return true;
+        }
+        return tt::try_vec_grow(heap_, want);
+    }
+    bool resize(size_t want)
+    {
+        size_t cur = size();
+        if (want > cur && !reserve(want)) return false;
+        if (on_heap_) {
+            heap_.resize(want);
+        } else {
+            if (want > n_) memset(inline_ + n_, 0, (want - n_) * sizeof(T));
+            n_ = want;
+        }
+        return true;
+    }
+    bool assign(size_t want, T val)
+    {
+        if (!reserve(want)) return false;
+        if (on_heap_) {
+            heap_.assign(want, val);
+        } else {
+            for (size_t i = 0; i < want; i++) inline_[i] = val;
+            n_ = want;
+        }
+        return true;
+    }
+    bool assign_copy(const T *src, size_t want)
+    {
+        if (!reserve(want)) return false;
+        if (on_heap_) {
+            heap_.resize(want);
+            if (want) memcpy(heap_.data(), src, want * sizeof(T));
+        } else {
+            if (want) memcpy(inline_, src, want * sizeof(T));
+            n_ = want;
+        }
+        return true;
+    }
+    bool push_back(T v)
+    {
+        if (!on_heap_) {
+            if (n_ < N) { inline_[n_++] = v; return true; }
+            if (!reserve(n_ + 1)) return false;
+        } else if (heap_.size() == heap_.capacity()) {
+            if (!tt::try_vec_grow(heap_, heap_.size() + 1)) return false;
+        }
+        heap_.push_back(v);
+        return true;
+    }
+};
 
 struct GP { int64_t x, y; };
 static inline bool operator==(GP a, GP b) { return a.x == b.x && a.y == b.y; }
@@ -59,16 +148,16 @@ struct Edge { uint32_t u, v; int w[2], below[2]; };
 struct DirEdge { uint32_t from, to; };   /* the result lies on its left */
 
 struct Arrangement {
-    std::vector<Seg> segs;
-    std::vector<GP> pt;
-    std::vector<Edge> edges;
+    SmallBuf<Seg, 32> segs;
+    SmallBuf<GP, 64> pt;
+    SmallBuf<Edge, 32> edges;
     bool nonzero[2] = { true, true };
     double scale = 1;        /* grid units per unit */
     float huge = 0;          /* what the grid's border stands for, when coordinates had to be cut off */
     uint64_t work = 0;
 
     HRESULT build(const Filled *const in[2]);
-    void boundary(UINT32 mode, std::vector<DirEdge> &out) const;
+    HRESULT boundary(UINT32 mode, SmallBuf<DirEdge, 64> &out) const;
     Pt to_float(GP p) const
     {
         auto f = [&](int64_t v) { return huge && (v == GRID_MAX || v == -GRID_MAX) ? copysignf(huge, (float)v) : (float)((double)v / scale); };
@@ -77,20 +166,20 @@ struct Arrangement {
 
 private:
     HRESULT load(const Filled *const in[2]);
-    void add(GP a, GP b, int wa, int wb, bool fresh)
+    bool add(GP a, GP b, int wa, int wb, bool fresh)
     {
-        if (a == b) return;
-        if (b < a) segs.push_back({ b, a, { -wa, -wb }, fresh });
-        else segs.push_back({ a, b, { wa, wb }, fresh });
+        if (a == b) return true;
+        return b < a ? segs.push_back({ b, a, { -wa, -wb }, fresh }) : segs.push_back({ a, b, { wa, wb }, fresh });
     }
     void merge();
     HRESULT cut(bool *changed);
-    void number();
+    HRESULT number();
 };
 
 /* visits the points from left to right. visit(point, lo, ends, n_ends, starts, n_starts): the edges that end
  * and start there (starts from the lowest to the highest) and the edge directly below all of them (NONE: none) */
-template <class F> static void sweep(const std::vector<GP> &pt, const std::vector<Edge> &edges, F visit)
+template <class PtBuf, class EdgeBuf, class F>
+static HRESULT sweep(const PtBuf &pt, const EdgeBuf &edges, F visit)
 {
     auto below = [&](uint32_t i, uint32_t j) {
         if (i == j) return false;
@@ -99,15 +188,64 @@ template <class F> static void sweep(const std::vector<GP> &pt, const std::vecto
         if (!s) s = e.u <= f.u ? orient(pt[e.u], pt[e.v], pt[f.v]) : -orient(pt[f.u], pt[f.v], pt[e.v]);
         return s ? s > 0 : i < j;
     };
-    std::set<uint32_t, decltype(below)> active(below);
-    std::vector<decltype(active.begin())> at(edges.size());
-    std::vector<uint32_t> ends(edges.size()), end0(pt.size() + 1);
+    SmallBuf<uint32_t, 64> ends, end0, fill, starts;
+    if (!ends.resize(edges.size()) || !end0.resize(pt.size() + 1)) return E_OUTOFMEMORY;
     for (const Edge &e : edges) end0[e.v + 1]++;
     for (size_t i = 1; i < end0.size(); i++) end0[i] += end0[i - 1];
-    std::vector<uint32_t> fill(end0);
+    if (!fill.assign_copy(end0.data(), end0.size())) return E_OUTOFMEMORY;
     for (uint32_t i = 0; i < edges.size(); i++) ends[fill[edges[i].v]++] = i;
+
+    if (edges.size() <= 32) {
+        /* Small-edge fast path: sorted stack array avoids std::set heap nodes completely. */
+        uint32_t act[32];
+        size_t n_act = 0;
+        auto find_act = [&](uint32_t edge) -> size_t {
+            for (size_t k = 0; k < n_act; k++) if (act[k] == edge) return k;
+            return n_act;
+        };
+        auto under = [&](uint32_t edge) -> uint32_t {
+            size_t k = find_act(edge);
+            return (k == 0 || k >= n_act) ? NONE : act[k - 1];
+        };
+        uint32_t next = 0;
+        for (uint32_t v = 0; v < pt.size(); v++) {
+            const uint32_t *e = ends.data() + end0[v];
+            uint32_t ne = end0[v + 1] - end0[v], lo = NONE;
+            for (uint32_t i = 0; i < ne; i++) {
+                uint32_t b = under(e[i]);
+                if (b == NONE || edges[b].v != v) lo = b;
+            }
+            for (uint32_t i = 0; i < ne; i++) {
+                size_t k = find_act(e[i]);
+                if (k < n_act) {
+                    if (k + 1 < n_act) memmove(act + k, act + k + 1, (n_act - k - 1) * sizeof(uint32_t));
+                    n_act--;
+                }
+            }
+            starts.clear();
+            while (next < edges.size() && edges[next].u == v) {
+                if (!starts.push_back(next++)) return E_OUTOFMEMORY;
+            }
+            for (uint32_t s : starts) {
+                size_t pos = (size_t)(std::lower_bound(act, act + n_act, s, below) - act);
+                if (pos < n_act) memmove(act + pos + 1, act + pos, (n_act - pos) * sizeof(uint32_t));
+                act[pos] = s;
+                n_act++;
+            }
+            if (!starts.empty()) lo = under(starts[0]);
+            if (!visit(v, lo, e, ne, starts.data(), (uint32_t)starts.size())) return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+
+    size_t set_bytes = 0;
+    if (!tt::checked_mul(edges.size(), (size_t)64, &set_bytes) || !tt::try_alloc_probe(set_bytes))
+        return E_OUTOFMEMORY;
+    std::set<uint32_t, decltype(below)> active(below);
+    std::vector<decltype(active.begin())> at;
+    if (!tt::try_vec_grow(at, edges.size())) return E_OUTOFMEMORY;
+    at.resize(edges.size());
     auto under = [&](uint32_t i) { auto it = at[i]; return it == active.begin() ? NONE : *std::prev(it); };
-    std::vector<uint32_t> starts;
     uint32_t next = 0;
     for (uint32_t v = 0; v < pt.size(); v++) {
         const uint32_t *e = ends.data() + end0[v];
@@ -118,11 +256,14 @@ template <class F> static void sweep(const std::vector<GP> &pt, const std::vecto
         }
         for (uint32_t i = 0; i < ne; i++) active.erase(at[e[i]]);
         starts.clear();
-        while (next < edges.size() && edges[next].u == v) starts.push_back(next++);   /* sorted by number() */
+        while (next < edges.size() && edges[next].u == v) {
+            if (!starts.push_back(next++)) return E_OUTOFMEMORY;   /* sorted by number() */
+        }
         for (uint32_t s : starts) at[s] = active.insert(s).first;
         if (!starts.empty()) lo = under(starts[0]);
-        visit(v, lo, e, ne, starts.data(), (uint32_t)starts.size());
+        if (!visit(v, lo, e, ne, starts.data(), (uint32_t)starts.size())) return E_OUTOFMEMORY;
     }
+    return S_OK;
 }
 
 HRESULT Arrangement::load(const Filled *const in[2])
@@ -151,13 +292,14 @@ HRESULT Arrangement::load(const Filled *const in[2])
         if (x >= (double)GRID_MAX) return GRID_MAX;
         return (int64_t)llrint(x);
     };
-    segs.reserve(n);
+    if (!segs.reserve(n)) return E_OUTOFMEMORY;
     for (int k = 0; k < 2 && in[k]; k++) {
         nonzero[k] = in[k]->nonzero;
         for (const Poly &p : in[k]->polys)
             for (size_t i = 0, m = p.p.size(); i < m; i++) {
                 Pt a = p.p[i], b = p.p[i + 1 < m ? i + 1 : 0];
-                add({ grid(a.x), grid(a.y) }, { grid(b.x), grid(b.y) }, k == 0, k == 1, true);
+                if (!add({ grid(a.x), grid(a.y) }, { grid(b.x), grid(b.y) }, k == 0, k == 1, true))
+                    return E_OUTOFMEMORY;
             }
     }
     return S_OK;
@@ -177,7 +319,7 @@ void Arrangement::merge()
         for (int k = 0; k < 2; k++) if (!nonzero[k]) s.w[k] &= 1;
         if (s.w[0] || s.w[1]) segs[o++] = s;
     }
-    segs.resize(o);
+    segs.shrink(o);
 }
 
 /* one round: cuts every edge where another one crosses or touches it */
@@ -190,7 +332,8 @@ HRESULT Arrangement::cut(bool *changed)
     double sx = 0, sy = 0;
     for (const Seg &s : segs) { sx += (double)(s.b.x - s.a.x); sy += fabs((double)(s.b.y - s.a.y)); }
     bool by_y = sy < sx;
-    std::vector<Box> box(segs.size()), active;
+    SmallBuf<Box, 32> box, active;
+    if (!box.resize(segs.size())) return E_OUTOFMEMORY;
     for (uint32_t i = 0; i < segs.size(); i++) {
         const Seg &s = segs[i];
         int64_t y0 = std::min(s.a.y, s.b.y), y1 = std::max(s.a.y, s.b.y);
@@ -198,12 +341,14 @@ HRESULT Arrangement::cut(bool *changed)
     }
     std::sort(box.begin(), box.end(), [](const Box &a, const Box &b) { return a.lo < b.lo; });
 
-    std::vector<Cut> cuts;
+    SmallBuf<Cut, 32> cuts;
+    bool oom = false;
     auto add_cut = [&](uint32_t i, GP p) {
+        if (oom) return;
         const Seg &s = segs[i];
         if (p == s.a || p == s.b) return;
         GP d = s.b - s.a, q = p - s.a;
-        cuts.push_back({ i, (double)d.x * (double)q.x + (double)d.y * (double)q.y, p });
+        if (!cuts.push_back({ i, (double)d.x * (double)q.x + (double)d.y * (double)q.y, p })) oom = true;
     };
     auto in_box = [](const Seg &s, GP p) {
         return p.x >= s.a.x && p.x <= s.b.x && p.y >= std::min(s.a.y, s.b.y) && p.y <= std::max(s.a.y, s.b.y);
@@ -244,8 +389,8 @@ HRESULT Arrangement::cut(bool *changed)
             if (o != i) active[o] = c;
             o++;
         }
-        active.resize(o);
-        active.push_back(b);
+        active.shrink(o);
+        if (oom || !active.push_back(b)) return E_OUTOFMEMORY;
         if (work > MAX_WORK || segs.size() + cuts.size() > MAX_PIECES) return E_OUTOFMEMORY;
     }
     *changed = !cuts.empty();
@@ -256,25 +401,34 @@ HRESULT Arrangement::cut(bool *changed)
         Seg s = segs[seg];
         segs[seg].w[0] = segs[seg].w[1] = 0;   /* its pieces replace it: merge() drops it */
         GP from = s.a;
-        for (; i < cuts.size() && cuts[i].seg == seg; i++) { add(from, cuts[i].p, s.w[0], s.w[1], true); from = cuts[i].p; }
-        add(from, s.b, s.w[0], s.w[1], true);
+        for (; i < cuts.size() && cuts[i].seg == seg; i++) {
+            if (!add(from, cuts[i].p, s.w[0], s.w[1], true)) return E_OUTOFMEMORY;
+            from = cuts[i].p;
+        }
+        if (!add(from, s.b, s.w[0], s.w[1], true)) return E_OUTOFMEMORY;
     }
     return S_OK;
 }
 
-void Arrangement::number()
+HRESULT Arrangement::number()
 {
-    pt.reserve(segs.size() * 2);
-    for (const Seg &s : segs) { pt.push_back(s.a); pt.push_back(s.b); }
+    size_t pt_cap = 0;
+    if (!tt::checked_mul(segs.size(), (size_t)2, &pt_cap) || !pt.reserve(pt_cap)) return E_OUTOFMEMORY;
+    for (const Seg &s : segs) {
+        if (!pt.push_back(s.a) || !pt.push_back(s.b)) return E_OUTOFMEMORY;
+    }
     std::sort(pt.begin(), pt.end());
-    pt.erase(std::unique(pt.begin(), pt.end()), pt.end());
+    pt.shrink((size_t)(std::unique(pt.begin(), pt.end()) - pt.begin()));
     auto id = [&](GP p) { return (uint32_t)(std::lower_bound(pt.begin(), pt.end(), p) - pt.begin()); };
-    edges.reserve(segs.size());
-    for (const Seg &s : segs) edges.push_back({ id(s.a), id(s.b), { s.w[0], s.w[1] }, { 0, 0 } });
-    segs = {};
+    if (!edges.reserve(segs.size())) return E_OUTOFMEMORY;
+    for (const Seg &s : segs) {
+        if (!edges.push_back({ id(s.a), id(s.b), { s.w[0], s.w[1] }, { 0, 0 } })) return E_OUTOFMEMORY;
+    }
+    segs.release();
     std::sort(edges.begin(), edges.end(), [&](const Edge &a, const Edge &b) {
         return a.u != b.u ? a.u < b.u : orient(pt[a.u], pt[a.v], pt[b.v]) > 0;
     });
+    return S_OK;
 }
 
 HRESULT Arrangement::build(const Filled *const in[2])
@@ -288,19 +442,20 @@ HRESULT Arrangement::build(const Filled *const in[2])
         if (FAILED(hr)) { TT_FIXME("d2d1: the outlines cross too often to combine them\n"); return hr; }
         if (changed) merge();
     }
-    number();
-    sweep(pt, edges, [&](uint32_t, uint32_t lo, const uint32_t *, uint32_t, const uint32_t *starts, uint32_t n) {
+    hr = number();
+    if (FAILED(hr)) return hr;
+    return sweep(pt, edges, [&](uint32_t, uint32_t lo, const uint32_t *, uint32_t, const uint32_t *starts, uint32_t n) {
         for (uint32_t i = 0; i < n; i++) {
             Edge &e = edges[starts[i]];
             uint32_t under = i ? starts[i - 1] : lo;
             for (int k = 0; k < 2 && under != NONE; k++) e.below[k] = edges[under].below[k] + edges[under].w[k];
         }
+        return true;
     });
-    return S_OK;
 }
 
 /* the edges around the result, its inside on their left */
-void Arrangement::boundary(UINT32 mode, std::vector<DirEdge> &out) const
+HRESULT Arrangement::boundary(UINT32 mode, SmallBuf<DirEdge, 64> &out) const
 {
     auto in = [&](int a, int b) {
         bool x = nonzero[0] ? a != 0 : a & 1, y = nonzero[1] ? b != 0 : b & 1;
@@ -314,19 +469,27 @@ void Arrangement::boundary(UINT32 mode, std::vector<DirEdge> &out) const
     };
     for (const Edge &e : edges) {
         bool below = in(e.below[0], e.below[1]), above = in(e.below[0] + e.w[0], e.below[1] + e.w[1]);
-        if (below != above) out.push_back(above ? DirEdge{ e.u, e.v } : DirEdge{ e.v, e.u });
+        if (below != above) {
+            if (!out.push_back(above ? DirEdge{ e.u, e.v } : DirEdge{ e.v, e.u })) return E_OUTOFMEMORY;
+        }
     }
+    return S_OK;
 }
 
 /* follows the edges around the areas on their left: loop(points) for each way round. At a point where several
  * loops meet, the next edge is the first one clockwise from the edge that came in, so loops never cross.
  * simple: a loop that comes through a point twice is given as two loops */
-template <class F> static void trace(const std::vector<GP> &pt, const std::vector<DirEdge> &edges, bool simple, F loop)
+template <class PtBuf, class EdgeBuf, class F>
+static HRESULT trace(const PtBuf &pt, const EdgeBuf &edges, bool simple, F loop)
 {
     struct End { uint32_t at, edge; bool out; };
-    std::vector<End> ends;
-    ends.reserve(edges.size() * 2);
-    for (uint32_t i = 0; i < edges.size(); i++) { ends.push_back({ edges[i].from, i, true }); ends.push_back({ edges[i].to, i, false }); }
+    SmallBuf<End, 64> ends;
+    size_t ends_cap = 0;
+    if (!tt::checked_mul(edges.size(), (size_t)2, &ends_cap) || !ends.reserve(ends_cap)) return E_OUTOFMEMORY;
+    for (uint32_t i = 0; i < edges.size(); i++) {
+        if (!ends.push_back({ edges[i].from, i, true }) || !ends.push_back({ edges[i].to, i, false }))
+            return E_OUTOFMEMORY;
+    }
     auto dir = [&](const End &e) { return pt[e.out ? edges[e.edge].to : edges[e.edge].from] - pt[e.at]; };
     std::sort(ends.begin(), ends.end(), [&](const End &a, const End &b) {
         if (a.at != b.at) return a.at < b.at;
@@ -336,7 +499,8 @@ template <class F> static void trace(const std::vector<GP> &pt, const std::vecto
         int c = cross_sign(d, e);
         return c ? c > 0 : !a.out && b.out;
     });
-    std::vector<uint32_t> next(edges.size(), NONE);
+    SmallBuf<uint32_t, 64> next;
+    if (!next.assign(edges.size(), NONE)) return E_OUTOFMEMORY;
     for (size_t i = 0; i < ends.size();) {
         size_t j = i;
         while (j < ends.size() && ends[j].at == ends[i].at) j++;
@@ -346,74 +510,95 @@ template <class F> static void trace(const std::vector<GP> &pt, const std::vecto
         }
         i = j;
     }
-    std::vector<bool> used(edges.size());
-    std::vector<uint32_t> pos(simple ? pt.size() : 0, NONE), chain;
+    SmallBuf<uint8_t, 64> used;
+    SmallBuf<uint32_t, 64> pos, chain;
+    if (!used.resize(edges.size()) || !pos.assign(simple ? pt.size() : 0, NONE)) return E_OUTOFMEMORY;
     for (uint32_t first = 0; first < edges.size(); first++) {
         uint32_t e = first;
         chain.clear();
         for (; e != NONE && !used[e]; e = next[e]) {
-            used[e] = true;
+            used[e] = 1;
             uint32_t v = edges[e].from;
             if (simple && pos[v] != NONE) {
                 uint32_t from = pos[v];
-                loop(chain.data() + from, chain.size() - from);
+                HRESULT hr = loop(chain.data() + from, chain.size() - from);
+                if (FAILED(hr)) return hr;
                 for (size_t i = from; i < chain.size(); i++) pos[chain[i]] = NONE;
-                chain.resize(from);
+                chain.shrink(from);
             }
             if (simple) pos[v] = (uint32_t)chain.size();
-            chain.push_back(v);
+            if (!chain.push_back(v)) return E_OUTOFMEMORY;
         }
-        if (e == first && !chain.empty()) loop(chain.data(), chain.size());
+        if (e == first && !chain.empty()) {
+            HRESULT hr = loop(chain.data(), chain.size());
+            if (FAILED(hr)) return hr;
+        }
         if (simple) for (uint32_t v : chain) pos[v] = NONE;
     }
+    return S_OK;
 }
 
 /* adds the diagonals (both ways) that make every area x-monotone: a point without an edge to its left or right
  * inside an area is joined to the nearest point on that side */
-static void add_diagonals(const std::vector<GP> &pt, std::vector<DirEdge> &bound)
+static HRESULT add_diagonals(const SmallBuf<GP, 64> &pt, SmallBuf<DirEdge, 64> &bound)
 {
-    std::vector<Edge> edges(bound.size());   /* boundary() keeps the order sweep() needs */
+    SmallBuf<Edge, 32> edges;   /* boundary() keeps the order sweep() needs */
+    if (!edges.resize(bound.size())) return E_OUTOFMEMORY;
     for (size_t i = 0; i < bound.size(); i++) edges[i] = { std::min(bound[i].from, bound[i].to), std::max(bound[i].from, bound[i].to), {}, {} };
     /* for the area above an edge at the sweep's x: its last point, and whether that one still needs an edge to the right */
     struct Last { uint32_t v; bool open; };
-    std::vector<Last> last(bound.size());
+    SmallBuf<Last, 64> last;
+    if (!last.resize(bound.size())) return E_OUTOFMEMORY;
     auto inside = [&](uint32_t e) { return e != NONE && bound[e].from < bound[e].to; };
-    auto connect = [&](uint32_t a, uint32_t b) { bound.push_back({ a, b }); bound.push_back({ b, a }); };
-    sweep(pt, edges, [&](uint32_t v, uint32_t lo, const uint32_t *ends, uint32_t n_ends, const uint32_t *starts, uint32_t n_starts) {
-        if (!n_ends && !n_starts) return;
-        if (inside(lo) && (!n_ends || last[lo].open)) connect(v, last[lo].v);
-        for (uint32_t i = 0; i < n_ends; i++) if (inside(ends[i]) && last[ends[i]].open) connect(v, last[ends[i]].v);
+    auto connect = [&](uint32_t a, uint32_t b) -> bool {
+        return bound.push_back({ a, b }) && bound.push_back({ b, a });
+    };
+    return sweep(pt, edges, [&](uint32_t v, uint32_t lo, const uint32_t *ends, uint32_t n_ends, const uint32_t *starts, uint32_t n_starts) {
+        if (!n_ends && !n_starts) return true;
+        if (inside(lo) && (!n_ends || last[lo].open) && !connect(v, last[lo].v)) return false;
+        for (uint32_t i = 0; i < n_ends; i++) {
+            if (inside(ends[i]) && last[ends[i]].open && !connect(v, last[ends[i]].v)) return false;
+        }
         if (inside(lo)) last[lo] = { v, !n_starts };
         for (uint32_t i = 0; i < n_starts; i++) if (inside(starts[i])) last[starts[i]] = { v, false };
+        return true;
     });
 }
 
 /* cuts an x-monotone polygon (its inside on the left) into triangles: tri(a, b, c) */
-template <class F> static void cut_monotone(const std::vector<GP> &pt, const uint32_t *v, size_t n, F tri)
+template <class PtBuf, class F>
+static HRESULT cut_monotone(const PtBuf &pt, const uint32_t *v, size_t n, F tri)
 {
     struct Pos { uint32_t v; bool upper; };
-    std::vector<Pos> seq, stack;
-    size_t first = std::min_element(v, v + n) - v, fwd = 1, back = 1;
-    seq.push_back({ v[first], false });
+    SmallBuf<Pos, 64> seq, stack;
+    if (!seq.reserve(n)) return E_OUTOFMEMORY;
+    size_t first = (size_t)(std::min_element(v, v + n) - v), fwd = 1, back = 1;
+    if (!seq.push_back({ v[first], false })) return E_OUTOFMEMORY;
     while (seq.size() < n) {   /* both sides from left to right */
         uint32_t l = v[(first + fwd) % n], u = v[(first + n - back) % n];
-        if (l <= u) { seq.push_back({ l, false }); fwd++; } else { seq.push_back({ u, true }); back++; }
+        if (l <= u) { if (!seq.push_back({ l, false })) return E_OUTOFMEMORY; fwd++; }
+        else { if (!seq.push_back({ u, true })) return E_OUTOFMEMORY; back++; }
     }
     for (size_t i = 0; i < n; i++) {
         Pos p = seq[i];
         if (i >= 2 && (p.upper != stack.back().upper || i == n - 1)) {   /* the other side sees everything left over */
-            for (size_t k = 1; k < stack.size(); k++) tri(p.v, stack[k - 1].v, stack[k].v);
-            stack.erase(stack.begin(), stack.end() - 1);
+            for (size_t k = 1; k < stack.size(); k++) {
+                if (!tri(p.v, stack[k - 1].v, stack[k].v)) return E_OUTOFMEMORY;
+            }
+            Pos last_p = stack.back();
+            stack.clear();
+            if (!stack.push_back(last_p)) return E_OUTOFMEMORY;
         } else {
             for (; stack.size() >= 2; stack.pop_back()) {
                 uint32_t a = stack[stack.size() - 2].v, b = stack.back().v;
                 int o = orient(pt[a], pt[b], pt[p.v]);
                 if (p.upper ? o >= 0 : o <= 0) break;
-                tri(p.v, a, b);
+                if (!tri(p.v, a, b)) return E_OUTOFMEMORY;
             }
         }
-        stack.push_back(p);
+        if (!stack.push_back(p)) return E_OUTOFMEMORY;
     }
+    return S_OK;
 }
 
 /* thinner than floats can tell: edges that should coincide, but were rounded. The rounding error of a coordinate
@@ -433,14 +618,15 @@ static bool is_sliver(const std::vector<Pt> &p)
     return fabs(area) / 2 <= (dx * ey + dy * ex) * 0x1p-23;
 }
 
-static void result_loops(const Arrangement &arr, UINT32 mode, std::vector<Poly> &out)
+static HRESULT result_loops(const Arrangement &arr, UINT32 mode, std::vector<Poly> &out)
 {
-    std::vector<DirEdge> edges;
-    arr.boundary(mode, edges);
-    std::vector<GP> q;
-    trace(arr.pt, edges, true, [&](const uint32_t *v, size_t n) {
+    SmallBuf<DirEdge, 64> edges;
+    HRESULT hr = arr.boundary(mode, edges);
+    if (FAILED(hr)) return hr;
+    SmallBuf<GP, 64> q;
+    return trace(arr.pt, edges, true, [&](const uint32_t *v, size_t n) -> HRESULT {
         /* from the leftmost point, which is a corner; without the points in the middle of straight edges */
-        size_t first = std::min_element(v, v + n) - v;
+        size_t first = (size_t)(std::min_element(v, v + n) - v);
         q.clear();
         for (size_t i = 0; i <= n; i++) {
             GP p = arr.pt[v[(first + i) % n]];
@@ -450,19 +636,22 @@ static void result_loops(const Arrangement &arr, UINT32 mode, std::vector<Poly> 
                 if (!(ax * bx + ay * by > 0) || fabs(ax * by - ay * bx) > 2 * (fabs(ax + bx) + fabs(ay + by))) break;
                 q.pop_back();
             }
-            q.push_back(p);
+            if (!q.push_back(p)) return E_OUTOFMEMORY;
         }
         q.pop_back();
         Poly r;
         r.closed = true;
+        if (!tt::try_vec_grow(r.p, q.size())) return E_OUTOFMEMORY;
         for (GP p : q) {
             Pt f = arr.to_float(p);
             if (r.p.empty() || f.x != r.p.back().x || f.y != r.p.back().y) r.p.push_back(f);
         }
         while (r.p.size() > 1 && r.p[0].x == r.p.back().x && r.p[0].y == r.p.back().y) r.p.pop_back();
-        if (r.p.size() < 3 || is_sliver(r.p)) return;
+        if (r.p.size() < 3 || is_sliver(r.p)) return S_OK;
         std::reverse(r.p.begin() + 1, r.p.end());   /* Outline's outermost figures are documented as counterclockwise (y points down) */
+        if (!tt::try_vec_grow(out, out.size() + 1)) return E_OUTOFMEMORY;
         out.push_back(std::move(r));
+        return S_OK;
     });
 }
 }
@@ -472,7 +661,7 @@ HRESULT combine(const Filled &a, const Filled *b, UINT32 mode, std::vector<Poly>
     const Filled *in[2] = { &a, b };
     Arrangement arr;
     HRESULT hr = arr.build(in);
-    if (SUCCEEDED(hr)) result_loops(arr, mode, out);
+    if (SUCCEEDED(hr)) hr = result_loops(arr, mode, out);
     return hr;
 }
 
@@ -482,11 +671,25 @@ HRESULT compare(const Filled &a, const Filled &b, UINT32 *relation)
     Arrangement arr;
     HRESULT hr = arr.build(in);
     if (FAILED(hr)) return hr;
-    auto empty = [&](UINT32 mode) { std::vector<Poly> loops; result_loops(arr, mode, loops); return loops.empty(); };
+    std::vector<Poly> loops;
+    auto check_empty = [&](UINT32 mode, bool *is_empty) -> HRESULT {
+        loops.clear();
+        HRESULT r = result_loops(arr, mode, loops);
+        if (FAILED(r)) return r;
+        *is_empty = loops.empty();
+        return S_OK;
+    };
     /* shared edges and corners are no overlap; of equal geometries each is contained in the other */
-    *relation = empty(D2D1_COMBINE_MODE_INTERSECT) ? D2D1_GEOMETRY_RELATION_DISJOINT
-              : empty(D2D1_COMBINE_MODE_EXCLUDE) ? D2D1_GEOMETRY_RELATION_IS_CONTAINED
-              : empty(REVERSE_EXCLUDE) ? D2D1_GEOMETRY_RELATION_CONTAINS : D2D1_GEOMETRY_RELATION_OVERLAP;
+    bool empty = false;
+    hr = check_empty(D2D1_COMBINE_MODE_INTERSECT, &empty);
+    if (FAILED(hr)) return hr;
+    if (empty) { *relation = D2D1_GEOMETRY_RELATION_DISJOINT; return S_OK; }
+    hr = check_empty(D2D1_COMBINE_MODE_EXCLUDE, &empty);
+    if (FAILED(hr)) return hr;
+    if (empty) { *relation = D2D1_GEOMETRY_RELATION_IS_CONTAINED; return S_OK; }
+    hr = check_empty(REVERSE_EXCLUDE, &empty);
+    if (FAILED(hr)) return hr;
+    *relation = empty ? D2D1_GEOMETRY_RELATION_CONTAINS : D2D1_GEOMETRY_RELATION_OVERLAP;
     return S_OK;
 }
 
@@ -496,20 +699,23 @@ HRESULT tessellate(const Filled &a, std::vector<D2D1_TRIANGLE> &out)
     Arrangement arr;
     HRESULT hr = arr.build(in);
     if (FAILED(hr)) return hr;
-    std::vector<DirEdge> edges;
-    arr.boundary(D2D1_COMBINE_MODE_UNION, edges);
-    add_diagonals(arr.pt, edges);
-    trace(arr.pt, edges, false, [&](const uint32_t *v, size_t n) {
-        cut_monotone(arr.pt, v, n, [&](uint32_t i, uint32_t j, uint32_t k) {
+    SmallBuf<DirEdge, 64> edges;
+    hr = arr.boundary(D2D1_COMBINE_MODE_UNION, edges);
+    if (FAILED(hr)) return hr;
+    hr = add_diagonals(arr.pt, edges);
+    if (FAILED(hr)) return hr;
+    return trace(arr.pt, edges, false, [&](const uint32_t *v, size_t n) -> HRESULT {
+        return cut_monotone(arr.pt, v, n, [&](uint32_t i, uint32_t j, uint32_t k) -> bool {
             Pt p = arr.to_float(arr.pt[i]), q = arr.to_float(arr.pt[j]), r = arr.to_float(arr.pt[k]);
             /* from the floats: rounding can turn a very thin triangle over, or leave it no area */
             double area = ((double)q.x - p.x) * ((double)r.y - p.y) - ((double)q.y - p.y) * ((double)r.x - p.x);
-            if (area == 0) return;
+            if (area == 0) return true;
             if (area < 0) std::swap(q, r);
+            if (!tt::try_vec_grow(out, out.size() + 1)) return false;
             out.push_back({ { p.x, p.y }, { q.x, q.y }, { r.x, r.y } });
+            return true;
         });
     });
-    return S_OK;
 }
 
 } // namespace d2d

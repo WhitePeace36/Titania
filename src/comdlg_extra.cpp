@@ -7,7 +7,9 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/stdcall_takes.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "controls_ref.h"
 #include "ui.h"
@@ -204,10 +206,24 @@ void set_item_text(HWND d, int id, const cd_wstr &s)
 cd_wstr get_item_text(HWND d, int id)
 {
     UI("user32", GetDlgItemTextW, UINT (WINAPI *)(HWND, int, WCHAR *, int));
-    WCHAR b[1024] = {};
-    if (GetDlgItemTextW_) GetDlgItemTextW_(d, id, b, 1023);
-    b[1023] = 0;
-    return b;
+    if (!GetDlgItemTextW_) return {};
+    LRESULT len = dlg_send(d, id, 0x000E /* WM_GETTEXTLENGTH */, 0, 0);
+    if (len < 0) len = 0;
+    WCHAR sbuf[256];
+    if ((size_t)len < sizeof(sbuf) / sizeof(sbuf[0])) {
+        sbuf[0] = 0;
+        UINT got = GetDlgItemTextW_(d, id, sbuf, (int)(sizeof(sbuf) / sizeof(sbuf[0])));
+        sbuf[got < sizeof(sbuf) / sizeof(sbuf[0]) ? got : (sizeof(sbuf) / sizeof(sbuf[0]) - 1)] = 0;
+        return cd_wstr(sbuf);
+    }
+    size_t want = (size_t)len + 1u;
+    if (want > (size_t)INT_MAX) want = (size_t)INT_MAX;
+    cd_wstr out;
+    if (!tt::try_str_reset_resize(out, want)) return {};
+    UINT got = GetDlgItemTextW_(d, id, &out[0], (int)want);
+    if (got >= want) got = (UINT)(want - 1u);
+    out.resize(got);
+    return out;
 }
 void set_check(HWND d, int id, bool on) { dlg_send(d, id, 0x00F1 /* BM_SETCHECK */, on ? 1 : 0, 0); }
 bool is_checked(HWND d, int id) { return dlg_send(d, id, 0x00F0 /* BM_GETCHECK */, 0, 0) == 1; }
@@ -1001,6 +1017,7 @@ static WINAPI HANDLE tt_LoadAlterBitmap(int id, DWORD rgbReplace, DWORD rgbInste
     UI("kernel32", LockResource, void *(WINAPI *)(HANDLE));
     UI("kernel32", SizeofResource, DWORD (WINAPI *)(HMODULE, HANDLE));
     UI("gdi32", CreateDIBSection, HANDLE (WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD));
+    UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
     if (!GetModuleHandleW_ || !FindResourceW_ || !LoadResource_ || !LockResource_ || !SizeofResource_ || !CreateDIBSection_)
         return nullptr;
 
@@ -1035,11 +1052,10 @@ static WINAPI HANDLE tt_LoadAlterBitmap(int id, DWORD rgbReplace, DWORD rgbInste
         DWORD biClrUsed, biClrImportant;
     };
     Bih_ bih{};
-    memcpy(&bih, src, sizeof(bih));
+    if (!tt_probe_peek_copy(&bih, src, sizeof(bih))) return nullptr;
     if (bih.biSize < 40 || bih.biSize > rsize || bih.biWidth <= 0 || bih.biHeight == 0)
         return nullptr;
     DWORD height = (DWORD)(bih.biHeight < 0 ? -(int64_t)bih.biHeight : (int64_t)bih.biHeight);
-    if (bih.biWidth > 16384 || height > 16384) return nullptr;
     if (bih.biCompression != 0 && !(bih.biCompression == 3 /* BI_BITFIELDS */ && bih.biBitCount == 32))
         return nullptr;
 
@@ -1056,7 +1072,13 @@ static WINAPI HANDLE tt_LoadAlterBitmap(int id, DWORD rgbReplace, DWORD rgbInste
     if (extra_hdr > (size_t)rsize - (size_t)bih.biSize) return nullptr;
     size_t hdr_bytes = (size_t)bih.biSize + extra_hdr;
 
-    std::vector<BYTE> hdr(src, src + hdr_bytes);
+    std::vector<BYTE> hdr;
+    if (!tt::try_vec_grow(hdr, hdr_bytes)) return nullptr;
+    hdr.resize(hdr_bytes);
+    memcpy(hdr.data(), &bih, sizeof(bih));
+    if (hdr_bytes > sizeof(bih) &&
+        !tt_probe_peek_copy(hdr.data() + sizeof(bih), src + sizeof(bih), hdr_bytes - sizeof(bih)))
+        return nullptr;
     BYTE rep_r = (BYTE)(rgbReplace & 0xFFu);
     BYTE rep_g = (BYTE)((rgbReplace >> 8) & 0xFFu);
     BYTE rep_b = (BYTE)((rgbReplace >> 16) & 0xFFu);
@@ -1074,15 +1096,25 @@ static WINAPI HANDLE tt_LoadAlterBitmap(int id, DWORD rgbReplace, DWORD rgbInste
         }
     }
 
-    size_t row_bits = (size_t)(DWORD)bih.biWidth * (size_t)bih.biBitCount;
-    size_t stride = ((row_bits + 31u) / 32u) * 4u;
-    size_t img_bytes = stride * (size_t)height;
-    if (img_bytes > (size_t)rsize - hdr_bytes) return nullptr;
+    uint64_t row_bits = (uint64_t)(uint32_t)bih.biWidth * (uint64_t)bih.biBitCount;
+    if (row_bits > UINT64_MAX - 31u) return nullptr;
+    uint64_t stride64 = ((row_bits + 31u) / 32u) * 4u;
+    uint64_t img64 = 0;
+    if (__builtin_mul_overflow(stride64, (uint64_t)height, &img64)) return nullptr;
+    if (img64 > (uint64_t)((size_t)rsize - hdr_bytes)) return nullptr;
+    size_t stride = (size_t)stride64;
+    size_t img_bytes = (size_t)img64;
 
     void *bits = nullptr;
     HANDLE hbmp = CreateDIBSection_(nullptr, hdr.data(), 0 /* DIB_RGB_COLORS */, &bits, nullptr, 0);
-    if (!hbmp || !bits) return nullptr;
-    memcpy(bits, src + hdr_bytes, img_bytes);
+    if (!hbmp || !bits) {
+        if (hbmp && DeleteObject_) DeleteObject_(hbmp);
+        return nullptr;
+    }
+    if (img_bytes && !tt_probe_peek_copy(bits, src + hdr_bytes, img_bytes)) {
+        if (DeleteObject_) DeleteObject_(hbmp);
+        return nullptr;
+    }
 
     if (ncolors == 0 && bih.biCompression == 0 /* BI_RGB */) {
         size_t bpp = bih.biBitCount / 8u;
