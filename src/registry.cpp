@@ -31,6 +31,7 @@
 #include "util/reg_name.h"
 #include "util/reg_internal.h"
 #include "util/ascii.h"
+#include "util/code_ptr.h"
 #include "util/crc32.h"
 #include "util/drive_links.h"
 #include "util/guest_copy.h"
@@ -132,7 +133,10 @@ static WINAPI __attribute__((noinline, cold)) void reg_nosuspend_leave_slow_ms()
 static inline __attribute__((always_inline)) void reg_nosuspend_leave_ms()
 {
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (--tt_nosuspend == 0 && tt_suspend_pending) reg_nosuspend_leave_slow_ms();
+    if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) reg_nosuspend_leave_slow_ms();
+    }
 }
 int tt_thread_impersonation_level(void); /* security.cpp */
 __thread int tt_reg_depth;
@@ -922,7 +926,13 @@ void complete_watch(void *io, tt_object *event, NTSTATUS st)
     if (event) { tt_event_set(event); tt_object_release(event); }
 }
 /* the block and the event of a call with an APC stay untouched until the APC is delivered (Win11 26100, q1440.notify.*.plain.APC.*) */
-WINAPI void key_apc(ULONG_PTR p) { KeyApc a = *(KeyApc *)p; free((void *)p); complete_watch(a.io, a.event, a.st); a.fn(a.ctx, a.io, 0); }
+WINAPI void key_apc(ULONG_PTR p)
+{
+    KeyApc a = *(KeyApc *)p;
+    free((void *)p);
+    complete_watch(a.io, a.event, a.st);
+    if (a.fn && tt_code_callable((const void *)a.fn)) a.fn(a.ctx, a.io, 0);
+}
 /* the thread ended with the APC still queued: who waits for the event goes on. Its stack may be gone */
 void key_apc_drop(ULONG_PTR p) { KeyApc *a = (KeyApc *)p; complete_watch(a->io_on_stack ? nullptr : a->io, a->event, a->st); free(a); }
 void fire_watch(const Watch &w, NTSTATUS st = NOTIFY_ENUM_DIR)

@@ -152,8 +152,11 @@ static WINAPI inline void mem_lock_release(bool dirty = true)
     if (__builtin_expect(mem_stack_defer_page != 0, 0))
         mem_stack_defer_reconcile_post_ms();
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
-        mem_nosuspend_slow_ms();
+    if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0))
+            mem_nosuspend_slow_ms();
+    }
 }
 void tt_vm_gen_bump(void) { vm_changed(); }
 static WINAPI __attribute__((noinline, cold)) void mem_lock_leave_warn(void)

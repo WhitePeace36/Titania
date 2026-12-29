@@ -65,7 +65,10 @@ static WINAPI __attribute__((noinline, cold)) void ws2_nosuspend_leave_slow(void
 static inline __attribute__((always_inline)) void ws2_nosuspend_leave(void)
 {
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0)) ws2_nosuspend_leave_slow();
+    if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) ws2_nosuspend_leave_slow();
+    }
 }
 struct sref_fast {
     tt_object *o = nullptr;

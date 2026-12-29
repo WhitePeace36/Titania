@@ -46,6 +46,7 @@
 #include "joystick.h"
 #include "util/completing.h"
 #include "util/apc_hold.h"
+#include "util/code_ptr.h"
 #include "util/io_closed.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
@@ -124,7 +125,12 @@ inline void put16(uint8_t *p, WORD v) { memcpy(p, &v, 2); }
 inline void put32(uint8_t *p, DWORD v) { memcpy(p, &v, 4); }
 
 struct nt_apc { void (WINAPI *fn)(void *, void *, ULONG); void *ctx, *io; };
-WINAPI void nt_apc_tramp(ULONG_PTR a) { nt_apc p = *(nt_apc *)a; free((void *)a); p.fn(p.ctx, p.io, 0); }
+WINAPI void nt_apc_tramp(ULONG_PTR a)
+{
+    nt_apc p = *(nt_apc *)a;
+    free((void *)a);
+    if (p.fn && tt_code_callable((const void *)p.fn)) p.fn(p.ctx, p.io, 0);
+}
 /* a pending request ends (any thread, no TEB access); sync_success: it succeeded at once (no packet for a handle with
  * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) */
 void xusb_clear_busy(tt_object *o, bool busy)

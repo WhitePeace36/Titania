@@ -2682,6 +2682,7 @@ WINAPI void tt_ws2::apc_tramp(ULONG_PTR p)
     apc_args *a = (apc_args *)p;
     apc_args c = *a;
     free(a);
+    if (!c.cb || !tt_code_callable((const void *)c.cb)) return;
     if (c.file_ex) ((void (WINAPI *)(DWORD, DWORD, WSAOV *))(void *)c.cb)(c.err, c.bytes, c.ov);
     else c.cb(c.err, c.bytes, c.ov, 0);
 }

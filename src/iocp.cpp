@@ -32,6 +32,7 @@
 #include "iocp_post.h"
 #include "async_behind.h"
 #include "util/byte_lock.h"
+#include "util/code_ptr.h"
 #include "util/count_lock.h"
 #include "util/open_eintr.h"
 #include "console_session.h"
@@ -347,7 +348,10 @@ TT_AI void port_release(port *p) { if (__builtin_expect(__atomic_sub_fetch(&p->l
 TT_AI void port_region_leave(void)
 {
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0)) ms_nosuspend_slow();
+    if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) ms_nosuspend_slow();
+    }
 }
 TT_AI void port_unlock(port *p) { port_release(p); port_region_leave(); }
 /* lock held; false: no memory for a bigger ring (Windows: the post fails with STATUS_INSUFFICIENT_RESOURCES) */
@@ -933,16 +937,26 @@ WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread
             spun = true;
             int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
             if (__builtin_expect(n < 0, 0)) n = ms_wait_spin_budget();
-            if (spin_misses >= 4 && ++spin_skips < 16) n = 0;
             if (n) {
-                spin_skips = 0;
+                if (spin_misses >= 3) {
+                    if (++spin_skips < 16) n = 0;
+                    else { spin_skips = 0; n >>= 2; if (!n) n = 1; }
+                } else if (spin_misses) {
+                    spin_skips = 0;
+                    n >>= spin_misses;
+                    if (!n) n = 1;
+                } else {
+                    spin_skips = 0;
+                }
+            }
+            if (n) {
                 int i = 0;
                 for (; i < n; i++) {
                     if (__atomic_load_n(&w.state, __ATOMIC_RELAXED) != W_WAITING || __atomic_load_n(&me->wake_seq, __ATOMIC_RELAXED) != seq) break;
                     __builtin_ia32_pause();
                 }
-                if (i < n) { spin_misses = 0; continue; }
-                if (spin_misses < 8) spin_misses++;
+                if (i < n) { if (spin_misses) spin_misses--; continue; }
+                if (spin_misses < 3) spin_misses++;
             }
         }
         struct timespec rel, *prel = NULL;
@@ -2477,7 +2491,13 @@ DWORD accept_client(pending *p, int cancel_fd)
     }
 }
 struct ex_apc { completion_t fn; DWORD err, bytes; void *ov; };
-WINAPI void ex_apc_thunk(ULONG_PTR a) { ex_apc *x = (ex_apc *)a; ex_apc c = *x; free(x); c.fn(c.err, c.bytes, c.ov); }
+WINAPI void ex_apc_thunk(ULONG_PTR a)
+{
+    ex_apc *x = (ex_apc *)a;
+    ex_apc c = *x;
+    free(x);
+    if (c.fn && tt_code_callable((const void *)c.fn)) c.fn(c.err, c.bytes, c.ov);
+}
 void complete_io_apc_impl(tt_thread *th, completion_t apc, void *ov, DWORD nt_status, DWORD bytes)
 {
     /* a warning is no error for the routine (10.0.26100: own-tests wave_1348:740, a message longer than the buffer) */
