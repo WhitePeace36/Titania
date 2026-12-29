@@ -1474,7 +1474,6 @@ static HRESULT drm_run_crypto(DRMHANDLE_ hCryptoProvider, UINT iPosition, UINT c
                               BYTE *pbInData, UINT *pcNumOutBytes, BYTE *pbOutData, bool expect_enc)
 {
     if (!pcNumOutBytes || !tt_mem_writable(pcNumOutBytes, sizeof(UINT))) return E_INVALIDARG;
-    if (cNumInBytes > 16u * 1024u * 1024u) return E_INVALIDARG;
     if (cNumInBytes > 0 && (!pbInData || !tt_mem_readable(pbInData, cNumInBytes))) return E_INVALIDARG;
     std::shared_ptr<DrmCryptoObj> cr;
     {
@@ -1486,13 +1485,12 @@ static HRESULT drm_run_crypto(DRMHANDLE_ hCryptoProvider, UINT iPosition, UINT c
     }
     if (cr->encryptor != expect_enc) return E_DRM_INVALID_HANDLE_;
     UINT cap = 0;
-    memcpy(&cap, pcNumOutBytes, sizeof(cap));
+    if (!tt_peek_copy(&cap, pcNumOutBytes, sizeof(cap))) return E_INVALIDARG;
     if (!pbOutData) {
-        memcpy(pcNumOutBytes, &cNumInBytes, sizeof(cNumInBytes));
-        return S_OK;
+        return tt_poke(pcNumOutBytes, cNumInBytes) ? S_OK : E_INVALIDARG;
     }
     if (cap < cNumInBytes) {
-        memcpy(pcNumOutBytes, &cNumInBytes, sizeof(cNumInBytes));
+        if (!tt_poke(pcNumOutBytes, cNumInBytes)) return E_INVALIDARG;
         return E_DRM_INSUFFICIENT_BUFFER_;
     }
     if (cNumInBytes > 0 && !tt_mem_writable(pbOutData, cNumInBytes)) return E_INVALIDARG;
@@ -1501,7 +1499,7 @@ static HRESULT drm_run_crypto(DRMHANDLE_ hCryptoProvider, UINT iPosition, UINT c
         BYTE in_chunk[kChunk];
         BYTE out_chunk[kChunk];
         uintptr_t in_a = (uintptr_t)pbInData, out_a = (uintptr_t)pbOutData;
-        bool rev = out_a > in_a && out_a < in_a + cNumInBytes;
+        bool rev = out_a > in_a && (out_a - in_a) < cNumInBytes;
         if (!rev) {
             for (UINT off = 0; off < cNumInBytes; ) {
                 UINT n = std::min<UINT>(kChunk, cNumInBytes - off);
@@ -1523,8 +1521,7 @@ static HRESULT drm_run_crypto(DRMHANDLE_ hCryptoProvider, UINT iPosition, UINT c
             }
         }
     }
-    memcpy(pcNumOutBytes, &cNumInBytes, sizeof(cNumInBytes));
-    return S_OK;
+    return tt_poke(pcNumOutBytes, cNumInBytes) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_DRMEncrypt(DRMHANDLE_ hCryptoProvider, UINT iPosition, UINT cNumInBytes,

@@ -2131,15 +2131,17 @@ struct expr {
     std::unique_ptr<expr> lhs, rhs;
     ~expr()
     {
-        if (!lhs && !rhs) return;
-        std::vector<std::unique_ptr<expr>> st;
-        if (lhs) st.push_back(std::move(lhs));
-        if (rhs) st.push_back(std::move(rhs));
-        while (!st.empty()) {
-            auto cur = std::move(st.back());
-            st.pop_back();
-            if (cur->lhs) st.push_back(std::move(cur->lhs));
-            if (cur->rhs) st.push_back(std::move(cur->rhs));
+        /* Zero-allocation iterative destruction via left-spine flattening. */
+        while (lhs || rhs) {
+            if (!lhs) lhs = std::move(rhs);
+            while (lhs->rhs) {
+                auto r = std::move(lhs->rhs);
+                lhs->rhs = std::move(r->lhs);
+                r->lhs = std::move(lhs);
+                lhs = std::move(r);
+            }
+            auto next = std::move(lhs->lhs);
+            lhs = std::move(next);
         }
     }
 };
@@ -2160,6 +2162,7 @@ static bool add_where_eq(std::unique_ptr<expr> &w, const std::string &prop, cons
 {
     std::unique_ptr<expr> c(new (std::nothrow) expr());
     if (!c) return false;
+    if (!tt::try_str_reserve(c->prop, prop.size()) || !tt::try_str_reserve(c->value, val.size())) return false;
     c->kind = expr::E_CMP; c->prop = prop; c->op = "="; c->value = val; c->is_str = is_str;
     if (!w) { w = std::move(c); return true; }
     std::unique_ptr<expr> a(new (std::nothrow) expr());
@@ -2207,6 +2210,7 @@ static bool parse_assoc_object_path(const std::string &raw, std::string &cls_out
             is_str = true;
             while (vp < s.size() && s[vp] != qc) {
                 if (s[vp] == '\\' && vp + 1 < s.size()) vp++;
+                if (!tt::try_str_reserve(out, out.size() + 1)) return false;
                 out += s[vp++];
             }
             if (vp >= s.size() || s[vp] != qc) return false;
@@ -2216,7 +2220,8 @@ static bool parse_assoc_object_path(const std::string &raw, std::string &cls_out
             size_t start = vp;
             while (vp < s.size() && (!allow_comma || s[vp] != ',') && !isspace((unsigned char)s[vp])) vp++;
             if (vp == start) return false;
-            out = s.substr(start, vp - start);
+            if (!tt::try_str_reserve(out, vp - start)) return false;
+            out.assign(s, start, vp - start);
         }
         while (vp < s.size() && isspace((unsigned char)s[vp])) vp++;
         return true;
@@ -2232,27 +2237,27 @@ static bool parse_assoc_object_path(const std::string &raw, std::string &cls_out
         return add_where_eq(where_out, kp, val, is_str);
     }
 
-    std::string rest = p.substr(sep + 1);
-    if (rest.empty()) return false;
-    size_t pos = 0, nclauses = 0;
-    while (pos < rest.size()) {
-        if (++nclauses > 1024) return false;
-        while (pos < rest.size() && isspace((unsigned char)rest[pos])) pos++;
-        size_t eq = rest.find('=', pos);
+    size_t pos = sep + 1;
+    if (pos >= p.size()) return false;
+    std::string k, val;
+    while (pos < p.size()) {
+        while (pos < p.size() && isspace((unsigned char)p[pos])) pos++;
+        size_t eq = p.find('=', pos);
         if (eq == std::string::npos) return false;
-        std::string k = rest.substr(pos, eq - pos);
-        while (!k.empty() && isspace((unsigned char)k.back())) k.pop_back();
-        if (k.empty()) return false;
+        size_t ke = eq;
+        while (ke > pos && isspace((unsigned char)p[ke - 1])) ke--;
+        if (ke == pos) return false;
+        if (!tt::try_str_reserve(k, ke - pos)) return false;
+        k.assign(p, pos, ke - pos);
         size_t vp = eq + 1;
-        std::string val;
         bool is_str = false;
-        if (!read_val(rest, vp, true, val, is_str)) return false;
+        if (!read_val(p, vp, true, val, is_str)) return false;
         if (!add_where_eq(where_out, k, val, is_str)) return false;
-        if (vp < rest.size()) {
-            if (rest[vp] != ',') return false;
+        if (vp < p.size()) {
+            if (p[vp] != ',') return false;
             vp++;
-            while (vp < rest.size() && isspace((unsigned char)rest[vp])) vp++;
-            if (vp >= rest.size()) return false;
+            while (vp < p.size() && isspace((unsigned char)p[vp])) vp++;
+            if (vp >= p.size()) return false;
         }
         pos = vp;
     }
@@ -2716,6 +2721,7 @@ static bool eval_expr(const object &o, const expr *root)
     if (!root) return true;
     struct Frame { const expr *e; bool left_done; };
     std::vector<Frame> st;
+    if (!tt::try_vec_grow(st, 1)) return false;
     st.push_back({ root, false });
     bool res = false;
     while (!st.empty()) {
@@ -2724,6 +2730,7 @@ static bool eval_expr(const object &o, const expr *root)
         if (!f.left_done) {
             if (e->kind == expr::E_AND || e->kind == expr::E_OR || e->kind == expr::E_NOT) {
                 f.left_done = true;
+                if (!tt::try_vec_grow(st, st.size() + 1)) return false;
                 st.push_back({ e->lhs.get(), false });
                 continue;
             }
@@ -2732,8 +2739,17 @@ static bool eval_expr(const object &o, const expr *root)
         } else {
             st.pop_back();
             if (e->kind == expr::E_NOT) res = !res;
-            else if (e->kind == expr::E_AND) { if (res) st.push_back({ e->rhs.get(), false }); }
-            else /* E_OR */ { if (!res) st.push_back({ e->rhs.get(), false }); }
+            else if (e->kind == expr::E_AND) {
+                if (res) {
+                    if (!tt::try_vec_grow(st, st.size() + 1)) return false;
+                    st.push_back({ e->rhs.get(), false });
+                }
+            } else /* E_OR */ {
+                if (!res) {
+                    if (!tt::try_vec_grow(st, st.size() + 1)) return false;
+                    st.push_back({ e->rhs.get(), false });
+                }
+            }
         }
     }
     return res;
@@ -2744,13 +2760,21 @@ static bool matches(const object &o, const std::unique_ptr<expr> &where) { retur
 static const char *unknown_where_prop(const expr *root, const std::vector<object> &all)
 {
     if (!root || all.empty()) return nullptr;
-    std::vector<const expr *> st{ root };
+    std::vector<const expr *> st;
+    if (!tt::try_vec_grow(st, 1)) return nullptr;
+    st.push_back(root);
     while (!st.empty()) {
         const expr *e = st.back();
         st.pop_back();
         if (e->kind != expr::E_CMP) {
-            if (e->lhs) st.push_back(e->lhs.get());
-            if (e->rhs) st.push_back(e->rhs.get());
+            if (e->lhs) {
+                if (!tt::try_vec_grow(st, st.size() + 1)) return nullptr;
+                st.push_back(e->lhs.get());
+            }
+            if (e->rhs) {
+                if (!tt::try_vec_grow(st, st.size() + 1)) return nullptr;
+                st.push_back(e->rhs.get());
+            }
             continue;
         }
         if (e->prop.size() >= 2 && e->prop[0] == '_' && e->prop[1] == '_') continue;
@@ -5576,7 +5600,9 @@ public:
         if ((!semisync && !out) || !ns || !tt_safe_cwcsnlen(ns, 4096, &nlen) || !nlen) return WBEM_E_INVALID_PARAMETER;
         std::string n = u8(ns);
         for (char &c : n) if (c == '/') c = '\\';
-        while (!n.empty() && n.front() == '\\') n.erase(n.begin());
+        size_t lead = n.find_first_not_of('\\');
+        if (lead == std::string::npos) n.clear();
+        else if (lead) n.erase(0, lead);
         while (!n.empty() && n.back() == '\\') n.pop_back();
         if (n.empty()) return WBEM_E_INVALID_PARAMETER;
         std::string full = n;

@@ -2125,11 +2125,19 @@ public:
     HRESULT inner_qi(const GUID &iid, void **out);
     HRESULT WINAPI GetStreamLimits(DWORD *in_min, DWORD *in_max, DWORD *out_min, DWORD *out_max) override
     {
-        if (!in_min || !in_max || !out_min || !out_max) return E_POINTER;
+        if (!in_min || !in_max || !out_min || !out_max ||
+            !tt_mem_writable(in_min, sizeof(*in_min)) || !tt_mem_writable(in_max, sizeof(*in_max)) ||
+            !tt_mem_writable(out_min, sizeof(*out_min)) || !tt_mem_writable(out_max, sizeof(*out_max)))
+            return E_POINTER;
         *in_min = *in_max = *out_min = *out_max = 1;
         return S_OK;
     }
-    HRESULT WINAPI GetStreamCount(DWORD *in, DWORD *out) override { if (!in || !out) return E_POINTER; *in = *out = 1; return S_OK; }
+    HRESULT WINAPI GetStreamCount(DWORD *in, DWORD *out) override
+    {
+        if (!in || !out || !tt_mem_writable(in, sizeof(*in)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *in = *out = 1;
+        return S_OK;
+    }
     HRESULT WINAPI GetStreamIDs(DWORD, DWORD *, DWORD, DWORD *) override { return E_NOTIMPL; }   /* fixed streams 0 */
     HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override
     {
@@ -2271,87 +2279,81 @@ public:
     HRESULT WINAPI AddInputStreams(DWORD, DWORD *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetInputAvailableType(DWORD id, DWORD i, IMFMediaType_ **type) override
     {
-        if (!type) return E_POINTER;
-        *type = nullptr;
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
+        if (!tt_poke(type, (IMFMediaType_ *)nullptr)) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
+        IMFMediaType_ *mt = nullptr;
         if (is_aacdec()) {
             if (i >= 5) return MF_E_NO_MORE_TYPES;
             static constexpr GUID MF_MT_AUDIO_PREFER_WAVEFORMATEX_ = { 0xa901aaba, 0xe037, 0x458a, { 0xbd, 0xf6, 0x54, 0x5b, 0xe2, 0x07, 0x40, 0x42 } };
             static const GUID *const subs[5] = { &MFAudioFormat_AAC, &MFAudioFormat_RAW_AAC1_, &MFAudioFormat_AAC, &MFAudioFormat_AAC, &MFAudioFormat_ADTS_ };
             static const UINT32 payloads[5] = { 0, ~0u, 1, 3, ~0u };
-            HRESULT hr = tt_mf_create_media_type(type);
-            if (hr < 0 || !*type) return hr < 0 ? hr : E_OUTOFMEMORY;
-            (*type)->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-            (*type)->SetGUID(MF_MT_SUBTYPE, *subs[i]);
-            (*type)->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX_, 1);
-            (*type)->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
-            (*type)->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 6);
-            (*type)->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 24);
-            (*type)->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
-            (*type)->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 1152000);
+            HRESULT hr = tt_mf_create_media_type(&mt);
+            if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
+            mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            mt->SetGUID(MF_MT_SUBTYPE, *subs[i]);
+            mt->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX_, 1);
+            mt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
+            mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 6);
+            mt->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 24);
+            mt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
+            mt->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 1152000);
             if (payloads[i] != ~0u) {
-                (*type)->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0);
-                (*type)->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, payloads[i]);
+                mt->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0);
+                mt->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, payloads[i]);
             }
-            return S_OK;
-        }
-        if (is_colorconv()) {
+        } else if (is_colorconv()) {
             DWORD n = 0;
             while (cc_avail_in[n]) n++;
             if (i >= n) return MF_E_NO_MORE_TYPES;
-            HRESULT hr = tt_mf_create_media_type(type);
-            if (hr < 0 || !*type) return hr < 0 ? hr : E_OUTOFMEMORY;
-            (*type)->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            (*type)->SetGUID(MF_MT_SUBTYPE, *cc_avail_in[i]);
-            (*type)->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
-            (*type)->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-            return S_OK;
-        }
-        if (is_resizer()) {
+            HRESULT hr = tt_mf_create_media_type(&mt);
+            if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
+            mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            mt->SetGUID(MF_MT_SUBTYPE, *cc_avail_in[i]);
+            mt->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
+            mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        } else if (is_resizer()) {
             DWORD n = 0;
             while (resizer_avail_types[n]) n++;
             if (i >= n) return MF_E_NO_MORE_TYPES;
-            HRESULT hr = tt_mf_create_media_type(type);
-            if (hr < 0 || !*type) return hr < 0 ? hr : E_OUTOFMEMORY;
-            (*type)->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            (*type)->SetGUID(MF_MT_SUBTYPE, *resizer_avail_types[i]);
-            (*type)->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
-            (*type)->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-            return S_OK;
-        }
-        if (is_wmvdec()) {
+            HRESULT hr = tt_mf_create_media_type(&mt);
+            if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
+            mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            mt->SetGUID(MF_MT_SUBTYPE, *resizer_avail_types[i]);
+            mt->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
+            mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        } else if (is_wmvdec()) {
             DWORD n = 0;
             while (wmv_avail_in[n]) n++;
             if (i >= n) return MF_E_NO_MORE_TYPES;
-            HRESULT hr = tt_mf_create_media_type(type);
-            if (hr < 0 || !*type) return hr < 0 ? hr : E_OUTOFMEMORY;
-            (*type)->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            (*type)->SetGUID(MF_MT_SUBTYPE, *wmv_avail_in[i]);
-            return S_OK;
-        }
-        if (is_resampler()) {
+            HRESULT hr = tt_mf_create_media_type(&mt);
+            if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
+            mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            mt->SetGUID(MF_MT_SUBTYPE, *wmv_avail_in[i]);
+        } else if (is_resampler()) {
             if (i >= 2) return MF_E_NO_MORE_TYPES;
-            HRESULT hr = tt_mf_create_media_type(type);
-            if (hr < 0 || !*type) return hr < 0 ? hr : E_OUTOFMEMORY;
-            (*type)->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-            (*type)->SetGUID(MF_MT_SUBTYPE, i == 0 ? MFAudioFormat_Float : MFAudioFormat_PCM);
-            (*type)->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-            return S_OK;
+            HRESULT hr = tt_mf_create_media_type(&mt);
+            if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
+            mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            mt->SetGUID(MF_MT_SUBTYPE, i == 0 ? MFAudioFormat_Float : MFAudioFormat_PCM);
+            mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        } else {
+            DWORD n = 0;
+            while (info_->in[n]) n++;
+            if (i >= n) return MF_E_NO_MORE_TYPES;
+            HRESULT hr = tt_mf_create_media_type(&mt);
+            if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
+            mt->SetGUID(MF_MT_MAJOR_TYPE, info_->video ? MFMediaType_Video : MFMediaType_Audio);
+            mt->SetGUID(MF_MT_SUBTYPE, *info_->in[i]);
+            if (is_mp3dec() || is_wmadec()) mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
         }
-        DWORD n = 0;
-        while (info_->in[n]) n++;
-        if (i >= n) return MF_E_NO_MORE_TYPES;
-        HRESULT hr = tt_mf_create_media_type(type);
-        if (hr < 0 || !*type) return hr < 0 ? hr : E_OUTOFMEMORY;
-        (*type)->SetGUID(MF_MT_MAJOR_TYPE, info_->video ? MFMediaType_Video : MFMediaType_Audio);
-        (*type)->SetGUID(MF_MT_SUBTYPE, *info_->in[i]);
-        if (is_mp3dec() || is_wmadec()) (*type)->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        if (!tt_poke(type, mt)) { mt->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD i, IMFMediaType_ **type) override
     {
-        if (!type) return E_POINTER;
-        *type = nullptr;
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
+        if (!tt_poke(type, (IMFMediaType_ *)nullptr)) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         tt::CallRefs refs;
         pin_self(refs);
@@ -3117,8 +3119,8 @@ public:
     }
     HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) override
     {
-        if (!type) return E_POINTER;
-        *type = nullptr;
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
+        if (!tt_poke(type, (IMFMediaType_ *)nullptr)) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         tt::CallRefs refs;
         pin_self(refs);
@@ -3141,8 +3143,8 @@ public:
     }
     HRESULT WINAPI GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override
     {
-        if (!type) return E_POINTER;
-        *type = nullptr;
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
+        if (!tt_poke(type, (IMFMediaType_ *)nullptr)) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         tt::CallRefs refs;
         IMFMediaType_ *mt = nullptr;
@@ -3155,7 +3157,7 @@ public:
         }
         if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
         refs.hold(mt);
-        *type = mt;
+        if (!tt_poke(type, mt)) return E_POINTER;
         refs.give(mt);
         return S_OK;
     }

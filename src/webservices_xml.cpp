@@ -2002,22 +2002,34 @@ static HRESULT reader_emit_canon_chunk(WS_XML_READER *r, const std::string &s, W
     return call_write_cb_guest(r->canonCb, r->canonState, s.data(), s.size(), error);
 }
 
-static std::string xml_escape_text(const std::string &in, bool forAttr, char quoteChar = '"') {
-    std::string out;
-    out.reserve(in.size());
+static bool xml_escape_text_into(std::string &out, const std::string &in, bool forAttr, char quoteChar = '"') {
+    size_t add = 0;
     for (unsigned char c : in) {
-        if (c == '&') out += "&amp;";
-        else if (c == '<') out += "&lt;";
-        else if (!forAttr && c == '>') out += "&gt;";
-        else if (forAttr && quoteChar == '"' && c == '"') out += "&quot;";
-        else if (forAttr && quoteChar == '\'' && c == '\'') out += "&apos;";
-        else if (forAttr && c == '\r') out += "&#xD;";
-        else if (forAttr && c == '\n') out += "&#xA;";
-        else if (forAttr && c == '\t') out += "&#x9;";
-        else if (!forAttr && c == '\r') out += "&#xD;";
+        size_t n = 1;
+        if (c == '&') n = 5;
+        else if (c == '<') n = 4;
+        else if (!forAttr && c == '>') n = 4;
+        else if (forAttr && quoteChar == '"' && c == '"') n = 6;
+        else if (forAttr && quoteChar == '\'' && c == '\'') n = 6;
+        else if (forAttr && (c == '\r' || c == '\n' || c == '\t')) n = 5;
+        else if (!forAttr && c == '\r') n = 5;
+        if (__builtin_add_overflow(add, n, &add)) return false;
+    }
+    size_t need = 0;
+    if (__builtin_add_overflow(out.size(), add, &need) || !tt::try_str_reserve(out, need)) return false;
+    for (unsigned char c : in) {
+        if (c == '&') out.append("&amp;", 5);
+        else if (c == '<') out.append("&lt;", 4);
+        else if (!forAttr && c == '>') out.append("&gt;", 4);
+        else if (forAttr && quoteChar == '"' && c == '"') out.append("&quot;", 6);
+        else if (forAttr && quoteChar == '\'' && c == '\'') out.append("&apos;", 6);
+        else if (forAttr && c == '\r') out.append("&#xD;", 5);
+        else if (forAttr && c == '\n') out.append("&#xA;", 5);
+        else if (forAttr && c == '\t') out.append("&#x9;", 5);
+        else if (!forAttr && c == '\r') out.append("&#xD;", 5);
         else out.push_back((char)c);
     }
-    return out;
+    return true;
 }
 
 static HRESULT reader_canon_current(WS_XML_READER *r, WS_ERROR *error) {
@@ -2050,19 +2062,26 @@ static HRESULT reader_canon_current(WS_XML_READER *r, WS_ERROR *error) {
             for (auto *a : nsAttrs) {
                 s += " xmlns";
                 if (!a->prefixStr.empty()) { s.push_back(':'); s += a->prefixStr; }
-                s += "=\""; s += xml_escape_text(a->valStr, true); s.push_back('"');
+                s += "=\"";
+                if (!xml_escape_text_into(s, a->valStr, true)) return E_OUTOFMEMORY;
+                s.push_back('"');
             }
             for (auto *a : regAttrs) {
                 s.push_back(' ');
                 if (!a->prefixStr.empty()) { s += a->prefixStr; s.push_back(':'); }
                 s += a->localNameStr;
-                s += "=\""; s += xml_escape_text(xml_text_to_utf8(a->pub.value), true); s.push_back('"');
+                s += "=\"";
+                if (!xml_escape_text_into(s, xml_text_to_utf8(a->pub.value), true)) return E_OUTOFMEMORY;
+                s.push_back('"');
             }
             s.push_back('>');
             return reader_emit_canon_chunk(r, s, error);
         }
-        case WS_XML_NODE_TYPE_TEXT:
-            return reader_emit_canon_chunk(r, xml_escape_text(xml_text_to_utf8(r->curNode->pub.text.text), false), error);
+        case WS_XML_NODE_TYPE_TEXT: {
+            std::string esc;
+            if (!xml_escape_text_into(esc, xml_text_to_utf8(r->curNode->pub.text.text), false)) return E_OUTOFMEMORY;
+            return reader_emit_canon_chunk(r, esc, error);
+        }
         case WS_XML_NODE_TYPE_COMMENT:
             if (r->canonAlgo == WS_EXCLUSIVE_WITH_COMMENTS_XML_CANONICALIZATION_ALGORITHM ||
                 r->canonAlgo == WS_INCLUSIVE_WITH_COMMENTS_XML_CANONICALIZATION_ALGORITHM) {
@@ -3829,13 +3848,13 @@ static HRESULT serialize_node_text(const XmlNode *n, std::string &out, ULONG ind
                         out += "xmlns";
                         if (!a->prefixStr.empty()) { out.push_back(':'); out += a->prefixStr; }
                         out.push_back('='); out.push_back(q);
-                        out += xml_escape_text(a->valStr, true, q);
+                        if (!xml_escape_text_into(out, a->valStr, true, q)) return E_OUTOFMEMORY;
                         out.push_back(q);
                     } else {
                         if (!a->prefixStr.empty()) { out += a->prefixStr; out.push_back(':'); }
                         out += a->localNameStr;
                         out.push_back('='); out.push_back(q);
-                        out += xml_escape_text(xml_text_to_utf8(a->pub.value), true, q);
+                        if (!xml_escape_text_into(out, xml_text_to_utf8(a->pub.value), true, q)) return E_OUTOFMEMORY;
                         out.push_back(q);
                     }
                     if (out.size() > maxOut) return WS_E_QUOTA_EXCEEDED;
@@ -3885,7 +3904,7 @@ static HRESULT serialize_node_text(const XmlNode *n, std::string &out, ULONG ind
             break;
         }
         case WS_XML_NODE_TYPE_TEXT:
-            out += xml_escape_text(xml_text_to_utf8(n->pub.text.text), false);
+            if (!xml_escape_text_into(out, xml_text_to_utf8(n->pub.text.text), false)) return E_OUTOFMEMORY;
             break;
         case WS_XML_NODE_TYPE_COMMENT:
             out += "<!--"; out += n->textBytes; out += "-->";

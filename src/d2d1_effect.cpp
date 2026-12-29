@@ -3026,23 +3026,29 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
         auto *e = new (std::nothrow) Effect(d, *k);
         if (!e) return E_OUTOFMEMORY;
         e->publish();
-        *out = e;
+        if (!tt_poke(out, static_cast<tt::IUnknown *>(e))) { e->Release(); return E_POINTER; }
         return S_OK;
     }
-    std::shared_ptr<CustomEffectDesc> cd;
+    struct CreateState {
+        std::shared_ptr<CustomEffectDesc> cd;
+        std::shared_ptr<VertexBufferCache> vb;
+    };
+    tt::Box<CreateState> st;
+    if (!st) return E_OUTOFMEMORY;
+    st->vb = std::move(vb_cache);
     {
         FLock l(d->factory);
         if (auto *reg = static_cast<CustomRegistry *>(d->factory->custom_effects))
-            for (const auto &it : reg->list) if (it->clsid == g) { cd = it; break; }
+            for (const auto &it : reg->list) if (it->clsid == g) { st->cd = it; break; }
     }
-    if (!cd) {
+    if (!st->cd) {
         TT_FIXME("d2d1: effect %s is not implemented\n", tt_guid_format_a(g, false, false).c_str());
         return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
     }
     SelfPin d_pin(static_cast<ID2D1Device1 *>(d));
     tt::IUnknown *unk = nullptr;
     HRESULT hr;
-    { tt::AppCall ac; hr = cd->factory(&unk); }
+    { tt::AppCall ac; hr = st->cd->factory(&unk); }
     if (FAILED(hr) || !unk) return FAILED(hr) ? hr : E_FAIL;
     if (!tt_probe_com_iface(unk, 3, true)) return E_NOINTERFACE;
     GuestPin unk_pin(unk);
@@ -3052,14 +3058,14 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
     if (!probe_qi_iface(impl, 6)) return E_INVALIDARG;
     GuestPin impl_pin(impl);
     unk_pin.reset();
-    auto *ectx = new (std::nothrow) EffectContextImpl(d, std::move(vb_cache), 96.0f, 96.0f);
-    auto *graph = new (std::nothrow) TransformGraphImpl(d, (UINT32)cd->input_names_vec.size());
+    auto *ectx = new (std::nothrow) EffectContextImpl(d, std::move(st->vb), 96.0f, 96.0f);
+    auto *graph = new (std::nothrow) TransformGraphImpl(d, (UINT32)st->cd->input_names_vec.size());
     if (!ectx || !graph) {
         if (ectx) ectx->Release();
         if (graph) graph->Release();
         return E_OUTOFMEMORY;
     }
-    auto *ce = new (std::nothrow) CustomEffect(d, cd, impl, ectx, graph);
+    auto *ce = new (std::nothrow) CustomEffect(d, std::move(st->cd), impl, ectx, graph);
     if (!ce) {
         graph->Release();
         ectx->Release();

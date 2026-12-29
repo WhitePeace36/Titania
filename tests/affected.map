@@ -21075,3 +21075,9 @@ src/p2_web_mshtml_classes.cpp         ^test_h33_p1_mshtml_sc_icm_1440\b
 src/shortcuts.cpp                     ^test_h33_p1_mshtml_sc_icm_1440\b
 src/mscms.cpp                         ^test_h33_p1_mshtml_sc_icm_1440\b
 tests/test_h33_p1_mshtml_sc_icm_1440.c ^test_h33_p1_mshtml_sc_icm_1440\b
+src/d2d1_effect.cpp                   ^test_h33_p1_d2e_mft_wmi_1440\b
+src/mftransform.cpp                   ^test_h33_p1_d2e_mft_wmi_1440\b
+src/wmi.cpp                           ^test_h33_p1_d2e_mft_wmi_1440\b
+src/p4_doc_satellites.cpp             ^test_h33_p1_d2e_mft_wmi_1440\b
+src/webservices_xml.cpp               ^test_h33_p1_d2e_mft_wmi_1440\b
+tests/test_h33_p1_d2e_mft_wmi_1440.c  ^test_h33_p1_d2e_mft_wmi_1440\b
