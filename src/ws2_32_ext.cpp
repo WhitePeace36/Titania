@@ -3,6 +3,8 @@
 #include "util/code_ptr.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/handle_rights.h"
+#include "util/keep_errno.h"
 #include "util/apc_hold.h"
 #include "util/completing.h"
 #include "util/io_closed.h"
@@ -24,6 +26,7 @@ extern void tt_sock_mark_shared(tt_object *o);   /* ws2_32_sock.cpp */
 
 bool tt_ws2::unbound_slow(tt_sock *s, int fd)
 {
+    tt::KeepErrno keep_errno;
     if (s->type == SOCK_RAW) return true;   /* Linux stores raw protocol in inet_num (sin_port != 0) even when unbound */
     sockaddr_storage ss; socklen_t l = sizeof ss;
     if (getsockname(fd, (sockaddr *)&ss, &l)) return true;
@@ -96,6 +99,7 @@ extern int tt_ws2_un_err_map(const sockaddr_storage &ss, int e, bool is_bind);  
 static int submit_pending(tt_sock *s, sock_op *op);
 static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *sendbuf, DWORD sendlen, DWORD *sent, WSAOV *ov)
 {
+    tt::KeepErrno keep_errno;
     sref r; if (!r.get(h)) return FALSE;
     if (!name || namelen < 2 || !user_readable(name, (size_t)namelen)) { set_wsa(WSAEFAULT); return FALSE; }
     if (!ov) { set_wsa(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: WSAEFAULT */
@@ -198,10 +202,11 @@ static int submit_pending(tt_sock *s, sock_op *op)
     if (!user_writable(ov, sizeof *ov)) { discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+    if (!s->wq.push_back(op)) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     if (!ov_init_pending_locked(ov, op->cb != nullptr, true)) {
+        s->wq.pop_back();
         pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
     }
-    if (!s->wq.push_back(op)) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     op_mark_busy(op);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
     return queued_unlock(s);
@@ -215,7 +220,11 @@ static BOOL xmit_sync(sref &r, sock_op *op)
         pthread_mutex_lock(&r.s->m);
         if (r.s->closed) { pthread_mutex_unlock(&r.s->m); delete op; set_wsa(WSAENOTSOCK); return FALSE; }
         bool wq_busy = !r.s->wq.empty();
-        int a = wq_busy ? 0 : attempt_xmit(r.s, op, &st);
+        int a = 0;
+        if (!wq_busy) {
+            tt::KeepErrno keep_errno;
+            a = attempt_xmit(r.s, op, &st);
+        }
         pthread_mutex_unlock(&r.s->m);
         if (a) {
             delete op;
@@ -224,7 +233,11 @@ static BOOL xmit_sync(sref &r, sock_op *op)
             return TRUE;
         }
         if (wq_busy) {
-            if (int e = wait_queue(r, false, 0, true, false); e && !__atomic_load_n(&r.s->closed, __ATOMIC_ACQUIRE)) { delete op; errno = e; fail(); return FALSE; }
+            if (int e = wait_queue(r, false, 0, true, false); e && !__atomic_load_n(&r.s->closed, __ATOMIC_ACQUIRE)) {
+                delete op;
+                { tt::KeepErrno keep_errno; errno = e; fail(); }
+                return FALSE;
+            }
             continue;
         }
         if (!wait_fd(r, POLLOUT, 0)) { delete op; fail(); return FALSE; }
@@ -261,47 +274,52 @@ typedef struct { void *Head; DWORD HeadLength; void *Tail; DWORD TailLength; } W
 static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_send, WSAOV *ov, void *buffers, DWORD flags)
 {
     (void)per_send;
-    sref r; if (!r.get(h)) return FALSE;
-    if (!xmit_connected(r)) return FALSE;
-    if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
-    if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
-    WS_TRANSMIT_FILE_BUFFERS bsnap{};
-    bool has_b = false;
-    if (buffers) {
-        if (!user_readable(buffers, sizeof bsnap)) { set_wsa(WSAEFAULT); return FALSE; }
-        memcpy(&bsnap, buffers, sizeof bsnap);
-        if (bsnap.Head && bsnap.HeadLength && !user_readable(bsnap.Head, bsnap.HeadLength)) { set_wsa(WSAEFAULT); return FALSE; }
-        if (bsnap.Tail && bsnap.TailLength && !user_readable(bsnap.Tail, bsnap.TailLength)) { set_wsa(WSAEFAULT); return FALSE; }
-        has_b = true;
-    }
-    sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new (std::nothrow) sock_op();
-    if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    op->kind = OP_XMIT; op->xflags = flags;
-    if (has_b && bsnap.Head && bsnap.HeadLength) {
-        xmit_seg x; x.buf = (const char *)bsnap.Head; x.len = bsnap.HeadLength;
-        if (!op->segs_push(x)) { if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
-    }
-    if (file) {
-        xmit_seg x;
-        int64_t off = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : -1;
-        if (!xmit_file_seg(file, off, n, &x, true)) { if (ov) discard(op); else delete op; return FALSE; }
-        if (n && x.len < n) {
-            close(x.fd);
-            if (!ov) { delete op; set_wsa(WSAEINVAL); return FALSE; }
-            tt_overlapped_start(ov);
-            ov->InternalHigh = 0;
-            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
-            finish(op, 0xC000000D /* STATUS_INVALID_PARAMETER */, false);
-            set_wsa(WSA_IO_PENDING);
-            return FALSE;
+    sref r;
+    sock_op *op = nullptr;
+    {
+        tt::KeepErrno keep_errno;
+        if (!r.get(h)) return FALSE;
+        if (!xmit_connected(r)) return FALSE;
+        if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
+        if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
+        WS_TRANSMIT_FILE_BUFFERS bsnap{};
+        bool has_b = false;
+        if (buffers) {
+            if (!user_readable(buffers, sizeof bsnap)) { set_wsa(WSAEFAULT); return FALSE; }
+            memcpy(&bsnap, buffers, sizeof bsnap);
+            if (bsnap.Head && bsnap.HeadLength && !user_readable(bsnap.Head, bsnap.HeadLength)) { set_wsa(WSAEFAULT); return FALSE; }
+            if (bsnap.Tail && bsnap.TailLength && !user_readable(bsnap.Tail, bsnap.TailLength)) { set_wsa(WSAEFAULT); return FALSE; }
+            has_b = true;
         }
-        if (!op->segs_push(x)) { close(x.fd); if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
+        op = ov ? new_op(r.o.get(), ov, nullptr) : new (std::nothrow) sock_op();
+        if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        op->kind = OP_XMIT; op->xflags = flags;
+        if (has_b && bsnap.Head && bsnap.HeadLength) {
+            xmit_seg x; x.buf = (const char *)bsnap.Head; x.len = bsnap.HeadLength;
+            if (!op->segs_push(x)) { if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
+        }
+        if (file) {
+            xmit_seg x;
+            int64_t off = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : -1;
+            if (!xmit_file_seg(file, off, n, &x, true)) { if (ov) discard(op); else delete op; return FALSE; }
+            if (n && x.len < n) {
+                close(x.fd);
+                if (!ov) { delete op; set_wsa(WSAEINVAL); return FALSE; }
+                tt_overlapped_start(ov);
+                ov->InternalHigh = 0;
+                __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+                finish(op, 0xC000000D /* STATUS_INVALID_PARAMETER */, false);
+                set_wsa(WSA_IO_PENDING);
+                return FALSE;
+            }
+            if (!op->segs_push(x)) { close(x.fd); if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
+        }
+        if (has_b && bsnap.Tail && bsnap.TailLength) {
+            xmit_seg x; x.buf = (const char *)bsnap.Tail; x.len = bsnap.TailLength;
+            if (!op->segs_push(x)) { if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
+        }
+        if (ov) return submit_pending(r.s, op) == 0;
     }
-    if (has_b && bsnap.Tail && bsnap.TailLength) {
-        xmit_seg x; x.buf = (const char *)bsnap.Tail; x.len = bsnap.TailLength;
-        if (!op->segs_push(x)) { if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
-    }
-    if (ov) return submit_pending(r.s, op) == 0;
     return xmit_sync(r, op);
 }
 /* TransmitPackets: memory and file elements in order (a datagram socket sends each as one datagram) */
@@ -313,88 +331,100 @@ static_assert(sizeof(WS_TP_ELEMENT) == 24, "TRANSMIT_PACKETS_ELEMENT layout");
 static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count, DWORD per_send, WSAOV *ov, DWORD flags)
 {
     (void)per_send;
-    sref r; if (!r.get(h)) return FALSE;
-    if (count) {
-        size_t bytes = 0;
-        if (!els || __builtin_mul_overflow((size_t)count, sizeof *els, &bytes)) { set_wsa(WSAEFAULT); return FALSE; }
-        if (!user_readable(els, bytes)) { set_wsa(WSAEFAULT); return FALSE; }
-    }
-    if (!xmit_connected(r)) return FALSE;
-    if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
-    if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
-    sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new (std::nothrow) sock_op();
-    if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (count && !op->segs_reserve(count)) { if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
-    op->kind = OP_XMIT; op->xflags = flags;
-    for (DWORD i = 0; i < count; i++) {
-        WS_TP_ELEMENT e;
-        memcpy(&e, &els[i], sizeof e);
-        bool mem = e.dwElFlags & TP_ELEMENT_MEMORY, file = e.dwElFlags & TP_ELEMENT_FILE;
-        if (mem == file) { if (ov) discard(op); else delete op; set_wsa(WSAEINVAL); return FALSE; }
-        xmit_seg x;
-        if (mem) {
-            x.buf = (const char *)e.pBuffer; x.len = e.cLength;
-            if (e.cLength && (!e.pBuffer || !user_readable(e.pBuffer, e.cLength))) { if (ov) discard(op); else delete op; set_wsa(WSAEFAULT); return FALSE; }
+    sref r;
+    sock_op *op = nullptr;
+    {
+        tt::KeepErrno keep_errno;
+        if (!r.get(h)) return FALSE;
+        if (count) {
+            size_t bytes = 0;
+            if (!els || __builtin_mul_overflow((size_t)count, sizeof *els, &bytes)) { set_wsa(WSAEFAULT); return FALSE; }
+            if (!user_readable(els, bytes)) { set_wsa(WSAEFAULT); return FALSE; }
         }
-        else if (!xmit_file_seg(e.hFile, e.nFileOffset, e.cLength, &x)) { if (ov) discard(op); else delete op; return FALSE; }
-        x.eop = e.dwElFlags & TP_ELEMENT_EOP;
-        op->segs_push(x);
+        if (!xmit_connected(r)) return FALSE;
+        if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
+        if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
+        op = ov ? new_op(r.o.get(), ov, nullptr) : new (std::nothrow) sock_op();
+        if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (count && !op->segs_reserve(count)) { if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
+        op->kind = OP_XMIT; op->xflags = flags;
+        for (DWORD i = 0; i < count; i++) {
+            WS_TP_ELEMENT e;
+            memcpy(&e, &els[i], sizeof e);
+            bool mem = e.dwElFlags & TP_ELEMENT_MEMORY, file = e.dwElFlags & TP_ELEMENT_FILE;
+            if (mem == file) { if (ov) discard(op); else delete op; set_wsa(WSAEINVAL); return FALSE; }
+            xmit_seg x;
+            if (mem) {
+                x.buf = (const char *)e.pBuffer; x.len = e.cLength;
+                if (e.cLength && (!e.pBuffer || !user_readable(e.pBuffer, e.cLength))) { if (ov) discard(op); else delete op; set_wsa(WSAEFAULT); return FALSE; }
+            }
+            else if (!xmit_file_seg(e.hFile, e.nFileOffset, e.cLength, &x)) { if (ov) discard(op); else delete op; return FALSE; }
+            x.eop = e.dwElFlags & TP_ELEMENT_EOP;
+            op->segs_push(x);
+        }
+        if (ov) return submit_pending(r.s, op) == 0;
     }
-    if (ov) return submit_pending(r.s, op) == 0;
     return xmit_sync(r, op);
 }
 /* DisconnectEx: the graceful close of the sending side; TF_REUSE_SOCKET makes the socket ready for
  * AcceptEx/ConnectEx again. With an OVERLAPPED it reports ERROR_IO_PENDING, as on Windows. */
 static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reserved)
 {
-    sref r; if (!r.get(h)) return FALSE;
-    if (reserved || (flags & ~(DWORD)TF_REUSE_SOCKET)) { set_wsa(WSAEINVAL); return FALSE; }
-    if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
-    sockaddr_storage ss; socklen_t l = sizeof ss;
-    if (r.s->state != ST_CONNECTED && getpeername(r.fd, (sockaddr *)&ss, &l)) { set_wsa(WSAENOTCONN); return FALSE; }   /* bug: succeeded */
-    sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : nullptr;
-    if (ov && !op) { set_wsa(WSAENOBUFS); return FALSE; }
-    pthread_mutex_lock(&r.s->m);
-    if (r.s->closed) { pthread_mutex_unlock(&r.s->m); if (op) discard(op); set_wsa(WSAENOTSOCK); return FALSE; }
-    if (r.s->snd_buf || !r.s->wq.empty()) {
-        if (ov) {
-            if (!ov_init_pending_locked(ov, false, true)) {
-                pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAEFAULT); return FALSE;
+    sref r;
+    sock_op *sop = nullptr;
+    {
+        tt::KeepErrno keep_errno;
+        if (!r.get(h)) return FALSE;
+        if (reserved || (flags & ~(DWORD)TF_REUSE_SOCKET)) { set_wsa(WSAEINVAL); return FALSE; }
+        if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
+        sockaddr_storage ss; socklen_t l = sizeof ss;
+        if (r.s->state != ST_CONNECTED && getpeername(r.fd, (sockaddr *)&ss, &l)) { set_wsa(WSAENOTCONN); return FALSE; }   /* bug: succeeded */
+        sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : nullptr;
+        if (ov && !op) { set_wsa(WSAENOBUFS); return FALSE; }
+        pthread_mutex_lock(&r.s->m);
+        if (r.s->closed) { pthread_mutex_unlock(&r.s->m); if (op) discard(op); set_wsa(WSAENOTSOCK); return FALSE; }
+        if (r.s->snd_buf || !r.s->wq.empty()) {
+            if (ov) {
+                op->kind = OP_XMIT;
+                op->xflags = TF_DISCONNECT | (flags & TF_REUSE_SOCKET);
+                if (!r.s->wq.push_back(op)) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOBUFS); return FALSE; }
+                if (!ov_init_pending_locked(ov, false, true)) {
+                    r.s->wq.pop_back();
+                    pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAEFAULT); return FALSE;
+                }
+                __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
+                qlen_wake(r.s, &r.s->wq_waiting);
+                op_mark_busy(op);
+                __atomic_store_n(&r.s->wq_len, (uint32_t)r.s->wq.size(), __ATOMIC_RELEASE);
+                return queued_unlock(r.s) == 0;
             }
-            op->kind = OP_XMIT;
-            op->xflags = TF_DISCONNECT | (flags & TF_REUSE_SOCKET);
-            if (!r.s->wq.push_back(op)) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOBUFS); return FALSE; }
             __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
             qlen_wake(r.s, &r.s->wq_waiting);
-            op_mark_busy(op);
-            __atomic_store_n(&r.s->wq_len, (uint32_t)r.s->wq.size(), __ATOMIC_RELEASE);
-            return queued_unlock(r.s) == 0;
+            pthread_mutex_unlock(&r.s->m);
+            sop = new (std::nothrow) sock_op();
+            if (!sop) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            sop->kind = OP_XMIT;
+            sop->xflags = TF_DISCONNECT | (flags & TF_REUSE_SOCKET);
+        } else {
+            if (shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) { pthread_mutex_unlock(&r.s->m); if (op) discard(op); fail(); return FALSE; }
+            __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELAXED);
+            if (flags & TF_REUSE_SOCKET) {
+                if (!reuse_locked(r.s)) { pthread_mutex_unlock(&r.s->m); if (op) discard(op); fail(); return FALSE; }
+            }
+            pthread_mutex_unlock(&r.s->m);
+            if (op) discard(op);
+            if (ov) {
+                ov->InternalHigh = 0;
+                __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+                tt_overlapped_complete(r.o.get(), ov, 0, 0, false);
+                set_wsa(WSA_IO_PENDING);
+                return FALSE;
+            }
+            set_wsa(0);
+            return TRUE;
         }
-        __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
-        qlen_wake(r.s, &r.s->wq_waiting);
-        pthread_mutex_unlock(&r.s->m);
-        sock_op *sop = new (std::nothrow) sock_op();
-        if (!sop) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        sop->kind = OP_XMIT;
-        sop->xflags = TF_DISCONNECT | (flags & TF_REUSE_SOCKET);
-        return xmit_sync(r, sop);
     }
-    if (shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) { pthread_mutex_unlock(&r.s->m); if (op) discard(op); fail(); return FALSE; }
-    __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELAXED);
-    if (flags & TF_REUSE_SOCKET) {
-        if (!reuse_locked(r.s)) { pthread_mutex_unlock(&r.s->m); if (op) discard(op); fail(); return FALSE; }
-    }
-    pthread_mutex_unlock(&r.s->m);
-    if (op) discard(op);
-    if (ov) {
-        ov->InternalHigh = 0;
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
-        tt_overlapped_complete(r.o.get(), ov, 0, 0, false);
-        set_wsa(WSA_IO_PENDING);
-        return FALSE;
-    }
-    set_wsa(0);
-    return TRUE;
+    return xmit_sync(r, sop);
 }
 /* recv that reports a datagram cut short as MSG_PARTIAL with the bytes received, not WSAEMSGSIZE */
 static WINAPI int tt_WSARecvEx(SOCKET h, char *b, int len, int *flags)
@@ -403,7 +433,9 @@ static WINAPI int tt_WSARecvEx(SOCKET h, char *b, int len, int *flags)
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (r.s->type == SOCK_STREAM) { int n = tt_recv(h, b, len, *flags); if (n >= 0) *flags = 0; return n; }
     if (len < 0) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (int e = recv_refused(r.s, r.fd, h)) { set_wsa(e); return SOCKET_ERROR; }
+    int ref_e = 0;
+    { tt::KeepErrno keep_errno; ref_e = recv_refused(r.s, r.fd, h); }
+    if (ref_e) { set_wsa(ref_e); return SOCKET_ERROR; }
     iovec v = { b, (size_t)(len > 0 ? len : 0) };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
     ssize_t k = do_recvmsg(r, &m, host_rflags(*flags));
@@ -453,6 +485,7 @@ void tt_ws2::addr_note_disarm(tt_object *o)
 }
 static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb)
 {
+    tt::KeepErrno keep_errno;
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     /* the kernel probes what the code says it reads (IOC_IN) and writes (IOC_OUT); a synchronous call
        needs the byte count (bug: these crashed or succeeded) */
@@ -689,10 +722,11 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             op->xflags = 0x2000747A;
             pthread_mutex_lock(&r.s->m);
             if (r.s->closed) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+            if (!r.s->notes.push_back(op)) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             if (!ov_init_pending_locked(ov, cb != nullptr, true)) {
+                r.s->notes.pop_back();
                 pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
             }
-            if (!r.s->notes.push_back(op)) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             op_mark_busy(op);
             pthread_mutex_unlock(&r.s->m);
             set_wsa(WSA_IO_PENDING); return SOCKET_ERROR;
@@ -709,10 +743,11 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             if (!op) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             pthread_mutex_lock(&r.s->m);
             if (r.s->closed) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+            if (!r.s->notes.push_back(op)) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             if (!ov_init_pending_locked(ov, cb != nullptr, true)) {
+                r.s->notes.pop_back();
                 pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
             }
-            if (!r.s->notes.push_back(op)) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             op_mark_busy(op);
             bool arm = !r.s->note_armed; r.s->note_armed = true;
             pthread_mutex_unlock(&r.s->m);
@@ -813,6 +848,7 @@ typedef struct { LONG lNetworkEvents; int iErrorCode[10]; } WSANETWORKEVENTS_;
 
 static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
 {
+    tt::KeepErrno keep_errno;
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     tt_object *e = nullptr;
     if (mask) {
@@ -888,6 +924,7 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
 #define WS_FD_ALL_EVENTS 0x3FF   /* FD_READ ... FD_ADDRESS_LIST_CHANGE */
 static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
 {
+    tt::KeepErrno keep_errno;
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (mask && !((BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow"))(hwnd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     tt_sock *s = r.s;
@@ -1188,6 +1225,7 @@ static uint32_t notify_events(const sock_notify *n)
 /* s->m held: evaluate Win11 ProcessSocketNotifications event mask from live kernel state + epoll bits */
 static uint32_t notify_eval_locked(tt_sock *s, int fd, sock_notify *n, uint32_t ep_ev, bool from_epoll)
 {
+    tt::KeepErrno keep_errno;
     if (!n || !n->enabled || s->closed || fd < 0) return 0;
     /* failed connect reports SN_ERR alone; unconnected stream socket reports nothing */
     bool failed = s->type == SOCK_STREAM && ((s->state == ST_FRESH && s->errs[4]) || (s->state == ST_CONNECTING && (ep_ev & EPOLLERR)));
@@ -1250,6 +1288,7 @@ static uint32_t notify_eval_locked(tt_sock *s, int fd, sock_notify *n, uint32_t 
 }
 void tt_ws2_notify_on_recv(tt_sock *s, int fd, bool locked)
 {
+    tt::KeepErrno keep_errno;
     int avail = 0;
     if (fd < 0 || ioctl(fd, FIONREAD, &avail) || avail > 0) return;
     if (!locked) pthread_mutex_lock(&s->m);
@@ -1259,6 +1298,7 @@ void tt_ws2_notify_on_recv(tt_sock *s, int fd, bool locked)
 }
 void tt_ws2_notify_on_accept(tt_sock *s, int fd)
 {
+    tt::KeepErrno keep_errno;
     if (fd < 0 || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0) return;
     pollfd pf = { fd, POLLIN, 0 };
     if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN)) return;
@@ -1351,6 +1391,7 @@ void tt_ws2::notify_drain()
 }
 static DWORD notify_register(tt_object *port, const SockNotifyReg_ &r)
 {
+    tt::KeepErrno keep_errno;
     if (r.operation != 0x01u /* ENABLE */ && r.operation != 0x02u /* DISABLE */ && r.operation != 0x04u /* REMOVE */) return WSAEINVAL;
     if (r.operation == 0x01u) {
 #if !TT_64
@@ -1528,13 +1569,17 @@ static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt,
                                                   uint32_t timeout_ms, ULONG comp_cnt, OverlappedEntry_ *entries,
                                                   uint32_t *got_cnt)
 {
+    tt::KeepErrno keep_errno;
     if (reg_cnt == 0 && comp_cnt == 0) return ERROR_INVALID_PARAMETER;   /* Win11 sweep373: nothing to do -> 87 */
     if (comp_cnt == 0 && (timeout_ms != 0 || got_cnt != nullptr)) return WSAEINVAL;
     if (comp_cnt > 0 && !got_cnt) return WSAEINVAL;
     if (comp_cnt > 0 && !entries) return ERROR_INVALID_PARAMETER;
     if (got_cnt && !user_writable(got_cnt, sizeof *got_cnt)) return ERROR_INVALID_PARAMETER;
-    tt::Ref port = iocp ? tt::handle(iocp, TT_OBJ_IOCP) : tt::Ref();
+    DWORD iocp_rights = 0;
+    tt::Ref port = iocp ? tt_ref_rights(iocp, TT_OBJ_IOCP, &iocp_rights) : tt::Ref();
     if (!port) return ERROR_INVALID_HANDLE;
+    if (!tt_rights_all(iocp_rights, 0x0002u /* IO_COMPLETION_MODIFY_STATE */))
+        return ERROR_ACCESS_DENIED;
     if (reg_cnt > 0) {
         size_t bytes = 0;
         if (!regs || __builtin_mul_overflow((size_t)reg_cnt, sizeof(SockNotifyReg_), &bytes) || !user_writable(regs, bytes))
@@ -2025,7 +2070,7 @@ static WINAPI DWORD tt_WahWaitForNotification(HANDLE helper, HANDLE h, WSAOV *ov
                     closed_fast = true;
                 } else {
                     if (!g_wah_notify_waiters) g_wah_notify_waiters = new (std::nothrow) std::vector<WahNotifyWaiter>;
-                    if (!g_wah_notify_waiters) {
+                    if (!g_wah_notify_waiters || !tt::try_vec_grow(*g_wah_notify_waiters, g_wah_notify_waiters->size() + 1)) {
                         __atomic_sub_fetch(&tt_wah_notify_waiter_count, 1u, __ATOMIC_SEQ_CST);
                         err = ERROR_NOT_ENOUGH_MEMORY;
                     } else if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)0x103u /* STATUS_PENDING */)) {

@@ -21778,3 +21778,7 @@ src/esent.cpp                         ^test_h34_p1_kmt_etw_vk_1440\b
 src/msvfw32.cpp                       ^test_h34_p1_kmt_etw_vk_1440\b
 src/wldap32.cpp                       ^test_h34_p1_kmt_etw_vk_1440\b
 tests/test_h34_p1_kmt_etw_vk_1440.c   ^test_h34_p1_kmt_etw_vk_1440\b
+# test_h37_p1_ws2ext_rpc_1440: Hunt 37 P1 ws2_32_ext + rpcrt4_ext fixes
+src/ws2_32_ext.cpp                    ^test_h37_p1_ws2ext_rpc_1440\b
+src/rpcrt4_ext.cpp                    ^test_h37_p1_ws2ext_rpc_1440\b
+tests/test_h37_p1_ws2ext_rpc_1440.c   ^test_h37_p1_ws2ext_rpc_1440\b

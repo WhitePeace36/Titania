@@ -18,6 +18,7 @@
 #include "util/guid.h"
 #include "util/io_threads.h"
 #include "util/peek_len.h"
+#include "util/plain_lock.h"
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -168,6 +169,7 @@ struct AsyncCall {
     DWORD fault = 0;
     uint8_t *reply_buf = nullptr;
     uint32_t reply_len = 0;
+    AsyncCall *retired_next = nullptr;
     ~AsyncCall()
     {
         if (cancel_fd[0] >= 0) close(cancel_fd[0]);
@@ -193,6 +195,25 @@ static bool rpc_map_can_insert(const M &m, size_t node_bytes)
 }
 
 std::unordered_map<void *, AsyncCall *> g_async_calls;   /* protected by g_rpc_ext_lock */
+AsyncCall *g_async_retired = nullptr;
+void async_retire_push(AsyncCall *c)
+{
+    AsyncCall *h = __atomic_load_n(&g_async_retired, __ATOMIC_RELAXED);
+    do {
+        c->retired_next = h;
+    } while (!__atomic_compare_exchange_n(&g_async_retired, &h, c, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+void async_drain_retired()
+{
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    if (!__atomic_load_n(&g_async_retired, __ATOMIC_RELAXED)) return;
+    AsyncCall *list = __atomic_exchange_n(&g_async_retired, (AsyncCall *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) {
+        AsyncCall *next = list->retired_next;
+        delete list;
+        list = next;
+    }
+}
 void async_call_unref(AsyncCall *ac)
 {
     if (!ac) return;
@@ -202,25 +223,37 @@ void async_call_unref(AsyncCall *ac)
         del = (--ac->refs == 0);
     }
     if (del) delete ac;
+    async_drain_retired();
+}
+/* at_end=true unwind path: PlainLock-only, zero delete/allocation during tt_unwind_ending */
+void async_worker_unwind(void *arg)
+{
+    AsyncCall *c = (AsyncCall *)arg;
+    if (!c) return;
+    bool del = false;
+    {
+        tt::PlainLock l(c->lock);
+        if (!c->worker_done) {
+            if (!c->completing) {
+                c->wire_st = c->cancel_code ? c->cancel_code : RPC_S_CALL_CANCELLED_;
+                c->fault = 0;
+                c->completing = true;
+            }
+            c->worker_done = true;
+        }
+        c->notifying = false;
+        pthread_cond_broadcast(&c->cv);
+        del = (--c->refs == 0);
+    }
+    if (del) async_retire_push(c);
 }
 DWORD WINAPI async_recv_worker(void *p)
 {
     AsyncCall *ac = (AsyncCall *)p;
-    tt::UnwindUndo unref_undo(nullptr, [](void *arg) {
-        async_call_unref((AsyncCall *)arg);
-    }, /*at_end=*/false);
-    tt::UnwindUndo notify_undo(nullptr, [](void *arg) {
-        AsyncCall *c = (AsyncCall *)arg;
-        if (!c) return;
-        tt_mutex_lock_plain(&c->lock);
-        c->notifying = false;
-        pthread_cond_broadcast(&c->cv);
-        tt_mutex_unlock_plain(&c->lock);
-    }, /*at_end=*/true);
-    uint8_t *rbuf = nullptr;
-    uint32_t rlen = 0;
+    if (!ac) return 0;
+    tt::UnwindUndo worker_undo(ac, async_worker_unwind, /*at_end=*/true);
     DWORD fault = 0;
-    DWORD wst = tt_rpc_async_recv(&ac->conn, ac->cancel_fd[0], &rbuf, &rlen, &fault);
+    DWORD wst = tt_rpc_async_recv(&ac->conn, ac->cancel_fd[0], &ac->reply_buf, &ac->reply_len, &fault);
     RPC_ASYNC_STATE_ *as = nullptr;
     int ntype = 0;
     decltype(RPC_ASYNC_STATE_::u) nu = {};
@@ -229,14 +262,12 @@ DWORD WINAPI async_recv_worker(void *p)
     {
         tt::ScopedLock l(ac->lock);
         if (ac->abort_cancel) {
-            if (rbuf) { rpc_free_buf(rbuf); rbuf = nullptr; rlen = 0; }
+            if (ac->reply_buf) { rpc_free_buf(ac->reply_buf); ac->reply_buf = nullptr; ac->reply_len = 0; }
             ac->wire_st = ac->cancel_code ? ac->cancel_code : RPC_S_CALL_CANCELLED_;
             ac->fault = 0;
         } else {
             ac->wire_st = wst;
             ac->fault = fault;
-            ac->reply_buf = rbuf;
-            ac->reply_len = rlen;
         }
         final_st = ac->wire_st ? ac->wire_st : ac->fault;
         ac->completing = true;
@@ -255,19 +286,19 @@ DWORD WINAPI async_recv_worker(void *p)
         ac->worker_done = true;
         ac->notifying = true;
         ac->notify_tid = pthread_self();
-        unref_undo.held(ac);
-        notify_undo.held(ac);
         pthread_cond_broadcast(&ac->cv);
     }
     async_notify_snap(as, ntype, nu, 0, apc_th);
+    bool del = false;
     {
         tt::ScopedLock l(ac->lock);
         ac->notifying = false;
-        notify_undo.end();
-        unref_undo.end();
         pthread_cond_broadcast(&ac->cv);
+        del = (--ac->refs == 0);
+        worker_undo.end();
     }
-    async_call_unref(ac);
+    if (del) delete ac;
+    async_drain_retired();
     return 0;
 }
 
@@ -462,6 +493,7 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
         async_notify(as);
         return 0;
     }
+    async_drain_retired();
     auto *ac = new (std::nothrow) AsyncCall;
     if (!ac) return RPC_S_OUT_OF_MEMORY_;
     ac->notif_type = as->NotificationType;
@@ -2219,8 +2251,14 @@ static WINAPI LONG tt_RpcFreeAuthorizationContext(void **ctx)
 }
 static WINAPI LONG tt_RpcIfIdVectorFree(void **vec)
 {
-    if (!vec || !tt_mem_writable(vec, sizeof(void *))) return RPC_S_INVALID_ARG;
-    if (*vec) { tt_heap_free(*vec); *vec = nullptr; }
+    void *old_p = nullptr;
+    if (!vec || !tt_mem_writable(vec, sizeof(void *)) || !tt_peek_copy(&old_p, vec, sizeof old_p))
+        return RPC_S_INVALID_ARG;
+    if (old_p) {
+        void *null_p = nullptr;
+        if (!tt_poke(vec, null_p)) return RPC_S_INVALID_ARG;
+        tt_heap_free(old_p);
+    }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcMgmtEpEltInqDone(void **ctx)
@@ -3373,19 +3411,25 @@ static WINAPI void tt_I_RpcTransConnectionFreePacket(void *conn, void *pkt) { (v
 static WINAPI LONG tt_I_RpcTransConnectionReallocPacket(void *conn, void **pkt, unsigned int old_sz, unsigned int new_sz)
 {
     (void)conn;
-    if (!pkt || !tt_mem_writable(pkt, sizeof(void *))) return RPC_S_INVALID_ARG;
+    void *old_p = nullptr;
+    if (!pkt || !tt_mem_writable(pkt, sizeof(void *)) || !tt_peek_copy(&old_p, pkt, sizeof old_p))
+        return RPC_S_INVALID_ARG;
     unsigned int cp = 0;
-    if (*pkt) {
+    if (old_p) {
         cp = old_sz < new_sz ? old_sz : new_sz;
-        if (cp && !tt_mem_readable(*pkt, cp)) return RPC_S_INVALID_ARG;
+        if (cp && !tt_mem_readable(old_p, cp)) return RPC_S_INVALID_ARG;
     }
     void *nb = tt_I_RpcAllocate(new_sz);
     if (!nb) return (LONG)RPC_S_OUT_OF_MEMORY_;
-    if (*pkt) {
-        if (cp) memcpy(nb, *pkt, cp);
-        tt_I_RpcFree(*pkt);
+    if (old_p && cp && !tt_peek_copy(nb, old_p, cp)) {
+        tt_I_RpcFree(nb);
+        return RPC_S_INVALID_ARG;
     }
-    *pkt = nb;
+    if (!tt_poke(pkt, nb)) {
+        tt_I_RpcFree(nb);
+        return RPC_S_INVALID_ARG;
+    }
+    if (old_p) tt_I_RpcFree(old_p);
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_I_RpcTransDatagramAllocate(void *ep, void **buf, unsigned int *len, void **addr)
