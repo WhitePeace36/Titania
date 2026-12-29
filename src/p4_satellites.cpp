@@ -220,23 +220,28 @@ static inline const GUID *sat_probe_qi(const GUID &riid, void **ppv, HRESULT *er
     return piid;
 }
 
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]] static bool sat_peek_len_a(const char *s, size_t *len)
+{
+    return tt_peek_len(s, len);
+}
+
 static inline bool sat_stream_vtable_ok(const void *pStm, size_t slot)
 {
     void *vptr = nullptr, *fn = nullptr;
-    if (!pStm || !tt_peek_ptr(pStm, &vptr) || !vptr) return false;
+    if (!pStm || !tt_probe_peek_copy(&vptr, pStm, sizeof(vptr)) || !vptr) return false;
     size_t need = (slot < 4 ? 5 : slot + 1) * sizeof(void *);
     if (!tt_mem_readable(vptr, need)) return false;
-    return tt_peek_ptr((const char *)vptr + slot * sizeof(void *), &fn) && fn && tt_code_callable(fn);
+    return tt_probe_peek_copy(&fn, (const char *)vptr + slot * sizeof(void *), sizeof(fn)) && fn && tt_code_callable(fn);
 }
 
 static inline bool sat_unk_vtable_ok(const void *pUnk)
 {
     void *vptr = nullptr;
-    if (!pUnk || !tt_peek_ptr(pUnk, &vptr) || !vptr) return false;
+    if (!pUnk || !tt_probe_peek_copy(&vptr, pUnk, sizeof(vptr)) || !vptr) return false;
     if (!tt_mem_readable(vptr, 3 * sizeof(void *))) return false;
     for (size_t slot = 0; slot < 3; ++slot) {
         void *fn = nullptr;
-        if (!tt_peek_ptr((const char *)vptr + slot * sizeof(void *), &fn) || !fn || !tt_code_callable(fn))
+        if (!tt_probe_peek_copy(&fn, (const char *)vptr + slot * sizeof(void *), sizeof(fn)) || !fn || !tt_code_callable(fn))
             return false;
     }
     return true;
@@ -276,8 +281,12 @@ struct SatFallibleBuf {
     bool empty() const { return n_ == 0; }
     bool resize(size_t sz) {
         if (sz > cap_) {
+            if (!tt::can_alloc_hw(sz)) return false;
             size_t nc = sz;
-            if (cap_ && nc < cap_ + cap_ / 2) nc = cap_ + cap_ / 2;
+            if (cap_) {
+                size_t grown = (cap_ <= SIZE_MAX - cap_ / 2) ? (cap_ + cap_ / 2) : SIZE_MAX;
+                if (nc < grown && tt::can_alloc_hw(grown)) nc = grown;
+            }
             uint8_t *q = (uint8_t *)realloc(p_, nc);
             if (!q && nc > sz) q = (uint8_t *)realloc(p_, nc = sz);
             if (!q) return false;
@@ -328,7 +337,7 @@ struct VirtualStreamImpl final : IStream_sat {
         size_t avail = pos_ < buf_.size() ? buf_.size() - pos_ : 0;
         size_t n = std::min<size_t>(cb, avail);
         if (n) {
-            if (!tt_poke_copy(pv, buf_.data() + pos_, n)) {
+            if (!tt_probe_poke_copy(pv, buf_.data() + pos_, n)) {
                 lk2.unlock();
                 return E_POINTER;
             }
@@ -353,7 +362,7 @@ struct VirtualStreamImpl final : IStream_sat {
             lk2.unlock();
             return E_OUTOFMEMORY;
         }
-        if (cb && !tt_peek_copy(buf_.data() + pos_, pv, cb)) {
+        if (cb && !tt_probe_peek_copy(buf_.data() + pos_, pv, cb)) {
             buf_.resize(old_sz);
             lk2.unlock();
             return E_POINTER;
@@ -414,8 +423,8 @@ struct VirtualStreamImpl final : IStream_sat {
             if (FAILED(hr) || w < r) break;
         }
         bool out_ok = true;
-        if (pcbR && !tt_poke_copy(pcbR, &tr, sizeof(tr))) out_ok = false;
-        if (pcbW && !tt_poke_copy(pcbW, &tw, sizeof(tw))) out_ok = false;
+        if (pcbR && !tt_probe_poke_copy(pcbR, &tr, sizeof(tr))) out_ok = false;
+        if (pcbW && !tt_probe_poke_copy(pcbW, &tw, sizeof(tw))) out_ok = false;
         if (FAILED(hr)) return hr;
         return out_ok ? S_OK : E_POINTER;
     }
@@ -1010,7 +1019,7 @@ struct MimeSubStreamImpl final : IStream_sat {
         if (got > want) got = want;
         if (SUCCEEDED(hr)) {
             tt::ScopedLock lk3(mu_); pos_ = cur + got; lk3.unlock();
-            if (pcbRead && !tt_poke_copy(pcbRead, &got, sizeof(got))) return E_POINTER;
+            if (pcbRead && !tt_probe_poke_copy(pcbRead, &got, sizeof(got))) return E_POINTER;
         }
         return hr;
     }
@@ -1048,8 +1057,8 @@ struct MimeSubStreamImpl final : IStream_sat {
             ULONG got = 0;
             HRESULT hr = Read(buf, chunk, &got);
             if (FAILED(hr)) {
-                if (pcbRead) (void)tt_poke_copy(pcbRead, &total_r, sizeof(total_r));
-                if (pcbWritten) (void)tt_poke_copy(pcbWritten, &total_w, sizeof(total_w));
+                if (pcbRead) (void)tt_probe_poke_copy(pcbRead, &total_r, sizeof(total_r));
+                if (pcbWritten) (void)tt_probe_poke_copy(pcbWritten, &total_w, sizeof(total_w));
                 return hr;
             }
             if (got == 0) break;
@@ -1058,15 +1067,15 @@ struct MimeSubStreamImpl final : IStream_sat {
             { tt::AppCall app; hr = pstm->Write(buf, got, &wr); }
             total_w += wr;
             if (FAILED(hr)) {
-                if (pcbRead) (void)tt_poke_copy(pcbRead, &total_r, sizeof(total_r));
-                if (pcbWritten) (void)tt_poke_copy(pcbWritten, &total_w, sizeof(total_w));
+                if (pcbRead) (void)tt_probe_poke_copy(pcbRead, &total_r, sizeof(total_r));
+                if (pcbWritten) (void)tt_probe_poke_copy(pcbWritten, &total_w, sizeof(total_w));
                 return hr;
             }
             if (wr < got) break;
         }
         bool out_ok = true;
-        if (pcbRead && !tt_poke_copy(pcbRead, &total_r, sizeof(total_r))) out_ok = false;
-        if (pcbWritten && !tt_poke_copy(pcbWritten, &total_w, sizeof(total_w))) out_ok = false;
+        if (pcbRead && !tt_probe_poke_copy(pcbRead, &total_r, sizeof(total_r))) out_ok = false;
+        if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &total_w, sizeof(total_w))) out_ok = false;
         return out_ok ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
@@ -1087,7 +1096,7 @@ struct MimeSubStreamImpl final : IStream_sat {
         if (!c) return E_OUTOFMEMORY;
         tt::ScopedLock lk2(mu_); c->pos_ = pos_; lk2.unlock();
         IStream_sat *out_p = c;
-        if (!tt_poke_copy(ppstm, &out_p, sizeof(out_p))) { c->Release(); return E_POINTER; }
+        if (!tt_probe_poke_copy(ppstm, &out_p, sizeof(out_p))) { c->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -2402,7 +2411,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             auto *sub = MimeSubStreamImpl::create(src, sz);
             if (!sub) return E_OUTOFMEMORY;
             IStream_sat *out_p = sub;
-            if (!tt_poke_copy(pp, &out_p, sizeof(out_p))) { sub->Release(); return E_INVALIDARG; }
+            if (!tt_probe_poke_copy(pp, &out_p, sizeof(out_p))) { sub->Release(); return E_INVALIDARG; }
             return S_OK;
         }
         if (src) {
@@ -2443,7 +2452,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
         vs->body_ = true;
         IStream_sat *out_p = vs;
-        if (!tt_poke_copy(pp, &out_p, sizeof(out_p))) { vs->Release(); return E_INVALIDARG; }
+        if (!tt_probe_poke_copy(pp, &out_p, sizeof(out_p))) { vs->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI SetData(DWORD ietEncoding, LPCSTR pszPriType, LPCSTR pszSubType, const GUID &riid, LPVOID pvObject) override {
@@ -2547,7 +2556,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     HRESULT WINAPI SaveToFile(DWORD ietEncoding, LPCSTR pszFilePath) override {
         if (!pszFilePath) return E_INVALIDARG;
         size_t len = 0;
-        if (!tt_peek_len(pszFilePath, &len) || len == 0) return E_INVALIDARG;
+        if (!sat_peek_len_a(pszFilePath, &len) || len == 0) return E_INVALIDARG;
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
@@ -2581,7 +2590,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         {
             char *tmp = new (std::nothrow) char[len];
             if (!tmp) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(tmp, pszFilePath, len)) { delete[] tmp; return E_INVALIDARG; }
+            if (!tt_probe_peek_copy(tmp, pszFilePath, len)) { delete[] tmp; return E_INVALIDARG; }
             ctx->path.assign(tmp, len);
             delete[] tmp;
         }
@@ -3149,10 +3158,10 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
             }
         }
         ULONG fetched = (ULONG)batch->size();
-        if (pcFetched && !tt_poke_copy(pcFetched, &fetched, sizeof(fetched))) return E_INVALIDARG;
-        if (!batch->empty() && !tt_poke_copy(prgpMessage, batch->data(), batch->size() * sizeof(tt::IUnknown *))) {
+        if (pcFetched && !tt_probe_poke_copy(pcFetched, &fetched, sizeof(fetched))) return E_INVALIDARG;
+        if (!batch->empty() && !tt_probe_poke_copy(prgpMessage, batch->data(), batch->size() * sizeof(tt::IUnknown *))) {
             ULONG z = 0;
-            if (pcFetched) (void)tt_poke_copy(pcFetched, &z, sizeof(z));
+            if (pcFetched) (void)tt_probe_poke_copy(pcFetched, &z, sizeof(z));
             return E_INVALIDARG;
         }
         for (size_t i = 0; i < batch->size(); i++) {
@@ -3193,7 +3202,7 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         for (auto *p : c->items_) if (p) refs.give(p);
         c->idx_ = cur;
         IMimeEnumMessageParts_sat *out_e = c;
-        if (!tt_poke_copy(ppEnum, &out_e, sizeof(out_e))) {
+        if (!tt_probe_poke_copy(ppEnum, &out_e, sizeof(out_e))) {
             c->Release();
             return E_INVALIDARG;
         }
@@ -3248,7 +3257,7 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         if (!tt::com_addref_safe(first)) return E_FAIL;
         refs.hold(first, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
         void *out_p = first;
-        if (!tt_poke_copy(ppMessage, &out_p, sizeof(out_p))) return E_INVALIDARG;
+        if (!tt_probe_poke_copy(ppMessage, &out_p, sizeof(out_p))) return E_INVALIDARG;
         refs.give(first);
         return S_OK;
     }
@@ -3300,7 +3309,7 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         if (!en) return E_OUTOFMEMORY;
         for (auto *p : en->items_) if (p) refs.give(p);
         void *out_e = static_cast<IMimeEnumMessageParts_sat *>(en);
-        if (!tt_poke_copy(ppEnum, &out_e, sizeof(out_e))) {
+        if (!tt_probe_poke_copy(ppEnum, &out_e, sizeof(out_e))) {
             en->Release();
             return E_INVALIDARG;
         }
@@ -4513,7 +4522,7 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
         size_t avail = read_pos_ < read_buf_.size() ? (read_buf_.size() - read_pos_) : 0;
         size_t n = std::min<size_t>(cb, avail);
         if (n > 0) {
-            if (!tt_poke_copy(pv, read_buf_.data() + read_pos_, n)) {
+            if (!tt_probe_poke_copy(pv, read_buf_.data() + read_pos_, n)) {
                 lk2.unlock();
                 return E_POINTER;
             }
@@ -5130,7 +5139,7 @@ struct PStoreImpl final : IPStore_sat {
         std::string k = pstore_key_str(key, t, st, name);
         SatFallibleBuf val;
         if (!val.resize(cb)) return E_OUTOFMEMORY;
-        if (cb && !tt_peek_copy(val.data(), pb, cb)) return E_INVALIDARG;
+        if (cb && !tt_probe_peek_copy(val.data(), pb, cb)) return E_INVALIDARG;
         tt::ScopedLock lk2(g_pstore_mu);
         g_pstore_items[k] = std::move(val);
         lk2.unlock();

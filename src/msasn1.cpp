@@ -1751,17 +1751,50 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
     ASN1decoding_t pDecoderInfo, void **ppDataStruct, ASN1uint32_t nPduNum,
     ASN1uint32_t dwFlags, ASN1octet_t *pbBuf, ASN1uint32_t cbBufSize)
 {
-    if (!valid_dec(pDecoderInfo)) return ASN1_ERR_BADARGS_;
-    if (!ppDataStruct || !tt_mem_writable(ppDataStruct, sizeof *ppDataStruct))
-        return dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
-    *ppDataStruct = nullptr;
+    /* Pin decoder at entry so concurrent ASN1_CloseDecoder defers free and never races or deadlocks tracked_free */
+    reap_retired_asn1();
+    if (!pDecoderInfo) return ASN1_ERR_BADARGS_;
+    auto *impl = (DecoderImpl *)pDecoderInfo;
+    tt::UnwindUndo dg_undo(nullptr, [](void *p) {
+        if (!p) return;
+        auto *d = (DecoderImpl *)p;
+        tt_mutex_lock_plain(&g_asn1_lock);
+        if (d->pins > 0) d->pins--;
+        if (d->pins == 0 && d->closing) {
+            d->next_retired = g_retired_decoders;
+            __atomic_store_n(&g_retired_decoders, d, __ATOMIC_RELEASE);
+        }
+        tt_mutex_unlock_plain(&g_asn1_lock);
+    }, true);
+    {
+        tt::ScopedLock l(g_asn1_lock);
+        if (g_decoders.find(impl) == g_decoders.end() || pDecoderInfo->magic != ASN1_DEC_MAGIC)
+            return ASN1_ERR_BADARGS_;
+        impl->pins++;
+        dg_undo.held(impl);
+    }
 
-    ASN1module_t mod = pDecoderInfo->module;
-    if (!mod) return dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
+    ASN1error_e ret_err = ASN1_SUCCESS_;
+    ASN1module_t mod = nullptr;
     ASN1BerDecFun_t ber_fn = nullptr;
     ASN1PerDecFun_t per_fn = nullptr;
     ASN1uint32_t struct_sz = 0;
     ASN1error_e lookup_err = ASN1_SUCCESS_;
+    void *out_struct = nullptr;
+    const ASN1octet_t *start_pos = nullptr;
+    ASN1int32_t ok = 0;
+
+    if (!ppDataStruct || !tt_mem_writable(ppDataStruct, sizeof *ppDataStruct)) {
+        ret_err = dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
+        goto done;
+    }
+    *ppDataStruct = nullptr;
+
+    mod = pDecoderInfo->module;
+    if (!mod) {
+        ret_err = dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
+        goto done;
+    }
     {
         tt::ScopedLock l(g_asn1_lock);
         if (g_modules.find(mod) == g_modules.end()) {
@@ -1782,70 +1815,72 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
                 struct_sz = m->struct_sizes[nPduNum];
         }
     }
-    if (lookup_err != ASN1_SUCCESS_) return dec_set_err(pDecoderInfo, lookup_err);
-    if (!tt_code_callable(ber_fn ? (const void *)ber_fn : (const void *)per_fn))
-        return dec_set_err(pDecoderInfo, ASN1_ERR_BADPDU_);
+    if (lookup_err != ASN1_SUCCESS_) {
+        ret_err = dec_set_err(pDecoderInfo, lookup_err);
+        goto done;
+    }
+    if (!tt_code_callable(ber_fn ? (const void *)ber_fn : (const void *)per_fn)) {
+        ret_err = dec_set_err(pDecoderInfo, ASN1_ERR_BADPDU_);
+        goto done;
+    }
 
-    auto *impl = (DecoderImpl *)pDecoderInfo;
     pDecoderInfo->err = ASN1_SUCCESS_;
     impl->limit_depth = 0;
 
     if ((dwFlags & ASN1DECODE_SETBUFFER_) || (pbBuf && !(dwFlags & (ASN1DECODE_REWINDBUFFER_ | ASN1DECODE_APPENDED_)))) {
-        if (!pbBuf || !cbBufSize || !tt_mem_readable(pbBuf, cbBufSize))
-            return dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
+        if (!pbBuf || !cbBufSize || !tt_mem_readable(pbBuf, cbBufSize)) {
+            ret_err = dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
+            goto done;
+        }
         pDecoderInfo->buf = pbBuf;
         pDecoderInfo->pos = pbBuf;
         pDecoderInfo->size = cbBufSize;
         pDecoderInfo->len = 0;
     } else if (dwFlags & ASN1DECODE_REWINDBUFFER_) {
-        if (!pDecoderInfo->buf || !pDecoderInfo->size)
-            return dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
+        if (!pDecoderInfo->buf || !pDecoderInfo->size) {
+            ret_err = dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
+            goto done;
+        }
         pDecoderInfo->pos = pDecoderInfo->buf;
         pDecoderInfo->len = 0;
     } else if (dwFlags & ASN1DECODE_APPENDED_) {
-        if (!pDecoderInfo->buf || !pDecoderInfo->pos)
-            return dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
+        if (!pDecoderInfo->buf || !pDecoderInfo->pos) {
+            ret_err = dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
+            goto done;
+        }
     } else if (!pDecoderInfo->buf || !pDecoderInfo->size) {
-        return dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
+        ret_err = dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
+        goto done;
     }
 
     if (impl->decoded_buf) impl->decoded_used = 0;
 
-    void *out_struct = dec_alloc_impl(pDecoderInfo, struct_sz ? struct_sz : 1u);
-    if (!out_struct) return pDecoderInfo->err < 0 ? pDecoderInfo->err : ASN1_ERR_MEMORY_;
-
-    /* Pin decoder across guest PDU callback and any FreeDecoded callback so re-entrant ASN1_CloseDecoder defers free */
-    reap_retired_asn1();
-    tt::UnwindUndo dg_undo(nullptr, [](void *p) {
-        if (!p) return;
-        auto *d = (DecoderImpl *)p;
-        tt_mutex_lock_plain(&g_asn1_lock);
-        if (d->pins > 0) d->pins--;
-        if (d->pins == 0 && d->closing) {
-            d->next_retired = g_retired_decoders;
-            __atomic_store_n(&g_retired_decoders, d, __ATOMIC_RELEASE);
-        }
-        tt_mutex_unlock_plain(&g_asn1_lock);
-    }, true);
-    {
-        tt::ScopedLock l(g_asn1_lock);
-        if (g_decoders.find(impl) == g_decoders.end()) {
-            tracked_free(out_struct);
-            return ASN1_ERR_BADARGS_;
-        }
-        impl->pins++;
-        dg_undo.held(impl);
+    out_struct = dec_alloc_impl(pDecoderInfo, struct_sz ? struct_sz : 1u);
+    if (!out_struct) {
+        ret_err = pDecoderInfo->err < 0 ? pDecoderInfo->err : ASN1_ERR_MEMORY_;
+        goto done;
     }
 
-    const ASN1octet_t *start_pos = pDecoderInfo->pos;
+    {
+        bool closed = false;
+        {
+            tt::ScopedLock l(g_asn1_lock);
+            closed = impl->closing;
+        }
+        if (closed) {
+            tracked_free(out_struct);
+            ret_err = ASN1_ERR_BADARGS_;
+            goto done;
+        }
+    }
+
+    start_pos = pDecoderInfo->pos;
     /* Invoke guest decoder callback OUTSIDE any locks */
-    ASN1int32_t ok;
     {
         tt::UnwindUndo undo_out(out_struct, tracked_free);
         tt::AppCall ac;
         ok = ber_fn ? ber_fn(pDecoderInfo, 0, out_struct) : per_fn(pDecoderInfo, out_struct);
     }
-    ASN1error_e ret_err = ASN1_SUCCESS_;
     if (ok && pDecoderInfo->err >= 0) {
         pDecoderInfo->len = (ASN1uint32_t)(pDecoderInfo->pos - start_pos);
         *ppDataStruct = out_struct;
@@ -1859,6 +1894,7 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
         if (pDecoderInfo->err >= 0) pDecoderInfo->err = ASN1_ERR_CORRUPT_;
         ret_err = pDecoderInfo->err;
     }
+done:
     ASN1octet_t *close_buf = nullptr;
     bool do_free = false;
     {

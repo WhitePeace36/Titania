@@ -11,6 +11,7 @@
 #include "util/drm_ioctl.h"
 #include "util/fnv1a.h"
 #include "util/gpu_name.h"
+#include "util/open_eintr.h"
 #include "util/poll_eintr.h"
 #include "util/runtime_exe.h"
 #include "util/try_alloc.h"
@@ -63,7 +64,7 @@ static int hdr_env_override(void)
 }
 static size_t read_file_path(const char *path, void *buf, size_t n)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     size_t got = 0;
     ssize_t r;
@@ -134,7 +135,7 @@ static int amdgpu_is_fusion_uncached(const std::string &dev_dir)
     }
     closedir(d);
     if (!*node) return -1;
-    int fd = open(node, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(node, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     char drv[32] = "";
     drm_version v;
@@ -349,7 +350,7 @@ static bool drm_connector_vrr(const std::string &conn)
     if (!cid) return false;
     char devnode[64];
     snprintf(devnode, sizeof devnode, "/dev/dri/%.*s", (int)(dash - conn.c_str()), conn.c_str());
-    int fd = open(devnode, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(devnode, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     bool capable = false;
     uint32_t ids[64]; uint64_t vals[64];
@@ -1036,7 +1037,7 @@ int tt_vk_gpu_names_main(void)
 {
     int out_fd = fcntl(1, F_DUPFD_CLOEXEC, 3);
     if (out_fd < 0) _exit(1);
-    int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    int devnull = tt_open_eintr("/dev/null", O_WRONLY | O_CLOEXEC);
     if (devnull >= 0) {
         dup2(devnull, 1);
         close(devnull);

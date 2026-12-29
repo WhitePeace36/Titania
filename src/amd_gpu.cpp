@@ -26,6 +26,7 @@
 #include "util/fnv1a.h"
 #include "util/gpu_name.h"
 #include "util/guid.h"
+#include "util/open_eintr.h"
 #include "util/poll_eintr.h"
 #include "util/runtime_exe.h"
 #include "util/guest_copy.h"
@@ -157,7 +158,7 @@ static void amdgpu_info(tt_gpu &g)
     while (dirent *e = readdir(d)) if (!strncmp(e->d_name, "renderD", 7)) { snprintf(node, sizeof node, "/dev/dri/%s", e->d_name); break; }
     closedir(d);
     if (!*node) return;
-    int fd = open(node, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(node, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     /* DRM ioctls are numbered per driver: AMDGPU_INFO only on a node amdgpu drives (radeon, a VM's virtual GPU or a
      * passthrough oddity give the same number another meaning) */
@@ -440,7 +441,7 @@ bool tt_vk_has_device(void)
             if (eof && n && buf[0] >= '0' && buf[0] <= '9') {
                 c = atoi(buf) > 0;
                 std::string p = c ? vk_yes_file() : std::string();
-                int f = !p.empty() ? open(p.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+                int f = !p.empty() ? tt_open_eintr(p.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
                 if (f >= 0) close(f);
             }
             TT_TRACE("d7vk: titania --vk-devices said \"%.*s\"%s\n", (int)strcspn(buf, "\n"), buf, eof ? "" : " (no answer in 10 s)");
@@ -505,7 +506,7 @@ static int drm_vrr_capable(const char *connector)
     fclose(f);
     if (!id) return -1;
     snprintf(p, sizeof p, "/dev/dri/%.*s", (int)(dash - connector), connector);
-    int fd = open(p, O_RDONLY | O_CLOEXEC);   /* property reads need no DRM master */
+    int fd = tt_open_eintr(p, O_RDONLY | O_CLOEXEC);   /* property reads need no DRM master */
     if (fd < 0) return -1;
     int r = -1;
     uint32_t ids[64]; uint64_t vals[64];

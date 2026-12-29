@@ -7,8 +7,10 @@
 #include "nls.h"
 #include "com.h"
 #include "util/guest_probe.h"
+#include "util/reg_list.h"
 #include "util/sized_read.h"
 #include "util/guid.h"
+#include "util/try_alloc.h"
 #include <climits>
 #include <string>
 #include <unordered_set>
@@ -490,24 +492,18 @@ static WINAPI LONG tt_SHRegDeleteEmptyUSKeyA(void *h, const char *sub, int flags
 /* ------------------------------------------------------------------ enumeration */
 
 namespace {
-/* the names below one side; keys or values (heap buffer to avoid 32 KiB stack frames) */
+/* the names below one side; keys or values via atomic registry snapshot */
 std::vector<std::u16string> names(HANDLE k, bool keys)
 {
     std::vector<std::u16string> out;
     if (!k) return out;
-    static RegEnumKeyExW_t ek = api<RegEnumKeyExW_t>("advapi32", "RegEnumKeyExW");
-    static RegEnumValueW_t ev = api<RegEnumValueW_t>("advapi32", "RegEnumValueW");
-    std::vector<WCHAR> b(keys ? 260 : 16384);
-    for (DWORD i = 0;; i++) {
-        DWORD n = (DWORD)b.size();
-        LONG r = keys ? ek(k, i, b.data(), &n, nullptr, nullptr, nullptr, nullptr) : ev(k, i, b.data(), &n, nullptr, nullptr, nullptr, nullptr);
-        if (r == ERROR_MORE_DATA && b.size() < 65536) {
-            b.resize(b.size() * 2);
-            n = (DWORD)b.size();
-            r = keys ? ek(k, i, b.data(), &n, nullptr, nullptr, nullptr, nullptr) : ev(k, i, b.data(), &n, nullptr, nullptr, nullptr, nullptr);
-        }
-        if (r) break;
-        out.emplace_back((const char16_t *)b.data(), n);
+    if (keys) {
+        tt_reg_list_keys(k, out);
+        return out;
+    }
+    std::vector<tt_reg_item> items;
+    if (tt_reg_list_values(k, items) == 0 && tt::try_vec_grow(out, items.size())) {
+        for (auto &it : items) out.push_back(std::move(it.name));
     }
     return out;
 }

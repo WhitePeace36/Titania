@@ -19,6 +19,8 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/reg_list.h"
+#include "util/sd_probe.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -139,22 +141,13 @@ static NTSTATUS win32_to_ntstatus(DWORD err)
     }
 }
 
-static bool probe_user_sid(const void *sid, NTSTATUS *out_st)
+static bool copy_user_sid(const void *sid, std::vector<BYTE> &out, NTSTATUS *out_st)
 {
+    out.clear();
     if (!sid) return true;
-    if (!tt_mem_readable(sid, 8)) {
-        if (out_st) *out_st = ST_ACCESS_VIOLATION_;
-        return false;
-    }
-    BYTE hdr[2] = {};
-    memcpy(hdr, sid, sizeof(hdr));
-    if (hdr[0] != 1 || hdr[1] > 15) {
-        if (out_st) *out_st = ST_INVALID_SID_;
-        return false;
-    }
-    size_t full_len = 8u + 4u * (size_t)hdr[1];
-    if (!tt_mem_readable(sid, full_len)) {
-        if (out_st) *out_st = ST_ACCESS_VIOLATION_;
+    DWORD err = 0;
+    if (!tt_sid_probe_copy(sid, out, &err)) {
+        if (out_st) *out_st = (err == 998u) ? ST_ACCESS_VIOLATION_ : ST_INVALID_SID_;
         return false;
     }
     return true;
@@ -842,25 +835,48 @@ static WINAPI LONG tt_PerfRegEnumKey(
         return (LONG)ERR_NO_MORE_ITEMS_;
     }
 
+    if (!lpClass && !lpftLastWriteTime) {
+        std::vector<std::u16string> names;
+        LONG r = tt_reg_list_keys(hKey, names);
+        if (r != (LONG)ERR_SUCCESS_) return r;
+        if (dwIndex >= names.size()) return (LONG)ERR_NO_MORE_ITEMS_;
+        return write_unicode_string(lpName, names[dwIndex], true);
+    }
+
     typedef LONG (WINAPI *rekw_t)(HANDLE, DWORD, LPWSTR, DWORD *, DWORD *, LPWSTR, DWORD *, void *);
     auto fn = lookup_api<rekw_t>("advapi32", "RegEnumKeyExW");
     if (!fn) return (LONG)ERR_CALL_NOT_IMPL_;
 
-    WCHAR name_buf[260] = {};
-    DWORD name_cch = 260;
-    WCHAR cls_buf[260] = {};
-    DWORD cls_cch = 260;
+    std::vector<WCHAR> name_buf(260, 0);
+    std::vector<WCHAR> cls_buf(lpClass ? 260 : 0, 0);
+    DWORD name_cch = 0, cls_cch = 0;
     FILETIME_ ft{};
-    LONG r = fn(hKey, dwIndex, name_buf, &name_cch, nullptr,
-                lpClass ? cls_buf : nullptr, lpClass ? &cls_cch : nullptr,
-                lpftLastWriteTime ? &ft : nullptr);
+    LONG r = (LONG)ERR_MORE_DATA_;
+    for (;;) {
+        name_cch = (DWORD)name_buf.size();
+        cls_cch = (DWORD)cls_buf.size();
+        r = fn(hKey, dwIndex, name_buf.data(), &name_cch, nullptr,
+               lpClass ? cls_buf.data() : nullptr, lpClass ? &cls_cch : nullptr,
+               lpftLastWriteTime ? &ft : nullptr);
+        if (r != (LONG)ERR_MORE_DATA_) break;
+        size_t next_name = name_buf.size() * 2;
+        if (next_name > UINT32_MAX || !tt::try_vec_grow(name_buf, next_name))
+            return (LONG)ERR_NOT_ENOUGH_MEMORY_;
+        name_buf.resize(next_name, 0);
+        if (lpClass) {
+            size_t next_cls = cls_buf.size() * 2;
+            if (next_cls > UINT32_MAX || !tt::try_vec_grow(cls_buf, next_cls))
+                return (LONG)ERR_NOT_ENOUGH_MEMORY_;
+            cls_buf.resize(next_cls, 0);
+        }
+    }
     if (r != (LONG)ERR_SUCCESS_) return r;
 
-    std::u16string wname(reinterpret_cast<const char16_t *>(name_buf), name_cch);
+    std::u16string wname(reinterpret_cast<const char16_t *>(name_buf.data()), name_cch);
     LONG wr = write_unicode_string(lpName, wname, true);
     if (wr != (LONG)ERR_SUCCESS_) return wr;
     if (lpClass) {
-        std::u16string wcls(reinterpret_cast<const char16_t *>(cls_buf), cls_cch);
+        std::u16string wcls(reinterpret_cast<const char16_t *>(cls_buf.data()), cls_cch);
         wr = write_unicode_string(lpClass, wcls, true);
         if (wr != (LONG)ERR_SUCCESS_) return wr;
     }
@@ -985,32 +1001,32 @@ static WINAPI LONG tt_PerfRegEnumValue(
         if (avail > 0 && !tt_mem_writable(lpData, avail)) return (LONG)ERR_INVALID_PARAMETER_;
     }
 
-    typedef LONG (WINAPI *revw_t)(HANDLE, DWORD, LPWSTR, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
-    auto fn = lookup_api<revw_t>("advapi32", "RegEnumValueW");
-    if (!fn) return (LONG)ERR_CALL_NOT_IMPL_;
-
-    std::vector<WCHAR> nbuf(16384, 0);
-    DWORD ncch = (DWORD)nbuf.size();
-    DWORD ty = 0;
-    DWORD cb = 0;
-    if (lpcbData) memcpy(&cb, lpcbData, sizeof(cb));
-    LONG r = fn(hKey, dwIndex, nbuf.data(), &ncch, nullptr,
-                lpType ? &ty : nullptr, lpData, lpcbData ? &cb : nullptr);
-    if (r != (LONG)ERR_SUCCESS_) {
-        if (r == (LONG)ERR_MORE_DATA_) {
-            if (lpType) memcpy(lpType, &ty, sizeof(ty));
-            if (lpcbData) memcpy(lpcbData, &cb, sizeof(cb));
-            if (lpcbLen) { DWORD z = 0; memcpy(lpcbLen, &z, sizeof(z)); }
-        }
-        return r;
+    std::vector<tt_reg_item> items;
+    LONG r = tt_reg_list_values(hKey, items);
+    if (r != (LONG)ERR_SUCCESS_) return r;
+    if (dwIndex >= items.size()) {
+        if (lpType) { DWORD z = 0; memcpy(lpType, &z, sizeof(z)); }
+        return (LONG)ERR_NO_MORE_ITEMS_;
     }
-    std::u16string wname(reinterpret_cast<const char16_t *>(nbuf.data()), ncch);
-    LONG wr = write_unicode_string(lpValueName, wname, true);
+    const tt_reg_item &it = items[dwIndex];
+    DWORD ty = it.type;
+    DWORD need = (DWORD)it.data.size();
+    DWORD avail = 0;
+    if (lpcbData) memcpy(&avail, lpcbData, sizeof(avail));
+    if (lpData && avail < need) {
+        if (lpType) memcpy(lpType, &ty, sizeof(ty));
+        memcpy(lpcbData, &need, sizeof(need));
+        if (lpcbLen) { DWORD z = 0; memcpy(lpcbLen, &z, sizeof(z)); }
+        return (LONG)ERR_MORE_DATA_;
+    }
+    LONG wr = write_unicode_string(lpValueName, it.name, true);
     if (wr != (LONG)ERR_SUCCESS_) return wr;
+    if (lpData && need > 0 && !tt_poke_copy(lpData, it.data.data(), need))
+        return (LONG)ERR_INVALID_PARAMETER_;
     if (lpType) memcpy(lpType, &ty, sizeof(ty));
-    if (lpcbData) memcpy(lpcbData, &cb, sizeof(cb));
+    if (lpcbData) memcpy(lpcbData, &need, sizeof(need));
     if (lpcbLen) {
-        DWORD out_len = lpData ? cb : 0;
+        DWORD out_len = lpData ? need : 0;
         memcpy(lpcbLen, &out_len, sizeof(out_len));
     }
     return (LONG)ERR_SUCCESS_;
@@ -1763,8 +1779,9 @@ static WINAPI NTSTATUS tt_ElfReportEventA(
     SaveLastError save_le;
     if (RecordNumber && !tt_mem_writable(RecordNumber, sizeof(ULONG))) return ST_ACCESS_VIOLATION_;
     if (TimeWritten && !tt_mem_writable(TimeWritten, sizeof(ULONG))) return ST_ACCESS_VIOLATION_;
+    std::vector<BYTE> sid_copy;
     NTSTATUS sid_st = ST_SUCCESS_;
-    if (!probe_user_sid(UserSid, &sid_st)) return sid_st;
+    if (!copy_user_sid(UserSid, sid_copy, &sid_st)) return sid_st;
     if (DataSize > 0 && (!Data || !tt_mem_readable(Data, DataSize))) return ST_INVALID_PARAMETER_;
     if (NumStrings > 0 && !Strings) return ST_INVALID_PARAMETER_;
 
@@ -1790,7 +1807,8 @@ static WINAPI NTSTATUS tt_ElfReportEventA(
     typedef BOOL (WINAPI *rea_t)(HANDLE, WORD, WORD, DWORD, void *, WORD, DWORD, const char **, void *);
     auto fn = lookup_api<rea_t>("advapi32", "ReportEventA");
     if (!fn) return ST_NOT_IMPLEMENTED_;
-    if (!fn(LogHandle, EventType, EventCategory, EventID, UserSid, NumStrings, DataSize,
+    if (!fn(LogHandle, EventType, EventCategory, EventID,
+            sid_copy.empty() ? nullptr : sid_copy.data(), NumStrings, DataSize,
             ptrs.empty() ? nullptr : ptrs.data(), Data))
         return win32_to_ntstatus(tt_get_last_error());
     fill_elf_report_out(LogHandle, RecordNumber, TimeWritten);
@@ -1806,8 +1824,9 @@ static WINAPI NTSTATUS tt_ElfReportEventW(
     SaveLastError save_le;
     if (RecordNumber && !tt_mem_writable(RecordNumber, sizeof(ULONG))) return ST_ACCESS_VIOLATION_;
     if (TimeWritten && !tt_mem_writable(TimeWritten, sizeof(ULONG))) return ST_ACCESS_VIOLATION_;
+    std::vector<BYTE> sid_copy;
     NTSTATUS sid_st = ST_SUCCESS_;
-    if (!probe_user_sid(UserSid, &sid_st)) return sid_st;
+    if (!copy_user_sid(UserSid, sid_copy, &sid_st)) return sid_st;
     if (DataSize > 0 && (!Data || !tt_mem_readable(Data, DataSize))) return ST_INVALID_PARAMETER_;
     if (NumStrings > 0 && !Strings) return ST_INVALID_PARAMETER_;
 
@@ -1833,7 +1852,8 @@ static WINAPI NTSTATUS tt_ElfReportEventW(
     typedef BOOL (WINAPI *rew_t)(HANDLE, WORD, WORD, DWORD, void *, WORD, DWORD, const WCHAR **, void *);
     auto fn = lookup_api<rew_t>("advapi32", "ReportEventW");
     if (!fn) return ST_NOT_IMPLEMENTED_;
-    if (!fn(LogHandle, EventType, EventCategory, EventID, UserSid, NumStrings, DataSize,
+    if (!fn(LogHandle, EventType, EventCategory, EventID,
+            sid_copy.empty() ? nullptr : sid_copy.data(), NumStrings, DataSize,
             ptrs.empty() ? nullptr : ptrs.data(), Data))
         return win32_to_ntstatus(tt_get_last_error());
     fill_elf_report_out(LogHandle, RecordNumber, TimeWritten);

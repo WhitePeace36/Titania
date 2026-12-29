@@ -15,6 +15,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/open_eintr.h"
 #include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -422,7 +423,7 @@ void ensure_color_dir_exists(std::string &out_dir, bool create = true)
 {
     char *c_root = tt_win_to_unix("C:\\");
     if (!c_root) return;
-    int cur = open(c_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int cur = tt_open_eintr(c_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     std::string built(c_root);
     free(c_root);
     if (cur < 0) return;
@@ -430,7 +431,7 @@ void ensure_color_dir_exists(std::string &out_dir, bool create = true)
     static const char *const kParts[] = { "windows", "system32", "spool", "drivers", "color" };
     for (const char *seg : kParts) {
         std::string name = seg;
-        int nxt = openat(cur, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int nxt = tt_openat_eintr(cur, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (nxt < 0 && errno == ENOENT) {
             int dup_fd = fcntl(cur, F_DUPFD_CLOEXEC, 0);
             if (dup_fd >= 0) {
@@ -441,10 +442,10 @@ void ensure_color_dir_exists(std::string &out_dir, bool create = true)
                     closedir(d);
                 } else close(dup_fd);
             }
-            nxt = openat(cur, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            nxt = tt_openat_eintr(cur, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (nxt < 0 && errno == ENOENT && create) {
                 if (mkdirat(cur, name.c_str(), 0755) == 0 || errno == EEXIST)
-                    nxt = openat(cur, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                    nxt = tt_openat_eintr(cur, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             }
         }
         close(cur);

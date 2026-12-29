@@ -14,6 +14,7 @@
 #include "fingerprint.h"
 #include "prefix_tools.h"
 #include "util/guid.h"
+#include "util/open_eintr.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -720,7 +721,7 @@ static bool fs_ioctl_serial(int fd, const char *path, uint32_t *out)
     int own = -1;
     if (fd < 0 || fcntl(fd, F_GETFL) < 0 || (fcntl(fd, F_GETFL) & O_PATH)) {
         if (!path) return false;
-        own = fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+        own = fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
         if (fd < 0) return false;
         if (fstat(fd, &st) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) { close(fd); return false; }   /* swapped meanwhile */
     }

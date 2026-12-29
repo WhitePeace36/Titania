@@ -1353,7 +1353,7 @@ static bool pvc_read_wstr(const WCHAR *s, std::u16string &out, size_t max_cch = 
 static WINAPI HRESULT tt_CreatePackageVirtualizationContext(const WCHAR *packageFamilyName, HANDLE *context)
 {
     if (!context || !tt_mem_writable(context, sizeof(*context))) return (HRESULT)0x80070057; /* E_INVALIDARG */
-    *context = nullptr;
+    if (!tt_poke(context, (HANDLE)nullptr)) return (HRESULT)0x80070057;
     std::u16string fam;
     if (!pvc_read_wstr(packageFamilyName, fam) || fam.empty()) return (HRESULT)0x80070057;
     PkgVirtCtx *ctx = new (std::nothrow) PkgVirtCtx{ std::move(fam), 1 };
@@ -1364,14 +1364,17 @@ static WINAPI HRESULT tt_CreatePackageVirtualizationContext(const WCHAR *package
     if (!g_pvc_next_id) g_pvc_next_id = 0x50560001u;
     g_pvc_map[key] = ctx;
     pthread_mutex_unlock(&g_pvc_lock);
-    *context = (HANDLE)key;
+    if (!tt_poke(context, (HANDLE)key)) {
+        tt_ReleasePackageVirtualizationContext((HANDLE)key);
+        return (HRESULT)0x80070057;
+    }
     return 0;
 }
 
 static WINAPI HRESULT tt_DuplicatePackageVirtualizationContext(HANDLE sourceContext, HANDLE *destContext)
 {
     if (!destContext || !tt_mem_writable(destContext, sizeof(*destContext))) return (HRESULT)0x80070057;
-    *destContext = nullptr;
+    if (!tt_poke(destContext, (HANDLE)nullptr)) return (HRESULT)0x80070057;
     if (!sourceContext) return (HRESULT)0x80070006; /* E_HANDLE */
     pthread_mutex_lock(&g_pvc_lock);
     auto it = g_pvc_map.find((uintptr_t)sourceContext);
@@ -1386,7 +1389,10 @@ static WINAPI HRESULT tt_DuplicatePackageVirtualizationContext(HANDLE sourceCont
     if (!g_pvc_next_id) g_pvc_next_id = 0x50560001u;
     g_pvc_map[key] = ctx;
     pthread_mutex_unlock(&g_pvc_lock);
-    *destContext = (HANDLE)key;
+    if (!tt_poke(destContext, (HANDLE)key)) {
+        tt_ReleasePackageVirtualizationContext((HANDLE)key);
+        return (HRESULT)0x80070057;
+    }
     return 0;
 }
 
@@ -1408,7 +1414,7 @@ static WINAPI void tt_ReleasePackageVirtualizationContext(HANDLE context)
 static WINAPI HRESULT tt_ActivatePackageVirtualizationContext(HANDLE context, ULONG_PTR *cookie)
 {
     if (!cookie || !tt_mem_writable(cookie, sizeof(*cookie))) return (HRESULT)0x80070057;
-    *cookie = 0;
+    if (!tt_poke(cookie, (ULONG_PTR)0)) return (HRESULT)0x80070057;
     if (!context) return (HRESULT)0x80070006;
     pthread_mutex_lock(&g_pvc_lock);
     auto it = g_pvc_map.find((uintptr_t)context);
@@ -1425,7 +1431,11 @@ static WINAPI HRESULT tt_ActivatePackageVirtualizationContext(HANDLE context, UL
     ULONG_PTR c = g_pvc_next_cookie++;
     if (!c) c = g_pvc_next_cookie++;
     g_pvc_stack.frames.push_back({ c, key });
-    *cookie = c;
+    if (!tt_poke(cookie, c)) {
+        g_pvc_stack.frames.pop_back();
+        tt_ReleasePackageVirtualizationContext((HANDLE)key);
+        return (HRESULT)0x80070057;
+    }
     return 0;
 }
 

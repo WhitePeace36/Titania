@@ -13,6 +13,7 @@
 #include "util/k32_alloc.h"
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
+#include "util/open_eintr.h"
 #include "util/unwind_undo.h"
 #include "user.h"
 #include "lnk.h"
@@ -606,7 +607,7 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
         std::string dir = recent_docs_dir_unix(false);
         pthread_mutex_lock(&recent_docs_lock);
         if (!dir.empty()) {
-            int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            int dfd = tt_open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (dfd >= 0) {
                 DIR *d = fdopendir(dfd);
                 if (d) {
@@ -678,13 +679,13 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
     std::vector<uint8_t> blob = tt_lnk_build(l);
     if (blob.empty()) return;
 
-    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int dfd = tt_open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd >= 0) {
         static uint64_t tmp_seq;
         char tmp_name[64];
         snprintf(tmp_name, sizeof tmp_name, ".recent-%d-%llu.tmp",
                  (int)getpid(), (unsigned long long)__atomic_fetch_add(&tmp_seq, 1, __ATOMIC_RELAXED));
-        int fd = openat(dfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        int fd = tt_openat_eintr(dfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) {
             size_t off = 0;
             bool ok = true;

@@ -32,6 +32,7 @@
 #include "nls.h"
 #include "proclist.h"
 #include "util/fd_io.h"
+#include "util/open_eintr.h"
 #include "util/poll_eintr.h"
 #include "util/runtime_exe.h"
 #include "util/task_children.h"
@@ -100,7 +101,7 @@ DWORD steam_pid(void)
     const char *h = getenv("HOME");
     if (!h) return 0;
     char buf[32];
-    int fd = open((std::string(h) + "/.steam/steam.pid").c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = tt_open_eintr((std::string(h) + "/.steam/steam.pid").c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat st;
     size_t got = 0;
@@ -112,7 +113,7 @@ DWORD steam_pid(void)
     while (*end == '\n' || *end == ' ') end++;
     if (*end || pid <= 1 || pid > 0x3FFFFFFF) return 0;
     snprintf(buf, sizeof buf, "/proc/%ld/comm", pid);
-    fd = open(buf, O_RDONLY | O_CLOEXEC);
+    fd = tt_open_eintr(buf, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     got = 0;
     ok = tt_read_all_fd(fd, buf, sizeof buf - 1, &got) && got > 0;
@@ -287,11 +288,11 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
     /* C:\Program Files (x86)\Steam with Steam's Windows client files (Proton copies them; links follow updates). Every
      * component is opened without following links: a prefix whose "Program Files (x86)" or "Steam" is a link to
      * a directory elsewhere gets nothing created or removed there (re-check N1) */
-    int dfd = open(tt_prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dfd = tt_open_eintr(tt_prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     for (const char *c : { "drive_c", "Program Files (x86)", "Steam" }) {
         if (dfd < 0) break;
         mkdirat(dfd, c, 0755);
-        int n = openat(dfd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int n = tt_openat_eintr(dfd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         close(dfd);
         dfd = n;
     }
@@ -552,7 +553,7 @@ void steam_sig_forward(int sig)
     pid_t direct = (pid_t)steam_child_pid;
     if (direct > 1) kill(direct, sig);
     if (steam_children_path[0]) {
-        int fd = open(steam_children_path, O_RDONLY | O_CLOEXEC);
+        int fd = tt_open_eintr(steam_children_path, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
             char buf[2048];
             ssize_t n;

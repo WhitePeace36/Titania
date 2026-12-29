@@ -694,8 +694,13 @@ void clear_ldids(void *hinf, const std::vector<DWORD> &ldids)
 
 /* ------------------------------------------------------------------ OpenINFEngine / CloseINFEngine / TranslateInfString(Ex) */
 
+struct AdvHinfEntry {
+    uint64_t gen = 0;
+    std::vector<DWORD> ldids;
+};
 static pthread_mutex_t g_adv_hinf_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<void *, std::vector<DWORD>> g_adv_hinf_handles;
+static uint64_t g_adv_hinf_gen = 0;
+static std::unordered_map<void *, AdvHinfEntry> g_adv_hinf_handles;
 
 static bool adv_hinf_valid(void *h)
 {
@@ -723,8 +728,30 @@ WINAPI LONG tt_OpenINFEngineW(const WCHAR *inf_file, const WCHAR *install_sec, D
     }
     std::vector<DWORD> ldids;
     set_ldids(h, install_sec ? &sec : nullptr, nullptr, &ldids);
-    { tt::ScopedLock l(g_adv_hinf_lock); g_adv_hinf_handles[h] = std::move(ldids); }
-    *phinf = h;
+    uint64_t my_gen = 0;
+    {
+        tt::ScopedLock l(g_adv_hinf_lock);
+        my_gen = ++g_adv_hinf_gen;
+        g_adv_hinf_handles[h] = AdvHinfEntry{ my_gen, std::move(ldids) };
+    }
+    if (!tt_poke(phinf, h)) {
+        std::vector<DWORD> rb_ldids;
+        bool erased = false;
+        {
+            tt::ScopedLock l(g_adv_hinf_lock);
+            auto it = g_adv_hinf_handles.find(h);
+            if (it != g_adv_hinf_handles.end() && it->second.gen == my_gen) {
+                rb_ldids = std::move(it->second.ldids);
+                g_adv_hinf_handles.erase(it);
+                erased = true;
+            }
+        }
+        if (erased) {
+            clear_ldids(h, rb_ldids);
+            sp<void (WINAPI *)(void *)>("SetupCloseInfFile")(h);
+        }
+        return HR_E_INVALIDARG;
+    }
     return HR_S_OK;
 }
 
@@ -745,7 +772,7 @@ WINAPI LONG tt_CloseINFEngine(void *hinf)
         tt::ScopedLock l(g_adv_hinf_lock);
         auto it = g_adv_hinf_handles.find(hinf);
         if (it == g_adv_hinf_handles.end()) return HR_E_INVALIDARG;
-        ldids = std::move(it->second);
+        ldids = std::move(it->second.ldids);
         g_adv_hinf_handles.erase(it);
     }
     clear_ldids(hinf, ldids);

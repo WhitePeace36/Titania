@@ -1502,7 +1502,7 @@ static WINAPI NTSTATUS tt_TpAllocAlpcCompletionEx(void **out, HANDLE port, void 
     NTSTATUS pst = 0;
     if (!out || !cb) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
-    *out = nullptr;
+    if (!tt_poke(out, (void *)nullptr)) return ST_ACCESS_VIOLATION;
     if (!port) return ST_INVALID_HANDLE_;
     std::unique_ptr<TpExtObj> o(new (std::nothrow) TpExtObj());
     if (!o) return ST_NO_MEMORY;
@@ -1514,7 +1514,14 @@ static WINAPI NTSTATUS tt_TpAllocAlpcCompletionEx(void **out, HANDLE port, void 
     uintptr_t id = (g_tp_ext_next_id += 4u) | 2u;
     g_tp_ext_map[id] = std::move(o);
     pthread_mutex_unlock(&g_tp_ext_mu);
-    *out = (void *)id;
+    if (!tt_poke(out, (void *)id)) {
+        std::unique_ptr<TpExtObj> dropped;
+        pthread_mutex_lock(&g_tp_ext_mu);
+        auto it = g_tp_ext_map.find(id);
+        if (it != g_tp_ext_map.end()) { dropped = std::move(it->second); g_tp_ext_map.erase(it); }
+        pthread_mutex_unlock(&g_tp_ext_mu);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -1559,7 +1566,7 @@ static WINAPI NTSTATUS tt_TpAllocJobNotification(void **out, HANDLE job, void *c
     NTSTATUS pst = 0;
     if (!out || !cb) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
-    *out = nullptr;
+    if (!tt_poke(out, (void *)nullptr)) return ST_ACCESS_VIOLATION;
     if (!job) return ST_INVALID_HANDLE_;
     std::unique_ptr<TpExtObj> o(new (std::nothrow) TpExtObj());
     if (!o) return ST_NO_MEMORY;
@@ -1571,7 +1578,14 @@ static WINAPI NTSTATUS tt_TpAllocJobNotification(void **out, HANDLE job, void *c
     uintptr_t id = (g_tp_ext_next_id += 4u) | 2u;
     g_tp_ext_map[id] = std::move(o);
     pthread_mutex_unlock(&g_tp_ext_mu);
-    *out = (void *)id;
+    if (!tt_poke(out, (void *)id)) {
+        std::unique_ptr<TpExtObj> dropped;
+        pthread_mutex_lock(&g_tp_ext_mu);
+        auto it = g_tp_ext_map.find(id);
+        if (it != g_tp_ext_map.end()) { dropped = std::move(it->second); g_tp_ext_map.erase(it); }
+        pthread_mutex_unlock(&g_tp_ext_mu);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
