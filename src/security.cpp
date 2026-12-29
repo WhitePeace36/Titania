@@ -1039,9 +1039,19 @@ static bool impersonation_needs_downgrade(token *target)
     if (!caller->elevated && target->elevated) return true;
     if (caller->appcontainer && (!target->appcontainer || !sid_eq(caller->pkg_sid.b, target->pkg_sid.b)))
         return true;
-    bool caller_res = caller->nrestrict > 0 || caller->write_restricted || caller->deny_only != 0;
-    bool target_res = target->nrestrict > 0 || target->write_restricted || target->deny_only != 0;
-    if (caller_res && !target_res) return true;
+    if ((caller->deny_only & ~target->deny_only) != 0) return true;
+    if (caller->write_restricted && !target->write_restricted) return true;
+    if (caller->nrestrict > 0) {
+        if (target->nrestrict <= 0 || (!caller->write_restricted && target->write_restricted))
+            return true;
+        for (const sid_buf &ts : target->restrict_sids) {
+            bool in_caller = false;
+            for (const sid_buf &cs : caller->restrict_sids) {
+                if (sid_eq(cs.b, ts.b)) { in_caller = true; break; }
+            }
+            if (!in_caller) return true;
+        }
+    }
     if (caller->filtered && !target->filtered) return true;
     return !sid_eq(token_user_sid(caller).b, token_user_sid(target).b);
 }

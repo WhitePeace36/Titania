@@ -2583,8 +2583,8 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
     if (s) *s = NULL;
     if (m) *m = NULL;
     if (c) *c = NULL;
-    FileView data;
     tt::TryBuf blob_snap;
+    FileView data;
     SubjectFd sf;
     bool stream_pe = false;
     if (t == 1 /* CERT_QUERY_OBJECT_FILE */) {

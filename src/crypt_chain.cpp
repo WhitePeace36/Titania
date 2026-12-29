@@ -1068,23 +1068,23 @@ again:
             if (ku) tt_heap_free(ku);
         }
     }
-    if (n >= 1) {   /* the end certificate's basic constraints must decode; CA:FALSE + keyCertSign violates RFC 5280 §4.2.1.3 */
+    if (n >= 1) {   /* the end certificate's basic constraints and key usage must decode; CA:FALSE + keyCertSign violates RFC 5280 §4.2.1.3 */
         const EXT *bce = find_ext(path[0]->pCertInfo, "2.5.29.19");
+        bool leaf_ca = false;
         if (bce) {
             BASIC2 *b = decode_ext<BASIC2>(bce, 15);
             if (!b) errs[0] |= T_INVALID_BASIC_CONSTRAINTS;
+            else { leaf_ca = b->fCA != 0; tt_heap_free(b); }
+        } else if (n == 1 && self_issued(path[0])) {
+            leaf_ca = true;
+        }
+        if (const EXT *kue = find_ext(path[0]->pCertInfo, "2.5.29.15")) {
+            BITBLOB *ku = decode_ext<BITBLOB>(kue, 14);
+            if (!ku) errs[0] |= T_INVALID_EXTENSION;
             else {
-                if (!b->fCA) {
-                    if (const EXT *kue = find_ext(path[0]->pCertInfo, "2.5.29.15")) {
-                        BITBLOB *ku = decode_ext<BITBLOB>(kue, 14);
-                        if (!ku) errs[0] |= T_INVALID_EXTENSION;
-                        else {
-                            if (ku->cbData && (ku->pbData[0] & 0x04 /* keyCertSign */)) errs[0] |= T_NOT_VALID_FOR_USAGE;
-                            tt_heap_free(ku);
-                        }
-                    }
-                }
-                tt_heap_free(b);
+                if (!leaf_ca && ku->cbData && (ku->pbData[0] & 0x04 /* keyCertSign */))
+                    errs[0] |= T_NOT_VALID_FOR_USAGE;
+                tt_heap_free(ku);
             }
         }
     }

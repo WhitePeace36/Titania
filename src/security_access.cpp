@@ -853,7 +853,7 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
  * Anonymous, and Identification-level impersonation callers (H42-SEC-04 / H43-SNI-02). */
 static bool caller_is_privileged_admin(bool allow_tcb)
 {
-    if (tt_caller_is_system_service()) return true;
+    bool is_sys_svc = tt_caller_is_system_service();
     TokRef cur((HANDLE)(LONG_PTR)-6);
     if (!cur) return false;
     tt::ScopedLock l(cur->lock);
@@ -862,6 +862,7 @@ static bool caller_is_privileged_admin(bool allow_tcb)
     if (cur->appcontainer || cur->nrestrict || cur->write_restricted || cur->deny_only || cur->filtered)
         return false;
     if (token_il(cur.t) < 12288u /* SECURITY_MANDATORY_HIGH_RID */) return false;
+    if (is_sys_svc) return true;
     if (allow_tcb) {
         int pi = priv_index(cur.t, 7 /* SeTcbPrivilege */);
         if (pi >= 0 && (cur->p[pi].attrs & 2u /* SE_PRIVILEGE_ENABLED */)) return true;
@@ -1080,6 +1081,33 @@ static WINAPI BOOL tt_LogonUserW(const WCHAR *user, const WCHAR *dom, const WCHA
     if (!pname.empty()) explicit_bzero(pname.data(), pname.size() * sizeof(char16_t));
     return ok;
 }
+static bool logon_acp_to_u16(const char *s, size_t n, std::u16string &out, DWORD *err)
+{
+    out.clear();
+    if (!s || n == 0) return true;
+    if (n > (size_t)INT_MAX) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    tt::TryBuf snap;
+    if (!snap.resize(n)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    if (!tt_peek_copy(snap.data(), s, n)) {
+        explicit_bzero(snap.data(), n);
+        *err = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    int need = tt_acp_to_utf16(snap.data(), (int)n, nullptr, 0);
+    if (need < 0) {
+        explicit_bzero(snap.data(), n);
+        *err = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    if (!tt::try_str_reset_resize(out, (size_t)need)) {
+        explicit_bzero(snap.data(), n);
+        *err = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+    if (need > 0) tt_acp_to_utf16(snap.data(), (int)n, (WCHAR *)out.data(), need);
+    explicit_bzero(snap.data(), n);
+    return true;
+}
 static WINAPI BOOL tt_LogonUserA(const char *user, const char *dom, const char *pw, DWORD type, DWORD prov, HANDLE *tok)
 {
     if (tok) {
@@ -1103,20 +1131,11 @@ static WINAPI BOOL tt_LogonUserA(const char *user, const char *dom, const char *
         return FALSE;
     }
 
-    auto to_u16 = [](const char *s, size_t n, std::u16string &out, DWORD *err) -> bool {
-        out.clear();
-        if (!s || n == 0) return true;
-        if (n > (size_t)INT_MAX) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-        int need = tt_acp_to_utf16(s, (int)n, nullptr, 0);
-        if (need < 0) { *err = ERROR_INVALID_PARAMETER; return false; }
-        if (!tt::try_str_reset_resize(out, (size_t)need)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-        if (need > 0) tt_acp_to_utf16(s, (int)n, (WCHAR *)out.data(), need);
-        return true;
-    };
-
     std::u16string wu, wd, wp;
     DWORD conv_err = ERROR_INVALID_PARAMETER;
-    if (!to_u16(user, ulen, wu, &conv_err) || (dom && !to_u16(dom, dlen, wd, &conv_err)) || (pw && !to_u16(pw, plen, wp, &conv_err))) {
+    if (!logon_acp_to_u16(user, ulen, wu, &conv_err) ||
+        (dom && !logon_acp_to_u16(dom, dlen, wd, &conv_err)) ||
+        (pw && !logon_acp_to_u16(pw, plen, wp, &conv_err))) {
         if (!wp.empty()) explicit_bzero(wp.data(), wp.size() * sizeof(char16_t));
         tt_set_last_error(conv_err);
         return FALSE;

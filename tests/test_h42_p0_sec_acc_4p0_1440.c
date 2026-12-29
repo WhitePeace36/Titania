@@ -496,7 +496,84 @@ static void test_h42_sec_06_impersonation_downgrade(void)
         CloseHandle(low_prim);
     }
 
-    /* Part B: Disabling SeImpersonatePrivilege on current process downgrades cross-account SYSTEM impersonation */
+    /* Part B: Medium-IL restricted child (nrestrict>0) impersonating Medium-IL deny-only-only client (nrestrict==0)
+     * MUST still be downgraded to SecurityIdentification (1) (rev #2195 Finding 1). */
+    {
+        BYTE bu[SECURITY_MAX_SID_SIZE], wd[SECURITY_MAX_SID_SIZE];
+        DWORD bu_sz = sizeof bu, wd_sz = sizeof wd;
+        CHECK(CreateWellKnownSid(WinBuiltinUsersSid, NULL, bu, &bu_sz), "BU sid");
+        CHECK(CreateWellKnownSid(WinWorldSid, NULL, wd, &wd_sz), "WD sid");
+        SID_AND_ATTRIBUTES res_sa = { bu, 0 };
+        HANDLE res_prim = NULL;
+        CHECK(CreateRestrictedToken(proc, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 1, &res_sa, &res_prim) && res_prim,
+              "CreateRestrictedToken(nrestrict=1)");
+        HANDLE deny_imp = NULL;
+        SID_AND_ATTRIBUTES dis_sa = { wd, 0 };
+        HANDLE deny_prim = NULL;
+        CHECK(CreateRestrictedToken(proc, DISABLE_MAX_PRIVILEGE, 1, &dis_sa, 0, NULL, 0, NULL, &deny_prim) && deny_prim,
+              "CreateRestrictedToken(deny_only)");
+        if (res_prim && deny_prim) {
+            SID_IDENTIFIER_AUTHORITY ml = SECURITY_MANDATORY_LABEL_AUTHORITY;
+            PSID med_sid = NULL;
+            if (AllocateAndInitializeSid(&ml, 1, SECURITY_MANDATORY_MEDIUM_RID, 0, 0, 0, 0, 0, 0, 0, &med_sid)) {
+                TOKEN_MANDATORY_LABEL tml = { { med_sid, SE_GROUP_INTEGRITY } };
+                SetTokenInformation(res_prim, TokenIntegrityLevel, &tml, sizeof tml + GetLengthSid(med_sid));
+                SetTokenInformation(deny_prim, TokenIntegrityLevel, &tml, sizeof tml + GetLengthSid(med_sid));
+                FreeSid(med_sid);
+            }
+            DuplicateTokenEx(deny_prim, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &deny_imp);
+
+            char pipe_name[128], ev_name[128];
+            DWORD pid = GetCurrentProcessId();
+            snprintf(pipe_name, sizeof pipe_name, "\\\\.\\pipe\\h42_sec06_res_%lu", (unsigned long)pid);
+            snprintf(ev_name, sizeof ev_name, "Local\\h42_sec06_res_ev_%lu", (unsigned long)pid);
+            PSECURITY_DESCRIPTOR esd = NULL;
+            ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;GA;;;WD)(A;;GA;;;BU)S:(ML;;NW;;;ME)", SDDL_REVISION_1, &esd, NULL);
+            SECURITY_ATTRIBUTES esa = { sizeof esa, esd, FALSE };
+            HANDLE ev = CreateEventA(&esa, TRUE, FALSE, ev_name);
+            if (esd) LocalFree(esd);
+
+            WCHAR exe[MAX_PATH], cmd[512];
+            GetModuleFileNameW(NULL, exe, MAX_PATH);
+            swprintf(cmd, 512, L"\"%ls\" --imp-child %hs %hs", exe, pipe_name, ev_name);
+            STARTUPINFOW si;
+            PROCESS_INFORMATION pi;
+            memset(&si, 0, sizeof si);
+            memset(&pi, 0, sizeof pi);
+            si.cb = sizeof si;
+            BOOL spawned = CreateProcessAsUserW(res_prim, exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+            CHECK(spawned, "CreateProcessAsUserW Medium-IL restricted child gle=%lu", (unsigned long)GetLastError());
+            if (spawned) {
+                DWORD w = WaitForSingleObject(ev, 5000);
+                CHECK(w == WAIT_OBJECT_0, "wait restricted child pipe ready");
+                if (w == WAIT_OBJECT_0 && deny_imp && ImpersonateLoggedOnUser(deny_imp)) {
+                    HANDLE cli = CreateFileA(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                                             SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION, NULL);
+                    CHECK(cli != INVALID_HANDLE_VALUE, "deny-only client connect restricted child pipe gle=%lu", (unsigned long)GetLastError());
+                    if (cli != INVALID_HANDLE_VALUE) {
+                        BYTE one = 0x43;
+                        DWORD wr = 0;
+                        WriteFile(cli, &one, 1, &wr, NULL);
+                        FlushFileBuffers(cli);
+                        CloseHandle(cli);
+                    }
+                    RevertToSelf();
+                }
+                CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0, "wait restricted child exit");
+                DWORD code = 99;
+                GetExitCodeProcess(pi.hProcess, &code);
+                CHECK(code == 0, "Medium-IL restricted child vs deny-only client downgrade exit=%lu", (unsigned long)code);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            if (ev) CloseHandle(ev);
+        }
+        if (deny_imp) CloseHandle(deny_imp);
+        if (deny_prim) CloseHandle(deny_prim);
+        if (res_prim) CloseHandle(res_prim);
+    }
+
+    /* Part C: Disabling SeImpersonatePrivilege on current process downgrades cross-account SYSTEM impersonation */
     HANDLE t_sys = NULL;
     CHECK(LogonUserW(L"System", L"NT AUTHORITY", L"", LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, &t_sys) && t_sys,
           "LogonUserW System for SeImpersonate test");
@@ -739,6 +816,42 @@ static void test_h42_sec_11_x509_chain(void)
     }
     if (ca_oth) CertFreeCertificateContext(ca_oth);
     if (leaf_oth) CertFreeCertificateContext(leaf_oth);
+
+    /* 5. Leaf WITHOUT BasicConstraints carrying malformed KeyUsage (FF FF) or keyCertSign (03 02 02 04) (rev #2195 Finding 4) */
+    {
+        CERT_EXTENSION ca_ok_ext = { (LPSTR)szOID_BASIC_CONSTRAINTS2, TRUE, { bc_len, bc_der } };
+        PCCERT_CONTEXT ca_ok = make_test_cert(prov, pub, L"CN=LeafKU CA", L"CN=LeafKU CA", 10, &ca_ok_ext, 1);
+        CERT_EXTENSION leaf_bad_ku_ext = { (LPSTR)szOID_KEY_USAGE, FALSE, { sizeof bad_ku, (BYTE *)bad_ku } };
+        static const BYTE kcs_ku[] = { 0x03, 0x02, 0x02, 0x04 }; /* keyCertSign bit */
+        CERT_EXTENSION leaf_kcs_ext = { (LPSTR)szOID_KEY_USAGE, FALSE, { sizeof kcs_ku, (BYTE *)kcs_ku } };
+        PCCERT_CONTEXT leaf_mal_ku = make_test_cert(prov, pub, L"CN=LeafKU CA", L"CN=leaf-malku.test", 11, &leaf_bad_ku_ext, 1);
+        PCCERT_CONTEXT leaf_kcs = make_test_cert(prov, pub, L"CN=LeafKU CA", L"CN=leaf-kcs.test", 12, &leaf_kcs_ext, 1);
+        CHECK(ca_ok && leaf_mal_ku && leaf_kcs, "build leaf-without-BC KeyUsage certs");
+        if (ca_ok && leaf_mal_ku && leaf_kcs) {
+            HCERTSTORE st = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+            CertAddCertificateContextToStore(st, ca_ok, CERT_STORE_ADD_ALWAYS, NULL);
+            PCCERT_CHAIN_CONTEXT ch = NULL;
+            CHECK(CertGetCertificateChain(NULL, leaf_mal_ku, NULL, st, &cp, 0, NULL, &ch) && ch, "chain leaf mal KU no BC");
+            if (ch) {
+                CHECK((ch->TrustStatus.dwErrorStatus & CERT_TRUST_INVALID_EXTENSION) != 0,
+                      "leaf without BC + malformed KeyUsage flagged INVALID_EXTENSION (err=%#lx)",
+                      (unsigned long)ch->TrustStatus.dwErrorStatus);
+                CertFreeCertificateChain(ch);
+            }
+            ch = NULL;
+            CHECK(CertGetCertificateChain(NULL, leaf_kcs, NULL, st, &cp, 0, NULL, &ch) && ch, "chain leaf keyCertSign no BC");
+            if (ch) {
+                CHECK((ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_VALID_FOR_USAGE) != 0,
+                      "leaf without BC + keyCertSign flagged NOT_VALID_FOR_USAGE (err=%#lx)",
+                      (unsigned long)ch->TrustStatus.dwErrorStatus);
+                CertFreeCertificateChain(ch);
+            }
+            CertCloseStore(st, 0);
+        }
+        if (ca_ok) CertFreeCertificateContext(ca_ok);
+        if (leaf_mal_ku) CertFreeCertificateContext(leaf_mal_ku);
+        if (leaf_kcs) CertFreeCertificateContext(leaf_kcs);
+    }
 
     free(pub);
     CryptDestroyKey(key);
