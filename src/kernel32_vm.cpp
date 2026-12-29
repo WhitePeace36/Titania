@@ -496,9 +496,28 @@ void tt_vm_unhide_range(const void *base, size_t size)
     hidden_lock_leave();
     vm_changed();
 }
+struct region_slab_hdr {
+    region_slab_hdr *next;
+    uintptr_t lo, hi;
+};
+static region_slab_hdr *region_pending_hide;   /* atomic: fault-allocated pool slabs pending tt_vm_hide_range */
+static int region_pool_eos = -1;               /* atomic: -1 unknown, 0 no, 1 EAC_LAUNCHERDIR set */
+
+static inline void vm_hid_bounds_lower_atomic(uintptr_t lo, uintptr_t hi)
+{
+    uintptr_t cur = __atomic_load_n(&tt_vm_hid_below2g, __ATOMIC_RELAXED);
+    while (lo < cur && !__atomic_compare_exchange_n(&tt_vm_hid_below2g, &cur, lo, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    if (hi > 0x7FFF0000u) {
+        uintptr_t a = lo > 0x7FFF0000u ? lo : 0x7FFF0000u;
+        uintptr_t ca = __atomic_load_n(&tt_vm_hid_above2g, __ATOMIC_RELAXED);
+        while (a < ca && !__atomic_compare_exchange_n(&tt_vm_hid_above2g, &ca, a, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    }
+}
+
 static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
 {
-    if (__atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) <= 0) return false;
+    const region_slab_hdr *pend = __atomic_load_n(&region_pending_hide, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) <= 0 && !pend) return false;
     bool hit = false;
     uintptr_t hhi = 0;
     auto probe = [&]() {
@@ -523,17 +542,23 @@ static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
             if (a >= slo && a < shi) { hit = true; hhi = shi; }
         }
     };
-    if (!hidden_read(probe)) {
+    if (__atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) > 0 && !hidden_read(probe)) {
         hidden_lock_enter();
         probe();
         hidden_lock_leave();
+    }
+    if (!hit && __builtin_expect(pend != nullptr, 0)) {
+        for (const region_slab_hdr *c = pend; c; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
+            if (a >= c->lo && a < c->hi) { hit = true; hhi = c->hi; break; }
+        }
     }
     if (hit && hi_out) *hi_out = hhi;
     return hit;
 }
 bool tt_vm_hidden_first(uintptr_t qlo, uintptr_t qhi, uintptr_t *hit_lo_out)
 {
-    if (qhi <= qlo || __atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) <= 0) return false;
+    const region_slab_hdr *pend = __atomic_load_n(&region_pending_hide, __ATOMIC_ACQUIRE);
+    if (qhi <= qlo || (__atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) <= 0 && !pend)) return false;
     bool hit = false;
     uintptr_t hlo = 0;
     auto probe = [&]() {
@@ -557,10 +582,18 @@ bool tt_vm_hidden_first(uintptr_t qlo, uintptr_t qhi, uintptr_t *hit_lo_out)
             if (slo < qhi) { hit = true; hlo = slo > qlo ? slo : qlo; }
         }
     };
-    if (!hidden_read(probe)) {
+    if (__atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) > 0 && !hidden_read(probe)) {
         hidden_lock_enter();
         probe();
         hidden_lock_leave();
+    }
+    if (__builtin_expect(pend != nullptr, 0)) {
+        for (const region_slab_hdr *c = pend; c; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
+            if (c->lo < qhi && c->hi > qlo) {
+                uintptr_t lo = c->lo > qlo ? c->lo : qlo;
+                if (!hit || lo < hlo) { hit = true; hlo = lo; }
+            }
+        }
     }
     if (hit && hit_lo_out) *hit_lo_out = hlo;
     return hit;
@@ -586,7 +619,8 @@ bool tt_vm_hidden_overlaps(const void *p, size_t n)
 }
 static void hidden_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
 {
-    if (__atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) <= 0) return;
+    const region_slab_hdr *pend = __atomic_load_n(&region_pending_hide, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) <= 0 && !pend) return;
     uintptr_t out_lo = *lo, out_hi = *hi;
     auto probe = [&]() {
         out_lo = *lo; out_hi = *hi;
@@ -617,23 +651,37 @@ static void hidden_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
             if (nlo < out_hi && nhi > out_lo && nlo > page) out_hi = nlo;
         }
     };
-    if (!hidden_read(probe)) {
+    if (__atomic_load_n(&hidden_nspans, __ATOMIC_ACQUIRE) > 0 && !hidden_read(probe)) {
         hidden_lock_enter();
         probe();
         hidden_lock_leave();
+    }
+    if (__builtin_expect(pend != nullptr, 0)) {
+        for (const region_slab_hdr *c = pend; c; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
+            if (c->hi > out_lo && c->lo < out_hi) {
+                if (c->hi <= page) { if (c->hi > out_lo) out_lo = c->hi; }
+                else if (c->lo > page) { if (c->lo < out_hi) out_hi = c->lo; }
+            }
+        }
     }
     *lo = out_lo;
     *hi = out_hi;
 }
 /* Host ELF PT_LOAD spans (including inter-segment PROT_NONE gaps and anonymous .bss VMAs):
- * populated via dl_iterate_phdr (never while holding mem_lock) so VirtualQuery / NtProtectVirtualMemory
- * hide titania, libc, ld.so, and host drivers cleanly without leaking .bss or gap-separated segments. */
+ * populated via dl_iterate_phdr (never while holding mem_lock or any mutex ordered against glibc's
+ * _dl_load_lock) so VirtualQuery / NtProtectVirtualMemory hide titania, libc, ld.so, and host drivers
+ * cleanly without leaking .bss or gap-separated segments or risking ABBA with dlopen(). */
 struct elf_span { uintptr_t lo, hi; };
-static constexpr int ELF_SPAN_MAX = 2048;
-static elf_span elf_spans[ELF_SPAN_MAX];
+struct elf_view { int cap; elf_span *spans; };
+static constexpr int ELF_SPAN_INIT = 512;
+static elf_span elf_spans_init[ELF_SPAN_INIT];
+static elf_view elf_init_view = { ELF_SPAN_INIT, elf_spans_init };
+static elf_view *elf_cur_view = &elf_init_view;   /* atomic acquire/release; old slabs stay mapped */
 static int elf_nspans;
-static unsigned elf_seq;   /* seqlock over elf_spans/elf_nspans (odd while elf_refresh publishes) */
-static int elf_inited;   /* atomic */
+static unsigned elf_seq;   /* seqlock over elf_cur_view/elf_nspans/elf_seen_{adds,subs} */
+static int elf_inited;     /* atomic */
+static uint64_t elf_seen_adds, elf_seen_subs;
+static bool elf_have_seen_gen;
 static pthread_mutex_t elf_lock = PTHREAD_MUTEX_INITIALIZER;
 static inline void elf_lock_enter(void) { pthread_mutex_lock(&elf_lock); }
 static inline void elf_lock_leave(void) { pthread_mutex_unlock(&elf_lock); }
@@ -652,11 +700,24 @@ static struct { uint64_t dev, ino; } non_elf_files[1024];
 static int non_elf_nfiles;
 static int non_elf_cursor;
 
-struct elf_collect_ctx { elf_span *out; int cap, n; };
+struct elf_collect_ctx {
+    elf_span *out;
+    int cap, n;
+    bool heap, unchanged, have_gen, check_prev;
+    uint64_t adds, subs, prev_adds, prev_subs;
+};
 static int elf_collect_cb(struct dl_phdr_info *info, size_t size, void *data)
 {
-    (void)size;
     elf_collect_ctx *c = (elf_collect_ctx *)data;
+    if (!c->have_gen && size >= offsetof(struct dl_phdr_info, dlpi_subs) + sizeof(info->dlpi_subs)) {
+        c->have_gen = true;
+        c->adds = (uint64_t)info->dlpi_adds;
+        c->subs = (uint64_t)info->dlpi_subs;
+        if (c->check_prev && c->adds == c->prev_adds && c->subs == c->prev_subs) {
+            c->unchanged = true;
+            return 1;
+        }
+    }
     uintptr_t lo = ~(uintptr_t)0, hi = 0;
     for (int i = 0; i < info->dlpi_phnum; i++) {
         const ElfW(Phdr) &ph = info->dlpi_phdr[i];
@@ -668,38 +729,103 @@ static int elf_collect_cb(struct dl_phdr_info *info, size_t size, void *data)
         if (slo < lo) lo = slo;
         if (shi > hi) hi = shi;
     }
-    if (lo < hi && c->n < c->cap) c->out[c->n++] = { lo, hi };
+    if (lo < hi) {
+        if (c->n == c->cap) {
+            int ncap = c->cap * 2;
+            if (ncap <= c->cap) return 0;
+            elf_span *nb = (elf_span *)(c->heap ? realloc(c->out, (size_t)ncap * sizeof(elf_span))
+                                                : malloc((size_t)ncap * sizeof(elf_span)));
+            if (!nb) return 0;
+            if (!c->heap) memcpy(nb, c->out, (size_t)c->n * sizeof(elf_span));
+            c->out = nb;
+            c->cap = ncap;
+            c->heap = true;
+        }
+        c->out[c->n++] = { lo, hi };
+    }
     return 0;
 }
 static void elf_refresh(void)
 {
-    static pthread_mutex_t refresh_lock = PTHREAD_MUTEX_INITIALIZER;
-    static elf_span tmp[ELF_SPAN_MAX];
-    pthread_mutex_lock(&refresh_lock);
-    elf_collect_ctx ctx = { tmp, ELF_SPAN_MAX, 0 };
-    dl_iterate_phdr(elf_collect_cb, &ctx);
-    std::sort(tmp, tmp + ctx.n, [](const elf_span &a, const elf_span &b) { return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi); });
-    int m = 0;
-    for (int i = 0; i < ctx.n; i++) {
-        if (m && tmp[i].lo <= tmp[m - 1].hi) {
-            if (tmp[i].hi > tmp[m - 1].hi) tmp[m - 1].hi = tmp[i].hi;
-        } else {
-            tmp[m++] = tmp[i];
+    tt::KeepErrno keep_errno;
+    uint64_t prev_adds = 0, prev_subs = 0;
+    bool have_prev = false;
+    if (__atomic_load_n(&elf_inited, __ATOMIC_ACQUIRE)) {
+        auto snap = [&]() {
+            have_prev = elf_have_seen_gen;
+            prev_adds = elf_seen_adds;
+            prev_subs = elf_seen_subs;
+        };
+        if (!elf_read(snap)) {
+            elf_lock_enter();
+            snap();
+            elf_lock_leave();
         }
     }
-    pthread_mutex_lock(&elf_lock);
-    unsigned q = __atomic_load_n(&elf_seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&elf_seq, q + 1, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    for (int i = 0; i < m; i++) {
-        __atomic_store_n(&elf_spans[i].lo, tmp[i].lo, __ATOMIC_RELAXED);
-        __atomic_store_n(&elf_spans[i].hi, tmp[i].hi, __ATOMIC_RELAXED);
+    elf_span stack_buf[256];
+    elf_collect_ctx ctx = { stack_buf, (int)(sizeof stack_buf / sizeof stack_buf[0]), 0, false, false, false, have_prev, 0, 0, prev_adds, prev_subs };
+    /* Run dl_iterate_phdr off elf_lock so we never nest any lock with glibc's _dl_load_lock. */
+    tt_nosuspend_enter();
+    dl_iterate_phdr(elf_collect_cb, &ctx);
+    tt_nosuspend_leave();
+    if (ctx.unchanged) {
+        if (ctx.heap) free(ctx.out);
+        return;
     }
-    __atomic_store_n(&elf_nspans, m, __ATOMIC_RELAXED);
-    __atomic_store_n(&elf_seq, q + 2, __ATOMIC_RELEASE);
-    __atomic_store_n(&elf_inited, 1, __ATOMIC_RELEASE);
+    std::sort(ctx.out, ctx.out + ctx.n, [](const elf_span &a, const elf_span &b) { return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi); });
+    int m = 0;
+    for (int i = 0; i < ctx.n; i++) {
+        if (m && ctx.out[i].lo <= ctx.out[m - 1].hi) {
+            if (ctx.out[i].hi > ctx.out[m - 1].hi) ctx.out[m - 1].hi = ctx.out[i].hi;
+        } else {
+            ctx.out[m++] = ctx.out[i];
+        }
+    }
+    void *new_slab = nullptr;
+    size_t new_slab_bytes = 0;
+    pthread_mutex_lock(&elf_lock);
+    bool stale = ctx.have_gen && elf_have_seen_gen &&
+                 (ctx.adds < elf_seen_adds || (ctx.adds == elf_seen_adds && ctx.subs <= elf_seen_subs));
+    if (!stale) {
+        elf_view *v = elf_cur_view;
+        if (m > v->cap) {
+            int ncap = v->cap;
+            while (ncap < m && ncap <= INT_MAX / 2) ncap *= 2;
+            if (ncap < m) ncap = m;
+            size_t need = sizeof(elf_view) + (size_t)ncap * sizeof(elf_span);
+            size_t sb = (need + 4095u) & ~(size_t)4095u;
+            void *p = mmap(NULL, sb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p != MAP_FAILED) {
+                elf_view *nv = (elf_view *)p;
+                nv->cap = ncap;
+                nv->spans = (elf_span *)((uint8_t *)p + ((sizeof(elf_view) + alignof(elf_span) - 1) & ~(alignof(elf_span) - 1)));
+                new_slab = p;
+                new_slab_bytes = sb;
+                v = nv;
+            } else {
+                m = v->cap;
+            }
+        }
+        unsigned q = __atomic_load_n(&elf_seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&elf_seq, q + 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        for (int i = 0; i < m; i++) {
+            __atomic_store_n(&v->spans[i].lo, ctx.out[i].lo, __ATOMIC_RELAXED);
+            __atomic_store_n(&v->spans[i].hi, ctx.out[i].hi, __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&elf_cur_view, v, __ATOMIC_RELEASE);
+        __atomic_store_n(&elf_nspans, m, __ATOMIC_RELAXED);
+        if (ctx.have_gen) {
+            elf_seen_adds = ctx.adds;
+            elf_seen_subs = ctx.subs;
+            elf_have_seen_gen = true;
+        }
+        __atomic_store_n(&elf_seq, q + 2, __ATOMIC_RELEASE);
+        __atomic_store_n(&elf_inited, 1, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&elf_lock);
-    pthread_mutex_unlock(&refresh_lock);
+    if (ctx.heap) free(ctx.out);
+    if (new_slab) tt_vm_hide_range(new_slab, new_slab_bytes);
 }
 static bool elf_span_at(uintptr_t a, uintptr_t *hi_out)
 {
@@ -708,21 +834,23 @@ static bool elf_span_at(uintptr_t a, uintptr_t *hi_out)
     uintptr_t hhi = 0;
     auto probe = [&]() {
         hit = false;
+        const elf_view *v = __atomic_load_n(&elf_cur_view, __ATOMIC_ACQUIRE);
         int n = __atomic_load_n(&elf_nspans, __ATOMIC_RELAXED);
-        if (n <= 0) return;
-        if (n > ELF_SPAN_MAX) n = ELF_SPAN_MAX;
-        if (a < __atomic_load_n(&elf_spans[0].lo, __ATOMIC_RELAXED) ||
-            a >= __atomic_load_n(&elf_spans[n - 1].hi, __ATOMIC_RELAXED))
+        if (n <= 0 || !v) return;
+        const elf_span *es = v->spans;
+        if (n > v->cap) n = v->cap;
+        if (a < __atomic_load_n(&es[0].lo, __ATOMIC_RELAXED) ||
+            a >= __atomic_load_n(&es[n - 1].hi, __ATOMIC_RELAXED))
             return;
         int lo = 0, hi = n;
         while (lo < hi) {
             int m = (lo + hi) / 2;
-            if (__atomic_load_n(&elf_spans[m].hi, __ATOMIC_RELAXED) <= a) lo = m + 1;
+            if (__atomic_load_n(&es[m].hi, __ATOMIC_RELAXED) <= a) lo = m + 1;
             else hi = m;
         }
         if (lo < n) {
-            uintptr_t slo = __atomic_load_n(&elf_spans[lo].lo, __ATOMIC_RELAXED);
-            uintptr_t shi = __atomic_load_n(&elf_spans[lo].hi, __ATOMIC_RELAXED);
+            uintptr_t slo = __atomic_load_n(&es[lo].lo, __ATOMIC_RELAXED);
+            uintptr_t shi = __atomic_load_n(&es[lo].hi, __ATOMIC_RELAXED);
             if (a >= slo && a < shi) { hit = true; hhi = shi; }
         }
     };
@@ -740,22 +868,24 @@ static void elf_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
     uintptr_t nlo = *lo, nhi = *hi;
     auto clip = [&]() {
         nlo = *lo; nhi = *hi;
+        const elf_view *v = __atomic_load_n(&elf_cur_view, __ATOMIC_ACQUIRE);
         int n = __atomic_load_n(&elf_nspans, __ATOMIC_RELAXED);
-        if (n <= 0) return;
-        if (n > ELF_SPAN_MAX) n = ELF_SPAN_MAX;
-        if (nhi <= __atomic_load_n(&elf_spans[0].lo, __ATOMIC_RELAXED) ||
-            nlo >= __atomic_load_n(&elf_spans[n - 1].hi, __ATOMIC_RELAXED))
+        if (n <= 0 || !v) return;
+        const elf_span *es = v->spans;
+        if (n > v->cap) n = v->cap;
+        if (nhi <= __atomic_load_n(&es[0].lo, __ATOMIC_RELAXED) ||
+            nlo >= __atomic_load_n(&es[n - 1].hi, __ATOMIC_RELAXED))
             return;
         int l = 0, r = n;
         while (l < r) {
             int m = (l + r) / 2;
-            if (__atomic_load_n(&elf_spans[m].hi, __ATOMIC_RELAXED) <= nlo) l = m + 1;
+            if (__atomic_load_n(&es[m].hi, __ATOMIC_RELAXED) <= nlo) l = m + 1;
             else r = m;
         }
         for (int i = l; i < n; i++) {
-            uintptr_t elo = __atomic_load_n(&elf_spans[i].lo, __ATOMIC_RELAXED);
+            uintptr_t elo = __atomic_load_n(&es[i].lo, __ATOMIC_RELAXED);
             if (elo >= nhi) break;
-            uintptr_t ehi = __atomic_load_n(&elf_spans[i].hi, __ATOMIC_RELAXED);
+            uintptr_t ehi = __atomic_load_n(&es[i].hi, __ATOMIC_RELAXED);
             if (ehi <= page) {
                 if (ehi > nlo) nlo = ehi;
             } else if (elo > page) {
@@ -839,19 +969,46 @@ int tt_vm_gen_fd(void)
 
 static bool region_in_fault;   /* (mem_lock) fault handler (tt_vm_fault / rview_fault): pre-reserved slack, never realloc */
 static constexpr int REGION_FAULT_SLACK = 64;
+static WINAPI __attribute__((noinline, cold)) void region_flush_pending_hide_locked(void)
+{
+    region_slab_hdr *h = __atomic_load_n(&region_pending_hide, __ATOMIC_ACQUIRE);
+    if (!h) return;
+    for (region_slab_hdr *c = h; c; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE))
+        tt_vm_hide_range((void *)c->lo, c->hi - c->lo);
+    /* Clear only after every slab is published in hidden_spans; slabs are never unmapped so concurrent walkers stay safe. */
+    __atomic_store_n(&region_pending_hide, (region_slab_hdr *)nullptr, __ATOMIC_RELEASE);
+}
 static WINAPI __attribute__((noinline, cold)) bool region_pool_grow_locked(void)
 {
+    tt::KeepErrno keep_errno;
     constexpr size_t slab_bytes = 65536;
     void *p = mmap(NULL, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
     /* Name the anon VMA on Linux 5.17+ so it never merges with unnamed thread stacks or glibc arenas. Not on the original
-     * thread of a game an EOS bootstrapper started: it counts that thread's prctls (anticheat.cpp). Check EAC_LAUNCHERDIR
-     * directly because tt_address_space_init() runs before tt_anticheat_name_prepare() sets eos_on. */
-    if (gettid() != getpid() || !getenv("EAC_LAUNCHERDIR"))
+     * thread of a game an EOS bootstrapper started: it counts that thread's prctls (anticheat.cpp). Cache EAC_LAUNCHERDIR
+     * off-fault so SIGSEGV fault handlers never call async-signal-unsafe getenv(). */
+    int eos = __atomic_load_n(&region_pool_eos, __ATOMIC_RELAXED);
+    if (eos < 0 && !region_in_fault) {
+        eos = getenv("EAC_LAUNCHERDIR") ? 1 : 0;
+        __atomic_store_n(&region_pool_eos, eos, __ATOMIC_RELAXED);
+    }
+    if (eos == 0 || gettid() != getpid())
         prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, slab_bytes, (unsigned long)"titania-vmpool");
-    tt_vm_hide_range(p, slab_bytes);
-    region_node *arr = (region_node *)p;
-    int count = (int)(slab_bytes / sizeof(region_node));
+    constexpr size_t hdr_bytes = (sizeof(region_slab_hdr) + alignof(region_node) - 1) & ~(alignof(region_node) - 1);
+    if (region_in_fault) {
+        /* Never acquire hidden_lock inside SIGSEGV fault handler (self-deadlock if faulting thread holds hidden_lock). */
+        region_slab_hdr *hdr = (region_slab_hdr *)p;
+        hdr->lo = (uintptr_t)p;
+        hdr->hi = (uintptr_t)p + slab_bytes;
+        vm_hid_bounds_lower_atomic(hdr->lo, hdr->hi);
+        region_slab_hdr *old = __atomic_load_n(&region_pending_hide, __ATOMIC_RELAXED);
+        __atomic_store_n(&hdr->next, old, __ATOMIC_RELAXED);
+        __atomic_store_n(&region_pending_hide, hdr, __ATOMIC_RELEASE);
+    } else {
+        tt_vm_hide_range(p, slab_bytes);
+    }
+    region_node *arr = (region_node *)((uint8_t *)p + hdr_bytes);
+    int count = (int)((slab_bytes - hdr_bytes) / sizeof(region_node));
     for (int i = 0; i < count - 1; i++) arr[i].left = &arr[i + 1];
     arr[count - 1].left = region_free_head;
     region_free_head = &arr[0];
@@ -860,8 +1017,12 @@ static WINAPI __attribute__((noinline, cold)) bool region_pool_grow_locked(void)
 }
 static inline void region_ensure_slack_locked(void)
 {
-    if (!region_in_fault && region_free_count < REGION_FAULT_SLACK)
-        region_pool_grow_locked();
+    if (!region_in_fault) {
+        if (__builtin_expect(__atomic_load_n(&region_pending_hide, __ATOMIC_ACQUIRE) != nullptr, 0))
+            region_flush_pending_hide_locked();
+        if (region_free_count < REGION_FAULT_SLACK)
+            region_pool_grow_locked();
+    }
 }
 static WINAPI region_node *region_node_alloc(void)
 {
@@ -5216,6 +5377,7 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
         }
     }
     if (!pending.empty()) {
+        tt::KeepErrno keep_errno;
         std::sort(pending.begin(), pending.end(), [](const pending_view &a, const pending_view &b) { return a.base < b.base; });
         std::vector<uintptr_t> max_end(pending.size());
         uintptr_t cur_max = 0;
@@ -5307,6 +5469,7 @@ static bool reset_writable(const region &r)
  * MADV_FREE on a reused VA. */
 static void vm_reset(uint8_t *a, size_t size)
 {
+    tt::KeepErrno keep_errno;
     uint64_t gen = vm_unmap_gen;
     uint8_t *ab = NULL;
     for (uint8_t *cur = a, *end = a + size; cur < end;) {
@@ -7713,7 +7876,7 @@ static inline void vm_zero_old_wow64(DWORD *o, NTSTATUS st, DWORD prot)
      * refusals report (virtual_protect_as) */
     bool refused = st == (NTSTATUS)0xC000002D || st == (NTSTATUS)0xC000004E || st == (NTSTATUS)0xC00000F2 || st == (NTSTATUS)0xC0000018 ||
                    (st == (NTSTATUS)0xC0000045 && tt_valid_protect_prot(prot) && !((prot & 0x100) && (prot & 0xFF) == 0x01));
-    if (o && !refused) { NTSTATUS pst = 0; if (tt_probe_write_range(o, sizeof *o, &pst)) *o = 0; }
+    if (o && !refused) { NTSTATUS pst = 0; if (tt_probe_write_range(o, sizeof *o, &pst)) (void)tt_poke(o, (DWORD)0); }
 #else
     (void)o; (void)st; (void)prot;
 #endif
@@ -7931,6 +8094,7 @@ static bool overlaps_guest_stack(uintptr_t lo, uintptr_t hi)
  * Titania internal runtime pools are hidden as MEM_FREE with adjacent MEM_FREE holes coalesced up to stop_at. */
 static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t stop_at)
 {
+    tt::KeepErrno keep_errno;
     elf_refresh();
     FILE *f = fopen("/proc/self/maps", "re");
     if (!f) return false;
@@ -8072,33 +8236,42 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
             if (elf_ino && v.ino == elf_ino && v.dev == elf_dev) {
                 hidden = true;
             } else {
-                if (!non_elf_cached(v.dev, v.ino)) {
+                tt_host_vma_info w;
+                while (slo && tt_host_vma(slo - 1, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.hi == slo) {
+                    slo = w.lo; exec |= (w.prot & PROT_EXEC) != 0; slo_read = (w.prot & PROT_READ) != 0;
+                }
+                if (slo_read && peek_elf_magic(slo)) {
                     elf_refresh();
                     if (elf_span_at(probe_a, &hhi)) {
                         if (hhi >= limit || hhi <= scan) return free_range(limit);
                         scan = hhi;
                         continue;
                     }
-                }
-                tt_host_vma_info w;
-                while (slo && tt_host_vma(slo - 1, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.hi == slo) {
-                    slo = w.lo; exec |= (w.prot & PROT_EXEC) != 0; slo_read = (w.prot & PROT_READ) != 0;
-                }
-                if (slo_read && peek_elf_magic(slo)) {
                     hidden = true;
                     elf_ino = v.ino; elf_dev = v.dev;
                 } else {
-                    non_elf_remember(v.dev, v.ino);
                     uint16_t mz = 0;
                     is_pe = slo_read && tt_peek_u16((const void *)slo, &mz) && mz == 0x5A4D;
-                    if (!is_pe) {
+                    if (is_pe) {
+                        non_elf_remember(v.dev, v.ino);
+                        if (!exec) {
+                            uintptr_t shi = v.hi;
+                            while (!exec && tt_host_vma(shi, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.lo == shi) {
+                                shi = w.hi; exec |= (w.prot & PROT_EXEC) != 0;
+                            }
+                        }
+                    } else {
+                        if (!non_elf_cached(v.dev, v.ino)) {
+                            elf_refresh();
+                            if (elf_span_at(probe_a, &hhi)) {
+                                if (hhi >= limit || hhi <= scan) return free_range(limit);
+                                scan = hhi;
+                                continue;
+                            }
+                            non_elf_remember(v.dev, v.ino);
+                        }
                         hidden = true;
                         elf_ino = v.ino; elf_dev = v.dev;
-                    } else if (!exec) {
-                        uintptr_t shi = v.hi;
-                        while (!exec && tt_host_vma(shi, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.lo == shi) {
-                            shi = w.hi; exec |= (w.prot & PROT_EXEC) != 0;
-                        }
                     }
                 }
             }
@@ -8806,9 +8979,11 @@ static inline __attribute__((always_inline)) SIZE_T virtual_query_call(const voi
     if (len < sizeof *mbi) { tt_set_last_nt_error((NTSTATUS)0xC0000004); return 0; }
     NTSTATUS pst = (NTSTATUS)0xC0000005;
     if (!mbi || !tt_probe_write_range(mbi, sizeof *mbi, &pst)) { tt_set_last_nt_error(pst); return 0; }
-    DWORD e;
-    SIZE_T r = tt_virtual_query(addr, mbi, len, &e);
-    if (ra) trace_vquery("VirtualQuery", (HANDLE)(LONG_PTR)-1, addr, mbi, r, ra);
+    MEMORY_BASIC_INFORMATION tmp = {};
+    DWORD e = 0;
+    SIZE_T r = tt_virtual_query(addr, &tmp, sizeof tmp, &e);
+    if (r && !tt_poke_copy(mbi, &tmp, sizeof tmp)) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return 0; }
+    if (ra) trace_vquery("VirtualQuery", (HANDLE)(LONG_PTR)-1, addr, &tmp, r, ra);
     if (!r) tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY));
     return r;
 }
@@ -8844,7 +9019,7 @@ extern "C" WINAPI __attribute__((no_stack_protector)) SIZE_T tt_virtual_query_ms
         __atomic_signal_fence(__ATOMIC_RELEASE);
         vm_vq_cache.busy = false;
         if (__builtin_expect(hit, 1)) {
-            tt_block_move(mbi, &q, sizeof q);
+            if (__builtin_expect(!tt_poke_copy_raw(mbi, &q, sizeof q), 0)) { *err = ERROR_NOACCESS; return 0; }
             return sizeof *mbi;
         }
     }
@@ -8902,7 +9077,7 @@ extern "C" WINAPI __attribute__((no_stack_protector)) SIZE_T tt_virtual_query_ms
             __atomic_signal_fence(__ATOMIC_RELEASE);
             vm_vq_cache.busy = false;
         }
-        tt_block_move(mbi, &q, sizeof q);
+        if (__builtin_expect(!tt_poke_copy_raw(mbi, &q, sizeof q), 0)) { *err = ERROR_NOACCESS; return 0; }
         return sizeof *mbi;
     }
     return virtual_query_slow_ms(addr, mbi_, len, err);
@@ -8927,9 +9102,11 @@ static WINAPI __attribute__((no_stack_protector)) SIZE_T tt_VirtualQuery(const v
     if (__builtin_expect(len < sizeof *mbi, 0)) return virtual_query_err_ms((NTSTATUS)0xC0000004);
     NTSTATUS pst = (NTSTATUS)0xC0000005;
     if (__builtin_expect(!mbi || !tt_probe_write_range(mbi, sizeof *mbi, &pst), 0)) return virtual_query_err_ms(pst);
+    MEMORY_BASIC_INFORMATION tmp = {};
     DWORD e = 0;
-    SIZE_T r = tt_virtual_query_ms(addr, mbi, len, &e);
+    SIZE_T r = tt_virtual_query_ms(addr, &tmp, sizeof tmp, &e);
     if (__builtin_expect(!r, 0)) return virtual_query_vm_err_ms(e);
+    if (__builtin_expect(!tt_poke_copy(mbi, &tmp, sizeof tmp), 0)) return virtual_query_err_ms((NTSTATUS)0xC0000005);
     return r;
 }
 /* OfferVirtualMemory / ReclaimVirtualMemory / DiscardVirtualMemory: validate the entire page-aligned
@@ -8940,6 +9117,7 @@ static WINAPI __attribute__((no_stack_protector)) SIZE_T tt_VirtualQuery(const v
  * run inside tt_nosuspend) and re-checks regions[] / vm_pool / hguard under mem_lock before madvise. */
 DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
 {
+    tt::KeepErrno keep_errno;
     uintptr_t a = (uintptr_t)addr, end = a + size;
     if ((a & 4095) || !size || (size & 4095) || end < a || beyond_user_space(addr) || beyond_user_space((const void *)(end - 1)))
         return ERROR_INVALID_PARAMETER;
@@ -9102,14 +9280,17 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
  * at 4 GB, base + size was 0 and the program started again) */
 bool tt_vm_mbi_native(const tt_vm_mbi &v, void *out)
 {
-    MEMORY_BASIC_INFORMATION *m = (MEMORY_BASIC_INFORMATION *)out;
     const uint64_t top = TT_64 ? (uint64_t)UINTPTR_MAX : 0xFFFEFFFFu;
-    if (!m || v.base > top) return false;
-    memset(m, 0, sizeof *m);
-    m->BaseAddress = (void *)(uintptr_t)v.base; m->AllocationBase = (void *)(uintptr_t)(v.alloc_base <= top ? v.alloc_base : 0);
-    m->AllocationProtect = v.alloc_prot; m->State = v.state; m->Protect = v.protect; m->Type = v.type;
-    m->RegionSize = (SIZE_T)(v.size - 1 <= top - v.base ? v.size : top - v.base + 1);
-    return true;
+    if (!out || v.base > top) return false;
+    MEMORY_BASIC_INFORMATION tmp = {};
+    tmp.BaseAddress = (void *)(uintptr_t)v.base;
+    tmp.AllocationBase = (void *)(uintptr_t)(v.alloc_base <= top ? v.alloc_base : 0);
+    tmp.AllocationProtect = v.alloc_prot;
+    tmp.State = v.state;
+    tmp.Protect = v.protect;
+    tmp.Type = v.type;
+    tmp.RegionSize = (SIZE_T)(v.size - 1 <= top - v.base ? v.size : top - v.base + 1);
+    return tt_poke_copy_raw(out, &tmp, sizeof tmp);
 }
 #ifdef __x86_64__
 bool tt_k32_wow64_host_mod_at(HANDLE p, pid_t pid, const void *addr,
@@ -9127,24 +9308,28 @@ static inline __attribute__((always_inline)) SIZE_T virtual_query_ex_call(HANDLE
     if (!m || !tt_probe_write_range(m, sizeof *m, &pst)) { tt_set_last_nt_error(pst); return 0; }
     pid_t pid;
     if (NTSTATUS st = vm_target_nt_impl(p, 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */, true, &pid)) { tt_set_last_nt_error(st); return 0; }
+    MEMORY_BASIC_INFORMATION tmp = {};
     if (!pid) {
-        DWORD e;
-        SIZE_T r = tt_virtual_query(a, m, l, &e);
-        if (ra) trace_vquery("VirtualQueryEx", p, a, m, r, ra);
+        DWORD e = 0;
+        SIZE_T r = tt_virtual_query(a, &tmp, sizeof tmp, &e);
+        if (r && !tt_poke_copy(m, &tmp, sizeof tmp)) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return 0; }
+        if (ra) trace_vquery("VirtualQueryEx", p, a, &tmp, r, ra);
         if (!r) tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY));
         return r;
     }
 #ifdef __x86_64__
     if ((uintptr_t)a >= UINT64_C(0x100000000) &&
-        tt_k32_wow64_host_mod_at(p, pid, a, nullptr, nullptr, nullptr, 0, m)) {
-        if (ra && tt_debug >= 2) tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, ra);
+        tt_k32_wow64_host_mod_at(p, pid, a, nullptr, nullptr, nullptr, 0, &tmp)) {
+        if (!tt_poke_copy(m, &tmp, sizeof tmp)) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return 0; }
+        if (ra && tt_debug >= 2) tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, &tmp, sizeof tmp, nullptr, ra);
         return sizeof *m;
     }
 #endif
     tt_vm_mbi v;
     if (DWORD e = tt_vm_query_other(pid, (uintptr_t)a, &v)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY)); return 0; }
-    if (!tt_vm_mbi_native(v, m)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return 0; }
-    if (ra && tt_debug >= 2) tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, ra);
+    if (!tt_vm_mbi_native(v, &tmp)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return 0; }
+    if (!tt_poke_copy(m, &tmp, sizeof tmp)) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return 0; }
+    if (ra && tt_debug >= 2) tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, &tmp, sizeof tmp, nullptr, ra);
     return sizeof *m;
 }
 static WINAPI __attribute__((noinline, cold)) SIZE_T virtual_query_ex_traced(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l, const void *ra)
@@ -9162,9 +9347,11 @@ static WINAPI __attribute__((no_stack_protector)) SIZE_T tt_VirtualQueryEx(HANDL
         if (__builtin_expect(l < sizeof *m, 0)) return virtual_query_err_ms((NTSTATUS)0xC0000004);
         NTSTATUS pst = (NTSTATUS)0xC0000005;
         if (__builtin_expect(!m || !tt_probe_write_range(m, sizeof *m, &pst), 0)) return virtual_query_err_ms(pst);
+        MEMORY_BASIC_INFORMATION tmp = {};
         DWORD e = 0;
-        SIZE_T r = tt_virtual_query_ms(a, m, l, &e);
+        SIZE_T r = tt_virtual_query_ms(a, &tmp, sizeof tmp, &e);
         if (__builtin_expect(!r, 0)) return virtual_query_vm_err_ms(e);
+        if (__builtin_expect(!tt_poke_copy(m, &tmp, sizeof tmp), 0)) return virtual_query_err_ms((NTSTATUS)0xC0000005);
         return r;
     }
     return virtual_query_ex_slow_ms(p, a, m, l);
@@ -9746,6 +9933,7 @@ void tt_address_space_init(const char *exe, char **argv)
 void tt_vm_seal_above_user_limit(void)
 {
     if (user_limit >= 0xFFFEFFFFu) return;
+    tt::KeepErrno keep_errno;
     static pthread_mutex_t high_seal_lock = PTHREAD_MUTEX_INITIALIZER;
     struct high_vma { uintptr_t lo, hi; bool is_stack; };
     static high_vma hvmas[8192];

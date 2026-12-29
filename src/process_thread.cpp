@@ -18,8 +18,11 @@
 #include <sys/resource.h>
 #include "remote_thread.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
+#include "util/keep_errno.h"
 #include "util/open_eintr.h"
 #include "util/handle_rights.h"
+#include "util/try_alloc.h"
 #include "proc_page.h"
 #include <unordered_map>
 extern void tt_dr_show_ran(const tt_thread *t, CONTEXT *c);   /* debugapi.cpp */
@@ -46,11 +49,24 @@ bool tt_thread_boost_get(const tt_thread *t)
     auto it = thread_boost_map.find(t->serial);
     return it != thread_boost_map.end() && it->second.second == w >> 1 ? it->second.first : w & 1;
 }
+template <typename Map>
+static bool try_map_ensure_insert(Map &m, const typename Map::key_type &k)
+{
+    if (m.find(k) != m.end()) return true;
+    size_t cur_bc = m.bucket_count();
+    if (!cur_bc || (float)(m.size() + 1) > (float)cur_bc * m.max_load_factor()) {
+        size_t next_bc = cur_bc ? cur_bc * 4 : 32;
+        size_t bbytes = 0;
+        if (__builtin_mul_overflow(next_bc, sizeof(void *), &bbytes) || !tt::try_alloc_probe(bbytes))
+            return false;
+    }
+    return tt::try_alloc_probe(sizeof(typename Map::value_type) + 4 * sizeof(void *));
+}
 static void nt_prio_erase_serial(uint64_t serial);
 static void thread_boost_set(const tt_thread *t, bool dis)
 {
     tt::ScopedLock l(boost_lock);
-    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || !try_map_ensure_insert(thread_boost_map, t->serial)) return;
     thread_boost_map[t->serial] = { dis, __atomic_load_n(&tt_proc_page_self()->boost, __ATOMIC_ACQUIRE) >> 1 };
 }
 void tt_thread_boost_erase(uint64_t serial)
@@ -127,6 +143,7 @@ LONG tt_process_base_priority_by_pid(DWORD pid, DWORD *out_class)
 {
     if (!pid) { if (out_class) *out_class = 0x20; return 0; }
     if (pid == tt_self_pid()) return tt_proc_page_base_priority(tt_proc_page_self(), out_class);
+    tt::KeepErrno keep_errno;
     if (out_class) *out_class = 0x20;
     if (tt_proc_stopped((pid_t)pid)) return 8;
     extern const uint64_t *tt_hbroker_vm_gen(pid_t pid);
@@ -193,7 +210,7 @@ static void thread_set_abs_priority(tt_thread *t, LONG p)
     uint32_t gen = __atomic_load_n(&pg->prio_gen, __ATOMIC_ACQUIRE);
     __atomic_store_n(&t->priority, (int)(p - class_base(c)), __ATOMIC_RELAXED);
     if (nt_thread_prio.erase(t->serial)) __atomic_store_n(&nt_thread_prio_cnt, (uint32_t)nt_thread_prio.size(), __ATOMIC_RELEASE);
-    if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && try_map_ensure_insert(abs_prio_threads, t->serial)) {
         abs_prio_threads[t->serial] = { gen, c };
         __atomic_store_n(&abs_prio_cnt, (uint32_t)abs_prio_threads.size(), __ATOMIC_RELEASE);
     }
@@ -223,7 +240,7 @@ void tt_thread_set_nt_priority(tt_thread *t, LONG p)
     uint64_t serial = t->serial;
     uint32_t gen = __atomic_load_n(&tt_proc_page_self()->prio_gen, __ATOMIC_ACQUIRE);
     tt::ScopedLock l(nt_prio_lock);
-    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || !try_map_ensure_insert(nt_thread_prio, serial)) return;
     nt_thread_prio[serial] = { p, gen };
     __atomic_store_n(&nt_thread_prio_cnt, (uint32_t)nt_thread_prio.size(), __ATOMIC_RELEASE);
 }
@@ -287,6 +304,7 @@ static void apply_thread(tt_thread *t)
 {
     pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     if (!tid) return;                                                         /* applied when it starts (thread_trampoline) */
+    tt::KeepErrno keep_errno;
     /* Windows priority/class/background/I/O-priority calls intentionally do not touch Linux nice/ioprio;
      * leave host scheduling policy to the OS / ananicy-cpp / scx_elara. */
     /* the Linux affinity is Titania's only while a Windows mask or CPU set narrows the thread: otherwise it is
@@ -420,12 +438,13 @@ DWORD tt_spawn_priority_class(DWORD flags)
 }
 static void set_affinity(DWORD_PTR m)
 {
+    tt::KeepErrno keep_errno;
     extern const cpu_set_t *tt_startup_affinity(void);
     const cpu_set_t *startup = tt_startup_affinity();
     bool do_host = false, had = false;
     cpu_set_t last = {}, use = {};
     std::vector<pid_t> win_tids;
-    win_tids.reserve(64);
+    (void)tt::try_vec_grow(win_tids, 64);
     pthread_mutex_lock(&host_affinity_lock);
     {
         tt::ScopedWrLock wlk(tt_threads_lock);
@@ -436,7 +455,7 @@ static void set_affinity(DWORD_PTR m)
             if (had) __atomic_store_n(&t->affinity_applied, true, __ATOMIC_RELAXED);   /* (also one that is just starting, with the old set) */
             apply_thread(t);   /* Windows: every thread gets the mask */
             pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
-            if (tid > 0) win_tids.push_back(tid);
+            if (tid > 0 && tt::try_vec_grow(win_tids, win_tids.size() + 1)) win_tids.push_back(tid);
         }
         uint64_t pm = process_mask();
         last = host_set;
@@ -775,40 +794,62 @@ static WINAPI BOOL tt_SetProcessAffinityMask(HANDLE h, DWORD_PTR m)
     return TRUE;
 }
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+static BOOL write_proc_affinity_out(DWORD_PTR *pm, DWORD_PTR *sm, DWORD_PTR proc, DWORD_PTR sys)
+{
+    if (!pm || !sm) { tt_raise_av(true, nullptr); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(pm, sizeof *pm, &pst)) {
+        if (pst == (NTSTATUS)0x80000001) tt_raise_guest_fault(true);
+        else tt_raise_av(true, pm);
+        return FALSE;
+    }
+    if (!tt_probe_write_range(sm, sizeof *sm, &pst)) {
+        if (pst == (NTSTATUS)0x80000001) tt_raise_guest_fault(true);
+        else tt_raise_av(true, sm);
+        return FALSE;
+    }
+    if (!tt_poke_copy(pm, &proc, sizeof proc)) { tt_raise_guest_fault(true); return FALSE; }
+    if (!tt_poke_copy(sm, &sys, sizeof sys)) { tt_raise_guest_fault(true); return FALSE; }
+    return TRUE;
+}
 static __attribute__((noinline)) BOOL get_proc_affinity_via_nt(void *fn, HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
 {
     struct pbi_t { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; };
     static_assert(sizeof(pbi_t) == (TT_64 ? 48 : 24), "PROCESS_BASIC_INFORMATION");
-    tt::GuestScratch<pbi_t> sc;
-    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    NTSTATUS st = tt_hooked_nt(fn, h, 0 /* ProcessBasicInformation */, sc.get(), (ULONG)sizeof(pbi_t), (ULONG *)NULL);
-    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
-    if (!pm || !sm) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
-    *sm = system_mask();
-    *pm = (sc->AffinityMask & *sm) ? (sc->AffinityMask & *sm) : *sm;
-    return TRUE;
+    ULONG_PTR aff = 0;
+    {
+        tt::GuestScratch<pbi_t> sc;
+        if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        tt::UnwindUndo sc_undo(sc.heap ? (void *)sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        NTSTATUS st = tt_hooked_nt(fn, h, 0 /* ProcessBasicInformation */, sc.get(), (ULONG)sizeof(pbi_t), (ULONG *)NULL);
+        sc_undo.end();
+        if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+        aff = sc->AffinityMask;
+    }
+    DWORD_PTR sys = system_mask();
+    DWORD_PTR proc = (aff & sys) ? (aff & sys) : sys;
+    return write_proc_affinity_out(pm, sm, proc, sys);
 }
 static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
 {
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) return get_proc_affinity_via_nt(fn, h, pm, sm);
-    tt::Ref o; DWORD rights = 0; bool self = false;
-    if (!proc_of_rights(h, o, &rights, &self)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     DWORD_PTR sys = system_mask();
     DWORD_PTR proc = sys;
-    if (self) {
-        proc = process_mask();
-    } else {
-        uint8_t d[24] = {}; bool reached; uint64_t m64 = 0;
-        if (!tt_process_info_remote(h, false, 21, d, &reached) && reached) memcpy(&m64, d, 8);
-        if ((DWORD_PTR)m64 & sys) proc = (DWORD_PTR)m64 & sys;   /* (what this runtime can name of it) */
+    {
+        tt::Ref o; DWORD rights = 0; bool self = false;
+        if (!proc_of_rights(h, o, &rights, &self)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        if (self) {
+            proc = process_mask();
+        } else {
+            uint8_t d[24] = {}; bool reached; uint64_t m64 = 0;
+            if (!tt_process_info_remote(h, false, 21, d, &reached) && reached) memcpy(&m64, d, 8);
+            if ((DWORD_PTR)m64 & sys) proc = (DWORD_PTR)m64 & sys;   /* (what this runtime can name of it) */
+        }
     }
-    /* Win11 26100 kernelbase!GetProcessAffinityMask writes *pm and *sm directly after NtQueryInformationProcess, raising AV on NULL. */
-    if (!pm || !sm) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
-    *sm = sys;
-    *pm = proc;
-    return TRUE;
+    /* Win11 26100 kernelbase!GetProcessAffinityMask writes *pm and *sm directly after NtQueryInformationProcess, raising AV on bad pointers. */
+    return write_proc_affinity_out(pm, sm, proc, sys);
 }
 /* Windows yields only when another thread is ready to run (on this processor for SwitchToThread):
  * otherwise NtYieldExecution returns STATUS_NO_YIELD_PERFORMED and SwitchToThread FALSE.
@@ -916,6 +957,7 @@ static inline const WCHAR *desc_chars(const WCHAR *d) { return d + 2; }
 /* (also on the broker's thread, for another process: no TEB) */
 static LONG set_description(tt_thread *t, const WCHAR *d, size_t n)
 {
+    tt::KeepErrno keep_errno;
     if (n > 0x7FFFu) n = 0x7FFFu;   /* UNICODE_STRING::Length max = 0xFFFE bytes */
     WCHAR *copy = (WCHAR *)malloc((n + 3) * sizeof(WCHAR));
     if (!copy) return (LONG)0xD0000017;   /* HRESULT_FROM_NT(STATUS_NO_MEMORY) */
@@ -1078,22 +1120,23 @@ size_t tt_thread_copy_description(tt_thread *t, WCHAR *out, size_t cap)
     if (!t) return 0;
     WCHAR stack_buf[256];
     std::vector<WCHAR> heap_buf;
-    const WCHAR *src = nullptr;
-    size_t n = 0;
-    {
-        pthread_mutex_lock(&desc_lock);
-        const WCHAR *d = t->description;
-        n = desc_len(d);
-        if (n > 0x7FFFu) n = 0x7FFFu;
-        if (out && n <= cap && n > 0) {
+    for (;;) {
+        size_t n = 0;
+        const WCHAR *src = nullptr;
+        {
+            tt::ScopedLock l(desc_lock);
+            const WCHAR *d = t->description;
+            n = desc_len(d);
+            if (n > 0x7FFFu) n = 0x7FFFu;
+            if (!out || n > cap || n == 0) return n;
             const WCHAR *s = desc_chars(d);
             if (n <= 256) { memcpy(stack_buf, s, n * sizeof(WCHAR)); src = stack_buf; }
-            else { heap_buf.assign(s, s + n); src = heap_buf.data(); }
+            else if (n <= heap_buf.size()) { memcpy(heap_buf.data(), s, n * sizeof(WCHAR)); src = heap_buf.data(); }
         }
-        pthread_mutex_unlock(&desc_lock);
+        if (src) { memcpy(out, src, n * sizeof(WCHAR)); return n; }
+        if (!tt::try_vec_grow(heap_buf, n)) return 0;
+        heap_buf.resize(n);
     }
-    if (src) memcpy(out, src, n * sizeof(WCHAR));
-    return n;
 }
 static inline void mirror_teb_ideal_cpu(tt_thread *t, uint8_t cpu);
 static inline uint8_t read_teb_ideal_cpu(tt_thread *t);
@@ -1285,17 +1328,29 @@ LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data
     case TT_RT_NAME:
         if (set) {
             size_t chars = data.size() / 2;
-            std::u16string n(chars, 0);
+            std::u16string n;
+            if (!tt::try_str_reset_resize(n, chars)) return (LONG)0xC0000017;   /* STATUS_NO_MEMORY */
             if (chars) memcpy(n.data(), data.data(), chars * 2);
             data.clear();
             LONG hr = set_description(t, (const WCHAR *)n.data(), chars);
             return hr & ~S_OK_NT;
         }
-        tt::ScopedLock l(desc_lock);
-        const WCHAR *d = t->description;
-        size_t bytes = desc_len(d) * 2;
-        data.assign(d && bytes ? (const char *)desc_chars(d) : "", d ? std::min<size_t>(bytes, TT_RT_MAX) : 0);
-        return 0;
+        for (;;) {
+            size_t want = 0;
+            {
+                tt::ScopedLock l(desc_lock);
+                const WCHAR *d = t->description;
+                size_t bytes = desc_len(d) * 2;
+                want = d ? std::min<size_t>(bytes, TT_RT_MAX) : 0;
+                if (!want) { data.clear(); return 0; }
+                if (want <= data.size()) {
+                    memcpy(data.data(), desc_chars(d), want);
+                    data.resize(want);
+                    return 0;
+                }
+            }
+            if (!tt::try_str_reset_resize(data, want)) return (LONG)0xC0000017;   /* STATUS_NO_MEMORY */
+        }
     }
     return (LONG)0xC0000003;   /* STATUS_INVALID_INFO_CLASS */
 }
@@ -1316,6 +1371,7 @@ int tt_process_obj_is_32bit(tt_object *o)
     /* Never open /proc/<pid>/exe for an exited process handle (avoids PID reuse). */
     extern bool tt_spawn_obj_ended(tt_object *o);
     if (tt_spawn_obj_ended(o)) return -1;
+    tt::KeepErrno keep_errno;
     char path[64]; snprintf(path, sizeof path, "/proc/%d/exe", (int)pid);
     unsigned char hdr[5] = {};
     int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC);

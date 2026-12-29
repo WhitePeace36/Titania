@@ -21754,3 +21754,10 @@ src/rpcproxy.cpp                      ^test_h43_p1_sni_rpc_cnet_1440\b
 src/security_aclapi.cpp               ^test_h43_p1_sni_rpc_cnet_1440\b
 src/ntdll_sec_syscalls.cpp            ^test_h43_p1_sni_rpc_cnet_1440\b
 tests/test_h43_p1_sni_rpc_cnet_1440.c ^test_h43_p1_sni_rpc_cnet_1440\b
+# test_h43_p1_plu_vm_uring_1440: Bug Hunt 43 P1/P2 (kernel32_vm, uring, process_thread, msvcrt_printf, atl)
+src/kernel32_vm.cpp                   ^test_h43_p1_plu_vm_uring_1440\b
+src/uring.cpp                         ^test_h43_p1_plu_vm_uring_1440\b
+src/process_thread.cpp                ^test_h43_p1_plu_vm_uring_1440\b
+src/msvcrt_printf.cpp                 ^test_h43_p1_plu_vm_uring_1440\b
+src/atl.cpp                           ^test_h43_p1_plu_vm_uring_1440\b
+tests/test_h43_p1_plu_vm_uring_1440.c ^test_h43_p1_plu_vm_uring_1440\b

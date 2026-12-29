@@ -276,7 +276,7 @@ static_assert(sizeof(ATL_CS) == (TT_64 ? 40 : 24));
 struct SIZEL_ { LONG cx, cy; };
 struct RECT_  { LONG left, top, right, bottom; };
 
-void himetric_to_pixel(const SIZEL_ *in_hm, SIZEL_ *out_px)
+void atl_get_screen_dpi(int *dpi_x, int *dpi_y)
 {
     typedef HDC (WINAPI *gdc_t)(HWND);
     typedef int (WINAPI *rdc_t)(HWND, HDC);
@@ -285,18 +285,18 @@ void himetric_to_pixel(const SIZEL_ *in_hm, SIZEL_ *out_px)
     auto gdc  = (gdc_t)tt_cached_builtin(&gdc_s, "user32", "GetDC");
     auto rdc  = (rdc_t)tt_cached_builtin(&rdc_s, "user32", "ReleaseDC");
     auto caps = (gdcaps_t)tt_cached_builtin(&caps_s, "gdi32", "GetDeviceCaps");
-    int dpi_x = 96, dpi_y = 96;
+    int dx = 96, dy = 96;
     if (gdc && caps) {
         HDC hdc = gdc(nullptr);
         if (hdc) {
             int x = caps(hdc, 88 /* LOGPIXELSX */), y = caps(hdc, 90 /* LOGPIXELSY */);
-            if (x > 0) dpi_x = x;
-            if (y > 0) dpi_y = y;
+            if (x > 0) dx = x;
+            if (y > 0) dy = y;
             if (rdc) rdc(nullptr, hdc);
         }
     }
-    out_px->cx = (LONG)(((int64_t)in_hm->cx * dpi_x + (in_hm->cx >= 0 ? 1270 : -1270)) / 2540);
-    out_px->cy = (LONG)(((int64_t)in_hm->cy * dpi_y + (in_hm->cy >= 0 ? 1270 : -1270)) / 2540);
+    *dpi_x = dx;
+    *dpi_y = dy;
 }
 struct POINT_ { LONG x, y; };
 struct MSG_   { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT_ pt; };
@@ -526,25 +526,31 @@ LONG atl_reg_del_val(HANDLE h, const WCHAR *name)
 LONG atl_reg_del_tree(HANDLE root, const WCHAR *sub) { return tt_reg_delete_tree(root, (const char16_t *)sub); }
 
 class Registrar final : public tt::Com<Registrar, IRegistrar_> {
+    mutable pthread_mutex_t repl_lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::map<std::string, std::string> replacements_;
+    struct ReplPair { std::string k, v; };
 
-    std::string expand_tokens(std::string_view in) const
+    static std::string expand_tokens(std::string_view in, const std::vector<ReplPair> &repl)
     {
         std::string out;
-        out.reserve(in.size());
+        if (!tt::try_str_reserve(out, in.size())) return {};
         for (size_t i = 0; i < in.size(); ) {
             if (in[i] == '%') {
                 size_t j = in.find('%', i + 1);
                 if (j != std::string_view::npos && j > i + 1) {
                     std::string key = upper_ascii(std::string(in.substr(i + 1, j - i - 1)));
-                    auto it = replacements_.find(key);
-                    if (it != replacements_.end()) {
-                        out += it->second;
+                    auto it = std::lower_bound(repl.begin(), repl.end(), key,
+                                               [](const ReplPair &a, const std::string &b) { return a.k < b; });
+                    if (it != repl.end() && it->k == key) {
+                        size_t need = 0;
+                        if (!__builtin_add_overflow(out.size(), it->v.size(), &need) && tt::try_str_reserve(out, need))
+                            out += it->v;
                         i = j + 1;
                         continue;
                     }
                 }
             }
+            if (out.size() == out.capacity() && !tt::try_str_reserve(out, out.size() + 1)) break;
             out.push_back(in[i++]);
         }
         return out;
@@ -553,7 +559,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
     struct Parser {
         std::string_view src;
         size_t pos = 0;
-        const Registrar *reg;
+        const std::vector<ReplPair> *repl;
         bool do_register = true;
         std::vector<std::string> made;   /* the keys this script has created, as paths below the root */
 
@@ -584,14 +590,14 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                     }
                 }
                 if (!closed) return false;
-                tok = reg->expand_tokens(tok);
+                tok = expand_tokens(tok, *repl);
                 return true;
             }
             /* only white space ends a word without quotes: a {, } or = in it is part of the name, behind a {GUID} too (Win11 26100, sweep219
              * script.*.brace.*, script4.*.guid.*) */
             const size_t from = pos;
             while (pos < src.size() && (unsigned char)src[pos] > ' ') pos++;
-            tok = reg->expand_tokens(src.substr(from, pos - from));
+            tok = expand_tokens(src.substr(from, pos - from), *repl);
             return !tok.empty();
         }
 
@@ -756,7 +762,22 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
     {
         size_t nul = script.find('\0');
         if (nul != std::string_view::npos) script = script.substr(0, nul);   /* a script in a file can hold a NUL: it ends there (Win11 26100) */
-        Parser p{ script, 0, this, do_register, {} };
+        std::vector<ReplPair> repl_snap;
+        {
+            tt::ScopedLock lk(repl_lock_);
+            if (!replacements_.empty()) {
+                if (!tt::try_vec_grow(repl_snap, replacements_.size())) return E_OUTOFMEMORY;
+                for (const auto &kv : replacements_) {
+                    ReplPair rp;
+                    if (!tt::try_str_reserve(rp.k, kv.first.size()) || !tt::try_str_reserve(rp.v, kv.second.size()))
+                        return E_OUTOFMEMORY;
+                    rp.k.assign(kv.first);
+                    rp.v.assign(kv.second);
+                    repl_snap.push_back(std::move(rp));
+                }
+            }
+        }
+        Parser p{ script, 0, &repl_snap, do_register, {} };
         return p.run();
     }
 
@@ -784,13 +805,17 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
         DWORD sz = sr(mod, hrsrc);
         HANDLE hgl = lr(mod, hrsrc);
         const char *ptr = hgl ? (const char *)lkr(hgl) : nullptr;
-        std::string script;
-        if (ptr && sz) script.assign(ptr, sz);
+        tt::TryBuf script;
+        if (ptr && sz) {
+            if (!script.resize(sz)) { if (fl) fl(mod); return E_OUTOFMEMORY; }
+            if (!tt_peek_copy(script.data(), ptr, sz)) { if (fl) fl(mod); return E_POINTER; }
+        }
         if (fl) fl(mod);
-        return run_script(script, do_register);
+        return run_script(std::string_view(script.data() ? script.data() : "", script.size()), do_register);
     }
 
 public:
+    ~Registrar() { pthread_mutex_destroy(&repl_lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IRegistrar_, &IID_IRegistrarBase_ });
@@ -798,12 +823,26 @@ public:
     HRESULT WINAPI AddReplacement(const WCHAR *key, const WCHAR *item) override
     {
         if (!key || !item) return E_INVALIDARG;
-        replacements_[upper_ascii(w_to_utf8(key))] = w_to_utf8(item);
+        std::string k = upper_ascii(w_to_utf8(key));
+        std::string v = w_to_utf8(item);
+        tt::ScopedLock lk(repl_lock_);
+        auto it = replacements_.find(k);
+        if (it != replacements_.end()) {
+            it->second = std::move(v);
+            return S_OK;
+        }
+        if (!tt::try_alloc_probe(sizeof(std::pair<const std::string, std::string>) + 64))
+            return E_OUTOFMEMORY;
+        replacements_.emplace(std::move(k), std::move(v));
         return S_OK;
     }
     HRESULT WINAPI ClearReplacements() override
     {
-        replacements_.clear();
+        std::map<std::string, std::string> old;
+        {
+            tt::ScopedLock lk(repl_lock_);
+            old.swap(replacements_);
+        }
         return S_OK;
     }
     HRESULT WINAPI ResourceRegisterSz(const WCHAR *resFileName, const WCHAR *szID, const WCHAR *szType) override
@@ -1085,16 +1124,31 @@ public:
         }
         tt::ComBoxNode<tt::IUnknown> *old_host = nullptr;
         tt::ComBoxNode<tt::IUnknown> *old_ctrl = nullptr;
+        bool oom = false;
         {
             tt::ScopedLock lk(g_ax_lock);
-            auto &rec = g_ax_hosts[hWnd];
-            old_host = rec.host;
-            old_ctrl = rec.control;
-            rec.host = new_host;
-            rec.control = new_ctrl;
-            __atomic_store_n(&g_ax_hosts_live, 1u, __ATOMIC_RELEASE);
+            auto it = g_ax_hosts.find(hWnd);
+            if (it != g_ax_hosts.end()) {
+                old_host = it->second.host;
+                old_ctrl = it->second.control;
+                it->second.host = new_host;
+                it->second.control = new_ctrl;
+                __atomic_store_n(&g_ax_hosts_live, 1u, __ATOMIC_RELEASE);
+            } else if (!tt::try_alloc_probe(sizeof(std::pair<const HWND, AxHostRecord>) + 64)) {
+                oom = true;
+            } else {
+                auto &rec = g_ax_hosts[hWnd];
+                rec.host = new_host;
+                rec.control = new_ctrl;
+                __atomic_store_n(&g_ax_hosts_live, 1u, __ATOMIC_RELEASE);
+            }
         }
         nh_u.end();
+        if (oom) {
+            new_ctrl->release();
+            new_host->release();
+            return E_OUTOFMEMORY;
+        }
         tt::UnwindUndo oh_u(old_host, release_ax_node);
         tt::UnwindUndo oc_u(old_ctrl, release_ax_node);
         /* the control replaced on this window lets go of its site, as at WM_NCDESTROY (H2) */
@@ -1406,13 +1460,17 @@ static WINAPI tt::IUnknown *tt_AtlComPtrAssign(tt::IUnknown **pp, tt::IUnknown *
 static WINAPI tt::IUnknown *tt_AtlComQIPtrAssign(tt::IUnknown **pp, tt::IUnknown *lp, const GUID *riid)
 {
     if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return nullptr;
-    tt::IUnknown *old = *pp;
-    *pp = nullptr;
+    tt::IUnknown *old = nullptr;
+    if (!tt_peek_copy(&old, pp, sizeof(old))) return nullptr;
+    tt::IUnknown *null_p = nullptr;
+    if (!tt_poke_copy(pp, &null_p, sizeof(null_p))) return nullptr;
     tt::UnwindUndo old_u(old, [](void *p) { if (p) tt::com_release_safe((tt::IUnknown *)p); });
-    if (lp && riid && tt_probe_com_iface(lp, 3, true) && tt_mem_readable(riid, sizeof(*riid))) {
-        GUID target_iid = *riid;
-        tt::AppCall app;
-        lp->QueryInterface(target_iid, (void **)pp);
+    if (lp && riid && tt_probe_com_iface(lp, 3, true)) {
+        GUID target_iid{};
+        if (tt_peek_copy(&target_iid, riid, sizeof(target_iid))) {
+            tt::AppCall app;
+            lp->QueryInterface(target_iid, (void **)pp);
+        }
     }
     old_u.end();
     if (old) tt::com_release_safe(old);
@@ -1514,32 +1572,30 @@ static WINAPI DWORD tt_AtlGetVersion(void *pReserved)
 
 static WINAPI void tt_AtlHiMetricToPixel(const SIZEL_ *in_hm, SIZEL_ *out_px)
 {
-    if (!in_hm || !out_px || !tt_mem_readable(in_hm, sizeof(*in_hm)) || !tt_mem_writable(out_px, sizeof(*out_px))) return;
-    himetric_to_pixel(in_hm, out_px);
+    if (!in_hm || !out_px) return;
+    SIZEL_ in_local{};
+    if (!tt_peek_copy(&in_local, in_hm, sizeof(in_local)) || !tt_mem_writable(out_px, sizeof(*out_px))) return;
+    int dpi_x = 96, dpi_y = 96;
+    atl_get_screen_dpi(&dpi_x, &dpi_y);
+    SIZEL_ out_local{};
+    out_local.cx = (LONG)(((int64_t)in_local.cx * dpi_x + (in_local.cx >= 0 ? 1270 : -1270)) / 2540);
+    out_local.cy = (LONG)(((int64_t)in_local.cy * dpi_y + (in_local.cy >= 0 ? 1270 : -1270)) / 2540);
+    if (tt_mem_writable(out_px, sizeof(*out_px)))
+        (void)tt_poke_copy(out_px, &out_local, sizeof(out_local));
 }
 
 static WINAPI void tt_AtlPixelToHiMetric(const SIZEL_ *in_px, SIZEL_ *out_hm)
 {
-    if (!in_px || !out_hm || !tt_mem_readable(in_px, sizeof(*in_px)) || !tt_mem_writable(out_hm, sizeof(*out_hm))) return;
-    typedef HDC (WINAPI *gdc_t)(HWND);
-    typedef int (WINAPI *rdc_t)(HWND, HDC);
-    typedef int (WINAPI *gdcaps_t)(HDC, int);
-    static void *gdc_s, *rdc_s, *caps_s;
-    auto gdc  = (gdc_t)tt_cached_builtin(&gdc_s, "user32", "GetDC");
-    auto rdc  = (rdc_t)tt_cached_builtin(&rdc_s, "user32", "ReleaseDC");
-    auto caps = (gdcaps_t)tt_cached_builtin(&caps_s, "gdi32", "GetDeviceCaps");
+    if (!in_px || !out_hm) return;
+    SIZEL_ in_local{};
+    if (!tt_peek_copy(&in_local, in_px, sizeof(in_local)) || !tt_mem_writable(out_hm, sizeof(*out_hm))) return;
     int dpi_x = 96, dpi_y = 96;
-    if (gdc && caps) {
-        HDC hdc = gdc(nullptr);
-        if (hdc) {
-            int x = caps(hdc, 88), y = caps(hdc, 90);
-            if (x > 0) dpi_x = x;
-            if (y > 0) dpi_y = y;
-            if (rdc) rdc(nullptr, hdc);
-        }
-    }
-    out_hm->cx = (LONG)(((int64_t)in_px->cx * 2540 + (in_px->cx >= 0 ? dpi_x / 2 : -dpi_x / 2)) / dpi_x);
-    out_hm->cy = (LONG)(((int64_t)in_px->cy * 2540 + (in_px->cy >= 0 ? dpi_y / 2 : -dpi_y / 2)) / dpi_y);
+    atl_get_screen_dpi(&dpi_x, &dpi_y);
+    SIZEL_ out_local{};
+    out_local.cx = (LONG)(((int64_t)in_local.cx * 2540 + (in_local.cx >= 0 ? dpi_x / 2 : -dpi_x / 2)) / dpi_x);
+    out_local.cy = (LONG)(((int64_t)in_local.cy * 2540 + (in_local.cy >= 0 ? dpi_y / 2 : -dpi_y / 2)) / dpi_y);
+    if (tt_mem_writable(out_hm, sizeof(*out_hm)))
+        (void)tt_poke_copy(out_hm, &out_local, sizeof(out_local));
 }
 
 static WINAPI HDC tt_AtlCreateTargetDC(HDC hdc, DVTARGETDEVICE_ *ptd)
@@ -1980,56 +2036,85 @@ static WINAPI HRESULT tt_AtlModuleTerm(ATL_MODULEW_ *pM)
 
 static WINAPI HRESULT tt_AtlModuleAddTermFunc(ATL_MODULEW_ *pM, ATL_TERMFUNC_ pFunc, DWORD_PTR dw)
 {
-    if (!pM || !pFunc || !tt_mem_readable(pM, sizeof(UINT))) return E_INVALIDARG;
-    if (pM->cbSize < sizeof(ATL_MODULEW_)) return S_OK;
+    UINT cb = 0;
+    if (!pM || !pFunc || !tt_peek_copy(&cb, &pM->cbSize, sizeof cb)) return E_INVALIDARG;
+    if (cb < sizeof(ATL_MODULEW_)) return S_OK;
     if (!tt_mem_writable(pM, sizeof(ATL_MODULEW_))) return E_INVALIDARG;
     auto *elem = (ATL_TERMFUNC_ELEM_ *)tt_heap_alloc(sizeof(ATL_TERMFUNC_ELEM_), false);
     if (!elem) return E_OUTOFMEMORY;
     elem->pFunc = pFunc;
     elem->dw = dw;
+    elem->pNext = nullptr;
+    tt::UnwindUndo elem_u(elem, tt_heap_free);
+    tt::UnwindUndo cs_undo(nullptr, [](void *p) { if (p) atl_cs_leave((ATL_CS *)p); }, false);
     atl_cs_enter(&pM->m_csStaticDataInit);
-    elem->pNext = pM->m_pTermFuncs;
-    pM->m_pTermFuncs = elem;
+    cs_undo.held(&pM->m_csStaticDataInit);
+    ATL_TERMFUNC_ELEM_ *head = nullptr;
+    bool ok = tt_peek_copy(&head, &pM->m_pTermFuncs, sizeof head);
+    if (ok) {
+        elem->pNext = head;
+        ok = tt_poke_copy(&pM->m_pTermFuncs, &elem, sizeof elem);
+    }
+    cs_undo.end();
     atl_cs_leave(&pM->m_csStaticDataInit);
+    elem_u.end();
+    if (!ok) {
+        tt_heap_free(elem);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
 static WINAPI void tt_AtlModuleAddCreateWndData(ATL_MODULEW_ *pM, ATL_CREATE_WND_DATA_ *pData, void *pvObject)
 {
-    if (!pM || !pData || !tt_mem_readable(pM, sizeof(UINT))) return;
-    if (pM->cbSize < offsetof(ATL_MODULEW_, m_bDestroyHeap)) return;
+    UINT cb = 0;
+    if (!pM || !pData || !tt_peek_copy(&cb, &pM->cbSize, sizeof cb)) return;
+    if (cb < offsetof(ATL_MODULEW_, m_bDestroyHeap)) return;
     if (!tt_mem_writable(pM, offsetof(ATL_MODULEW_, m_bDestroyHeap)) || !tt_mem_writable(pData, sizeof(*pData))) return;
     typedef DWORD (WINAPI *gtid_t)(void);
     static void *s;
     auto gtid = (gtid_t)tt_cached_builtin(&s, "kernel32", "GetCurrentThreadId");
-    pData->m_pThis = pvObject;
-    pData->m_dwThreadID = gtid ? gtid() : 0;
+    DWORD tid = gtid ? gtid() : 0;
+    tt::UnwindUndo cs_undo(nullptr, [](void *p) { if (p) atl_cs_leave((ATL_CS *)p); }, false);
     atl_cs_enter(&pM->m_csWindowCreate);
-    pData->m_pNext = pM->m_pCreateWndList;
-    pM->m_pCreateWndList = pData;
+    cs_undo.held(&pM->m_csWindowCreate);
+    ATL_CREATE_WND_DATA_ *head = nullptr;
+    if (tt_peek_copy(&head, &pM->m_pCreateWndList, sizeof head)) {
+        ATL_CREATE_WND_DATA_ node{ pvObject, tid, head };
+        if (tt_mem_writable(pData, sizeof(*pData)) && tt_poke_copy(pData, &node, sizeof node))
+            (void)tt_poke_copy(&pM->m_pCreateWndList, &pData, sizeof pData);
+    }
+    cs_undo.end();
     atl_cs_leave(&pM->m_csWindowCreate);
 }
 
 static WINAPI void *tt_AtlModuleExtractCreateWndData(ATL_MODULEW_ *pM)
 {
-    if (!pM || !tt_mem_readable(pM, sizeof(UINT))) return nullptr;
-    if (pM->cbSize < offsetof(ATL_MODULEW_, m_bDestroyHeap)) return nullptr;
+    UINT cb = 0;
+    if (!pM || !tt_peek_copy(&cb, &pM->cbSize, sizeof cb)) return nullptr;
+    if (cb < offsetof(ATL_MODULEW_, m_bDestroyHeap)) return nullptr;
     if (!tt_mem_writable(pM, offsetof(ATL_MODULEW_, m_bDestroyHeap))) return nullptr;
     typedef DWORD (WINAPI *gtid_t)(void);
     static void *s;
     auto gtid = (gtid_t)tt_cached_builtin(&s, "kernel32", "GetCurrentThreadId");
     DWORD tid = gtid ? gtid() : 0;
     void *res = nullptr;
+    tt::UnwindUndo cs_undo(nullptr, [](void *p) { if (p) atl_cs_leave((ATL_CS *)p); }, false);
     atl_cs_enter(&pM->m_csWindowCreate);
+    cs_undo.held(&pM->m_csWindowCreate);
     ATL_CREATE_WND_DATA_ **pp = &pM->m_pCreateWndList;
-    while (*pp && tt_mem_readable(*pp, sizeof(ATL_CREATE_WND_DATA_))) {
-        if ((*pp)->m_dwThreadID == tid) {
-            res = (*pp)->m_pThis;
-            *pp = (*pp)->m_pNext;
+    ATL_CREATE_WND_DATA_ *cur = nullptr;
+    while (tt_peek_copy(&cur, pp, sizeof cur) && cur) {
+        ATL_CREATE_WND_DATA_ node{};
+        if (!tt_peek_copy(&node, cur, sizeof node)) break;
+        if (node.m_dwThreadID == tid) {
+            if (tt_mem_writable(pp, sizeof(*pp)) && tt_poke_copy(pp, &node.m_pNext, sizeof node.m_pNext))
+                res = node.m_pThis;
             break;
         }
-        pp = &(*pp)->m_pNext;
+        pp = &cur->m_pNext;
     }
+    cs_undo.end();
     atl_cs_leave(&pM->m_csWindowCreate);
     return res;
 }
@@ -2129,13 +2214,17 @@ static WINAPI HRESULT tt_AtlModuleRevokeClassObjects(ATL_MODULEW_ *pM)
 
 static WINAPI HRESULT tt_AtlModuleLoadTypeLib(ATL_MODULEW_ *pM, const WCHAR *lpszIndex, WCHAR **pbstrPath, ITypeLib_ **ppTypeLib)
 {
+    HINSTANCE hInstTL = nullptr;
     if (!pM || !pbstrPath || !ppTypeLib ||
-        !tt_mem_readable(pM, offsetof(ATL_MODULEW_, m_hInstTypeLib) + sizeof(pM->m_hInstTypeLib)) ||
+        !tt_peek_copy(&hInstTL, &pM->m_hInstTypeLib, sizeof hInstTL) ||
         !tt_mem_writable(pbstrPath, sizeof(*pbstrPath)) ||
         !tt_mem_writable(ppTypeLib, sizeof(*ppTypeLib)))
         return E_POINTER;
-    *pbstrPath = nullptr;
-    *ppTypeLib = nullptr;
+    WCHAR *null_bstr = nullptr;
+    ITypeLib_ *null_tl = nullptr;
+    if (!tt_poke_copy(pbstrPath, &null_bstr, sizeof null_bstr) ||
+        !tt_poke_copy(ppTypeLib, &null_tl, sizeof null_tl))
+        return E_POINTER;
     std::u16string idx_s;
     if (lpszIndex && !tt_read_guest_wstr(lpszIndex, idx_s, 4096, false))
         return E_INVALIDARG;
@@ -2145,16 +2234,30 @@ static WINAPI HRESULT tt_AtlModuleLoadTypeLib(ATL_MODULEW_ *pM, const WCHAR *lps
     auto gmf = (gmf_t)tt_cached_builtin(&gmf_s, "kernel32", "GetModuleFileNameW");
     auto ltl = (ltl_t)tt_cached_builtin(&ltl_s, "oleaut32", "LoadTypeLib");
     WCHAR path[MAX_PATH + 32] = {};
-    if (!gmf || !gmf(pM->m_hInstTypeLib, path, MAX_PATH)) { tt_set_last_error(0); return TYPE_E_CANTLOADLIBRARY_; }
+    if (!gmf || !gmf(hInstTL, path, MAX_PATH)) { tt_set_last_error(0); return TYPE_E_CANTLOADLIBRARY_; }
     std::u16string full((const char16_t *)path);
     if (!idx_s.empty()) full += idx_s;
-    HRESULT hr = ltl ? ltl((const WCHAR *)full.c_str(), ppTypeLib) : TYPE_E_CANTLOADLIBRARY_;
+    ITypeLib_ *tl = nullptr;
+    HRESULT hr = ltl ? ltl((const WCHAR *)full.c_str(), &tl) : TYPE_E_CANTLOADLIBRARY_;
     if (hr == S_OK) {
+        tt::UnwindUndo tl_u(tl, [](void *p) { if (p) tt::com_release_safe((ITypeLib_ *)p); });
         WCHAR *bstr = tt_SysAllocString((const WCHAR *)full.c_str());
-        if (!tt_poke_copy(pbstrPath, &bstr, sizeof bstr)) {
+        if (!tt_mem_writable(pbstrPath, sizeof(*pbstrPath)) ||
+            !tt_mem_writable(ppTypeLib, sizeof(*ppTypeLib)) ||
+            !tt_poke_copy(pbstrPath, &bstr, sizeof bstr)) {
             if (bstr) tt_SysFreeString(bstr);
+            tl_u.end();
+            if (tl) tt::com_release_safe(tl);
             return E_POINTER;
         }
+        if (!tt_poke_copy(ppTypeLib, &tl, sizeof tl)) {
+            (void)tt_poke_copy(pbstrPath, &null_bstr, sizeof null_bstr);
+            if (bstr) tt_SysFreeString(bstr);
+            tl_u.end();
+            if (tl) tt::com_release_safe(tl);
+            return E_POINTER;
+        }
+        tl_u.end();
     } else if (hr == TYPE_E_CANTLOADLIBRARY_) tt_set_last_error(0);
     return hr;
 }
@@ -2166,12 +2269,13 @@ static WINAPI HRESULT tt_AtlModuleRegisterTypeLib(ATL_MODULEW_ *pM, const WCHAR 
     ITypeLib_ *tl = nullptr;
     HRESULT hr = tt_AtlModuleLoadTypeLib(pM, lpszIndex, &bstr, &tl);
     if (hr < 0) return hr;
+    tt::CallRefs refs;
+    if (bstr) refs.hold(bstr, [](void *p) { tt_SysFreeString((WCHAR *)p); });
+    if (tl) refs.hold(tl, [](void *p) { tt::com_release_safe((ITypeLib_ *)p); });
     typedef HRESULT (WINAPI *rtl_t)(ITypeLib_ *, const WCHAR *, const WCHAR *);
     static void *rtl_s;
     auto rtl = (rtl_t)tt_cached_builtin(&rtl_s, "oleaut32", "RegisterTypeLib");
     if (rtl) hr = rtl(tl, bstr, nullptr);
-    if (tl) tl->Release();
-    if (bstr) tt_SysFreeString(bstr);
     return hr;
 }
 
@@ -2183,20 +2287,24 @@ static WINAPI HRESULT tt_AtlModuleUnRegisterTypeLib(ATL_MODULEW_ *pM, const WCHA
     ITypeLib_ *tl = nullptr;
     HRESULT hr = tt_AtlModuleLoadTypeLib(pM, lpszIndex, &bstr, &tl);
     if (hr < 0) return hr;
+    tt::CallRefs refs;
+    if (bstr) refs.hold(bstr, [](void *p) { tt_SysFreeString((WCHAR *)p); });
+    if (tl) refs.hold(tl, [](void *p) { tt::com_release_safe((ITypeLib_ *)p); });
     typedef HRESULT (WINAPI *urtl_t)(const GUID *, WORD, WORD, DWORD, int);
     static void *urtl_s;
     auto urtl = (urtl_t)tt_cached_builtin(&urtl_s, "oleaut32", "UnRegisterTypeLib");
-    void *raw_attr = nullptr;
     if (tl) {
-        hr = tl->GetLibAttr(&raw_attr);
+        if (!tt_probe_com_iface(tl, 13, true)) return E_FAIL;
+        void *raw_attr = nullptr;
+        { tt::AppCall app; hr = tl->GetLibAttr(&raw_attr); }
         if (hr >= 0 && raw_attr) {
-            const TLIBATTR_ *tla = (const TLIBATTR_ *)raw_attr;
-            hr = urtl ? urtl(&tla->guid, tla->wMajorVerNum, tla->wMinorVerNum, tla->lcid, tla->syskind) : E_FAIL;
-            tl->ReleaseTLibAttr(raw_attr);
+            TLIBATTR_ snap{};
+            bool ok_attr = tt_peek_copy(&snap, raw_attr, sizeof(snap));
+            { tt::AppCall app; tl->ReleaseTLibAttr(raw_attr); }
+            if (!ok_attr) return E_POINTER;
+            hr = urtl ? urtl(&snap.guid, snap.wMajorVerNum, snap.wMinorVerNum, snap.lcid, snap.syskind) : E_FAIL;
         }
-        tl->Release();
     }
-    if (bstr) tt_SysFreeString(bstr);
     return hr;
 }
 
@@ -2204,16 +2312,22 @@ static WINAPI DEVMODEA_ *tt_AtlDevModeW2A(DEVMODEA_ *lpDevModeA, const DEVMODEW_
 {
     if (!lpDevModeA || !lpDevModeW) return nullptr;
     const size_t min_w = offsetof(DEVMODEW_, dmFields);
-    if (!tt_mem_readable(lpDevModeW, min_w)) return nullptr;
-    const WORD size_w = lpDevModeW->dmSize;
-    const WORD extra = lpDevModeW->dmDriverExtra;
+    DEVMODEW_ src_w{};
+    if (!tt_peek_copy(&src_w, lpDevModeW, min_w)) return nullptr;
+    const WORD size_w = src_w.dmSize;
+    const WORD extra = src_w.dmDriverExtra;
     if (size_w < min_w) return nullptr;
     const size_t avail_w = std::min<size_t>(size_w, sizeof(DEVMODEW_));
-    if (!tt_mem_readable(lpDevModeW, avail_w)) return nullptr;
+    if (avail_w > min_w && !tt_peek_copy((BYTE *)&src_w + min_w, (const BYTE *)lpDevModeW + min_w, avail_w - min_w))
+        return nullptr;
     size_t src_end = 0;
     if (!tt::checked_add((size_t)size_w, (size_t)extra, &src_end)) return nullptr;
-    if (extra && !tt_mem_readable((const BYTE *)lpDevModeW + size_w, extra)) return nullptr;
-    const size_t form_end_w = offsetof(DEVMODEW_, dmFormName) + sizeof(lpDevModeW->dmFormName);
+    tt::TryBuf extra_buf;
+    if (extra) {
+        if (!extra_buf.resize(extra) || !tt_peek_copy(extra_buf.data(), (const BYTE *)lpDevModeW + size_w, extra))
+            return nullptr;
+    }
+    const size_t form_end_w = offsetof(DEVMODEW_, dmFormName) + sizeof(src_w.dmFormName);
     const size_t size_a = avail_w >= form_end_w ? avail_w - 64 : avail_w - 32;
     size_t dst_total = 0;
     if (!tt::checked_add(size_a, (size_t)extra, &dst_total) || !tt_mem_writable(lpDevModeA, dst_total))
@@ -2235,20 +2349,21 @@ static WINAPI DEVMODEA_ *tt_AtlDevModeW2A(DEVMODEA_ *lpDevModeA, const DEVMODEW_
         }
     };
 
-    memset(lpDevModeA, 0, size_a);
-    conv_name(lpDevModeW->dmDeviceName, lpDevModeA->dmDeviceName);
+    DEVMODEA_ dst_a{};
+    conv_name(src_w.dmDeviceName, dst_a.dmDeviceName);
     const size_t mid_len = std::min(avail_w, (size_t)offsetof(DEVMODEW_, dmFormName)) - offsetof(DEVMODEW_, dmSpecVersion);
-    memcpy(&lpDevModeA->dmSpecVersion, &lpDevModeW->dmSpecVersion, mid_len);
-    lpDevModeA->dmSize = (WORD)size_a;
-    lpDevModeA->dmDriverExtra = extra;
+    memcpy(&dst_a.dmSpecVersion, &src_w.dmSpecVersion, mid_len);
+    dst_a.dmSize = (WORD)size_a;
+    dst_a.dmDriverExtra = extra;
     if (avail_w >= form_end_w) {
-        conv_name(lpDevModeW->dmFormName, lpDevModeA->dmFormName);
+        conv_name(src_w.dmFormName, dst_a.dmFormName);
         const size_t tail_len = avail_w - offsetof(DEVMODEW_, dmLogPixels);
         if (tail_len)
-            memcpy(&lpDevModeA->dmLogPixels, &lpDevModeW->dmLogPixels, tail_len);
+            memcpy(&dst_a.dmLogPixels, &src_w.dmLogPixels, tail_len);
     }
-    if (extra)
-        memcpy((BYTE *)lpDevModeA + size_a, (const BYTE *)lpDevModeW + size_w, extra);
+    if (!tt_mem_writable(lpDevModeA, dst_total)) return nullptr;
+    if (!tt_poke_copy(lpDevModeA, &dst_a, size_a)) return nullptr;
+    if (extra && !tt_poke_copy((BYTE *)lpDevModeA + size_a, extra_buf.data(), extra)) return nullptr;
     return lpDevModeA;
 }
 
@@ -2483,11 +2598,18 @@ static WINAPI WORD tt_AtlModuleRegisterWndClassInfoW(ATL_MODULEW_ *pm, ATL_WNDCL
         !tt_mem_writable(wci, sizeof(*wci)) ||
         (pProc && !tt_mem_writable(pProc, sizeof(*pProc))))
         return 0;
-    if (!wci->m_atom) {
+    WORD atom = 0;
+    if (!tt_peek_copy(&atom, &wci->m_atom, sizeof atom)) return 0;
+    if (!atom) {
         tt::UnwindUndo cs_undo(nullptr, [](void *p) { if (p) atl_cs_leave((ATL_CS *)p); }, false);
         atl_cs_enter(&pm->m_csWindowCreate);
         cs_undo.held(&pm->m_csWindowCreate);
-        if (!wci->m_atom) {
+        ATL_WNDCLASSINFOW_ local_wci{};
+        HINSTANCE hInst = nullptr, hInstRes = nullptr;
+        bool ok = tt_peek_copy(&local_wci, wci, sizeof local_wci) &&
+                  tt_peek_copy(&hInst, &pm->m_hInst, sizeof hInst) &&
+                  tt_peek_copy(&hInstRes, &pm->m_hInstResource, sizeof hInstRes);
+        if (ok && !local_wci.m_atom) {
             typedef BOOL (WINAPI *gci_t)(HINSTANCE, const WCHAR *, WNDCLASSEXW_ *);
             typedef WORD (WINAPI *rcx_t)(const WNDCLASSEXW_ *);
             typedef HCURSOR (WINAPI *lc_t)(HINSTANCE, const WCHAR *);
@@ -2495,38 +2617,43 @@ static WINAPI WORD tt_AtlModuleRegisterWndClassInfoW(ATL_MODULEW_ *pm, ATL_WNDCL
             auto gci = (gci_t)tt_cached_builtin(&gci_s, "user32", "GetClassInfoExW");
             auto rcx = (rcx_t)tt_cached_builtin(&rcx_s, "user32", "RegisterClassExW");
             auto lc  = (lc_t)tt_cached_builtin(&lc_s, "user32", "LoadCursorW");
-            if (wci->m_lpszOrigName && gci) {
-                WNDPROC_ orig_proc = wci->m_wc.lpfnWndProc;
-                const WCHAR *orig_name = wci->m_wc.lpszClassName;
-                if (gci(nullptr, wci->m_lpszOrigName, &wci->m_wc)) {
-                    wci->pWndProc = wci->m_wc.lpfnWndProc;
-                    wci->m_wc.lpfnWndProc = orig_proc;
-                    wci->m_wc.lpszClassName = orig_name;
-                    wci->m_wc.style &= ~0x4000u /* CS_GLOBALCLASS */;
+            if (local_wci.m_lpszOrigName && gci) {
+                WNDPROC_ orig_proc = local_wci.m_wc.lpfnWndProc;
+                const WCHAR *orig_name = local_wci.m_wc.lpszClassName;
+                if (gci(nullptr, local_wci.m_lpszOrigName, &local_wci.m_wc)) {
+                    local_wci.pWndProc = local_wci.m_wc.lpfnWndProc;
+                    local_wci.m_wc.lpfnWndProc = orig_proc;
+                    local_wci.m_wc.lpszClassName = orig_name;
+                    local_wci.m_wc.style &= ~0x4000u /* CS_GLOBALCLASS */;
                 }
             }
-            wci->m_wc.hInstance = pm->m_hInst;
-            if (!wci->m_wc.lpszClassName) {
+            local_wci.m_wc.hInstance = hInst;
+            bool auto_name = false;
+            if (!local_wci.m_wc.lpszClassName) {
                 char tmp[32];
                 snprintf(tmp, sizeof(tmp), "ATL:%0*llX", (int)(sizeof(void *) * 2), (unsigned long long)(uintptr_t)&wci->m_wc);
-                size_t max_chars = sizeof(wci->m_szAutoName) / sizeof(WCHAR);
+                size_t max_chars = sizeof(local_wci.m_szAutoName) / sizeof(WCHAR);
                 size_t i = 0;
                 for (; i + 1 < max_chars && tmp[i]; i++)
-                    wci->m_szAutoName[i] = (WCHAR)(unsigned char)tmp[i];
-                wci->m_szAutoName[i] = 0;
-                wci->m_wc.lpszClassName = wci->m_szAutoName;
+                    local_wci.m_szAutoName[i] = (WCHAR)(unsigned char)tmp[i];
+                local_wci.m_szAutoName[i] = 0;
+                local_wci.m_wc.lpszClassName = local_wci.m_szAutoName;
+                auto_name = true;
             }
-            if (!wci->m_wc.hCursor && wci->m_lpszCursorID && lc)
-                wci->m_wc.hCursor = lc(wci->m_bSystemCursor ? nullptr : pm->m_hInstResource, wci->m_lpszCursorID);
-            if (!wci->m_wc.cbSize) wci->m_wc.cbSize = sizeof(WNDCLASSEXW_);
-            if (rcx) wci->m_atom = rcx(&wci->m_wc);
+            if (!local_wci.m_wc.hCursor && local_wci.m_lpszCursorID && lc)
+                local_wci.m_wc.hCursor = lc(local_wci.m_bSystemCursor ? nullptr : hInstRes, local_wci.m_lpszCursorID);
+            if (!local_wci.m_wc.cbSize) local_wci.m_wc.cbSize = sizeof(WNDCLASSEXW_);
+            if (rcx) local_wci.m_atom = rcx(&local_wci.m_wc);
+            if (auto_name) local_wci.m_wc.lpszClassName = wci->m_szAutoName;
+            if (tt_mem_writable(wci, sizeof(*wci)))
+                (void)tt_poke_copy(wci, &local_wci, sizeof local_wci);
         }
         cs_undo.end();
         atl_cs_leave(&pm->m_csWindowCreate);
     }
     WNDPROC_ wp = nullptr;
-    WORD atom = 0;
-    if (pProc && tt_peek_copy(&wp, &wci->pWndProc, sizeof wp) && wp)
+    atom = 0;
+    if (pProc && tt_peek_copy(&wp, &wci->pWndProc, sizeof wp) && wp && tt_mem_writable(pProc, sizeof(*pProc)))
         (void)tt_poke_copy(pProc, &wp, sizeof wp);
     (void)tt_peek_copy(&atom, &wci->m_atom, sizeof atom);
     return atom;
@@ -2539,11 +2666,18 @@ static WINAPI WORD tt_AtlModuleRegisterWndClassInfoA(ATL_MODULEW_ *pm, ATL_WNDCL
         !tt_mem_writable(wci, sizeof(*wci)) ||
         (pProc && !tt_mem_writable(pProc, sizeof(*pProc))))
         return 0;
-    if (!wci->m_atom) {
+    WORD atom = 0;
+    if (!tt_peek_copy(&atom, &wci->m_atom, sizeof atom)) return 0;
+    if (!atom) {
         tt::UnwindUndo cs_undo(nullptr, [](void *p) { if (p) atl_cs_leave((ATL_CS *)p); }, false);
         atl_cs_enter(&pm->m_csWindowCreate);
         cs_undo.held(&pm->m_csWindowCreate);
-        if (!wci->m_atom) {
+        ATL_WNDCLASSINFOA_ local_wci{};
+        HINSTANCE hInst = nullptr, hInstRes = nullptr;
+        bool ok = tt_peek_copy(&local_wci, wci, sizeof local_wci) &&
+                  tt_peek_copy(&hInst, &pm->m_hInst, sizeof hInst) &&
+                  tt_peek_copy(&hInstRes, &pm->m_hInstResource, sizeof hInstRes);
+        if (ok && !local_wci.m_atom) {
             typedef BOOL (WINAPI *gci_t)(HINSTANCE, const char *, WNDCLASSEXA_ *);
             typedef WORD (WINAPI *rcx_t)(const WNDCLASSEXA_ *);
             typedef HCURSOR (WINAPI *lc_t)(HINSTANCE, const char *);
@@ -2551,33 +2685,38 @@ static WINAPI WORD tt_AtlModuleRegisterWndClassInfoA(ATL_MODULEW_ *pm, ATL_WNDCL
             auto gci = (gci_t)tt_cached_builtin(&gci_s, "user32", "GetClassInfoExA");
             auto rcx = (rcx_t)tt_cached_builtin(&rcx_s, "user32", "RegisterClassExA");
             auto lc  = (lc_t)tt_cached_builtin(&lc_s, "user32", "LoadCursorA");
-            if (wci->m_lpszOrigName && gci) {
-                WNDPROC_ orig_proc = wci->m_wc.lpfnWndProc;
-                const char *orig_name = wci->m_wc.lpszClassName;
-                if (gci(nullptr, wci->m_lpszOrigName, &wci->m_wc)) {
-                    wci->pWndProc = wci->m_wc.lpfnWndProc;
-                    wci->m_wc.lpfnWndProc = orig_proc;
-                    wci->m_wc.lpszClassName = orig_name;
-                    wci->m_wc.style &= ~0x4000u;
+            if (local_wci.m_lpszOrigName && gci) {
+                WNDPROC_ orig_proc = local_wci.m_wc.lpfnWndProc;
+                const char *orig_name = local_wci.m_wc.lpszClassName;
+                if (gci(nullptr, local_wci.m_lpszOrigName, &local_wci.m_wc)) {
+                    local_wci.pWndProc = local_wci.m_wc.lpfnWndProc;
+                    local_wci.m_wc.lpfnWndProc = orig_proc;
+                    local_wci.m_wc.lpszClassName = orig_name;
+                    local_wci.m_wc.style &= ~0x4000u;
                 }
             }
-            wci->m_wc.hInstance = pm->m_hInst;
-            if (!wci->m_wc.lpszClassName) {
-                snprintf(wci->m_szAutoName, sizeof(wci->m_szAutoName), "ATL:%0*llX",
+            local_wci.m_wc.hInstance = hInst;
+            bool auto_name = false;
+            if (!local_wci.m_wc.lpszClassName) {
+                snprintf(local_wci.m_szAutoName, sizeof(local_wci.m_szAutoName), "ATL:%0*llX",
                          (int)(sizeof(void *) * 2), (unsigned long long)(uintptr_t)&wci->m_wc);
-                wci->m_wc.lpszClassName = wci->m_szAutoName;
+                local_wci.m_wc.lpszClassName = local_wci.m_szAutoName;
+                auto_name = true;
             }
-            if (!wci->m_wc.hCursor && wci->m_lpszCursorID && lc)
-                wci->m_wc.hCursor = lc(wci->m_bSystemCursor ? nullptr : pm->m_hInstResource, wci->m_lpszCursorID);
-            if (!wci->m_wc.cbSize) wci->m_wc.cbSize = sizeof(WNDCLASSEXA_);
-            if (rcx) wci->m_atom = rcx(&wci->m_wc);
+            if (!local_wci.m_wc.hCursor && local_wci.m_lpszCursorID && lc)
+                local_wci.m_wc.hCursor = lc(local_wci.m_bSystemCursor ? nullptr : hInstRes, local_wci.m_lpszCursorID);
+            if (!local_wci.m_wc.cbSize) local_wci.m_wc.cbSize = sizeof(WNDCLASSEXA_);
+            if (rcx) local_wci.m_atom = rcx(&local_wci.m_wc);
+            if (auto_name) local_wci.m_wc.lpszClassName = wci->m_szAutoName;
+            if (tt_mem_writable(wci, sizeof(*wci)))
+                (void)tt_poke_copy(wci, &local_wci, sizeof local_wci);
         }
         cs_undo.end();
         atl_cs_leave(&pm->m_csWindowCreate);
     }
     WNDPROC_ wp = nullptr;
-    WORD atom = 0;
-    if (pProc && tt_peek_copy(&wp, &wci->pWndProc, sizeof wp) && wp)
+    atom = 0;
+    if (pProc && tt_peek_copy(&wp, &wci->pWndProc, sizeof wp) && wp && tt_mem_writable(pProc, sizeof(*pProc)))
         (void)tt_poke_copy(pProc, &wp, sizeof wp);
     (void)tt_peek_copy(&atom, &wci->m_atom, sizeof atom);
     return atom;
@@ -2687,8 +2826,7 @@ static WINAPI HRESULT tt_AtlAxCreateControl(const WCHAR *lpszName, HWND hWnd, IS
 
 static WINAPI HRESULT tt_AtlAxGetControl(HWND hWnd, tt::IUnknown **pp)
 {
-    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-    *pp = nullptr;
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp)) || !tt_poke(pp, (tt::IUnknown *)nullptr)) return E_POINTER;
     if (!atl_is_window(hWnd)) {
         tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
         return E_FAIL;
@@ -2719,8 +2857,7 @@ static WINAPI HRESULT tt_AtlAxGetControl(HWND hWnd, tt::IUnknown **pp)
 
 static WINAPI HRESULT tt_AtlAxGetHost(HWND hWnd, tt::IUnknown **pp)
 {
-    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-    *pp = nullptr;
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp)) || !tt_poke(pp, (tt::IUnknown *)nullptr)) return E_POINTER;
     if (!atl_is_window(hWnd)) {
         tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
         return E_FAIL;
@@ -2735,11 +2872,18 @@ static WINAPI HRESULT tt_AtlAxGetHost(HWND hWnd, tt::IUnknown **pp)
         }
     }
     if (!host) return E_FAIL;
+    tt::UnwindUndo host_u(host, release_ax_node);
     tt::IUnknown *p = host->ptr;
-    p->AddRef();
-    *pp = p;
+    HRESULT hr = S_OK;
+    if (!tt::com_addref_safe(p)) {
+        hr = E_FAIL;
+    } else if (!tt_poke(pp, p)) {
+        tt::com_release_safe(p);
+        hr = E_POINTER;
+    }
+    host_u.end();
     host->release();
-    return S_OK;
+    return hr;
 }
 
 static WINAPI HWND tt_AtlAxCreateDialogW(HINSTANCE hInstance, const WCHAR *lpTemplateName, HWND hWndParent, DLGPROC_ lpDialogProc, LPARAM dwInitParam)

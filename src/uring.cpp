@@ -29,6 +29,9 @@
 #include "titania.h"
 #include "nt_io.h"
 #include "async_behind.h"
+#include "util/guest_copy.h"
+#include "util/keep_errno.h"
+#include "util/try_alloc.h"
 #include <errno.h>
 #include <linux/futex.h>
 #include <linux/io_uring.h>
@@ -39,8 +42,6 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
-#include <deque>
-#include <unordered_map>
 #include <vector>
 
 typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } OVERLAPPED_;
@@ -79,16 +80,25 @@ struct op {
     bool again = false;              /* the kernel ended it with ECANCELED though nobody cancelled it: submitted again by the reaper, once
                                       * (it could start no thread for IOSQE_ASYNC, or the thread that submitted the poll has ended) */
     ring *r = nullptr;               /* the ring it was queued on: its cancel goes there too */
-    op *next = nullptr, **link = nullptr;   /* R.by_obj (R.pending_lock) */
+    op *next = nullptr, **link = nullptr;         /* R.by_obj (R.pending_lock) */
+    op *id_next = nullptr, **id_link = nullptr;   /* R.by_id (R.pending_lock) */
+    op *all_next = nullptr, **all_link = nullptr; /* R.all_head (R.pending_lock) */
     /* readiness requests of one object for the same events, in the order they were made: only the first (no `ahead`) polls, the
      * next has its turn when it has ended (rings[0].pending_lock). Bug: all polled, the kernel wakes the newest poll first, and so the
      * second of two pending reads of a pipe got the first data. */
     op *ahead = nullptr, *behind = nullptr;
 };
+struct cqe_queue {
+    std::vector<io_uring_cqe> buf;
+    size_t head = 0;
+    bool empty() const noexcept { return head == buf.size(); }
+    const io_uring_cqe &front() const noexcept { return buf[head]; }
+    void pop_front() noexcept { if (++head == buf.size()) { buf.clear(); head = 0; } }
+};
 /* The kernel runs a submission under the ring's own lock and one thread takes a ring's completions, so one ring did
  * not scale (8 threads read no faster than 1). A thread's file requests always use the same ring; each is set up at
  * its first use. Readiness polls all use the first: with two threads taking them, a later read of a pipe could
- * overtake an earlier one. Each ring owns its own pending_lock/map/by_obj so the 4 rings never serialize on a global map. */
+ * overtake an earlier one. Each ring owns its own pending_lock/tables so the 4 rings never serialize on a global map. */
 struct alignas(64) ring {
     pthread_mutex_t sq_lock = PTHREAD_MUTEX_INITIALIZER;   /* setup, SQ ring, SYS_io_uring_enter */
     int state = 0;             /* 0 untried, 1 ready, -1 unavailable */
@@ -103,11 +113,12 @@ struct alignas(64) ring {
     uint64_t fin_issuer = 0;
     bool fin_file = false;     /* a transfer of a file, not a readiness request */
     short fin_events = 0;      /* a readiness request's, atomic: until its completion can be seen */
-    /* per-ring pending table (never nested with sq_lock or another ring's pending_lock) */
+    /* per-ring pending table (never nested with sq_lock or another ring's pending_lock); intrusive so insert/erase never allocate */
     alignas(64) pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
-    std::unordered_map<uint64_t, op *> pending;   /* by op id: each completion finds its op in O(1) */
     uint64_t next_op_id = 0;
-    op *by_obj[256] = {};   /* requests of this ring in lists by object address, newest first */
+    op *all_head = nullptr;
+    op *by_id[1024] = {};      /* by op id (id & 1023): each completion finds its op in O(1), zero heap alloc */
+    op *by_obj[256] = {};      /* requests of this ring in lists by object address, newest first */
 };
 static_assert(alignof(ring) >= 64 && (sizeof(ring) % 64) == 0);
 enum { RINGS = 4 };
@@ -121,6 +132,7 @@ bool wfail_hook;           /* TITANIA_IO_URING=wfail + TITANIA_TEST_HOOKS=1: a w
 uint64_t page_size = 4096;
 inline size_t obj_bucket(const tt_object *o) { uintptr_t p = (uintptr_t)o; return (size_t)((p >> 5 ^ p >> 13) & 255u); }
 inline op **obj_list(ring &R, const tt_object *o) { return &R.by_obj[obj_bucket(o)]; }
+inline op **id_list(ring &R, uint64_t id) { return &R.by_id[id & 1023u]; }
 struct alignas(64) poll_bucket { uint32_t cnt[2]; };   /* atomic: readiness requests (read/write) per bucket; padded against false sharing */
 static_assert(alignof(poll_bucket) >= 64 && (sizeof(poll_bucket) % 64) == 0);
 poll_bucket polls[256];
@@ -130,7 +142,12 @@ void add_pending_locked(ring &R, op *x)
 {
     if (!++R.next_op_id) ++R.next_op_id;
     x->id = R.next_op_id;
-    R.pending.emplace(x->id, x);
+    x->id_link = id_list(R, x->id);
+    if ((x->id_next = *x->id_link)) x->id_next->id_link = &x->id_next;
+    *x->id_link = x;
+    x->all_link = &R.all_head;
+    if ((x->all_next = R.all_head)) x->all_next->all_link = &x->all_next;
+    R.all_head = x;
     x->link = obj_list(R, x->o);
     if ((x->next = *x->link)) x->next->link = &x->next;
     *x->link = x;
@@ -138,10 +155,17 @@ void add_pending_locked(ring &R, op *x)
         for (op *p = x->next; p; p = p->next)
             if (p->o == x->o && p->ready == x->ready && p->events == x->events) { x->ahead = p; p->behind = x; break; }
 }
+op *find_pending_locked(ring &R, uint64_t id)
+{
+    for (op *x = *id_list(R, id); x; x = x->id_next)
+        if (x->id == id) return x;
+    return nullptr;
+}
 /* the readiness request whose turn it is now, for the caller to start (a cancelled one ends by itself: tt_uring_cancel) */
 op *erase_pending_locked(ring &R, op *x)
 {
-    R.pending.erase(x->id);
+    if ((*x->id_link = x->id_next)) x->id_next->id_link = x->id_link;
+    if ((*x->all_link = x->all_next)) x->all_next->all_link = x->all_link;
     if ((*x->link = x->next)) x->next->link = x->link;
     if (x->ahead) x->ahead->behind = x->behind;
     if (!x->behind) return nullptr;
@@ -151,7 +175,7 @@ op *erase_pending_locked(ring &R, op *x)
 /* f(request) for those in the object's list on ring R, which may hold others too (NULL: for all), until it returns true */
 template <typename F> bool any_pending_locked(ring &R, const tt_object *o, F f)
 {
-    if (!o) { for (auto &kv : R.pending) if (f(kv.second)) return true; return false; }
+    if (!o) { for (op *x = R.all_head; x; x = x->all_next) if (f(x)) return true; return false; }
     for (op *x = *obj_list(R, o); x; x = x->next) if (f(x)) return true;
     return false;
 }
@@ -178,16 +202,20 @@ void uring_inflight_end(op *x)
         tt_thread_unref(th);
     }
 }
-void drain_cqes(ring &R, std::deque<io_uring_cqe> &out)
+void drain_cqes(ring &R, cqe_queue &out)
 {
     unsigned head = *R.cq_head, tail = __atomic_load_n(R.cq_tail, __ATOMIC_ACQUIRE);
     if (head == tail) return;
-    for (; head != tail; head++) out.push_back(R.cqes[head & R.cq_mask]);
+    if (out.head == out.buf.size()) { out.buf.clear(); out.head = 0; }
+    size_t cnt = (size_t)(tail - head), want = 0;
+    if (__builtin_add_overflow(out.buf.size(), cnt, &want) || !tt::try_vec_grow(out.buf, want)) return;
+    for (; head != tail; head++) out.buf.push_back(R.cqes[head & R.cq_mask]);
     __atomic_store_n(R.cq_head, head, __ATOMIC_RELEASE);
 }
 
 int setup_locked(ring &R)
 {
+    tt::KeepErrno keep_errno;
     int cur = __atomic_load_n(&R.state, __ATOMIC_RELAXED);
     if (cur) return cur;
     auto fail = [&R]() { __atomic_store_n(&R.state, -1, __ATOMIC_RELEASE); return -1; };
@@ -312,13 +340,22 @@ constexpr uint8_t FILE_IN_MEMORY = 0x80;
  * 4854 -> 4139. Eight reads of 64 KB at once took 1.9 ms instead of 1.0 that way, so shorter ones stay as they are. */
 constexpr DWORD LONG_READ = 256u << 10;
 
+inline void submit_backoff_sleep(void)
+{
+    tt::KeepErrno keep_errno;
+    tt_nosuspend_enter();
+    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    usleep(50);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    tt_nosuspend_leave();
+}
 enum submit_res { SUBMIT_OK = 0, SUBMIT_ERR = 1, SUBMIT_CANCELLED = 2 };
 /* R.sq_lock held on entry and exit (pending_lock NOT held): queue one SQE and submit it. Temporarily unlocks
  * sq_lock across EAGAIN/EBUSY backoff so tt_uring_reaper can drain CQEs without AB-BA deadlock; rolls back
  * *R.sq_tail + neutralizes SQE if io_uring_enter fails before consumption so a freed op is never submitted later.
  * addr is uint64_t so 64-bit op ids are preserved on i386 for IORING_OP_ASYNC_CANCEL. */
 submit_res submit_locked(ring &R, uint8_t opcode, int fd, uint64_t addr, unsigned len, uint64_t off, uint64_t user,
-                         unsigned poll_events = 0, op *tracked = nullptr, std::deque<io_uring_cqe> *reaper_cqes = nullptr)
+                         unsigned poll_events = 0, op *tracked = nullptr, cqe_queue *reaper_cqes = nullptr)
 {
     for (;;) {
         if (tracked && __atomic_load_n(&tracked->cancelled, __ATOMIC_ACQUIRE)) return SUBMIT_CANCELLED;
@@ -329,7 +366,7 @@ submit_res submit_locked(ring &R, uint8_t opcode, int fd, uint64_t addr, unsigne
                 (void)syscall(SYS_io_uring_enter, R.fd, 0, 0, IORING_ENTER_GETEVENTS, NULL, 0);
                 drain_cqes(R, *reaper_cqes);
             }
-            usleep(50);
+            submit_backoff_sleep();
             pthread_mutex_lock(&R.sq_lock);
             continue;
         }
@@ -357,7 +394,7 @@ submit_res submit_locked(ring &R, uint8_t opcode, int fd, uint64_t addr, unsigne
                 (void)syscall(SYS_io_uring_enter, R.fd, 0, 0, IORING_ENTER_GETEVENTS, NULL, 0);
                 drain_cqes(R, *reaper_cqes);
             }
-            usleep(50);
+            submit_backoff_sleep();
             pthread_mutex_lock(&R.sq_lock);
             continue;
         }
@@ -399,7 +436,7 @@ void *tt_uring_reaper(void *arg)
 {
     ring &R = *(ring *)arg;
     pthread_setname_np(pthread_self(), "tt-io_uring");
-    std::deque<io_uring_cqe> cqe_buf;
+    cqe_queue cqe_buf;
     for (;;) {
         drain_cqes(R, cqe_buf);
         if (cqe_buf.empty()) {
@@ -417,9 +454,7 @@ void *tt_uring_reaper(void *arg)
             bool cancelled = false;
             {
                 tt::ScopedLock l(R.pending_lock);
-                auto it = R.pending.find(c.user_data);
-                if (it != R.pending.end()) {
-                    x = it->second;
+                if ((x = find_pending_locked(R, c.user_data))) {
                     R.fin_ov = x->ov; R.fin_issuer = x->issuer; R.fin_file = !x->ready;
                     __atomic_store_n(&R.fin_events, x->events, __ATOMIC_RELAXED);
                     __atomic_store_n(&R.fin_o, x->o, __ATOMIC_RELEASE);
@@ -588,7 +623,7 @@ void *tt_uring_reaper(void *arg)
 [[gnu::noinline, gnu::cold]] static int refused(DWORD *done)
 {
     tt_set_last_error(tt_errno_to_win(errno));
-    if (done) *done = 0;
+    if (done) (void)tt_poke(done, (DWORD)0);
     return 0;
 }
 
@@ -597,10 +632,17 @@ void *tt_uring_reaper(void *arg)
  * now, error set), -1 (pending: ERROR_IO_PENDING set), -2 (no io_uring, or a write to the end of the file: use the old path). */
 int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool write, DWORD *done, completion_t apc)
 {
+    tt::KeepErrno keep_errno;
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     if (!ring_ready(rings[0])) return -2;
     int fd = o->u.file.fd;
-    uint64_t off = (uint64_t)ov->OffsetHigh << 32 | ov->Offset;
+    DWORD offs[2] = {};
+    if (!tt_peek_copy(offs, &ov->Offset, sizeof offs)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        if (done) (void)tt_poke(done, (DWORD)0);
+        return 0;
+    }
+    uint64_t off = ((uint64_t)offs[1] << 32) | offs[0];
     /* FILE_WRITE_TO_END_OF_FILE: the caller's atomic RWF_APPEND write, done at once as Windows completes extending
      * writes (bug: pwritev2's -1 wrote at the fd position; then fstat + pwrite lost concurrent records) */
     if (write && off == UINT64_MAX) return -2;
@@ -660,7 +702,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     }
     if (r >= 0) {
         DWORD status = (r == 0 && n && !write) ? ST_END_OF_FILE : 0;
-        if (done) *done = (DWORD)r;
+        if (done) (void)tt_poke(done, (DWORD)r);
         op x = { o, ov, h, n, write, apc, tt_current() };
         if (status) {   /* at the end of the file: pending, completing with STATUS_END_OF_FILE (Windows 8+) */
             finish(&x, status, 0);
@@ -672,19 +714,24 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
          * that returned TRUE at once and then its completion packet again, and freed its request twice */
         extern bool tt_is_nt_req(const void *p);
         /* shortcut: !o->port for Win32 ReadFile keeps existing tests/iocp.c:448,459 passing until updated for Win11 pending ReadFile on IOCP files */
-        if (o->u.file.unbuffered || (!write && (tt_is_nt_req(ovp) || !o->port) && (n == 0 || (r > 0 && (DWORD)r < n)))) { if (done) *done = 0; finish(&x, 0, (DWORD)r); tt_set_last_error(997 /* ERROR_IO_PENDING */); return -1; }
+        if (o->u.file.unbuffered || (!write && (tt_is_nt_req(ovp) || !o->port) && (n == 0 || (r > 0 && (DWORD)r < n)))) { if (done) (void)tt_poke(done, (DWORD)0); finish(&x, 0, (DWORD)r); tt_set_last_error(997 /* ERROR_IO_PENDING */); return -1; }
         if (apc) finish(&x, 0, (DWORD)r); else tt_overlapped_complete(o, ov, 0, (DWORD)r, true);
         return 1;
     }
     if (errno != EAGAIN) return refused(done);
     op *x = new (std::nothrow) op{ o, ov, h, n, write, apc, tt_current() };
-    if (!x) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (done) *done = 0; return 0; }
+    if (!x) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (done) (void)tt_poke(done, (DWORD)0); return 0; }
+    if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
+        delete x;
+        tt_set_last_error(ERROR_NOACCESS);
+        if (done) (void)tt_poke(done, (DWORD)0);
+        return 0;
+    }
     if (apc) tt_thread_pin(tt_current());   /* the APC goes to it later, whenever the request completes */
     ring *R = my_ring();   /* only now: what the page cache answers needs no ring and thread of its own */
     x->r = R; x->fd = fd; x->buf = (char *)buf; x->off = off; x->got = got;
     x->issuer_th = tt_current_or_null();
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     {
         void *hev = nullptr;
         bool evless = !tt_is_nt_req(ov) && (!tt_peek_ptr(&ov->hEvent, &hev) || !((uintptr_t)hev & ~(uintptr_t)1)) &&
@@ -735,7 +782,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     } else if (sr == SUBMIT_ERR) {
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("uring: rw submit failed fd=%d write=%d -> STATUS_INSUFFICIENT_RESOURCES\n", fd, (int)write);
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+        (void)tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);
         tt_ov_wake_if_needed(ov);
         clear_busy(x);
         uring_inflight_end(x);
@@ -744,7 +791,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
-    if (done) *done = 0;
+    if (done) (void)tt_poke(done, (DWORD)0);
     tt_set_last_error(997 /* ERROR_IO_PENDING */);
     return -1;
 }
@@ -759,6 +806,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
                    bool (*ready)(void *, int, DWORD *, DWORD *), void (*done)(void *), void *ctx,
                    uint64_t issuer_override = 0, tt_thread *issuer_th = nullptr, bool untried = false)
 {
+    tt::KeepErrno keep_errno;
     if (!ring_ready(rings[0])) return false;
     ring *R = rings;
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
@@ -833,6 +881,7 @@ bool tt_uring_queued(const tt_object *o, bool write)
 {
     const short events = write ? POLLOUT : POLLIN;
     if (!__atomic_load_n(&polls[obj_bucket(o)].cnt[write], __ATOMIC_ACQUIRE)) return false;
+    tt::KeepErrno keep_errno;
     for (int looks = 0;; looks++) {
         {
             tt::ScopedLock l(rings[0].pending_lock);
@@ -871,27 +920,39 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only, DWORD st
 {
     (void)h;
     if (__atomic_load_n(&rings[0].state, __ATOMIC_ACQUIRE) <= 0) return false;
+    tt::KeepErrno keep_errno;
     struct found { ring *r; uint64_t id; bool waits; };
-    std::vector<found> ids;
+    constexpr size_t BATCH_MAX = 64;
+    found batch[BATCH_MAX];
+    bool any = false;
     for (ring &R : rings) {
         if (__atomic_load_n(&R.state, __ATOMIC_ACQUIRE) <= 0) continue;
-        tt::ScopedLock l(R.pending_lock);
-        any_pending_locked(R, o, [&](op *x) {
-            if ((!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE) &&
-                !(status == ST_PIPE_BROKEN && x->events == POLLOUT)) {
-                __atomic_store_n(&x->cancel_status, status, __ATOMIC_RELAXED);   /* published by the release below */
-                __atomic_store_n(&x->cancelled, true, __ATOMIC_RELEASE);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
-                ids.push_back({ x->r, x->id, x->ahead != nullptr });
+        for (;;) {
+            size_t n = 0;
+            {
+                tt::ScopedLock l(R.pending_lock);
+                any_pending_locked(R, o, [&](op *x) {
+                    if ((!o || x->o == o) && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE) &&
+                        !(status == ST_PIPE_BROKEN && x->events == POLLOUT)) {
+                        __atomic_store_n(&x->cancel_status, status, __ATOMIC_RELAXED);   /* published by the release below */
+                        __atomic_store_n(&x->cancelled, true, __ATOMIC_RELEASE);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
+                        batch[n++] = { x->r, x->id, x->ahead != nullptr };
+                        if (n == BATCH_MAX) return true;
+                    }
+                    return false;
+                });
             }
-            return false;
-        });
+            if (!n) break;
+            any = true;
+            for (size_t i = 0; i < n; i++) {
+                tt::ScopedLock l(batch[i].r->sq_lock);
+                if (batch[i].waits) submit_locked(*batch[i].r, IORING_OP_NOP, -1, 0, 0, 0, batch[i].id);   /* it has no poll yet: this wakes the reaper for it */
+                else submit_locked(*batch[i].r, IORING_OP_ASYNC_CANCEL, -1, batch[i].id, 0, 0, 0);
+            }
+            if (n < BATCH_MAX) break;
+        }
     }
-    for (auto &[R, id, waits] : ids) {
-        tt::ScopedLock l(R->sq_lock);
-        if (waits) submit_locked(*R, IORING_OP_NOP, -1, 0, 0, 0, id);   /* it has no poll yet: this wakes the reaper for it */
-        else submit_locked(*R, IORING_OP_ASYNC_CANCEL, -1, id, 0, 0, 0);
-    }
-    return !ids.empty();
+    return any;
 }
 
 /* test hook (TITANIA_TEST_HOOKS=1): how many requests of the file are under way, and how many a CancelIoEx of it goes through
@@ -908,7 +969,7 @@ static WINAPI int tt_TitaniaTestFileRequests(HANDLE h, DWORD *visited)
         tt::ScopedLock l(R.pending_lock);
         any_pending_locked(R, o.get(), [&](op *x) { all++; own += x->o == o.get(); return false; });
     }
-    *visited = all;
+    if (!tt_poke(visited, all)) return -1;
     return own;
 }
 TT_EXPORTS("kernel32", uring_testhooks, TT_X(TitaniaTestFileRequests))
