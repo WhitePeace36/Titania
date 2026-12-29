@@ -3371,26 +3371,29 @@ static void thread_create_sd_unwind(void *p)
 {
     if (!p) return;
     auto *rn = (tt_retire_obj_node *)p;
-    if (rn->obj) thread_create_sd_kill_locked(rn->obj);
+    if (tt_object *o = __atomic_load_n(&rn->obj, __ATOMIC_ACQUIRE))
+        thread_create_sd_kill_locked(o);
     tt_retire_obj_at_end(rn);
 }
 struct ThreadCreateSdGuard {
     tt_retire_obj_node *rn = nullptr;
     tt::UnwindUndo undo;
     [[gnu::always_inline]] explicit ThreadCreateSdGuard(tt_retire_obj_node *n)
-        : rn(n), undo((void *)nullptr, thread_create_sd_unwind, /*at_end=*/true) {}
+        : rn(n), undo(n, thread_create_sd_unwind, /*at_end=*/true) {}
     [[gnu::always_inline]] void arm(tt_object *o)
     {
-        if (rn) {
-            __atomic_store_n(&rn->obj, o, __ATOMIC_RELEASE);
-            undo.held(rn);
-        }
+        if (rn) __atomic_store_n(&rn->obj, o, __ATOMIC_RELEASE);
     }
-    [[gnu::always_inline]] void disarm_under_nosuspend() { undo.end(); }
+    [[gnu::always_inline]] void disarm_under_nosuspend()
+    {
+        if (rn) __atomic_store_n(&rn->obj, (tt_object *)nullptr, __ATOMIC_RELEASE);
+    }
     [[gnu::always_inline]] ~ThreadCreateSdGuard()
     {
+        tt_nosuspend_enter();
         undo.end();
         if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
+        tt_nosuspend_leave();
     }
     ThreadCreateSdGuard(const ThreadCreateSdGuard &) = delete;
     ThreadCreateSdGuard &operator=(const ThreadCreateSdGuard &) = delete;
@@ -3580,9 +3583,9 @@ static HANDLE thread_create_nt_body(SIZE_T commit_req, SIZE_T reserve_req, ULONG
         if (!h) {
             thread_create_sd_kill_locked(o);
             __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* pin (creator's ref still >= 1) */
+            tt_object_release(o);   /* creator's ref */
             if (sd_guard) sd_guard->disarm_under_nosuspend();
             tt_nosuspend_leave();
-            tt_object_release(o);   /* creator's ref */
             return fail(ERROR_NOT_ENOUGH_MEMORY);
         }
         if (hold_for_sd) {
@@ -3597,9 +3600,9 @@ static HANDLE thread_create_nt_body(SIZE_T commit_req, SIZE_T reserve_req, ULONG
                 tt_futex_wake(&t->resume_futex, 1);
             }
         }
+        tt_object_release(o);   /* pin */
         if (sd_guard) sd_guard->disarm_under_nosuspend();
         tt_nosuspend_leave();
-        tt_object_release(o);   /* pin */
         if (tid) *tid = bound_tid;
     } else if (tid) {
         *tid = tt_thread_id(t);
