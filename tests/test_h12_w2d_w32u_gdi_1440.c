@@ -315,8 +315,8 @@ static void test_h12g15_polypoly_and_allocs(HMODULE w32)
 
     SetLastError(0);
     HBRUSH bad_br = pDibB(&dib, DIB_RGB_COLORS, (64u << 20) + 16u, FALSE, FALSE, NULL);
-    CHECK(bad_br == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
-          "NtGdiCreateDIBBrush >64MiB must fail with ERROR_NOT_ENOUGH_MEMORY (br=%p err=%lu)",
+    CHECK(bad_br == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+          "NtGdiCreateDIBBrush unmapped >64MiB tail must fail with ERROR_INVALID_PARAMETER (br=%p err=%lu)",
           (void *)bad_br, GetLastError());
 
     /* Review regression: truncated packed DIBs must never over-read snap.fixed (stack) or snap.heap */

@@ -68,6 +68,7 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/known_wait.h"
 #include "util/win_id.h"
 #include "util/guest_probe.h"
+#include "util/keep_errno.h"
 #include "util/read_once.h"
 #include "util/unwind_undo.h"
 #include "security_internal.h"
@@ -164,36 +165,54 @@ bool probe_multi_sz_w(const WCHAR *p, std::string &out)
 {
     out.clear();
     if (!p) return true;
-    size_t rem = 65536;
-    while (rem > 0) {
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(p, rem, &len)) return false;
-        if (len == 0) return true;
-        std::u16string seg(len, 0);
-        memcpy(&seg[0], p, len * sizeof(WCHAR));
-        out += w8((const WCHAR *)seg.c_str(), (int)len) + ";";
-        if (len + 1 >= rem) return false;
-        p += len + 1;
-        rem -= len + 1;
+    std::u16string seg;
+    for (;;) {
+        if (!tt_peek_guest_wstr(p, seg, false)) { out.clear(); return false; }
+        if (seg.empty()) return true;
+        if (seg.size() > (size_t)INT_MAX) { out.clear(); return false; }
+        char *s = tt_w2u((const WCHAR *)seg.c_str(), (int)seg.size());
+        if (!s) { out.clear(); return false; }
+        size_t slen = strlen(s), need = 0;
+        if (!tt::checked_add(out.size(), slen, &need) ||
+            !tt::checked_add(need, (size_t)1u, &need) ||
+            !tt::try_str_reserve(out, need)) {
+            free(s);
+            out.clear();
+            return false;
+        }
+        out.append(s, slen);
+        out.push_back(';');
+        free(s);
+        size_t step_bytes = 0;
+        if (!tt::checked_add(seg.size(), (size_t)1u, &step_bytes) ||
+            !tt::checked_mul(step_bytes, sizeof(WCHAR), &step_bytes) ||
+            (uintptr_t)p > UINTPTR_MAX - step_bytes) { out.clear(); return false; }
+        p = (const WCHAR *)((const uint8_t *)p + step_bytes);
     }
-    return false;
 }
 bool probe_multi_sz_a(const char *p, std::string &out)
 {
     out.clear();
     if (!p) return true;
-    size_t rem = 65536;
-    while (rem > 0) {
-        size_t len = 0;
-        if (!tt_safe_cstrnlen(p, rem, &len)) return false;
-        if (len == 0) return true;
-        std::string seg(p, len);
-        out += a8(seg.c_str()) + ";";
-        if (len + 1 >= rem) return false;
-        p += len + 1;
-        rem -= len + 1;
+    std::string seg;
+    for (;;) {
+        if (!tt_peek_guest_astr(p, seg, false)) { out.clear(); return false; }
+        if (seg.empty()) return true;
+        if (seg.size() > (size_t)INT_MAX) { out.clear(); return false; }
+        tt::AU u(seg.c_str());
+        const char *u8 = u.c_str();
+        if (!u8) { out.clear(); return false; }
+        size_t ulen = strlen(u8), need = 0;
+        if (!tt::checked_add(out.size(), ulen, &need) ||
+            !tt::checked_add(need, (size_t)1u, &need) ||
+            !tt::try_str_reserve(out, need)) { out.clear(); return false; }
+        out.append(u8, ulen);
+        out.push_back(';');
+        size_t step = 0;
+        if (!tt::checked_add(seg.size(), (size_t)1u, &step) ||
+            (uintptr_t)p > UINTPTR_MAX - step) { out.clear(); return false; }
+        p += step;
     }
-    return false;
 }
 std::string ua(const std::string &u) { tt::UA a(u.c_str()); return a.c_str(); }
 std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
@@ -2332,7 +2351,13 @@ static bool demand_start_raw(const char *name, const char *args_data, size_t arg
         int pfd = (int)syscall(SYS_pidfd_open, pid, 0);
         for (uint64_t end = now_ms() + 30000;;) {   /* (it writes its state right after it serves) */
             if (running()) { ok = true; break; }
-            int ws; if (waitpid(pid, &ws, WNOHANG)) { pid = 0; break; }   /* it ended (another one serves, or it failed); -1: the program's own wait() took it */
+            int ws;
+            pid_t wr;
+            {
+                tt::KeepErrno keep_errno;
+                do { wr = waitpid(pid, &ws, WNOHANG); } while (wr < 0 && errno == EINTR);
+            }
+            if (wr != 0) { pid = 0; break; }   /* it ended (another one serves, or it failed); -1/ECHILD: another wait() took it */
             uint64_t now = now_ms();
             if (now >= end) break;
             w.wait({ { pfd, POLLIN, 0 } }, (int)std::min<uint64_t>(end - now, pfd < 0 ? 50 : 30000));   /* (no descriptor left: look) */
@@ -3189,8 +3214,27 @@ struct failure_watch {
             }
             config c;
             if (!load_config(s.name, c)) continue;
-            std::string cmd = c.fail_command;   /* "%1%": the number of failures ("/fail=%1%", as Windows' services console writes it) */
-            for (size_t p = 0; (p = cmd.find("%1%", p)) != std::string::npos;) cmd.replace(p, 3, std::to_string(s.count));
+            std::string cmd;   /* "%1%": the number of failures ("/fail=%1%", as Windows' services console writes it) */
+            const std::string &src = c.fail_command;
+            const std::string cnt = std::to_string(s.count);
+            size_t from = 0, p;
+            bool oom = false;
+            while ((p = src.find("%1%", from)) != std::string::npos) {
+                size_t need = 0;
+                if (!tt::checked_add(cmd.size(), p - from, &need) || !tt::checked_add(need, cnt.size(), &need) ||
+                    !tt::try_str_reserve(cmd, need)) { oom = true; break; }
+                cmd.append(src, from, p - from);
+                cmd.append(cnt);
+                from = p + 3;
+            }
+            if (!oom) {
+                size_t need = 0;
+                if (!tt::checked_add(cmd.size(), src.size() - from, &need) || !tt::try_str_reserve(cmd, need))
+                    oom = true;
+                else
+                    cmd.append(src, from, src.size() - from);
+            }
+            if (oom) continue;
             if (s.act.type == 3 && cmd.empty()) continue;
             dispatch_job(s.name, cmd, s.act.type);
         }
@@ -3947,6 +3991,21 @@ struct ResumeSlot { std::string last; uint32_t refs; };
 static pthread_mutex_t g_resume_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<DWORD, ResumeSlot> g_resume;
 static uint16_t g_resume_tag = 0;   /* advances on retire (1..0xFFFF) so retired handles are not immediately reused */
+template <typename Map>
+static bool svc_map_insert_oom_ok(const Map &m, size_t extra = 0)
+{
+    size_t need = sizeof(typename Map::value_type) + 64u;
+    if (!tt::checked_add(need, extra, &need)) return false;
+    size_t next_sz = 0;
+    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= m.bucket_count()) {
+        size_t nb = std::max<size_t>(m.bucket_count(), (size_t)16u);
+        size_t bbytes = 0;
+        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 static DWORD resume_handle(DWORD pos, const std::string &last)
 {
     tt::ScopedLock l(g_resume_lock);
@@ -3966,17 +4025,8 @@ static DWORD resume_handle(DWORD pos, const std::string &last)
         if (next == start_h) return start_h;
         h = next;
     }
-    size_t bbytes = 0, base = 0, probe = 0;
-    if (g_resume.size() + 1 >= g_resume.bucket_count()) {
-        size_t nb = 0;
-        if (!tt::checked_mul(g_resume.bucket_count(), (size_t)2u, &nb) ||
-            !tt::checked_add(nb, (size_t)16u, &nb) ||
-            !tt::checked_mul(nb, sizeof(void *), &bbytes))
-            return h;
-    }
-    if (tt::checked_add((size_t)64u, last.size(), &base) &&
-        tt::checked_add(base, bbytes, &probe) &&
-        tt::try_alloc_probe(probe))
+    size_t extra = 0;
+    if (tt::checked_add(last.size(), (size_t)1u, &extra) && svc_map_insert_oom_ok(g_resume, extra))
         g_resume.emplace(h, ResumeSlot{ last, 1u });
     return h;
 }
@@ -4704,7 +4754,7 @@ struct SvcWatch {
     tt_object *th_obj;
     bool wide;
 };
-std::vector<SvcWatch> g_svc_watches;
+std::unordered_map<svc_handle *, SvcWatch> g_svc_watches;
 uint64_t g_svc_watch_id;
 bool g_svc_watcher_running = false;
 int g_svc_kick = -1;   /* eventfd: wakes the watcher; made with the first watch, never closed */
@@ -4732,13 +4782,10 @@ DWORD svc_state_bit(DWORD state)
 
 void cancel_svc_watches_locked(svc_handle *sh)
 {
-    for (size_t i = 0; i < g_svc_watches.size();) {
-        if (g_svc_watches[i].sh == sh) {
-            tt_object_release(g_svc_watches[i].th_obj);
-            g_svc_watches.erase(g_svc_watches.begin() + (long)i);
-        } else {
-            i++;
-        }
+    auto it = g_svc_watches.find(sh);
+    if (it != g_svc_watches.end()) {
+        tt_object_release(it->second.th_obj);
+        g_svc_watches.erase(it);
     }
 }
 
@@ -4826,17 +4873,22 @@ void *svc_watch_thread(void *)
         std::vector<Seen> seen;
         {
             tt::ScopedLock lk(g_svc_lock);
-            for (size_t i = 0; i < g_svc_watches.size();) {
-                tt_thread *t = g_svc_watches[i].th_obj->u.thread.t;
-                if (t && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { i++; continue; }
-                tt_object_release(g_svc_watches[i].th_obj);   /* (nobody left to tell) */
-                g_svc_watches.erase(g_svc_watches.begin() + (long)i);
+            for (auto it = g_svc_watches.begin(); it != g_svc_watches.end(); ) {
+                tt_thread *t = it->second.th_obj->u.thread.t;
+                if (t && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { ++it; continue; }
+                tt_object_release(it->second.th_obj);   /* (nobody left to tell) */
+                it = g_svc_watches.erase(it);
             }
             if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) || g_svc_watches.empty()) {
                 g_svc_watcher_running = false;
                 return nullptr;
             }
-            for (const SvcWatch &x : g_svc_watches) seen.push_back({ x.sh, x.id, x.name, x.builtin, x.mask, x.sh->known, {}, "" });
+            if (tt::try_vec_grow(seen, g_svc_watches.size())) {
+                for (const auto &kv : g_svc_watches) {
+                    const SvcWatch &x = kv.second;
+                    seen.push_back({ x.sh, x.id, x.name, x.builtin, x.mask, x.sh->known, {}, "" });
+                }
+            }
         }
         int ms = -1;
         std::vector<pollfd> fds = { { g_svc_kick, POLLIN, 0 } };
@@ -4845,28 +4897,32 @@ void *svc_watch_thread(void *)
             if (!x.r.pid || x.builtin >= 0) continue;
             status s; s.pid = x.r.pid; s.start = tt_proc_start((pid_t)s.pid); s.has_start = true;
             int p = pidfd_of(s);
-            if (p >= 0) fds.push_back({ p, POLLIN, 0 });
-            else if (ms) ms = alive(s) ? 50 : 0;   /* no descriptor left: look; ended just now: the next look finds it stopped, without a pid */
+            if (p >= 0 && tt::try_vec_grow(fds, fds.size() + 1u)) fds.push_back({ p, POLLIN, 0 });
+            else {
+                if (p >= 0) close(p);
+                if (ms) ms = alive(s) ? 50 : 0;   /* no descriptor left: look; ended just now: the next look finds it stopped, without a pid */
+            }
         }
         std::vector<SvcWatch> fire;
         std::vector<Seen *> what;
+        bool can_fire = tt::try_vec_grow(fire, seen.size()) && tt::try_vec_grow(what, seen.size());
         {
             tt::ScopedLock lk(g_svc_lock);
             for (Seen &x : seen) {
-                size_t i = 0;
-                while (i < g_svc_watches.size() && g_svc_watches[i].id != x.id) i++;
-                if (i == g_svc_watches.size()) continue;   /* cancelled meanwhile */
+                auto it = g_svc_watches.find(x.sh);
+                if (it == g_svc_watches.end() || it->second.id != x.id) continue;   /* cancelled or replaced meanwhile */
                 if (x.r.state == x.sh->last_notify_state) x.r.bit = x.builtin == SCM_HANDLE ? x.r.bit : 0;
                 if ((x.mask & 0x200 /* SERVICE_NOTIFY_DELETE_PENDING */) && (x.r.gone || x.r.marked)) x.r.bit |= 0x200;
                 if (x.r.bit) {
+                    if (!can_fire) continue;
                     if (x.r.state) x.sh->last_notify_state = x.r.state;
                     if (x.builtin == SCM_HANDLE) x.sh->known = x.r.now;
                     x.sh->firing++;
-                    fire.push_back(g_svc_watches[i]);
+                    fire.push_back(std::move(it->second));
                     what.push_back(&x);
                 } else if (!x.r.gone) continue;
-                else tt_object_release(g_svc_watches[i].th_obj);
-                g_svc_watches.erase(g_svc_watches.begin() + (long)i);
+                else tt_object_release(it->second.th_obj);
+                g_svc_watches.erase(it);
             }
         }
         for (size_t i = 0; i < fire.size(); i++) {
@@ -4916,13 +4972,16 @@ DWORD tt_notify_service_status_change(HANDLE h, DWORD mask, void *notify_raw, bo
     if (!th || !th->u.thread.t) return ERROR_INVALID_HANDLE;
     {
         tt::ScopedLock lk(g_svc_lock);
-        for (const SvcWatch &w : g_svc_watches)
-            if (w.sh == sh) return ERROR_ALREADY_REGISTERED_;
+        if (g_svc_watches.find(sh) != g_svc_watches.end()) return ERROR_ALREADY_REGISTERED_;
         if (scm || sh->last_notify_state == r.state) r.bit = 0;
         /* the handle's first watch sees what changes from now on, a later one also what changed since the last report */
         if (scm && !sh->scm_seen) { sh->known = std::move(now); sh->scm_seen = true; }
         if (r.bit) sh->last_notify_state = r.state;
         else {
+            size_t extra = 0;
+            if (!tt::checked_add(sh->name.size(), (size_t)1u, &extra) ||
+                !svc_map_insert_oom_ok(g_svc_watches, extra))
+                return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
             if (g_svc_kick < 0) __atomic_store_n(&g_svc_kick, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), __ATOMIC_RELEASE);
             if (g_svc_kick < 0) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
             if (!g_svc_watcher_running) {
@@ -4935,7 +4994,7 @@ DWORD tt_notify_service_status_change(HANDLE h, DWORD mask, void *notify_raw, bo
                 if (rc != 0) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
                 g_svc_watcher_running = true;
             }
-            g_svc_watches.push_back({ sh, ++g_svc_watch_id, sh->name, sh->builtin, mask, notify, cb, th.release(), wide });
+            g_svc_watches.emplace(sh, SvcWatch{ sh, ++g_svc_watch_id, sh->name, sh->builtin, mask, notify, cb, th.release(), wide });
         }
     }
     if (r.bit) deliver(th.get(), notify, cb, r, "", wide);

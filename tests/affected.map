@@ -22361,3 +22361,10 @@ include/xwindow.h                     ^test_h35_p1_rawinput_wl_1440\b
 src/xwindow.cpp                       ^test_h35_p1_rawinput_wl_1440\b
 src/wayland_foreign.cpp               ^test_h35_p1_rawinput_wl_1440\b
 tests/test_h35_p1_rawinput_wl_1440.c  ^test_h35_p1_rawinput_wl_1440\b
+
+# test_h35_p1_svc_proc_rstrt_1440: Bug Hunt 34+35 P1/P2 (services, ntdll_proc_rtl, rstrtmgr, win32u_ext)
+src/services.cpp                        ^test_h35_p1_svc_proc_rstrt_1440\b
+src/ntdll_proc_rtl.cpp                  ^test_h35_p1_svc_proc_rstrt_1440\b
+src/rstrtmgr.cpp                        ^test_h35_p1_svc_proc_rstrt_1440\b
+src/win32u_ext.cpp                      ^test_h35_p1_svc_proc_rstrt_1440\b
+tests/test_h35_p1_svc_proc_rstrt_1440.c ^test_h35_p1_svc_proc_rstrt_1440\b

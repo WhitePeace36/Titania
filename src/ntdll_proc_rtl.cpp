@@ -405,8 +405,10 @@ template <typename Map>
 bool map_insert_oom_ok(const Map &m)
 {
     size_t need = sizeof(typename Map::value_type) + 64u;
-    if (m.size() + 1u >= m.bucket_count()) {
-        size_t nb = std::max<size_t>(m.bucket_count(), 16u);
+    size_t next_sz = 0;
+    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= m.bucket_count()) {
+        size_t nb = std::max<size_t>(m.bucket_count(), (size_t)16u);
         size_t bbytes = 0;
         if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
             return false;
@@ -2080,8 +2082,9 @@ static WINAPI BOOLEAN tt_RtlIsPartialPlaceholder(ULONG file_attr, ULONG reparse_
 static WINAPI NTSTATUS tt_RtlIsPartialPlaceholderFileHandle(HANDLE h, BOOLEAN *is_partial)
 {
     {
-        tt::Ref r; DWORD rights;
+        tt::Ref r; DWORD rights = 0;
         if (NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_FILE, r, &rights)) return st;
+        if (!tt_rights_all(rights, 0x0080u /* FILE_READ_ATTRIBUTES */)) return ST_ACCESS_DENIED;
     }
     const BOOLEAN no = FALSE;
     tt_guest_write(is_partial, &no, sizeof no);

@@ -13,6 +13,7 @@
 #include "util/endian.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/sent_text.h"
 #include "util/try_alloc.h"
@@ -272,12 +273,18 @@ static bool w32_probe_us(const UNICODE_STRING *us, bool allow_atom, std::u16stri
         if (is_atom) *is_atom = true;
         return true;
     }
+    if (u.Length & 1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (u.Length && (!u.Buffer || !w32_probe_r(u.Buffer, u.Length))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
     size_t n = u.Length / sizeof(WCHAR);
-    buf.assign((const char16_t *)u.Buffer, n);
+    if (!tt::try_str_reset_resize(buf, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (n && !tt_probe_peek_copy(&buf[0], u.Buffer, u.Length)) {
+        buf.clear();
+        tt_set_last_error(ERROR_NOACCESS);
+        return false;
+    }
     *out = (const WCHAR *)buf.c_str();
     return true;
 }
@@ -298,11 +305,23 @@ static bool w32_write_us_n(UNICODE_STRING *dst, const WCHAR *src, size_t wlen, s
         return false;
     }
     size_t copy = max_chars ? (wlen < max_chars ? wlen : max_chars - 1) : 0;
-    if (copy && u.Buffer) memcpy(u.Buffer, src, copy * sizeof(WCHAR));
-    if (max_chars && u.Buffer) u.Buffer[copy] = 0;
+    if (copy && u.Buffer && !tt_probe_poke_copy(u.Buffer, src, copy * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    if (max_chars && u.Buffer) {
+        WCHAR nul = 0;
+        if (!tt_probe_poke_copy(u.Buffer + copy, &nul, sizeof(nul))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return false;
+        }
+    }
     if (set_len) {
         u.Length = (USHORT)(copy * sizeof(WCHAR));
-        dst->Length = u.Length;
+        if (!tt_probe_poke_copy(&dst->Length, &u.Length, sizeof(u.Length))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return false;
+        }
     }
     if (copied_out) *copied_out = copy;
     return true;
@@ -313,19 +332,17 @@ static bool w32_write_us(UNICODE_STRING *dst, const WCHAR *src, size_t wlen)
     return w32_write_us_n(dst, src, wlen, nullptr);
 }
 
-/* Safely read a NUL-terminated guest WCHAR string up to max_chars. */
-static bool w32_probe_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 4096)
+/* Safely read a NUL-terminated guest WCHAR string (unbounded by default, user-range clamped). */
+static bool w32_probe_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = SIZE_MAX / sizeof(WCHAR))
 {
     out.clear();
     if (!s) return true;
-    for (size_t i = 0; i < max_chars; i++) {
-        WCHAR ch = 0;
-        if (!w32_read_val(s + i, &ch)) { tt_set_last_error(ERROR_NOACCESS); return false; }
-        if (!ch) return true;
-        out.push_back((char16_t)ch);
+    DWORD err = 0;
+    if (!tt_probe_copy_wstr_err(s, out, max_chars, &err, ERROR_INVALID_PARAMETER)) {
+        tt_set_last_error(err);
+        return false;
     }
-    tt_set_last_error(ERROR_INVALID_PARAMETER);
-    return false;
+    return true;
 }
 
 /* Safely probe a guest BITMAPINFO / BITMAPCOREHEADER buffer (minimum biSize >= 12, honoring max_info). */
@@ -435,6 +452,7 @@ struct w32_imc_obj {
     bool is_default;
 };
 static std::unordered_map<uintptr_t, w32_imc_obj> w32_imcs;
+static size_t w32_imc_count = 0;
 static uint32_t w32_imc_seq = 1;
 static std::unordered_map<uintptr_t, HANDLE> w32_hwnd_imc;
 static uint32_t w32_proc_dpi_ctx_raw = 0;
@@ -516,7 +534,21 @@ static WINAPI HANDLE tt_NtGdiAddFontMemResourceEx(void *ptr, DWORD size, void *d
 }
 
 static constexpr ULONG W32_MAX_FONT_PATH_CHARS = 65536u;
-static constexpr UINT  W32_MAX_DIB_BRUSH_BYTES = 64u << 20;
+
+template <typename Map>
+static bool w32_map_insert_oom_ok(const Map &m)
+{
+    size_t need = sizeof(typename Map::value_type) + 64u;
+    size_t next_sz = 0;
+    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= m.bucket_count()) {
+        size_t nb = std::max<size_t>(m.bucket_count(), (size_t)16u);
+        size_t bbytes = 0;
+        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 
 static WINAPI INT tt_NtGdiAddFontResourceW(const WCHAR *str, ULONG size, ULONG files, DWORD flags, DWORD tid, void *dv)
 {
@@ -650,11 +682,11 @@ static WINAPI HANDLE tt_NtGdiCreateDIBBrush(const void *data, UINT coloruse, UIN
 {
     (void)is_8x8; (void)pen; (void)client;
     if (!data || size < 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (size > W32_MAX_DIB_BRUSH_BYTES) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (!w32_probe_r(data, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!tt::can_alloc_hw(size)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     tt::guest_array<BYTE, 1024> snap(size);
     if (!snap.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    if (!snap.read(data, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!tt_probe_peek_copy(snap.p, data, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     size_t info_sz = 0;
     if (!w32_validate_packed_dib(snap.p, size, coloruse, &info_sz)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -670,10 +702,20 @@ static WINAPI HANDLE tt_NtGdiCreateDIBBrush(const void *data, UINT coloruse, UIN
     W32_FN(HANDLE, "gdi32", CreateDIBPatternBrushPt, const void *, UINT);
     HANDLE h = fn ? fn(snap.p, coloruse) : nullptr;
     if (h) {
+        bool stored = false;
         pthread_mutex_lock(&w32_state_lock);
-        w32_dib_brushes[(uintptr_t)h] = std::move(bi);
-        __atomic_store_n(&w32_dib_brush_count, w32_dib_brushes.size(), __ATOMIC_RELEASE);
+        if (w32_dib_brushes.find((uintptr_t)h) != w32_dib_brushes.end() || w32_map_insert_oom_ok(w32_dib_brushes)) {
+            w32_dib_brushes[(uintptr_t)h] = std::move(bi);
+            __atomic_store_n(&w32_dib_brush_count, w32_dib_brushes.size(), __ATOMIC_RELEASE);
+            stored = true;
+        }
         pthread_mutex_unlock(&w32_state_lock);
+        if (!stored) {
+            W32_FN2(BOOL, "gdi32", DeleteObject, HGDIOBJ);
+            if (p_DeleteObject) p_DeleteObject(h);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
     }
     return h;
 }
@@ -1867,7 +1909,10 @@ static void w32_ensure_default_imc_locked(DWORD pid, DWORD tid)
         if (kv.second.is_default && kv.second.thread_id == tid) return;
     }
     uintptr_t hval = w32_alloc_imc_handle_locked();
-    if (hval) w32_imcs[hval] = { 0, pid, tid, nullptr, true };
+    if (hval) {
+        w32_imcs[hval] = { 0, pid, tid, nullptr, true };
+        __atomic_store_n(&w32_imc_count, w32_imcs.size(), __ATOMIC_RELEASE);
+    }
 }
 
 static WINAPI HANDLE tt_NtUserCreateInputContext(UINT_PTR client_ptr)
@@ -1883,7 +1928,10 @@ static WINAPI HANDLE tt_NtUserCreateInputContext(UINT_PTR client_ptr)
     pthread_mutex_lock(&w32_state_lock);
     w32_ensure_default_imc_locked(pid, tid);
     uintptr_t hval = w32_alloc_imc_handle_locked();
-    if (hval) w32_imcs[hval] = { client_ptr, pid, tid, nullptr, false };
+    if (hval) {
+        w32_imcs[hval] = { client_ptr, pid, tid, nullptr, false };
+        __atomic_store_n(&w32_imc_count, w32_imcs.size(), __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&w32_state_lock);
     if (!hval) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return (HANDLE)hval;
@@ -1905,6 +1953,7 @@ static WINAPI BOOL tt_NtUserDestroyInputContext(HANDLE handle)
     }
     real_h = it->second.real_himc;
     w32_imcs.erase(it);
+    __atomic_store_n(&w32_imc_count, w32_imcs.size(), __ATOMIC_RELEASE);
     for (auto hit = w32_hwnd_imc.begin(); hit != w32_hwnd_imc.end(); ) {
         if (hit->second == handle) hit = w32_hwnd_imc.erase(hit);
         else ++hit;
@@ -1921,7 +1970,7 @@ static WINAPI BOOL tt_NtUserDestroyInputContext(HANDLE handle)
 extern "C" {
 void tt_win32u_thread_exit(DWORD tid)
 {
-    if (!tid) return;
+    if (!tid || __atomic_load_n(&w32_imc_count, __ATOMIC_ACQUIRE) == 0) return;
     tid = tt_win_id(tid);   /* (kept as GetCurrentThreadId gives it) */
     std::vector<HANDLE> dead_handles;
     std::vector<HANDLE> real_himcs;
@@ -1936,16 +1985,19 @@ void tt_win32u_thread_exit(DWORD tid)
                 ++it;
             }
         }
-        if (!dead_handles.empty() && !w32_hwnd_imc.empty()) {
-            for (auto hit = w32_hwnd_imc.begin(); hit != w32_hwnd_imc.end(); ) {
-                bool drop = false;
-                for (HANDLE dh : dead_handles) {
-                    if (hit->second == dh) { drop = true; break; }
+        if (!dead_handles.empty()) {
+            __atomic_store_n(&w32_imc_count, w32_imcs.size(), __ATOMIC_RELEASE);
+            if (!w32_hwnd_imc.empty()) {
+                for (auto hit = w32_hwnd_imc.begin(); hit != w32_hwnd_imc.end(); ) {
+                    bool drop = false;
+                    for (HANDLE dh : dead_handles) {
+                        if (hit->second == dh) { drop = true; break; }
+                    }
+                    if (drop) hit = w32_hwnd_imc.erase(hit);
+                    else ++hit;
                 }
-                if (drop) hit = w32_hwnd_imc.erase(hit);
-                else ++hit;
+                w32_sync_hwnd_count_locked();
             }
-            w32_sync_hwnd_count_locked();
         }
     }
     pthread_mutex_unlock(&w32_state_lock);
@@ -4790,7 +4842,6 @@ const WCHAR g_abi_tooltip_strings[2] = { 0, 0 };
 uint32_t g_w32_dispatch_table_values[256] = {};
 std::unordered_map<const void *, DWORD> g_w32_job_ui_limits;
 std::unordered_map<const void *, DWORD> g_w32_job_ui_exceptions;
-std::unordered_map<DWORD, DWORD> g_w32_power_throttle_procs;
 std::unordered_map<DWORD, HWND> g_w32_shell_special_hwnds;
 static size_t w32_shell_hwnd_count = 0;
 DWORD g_w32_process_caps = 0;
@@ -5042,12 +5093,11 @@ static WINAPI BOOL tt_NtUserRegisterTouchpadCapableWindow(HWND hwnd, BOOL fCapab
 
 static WINAPI BOOL tt_NtUserSetAdditionalPowerThrottlingProcess(DWORD pid, DWORD flags W32_X86_MORE(ULONG))
 {
+    (void)flags;
     if (!pid) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk(g_w32_ext26_lock);
-    g_w32_power_throttle_procs[pid] = flags;
     return TRUE;
 }
 

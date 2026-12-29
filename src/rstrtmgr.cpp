@@ -59,7 +59,6 @@ constexpr size_t RM_SESSION_KEY_LEN_        = 16;
 constexpr size_t CCH_RM_SESSION_KEY_        = RM_SESSION_KEY_LEN_ * 2; /* 32 */
 constexpr size_t CCH_RM_MAX_APP_NAME_       = 255;
 constexpr size_t CCH_RM_MAX_SVC_NAME_       = 63;
-constexpr UINT   RM_MAX_REG_ITEMS           = 65536;
 constexpr size_t RM_MAX_WSTRING_LEN         = 32768;
 
 /* RM_APP_STATUS */
@@ -163,6 +162,29 @@ static bool wcs_ieq(const std::u16string &a, const std::u16string &b)
         if (wascii_lower((WCHAR)a[i]) != wascii_lower((WCHAR)b[i])) return false;
     }
     return true;
+}
+
+static bool ascii_lower_u16(const std::u16string &src, std::u16string &out)
+{
+    if (!tt::try_str_reset_resize(out, src.size())) return false;
+    for (size_t i = 0; i < src.size(); i++) out[i] = (char16_t)wascii_lower((WCHAR)src[i]);
+    return true;
+}
+
+template <typename Set>
+static bool rm_set_insert_oom_ok(const Set &s, size_t extra = 0)
+{
+    size_t need = sizeof(typename Set::value_type) + 64u;
+    if (!tt::checked_add(need, extra, &need)) return false;
+    size_t next_sz = 0;
+    if (!tt::checked_add(s.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= s.bucket_count()) {
+        size_t nb = std::max<size_t>(s.bucket_count(), (size_t)16u);
+        size_t bbytes = 0;
+        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
 }
 
 static bool read_guest_wstr(const WCHAR *p, std::u16string &out, DWORD *err)
@@ -387,6 +409,19 @@ struct StoppedProcInfo {
     std::string        exe_unix;
 };
 
+struct RmProcKey {
+    DWORD    pid;
+    uint64_t start;
+    bool operator==(const RmProcKey &o) const { return pid == o.pid && start == o.start; }
+};
+
+struct RmProcKeyHash {
+    size_t operator()(const RmProcKey &k) const
+    {
+        return std::hash<DWORD>()(k.pid) ^ (std::hash<uint64_t>()(k.start) * 0x9e3779b97f4a7c15ull);
+    }
+};
+
 struct RmSession {
     std::u16string key;
     uint32_t       refcount = 1;
@@ -396,6 +431,9 @@ struct RmSession {
     std::vector<RmRegFile>                        files;
     std::vector<RM_UNIQUE_PROCESS_>               processes;
     std::vector<std::u16string>                   services;
+    std::unordered_set<std::u16string>            file_keys;
+    std::unordered_set<RmProcKey, RmProcKeyHash>  proc_keys;
+    std::unordered_set<std::u16string>            svc_keys;
     std::vector<RmFilterEntry>                    filters;
     std::unordered_map<DWORD, StoppedProcInfo>    stopped_procs;
 };
@@ -740,8 +778,6 @@ static WINAPI DWORD tt_RmRegisterResources(DWORD dwSessionHandle,
                                            UINT nApplications, const RM_UNIQUE_PROCESS_ *rgApplications,
                                            UINT nServices, const WCHAR *const *rgsServiceNames)
 {
-    if (nFiles > RM_MAX_REG_ITEMS || nApplications > RM_MAX_REG_ITEMS || nServices > RM_MAX_REG_ITEMS)
-        return RM_ERR_BAD_ARGUMENTS;
     if (nFiles > 0 && !rgsFileNames) return RM_ERR_BAD_ARGUMENTS;
     if (nApplications > 0 && !rgApplications) return RM_ERR_BAD_ARGUMENTS;
     if (nServices > 0 && !rgsServiceNames) return RM_ERR_BAD_ARGUMENTS;
@@ -749,12 +785,14 @@ static WINAPI DWORD tt_RmRegisterResources(DWORD dwSessionHandle,
     /* Probe and copy all guest inputs before taking rm_lock */
     std::vector<RmRegFile> new_files;
     if (nFiles > 0) {
-        size_t arr_bytes = (size_t)nFiles * sizeof(const WCHAR *);
+        size_t arr_bytes = 0;
+        if (!tt::checked_mul((size_t)nFiles, sizeof(const WCHAR *), &arr_bytes))
+            return RM_ERR_BAD_ARGUMENTS;
         if (!tt_mem_readable(rgsFileNames, arr_bytes)) return RM_ERR_NOACCESS;
-        new_files.reserve(nFiles);
+        if (!tt::try_vec_grow(new_files, nFiles)) return RM_ERR_NOT_ENOUGH_MEMORY;
         for (UINT i = 0; i < nFiles; i++) {
             const WCHAR *elem = nullptr;
-            memcpy(&elem, rgsFileNames + i, sizeof(elem));
+            if (!tt_probe_peek_copy(&elem, rgsFileNames + i, sizeof(elem))) return RM_ERR_NOACCESS;
             std::u16string wp;
             DWORD err = RM_ERR_SUCCESS;
             if (!read_guest_wstr(elem, wp, &err)) return err;
@@ -769,22 +807,25 @@ static WINAPI DWORD tt_RmRegisterResources(DWORD dwSessionHandle,
     std::vector<RM_UNIQUE_PROCESS_> new_procs;
     if (nApplications > 0) {
         size_t arr_bytes = 0;
-        if (__builtin_mul_overflow((size_t)nApplications, sizeof(RM_UNIQUE_PROCESS_), &arr_bytes))
+        if (!tt::checked_mul((size_t)nApplications, sizeof(RM_UNIQUE_PROCESS_), &arr_bytes))
             return RM_ERR_BAD_ARGUMENTS;
         if (!tt_mem_readable(rgApplications, arr_bytes)) return RM_ERR_NOACCESS;
+        if (!tt::try_vec_grow(new_procs, nApplications)) return RM_ERR_NOT_ENOUGH_MEMORY;
         new_procs.resize(nApplications);
-        memcpy(new_procs.data(), rgApplications, arr_bytes);
+        if (!tt_probe_peek_copy(new_procs.data(), rgApplications, arr_bytes)) return RM_ERR_NOACCESS;
         for (RM_UNIQUE_PROCESS_ &p : new_procs) p.dwProcessId = tt_linux_id(p.dwProcessId);
     }
 
     std::vector<std::u16string> new_svcs;
     if (nServices > 0) {
-        size_t arr_bytes = (size_t)nServices * sizeof(const WCHAR *);
+        size_t arr_bytes = 0;
+        if (!tt::checked_mul((size_t)nServices, sizeof(const WCHAR *), &arr_bytes))
+            return RM_ERR_BAD_ARGUMENTS;
         if (!tt_mem_readable(rgsServiceNames, arr_bytes)) return RM_ERR_NOACCESS;
-        new_svcs.reserve(nServices);
+        if (!tt::try_vec_grow(new_svcs, nServices)) return RM_ERR_NOT_ENOUGH_MEMORY;
         for (UINT i = 0; i < nServices; i++) {
             const WCHAR *elem = nullptr;
-            memcpy(&elem, rgsServiceNames + i, sizeof(elem));
+            if (!tt_probe_peek_copy(&elem, rgsServiceNames + i, sizeof(elem))) return RM_ERR_NOACCESS;
             std::u16string sn;
             DWORD err = RM_ERR_SUCCESS;
             if (!read_guest_wstr(elem, sn, &err)) return err;
@@ -797,30 +838,42 @@ static WINAPI DWORD tt_RmRegisterResources(DWORD dwSessionHandle,
     auto sess = lookup_session_locked(dwSessionHandle);
     if (!sess) return RM_ERR_INVALID_HANDLE;
 
+    size_t want_f = 0, want_p = 0, want_s = 0;
+    if (!tt::checked_add(sess->files.size(), new_files.size(), &want_f) ||
+        !tt::checked_add(sess->processes.size(), new_procs.size(), &want_p) ||
+        !tt::checked_add(sess->services.size(), new_svcs.size(), &want_s) ||
+        !tt::try_vec_grow(sess->files, want_f) ||
+        !tt::try_vec_grow(sess->processes, want_p) ||
+        !tt::try_vec_grow(sess->services, want_s))
+        return RM_ERR_NOT_ENOUGH_MEMORY;
+
+    std::u16string key;
     for (auto &rf : new_files) {
-        bool dup = false;
-        for (const auto &ex : sess->files) {
-            if (wcs_ieq(ex.win_path, rf.win_path)) { dup = true; break; }
-        }
-        if (!dup) sess->files.push_back(std::move(rf));
+        if (!ascii_lower_u16(rf.win_path, key)) return RM_ERR_NOT_ENOUGH_MEMORY;
+        if (sess->file_keys.find(key) != sess->file_keys.end()) continue;
+        size_t extra = 0;
+        if (!tt::checked_mul(key.size() + 1u, sizeof(char16_t), &extra) ||
+            !rm_set_insert_oom_ok(sess->file_keys, extra))
+            return RM_ERR_NOT_ENOUGH_MEMORY;
+        sess->file_keys.insert(std::move(key));
+        sess->files.push_back(std::move(rf));
     }
     for (const auto &rp : new_procs) {
-        bool dup = false;
-        for (const auto &ex : sess->processes) {
-            if (ex.dwProcessId == rp.dwProcessId &&
-                ft_to_u64(ex.ProcessStartTime) == ft_to_u64(rp.ProcessStartTime)) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup) sess->processes.push_back(rp);
+        RmProcKey pk{ rp.dwProcessId, ft_to_u64(rp.ProcessStartTime) };
+        if (sess->proc_keys.find(pk) != sess->proc_keys.end()) continue;
+        if (!rm_set_insert_oom_ok(sess->proc_keys)) return RM_ERR_NOT_ENOUGH_MEMORY;
+        sess->proc_keys.insert(pk);
+        sess->processes.push_back(rp);
     }
     for (auto &sn : new_svcs) {
-        bool dup = false;
-        for (const auto &ex : sess->services) {
-            if (wcs_ieq(ex, sn)) { dup = true; break; }
-        }
-        if (!dup) sess->services.push_back(std::move(sn));
+        if (!ascii_lower_u16(sn, key)) return RM_ERR_NOT_ENOUGH_MEMORY;
+        if (sess->svc_keys.find(key) != sess->svc_keys.end()) continue;
+        size_t extra = 0;
+        if (!tt::checked_mul(key.size() + 1u, sizeof(char16_t), &extra) ||
+            !rm_set_insert_oom_ok(sess->svc_keys, extra))
+            return RM_ERR_NOT_ENOUGH_MEMORY;
+        sess->svc_keys.insert(std::move(key));
+        sess->services.push_back(std::move(sn));
     }
 
     return RM_ERR_SUCCESS;
