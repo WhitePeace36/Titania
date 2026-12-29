@@ -946,7 +946,7 @@ static bool collectable(const tt_module *m)   /* not while a load still initiali
 {
     return !m->builtin && !m->pinned && m != tt_main_module && !module_dying(m) && !m->attaching;
 }
-static bool collecting;   /* collect_cycle decides which DLLs go: no reference is added meanwhile (tt_module_hold) */
+static uint32_t collecting_state;   /* 0=idle, 1=collecting, 2=collecting with futex waiters (tt_module_hold) */
 static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
 {
     if (!collectable(m)) return false;
@@ -971,7 +971,7 @@ static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
     __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
     tt::UnwindUndo ru_undo(nullptr, [](void *) { __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); });
     tt_nosuspend_enter();   /* tt_module_hold waits for the end of it */
-    __atomic_store_n(&collecting, true, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&collecting_state, 1u, __ATOMIC_SEQ_CST);
     modlist_synchronize();
     std::vector<char> live(set.size(), 0);
     std::vector<int> work;
@@ -987,7 +987,8 @@ static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
         unit.push_back(set[i]);
         __atomic_store_n(&set[i]->unloading, true, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&collecting, false, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&collecting_state, 0u, __ATOMIC_RELEASE) == 2u)
+        tt_futex_wake(&collecting_state, INT_MAX);
     tt_nosuspend_leave();
     if (!unit.empty()) {
         TT_TRACE("%s: %zu modules hold only each other, unloading them\n", m->name, unit.size());
@@ -1135,21 +1136,47 @@ int tt_module_hold(HMODULE h, int d)
         tt_module *m = tt::find_module_by_addr_locked(h);
         return m && m->base == (uint8_t *)h && !module_dying(m) ? m : nullptr;
     };
-    for (;; sched_yield()) {
-        tt::ModListRead rd;
-        tt_module *m = find();
-        if (!m) return 0;
-        if (m->builtin || m->pinned || m == tt_main_module) return -1;
-        if (d > 0) {
-            if (__atomic_load_n(&collecting, __ATOMIC_SEQ_CST)) continue;
-            if (!module_ref_above_0(m, d)) return 0;
-            ldr_sync_refs(m);
-            return 1;
+    for (int spins = 0;;) {
+        bool wait_collect = false;
+        {
+            tt::ModListRead rd;
+            tt_module *m = find();
+            if (!m) return 0;
+            if (m->builtin || m->pinned || m == tt_main_module) return -1;
+            if (d > 0) {
+                if (__atomic_load_n(&collecting_state, __ATOMIC_SEQ_CST) != 0) {
+                    wait_collect = true;
+                } else {
+                    if (!module_ref_above_0(m, d)) return 0;
+                    ldr_sync_refs(m);
+                    return 1;
+                }
+            } else {
+                const bool cycles = __atomic_load_n(&import_cycles, __ATOMIC_SEQ_CST);
+                if (!cycles && module_ref_above_0(m, d)) { ldr_sync_refs(m); return 1; }
+                if (cycles) break;
+                return -1;
+            }
         }
-        const bool cycles = __atomic_load_n(&import_cycles, __ATOMIC_SEQ_CST);
-        if (!cycles && module_ref_above_0(m, d)) { ldr_sync_refs(m); return 1; }
-        if (cycles) break;
-        return -1;
+        if (wait_collect) {
+            if (spins < 16) {
+                spins++;
+                __builtin_ia32_pause();
+            } else {
+                uint32_t st = __atomic_load_n(&collecting_state, __ATOMIC_ACQUIRE);
+                if (st == 1u && __atomic_compare_exchange_n(&collecting_state, &st, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                    st = 2u;
+                if (st == 2u) {
+                    tt_nosuspend_enter();
+                    tt_ns_blocked++;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_futex_wait(&collecting_state, 2u, nullptr);
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_ns_blocked--;
+                    tt_nosuspend_leave();
+                }
+            }
+        }
     }
     if (pthread_mutex_trylock(&tt_loader_lock)) return -2;
     tt_module *m = find();

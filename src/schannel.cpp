@@ -1007,16 +1007,29 @@ void queue_alert(sch_ctx *c)
     c->hello_asked = false;   /* no new handshake after the end */
     c->closed = true;
 }
-/* Tracked context-buffer allocator so FreeContextBuffer safely ignores double-frees & foreign pointers */
-static pthread_mutex_t ctx_buf_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<void *> ctx_bufs;
+/* Tracked context-buffer allocator so FreeContextBuffer safely ignores double-frees & foreign pointers;
+ * 64-way cache-line-aligned sharding avoids serializing concurrent TLS connections. */
+constexpr size_t CTX_BUF_SHARDS = 64;
+struct alignas(64) CtxBufShard {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_set<void *> bufs;
+};
+static CtxBufShard ctx_buf_shards[CTX_BUF_SHARDS];
+static inline CtxBufShard &ctx_buf_shard(void *p)
+{
+    uintptr_t v = (uintptr_t)p;
+    v ^= v >> 16;
+    v *= (uintptr_t)0x9E3779B1u;
+    return ctx_buf_shards[(v >> 16) & (CTX_BUF_SHARDS - 1)];
+}
 
 void *out_alloc(size_t n)
 {
     void *p = tt_heap_alloc(n ? n : 1, true);
     if (p) {
-        tt::ScopedLock l(ctx_buf_lock);
-        ctx_bufs.insert(p);
+        CtxBufShard &sh = ctx_buf_shard(p);
+        tt::ScopedLock l(sh.lock);
+        sh.bufs.insert(p);
     }
     return p;
 }
@@ -1024,10 +1037,11 @@ bool ctx_buf_free(void *p)
 {
     if (!p) return true;
     {
-        tt::ScopedLock l(ctx_buf_lock);
-        auto it = ctx_bufs.find(p);
-        if (it == ctx_bufs.end()) return false;
-        ctx_bufs.erase(it);
+        CtxBufShard &sh = ctx_buf_shard(p);
+        tt::ScopedLock l(sh.lock);
+        auto it = sh.bufs.find(p);
+        if (it == sh.bufs.end()) return false;
+        sh.bufs.erase(it);
     }
     tt_heap_free(p);
     return true;

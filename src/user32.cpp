@@ -10,6 +10,8 @@
 #include "monitor_list.h"
 #include "nls.h"
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include <string>
 
 /* ------------------------------------------------------------------ message queues */
@@ -332,7 +334,6 @@ bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bo
 tt_window *tt_user32::windows[MAX_WINDOWS];
 pthread_mutex_t tt_user32::win_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void win_lock_region(void) { tt_mutex_region(&tt_user32::win_lock); }
-static tt_class *classes;
 int64_t tt_user32::zorder_top, tt_user32::zorder_bottom;   /* window z-order keys handed out so far (under win_lock) */
 HWND tt_user32::focus_hwnd, tt_user32::active_hwnd, tt_user32::capture_hwnd;
 HWND tt_user32::wl_focus_hwnd;                 /* our window with the compositor's keyboard focus (tt_user_on_focus), raw_foreground */
@@ -416,6 +417,64 @@ static const WCHAR *class_ver_name_locked(const tt_class *c)
     auto it = class_ver_names.find(c);
     return (it != class_ver_names.end()) ? (const WCHAR *)it->second.c_str() : c->name;
 }
+static std::u16string fold_class_key(const WCHAR *s)
+{
+    std::u16string k;
+    if (!s) return k;
+    size_t n = tt_wcslen(s);
+    k.resize(n);
+    for (size_t i = 0; i < n; i++) k[i] = (char16_t)tt_upcase16_hot(s[i]);
+    return k;
+}
+/* O(1) hash indices over live classes (win_lock held). Vectors store registrations oldest->newest
+ * and are scanned in reverse (newest-first) to match Windows' class lookup precedence. */
+static std::unordered_map<std::u16string, std::vector<tt_class *>> classes_by_ver;
+static std::unordered_map<std::u16string, std::vector<tt_class *>> classes_by_name;
+static std::unordered_map<ATOM, std::vector<tt_class *>> classes_by_atom;
+struct ClassProcKey {
+    WNDPROC proc;
+    bool unicode;
+    bool operator==(const ClassProcKey &o) const { return proc == o.proc && unicode == o.unicode; }
+};
+struct ClassProcKeyHash {
+    size_t operator()(const ClassProcKey &k) const
+    {
+        return std::hash<void *>()((void *)k.proc) ^ (k.unicode ? (size_t)0x9E3779B9u : 0u);
+    }
+};
+static std::unordered_map<ClassProcKey, uint32_t, ClassProcKeyHash> class_proc_counts;
+static void class_proc_add_locked(WNDPROC proc, bool unicode) { class_proc_counts[{ proc, unicode }]++; }
+static void class_proc_del_locked(WNDPROC proc, bool unicode)
+{
+    auto it = class_proc_counts.find({ proc, unicode });
+    if (it != class_proc_counts.end() && --it->second == 0) class_proc_counts.erase(it);
+}
+template <class Map, class Key>
+static void class_bucket_erase(Map &m, const Key &k, tt_class *c)
+{
+    auto it = m.find(k);
+    if (it == m.end()) return;
+    auto &v = it->second;
+    for (size_t i = v.size(); i > 0; i--) {
+        if (v[i - 1] == c) { v.erase(v.begin() + (ptrdiff_t)(i - 1)); break; }
+    }
+    if (v.empty()) m.erase(it);
+}
+static void class_index_add_locked(tt_class *c, const WCHAR *ver_name)
+{
+    classes_by_name[fold_class_key(c->name)].push_back(c);
+    classes_by_ver[fold_class_key(ver_name)].push_back(c);
+    classes_by_atom[c->atom].push_back(c);
+    class_proc_add_locked(c->proc, c->unicode);
+}
+static void class_index_del_locked(tt_class *c)
+{
+    class_bucket_erase(classes_by_ver, fold_class_key(class_ver_name_locked(c)), c);
+    class_bucket_erase(classes_by_name, fold_class_key(c->name), c);
+    class_bucket_erase(classes_by_atom, c->atom, c);
+    class_proc_del_locked(c->proc, c->unicode);
+    class_ver_names.erase(c);
+}
 static ATOM parse_integral_atom(const WCHAR *name)
 {
     if (!name || name[0] != '#' || name[1] < '1' || name[1] > '9') return 0;
@@ -495,10 +554,6 @@ static bool wc_eq_ci(const WCHAR *a, const WCHAR *b)
     while (a[i] && tt_upcase16_hot(a[i]) == tt_upcase16_hot(b[i])) i++;
     return !a[i] && !b[i];
 }
-static bool class_named_ver(const tt_class *c, const WCHAR *ver_name)
-{
-    return wc_eq_ci(class_ver_name_locked(c), ver_name);
-}
 /* an instance names its module by the 64K-aligned base: hInstance | 0xdead finds the module's classes (Wine's class tests) */
 static bool same_module(HINSTANCE a, HINSTANCE b)
 {
@@ -506,11 +561,11 @@ static bool same_module(HINSTANCE a, HINSTANCE b)
 }
 /* GetClassInfo's NULL instance is user32's: it finds global and system classes, never a module's own */
 static const HINSTANCE system_inst = (HINSTANCE)(uintptr_t)1;
-static tt_class *find_class_by_ver_locked(const WCHAR *ver_name, HINSTANCE inst, bool any)
+static tt_class *find_class_in_bucket_locked(const std::vector<tt_class *> &bucket, HINSTANCE inst, bool any)
 {
     tt_class *global = NULL, *system = NULL, *other = NULL;
-    for (tt_class *c = classes; c; c = c->next) {
-        if (!class_named_ver(c, ver_name)) continue;
+    for (auto it = bucket.rbegin(); it != bucket.rend(); ++it) {
+        tt_class *c = *it;
         if (c->system) system = c;
         else if (c->global) { if (!global) global = c; }
         else if (inst != system_inst && same_module(c->inst, inst)) return c;   /* NULL (system_inst) never finds a module's class, not even one of hInstance 1 */
@@ -518,28 +573,31 @@ static tt_class *find_class_by_ver_locked(const WCHAR *ver_name, HINSTANCE inst,
     }
     return global ? global : system ? system : any ? other : NULL;
 }
+static tt_class *find_class_by_ver_locked(const WCHAR *ver_name, HINSTANCE inst, bool any)
+{
+    auto it = classes_by_ver.find(fold_class_key(ver_name));
+    return it != classes_by_ver.end() ? find_class_in_bucket_locked(it->second, inst, any) : NULL;
+}
 /* Windows' order: the module's own class, then one made with CS_GLOBALCLASS, then a system class (win_lock held, no ActCtx/lock calls) */
 tt_class *tt_user32::find_class(const class_key &k, bool any)
 {
     if (k.too_long) return nullptr;
-    tt_class *global = NULL, *system = NULL, *other = NULL;
-    for (tt_class *c = classes; c; c = c->next) {
-        bool match = k.atom ? (c->atom == k.atom) : wc_eq_ci(c->name, k.name);
-        if (!match) continue;
-        if (c->system) system = c;
-        else if (c->global) { if (!global) global = c; }
-        else if (k.inst != system_inst && same_module(c->inst, k.inst)) return c;
-        else if (!other) other = c;
+    if (k.atom) {
+        auto it = classes_by_atom.find(k.atom);
+        return it != classes_by_atom.end() ? find_class_in_bucket_locked(it->second, k.inst, any) : NULL;
     }
-    return global ? global : system ? system : any ? other : NULL;
+    auto it = classes_by_name.find(fold_class_key(k.name));
+    return it != classes_by_name.end() ? find_class_in_bucket_locked(it->second, k.inst, any) : NULL;
 }
 /* a class this one could not be told from: another module's, or a system class, may have the name; for a
  * local one the same module's local one, for a global one the same module's of either kind and any global one
  * (Win11 26100: a module's local class over its own global one is allowed and found first) */
 static bool class_taken_ver(const WCHAR *ver_name, HINSTANCE inst, bool global, bool system)   /* win_lock held */
 {
-    for (tt_class *c = classes; c; c = c->next) {
-        if (!class_named_ver(c, ver_name)) continue;
+    auto it = classes_by_ver.find(fold_class_key(ver_name));
+    if (it == classes_by_ver.end()) return false;
+    for (auto rit = it->second.rbegin(); rit != it->second.rend(); ++rit) {
+        tt_class *c = *rit;
         if (system) { if (c->system) return true; continue; }
         if (c->system) { if (global) return true; continue; }   /* built-in system classes are global: local classes may shadow them, CS_GLOBALCLASS may not (Win11 26100) */
         if ((same_module(c->inst, inst) && (global || !c->global)) || (global && c->global)) return true;
@@ -772,28 +830,51 @@ static bool class_set_menu(tt_class *c, const void *name, bool unicode)
 }
 /* Unregistered classes, taken again by the next registration (registering and unregistering in a loop leaked them).
  * Their structs stay classes for good: a window being destroyed or a walk without win_lock may still look at one. */
-static tt_class *class_pool;
+static std::unordered_set<tt_class *> class_pool_all;
+static std::unordered_map<std::u16string, std::vector<tt_class *>> class_pool_by_name;
+static std::unordered_map<ATOM, uint32_t> class_pool_atoms;
 static ATOM class_atom_last = 0xDFFF;   /* dynamic class atoms occupy 0xE000..0xFFFF (disjoint from pinned 0xC001..0xC027 and user atoms 0xC028..0xDFFF); win_lock */
 static unsigned class_serial;
+static void class_pool_push_locked(tt_class *c)
+{
+    class_pool_all.insert(c);
+    class_pool_by_name[fold_class_key(c->name)].push_back(c);
+    if (c->atom) class_pool_atoms[c->atom]++;
+}
+static void class_pool_take_locked(tt_class *c)
+{
+    class_pool_all.erase(c);
+    class_bucket_erase(class_pool_by_name, fold_class_key(c->name), c);
+    if (c->atom) {
+        auto ait = class_pool_atoms.find(c->atom);
+        if (ait != class_pool_atoms.end() && --ait->second == 0) class_pool_atoms.erase(ait);
+    }
+}
 /* a struct for a class of that name, its atom set; NULL: no memory or no atom left. A name keeps its atom while
  * anything remembers it (next_atom++ wrapped to 0, "failed", after 16384 registrations). win_lock held */
 static tt_class *class_alloc(const WCHAR *name)
 {
-    tt_class **pp = &class_pool;
-    while (*pp && wcscmp_ci((*pp)->name, name)) pp = &(*pp)->next;
+    std::u16string nkey = fold_class_key(name);
+    tt_class *reuse = nullptr;
+    auto pit = class_pool_by_name.find(nkey);
+    if (pit != class_pool_by_name.end() && !pit->second.empty()) reuse = pit->second.back();
     ATOM atom = parse_integral_atom(name);
-    if (!atom && *pp) atom = (*pp)->atom;
+    if (!atom && reuse) atom = reuse->atom;
     for (const auto &p : pinned_sys_classes) if (!atom && !wcscmp_ci((const WCHAR *)p.name, name)) atom = p.atom;
-    for (tt_class *c = classes; c && !atom; c = c->next) if (!wcscmp_ci(c->name, name)) atom = c->atom;   /* another module's */
-    if (!*pp) pp = &class_pool;
+    if (!atom) {
+        auto nit = classes_by_name.find(nkey);
+        if (nit != classes_by_name.end() && !nit->second.empty()) atom = nit->second.back()->atom;   /* another module's */
+    }
     for (int tries = 0; !atom && tries < 0x2000; tries++) {
         class_atom_last = class_atom_last == 0xFFFF ? 0xE000 : (ATOM)(class_atom_last + 1);
-        atom = class_atom_last;
-        for (tt_class *list : { classes, class_pool }) for (tt_class *c = list; c; c = c->next) if (c->atom == atom) { atom = 0; break; }
+        if (classes_by_atom.find(class_atom_last) == classes_by_atom.end() &&
+            class_pool_atoms.find(class_atom_last) == class_pool_atoms.end())
+            atom = class_atom_last;
     }
     if (!atom) return nullptr;
-    tt_class *c = *pp;
-    if (c) { *pp = c->next; memset((void *)c, 0, sizeof *c); }
+    tt_class *c = reuse;
+    if (!c && !class_pool_all.empty()) c = *class_pool_all.begin();
+    if (c) { class_pool_take_locked(c); memset((void *)c, 0, sizeof *c); }
     else if (!(c = (tt_class *)calloc(1, sizeof *c))) return nullptr;
     size_t nlen = tt_wcslen(name);
     if (nlen > 256) nlen = 256;
@@ -810,12 +891,11 @@ extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, siz
     size_t n = 0;
     bool found = false;
     pthread_mutex_lock(&win_lock);
-    for (tt_class *c = classes; c; c = c->next) {
-        if (c->atom == atom) {
-            while (n + 1 < cap && n < 256 && c->name[n]) { tmp[n] = c->name[n]; n++; }
-            found = true;
-            break;
-        }
+    auto ait = classes_by_atom.find(atom);
+    if (ait != classes_by_atom.end() && !ait->second.empty()) {
+        tt_class *c = ait->second.back();
+        while (n + 1 < cap && n < 256 && c->name[n]) { tmp[n] = c->name[n]; n++; }
+        found = true;
     }
     if (!found) {
         auto it = leaked_class_atoms.find(atom);
@@ -958,10 +1038,14 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     if (err) { pthread_mutex_unlock(&win_lock); menu_name_free(mn); free(extra); destroy_small_icon(sm_intern); tt_set_last_error(err); return 0; }
     if (!wc_eq_ci(ver, base)) {
         class_ver_names[c] = (const char16_t *)ver;
-        for (tt_class *o = classes; o; o = o->next) {
-            if (o->atom == c->atom && class_ver_names.find(o) == class_ver_names.end()) {
-                leaked_class_atoms[c->atom] = (const char16_t *)c->name;
-                break;
+        auto ait = classes_by_atom.find(c->atom);
+        if (ait != classes_by_atom.end()) {
+            for (auto rit = ait->second.rbegin(); rit != ait->second.rend(); ++rit) {
+                tt_class *o = *rit;
+                if (class_ver_names.find(o) == class_ver_names.end()) {
+                    leaked_class_atoms[c->atom] = (const char16_t *)c->name;
+                    break;
+                }
             }
         }
     } else class_ver_names.erase(c);
@@ -969,7 +1053,7 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     c->inst = system ? NULL : k.inst; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm; c->icon_sm_intern = sm_intern;
     c->unicode = fixed >= 0 ? fixed != 0 : kind; c->dual = dual; c->system = system; c->global = global;
     c->extra = extra; c->menu_w = mn.w; c->menu_a = (ULONG_PTR)mn.w >> 16 ? mn.a : nullptr;   /* a resource ID: see class_menu_long */
-    c->next = classes; classes = c;
+    class_index_add_locked(c, ver);
     pthread_mutex_unlock(&win_lock);
     return c->atom;
 }
@@ -1007,13 +1091,9 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
     if (!err) {
         cls_serial = c->serial;
         gone_proc = c->proc; gone_unicode = c->unicode;
-        tt_class **pp = &classes;
-        while (*pp != c) pp = &(*pp)->next;
-        *pp = c->next;
+        class_index_del_locked(c);
         c->gone = true;
-        class_ver_names.erase(c);
-        for (tt_class *oc = classes; oc && !still_used; oc = oc->next)
-            if (oc->proc == gone_proc && oc->unicode == gone_unicode) still_used = true;
+        still_used = class_proc_counts.find({ gone_proc, gone_unicode }) != class_proc_counts.end();
         for (tt_window *ow = win_first; ow && !still_used; ow = ow->lnext) {
             if ((ow->proc == gone_proc && ow->proc_unicode == gone_unicode) ||
                 (ow->cls && ow->cls->proc == gone_proc && ow->cls->unicode == gone_unicode))
@@ -1032,7 +1112,7 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
         mn = { c->menu_w, c->menu_a }; c->menu_w = nullptr; c->menu_a = nullptr;
         extra = c->extra; c->extra = nullptr; c->cls_extra = 0;
         sm_intern = c->icon_sm_intern; c->icon_sm_intern = nullptr;
-        c->next = class_pool; class_pool = c;
+        class_pool_push_locked(c);
     }
     pthread_mutex_unlock(&win_lock);
     if (!err && cls_serial) tt_gdi_class_destroyed(cls_serial);
@@ -1310,8 +1390,11 @@ static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unic
         if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         WNDPROC in = proc_in(p);
         pthread_mutex_lock(&win_lock);
+        bool tracked = !c->gone;
+        if (tracked) class_proc_del_locked(c->proc, c->unicode);
         c->proc = in;
         if (in == p) { c->unicode = k; c->dual = false; }   /* an application's procedure: one kind; Titania's own set back: the class's kind stays */
+        if (tracked) class_proc_add_locked(c->proc, c->unicode);
         pthread_mutex_unlock(&win_lock);
         break;
     }

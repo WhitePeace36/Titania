@@ -43,9 +43,10 @@ static_assert(sizeof(CWPSTRUCT_) == (TT_64 ? 32 : 16) && sizeof(CWPRETSTRUCT_) =
 /* ------------------------------------------------------------------ the chains
  * One list, newest first, the thread hooks before the global ones (Windows calls them in that order). users: calls running;
  * an unhooked entry stays linked until they are back, so that CallNextHookEx finds its place. */
+enum : uint32_t { HOOK_DEAD = 1u << 31 };
 struct tt_hook {
-    int id; HOOKPROC_ fn; bool unicode, dead;
-    uint32_t users;
+    int id; HOOKPROC_ fn; bool unicode;
+    uint32_t state;              /* low 31 bits: active users; HOOK_DEAD: unhooked */
     HANDLE handle;
     tt_thread *owner, *target;   /* who installed it; the thread it is for (NULL: global). Pinned */
     HMODULE mod;                 /* a global hook's DLL, referenced (set_hook) */
@@ -55,8 +56,13 @@ struct tt_hook {
 };
 static tt_hook *hook_list;
 static uint32_t hook_serial;
-static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock: the list, hook_mask, the low-level queue */
+static pthread_rwlock_t hook_rw = PTHREAD_RWLOCK_INITIALIZER;   /* leaf rwlock: hook_list, hook_gen, global_hook_mask */
+static pthread_mutex_t ll_lock = PTHREAD_MUTEX_INITIALIZER;     /* leaf lock: ll_queue, ll_cond, HOOK_LL_BUSY */
 uint32_t tt_user32::hook_mask;
+static uint32_t global_hook_mask;
+static uint64_t hook_gen = 1;
+static __thread uint64_t tls_hook_gen;
+static __thread uint32_t tls_hook_mask;
 
 static bool is_ll(int id) { return id == WH_KEYBOARD_LL_ || id == WH_MOUSE_LL_; }
 extern "C" {
@@ -67,17 +73,44 @@ void tt_user32_ui_ext_hook_removed(HANDLE hh);   /* user32_ui_ext.cpp: SetWindow
 }
 static void mask_update_locked(void)
 {
-    uint32_t m = hook_mask & HOOK_LL_BUSY;
-    for (tt_hook *h = hook_list; h; h = h->next) if (!h->dead) m |= HOOK_BIT(h->id);
-    __atomic_store_n(&hook_mask, m, __ATOMIC_RELEASE);
+    uint32_t m = 0, gm = 0;
+    for (tt_hook *h = hook_list; h; h = h->next) {
+        if (!(__atomic_load_n(&h->state, __ATOMIC_RELAXED) & HOOK_DEAD)) {
+            uint32_t bit = HOOK_BIT(h->id);
+            m |= bit;
+            if (!h->target) gm |= bit;
+        }
+    }
+    __atomic_store_n(&global_hook_mask, gm, __ATOMIC_RELEASE);
+    uint32_t old_m = __atomic_load_n(&hook_mask, __ATOMIC_RELAXED);
+    while (!__atomic_compare_exchange_n(&hook_mask, &old_m, (old_m & HOOK_LL_BUSY) | m, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    __atomic_add_fetch(&hook_gen, 1u, __ATOMIC_RELEASE);
     tt_shm_watch_set(2, (m & HOOK_BIT(WH_KEYBOARD_LL_)) != 0);
     tt_shm_watch_set(3, (m & HOOK_BIT(WH_MOUSE_LL_)) != 0);
+}
+static inline uint32_t thread_mask_for_self(const tt_thread *me)
+{
+    uint64_t g = __atomic_load_n(&hook_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(tls_hook_gen == g, 1)) return tls_hook_mask;
+    tt::ScopedRdLock rlk(hook_rw);
+    g = __atomic_load_n(&hook_gen, __ATOMIC_ACQUIRE);
+    uint32_t tm = 0;
+    for (tt_hook *h = hook_list; h; h = h->next) {
+        if (!(__atomic_load_n(&h->state, __ATOMIC_RELAXED) & HOOK_DEAD) && (!h->target || h->target == me))
+            tm |= HOOK_BIT(h->id);
+    }
+    tls_hook_mask = tm;
+    tls_hook_gen = g;
+    return tm;
 }
 /* the first hook of the type from `from` on that is called on this thread, held (users) */
 static tt_hook *hook_hold_locked(tt_hook *from, int id, const tt_thread *me)
 {
     for (tt_hook *h = from; h; h = h->next)
-        if (!h->dead && h->id == id && (!h->target || h->target == me)) { h->users++; return h; }
+        if (!(__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) & HOOK_DEAD) && h->id == id && (!h->target || h->target == me)) {
+            __atomic_add_fetch(&h->state, 1u, __ATOMIC_ACQ_REL);
+            return h;
+        }
     return NULL;
 }
 /* Frees the unhooked entries that nobody runs, after unhooking those of ended threads that hooks_thread_exit did not see
@@ -92,15 +125,26 @@ static void hooks_reap(void)
     ll_sent_drain_retired();
     tt_shm_ensure_init();
     tt_hook *gone = NULL;
-    pthread_mutex_lock(&hook_lock);
-    for (tt_hook **p = &hook_list; *p;) {
-        tt_hook *h = *p;
-        if (__atomic_load_n(&(h->target ? h->target : h->owner)->finished, __ATOMIC_ACQUIRE)) h->dead = true;
-        if (h->dead && !h->users) { *p = h->next; h->next = gone; gone = h; }
-        else p = &h->next;
+    {
+        tt::ScopedWrLock wl(hook_rw);
+        bool changed = false;
+        for (tt_hook **p = &hook_list; *p;) {
+            tt_hook *h = *p;
+            uint32_t st = __atomic_load_n(&h->state, __ATOMIC_SEQ_CST);
+            if (!(st & HOOK_DEAD) &&
+                __atomic_load_n(&(h->target ? h->target : h->owner)->finished, __ATOMIC_ACQUIRE)) {
+                st = __atomic_or_fetch(&h->state, HOOK_DEAD, __ATOMIC_SEQ_CST);
+                changed = true;
+            }
+            if (st == HOOK_DEAD) {
+                *p = h->next; h->next = gone; gone = h;
+                changed = true;
+            } else {
+                p = &h->next;
+            }
+        }
+        if (changed) mask_update_locked();
     }
-    mask_update_locked();
-    pthread_mutex_unlock(&hook_lock);
     while (tt_hook *h = gone) {
         gone = h->next;
         if (h->mod) TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE)(h->mod);
@@ -109,16 +153,12 @@ static void hooks_reap(void)
 }
 static void hook_put(tt_hook *h)
 {
-    pthread_mutex_lock(&hook_lock);
-    bool last = !--h->users && h->dead;
-    pthread_mutex_unlock(&hook_lock);
-    if (last) hooks_reap();
+    if (__atomic_sub_fetch(&h->state, 1u, __ATOMIC_SEQ_CST) == HOOK_DEAD) hooks_reap();
 }
-/* at_end=true UnwindUndo callback: PlainLock avoids tt_nosuspend nesting / TLS teardown hazards */
+/* at_end=true UnwindUndo callback: atomic decrement avoids lock/TLS teardown hazards */
 static void hook_put_plain(void *p)
 {
-    tt::PlainLock l(hook_lock);
-    ((tt_hook *)p)->users--;
+    __atomic_sub_fetch(&((tt_hook *)p)->state, 1u, __ATOMIC_SEQ_CST);
 }
 
 /* The hooks running on this thread, the innermost last. A hook may leave by an exception or a longjmp, past hook_invoke:
@@ -220,18 +260,24 @@ static LRESULT call_hooks_cwp(int id, int code, WPARAM wp, LPARAM lp, bool unico
 {
     if (!hooked(id)) return 0;
     tt_thread *me = tt_ensure_thread();
-    pthread_mutex_lock(&hook_lock);
-    tt_hook *h = hook_hold_locked(hook_list, id, me);
-    pthread_mutex_unlock(&hook_lock);
+    if (!(thread_mask_for_self(me) & HOOK_BIT(id))) return 0;
+    tt_hook *h;
+    {
+        tt::ScopedRdLock rlk(hook_rw);
+        h = hook_hold_locked(hook_list, id, me);
+    }
     return h ? hook_invoke(h, code, wp, lp, unicode, cwp_src, cwp_sz, cwp_copydata) : 0;
 }
 __attribute__((noinline)) LRESULT tt_user32::call_hooks(int id, int code, WPARAM wp, LPARAM lp, bool unicode)
 {
     if (!hooked(id)) return 0;
     tt_thread *me = tt_ensure_thread();
-    pthread_mutex_lock(&hook_lock);
-    tt_hook *h = hook_hold_locked(hook_list, id, me);
-    pthread_mutex_unlock(&hook_lock);
+    if (!(thread_mask_for_self(me) & HOOK_BIT(id))) return 0;
+    tt_hook *h;
+    {
+        tt::ScopedRdLock rlk(hook_rw);
+        h = hook_hold_locked(hook_list, id, me);
+    }
     return h ? hook_invoke(h, code, wp, lp, unicode) : 0;
 }
 
@@ -254,11 +300,13 @@ static void ll_sent_drain_retired(void)
 /* on the installing thread (process_sent). The hook is looked up again: it may be gone since */
 static LRESULT ll_run(tt_sent *s)
 {
-    pthread_mutex_lock(&hook_lock);
-    tt_hook *h = hook_list;
-    while (h && (h->handle != (HANDLE)s->cb_data || h->dead)) h = h->next;
-    if (h) { h->users++; __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELEASE); }   /* (before the call: it may not return) */
-    pthread_mutex_unlock(&hook_lock);
+    tt_hook *h = NULL;
+    {
+        tt::ScopedRdLock rlk(hook_rw);
+        h = hook_list;
+        while (h && (h->handle != (HANDLE)s->cb_data || (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) & HOOK_DEAD))) h = h->next;
+        if (h) { __atomic_add_fetch(&h->state, 1u, __ATOMIC_ACQ_REL); __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELEASE); }   /* (before the call: it may not return) */
+    }
     return h ? hook_invoke(h, (int)s->msg, s->w, (LPARAM)&((ll_sent *)s)->d, true) : 0;
 }
 /* A thread of the program (SendInput) sleeps until the hook's answer, handling the messages sent to it meanwhile as in SendMessage, or
@@ -361,9 +409,11 @@ static LRESULT ll_invoke(tt_hook *h, int code, WPARAM wp, const void *data)   /*
 }
 static bool ll_call(int id, UINT msg, const void *data)
 {
-    pthread_mutex_lock(&hook_lock);
-    tt_hook *h = hook_hold_locked(hook_list, id, NULL);
-    pthread_mutex_unlock(&hook_lock);
+    tt_hook *h;
+    {
+        tt::ScopedRdLock rlk(hook_rw);
+        h = hook_hold_locked(hook_list, id, NULL);
+    }
     return h && ll_invoke(h, 0 /* HC_ACTION */, msg, data) != 0;
 }
 __attribute__((noinline)) bool tt_user32::ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt)
@@ -390,23 +440,23 @@ extern "C" bool tt_user_remote_ll_mouse(UINT msg, LONG x, LONG y, DWORD mouse_da
     return ll_call(WH_MOUSE_LL_, msg, &m);
 }
 
-static std::deque<ll_event> *ll_queue;   /* (hook_lock) never freed: its thread outlives the static destructors */
+static std::deque<ll_event> *ll_queue;   /* (ll_lock) never freed: its thread outlives the static destructors */
 static pthread_cond_t ll_cond = PTHREAD_COND_INITIALIZER;
 static __thread bool ll_self;
 static void *ll_thread(void *)
 {
     ll_self = true;
-    pthread_mutex_lock(&hook_lock);
+    pthread_mutex_lock(&ll_lock);
     for (;;) {
         while (ll_queue->empty()) {
             __atomic_and_fetch(&hook_mask, ~HOOK_LL_BUSY, __ATOMIC_RELEASE);
-            pthread_cond_wait(&ll_cond, &hook_lock);
+            pthread_cond_wait(&ll_cond, &ll_lock);
         }
         ll_event e = ll_queue->front();
         ll_queue->pop_front();
-        pthread_mutex_unlock(&hook_lock);
+        pthread_mutex_unlock(&ll_lock);
         e.run(e);
-        pthread_mutex_lock(&hook_lock);
+        pthread_mutex_lock(&ll_lock);
     }
     return nullptr;
 }
@@ -422,8 +472,8 @@ __attribute__((noinline)) bool tt_user32::ll_defer(const ll_event &e, uint32_t m
     if (ll_self || (mask != HOOK_LL_BUSY && (tt_thread_has_teb() || in_send_input))) return false;
     bool remote = ((mask & HOOK_BIT(WH_KEYBOARD_LL_)) && tt_shm_watch_has_other(2)) ||
                   ((mask & HOOK_BIT(WH_MOUSE_LL_)) && tt_shm_watch_has_other(3));
-    tt::ScopedLock l(hook_lock);
-    if (!(hook_mask & mask) && !remote) return false;
+    tt::ScopedLock l(ll_lock);
+    if (!(__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & mask) && !remote) return false;
     if (!ll_queue) {
         std::deque<ll_event> *q = new (std::nothrow) std::deque<ll_event>;
         if (!q) return false;
@@ -493,13 +543,15 @@ static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
     tt_thread_pin(me);
     h->id = id; h->fn = (HOOKPROC_)fn; h->unicode = unicode; h->owner = me; h->target = target;
     tt_shm_ensure_init();
-    pthread_mutex_lock(&hook_lock);
-    HANDLE handle = h->handle = (HANDLE)(uintptr_t)(0x10000000u | (++hook_serial & 0x0FFFFFFF));   /* not reused soon: a stale handle finds nothing */
-    tt_hook **p = &hook_list;
-    if (!target) while (*p && (*p)->target) p = &(*p)->next;
-    h->next = *p; *p = h;
-    mask_update_locked();
-    pthread_mutex_unlock(&hook_lock);
+    HANDLE handle;
+    {
+        tt::ScopedWrLock wl(hook_rw);
+        handle = h->handle = (HANDLE)(uintptr_t)(0x10000000u | (++hook_serial & 0x0FFFFFFF));   /* not reused soon: a stale handle finds nothing */
+        tt_hook **p = &hook_list;
+        if (!target) while (*p && (*p)->target) p = &(*p)->next;
+        h->next = *p; *p = h;
+        mask_update_locked();
+    }
     TT_TRACE("SetWindowsHookEx(%d, %p, tid %u) -> %p\n", id, fn, tid, handle);
     if (mod) tt_set_last_error(0);   /* as Windows: only with a module */
     return handle;
@@ -510,12 +562,18 @@ static WINAPI HANDLE tt_SetWindowsHookExAW(int id, void *fn, HINSTANCE m, DWORD 
 static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE hh)
 {
     hooks_reap();   /* (a hook whose thread ended is gone already) */
-    pthread_mutex_lock(&hook_lock);
-    tt_hook *h = hook_list;
-    while (h && (h->handle != hh || h->dead)) h = h->next;
-    if (h) h->dead = true;
-    pthread_mutex_unlock(&hook_lock);
-    if (!h) { tt_set_last_error(1404 /* ERROR_INVALID_HOOK_HANDLE */); return FALSE; }
+    bool found = false;
+    {
+        tt::ScopedWrLock wl(hook_rw);
+        tt_hook *h = hook_list;
+        while (h && (h->handle != hh || (__atomic_load_n(&h->state, __ATOMIC_RELAXED) & HOOK_DEAD))) h = h->next;
+        if (h) {
+            __atomic_or_fetch(&h->state, HOOK_DEAD, __ATOMIC_SEQ_CST);
+            mask_update_locked();
+            found = true;
+        }
+    }
+    if (!found) { tt_set_last_error(1404 /* ERROR_INVALID_HOOK_HANDLE */); return FALSE; }
     hooks_reap();
     tt_user32_ui_ext_hook_removed(hh);
     return TRUE;
@@ -526,10 +584,16 @@ void tt_user32::hooks_thread_exit(tt_thread *t)
 {
     if (!nframes && !(__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & ~HOOK_LL_BUSY)) return;
     tt_shm_ensure_init();
-    tt::ScopedLock l(hook_lock);
-    while (nframes) frames[--nframes].hook->users--;   /* ended inside a hook, or hooks that never returned */
-    for (tt_hook *h = hook_list; h; h = h->next) if ((h->target ? h->target : h->owner) == t) h->dead = true;
-    mask_update_locked();
+    tt::ScopedWrLock wl(hook_rw);
+    while (nframes) __atomic_sub_fetch(&frames[--nframes].hook->state, 1u, __ATOMIC_SEQ_CST);   /* ended inside a hook, or hooks that never returned */
+    bool changed = false;
+    for (tt_hook *h = hook_list; h; h = h->next) {
+        if ((h->target ? h->target : h->owner) == t && !(__atomic_load_n(&h->state, __ATOMIC_RELAXED) & HOOK_DEAD)) {
+            __atomic_or_fetch(&h->state, HOOK_DEAD, __ATOMIC_SEQ_CST);
+            changed = true;
+        }
+    }
+    if (changed) mask_update_locked();
 }
 /* the next hook behind the one running on this thread, whatever the handle says (NULL too), as on Windows */
 constexpr size_t CWP_BUF_SZ = 2560;
@@ -562,9 +626,11 @@ static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int code, WPARAM wp, LPARAM l
     if (!f) { tt_set_last_error(1404 /* ERROR_INVALID_HOOK_HANDLE */); return 0; }
     tt_hook *cur = f->hook;
     tt_thread *me = tt_ensure_thread();
-    pthread_mutex_lock(&hook_lock);
-    tt_hook *n = hook_hold_locked(cur->next, cur->id, me);
-    pthread_mutex_unlock(&hook_lock);
+    tt_hook *n;
+    {
+        tt::ScopedRdLock rlk(hook_rw);
+        n = hook_hold_locked(cur->next, cur->id, me);
+    }
     if (!n) return 0;
     if (!is_ll(n->id)) {
         if (f->cwp_src && f->cwp_sz && f->cwp_sz <= CWP_BUF_SZ && lp &&
@@ -814,14 +880,16 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
 
 static bool thread_sent_hooked(tt_thread *me)
 {
-    pthread_mutex_lock(&hook_lock);
-    bool any = false;
+    constexpr uint32_t sent_bits = HOOK_BIT(WH_CALLWNDPROC_) | HOOK_BIT(WH_CALLWNDPROCRET_);
+    if (__atomic_load_n(&global_hook_mask, __ATOMIC_ACQUIRE) & sent_bits) return true;
+    if (tt_thread_has_teb() && tt_current() == me)
+        return (thread_mask_for_self(me) & sent_bits) != 0;
+    tt::ScopedRdLock rlk(hook_rw);
     for (tt_hook *h = hook_list; h; h = h->next) {
-        if (!h->dead && (h->id == WH_CALLWNDPROC_ || h->id == WH_CALLWNDPROCRET_) &&
-            (!h->target || h->target == me)) { any = true; break; }
+        if (!(__atomic_load_n(&h->state, __ATOMIC_RELAXED) & HOOK_DEAD) && (h->id == WH_CALLWNDPROC_ || h->id == WH_CALLWNDPROCRET_) &&
+            (!h->target || h->target == me)) return true;
     }
-    pthread_mutex_unlock(&hook_lock);
-    return any;
+    return false;
 }
 namespace tt_user32 { bool thread_sent_hooked_for(HWND hwnd); }
 bool tt_user32::thread_sent_hooked_for(HWND hwnd)
@@ -889,9 +957,7 @@ __attribute__((noinline)) bool tt_user32::cbt_refuses_activation(HWND h, bool mo
 static bool have_hook(int id)
 {
     tt_thread *me = tt_ensure_thread();
-    tt::ScopedLock l(hook_lock);
-    for (tt_hook *h = hook_list; h; h = h->next) if (!h->dead && h->id == id && (!h->target || h->target == me)) return true;
-    return false;
+    return (thread_mask_for_self(me) & HOOK_BIT(id)) != 0;
 }
 #define TT_NOSP __attribute__((no_stack_protector))
 static WINAPI __attribute__((noinline, cold)) BOOL call_msg_filter_slow(MSG *msg, int code, bool write_back)

@@ -2579,36 +2579,79 @@ static WINAPI BOOL tt_WTSVirtualChannelClose(HANDLE ch)
 static WINAPI BOOL tt_WTSVirtualChannelRead(HANDLE ch, ULONG timeout, char *buf, ULONG sz, ULONG *read)
 {
     (void)timeout;
-    if (read && tt_mem_writable(read, sizeof *read)) *read = 0;
+    if (read && tt_mem_writable(read, sizeof *read)) (void)tt_poke(read, (ULONG)0);
     if (!ch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if ((sz && (!buf || !tt_mem_writable(buf, sz))) || !read || !tt_mem_writable(read, sizeof *read)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    tt::ScopedLock lk(g_wts_vc_lock);
-    auto it = g_wts_vchans.find((ULONG_PTR)ch);
-    if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    ULONG n = (ULONG)std::min<size_t>(sz, it->second.in_buf.size());
-    if (n) {
-        memcpy(buf, it->second.in_buf.data(), n);
-        it->second.in_buf.erase(it->second.in_buf.begin(), it->second.in_buf.begin() + n);
+    std::vector<uint8_t> tmp;
+    ULONG n = 0;
+    {
+        tt::ScopedLock lk(g_wts_vc_lock);
+        auto it = g_wts_vchans.find((ULONG_PTR)ch);
+        if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        n = (ULONG)std::min<size_t>(sz, it->second.in_buf.size());
+        if (n) {
+            if (n == it->second.in_buf.size()) {
+                tmp.swap(it->second.in_buf);
+            } else {
+                if (!tt::can_alloc_hw((size_t)n) || !tt::try_vec_grow(tmp, (size_t)n)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                tmp.assign(it->second.in_buf.begin(), it->second.in_buf.begin() + n);
+                it->second.in_buf.erase(it->second.in_buf.begin(), it->second.in_buf.begin() + n);
+            }
+        }
     }
-    *read = n;
+    if (n && !tt_poke_copy(buf, tmp.data(), n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_poke(read, n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_WTSVirtualChannelWrite(HANDLE ch, char *buf, ULONG len, ULONG *written)
 {
-    if (written && tt_mem_writable(written, sizeof *written)) *written = 0;
+    if (written && tt_mem_writable(written, sizeof *written)) (void)tt_poke(written, (ULONG)0);
     if (!ch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if ((len && (!buf || !tt_mem_readable(buf, len))) || !written || !tt_mem_writable(written, sizeof *written)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    tt::ScopedLock lk(g_wts_vc_lock);
-    auto it = g_wts_vchans.find((ULONG_PTR)ch);
-    if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (len) it->second.out_buf.insert(it->second.out_buf.end(), (const uint8_t *)buf, (const uint8_t *)buf + len);
-    *written = len;
+    {
+        tt::ScopedLock lk(g_wts_vc_lock);
+        if (g_wts_vchans.find((ULONG_PTR)ch) == g_wts_vchans.end()) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+    }
+    std::vector<uint8_t> tmp;
+    if (len) {
+        if (!tt::can_alloc_hw((size_t)len) || !tt::try_vec_grow(tmp, (size_t)len)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        tmp.resize((size_t)len);
+        if (!tt_peek_copy(tmp.data(), buf, (size_t)len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
+    {
+        tt::ScopedLock lk(g_wts_vc_lock);
+        auto it = g_wts_vchans.find((ULONG_PTR)ch);
+        if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (len) {
+            if (it->second.out_buf.empty()) {
+                it->second.out_buf.swap(tmp);
+            } else {
+                size_t total = 0;
+                if (!tt::checked_add(it->second.out_buf.size(), (size_t)len, &total) ||
+                    !tt::can_alloc_hw(total) || !tt::try_vec_grow(it->second.out_buf, total)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                it->second.out_buf.insert(it->second.out_buf.end(), tmp.begin(), tmp.end());
+            }
+        }
+    }
+    if (!tt_poke(written, len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_WTSVirtualChannelPurgeInput(HANDLE ch)
@@ -2633,8 +2676,8 @@ static WINAPI BOOL tt_WTSVirtualChannelPurgeOutput(HANDLE ch)
 }
 static WINAPI BOOL tt_WTSVirtualChannelQuery(HANDLE ch, DWORD cls, void **buf, DWORD *bytes)
 {
-    if (buf && tt_mem_writable(buf, sizeof *buf)) *buf = nullptr;
-    if (bytes && tt_mem_writable(bytes, sizeof *bytes)) *bytes = 0;
+    if (buf && tt_mem_writable(buf, sizeof *buf)) (void)tt_poke(buf, (void *)nullptr);
+    if (bytes && tt_mem_writable(bytes, sizeof *bytes)) (void)tt_poke(bytes, (DWORD)0);
     if (!ch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!buf || !bytes || !tt_mem_writable(buf, sizeof *buf) || !tt_mem_writable(bytes, sizeof *bytes)) {
@@ -2647,13 +2690,27 @@ static WINAPI BOOL tt_WTSVirtualChannelQuery(HANDLE ch, DWORD cls, void **buf, D
         if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (cls == 0u /* WTSVirtualClientData */) {
             if (!it->second.in_buf.empty()) {
-                payload = it->second.in_buf;
+                size_t need = it->second.in_buf.size();
+                if (!tt::can_alloc_hw(need) || !tt::try_vec_grow(payload, need)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                payload.assign(it->second.in_buf.begin(), it->second.in_buf.end());
             } else {
+                size_t need = it->second.name.size() + 1;
+                if (!tt::try_vec_grow(payload, need)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
                 payload.assign(it->second.name.begin(), it->second.name.end());
                 payload.push_back(0);
             }
         } else if (cls == 1u /* WTSVirtualFileHandle */) {
             HANDLE fh = ch;
+            if (!tt::try_vec_grow(payload, sizeof(HANDLE))) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             payload.resize(sizeof(HANDLE));
             memcpy(payload.data(), &fh, sizeof(HANDLE));
         } else {
@@ -2664,8 +2721,12 @@ static WINAPI BOOL tt_WTSVirtualChannelQuery(HANDLE ch, DWORD cls, void **buf, D
     void *out = wts_alloc(payload.size(), WtsAllocKind::Generic);
     if (!out) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (!payload.empty()) memcpy(out, payload.data(), payload.size());
-    *buf = out;
-    *bytes = (DWORD)payload.size();
+    if (!tt_poke(buf, out) || !tt_poke(bytes, (DWORD)payload.size())) {
+        (void)tt_poke(buf, (void *)nullptr);
+        (void)wts_free_tracked(out, false, WtsAllocKind::Generic);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }

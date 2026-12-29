@@ -29,6 +29,7 @@
 #include "util/unwind_lock.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
+#include "util/rwlock.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <string>
 #include <vector>
@@ -2619,11 +2620,14 @@ static WINAPI WORD tt_GetMUILanguage(void) { return __atomic_load_n(&mui_lang, _
 static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l);
 
 namespace {
-enum ChainState : uint8_t { CHAIN_INSTALLING, CHAIN_INSTALLED, CHAIN_UNINSTALLING, CHAIN_DEAD, CHAIN_REAPING };
+enum ChainState : uint8_t { CHAIN_INSTALLING, CHAIN_INSTALLED, CHAIN_UNINSTALLING, CHAIN_DEAD, CHAIN_REAPING, CHAIN_ERASED };
 struct subclass { SUBCLASSPROC_ proc; UINT_PTR id; DWORD_PTR ref; bool removed; };
-struct alignas(4) subclass_chain {
+struct subclass_chain {
     HWND hwnd = NULL;
     WNDPROC_ original = NULL;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;   /* lock order: chains_rw -> mu */
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    uint32_t waiters = 0;
     std::vector<subclass> procs;   /* procs.back() runs first */
     bool ansi = false;             /* the window's kind before subclassing */
     ChainState state = CHAIN_INSTALLING;
@@ -2633,8 +2637,17 @@ struct alignas(4) subclass_chain {
     uint32_t active_calls = 0;     /* in-flight subclass_wndproc invocations holding procs indices */
     uint32_t refs = 1;
     subclass_chain *next_retired = nullptr;
+    ~subclass_chain()
+    {
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&mu);
+    }
 };
 static_assert(alignof(subclass_chain) >= 2, "low bit tags WM_NCDESTROY");
+inline void chain_wake_locked(subclass_chain *c)
+{
+    if (c->waiters > 0) pthread_cond_broadcast(&c->cv);
+}
 void chain_ref(subclass_chain *c) { if (c) __atomic_add_fetch(&c->refs, 1u, __ATOMIC_RELAXED); }
 void chain_unref(subclass_chain *c) { if (c && __atomic_sub_fetch(&c->refs, 1u, __ATOMIC_ACQ_REL) == 0) delete c; }
 struct ChainRef {
@@ -2652,19 +2665,13 @@ struct ChainRef {
     subclass_chain *operator->() const { return p; }
     explicit operator bool() const { return p != nullptr; }
 };
-pthread_mutex_t sub_lock = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t sub_cond = PTHREAD_COND_INITIALIZER;
+pthread_rwlock_t chains_rw = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<HWND, subclass_chain *> *chains;
 subclass_chain *retired_chains = nullptr;
 void drain_retired_chains()
 {
     if (__builtin_expect(!__atomic_load_n(&retired_chains, __ATOMIC_ACQUIRE), 1)) return;
-    subclass_chain *list;
-    {
-        tt::ScopedLock lk(sub_lock);
-        list = retired_chains;
-        __atomic_store_n(&retired_chains, nullptr, __ATOMIC_RELAXED);
-    }
+    subclass_chain *list = __atomic_exchange_n(&retired_chains, (subclass_chain *)nullptr, __ATOMIC_ACQ_REL);
     while (list) {
         subclass_chain *next = list->next_retired;
         delete list;
@@ -2698,20 +2705,15 @@ void abort_chain_uninstall(void *p)
 {
     auto *c = (subclass_chain *)p;
     if (!c) return;
-    {
-        tt::PlainLock pl(sub_lock);
-        if (chains) {
-            auto it = chains->find(c->hwnd);
-            if (it != chains->end() && it->second == c && c->state == CHAIN_UNINSTALLING) {
-                if (c->procs.empty()) {
-                    c->state = CHAIN_DEAD;
-                } else {
-                    c->state = CHAIN_INSTALLED;
-                    c->pending_uninstall = false;
-                }
-            }
+    tt::PlainLock pl(c->mu);
+    if (c->state == CHAIN_UNINSTALLING) {
+        if (c->procs.empty()) {
+            c->state = CHAIN_DEAD;
+        } else {
+            c->state = CHAIN_INSTALLED;
+            c->pending_uninstall = false;
         }
-        pthread_cond_broadcast(&sub_cond);
+        chain_wake_locked(c);
     }
 }
 
@@ -2719,13 +2721,11 @@ void abort_chain_reap(void *p)
 {
     auto *c = (subclass_chain *)p;
     if (!c) return;
-    tt::PlainLock pl(sub_lock);
-    if (chains) {
-        auto it = chains->find(c->hwnd);
-        if (it != chains->end() && it->second == c && c->state == CHAIN_REAPING)
-            c->state = CHAIN_DEAD;
+    tt::PlainLock pl(c->mu);
+    if (c->state == CHAIN_REAPING) {
+        c->state = CHAIN_DEAD;
+        chain_wake_locked(c);
     }
-    pthread_cond_broadcast(&sub_cond);
 }
 
 bool reap_dead_chain(HWND h, WNDPROC_ *orig_out = nullptr)
@@ -2734,11 +2734,15 @@ bool reap_dead_chain(HWND h, WNDPROC_ *orig_out = nullptr)
     bool was_destroyed = false;
     tt::UnwindUndo reap_undo((void *)nullptr, abort_chain_reap, /*at_end=*/true);
     {
-        tt::ScopedLock lk(sub_lock);
+        tt::ScopedRdLock rlk(chains_rw);
         if (!chains) return false;
         auto it = chains->find(h);
-        if (it == chains->end() || it->second->state != CHAIN_DEAD) return false;
+        if (it == chains->end()) return false;
         dead.reset(it->second);
+    }
+    {
+        tt::ScopedLock lk(dead->mu);
+        if (dead->state != CHAIN_DEAD) return false;
         was_destroyed = dead->destroyed;
         dead->state = CHAIN_REAPING;
         reap_undo.held(dead.get());
@@ -2754,7 +2758,8 @@ bool reap_dead_chain(HWND h, WNDPROC_ *orig_out = nullptr)
     }
     ChainRef drop_map;
     {
-        tt::ScopedLock lk(sub_lock);
+        tt::ScopedWrLock wlk(chains_rw);
+        tt::ScopedLock lk(dead->mu);
         if (restored || dead->destroyed || !dead->procs.empty() || !dorig) {
             if (chains) {
                 auto it = chains->find(h);
@@ -2763,12 +2768,13 @@ bool reap_dead_chain(HWND h, WNDPROC_ *orig_out = nullptr)
                     chains->erase(it);
                 }
             }
+            dead->state = CHAIN_ERASED;
         } else {
             dead->state = CHAIN_INSTALLED;
             dead->pending_uninstall = false;
         }
         reap_undo.end();
-        pthread_cond_broadcast(&sub_cond);
+        chain_wake_locked(dead.get());
     }
     return true;
 }
@@ -2779,7 +2785,7 @@ void finish_subclass_call(subclass_chain *c, bool is_ncdestroy, tt::UnwindUndo *
     WNDPROC_ orig = NULL; bool ansi = false, do_restore = false, was_destroyed = false;
     tt::UnwindUndo uninst_undo((void *)nullptr, abort_chain_uninstall, /*at_end=*/true);
     {
-        tt::ScopedLock lk(sub_lock);
+        tt::ScopedLock lk(c->mu);
         if (undo) undo->end();
         if (is_ncdestroy) {
             c->destroyed = true;
@@ -2789,16 +2795,11 @@ void finish_subclass_call(subclass_chain *c, bool is_ncdestroy, tt::UnwindUndo *
         if (--c->active_calls == 0) {
             auto &v = c->procs;
             v.erase(std::remove_if(v.begin(), v.end(), [](const subclass &s) { return s.removed; }), v.end());
-            if (c->pending_uninstall || v.empty()) {
-                if (chains) {
-                    auto it = chains->find(h);
-                    if (it != chains->end() && it->second == c && c->state == CHAIN_INSTALLED) {
-                        c->state = CHAIN_UNINSTALLING;
-                        __atomic_store_n(&c->restored, false, __ATOMIC_RELAXED);
-                        uninst_undo.held(c);
-                        orig = c->original; ansi = c->ansi; was_destroyed = c->destroyed; do_restore = true;
-                    }
-                }
+            if ((c->pending_uninstall || v.empty()) && c->state == CHAIN_INSTALLED) {
+                c->state = CHAIN_UNINSTALLING;
+                __atomic_store_n(&c->restored, false, __ATOMIC_RELAXED);
+                uninst_undo.held(c);
+                orig = c->original; ansi = c->ansi; was_destroyed = c->destroyed; do_restore = true;
             }
         }
     }
@@ -2813,18 +2814,20 @@ void finish_subclass_call(subclass_chain *c, bool is_ncdestroy, tt::UnwindUndo *
         }
         ChainRef drop;
         {
-            tt::ScopedLock lk(sub_lock);
+            tt::ScopedWrLock wlk(chains_rw);
+            tt::ScopedLock lk(c->mu);
             if (restored || c->destroyed) {
                 if (chains) {
                     auto it = chains->find(h);
                     if (it != chains->end() && it->second == c) { drop.reset(it->second, false); chains->erase(it); }
                 }
+                c->state = CHAIN_ERASED;
             } else {
                 c->state = CHAIN_INSTALLED;
                 c->pending_uninstall = false;
             }
             uninst_undo.end();
-            pthread_cond_broadcast(&sub_cond);
+            chain_wake_locked(c);
         }
     }
     chain_unref(c);
@@ -2836,8 +2839,8 @@ LRESULT call_chain(subclass_chain *c, HWND h, int level, UINT msg, WPARAM w, LPA
     static void *cwp_slot_; cwp_t const cwp = (cwp_t)tt_cached_builtin(&cwp_slot_, "user32", "CallWindowProcW");
     subclass s = {}; WNDPROC_ original = NULL;
     {
-        /* the lock only covers the lookup: the procedures may send this window more messages */
-        tt::ScopedLock lk(sub_lock);
+        /* per-window lock only covers the lookup: procedures may send this window more messages */
+        tt::ScopedLock lk(c->mu);
         original = c->original;
         if (level >= (int)c->procs.size()) level = (int)c->procs.size() - 1;
         while (level >= 0 && c->procs[(size_t)level].removed) level--;
@@ -2874,34 +2877,37 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
         if (v) finish_subclass_call((subclass_chain *)(v & ~(uintptr_t)1), (v & 1) != 0);
     });
     for (;;) {
-        bool need_reap = false;
+        ChainRef cur;
         {
-            tt::ScopedLock lk(sub_lock);
-            while (chains) {
-                auto it = chains->find(h);
-                if (it == chains->end()) break;
-                if (it->second->state == CHAIN_DEAD) {
-                    passthrough = __atomic_load_n(&it->second->original, __ATOMIC_ACQUIRE);
-                    need_reap = true;
-                    break;
-                }
-                if (it->second->state == CHAIN_INSTALLING) {
-                    if (tt_process_only_exiter()) break;
-                    tt_cond_wait_look(&sub_cond, &sub_lock);
-                    continue;
-                }
-                if (it->second->state == CHAIN_UNINSTALLING || it->second->state == CHAIN_REAPING) {
-                    passthrough = __atomic_load_n(&it->second->original, __ATOMIC_ACQUIRE);
-                    break;
-                }
-                c = it->second;
-                chain_ref(c);
+            tt::ScopedRdLock rlk(chains_rw);
+            if (!chains) break;
+            auto it = chains->find(h);
+            if (it == chains->end()) break;
+            cur.reset(it->second);
+        }
+        bool need_reap = false, retry = false;
+        {
+            tt::ScopedLock lk(cur->mu);
+            while (cur->state == CHAIN_INSTALLING && !tt_process_only_exiter()) {
+                cur->waiters++;
+                tt_cond_wait_look(&cur->cv, &cur->mu);
+                cur->waiters--;
+            }
+            if (cur->state == CHAIN_ERASED) {
+                retry = true;
+            } else if (cur->state == CHAIN_DEAD) {
+                passthrough = __atomic_load_n(&cur->original, __ATOMIC_ACQUIRE);
+                need_reap = true;
+            } else if (cur->state == CHAIN_UNINSTALLING || cur->state == CHAIN_REAPING) {
+                passthrough = __atomic_load_n(&cur->original, __ATOMIC_ACQUIRE);
+            } else if (cur->state == CHAIN_INSTALLED) {
+                c = cur.release();
                 c->active_calls++;
                 call_undo.held((void *)((uintptr_t)c | (msg == 0x0082 /* WM_NCDESTROY */ ? 1u : 0u)));
                 top = (int)c->procs.size() - 1;
-                break;
             }
         }
+        if (retry) continue;
         if (need_reap) {
             if (reap_dead_chain(h, &passthrough)) break;
             continue;
@@ -2933,54 +2939,70 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
     tt::UnwindUndo install_undo((void *)nullptr, [](void *p) {
         auto *c = (subclass_chain *)p;
         if (!c) return;
-        tt::PlainLock pl(sub_lock);
-        if (chains) {
-            auto it = chains->find(c->hwnd);
-            if (it != chains->end() && it->second == c && c->state == CHAIN_INSTALLING)
-                c->state = CHAIN_DEAD;
+        {
+            tt::PlainLock pl(c->mu);
+            if (c->state == CHAIN_INSTALLING) c->state = CHAIN_DEAD;
+            chain_wake_locked(c);
         }
         if (__atomic_sub_fetch(&c->refs, 1u, __ATOMIC_ACQ_REL) == 0) {
-            c->next_retired = retired_chains;
-            __atomic_store_n(&retired_chains, c, __ATOMIC_RELEASE);
+            subclass_chain *head = __atomic_load_n(&retired_chains, __ATOMIC_RELAXED);
+            do { c->next_retired = head; }
+            while (!__atomic_compare_exchange_n(&retired_chains, &head, c, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         }
-        pthread_cond_broadcast(&sub_cond);
     }, /*at_end=*/true);
     for (;;) {
-        bool need_reap = false;
+        ChainRef cur;
         {
-            tt::ScopedLock lk(sub_lock);
+            tt::ScopedRdLock rlk(chains_rw);
+            if (chains) {
+                auto it = chains->find(h);
+                if (it != chains->end()) cur.reset(it->second);
+            }
+        }
+        if (!cur) {
+            tt::ScopedWrLock wlk(chains_rw);
             if (!chains) {
                 chains = new (std::nothrow) std::unordered_map<HWND, subclass_chain *>();
                 if (!chains) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             }
-            for (;;) {
-                auto it = chains->find(h);
-                if (it != chains->end() && it->second->state == CHAIN_DEAD) { need_reap = true; break; }
-                if (it == chains->end()) {
-                    subclass_chain *nc = new (std::nothrow) subclass_chain();
-                    if (!nc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-                    nc->hwnd = h;
-                    nc->procs.push_back({ proc, id, ref, false });
-                    fresh = nc;               /* install_undo owns initial ref */
-                    chain_ref(nc);            /* map owns 1 ref */
-                    (*chains)[h] = nc;
-                    install_undo.held(nc);
-                    break;
-                }
-                if (it->second->state != CHAIN_INSTALLED) {
-                    if (tt_process_only_exiter()) return FALSE;
-                    tt_cond_wait_look(&sub_cond, &sub_lock);
-                    continue;
-                }
-                subclass_chain *c = it->second;
-                if (!c->destroyed) c->pending_uninstall = false;
-                for (subclass &s : c->procs) if (!s.removed && s.proc == proc && s.id == id) { s.ref = ref; return TRUE; }   /* update the data */
-                c->procs.push_back({ proc, id, ref, false });
+            auto it = chains->find(h);
+            if (it != chains->end()) {
+                cur.reset(it->second);
+            } else {
+                subclass_chain *nc = new (std::nothrow) subclass_chain();
+                if (!nc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                nc->hwnd = h;
+                nc->procs.push_back({ proc, id, ref, false });
+                fresh = nc;               /* install_undo owns initial ref */
+                chain_ref(nc);            /* map owns 1 ref */
+                (*chains)[h] = nc;
+                install_undo.held(nc);
+                break;
+            }
+        }
+        bool need_reap = false, retry = false;
+        {
+            tt::ScopedLock lk(cur->mu);
+            while (cur->state != CHAIN_INSTALLED && cur->state != CHAIN_DEAD && cur->state != CHAIN_ERASED && !tt_process_only_exiter()) {
+                cur->waiters++;
+                tt_cond_wait_look(&cur->cv, &cur->mu);
+                cur->waiters--;
+            }
+            if (cur->state == CHAIN_ERASED) {
+                retry = true;
+            } else if (cur->state == CHAIN_DEAD) {
+                need_reap = true;
+            } else if (cur->state != CHAIN_INSTALLED) {
+                return FALSE;
+            } else {
+                if (!cur->destroyed) cur->pending_uninstall = false;
+                for (subclass &s : cur->procs) if (!s.removed && s.proc == proc && s.id == id) { s.ref = ref; return TRUE; }   /* update the data */
+                cur->procs.push_back({ proc, id, ref, false });
                 return TRUE;
             }
         }
+        if (retry) continue;
         if (need_reap) { reap_dead_chain(h); continue; }
-        break;
     }
     /* First install for this window: always install subclass_wndproc via SetWindowLongPtrW (Windows
      * converts an ANSI window to Unicode while subclassed and restores the original proc on uninstall). */
@@ -3007,21 +3029,26 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
             setprop(h, (const WCHAR *)u"CC32SubclassInfo", (HANDLE)fresh);
     }
     ChainRef drop_map, drop_self;
-    {
-        tt::ScopedLock lk(sub_lock);
-        drop_self.reset(fresh, false);
-        if (!installed) {   /* the old value reads as its image thunk */
+    drop_self.reset(fresh, false);
+    if (!installed) {   /* the old value reads as its image thunk */
+        tt::ScopedWrLock wlk(chains_rw);
+        tt::ScopedLock lk(fresh->mu);
+        if (chains) {
             auto it = chains->find(h);
             if (it != chains->end() && it->second == fresh) { drop_map.reset(it->second, false); chains->erase(it); }
-            install_undo.end();
-            pthread_cond_broadcast(&sub_cond);
-            return FALSE;
         }
+        fresh->state = CHAIN_ERASED;
+        install_undo.end();
+        chain_wake_locked(fresh);
+        return FALSE;
+    }
+    {
+        tt::ScopedLock lk(fresh->mu);
         fresh->ansi = ansi;
         fresh->original = orig;
         fresh->state = CHAIN_INSTALLED;
         install_undo.end();
-        pthread_cond_broadcast(&sub_cond);
+        chain_wake_locked(fresh);
     }
     return TRUE;
 }
@@ -3035,23 +3062,31 @@ static WINAPI BOOL tt_GetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
     DWORD_PTR out_ref = 0;
     bool found = false;
     for (;;) {
-        bool need_reap = false;
+        ChainRef cur;
         {
-            tt::ScopedLock lk(sub_lock);
+            tt::ScopedRdLock rlk(chains_rw);
             if (!chains) return FALSE;
-            for (;;) {
-                auto it = chains->find(h);
-                if (it == chains->end()) return FALSE;
-                if (it->second->state == CHAIN_DEAD) { need_reap = true; break; }
-                if (it->second->state != CHAIN_INSTALLED) {
-                    if (tt_process_only_exiter()) return FALSE;
-                    tt_cond_wait_look(&sub_cond, &sub_lock);
-                    continue;
-                }
-                for (subclass &s : it->second->procs) if (!s.removed && s.proc == proc && s.id == id) { out_ref = s.ref; found = true; break; }
-                break;
+            auto it = chains->find(h);
+            if (it == chains->end()) return FALSE;
+            cur.reset(it->second);
+        }
+        bool need_reap = false, retry = false;
+        {
+            tt::ScopedLock lk(cur->mu);
+            while (cur->state != CHAIN_INSTALLED && cur->state != CHAIN_DEAD && cur->state != CHAIN_ERASED && !tt_process_only_exiter()) {
+                cur->waiters++;
+                tt_cond_wait_look(&cur->cv, &cur->mu);
+                cur->waiters--;
+            }
+            if (cur->state == CHAIN_ERASED) {
+                retry = true;
+            } else if (cur->state == CHAIN_DEAD) {
+                need_reap = true;
+            } else if (cur->state == CHAIN_INSTALLED) {
+                for (subclass &s : cur->procs) if (!s.removed && s.proc == proc && s.id == id) { out_ref = s.ref; found = true; break; }
             }
         }
+        if (retry) continue;
         if (need_reap) { reap_dead_chain(h); continue; }
         break;
     }
@@ -3067,19 +3102,30 @@ static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR 
     ChainRef c;
     tt::UnwindUndo uninst_undo((void *)nullptr, abort_chain_uninstall, /*at_end=*/true);
     for (;;) {
-        bool need_reap = false;
+        ChainRef cur;
         {
-            tt::ScopedLock lk(sub_lock);
+            tt::ScopedRdLock rlk(chains_rw);
             if (!chains) return FALSE;
             auto it = chains->find(h);
-            while (it != chains->end() && it->second->state != CHAIN_INSTALLED && it->second->state != CHAIN_DEAD && !tt_process_only_exiter()) {
-                tt_cond_wait_look(&sub_cond, &sub_lock);
-                it = chains->find(h);
+            if (it == chains->end()) return FALSE;
+            cur.reset(it->second);
+        }
+        bool need_reap = false, retry = false;
+        {
+            tt::ScopedLock lk(cur->mu);
+            while (cur->state != CHAIN_INSTALLED && cur->state != CHAIN_DEAD && cur->state != CHAIN_ERASED && !tt_process_only_exiter()) {
+                cur->waiters++;
+                tt_cond_wait_look(&cur->cv, &cur->mu);
+                cur->waiters--;
             }
-            if (it != chains->end() && it->second->state == CHAIN_DEAD) { need_reap = true; }
-            else {
-                if (it == chains->end() || it->second->state != CHAIN_INSTALLED) return FALSE;
-                c.reset(it->second);
+            if (cur->state == CHAIN_ERASED) {
+                retry = true;
+            } else if (cur->state == CHAIN_DEAD) {
+                need_reap = true;
+            } else if (cur->state != CHAIN_INSTALLED) {
+                return FALSE;
+            } else {
+                c = cur;
                 auto &v = c->procs;
                 for (size_t i = 0; i < v.size(); i++) {
                     if (!v[i].removed && v[i].proc == proc && v[i].id == id) {
@@ -3109,6 +3155,7 @@ static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR 
                 }
             }
         }
+        if (retry) continue;
         if (need_reap) { reap_dead_chain(h); continue; }
         break;
     }
@@ -3123,18 +3170,20 @@ static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR 
         }
         ChainRef drop;
         {
-            tt::ScopedLock lk(sub_lock);
+            tt::ScopedWrLock wlk(chains_rw);
+            tt::ScopedLock lk(c->mu);
             if (restored || c->destroyed) {
                 if (chains) {
                     auto it = chains->find(h);
                     if (it != chains->end() && it->second == c.get()) { drop.reset(it->second, false); chains->erase(it); }
                 }
+                c->state = CHAIN_ERASED;
             } else {
                 c->state = CHAIN_INSTALLED;
                 c->pending_uninstall = false;
             }
             uninst_undo.end();
-            pthread_cond_broadcast(&sub_cond);
+            chain_wake_locked(c.get());
         }
     }
     return found;
@@ -3148,8 +3197,15 @@ static WINAPI LRESULT tt_DefSubclassProc(HWND h, UINT msg, WPARAM w, LPARAM l)
         if (it->hwnd == h) { c = it->chain; next_level = it->level - 1; break; }
     }
     if (!c) {
-        tt::ScopedLock lk(sub_lock);
-        if (chains) { auto it = chains->find(h); if (it != chains->end() && (it->second->state == CHAIN_INSTALLED || it->second->state == CHAIN_UNINSTALLING)) c.reset(it->second); }
+        tt::ScopedRdLock rlk(chains_rw);
+        if (chains) {
+            auto it = chains->find(h);
+            if (it != chains->end()) {
+                subclass_chain *cand = it->second;
+                tt::ScopedLock clk(cand->mu);
+                if (cand->state == CHAIN_INSTALLED || cand->state == CHAIN_UNINSTALLING) c.reset(cand);
+            }
+        }
     }
     if (!c) return 0;
     subclass_chain *raw = c.release();

@@ -26,6 +26,7 @@
 #include "util/east_asian_fonts.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/open_eintr.h"
 #include "util/filetime.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
@@ -68,8 +69,57 @@ int tt_host_pixel_geometry(void);   /* 0=FLAT, 1=RGB, 2=BGR from host Fontconfig
 
 /* ================================================================== font data */
 
+/* Shared rwlock read-cache per FaceData so concurrent TryGetFontTable / GetGlyphIndices /
+ * GetDesignGlyphMetrics / GetGlyphCount scale without serializing on FreeType's exclusive FaceData::lock.
+ * Lock order: never nest FaceReadCache::rw and FaceData::lock. */
+namespace {
+struct FaceReadCache {
+    pthread_rwlock_t rw = PTHREAD_RWLOCK_INITIALIZER;
+    std::unordered_map<UINT32, std::pair<const void *, UINT32>> tables;
+    std::unordered_map<UINT32, UINT16> cmap;
+    std::unordered_map<UINT16, DWRITE_GLYPH_METRICS_> dmetrics;
+    std::atomic<uint32_t> glyph_count{ UINT32_MAX };
+    ~FaceReadCache() { pthread_rwlock_destroy(&rw); }
+};
+pthread_rwlock_t face_rcache_lock = PTHREAD_RWLOCK_INITIALIZER;
+std::unordered_map<const FaceData *, std::shared_ptr<FaceReadCache>> &face_rcache_map()
+{
+    static auto *m = new std::unordered_map<const FaceData *, std::shared_ptr<FaceReadCache>>();
+    return *m;
+}
+std::shared_ptr<FaceReadCache> face_read_cache_get(const FaceData *d)
+{
+    if (!d) return nullptr;
+    {
+        tt::ScopedRdLock l(face_rcache_lock);
+        auto &m = face_rcache_map();
+        auto it = m.find(d);
+        if (it != m.end()) return it->second;
+    }
+    auto created = tt::try_make_shared<FaceReadCache>();
+    if (!created) return nullptr;
+    tt::ScopedWrLock l(face_rcache_lock);
+    auto &m = face_rcache_map();
+    auto it = m.find(d);
+    if (it != m.end()) return it->second;
+    m.emplace(d, created);
+    return created;
+}
+void face_read_cache_drop(const FaceData *d)
+{
+    std::shared_ptr<FaceReadCache> old;
+    {
+        tt::ScopedWrLock l(face_rcache_lock);
+        auto &m = face_rcache_map();
+        auto it = m.find(d);
+        if (it != m.end()) { old = std::move(it->second); m.erase(it); }
+    }
+}
+} // namespace
+
 FaceData::~FaceData()
 {
+    face_read_cache_drop(this);
     if (shaper_free && shaper) shaper_free(shaper);
     if (face) FT_Done_Face(face);
     if (lib) FT_Done_FreeType(lib);
@@ -119,6 +169,7 @@ struct FaceLiveEntry {
 };
 pthread_mutex_t face_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<FaceKey, FaceLiveEntry, FaceKeyHash> *face_live;
+size_t face_live_next_prune = 256;
 FaceLruList *face_lru;
 
 void face_lru_touch_locked(std::unordered_map<FaceKey, FaceLiveEntry, FaceKeyHash>::iterator it,
@@ -177,9 +228,11 @@ std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
                 return s;
             }
         }
-        if (face_live->size() > 256) {
+        if (face_live->size() >= face_live_next_prune) {
             for (auto p = face_live->begin(); p != face_live->end(); )
                 p = (!p->second.in_lru && p->second.weak.expired()) ? face_live->erase(p) : std::next(p);
+            size_t sz = face_live->size();
+            face_live_next_prune = std::max<size_t>(256, sz < SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
         }
         auto ins = face_live->emplace(std::move(k), FaceLiveEntry{});
         ins.first->second.weak = d;
@@ -770,7 +823,7 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
             }
         }
         std::string path = key_to_unix(ckey.data(), (UINT32)ckey.size());
-        int fd = path.empty() ? -1 : open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        int fd = path.empty() ? -1 : tt_open_eintr(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return DWRITE_E_FILENOTFOUND;
         struct stat st{};
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
@@ -877,6 +930,7 @@ struct GdiMemStream final : tt::Com<GdiMemStream, IDWriteFontFileStream> {
 struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     uint32_t next_id = 1;
+    size_t next_prune_at = 64;
     std::unordered_map<uint32_t, std::weak_ptr<MemBlob>> entries;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFileLoader }); }
     ULONG WINAPI AddRef() override { return 2; }
@@ -884,9 +938,11 @@ struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
     uint32_t add(const std::shared_ptr<MemBlob> &data, uint32_t preferred_id = 0)
     {
         tt::ScopedLock l(lock);
-        if (entries.size() > 64) {
+        if (entries.size() >= next_prune_at) {
             for (auto it = entries.begin(); it != entries.end(); )
                 it = it->second.expired() ? entries.erase(it) : std::next(it);
+            size_t sz = entries.size();
+            next_prune_at = std::max<size_t>(64, sz < SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
         }
         uint32_t id = preferred_id;
         if (!id) {
@@ -919,6 +975,7 @@ struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
 GdiMemLoader gdi_mem_loader;
 
 pthread_mutex_t custom_stream_face_lock = PTHREAD_MUTEX_INITIALIZER;
+size_t custom_stream_faces_next_prune = 128;
 struct CustomFaceKey {
     IDWriteFontFileLoader *loader;
     std::string key;
@@ -1010,9 +1067,11 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
     if (hold->d) {
         tt::ScopedLock l(custom_stream_face_lock);
         auto &m = custom_stream_faces();
-        if (m.size() > 128) {
+        if (m.size() >= custom_stream_faces_next_prune) {
             for (auto it = m.begin(); it != m.end(); )
                 it = it->second.expired() ? m.erase(it) : std::next(it);
+            size_t sz = m.size();
+            custom_stream_faces_next_prune = std::max<size_t>(128, sz < SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
         }
         auto it = m.find(hold->ck);
         if (it != m.end()) {
@@ -1247,6 +1306,7 @@ std::unordered_map<FaceCacheKey, FontFace *, FaceCacheKeyHash> &font_face_cache(
 
 struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     std::shared_ptr<FaceData> data;
+    std::shared_ptr<FaceReadCache> rcache;
     std::vector<CallOutPtr<IDWriteFontFile>> files;
     UINT32 index = 0; int sims = 0, type = 1;
     std::string unix_path;   /* identity for GetFontFromFontFace (local files) */
@@ -1452,7 +1512,20 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     int WINAPI GetSimulations() override { return sims; }
     BOOL WINAPI IsSymbolFont() override { return face_is_symbol(data.get()); }
     void WINAPI GetMetrics(DWRITE_FONT_METRICS_ *m) override { face_metrics(data.get(), m); }
-    UINT16 WINAPI GetGlyphCount() override { tt::ScopedLock l(data->lock); return (UINT16)data->face->num_glyphs; }
+    UINT16 WINAPI GetGlyphCount() override
+    {
+        if (rcache) {
+            uint32_t gc = rcache->glyph_count.load(std::memory_order_acquire);
+            if (gc != UINT32_MAX) return (UINT16)gc;
+        }
+        UINT16 count = 0;
+        {
+            tt::ScopedLock l(data->lock);
+            count = (UINT16)data->face->num_glyphs;
+        }
+        if (rcache) rcache->glyph_count.store((uint32_t)count, std::memory_order_release);
+        return count;
+    }
     static inline bool dwrite_need_array(const void *p, UINT32 n, size_t elem)
     {
         size_t cb = 0;
@@ -1473,28 +1546,61 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         if (!glyphs || !m) return E_INVALIDARG;
         if (!n) return S_OK;
         if (!dwrite_need_array(glyphs, n, sizeof(UINT16)) || !dwrite_touch_array(m, n, sizeof(DWRITE_GLYPH_METRICS_))) return E_INVALIDARG;
-        DWRITE_FONT_METRICS_ fm; GetMetrics(&fm);
+        DWRITE_FONT_METRICS_ fm{};
+        bool have_fm = false;
         constexpr UINT32 CHUNK = 128;
         UINT16 gin[CHUNK];
         DWRITE_GLYPH_METRICS_ mout[CHUNK];
+        bool hit[CHUNK];
         for (UINT32 off = 0, k = 0; off < n; off += k) {
             k = std::min(CHUNK, n - off);
             memcpy(gin, glyphs + off, (size_t)k * sizeof(UINT16));
-            {
-                tt::ScopedLock l(data->lock);
-                FT_Face f = data->face;
+            bool any_miss = false;
+            if (rcache) {
+                tt::ScopedRdLock rl(rcache->rw);
                 for (UINT32 i = 0; i < k; i++) {
-                    memset(&mout[i], 0, sizeof mout[i]);
-                    if (FT_Load_Glyph(f, gin[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM)) continue;
-                    FT_Glyph_Metrics &gm = f->glyph->metrics;
-                    mout[i].leftSideBearing = (INT32)gm.horiBearingX;
-                    mout[i].advanceWidth = (UINT32)gm.horiAdvance;
-                    mout[i].rightSideBearing = (INT32)(gm.horiAdvance - gm.horiBearingX - gm.width);
-                    VMetrics v = vertical_metrics(f, fm);
-                    mout[i].verticalOriginY = v.vorg_y;
-                    mout[i].advanceHeight = (UINT32)v.advance;
-                    mout[i].topSideBearing = v.tsb;
-                    mout[i].bottomSideBearing = (INT32)(mout[i].advanceHeight - mout[i].topSideBearing - gm.height);
+                    auto it = rcache->dmetrics.find(gin[i]);
+                    if (it != rcache->dmetrics.end()) {
+                        mout[i] = it->second;
+                        hit[i] = true;
+                    } else {
+                        hit[i] = false;
+                        any_miss = true;
+                    }
+                }
+            } else {
+                memset(hit, 0, k);
+                any_miss = true;
+            }
+            if (any_miss) {
+                if (!have_fm) { GetMetrics(&fm); have_fm = true; }
+                {
+                    tt::ScopedLock l(data->lock);
+                    FT_Face f = data->face;
+                    for (UINT32 i = 0; i < k; i++) {
+                        if (hit[i]) continue;
+                        memset(&mout[i], 0, sizeof mout[i]);
+                        if (FT_Load_Glyph(f, gin[i], FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_IGNORE_TRANSFORM)) continue;
+                        FT_Glyph_Metrics &gm = f->glyph->metrics;
+                        mout[i].leftSideBearing = (INT32)gm.horiBearingX;
+                        mout[i].advanceWidth = (UINT32)gm.horiAdvance;
+                        mout[i].rightSideBearing = (INT32)(gm.horiAdvance - gm.horiBearingX - gm.width);
+                        VMetrics v = vertical_metrics(f, fm);
+                        mout[i].verticalOriginY = v.vorg_y;
+                        mout[i].advanceHeight = (UINT32)v.advance;
+                        mout[i].topSideBearing = v.tsb;
+                        mout[i].bottomSideBearing = (INT32)(mout[i].advanceHeight - mout[i].topSideBearing - gm.height);
+                    }
+                }
+                if (rcache) {
+                    tt::ScopedWrLock wl(rcache->rw);
+                    for (UINT32 i = 0; i < k; i++) {
+                        if (hit[i]) continue;
+                        if (rcache->dmetrics.find(gin[i]) == rcache->dmetrics.end()) {
+                            if (!tt::try_alloc_probe(128)) break;
+                            rcache->dmetrics.emplace(gin[i], mout[i]);
+                        }
+                    }
                 }
             }
             memcpy(m + off, mout, (size_t)k * sizeof(DWRITE_GLYPH_METRICS_));
@@ -1517,17 +1623,48 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         constexpr UINT32 CHUNK = 256;
         UINT32 cpin[CHUNK];
         UINT16 gout[CHUNK];
+        bool hit[CHUNK];
         for (UINT32 off = 0, k = 0; off < n; off += k) {
             k = std::min(CHUNK, n - off);
             memcpy(cpin, cps + off, (size_t)k * sizeof(UINT32));
-            {
-                tt::ScopedLock l(data->lock);
-                FT_Face f = data->face;
-                bool symbol = dwrite_select_charmap(f);
+            bool any_miss = false;
+            if (rcache) {
+                tt::ScopedRdLock rl(rcache->rw);
                 for (UINT32 i = 0; i < k; i++) {
-                    FT_UInt g = FT_Get_Char_Index(f, cpin[i]);
-                    if (!g && symbol && cpin[i] < 0x100) g = FT_Get_Char_Index(f, cpin[i] + 0xF000);
-                    gout[i] = (UINT16)g;
+                    auto it = rcache->cmap.find(cpin[i]);
+                    if (it != rcache->cmap.end()) {
+                        gout[i] = it->second;
+                        hit[i] = true;
+                    } else {
+                        hit[i] = false;
+                        any_miss = true;
+                    }
+                }
+            } else {
+                memset(hit, 0, k);
+                any_miss = true;
+            }
+            if (any_miss) {
+                {
+                    tt::ScopedLock l(data->lock);
+                    FT_Face f = data->face;
+                    bool symbol = dwrite_select_charmap(f);
+                    for (UINT32 i = 0; i < k; i++) {
+                        if (hit[i]) continue;
+                        FT_UInt g = FT_Get_Char_Index(f, cpin[i]);
+                        if (!g && symbol && cpin[i] < 0x100) g = FT_Get_Char_Index(f, cpin[i] + 0xF000);
+                        gout[i] = (UINT16)g;
+                    }
+                }
+                if (rcache) {
+                    tt::ScopedWrLock wl(rcache->rw);
+                    for (UINT32 i = 0; i < k; i++) {
+                        if (hit[i]) continue;
+                        if (rcache->cmap.find(cpin[i]) == rcache->cmap.end()) {
+                            if (!tt::try_alloc_probe(64)) break;
+                            rcache->cmap.emplace(cpin[i], gout[i]);
+                        }
+                    }
                 }
             }
             memcpy(glyphs + off, gout, (size_t)k * sizeof(UINT16));
@@ -1546,20 +1683,47 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         const void *tbl_data = NULL;
         UINT32 tbl_size = 0;
         bool found = false;
-        {
-            tt::ScopedLock l(data->lock);
-            auto it = data->tables.find(tag);
-            if (it == data->tables.end()) {
-                FT_ULong len = 0;
-                if (FT_Load_Sfnt_Table(data->face, ft_tag, 0, NULL, &len) || !len || len > (FT_ULong)UINT32_MAX) return S_OK;
-                uint8_t *buf = (uint8_t *)malloc((size_t)len);
-                if (!buf) return E_OUTOFMEMORY;
-                if (FT_Load_Sfnt_Table(data->face, ft_tag, 0, buf, &len)) { free(buf); return S_OK; }
-                it = data->tables.emplace(tag, FaceData::TableBuf(buf, (UINT32)len)).first;
+        bool cached_hit = false;
+        if (rcache) {
+            tt::ScopedRdLock rl(rcache->rw);
+            auto it = rcache->tables.find(tag);
+            if (it != rcache->tables.end()) {
+                tbl_data = it->second.first;
+                tbl_size = it->second.second;
+                found = (tbl_data != NULL);
+                cached_hit = true;
             }
-            tbl_data = it->second.data;
-            tbl_size = it->second.size;
-            found = true;
+        }
+        if (!cached_hit) {
+            bool oom = false;
+            {
+                tt::ScopedLock l(data->lock);
+                auto it = data->tables.find(tag);
+                if (it == data->tables.end()) {
+                    FT_ULong len = 0;
+                    if (!FT_Load_Sfnt_Table(data->face, ft_tag, 0, NULL, &len) && len && len <= (FT_ULong)UINT32_MAX) {
+                        uint8_t *buf = (uint8_t *)malloc((size_t)len);
+                        if (!buf) {
+                            oom = true;
+                        } else if (FT_Load_Sfnt_Table(data->face, ft_tag, 0, buf, &len)) {
+                            free(buf);
+                        } else {
+                            it = data->tables.emplace(tag, FaceData::TableBuf(buf, (UINT32)len)).first;
+                        }
+                    }
+                }
+                if (!oom && it != data->tables.end()) {
+                    tbl_data = it->second.data;
+                    tbl_size = it->second.size;
+                    found = true;
+                }
+            }
+            if (oom) return E_OUTOFMEMORY;
+            if (rcache) {
+                tt::ScopedWrLock wl(rcache->rw);
+                if (rcache->tables.find(tag) == rcache->tables.end() && tt::try_alloc_probe(64))
+                    rcache->tables.emplace(tag, std::make_pair(found ? tbl_data : (const void *)NULL, found ? tbl_size : 0u));
+            }
         }
         if (found) {
             if (!tt_poke(out, tbl_data) || !tt_poke(size, tbl_size) ||
@@ -2405,7 +2569,7 @@ HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 in
     }
     auto *f = new (std::nothrow) FontFace();
     if (!f) return E_OUTOFMEMORY;
-    f->data = d; f->index = index; f->sims = sims; f->unix_path = unix_path; f->win32_family = win32_family;
+    f->data = d; f->rcache = face_read_cache_get(d.get()); f->index = index; f->sims = sims; f->unix_path = unix_path; f->win32_family = win32_family;
     if (file) {
         tt::UnwindUndo f_undo(f, [](void *q) { ((FontFace *)q)->Release(); });
         bool ok = dwrite_addref_safe(file);
@@ -2709,10 +2873,14 @@ struct FontListObj final : tt::Com<FontListObj, IDWriteFontList2> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontList, &IID_IDWriteFontList1, &IID_IDWriteFontList2 }); }
     HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override
     {
-        if (!c) return E_INVALIDARG;
-        *c = NULL;
+        if (!c || !tt_mem_writable(c, sizeof *c)) return E_INVALIDARG;
+        if (!tt_poke(c, (IDWriteFontCollection *)NULL)) return E_INVALIDARG;
         if (fam) return fam->GetFontCollection(c);
-        if (coll) { *c = coll.get(); (*c)->AddRef(); return S_OK; }
+        if (IDWriteFontCollection *local = coll.get()) {
+            local->AddRef();
+            if (!tt_poke(c, local)) { local->Release(); return E_INVALIDARG; }
+            return S_OK;
+        }
         return E_FAIL;
     }
     UINT32 WINAPI GetFontCount() override { return (UINT32)fonts.size(); }
@@ -2786,7 +2954,16 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily2> {
         if (*piid == IID_IDWriteFontList || *piid == IID_IDWriteFontList1 || *piid == IID_IDWriteFontList2) { AddRef(); *out = static_cast<IDWriteFontList2 *>(&list2_); return S_OK; }
         return qi(*piid, out, { &IID_IDWriteFontFamily, &IID_IDWriteFontFamily1, &IID_IDWriteFontFamily2 });
     }
-    HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override { if (!c) return E_INVALIDARG; *c = coll.get(); (*c)->AddRef(); return S_OK; }
+    HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof *c)) return E_INVALIDARG;
+        if (!tt_poke(c, (IDWriteFontCollection *)NULL)) return E_INVALIDARG;
+        IDWriteFontCollection *local = coll.get();
+        if (!local) return E_FAIL;
+        local->AddRef();
+        if (!tt_poke(c, local)) { local->Release(); return E_INVALIDARG; }
+        return S_OK;
+    }
     UINT32 WINAPI GetFontCount() override { return (UINT32)fonts.size(); }
     HRESULT WINAPI GetFont(UINT32 i, IDWriteFont **font) override
     {
@@ -2982,28 +3159,36 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection3> {
     /* ---- IDWriteFontCollection1 */
     HRESULT WINAPI GetFontSet(IDWriteFontSet **out) override
     {
-        if (!out) return E_INVALIDARG;
-        *out = NULL;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
+        if (!tt_poke(out, (IDWriteFontSet *)NULL)) return E_INVALIDARG;
         if (data == system_collection()) {
             IDWriteFontSet2 *fs2 = NULL;
             HRESULT hr = dwrite_create_system_font_set_instance(&fs2);
-            *out = fs2;
+            if (FAILED(hr)) return hr;
+            if (!tt_poke(out, static_cast<IDWriteFontSet *>(fs2))) {
+                if (fs2) fs2->Release();
+                return E_INVALIDARG;
+            }
             return hr;
         }
         IDWriteFontSet *cached = fontset.load(std::memory_order_acquire);
-        if (cached) { *out = cached; (*out)->AddRef(); return S_OK; }
-        IDWriteFontSet *built = NULL;
-        HRESULT hr = dwrite_create_font_set_from_descs(descs_from_collection_data(data), &built);
-        if (hr) return hr;
-        IDWriteFontSet *expected = nullptr;
-        if (fontset.compare_exchange_strong(expected, built, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            cached = built;
-        } else {
-            built->Release();
-            cached = expected;
+        if (!cached) {
+            IDWriteFontSet *built = NULL;
+            HRESULT hr = dwrite_create_font_set_from_descs(descs_from_collection_data(data), &built);
+            if (hr) return hr;
+            IDWriteFontSet *expected = nullptr;
+            if (fontset.compare_exchange_strong(expected, built, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                cached = built;
+            } else {
+                built->Release();
+                cached = expected;
+            }
         }
-        *out = cached;
-        (*out)->AddRef();
+        cached->AddRef();
+        if (!tt_poke(out, cached)) {
+            cached->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetFontFamily(UINT32 i, IDWriteFontFamily1 **family) override
@@ -5161,7 +5346,7 @@ struct FontResource final : tt::Com<FontResource, IDWriteFontResource> {
             SelfPin<FontResource> self_pin(this);
             IDWriteFontFile *fp = file.get();
             if (!dwrite_addref_safe(fp)) return E_INVALIDARG;
-            if (!tt_poke(fontfile, fp)) { dwrite_release_safe(fp); return E_INVALIDARG; }
+            if (!tt_probe_poke_copy(fontfile, &fp, sizeof fp)) { dwrite_release_safe(fp); return E_INVALIDARG; }
             return S_OK;
         }
         IDWriteFontFile *lf = dwrite_local_file(unix_path);
