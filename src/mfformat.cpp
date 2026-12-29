@@ -21,10 +21,88 @@
 
 extern HRESULT tt_mf_create_video_sample(IMFSample_ **out);
 extern HRESULT tt_mf_create_surface_video_sample(IMFSample_ **out);
+extern WINAPI void *tt_heap_alloc_ms(size_t n, bool zero);
+extern WINAPI void tt_heap_free_ms(void *p);
 
 using namespace tt_mfattr;
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 namespace {
+/* 0-spill futex lock for hot WINAPI methods (mirrors DsLock / AudioClient::ClientLock) */
+struct MfLock {
+    uint32_t w = 0;
+    static WINAPI __attribute__((noinline, cold)) void lock_slow(uint32_t *lk)
+    {
+        for (int spin = 0; spin < 40; spin++) {
+            uint32_t v = __atomic_load_n(lk, __ATOMIC_RELAXED);
+            if (v == 0u && __atomic_compare_exchange_n(lk, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return;
+            __builtin_ia32_pause();
+        }
+        for (;;) {
+            if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            while (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                tt_ns_blocked--;
+                tt_nosuspend_leave(); tt_nosuspend_enter();
+                tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            }
+            if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
+                tt_futex_wait(lk, 2u, NULL);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        }
+    }
+    static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 0x7fffffff); }
+    static WINAPI __attribute__((noinline, cold)) void nosuspend_leave_slow(void) { tt_nosuspend_leave_slow(); }
+    __attribute__((always_inline)) void lock()
+    {
+        tt_nosuspend_enter();
+        uint32_t z = 0;
+        if (__builtin_expect(!__atomic_compare_exchange_n(&w, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+            lock_slow(&w);
+    }
+    __attribute__((always_inline)) void unlock()
+    {
+        if (__builtin_expect(__atomic_exchange_n(&w, 0u, __ATOMIC_RELEASE) != 1u, 0))
+            unlock_wake(&w);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
+            nosuspend_leave_slow();
+    }
+};
+struct MfGuard {
+    MfLock *l;
+    __attribute__((always_inline)) explicit MfGuard(MfLock &m) : l(&m) { l->lock(); }
+    __attribute__((always_inline)) void unlock() { if (l) { l->unlock(); l = nullptr; } }
+    __attribute__((always_inline)) ~MfGuard() { if (l) l->unlock(); }
+    MfGuard(const MfGuard &) = delete;
+    MfGuard &operator=(const MfGuard &) = delete;
+};
+
+static WINAPI __attribute__((noinline, cold)) ULONG agg_addref_outer_ms(tt::IUnknown *outer)
+{
+    if (!tt::com_outer_slot_ok(outer, 1)) return 0;
+    tt::AppCall app;
+    return outer->AddRef();
+}
+static WINAPI __attribute__((noinline, cold)) ULONG agg_release_outer_ms(tt::IUnknown *outer)
+{
+    if (!tt::com_outer_slot_ok(outer, 2)) return 0;
+    tt::AppCall app;
+    return outer->Release();
+}
+static WINAPI __attribute__((noinline, cold)) bool mf_mem_writable_ms(void *p, size_t n)
+{
+    return p && tt_mem_writable(p, n);
+}
+static void TT_NOSP unwind_unlock_attrs(void *p)
+{
+    if (p && !tt_unwind_ending) { tt::AppCall app; ((IMFAttributes_ *)p)->UnlockStore(); }
+}
+
 struct StackGuid {
     GUID g;
     __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
@@ -83,9 +161,7 @@ static WINAPI HRESULT tt_MFGetAttributesAsBlobSize(IMFAttributes_ *a, UINT *size
 {
     if (!a || !size || !tt_mem_writable(size, sizeof(*size))) return E_POINTER;
     if (!tt_probe_com_iface(a, 33, true)) return E_INVALIDARG;
-    tt::UnwindUndo unlock_undo((void *)nullptr, [](void *p) {
-        if (p && !tt_unwind_ending) { tt::AppCall app; ((IMFAttributes_ *)p)->UnlockStore(); }
-    });
+    tt::UnwindUndo unlock_undo((void *)nullptr, unwind_unlock_attrs);
     HRESULT hr;
     { tt::AppCall app; hr = a->LockStore(); }
     if (hr < 0) return hr;
@@ -102,9 +178,7 @@ static WINAPI HRESULT tt_MFGetAttributesAsBlob(IMFAttributes_ *a, BYTE *buf, UIN
 {
     if (!a) return E_POINTER;
     if (!tt_probe_com_iface(a, 33, true)) return E_INVALIDARG;
-    tt::UnwindUndo unlock_undo((void *)nullptr, [](void *p) {
-        if (p && !tt_unwind_ending) { tt::AppCall app; ((IMFAttributes_ *)p)->UnlockStore(); }
-    });
+    tt::UnwindUndo unlock_undo((void *)nullptr, unwind_unlock_attrs);
     tt::UnwindUndo out_undo((void *)nullptr, [](void *p) { free(p); });
     HRESULT hr;
     { tt::AppCall app; hr = a->LockStore(); }
@@ -345,7 +419,7 @@ static constexpr GUID MEDIASUBTYPE_ARGB1555_ = { 0x297c55af, 0xe209, 0x4cb3, { 0
 static constexpr GUID MEDIASUBTYPE_ARGB4444_ = { 0x6e6415e6, 0x5c24, 0x425f, { 0x93, 0xcd, 0x80, 0x10, 0x2b, 0x3d, 0x1c, 0xca } };
 static constexpr GUID MEDIASUBTYPE_A2R10G10B10_ = { 0x2f8bb76d, 0xb644, 0x4550, { 0xac, 0xf3, 0xd3, 0x0c, 0xaa, 0x65, 0xd5, 0xc5 } };
 static constexpr GUID MEDIASUBTYPE_A2B10G10R10_ = { 0x576f7893, 0xbdf6, 0x48c4, { 0x87, 0x5f, 0xae, 0x7b, 0x81, 0x83, 0x45, 0x67 } };
-const VideoFormat *find_format(const GUID &g)
+WINAPI TT_NOSP const VideoFormat *find_format(const GUID &g)
 {
     if (!memcmp(&g.d2, MF_BASE_TAIL, 10) && g.d4[7] == 0x71) return find_code(g.d1);
     if (g == MEDIASUBTYPE_ARGB1555_) return find_code(25);
@@ -450,17 +524,26 @@ static WINAPI BOOL tt_MFIsFormatYUV(DWORD code)
     return FALSE;
 }
 
-static WINAPI HRESULT tt_MFCopyImage(BYTE *dst, LONG dst_stride, const BYTE *src, LONG src_stride, DWORD width, DWORD lines)
+static inline __attribute__((always_inline)) void mf_copy_bytes(BYTE *dst, const BYTE *src, size_t n)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("rep movsb" : "+D"(dst), "+S"(src), "+c"(n) :: "memory");
+#else
+    for (size_t i = 0; i < n; i++) dst[i] = src[i];
+#endif
+}
+
+static WINAPI TT_NOSP HRESULT tt_MFCopyImage(BYTE *dst, LONG dst_stride, const BYTE *src, LONG src_stride, DWORD width, DWORD lines)
 {
     if (!dst || !src) return E_POINTER;
     if (!width || !lines) return S_OK;
     size_t total = 0;
     if (dst_stride > 0 && dst_stride == src_stride && (DWORD)dst_stride == width &&
         tt::checked_mul((size_t)width, (size_t)lines, &total)) {
-        memcpy(dst, src, total);   /* one block when the rows are packed */
+        mf_copy_bytes(dst, src, total);   /* one block when the rows are packed */
         return S_OK;
     }
-    for (; lines; lines--, dst += dst_stride, src += src_stride) memcpy(dst, src, width);
+    for (; lines; lines--, dst += dst_stride, src += src_stride) mf_copy_bytes(dst, src, width);
     return S_OK;
 }
 
@@ -1164,7 +1247,7 @@ static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromVideoInfoHeader2(const VIDEOI
 }
 
 /* the subtype of a DIB: its FOURCC, or for BI_RGB/BI_BITFIELDS the RGB format of its bit count */
-static bool dib_subtype(const BITMAPINFOHEADER_ *b, GUID *g)
+static WINAPI TT_NOSP bool dib_subtype(const BITMAPINFOHEADER_ *b, GUID *g)
 {
     DWORD code;
     if (b->biCompression != 0 /* BI_RGB */ && b->biCompression != 3 /* BI_BITFIELDS */) code = b->biCompression;
@@ -1206,17 +1289,17 @@ static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(const BITM
     *out = t;
     return S_OK;
 }
-static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromBitMapInfoHeader(const BITMAPINFOHEADER_ *, DWORD, DWORD, DWORD,
+static WINAPI TT_NOSP HRESULT tt_MFCreateVideoMediaTypeFromBitMapInfoHeader(const BITMAPINFOHEADER_ *, DWORD, DWORD, DWORD,
                                                                      ULONGLONG, ULONGLONG, ULONGLONG, DWORD,
                                                                      IMFMediaType_ **out)
 {
     /* Unimplemented on Windows (Vista..Win11 26100): returns E_FAIL; callers use *Ex. */
-    if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr;
+    if (out) tt_poke<false>(out, (IMFMediaType_ *)nullptr);
     return E_FAIL;
 }
 
 /* the size of a DIB's image; *known: whether its format is an uncompressed one Media Foundation knows */
-static WINAPI HRESULT tt_MFCalculateBitmapImageSize(const BITMAPINFOHEADER_ *b, UINT size, UINT *image, BOOL *known)
+static WINAPI TT_NOSP HRESULT tt_MFCalculateBitmapImageSize(const BITMAPINFOHEADER_ *b, UINT size, UINT *image, BOOL *known)
 {
     if (!b || !image) return E_POINTER;
     if (size < sizeof *b) return E_INVALIDARG;
@@ -1866,12 +1949,12 @@ static WINAPI HRESULT tt_MFCreateMediaTypeFromRepresentation(GUID repr, void *da
 
 /* ================================================================== the platform heap */
 
-static WINAPI void *tt_MFHeapAlloc(size_t size, ULONG flags, char *file, int line, int type)
+static WINAPI TT_NOSP void *tt_MFHeapAlloc(size_t size, ULONG flags, char *file, int line, int type)
 {
     (void)file; (void)line; (void)type;
-    return tt_heap_alloc(size, (flags & 8 /* HEAP_ZERO_MEMORY */) != 0);
+    return tt_heap_alloc_ms(size, (flags & 8 /* HEAP_ZERO_MEMORY */) != 0);
 }
-static WINAPI void tt_MFHeapFree(void *p) { tt_heap_free(p); }
+static WINAPI TT_NOSP void tt_MFHeapFree(void *p) { tt_heap_free_ms(p); }
 
 /* ================================================================== EVR video sample, mixer and presenter */
 
@@ -2015,7 +2098,7 @@ bool valid_evr_device_id(const GUID &id)
 {
     return guid_eq(id, IID_IDirect3DDevice9_evr) || guid_eq(id, IID_IDirect3DDevice9Ex_evr) || guid_eq(id, GUID_NULL_);
 }
-bool valid_norm_rect(const MFVideoNormalizedRect_ *r)
+inline __attribute__((always_inline)) bool valid_norm_rect(const MFVideoNormalizedRect_ *r)
 {
     return r && r->left >= 0.0f && r->top >= 0.0f && r->right <= 1.0f && r->bottom <= 1.0f &&
            r->left <= r->right && r->top <= r->bottom;
@@ -2181,7 +2264,7 @@ public:
         GUID snap_sub = {};
     };
 
-    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    MfLock lock_;
     MixerDeviceId dev_id_{ this };
     MixerControl control_{ this };
     MixerPosMapper pos_mapper_{ this };
@@ -2237,7 +2320,7 @@ public:
         }
         inputs_.push_back(s);
     }
-    ~EvrVideoMixer()
+    __attribute__((noinline, cold)) ~EvrVideoMixer()
     {
         for (auto &s : inputs_) {
             if (s.type) s.type->unpin();
@@ -2249,23 +2332,19 @@ public:
         if (attrs_) attrs_->Release();
         if (d3d_manager_) d3d_manager_->unpin();
     }
-    InputStream *find_stream_locked(DWORD id)
+    __attribute__((always_inline)) InputStream *find_stream_locked(DWORD id)
     {
         for (auto &s : inputs_) if (s.id == id) return &s;
         return nullptr;
     }
-    HRESULT inner_qi(const GUID &iid, void **out)
+    HRESULT WINAPI TT_NOSP inner_qi(const GUID &iid, void **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        const GUID g = *piid;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         auto ret = [&](void *p) -> HRESULT {
             if (outer() && !tt::com_outer_slot_ok(outer(), 1)) return E_FAIL;
             AddRef();
-            *out = p;
-            return S_OK;
+            return tt_com_qi_publish_ref(out, p, static_cast<IMFTransform_ *>(this));
         };
         if (guid_eq(g, IID_IMFVideoDeviceID_)) return ret(&dev_id_);
         if (guid_eq(g, IID_IMFVideoMixerControl_) || guid_eq(g, IID_IMFVideoMixerControl2_)) return ret(&control_);
@@ -2291,7 +2370,7 @@ public:
     {
         if (!in || !out) return E_POINTER;
         DWORD cnt;
-        { tt::ScopedLock l(lock_); cnt = (DWORD)inputs_.size(); }
+        { MfGuard l(lock_); cnt = (DWORD)inputs_.size(); }
         *in = cnt;
         *out = 1;
         return S_OK;
@@ -2302,7 +2381,7 @@ public:
         DWORD tmp[EVR_MAX_INPUT_STREAMS];
         size_t n = 0;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             if (in_size < inputs_.size() || out_size < 1) return MF_E_BUFFERTOOSMALL;
             n = inputs_.size();
             for (size_t i = 0; i < n; i++) tmp[i] = inputs_[i].id;
@@ -2315,7 +2394,7 @@ public:
     {
         if (!info) return E_POINTER;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             if (!find_stream_locked(id)) return MF_E_INVALIDSTREAMNUMBER;
         }
         memset(info, 0, sizeof *info);
@@ -2344,7 +2423,7 @@ public:
         *out = nullptr;
         EvrComBox<IMFAttributes_> *ab = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             InputStream *s = find_stream_locked(id);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
             ab = s->attrs;
@@ -2365,21 +2444,25 @@ public:
         EvrComBox<IMFAttributes_> *drop_attrs = nullptr;
         IMFSample_ *drop_sample = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
+            size_t found = inputs_.size();
             for (size_t i = 0; i < inputs_.size(); i++) {
-                if (inputs_[i].id == id) {
-                    DWORD removed_z = inputs_[i].zorder;
-                    drop_type = inputs_[i].type;
-                    drop_attrs = inputs_[i].attrs;
-                    drop_sample = inputs_[i].sample;
-                    inputs_.erase(inputs_.begin() + (ptrdiff_t)i);
-                    for (auto &rem : inputs_) if (rem.zorder > removed_z) rem.zorder--;
-                    goto removed;
-                }
+                if (inputs_[i].id == id) { found = i; break; }
             }
-            return MF_E_INVALIDSTREAMNUMBER;
+            if (found == inputs_.size()) return MF_E_INVALIDSTREAMNUMBER;
+            DWORD removed_z = inputs_[found].zorder;
+            drop_type = inputs_[found].type;
+            drop_attrs = inputs_[found].attrs;
+            drop_sample = inputs_[found].sample;
+            size_t w = 0;
+            for (size_t i = 0; i < inputs_.size(); i++) {
+                if (i == found) continue;
+                if (inputs_[i].zorder > removed_z) inputs_[i].zorder--;
+                if (w != i) inputs_[w] = inputs_[i];
+                w++;
+            }
+            inputs_.resize(w);
         }
-    removed:
         if (drop_type) drop_type->unpin();
         if (drop_attrs) drop_attrs->unpin();
         if (drop_sample && tt_probe_com_iface(drop_sample, 3, true)) { tt::AppCall app; drop_sample->Release(); }
@@ -2393,7 +2476,7 @@ public:
         for (DWORD i = 0; i < n; i++) req[i] = ids[i];
         std::vector<IMFAttributes_ *> drop;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             if (inputs_.size() > EVR_MAX_INPUT_STREAMS - n) return E_INVALIDARG;
             for (DWORD i = 0; i < n; i++) {
                 if (find_stream_locked(req[i])) return E_INVALIDARG;
@@ -2431,7 +2514,7 @@ public:
         MFVideoArea_ ga{};
         bool has_ga = false;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             if (!inputs_[0].type) return MF_E_TRANSFORM_TYPE_NOT_SET;
             fs = inputs_[0].snap_fs;
             fps = inputs_[0].snap_fps;
@@ -2483,7 +2566,7 @@ public:
         refs.hold(this, [](void *p) { static_cast<EvrVideoMixer *>(p)->inner_release(); });
         EvrComBox<tt::IUnknown> *dm_box = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             if (!find_stream_locked(id)) return MF_E_INVALIDSTREAMNUMBER;
             if (d3d_manager_) { dm_box = d3d_manager_; dm_box->pin(); }
         }
@@ -2548,7 +2631,7 @@ public:
         EvrComBox<IMFMediaType_> *old = nullptr, *old_out = nullptr;
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             InputStream *s = find_stream_locked(id);
             if (!s) { old = next_box; res = MF_E_INVALIDSTREAMNUMBER; }
             else {
@@ -2584,7 +2667,7 @@ public:
         refs.hold(this, [](void *p) { static_cast<EvrVideoMixer *>(p)->inner_release(); });
         bool has_dm = false, has_in0 = false;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             has_dm = (d3d_manager_ != nullptr);
             has_in0 = (!inputs_.empty() && inputs_[0].type != nullptr);
         }
@@ -2608,7 +2691,7 @@ public:
         }
         EvrComBox<IMFMediaType_> *old = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             old = out_type_;
             out_type_ = next_box;
         }
@@ -2622,7 +2705,7 @@ public:
         tt::CallRefs refs;
         EvrComBox<IMFMediaType_> *tb = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             InputStream *s = find_stream_locked(id);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
             if (!s->type) return MF_E_TRANSFORM_TYPE_NOT_SET;
@@ -2644,7 +2727,7 @@ public:
         tt::CallRefs refs;
         EvrComBox<IMFMediaType_> *tb = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             if (!out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             tb = out_type_;
             tb->pin();
@@ -2656,12 +2739,12 @@ public:
         *type = t;
         return S_OK;
     }
-    HRESULT WINAPI GetInputStatus(DWORD id, DWORD *flags) override
+    HRESULT WINAPI TT_NOSP GetInputStatus(DWORD id, DWORD *flags) override
     {
         if (!flags) return E_POINTER;
         DWORD fl = 0;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             if (inputs_.empty() || !inputs_[0].type || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             InputStream *s = find_stream_locked(id);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
@@ -2670,29 +2753,29 @@ public:
         *flags = fl;
         return S_OK;
     }
-    HRESULT WINAPI GetOutputStatus(DWORD *flags) override
+    HRESULT WINAPI TT_NOSP GetOutputStatus(DWORD *flags) override
     {
         if (!flags) return E_POINTER;
         DWORD fl = 0;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             if (inputs_.empty() || !inputs_[0].type || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             fl = inputs_[0].sample ? 1u /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0u;
         }
         *flags = fl;
         return S_OK;
     }
-    HRESULT WINAPI SetOutputBounds(LONGLONG lower, LONGLONG upper) override
+    HRESULT WINAPI TT_NOSP SetOutputBounds(LONGLONG lower, LONGLONG upper) override
     {
-        tt::ScopedLock l(lock_);
+        MfGuard l(lock_);
         out_lower_ = lower;
         out_upper_ = upper;
         return S_OK;
     }
-    HRESULT WINAPI ProcessEvent(DWORD id, IMFMediaEvent_ *ev) override
+    HRESULT WINAPI TT_NOSP ProcessEvent(DWORD id, IMFMediaEvent_ *ev) override
     {
         if (!ev) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        MfGuard l(lock_);
         return find_stream_locked(id) ? S_OK : MF_E_INVALIDSTREAMNUMBER;
     }
     HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR param) override
@@ -2701,7 +2784,7 @@ public:
             auto rel_s = [](void *q) { tt::com_release_safe(static_cast<IMFSample_ *>(q)); };
             tt::CallRefs refs;
             {
-                tt::ScopedLock l(lock_);
+                MfGuard l(lock_);
                 for (auto &s : inputs_) if (s.sample) { refs.hold(s.sample, rel_s); s.sample = nullptr; }
             }
             return S_OK;
@@ -2722,7 +2805,7 @@ public:
             }
             EvrComBox<tt::IUnknown> *old = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                MfGuard l(lock_);
                 old = d3d_manager_;
                 d3d_manager_ = next_box;
             }
@@ -2742,7 +2825,7 @@ public:
         refs.hold(sample, [](void *q) { tt::com_release_safe(static_cast<IMFSample_ *>(q)); });
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             InputStream *s = find_stream_locked(id);
             if (!s) hr = MF_E_INVALIDSTREAMNUMBER;
             else if (!s->type || !out_type_) hr = MF_E_TRANSFORM_TYPE_NOT_SET;
@@ -2821,7 +2904,7 @@ public:
         ULONGLONG in_fs = 0;
         GUID in_sub = {};
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             if (!out_type_ || inputs_.empty() || !inputs_[0].type) {
                 l.unlock();
                 /* Windows asks the sample for its Direct3D surface first. With the types set, a plain memory buffer is
@@ -2969,16 +3052,37 @@ public:
     }
 };
 
-HRESULT WINAPI MixerDeviceId::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
-ULONG WINAPI MixerDeviceId::AddRef() { return m_->AddRef(); }
-ULONG WINAPI MixerDeviceId::Release() { return m_->Release(); }
-
-HRESULT WINAPI MixerControl::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
-ULONG WINAPI MixerControl::AddRef() { return m_->AddRef(); }
-ULONG WINAPI MixerControl::Release() { return m_->Release(); }
-HRESULT WINAPI MixerControl::SetStreamZOrder(DWORD id, DWORD z)
+static WINAPI TT_NOSP __attribute__((noinline)) HRESULT mixer_qi_ms(EvrVideoMixer *m, const GUID &iid, void **out)
 {
-    tt::ScopedLock l(m_->lock_);
+    if (__builtin_expect(m->outer() != nullptr, 0))
+        return tt_com_outer_qi(m->outer(), tt_refiid_ptr(iid), out);
+    return m->inner_qi(iid, out);
+}
+static WINAPI TT_NOSP __attribute__((noinline)) ULONG mixer_addref_ms(EvrVideoMixer *m)
+{
+    if (__builtin_expect(!m->outer(), 1)) return m->inner_addref();
+    return agg_addref_outer_ms(m->outer());
+}
+static WINAPI TT_NOSP __attribute__((noinline)) ULONG mixer_inner_release_ms(EvrVideoMixer *m)
+{
+    return m->inner_release();
+}
+static WINAPI TT_NOSP __attribute__((noinline)) ULONG mixer_release_ms(EvrVideoMixer *m)
+{
+    if (__builtin_expect(!m->outer(), 1)) return mixer_inner_release_ms(m);
+    return agg_release_outer_ms(m->outer());
+}
+
+HRESULT WINAPI TT_NOSP MixerDeviceId::QueryInterface(const GUID &iid, void **out) { return mixer_qi_ms(m_, iid, out); }
+ULONG WINAPI TT_NOSP MixerDeviceId::AddRef() { return mixer_addref_ms(m_); }
+ULONG WINAPI TT_NOSP MixerDeviceId::Release() { return mixer_release_ms(m_); }
+
+HRESULT WINAPI TT_NOSP MixerControl::QueryInterface(const GUID &iid, void **out) { return mixer_qi_ms(m_, iid, out); }
+ULONG WINAPI TT_NOSP MixerControl::AddRef() { return mixer_addref_ms(m_); }
+ULONG WINAPI TT_NOSP MixerControl::Release() { return mixer_release_ms(m_); }
+HRESULT WINAPI TT_NOSP MixerControl::SetStreamZOrder(DWORD id, DWORD z)
+{
+    MfGuard l(m_->lock_);
     if (z >= m_->inputs_.size()) return E_INVALIDARG;
     auto *s = m_->find_stream_locked(id);
     if (!s) return MF_E_INVALIDSTREAMNUMBER;
@@ -2986,12 +3090,12 @@ HRESULT WINAPI MixerControl::SetStreamZOrder(DWORD id, DWORD z)
     s->zorder = z;
     return S_OK;
 }
-HRESULT WINAPI MixerControl::GetStreamZOrder(DWORD id, DWORD *z)
+HRESULT WINAPI TT_NOSP MixerControl::GetStreamZOrder(DWORD id, DWORD *z)
 {
     if (!z) return E_POINTER;
     DWORD zv = 0;
     {
-        tt::ScopedLock l(m_->lock_);
+        MfGuard l(m_->lock_);
         auto *s = m_->find_stream_locked(id);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
         zv = s->zorder;
@@ -2999,23 +3103,23 @@ HRESULT WINAPI MixerControl::GetStreamZOrder(DWORD id, DWORD *z)
     *z = zv;
     return S_OK;
 }
-HRESULT WINAPI MixerControl::SetStreamOutputRect(DWORD id, const MFVideoNormalizedRect_ *rc)
+HRESULT WINAPI TT_NOSP MixerControl::SetStreamOutputRect(DWORD id, const MFVideoNormalizedRect_ *rc)
 {
     if (!rc) return E_POINTER;
     MFVideoNormalizedRect_ loc = *rc;
     if (!valid_norm_rect(&loc)) return E_INVALIDARG;
-    tt::ScopedLock l(m_->lock_);
+    MfGuard l(m_->lock_);
     auto *s = m_->find_stream_locked(id);
     if (!s) return MF_E_INVALIDSTREAMNUMBER;
     s->out_rect = loc;
     return S_OK;
 }
-HRESULT WINAPI MixerControl::GetStreamOutputRect(DWORD id, MFVideoNormalizedRect_ *rc)
+HRESULT WINAPI TT_NOSP MixerControl::GetStreamOutputRect(DWORD id, MFVideoNormalizedRect_ *rc)
 {
     if (!rc) return E_POINTER;
     MFVideoNormalizedRect_ loc = {};
     {
-        tt::ScopedLock l(m_->lock_);
+        MfGuard l(m_->lock_);
         auto *s = m_->find_stream_locked(id);
         if (!s) return MF_E_INVALIDSTREAMNUMBER;
         loc = s->out_rect;
@@ -3023,32 +3127,32 @@ HRESULT WINAPI MixerControl::GetStreamOutputRect(DWORD id, MFVideoNormalizedRect
     *rc = loc;
     return S_OK;
 }
-HRESULT WINAPI MixerControl::SetMixingPrefs(DWORD flags)
+HRESULT WINAPI TT_NOSP MixerControl::SetMixingPrefs(DWORD flags)
 {
     if (flags & ~0x1Fu) return E_INVALIDARG;
-    tt::ScopedLock l(m_->lock_);
+    MfGuard l(m_->lock_);
     m_->mix_prefs_ = flags;
     return S_OK;
 }
-HRESULT WINAPI MixerControl::GetMixingPrefs(DWORD *flags)
+HRESULT WINAPI TT_NOSP MixerControl::GetMixingPrefs(DWORD *flags)
 {
     if (!flags) return E_POINTER;
     DWORD fl = 0;
-    { tt::ScopedLock l(m_->lock_); fl = m_->mix_prefs_; }
+    { MfGuard l(m_->lock_); fl = m_->mix_prefs_; }
     *flags = fl;
     return S_OK;
 }
 
-HRESULT WINAPI MixerPosMapper::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
-ULONG WINAPI MixerPosMapper::AddRef() { return m_->AddRef(); }
-ULONG WINAPI MixerPosMapper::Release() { return m_->Release(); }
-HRESULT WINAPI MixerPosMapper::MapOutputCoordinateToInputStream(float x_out, float y_out, DWORD out_idx, DWORD in_idx, float *x_in, float *y_in)
+HRESULT WINAPI TT_NOSP MixerPosMapper::QueryInterface(const GUID &iid, void **out) { return mixer_qi_ms(m_, iid, out); }
+ULONG WINAPI TT_NOSP MixerPosMapper::AddRef() { return mixer_addref_ms(m_); }
+ULONG WINAPI TT_NOSP MixerPosMapper::Release() { return mixer_release_ms(m_); }
+HRESULT WINAPI TT_NOSP MixerPosMapper::MapOutputCoordinateToInputStream(float x_out, float y_out, DWORD out_idx, DWORD in_idx, float *x_in, float *y_in)
 {
     if (!x_in || !y_in) return E_POINTER;
     if (out_idx != 0) return MF_E_INVALIDSTREAMNUMBER;
     MFVideoNormalizedRect_ rc = {};
     {
-        tt::ScopedLock l(m_->lock_);
+        MfGuard l(m_->lock_);
         if (in_idx >= m_->inputs_.size()) return MF_E_INVALIDSTREAMNUMBER;
         if (!m_->out_type_ || !m_->inputs_[in_idx].type) return MF_E_TRANSFORM_TYPE_NOT_SET;
         rc = m_->inputs_[in_idx].out_rect;
@@ -3059,44 +3163,42 @@ HRESULT WINAPI MixerPosMapper::MapOutputCoordinateToInputStream(float x_out, flo
     return S_OK;
 }
 
-HRESULT WINAPI MixerLookupClient::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
-ULONG WINAPI MixerLookupClient::AddRef() { return m_->AddRef(); }
-ULONG WINAPI MixerLookupClient::Release() { return m_->Release(); }
+HRESULT WINAPI TT_NOSP MixerLookupClient::QueryInterface(const GUID &iid, void **out) { return mixer_qi_ms(m_, iid, out); }
+ULONG WINAPI TT_NOSP MixerLookupClient::AddRef() { return mixer_addref_ms(m_); }
+ULONG WINAPI TT_NOSP MixerLookupClient::Release() { return mixer_release_ms(m_); }
 HRESULT WINAPI MixerLookupClient::InitServicePointers(IMFTopologyServiceLookup_ *lookup)
 {
     return lookup ? S_OK : E_POINTER;
 }
 HRESULT WINAPI MixerLookupClient::ReleaseServicePointers() { return S_OK; }
 
-HRESULT WINAPI MixerGetService::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
-ULONG WINAPI MixerGetService::AddRef() { return m_->AddRef(); }
-ULONG WINAPI MixerGetService::Release() { return m_->Release(); }
-HRESULT WINAPI MixerGetService::GetService(const GUID &service, const GUID &iid, void **out)
+HRESULT WINAPI TT_NOSP MixerGetService::QueryInterface(const GUID &iid, void **out) { return mixer_qi_ms(m_, iid, out); }
+ULONG WINAPI TT_NOSP MixerGetService::AddRef() { return mixer_addref_ms(m_); }
+ULONG WINAPI TT_NOSP MixerGetService::Release() { return mixer_release_ms(m_); }
+HRESULT WINAPI TT_NOSP MixerGetService::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
-    if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-    GUID svc_g, iid_g;
-    memcpy(&svc_g, psvc, sizeof svc_g);
-    memcpy(&iid_g, piid, sizeof iid_g);
+    GUID iid_g{};
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &iid_g)) return E_POINTER;
+    const GUID *psvc = tt_refiid_ptr(service);
+    GUID svc_g{};
+    if (!psvc || !tt_peek_copy(&svc_g, psvc, sizeof svc_g)) return E_INVALIDARG;
     if (guid_eq(svc_g, MR_VIDEO_MIXER_SERVICE_)) {
         if (guid_eq(iid_g, IID_IMFVideoMixerControl_) || guid_eq(iid_g, IID_IMFVideoMixerControl2_) ||
             guid_eq(iid_g, IID_IMFVideoPositionMapper_) || guid_eq(iid_g, IID_IMFVideoMixerBitmap_) ||
             guid_eq(iid_g, IID_IMFVideoProcessor_))
-            return m_->QueryInterface(iid_g, out);
+            return mixer_qi_ms(m_, iid_g, out);
         return E_NOINTERFACE;
     }
     if (guid_eq(svc_g, MR_VIDEO_ACCELERATION_SERVICE_)) {
-        if (guid_eq(iid_g, IID_IDirectXVideoMemoryConfiguration_evr)) return m_->QueryInterface(iid_g, out);
+        if (guid_eq(iid_g, IID_IDirectXVideoMemoryConfiguration_evr)) return mixer_qi_ms(m_, iid_g, out);
         return E_NOINTERFACE;
     }
     return MF_E_UNSUPPORTED_SERVICE;
 }
 
-HRESULT WINAPI MixerMemConfig::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
-ULONG WINAPI MixerMemConfig::AddRef() { return m_->AddRef(); }
-ULONG WINAPI MixerMemConfig::Release() { return m_->Release(); }
+HRESULT WINAPI TT_NOSP MixerMemConfig::QueryInterface(const GUID &iid, void **out) { return mixer_qi_ms(m_, iid, out); }
+ULONG WINAPI TT_NOSP MixerMemConfig::AddRef() { return mixer_addref_ms(m_); }
+ULONG WINAPI TT_NOSP MixerMemConfig::Release() { return mixer_release_ms(m_); }
 HRESULT WINAPI MixerMemConfig::GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type)
 {
     if (!type) return E_POINTER;
@@ -3104,28 +3206,28 @@ HRESULT WINAPI MixerMemConfig::GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *
     if (idx == 1) { *type = 2 /* DXVA2_SurfaceType_D3DRenderTargetTexture */; return S_OK; }
     return MF_E_NO_MORE_TYPES;
 }
-HRESULT WINAPI MixerMemConfig::SetSurfaceType(DWORD type)
+HRESULT WINAPI TT_NOSP MixerMemConfig::SetSurfaceType(DWORD type)
 {
     if (type > 2) return E_INVALIDARG;
-    tt::ScopedLock l(m_->lock_);
+    MfGuard l(m_->lock_);
     m_->surface_type_ = type;
     return S_OK;
 }
 
-HRESULT WINAPI MixerBitmap::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
-ULONG WINAPI MixerBitmap::AddRef() { return m_->AddRef(); }
-ULONG WINAPI MixerBitmap::Release() { return m_->Release(); }
+HRESULT WINAPI TT_NOSP MixerBitmap::QueryInterface(const GUID &iid, void **out) { return mixer_qi_ms(m_, iid, out); }
+ULONG WINAPI TT_NOSP MixerBitmap::AddRef() { return mixer_addref_ms(m_); }
+ULONG WINAPI TT_NOSP MixerBitmap::Release() { return mixer_release_ms(m_); }
 
-HRESULT WINAPI MixerVideoProc::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
-ULONG WINAPI MixerVideoProc::AddRef() { return m_->AddRef(); }
-ULONG WINAPI MixerVideoProc::Release() { return m_->Release(); }
+HRESULT WINAPI TT_NOSP MixerVideoProc::QueryInterface(const GUID &iid, void **out) { return mixer_qi_ms(m_, iid, out); }
+ULONG WINAPI TT_NOSP MixerVideoProc::AddRef() { return mixer_addref_ms(m_); }
+ULONG WINAPI TT_NOSP MixerVideoProc::Release() { return mixer_release_ms(m_); }
 HRESULT WINAPI MixerVideoProc::GetAvailableVideoProcessorModes(UINT *count, GUID **modes)
 {
     if (!count || !modes || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(modes, sizeof(*modes)))
         return E_POINTER;
     *count = 0; *modes = nullptr;
     {
-        tt::ScopedLock l(m_->lock_);
+        MfGuard l(m_->lock_);
         if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
     }
     GUID *arr = (GUID *)am_co_alloc(sizeof(GUID));
@@ -3135,15 +3237,14 @@ HRESULT WINAPI MixerVideoProc::GetAvailableVideoProcessorModes(UINT *count, GUID
     *modes = arr;
     return S_OK;
 }
-HRESULT WINAPI MixerVideoProc::GetVideoProcessorCaps(GUID *mode, void *caps)
+HRESULT WINAPI TT_NOSP MixerVideoProc::GetVideoProcessorCaps(GUID *mode, void *caps)
 {
-    if (!mode || !caps || !tt_mem_readable(mode, sizeof(GUID)) ||
-        !tt_mem_writable(caps, sizeof(EvrVideoMixer::DXVA2_VideoProcessorCaps_)))
-        return E_POINTER;
     GUID loc = {};
-    memcpy(&loc, mode, sizeof loc);
+    if (!mode || !caps || !tt_peek_copy(&loc, mode, sizeof loc) ||
+        !mf_mem_writable_ms(caps, sizeof(EvrVideoMixer::DXVA2_VideoProcessorCaps_)))
+        return E_POINTER;
     {
-        tt::ScopedLock l(m_->lock_);
+        MfGuard l(m_->lock_);
         if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
         if (!guid_eq(loc, EvrVideoMixer::DXVA2_VideoProcSoftwareDevice_) &&
             (!m_->vp_mode_set_ || !guid_eq(loc, m_->vp_mode_)))
@@ -3154,39 +3255,37 @@ HRESULT WINAPI MixerVideoProc::GetVideoProcessorCaps(GUID *mode, void *caps)
     c.in_pool = 2u;        /* D3DPOOL_SYSTEMMEM */
     c.procamp_caps = 0xFu; /* Brightness | Contrast | Hue | Saturation */
     c.vp_ops = 0x1Fu;      /* YUV2RGB | StretchX | StretchY | SubRects | PlanarAlpha */
-    memcpy(caps, &c, sizeof c);
-    return S_OK;
+    return tt_poke_copy(caps, &c, sizeof c) ? S_OK : E_POINTER;
 }
-HRESULT WINAPI MixerVideoProc::GetVideoProcessorMode(GUID *mode)
+HRESULT WINAPI TT_NOSP MixerVideoProc::GetVideoProcessorMode(GUID *mode)
 {
-    if (!mode || !tt_mem_writable(mode, sizeof(GUID))) return E_POINTER;
+    if (!mode || !mf_mem_writable_ms(mode, sizeof(GUID))) return E_POINTER;
     GUID loc = {};
     bool is_set = false;
     {
-        tt::ScopedLock l(m_->lock_);
+        MfGuard l(m_->lock_);
         if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
         is_set = m_->vp_mode_set_;
         if (is_set) loc = m_->vp_mode_;
     }
-    memcpy(mode, &loc, sizeof loc);
+    if (!tt_poke_copy(mode, &loc, sizeof loc)) return E_POINTER;
     return is_set ? S_OK : S_FALSE;
 }
-HRESULT WINAPI MixerVideoProc::SetVideoProcessorMode(GUID *mode)
+HRESULT WINAPI TT_NOSP MixerVideoProc::SetVideoProcessorMode(GUID *mode)
 {
-    if (!mode || !tt_mem_readable(mode, sizeof(GUID))) return E_POINTER;
     GUID loc = {};
-    memcpy(&loc, mode, sizeof loc);
-    tt::ScopedLock l(m_->lock_);
+    if (!mode || !tt_peek_copy(&loc, mode, sizeof loc)) return E_POINTER;
+    MfGuard l(m_->lock_);
     if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
     m_->vp_mode_ = loc;
     m_->vp_mode_set_ = true;
     return S_OK;
 }
-HRESULT WINAPI MixerVideoProc::GetProcAmpRange(DWORD prop, void *range)
+HRESULT WINAPI TT_NOSP MixerVideoProc::GetProcAmpRange(DWORD prop, void *range)
 {
-    if (!range || !tt_mem_writable(range, sizeof(EvrVideoMixer::DXVA2_ValueRange_))) return E_POINTER;
+    if (!range || !mf_mem_writable_ms(range, sizeof(EvrVideoMixer::DXVA2_ValueRange_))) return E_POINTER;
     {
-        tt::ScopedLock l(m_->lock_);
+        MfGuard l(m_->lock_);
         if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
     }
     EvrVideoMixer::DXVA2_ValueRange_ r = {};
@@ -3197,35 +3296,32 @@ HRESULT WINAPI MixerVideoProc::GetProcAmpRange(DWORD prop, void *range)
     case 8u: /* DXVA2_ProcAmp_Saturation */ r = { { 0, 0 },    { 0, 10 },  { 0, 1 }, { 655, 0 } };  break;
     default: return E_INVALIDARG;
     }
-    memcpy(range, &r, sizeof r);
-    return S_OK;
+    return tt_poke_copy(range, &r, sizeof r) ? S_OK : E_POINTER;
 }
-HRESULT WINAPI MixerVideoProc::GetProcAmpValues(DWORD flags, void *values)
+HRESULT WINAPI TT_NOSP MixerVideoProc::GetProcAmpValues(DWORD flags, void *values)
 {
-    if (!values || !tt_mem_writable(values, sizeof(EvrVideoMixer::DXVA2_ProcAmpValues_))) return E_POINTER;
+    if (!values || !mf_mem_writable_ms(values, sizeof(EvrVideoMixer::DXVA2_ProcAmpValues_))) return E_POINTER;
     if (flags & ~0xFu) return E_INVALIDARG;
     EvrVideoMixer::DXVA2_ProcAmpValues_ cur = {};
     {
-        tt::ScopedLock l(m_->lock_);
+        MfGuard l(m_->lock_);
         if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
         cur = m_->procamp_;
     }
     EvrVideoMixer::DXVA2_ProcAmpValues_ out = {};
-    memcpy(&out, values, sizeof out);
+    if (!tt_peek_copy(&out, values, sizeof out)) return E_POINTER;
     if (flags & 1u) out.brightness = cur.brightness;
     if (flags & 2u) out.contrast = cur.contrast;
     if (flags & 4u) out.hue = cur.hue;
     if (flags & 8u) out.saturation = cur.saturation;
-    memcpy(values, &out, sizeof out);
-    return S_OK;
+    return tt_poke_copy(values, &out, sizeof out) ? S_OK : E_POINTER;
 }
-HRESULT WINAPI MixerVideoProc::SetProcAmpValues(DWORD flags, void *values)
+HRESULT WINAPI TT_NOSP MixerVideoProc::SetProcAmpValues(DWORD flags, void *values)
 {
-    if (!values || !tt_mem_readable(values, sizeof(EvrVideoMixer::DXVA2_ProcAmpValues_))) return E_POINTER;
-    if (flags & ~0xFu) return E_INVALIDARG;
     EvrVideoMixer::DXVA2_ProcAmpValues_ in = {};
-    memcpy(&in, values, sizeof in);
-    tt::ScopedLock l(m_->lock_);
+    if (!values || !tt_peek_copy(&in, values, sizeof in)) return E_POINTER;
+    if (flags & ~0xFu) return E_INVALIDARG;
+    MfGuard l(m_->lock_);
     if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
     if (flags & 1u) m_->procamp_.brightness = in.brightness;
     if (flags & 2u) m_->procamp_.contrast = in.contrast;
@@ -3233,68 +3329,65 @@ HRESULT WINAPI MixerVideoProc::SetProcAmpValues(DWORD flags, void *values)
     if (flags & 8u) m_->procamp_.saturation = in.saturation;
     return S_OK;
 }
-HRESULT WINAPI MixerVideoProc::GetFilteringRange(DWORD prop, void *range)
+HRESULT WINAPI TT_NOSP MixerVideoProc::GetFilteringRange(DWORD prop, void *range)
 {
-    if (!range || !tt_mem_writable(range, sizeof(EvrVideoMixer::DXVA2_ValueRange_))) return E_POINTER;
+    if (!range || !mf_mem_writable_ms(range, sizeof(EvrVideoMixer::DXVA2_ValueRange_))) return E_POINTER;
     {
-        tt::ScopedLock l(m_->lock_);
+        MfGuard l(m_->lock_);
         if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
     }
     if (prop < 1u || prop > 12u) return E_INVALIDARG;
     EvrVideoMixer::DXVA2_ValueRange_ r = { { 0, 0 }, { 0, 100 }, { 0, 0 }, { 0, 1 } };
-    memcpy(range, &r, sizeof r);
-    return S_OK;
+    return tt_poke_copy(range, &r, sizeof r) ? S_OK : E_POINTER;
 }
-HRESULT WINAPI MixerVideoProc::GetFilteringValue(DWORD prop, void *value)
+HRESULT WINAPI TT_NOSP MixerVideoProc::GetFilteringValue(DWORD prop, void *value)
 {
-    if (!value || !tt_mem_writable(value, sizeof(EvrVideoMixer::DXVA2_Fixed32_))) return E_POINTER;
+    if (!value || !mf_mem_writable_ms(value, sizeof(EvrVideoMixer::DXVA2_Fixed32_))) return E_POINTER;
     EvrVideoMixer::DXVA2_Fixed32_ v = {};
     {
-        tt::ScopedLock l(m_->lock_);
+        MfGuard l(m_->lock_);
         if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
         if (prop < 1u || prop > 12u) return E_INVALIDARG;
         v = m_->filters_[prop - 1u];
     }
-    memcpy(value, &v, sizeof v);
-    return S_OK;
+    return tt_poke_copy(value, &v, sizeof v) ? S_OK : E_POINTER;
 }
-HRESULT WINAPI MixerVideoProc::SetFilteringValue(DWORD prop, void *value)
+HRESULT WINAPI TT_NOSP MixerVideoProc::SetFilteringValue(DWORD prop, void *value)
 {
-    if (!value || !tt_mem_readable(value, sizeof(EvrVideoMixer::DXVA2_Fixed32_))) return E_POINTER;
     EvrVideoMixer::DXVA2_Fixed32_ v = {};
-    memcpy(&v, value, sizeof v);
-    tt::ScopedLock l(m_->lock_);
+    if (!value || !tt_peek_copy(&v, value, sizeof v)) return E_POINTER;
+    MfGuard l(m_->lock_);
     if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
     if (prop < 1u || prop > 12u) return E_INVALIDARG;
     m_->filters_[prop - 1u] = v;
     return S_OK;
 }
-HRESULT WINAPI MixerVideoProc::GetBackgroundColor(DWORD *color)
+HRESULT WINAPI TT_NOSP MixerVideoProc::GetBackgroundColor(DWORD *color)
 {
     if (!color) return E_POINTER;
     DWORD clr = 0;
-    { tt::ScopedLock l(m_->lock_); clr = m_->bg_color_; }
+    { MfGuard l(m_->lock_); clr = m_->bg_color_; }
     *color = clr;
     return S_OK;
 }
-HRESULT WINAPI MixerVideoProc::SetBackgroundColor(DWORD color)
+HRESULT WINAPI TT_NOSP MixerVideoProc::SetBackgroundColor(DWORD color)
 {
-    tt::ScopedLock l(m_->lock_);
+    MfGuard l(m_->lock_);
     m_->bg_color_ = color;
     return S_OK;
 }
 
-HRESULT WINAPI MixerQuality::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
-ULONG WINAPI MixerQuality::AddRef() { return m_->AddRef(); }
-ULONG WINAPI MixerQuality::Release() { return m_->Release(); }
+HRESULT WINAPI TT_NOSP MixerQuality::QueryInterface(const GUID &iid, void **out) { return mixer_qi_ms(m_, iid, out); }
+ULONG WINAPI TT_NOSP MixerQuality::AddRef() { return mixer_addref_ms(m_); }
+ULONG WINAPI TT_NOSP MixerQuality::Release() { return mixer_release_ms(m_); }
 
-HRESULT WINAPI MixerClockSink::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
-ULONG WINAPI MixerClockSink::AddRef() { return m_->AddRef(); }
-ULONG WINAPI MixerClockSink::Release() { return m_->Release(); }
+HRESULT WINAPI TT_NOSP MixerClockSink::QueryInterface(const GUID &iid, void **out) { return mixer_qi_ms(m_, iid, out); }
+ULONG WINAPI TT_NOSP MixerClockSink::AddRef() { return mixer_addref_ms(m_); }
+ULONG WINAPI TT_NOSP MixerClockSink::Release() { return mixer_release_ms(m_); }
 
-HRESULT WINAPI MixerAttrs::QueryInterface(const GUID &iid, void **out) { return m_->QueryInterface(iid, out); }
-ULONG WINAPI MixerAttrs::AddRef() { return m_->AddRef(); }
-ULONG WINAPI MixerAttrs::Release() { return m_->Release(); }
+HRESULT WINAPI TT_NOSP MixerAttrs::QueryInterface(const GUID &iid, void **out) { return mixer_qi_ms(m_, iid, out); }
+ULONG WINAPI TT_NOSP MixerAttrs::AddRef() { return mixer_addref_ms(m_); }
+ULONG WINAPI TT_NOSP MixerAttrs::Release() { return mixer_release_ms(m_); }
 
 /* ---- EVR Video Presenter (IMFVideoPresenter/IMFClockStateSink, IMFVideoDeviceID, IMFVideoDisplayControl,
  *      IMFTopologyServiceLookupClient, IMFGetService, IDirectXVideoMemoryConfiguration) */
@@ -3485,7 +3578,7 @@ public:
 
 class EvrVideoPresenter final : public tt::AggCom<EvrVideoPresenter, IMFVideoPresenter_> {
 public:
-    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    MfLock lock_;
     PresenterDeviceId dev_id_{ this };
     PresenterDisplay display_{ this };
     PresenterLookupClient lookup_client_{ this };
@@ -3520,7 +3613,7 @@ public:
     {
         if (!m || !tt_probe_com_iface(m, 26, true)) return;
         RECT dst = {};
-        { tt::ScopedLock l(lock_); dst = dst_; }
+        { MfGuard l(lock_); dst = dst_; }
         LONG dw = dst.right - dst.left, dh = dst.bottom - dst.top;
         IMFMediaType_ *t = nullptr;
         HRESULT ghr;
@@ -3553,7 +3646,7 @@ public:
                     } else {
                         EvrComBox<IMFFormatMediaType_> *old = nullptr;
                         {
-                            tt::ScopedLock l(lock_);
+                            MfGuard l(lock_);
                             old = media_type_;
                             media_type_ = next;
                             if (fs) { w_ = (UINT)(fs >> 32); h_ = (UINT)fs; }
@@ -3570,7 +3663,7 @@ public:
         }
     }
 
-    ~EvrVideoPresenter()
+    __attribute__((noinline, cold)) ~EvrVideoPresenter()
     {
         if (inner_dm_) inner_dm_->unpin();
         if (d3d9_mod_) {
@@ -3582,12 +3675,20 @@ public:
         if (mixer_) mixer_->unpin();
         if (clock_) tt::com_release_safe(clock_);
     }
-    EvrComBox<IDirect3DDeviceManager9_evr> *ensure_dm()
+    __attribute__((always_inline)) EvrComBox<IDirect3DDeviceManager9_evr> *ensure_dm()
     {
         {
-            tt::ScopedLock l(lock_);
-            if (inner_dm_) { inner_dm_->pin(); return inner_dm_; }
+            MfGuard l(lock_);
+            if (__builtin_expect(inner_dm_ != nullptr, 1)) { inner_dm_->pin(); return inner_dm_; }
         }
+        return ensure_dm_slow_ms(this);
+    }
+    static WINAPI __attribute__((noinline, cold)) EvrComBox<IDirect3DDeviceManager9_evr> *ensure_dm_slow_ms(EvrVideoPresenter *self)
+    {
+        return self->ensure_dm_slow();
+    }
+    EvrComBox<IDirect3DDeviceManager9_evr> *ensure_dm_slow()
+    {
         typedef HRESULT (WINAPI *create_dm_t)(UINT *, void **);
         static void *dm_slot;
         auto create_dm = (create_dm_t)tt_cached_builtin(&dm_slot, "dxva2", "DXVA2CreateDirect3DDeviceManager9");
@@ -3595,7 +3696,7 @@ public:
         UINT token = 0;
         IDirect3DDeviceManager9_evr *raw = nullptr;
         if (create_dm(&token, (void **)&raw) < 0 || !raw) return nullptr;
-        tt::UnwindUndo mod_undo((void *)nullptr, [](void *p) {
+        tt::UnwindUndo mod_undo((void *)nullptr, [](void *p) TT_NOSP {
             if (p && !tt_unwind_ending) {
                 static void *fls;
                 auto fl = (BOOL (WINAPI *)(HMODULE))tt_cached_builtin(&fls, "kernel32", "FreeLibrary");
@@ -3680,7 +3781,7 @@ public:
         EvrComBox<IDirect3DDeviceManager9_evr> *ret = nullptr;
         HMODULE drop_mod = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             if (!inner_dm_) {
                 inner_dm_ = box;
                 box = nullptr;
@@ -3701,18 +3802,14 @@ public:
         }
         return ret;
     }
-    HRESULT inner_qi(const GUID &iid, void **out)
+    HRESULT WINAPI TT_NOSP inner_qi(const GUID &iid, void **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        const GUID g = *piid;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         auto ret = [&](void *p) -> HRESULT {
             if (outer() && !tt::com_outer_slot_ok(outer(), 1)) return E_FAIL;
             AddRef();
-            *out = p;
-            return S_OK;
+            return tt_com_qi_publish_ref(out, p, static_cast<IMFVideoPresenter_ *>(this));
         };
         if (guid_eq(g, IID_IMFVideoDeviceID_)) return ret(&dev_id_);
         if (guid_eq(g, IID_IMFVideoDisplayControl)) return ret(&display_);
@@ -3727,16 +3824,16 @@ public:
         if (guid_eq(g, IID_IDirect3DDeviceManager9_evr)) return ret(&d3d_mgr_);
         return qi(g, out, { &IID_IMFClockStateSink, &IID_IMFVideoPresenter_ });
     }
-    HRESULT WINAPI OnClockStart(LONGLONG, LONGLONG) override { tt::ScopedLock l(lock_); clock_state_ = MFCLOCK_STATE_RUNNING; return S_OK; }
-    HRESULT WINAPI OnClockStop(LONGLONG) override { tt::ScopedLock l(lock_); clock_state_ = MFCLOCK_STATE_STOPPED; return S_OK; }
-    HRESULT WINAPI OnClockPause(LONGLONG) override { tt::ScopedLock l(lock_); clock_state_ = MFCLOCK_STATE_PAUSED; return S_OK; }
-    HRESULT WINAPI OnClockRestart(LONGLONG) override { tt::ScopedLock l(lock_); clock_state_ = MFCLOCK_STATE_RUNNING; return S_OK; }
-    HRESULT WINAPI OnClockSetRate(LONGLONG, float rate) override { tt::ScopedLock l(lock_); rate_ = rate; return S_OK; }
+    HRESULT WINAPI TT_NOSP OnClockStart(LONGLONG, LONGLONG) override { MfGuard l(lock_); clock_state_ = MFCLOCK_STATE_RUNNING; return S_OK; }
+    HRESULT WINAPI TT_NOSP OnClockStop(LONGLONG) override { MfGuard l(lock_); clock_state_ = MFCLOCK_STATE_STOPPED; return S_OK; }
+    HRESULT WINAPI TT_NOSP OnClockPause(LONGLONG) override { MfGuard l(lock_); clock_state_ = MFCLOCK_STATE_PAUSED; return S_OK; }
+    HRESULT WINAPI TT_NOSP OnClockRestart(LONGLONG) override { MfGuard l(lock_); clock_state_ = MFCLOCK_STATE_RUNNING; return S_OK; }
+    HRESULT WINAPI TT_NOSP OnClockSetRate(LONGLONG, float rate) override { MfGuard l(lock_); rate_ = rate; return S_OK; }
     HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR) override
     {
         if (msg > 7 /* MFVP_MESSAGE_CANCELSTEP */) return E_INVALIDARG;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             if (shutdown_ && (msg == 1 /* INVALIDATEMEDIATYPE */ || msg == 2 /* PROCESSINPUTNOTIFY */ || msg == 3 /* BEGINSTREAMING */))
                 return MF_E_SHUTDOWN;
         }
@@ -3745,7 +3842,7 @@ public:
             inner_addref();
             refs.hold(this, [](void *p) { static_cast<EvrVideoPresenter *>(p)->inner_release(); });
             EvrComBox<IMFTransform_> *mb = nullptr;
-            { tt::ScopedLock l(lock_); mb = mixer_; if (mb) mb->pin(); }
+            { MfGuard l(lock_); mb = mixer_; if (mb) mb->pin(); }
             if (!mb) return MF_E_INVALIDREQUEST;
             refs.hold(mb, [](void *q) { static_cast<EvrComBox<IMFTransform_> *>(q)->unpin(); });
             apply_dst_to_mixer_type(mb->ptr);
@@ -3758,7 +3855,7 @@ public:
             EvrComBox<IMFTransform_> *mb = nullptr;
             UINT w = 0, h = 0;
             {
-                tt::ScopedLock l(lock_);
+                MfGuard l(lock_);
                 mb = mixer_;
                 if (mb) mb->pin();
                 w = w_;
@@ -3865,7 +3962,7 @@ public:
                                         }
                                         std::unique_ptr<BYTE, decltype(&free)> old_rgb(nullptr, &free);
                                         {
-                                            tt::ScopedLock l(lock_);
+                                            MfGuard l(lock_);
                                             frame_w_ = aw;
                                             frame_h_ = ah;
                                             frame_ts_ = ts;
@@ -3897,7 +3994,7 @@ public:
         *type = nullptr;
         EvrComBox<IMFFormatMediaType_> *mt = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            MfGuard l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             mt = media_type_;
             if (mt) mt->pin();
@@ -3918,19 +4015,51 @@ public:
     }
 };
 
-HRESULT WINAPI PresenterDeviceId::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
-ULONG WINAPI PresenterDeviceId::AddRef() { return p_->AddRef(); }
-ULONG WINAPI PresenterDeviceId::Release() { return p_->Release(); }
+static WINAPI TT_NOSP __attribute__((noinline)) HRESULT presenter_qi_ms(EvrVideoPresenter *p, const GUID &iid, void **out)
+{
+    if (__builtin_expect(p->outer() != nullptr, 0))
+        return tt_com_outer_qi(p->outer(), tt_refiid_ptr(iid), out);
+    return p->inner_qi(iid, out);
+}
+static WINAPI TT_NOSP __attribute__((noinline)) ULONG presenter_addref_ms(EvrVideoPresenter *p)
+{
+    if (__builtin_expect(!p->outer(), 1)) return p->inner_addref();
+    return agg_addref_outer_ms(p->outer());
+}
+static WINAPI TT_NOSP __attribute__((noinline)) ULONG presenter_inner_release_ms(EvrVideoPresenter *p)
+{
+    return p->inner_release();
+}
+static WINAPI TT_NOSP __attribute__((noinline)) ULONG presenter_release_ms(EvrVideoPresenter *p)
+{
+    if (__builtin_expect(!p->outer(), 1)) return presenter_inner_release_ms(p);
+    return agg_release_outer_ms(p->outer());
+}
+static WINAPI __attribute__((noinline, cold)) void unpin_dm_drop_ms(EvrComBox<IDirect3DDeviceManager9_evr> *b)
+{
+    IDirect3DDeviceManager9_evr *p = b->ptr;
+    delete b;
+    tt::com_release_safe(p);
+}
+static inline __attribute__((always_inline)) void unpin_dm_fast(EvrComBox<IDirect3DDeviceManager9_evr> *b)
+{
+    if (__builtin_expect(__atomic_sub_fetch(&b->refs, 1, __ATOMIC_ACQ_REL) == 0, 0))
+        unpin_dm_drop_ms(b);
+}
 
-HRESULT WINAPI PresenterDisplay::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
-ULONG WINAPI PresenterDisplay::AddRef() { return p_->AddRef(); }
-ULONG WINAPI PresenterDisplay::Release() { return p_->Release(); }
+HRESULT WINAPI TT_NOSP PresenterDeviceId::QueryInterface(const GUID &iid, void **out) { return presenter_qi_ms(p_, iid, out); }
+ULONG WINAPI TT_NOSP PresenterDeviceId::AddRef() { return presenter_addref_ms(p_); }
+ULONG WINAPI TT_NOSP PresenterDeviceId::Release() { return presenter_release_ms(p_); }
+
+HRESULT WINAPI TT_NOSP PresenterDisplay::QueryInterface(const GUID &iid, void **out) { return presenter_qi_ms(p_, iid, out); }
+ULONG WINAPI TT_NOSP PresenterDisplay::AddRef() { return presenter_addref_ms(p_); }
+ULONG WINAPI TT_NOSP PresenterDisplay::Release() { return presenter_release_ms(p_); }
 HRESULT WINAPI PresenterDisplay::GetNativeVideoSize(SIZE *video, SIZE *ar)
 {
     if (!video && !ar) return E_POINTER;
     UINT w = 0, h = 0, pn = 1, pd = 1;
     {
-        tt::ScopedLock l(p_->lock_);
+        MfGuard l(p_->lock_);
         if (p_->shutdown_) return MF_E_SHUTDOWN;
         w = p_->w_; h = p_->h_; pn = p_->par_n_; pd = p_->par_d_;
     }
@@ -3953,7 +4082,7 @@ HRESULT WINAPI PresenterDisplay::GetIdealVideoSize(SIZE *min, SIZE *max)
     if (!min && !max) return E_POINTER;
     UINT w = 0, h = 0;
     {
-        tt::ScopedLock l(p_->lock_);
+        MfGuard l(p_->lock_);
         if (p_->shutdown_) return MF_E_SHUTDOWN;
         w = p_->w_; h = p_->h_;
     }
@@ -3965,7 +4094,7 @@ HRESULT WINAPI PresenterDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *
 {
     if (!src && !dst) return E_POINTER;
     if (dst) {
-        tt::ScopedLock l(p_->lock_);
+        MfGuard l(p_->lock_);
         if (!p_->hwnd_) return E_POINTER;
     }
     MFVideoNormalizedRect_ src_loc = {};
@@ -3983,7 +4112,7 @@ HRESULT WINAPI PresenterDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *
     EvrComBox<IMFTransform_> *mb = nullptr;
     bool update_dst_type = false;
     {
-        tt::ScopedLock l(p_->lock_);
+        MfGuard l(p_->lock_);
         if (dst && !p_->hwnd_) return E_POINTER;
         if (src) p_->src_ = src_loc;
         if (dst) {
@@ -4027,7 +4156,7 @@ HRESULT WINAPI PresenterDisplay::GetVideoPosition(MFVideoNormalizedRect_ *src, R
     if (!src || !dst) return E_POINTER;
     MFVideoNormalizedRect_ sl = {};
     RECT dl = {};
-    { tt::ScopedLock l(p_->lock_); sl = p_->src_; dl = p_->dst_; }
+    { MfGuard l(p_->lock_); sl = p_->src_; dl = p_->dst_; }
     *src = sl;
     *dst = dl;
     return S_OK;
@@ -4035,7 +4164,7 @@ HRESULT WINAPI PresenterDisplay::GetVideoPosition(MFVideoNormalizedRect_ *src, R
 HRESULT WINAPI PresenterDisplay::SetAspectRatioMode(DWORD mode)
 {
     if (mode & ~0x7u) return E_INVALIDARG;
-    tt::ScopedLock l(p_->lock_);
+    MfGuard l(p_->lock_);
     p_->ar_mode_ = mode;
     return S_OK;
 }
@@ -4043,7 +4172,7 @@ HRESULT WINAPI PresenterDisplay::GetAspectRatioMode(DWORD *mode)
 {
     if (!mode) return E_POINTER;
     DWORD m = 0;
-    { tt::ScopedLock l(p_->lock_); m = p_->ar_mode_; }
+    { MfGuard l(p_->lock_); m = p_->ar_mode_; }
     *mode = m;
     return S_OK;
 }
@@ -4053,7 +4182,7 @@ HRESULT WINAPI PresenterDisplay::SetVideoWindow(HWND hwnd)
     static void *is_win_slot;
     auto is_win = (BOOL (WINAPI *)(HWND))tt_cached_builtin(&is_win_slot, "user32", "IsWindow");
     if (is_win && !is_win(hwnd)) return E_INVALIDARG;
-    tt::ScopedLock l(p_->lock_);
+    MfGuard l(p_->lock_);
     p_->hwnd_ = hwnd;
     return S_OK;
 }
@@ -4061,13 +4190,13 @@ HRESULT WINAPI PresenterDisplay::GetVideoWindow(HWND *hwnd)
 {
     if (!hwnd) return E_POINTER;
     HWND hw = nullptr;
-    { tt::ScopedLock l(p_->lock_); hw = p_->hwnd_; }
+    { MfGuard l(p_->lock_); hw = p_->hwnd_; }
     *hwnd = hw;
     return S_OK;
 }
-HRESULT WINAPI PresenterDisplay::RepaintVideo()
+HRESULT WINAPI TT_NOSP PresenterDisplay::RepaintVideo()
 {
-    tt::ScopedLock l(p_->lock_);
+    MfGuard l(p_->lock_);
     return p_->shutdown_ ? MF_E_SHUTDOWN : S_OK;
 }
 HRESULT WINAPI PresenterDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *time)
@@ -4084,7 +4213,7 @@ HRESULT WINAPI PresenterDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **
     UINT w = 0, h = 0;
     LONGLONG ts = 0;
     {
-        tt::ScopedLock l(p_->lock_);
+        MfGuard l(p_->lock_);
         if (!p_->frame_rgb32_ || !p_->frame_rgb32_len_ || !p_->frame_w_ || !p_->frame_h_)
             return MF_E_NO_VIDEO_SAMPLE_AVAILABLE;
         w = p_->frame_w_;
@@ -4111,30 +4240,30 @@ HRESULT WINAPI PresenterDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **
     if (time) *time = ts;
     return S_OK;
 }
-HRESULT WINAPI PresenterDisplay::SetBorderColor(DWORD color) { tt::ScopedLock l(p_->lock_); p_->border_ = color; return S_OK; }
-HRESULT WINAPI PresenterDisplay::GetBorderColor(DWORD *color)
+HRESULT WINAPI TT_NOSP PresenterDisplay::SetBorderColor(DWORD color) { MfGuard l(p_->lock_); p_->border_ = color; return S_OK; }
+HRESULT WINAPI TT_NOSP PresenterDisplay::GetBorderColor(DWORD *color)
 {
     if (!color) return E_POINTER;
     DWORD clr = 0;
-    { tt::ScopedLock l(p_->lock_); clr = p_->border_; }
+    { MfGuard l(p_->lock_); clr = p_->border_; }
     *color = clr;
     return S_OK;
 }
-HRESULT WINAPI PresenterDisplay::SetRenderingPrefs(DWORD flags) { if (flags & ~0x1FFu) return E_INVALIDARG; tt::ScopedLock l(p_->lock_); p_->prefs_ = flags; return S_OK; }
-HRESULT WINAPI PresenterDisplay::GetRenderingPrefs(DWORD *flags)
+HRESULT WINAPI TT_NOSP PresenterDisplay::SetRenderingPrefs(DWORD flags) { if (flags & ~0x1FFu) return E_INVALIDARG; MfGuard l(p_->lock_); p_->prefs_ = flags; return S_OK; }
+HRESULT WINAPI TT_NOSP PresenterDisplay::GetRenderingPrefs(DWORD *flags)
 {
     if (!flags) return E_POINTER;
     DWORD fl = 0;
-    { tt::ScopedLock l(p_->lock_); fl = p_->prefs_; }
+    { MfGuard l(p_->lock_); fl = p_->prefs_; }
     *flags = fl;
     return S_OK;
 }
 HRESULT WINAPI PresenterDisplay::SetFullscreen(BOOL) { return E_NOTIMPL; }
 HRESULT WINAPI PresenterDisplay::GetFullscreen(BOOL *full) { if (!full) return E_POINTER; *full = FALSE; return E_NOTIMPL; }
 
-HRESULT WINAPI PresenterLookupClient::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
-ULONG WINAPI PresenterLookupClient::AddRef() { return p_->AddRef(); }
-ULONG WINAPI PresenterLookupClient::Release() { return p_->Release(); }
+HRESULT WINAPI TT_NOSP PresenterLookupClient::QueryInterface(const GUID &iid, void **out) { return presenter_qi_ms(p_, iid, out); }
+ULONG WINAPI TT_NOSP PresenterLookupClient::AddRef() { return presenter_addref_ms(p_); }
+ULONG WINAPI TT_NOSP PresenterLookupClient::Release() { return presenter_release_ms(p_); }
 HRESULT WINAPI PresenterLookupClient::InitServicePointers(IMFTopologyServiceLookup_ *lookup)
 {
     if (!lookup || !tt_probe_com_iface(lookup, 4, true)) return E_POINTER;
@@ -4180,7 +4309,7 @@ HRESULT WINAPI PresenterLookupClient::InitServicePointers(IMFTopologyServiceLook
                 if (tt_probe_com_iface(ma, 33, true)) {
                     static constexpr GUID VIDEO_ZOOM_RECT_ = { 0x7aaa1638, 0x1b7f, 0x4c93, { 0xbd, 0x89, 0x5b, 0x9c, 0x9f, 0xb6, 0xfc, 0xf0 } };
                     MFVideoNormalizedRect_ rc;
-                    { tt::ScopedLock l(p_->lock_); rc = p_->src_; }
+                    { MfGuard l(p_->lock_); rc = p_->src_; }
                     { tt::AppCall app; ma->SetBlob(StackGuid(VIDEO_ZOOM_RECT_), (const BYTE *)&rc, sizeof rc); }
                 }
                 refs.undo(ma);
@@ -4209,7 +4338,7 @@ HRESULT WINAPI PresenterLookupClient::InitServicePointers(IMFTopologyServiceLook
     EvrComBox<IMFTransform_> *old_m = nullptr;
     IMFPresentationClock_ *old_c = nullptr;
     {
-        tt::ScopedLock l(p_->lock_);
+        MfGuard l(p_->lock_);
         p_->shutdown_ = false;
         old_m = p_->mixer_; p_->mixer_ = next_m;
         old_c = p_->clock_; p_->clock_ = clock;
@@ -4227,7 +4356,7 @@ HRESULT WINAPI PresenterLookupClient::ReleaseServicePointers()
     EvrComBox<IMFFormatMediaType_> *old_t = nullptr;
     std::unique_ptr<BYTE, decltype(&free)> old_rgb(nullptr, &free);
     {
-        tt::ScopedLock l(p_->lock_);
+        MfGuard l(p_->lock_);
         p_->shutdown_ = true;
         old_m = p_->mixer_; p_->mixer_ = nullptr;
         old_c = p_->clock_; p_->clock_ = nullptr;
@@ -4243,122 +4372,120 @@ HRESULT WINAPI PresenterLookupClient::ReleaseServicePointers()
     return S_OK;
 }
 
-HRESULT WINAPI PresenterGetService::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
-ULONG WINAPI PresenterGetService::AddRef() { return p_->AddRef(); }
-ULONG WINAPI PresenterGetService::Release() { return p_->Release(); }
-HRESULT WINAPI PresenterGetService::GetService(const GUID &service, const GUID &iid, void **out)
+HRESULT WINAPI TT_NOSP PresenterGetService::QueryInterface(const GUID &iid, void **out) { return presenter_qi_ms(p_, iid, out); }
+ULONG WINAPI TT_NOSP PresenterGetService::AddRef() { return presenter_addref_ms(p_); }
+ULONG WINAPI TT_NOSP PresenterGetService::Release() { return presenter_release_ms(p_); }
+HRESULT WINAPI TT_NOSP PresenterGetService::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
-    if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-    GUID svc_g, iid_g;
-    memcpy(&svc_g, psvc, sizeof svc_g);
-    memcpy(&iid_g, piid, sizeof iid_g);
+    GUID iid_g{};
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &iid_g)) return E_POINTER;
+    const GUID *psvc = tt_refiid_ptr(service);
+    GUID svc_g{};
+    if (!psvc || !tt_peek_copy(&svc_g, psvc, sizeof svc_g)) return E_INVALIDARG;
     if (guid_eq(svc_g, MR_VIDEO_RENDER_SERVICE)) {
         if (guid_eq(iid_g, IID_IMFVideoDisplayControl) || guid_eq(iid_g, IID_IMFVideoPresenter_) || guid_eq(iid_g, IID_IMFClockStateSink) ||
             guid_eq(iid_g, IID_IMFVideoPositionMapper_) || guid_eq(iid_g, IID_IMFTopologyServiceLookupClient_) ||
             guid_eq(iid_g, IID_IQualProp_evr) || guid_eq(iid_g, IID_IMFRateSupport) || guid_eq(iid_g, IID_IMFGetService) ||
             guid_eq(iid_g, IID_IMFVideoDeviceID_) || guid_eq(iid_g, IID_IMFQualityAdvise_evr) ||
             guid_eq(iid_g, IID_IMFQualityAdviseLimits_evr) || guid_eq(iid_g, IID_IDirect3DDeviceManager9_evr))
-            return p_->QueryInterface(iid_g, out);
+            return presenter_qi_ms(p_, iid_g, out);
         return E_NOINTERFACE;
     }
     if (guid_eq(svc_g, MR_VIDEO_ACCELERATION_SERVICE_)) {
         if (guid_eq(iid_g, IID_IDirectXVideoMemoryConfiguration_evr) || guid_eq(iid_g, IID_IDirect3DDeviceManager9_evr))
-            return p_->QueryInterface(iid_g, out);
+            return presenter_qi_ms(p_, iid_g, out);
         return E_NOINTERFACE;
     }
     return MF_E_UNSUPPORTED_SERVICE;
 }
 
-HRESULT WINAPI PresenterQualProp::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
-ULONG WINAPI PresenterQualProp::AddRef() { return p_->AddRef(); }
-ULONG WINAPI PresenterQualProp::Release() { return p_->Release(); }
+HRESULT WINAPI TT_NOSP PresenterQualProp::QueryInterface(const GUID &iid, void **out) { return presenter_qi_ms(p_, iid, out); }
+ULONG WINAPI TT_NOSP PresenterQualProp::AddRef() { return presenter_addref_ms(p_); }
+ULONG WINAPI TT_NOSP PresenterQualProp::Release() { return presenter_release_ms(p_); }
 
-HRESULT WINAPI PresenterPosMapper::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
-ULONG WINAPI PresenterPosMapper::AddRef() { return p_->AddRef(); }
-ULONG WINAPI PresenterPosMapper::Release() { return p_->Release(); }
+HRESULT WINAPI TT_NOSP PresenterPosMapper::QueryInterface(const GUID &iid, void **out) { return presenter_qi_ms(p_, iid, out); }
+ULONG WINAPI TT_NOSP PresenterPosMapper::AddRef() { return presenter_addref_ms(p_); }
+ULONG WINAPI TT_NOSP PresenterPosMapper::Release() { return presenter_release_ms(p_); }
 
-HRESULT WINAPI PresenterRateSupport::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
-ULONG WINAPI PresenterRateSupport::AddRef() { return p_->AddRef(); }
-ULONG WINAPI PresenterRateSupport::Release() { return p_->Release(); }
+HRESULT WINAPI TT_NOSP PresenterRateSupport::QueryInterface(const GUID &iid, void **out) { return presenter_qi_ms(p_, iid, out); }
+ULONG WINAPI TT_NOSP PresenterRateSupport::AddRef() { return presenter_addref_ms(p_); }
+ULONG WINAPI TT_NOSP PresenterRateSupport::Release() { return presenter_release_ms(p_); }
 
-HRESULT WINAPI PresenterQualityAdvise::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
-ULONG WINAPI PresenterQualityAdvise::AddRef() { return p_->AddRef(); }
-ULONG WINAPI PresenterQualityAdvise::Release() { return p_->Release(); }
+HRESULT WINAPI TT_NOSP PresenterQualityAdvise::QueryInterface(const GUID &iid, void **out) { return presenter_qi_ms(p_, iid, out); }
+ULONG WINAPI TT_NOSP PresenterQualityAdvise::AddRef() { return presenter_addref_ms(p_); }
+ULONG WINAPI TT_NOSP PresenterQualityAdvise::Release() { return presenter_release_ms(p_); }
 
-HRESULT WINAPI PresenterQualityLimits::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
-ULONG WINAPI PresenterQualityLimits::AddRef() { return p_->AddRef(); }
-ULONG WINAPI PresenterQualityLimits::Release() { return p_->Release(); }
+HRESULT WINAPI TT_NOSP PresenterQualityLimits::QueryInterface(const GUID &iid, void **out) { return presenter_qi_ms(p_, iid, out); }
+ULONG WINAPI TT_NOSP PresenterQualityLimits::AddRef() { return presenter_addref_ms(p_); }
+ULONG WINAPI TT_NOSP PresenterQualityLimits::Release() { return presenter_release_ms(p_); }
 
-HRESULT WINAPI PresenterD3DManager::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
-ULONG WINAPI PresenterD3DManager::AddRef() { return p_->AddRef(); }
-ULONG WINAPI PresenterD3DManager::Release() { return p_->Release(); }
-HRESULT WINAPI PresenterD3DManager::ResetDevice(tt::IUnknown *device, UINT token)
+HRESULT WINAPI TT_NOSP PresenterD3DManager::QueryInterface(const GUID &iid, void **out) { return presenter_qi_ms(p_, iid, out); }
+ULONG WINAPI TT_NOSP PresenterD3DManager::AddRef() { return presenter_addref_ms(p_); }
+ULONG WINAPI TT_NOSP PresenterD3DManager::Release() { return presenter_release_ms(p_); }
+HRESULT WINAPI TT_NOSP PresenterD3DManager::ResetDevice(tt::IUnknown *device, UINT token)
 {
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
     HRESULT hr = b->ptr->ResetDevice(device, token);
-    b->unpin();
+    unpin_dm_fast(b);
     return hr;
 }
-HRESULT WINAPI PresenterD3DManager::OpenDeviceHandle(HANDLE *handle)
+HRESULT WINAPI TT_NOSP PresenterD3DManager::OpenDeviceHandle(HANDLE *handle)
 {
     if (!handle) return E_POINTER;
     *handle = nullptr;
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
     HRESULT hr = b->ptr->OpenDeviceHandle(handle);
-    b->unpin();
+    unpin_dm_fast(b);
     return hr;
 }
-HRESULT WINAPI PresenterD3DManager::CloseDeviceHandle(HANDLE handle)
+HRESULT WINAPI TT_NOSP PresenterD3DManager::CloseDeviceHandle(HANDLE handle)
 {
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
     HRESULT hr = b->ptr->CloseDeviceHandle(handle);
-    b->unpin();
+    unpin_dm_fast(b);
     return hr;
 }
-HRESULT WINAPI PresenterD3DManager::TestDevice(HANDLE handle)
+HRESULT WINAPI TT_NOSP PresenterD3DManager::TestDevice(HANDLE handle)
 {
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
     HRESULT hr = b->ptr->TestDevice(handle);
-    b->unpin();
+    unpin_dm_fast(b);
     return hr;
 }
-HRESULT WINAPI PresenterD3DManager::LockDevice(HANDLE handle, void **device, BOOL block)
+HRESULT WINAPI TT_NOSP PresenterD3DManager::LockDevice(HANDLE handle, void **device, BOOL block)
 {
     if (device) *device = nullptr;
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
     HRESULT hr = b->ptr->LockDevice(handle, device, block);
-    b->unpin();
+    unpin_dm_fast(b);
     return hr;
 }
-HRESULT WINAPI PresenterD3DManager::UnlockDevice(HANDLE handle, BOOL save_state)
+HRESULT WINAPI TT_NOSP PresenterD3DManager::UnlockDevice(HANDLE handle, BOOL save_state)
 {
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
     HRESULT hr = b->ptr->UnlockDevice(handle, save_state);
-    b->unpin();
+    unpin_dm_fast(b);
     return hr;
 }
-HRESULT WINAPI PresenterD3DManager::GetVideoService(HANDLE handle, const GUID &riid, void **service)
+HRESULT WINAPI TT_NOSP PresenterD3DManager::GetVideoService(HANDLE handle, const GUID &riid, void **service)
 {
     if (service) *service = nullptr;
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
     HRESULT hr = b->ptr->GetVideoService(handle, riid, service);
-    b->unpin();
+    unpin_dm_fast(b);
     return hr;
 }
 
-HRESULT WINAPI PresenterMemConfig::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
-ULONG WINAPI PresenterMemConfig::AddRef() { return p_->AddRef(); }
-ULONG WINAPI PresenterMemConfig::Release() { return p_->Release(); }
+HRESULT WINAPI TT_NOSP PresenterMemConfig::QueryInterface(const GUID &iid, void **out) { return presenter_qi_ms(p_, iid, out); }
+ULONG WINAPI TT_NOSP PresenterMemConfig::AddRef() { return presenter_addref_ms(p_); }
+ULONG WINAPI TT_NOSP PresenterMemConfig::Release() { return presenter_release_ms(p_); }
 HRESULT WINAPI PresenterMemConfig::GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type)
 {
     if (!type) return E_POINTER;
@@ -4366,10 +4493,10 @@ HRESULT WINAPI PresenterMemConfig::GetAvailableSurfaceTypeByIndex(DWORD idx, DWO
     if (idx == 1) { *type = 2 /* DXVA2_SurfaceType_D3DRenderTargetTexture */; return S_OK; }
     return MF_E_NO_MORE_TYPES;
 }
-HRESULT WINAPI PresenterMemConfig::SetSurfaceType(DWORD type)
+HRESULT WINAPI TT_NOSP PresenterMemConfig::SetSurfaceType(DWORD type)
 {
     if (type > 2) return E_INVALIDARG;
-    tt::ScopedLock l(p_->lock_);
+    MfGuard l(p_->lock_);
     p_->surface_type_ = type;
     return S_OK;
 }
@@ -4390,29 +4517,30 @@ public:
     DWORD cur_ = 0;
     explicit VideoSurfaceBuffer(tt::IUnknown *s) : surface_(s) {}
     ~VideoSurfaceBuffer() { if (surface_ && tt_probe_com_iface(surface_, 3, true)) { tt::AppCall app; surface_->Release(); } }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    static WINAPI __attribute__((noinline, cold)) ULONG release_cold_ms(VideoSurfaceBuffer *b) { return b->tt::Com<VideoSurfaceBuffer, IMFMediaBuffer_>::Release(); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (guid_eq(*piid, IID_IMFGetService)) { *out = &svc_; AddRef(); return S_OK; }
-        return qi(*piid, out, { &IID_IMFMediaBuffer });
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (guid_eq(g, IID_IMFGetService)) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, &svc_, static_cast<IMFMediaBuffer_ *>(this));
+        }
+        return qi(g, out, { &IID_IMFMediaBuffer });
     }
     HRESULT WINAPI Lock(BYTE **, DWORD *, DWORD *) override { return E_NOTIMPL; }
     HRESULT WINAPI Unlock() override { return E_NOTIMPL; }
-    HRESULT WINAPI GetCurrentLength(DWORD *len) override
+    HRESULT WINAPI TT_NOSP GetCurrentLength(DWORD *len) override
     {
-        if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
-        *len = __atomic_load_n(&cur_, __ATOMIC_RELAXED);
-        return S_OK;
+        DWORD v = __atomic_load_n(&cur_, __ATOMIC_RELAXED);
+        return (len && tt_poke<false>(len, v)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetCurrentLength(DWORD len) override { __atomic_store_n(&cur_, len, __ATOMIC_RELAXED); return S_OK; }
     HRESULT WINAPI GetMaxLength(DWORD *) override { return E_NOTIMPL; }
 };
-HRESULT WINAPI VideoSurfaceSvc::QueryInterface(const GUID &iid, void **out) { return b_->QueryInterface(iid, out); }
-ULONG WINAPI VideoSurfaceSvc::AddRef() { return b_->AddRef(); }
-ULONG WINAPI VideoSurfaceSvc::Release() { return b_->Release(); }
+HRESULT WINAPI TT_NOSP VideoSurfaceSvc::QueryInterface(const GUID &iid, void **out) { return b_->QueryInterface(iid, out); }
+ULONG WINAPI TT_NOSP VideoSurfaceSvc::AddRef() { return b_->AddRef(); }
+ULONG WINAPI TT_NOSP VideoSurfaceSvc::Release() { return VideoSurfaceBuffer::release_cold_ms(b_); }
 HRESULT WINAPI VideoSurfaceSvc::GetService(const GUID &service, const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;

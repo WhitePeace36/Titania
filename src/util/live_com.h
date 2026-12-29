@@ -10,8 +10,10 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "try_alloc.h"
 #include <pthread.h>
 #include <initializer_list>
+#include <new>
 #include <unordered_map>
 
 namespace tt {
@@ -20,10 +22,30 @@ template <class T, class I> struct LiveSet {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<const void *, T *> map;
 
-    void add(T *obj)
+    bool add(T *obj)
     {
+        if (!obj) return false;
         ScopedLock l(lock);
-        map[static_cast<const void *>(static_cast<I *>(obj))] = obj;
+        const void *key = static_cast<const void *>(static_cast<I *>(obj));
+        auto it = map.find(key);
+        if (it != map.end()) {
+            it->second = obj;
+            return true;
+        }
+        size_t next_sz = 0, bc = map.bucket_count();
+        size_t need = sizeof(std::pair<const void *, T *>) + 4u * sizeof(void *) + 64u;
+        if (!checked_add(map.size(), (size_t)1, &next_sz)) return false;
+        if (next_sz >= bc) {
+            size_t grow_b = bc < 16u ? 16u : bc;
+            size_t bucket_bytes = 0, total = 0;
+            if (!checked_mul(grow_b, 3u * sizeof(void *), &bucket_bytes) ||
+                !checked_add(need, bucket_bytes, &total))
+                return false;
+            need = total;
+        }
+        if (!try_alloc_probe(need)) return false;
+        map.emplace(key, obj);
+        return true;
     }
     void remove(T *obj)
     {
@@ -46,10 +68,11 @@ template <class Derived, class I> class LiveCom : public I {
 public:
     static LiveSet<Derived, I> &live()
     {
-        static auto *s = new LiveSet<Derived, I>();
+        alignas(LiveSet<Derived, I>) static unsigned char storage[sizeof(LiveSet<Derived, I>)];
+        static auto *s = new (storage) LiveSet<Derived, I>();
         return *s;
     }
-    void publish() { live().add(static_cast<Derived *>(this)); }
+    bool publish() { return live().add(static_cast<Derived *>(this)); }
     void unreg() { live().remove(static_cast<Derived *>(this)); }
     ~LiveCom() { unreg(); }
 

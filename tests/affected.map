@@ -22073,3 +22073,9 @@ src/gdi_text.cpp                      ^test_p3_gditext_flk_1440\b
 src/file_lock.cpp                     ^test_p3_gditext_flk_1440\b
 src/shell32_folder.cpp                ^test_p3_gditext_flk_1440\b
 tests/test_p3_gditext_flk_1440.c      ^test_p3_gditext_flk_1440\b
+# test_h37_p1_mf_dsh_live_1440: Hunt 37 P1 (H37-AV-02 live_com.h, H37-UNIFY-02 dsound.cpp, H37-PERF-05 & H37-SC-09 mfformat.cpp/mf_ext_asf.cpp)
+src/util/live_com.h                   ^test_h37_p1_mf_dsh_live_1440\b
+src/dsound.cpp                        ^test_h37_p1_mf_dsh_live_1440\b
+src/mfformat.cpp                      ^test_h37_p1_mf_dsh_live_1440\b
+src/mf_ext_asf.cpp                    ^test_h37_p1_mf_dsh_live_1440\b
+tests/test_h37_p1_mf_dsh_live_1440.c  ^test_h37_p1_mf_dsh_live_1440\b

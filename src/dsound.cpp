@@ -1121,8 +1121,7 @@ void Device::mix_pass(float *out, UINT32 frames)
 
 HRESULT WINAPI Buffer::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
     GUID g{};
     if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
     tt::IUnknown *r = nullptr;
@@ -1133,7 +1132,8 @@ HRESULT WINAPI Buffer::QueryInterface(const GUID &iid, void **out)
     else if (g == IID_IKsPropertySet) r = &ks_if;
     if (!r) return E_NOINTERFACE;
     r->AddRef();
-    if (!tt_poke(out, (void *)r)) { r->Release(); return E_INVALIDARG; }
+    void *rp = r;
+    if (!tt_probe_poke_copy(out, &rp, sizeof(rp))) { r->Release(); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -1717,7 +1717,16 @@ HRESULT WINAPI Buffer::AcquireResources(DWORD aflags, DWORD count, DWORD *result
         if (count != fx.size()) return DSERR_INVALIDPARAM;
         acquired = true;
     }
-    for (DWORD i = 0; i < count; i++) results[i] = DSFXR_LOCSOFTWARE;
+    if (count) {
+        DWORD tmp[64];
+        for (DWORD k = 0; k < 64 && k < count; k++) tmp[k] = DSFXR_LOCSOFTWARE;
+        for (DWORD off = 0; off < count; ) {
+            DWORD chunk = count - off > 64 ? 64 : count - off;
+            if (!tt_probe_poke_copy(results + off, tmp, (size_t)chunk * sizeof(DWORD)))
+                return DSERR_INVALIDPARAM;
+            off += chunk;
+        }
+    }
     return DS_OK_;
 }
 
@@ -1726,7 +1735,7 @@ HRESULT WINAPI Buffer::GetObjectInPath(const GUID &obj, DWORD index, const GUID 
     if (!out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
     GUID want{}, giid{};
     if (!tt_probe_read_guid(tt_refiid_ptr(obj), &want) || !tt_probe_read_guid(tt_refiid_ptr(iid), &giid)) {
-        *out = nullptr;
+        tt_poke(out, (void *)nullptr);
         return DSERR_INVALIDPARAM;
     }
     FxBox *raw = nullptr;
@@ -1746,7 +1755,10 @@ HRESULT WINAPI Buffer::GetObjectInPath(const GUID &obj, DWORD index, const GUID 
     tt::CallRefs refs;
     refs.hold(raw, [](void *p) { static_cast<FxBox *>(p)->unpin(); });
     if (!raw->core) {
-        if (!tt_probe_com_slots(raw->obj, { 0 }, false)) { *out = nullptr; return E_NOINTERFACE; }
+        if (!tt_probe_com_slots(raw->obj, { 0 }, false)) {
+            tt_poke(out, (void *)nullptr);
+            return E_NOINTERFACE;
+        }
         tt::AppCall a;
         return raw->obj->QueryInterface(giid, out);
     }
@@ -1821,8 +1833,7 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     HRESULT WINAPI GetClassID(GUID *clsid) override
     {
         if (!clsid || !tt_mem_writable(clsid, sizeof(*clsid))) return E_POINTER;
-        *clsid = CLSID_DirectSoundBufferConfig;
-        return S_OK;
+        return tt_probe_poke_copy(clsid, &CLSID_DirectSoundBufferConfig, sizeof(*clsid)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI IsDirty() override
     {
@@ -1899,32 +1910,35 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     }
     HRESULT WINAPI GetSizeMax(uint64_t *size) override
     {
-        if (!size) return E_POINTER;
+        if (!size || !tt_mem_writable(size, sizeof(*size))) return E_POINTER;
         uint64_t sz = 0;
         { tt::ScopedLock l(lock); sz = data.size(); }
-        *size = sz;
-        return S_OK;
+        return tt_probe_poke_copy(size, &sz, sizeof(*size)) ? S_OK : E_POINTER;
     }
     HRESULT get_desc(DMUS_OBJECTDESC_ds *out)
     {
-        if (!out) return E_POINTER;
-        if (out->dwSize < sizeof(DMUS_OBJECTDESC_ds)) return E_INVALIDARG;
+        DWORD out_sz = 0;
+        if (!out || !tt_probe_peek_copy(&out_sz, &out->dwSize, sizeof(out_sz))) return E_POINTER;
+        if (out_sz < sizeof(DMUS_OBJECTDESC_ds)) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(DMUS_OBJECTDESC_ds))) return E_POINTER;
         DMUS_OBJECTDESC_ds snap;
         { tt::ScopedLock l(lock); snap = desc; }
         snap.dwSize = sizeof(DMUS_OBJECTDESC_ds);
         snap.guidClass = CLSID_DirectSoundBufferConfig;
         snap.dwValidData |= DMUS_OBJ_CLASS_;
-        *out = snap;
-        return S_OK;
+        return tt_probe_poke_copy(out, &snap, sizeof(snap)) ? S_OK : E_POINTER;
     }
     HRESULT set_desc(DMUS_OBJECTDESC_ds *in)
     {
-        if (!in) return E_POINTER;
-        if (in->dwSize < sizeof(DMUS_OBJECTDESC_ds)) return E_INVALIDARG;
-        DMUS_OBJECTDESC_ds loc = *in;
+        DWORD in_sz = 0;
+        if (!in || !tt_probe_peek_copy(&in_sz, &in->dwSize, sizeof(in_sz))) return E_POINTER;
+        if (in_sz < sizeof(DMUS_OBJECTDESC_ds)) return E_INVALIDARG;
+        DMUS_OBJECTDESC_ds loc{};
+        if (!tt_probe_peek_copy(&loc, in, sizeof(loc))) return E_POINTER;
         constexpr DWORD SUPPORTED = DMUS_OBJ_OBJECT_ | DMUS_OBJ_NAME_ | DMUS_OBJ_CATEGORY_ | DMUS_OBJ_FILENAME_ | DMUS_OBJ_VERSION_ | DMUS_OBJ_DATE_;
         DWORD keep = loc.dwValidData & SUPPORTED;
         bool stripped = (loc.dwValidData & ~SUPPORTED) != 0;
+        if (stripped && !tt_mem_writable(&in->dwValidData, sizeof(keep))) return E_POINTER;
         {
             tt::ScopedLock l(lock);
             if (keep & DMUS_OBJ_OBJECT_)   desc.guidObject = loc.guidObject;
@@ -1936,51 +1950,47 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
             desc.dwValidData |= keep;
             dirty = true;
         }
-        if (stripped) in->dwValidData = keep;
+        if (stripped && !tt_probe_poke_copy(&in->dwValidData, &keep, sizeof(keep))) return E_POINTER;
         return stripped ? S_FALSE : S_OK;
     }
     HRESULT parse_desc(IStream_ds *stm, DMUS_OBJECTDESC_ds *out)
     {
         if (!stm || !out) return E_POINTER;
-        if (out->dwSize < sizeof(DMUS_OBJECTDESC_ds)) return E_INVALIDARG;
-        memset(out, 0, sizeof(DMUS_OBJECTDESC_ds));
-        out->dwSize = sizeof(DMUS_OBJECTDESC_ds);
-        out->guidClass = CLSID_DirectSoundBufferConfig;
-        out->dwValidData = DMUS_OBJ_CLASS_;
-        return S_OK;
+        DWORD out_sz = 0;
+        if (!tt_probe_peek_copy(&out_sz, &out->dwSize, sizeof(out_sz))) return E_POINTER;
+        if (out_sz < sizeof(DMUS_OBJECTDESC_ds)) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(DMUS_OBJECTDESC_ds))) return E_POINTER;
+        DMUS_OBJECTDESC_ds snap{};
+        snap.dwSize = sizeof(DMUS_OBJECTDESC_ds);
+        snap.guidClass = CLSID_DirectSoundBufferConfig;
+        snap.dwValidData = DMUS_OBJ_CLASS_;
+        return tt_probe_poke_copy(out, &snap, sizeof(snap)) ? S_OK : E_POINTER;
     }
 };
 
 HRESULT WINAPI BufferConfig::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
     GUID g{};
-    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
     if (g == IID_IDirectMusicObject_ds) {
         auto *dm = new (std::nothrow) BufferConfigDmObj(this);
         if (!dm) return E_OUTOFMEMORY;
-        if (!tt_poke(out, (void *)static_cast<IDirectMusicObject_ds *>(dm))) { dm->Release(); return E_POINTER; }
-        return S_OK;
+        return tt_com_qi_publish_ref(out, static_cast<IDirectMusicObject_ds *>(dm), static_cast<IDirectMusicObject_ds *>(dm));
     }
     if (g != IID_IUnknown && g != IID_IPersistStream_ds && g != IID_IPersist_ds) return E_NOINTERFACE;
     AddRef();
-    if (!tt_poke(out, (void *)static_cast<IPersistStream_ds *>(this))) { Release(); return E_POINTER; }
-    return S_OK;
+    return tt_com_qi_publish_ref(out, static_cast<IPersistStream_ds *>(this), static_cast<IPersistStream_ds *>(this));
 }
 
 BufferConfigDmObj::BufferConfigDmObj(BufferConfig *o) : outer(o) { outer->AddRef(); }
 BufferConfigDmObj::~BufferConfigDmObj() { outer->Release(); }
 HRESULT WINAPI BufferConfigDmObj::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
     GUID g{};
-    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
     if (g == IID_IDirectMusicObject_ds) {
         AddRef();
-        if (!tt_poke(out, (void *)this)) { Release(); return E_POINTER; }
-        return S_OK;
+        return tt_com_qi_publish_ref(out, this, this);
     }
     return outer->QueryInterface(g, out);
 }
@@ -1990,8 +2000,7 @@ HRESULT WINAPI BufferConfigDmObj::ParseDescriptor(IStream_ds *s, DMUS_OBJECTDESC
 
 static HRESULT create_buf_cfg(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
     BufferConfig *c = new (std::nothrow) BufferConfig();
     if (!c) return E_OUTOFMEMORY;
     HRESULT hr = c->QueryInterface(iid, out);
