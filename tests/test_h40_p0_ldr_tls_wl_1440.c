@@ -110,7 +110,7 @@ static DWORD WINAPI tiny_tls_leaf(LPVOID arg)
 
 static DWORD WINAPI tls_churn_worker(LPVOID arg)
 {
-    (void)arg;
+    if (arg) SetEvent((HANDLE)arg);
     while (!InterlockedCompareExchange(&g_tls_stop, 0, 0)) {
         HANDLE h = CreateThread(NULL, 0, tiny_tls_leaf, NULL, 0, NULL);
         if (h) {
@@ -126,10 +126,24 @@ static void test_h40_dlk_01(void)
 {
     g_tls_stop = 0;
     g_tls_iters = 0;
-    HANDLE w1 = CreateThread(NULL, 0, tls_churn_worker, NULL, 0, NULL);
-    HANDLE w2 = CreateThread(NULL, 0, tls_churn_worker, NULL, 0, NULL);
-    CHECK(w1 && w2, "CreateThread tls_churn_worker");
-    if (!w1 || !w2) return;
+    HANDLE ev1 = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE ev2 = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE w1 = CreateThread(NULL, 0, tls_churn_worker, ev1, 0, NULL);
+    HANDLE w2 = CreateThread(NULL, 0, tls_churn_worker, ev2, 0, NULL);
+    CHECK(ev1 && ev2 && w1 && w2, "CreateThread tls_churn_worker");
+    if (!ev1 || !ev2 || !w1 || !w2) {
+        if (w1) CloseHandle(w1);
+        if (w2) CloseHandle(w2);
+        if (ev1) CloseHandle(ev1);
+        if (ev2) CloseHandle(ev2);
+        return;
+    }
+    /* Wait until w1/w2 finish LdrInitializeThunk/DLL_THREAD_ATTACH (releasing LdrpLoaderLock)
+     * before suspending w1; on Win11 suspending a thread inside DllMain/TLS attach holds the loader lock. */
+    CHECK(WaitForSingleObject(ev1, 5000) == WAIT_OBJECT_0, "w1 ready");
+    CHECK(WaitForSingleObject(ev2, 5000) == WAIT_OBJECT_0, "w2 ready");
+    CloseHandle(ev1);
+    CloseHandle(ev2);
 
     /* Hammer SuspendThread/ResumeThread on w1 while w2 keeps creating/destroying threads (tls_lock rdlock) */
     for (int i = 0; i < 60; i++) {
@@ -147,14 +161,20 @@ static void test_h40_dlk_01(void)
     }
 
     /* Also verify TerminateThread on a churning worker never leaves tls_lock wedged */
-    HANDLE w3 = CreateThread(NULL, 0, tls_churn_worker, NULL, 0, NULL);
-    CHECK(w3 != NULL, "CreateThread w3");
-    if (w3) {
+    HANDLE ev3 = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE w3 = CreateThread(NULL, 0, tls_churn_worker, ev3, 0, NULL);
+    CHECK(ev3 != NULL && w3 != NULL, "CreateThread w3");
+    if (ev3 && w3) {
+        CHECK(WaitForSingleObject(ev3, 5000) == WAIT_OBJECT_0, "w3 ready");
         Sleep(15);
         BOOL tr = TerminateThread(w3, 99);
         CHECK(tr, "TerminateThread w3 gle=%lu", (unsigned long)GetLastError());
         WaitForSingleObject(w3, 3000);
         CloseHandle(w3);
+        CloseHandle(ev3);
+    } else {
+        if (w3) CloseHandle(w3);
+        if (ev3) CloseHandle(ev3);
     }
 
     InterlockedExchange(&g_tls_stop, 1);
@@ -174,6 +194,7 @@ typedef struct {
     ULONG *disp;
     ULONG_PTR *cookie;
     HANDLE ready_ev;
+    HANDLE go_ev;
     volatile NTSTATUS status;
 } ldr_lock_arg_t;
 
@@ -181,6 +202,7 @@ static DWORD WINAPI ldr_lock_race_thread(LPVOID p)
 {
     ldr_lock_arg_t *a = (ldr_lock_arg_t *)p;
     SetEvent(a->ready_ev);
+    WaitForSingleObject(a->go_ev, 5000);
     a->status = p_LdrLockLoaderLock(0, a->disp, a->cookie);
     if (a->status == STATUS_SUCCESS) {
         /* Should not happen in fault test, but clean up if it ever does */
@@ -248,20 +270,24 @@ static void test_h40_ldr_01(void)
         CHECK(pg_disp && pg_cookie, "VirtualAlloc race pages");
         if (!pg_disp || !pg_cookie) break;
 
+        ldr_lock_arg_t arg = {0};
+        arg.disp = (ULONG *)pg_disp;
+        arg.cookie = (ULONG_PTR *)pg_cookie;
+        arg.ready_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        arg.go_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        arg.status = (NTSTATUS)0x12345678;
+
+        HANDLE th = CreateThread(NULL, 0, ldr_lock_race_thread, &arg, 0, NULL);
+        CHECK(th != NULL, "CreateThread ldr_lock_race_thread");
+        /* Let thread B finish DLL_THREAD_ATTACH before main acquires loader lock */
+        CHECK(WaitForSingleObject(arg.ready_ev, 3000) == WAIT_OBJECT_0, "ldr_lock_race_thread ready");
+
         ULONG d0 = 0;
         ULONG_PTR c0 = 0;
         NTSTATUS st0 = p_LdrLockLoaderLock(0, &d0, &c0);
         CHECK(st0 == STATUS_SUCCESS && d0 == 1 && c0 != 0, "main lock flip_disp=%d", flip_disp);
 
-        ldr_lock_arg_t arg = {0};
-        arg.disp = (ULONG *)pg_disp;
-        arg.cookie = (ULONG_PTR *)pg_cookie;
-        arg.ready_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
-        arg.status = (NTSTATUS)0x12345678;
-
-        HANDLE th = CreateThread(NULL, 0, ldr_lock_race_thread, &arg, 0, NULL);
-        CHECK(th != NULL, "CreateThread ldr_lock_race_thread");
-        WaitForSingleObject(arg.ready_ev, 3000);
+        SetEvent(arg.go_ev);
         /* Give thread B time to pass upfront probe and block on tt_loader_lock */
         Sleep(40);
         CHECK(VirtualProtect(flip_disp ? pg_disp : pg_cookie, 0x1000, PAGE_READONLY, &oldp), "VirtualProtect RO race");
@@ -276,6 +302,7 @@ static void test_h40_ldr_01(void)
         }
         CloseHandle(th);
         CloseHandle(arg.ready_ev);
+        CloseHandle(arg.go_ev);
         VirtualFree(pg_disp, 0, MEM_RELEASE);
         VirtualFree(pg_cookie, 0, MEM_RELEASE);
         assert_loader_lock_free(flip_disp ? "after post-lock disp RO race" : "after post-lock cookie RO race");
