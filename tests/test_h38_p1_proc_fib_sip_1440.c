@@ -134,6 +134,84 @@ static void test_h38_kern_01_thread_context(void)
     VirtualFree(pages, 0, MEM_RELEASE);
 }
 
+/* ==================== H38-KERN-10: deferred self-rundown must not underflow g_retire_obj_defer ==================== */
+typedef struct {
+    fn_RegionTest region;
+    volatile LONG entered;
+} region_term_ctx_t;
+
+static DWORD WINAPI region_sleep_worker(void *p)
+{
+    region_term_ctx_t *rc = (region_term_ctx_t *)p;
+    InterlockedExchange(&rc->entered, 1);
+    rc->region(0, 80);   /* stays inside tt_nosuspend region for 80 ms so TerminateThread triggers term_deferred_entry self-rundown */
+    return 0;
+}
+
+typedef struct {
+    HANDLE hRead;
+    volatile LONG entered;
+} pipe_read_ctx_t;
+
+static DWORD WINAPI pipe_read_worker(void *p)
+{
+    pipe_read_ctx_t *pc = (pipe_read_ctx_t *)p;
+    BYTE buf[16];
+    DWORD nread = 0;
+    InterlockedExchange(&pc->entered, 1);
+    ReadFile(pc->hRead, buf, sizeof buf, &nread, NULL);
+    return 0;
+}
+
+static void test_h38_kern_10_self_rundown_retire_drain(void)
+{
+    fn_RegionTest region = (fn_RegionTest)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    CHECK(region != NULL && region(0, 0) == 0, "KERN-10: TitaniaRegionTest hook requires TITANIA_TEST_HOOKS=1");
+    if (!region || region(0, 0) != 0) return;
+
+    /* 1. Trigger deferred self-rundown: terminate a thread while inside a no-suspend region (term_deferred_entry -> rundown_terminated(self)). */
+    region_term_ctx_t rc = { region, 0 };
+    HANDLE rth = CreateThread(NULL, 0, region_sleep_worker, &rc, 0, NULL);
+    CHECK(rth != NULL, "KERN-10: spawn region_sleep_worker");
+    if (!rth) return;
+    for (int i = 0; i < 200 && !InterlockedCompareExchange(&rc.entered, 0, 0); i++) Sleep(1);
+    Sleep(15);
+    CHECK(TerminateThread(rth, 0x10), "KERN-10: TerminateThread inside region err=%lu", (unsigned long)GetLastError());
+    CHECK(WaitForSingleObject(rth, 5000) == WAIT_OBJECT_0, "KERN-10: region worker signalled");
+    CloseHandle(rth);
+    /* Give the terminated thread's 80ms nanosleep time to leave the region and complete term_deferred_entry self-rundown. */
+    Sleep(120);
+
+    /* 2. Verify g_retire_obj_defer was NOT underflowed to 0xFFFFFFFFu: terminate a thread blocked in ReadFile on a pipe
+     *    (which holds ObjRetireGuard on the read end), close the read handle, and verify WriteFile sees broken pipe
+     *    because tt_retire_obj_drain() actually ran and released the retired tt_object ref (closing its Linux fd). */
+    HANDLE hRead = NULL, hWrite = NULL;
+    CHECK(CreatePipe(&hRead, &hWrite, NULL, 0), "KERN-10: CreatePipe err=%lu", (unsigned long)GetLastError());
+    if (!hRead || !hWrite) return;
+
+    pipe_read_ctx_t pc = { hRead, 0 };
+    HANDLE pth = CreateThread(NULL, 0, pipe_read_worker, &pc, 0, NULL);
+    CHECK(pth != NULL, "KERN-10: spawn pipe_read_worker");
+    if (pth) {
+        for (int i = 0; i < 200 && !InterlockedCompareExchange(&pc.entered, 0, 0); i++) Sleep(1);
+        Sleep(15);
+        CHECK(TerminateThread(pth, 0x11), "KERN-10: TerminateThread pipe_read_worker err=%lu", (unsigned long)GetLastError());
+        CHECK(WaitForSingleObject(pth, 5000) == WAIT_OBJECT_0, "KERN-10: pipe_read_worker signalled");
+        CloseHandle(pth);
+    }
+    CloseHandle(hRead);
+
+    /* Trigger drain via a dummy WriteFile/ReadFile path or check WriteFile on hWrite directly (WriteFile calls tt_retire_obj_drain). */
+    DWORD wrote = 0;
+    BYTE b = 'Z';
+    SetLastError(0);
+    BOOL wok = WriteFile(hWrite, &b, 1, &wrote, NULL);
+    DWORD werr = GetLastError();
+    CHECK(!wok && (werr == ERROR_BROKEN_PIPE || werr == ERROR_NO_DATA),
+          "KERN-10: retired pipe read-end must drain after self-rundown (wok=%d err=%lu)", (int)wok, (unsigned long)werr);
+    CloseHandle(hWrite);
+}
+
 /* ==================== H37-AC-06: process_thread guest pointer probes ==================== */
 typedef struct { WORD Group; BYTE Number; BYTE Reserved; } PROC_NUM_T_;
 typedef struct { ULONG_PTR Mask; WORD Group; WORD Reserved[3]; } GRP_AFF_T_;
@@ -518,6 +596,7 @@ static void test_h39_toc_07_crypt_sip_v1(void)
 int main(void)
 {
     test_h38_kern_01_thread_context();
+    test_h38_kern_10_self_rundown_retire_drain();
     test_h37_ac_06_proc_thread_probes();
     test_h39_i386_04_fiber_alloc();
     test_h39_toc_07_crypt_sip_v1();

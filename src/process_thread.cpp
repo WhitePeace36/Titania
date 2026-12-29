@@ -1930,23 +1930,35 @@ static void retire_obj_defer_undo(void *p)
     if (!p) return;
     ::tt_retire_obj_defer_leave();
 }
-void tt_process::rundown_terminated(tt_thread *t)
+static void rundown_terminated_body(tt_thread *t)
 {
-    tt::UnwindUndo defer_undo(nullptr, retire_obj_defer_undo, /*at_end=*/true);
-    tt_nosuspend_enter();
-    ::tt_retire_obj_defer_enter();
-    defer_undo.held((void *)1);
-    tt_nosuspend_leave();
     ::tt_undo_thread_ended(t);   /* what others wait for in a call it was ended in */
     ::tt_user_thread_terminated(t);   /* the senders of its messages */
     thread_let_go(t, THREAD_STOPPED);
     susp_ctx_lock(t); pe_thread_gone(t); susp_ctx_unlock(t);   /* SetThreadContexts pending on its stack (parked: never freed) */
     ::tt_console_thread_gone(t);
-    tt_nosuspend_enter();
-    defer_undo.held(nullptr);
-    defer_undo.end();
-    ::tt_retire_obj_defer_leave();
-    tt_nosuspend_leave();
+}
+void tt_process::rundown_terminated(tt_thread *t)
+{
+    if (pthread_equal(t->pthread, pthread_self())) {
+        /* Self-rundown (term_deferred_entry already blocks SIG_SUSPEND): do not push defer_undo onto
+         * our own tt_undos, or tt_undo_thread_ended(t) would pop it and double-decrement g_retire_obj_defer. */
+        ::tt_retire_obj_defer_enter();
+        rundown_terminated_body(t);
+        ::tt_retire_obj_defer_leave();
+    } else {
+        tt::UnwindUndo defer_undo(nullptr, retire_obj_defer_undo, /*at_end=*/true);
+        tt_nosuspend_enter();
+        ::tt_retire_obj_defer_enter();
+        defer_undo.held((void *)1);
+        tt_nosuspend_leave();
+        rundown_terminated_body(t);
+        tt_nosuspend_enter();
+        defer_undo.held(nullptr);
+        defer_undo.end();
+        ::tt_retire_obj_defer_leave();
+        tt_nosuspend_leave();
+    }
     ::tt_retire_obj_drain();
     ::tt_tp_drain_retired();
     ::tt_state_drain_retired();
