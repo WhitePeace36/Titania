@@ -626,22 +626,64 @@ static std::shared_ptr<T> script_make_shared_nothrow(Args &&...args)
 }
 
 template <typename T>
-struct ComHolder {
-    T *ptr;
-    explicit ComHolder(T *p) : ptr(p) {} /* adopts caller's AddRef'd reference */
-    ~ComHolder() { guest_release(ptr); }
-};
+using ComHolder = tt::ComBoxNode<T>;
 
 template <typename T>
-using ComBox = std::shared_ptr<ComHolder<T>>;
+class ComBox {
+    tt::ComBoxNode<T> *h_ = nullptr;
+public:
+    ComBox() = default;
+    ComBox(std::nullptr_t) noexcept {}
+    explicit ComBox(tt::ComBoxNode<T> *h) noexcept : h_(h) {}
+    ComBox(const ComBox &o) : h_(o.h_) { if (h_) h_->pin(); }
+    ComBox(ComBox &&o) noexcept : h_(o.h_) { o.h_ = nullptr; }
+    ComBox &operator=(const ComBox &o)
+    {
+        if (h_ != o.h_) {
+            tt::ComBoxNode<T> *old = h_;
+            h_ = o.h_;
+            if (h_) h_->pin();
+            if (old) old->release();
+        }
+        return *this;
+    }
+    ComBox &operator=(ComBox &&o) noexcept
+    {
+        if (this != &o) {
+            tt::ComBoxNode<T> *old = h_;
+            h_ = o.h_;
+            o.h_ = nullptr;
+            if (old) old->release();
+        }
+        return *this;
+    }
+    ~ComBox() { reset(); }
+    void reset()
+    {
+        tt::ComBoxNode<T> *old = h_;
+        h_ = nullptr;
+        if (old) old->release();
+    }
+    void swap(ComBox &o) noexcept { tt::ComBoxNode<T> *t = h_; h_ = o.h_; o.h_ = t; }
+    explicit operator bool() const { return h_ != nullptr; }
+    bool operator==(std::nullptr_t) const { return !h_; }
+    bool operator!=(std::nullptr_t) const { return h_ != nullptr; }
+    bool operator==(const ComBox &o) const { return h_ == o.h_; }
+    bool operator!=(const ComBox &o) const { return h_ != o.h_; }
+    tt::ComBoxNode<T> *detach() noexcept
+    {
+        tt::ComBoxNode<T> *old = h_;
+        h_ = nullptr;
+        return old;
+    }
+    tt::ComBoxNode<T> *operator->() const { return h_; }
+    tt::ComBoxNode<T> *get() const { return h_; }
+};
 
 template <typename T>
 static ComBox<T> adopt_com(T *p)
 {
-    if (!p) return ComBox<T>();
-    auto box = script_make_shared_nothrow<ComHolder<T>>(p);
-    if (!box) guest_release(p);
-    return box;
+    return ComBox<T>(tt::ComBoxNode<T>::adopt(p));
 }
 
 struct VarHolder {
@@ -4910,22 +4952,33 @@ public:
     {
         if (!ppfolder || !tt_mem_writable(ppfolder, sizeof(void *))) return E_POINTER;
         *ppfolder = nullptr;
-        WCHAR buf[1024] = {};
+        std::vector<WCHAR> buf;
+        DWORD cap = 260;
         DWORD n = 0;
-        if (SpecialFolder == 0) { /* WindowsFolder */
-            auto fn = lookup_fn<UINT (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetWindowsDirectoryW");
-            if (fn) n = fn(buf, 1024);
-        } else if (SpecialFolder == 1) { /* SystemFolder */
-            auto fn = lookup_fn<UINT (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetSystemDirectoryW");
-            if (fn) n = fn(buf, 1024);
-        } else if (SpecialFolder == 2) { /* TemporaryFolder */
-            auto fn = lookup_fn<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
-            if (fn) n = fn(1024, buf);
-        } else {
-            return E_INVALIDARG;
+        for (;;) {
+            if (!tt::try_vec_grow(buf, cap)) return E_OUTOFMEMORY;
+            buf.resize(cap);
+            if (SpecialFolder == 0) { /* WindowsFolder */
+                auto fn = lookup_fn<UINT (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetWindowsDirectoryW");
+                if (!fn) return E_FAIL;
+                n = fn(buf.data(), cap);
+            } else if (SpecialFolder == 1) { /* SystemFolder */
+                auto fn = lookup_fn<UINT (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetSystemDirectoryW");
+                if (!fn) return E_FAIL;
+                n = fn(buf.data(), cap);
+            } else if (SpecialFolder == 2) { /* TemporaryFolder */
+                auto fn = lookup_fn<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
+                if (!fn) return E_FAIL;
+                n = fn(cap, buf.data());
+            } else {
+                return E_INVALIDARG;
+            }
+            if (n == 0) return E_FAIL;
+            if (n < cap) break;
+            if (n > UINT32_MAX - 1u) return E_OUTOFMEMORY;
+            cap = n + 1u;
         }
-        if (n == 0 || n >= 1024) return E_FAIL;
-        *ppfolder = make_folder(std::u16string(reinterpret_cast<const char16_t *>(buf), n));
+        *ppfolder = make_folder(std::u16string(reinterpret_cast<const char16_t *>(buf.data()), n));
         return *ppfolder ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI DeleteFile(BSTR FileSpec, VARIANT_BOOL Force) override
@@ -8809,7 +8862,26 @@ struct ScriptRuntimeState {
     bool interrupt_has_src = false;
     bool interrupt_has_desc = false;
     std::vector<std::pair<std::u16string, int>> vbs_global_decls; /* lower_name -> 1:Dim,2:Const,3:Sub/Func,4:Class */
-    std::weak_ptr<ComHolder<ScriptDispatchObj>> global_scope; /* non-owning; avoids cycle & lock-order issues */
+    struct WeakGlobalScope {
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        ScriptDispatchObj *p = nullptr;
+        ~WeakGlobalScope() { pthread_mutex_destroy(&mu); }
+        WeakGlobalScope &operator=(const ComBox<ScriptDispatchObj> &b)
+        {
+            pthread_mutex_lock(&mu);
+            p = b ? b->ptr : nullptr;
+            pthread_mutex_unlock(&mu);
+            return *this;
+        }
+        void clear_if(ScriptDispatchObj *d)
+        {
+            pthread_mutex_lock(&mu);
+            if (p == d) p = nullptr;
+            pthread_mutex_unlock(&mu);
+        }
+        ComBox<ScriptDispatchObj> lock();
+    };
+    WeakGlobalScope global_scope; /* non-owning; avoids cycle & lock-order issues */
     DWORD safety_opts = 0x4; /* INTERFACE_USES_DISPEX */
     ComBox<IActiveScriptSite_> site;
     ComBox<IInternetHostSecurityManager_> secmgr;
@@ -9023,11 +9095,10 @@ static inline HRESULT guest_dex_del_id(IDispatchEx_ *dex, DISPID id)
 template <typename T>
 static inline T *pin_box(tt::CallRefs &refs, ComBox<T> &box)
 {
-    if (!box) return nullptr;
-    T *p = box->ptr;
-    auto *h = new (std::nothrow) ComBox<T>(std::move(box));
-    if (!h) return nullptr;
-    refs.hold(h, [](void *x) { delete static_cast<ComBox<T> *>(x); });
+    tt::ComBoxNode<T> *node = box.detach();
+    if (!node) return nullptr;
+    T *p = node->ptr;
+    refs.hold(node, [](void *x) { static_cast<tt::ComBoxNode<T> *>(x)->release(); });
     return p;
 }
 
@@ -9404,6 +9475,7 @@ class ScriptDispatchObj final : public IDispatchEx_ {
             leave_live_locked(state_->js_live_objects);
             pthread_mutex_unlock(&state_->mu);
         }
+        if (state_) state_->global_scope.clear_if(this);
         std::vector<Prop> trash;
         ComBox<ScriptDispatchObj> tp, te, tc, ta;
         ComBox<IEnumVARIANT_> tev;
@@ -11474,6 +11546,15 @@ public:
     }
 };
 
+inline ComBox<ScriptDispatchObj> ScriptRuntimeState::WeakGlobalScope::lock()
+{
+    ScriptDispatchObj *got = nullptr;
+    pthread_mutex_lock(&mu);
+    if (p && p->try_addref()) got = p;
+    pthread_mutex_unlock(&mu);
+    return adopt_com(got);
+}
+
 static ScriptDispatchObj *try_acquire_script_dispatch(const void *p)
 {
     if (!p) return nullptr;
@@ -12090,6 +12171,8 @@ static HRESULT script_raise_interrupt(const std::shared_ptr<ScriptRuntimeState> 
         auto *sp = pin_box(refs, site_ref);
         auto *err = sp ? new (std::nothrow) ActiveScriptErrorObj(scode, src, has_src, desc, has_desc, {}, 0, {},
                                                             base_line + line_num, -1, src_ctx, wcode) : nullptr;
+        std::u16string().swap(src);
+        std::u16string().swap(desc);
         if (err) {
             refs.hold(err, release_com_safe);
             HRESULT ohr;
@@ -12197,42 +12280,52 @@ static ComBox<IUnknown> script_fetch_item_unk(const std::shared_ptr<ScriptRuntim
                                               const std::u16string &item_name, bool allow_lazy)
 {
     if (!st || item_name.empty()) return {};
-    ComBox<IActiveScriptSite_> site_ref;
-    ComBox<IUnknown> existing;
-    std::u16string canonical_name;
-    bool found = false;
-    pthread_mutex_lock(&st->mu);
-    site_ref = st->site;
-    for (const auto &ni : st->named_items) {
-        bool eq = st->is_vbscript ? script_ieq(ni.name, item_name) : (ni.name == item_name);
-        if (eq) {
-            found = true;
-            existing = ni.unk;
-            canonical_name = ni.name;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&st->mu);
-    if (existing) return existing;
-    if (!found || !allow_lazy || !site_ref || !probe_com_vtable(site_ref->ptr, 11)) return {};
     tt::CallRefs g_refs;
-    WCHAR *g_name = stage_guest_wstr_s(g_refs, canonical_name);
+    ComBox<IActiveScriptSite_> *site_holder = nullptr;
+    std::u16string *canon_box = nullptr;
+    {
+        ComBox<IActiveScriptSite_> site_ref;
+        ComBox<IUnknown> existing;
+        std::u16string canonical_name;
+        bool found = false;
+        pthread_mutex_lock(&st->mu);
+        site_ref = st->site;
+        for (const auto &ni : st->named_items) {
+            bool eq = st->is_vbscript ? script_ieq(ni.name, item_name) : (ni.name == item_name);
+            if (eq) {
+                found = true;
+                existing = ni.unk;
+                canonical_name = ni.name;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&st->mu);
+        if (existing) return existing;
+        if (!found || !allow_lazy || !site_ref || !probe_com_vtable(site_ref->ptr, 11)) return {};
+        site_holder = new (std::nothrow) ComBox<IActiveScriptSite_>(std::move(site_ref));
+        if (!site_holder) return {};
+        g_refs.hold(site_holder, [](void *x) { delete static_cast<ComBox<IActiveScriptSite_> *>(x); });
+        canon_box = new (std::nothrow) std::u16string(std::move(canonical_name));
+        if (!canon_box) return {};
+        g_refs.hold(canon_box, [](void *x) { delete static_cast<std::u16string *>(x); });
+    }
+    WCHAR *g_name = stage_guest_wstr_s(g_refs, *canon_box);
     if (!g_name) return {};
     IUnknown *unk = nullptr;
     HRESULT ghr;
-    { tt::AppCall app; ghr = site_ref->ptr->GetItemInfo(g_name, 1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr); }
+    { tt::AppCall app; ghr = (*site_holder)->ptr->GetItemInfo(g_name, 1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr); }
     if (FAILED(ghr) || !unk || !probe_com_ptr(unk)) {
         return {};
     }
     ComBox<IUnknown> fresh = adopt_com(unk);
     ComBox<IUnknown> discard;
     pthread_mutex_lock(&st->mu);
-    if (st->closed || st->site != site_ref) {
+    if (st->closed || st->site != *site_holder) {
         discard = fresh;
         fresh.reset();
     } else {
         for (auto &ni : st->named_items) {
-            bool eq = st->is_vbscript ? script_ieq(ni.name, canonical_name) : (ni.name == canonical_name);
+            bool eq = st->is_vbscript ? script_ieq(ni.name, *canon_box) : (ni.name == *canon_box);
             if (eq) {
                 if (!ni.unk) { ni.unk = fresh; ni.dispid_cache.clear(); }
                 else { discard = fresh; fresh = ni.unk; }
@@ -12298,37 +12391,51 @@ static bool script_host_check_ctx_member(const std::shared_ptr<ScriptRuntimeStat
                                          const std::u16string &member_name)
 {
     if (!st || ctx_item.empty()) return false;
-    DWORD flags = 0;
-    bool has_unk = false, ctx_bound = false, reinit_p = false;
-    std::u16string canonical_name;
-    ComBox<IActiveScriptSite_> site_ref;
-    pthread_mutex_lock(&st->mu);
-    site_ref = st->site;
-    for (const auto &ni : st->named_items) {
-        bool eq = st->is_vbscript ? script_ieq(ni.name, ctx_item) : (ni.name == ctx_item);
-        if (eq) { flags = ni.flags; has_unk = (bool)ni.unk; ctx_bound = ni.ctx_bound; reinit_p = ni.reinit_persistent; canonical_name = ni.name; break; }
-    }
-    pthread_mutex_unlock(&st->mu);
-    bool allow_lazy = (flags & 0x200u /* SCRIPTITEM_CODEONLY */) == 0 && (flags & 0x2u /* SCRIPTITEM_ISVISIBLE */) != 0;
-    bool use_unk = has_unk && ((flags & 0x200u) == 0 || reinit_p);
-    if (!use_unk && !allow_lazy) return false;
+    bool allow_lazy = false;
     ComBox<IUnknown> unk;
-    if (allow_lazy && (st->is_vbscript || !has_unk) && !ctx_bound && site_ref && probe_com_vtable(site_ref->ptr, 11)) {
+    {
         tt::CallRefs g_refs;
-        WCHAR *g_name = stage_guest_wstr_s(g_refs, canonical_name);
-        IUnknown *raw_unk = nullptr;
-        HRESULT ghr = E_OUTOFMEMORY;
-        if (g_name) { tt::AppCall app; ghr = site_ref->ptr->GetItemInfo(g_name, 1u /* SCRIPTINFO_IUNKNOWN */, &raw_unk, nullptr); }
-        if (SUCCEEDED(ghr) && raw_unk && probe_com_ptr(raw_unk)) {
-            unk = adopt_com(raw_unk);
-            ComBox<IUnknown> old_unk;
+        IActiveScriptSite_ *site_p = nullptr;
+        std::u16string *canon_box = nullptr;
+        {
+            DWORD flags = 0;
+            bool has_unk = false, ctx_bound = false, reinit_p = false;
+            std::u16string canonical_name;
+            ComBox<IActiveScriptSite_> site_ref;
             pthread_mutex_lock(&st->mu);
-            for (auto &ni : st->named_items) {
-                bool eq = st->is_vbscript ? script_ieq(ni.name, canonical_name) : (ni.name == canonical_name);
-                if (eq) { old_unk.swap(ni.unk); ni.unk = unk; ni.ctx_bound = true; break; }
+            site_ref = st->site;
+            for (const auto &ni : st->named_items) {
+                bool eq = st->is_vbscript ? script_ieq(ni.name, ctx_item) : (ni.name == ctx_item);
+                if (eq) { flags = ni.flags; has_unk = (bool)ni.unk; ctx_bound = ni.ctx_bound; reinit_p = ni.reinit_persistent; canonical_name = ni.name; break; }
             }
             pthread_mutex_unlock(&st->mu);
-            old_unk.reset();
+            allow_lazy = (flags & 0x200u /* SCRIPTITEM_CODEONLY */) == 0 && (flags & 0x2u /* SCRIPTITEM_ISVISIBLE */) != 0;
+            bool use_unk = has_unk && ((flags & 0x200u) == 0 || reinit_p);
+            if (!use_unk && !allow_lazy) return false;
+            if (allow_lazy && (st->is_vbscript || !has_unk) && !ctx_bound && site_ref && probe_com_vtable(site_ref->ptr, 11)) {
+                site_p = pin_box(g_refs, site_ref);
+                if (site_p) {
+                    canon_box = new (std::nothrow) std::u16string(std::move(canonical_name));
+                    if (canon_box) g_refs.hold(canon_box, [](void *x) { delete static_cast<std::u16string *>(x); });
+                }
+            }
+        }
+        if (site_p && canon_box) {
+            WCHAR *g_name = stage_guest_wstr_s(g_refs, *canon_box);
+            IUnknown *raw_unk = nullptr;
+            HRESULT ghr = E_OUTOFMEMORY;
+            if (g_name) { tt::AppCall app; ghr = site_p->GetItemInfo(g_name, 1u /* SCRIPTINFO_IUNKNOWN */, &raw_unk, nullptr); }
+            if (SUCCEEDED(ghr) && raw_unk && probe_com_ptr(raw_unk)) {
+                unk = adopt_com(raw_unk);
+                ComBox<IUnknown> old_unk;
+                pthread_mutex_lock(&st->mu);
+                for (auto &ni : st->named_items) {
+                    bool eq = st->is_vbscript ? script_ieq(ni.name, *canon_box) : (ni.name == *canon_box);
+                    if (eq) { old_unk.swap(ni.unk); ni.unk = unk; ni.ctx_bound = true; break; }
+                }
+                pthread_mutex_unlock(&st->mu);
+                old_unk.reset();
+            }
         }
     }
     if (!unk) unk = script_fetch_item_unk(st, ctx_item, allow_lazy);
@@ -28587,31 +28694,33 @@ public:
             pthread_mutex_unlock(&rt_->mu);
         }
         /* Re-fetch GetItemInfo for SCRIPTITEM_PERSISTENT named items retained across UNINITIALIZED */
-        std::vector<std::u16string> persist_names;
-        pthread_mutex_lock(&rt_->mu);
-        for (const auto &ni : rt_->named_items) {
-            if ((ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) && !ni.unk)
-                persist_names.push_back(ni.name);
-        }
-        pthread_mutex_unlock(&rt_->mu);
-        for (const auto &pnm : persist_names) {
-            WCHAR *gpnm = stage_guest_wstr_s(refs, pnm);
-            if (!gpnm) continue;
-            IUnknown *unk = nullptr;
-            HRESULT ghr;
-            { tt::AppCall app; ghr = site_p->GetItemInfo(gpnm, 1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr); }
-            refs.undo(gpnm);
-            if (SUCCEEDED(ghr) && unk && probe_com_ptr(unk)) {
-                ComBox<IUnknown> ubox = adopt_com(unk);
-                ComBox<IUnknown> discard;
-                pthread_mutex_lock(&rt_->mu);
-                for (auto &ni : rt_->named_items) {
-                    bool eq = rt_->is_vbscript ? script_ieq(ni.name, pnm) : (ni.name == pnm);
-                    if (eq && !ni.unk) { ni.unk = std::move(ubox); ni.reinit_persistent = true; break; }
+        tt::BoxVec<std::u16string> persist_names;
+        if (persist_names.v) {
+            pthread_mutex_lock(&rt_->mu);
+            for (const auto &ni : rt_->named_items) {
+                if ((ni.flags & 0x40u /* SCRIPTITEM_PERSISTENT */) && !ni.unk)
+                    persist_names.v->push_back(ni.name);
+            }
+            pthread_mutex_unlock(&rt_->mu);
+            for (const auto &pnm : *persist_names.v) {
+                WCHAR *gpnm = stage_guest_wstr_s(refs, pnm);
+                if (!gpnm) continue;
+                IUnknown *unk = nullptr;
+                HRESULT ghr;
+                { tt::AppCall app; ghr = site_p->GetItemInfo(gpnm, 1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr); }
+                refs.undo(gpnm);
+                if (SUCCEEDED(ghr) && unk && probe_com_ptr(unk)) {
+                    ComBox<IUnknown> ubox = adopt_com(unk);
+                    ComBox<IUnknown> discard;
+                    pthread_mutex_lock(&rt_->mu);
+                    for (auto &ni : rt_->named_items) {
+                        bool eq = rt_->is_vbscript ? script_ieq(ni.name, pnm) : (ni.name == pnm);
+                        if (eq && !ni.unk) { ni.unk = std::move(ubox); ni.reinit_persistent = true; break; }
+                    }
+                    if (ubox) discard = std::move(ubox);
+                    pthread_mutex_unlock(&rt_->mu);
+                    discard.reset();
                 }
-                if (ubox) discard = std::move(ubox);
-                pthread_mutex_unlock(&rt_->mu);
-                discard.reset();
             }
         }
         if (notify_state >= 0) { tt::AppCall app; site_p->OnStateChange(notify_state); }
@@ -28824,45 +28933,49 @@ public:
             return S_OK;
         }
 
-        ComBox<IActiveScriptSite_> notify;
-        std::vector<QueuedScript> to_run;
-        LONG prev_state = 0;
-        pthread_mutex_lock(&mu_);
-        prev_state = state_;
-        if (prev_state == 4 /* CLOSED */ || prev_state == 0 /* UNINITIALIZED */) {
-            pthread_mutex_unlock(&mu_);
-            return E_UNEXPECTED_;
-        }
-        if (prev_state == ss) {
-            bool was_int = (__atomic_exchange_n(&rt_->script_interrupted, 0u, __ATOMIC_ACQ_REL) != 0);
-            if (was_int && (ss == 1 /* STARTED */ || ss == 2 /* CONNECTED */)) {
-                to_run.swap(pending_scripts_);
+        tt::BoxVec<QueuedScript> to_run;
+        if (!to_run.v) return E_OUTOFMEMORY;
+        IActiveScriptSite_ *notify_p = nullptr;
+        bool js_defer_state = false;
+        {
+            ComBox<IActiveScriptSite_> notify;
+            LONG prev_state = 0;
+            pthread_mutex_lock(&mu_);
+            prev_state = state_;
+            if (prev_state == 4 /* CLOSED */ || prev_state == 0 /* UNINITIALIZED */) {
+                pthread_mutex_unlock(&mu_);
+                return E_UNEXPECTED_;
             }
-            pthread_mutex_unlock(&mu_);
-            if (was_int) {
-                pthread_mutex_lock(&rt_->mu);
-                rt_->interrupt_has_custom_ei = false;
-                pthread_mutex_unlock(&rt_->mu);
-                for (const auto &qs : to_run)
-                    exec_script_chunk(qs.code, qs.item_name, qs.flags, nullptr, qs.src_ctx, qs.start_line, qs.detached);
+            if (prev_state == ss) {
+                bool was_int = (__atomic_exchange_n(&rt_->script_interrupted, 0u, __ATOMIC_ACQ_REL) != 0);
+                if (was_int && (ss == 1 /* STARTED */ || ss == 2 /* CONNECTED */)) {
+                    to_run.v->swap(pending_scripts_);
+                }
+                pthread_mutex_unlock(&mu_);
+                if (was_int) {
+                    pthread_mutex_lock(&rt_->mu);
+                    rt_->interrupt_has_custom_ei = false;
+                    pthread_mutex_unlock(&rt_->mu);
+                    for (const auto &qs : *to_run.v)
+                        exec_script_chunk(qs.code, qs.item_name, qs.flags, nullptr, qs.src_ctx, qs.start_line, qs.detached);
+                }
+                return S_OK;
             }
-            return S_OK;
+            pthread_mutex_lock(&rt_->mu);
+            notify = rt_->site;
+            __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
+            rt_->interrupt_has_custom_ei = false;
+            pthread_mutex_unlock(&rt_->mu);
+            if (!notify) { pthread_mutex_unlock(&mu_); return E_UNEXPECTED_; }
+            js_defer_state = !rt_->is_vbscript && (ss == 1 /* STARTED */ || ss == 2 /* CONNECTED */) && !pending_scripts_.empty();
+            if (!js_defer_state) state_ = ss;
+            if (ss == 1 /* STARTED */ || ss == 2 /* CONNECTED */)
+                to_run.v->swap(pending_scripts_);
+            pthread_mutex_unlock(&mu_);
+            notify_p = pin_box(refs, notify);
         }
-        pthread_mutex_lock(&rt_->mu);
-        notify = rt_->site;
-        __atomic_store_n(&rt_->script_interrupted, 0u, __ATOMIC_RELEASE);
-        rt_->interrupt_has_custom_ei = false;
-        pthread_mutex_unlock(&rt_->mu);
-        if (!notify) { pthread_mutex_unlock(&mu_); return E_UNEXPECTED_; }
-        bool js_defer_state = !rt_->is_vbscript && (ss == 1 /* STARTED */ || ss == 2 /* CONNECTED */) && !pending_scripts_.empty();
-        if (!js_defer_state) state_ = ss;
-        if (ss == 1 /* STARTED */ || ss == 2 /* CONNECTED */)
-            to_run.swap(pending_scripts_);
-        pthread_mutex_unlock(&mu_);
-
-        auto *notify_p = pin_box(refs, notify);
         if (js_defer_state) {
-            for (const auto &qs : to_run) {
+            for (const auto &qs : *to_run.v) {
                 exec_script_chunk(qs.code, qs.item_name, qs.flags, nullptr, qs.src_ctx, qs.start_line, qs.detached);
             }
             pthread_mutex_lock(&mu_);
@@ -28875,7 +28988,7 @@ public:
             tt::AppCall app;
             notify_p->OnStateChange(ss);
         }
-        for (const auto &qs : to_run) {
+        for (const auto &qs : *to_run.v) {
             exec_script_chunk(qs.code, qs.item_name, qs.flags, nullptr, qs.src_ctx, qs.start_line, qs.detached);
         }
         return S_OK;
@@ -28958,27 +29071,32 @@ public:
     }
     HRESULT WINAPI AddNamedItem(const WCHAR *pstrName, DWORD dwFlags) override
     {
-        std::u16string nm;
-        if (!safe_read_wstr(pstrName, &nm, false)) return E_INVALIDARG;
         SelfPinS<ActiveScriptEngineObj> self_pin(this);
         tt::CallRefs refs;
-        ComBox<IActiveScriptSite_> site_ref;
-        pthread_mutex_lock(&mu_);
-        bool closed = (state_ == 4);
-        pthread_mutex_unlock(&mu_);
-        if (closed) return E_UNEXPECTED_;
-        pthread_mutex_lock(&rt_->mu);
-        site_ref = rt_->site;
-        pthread_mutex_unlock(&rt_->mu);
-        if (!site_ref) return E_UNEXPECTED_;
-        if (nm.empty()) return S_OK; /* Win11 26100 S126-RP-06: L"" returns S_OK on JScript & VBScript without polluting named_items */
-        auto *site_holder = new (std::nothrow) ComBox<IActiveScriptSite_>(std::move(site_ref));
-        if (!site_holder) return E_OUTOFMEMORY;
-        refs.hold(site_holder, [](void *x) { delete static_cast<ComBox<IActiveScriptSite_> *>(x); });
+        auto *nm_box = new (std::nothrow) std::u16string();
+        if (!nm_box) return E_OUTOFMEMORY;
+        refs.hold(nm_box, [](void *x) { delete static_cast<std::u16string *>(x); });
+        if (!safe_read_wstr(pstrName, nm_box, false)) return E_INVALIDARG;
+        ComBox<IActiveScriptSite_> *site_holder = nullptr;
+        {
+            ComBox<IActiveScriptSite_> site_ref;
+            pthread_mutex_lock(&mu_);
+            bool closed = (state_ == 4);
+            pthread_mutex_unlock(&mu_);
+            if (closed) return E_UNEXPECTED_;
+            pthread_mutex_lock(&rt_->mu);
+            site_ref = rt_->site;
+            pthread_mutex_unlock(&rt_->mu);
+            if (!site_ref) return E_UNEXPECTED_;
+            if (nm_box->empty()) return S_OK; /* Win11 26100 S126-RP-06: L"" returns S_OK on JScript & VBScript without polluting named_items */
+            site_holder = new (std::nothrow) ComBox<IActiveScriptSite_>(std::move(site_ref));
+            if (!site_holder) return E_OUTOFMEMORY;
+            refs.hold(site_holder, [](void *x) { delete static_cast<ComBox<IActiveScriptSite_> *>(x); });
+        }
 
         ComBox<IUnknown> unk_box;
         if ((dwFlags & 0x8u /* SCRIPTITEM_GLOBALMEMBERS */) && probe_com_vtable((*site_holder)->ptr, 11)) {
-            WCHAR *gnm = stage_guest_wstr_s(refs, nm);
+            WCHAR *gnm = stage_guest_wstr_s(refs, *nm_box);
             if (!gnm) return E_OUTOFMEMORY;
             IUnknown *unk = nullptr;
             HRESULT ghr;
@@ -28996,7 +29114,7 @@ public:
         } else {
             bool merged = false;
             for (auto &ni : rt_->named_items) {
-                bool eq = rt_->is_vbscript ? script_ieq(ni.name, nm) : (ni.name == nm);
+                bool eq = rt_->is_vbscript ? script_ieq(ni.name, *nm_box) : (ni.name == *nm_box);
                 if (eq) {
                     ni.flags |= dwFlags;
                     if (unk_box) {
@@ -29009,7 +29127,7 @@ public:
                 }
             }
             if (!merged)
-                rt_->named_items.push_back({ std::move(nm), dwFlags, std::move(unk_box), {}, {}, false, false });
+                rt_->named_items.push_back({ std::move(*nm_box), dwFlags, std::move(unk_box), {}, {}, false, false });
         }
         pthread_mutex_unlock(&rt_->mu);
         return stale ? E_UNEXPECTED_ : S_OK;
@@ -29020,17 +29138,23 @@ public:
         GUID g{};
         if (!lib_guid || !tt_probe_read_guid(lib_guid, &g)) return E_INVALIDARG;
         SelfPinS<ActiveScriptEngineObj> self_pin(this);
-        ComBox<ScriptDispatchObj> gd;
+        tt::CallRefs refs;
+        ScriptDispatchObj *gd_p = nullptr;
         LCID lcid = 0x0409;
-        bool bad_state = false;
-        pthread_mutex_lock(&mu_);
-        pthread_mutex_lock(&rt_->mu);
-        bad_state = (state_ == 4 || rt_->closed || !rt_->site);
-        lcid = rt_->lcid;
-        pthread_mutex_unlock(&rt_->mu);
-        gd = global_disp_;
-        pthread_mutex_unlock(&mu_);
-        if (bad_state || !gd) return E_UNEXPECTED_;
+        {
+            ComBox<ScriptDispatchObj> gd;
+            bool bad_state = false;
+            pthread_mutex_lock(&mu_);
+            pthread_mutex_lock(&rt_->mu);
+            bad_state = (state_ == 4 || rt_->closed || !rt_->site);
+            lcid = rt_->lcid;
+            pthread_mutex_unlock(&rt_->mu);
+            gd = global_disp_;
+            pthread_mutex_unlock(&mu_);
+            if (bad_state || !gd) return E_UNEXPECTED_;
+            gd_p = pin_box(refs, gd);
+            if (!gd_p) return E_OUTOFMEMORY;
+        }
 
         auto pLoadReg = TT_BUILTIN_FN("oleaut32", LoadRegTypeLib, HRESULT, const GUID *, WORD, WORD, LCID, ITypeLib **);
         if (!pLoadReg) return TYPE_E_LIBNOTREGISTERED;
@@ -29040,7 +29164,6 @@ public:
             hr = pLoadReg(&g, static_cast<WORD>(dwMaj), static_cast<WORD>(dwMin), 0, &tlb);
         if (FAILED(hr) || !tlb) return FAILED(hr) ? hr : TYPE_E_LIBNOTREGISTERED;
 
-        tt::CallRefs refs;
         refs.hold(tlb);
         UINT count = 0;
         { tt::AppCall app; count = tlb->GetTypeInfoCount(); }
@@ -29065,8 +29188,11 @@ public:
             if (!tad) { tt::AppCall app; ti->ReleaseTypeAttr(ta); continue; }
             ti_refs.hold(tad, [](void *p) {
                 auto *x = static_cast<TaDrop *>(p);
-                { tt::AppCall app; x->ti->ReleaseTypeAttr(x->ta); }
+                ITypeInfo *yti = x->ti;
+                TYPEATTR *yta = x->ta;
                 delete x;
+                tt::AppCall app;
+                yti->ReleaseTypeAttr(yta);
             });
             WORD nvars = ta->cVars;
             for (WORD v = 0; v < nvars; v++) {
@@ -29079,8 +29205,11 @@ public:
                 tt::CallRefs vd_refs;
                 vd_refs.hold(vdd, [](void *p) {
                     auto *x = static_cast<VdDrop *>(p);
-                    { tt::AppCall app; x->ti->ReleaseVarDesc(x->vd); }
+                    ITypeInfo *yti = x->ti;
+                    VARDESC *yvd = x->vd;
                     delete x;
+                    tt::AppCall app;
+                    yti->ReleaseVarDesc(yvd);
                 });
                 if (vd->varkind != 2 /* VAR_CONST */ || !vd->lpvarValue || !tt_mem_readable(vd->lpvarValue, sizeof(VARIANT)))
                     continue;
@@ -29093,7 +29222,7 @@ public:
                 VARIANT val;
                 tt_VariantInit(&val);
                 if (FAILED(tt_VariantCopy(&val, vd->lpvarValue))) continue;
-                gd->ptr->set_member(cname, val, true, false, false, {}, false);
+                gd_p->set_member(cname, val, true, false, false, {}, false);
                 if (rt_->is_vbscript) {
                     std::u16string lnm = script_ascii_lower(cname);
                     pthread_mutex_lock(&rt_->mu);
@@ -31509,21 +31638,23 @@ void ScriptHostState::close_engine()
 {
     GuestRef<IActiveScript_> *oe = nullptr;
     GuestRef<IActiveScriptParse_> *op = nullptr;
-    std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> old_items;
-    pthread_mutex_lock(&mu_);
-    oe = engine; engine = nullptr;
-    op = parse; parse = nullptr;
-    old_items.swap(items);
-    pthread_mutex_unlock(&mu_);
-    __atomic_store_n(&has_lang, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&started, 0, __ATOMIC_RELEASE);
-    __atomic_add_fetch(&lang_gen, 1, __ATOMIC_ACQ_REL);
-    __atomic_add_fetch(&reset_gen, 1, __ATOMIC_ACQ_REL);
-    __atomic_add_fetch(&code_gen, 1, __ATOMIC_ACQ_REL);
-    if (global_procs) global_procs->clear();
     tt::CallRefs refs;
-    for (auto &kv : old_items)
-        if (kv.second) refs.hold(kv.second, [](void *x) { static_cast<GuestRef<IUnknown> *>(x)->drop(); });
+    {
+        std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> old_items;
+        pthread_mutex_lock(&mu_);
+        oe = engine; engine = nullptr;
+        op = parse; parse = nullptr;
+        old_items.swap(items);
+        pthread_mutex_unlock(&mu_);
+        __atomic_store_n(&has_lang, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&started, 0, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&lang_gen, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&reset_gen, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&code_gen, 1, __ATOMIC_ACQ_REL);
+        if (global_procs) global_procs->clear();
+        for (auto &kv : old_items)
+            if (kv.second) refs.hold(kv.second, [](void *x) { static_cast<GuestRef<IUnknown> *>(x)->drop(); });
+    }
     if (op) refs.hold(op, [](void *x) { static_cast<GuestRef<IActiveScriptParse_> *>(x)->drop(); });
     if (oe) {
         refs.hold(oe, [](void *x) { static_cast<GuestRef<IActiveScript_> *>(x)->drop(); });
@@ -32734,23 +32865,25 @@ public:
         }
         GuestRef<IActiveScript_> *old_he = nullptr;
         GuestRef<IActiveScriptParse_> *old_hp = nullptr;
-        std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> old_items;
         ScriptControlSiteObj *old_site = nullptr;
-        pthread_mutex_lock(&mu_);
-        site->set_hwnd(reinterpret_cast<HWND>(static_cast<intptr_t>(site_hwnd_)));
-        site->set_allow_ui(allow_ui_ != VARIANT_FALSE);
-        host_->take_items(&old_items);
-        host_->exchange_engine(new_he, new_hp, &old_he, &old_hp);
-        old_site = site_; site_ = site;
-        language_ = std::move(canon);
-        pthread_mutex_unlock(&mu_);
-        refs.give(prs);
-        refs.give(site);
-        refs.give(eng);
-        if (mods_) mods_->reset_for_language(true);
-        if (host_->global_procs) host_->global_procs->clear();
-        for (auto &kv : old_items)
-            if (kv.second) refs.hold(kv.second, [](void *p) { static_cast<GuestRef<IUnknown> *>(p)->drop(); });
+        {
+            std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> old_items;
+            pthread_mutex_lock(&mu_);
+            site->set_hwnd(reinterpret_cast<HWND>(static_cast<intptr_t>(site_hwnd_)));
+            site->set_allow_ui(allow_ui_ != VARIANT_FALSE);
+            host_->take_items(&old_items);
+            host_->exchange_engine(new_he, new_hp, &old_he, &old_hp);
+            old_site = site_; site_ = site;
+            language_ = std::move(canon);
+            pthread_mutex_unlock(&mu_);
+            refs.give(prs);
+            refs.give(site);
+            refs.give(eng);
+            if (mods_) mods_->reset_for_language(true);
+            if (host_->global_procs) host_->global_procs->clear();
+            for (auto &kv : old_items)
+                if (kv.second) refs.hold(kv.second, [](void *p) { static_cast<GuestRef<IUnknown> *>(p)->drop(); });
+        }
         if (old_hp) refs.hold(old_hp, [](void *p) { static_cast<GuestRef<IActiveScriptParse_> *>(p)->drop(); });
         if (old_he) {
             refs.hold(old_he, [](void *p) {
@@ -37779,34 +37912,39 @@ class FreeThreadedXMLHTTP60Obj final : public IXMLHTTPRequest3_ {
         }
 
         DWORD st_code = 0;
-        std::u16string st_text, raw_hdrs;
-        std::vector<std::pair<std::u16string, std::u16string>> hdrs;
-        {
-            pthread_mutex_lock(&r->mu);
-            st_code = static_cast<DWORD>(r->status);
-            st_text = tt_utf8_to_u16(r->status_text.empty() ? std::string("OK") : r->status_text);
-            hdrs.reserve(r->resp.size());
-            for (const auto &kv : r->resp) {
-                std::u16string k = tt_utf8_to_u16(kv.first);
-                std::u16string v = tt_utf8_to_u16(kv.second);
-                raw_hdrs += k; raw_hdrs += u": "; raw_hdrs += v; raw_hdrs += u"\r\n";
-                hdrs.push_back({ std::move(k), std::move(v) });
-            }
-            pthread_mutex_unlock(&r->mu);
-        }
+        auto *st_text_box = new (std::nothrow) std::u16string();
+        if (!st_text_box) { tt_http_stop(r); notify_err(E_OUTOFMEMORY); return 0; }
+        refs.hold(st_text_box, [](void *x) { delete static_cast<std::u16string *>(x); });
         bool stale = false;
         {
-            pthread_mutex_lock(&self->mu_);
-            if (self->aborted_ || self->active_req_ != job->req) {
-                stale = true;
-            } else {
-                self->resp_status_ = st_code;
-                self->resp_status_text_ = st_text;
-                self->resp_raw_headers_ = std::move(raw_hdrs);
-                self->resp_headers_ = std::move(hdrs);
-                self->headers_ready_ = true;
+            std::u16string raw_hdrs;
+            std::vector<std::pair<std::u16string, std::u16string>> hdrs;
+            {
+                pthread_mutex_lock(&r->mu);
+                st_code = static_cast<DWORD>(r->status);
+                *st_text_box = tt_utf8_to_u16(r->status_text.empty() ? std::string("OK") : r->status_text);
+                hdrs.reserve(r->resp.size());
+                for (const auto &kv : r->resp) {
+                    std::u16string k = tt_utf8_to_u16(kv.first);
+                    std::u16string v = tt_utf8_to_u16(kv.second);
+                    raw_hdrs += k; raw_hdrs += u": "; raw_hdrs += v; raw_hdrs += u"\r\n";
+                    hdrs.push_back({ std::move(k), std::move(v) });
+                }
+                pthread_mutex_unlock(&r->mu);
             }
-            pthread_mutex_unlock(&self->mu_);
+            {
+                pthread_mutex_lock(&self->mu_);
+                if (self->aborted_ || self->active_req_ != job->req) {
+                    stale = true;
+                } else {
+                    self->resp_status_ = st_code;
+                    self->resp_status_text_ = *st_text_box;
+                    self->resp_raw_headers_ = std::move(raw_hdrs);
+                    self->resp_headers_ = std::move(hdrs);
+                    self->headers_ready_ = true;
+                }
+                pthread_mutex_unlock(&self->mu_);
+            }
         }
         if (stale) {
             tt_http_stop(r);
@@ -37814,17 +37952,20 @@ class FreeThreadedXMLHTTP60Obj final : public IXMLHTTPRequest3_ {
             return 0;
         }
 
-        std::string resp_bytes;
+        auto *resp_bytes_box = new (std::nothrow) std::string();
+        if (!resp_bytes_box) { tt_http_stop(r); notify_err(E_OUTOFMEMORY); return 0; }
+        refs.hold(resp_bytes_box, [](void *x) { delete static_cast<std::string *>(x); });
         char chunk[2048];
         long got = 0;
         bool read_err = false, oom = false;
         while ((got = tt_http_read(r, chunk, sizeof(chunk), false)) > 0) {
             if (!tt::try_alloc_probe(static_cast<size_t>(got))) { oom = true; break; }
-            resp_bytes.append(chunk, static_cast<size_t>(got));
+            resp_bytes_box->append(chunk, static_cast<size_t>(got));
         }
         if (got < 0) read_err = true;
         tt_http_err fin_err = tt_http_get_err(r);
         tt_http_stop(r);
+        stale = false;
         {
             pthread_mutex_lock(&self->mu_);
             if (self->aborted_ || self->active_req_ != job->req) stale = true;
@@ -37837,27 +37978,29 @@ class FreeThreadedXMLHTTP60Obj final : public IXMLHTTPRequest3_ {
 
         ISequentialStream_ *resp_stream = cs_raw;
         XhrMemStream *mem_stream = nullptr;
-        if (cs_raw && !resp_bytes.empty()) {
+        if (cs_raw && !resp_bytes_box->empty()) {
             if (tt_probe_com_slots(cs_raw, {4})) {
                 size_t off = 0;
-                while (off < resp_bytes.size()) {
-                    ULONG n = static_cast<ULONG>(std::min<size_t>(resp_bytes.size() - off, 65536));
+                while (off < resp_bytes_box->size()) {
+                    ULONG n = static_cast<ULONG>(std::min<size_t>(resp_bytes_box->size() - off, 65536));
                     ULONG wr = 0;
                     HRESULT whr;
-                    { tt::AppCall app; whr = cs_raw->Write(resp_bytes.data() + off, n, &wr); }
+                    { tt::AppCall app; whr = cs_raw->Write(resp_bytes_box->data() + off, n, &wr); }
                     if (FAILED(whr) || wr == 0 || wr > n) break;
                     off += wr;
                 }
             }
+            refs.undo(resp_bytes_box);
         } else if (!cs_raw) {
-            mem_stream = new (std::nothrow) XhrMemStream(std::move(resp_bytes));
+            mem_stream = new (std::nothrow) XhrMemStream(std::move(*resp_bytes_box));
+            refs.undo(resp_bytes_box);
             if (!mem_stream) { notify_err(E_OUTOFMEMORY); return 0; }
             refs.hold(mem_stream);
             resp_stream = mem_stream;
         }
         if (cb_raw) {
             tt_p2_web_xhr_notify_callback(cb_raw, static_cast<IXMLHTTPRequest3_ *>(self),
-                                          st_code, reinterpret_cast<const WCHAR *>(st_text.c_str()),
+                                          st_code, reinterpret_cast<const WCHAR *>(st_text_box->c_str()),
                                           resp_stream, S_OK);
         }
         return 0;
@@ -38666,10 +38809,17 @@ public:
     HRESULT WINAPI Start(const WCHAR *szUrl, IUnknown *pOIProtSink, IUnknown *pOIBindInfo, DWORD, ULONG_PTR) override
     {
         SelfPinS<ITSProtocolObj> self_pin(this);
-        std::u16string url;
-        if (!safe_read_wstr(szUrl, &url, false)) return E_INVALIDARG;
+        struct ItsStartState {
+            std::u16string url, chm_path, req_u16;
+            std::string norm_obj, req_name;
+        };
+        tt::CallRefs srefs;
+        auto *ist = new (std::nothrow) ItsStartState();
+        if (!ist) return E_OUTOFMEMORY;
+        srefs.hold(ist, [](void *x) { delete static_cast<ItsStartState *>(x); });
+        if (!safe_read_wstr(szUrl, &ist->url, false)) return E_INVALIDARG;
         size_t after = 0;
-        if (its_skip_schema(url, &after) < 0) return INET_E_DEFAULT_ACTION_;
+        if (its_skip_schema(ist->url, &after) < 0) return INET_E_DEFAULT_ACTION_;
 
         if (pOIBindInfo && probe_com_vtable(pOIBindInfo, 4)) {
             auto *bi = static_cast<IInternetBindInfo_ITSS_ *>(pOIBindInfo);
@@ -38687,36 +38837,38 @@ public:
 
         IInternetProtocolSink_ITSS_ *sink = (pOIProtSink && probe_com_vtable(pOIProtSink, 7))
             ? static_cast<IInternetProtocolSink_ITSS_ *>(pOIProtSink) : nullptr;
-        size_t sep = url.find(u"::", after);
+        size_t sep = ist->url.find(u"::", after);
         if (sep == std::u16string::npos) {
             if (sink) { tt::AppCall app; sink->ReportResult((HRESULT)0x80030002u /* STG_E_FILENOTFOUND */, 0, nullptr); }
             return (HRESULT)0x80030002u;
         }
-        std::u16string chm_path = url.substr(after, sep - after);
-        std::string norm_obj = chm_normalize_obj_path(url.substr(sep + 2));
-        std::vector<uint8_t> content;
-        if (!chm_read_object(chm_path, norm_obj, &content)) {
-            if (sink) { tt::AppCall app; sink->ReportResult((HRESULT)0x80030002u /* STG_E_FILENOTFOUND */, 0, nullptr); }
-            return (HRESULT)0x80030002u;
+        ist->chm_path = ist->url.substr(after, sep - after);
+        ist->norm_obj = chm_normalize_obj_path(ist->url.substr(sep + 2));
+        ULONG sz = 0;
+        {
+            std::vector<uint8_t> content;
+            if (!chm_read_object(ist->chm_path, ist->norm_obj, &content)) {
+                std::vector<uint8_t>().swap(content);
+                if (sink) { tt::AppCall app; sink->ReportResult((HRESULT)0x80030002u /* STG_E_FILENOTFOUND */, 0, nullptr); }
+                return (HRESULT)0x80030002u;
+            }
+            sz = (ULONG)content.size();
+            pthread_mutex_lock(&mu_);
+            data_ = std::move(content);
+            pos_ = 0;
+            started_ = true;
+            pthread_mutex_unlock(&mu_);
         }
 
-        ULONG sz = (ULONG)content.size();
-        pthread_mutex_lock(&mu_);
-        data_ = std::move(content);
-        pos_ = 0;
-        started_ = true;
-        pthread_mutex_unlock(&mu_);
-
         if (sink) {
-            std::string req_name = (!norm_obj.empty() && norm_obj[0] == '/') ? norm_obj.substr(1) : norm_obj;
-            std::u16string req_u16 = tt_utf8_to_u16(req_name);
-            tt::CallRefs srefs;
-            WCHAR *greq = stage_guest_wstr_s(srefs, req_u16);
+            ist->req_name = (!ist->norm_obj.empty() && ist->norm_obj[0] == '/') ? ist->norm_obj.substr(1) : ist->norm_obj;
+            ist->req_u16 = tt_utf8_to_u16(ist->req_name);
+            WCHAR *greq = stage_guest_wstr_s(srefs, ist->req_u16);
             if (greq) { tt::AppCall app; sink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, greq); }
 
             auto fmd = lookup_fn<HRESULT (WINAPI *)(void *, const WCHAR *, void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD)>("urlmon", "FindMimeFromData");
             WCHAR *mime = nullptr;
-            if (fmd && fmd(nullptr, reinterpret_cast<const WCHAR *>(req_u16.c_str()), nullptr, 0, nullptr, 0, &mime, 0) >= 0 && mime) {
+            if (fmd && fmd(nullptr, reinterpret_cast<const WCHAR *>(ist->req_u16.c_str()), nullptr, 0, nullptr, 0, &mime, 0) >= 0 && mime) {
                 srefs.hold(mime, free_cotask_safe);
                 { tt::AppCall app; sink->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, mime); }
             } else {

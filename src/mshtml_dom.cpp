@@ -3578,28 +3578,28 @@ public:
             std::vector<DomNode *> stack = { n_ };
             while (!stack.empty()) {
                 DomNode *cur = stack.back(); stack.pop_back();
-                for (size_t i = 0; i < cur->children_.size(); ) {
-                    DomNode *ch = cur->children_[i];
+                auto &chv = cur->children_;
+                size_t w = 0;
+                for (size_t r = 0; r < chv.size(); r++) {
+                    DomNode *ch = chv[r];
                     if (ch->type_ == DOM_NODE_TEXT) {
                         if (ch->data_.empty()) {
                             ch->parent_ = nullptr;
                             drop.push_back(ch);
-                            cur->children_.erase(cur->children_.begin() + (ptrdiff_t)i);
                             continue;
                         }
-                        if (i + 1 < cur->children_.size() && cur->children_[i + 1]->type_ == DOM_NODE_TEXT) {
-                            DomNode *nx = cur->children_[i + 1];
-                            ch->data_ += nx->data_;
-                            nx->parent_ = nullptr;
-                            drop.push_back(nx);
-                            cur->children_.erase(cur->children_.begin() + (ptrdiff_t)(i + 1));
+                        if (w > 0 && chv[w - 1]->type_ == DOM_NODE_TEXT) {
+                            chv[w - 1]->data_ += ch->data_;
+                            ch->parent_ = nullptr;
+                            drop.push_back(ch);
                             continue;
                         }
                     } else if (ch->type_ == DOM_NODE_ELEMENT) {
                         stack.push_back(ch);
                     }
-                    i++;
+                    chv[w++] = ch;
                 }
+                chv.resize(w);
             }
             _tlk.unlock();
             for (DomNode *d : drop) d->Release();
@@ -4521,15 +4521,25 @@ public:
         if (!tmp) { _tlk.unlock(); return E_OUTOFMEMORY; }
         if (!s.empty()) parse_html_into_parent_locked(_tlk.ptr(), tmp, s, false);
         /* Replace this with tmp->children_ */
+        if (tmp->children_.size() > 1 &&
+            !tt::try_vec_grow(par->children_, par->children_.size() + tmp->children_.size() - 1)) {
+            _tlk.unlock();
+            tmp->Release();
+            return E_OUTOFMEMORY;
+        }
         parent_ = nullptr;
         drop.push_back(this); /* drop parent's ref on this */
-        par->children_.erase(par->children_.begin() + (ptrdiff_t)pos);
-        for (size_t i = 0; i < tmp->children_.size(); i++) {
-            DomNode *ch = tmp->children_[i];
-            ch->parent_ = par;
-            par->children_.insert(par->children_.begin() + (ptrdiff_t)(pos + i), ch);
+        if (tmp->children_.empty()) {
+            par->children_.erase(par->children_.begin() + (ptrdiff_t)pos);
+        } else {
+            for (DomNode *ch : tmp->children_) ch->parent_ = par;
+            par->children_[pos] = tmp->children_[0];
+            if (tmp->children_.size() > 1) {
+                par->children_.insert(par->children_.begin() + (ptrdiff_t)(pos + 1),
+                                      tmp->children_.begin() + 1, tmp->children_.end());
+            }
+            tmp->children_.clear();
         }
-        tmp->children_.clear();
         drop.push_back(tmp);
         _tlk.unlock();
         for (DomNode *d : drop) d->Release();
@@ -4586,12 +4596,18 @@ public:
             }
             pos = (size_t)(it - target->children_.begin()) + (after_end ? 1 : 0);
         }
-        for (size_t i = 0; i < tmp->children_.size(); i++) {
-            DomNode *ch = tmp->children_[i];
-            ch->parent_ = target;
-            target->children_.insert(target->children_.begin() + (ptrdiff_t)(pos + i), ch);
+        if (!tmp->children_.empty()) {
+            if (!tt::try_vec_grow(target->children_, target->children_.size() + tmp->children_.size())) {
+                tmp_drop = tmp;
+                _tlk.unlock();
+                tmp_drop->Release();
+                return E_OUTOFMEMORY;
+            }
+            for (DomNode *ch : tmp->children_) ch->parent_ = target;
+            target->children_.insert(target->children_.begin() + (ptrdiff_t)pos,
+                                     tmp->children_.begin(), tmp->children_.end());
+            tmp->children_.clear();
         }
-        tmp->children_.clear();
         tmp_drop = tmp;
         _tlk.unlock();
         if (tmp_drop) tmp_drop->Release();
@@ -5161,13 +5177,17 @@ public:
                     break;
                 }
             }
-            if (hr >= 0) {
-                std::vector<DomNode *> moved = std::move(nc->children_);
-                nc->children_.clear();
-                for (size_t i = 0; i < moved.size(); i++) {
-                    if (cross_frag) rebind_subtree_tree_locked(moved[i]);
-                    moved[i]->parent_ = this;
-                    children_.insert(children_.begin() + (ptrdiff_t)(pos + i), moved[i]);
+            if (hr >= 0 && !nc->children_.empty()) {
+                if (!tt::try_vec_grow(children_, children_.size() + nc->children_.size())) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    std::vector<DomNode *> moved = std::move(nc->children_);
+                    nc->children_.clear();
+                    for (DomNode *ch : moved) {
+                        if (cross_frag) rebind_subtree_tree_locked(ch);
+                        ch->parent_ = this;
+                    }
+                    children_.insert(children_.begin() + (ptrdiff_t)pos, moved.begin(), moved.end());
                 }
             }
         } else if (hr >= 0) {
@@ -5326,13 +5346,24 @@ public:
                     return E_INVALIDARG;
                 }
             }
-            children_.erase(children_.begin() + (ptrdiff_t)pos);
+            if (nc->children_.size() > 1 &&
+                !tt::try_vec_grow(children_, children_.size() + nc->children_.size() - 1)) {
+                pthread_mutex_unlock(&my_tree->mu_);
+                nc->Release(); oc->Release();
+                return E_OUTOFMEMORY;
+            }
             oc->parent_ = nullptr;
-            std::vector<DomNode *> moved = std::move(nc->children_);
-            nc->children_.clear();
-            for (size_t i = 0; i < moved.size(); i++) {
-                moved[i]->parent_ = this;
-                children_.insert(children_.begin() + (ptrdiff_t)(pos + i), moved[i]);
+            if (nc->children_.empty()) {
+                children_.erase(children_.begin() + (ptrdiff_t)pos);
+            } else {
+                std::vector<DomNode *> moved = std::move(nc->children_);
+                nc->children_.clear();
+                for (DomNode *ch : moved) ch->parent_ = this;
+                children_[pos] = moved[0];
+                if (moved.size() > 1) {
+                    children_.insert(children_.begin() + (ptrdiff_t)(pos + 1),
+                                     moved.begin() + 1, moved.end());
+                }
             }
         } else {
             if (my_depth + 1 + subtree_height_locked(nc) > kMaxDomDepth) {
@@ -5421,13 +5452,21 @@ public:
             auto it = std::find(sibs.begin(), sibs.end(), this);
             if (it != sibs.end()) {
                 size_t pos = (size_t)(it - sibs.begin());
-                sibs.erase(it);
                 if (fDeep == VARIANT_FALSE && !children_.empty()) {
-                    for (size_t i = 0; i < children_.size(); i++) {
-                        children_[i]->parent_ = parent_;
-                        sibs.insert(sibs.begin() + (ptrdiff_t)(pos + i), children_[i]);
+                    if (children_.size() > 1 &&
+                        !tt::try_vec_grow(sibs, sibs.size() + children_.size() - 1)) {
+                        _tlk.unlock();
+                        return E_OUTOFMEMORY;
+                    }
+                    for (DomNode *ch : children_) ch->parent_ = parent_;
+                    sibs[pos] = children_[0];
+                    if (children_.size() > 1) {
+                        sibs.insert(sibs.begin() + (ptrdiff_t)(pos + 1),
+                                    children_.begin() + 1, children_.end());
                     }
                     children_.clear();
+                } else {
+                    sibs.erase(it);
                 }
                 parent_ = nullptr;
                 drop.push_back(this); /* parent's ref */
@@ -6821,63 +6860,135 @@ static bool element_has_classes_locked(DomNode *el, const std::u16string &class_
     return true;
 }
 
-/* Simple selector matcher for querySelector / querySelectorAll / msMatchesSelector */
-static bool element_matches_simple_selector_locked(DomNode *el, const std::u16string &sel_raw)
+/* Pre-parsed simple selector for querySelector / querySelectorAll / msMatchesSelector */
+struct ParsedAttrCheck {
+    std::u16string name;
+    bool has_val = false;
+    std::u16string val;
+};
+struct ParsedSimpleSelector {
+    bool has_tag = false;
+    std::u16string tag_upper;
+    std::vector<std::u16string> ids;
+    std::vector<std::u16string> classes;
+    std::vector<ParsedAttrCheck> attrs;
+};
+
+static std::vector<ParsedSimpleSelector> parse_simple_selector_list(const std::u16string &sel_raw)
 {
-    if (!el || el->type_ != DOM_NODE_ELEMENT) return false;
+    std::vector<ParsedSimpleSelector> out;
     std::u16string sel = trim_u16(sel_raw);
-    if (sel.empty()) return false;
-    /* Handle comma-separated selector list */
+    if (sel.empty()) return out;
     size_t pos = 0;
     while (pos <= sel.size()) {
         size_t comma = sel.find(u',', pos);
         std::u16string part = trim_u16(comma == std::u16string::npos ? sel.substr(pos) : sel.substr(pos, comma - pos));
         if (!part.empty()) {
-            /* Single compound selector: optional tag, #id, .class, [attr] or [attr=val] */
+            ParsedSimpleSelector ps;
             bool ok = true;
             size_t i = 0;
-            if (part[0] == u'*') { i = 1; }
-            else if (part[0] != u'#' && part[0] != u'.' && part[0] != u'[') {
+            if (part[0] == u'*') {
+                i = 1;
+            } else if (part[0] != u'#' && part[0] != u'.' && part[0] != u'[') {
                 size_t st = i;
                 while (i < part.size() && part[i] != u'#' && part[i] != u'.' && part[i] != u'[' && !is_html_space(part[i])) i++;
-                if (to_upper_u16(part.substr(st, i - st)) != el->name_) ok = false;
+                ps.has_tag = true;
+                ps.tag_upper = to_upper_u16(part.substr(st, i - st));
             }
             while (ok && i < part.size()) {
                 if (part[i] == u'#') {
                     size_t st = ++i;
                     while (i < part.size() && part[i] != u'#' && part[i] != u'.' && part[i] != u'[' && !is_html_space(part[i])) i++;
-                    std::u16string idv;
-                    if (!el->get_attr_locked(u"id", idv) || idv != part.substr(st, i - st)) ok = false;
+                    ps.ids.push_back(part.substr(st, i - st));
                 } else if (part[i] == u'.') {
                     size_t st = ++i;
                     while (i < part.size() && part[i] != u'#' && part[i] != u'.' && part[i] != u'[' && !is_html_space(part[i])) i++;
-                    if (!element_has_classes_locked(el, part.substr(st, i - st))) ok = false;
+                    if (i == st) { ok = false; break; }
+                    ps.classes.push_back(part.substr(st, i - st));
                 } else if (part[i] == u'[') {
                     size_t rb = part.find(u']', i + 1);
                     if (rb == std::u16string::npos) { ok = false; break; }
                     std::u16string inside = part.substr(i + 1, rb - i - 1);
                     size_t eq = inside.find(u'=');
+                    ParsedAttrCheck ac;
                     if (eq == std::u16string::npos) {
-                        if (!el->has_attr_locked(trim_u16(inside))) ok = false;
+                        ac.name = trim_u16(inside);
                     } else {
-                        std::u16string an = trim_u16(inside.substr(0, eq));
-                        std::u16string av = trim_u16(inside.substr(eq + 1));
-                        if (av.size() >= 2 && ((av.front() == u'"' && av.back() == u'"') || (av.front() == u'\'' && av.back() == u'\'')))
-                            av = av.substr(1, av.size() - 2);
-                        std::u16string got;
-                        if (!el->get_attr_locked(an, got) || got != av) ok = false;
+                        ac.name = trim_u16(inside.substr(0, eq));
+                        ac.has_val = true;
+                        ac.val = trim_u16(inside.substr(eq + 1));
+                        if (ac.val.size() >= 2 &&
+                            ((ac.val.front() == u'"' && ac.val.back() == u'"') ||
+                             (ac.val.front() == u'\'' && ac.val.back() == u'\'')))
+                            ac.val = ac.val.substr(1, ac.val.size() - 2);
                     }
+                    ps.attrs.push_back(std::move(ac));
                     i = rb + 1;
                 } else {
                     ok = false; break;
                 }
             }
-            if (ok) return true;
+            if (ok) out.push_back(std::move(ps));
         }
         if (comma == std::u16string::npos) break;
         pos = comma + 1;
     }
+    return out;
+}
+
+static bool class_attr_contains_token(const std::u16string &el_cls, const std::u16string &tok)
+{
+    if (tok.empty() || el_cls.empty()) return false;
+    size_t i = 0;
+    while (i < el_cls.size()) {
+        while (i < el_cls.size() && is_html_space(el_cls[i])) i++;
+        size_t st = i;
+        while (i < el_cls.size() && !is_html_space(el_cls[i])) i++;
+        if (i - st == tok.size() && el_cls.compare(st, tok.size(), tok) == 0) return true;
+    }
     return false;
+}
+
+static bool element_matches_parsed_selector_locked(DomNode *el, const std::vector<ParsedSimpleSelector> &clauses)
+{
+    if (!el || el->type_ != DOM_NODE_ELEMENT || clauses.empty()) return false;
+    std::u16string idv, clsv, attrv;
+    bool id_loaded = false, has_id = false;
+    bool cls_loaded = false, has_cls = false;
+    for (const auto &c : clauses) {
+        if (c.has_tag && c.tag_upper != el->name_) continue;
+        bool ok = true;
+        if (!c.ids.empty()) {
+            if (!id_loaded) { has_id = el->get_attr_locked(u"id", idv); id_loaded = true; }
+            for (const auto &want_id : c.ids) {
+                if (!has_id || idv != want_id) { ok = false; break; }
+            }
+            if (!ok) continue;
+        }
+        if (!c.classes.empty()) {
+            if (!cls_loaded) { has_cls = el->get_attr_locked(u"class", clsv); cls_loaded = true; }
+            if (!has_cls) continue;
+            for (const auto &want_cls : c.classes) {
+                if (!class_attr_contains_token(clsv, want_cls)) { ok = false; break; }
+            }
+            if (!ok) continue;
+        }
+        for (const auto &ac : c.attrs) {
+            if (!ac.has_val) {
+                if (!el->has_attr_locked(ac.name)) { ok = false; break; }
+            } else {
+                if (!el->get_attr_locked(ac.name, attrv) || attrv != ac.val) { ok = false; break; }
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+static bool element_matches_simple_selector_locked(DomNode *el, const std::u16string &sel_raw)
+{
+    auto clauses = parse_simple_selector_list(sel_raw);
+    return element_matches_parsed_selector_locked(el, clauses);
 }
 
 HRESULT WINAPI DomNode::Elem6Sub::msMatchesSelector(BSTR v, VARIANT_BOOL *p)
@@ -12391,24 +12502,27 @@ static HRESULT query_selector_on_scope(const std::shared_ptr<DomTree> &tree, Dom
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!tree || trim_u16(sel).empty()) return E_INVALIDARG;
+    auto parsed = parse_simple_selector_list(sel);
     std::vector<DomNode *> matches;
-    DomTreeLock _tlk;
-    _tlk.lock_or(scope, tree);
-    DomNode *root = scope ? scope : (_tlk ? _tlk->root_ : nullptr);
-    if (root) {
-        std::vector<DomNode *> stack;
-        for (size_t i = root->children_.size(); i > 0; i--) stack.push_back(root->children_[i - 1]);
-        while (!stack.empty()) {
-            DomNode *cur = stack.back(); stack.pop_back();
-            if (cur->type_ == DOM_NODE_ELEMENT && element_matches_simple_selector_locked(cur, sel)) {
-                cur->add_ref();
-                matches.push_back(cur);
-                if (!all) break;
+    if (!parsed.empty()) {
+        DomTreeLock _tlk;
+        _tlk.lock_or(scope, tree);
+        DomNode *root = scope ? scope : (_tlk ? _tlk->root_ : nullptr);
+        if (root) {
+            std::vector<DomNode *> stack;
+            for (size_t i = root->children_.size(); i > 0; i--) stack.push_back(root->children_[i - 1]);
+            while (!stack.empty()) {
+                DomNode *cur = stack.back(); stack.pop_back();
+                if (cur->type_ == DOM_NODE_ELEMENT && element_matches_parsed_selector_locked(cur, parsed)) {
+                    cur->add_ref();
+                    matches.push_back(cur);
+                    if (!all) break;
+                }
+                for (size_t i = cur->children_.size(); i > 0; i--) stack.push_back(cur->children_[i - 1]);
             }
-            for (size_t i = cur->children_.size(); i > 0; i--) stack.push_back(cur->children_[i - 1]);
         }
+        _tlk.unlock();
     }
-    _tlk.unlock();
     if (!all) {
         if (!matches.empty()) *ppv = static_cast<IHTMLElement_d *>(&matches[0]->elem_);
         return S_OK;

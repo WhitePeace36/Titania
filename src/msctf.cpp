@@ -23,7 +23,9 @@
 #include "tsf_ime_bridge.h"
 #include "com.h"
 #include "oleauto.h"
+#include "util/box_vec.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -892,48 +894,43 @@ static HRESULT probe_qi_iid(const GUID *p, void **out, GUID *gid)
 template <typename T>
 static inline void com_safe_addref(T *p)
 {
-    if (p && tt_probe_com_iface(p, 3, true)) {
-        tt::AppCall app;
-        p->AddRef();
-    }
+    tt::com_addref_safe(p);
 }
 template <typename T>
 static inline void com_safe_release(T *p)
 {
-    if (p && tt_probe_com_iface(p, 3, true)) {
-        tt::AppCall app;
-        p->Release();
-    }
+    tt::com_release_safe(p);
 }
 
 template <typename T>
-struct ComHolder {
-    LONG refs = 1;
-    T *ptr;
-    explicit ComHolder(T *p) : ptr(p) {}
-    ComHolder(const ComHolder &) = delete;
-    ComHolder &operator=(const ComHolder &) = delete;
-};
+using ComHolder = tt::ComBoxNode<T>;
+
 template <typename T>
 class ComBox {
     ComHolder<T> *h_ = nullptr;
 public:
     ComBox() = default;
-    explicit ComBox(ComHolder<T> *h) : h_(h) {}
-    ComBox(const ComBox &o) : h_(o.h_) { if (h_) __atomic_add_fetch(&h_->refs, 1, __ATOMIC_RELAXED); }
+    explicit ComBox(ComHolder<T> *h) noexcept : h_(h) {}
+    ComBox(const ComBox &o) : h_(o.h_) { if (h_) h_->pin(); }
     ComBox(ComBox &&o) noexcept : h_(o.h_) { o.h_ = nullptr; }
     ComBox &operator=(const ComBox &o)
     {
-        if (this != &o) {
-            if (o.h_) __atomic_add_fetch(&o.h_->refs, 1, __ATOMIC_RELAXED);
-            reset();
+        if (h_ != o.h_) {
+            ComHolder<T> *old = h_;
             h_ = o.h_;
+            if (h_) h_->pin();
+            if (old) old->release();
         }
         return *this;
     }
     ComBox &operator=(ComBox &&o) noexcept
     {
-        if (this != &o) { reset(); h_ = o.h_; o.h_ = nullptr; }
+        if (this != &o) {
+            ComHolder<T> *old = h_;
+            h_ = o.h_;
+            o.h_ = nullptr;
+            if (old) old->release();
+        }
         return *this;
     }
     ~ComBox() { reset(); }
@@ -941,7 +938,7 @@ public:
     {
         ComHolder<T> *old = h_;
         h_ = nullptr;
-        unref_holder(old);
+        if (old) old->release();
     }
     ComHolder<T> *release_holder() noexcept
     {
@@ -951,12 +948,7 @@ public:
     }
     static void unref_holder(void *p)
     {
-        auto *old = static_cast<ComHolder<T> *>(p);
-        if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            T *ptr = old->ptr;
-            delete old;
-            com_safe_release(ptr);
-        }
+        if (p) static_cast<ComHolder<T> *>(p)->release();
     }
     void swap(ComBox &o) noexcept { ComHolder<T> *t = h_; h_ = o.h_; o.h_ = t; }
     explicit operator bool() const { return h_ != nullptr; }
@@ -966,19 +958,12 @@ public:
 };
 template <typename T> static ComBox<T> adopt_com(T *p)
 {
-    if (!p) return {};
-    auto *h = new (std::nothrow) ComHolder<T>(p);
-    if (!h) { com_safe_release(p); return {}; }
-    return ComBox<T>(h);
+    return ComBox<T>(ComHolder<T>::adopt(p));
 }
 template <typename T> static ComBox<T> retain_com(T *p, size_t min_slots = 3)
 {
     if (!p || !tt_probe_com_iface(p, min_slots, true)) return {};
-    {
-        tt::AppCall app;
-        p->AddRef();
-    }
-    return adopt_com(p);
+    return ComBox<T>(ComHolder<T>::retain(p));
 }
 
 static inline HRESULT ctf_qi_local(IUnknown *obj, const GUID &iid, void **out)
@@ -1314,6 +1299,7 @@ public:
             if (__builtin_mul_overflow((size_t)ulCount, sizeof(ElemIface *), &bytes) || !tt_mem_writable(rgOut, bytes))
                 return E_POINTER;
         }
+        CtfSelfPin<TfObjEnum> self_pin(this);
         struct NextGuard {
             ElemIface **out;
             std::vector<ElemIface *> added;
@@ -1332,6 +1318,12 @@ public:
         };
         auto *ng = new (std::nothrow) NextGuard{ rgOut, {} };
         if (!ng) return E_OUTOFMEMORY;
+        size_t avail = pos_ < items_.size() ? (items_.size() - pos_) : 0;
+        size_t want = (size_t)ulCount < avail ? (size_t)ulCount : avail;
+        if (want > 0 && !tt::try_vec_grow(ng->added, want)) {
+            delete ng;
+            return E_OUTOFMEMORY;
+        }
         tt::UnwindUndo guard(ng, NextGuard::cleanup);
         ULONG fetched = 0;
         size_t start_pos = pos_;
@@ -8761,22 +8753,66 @@ public:
             __builtin_mul_overflow((size_t)ulCount, sizeof(DWORD), &b3) ||
             !tt_mem_readable(ppunk, b1) || !tt_mem_readable(pguidItem, b2) || !tt_mem_writable(pdwCookie, b3))
             return E_INVALIDARG;
-        std::vector<ITfLangBarItemSink_ *> sinks(ulCount);
-        std::vector<GUID> guids(ulCount);
-        std::vector<DWORD> cookies(ulCount, TF_INVALID_COOKIE_);
-        memcpy(sinks.data(), ppunk, b1);
-        memcpy(guids.data(), pguidItem, b2);
+        CtfSelfPin<LangBarItemMgrImpl> self_pin(this);
+        struct AdviseBatch {
+            LangBarItemMgrImpl *self;
+            std::vector<ITfLangBarItemSink_ *> sinks;
+            std::vector<GUID> guids;
+            std::vector<DWORD> cookies;
+            ULONG advised = 0;
+            static void cleanup(void *p)
+            {
+                auto *b = static_cast<AdviseBatch *>(p);
+                std::vector<ITfLangBarItemSink_ *>().swap(b->sinks);
+                std::vector<GUID>().swap(b->guids);
+                while (b->advised > 0) {
+                    DWORD c = b->cookies[--b->advised];
+                    b->self->UnadviseItemSink(c);
+                }
+                delete b;
+            }
+        };
+        auto *batch = new (std::nothrow) AdviseBatch{ this, {}, {}, {}, 0 };
+        if (!batch) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(batch->sinks, (size_t)ulCount) ||
+            !tt::try_vec_grow(batch->guids, (size_t)ulCount) ||
+            !tt::try_vec_grow(batch->cookies, (size_t)ulCount)) {
+            delete batch;
+            return E_OUTOFMEMORY;
+        }
+        batch->sinks.resize((size_t)ulCount);
+        batch->guids.resize((size_t)ulCount);
+        batch->cookies.assign((size_t)ulCount, TF_INVALID_COOKIE_);
+        if (!tt_peek_copy(batch->sinks.data(), ppunk, b1) ||
+            !tt_peek_copy(batch->guids.data(), pguidItem, b2)) {
+            delete batch;
+            return E_INVALIDARG;
+        }
+        tt::UnwindUndo guard(batch, AdviseBatch::cleanup);
         for (ULONG i = 0; i < ulCount; i++) {
-            HRESULT hr = AdviseItemSink(sinks[i], &cookies[i], guids[i]);
+            HRESULT hr = AdviseItemSink(batch->sinks[i], &batch->cookies[i], batch->guids[i]);
             if (hr != S_OK) {
-                for (ULONG j = 0; j < i; j++) UnadviseItemSink(cookies[j]);
+                while (batch->advised > 0) {
+                    DWORD c = batch->cookies[--batch->advised];
+                    UnadviseItemSink(c);
+                }
+                guard.end();
+                delete batch;
                 return hr;
             }
+            batch->advised = i + 1;
         }
-        if (!tt_poke_copy(pdwCookie, cookies.data(), b3)) {
-            for (ULONG j = 0; j < ulCount; j++) UnadviseItemSink(cookies[j]);
+        if (!tt_poke_copy(pdwCookie, batch->cookies.data(), b3)) {
+            while (batch->advised > 0) {
+                DWORD c = batch->cookies[--batch->advised];
+                UnadviseItemSink(c);
+            }
+            guard.end();
+            delete batch;
             return E_POINTER;
         }
+        guard.end();
+        delete batch;
         return S_OK;
     }
 
@@ -8786,7 +8822,12 @@ public:
         size_t b = 0;
         if (!pdwCookie || __builtin_mul_overflow((size_t)ulCount, sizeof(DWORD), &b) || !tt_mem_readable(pdwCookie, b))
             return E_INVALIDARG;
-        for (ULONG i = 0; i < ulCount; i++) UnadviseItemSink(pdwCookie[i]);
+        CtfSelfPin<LangBarItemMgrImpl> self_pin(this);
+        tt::BoxVec<DWORD> cookies;
+        if (!cookies.v || !tt::try_vec_grow(*cookies.v, (size_t)ulCount)) return E_OUTOFMEMORY;
+        cookies.v->resize((size_t)ulCount);
+        if (!tt_peek_copy(cookies.v->data(), pdwCookie, b)) return E_INVALIDARG;
+        for (ULONG i = 0; i < ulCount; i++) UnadviseItemSink((*cookies.v)[i]);
         return S_OK;
     }
 };
