@@ -9106,6 +9106,7 @@ finally:
     subprocess.run([titania, "--kill-prefix", os.path.join(tmp, "pfx")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     shutil.rmtree(tmp, ignore_errors=True)
 '
+run "test_p0_sud_syscall_1440 (P0 COD-SUD-SYSCALL zero-SIGSYS host syscall helpers for VM/ws2_32/rpcrt4, H37-AC-03/04/07 i386 SUD fixes, H37-ABI-05/06 KeepErrno)" "TEST_P0_SUD_SYSCALL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p0_sud_syscall_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

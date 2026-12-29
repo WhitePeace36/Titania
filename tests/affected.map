@@ -21322,3 +21322,9 @@ tests/test_h34_p0_dxva_mfattr_1440.c  ^test_h34_p0_dxva_mfattr_1440\b
 src/process.cpp                       ^test_p0_bodycam_eac_p2_1440\b
 src/proclist.cpp                      ^test_p0_bodycam_eac_p2_1440\b
 tests/test_p0_bodycam_eac_p2_1440.c   ^test_p0_bodycam_eac_p2_1440\b
+# test_p0_sud_syscall_1440: P0 COD-SUD-SYSCALL (syscall/kernel32_vm/ws2_32_sock/rpcrt4), H37-AC-03/04/07 i386 SUD, H37-ABI-05/06 KeepErrno
+src/syscall.cpp                       ^test_p0_sud_syscall_1440\b
+src/kernel32_vm.cpp                   ^test_p0_sud_syscall_1440\b
+src/ws2_32_sock.cpp                   ^test_p0_sud_syscall_1440\b
+src/rpcrt4.cpp                        ^test_p0_sud_syscall_1440\b
+tests/test_p0_sud_syscall_1440.c      ^test_p0_sud_syscall_1440\b

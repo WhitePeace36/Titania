@@ -62,17 +62,16 @@ static inline __attribute__((always_inline)) bool poke_guid_words(GUID *u, uint6
            tt_poke((uint32_t *)u + 2, (uint32_t)hi) && tt_poke((uint32_t *)u + 3, (uint32_t)(hi >> 32));
 #endif
 }
+#ifdef __x86_64__
+extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
+#endif
 static inline __attribute__((always_inline)) bool getrandom_stack_fast(void *buf, size_t len)
 {
 #ifdef __x86_64__
     uint8_t *p = (uint8_t *)buf;
     size_t off = 0;
     while (off < len) {
-        long r;
-        __asm__ volatile("syscall"
-            : "=a"(r)
-            : "a"((long)SYS_getrandom), "D"(p + off), "S"(len - off), "d"(0UL)
-            : "rcx", "r11", "memory");
+        long r = tt_host_syscall3_ms(SYS_getrandom, (long)(uintptr_t)(p + off), (long)(len - off), 0L);
         if (r < 0) {
             if (r == -EINTR) continue;
             return false;

@@ -2,6 +2,7 @@
 #include "ws2_32_internal.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/keep_errno.h"
 #include "util/read_once.h"
 #include "util/poll_eintr.h"
 #include "util/known_wait.h"
@@ -31,18 +32,16 @@ extern WINAPI void tt_object_destroy_ms(tt_object *o);
 extern size_t tt_write_watch_count;
 
 #if TT_64
-/* Zero-XMM-spill inline Linux syscall & ms_abi socket pin for hot Winsock fast paths. */
+extern "C" {
+WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
+WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall6_ms(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
+}
+/* Zero-XMM-spill, zero-SIGSYS host Linux syscall & ms_abi socket pin for hot Winsock fast paths. */
 static inline __attribute__((always_inline)) long ws2_sys6(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
 {
-    long ret = nr;
-    register long r10 __asm__("r10") = a4;
-    register long r8  __asm__("r8")  = a5;
-    register long r9  __asm__("r9")  = a6;
-    __asm__ __volatile__("syscall"
-        : "+a"(ret)
-        : "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
-        : "rcx", "r11", "memory");
-    return ret;
+    if (__builtin_constant_p(a4) && __builtin_constant_p(a5) && __builtin_constant_p(a6) && a4 == 0 && a5 == 0 && a6 == 0)
+        return tt_host_syscall3_ms(nr, a1, a2, a3);
+    return tt_host_syscall6_ms(nr, a1, a2, a3, a4, a5, a6);
 }
 static inline __attribute__((always_inline)) bool ws2_poke_u16(void *p, uint16_t v)
 {
@@ -1112,6 +1111,7 @@ WINAPI int tt_ws2::tt_closesocket(SOCKET h)
 }
 static WINAPI int tt_shutdown(SOCKET h, int how)
 {
+    tt::KeepErrno keep_errno;
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (__atomic_load_n(&r.s->ctx_stale, __ATOMIC_RELAXED)) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }   /* before SO_UPDATE_*_CONTEXT, even before how */
     if (r.s->type == SOCK_STREAM) {   /* the connection before how (Win11 26100) */
@@ -2156,6 +2156,7 @@ static int no_option(int level, int type)
 static int sso(int fd, int hl, int ho, const void *v, socklen_t n) { return setsockopt(fd, hl, ho, v, n) ? fail() : 0; }
 static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int len)
 {
+    tt::KeepErrno keep_errno;
     if (__builtin_expect(level == 0xFFFF && opt == 0x7008, 0)) {
         if (not_started()) return SOCKET_ERROR;
         if (!val) return fault();
@@ -2475,6 +2476,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
 
 static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
 {
+    tt::KeepErrno keep_errno;
     if (__builtin_expect(level == 0xFFFF && opt == 0x7008, 0)) {
         if (not_started()) return SOCKET_ERROR;
         if (!val || !len || !user_writable(len, sizeof *len)) return fault();
@@ -2690,6 +2692,7 @@ WINAPI int tt_ws2::tt_getsockopt(SOCKET h, int level, int opt, char *val, int *l
 { int r = getsockopt_impl(h, level, opt, val, len); if (!r) set_wsa(0); return r; }
 static WINAPI __attribute__((noinline, cold)) int ioctlsocket_slow(SOCKET h, LONG cmd, ULONG *arg)
 {
+    tt::KeepErrno keep_errno;
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!user_writable(arg, sizeof *arg)) return fault();   /* bug: (u_long *)1 crashed */
     switch ((ULONG)cmd) {
@@ -3266,6 +3269,7 @@ static WINAPI int tt___WSAFDIsSet(SOCKET s, WS_FD_SET *set)
 #define WP_NVAL 0x0004
 static WINAPI __attribute__((noinline, cold)) int wsapoll_slow(WSAPOLLFD *fds, ULONG n, int timeout)
 {
+    tt::KeepErrno keep_errno;
     if (not_started()) return SOCKET_ERROR;
     if (!n) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: an empty array slept for the timeout and succeeded */
     if (!fds || (size_t)n > SIZE_MAX / sizeof *fds || !user_writable(fds, sizeof *fds)) return fault();

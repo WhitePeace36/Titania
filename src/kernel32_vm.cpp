@@ -1191,12 +1191,16 @@ static WINAPI void region_set_single_locked(region_node *n, uint8_t *a, size_t l
     }
 }
 
+#if defined(__x86_64__)
+extern "C" {
+WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall3_ms(long nr, long a1, long a2, long a3);
+WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall6_ms(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
+}
+#endif
 static inline __attribute__((always_inline)) long vm_mprotect_raw(void *a, size_t len, int prot)
 {
 #if defined(__x86_64__)
-    long r;
-    __asm__ volatile("syscall" : "=a"(r) : "a"((long)SYS_mprotect), "D"(a), "S"(len), "d"((long)prot) : "rcx", "r11", "memory");
-    return r;
+    return tt_host_syscall3_ms(SYS_mprotect, (long)(uintptr_t)a, (long)len, (long)prot);
 #else
     int se = errno;
     int r = mprotect(a, len, prot);
@@ -1208,14 +1212,8 @@ static inline __attribute__((always_inline)) long vm_mprotect_raw(void *a, size_
 static inline __attribute__((always_inline)) bool vm_mmap_anon_fixed_none_raw(void *a, size_t len)
 {
 #if defined(__x86_64__)
-    long r;
-    register long r10 __asm__("r10") = (long)(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE);
-    register long r8 __asm__("r8") = -1L;
-    register long r9 __asm__("r9") = 0L;
-    __asm__ volatile("syscall"
-                     : "=a"(r)
-                     : "a"((long)SYS_mmap), "D"(a), "S"(len), "d"((long)PROT_NONE), "r"(r10), "r"(r8), "r"(r9)
-                     : "rcx", "r11", "memory");
+    long r = tt_host_syscall6_ms(SYS_mmap, (long)(uintptr_t)a, (long)len, (long)PROT_NONE,
+                                 (long)(MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE), -1L, 0L);
     return (uintptr_t)r == (uintptr_t)a;
 #else
     int se = errno;
@@ -1227,12 +1225,7 @@ static inline __attribute__((always_inline)) bool vm_mmap_anon_fixed_none_raw(vo
 static inline __attribute__((always_inline)) long vm_madvise_dontneed_raw(void *a, size_t len)
 {
 #if defined(__x86_64__)
-    long r;
-    __asm__ volatile("syscall"
-                     : "=a"(r)
-                     : "a"((long)SYS_madvise), "D"(a), "S"(len), "d"((long)MADV_DONTNEED)
-                     : "rcx", "r11", "memory");
-    return r;
+    return tt_host_syscall3_ms(SYS_madvise, (long)(uintptr_t)a, (long)len, (long)MADV_DONTNEED);
 #else
     int se = errno;
     int r = madvise(a, len, MADV_DONTNEED);
@@ -6519,6 +6512,7 @@ static int get_maps_fd(void)
     int fd = __atomic_load_n(&maps_fd, __ATOMIC_ACQUIRE);
     if (fd == -2) return -1;
     if (fd < 0) {
+        tt::KeepErrno keep_errno;
         const char *tm = getenv("TITANIA_VM_TEST");   /* =mapsparse (tests): the parse of older kernels */
         if (tm && !strcmp(tm, "mapsparse")) { __atomic_store_n(&maps_fd, -2, __ATOMIC_RELEASE); return -1; }
         pthread_once(&maps_atfork_once, maps_atfork);   /* before the descriptor exists: a fork in between gets the handler */
@@ -6538,6 +6532,7 @@ static int get_maps_fd(void)
  * 1: covering VMA found (out NUL-terminated, "" if anonymous); 0: none (ENOENT); -1: unavailable/fallback. */
 int tt_procmap_query_path(uintptr_t addr, char *out, size_t out_sz, uint64_t *ino_out)
 {
+    tt::KeepErrno keep_errno;
     if (out && out_sz) out[0] = 0;
     if (ino_out) *ino_out = 0;
     int fd = get_maps_fd();
@@ -6577,6 +6572,7 @@ __attribute__((constructor)) static void host_init_sp_capture(void)
  * the file instead) */
 int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
 {
+    tt::KeepErrno keep_errno;
     int fd = get_maps_fd();
     if (fd < 0) return -1;
     procmap_query_ q; memset(&q, 0, sizeof q);
@@ -6638,6 +6634,7 @@ int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
 /* Single-ioctl VMA bounds lookup without device-name, sbrk, or [vvar]/[stack] secondary queries. */
 static int host_vma_range_fast(uintptr_t a, uintptr_t *lo, uintptr_t *hi)
 {
+    tt::KeepErrno keep_errno;
     int fd = get_maps_fd();
     if (fd < 0) return -1;
     procmap_query_ q; memset(&q, 0, sizeof q);
@@ -8163,6 +8160,7 @@ static void query_from_page(const void *addr, MEMORY_BASIC_INFORMATION *mbi)
 static void host_guard_scan(MEMORY_BASIC_INFORMATION *mbi)
 {
     if (__atomic_load_n(&pagemap_guard_ok, __ATOMIC_ACQUIRE) < 0) return;
+    tt::KeepErrno keep_errno;
     int fd = pagemap_open();
     if (fd < 0) return;
     if (!__atomic_load_n(&pagemap_guard_ok, __ATOMIC_ACQUIRE)) {
@@ -9196,14 +9194,12 @@ static char *fpwb_page;
 static inline __attribute__((always_inline)) long vm_membarrier_raw(int cmd)
 {
 #if defined(__x86_64__)
-    long r;
-    __asm__ volatile("syscall"
-                     : "=a"(r)
-                     : "a"((long)SYS_membarrier), "D"((long)cmd), "S"(0L), "d"(0L)
-                     : "rcx", "r11", "memory");
-    return r;
+    return tt_host_syscall3_ms(SYS_membarrier, (long)cmd, 0L, 0L);
 #else
-    return syscall(SYS_membarrier, cmd, 0, 0);
+    int se = errno;
+    long r = syscall(SYS_membarrier, cmd, 0, 0);
+    errno = se;
+    return r;
 #endif
 }
 static WINAPI __attribute__((noinline, cold)) void fpwb_slow(void)

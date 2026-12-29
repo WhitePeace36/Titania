@@ -1868,6 +1868,35 @@ void tt_syscall_thread_init(size_t stack)
     }
 }
 bool tt_syscall_dispatch_active(void) { return sud_on; }
+/* Zero-SIGSYS, errno-preserving, ms_abi-safe host Linux syscall helpers for hot WINAPI fast paths
+ * (COD-SUD-SYSCALL): invoke libc syscall(2) (inside SUD's allow-range) so hot VM/Winsock/RPC callers
+ * emit 0 raw syscall instructions, trigger 0 SIGSYS traps, keep 0 XMM6-15 spills, and preserve errno. */
+extern "C" {
+WINAPI __attribute__((visibility("hidden"), noinline, noipa, no_stack_protector))
+long tt_host_syscall3_ms(long nr, long a1, long a2, long a3)
+{
+    int se = errno;
+    long r = syscall(nr, a1, a2, a3);
+    if (__builtin_expect(r == -1, 0)) {
+        int e = errno;
+        errno = se;
+        return -(long)e;
+    }
+    return r;
+}
+WINAPI __attribute__((visibility("hidden"), noinline, noipa, no_stack_protector))
+long tt_host_syscall6_ms(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
+{
+    int se = errno;
+    long r = syscall(nr, a1, a2, a3, a4, a5, a6);
+    if (__builtin_expect(r == -1, 0)) {
+        int e = errno;
+        errno = se;
+        return -(long)e;
+    }
+    return r;
+}
+}
 #else
 /* ---- WOW64's transition (i386): "call dword ptr fs:[0xC0]" with eax = the number, [esp] the return into the
  * stub, [esp + 4] the stub's caller and the arguments from [esp + 8]. NT syscalls switch to a per-thread host
@@ -2281,25 +2310,91 @@ TT_EXPORTS("ntdll", syscall_wow64,
  * and `__kernel_rt_sigreturn`), so allowing `[vdso32_lo, vdso32_lo + vdso32_len)` gives zero SIGSYS traps
  * on normal host syscalls. Rare host inline `int 0x80` sites (e.g. ld.so statx) replay via tt_sud32_host_entry;
  * glibc clone/fork/spawn paths hold Sud32AllowGuard (process.cpp) while signals are blocked. */
-extern "C" char tt_sud32_host_entry[], tt_sud32_host_after[];
+enum { SUD32_NEST = 8 };
+extern "C" {
+extern char tt_sud32_host_entry[], tt_sud32_host_after[], tt_sud32_host_block[], tt_sud32_host_popped[], tt_sud32_host_entry_end[];
+__attribute__((visibility("hidden"))) __thread uint8_t tt_sud32_selector __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sud32_resume[SUD32_NEST] __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sud32_esp[SUD32_NEST] __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t *tt_sud32_sp __attribute__((tls_model("local-exec")));
+}
 __asm__(".pushsection .text\n"
-        ".globl tt_sud32_host_entry, tt_sud32_host_after\n"
-        ".hidden tt_sud32_host_entry, tt_sud32_host_after\n"
+        ".globl tt_sud32_host_entry, tt_sud32_host_after, tt_sud32_host_block, tt_sud32_host_popped, tt_sud32_host_entry_end\n"
+        ".hidden tt_sud32_host_entry, tt_sud32_host_after, tt_sud32_host_block, tt_sud32_host_popped, tt_sud32_host_entry_end\n"
         ".type tt_sud32_host_entry, @function\n"
         "tt_sud32_host_entry:\n"
         "    int $0x80\n"
         "tt_sud32_host_after:\n"
         "    pushl %eax\n"
         "    movl 8(%esp), %eax\n"
+        "tt_sud32_host_block:\n"
         "    movb $1, (%eax)\n"
+        "    movl %gs:tt_sud32_sp@NTPOFF, %eax\n"
+        "    leal -4(%eax), %eax\n"
+        "    movl %eax, %gs:tt_sud32_sp@NTPOFF\n"
+        "tt_sud32_host_popped:\n"
         "    popl %eax\n"
         "    ret $4\n"
+        "tt_sud32_host_entry_end:\n"
         ".size tt_sud32_host_entry, .-tt_sud32_host_entry\n"
         ".popsection\n");
 static bool sud32_on, sud32_inited;
-static uintptr_t vdso32_lo, vdso32_len, vdso32_vsyscall;
+static uintptr_t vdso32_lo, vdso32_len, vdso32_vsyscall, vdso32_sigreturn, vdso32_rt_sigreturn;
 static struct sigaction prev_sigsys32;
-static __thread uint8_t tt_sud32_selector;
+
+static void vdso32_find_sigreturns(void)
+{
+    const uint8_t *base = (const uint8_t *)getauxval(AT_SYSINFO_EHDR);
+    if (!base) return;
+    const Elf32_Ehdr *eh = (const Elf32_Ehdr *)base;
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 || eh->e_ident[EI_CLASS] != ELFCLASS32) return;
+    const Elf32_Phdr *ph = (const Elf32_Phdr *)(base + eh->e_phoff);
+    uintptr_t load = 0;
+    const Elf32_Dyn *dyn = nullptr;
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type == PT_LOAD && !load) load = (uintptr_t)base - ph[i].p_vaddr + ph[i].p_offset;
+        else if (ph[i].p_type == PT_DYNAMIC) dyn = (const Elf32_Dyn *)(base + ph[i].p_offset);
+    }
+    if (!dyn) return;
+    const Elf32_Sym *symtab = nullptr;
+    const char *strtab = nullptr;
+    const uint32_t *hash = nullptr, *gnu_hash = nullptr;
+    size_t syment = sizeof(Elf32_Sym);
+    for (const Elf32_Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
+        if (d->d_tag == DT_SYMTAB) symtab = (const Elf32_Sym *)(load + d->d_un.d_ptr);
+        else if (d->d_tag == DT_STRTAB) strtab = (const char *)(load + d->d_un.d_ptr);
+        else if (d->d_tag == DT_HASH) hash = (const uint32_t *)(load + d->d_un.d_ptr);
+        else if (d->d_tag == DT_GNU_HASH) gnu_hash = (const uint32_t *)(load + d->d_un.d_ptr);
+        else if (d->d_tag == DT_SYMENT) syment = d->d_un.d_val;
+    }
+    if (!symtab || !strtab || syment != sizeof(Elf32_Sym)) return;
+    uint32_t nsyms = 0;
+    if (hash) {
+        nsyms = hash[1];
+    } else if (gnu_hash) {
+        uint32_t nbuckets = gnu_hash[0], symoffset = gnu_hash[1], bloom_size = gnu_hash[2];
+        const uint32_t *buckets = gnu_hash + 4 + bloom_size;
+        const uint32_t *chains = buckets + nbuckets;
+        uint32_t max_idx = 0;
+        for (uint32_t i = 0; i < nbuckets; i++) if (buckets[i] > max_idx) max_idx = buckets[i];
+        if (max_idx >= symoffset) {
+            while ((chains[max_idx - symoffset] & 1u) == 0) max_idx++;
+            nsyms = max_idx + 1;
+        }
+    }
+    for (uint32_t i = 0; i < nsyms; i++) {
+        const char *name = strtab + symtab[i].st_name;
+        uintptr_t addr = load + symtab[i].st_value;
+        if (addr - vdso32_lo >= vdso32_len) continue;
+        if (!strcmp(name, "__kernel_sigreturn")) {
+            /* Skip leading `popl %eax` (0x58): a non-vDSO restorer trapped at `int $0x80` already popped the signo. */
+            if (addr + 1 - vdso32_lo < vdso32_len && *(const uint8_t *)addr == 0x58u) addr += 1;
+            vdso32_sigreturn = addr;
+        } else if (!strcmp(name, "__kernel_rt_sigreturn")) {
+            vdso32_rt_sigreturn = addr;
+        }
+    }
+}
 
 extern "C" uint8_t tt_sud32_allow_enter(void)
 {
@@ -2310,20 +2405,29 @@ extern "C" void tt_sud32_allow_leave(uint8_t prev)
 {
     if (sud32_on) __atomic_store_n(&tt_sud32_selector, prev, __ATOMIC_RELAXED);
 }
+extern "C" __attribute__((visibility("hidden"))) __thread int tt_unix_call_depth;   /* unixlib.cpp */
 extern "C" bool tt_fault_gp32(void *ucv, uint16_t err);
+bool tt_signal_host_chain(int, siginfo_t *, void *);
 static void sigsys_handler32(int sig, siginfo_t *si, void *ucv)
 {
     if (!si || si->si_code != SYS_USER_DISPATCH) {
+        if (tt_signal_host_chain(sig, si, ucv)) return;
         if ((prev_sigsys32.sa_flags & SA_SIGINFO) && prev_sigsys32.sa_sigaction) {
             prev_sigsys32.sa_sigaction(sig, si, ucv);
             return;
         }
-        if (!(prev_sigsys32.sa_flags & SA_SIGINFO) && prev_sigsys32.sa_handler &&
-            prev_sigsys32.sa_handler != SIG_DFL && prev_sigsys32.sa_handler != SIG_IGN) {
-            prev_sigsys32.sa_handler(sig);
-            return;
+        if (!(prev_sigsys32.sa_flags & SA_SIGINFO)) {
+            if (prev_sigsys32.sa_handler == SIG_IGN) return;
+            if (prev_sigsys32.sa_handler && prev_sigsys32.sa_handler != SIG_DFL) {
+                prev_sigsys32.sa_handler(sig);
+                return;
+            }
         }
-        sigaction(SIGSYS, &prev_sigsys32, NULL);
+        struct sigaction d;
+        memset(&d, 0, sizeof d);
+        d.sa_handler = SIG_DFL;
+        sigaction(SIGSYS, &d, NULL);
+        tt_console_exit();
         raise(SIGSYS);
         return;
     }
@@ -2331,22 +2435,53 @@ static void sigsys_handler32(int sig, siginfo_t *si, void *ucv)
     greg_t *g = uc->uc_mcontext.gregs;
     uintptr_t pc = (uintptr_t)g[REG_EIP];
     if (pc == (uintptr_t)tt_sud32_host_after) {
+        uintptr_t esp = (uintptr_t)g[REG_ESP];
+        uintptr_t *slot = tt_sud32_sp;
+        bool held = slot && slot > tt_sud32_resume && tt_sud32_esp[slot - tt_sud32_resume - 1] == esp;
         g[REG_EIP] = (greg_t)(uintptr_t)tt_sud32_host_entry;
-        __atomic_store_n(&tt_sud32_selector, 0, __ATOMIC_RELAXED);
-        return;
+        if (held) {
+            __atomic_store_n(&tt_sud32_selector, 0, __ATOMIC_RELAXED);
+            return;
+        }
+        static const char msg[] = "titania: syscall: a host system call entry reached without its slot: abort\n";
+        (void)write(2, msg, sizeof msg - 1);
+        abort();
     }
-    if (pc >= 2u) {
+    if (pc >= 2u && __atomic_load_n(&tt_unix_call_depth, __ATOMIC_RELAXED) <= 0) {
         uint16_t insn = 0;
         bool is_int80 = tt_peek_u16((const void *)(pc - 2), &insn) && insn == 0x80CDu;
         g[REG_EIP] = (greg_t)(pc - 2);
         if (tt_fault_gp32(ucv, is_int80 ? (uint16_t)((0x80u << 3) | 2u) : 0u)) return;
         g[REG_EIP] = (greg_t)pc;
     }
+    /* Non-vDSO host signal restorer: route directly to vDSO sigreturn without shifting ESP or lowering selector. */
+    if (g[REG_EAX] == SYS_sigreturn && vdso32_sigreturn) {
+        g[REG_EIP] = (greg_t)vdso32_sigreturn;
+        return;
+    }
+    if (g[REG_EAX] == SYS_rt_sigreturn && vdso32_rt_sigreturn) {
+        g[REG_EIP] = (greg_t)vdso32_rt_sigreturn;
+        return;
+    }
     /* Host inline `int 0x80` outside vDSO (e.g. ld.so statx): replay via tt_sud32_host_entry. */
+    uintptr_t *slot = tt_sud32_sp;
+    if (!slot) slot = tt_sud32_resume;
+    if (slot >= tt_sud32_resume + SUD32_NEST) {
+        int e = errno;
+        long r = syscall(g[REG_EAX], g[REG_EBX], g[REG_ECX], g[REG_EDX], g[REG_ESI], g[REG_EDI], g[REG_EBP]);
+        if (r == -1) r = -errno;
+        errno = e;
+        g[REG_EAX] = (greg_t)r;
+        g[REG_EIP] = (greg_t)pc;
+        return;
+    }
     uint32_t sp = (uint32_t)g[REG_ESP];
     sp -= 8u;
     ((uint32_t *)(uintptr_t)sp)[0] = (uint32_t)pc;
     ((uint32_t *)(uintptr_t)sp)[1] = (uint32_t)(uintptr_t)&tt_sud32_selector;
+    *slot = pc;
+    tt_sud32_esp[slot - tt_sud32_resume] = sp;
+    tt_sud32_sp = slot + 1;
     g[REG_ESP] = (greg_t)sp;
     g[REG_EIP] = (greg_t)(uintptr_t)tt_sud32_host_entry;
     __atomic_store_n(&tt_sud32_selector, 0, __ATOMIC_RELAXED);
@@ -2397,6 +2532,7 @@ static void sud32_init(const char *exe)
     if (tt_anticheat_main_launcher() == 2) { TT_TRACE("syscall: the EOS bootstrapper makes Linux system calls: no Syscall User Dispatch\n"); return; }
     if (!tt_vdso_exec_range(&vdso32_lo, &vdso32_len)) return;
     vdso32_vsyscall = (uintptr_t)getauxval(AT_SYSINFO);
+    vdso32_find_sigreturns();
     if (sud_probe_prctl(vdso32_lo, vdso32_len) != 0)
         return;
     struct sigaction sa = {};
@@ -2417,6 +2553,7 @@ void tt_syscall_thread_init(size_t)
     sigemptyset(&unb);
     sigaddset(&unb, SIGSYS);
     sigprocmask(SIG_UNBLOCK, &unb, NULL);
+    tt_sud32_sp = tt_sud32_resume;
     __atomic_store_n(&tt_sud32_selector, 1, __ATOMIC_RELAXED);
     if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, vdso32_lo, vdso32_len, &tt_sud32_selector) != 0)
         __atomic_store_n(&tt_sud32_selector, 0, __ATOMIC_RELAXED);
@@ -2521,13 +2658,31 @@ void tt_syscall_stack_unwind(uintptr_t sp)
 void tt_syscall_pc_set(uintptr_t pc)
 {
     if (!sud32_on) return;
-    bool allow = (pc == (uintptr_t)tt_sud32_host_entry);
+    bool allow = (pc - (uintptr_t)tt_sud32_host_entry < (uintptr_t)(tt_sud32_host_block + 1 - tt_sud32_host_entry));
     __atomic_store_n(&tt_sud32_selector, allow ? 0 : 1, __ATOMIC_RELAXED);
 }
-void tt_syscall_context_moved(uintptr_t, uintptr_t new_pc) { tt_syscall_pc_set(new_pc); }
-long tt_syscall_resume_depth(void) { return 0; }
-uintptr_t tt_syscall_host_syscall_pc(void) { return 0; }
-int tt_syscall_host_entry_pc(uintptr_t, uintptr_t *) { return 0; }
+void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc)
+{
+    if (!sud32_on) return;
+    bool old_in = (old_pc - (uintptr_t)tt_sud32_host_entry < (uintptr_t)(tt_sud32_host_popped - tt_sud32_host_entry));
+    bool new_in = (new_pc - (uintptr_t)tt_sud32_host_entry < (uintptr_t)(tt_sud32_host_popped - tt_sud32_host_entry));
+    if (old_in && !new_in && tt_sud32_sp && tt_sud32_sp > tt_sud32_resume)
+        tt_sud32_sp--;
+    tt_syscall_pc_set(new_pc);
+}
+long tt_syscall_resume_depth(void) { return tt_sud32_sp ? (long)(tt_sud32_sp - tt_sud32_resume) : 0; }
+uintptr_t tt_syscall_host_syscall_pc(void) { return sud32_on ? (uintptr_t)tt_sud32_host_entry : 0; }
+int tt_syscall_host_entry_pc(uintptr_t pc, uintptr_t *caller)
+{
+    if (!sud32_on) return 0;
+    if (pc - (uintptr_t)tt_sud32_host_entry < (uintptr_t)(tt_sud32_host_entry_end - tt_sud32_host_entry)) {
+        if (pc != (uintptr_t)tt_sud32_host_entry && pc != (uintptr_t)tt_sud32_host_after) return 2;
+        uintptr_t *sp = tt_sud32_sp;
+        *caller = sp && sp > tt_sud32_resume ? sp[-1] - 2 : 0;
+        return 1;
+    }
+    return 0;
+}
 bool tt_signal_host_chain(int, siginfo_t *, void *) { return false; }
 bool tt_signal_foreign(int, siginfo_t *, void *) { return false; }
 bool tt_syscall_dispatch_active(void) { return sud32_on; }
