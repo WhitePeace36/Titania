@@ -22518,3 +22518,11 @@ src/xaudio2.cpp                       ^test_h37_p1_dde_xa2_vfw_1440\b
 src/vfw_codecs.cpp                    ^test_h37_p1_dde_xa2_vfw_1440\b
 src/dssenh.cpp                        ^test_h37_p1_dde_xa2_vfw_1440\b
 tests/test_h37_p1_dde_xa2_vfw_1440.c  ^test_h37_p1_dde_xa2_vfw_1440\b
+
+# test_p0_bodycam_eac_p8_1440: BODYCAM-EAC-P8 (zero pre-PRCTL#3 libc!mmap pollution + non-.img main EXE reserve->header->sections via ntdll.so + per-section core DLL mapping including .data)
+src/loader.cpp                        ^test_p0_bodycam_eac_p8_1440\b
+src/loader_image.cpp                  ^test_p0_bodycam_eac_p8_1440\b
+src/anticheat.cpp                     ^test_p0_bodycam_eac_p8_1440\b
+Makefile                              ^test_p0_bodycam_eac_p8_1440\b
+tests/anticheat_unix.c                ^test_p0_bodycam_eac_p8_1440\b
+tests/test_p0_bodycam_eac_p8_1440.c   ^test_p0_bodycam_eac_p8_1440\b

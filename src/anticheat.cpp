@@ -55,7 +55,11 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #ifdef __x86_64__
+#include "util/pe_image.h"
+#include "util/try_alloc.h"
 #include <asm/prctl.h>
+#include <memory>
+#include <new>
 #include <sys/mman.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -517,7 +521,8 @@ static void *game_main_teb;   /* main thread's TEB, published before game_image 
 #endif
 static bool eos_on;   /* set once by the original thread before the main thread starts (review 207 L2) */
 static bool eos_game(void) { return eos_on; }
-bool tt_anticheat_eos_game(void) { return eos_on; }   /* syscall.cpp: where to probe */
+bool tt_anticheat_eos_game(void) { return eos_on; }   /* syscall.cpp, loader_image.cpp: EOS game child */
+bool tt_anticheat_game_named(void) { return __atomic_load_n(&game_named, __ATOMIC_ACQUIRE) != 0; }   /* loader_image.cpp */
 /* The original thread, before PR_SET_PTRACER: Wine's preloader names the process after the loader it runs first
  * ("wine64", 32-bit "wine": the basename of its argv[1]), so the call after the image is mapped is the third prctl
  * of the traced thread, the one the module acts on (it counts them; one
@@ -590,54 +595,280 @@ void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loade
 }
 #ifdef __x86_64__
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
-/* Replay main EXE PE header mmap via ntdll.so on TID==PID before PRCTL #3 (matching Proton's virtual_map_image). */
-static void replay_main_exe_header_via_ntdll(void)
+/* Replay full Proton-style main EXE mapping via ntdll.so on TID==PID before PRCTL #3 while GameThread is
+ * parked on game_named: RW|ANON|FIXED_NOREPLACE SizeOfImage reserve -> RW|FIXED header + page-aligned
+ * sections from real .exe fd -> restore unaligned sections & diff pages (relocs/IAT/TLS) -> mprotect. */
+static void replay_main_exe_via_ntdll(void)
 {
     auto nt_mmap = tt_unixlib_ntdll_mmap();
-    if (!nt_mmap || !tt_main_module || !tt_main_module->base || tt_main_module->size < 0x1000u || !tt_main_module->unix_path)
+    if (!nt_mmap || !tt_main_module || !tt_main_module->base ||
+        tt_main_module->size < 0x1000u || (tt_main_module->size & 0xFFFu) != 0 ||
+        !tt_main_module->unix_path)
         return;
-    uint8_t *main_base = tt_main_module->base;
-    uint8_t saved_hdr[0x1000];
-    memcpy(saved_hdr, main_base, sizeof saved_hdr);
-    uint32_t pe_off = 0;
-    memcpy(&pe_off, saved_hdr + 0x3C, sizeof pe_off);
-    if (saved_hdr[0] != 'M' || saved_hdr[1] != 'Z' || pe_off > 0x1000u - 24u) return;
-    uint32_t sig = 0;
+    uint8_t *const main_base = tt_main_module->base;
+    const size_t img_size = tt_main_module->size;
+    const size_t npages = img_size >> 12;
+
+    uint32_t pe_off = 0, sig = 0, sec_align = 0, hdr_size = 0;
     uint16_t nsec = 0, optsz = 0;
-    memcpy(&sig, saved_hdr + pe_off, sizeof sig);
-    memcpy(&nsec, saved_hdr + pe_off + 6, sizeof nsec);
-    memcpy(&optsz, saved_hdr + pe_off + 20, sizeof optsz);
-    uint64_t sec_off = (uint64_t)pe_off + 24u + optsz;
-    if (sig != 0x4550u || optsz < 64u || (uint64_t)pe_off + 24u + 64u > sizeof saved_hdr) return;
-    uint32_t hdr_size = 0;
-    memcpy(&hdr_size, saved_hdr + pe_off + 24u + 60u, sizeof hdr_size);
-    size_t hdr_bound = std::min<size_t>(hdr_size, tt_main_module->size);
+    memcpy(&pe_off, main_base + 0x3C, sizeof pe_off);
+    if (main_base[0] != 'M' || main_base[1] != 'Z' || pe_off > img_size - 24u) return;
+    memcpy(&sig, main_base + pe_off, sizeof sig);
+    memcpy(&nsec, main_base + pe_off + 6u, sizeof nsec);
+    memcpy(&optsz, main_base + pe_off + 20u, sizeof optsz);
+    if (sig != 0x4550u || optsz < 64u || (uint64_t)pe_off + 24u + 64u > img_size) return;
+    memcpy(&sec_align, main_base + pe_off + 24u + 32u, sizeof sec_align);
+    memcpy(&hdr_size, main_base + pe_off + 24u + 60u, sizeof hdr_size);
+    const uint64_t sec_off = (uint64_t)pe_off + 24u + optsz;
+    const size_t hdr_bound = std::min<size_t>(hdr_size, img_size);
     if (!hdr_size || sec_off + 40ull * nsec > hdr_bound) return;
+
+    struct sec_desc { uint32_t vsz, va, raw, ptr, chars; };
+    std::vector<sec_desc> secs;
+    if (nsec && !tt::try_vec_grow(secs, nsec)) return;
+    size_t hdr_map_len = (hdr_bound + 0xFFFu) & ~0xFFFul;
     for (uint16_t i = 0; i < nsec; i++) {
-        uint32_t va = 0;
-        memcpy(&va, main_base + sec_off + 40u * i + 12u, sizeof va);
-        if (va < 0x1000u) return;
+        const uint8_t *sh = main_base + sec_off + 40u * i;
+        sec_desc s = {};
+        memcpy(&s.vsz, sh + 8, 4);
+        memcpy(&s.va, sh + 12, 4);
+        memcpy(&s.raw, sh + 16, 4);
+        memcpy(&s.ptr, sh + 20, 4);
+        memcpy(&s.chars, sh + 36, 4);
+        if (s.va < 0x1000u) return;
+        if (s.va < hdr_map_len) hdr_map_len = std::min<size_t>(hdr_map_len, (size_t)(s.va & ~0xFFFu));
+        secs.push_back(s);
     }
+    if (hdr_map_len < 0x1000u || hdr_map_len > img_size) return;
+
     int exe_fd = tt_open_eintr(tt_main_module->unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (exe_fd < 0) return;
     struct stat st = {};
     struct statvfs vs = {};
-    if (fstat(exe_fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0x40 &&
-        fstatvfs(exe_fd, &vs) == 0 && !(vs.f_flag & ST_NOEXEC)) {
-        void *p = nt_mmap(main_base, 0x1000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, 0);
-        if (p == main_base) {
-            memcpy(main_base, saved_hdr, sizeof saved_hdr);
-            mprotect(main_base, 0x1000u, PROT_READ);
+    if (fstat(exe_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0x40 ||
+        (uint64_t)st.st_size > (uint64_t)SIZE_MAX - 0xFFFu ||
+        fstatvfs(exe_fd, &vs) != 0 || (vs.f_flag & ST_NOEXEC)) {
+        close(exe_fd);
+        return;
+    }
+    const size_t fsize = (size_t)st.st_size;
+    const size_t fsize_pg = (fsize + 0xFFFu) & ~0xFFFul;
+    if (hdr_map_len > fsize_pg) { close(exe_fd); return; }
+
+    /* Raw-map the .exe read-only (bypassing EAC's libc!mmap hook) so we only snapshot pages that
+     * differ from disk (relocs/IAT/TLS/header) instead of copying a large game EXE into RAM. */
+    uint8_t *file_ro = (uint8_t *)syscall(SYS_mmap, (void *)nullptr, fsize, PROT_READ, MAP_PRIVATE, exe_fd, (off_t)0);
+    if (file_ro == MAP_FAILED) { close(exe_fd); return; }
+    struct RoGuard { uint8_t *p; size_t n; int fd; ~RoGuard() { munmap(p, n); close(fd); } } guard{ file_ro, fsize, exe_fd };
+
+    std::vector<uint8_t> pp, owner;
+    std::vector<int64_t> page_foff;
+    if (!tt::try_vec_grow(pp, npages) || !tt::try_vec_grow(owner, npages) || !tt::try_vec_grow(page_foff, npages))
+        return;
+    pp.assign(npages, 0);
+    owner.assign(npages, 0);
+    page_foff.assign(npages, -1);
+
+    const size_t hdr_pages = (hdr_bound + 0xFFFu) >> 12;
+    for (size_t p = 0; p < hdr_pages; p++) pp[p] |= 0x09u;
+    for (size_t p = 0; p < (hdr_map_len >> 12); p++) { owner[p] = 1u; page_foff[p] = (int64_t)(p << 12); }
+
+    struct map_sec { size_t va, len; off_t off; };
+    struct copy_sec { size_t va, off, len; };
+    std::vector<map_sec> mapped_secs;
+    std::vector<copy_sec> copied_secs;
+    for (const sec_desc &s : secs) {
+        size_t svs = s.vsz ? s.vsz : s.raw;
+        if (svs && s.va < img_size) {
+            size_t hi = svs > img_size - s.va ? img_size : s.va + svs;
+            size_t p0 = s.va >> 12, p1 = std::min<size_t>(npages, (hi + 0xFFFu) >> 12);
+            uint8_t mask = 0x08u;
+            if (s.chars & 0x40000000u) mask |= 0x01u;
+            if (s.chars & 0x80000000u) mask |= 0x02u;
+            if (s.chars & 0x20000000u) mask |= 0x04u;
+            for (size_t p = p0; p < p1; p++) pp[p] |= mask;
+        }
+        size_t foff = 0;
+        size_t clen = tt_pe_section_bytes(sec_align, s.vsz, s.va, s.raw, s.ptr, img_size, fsize, &foff);
+        if (!clen) continue;
+        if ((s.va & 0xFFFu) == 0 && (foff & 0xFFFu) == 0 && s.va >= hdr_map_len) {
+            size_t mlen = std::min<size_t>((clen + 0xFFFu) & ~0xFFFul, img_size - s.va);
+            mlen = std::min<size_t>(mlen, fsize_pg - foff);
+            size_t p0 = s.va >> 12, p1 = (s.va + mlen) >> 12;
+            bool overlap = false;
+            for (size_t p = p0; p < p1; p++) if (owner[p]) { overlap = true; break; }
+            if (!overlap && mlen) {
+                for (size_t p = p0; p < p1; p++) {
+                    owner[p] = 1u;
+                    page_foff[p] = (int64_t)(foff + ((p << 12) - s.va));
+                }
+                if (!tt::try_vec_grow(mapped_secs, mapped_secs.size() + 1)) return;
+                mapped_secs.push_back({ s.va, mlen, (off_t)foff });
+                continue;
+            }
+        }
+        if (!tt::try_vec_grow(copied_secs, copied_secs.size() + 1)) return;
+        copied_secs.push_back({ s.va, foff, clen });
+    }
+    for (const copy_sec &cs : copied_secs) {
+        size_t p0 = cs.va >> 12, p1 = std::min<size_t>(npages, (cs.va + cs.len + 0xFFFu) >> 12);
+        for (size_t p = p0; p < p1; p++) {
+            size_t rva = p << 12;
+            if (page_foff[p] == -1 && rva >= cs.va && rva + 0x1000u <= cs.va + cs.len)
+                page_foff[p] = (int64_t)(cs.off + (rva - cs.va));
+            else
+                page_foff[p] = -2;
+        }
+    }
+
+    auto page_prot = [](uint8_t mask) -> int {
+        if (!(mask & 0x08u)) return PROT_READ;
+        if (mask & 0x04u) return PROT_READ | PROT_EXEC;
+        if (mask & 0x03u) return PROT_READ;
+        return PROT_NONE;
+    };
+    auto apply_prots = [&]() {
+        for (size_t p = 0; p < npages; ) {
+            int prot = page_prot(pp[p]);
+            size_t q = p + 1;
+            while (q < npages && page_prot(pp[q]) == prot) q++;
+            uint8_t *start = main_base + (p << 12);
+            size_t len = (q - p) << 12;
+            if (prot & PROT_EXEC) __builtin___clear_cache((char *)start, (char *)start + len);
+            mprotect(start, len, prot);
+            p = q;
+        }
+    };
+
+    /* Snapshot pages that differ from the reconstructed file layout (making any PROT_NONE pages readable first). */
+    bool unlocked_none = false;
+    for (size_t p = 0; p < npages; ) {
+        if (page_prot(pp[p]) != PROT_NONE) { p++; continue; }
+        size_t q = p + 1;
+        while (q < npages && page_prot(pp[q]) == PROT_NONE) q++;
+        if (mprotect(main_base + (p << 12), (q - p) << 12, PROT_READ) != 0) {
+            if (unlocked_none) apply_prots();
+            return;
+        }
+        unlocked_none = true;
+        p = q;
+    }
+
+    struct diff_page { size_t rva; uint8_t bytes[0x1000]; };
+    std::vector<diff_page> diffs;
+    std::unique_ptr<uint8_t[]> exp_pg(new (std::nothrow) uint8_t[0x1000]);
+    if (!exp_pg) { if (unlocked_none) apply_prots(); return; }
+    for (size_t p = 0; p < npages; p++) {
+        size_t rva = p << 12;
+        const uint8_t *cur = main_base + rva;
+        int64_t fo = page_foff[p];
+        bool differs = false;
+        if (fo >= 0 && (size_t)fo + 0x1000u <= fsize) {
+            differs = memcmp(cur, file_ro + (size_t)fo, 0x1000u) != 0;
+        } else if (fo == -1) {
+            const uint64_t *w = (const uint64_t *)(const void *)cur;
+            uint64_t acc = 0;
+            for (size_t k = 0; k < 0x1000u / sizeof(uint64_t); k++) acc |= w[k];
+            differs = (acc != 0);
         } else {
-            if (p != MAP_FAILED) munmap(p, 0x1000u);
-            if ((void *)syscall(SYS_mmap, main_base, 0x1000u, PROT_READ | PROT_WRITE,
+            memset(exp_pg.get(), 0, 0x1000u);
+            if (owner[p]) {
+                size_t moff = 0;
+                if (rva < hdr_map_len) moff = rva;
+                else {
+                    for (const map_sec &ms : mapped_secs) {
+                        if (rva >= ms.va && rva < ms.va + ms.len) { moff = (size_t)ms.off + (rva - ms.va); break; }
+                    }
+                }
+                if (moff < fsize) memcpy(exp_pg.get(), file_ro + moff, std::min<size_t>(0x1000u, fsize - moff));
+            }
+            for (const copy_sec &cs : copied_secs) {
+                size_t lo = std::max(rva, cs.va), hi = std::min(rva + 0x1000u, cs.va + cs.len);
+                if (lo < hi) memcpy(exp_pg.get() + (lo - rva), file_ro + cs.off + (lo - cs.va), hi - lo);
+            }
+            differs = memcmp(cur, exp_pg.get(), 0x1000u) != 0;
+        }
+        if (differs) {
+            if (!tt::try_vec_grow(diffs, diffs.size() + 1)) {
+                if (unlocked_none) apply_prots();
+                return;
+            }
+            diffs.emplace_back();
+            diffs.back().rva = rva;
+            memcpy(diffs.back().bytes, cur, 0x1000u);
+        }
+    }
+
+    auto restore_anon_from_file = [&](size_t dst_rva, size_t len, size_t src_off) -> bool {
+        uint8_t *dst = main_base + dst_rva;
+        bool rw_ok = mprotect(dst, len, PROT_READ | PROT_WRITE) == 0 ||
+                     (void *)syscall(SYS_mmap, dst, len, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0) == (void *)dst;
+        if (!rw_ok) return false;
+        memset(dst, 0, len);
+        if (src_off < fsize) memcpy(dst, file_ro + src_off, std::min<size_t>(len, fsize - src_off));
+        return true;
+    };
+
+    bool unmapped = (syscall(SYS_munmap, main_base, img_size) == 0);
+    void *res = nt_mmap(main_base, img_size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | (unmapped ? MAP_FIXED_NOREPLACE : MAP_FIXED), -1, 0);
+    if (res != main_base) {
+        int e = (res == MAP_FAILED) ? errno : EEXIST;
+        if (res != MAP_FAILED) munmap(res, img_size);
+        if (unmapped && e == EEXIST) {
+            res = nt_mmap(main_base, img_size, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (res != main_base && res != MAP_FAILED) munmap(res, img_size);
+        }
+        if (res != main_base) {
+            if ((void *)syscall(SYS_mmap, main_base, img_size, PROT_READ | PROT_WRITE,
                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, (off_t)0) == (void *)main_base) {
-                memcpy(main_base, saved_hdr, sizeof saved_hdr);
-                mprotect(main_base, 0x1000u, PROT_READ);
+                memcpy(main_base, file_ro, std::min<size_t>(hdr_map_len, fsize));
+                for (const map_sec &ms : mapped_secs)
+                    if ((size_t)ms.off < fsize)
+                        memcpy(main_base + ms.va, file_ro + (size_t)ms.off, std::min<size_t>(ms.len, fsize - (size_t)ms.off));
+                for (const copy_sec &cs : copied_secs) memcpy(main_base + cs.va, file_ro + cs.off, cs.len);
+                for (const diff_page &dp : diffs) memcpy(main_base + dp.rva, dp.bytes, 0x1000u);
+                apply_prots();
+            } else if (!unmapped && unlocked_none) {
+                apply_prots();
+            }
+            return;
+        }
+    }
+
+    bool any_hole = false;
+    auto mark_hole = [&](size_t va, size_t len) {
+        any_hole = true;
+        for (size_t p = va >> 12, p1 = (va + len) >> 12; p < p1; p++) owner[p] = 2u;
+    };
+    void *hp = nt_mmap(main_base, hdr_map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, 0);
+    if (hp != main_base) {
+        if (hp != MAP_FAILED) munmap(hp, hdr_map_len);
+        if (!restore_anon_from_file(0, hdr_map_len, 0)) mark_hole(0, hdr_map_len);
+    }
+    for (const map_sec &ms : mapped_secs) {
+        void *sp = nt_mmap(main_base + ms.va, ms.len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, exe_fd, ms.off);
+        if (sp != main_base + ms.va) {
+            if (sp != MAP_FAILED) munmap(sp, ms.len);
+            if (!restore_anon_from_file(ms.va, ms.len, (size_t)ms.off)) mark_hole(ms.va, ms.len);
+        }
+    }
+    for (const copy_sec &cs : copied_secs) {
+        if (!any_hole) {
+            memcpy(main_base + cs.va, file_ro + cs.off, cs.len);
+        } else {
+            for (size_t cur = cs.va, end = cs.va + cs.len; cur < end; ) {
+                size_t next_pg = std::min(end, (cur + 0x1000u) & ~0xFFFul);
+                if (owner[cur >> 12] != 2u) memcpy(main_base + cur, file_ro + cs.off + (cur - cs.va), next_pg - cur);
+                cur = next_pg;
             }
         }
     }
-    close(exe_fd);
+    for (const diff_page &dp : diffs)
+        if (!any_hole || owner[dp.rva >> 12] != 2u) memcpy(main_base + dp.rva, dp.bytes, 0x1000u);
+    apply_prots();
 }
 #endif
 void tt_anticheat_name_process(const char *exe)   /* the original thread, once the main thread runs */
@@ -694,7 +925,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 *(DWORD *)(teb + 0x7F4) = orig_tid;
                 extern void tt_unixlib_preload_shim();
                 tt_unixlib_preload_shim();
-                replay_main_exe_header_via_ntdll();
+                replay_main_exe_via_ntdll();
             } else {
                 pthread_sigmask(SIG_SETMASK, &mask, NULL);
             }

@@ -606,29 +606,63 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     }
                 }
             }
-        } else if ((size_t)rl >= 4 && strncasecmp(linkbuf + (size_t)rl - 4, ".exe", 4) == 0 &&
-                   off == 0 && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE)) {
+        } else {
+            int p3 = __atomic_load_n(&v19_prctl3, __ATOMIC_ACQUIRE);
+            int armed = __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE);
             int fixed = (flags & (MAP_PRIVATE | MAP_FIXED)) == (MAP_PRIVATE | MAP_FIXED);
             int orig = syscall(SYS_gettid) == getpid();
-            int p3 = __atomic_load_n(&v19_prctl3, __ATOMIC_ACQUIRE);
             uintptr_t rx_lo = __atomic_load_n(&v19_ntso_rx_lo, __ATOMIC_ACQUIRE);
             uintptr_t rx_hi = __atomic_load_n(&v19_ntso_rx_hi, __ATOMIC_ACQUIRE);
             int caller_ntso = (rx_lo && retaddr >= rx_lo && retaddr < rx_hi) ? 1 : 0;
-            unsigned long gs = 0;
-            int gs_ok = 0;
-            if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs) == 0 && gs) {
-                uint64_t want_wid = (uint64_t)(4u * (uint32_t)syscall(SYS_gettid) + 4u);
-                if (*(unsigned long *)(gs + 0x30) == gs && *(unsigned long *)(gs + 0x60) != 0 &&
-                    *(const uint64_t *)(gs + 0x48) == want_wid &&
-                    *(const uint64_t *)(gs + 0x7E0) == want_wid &&
-                    *(const uint32_t *)(gs + 0x7F4) == (uint32_t)want_wid)
-                    gs_ok = 1;
-            }
-            if (fixed && orig && !p3 && caller_ntso && prot == (PROT_READ | PROT_WRITE)) {
-                __atomic_store_n(&v19_main_exe_hdr, 1, __ATOMIC_RELEASE);
-                char line[192];
-                snprintf(line, sizeof line, "V19_MAIN_EXE off=0x%lx len=0x%lx caller_ntso=%d prot=%d fixed=%d orig=%d p3=%d gs=%d\n",
-                         (unsigned long)off, (unsigned long)len, caller_ntso, prot, fixed, orig, p3, gs_ok);
+            int is_exe = ((size_t)rl >= 4 && strncasecmp(linkbuf + (size_t)rl - 4, ".exe", 4) == 0);
+            int is_dll = ((size_t)rl >= 4 && strncasecmp(linkbuf + (size_t)rl - 4, ".dll", 4) == 0);
+            int is_img = ((size_t)rl >= 4 && (strncasecmp(linkbuf + (size_t)rl - 4, ".img", 4) == 0 ||
+                                              strncasecmp(linkbuf + (size_t)rl - 4, ".new", 4) == 0));
+            if (is_exe && armed && fixed && orig && !p3 && caller_ntso && prot == (PROT_READ | PROT_WRITE)) {
+                uintptr_t res_addr = __atomic_load_n(&v19_res_addr, __ATOMIC_ACQUIRE);
+                size_t res_len = __atomic_load_n(&v19_res_len, __ATOMIC_ACQUIRE);
+                int res_ok = 0;
+                if (res_addr && __atomic_load_n(&v19_res_orig, __ATOMIC_ACQUIRE) &&
+                    !__atomic_load_n(&v19_res_p3, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&v19_res_noreplace, __ATOMIC_ACQUIRE)) {
+                    if (off == 0 && (uintptr_t)ret == res_addr && len >= 0x1000) {
+                        uint32_t pe_off = *(const uint32_t *)((const uint8_t *)ret + 0x3c);
+                        if (pe_off + 0x54u <= len) {
+                            uint32_t soi = *(const uint32_t *)((const uint8_t *)ret + pe_off + 0x50);
+                            if (soi && res_len == ((size_t)soi + 0xFFFu) / 0x1000u * 0x1000u) res_ok = 1;
+                        }
+                    } else if (off > 0 && (uintptr_t)ret >= res_addr &&
+                               (uintptr_t)ret - res_addr <= res_len &&
+                               len <= res_len - ((uintptr_t)ret - res_addr)) {
+                        res_ok = 1;
+                    }
+                }
+                if (off == 0) {
+                    unsigned long gs = 0;
+                    int gs_ok = 0;
+                    if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs) == 0 && gs) {
+                        uint64_t want_wid = (uint64_t)(4u * (uint32_t)syscall(SYS_gettid) + 4u);
+                        if (*(unsigned long *)(gs + 0x30) == gs && *(unsigned long *)(gs + 0x60) != 0 &&
+                            *(const uint64_t *)(gs + 0x48) == want_wid &&
+                            *(const uint64_t *)(gs + 0x7E0) == want_wid &&
+                            *(const uint32_t *)(gs + 0x7F4) == (uint32_t)want_wid)
+                            gs_ok = 1;
+                    }
+                    __atomic_store_n(&v19_main_exe_hdr, 1, __ATOMIC_RELEASE);
+                    char line[224];
+                    snprintf(line, sizeof line, "V19_MAIN_EXE off=0x%lx len=0x%lx res=%d caller_ntso=%d prot=%d fixed=%d orig=%d p3=%d gs=%d\n",
+                             (unsigned long)off, (unsigned long)len, res_ok, caller_ntso, prot, fixed, orig, p3, gs_ok);
+                    v19_log_line(logp, line);
+                } else {
+                    char line[224];
+                    snprintf(line, sizeof line, "V19_MAIN_EXE_SEC off=0x%lx len=0x%lx res=%d caller_ntso=%d prot=%d fixed=%d orig=%d p3=%d\n",
+                             (unsigned long)off, (unsigned long)len, res_ok, caller_ntso, prot, fixed, orig, p3);
+                    v19_log_line(logp, line);
+                }
+            } else if (!p3 && (is_img || is_dll || is_exe)) {
+                char line[640];
+                snprintf(line, sizeof line, "V19_PRE_P3_POLLUTION path=%s off=0x%lx len=0x%lx orig=%d caller_ntso=%d prot=%d fixed=%d\n",
+                         linkbuf, (unsigned long)off, (unsigned long)len, orig, caller_ntso, prot, fixed);
                 v19_log_line(logp, line);
             }
         }

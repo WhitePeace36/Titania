@@ -14,6 +14,14 @@
 
 extern WCHAR *tt_ldr_dup_win_path(const char *utf8);
 bool tt_loader_lock_held(void);   /* loader.cpp */
+#ifdef __x86_64__
+extern bool tt_anticheat_eos_game(void);     /* anticheat.cpp */
+extern bool tt_anticheat_game_named(void);   /* anticheat.cpp */
+static void *raw_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
+{
+    return (void *)syscall(SYS_mmap, addr, len, prot, flags, fd, off);
+}
+#endif
 
 /* ------------------------------------------------------------------ PE mapping */
 /* why a file is no module. The program itself: always. A DLL: with TITANIA_DEBUG, as its caller gets the error code and may try the
@@ -539,12 +547,17 @@ static int image_cache_map(const char *path, int src, const struct stat *st, con
         return th && !strcmp(th, "1") && tf && !strcmp(tf, "1");
     }();
     void *m;
+#ifdef __x86_64__
+    auto do_mmap = tt_anticheat_eos_game() ? raw_mmap : mmap;
+#else
+    auto do_mmap = mmap;
+#endif
     if (__builtin_expect(test_mapfail, 0)) { munmap(base, size); m = MAP_FAILED; }
-    else m = mmap(base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
+    else m = do_mmap(base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
     close(fd);
     if (m != base) {   /* failed MAP_FIXED may have unmapped [base, base+size): restore anonymous RW before caller memcpy */
         if (m != MAP_FAILED) munmap(m, size);
-        void *a = mmap(base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        void *a = do_mmap(base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
         if (a != base) {
             if (a != MAP_FAILED) munmap(a, size);
             return -1;
@@ -597,12 +610,21 @@ static void map_headers_from_file(int fd, const uint8_t *file, uint8_t *base, si
      * whole image (packers, hook libraries) would fail on the header pages (review 102 F3): keep the copy there */
     struct statvfs vs;
     if (fstatvfs(fd, &vs) || (vs.f_flag & ST_NOEXEC)) return;
+#ifdef __x86_64__
+    /* On EOS EAC game children, bypass hooked libc!mmap until TID==PID finishes PRCTL #3 + core DLLs. */
+    const bool bypass_hook = tt_anticheat_eos_game() && !tt_anticheat_game_named();
+    auto nt_mmap = bypass_hook ? nullptr : tt_unixlib_ntdll_mmap();
+    auto map_fn = bypass_hook ? raw_mmap : (nt_mmap ? nt_mmap : mmap);
+    auto fb_mmap = bypass_hook ? raw_mmap : mmap;
+#else
     auto nt_mmap = tt_unixlib_ntdll_mmap();
     auto map_fn = nt_mmap ? nt_mmap : mmap;
+    auto fb_mmap = mmap;
+#endif
     void *p = map_fn(base, hdr, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0);
     if (p != base) {   /* a failed MAP_FIXED may have unmapped the range already: the laid-out copy again */
         if (p != MAP_FAILED) munmap(p, hdr);
-        if (mmap(base, hdr, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base) memcpy(base, file, size_of_headers);
+        if (fb_mmap(base, hdr, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == base) memcpy(base, file, size_of_headers);
         return;
     }
     memset(base + size_of_headers, 0, hdr - size_of_headers);
@@ -807,7 +829,13 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
         image_status = (n >= 2 && h[0] == 'M' && h[1] == 'Z') ? (NTSTATUS)0xC000007B : not_pe_status(h, n > 0 ? (size_t)n : 0);
         return NULL;
     }
+#ifdef __x86_64__
+    uint8_t *file = (uint8_t *)(tt_anticheat_eos_game()
+        ? raw_mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0)
+        : mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0));
+#else
     uint8_t *file = ((uint8_t*)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0));
+#endif
     struct FdClose { int fd; ~FdClose() { close(fd); } } fd_guard{ fd };   /* open until the headers are mapped from it */
     if (file == MAP_FAILED) { *err = map_errno(errno); return NULL; }
     struct Unmap { uint8_t *p; size_t n; ~Unmap() { munmap(p, n); } } file_guard{ file, (size_t)st.st_size };
@@ -864,7 +892,13 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
         }
     }
     size_t hdr_len = std::min<size_t>(oh->SizeOfHeaders, (size_t)st.st_size);   /* the rest of SizeOfHeaders: zeros */
-    int cached = image_cache_map(path, fd, &st, file, base, size, hdr_len, secs.data(), (int)secs.size());
+#ifdef __x86_64__
+    /* Skip .img cache for the main EXE on EOS EAC games so VMAs back from the real .exe (replayed on TID==PID). */
+    const bool skip_imgcache = (!tt_main_module && tt_anticheat_eos_game());
+#else
+    const bool skip_imgcache = false;
+#endif
+    int cached = skip_imgcache ? 0 : image_cache_map(path, fd, &st, file, base, size, hdr_len, secs.data(), (int)secs.size());
     if (cached < 0) { tt_vm_unmap(base, size); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     if (!cached) {
         memcpy(base, file, hdr_len);
