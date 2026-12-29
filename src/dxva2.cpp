@@ -443,6 +443,7 @@ public:
         }
         if (!tt_probe_poke_copy(ppBuffer, &ptr, sizeof(ptr)) ||
             !tt_probe_poke_copy(pBufferSize, &sz, sizeof(sz))) {
+            (void)zero_out(ppBuffer);
             tt::ScopedLock l(lock_);
             bufs_[BufferType].locked = false;
             return E_POINTER;

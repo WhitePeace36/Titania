@@ -913,7 +913,9 @@ uint64_t path_data_size(const GpPath &p)
 template<class F> bool prefix_walk(const RTree &t, F f)
 {
     if (!t) return false;
-    std::vector<const RNode *> st{ t.get() };
+    std::vector<const RNode *> st;
+    if (!tt::try_vec_grow(st, 1)) return false;
+    st.push_back(t.get());
     size_t budget = RGNDATA_NODES;
     while (!st.empty()) {
         const RNode *n = st.back();
@@ -1002,9 +1004,9 @@ static WINAPI GpStatus tt_GdipGetRegionData(GpRegion *r, BYTE *buf, UINT size, U
     size_t cap = (size_t)std::min<uint64_t>(sz, 65536u);
     BYTE *chunk = (BYTE *)malloc(cap);
     if (!chunk) return OutOfMemory;
-    auto emit_body = [&](RgnWriter &w) {
+    auto emit_body = [&](RgnWriter &w) -> bool {
         w.u32(RGN_VERSION); w.u32(children);
-        prefix_walk(r->t, [&](const RNode *n) {
+        bool walked = prefix_walk(r->t, [&](const RNode *n) {
             if (!w.ok) return;
             switch (n->kind) {
             case RN_COMBINE: w.u32((DWORD)(!n->swapped ? n->op : n->op == CombineModeExclude ? CombineModeComplement :
@@ -1030,22 +1032,24 @@ static WINAPI GpStatus tt_GdipGetRegionData(GpRegion *r, BYTE *buf, UINT size, U
             }
             }
         });
+        if (!walked) return false;
         if (w.emit || w.hash) w.flush();
+        return true;
     };
     bool write_ok = true;
     if (sz <= 65536u) {
         RgnWriter w; w.chunk = chunk; w.cap = cap;
         w.u32((DWORD)sz - 8); w.u32(0);
-        emit_body(w);
+        if (!emit_body(w)) { free(chunk); return OutOfMemory; }
         DWORD crc = tt_crc32(chunk + 8, (size_t)sz - 8);
         memcpy(chunk + 4, &crc, 4);
         write_ok = tt_poke_copy(buf, chunk, (size_t)sz);
     } else {
         RgnWriter h; h.chunk = chunk; h.cap = cap; h.hash = true;
-        emit_body(h);
+        if (!emit_body(h)) { free(chunk); return OutOfMemory; }
         RgnWriter w; w.chunk = chunk; w.cap = cap; w.dst = buf; w.emit = true;
         w.u32((DWORD)sz - 8); w.u32(h.crc);
-        emit_body(w);
+        if (!emit_body(w)) { free(chunk); return OutOfMemory; }
         write_ok = w.ok;
     }
     free(chunk);
