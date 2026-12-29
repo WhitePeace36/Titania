@@ -1517,14 +1517,23 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             while (off + 4 <= dlen) {
                 const WCHAR *w = (const WCHAR *)(data + off);
                 size_t n = 0;
-                while ((off + n * 2 + 2) <= dlen && w[n]) n++;
+                while ((off + n * 2 + 2) <= dlen) {
+                    uint16_t ch = 0;
+                    if (!tt_peek_u16(&w[n], &ch)) return ST_ACCESS_VIOLATION;
+                    if (!ch) break;
+                    n++;
+                }
                 ULONG bytes = (ULONG)((n + 1) * 2);
                 if (off + bytes + 2 > dlen) break;
                 NTSTATUS r;
                 { tt::AppCall app; r = q.QueryRoutine(q.Name, 1, (void *)w, bytes, ctx, q.EntryContext); }
                 if (r != ST_SUCCESS && r != ST_BUFFER_TOO_SMALL) return r;
                 off += bytes;
-                if (off + 2 <= dlen && *(const WCHAR *)(data + off) == 0) break;
+                if (off + 2 <= dlen) {
+                    uint16_t next_ch = 0;
+                    if (!tt_peek_u16(data + off, &next_ch)) return ST_ACCESS_VIOLATION;
+                    if (next_ch == 0) break;
+                }
             }
         }
         return ST_SUCCESS;

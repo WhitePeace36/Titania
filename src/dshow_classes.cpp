@@ -7995,8 +7995,10 @@ public:
             tt_module *m = tt_load_library("ddraw.dll", nullptr);
             auto ddce = m ? (ddce_t)tt_get_proc_address(m, "DirectDrawCreateEx", 0) : nullptr;
             if (!ddce) return E_FAIL;
+            StackGuid dd7_iid(IID_IDirectDraw7_ds);
             IDD7_VMR *raw_dd = nullptr;
-            HRESULT hr = ddce(nullptr, (void **)&raw_dd, &IID_IDirectDraw7_ds, nullptr);
+            HRESULT hr;
+            { tt::AppCall ac; hr = ddce(nullptr, (void **)&raw_dd, &dd7_iid.g, nullptr); }
             if (hr < 0 || !raw_dd) return hr < 0 ? hr : E_FAIL;
             std::shared_ptr<IDD7_VMR> created = make_com_shared(raw_dd, false);
             created->SetCooperativeLevel(nullptr, 0x00000008 /* DDSCL_NORMAL */);
@@ -14982,11 +14984,19 @@ public:
                     if (ahr >= 0) {
                         IPin_ *tee_in = nullptr;
                         IPin_ *tee_out = nullptr;
-                        const WCHAR *want_pin = used_smart_tee_preview ? DSW("Preview") : DSW("Capture");
+                        WCHAR in_buf[16] = { 'I','n','p','u','t',0 };
+                        WCHAR want_buf[16] = {};
+                        const WCHAR *want_src = used_smart_tee_preview ? DSW("Preview") : DSW("Capture");
+                        for (size_t wi = 0; wi < 15 && want_src[wi]; ++wi) want_buf[wi] = want_src[wi];
+                        asm volatile("" : "+m"(in_buf), "+m"(want_buf));
                         bool ok_tee = false;
-                        if (tee->FindPin(DSW("Input"), &tee_in) >= 0 && tee_in) {
+                        HRESULT fhr_in = E_FAIL;
+                        if (tt_probe_com_slots(tee, { 11 })) { tt::AppCall app; fhr_in = tee->FindPin(in_buf, &tee_in); }
+                        if (fhr_in >= 0 && tee_in) {
                             refs.hold(tee_in, rel_com);
-                            if (tee->FindPin(want_pin, &tee_out) >= 0 && tee_out) {
+                            HRESULT fhr_out = E_FAIL;
+                            { tt::AppCall app; fhr_out = tee->FindPin(want_buf, &tee_out); }
+                            if (fhr_out >= 0 && tee_out) {
                                 refs.hold(tee_out, rel_com);
                                 HRESULT chr = E_FAIL;
                                 if (tt_probe_com_slots(g, { 11 })) { tt::AppCall app; chr = g->Connect(out_pin, tee_in); }
@@ -21155,9 +21165,19 @@ public:
         *pp = pl;
         return S_OK;
     }
-    HRESULT WINAPI getByGenre(BSTR v, IWMPPlaylist_ **pp) override { return getByAttribute((BSTR)DSW("Genre"), v, pp); }
-    HRESULT WINAPI getByAuthor(BSTR v, IWMPPlaylist_ **pp) override { return getByAttribute((BSTR)DSW("Author"), v, pp); }
-    HRESULT WINAPI getByAlbum(BSTR v, IWMPPlaylist_ **pp) override { return getByAttribute((BSTR)DSW("WM/AlbumTitle"), v, pp); }
+    HRESULT getByAttrLiteral(const char16_t *lit, size_t len, BSTR v, IWMPPlaylist_ **pp)
+    {
+        BSTR b = tt_SysAllocStringLen((const WCHAR *)lit, (UINT)len);
+        if (!b) return E_OUTOFMEMORY;
+        tt::UnwindUndo fb(b, [](void *p) { tt_SysFreeString((BSTR)p); });
+        HRESULT hr = getByAttribute(b, v, pp);
+        fb.end();
+        tt_SysFreeString(b);
+        return hr;
+    }
+    HRESULT WINAPI getByGenre(BSTR v, IWMPPlaylist_ **pp) override { return getByAttrLiteral(u"Genre", 5, v, pp); }
+    HRESULT WINAPI getByAuthor(BSTR v, IWMPPlaylist_ **pp) override { return getByAttrLiteral(u"Author", 6, v, pp); }
+    HRESULT WINAPI getByAlbum(BSTR v, IWMPPlaylist_ **pp) override { return getByAttrLiteral(u"WM/AlbumTitle", 13, v, pp); }
     HRESULT WINAPI getByAttribute(BSTR attr, BSTR val, IWMPPlaylist_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
