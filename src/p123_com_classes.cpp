@@ -421,6 +421,17 @@ struct UnwindBox {
     UnwindBox &operator=(const UnwindBox &) = delete;
 };
 
+struct UnwindBstr {
+    BSTR b_;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit UnwindBstr(BSTR b)
+        : b_(b), undo_(static_cast<void *>(b), [](void *q) { if (q) tt_SysFreeString(static_cast<BSTR>(q)); }) {}
+    __attribute__((always_inline)) ~UnwindBstr() { undo_.end(); if (b_) tt_SysFreeString(b_); }
+    BSTR get() const noexcept { return b_; }
+    UnwindBstr(const UnwindBstr &) = delete;
+    UnwindBstr &operator=(const UnwindBstr &) = delete;
+};
+
 template <typename T>
 static HRESULT p123_qi_guest(IUnknown *u, const GUID &iid, T **out)
 {
@@ -1060,6 +1071,80 @@ static bool probe_dispparams(const DISPPARAMS *dp)
     return true;
 }
 
+static bool snapshot_dispparams(const DISPPARAMS *p, DISPPARAMS *dp_out, VARIANT *args_out, UINT max_args)
+{
+    if (!p || !tt_probe_peek_copy(dp_out, p, sizeof(DISPPARAMS))) return false;
+    if (dp_out->cNamedArgs > dp_out->cArgs) return false;
+    if (dp_out->cArgs > 0) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)dp_out->cArgs, sizeof(VARIANT), &bytes) ||
+            !dp_out->rgvarg || !tt_mem_readable(dp_out->rgvarg, bytes))
+            return false;
+        if (dp_out->cArgs <= max_args && !tt_probe_peek_copy(args_out, dp_out->rgvarg, bytes))
+            return false;
+    }
+    if (dp_out->cNamedArgs > 0) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)dp_out->cNamedArgs, sizeof(DISPID), &bytes) ||
+            !dp_out->rgdispidNamedArgs || !tt_mem_readable(dp_out->rgdispidNamedArgs, bytes))
+            return false;
+    }
+    return true;
+}
+
+static bool peek_dp_arg(const DISPPARAMS &dp, const VARIANT *args, UINT max_args, UINT rev_idx, VARIANT *out)
+{
+    if (rev_idx >= dp.cArgs) { tt_VariantInit(out); return true; }
+    if (dp.cArgs <= max_args) { *out = args[rev_idx]; return true; }
+    return tt_probe_peek_copy(out, &dp.rgvarg[rev_idx], sizeof(VARIANT));
+}
+
+static HRESULT p123_publish_var(VARIANT *res, VARIANT *v)
+{
+    if (!res) { tt_VariantClear(v); return S_OK; }
+    if (!tt_probe_poke_copy(res, v, sizeof(VARIANT))) { tt_VariantClear(v); return E_POINTER; }
+    tt_VariantInit(v);
+    return S_OK;
+}
+
+static HRESULT p123_publish_bstr(VARIANT *res, BSTR b)
+{
+    if (!res) { tt_SysFreeString(b); return S_OK; }
+    VARIANT v; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = b;
+    if (!tt_probe_poke_copy(res, &v, sizeof(v))) { tt_SysFreeString(b); return E_POINTER; }
+    return S_OK;
+}
+
+static HRESULT p123_publish_disp(VARIANT *res, IDispatch *d)
+{
+    if (!res) { if (d) d->Release(); return S_OK; }
+    VARIANT v; tt_VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = d;
+    if (!tt_probe_poke_copy(res, &v, sizeof(v))) { if (d) d->Release(); return E_POINTER; }
+    return S_OK;
+}
+
+static HRESULT p123_publish_unk(VARIANT *res, IUnknown *u)
+{
+    if (!res) { if (u) u->Release(); return S_OK; }
+    VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = u;
+    if (!tt_probe_poke_copy(res, &v, sizeof(v))) { if (u) u->Release(); return E_POINTER; }
+    return S_OK;
+}
+
+static HRESULT p123_publish_i4(VARIANT *res, LONG val)
+{
+    if (!res) return S_OK;
+    VARIANT v; tt_VariantInit(&v); v.vt = VT_I4; v.lVal = val;
+    return tt_probe_poke_copy(res, &v, sizeof(v)) ? S_OK : E_POINTER;
+}
+
+static HRESULT p123_publish_bool(VARIANT *res, VARIANT_BOOL val)
+{
+    if (!res) return S_OK;
+    VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = val;
+    return tt_probe_poke_copy(res, &v, sizeof(v)) ? S_OK : E_POINTER;
+}
+
 /* Helper to build a 1-D SAFEARRAY of bytes (VT_UI1) */
 static HRESULT bytes_to_safearray_variant(const std::vector<uint8_t> &data, VARIANT *out)
 {
@@ -1131,7 +1216,11 @@ public:
     VariantEnumObj() = default;
     ~VariantEnumObj()
     {
-        for (VARIANT &v : items_) tt_VariantClear(&v);
+        while (!items_.empty()) {
+            VARIANT tv = items_.back();
+            items_.pop_back();
+            tt_VariantClear(&tv);
+        }
         pthread_mutex_destroy(&mu_);
     }
     void push_bstr(const std::u16string &s)
@@ -1165,15 +1254,11 @@ public:
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
     {
         if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
-        if (pCeltFetched) {
-            if (!tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
-            *pCeltFetched = 0;
-        }
-        if (celt > 0) {
-            size_t bytes = 0;
-            if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !rgVar || !tt_mem_writable(rgVar, bytes))
-                return E_POINTER;
-        }
+        if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
+        size_t bytes = 0;
+        if (celt > 0 && (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !rgVar || !tt_mem_writable(rgVar, bytes)))
+            return E_POINTER;
+        if (pCeltFetched && !p123_poke(pCeltFetched, (ULONG)0)) return E_POINTER;
         tt::SelfPin pin(this);
         size_t start = 0, take = 0;
         {
@@ -1183,38 +1268,66 @@ public:
             take = (size_t)celt < avail ? (size_t)celt : avail;
             pos_ += take;
         }
+        auto rollback_pos = [&]() {
+            tt::ScopedLock lk(mu_);
+            if (pos_ == start + take) pos_ = start;
+        };
         auto *tmp = new (std::nothrow) std::vector<VARIANT>();
         if (!tmp) {
-            { tt::ScopedLock lk(mu_); if (pos_ == start + take) pos_ = start; }
+            rollback_pos();
             return E_OUTOFMEMORY;
         }
+        /* Pop each element BEFORE tt_VariantClear so an SEH unwind inside guest Release() never double-clears it. */
         tt::UnwindUndo tmp_undo(tmp, [](void *p) {
             auto *v = static_cast<std::vector<VARIANT> *>(p);
-            for (VARIANT &tv : *v) tt_VariantClear(&tv);
+            while (!v->empty()) {
+                VARIANT tv = v->back();
+                v->pop_back();
+                tt_VariantClear(&tv);
+            }
             delete v;
         });
-        tmp->reserve(take);
+        if (take > 0 && !tt::try_vec_grow(*tmp, take)) {
+            tmp_undo.end();
+            delete tmp;
+            rollback_pos();
+            return E_OUTOFMEMORY;
+        }
+        if (take > 0) tmp->reserve(take);
         for (size_t i = 0; i < take; i++) {
             VARIANT v;
             tt_VariantInit(&v);
             HRESULT hr = tt_VariantCopy(&v, &items_[start + i]);
             if (hr < 0) {
-                for (VARIANT &tv : *tmp) tt_VariantClear(&tv);
+                rollback_pos();
+                while (!tmp->empty()) {
+                    VARIANT tv = tmp->back();
+                    tmp->pop_back();
+                    tt_VariantClear(&tv);
+                }
                 tmp_undo.end();
                 delete tmp;
-                { tt::ScopedLock lk(mu_); if (pos_ == start + take) pos_ = start; }
                 return hr;
             }
             tmp->push_back(v);
         }
-        bool ok = true;
-        size_t done = 0;
-        if (take > 0) ok = p123_poke_copy_done(rgVar, tmp->data(), take * sizeof(VARIANT), &done);
         ULONG fetched = (ULONG)take;
+        size_t done = 0;
+        bool ok = true;
+        if (take > 0 && !tt_mem_writable(rgVar, take * sizeof(VARIANT))) ok = false;
         if (ok && pCeltFetched && !p123_poke(pCeltFetched, fetched)) ok = false;
-        if (!ok) {
+        if (ok && take > 0 && !p123_poke_copy_done(rgVar, tmp->data(), take * sizeof(VARIANT), &done)) {
             if (done) p123_poke_zero(rgVar, done);
-            for (VARIANT &tv : *tmp) tt_VariantClear(&tv);
+            if (pCeltFetched) p123_poke(pCeltFetched, (ULONG)0);
+            ok = false;
+        }
+        if (!ok) {
+            rollback_pos();
+            while (!tmp->empty()) {
+                VARIANT tv = tmp->back();
+                tmp->pop_back();
+                tt_VariantClear(&tv);
+            }
             tmp_undo.end();
             delete tmp;
             return E_POINTER;
@@ -1250,16 +1363,17 @@ public:
         }
         c->pos_ = pos_snap;
         tt::UnwindUndo c_undo(c, [](void *p) { if (p) static_cast<VariantEnumObj *>(p)->Release(); });
-        bool ok = true;
-        for (const VARIANT &v : items_) {
+        bool ok = items_.empty() || tt::try_vec_grow(c->items_, items_.size());
+        if (ok && !items_.empty()) c->items_.reserve(items_.size());
+        for (size_t i = 0; ok && i < items_.size(); i++) {
             VARIANT copy;
             tt_VariantInit(&copy);
-            if (tt_VariantCopy(&copy, &v) < 0) { ok = false; break; }
+            if (tt_VariantCopy(&copy, &items_[i]) < 0) { ok = false; break; }
             c->items_.push_back(copy);
         }
         c_undo.end();
         if (!ok) { c->Release(); return E_OUTOFMEMORY; }
-        *ppEnum = c;
+        if (!p123_poke(ppEnum, static_cast<IEnumVARIANT_ *>(c))) { c->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -1684,50 +1798,56 @@ public:
         if (!rg || !tt_mem_readable(rg, sizeof(GUID))) return E_INVALIDARG;
         static constexpr GUID kIidNull{};
         if (memcmp(rg, &kIidNull, sizeof(GUID)) != 0) return DISP_E_UNKNOWNINTERFACE_;
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
 
         auto arg_at = [&](UINT idx) -> VARIANT {
             /* DISPPARAMS stores args in reverse order */
-            if (idx >= p->cArgs) { VARIANT v; tt_VariantInit(&v); return v; }
-            return p->rgvarg[p->cArgs - 1 - idx];
+            VARIANT v; tt_VariantInit(&v);
+            if (idx < dp.cArgs) peek_dp_arg(dp, args, 4, dp.cArgs - 1 - idx, &v);
+            return v;
         };
 
         switch (id) {
         case DISPID_WH_OPEN: {
-            if (p->cArgs < 2 || p->cArgs > 3) return DISP_E_BADPARAMCOUNT_;
-            std::u16string m, u;
-            if (variant_to_bstr(arg_at(0), &m) < 0 || variant_to_bstr(arg_at(1), &u) < 0) return DISP_E_TYPEMISMATCH;
-            BSTR bm = alloc_bstr_u16(m), bu = alloc_bstr_u16(u);
-            VARIANT async_v = arg_at(2);
-            HRESULT hr = Open(bm, bu, async_v);
-            tt_SysFreeString(bm); tt_SysFreeString(bu);
-            return hr;
+            if (dp.cArgs < 2 || dp.cArgs > 3) return DISP_E_BADPARAMCOUNT_;
+            UnwindBox<std::pair<std::u16string, std::u16string>> strs(new (std::nothrow) std::pair<std::u16string, std::u16string>());
+            if (!strs) return E_OUTOFMEMORY;
+            if (variant_to_bstr(arg_at(0), &strs->first) < 0 || variant_to_bstr(arg_at(1), &strs->second) < 0)
+                return DISP_E_TYPEMISMATCH;
+            UnwindBstr bm(alloc_bstr_u16(strs->first));
+            UnwindBstr bu(alloc_bstr_u16(strs->second));
+            return Open(bm.get(), bu.get(), arg_at(2));
         }
         case DISPID_WH_SETREQUESTHEADER: {
-            if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-            std::u16string k, v;
-            if (variant_to_bstr(arg_at(0), &k) < 0 || variant_to_bstr(arg_at(1), &v) < 0) return DISP_E_TYPEMISMATCH;
-            BSTR bk = alloc_bstr_u16(k), bv = alloc_bstr_u16(v);
+            if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+            UnwindBox<std::pair<std::u16string, std::u16string>> kv(new (std::nothrow) std::pair<std::u16string, std::u16string>());
+            if (!kv) return E_OUTOFMEMORY;
+            if (variant_to_bstr(arg_at(0), &kv->first) < 0 || variant_to_bstr(arg_at(1), &kv->second) < 0)
+                return DISP_E_TYPEMISMATCH;
+            BSTR bk = alloc_bstr_u16(kv->first), bv = alloc_bstr_u16(kv->second);
             HRESULT hr = SetRequestHeader(bk, bv);
             tt_SysFreeString(bk); tt_SysFreeString(bv);
             return hr;
         }
         case DISPID_WH_GETRESPONSEHEADER: {
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string k;
             if (variant_to_bstr(arg_at(0), &k) < 0) return DISP_E_TYPEMISMATCH;
             BSTR bk = alloc_bstr_u16(k), bv = nullptr;
             HRESULT hr = GetResponseHeader(bk, &bv);
             tt_SysFreeString(bk);
-            if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = bv; } else tt_SysFreeString(bv);
+            if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, bv); if (phr < 0) return phr; } else tt_SysFreeString(bv);
             return hr;
         }
         case DISPID_WH_GETALLRESPONSEHEADERS: {
             BSTR b = nullptr;
             HRESULT hr = GetAllResponseHeaders(&b);
-            if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b);
+            if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b);
             return hr;
         }
         case DISPID_WH_SEND: {
@@ -1737,66 +1857,73 @@ public:
         case DISPID_WH_STATUS: {
             LONG st = 0;
             HRESULT hr = get_Status(&st);
-            if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = st; }
+            if (hr >= 0) { HRESULT phr = p123_publish_i4(res, st); if (phr < 0) return phr; }
             return hr;
         }
         case DISPID_WH_STATUSTEXT: {
             BSTR b = nullptr;
             HRESULT hr = get_StatusText(&b);
-            if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b);
+            if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b);
             return hr;
         }
         case DISPID_WH_RESPONSETEXT: {
             BSTR b = nullptr;
             HRESULT hr = get_ResponseText(&b);
-            if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b);
+            if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b);
             return hr;
         }
         case DISPID_WH_RESPONSEBODY: {
             VARIANT v; tt_VariantInit(&v);
             HRESULT hr = get_ResponseBody(&v);
-            if (hr >= 0 && res) *res = v; else tt_VariantClear(&v);
+            if (hr >= 0) { HRESULT phr = p123_publish_var(res, &v); if (phr < 0) return phr; } else tt_VariantClear(&v);
             return hr;
         }
         case DISPID_WH_RESPONSESTREAM: {
             VARIANT v; tt_VariantInit(&v);
             HRESULT hr = get_ResponseStream(&v);
-            if (hr >= 0 && res) *res = v; else tt_VariantClear(&v);
+            if (hr >= 0) { HRESULT phr = p123_publish_var(res, &v); if (phr < 0) return phr; } else tt_VariantClear(&v);
             return hr;
         }
         case DISPID_WH_OPTION: {
             if (flags & (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_)) {
-                if (p->cArgs < 1) return DISP_E_PARAMNOTFOUND_;
+                if (dp.cArgs < 1) return DISP_E_PARAMNOTFOUND_;
+                VARIANT a0;
+                if (!peek_dp_arg(dp, args, 4, dp.cArgs - 1, &a0)) return E_INVALIDARG;
                 LONG opt = 0;
-                if (variant_to_long(p->rgvarg[p->cArgs - 1], &opt) < 0) return DISP_E_TYPEMISMATCH;
+                if (variant_to_long(a0, &opt) < 0) return DISP_E_TYPEMISMATCH;
                 VARIANT v; tt_VariantInit(&v);
                 HRESULT hr = get_Option(opt, &v);
-                if (hr >= 0 && res) *res = v; else tt_VariantClear(&v);
+                if (hr >= 0) { HRESULT phr = p123_publish_var(res, &v); if (phr < 0) return phr; } else tt_VariantClear(&v);
                 return hr;
             }
             if (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
-                if (p->cArgs < 1) return DISP_E_PARAMNOTFOUND_;
+                if (dp.cArgs < 1) return DISP_E_PARAMNOTFOUND_;
+                VARIANT a_opt, a_val;
+                if (!peek_dp_arg(dp, args, 4, dp.cArgs - 1, &a_opt)) return E_INVALIDARG;
+                if (dp.cArgs >= 2 && !peek_dp_arg(dp, args, 4, 0, &a_val)) return E_INVALIDARG;
                 LONG opt = 0;
-                if (variant_to_long(p->rgvarg[p->cArgs - 1], &opt) < 0) return DISP_E_TYPEMISMATCH;
-                if (p->cArgs < 2) return DISP_E_PARAMNOTFOUND_;
-                return put_Option(opt, p->rgvarg[0]);
+                if (variant_to_long(a_opt, &opt) < 0) return DISP_E_TYPEMISMATCH;
+                if (dp.cArgs < 2) return DISP_E_PARAMNOTFOUND_;
+                return put_Option(opt, a_val);
             }
             return S_OK;
         }
         case DISPID_WH_ABORT:
             return Abort();
         case DISPID_WH_SETPROXY: {
-            if (p->cArgs < 1 || p->cArgs > 3) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs < 1 || dp.cArgs > 3) return DISP_E_BADPARAMCOUNT_;
             LONG ps = 0;
             if (variant_to_long(arg_at(0), &ps) < 0) return DISP_E_TYPEMISMATCH;
             return SetProxy(ps, arg_at(1), arg_at(2));
         }
         case DISPID_WH_SETCREDENTIALS: {
-            if (p->cArgs != 3) return DISP_E_BADPARAMCOUNT_;
-            std::u16string u, pw; LONG fl = 0;
-            if (variant_to_bstr(arg_at(0), &u) < 0 || variant_to_bstr(arg_at(1), &pw) < 0 ||
+            if (dp.cArgs != 3) return DISP_E_BADPARAMCOUNT_;
+            UnwindBox<std::pair<std::u16string, std::u16string>> up(new (std::nothrow) std::pair<std::u16string, std::u16string>());
+            if (!up) return E_OUTOFMEMORY;
+            LONG fl = 0;
+            if (variant_to_bstr(arg_at(0), &up->first) < 0 || variant_to_bstr(arg_at(1), &up->second) < 0 ||
                 variant_to_long(arg_at(2), &fl) < 0) return DISP_E_TYPEMISMATCH;
-            BSTR bu = alloc_bstr_u16(u), bp = alloc_bstr_u16(pw);
+            BSTR bu = alloc_bstr_u16(up->first), bp = alloc_bstr_u16(up->second);
             HRESULT hr = SetCredentials(bu, bp, fl);
             tt_SysFreeString(bu); tt_SysFreeString(bp);
             return hr;
@@ -1804,11 +1931,11 @@ public:
         case DISPID_WH_WAITFORRESPONSE: {
             VARIANT_BOOL ok = VARIANT_FALSE;
             HRESULT hr = WaitForResponse(arg_at(0), &ok);
-            if (hr >= 0 && res) { res->vt = VT_BOOL; res->boolVal = ok; }
+            if (hr >= 0) { HRESULT phr = p123_publish_bool(res, ok); if (phr < 0) return phr; }
             return hr;
         }
         case DISPID_WH_SETTIMEOUTS: {
-            if (p->cArgs != 4) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 4) return DISP_E_BADPARAMCOUNT_;
             LONG t0 = 0, t1 = 0, t2 = 0, t3 = 0;
             if (variant_to_long(arg_at(0), &t0) < 0 || variant_to_long(arg_at(1), &t1) < 0 ||
                 variant_to_long(arg_at(2), &t2) < 0 || variant_to_long(arg_at(3), &t3) < 0)
@@ -1816,7 +1943,7 @@ public:
             return SetTimeouts(t0, t1, t2, t3);
         }
         case DISPID_WH_SETCLIENTCERTIFICATE: {
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string c;
             if (variant_to_bstr(arg_at(0), &c) < 0) return DISP_E_TYPEMISMATCH;
             BSTR bc = alloc_bstr_u16(c);
@@ -1825,7 +1952,7 @@ public:
             return hr;
         }
         case DISPID_WH_SETAUTOLOGONPOLICY: {
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             LONG pol = 0;
             if (variant_to_long(arg_at(0), &pol) < 0) return DISP_E_TYPEMISMATCH;
             return SetAutoLogonPolicy(pol);
@@ -1839,15 +1966,18 @@ public:
     HRESULT WINAPI SetProxy(LONG proxy_setting, VARIANT proxy_server, VARIANT bypass_list) override
     {
         if (proxy_setting < 0 || proxy_setting > 2) return E_INVALIDARG;
+        tt::SelfPin pin(this);
         VARIANT ps_u, bl_u;
         if (unwrap_variant_value(proxy_server, &ps_u) < 0) return E_INVALIDARG;
         if (unwrap_variant_value(bypass_list, &bl_u) < 0) return E_INVALIDARG;
-        std::u16string ps, bl;
-        if (!is_wh_optional_missing(ps_u) && variant_to_bstr(ps_u, &ps) < 0) return E_INVALIDARG;
+        UnwindBox<std::u16string> ps(new (std::nothrow) std::u16string());
+        if (!ps) return E_OUTOFMEMORY;
+        std::u16string bl;
+        if (!is_wh_optional_missing(ps_u) && variant_to_bstr(ps_u, &*ps) < 0) return E_INVALIDARG;
         if (!is_wh_optional_missing(bl_u) && variant_to_bstr(bl_u, &bl) < 0) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
         proxy_setting_ = proxy_setting;
-        proxy_server_ = std::move(ps);
+        proxy_server_ = std::move(*ps);
         bypass_list_ = std::move(bl);
         return S_OK;
     }
@@ -1872,9 +2002,11 @@ public:
     HRESULT WINAPI Open(BSTR method, BSTR url, VARIANT async) override
     {
         if (!method || !url) return E_INVALIDARG;
-        std::u16string m, u;
-        if (!safe_read_wstr(method, &m) || !safe_read_wstr(url, &u)) return E_INVALIDARG;
-        if (m.empty() || u.empty()) return E_INVALIDARG;
+        tt::SelfPin pin(this);
+        UnwindBox<std::pair<std::u16string, std::u16string>> mu_s(new (std::nothrow) std::pair<std::u16string, std::u16string>());
+        if (!mu_s) return E_OUTOFMEMORY;
+        if (!safe_read_wstr(method, &mu_s->first) || !safe_read_wstr(url, &mu_s->second)) return E_INVALIDARG;
+        if (mu_s->first.empty() || mu_s->second.empty()) return E_INVALIDARG;
         bool is_async = false;
         VARIANT async_u;
         if (unwrap_variant_value(async, &async_u) < 0) return E_INVALIDARG;
@@ -1887,8 +2019,8 @@ public:
             old_hs = active_handles_;
             active_handles_ = nullptr;
             gen_++;
-            method_ = std::move(m);
-            url_ = std::move(u);
+            method_ = std::move(mu_s->first);
+            url_ = std::move(mu_s->second);
             async_ = is_async;
             req_headers_.clear();
             status_ = 0;
@@ -2441,6 +2573,7 @@ public:
     HRESULT WINAPI put_Option(LONG option, VARIANT value) override
     {
         if (option == WH_REQOPT_URL) return E_INVALIDARG; /* URL is read-only */
+        tt::SelfPin pin(this);
         std::u16string s;
         LONG lv = 0;
         bool bv = false;
@@ -3345,49 +3478,50 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
         switch (id) {
         case 1:
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-                std::u16string s; if (variant_to_bstr(p->rgvarg[0], &s) < 0) return DISP_E_TYPEMISMATCH;
+                if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+                std::u16string s; if (variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
                 BSTR b = alloc_bstr_u16(s); HRESULT hr = put_tagName(b); tt_SysFreeString(b); return hr;
             }
-            { BSTR b = nullptr; HRESULT hr = get_tagName(&b); if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return hr; }
+            { BSTR b = nullptr; HRESULT hr = get_tagName(&b); if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b); return hr; }
         case 2:
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-                std::u16string s; if (variant_to_bstr(p->rgvarg[0], &s) < 0) return DISP_E_TYPEMISMATCH;
+                if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+                std::u16string s; if (variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
                 BSTR b = alloc_bstr_u16(s); HRESULT hr = put_text(b); tt_SysFreeString(b); return hr;
             }
-            { BSTR b = nullptr; HRESULT hr = get_text(&b); if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return hr; }
+            { BSTR b = nullptr; HRESULT hr = get_text(&b); if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b); return hr; }
         case 3:
-            { LONG t = 0; HRESULT hr = get_type(&t); if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = t; } return hr; }
+            { LONG t = 0; HRESULT hr = get_type(&t); if (hr >= 0) { HRESULT phr = p123_publish_i4(res, t); if (phr < 0) return phr; } return hr; }
         case 4:
-            { IXMLElementCollection_ *c = nullptr; HRESULT hr = get_children(&c); if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = c; } else if (c) c->Release(); return hr; }
+            { IXMLElementCollection_ *c = nullptr; HRESULT hr = get_children(&c); if (hr >= 0) { HRESULT phr = p123_publish_disp(res, c); if (phr < 0) return phr; } else if (c) c->Release(); return hr; }
         case 5: {
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            std::u16string s; if (variant_to_bstr(p->rgvarg[0], &s) < 0) return DISP_E_TYPEMISMATCH;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            std::u16string s; if (variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
             BSTR b = alloc_bstr_u16(s);
             VARIANT outv; tt_VariantInit(&outv);
             HRESULT hr = getAttribute(b, &outv);
             tt_SysFreeString(b);
-            if (hr >= 0 && res) *res = outv; else tt_VariantClear(&outv);
+            if (hr >= 0) { HRESULT phr = p123_publish_var(res, &outv); if (phr < 0) return phr; } else tt_VariantClear(&outv);
             return hr;
         }
         case 6: {
-            if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-            std::u16string s; if (variant_to_bstr(p->rgvarg[1], &s) < 0) return DISP_E_TYPEMISMATCH;
-            BSTR b = alloc_bstr_u16(s);
-            HRESULT hr = setAttribute(b, p->rgvarg[0]);
-            tt_SysFreeString(b);
-            return hr;
+            if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+            std::u16string s; if (variant_to_bstr(args[1], &s) < 0) return DISP_E_TYPEMISMATCH;
+            UnwindBstr b(alloc_bstr_u16(s));
+            return setAttribute(b.get(), args[0]);
         }
         case 7: {
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            std::u16string s; if (variant_to_bstr(p->rgvarg[0], &s) < 0) return DISP_E_TYPEMISMATCH;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            std::u16string s; if (variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
             BSTR b = alloc_bstr_u16(s);
             HRESULT hr = removeAttribute(b);
             tt_SysFreeString(b);
@@ -3434,16 +3568,19 @@ public:
     HRESULT WINAPI setAttribute(BSTR strPropertyName, VARIANT PropertyValue) override
     {
         if (!strPropertyName) return E_INVALIDARG;
-        std::u16string k, v;
-        if (!safe_read_wstr(strPropertyName, &k) || k.empty()) return E_INVALIDARG;
+        tt::SelfPin pin(this);
+        UnwindBox<std::u16string> k(new (std::nothrow) std::u16string());
+        if (!k) return E_OUTOFMEMORY;
+        if (!safe_read_wstr(strPropertyName, &*k) || k->empty()) return E_INVALIDARG;
+        std::u16string v;
         if (variant_to_bstr(PropertyValue, &v) < 0) return E_INVALIDARG;
         tt::ScopedLock lk(node_->mu);
-        std::u16string ku = ascii_upper_u16(k);
+        std::u16string ku = ascii_upper_u16(*k);
         for (auto &kv : node_->attrs) {
             if (ascii_upper_u16(kv.first) == ku) { kv.second = std::move(v); return S_OK; }
         }
-        node_->attr_order.push_back(k);
-        node_->attrs[k] = std::move(v);
+        node_->attr_order.push_back(*k);
+        node_->attrs[*k] = std::move(v);
         return S_OK;
     }
     HRESULT WINAPI getAttribute(BSTR strPropertyName, VARIANT *PropertyValue) override
@@ -3623,18 +3760,19 @@ public:
     {
         if (!ppDisp || !tt_mem_writable(ppDisp, sizeof(void *))) return E_POINTER;
         *ppDisp = nullptr;
-        auto snap = elem_->snapshot_attrs();
+        tt::SelfPin pin(this);
         VARIANT v1;
         if (unwrap_variant_value(var1, &v1) < 0) return E_INVALIDARG;
         if (v1.vt == VT_BSTR) {
             std::u16string name;
             if (!safe_read_wstr(v1.bstrVal, &name)) return E_INVALIDARG;
+            auto snap = elem_->snapshot_attrs();
             std::u16string nu = ascii_upper_u16(name);
             for (const auto &kv : snap) {
                 if (kv.first == nu) {
                     auto *a = new (std::nothrow) XmlAttrObj(kv.first, kv.second);
                     if (!a) return E_OUTOFMEMORY;
-                    *ppDisp = a;
+                    if (!p123_poke(ppDisp, static_cast<IDispatch *>(a))) { a->Release(); return E_POINTER; }
                     return S_OK;
                 }
             }
@@ -3643,10 +3781,11 @@ public:
         LONG idx = 0;
         if (variant_to_long(v1, &idx) < 0) return E_INVALIDARG;
         if (idx < 0) return E_INVALIDARG;
+        auto snap = elem_->snapshot_attrs();
         if ((size_t)idx >= snap.size()) return E_FAIL;
         auto *a = new (std::nothrow) XmlAttrObj(snap[(size_t)idx].first, snap[(size_t)idx].second);
         if (!a) return E_OUTOFMEMORY;
-        *ppDisp = a;
+        if (!p123_poke(ppDisp, static_cast<IDispatch *>(a))) { a->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -3668,32 +3807,48 @@ static HRESULT xml_enum_next_impl(const std::shared_ptr<XmlNode> &parent, pthrea
     if (celt > 1 && !pFetched) return E_INVALIDARG;
     if (pFetched) {
         if (!tt_mem_writable(pFetched, sizeof(ULONG))) return E_POINTER;
-        *pFetched = 0;
+        if (!p123_poke(pFetched, (ULONG)0)) return E_POINTER;
     }
-    if (celt > 0) {
-        size_t bytes = 0;
-        if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !rgVar || !tt_mem_writable(rgVar, bytes))
-            return E_POINTER;
-    }
+    size_t bytes = 0;
+    if (celt > 0 && (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !rgVar || !tt_mem_writable(rgVar, bytes)))
+        return E_POINTER;
     std::vector<std::shared_ptr<XmlNode>> snap = parent ? parent->snapshot_children() : std::vector<std::shared_ptr<XmlNode>>();
-    size_t cur = 0;
-    { tt::ScopedLock lk(*mu); cur = *pos; }
-    ULONG got = 0;
-    for (ULONG i = 0; i < celt; i++) {
-        tt_VariantInit(&rgVar[i]);
-        if (cur >= snap.size()) break;
-        auto *el = new (std::nothrow) XmlElemObj(snap[cur]);
+    size_t start = 0, take = 0;
+    {
+        tt::ScopedLock lk(*mu);
+        start = *pos;
+        size_t avail = start < snap.size() ? snap.size() - start : 0;
+        take = (size_t)celt < avail ? (size_t)celt : avail;
+    }
+    std::vector<VARIANT> tmp;
+    if (take > 0 && !tt::try_vec_grow(tmp, take)) return E_OUTOFMEMORY;
+    if (take > 0) tmp.reserve(take);
+    for (size_t i = 0; i < take; i++) {
+        auto *el = new (std::nothrow) XmlElemObj(snap[start + i]);
         if (!el) {
-            for (ULONG j = 0; j < got; j++) tt_VariantClear(&rgVar[j]);
+            for (VARIANT &tv : tmp) tt_VariantClear(&tv);
             return E_OUTOFMEMORY;
         }
-        rgVar[i].vt = VT_DISPATCH;
-        rgVar[i].pdispVal = el;
-        cur++;
-        got++;
+        VARIANT v; tt_VariantInit(&v);
+        v.vt = VT_DISPATCH;
+        v.pdispVal = el;
+        tmp.push_back(v);
     }
-    { tt::ScopedLock lk(*mu); *pos = cur; }
-    if (pFetched) *pFetched = got;
+    ULONG got = (ULONG)tmp.size();
+    bool ok = true;
+    size_t done = 0;
+    if (got > 0 && !tt_mem_writable(rgVar, got * sizeof(VARIANT))) ok = false;
+    if (ok && pFetched && !p123_poke(pFetched, got)) ok = false;
+    if (ok && got > 0 && !p123_poke_copy_done(rgVar, tmp.data(), got * sizeof(VARIANT), &done)) {
+        if (done) p123_poke_zero(rgVar, done);
+        if (pFetched) p123_poke(pFetched, (ULONG)0);
+        ok = false;
+    }
+    if (!ok) {
+        for (VARIANT &tv : tmp) tt_VariantClear(&tv);
+        return E_POINTER;
+    }
+    { tt::ScopedLock lk(*mu); *pos = start + got; }
     return (got == celt) ? S_OK : S_FALSE;
 }
 
@@ -3746,16 +3901,18 @@ HRESULT WINAPI XmlElemCollectionObj::item(VARIANT var1, VARIANT var2, IDispatch 
     if (!ppDisp) return E_INVALIDARG;
     if (!tt_mem_writable(ppDisp, sizeof(void *))) return E_POINTER;
     *ppDisp = nullptr;
+    tt::SelfPin pin(this);
     VARIANT v1;
     if (unwrap_variant_value(var1, &v1) < 0) return E_INVALIDARG;
-    auto snap = parent_ ? parent_->snapshot_children() : std::vector<std::shared_ptr<XmlNode>>();
     if (v1.vt == VT_BSTR) {
-        std::u16string name;
-        if (!safe_read_wstr(v1.bstrVal, &name)) return E_INVALIDARG;
+        UnwindBox<std::u16string> name(new (std::nothrow) std::u16string());
+        if (!name) return E_OUTOFMEMORY;
+        if (!safe_read_wstr(v1.bstrVal, &*name)) return E_INVALIDARG;
         LONG idx = 0;
         if (!is_optional_missing(var2) && variant_to_long(var2, &idx) < 0) return E_INVALIDARG;
         if (idx < 0) return E_INVALIDARG;
-        std::string nl = ascii_lower(tt_u16_to_utf8(name));
+        auto snap = parent_ ? parent_->snapshot_children() : std::vector<std::shared_ptr<XmlNode>>();
+        std::string nl = ascii_lower(tt_u16_to_utf8(*name));
         std::vector<std::shared_ptr<XmlNode>> matches;
         for (const auto &e : snap) {
             if (ascii_lower(tt_u16_to_utf8(e->tag_copy())) == nl) matches.push_back(e);
@@ -3763,15 +3920,16 @@ HRESULT WINAPI XmlElemCollectionObj::item(VARIANT var1, VARIANT var2, IDispatch 
         if ((size_t)idx >= matches.size()) return E_FAIL;
         auto *w = new (std::nothrow) XmlElemObj(matches[(size_t)idx]);
         if (!w) return E_OUTOFMEMORY;
-        *ppDisp = w;
+        if (!p123_poke(ppDisp, static_cast<IDispatch *>(w))) { w->Release(); return E_POINTER; }
         return S_OK;
     }
     LONG idx = 0;
     if (variant_to_long(v1, &idx) < 0 || idx < 0) return E_INVALIDARG;
+    auto snap = parent_ ? parent_->snapshot_children() : std::vector<std::shared_ptr<XmlNode>>();
     if ((size_t)idx >= snap.size()) return E_FAIL;
     auto *w = new (std::nothrow) XmlElemObj(snap[(size_t)idx]);
     if (!w) return E_OUTOFMEMORY;
-    *ppDisp = w;
+    if (!p123_poke(ppDisp, static_cast<IDispatch *>(w))) { w->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -4335,48 +4493,51 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
         switch (id) {
         case 1: {
             IXMLElement_ *e = nullptr;
             HRESULT hr = get_root(&e);
-            if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = e; } else if (e) e->Release();
+            if (hr >= 0) { HRESULT phr = p123_publish_disp(res, e); if (phr < 0) return phr; } else if (e) e->Release();
             return hr;
         }
         case 2:
-            { BSTR b = nullptr; HRESULT hr = get_fileSize(&b); if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return hr; }
+            { BSTR b = nullptr; HRESULT hr = get_fileSize(&b); if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b); return hr; }
         case 3:
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-                std::u16string s; if (variant_to_bstr(p->rgvarg[0], &s) < 0) return DISP_E_TYPEMISMATCH;
+                if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+                std::u16string s; if (variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
                 BSTR b = alloc_bstr_u16(s); HRESULT hr = put_URL(b); tt_SysFreeString(b); return hr;
             }
-            { BSTR b = nullptr; HRESULT hr = get_URL(&b); if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return hr; }
+            { BSTR b = nullptr; HRESULT hr = get_URL(&b); if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b); return hr; }
         case 4:
-            { BSTR b = nullptr; HRESULT hr = get_mimeType(&b); if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return hr; }
+            { BSTR b = nullptr; HRESULT hr = get_mimeType(&b); if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b); return hr; }
         case 5:
-            { LONG rs = 0; HRESULT hr = get_readyState(&rs); if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = rs; } return hr; }
+            { LONG rs = 0; HRESULT hr = get_readyState(&rs); if (hr >= 0) { HRESULT phr = p123_publish_i4(res, rs); if (phr < 0) return phr; } return hr; }
         case 6:
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-                std::u16string s; if (variant_to_bstr(p->rgvarg[0], &s) < 0) return DISP_E_TYPEMISMATCH;
+                if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+                std::u16string s; if (variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
                 BSTR b = alloc_bstr_u16(s); HRESULT hr = put_charset(b); tt_SysFreeString(b); return hr;
             }
-            { BSTR b = nullptr; HRESULT hr = get_charset(&b); if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return hr; }
+            { BSTR b = nullptr; HRESULT hr = get_charset(&b); if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b); return hr; }
         case 7:
-            { BSTR b = nullptr; HRESULT hr = get_version(&b); if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return hr; }
+            { BSTR b = nullptr; HRESULT hr = get_version(&b); if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b); return hr; }
         case 8:
-            { BSTR b = nullptr; HRESULT hr = get_doctype(&b); if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); return hr; }
+            { BSTR b = nullptr; HRESULT hr = get_doctype(&b); if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b); return hr; }
         case 9: {
-            if (p->cArgs < 1 || p->cArgs > 2) return DISP_E_BADPARAMCOUNT_;
-            VARIANT vtype = p->rgvarg[p->cArgs - 1];
+            if (dp.cArgs < 1 || dp.cArgs > 2) return DISP_E_BADPARAMCOUNT_;
+            VARIANT vtype = args[dp.cArgs - 1];
             VARIANT v1; tt_VariantInit(&v1);
-            if (p->cArgs == 2) v1 = p->rgvarg[0];
+            if (dp.cArgs == 2) v1 = args[0];
             IXMLElement_ *el = nullptr;
             HRESULT hr = createElement(vtype, v1, &el);
-            if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = el; } else if (el) el->Release();
+            if (hr >= 0) { HRESULT phr = p123_publish_disp(res, el); if (phr < 0) return phr; } else if (el) el->Release();
             return hr;
         }
         default:
@@ -4532,6 +4693,7 @@ public:
         if (!ppElem) return E_INVALIDARG;
         if (!tt_mem_writable(ppElem, sizeof(void *))) return E_POINTER;
         *ppElem = nullptr;
+        tt::SelfPin pin(this);
         LONG t = 0;
         if (variant_to_long(vType, &t) < 0) return E_INVALIDARG;
         if (t < 0 || t > 6) return E_NOTIMPL;
@@ -4545,7 +4707,7 @@ public:
         if (!node) return E_OUTOFMEMORY;
         auto *el = new (std::nothrow) XmlElemObj(std::move(node));
         if (!el) return E_OUTOFMEMORY;
-        *ppElem = el;
+        if (!p123_poke(ppElem, static_cast<IXMLElement_ *>(el))) { el->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -4560,10 +4722,14 @@ struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSeco
 static HRESULT msi_throw(EXCEPINFO *ex, const char16_t *desc)
 {
     if (ex && tt_mem_writable(ex, sizeof(EXCEPINFO))) {
-        memset(ex, 0, sizeof(EXCEPINFO));
-        ex->wCode = 1000;
-        ex->bstrSource = alloc_bstr_u16(u"Msi API Error");
-        ex->bstrDescription = alloc_bstr_u16(desc);
+        EXCEPINFO local{};
+        local.wCode = 1000;
+        local.bstrSource = alloc_bstr_u16(u"Msi API Error");
+        local.bstrDescription = alloc_bstr_u16(desc);
+        if (!tt_probe_poke_copy(ex, &local, sizeof(local))) {
+            tt_SysFreeString(local.bstrSource);
+            tt_SysFreeString(local.bstrDescription);
+        }
     }
     return DISP_E_EXCEPTION_;
 }
@@ -4617,45 +4783,57 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pFetched) override
     {
-        if (pFetched) {
-            if (!tt_mem_writable(pFetched, sizeof(ULONG))) return E_POINTER;
-            *pFetched = 0;
+        if (pFetched && !tt_mem_writable(pFetched, sizeof(ULONG))) return E_POINTER;
+        if (!rgVar) {
+            if (pFetched && !p123_poke(pFetched, (ULONG)0)) return E_POINTER;
+            return S_FALSE;
         }
-        if (!rgVar) return S_FALSE;
-        if (celt > 0) {
-            size_t bytes = 0;
-            if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes))
-                return E_POINTER;
-        }
-        std::vector<std::u16string> snap;
+        size_t bytes = 0;
+        if (celt > 0 && (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes)))
+            return E_POINTER;
+        if (pFetched && !p123_poke(pFetched, (ULONG)0)) return E_POINTER;
+        size_t start = 0, take = 0;
         {
             tt::ScopedLock lk(mu_);
-            while (snap.size() < celt && pos_ < items_.size())
-                snap.push_back(items_[pos_++]);
+            start = pos_;
+            size_t avail = start < items_.size() ? items_.size() - start : 0;
+            take = (size_t)celt < avail ? (size_t)celt : avail;
+            pos_ += take;
         }
+        auto rollback_pos = [&]() {
+            tt::ScopedLock lk(mu_);
+            if (pos_ == start + take) pos_ = start;
+        };
         std::vector<VARIANT> tmp;
-        tmp.reserve(snap.size());
-        for (const auto &s : snap) {
+        if (take > 0 && !tt::try_vec_grow(tmp, take)) { rollback_pos(); return E_OUTOFMEMORY; }
+        if (take > 0) tmp.reserve(take);
+        for (size_t i = 0; i < take; i++) {
             VARIANT v;
             tt_VariantInit(&v);
             v.vt = VT_BSTR;
-            v.bstrVal = alloc_bstr_u16(s);
+            v.bstrVal = alloc_bstr_u16(items_[start + i]);
             if (!v.bstrVal) {
                 for (VARIANT &tv : tmp) tt_VariantClear(&tv);
+                rollback_pos();
                 return E_OUTOFMEMORY;
             }
             tmp.push_back(v);
         }
-        if (!tmp.empty()) {
-            size_t done = 0;
-            if (!p123_poke_copy_done(rgVar, tmp.data(), tmp.size() * sizeof(VARIANT), &done)) {
-                if (done) p123_poke_zero(rgVar, done);
-                for (VARIANT &tv : tmp) tt_VariantClear(&tv);
-                return E_POINTER;
-            }
-        }
         ULONG fetched = (ULONG)tmp.size();
-        if (pFetched) p123_poke(pFetched, fetched);
+        bool ok = true;
+        size_t done = 0;
+        if (fetched > 0 && !tt_mem_writable(rgVar, fetched * sizeof(VARIANT))) ok = false;
+        if (ok && pFetched && !p123_poke(pFetched, fetched)) ok = false;
+        if (ok && fetched > 0 && !p123_poke_copy_done(rgVar, tmp.data(), fetched * sizeof(VARIANT), &done)) {
+            if (done) p123_poke_zero(rgVar, done);
+            if (pFetched) p123_poke(pFetched, (ULONG)0);
+            ok = false;
+        }
+        if (!ok) {
+            for (VARIANT &tv : tmp) tt_VariantClear(&tv);
+            rollback_pos();
+            return E_POINTER;
+        }
         return (fetched == celt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -4788,23 +4966,25 @@ public:
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
         if (id < 0 || id > 8) return DISP_E_MEMBERNOTFOUND;
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
         switch (id) {
         case 0: { /* FieldCount */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
             auto gfc = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiRecordGetFieldCount");
             UINT c = gfc ? gfc(h_) : 0;
-            if (res) { res->vt = VT_I4; res->lVal = (LONG)c; }
-            return S_OK;
+            return p123_publish_i4(res, (LONG)c);
         }
         case 1: { /* StringData */
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+                if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
                 LONG fld = 0;
                 std::u16string s;
-                if (!msi_strict_long(p->rgvarg[1], &fld) || variant_to_bstr(p->rgvarg[0], &s) < 0) return DISP_E_TYPEMISMATCH;
+                if (!msi_strict_long(args[1], &fld) || variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
                 auto gfc = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiRecordGetFieldCount");
                 UINT fc = gfc ? gfc(h_) : 0;
                 if (fld < 0 || (UINT)fld > fc) return msi_throw(ex, u"StringData,Field");
@@ -4813,9 +4993,9 @@ public:
                 return r == 0 ? S_OK : msi_throw(ex, u"StringData,Field");
             }
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             LONG fld = 0;
-            if (!msi_strict_long(p->rgvarg[0], &fld)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_long(args[0], &fld)) return DISP_E_TYPEMISMATCH;
             if (fld < 0) return msi_throw(ex, u"StringData,Field");
             auto gsw = api_fn<UINT (WINAPI *)(DWORD, UINT, WCHAR *, DWORD *)>("msi", "MsiRecordGetStringW");
             if (!gsw) return E_FAIL;
@@ -4832,8 +5012,7 @@ public:
                     if (res) {
                         BSTR b = tt_SysAllocStringLen(buf.data(), sz2);
                         if (!b) return E_OUTOFMEMORY;
-                        res->vt = VT_BSTR;
-                        res->bstrVal = b;
+                        return p123_publish_bstr(res, b);
                     }
                     return S_OK;
                 }
@@ -4841,16 +5020,15 @@ public:
             if (res) {
                 BSTR b = alloc_bstr_u16(u"");
                 if (!b) return E_OUTOFMEMORY;
-                res->vt = VT_BSTR;
-                res->bstrVal = b;
+                return p123_publish_bstr(res, b);
             }
             return S_OK;
         }
         case 2: { /* IntegerData */
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+                if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
                 LONG fld = 0, val = 0;
-                if (!msi_strict_long(p->rgvarg[1], &fld) || !msi_strict_long(p->rgvarg[0], &val)) return DISP_E_TYPEMISMATCH;
+                if (!msi_strict_long(args[1], &fld) || !msi_strict_long(args[0], &val)) return DISP_E_TYPEMISMATCH;
                 auto gfc = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiRecordGetFieldCount");
                 UINT fc = gfc ? gfc(h_) : 0;
                 if (fld < 0 || (UINT)fld > fc) return msi_throw(ex, u"IntegerData,Field");
@@ -4859,30 +5037,27 @@ public:
                 return r == 0 ? S_OK : msi_throw(ex, u"IntegerData,Field");
             }
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             LONG fld = 0;
-            if (!msi_strict_long(p->rgvarg[0], &fld)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_long(args[0], &fld)) return DISP_E_TYPEMISMATCH;
             if (fld < 0) return msi_throw(ex, u"IntegerData,Field");
             auto gi = api_fn<INT (WINAPI *)(DWORD, UINT)>("msi", "MsiRecordGetInteger");
             INT val = gi ? gi(h_, (UINT)fld) : (INT)0x80000000;
-            if (res) { res->vt = VT_I4; res->lVal = (LONG)val; }
-            return S_OK;
+            return p123_publish_i4(res, (LONG)val);
         }
         case 5: { /* DataSize */
-            if (!(flags & DISPATCH_PROPERTYGET_) || p->cArgs != 1) return DISP_E_MEMBERNOTFOUND;
+            if (!(flags & DISPATCH_PROPERTYGET_) || dp.cArgs != 1) return DISP_E_MEMBERNOTFOUND;
             LONG fld = 0;
-            if (!msi_strict_long(p->rgvarg[0], &fld)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_long(args[0], &fld)) return DISP_E_TYPEMISMATCH;
             auto ds = api_fn<DWORD (WINAPI *)(DWORD, UINT)>("msi", "MsiRecordDataSize");
-            if (res) { res->vt = VT_I4; res->lVal = (LONG)(ds ? ds(h_, (UINT)fld) : 0); }
-            return S_OK;
+            return p123_publish_i4(res, (LONG)(ds ? ds(h_, (UINT)fld) : 0));
         }
         case 6: { /* IsNull */
-            if (!(flags & DISPATCH_PROPERTYGET_) || p->cArgs != 1) return DISP_E_MEMBERNOTFOUND;
+            if (!(flags & DISPATCH_PROPERTYGET_) || dp.cArgs != 1) return DISP_E_MEMBERNOTFOUND;
             LONG fld = 0;
-            if (!msi_strict_long(p->rgvarg[0], &fld)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_long(args[0], &fld)) return DISP_E_TYPEMISMATCH;
             auto isn = api_fn<BOOL (WINAPI *)(DWORD, UINT)>("msi", "MsiRecordIsNull");
-            if (res) { res->vt = VT_BOOL; res->boolVal = (isn && isn(h_, (UINT)fld)) ? VARIANT_TRUE : VARIANT_FALSE; }
-            return S_OK;
+            return p123_publish_bool(res, (isn && isn(h_, (UINT)fld)) ? VARIANT_TRUE : VARIANT_FALSE);
         }
         case 7: { /* ClearData */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
@@ -5285,29 +5460,34 @@ public:
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
         if (id < 1 || id > 11) return DISP_E_MEMBERNOTFOUND;
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
         switch (id) {
         case 1: { /* Installer */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (res && installer_) { installer_->AddRef(); res->vt = VT_DISPATCH; res->pdispVal = installer_; }
+            if (res && installer_) { installer_->AddRef(); return p123_publish_disp(res, installer_); }
             return S_OK;
         }
         case 2: { /* Property */
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-                std::u16string nm, val;
-                if (!msi_strict_bstr(p->rgvarg[1], &nm) || variant_to_bstr(p->rgvarg[0], &val) < 0) return DISP_E_TYPEMISMATCH;
-                if (nm.empty()) return msi_throw(ex, u"Property,Name");
+                if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+                UnwindBox<std::u16string> nm(new (std::nothrow) std::u16string());
+                if (!nm) return E_OUTOFMEMORY;
+                std::u16string val;
+                if (!msi_strict_bstr(args[1], &*nm) || variant_to_bstr(args[0], &val) < 0) return DISP_E_TYPEMISMATCH;
+                if (nm->empty()) return msi_throw(ex, u"Property,Name");
                 auto sp = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, const WCHAR *)>("msi", "MsiSetPropertyW");
-                UINT r = sp ? sp(h_, reinterpret_cast<const WCHAR *>(nm.c_str()), reinterpret_cast<const WCHAR *>(val.c_str())) : 1;
+                UINT r = sp ? sp(h_, reinterpret_cast<const WCHAR *>(nm->c_str()), reinterpret_cast<const WCHAR *>(val.c_str())) : 1;
                 return r == 0 ? S_OK : msi_throw(ex, u"Property,Name");
             }
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string nm;
-            if (!msi_strict_bstr(p->rgvarg[0], &nm)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_bstr(args[0], &nm)) return DISP_E_TYPEMISMATCH;
             auto gp = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, WCHAR *, DWORD *)>("msi", "MsiGetPropertyW");
             DWORD sz = 0;
             UINT r = gp ? gp(h_, reinterpret_cast<const WCHAR *>(nm.c_str()), nullptr, &sz) : 1;
@@ -5657,9 +5837,12 @@ public:
                           VARIANT *res, EXCEPINFO *ex, UINT *) override
     {
         if (id < 1 || id > 65 || id == 14) return DISP_E_MEMBERNOTFOUND;
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
         switch (id) {
         case 1: { /* CreateRecord(count) */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
@@ -5833,17 +6016,19 @@ public:
             return handle_registry_value(p, res);
         case 12: { /* Environment(name) */
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-                std::u16string nm, val;
-                if (!msi_strict_bstr(p->rgvarg[1], &nm) || variant_to_bstr(p->rgvarg[0], &val) < 0) return DISP_E_TYPEMISMATCH;
+                if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+                UnwindBox<std::u16string> nm(new (std::nothrow) std::u16string());
+                if (!nm) return E_OUTOFMEMORY;
+                std::u16string val;
+                if (!msi_strict_bstr(args[1], &*nm) || variant_to_bstr(args[0], &val) < 0) return DISP_E_TYPEMISMATCH;
                 auto se = api_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("kernel32", "SetEnvironmentVariableW");
-                if (se) se(reinterpret_cast<const WCHAR *>(nm.c_str()), val.empty() ? nullptr : reinterpret_cast<const WCHAR *>(val.c_str()));
+                if (se) se(reinterpret_cast<const WCHAR *>(nm->c_str()), val.empty() ? nullptr : reinterpret_cast<const WCHAR *>(val.c_str()));
                 return S_OK;
             }
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string name;
-            if (variant_to_bstr(p->rgvarg[0], &name) < 0) return DISP_E_TYPEMISMATCH;
+            if (variant_to_bstr(args[0], &name) < 0) return DISP_E_TYPEMISMATCH;
             auto ge = api_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetEnvironmentVariableW");
             const WCHAR *wname = reinterpret_cast<const WCHAR *>(name.c_str());
             DWORD need = ge ? ge(wname, nullptr, 0) : 0;
@@ -5859,29 +6044,35 @@ public:
                     if (n >= cap2) n = 0;
                 }
                 if (res) {
-                    res->vt = VT_BSTR;
-                    res->bstrVal = tt_SysAllocStringLen(buf.get(), n);
-                    if (!res->bstrVal) return E_OUTOFMEMORY;
+                    BSTR b = tt_SysAllocStringLen(buf.get(), n);
+                    if (!b) return E_OUTOFMEMORY;
+                    return p123_publish_bstr(res, b);
                 }
             } else if (res) {
                 WCHAR empty = 0;
-                res->vt = VT_BSTR;
-                res->bstrVal = tt_SysAllocStringLen(&empty, 0);
-                if (!res->bstrVal) return E_OUTOFMEMORY;
+                BSTR b = tt_SysAllocStringLen(&empty, 0);
+                if (!b) return E_OUTOFMEMORY;
+                return p123_publish_bstr(res, b);
             }
             return S_OK;
         }
         case 16: { /* FileVersion(path) */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs < 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs < 1) return DISP_E_BADPARAMCOUNT_;
+            VARIANT a0;
+            if (!peek_dp_arg(dp, args, 4, dp.cArgs - 1, &a0)) return E_INVALIDARG;
             std::u16string path;
-            if (variant_to_bstr(p->rgvarg[p->cArgs - 1], &path) < 0) return DISP_E_TYPEMISMATCH;
+            if (variant_to_bstr(a0, &path) < 0) return DISP_E_TYPEMISMATCH;
             auto gfv = api_fn<UINT (WINAPI *)(const WCHAR *, WCHAR *, DWORD *, WCHAR *, DWORD *)>("msi", "MsiGetFileVersionW");
             if (!gfv) return E_FAIL;
             WCHAR ver[128] = {}; DWORD vsz = 128;
             UINT r = gfv(reinterpret_cast<const WCHAR *>(path.c_str()), ver, &vsz, nullptr, nullptr);
             if (r != 0) return msi_throw(ex, u"FileVersion,Path");
-            if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocStringLen(ver, vsz < 128 ? vsz : 127); }
+            if (res) {
+                BSTR b = tt_SysAllocStringLen(ver, vsz < 128 ? vsz : 127);
+                if (!b) return E_OUTOFMEMORY;
+                return p123_publish_bstr(res, b);
+            }
             return S_OK;
         }
         case 17: { /* ProductState(productCode) */
@@ -6044,24 +6235,27 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
         if (id == 2) {
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-                return put_BinaryValue(p->rgvarg[0]);
+                if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+                return put_BinaryValue(args[0]);
             }
             return res ? get_BinaryValue(res) : S_OK;
         }
         if (id == 3) {
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-                std::u16string s; if (variant_to_bstr(p->rgvarg[0], &s) < 0) return DISP_E_TYPEMISMATCH;
+                if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+                std::u16string s; if (variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
                 BSTR b = alloc_bstr_u16(s); HRESULT hr = put_DNString(b); tt_SysFreeString(b); return hr;
             }
             BSTR b = nullptr; HRESULT hr = get_DNString(&b);
-            if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b);
+            if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b);
             return hr;
         }
         return DISP_E_MEMBERNOTFOUND;
@@ -6168,13 +6362,16 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
         if (id == 2 || id == 3) {
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-                std::u16string s; if (variant_to_bstr(p->rgvarg[0], &s) < 0) return DISP_E_TYPEMISMATCH;
+                if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+                std::u16string s; if (variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
                 BSTR b = alloc_bstr_u16(s);
                 HRESULT hr = (id == 2) ? put_StringValue(b) : put_DNString(b);
                 tt_SysFreeString(b);
@@ -6182,7 +6379,7 @@ public:
             }
             BSTR b = nullptr;
             HRESULT hr = (id == 2) ? get_StringValue(&b) : get_DNString(&b);
-            if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b);
+            if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b);
             return hr;
         }
         return DISP_E_MEMBERNOTFOUND;
@@ -6385,46 +6582,52 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
         auto arg_at = [&](UINT idx) -> VARIANT {
-            if (idx >= p->cArgs) { VARIANT v; tt_VariantInit(&v); return v; }
-            return p->rgvarg[p->cArgs - 1 - idx];
+            VARIANT v; tt_VariantInit(&v);
+            if (idx < dp.cArgs) peek_dp_arg(dp, args, 4, dp.cArgs - 1 - idx, &v);
+            return v;
         };
         switch (id) {
         case 1: {
-            if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-            std::u16string s; LONG t = 0;
-            if (variant_to_bstr(arg_at(0), &s) < 0 || variant_to_long(arg_at(1), &t) < 0) return DISP_E_TYPEMISMATCH;
-            BSTR b = alloc_bstr_u16(s); HRESULT hr = Set(b, t); tt_SysFreeString(b); return hr;
+            if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+            UnwindBox<std::u16string> s(new (std::nothrow) std::u16string());
+            if (!s) return E_OUTOFMEMORY;
+            LONG t = 0;
+            if (variant_to_bstr(arg_at(0), &*s) < 0 || variant_to_long(arg_at(1), &t) < 0) return DISP_E_TYPEMISMATCH;
+            BSTR b = alloc_bstr_u16(*s); HRESULT hr = Set(b, t); tt_SysFreeString(b); return hr;
         }
         case 2: {
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             LONG t = 0; if (variant_to_long(arg_at(0), &t) < 0) return DISP_E_TYPEMISMATCH;
             return SetDisplayType(t);
         }
         case 3: {
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             LONG t = 0; if (variant_to_long(arg_at(0), &t) < 0) return DISP_E_TYPEMISMATCH;
             BSTR b = nullptr; HRESULT hr = Retrieve(t, &b);
-            if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b);
+            if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b);
             return hr;
         }
         case 4: {
             LONG c = 0; HRESULT hr = GetNumElements(&c);
-            if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = c; }
+            if (hr >= 0) { HRESULT phr = p123_publish_i4(res, c); if (phr < 0) return phr; }
             return hr;
         }
         case 5: {
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             LONG idx = 0; if (variant_to_long(arg_at(0), &idx) < 0) return DISP_E_TYPEMISMATCH;
             BSTR b = nullptr; HRESULT hr = GetElement(idx, &b);
-            if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b);
+            if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b);
             return hr;
         }
         case 6: {
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string s; if (variant_to_bstr(arg_at(0), &s) < 0) return DISP_E_TYPEMISMATCH;
             BSTR b = alloc_bstr_u16(s); HRESULT hr = AddLeafElement(b); tt_SysFreeString(b); return hr;
         }
@@ -6432,27 +6635,27 @@ public:
             return RemoveLeafElement();
         case 8: {
             IDispatch *d = nullptr; HRESULT hr = CopyPath(&d);
-            if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = d; } else if (d) d->Release();
+            if (hr >= 0) { HRESULT phr = p123_publish_disp(res, d); if (phr < 0) return phr; } else if (d) d->Release();
             return hr;
         }
         case 9: {
-            if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
             LONG rsv = 0; std::u16string s;
             if (variant_to_long(arg_at(0), &rsv) < 0 || variant_to_bstr(arg_at(1), &s) < 0)
                 return DISP_E_TYPEMISMATCH;
             BSTR bin = alloc_bstr_u16(s), bout = nullptr;
             HRESULT hr = GetEscapedElement(rsv, bin, &bout);
             tt_SysFreeString(bin);
-            if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = bout; } else tt_SysFreeString(bout);
+            if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, bout); if (phr < 0) return phr; } else tt_SysFreeString(bout);
             return hr;
         }
         case 10:
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+                if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
                 LONG m = 0; if (variant_to_long(arg_at(0), &m) < 0) return DISP_E_TYPEMISMATCH;
                 return put_EscapedMode(m);
             }
-            { LONG m = 0; HRESULT hr = get_EscapedMode(&m); if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = m; } return hr; }
+            { LONG m = 0; HRESULT hr = get_EscapedMode(&m); if (hr >= 0) { HRESULT phr = p123_publish_i4(res, m); if (phr < 0) return phr; } return hr; }
         default:
             return DISP_E_MEMBERNOTFOUND;
         }
@@ -6749,9 +6952,12 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
         BSTR b = nullptr;
         HRESULT hr = S_OK;
         switch (id) {
@@ -6766,13 +6972,13 @@ public:
         case 10: {
             VARIANT_BOOL nm = VARIANT_FALSE;
             hr = get_IsNativeMode(&nm);
-            if (hr >= 0 && res) { res->vt = VT_BOOL; res->boolVal = nm; }
+            if (hr >= 0) { HRESULT phr = p123_publish_bool(res, nm); if (phr < 0) return phr; }
             return hr;
         }
         case 11: hr = GetAnyDCName(&b); break;
         case 12: {
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            std::u16string s; if (variant_to_bstr(p->rgvarg[0], &s) < 0) return DISP_E_TYPEMISMATCH;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            std::u16string s; if (variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
             BSTR bs = alloc_bstr_u16(s);
             hr = GetDCSiteName(bs, &b);
             tt_SysFreeString(bs);
@@ -6782,7 +6988,7 @@ public:
         case 14: return res ? GetTrees(res) : S_OK;
         default: return DISP_E_MEMBERNOTFOUND;
         }
-        if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b);
+        if (hr >= 0) { HRESULT phr = p123_publish_bstr(res, b); if (phr < 0) return phr; } else tt_SysFreeString(b);
         return hr;
     }
 
@@ -7151,19 +7357,25 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
-        if (id == 1 && p->cArgs == 4) {
-            std::u16string path, user, pass; LONG flags = 0;
-            if (variant_to_bstr(p->rgvarg[3], &path) < 0 || variant_to_bstr(p->rgvarg[2], &user) < 0 ||
-                variant_to_bstr(p->rgvarg[1], &pass) < 0 || variant_to_long(p->rgvarg[0], &flags) < 0)
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
+        if (id == 1 && dp.cArgs == 4) {
+            struct OpenArgs { std::u16string path, user, pass; };
+            UnwindBox<OpenArgs> oa(new (std::nothrow) OpenArgs());
+            if (!oa) return E_OUTOFMEMORY;
+            LONG flags = 0;
+            if (variant_to_bstr(args[3], &oa->path) < 0 || variant_to_bstr(args[2], &oa->user) < 0 ||
+                variant_to_bstr(args[1], &oa->pass) < 0 || variant_to_long(args[0], &flags) < 0)
                 return DISP_E_TYPEMISMATCH;
-            BSTR bp = alloc_bstr_u16(path), bu = alloc_bstr_u16(user), bw = alloc_bstr_u16(pass);
+            BSTR bp = alloc_bstr_u16(oa->path), bu = alloc_bstr_u16(oa->user), bw = alloc_bstr_u16(oa->pass);
             IDispatch *d = nullptr;
             HRESULT hr = OpenDSObject(bp, bu, bw, flags, &d);
             tt_SysFreeString(bp); tt_SysFreeString(bu); tt_SysFreeString(bw);
-            if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = d; } else if (d) d->Release();
+            if (hr >= 0) { HRESULT phr = p123_publish_disp(res, d); if (phr < 0) return phr; } else if (d) d->Release();
             return hr;
         }
         return DISP_E_MEMBERNOTFOUND;
@@ -9561,59 +9773,56 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
-        if (id == 1 && (p->cArgs == 1 || p->cArgs == 2)) {
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
+        if (id == 1 && (dp.cArgs == 1 || dp.cArgs == 2)) {
             LONG idx = 0;
-            if (variant_to_long(p->rgvarg[p->cArgs - 1], &idx) < 0) return DISP_E_TYPEMISMATCH;
+            if (variant_to_long(args[dp.cArgs - 1], &idx) < 0) return DISP_E_TYPEMISMATCH;
             VARIANT_BOOL ex = VARIANT_FALSE;
             ISharedProperty_ *prop = nullptr;
             HRESULT hr = CreatePropertyByPosition((INT)idx, &ex, &prop);
-            if (hr >= 0 && p->cArgs == 2) {
-                VARIANT arg0{};
-                if (tt_probe_peek_copy(&arg0, &p->rgvarg[0], sizeof(arg0))) {
-                    tt::UnwindUndo prop_undo(prop, [](void *u) { if (u) static_cast<ISharedProperty_ *>(u)->Release(); });
-                    write_out_bool(arg0, ex);
-                    prop_undo.end();
-                }
+            if (hr >= 0 && dp.cArgs == 2) {
+                tt::UnwindUndo prop_undo(prop, [](void *u) { if (u) static_cast<ISharedProperty_ *>(u)->Release(); });
+                write_out_bool(args[0], ex);
+                prop_undo.end();
             }
-            if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = prop; } else if (prop) prop->Release();
+            if (hr >= 0) { HRESULT phr = p123_publish_disp(res, prop); if (phr < 0) return phr; } else if (prop) prop->Release();
             return hr;
         }
-        if (id == 3 && (p->cArgs == 1 || p->cArgs == 2)) {
+        if (id == 3 && (dp.cArgs == 1 || dp.cArgs == 2)) {
             std::u16string s;
-            if (variant_to_bstr(p->rgvarg[p->cArgs - 1], &s) < 0) return DISP_E_TYPEMISMATCH;
+            if (variant_to_bstr(args[dp.cArgs - 1], &s) < 0) return DISP_E_TYPEMISMATCH;
             BSTR b = alloc_bstr_u16(s);
             VARIANT_BOOL ex = VARIANT_FALSE;
             ISharedProperty_ *prop = nullptr;
             HRESULT hr = CreateProperty(b, &ex, &prop);
             tt_SysFreeString(b);
-            if (hr >= 0 && p->cArgs == 2) {
-                VARIANT arg0{};
-                if (tt_probe_peek_copy(&arg0, &p->rgvarg[0], sizeof(arg0))) {
-                    tt::UnwindUndo prop_undo(prop, [](void *u) { if (u) static_cast<ISharedProperty_ *>(u)->Release(); });
-                    write_out_bool(arg0, ex);
-                    prop_undo.end();
-                }
+            if (hr >= 0 && dp.cArgs == 2) {
+                tt::UnwindUndo prop_undo(prop, [](void *u) { if (u) static_cast<ISharedProperty_ *>(u)->Release(); });
+                write_out_bool(args[0], ex);
+                prop_undo.end();
             }
-            if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = prop; } else if (prop) prop->Release();
+            if (hr >= 0) { HRESULT phr = p123_publish_disp(res, prop); if (phr < 0) return phr; } else if (prop) prop->Release();
             return hr;
         }
-        if (id == 4 && p->cArgs == 1) {
-            std::u16string s; if (variant_to_bstr(p->rgvarg[0], &s) < 0) return DISP_E_TYPEMISMATCH;
+        if (id == 4 && dp.cArgs == 1) {
+            std::u16string s; if (variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
             BSTR b = alloc_bstr_u16(s);
             ISharedProperty_ *prop = nullptr;
             HRESULT hr = get_Property(b, &prop);
             tt_SysFreeString(b);
-            if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = prop; } else if (prop) prop->Release();
+            if (hr >= 0) { HRESULT phr = p123_publish_disp(res, prop); if (phr < 0) return phr; } else if (prop) prop->Release();
             return hr;
         }
-        if (id == 2 && p->cArgs == 1) {
-            LONG idx = 0; if (variant_to_long(p->rgvarg[0], &idx) < 0) return DISP_E_TYPEMISMATCH;
+        if (id == 2 && dp.cArgs == 1) {
+            LONG idx = 0; if (variant_to_long(args[0], &idx) < 0) return DISP_E_TYPEMISMATCH;
             ISharedProperty_ *prop = nullptr;
             HRESULT hr = get_PropertyByPosition((INT)idx, &prop);
-            if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = prop; } else if (prop) prop->Release();
+            if (hr >= 0) { HRESULT phr = p123_publish_disp(res, prop); if (phr < 0) return phr; } else if (prop) prop->Release();
             return hr;
         }
         return DISP_E_MEMBERNOTFOUND;
@@ -9622,11 +9831,9 @@ public:
     HRESULT WINAPI CreatePropertyByPosition(INT index, VARIANT_BOOL *exists, ISharedProperty_ **property) override
     {
         if (!property || !tt_mem_writable(property, sizeof(void *))) return E_POINTER;
+        if (exists && !tt_mem_writable(exists, sizeof(VARIANT_BOOL))) return E_POINTER;
         *property = nullptr;
-        if (exists) {
-            if (!tt_mem_writable(exists, sizeof(VARIANT_BOOL))) return E_POINTER;
-            *exists = VARIANT_FALSE;
-        }
+        if (exists) *exists = VARIANT_FALSE;
         SharedPropertyObj *out = nullptr;
         bool existed = false;
         {
@@ -9644,8 +9851,12 @@ public:
                 out = sp;
             }
         }
-        if (exists && existed) *exists = VARIANT_TRUE;
-        if (!p123_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
+        if (exists && existed && !p123_poke(exists, (VARIANT_BOOL)VARIANT_TRUE)) { out->Release(); return E_POINTER; }
+        if (!p123_poke(property, static_cast<ISharedProperty_ *>(out))) {
+            if (exists && existed) p123_poke(exists, (VARIANT_BOOL)VARIANT_FALSE);
+            out->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_PropertyByPosition(INT index, ISharedProperty_ **property) override
@@ -9666,11 +9877,9 @@ public:
     HRESULT WINAPI CreateProperty(BSTR name, VARIANT_BOOL *exists, ISharedProperty_ **property) override
     {
         if (!property || !tt_mem_writable(property, sizeof(void *))) return E_POINTER;
+        if (exists && !tt_mem_writable(exists, sizeof(VARIANT_BOOL))) return E_POINTER;
         *property = nullptr;
-        if (exists) {
-            if (!tt_mem_writable(exists, sizeof(VARIANT_BOOL))) return E_POINTER;
-            *exists = VARIANT_FALSE;
-        }
+        if (exists) *exists = VARIANT_FALSE;
         if (!name) return E_INVALIDARG;
         std::u16string s;
         if (!safe_read_wstr(name, &s) || s.empty()) return E_INVALIDARG;
@@ -9691,8 +9900,12 @@ public:
                 out = sp;
             }
         }
-        if (exists && existed) *exists = VARIANT_TRUE;
-        if (!p123_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
+        if (exists && existed && !p123_poke(exists, (VARIANT_BOOL)VARIANT_TRUE)) { out->Release(); return E_POINTER; }
+        if (!p123_poke(property, static_cast<ISharedProperty_ *>(out))) {
+            if (exists && existed) p123_poke(exists, (VARIANT_BOOL)VARIANT_FALSE);
+            out->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_Property(BSTR name, ISharedProperty_ **property) override
@@ -9778,42 +9991,42 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
-        if (id == 1 && p->cArgs >= 1 && p->cArgs <= 4) {
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
+        if (id == 1 && dp.cArgs >= 1 && dp.cArgs <= 4) {
             std::u16string s;
-            if (variant_to_bstr(p->rgvarg[p->cArgs - 1], &s) < 0) return DISP_E_TYPEMISMATCH;
+            if (variant_to_bstr(args[dp.cArgs - 1], &s) < 0) return DISP_E_TYPEMISMATCH;
             BSTR b = alloc_bstr_u16(s);
             LONG iso = 0, rel = 0;
             VARIANT_BOOL ex = VARIANT_FALSE;
             ISharedPropertyGroup_ *g = nullptr;
             HRESULT hr = CreatePropertyGroup(b, &iso, &rel, &ex, &g);
             tt_SysFreeString(b);
-            if (hr >= 0 && p->cArgs == 4) {
-                VARIANT arg0{};
-                if (tt_probe_peek_copy(&arg0, &p->rgvarg[0], sizeof(arg0))) {
-                    tt::UnwindUndo grp_undo(g, [](void *u) { if (u) static_cast<ISharedPropertyGroup_ *>(u)->Release(); });
-                    write_out_bool(arg0, ex);
-                    grp_undo.end();
-                }
+            if (hr >= 0 && dp.cArgs == 4) {
+                tt::UnwindUndo grp_undo(g, [](void *u) { if (u) static_cast<ISharedPropertyGroup_ *>(u)->Release(); });
+                write_out_bool(args[0], ex);
+                grp_undo.end();
             }
-            if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = g; } else if (g) g->Release();
+            if (hr >= 0) { HRESULT phr = p123_publish_disp(res, g); if (phr < 0) return phr; } else if (g) g->Release();
             return hr;
         }
-        if (id == 2 && p->cArgs == 1) {
-            std::u16string s; if (variant_to_bstr(p->rgvarg[0], &s) < 0) return DISP_E_TYPEMISMATCH;
+        if (id == 2 && dp.cArgs == 1) {
+            std::u16string s; if (variant_to_bstr(args[0], &s) < 0) return DISP_E_TYPEMISMATCH;
             BSTR b = alloc_bstr_u16(s);
             ISharedPropertyGroup_ *g = nullptr;
             HRESULT hr = get_Group(b, &g);
             tt_SysFreeString(b);
-            if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = g; } else if (g) g->Release();
+            if (hr >= 0) { HRESULT phr = p123_publish_disp(res, g); if (phr < 0) return phr; } else if (g) g->Release();
             return hr;
         }
         if (id == -4) {
             IUnknown *e = nullptr;
             HRESULT hr = get__NewEnum(&e);
-            if (hr >= 0 && res) { res->vt = VT_UNKNOWN; res->punkVal = e; } else if (e) e->Release();
+            if (hr >= 0) { HRESULT phr = p123_publish_unk(res, e); if (phr < 0) return phr; } else if (e) e->Release();
             return hr;
         }
         return DISP_E_MEMBERNOTFOUND;
@@ -9823,13 +10036,11 @@ public:
                                        VARIANT_BOOL *exists, ISharedPropertyGroup_ **group) override
     {
         if (!group || !tt_mem_writable(group, sizeof(void *))) return E_POINTER;
-        *group = nullptr;
         if (isolation && !tt_mem_writable(isolation, sizeof(LONG))) return E_POINTER;
         if (release && !tt_mem_writable(release, sizeof(LONG))) return E_POINTER;
-        if (exists) {
-            if (!tt_mem_writable(exists, sizeof(VARIANT_BOOL))) return E_POINTER;
-            *exists = VARIANT_FALSE;
-        }
+        if (exists && !tt_mem_writable(exists, sizeof(VARIANT_BOOL))) return E_POINTER;
+        *group = nullptr;
+        if (exists) *exists = VARIANT_FALSE;
         if (!name) return E_INVALIDARG;
         std::u16string s;
         if (!safe_read_wstr(name, &s) || s.empty()) return E_INVALIDARG;
@@ -9852,8 +10063,12 @@ public:
                 out = g;
             }
         }
-        if (exists && existed) *exists = VARIANT_TRUE;
-        if (!p123_poke(group, static_cast<ISharedPropertyGroup_ *>(out))) { out->Release(); return E_POINTER; }
+        if (exists && existed && !p123_poke(exists, (VARIANT_BOOL)VARIANT_TRUE)) { out->Release(); return E_POINTER; }
+        if (!p123_poke(group, static_cast<ISharedPropertyGroup_ *>(out))) {
+            if (exists && existed) p123_poke(exists, (VARIANT_BOOL)VARIANT_FALSE);
+            out->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_Group(BSTR name, ISharedPropertyGroup_ **group) override
@@ -9879,15 +10094,16 @@ public:
     {
         if (!retval || !tt_mem_writable(retval, sizeof(void *))) return E_POINTER;
         *retval = nullptr;
-        auto *en = new (std::nothrow) VariantEnumObj();
-        if (!en) return E_OUTOFMEMORY;
         std::vector<std::u16string> names;
         {
             tt::ScopedLock lk(g_spm_mu);
             const auto &m = spm_map();
+            if (!m.empty() && !tt::try_vec_grow(names, m.size())) return E_OUTOFMEMORY;
             names.reserve(m.size());
             for (const auto &kv : m) names.push_back(kv.first);
         }
+        auto *en = new (std::nothrow) VariantEnumObj();
+        if (!en) return E_OUTOFMEMORY;
         for (const auto &nm : names) en->push_bstr(nm);
         if (!p123_poke(retval, static_cast<IUnknown *>(en))) { en->Release(); return E_POINTER; }
         return S_OK;

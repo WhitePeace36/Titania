@@ -164,14 +164,21 @@ static WINAPI BOOL tt_CryptVerifyDetachedMessageSignature(VERIFY_MESSAGE_PARA_ *
     VERIFY_MESSAGE_PARA_ vp{};
     if (!verify_para_ok(para, &vp) || (count && (!items || !sizes))) return fail(E_INVALIDARG_);
     if (n && (!blob || !tt_mem_readable(blob, n))) return fail(E_ACCESS_VIOLATION);
-    tt::TryBuf items_tb, sizes_tb;
-    if (!snapshot_pieces(count, items, sizes, items_tb, sizes_tb)) return FALSE;
-    const BYTE *const *items_p = count ? (const BYTE *const *)items_tb.data() : nullptr;
-    const DWORD *sizes_p = count ? (const DWORD *)sizes_tb.data() : nullptr;
     void *h = dec_open(vp.dwMsgAndCertEncodingType, 4 /* CMSG_DETACHED_FLAG */, vp.hCryptProv);
     if (!h) return FALSE;
     tt::UnwindUndo h_undo(h, close_keep_error);
-    BOOL ok = upd(h, blob, n, TRUE) && update_pieces_snap(h, count, items_p, sizes_p) && verify_signer(&vp, index, h, signer);
+    BOOL ok = upd(h, blob, n, TRUE);
+    if (ok) {
+        /* Destroy snapshot TryBufs before verify_signer invokes guest pfnGetSignerCertificate AppCall. */
+        tt::TryBuf items_tb, sizes_tb;
+        if (!snapshot_pieces(count, items, sizes, items_tb, sizes_tb)) ok = FALSE;
+        else {
+            const BYTE *const *items_p = count ? (const BYTE *const *)items_tb.data() : nullptr;
+            const DWORD *sizes_p = count ? (const DWORD *)sizes_tb.data() : nullptr;
+            ok = update_pieces_snap(h, count, items_p, sizes_p);
+        }
+    }
+    if (ok) ok = verify_signer(&vp, index, h, signer);
     h_undo.end();
     close_keep_error(h);
     return ok;
@@ -544,9 +551,10 @@ static WINAPI BOOL tt_CryptDecryptMessage(DECRYPT_MESSAGE_PARA_ *para, const BYT
     if (!c.empty()) OPENSSL_cleanse(c.data(), c.size());
     if (ok && xchg && !tt_probe_poke_copy(xchg, &local_xchg, sizeof local_xchg))
         ok = fail(E_ACCESS_VIOLATION);
-    if (!ok && local_xchg) {
+    if (!ok) {
         DWORD err = tt_get_last_error();
-        cert_free(local_xchg);
+        if (local_xchg) cert_free(local_xchg);
+        if (len && err != ERROR_MORE_DATA) tt_probe_poke_copy(len, &zero, sizeof zero);
         tt_set_last_error(err);
     }
     return ok;
@@ -623,11 +631,13 @@ static WINAPI BOOL tt_CryptDecryptAndVerifyMessageSignature(DECRYPT_MESSAGE_PARA
             (signer && !tt_mem_writable(signer, sizeof *signer))) {
             if (x) cert_free(x);
             if (local_signer) cert_free(local_signer);
+            if (len) tt_probe_poke_copy(len, &zero, sizeof zero);
             return fail(E_ACCESS_VIOLATION);
         }
         if (xchg && !tt_probe_poke_copy(xchg, &x, sizeof x)) {
             if (x) cert_free(x);
             if (local_signer) cert_free(local_signer);
+            if (len) tt_probe_poke_copy(len, &zero, sizeof zero);
             return fail(E_ACCESS_VIOLATION);
         }
         if (signer && !tt_probe_poke_copy(signer, &local_signer, sizeof local_signer)) {
@@ -636,6 +646,7 @@ static WINAPI BOOL tt_CryptDecryptAndVerifyMessageSignature(DECRYPT_MESSAGE_PARA
                 if (x) cert_free(x);
             }
             if (local_signer) cert_free(local_signer);
+            if (len) tt_probe_poke_copy(len, &zero, sizeof zero);
             return fail(E_ACCESS_VIOLATION);
         }
     } else {

@@ -21670,3 +21670,8 @@ src/advapi32_lsa_efs_safer.cpp        ^test_h42_p0_sec_safer_cat_1440\b
 src/wintrust_cat.cpp                  ^test_h42_p0_sec_safer_cat_1440\b
 src/cryptxml.cpp                      ^test_h42_p0_sec_safer_cat_1440\b
 tests/test_h42_p0_sec_safer_cat_1440.c ^test_h42_p0_sec_safer_cat_1440\b
+
+# test_h41_p0_p123_cryptm_1440: Bug Hunt 41+37 P0 H41-SAT-02/04 & H37-CS-01 (p123_com_classes, crypt_message)
+src/p123_com_classes.cpp              ^test_h41_p0_p123_cryptm_1440\b
+src/crypt_message.cpp                 ^test_h41_p0_p123_cryptm_1440\b
+tests/test_h41_p0_p123_cryptm_1440.c  ^test_h41_p0_p123_cryptm_1440\b
