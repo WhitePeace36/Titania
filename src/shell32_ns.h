@@ -259,19 +259,9 @@ struct Loc {
     bool fs_path(wstr &out) const;   /* the folder's path; the desktop's is the desktop directory */
 };
 
-/* whether a program's (or our own) memory can be read or written, without a system call: one byte per page is touched */
-template <class Touch> inline bool touch_pages(const void *p, size_t n, Touch touch)
-{
-    uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (!a || (n && last < a)) return false;
-    for (; n; a = (a | 4095) + 1) {
-        if (!touch((void *)a)) return false;
-        if ((a | 4095) >= last) break;
-    }
-    return true;
-}
-inline bool can_read(const void *p, size_t n) { return touch_pages(p, n, [](void *a) { uint8_t b; return tt_peek_u8(a, &b); }); }
-inline bool can_write(void *p, size_t n) { return touch_pages(p, n, [](void *a) { return tt_touch_write_byte(a); }); }
+/* Out-of-line non-COMDAT probes so COMDAT callers never emit tt_peek_table relocations. */
+static inline bool can_read(const void *p, size_t n) { return p && tt_mem_readable(p, n); }
+static inline bool can_write(void *p, size_t n) { return p && tt_mem_writable(p, n); }
 
 size_t pidl_size(const void *pidl, size_t max = SIZE_MAX);   /* with the terminator; 0 = no valid list */
 Pidl pidl_copy(const void *pidl);

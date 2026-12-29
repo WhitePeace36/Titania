@@ -26,13 +26,6 @@ inline tt::IUnknown *unk_of(tt::IUnknown *u) { return u; }
 inline tt::IUnknown *unk_of(const VARIANT &v) { return (v.vt == VT_DISPATCH || v.vt == VT_UNKNOWN) ? v.pdispVal : nullptr; }
 template <class T> tt::IUnknown *unk_of(const T &) { return nullptr; }   /* plain data: GUIDs, structures */
 
-/* Non-COMDAT out-of-line poke helper: tt_poke_copy emits tt_peek_table relocations which
- * cannot live inside COMDAT template member sections shared across translation units. */
-[[gnu::noinline]] static bool snap_poke_copy(void *dst, const void *src, size_t n)
-{
-    return tt_poke_copy(dst, src, n);
-}
-
 template <class Item> struct SnapEnum final : IEnumBase<Item> {
     LONG refs_ = 1;
     std::vector<Item> items; ULONG at = 0; const GUID *iid;
@@ -95,18 +88,18 @@ template <class Item> struct SnapEnum final : IEnumBase<Item> {
             const Item &x = items[base + k];
             if (auto *u = unk_of(x)) {
                 if (!tt::com_addref_safe(u)) {
-                    if (got) { ULONG zero = 0; (void)snap_poke_copy(got, &zero, sizeof zero); }
+                    if (got) { ULONG zero = 0; (void)tt_probe_poke_copy(got, &zero, sizeof zero); }
                     return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
                 }
                 refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             }
-            if (!snap_poke_copy(out + k, &x, sizeof(Item))) {
-                if (got) { ULONG zero = 0; (void)snap_poke_copy(got, &zero, sizeof zero); }
+            if (!tt_probe_poke_copy(out + k, &x, sizeof(Item))) {
+                if (got) { ULONG zero = 0; (void)tt_probe_poke_copy(got, &zero, sizeof zero); }
                 return E_POINTER;
             }
             done++;
         }
-        if (got && !snap_poke_copy(got, &done, sizeof done)) return E_POINTER;
+        if (got && !tt_probe_poke_copy(got, &done, sizeof done)) return E_POINTER;
         for (ULONG k = 0; k < done; k++)
             if (auto *u = unk_of(items[base + k])) refs.give(u);
         const ULONG next_at = base + done;
@@ -139,7 +132,7 @@ template <class Item> struct SnapEnum final : IEnumBase<Item> {
         }
         c->at = at;
         IEnumBase<Item> *cp = c;
-        if (!snap_poke_copy(out, &cp, sizeof(cp))) return E_POINTER;
+        if (!tt_probe_poke_copy(out, &cp, sizeof(cp))) return E_POINTER;
         refs.give(c);
         return S_OK;
     }

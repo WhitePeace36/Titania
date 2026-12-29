@@ -528,12 +528,11 @@ inline void zero_floats(float *dst, size_t n)
         __asm__ volatile("" : : : "memory");
     }
 }
-inline bool probe_r(const void *p, size_t n)
+/* Non-COMDAT WINAPI out-of-line page probers: keep zero SysV calls / XMM6-15 spills on RT WINAPI paths
+ * (H13A-15) while emitting tt_peek_table relocations only in non-COMDAT .text (never in COMDAT callers).
+ * Keeping the null/wrap checks inline preserves prologue shrink-wrapping on hot WINAPI callers. */
+static WINAPI __attribute__((noinline, noipa, used, cold, section(".text"))) bool probe_r_pages(uintptr_t a, uintptr_t last)
 {
-    if (!n) return true;
-    if (!p) return false;
-    uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (last < a) return false;
     for (;;) {
         uint8_t b;
         if (!tt_peek_u8((const void *)a, &b)) return false;
@@ -541,17 +540,29 @@ inline bool probe_r(const void *p, size_t n)
         a = (a | 4095u) + 1;
     }
 }
-inline bool probe_w(void *p, size_t n)
+static WINAPI __attribute__((noinline, noipa, used)) bool probe_w_pages(uintptr_t a, uintptr_t last)
 {
-    if (!n) return true;
-    if (!p) return false;
-    uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (last < a) return false;
     for (;;) {
         if (!tt_touch_write_byte((void *)a)) return false;
         if ((a | 4095u) >= last) return true;
         a = (a | 4095u) + 1;
     }
+}
+static inline bool probe_r(const void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (last < a) return false;
+    return probe_r_pages(a, last);
+}
+static inline bool probe_w(void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (last < a) return false;
+    return probe_w_pages(a, last);
 }
 struct DpdsBuf {
     UINT32 *p = nullptr;

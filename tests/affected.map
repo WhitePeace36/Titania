@@ -20535,3 +20535,10 @@ src/controls.cpp                      ^test_h32_caps_paths_1440\b
 src/version.cpp                       ^test_h32_caps_paths_1440\b
 src/mmio.cpp                          ^test_h32_caps_paths_1440\b
 tests/test_h32_caps_paths_1440.c      ^test_h32_caps_paths_1440\b
+
+# test_h32_comdat_hdr_1440: Bug Hunt 32 H32-AV-05 multi-TU header COMDAT tt_peek_table
+src/snap_enum.h                       ^test_h32_comdat_hdr_1440\b
+src/shell32_ns.h                      ^test_h32_comdat_hdr_1440\b
+src/webservices_internal.h            ^test_h32_comdat_hdr_1440\b
+src/xaudio2_internal.h                ^test_h32_comdat_hdr_1440\b
+tests/test_h32_comdat_hdr_1440.c      ^test_h32_comdat_hdr_1440\b

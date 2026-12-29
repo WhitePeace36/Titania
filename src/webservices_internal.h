@@ -7,6 +7,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include <cstdint>
 #include <cstddef>
@@ -1763,7 +1764,7 @@ inline bool probe_xml_string(const WS_XML_STRING *s) {
  * that copy is checked, and only that copy is used. */
 template <typename T>
 inline bool ws_take(const T *p, T *out) {
-    return p && tt_peek_copy(out, p, sizeof(T));
+    return p && tt_probe_peek_copy(out, p, sizeof(T));
 }
 
 /* What entry i of a list of pointers points to (the list was probed) */
