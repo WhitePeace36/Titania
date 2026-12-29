@@ -22203,3 +22203,7 @@ src/rpc_rt.cpp                        ^test_h34_p2_abi_cont_rpc_1440\b
 src/avifil32.cpp                      ^test_h34_p2_abi_cont_rpc_1440\b
 src/snmp_net_ext.cpp                  ^test_h34_p2_abi_cont_rpc_1440\b
 tests/test_h34_p2_abi_cont_rpc_1440.c ^test_h34_p2_abi_cont_rpc_1440\b
+# test_h35_p1_cont_ds_ags_1440: Bug Hunt 35 P1 H35-CONT-03 (DsLock + ags_lock_word wake-1 + tt_blocked_futex)
+src/dsound_internal.h                 ^test_h35_p1_cont_ds_ags_1440\b
+src/amd_ags.cpp                       ^test_h35_p1_cont_ds_ags_1440\b
+tests/test_h35_p1_cont_ds_ags_1440.c  ^test_h35_p1_cont_ds_ags_1440\b

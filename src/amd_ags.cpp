@@ -49,6 +49,7 @@
 bool tt_pe_file_version(const char *unix_path, uint32_t *ms, uint32_t *ls);   /* version.cpp */
 bool tt_loader_replaced_native(const char *lname, char *out, size_t n);       /* loader.cpp */
 bool tt_stop_due(void);                                                       /* process_suspend.cpp */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 using namespace amd_ifaces;
 
 namespace {
@@ -360,21 +361,34 @@ inline Ver last_ver(void) { return (Ver)__atomic_load_n(&ags_last_ver, __ATOMIC_
 
 TT_COLD_FN static uintptr_t ags_lock_slow(uintptr_t, uintptr_t)
 {
+    for (int spin = 0; spin < 40; spin++) {
+        uint32_t v = __atomic_load_n(&ags_lock_word, __ATOMIC_RELAXED);
+        if (v == 0u && __atomic_compare_exchange_n(&ags_lock_word, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return 0;
+        __builtin_ia32_pause();
+    }
     while (__atomic_exchange_n(&ags_lock_word, 2u, __ATOMIC_ACQUIRE) != 0u) {
+        uintptr_t prev_futex = tt_blocked_futex;
+        tt_blocked_futex = (uintptr_t)&ags_lock_word;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
-            tt_ns_blocked--;
+            tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_blocked_futex = prev_futex;
             tt_nosuspend_leave(); tt_nosuspend_enter();
             continue;
         }
-        tt_futex_wait(&ags_lock_word, 2u, nullptr);
+        if (__atomic_load_n(&ags_lock_word, __ATOMIC_RELAXED) == 2u)
+            tt_futex_wait(&ags_lock_word, 2u, nullptr);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_blocked_futex = prev_futex;
     }
     return 0;
 }
 TT_COLD_FN static uintptr_t ags_unlock_slow(uintptr_t, uintptr_t)
 {
-    tt_futex_wake(&ags_lock_word, INT32_MAX);
+    tt_futex_wake(&ags_lock_word, 1);
     return 0;
 }
 TT_COLD_FN static uintptr_t ags_ns_leave_slow(uintptr_t, uintptr_t)

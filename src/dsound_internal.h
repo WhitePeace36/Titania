@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
+
 /* Interfaces Titania calls on objects implemented elsewhere (WASAPI in src/audio.cpp) and the
  * interfaces it implements keep external linkage: CLAUDE.md, "Known gotchas". Layouts follow the
  * SDK's dsound.h, mmdeviceapi.h and audioclient.h. */
@@ -378,18 +380,24 @@ struct DsLock {
         }
         for (;;) {
             if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
+            uintptr_t prev_futex = tt_blocked_futex;
+            tt_blocked_futex = (uintptr_t)lk;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            while (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
-                tt_ns_blocked--;
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_blocked_futex = prev_futex;
                 tt_nosuspend_leave(); tt_nosuspend_enter();
-                tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                continue;
             }
             if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
                 tt_futex_wait(lk, 2u, NULL);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_blocked_futex = prev_futex;
         }
     }
-    static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 0x7fffffff); }
+    static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 1); }
     static WINAPI __attribute__((noinline, cold)) void nosuspend_leave_slow(void) { tt_nosuspend_leave_slow(); }
     __attribute__((always_inline)) void lock()
     {
