@@ -8,6 +8,7 @@
 #include "crt_refuse.h"
 #include "titania.h"
 #include "crt_x87.h"
+#include "util/open_eintr.h"
 #include <complex>
 #include <math.h>
 #include <fenv.h>
@@ -277,7 +278,7 @@ int console_key(bool wide)                     /* -2: no console, the bytes of s
     pushed = (int)(k >> 8 & 0xFF);
     return (int)(k & 0xFF);
 }
-int con_out() { static int fd = -2; if (fd == -2) { int t = open("/dev/tty", O_WRONLY | O_CLOEXEC | O_NOCTTY); fd = t >= 0 ? t : 1; } return fd; }
+int con_out() { static int fd = -2; if (fd == -2) { int t = tt_open_eintr("/dev/tty", O_WRONLY | O_CLOEXEC | O_NOCTTY); fd = t >= 0 ? t : 1; } return fd; }
 int raw_byte()
 {
     struct termios old, raw;
@@ -319,7 +320,9 @@ static CDECL int tt__kbhit(void)
     const int k = (int)tt_console_getch(true, true);
     if (k >= 0) return k;
     struct pollfd p = { 0, POLLIN, 0 };
-    return poll(&p, 1, 0) > 0 && (p.revents & POLLIN) ? 1 : 0;
+    int r;
+    do { r = poll(&p, 1, 0); } while (r < 0 && errno == EINTR);
+    return r > 0 && (p.revents & POLLIN) ? 1 : 0;
 }
 static CDECL int tt__getch_conio(void) { if (pushed != -1) { int c = pushed; pushed = -1; return c; } int k = console_key(false); return k == -2 ? raw_byte() : k; }
 static CDECL unsigned short tt__getwch(void)

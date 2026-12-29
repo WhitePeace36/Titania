@@ -2524,10 +2524,12 @@ public:
         MFVideoNormalizedRect_ src_c;
         RECT dst_c;
         MFARGB_ border_c;
-        if (src) { src_c = *src; src = &src_c; }
-        if (dst) { dst_c = *dst; dst = &dst_c; }
-        if (border) { border_c = *border; border = &border_c; }
+        if (src) { if (!tt_peek_copy(&src_c, src, sizeof src_c)) return E_POINTER; src = &src_c; }
+        if (dst) { if (!tt_peek_copy(&dst_c, dst, sizeof dst_c)) return E_POINTER; dst = &dst_c; }
+        if (border) { if (!tt_peek_copy(&border_c, border, sizeof border_c)) return E_POINTER; border = &border_c; }
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         void *tex = nullptr;
         HRESULT qhr;
         { tt::AppCall app; qhr = surface->QueryInterface(StackGuid(IID_ID3D11Texture2D), &tex); }
@@ -2552,8 +2554,7 @@ public:
     }
     HRESULT WINAPI GetStatistics(DWORD id, PROPVARIANT *v) override
     {
-        if (!v) return E_POINTER;
-        memset(v, 0, sizeof *v);
+        if (!v || !tt_mem_writable(v, sizeof *v) || !tt_poke_zero(v, sizeof *v)) return E_POINTER;
         PROPVARIANT pv = {};
         {
             tt::ScopedLock l(lock_);
@@ -2568,8 +2569,7 @@ public:
             default: return E_INVALIDARG;
             }
         }
-        *v = pv;
-        return S_OK;
+        return tt_poke_copy(v, &pv, sizeof pv) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI UpdateVideoStream(const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *) override
     {
@@ -2624,8 +2624,7 @@ public:
             if (!flags) return E_POINTER;
             ch = characteristics_;
         }
-        *flags = ch;
-        return S_OK;
+        return tt_poke(flags, ch) ? S_OK : E_POINTER;
     }
     HRESULT grab_pd(tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> **out)
     {

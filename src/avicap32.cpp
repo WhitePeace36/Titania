@@ -11,6 +11,7 @@
 #include "titania.h"
 #include "util/acp_cut.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -606,16 +607,18 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return (LRESULT)fmt.size();
     }
     case WM_CAP_SET_VIDEOFORMAT_: {
-        if (wp < sizeof(BITMAPINFOHEADER_) || wp > 65536 || !lp || !tt_mem_readable((const void *)lp, (size_t)wp))
+        if (wp < sizeof(BITMAPINFOHEADER_) || !lp || !tt_mem_readable((const void *)lp, (size_t)wp))
             return FALSE;
         BITMAPINFOHEADER_ bih {};
-        memcpy(&bih, (const void *)lp, sizeof bih);
-        if (bih.biSize < sizeof(BITMAPINFOHEADER_) || bih.biSize > (DWORD)wp ||
+        if (!tt_peek_copy(&bih, (const void *)lp, sizeof bih)) return FALSE;
+        if (bih.biSize < sizeof(BITMAPINFOHEADER_) || (size_t)bih.biSize > (size_t)wp ||
             bih.biWidth <= 0 || bih.biHeight == 0 ||
             bih.biHeight == std::numeric_limits<LONG>::min())
             return FALSE;
-        std::vector<uint8_t> fmt((size_t)wp);
-        memcpy(fmt.data(), (const void *)lp, (size_t)wp);
+        std::vector<uint8_t> fmt;
+        if (!tt::try_vec_grow(fmt, (size_t)wp)) return FALSE;
+        fmt.resize((size_t)wp);
+        if (!tt_peek_copy(fmt.data(), (const void *)lp, (size_t)wp)) return FALSE;
         std::unique_ptr<tt_cam::CamStream> old_cam;
         pthread_mutex_lock(&g_cap_lock);
         CapWindowState *st = get_or_create_state_locked(hwnd);

@@ -21,7 +21,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <string>
+#include <vector>
 #include "util/measured_copy.h"
+#include "util/try_alloc.h"
 
 namespace tt_crt { const char *crt_strerror(int e, bool ucrt = false); WCHAR *env_dup_for(const WCHAR *name, bool wide); int crt_seh_filter(unsigned code, void *ep, bool fallback_unhandled); }   /* msvcrt.cpp, msvcrt_str.cpp */
 using tt_crt::crt_strerror;
@@ -259,19 +261,23 @@ static CDECL void tt__wmakepath(WCHAR *b, const WCHAR *d, const WCHAR *dir, cons
 
 /* _searchenv: the file in the current directory (as a full path), else in the directories the
  * environment variable lists (';'-separated, double quotes removed); "" and ENOENT when it is nowhere */
-static int search_env(const WCHAR *file, const WCHAR *var, WCHAR *buf, size_t n, bool wide_env = true)
+static int search_env_vec(const WCHAR *file, const WCHAR *var, std::vector<WCHAR> &out, bool wide_env = true)
 {
-    if (!file || !buf || !n) return invalid(EINVAL_);
-    buf[0] = 0;
+    out.clear();
+    if (!file) return invalid(EINVAL_);
     auto attrs = k32<DWORD (WINAPI *)(const WCHAR *)>("GetFileAttributesW");
     auto full = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW");
     if (attrs(file) != 0xFFFFFFFF) {
-        WCHAR tmp[260];
-        DWORD r = full(file, 260, tmp, nullptr);
-        if (!r || r >= 260) return fail(ERANGE_);
-        if (r + 1 > n) return fail(ERANGE_);
-        memcpy(buf, tmp, (r + 1) * sizeof(WCHAR));
-        return 0;
+        DWORD need = full(file, 0, nullptr, nullptr);
+        if (!need) return fail(ERANGE_);
+        for (;;) {
+            if (!tt::try_vec_grow(out, (size_t)need + 1)) return fail(12 /* ENOMEM */);
+            out.resize((size_t)need + 1);
+            DWORD r = full(file, (DWORD)out.size(), out.data(), nullptr);
+            if (!r) return fail(ERANGE_);
+            if (r < out.size()) { out.resize((size_t)r + 1); return 0; }
+            need = r;
+        }
     }
     WCHAR *dup = var ? tt_crt::env_dup_for(var, wide_env) : nullptr;   /* a copy: another thread's _putenv frees the entry */
     if (!dup) return fail(2 /* ENOENT */);
@@ -279,24 +285,51 @@ static int search_env(const WCHAR *file, const WCHAR *var, WCHAR *buf, size_t n,
     free(dup);
     const WCHAR *v = (const WCHAR *)list.c_str();
     size_t flen = slen(file);
+    std::vector<WCHAR> path;
     for (const WCHAR *s = v; *s; ) {
-        WCHAR path[260]; size_t len = 0;
-        while (*s && *s != ';' && len < 260) {
-            if (*s == '"') { s++; while (*s && *s != '"' && len < 260) path[len++] = *s++; if (*s == '"') s++; continue; }
-            path[len++] = *s++;
+        path.clear();
+        while (*s && *s != ';') {
+            if (*s == '"') {
+                s++;
+                while (*s && *s != '"') {
+                    if (!tt::try_vec_grow(path, path.size() + 1)) return fail(12 /* ENOMEM */);
+                    path.push_back(*s++);
+                }
+                if (*s == '"') s++;
+                continue;
+            }
+            if (!tt::try_vec_grow(path, path.size() + 1)) return fail(12 /* ENOMEM */);
+            path.push_back(*s++);
         }
-        while (*s && *s != ';') s++;
         if (*s == ';') s++;
-        if (!len || len >= 260) continue;
-        if (path[len - 1] != '\\' && path[len - 1] != '/') path[len++] = '\\';
-        if (len + flen >= 260) continue;
-        tt_copy_measured(path + len, file, flen);
-        if (attrs(path) == 0xFFFFFFFF) continue;
-        if (len + flen + 1 > n) return fail(ERANGE_);
-        memcpy(buf, path, (len + flen + 1) * sizeof(WCHAR));
+        if (path.empty()) continue;
+        size_t need_sep = (path.back() != '\\' && path.back() != '/') ? 1u : 0u;
+        size_t total = 0;
+        if (__builtin_add_overflow(path.size(), need_sep, &total) ||
+            __builtin_add_overflow(total, flen, &total) ||
+            __builtin_add_overflow(total, (size_t)1, &total) ||
+            !tt::try_vec_grow(path, total))
+            return fail(12 /* ENOMEM */);
+        if (need_sep) path.push_back('\\');
+        size_t base = path.size();
+        path.resize(total);
+        tt_copy_measured(path.data() + base, file, flen);
+        if (attrs(path.data()) == 0xFFFFFFFF) continue;
+        out.swap(path);
         return 0;
     }
     return fail(2 /* ENOENT */);
+}
+static int search_env(const WCHAR *file, const WCHAR *var, WCHAR *buf, size_t n, bool wide_env = true)
+{
+    if (!file || !buf || !n) return invalid(EINVAL_);
+    buf[0] = 0;
+    std::vector<WCHAR> out;
+    int r = search_env_vec(file, var, out, wide_env);
+    if (r) return r;
+    if (out.size() > n) return fail(ERANGE_);
+    memcpy(buf, out.data(), out.size() * sizeof(WCHAR));
+    return 0;
 }
 static CDECL int tt__wsearchenv_s(const WCHAR *file, const WCHAR *var, WCHAR *buf, size_t n) { return search_env(file, var, buf, n); }
 static CDECL void tt__wsearchenv(const WCHAR *file, const WCHAR *var, WCHAR *buf) { search_env(file, var, buf, 260); }
@@ -305,13 +338,14 @@ template <crt_dll D, bool U = (D != CRT_MSVCRT)> static CDECL int tt__searchenv_
     if (!file || !buf || !n) { if (D != CRT_SHARED && buf && n) buf[0] = 0; return crt_refuse<D>(EINVAL_); }
     if (!*file && D != CRT_SHARED) { buf[0] = 0; return fail(2 /* ENOENT */); }   /* (sweep368 *._searchenv_s(empty,...)) */
     const bool u8cp = crt_ctype_cp(nullptr, U) == 65001;
-    WCHAR *wf = u8cp ? tt_u2w(file, -1) : tt_acp2w(file, -1), *wv = var ? (u8cp ? tt_u2w(var, -1) : tt_acp2w(var, -1)) : nullptr, wb[260];
-    int r = search_env(wf, wv, wb, 260, false);
+    WCHAR *wf = u8cp ? tt_u2w(file, -1) : tt_acp2w(file, -1), *wv = var ? (u8cp ? tt_u2w(var, -1) : tt_acp2w(var, -1)) : nullptr;
+    std::vector<WCHAR> wb;
+    int r = wf ? search_env_vec(wf, wv, wb, false) : fail(12 /* ENOMEM */);
     free(wf); free(wv);
     buf[0] = 0;
     if (D == CRT_UCRT && r && !var) tt_crt_end();            /* a program with a handler ends too (sweep368 handler.ucrtbase._searchenv_s(cmd.exe,NULL,b,300)) */
     if (r) return r;
-    std::string s; { char *a = u8cp ? tt_w2u(wb, -1) : tt_w2acp(wb, -1); s = a ? a : ""; free(a); }
+    std::string s; { char *a = u8cp ? tt_w2u(wb.data(), -1) : tt_w2acp(wb.data(), -1); s = a ? a : ""; free(a); }
     if (s.size() + 1 > n) return fail(ERANGE_);
     memcpy(buf, s.c_str(), s.size() + 1);
     return 0;

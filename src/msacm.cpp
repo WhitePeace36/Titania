@@ -884,6 +884,7 @@ DWORD drv_max_format(const Drv *d) { DWORD m = 0; for (unsigned i = 0; i < d->nt
 
 }   // namespace
 
+static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags);
 static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *wsrc, const void *wdst, const void *filter, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
     (void)cb; (void)inst;
@@ -927,8 +928,10 @@ static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *ws
         if (!st->mp3) { delete st; return ACMERR_NOTPOSSIBLE; }
     }
     { tt::ScopedLock l(lock); streams.insert(st); }
-    *phas = (HANDLE)st;
-    return MMSYSERR_NOERROR;
+    HANDLE h = (HANDLE)st;
+    if (tt_poke_copy(phas, &h, sizeof h)) return MMSYSERR_NOERROR;
+    tt_acmStreamClose(h, 0);
+    return MMSYSERR_INVALPARAM;
 }
 static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags)
 {
@@ -1554,8 +1557,10 @@ static WINAPI MMRESULT tt_acmDriverOpen(HANDLE *phad, HANDLE hadid, DWORD flags)
     if (!o) return MMSYSERR_NOMEM;
     o->drv = d;
     { tt::ScopedLock l(lock); open_drvs.insert(o); }
-    *phad = (HANDLE)o;
-    return MMSYSERR_NOERROR;
+    HANDLE h = (HANDLE)o;
+    if (tt_poke_copy(phad, &h, sizeof h)) return MMSYSERR_NOERROR;
+    tt_acmDriverClose(h, 0);
+    return MMSYSERR_INVALPARAM;
 }
 static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
 {

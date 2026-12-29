@@ -171,20 +171,24 @@ void apply_rate(flow &f, uint64_t bps)
 
 typedef struct { USHORT MajorVersion, MinorVersion; } QOS_VERSION;
 
+static WINAPI BOOL tt_QOSCloseHandle(HANDLE h);
 static WINAPI BOOL tt_QOSCreateHandle(QOS_VERSION *v, HANDLE *out)
 {
-    if (!v || !out || !tt_mem_readable(v, sizeof *v) || !tt_mem_writable(out, sizeof *out)) {
+    QOS_VERSION ver;
+    if (!v || !out || !tt_peek_copy(&ver, v, sizeof ver) || !tt_mem_writable(out, sizeof *out)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    QOS_VERSION ver;
-    memcpy(&ver, v, sizeof ver);
     if (ver.MajorVersion != 1 || ver.MinorVersion != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     qos *q = new (std::nothrow) qos{ nullptr, 1, {}, {}, {} };
     if (!q) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     HANDLE h;
     { tt::ScopedLock g(lock); h = q->h = (HANDLE)(++handle_seq << 2); handles.push_back(q); }
-    memcpy(out, &h, sizeof h);
+    if (!tt_poke_copy(out, &h, sizeof h)) {
+        tt_QOSCloseHandle(h);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }

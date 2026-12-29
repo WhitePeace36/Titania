@@ -16,6 +16,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
@@ -660,7 +661,7 @@ public:
     }
     HRESULT WINAPI GetTotalLength(DWORD *len) override
     {
-        if (!len) return E_INVALIDARG;
+        if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
         tt::CallRefs refs;
         auto *snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
         if (!snap) return E_OUTOFMEMORY;
@@ -684,8 +685,7 @@ public:
             t += n;
             if (t > UINT32_MAX) return (HRESULT)0x80070216;   /* HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW) */
         }
-        *len = (DWORD)t;
-        return S_OK;
+        return tt_poke(len, (DWORD)t) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI CopyToBuffer(IMFMediaBuffer_ *dst) override
     {
@@ -889,12 +889,13 @@ static WINAPI HRESULT tt_MFPutWaitingWorkItem(HANDLE event, LONG priority, IMFAs
 static WINAPI HRESULT tt_MFCancelWorkItem(ULONGLONG key) { return tt_rtwq_cancel_work_item(key); }
 static WINAPI HRESULT tt_MFAddPeriodicCallback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key) { return tt_rtwq_add_periodic_callback(cb, ctx, key); }
 static WINAPI HRESULT tt_MFRemovePeriodicCallback(DWORD key) { return tt_rtwq_remove_periodic_callback(key); }
-static WINAPI HRESULT tt_MFGetTimerPeriodicity(DWORD *period) { if (!tt_mf_started()) return MF_E_SHUTDOWN; if (!period) return E_POINTER; *period = 10; return S_OK; }
+static WINAPI HRESULT tt_MFGetTimerPeriodicity(DWORD *period) { if (!tt_mf_started()) return MF_E_SHUTDOWN; if (!period || !tt_poke(period, (DWORD)10)) return E_POINTER; return S_OK; }
 
 static WINAPI HRESULT tt_MFCreatePathFromURL(const WCHAR *url, WCHAR **ret_path)
 {
-    if (ret_path) *ret_path = nullptr;
-    if (!url || !ret_path) return E_POINTER;
+    if (!ret_path || !tt_mem_writable(ret_path, sizeof(*ret_path)) || !tt_poke(ret_path, (WCHAR *)nullptr)) return E_POINTER;
+    size_t ulen = 0;
+    if (!url || !tt_peek_len(url, &ulen)) return E_POINTER;
     typedef HRESULT (WINAPI *pcfu_t)(const WCHAR *, WCHAR *, DWORD *, DWORD);
     static const pcfu_t pcfu = (pcfu_t)tt_builtin_lookup("shlwapi", "PathCreateFromUrlW");
     if (!pcfu) return E_FAIL;
@@ -913,7 +914,7 @@ static WINAPI HRESULT tt_MFCreatePathFromURL(const WCHAR *url, WCHAR **ret_path)
         if (!out) { free(big); return E_OUTOFMEMORY; }
         memcpy(out, big, ((size_t)cap + 1) * sizeof(WCHAR));
         free(big);
-        *ret_path = out;
+        if (!tt_poke(ret_path, out)) { tt_CoTaskMemFree(out); return E_POINTER; }
         return S_OK;
     }
     if (hr < 0) return hr;
@@ -921,7 +922,7 @@ static WINAPI HRESULT tt_MFCreatePathFromURL(const WCHAR *url, WCHAR **ret_path)
     WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(((size_t)len + 1) * sizeof(WCHAR));
     if (!out) return E_OUTOFMEMORY;
     memcpy(out, stack_buf, ((size_t)len + 1) * sizeof(WCHAR));
-    *ret_path = out;
+    if (!tt_poke(ret_path, out)) { tt_CoTaskMemFree(out); return E_POINTER; }
     return S_OK;
 }
 
@@ -1098,18 +1099,22 @@ public:
             return S_OK;
         }
         if (!tt_probe_com_iface(result, 7, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
         tt::IUnknown *o = nullptr;
         HRESULT ghr;
         { tt::AppCall app; ghr = result->GetObject(&o); }
         if (ghr < 0 || !o) return E_FAIL;
+        refs.hold(o, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         if (!tt_probe_com_iface(o, 3, true)) return E_FAIL;
         IMFMediaEvent_ *qi_ev = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = o->QueryInterface(StackGuid(IID_IMFMediaEvent), (void **)&qi_ev); }
-        tt::com_release_safe(o);
-        if (hr >= 0 && !tt_poke(ev, qi_ev)) {
-            tt::com_release_safe(qi_ev);
-            return E_POINTER;
+        if (hr >= 0 && qi_ev)
+            refs.hold(qi_ev, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
+        refs.undo(o);
+        if (hr >= 0) {
+            if (!tt_poke(ev, qi_ev)) return E_POINTER;
+            if (qi_ev) refs.give(qi_ev);
         }
         return hr;
     }

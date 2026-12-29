@@ -5505,28 +5505,37 @@ std::vector<Candidate> enumerate(const GUID &category, UINT32 flags, const MFT_R
 static WINAPI HRESULT tt_MFTEnumEx(GUID category, UINT32 flags, const MFT_REGISTER_TYPE_INFO_ *in, const MFT_REGISTER_TYPE_INFO_ *out,
                                    IMFActivate_ ***activates, UINT32 *count)
 {
-    if (!activates || !count) return E_POINTER;
-    *activates = nullptr; *count = 0;
+    if (!activates || !count || !tt_mem_writable(activates, sizeof(*activates)) || !tt_mem_writable(count, sizeof(*count)))
+        return E_POINTER;
+    MFT_REGISTER_TYPE_INFO_ in_c, out_c;
+    if (in) { if (!tt_peek_copy(&in_c, in, sizeof in_c)) return E_POINTER; in = &in_c; }
+    if (out) { if (!tt_peek_copy(&out_c, out, sizeof out_c)) return E_POINTER; out = &out_c; }
+    if (!tt_poke(activates, (IMFActivate_ **)nullptr) || !tt_poke(count, (UINT32)0)) return E_POINTER;
     std::vector<Candidate> c = enumerate(category, flags, in, out);
     if (c.empty()) return S_OK;
-    *activates = (IMFActivate_ **)tt_CoTaskMemAlloc(c.size() * sizeof(IMFActivate_ *));
-    if (!*activates) {
+    IMFActivate_ **arr = (IMFActivate_ **)tt_CoTaskMemAlloc(c.size() * sizeof(IMFActivate_ *));
+    if (!arr) {
         for (size_t j = 0; j < c.size(); j++) if (c[j].factory) c[j].factory->unpin();
         return E_OUTOFMEMORY;
     }
     for (size_t i = 0; i < c.size(); i++) {
         auto *a = new (std::nothrow) MftActivate(c[i]);
         if (!a) {
-            for (size_t j = 0; j < i; j++) (*activates)[j]->Release();
+            for (size_t j = 0; j < i; j++) arr[j]->Release();
             for (size_t j = i; j < c.size(); j++) if (c[j].factory) c[j].factory->unpin();
-            tt_CoTaskMemFree(*activates);
-            *activates = nullptr;
+            tt_CoTaskMemFree(arr);
             return E_OUTOFMEMORY;
         }
-        (*activates)[i] = a;
+        arr[i] = a;
         if (c[i].factory) c[i].factory->unpin();
     }
-    *count = (UINT32)c.size();
+    if (!tt_poke(activates, arr) || !tt_poke(count, (UINT32)c.size())) {
+        tt_poke(activates, (IMFActivate_ **)nullptr);
+        tt_poke(count, (UINT32)0);
+        for (size_t j = 0; j < c.size(); j++) arr[j]->Release();
+        tt_CoTaskMemFree(arr);
+        return E_POINTER;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFTEnum2(GUID category, UINT32 flags, const MFT_REGISTER_TYPE_INFO_ *in, const MFT_REGISTER_TYPE_INFO_ *out,
@@ -5539,14 +5548,29 @@ static WINAPI HRESULT tt_MFTEnum(GUID category, UINT32 flags, const MFT_REGISTER
                                  IMFAttributes_ *attrs, GUID **clsids, UINT32 *count)
 {
     (void)flags; (void)attrs;
-    if (!clsids || !count) return E_POINTER;
-    *clsids = nullptr; *count = 0;
+    if (!clsids || !count || !tt_mem_writable(clsids, sizeof(*clsids)) || !tt_mem_writable(count, sizeof(*count)))
+        return E_POINTER;
+    MFT_REGISTER_TYPE_INFO_ in_c, out_c;
+    if (in) { if (!tt_peek_copy(&in_c, in, sizeof in_c)) return E_POINTER; in = &in_c; }
+    if (out) { if (!tt_peek_copy(&out_c, out, sizeof out_c)) return E_POINTER; out = &out_c; }
+    if (!tt_poke(clsids, (GUID *)nullptr) || !tt_poke(count, (UINT32)0)) return E_POINTER;
     std::vector<Candidate> c = enumerate(category, 1 /* SYNCMFT: MFTEnum lists registered synchronous MFTs */, in, out);
     if (c.empty()) return S_OK;
-    *clsids = (GUID *)tt_CoTaskMemAlloc(c.size() * sizeof(GUID));
-    if (!*clsids) return E_OUTOFMEMORY;
-    for (size_t i = 0; i < c.size(); i++) (*clsids)[i] = c[i].clsid;
-    *count = (UINT32)c.size();
+    GUID *arr = (GUID *)tt_CoTaskMemAlloc(c.size() * sizeof(GUID));
+    if (!arr) {
+        for (auto &x : c) if (x.factory) x.factory->unpin();
+        return E_OUTOFMEMORY;
+    }
+    for (size_t i = 0; i < c.size(); i++) {
+        arr[i] = c[i].clsid;
+        if (c[i].factory) c[i].factory->unpin();
+    }
+    if (!tt_poke(clsids, arr) || !tt_poke(count, (UINT32)c.size())) {
+        tt_poke(clsids, (GUID *)nullptr);
+        tt_poke(count, (UINT32)0);
+        tt_CoTaskMemFree(arr);
+        return E_POINTER;
+    }
     return S_OK;
 }
 static bool registry_mft_by_clsid(const GUID &clsid, Candidate *out)
@@ -5600,12 +5624,20 @@ static bool registry_mft_by_clsid(const GUID &clsid, Candidate *out)
 
 static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_INFO_ **in, UINT32 *nin, MFT_REGISTER_TYPE_INFO_ **out, UINT32 *nout, IMFAttributes_ **attrs)
 {
-    if (name) *name = nullptr;
-    if (in) *in = nullptr;
-    if (nin) *nin = 0;
-    if (out) *out = nullptr;
-    if (nout) *nout = 0;
-    if (attrs) *attrs = nullptr;
+    if ((name && !tt_mem_writable(name, sizeof(*name))) ||
+        (in && !tt_mem_writable(in, sizeof(*in))) ||
+        (nin && !tt_mem_writable(nin, sizeof(*nin))) ||
+        (out && !tt_mem_writable(out, sizeof(*out))) ||
+        (nout && !tt_mem_writable(nout, sizeof(*nout))) ||
+        (attrs && !tt_mem_writable(attrs, sizeof(*attrs))))
+        return E_POINTER;
+    if ((name && !tt_poke(name, (WCHAR *)nullptr)) ||
+        (in && !tt_poke(in, (MFT_REGISTER_TYPE_INFO_ *)nullptr)) ||
+        (nin && !tt_poke(nin, (UINT32)0)) ||
+        (out && !tt_poke(out, (MFT_REGISTER_TYPE_INFO_ *)nullptr)) ||
+        (nout && !tt_poke(nout, (UINT32)0)) ||
+        (attrs && !tt_poke(attrs, (IMFAttributes_ *)nullptr)))
+        return E_POINTER;
     static const GUID MFT_CATEGORY_OTHER_ = { 0x90175d57, 0xb7ea, 0x4901, { 0xae, 0xb3, 0x93, 0x3a, 0x87, 0x47, 0x75, 0x6f } };
     const GUID *const cats[] = { &MFT_CATEGORY_VIDEO_DECODER, &MFT_CATEGORY_AUDIO_DECODER, &MFT_CATEGORY_VIDEO_PROCESSOR, &MFT_CATEGORY_VIDEO_EFFECT,
                                  &MFT_CATEGORY_AUDIO_EFFECT, &MFT_CATEGORY_VIDEO_ENCODER, &MFT_CATEGORY_AUDIO_ENCODER, &MFT_CATEGORY_OTHER_ };
@@ -5621,6 +5653,7 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
     WCHAR *name_out = nullptr;
     MFT_REGISTER_TYPE_INFO_ *in_out = nullptr, *out_out = nullptr;
     IMFAttributes_ *attr_out = nullptr;
+    UINT32 nin_val = 0, nout_val = 0;
     if (name) {
         WCHAR *w = tt_u2w(found.name.c_str(), -1);
         if (!w) return E_OUTOFMEMORY;
@@ -5639,21 +5672,34 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
         memcpy(*p, v.data(), v.size() * sizeof v[0]);
         return true;
     };
-    bool ok = copy(found.in, in ? &in_out : nullptr, nin) && copy(found.out, out ? &out_out : nullptr, nout);
+    bool ok = copy(found.in, in ? &in_out : nullptr, &nin_val) && copy(found.out, out ? &out_out : nullptr, &nout_val);
     if (ok && attrs) ok = tt_mf_create_attributes(&attr_out) >= 0 && attr_out != nullptr;
     if (!ok) {
         if (name_out) tt_CoTaskMemFree(name_out);
         if (in_out) tt_CoTaskMemFree(in_out);
         if (out_out) tt_CoTaskMemFree(out_out);
         if (attr_out) attr_out->Release();
-        if (nin) *nin = 0;
-        if (nout) *nout = 0;
         return E_OUTOFMEMORY;
     }
-    if (name) *name = name_out;
-    if (in) *in = in_out;
-    if (out) *out = out_out;
-    if (attrs) *attrs = attr_out;
+    bool wrote = (!name || tt_poke(name, name_out)) &&
+                 (!in || tt_poke(in, in_out)) &&
+                 (!nin || tt_poke(nin, nin_val)) &&
+                 (!out || tt_poke(out, out_out)) &&
+                 (!nout || tt_poke(nout, nout_val)) &&
+                 (!attrs || tt_poke(attrs, attr_out));
+    if (!wrote) {
+        if (name) tt_poke(name, (WCHAR *)nullptr);
+        if (in) tt_poke(in, (MFT_REGISTER_TYPE_INFO_ *)nullptr);
+        if (nin) tt_poke(nin, (UINT32)0);
+        if (out) tt_poke(out, (MFT_REGISTER_TYPE_INFO_ *)nullptr);
+        if (nout) tt_poke(nout, (UINT32)0);
+        if (attrs) tt_poke(attrs, (IMFAttributes_ *)nullptr);
+        if (name_out) tt_CoTaskMemFree(name_out);
+        if (in_out) tt_CoTaskMemFree(in_out);
+        if (out_out) tt_CoTaskMemFree(out_out);
+        if (attr_out) attr_out->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GUID &category, const WCHAR *name, UINT32 flags,

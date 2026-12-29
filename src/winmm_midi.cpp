@@ -1256,7 +1256,34 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
         tt::ScopedLock l(g.lock);
         handles.push_back(o);
     }
-    *out = (HANDLE)o;
+    if (!tt_poke(out, (HANDLE)o)) {
+        {
+            tt::ScopedLock l(g.lock);
+            o->closing = true;
+            auto it = std::find(handles.begin(), handles.end(), o);
+            if (it != handles.end()) handles.erase(it);
+        }
+        bool exiting = tt_process_only_exiter();
+        if (Stream *s = o->strm) {
+            { tt::ScopedLock l(s->lock); s->quit = true; }
+            pthread_cond_broadcast(&s->cv);
+            exiting = exiting || tt_process_only_exiter();
+            if (!exiting) {
+                api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(s->thread, 0xFFFFFFFF);
+                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
+                delete s;
+            }
+        }
+        bool is_synth = o->kind == PORT_SYNTH;
+        if (!exiting) {
+            if (o->alsa_enc) alsa.p_snd_midi_event_free(o->alsa_enc);
+            if (o->alsa_seq) alsa.p_snd_seq_close(o->alsa_seq);
+            tt::kill_magic(o->magic);
+            delete o;
+        }
+        if (is_synth) synth_release();
+        return MMSYSERR_INVALPARAM;
+    }
     std::string().swap(port.name);
     callback(o, MOM_OPEN, 0);
     return MMSYSERR_NOERROR;
@@ -1768,8 +1795,7 @@ static WINAPI MMRESULT tt_midiOutOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_
     if (flags & ~CALLBACK_TYPEMASK) return MMSYSERR_INVALFLAG;
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
         return MMSYSERR_INVALFLAG;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (HANDLE)nullptr)) return MMSYSERR_INVALPARAM;
     if (id >= num_out_devs() && id != MIDI_MAPPER) return MMSYSERR_BADDEVICEID;
     if (!check_callback(cb, flags)) return MMSYSERR_INVALPARAM;
     return open_handle(out, id, cb, inst, flags, false);
@@ -2010,8 +2036,7 @@ static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_P
     if (flags & ~(CALLBACK_TYPEMASK | 0x20 /* MIDI_IO_STATUS */)) return MMSYSERR_INVALFLAG;
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
         return MMSYSERR_INVALFLAG;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (HANDLE)nullptr)) return MMSYSERR_INVALPARAM;
     MidiPort port;
     if (!get_in_port(id, &port)) return MMSYSERR_BADDEVICEID;
     if (!check_callback(cb, flags)) return MMSYSERR_INVALPARAM;
@@ -2056,7 +2081,37 @@ static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_P
         tt::ScopedLock l(in_lock);
         in_handles.push_back(m);
     }
-    *out = (HANDLE)m;
+    if (!tt_poke(out, (HANDLE)m)) {
+        {
+            tt::ScopedLock l(in_lock);
+            m->closing = true;
+            auto it = std::find(in_handles.begin(), in_handles.end(), m);
+            if (it != in_handles.end()) in_handles.erase(it);
+        }
+        bool exiting = tt_process_only_exiter();
+        if (m->thread) {
+            m->quit.store(true, std::memory_order_release);
+            char b = 1;
+            if (m->wake_pipe[1] >= 0) {
+                ssize_t r;
+                do { r = write(m->wake_pipe[1], &b, 1); } while (r < 0 && errno == EINTR);
+                (void)r;
+            }
+            exiting = exiting || tt_process_only_exiter();
+            if (!exiting) {
+                api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(m->thread, 0xFFFFFFFF);
+                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(m->thread);
+            }
+        }
+        if (!exiting) {
+            if (m->wake_pipe[0] >= 0) { close(m->wake_pipe[0]); close(m->wake_pipe[1]); }
+            if (m->alsa_dec) alsa.p_snd_midi_event_free(m->alsa_dec);
+            if (m->alsa_seq) alsa.p_snd_seq_close(m->alsa_seq);
+            tt::kill_magic(m->magic);
+            delete m;
+        }
+        return MMSYSERR_INVALPARAM;
+    }
     fire_cb({ (HANDLE)m, m->cb_type, m->cb, m->inst }, MIM_OPEN, 0, 0);
     return MMSYSERR_NOERROR;
 }
@@ -2244,8 +2299,7 @@ static WINAPI MMRESULT tt_midiInMessage(HANDLE h, UINT msg, DWORD_PTR a, DWORD_P
 
 static WINAPI MMRESULT tt_midiStreamOpen(HANDLE *out, UINT *id, DWORD n, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (HANDLE)nullptr)) return MMSYSERR_INVALPARAM;
     if (!id || n != 1 || !tt_mem_readable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
     DWORD type = flags & CALLBACK_TYPEMASK;
     if (flags & ~CALLBACK_TYPEMASK) return MMSYSERR_INVALFLAG;

@@ -5120,29 +5120,37 @@ static WINAPI BOOL tt_SetupDiDestroyClassImageList(SP_CLASSIMAGELIST_DATA *data)
 }
 static WINAPI BOOL tt_SetupDiGetClassImageIndex(SP_CLASSIMAGELIST_DATA *data, const GUID *cls, INT *out)
 {
-    if (!data || !tt_mem_readable(data, sizeof *data)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (!data) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     SP_CLASSIMAGELIST_DATA copy;
-    memcpy(&copy, data, sizeof copy);
+    if (!tt_peek_copy(&copy, data, sizeof copy)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (copy.cbSize != sizeof copy) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    if (!cls || !out || !tt_mem_readable(cls, sizeof(GUID)) || !tt_mem_writable(out, sizeof(INT))) {
+    GUID g;
+    if (!cls || !out || !tt_peek_copy(&g, cls, sizeof g) || !tt_mem_writable(out, sizeof(INT))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    GUID g = load_guid(cls);
-    tt::ScopedLock l(cil_lock);
-    auto it = std::find_if(class_imagelists.begin(), class_imagelists.end(),
-                           [&](ClassImageList *p) { return (ULONG_PTR)p == copy.Reserved && p->magic == CIL_MAGIC; });
-    if (it == class_imagelists.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    const ClassImageList *cil = *it;
-    for (size_t i = 0; i < cil->guids.size(); i++) {
-        if (tt_guid_eq(cil->guids[i], g)) {
-            *out = (INT)i + 1;
-            return TRUE;
+    INT idx = 0;
+    bool valid = false, found = false;
+    {
+        tt::ScopedLock l(cil_lock);
+        auto it = std::find_if(class_imagelists.begin(), class_imagelists.end(),
+                               [&](ClassImageList *p) { return (ULONG_PTR)p == copy.Reserved && p->magic == CIL_MAGIC; });
+        if (it != class_imagelists.end()) {
+            valid = true;
+            const ClassImageList *cil = *it;
+            for (size_t i = 0; i < cil->guids.size(); i++) {
+                if (tt_guid_eq(cil->guids[i], g)) {
+                    idx = (INT)i + 1;
+                    found = true;
+                    break;
+                }
+            }
         }
     }
-    *out = 0;
-    tt_set_last_error(ERROR_INVALID_CLASS);
-    return FALSE;
+    if (!valid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_poke_copy(out, &idx, sizeof idx)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!found) { tt_set_last_error(ERROR_INVALID_CLASS); return FALSE; }
+    return TRUE;
 }
 
 /* ---- install params & driver lists ---- */

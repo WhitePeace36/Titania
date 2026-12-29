@@ -1341,18 +1341,17 @@ public:
     Device *impl() const { return v_; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER_;
-        *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER_;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER_;
-        const GUID &riid = *piid;
+        GUID riid;
+        if (!piid || !tt_peek_copy(&riid, piid, sizeof riid)) return E_POINTER_;
         bool wide = sizeof(C) == 2;
         if (riid == IID_IUnknown) {
             void *u = v_->unk;
             if (!u) u = __atomic_load_n(&v_->w, __ATOMIC_ACQUIRE);
             if (!u) u = __atomic_load_n(&v_->a, __ATOMIC_ACQUIRE);
-            *out = u;
             ((tt::IUnknown *)u)->AddRef();
+            if (!tt_poke(out, u)) { ((tt::IUnknown *)u)->Release(); return E_POINTER_; }
             return S_OK;
         }
         bool is_w = riid == IID_IDirectInputDeviceW || riid == IID_IDirectInputDevice2W || riid == IID_IDirectInputDevice7W || riid == IID_IDirectInputDevice8W;
@@ -1360,13 +1359,17 @@ public:
         bool is8 = riid == IID_IDirectInputDevice8W || riid == IID_IDirectInputDevice8A;
         if ((is8 && v_->version < 0x800) || (!is8 && (is_w || is_a) && v_->version >= 0x800)) return E_NOINTERFACE;
         if (is_w || is_a) {
-            if (is_w == wide) { AddRef(); *out = this; return S_OK; }
+            if (is_w == wide) {
+                AddRef();
+                if (!tt_poke(out, (void *)this)) { Release(); return E_POINTER_; }
+                return S_OK;
+            }
             void *res = is_w
                 ? (void *)lazy_slot(&v_->w, [&]() { return new (std::nothrow) DeviceT<WCHAR>(v_); }, [](DeviceT<WCHAR> *p) { delete p; })
                 : (void *)lazy_slot(&v_->a, [&]() { return new (std::nothrow) DeviceT<char>(v_); }, [](DeviceT<char> *p) { delete p; });
             if (!res) return E_OUTOFMEMORY;
             v_->addref();
-            *out = res;
+            if (!tt_poke(out, res)) { ((tt::IUnknown *)res)->Release(); return E_POINTER_; }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -3641,9 +3644,7 @@ public:
     ULONG WINAPI Release() override { return s_->inner.Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !out) return E_POINTER_;
-        return s_->inner.QueryInterface(*piid, out);
+        return s_->inner.QueryInterface(iid, out);
     }
     HRESULT create_device(const GUID *g, IDirectInputDevice8T<C> **out, tt::IUnknown *outer, bool di8)
     {
@@ -3891,9 +3892,9 @@ ULONG WINAPI DInput::InnerUnk::Release()
 HRESULT WINAPI DInput::InnerUnk::QueryInterface(const GUID &iid, void **out)
 {
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !out) return E_POINTER_;
-    *out = nullptr;
-    const GUID &riid = *piid;
+    GUID riid;
+    if (!piid || !out || !tt_peek_copy(&riid, piid, sizeof riid) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
+    if (!tt_poke(out, (void *)nullptr)) return E_POINTER_;
     void **slot = nullptr; int which = -1;
     if (riid == IID_IUnknown) {
         slot = s_->di8 ? &s_->w8 : &s_->w7; which = s_->di8 ? 0 : 2;
@@ -3906,7 +3907,7 @@ HRESULT WINAPI DInput::InnerUnk::QueryInterface(const GUID &iid, void **out)
         void *jc = lazy_slot(&s_->jc, [&]() { return new_joyconfig(s_); }, delete_joyconfig);
         if (!jc) return E_OUTOFMEMORY;
         ((tt::IUnknown *)jc)->AddRef();
-        *out = jc;
+        if (!tt_poke(out, jc)) { ((tt::IUnknown *)jc)->Release(); return E_POINTER_; }
         return S_OK;
     }
     if (!slot) return E_NOINTERFACE;
@@ -3924,7 +3925,7 @@ HRESULT WINAPI DInput::InnerUnk::QueryInterface(const GUID &iid, void **out)
     });
     if (!res) return E_OUTOFMEMORY;
     ((tt::IUnknown *)res)->AddRef();
-    *out = res;
+    if (!tt_poke(out, res)) { ((tt::IUnknown *)res)->Release(); return E_POINTER_; }
     return S_OK;
 }
 
@@ -3963,11 +3964,10 @@ public:
     explicit DevShellT(DevShell *s) : s_(s) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER_;
-        *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER_;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER_;
-        const GUID &riid = *piid;
+        GUID riid;
+        if (!piid || !tt_peek_copy(&riid, piid, sizeof riid)) return E_POINTER_;
         int want = -1;
         if (riid == IID_IUnknown) want = __atomic_load_n(&s_->face[1], __ATOMIC_ACQUIRE) ? 1 : W;
         else if (s_->di8) { if (riid == IID_IDirectInputDevice8W) want = 1; else if (riid == IID_IDirectInputDevice8A) want = 0; }
@@ -3981,7 +3981,7 @@ public:
         });
         if (!res) return E_OUTOFMEMORY;
         AddRef();
-        *out = res;
+        if (!tt_poke(out, res)) { Release(); return E_POINTER_; }
         return S_OK;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&s_->refs, 1, __ATOMIC_ACQ_REL); }
@@ -4198,11 +4198,7 @@ public:
     explicit JoyConfig8(DInput *s) : s_(s) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER_;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER_;
-        return s_->inner.QueryInterface(*piid, out);
+        return s_->inner.QueryInterface(iid, out);
     }
     ULONG WINAPI AddRef() override { return s_->inner.AddRef(); }
     ULONG WINAPI Release() override { return s_->inner.Release(); }

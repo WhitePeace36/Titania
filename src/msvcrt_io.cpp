@@ -22,6 +22,8 @@
 #include "util/win_id.h"
 #include "util/unwind_lock.h"
 #include "util/keep_errno.h"
+#include "util/try_alloc.h"
+#include <vector>
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -2726,10 +2728,21 @@ static void *tmpfile_(bool ucrt)
     typedef DWORD (WINAPI *gtp_t)(DWORD, WCHAR *);
     static gtp_t gtp;
     if (!gtp) gtp = k32<gtp_t>("GetTempPathW");
-    WCHAR dir[260];
-    DWORD n;
-    { KeepErrno k; n = gtp(260, dir); }
-    if (!n || n >= 240) { errno = ENOENT_; return nullptr; }
+    std::vector<WCHAR> dir;
+    DWORD n = 0;
+    {
+        KeepErrno k;
+        n = gtp(0, nullptr);
+        while (n) {
+            if (!tt::try_vec_grow(dir, (size_t)n + 1)) { k.e = ENOMEM_; return nullptr; }
+            dir.resize((size_t)n + 1);
+            DWORD got = gtp((DWORD)dir.size(), dir.data());
+            if (!got) { n = 0; break; }
+            if (got < dir.size()) { n = got; break; }
+            n = got;
+        }
+    }
+    if (!n) { errno = ENOENT_; return nullptr; }
     static unsigned counter;
     void *f;
     {   /* the stream first, as wfsopen: no lock of the table while a file is made on a slow disk */
@@ -2738,20 +2751,22 @@ static void *tmpfile_(bool ucrt)
     }
     if (!f) { errno = EMFILE_; return nullptr; }
     NewStream l(Locked{f});
+    std::vector<WCHAR> path;
     for (int tries = 0; tries < 1000; tries++) {
         char name[48];
         snprintf(name, sizeof name, "t%x.%x", (unsigned)getpid(), __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED));
-        WCHAR path[300];
-        memcpy(path, dir, n * sizeof(WCHAR));
-        size_t k = n;
-        for (const char *c = name; *c; c++) path[k++] = (WCHAR)*c;
-        path[k] = 0;
+        size_t nlen = strlen(name);
+        if (!tt::try_vec_grow(path, (size_t)n + nlen + 1)) { errno = ENOMEM_; return nullptr; }
+        path.resize((size_t)n + nlen + 1);
+        memcpy(path.data(), dir.data(), (size_t)n * sizeof(WCHAR));
+        for (size_t i = 0; i < nlen; i++) path[(size_t)n + i] = (WCHAR)(unsigned char)name[i];
+        path[(size_t)n + nlen] = 0;
         int fd;
-        int r = tt_crt_wsopen(path, O_CREAT_ | O_EXCL_ | O_BINARY_ | O_RDWR_ | O_TEMPORARY_, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0, ucrt);
+        int r = tt_crt_wsopen(path.data(), O_CREAT_ | O_EXCL_ | O_BINARY_ | O_RDWR_ | O_TEMPORARY_, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0, ucrt);
         if (r == EEXIST_) continue;
         if (r) return nullptr;
         if (init_fp(f, fd, IORW) < 0) { tt__close(fd); return nullptr; }
-        FView(f).tmpfname() = tt_w2u(path, -1);
+        FView(f).tmpfname() = tt_w2u(path.data(), -1);
         return f;
     }
     errno = EEXIST_;

@@ -1002,6 +1002,22 @@ static WINAPI BOOL tt_sc_CPGenRandom(ULONG_PTR hProv, DWORD dwLen, BYTE *pbBuffe
     return TRUE;
 }
 
+static BOOL sc_publish_key(ULONG_PTR *phKey, const std::shared_ptr<ScKeyObj> &k)
+{
+    ULONG_PTR kh = 0;
+    {
+        tt::ScopedLock lk(g_sc_lock);
+        kh = g_sc_next_handle++;
+        g_sc_keys[kh] = k;
+    }
+    if (!tt_poke_copy(phKey, &kh, sizeof(ULONG_PTR))) {
+        tt::ScopedLock lk(g_sc_lock);
+        g_sc_keys.erase(kh);
+        return sc_fail(ERROR_INVALID_PARAM_);
+    }
+    return TRUE;
+}
+
 static WINAPI BOOL tt_sc_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULONG_PTR *phKey)
 {
     auto p = sc_get_prov(hProv);
@@ -1027,22 +1043,33 @@ static WINAPI BOOL tt_sc_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, U
         if (!k->pkey) return sc_fail(SC_NTE_FAIL);
         k->eff_keylen = bits;
         ULONG_PTR kh = 0;
+        std::shared_ptr<ScContainer> cont;
+        std::shared_ptr<ScKeyObj> prev_key;
         {
             tt::ScopedLock lk(g_sc_lock);
-            std::shared_ptr<ScContainer> cont = p->ephemeral_cont;
+            cont = p->ephemeral_cont;
             if (!cont) {
                 std::string ck = sc_cont_key(p->spec->id, (p->flags & SC_CRYPT_MACHINE) != 0, p->container);
                 auto it = g_sc_containers.find(ck);
                 if (it != g_sc_containers.end()) cont = it->second;
             }
             if (cont) {
+                prev_key = is_sign ? cont->sign : cont->keyx;
                 if (is_sign) cont->sign = k->clone();
                 else cont->keyx = k->clone();
             }
             kh = g_sc_next_handle++;
             g_sc_keys[kh] = k;
         }
-        memcpy(phKey, &kh, sizeof(ULONG_PTR));
+        if (!tt_poke_copy(phKey, &kh, sizeof(ULONG_PTR))) {
+            tt::ScopedLock lk(g_sc_lock);
+            g_sc_keys.erase(kh);
+            if (cont) {
+                if (is_sign) cont->sign = std::move(prev_key);
+                else cont->keyx = std::move(prev_key);
+            }
+            return sc_fail(ERROR_INVALID_PARAM_);
+        }
         return TRUE;
     }
 
@@ -1065,14 +1092,7 @@ static WINAPI BOOL tt_sc_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, U
     DWORD bl = sc_block_bytes(Algid);
     if (bl) k->iv.assign(bl, 0);
 
-    ULONG_PTR kh = 0;
-    {
-        tt::ScopedLock lk(g_sc_lock);
-        kh = g_sc_next_handle++;
-        g_sc_keys[kh] = k;
-    }
-    memcpy(phKey, &kh, sizeof(ULONG_PTR));
-    return TRUE;
+    return sc_publish_key(phKey, k);
 }
 
 static WINAPI BOOL tt_sc_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PTR *phUserKey)
@@ -1102,7 +1122,11 @@ static WINAPI BOOL tt_sc_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PT
         kh = g_sc_next_handle++;
         g_sc_keys[kh] = dup;
     }
-    memcpy(phUserKey, &kh, sizeof(ULONG_PTR));
+    if (!tt_poke_copy(phUserKey, &kh, sizeof(ULONG_PTR))) {
+        tt::ScopedLock lk(g_sc_lock);
+        g_sc_keys.erase(kh);
+        return sc_fail(ERROR_INVALID_PARAM_);
+    }
     return TRUE;
 }
 
@@ -1124,7 +1148,12 @@ static WINAPI BOOL tt_sc_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hHa
         nbytes = bits / 8u;
     }
 
+    struct CleanseVec {
+        std::vector<BYTE> &v;
+        ~CleanseVec() { if (!v.empty()) OPENSSL_cleanse(v.data(), v.size()); }
+    };
     std::vector<BYTE> digest_copy;
+    CleanseVec cleanse_digest{ digest_copy };
     DWORD hash_algid = 0;
     {
         tt::ScopedLock lk(g_sc_lock);
@@ -1133,6 +1162,7 @@ static WINAPI BOOL tt_sc_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hHa
         hash_algid = h->algid;
     }
     std::vector<BYTE> derived;
+    CleanseVec cleanse_derived{ derived };
     if (digest_copy.size() >= nbytes) {
         derived.assign(digest_copy.begin(), digest_copy.begin() + nbytes);
     } else {
@@ -1147,18 +1177,20 @@ static WINAPI BOOL tt_sc_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hHa
             b2[i] ^= digest_copy[i];
         }
         unsigned int l1 = 0, l2 = 0;
-        if (!EVP_Digest(b1, 64, d1, &l1, md, nullptr) ||
-            !EVP_Digest(b2, 64, d2, &l2, md, nullptr))
-            return sc_fail(SC_NTE_FAIL);
-        derived.reserve(l1 + l2);
-        derived.insert(derived.end(), d1, d1 + l1);
-        derived.insert(derived.end(), d2, d2 + l2);
-        if (derived.size() < nbytes) derived.resize(nbytes, 0);
-        derived.resize(nbytes);
-        explicit_bzero(b1, sizeof(b1));
-        explicit_bzero(b2, sizeof(b2));
-        explicit_bzero(d1, sizeof(d1));
-        explicit_bzero(d2, sizeof(d2));
+        bool ok = EVP_Digest(b1, 64, d1, &l1, md, nullptr) &&
+                  EVP_Digest(b2, 64, d2, &l2, md, nullptr);
+        if (ok) {
+            derived.reserve(l1 + l2);
+            derived.insert(derived.end(), d1, d1 + l1);
+            derived.insert(derived.end(), d2, d2 + l2);
+            if (derived.size() < nbytes) derived.resize(nbytes, 0);
+            derived.resize(nbytes);
+        }
+        OPENSSL_cleanse(b1, sizeof(b1));
+        OPENSSL_cleanse(b2, sizeof(b2));
+        OPENSSL_cleanse(d1, sizeof(d1));
+        OPENSSL_cleanse(d2, sizeof(d2));
+        if (!ok) return sc_fail(SC_NTE_FAIL);
     }
 
     auto k = try_shared<ScKeyObj>();
@@ -1171,14 +1203,7 @@ static WINAPI BOOL tt_sc_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hHa
     DWORD bl = sc_block_bytes(Algid);
     if (bl) k->iv.assign(bl, 0);
 
-    ULONG_PTR kh = 0;
-    {
-        tt::ScopedLock lk(g_sc_lock);
-        kh = g_sc_next_handle++;
-        g_sc_keys[kh] = k;
-    }
-    memcpy(phKey, &kh, sizeof(ULONG_PTR));
-    return TRUE;
+    return sc_publish_key(phKey, k);
 }
 
 static WINAPI BOOL tt_sc_CPDestroyKey(ULONG_PTR hProv, ULONG_PTR hKey)
@@ -1207,7 +1232,11 @@ static WINAPI BOOL tt_sc_CPDuplicateKey(ULONG_PTR hProv, ULONG_PTR hKey, DWORD *
         kh = g_sc_next_handle++;
         g_sc_keys[kh] = dup;
     }
-    memcpy(phKey, &kh, sizeof(ULONG_PTR));
+    if (!tt_poke_copy(phKey, &kh, sizeof(ULONG_PTR))) {
+        tt::ScopedLock lk(g_sc_lock);
+        g_sc_keys.erase(kh);
+        return sc_fail(ERROR_INVALID_PARAM_);
+    }
     return TRUE;
 }
 
@@ -1566,14 +1595,7 @@ static WINAPI BOOL tt_sc_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD 
         return sc_fail(SC_NTE_BAD_TYPE);
     }
 
-    ULONG_PTR kh = 0;
-    {
-        tt::ScopedLock lk(g_sc_lock);
-        kh = g_sc_next_handle++;
-        g_sc_keys[kh] = k;
-    }
-    memcpy(phKey, &kh, sizeof(ULONG_PTR));
-    return TRUE;
+    return sc_publish_key(phKey, k);
 }
 
 static BOOL sc_hash_data_locked(ScHashObj &h, const BYTE *data, DWORD len)

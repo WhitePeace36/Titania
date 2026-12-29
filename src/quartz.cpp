@@ -32,6 +32,9 @@
 #include "util/disp_table.h"
 #include "util/unwind_lock.h"
 #include "util/io_threads.h"
+#include "util/box_vec.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include <optional>
 #include <deque>
 #include <math.h>
@@ -1177,13 +1180,16 @@ public:
     }
     HRESULT WINAPI ConnectDirect(IPin_ *out, IPin_ *in, const AM_MEDIA_TYPE *mt) override
     {
-        if (!out || !in) return E_POINTER;
+        if (!out || !in || !tt_probe_com_slots(out, { 3, 9 }) || !tt_probe_com_slots(in, { 9 })) return E_POINTER;
         tt::CallRefs self;
         AddRef();
         self.hold(this);
         PIN_DIRECTION d1 = PINDIR_OUTPUT, d2 = PINDIR_INPUT;
-        if (out->QueryDirection(&d1) < 0 || in->QueryDirection(&d2) < 0) return VFW_E_INVALID_DIRECTION;
-        if (d1 == d2) return VFW_E_INVALID_DIRECTION;
+        HRESULT q1, q2;
+        { tt::AppCall app; q1 = out->QueryDirection(&d1); }
+        if (q1 < 0) return VFW_E_INVALID_DIRECTION;
+        { tt::AppCall app; q2 = in->QueryDirection(&d2); }
+        if (q2 < 0 || d1 == d2) return VFW_E_INVALID_DIRECTION;
         IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
         if (!fo || !fi) return VFW_E_NOT_IN_GRAPH;
         {
@@ -1191,7 +1197,7 @@ public:
             if (!find(fo) || !find(fi)) return VFW_E_NOT_IN_GRAPH;
         }
         if (flows_to(in, out, 0)) return VFW_E_CIRCULAR_GRAPH_;
-        return out->Connect(in, mt);
+        { tt::AppCall app; return out->Connect(in, mt); }
     }
     /* whether data entering input pin `in` reaches output pin `target`: through the pins QueryInternalConnections
      * names (E_NOTIMPL or another failure: every output pin of the filter) and the existing connections downstream */
@@ -1199,23 +1205,41 @@ public:
     {
         IBaseFilter_ *f = pin_filter(in);
         if (!f || depth > 64) return false;
-        std::vector<IPin_ *> outs;
+        tt::BoxVec<IPin_ *> outs_box;
+        if (!outs_box.v) return false;
+        tt::CallRefs refs;
         ULONG n = 0;
-        HRESULT hr = in->QueryInternalConnections(nullptr, &n);
-        if (hr < 0) outs = filter_pins(f, PINDIR_OUTPUT);
-        else if (n && n <= 256) {
-            outs.assign(n, nullptr);
-            if (in->QueryInternalConnections(outs.data(), &n) != S_OK) n = 0;
-            outs.resize(n < outs.size() ? n : outs.size());
+        HRESULT hr = E_NOTIMPL;
+        if (tt_probe_com_slots(in, { 13 })) {
+            tt::AppCall app;
+            hr = in->QueryInternalConnections(nullptr, &n);
         }
+        if (hr < 0) {
+            *outs_box.v = filter_pins(f, PINDIR_OUTPUT);
+        } else if (n && tt::try_vec_grow(*outs_box.v, n)) {
+            outs_box.v->assign(n, nullptr);
+            HRESULT hr2;
+            { tt::AppCall app; hr2 = in->QueryInternalConnections(outs_box.v->data(), &n); }
+            if (hr2 != S_OK) n = 0;
+            outs_box.v->resize(n < outs_box.v->size() ? n : outs_box.v->size());
+        }
+        for (auto *o : *outs_box.v) if (o) refs.hold(o, release_com_safe_undo);
         bool hit = false;
-        for (auto *o : outs) {
+        for (auto *o : *outs_box.v) {
             if (hit || !o) continue;
-            IPin_ *peer = nullptr;
-            if (o == target) hit = true;
-            else if (o->ConnectedTo(&peer) >= 0 && peer) { hit = flows_to(peer, target, depth + 1); peer->Release(); }
+            if (o == target) {
+                hit = true;
+            } else if (tt_probe_com_slots(o, { 6 })) {
+                IPin_ *peer = nullptr;
+                HRESULT chr;
+                { tt::AppCall app; chr = o->ConnectedTo(&peer); }
+                if (chr >= 0 && peer) {
+                    refs.hold(peer, release_com_safe_undo);
+                    hit = flows_to(peer, target, depth + 1);
+                    refs.undo(peer);
+                }
+            }
         }
-        for (auto *o : outs) if (o) o->Release();
         return hit;
     }
     HRESULT WINAPI Reconnect(IPin_ *pin) override { return ReconnectEx(pin, nullptr); }
@@ -1784,39 +1808,59 @@ public:
     }
     HRESULT WINAPI Connect(IPin_ *out, IPin_ *in) override
     {
-        if (!out || !in) return E_POINTER;
+        if (!out || !in || !tt_probe_com_slots(out, { 3, 9, 12 }) || !tt_probe_com_slots(in, { 9 })) return E_POINTER;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IBaseFilter_ *f = nullptr;
         IEnumMediaTypes_ *em = nullptr;
         HRESULT res = VFW_E_CANNOT_CONNECT;
         do {
             PIN_DIRECTION d1 = PINDIR_OUTPUT, d2 = PINDIR_INPUT;
-            if (out->QueryDirection(&d1) < 0 || in->QueryDirection(&d2) < 0 || d1 == d2) { res = VFW_E_INVALID_DIRECTION; break; }
+            HRESULT q1, q2;
+            { tt::AppCall app; q1 = out->QueryDirection(&d1); }
+            if (q1 < 0) { res = VFW_E_INVALID_DIRECTION; break; }
+            { tt::AppCall app; q2 = in->QueryDirection(&d2); }
+            if (q2 < 0 || d1 == d2) { res = VFW_E_INVALID_DIRECTION; break; }
             if (is_connected(out) || is_connected(in)) { res = VFW_E_ALREADY_CONNECTED; break; }
             IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
             if (fo && fi && fo == fi) {
                 ULONG n = 0;
-                if (in->QueryInternalConnections(nullptr, &n) != S_OK || n != 0) { res = VFW_E_CANNOT_CONNECT; break; }
+                HRESULT qic = E_NOTIMPL;
+                if (tt_probe_com_slots(in, { 13 })) { tt::AppCall app; qic = in->QueryInternalConnections(nullptr, &n); }
+                if (qic != S_OK || n != 0) { res = VFW_E_CANNOT_CONNECT; break; }
             }
-            HRESULT dhr = out->Connect(in, nullptr);
+            HRESULT dhr;
+            { tt::AppCall app; dhr = out->Connect(in, nullptr); }
             if (dhr >= 0) { __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE); res = dhr; break; }
             if (dhr == VFW_E_NOT_CONNECTED || dhr == VFW_E_NO_AUDIO_HARDWARE) { res = dhr; break; }
-            HRESULT ehr = out->EnumMediaTypes(&em);
+            HRESULT ehr;
+            { tt::AppCall app; ehr = out->EnumMediaTypes(&em); }
             if (ehr < 0) { res = ehr; break; }
-            if (em) refs.hold(em);
+            if (em) refs.hold(em, release_com_safe_undo);
             /* try intermediate filters already in the graph (LIFO, multi-hop, cycle-free) before creating a splitter */
-            std::vector<IBaseFilter_ *> used;
-            collect_upstream(fo, used);
-            if (connect_via_existing(out, in, fo, fi, used, 0, &res)) break;
+            tt::BoxVec<IBaseFilter_ *> used_box;
+            if (!used_box.v) { res = E_OUTOFMEMORY; break; }
+            collect_upstream(fo, *used_box.v);
+            if (connect_via_existing(out, in, fo, fi, *used_box.v, 0, &res)) break;
             /* through Titania's real splitter/decoder first, then FilterMapper2 for custom types */
             if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) >= 0) {
-                if (f) refs.hold(f);
+                if (f) refs.hold(f, release_com_safe_undo);
                 if (connect_to_filter(out, f, nullptr) >= 0) {
-                    std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
-                    for (auto *o : outs) refs.hold(o);
-                    for (auto *o : outs)
-                        if (o->Connect(in, nullptr) >= 0) { res = linked_hr(f); break; }
-                    for (auto *o : outs) refs.undo(o);
+                    tt::BoxVec<IPin_ *> outs_box;
+                    if (!outs_box.v) {
+                        res = E_OUTOFMEMORY;
+                    } else {
+                        *outs_box.v = filter_pins(f, PINDIR_OUTPUT);
+                        for (auto *o : *outs_box.v) refs.hold(o, release_com_safe_undo);
+                        for (auto *o : *outs_box.v) {
+                            if (!tt_probe_com_slots(o, { 3 })) continue;
+                            HRESULT ohr;
+                            { tt::AppCall app; ohr = o->Connect(in, nullptr); }
+                            if (ohr >= 0) { res = linked_hr(f); break; }
+                        }
+                        for (auto *o : *outs_box.v) refs.undo(o);
+                    }
                 }
                 if (res < 0) {
                     disconnect_all(f);
@@ -1824,8 +1868,11 @@ public:
                     if (f) { refs.undo(f); f = nullptr; }
                 }
             }
-            if (res >= 0) break;
-            for (auto &t : pin_types(out))
+            if (res >= 0 || res == E_OUTOFMEMORY) break;
+            tt::BoxVec<std::pair<GUID, GUID>> types_box;
+            if (!types_box.v) { res = E_OUTOFMEMORY; break; }
+            *types_box.v = pin_types(out);
+            for (auto &t : *types_box.v)
                 if (try_mapper_connect(out, in, t.first, t.second, &res)) break;
         } while (0);
         return res;
@@ -1834,6 +1881,8 @@ public:
     {
         if (!out || !tt_probe_com_slots(out, { 3, 6, 9 })) return E_POINTER;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         UnwindLock l(lock_);
         if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
         PIN_DIRECTION d;
@@ -1842,9 +1891,10 @@ public:
         if (qhr < 0 || d != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
         if (is_connected(out)) return VFW_E_ALREADY_CONNECTED;
         RenderResult r;
-        std::vector<IBaseFilter_ *> visited;
-        std::vector<GUID> visited_clsids;
-        render_pin(out, &r, 0, visited, visited_clsids, refs);
+        tt::BoxVec<IBaseFilter_ *> visited;
+        tt::BoxVec<GUID> visited_clsids;
+        if (!visited.v || !visited_clsids.v) return E_OUTOFMEMORY;
+        render_pin(out, &r, 0, *visited.v, *visited_clsids.v, refs);
         return result_of(r);
     }
     HRESULT WINAPI RenderEx(IPin_ *pin, DWORD flags, DWORD *ctx) override
@@ -1854,18 +1904,20 @@ public:
         if (!(flags & 1 /* AM_RENDEREX_RENDERTOEXISTINGRENDERERS */)) return Render(pin);
         if (!pin || !tt_probe_com_slots(pin, { 3, 8 })) return E_POINTER;
         tt::CallRefs frefs;
+        AddRef();
+        frefs.hold(this);
         UnwindLock l(lock_);
         IBaseFilter_ *self = pin_filter(pin);
-        std::vector<FilterBox *> snap;
-        snap.reserve(filters_.size());
+        tt::BoxVec<FilterBox *> snap;
+        if (!snap.v || !tt::try_vec_grow(*snap.v, filters_.size())) return E_OUTOFMEMORY;
         for (auto &e : filters_) {
             if (e.box && e.f != self) {
                 e.box->pin();
                 frefs.hold(e.box, unpin_filter_box_undo);
-                snap.push_back(e.box);
+                snap.v->push_back(e.box);
             }
         }
-        for (auto *b : snap)
+        for (auto *b : *snap.v)
             if (find(b->f) && connect_to_filter(pin, b->f, nullptr) >= 0) return S_OK;
         return VFW_E_CANNOT_RENDER;
     }
@@ -2054,8 +2106,12 @@ public:
     }
     HRESULT WINAPI AddSourceFilter(const WCHAR *file, const WCHAR *name, IBaseFilter_ **filter) override
     {
-        if (!file || !filter) return E_POINTER;
-        if (!*file) return VFW_E_NOT_FOUND;   /* *filter is left alone on failure (Windows) */
+        size_t flen = 0;
+        if (!file || !filter || !tt_peek_len(file, &flen) || !tt_mem_writable(filter, sizeof(*filter))) return E_POINTER;
+        if (!flen) return VFW_E_NOT_FOUND;   /* *filter is left alone on failure (Windows) */
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         AM_MEDIA_TYPE mt{};
         GUID src_clsid = GUID_NULL_;
         bool have_mt = false;
@@ -2072,13 +2128,13 @@ public:
         if (!(src_clsid == GUID_NULL_) && !(src_clsid == kCLSID_AsyncReader)) {
             typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
             auto cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
-            hr = cci ? cci(&src_clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IBaseFilter, (void **)&f) : E_FAIL;
+            if (cci) { tt::AppCall app; hr = cci(&src_clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IBaseFilter, (void **)&f); }
+            else hr = E_FAIL;
             if (hr < 0 || !f) return hr < 0 ? hr : E_FAIL;
         } else {
             hr = create_async_reader(IID_IBaseFilter, (void **)&f);
             if (hr < 0) return hr;
         }
-        tt::CallRefs refs;
         refs.hold(f, release_com_safe_undo);
         if (!tt_probe_com_iface(f, 3, true)) return E_POINTER;
         IFileSourceFilter_ *fs = nullptr;
@@ -2092,12 +2148,15 @@ public:
             /* a missing file, folder or drive and a bad name (sweep131 addsource.*); not when the extension alone names a type
              * (a missing .mp3 is 80070002, quartz filtergraph.c:5471), and not for a URL (not recorded: RED3-16) */
             bool missing = hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u || hr == (HRESULT)0x8007007Bu;
-            return missing && fh == INVALID_HANDLE_VALUE && std::u16string_view((const char16_t *)file).find(u"://") == std::u16string_view::npos &&
+            size_t cur_len = 0;
+            bool readable = tt_peek_len(file, &cur_len);
+            return missing && fh == INVALID_HANDLE_VALUE && readable &&
+                   std::u16string_view((const char16_t *)file, cur_len).find(u"://") == std::u16string_view::npos &&
                    !detect_source_for_file(file, fh, 0, &mt, &src_clsid) ? VFW_E_NOT_FOUND : hr;
         }
         if ((hr = AddFilter(f, name ? name : file)) < 0) return hr;
+        if (!tt_poke(filter, f)) { RemoveFilter(f); return E_POINTER; }
         refs.give(f);
-        *filter = f;
         return S_OK;
     }
     HRESULT WINAPI RenderFile(const WCHAR *file, const WCHAR *playlist) override
@@ -2105,6 +2164,8 @@ public:
         (void)playlist;
         if (!file) return E_POINTER;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IBaseFilter_ *src = nullptr;
         HRESULT hr;
         {
@@ -2114,9 +2175,10 @@ public:
             if (hr < 0) return (hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u) ? VFW_E_NOT_FOUND : hr;
             refs.hold(src, release_com_safe_undo);
             RenderResult r;
-            std::vector<IBaseFilter_ *> visited;
-            std::vector<GUID> visited_clsids;
-            render_outputs(src, &r, 0, visited, visited_clsids, refs);
+            tt::BoxVec<IBaseFilter_ *> visited;
+            tt::BoxVec<GUID> visited_clsids;
+            if (!visited.v || !visited_clsids.v) { disconnect_all(src); RemoveFilter(src); return E_OUTOFMEMORY; }
+            render_outputs(src, &r, 0, *visited.v, *visited_clsids.v, refs);
             hr = result_of(r);
             if (hr < 0) { disconnect_all(src); RemoveFilter(src); }
         }
@@ -2127,11 +2189,12 @@ public:
     HRESULT WINAPI ShouldOperationContinue() override { return S_OK; }
     HRESULT WINAPI AddSourceFilterForMoniker(tt::IUnknown *moniker, tt::IUnknown *ctx, const WCHAR *name, IBaseFilter_ **f) override
     {
-        if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
-        *f = nullptr;
+        if (!f || !tt_mem_writable(f, sizeof(*f)) || !tt_poke(f, (IBaseFilter_ *)nullptr)) return E_POINTER;
         if (!moniker || !tt_probe_com_iface(moniker)) return E_POINTER;
         if (ctx && !tt_probe_com_iface(ctx)) return E_POINTER;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         IMoniker_q *mk = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall ac; hr = moniker->QueryInterface(StackGuid(IID_IMoniker_q), (void **)&mk); }

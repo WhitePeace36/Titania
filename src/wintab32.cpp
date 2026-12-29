@@ -17,6 +17,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <stdint.h>
@@ -780,7 +781,13 @@ static int wt_packets_fetch(HCTX hCtx, int cMaxPkts, LPVOID lpPkts, bool remove)
         }
     }
     std::vector<uint8_t> staged;
-    if (lpPkts && total_bytes > 0) staged.resize(total_bytes);
+    if (lpPkts && total_bytes > 0) {
+        if (!tt::try_vec_grow(staged, total_bytes)) {
+            pthread_mutex_unlock(&g_wt_mu);
+            return 0;
+        }
+        staged.resize(total_bytes);
+    }
     uint8_t *dst = staged.empty() ? nullptr : staged.data();
     for (int i = 0; i < n; i++) {
         const WtPacket &pkt = remove ? st->queue.front() : st->queue[(size_t)i];
@@ -847,7 +854,13 @@ static int wt_data_fetch(HCTX hCtx, UINT wBegin, UINT wEnd, int cMaxPkts, LPVOID
         }
     }
     std::vector<uint8_t> staged;
-    if (lpPkts && total_bytes > 0) staged.resize(total_bytes);
+    if (lpPkts && total_bytes > 0) {
+        if (!tt::try_vec_grow(staged, total_bytes)) {
+            pthread_mutex_unlock(&g_wt_mu);
+            return 0;
+        }
+        staged.resize(total_bytes);
+    }
     uint8_t *dst = staged.empty() ? nullptr : staged.data();
     int written = 0;
     std::deque<WtPacket> remain;
