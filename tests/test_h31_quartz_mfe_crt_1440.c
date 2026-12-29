@@ -52,6 +52,33 @@ static ULONG com_rel(void *p) { return ((fn_Release)(*(void ***)p)[2])(p); }
 static void *g_ro_page = NULL;
 static void *g_no_page = NULL;
 
+static jmp_buf g_av_jb;
+static volatile LONG g_av_armed = 0;
+static DWORD g_av_tid = 0;
+static LONG CALLBACK h31_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != STATUS_ACCESS_VIOLATION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (GetCurrentThreadId() != g_av_tid || !InterlockedCompareExchange(&g_av_armed, 0, 0))
+        return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedExchange(&g_av_armed, 0);
+    longjmp(g_av_jb, 1);
+}
+#define CHECK_AV(call, msg) do { \
+    PVOID vh_ = AddVectoredExceptionHandler(1, h31_av_veh); \
+    g_av_tid = GetCurrentThreadId(); \
+    volatile int hit_ = 0; \
+    if (setjmp(g_av_jb) == 0) { \
+        InterlockedExchange(&g_av_armed, 1); \
+        (void)(call); \
+        InterlockedExchange(&g_av_armed, 0); \
+    } else { \
+        hit_ = 1; \
+    } \
+    RemoveVectoredExceptionHandler(vh_); \
+    CHECK(hit_ == 1, "%s (expected STATUS_ACCESS_VIOLATION)", msg); \
+} while (0)
+
 /* =========================================================================
  * 1. Quartz FilterGraph P0 this-pins + AddSourceFilter bad ptrs + flows_to >256
  * ========================================================================= */
@@ -315,8 +342,8 @@ static void test_quartz_filtergraph(void)
     CHECK(SUCCEEDED(hr) && fg != NULL, "CoCreateInstance(FilterGraph 5)");
     if (fg) {
         void *outf = NULL;
-        hr = ((fn_AddSourceFilter)(*(void ***)fg)[14])(fg, (const WCHAR *)g_no_page, L"bad", &outf);
-        CHECK(hr == E_POINTER, "AddSourceFilter unreadable file -> E_POINTER (got 0x%lx)", (unsigned long)hr);
+        CHECK_AV(((fn_AddSourceFilter)(*(void ***)fg)[14])(fg, (const WCHAR *)g_no_page, L"bad", &outf),
+                 "AddSourceFilter unreadable file raises Win11 AV");
         hr = ((fn_AddSourceFilter)(*(void ***)fg)[14])(fg, L"C:\\nonexistent_h31.dat", L"bad", (void **)g_ro_page);
         CHECK(hr == E_POINTER, "AddSourceFilter unwritable out -> E_POINTER (got 0x%lx)", (unsigned long)hr);
 
@@ -422,12 +449,12 @@ static void test_mfengine(void)
             if (me_ex) {
                 /* IMFMediaEngineEx: 42 Shutdown, 43 TransferVideoFrame, 46 GetStatistics, 52 GetResourceCharacteristics */
                 DropSurf noop_s = { g_dsrf_vtbl, 1, NULL, 0 };
-                hr = ((fn_TransferVideoFrame)(*(void ***)me_ex)[43])(me_ex, &noop_s, g_no_page, NULL, NULL);
-                CHECK(hr == E_POINTER, "TransferVideoFrame bad src -> E_POINTER (got 0x%lx)", (unsigned long)hr);
-                hr = ((fn_TransferVideoFrame)(*(void ***)me_ex)[43])(me_ex, &noop_s, NULL, (const RECT *)g_no_page, NULL);
-                CHECK(hr == E_POINTER, "TransferVideoFrame bad dst -> E_POINTER (got 0x%lx)", (unsigned long)hr);
-                hr = ((fn_TransferVideoFrame)(*(void ***)me_ex)[43])(me_ex, &noop_s, NULL, NULL, g_no_page);
-                CHECK(hr == E_POINTER, "TransferVideoFrame bad border -> E_POINTER (got 0x%lx)", (unsigned long)hr);
+                CHECK_AV(((fn_TransferVideoFrame)(*(void ***)me_ex)[43])(me_ex, &noop_s, g_no_page, NULL, NULL),
+                         "TransferVideoFrame bad src raises Win11 AV");
+                CHECK_AV(((fn_TransferVideoFrame)(*(void ***)me_ex)[43])(me_ex, &noop_s, NULL, (const RECT *)g_no_page, NULL),
+                         "TransferVideoFrame bad dst raises Win11 AV");
+                CHECK_AV(((fn_TransferVideoFrame)(*(void ***)me_ex)[43])(me_ex, &noop_s, NULL, NULL, g_no_page),
+                         "TransferVideoFrame bad border raises Win11 AV");
 
                 hr = ((fn_GetStatistics)(*(void ***)me_ex)[46])(me_ex, 0, g_ro_page);
                 CHECK(hr == E_POINTER, "GetStatistics unwritable out -> E_POINTER (got 0x%lx)", (unsigned long)hr);

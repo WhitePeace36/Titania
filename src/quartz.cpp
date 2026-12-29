@@ -2106,9 +2106,8 @@ public:
     }
     HRESULT WINAPI AddSourceFilter(const WCHAR *file, const WCHAR *name, IBaseFilter_ **filter) override
     {
-        size_t flen = 0;
-        if (!file || !filter || !tt_peek_len(file, &flen) || !tt_mem_writable(filter, sizeof(*filter))) return E_POINTER;
-        if (!flen) return VFW_E_NOT_FOUND;   /* *filter is left alone on failure (Windows) */
+        if (!file || !filter || !tt_mem_writable(filter, sizeof(*filter))) return E_POINTER;
+        if (!*file) return VFW_E_NOT_FOUND;   /* direct read preserves Win11 AV on BAD(WCHAR) for AddSourceFilter & RenderFile; *filter left alone on failure */
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
