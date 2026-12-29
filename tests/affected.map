@@ -22330,3 +22330,8 @@ src/metafile.cpp                      ^test_h35_p1_av05_06_qtz_1440\b
 src/quartz.cpp                        ^test_h35_p1_av05_06_qtz_1440\b
 src/mf_dxva_ifaces.cpp                ^test_h35_p1_av05_06_qtz_1440\b
 tests/test_h35_p1_av05_06_qtz_1440.c  ^test_h35_p1_av05_06_qtz_1440\b
+
+# test_h35_p1_dstorage_io_1440: Bug Hunt 35 P1 (H35-PERF-03 dstorage + H35-PERF-06 msvcrt_io)
+src/dstorage.cpp                        ^test_h35_p1_dstorage_io_1440\b
+src/msvcrt_io.cpp                       ^test_h35_p1_dstorage_io_1440\b
+tests/test_h35_p1_dstorage_io_1440.c    ^test_h35_p1_dstorage_io_1440\b

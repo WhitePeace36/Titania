@@ -35,6 +35,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 extern bool tt_process_is_shutting_down(void);
 extern bool tt_process_is_terminating(void);
@@ -580,6 +584,10 @@ class DsUring {
     unsigned  cq_mask_ = 0;
     io_uring_cqe *cqes_ = nullptr;
 
+    std::vector<size_t> active_;
+    std::vector<size_t> retry_;
+    std::vector<size_t> next_active_;
+
 public:
     bool init(uint32_t entries = 128)
     {
@@ -660,38 +668,45 @@ public:
     void read_batch(DsReadJob *jobs, size_t count)
     {
         if (!count) return;
-        if (fd_ < 0) {
+        if (fd_ < 0 || !tt::try_vec_grow(active_, count)) {
             for (size_t i = 0; i < count; i++) pread_job(jobs[i]);
             return;
         }
 
         /* Process jobs in chunks bounded by sq_entries_; handle short reads/EINTR/EOF cleanly */
-        std::vector<size_t> active;
-        active.reserve(count);
+        active_.clear();
         for (size_t i = 0; i < count; i++) {
             if (jobs[i].off > (uint64_t)INT64_MAX || jobs[i].len > (uint64_t)INT64_MAX - jobs[i].off) {
                 jobs[i].hr = E_DS_END_OF_FILE;
                 continue;
             }
-            if (jobs[i].done < jobs[i].len) active.push_back(i);
+            if (jobs[i].done < jobs[i].len) active_.push_back(i);
             else jobs[i].hr = S_OK;
         }
 
-        while (!active.empty()) {
-            size_t batch = active.size() < sq_entries_ ? active.size() : (size_t)sq_entries_;
+        while (!active_.empty()) {
+            size_t batch = active_.size() < sq_entries_ ? active_.size() : (size_t)sq_entries_;
+            if (!tt::try_vec_grow(retry_, batch)) {
+                for (size_t i = 0; i < active_.size(); i++) {
+                    DsReadJob &j = jobs[active_[i]];
+                    if (j.done < j.len && j.hr == E_DS_PENDING) pread_job(j);
+                }
+                active_.clear();
+                return;
+            }
             unsigned tail = *sq_tail_;
             for (size_t k = 0; k < batch; k++) {
-                DsReadJob &j = jobs[active[k]];
+                DsReadJob &j = jobs[active_[k]];
                 unsigned idx = tail & sq_mask_;
                 io_uring_sqe *sqe = &sqes_[idx];
                 memset(sqe, 0, sizeof *sqe);
                 sqe->opcode = IORING_OP_READ;
-                sqe->flags = batch > 1 ? IOSQE_ASYNC : 0u;
+                sqe->flags = 0u; /* let io_uring serve page-cache hits inline and auto-offload misses to io-wq */
                 sqe->fd = j.fd;
                 sqe->off = j.off + j.done;
                 sqe->addr = (uint64_t)(uintptr_t)(j.dst + j.done);
                 sqe->len = j.len - j.done;
-                sqe->user_data = (uint64_t)active[k];
+                sqe->user_data = (uint64_t)active_[k];
                 sq_array_[idx] = idx;
                 tail++;
             }
@@ -699,7 +714,7 @@ public:
 
             size_t completed = 0;
             bool ring_broken = false;
-            std::vector<size_t> retry;
+            retry_.clear();
 
             auto drain_cqes = [&]() {
                 unsigned head = *cq_head_;
@@ -715,12 +730,12 @@ public:
                         uint32_t got = (uint32_t)cqe.res;
                         if (got > j.len - j.done) got = j.len - j.done;
                         j.done += got;
-                        if (j.done < j.len) retry.push_back(ji);
+                        if (j.done < j.len) retry_.push_back(ji);
                         else j.hr = S_OK;
                     } else if (cqe.res == 0) {
                         j.hr = E_DS_END_OF_FILE;
                     } else if (cqe.res == -EINTR || cqe.res == -EAGAIN) {
-                        retry.push_back(ji);
+                        retry_.push_back(ji);
                     } else {
                         j.hr = hr_from_win32(tt_errno_to_win(-cqe.res));
                     }
@@ -744,18 +759,35 @@ public:
 
             if (ring_broken) {
                 destroy();
-                for (size_t i = 0; i < active.size(); i++) {
-                    DsReadJob &j = jobs[active[i]];
+                for (size_t i = 0; i < active_.size(); i++) {
+                    DsReadJob &j = jobs[active_[i]];
                     if (j.done < j.len && j.hr == E_DS_PENDING) pread_job(j);
                 }
+                active_.clear();
                 return;
             }
 
-            std::vector<size_t> next_active;
-            next_active.reserve(retry.size() + (active.size() - batch));
-            for (size_t ji : retry) next_active.push_back(ji);
-            for (size_t k = batch; k < active.size(); k++) next_active.push_back(active[k]);
-            active.swap(next_active);
+            if (retry_.empty() && batch == active_.size()) {
+                active_.clear();
+                break;
+            }
+            size_t next_n = retry_.size() + (active_.size() - batch);
+            if (!tt::try_vec_grow(next_active_, next_n)) {
+                for (size_t ji : retry_) {
+                    DsReadJob &j = jobs[ji];
+                    if (j.done < j.len && j.hr == E_DS_PENDING) pread_job(j);
+                }
+                for (size_t k = batch; k < active_.size(); k++) {
+                    DsReadJob &j = jobs[active_[k]];
+                    if (j.done < j.len && j.hr == E_DS_PENDING) pread_job(j);
+                }
+                active_.clear();
+                return;
+            }
+            next_active_.clear();
+            for (size_t ji : retry_) next_active_.push_back(ji);
+            for (size_t k = batch; k < active_.size(); k++) next_active_.push_back(active_[k]);
+            active_.swap(next_active_);
         }
     }
 };
@@ -783,19 +815,7 @@ public:
         Close();
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
-    {
-        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(riid);
-        GUID iid = {};
-        if (!tt_probe_read_guid(piid, &iid)) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IDStorageFile) {
-            AddRef();
-            *ppv = static_cast<IDStorageFile *>(this);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override;
 
     void WINAPI Close() override
     {
@@ -881,10 +901,11 @@ public:
 /* ---- IDStorageStatusArray ---- */
 
 class DsStatusArray final : public tt::LiveCom<DsStatusArray, IDStorageStatusArray> {
-    struct Slot {
-        uint8_t pending; /* 0 = complete, 1 = pending (calloc zero-inits all slots to complete + S_OK) */
+    struct alignas(64) Slot {
+        uint8_t pending; /* 0 = complete, 1 = pending (zero-inited to complete + S_OK) */
         HRESULT hr;
     };
+    static_assert(sizeof(Slot) == 64 && alignof(Slot) == 64);
     Slot *slots_ = nullptr;
     UINT32 cap_ = 0;
 
@@ -895,9 +916,11 @@ public:
     {
         if (cap == 0) return nullptr;
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)cap, sizeof(Slot), &bytes)) return nullptr;
-        Slot *p = static_cast<Slot *>(calloc(cap, sizeof(Slot)));
-        if (!p) return nullptr;
+        if (!tt::checked_mul((size_t)cap, sizeof(Slot), &bytes) || !tt::can_alloc_hw(bytes)) return nullptr;
+        void *raw = nullptr;
+        if (posix_memalign(&raw, alignof(Slot), bytes) != 0 || !raw) return nullptr;
+        memset(raw, 0, bytes);
+        Slot *p = static_cast<Slot *>(raw);
         DsStatusArray *sa = new (std::nothrow) DsStatusArray(p, cap);
         if (!sa) { free(p); return nullptr; }
         return sa;
@@ -905,19 +928,7 @@ public:
 
     ~DsStatusArray() { free(slots_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
-    {
-        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(riid);
-        GUID iid = {};
-        if (!tt_probe_read_guid(piid, &iid)) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IDStorageStatusArray) {
-            AddRef();
-            *ppv = static_cast<IDStorageStatusArray *>(this);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override;
 
     bool WINAPI IsComplete(UINT32 index) override
     {
@@ -957,19 +968,7 @@ class DsGDeflateCodec final : public tt::Com<DsGDeflateCodec, IDStorageCompressi
 public:
     explicit DsGDeflateCodec(UINT32 threads) : num_threads_(threads ? threads : cpu_decomp_threads()) {}
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
-    {
-        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(riid);
-        GUID iid = {};
-        if (!tt_probe_read_guid(piid, &iid)) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IDStorageCompressionCodec) {
-            AddRef();
-            *ppv = static_cast<IDStorageCompressionCodec *>(this);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override;
 
     HRESULT WINAPI CompressBuffer(const void *uncompressedData, SIZE_T uncompressedDataSize,
                                   INT32 compressionSetting, void *compressedBuffer,
@@ -992,28 +991,9 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI DecompressBuffer(const void *compressedData, SIZE_T compressedDataSize,
-                                    void *uncompressedBuffer, SIZE_T uncompressedBufferSize,
-                                    SIZE_T *uncompressedDataSize) override
-    {
-        if (uncompressedDataSize && !tt_probe_write_obj(uncompressedDataSize)) return E_POINTER;
-        if (uncompressedDataSize) *uncompressedDataSize = 0;
-        if (!compressedData || (compressedDataSize > 0 && !ds_probe_read(compressedData, compressedDataSize)))
-            return E_POINTER;
-        if (uncompressedBufferSize > 0 && !ds_probe_write(uncompressedBuffer, uncompressedBufferSize))
-            return E_POINTER;
-        if (compressedDataSize < 8u)
-            return E_DS_DECOMPRESSION_ERROR;
-
-        size_t out_sz = 0;
-        if (!tt_gdeflate::decompress(static_cast<const uint8_t *>(compressedData), compressedDataSize,
-                                     static_cast<uint8_t *>(uncompressedBuffer), uncompressedBufferSize,
-                                     &out_sz, num_threads_)) {
-            return E_DS_DECOMPRESSION_ERROR;
-        }
-        if (uncompressedDataSize) *uncompressedDataSize = out_sz;
-        return S_OK;
-    }
+    HRESULT WINAPI TT_NOSP DecompressBuffer(const void *compressedData, SIZE_T compressedDataSize,
+                                            void *uncompressedBuffer, SIZE_T uncompressedBufferSize,
+                                            SIZE_T *uncompressedDataSize) override;
 
     SIZE_T WINAPI CompressBufferBound(SIZE_T uncompressedDataSize) override
     {
@@ -1703,7 +1683,8 @@ class DsQueue final : public IDStorageQueue2 {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_;
     std::vector<Cmd> staged_;
-    std::deque<Cmd> submitted_;
+    std::vector<Cmd> submitted_;
+    uint32_t staged_count_ = 0;
     uint32_t queued_reqs_ = 0; /* staged + submitted request slots in use */
     bool closed_ = false;
     bool abort_flag_ = false;
@@ -1748,7 +1729,7 @@ class DsQueue final : public IDStorageQueue2 {
                 err_rec_.FirstFailure.Signal.Value = c.fence_val;
             }
         }
-        err_rec_.FailureCount++;
+        __atomic_store_n(&err_rec_.FailureCount, err_rec_.FailureCount + 1u, __ATOMIC_RELEASE);
         if (err_ev_obj_) tt_event_set(err_ev_obj_);
     }
 
@@ -1868,18 +1849,23 @@ class DsQueue final : public IDStorageQueue2 {
 
         HRESULT batch_first_err = S_OK;
 
+        std::vector<Cmd> work;
+        std::vector<DsReadJob> jobs;
+        std::vector<DsBuf> bufs;
+        std::vector<uint8_t> direct_mem;
+        std::vector<uint8_t> acquired_fd;
+        std::vector<HRESULT> prep_hr;
+        std::vector<size_t> valid_jobs;
+        std::vector<DsReadJob> compact;
+
         for (;;) {
-            std::vector<Cmd> work;
+            work.clear();
             {
                 tt::ScopedLock l(lock_);
                 while (submitted_.empty() && !closed_ && !tt_process_only_exiter() && !tt_process_is_terminating())
                     tt_cond_wait_look(&cv_, &lock_);
                 if (submitted_.empty() && (closed_ || tt_process_only_exiter() || tt_process_is_terminating())) break;
-                work.reserve(submitted_.size());
-                while (!submitted_.empty()) {
-                    work.push_back(std::move(submitted_.front()));
-                    submitted_.pop_front();
-                }
+                work.swap(submitted_);
             }
 
             size_t i = 0;
@@ -1897,13 +1883,30 @@ class DsQueue final : public IDStorageQueue2 {
                     }
 
                     size_t n = run_end - i;
-                    std::vector<DsReadJob> jobs(n);
-                    std::vector<DsBuf> bufs(n);
-                    std::vector<bool> direct_mem(n, false);
-                    std::vector<bool> acquired_fd(n, false);
-                    std::vector<HRESULT> prep_hr(n, S_OK);
-                    std::vector<size_t> valid_jobs;
-                    valid_jobs.reserve(n);
+                    if (!tt::try_vec_grow(jobs, n) || !tt::try_vec_grow(bufs, n) ||
+                        !tt::try_vec_grow(direct_mem, n) || !tt::try_vec_grow(acquired_fd, n) ||
+                        !tt::try_vec_grow(prep_hr, n) || !tt::try_vec_grow(valid_jobs, n) ||
+                        !tt::try_vec_grow(compact, n)) {
+                        for (size_t k = 0; k < n; k++) {
+                            Cmd &c = work[i + k];
+                            if (batch_first_err == S_OK) batch_first_err = E_OUTOFMEMORY;
+                            if (!c.cancelled) record_error(E_OUTOFMEMORY, c);
+                            release_cmd_refs(c);
+                        }
+                        {
+                            tt::ScopedLock l(lock_);
+                            __atomic_store_n(&queued_reqs_, queued_reqs_ >= n ? queued_reqs_ - (uint32_t)n : 0u, __ATOMIC_RELEASE);
+                        }
+                        i = run_end;
+                        continue;
+                    }
+                    jobs.assign(n, DsReadJob{});
+                    bufs.clear();
+                    bufs.resize(n);
+                    direct_mem.assign(n, 0);
+                    acquired_fd.assign(n, 0);
+                    prep_hr.assign(n, S_OK);
+                    valid_jobs.clear();
 
                     for (size_t k = 0; k < n; k++) {
                         Cmd &c = work[i + k];
@@ -1924,7 +1927,7 @@ class DsQueue final : public IDStorageQueue2 {
                         }
                         int fd = c.file->acquire_fd();
                         if (fd < 0) { prep_hr[k] = E_DS_FILE_NOT_OPEN; continue; }
-                        acquired_fd[k] = true;
+                        acquired_fd[k] = 1;
 
                         uint8_t *target = nullptr;
                         if (dst_type == DS_DST_MEMORY && fmt == DS_COMP_NONE) {
@@ -1932,7 +1935,7 @@ class DsQueue final : public IDStorageQueue2 {
                                 prep_hr[k] = E_DS_ACCESS_VIOLATION;
                                 continue;
                             }
-                            direct_mem[k] = true;
+                            direct_mem[k] = 1;
                             target = static_cast<uint8_t *>(c.req.Destination.Memory.Buffer);
                         } else {
                             if (!bufs[k].alloc(rsize)) {
@@ -1947,8 +1950,8 @@ class DsQueue final : public IDStorageQueue2 {
 
                     /* Compact valid jobs and execute one batched io_uring_enter pass */
                     if (!valid_jobs.empty()) {
-                        std::vector<DsReadJob> compact(valid_jobs.size());
-                        for (size_t m = 0; m < valid_jobs.size(); m++) compact[m] = jobs[valid_jobs[m]];
+                        compact.clear();
+                        for (size_t m = 0; m < valid_jobs.size(); m++) compact.push_back(jobs[valid_jobs[m]]);
                         ring.read_batch(compact.data(), compact.size());
                         for (size_t m = 0; m < valid_jobs.size(); m++) jobs[valid_jobs[m]] = compact[m];
                     }
@@ -1958,17 +1961,17 @@ class DsQueue final : public IDStorageQueue2 {
                         if (acquired_fd[k]) c.file->release_fd();
                         HRESULT rhr = prep_hr[k] < 0 ? prep_hr[k] : jobs[k].hr;
                         HRESULT hr = execute_single_request(c, direct_mem[k] ? nullptr : &bufs[k],
-                                                            direct_mem[k], c.req.Source.File.Size, rhr);
+                                                            direct_mem[k] != 0, c.req.Source.File.Size, rhr);
                         if (hr < 0) {
                             if (batch_first_err == S_OK) batch_first_err = hr;
                             if (!c.cancelled) record_error(hr, c);
                         }
                         release_cmd_refs(c);
                     }
+                    bufs.clear();
                     {
                         tt::ScopedLock l(lock_);
-                        if (queued_reqs_ >= n) queued_reqs_ -= (uint32_t)n;
-                        else queued_reqs_ = 0;
+                        __atomic_store_n(&queued_reqs_, queued_reqs_ >= n ? queued_reqs_ - (uint32_t)n : 0u, __ATOMIC_RELEASE);
                     }
                     i = run_end;
                     continue;
@@ -1983,7 +1986,7 @@ class DsQueue final : public IDStorageQueue2 {
                     }
                     release_cmd_refs(c);
                     tt::ScopedLock l(lock_);
-                    if (queued_reqs_ > 0) queued_reqs_--;
+                    if (queued_reqs_ > 0) __atomic_store_n(&queued_reqs_, queued_reqs_ - 1u, __ATOMIC_RELEASE);
                 } else if (c.type == DS_CMD_STATUS) {
                     if (c.status_arr) c.status_arr->complete(c.status_idx, batch_first_err);
                     batch_first_err = S_OK;
@@ -2078,35 +2081,25 @@ public:
         pthread_mutex_destroy(&err_lock_);
     }
 
+    [[gnu::noinline, gnu::cold]] void WINAPI release_zero_slow()
+    {
+        tt::UnwindUndo drop_undo(this, [](void *p) {
+            if (p && !tt_unwind_ending) static_cast<DsQueue *>(p)->drop_alive_ref();
+        });
+        close_impl(false);
+        drop_undo.end();
+        drop_alive_ref();
+    }
+
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&com_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&com_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            tt::UnwindUndo drop_undo(this, [](void *p) {
-                if (p && !tt_unwind_ending) static_cast<DsQueue *>(p)->drop_alive_ref();
-            });
-            close_impl(false);
-            drop_undo.end();
-            drop_alive_ref();
-        }
+        if (__builtin_expect(!r, 0)) release_zero_slow();
         return (ULONG)r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
-    {
-        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(riid);
-        GUID iid = {};
-        if (!tt_probe_read_guid(piid, &iid)) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IDStorageQueue ||
-            iid == IID_IDStorageQueue1 || iid == IID_IDStorageQueue2) {
-            AddRef();
-            *ppv = static_cast<IDStorageQueue2 *>(this);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override;
 
     void WINAPI EnqueueRequest(const DSTORAGE_REQUEST *request) override
     {
@@ -2151,11 +2144,12 @@ public:
         bool dropped = false;
         {
             tt::ScopedLock l(lock_);
-            if (closed_) {
+            if (closed_ || !tt::try_vec_grow(staged_, staged_.size() + 1)) {
                 dropped = true;
             } else {
                 staged_.push_back(std::move(c));
-                queued_reqs_++;
+                __atomic_store_n(&staged_count_, (uint32_t)staged_.size(), __ATOMIC_RELEASE);
+                __atomic_store_n(&queued_reqs_, queued_reqs_ + 1u, __ATOMIC_RELEASE);
                 if (staged_.size() >= desc_.Capacity) auto_submit = true;
             }
         }
@@ -2177,11 +2171,12 @@ public:
         bool dropped = false;
         {
             tt::ScopedLock l(lock_);
-            if (closed_) {
+            if (closed_ || !tt::try_vec_grow(staged_, staged_.size() + 1)) {
                 dropped = true;
             } else {
                 c.status_arr->mark_pending(index);
                 staged_.push_back(std::move(c));
+                __atomic_store_n(&staged_count_, (uint32_t)staged_.size(), __ATOMIC_RELEASE);
             }
         }
         if (dropped) release_cmd_refs(c);
@@ -2203,8 +2198,11 @@ public:
         bool dropped = false;
         {
             tt::ScopedLock l(lock_);
-            if (closed_) dropped = true;
-            else staged_.push_back(std::move(c));
+            if (closed_ || !tt::try_vec_grow(staged_, staged_.size() + 1)) dropped = true;
+            else {
+                staged_.push_back(std::move(c));
+                __atomic_store_n(&staged_count_, (uint32_t)staged_.size(), __ATOMIC_RELEASE);
+            }
         }
         if (dropped) release_cmd_refs(c);
     }
@@ -2221,22 +2219,39 @@ public:
         bool dropped = false;
         {
             tt::ScopedLock l(lock_);
-            if (closed_) dropped = true;
-            else staged_.push_back(std::move(c));
+            if (closed_ || !tt::try_vec_grow(staged_, staged_.size() + 1)) dropped = true;
+            else {
+                staged_.push_back(std::move(c));
+                __atomic_store_n(&staged_count_, (uint32_t)staged_.size(), __ATOMIC_RELEASE);
+            }
         }
         if (dropped) release_cmd_refs(c);
     }
 
-    void WINAPI Submit() override
+    [[gnu::noinline]] void WINAPI submit_slow()
     {
         tt::ScopedLock l(lock_);
         if (closed_ || staged_.empty()) return;
-        for (auto &c : staged_) submitted_.push_back(std::move(c));
-        staged_.clear();
+        if (submitted_.empty()) {
+            submitted_.swap(staged_);
+        } else {
+            if (!tt::try_vec_grow(submitted_, submitted_.size() + staged_.size())) return;
+            for (auto &c : staged_) submitted_.push_back(std::move(c));
+            staged_.clear();
+        }
+        __atomic_store_n(&staged_count_, 0u, __ATOMIC_RELEASE);
         pthread_cond_signal(&cv_);
     }
 
-    void WINAPI CancelRequestsWithTag(UINT64 mask, UINT64 value) override
+    void WINAPI TT_NOSP Submit() override
+    {
+        if (__builtin_expect(__atomic_load_n(&closed_, __ATOMIC_ACQUIRE) ||
+                             __atomic_load_n(&staged_count_, __ATOMIC_ACQUIRE) == 0, 0))
+            return;
+        submit_slow();
+    }
+
+    [[gnu::noinline]] void WINAPI cancel_slow(UINT64 mask, UINT64 value)
     {
         tt::ScopedLock l(lock_);
         for (auto &c : staged_) {
@@ -2247,6 +2262,13 @@ public:
             if (c.type == DS_CMD_REQUEST && (c.req.CancellationTag & mask) == value)
                 c.cancelled = true;
         }
+    }
+
+    void WINAPI TT_NOSP CancelRequestsWithTag(UINT64 mask, UINT64 value) override
+    {
+        if (__builtin_expect(__atomic_load_n(&queued_reqs_, __ATOMIC_ACQUIRE) == 0, 0))
+            return;
+        cancel_slow(mask, value);
     }
 
     struct CloseState {
@@ -2315,7 +2337,7 @@ public:
         delete cs;
     }
 
-    void close_impl(bool pin_self)
+    [[gnu::noinline]] void WINAPI close_impl(bool pin_self)
     {
         if (pin_self) __atomic_add_fetch(&alive_refs_, 1, __ATOMIC_ACQ_REL);
         tt::UnwindUndo self_pin(pin_self ? this : nullptr, [](void *p) {
@@ -2329,10 +2351,11 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (!closed_) {
-                closed_ = true;
+                __atomic_store_n(&closed_, true, __ATOMIC_RELEASE);
                 __atomic_store_n(&abort_flag_, true, __ATOMIC_RELEASE);
                 if (cs) cs->leftover.swap(staged_);
                 else fallback_leftover.swap(staged_);
+                __atomic_store_n(&staged_count_, 0u, __ATOMIC_RELEASE);
                 dec_global = counted_;
                 counted_ = false;
                 pthread_cond_broadcast(&cv_);
@@ -2373,14 +2396,13 @@ public:
         }
     }
 
-    void WINAPI Close() override
+    void WINAPI TT_NOSP Close() override
     {
         close_impl(true);
     }
 
-    HANDLE WINAPI GetErrorEvent() override
+    [[gnu::noinline]] HANDLE WINAPI get_error_event_slow()
     {
-        if (!err_ev_handle_) return nullptr;
         HANDLE dup = nullptr;
         if (tt_duplicate_handle_internal((HANDLE)(INT_PTR)-1, err_ev_handle_, (HANDLE)(INT_PTR)-1,
                                          &dup, 0, FALSE, 2u /* DUPLICATE_SAME_ACCESS */))
@@ -2388,34 +2410,17 @@ public:
         return nullptr;
     }
 
-    void WINAPI RetrieveErrorRecord(DSTORAGE_ERROR_RECORD *record) override
+    HANDLE WINAPI TT_NOSP GetErrorEvent() override
     {
-        if (!tt_probe_write_obj(record)) return;
-        DSTORAGE_ERROR_RECORD snap = {};
-        {
-            tt::ScopedLock l(err_lock_);
-            snap = err_rec_;
-            memset(&err_rec_, 0, sizeof err_rec_);
-            if (err_ev_obj_) tt_event_reset(err_ev_obj_);
-        }
-        memcpy(record, &snap, sizeof snap);
+        if (!err_ev_handle_) return nullptr;
+        return get_error_event_slow();
     }
 
-    void WINAPI Query(DSTORAGE_QUEUE_INFO *info) override
-    {
-        if (!tt_probe_write_obj(info)) return;
-        DSTORAGE_QUEUE_INFO qi = {};
-        {
-            tt::ScopedLock l(lock_);
-            qi.Desc = desc_;
-            uint32_t used = queued_reqs_;
-            qi.EmptySlotCount = (used < desc_.Capacity) ? (UINT16)(desc_.Capacity - used) : (UINT16)0;
-            uint32_t half = desc_.Capacity / 2u;
-            uint32_t st = (uint32_t)staged_.size();
-            qi.RequestCountUntilAutoSubmit = (st < half) ? (UINT16)(half - st) : (UINT16)1;
-        }
-        memcpy(info, &qi, sizeof qi);
-    }
+    [[gnu::noinline]] void WINAPI retrieve_error_slow(DSTORAGE_ERROR_RECORD *record);
+
+    void WINAPI TT_NOSP RetrieveErrorRecord(DSTORAGE_ERROR_RECORD *record) override;
+
+    void WINAPI TT_NOSP Query(DSTORAGE_QUEUE_INFO *info) override;
 
     UINT32 WINAPI GetCompressionSupport(UINT8 format) override
     {
@@ -2432,24 +2437,7 @@ class DsFactory final : public tt::Com<DsFactory, IDStorageFactory> {
 public:
     DsFactory() : custom_q_(static_cast<IDStorageFactory *>(this)) {}
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
-    {
-        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(riid);
-        GUID iid = {};
-        if (!tt_probe_read_guid(piid, &iid)) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IDStorageFactory) {
-            AddRef();
-            *ppv = static_cast<IDStorageFactory *>(this);
-            return S_OK;
-        }
-        if (iid == IID_IDStorageCustomDecompressionQueue || iid == IID_IDStorageCustomDecompressionQueue1) {
-            AddRef();
-            *ppv = static_cast<IDStorageCustomDecompressionQueue1 *>(&custom_q_);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override;
 
     HRESULT WINAPI CreateQueue(const DSTORAGE_QUEUE_DESC *desc, const GUID &riid, void **ppv) override
     {
@@ -2550,10 +2538,9 @@ public:
         return hr;
     }
 
-    void WINAPI SetDebugFlags(UINT32 flags) override
+    void WINAPI TT_NOSP SetDebugFlags(UINT32 flags) override
     {
-        tt::ScopedLock l(gstate().lock);
-        gstate().debug_flags = flags;
+        __atomic_store_n(&gstate().debug_flags, flags, __ATOMIC_RELEASE);
     }
 
     HRESULT WINAPI SetStagingBufferSize(UINT32 size) override
@@ -2566,29 +2553,186 @@ public:
     }
 };
 
-static DsFactory *singleton_factory()
+/* Out-of-line non-COMDAT COM methods so inline tt_poke / tt_poke_copy / tt_peek_copy stay in .text (0 COMDAT tt_peek_table relocs) and 0 BB0 XMM6-15 spills. */
+
+HRESULT WINAPI TT_NOSP DsFile::QueryInterface(const GUID &riid, void **ppv)
 {
-    static DsFactory *f = nullptr;
-    DsFactory *cur = __atomic_load_n(&f, __ATOMIC_ACQUIRE);
-    if (cur) return cur;
+    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(riid);
+    GUID iid;
+    if (!piid || !tt_peek_copy(&iid, piid, sizeof iid)) return E_POINTER;
+    if (iid == IID_IUnknown || iid == IID_IDStorageFile) {
+        AddRef();
+        *ppv = static_cast<IDStorageFile *>(this);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+HRESULT WINAPI TT_NOSP DsStatusArray::QueryInterface(const GUID &riid, void **ppv)
+{
+    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(riid);
+    GUID iid;
+    if (!piid || !tt_peek_copy(&iid, piid, sizeof iid)) return E_POINTER;
+    if (iid == IID_IUnknown || iid == IID_IDStorageStatusArray) {
+        AddRef();
+        *ppv = static_cast<IDStorageStatusArray *>(this);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+HRESULT WINAPI TT_NOSP DsGDeflateCodec::QueryInterface(const GUID &riid, void **ppv)
+{
+    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(riid);
+    GUID iid;
+    if (!piid || !tt_peek_copy(&iid, piid, sizeof iid)) return E_POINTER;
+    if (iid == IID_IUnknown || iid == IID_IDStorageCompressionCodec) {
+        AddRef();
+        *ppv = static_cast<IDStorageCompressionCodec *>(this);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+[[gnu::noinline]] static WINAPI HRESULT ds_gdeflate_decompress_ms(
+    const void *compressedData, SIZE_T compressedDataSize,
+    void *uncompressedBuffer, SIZE_T uncompressedBufferSize,
+    SIZE_T *uncompressedDataSize, uint32_t num_threads)
+{
+    if (compressedDataSize > 0 && !ds_probe_read(compressedData, compressedDataSize))
+        return E_POINTER;
+    if (uncompressedBufferSize > 0 && !ds_probe_write(uncompressedBuffer, uncompressedBufferSize))
+        return E_POINTER;
+    if (compressedDataSize < 8u)
+        return E_DS_DECOMPRESSION_ERROR;
+
+    size_t out_sz = 0;
+    if (!tt_gdeflate::decompress(static_cast<const uint8_t *>(compressedData), compressedDataSize,
+                                 static_cast<uint8_t *>(uncompressedBuffer), uncompressedBufferSize,
+                                 &out_sz, num_threads)) {
+        return E_DS_DECOMPRESSION_ERROR;
+    }
+    if (uncompressedDataSize) (void)tt_poke(uncompressedDataSize, (SIZE_T)out_sz);
+    return S_OK;
+}
+
+HRESULT WINAPI TT_NOSP DsGDeflateCodec::DecompressBuffer(
+    const void *compressedData, SIZE_T compressedDataSize,
+    void *uncompressedBuffer, SIZE_T uncompressedBufferSize,
+    SIZE_T *uncompressedDataSize)
+{
+    if (uncompressedDataSize) {
+        SIZE_T z = 0;
+        if (!tt_poke(uncompressedDataSize, z)) return E_POINTER;
+    }
+    if (!compressedData) return E_POINTER;
+    if (uncompressedBufferSize > 0 && !uncompressedBuffer) return E_POINTER;
+    return ds_gdeflate_decompress_ms(compressedData, compressedDataSize,
+                                     uncompressedBuffer, uncompressedBufferSize,
+                                     uncompressedDataSize, num_threads_);
+}
+
+HRESULT WINAPI TT_NOSP DsQueue::QueryInterface(const GUID &riid, void **ppv)
+{
+    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(riid);
+    GUID iid;
+    if (!piid || !tt_peek_copy(&iid, piid, sizeof iid)) return E_POINTER;
+    if (iid == IID_IUnknown || iid == IID_IDStorageQueue ||
+        iid == IID_IDStorageQueue1 || iid == IID_IDStorageQueue2) {
+        AddRef();
+        *ppv = static_cast<IDStorageQueue2 *>(this);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+[[gnu::noinline]] void WINAPI DsQueue::retrieve_error_slow(DSTORAGE_ERROR_RECORD *record)
+{
+    if (!tt_probe_write_obj(record)) return;
+    DSTORAGE_ERROR_RECORD snap = {};
+    {
+        tt::ScopedLock l(err_lock_);
+        snap = err_rec_;
+        memset(&err_rec_, 0, sizeof err_rec_);
+        if (err_ev_obj_) tt_event_reset(err_ev_obj_);
+    }
+    (void)tt_poke_copy(record, &snap, sizeof snap);
+}
+
+void WINAPI TT_NOSP DsQueue::RetrieveErrorRecord(DSTORAGE_ERROR_RECORD *record)
+{
+    if (!record) return;
+    if (__builtin_expect(__atomic_load_n(&err_rec_.FailureCount, __ATOMIC_ACQUIRE) == 0, 1)) {
+        (void)tt_poke_zero(record, sizeof *record);
+        return;
+    }
+    retrieve_error_slow(record);
+}
+
+void WINAPI TT_NOSP DsQueue::Query(DSTORAGE_QUEUE_INFO *info)
+{
+    if (!info) return;
+    DSTORAGE_QUEUE_INFO qi = {};
+    qi.Desc = desc_;
+    uint32_t used = __atomic_load_n(&queued_reqs_, __ATOMIC_ACQUIRE);
+    qi.EmptySlotCount = (used < desc_.Capacity) ? (UINT16)(desc_.Capacity - used) : (UINT16)0;
+    uint32_t half = desc_.Capacity / 2u;
+    uint32_t st = __atomic_load_n(&staged_count_, __ATOMIC_ACQUIRE);
+    qi.RequestCountUntilAutoSubmit = (st < half) ? (UINT16)(half - st) : (UINT16)1;
+    (void)tt_poke_copy(info, &qi, sizeof qi);
+}
+
+HRESULT WINAPI TT_NOSP DsFactory::QueryInterface(const GUID &riid, void **ppv)
+{
+    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(riid);
+    GUID iid;
+    if (!piid || !tt_peek_copy(&iid, piid, sizeof iid)) return E_POINTER;
+    if (iid == IID_IUnknown || iid == IID_IDStorageFactory) {
+        AddRef();
+        *ppv = static_cast<IDStorageFactory *>(this);
+        return S_OK;
+    }
+    if (iid == IID_IDStorageCustomDecompressionQueue || iid == IID_IDStorageCustomDecompressionQueue1) {
+        AddRef();
+        *ppv = static_cast<IDStorageCustomDecompressionQueue1 *>(&custom_q_);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static DsFactory *g_factory_singleton = nullptr;
+
+[[gnu::noinline, gnu::cold]] static WINAPI DsFactory *singleton_factory_slow()
+{
     tt::ScopedLock l(gstate().lock);
-    cur = __atomic_load_n(&f, __ATOMIC_RELAXED);
+    DsFactory *cur = __atomic_load_n(&g_factory_singleton, __ATOMIC_RELAXED);
     if (!cur) {
         cur = new (std::nothrow) DsFactory();
-        if (cur) __atomic_store_n(&f, cur, __ATOMIC_RELEASE);
+        if (cur) __atomic_store_n(&g_factory_singleton, cur, __ATOMIC_RELEASE);
     }
     return cur;
+}
+
+static inline DsFactory *singleton_factory()
+{
+    DsFactory *cur = __atomic_load_n(&g_factory_singleton, __ATOMIC_ACQUIRE);
+    return __builtin_expect(cur != nullptr, 1) ? cur : singleton_factory_slow();
 }
 
 } // namespace tt_ds
 
 /* ---- Exported C Entry Points (dstorage.dll & dstoragecore.dll) ---- */
 
-static WINAPI HRESULT tt_DStorageGetFactory(const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_DStorageGetFactory(const GUID *riid, void **ppv)
 {
-    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-    GUID iid = {};
-    if (!tt_probe_read_guid(riid, &iid)) return E_POINTER;
+    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
+    GUID iid;
+    if (!riid || !tt_peek_copy(&iid, riid, sizeof iid)) return E_POINTER;
     tt_ds::DsFactory *f = tt_ds::singleton_factory();
     if (!f) return E_OUTOFMEMORY;
     return f->QueryInterface(iid, ppv);
