@@ -13,6 +13,7 @@
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/keep_errno.h"
 #include "util/peek_len.h"
 #include "util/reg_list.h"
 #include "util/reg_set.h"
@@ -178,6 +179,7 @@ void sip_cache_invalidate(GUID_ g)
 
 bool read_reg_wstr_try(HANDLE key, const WCHAR *val_name, tt::TryBuf &out)
 {
+    tt::KeepErrno keep_errno;
     out = {};
     if (!key || !val_name) return false;
     auto rquery = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
@@ -273,6 +275,7 @@ bool peek_subject_info(const void *pSubjectInfo, SIP_SUBJECTINFO_ &out)
 
 bool open_subject_source(const SIP_SUBJECTINFO_ *sis, SubjectFd &sf, FileView &out, bool *is_fd)
 {
+    tt::KeepErrno keep_errno;
     *is_fd = false;
     if (!sis) return false;
     if (sis->dwUnionChoice == 3 /* MSSIP_ADDINFO_BLOB */ && sis->psBlob) {
@@ -299,6 +302,7 @@ bool open_subject_source(const SIP_SUBJECTINFO_ *sis, SubjectFd &sf, FileView &o
 /* n bytes at off through the handle (WriteFile: the handle's access applies); n == 0 only moves there */
 bool write_at(HANDLE hf, uint64_t off, const void *p, size_t n)
 {
+    tt::KeepErrno keep_errno;
     typedef BOOL (WINAPI *seek_t)(HANDLE, int64_t, int64_t *, DWORD);
     typedef BOOL (WINAPI *write_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     auto pseek = (seek_t)tt_builtin_lookup("kernel32", "SetFilePointerEx");
@@ -319,6 +323,7 @@ bool truncate_at(HANDLE hf, uint64_t off)
  * (*opened: close_subject closes it); nullptr with the last error set */
 HANDLE open_subject_rw(const SIP_SUBJECTINFO_ *si, bool *opened)
 {
+    tt::KeepErrno keep_errno;
     *opened = false;
     if (si->hFile && si->hFile != (HANDLE)(intptr_t)-1) return si->hFile;
     size_t fn_len = 0;
@@ -354,6 +359,7 @@ HANDLE open_subject_rw(const SIP_SUBJECTINFO_ *si, bool *opened)
 }
 void close_subject(HANDLE h, bool opened)
 {
+    tt::KeepErrno keep_errno;
     if (opened) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(h);
 }
 
@@ -434,6 +440,7 @@ bool compute_subject_digest_fd(const SIP_SUBJECTINFO_ *si, int fd, uint64_t fsiz
 /* 0 or the error */
 LONG write_sip_reg_entry(tt::RegSet &reg, const GUID_ &g, const char *func_subkey, const WCHAR *dll, const WCHAR *func_name)
 {
+    tt::KeepErrno keep_errno;
     size_t dl = 0, fl = 0, dl_elems = 0, fl_elems = 0, dl_bytes = 0, fl_bytes = 0;
     if (!func_name) return 0;
     if (!tt_peek_len(func_name, &fl)) return ERROR_ACCESS_DENIED;
@@ -467,6 +474,7 @@ LONG write_sip_reg_entry(tt::RegSet &reg, const GUID_ &g, const char *func_subke
 
 bool delete_sip_reg_entry(const GUID_ &g, const char *func_subkey)
 {
+    tt::KeepErrno keep_errno;
     std::vector<WCHAR> path = u2w(std::string(SIP_REG_PREFIX) + func_subkey + "\\" + guid_to_braced_upper(g));
     auto rdel = (reg_delete_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
     return rdel && rdel((HANDLE)(ULONG_PTR)0x80000002, path.data()) == 0;
@@ -559,31 +567,37 @@ static bool valid_nonempty_wstr(const WCHAR *s)
 
 static WINAPI BOOL tt_CryptSIPAddProvider(SIP_ADD_NEWPROVIDER_ *psNewProv)
 {
+    tt::KeepErrno keep_errno;
     constexpr size_t MIN_PROV_SZ = offsetof(SIP_ADD_NEWPROVIDER_, pwszIsFunctionNameFmt2);
-    if (!psNewProv || !tt_mem_readable(psNewProv, MIN_PROV_SZ) ||
-        psNewProv->cbStruct < MIN_PROV_SZ ||
-        !psNewProv->pgSubject || !tt_mem_readable(psNewProv->pgSubject, sizeof *psNewProv->pgSubject) ||
-        !valid_nonempty_wstr(psNewProv->pwszDLLFileName) ||
-        !valid_nonempty_wstr(psNewProv->pwszGetFuncName) || !valid_nonempty_wstr(psNewProv->pwszPutFuncName) ||
-        !valid_nonempty_wstr(psNewProv->pwszCreateFuncName) || !valid_nonempty_wstr(psNewProv->pwszVerifyFuncName) ||
-        !valid_nonempty_wstr(psNewProv->pwszRemoveFuncName))
+    DWORD cb_struct = 0;
+    if (!psNewProv || !tt_peek_u32(&psNewProv->cbStruct, &cb_struct) || cb_struct < MIN_PROV_SZ)
+        return fail(ERROR_INVALID_PARAMETER);
+    SIP_ADD_NEWPROVIDER_ prov{};
+    size_t copy_sz = std::min<size_t>(cb_struct, sizeof prov);
+    if (!tt_peek_copy(&prov, psNewProv, copy_sz)) return fail(ERROR_INVALID_PARAMETER);
+    prov.cbStruct = cb_struct;
+    if (!prov.pgSubject ||
+        !valid_nonempty_wstr(prov.pwszDLLFileName) ||
+        !valid_nonempty_wstr(prov.pwszGetFuncName) || !valid_nonempty_wstr(prov.pwszPutFuncName) ||
+        !valid_nonempty_wstr(prov.pwszCreateFuncName) || !valid_nonempty_wstr(prov.pwszVerifyFuncName) ||
+        !valid_nonempty_wstr(prov.pwszRemoveFuncName))
         return fail(ERROR_INVALID_PARAMETER);
 
     GUID_ g{};
-    if (!tt_peek_copy(&g, psNewProv->pgSubject, sizeof g)) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_peek_copy(&g, prov.pgSubject, sizeof g)) return fail(ERROR_INVALID_PARAMETER);
     tt::RegSet reg;
-    LONG r = write_sip_reg_entry(reg, g, "PutSignedDataMsg", psNewProv->pwszDLLFileName, psNewProv->pwszPutFuncName);
-    if (!r) r = write_sip_reg_entry(reg, g, "GetSignedDataMsg", psNewProv->pwszDLLFileName, psNewProv->pwszGetFuncName);
-    if (!r) r = write_sip_reg_entry(reg, g, "RemoveSignedDataMsg", psNewProv->pwszDLLFileName, psNewProv->pwszRemoveFuncName);
-    if (!r) r = write_sip_reg_entry(reg, g, "CreateIndirectData", psNewProv->pwszDLLFileName, psNewProv->pwszCreateFuncName);
-    if (!r) r = write_sip_reg_entry(reg, g, "VerifyIndirectData", psNewProv->pwszDLLFileName, psNewProv->pwszVerifyFuncName);
-    if (!r && psNewProv->pwszIsFunctionName)
-        r = write_sip_reg_entry(reg, g, "IsMyFileType", psNewProv->pwszDLLFileName, psNewProv->pwszIsFunctionName);
+    LONG r = write_sip_reg_entry(reg, g, "PutSignedDataMsg", prov.pwszDLLFileName, prov.pwszPutFuncName);
+    if (!r) r = write_sip_reg_entry(reg, g, "GetSignedDataMsg", prov.pwszDLLFileName, prov.pwszGetFuncName);
+    if (!r) r = write_sip_reg_entry(reg, g, "RemoveSignedDataMsg", prov.pwszDLLFileName, prov.pwszRemoveFuncName);
+    if (!r) r = write_sip_reg_entry(reg, g, "CreateIndirectData", prov.pwszDLLFileName, prov.pwszCreateFuncName);
+    if (!r) r = write_sip_reg_entry(reg, g, "VerifyIndirectData", prov.pwszDLLFileName, prov.pwszVerifyFuncName);
+    if (!r && prov.pwszIsFunctionName)
+        r = write_sip_reg_entry(reg, g, "IsMyFileType", prov.pwszDLLFileName, prov.pwszIsFunctionName);
     constexpr size_t FMT2_END = offsetof(SIP_ADD_NEWPROVIDER_, pwszGetCapFuncName);
-    if (psNewProv->cbStruct >= FMT2_END && tt_mem_readable(psNewProv, FMT2_END) && psNewProv->pwszIsFunctionNameFmt2 && !r)
-        r = write_sip_reg_entry(reg, g, "IsMyFileType2", psNewProv->pwszDLLFileName, psNewProv->pwszIsFunctionNameFmt2);
-    if (psNewProv->cbStruct >= sizeof(SIP_ADD_NEWPROVIDER_) && tt_mem_readable(psNewProv, sizeof *psNewProv) && psNewProv->pwszGetCapFuncName && !r)
-        r = write_sip_reg_entry(reg, g, "GetCaps", psNewProv->pwszDLLFileName, psNewProv->pwszGetCapFuncName);
+    if (prov.cbStruct >= FMT2_END && prov.pwszIsFunctionNameFmt2 && !r)
+        r = write_sip_reg_entry(reg, g, "IsMyFileType2", prov.pwszDLLFileName, prov.pwszIsFunctionNameFmt2);
+    if (prov.cbStruct >= sizeof(SIP_ADD_NEWPROVIDER_) && prov.pwszGetCapFuncName && !r)
+        r = write_sip_reg_entry(reg, g, "GetCaps", prov.pwszDLLFileName, prov.pwszGetCapFuncName);
 
     if (r) reg.undo();   /* not half a provider */
     sip_cache_invalidate(g);
@@ -609,11 +623,11 @@ static WINAPI BOOL tt_CryptSIPRemoveProvider(GUID_ *pgProv)
 
 static bool retrieve_subject_guid_impl(const WCHAR *fileName, HANDLE hFileIn, GUID_ *pgSubject, bool for_catalog)
 {
-    if (!pgSubject || !tt_mem_writable(pgSubject, sizeof *pgSubject)) {
+    if (!pgSubject || !tt_mem_writable(pgSubject, sizeof *pgSubject) ||
+        !tt_poke_zero(pgSubject, sizeof *pgSubject)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    memset(pgSubject, 0, sizeof *pgSubject);
     bool have_handle = hFileIn && hFileIn != (HANDLE)(intptr_t)-1;
     size_t fn_len = 0;
     bool have_name = fileName && tt_peek_len(fileName, &fn_len) && fn_len > 0;
@@ -622,37 +636,48 @@ static bool retrieve_subject_guid_impl(const WCHAR *fileName, HANDLE hFileIn, GU
         return false;
     }
 
-    SubjectFd sf;
-    bool ok = have_handle ? sf.open_handle(hFileIn) : sf.open_w(fileName);
-    if (!ok) {
-        tt_set_last_error(have_handle ? ERROR_INVALID_PARAMETER : ERROR_FILE_NOT_FOUND_);
-        return false;
-    }
+    auto write_guid = [&](const GUID_ &g) -> bool {
+        if (!tt_poke_copy(pgSubject, &g, sizeof g)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        return true;
+    };
+    {
+        tt::KeepErrno keep_errno;
+        SubjectFd sf;
+        bool ok = have_handle ? sf.open_handle(hFileIn) : sf.open_w(fileName);
+        if (!ok) {
+            tt_set_last_error(have_handle ? ERROR_INVALID_PARAMETER : ERROR_FILE_NOT_FOUND_);
+            return false;
+        }
 
-    if (!for_catalog && sf.size < 4) {
-        tt_set_last_error(sf.size == 0 ? 1006 /* ERROR_FILE_INVALID */ : ERROR_INVALID_PARAMETER);
-        return false;
-    }
-    if (is_pe_fd(sf.fd, sf.size)) { *pgSubject = GUID_SIP_PE; return true; }
+        if (!for_catalog && sf.size < 4) {
+            tt_set_last_error(sf.size == 0 ? 1006 /* ERROR_FILE_INVALID */ : ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        if (is_pe_fd(sf.fd, sf.size)) return write_guid(GUID_SIP_PE);
 
-    uint8_t hdr[512];   /* sniff CAB (36 B), DER (2 B), and CFB (512 B) without mapping non-catalogs */
-    size_t hlen = sf.size < sizeof(hdr) ? (size_t)sf.size : sizeof(hdr);
-    if (hlen && !tt_pread_all(sf.fd, hdr, hlen, 0)) {
-        tt_set_last_error(have_handle ? ERROR_INVALID_PARAMETER : ERROR_FILE_NOT_FOUND_);
-        return false;
+        uint8_t hdr[512];   /* sniff CAB (36 B), DER (2 B), and CFB (512 B) without mapping non-catalogs */
+        size_t hlen = sf.size < sizeof(hdr) ? (size_t)sf.size : sizeof(hdr);
+        if (hlen && !tt_pread_all(sf.fd, hdr, hlen, 0)) {
+            tt_set_last_error(have_handle ? ERROR_INVALID_PARAMETER : ERROR_FILE_NOT_FOUND_);
+            return false;
+        }
+        Bytes head(hdr, hlen);
+        if (is_cab_file(head) || (head.size() >= 4 && !memcmp(head.data(), "MSCF", 4))) return write_guid(GUID_SIP_CAB);
+        if (!for_catalog && head.size() >= 2 && head[0] == 0x30) {
+            FileView full;
+            if (full.map_fd(sf.fd) && is_catalog_bytes(full)) return write_guid(GUID_SIP_CAT);
+        }
+        if (is_cfb_file(head)) return write_guid(GUID_SIP_MSI);
     }
-    Bytes head(hdr, hlen);
-    if (is_cab_file(head) || (head.size() >= 4 && !memcmp(head.data(), "MSCF", 4))) { *pgSubject = GUID_SIP_CAB; return true; }
-    if (!for_catalog && head.size() >= 2 && head[0] == 0x30) {
-        FileView full;
-        if (full.map_fd(sf.fd) && is_catalog_bytes(full)) { *pgSubject = GUID_SIP_CAT; return true; }
-    }
-    if (is_cfb_file(head)) { *pgSubject = GUID_SIP_MSI; return true; }
 
     /* Custom SIP providers */
     HANDLE open_h = hFileIn;
     bool opened = false;
     if (!have_handle && have_name) {
+        tt::KeepErrno keep_errno;
         typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         open_h = ((cf_t)tt_builtin_lookup("kernel32", "CreateFileW"))(fileName, 0x80000000 /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
         opened = (open_h != (HANDLE)(intptr_t)-1);
@@ -662,13 +687,13 @@ static bool retrieve_subject_guid_impl(const WCHAR *fileName, HANDLE hFileIn, GU
         custom = try_custom_is_my_file_type("IsMyFileType", false, open_h, fileName, pgSubject);
     if (!custom && have_name)
         custom = try_custom_is_my_file_type("IsMyFileType2", true, open_h, fileName, pgSubject);
-    if (opened) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(open_h);
+    if (opened) {
+        tt::KeepErrno keep_errno;
+        ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(open_h);
+    }
     if (custom) return true;
 
-    if (for_catalog) {
-        *pgSubject = GUID_SIP_FLAT;
-        return true;
-    }
+    if (for_catalog) return write_guid(GUID_SIP_FLAT);
     tt_set_last_error(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     return false;
 }
@@ -857,6 +882,7 @@ static bool pe_get_cert_entry_fd(int fd, uint64_t fsize, DWORD index,
                 }
             }
             struct stat st2{};
+            tt::KeepErrno keep_errno;
             return fstat(fd, &st2) == 0 && st2.st_size >= 0 && (uint64_t)st2.st_size >= fsize;
         }
         cur += adv;
@@ -887,6 +913,7 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
+    tt::KeepErrno keep_errno;
     std::vector<unsigned char> sig;
     tt::TryBuf blob_sig;
     bool has_sig = false;
@@ -951,19 +978,38 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
 
     if (sig_sz > UINT32_MAX) return fail(ERROR_INVALID_DATA);
     DWORD need = (DWORD)sig_sz;
+    DWORD report_sz = is_pe ? pe_entry_len : need;
     if (!pbSignedDataMsg) {
         /* Windows ImageGetCertificateData size query returns the aligned WIN_CERTIFICATE size and leaves *pdwEncodingType untouched. */
-        *pcbSignedDataMsg = is_pe ? pe_entry_len : need;
+        if (!tt_poke(pcbSignedDataMsg, report_sz)) return fail(ERROR_INVALID_PARAMETER);
         return TRUE;
     }
-    if (*pcbSignedDataMsg < need) {
-        *pcbSignedDataMsg = is_pe ? pe_entry_len : need;
+    DWORD caller_cb = 0;
+    if (!tt_peek_u32(pcbSignedDataMsg, &caller_cb)) return fail(ERROR_INVALID_PARAMETER);
+    if (caller_cb < need) {
+        if (!tt_poke(pcbSignedDataMsg, report_sz)) return fail(ERROR_INVALID_PARAMETER);
         return fail(ERROR_INSUFFICIENT_BUFFER_);
     }
-    if (!tt_mem_writable(pbSignedDataMsg, need)) return fail(ERROR_INVALID_PARAMETER);
-    *pdwEncodingType = 0x10001; /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */
-    memmove(pbSignedDataMsg, sig_ptr, need);
-    *pcbSignedDataMsg = need;
+    if (!tt_mem_writable(pbSignedDataMsg, need) ||
+        !tt_mem_writable(pdwEncodingType, sizeof *pdwEncodingType) ||
+        !tt_mem_writable(pcbSignedDataMsg, sizeof *pcbSignedDataMsg))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (borrowed_sig) {
+        tt::TryBuf snap;
+        BYTE chunk[4096];
+        for (size_t off = 0; off < need;) {
+            size_t take = std::min<size_t>(sizeof chunk, need - off);
+            if (!tt_peek_copy(chunk, borrowed_sig + off, take)) return fail(ERROR_INVALID_PARAMETER);
+            if (!snap.append(chunk, take)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            off += take;
+        }
+        if (!tt_poke_copy(pbSignedDataMsg, snap.data(), need)) return fail(ERROR_INVALID_PARAMETER);
+    } else if (!tt_poke_copy(pbSignedDataMsg, sig_ptr, need)) {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    if (!tt_poke(pdwEncodingType, (DWORD)0x10001u /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */) ||
+        !tt_poke(pcbSignedDataMsg, need))
+        return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 
@@ -991,6 +1037,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
+    tt::KeepErrno keep_errno;
     bool opened = false;
     HANDLE target_h = open_subject_rw(&sis, &opened);
     if (!target_h) return FALSE;
@@ -1066,7 +1113,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
             return fail(!opened && err == ERROR_ACCESS_DENIED ? ERROR_INVALID_PARAMETER : (err ? err : ERROR_ACCESS_DENIED));
         }
         close_subject(target_h, opened);
-        *pdwIndex = new_index;
+        if (!tt_poke(pdwIndex, new_index)) return fail(ERROR_INVALID_PARAMETER);
         return TRUE;
     }
 
@@ -1082,7 +1129,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
             return fail(err ? err : ERROR_ACCESS_DENIED);
         }
         close_subject(target_h, opened);
-        *pdwIndex = 0;
+        if (!tt_poke(pdwIndex, (DWORD)0)) return fail(ERROR_INVALID_PARAMETER);
         return TRUE;
     }
 
@@ -1109,6 +1156,7 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
+    tt::KeepErrno keep_errno;
     /* in place, as ImageRemoveCertificate, on the file it reads: the entries after it move down, the file ends
      * with the table, the security directory entry changes last (no copy of the file) */
     bool opened = false;
@@ -1182,12 +1230,18 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
         size_t oid_len = 0;
         if (!tt_safe_cstrnlen(sis.DigestAlgorithm.pszObjId, 256, &oid_len))
             return fail(ERROR_INVALID_PARAMETER);
-        if (oid_len > 0) alg_oid_buf.assign(sis.DigestAlgorithm.pszObjId, oid_len);
+        if (oid_len > 0) {
+            char oid_tmp[256];
+            if (!tt_peek_copy(oid_tmp, sis.DigestAlgorithm.pszObjId, oid_len))
+                return fail(ERROR_INVALID_PARAMETER);
+            alg_oid_buf.assign(oid_tmp, oid_len);
+        }
     }
     const char *alg_oid = alg_oid_buf.c_str();
     const EVP_MD *md = md_of_oid(alg_oid);
     if (!md) return fail(NTE_BAD_ALGID_);
 
+    tt::KeepErrno keep_errno;
     SubjectFd sf;
     FileView f;
     bool is_fd = false;
@@ -1225,19 +1279,33 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
     if (sz.overflow || need_sz > 0xFFFFFFFFu) return fail(ERROR_NOT_ENOUGH_MEMORY);
     DWORD need = (DWORD)need_sz;
     if (!pIndirectData) {
-        *pcbIndirectData = need;
+        if (!tt_poke(pcbIndirectData, need)) return fail(ERROR_INVALID_PARAMETER);
         return TRUE;
     }
-    if (*pcbIndirectData < need) {
-        *pcbIndirectData = need;
+    DWORD caller_cb = 0;
+    if (!tt_peek_u32(pcbIndirectData, &caller_cb)) return fail(ERROR_INVALID_PARAMETER);
+    if (caller_cb < need) {
+        if (!tt_poke(pcbIndirectData, need)) return fail(ERROR_INVALID_PARAMETER);
         return fail(ERROR_INSUFFICIENT_BUFFER_);
     }
-    if (!tt_mem_writable(pIndirectData, need)) return fail(ERROR_INVALID_PARAMETER);
-    memset(pIndirectData, 0, need);
-    packer pk{ (BYTE *)pIndirectData, *pcbIndirectData };
+    if (!tt_mem_writable(pIndirectData, need) || !tt_mem_writable(pcbIndirectData, sizeof need))
+        return fail(ERROR_INVALID_PARAMETER);
+    tt::TryBuf staged;
+    if (!staged.resize(need)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    packer pk{ staged.bytes(), need };
     build(pk);
     if (pk.overflow) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    *pcbIndirectData = need;
+    /* Relocate embedded host pointers in staged SIP_INDIRECT_DATA_ to guest pIndirectData base. */
+    auto *ind = reinterpret_cast<SIP_INDIRECT_DATA_ *>(staged.bytes());
+    auto reloc = [&](void *p) -> void * {
+        return p ? (BYTE *)pIndirectData + ((BYTE *)p - staged.bytes()) : nullptr;
+    };
+    ind->Data.pszObjId = (char *)reloc(ind->Data.pszObjId);
+    ind->DigestAlgorithm.pszObjId = (char *)reloc(ind->DigestAlgorithm.pszObjId);
+    ind->DigestAlgorithm.Parameters.pbData = (BYTE *)reloc(ind->DigestAlgorithm.Parameters.pbData);
+    ind->Digest.pbData = (BYTE *)reloc(ind->Digest.pbData);
+    if (!tt_poke_copy(pIndirectData, staged.data(), need) || !tt_poke(pcbIndirectData, need))
+        return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 
@@ -1267,10 +1335,13 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
-    std::string alg_oid(ids.DigestAlgorithm.pszObjId, oid_len);
+    char oid_tmp[256];
+    if (!tt_peek_copy(oid_tmp, ids.DigestAlgorithm.pszObjId, oid_len)) return fail(ERROR_INVALID_PARAMETER);
+    std::string alg_oid(oid_tmp, oid_len);
     const EVP_MD *md = md_of_oid(alg_oid.c_str());
     if (!md) return fail(NTE_BAD_ALGID_);
 
+    tt::KeepErrno keep_errno;
     SubjectFd sf;
     FileView f;
     bool is_fd = false;
@@ -1360,25 +1431,23 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
 
 static WINAPI BOOL tt_CryptSIPGetInfo(void *pInfo)
 {
-    if (!pInfo || !tt_mem_readable(pInfo, sizeof(DWORD))) {
+    DWORD cb = 0;
+    if (!pInfo || !tt_peek_u32(pInfo, &cb)) {
         ULONG_PTR info[2] = { 0u, (ULONG_PTR)pInfo };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return fail(ERROR_INVALID_PARAMETER);
     }
-    DWORD cb = 0;
-    memcpy(&cb, pInfo, sizeof cb);
     if (cb < sizeof(DWORD)) return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 
 static WINAPI BOOL tt_CryptSIPGetRegWorkingFlags(DWORD *pdwState)
 {
-    if (!pdwState || !tt_mem_writable(pdwState, sizeof(DWORD))) {
+    if (!pdwState || !tt_poke(pdwState, (DWORD)0)) {
         ULONG_PTR info[2] = { 1u, (ULONG_PTR)pdwState };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return fail(ERROR_INVALID_PARAMETER);
     }
-    *pdwState = 0;
     return TRUE;
 }
 
@@ -1466,11 +1535,17 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
         size_t oid_len = 0;
         if (!tt_safe_cstrnlen(sis.DigestAlgorithm.pszObjId, 256, &oid_len))
             return fail(ERROR_INVALID_PARAMETER);
-        if (oid_len > 0) alg_oid_buf.assign(sis.DigestAlgorithm.pszObjId, oid_len);
+        if (oid_len > 0) {
+            char oid_tmp[256];
+            if (!tt_peek_copy(oid_tmp, sis.DigestAlgorithm.pszObjId, oid_len))
+                return fail(ERROR_INVALID_PARAMETER);
+            alg_oid_buf.assign(oid_tmp, oid_len);
+        }
     }
     const EVP_MD *md = md_of_oid(alg_oid_buf.c_str());
     if (!md) return fail(NTE_BAD_ALGID_);
 
+    tt::KeepErrno keep_errno;
     SubjectFd sf;
     FileView f;
     bool is_fd = false;
@@ -1488,9 +1563,18 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
         EVP_MD_CTX *ctx = EVP_MD_CTX_new();
         if (!ctx) return fail(ERROR_NOT_ENOUGH_MEMORY);
         bool hok = EVP_DigestInit_ex(ctx, md, nullptr) == 1 &&
-                   EVP_DigestUpdate(ctx, subj_digest.data(), subj_digest.size()) == 1 &&
-                   EVP_DigestUpdate(ctx, pSig, dwSig) == 1 &&
-                   EVP_DigestFinal_ex(ctx, final_dig, &final_len) == 1;
+                   EVP_DigestUpdate(ctx, subj_digest.data(), subj_digest.size()) == 1;
+        unsigned char sig_chunk[4096];
+        for (DWORD soff = 0; hok && soff < dwSig;) {
+            size_t take = std::min<size_t>(sizeof sig_chunk, dwSig - soff);
+            if (!tt_peek_copy(sig_chunk, pSig + soff, take)) {
+                EVP_MD_CTX_free(ctx);
+                return fail(ERROR_INVALID_PARAMETER);
+            }
+            hok = EVP_DigestUpdate(ctx, sig_chunk, take) == 1;
+            soff += (DWORD)take;
+        }
+        if (hok) hok = EVP_DigestFinal_ex(ctx, final_dig, &final_len) == 1;
         EVP_MD_CTX_free(ctx);
         if (!hok) return fail(E_BAD_ENCODE);
     } else {

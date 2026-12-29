@@ -22,10 +22,12 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/keep_errno.h"
 #include "util/live_com.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/stream_copy.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include <linux/futex.h>
@@ -81,6 +83,7 @@ struct FileBacking final : cfb::Backing {
     void unlock_ole_locks()
     {
         if (!h || !n_ole_locks) { n_ole_locks = 0; return; }
+        tt::KeepErrno keep_errno;
         K32(UnlockFileEx, BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, OVERLAPPED_ *));
         for (int i = 0; i < n_ole_locks; i++) {
             OVERLAPPED_ ov = {};
@@ -92,6 +95,7 @@ struct FileBacking final : cfb::Backing {
     /* Windows OLE structured storage byte-range locking (0x7FFFFF00..0x7FFFFFFF) */
     HRESULT acquire_ole_locks(DWORD mode)
     {
+        tt::KeepErrno keep_errno;
         static constexpr DWORD L_PRIORITY    = 0x7FFFFF58u;
         static constexpr DWORD L_NOSNAPSHOT  = 0x7FFFFF6Cu;
         static constexpr DWORD L_COMMIT      = 0x7FFFFF80u;
@@ -175,9 +179,10 @@ struct FileBacking final : cfb::Backing {
         }
         return S_OK;
     }
-    void close() { unlock_ole_locks(); K32(CloseHandle, BOOL (WINAPI *)(HANDLE)); if (h) CloseHandle_(h); h = nullptr; }
+    void close() { tt::KeepErrno keep_errno; unlock_ole_locks(); K32(CloseHandle, BOOL (WINAPI *)(HANDLE)); if (h) CloseHandle_(h); h = nullptr; }
     HRESULT read(uint64_t off, void *buf, size_t n, size_t *got) override
     {
+        tt::KeepErrno keep_errno;
         K32(ReadFile, BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, OVERLAPPED_ *));
         *got = 0;
         while (n) {
@@ -191,6 +196,7 @@ struct FileBacking final : cfb::Backing {
     }
     HRESULT write(uint64_t off, const void *buf, size_t n) override
     {
+        tt::KeepErrno keep_errno;
         K32(WriteFile, BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, OVERLAPPED_ *));
         while (n) {
             OVERLAPPED_ ov = {}; ov.Offset = (DWORD)off; ov.OffsetHigh = (DWORD)(off >> 32);
@@ -202,6 +208,7 @@ struct FileBacking final : cfb::Backing {
     }
     HRESULT size(uint64_t *n) override
     {
+        tt::KeepErrno keep_errno;
         K32(GetFileSizeEx, BOOL (WINAPI *)(HANDLE, int64_t *));
         int64_t s = 0;
         if (!GetFileSizeEx_(h, &s)) return cfb::STG_E_READFAULT;
@@ -210,6 +217,7 @@ struct FileBacking final : cfb::Backing {
     }
     HRESULT set_size(uint64_t n) override
     {
+        tt::KeepErrno keep_errno;
         K32(SetFilePointerEx, BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD));
         K32(SetEndOfFile, BOOL (WINAPI *)(HANDLE));
         if (!SetFilePointerEx_(h, (int64_t)n, nullptr, 0) || !SetEndOfFile_(h)) return cfb::STG_E_MEDIUMFULL;
@@ -217,6 +225,7 @@ struct FileBacking final : cfb::Backing {
     }
     HRESULT flush() override
     {
+        tt::KeepErrno keep_errno;
         /* a failed sync stops the commit before the header points at the new sectors */
         K32(FlushFileBuffers, BOOL (WINAPI *)(HANDLE));
         return FlushFileBuffers_(h) ? S_OK : cfb::STG_E_WRITEFAULT;
@@ -520,23 +529,36 @@ public:
 
     HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
     {
-        if (got && !tt_mem_writable(got, sizeof(*got))) return cfb::STG_E_INVALIDPOINTER;
-        if (got) *got = 0;
         if (!buf) return cfb::STG_E_INVALIDPOINTER;
+        if (got && !tt_mem_writable(got, sizeof(*got))) return cfb::STG_E_INVALIDPOINTER;
         if (n && !tt_mem_writable(buf, 1)) return cfb::STG_E_INVALIDPOINTER;
         size_t avail = 0;
         {
             Lock l(doc);
-            if (!valid()) return cfb::STG_E_REVERTED;
-            if (!can_read(mode)) return cfb::STG_E_ACCESSDENIED;
-            if (!n) return S_OK;
+            if (!valid()) {
+                if (got && !tt_poke(got, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
+                return cfb::STG_E_REVERTED;
+            }
+            if (!can_read(mode)) {
+                if (got && !tt_poke(got, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
+                return cfb::STG_E_ACCESSDENIED;
+            }
+            if (!n) {
+                if (got && !tt_poke(got, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
+                return S_OK;
+            }
             cfb::Info in;
             e.tree->info(e.node, in);
             avail = in.size > pos ? (size_t)std::min<uint64_t>(n, in.size - pos) : 0;
         }
-        if (!avail) return S_OK;
+        if (!avail) {
+            if (got && !tt_poke(got, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
+            return S_OK;
+        }
         if (!tt_mem_writable(buf, avail)) return cfb::STG_E_INVALIDPOINTER;
-        std::vector<uint8_t> chunk(std::min<size_t>(avail, 65536));
+        tt::TryBuf chunk;
+        if (!chunk.resize(std::min<size_t>(avail, 65536))) return cfb::STG_E_INSUFFICIENTMEMORY;
+        if (got && !tt_poke(got, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
         size_t total = 0;
         while (total < avail) {
             size_t want = std::min<size_t>(avail - total, chunk.size());
@@ -550,30 +572,38 @@ public:
                 if (!k) break;
                 pos += k;
             }
-            memcpy((uint8_t *)buf + total, chunk.data(), k);
+            if (!tt_poke_copy((uint8_t *)buf + total, chunk.data(), k)) return cfb::STG_E_INVALIDPOINTER;
             total += k;
             if (k < want) break;
         }
-        if (got) *got = (ULONG)total;
+        if (got && !tt_poke(got, (ULONG)total)) return cfb::STG_E_INVALIDPOINTER;
         return S_OK;
     }
     HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *put) override
     {
-        if (put && !tt_mem_writable(put, sizeof(*put))) return cfb::STG_E_INVALIDPOINTER;
-        if (put) *put = 0;
         if (!buf) return cfb::STG_E_INVALIDPOINTER;
+        if (put && !tt_mem_writable(put, sizeof(*put))) return cfb::STG_E_INVALIDPOINTER;
         if (n && !tt_mem_readable(buf, n)) return cfb::STG_E_INVALIDPOINTER;
         if (!n) {
             Lock l(doc);
-            if (!valid()) return cfb::STG_E_REVERTED;
-            if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
+            if (!valid()) {
+                if (put && !tt_poke(put, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
+                return cfb::STG_E_REVERTED;
+            }
+            if (!can_write(mode)) {
+                if (put && !tt_poke(put, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
+                return cfb::STG_E_ACCESSDENIED;
+            }
+            if (put && !tt_poke(put, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
             return S_OK;
         }
-        std::vector<uint8_t> chunk(std::min<size_t>(n, 65536));
+        tt::TryBuf chunk;
+        if (!chunk.resize(std::min<size_t>(n, 65536))) return cfb::STG_E_INSUFFICIENTMEMORY;
+        if (put && !tt_poke(put, (ULONG)0)) return cfb::STG_E_INVALIDPOINTER;
         size_t total = 0;
         while (total < n) {
             size_t want = std::min<size_t>(n - total, chunk.size());
-            memcpy(chunk.data(), (const uint8_t *)buf + total, want);
+            if (!tt_peek_copy(chunk.data(), (const uint8_t *)buf + total, want)) return cfb::STG_E_INVALIDPOINTER;
             {
                 Lock l(doc);
                 if (!valid()) return cfb::STG_E_REVERTED;
@@ -585,13 +615,14 @@ public:
             }
             total += want;
         }
-        if (put) *put = (ULONG)total;
+        if (put && !tt_poke(put, (ULONG)total)) return cfb::STG_E_INVALIDPOINTER;
         return S_OK;
     }
     HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newpos) override
     {
-        if (newpos && !tt_mem_writable(newpos, sizeof(*newpos))) return cfb::STG_E_INVALIDPOINTER;
-        if (newpos) *newpos = 0;   /* Win11: zeroed first, so a failed seek reports 0 */
+        uint64_t zero = 0;
+        if (newpos && (!tt_mem_writable(newpos, sizeof(*newpos)) || !tt_poke_copy(newpos, &zero, sizeof zero)))
+            return cfb::STG_E_INVALIDPOINTER;
         uint64_t out_pos = 0;
         {
             Lock l(doc);
@@ -610,7 +641,7 @@ public:
             pos = (uint64_t)np;
             out_pos = pos;
         }
-        if (newpos) *newpos = out_pos;
+        if (newpos && !tt_poke_copy(newpos, &out_pos, sizeof out_pos)) return cfb::STG_E_INVALIDPOINTER;
         return S_OK;
     }
     HRESULT WINAPI SetSize(uint64_t n) override
@@ -644,10 +675,12 @@ public:
     }
     HRESULT WINAPI CopyTo(IStream *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
-        uint64_t zero = 0;
-        if (rd && (!tt_mem_writable(rd, sizeof(*rd)) || !tt_poke_copy(rd, &zero, sizeof zero))) return cfb::STG_E_INVALIDPOINTER;
-        if (wr && (!tt_mem_writable(wr, sizeof(*wr)) || !tt_poke_copy(wr, &zero, sizeof zero))) return cfb::STG_E_INVALIDPOINTER;
         if (!dst) return cfb::STG_E_INVALIDPOINTER;
+        if ((rd && !tt_mem_writable(rd, sizeof(*rd))) || (wr && !tt_mem_writable(wr, sizeof(*wr))))
+            return cfb::STG_E_INVALIDPOINTER;
+        uint64_t zero = 0;
+        if (rd && !tt_poke_copy(rd, &zero, sizeof zero)) return cfb::STG_E_INVALIDPOINTER;
+        if (wr && !tt_poke_copy(wr, &zero, sizeof zero)) return cfb::STG_E_INVALIDPOINTER;
         tt::CallRefs refs; AddRef(); refs.hold(this);
         Stream *to_raw = nullptr;
         {
@@ -686,6 +719,8 @@ public:
             buf_u.end();
             if (buf) tt_heap_free(buf);
         }
+        if ((rd && !tt_mem_writable(rd, sizeof(*rd))) || (wr && !tt_mem_writable(wr, sizeof(*wr))))
+            return cfb::STG_E_INVALIDPOINTER;
         if (rd && !tt_poke_copy(rd, &total_r, sizeof total_r)) return cfb::STG_E_INVALIDPOINTER;
         if (wr && !tt_poke_copy(wr, &total_w, sizeof total_w)) return cfb::STG_E_INVALIDPOINTER;
         return hr < 0 ? hr : S_OK;
@@ -724,13 +759,16 @@ public:
             if (!(flags & STATFLAG_NONAME)) name = in.name;
         }
         if (!(flags & STATFLAG_NONAME) && !(tmp.pwcsName = co_name(name))) return cfb::STG_E_INSUFFICIENTMEMORY;
-        *st = tmp;
+        if (!tt_poke_copy(st, &tmp, sizeof tmp)) {
+            if (tmp.pwcsName) tt_CoTaskMemFree(tmp.pwcsName);
+            return cfb::STG_E_INVALIDPOINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Clone(IStream **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
-        *out = nullptr;
+        if (!tt_poke(out, (IStream *)nullptr)) return cfb::STG_E_INVALIDPOINTER;
         Stream *s = nullptr;
         {
             Lock l(doc);
@@ -740,7 +778,10 @@ public:
             s->pos = pos;
         }
         s->publish();
-        *out = s;
+        if (!tt_poke(out, static_cast<IStream *>(s))) {
+            s->Release();
+            return cfb::STG_E_INVALIDPOINTER;
+        }
         return S_OK;
     }
 };
@@ -848,6 +889,7 @@ public:
         doc->closed = true;
         doc->bk.reset();   /* closes the file / releases the ILockBytes */
         if (doc->del_on_release && !doc->path.empty()) {
+            tt::KeepErrno keep_errno;
             K32(DeleteFileW, BOOL (WINAPI *)(const WCHAR *));
             DeleteFileW_((const WCHAR *)doc->path.c_str());
         }
@@ -954,7 +996,7 @@ public:
         for (;;) {
             const uint32_t seen = __atomic_load_n(&doc->copies_ended, __ATOMIC_SEQ_CST);
             if (HRESULT hr = call(); hr != IN_A_COPY) return hr;
-            syscall(SYS_futex, &doc->copies_ended, FUTEX_WAIT_PRIVATE, seen, nullptr, nullptr, 0);
+            { tt::KeepErrno keep_errno; syscall(SYS_futex, &doc->copies_ended, FUTEX_WAIT_PRIVATE, seen, nullptr, nullptr, 0); }
         }
     }
     /* Windows takes an empty element name where it names a storage or is looked up (Win11 26100: CreateStorage(L"")
@@ -1118,7 +1160,7 @@ public:
     {
         c->in(nullptr);
         __atomic_add_fetch(&c->by->doc->copies_ended, 1, __ATOMIC_SEQ_CST);
-        syscall(SYS_futex, &c->by->doc->copies_ended, FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
+        { tt::KeepErrno keep_errno; syscall(SYS_futex, &c->by->doc->copies_ended, FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0); }
     }
     static void copied(void *c)
     {
@@ -1612,6 +1654,7 @@ public:
             memcpy(&tmp.clsid, in.clsid, 16);
             tmp.ctime = ft(in.ctime); tmp.mtime = ft(in.mtime);
             if (root && !doc->path.empty()) {
+                tt::KeepErrno keep_errno;
                 K32(GetFileTime, BOOL (WINAPI *)(HANDLE, FILETIME_ *, FILETIME_ *, FILETIME_ *));
                 FileBacking *fb = static_cast<FileBacking *>(doc->bk.get());
                 GetFileTime_(fb->h, &tmp.ctime, &tmp.atime, &tmp.mtime);
@@ -1864,6 +1907,7 @@ IStorage *make_root(Doc *doc, DWORD mode)
 
 ustr full_path(const WCHAR *name)
 {
+    tt::KeepErrno keep_errno;
     K32(GetFullPathNameW, DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **));
     WCHAR buf[1024];
     DWORD n = GetFullPathNameW_(name, 1024, buf, nullptr);
@@ -1882,6 +1926,7 @@ ustr full_path(const WCHAR *name)
 
 HANDLE open_file(const WCHAR *name, bool write, DWORD share, DWORD disp, HRESULT *hr)
 {
+    tt::KeepErrno keep_errno;
     K32(CreateFileW, HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     HANDLE h = CreateFileW_(name, 0x80000000u | (write ? 0x40000000u : 0), share, nullptr, disp, 0x80 /* NORMAL */, nullptr);
     if (h == (HANDLE)(intptr_t)-1) { *hr = stg_from_win32(last_error()); return nullptr; }
@@ -1891,6 +1936,7 @@ HANDLE open_file(const WCHAR *name, bool write, DWORD share, DWORD disp, HRESULT
 
 HRESULT create_docfile(const WCHAR *name, DWORD mode, int version, IStorage **out)
 {
+    tt::KeepErrno keep_errno;
     HRESULT hr = check_create_mode(mode);
     if (hr < 0) return hr;
     std::unique_ptr<WCHAR[]> tmp_buf;
@@ -2006,6 +2052,7 @@ HRESULT open_doc(Doc *doc, DWORD mode, SNB exclude, IStorage **out)
 
 HRESULT open_docfile(const WCHAR *name, DWORD mode, SNB exclude, IStorage **out)
 {
+    tt::KeepErrno keep_errno;
     if (!name) return cfb::STG_E_INVALIDNAME;
     HRESULT hr = check_open_mode(mode);
     if (hr < 0) return hr;
@@ -2131,6 +2178,7 @@ static WINAPI HRESULT tt_StgOpenStorageEx(const WCHAR *name, DWORD mode, DWORD f
 
 static WINAPI HRESULT tt_StgIsStorageFile(const WCHAR *name)
 {
+    tt::KeepErrno keep_errno;
     if (!name) return cfb::STG_E_INVALIDNAME;
     size_t nlen = 0;
     if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return cfb::STG_E_INVALIDPOINTER;
@@ -2211,6 +2259,7 @@ static WINAPI HRESULT tt_StgOpenStorageOnILockBytes(ILockBytes *lb, IStorage *pr
 /* StgSetTimes: the times of the file itself */
 static WINAPI HRESULT tt_StgSetTimes(const WCHAR *name, const FILETIME_ *c, const FILETIME_ *a, const FILETIME_ *m)
 {
+    tt::KeepErrno keep_errno;
     if (!name) return cfb::STG_E_INVALIDNAME;
     HRESULT hr;
     K32(CreateFileW, HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));

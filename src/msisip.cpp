@@ -14,6 +14,7 @@
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/guest_copy.h"
+#include "util/keep_errno.h"
 #include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -103,6 +104,7 @@ struct FdBacking final : cfb::Backing {
     bool writable;
     FdBacking(int f, uint64_t s, bool rw = false) : fd(f), sz(s), writable(rw) {}
     HRESULT read(uint64_t off, void *buf, size_t len, size_t *got) override {
+        tt::KeepErrno keep_errno;
         if (off >= sz) { *got = 0; return S_OK; }
         uint64_t rem = sz - off;
         size_t want = len < rem ? len : (size_t)rem;
@@ -112,6 +114,7 @@ struct FdBacking final : cfb::Backing {
         return S_OK;
     }
     HRESULT write(uint64_t off, const void *buf, size_t len) override {
+        tt::KeepErrno keep_errno;
         if (!writable) return cfb::STG_E_ACCESSDENIED;
         if (len && !tt_pwrite_all(fd, buf, len, off)) return cfb::STG_E_WRITEFAULT;
         if (off + len > sz) sz = off + len;
@@ -119,6 +122,7 @@ struct FdBacking final : cfb::Backing {
     }
     HRESULT size(uint64_t *len) override { *len = sz; return S_OK; }
     HRESULT set_size(uint64_t n) override {
+        tt::KeepErrno keep_errno;
         if (!writable) return cfb::STG_E_ACCESSDENIED;
         int r;
         do { r = ftruncate(fd, (off_t)n); } while (r < 0 && errno == EINTR);
@@ -127,6 +131,7 @@ struct FdBacking final : cfb::Backing {
         return S_OK;
     }
     HRESULT flush() override {
+        tt::KeepErrno keep_errno;
         if (!writable) return S_OK;
         return tt_fd_sync(fd, false) == 0 ? S_OK : cfb::STG_E_WRITEFAULT;
     }
@@ -140,9 +145,10 @@ struct SubjectFd {
     SubjectFd() = default;
     SubjectFd(const SubjectFd &) = delete;
     SubjectFd &operator=(const SubjectFd &) = delete;
-    ~SubjectFd() { if (owned && fd >= 0) close(fd); }
+    ~SubjectFd() { tt::KeepErrno keep_errno; if (owned && fd >= 0) close(fd); }
 
     bool open_wname(const WCHAR *wname, bool rw = false) {
+        tt::KeepErrno keep_errno;
         size_t wlen = 0, wbytes = 0;
         if (!wname || !tt_peek_len(wname, &wlen) || !wlen || !tt::checked_mul(wlen, sizeof(WCHAR), &wbytes))
             return false;
@@ -177,6 +183,7 @@ struct SubjectFd {
     }
 
     bool open_handle(HANDLE hFile, bool rw = false) {
+        tt::KeepErrno keep_errno;
         if (!hFile || hFile == (HANDLE)(intptr_t)-1) return false;
         tt::Ref o = tt::handle(hFile, TT_OBJ_FILE);
         if (!o || o->u.file.fd < 0) return false;
@@ -295,6 +302,7 @@ static bool open_subject_fd(const MSISIP_SUBJECTINFO &subj, SubjectFd &sf, bool 
 
 static bool msi_cfb_header_strict(int fd, uint64_t fsize)
 {
+    tt::KeepErrno keep_errno;
     uint8_t h[512];
     if (fsize < 512 || !tt_pread_all(fd, h, sizeof(h), 0))
         return false;
@@ -317,6 +325,7 @@ static bool msi_cfb_header_strict(int fd, uint64_t fsize)
 
 static WINAPI BOOL tt_MsiSIPIsMyTypeOfFile(WCHAR *name, MSISIP_GUID *subject)
 {
+    tt::KeepErrno keep_errno;
     if (!name || !subject || !tt_mem_writable(subject, sizeof *subject)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -335,7 +344,10 @@ static WINAPI BOOL tt_MsiSIPIsMyTypeOfFile(WCHAR *name, MSISIP_GUID *subject)
     if (!memcmp(root_info.clsid, CLSID_MSI_DATABASE, 16) ||
         !memcmp(root_info.clsid, CLSID_MSI_PATCH, 16) ||
         !memcmp(root_info.clsid, CLSID_MSI_TRANSFORM, 16)) {
-        *subject = GUID_MSI_SIP;
+        if (!tt_poke_copy(subject, &GUID_MSI_SIP, sizeof(GUID_MSI_SIP))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         return TRUE;
     }
     return FALSE;
@@ -345,6 +357,7 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
                                              DWORD *pdwEncodingType, DWORD dwIndex,
                                              DWORD *pcbSignedDataMsg, BYTE *pbSignedDataMsg)
 {
+    tt::KeepErrno keep_errno;
     MSISIP_SUBJECTINFO subj{};
     if (!read_subject_info(pSubjectInfo, subj) ||
         !pcbSignedDataMsg || !tt_mem_writable(pcbSignedDataMsg, sizeof *pcbSignedDataMsg)) {
@@ -352,6 +365,11 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
         return FALSE;
     }
     if (pdwEncodingType && !tt_mem_writable(pdwEncodingType, sizeof *pdwEncodingType)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD caller_cb = 0;
+    if (pbSignedDataMsg && !tt_peek_u32(pcbSignedDataMsg, &caller_cb)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -422,16 +440,29 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
     }
 
     if (!pbSignedDataMsg) {
-        *pcbSignedDataMsg = total;
-        if (pdwEncodingType) *pdwEncodingType = X509_PKCS7_ENCODING_;
+        if (!tt_mem_writable(pcbSignedDataMsg, sizeof *pcbSignedDataMsg) ||
+            (pdwEncodingType && !tt_mem_writable(pdwEncodingType, sizeof *pdwEncodingType))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (!tt_poke(pcbSignedDataMsg, total) ||
+            (pdwEncodingType && !tt_poke(pdwEncodingType, X509_PKCS7_ENCODING_))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         return TRUE;
     }
-    if (*pcbSignedDataMsg < total) {
-        *pcbSignedDataMsg = total;
+    if (caller_cb < total) {
+        if (!tt_poke(pcbSignedDataMsg, total)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
         return FALSE;
     }
-    if (!tt_mem_writable(pbSignedDataMsg, total)) {
+    if (!tt_mem_writable(pbSignedDataMsg, total) ||
+        !tt_mem_writable(pcbSignedDataMsg, sizeof *pcbSignedDataMsg) ||
+        (pdwEncodingType && !tt_mem_writable(pdwEncodingType, sizeof *pdwEncodingType))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -451,8 +482,16 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
         }
         off += (DWORD)read_got;
     }
-    if (pdwEncodingType) *pdwEncodingType = X509_PKCS7_ENCODING_;
-    *pcbSignedDataMsg = total;
+    if ((pdwEncodingType && !tt_mem_writable(pdwEncodingType, sizeof *pdwEncodingType)) ||
+        !tt_mem_writable(pcbSignedDataMsg, sizeof *pcbSignedDataMsg)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if ((pdwEncodingType && !tt_poke(pdwEncodingType, X509_PKCS7_ENCODING_)) ||
+        !tt_poke(pcbSignedDataMsg, total)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -463,6 +502,7 @@ static WINAPI BOOL tt_MsiSIPPutSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
                                              DWORD dwEncodingType, DWORD *pdwIndex,
                                              DWORD cbSignedDataMsg, BYTE *pbSignedDataMsg)
 {
+    tt::KeepErrno keep_errno;
     (void)dwEncodingType;
     MSISIP_SUBJECTINFO subj{};
     if (!read_subject_info(pSubjectInfo, subj) ||
@@ -505,13 +545,17 @@ static WINAPI BOOL tt_MsiSIPPutSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
         tt_set_last_error(ERROR_WRITE_FAULT_);
         return FALSE;
     }
-    *pdwIndex = 0;
+    if (!tt_poke(pdwIndex, (DWORD)0)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }
 
 static WINAPI BOOL tt_MsiSIPRemoveSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo, DWORD dwIndex)
 {
+    tt::KeepErrno keep_errno;
     MSISIP_SUBJECTINFO subj{};
     if (!read_subject_info(pSubjectInfo, subj)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -548,9 +592,15 @@ static WINAPI BOOL tt_MsiSIPRemoveSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo
 static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
                                                DWORD *pcbIndirectData, void *pIndirectData)
 {
+    tt::KeepErrno keep_errno;
     MSISIP_SUBJECTINFO subj{};
     if (!pcbIndirectData || !tt_mem_writable(pcbIndirectData, sizeof *pcbIndirectData) ||
         !read_subject_info(pSubjectInfo, subj)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD caller_cb = 0;
+    if (pIndirectData && !tt_peek_u32(pcbIndirectData, &caller_cb)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -623,8 +673,7 @@ static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
     }
 
     if (tt_mem_writable(&pSubjectInfo->dwIntVersion, sizeof(DWORD))) {
-        DWORD ver = 0x200u;
-        memcpy(&pSubjectInfo->dwIntVersion, &ver, sizeof(ver));
+        (void)tt_poke(&pSubjectInfo->dwIntVersion, (DWORD)0x200u);
     }
 
     static const char kDataOid[] = "1.3.6.1.4.1.311.2.1.30"; /* SPC_SIPINFO_OBJID */
@@ -654,15 +703,19 @@ static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
 
     /* Size query succeeds without opening pwsFileName (Win11 26100). */
     if (!pIndirectData) {
-        memcpy(pcbIndirectData, &need32, sizeof(need32));
+        if (!tt_poke(pcbIndirectData, need32)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         tt_set_last_error(0);
         return TRUE;
     }
 
-    DWORD caller_cb = 0;
-    memcpy(&caller_cb, pcbIndirectData, sizeof(caller_cb));
     if (caller_cb < need32) {
-        memcpy(pcbIndirectData, &need32, sizeof(need32));
+        if (!tt_poke(pcbIndirectData, need32)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
         return FALSE;
     }
@@ -701,28 +754,38 @@ static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
         return FALSE;
     }
 
-    BYTE *base = (BYTE *)pIndirectData;
-    memset(base, 0, need32);
-    memcpy(base + off_doid, kDataOid, sizeof(kDataOid));
-    memcpy(base + off_dval, kSipInfoDer, sizeof(kSipInfoDer));
-    memcpy(base + off_aoid, alg_oid.c_str(), alg_oid.size() + 1);
-    memcpy(base + off_dig, digest.data(), dig_len);
+    tt::TryBuf staged;
+    if (!staged.resize(need32)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    BYTE *sbase = staged.bytes();
+    BYTE *gbase = (BYTE *)pIndirectData;
+    memcpy(sbase + off_doid, kDataOid, sizeof(kDataOid));
+    memcpy(sbase + off_dval, kSipInfoDer, sizeof(kSipInfoDer));
+    memcpy(sbase + off_aoid, alg_oid.c_str(), alg_oid.size() + 1);
+    memcpy(sbase + off_dig, digest.data(), dig_len);
 
     MSISIP_INDIRECT_DATA ind{};
-    ind.Data.pszObjId = (char *)(base + off_doid);
+    ind.Data.pszObjId = (char *)(gbase + off_doid);
     ind.Data.Value.cbData = sizeof(kSipInfoDer);
-    ind.Data.Value.pbData = base + off_dval;
-    ind.DigestAlgorithm.pszObjId = (char *)(base + off_aoid);
+    ind.Data.Value.pbData = gbase + off_dval;
+    ind.DigestAlgorithm.pszObjId = (char *)(gbase + off_aoid);
     ind.Digest.cbData = dig_len;
-    ind.Digest.pbData = base + off_dig;
-    memcpy(base, &ind, sizeof(ind));
-    memcpy(pcbIndirectData, &need32, sizeof(need32));
+    ind.Digest.pbData = gbase + off_dig;
+    memcpy(sbase, &ind, sizeof(ind));
+    if (!tt_mem_writable(pIndirectData, need32) || !tt_mem_writable(pcbIndirectData, sizeof(need32)) ||
+        !tt_poke_copy(pIndirectData, sbase, need32) || !tt_poke(pcbIndirectData, need32)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }
 
 static WINAPI BOOL tt_MsiSIPVerifyIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo, void *pIndirectData)
 {
+    tt::KeepErrno keep_errno;
     MSISIP_SUBJECTINFO subj{};
     MSISIP_INDIRECT_DATA ind{};
     if (!read_subject_info(pSubjectInfo, subj) ||

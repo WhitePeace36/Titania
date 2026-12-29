@@ -21694,3 +21694,11 @@ src/d3dcompiler.cpp                   ^test_h43_p1_gfx_xinp_1440\b
 src/ddraw.cpp                         ^test_h43_p1_gfx_xinp_1440\b
 src/xinput.cpp                        ^test_h43_p1_gfx_xinp_1440\b
 tests/test_h43_p1_gfx_xinp_1440.c     ^test_h43_p1_gfx_xinp_1440\b
+
+# test_h43_p1_cns_iph_ncrypt_1440: Hunt 43 P1/P2 iphlpapi + ncrypt + ole32_storage + msisip + crypt_sip
+src/iphlpapi.cpp                      ^test_h43_p1_cns_iph_ncrypt_1440\b
+src/crypto_ncrypt.inc                 ^test_h43_p1_cns_iph_ncrypt_1440\b
+src/ole32_storage.cpp                 ^test_h43_p1_cns_iph_ncrypt_1440\b
+src/msisip.cpp                        ^test_h43_p1_cns_iph_ncrypt_1440\b
+src/crypt_sip.cpp                     ^test_h43_p1_cns_iph_ncrypt_1440\b
+tests/test_h43_p1_cns_iph_ncrypt_1440.c ^test_h43_p1_cns_iph_ncrypt_1440\b
