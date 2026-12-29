@@ -1087,15 +1087,14 @@ static std::string key(const std::string &path)
 TaskState load_state(const std::string &path)
 {
     TaskState s;
-    int fd = tt_open_regular_ro((state_dir("state") + "/" + key(path)).c_str());
-    FILE *f = fd >= 0 ? fdopen(fd, "r") : nullptr;
-    if (!f) { if (fd >= 0) close(fd); return s; }
-    char *line = nullptr;
-    size_t cap = 0;
-    ssize_t n;
-    while ((n = getline(&line, &cap, f)) >= 0) {
-        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
-        std::string l(line, (size_t)n);
+    std::string text;
+    if (!tt_read_regular_file((state_dir("state") + "/" + key(path)).c_str(), text, SIZE_MAX, false)) return s;
+    for (size_t pos = 0; pos < text.size();) {
+        size_t nl = text.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? text.size() : nl;
+        size_t len = end - pos;
+        while (len > 0 && (text[pos + len - 1] == '\n' || text[pos + len - 1] == '\r')) len--;
+        std::string l(text.data() + pos, len);
         if (!l.compare(0, 8, "lastrun=")) s.last_run = strtoll(l.c_str() + 8, nullptr, 10);
         else if (!l.compare(0, 7, "result=")) s.result = (HRESULT)strtoul(l.c_str() + 7, nullptr, 16);
         else if (!l.compare(0, 7, "missed=")) s.missed = atol(l.c_str() + 7);
@@ -1104,9 +1103,8 @@ TaskState load_state(const std::string &path)
         else if (!l.compare(0, 11, "registered=")) s.registered = strtoll(l.c_str() + 11, nullptr, 10);
         else if (!l.compare(0, 5, "hash=")) s.hash = l.substr(5);
         else if (!l.compare(0, 9, "hashprev=")) s.hash_prev = l.substr(9);
+        pos = (nl == std::string::npos) ? text.size() : nl + 1;
     }
-    free(line);
-    fclose(f);
     return s;
 }
 bool save_state(const std::string &path, const TaskState &s)
@@ -1147,27 +1145,25 @@ std::vector<Instance> instances(const std::string &path)
     std::string d = state_dir("run");
     DIR *dir = opendir(d.c_str());
     if (!dir) return r;
-    char *line = nullptr;
-    size_t cap = 0;
+    std::string text;
     while (dirent *e = readdir(dir)) {
         if (e->d_name[0] != '{') continue;
-        int fd = tt_open_regular_ro((d + "/" + e->d_name).c_str());
-        FILE *f = fd >= 0 ? fdopen(fd, "r") : nullptr;
-        if (!f) { if (fd >= 0) close(fd); continue; }
+        if (!tt_read_regular_file((d + "/" + e->d_name).c_str(), text, SIZE_MAX, false)) continue;
         Instance in; in.guid = e->d_name;
-        ssize_t n;
-        while ((n = getline(&line, &cap, f)) >= 0) {
-            while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
-            std::string l(line, (size_t)n);
+        for (size_t pos = 0; pos < text.size();) {
+            size_t nl = text.find('\n', pos);
+            size_t end = (nl == std::string::npos) ? text.size() : nl;
+            size_t len = end - pos;
+            while (len > 0 && (text[pos + len - 1] == '\n' || text[pos + len - 1] == '\r')) len--;
+            std::string l(text.data() + pos, len);
             if (!l.compare(0, 5, "path=")) in.path = l.substr(5);
             else if (!l.compare(0, 4, "pid=")) in.pid = (DWORD)strtoul(l.c_str() + 4, nullptr, 10);
             else if (!l.compare(0, 6, "start=")) in.start = strtoll(l.c_str() + 6, nullptr, 10);
             else if (!l.compare(0, 7, "action=")) in.action = l.substr(7);
+            pos = (nl == std::string::npos) ? text.size() : nl + 1;
         }
-        fclose(f);
         if (!in.path.empty() && (path.empty() || !strcasecmp(path.c_str(), in.path.c_str()))) r.push_back(in);
     }
-    free(line);
     closedir(dir);
     std::sort(r.begin(), r.end(), [](const Instance &a, const Instance &b) { return a.start < b.start || (a.start == b.start && a.guid < b.guid); });
     return r;

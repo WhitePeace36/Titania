@@ -22,6 +22,7 @@
 #include "rasapi32_pbk.h"
 #include "com.h"
 #include "fingerprint.h"
+#include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/file_save.h"
 #include "util/flock_ns.h"
@@ -145,8 +146,7 @@ DWORD read_fd(int fd, file &f)
     std::unique_ptr<char[]> buf(new (std::nothrow) char[kChunk]);
     if (!buf) return ERROR_CANNOT_LOAD_PHONEBOOK;
     for (;;) {
-        ssize_t n = read(fd, buf.get(), kChunk);
-        if (n < 0 && errno == EINTR) continue;
+        ssize_t n = tt_read_some_fd(fd, buf.get(), kChunk);
         if (n < 0) return ERROR_CANNOT_LOAD_PHONEBOOK;
         if (!n) break;
         size_t need = 0;
@@ -386,22 +386,25 @@ DWORD commit(file &f)
     free(real);
     size_t slash = target.rfind('/');
     if (slash == std::string::npos) return ERROR_CANNOT_WRITE_PHONEBOOK;
-    std::string tmp = target.substr(0, slash + 1) + "." + target.substr(slash + 1) + ".XXXXXX";
+    std::string tmpl = target.substr(0, slash + 1) + "." + target.substr(slash + 1) + ".XXXXXX";
+    std::string tmp;
     struct stat st;
     mode_t mode = !stat(target.c_str(), &st) ? (st.st_mode & 07777) : 0644;
-    int fd = mkostemp(&tmp[0], O_CLOEXEC);
+    int fd = -1;
+    do {
+        tmp = tmpl;
+        fd = mkostemp(&tmp[0], O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return ERROR_CANNOT_WRITE_PHONEBOOK;
     int from = tt_open_eintr(target.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
-    bool ok = (from < 0 ? errno == ENOENT : tt_copy_xattrs(from, fd)) && !fchmod(fd, mode);   /* DOS attributes, security descriptor */
+    bool ok = (from < 0 ? errno == ENOENT : tt_copy_xattrs(from, fd));   /* DOS attributes, security descriptor */
     if (from >= 0) close(from);
-    for (size_t off = 0; ok && off < data.size();) {
-        size_t chunk = data.size() - off;
-        if (chunk > 65536u) chunk = 65536u;
-        ssize_t n = write(fd, data.data() + off, chunk);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) ok = false;
-        else off += (size_t)n;
+    if (ok) {
+        int ch_rc;
+        do { ch_rc = fchmod(fd, mode); } while (ch_rc < 0 && errno == EINTR);
+        ok = !ch_rc;
     }
+    ok = ok && tt_write_all_fd(fd, data.data(), data.size());
     ok = ok && !tt_fd_sync(fd, false);
     ok = !close(fd) && ok;
     if (!ok || rename(tmp.c_str(), target.c_str())) {

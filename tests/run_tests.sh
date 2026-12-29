@@ -8949,6 +8949,7 @@ while time.time() < end and not os.path.exists(f\"{d}/done\"):
   for c in p_wh[3]: c.sendall(ev(1, 0x150, 1) + ev(3, 8, 32767) + sync())
   for c in p_st[3]: c.sendall(ev(1, 0x120, 1) + ev(3, 0, 32767) + sync())
 " "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" prlimit --core=1 ../titania test_h34_p1_perf_blit_wgi_1440.exe "$D"; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
+run "test_p3_hh_ras_task_1440 (H13Z-69 hhctrl OOM-probed allocations/lifecycle, H13Z-70 rasapi32_pbk & taskschd_model EINTR-safe I/O)" "TEST_P3_HH_RAS_TASK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_hh_ras_task_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

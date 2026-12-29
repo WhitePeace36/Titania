@@ -21298,3 +21298,8 @@ src/gdi_blit.cpp                       ^test_h34_p1_perf_blit_wgi_1440\b
 src/wgi.cpp                            ^test_h34_p1_perf_blit_wgi_1440\b
 src/file.cpp                           ^test_h34_p1_perf_blit_wgi_1440\b
 tests/test_h34_p1_perf_blit_wgi_1440.c ^test_h34_p1_perf_blit_wgi_1440\b
+# test_p3_hh_ras_task_1440: H13Z-69 hhctrl OOM-safe allocations + H13Z-70 rasapi32_pbk & taskschd_model EINTR I/O
+src/hhctrl.cpp                        ^test_p3_hh_ras_task_1440\b
+src/rasapi32_pbk.cpp                  ^test_p3_hh_ras_task_1440\b
+src/taskschd_model.cpp                ^test_p3_hh_ras_task_1440\b
+tests/test_p3_hh_ras_task_1440.c      ^test_p3_hh_ras_task_1440\b
