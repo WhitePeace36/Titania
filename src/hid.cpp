@@ -1739,9 +1739,37 @@ struct tt_hidh {
     uint32_t nbuf, head, count;
     ULONG poll_freq_msec;
     using apc_t = void (WINAPI *)(DWORD, DWORD, void *);
+    /* Inline SBO report buffer (zero heap alloc for <=256 B HID reports; dynamic overflow for larger). */
+    struct HidBuf {
+        static constexpr uint32_t kSbo = 256;
+        uint32_t len = 0;
+        uint8_t sbo[kSbo];
+        std::vector<uint8_t> big;
+        HidBuf() = default;
+        HidBuf(const HidBuf &o) : len(o.len), big(o.big) { if (len && len <= kSbo) memcpy(sbo, o.sbo, len); }
+        HidBuf(HidBuf &&o) noexcept : len(o.len), big(std::move(o.big)) { if (len && len <= kSbo) memcpy(sbo, o.sbo, len); o.len = 0; }
+        HidBuf &operator=(const HidBuf &o) {
+            if (this != &o) { len = o.len; big = o.big; if (len && len <= kSbo) memcpy(sbo, o.sbo, len); }
+            return *this;
+        }
+        HidBuf &operator=(HidBuf &&o) noexcept {
+            if (this != &o) { len = o.len; big = std::move(o.big); if (len && len <= kSbo) memcpy(sbo, o.sbo, len); o.len = 0; }
+            return *this;
+        }
+        uint8_t *data() { return len <= kSbo ? sbo : big.data(); }
+        const uint8_t *data() const { return len <= kSbo ? sbo : big.data(); }
+        uint32_t size() const { return len; }
+        bool alloc(uint32_t n) {
+            if (n <= kSbo) { big.clear(); len = n; return true; }
+            if (!tt::try_vec_grow(big, n)) return false;
+            big.resize(n);
+            len = n;
+            return true;
+        }
+    };
     struct pend {
         void *ov; uint8_t *buf; uint64_t issuer /* tt_issuer() */; bool busy; apc_t apc; tt_thread *apc_th;
-        uint64_t seq = 0; std::vector<uint8_t> data = {};   /* (writes) */
+        uint64_t seq = 0; HidBuf data = {};   /* (writes) */
     };
     std::deque<pend> pending;
     std::deque<pend> writes;         /* overlapped output reports; the writer is sending the first */
@@ -1974,13 +2002,13 @@ static DWORD xfer_errno(int e) { return e == ENODEV || e == EPIPE || e == ESHUTD
 static void *writer(void *arg)
 {
     tt_hidh *h = (tt_hidh *)arg;
-    std::vector<uint8_t> data;
+    tt_hidh::HidBuf data;
     pthread_mutex_lock(&h->m);
     for (;;) {
         while (h->writes.empty() && !h->wstop) pthread_cond_wait(&h->wc, &h->m);
         if (h->writes.empty()) break;
         uint64_t seq = h->writes.front().seq;
-        data.swap(h->writes.front().data);
+        data = std::move(h->writes.front().data);
         pthread_mutex_unlock(&h->m);
         ssize_t r;
         do r = write(h->fd, data.data(), data.size()); while (r < 0 && errno == EINTR);
@@ -2449,10 +2477,19 @@ bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
     bool any = false;
     if (!syncs) hid_stop_writer(h);
     pthread_mutex_lock(&h->m);
-    for (auto *q : { &h->pending, &h->writes })
-        for (size_t i = 0; i < q->size(); )
-            if ((!ov || (*q)[i].ov == ov) && (!only || (*q)[i].issuer == only->serial)) { hit.push_back((*q)[i]); q->erase(q->begin() + (long)i); }
-            else i++;
+    for (auto *q : { &h->pending, &h->writes }) {
+        size_t qw = 0;
+        for (size_t i = 0; i < q->size(); i++) {
+            if ((!ov || (*q)[i].ov == ov) && (!only || (*q)[i].issuer == only->serial) &&
+                tt::try_vec_grow(hit, hit.size() + 1)) {
+                hit.push_back(std::move((*q)[i]));
+            } else {
+                if (qw != i) (*q)[qw] = std::move((*q)[i]);
+                qw++;
+            }
+        }
+        q->erase(q->begin() + (ptrdiff_t)qw, q->end());
+    }
     if (!hit.empty()) h->completing.begin();
     if (syncs && !ov)
         for (tt_hidh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
@@ -2538,7 +2575,8 @@ enum hid_wr { WR_NOW, WR_SENT, WR_QUEUED, WR_FAILED };
 static hid_wr hid_write_queue(tt_object *o, OVL *ov, const uint8_t *b, uint32_t wlen, tt_hidh::apc_t apc, tt_thread *apc_th)
 {
     tt_hidh *h = o->u.file.hid;
-    std::vector<uint8_t> data(wlen);           /* the program's memory: not under the lock */
+    tt_hidh::HidBuf data;                      /* the program's memory: not under the lock */
+    if (!data.alloc(wlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return WR_FAILED; }
     if (!tt_peek_copy(data.data(), b, wlen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return WR_FAILED; }
     tt::ScopedLock l(h->m);
     if (tt_io_closed(o)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return WR_FAILED; }
@@ -2555,7 +2593,7 @@ static hid_wr hid_write_queue(tt_object *o, OVL *ov, const uint8_t *b, uint32_t 
     }
     if (!hid_pend_locked(o, h->writes, ov, nullptr, apc, apc_th)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return WR_FAILED; }
     h->writes.back().seq = ++h->wseq;
-    h->writes.back().data.swap(data);
+    h->writes.back().data = std::move(data);
     pthread_cond_signal(&h->wc);
     return WR_QUEUED;
 }
