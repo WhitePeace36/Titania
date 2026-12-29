@@ -66,6 +66,7 @@ pkgbase = titania-git
 	conflicts = titania
 	options = !lto
 	options = !debug
+	options = !strip
 	source = titania::git+https://github.com/WhitePeace36/Titania.git
 	source = dxvk::git+https://github.com/doitsujin/dxvk.git#commit=83247ae03db742faee609d31619a86dcdbfe0a3e
 	source = mingw-directx-headers::git+https://github.com/Joshua-Ashton/mingw-directx-headers.git#commit=9df86f2341616ef1888ae59919feaa6d4fad693d

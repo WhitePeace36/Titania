@@ -53,7 +53,7 @@ optdepends=(
 )
 provides=('titania')
 conflicts=('titania')
-options=(!lto !debug)
+options=(!lto !debug !strip)
 install=titania.install
 
 _dxvk_version=3.2.1
@@ -211,6 +211,11 @@ package() {
     ln -sfn "$srcdir/deps" deps
     deps_arg=deps
   fi
+  # Strip debug info before install.sh creates wine64/wine/wine64-preloader hardlinks
+  local f
+  for f in build/titania build/ntdll.so build/wine64-preloader build32/titania build32/ntdll.so build32/wine-preloader; do
+    strip --strip-debug "$f"
+  done
   env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make DESTDIR="$pkgdir" PREFIX=/usr DEPS="$deps_arg" install
   # pacman tracks the files itself: the manifest is for make uninstall only
   rm "$pkgdir/usr/lib/titania/install-manifest"

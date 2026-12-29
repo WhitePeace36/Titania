@@ -21336,3 +21336,15 @@ tests/test_h37_p1_guest_probe_1440.c  ^test_h37_p1_guest_probe_1440\b
 # test_h34_p1_com_h_1440: Bug Hunt 34 P1 H34-PERF-01 (zero-spill Com/AggCom refcount hot paths)
 include/com.h                         ^test_h34_p1_com_h_1440\b
 tests/test_h34_p1_com_h_1440.c        ^test_h34_p1_com_h_1440\b
+
+# test_h38_p1_bld_stub_pkg_1440: Hunt 38 P1/P2 (H38-BLD-01..07 stub codegen, loader_builtin, proton, PKGBUILD)
+gen/gen_stub_args.py                  ^test_h38_p1_bld_stub_pkg_1440\b
+gen/gen_stub_returns.py               ^test_h38_p1_bld_stub_pkg_1440\b
+src/stub_args.inc                     ^test_h38_p1_bld_stub_pkg_1440\b
+src/stub_args_byname.inc              ^test_h38_p1_bld_stub_pkg_1440\b
+src/stub_returns.inc                  ^test_h38_p1_bld_stub_pkg_1440\b
+src/loader_builtin.cpp                ^test_h38_p1_bld_stub_pkg_1440\b
+packaging/steam/proton                ^test_h38_p1_bld_stub_pkg_1440\b
+packaging/arch/PKGBUILD               ^test_h38_p1_bld_stub_pkg_1440\b
+packaging/arch/.SRCINFO               ^test_h38_p1_bld_stub_pkg_1440\b
+tests/test_h38_p1_bld_stub_pkg_1440.c ^test_h38_p1_bld_stub_pkg_1440\b

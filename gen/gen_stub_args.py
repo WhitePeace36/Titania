@@ -23,8 +23,47 @@ import sys
 
 SIZES = {'word': 4, 's_word': 4, 'long': 4, 'ptr': 4, 'str': 4, 'wstr': 4, 'segptr': 4, 'segstr': 4, 'float': 4,
          'int64': 8, 'double': 8, 'int128': 16}
+FASTCALL_REG_ARGS = {'word', 's_word', 'long', 'ptr', 'str', 'wstr'}
 line_re = re.compile(r'^\s*(?:\d+|@)\s+(stdcall|thiscall)\s+((?:-\S+\s+)*)([\w$@?]+)\s*\(([^)]*)\)')
 any_re = re.compile(r'^\s*(?:\d+|@)\s+(\w+)\s+((?:-\S+\s+)*)([\w$@?]+)\s*(?:\(([^)]*)\))?')
+
+
+def spec_path(root, d):
+    base = os.path.join(root, d)
+    cands = [os.path.join(base, d + '.spec')]
+    if d.lower().endswith('.dll'):
+        cands.append(os.path.join(base, d[:-4] + '.spec'))
+    cands.append(os.path.join(base, d.split('.')[0] + '.spec'))
+    return next((p for p in cands if os.path.exists(p)), None)
+
+
+def spec_archs(flags):
+    """The x86 architectures a spec line's flags allow (-arch=arm,x86_64 / -arch=!i386 / -arch=win32; none: both)."""
+    m = re.search(r'-arch=(\S+)', flags)
+    if not m:
+        return {'i386', 'x86_64'}
+    alias = {'win32': ('i386', 'arm'), 'win64': ('x86_64', 'arm64', 'arm64ec')}
+    pos, neg = set(), set()
+    for a in m.group(1).split(','):
+        (neg if a.startswith('!') else pos).update(alias.get(a.lstrip('!'), (a.lstrip('!'),)))
+    return {a for a in ('i386', 'x86_64') if (a in pos if pos else True) and a not in neg}
+
+
+def stack_pop_bytes(kind, flags, args):
+    toks = (args or '').split()
+    fl = flags.split()
+    if '-fastcall' in fl:
+        regs, stack = 0, 0
+        for a in toks:
+            if a in FASTCALL_REG_ARGS and regs < 2:
+                regs += 1
+            else:
+                stack += SIZES[a]
+        return stack
+    n = sum(SIZES[a] for a in toks)
+    if kind == 'thiscall' or '-thiscall' in fl:
+        return max(n - 4, 0)                              # 'this' arrives in ecx
+    return n
 
 
 def builtin_dlls():
@@ -50,8 +89,8 @@ def main():
     builtins, implemented = builtin_dlls(), implemented_names()
     table = {}
     for d in sorted(os.listdir(root)):
-        spec = os.path.join(root, d, d.split('.')[0] + '.spec')
-        if not os.path.exists(spec):
+        spec = spec_path(root, d)
+        if not spec:
             continue
         dll = d.lower()
         if dll.endswith('.dll'):
@@ -63,14 +102,12 @@ def main():
             if not m:
                 continue
             kind, flags, name, args = m.groups()
-            if '-arch=' in flags and not re.search(r'-arch=[^ ]*(i386|win32)', flags):
-                continue                                  # 64-bit-only export
+            if name == '@' or 'i386' not in spec_archs(flags):
+                continue                                  # unnamed ordinal or non-i386 export
             try:
-                n = sum(SIZES[a] for a in args.split())
+                n = stack_pop_bytes(kind, flags, args)
             except KeyError:
                 continue                                  # 16-bit or unknown argument types
-            if kind == 'thiscall':
-                n = max(n - 4, 0)                         # 'this' arrives in ecx
             if n and name not in implemented:
                 table['%s!%s' % (dll, name)] = n
     with open(out, 'w') as f:
@@ -91,25 +128,23 @@ def byname():
         table.setdefault(k.split('!', 1)[1], set()).add(int(n))
     seen = {}                                             # name -> argument bytes in the specs; None: not stdcall
     for d in sorted(os.listdir(root)):
-        spec = os.path.join(root, d, d.split('.')[0] + '.spec')
+        spec = spec_path(root, d)
         dll = d.lower()[:-4] if d.lower().endswith('.dll') else d.lower()
-        if not os.path.exists(spec) or dll not in builtins:
+        if not spec or dll not in builtins:
             continue
         for line in open(spec, errors='replace'):
             m = any_re.match(line)
             if not m or m.group(1) == 'stub':
                 continue
             kind, flags, name, args = m.groups()
-            if '-arch=' in flags and not re.search(r'-arch=[^ ]*(i386|win32)', flags):
+            if name == '@' or 'i386' not in spec_archs(flags):
                 continue
             n = None
             if kind in ('stdcall', 'thiscall'):
                 try:
-                    n = sum(SIZES[a] for a in (args or '').split())
+                    n = stack_pop_bytes(kind, flags, args)
                 except KeyError:
                     continue
-                if kind == 'thiscall':
-                    n = max(n - 4, 0)
             seen.setdefault(name, set()).add(n)
     keep = {name: next(iter(b)) for name, b in table.items() if len(b) == 1 and seen.get(name, b) == b}
     with open(out, 'w') as f:

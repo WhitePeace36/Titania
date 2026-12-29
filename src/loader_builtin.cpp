@@ -6,11 +6,11 @@
 #include "util/ascii.h"
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
+#include "util/guest_probe.h"
 #include "util/str_is.h"
 #include <algorithm>
 #include <array>
 #include <new>
-extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 /* ------------------------------------------------------------------ builtin registry */
 
@@ -315,14 +315,6 @@ bool tt_loader::is_builtin_only(const char *lname)
     return builtin_at(lname) >= 0;
 }
 
-bool tt_loader::is_apiset_name(const char *lname)
-{
-    return lname && (*lname == 'a' || *lname == 'e') &&   /* (most names end here, without the six comparisons) */
-                    (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11) ||
-                     !strncmp(lname, "api-ms-onecore-", 15) || !strncmp(lname, "ext-ms-onecore-", 15) ||
-                     !strncmp(lname, "api-ms-onecoreuap-", 18) || !strncmp(lname, "ext-ms-net-", 11));
-}
-
 /* a contract name's version suffix "-l<major>-<minor>(-<rev>)?$" (not the "-l" of "-libraryloader",
  * "-localization", "-legacy", and rejecting non-numeric or trailing garbage revisions). */
 static const char *contract_suffix(const char *lname, bool *has_rev = nullptr)
@@ -345,6 +337,13 @@ static const char *contract_suffix(const char *lname, bool *has_rev = nullptr)
         if (*q == '\0') { if (has_rev) *has_rev = rev; return p; }
     }
     return nullptr;
+}
+
+bool tt_loader::is_apiset_name(const char *lname)
+{
+    return lname && (*lname == 'a' || *lname == 'e') &&   /* (most names end here without scanning) */
+           (!strncmp(lname, "api-", 4) || !strncmp(lname, "ext-", 4)) &&
+           contract_suffix(lname) != nullptr;
 }
 
 /* Real Windows 10 22H2 (build 19045) API-Set Schema v6 entries (name without ".dll", host without ".dll",
@@ -912,8 +911,9 @@ static inline const BuiltinExportIdx *exp_idx_try_get(void)
 static WINAPI BOOL tt_dpapi_CryptUpdateProtectedState(void *sid, const WCHAR *old_pwd, DWORD flags, DWORD *unchanged, DWORD *recovered)
 {
     (void)sid; (void)old_pwd; (void)flags;
-    if (unchanged && tt_mem_writable(unchanged, sizeof *unchanged)) *unchanged = 0;
-    if (recovered && tt_mem_writable(recovered, sizeof *recovered)) *recovered = 0;
+    DWORD zero = 0;
+    if (unchanged && tt_mem_writable(unchanged, sizeof *unchanged)) (void)tt_probe_poke_copy(unchanged, &zero, sizeof zero);
+    if (recovered && tt_mem_writable(recovered, sizeof *recovered)) (void)tt_probe_poke_copy(recovered, &zero, sizeof zero);
     return TRUE;
 }
 
@@ -1517,9 +1517,8 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
     if (!fn && shlwapi && func[0] != '#') fn = shlwapi_wrap_alias(func);
     if (fn || func[0] != '#') return fn;
     const char *name = ordinal_name(lname, func);
-    if (!name) return NULL;
-    fn = builtin_lookup_name(dll, name);
-    return fn || !shlwapi ? fn : shlwapi_wrap_alias(name);
+    if (!name || name[0] == '#') return NULL;
+    return builtin_lookup_uncached(dll, lname, name);
 }
 /* IsApiSetImplemented: an API contract set Titania hosts. Delegates to apiset_resolve_host so
  * IsApiSetImplemented, ApiSetQueryApiSetPresence(Ex), LoadLibrary, and PEB->ApiSetMap stay consistent.
@@ -1529,12 +1528,12 @@ static WINAPI BOOL tt_IsApiSetImplemented(const char *name)
     size_t len = 0;
     if (!name || !tt_safe_cstrnlen(name, 256, &len)) return FALSE;
     char copy[256];
-    memcpy(copy, name, len);
+    if (len && !tt_probe_peek_copy(copy, name, len)) return FALSE;
     copy[len] = 0;
-    if (memchr(copy, '.', len)) return FALSE;
+    if (strchr(copy, '.')) return FALSE;
     char lname[128];
     base_name_lower(copy, lname, sizeof lname, false);
-    if ((strncmp(lname, "api-", 4) && strncmp(lname, "ext-", 4)) || !contract_suffix(lname)) return FALSE;
+    if (!is_apiset_name(lname)) return FALSE;
     return apiset_resolve_host(lname) != nullptr;
 }
 /* ntdll's API set queries (Windows 8.1+), IsApiSetImplemented's answer for a counted UTF-16 name. Ex also says
@@ -1542,21 +1541,29 @@ static WINAPI BOOL tt_IsApiSetImplemented(const char *name)
  * ones); a name that is no contract name is ST_INVALID_PARAMETER there, not present for the plain call. */
 constexpr NTSTATUS ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D;
 constexpr NTSTATUS ST_ACCESS_VIOLATION  = (NTSTATUS)0xC0000005;
-static int apiset_name(const UNICODE_STRING *ns, char *out, size_t outsz)
+static int apiset_name(const UNICODE_STRING *ns, char *out, size_t outsz, const void **fault_addr = nullptr)
 {
     if (!ns) return -1;   /* invalid parameter */
-    if (!tt_mem_readable(ns, sizeof *ns)) return -2;   /* access violation */
     UNICODE_STRING u = {};
-    memcpy(&u, ns, sizeof u);
+    if (!tt_probe_peek_copy(&u, ns, sizeof u)) {
+        if (fault_addr) *fault_addr = ns;
+        return -2;   /* access violation */
+    }
     if ((u.Length & 1u) || !u.Length || !u.Buffer) return -1;
     size_t n = u.Length / sizeof(WCHAR);
     if (n >= outsz) return -1;
-    if (!tt_mem_readable(u.Buffer, u.Length)) return -2;
-    for (size_t i = 0; i < n; i++) {
-        WCHAR ch = 0;
-        memcpy(&ch, u.Buffer + i, sizeof ch);
-        if (ch >= 0x80) return -1;
-        out[i] = (char)ch;
+    WCHAR chunk[128];
+    for (size_t off = 0; off < n; ) {
+        size_t take = n - off < std::size(chunk) ? n - off : std::size(chunk);
+        if (!tt_probe_peek_copy(chunk, u.Buffer + off, take * sizeof(WCHAR))) {
+            if (fault_addr) *fault_addr = u.Buffer + off;
+            return -2;
+        }
+        for (size_t i = 0; i < take; i++) {
+            if (chunk[i] >= 0x80) return -1;
+            out[off + i] = (char)chunk[i];
+        }
+        off += take;
     }
     out[n] = 0;
     return 0;
@@ -1580,57 +1587,56 @@ static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresence(const UNICODE_STRING *ns, BO
             p = e ? (e->host != nullptr) : (apiset_resolve_host(lname) != nullptr);
         }
     }
-    memcpy(present, &p, sizeof p);
+    if (!tt_probe_poke_copy(present, &p, sizeof p)) return ST_ACCESS_VIOLATION;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresenceEx(const UNICODE_STRING *ns, BOOLEAN *in_schema, BOOLEAN *present)
 {
     char name[128], lname[128];
-    if (!in_schema || !tt_mem_writable(in_schema, sizeof *in_schema)) {
+    BOOLEAN ins = FALSE, pres = FALSE;
+    if (!in_schema || !tt_probe_poke_copy(in_schema, &ins, sizeof ins)) {
         ULONG_PTR info[2] = { 1u, (ULONG_PTR)in_schema };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return ST_ACCESS_VIOLATION;
     }
-    if (!present || !tt_mem_writable(present, sizeof *present)) {
+    if (!present || !tt_probe_poke_copy(present, &pres, sizeof pres)) {
         ULONG_PTR info[2] = { 1u, (ULONG_PTR)present };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return ST_ACCESS_VIOLATION;
     }
-    if (!ns || !tt_mem_readable(ns, sizeof *ns)) {
-        *in_schema = FALSE; *present = FALSE;
-        ULONG_PTR info[2] = { 0u, (ULONG_PTR)ns };
+    if (!ns) {
+        ULONG_PTR info[2] = { 0u, 0u };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return ST_ACCESS_VIOLATION;
     }
-    int rc = apiset_name(ns, name, sizeof name);
+    const void *fault_addr = nullptr;
+    int rc = apiset_name(ns, name, sizeof name, &fault_addr);
     if (rc == -2) {
-        *in_schema = FALSE; *present = FALSE;
-        ULONG_PTR info[2] = { 0u, (ULONG_PTR)ns->Buffer };
+        ULONG_PTR info[2] = { 0u, (ULONG_PTR)fault_addr };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return ST_ACCESS_VIOLATION;
     }
-    BOOLEAN ins = FALSE, pres = FALSE;
-    NTSTATUS pst = STATUS_SUCCESS;
-    if (rc != 0 || strchr(name, '.')) {
-        if (!tt_probe_write_val(in_schema, ins, &pst) || !tt_probe_write_val(present, pres, &pst)) return pst;
-        return ST_INVALID_PARAMETER;
-    }
+    if (rc != 0 || strchr(name, '.')) return ST_INVALID_PARAMETER;
     base_name_lower(name, lname, sizeof lname, false);
     bool has_rev = false;
-    if ((strncmp(lname, "api-", 4) && strncmp(lname, "ext-", 4)) || !contract_suffix(lname, &has_rev)) {
-        if (!tt_probe_write_val(in_schema, ins, &pst) || !tt_probe_write_val(present, pres, &pst)) return pst;
+    if ((strncmp(lname, "api-", 4) && strncmp(lname, "ext-", 4)) || !contract_suffix(lname, &has_rev))
         return ST_INVALID_PARAMETER;
-    }
-    if (!has_rev) {
-        if (!tt_probe_write_val(in_schema, ins, &pst) || !tt_probe_write_val(present, pres, &pst)) return pst;
-        return STATUS_SUCCESS;
-    }
+    if (!has_rev) return STATUS_SUCCESS;
     bool rev_too_high = false;
     const apiset_entry *e = apiset_schema_find(lname, &rev_too_high);
     ins = e != nullptr;
     pres = rev_too_high ? FALSE : (e ? (e->host != nullptr) : (apiset_resolve_host(lname) != nullptr));
     if (pres) ins = TRUE;
-    if (!tt_probe_write_val(in_schema, ins, &pst) || !tt_probe_write_val(present, pres, &pst)) return pst;
+    if (!tt_probe_poke_copy(in_schema, &ins, sizeof ins)) {
+        ULONG_PTR info[2] = { 1u, (ULONG_PTR)in_schema };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return ST_ACCESS_VIOLATION;
+    }
+    if (!tt_probe_poke_copy(present, &pres, sizeof pres)) {
+        ULONG_PTR info[2] = { 1u, (ULONG_PTR)present };
+        tt_RaiseException(0xC0000005u, 0, 2, info);
+        return ST_ACCESS_VIOLATION;
+    }
     return STATUS_SUCCESS;
 }
 TT_EXPORTS("kernel32", loader_apiset, TT_X(IsApiSetImplemented))

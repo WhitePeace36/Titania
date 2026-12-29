@@ -34,7 +34,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen_stub_args import builtin_dlls, implemented_names, any_re   # noqa: E402
+from gen_stub_args import builtin_dlls, implemented_names, any_re, spec_path, spec_archs, stack_pop_bytes   # noqa: E402
 
 MINGW_INCLUDE = os.environ.get('MINGW_INCLUDE', '/usr/x86_64-w64-mingw32/include')
 
@@ -216,18 +216,6 @@ def wine_version(wine):
     return 'wine-%s%s' % (v, ' (%s)' % c if c else '')
 
 
-def spec_archs(flags):
-    """The x86 architectures a spec line's flags allow (-arch=arm,x86_64 / -arch=!i386 / -arch=win32; none: both)."""
-    m = re.search(r'-arch=(\S+)', flags)
-    if not m:
-        return {'i386', 'x86_64'}
-    alias = {'win32': ('i386', 'arm'), 'win64': ('x86_64', 'arm64', 'arm64ec')}
-    pos, neg = set(), set()
-    for a in m.group(1).split(','):
-        (neg if a.startswith('!') else pos).update(alias.get(a.lstrip('!'), (a.lstrip('!'),)))
-    return {a for a in ('i386', 'x86_64') if (a in pos if pos else True) and a not in neg}
-
-
 def stubs_of(exports, archs, runtimes):
     """The exports no builtin table of at least one runtime resolves (`titania --resolve` prints those); each
     runtime is asked for its architecture's spec lines only."""
@@ -255,9 +243,9 @@ def main():
     builtins, implemented = builtin_dlls(), (set() if runtimes else implemented_names())
     exports, archs = {}, {}                               # dll -> names; (dll, name) -> its x86 architectures
     for d in sorted(os.listdir(root)):
-        spec = os.path.join(root, d, d.split('.')[0] + '.spec')
+        spec = spec_path(root, d)
         dll = d.lower()[:-4] if d.lower().endswith('.dll') else d.lower()
-        if not os.path.exists(spec) or dll not in builtins:
+        if not spec or dll not in builtins:
             continue
         for line in open(spec, errors='replace'):
             m = any_re.match(line)
@@ -329,7 +317,13 @@ def main():
 
 def self_test():
     assert spec_archs('-norelay -arch=arm,x86_64 ') == {'x86_64'} and spec_archs('-arch=!i386 ') == {'x86_64'}
+    assert spec_archs('-arch=!win32 ') == {'x86_64'} and spec_archs('-arch=!i386,!arm64ec ') == {'x86_64'}
     assert spec_archs('-arch=arm ') == set() and spec_archs('-arch=win32 ') == {'i386'} and spec_archs('-ret64 ') == {'i386', 'x86_64'}
+    assert stack_pop_bytes('stdcall', '-fastcall ', 'long ptr ptr') == 4
+    assert stack_pop_bytes('stdcall', '-fastcall ', 'ptr ptr') == 0
+    assert stack_pop_bytes('stdcall', '-fastcall ', 'int64') == 8
+    assert stack_pop_bytes('stdcall', '-thiscall ', 'ptr long') == 4
+    assert stack_pop_bytes('thiscall', '', 'ptr long') == 4
     cases = [
         ('RegOpenKeyExW', 'WINADVAPI LSTATUS', [], 'error'),
         ('RasDialW', 'DWORD', [], 'error', 'rasapi32'),
