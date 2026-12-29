@@ -21317,3 +21317,8 @@ src/mf_attr.h                         ^test_h34_p0_dxva_mfattr_1440\b
 src/crypto_ncrypt.inc                 ^test_h34_p0_dxva_mfattr_1440\b
 src/wpcap.cpp                         ^test_h34_p0_dxva_mfattr_1440\b
 tests/test_h34_p0_dxva_mfattr_1440.c  ^test_h34_p0_dxva_mfattr_1440\b
+
+# test_p0_bodycam_eac_p2_1440: BODYCAM-EAC-X64WIN Part 2 (early eac_wine_pid + proclist) + H37-AC-05 + H37-AC-08
+src/process.cpp                       ^test_p0_bodycam_eac_p2_1440\b
+src/proclist.cpp                      ^test_p0_bodycam_eac_p2_1440\b
+tests/test_p0_bodycam_eac_p2_1440.c   ^test_p0_bodycam_eac_p2_1440\b

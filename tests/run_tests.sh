@@ -8954,6 +8954,158 @@ run "test_p3_hh_ras_task_1440 (H13Z-69 hhctrl OOM-probed allocations/lifecycle, 
 run "test_p3_cur_wl_perf16_1440 (Bug Hunt 33 H33-PERF-16: animated Wayland cursor ccur.cache keying, dynamic >32-frame capacity, OOM-safe premultiply, DestroyCursor/LR_COPYDELETEORG invalidation & reuse)" "TEST_P3_CUR_WL_PERF16_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_cur_wl_perf16_1440.exe
 run "test_p3_ww1_gdi_paint_1440 (WW-1 P3: WS_EX_NOREDIRECTIONBITMAP PrintWindow 0/PW_RENDERFULLCONTENT and GetDC/GetPixel/BitBlt Win11 26100 parity)" "TEST_P3_WW1_GDI_PAINT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_ww1_gdi_paint_1440.exe
 run "test_h34_p0_dxva_mfattr_1440 (Bug Hunt 34 P0+P1: dxva2 DXVA-HD SelfPin, mf_attr TOCTOU/COM/OOM/SEH, ncrypt/bcrypt/wpcap handle-slot ABA)" "TEST_H34_P0_DXVA_MFATTR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h34_p0_dxva_mfattr_1440.exe
+run "test_p0_bodycam_eac_p2_1440 (BODYCAM-EAC-X64WIN Part 2 early eac_wine_pid + proclist on TID==PID pre-PRCTL3 & failed-load cleanup + H37-AC-05 i386/x64 SUD dtor + H37-AC-08 BE launcher PROTON_ORIG_LAUNCHER_NAME --no-z-drive)" "TEST_P0_BODYCAM_EAC_P2_1440 FULL OK" python3 -I -c '
+import glob, os, re, shutil, struct, subprocess, sys, tempfile, time
+
+titania = os.path.abspath("../titania")
+exe = os.path.abspath("test_p0_bodycam_eac_p2_1440.exe")
+be_src = os.path.abspath("anticheat_fix/anticheat_belauncher.exe")
+if not os.path.isfile(be_src):
+    print("FAIL: missing anticheat_fix/anticheat_belauncher.exe"); sys.exit(1)
+
+tmp = tempfile.mkdtemp(prefix="tt_p0_eac_p2_")
+try:
+    pfx = os.path.join(tmp, "pfx")
+    os.makedirs(pfx, exist_ok=True)
+    base_env = os.environ.copy()
+    for k in ("TITANIA_LOG", "TITANIA_DEBUG", "TITANIA_EAC", "TITANIA_BATTLEYE", "TITANIA_ANTICHEAT",
+              "EAC_LAUNCHERDIR", "PROTON_ORIG_LAUNCHER_NAME", "TITANIA_ORIG_LAUNCHER_HOST",
+              "PROTON_BATTLEYE_RUNTIME", "TITANIA_NO_Z_DRIVE", "TITANIA_NO_Z_EXE_DRIVE",
+              "TT_TEST_LOAD_DELAY_MS", "TITANIA_TEST_HOOKS"):
+        base_env.pop(k, None)
+    base_env["TITANIA_PREFIX"] = pfx
+    base_env["WAYLAND_DISPLAY"] = f"titania-none-{os.getpid()}"
+    base_env["PIPEWIRE_REMOTE"] = "titania-no-such-server"
+    base_env["TITANIA_STRICT"] = "1"
+    base_env["TITANIA_TEST_HOOKS"] = "1"
+
+    # 1. Windows-side CreateProcess early pidfile + proclist + inode invariance + H37-AC-05 SUD dtor (4x)
+    e1 = base_env.copy()
+    e1["TITANIA_ANTICHEAT"] = "1"
+    e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r = subprocess.run([titania, exe], env=e1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+    if r.returncode != 0 or "TEST_P0_BODYCAM_EAC_P2_1440 OK" not in r.stdout:
+        print("FAIL part1:", r.returncode, r.stdout, r.stderr); sys.exit(1)
+
+    # 2. Direct fork+exec (exact EOS bootstrapper path, no TITANIA_SPAWN_FD) with TT_TEST_LOAD_DELAY_MS=350:
+    #    /tmp/eac_wine_pid_* and early proclist entry must appear BEFORE tt_load_exe() & BEFORE PRCTL #3,
+    #    keep the exact same inode through main(), and be cleaned up on exit.
+    e2 = base_env.copy()
+    e2["TITANIA_ANTICHEAT"] = "1"
+    e2["EAC_LAUNCHERDIR"] = "/nowhere"
+    e2["TT_TEST_LOAD_DELAY_MS"] = "350"
+    t0 = time.monotonic()
+    p = subprocess.Popen([titania, exe, "--eos-child"], env=e2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    pidf = f"/tmp/eac_wine_pid_{p.pid:X}"
+    want_wid = 4 * p.pid + 4
+    early_ino = None
+    early_comm = None
+    early_proc_text = None
+    pfx_real = os.path.realpath(pfx)
+    run_roots = []
+    xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_rt:
+        run_roots.append(os.path.join(xdg_rt, "titania"))
+    run_roots.append(f"/tmp/titania-{os.getuid()}")
+    def find_proc_entry(pid):
+        pats = []
+        if xdg_rt:
+            pats.append(os.path.join(xdg_rt, "titania-*", "procs", f"{pid}-*"))
+        pats.append(f"/tmp/titania-{os.getuid()}/*/procs/{pid}-*")
+        for pat in pats:
+            for hit in glob.glob(pat):
+                if "." not in os.path.basename(hit):
+                    return hit
+        return None
+    while time.monotonic() - t0 < 0.30:
+        if os.path.isfile(pidf) and os.path.getsize(pidf) == 4:
+            st = os.stat(pidf)
+            with open(pidf, "rb") as fh:
+                raw = fh.read()
+            if len(raw) == 4 and struct.unpack("<I", raw)[0] == want_wid:
+                early_ino = st.st_ino
+                try:
+                    with open(f"/proc/{p.pid}/comm", "r") as fh:
+                        early_comm = fh.read().strip()
+                except OSError:
+                    early_comm = ""
+                pe = find_proc_entry(p.pid)
+                if pe:
+                    try:
+                        with open(pe, "r") as fh:
+                            early_proc_text = fh.read()
+                    except OSError:
+                        pass
+                break
+        time.sleep(0.002)
+    dt = time.monotonic() - t0
+    out, err = p.communicate(timeout=30)
+    if early_ino is None:
+        print(f"FAIL part2: pidfile did not appear early (dt={dt:.3f}s) out={out!r} err={err!r}"); sys.exit(1)
+    if early_comm not in ("wine64", "wine"):
+        print(f"FAIL part2: comm={early_comm!r} already past PRCTL #3 when pidfile appeared"); sys.exit(1)
+    if not early_proc_text or "peb=0\n" not in early_proc_text or "test_p0_bodycam_eac_p2_1440.exe" not in early_proc_text.lower():
+        print(f"FAIL part2: early proclist entry missing/wrong: {early_proc_text!r}"); sys.exit(1)
+    m = re.search(r"EOS_CHILD_OK ino=(\d+) pid=(\d+)", out)
+    if p.returncode != 0 or not m or int(m.group(1)) != early_ino or int(m.group(2)) != want_wid:
+        print(f"FAIL part2: rc={p.returncode} early_ino={early_ino} out={out!r} err={err!r}"); sys.exit(1)
+    if os.path.exists(pidf) or find_proc_entry(p.pid) is not None:
+        print(f"FAIL part2: leaked pidfile/proclist after exit"); sys.exit(1)
+
+    # 3. Failed tt_load_exe() cleanup: early pidfile + proclist must both be removed on load failure
+    bad_exe = os.path.join(tmp, "corrupt_eos.exe")
+    with open(bad_exe, "wb") as fh:
+        fh.write(b"NOT_A_VALID_PE_IMAGE_AT_ALL")
+    e3 = base_env.copy()
+    e3["TITANIA_ANTICHEAT"] = "1"
+    e3["EAC_LAUNCHERDIR"] = "/nowhere"
+    p3 = subprocess.Popen([titania, bad_exe], env=e3, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p3.communicate(timeout=30)
+    if p3.returncode == 0:
+        print("FAIL part3: corrupt PE unexpectedly succeeded"); sys.exit(1)
+    if os.path.exists(f"/tmp/eac_wine_pid_{p3.pid:X}") or find_proc_entry(p3.pid) is not None:
+        print("FAIL part3: leaked pidfile/proclist after failed tt_load_exe"); sys.exit(1)
+
+    # 4. H37-AC-08: direct BattlEye launcher exec maps PROTON_ORIG_LAUNCHER_NAME via tt_unix_to_win
+    #    (drive_c -> C:\..., external + --no-z-drive -> virtual drive, never Z:\...)
+    rt = os.path.join(tmp, "be_rt")
+    for sub, fn in (("v1/lib64/wine", "beclient_x64.dll"), ("v1/lib/wine", "beclient.dll")):
+        os.makedirs(os.path.join(rt, sub), exist_ok=True)
+        shutil.copy2(exe, os.path.join(rt, sub, fn))
+    e4 = base_env.copy()
+    e4["TITANIA_BATTLEYE"] = "1"
+    e4["PROTON_BATTLEYE_RUNTIME"] = rt
+
+    # 4A: launcher inside drive_c -> PROTON_ORIG_LAUNCHER_NAME must be C:\BeGame\game_BE.exe
+    dc_game = os.path.join(pfx, "drive_c", "BeGame")
+    os.makedirs(os.path.join(dc_game, "BattlEye"), exist_ok=True)
+    shutil.copy2(be_src, os.path.join(dc_game, "game_BE.exe"))
+    shutil.copy2(exe, os.path.join(dc_game, "be_game.exe"))
+    with open(os.path.join(dc_game, "BattlEye", "BELauncher.ini"), "w") as fh:
+        fh.write("32BitExe=be_game.exe\r\n64BitExe=be_game.exe\r\nBEArg=--be-game\r\n")
+    r4a = subprocess.run([titania, os.path.join(dc_game, "game_BE.exe")], env=e4, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+    m4a = re.search(r"BE_ORIG=(.+)", r4a.stdout)
+    if r4a.returncode != 0 or not m4a or m4a.group(1).strip().lower() != r"c:\begame\game_be.exe":
+        print("FAIL part4A:", r4a.returncode, r4a.stdout, r4a.stderr); sys.exit(1)
+
+    # 4B: external launcher with --no-z-drive -> must map to virtual drive (NOT Z:\...)
+    ext_game = os.path.join(tmp, "ExtBe")
+    os.makedirs(os.path.join(ext_game, "BattlEye"), exist_ok=True)
+    shutil.copy2(be_src, os.path.join(ext_game, "game_BE.exe"))
+    shutil.copy2(exe, os.path.join(ext_game, "be_game.exe"))
+    with open(os.path.join(ext_game, "BattlEye", "BELauncher.ini"), "w") as fh:
+        fh.write("32BitExe=be_game.exe\r\n64BitExe=be_game.exe\r\nBEArg=--be-game\r\n")
+    r4b = subprocess.run([titania, "--no-z-drive", os.path.join(ext_game, "game_BE.exe")], env=e4, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+    m4b = re.search(r"BE_ORIG=(.+)", r4b.stdout)
+    orig4b = m4b.group(1).strip() if m4b else ""
+    if r4b.returncode != 0 or not orig4b or orig4b[:2].upper() == "Z:" or not orig4b.lower().endswith(r":\game_be.exe"):
+        print("FAIL part4B:", r4b.returncode, r4b.stdout, r4b.stderr); sys.exit(1)
+
+    print("TEST_P0_BODYCAM_EAC_P2_1440 FULL OK")
+finally:
+    subprocess.run([titania, "--kill-prefix", os.path.join(tmp, "pfx")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.rmtree(tmp, ignore_errors=True)
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

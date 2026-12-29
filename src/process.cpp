@@ -18,6 +18,7 @@
 #include "util/tls_pointer.h"
 #include "util/known_wait.h"
 #include "util/fd_io.h"
+#include "util/keep_errno.h"
 #include "util/open_eintr.h"
 #include "util/host_stat.h"
 #include "util/home_dir.h"
@@ -1988,10 +1989,10 @@ static void ensure_thread_dtor(void *p)
     tt_thread_finished(t);
     if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
     if (o) tt_object_release(o);   /* drop creator ref that tt_ensure_thread never handed to a HANDLE */
+    prctl(59 /* PR_SET_SYSCALL_USER_DISPATCH */, 0 /* PR_SYS_DISPATCH_OFF */, 0, 0, 0);
     stack_t ss = {}; ss.ss_flags = SS_DISABLE;
     sigaltstack(&ss, NULL);
 #ifdef __x86_64__
-    prctl(59 /* PR_SET_SYSCALL_USER_DISPATCH */, 0 /* PR_SYS_DISPATCH_OFF */, 0, 0, 0);
     tt_syscall_stack_init(NULL, NULL);
     syscall(SYS_arch_prctl, ARCH_SET_GS, (unsigned long)0);
 #else
@@ -2678,6 +2679,36 @@ static WINAPI LONG tt_TitaniaStackCallTest(DWORD which)
         bool ok_sur = sw && sw[0] == 0xD800 && sw[1] == 'X' && sw[2] == 0xDC00 && sw[3] == 0;
         free(su); free(sw);
         return ok_sur ? 0 : 6;
+    }
+    if (which == 7) {   /* H37-AC-05: verify ensure_thread_dtor disables SUD on both x64 and i386 before TLS/dtors finish */
+        struct sud_probe { pthread_key_t key; int pass; pid_t got; };
+        static auto probe_dtor = [](void *arg) {
+            sud_probe *sp = (sud_probe *)arg;
+            if (tt_thread_has_teb()) {
+                if (sp->pass < 3) { sp->pass++; pthread_setspecific(sp->key, sp); }
+                else sp->got = -4;
+                return;
+            }
+            long r = -1;
+#ifdef __x86_64__
+            __asm__ volatile("syscall" : "=a"(r) : "a"((long)SYS_getpid) : "rcx", "r11", "memory");
+#else
+            __asm__ volatile("int $0x80" : "=a"(r) : "a"((long)SYS_getpid) : "memory");
+#endif
+            sp->got = (pid_t)r;
+        };
+        sud_probe sp = { 0, 0, -1 };
+        if (pthread_key_create(&sp.key, probe_dtor) != 0) return -2;
+        pthread_t th;
+        if (pthread_create(&th, nullptr, [](void *arg) -> void * {
+                sud_probe *p = (sud_probe *)arg;
+                tt_ensure_thread();
+                pthread_setspecific(p->key, p);
+                return nullptr;
+            }, &sp) == 0)
+            pthread_join(th, nullptr);
+        pthread_key_delete(sp.key);
+        return sp.got == getpid() ? 0 : -3;
     }
     return which == 2 ? get_nprocs() : (LONG)sysconf(_SC_NPROCESSORS_ONLN);
 }
@@ -3779,6 +3810,7 @@ static __attribute__((noinline, cold)) bool main_debug_start(tt_module *m, CONTE
     start_ctx->ContextFlags &= ~0x10u;   /* (the debug registers are the thread's own by then: written again they would go over the debugger's) */
     return tt_dbg_process_start(m, start_ctx);
 }
+static int ac_process_started;   /* 1 once tt_anticheat_process_start() has run (prevents duplicate write / unlink) */
 void tt_hbroker_ready(void);   /* hbroker.cpp */
 static void *win_main_thread(void *p)
 {
@@ -3887,7 +3919,14 @@ static void *win_main_thread(void *p)
     }
     { extern void tt_share_settle(bool own); tt_share_settle(false); }   /* PC-1: files left by killed DELETE_ON_CLOSE processes */
     tt_proclist_register();
-    { extern void tt_anticheat_process_start(void); tt_anticheat_process_start(); }   /* EOS Easy Anti-Cheat's pid record, after the process list entry it leads to (anticheat.cpp) */
+    {
+        extern bool tt_spawn_main_is_suspended(void);
+        if (!__atomic_load_n(&ac_process_started, __ATOMIC_ACQUIRE) && !tt_spawn_main_is_suspended()) {
+            extern void tt_anticheat_process_start(void);
+            tt_anticheat_process_start();
+            __atomic_store_n(&ac_process_started, 1, __ATOMIC_RELEASE);
+        }
+    }
     { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(true); }   /* and the process's name: the original thread gives it (anticheat.cpp) */
     if (!getenv("TITANIA_SERVICE_LOCKFD")) { extern void tt_fonts_dir_sync(void); tt_fonts_dir_sync(); }   /* after TEB/PEB/EAC dlopen, before Landlock & guest code */
     if (!steam_launcher && !uri_cli_mode) { extern void tt_services_process_start(void); tt_services_process_start(); }   /* the always-running services' svchost.exe, before any program code (services.cpp); not for steam.exe, Steam's launcher, not a program */
@@ -3922,6 +3961,11 @@ static void *win_main_thread(void *p)
             extern void tt_dr_set(tt_thread *t, const CONTEXT *c);
             tt_dr_set(t, &start_ctx);
         }
+    }
+    if (!__atomic_load_n(&ac_process_started, __ATOMIC_ACQUIRE)) {
+        extern void tt_anticheat_process_start(void);
+        tt_anticheat_process_start();
+        __atomic_store_n(&ac_process_started, 1, __ATOMIC_RELEASE);
     }
     tt_hbroker_ready();   /* (started from Linux; else tt_spawn_child_wait_resume did it) */
     tt_suspended_peb_restore();
@@ -4694,7 +4738,7 @@ int main(int argc, char **argv, char **envp)
     }
     /* a game's BattlEye launcher started directly (Steam's launch option): the builtin belauncher.exe runs in its
      * place, as CreateProcess does it for one a program starts (src/anticheat.cpp; with BattlEye on, the
-     * default, and a BattlEye runtime). The original's path goes along as a Z: path */
+     * default, and a BattlEye runtime). The original's path goes along via tt_unix_to_win (respecting --no-z-drive). */
     {
         extern int tt_anticheat_launcher(const char *unix_exe);
         extern void tt_anticheat_main_program(int kind);
@@ -4715,9 +4759,14 @@ int main(int argc, char **argv, char **envp)
             if (stat(stub, &sst) || !S_ISREG(sst.st_mode)) {   /* a prefix that cannot take the stub: the launcher runs as before */
                 tt_log("anticheat: cannot install belauncher.exe in %s: the game's BattlEye launcher runs as it is\n", p);
             } else {
-                std::string orig = std::string("Z:") + real;
-                for (char &c : orig) if (c == '/') c = '\\';
-                setenv("PROTON_ORIG_LAUNCHER_NAME", orig.c_str(), 1);
+                char *saved_prefix = tt_prefix;
+                char *rp = realpath(p, NULL);
+                tt_prefix = rp ? rp : strdup(p);
+                const bool had_no_z_env = getenv("TITANIA_NO_Z_EXE_DRIVE") != nullptr;
+                tt_no_z_register_exe_dir(real);
+                tt::Malloc<char> orig(tt_unix_to_win(real));
+                const bool orig_ok = orig && orig[0] && (!tt_no_z_drive() || ((orig[0] != 'Z' && orig[0] != 'z') || orig[1] != ':'));
+                if (orig_ok) setenv("PROTON_ORIG_LAUNCHER_NAME", orig.get(), 1);
                 setenv("TITANIA_ORIG_LAUNCHER_HOST", real, 1);
                 std::vector<char *> nargv;
                 nargv.push_back(argv[0]);
@@ -4728,6 +4777,9 @@ int main(int argc, char **argv, char **envp)
                 char self[PATH_MAX]; execv(tt_runtime_exec(self), nargv.data());
                 unsetenv("PROTON_ORIG_LAUNCHER_NAME");   /* could not start it: the game's launcher runs as it is */
                 unsetenv("TITANIA_ORIG_LAUNCHER_HOST");
+                if (!had_no_z_env) unsetenv("TITANIA_NO_Z_EXE_DRIVE");
+                free(tt_prefix);
+                tt_prefix = saved_prefix;
             }
         }
     }
@@ -4836,6 +4888,20 @@ int main(int argc, char **argv, char **envp)
         tt_init_environment(1, uargv, exe_path);
     } else {
         tt_init_environment(argc - ai, argv + ai, exe_path);
+    }
+    /* Match GE-Proton: publish early proclist entry + /tmp/eac_wine_pid_* right after PRCTL #2 and
+     * tt_init_environment() on TID == PID so the EOS bootstrapper completes its handshake before PRCTL #3. */
+    if (!tt_list_imports && !steam_launcher && !uri_cli_mode) {
+        extern bool tt_anticheat_eos_game(void);
+        extern bool tt_spawn_main_is_suspended(void);
+        if (tt_anticheat_eos_game() && !tt_spawn_main_is_suspended()) {
+            tt::KeepErrno keep_errno;
+            extern void tt_proclist_register_early(const char *unix_exe, const WCHAR *cmdline, DWORD main_tid);
+            extern void tt_anticheat_process_start(void);
+            tt_proclist_register_early(exe_path, tt_cmdline_w, (DWORD)early);
+            tt_anticheat_process_start();
+            __atomic_store_n(&ac_process_started, 1, __ATOMIC_RELEASE);
+        }
     }
     /* a redistributable's installer (src/redist.cpp sets this for the installers it runs; their children inherit it):
      * the command line the program parses and its temp directories, into the install's log (its stderr) */

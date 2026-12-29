@@ -605,6 +605,45 @@ static tt_procinfo own_info(void)
     p.create_time = own_create_time();
     return p;
 }
+static int own_registered;
+static bool has_entry(DWORD pid);
+/* Early own entry on TID == PID right after PR_SET_PTRACER + tt_init_environment(), before tt_load_exe():
+ * lets EOS/EAC bootstrapper (via /tmp/eac_wine_pid_*) OpenProcess + QueryFullProcessImageName immediately
+ * while tt_load_exe() runs; peb stays 0 so peers never cache or read an unpopulated PEB before tt_proclist_register()
+ * atomically replaces this entry once tt_main_module is loaded. */
+void tt_proclist_register_early(const char *unix_exe, const WCHAR *cmdline, DWORD main_tid)
+{
+    tt::KeepErrno keep_errno;
+    if (!unix_exe || !*unix_exe) return;
+    std::string f = entry_file((DWORD)getpid());
+    if (f.empty()) return;
+    tt_proclist_publish();
+    tt_proclist_handles_ready();
+    DWORD ppid = 0;
+    if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_PARENT_ATTR)) ppid = tt_spawn_info->attr_ppid;
+    else if (tt_spawn_info && tt_spawn_info->parent_pid) ppid = tt_spawn_info->parent_pid;
+    else if (!tt_session0 && !getenv("TITANIA_SERVICE_LOCKFD")) {
+        DWORD pp = (DWORD)getppid();
+        if (pp && has_entry(pp)) ppid = pp;
+    }
+    char real[PATH_MAX];
+    const char *rp = realpath(unix_exe, real);
+    char *wp = nullptr;
+    if (unix_exe[0] == '/' && !strstr(unix_exe, "/..")) {
+        wp = tt_unix_to_win(unix_exe);
+        if (wp && !((wp[0] == 'C' || wp[0] == 'c') && wp[1] == ':')) { free(wp); wp = nullptr; }
+    }
+    if (!wp) wp = tt_unix_to_win(rp ? rp : unix_exe);
+    tt_procinfo p{ tt_self_pid(), ppid, image_path(wp), one_line(cmdline ? tt_w2u(cmdline, -1) : nullptr) };
+    if (p.image.empty()) return;
+    p.peb = 0;
+    p.main_tid = main_tid;
+    p.session = tt_session_id();
+    p.wow64 = TT_64 ? 1 : 2;
+    p.create_time = creation_time(getpid());
+    if (write_entry(f, ".tmp", p, true))
+        __atomic_store_n(&own_registered, 1, __ATOMIC_RELEASE);
+}
 /* process start, once the main image is known */
 void tt_proclist_register(void)
 {
@@ -617,7 +656,8 @@ void tt_proclist_register(void)
     typedef WCHAR *(WINAPI *gcl_t)(void);
     gcl_t gcl = (gcl_t)tt_builtin_lookup("kernel32", "GetCommandLineW");
     p.cmd = one_line(gcl ? tt_w2u(gcl(), -1) : nullptr);
-    write_entry(f, ".tmp", p, true);
+    if (write_entry(f, ".tmp", p, true))
+        __atomic_store_n(&own_registered, 1, __ATOMIC_RELEASE);
 }
 /* CreateProcess, in the parent, before it returns: the child is a process of the list as soon as anybody can know its
  * id, as on Windows (bug, topic 581: until it had loaded its image and registered itself, another process could neither
@@ -652,7 +692,7 @@ void tt_proclist_register_light_host(pid_t pid, const char *unix_exe, const WCHA
 }
 void tt_proclist_unregister(void)
 {
-    if (!tt_main_module) return;
+    if (!tt_main_module && !__atomic_load_n(&own_registered, __ATOMIC_ACQUIRE)) return;
     std::string f = entry_file((DWORD)getpid());
     if (f.empty()) return;
     unlink(f.c_str());
