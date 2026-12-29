@@ -1671,33 +1671,65 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATSTG }); }
     HRESULT WINAPI Next(ULONG n, STATSTG *out, ULONG *fetched) override
     {
-        if (fetched) *fetched = 0;
+        ULONG zero = 0;
+        if (fetched && (!tt_mem_writable(fetched, sizeof(*fetched)) || !tt_probe_poke_copy(fetched, &zero, sizeof(zero))))
+            return cfb::STG_E_INVALIDPOINTER;
         if (!out || (n != 1 && !fetched)) return cfb::STG_E_INVALIDPOINTER;
+        if (n && !tt_probe_write_array(out, n, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
         std::vector<cfb::Info> found;   /* out is written without the lock: it may fault */
+        cfb::ustr orig_last;
+        bool orig_started = false;
         {
             Lock l(stg->doc);
             if (!stg->valid()) return cfb::STG_E_REVERTED;
+            orig_last = last;
+            orig_started = started;
             /* shortcut: each call lists all the children, so reading n elements one by one is O(n^2); a tree change counter would let the list be kept */
             std::vector<uint32_t> kids;
             HRESULT hr = stg->vt->kids(stg->vn, kids);
             if (hr < 0) return hr;
             cfb::Info in;
-            while (found.size() < n && step(kids, in)) found.push_back(in);
+            while (found.size() < n) {
+                if (!tt::try_vec_grow(found, found.size() + 1)) {
+                    last = std::move(orig_last); started = orig_started;
+                    return cfb::STG_E_INSUFFICIENTMEMORY;
+                }
+                if (!step(kids, in)) break;
+                found.push_back(std::move(in));
+            }
+        }
+        std::vector<WCHAR *> allocs;
+        auto rollback = [&]() {
+            for (WCHAR *w : allocs) if (w) tt_CoTaskMemFree(w);
+            STATSTG z = {};
+            for (size_t j = 0; j < allocs.size(); j++) (void)tt_probe_poke_copy(out + j, &z, sizeof(z));
+            Lock l(stg->doc);
+            last = std::move(orig_last); started = orig_started;
+        };
+        if (!found.empty() && !tt::try_vec_grow(allocs, found.size())) {
+            Lock l(stg->doc);
+            last = std::move(orig_last); started = orig_started;
+            return cfb::STG_E_INSUFFICIENTMEMORY;
         }
         ULONG k = 0;
         for (; k < found.size(); k++) {
             const cfb::Info &in = found[k];
-            STATSTG &s = out[k];
-            memset(&s, 0, sizeof s);
+            STATSTG s = {};
             s.pwcsName = co_name(in.name);
+            if (!s.pwcsName) { rollback(); return cfb::STG_E_INSUFFICIENTMEMORY; }
+            allocs.push_back(s.pwcsName);
             s.type = in.type == cfb::T_STREAM ? STGTY_STREAM : STGTY_STORAGE;
             s.cbSize = in.type == cfb::T_STREAM ? in.size : 0;
             s.ctime = ft(in.ctime); s.mtime = ft(in.mtime);
             memcpy(&s.clsid, in.clsid, 16);
             s.grfStateBits = in.state;
+            if (!tt_probe_poke_copy(out + k, &s, sizeof(s))) { rollback(); return cfb::STG_E_INVALIDPOINTER; }
         }
-        if (fetched) *fetched = k;
-        if (k < n) memset(&out[k], 0, sizeof *out);
+        if (k < n) {
+            STATSTG z = {};
+            if (!tt_probe_poke_copy(out + k, &z, sizeof(z))) { rollback(); return cfb::STG_E_INVALIDPOINTER; }
+        }
+        if (fetched && !tt_probe_poke_copy(fetched, &k, sizeof(k))) { rollback(); return cfb::STG_E_INVALIDPOINTER; }
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
@@ -1720,15 +1752,17 @@ public:
     }
     HRESULT WINAPI Clone(IEnumSTATSTG **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return cfb::STG_E_INVALIDPOINTER;
-        *out = nullptr;
+        IEnumSTATSTG *z = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &z, sizeof(z)))
+            return cfb::STG_E_INVALIDPOINTER;
         StatEnum *e = nullptr;
         {
             Lock l(stg->doc);   /* (last) */
             e = new (std::nothrow) StatEnum(*this);
             if (!e) return cfb::STG_E_INSUFFICIENTMEMORY;
         }
-        *out = e;
+        IEnumSTATSTG *res = e;
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { e->Release(); return cfb::STG_E_INVALIDPOINTER; }
         return S_OK;
     }
 };

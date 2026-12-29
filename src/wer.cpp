@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "util/dir_rm.h"
 #include "util/fd_io.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/locked_copy.h"
 #include <algorithm>
@@ -293,15 +294,16 @@ WerRef<WerReport> lookup_wer_report(HANDLE h)
 bool read_guest_wstr(const WCHAR *s, size_t max_chars, std::u16string &out, bool *exceeded)
 {
     if (exceeded) *exceeded = false;
+    out.clear();
     if (!s) return false;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(s, max_chars + 1, &len)) return false;
+    size_t limit = max_chars < SIZE_MAX ? max_chars + 1 : SIZE_MAX;
+    if (!tt_safe_wcsnlen(s, limit, &len)) return false;
     if (len > max_chars) {
         if (exceeded) *exceeded = true;
         return false;
     }
-    out.assign((const char16_t *)s, len);
-    return true;
+    return tt_peek_guest_wstr_n(s, len, out);
 }
 
 LONG hresult_from_win32(LONG err)

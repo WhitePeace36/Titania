@@ -1913,9 +1913,13 @@ static WINAPI BOOL tt_GetOsSafeBootMode(DWORD *Flags)
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    uint32_t mode = 0; /* Normal boot */
-    if (tt_kuser_page()) tt_peek_u32((const void *)(uintptr_t)0x7FFE02ECu, &mode);
-    memcpy(Flags, &mode, sizeof mode);
+    uint8_t sb = 0; /* Normal boot (KUSER_SHARED_DATA.SafeBootMode UCHAR at +0x2EC) */
+    if (tt_kuser_page()) tt_probe_peek_copy(&sb, (const void *)(uintptr_t)0x7FFE02ECu, sizeof sb);
+    DWORD mode = sb;
+    if (!tt_probe_poke_copy(Flags, &mode, sizeof mode)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

@@ -18,6 +18,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/reg_list.h"
 #include "util/sd_probe.h"
@@ -324,12 +325,12 @@ static bool read_ansi_string(const ANSI_STRING_ *as, std::string &out, bool allo
     if (!as) return allow_null;
     if (!tt_mem_readable(as, sizeof(ANSI_STRING_))) return false;
     ANSI_STRING_ s;
-    memcpy(&s, as, sizeof(s));
+    if (!tt_probe_peek_copy(&s, as, sizeof(s))) return false;
     if (s.Length == 0) return true;
     if (!s.Buffer || !tt_mem_readable(s.Buffer, s.Length)) return false;
-    size_t len = s.Length;
-    while (len > 0 && s.Buffer[len - 1] == '\0') len--;
-    out.assign(s.Buffer, len);
+    if (!tt::try_str_reset_resize(out, s.Length)) return false;
+    if (!tt_probe_peek_copy(&out[0], s.Buffer, s.Length)) { out.clear(); return false; }
+    while (!out.empty() && out.back() == '\0') out.pop_back();
     return true;
 }
 
@@ -339,12 +340,10 @@ static bool read_unicode_string(const UNICODE_STRING *us, std::u16string &out, b
     if (!us) return allow_null;
     if (!tt_mem_readable(us, sizeof(UNICODE_STRING))) return false;
     UNICODE_STRING u;
-    memcpy(&u, us, sizeof(u));
+    if (!tt_probe_peek_copy(&u, us, sizeof(u))) return false;
     if (u.Length == 0) return true;
-    if ((u.Length & 1u) != 0 || !u.Buffer || !tt_mem_readable(u.Buffer, u.Length)) return false;
-    size_t n = u.Length / sizeof(WCHAR);
-    out.resize(n);
-    memcpy(out.data(), u.Buffer, u.Length);
+    if ((u.Length & 1u) != 0 || !u.Buffer) return false;
+    if (!tt_peek_guest_wstr_n(u.Buffer, u.Length / sizeof(WCHAR), out)) return false;
     while (!out.empty() && out.back() == 0) out.pop_back();
     return true;
 }
@@ -353,18 +352,20 @@ static LONG write_unicode_string(UNICODE_STRING *us, const std::u16string &src, 
 {
     if (!us || !tt_mem_writable(us, sizeof(UNICODE_STRING))) return (LONG)ERR_INVALID_PARAMETER_;
     UNICODE_STRING u;
-    memcpy(&u, us, sizeof(u));
+    if (!tt_probe_peek_copy(&u, us, sizeof(u))) return (LONG)ERR_INVALID_PARAMETER_;
     size_t cch_with_nul = src.size() + 1;
     size_t need_bytes = 0;
     if (!tt::checked_mul(cch_with_nul, sizeof(WCHAR), &need_bytes) || need_bytes > 0xFFFEu)
         return (LONG)ERR_MORE_DATA_;
     if (u.MaximumLength < need_bytes) return (LONG)ERR_MORE_DATA_;
     if (!u.Buffer || !tt_mem_writable(u.Buffer, need_bytes)) return (LONG)ERR_INVALID_PARAMETER_;
-    if (!src.empty()) memcpy(u.Buffer, src.data(), src.size() * sizeof(WCHAR));
+    if (!src.empty() && !tt_probe_poke_copy(u.Buffer, src.data(), src.size() * sizeof(WCHAR)))
+        return (LONG)ERR_INVALID_PARAMETER_;
     WCHAR nul = 0;
-    memcpy(reinterpret_cast<BYTE *>(u.Buffer) + src.size() * sizeof(WCHAR), &nul, sizeof(WCHAR));
+    if (!tt_probe_poke_copy(reinterpret_cast<BYTE *>(u.Buffer) + src.size() * sizeof(WCHAR), &nul, sizeof(WCHAR)))
+        return (LONG)ERR_INVALID_PARAMETER_;
     u.Length = static_cast<USHORT>(include_nul_in_len ? need_bytes : (src.size() * sizeof(WCHAR)));
-    memcpy(us, &u, sizeof(u));
+    if (!tt_probe_poke_copy(us, &u, sizeof(u))) return (LONG)ERR_INVALID_PARAMETER_;
     return (LONG)ERR_SUCCESS_;
 }
 

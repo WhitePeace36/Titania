@@ -568,8 +568,8 @@ HRESULT write_str(void *bag, const WCHAR *name, const WCHAR *s, size_t n)
 bool sub_name(WCHAR (&buf)[260], const WCHAR *name, const WCHAR *suffix)
 {
     size_t n = 0, s = tt_wcslen(suffix);
-    if (!tt_safe_cwcsnlen(name, 260, &n) || n + s >= 260) return false;
-    memcpy(buf, name, n * sizeof(WCHAR));
+    if (!name || !tt_safe_cwcsnlen(name, 260, &n) || n + s >= 260) return false;
+    if (n && !tt_probe_peek_copy(buf, name, n * sizeof(WCHAR))) return false;
     memcpy(buf + n, suffix, (s + 1) * sizeof(WCHAR));
     return true;
 }
@@ -651,10 +651,13 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStr(IUnknown *bag, const WCHAR *name,
     if (failed(hr)) return hr;
     tt::UnwindUndo free_bstr((void *)v.bstrVal, [](void *p) { if (p) tt_SysFreeString((BSTR)p); });
     size_t n = 0;
-    if (v.bstrVal && !tt_safe_wcsnlen(v.bstrVal, (size_t)cch - 1, &n)) hr = E_FAIL;
+    std::u16string tmp;
+    if (v.bstrVal && (!tt_safe_wcsnlen(v.bstrVal, (size_t)cch - 1, &n) || !tt_peek_guest_wstr_n(v.bstrVal, n, tmp))) hr = E_FAIL;
     else {
-        if (n) memcpy(buf, v.bstrVal, n * sizeof(WCHAR));
-        buf[n] = 0;
+        WCHAR nul = 0;
+        if ((n && !tt_probe_poke_copy(buf, tmp.data(), n * sizeof(WCHAR))) ||
+            !tt_probe_poke_copy(buf + n, &nul, sizeof(WCHAR)))
+            hr = E_FAIL;
     }
     free_bstr.end();
     tt_VariantClear(&v);
@@ -694,9 +697,10 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadGUID(IUnknown *bag, const WCHAR *name
     bool ok = false;
     if (hv->vt == (VT_ARRAY | VT_UI1)) {
         const SAFEARRAY *sa = hv->parray;
-        ok = in_ok(sa) && sa->cDims == 1 && sa->rgsabound[0].cElements >= sizeof g && sa->pvData &&
-             tt_mem_readable(sa->pvData, sizeof g);
-        if (ok) memcpy(&g, sa->pvData, sizeof g);
+        SAFEARRAY sac{};
+        ok = in_ok(sa) && tt_probe_peek_copy(&sac, sa, sizeof sac) &&
+             sac.cDims == 1 && sac.rgsabound[0].cElements >= sizeof g && sac.pvData &&
+             tt_mem_readable(sac.pvData, sizeof g) && tt_probe_peek_copy(&g, sac.pvData, sizeof g);
     } else if (hv->vt == VT_BSTR) {
         size_t n = 0;
         ok = hv->bstrVal && tt_safe_cwcsnlen(hv->bstrVal, 64, &n) &&
@@ -705,7 +709,7 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadGUID(IUnknown *bag, const WCHAR *name
     drop_hv.end();
     free_heap_variant(hv);
     if (!ok) return E_FAIL;
-    *out = g;
+    if (!tt_probe_poke_copy(out, &g, sizeof g)) return E_INVALIDARG;
     return hr;
 }
 /* WriteGUID: the "{...}" string form */

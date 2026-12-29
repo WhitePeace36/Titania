@@ -51,8 +51,6 @@ constexpr ULONG FLT_FSTYPE_NTFS = 2;
 constexpr ULONG FLTFL_ASI_IS_MINIFILTER = 1;
 constexpr ULONG FLTFL_IASI_IS_MINIFILTER = 1;
 
-constexpr size_t MAX_FLT_STR = 1024;
-
 /* ---- Windows fltuserstructures.h ABI structs (x64 & i386) ---- */
 struct flt_full_info {
     ULONG NextEntryOffset;
@@ -200,11 +198,10 @@ static_assert(sizeof(flt_reply_header) == 16 && offsetof(flt_reply_header, Messa
 HRESULT read_guest_wstr(const WCHAR *src, std::u16string &out, bool allow_empty = false)
 {
     if (!src) return HR_INVALID_PARAMETER;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(src, MAX_FLT_STR + 1, &len)) return HR_NOACCESS;
-    if (len > MAX_FLT_STR) return HR_INVALID_PARAMETER;
-    if (!allow_empty && len == 0) return HR_INVALID_PARAMETER;
-    out.assign((const char16_t *)src, len);
+    DWORD err = 0;
+    if (!tt_probe_copy_wstr_err(src, out, 0x8000u /* USHORT UNICODE_STRING wire limit */, &err, 87u))
+        return hr_win32(err ? err : 998u);
+    if (!allow_empty && out.empty()) return HR_INVALID_PARAMETER;
     return HR_OK;
 }
 
@@ -453,6 +450,8 @@ HRESULT serialize_filter_local(const filter_record &f, ULONG ninst, DWORD cls, s
     switch (cls) {
     case 0 /* FilterFullInformation */: {
         size_t need = offsetof(flt_full_info, FilterNameBuffer) + name_bytes;
+        out.clear();
+        if (!tt::try_vec_grow(out, need)) return HR_NOT_ENOUGH_MEMORY;
         out.assign(need, 0);
         flt_full_info hdr = {};
         hdr.FrameID = f.frame_id;
@@ -465,7 +464,10 @@ HRESULT serialize_filter_local(const filter_record &f, ULONG ninst, DWORD cls, s
     case 1 /* FilterAggregateBasicInformation */: {
         size_t off_name = sizeof(flt_agg_basic_info);
         size_t off_alt = off_name + name_bytes;
+        if (off_alt > 0xFFFFu) return HR_INVALID_PARAMETER;
         size_t need = off_alt + alt_bytes;
+        out.clear();
+        if (!tt::try_vec_grow(out, need)) return HR_NOT_ENOUGH_MEMORY;
         out.assign(need, 0);
         flt_agg_basic_info hdr = {};
         hdr.Flags = FLTFL_ASI_IS_MINIFILTER;
@@ -483,7 +485,10 @@ HRESULT serialize_filter_local(const filter_record &f, ULONG ninst, DWORD cls, s
     case 2 /* FilterAggregateStandardInformation */: {
         size_t off_name = sizeof(flt_agg_std_info);
         size_t off_alt = off_name + name_bytes;
+        if (off_alt > 0xFFFFu) return HR_INVALID_PARAMETER;
         size_t need = off_alt + alt_bytes;
+        out.clear();
+        if (!tt::try_vec_grow(out, need)) return HR_NOT_ENOUGH_MEMORY;
         out.assign(need, 0);
         flt_agg_std_info hdr = {};
         hdr.Flags = FLTFL_ASI_IS_MINIFILTER;
@@ -511,6 +516,8 @@ HRESULT serialize_volume_local(const vol_entry &v, DWORD cls, std::vector<uint8_
     switch (cls) {
     case 0 /* FilterVolumeBasicInformation */: {
         size_t need = offsetof(flt_vol_basic_info, FilterVolumeName) + name_bytes;
+        out.clear();
+        if (!tt::try_vec_grow(out, need)) return HR_NOT_ENOUGH_MEMORY;
         out.assign(need, 0);
         flt_vol_basic_info hdr = {};
         hdr.FilterVolumeNameLength = (USHORT)name_bytes;
@@ -520,6 +527,8 @@ HRESULT serialize_volume_local(const vol_entry &v, DWORD cls, std::vector<uint8_
     }
     case 1 /* FilterVolumeStandardInformation */: {
         size_t need = offsetof(flt_vol_std_info, FilterVolumeName) + name_bytes;
+        out.clear();
+        if (!tt::try_vec_grow(out, need)) return HR_NOT_ENOUGH_MEMORY;
         out.assign(need, 0);
         flt_vol_std_info hdr = {};
         hdr.FileSystemType = FLT_FSTYPE_NTFS;
@@ -545,6 +554,8 @@ HRESULT serialize_instance_local(const filter_instance &inst, DWORD cls, std::ve
     case 0 /* InstanceBasicInformation */: {
         size_t off_in = sizeof(flt_inst_basic_info);
         size_t need = off_in + iname_b;
+        out.clear();
+        if (!tt::try_vec_grow(out, need)) return HR_NOT_ENOUGH_MEMORY;
         out.assign(need, 0);
         flt_inst_basic_info hdr = {};
         hdr.InstanceNameLength = (USHORT)iname_b;
@@ -556,7 +567,10 @@ HRESULT serialize_instance_local(const filter_instance &inst, DWORD cls, std::ve
     case 1 /* InstancePartialInformation */: {
         size_t off_in = sizeof(flt_inst_partial_info);
         size_t off_alt = off_in + iname_b;
+        if (off_alt > 0xFFFFu) return HR_INVALID_PARAMETER;
         size_t need = off_alt + alt_b;
+        out.clear();
+        if (!tt::try_vec_grow(out, need)) return HR_NOT_ENOUGH_MEMORY;
         out.assign(need, 0);
         flt_inst_partial_info hdr = {};
         hdr.InstanceNameLength = (USHORT)iname_b;
@@ -573,7 +587,10 @@ HRESULT serialize_instance_local(const filter_instance &inst, DWORD cls, std::ve
         size_t off_alt = off_in + iname_b;
         size_t off_vol = off_alt + alt_b;
         size_t off_fn  = off_vol + vol_b;
+        if (off_fn > 0xFFFFu) return HR_INVALID_PARAMETER;
         size_t need = off_fn + fname_b;
+        out.clear();
+        if (!tt::try_vec_grow(out, need)) return HR_NOT_ENOUGH_MEMORY;
         out.assign(need, 0);
         flt_inst_full_info hdr = {};
         hdr.InstanceNameLength = (USHORT)iname_b;
@@ -596,7 +613,10 @@ HRESULT serialize_instance_local(const filter_instance &inst, DWORD cls, std::ve
         size_t off_alt = off_in + iname_b;
         size_t off_vol = off_alt + alt_b;
         size_t off_fn  = off_vol + vol_b;
+        if (off_fn > 0xFFFFu) return HR_INVALID_PARAMETER;
         size_t need = off_fn + fname_b;
+        out.clear();
+        if (!tt::try_vec_grow(out, need)) return HR_NOT_ENOUGH_MEMORY;
         out.assign(need, 0);
         flt_inst_agg_std_info hdr = {};
         hdr.Flags = FLTFL_IASI_IS_MINIFILTER;

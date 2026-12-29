@@ -822,26 +822,48 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATPROPSTG }); }
     HRESULT WINAPI Next(ULONG n, STATPROPSTG_ *out, ULONG *fetched) override
     {
-        if (fetched) *fetched = 0;
+        ULONG zero = 0;
+        if (fetched && (!tt_mem_writable(fetched, sizeof(*fetched)) || !tt_probe_poke_copy(fetched, &zero, sizeof(zero))))
+            return E_POINTER;
         if (!out || (n != 1 && !fetched)) return E_INVALIDARG;
+        if (n && !tt_probe_write_array(out, n, sizeof(*out))) return E_POINTER;
+        ULONG avail = (ULONG)std::min<size_t>(n, items->size() - at);
+        std::vector<WCHAR *> allocs;
+        auto rollback = [&]() {
+            for (WCHAR *w : allocs) co_free(w);
+            STATPROPSTG_ z = {};
+            for (ULONG j = 0; j < allocs.size(); j++) (void)tt_probe_poke_copy(out + j, &z, sizeof(z));
+        };
+        if (avail && !tt::try_vec_grow(allocs, avail)) return E_OUTOFMEMORY;
         ULONG k = 0;
-        for (; k < n && at < items->size(); k++, at++) {
-            const Item &it = (*items)[at];
-            out[k].lpwstrName = it.named ? co_wstr(it.name) : nullptr;
-            out[k].propid = it.id; out[k].vt = it.vt;
+        for (; k < avail; k++) {
+            const Item &it = (*items)[at + k];
+            WCHAR *ws = nullptr;
+            if (it.named) {
+                ws = co_wstr(it.name);
+                if (!ws) { rollback(); return E_OUTOFMEMORY; }
+            }
+            allocs.push_back(ws);
+            STATPROPSTG_ st = { ws, it.id, it.vt };
+            if (!tt_probe_poke_copy(out + k, &st, sizeof(st))) { rollback(); return E_POINTER; }
         }
-        if (fetched) *fetched = k;
+        if (fetched && !tt_probe_poke_copy(fetched, &k, sizeof(k))) { rollback(); return E_POINTER; }
+        at += k;
         return k == n ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { if (!n) { at = items->size(); return S_FALSE; } size_t left = items->size() - at; if (n > left) { at = items->size(); return S_FALSE; } at += n; return S_OK; }
+    HRESULT WINAPI Skip(ULONG n) override { size_t left = items->size() - at; if (n > left) { at = items->size(); return S_FALSE; } at += n; return S_OK; }
     HRESULT WINAPI Reset() override { at = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumSTATPROPSTG_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        IEnumSTATPROPSTG_ *z = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
         PropEnum *e = new (std::nothrow) PropEnum();
         if (!e) return E_OUTOFMEMORY;
-        e->items = items; e->at = at; *out = e; return S_OK;
+        e->items = items; e->at = at;
+        IEnumSTATPROPSTG_ *res = e;
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { e->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -1641,6 +1663,7 @@ public:
             e = new (std::nothrow) PropEnum();
             if (!e) return E_OUTOFMEMORY;
             e->items = std::move(items);
+            if (!tt::try_vec_grow(*e->items, props.size())) { e->Release(); return E_OUTOFMEMORY; }
             for (auto &p : props) {
                 auto it = names.find(p.first);
                 e->items->push_back({ it == names.end() ? ustr() : it->second, it != names.end(), p.first, p.second->v.vt });
@@ -1766,25 +1789,33 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATPROPSETSTG }); }
     HRESULT WINAPI Next(ULONG n, STATPROPSETSTG_ *out, ULONG *fetched) override
     {
-        if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
-        if (fetched) *fetched = 0;
+        ULONG zero = 0;
+        if (fetched && (!tt_mem_writable(fetched, sizeof(*fetched)) || !tt_probe_poke_copy(fetched, &zero, sizeof(zero))))
+            return E_POINTER;
         if (!out || (n != 1 && !fetched)) return E_INVALIDARG;
         if (n && !tt_probe_write_array(out, n, sizeof(*out))) return E_POINTER;
         ULONG k = 0;
-        for (; k < n && at < items->size(); k++, at++) out[k] = (*items)[at];
-        if (fetched) *fetched = k;
+        for (; k < n && at + k < items->size(); k++) {
+            const STATPROPSETSTG_ &st = (*items)[at + k];
+            if (!tt_probe_poke_copy(out + k, &st, sizeof(st))) return E_POINTER;
+        }
+        if (fetched && !tt_probe_poke_copy(fetched, &k, sizeof(k))) return E_POINTER;
+        at += k;
         return k == n ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { if (!n) { at = items->size(); return S_FALSE; } size_t left = items->size() - at; if (n > left) { at = items->size(); return S_FALSE; } at += n; return S_OK; }
+    HRESULT WINAPI Skip(ULONG n) override { size_t left = items->size() - at; if (n > left) { at = items->size(); return S_FALSE; } at += n; return S_OK; }
     HRESULT WINAPI Reset() override { at = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumSTATPROPSETSTG_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        IEnumSTATPROPSETSTG_ *z = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
         SetEnum *e = new (std::nothrow) SetEnum();
         if (!e) return E_OUTOFMEMORY;
-        e->items = items; e->at = at; *out = e; return S_OK;
+        e->items = items; e->at = at;
+        IEnumSTATPROPSETSTG_ *res = e;
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { e->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 

@@ -21490,3 +21490,16 @@ src/devenum.cpp                       ^test_h34_p1_cio_evt_net_1440\b
 src/user32_rawpads.cpp                ^test_h34_p1_cio_evt_net_1440\b
 src/user32_xproc.cpp                  ^test_h34_p1_cio_evt_net_1440\b
 tests/test_h34_p1_cio_evt_net_1440.c  ^test_h34_p1_cio_evt_net_1440\b
+
+# test_h35_p1_u02_u04_ole_1440: Bug Hunt 35 P1 (H35-UNIFY-01/02/03/04 + H35-SC-08 fltlib + H35-ABI-05 GetOsSafeBootMode)
+src/ole32_propset.cpp                 ^test_h35_p1_u02_u04_ole_1440\b
+src/ole32_storage.cpp                 ^test_h35_p1_u02_u04_ole_1440\b
+src/richedit.cpp                      ^test_h35_p1_u02_u04_ole_1440\b
+src/fltlib.cpp                        ^test_h35_p1_u02_u04_ole_1440\b
+src/wer.cpp                           ^test_h35_p1_u02_u04_ole_1440\b
+src/lzexpand.cpp                      ^test_h35_p1_u02_u04_ole_1440\b
+src/shlwapi_com.cpp                   ^test_h35_p1_u02_u04_ole_1440\b
+src/ntdll_ktm_syscalls.cpp            ^test_h35_p1_u02_u04_ole_1440\b
+src/advapi32_etw_elf_reg.cpp          ^test_h35_p1_u02_u04_ole_1440\b
+src/kernelbase_win10_sec.cpp          ^test_h35_p1_u02_u04_ole_1440\b
+tests/test_h35_p1_u02_u04_ole_1440.c  ^test_h35_p1_u02_u04_ole_1440\b

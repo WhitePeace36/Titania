@@ -38,6 +38,8 @@
 #include "util/readdir.h"
 #include "util/named_object.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/oa_probe.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include "iocp_post.h"
@@ -64,7 +66,7 @@ DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* shar
 void tt_name_hold(const std::string &key, bool on);   /* share.cpp */
 int tt_sync_folder(const char *path);   /* process_env.cpp */
 extern bool tt_test_hooks;   /* loader_builtin.cpp: TITANIA_TEST_HOOKS=1 */
-extern NTSTATUS tt_obj_resolve_name(const void *oa_ptr, std::u16string &out, bool need_name, ULONG *attrs_out);
+extern NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
 
 namespace {
 
@@ -224,13 +226,16 @@ inline bool probe_opt_retlen(ULONG *ret_len, NTSTATUS *st)
 
 inline void write_opt_retlen(ULONG *ret_len, ULONG v)
 {
-    if (ret_len) memcpy(ret_len, &v, sizeof v);
+    if (ret_len) (void)tt_probe_poke_copy(ret_len, &v, sizeof v);
 }
 
 inline bool read_guid(const tt_ktm::KtmGuid *p, tt_ktm::KtmGuid &out, NTSTATUS *st)
 {
     if (!rd(p, sizeof(tt_ktm::KtmGuid), sizeof(ULONG), st)) return false;
-    memcpy(&out, p, sizeof(out));
+    if (!tt_probe_peek_copy(&out, p, sizeof(out))) {
+        if (st) *st = ST_ACCESS_VIOLATION;
+        return false;
+    }
     return true;
 }
 
@@ -239,15 +244,25 @@ bool read_us(const UNICODE_STRING *us, std::u16string &out, NTSTATUS *st)
     out.clear();
     if (!rd(us, sizeof(UNICODE_STRING), sizeof(ULONG), st)) return false;
     UNICODE_STRING u{};
-    memcpy(&u, us, sizeof u);
+    if (!tt_probe_peek_copy(&u, us, sizeof u)) {
+        if (st) *st = ST_ACCESS_VIOLATION;
+        return false;
+    }
     if ((u.Length & 1u) != 0 || u.Length > u.MaximumLength) {
         if (st) *st = ST_INVALID_PARAMETER;
         return false;
     }
     if (!u.Length) return true;
     if (!rd(u.Buffer, u.Length, sizeof(WCHAR), st)) return false;
-    out.resize(u.Length / 2);
-    memcpy(&out[0], u.Buffer, u.Length);
+    if (!tt::try_str_reset_resize(out, u.Length / 2)) {
+        if (st) *st = ST_NO_MEMORY;
+        return false;
+    }
+    if (!tt_probe_peek_copy(&out[0], u.Buffer, u.Length)) {
+        out.clear();
+        if (st) *st = ST_ACCESS_VIOLATION;
+        return false;
+    }
     return true;
 }
 
@@ -277,27 +292,23 @@ bool u16_istarts_with(const std::u16string &s, const char *pfx)
     return true;
 }
 
-/* Probe OBJECT_ATTRIBUTES (alignment + Length + SecurityDescriptor + ObjectName) and resolve optional NT name.
+/* Probe OBJECT_ATTRIBUTES (alignment + Length + SecurityDescriptor + SQOS + ObjectName) and resolve optional NT name.
  * new_sd: the descriptor for the object of this kind that is to be made */
 NTSTATUS resolve_ktm_oa(const OA_ *oa, bool need_name, std::u16string &canon_out, ULONG *attrs_out, std::vector<BYTE> *new_sd = nullptr, int kind = 0)
 {
     canon_out.clear();
     if (attrs_out) *attrs_out = 0;
     if (!oa) return need_name ? ST_INVALID_PARAMETER : ST_OK;
-    NTSTATUS st = 0;
-    if (!rd(oa, sizeof(OA_), sizeof(ULONG), &st)) return st;
-    OA_ oa_copy{};
-    memcpy(&oa_copy, oa, sizeof oa_copy);
-    if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
-    if (attrs_out) *attrs_out = oa_copy.Attributes;
+    tt_probed_oa poa;
+    if (NTSTATUS st = tt_probe_oa_copy(oa, &poa, new_sd != nullptr)) return st;
+    if (attrs_out) *attrs_out = poa.oa.Attributes;
     if (new_sd) {
-        if ((st = tt_sd_for_new(oa_copy.SecurityDescriptor, TT_OBJ_CUSTOM, kind, new_sd))) return st;
-    } else if (oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st))
-        return st;
-    if (!oa_copy.ObjectName) {
-        if (oa_copy.RootDirectory) {
-            if (tt_is_pseudo_handle(oa_copy.RootDirectory)) return ST_OBJECT_TYPE_MISMATCH;
-            tt::Ref rr = tt::handle(oa_copy.RootDirectory, 0);
+        if (NTSTATUS st = tt_sd_for_new(poa.oa.SecurityDescriptor, TT_OBJ_CUSTOM, kind, new_sd)) return st;
+    }
+    if (!poa.oa.ObjectName) {
+        if (poa.oa.RootDirectory) {
+            if (tt_is_pseudo_handle(poa.oa.RootDirectory)) return ST_OBJECT_TYPE_MISMATCH;
+            tt::Ref rr = tt::handle(poa.oa.RootDirectory, 0);
             if (!rr) return ST_INVALID_HANDLE;
             if (char *pfx = tt_pns_prefix(rr.get())) {
                 free(pfx);
@@ -308,17 +319,20 @@ NTSTATUS resolve_ktm_oa(const OA_ *oa, bool need_name, std::u16string &canon_out
         return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_OK;
     }
     std::u16string raw_name;
-    if (!read_us(oa_copy.ObjectName, raw_name, &st)) return st;
+    if (!poa.buf.empty()) {
+        if (!tt::try_str_reset_resize(raw_name, poa.buf.size())) return ST_NO_MEMORY;
+        memcpy(&raw_name[0], poa.buf.data(), poa.buf.size() * sizeof(WCHAR));
+    }
     if (raw_name.empty()) {
-        if (!oa_copy.RootDirectory) return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_OK;
+        if (!poa.oa.RootDirectory) return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_OK;
     }
     /* Support KTM-specific kernel directories (\TransactionManager\, \ResourceManager\, \Transaction\, \Enlistment\) */
     std::u16string ktm_name;
-    if (!oa_copy.RootDirectory && !raw_name.empty()) {
+    if (!poa.oa.RootDirectory && !raw_name.empty()) {
         ktm_name = raw_name;
-    } else if (oa_copy.RootDirectory) {
+    } else if (poa.oa.RootDirectory) {
         std::u16string dpath;
-        if (tt_nt_dir_path(oa_copy.RootDirectory, dpath)) {
+        if (tt_nt_dir_path(poa.oa.RootDirectory, dpath)) {
             if (raw_name.empty()) return ST_OBJECT_TYPE_MISMATCH;
             if (raw_name[0] == u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
             ktm_name = (dpath == u"\\" ? dpath : dpath + u'\\') + raw_name;
@@ -336,7 +350,7 @@ NTSTATUS resolve_ktm_oa(const OA_ *oa, bool need_name, std::u16string &canon_out
                     if (ktm_name[i] == u'\\') return ST_OBJECT_PATH_NOT_FOUND;
                 canon_out = u"KTM";
                 for (const char *c = d; *c; c++) canon_out.push_back((char16_t)(unsigned char)*c);
-                bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE_) != 0;
+                bool ci = (poa.oa.Attributes & OBJ_CASE_INSENSITIVE_) != 0;
                 for (size_t i = pfx_len; i < ktm_name.size(); i++) {
                     char16_t ch = ktm_name[i];
                     if (ci && ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch - u'A' + u'a');
@@ -346,11 +360,7 @@ NTSTATUS resolve_ktm_oa(const OA_ *oa, bool need_name, std::u16string &canon_out
             }
         }
     }
-    ULONG resolved_attrs = 0;
-    NTSTATUS rst = tt_obj_resolve_name(oa, canon_out, need_name, &resolved_attrs);
-    if (rst) return rst;
-    if (attrs_out) *attrs_out = resolved_attrs;
-    return ST_OK;
+    return tt_nt_object_name(&poa.local_oa, canon_out, need_name);
 }
 
 /* ---- access mapping ---- */

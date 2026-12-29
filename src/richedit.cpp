@@ -5666,19 +5666,22 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
     }
     HRESULT WINAPI GetTypeAttr(tt_tom::TYPEATTR_ **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_INVALIDARG;
+        if (!tt_probe_out_ptr(reinterpret_cast<void **>(pp))) return E_INVALIDARG;
         auto *a = (tt_tom::TYPEATTR_ *)tt_heap_alloc(sizeof(tt_tom::TYPEATTR_), true);
-        if (!a) { *pp = nullptr; return E_OUTOFMEMORY; }
+        if (!a) return E_OUTOFMEMORY;
         a->guid = guid_;
         a->typekind = 4; /* TKIND_DISPATCH */
-        *pp = a;
+        if (!tt_probe_poke_copy(pp, &a, sizeof(a))) { tt_heap_free(a); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(void **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_INVALIDARG;
-        *pp = new (std::nothrow) TomTypeComp();
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr(pp)) return E_INVALIDARG;
+        auto *tc = new (std::nothrow) TomTypeComp();
+        if (!tc) return E_OUTOFMEMORY;
+        void *res = tc;
+        if (!tt_probe_poke_copy(pp, &res, sizeof(res))) { tc->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetFuncDesc(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return (HRESULT)0x8002802Bu; }
     HRESULT WINAPI GetVarDesc(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return (HRESULT)0x8002802Bu; }
@@ -5717,20 +5720,18 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
     }
     HRESULT WINAPI GetDocumentation(LONG memid, WCHAR **a, WCHAR **b, DWORD *c, WCHAR **d) override
     {
-        if (a && !tt_mem_writable(a, sizeof(*a))) return E_POINTER;
-        if (b && !tt_mem_writable(b, sizeof(*b))) return E_POINTER;
-        if (c && !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
-        if (d && !tt_mem_writable(d, sizeof(*d))) return E_POINTER;
-        if (a) *a = nullptr;
-        if (b) *b = nullptr;
-        if (c) *c = 0;
-        if (d) *d = nullptr;
+        if (a && !tt_probe_out_ptr(reinterpret_cast<void **>(a))) return E_POINTER;
+        if (b && !tt_probe_out_ptr(reinterpret_cast<void **>(b))) return E_POINTER;
+        DWORD zc = 0;
+        if (c && (!tt_mem_writable(c, sizeof(*c)) || !tt_probe_poke_copy(c, &zc, sizeof(zc)))) return E_POINTER;
+        if (d && !tt_probe_out_ptr(reinterpret_cast<void **>(d))) return E_POINTER;
         if (memid != -1) return (HRESULT)0x8002802Bu;
         if (a) {
             const char16_t *nm = iface_name();
             size_t len = 0; while (nm[len]) ++len;
-            *a = tt_SysAllocStringLen((const WCHAR *)nm, (UINT)len);
-            if (!*a) return E_OUTOFMEMORY;
+            WCHAR *bs = tt_SysAllocStringLen((const WCHAR *)nm, (UINT)len);
+            if (!bs) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(a, &bs, sizeof(bs))) { tt_SysFreeString(bs); return E_POINTER; }
         }
         return S_OK;
     }
@@ -5747,11 +5748,13 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
 
 static HRESULT tom_get_typeinfo(const GUID &g, UINT idx, tt_tom::ITypeInfo_ **pp)
 {
-    if (!pp) return E_POINTER;
-    *pp = nullptr;
+    tt_tom::ITypeInfo_ *z = nullptr;
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp)) || !tt_probe_poke_copy(pp, &z, sizeof(z))) return E_POINTER;
     if (idx != 0) return (HRESULT)0x8002000B; /* DISP_E_BADINDEX */
-    *pp = new (std::nothrow) TomTypeInfo(g);
-    return *pp ? S_OK : E_OUTOFMEMORY;
+    tt_tom::ITypeInfo_ *ti = new (std::nothrow) TomTypeInfo(g);
+    if (!ti) return E_OUTOFMEMORY;
+    if (!tt_probe_poke_copy(pp, &ti, sizeof(ti))) { ti->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 /* IOleClientSite + IOleWindow + IOleInPlaceSite (separate object returned by IRichEditOle::GetClientSite) */
@@ -6006,7 +6009,7 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         re_ole_release_items(dead);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &tt_tom::IID_ITextFont, &tt_tom::IID_IDispatch }); }
-    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (!pct) return E_INVALIDARG; *pct = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { UINT v = 1; if (!pct || !tt_mem_writable(pct, sizeof(*pct)) || !tt_probe_poke_copy(pct, &v, sizeof(v))) return E_INVALIDARG; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, DWORD, tt_tom::ITypeInfo_ **pp) override { return tom_get_typeinfo(tt_tom::IID_ITextFont, i, pp); }
     HRESULT WINAPI GetIDsOfNames(const GUID &riid, WCHAR **names, UINT cnt, DWORD, LONG *ids) override
     {
@@ -6507,7 +6510,7 @@ struct TomPara final : tt::Com<TomPara, tt_tom::ITextPara_>, TomChild {
         tom_write_range_pf(ed, lo, hi, pf, mask);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &tt_tom::IID_ITextPara, &tt_tom::IID_IDispatch }); }
-    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (!pct) return E_INVALIDARG; *pct = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { UINT v = 1; if (!pct || !tt_mem_writable(pct, sizeof(*pct)) || !tt_probe_poke_copy(pct, &v, sizeof(v))) return E_INVALIDARG; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, DWORD, tt_tom::ITypeInfo_ **pp) override { return tom_get_typeinfo(tt_tom::IID_ITextPara, i, pp); }
     HRESULT WINAPI GetIDsOfNames(const GUID &riid, WCHAR **names, UINT cnt, DWORD, LONG *ids) override
     {
@@ -6692,7 +6695,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (is_sel) return qi(iid, out, { &tt_tom::IID_ITextSelection, &tt_tom::IID_ITextRange, &tt_tom::IID_IDispatch });
         return qi(iid, out, { &tt_tom::IID_ITextRange, &tt_tom::IID_IDispatch });
     }
-    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (!pct) return E_INVALIDARG; *pct = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { UINT v = 1; if (!pct || !tt_mem_writable(pct, sizeof(*pct)) || !tt_probe_poke_copy(pct, &v, sizeof(v))) return E_INVALIDARG; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, DWORD, tt_tom::ITypeInfo_ **pp) override
     {
         return tom_get_typeinfo(is_sel ? tt_tom::IID_ITextSelection : tt_tom::IID_ITextRange, i, pp);
@@ -7727,7 +7730,7 @@ struct TomStoryEnum final : tt::Com<TomStoryEnum, tt_tom::IEnumVARIANT_re>, TomC
 struct TomStoryRanges final : tt::Com<TomStoryRanges, tt_tom::ITextStoryRanges_>, TomChild {
     explicit TomStoryRanges(re *e) : TomChild(e) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &tt_tom::IID_ITextStoryRanges, &tt_tom::IID_IDispatch }); }
-    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (!pct || !tt_mem_writable(pct, sizeof(*pct))) return E_INVALIDARG; *pct = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { UINT v = 1; if (!pct || !tt_mem_writable(pct, sizeof(*pct)) || !tt_probe_poke_copy(pct, &v, sizeof(v))) return E_INVALIDARG; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, DWORD, tt_tom::ITypeInfo_ **pp) override { return tom_get_typeinfo(tt_tom::IID_ITextStoryRanges, i, pp); }
     HRESULT WINAPI GetIDsOfNames(const GUID &riid, WCHAR **names, UINT cnt, DWORD, LONG *ids) override
     {
@@ -7777,7 +7780,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return re_outer_qi(outer, tt_refiid_ptr(iid), out); }
     ULONG WINAPI AddRef() override { return re_outer_addref(outer); }
     ULONG WINAPI Release() override { return re_outer_release(outer); }
-    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (!pct) return E_INVALIDARG; *pct = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { UINT v = 1; if (!pct || !tt_mem_writable(pct, sizeof(*pct)) || !tt_probe_poke_copy(pct, &v, sizeof(v))) return E_INVALIDARG; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, DWORD, tt_tom::ITypeInfo_ **pp) override { return tom_get_typeinfo(tt_tom::IID_ITextDocument, i, pp); }
     HRESULT WINAPI GetIDsOfNames(const GUID &riid, WCHAR **names, UINT cnt, DWORD, LONG *ids) override
     {
