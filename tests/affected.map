@@ -22016,3 +22016,5 @@ tests/test_h45_p0_wicm_gdip_dwm_1440.c ^test_h45_p0_wicm_gdip_dwm_1440\b
 src/vulkan.cpp                        ^test_h45_p1_vk_d3dkmt_perf_1440\b
 src/d3dkmt.cpp                        ^test_h45_p1_vk_d3dkmt_perf_1440\b
 tests/test_h45_p1_vk_d3dkmt_perf_1440.c ^test_h45_p1_vk_d3dkmt_perf_1440\b
+src/winhttp.cpp                       ^test_h45_p0_winhttp_dse_1440\b
+tests/test_h45_p0_winhttp_dse_1440.c  ^test_h45_p0_winhttp_dse_1440\b
