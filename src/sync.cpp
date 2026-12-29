@@ -7411,9 +7411,11 @@ static WINAPI BOOL init_once_begin_impl(INIT_ONCE *once, DWORD flags, BOOL *pend
             if (__atomic_compare_exchange_n(p, &v, (flags & 2) ? 3 : 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                 if (probe_pending) {
                     if (__builtin_expect(!tt_poke(pending, (BOOL)TRUE), 0)) {
-                        uintptr_t exp = (flags & 2) ? 3 : 1;
-                        if (__atomic_compare_exchange_n(p, &exp, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-                            tt_WakeByAddressAll(p);
+                        if (!(flags & 2)) {
+                            uintptr_t exp = 1;
+                            if (__atomic_compare_exchange_n(p, &exp, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                                tt_WakeByAddressAll(p);
+                        }
                         return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
                     }
                     return TRUE;
