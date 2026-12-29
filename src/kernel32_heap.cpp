@@ -7,6 +7,7 @@
 #include "util/k32_alloc.h"
 #include "util/plain_lock.h"
 #include "util/proc_numbers.h"
+#include "util/rwlock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/wow64_mirror.h"
@@ -212,7 +213,7 @@ static_assert(offsetof(nt_heap_hdr, FrontEndHeapType) == (TT_64 ? 0x1A2 : 0xEA),
 /* A segment. In the runtime's memory but for the heap's first (seg0, in the heap's header): blocks of the program lie on every page
  * of a segment, and it may write-protect them (bug: the next segment's link was written there under the heap's lock: the process
  * ended) */
-struct xseg { xseg *next, *prev, *next_roomy; uint8_t *base; size_t size, reserved; unsigned hdr_off, gen; };   /* gen: its heap's number (xh_keep) */
+struct xseg { xseg *next, *prev, *next_roomy; uint8_t *base; size_t size, reserved; uint16_t hdr_off; uint8_t committing; unsigned gen; };   /* gen: its heap's number (xh_keep) */
 struct xvblk { xheap *heap; size_t csize, n, magic; };   /* a big block's own segment starts with one */
 #ifdef __x86_64__
 /* Compact 8-byte x64 xchunk header [meta] at 8 mod 16 (user ptr p = c + 8 is 16B-aligned),
@@ -1030,27 +1031,43 @@ static void xh_not_roomy(xheap *h, xseg *s)
     for (xseg **at = &h->roomy; *at; at = &(*at)->next_roomy)
         if (*at == s) { *at = s->next_roomy; s->next_roomy = NULL; return; }
 }
+static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks);
+static uint32_t xh_commit_gen, xh_commit_waiters;   /* off-lock xh_grow_commit completion counter + waiter count */
+/* Re-derive the tail chunk immediately preceding s's fence under h->lock. */
+static bool xh_peek_seg_tail(xheap *h, xseg *s, xchunk **old_fence_out, xchunk **tail_out, size_t *tail_sz_out)
+{
+    xchunk *old_fence = xh_fence(s, h);
+    xchunk *tail = NULL;
+    size_t tail_sz = 0, fm = 0, fsz = 0;
+    if (!xh_peek_csize(old_fence, &fm, &fsz)) return false;
+    if (!(fm & XH_PINUSE)) {
+        size_t psz = 0;
+        uintptr_t lo = (uintptr_t)xh_first(s, h);
+        if (peek_inline((const size_t *)old_fence - 1, &psz) && psz >= XMIN && (psz & (XALIGN - 1)) == 0 && psz <= (uintptr_t)old_fence - lo) {
+            xchunk *pv = (xchunk *)((uint8_t *)old_fence - psz);
+            size_t pm = 0, pvsz = 0;
+            if (xh_peek_csize(pv, &pm, &pvsz) && pvsz == psz && !(pm & XH_INUSE) && tt_poke(&pv->size, pm)) { tail = pv; tail_sz = psz; }
+        }
+    }
+    if (!tail && !tt_poke(&old_fence->size, fm)) return false;
+    *old_fence_out = old_fence;
+    *tail_out = tail;
+    *tail_sz_out = tail_sz;
+    return true;
+}
 /* Extend committed pages of an existing lazily-committed private segment (lock held via *held). */
 static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
 {
     if (h->fixed || h->is_process || need > (size_t)-1 / 2) return NULL;
+retry:
+    bool saw_committing = false;
     /* (no big block's segment: blocks came to lie behind one, and lost their memory when that was made smaller. Bug: it walked the
      * list of all segments, big ones too) */
     for (xseg *s = h->roomy; s; s = s->next_roomy) {
-        xchunk *old_fence = xh_fence(s, h);
-        xchunk *tail = NULL;
-        size_t tail_sz = 0, fm = 0, fsz = 0;
-        if (!xh_peek_csize(old_fence, &fm, &fsz)) continue;
-        if (!(fm & XH_PINUSE)) {
-            size_t psz = 0;
-            uintptr_t lo = (uintptr_t)xh_first(s, h);
-            if (peek_inline((const size_t *)old_fence - 1, &psz) && psz >= XMIN && (psz & (XALIGN - 1)) == 0 && psz <= (uintptr_t)old_fence - lo) {
-                xchunk *pv = (xchunk *)((uint8_t *)old_fence - psz);
-                size_t pm = 0, pvsz = 0;
-                if (xh_peek_csize(pv, &pm, &pvsz) && pvsz == psz && !(pm & XH_INUSE) && tt_poke(&pv->size, pm)) { tail = pv; tail_sz = psz; }
-            }
-        }
-        if (!tail && !tt_poke(&old_fence->size, fm)) continue;
+        if (s->committing) { saw_committing = true; continue; }
+        xchunk *old_fence = NULL, *tail = NULL;
+        size_t tail_sz = 0;
+        if (!xh_peek_seg_tail(h, s, &old_fence, &tail, &tail_sz)) continue;
         size_t min_extra = tail_sz < need ? need - tail_sz : 0;
         size_t min_delta = (min_extra + 0xFFFu) & ~(size_t)0xFFFu;
         size_t avail = s->reserved - s->size;
@@ -1135,28 +1152,56 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
             size_t got = (csz > avail ? avail : (size_t)csz) & ~(size_t)0xFFFu;
             if (got < delta) continue;
             delta = got;
-            /* Re-derive tail chunk under the re-acquired lock in case chunks changed while unlocked. */
-            old_fence = xh_fence(s, h);
-            tail = NULL; tail_sz = 0; fm = 0; fsz = 0;
-            if (!xh_peek_csize(old_fence, &fm, &fsz)) continue;
-            if (!(fm & XH_PINUSE)) {
-                size_t psz = 0;
-                uintptr_t lo = (uintptr_t)xh_first(s, h);
-                if (peek_inline((const size_t *)old_fence - 1, &psz) && psz >= XMIN && (psz & (XALIGN - 1)) == 0 && psz <= (uintptr_t)old_fence - lo) {
-                    xchunk *pv = (xchunk *)((uint8_t *)old_fence - psz);
-                    size_t pm = 0, pvsz = 0;
-                    if (xh_peek_csize(pv, &pm, &pvsz) && pvsz == psz && !(pm & XH_INUSE) && tt_poke(&pv->size, pm)) { tail = pv; tail_sz = psz; }
-                }
-            }
-            if (!tail && !tt_poke(&old_fence->size, fm)) continue;
+            if (!xh_peek_seg_tail(h, s, &old_fence, &tail, &tail_sz)) continue;
         } else {
-            /* a sixteenth of the segment at once, 1 MB at most (bug: nearly every larger block of a growing heap came here, under the
-             * lock); just the need where that much is refused */
+            /* a sixteenth of the segment at once, 1 MB at most (bug: nearly every larger block of a growing heap came here);
+             * drop h->lock during MEM_COMMIT when not under explicit HeapLock so other threads do not stall on mem_lock/mprotect. */
             DWORD err = 0;
             uint8_t *end = xh_seg_base(s, h) + s->size;
             const size_t more = std::min(avail, std::max(delta, std::min(s->reserved / 16, (size_t)1 << 20) & ~(size_t)0xFFF));
-            if (tt_virtual_alloc(end, more, MEM_COMMIT, xh_prot(h->flags), &err)) delta = more;
-            else if (more == delta || !tt_virtual_alloc(end, delta, MEM_COMMIT, xh_prot(h->flags), &err)) continue;
+            if (held == XH_LOCK) {
+                DWORD prot = xh_prot(h->flags);
+                if (!xh_offlock_try_enter(h)) { xh_leave(h, held); held = XH_NONE; return NULL; }
+                s->committing = 1;
+                tt_nosuspend_enter();
+                xh_leave(h, held);
+                size_t got = 0;
+                if (tt_virtual_alloc(end, more, MEM_COMMIT, prot, &err)) got = more;
+                else if (more != delta && tt_virtual_alloc(end, delta, MEM_COMMIT, prot, &err)) got = delta;
+                if (__atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE) & XH_DYING) {
+                    __atomic_fetch_add(&xh_commit_gen, 1u, __ATOMIC_SEQ_CST);
+                    if (__atomic_load_n(&xh_commit_waiters, __ATOMIC_SEQ_CST))
+                        syscall(SYS_futex, &xh_commit_gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+                    xh_offlock_leave(h);
+                    tt_nosuspend_leave();
+                    held = XH_NONE;
+                    return NULL;
+                }
+                held = xh_enter(h);
+                if (__atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE) & XH_DYING) {
+                    s->committing = 0;
+                    __atomic_fetch_add(&xh_commit_gen, 1u, __ATOMIC_SEQ_CST);
+                    bool wake = __atomic_load_n(&xh_commit_waiters, __ATOMIC_SEQ_CST) != 0;
+                    xh_leave(h, held);
+                    if (wake) syscall(SYS_futex, &xh_commit_gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+                    xh_offlock_leave(h);
+                    tt_nosuspend_leave();
+                    held = XH_NONE;
+                    return NULL;
+                }
+                s->committing = 0;
+                __atomic_fetch_add(&xh_commit_gen, 1u, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&xh_commit_waiters, __ATOMIC_SEQ_CST))
+                    syscall(SYS_futex, &xh_commit_gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+                xh_offlock_leave(h);
+                tt_nosuspend_leave();
+                if (!got) continue;
+                delta = got;
+                if (!xh_peek_seg_tail(h, s, &old_fence, &tail, &tail_sz)) continue;
+            } else {
+                if (tt_virtual_alloc(end, more, MEM_COMMIT, xh_prot(h->flags), &err)) delta = more;
+                else if (more == delta || !tt_virtual_alloc(end, delta, MEM_COMMIT, xh_prot(h->flags), &err)) continue;
+            }
         }
         bool merged = tail && xh_unlink(h, tail);
         xchunk *c;
@@ -1177,6 +1222,42 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
             h->hdr.NumberOfUnCommittedPages = (ULONG)((s->reserved > s->size ? s->reserved - s->size : 0) / 0x1000u);
         xh_set_fence(xh_fence(s, h), 0);
         if (xh_link(h, c) && xh_csize(c) >= need) return c;
+    }
+    if (saw_committing && held == XH_LOCK) {
+        uint32_t cg = __atomic_load_n(&xh_commit_gen, __ATOMIC_ACQUIRE);
+        if (!xh_offlock_try_enter(h)) { xh_leave(h, held); held = XH_NONE; return NULL; }
+        __atomic_fetch_add(&xh_commit_waiters, 1u, __ATOMIC_SEQ_CST);
+        tt_nosuspend_enter();
+        xh_leave(h, held);
+        if (!(__atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE) & XH_DYING)) {
+            tt_nosuspend_enter();
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            syscall(SYS_futex, &xh_commit_gen, FUTEX_WAIT_PRIVATE, cg, NULL, NULL, 0);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+            tt_nosuspend_leave();
+        }
+        __atomic_fetch_sub(&xh_commit_waiters, 1u, __ATOMIC_ACQ_REL);
+        if (__atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE) & XH_DYING) {
+            xh_offlock_leave(h);
+            tt_nosuspend_leave();
+            held = XH_NONE;
+            return NULL;
+        }
+        held = xh_enter(h);
+        if (__atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE) & XH_DYING) {
+            xh_leave(h, held);
+            xh_offlock_leave(h);
+            tt_nosuspend_leave();
+            held = XH_NONE;
+            return NULL;
+        }
+        xh_offlock_leave(h);
+        tt_nosuspend_leave();
+        const unsigned b = xh_bin(need);
+        xchunk *c = need < XFAST_MAX ? h->bins[b] : xh_fit(h, b, need, (size_t)-1);
+        if (int nb; !c && (nb = xh_next_bin(h, b + 1)) >= 0) c = h->bins[nb];
+        if (c) return c;
+        goto retry;
     }
     return NULL;
 }
@@ -1219,7 +1300,7 @@ static __attribute__((noinline)) xseg *xh_map_seg(xheap *h, size_t need, bool *f
         *fresh = true;
     }
     if (*fresh && !h->is_process && !vblk && sz >= g) __atomic_store_n(&h->next_grow, g < XSEG_MAX_GROW / 2 ? g * 2 : XSEG_MAX_GROW, __ATOMIC_RELAXED);
-    s->size = commit_sz; s->reserved = sz; s->hdr_off = seg_hdr;
+    s->size = commit_sz; s->reserved = sz; s->hdr_off = (uint16_t)seg_hdr; s->committing = 0;
     return s;
 }
 /* it becomes one of the heap's: its one free chunk (lock held) */
@@ -1248,6 +1329,7 @@ static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks);
 static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, xh_held &held)
 {
     const unsigned had = h->nsegs;
+    const uint32_t had_commit = __atomic_load_n(&xh_commit_gen, __ATOMIC_RELAXED);
     if (!xh_offlock_try_enter(h)) { xh_leave(h, held); held = XH_NONE; return NULL; }
     tt_nosuspend_enter();
     xh_leave(h, held);
@@ -1270,7 +1352,7 @@ static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, xh_held &held)
     }
     xh_offlock_leave(h);
     tt_nosuspend_leave();
-    if (h->nsegs != had) {   /* another thread was quicker: is there room now? (bug: 32 threads had a segment of up to 16 MB each) */
+    if (h->nsegs != had || __atomic_load_n(&xh_commit_gen, __ATOMIC_RELAXED) != had_commit) {   /* another thread was quicker: is there room now? (bug: 32 threads had a segment of up to 16 MB each) */
         const unsigned b = xh_bin(need);
         xchunk *c = need < XFAST_MAX ? h->bins[b] : xh_fit(h, b, need, (size_t)-1);
         if (int nb; !c && (nb = xh_next_bin(h, b + 1)) >= 0) c = h->bins[nb];
@@ -1805,12 +1887,12 @@ static void xh_release(xheap *h, xchunk *c)
     bool empty = (c_flags & XH_FIRST) && (uintptr_t)nx == hi && (!nx_ok || !nxsz);
     xseg *s = empty ? seg : NULL;
     if (s == &h->seg0) s = NULL;   /* the heap's own segment stays */
-    if (s && (h->spare || s->reserved > h->keep || (s->hdr_off && s->hdr_off != XSEG))) {
+    if (s && !s->committing && (h->spare || s->reserved > h->keep || (s->hdr_off && s->hdr_off != XSEG))) {
         xh_unlink_seg(h, s);
     } else if (!xh_link(h, c)) {
-        if (s) xh_unlink_seg(h, s);
+        if (s && !s->committing) xh_unlink_seg(h, s);
         else if (nx_inuse) (void)xh_try_or_size(nx, XH_PINUSE);
-    } else if (s) {
+    } else if (s && !s->committing) {
         h->spare = s;
     }
 }
@@ -1999,14 +2081,41 @@ static size_t xh_room(size_t old, size_t n)
     if (tt_vm_place_top() > 0xFFFFFFFFu) return n / 2;
     return n - old > n / 8 ? 0 : n / 8;
 }
-/* a big block gets pages of its segment that were only reserved, 64 KiB at least (lock held) */
-static bool xh_commit_more(xheap *h, xseg *s, xchunk *c, size_t need)
+/* a big block gets pages of its segment that were only reserved, 64 KiB at least; drops h->lock during MEM_COMMIT */
+static bool xh_commit_more(xheap *h, xseg *s, xchunk *c, void *p, size_t need, xh_held &taken)
 {
     size_t size = (XVBLK_OFF + need + XFENCE + 0xFFFF) & ~(size_t)0xFFFF;
-    DWORD err = 0;
-    if (size > s->reserved || !xh_span_writable(xh_fence(s, h), XFENCE)
-        || !tt_virtual_alloc(s->base + s->size, size - s->size, MEM_COMMIT, xh_prot(h->flags), &err)) return false;
-    if (!tt_poke_zero((void *)xh_fence(s, h), XFENCE)) return false;   /* it is inside the block now, whose new pages are zero */
+    if (size > s->reserved || !xh_span_writable(xh_fence(s, h), XFENCE)) return false;
+    size_t mg = 0;
+    if (!peek_inline(&xh_vblk(c)->magic, &mg) || !mg || !xh_offlock_try_enter(h)) return false;
+    uint8_t *commit_addr = s->base + s->size;
+    size_t commit_len = size - s->size;
+    DWORD prot = xh_prot(h->flags), err = 0;
+    /* Clear vblk magic while h->lock is dropped so concurrent HeapFree/HeapReAlloc reject it; offlock pins h/s against HeapDestroy. */
+    if (!tt_poke<true>(&xh_vblk(c)->magic, (size_t)0)) { xh_offlock_leave(h); return false; }
+    tt_nosuspend_enter();
+    xh_leave(h, taken);
+    bool ok = tt_virtual_alloc(commit_addr, commit_len, MEM_COMMIT, prot, &err) != NULL;
+    if (__atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE) & XH_DYING) {
+        (void)tt_poke<true>(&xh_vblk(c)->magic, xheap_magic(p));
+        xh_offlock_leave(h);
+        tt_nosuspend_leave();
+        taken = XH_NONE;
+        return false;
+    }
+    taken = xh_enter(h);
+    if (__atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE) & XH_DYING) {
+        (void)tt_poke<true>(&xh_vblk(c)->magic, xheap_magic(p));
+        xh_leave(h, taken);
+        xh_offlock_leave(h);
+        tt_nosuspend_leave();
+        taken = XH_NONE;
+        return false;
+    }
+    (void)tt_poke<true>(&xh_vblk(c)->magic, xheap_magic(p));
+    xh_offlock_leave(h);
+    tt_nosuspend_leave();
+    if (!ok || !tt_poke_zero((void *)xh_fence(s, h), XFENCE)) return false;   /* it is inside the block now, whose new pages are zero */
     s->size = size;
     (void)tt_poke(&xh_vblk(c)->csize, size - XVBLK_OFF - XFENCE);
     xh_set_fence(xh_fence(s, h), XH_PINUSE);
@@ -2037,7 +2146,15 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit, int *hdr_fault_ou
     xseg *seg = xh_find_seg(h, c);
     bool is_vblk = seg && xh_seg_is_vblk(seg, h);
     if (!is_vblk && need > XFIXED_MAX) { xh_leave(h, taken); return false; }
-    if (commit && is_vblk && need > csz && xh_commit_more(h, seg, c, need) && !xh_peek_csize(c, &cm, &csz)) { xh_leave(h, taken); return false; }
+    if (is_vblk) {
+        size_t mg = 0;
+        if (!peek_inline(&xh_vblk(c)->magic, &mg) || !mg) { xh_leave(h, taken); return false; }
+    }
+    if (commit && is_vblk && need > csz) {
+        bool grew = xh_commit_more(h, seg, c, p, need, taken);
+        if (taken == XH_NONE) return false;
+        if (grew && !xh_peek_csize(c, &cm, &csz)) { xh_leave(h, taken); return false; }
+    }
     if (need > csz) {
         xchunk *nx = (xchunk *)((uint8_t *)c + csz);
         if (!xh_span_writable(nx, sizeof(xchunk))) { xh_leave(h, taken); return false; }
@@ -2631,7 +2748,7 @@ static __attribute__((noinline, cold)) bool lfh_reserve_drop(uint32_t leave)
 /* Of segments that emptied the last ones are kept, too, 16 MiB for all heaps together, each for the heap it was of (bug: a program
  * that freed and allocated some MB of larger blocks every frame had them unmapped, mapped and faulted in each time) */
 static const size_t XH_KEEP = (size_t)16 << 20;
-static xseg *xh_kept;          /* oldest first, under lfh_reserve_lock */
+static xseg *xh_kept, *xh_kept_tail;   /* oldest first, under lfh_reserve_lock */
 static size_t xh_kept_bytes;
 /* segments that no heap has any more, when no lock is held */
 static __attribute__((noinline, cold)) void xh_keep(xseg *dead)
@@ -2643,21 +2760,24 @@ static __attribute__((noinline, cold)) void xh_keep(xseg *dead)
         if (s->hdr_off == XSEG && s->reserved <= XH_KEEP && tt_virtual_alloc(s->base, s->size, MEM_COMMIT, 0x01 /* PAGE_NOACCESS */, &err)) { p = &s->next; continue; }
         *p = s->next; s->next = out; out = s;
     }
-    pthread_mutex_lock(&lfh_reserve_lock);
-    while (xseg *s = dead) {
-        dead = s->next;
-        s->next = NULL;
-        xseg **end = &xh_kept;
-        while (*end) end = &(*end)->next;
-        __atomic_store_n(end, s, __ATOMIC_RELAXED);
-        for (xh_kept_bytes += s->reserved; xh_kept_bytes > XH_KEEP; ) {
-            xseg *old = xh_kept;
-            __atomic_store_n(&xh_kept, old->next, __ATOMIC_RELAXED);
-            xh_kept_bytes -= old->reserved;
-            old->next = out; out = old;
+    if (dead) {
+        pthread_mutex_lock(&lfh_reserve_lock);
+        while (xseg *s = dead) {
+            dead = s->next;
+            s->next = NULL;
+            if (xh_kept_tail) xh_kept_tail->next = s;
+            else __atomic_store_n(&xh_kept, s, __ATOMIC_RELAXED);
+            xh_kept_tail = s;
+            for (xh_kept_bytes += s->reserved; xh_kept_bytes > XH_KEEP; ) {
+                xseg *old = xh_kept;
+                __atomic_store_n(&xh_kept, old->next, __ATOMIC_RELAXED);
+                if (!old->next) xh_kept_tail = NULL;
+                xh_kept_bytes -= old->reserved;
+                old->next = out; out = old;
+            }
         }
+        pthread_mutex_unlock(&lfh_reserve_lock);
     }
-    pthread_mutex_unlock(&lfh_reserve_lock);
     xh_free_dead(out);
 }
 /* the newest one of the heap with that much room; NULL: none */
@@ -2665,10 +2785,16 @@ static xseg *xh_kept_take(const xheap *h, size_t size)
 {
     if (!__atomic_load_n(&xh_kept, __ATOMIC_RELAXED)) return NULL;
     pthread_mutex_lock(&lfh_reserve_lock);
-    xseg **at = NULL, *s = NULL;
-    for (xseg **p = &xh_kept; *p; p = &(*p)->next)
-        if ((*p)->gen == h->gen && (*p)->reserved >= size) at = p;
-    if (at) { s = *at; __atomic_store_n(at, s->next, __ATOMIC_RELAXED); xh_kept_bytes -= s->reserved; s->next = NULL; }
+    xseg **at = NULL, *at_prev = NULL, *prev = NULL, *s = NULL;
+    for (xseg **p = &xh_kept; *p; prev = *p, p = &(*p)->next)
+        if ((*p)->gen == h->gen && (*p)->reserved >= size) { at = p; at_prev = prev; }
+    if (at) {
+        s = *at;
+        __atomic_store_n(at, s->next, __ATOMIC_RELAXED);
+        if (!s->next) xh_kept_tail = at_prev;
+        xh_kept_bytes -= s->reserved;
+        s->next = NULL;
+    }
     pthread_mutex_unlock(&lfh_reserve_lock);
     return s;
 }
@@ -2677,12 +2803,14 @@ static __attribute__((noinline, cold)) bool xh_kept_drop(unsigned gen)
 {
     xseg *out = NULL;
     pthread_mutex_lock(&lfh_reserve_lock);
+    xseg *prev = NULL;
     for (xseg **p = &xh_kept; xseg *s = *p; ) {
-        if (gen && s->gen != gen) { p = &s->next; continue; }
+        if (gen && s->gen != gen) { prev = s; p = &s->next; continue; }
         __atomic_store_n(p, s->next, __ATOMIC_RELAXED);
         xh_kept_bytes -= s->reserved;
         s->next = out; out = s;
     }
+    xh_kept_tail = prev;
     pthread_mutex_unlock(&lfh_reserve_lock);
     xh_free_dead(out);
     return out != NULL;
@@ -3664,7 +3792,11 @@ static bool xheap_destroy(HANDLE hh)
         return false;
     }
     __atomic_store_n(&h->sig, (size_t)0, __ATOMIC_RELEASE);
-    __atomic_fetch_or(&h->offlock, XH_DYING, __ATOMIC_ACQ_REL);
+    __atomic_fetch_or(&h->offlock, XH_DYING, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&xh_commit_waiters, __ATOMIC_SEQ_CST)) {
+        __atomic_fetch_add(&xh_commit_gen, 1u, __ATOMIC_SEQ_CST);
+        syscall(SYS_futex, &xh_commit_gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    }
     if (h->prev_heap) h->prev_heap->next_heap = h->next_heap; else heaps_first = h->next_heap;
     if (h->next_heap) h->next_heap->prev_heap = h->prev_heap; else heaps_last = h->prev_heap;
     __atomic_store_n(&heaps_live, heaps_live - 1, __ATOMIC_RELAXED);
@@ -5599,9 +5731,20 @@ static_assert(sizeof(mem_entry) == 2 * sizeof(void *), "handles rely on the entr
 #define MEM_HANDLES ((size_t)0x10000)   /* as many as Windows has: the next LocalAlloc fails */
 static mem_entry *mem_entries, *mem_fresh, *mem_free_head, *mem_free_tail;   /* guarded by mem_handle_lock */
 alignas(32) static mem_entry mem_free_sentinels[2];   /* &mem_free_sentinels[1] has non-zero low 16 bits and bit 0 clear */
-static pthread_mutex_t mem_handle_lock = PTHREAD_MUTEX_INITIALIZER;
-static inline void mem_handles_enter(void) { pthread_mutex_lock(&mem_handle_lock); }
-static inline void mem_handles_leave(void) { pthread_mutex_unlock(&mem_handle_lock); }
+static pthread_rwlock_t mem_handle_lock = PTHREAD_RWLOCK_INITIALIZER;
+static inline void mem_handles_rdlock(void)
+{
+    tt_nosuspend_enter();
+    if (__builtin_expect(pthread_rwlock_tryrdlock(&mem_handle_lock) != 0, 0)) {
+        tt_nosuspend_enter();
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        pthread_rwlock_rdlock(&mem_handle_lock);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        tt_nosuspend_leave();
+    }
+}
+static inline void mem_handles_wrlock(void) { tt::tt_rwlock_wrlock_ns(&mem_handle_lock); }
+static inline void mem_handles_unlock(void) { tt::tt_rwlock_unlock_ns(&mem_handle_lock); }
 
 /* could h be a moveable handle (by its alignment)? Fixed pointers never are. */
 static inline bool mem_handle_shaped(const void *h) { return ((uintptr_t)h & (2 * sizeof(void *) - 1)) == sizeof(void *); }
@@ -5661,11 +5804,9 @@ static mem_entry *mem_hash_find(const void *p)
 static inline void *mem_handle_of(mem_entry *m) { return &m->ptr; }
 static void *mem_lookup_moveable_handle(const void *ptr)
 {
-    mem_handles_enter();
+    tt::ScopedRdLock lk(mem_handle_lock);
     mem_entry *m = mem_hash_find(ptr);
-    void *h = (m && (m->flags & MEM_USED)) ? mem_handle_of(m) : NULL;
-    mem_handles_leave();
-    return h;
+    return (m && (m->flags & MEM_USED)) ? mem_handle_of(m) : NULL;
 }
 /* the block of an entry changes (NULL: none): every write of ptr goes through here */
 static inline void mem_set_ptr(mem_entry *m, void *p)
@@ -5737,18 +5878,21 @@ static inline __attribute__((always_inline)) bool mem_fixed_valid_fast(const voi
     size_t sz = w & ~(size_t)7;
     return !((uintptr_t)p & 15) && sz >= 32 && (uint64_t)sz <= ((uint64_t)1 << 40);
 }
-static WINAPI __attribute__((noinline)) void *local_alloc_moveable(UINT f, SIZE_T n)
+static WINAPI __attribute__((noinline)) void *local_alloc_moveable(UINT f, SIZE_T n, uint16_t extra_flags = 0)
 {
     void *p = NULL;
     if (n && !(p = heap_alloc_moveable_backing(n, f & LMEM_ZEROINIT_))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    mem_handles_enter();
-    mem_entry *m = mem_entry_new();
-    if (m) {
-        if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE;
-        if (!n) m->flags |= MEM_DISCARDED;
-        mem_set_ptr(m, p);
+    mem_entry *m;
+    {
+        tt::ScopedWrLock lk(mem_handle_lock);
+        m = mem_entry_new();
+        if (m) {
+            if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE;
+            if (!n) m->flags |= MEM_DISCARDED;
+            m->flags |= extra_flags;
+            mem_set_ptr(m, p);
+        }
     }
-    mem_handles_leave();
     if (!m) { if (p) tt_heap_free(p); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     return mem_handle_of(m);
 }
@@ -5760,26 +5904,43 @@ extern "C" WINAPI TT_NOSP void *tt_LocalAlloc(UINT f, SIZE_T n)
     if (__builtin_expect(!p, 0)) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     return p;
 }
-/* the entry of a handle, when no LocalReAlloc is at work on it (mem_handle_lock held). (Bug: who wanted it slept and looked again.) */
-static pthread_cond_t mem_idle = PTHREAD_COND_INITIALIZER;
+/* the entry of a handle, when no LocalReAlloc is at work on it (mem_handle_lock held in read or write mode). */
+extern void tt_futex_wait_look(uint32_t *word, uint32_t expected);
+static uint32_t mem_idle_gen = 0;
 static uint32_t mem_idle_waiters = 0;
-static mem_entry *mem_from_handle_idle(void *h)
+static mem_entry *mem_from_handle_idle_rd(void *h)
 {
     mem_entry *m;
     while ((m = mem_from_handle(h)) && (m->flags & MEM_BUSY)) {
-        mem_idle_waiters++;
-        pthread_cond_wait(&mem_idle, &mem_handle_lock);
-        mem_idle_waiters--;
+        uint32_t g = __atomic_load_n(&mem_idle_gen, __ATOMIC_ACQUIRE);
+        __atomic_fetch_add(&mem_idle_waiters, 1u, __ATOMIC_SEQ_CST);
+        mem_handles_unlock();
+        tt_futex_wait_look(&mem_idle_gen, g);
+        __atomic_fetch_sub(&mem_idle_waiters, 1u, __ATOMIC_ACQ_REL);
+        mem_handles_rdlock();
+    }
+    return m;
+}
+static mem_entry *mem_from_handle_idle_wr(void *h)
+{
+    mem_entry *m;
+    while ((m = mem_from_handle(h)) && (m->flags & MEM_BUSY)) {
+        uint32_t g = __atomic_load_n(&mem_idle_gen, __ATOMIC_ACQUIRE);
+        __atomic_fetch_add(&mem_idle_waiters, 1u, __ATOMIC_SEQ_CST);
+        mem_handles_unlock();
+        tt_futex_wait_look(&mem_idle_gen, g);
+        __atomic_fetch_sub(&mem_idle_waiters, 1u, __ATOMIC_ACQ_REL);
+        mem_handles_wrlock();
     }
     return m;
 }
 static WINAPI __attribute__((noinline)) void *local_free_handle(void *h)
 {
-    mem_handles_enter();
-    mem_entry *m = mem_from_handle_idle(h);
+    mem_handles_wrlock();
+    mem_entry *m = mem_from_handle_idle_wr(h);
     void *p = m ? m->ptr : NULL;
     if (m) mem_entry_release(m);
-    mem_handles_leave();
+    mem_handles_unlock();
     if (m) { if (p) tt_heap_free(p); return NULL; }
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return h;
@@ -5813,12 +5974,16 @@ static WINAPI __attribute__((noinline, cold)) void *local_lock_moveable(void *h)
 {
     void *p = NULL;
     DWORD err = 0;
-    mem_handles_enter();
-    mem_entry *m = mem_from_handle_idle(h);
+    mem_handles_rdlock();
+    mem_entry *m = mem_from_handle_idle_rd(h);
     if (!m) err = ERROR_INVALID_HANDLE;
     else if (!(p = m->ptr)) err = ERROR_DISCARDED_;
-    else if (m->lock < 0xFF) m->lock++;   /* the count saturates at GMEM_LOCKCOUNT */
-    mem_handles_leave();
+    else {
+        /* Saturate lock count at GMEM_LOCKCOUNT (0xFF) atomically under shared rdlock. */
+        uint8_t cur = __atomic_load_n(&m->lock, __ATOMIC_RELAXED);
+        while (cur < 0xFF && !__atomic_compare_exchange_n(&m->lock, &cur, (uint8_t)(cur + 1), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    }
+    mem_handles_unlock();
     if (err) tt_set_last_error(err);
     return p;
 }
@@ -5834,13 +5999,23 @@ extern "C" WINAPI TT_NOSP void *tt_LocalLock(void *h)
 }
 static WINAPI __attribute__((noinline, cold)) BOOL local_unlock_moveable(void *h)
 {
-    BOOL ret = FALSE; DWORD err;
-    mem_handles_enter();
-    mem_entry *m = mem_from_handle(h);
-    if (!m) err = ERROR_INVALID_HANDLE;
-    else if (!m->lock) err = ERROR_NOT_LOCKED_;
-    else { ret = --m->lock != 0; err = 0; }
-    mem_handles_leave();
+    BOOL ret = FALSE; DWORD err = 0;
+    {
+        tt::ScopedRdLock lk(mem_handle_lock);
+        mem_entry *m = mem_from_handle(h);
+        if (!m) err = ERROR_INVALID_HANDLE;
+        else {
+            uint8_t cur = __atomic_load_n(&m->lock, __ATOMIC_RELAXED);
+            for (;;) {
+                if (!cur) { err = ERROR_NOT_LOCKED_; break; }
+                if (__atomic_compare_exchange_n(&m->lock, &cur, (uint8_t)(cur - 1), false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                    ret = (cur - 1) != 0;
+                    err = 0;
+                    break;
+                }
+            }
+        }
+    }
     if (!ret) tt_set_last_error(err);
     return ret;
 }
@@ -5853,10 +6028,10 @@ extern "C" WINAPI TT_NOSP BOOL tt_LocalUnlock(void *h)
 }
 static WINAPI __attribute__((noinline, cold)) SIZE_T local_size_moveable(void *h)
 {
-    mem_handles_enter();
-    mem_entry *m = mem_from_handle_idle(h);
+    mem_handles_rdlock();
+    mem_entry *m = mem_from_handle_idle_rd(h);
     SIZE_T n = m && m->ptr ? tt_heap_size(m->ptr) : 0;
-    mem_handles_leave();
+    mem_handles_unlock();
     if (m) return n;
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return 0;
@@ -5933,8 +6108,8 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
         for (;;) {
             void *old = NULL, *free_after = NULL, *moved_from = NULL, *moved_to = NULL;
             bool do_resize = false, in_place = false;
-            mem_handles_enter();
-            mem_entry *m = mem_from_handle_idle(h);
+            mem_handles_wrlock();
+            mem_entry *m = mem_from_handle_idle_wr(h);
             if (!m) err = ERROR_INVALID_HANDLE;
             else if (f & LMEM_MODIFY_) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; ret = h; }
             else if (f & LMEM_DISCARDABLE_) err = ERROR_INVALID_PARAMETER;
@@ -5950,7 +6125,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                 free_after = m->ptr;
                 mem_set_ptr(m, NULL); m->flags |= MEM_DISCARDED; ret = h;
             } else err = ERROR_INVALID_PARAMETER;
-            mem_handles_leave();
+            mem_handles_unlock();
 
             if (free_after) { tt_heap_free(free_after); break; }
             if (!do_resize) break;
@@ -6095,26 +6270,30 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                 }
             }
 
-            mem_handles_enter();
-            m = mem_from_handle(h);
-            if (m) {
-                m->flags &= ~MEM_BUSY;
-                if (mem_idle_waiters > 0) pthread_cond_broadcast(&mem_idle);
-                if (moved) {
-                    if (old) { moved_from = old; moved_to = np; free_after = old; }
-                    mem_set_ptr(m, np);
-                    np = NULL;
-                    m->flags &= ~MEM_DISCARDED;
-                    ret = h;
-                } else if (resized_in_place) {
-                    m->flags &= ~MEM_DISCARDED;
-                    ret = h;
+            bool wake_idle = false;
+            {
+                tt::ScopedWrLock lk(mem_handle_lock);
+                m = mem_from_handle(h);
+                if (m) {
+                    m->flags &= ~MEM_BUSY;
+                    __atomic_fetch_add(&mem_idle_gen, 1u, __ATOMIC_SEQ_CST);
+                    wake_idle = __atomic_load_n(&mem_idle_waiters, __ATOMIC_SEQ_CST) != 0;
+                    if (moved) {
+                        if (old) { moved_from = old; moved_to = np; free_after = old; }
+                        mem_set_ptr(m, np);
+                        np = NULL;
+                        m->flags &= ~MEM_DISCARDED;
+                        ret = h;
+                    } else if (resized_in_place) {
+                        m->flags &= ~MEM_DISCARDED;
+                        ret = h;
+                    }
+                } else {
+                    moved = true;
+                    if (!fault_st) err = ERROR_INVALID_HANDLE;
                 }
-            } else {
-                moved = true;
-                if (!fault_st) err = ERROR_INVALID_HANDLE;
             }
-            mem_handles_leave();
+            if (wake_idle) syscall(SYS_futex, &mem_idle_gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
             tt_nosuspend_leave();
 
             if (np) { tt_heap_free(np); np = NULL; }
@@ -6172,14 +6351,15 @@ static UINT mem_flags(void *h)
         return GMEM_INVALID_HANDLE_;
     }
     UINT r = GMEM_INVALID_HANDLE_;
-    mem_handles_enter();
-    if (mem_entry *m = mem_from_handle(h)) {
-        r = m->lock;
-        if (m->flags & MEM_DISCARDABLE) r |= GMEM_DISCARDABLE_;
-        if (m->flags & MEM_DISCARDED) r |= GMEM_DISCARDED_;
-        if (m->flags & MEM_DDESHARE) r |= GMEM_DDESHARE_;
+    {
+        tt::ScopedRdLock lk(mem_handle_lock);
+        if (mem_entry *m = mem_from_handle(h)) {
+            r = __atomic_load_n(&m->lock, __ATOMIC_RELAXED);
+            if (m->flags & MEM_DISCARDABLE) r |= GMEM_DISCARDABLE_;
+            if (m->flags & MEM_DISCARDED) r |= GMEM_DISCARDED_;
+            if (m->flags & MEM_DDESHARE) r |= GMEM_DDESHARE_;
+        }
     }
-    mem_handles_leave();
     if (r == GMEM_INVALID_HANDLE_) tt_set_last_error(ERROR_INVALID_HANDLE);
     return r;
 }
@@ -6201,10 +6381,12 @@ static void *mem_handle_lookup(const void *p)
     if (!p || !mem_ptr_shaped(p)) return NULL;
     void *uval = NULL; ULONG uflags = 0;
     if (heap_user_info_get_val(p, &uval, &uflags) && (uflags & 0x200u) && uval) return uval;
-    mem_handles_enter();
-    mem_entry *m = mem_hash_find(p);
-    void *h = m ? mem_handle_of(m) : NULL;
-    mem_handles_leave();
+    void *h;
+    {
+        tt::ScopedRdLock lk(mem_handle_lock);
+        mem_entry *m = mem_hash_find(p);
+        h = m ? mem_handle_of(m) : NULL;
+    }
     if (!h && mem_fixed_valid(p)) h = (void *)p;
     return h;
 }
@@ -6225,13 +6407,7 @@ static WINAPI void *tt_GlobalHandle(const void *p)
 /* GlobalAlloc: a fixed block is never empty (LocalAlloc's may be); GMEM_DDESHARE is remembered */
 static WINAPI __attribute__((noinline)) void *global_alloc_moveable(UINT f, SIZE_T n)
 {
-    void *h = local_alloc_moveable(f & 0x0F72u, n);
-    if (h && (f & GMEM_DDESHARE_) && mem_handle_shaped(h)) {
-        mem_handles_enter();
-        if (mem_entry *m = mem_from_handle(h)) m->flags |= MEM_DDESHARE;
-        mem_handles_leave();
-    }
-    return h;
+    return local_alloc_moveable(f & 0x0F72u, n, (f & GMEM_DDESHARE_) ? MEM_DDESHARE : 0);
 }
 extern "C" WINAPI TT_NOSP void *tt_GlobalAlloc(UINT f, SIZE_T n)
 {
@@ -6249,10 +6425,12 @@ extern "C" WINAPI TT_NOSP void *tt_GlobalFree(void *h) { return tt_LocalFree(h);
 extern "C" WINAPI void *tt_GlobalReAlloc(void *h, SIZE_T n, UINT f)
 {
     if (!(f & LMEM_MODIFY_) && mem_handle_shaped(h)) {
-        mem_handles_enter();
-        mem_entry *m = mem_from_handle(h);
-        bool refuse = m && m->lock && (!n || (f & GMEM_DISCARDABLE_));
-        mem_handles_leave();
+        bool refuse;
+        {
+            tt::ScopedRdLock lk(mem_handle_lock);
+            mem_entry *m = mem_from_handle(h);
+            refuse = m && __atomic_load_n(&m->lock, __ATOMIC_RELAXED) && (!n || (f & GMEM_DISCARDABLE_));
+        }
         if (refuse) return NULL;
     }
     if (!(h = tt_LocalReAlloc(h, n, f))) return NULL;
@@ -6261,10 +6439,12 @@ extern "C" WINAPI void *tt_GlobalReAlloc(void *h, SIZE_T n, UINT f)
         void *nb = heap_alloc_moveable_backing(old_sz, false);
         if (!nb) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         if (old_sz) memcpy(nb, h, old_sz);
-        mem_handles_enter();
-        mem_entry *m = mem_entry_new();
-        if (m) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; mem_set_ptr(m, nb); }
-        mem_handles_leave();
+        mem_entry *m;
+        {
+            tt::ScopedWrLock lk(mem_handle_lock);
+            m = mem_entry_new();
+            if (m) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; mem_set_ptr(m, nb); }
+        }
         if (!m) { tt_heap_free(nb); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         heap_user_info_moved(h, nb);
         tt_heap_free(h);
@@ -6326,10 +6506,10 @@ bool tt_global_size(void *h, size_t *n)
 {
     *n = 0;
     if (mem_handle_shaped(h)) {
-        mem_handles_enter();
-        mem_entry *m = mem_from_handle_idle(h);
+        mem_handles_rdlock();
+        mem_entry *m = mem_from_handle_idle_rd(h);
         if (m && m->ptr) *n = tt_heap_size(m->ptr);
-        mem_handles_leave();
+        mem_handles_unlock();
         return m != NULL;
     }
     if (!mem_fixed_valid(h)) return false;

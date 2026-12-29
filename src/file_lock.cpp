@@ -14,6 +14,7 @@
 #include <linux/magic.h>
 #include <signal.h>
 #include <unordered_map>
+#include <unordered_set>
 
 /* ---- byte-range locks (LockFile/LockFileEx, NtLockFile) with Windows' rules, kept process-wide per file (device
  * and inode) so they hold across every handle of the process:
@@ -824,6 +825,29 @@ void tt_flocks_release(tt_object *o)
     fl_unref(drop);
     fl_unref(l);
 }
+/* O(1)-amortized deduplicated wake set (inline first slot avoids allocation for 0–1 files). */
+namespace {
+struct FlWakeSet {
+    tt_flocks *first = nullptr;
+    std::unordered_set<tt_flocks *> more;
+    void add(tt_flocks *l)   /* l->mu held */
+    {
+        if (!l) return;
+        fl_kick(l);
+        tt_flocks *w = fl_mark_wake(l);
+        if (!w) return;
+        if (!first) { first = w; return; }
+        if (w == first || !more.insert(w).second) fl_unref(w);
+    }
+    bool empty() const { return !first; }
+    void wake_all()   /* outside flocks_wait_m and l->mu */
+    {
+        if (first) { fl_wake_now(first); first = nullptr; }
+        for (tt_flocks *l : more) fl_wake_now(l);
+        more.clear();
+    }
+};
+}
 /* CancelIo(Ex), the last CloseHandle (iocp.cpp): end matching waiting lock requests; ov is the
  * OVERLAPPED or NtLockFile's IO_STATUS_BLOCK */
 bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only)
@@ -835,13 +859,7 @@ bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only)
         return (!o || w->o == o) && (!ov || (w->ov ? (void *)w->ov : (void *)w->nt.io) == ov) && (!only || w->issuer == only_serial);
     };
     bool any = false;
-    std::vector<tt_flocks *> to_wake;
-    auto add_wake = [&](tt_flocks *l) {   /* l->mu held */
-        if (!l) return;
-        fl_kick(l);
-        for (tt_flocks *x : to_wake) if (x == l) return;
-        if (tt_flocks *w = fl_mark_wake(l)) to_wake.push_back(w);
-    };
+    FlWakeSet to_wake;
     pthread_mutex_lock(&flocks_wait_m);
     for (lk_wait *w : flocks_waits) {
         if (!matches(w)) continue;
@@ -849,7 +867,7 @@ bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only)
         if (!w->cancelled && !w->completing) {
             __atomic_store_n(&w->cancelled, true, __ATOMIC_RELEASE);
             any = true;
-            add_wake(w->l);
+            to_wake.add(w->l);
         }
     }
     if (!ov) {
@@ -859,13 +877,13 @@ bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only)
             if (!sw->cancelled) {
                 __atomic_store_n(&sw->cancelled, true, __ATOMIC_RELEASE);
                 any = true;
-                add_wake(sw->l);
+                to_wake.add(sw->l);
             }
         }
     }
     if (!to_wake.empty()) {
         pthread_mutex_unlock(&flocks_wait_m);
-        for (tt_flocks *l : to_wake) fl_wake_now(l);
+        to_wake.wake_all();
         pthread_mutex_lock(&flocks_wait_m);
     }
     auto has_inflight = [&]() {
@@ -888,7 +906,7 @@ bool tt_flocks_cancel_sync(uint64_t serial)
 {
     if (!serial || !__atomic_load_n(&flocks_nwaits, __ATOMIC_ACQUIRE)) return false;
     bool any = false;
-    std::vector<tt_flocks *> to_wake;
+    FlWakeSet to_wake;
     pthread_mutex_lock(&flocks_wait_m);
     for (sync_lk_wait *sw : flocks_sync_waits) {
         if (sw->issuer != serial) continue;
@@ -896,14 +914,11 @@ bool tt_flocks_cancel_sync(uint64_t serial)
         if (!sw->cancelled) {
             __atomic_store_n(&sw->cancelled, true, __ATOMIC_RELEASE);
             any = true;
-            fl_kick(sw->l);
-            bool seen = false;
-            for (tt_flocks *x : to_wake) if (x == sw->l) { seen = true; break; }
-            if (!seen) if (tt_flocks *w = fl_mark_wake(sw->l)) to_wake.push_back(w);
+            to_wake.add(sw->l);
         }
     }
     pthread_mutex_unlock(&flocks_wait_m);
-    for (tt_flocks *l : to_wake) fl_wake_now(l);
+    to_wake.wake_all();
     return any;
 }
 void tt_flocks_thread_gone(tt_thread *t)
