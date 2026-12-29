@@ -17,6 +17,7 @@
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
 #include "util/host_move.h"
+#include "util/keep_errno.h"
 #include "util/nosuspend.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
@@ -26,12 +27,13 @@
 #include <sys/ioctl.h>
 #include <linux/fs.h>
 #include <linux/magic.h>
-#include <set>
+#include <unordered_set>
 #include <unordered_map>
 #include <memory>
 #include <new>
 #include "util/dos_device.h"
 #include "util/traced.h"
+#include "util/try_alloc.h"
 #include "util/readdir.h"
 #include "util/unwind_undo.h"
 
@@ -46,6 +48,7 @@ static bool has_streams(const char *u, bool copying);
  * 0, or errno when the folder could not be read to its end: there may be more. */
 template <class F> static int each_stream(const char *base, F fn)
 {
+    tt::KeepErrno ke;
     const char *sl = strrchr(base, '/'), *name = sl ? sl + 1 : base;
     const std::string dir(base, (size_t)(name - base));
     DIR *d = *name ? opendir(sl ? dir.c_str() : ".") : nullptr;
@@ -320,6 +323,7 @@ static const char *in_prefix(const char *u);
 extern bool tt_really_in_prefix(const char *dir);   /* file.cpp */
 bool tt_ads_sidecar_ours(const char *path)
 {
+    tt::KeepErrno ke;
     struct stat st;
     if (lgetxattr(path, "user.titania.ads", nullptr, 0) >= 0) return true;
     if (lgetxattr(path, LEFT_XATTR, nullptr, 0) >= 0 && !lstat(path, &st) && !st.st_size) return true;   /* (with data: a kill after the exchange, then written to) */
@@ -439,6 +443,7 @@ void tt_streams_unlink(const char *base_unix)
 
 bool tt_mark_streams(const char *path)
 {
+    tt::KeepErrno ke;
     if (!setxattr(path, TT_STREAMS_XATTR, "1", 1, 0)) return true;
     struct stat st;   /* a read-only file takes no attribute: writable for this one call (bug: no mark, and DeleteFile left the stream) */
     if (errno != EACCES || stat(path, &st) || (st.st_mode & S_IWUSR) || chmod(path, (st.st_mode | S_IWUSR) & 07777)) return false;
@@ -454,6 +459,7 @@ bool tt_mark_streams(const char *path)
  * a removed one: their streams stay after a delete, as those of a file whose mark found no room on the disk. */
 static bool has_streams(const char *u, bool copying)
 {
+    tt::KeepErrno ke;
     if (tt_has_streams(u)) return true;
     const bool no_marks = errno == ENOTSUP;
     struct stat st;
@@ -461,10 +467,28 @@ static bool has_streams(const char *u, bool copying)
     if (no_marks || (!lstat(u, &st) && S_ISLNK(st.st_mode))) return true;   /* nothing here, and no link, can be marked: look each time */
     const char *sl = strrchr(u, '/'), *leaf = sl ? sl + 1 : u;
     const std::string dir = sl ? std::string(u, (size_t)(leaf - u)) : "./";
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static auto &read_before = *new std::set<std::pair<dev_t, ino_t>>;
+    struct DirIdHash {
+        size_t operator()(const std::pair<dev_t, ino_t> &k) const noexcept {
+            const uint64_t v[2] = { (uint64_t)k.first, (uint64_t)k.second };
+            return (size_t)tt_fnv1a_64(v, sizeof v);
+        }
+    };
+    static pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    static std::unordered_set<std::pair<dev_t, ino_t>, DirIdHash> *read_before = nullptr;
+    static uint32_t read_before_count = 0;
+    static uint64_t read_dirs_fast[256];
     if (stat(dir.c_str(), &st)) return true;
-    { tt::ScopedLock l(lock); if (read_before.count({ st.st_dev, st.st_ino })) return false; }
+    const uint64_t dk_words[2] = { (uint64_t)st.st_dev, (uint64_t)st.st_ino };
+    uint64_t dk = tt_fnv1a_64(dk_words, sizeof dk_words);
+    if (!dk) dk = 1;
+    if (__atomic_load_n(&read_dirs_fast[dk & 255u], __ATOMIC_RELAXED) == dk) return false;
+    if (__atomic_load_n(&read_before_count, __ATOMIC_ACQUIRE) > 0) {
+        tt::ScopedRdLock l(lock);
+        if (read_before && read_before->count({ st.st_dev, st.st_ino })) {
+            __atomic_store_n(&read_dirs_fast[dk & 255u], dk, __ATOMIC_RELAXED);
+            return false;
+        }
+    }
     DIR *d = opendir(dir.c_str());
     if (!d) return errno != EACCES;
     std::vector<std::string> with;   /* the names of files with streams, folded: a stream follows its file into another case */
@@ -482,7 +506,25 @@ static bool has_streams(const char *u, bool copying)
         if (errno) all = false;
     }
     closedir(d);
-    if (all) { tt::ScopedLock l(lock); read_before.insert({ st.st_dev, st.st_ino }); }
+    if (all) {
+        __atomic_store_n(&read_dirs_fast[dk & 255u], dk, __ATOMIC_RELAXED);
+        tt::ScopedWrLock l(lock);
+        if (!read_before) read_before = new (std::nothrow) std::unordered_set<std::pair<dev_t, ino_t>, DirIdHash>();
+        if (read_before && !read_before->count({ st.st_dev, st.st_ino })) {
+            size_t next_sz = read_before->size() + 1;
+            size_t bc = read_before->bucket_count();
+            size_t need = sizeof(std::pair<dev_t, ino_t>) + 64u;
+            bool ok = true;
+            if (next_sz >= bc) {
+                size_t grow_b = bc > 16u ? bc : 16u;
+                size_t bbytes = 0;
+                ok = tt::checked_mul(grow_b, (size_t)3u * sizeof(void *), &bbytes) &&
+                     tt::checked_add(need, bbytes, &need);
+            }
+            if (ok && tt::try_alloc_probe(need) && read_before->insert({ st.st_dev, st.st_ino }).second)
+                __atomic_fetch_add(&read_before_count, 1u, __ATOMIC_RELEASE);
+        }
+    }
     return !read || std::binary_search(with.begin(), with.end(), tt_name_fold(leaf, strlen(leaf)));
 }
 bool tt_file_may_have_streams(const char *u) { return has_streams(u, false); }
@@ -671,6 +713,7 @@ static DWORD check_trailing_dir(const char *p, const char *u, bool allow_dir_lin
 }
 static BOOL u8_DeleteFile(LPCSTR p)
 {
+    tt::KeepErrno ke;
     if (DWORD e = tt_device_error(p, TT_DEV_OPEN)) { tt_set_last_error(e); return FALSE; }
     if (has_trailing_sep(p)) {
         char *u = tt_win_to_unix(p);
@@ -713,6 +756,7 @@ void tt_dirwatch_root_removed(dev_t dev, ino_t ino);   /* dirwatch.cpp */
 
 static BOOL u8_RemoveDirectory(LPCSTR p)
 {
+    tt::KeepErrno ke;
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     if (DWORD e = tt_device_error(p, TT_DEV_OPEN)) { tt_set_last_error(e); return FALSE; }
@@ -764,6 +808,7 @@ static bool sd_denies_dir_write(const void *sa)
 }
 static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nullptr, std::string *out_unix = nullptr)   /* made: the new directory */
 {
+    tt::KeepErrno ke;
     tt_sa_copy own;   /* the check, what the directory keeps and its mode: one state of the program's descriptor */
     const DWORD refused = own.check(sa);
     if (refused && refused != 1314 && refused != 1307 /* ERROR_PRIVILEGE_NOT_HELD / ERROR_INVALID_OWNER: only for a new one (sweep190, q1440.exists.CreateDirectoryW.*) */) { tt_set_last_error(refused); return FALSE; }
@@ -838,6 +883,7 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nul
 }
 static BOOL u8_CreateDirectoryEx(LPCSTR t, LPCSTR p, const void *sa)
 {
+    tt::KeepErrno ke;
     if (!t) return u8_CreateDirectory(p, sa);
     if (!*t) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(t)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
@@ -944,6 +990,7 @@ static int device_attrs(const char *wpath)
 extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino, const char *path);   /* share.cpp */
 static DWORD u8_GetFileAttributes(LPCSTR p)
 {
+    tt::KeepErrno ke;
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
     if (is_pipe_root_path(p)) return FILE_ATTRIBUTE_DIRECTORY;
     if (is_raw_disk_device_path(p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_FILE_ATTRIBUTES; }
@@ -993,9 +1040,36 @@ DWORD tt_file_get_attrs_w(const WCHAR *p)
     return r;
 }
 static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { return tt_file_get_attrs_w(p); }
+/* Direct fd operations avoiding /proc/self/fd VFS walks; fall back only on EBADF (O_PATH fds). */
+static int fd_chmod(int fd, mode_t m)
+{
+    if (!fchmod(fd, m)) return 0;
+    if (errno != EBADF) return -1;
+    char p[32];
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    return chmod(p, m);
+}
+static bool fd_dos_get(int fd, tt_dos_attrib *d)
+{
+    errno = 0;
+    if (tt_dos_attrib_get(fd, d)) return true;
+    if (errno != EBADF) return false;
+    char p[32];
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    return tt_dos_attrib_get(p, d);
+}
+static int fd_dos_set(int fd, const tt_dos_attrib &d)
+{
+    if (!tt_dos_attrib_set(fd, d)) return 0;
+    if (errno != EBADF) return -1;
+    char p[32];
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    return tt_dos_attrib_set(p, d);
+}
 /* READONLY of a file, after the chmod: where that does nothing and says yes (ntfs-3g without "permissions") it is kept with the other attributes */
 void tt_readonly_attr(const char *u, bool ro)
 {
+    tt::KeepErrno ke;
     struct stat st;
     tt_dos_attrib d{ FILE_ATTRIBUTE_ARCHIVE };
     if (stat(u, &st) || !S_ISREG(st.st_mode) || (ro && !(st.st_mode & S_IWUSR))) return;
@@ -1008,32 +1082,39 @@ void tt_readonly_attr(const char *u, bool ro)
 }
 void tt_readonly_attr(int fd, bool ro)
 {
-    char p[32];
-    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
-    tt_readonly_attr(p, ro);
+    tt::KeepErrno ke;
+    struct stat st;
+    tt_dos_attrib d{ FILE_ATTRIBUTE_ARCHIVE };
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (ro && !(st.st_mode & S_IWUSR))) return;
+    fd_dos_get(fd, &d);
+    if (ro == (bool)(d.attrs & FILE_ATTRIBUTE_READONLY)) return;
+    d.attrs ^= FILE_ATTRIBUTE_READONLY;
+    fd_dos_set(fd, d);
+    extern void tt_dir_mark_dosattrib_fd(int fd);
+    tt_dir_mark_dosattrib_fd(fd);
 }
 /* The creation time of a file or folder that a program sets: 0 and -1 leave it. shortcut: where nothing keeps it (no extended attributes, a link
  * itself, a full disk) it is dropped as ever and the call says yes, until that hurts */
 void tt_fd_created_set(int fd, uint64_t ft)
 {
-    char p[32];
+    tt::KeepErrno ke;
     struct stat st;
     if (!ft || ft > INT64_MAX || fstat(fd, &st) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return;
-    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
     tt_dos_attrib d{ S_ISDIR(st.st_mode) ? 0u : (DWORD)FILE_ATTRIBUTE_ARCHIVE };
-    tt_dos_attrib_get(p, &d);
+    fd_dos_get(fd, &d);
     d.created = ft;
     const bool unlock = !(st.st_mode & S_IWUSR);   /* user.* attributes need write permission */
-    if (unlock && chmod(p, (st.st_mode | S_IWUSR) & 07777)) return;
-    tt_dos_attrib_set(p, d);
+    if (unlock && fd_chmod(fd, (st.st_mode | S_IWUSR) & 07777)) return;
+    fd_dos_set(fd, d);
     extern void tt_dir_mark_dosattrib_fd(int fd);
     tt_dir_mark_dosattrib_fd(fd);
-    if (unlock) chmod(p, st.st_mode & 07777);
+    if (unlock) fd_chmod(fd, st.st_mode & 07777);
 }
 /* READONLY: the write bits of files (directories keep it as an attribute, as Windows only shows it);
  * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. u: the host path (st: its stat), 0 or the Win32 error */
 static DWORD set_host_attrs(const char *u, const struct stat &st, DWORD a)
 {
+    tt::KeepErrno ke;
     if (a == 0x80) a = 0;
     bool dir = S_ISDIR(st.st_mode);
     /* the attribute first: user.* xattrs of a file need write permission, which READONLY takes away */
@@ -1056,13 +1137,30 @@ static DWORD set_host_attrs(const char *u, const struct stat &st, DWORD a)
 /* by descriptor: whatever the file is called */
 DWORD tt_fd_attrs_set(int fd, DWORD a)
 {
-    char p[32];
+    tt::KeepErrno ke;
     struct stat st;
-    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
-    return fstat(fd, &st) ? tt_errno_to_win(errno) : set_host_attrs(p, st, a);
+    if (fstat(fd, &st)) return tt_errno_to_win(errno);
+    if (a == 0x80) a = 0;
+    bool dir = S_ISDIR(st.st_mode);
+    mode_t m = dir ? st.st_mode : (a & FILE_ATTRIBUTE_READONLY) ? st.st_mode & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH) : st.st_mode | S_IWUSR;
+    bool unlock = !dir && !(st.st_mode & S_IWUSR);
+    if (unlock && fd_chmod(fd, (st.st_mode | S_IWUSR) & 07777)) return tt_errno_to_win(errno);
+    tt_dos_attrib d;
+    fd_dos_get(fd, &d);
+    d.attrs = (d.attrs & 0x200) | (a & (DOSATTRIB_STORED | (dir ? FILE_ATTRIBUTE_READONLY : 0)));
+    int xe = fd_dos_set(fd, d) ? errno : 0;
+    if (!xe) {
+        extern void tt_dir_mark_dosattrib_fd(int fd);
+        tt_dir_mark_dosattrib_fd(fd);
+    }
+    if ((m != st.st_mode || unlock) && fd_chmod(fd, m & 07777)) return tt_errno_to_win(errno);
+    if (!dir && (a & FILE_ATTRIBUTE_READONLY)) tt_readonly_attr(fd, true);
+    if (xe && xe != ENOTSUP && xe != EPERM) return tt_errno_to_win(xe);
+    return 0;
 }
 static BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
 {
+    tt::KeepErrno ke;
     if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     if (DWORD e = tt_device_error(p, TT_DEV_ATTRS)) { tt_set_last_error(e); return FALSE; }
     char *u = nullptr;
@@ -1101,6 +1199,7 @@ static WINAPI BOOL tt_SetFileAttributesW(LPCWSTR p, DWORD a) { return tt_set_fil
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD nFileSizeHigh, nFileSizeLow; } WIN32_FILE_ATTRIBUTE_DATA;
 static BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
 {
+    tt::KeepErrno ke;
     if (lvl != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (is_pipe_root_path(p)) {
@@ -1175,6 +1274,7 @@ static std::string pfr_make_nt_path(const char *p)
 extern int tt_sync_folder(const char *path);   /* process_env.cpp */
 static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 {
+    tt::KeepErrno ke;
     if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     DWORD onto = b ? tt_device_error(b, TT_DEV_ONTO) : 0;   /* (after the source: a missing one is the first error; with DELAY_UNTIL_REBOOT before it) */
     if (DWORD e = onto && (flags & 4) ? 0 : tt_device_error(a, TT_DEV_OPEN)) { tt_set_last_error(e); return FALSE; }
@@ -1367,6 +1467,7 @@ static DWORD replaced_stream_error(LPCSTR replaced, LPCSTR replacement, DWORD e)
  * fails with ERROR_SHARING_VIOLATION. The backup name is looked at only then. */
 static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
 {
+    tt::KeepErrno ke;
     (void)x; (void)y;
     if (!replaced || !replacement || (flags & ~7u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char *ud = nullptr, *us = nullptr, *ub = nullptr;
@@ -1759,6 +1860,7 @@ static std::string full_path_str(const char *in);
 static pthread_mutex_t set_cwd_lock = PTHREAD_MUTEX_INITIALIZER;   /* the host's directory and the string for it change together; only who changes them waits here */
 static BOOL u8_SetCurrentDirectory(LPCSTR p)
 {
+    tt::KeepErrno ke;
     if (!p || !*p) { tt_set_last_error(p ? ERROR_INVALID_NAME : ERROR_INVALID_PARAMETER); return FALSE; }
     char root[4] = {};
     if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '\0') {
@@ -2087,6 +2189,7 @@ static bool long_paths_enabled(void)
 }
 static bool resolve_long_or_short_u8(const char *p, size_t wlen, bool want_short, std::string *resolved, bool allow_long)
 {
+    tt::KeepErrno ke;
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (!*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return false; }
@@ -2362,6 +2465,7 @@ static bool full_path_w(LPCWSTR p, std::u16string &out)
 }
 static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
 {
+    tt::KeepErrno ke;
     std::u16string cur_s;
     if (!r) {
         if (!cur_dir_w(cur_s)) return 0;   /* DRIVE_UNKNOWN */
@@ -2413,6 +2517,7 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
 static WINAPI UINT tt_GetDriveTypeA(LPCSTR r) { WCHAR *w = r ? tt_a2w(r, -1, tt_file_cp()) : NULL; UINT t = tt_GetDriveTypeW(w); free(w); return t; }
 static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG *total, ULONGLONG *free_)
 {
+    tt::KeepErrno ke;
     if (p && !p[0]) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     char *a = tt_w2u(p ? p : (LPCWSTR)u"C:\\", -1); char *u = a ? tt_win_to_unix(a) : nullptr; free(a);
     if (!u) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
@@ -2439,6 +2544,7 @@ typedef struct {
 } DISK_SPACE_INFORMATION_;
 static WINAPI LONG tt_GetDiskSpaceInformationW(LPCWSTR p, DISK_SPACE_INFORMATION_ *info)
 {
+    tt::KeepErrno ke;
     if (!info) return (LONG)0xD000000Du;   /* HRESULT_FROM_NT(STATUS_INVALID_PARAMETER) */
     char *u = nullptr;
     if (!p) {
@@ -2589,6 +2695,7 @@ static __attribute__((noinline)) DWORD drive_serial(int d)
 }
 static WINAPI BOOL tt_GetVolumeInformationW(LPCWSTR r, LPWSTR name, DWORD nl, DWORD *serial, DWORD *maxc, DWORD *flags, LPWSTR fs, DWORD fl)
 {
+    tt::KeepErrno ke;
     int d;
     if (!tt_volume_root(r, &d)) return FALSE;
     extern bool tt_lookup_custom_vol_label(const char *root_path, std::u16string &label_out);
@@ -2660,6 +2767,7 @@ bool tt_dir_case_alias(const char *dir, const struct dirent *e)
  * rename it (".nfs" and 24, ".fuse_hidden" and 16 or more hexadecimal digits) until it is closed. */
 bool tt_dir_hides(const char *dir, const struct dirent *e)
 {
+    tt::KeepErrno ke;
     if (e->d_name[0] == '.' && (e->d_name[1] == 'n' || e->d_name[1] == 'f')) {
         const bool nfs = !strncmp(e->d_name, ".nfs", 4);
         const char *digits = nfs ? e->d_name + 4 : !strncmp(e->d_name, ".fuse_hidden", 12) ? e->d_name + 12 : "";
@@ -2679,6 +2787,7 @@ bool tt_dir_hides(const char *dir, const struct dirent *e)
  * so a literal-name lookup there would report the caller's casing instead of the on-disk one Windows shows */
 bool tt_dir_case_exact(int dfd)
 {
+    tt::KeepErrno ke;
     struct statfs sf;
     if (dfd < 0 || fstatfs(dfd, &sf)) return false;
     switch ((unsigned long)sf.f_type) {
@@ -3456,6 +3565,7 @@ static HANDLE find_handle(tt_object *o)
 }
 static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
 {
+    tt::KeepErrno ke;
     if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     tt::AU u8pat(pat, tt_file_cp());
@@ -3499,6 +3609,7 @@ static __attribute__((noinline, cold)) void log_fff_match(const char *pat, const
 }
 static HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const void *caller)
 {
+    tt::KeepErrno ke;
     if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     tt::U8 u8pat(pat);
@@ -3560,6 +3671,7 @@ static WINAPI HANDLE tt_FindFirstFileExA(LPCSTR pat, int lvl, WIN32_FIND_DATAA *
 }
 static WINAPI BOOL tt_FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd)
 {
+    tt::KeepErrno ke;
     if (h == FIND_DEVICE_HANDLE) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -3571,6 +3683,7 @@ static WINAPI BOOL tt_FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd)
 }
 static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
 {
+    tt::KeepErrno ke;
     if (h == FIND_DEVICE_HANDLE) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -3627,6 +3740,7 @@ static void fill_stream_data(WIN32_FIND_STREAM_DATA_ *d, LONGLONG sz, const std:
 
 static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DWORD flags)
 {
+    tt::KeepErrno ke;
     if (level != 0 /* FindStreamInfoStandard */ || flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     size_t len = 0;

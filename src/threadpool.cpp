@@ -22,6 +22,7 @@
 #include "util/retire_obj.h"
 #include "util/rwlock.h"
 #include "util/stack_sizes.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <fcntl.h>
@@ -1468,7 +1469,7 @@ static void tp_free_stale(stale_handle *s)
     while (s) { auto *n = s->next; delete s; s = n; }
 }
 struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline = INT64_MAX, due_ft = 0;   /* wq_lock; due_ft: an absolute timeout */
-                    uint64_t id = 0; waiter *wt = nullptr; tt_io_threads arming; bool dead = false; uint8_t kind = 0;   /* kind: give_back */
+                    uint64_t id = 0; waiter *wt = nullptr; tt_io_threads arming; uint32_t arming_waiters = 0; bool dead = false; uint8_t kind = 0;   /* kind: give_back */
                     bool repeat = false; DWORD repeat_ms = 0xFFFFFFFF;   /* registered waits: re-armed by the waiter */
                     bool in_waiter = false; stale_handle *stale_node = nullptr; };   /* WT_EXECUTEINWAITTHREAD: the waiter runs it, its waits' callbacks one by one */
 /* what a satisfied wait took from its object, to give back when nobody gets the callback */
@@ -1482,6 +1483,7 @@ pthread_mutex_t wq_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t wq_spawn_cv = PTHREAD_COND_INITIALIZER;
 pthread_cond_t wq_fence_cv = PTHREAD_COND_INITIALIZER;   /* a waiter that somebody fences left its wait */
 bool waiter_spawning = false;     /* wq_lock: serializes CreateThread without holding wq_lock */
+uint32_t wq_spawn_waiters = 0;    /* wq_lock: threads sleeping on waiter_spawning */
 std::vector<waiter *> *waiters;   /* wq_lock */
 uint64_t wait_seq;                /* wq_lock: arm ids (a fired snapshot entry is matched by id, never by pointer) */
 typedef BOOL (WINAPI *DupHandle_fn)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
@@ -1723,6 +1725,19 @@ void waiter_start(waiter *t)
     tt::ScopedLock l(wq_lock);
     t->started = false;
 }
+static void wait_arming_out_locked(wait_state *w)
+{
+    w->arming.drop_ended([](pid_t) {});
+    if (w->arming.idle()) return;
+    w->arming_waiters++;
+    w->arming.wait_out(&wq_spawn_cv, &wq_lock);
+    w->arming_waiters--;
+}
+static inline void wait_arming_leave_locked(wait_state *w)
+{
+    w->arming.leave(tt_current()->tid);
+    if (w->arming.idle() && w->arming_waiters) pthread_cond_broadcast(&wq_spawn_cv);
+}
 /* arm: arms w (h: the duplicate it now owns, or null: only the deadline fires) unless it is closed; otherwise
  * disarms it. Returns whether it was armed. */
 bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = INT64_MAX, uint8_t kind = GB_NONE, int64_t due_ft = 0, tt::ObjRetireGuard *h_guard = nullptr, bool *handed_out = nullptr)
@@ -1752,7 +1767,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
         waiter *fence = waiter_remove_locked(w);
         w->id = ++wait_seq;   /* invalidate any in-flight synchronous probe after snapshot check */
         waiter_fence_locked(fence, fence_undo);
-        w->arming.wait_out(&wq_spawn_cv, &wq_lock);
+        wait_arming_out_locked(w);
         pthread_mutex_unlock(&wq_lock);
         drop_local();
         return was;
@@ -1785,23 +1800,20 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
         pthread_mutex_lock(&wq_lock);
         if (w->dead || w->id != my_id) {
             if (fired_now && res != WAIT_TIMEOUT) give_back_signal(h, kind, res == WAIT_ABANDONED_0);
-            w->arming.leave(tt_current()->tid);
-            if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
+            wait_arming_leave_locked(w);
             pthread_mutex_unlock(&wq_lock);
             drop_local();
             return was;
         }
         if (fired_now) {
             __atomic_fetch_add(&w->owner.state, ST_Q_ONE, __ATOMIC_ACQ_REL);
-            w->arming.leave(tt_current()->tid);
-            if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
+            wait_arming_leave_locked(w);
             pthread_mutex_unlock(&wq_lock);
             drop_local();
             submit(&w->owner, (void *)(uintptr_t)res, nullptr, true);
             return was;
         }
-        w->arming.leave(tt_current()->tid);
-        if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
+        wait_arming_leave_locked(w);
         was = was || (w->wt != nullptr);
     }
     if (!waiters) waiters = new (std::nothrow) std::vector<waiter *>();
@@ -1828,7 +1840,9 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 if (t) break;
                 if (waiter_spawning) {
                     if (tt_process_only_exiter()) break;
+                    wq_spawn_waiters++;
                     tt_cond_wait_look(&wq_spawn_cv, &wq_lock);
+                    wq_spawn_waiters--;
                     if (w->dead || tt_process_only_exiter()) break;
                     continue;
                 }
@@ -1848,11 +1862,10 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 waiter_spawning = false;
                 tt_nosuspend_leave();
                 if (!wake) {
-                    pthread_cond_broadcast(&wq_spawn_cv);
+                    if (wq_spawn_waiters) pthread_cond_broadcast(&wq_spawn_cv);
                     was = was || (w->wt != nullptr);
                     waiter_fence_locked(waiter_remove_locked(w), fence_undo);
-                    w->arming.leave(tt_current()->tid);
-                    if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
+                    wait_arming_leave_locked(w);
                     pthread_mutex_unlock(&wq_lock);
                     delete nt;
                     drop_local();
@@ -1860,21 +1873,19 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 }
                 nt->registered = true;
                 waiters->push_back(nt);
-                pthread_cond_broadcast(&wq_spawn_cv);
+                if (wq_spawn_waiters) pthread_cond_broadcast(&wq_spawn_cv);
                 t = nt;
                 break;
             }
             if (w->dead || !t) {
                 was = was || (w->wt != nullptr);
                 waiter_fence_locked(waiter_remove_locked(w), fence_undo);
-                w->arming.leave(tt_current()->tid);
-                if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
+                wait_arming_leave_locked(w);
                 pthread_mutex_unlock(&wq_lock);
                 drop_local();
                 return was;
             }
-            w->arming.leave(tt_current()->tid);
-            if (w->arming.idle()) pthread_cond_broadcast(&wq_spawn_cv);
+            wait_arming_leave_locked(w);
             was = was || (w->wt != nullptr);
             if (w->wt) fence = waiter_remove_locked(w);
         }
@@ -1901,7 +1912,7 @@ void wait_shutdown(wait_state *w)
     tt::UnwindUndo fence_undo(nullptr, waiter_fence_undo, /*at_end=*/true);
     pthread_mutex_lock(&wq_lock);
     w->dead = true;
-    w->arming.wait_out(&wq_spawn_cv, &wq_lock);
+    wait_arming_out_locked(w);
     waiter_fence_locked(waiter_remove_locked(w), fence_undo);
     pthread_mutex_unlock(&wq_lock);
 }
@@ -2671,6 +2682,17 @@ static DWORD io_bind(HANDLE h, io_binding b, uint64_t *id_out)
         tt::ScopedWrLock wl(sh.lock);
         if (!sh.bindings) sh.bindings = new (std::nothrow) std::unordered_map<uint64_t, io_binding>();
         if (!sh.bindings) return ERROR_NOT_ENOUGH_MEMORY;
+        size_t next_sz = sh.bindings->size() + 1;
+        size_t bc = sh.bindings->bucket_count();
+        size_t need = sizeof(std::pair<const uint64_t, io_binding>) + 64u;
+        if (next_sz >= bc) {
+            size_t grow_b = bc > 16u ? bc : 16u;
+            size_t bbytes = 0;
+            if (!tt::checked_mul(grow_b, (size_t)3u * sizeof(void *), &bbytes) ||
+                !tt::checked_add(need, bbytes, &need))
+                return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        if (!tt::try_alloc_probe(need)) return ERROR_NOT_ENOUGH_MEMORY;
         (*sh.bindings)[id] = b;   /* before the bind: a completion may come at once */
     }
     DWORD err = tt_iocp_bind(h, port, (ULONG_PTR)id);

@@ -21838,3 +21838,8 @@ src/hbroker.cpp                       ^test_h35_p2_perf_abi_mix_1440\b
 src/ninput.cpp                        ^test_h35_p2_perf_abi_mix_1440\b
 src/url_dll.cpp                       ^test_h35_p2_perf_abi_mix_1440\b
 tests/test_h35_p2_perf_abi_mix_1440.c ^test_h35_p2_perf_abi_mix_1440\b
+# test_h35_p1_sch_tp_fp_1440: H35-PERF-02 schannel scratch+0-spill, H34-CONT-09 threadpool wait, H34-ABI-04/H36-ABI-05/H34-CONT-15/H34-PERF-16 file_path
+src/schannel.cpp                      ^test_h35_p1_sch_tp_fp_1440\b
+src/threadpool.cpp                    ^test_h35_p1_sch_tp_fp_1440\b
+src/file_path.cpp                     ^test_h35_p1_sch_tp_fp_1440\b
+tests/test_h35_p1_sch_tp_fp_1440.c    ^test_h35_p1_sch_tp_fp_1440\b
