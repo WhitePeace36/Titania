@@ -1097,20 +1097,25 @@ static bool dp8net_try_addref(DP8NetObj *obj)
 static void dp8_host_unregister_locked(DP8NetObj *obj)
 {
     obj->session_host = nullptr;
-    for (size_t i = 0; i < g_dp8_hosts.size(); ) {
+    size_t out = 0;
+    for (size_t i = 0; i < g_dp8_hosts.size(); i++) {
         if (g_dp8_hosts[i].owner == obj) {
             for (auto &kv : g_dp8_hosts[i].peers) {
                 if (kv.second && kv.second != obj) kv.second->session_host = nullptr;
             }
-            g_dp8_hosts.erase(g_dp8_hosts.begin() + (ptrdiff_t)i);
-        } else {
-            for (auto it = g_dp8_hosts[i].peers.begin(); it != g_dp8_hosts[i].peers.end(); ) {
-                if (it->second == obj) it = g_dp8_hosts[i].peers.erase(it);
-                else ++it;
-            }
-            i++;
+            continue;
         }
+        for (auto it = g_dp8_hosts[i].peers.begin(); it != g_dp8_hosts[i].peers.end(); ) {
+            if (it->second == obj) it = g_dp8_hosts[i].peers.erase(it);
+            else ++it;
+        }
+        if (out != i) {
+            g_dp8_hosts[out] = std::move(g_dp8_hosts[i]);
+            g_dp8_hosts[out].app_desc.fixup();
+        }
+        out++;
     }
+    g_dp8_hosts.resize(out);
 }
 
 static void dp8_host_unregister(DP8NetObj *obj)
@@ -2082,10 +2087,8 @@ static HRESULT WINAPI dp8lob_UnregProg(DP8LobbyObj *s, GUID *pguid, DWORD)
     GUID g = {};
     memcpy(&g, pguid, sizeof(g));
     tt::ScopedLock pl(g_dp8_prog_mtx);
-    for (size_t i = 0; i < g_dp8_progs.size(); ) {
-        if (tt_guid_eq(g_dp8_progs[i].guid, g)) g_dp8_progs.erase(g_dp8_progs.begin() + (ptrdiff_t)i);
-        else ++i;
-    }
+    g_dp8_progs.erase(std::remove_if(g_dp8_progs.begin(), g_dp8_progs.end(),
+        [&](const DP8ProgReg &e) { return tt_guid_eq(e.guid, g); }), g_dp8_progs.end());
     return DPN_OK_;
 }
 static HRESULT WINAPI dp8lob_Send(DP8LobbyObj *s, DWORD, BYTE *, DWORD, DWORD) { tt::ScopedLock l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
@@ -2341,6 +2344,13 @@ struct DP4Obj {
                 enum_running.store(false, std::memory_order_release);
         }
     }
+    static void signal_wake_pipe(int fd) {
+        if (fd < 0) return;
+        char b = 1;
+        ssize_t r;
+        do { r = write(fd, &b, 1); } while (r < 0 && errno == EINTR);
+        (void)r;
+    }
     void stop_recv_thread() {
         pthread_t th = {};
         bool join = false;
@@ -2348,11 +2358,7 @@ struct DP4Obj {
         {
             tt::ScopedLock rl(recv_mtx);
             recv_stop.store(true, std::memory_order_release);
-            if (wake_pipe[1] >= 0) {
-                char b = 1;
-                ssize_t r = write(wake_pipe[1], &b, 1);
-                (void)r;
-            }
+            signal_wake_pipe(wake_pipe[1]);
             while (recv_joining && !tt_process_only_exiter()) tt_cond_wait_look(&recv_cv, &recv_mtx);
             if (recv_joining) return;
             if (recv_thread_valid) {
@@ -4020,7 +4026,11 @@ static void *dp4_recv_worker(void *vp)
         if (wake_fd >= 0) {
             if (pfds[idx].revents & POLLIN) {
                 char tmp[64];
-                while (read(wake_fd, tmp, sizeof(tmp)) > 0) {}
+                for (;;) {
+                    ssize_t r = read(wake_fd, tmp, sizeof(tmp));
+                    if (r > 0 || (r < 0 && errno == EINTR)) continue;
+                    break;
+                }
             }
             idx++;
         }
@@ -4044,21 +4054,22 @@ static void *dp4_recv_worker(void *vp)
             }
             idx++;
         }
-        for (size_t i = peer_base; i < pfds.size();) {
-            size_t pi = i - peer_base;
-            if (pi >= peers.size()) break;
-            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+        size_t polled_peers = std::min(peers.size(), pfds.size() - peer_base);
+        size_t out_pi = 0;
+        for (size_t pi = 0; pi < polled_peers; pi++) {
+            if (pfds[peer_base + pi].revents & (POLLIN | POLLHUP | POLLERR)) {
                 std::vector<uint8_t> frame;
                 if (!dp4_recv_framed(peers[pi], frame, 500)) {
                     close(peers[pi]);
-                    peers.erase(peers.begin() + (long)pi);
-                    pfds.erase(pfds.begin() + (long)i);
                     continue;
                 }
                 dp4_handle_tcp_frame(s, frame);
             }
-            i++;
+            peers[out_pi++] = peers[pi];
         }
+        for (size_t pi = polled_peers; pi < peers.size(); pi++)
+            peers[out_pi++] = peers[pi];
+        peers.resize(out_pi);
     }
     for (int fd : peers) if (fd >= 0) close(fd);
     return nullptr;
@@ -4078,7 +4089,8 @@ static bool dp4_recv_from_peers_or_accept(int listen_fd, std::vector<int> &peers
         if (pr < 0) break;
         if (pr == 0) continue;
         if (listen_fd >= 0 && (pfds[0].revents & POLLIN)) {
-            int nfd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+            int nfd;
+            do { nfd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); } while (nfd < 0 && errno == EINTR);
             if (nfd >= 0) peers.push_back(nfd);
             continue;
         }
@@ -4087,7 +4099,8 @@ static bool dp4_recv_from_peers_or_accept(int listen_fd, std::vector<int> &peers
             if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
                 if (dp4_recv_framed(peers[pi], out, (int)std::max<int64_t>(rem, 200))) return true;
                 close(peers[pi]);
-                peers.erase(peers.begin() + (long)pi);
+                peers[pi] = peers.back();
+                peers.pop_back();
                 break;
             }
         }
@@ -4313,11 +4326,7 @@ static HRESULT dp4_open_join_wire(DP4Obj *s, const DP4Obj::CachedSession &cs, co
             }
             if (s->recv_thread_valid) {
                 s->recv_stop.store(true, std::memory_order_release);
-                if (s->wake_pipe[1] >= 0) {
-                    char b = 1;
-                    ssize_t r = write(s->wake_pipe[1], &b, 1);
-                    (void)r;
-                }
+                DP4Obj::signal_wake_pipe(s->wake_pipe[1]);
                 old_th = s->recv_thread;
                 s->recv_thread_valid = false;
                 s->recv_joining = true;

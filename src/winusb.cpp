@@ -268,7 +268,8 @@ void *winusb_reaper(void *arg)
                     WinUsbOp *hit = (WinUsbOp *)reaped->usercontext;
                     for (size_t i = 0; i < a->ops.size(); i++) {
                         if (a->ops[i] == hit) {
-                            a->ops.erase(a->ops.begin() + (ptrdiff_t)i);
+                            a->ops[i] = a->ops.back();
+                            a->ops.pop_back();
                             a->done.push_back(hit);
                             break;
                         }
@@ -452,8 +453,8 @@ BOOL submit_sync_interrupt(void *iface, UCHAR pipe_id, bool is_in, UCHAR *buf, U
         int r = usbfs_ioctl(fd, USBDEVFS_SUBMITURB, &op->urb);
         int e = errno;
         if (r < 0) {
-            for (size_t i = 0; i < async->ops.size(); i++) {
-                if (async->ops[i] == op) { async->ops.erase(async->ops.begin() + (ptrdiff_t)i); break; }
+            for (size_t i = async->ops.size(); i-- > 0; ) {
+                if (async->ops[i] == op) { async->ops[i] = async->ops.back(); async->ops.pop_back(); break; }
             }
             lk.unlock();
             delete op;
@@ -590,8 +591,8 @@ BOOL submit_async(void *iface, UCHAR pipe_id, bool is_in, bool is_ctrl, const WI
     int r = usbfs_ioctl(fd, USBDEVFS_SUBMITURB, &op->urb);
     int e = errno;
     if (r < 0) {
-        for (size_t i = 0; i < async->ops.size(); i++) {
-            if (async->ops[i] == op) { async->ops.erase(async->ops.begin() + (ptrdiff_t)i); break; }
+        for (size_t i = async->ops.size(); i-- > 0; ) {
+            if (async->ops[i] == op) { async->ops[i] = async->ops.back(); async->ops.pop_back(); break; }
         }
         (void)tt_poke<true>(&ovp->Internal, (ULONG_PTR)0xC0000001u);
         pthread_mutex_unlock(&async->mu);

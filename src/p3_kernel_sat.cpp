@@ -2157,13 +2157,12 @@ public:
         LONG deleted = 0;
         {
             tt::ScopedLock lk(mu_);
-            auto it = snapshots_.begin();
-            while (it != snapshots_.end()) {
-                bool match = (eSourceObjectType == 3 /* VSS_OBJECT_SNAPSHOT */ && tt_guid_eq(it->id, SourceObjectId)) ||
-                             (eSourceObjectType == 2 /* VSS_OBJECT_SNAPSHOT_SET */ && tt_guid_eq(it->set_id, SourceObjectId));
-                if (match) { it = snapshots_.erase(it); ++deleted; }
-                else ++it;
-            }
+            size_t before = snapshots_.size();
+            snapshots_.erase(std::remove_if(snapshots_.begin(), snapshots_.end(), [&](const VssSnapEntry &e) {
+                return (eSourceObjectType == 3 /* VSS_OBJECT_SNAPSHOT */ && tt_guid_eq(e.id, SourceObjectId)) ||
+                       (eSourceObjectType == 2 /* VSS_OBJECT_SNAPSHOT_SET */ && tt_guid_eq(e.set_id, SourceObjectId));
+            }), snapshots_.end());
+            deleted = (LONG)(before - snapshots_.size());
         }
         *plDeletedSnapshots = deleted;
         return deleted > 0 ? S_OK : VSS_E_OBJECT_NOT_FOUND_;

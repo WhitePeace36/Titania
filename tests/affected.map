@@ -22301,3 +22301,9 @@ src/marshal.cpp                      ^test_h46_p1_com_dcomp_mar_1440\b
 src/dcomp.cpp                        ^test_h46_p1_com_dcomp_mar_1440\b
 src/dcomp_animator.inc               ^test_h46_p1_com_dcomp_mar_1440\b
 tests/test_h46_p1_com_dcomp_mar_1440.c ^test_h46_p1_com_dcomp_mar_1440\b
+
+# test_h34_p1_cio05_08_1440: Bug Hunt 34 P1 H34-CIO-05 + P2 H34-CIO-08 + P2 H34-SC-07 (dplay, winusb, p3_kernel_sat)
+src/dplay.cpp                         ^test_h34_p1_cio05_08_1440\b
+src/winusb.cpp                        ^test_h34_p1_cio05_08_1440\b
+src/p3_kernel_sat.cpp                 ^test_h34_p1_cio05_08_1440\b
+tests/test_h34_p1_cio05_08_1440.c     ^test_h34_p1_cio05_08_1440\b
