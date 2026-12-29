@@ -61,6 +61,7 @@ extern bool tt_proc_alive(pid_t pid, uint64_t start);
 extern bool tt_pid_alive(pid_t pid);
 extern const char *tt_rt_dir(void);
 extern uint64_t tt_pidns_id(void);
+std::atomic<uint64_t> tt_cursoricon_epoch_val{ 1 };
 
 namespace {
 constexpr DWORD ERROR_INVALID_CURSOR_HANDLE_ = 1402, ERROR_INVALID_ICON_HANDLE_ = 1414, ERROR_RESOURCE_NAME_NOT_FOUND_ = 1814,
@@ -161,7 +162,7 @@ pthread_rwlock_t icons_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::vector<icon_obj *> icons;                /* handle = my_icon_base + 4 * index */
 std::vector<uint32_t> icon_free_slots;        /* O(1) free-list under icons_lock */
 uint64_t icon_next_gen = 0;                   /* under icons_lock: monotonic generation across slot reuse */
-std::atomic<uint64_t> icon_epoch{ 1 };        /* bumped on add/destroy so SetCursor skips locking when unchanged */
+auto &icon_epoch = tt_cursoricon_epoch_val;   /* bumped on add/destroy so SetCursor skips locking when unchanged */
 constexpr uintptr_t ICON_BASE = 0x00E00000;
 constexpr uintptr_t ICON_STRIDE = 0x8000;     /* 8192 concurrent icons/cursors per process */
 constexpr uintptr_t ICON_MAX_END = 0x40000000u; /* >32k simultaneous live processes in 32-bit handle space */

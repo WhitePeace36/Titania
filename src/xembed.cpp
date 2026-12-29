@@ -35,6 +35,7 @@ extern int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent);
 extern int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n);
 extern bool tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *layers);   /* user32_ext.cpp */
 extern uint32_t tt_hbroker_window_focus(pid_t pid, uint32_t hwnd);
+uint32_t tt_xembed_pointer_in_flag = 0;
 
 namespace {
 struct sbuf { int fd; uint32_t *px; int w, h; uint32_t id; bool busy, live; RECT pend; bool pend_on; bool req; bool argb; };   /* req: asked for, no answer yet */
@@ -66,6 +67,7 @@ std::vector<client *> clients;   /* live ones; closed clients are leaked (the re
 int nclients;
 int nsubs;                       /* windows in all clients' subs (read without the lock) */
 client *pointer_in;              /* the pointer is over this E (input came, no XE_LEAVE yet) */
+inline void set_pointer_in(client *c) { pointer_in = c; __atomic_store_n(&tt_xembed_pointer_in_flag, c != NULL ? 1u : 0u, __ATOMIC_RELEASE); }
 
 void add_rect(RECT &u, bool &on, const RECT &r)
 {
@@ -161,7 +163,7 @@ void close_client(client *c)
     pthread_mutex_unlock(&c->lock);
     tt::ScopedLock l(clients_lock);
     for (size_t i = 0; i < clients.size(); i++) if (clients[i] == c) { clients.erase(clients.begin() + (long)i); nclients = (int)clients.size(); break; }
-    if (pointer_in == c) pointer_in = NULL;
+    if (pointer_in == c) set_pointer_in(NULL);
 }
 
 void *reader(void *arg)
@@ -222,11 +224,11 @@ void *reader(void *arg)
             break;
         }
         case XE_MOUSE: case XE_KEY:
-            if (m.op == XE_MOUSE) { tt::ScopedLock l(clients_lock); pointer_in = c; }
+            if (m.op == XE_MOUSE) { tt::ScopedLock l(clients_lock); set_pointer_in(c); }
             tt_user_xembed_input(c->e, &m);
             break;
         case XE_LEAVE:
-            { tt::ScopedLock l(clients_lock); if (pointer_in == c) pointer_in = NULL; }
+            { tt::ScopedLock l(clients_lock); if (pointer_in == c) set_pointer_in(NULL); }
             tt_user_xembed_input(c->e, &m);
             break;
         case XE_KILLFOCUS:

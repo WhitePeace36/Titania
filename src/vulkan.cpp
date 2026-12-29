@@ -26,12 +26,14 @@
 #include "util/code_ptr.h"
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
+#include "util/open_eintr.h"
 #include "util/try_alloc.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
 #include <deque>
 #include <new>
+#include <optional>
 #include <string>
 #include <sys/mman.h>
 #include <tuple>
@@ -3181,6 +3183,19 @@ struct ext_export_meta {
     std::shared_ptr<kmt_sync_obj> sw_sync;
 };
 static uint32_t sw_sem_count = 0;
+static uint64_t sw_sem_bloom = 0;
+static inline uint64_t sw_sem_bloom_bits(uint64_t h)
+{
+    uint64_t x = h * 0x9e3779b97f4a7c15ull;
+    x ^= x >> 33;
+    return (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
+}
+static inline bool sw_sem_bloom_may_match(uint64_t bloom, uint64_t h)
+{
+    if (!bloom) return false;
+    uint64_t bits = sw_sem_bloom_bits(h);
+    return (bloom & bits) == bits;
+}
 static HANDLE ext_alloc_dup_nt(tt_object *obj, DWORD access, bool inherit)
 {
     HANDLE h = tt_handle_alloc_counted(obj, access, inherit, /*counted=*/true);
@@ -3355,7 +3370,14 @@ static bool ext_transfer_kmt_locked(std::unordered_map<ext_obj_key, ext_export_m
 static void ext_sync_sw_sem_count_locked(const std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash> *sm)
 {
     uint32_t n = 0;
-    for (const auto &kv : *sm) if (kv.second.sw_sync) n++;
+    uint64_t bloom = 0;
+    for (const auto &kv : *sm) {
+        if (kv.second.sw_sync) {
+            n++;
+            bloom |= sw_sem_bloom_bits(kv.first.handle);
+        }
+    }
+    __atomic_store_n(&sw_sem_bloom, bloom, __ATOMIC_RELEASE);
     __atomic_store_n(&sw_sem_count, n, __ATOMIC_RELEASE);
 }
 
@@ -5271,7 +5293,8 @@ static std::shared_ptr<kmt_sync_obj> ext_lookup_sw_sync_locked(VkDevice dev, VkS
 
 static VkResult vk_wrap_get_sem_counter(PFN_vkGetSemaphoreCounterValue fn, VkDevice dev, VkSemaphore sem, uint64_t *pValue)
 {
-    if (__builtin_expect(__atomic_load_n(&sw_sem_count, __ATOMIC_ACQUIRE) != 0, 0) && dev && sem) {
+    uint64_t bloom = __atomic_load_n(&sw_sem_bloom, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(sw_sem_bloom_may_match(bloom, (uint64_t)sem), 0) && dev && sem) {
         std::shared_ptr<kmt_sync_obj> sync;
         {
             tt::ScopedLock l(vk_lock);
@@ -5288,9 +5311,10 @@ static VkResult vk_wrap_get_sem_counter(PFN_vkGetSemaphoreCounterValue fn, VkDev
 
 static VkResult vk_wrap_signal_sem(PFN_vkSignalSemaphore fn, VkDevice dev, const VkSemaphoreSignalInfo *pSignalInfo)
 {
-    if (__builtin_expect(__atomic_load_n(&sw_sem_count, __ATOMIC_ACQUIRE) != 0, 0) && dev && pSignalInfo) {
+    uint64_t bloom = __atomic_load_n(&sw_sem_bloom, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(bloom != 0, 0) && dev && pSignalInfo) {
         VkSemaphoreSignalInfo si;
-        if (vk_read_val(pSignalInfo, &si) && si.semaphore) {
+        if (vk_read_val(pSignalInfo, &si) && si.semaphore && sw_sem_bloom_may_match(bloom, (uint64_t)si.semaphore)) {
             std::shared_ptr<kmt_sync_obj> sync;
             {
                 tt::ScopedLock l(vk_lock);
@@ -5307,68 +5331,123 @@ static VkResult vk_wrap_signal_sem(PFN_vkSignalSemaphore fn, VkDevice dev, const
 
 static VkResult vk_wrap_wait_sems(PFN_vkWaitSemaphores fn, VkDevice dev, const VkSemaphoreWaitInfo *pWaitInfo, uint64_t timeout)
 {
-    if (__builtin_expect(__atomic_load_n(&sw_sem_count, __ATOMIC_ACQUIRE) != 0, 0) && dev && pWaitInfo) {
+    uint64_t bloom = __atomic_load_n(&sw_sem_bloom, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(bloom != 0, 0) && dev && pWaitInfo) {
         VkSemaphoreWaitInfo wi;
         if (vk_read_val(pWaitInfo, &wi) && wi.semaphoreCount > 0 &&
             vk_can_read_array(wi.pSemaphores, wi.semaphoreCount) &&
             vk_can_read_array(wi.pValues, wi.semaphoreCount)) {
             uint32_t n = wi.semaphoreCount;
-            size_t need_bytes = 0;
-            if (!tt::checked_mul((size_t)n, sizeof(VkSemaphore) + sizeof(uint64_t), &need_bytes) ||
-                !tt::try_alloc_probe(need_bytes))
+            constexpr uint32_t kStack = 8;
+            VkSemaphore sems_sbo[kStack];
+            std::vector<VkSemaphore> sems_dyn;
+            VkSemaphore *sems = sems_sbo;
+            size_t sem_bytes = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(VkSemaphore), &sem_bytes))
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
-            std::vector<VkSemaphore> sems(n);
-            std::vector<uint64_t> vals(n);
-            if (tt_peek_copy(sems.data(), wi.pSemaphores, (size_t)n * sizeof(VkSemaphore)) &&
-                tt_peek_copy(vals.data(), wi.pValues, (size_t)n * sizeof(uint64_t))) {
-                std::vector<std::shared_ptr<kmt_sync_obj>> sw_syncs;
-                std::vector<uint64_t> sw_vals;
-                std::vector<VkSemaphore> real_sems;
-                std::vector<uint64_t> real_vals;
-                {
-                    tt::ScopedLock l(vk_lock);
-                    for (uint32_t i = 0; i < n; i++) {
-                        auto s = ext_lookup_sw_sync_locked(dev, sems[i]);
-                        if (s) { sw_syncs.push_back(std::move(s)); sw_vals.push_back(vals[i]); }
-                        else { real_sems.push_back(sems[i]); real_vals.push_back(vals[i]); }
-                    }
+            if (n > kStack) {
+                if (!tt::try_alloc_probe(sem_bytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                sems_dyn.resize(n);
+                sems = sems_dyn.data();
+            }
+            if (tt_peek_copy(sems, wi.pSemaphores, sem_bytes)) {
+                bool maybe_sw = false;
+                for (uint32_t i = 0; i < n; i++) {
+                    if (sw_sem_bloom_may_match(bloom, (uint64_t)sems[i])) { maybe_sw = true; break; }
                 }
-                if (!sw_syncs.empty()) {
-                    bool wait_any = (wi.flags & VK_SEMAPHORE_WAIT_ANY_BIT) != 0;
-                    if (real_sems.empty()) {
-                        int wr = tt_kmt_sync_wait(sw_syncs.data(), sw_vals.data(), (uint32_t)sw_syncs.size(), wait_any, timeout);
-                        return wr == 0 ? VK_SUCCESS : (wr == 1 ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST);
+                if (maybe_sw) {
+                    uint64_t vals_sbo[kStack];
+                    std::vector<uint64_t> vals_dyn;
+                    uint64_t *vals = vals_sbo;
+                    size_t val_bytes = 0;
+                    if (!tt::checked_mul((size_t)n, sizeof(uint64_t), &val_bytes))
+                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+                    if (n > kStack) {
+                        if (!tt::try_alloc_probe(val_bytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                        vals_dyn.resize(n);
+                        vals = vals_dyn.data();
                     }
-                    VkSemaphoreWaitInfo rwi = wi;
-                    rwi.semaphoreCount = (uint32_t)real_sems.size();
-                    rwi.pSemaphores = real_sems.data();
-                    rwi.pValues = real_vals.data();
-                    struct timespec t0 = {};
-                    clock_gettime(CLOCK_MONOTONIC, &t0);
-                    auto rem_ns = [&]() -> uint64_t {
-                        if (timeout == UINT64_MAX) return UINT64_MAX;
-                        struct timespec now = {};
-                        clock_gettime(CLOCK_MONOTONIC, &now);
-                        uint64_t el = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(now.tv_nsec - t0.tv_nsec);
-                        return el >= timeout ? 0ull : timeout - el;
-                    };
-                    if (!wait_any) {
-                        int wr = tt_kmt_sync_wait(sw_syncs.data(), sw_vals.data(), (uint32_t)sw_syncs.size(), false, timeout);
-                        if (wr != 0) return wr == 1 ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
-                        return fn ? fn(dev, &rwi, rem_ns()) : VK_ERROR_EXTENSION_NOT_PRESENT;
-                    }
-                    for (;;) {
-                        int wr = tt_kmt_sync_wait(sw_syncs.data(), sw_vals.data(), (uint32_t)sw_syncs.size(), true, 0);
-                        if (wr == 0) return VK_SUCCESS;
-                        if (wr < 0) return VK_ERROR_DEVICE_LOST;
-                        VkResult hr = fn ? fn(dev, &rwi, 0) : VK_ERROR_EXTENSION_NOT_PRESENT;
-                        if (hr != VK_TIMEOUT) return hr;
-                        uint64_t r = rem_ns();
-                        if (r == 0) return VK_TIMEOUT;
-                        uint64_t slice = r < 1000000ull ? r : 1000000ull;
-                        wr = tt_kmt_sync_wait(sw_syncs.data(), sw_vals.data(), (uint32_t)sw_syncs.size(), true, slice);
-                        if (wr == 0) return VK_SUCCESS;
-                        if (wr < 0) return VK_ERROR_DEVICE_LOST;
+                    if (tt_peek_copy(vals, wi.pValues, val_bytes)) {
+                        uint8_t is_sw_sbo[kStack] = {};
+                        std::vector<uint8_t> is_sw_dyn;
+                        uint8_t *is_sw = is_sw_sbo;
+                        if (n > kStack) {
+                            if (!tt::try_alloc_probe(n)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                            is_sw_dyn.assign(n, 0);
+                            is_sw = is_sw_dyn.data();
+                        }
+                        std::vector<std::shared_ptr<kmt_sync_obj>> sw_syncs;
+                        std::vector<uint64_t> sw_vals;
+                        {
+                            tt::ScopedLock l(vk_lock);
+                            for (uint32_t i = 0; i < n; i++) {
+                                auto s = ext_lookup_sw_sync_locked(dev, sems[i]);
+                                if (s) {
+                                    sw_syncs.push_back(std::move(s));
+                                    sw_vals.push_back(vals[i]);
+                                    is_sw[i] = 1;
+                                }
+                            }
+                        }
+                        if (!sw_syncs.empty()) {
+                            bool wait_any = (wi.flags & VK_SEMAPHORE_WAIT_ANY_BIT) != 0;
+                            if (sw_syncs.size() == n) {
+                                int wr = tt_kmt_sync_wait(sw_syncs.data(), sw_vals.data(), (uint32_t)sw_syncs.size(), wait_any, timeout);
+                                return wr == 0 ? VK_SUCCESS : (wr == 1 ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST);
+                            }
+                            VkSemaphore real_sems_sbo[kStack];
+                            uint64_t real_vals_sbo[kStack];
+                            std::vector<VkSemaphore> real_sems_dyn;
+                            std::vector<uint64_t> real_vals_dyn;
+                            uint32_t rn = n - (uint32_t)sw_syncs.size();
+                            VkSemaphore *real_sems = real_sems_sbo;
+                            uint64_t *real_vals = real_vals_sbo;
+                            if (rn > kStack) {
+                                size_t rb = 0;
+                                if (!tt::checked_mul((size_t)rn, sizeof(VkSemaphore) + sizeof(uint64_t), &rb) ||
+                                    !tt::try_alloc_probe(rb))
+                                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                                real_sems_dyn.resize(rn);
+                                real_vals_dyn.resize(rn);
+                                real_sems = real_sems_dyn.data();
+                                real_vals = real_vals_dyn.data();
+                            }
+                            uint32_t ri = 0;
+                            for (uint32_t i = 0; i < n; i++) {
+                                if (!is_sw[i]) { real_sems[ri] = sems[i]; real_vals[ri] = vals[i]; ri++; }
+                            }
+                            VkSemaphoreWaitInfo rwi = wi;
+                            rwi.semaphoreCount = rn;
+                            rwi.pSemaphores = real_sems;
+                            rwi.pValues = real_vals;
+                            struct timespec t0 = {};
+                            clock_gettime(CLOCK_MONOTONIC, &t0);
+                            auto rem_ns = [&]() -> uint64_t {
+                                if (timeout == UINT64_MAX) return UINT64_MAX;
+                                struct timespec now = {};
+                                clock_gettime(CLOCK_MONOTONIC, &now);
+                                uint64_t el = (uint64_t)(now.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(now.tv_nsec - t0.tv_nsec);
+                                return el >= timeout ? 0ull : timeout - el;
+                            };
+                            if (!wait_any) {
+                                int wr = tt_kmt_sync_wait(sw_syncs.data(), sw_vals.data(), (uint32_t)sw_syncs.size(), false, timeout);
+                                if (wr != 0) return wr == 1 ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
+                                return fn ? fn(dev, &rwi, rem_ns()) : VK_ERROR_EXTENSION_NOT_PRESENT;
+                            }
+                            for (;;) {
+                                int wr = tt_kmt_sync_wait(sw_syncs.data(), sw_vals.data(), (uint32_t)sw_syncs.size(), true, 0);
+                                if (wr == 0) return VK_SUCCESS;
+                                if (wr < 0) return VK_ERROR_DEVICE_LOST;
+                                VkResult hr = fn ? fn(dev, &rwi, 0) : VK_ERROR_EXTENSION_NOT_PRESENT;
+                                if (hr != VK_TIMEOUT) return hr;
+                                uint64_t r = rem_ns();
+                                if (r == 0) return VK_TIMEOUT;
+                                uint64_t slice = r < 1000000ull ? r : 1000000ull;
+                                wr = tt_kmt_sync_wait(sw_syncs.data(), sw_vals.data(), (uint32_t)sw_syncs.size(), true, slice);
+                                if (wr == 0) return VK_SUCCESS;
+                                if (wr < 0) return VK_ERROR_DEVICE_LOST;
+                            }
+                        }
                     }
                 }
             }
@@ -5714,7 +5793,8 @@ static __attribute__((noinline)) bool vk_validate_submit_pnext(const void *pNext
     return true;
 }
 
-static inline bool vk_validate_submits(uint32_t submitCount, const VkSubmitInfo *pSubmits, bool *need_xlate)
+static inline bool vk_validate_submits(uint32_t submitCount, const VkSubmitInfo *pSubmits, bool *need_xlate,
+                                       uint64_t sw_bloom = 0)
 {
     *need_xlate = false;
     if (!submitCount) return true;
@@ -5729,6 +5809,20 @@ static inline bool vk_validate_submits(uint32_t submitCount, const VkSubmitInfo 
         if (!vk_can_read_array(s.pCommandBuffers, s.commandBufferCount) ||
             !vk_can_read_array(s.pSignalSemaphores, s.signalSemaphoreCount))
             return false;
+        if (__builtin_expect(sw_bloom != 0 && !*need_xlate, 0)) {
+            for (uint32_t j = 0; j < s.waitSemaphoreCount; j++) {
+                VkSemaphore sem = VK_NULL_HANDLE;
+                if (!vk_read_val(&s.pWaitSemaphores[j], &sem)) return false;
+                if (sw_sem_bloom_may_match(sw_bloom, (uint64_t)sem)) { *need_xlate = true; break; }
+            }
+            if (!*need_xlate) {
+                for (uint32_t j = 0; j < s.signalSemaphoreCount; j++) {
+                    VkSemaphore sem = VK_NULL_HANDLE;
+                    if (!vk_read_val(&s.pSignalSemaphores[j], &sem)) return false;
+                    if (sw_sem_bloom_may_match(sw_bloom, (uint64_t)sem)) { *need_xlate = true; break; }
+                }
+            }
+        }
         if (__builtin_expect(s.pNext != NULL, 0) &&
             !vk_validate_submit_pnext(s.pNext, true, need_xlate))
             return false;
@@ -5736,7 +5830,8 @@ static inline bool vk_validate_submits(uint32_t submitCount, const VkSubmitInfo 
     return true;
 }
 
-static inline bool vk_validate_submits2(uint32_t submitCount, const VkSubmitInfo2 *pSubmits, bool *need_xlate)
+static inline bool vk_validate_submits2(uint32_t submitCount, const VkSubmitInfo2 *pSubmits, bool *need_xlate,
+                                        uint64_t sw_bloom = 0)
 {
     *need_xlate = false;
     if (!submitCount) return true;
@@ -5753,6 +5848,8 @@ static inline bool vk_validate_submits2(uint32_t submitCount, const VkSubmitInfo
             if (!vk_read_val(&s.pWaitSemaphoreInfos[j], &si) ||
                 (__builtin_expect(si.pNext != NULL, 0) && !vk_pnext_readable(si.pNext)))
                 return false;
+            if (__builtin_expect(sw_bloom != 0 && !*need_xlate && sw_sem_bloom_may_match(sw_bloom, (uint64_t)si.semaphore), 0))
+                *need_xlate = true;
         }
         for (uint32_t j = 0; j < s.commandBufferInfoCount; j++) {
             VkCommandBufferSubmitInfo ci;
@@ -5765,6 +5862,8 @@ static inline bool vk_validate_submits2(uint32_t submitCount, const VkSubmitInfo
             if (!vk_read_val(&s.pSignalSemaphoreInfos[j], &si) ||
                 (__builtin_expect(si.pNext != NULL, 0) && !vk_pnext_readable(si.pNext)))
                 return false;
+            if (__builtin_expect(sw_bloom != 0 && !*need_xlate && sw_sem_bloom_may_match(sw_bloom, (uint64_t)si.semaphore), 0))
+                *need_xlate = true;
         }
         if (__builtin_expect(s.pNext != NULL, 0) &&
             !vk_validate_submit_pnext(s.pNext, false, need_xlate))
@@ -6128,35 +6227,44 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     void *qkey = NULL;
     if (q && !vk_read_val((void *const *)q, &qkey)) return VK_ERROR_DEVICE_LOST;
-    if (submitCount) {
+    constexpr uint32_t kSubStack = 4;
+    VkSubmitInfo subs_sbo[kSubStack];
+    std::vector<VkSubmitInfo> subs_dyn;
+    VkSubmitInfo *subs = subs_sbo;
+    VkTimelineSemaphoreSubmitInfo *sub_tl_sbo[kSubStack] = {};
+    std::vector<VkTimelineSemaphoreSubmitInfo *> sub_tl_dyn;
+    VkTimelineSemaphoreSubmitInfo **sub_tl = sub_tl_sbo;
+    if (submitCount > kSubStack) {
         size_t vec_bytes = 0;
-        const size_t per_sub = sizeof(VkSubmitInfo) + sizeof(std::vector<raw_km_acq>) +
-            sizeof(std::vector<raw_km_rel>) + sizeof(std::vector<submit_km_acq>) +
-            sizeof(std::vector<submit_km_rel>) + sizeof(std::vector<submit_sw_wait>) +
-            sizeof(std::vector<submit_sw_sig>) + sizeof(VkTimelineSemaphoreSubmitInfo *);
+        const size_t per_sub = sizeof(VkSubmitInfo) + sizeof(VkTimelineSemaphoreSubmitInfo *);
         if (!tt::checked_mul((size_t)submitCount, per_sub, &vec_bytes) || !tt::try_alloc_probe(vec_bytes))
             return VK_ERROR_OUT_OF_HOST_MEMORY;
+        subs_dyn.resize(submitCount);
+        sub_tl_dyn.assign(submitCount, nullptr);
+        subs = subs_dyn.data();
+        sub_tl = sub_tl_dyn.data();
     }
-    std::vector<VkSubmitInfo> subs(submitCount);
-    if (sbytes && !tt_peek_copy(subs.data(), pSubmits, sbytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    std::deque<std::vector<char>> bufs;
-    std::deque<VkTimelineSemaphoreSubmitInfo> tl_infos;
-    std::vector<std::vector<raw_km_acq>> raw_acqs(submitCount);
-    std::vector<std::vector<raw_km_rel>> raw_rels(submitCount);
-    std::vector<std::vector<submit_km_acq>> per_acqs(submitCount);
-    std::vector<std::vector<submit_km_rel>> per_rels(submitCount);
-    std::vector<std::vector<submit_sw_wait>> per_sw_waits(submitCount);
-    std::vector<std::vector<submit_sw_sig>> per_sw_sigs(submitCount);
-    std::deque<std::vector<VkSemaphore>> kept_wait_sems, kept_sig_sems;
-    std::deque<std::vector<VkPipelineStageFlags>> kept_wait_stages;
-    std::deque<std::vector<uint64_t>> kept_wait_vals, kept_sig_vals;
-    std::vector<VkTimelineSemaphoreSubmitInfo *> sub_tl(submitCount, nullptr);
-    bool any_km = false, any_sw = false;
-    bool has_sw_global = __atomic_load_n(&sw_sem_count, __ATOMIC_ACQUIRE) != 0;
+    if (sbytes && !tt_peek_copy(subs, pSubmits, sbytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    std::optional<std::deque<std::vector<char>>> bufs;
+    std::optional<std::deque<VkTimelineSemaphoreSubmitInfo>> tl_infos;
+    std::vector<std::vector<raw_km_acq>> raw_acqs;
+    std::vector<std::vector<raw_km_rel>> raw_rels;
+    std::vector<std::vector<submit_km_acq>> per_acqs;
+    std::vector<std::vector<submit_km_rel>> per_rels;
+    std::vector<std::vector<submit_sw_wait>> per_sw_waits;
+    std::vector<std::vector<submit_sw_sig>> per_sw_sigs;
+    std::optional<std::deque<std::vector<VkSemaphore>>> kept_wait_sems, kept_sig_sems;
+    std::optional<std::deque<std::vector<VkPipelineStageFlags>>> kept_wait_stages;
+    std::optional<std::deque<std::vector<uint64_t>>> kept_wait_vals, kept_sig_vals;
+    bool any_km = false, any_sw = false, any_sems = false;
+    uint64_t sw_bloom = __atomic_load_n(&sw_sem_bloom, __ATOMIC_ACQUIRE);
+    bool has_sw_global = sw_bloom != 0;
     VkDevice dev = VK_NULL_HANDLE;
     bool ambiguous = false;
 
     for (uint32_t i = 0; i < submitCount; i++) {
+        bool sub_has_sems = subs[i].waitSemaphoreCount != 0 || subs[i].signalSemaphoreCount != 0;
+        if (sub_has_sems) any_sems = true;
         if (subs[i].pNext && !vk_pnext_readable(subs[i].pNext)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         int last_mod = -1, idx = 0;
         const void *orig_next = subs[i].pNext;
@@ -6166,7 +6274,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
             if (hdr.sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
                 hdr.sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV ||
                 hdr.sType == VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR ||
-                (has_sw_global && hdr.sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO))
+                (has_sw_global && sub_has_sems && hdr.sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO))
                 last_mod = idx;
             s = hdr.pNext;
         }
@@ -6181,6 +6289,14 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
             if (k == last_mod) after_last = hdr.pNext;
             if (hdr.sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
                 hdr.sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV) {
+                if (raw_acqs.empty()) {
+                    size_t kb = 0;
+                    if (!tt::checked_mul((size_t)submitCount, sizeof(std::vector<raw_km_acq>) + sizeof(std::vector<raw_km_rel>), &kb) ||
+                        !tt::try_alloc_probe(kb))
+                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+                    raw_acqs.resize(submitCount);
+                    raw_rels.resize(submitCount);
+                }
                 VkResult cr = submit_snapshot_km((const VkWin32KeyedMutexAcquireReleaseInfoKHR_ *)s, raw_acqs[i], raw_rels[i]);
                 if (cr != VK_SUCCESS) return cr;
                 if (!raw_acqs[i].empty() || !raw_rels[i].empty()) any_km = true;
@@ -6197,11 +6313,12 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
                     d12.waitSemaphoreValuesCount, d12.pWaitSemaphoreValues,
                     d12.signalSemaphoreValuesCount, d12.pSignalSemaphoreValues
                 };
-                tl_infos.push_back(tl);
-                auto &stored = tl_infos.back();
+                if (!tl_infos) tl_infos.emplace();
+                tl_infos->push_back(tl);
+                auto &stored = tl_infos->back();
                 sub_tl[i] = &stored;
                 *tail = &stored; tail = &stored.pNext;
-            } else if (has_sw_global && hdr.sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+            } else if (has_sw_global && sub_has_sems && hdr.sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
                 VkTimelineSemaphoreSubmitInfo tl;
                 if (!vk_read_val((const VkTimelineSemaphoreSubmitInfo *)s, &tl)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
                 if ((tl.waitSemaphoreValueCount && tl.pWaitSemaphoreValues &&
@@ -6210,12 +6327,14 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
                      !vk_can_read_array(tl.pSignalSemaphoreValues, tl.signalSemaphoreValueCount)))
                     return VK_ERROR_INVALID_EXTERNAL_HANDLE;
                 tl.pNext = NULL;
-                tl_infos.push_back(tl);
-                auto &stored = tl_infos.back();
+                if (!tl_infos) tl_infos.emplace();
+                tl_infos->push_back(tl);
+                auto &stored = tl_infos->back();
                 sub_tl[i] = &stored;
                 *tail = &stored; tail = &stored.pNext;
             } else {
-                if (!ext_append_cloned_pnext(s, bufs, &tail)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+                if (!bufs) bufs.emplace();
+                if (!ext_append_cloned_pnext(s, *bufs, &tail)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
             s = hdr.pNext;
         }
@@ -6228,7 +6347,8 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
         std::vector<uint64_t> wv, sv;
     };
     std::vector<raw_sub_sems> raw_sems;
-    if (has_sw_global && submitCount) {
+    bool any_sw_cand = false;
+    if (has_sw_global && any_sems) {
         size_t rs_bytes = 0;
         if (!tt::checked_mul((size_t)submitCount, sizeof(raw_sub_sems), &rs_bytes) || !tt::try_alloc_probe(rs_bytes))
             return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -6248,6 +6368,8 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
                 if (!tt_peek_copy(raw_sems[i].ws.data(), subs[i].pWaitSemaphores, (size_t)wn * sizeof(VkSemaphore)) ||
                     !tt_peek_copy(raw_sems[i].stg.data(), subs[i].pWaitDstStageMask, (size_t)wn * sizeof(VkPipelineStageFlags)))
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
+                for (VkSemaphore sem : raw_sems[i].ws)
+                    if (sw_sem_bloom_may_match(sw_bloom, (uint64_t)sem)) { any_sw_cand = true; break; }
                 if (tl && tl->waitSemaphoreValueCount && tl->pWaitSemaphoreValues) {
                     uint32_t vn = tl->waitSemaphoreValueCount;
                     size_t vb = 0;
@@ -6268,6 +6390,10 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
                 raw_sems[i].ss.resize(sn);
                 if (!tt_peek_copy(raw_sems[i].ss.data(), subs[i].pSignalSemaphores, sb))
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
+                if (!any_sw_cand) {
+                    for (VkSemaphore sem : raw_sems[i].ss)
+                        if (sw_sem_bloom_may_match(sw_bloom, (uint64_t)sem)) { any_sw_cand = true; break; }
+                }
                 if (tl && tl->signalSemaphoreValueCount && tl->pSignalSemaphoreValues) {
                     uint32_t vn = tl->signalSemaphoreValueCount;
                     size_t vb = 0;
@@ -6282,7 +6408,16 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
         }
     }
 
-    if (any_km || has_sw_global) {
+    if (any_km) {
+        size_t pb = 0;
+        if (!tt::checked_mul((size_t)submitCount, sizeof(std::vector<submit_km_acq>) + sizeof(std::vector<submit_km_rel>), &pb) ||
+            !tt::try_alloc_probe(pb))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        per_acqs.resize(submitCount);
+        per_rels.resize(submitCount);
+    }
+
+    if (any_km || any_sw_cand) {
         tt::ScopedLock l(vk_lock);
         dev = vk_dev_for_queue_locked(q, qkey, &ambiguous);
         if (any_km) {
@@ -6292,7 +6427,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
                 if (cr != VK_SUCCESS) return cr;
             }
         }
-        if (has_sw_global) {
+        if (any_sw_cand) {
             for (uint32_t i = 0; i < submitCount; i++) {
                 VkTimelineSemaphoreSubmitInfo *tl = sub_tl[i];
                 if (!raw_sems[i].ws.empty()) {
@@ -6308,9 +6443,23 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
                         auto sw = ext_lookup_sw_sem_q_locked(dev, qkey, ambiguous, ws[j], &is_tl);
                         uint64_t v = j < wv.size() ? wv[j] : 1ull;
                         if (sw) {
-                            sub_has_sw = true;
+                            if (!sub_has_sw) {
+                                sub_has_sw = true;
+                                if (per_sw_waits.empty()) {
+                                    size_t wb = 0;
+                                    if (!tt::checked_mul((size_t)submitCount, sizeof(std::vector<submit_sw_wait>), &wb) ||
+                                        !tt::try_alloc_probe(wb))
+                                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+                                    per_sw_waits.resize(submitCount);
+                                }
+                                for (size_t p = 0; p < j; p++) {
+                                    kws.push_back(ws[p]);
+                                    kstg.push_back(stg[p]);
+                                    if (!wv.empty()) kwv.push_back(p < wv.size() ? wv[p] : 1ull);
+                                }
+                            }
                             per_sw_waits[i].push_back({ std::move(sw), is_tl ? v : 1ull, is_tl });
-                        } else {
+                        } else if (sub_has_sw) {
                             kws.push_back(ws[j]);
                             kstg.push_back(stg[j]);
                             if (!wv.empty()) kwv.push_back(v);
@@ -6318,15 +6467,18 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
                     }
                     if (sub_has_sw) {
                         any_sw = true;
-                        kept_wait_sems.push_back(std::move(kws));
-                        kept_wait_stages.push_back(std::move(kstg));
-                        subs[i].waitSemaphoreCount = (uint32_t)kept_wait_sems.back().size();
-                        subs[i].pWaitSemaphores = kept_wait_sems.back().empty() ? NULL : kept_wait_sems.back().data();
-                        subs[i].pWaitDstStageMask = kept_wait_stages.back().empty() ? NULL : kept_wait_stages.back().data();
+                        if (!kept_wait_sems) kept_wait_sems.emplace();
+                        if (!kept_wait_stages) kept_wait_stages.emplace();
+                        kept_wait_sems->push_back(std::move(kws));
+                        kept_wait_stages->push_back(std::move(kstg));
+                        subs[i].waitSemaphoreCount = (uint32_t)kept_wait_sems->back().size();
+                        subs[i].pWaitSemaphores = kept_wait_sems->back().empty() ? NULL : kept_wait_sems->back().data();
+                        subs[i].pWaitDstStageMask = kept_wait_stages->back().empty() ? NULL : kept_wait_stages->back().data();
                         if (tl) {
-                            kept_wait_vals.push_back(std::move(kwv));
-                            tl->waitSemaphoreValueCount = (uint32_t)kept_wait_vals.back().size();
-                            tl->pWaitSemaphoreValues = kept_wait_vals.back().empty() ? NULL : kept_wait_vals.back().data();
+                            if (!kept_wait_vals) kept_wait_vals.emplace();
+                            kept_wait_vals->push_back(std::move(kwv));
+                            tl->waitSemaphoreValueCount = (uint32_t)kept_wait_vals->back().size();
+                            tl->pWaitSemaphoreValues = kept_wait_vals->back().empty() ? NULL : kept_wait_vals->back().data();
                         }
                     }
                 }
@@ -6341,22 +6493,37 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
                         auto sw = ext_lookup_sw_sem_q_locked(dev, qkey, ambiguous, ss[j], &is_tl);
                         uint64_t v = j < sv.size() ? sv[j] : 1ull;
                         if (sw) {
-                            sub_has_sw = true;
+                            if (!sub_has_sw) {
+                                sub_has_sw = true;
+                                if (per_sw_sigs.empty()) {
+                                    size_t sb = 0;
+                                    if (!tt::checked_mul((size_t)submitCount, sizeof(std::vector<submit_sw_sig>), &sb) ||
+                                        !tt::try_alloc_probe(sb))
+                                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+                                    per_sw_sigs.resize(submitCount);
+                                }
+                                for (size_t p = 0; p < j; p++) {
+                                    kss.push_back(ss[p]);
+                                    if (!sv.empty()) ksv.push_back(p < sv.size() ? sv[p] : 1ull);
+                                }
+                            }
                             per_sw_sigs[i].push_back({ std::move(sw), is_tl ? v : 1ull });
-                        } else {
+                        } else if (sub_has_sw) {
                             kss.push_back(ss[j]);
                             if (!sv.empty()) ksv.push_back(v);
                         }
                     }
                     if (sub_has_sw) {
                         any_sw = true;
-                        kept_sig_sems.push_back(std::move(kss));
-                        subs[i].signalSemaphoreCount = (uint32_t)kept_sig_sems.back().size();
-                        subs[i].pSignalSemaphores = kept_sig_sems.back().empty() ? NULL : kept_sig_sems.back().data();
+                        if (!kept_sig_sems) kept_sig_sems.emplace();
+                        kept_sig_sems->push_back(std::move(kss));
+                        subs[i].signalSemaphoreCount = (uint32_t)kept_sig_sems->back().size();
+                        subs[i].pSignalSemaphores = kept_sig_sems->back().empty() ? NULL : kept_sig_sems->back().data();
                         if (tl) {
-                            kept_sig_vals.push_back(std::move(ksv));
-                            tl->signalSemaphoreValueCount = (uint32_t)kept_sig_vals.back().size();
-                            tl->pSignalSemaphoreValues = kept_sig_vals.back().empty() ? NULL : kept_sig_vals.back().data();
+                            if (!kept_sig_vals) kept_sig_vals.emplace();
+                            kept_sig_vals->push_back(std::move(ksv));
+                            tl->signalSemaphoreValueCount = (uint32_t)kept_sig_vals->back().size();
+                            tl->pSignalSemaphoreValues = kept_sig_vals->back().empty() ? NULL : kept_sig_vals->back().data();
                         }
                     }
                 }
@@ -6366,29 +6533,37 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
 
     if (!any_km && !any_sw) {
         vk_nosuspend ns;
-        return real_fn(q, submitCount, subs.data(), fence);
+        return real_fn(q, submitCount, subs, fence);
     }
 
     if (VkResult lost = km_queue_lost(q)) return lost;
     VkDevice fence_dev = ambiguous ? VK_NULL_HANDLE : dev;
     PFN_vkCreateFence cf = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
     PFN_vkDestroyFence df = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE);
+    static const std::vector<submit_km_acq> kNoAcq;
     for (uint32_t i = 0; i < submitCount; i++) {
-        VkResult ar = submit_acquire_kms(per_acqs[i]);
-        if (ar != VK_SUCCESS) return ar;
-        if (!per_sw_waits[i].empty()) {
+        const auto &acqs_i = per_acqs.empty() ? kNoAcq : per_acqs[i];
+        std::vector<submit_km_rel> empty_rels;
+        std::vector<submit_sw_sig> empty_sigs;
+        auto &rels_i = per_rels.empty() ? empty_rels : per_rels[i];
+        auto &sigs_i = per_sw_sigs.empty() ? empty_sigs : per_sw_sigs[i];
+        if (!acqs_i.empty()) {
+            VkResult ar = submit_acquire_kms(acqs_i);
+            if (ar != VK_SUCCESS) return ar;
+        }
+        if (!per_sw_waits.empty() && !per_sw_waits[i].empty()) {
             VkResult wr = submit_wait_sw_syncs(per_sw_waits[i]);
-            if (wr != VK_SUCCESS) { submit_rollback_kms(per_acqs[i]); return wr; }
+            if (wr != VK_SUCCESS) { submit_rollback_kms(acqs_i); return wr; }
         }
         bool is_last = (i == submitCount - 1);
         VkFence sub_fence = is_last ? fence : VK_NULL_HANDLE;
         VkFence tmp_fence = VK_NULL_HANDLE;
-        bool need_rel = !per_rels[i].empty() || !per_sw_sigs[i].empty();
-        bool immediate_rel = need_rel && per_sw_sigs[i].empty() && subs[i].pNext == NULL &&
+        bool need_rel = !rels_i.empty() || !sigs_i.empty();
+        bool immediate_rel = need_rel && sigs_i.empty() && subs[i].pNext == NULL &&
                              subs[i].waitSemaphoreCount == 0 &&
                              subs[i].commandBufferCount == 0 &&
                              subs[i].signalSemaphoreCount == 0 &&
-                             km_rels_all_acquired(per_acqs[i], per_rels[i]);
+                             km_rels_all_acquired(acqs_i, rels_i);
         if (need_rel && !immediate_rel && sub_fence == VK_NULL_HANDLE && fence_dev != VK_NULL_HANDLE && cf) {
             VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
             vk_nosuspend ns;
@@ -6398,13 +6573,13 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
         { vk_nosuspend ns; sr = real_fn(q, 1, &subs[i], tmp_fence != VK_NULL_HANDLE ? tmp_fence : sub_fence); }
         if (sr != VK_SUCCESS) {
             if (tmp_fence != VK_NULL_HANDLE && fence_dev != VK_NULL_HANDLE && df) { vk_nosuspend ns; df(fence_dev, tmp_fence, NULL); }
-            submit_rollback_kms(per_acqs[i]);
+            submit_rollback_kms(acqs_i);
             return sr;
         }
         if (immediate_rel) {
-            submit_release_kms(per_rels[i]);
+            submit_release_kms(rels_i);
         } else if (need_rel) {
-            sr = km_release_when_done(q, fence_dev, tmp_fence, real_fn, NULL, per_rels[i], per_sw_sigs[i]);
+            sr = km_release_when_done(q, fence_dev, tmp_fence, real_fn, NULL, rels_i, sigs_i);
             if (sr != VK_SUCCESS) return sr;
         }
     }
@@ -6420,31 +6595,33 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     void *qkey = NULL;
     if (q && !vk_read_val((void *const *)q, &qkey)) return VK_ERROR_DEVICE_LOST;
-    if (submitCount) {
-        size_t vec_bytes = 0;
-        const size_t per_sub = sizeof(VkSubmitInfo2) + sizeof(std::vector<raw_km_acq>) +
-            sizeof(std::vector<raw_km_rel>) + sizeof(std::vector<submit_km_acq>) +
-            sizeof(std::vector<submit_km_rel>) + sizeof(std::vector<submit_sw_wait>) +
-            sizeof(std::vector<submit_sw_sig>);
-        if (!tt::checked_mul((size_t)submitCount, per_sub, &vec_bytes) || !tt::try_alloc_probe(vec_bytes))
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+    constexpr uint32_t kSubStack = 4;
+    VkSubmitInfo2 subs_sbo[kSubStack];
+    std::vector<VkSubmitInfo2> subs_dyn;
+    VkSubmitInfo2 *subs = subs_sbo;
+    if (submitCount > kSubStack) {
+        if (!tt::try_alloc_probe(sbytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        subs_dyn.resize(submitCount);
+        subs = subs_dyn.data();
     }
-    std::vector<VkSubmitInfo2> subs(submitCount);
-    if (sbytes && !tt_peek_copy(subs.data(), pSubmits, sbytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    std::deque<std::vector<char>> bufs;
-    std::vector<std::vector<raw_km_acq>> raw_acqs(submitCount);
-    std::vector<std::vector<raw_km_rel>> raw_rels(submitCount);
-    std::vector<std::vector<submit_km_acq>> per_acqs(submitCount);
-    std::vector<std::vector<submit_km_rel>> per_rels(submitCount);
-    std::vector<std::vector<submit_sw_wait>> per_sw_waits(submitCount);
-    std::vector<std::vector<submit_sw_sig>> per_sw_sigs(submitCount);
-    std::deque<std::vector<VkSemaphoreSubmitInfo>> kept_wait_infos, kept_sig_infos;
-    bool any_km = false, any_sw = false;
-    bool has_sw_global = __atomic_load_n(&sw_sem_count, __ATOMIC_ACQUIRE) != 0;
+    if (sbytes && !tt_peek_copy(subs, pSubmits, sbytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    std::optional<std::deque<std::vector<char>>> bufs;
+    std::vector<std::vector<raw_km_acq>> raw_acqs;
+    std::vector<std::vector<raw_km_rel>> raw_rels;
+    std::vector<std::vector<submit_km_acq>> per_acqs;
+    std::vector<std::vector<submit_km_rel>> per_rels;
+    std::vector<std::vector<submit_sw_wait>> per_sw_waits;
+    std::vector<std::vector<submit_sw_sig>> per_sw_sigs;
+    std::optional<std::deque<std::vector<VkSemaphoreSubmitInfo>>> kept_wait_infos, kept_sig_infos;
+    bool any_km = false, any_sw = false, any_sems = false;
+    uint64_t sw_bloom = __atomic_load_n(&sw_sem_bloom, __ATOMIC_ACQUIRE);
+    bool has_sw_global = sw_bloom != 0;
     VkDevice dev = VK_NULL_HANDLE;
     bool ambiguous = false;
 
     for (uint32_t i = 0; i < submitCount; i++) {
+        if (subs[i].waitSemaphoreInfoCount != 0 || subs[i].signalSemaphoreInfoCount != 0)
+            any_sems = true;
         if (subs[i].pNext && !vk_pnext_readable(subs[i].pNext)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         int last_mod = -1, idx = 0;
         const void *orig_next = subs[i].pNext;
@@ -6467,11 +6644,20 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
             if (k == last_mod) after_last = hdr.pNext;
             if (hdr.sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
                 hdr.sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV) {
+                if (raw_acqs.empty()) {
+                    size_t kb = 0;
+                    if (!tt::checked_mul((size_t)submitCount, sizeof(std::vector<raw_km_acq>) + sizeof(std::vector<raw_km_rel>), &kb) ||
+                        !tt::try_alloc_probe(kb))
+                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+                    raw_acqs.resize(submitCount);
+                    raw_rels.resize(submitCount);
+                }
                 VkResult cr = submit_snapshot_km((const VkWin32KeyedMutexAcquireReleaseInfoKHR_ *)s, raw_acqs[i], raw_rels[i]);
                 if (cr != VK_SUCCESS) return cr;
                 if (!raw_acqs[i].empty() || !raw_rels[i].empty()) any_km = true;
             } else {
-                if (!ext_append_cloned_pnext(s, bufs, &tail)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+                if (!bufs) bufs.emplace();
+                if (!ext_append_cloned_pnext(s, *bufs, &tail)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
             s = hdr.pNext;
         }
@@ -6482,7 +6668,8 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
         std::vector<VkSemaphoreSubmitInfo> wi, si;
     };
     std::vector<raw_sub2_sems> raw_sems2;
-    if (has_sw_global && submitCount) {
+    bool any_sw_cand = false;
+    if (has_sw_global && any_sems) {
         size_t rs_bytes = 0;
         if (!tt::checked_mul((size_t)submitCount, sizeof(raw_sub2_sems), &rs_bytes) || !tt::try_alloc_probe(rs_bytes))
             return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -6497,6 +6684,8 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
                 raw_sems2[i].wi.resize(wn);
                 if (!tt_peek_copy(raw_sems2[i].wi.data(), subs[i].pWaitSemaphoreInfos, wb))
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
+                for (const auto &info : raw_sems2[i].wi)
+                    if (sw_sem_bloom_may_match(sw_bloom, (uint64_t)info.semaphore)) { any_sw_cand = true; break; }
             }
             if (subs[i].signalSemaphoreInfoCount) {
                 uint32_t sn = subs[i].signalSemaphoreInfoCount;
@@ -6507,11 +6696,24 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
                 raw_sems2[i].si.resize(sn);
                 if (!tt_peek_copy(raw_sems2[i].si.data(), subs[i].pSignalSemaphoreInfos, sb))
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
+                if (!any_sw_cand) {
+                    for (const auto &info : raw_sems2[i].si)
+                        if (sw_sem_bloom_may_match(sw_bloom, (uint64_t)info.semaphore)) { any_sw_cand = true; break; }
+                }
             }
         }
     }
 
-    if (any_km || has_sw_global) {
+    if (any_km) {
+        size_t pb = 0;
+        if (!tt::checked_mul((size_t)submitCount, sizeof(std::vector<submit_km_acq>) + sizeof(std::vector<submit_km_rel>), &pb) ||
+            !tt::try_alloc_probe(pb))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        per_acqs.resize(submitCount);
+        per_rels.resize(submitCount);
+    }
+
+    if (any_km || any_sw_cand) {
         tt::ScopedLock l(vk_lock);
         dev = vk_dev_for_queue_locked(q, qkey, &ambiguous);
         if (any_km) {
@@ -6521,46 +6723,70 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
                 if (cr != VK_SUCCESS) return cr;
             }
         }
-        if (has_sw_global) {
+        if (any_sw_cand) {
             for (uint32_t i = 0; i < submitCount; i++) {
                 if (!raw_sems2[i].wi.empty()) {
+                    const auto &wi = raw_sems2[i].wi;
                     bool sub_has_sw = false;
                     std::vector<VkSemaphoreSubmitInfo> kwi;
-                    for (const auto &info : raw_sems2[i].wi) {
+                    for (size_t j = 0; j < wi.size(); j++) {
                         bool is_tl = false;
-                        auto sw = ext_lookup_sw_sem_q_locked(dev, qkey, ambiguous, info.semaphore, &is_tl);
+                        auto sw = ext_lookup_sw_sem_q_locked(dev, qkey, ambiguous, wi[j].semaphore, &is_tl);
                         if (sw) {
-                            sub_has_sw = true;
-                            per_sw_waits[i].push_back({ std::move(sw), is_tl ? info.value : 1ull, is_tl });
-                        } else {
-                            kwi.push_back(info);
+                            if (!sub_has_sw) {
+                                sub_has_sw = true;
+                                if (per_sw_waits.empty()) {
+                                    size_t wb = 0;
+                                    if (!tt::checked_mul((size_t)submitCount, sizeof(std::vector<submit_sw_wait>), &wb) ||
+                                        !tt::try_alloc_probe(wb))
+                                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+                                    per_sw_waits.resize(submitCount);
+                                }
+                                for (size_t p = 0; p < j; p++) kwi.push_back(wi[p]);
+                            }
+                            per_sw_waits[i].push_back({ std::move(sw), is_tl ? wi[j].value : 1ull, is_tl });
+                        } else if (sub_has_sw) {
+                            kwi.push_back(wi[j]);
                         }
                     }
                     if (sub_has_sw) {
                         any_sw = true;
-                        kept_wait_infos.push_back(std::move(kwi));
-                        subs[i].waitSemaphoreInfoCount = (uint32_t)kept_wait_infos.back().size();
-                        subs[i].pWaitSemaphoreInfos = kept_wait_infos.back().empty() ? NULL : kept_wait_infos.back().data();
+                        if (!kept_wait_infos) kept_wait_infos.emplace();
+                        kept_wait_infos->push_back(std::move(kwi));
+                        subs[i].waitSemaphoreInfoCount = (uint32_t)kept_wait_infos->back().size();
+                        subs[i].pWaitSemaphoreInfos = kept_wait_infos->back().empty() ? NULL : kept_wait_infos->back().data();
                     }
                 }
                 if (!raw_sems2[i].si.empty()) {
+                    const auto &si = raw_sems2[i].si;
                     bool sub_has_sw = false;
                     std::vector<VkSemaphoreSubmitInfo> ksi;
-                    for (const auto &info : raw_sems2[i].si) {
+                    for (size_t j = 0; j < si.size(); j++) {
                         bool is_tl = false;
-                        auto sw = ext_lookup_sw_sem_q_locked(dev, qkey, ambiguous, info.semaphore, &is_tl);
+                        auto sw = ext_lookup_sw_sem_q_locked(dev, qkey, ambiguous, si[j].semaphore, &is_tl);
                         if (sw) {
-                            sub_has_sw = true;
-                            per_sw_sigs[i].push_back({ std::move(sw), is_tl ? info.value : 1ull });
-                        } else {
-                            ksi.push_back(info);
+                            if (!sub_has_sw) {
+                                sub_has_sw = true;
+                                if (per_sw_sigs.empty()) {
+                                    size_t sb = 0;
+                                    if (!tt::checked_mul((size_t)submitCount, sizeof(std::vector<submit_sw_sig>), &sb) ||
+                                        !tt::try_alloc_probe(sb))
+                                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+                                    per_sw_sigs.resize(submitCount);
+                                }
+                                for (size_t p = 0; p < j; p++) ksi.push_back(si[p]);
+                            }
+                            per_sw_sigs[i].push_back({ std::move(sw), is_tl ? si[j].value : 1ull });
+                        } else if (sub_has_sw) {
+                            ksi.push_back(si[j]);
                         }
                     }
                     if (sub_has_sw) {
                         any_sw = true;
-                        kept_sig_infos.push_back(std::move(ksi));
-                        subs[i].signalSemaphoreInfoCount = (uint32_t)kept_sig_infos.back().size();
-                        subs[i].pSignalSemaphoreInfos = kept_sig_infos.back().empty() ? NULL : kept_sig_infos.back().data();
+                        if (!kept_sig_infos) kept_sig_infos.emplace();
+                        kept_sig_infos->push_back(std::move(ksi));
+                        subs[i].signalSemaphoreInfoCount = (uint32_t)kept_sig_infos->back().size();
+                        subs[i].pSignalSemaphoreInfos = kept_sig_infos->back().empty() ? NULL : kept_sig_infos->back().data();
                     }
                 }
             }
@@ -6569,29 +6795,37 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
 
     if (!any_km && !any_sw) {
         vk_nosuspend ns;
-        return real_fn(q, submitCount, subs.data(), fence);
+        return real_fn(q, submitCount, subs, fence);
     }
 
     if (VkResult lost = km_queue_lost(q)) return lost;
     VkDevice fence_dev = ambiguous ? VK_NULL_HANDLE : dev;
     PFN_vkCreateFence cf = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
     PFN_vkDestroyFence df = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE);
+    static const std::vector<submit_km_acq> kNoAcq;
     for (uint32_t i = 0; i < submitCount; i++) {
-        VkResult ar = submit_acquire_kms(per_acqs[i]);
-        if (ar != VK_SUCCESS) return ar;
-        if (!per_sw_waits[i].empty()) {
+        const auto &acqs_i = per_acqs.empty() ? kNoAcq : per_acqs[i];
+        std::vector<submit_km_rel> empty_rels;
+        std::vector<submit_sw_sig> empty_sigs;
+        auto &rels_i = per_rels.empty() ? empty_rels : per_rels[i];
+        auto &sigs_i = per_sw_sigs.empty() ? empty_sigs : per_sw_sigs[i];
+        if (!acqs_i.empty()) {
+            VkResult ar = submit_acquire_kms(acqs_i);
+            if (ar != VK_SUCCESS) return ar;
+        }
+        if (!per_sw_waits.empty() && !per_sw_waits[i].empty()) {
             VkResult wr = submit_wait_sw_syncs(per_sw_waits[i]);
-            if (wr != VK_SUCCESS) { submit_rollback_kms(per_acqs[i]); return wr; }
+            if (wr != VK_SUCCESS) { submit_rollback_kms(acqs_i); return wr; }
         }
         bool is_last = (i == submitCount - 1);
         VkFence sub_fence = is_last ? fence : VK_NULL_HANDLE;
         VkFence tmp_fence = VK_NULL_HANDLE;
-        bool need_rel = !per_rels[i].empty() || !per_sw_sigs[i].empty();
-        bool immediate_rel = need_rel && per_sw_sigs[i].empty() && subs[i].pNext == NULL &&
+        bool need_rel = !rels_i.empty() || !sigs_i.empty();
+        bool immediate_rel = need_rel && sigs_i.empty() && subs[i].pNext == NULL &&
                              subs[i].waitSemaphoreInfoCount == 0 &&
                              subs[i].commandBufferInfoCount == 0 &&
                              subs[i].signalSemaphoreInfoCount == 0 &&
-                             km_rels_all_acquired(per_acqs[i], per_rels[i]);
+                             km_rels_all_acquired(acqs_i, rels_i);
         if (need_rel && !immediate_rel && sub_fence == VK_NULL_HANDLE && fence_dev != VK_NULL_HANDLE && cf) {
             VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
             vk_nosuspend ns;
@@ -6601,13 +6835,13 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
         { vk_nosuspend ns; sr = real_fn(q, 1, &subs[i], tmp_fence != VK_NULL_HANDLE ? tmp_fence : sub_fence); }
         if (sr != VK_SUCCESS) {
             if (tmp_fence != VK_NULL_HANDLE && fence_dev != VK_NULL_HANDLE && df) { vk_nosuspend ns; df(fence_dev, tmp_fence, NULL); }
-            submit_rollback_kms(per_acqs[i]);
+            submit_rollback_kms(acqs_i);
             return sr;
         }
         if (immediate_rel) {
-            submit_release_kms(per_rels[i]);
+            submit_release_kms(rels_i);
         } else if (need_rel) {
-            sr = km_release_when_done(q, fence_dev, tmp_fence, NULL, real_fn, per_rels[i], per_sw_sigs[i]);
+            sr = km_release_when_done(q, fence_dev, tmp_fence, NULL, real_fn, rels_i, sigs_i);
             if (sr != VK_SUCCESS) return sr;
         }
     }
@@ -6618,11 +6852,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueueSubmit(VkQueue q, uint32_t submi
 {
     PFN_vkQueueSubmit real_fn = __atomic_load_n(&tt_real_vkQueueSubmit, __ATOMIC_ACQUIRE);
     if (!real_fn) return VK_ERROR_INITIALIZATION_FAILED;
+    uint64_t sw_bloom = __atomic_load_n(&sw_sem_bloom, __ATOMIC_ACQUIRE);
     bool need_xlate = false;
-    if (!vk_validate_submits(submitCount, pSubmits, &need_xlate))
+    if (!vk_validate_submits(submitCount, pSubmits, &need_xlate, sw_bloom))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (__builtin_expect(__atomic_load_n(&sw_sem_count, __ATOMIC_ACQUIRE) != 0, 0) && submitCount > 0)
-        need_xlate = true;
     if (__builtin_expect(need_xlate, 0))
         return vk_queue_submit_win32_slow(real_fn, q, submitCount, pSubmits, fence);
     vk_nosuspend ns;
@@ -6633,11 +6866,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueueSubmit2(VkQueue q, uint32_t subm
 {
     PFN_vkQueueSubmit2 real_fn = __atomic_load_n(&tt_real_vkQueueSubmit2, __ATOMIC_ACQUIRE);
     if (!real_fn) return VK_ERROR_INITIALIZATION_FAILED;
+    uint64_t sw_bloom = __atomic_load_n(&sw_sem_bloom, __ATOMIC_ACQUIRE);
     bool need_xlate = false;
-    if (!vk_validate_submits2(submitCount, pSubmits, &need_xlate))
+    if (!vk_validate_submits2(submitCount, pSubmits, &need_xlate, sw_bloom))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (__builtin_expect(__atomic_load_n(&sw_sem_count, __ATOMIC_ACQUIRE) != 0, 0) && submitCount > 0)
-        need_xlate = true;
     if (__builtin_expect(need_xlate, 0))
         return vk_queue_submit2_win32_slow(real_fn, q, submitCount, pSubmits, fence);
     vk_nosuspend ns;
@@ -6648,11 +6880,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueueSubmit2KHR(VkQueue q, uint32_t s
 {
     PFN_vkQueueSubmit2KHR real_fn = __atomic_load_n(&tt_real_vkQueueSubmit2KHR, __ATOMIC_ACQUIRE);
     if (!real_fn) return VK_ERROR_INITIALIZATION_FAILED;
+    uint64_t sw_bloom = __atomic_load_n(&sw_sem_bloom, __ATOMIC_ACQUIRE);
     bool need_xlate = false;
-    if (!vk_validate_submits2(submitCount, pSubmits, &need_xlate))
+    if (!vk_validate_submits2(submitCount, pSubmits, &need_xlate, sw_bloom))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    if (__builtin_expect(__atomic_load_n(&sw_sem_count, __ATOMIC_ACQUIRE) != 0, 0) && submitCount > 0)
-        need_xlate = true;
     if (__builtin_expect(need_xlate, 0))
         return vk_queue_submit2_win32_slow(real_fn, q, submitCount, pSubmits, fence);
     vk_nosuspend ns;
@@ -8228,7 +8459,7 @@ int sync_drm(void)
     fd = -1;
     for (int n = 128; n < 144 && fd < 0; n++) {
         char path[32]; snprintf(path, sizeof path, "/dev/dri/renderD%d", n);
-        int f = open(path, O_RDWR | O_CLOEXEC);
+        int f = tt_open_eintr(path, O_RDWR | O_CLOEXEC);
         if (f < 0) continue;
         struct drm_get_cap cap = { DRM_CAP_SYNCOBJ_TIMELINE, 0 };
         if (tt_drm_ioctl(f, DRM_IOCTL_GET_CAP, &cap) == 0 && cap.value) fd = f; else close(f);
@@ -11438,7 +11669,7 @@ int tt_xp_test(HWND hwnd, int what)
         if (so_set_point(drm, carrier, tl, 1, -1, &cpuw1) && !cpuw1 && so_wait(drm, &tl, &p1, 1, 0) == 0 && so_wait(drm, &tl, &p2, 1, 0) == -1) r |= 32;   /* signalled now; the next point is not */
         if (!watched || (tt_poll_fd_eintr(ev, POLLIN, 1000) == 1 && read(ev, &v, sizeof v) == (ssize_t)sizeof v)) r |= 64;   /* the eventfd saw it */
         /* a sync file that is none (the kernel refuses it): the point is still signalled, never left pending */
-        int nul = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        int nul = tt_open_eintr("/dev/null", O_RDONLY | O_CLOEXEC);
         if (so_set_point(drm, carrier, tl, 2, nul, &cpuw) && cpuw && so_wait(drm, &tl, &p2, 1, 0) == 0) r |= 128;   /* ... and says that it waited */
         close(nul);
         /* a real fence: a point exported as a sync file and carried into the next one */
@@ -11478,7 +11709,7 @@ int tt_xp_test(HWND hwnd, int what)
     };
     auto timeline = [&](uint32_t id, int tfd) { tt_xp_msg m = {}; m.op = XP_TIMELINE; m.id = id; return tt_xp_send(sock, &m, sizeof m, tfd); };
     if (bounced(7, 41)) r |= 2;   /* a point for an image that was never registered */
-    int nul = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int nul = tt_open_eintr("/dev/null", O_RDONLY | O_CLOEXEC);
     bool sent = timeline(XP_TIMELINE_ACQUIRE, nul) && timeline(3, nul);   /* no syncobj: importing it would be a protocol error */
     close(nul);
     sent = sent && timeline(XP_TIMELINE_ACQUIRE, -1) && timeline(3, -1);   /* no fd at all */

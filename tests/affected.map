@@ -20485,3 +20485,14 @@ src/msvfw32.cpp                       ^test_h32_p0_av_uaf_1440\b
 src/user32_pointer.cpp                ^test_h32_p0_av_uaf_1440\b
 src/odbc32.cpp                        ^test_h32_p0_av_uaf_1440\b
 tests/test_h32_p0_av_uaf_1440.c       ^test_h32_p0_av_uaf_1440\b
+
+# test_h32_perf_vk_io_1440: Bug Hunt 32 P1 Vulkan SW-sem bloom/SBO + EINTR open, user32_input 0-XMM cursor fast paths, KTM async fence + thread exit
+src/vulkan.cpp                        ^test_h32_perf_vk_io_1440\b
+src/user32_input.cpp                  ^test_h32_perf_vk_io_1440\b
+src/xembed.cpp                        ^test_h32_perf_vk_io_1440\b
+src/xwindow.cpp                       ^test_h32_perf_vk_io_1440\b
+src/cursoricon.cpp                    ^test_h32_perf_vk_io_1440\b
+src/ntdll_ktm_syscalls.cpp            ^test_h32_perf_vk_io_1440\b
+src/ktm_internal.h                    ^test_h32_perf_vk_io_1440\b
+src/iocp.cpp                          ^test_h32_perf_vk_io_1440\b
+tests/test_h32_perf_vk_io_1440.c      ^test_h32_perf_vk_io_1440\b

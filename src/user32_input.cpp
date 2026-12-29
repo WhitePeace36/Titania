@@ -33,8 +33,22 @@ struct pointer_mode_cache {
 };
 static pointer_mode_cache pm_cache;
 static uint64_t pm_gen;
+static uint32_t g_clip_null_seq = 0;
+static bool g_clip_null_ok = false;
+static bool g_clip_null_hidden = false;
+static HWND g_clip_null_act = nullptr;
+static uint32_t g_setpos_noop_seq = 0;
+static uint32_t g_setpos_noop_topo = 0;
+static uint32_t g_setpos_noop_tctx = 0;
+static uint32_t g_setpos_noop_pctx = 0;
+static uint64_t g_setpos_noop_xy = 0;
 static pthread_mutex_t pointer_mode_apply_lock = PTHREAD_MUTEX_INITIALIZER;
-void tt_user32::pointer_mode_cache_invalidate_locked(void) { pm_cache.valid = false; pm_gen++; }
+void tt_user32::pointer_mode_cache_invalidate_locked(void)
+{
+    pm_cache.valid = false;
+    pm_gen++;
+    __atomic_store_n(&g_clip_null_ok, false, __ATOMIC_RELEASE);
+}
 static inline RECT clip_rect_relative(tt_window *cw, const RECT &cr)
 {
     LONG ox, oy; surface_origin(cw, &ox, &oy);
@@ -45,7 +59,7 @@ static inline RECT clip_rect_relative(tt_window *cw, const RECT &cr)
 }
 bool tt_user32::lock_from_warp;   /* pointer lock started by SetCursorPos while hidden (cleared on ClipCursor(NULL), cursor shown, or focus loss) */
 extern uint32_t tt_user32_system_cursor_hidden;
-static bool cursor_hidden(void)
+static inline bool cursor_hidden(void)
 {
     return __atomic_load_n(&show_cursor_count, __ATOMIC_ACQUIRE) < 0 ||
            __atomic_load_n(&tt_user32_system_cursor_hidden, __ATOMIC_ACQUIRE) != 0 ||
@@ -103,6 +117,7 @@ void tt_user32::update_pointer_mode(void)
         if (lock && !prev_lock) set_pointer_locked(true);
         uint64_t gen = ++pm_gen;
         pm_cache.valid = false;
+        __atomic_store_n(&g_clip_null_ok, false, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&input_state_lock);
         if (lock && !prev_lock) { tt_wl_pointer_lock(true); wl_locked = true; }
         /* the clip confines the pointer to the active window's surface; while locked the Wayland side keeps only the lock.
@@ -192,6 +207,13 @@ void tt_user32::update_pointer_mode(void)
             pm_cache.confine_win = confine_win;
             pm_cache.confine_wl = confine_wl;
             pm_cache.confine_rect = confine_rel;
+            bool idle_unclipped = !ca && !warp_lock && !confine_win;
+            uint32_t cs = __atomic_load_n(&g_clip_null_seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_clip_null_seq, cs + 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_clip_null_act, act, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_clip_null_hidden, hidden, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_clip_null_ok, idle_unclipped, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_clip_null_seq, cs + 2u, __ATOMIC_RELEASE);
             converged = true;
         }
         pthread_mutex_unlock(&input_state_lock);
@@ -1036,7 +1058,7 @@ static WINAPI bool shm_clip_read(bool *out_active, RECT *out_rect)
     }
     return false;
 }
-static bool shm_clip_matches(bool active, const RECT &r, uint32_t want_owner)
+static WINAPI bool shm_clip_matches(bool active, const RECT &r, uint32_t want_owner)
 {
     shm_input_state *t = shm_inp_get();
     if (!t) return true;
@@ -1044,15 +1066,13 @@ static bool shm_clip_matches(bool active, const RECT &r, uint32_t want_owner)
         uint32_t g1 = __atomic_load_n(&t->clip_gen, __ATOMIC_ACQUIRE);
         const shm_clip_slot &slot = t->clip_slots[g1 & 1u];
         uint32_t act = __atomic_load_n(&slot.active, __ATOMIC_RELAXED);
-        RECT sr = {
-            (LONG)__atomic_load_n(&slot.left, __ATOMIC_RELAXED),
-            (LONG)__atomic_load_n(&slot.top, __ATOMIC_RELAXED),
-            (LONG)__atomic_load_n(&slot.right, __ATOMIC_RELAXED),
-            (LONG)__atomic_load_n(&slot.bottom, __ATOMIC_RELAXED),
-        };
+        LONG l = (LONG)__atomic_load_n(&slot.left, __ATOMIC_RELAXED);
+        LONG tp = (LONG)__atomic_load_n(&slot.top, __ATOMIC_RELAXED);
+        LONG ri = (LONG)__atomic_load_n(&slot.right, __ATOMIC_RELAXED);
+        LONG b = (LONG)__atomic_load_n(&slot.bottom, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (g1 == __atomic_load_n(&t->clip_gen, __ATOMIC_RELAXED))
-            return active ? (act == want_owner && memcmp(&sr, &r, sizeof r) == 0) : (act == 0);
+            return active ? (act == want_owner && l == r.left && tp == r.top && ri == r.right && b == r.bottom) : (act == 0);
     }
     return false;
 }
@@ -1063,7 +1083,10 @@ static void shm_clip_sync_local(void)
     if (!shm_clip_read(&shm_ca, &shm_cr)) return;
     pthread_mutex_lock(&input_state_lock);
     clip_active = shm_ca;
-    if (shm_ca) clip_rect = shm_cr;
+    if (shm_ca) {
+        clip_rect = shm_cr;
+        __atomic_store_n(&g_clip_null_ok, false, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&input_state_lock);
 }
 static void shm_cur_write(LONG x, LONG y)
@@ -1076,7 +1099,7 @@ static void shm_cur_write(LONG x, LONG y)
     if (next == 0) next = __atomic_add_fetch(&t->cur_seq, 1u, __ATOMIC_RELEASE); /* reserve 0 for never-written */
     __atomic_store_n(&local_cur_seq, next, __ATOMIC_RELEASE);
 }
-static bool shm_cur_matches(LONG x, LONG y)
+static inline bool shm_cur_matches(LONG x, LONG y)
 {
     shm_input_state *t = shm_inp_get();
     if (!t) return true;
@@ -1482,7 +1505,7 @@ static RECT virtual_screen_rect(void)
     }
     return v;
 }
-static BOOL set_cursor_pos_impl(int x, int y, RECT v);
+static BOOL set_cursor_pos_impl(int x, int y, RECT v, uint32_t topo = 0, uint32_t tctx = 0, uint32_t pctx = 0);
 static WINAPI BOOL tt_SetPhysicalCursorPos(int x, int y)
 {
     int mi = monitor_from_phys_point(x, y);
@@ -1586,7 +1609,7 @@ static void cursor_moved(POINT old, POINT cur, bool locked, tt_window *pw)
     post_mouse(t, WM_MOUSEMOVE, 0);
     in_system_cursor_move = prev_sys;
 }
-static BOOL set_cursor_pos_impl(int x, int y, RECT v)
+static BOOL set_cursor_pos_impl(int x, int y, RECT v, uint32_t topo, uint32_t tctx, uint32_t pctx)
 {
     /* the cursor stays on the virtual screen (Windows clamps, it never fails) */
     bool shm_ca = false;
@@ -1596,7 +1619,13 @@ static BOOL set_cursor_pos_impl(int x, int y, RECT v)
     bool was_locked;
     tt_window *pw;
     pthread_mutex_lock(&input_state_lock);
-    if (have_shm_clip) { clip_active = shm_ca; if (shm_ca) clip_rect = shm_cr; }
+    if (have_shm_clip) {
+        clip_active = shm_ca;
+        if (shm_ca) {
+            clip_rect = shm_cr;
+            __atomic_store_n(&g_clip_null_ok, false, __ATOMIC_RELEASE);
+        }
+    }
     old = cursor_pos_get();
     if (v.right > v.left && v.bottom > v.top) {   /* an empty desktop (hotplug) has no bounds: std::clamp would abort */
         x = std::clamp((LONG)x, v.left, v.right - 1);
@@ -1610,6 +1639,17 @@ static BOOL set_cursor_pos_impl(int x, int y, RECT v)
     if (moved) cursor_moved_by_program();   /* else the user's waiting motion still counts */
     was_locked = pointer_locked;
     pw = pointer_window;
+    if (topo && !clip_active &&
+        topo == __atomic_load_n(&monitor_topology_id, __ATOMIC_ACQUIRE) &&
+        pctx == __atomic_load_n(&proc_dpi_ctx, __ATOMIC_ACQUIRE)) {
+        uint32_t ns = __atomic_load_n(&g_setpos_noop_seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_setpos_noop_seq, ns + 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_setpos_noop_topo, topo, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_setpos_noop_tctx, tctx, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_setpos_noop_pctx, pctx, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_setpos_noop_xy, ((uint64_t)(uint32_t)cur.y << 32) | (uint32_t)cur.x, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_setpos_noop_seq, ns + 2u, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&input_state_lock);
     if (moved || !shm_cur_matches(cur.x, cur.y)) shm_cur_write(cur.x, cur.y);
     if (moved) cursor_moved(old, cur, was_locked, pw);
@@ -1635,11 +1675,46 @@ static BOOL set_cursor_pos_impl(int x, int y, RECT v)
     }
     return TRUE;
 }
-WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
+static WINAPI __attribute__((noinline)) BOOL set_cursor_pos_slow(int x, int y)
 {
-    return set_cursor_pos_impl(x, y, virtual_screen_rect());
+    uint32_t topo = __atomic_load_n(&monitor_topology_id, __ATOMIC_ACQUIRE);
+    uint32_t tctx = thread_dpi_ctx;
+    uint32_t pctx = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_ACQUIRE);
+    return set_cursor_pos_impl(x, y, virtual_screen_rect(), topo, tctx, pctx);
 }
-static WINAPI BOOL tt_ClipCursor(const RECT *r)
+WINAPI TT_NOSP BOOL tt_user32::tt_SetCursorPos(int x, int y)
+{
+    POINT cur = cursor_pos_get();
+    uint32_t s1 = __atomic_load_n(&g_setpos_noop_seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(s1 & 1u) && s1 != 0 && cur.x == (LONG)x && cur.y == (LONG)y, 0)) {
+        uint32_t c_topo = __atomic_load_n(&g_setpos_noop_topo, __ATOMIC_RELAXED);
+        uint32_t c_tctx = __atomic_load_n(&g_setpos_noop_tctx, __ATOMIC_RELAXED);
+        uint32_t c_pctx = __atomic_load_n(&g_setpos_noop_pctx, __ATOMIC_RELAXED);
+        uint64_t c_xy   = __atomic_load_n(&g_setpos_noop_xy, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint64_t packed = ((uint64_t)(uint32_t)y << 32) | (uint32_t)x;
+        if (s1 == __atomic_load_n(&g_setpos_noop_seq, __ATOMIC_RELAXED) &&
+            c_topo != 0 &&
+            c_topo == __atomic_load_n(&monitor_topology_id, __ATOMIC_ACQUIRE) &&
+            c_tctx == thread_dpi_ctx &&
+            c_pctx == __atomic_load_n(&proc_dpi_ctx, __ATOMIC_ACQUIRE) &&
+            c_xy == packed &&
+            !__atomic_load_n(&clip_active, __ATOMIC_ACQUIRE) &&
+            (__atomic_load_n(&pointer_locked, __ATOMIC_ACQUIRE) ||
+             !cursor_hidden() ||
+             !__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) &&
+            shm_clip_matches(false, RECT{}, 0) &&
+            shm_cur_matches((LONG)x, (LONG)y))
+            return TRUE;
+    }
+    return set_cursor_pos_slow(x, y);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL clip_cursor_noaccess(void)
+{
+    tt_set_last_error(ERROR_NOACCESS);
+    return FALSE;
+}
+static WINAPI __attribute__((noinline)) BOOL clip_cursor_slow(const RECT *r)
 {
     RECT c;
     bool changed = false;
@@ -1752,6 +1827,33 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
     if (clamped) { shm_cur_write(cur.x, cur.y); cursor_moved(old, cur, was_locked, pw); }
     return TRUE;
 }
+static WINAPI TT_NOSP BOOL tt_ClipCursor(const RECT *r)
+{
+    if (r) {
+        NTSTATUS pst = 0;
+        if (__builtin_expect(!tt_probe_read_range(r, sizeof(RECT), &pst), 0))
+            return clip_cursor_noaccess();
+        RECT c;
+        memcpy(&c, r, sizeof c);
+        if (__builtin_expect(c.left > c.right || c.top > c.bottom, 0) && !__builtin_expect(tt_debug, 0))
+            return TRUE;
+        return clip_cursor_slow(r);
+    }
+    uint32_t s1 = __atomic_load_n(&g_clip_null_seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(s1 & 1u) && __atomic_load_n(&g_clip_null_ok, __ATOMIC_RELAXED), 1)) {
+        HWND act = __atomic_load_n(&g_clip_null_act, __ATOMIC_RELAXED);
+        bool hid = __atomic_load_n(&g_clip_null_hidden, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (s1 == __atomic_load_n(&g_clip_null_seq, __ATOMIC_RELAXED) &&
+            !__atomic_load_n(&clip_active, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&lock_from_warp, __ATOMIC_ACQUIRE) &&
+            act == __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) &&
+            hid == cursor_hidden() &&
+            shm_clip_matches(false, RECT{}, 0))
+            return TRUE;
+    }
+    return clip_cursor_slow(nullptr);
+}
 void tt_user32::clip_cursor_reset(void)
 {
     bool had = false;
@@ -1808,6 +1910,9 @@ bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *gen, int *w, int *h, i
 void tt_cursoricon_set_shape(int idc);
 uint64_t tt_cursoricon_epoch(void);
 uint64_t tt_cursoricon_gen(HCURSOR c);
+extern uint32_t tt_xembed_pointer_in_flag;            /* xembed.cpp */
+extern uint32_t tt_xembed_cursor_taken_flag;          /* xwindow.cpp */
+extern std::atomic<uint64_t> tt_cursoricon_epoch_val; /* cursoricon.cpp */
 HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread);
 static pthread_mutex_t cursor_apply_lock = PTHREAD_MUTEX_INITIALIZER;   /* serializes cursor_applied* & compositor updates */
 static HCURSOR cursor_applied = (HCURSOR)(intptr_t)-1;   /* what tt_set_cursor_internal gave the compositor last */
@@ -1867,17 +1972,16 @@ static inline bool cursor_noop_fast(HCURSOR c, tt_thread *me, bool need_msgq)
         return false;
     if (__builtin_expect(tls_cursor_apply_epoch != __atomic_load_n(&g_cursor_apply_epoch, __ATOMIC_ACQUIRE), 0))
         return false;
-    if (__builtin_expect(tt_xembed_pointer_inside() || __atomic_load_n(&xembed_cursor_dirty, __ATOMIC_ACQUIRE), 0))
+    if (__builtin_expect(__atomic_load_n(&tt_xembed_pointer_in_flag, __ATOMIC_RELAXED) != 0 ||
+                         __atomic_load_n(&xembed_cursor_dirty, __ATOMIC_ACQUIRE) ||
+                         __atomic_load_n(&tt_xembed_cursor_taken_flag, __ATOMIC_ACQUIRE) != 0, 0))
         return false;
-    if (__builtin_expect(tt_xembed_cursor_taken(), 0)) {
-        __atomic_store_n(&xembed_cursor_dirty, true, __ATOMIC_RELEASE);
-        return false;
-    }
     bool vis = !(__atomic_load_n(&show_cursor_count, __ATOMIC_ACQUIRE) < 0 ||
                  __atomic_load_n(&tt_user32_system_cursor_hidden, __ATOMIC_ACQUIRE) != 0 || !c);
     if (__builtin_expect(vis != tls_cursor_applied_visible, 0))
         return false;
-    if ((uintptr_t)c >= 0x10000 && __builtin_expect(tt_cursoricon_epoch() != tls_cursor_icon_epoch, 0))
+    if ((uintptr_t)c >= 0x10000 &&
+        __builtin_expect(tt_cursoricon_epoch_val.load(std::memory_order_acquire) != tls_cursor_icon_epoch, 0))
         return false;
     return true;
 }
@@ -2166,7 +2270,7 @@ static WINAPI __attribute__((noinline)) HCURSOR set_cursor_slow(HCURSOR c)
     /* a destroyed previous cursor (DestroyCursor of the active one; its slot maybe reused since) is no cursor any more: NULL */
     return (uintptr_t)prev >= 0x10000 && (!prev_gen || (c == prev ? live_gen : tt_cursoricon_gen(prev)) != prev_gen) ? NULL : prev;
 }
-static WINAPI HCURSOR tt_SetCursor(HCURSOR c)
+static WINAPI TT_NOSP HCURSOR tt_SetCursor(HCURSOR c)
 {
     if (__builtin_expect(cursor_noop_fast(c, tt_current(), true), 1))
         return c;

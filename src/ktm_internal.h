@@ -10,6 +10,7 @@
 #pragma once
 
 #include "titania.h"
+#include "util/completing.h"
 #include "util/nosuspend.h"
 #include "util/unwind_undo.h"
 #include <atomic>
@@ -163,6 +164,7 @@ struct KtmAsyncWaiter {
     ULONG buf_len = 0;
     ULONG *ret_len = nullptr;
     ULONG_PTR ctx = 0;
+    uint64_t issuer = 0;
 };
 
 struct KtmProtocolEntry {
@@ -230,6 +232,7 @@ struct rm_state {
     pthread_mutex_t nq_mu;
     pthread_cond_t nq_cv;
     bool closed = false;
+    tt_completing completing;   /* off-lock guest notif_buf/ret_len writes + IOCP posts (guarded by nq_mu, wakes on nq_cv) */
     std::deque<KtmNotification> nq;
     std::deque<KtmAsyncWaiter> async_waiters;
 

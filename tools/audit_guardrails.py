@@ -438,6 +438,9 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_GetCursorPos",
         "tt_GetPhysicalCursorPos",  # H9P-4 / H9A-13
         "tt_GetClipCursor",
+        "tt_SetCursor",             # H32-PERF-04
+        "tt_user32::tt_SetCursorPos",  # H32-PERF-04
+        "tt_ClipCursor",            # H32-PERF-04
     ),
     "user32_msg.o": (
         "tt_MsgWaitForMultipleObjects",

@@ -2998,6 +2998,7 @@ void tt_io_thread_exit(tt_thread *t)
     extern void tt_iphlp_thread_gone(uint64_t);
     extern void tt_hid_thread_gone(uint64_t);
     extern void tt_xusb_thread_gone(uint64_t);
+    extern void tt_ktm_thread_gone(uint64_t);
     extern void tt_sock_cancel_thread(tt_thread *);
     extern void tt_pipe_thread_gone(tt_thread *);
     extern void tt_dirwatch_thread_gone(tt_thread *);
@@ -3022,6 +3023,7 @@ void tt_io_thread_exit(tt_thread *t)
     tt_iphlp_thread_gone(t->serial);
     tt_hid_thread_gone(t->serial);
     tt_xusb_thread_gone(t->serial);
+    tt_ktm_thread_gone(t->serial);
 }
 static __attribute__((noinline)) WINAPI BOOL cancel_io_via_nt(void *fn, HANDLE h, OVERLAPPED_ *ov, bool ex)
 {

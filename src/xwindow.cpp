@@ -963,6 +963,7 @@ int tt_xwin_channel(HWND h, tt_xwin_info *info)
 }
 
 /* ------------------------------------------------------------------ the owner's side of a channel */
+uint32_t tt_xembed_cursor_taken_flag = 0;
 
 namespace {
 struct channel;
@@ -1215,6 +1216,7 @@ int nembeds;   /* live ones, read without the lock */
 bool dmg_wanted;   /* the test hook looked at the damage once: it is kept from then on */
 embed *hover, *grab, *kbd;   /* the pointer is over it / a button went down over it / it has the keyboard focus */
 embed *cursor_by;            /* its cursor shape is shown (the pointer is over it): P's goes back when it leaves */
+inline void set_cursor_by(embed *e) { cursor_by = e; __atomic_store_n(&tt_xembed_cursor_taken_flag, e != NULL ? 1u : 0u, __ATOMIC_RELEASE); }
 bool cursor_reapply;         /* the pointer left cursor_by: tt_user_cursor_reapply once the lock is let go */
 /* the root embed of a nested one (its parent is our window), under tt_wl_lock */
 embed *root_of(embed *e) { for (int d = 0; e->outer && d <= XEMBED_DEPTH; d++) e = e->outer; return e; }
@@ -1376,7 +1378,7 @@ void relayout_one(embed *e, int level = 0)
             if (hover == e) {
                 embed_post(hover, XE_LEAVE, 0, 0, 0);
                 hover = NULL;
-                if (cursor_by == e) { cursor_by = NULL; cursor_reapply = true; need_reapply = true; }
+                if (cursor_by == e) { set_cursor_by(NULL); cursor_reapply = true; need_reapply = true; }
             }
         }
         bool lost = pw && tt_window_draws_nowhere(pw);   /* under the lock (this takes none): what another thread read before must not follow on it */
@@ -1411,7 +1413,7 @@ void embed_end(embed *e)
     if (hover == e) hover = NULL;
     if (grab == e) grab = NULL;
     if (kbd == e) kbd = NULL;
-    if (cursor_by == e) { cursor_by = NULL; cursor_reapply = true; }
+    if (cursor_by == e) { set_cursor_by(NULL); cursor_reapply = true; }
     embeds.erase(std::remove(embeds.begin(), embeds.end(), e), embeds.end());   /* review 104b M5: nothing scans dead ones */
     /* nested children it vouched for go with it (topic 107): their channels close, their processes see it */
     for (embed *x : embeds) if (x->outer == e && x->ctl) x->ctl->broken = true;
@@ -1516,7 +1518,7 @@ bool embed_message(channel *c, const tt_xp_msg &m)
         int idc = m.id == 0 || (m.id >= 32512 && m.id <= 32651) ? (int)m.id : 32512;
         tt_wl_lock();
         bool over = hover == e;
-        if (over) { cursor_by = e; tt_wl_set_cursor_shape(idc); }
+        if (over) { set_cursor_by(e); tt_wl_set_cursor_shape(idc); }
         tt_wl_unlock();
         return true;
     }
@@ -2117,7 +2119,7 @@ bool tt_xembed_route_mouse(HWND top, POINT pt, UINT msg, WPARAM wp, bool capture
                 && (!t || e->depth >= t->depth)) t = e;   /* a nested child over its outer one (topic 107) */
     if (hover && hover != t) {
         embed_post(hover, XE_LEAVE, 0, 0, 0);
-        if (cursor_by == hover) { cursor_by = NULL; cursor_reapply = true; }   /* review 104b M2: its shape stayed on our windows */
+        if (cursor_by == hover) { set_cursor_by(NULL); cursor_reapply = true; }   /* review 104b M2: its shape stayed on our windows */
     }
     hover = t;
     if (t) {
@@ -2137,7 +2139,7 @@ bool tt_xembed_route_mouse(HWND top, POINT pt, UINT msg, WPARAM wp, bool capture
 bool tt_xembed_cursor_taken(void)
 {
     if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED) || !__atomic_load_n(&cursor_by, __ATOMIC_RELAXED)) return false;
-    tt_wl_lock(); bool r = cursor_by != NULL; cursor_by = NULL; tt_wl_unlock();
+    tt_wl_lock(); bool r = cursor_by != NULL; set_cursor_by(NULL); tt_wl_unlock();
     return r;
 }
 void tt_xembed_pointer_left(void)
@@ -2145,7 +2147,7 @@ void tt_xembed_pointer_left(void)
     if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED)) return;
     tt_wl_lock();
     if (hover) embed_post(hover, XE_LEAVE, 0, 0, 0);
-    if (cursor_by) { cursor_by = NULL; cursor_reapply = true; }   /* the compositor shows our shape on the next enter */
+    if (cursor_by) { set_cursor_by(NULL); cursor_reapply = true; }   /* the compositor shows our shape on the next enter */
     hover = NULL;
     tt_wl_unlock();
     reapply_cursor();

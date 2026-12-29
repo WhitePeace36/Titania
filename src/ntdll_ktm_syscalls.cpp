@@ -87,6 +87,7 @@ constexpr NTSTATUS ST_OBJECT_NAME_NOT_FOUND          = (NTSTATUS)0xC0000034;
 constexpr NTSTATUS ST_OBJECT_NAME_COLLISION          = (NTSTATUS)0xC0000035;
 constexpr NTSTATUS ST_OBJECT_PATH_NOT_FOUND          = (NTSTATUS)0xC000003A;
 constexpr NTSTATUS ST_OBJECT_PATH_SYNTAX_BAD         = (NTSTATUS)0xC000003B;
+constexpr NTSTATUS ST_CANCELLED                      = (NTSTATUS)0xC0000120;
 constexpr NTSTATUS ST_HANDLES_CLOSED                 = (NTSTATUS)0xC000012C;
 constexpr NTSTATUS ST_TRANSACTION_NOT_ACTIVE         = (NTSTATUS)0xC0190003;
 constexpr NTSTATUS ST_TRANSACTION_SUPERIOR_EXISTS    = (NTSTATUS)0xC0190012;
@@ -1030,6 +1031,7 @@ void rm_destroy(void *p)
 static pthread_mutex_t g_rm_retire_mu = PTHREAD_MUTEX_INITIALIZER;
 static rm_state *g_rm_retire_head = nullptr;
 static uint32_t g_rm_retire_pending = 0;
+static uint32_t g_ktm_async_active = 0;   /* queued async waiters + in-flight completions (fast path for tt_ktm_thread_gone) */
 
 void rm_retire_ref(void *p)
 {
@@ -1081,12 +1083,20 @@ void rm_last_close(void *p)
     cancelled.swap(r->async_waiters);
     old_iocp = std::move(r->iocp_obj);
     iocp_key = r->iocp_key;
+    if (!cancelled.empty()) r->completing.begin();
     pthread_cond_broadcast(&r->nq_cv);
     pthread_mutex_unlock(&r->nq_mu);
     if (old_iocp) {
         for (const auto &w : cancelled)
             tt_iocp_post(old_iocp.get(), iocp_key, (void *)w.ctx, (DWORD)ST_HANDLES_CLOSED, 0);
     }
+    pthread_mutex_lock(&r->nq_mu);
+    if (!cancelled.empty()) {
+        r->completing.end(&r->nq_cv);
+        __atomic_fetch_sub(&g_ktm_async_active, (uint32_t)cancelled.size(), __ATOMIC_RELEASE);
+    }
+    r->completing.wait(&r->nq_cv, &r->nq_mu);
+    pthread_mutex_unlock(&r->nq_mu);
     rm_drain_retired();
 }
 
@@ -1155,11 +1165,13 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n)
         has_waiter = true;
         break;
     }
-    if (has_waiter || !too_small.empty()) {
+    const uint32_t popped = (uint32_t)too_small.size() + (has_waiter ? 1u : 0u);
+    if (popped) {
         tt_object *raw_iocp = r->iocp_obj.get();
         __atomic_fetch_add(&raw_iocp->refs, 1, __ATOMIC_RELAXED);
         iocp_post_obj = tt::Ref(raw_iocp);
         iocp_key = r->iocp_key;
+        r->completing.begin();
     }
     if (!has_waiter) {
         /* Re-queue before completing too-small waiters so an immediate retry never misses n. */
@@ -1169,30 +1181,36 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n)
     }
     pthread_mutex_unlock(&r->nq_mu);
 
-    if (iocp_post_obj) {
-        for (const auto &w : too_small) {
-            tt_iocp_announce(iocp_post_obj.get());
-            if (w.ret_len) tt_poke_copy(w.ret_len, &total, sizeof total);
-            tt_iocp_post_announced(iocp_post_obj.get(), iocp_key, (void *)w.ctx, (DWORD)ST_BUFFER_TOO_SMALL, 0);
+    if (popped) {
+        if (iocp_post_obj) {
+            for (const auto &w : too_small) {
+                tt_iocp_announce(iocp_post_obj.get());
+                if (w.ret_len) tt_poke_copy(w.ret_len, &total, sizeof total);
+                tt_iocp_post_announced(iocp_post_obj.get(), iocp_key, (void *)w.ctx, (DWORD)ST_BUFFER_TOO_SMALL, 0);
+            }
         }
-    }
-    if (has_waiter && iocp_post_obj) {
-        NTSTATUS comp_st = ST_OK;
-        ULONG written = 0;
-        tt_iocp_announce(iocp_post_obj.get());   /* before the buffer changes */
-        TRANSACTION_NOTIFICATION_ hdr{};
-        hdr.TransactionKey = n.tx_key;
-        hdr.TransactionNotification = n.notif_type;
-        hdr.TmVirtualClock = n.vclock;
-        hdr.ArgumentLength = (ULONG)n.args.size();
-        if (waiter.buf && tt_poke_copy(waiter.buf, &hdr, sizeof hdr) &&
-            (n.args.empty() || tt_poke_copy((BYTE *)waiter.buf + sizeof hdr, n.args.data(), n.args.size()))) {
-            if (waiter.ret_len) tt_poke_copy(waiter.ret_len, &total, sizeof total);
-            written = total;
-        } else {
-            comp_st = ST_ACCESS_VIOLATION;
+        if (has_waiter && iocp_post_obj) {
+            NTSTATUS comp_st = ST_OK;
+            ULONG written = 0;
+            tt_iocp_announce(iocp_post_obj.get());   /* before the buffer changes */
+            TRANSACTION_NOTIFICATION_ hdr{};
+            hdr.TransactionKey = n.tx_key;
+            hdr.TransactionNotification = n.notif_type;
+            hdr.TmVirtualClock = n.vclock;
+            hdr.ArgumentLength = (ULONG)n.args.size();
+            if (waiter.buf && tt_poke_copy(waiter.buf, &hdr, sizeof hdr) &&
+                (n.args.empty() || tt_poke_copy((BYTE *)waiter.buf + sizeof hdr, n.args.data(), n.args.size()))) {
+                if (waiter.ret_len) tt_poke_copy(waiter.ret_len, &total, sizeof total);
+                written = total;
+            } else {
+                comp_st = ST_ACCESS_VIOLATION;
+            }
+            tt_iocp_post_announced(iocp_post_obj.get(), iocp_key, (void *)waiter.ctx, (DWORD)comp_st, written);
         }
-        tt_iocp_post_announced(iocp_post_obj.get(), iocp_key, (void *)waiter.ctx, (DWORD)comp_st, written);
+        pthread_mutex_lock(&r->nq_mu);
+        r->completing.end(&r->nq_cv);
+        __atomic_fetch_sub(&g_ktm_async_active, popped, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&r->nq_mu);
     }
 }
 
@@ -2000,7 +2018,8 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
             write_opt_retlen(ret_len, 0);
             return ST_TIMEOUT;
         }
-        r->async_waiters.push_back({ notif_buf, notif_len, ret_len, async_ctx });
+        __atomic_fetch_add(&tt_ktm::g_ktm_async_active, 1u, __ATOMIC_SEQ_CST);
+        r->async_waiters.push_back({ notif_buf, notif_len, ret_len, async_ctx, tt_issuer() });
         return ST_PENDING;
     }
 
@@ -2829,6 +2848,62 @@ static WINAPI NTSTATUS tt_NtRollbackRegistryTransaction(HANDLE tx_handle, ULONG 
     if (rt->state == 2u) return ST_TRANSACTION_ALREADY_ABORTED;
     rt->state = 2u;
     return ST_OK;
+}
+
+/* Cancel and drain every pending async NtGetNotificationResourceManager issued by a dying thread
+ * before its stack/buffers can be unmapped (called from iocp.cpp tt_io_thread_exit). */
+void tt_ktm_thread_gone(uint64_t serial)
+{
+    if (!serial || __builtin_expect(__atomic_load_n(&tt_ktm::g_ktm_async_active, __ATOMIC_SEQ_CST) == 0, 1))
+        return;
+    std::vector<tt::Ref> rms;
+    {
+        auto &reg = tt_ktm::ktm_reg();
+        tt::ScopedLock lk(reg.mu);
+        for (const auto &kv : reg.rms) {
+            tt_object *o = kv.second;
+            int refs = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+            while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+            if (refs > 0) rms.push_back(tt::Ref(o));
+        }
+    }
+    for (const auto &rm_obj : rms) {
+        auto *r = (tt_ktm::rm_state *)rm_obj->u.custom.data;
+        if (!r) continue;
+        std::vector<tt_ktm::KtmAsyncWaiter> cancelled;
+        tt::Ref iocp_post_obj;
+        ULONG_PTR iocp_key = 0;
+        pthread_mutex_lock(&r->nq_mu);
+        for (auto it = r->async_waiters.begin(); it != r->async_waiters.end();) {
+            if (it->issuer == serial) {
+                cancelled.push_back(*it);
+                it = r->async_waiters.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (!cancelled.empty()) {
+            if (r->iocp_obj) {
+                tt_object *raw_iocp = r->iocp_obj.get();
+                __atomic_fetch_add(&raw_iocp->refs, 1, __ATOMIC_RELAXED);
+                iocp_post_obj = tt::Ref(raw_iocp);
+                iocp_key = r->iocp_key;
+            }
+            r->completing.begin();
+        }
+        pthread_mutex_unlock(&r->nq_mu);
+        if (!cancelled.empty() && iocp_post_obj) {
+            for (const auto &w : cancelled)
+                tt_iocp_post(iocp_post_obj.get(), iocp_key, (void *)w.ctx, (DWORD)ST_CANCELLED, 0);
+        }
+        pthread_mutex_lock(&r->nq_mu);
+        if (!cancelled.empty()) {
+            r->completing.end(&r->nq_cv);
+            __atomic_fetch_sub(&tt_ktm::g_ktm_async_active, (uint32_t)cancelled.size(), __ATOMIC_RELEASE);
+        }
+        r->completing.wait(&r->nq_cv, &r->nq_mu);
+        pthread_mutex_unlock(&r->nq_mu);
+    }
 }
 
 /* ================================================================== Exports (41 Nt* + 41 Zw*) */
