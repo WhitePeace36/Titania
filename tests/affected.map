@@ -22092,3 +22092,8 @@ src/d2d1_effect_render.cpp            ^test_h35_p2_perf_wf_usp_1440\b
 src/wic_convert.cpp                   ^test_h35_p2_perf_wf_usp_1440\b
 src/usp10.cpp                         ^test_h35_p2_perf_wf_usp_1440\b
 tests/test_h35_p2_perf_wf_usp_1440.c  ^test_h35_p2_perf_wf_usp_1440\b
+# test_h34_p2_perf08_gdip_1440: Bug Hunt 34 P2 H34-PERF-08 (gdiplus_brush, gdiplus_draw, gdiplus_path)
+src/gdiplus_brush.cpp                 ^test_h34_p2_perf08_gdip_1440\b
+src/gdiplus_draw.cpp                  ^test_h34_p2_perf08_gdip_1440\b
+src/gdiplus_path.cpp                  ^test_h34_p2_perf08_gdip_1440\b
+tests/test_h34_p2_perf08_gdip_1440.c  ^test_h34_p2_perf08_gdip_1440\b
