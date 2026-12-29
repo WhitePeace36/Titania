@@ -22270,3 +22270,6 @@ src/nt_io.cpp                        ^test_h46_p1_uni01_reg_apc_1440\b
 src/file.cpp                         ^test_h46_p1_uni01_reg_apc_1440\b
 src/pipe.cpp                         ^test_h46_p1_uni01_reg_apc_1440\b
 tests/test_h46_p1_uni01_reg_apc_1440.c ^test_h46_p1_uni01_reg_apc_1440\b
+# test_h45_p0_rpc_nfi01_1440: Bug Hunt 45 P0 H45-NFI-01 + P1 H45-NFI-08 (rpc_rt single-snapshot + off-guard account name)
+src/rpc_rt.cpp                        ^test_h45_p0_rpc_nfi01_1440\b
+tests/test_h45_p0_rpc_nfi01_1440.c    ^test_h45_p0_rpc_nfi01_1440\b
