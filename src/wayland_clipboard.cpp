@@ -30,7 +30,7 @@ struct clip_src { struct wl_data_source *s; uint32_t gen; bool done, refused, co
 static std::vector<clip_src> clip_srcs;
 static uint32_t clip_gen, clip_conf_gen;   /* the newest source made; the newest the compositor named the selection */
 static bool clip_conf_lost;                /* that one was cancelled while clip_source's set had no answer yet */
-static bool clip_lost_due;                 /* clip_settled found the selection lost: told by clip_cb_after */
+static bool clip_lost_due;                 /* clip_settled ran on cb_queue (rare pre-set_queue race): told by clip_cb_after */
 static struct wl_data_source *clip_over;                 /* the one that was the selection when a set was queued */
 static bool clip_seen_foreign; static std::vector<std::string> clip_seen_mimes;   /* else the foreign one we saw then */
 static bool clip_deciding;                               /* queued set waiting on user32 to compare same-MIME foreign text */
@@ -599,6 +599,7 @@ static void clip_settled(void *d, struct wl_callback *cb, uint32_t t)
                 src_drop(clip_source); clip_source = NULL; clip_conf_lost = false; lost = true;
             } else if (!has_confirmed_src()) {
                 src_drop(clip_source); clip_source = NULL;
+                if (clip_sel && !is_ours(clip_sel)) lost = true;
             }
         } else if (r->s == clip_source && !clip_pending && !has_confirmed_src()) {
             src_drop(clip_source); clip_source = NULL;
@@ -608,12 +609,17 @@ static void clip_settled(void *d, struct wl_callback *cb, uint32_t t)
             src_drop(r->s);
         }
     }
-    /* cb_dispatch holds tt_wl_lock around us: user32 hears of the loss from clip_cb_after, with no lock held */
-    if (lost) __atomic_store_n(&clip_lost_due, true, __ATOMIC_RELEASE);
-    tt_wl_unlock();
+    if (lost && in_cb_dispatch) {
+        __atomic_store_n(&clip_lost_due, true, __ATOMIC_RELEASE);
+        tt_wl_unlock();
+    } else if (lost) {
+        clip_lost_unlock();
+    } else {
+        tt_wl_unlock();
+    }
 }
 static const struct wl_callback_listener clip_settled_listener = { clip_settled };
-/* event thread, after cb_dispatch released tt_wl_lock: tell a loss clip_settled found */
+/* event thread, after cb_dispatch released tt_wl_lock: tell a loss clip_settled found if it ran on cb_queue */
 void tt_wl::clip_cb_after(void)
 {
     if (!__atomic_load_n(&clip_lost_due, __ATOMIC_ACQUIRE)) return;
@@ -668,8 +674,7 @@ void tt_wl::clip_set_locked(uint32_t serial)
     clip_test_last_set_serial = serial;
     wl_data_device_set_selection(wl.data_device, clip_source, serial);
     if (clip_src *r = clip_source ? src_find(clip_source) : NULL)
-        if (struct wl_callback *cb = wl_display_sync(wl_cb_display()))
-            wl_callback_add_listener(cb, &clip_settled_listener, (void *)(uintptr_t)r->gen);
+        sync_listen_default_locked(&clip_settled_listener, (void *)(uintptr_t)r->gen);
     clip_pending = clip_awaiting = clip_deciding = false;
     clip_over = NULL;
 }
@@ -1115,6 +1120,126 @@ int tt_wl_clip_paste_test(int which)
         bool ok_idle = (dnd.offer == NULL);
         tt_wl_unlock();
         if (ok_idle) mask |= 1 << 2;
+        return 0x14400000 | mask;
+    }
+    if (which == 4) {
+        if (!wl.ok || !wl.display || !wl.data_device_mgr) return 0;
+        int mask = 0;
+        /* bit 0: app-thread sync_listen_default_locked emits immediately onto default queue (!in_cb_dispatch) */
+        struct default_sync_probe { int done; bool saw_cb; pthread_t tid; };
+        static const struct wl_callback_listener probe_listener = {
+            [](void *d, struct wl_callback *cb, uint32_t) {
+                wl_callback_destroy(cb);
+                auto *st = (default_sync_probe *)d;
+                st->tid = pthread_self();
+                st->saw_cb = in_cb_dispatch;
+                __atomic_store_n(&st->done, 1, __ATOMIC_RELEASE);
+            }
+        };
+        default_sync_probe *st = new (std::nothrow) default_sync_probe{ 0, true, 0 };
+        if (st) {
+            tt_wl_lock();
+            bool sent = sync_listen_default_locked(&probe_listener, st);
+            tt_wl_unlock();
+            if (sent) {
+                flush();
+                for (int i = 0; i < 250 && !__atomic_load_n(&st->done, __ATOMIC_ACQUIRE); i++) {
+                    struct timespec ts = { 0, 2000000 };
+                    nanosleep(&ts, NULL);
+                }
+                if (__atomic_load_n(&st->done, __ATOMIC_ACQUIRE) && !st->saw_cb && pthread_equal(st->tid, wl.thread))
+                    mask |= 1 << 0;
+            }
+            if (__atomic_load_n(&st->done, __ATOMIC_ACQUIRE) || !sent) delete st;
+        }
+
+        tt_wl_lock();
+        auto saved_srcs = std::move(clip_srcs);
+        clip_srcs.clear();
+        auto *saved_src = clip_source;
+        auto *saved_over = clip_over;
+        auto *saved_sel = clip_sel;
+        uint32_t saved_gen = clip_gen, saved_cgen = clip_conf_gen;
+        bool saved_clost = clip_conf_lost, saved_pend = clip_pending, saved_aw = clip_awaiting, saved_dec = clip_deciding;
+        auto *saved_kf = wl.keyboard_focus;
+        struct tt_wl_window fake_kf{};
+        struct tt_wl_window *kf_nonnull = saved_kf ? saved_kf : &fake_kf;
+        clip_source = NULL; clip_over = NULL; clip_conf_lost = false;
+        clip_pending = false; clip_awaiting = false; clip_deciding = false;
+        __atomic_store_n(&clip_lost_due, false, __ATOMIC_RELAXED);
+
+        /* bit 1: clip_settled under in_cb_dispatch defers clip_lost_unlock via clip_lost_due; clip_cb_after drains it */
+        struct wl_data_source *s1 = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        struct wl_callback *cb1 = wl_display_sync(wl_cb_display());
+        if (s1 && cb1) {
+            uint32_t g1 = ++clip_gen;
+            clip_source = s1;
+            clip_conf_lost = true;
+            clip_srcs.push_back({ s1, g1, false, false, false });
+            wl.keyboard_focus = kf_nonnull;
+            in_cb_dispatch = true;
+            clip_settled((void *)(uintptr_t)g1, cb1, 0);
+            in_cb_dispatch = false;
+            bool deferred = (clip_source == NULL && !clip_conf_lost && __atomic_load_n(&clip_lost_due, __ATOMIC_ACQUIRE));
+            tt_wl_unlock();
+            clip_cb_after();
+            tt_wl_lock();
+            if (deferred && !__atomic_load_n(&clip_lost_due, __ATOMIC_ACQUIRE)) mask |= 1 << 1;
+            if (src_find(s1)) src_drop(s1);
+            clip_source = NULL; clip_conf_lost = false;
+        } else {
+            if (cb1) wl_callback_destroy(cb1);
+            if (s1) wl_data_source_destroy(s1);
+        }
+
+        /* bit 2: clip_settled under in_cb_dispatch with foreign clip_sel sets clip_lost_due; clip_cb_after drains it */
+        struct wl_data_source *s2 = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        struct wl_callback *cb2 = wl_display_sync(wl_cb_display());
+        clip_offer *foreign_sel = new (std::nothrow) clip_offer{ NULL, { "text/plain" }, 0, 0 };
+        if (s2 && cb2 && foreign_sel) {
+            uint32_t g2 = ++clip_gen;
+            clip_source = s2;
+            clip_conf_lost = false;
+            clip_sel = foreign_sel;
+            clip_srcs.push_back({ s2, g2, false, false, false });
+            wl.keyboard_focus = kf_nonnull;
+            in_cb_dispatch = true;
+            clip_settled((void *)(uintptr_t)g2, cb2, 0);
+            in_cb_dispatch = false;
+            bool deferred = (clip_source == NULL && __atomic_load_n(&clip_lost_due, __ATOMIC_ACQUIRE));
+            tt_wl_unlock();
+            clip_cb_after();
+            tt_wl_lock();
+            if (clip_sel == foreign_sel) { clip_sel = saved_sel; delete foreign_sel; }
+            else clip_sel = saved_sel;
+            if (deferred && !__atomic_load_n(&clip_lost_due, __ATOMIC_ACQUIRE)) mask |= 1 << 2;
+            if (src_find(s2)) src_drop(s2);
+            clip_source = NULL;
+        } else {
+            delete foreign_sel;
+            if (cb2) wl_callback_destroy(cb2);
+            if (s2) wl_data_source_destroy(s2);
+        }
+
+        /* bit 3: tt_wl_clip_set clears stale clip_lost_due */
+        struct wl_data_device *saved_dd = wl.data_device;
+        if (!wl.data_device) wl.data_device = (struct wl_data_device *)(uintptr_t)0x1;
+        __atomic_store_n(&clip_lost_due, true, __ATOMIC_RELEASE);
+        wl.keyboard_focus = NULL;
+        tt_wl_unlock();
+        bool set_ok = tt_wl_clip_set({});
+        tt_wl_lock();
+        wl.data_device = saved_dd;
+        if (set_ok && !__atomic_load_n(&clip_lost_due, __ATOMIC_ACQUIRE)) mask |= 1 << 3;
+
+        clip_srcs = std::move(saved_srcs);
+        clip_source = saved_src; clip_over = saved_over; clip_sel = saved_sel;
+        clip_gen = saved_gen; clip_conf_gen = saved_cgen;
+        clip_conf_lost = saved_clost; clip_pending = saved_pend; clip_awaiting = saved_aw; clip_deciding = saved_dec;
+        wl.keyboard_focus = saved_kf;
+        __atomic_store_n(&clip_lost_due, false, __ATOMIC_RELAXED);
+        tt_wl_unlock();
+        flush();
         return 0x14400000 | mask;
     }
     return 0;

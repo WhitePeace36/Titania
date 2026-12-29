@@ -2373,6 +2373,7 @@ static void apply_create_minmax(tt_window *w, int cmd)
     if (to_min) target = compute_min_rect(w);
     else if (!compute_max_rect(w, &target)) return;
     w->minimized = to_min;
+    w->restore_on_focus = to_min;
     tt_vk_window_minimized();
     w->maximized = !to_min;
     bool defer_max = false;
@@ -2498,7 +2499,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
             if (show) {
                 if (sync_backend(w) && size_needed_out) *size_needed_out = true;
                 tt_wlhints_before_show(w);
-                if (!was) tt_wl_set_passive(w->wl, cmd == 8 /* SWP_NOACTIVATE */);
+                if (!was) tt_wl_set_passive(w->wl, !w->minimized && cmd == 8 /* SWP_NOACTIVATE */);
             }
             tt_wl_show(w->wl, show);
         }
@@ -2685,7 +2686,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         w->style &= ~(WS_MINIMIZE | WS_MAXIMIZE);
         if (was_max) tt_wl_set_maximized(w->wl, false);
     }
-    w->restore_on_focus = w->minimized && (was_min ? w->restore_on_focus : was);
+    w->restore_on_focus = w->minimized;
     if (w->minimized != was_min) tt_dcomp_window_changed();
     placement_on_show(w, was_min, was_max, cmd);
 

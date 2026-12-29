@@ -222,8 +222,8 @@ HWND tt_user_menu_capture(HWND h, bool enter)
     }
     return h;
 }
-/* lParam of the SC_RESTORE a compositor focus posts (tt_user_on_focus): DefWindowProc acts on it only while minimized */
-static const LPARAM TT_SC_RESTORE_FOCUS = 0x54540282;
+/* Set around focus-driven SC_RESTORE so DefWindowProc restores without duplicate WM_ACTIVATE or leaking a sentinel lParam. */
+static thread_local HWND focus_restore_hwnd;
 bool tt_wl_minimize_pending(struct tt_wl_window *ww);
 void tt_dinput_focus_lost(void);                                        /* dinput.cpp */
 void tt_dinput_foreground_lost(void);
@@ -650,15 +650,19 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
         return TRUE;
     }
     case WM_SYSCOMMAND:
-        if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SYSCOMMAND_, wp, lp == TT_SC_RESTORE_FOCUS ? 0 : lp)) return 0;
+        if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SYSCOMMAND_, wp, lp)) return 0;
         switch (wp & 0xFFF0) {
         case 0xF060: if (w && (w->style & WS_DISABLED)) return 0; return tt_SendMessageW(h, WM_CLOSE, 0, 0);   /* SC_CLOSE: sent, as on Windows (Ctrl+F4 closes an MDI child at once) */
         case 0xF020: if (w && (w->style & WS_DISABLED)) return 0; tt_ShowWindow(h, SW_MINIMIZE); return 0;        /* SC_MINIMIZE */
         case 0xF030: if (w && (w->style & WS_DISABLED)) return 0; tt_ShowWindow(h, SW_SHOWMAXIMIZED); return 0;   /* SC_MAXIMIZE */
-        case 0xF120:   /* SC_RESTORE; the one a compositor focus posted (lParam TT_SC_RESTORE_FOCUS) only while still minimized */
+        case 0xF120:   /* SC_RESTORE; focus-driven restore only while still minimized (activation follows in activation_run) */
             if (w && (w->style & WS_DISABLED)) return 0;
-            if (lp != TT_SC_RESTORE_FOCUS) tt_ShowWindow(h, SW_RESTORE);
-            else if (w && w->minimized) show_window(h, SW_RESTORE, false, nullptr, false);   /* its WM_ACTIVATEAPP and WM_ACTIVATE are posted behind this message */
+            if (focus_restore_hwnd == h && lp == 0) {
+                focus_restore_hwnd = NULL;
+                if (w && w->minimized) show_window(h, SW_RESTORE, false, nullptr, false);
+            } else {
+                tt_ShowWindow(h, SW_RESTORE);
+            }
             return 0;
         case 0xF010: if (w && (w->style & WS_DISABLED)) return 0; move_size_loop(h, 0, lp); return 0;                  /* SC_MOVE (+ HTCAPTION from a caption drag) */
         case 0xF000: if (w && (w->style & WS_DISABLED)) return 0; move_size_loop(h, (int)(wp & 0xF), lp); return 0;    /* SC_SIZE + WMSZ_* */
@@ -1200,6 +1204,7 @@ struct activation {
     bool on;
     uint8_t app;               /* APP_* */
     bool activate;             /* WM_NCACTIVATE and WM_ACTIVATE */
+    bool restore = false;      /* deliver focus-driven WM_SYSCOMMAND(SC_RESTORE, 0) atomically before activation */
 };
 void tt_user32::activate_app(tt_thread *t, bool on, DWORD other_tid)
 {
@@ -1217,6 +1222,18 @@ static void activation_run(void *p)
 {
     activation a = *(activation *)p;
     delete (activation *)p;
+    if (a.restore) {
+        if (tt_window *rw = alive(tt_window_get(a.hwnd)); rw && rw->minimized) {
+            HWND prev_fr = NULL;
+            tt::UnwindUndo fr_undo([&] { return (void *)(prev_fr = focus_restore_hwnd); },
+                                   [](void *old_h) { focus_restore_hwnd = (HWND)old_h; });
+            focus_restore_hwnd = a.hwnd;
+            send_notify(a.hwnd, WM_SYSCOMMAND, 0xF120 /* SC_RESTORE */, 0);
+            fr_undo.back();
+            focus_restore_hwnd = prev_fr;
+        }
+        if (tt_window *rw = alive(tt_window_get(a.hwnd)); rw && rw->minimized) a.state |= 0x10000u;
+    }
     auto tell = [](HWND h, UINT m, WPARAM wp, LPARAM lp) { if (alive(tt_window_get(h))) send_notify(h, m, wp, lp); };
     auto app = [&] {
         if (a.app == APP_THREAD) activate_app(tt_current(), a.on, a.other_tid);
@@ -1357,7 +1374,6 @@ static void focus_event(tt_window *w, bool focused)
          * bar) is restored the way Windows' shell does it (bug 282: Unity stayed minimized and drew nothing).
          * A pre-minimize enter arriving before set_minimized settled on the compositor is not a restore (P2W-2). */
         bool restore = w->minimized && w->restore_on_focus && !tt_wl_minimize_pending(w->wl);
-        if (restore) queue_post(w->thread, w->hwnd, WM_SYSCOMMAND, 0xF120 /* SC_RESTORE */, TT_SC_RESTORE_FOCUS);
         if (!had) {
             tt_window *pw = alive(tt_window_get(prev_act));   /* another window of the program: it stays the active program */
             DWORD ptid = pw && pw->thread ? (DWORD)pw->thread->tid : 0, tid = w->thread ? (DWORD)w->thread->tid : 0;
@@ -1372,9 +1388,11 @@ static void focus_event(tt_window *w, bool focused)
                 window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, cw);
                 queue_post(cw->thread, cw->hwnd, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
             }
-            if (pw) post_activation(pw->thread, { pw->hwnd, same ? w->hwnd : NULL, same ? NULL : of, NULL, same ? keep : NULL, tid, pw->minimized ? 0x10000u : 0u, false, app, true });
+            if (pw) post_activation(pw->thread, { pw->hwnd, same ? w->hwnd : NULL, same ? NULL : of, NULL, same ? keep : NULL, tid, pw->minimized ? 0x10000u : 0u, false, app, true, false });
             post_activation(w->thread, { w->hwnd, same ? prev_act : NULL, same || !pw ? of : NULL, back ? NULL : keep, keep, ptid,
-                                         w->minimized && !restore ? 0x10001u : 1u /* HIWORD: fMinimized */, true, app, true });
+                                         w->minimized && !restore ? 0x10001u : 1u /* HIWORD: fMinimized */, true, app, true, restore });
+        } else if (restore) {
+            post_activation(w->thread, { w->hwnd, NULL, NULL, NULL, NULL, 0, 0, true, APP_NONE, false, true });
         }
         /* a clip or hidden cursor set while inactive takes effect now (on the window's thread, which owns that state). Not
          * on deactivation: the compositor ends the constraint itself then, and an unlock from here would warp the pointer */

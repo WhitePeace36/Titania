@@ -1339,6 +1339,8 @@ struct wl_input_batch_scope {
 /* Set once wl.display is exposed to external readers (Vulkan WSI / EGL). */
 static uint8_t wl_display_shared;
 
+bool tt_wl::in_cb_dispatch;
+
 static int cb_dispatch(void)
 {
     if (!wl.cb_queue) { clip_cb_after(); dpi_cb_after(); return 0; }   /* (its callbacks ran on the default queue) */
@@ -1348,7 +1350,9 @@ static int cb_dispatch(void)
     }
     if (errno != EAGAIN) return -1;
     tt_wl_lock();
+    in_cb_dispatch = true;
     int r = wl_display_dispatch_queue_pending(wl.display, wl.cb_queue);
+    in_cb_dispatch = false;
     tt_wl_unlock();
     clip_cb_after();   /* user32 hooks a cb_queue listener left for after the lock (lock order: clip_lock before tt_wl_lock) */
     dpi_cb_after();

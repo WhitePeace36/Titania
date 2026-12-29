@@ -744,6 +744,23 @@ static bool sync_listen(const struct wl_callback_listener *l, void *d)
     wl_callback_add_listener(cb, l, d);
     return true;
 }
+/* Emit wl_display.sync immediately into the same wire buffer on the default queue so wl_callback.done
+ * dispatches in exact wire order relative to xdg_surface.configure, kb_enter/leave, and dd_selection. Under tt_wl_lock(). */
+bool tt_wl::sync_listen_default_locked(const struct wl_callback_listener *l, void *d)
+{
+    if (__builtin_expect(tt_wl_h15a_fail_proxy, 0)) return false;
+    if (pthread_self() == wl.thread) {
+        struct wl_callback *cb = wl_display_sync(wl.display);
+        if (!cb) return false;
+        wl_callback_add_listener(cb, l, d);
+        return true;
+    }
+    struct wl_callback *cb = wl_display_sync(wl_cb_display());
+    if (!cb) return false;
+    wl_callback_add_listener(cb, l, d);
+    wl_proxy_set_queue((struct wl_proxy *)cb, NULL);
+    return true;
+}
 /* Under the lock, on hide, the role objects already destroyed (that unmaps), when a paced commit
  * may still wait in the compositor (fifo barrier, commit timestamp). The unmapping commit would
  * queue behind it, and xdg_wm_base.get_xdg_surface on the same surface would meet its buffer: a
@@ -1790,7 +1807,7 @@ static bool fs_send_locked(struct tt_wl_window *ww)
     g->fs_sync_ns = 0;
     if (!ww->fs_req) { do fs_seq++; while (!(fs_seq & 0x0FFFFFFF)); ww->fs_req = fs_seq; ww->fs_req_ns = mono_ns(); }
     g->fs_wait_seq = ww->fs_req;
-    if (wl.ok) sync_listen(&fs_sync_listener, (void *)(uintptr_t)g->fs_wait_seq);
+    if (wl.ok) sync_listen_default_locked(&fs_sync_listener, (void *)(uintptr_t)g->fs_wait_seq);
     return true;
 }
 uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
@@ -1807,7 +1824,7 @@ uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
         g.fs_wait_seq = 0;   /* armed in tt_wl_show after initial wl_surface_commit */
     } else if (!fs_send_locked(ww) && !g.fs_wait && ww->configured) {
         g.fs_wait_seq = fs_seq;
-        if (wl.ok) sync_listen(&fs_sync_listener, (void *)(uintptr_t)fs_seq);
+        if (wl.ok) sync_listen_default_locked(&fs_sync_listener, (void *)(uintptr_t)fs_seq);
     }
     uint32_t r = fs_seq & 0x0FFFFFFF;
     update_inhibit_locked(ww);
@@ -1884,7 +1901,7 @@ static bool max_send_locked(struct tt_wl_window *ww)
     g->max_sync_ns = 0;
     if (!ww->max_req) { do max_seq++; while (!max_seq); ww->max_req = max_seq; ww->max_req_ns = mono_ns(); }
     g->max_wait_seq = ww->max_req;
-    if (wl.ok) sync_listen(&max_sync_listener, (void *)(uintptr_t)g->max_wait_seq);
+    if (wl.ok) sync_listen_default_locked(&max_sync_listener, (void *)(uintptr_t)g->max_wait_seq);
     return true;
 }
 void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
@@ -1900,7 +1917,7 @@ void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
         g.max_wait_seq = 0;   /* armed in tt_wl_show after initial wl_surface_commit */
     } else if (!max_send_locked(ww) && !g.max_wait && ww->configured) {
         g.max_wait_seq = max_seq;
-        if (wl.ok) sync_listen(&max_sync_listener, (void *)(uintptr_t)max_seq);
+        if (wl.ok) sync_listen_default_locked(&max_sync_listener, (void *)(uintptr_t)max_seq);
     }
     tt_wl_unlock();
     flush();
@@ -1947,12 +1964,12 @@ static void state_after_commit(struct tt_wl_window *ww)
     if (ww->fs_req && (int32_t)(g->fs_done - ww->fs_req) < 0) {
         ww->fs_req_ns = mono_ns();
         g->fs_wait_seq = ww->fs_req;
-        sync_listen(&fs_sync_listener, (void *)(uintptr_t)ww->fs_req);
+        sync_listen_default_locked(&fs_sync_listener, (void *)(uintptr_t)ww->fs_req);
     }
     if (ww->max_req && (int32_t)(g->max_done - ww->max_req) < 0) {
         ww->max_req_ns = mono_ns();
         g->max_wait_seq = ww->max_req;
-        sync_listen(&max_sync_listener, (void *)(uintptr_t)ww->max_req);
+        sync_listen_default_locked(&max_sync_listener, (void *)(uintptr_t)ww->max_req);
     }
 }
 /* under the lock: called from xdg_configure after ack+commit and ww->configured = true */
@@ -2053,6 +2070,7 @@ void tt_wl::send_minimized_locked(struct tt_wl_window *ww)
 {
     if (!ww || !ww->top) return;
     ww->minimized = true;
+    ww->passive = false;
     unmap_child_popups(ww, true, true);
     xdg_toplevel_set_minimized(ww->top);
     if (!wl.ok) return;
@@ -2062,9 +2080,16 @@ void tt_wl::send_minimized_locked(struct tt_wl_window *ww)
     if (ww->configured && ww->shown) {
         if (!++min_seq) min_seq = 1;
         g.min_req = min_seq;
-        sync_listen(&min_sync_listener, (void *)(uintptr_t)min_seq);
+        sync_listen_default_locked(&min_sync_listener, (void *)(uintptr_t)min_seq);
     } else {
         g.min_req = 0;   /* compositor ignores set_minimized before map; activate_mapped re-sends + syncs */
+    }
+}
+void tt_wl::clear_minimize_wait_locked(struct tt_wl_window *ww)
+{
+    if (wl_state_guard *g = state_guard_find(ww)) {
+        g->min_wait = false;
+        g->min_req = 0;
     }
 }
 bool tt_wl_minimize_pending(struct tt_wl_window *ww)
@@ -2074,7 +2099,8 @@ bool tt_wl_minimize_pending(struct tt_wl_window *ww)
     wl_state_guard *g = state_guard_find(ww);
     bool pending = false;
     if (g && g->min_wait) {
-        if (!ww->configured || !g->min_req) pending = mono_ns() - g->min_req_ns <= 1000000000;
+        if (!ww->configured) pending = mono_ns() - g->min_req_ns <= 500000000;
+        else if (!g->min_req) pending = false;
         else pending = (int32_t)(g->min_done - g->min_req) < 0 && mono_ns() - g->min_req_ns <= 500000000;
         if (!pending) g->min_wait = false;
     }
@@ -2084,7 +2110,7 @@ bool tt_wl_minimize_pending(struct tt_wl_window *ww)
 bool tt_wl::minimize_sync_in_flight_locked(struct tt_wl_window *ww)
 {
     wl_state_guard *g = state_guard_find(ww);
-    return g && g->min_req && (int32_t)(g->min_done - g->min_req) < 0 && mono_ns() - g->min_req_ns <= 500000000;
+    return g && g->min_wait && g->min_req && (int32_t)(g->min_done - g->min_req) < 0 && mono_ns() - g->min_req_ns <= 500000000;
 }
 void tt_wl_set_minimized(struct tt_wl_window *ww, bool minimized)
 {
@@ -2095,11 +2121,12 @@ void tt_wl_set_minimized(struct tt_wl_window *ww, bool minimized)
     ww->minimized = minimized;
     bool sent = false;
     if (minimized) {
+        ww->passive = false;
         sent = unmap_child_popups(ww, true, true, &lost);   /* a shadow that stays shown minimizes with its owner */
         if (ww->top) { send_minimized_locked(ww); sent = true; }
         else if (wl.ok) { wl_state_guard &g = state_guard(ww); g.min_wait = true; g.min_req = 0; g.min_req_ns = mono_ns(); }
     } else {
-        if (wl_state_guard *g = state_guard_find(ww)) g->min_wait = false;
+        clear_minimize_wait_locked(ww);
         ww->deactivated = false;
         if (ww->shown && ww->configured) {
             sent = reposition_child_popups_locked(ww);   /* shadows kept their place while the owner was at (-32000, -32000) */

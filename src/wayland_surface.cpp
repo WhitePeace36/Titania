@@ -2673,7 +2673,11 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
         owner_mapped(ww);
         activated_now = activate_mapped(ww);
     } else {
+        bool prev_suspended = ww->cfg_suspended;
         suspended_changed |= apply_suspended_locked(ww, ww->pending_suspended, &lost);
+        if (ww->minimized && ww->activated && !prev_act &&
+            (!minimize_sync_in_flight_locked(ww) || (prev_suspended && !ww->pending_suspended)))
+            clear_minimize_wait_locked(ww);
         if (ww->activated != prev_act && !ww->minimized && (ww->activated || !minimize_sync_in_flight_locked(ww)))
             suspended_changed |= apply_activated_locked(ww, ww->activated, &lost);
     }
@@ -2740,8 +2744,10 @@ static int pending_dpi_count;
 void tt_wl::dpi_cb_after(void)
 {
     if (!__atomic_load_n(&pending_dpi_count, __ATOMIC_ACQUIRE)) return;
+    struct pending_cfg_note { tt_window *win; int w, h; bool fs, mx, act; };
     std::vector<pending_dpi_note> todo;
     std::vector<struct tt_wl_window *> resizes;
+    std::vector<pending_cfg_note> cfgs;
     bool need_flush = false;
     tt_wl_lock();
     todo.swap(pending_dpi_notes);
@@ -2750,10 +2756,31 @@ void tt_wl::dpi_cb_after(void)
     for (struct tt_wl_window *ww : resizes) {
         if (!ww->win || ww->is_popup || ww->is_layer || !tt_user32::proc_dpi_aware()) continue;
         double ds = dpi_scale_locked(ww);
-        if (resize_for_scale_locked(ww, ds)) need_flush = true;
+        if (ww->cfg_maximized && !ww->cfg_fullscreen) {
+            if (ww->configured && ww->shown && ww->surface && ww->surf_w > 0 && ww->surf_h > 0) {
+                int rw = ds > 1.0 ? std::max(1, (int)lround(ww->surf_w * ds)) : ww->surf_w;
+                int rh = ds > 1.0 ? std::max(1, (int)lround(ww->surf_h * ds)) : ww->surf_h;
+                if (rw != ww->app_w || rh != ww->app_h) {
+                    ww->app_w = rw; ww->app_h = rh;
+                    prepare_background_locked(ww);
+                    if (ww->win && ww->configured && ww->shown && ww->surface) {
+                        update_vk_viewport(ww);
+                        attach_background(ww);
+                        update_constraint(ww);
+                        reposition_child_popups_locked(ww, false);
+                        wl_surface_commit(ww->surface);
+                        need_flush = true;
+                        cfgs.push_back({ ww->win, rw, rh, ww->cfg_fullscreen, ww->cfg_maximized, ww->activated });
+                    }
+                }
+            }
+        } else if (resize_for_scale_locked(ww, ds)) {
+            need_flush = true;
+        }
     }
     tt_wl_unlock();
     if (need_flush) flush();
+    for (const auto &c : cfgs) tt_user_on_configure(c.win, c.w, c.h, c.fs, c.mx, c.act, true, 0);
     for (const auto &n : todo) tt_user_on_dpi_changed(n.win, n.dpi);
 }
 

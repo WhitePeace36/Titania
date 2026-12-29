@@ -20231,3 +20231,12 @@ src/seh.cpp                           ^test_selfterm_diag_1440\b
 src/seh32.cpp                         ^test_selfterm_diag_1440\b
 src/util/veh_common.h                 ^test_selfterm_diag_1440\b
 tests/test_selfterm_diag_1440.c       ^test_selfterm_diag_1440\b
+# test_cod_alttab_freeze_1440: CoD Cold War 1st-Alt-Tab-freeze RC-1/RC-2/RC-3 & cb_queue/QS_INTERNAL_ siblings
+src/user32_window.cpp                 ^test_cod_alttab_freeze_1440\b
+src/user32_events.cpp                 ^test_cod_alttab_freeze_1440\b
+src/wayland_internal.h                ^test_cod_alttab_freeze_1440\b
+src/wayland.cpp                       ^test_cod_alttab_freeze_1440\b
+src/wayland_popup.cpp                 ^test_cod_alttab_freeze_1440\b
+src/wayland_surface.cpp               ^test_cod_alttab_freeze_1440\b
+src/wayland_clipboard.cpp             ^test_cod_alttab_freeze_1440\b
+tests/test_cod_alttab_freeze_1440.c   ^test_cod_alttab_freeze_1440\b
