@@ -4416,9 +4416,10 @@ static WINAPI DWORD tt_CMP_Get_Device_ID_List_Size(ULONG *pulLen, const WCHAR *p
     return fn ? fn(pulLen, pszFilter, ulFlags) : CR_FAILURE;
 }
 
-static WINAPI DWORD tt_CM_Export_Pnp_StateW(const WCHAR *pszFilePath, ULONG ulFlags)
+static WINAPI DWORD tt_CM_Export_Pnp_StateW(const WCHAR *pszFilePath, ULONG ulFlags,
+                                            void *a3, void *a4, void *a5, void *a6, void *a7)
 {
-    (void)ulFlags;
+    (void)ulFlags; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
     std::u16string path;
     if (!pszFilePath || !probe_read_wstr(pszFilePath, path) || path.empty()) return CR_INVALID_POINTER;
     return CR_CALL_NOT_IMPLEMENTED_;

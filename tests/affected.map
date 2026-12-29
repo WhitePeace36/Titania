@@ -22637,3 +22637,9 @@ src/kernelbase_appmodel_ext.cpp       ^test_p3_stack_bytes_w5_1440\b
 src/kernelbase_nls_ext.cpp            ^test_p3_stack_bytes_w5_1440\b
 src/kernelbase_state_ext.cpp          ^test_p3_stack_bytes_w5_1440\b
 tests/test_p3_stack_bytes_w5_1440.c   ^test_p3_stack_bytes_w5_1440\b
+
+# test_p3_stack_bytes_w7_1440: P3 stack-bytes W7 (cfgmgr32_ext, setupapi_inf)
+src/cfgmgr32_ext.cpp                  ^test_p3_stack_bytes_w7_1440\b
+src/setupapi_inf.cpp                  ^test_p3_stack_bytes_w7_1440\b
+tools/stack_bytes_known.tsv           ^test_p3_stack_bytes_w7_1440\b
+tests/test_p3_stack_bytes_w7_1440.c   ^test_p3_stack_bytes_w7_1440\b

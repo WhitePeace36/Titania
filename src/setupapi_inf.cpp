@@ -10108,8 +10108,8 @@ static WINAPI BOOL tt_pSetupAppendPath(WCHAR *dst, DWORD dst_cch, const WCHAR *e
 }
 static WINAPI BOOL tt_pSetupDiBuildInfoDataFromStrongName(void *devinfo, void *devdata, const WCHAR *strong_name, void *drv_data)
 { (void)devinfo; (void)devdata; (void)strong_name; (void)drv_data; set_error(2u); return FALSE; }
-static WINAPI DWORD tt_pSetupDiCrimsonLogDeviceInstall(void *devinfo, void *devdata, DWORD err, DWORD flags, void *a5, void *a6)
-{ (void)devinfo; (void)devdata; (void)err; (void)flags; (void)a5; (void)a6; return 0; }
+static WINAPI DWORD tt_pSetupDiCrimsonLogDeviceInstall(void *devinfo, void *devdata, DWORD err, DWORD flags, void *a5, void *a6, void *a7)
+{ (void)devinfo; (void)devdata; (void)err; (void)flags; (void)a5; (void)a6; (void)a7; return 0; }
 static WINAPI BOOL tt_pSetupDiEnumSelectedDrivers(void *devinfo, void *devdata, DWORD type, DWORD idx, void *drv_data)
 { (void)devinfo; (void)devdata; (void)type; (void)idx; (void)drv_data; set_error(259u /* ERROR_NO_MORE_ITEMS */); return FALSE; }
 static WINAPI BOOL tt_pSetupDiGetDriverInfoExtensionId(void *devinfo, void *devdata, void *drv_data, GUID *ext_id)
@@ -10235,15 +10235,22 @@ static WINAPI WCHAR *tt_pSetupGetSourceInfFilename(const WCHAR *oem_inf)
     set_error(0);
     return dup;
 }
-static WINAPI BOOL tt_pSetupGetUniqueServiceName(const WCHAR *base, WCHAR *out, DWORD out_cch)
+static WINAPI BOOL tt_pSetupGetUniqueServiceName(const WCHAR *base, WCHAR *out, DWORD out_cch, void *a4)
 {
+    (void)a4;
     ustr s;
     if (!base || !probe_wstr_in(base, s) || !out || out_cch == 0) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     DWORD need = (DWORD)s.size() + 1u;
-    if (out_cch < need || !tt_mem_writable(out, need * sizeof(WCHAR))) { set_error(122u); return FALSE; }
-    memcpy(out, s.c_str(), need * sizeof(WCHAR));
+    if (out_cch < need || !tt_mem_writable(out, (size_t)need * sizeof(WCHAR))) { set_error(122u); return FALSE; }
+    memcpy(out, s.c_str(), (size_t)need * sizeof(WCHAR));
     set_error(0);
     return TRUE;
+}
+static WINAPI BOOL tt_pSetupScanFileQueue(void *handle, DWORD flags, HANDLE hwnd, file_cb cb, void *ctx, DWORD *result,
+                                          void *a7, void *a8, void *a9)
+{
+    (void)a7; (void)a8; (void)a9;
+    return tt_SetupScanFileQueueW(handle, flags, hwnd, cb, ctx, result);
 }
 static WINAPI DWORD tt_pSetupHandleFailedVerification(HWND parent, DWORD policy, const WCHAR *file, DWORD err, DWORD flags, void *a6, void *a7, void *a8, void *a9, void *a10)
 { (void)parent; (void)policy; (void)file; (void)flags; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; return err; }
@@ -10497,7 +10504,7 @@ TT_EXPORTS("setupapi", setupapi_inf,
     { "pSetupQueryMultiSzValueToArray", (void *)tt_QueryMultiSzValueToArray },
     { "pSetupRegistryDelnode", (void *)tt_RegistryDelnode },
     { "pSetupRetrieveServiceConfig", (void *)tt_RetrieveServiceConfig },
-    { "pSetupScanFileQueue", (void *)tt_SetupScanFileQueueW },
+    TT_X(pSetupScanFileQueue),
     { "pSetupSetArrayToMultiSzValue", (void *)tt_SetArrayToMultiSzValue },
     TT_X(pSetupShouldDeviceBeExcluded),
     { "pSetupStringTableStringFromId", (void *)tt_StringTableStringFromId },

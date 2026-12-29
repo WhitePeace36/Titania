@@ -3,7 +3,6 @@
 # dll	name	Windows	Titania	why it is left
 advapi32	LsaQueryLocalSystemAccessAll	4	8	prototype not known, Windows by a walk
 advapi32	LsaSetLocalSystemAccess	4	8	prototype not known, Windows by a walk
-cfgmgr32	CM_Export_Pnp_StateW	28	8	prototype not known, Windows by a walk
 combase	InternalCoStdMarshalObject	28	16	prototype not known, Windows by a walk
 dnsapi	CreateSendBlob	4	16	prototype not known, Windows by a walk
 dnsapi	DnsApiOnNetworkChange	8	0	prototype not known, Windows by a walk
@@ -66,9 +65,6 @@ rpcrt4	I_RpcTransServerNewConnection	4	12	import library: 12
 rpcrt4	NdrFullPointerInsertRefId	16	12	import library: 12
 rpcrt4	NdrFullPointerQueryPointer	20	16	import library: 16
 rpcrt4	NdrFullPointerQueryRefId	20	16	import library: 16
-setupapi	pSetupDiCrimsonLogDeviceInstall	28	24	import library: 24
-setupapi	pSetupGetUniqueServiceName	16	12	prototype not known, Windows by a walk
-setupapi	pSetupScanFileQueue	36	24	prototype not known, Windows by a walk
 shell32	#259	4	0	ordinal: Windows has another argument than Titania knows, or fewer
 shell32	CallFileCopyHook	32	28	prototype not known, Windows by a walk
 shell32	SHCreateCategoryEnum	44	16	prototype not known, Windows by a walk
