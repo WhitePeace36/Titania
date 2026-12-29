@@ -21954,3 +21954,9 @@ src/uiautomation.cpp                  ^test_h44_p1_csi_uia_task_sh_1440\b
 src/taskschd.cpp                      ^test_h44_p1_csi_uia_task_sh_1440\b
 src/shell32_pidl.cpp                  ^test_h44_p1_csi_uia_task_sh_1440\b
 tests/test_h44_p1_csi_uia_task_sh_1440.c ^test_h44_p1_csi_uia_task_sh_1440\b
+
+# test_h44_p1_scw_sock_sec_1440: Bug Hunt 44 P1/P2 (ws2_32_sock, ntdll_sec_syscalls, advapi32_lsa_efs_safer)
+src/ws2_32_sock.cpp                   ^test_h44_p1_scw_sock_sec_1440\b
+src/ntdll_sec_syscalls.cpp            ^test_h44_p1_scw_sock_sec_1440\b
+src/advapi32_lsa_efs_safer.cpp        ^test_h44_p1_scw_sock_sec_1440\b
+tests/test_h44_p1_scw_sock_sec_1440.c ^test_h44_p1_scw_sock_sec_1440\b

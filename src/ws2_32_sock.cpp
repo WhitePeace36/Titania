@@ -1007,6 +1007,7 @@ extern void tt_ws2_notify_on_accept(tt_sock *s, int fd);        /* ws2_32_ext.cp
 /* the socket goes away: pending operations end cancelled, the reactor lets go, the fd closes */
 static void sock_teardown(tt_object *o)
 {
+    tt::KeepErrno keep_errno;
     tt_sock *s = o->u.file.sock;
     LazyDeque<sock_op *> rq, wq, notes;
     std::vector<sock_op *> c;
@@ -1122,10 +1123,16 @@ static void sock_teardown(tt_object *o)
     if (nr) tt_ws2_notify_closed(s, nr);   /* Win11 26100 (sweep382): closesocket queues nothing and wakes nobody */
     if (!s->type) afd_cancel(o, nullptr, nullptr);   /* \\Device\\Afd; polls issued on a socket outlive it, as on Windows */
     /* Hold outer tt_nosuspend across wait_reactor_finishing() + teardown cleanup so TerminateThread/SetThreadContext
-     * sees tt_nosuspend >= 2 during wait_finish_slot and never aborts before fd close / port release / unpin. */
+     * sees tt_nosuspend >= 2 during wait_finish_slot and never aborts before fd close / port release / unpin.
+     * Bracket blocking SO_LINGER close_sock_fd with nested tt_nosuspend + tt_ns_blocked so SuspendThread /
+     * TerminateThread / ExitProcess see susp_in=4 and never stall for the linger timeout. */
     tt_nosuspend_enter();
     wait_reactor_finishing();
-    if (own) close_sock_fd(fd, may_block);   /* (last: a linger wait delays no completion) */
+    if (own) {
+        if (may_block) { tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+        close_sock_fd(fd, may_block);   /* (last: a linger wait delays no completion) */
+        if (may_block) { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave(); }
+    }
     uint16_t freed_port = 0;
     excl_bind_remove(s, &freed_port);
     if (freed_port) excl_bind_promote_port(freed_port);
@@ -1141,6 +1148,7 @@ void tt_sock_last_close(tt_object *o) { if (o->u.file.sock) sock_teardown(o); }
  * DuplicateHandle, inheritance), as on Windows (bug: it tore the shared socket down for all) */
 WINAPI int tt_ws2::tt_closesocket(SOCKET h)
 {
+    tt::KeepErrno keep_errno;
     if (h == INVALID_SOCKET) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     int fd = -1;
     tt::Ref obj;
@@ -1444,37 +1452,56 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     if (a && len && !addr_buf_ok(a, len, r.s->family)) { fault(); return INVALID_SOCKET; }   /* checked before a connection is taken */
     if (cond && !tt_code_callable((const void *)cond)) { set_wsa(WSAEFAULT); return INVALID_SOCKET; }
     sockaddr_storage ss; socklen_t n;
-    int fd = -1;
-    while ((fd = deferred_pop(r.s)) >= 0) {   /* deferred connections stay first in FIFO order */
+    int fd = -1, e = 0;
+    tt::UnwindUndo fd_undo((void *)nullptr, [](void *p) {
+        if (!p) return;
+        int se = errno;
+        int ufd = (int)(intptr_t)p - 1;
+        struct linger reset = { 1, 0 };
+        setsockopt(ufd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+        close(ufd);
+        errno = se;
+    }, true);
+    while (fd < 0) {   /* deferred connections stay first in FIFO order */
+        tt_nosuspend_enter();
+        fd = deferred_pop(r.s);
+        if (fd >= 0) fd_undo.held((void *)(intptr_t)(fd + 1));
+        tt_nosuspend_leave();
+        if (fd < 0) break;
         n = sizeof ss;
         if (!getpeername(fd, (sockaddr *)&ss, &n)) break;
-        close(fd); fd = -1;   /* it went away meanwhile: try the next deferred one */
+        tt_nosuspend_enter();
+        fd_undo.held(nullptr);
+        close(fd);
+        fd = -1;   /* it went away meanwhile: try the next deferred one */
+        tt_nosuspend_leave();
     }
     while (fd < 0) {
         n = sizeof ss;
+        tt_nosuspend_enter();
         fd = accept4(r.fd, (sockaddr *)&ss, &n, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        e = errno;
+        if (fd >= 0) fd_undo.held((void *)(intptr_t)(fd + 1));
+        tt_nosuspend_leave();
         if (fd >= 0) break;
-        if (errno == EINTR || errno == ECONNABORTED) continue;
-        if (errno != EAGAIN || r.s->nonblock) break;
-        if (!wait_fd(r, POLLIN, 0)) break;
+        if (e == EINTR || e == ECONNABORTED) continue;
+        if (e != EAGAIN || r.s->nonblock) break;
+        if (!wait_fd(r, POLLIN, 0)) { e = errno; break; }
     }
-    int e = errno;
     if (fd >= 0 || e == EAGAIN) reenable(r.s, WS_FD_ACCEPT, fd >= 0);
     if (fd < 0) {
         if (e == EAGAIN && __builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_accept(r.s, r.fd);
         errno = e; fail(); return INVALID_SOCKET;
     }
     if (cond) {
-        if (!tt_code_callable((const void *)cond)) { close(fd); set_wsa(WSAEFAULT); return INVALID_SOCKET; }
-        tt::UnwindUndo fd_undo((void *)(intptr_t)(fd + 1), [](void *p) {
-            if (!p) return;
-            int se = errno;
-            int ufd = (int)(intptr_t)p - 1;
-            struct linger reset = { 1, 0 };
-            setsockopt(ufd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
-            close(ufd);
-            errno = se;
-        }, true);
+        if (!tt_code_callable((const void *)cond)) {
+            tt_nosuspend_enter();
+            fd_undo.end();
+            close(fd);
+            tt_nosuspend_leave();
+            set_wsa(WSAEFAULT);
+            return INVALID_SOCKET;
+        }
         int verdict = accept_condition(cond, data, fd, &ss, n);
         if (verdict == 2 /* CF_DEFER */) {
             /* On Windows the connection stays in the listen queue; park it in the listener's
@@ -1510,11 +1537,17 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
             set_wsa(WSAECONNREFUSED);
             return INVALID_SOCKET;
         }
-        fd_undo.end();
     }
     if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_accept(r.s, r.fd);
+    tt_nosuspend_enter();
     tt_object *o = sock_create(fd, r.s->family, r.s->type, r.s->proto);
-    if (!o) { close(fd); set_wsa(WSAENOBUFS); return INVALID_SOCKET; }   /* out of memory (Windows: WSAENOBUFS) */
+    if (!o) {
+        fd_undo.end();
+        close(fd);
+        tt_nosuspend_leave();
+        set_wsa(WSAENOBUFS);
+        return INVALID_SOCKET;
+    }   /* out of memory (Windows: WSAENOBUFS) */
     tt_sock *ns = o->u.file.sock;
     mark_connected_at(ns); ns->state = ST_CONNECTED;
     ns->peer = ss; ns->peer_len = n;
@@ -1549,7 +1582,13 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     pthread_mutex_unlock(&r.s->m);
     tt::Ref keep;
     SOCKET out = sock_publish(o, true, &keep);
-    if (out == INVALID_SOCKET) { close(fd); return INVALID_SOCKET; }
+    fd_undo.end();
+    if (out == INVALID_SOCKET) {
+        close(fd);
+        tt_nosuspend_leave();
+        return INVALID_SOCKET;
+    }
+    tt_nosuspend_leave();
     if (selected(ns)) {
         pthread_mutex_lock(&ns->m);
         if (!ns->closed) {

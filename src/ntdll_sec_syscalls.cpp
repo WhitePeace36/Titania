@@ -1838,7 +1838,8 @@ static WINAPI NTSTATUS_S tt_RtlCheckTokenMembershipEx(HANDLE tok, const void *si
     NTSTATUS pst = 0;
     if (!is_member) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(is_member, sizeof *is_member, &pst)) return (NTSTATUS_S)pst;
-    *is_member = FALSE;
+    BOOLEAN out_v = FALSE;
+    if (!tt_poke_copy(is_member, &out_v, sizeof out_v)) return ST_ACCESS_VIOLATION;
     if (flags & ~3u) return ST_INVALID_PARAMETER;
     std::vector<BYTE> s;
     if (!sid_read_checked(sid, s, &pst)) return (NTSTATUS_S)pst;
@@ -1856,7 +1857,8 @@ static WINAPI NTSTATUS_S tt_RtlCheckTokenMembershipEx(HANDLE tok, const void *si
     DWORD err = ok ? 0u : tt_get_last_error();
     tt_set_last_error(saved_le);
     if (!ok) return token_err_to_nt_ext(tok, err);
-    *is_member = sc->m ? TRUE : FALSE;
+    out_v = sc->m ? TRUE : FALSE;
+    if (!tt_poke_copy(is_member, &out_v, sizeof out_v)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1870,7 +1872,8 @@ static WINAPI NTSTATUS_S tt_RtlCheckTokenCapability(HANDLE tok, const void *cap_
     NTSTATUS pst = 0;
     if (!has_cap) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(has_cap, sizeof *has_cap, &pst)) return (NTSTATUS_S)pst;
-    *has_cap = FALSE;
+    BOOLEAN out_v = FALSE;
+    if (!tt_poke_copy(has_cap, &out_v, sizeof out_v)) return ST_ACCESS_VIOLATION;
     std::vector<BYTE> s;
     if (!sid_read_checked(cap_sid, s, &pst)) return (NTSTATUS_S)pst;
     if (tok) {
@@ -1879,7 +1882,8 @@ static WINAPI NTSTATUS_S tt_RtlCheckTokenCapability(HANDLE tok, const void *cap_
         if (!k) return token_err_to_nt_ext(tok, err);
         token_unref(k);
     }
-    *has_cap = !tt_access_limited() ? TRUE : FALSE;
+    out_v = !tt_access_limited() ? TRUE : FALSE;
+    if (!tt_poke_copy(has_cap, &out_v, sizeof out_v)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1888,7 +1892,8 @@ static WINAPI NTSTATUS_S tt_RtlCapabilityCheck(HANDLE tok, const UNICODE_STRING 
     NTSTATUS pst = 0;
     if (!cap_name || !has_cap) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(has_cap, sizeof *has_cap, &pst)) return (NTSTATUS_S)pst;
-    *has_cap = FALSE;
+    BOOLEAN out_v = FALSE;
+    if (!tt_poke_copy(has_cap, &out_v, sizeof out_v)) return ST_ACCESS_VIOLATION;
     if (!probe_opt_us(cap_name, &pst)) return (NTSTATUS_S)pst;
     if (tok) {
         DWORD err = 0;
@@ -1896,7 +1901,8 @@ static WINAPI NTSTATUS_S tt_RtlCapabilityCheck(HANDLE tok, const UNICODE_STRING 
         if (!k) return token_err_to_nt_ext(tok, err);
         token_unref(k);
     }
-    *has_cap = !tt_access_limited() ? TRUE : FALSE;
+    out_v = !tt_access_limited() ? TRUE : FALSE;
+    if (!tt_poke_copy(has_cap, &out_v, sizeof out_v)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1910,7 +1916,8 @@ static WINAPI NTSTATUS_S tt_RtlCheckSandboxedToken(HANDLE tok, BOOLEAN *is_sandb
     NTSTATUS pst = 0;
     if (!is_sandboxed) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(is_sandboxed, sizeof *is_sandboxed, &pst)) return (NTSTATUS_S)pst;
-    *is_sandboxed = FALSE;
+    BOOLEAN out_v = FALSE;
+    if (!tt_poke_copy(is_sandboxed, &out_v, sizeof out_v)) return ST_ACCESS_VIOLATION;
     token *k = nullptr;
     if (tok) {
         DWORD err = 0;
@@ -1929,7 +1936,8 @@ static WINAPI NTSTATUS_S tt_RtlCheckSandboxedToken(HANDLE tok, BOOLEAN *is_sandb
         }
         token_unref(k);
     }
-    *is_sandboxed = sb ? TRUE : FALSE;
+    out_v = sb ? TRUE : FALSE;
+    if (!tt_poke_copy(is_sandboxed, &out_v, sizeof out_v)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1937,14 +1945,17 @@ static WINAPI NTSTATUS_S tt_RtlImpersonateSelfEx(ULONG level, DWORD access, HAND
 {
     NTSTATUS pst = 0;
     if (thr_tok && !tt_probe_write_range(thr_tok, sizeof *thr_tok, &pst)) return (NTSTATUS_S)pst;
-    if (thr_tok) *thr_tok = nullptr;
+    if (thr_tok && !tt_poke(thr_tok, (HANDLE)nullptr)) return ST_ACCESS_VIOLATION;
     static void *imp_s_, *ott_s_;
     auto pImp = (NTSTATUS_S (WINAPI *)(ULONG))tt_cached_builtin(&imp_s_, "ntdll", "RtlImpersonateSelf");
     if (!pImp) return ST_NOT_SUPPORTED;
     NTSTATUS_S st = pImp(level);
     if (st || !thr_tok) return st;
     auto pOtt = (NTSTATUS_S (WINAPI *)(HANDLE, DWORD, BOOLEAN, HANDLE *))tt_cached_builtin(&ott_s_, "ntdll", "NtOpenThreadToken");
-    return pOtt ? pOtt((HANDLE)(intptr_t)-2, access ? access : 0x00020008u, TRUE, thr_tok) : ST_OK;
+    if (!pOtt) return ST_OK;
+    st = pOtt((HANDLE)(intptr_t)-2, access ? access : 0x00020008u, TRUE, thr_tok);
+    if (st && tt_thread_has_teb()) set_thread_token(tt_current(), nullptr);
+    return st;
 }
 
 static WINAPI NTSTATUS_S tt_RtlRemovePrivileges(HANDLE tok, const ULONG *keep_privs, ULONG keep_count)
@@ -1956,9 +1967,9 @@ static WINAPI NTSTATUS_S tt_RtlRemovePrivileges(HANDLE tok, const ULONG *keep_pr
         return pst ? (NTSTATUS_S)pst : ST_INVALID_PARAMETER;
     std::vector<ULONG> keep;
     if (keep_count) {
-        if (!tt::try_alloc_probe(bytes)) return ST_NO_MEMORY_S;
+        if (!tt::try_vec_grow(keep, keep_count)) return ST_NO_MEMORY_S;
         keep.resize(keep_count);
-        memcpy(keep.data(), keep_privs, bytes);
+        if (!tt_peek_copy(keep.data(), keep_privs, bytes)) return ST_ACCESS_VIOLATION;
     }
     DWORD err = 0;
     token *k = token_of(tok, 0x20u /* TOKEN_ADJUST_PRIVILEGES */, &err);
@@ -1987,7 +1998,7 @@ static WINAPI NTSTATUS_S tt_RtlQueryElevationFlags(ULONG *flags)
     NTSTATUS pst = 0;
     if (!flags) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(flags, sizeof *flags, &pst)) return (NTSTATUS_S)pst;
-    *flags = 0;
+    if (!tt_poke(flags, (ULONG)0)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1996,7 +2007,8 @@ static WINAPI NTSTATUS_S tt_RtlQueryTokenHostIdAsUlong64(HANDLE tok, ULONG64 *ho
     NTSTATUS pst = 0;
     if (!host_id) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(host_id, sizeof *host_id, &pst)) return (NTSTATUS_S)pst;
-    *host_id = 0;
+    ULONG64 zero = 0;
+    if (!tt_poke_copy(host_id, &zero, sizeof zero)) return ST_ACCESS_VIOLATION;
     if (tok) {
         DWORD err = 0;
         token *k = token_of(tok, 0x8u, &err);
@@ -2014,8 +2026,8 @@ static WINAPI NTSTATUS_S tt_RtlQueryPackageClaims(HANDLE tok, WCHAR *pkg_full_na
     NTSTATUS pst = 0;
     if (pkg_len && !tt_probe_write_range(pkg_len, sizeof *pkg_len, &pst)) return (NTSTATUS_S)pst;
     if (app_len && !tt_probe_write_range(app_len, sizeof *app_len, &pst)) return (NTSTATUS_S)pst;
-    if (pkg_len) *pkg_len = 0;
-    if (app_len) *app_len = 0;
+    if (pkg_len && !tt_poke(pkg_len, (SIZE_T)0)) return ST_ACCESS_VIOLATION;
+    if (app_len && !tt_poke(app_len, (SIZE_T)0)) return ST_ACCESS_VIOLATION;
     return ST_NOT_FOUND_S;
 }
 
@@ -2027,8 +2039,8 @@ static WINAPI NTSTATUS_S tt_RtlQueryPackageIdentityEx(HANDLE tok, WCHAR *pkg_ful
     NTSTATUS pst = 0;
     if (pkg_len && !tt_probe_write_range(pkg_len, sizeof *pkg_len, &pst)) return (NTSTATUS_S)pst;
     if (app_len && !tt_probe_write_range(app_len, sizeof *app_len, &pst)) return (NTSTATUS_S)pst;
-    if (pkg_len) *pkg_len = 0;
-    if (app_len) *app_len = 0;
+    if (pkg_len && !tt_poke(pkg_len, (SIZE_T)0)) return ST_ACCESS_VIOLATION;
+    if (app_len && !tt_poke(app_len, (SIZE_T)0)) return ST_ACCESS_VIOLATION;
     return ST_NOT_FOUND_S;
 }
 
@@ -2038,7 +2050,8 @@ static WINAPI NTSTATUS_S tt_RtlAppxIsFileOwnedByTrustedInstaller(HANDLE file, BO
     NTSTATUS pst = 0;
     if (!owned) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(owned, sizeof *owned, &pst)) return (NTSTATUS_S)pst;
-    *owned = FALSE;
+    BOOLEAN out_v = FALSE;
+    if (!tt_poke_copy(owned, &out_v, sizeof out_v)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
