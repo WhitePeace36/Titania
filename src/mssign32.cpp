@@ -644,37 +644,33 @@ bool probe_and_copy_attrs(const ATTRS *src, SafeAttrSet &dst)
     ATTRS attrs_s{};
     if (!tt_peek_copy(&attrs_s, src, sizeof attrs_s)) return false;
     if (attrs_s.cAttr == 0) return true;
-    constexpr DWORD MAX_ATTRS = 64u;
-    constexpr DWORD MAX_VALS  = 64u;
-    constexpr DWORD MAX_BLOB  = 1024u * 1024u;
-    constexpr size_t MAX_TOTAL_BYTES = 16u * 1024u * 1024u;
-    if (attrs_s.cAttr > MAX_ATTRS || !attrs_s.rgAttr) return false;
+    if (!attrs_s.rgAttr) return false;
     size_t attr_bytes = 0;
     if (!tt::checked_mul<size_t>(attrs_s.cAttr, sizeof(ATTR), &attr_bytes) ||
         !tt_mem_readable(attrs_s.rgAttr, attr_bytes))
         return false;
-    size_t total_bytes = 0;
+    if (!tt::try_vec_grow(dst.oids, attrs_s.cAttr) ||
+        !tt::try_vec_grow(dst.vals, attrs_s.cAttr))
+        return false;
     BYTE chunk[2048];
     for (DWORD i = 0; i < attrs_s.cAttr; i++) {
         ATTR a{};
         if (!tt_peek_copy(&a, attrs_s.rgAttr + i, sizeof a)) return false;
         std::string oid;
         if (!a.pszObjId || !read_safe_astr(a.pszObjId, oid) || oid.empty()) return false;
-        if (a.cValue > MAX_VALS || (a.cValue && !a.rgValue)) return false;
+        if (a.cValue && !a.rgValue) return false;
         size_t vb_bytes = 0;
         if (a.cValue && (!tt::checked_mul<size_t>(a.cValue, sizeof(BLOB), &vb_bytes) ||
                          !tt_mem_readable(a.rgValue, vb_bytes)))
             return false;
         dst.oids.push_back(std::move(oid));
         dst.vals.emplace_back();
+        if (a.cValue && !tt::try_vec_grow(dst.vals.back(), a.cValue))
+            return false;
         for (DWORD j = 0; j < a.cValue; j++) {
             BLOB b{};
             if (!tt_peek_copy(&b, a.rgValue + j, sizeof b)) return false;
-            size_t next_total = 0;
-            if (b.cbData > MAX_BLOB ||
-                !tt::checked_add(total_bytes, (size_t)b.cbData, &next_total) ||
-                next_total > MAX_TOTAL_BYTES ||
-                (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))))
+            if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData) || !tt::can_alloc_hw(b.cbData)))
                 return false;
             tt::TryBuf tb;
             size_t off = 0;
@@ -684,21 +680,24 @@ bool probe_and_copy_attrs(const ATTRS *src, SafeAttrSet &dst)
                     return false;
                 off += n;
             }
-            total_bytes = next_total;
             dst.vals.back().push_back(std::move(tb));
         }
     }
     return true;
 }
 
-void finalize_safe_attrs(SafeAttrSet &s)
+bool finalize_safe_attrs(SafeAttrSet &s)
 {
     s.val_blobs.clear();
     s.attrs.clear();
+    if (!tt::try_vec_grow(s.val_blobs, s.oids.size()) ||
+        !tt::try_vec_grow(s.attrs, s.oids.size()))
+        return false;
     s.val_blobs.resize(s.oids.size());
     s.attrs.resize(s.oids.size());
     for (size_t i = 0; i < s.oids.size(); i++) {
         auto &bl = s.val_blobs[i];
+        if (!tt::try_vec_grow(bl, s.vals[i].size())) return false;
         bl.resize(s.vals[i].size());
         for (size_t j = 0; j < s.vals[i].size(); j++) {
             bl[j].cbData = (DWORD)s.vals[i][j].size();
@@ -708,6 +707,7 @@ void finalize_safe_attrs(SafeAttrSet &s)
         s.attrs[i].cValue = (DWORD)bl.size();
         s.attrs[i].rgValue = bl.empty() ? nullptr : bl.data();
     }
+    return true;
 }
 
 bool probe_cert_context(const CERT_CONTEXT *c)
@@ -798,8 +798,8 @@ bool sign_authenticode_pkcs7(const std::vector<uint8_t> &spc_der,
         auth_set.vals.emplace_back();
         auth_set.vals.back().push_back(std::move(tb));
     }
-    finalize_safe_attrs(auth_set);
-    finalize_safe_attrs(unauth_set);
+    if (!finalize_safe_attrs(auth_set) || !finalize_safe_attrs(unauth_set))
+        return fail(ERROR_NOT_ENOUGH_MEMORY), false;
 
     struct SIGNER_ENCODE_INFO_ {
         DWORD cbSize;

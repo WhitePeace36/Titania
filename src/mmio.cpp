@@ -17,6 +17,7 @@
 #include "util/ascii.h"
 #include "util/close_error.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <new>
 #include <errno.h>
 #include <fcntl.h>
@@ -513,10 +514,25 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
         if (flags & MMIO_PARSE) {
             if (!name && !aname) return fail(MMIOERR_FILENOTFOUND);
             if (wide_call) {
-                WCHAR full[1024];
-                DWORD len = ((DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **))tt_cached_builtin(&k32_GetFullPathNameW, "kernel32", "GetFullPathNameW"))(name, 1024, full, nullptr);
+                auto gfpW = (DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **))tt_cached_builtin(&k32_GetFullPathNameW, "kernel32", "GetFullPathNameW");
+                WCHAR sbuf[1024];
+                std::vector<WCHAR> dbuf;
+                const WCHAR *full = sbuf;
+                DWORD len = gfpW(name, 1024, sbuf, nullptr);
+                if (len >= 1024) {
+                    DWORD cap = len;
+                    for (int attempt = 0; attempt < 8 && len >= cap; attempt++) {
+                        if (cap == UINT32_MAX || !tt::try_vec_grow(dbuf, (size_t)cap + 1u)) { len = 0; break; }
+                        dbuf.resize((size_t)cap + 1u);
+                        len = gfpW(name, (DWORD)dbuf.size(), dbuf.data(), nullptr);
+                        if (!len) break;
+                        if (len < dbuf.size()) { full = dbuf.data(); break; }
+                        cap = len;
+                    }
+                    if (full != dbuf.data()) len = 0;
+                }
                 if (!len || len >= 128) {
-                    if (len >= 128 && len < 1024 && name && tt_mem_writable(name, 128 * sizeof(WCHAR))) {
+                    if (len >= 128 && name && tt_mem_writable(name, 128 * sizeof(WCHAR))) {
                         memcpy(name, full, 127 * sizeof(WCHAR)); name[127] = 0;
                     }
                     return fail(MMIOERR_OUTOFMEMORY);
@@ -525,11 +541,12 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
                 memcpy(name, full, (len + 1) * sizeof(WCHAR));
                 return (HANDLE)(uintptr_t)1;
             } else {
-                char full[1024];
-                DWORD len = ((DWORD (WINAPI *)(const char *, DWORD, char *, char **))tt_cached_builtin(&k32_GetFullPathNameA, "kernel32", "GetFullPathNameA"))(aname, 1024, full, nullptr);
+                auto gfpA = (DWORD (WINAPI *)(const char *, DWORD, char *, char **))tt_cached_builtin(&k32_GetFullPathNameA, "kernel32", "GetFullPathNameA");
+                char sbuf[1024];
+                DWORD len = gfpA(aname, 1024, sbuf, nullptr);
                 if (!len || len >= 128) return fail(MMIOERR_OUTOFMEMORY);
                 if (!tt_mem_writable(aname, len + 1)) return fail(MMSYSERR_INVALPARAM);
-                memcpy(aname, full, len + 1);
+                memcpy(aname, sbuf, len + 1);
                 return (HANDLE)(uintptr_t)1;
             }
         }
@@ -552,11 +569,28 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
             auto cfW = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&k32_CreateFileW, "kernel32", "CreateFileW");
             dos_fh = cfW(name, access, share, nullptr, disp, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (dos_fh == INVALID_HANDLE_VALUE && !(flags & MMIO_CREATE)) {
-                WCHAR found[1024];
                 auto spW = (DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **))tt_cached_builtin(&k32_SearchPathW, "kernel32", "SearchPathW");
-                DWORD sp_len = spW ? spW(nullptr, name, nullptr, 1024, found, nullptr) : 0;
-                if (sp_len > 0 && sp_len < 1024)
-                    dos_fh = cfW(found, access, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (spW) {
+                    WCHAR found[1024];
+                    std::vector<WCHAR> dyn;
+                    const WCHAR *resolved = nullptr;
+                    DWORD sp_len = spW(nullptr, name, nullptr, 1024, found, nullptr);
+                    if (sp_len > 0 && sp_len < 1024) {
+                        resolved = found;
+                    } else if (sp_len >= 1024) {
+                        DWORD cap = sp_len;
+                        for (int attempt = 0; attempt < 8; attempt++) {
+                            if (cap == UINT32_MAX || !tt::try_vec_grow(dyn, (size_t)cap + 1u)) break;
+                            dyn.resize((size_t)cap + 1u);
+                            sp_len = spW(nullptr, name, nullptr, (DWORD)dyn.size(), dyn.data(), nullptr);
+                            if (!sp_len) break;
+                            if (sp_len < dyn.size()) { resolved = dyn.data(); break; }
+                            cap = sp_len;
+                        }
+                    }
+                    if (resolved)
+                        dos_fh = cfW(resolved, access, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                }
             }
             if (dos_fh == INVALID_HANDLE_VALUE) return fail((flags & MMIO_CREATE) ? MMIOERR_CANNOTOPEN : MMIOERR_FILENOTFOUND);
         } else if (!in_p || in_p->adwInfo[0] != (DWORD)-1) {

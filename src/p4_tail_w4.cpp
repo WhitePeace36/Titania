@@ -940,9 +940,9 @@ static bool wia_snap_pvs(const WIA_PROPVARIANT_ *pv, size_t count, std::vector<W
         } else if (raw.vt == 8 || raw.vt == 31) {
             if (raw.bstrVal && !w4_read_wstr(raw.bstrVal, s.sval, 32768)) return false;
         } else if (raw.vt == (0x1000u | 17u)) {
-            if (raw.caub.cElems > (16u << 20)) return false;
             if (raw.caub.cElems > 0) {
                 if (!raw.caub.pElems || !tt_mem_readable(raw.caub.pElems, raw.caub.cElems)) return false;
+                if (!tt::try_vec_grow(s.bval, raw.caub.cElems)) return false;
                 s.bval.assign(raw.caub.pElems, raw.caub.pElems + raw.caub.cElems);
             }
         }
@@ -966,22 +966,22 @@ static bool wia_resolve_snap_locked(const WiaSnapSpec_ &ps, const WiaItemCtx_ &c
     return false;
 }
 
-static void wia_store_prop_from_snap_locked(WiaPropVal_ &dst, const WiaSnapPv_ &pv)
+static void wia_store_prop_from_snap_locked(WiaPropVal_ &dst, WiaSnapPv_ &pv)
 {
     if (dst.vt != 0) {
         dst.has_old = true;
         dst.old_lval = dst.lval;
         dst.old_fval = dst.fval;
         dst.old_gval = dst.gval;
-        dst.old_sval = dst.sval;
-        dst.old_bval = dst.bval;
+        dst.old_sval = std::move(dst.sval);
+        dst.old_bval = std::move(dst.bval);
     }
     dst.vt = pv.vt;
     if (pv.vt == 3 || pv.vt == 19 || pv.vt == 22) dst.lval = pv.lval;
     else if (pv.vt == 4) dst.fval = pv.fval;
     else if (pv.vt == 72) dst.gval = pv.gval;
-    else if (pv.vt == 8 || pv.vt == 31) dst.sval = pv.sval;
-    else if (pv.vt == (0x1000u | 17u)) dst.bval = pv.bval;
+    else if (pv.vt == 8 || pv.vt == 31) dst.sval = std::move(pv.sval);
+    else if (pv.vt == (0x1000u | 17u)) dst.bval = std::move(pv.bval);
 }
 
 static bool wia_fill_pv_from_prop(const WiaPropVal_ &src, bool use_old, WIA_PROPVARIANT_ *out)
@@ -1569,7 +1569,7 @@ static WINAPI HRESULT tt_wiasCreateDrvItem(LONG lObjectFlags, BSTR bstrItemName,
     (void)pIMiniDrv;
     if (ppDevSpecContext && !tt_probe_out_ptr((void **)ppDevSpecContext)) return E_POINTER;
     if (!tt_probe_out_ptr((void **)ppIWiaDrvItem)) return E_POINTER;
-    if (cbDevSpecContext < 0 || cbDevSpecContext > (16 << 20)) return E_INVALIDARG;
+    if (cbDevSpecContext < 0) return E_INVALIDARG;
     std::u16string name, full;
     if (!w4_read_wstr(bstrItemName, name, 4096) || name.empty()) return E_INVALIDARG;
     if (bstrFullItemName) {
@@ -1584,10 +1584,17 @@ static WINAPI HRESULT tt_wiasCreateDrvItem(LONG lObjectFlags, BSTR bstrItemName,
         delete ctx;
         return E_OUTOFMEMORY;
     }
+    if (cbDevSpecContext > 0) {
+        if (!tt::try_vec_grow(drv->dev_spec_, (size_t)cbDevSpecContext)) {
+            delete drv;
+            delete ctx;
+            return E_OUTOFMEMORY;
+        }
+        drv->dev_spec_.assign((size_t)cbDevSpecContext, 0);
+    }
     drv->flags_ = lObjectFlags;
     drv->name_ = name;
     drv->full_name_ = full;
-    if (cbDevSpecContext > 0) drv->dev_spec_.assign((size_t)cbDevSpecContext, 0);
     drv->ctx_ = ctx;
     ctx->flags = lObjectFlags;
     ctx->name = std::move(name);
@@ -1755,7 +1762,7 @@ static WINAPI HRESULT tt_wiasDownSampleBuffer(LONG lFlags, WIA_DOWNSAMPLE_INFO_ 
         !tt::checked_mul(src_stride, (size_t)info.ulOriginalHeight, &src_need) ||
         !tt::checked_mul((size_t)info.ulDownSampledWidth, bpp, &dst_stride) ||
         !tt::checked_mul(dst_stride, (size_t)info.ulDownSampledHeight, &dst_need) ||
-        dst_need > (64u << 20) || src_need > (64u << 20))
+        dst_need > UINT32_MAX || src_need > UINT32_MAX)
         return E_INVALIDARG;
     info.ulActualSize = (ULONG)dst_need;
     if (!info.pDestBuffer) {
@@ -2680,15 +2687,20 @@ static HRESULT wia_write_mdtc_file_impl(MINIDRV_TRANSFER_CONTEXT_ *pmdtc)
     MINIDRV_TRANSFER_CONTEXT_ tc{};
     memcpy(&tc, pmdtc, sizeof(tc));
     if (!tc.hFile || (HANDLE)tc.hFile == INVALID_HANDLE_VALUE) return E_INVALIDARG;
-    if (tc.lItemSize < 0 || tc.lItemSize > (64 << 20)) return E_INVALIDARG;
+    if (tc.lItemSize < 0) return E_INVALIDARG;
     if (tc.lItemSize == 0) return S_OK;
     if (!tc.pTransferBuffer || !tt_mem_readable(tc.pTransferBuffer, (size_t)tc.lItemSize)) return E_INVALIDARG;
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     auto wf = w4_api<wf_t>("kernel32", "WriteFile");
     if (!wf) return E_FAIL;
-    DWORD written = 0;
-    if (!wf((HANDLE)tc.hFile, tc.pTransferBuffer, (DWORD)tc.lItemSize, &written, nullptr))
-        return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFFu));
+    size_t off = 0, total = (size_t)tc.lItemSize;
+    while (off < total) {
+        DWORD written = 0;
+        if (!wf((HANDLE)tc.hFile, tc.pTransferBuffer + off, (DWORD)(total - off), &written, nullptr))
+            return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFFu));
+        if (written == 0) return E_FAIL;
+        off += written;
+    }
     return S_OK;
 }
 
@@ -2727,7 +2739,7 @@ static WINAPI HRESULT tt_wiasWritePageBufToStream(MINIDRV_TRANSFER_CONTEXT_ *pmd
     if (!tt_probe_read_obj(pmdtc) || !w4_com_slots_ok(pStream, {4})) return E_INVALIDARG;
     MINIDRV_TRANSFER_CONTEXT_ tc{};
     memcpy(&tc, pmdtc, sizeof(tc));
-    if (tc.lItemSize < 0 || tc.lItemSize > (64 << 20)) return E_INVALIDARG;
+    if (tc.lItemSize < 0) return E_INVALIDARG;
     if (tc.lItemSize == 0) return S_OK;
     if (!tc.pTransferBuffer || !tt_mem_readable(tc.pTransferBuffer, (size_t)tc.lItemSize)) return E_INVALIDARG;
     ULONG written = 0;
@@ -2737,15 +2749,18 @@ static WINAPI HRESULT tt_wiasWritePageBufToStream(MINIDRV_TRANSFER_CONTEXT_ *pmd
 
 static WINAPI HRESULT tt_wiasWritePropBin(BYTE *pWiasContext, ULONG propid, LONG cbVal, const BYTE *pbVal)
 {
-    if (cbVal < 0 || cbVal > (16 << 20)) return E_INVALIDARG;
+    if (cbVal < 0) return E_INVALIDARG;
     if (cbVal > 0 && (!pbVal || !tt_mem_readable(pbVal, (size_t)cbVal))) return E_INVALIDARG;
     std::vector<BYTE> copy;
-    if (cbVal > 0) copy.assign(pbVal, pbVal + cbVal);
+    if (cbVal > 0) {
+        if (!tt::try_vec_grow(copy, (size_t)cbVal)) return E_OUTOFMEMORY;
+        copy.assign(pbVal, pbVal + cbVal);
+    }
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
     WiaPropVal_ &p = ctx->props[propid];
-    if (p.vt != 0) { p.has_old = true; p.old_bval = p.bval; }
+    if (p.vt != 0) { p.has_old = true; p.old_bval = std::move(p.bval); }
     p.vt = (WORD)(0x1000u | 17u);
     p.bval = std::move(copy);
     return S_OK;

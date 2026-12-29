@@ -361,13 +361,22 @@ static void test_h13p8_powrprof(void)
     rc = pWritePFN(NULL, &sub, &set, 0, small_buf, 0x7FFFFFFFu);
     CHECK(rc == ERROR_INVALID_PARAMETER || rc == ERROR_NOT_ENOUGH_MEMORY, "WritePFN huge size rc=%lu", (unsigned long)rc);
 
-    /* Large mapped region (>16 MiB cap) must return ERROR_NOT_ENOUGH_MEMORY cleanly (not std::terminate) */
+    /* Large mapped region (>old 16 MiB cap) must succeed without artificial limits and round-trip cleanly */
     const DWORD over_cap = 20u * 1024u * 1024u;
     BYTE *big_map = (BYTE *)VirtualAlloc(NULL, over_cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (big_map) {
+        big_map[0] = 0x5Au;
+        big_map[over_cap / 2] = 0xA5u;
+        big_map[over_cap - 1] = 0x3Cu;
         rc = pWritePV(NULL, &sub, &set, REG_BINARY, 0, big_map, over_cap);
-        CHECK(rc == ERROR_NOT_ENOUGH_MEMORY, "H13P-8 WritePV over-cap rc=%lu (expected %lu)",
-              (unsigned long)rc, (unsigned long)ERROR_NOT_ENOUGH_MEMORY);
+        CHECK(rc == ERROR_SUCCESS, "H13P-8 WritePV over-cap rc=%lu (expected %lu)",
+              (unsigned long)rc, (unsigned long)ERROR_SUCCESS);
+        ULONG rtype_big = 0;
+        DWORD rsz_big = 0;
+        rc = pReadPV(NULL, &sub, &set, &rtype_big, 0, NULL, &rsz_big);
+        CHECK(rc == ERROR_SUCCESS && rtype_big == REG_BINARY && rsz_big == over_cap,
+              "H13P-8 ReadPV over-cap size rc=%lu type=%lu sz=%lu",
+              (unsigned long)rc, (unsigned long)rtype_big, (unsigned long)rsz_big);
         VirtualFree(big_map, 0, MEM_RELEASE);
     }
 

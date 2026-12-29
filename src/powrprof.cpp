@@ -24,6 +24,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
 #include <dirent.h>
@@ -363,7 +364,6 @@ struct GuidPairLess {
     }
 };
 struct PwrBuf {
-    static constexpr DWORD kMaxBytes = 16u * 1024u * 1024u;
     BYTE *p = nullptr;
     size_t n = 0;
     PwrBuf() = default;
@@ -379,6 +379,7 @@ struct PwrBuf {
     size_t size() const { return n; }
     const BYTE *data() const { return p; }
     bool clone(PwrBuf &dst) const {
+        if (n && !tt::can_alloc_hw(n)) return false;
         BYTE *q = n ? (BYTE *)malloc(n) : nullptr;
         if (n && !q) return false;
         if (n) memcpy(q, p, n);
@@ -387,11 +388,11 @@ struct PwrBuf {
     }
     DWORD stage_guest(const BYTE *src, DWORD sz) {
         if (!sz) { free(p); p = nullptr; n = 0; return ERROR_SUCCESS; }
-        if (!src || !tt_mem_readable(src, 1)) return ERROR_INVALID_PARAMETER;
-        if (sz > kMaxBytes) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!src || !tt_mem_readable(src, sz)) return ERROR_INVALID_PARAMETER;
+        if (!tt::can_alloc_hw(sz)) return ERROR_NOT_ENOUGH_MEMORY;
         BYTE *q = (BYTE *)malloc(sz);
         if (!q) return ERROR_NOT_ENOUGH_MEMORY;
-        if (!tt_peek_copy(q, src, sz)) { free(q); return ERROR_INVALID_PARAMETER; }
+        if (!tt_probe_peek_copy(q, src, sz)) { free(q); return ERROR_INVALID_PARAMETER; }
         free(p); p = q; n = sz;
         return ERROR_SUCCESS;
     }

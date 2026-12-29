@@ -9,6 +9,7 @@
 #include "util/oleaut_decl.h"
 #include "util/code_ptr.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "ui.h"
 #include <mutex>
@@ -85,8 +86,6 @@ bool get_provider(void *h, tt_wstr *printer_out)
     return true;
 }
 
-constexpr size_t MAX_PT_BYTES = 8u * 1024u * 1024u;
-
 void set_bstr_err(WCHAR **pbstr, const char16_t *msg)
 {
     if (!pbstr) return;
@@ -96,22 +95,40 @@ void set_bstr_err(WCHAR **pbstr, const char16_t *msg)
     *pbstr = tt_SysAllocString((const WCHAR *)msg);
 }
 
-void normalize_xml_bytes(const uint8_t *raw, size_t n, std::string &out)
+bool normalize_xml_bytes(const uint8_t *raw, size_t n, std::string &out)
 {
     if (n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
-        out.assign((const char *)raw + 3, n - 3);
-        return;
+        if (!tt::try_str_reset_resize(out, n - 3)) return false;
+        if (n > 3) memcpy(&out[0], raw + 3, n - 3);
+        return true;
     }
     if (n >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
         size_t nw = (n - 2) / 2;
-        std::vector<WCHAR> ws(nw + 1, 0);
-        if (nw) memcpy(ws.data(), raw + 2, nw * 2);
-        char *u8 = tt_w2u(ws.data(), (int)nw);
-        out = u8 ? u8 : "";
-        free(u8);
-        return;
+        out.clear();
+        WCHAR chunk[4096];
+        size_t off = 0;
+        while (off < nw) {
+            size_t k = std::min<size_t>(4096, nw - off);
+            memcpy(chunk, raw + 2 + off * 2, k * 2);
+            if (k == 4096 && off + k < nw && (chunk[k - 1] & 0xFC00u) == 0xD800u) k--;
+            char *u8 = tt_w2u(chunk, (int)k);
+            if (!u8) { out.clear(); return false; }
+            size_t ulen = strlen(u8);
+            size_t next_sz = 0;
+            if (__builtin_add_overflow(out.size(), ulen, &next_sz) || !tt::try_str_reserve(out, next_sz)) {
+                free(u8);
+                out.clear();
+                return false;
+            }
+            out.append(u8, ulen);
+            free(u8);
+            off += k;
+        }
+        return true;
     }
-    out.assign((const char *)raw, n);
+    if (!tt::try_str_reset_resize(out, n)) return false;
+    if (n) memcpy(&out[0], raw, n);
+    return true;
 }
 
 bool read_stream_all(IStream_pt *stm, std::string &out)
@@ -133,11 +150,15 @@ bool read_stream_all(IStream_pt *stm, std::string &out)
         }
         if (hr < 0) { ok = false; break; }
         if (got == 0) break;
-        if (got > sizeof buf || got > MAX_PT_BYTES - raw->size()) { ok = false; break; }
+        size_t next_sz = 0;
+        if (got > sizeof buf || __builtin_add_overflow(raw->size(), (size_t)got, &next_sz) || !tt::try_vec_grow(*raw, next_sz)) {
+            ok = false;
+            break;
+        }
         raw->insert(raw->end(), buf, buf + got);
         if (hr == S_FALSE) break;
     }
-    if (ok) normalize_xml_bytes(raw->data(), raw->size(), out);
+    if (ok) ok = normalize_xml_bytes(raw->data(), raw->size(), out);
     undo.end();
     delete raw;
     return ok;
@@ -964,9 +985,9 @@ static WINAPI HRESULT tt_ConvertPrintTicketToDevModeThunk2(void *provider, BYTE 
 {
     set_bstr_err(err, nullptr);
 #if !TT_64
-    if (ticket_size > (256u << 20)) { tt_set_last_error(ERROR_SUCCESS); return E_OUTOFMEMORY; }
+    if (ticket_size >= (16u << 20) && !tt::try_alloc_probe((size_t)ticket_size)) { tt_set_last_error(ERROR_SUCCESS); return E_OUTOFMEMORY; }
 #endif
-    if (!ticket || !ticket_size || ticket_size > MAX_PT_BYTES || !pp_dm || !cb_dm || base_type > 1 || scope > 2 ||
+    if (!ticket || !ticket_size || !pp_dm || !cb_dm || base_type > 1 || scope > 2 ||
         !tt_mem_writable(pp_dm, sizeof(BYTE *)) ||
         !tt_mem_writable(cb_dm, sizeof(ULONG))) return E_INVALIDARG;
     *pp_dm = nullptr; *cb_dm = 0;
@@ -974,7 +995,7 @@ static WINAPI HRESULT tt_ConvertPrintTicketToDevModeThunk2(void *provider, BYTE 
     if (!get_provider(provider, &pname)) return E_INVALIDARG;
     if (!tt_mem_readable(ticket, ticket_size)) return E_INVALIDARG;
     std::string xml;
-    normalize_xml_bytes(ticket, ticket_size, xml);
+    if (!normalize_xml_bytes(ticket, ticket_size, xml)) return E_OUTOFMEMORY;
     tt_devmodew dm = {};
     if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
     if (!apply_print_ticket_xml(xml, dm, scope)) {
@@ -997,7 +1018,7 @@ static WINAPI HRESULT tt_GetPrintCapabilitiesThunk2(void *provider, BYTE *ticket
         return HR_E_HANDLE;
     }
 #if !TT_64
-    if (ticket && ticket_size > (INT)(256u << 20)) { tt_set_last_error(ERROR_SUCCESS); return E_OUTOFMEMORY; }
+    if (ticket && ticket_size >= (INT)(16u << 20) && !tt::try_alloc_probe((size_t)ticket_size)) { tt_set_last_error(ERROR_SUCCESS); return E_OUTOFMEMORY; }
 #endif
     if (!caps || !caps_len ||
         !tt_mem_writable(caps, sizeof(BYTE *)) ||
@@ -1005,14 +1026,14 @@ static WINAPI HRESULT tt_GetPrintCapabilitiesThunk2(void *provider, BYTE *ticket
     *caps = nullptr; *caps_len = 0;
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return E_INVALIDARG;
-    if (ticket && (ticket_size < 0 || (size_t)ticket_size > MAX_PT_BYTES)) return E_INVALIDARG;
+    if (ticket && ticket_size < 0) return E_INVALIDARG;
     tt_printer_desc p;
     tt_devmodew dm = {};
     if (!tt_printer_find(pname.c_str(), &p) || !tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
     if (ticket && ticket_size > 0) {
         if (!tt_mem_readable(ticket, (size_t)ticket_size)) return E_INVALIDARG;
         std::string txml;
-        normalize_xml_bytes(ticket, (size_t)ticket_size, txml);
+        if (!normalize_xml_bytes(ticket, (size_t)ticket_size, txml)) return E_OUTOFMEMORY;
         if (!apply_print_ticket_xml(txml, dm, 2)) {
             set_bstr_err(err, u"Invalid PrintTicket XML");
             return HR_E_PRINTTICKET_FORMAT;
@@ -1102,7 +1123,7 @@ static WINAPI HRESULT tt_MergeAndValidatePrintTicketThunk2(void *provider, BYTE 
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return HR_E_HANDLE;
     NTSTATUS st = 0;
-    if (!base_ticket || base_size <= 0 || (size_t)base_size > MAX_PT_BYTES || scope > 2 ||
+    if (!base_ticket || base_size <= 0 || scope > 2 ||
         !result_ticket || !result_size ||
         !tt_probe_write_range(result_ticket, sizeof(BYTE *), &st) ||
         !tt_probe_write_range(result_size, sizeof(INT), &st)) return E_INVALIDARG;
@@ -1110,20 +1131,20 @@ static WINAPI HRESULT tt_MergeAndValidatePrintTicketThunk2(void *provider, BYTE 
     *result_size = 0;
     if (!tt_probe_read_range(base_ticket, (size_t)base_size, &st)) return E_INVALIDARG;
     if (!delta_ticket && delta_size != 0) return E_INVALIDARG;
-    if (delta_ticket && (delta_size < 0 || (size_t)delta_size > MAX_PT_BYTES)) return E_INVALIDARG;
+    if (delta_ticket && delta_size < 0) return E_INVALIDARG;
     if (delta_ticket && delta_size > 0 && !tt_probe_read_range(delta_ticket, (size_t)delta_size, &st)) return E_INVALIDARG;
 
     tt_devmodew dm = {};
     if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
     std::string bxml;
-    normalize_xml_bytes(base_ticket, (size_t)base_size, bxml);
+    if (!normalize_xml_bytes(base_ticket, (size_t)base_size, bxml)) return E_OUTOFMEMORY;
     if (!apply_print_ticket_xml(bxml, dm, scope)) {
         set_bstr_err(err, u"Invalid base PrintTicket XML");
         return HR_E_PRINTTICKET_FORMAT;
     }
     if (delta_ticket && delta_size > 0) {
         std::string dxml;
-        normalize_xml_bytes(delta_ticket, (size_t)delta_size, dxml);
+        if (!normalize_xml_bytes(delta_ticket, (size_t)delta_size, dxml)) return E_OUTOFMEMORY;
         if (!dxml.empty() && !apply_print_ticket_xml(dxml, dm, scope)) {
             set_bstr_err(err, u"Invalid delta PrintTicket XML");
             return HR_E_DELTA_PRINTTICKET_FORMAT;
@@ -1146,11 +1167,11 @@ static WINAPI HRESULT tt_MergeAndValidatePrintTicketThunk(void *provider, BYTE *
     tt_wstr pname;
     if (!get_provider(provider, &pname)) return HR_E_HANDLE;
     NTSTATUS st = 0;
-    if (!base_ticket || base_size <= 0 || (size_t)base_size > MAX_PT_BYTES || scope > 2 || !probe_istream_writable(result_stream))
+    if (!base_ticket || base_size <= 0 || scope > 2 || !probe_istream_writable(result_stream))
         return E_INVALIDARG;
     if (!tt_probe_read_range(base_ticket, (size_t)base_size, &st)) return E_INVALIDARG;
     if (!delta_ticket && delta_size != 0) return E_INVALIDARG;
-    if (delta_ticket && (delta_size < 0 || (size_t)delta_size > MAX_PT_BYTES)) return E_INVALIDARG;
+    if (delta_ticket && delta_size < 0) return E_INVALIDARG;
     if (delta_ticket && delta_size > 0 && !tt_probe_read_range(delta_ticket, (size_t)delta_size, &st)) return E_INVALIDARG;
 
     tt_devmodew dm = {};
@@ -1158,12 +1179,12 @@ static WINAPI HRESULT tt_MergeAndValidatePrintTicketThunk(void *provider, BYTE *
     tt_wstr().swap(pname);
     {
         std::string bxml;
-        normalize_xml_bytes(base_ticket, (size_t)base_size, bxml);
+        if (!normalize_xml_bytes(base_ticket, (size_t)base_size, bxml)) return E_OUTOFMEMORY;
         if (!apply_print_ticket_xml(bxml, dm, scope)) return HR_E_PRINTTICKET_FORMAT;
     }
     if (delta_ticket && delta_size > 0) {
         std::string dxml;
-        normalize_xml_bytes(delta_ticket, (size_t)delta_size, dxml);
+        if (!normalize_xml_bytes(delta_ticket, (size_t)delta_size, dxml)) return E_OUTOFMEMORY;
         if (!dxml.empty() && !apply_print_ticket_xml(dxml, dm, scope)) return HR_E_DELTA_PRINTTICKET_FORMAT;
     }
     return write_stream_consume(result_stream, build_print_ticket_xml(dm, scope)) ? HR_S_PT_NO_CONFLICT : E_FAIL;

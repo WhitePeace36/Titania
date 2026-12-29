@@ -13,6 +13,7 @@
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
+#include "util/open_eintr.h"
 #include "util/told_version.h"
 #include "util/traced.h"
 #include "util/pe_view.h"
@@ -39,6 +40,36 @@ bool pread_all(int fd, void *buf, size_t n, uint64_t off)
     return tt_pread_all(fd, buf, n, off);
 }
 
+template <typename Fn>
+bool ver_query_path_w(Fn &&fn, std::u16string &out)
+{
+    WCHAR sbuf[1024];
+    DWORD n = fn(sbuf, 1024);
+    if (!n) return false;
+    if (n < 1024) {
+        if (!tt::try_str_reset_resize(out, n)) return false;
+        memcpy(&out[0], sbuf, (size_t)n * sizeof(WCHAR));
+        return true;
+    }
+    std::vector<WCHAR> dyn;
+    DWORD cap = n;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        if (cap == UINT32_MAX) return false;
+        DWORD alloc_cap = cap + 1u;
+        if (!tt::try_vec_grow(dyn, alloc_cap)) return false;
+        dyn.resize(alloc_cap);
+        n = fn(dyn.data(), alloc_cap);
+        if (!n) return false;
+        if (n < alloc_cap) {
+            if (!tt::try_str_reset_resize(out, n)) return false;
+            memcpy(&out[0], dyn.data(), (size_t)n * sizeof(WCHAR));
+            return true;
+        }
+        cap = n;
+    }
+    return false;
+}
+
 /* no_type: a resource directory without RT_VERSION (Windows: ERROR_RESOURCE_TYPE_NOT_FOUND, not _DATA_) */
 bool read_version_resource(const char *path, tt::TryBuf &out, bool *have_file = nullptr, bool *no_type = nullptr, bool *oom = nullptr)
 {
@@ -49,7 +80,7 @@ bool read_version_resource(const char *path, tt::TryBuf &out, bool *have_file = 
     if (!path) return false;
     /* O_NONBLOCK: a FIFO with the name must not block; pread only headers and RT_VERSION (never
      * mapping or loading multi-GiB installers into RAM under -fno-exceptions). */
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = tt_open_eintr(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st)) { close(fd); return false; }
@@ -415,9 +446,11 @@ bool block_of(LPCWSTR file, tt::TryBuf &out, bool allow_loaded = true)
     if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     if (!have_file && slash == std::string::npos) {   /* a bare name: the module search path */
         typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-        WCHAR full[1024];
-        if (((sp_t)tt_builtin_lookup("kernel32", "SearchPathW"))(nullptr, file, nullptr, 1024, full, nullptr)) {
-            tt::U8 fu(full); char *uu = tt_win_to_unix(fu.c_str());
+        auto sp = (sp_t)tt_builtin_lookup("kernel32", "SearchPathW");
+        std::u16string full;
+        if (sp && ver_query_path_w([&](WCHAR *b, DWORD cap) { return sp(nullptr, file, nullptr, cap, b, nullptr); }, full)) {
+            std::string fu = tt_u16_to_utf8(full);
+            char *uu = tt_win_to_unix(fu.c_str());
             have_res = uu && read_version_resource(uu, out, &have_file, &no_type, &oom);
             free(uu);
             if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
@@ -694,10 +727,11 @@ static bool file_of_windows(LPCWSTR file)
         "winsqlite3.dll", "wuapi.dll", "wuaueng.dll", "xolehlp.dll",
     };
     typedef DWORD (WINAPI *gfp_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-    WCHAR full[1024];
-    const DWORD n = ((gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW"))(file, 1024, full, nullptr);
-    if (!n || n >= 1024) return false;
-    char *u = tt_win_to_unix(tt::U8(full).c_str());
+    auto gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    std::u16string full;
+    if (!gfp || !ver_query_path_w([&](WCHAR *b, DWORD cap) { return gfp(file, cap, b, nullptr); }, full))
+        return false;
+    char *u = tt_win_to_unix(tt_u16_to_utf8(full).c_str());
     const std::string win = std::string(tt_prefix) + "/drive_c/windows/";   /* explorer.exe, regedit.exe, ... */
     const char *const base = u && strrchr(u, '/') ? strrchr(u, '/') + 1 : "";
     const bool yes = u && std::none_of(std::begin(same), std::end(same), [&](const char *o) { return !strcasecmp(base, o); }) &&
@@ -1065,11 +1099,9 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
     auto get_dir = [](const char *api_name, const char *fallback) -> std::string {
         typedef UINT (WINAPI *gd_t)(LPWSTR, UINT);
         auto p = (gd_t)tt_builtin_lookup("kernel32", api_name);
-        WCHAR buf[MAX_PATH] = {};
-        if (p) {
-            UINT n = p(buf, MAX_PATH);
-            if (n > 0 && n < MAX_PATH) return tt::U8(buf).c_str();
-        }
+        std::u16string dir;
+        if (p && ver_query_path_w([&](WCHAR *b, DWORD cap) -> DWORD { return p(b, (UINT)cap); }, dir))
+            return tt_u16_to_utf8(dir);
         return fallback;
     };
     std::string win_dir = !wwin.empty() ? tt_u16_to_utf8(wwin) : get_dir("GetWindowsDirectoryW", "C:\\windows");
@@ -1085,11 +1117,9 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
     {
         typedef DWORD (WINAPI *gcd_t)(DWORD, LPWSTR);
         auto p = (gcd_t)tt_builtin_lookup("kernel32", "GetCurrentDirectoryW");
-        WCHAR buf[MAX_PATH] = {};
-        if (p) {
-            DWORD n = p(MAX_PATH, buf);
-            if (n > 0 && n < MAX_PATH) search.push_back(tt::U8(buf).c_str());
-        }
+        std::u16string cwd;
+        if (p && ver_query_path_w([&](WCHAR *b, DWORD cap) { return p(cap, b); }, cwd))
+            search.push_back(tt_u16_to_utf8(cwd));
     }
     search.push_back(win_dir);
     search.push_back(sys_dir);
@@ -1288,7 +1318,7 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
         std::string tmp_win = join_utf8(dst_dir_u8, tmp_name);
         tmp_u = tt_win_to_unix(tmp_win.c_str());
         if (!tmp_u) break;
-        do { tfd = open(tmp_u, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0666); } while (tfd < 0 && errno == EINTR);
+        tfd = tt_open_eintr(tmp_u, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0666);
         if (tfd >= 0) break;
         int e = errno;
         free(tmp_u); tmp_u = nullptr;
@@ -1408,18 +1438,21 @@ static WINAPI DWORD tt_VerInstallFileA(DWORD uFlags, LPCSTR szSrcFileName, LPCST
         !tt_read_guest_astr(szCurDir, acd, 32768, true))
         return 0x00010000u;
     tt::A16 ws(as.c_str()), wd(ad.c_str()), wsd(asd.c_str()), wdd(add.c_str()), wcd(acd.c_str());
-    WCHAR wtmp[MAX_PATH] = {};
-    UINT wlen = MAX_PATH;
+    size_t init_cap = std::max<size_t>(MAX_PATH, (wd.c_str() ? tt_wcslen(wd.c_str()) : 0) + 64);
+    std::vector<WCHAR> wtmp;
+    if (!tt::try_vec_grow(wtmp, init_cap)) return 0x00040000u /* VIF_BUFFTOOSMALL */;
+    wtmp.assign(init_cap, 0);
+    UINT wlen = (UINT)wtmp.size();
     DWORD r = tt_VerInstallFileW(uFlags, ws.c_str(), wd.c_str(), wsd.c_str(), wdd.c_str(),
-                                 szCurDir ? wcd.c_str() : nullptr, wtmp, &wlen);
+                                 szCurDir ? wcd.c_str() : nullptr, wtmp.data(), &wlen);
     if (puTmpFileLen) {
         UINT in_len = *puTmpFileLen;
-        int need = tt_utf16_to_acp(wtmp, -1, nullptr, 0);
+        int need = tt_utf16_to_acp(wtmp.data(), -1, nullptr, 0);
         if (need <= 0) need = 1;
         if (!szTmpFile || in_len < (UINT)need || !tt_mem_writable(szTmpFile, (size_t)need)) {
             if (r & 1u /* VIF_TEMPFILE */) r |= 0x00040000u /* VIF_BUFFTOOSMALL */;
         } else {
-            tt_utf16_to_acp(wtmp, -1, szTmpFile, need);
+            tt_utf16_to_acp(wtmp.data(), -1, szTmpFile, need);
         }
         *puTmpFileLen = (UINT)need;
     }

@@ -93,6 +93,7 @@ typedef struct { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExtern
 
 namespace {
 struct lb_item { std::u16string text; ULONG_PTR data = 0; int height = 0; bool sel = false; };
+struct lb_sel_span { int lo, hi; }; /* sorted, disjoint, non-adjacent inclusive spans */
 struct listbox : tt::ctl_base {
     HWND hwnd, parent;
     DWORD style;
@@ -100,8 +101,7 @@ struct listbox : tt::ctl_base {
     bool ansi;
     bool v6 = false;
     std::vector<lb_item> items;
-    std::unordered_set<int> nodata_sel; /* sparse selection set (or deselected set when nodata_sel_all) */
-    bool nodata_sel_all = false;
+    std::vector<lb_sel_span> nodata_sel; /* sorted disjoint inclusive selection spans for LBS_NODATA */
     int nodata_count = 0;          /* LBS_NODATA: items exist only as a count */
     int capacity = 0;              /* LB_INITSTORAGE reserved slot count */
     int cur = -1, anchor = -1, caret = -1, top = 0;
@@ -288,19 +288,65 @@ static int visible_rows(const listbox *b)
     }
     return n > 0 ? n : 1;
 }
+static bool nodata_sel_has(const listbox *b, int i)
+{
+    auto it = std::lower_bound(b->nodata_sel.begin(), b->nodata_sel.end(), i,
+                               [](const lb_sel_span &s, int v) { return s.hi < v; });
+    return it != b->nodata_sel.end() && it->lo <= i;
+}
+static void nodata_sel_range(listbox *b, int a, int z, bool on)
+{
+    if (!multi(b) || a > z) return;
+    if (on) {
+        std::vector<lb_sel_span> next;
+        if (!tt::try_vec_grow(next, b->nodata_sel.size() + 1)) return;
+        int64_t lo = a, hi = z;
+        bool inserted = false;
+        for (const auto &s : b->nodata_sel) {
+            if ((int64_t)s.hi + 1 < lo) {
+                next.push_back(s);
+            } else if ((int64_t)s.lo > hi + 1) {
+                if (!inserted) { next.push_back({ (int)lo, (int)hi }); inserted = true; }
+                next.push_back(s);
+            } else {
+                if (s.lo < lo) lo = s.lo;
+                if (s.hi > hi) hi = s.hi;
+            }
+        }
+        if (!inserted) next.push_back({ (int)lo, (int)hi });
+        b->nodata_sel.swap(next);
+    } else {
+        if (b->nodata_sel.empty()) return;
+        std::vector<lb_sel_span> next;
+        if (!tt::try_vec_grow(next, b->nodata_sel.size() + 1)) return;
+        for (const auto &s : b->nodata_sel) {
+            if (s.hi < a || s.lo > z) {
+                next.push_back(s);
+            } else {
+                if (s.lo < a) next.push_back({ s.lo, a - 1 });
+                if (s.hi > z) next.push_back({ z + 1, s.hi });
+            }
+        }
+        b->nodata_sel.swap(next);
+    }
+}
+static int nodata_sel_count(const listbox *b)
+{
+    int64_t total = 0;
+    for (const auto &s : b->nodata_sel) total += (int64_t)s.hi - s.lo + 1;
+    return total > INT_MAX ? INT_MAX : (int)total;
+}
 static bool sel_get(const listbox *b, int i)
 {
     if (i < 0 || i >= count(b)) return false;
-    if (is_nodata(b)) return multi(b) && (b->nodata_sel_all ^ (b->nodata_sel.count(i) != 0));
+    if (is_nodata(b)) return multi(b) && nodata_sel_has(b, i);
     return i < (int)b->items.size() && b->items[(size_t)i].sel;
 }
 static void sel_set(listbox *b, int i, bool on)
 {
     if (i < 0 || i >= count(b)) return;
     if (is_nodata(b)) {
-        if (!multi(b)) return;
-        if (on == b->nodata_sel_all) b->nodata_sel.erase(i);
-        else b->nodata_sel.insert(i);
+        nodata_sel_range(b, i, i, on);
     } else if (i < (int)b->items.size()) {
         b->items[(size_t)i].sel = on;
     }
@@ -309,28 +355,46 @@ static void sel_set_all(listbox *b, bool on)
 {
     if (is_nodata(b)) {
         b->nodata_sel.clear();
-        b->nodata_sel_all = multi(b) && on && b->nodata_count > 0;
+        if (multi(b) && on && b->nodata_count > 0 && tt::try_vec_grow(b->nodata_sel, 1))
+            b->nodata_sel.push_back({ 0, b->nodata_count - 1 });
     } else {
         for (auto &it : b->items) it.sel = on;
     }
 }
 static void nodata_sel_shift_insert(listbox *b, int at)
 {
-    if (!multi(b) || (!b->nodata_sel_all && b->nodata_sel.empty())) return;
-    std::unordered_set<int> next;
-    next.reserve(b->nodata_sel.size() + (b->nodata_sel_all ? 1 : 0));
-    for (int idx : b->nodata_sel) next.insert(idx >= at ? idx + 1 : idx);
-    if (b->nodata_sel_all) next.insert(at); /* newly inserted item starts unselected */
+    if (!multi(b) || b->nodata_sel.empty()) return;
+    std::vector<lb_sel_span> next;
+    if (!tt::try_vec_grow(next, b->nodata_sel.size() + 1)) return;
+    for (const auto &s : b->nodata_sel) {
+        if (s.hi < at) {
+            next.push_back(s);
+        } else if (s.lo >= at) {
+            if (s.lo < INT_MAX) next.push_back({ s.lo + 1, s.hi < INT_MAX ? s.hi + 1 : INT_MAX });
+        } else {
+            next.push_back({ s.lo, at - 1 });
+            if (at < INT_MAX) next.push_back({ at + 1, s.hi < INT_MAX ? s.hi + 1 : INT_MAX });
+        }
+    }
     b->nodata_sel.swap(next);
 }
 static void nodata_sel_shift_delete(listbox *b, int idx)
 {
     if (b->nodata_sel.empty()) return;
-    std::unordered_set<int> next;
-    next.reserve(b->nodata_sel.size());
-    for (int k : b->nodata_sel) {
-        if (k < idx) next.insert(k);
-        else if (k > idx) next.insert(k - 1);
+    std::vector<lb_sel_span> next;
+    if (!tt::try_vec_grow(next, b->nodata_sel.size())) return;
+    for (const auto &s : b->nodata_sel) {
+        lb_sel_span ns;
+        if (s.hi < idx) {
+            ns = s;
+        } else if (s.lo > idx) {
+            ns = { s.lo - 1, s.hi - 1 };
+        } else {
+            if (s.lo == s.hi) continue;
+            ns = { s.lo, s.hi - 1 };
+        }
+        if (!next.empty() && (int64_t)next.back().hi + 1 == (int64_t)ns.lo) next.back().hi = ns.hi;
+        else next.push_back(ns);
     }
     b->nodata_sel.swap(next);
 }
@@ -762,23 +826,7 @@ static void select_range(listbox *b, int a, int z, bool on)
     if (is_nodata(b)) {
         if (!multi(b)) return;
         if (a == 0 && z == n - 1) { sel_set_all(b, on); return; }
-        if (on == b->nodata_sel_all) {
-            for (auto it = b->nodata_sel.begin(); it != b->nodata_sel.end(); )
-                if (*it >= a && *it <= z) it = b->nodata_sel.erase(it); else ++it;
-            return;
-        }
-        int64_t span = (int64_t)z - a + 1;
-        int64_t comp = (int64_t)n - span;
-        if (comp <= 0x100000) {
-            std::unordered_set<int> next;
-            for (int i = 0; i < a; i++) if (sel_get(b, i) != on) next.insert(i);
-            for (int i = z + 1; i < n; i++) if (sel_get(b, i) != on) next.insert(i);
-            b->nodata_sel_all = on;
-            b->nodata_sel.swap(next);
-            return;
-        }
-        int end = span > 0x100000 ? a + 0x100000 - 1 : z;
-        for (int i = a; i <= end; i++) b->nodata_sel.insert(i);
+        nodata_sel_range(b, a, z, on);
         return;
     }
     for (int i = a; i <= z; i++) sel_set(b, i, on);
@@ -856,7 +904,7 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
     case 0x0184: {                                                                 /* LB_RESETCONTENT */
         std::vector<lb_item> old;
         old.swap(b->items);
-        b->nodata_count = 0; b->nodata_sel.clear(); b->nodata_sel_all = false; b->cur = b->caret = b->anchor = -1; b->top = 0;
+        b->nodata_count = 0; b->nodata_sel.clear(); b->cur = b->caret = b->anchor = -1; b->top = 0;
         HWND hw = b->hwnd, par = b->parent; UINT id = b->id; bool od = owner_draw(b);
         for (int i = 0; i < (int)old.size(); i++) {
             delete_notify_item(hw, par, id, od, i, old[i].data);
@@ -917,7 +965,7 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
     case 0x0190: {                                                                 /* LB_GETSELCOUNT */
         if (!multi(b)) return LB_ERR;
         if (n <= 0) return 0;
-        if (is_nodata(b)) return b->nodata_sel_all ? (n - (int)b->nodata_sel.size()) : (int)b->nodata_sel.size();
+        if (is_nodata(b)) return nodata_sel_count(b);
         int k = 0; for (int i = 0; i < (int)b->items.size(); i++) k += b->items[(size_t)i].sel;
         return k;
     }
@@ -926,18 +974,13 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         int lim = (int)wp;
         if (lim <= 0 || n <= 0) return 0;
         if (is_nodata(b)) {
-            if (!b->nodata_sel_all) {
-                std::vector<int> sel(b->nodata_sel.begin(), b->nodata_sel.end());
-                std::sort(sel.begin(), sel.end());
-                int k = std::min((int)sel.size(), lim);
-                if (k && ((size_t)k > SIZE_MAX / sizeof(int) || !lp || !tt_mem_writable((void *)lp, (size_t)k * sizeof(int)))) return LB_ERR;
-                for (int i = 0; i < k; i++) ((int *)lp)[i] = sel[(size_t)i];
-                return k;
-            }
-            int k = std::min(std::max(0, n - (int)b->nodata_sel.size()), lim);
+            int k = std::min(nodata_sel_count(b), lim);
             if (k && ((size_t)k > SIZE_MAX / sizeof(int) || !lp || !tt_mem_writable((void *)lp, (size_t)k * sizeof(int)))) return LB_ERR;
             int out = 0;
-            for (int i = 0; i < n && out < k; i++) if (sel_get(b, i)) ((int *)lp)[out++] = i;
+            for (const auto &s : b->nodata_sel) {
+                for (int i = s.lo; i <= s.hi && out < k; i++) ((int *)lp)[out++] = i;
+                if (out >= k) break;
+            }
             return out;
         }
         int k = 0;
@@ -997,23 +1040,31 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         if (!is_nodata(b)) { if (!b->v6) tt_set_last_error(1433 /* ERROR_SETCOUNT_ON_BAD_LB */); return LB_ERR; }
         /* Win11 accepts negative counts (user32:listbox:2004 / comctl32:listbox:2192); clamp selection/scroll safely. */
         b->nodata_count = (int)wp;
-        if (b->nodata_count <= 0) { b->nodata_sel.clear(); b->nodata_sel_all = false; }
+        if (b->nodata_count <= 0) { b->nodata_sel.clear(); }
         else {
-            for (auto it = b->nodata_sel.begin(); it != b->nodata_sel.end(); )
-                if (*it >= b->nodata_count) it = b->nodata_sel.erase(it); else ++it;
+            while (!b->nodata_sel.empty() && b->nodata_sel.back().lo >= b->nodata_count) b->nodata_sel.pop_back();
+            if (!b->nodata_sel.empty() && b->nodata_sel.back().hi >= b->nodata_count) b->nodata_sel.back().hi = b->nodata_count - 1;
         }
         if (b->nodata_count > b->capacity) b->capacity = b->nodata_count;
         update_scroll(b); redraw(b);
         return 0;
     }
     case 0x01A8: {                                                                 /* LB_INITSTORAGE */
-        if (wp > 0x1000000) return -2;   /* LB_ERRSPACE */
+        if (wp > (WPARAM)INT_MAX) return -2;   /* LB_ERRSPACE */
         int64_t cur_n = n > 0 ? n : 0;
         int64_t want = cur_n + (int64_t)wp;
         if (want > INT_MAX) return -2;
+        if (!is_nodata(b)) {
+            size_t item_bytes = 0, total_bytes = 0;
+            if (__builtin_mul_overflow((size_t)want, sizeof(lb_item), &item_bytes) ||
+                __builtin_add_overflow(item_bytes, (size_t)(DWORD)lp, &total_bytes) ||
+                !tt::try_alloc_probe(total_bytes))
+                return -2;
+        }
         if ((int)want > b->capacity) {
+            if (!is_nodata(b) && !tt::try_vec_grow(b->items, (size_t)std::min<int64_t>(want, 0x10000)))
+                return -2;
             b->capacity = (int)want;
-            if (!is_nodata(b)) b->items.reserve((size_t)std::min(b->capacity, 0x10000));
         }
         return b->capacity;
     }

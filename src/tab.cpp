@@ -19,6 +19,7 @@
  */
 #include "ui.h"
 #include "controls_ref.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <cstddef>
 #include <vector>
@@ -405,9 +406,13 @@ int insert(tabctl *t, int at, const TCITEM_ *ti, bool ansi)
     item it;
     if (ti->mask & TCIF_TEXT) { it.text = text_in(ti->pszText, ansi); it.has_text = ti->pszText && ti->pszText != LPSTR_TEXTCALLBACK_; }
     it.image = (ti->mask & TCIF_IMAGE) ? ti->iImage : -1;
-    it.extra.assign(t->extra, 0);
-    if ((ti->mask & TCIF_PARAM) && t->extra > 0) memcpy(it.extra.data(), &ti->lParam, t->extra);   /* the extra bytes follow iImage */
-    t->items.insert(t->items.begin() + at, it);
+    if (t->extra > 0) {
+        if (!tt::try_vec_grow(it.extra, t->extra)) return -1;
+        it.extra.assign(t->extra, 0);
+        if (ti->mask & TCIF_PARAM) memcpy(it.extra.data(), &ti->lParam, t->extra);   /* the extra bytes follow iImage */
+    }
+    if (!tt::try_vec_grow(t->items, t->items.size() + 1)) return -1;
+    t->items.insert(t->items.begin() + at, std::move(it));
     if (at <= t->sel) t->sel++;
     /* Windows focuses a new item while nothing has the focus, which selects it outside TCS_BUTTONS */
     if (t->items.size() == 1 || (t->focus == -1 && t->sel == -1 && !(tc_style(t) & TCS_BUTTONS))) {
@@ -648,7 +653,7 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x130D: { TCHITTESTINFO_ *hi = (TCHITTESTINFO_ *)lp; if (!hi || !tt_mem_writable(hi, sizeof(*hi))) return -1; return hit(t, hi->pt, &hi->flags); }   /* TCM_HITTEST */
     case 0x130E: {   /* TCM_SETITEMEXTRA: only while there are no items */
-        if (!t->items.empty() || (int)wp < 0 || wp > 0x100000) return FALSE;
+        if (!t->items.empty() || (int)wp < 0 || wp > (WPARAM)INT_MAX) return FALSE;
         t->extra = (UINT)wp;
         return TRUE;
     }

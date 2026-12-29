@@ -2723,7 +2723,7 @@ static WINAPI BOOL tt_FBinFromHex(LPSTR lpsz, BYTE *lpb)
 {
     if (!lpsz) return FALSE;
     size_t len = 0;
-    if (!tt_safe_strnlen(lpsz, 1, 1u << 20, &len)) return FALSE;
+    if (!tt_safe_cstrnlen(lpsz, SIZE_MAX, &len)) return FALSE;
     if (len & 1u) return FALSE;
     if (lpb && len > 0 && !tt_mem_writable(lpb, len / 2)) return FALSE;
     auto hex_nibble = [](char c) -> int {
@@ -2748,11 +2748,11 @@ static WINAPI void tt_HexFromBin(BYTE *lpb, int cb, LPSTR lpsz)
     if (!checked_mul_sz((size_t)cb, 2, &out_bytes) || out_bytes == SIZE_MAX) return;
     if (cb > 0 && (!lpb || !tt_mem_readable(lpb, (size_t)cb))) return;
     if (!tt_mem_writable(lpsz, out_bytes + 1)) return;
-    for (int i = 0; i < cb; i++) {
+    for (size_t i = 0; i < (size_t)cb; i++) {
         lpsz[i * 2]     = hex[(lpb[i] >> 4) & 0xF];
         lpsz[i * 2 + 1] = hex[lpb[i] & 0xF];
     }
-    lpsz[cb * 2] = '\0';
+    lpsz[out_bytes] = '\0';
 }
 
 static WINAPI void tt_SwapPlong(ULONG *lpData, ULONG cLongs)
@@ -5037,7 +5037,7 @@ static WINAPI HRESULT tt_HrSzFromEntryID(ULONG cbEntry, const BYTE *lpEntry, LPS
 {
     if (!lpsz || !tt_mem_writable(lpsz, sizeof(LPSTR))) return MAPI_E_INVALID_PARAMETER;
     *lpsz = nullptr;
-    if (cbEntry > (1u << 24)) return MAPI_E_INVALID_PARAMETER;
+    if (cbEntry > (UINT32_MAX - 1u) / 2u) return MAPI_E_NOT_ENOUGH_MEMORY;
     if (cbEntry > 0 && (!lpEntry || !tt_mem_readable(lpEntry, cbEntry))) return MAPI_E_INVALID_PARAMETER;
     LPVOID buf = nullptr;
     SCODE sc = mapi_alloc_buffer(cbEntry * 2u + 1u, &buf);
@@ -5054,7 +5054,8 @@ static WINAPI HRESULT tt_HrEntryIDFromSz(LPSTR sz, ULONG *pcb, LPVOID *ppentry)
     *pcb = 0;
     *ppentry = nullptr;
     size_t len = 0;
-    if (!tt_safe_cstrnlen(sz, 1u << 24, &len) || (len & 1u) != 0) return MAPI_E_INVALID_ENTRYID;
+    if (!tt_safe_cstrnlen(sz, SIZE_MAX, &len) || (len & 1u) != 0) return MAPI_E_INVALID_ENTRYID;
+    if (len / 2 > UINT32_MAX) return MAPI_E_NOT_ENOUGH_MEMORY;
     ULONG nbytes = (ULONG)(len / 2);
     LPVOID buf = nullptr;
     SCODE sc = mapi_alloc_buffer(nbytes ? nbytes : 1u, &buf);
@@ -5076,7 +5077,7 @@ static WINAPI HRESULT tt_WrapStoreEntryID(ULONG ulFlags, LPSTR szDLLName, ULONG 
     *lpcbWrapped = 0;
     *lppWrapped = nullptr;
     if (!szDLLName) return MAPI_E_INVALID_PARAMETER;
-    if (cbOrig > (1u << 24) || (cbOrig > 0 && (!lpOrig || !tt_mem_readable(lpOrig, cbOrig))))
+    if (cbOrig > 0 && (!lpOrig || !tt_mem_readable(lpOrig, cbOrig)))
         return MAPI_E_INVALID_PARAMETER;
     bool uni = (ulFlags & 0x80000000u) != 0; /* MAPI_UNICODE */
     size_t dll_bytes = 0;
@@ -5090,7 +5091,11 @@ static WINAPI HRESULT tt_WrapStoreEntryID(ULONG ulFlags, LPSTR szDLLName, ULONG 
         dll_bytes = alen + 1;
     }
     /* Standard MAPI wrapped store EntryID: 4B flags + 16B MUID_StoreWrap + 1B ver + 1B flag + DLL name + orig EID */
-    size_t total = 4 + sizeof(GUID) + 2 + dll_bytes + cbOrig;
+    size_t total = 0;
+    if (!tt::checked_add((size_t)(4 + sizeof(GUID) + 2), dll_bytes, &total) ||
+        !tt::checked_add(total, (size_t)cbOrig, &total) ||
+        total > UINT32_MAX)
+        return MAPI_E_NOT_ENOUGH_MEMORY;
     LPVOID buf = nullptr;
     SCODE sc = mapi_alloc_buffer((ULONG)total, &buf);
     if (sc != S_OK) return sc;
@@ -5116,10 +5121,11 @@ static WINAPI HRESULT tt_HrComposeEID(void *psession, ULONG cbStoreKey, const BY
         return MAPI_E_INVALID_PARAMETER;
     *pcbEID = 0;
     *ppEID = nullptr;
-    if (cbStoreKey > (1u << 20) || cbMsgEID > (1u << 20)) return MAPI_E_INVALID_PARAMETER;
     if (cbStoreKey && (!pStoreKey || !tt_mem_readable(pStoreKey, cbStoreKey))) return MAPI_E_INVALID_PARAMETER;
     if (cbMsgEID && (!pMsgEID || !tt_mem_readable(pMsgEID, cbMsgEID))) return MAPI_E_INVALID_PARAMETER;
-    ULONG total = 12u + cbStoreKey + cbMsgEID;
+    uint64_t total64 = 12ull + (uint64_t)cbStoreKey + (uint64_t)cbMsgEID;
+    if (total64 > UINT32_MAX) return MAPI_E_NOT_ENOUGH_MEMORY;
+    ULONG total = (ULONG)total64;
     LPVOID buf = nullptr;
     SCODE sc = mapi_alloc_buffer(total, &buf);
     if (sc != S_OK) return sc;
@@ -5245,8 +5251,9 @@ static WINAPI SCODE tt_ScCreateConversationIndex(ULONG cbParent, const BYTE *lpb
         *lppbIndex = p;
         return S_OK;
     }
-    if (cbParent < 22 || cbParent > (1u << 20) || !tt_mem_readable(lpbParent, cbParent))
+    if (cbParent < 22 || !tt_mem_readable(lpbParent, cbParent))
         return MAPI_E_INVALID_PARAMETER;
+    if (cbParent > UINT32_MAX - 5u) return MAPI_E_NOT_ENOUGH_MEMORY;
     LPVOID buf = nullptr;
     SCODE sc = mapi_alloc_buffer(cbParent + 5u, &buf);
     if (sc != S_OK) return sc;
@@ -6099,7 +6106,6 @@ static WINAPI HRESULT tt_GetTnefStreamCodepage(void *lpStream, ULONG *lpulCodepa
         uint32_t att_id = 0, att_len = 0;
         memcpy(&att_id, ah + 1, 4);
         memcpy(&att_len, ah + 5, 4);
-        if (att_len > (1u << 20)) break;
         if (att_id == 0x00069007u && att_len >= 4) { /* attOemCodepage */
             BYTE payload[8] = {};
             ULONG rd = 0;
