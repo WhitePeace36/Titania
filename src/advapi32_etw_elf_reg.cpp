@@ -577,7 +577,7 @@ static ULONG parse_event_from_buffer(const BYTE *buf, ULONG buf_size, ULONG offs
         return ERR_MORE_DATA_;
 
     ETW_EVENT_TRACE_HEADER_ hdr{};
-    memcpy(&hdr, buf + offset, sizeof(hdr));
+    if (!tt_probe_peek_copy(&hdr, buf + offset, sizeof(hdr))) return ERR_INVALID_PARAMETER_;
     if (hdr.Size < sizeof(ETW_EVENT_TRACE_HEADER_)) return ERR_INVALID_DATA_;
     if ((ULONG)hdr.Size > buf_size - offset) return ERR_MORE_DATA_;
 
@@ -585,7 +585,7 @@ static ULONG parse_event_from_buffer(const BYTE *buf, ULONG buf_size, ULONG offs
     ev.Header = hdr;
     ev.MofLength = (ULONG)hdr.Size - (ULONG)sizeof(ETW_EVENT_TRACE_HEADER_);
     ev.MofData = ev.MofLength ? const_cast<BYTE *>(buf + offset + sizeof(ETW_EVENT_TRACE_HEADER_)) : nullptr;
-    memcpy(out_ev, &ev, sizeof(ev));
+    if (!tt_probe_poke_copy(out_ev, &ev, sizeof(ev))) return ERR_INVALID_PARAMETER_;
     if (out_event_size) *out_event_size = hdr.Size;
     return ERR_SUCCESS_;
 }
@@ -663,12 +663,12 @@ static uintptr_t idle_handle_seq = 1;
 
 static WINAPI BOOL tt_OperationStart(OPERATION_START_PARAMETERS_ *params)
 {
-    if (!params || !tt_mem_readable(params, sizeof(OPERATION_START_PARAMETERS_))) {
+    OPERATION_START_PARAMETERS_ p{};
+    if (!params || !tt_mem_readable(params, sizeof(OPERATION_START_PARAMETERS_)) ||
+        !tt_probe_peek_copy(&p, params, sizeof(p))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    OPERATION_START_PARAMETERS_ p{};
-    memcpy(&p, params, sizeof(p));
     if (p.Version != OPERATION_API_VERSION_) {
         tt_set_last_error(ERR_REVISION_MISMATCH_);
         return FALSE;
@@ -705,12 +705,12 @@ static WINAPI BOOL tt_OperationStart(OPERATION_START_PARAMETERS_ *params)
 
 static WINAPI BOOL tt_OperationEnd(OPERATION_END_PARAMETERS_ *params)
 {
-    if (!params || !tt_mem_readable(params, sizeof(OPERATION_END_PARAMETERS_))) {
+    OPERATION_END_PARAMETERS_ p{};
+    if (!params || !tt_mem_readable(params, sizeof(OPERATION_END_PARAMETERS_)) ||
+        !tt_probe_peek_copy(&p, params, sizeof(p))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    OPERATION_END_PARAMETERS_ p{};
-    memcpy(&p, params, sizeof(p));
     if (p.Version != OPERATION_API_VERSION_) {
         tt_set_last_error(ERR_REVISION_MISMATCH_);
         return FALSE;
@@ -785,13 +785,13 @@ static WINAPI LONG tt_PerfRegCloseKey(HANDLE *phKey)
     if (!phKey) return (LONG)ERR_INVALID_PARAMETER_;
     /* Accept direct predefined performance key handles as well as PHKEY (MS-RRP style). */
     if (perf_hkey_kind(reinterpret_cast<HANDLE>(phKey))) return (LONG)ERR_SUCCESS_;
-    if (!tt_mem_writable(phKey, sizeof(HANDLE))) return (LONG)ERR_INVALID_HANDLE_;
     HANDLE h = nullptr;
-    memcpy(&h, phKey, sizeof(h));
+    if (!tt_mem_writable(phKey, sizeof(HANDLE)) || !tt_probe_peek_copy(&h, phKey, sizeof(h)))
+        return (LONG)ERR_INVALID_HANDLE_;
     if (!h) return (LONG)ERR_INVALID_HANDLE_;
     if (perf_hkey_kind(h)) {
         HANDLE zero = nullptr;
-        memcpy(phKey, &zero, sizeof(zero));
+        if (!tt_probe_poke_copy(phKey, &zero, sizeof(zero))) return (LONG)ERR_INVALID_HANDLE_;
         return (LONG)ERR_SUCCESS_;
     }
     typedef LONG (WINAPI *rck_t)(HANDLE);
@@ -800,7 +800,7 @@ static WINAPI LONG tt_PerfRegCloseKey(HANDLE *phKey)
     LONG r = fn(h);
     if (r == (LONG)ERR_SUCCESS_) {
         HANDLE zero = nullptr;
-        memcpy(phKey, &zero, sizeof(zero));
+        if (!tt_probe_poke_copy(phKey, &zero, sizeof(zero))) return (LONG)ERR_INVALID_HANDLE_;
     }
     return r;
 }
@@ -864,7 +864,8 @@ static WINAPI LONG tt_PerfRegEnumKey(
         wr = write_unicode_string(lpClass, wcls, true);
         if (wr != (LONG)ERR_SUCCESS_) return wr;
     }
-    if (lpftLastWriteTime) memcpy(lpftLastWriteTime, &ft, sizeof(ft));
+    if (lpftLastWriteTime && !tt_probe_poke_copy(lpftLastWriteTime, &ft, sizeof(ft)))
+        return (LONG)ERR_INVALID_PARAMETER_;
     return (LONG)ERR_SUCCESS_;
 }
 
@@ -886,43 +887,48 @@ static WINAPI LONG tt_PerfRegQueryValue(
     if (pk != 0) {
         if (!lpcbData) return (LONG)ERR_INVALID_PARAMETER_;
         DWORD avail = 0;
-        memcpy(&avail, lpcbData, sizeof(avail));
+        if (!tt_probe_peek_copy(&avail, lpcbData, sizeof(avail))) return (LONG)ERR_INVALID_PARAMETER_;
         if (lpData && avail > 0 && !tt_mem_writable(lpData, avail)) return (LONG)ERR_INVALID_PARAMETER_;
 
         DWORD vtype = REG_BINARY_;
         std::vector<BYTE> payload = perf_query_payload(vname.c_str(), &vtype);
         DWORD need = (DWORD)payload.size();
-        if (lpType) memcpy(lpType, &vtype, sizeof(vtype));
+        if (lpType && !tt_probe_poke_copy(lpType, &vtype, sizeof(vtype))) return (LONG)ERR_INVALID_PARAMETER_;
         if (!lpData || avail < need) {
-            memcpy(lpcbData, &need, sizeof(need));
-            if (lpcbLen) { DWORD z = 0; memcpy(lpcbLen, &z, sizeof(z)); }
+            if (!tt_probe_poke_copy(lpcbData, &need, sizeof(need))) return (LONG)ERR_INVALID_PARAMETER_;
+            if (lpcbLen) {
+                DWORD z = 0;
+                if (!tt_probe_poke_copy(lpcbLen, &z, sizeof(z))) return (LONG)ERR_INVALID_PARAMETER_;
+            }
             return (LONG)ERR_MORE_DATA_;
         }
-        memcpy(lpData, payload.data(), need);
-        memcpy(lpcbData, &need, sizeof(need));
-        if (lpcbLen) memcpy(lpcbLen, &need, sizeof(need));
+        if (need && !tt_probe_poke_copy(lpData, payload.data(), need)) return (LONG)ERR_INVALID_PARAMETER_;
+        if (!tt_probe_poke_copy(lpcbData, &need, sizeof(need))) return (LONG)ERR_INVALID_PARAMETER_;
+        if (lpcbLen && !tt_probe_poke_copy(lpcbLen, &need, sizeof(need))) return (LONG)ERR_INVALID_PARAMETER_;
         return (LONG)ERR_SUCCESS_;
     }
 
-    if (lpData && lpcbData) {
-        DWORD avail = 0;
-        memcpy(&avail, lpcbData, sizeof(avail));
-        if (avail > 0 && !tt_mem_writable(lpData, avail)) return (LONG)ERR_INVALID_PARAMETER_;
+    DWORD cb = 0;
+    if (lpcbData) {
+        if (!tt_probe_peek_copy(&cb, lpcbData, sizeof(cb))) return (LONG)ERR_INVALID_PARAMETER_;
+        if (lpData && cb > 0 && !tt_mem_writable(lpData, cb)) return (LONG)ERR_INVALID_PARAMETER_;
     }
 
     typedef LONG (WINAPI *rqvw_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
     auto fn = lookup_api<rqvw_t>("advapi32", "RegQueryValueExW");
     if (!fn) return (LONG)ERR_CALL_NOT_IMPL_;
     DWORD ty = 0;
-    DWORD cb = 0;
-    if (lpcbData) memcpy(&cb, lpcbData, sizeof(cb));
     LONG r = fn(hKey, reinterpret_cast<LPCWSTR>(vname.c_str()), nullptr,
                 lpType ? &ty : nullptr, lpData, lpcbData ? &cb : nullptr);
-    if (lpType && (r == (LONG)ERR_SUCCESS_ || r == (LONG)ERR_MORE_DATA_)) memcpy(lpType, &ty, sizeof(ty));
-    if (lpcbData) memcpy(lpcbData, &cb, sizeof(cb));
+    if (lpType && (r == (LONG)ERR_SUCCESS_ || r == (LONG)ERR_MORE_DATA_) &&
+        !tt_probe_poke_copy(lpType, &ty, sizeof(ty)))
+        return (LONG)ERR_INVALID_PARAMETER_;
+    if (lpcbData && !tt_probe_poke_copy(lpcbData, &cb, sizeof(cb)))
+        return (LONG)ERR_INVALID_PARAMETER_;
     if (lpcbLen) {
         DWORD out_len = (r == (LONG)ERR_SUCCESS_ && lpData) ? cb : 0;
-        memcpy(lpcbLen, &out_len, sizeof(out_len));
+        if (!tt_probe_poke_copy(lpcbLen, &out_len, sizeof(out_len)))
+            return (LONG)ERR_INVALID_PARAMETER_;
     }
     return r;
 }
@@ -953,20 +959,32 @@ static WINAPI LONG tt_PerfRegEnumValue(
                 vn.MaximumLength = (USHORT)((g.size() + 1) * sizeof(WCHAR));
                 vn.Buffer = reinterpret_cast<WCHAR *>(const_cast<char16_t *>(g.c_str()));
                 if (!lpcbData) {
-                    if (lpType) { DWORD ty = REG_BINARY_; memcpy(lpType, &ty, sizeof(ty)); }
-                    if (lpcbLen) { DWORD z = 0; memcpy(lpcbLen, &z, sizeof(z)); }
+                    if (lpType) {
+                        DWORD ty = REG_BINARY_;
+                        if (!tt_probe_poke_copy(lpType, &ty, sizeof(ty))) return (LONG)ERR_INVALID_PARAMETER_;
+                    }
+                    if (lpcbLen) {
+                        DWORD z = 0;
+                        if (!tt_probe_poke_copy(lpcbLen, &z, sizeof(z))) return (LONG)ERR_INVALID_PARAMETER_;
+                    }
                     return (LONG)ERR_SUCCESS_;
                 }
                 return tt_PerfRegQueryValue(hKey, &vn, nullptr, lpType, lpData, lpcbData, lpcbLen);
             }
-            if (lpcbLen) { DWORD z = 0; memcpy(lpcbLen, &z, sizeof(z)); }
+            if (lpcbLen) {
+                DWORD z = 0;
+                if (!tt_probe_poke_copy(lpcbLen, &z, sizeof(z))) return (LONG)ERR_INVALID_PARAMETER_;
+            }
             return (LONG)ERR_SUCCESS_;
         } else {
             if (dwIndex > 1) return (LONG)ERR_NO_MORE_ITEMS_;
             std::u16string vname = (dwIndex == 0) ? u"Counter" : u"Help";
             LONG wr = write_unicode_string(lpValueName, vname, true);
             if (wr != (LONG)ERR_SUCCESS_) return wr;
-            if (lpType) { DWORD ty = REG_MULTI_SZ_; memcpy(lpType, &ty, sizeof(ty)); }
+            if (lpType) {
+                DWORD ty = REG_MULTI_SZ_;
+                if (!tt_probe_poke_copy(lpType, &ty, sizeof(ty))) return (LONG)ERR_INVALID_PARAMETER_;
+            }
             if (lpcbData) {
                 UNICODE_STRING vn{};
                 vn.Length = (USHORT)(vname.size() * sizeof(WCHAR));
@@ -974,44 +992,51 @@ static WINAPI LONG tt_PerfRegEnumValue(
                 vn.Buffer = reinterpret_cast<WCHAR *>(const_cast<char16_t *>(vname.c_str()));
                 return tt_PerfRegQueryValue(hKey, &vn, nullptr, lpType, lpData, lpcbData, lpcbLen);
             }
-            if (lpcbLen) { DWORD z = 0; memcpy(lpcbLen, &z, sizeof(z)); }
+            if (lpcbLen) {
+                DWORD z = 0;
+                if (!tt_probe_poke_copy(lpcbLen, &z, sizeof(z))) return (LONG)ERR_INVALID_PARAMETER_;
+            }
             return (LONG)ERR_SUCCESS_;
         }
     }
 
-    if (lpData && lpcbData) {
-        DWORD avail = 0;
-        memcpy(&avail, lpcbData, sizeof(avail));
-        if (avail > 0 && !tt_mem_writable(lpData, avail)) return (LONG)ERR_INVALID_PARAMETER_;
+    DWORD avail = 0;
+    if (lpcbData) {
+        if (!tt_probe_peek_copy(&avail, lpcbData, sizeof(avail))) return (LONG)ERR_INVALID_PARAMETER_;
+        if (lpData && avail > 0 && !tt_mem_writable(lpData, avail)) return (LONG)ERR_INVALID_PARAMETER_;
     }
 
     std::vector<tt_reg_item> items;
     LONG r = tt_reg_list_values(hKey, items);
     if (r != (LONG)ERR_SUCCESS_) return r;
     if (dwIndex >= items.size()) {
-        if (lpType) { DWORD z = 0; memcpy(lpType, &z, sizeof(z)); }
+        if (lpType) {
+            DWORD z = 0;
+            if (!tt_probe_poke_copy(lpType, &z, sizeof(z))) return (LONG)ERR_INVALID_PARAMETER_;
+        }
         return (LONG)ERR_NO_MORE_ITEMS_;
     }
     const tt_reg_item &it = items[dwIndex];
     DWORD ty = it.type;
     DWORD need = (DWORD)it.data.size();
-    DWORD avail = 0;
-    if (lpcbData) memcpy(&avail, lpcbData, sizeof(avail));
     if (lpData && avail < need) {
-        if (lpType) memcpy(lpType, &ty, sizeof(ty));
-        memcpy(lpcbData, &need, sizeof(need));
-        if (lpcbLen) { DWORD z = 0; memcpy(lpcbLen, &z, sizeof(z)); }
+        if (lpType && !tt_probe_poke_copy(lpType, &ty, sizeof(ty))) return (LONG)ERR_INVALID_PARAMETER_;
+        if (!tt_probe_poke_copy(lpcbData, &need, sizeof(need))) return (LONG)ERR_INVALID_PARAMETER_;
+        if (lpcbLen) {
+            DWORD z = 0;
+            if (!tt_probe_poke_copy(lpcbLen, &z, sizeof(z))) return (LONG)ERR_INVALID_PARAMETER_;
+        }
         return (LONG)ERR_MORE_DATA_;
     }
     LONG wr = write_unicode_string(lpValueName, it.name, true);
     if (wr != (LONG)ERR_SUCCESS_) return wr;
-    if (lpData && need > 0 && !tt_poke_copy(lpData, it.data.data(), need))
+    if (lpData && need > 0 && !tt_probe_poke_copy(lpData, it.data.data(), need))
         return (LONG)ERR_INVALID_PARAMETER_;
-    if (lpType) memcpy(lpType, &ty, sizeof(ty));
-    if (lpcbData) memcpy(lpcbData, &need, sizeof(need));
+    if (lpType && !tt_probe_poke_copy(lpType, &ty, sizeof(ty))) return (LONG)ERR_INVALID_PARAMETER_;
+    if (lpcbData && !tt_probe_poke_copy(lpcbData, &need, sizeof(need))) return (LONG)ERR_INVALID_PARAMETER_;
     if (lpcbLen) {
         DWORD out_len = lpData ? need : 0;
-        memcpy(lpcbLen, &out_len, sizeof(out_len));
+        if (!tt_probe_poke_copy(lpcbLen, &out_len, sizeof(out_len))) return (LONG)ERR_INVALID_PARAMETER_;
     }
     return (LONG)ERR_SUCCESS_;
 }
@@ -1022,10 +1047,10 @@ static LONG write_optional_class_string(UNICODE_STRING *lpClass, const std::u16s
     if (!tt_mem_writable(lpClass, sizeof(UNICODE_STRING))) return (LONG)ERR_INVALID_PARAMETER_;
     if (wcls.empty()) {
         UNICODE_STRING u{};
-        memcpy(&u, lpClass, sizeof(u));
+        if (!tt_probe_peek_copy(&u, lpClass, sizeof(u))) return (LONG)ERR_INVALID_PARAMETER_;
         if (u.MaximumLength < sizeof(WCHAR)) {
             u.Length = 0;
-            memcpy(lpClass, &u, sizeof(u));
+            if (!tt_probe_poke_copy(lpClass, &u, sizeof(u))) return (LONG)ERR_INVALID_PARAMETER_;
             return (LONG)ERR_SUCCESS_;
         }
         return write_unicode_string(lpClass, u"", false);
@@ -1049,34 +1074,36 @@ static WINAPI LONG tt_PerfRegQueryInfoKey(
     if (lpftLastWriteTime && !tt_mem_writable(lpftLastWriteTime, sizeof(FILETIME_)))
         return (LONG)ERR_INVALID_PARAMETER_;
 
+    auto set_dw = [](DWORD *p, DWORD v) -> bool { return !p || tt_probe_poke_copy(p, &v, sizeof(v)); };
+
     int pk = perf_hkey_kind(hKey);
     if (pk != 0) {
         LONG wr = write_optional_class_string(lpClass, u"");
         if (wr != (LONG)ERR_SUCCESS_) return wr;
-        auto set_dw = [](DWORD *p, DWORD v) { if (p) memcpy(p, &v, sizeof(v)); };
-        set_dw(lpcSubKeys, 0);
-        set_dw(lpcbMaxSubKeyLen, 0);
-        set_dw(lpcbMaxClassLen, 0);
+        if (!set_dw(lpcSubKeys, 0) || !set_dw(lpcbMaxSubKeyLen, 0) || !set_dw(lpcbMaxClassLen, 0))
+            return (LONG)ERR_INVALID_PARAMETER_;
         if (pk == 1) {
             DWORD vt = 0;
             std::vector<BYTE> blk = perf_query_payload(u"Global", &vt);
-            set_dw(lpcValues, 1);
-            set_dw(lpcbMaxValueNameLen, 6); /* WCHAR count for "Global" per [MS-RRP] */
-            set_dw(lpcbMaxValueLen, (DWORD)blk.size());
+            if (!set_dw(lpcValues, 1) ||
+                !set_dw(lpcbMaxValueNameLen, 6) || /* WCHAR count for "Global" per [MS-RRP] */
+                !set_dw(lpcbMaxValueLen, (DWORD)blk.size()))
+                return (LONG)ERR_INVALID_PARAMETER_;
         } else {
             DWORD vt = 0;
             std::vector<BYTE> cnt = perf_query_payload(u"Counter", &vt);
             std::vector<BYTE> hlp = perf_query_payload(u"Help", &vt);
-            set_dw(lpcValues, 2);
-            set_dw(lpcbMaxValueNameLen, 7); /* WCHAR count for "Counter" per [MS-RRP] */
-            set_dw(lpcbMaxValueLen, (DWORD)(cnt.size() > hlp.size() ? cnt.size() : hlp.size()));
+            if (!set_dw(lpcValues, 2) ||
+                !set_dw(lpcbMaxValueNameLen, 7) || /* WCHAR count for "Counter" per [MS-RRP] */
+                !set_dw(lpcbMaxValueLen, (DWORD)(cnt.size() > hlp.size() ? cnt.size() : hlp.size())))
+                return (LONG)ERR_INVALID_PARAMETER_;
         }
-        set_dw(lpcbSecurityDescriptor, 0);
+        if (!set_dw(lpcbSecurityDescriptor, 0)) return (LONG)ERR_INVALID_PARAMETER_;
         if (lpftLastWriteTime) {
             FILETIME_ ft{};
             typedef void (WINAPI *gsft_t)(FILETIME_ *);
             if (auto gsft = lookup_api<gsft_t>("kernel32", "GetSystemTimeAsFileTime")) gsft(&ft);
-            memcpy(lpftLastWriteTime, &ft, sizeof(ft));
+            if (!tt_probe_poke_copy(lpftLastWriteTime, &ft, sizeof(ft))) return (LONG)ERR_INVALID_PARAMETER_;
         }
         return (LONG)ERR_SUCCESS_;
     }
@@ -1098,15 +1125,12 @@ static WINAPI LONG tt_PerfRegQueryInfoKey(
         LONG wr = write_optional_class_string(lpClass, wcls);
         if (wr != (LONG)ERR_SUCCESS_) return wr;
     }
-    auto set_dw = [](DWORD *p, DWORD v) { if (p) memcpy(p, &v, sizeof(v)); };
-    set_dw(lpcSubKeys, nsub);
-    set_dw(lpcbMaxSubKeyLen, maxsub);
-    set_dw(lpcbMaxClassLen, maxcls);
-    set_dw(lpcValues, nval);
-    set_dw(lpcbMaxValueNameLen, maxvn);
-    set_dw(lpcbMaxValueLen, maxvd);
-    set_dw(lpcbSecurityDescriptor, sd);
-    if (lpftLastWriteTime) memcpy(lpftLastWriteTime, &ft, sizeof(ft));
+    if (!set_dw(lpcSubKeys, nsub) || !set_dw(lpcbMaxSubKeyLen, maxsub) || !set_dw(lpcbMaxClassLen, maxcls) ||
+        !set_dw(lpcValues, nval) || !set_dw(lpcbMaxValueNameLen, maxvn) || !set_dw(lpcbMaxValueLen, maxvd) ||
+        !set_dw(lpcbSecurityDescriptor, sd))
+        return (LONG)ERR_INVALID_PARAMETER_;
+    if (lpftLastWriteTime && !tt_probe_poke_copy(lpftLastWriteTime, &ft, sizeof(ft)))
+        return (LONG)ERR_INVALID_PARAMETER_;
     return (LONG)ERR_SUCCESS_;
 }
 
@@ -1127,12 +1151,12 @@ static WINAPI LONG tt_PerfRegSetValue(
 
 static WINAPI ULONGLONG tt_WmiOpenTraceWithCursor(void *Logfile)
 {
-    if (!Logfile || !tt_mem_writable(Logfile, sizeof(ETW_TRACE_LOGFILE_))) {
+    ETW_TRACE_LOGFILE_ lf{};
+    if (!Logfile || !tt_mem_writable(Logfile, sizeof(ETW_TRACE_LOGFILE_)) ||
+        !tt_probe_peek_copy(&lf, Logfile, sizeof(lf))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return INVALID_TRACE_HANDLE_;
     }
-    ETW_TRACE_LOGFILE_ lf{};
-    memcpy(&lf, Logfile, sizeof(lf));
 
     int etl_fd = -1;
     uint64_t etl_size = 0;
@@ -1210,7 +1234,15 @@ static WINAPI ULONGLONG tt_WmiOpenTraceWithCursor(void *Logfile)
     lf.LogfileHeader.StartTime = now_ft;
     lf.LogfileHeader.EndTime = now_ft;
     lf.CurrentTime = now_ft;
-    memcpy(Logfile, &lf, sizeof(lf));
+    if (!tt_probe_poke_copy(Logfile, &lf, sizeof(lf))) {
+        std::shared_ptr<TraceCursorSlot> gone;
+        {
+            tt::ScopedLock l(cursor_lock);
+            trace_cursors.take(handle, gone);
+        }
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return INVALID_TRACE_HANDLE_;
+    }
     tt_set_last_error(ERR_SUCCESS_);
     return handle;
 }
@@ -1275,9 +1307,9 @@ static WINAPI ULONG tt_WmiParseTraceEvent(const void *Buffer, ULONG BufferSize, 
 static WINAPI void tt_WdmWmiServiceMain(DWORD dwArgc, LPWSTR *lpszArgv)
 {
     SaveLastError save_le;
-    if (dwArgc > 0 && lpszArgv && tt_mem_readable(lpszArgv, sizeof(LPWSTR))) {
-        LPWSTR svc_name = nullptr;
-        memcpy(&svc_name, lpszArgv, sizeof(svc_name));
+    LPWSTR svc_name = nullptr;
+    if (dwArgc > 0 && lpszArgv && tt_mem_readable(lpszArgv, sizeof(LPWSTR)) &&
+        tt_probe_peek_copy(&svc_name, lpszArgv, sizeof(svc_name))) {
         size_t len = 0;
         if (svc_name) (void)tt_peek_len(svc_name, &len);
     }
@@ -1286,13 +1318,13 @@ static WINAPI void tt_WdmWmiServiceMain(DWORD dwArgc, LPWSTR *lpszArgv)
 static WINAPI ULONG tt_WmiConvertTimestamp(const LONGLONG *InTime, LONGLONG *OutTime)
 {
     SaveLastError save_le;
+    LONGLONG ts = 0;
     if (!InTime || !OutTime ||
         !tt_mem_readable(InTime, sizeof(LONGLONG)) ||
-        !tt_mem_writable(OutTime, sizeof(LONGLONG)))
+        !tt_mem_writable(OutTime, sizeof(LONGLONG)) ||
+        !tt_probe_peek_copy(&ts, InTime, sizeof(ts)))
         return ERR_INVALID_PARAMETER_;
 
-    LONGLONG ts = 0;
-    memcpy(&ts, InTime, sizeof(ts));
     if (ts < 0) return ERR_INVALID_PARAMETER_;
 
     LONGLONG res = ts;
@@ -1309,7 +1341,7 @@ static WINAPI ULONG tt_WmiConvertTimestamp(const LONGLONG *InTime, LONGLONG *Out
         uint64_t ns100 = q * 10000000ULL + (r * 10000000ULL) / (uint64_t)freq;
         res = (LONGLONG)ns100;
     }
-    memcpy(OutTime, &res, sizeof(res));
+    if (!tt_probe_poke_copy(OutTime, &res, sizeof(res))) return ERR_INVALID_PARAMETER_;
     return ERR_SUCCESS_;
 }
 
@@ -1361,12 +1393,12 @@ static ULONG wmi_query_all_multi_common(HANDLE *handles, ULONG count, ULONG *buf
     if (!tt::checked_mul((size_t)count, sizeof(HANDLE), &hbytes) || !tt_mem_readable(handles, hbytes))
         return ERR_INVALID_PARAMETER_;
     ULONG sz = 0;
-    memcpy(&sz, buf_size, sizeof(sz));
+    if (!tt_probe_peek_copy(&sz, buf_size, sizeof(sz))) return ERR_INVALID_PARAMETER_;
     if (out_buf && sz > 0 && !tt_mem_writable(out_buf, sz))
         return ERR_INVALID_PARAMETER_;
     for (ULONG i = 0; i < count; i++) {
         HANDLE h = nullptr;
-        memcpy(&h, handles + i, sizeof(h));
+        if (!tt_probe_peek_copy(&h, handles + i, sizeof(h))) return ERR_INVALID_PARAMETER_;
         if (!wmi_handle_is_valid(h)) return ERR_INVALID_HANDLE_;
     }
     return ERR_WMI_INSTANCE_NOT_FND_;
@@ -1394,18 +1426,18 @@ static WINAPI ULONG tt_WmiQuerySingleInstanceMultipleA(
         !tt_mem_readable(HandleList, hbytes) || !tt_mem_readable(InstanceNames, nbytes))
         return ERR_INVALID_PARAMETER_;
     ULONG sz = 0;
-    memcpy(&sz, InOutBufferSize, sizeof(sz));
+    if (!tt_probe_peek_copy(&sz, InOutBufferSize, sizeof(sz))) return ERR_INVALID_PARAMETER_;
     if (OutBuffer && sz > 0 && !tt_mem_writable(OutBuffer, sz))
         return ERR_INVALID_PARAMETER_;
     for (ULONG i = 0; i < HandleCount; i++) {
         LPCSTR nm = nullptr;
-        memcpy(&nm, InstanceNames + i, sizeof(nm));
+        if (!tt_probe_peek_copy(&nm, InstanceNames + i, sizeof(nm))) return ERR_INVALID_PARAMETER_;
         size_t len = 0;
         if (!nm || !tt_peek_len(nm, &len)) return ERR_INVALID_PARAMETER_;
     }
     for (ULONG i = 0; i < HandleCount; i++) {
         HANDLE h = nullptr;
-        memcpy(&h, HandleList + i, sizeof(h));
+        if (!tt_probe_peek_copy(&h, HandleList + i, sizeof(h))) return ERR_INVALID_PARAMETER_;
         if (!wmi_handle_is_valid(h)) return ERR_INVALID_HANDLE_;
     }
     return ERR_WMI_INSTANCE_NOT_FND_;
@@ -1423,18 +1455,18 @@ static WINAPI ULONG tt_WmiQuerySingleInstanceMultipleW(
         !tt_mem_readable(HandleList, hbytes) || !tt_mem_readable(InstanceNames, nbytes))
         return ERR_INVALID_PARAMETER_;
     ULONG sz = 0;
-    memcpy(&sz, InOutBufferSize, sizeof(sz));
+    if (!tt_probe_peek_copy(&sz, InOutBufferSize, sizeof(sz))) return ERR_INVALID_PARAMETER_;
     if (OutBuffer && sz > 0 && !tt_mem_writable(OutBuffer, sz))
         return ERR_INVALID_PARAMETER_;
     for (ULONG i = 0; i < HandleCount; i++) {
         LPCWSTR nm = nullptr;
-        memcpy(&nm, InstanceNames + i, sizeof(nm));
+        if (!tt_probe_peek_copy(&nm, InstanceNames + i, sizeof(nm))) return ERR_INVALID_PARAMETER_;
         size_t len = 0;
         if (!nm || !tt_peek_len(nm, &len)) return ERR_INVALID_PARAMETER_;
     }
     for (ULONG i = 0; i < HandleCount; i++) {
         HANDLE h = nullptr;
-        memcpy(&h, HandleList + i, sizeof(h));
+        if (!tt_probe_peek_copy(&h, HandleList + i, sizeof(h))) return ERR_INVALID_PARAMETER_;
         if (!wmi_handle_is_valid(h)) return ERR_INVALID_HANDLE_;
     }
     return ERR_WMI_INSTANCE_NOT_FND_;
@@ -1449,7 +1481,7 @@ static ULONG wmi_receive_notifications_common(ULONG HandleCount, HANDLE *HandleL
         return ERR_INVALID_PARAMETER_;
     for (ULONG i = 0; i < HandleCount; i++) {
         HANDLE h = nullptr;
-        memcpy(&h, HandleList + i, sizeof(h));
+        if (!tt_probe_peek_copy(&h, HandleList + i, sizeof(h))) return ERR_INVALID_PARAMETER_;
         if (!wmi_handle_is_valid(h)) return ERR_INVALID_HANDLE_;
     }
     return ERR_SUCCESS_;
@@ -1566,7 +1598,7 @@ static WINAPI NTSTATUS tt_ElfNumberOfRecords(HANDLE LogHandle, ULONG *NumberOfRe
     if (!fn) return ST_NOT_IMPLEMENTED_;
     DWORD cnt = 0;
     if (!fn(LogHandle, &cnt)) return win32_to_ntstatus(tt_get_last_error());
-    memcpy(NumberOfRecords, &cnt, sizeof(cnt));
+    if (!tt_probe_poke_copy(NumberOfRecords, &cnt, sizeof(cnt))) return ST_INVALID_PARAMETER_;
     return ST_SUCCESS_;
 }
 
@@ -1579,7 +1611,7 @@ static WINAPI NTSTATUS tt_ElfOldestRecord(HANDLE LogHandle, ULONG *OldestRecordN
     if (!fn) return ST_NOT_IMPLEMENTED_;
     DWORD oldest = 0;
     if (!fn(LogHandle, &oldest)) return win32_to_ntstatus(tt_get_last_error());
-    memcpy(OldestRecordNumber, &oldest, sizeof(oldest));
+    if (!tt_probe_poke_copy(OldestRecordNumber, &oldest, sizeof(oldest))) return ST_INVALID_PARAMETER_;
     return ST_SUCCESS_;
 }
 
@@ -1597,7 +1629,10 @@ static WINAPI NTSTATUS tt_ElfOpenBackupEventLogA(
     if (!fn) return ST_NOT_IMPLEMENTED_;
     HANDLE h = fn(srv.empty() ? nullptr : srv.c_str(), file.c_str());
     if (!h) return win32_to_ntstatus(tt_get_last_error());
-    memcpy(LogHandle, &h, sizeof(h));
+    if (!tt_probe_poke_copy(LogHandle, &h, sizeof(h))) {
+        if (auto cel = lookup_api<BOOL (WINAPI *)(HANDLE)>("advapi32", "CloseEventLog")) cel(h);
+        return ST_INVALID_PARAMETER_;
+    }
     return ST_SUCCESS_;
 }
 
@@ -1616,7 +1651,10 @@ static WINAPI NTSTATUS tt_ElfOpenBackupEventLogW(
     HANDLE h = fn(srv.empty() ? nullptr : reinterpret_cast<const WCHAR *>(srv.c_str()),
                   reinterpret_cast<const WCHAR *>(file.c_str()));
     if (!h) return win32_to_ntstatus(tt_get_last_error());
-    memcpy(LogHandle, &h, sizeof(h));
+    if (!tt_probe_poke_copy(LogHandle, &h, sizeof(h))) {
+        if (auto cel = lookup_api<BOOL (WINAPI *)(HANDLE)>("advapi32", "CloseEventLog")) cel(h);
+        return ST_INVALID_PARAMETER_;
+    }
     return ST_SUCCESS_;
 }
 
@@ -1634,7 +1672,10 @@ static WINAPI NTSTATUS tt_ElfOpenEventLogA(
     if (!fn) return ST_NOT_IMPLEMENTED_;
     HANDLE h = fn(srv.empty() ? nullptr : srv.c_str(), src.c_str());
     if (!h) return win32_to_ntstatus(tt_get_last_error());
-    memcpy(LogHandle, &h, sizeof(h));
+    if (!tt_probe_poke_copy(LogHandle, &h, sizeof(h))) {
+        if (auto cel = lookup_api<BOOL (WINAPI *)(HANDLE)>("advapi32", "CloseEventLog")) cel(h);
+        return ST_INVALID_PARAMETER_;
+    }
     return ST_SUCCESS_;
 }
 
@@ -1653,7 +1694,10 @@ static WINAPI NTSTATUS tt_ElfOpenEventLogW(
     HANDLE h = fn(srv.empty() ? nullptr : reinterpret_cast<const WCHAR *>(srv.c_str()),
                   reinterpret_cast<const WCHAR *>(src.c_str()));
     if (!h) return win32_to_ntstatus(tt_get_last_error());
-    memcpy(LogHandle, &h, sizeof(h));
+    if (!tt_probe_poke_copy(LogHandle, &h, sizeof(h))) {
+        if (auto cel = lookup_api<BOOL (WINAPI *)(HANDLE)>("advapi32", "CloseEventLog")) cel(h);
+        return ST_INVALID_PARAMETER_;
+    }
     return ST_SUCCESS_;
 }
 
@@ -1673,8 +1717,9 @@ static WINAPI NTSTATUS tt_ElfReadEventLogA(
     if (!fn) return ST_NOT_IMPLEMENTED_;
     DWORD rd = 0, need = 0;
     BOOL ok = fn(LogHandle, ReadFlags, RecordOffset, Buffer, NumberOfBytesToRead, &rd, &need);
-    memcpy(NumberOfBytesRead, &rd, sizeof(rd));
-    memcpy(MinNumberOfBytesNeeded, &need, sizeof(need));
+    if (!tt_probe_poke_copy(NumberOfBytesRead, &rd, sizeof(rd)) ||
+        !tt_probe_poke_copy(MinNumberOfBytesNeeded, &need, sizeof(need)))
+        return ST_INVALID_PARAMETER_;
     return ok ? ST_SUCCESS_ : win32_to_ntstatus(tt_get_last_error());
 }
 
@@ -1694,8 +1739,9 @@ static WINAPI NTSTATUS tt_ElfReadEventLogW(
     if (!fn) return ST_NOT_IMPLEMENTED_;
     DWORD rd = 0, need = 0;
     BOOL ok = fn(LogHandle, ReadFlags, RecordOffset, Buffer, NumberOfBytesToRead, &rd, &need);
-    memcpy(NumberOfBytesRead, &rd, sizeof(rd));
-    memcpy(MinNumberOfBytesNeeded, &need, sizeof(need));
+    if (!tt_probe_poke_copy(NumberOfBytesRead, &rd, sizeof(rd)) ||
+        !tt_probe_poke_copy(MinNumberOfBytesNeeded, &need, sizeof(need)))
+        return ST_INVALID_PARAMETER_;
     return ok ? ST_SUCCESS_ : win32_to_ntstatus(tt_get_last_error());
 }
 
@@ -1713,7 +1759,10 @@ static WINAPI NTSTATUS tt_ElfRegisterEventSourceA(
     if (!fn) return ST_NOT_IMPLEMENTED_;
     HANDLE h = fn(srv.empty() ? nullptr : srv.c_str(), src.c_str());
     if (!h) return win32_to_ntstatus(tt_get_last_error());
-    memcpy(LogHandle, &h, sizeof(h));
+    if (!tt_probe_poke_copy(LogHandle, &h, sizeof(h))) {
+        if (auto des = lookup_api<BOOL (WINAPI *)(HANDLE)>("advapi32", "DeregisterEventSource")) des(h);
+        return ST_INVALID_PARAMETER_;
+    }
     return ST_SUCCESS_;
 }
 
@@ -1732,11 +1781,14 @@ static WINAPI NTSTATUS tt_ElfRegisterEventSourceW(
     HANDLE h = fn(srv.empty() ? nullptr : reinterpret_cast<const WCHAR *>(srv.c_str()),
                   reinterpret_cast<const WCHAR *>(src.c_str()));
     if (!h) return win32_to_ntstatus(tt_get_last_error());
-    memcpy(LogHandle, &h, sizeof(h));
+    if (!tt_probe_poke_copy(LogHandle, &h, sizeof(h))) {
+        if (auto des = lookup_api<BOOL (WINAPI *)(HANDLE)>("advapi32", "DeregisterEventSource")) des(h);
+        return ST_INVALID_PARAMETER_;
+    }
     return ST_SUCCESS_;
 }
 
-static void fill_elf_report_out(HANDLE h, ULONG *RecordNumber, ULONG *TimeWritten)
+static bool fill_elf_report_out(HANDLE h, ULONG *RecordNumber, ULONG *TimeWritten)
 {
     if (RecordNumber) {
         typedef BOOL (WINAPI *gnr_t)(HANDLE, DWORD *);
@@ -1746,12 +1798,13 @@ static void fill_elf_report_out(HANDLE h, ULONG *RecordNumber, ULONG *TimeWritte
         ULONG rec = 0;
         if (gnr && gor && gnr(h, &cnt) && gor(h, &oldest) && cnt > 0)
             rec = oldest + cnt - 1;
-        memcpy(RecordNumber, &rec, sizeof(rec));
+        if (!tt_probe_poke_copy(RecordNumber, &rec, sizeof(rec))) return false;
     }
     if (TimeWritten) {
         ULONG now = (ULONG)time(nullptr);
-        memcpy(TimeWritten, &now, sizeof(now));
+        if (!tt_probe_poke_copy(TimeWritten, &now, sizeof(now))) return false;
     }
+    return true;
 }
 
 static WINAPI NTSTATUS tt_ElfReportEventA(
@@ -1782,7 +1835,7 @@ static WINAPI NTSTATUS tt_ElfReportEventA(
         ptrs.resize(NumStrings);
         for (USHORT i = 0; i < NumStrings; i++) {
             ANSI_STRING_ *elem = nullptr;
-            memcpy(&elem, Strings + i, sizeof(elem));
+            if (!tt_probe_peek_copy(&elem, Strings + i, sizeof(elem))) return ST_INVALID_PARAMETER_;
             if (!read_ansi_string(elem, storage[i], true)) return ST_INVALID_PARAMETER_;
             ptrs[i] = storage[i].c_str();
         }
@@ -1795,7 +1848,7 @@ static WINAPI NTSTATUS tt_ElfReportEventA(
             sid_copy.empty() ? nullptr : sid_copy.data(), NumStrings, DataSize,
             ptrs.empty() ? nullptr : ptrs.data(), Data))
         return win32_to_ntstatus(tt_get_last_error());
-    fill_elf_report_out(LogHandle, RecordNumber, TimeWritten);
+    if (!fill_elf_report_out(LogHandle, RecordNumber, TimeWritten)) return ST_ACCESS_VIOLATION_;
     return ST_SUCCESS_;
 }
 
@@ -1827,7 +1880,7 @@ static WINAPI NTSTATUS tt_ElfReportEventW(
         ptrs.resize(NumStrings);
         for (USHORT i = 0; i < NumStrings; i++) {
             UNICODE_STRING *elem = nullptr;
-            memcpy(&elem, Strings + i, sizeof(elem));
+            if (!tt_probe_peek_copy(&elem, Strings + i, sizeof(elem))) return ST_INVALID_PARAMETER_;
             if (!read_unicode_string(elem, storage[i], true)) return ST_INVALID_PARAMETER_;
             ptrs[i] = reinterpret_cast<const WCHAR *>(storage[i].c_str());
         }
@@ -1840,7 +1893,7 @@ static WINAPI NTSTATUS tt_ElfReportEventW(
             sid_copy.empty() ? nullptr : sid_copy.data(), NumStrings, DataSize,
             ptrs.empty() ? nullptr : ptrs.data(), Data))
         return win32_to_ntstatus(tt_get_last_error());
-    fill_elf_report_out(LogHandle, RecordNumber, TimeWritten);
+    if (!fill_elf_report_out(LogHandle, RecordNumber, TimeWritten)) return ST_ACCESS_VIOLATION_;
     return ST_SUCCESS_;
 }
 
@@ -1882,11 +1935,11 @@ static WINAPI ULONG tt_NpGetUserName(HANDLE hNamedPipe, LPWSTR lpUserName, DWORD
         const char16_t *fb = u"User";
         size_t need = 5;
         if (nMaxUserNameSize < need) return ERR_INSUFFICIENT_BUFFER_;
-        memcpy(lpUserName, fb, need * sizeof(WCHAR));
+        if (!tt_probe_poke_copy(lpUserName, fb, need * sizeof(WCHAR))) return ERR_INVALID_PARAMETER_;
         return ERR_SUCCESS_;
     }
     if (nMaxUserNameSize < len) return ERR_INSUFFICIENT_BUFFER_;
-    memcpy(lpUserName, tmp, len * sizeof(WCHAR));
+    if (!tt_probe_poke_copy(lpUserName, tmp, len * sizeof(WCHAR))) return ERR_INVALID_PARAMETER_;
     return ERR_SUCCESS_;
 }
 
@@ -1896,13 +1949,13 @@ static WINAPI ULONG tt_NpGetUserName(HANDLE hNamedPipe, LPWSTR lpUserName, DWORD
 
 static WINAPI LONG tt_BaseRegCloseKey(HANDLE *phKey)
 {
-    if (!phKey || !tt_mem_writable(phKey, sizeof(HANDLE))) return (LONG)ERR_INVALID_PARAMETER_;
     HANDLE h = nullptr;
-    memcpy(&h, phKey, sizeof(h));
+    if (!phKey || !tt_mem_writable(phKey, sizeof(HANDLE)) || !tt_probe_peek_copy(&h, phKey, sizeof(h)))
+        return (LONG)ERR_INVALID_PARAMETER_;
     if (!h) return (LONG)ERR_INVALID_HANDLE_;
     if (perf_hkey_kind(h)) {
         HANDLE zero = nullptr;
-        memcpy(phKey, &zero, sizeof(zero));
+        if (!tt_probe_poke_copy(phKey, &zero, sizeof(zero))) return (LONG)ERR_INVALID_PARAMETER_;
         return (LONG)ERR_SUCCESS_;
     }
     typedef LONG (WINAPI *rck_t)(HANDLE);
@@ -1911,7 +1964,7 @@ static WINAPI LONG tt_BaseRegCloseKey(HANDLE *phKey)
     LONG r = fn(h);
     if (r == (LONG)ERR_SUCCESS_) {
         HANDLE zero = nullptr;
-        memcpy(phKey, &zero, sizeof(zero));
+        if (!tt_probe_poke_copy(phKey, &zero, sizeof(zero))) return (LONG)ERR_INVALID_PARAMETER_;
     }
     return r;
 }
@@ -1930,10 +1983,10 @@ static WINAPI LONG tt_BaseRegCreateKey(
     WIN32_SECURITY_ATTRIBUTES_ sa{};
     WIN32_SECURITY_ATTRIBUTES_ *psa = nullptr;
     if (lpSecurityAttributes) {
-        if (!tt_mem_readable(lpSecurityAttributes, sizeof(RPC_SECURITY_ATTRIBUTES_)))
-            return (LONG)ERR_INVALID_PARAMETER_;
         RPC_SECURITY_ATTRIBUTES_ rsa{};
-        memcpy(&rsa, lpSecurityAttributes, sizeof(rsa));
+        if (!tt_mem_readable(lpSecurityAttributes, sizeof(RPC_SECURITY_ATTRIBUTES_)) ||
+            !tt_probe_peek_copy(&rsa, lpSecurityAttributes, sizeof(rsa)))
+            return (LONG)ERR_INVALID_PARAMETER_;
         sa.nLength = sizeof(sa);
         sa.bInheritHandle = rsa.bInheritHandle ? TRUE : FALSE;
         if (rsa.RpcSecurityDescriptor.lpSecurityDescriptor != nullptr ||
@@ -1946,7 +1999,8 @@ static WINAPI LONG tt_BaseRegCreateKey(
                                  rsa.RpcSecurityDescriptor.cbInSecurityDescriptor))
                 return (LONG)ERR_INVALID_PARAMETER_;
             BYTE hdr[2] = {};
-            memcpy(hdr, rsa.RpcSecurityDescriptor.lpSecurityDescriptor, sizeof(hdr));
+            if (!tt_probe_peek_copy(hdr, rsa.RpcSecurityDescriptor.lpSecurityDescriptor, sizeof(hdr)))
+                return (LONG)ERR_INVALID_PARAMETER_;
             if (hdr[0] != 1 || hdr[1] != 0)
                 return (LONG)ERR_INVALID_SEC_DESCR_;
             sa.lpSecurityDescriptor = rsa.RpcSecurityDescriptor.lpSecurityDescriptor;
@@ -1963,8 +2017,11 @@ static WINAPI LONG tt_BaseRegCreateKey(
                 cls.empty() ? nullptr : reinterpret_cast<LPWSTR>(const_cast<char16_t *>(cls.c_str())),
                 dwOptions, samDesired, psa, &out_h, lpdwDisposition ? &disp : nullptr);
     if (r == (LONG)ERR_SUCCESS_) {
-        memcpy(phkResult, &out_h, sizeof(out_h));
-        if (lpdwDisposition) memcpy(lpdwDisposition, &disp, sizeof(disp));
+        if (!tt_probe_poke_copy(phkResult, &out_h, sizeof(out_h)) ||
+            (lpdwDisposition && !tt_probe_poke_copy(lpdwDisposition, &disp, sizeof(disp)))) {
+            if (auto rck = lookup_api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey")) rck(out_h);
+            return (LONG)ERR_INVALID_PARAMETER_;
+        }
     }
     return r;
 }
@@ -2009,7 +2066,7 @@ static WINAPI LONG tt_BaseRegGetVersion(HANDLE hKey, DWORD *lpdwVersion)
         if (r != (LONG)ERR_SUCCESS_) return r;
     }
     DWORD ver = 5; /* Standard Windows NT5/Win10 remote registry protocol version per [MS-RRP] */
-    memcpy(lpdwVersion, &ver, sizeof(ver));
+    if (!tt_probe_poke_copy(lpdwVersion, &ver, sizeof(ver))) return (LONG)ERR_INVALID_PARAMETER_;
     return (LONG)ERR_SUCCESS_;
 }
 
@@ -2035,7 +2092,12 @@ static WINAPI LONG tt_BaseRegOpenKey(
     if (!fn) return (LONG)ERR_CALL_NOT_IMPL_;
     HANDLE out_h = nullptr;
     LONG r = fn(hKey, sub.empty() ? nullptr : reinterpret_cast<LPCWSTR>(sub.c_str()), dwOptions, samDesired, &out_h);
-    if (r == (LONG)ERR_SUCCESS_) memcpy(phkResult, &out_h, sizeof(out_h));
+    if (r == (LONG)ERR_SUCCESS_) {
+        if (!tt_probe_poke_copy(phkResult, &out_h, sizeof(out_h))) {
+            if (auto rck = lookup_api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey")) rck(out_h);
+            return (LONG)ERR_INVALID_PARAMETER_;
+        }
+    }
     return r;
 }
 
@@ -2072,16 +2134,20 @@ static WINAPI LONG tt_BaseRegSetKeySecurity(
     /* Support both MS-RRP PRPC_SECURITY_DESCRIPTOR wrapper and direct PSECURITY_DESCRIPTOR. */
     if (tt_mem_readable(pSecurityDescriptor, sizeof(RPC_SECURITY_DESCRIPTOR_))) {
         RPC_SECURITY_DESCRIPTOR_ rsd{};
-        memcpy(&rsd, pSecurityDescriptor, sizeof(rsd));
-        if (rsd.lpSecurityDescriptor && rsd.cbInSecurityDescriptor >= 20 &&
-            tt_mem_readable(rsd.lpSecurityDescriptor, rsd.cbInSecurityDescriptor) &&
-            rsd.lpSecurityDescriptor[0] == 1 && rsd.lpSecurityDescriptor[1] == 0) {
-            return fn(hKey, SecurityInformation, rsd.lpSecurityDescriptor);
+        if (tt_probe_peek_copy(&rsd, pSecurityDescriptor, sizeof(rsd)) &&
+            rsd.lpSecurityDescriptor && rsd.cbInSecurityDescriptor >= 20 &&
+            tt_mem_readable(rsd.lpSecurityDescriptor, rsd.cbInSecurityDescriptor)) {
+            BYTE rsd_hdr[2] = {};
+            if (tt_probe_peek_copy(rsd_hdr, rsd.lpSecurityDescriptor, sizeof(rsd_hdr)) &&
+                rsd_hdr[0] == 1 && rsd_hdr[1] == 0) {
+                return fn(hKey, SecurityInformation, rsd.lpSecurityDescriptor);
+            }
         }
     }
-    if (!tt_mem_readable(pSecurityDescriptor, 20)) return (LONG)ERR_INVALID_PARAMETER_;
     BYTE hdr[2] = {};
-    memcpy(hdr, pSecurityDescriptor, sizeof(hdr));
+    if (!tt_mem_readable(pSecurityDescriptor, 20) ||
+        !tt_probe_peek_copy(hdr, pSecurityDescriptor, sizeof(hdr)))
+        return (LONG)ERR_INVALID_PARAMETER_;
     if (hdr[0] != 1 || hdr[1] != 0) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
     return fn(hKey, SecurityInformation, const_cast<void *>(pSecurityDescriptor));
 }
@@ -2180,17 +2246,18 @@ static WINAPI LONG tt_RemoteRegQueryValueWrapper(
 static WINAPI LONG tt_SafeBaseRegGetKeySecurity(
     HANDLE hKey, DWORD SecurityInformation, void *pSecurityDescriptor, DWORD *lpcbSecurityDescriptor)
 {
-    if (!lpcbSecurityDescriptor || !tt_mem_writable(lpcbSecurityDescriptor, sizeof(DWORD)))
-        return (LONG)ERR_INVALID_PARAMETER_;
     DWORD cb = 0;
-    memcpy(&cb, lpcbSecurityDescriptor, sizeof(cb));
+    if (!lpcbSecurityDescriptor || !tt_mem_writable(lpcbSecurityDescriptor, sizeof(DWORD)) ||
+        !tt_probe_peek_copy(&cb, lpcbSecurityDescriptor, sizeof(cb)))
+        return (LONG)ERR_INVALID_PARAMETER_;
     if (pSecurityDescriptor && cb > 0 && !tt_mem_writable(pSecurityDescriptor, cb))
         return (LONG)ERR_INVALID_PARAMETER_;
     typedef LONG (WINAPI *rgks_t)(HANDLE, DWORD, void *, DWORD *);
     auto fn = lookup_api<rgks_t>("advapi32", "RegGetKeySecurity");
     if (!fn) return (LONG)ERR_CALL_NOT_IMPL_;
     LONG r = fn(hKey, SecurityInformation, pSecurityDescriptor, &cb);
-    memcpy(lpcbSecurityDescriptor, &cb, sizeof(cb));
+    if (!tt_probe_poke_copy(lpcbSecurityDescriptor, &cb, sizeof(cb)))
+        return (LONG)ERR_INVALID_PARAMETER_;
     return r;
 }
 
@@ -2210,7 +2277,7 @@ static WINAPI DWORD tt_CheckForHiberboot(BOOLEAN *pHiberboot, BOOLEAN bClearFlag
     if (!pHiberboot || !tt_mem_writable(pHiberboot, sizeof(BOOLEAN)))
         return ERR_INVALID_PARAMETER_;
     BOOLEAN val = FALSE;
-    memcpy(pHiberboot, &val, sizeof(val));
+    if (!tt_probe_poke_copy(pHiberboot, &val, sizeof(val))) return ERR_INVALID_PARAMETER_;
     return ERR_SUCCESS_;
 }
 
@@ -2334,7 +2401,7 @@ static WINAPI DWORD tt_I_ScGetCurrentGroupStateW(HANDLE hSCManager, LPWSTR pszGr
     DWORD state = 0; /* GROUP_NOT_STARTED */
     if (!ok_act && tt_get_last_error() == ERR_MORE_DATA_ && need > 0)
         state = 1;   /* GROUP_RUNNING */
-    memcpy(pdwGroupState, &state, sizeof(state));
+    if (!tt_probe_poke_copy(pdwGroupState, &state, sizeof(state))) return ERR_INVALID_PARAMETER_;
     return ERR_SUCCESS_;
 }
 
@@ -2424,9 +2491,19 @@ static WINAPI DWORD tt_RegisterIdleTask(
         return ERR_NO_SYSTEM_RESOURCES_;
     }
 
-    memcpy(ItHandle, &h_out, sizeof(h_out));
-    memcpy(StartEvent, &ev_start, sizeof(ev_start));
-    memcpy(StopEvent, &ev_stop, sizeof(ev_stop));
+    if (!tt_probe_poke_copy(ItHandle, &h_out, sizeof(h_out)) ||
+        !tt_probe_poke_copy(StartEvent, &ev_start, sizeof(ev_start)) ||
+        !tt_probe_poke_copy(StopEvent, &ev_stop, sizeof(ev_stop))) {
+        HANDLE own_ev = nullptr;
+        {
+            tt::ScopedLock l(idle_lock);
+            idle_tasks.erase(h_out, &own_ev);
+        }
+        if (own_ev) ch(own_ev);
+        ch(ev_stop);
+        ch(ev_start);
+        return ERR_INVALID_PARAMETER_;
+    }
     return ERR_SUCCESS_;
 }
 

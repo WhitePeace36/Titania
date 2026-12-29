@@ -70,6 +70,33 @@ namespace tt_user32 { bool runtime_takes_unicode(const tt_window *w, const void 
 
 namespace {
 
+template <typename T> static inline bool re_peek(const T *src, T *dst)
+{
+    return src && tt_mem_readable(src, sizeof(T)) && tt_probe_peek_copy(dst, src, sizeof(T));
+}
+template <typename T> static inline bool re_poke(T *dst, const T &val)
+{
+    return dst && tt_mem_writable(dst, sizeof(T)) && tt_probe_poke_copy(dst, &val, sizeof(T));
+}
+static inline bool re_peek_u16_s(const WCHAR *p, size_t wlen, std::u16string &out, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if (!wlen) return true;
+    if (!tt::try_str_reset_resize(out, wlen)) { if (oom) *oom = true; return false; }
+    if (!tt_probe_peek_copy(out.data(), p, wlen * sizeof(char16_t))) { out.clear(); return false; }
+    return true;
+}
+static inline bool re_peek_u8_s(const char *p, size_t len, std::string &out, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if (!len) return true;
+    if (!tt::try_str_reset_resize(out, len)) { if (oom) *oom = true; return false; }
+    if (!tt_probe_peek_copy(out.data(), p, len)) { out.clear(); return false; }
+    return true;
+}
+
 enum : UINT {
     WM_USER_ = 0x400,
     EM_GETSEL_ = 0xB0, EM_SETSEL_ = 0xB1, EM_GETRECT_ = 0xB2, EM_SETRECT_ = 0xB3, EM_SETRECTNP_ = 0xB4, EM_SCROLL_ = 0xB5, EM_LINESCROLL_ = 0xB6,
@@ -458,7 +485,9 @@ int copy_out(re *e, const std::u16string &s, void *buf, long n, bool ansi)
         long k = std::min((long)s.size(), n - 1);
         if (k > 0 && k < (long)s.size() && s[(size_t)k - 1] == u'\r' && s[(size_t)k] == u'\n') k--;
         if (!tt_mem_writable(buf, (size_t)(k + 1) * 2)) return 0;
-        memcpy(buf, s.data(), (size_t)k * 2); ((WCHAR *)buf)[k] = 0;
+        if (k && !tt_probe_poke_copy(buf, s.data(), (size_t)k * 2)) return 0;
+        WCHAR nul = 0;
+        if (!tt_probe_poke_copy((WCHAR *)buf + k, &nul, sizeof(nul))) return 0;
         return (int)k;
     }
     std::string a = cp_encode(0, s);
@@ -471,7 +500,9 @@ int copy_out(re *e, const std::u16string &s, void *buf, long n, bool ansi)
         k = b;
     }
     if (!tt_mem_writable(buf, (size_t)(k + 1))) return 0;
-    memcpy(buf, a.data(), (size_t)k); ((char *)buf)[k] = 0;
+    if (k && !tt_probe_poke_copy(buf, a.data(), (size_t)k)) return 0;
+    char nul = 0;
+    if (!tt_probe_poke_copy((char *)buf + k, &nul, 1)) return 0;
     return (int)k;
 }
 std::u16string range_text(re *e, int from, int to, bool use_crlf, bool final_mark, bool no_hidden = false, bool obj_to_space = false)
@@ -1762,10 +1793,10 @@ LRESULT get_char_format(re *e, WPARAM flags, void *p)
     alignas(8) uint8_t out_buf[sizeof(CHARFORMAT2W_)] = {};
     ((CHARFORMAT_HEAD *)out_buf)->cbSize = cb;
     DWORD full = cf_is_2(cb) ? CFM_ALL2 : CFM_ALL;
-    if (!(flags & SCF_SELECTION)) { cf_fill(e->def_cf, out_buf, full); memcpy(p, out_buf, cb); return ((const CHARFORMAT_HEAD *)out_buf)->dwMask; }
+    if (!(flags & SCF_SELECTION)) { cf_fill(e->def_cf, out_buf, full); return tt_probe_poke_copy(p, out_buf, cb) ? ((const CHARFORMAT_HEAD *)out_buf)->dwMask : 0; }
     int raw_lo = sel_lo(e), raw_hi = sel_hi(e), n = len(e);
-    if (raw_lo == raw_hi) { cf_fill(e->ins_cf, out_buf, full); memcpy(p, out_buf, cb); return ((const CHARFORMAT_HEAD *)out_buf)->dwMask; }
-    if (raw_lo >= n) { cf_fill(e->d.char_cf(n), out_buf, full); memcpy(p, out_buf, cb); return ((const CHARFORMAT_HEAD *)out_buf)->dwMask; }
+    if (raw_lo == raw_hi) { cf_fill(e->ins_cf, out_buf, full); return tt_probe_poke_copy(p, out_buf, cb) ? ((const CHARFORMAT_HEAD *)out_buf)->dwMask : 0; }
+    if (raw_lo >= n) { cf_fill(e->d.char_cf(n), out_buf, full); return tt_probe_poke_copy(p, out_buf, cb) ? ((const CHARFORMAT_HEAD *)out_buf)->dwMask : 0; }
     int lo = raw_lo, hi = std::min(raw_hi, n);
     CF agg = e->d.char_cf(lo);
     DWORD mask = full;
@@ -1777,8 +1808,7 @@ LRESULT get_char_format(re *e, WPARAM flags, void *p)
         }
     }
     cf_fill(agg, out_buf, mask);
-    memcpy(p, out_buf, cb);
-    return ((const CHARFORMAT_HEAD *)out_buf)->dwMask;
+    return tt_probe_poke_copy(p, out_buf, cb) ? ((const CHARFORMAT_HEAD *)out_buf)->dwMask : 0;
 }
 bool is_word_char(char16_t c) { return c == u'_' || (tt_ctype1(c) & 0x104) /* C1_ALPHA | C1_DIGIT */; }
 int word_start(re *e, int p) { while (p > 0 && is_word_char(e->d.text[(size_t)p - 1])) p--; return p; }
@@ -1790,7 +1820,7 @@ LRESULT set_char_format(re *e, WPARAM flags, const void *p)
     /* plain text has one format: only SCF_ALL and SCF_DEFAULT apply */
     if ((e->text_mode & TM_PLAINTEXT) && (flags & (SCF_SELECTION | SCF_WORD)) && !(flags & SCF_ALL)) return 0;
     alignas(8) uint8_t snap[sizeof(CHARFORMAT2W_)] = {};
-    memcpy(snap, p, cb);
+    if (!tt_probe_peek_copy(snap, p, cb)) return 0;
     ((CHARFORMAT_HEAD *)snap)->cbSize = cb;
     doc &d = e->d;
     int n = d.size();
@@ -1915,15 +1945,14 @@ LRESULT get_para_format(re *e, PARAFORMAT2_ *p)
     PARAFORMAT2_ out = {};
     out.cbSize = cb;
     pf_fill(first, &out, mask);
-    memcpy(p, &out, cb);
-    return out.dwMask;
+    return tt_probe_poke_copy(p, &out, cb) ? out.dwMask : 0;
 }
 LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
 {
     uint32_t cb = 0;
     if (!p || !tt_peek_u32(p, &cb) || !pf_size_ok(cb) || !tt_mem_readable(p, cb)) return 0;
     PARAFORMAT2_ snap = {};
-    memcpy(&snap, p, cb);
+    if (!tt_probe_peek_copy(&snap, p, cb)) return 0;
     snap.cbSize = cb;
     doc &d = e->d;
     DeadOleGuard dead;
@@ -1951,9 +1980,8 @@ LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
 
 LRESULT get_text_ex(re *e, const GETTEXTEX_ *gt, void *buf)
 {
-    if (!gt || !buf || !tt_mem_readable(gt, sizeof *gt)) return 0;
-    GETTEXTEX_ g;
-    memcpy(&g, gt, sizeof g);
+    GETTEXTEX_ g{};
+    if (!gt || !buf || !tt_mem_readable(gt, sizeof *gt) || !tt_probe_peek_copy(&g, gt, sizeof g)) return 0;
     if (!g.cb) return 0;
     if (g.defchar && g.codepage == 1200) return 0;
     bool use_crlf = (g.flags & GT_USECRLF) != 0;
@@ -1965,44 +1993,53 @@ LRESULT get_text_ex(re *e, const GETTEXTEX_ *gt, void *buf)
         size_t k = std::min(s.size(), n - 1u);
         if (k > 0 && k < s.size() && s[k - 1] == u'\r' && s[k] == u'\n') k--;
         if (!tt_mem_writable(buf, (k + 1u) * 2u)) return 0;
-        if (k) memcpy(buf, s.data(), k * 2u);
-        ((WCHAR *)buf)[k] = 0;
+        if (k && !tt_probe_poke_copy(buf, s.data(), k * 2u)) return 0;
+        WCHAR nul = 0;
+        if (!tt_probe_poke_copy((WCHAR *)buf + k, &nul, sizeof(nul))) return 0;
         return (LRESULT)k;
     }
     std::string a = cp_encode(tt_cp_resolve(g.codepage), s);
     size_t k = std::min(a.size(), (size_t)g.cb - 1u);
     if (k > 0 && k < a.size() && a[k - 1] == '\r' && a[k] == '\n') k--;
     if (!tt_mem_writable(buf, k + 1u)) return 0;
-    if (k) memcpy(buf, a.data(), k);
-    ((char *)buf)[k] = 0;
-    if (g.useddef && tt_mem_writable(g.useddef, sizeof *g.useddef)) *g.useddef = FALSE;
+    if (k && !tt_probe_poke_copy(buf, a.data(), k)) return 0;
+    char nul = 0;
+    if (!tt_probe_poke_copy((char *)buf + k, &nul, 1)) return 0;
+    if (g.useddef && tt_mem_writable(g.useddef, sizeof *g.useddef)) {
+        BOOL f = FALSE;
+        (void)tt_probe_poke_copy(g.useddef, &f, sizeof f);
+    }
     return (LRESULT)k;
 }
 LRESULT get_text_length_ex(re *e, const GETTEXTLENGTHEX_ *gl)
 {
-    if (!gl || !tt_mem_readable(gl, sizeof *gl)) return E_INVALIDARG_;
-    if ((gl->flags & GTL_NUMCHARS) && (gl->flags & GTL_NUMBYTES)) return E_INVALIDARG_;
-    std::u16string s = range_text(e, 0, len(e), (gl->flags & GTL_USECRLF) != 0, false);
-    if ((gl->flags & GTL_NUMBYTES) && !(gl->flags & GTL_PRECISE)) {
-        UINT cp = tt_cp_resolve(gl->codepage);
+    GETTEXTLENGTHEX_ g{};
+    if (!gl || !tt_mem_readable(gl, sizeof *gl) || !tt_probe_peek_copy(&g, gl, sizeof g)) return E_INVALIDARG_;
+    if ((g.flags & GTL_NUMCHARS) && (g.flags & GTL_NUMBYTES)) return E_INVALIDARG_;
+    std::u16string s = range_text(e, 0, len(e), (g.flags & GTL_USECRLF) != 0, false);
+    if ((g.flags & GTL_NUMBYTES) && !(g.flags & GTL_PRECISE)) {
+        UINT cp = tt_cp_resolve(g.codepage);
         if (cp == 65001) return (LRESULT)s.size() * 3;
         return (LRESULT)s.size() * 2;
     }
-    if ((gl->flags & GTL_NUMBYTES) || ((gl->flags & GTL_PRECISE) && !(gl->flags & GTL_NUMCHARS))) {
-        if (gl->codepage == 1200) return (LRESULT)s.size() * 2;
-        return (LRESULT)cp_encode(tt_cp_resolve(gl->codepage), s).size();
+    if ((g.flags & GTL_NUMBYTES) || ((g.flags & GTL_PRECISE) && !(g.flags & GTL_NUMCHARS))) {
+        if (g.codepage == 1200) return (LRESULT)s.size() * 2;
+        return (LRESULT)cp_encode(tt_cp_resolve(g.codepage), s).size();
     }
     return (LRESULT)s.size();
 }
 LRESULT set_text_ex(re *e, const SETTEXTEX_ *st, const void *text)
 {
-    if (!st || !tt_mem_readable(st, sizeof *st)) return 0;
-    bool sel = (st->flags & ST_SELECTION) != 0, keep = (st->flags & ST_KEEPUNDO) != 0;
-    if (text && tt_mem_readable(text, 1) && *(const char *)text == '{') {
+    SETTEXTEX_ st_snap{};
+    if (!re_peek(st, &st_snap)) return 0;
+    bool sel = (st_snap.flags & ST_SELECTION) != 0, keep = (st_snap.flags & ST_KEEPUNDO) != 0;
+    char first_ch = 0;
+    if (text && re_peek((const char *)text, &first_ch) && first_ch == '{') {
         size_t alen = 0;
-        if (!tt_peek_len((const char *)text, &alen)) return 0;
-        if (is_rtf((const char *)text, alen < 6 ? alen : 6)) {
-            int r = load_rtf(e, (const char *)text, alen, sel, keep);
+        std::string raw;
+        if (!tt_peek_len((const char *)text, &alen) || !re_peek_u8_s((const char *)text, alen, raw)) return 0;
+        if (is_rtf(raw.data(), raw.size() < 6 ? raw.size() : 6)) {
+            int r = load_rtf(e, raw.data(), raw.size(), sel, keep);
             if (r < 0) return 0;
             if (!sel) e->modified = keep;
             return sel ? r : 1;
@@ -2010,16 +2047,18 @@ LRESULT set_text_ex(re *e, const SETTEXTEX_ *st, const void *text)
     }
     std::u16string s;
     if (text) {
-        if (st->codepage == 1200) {
+        if (st_snap.codepage == 1200) {
             size_t wlen = 0;
-            if (!tt_peek_len((const WCHAR *)text, &wlen)) return 0;
-            s.assign((const char16_t *)text, wlen);
+            if (!tt_peek_len((const WCHAR *)text, &wlen) || !re_peek_u16_s((const WCHAR *)text, wlen, s)) return 0;
         } else {
             const char *a = (const char *)text;
             size_t n = 0;
-            if (!tt_peek_len(a, &n)) return 0;
-            if (n >= 3 && (unsigned char)a[0] == 0xEF && (unsigned char)a[1] == 0xBB && (unsigned char)a[2] == 0xBF) { a += 3; n -= 3; s = cp_decode(65001, a, n); }
-            else s = cp_decode(tt_cp_resolve(st->codepage), a, n);
+            std::string raw;
+            if (!tt_peek_len(a, &n) || !re_peek_u8_s(a, n, raw)) return 0;
+            const char *rp = raw.data();
+            size_t rn = raw.size();
+            if (rn >= 3 && (unsigned char)rp[0] == 0xEF && (unsigned char)rp[1] == 0xBB && (unsigned char)rp[2] == 0xBF) { rp += 3; rn -= 3; s = cp_decode(65001, rp, rn); }
+            else s = cp_decode(tt_cp_resolve(st_snap.codepage), rp, rn);
         }
     }
     if (sel) {
@@ -2997,13 +3036,13 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
 
     case EM_GETSEL_: {
         int lo = sel_lo(e), hi = sel_hi(e);
-        if (wp && tt_mem_writable((void *)wp, sizeof(DWORD))) *(DWORD *)wp = (DWORD)lo;
-        if (lp && tt_mem_writable((void *)lp, sizeof(DWORD))) *(DWORD *)lp = (DWORD)hi;
+        if (wp) (void)re_poke((DWORD *)wp, (DWORD)lo);
+        if (lp) (void)re_poke((DWORD *)lp, (DWORD)hi);
         return (lo > 0xFFFF || hi > 0xFFFF) ? -1 : UI_MAKELONG(lo, hi);
     }
     case EM_SETSEL_: { int r = set_selection(e, (int)(INT_PTR)wp, (int)(INT_PTR)lp); return r; }
-    case EM_EXGETSEL_: { CHARRANGE_ *r = (CHARRANGE_ *)lp; if (r && tt_mem_writable(r, sizeof *r)) { r->cpMin = sel_lo(e); r->cpMax = sel_hi(e); } return 0; }
-    case EM_EXSETSEL_: { CHARRANGE_ *r = (CHARRANGE_ *)lp; if (!r || !tt_mem_readable(r, sizeof *r)) return sel_hi(e); return set_selection(e, r->cpMin, r->cpMax); }
+    case EM_EXGETSEL_: { CHARRANGE_ cr = { sel_lo(e), sel_hi(e) }; if (lp) (void)re_poke((CHARRANGE_ *)lp, cr); return 0; }
+    case EM_EXSETSEL_: { CHARRANGE_ cr{}; if (!re_peek((const CHARRANGE_ *)lp, &cr)) return sel_hi(e); return set_selection(e, cr.cpMin, cr.cpMax); }
     case EM_HIDESELECTION_: e->hidesel = wp != 0; invalidate(h); return 0;
     case EM_SELECTIONTYPE_: return re_selection_type(e);
     case EM_GETSELTEXT_: {
@@ -3012,16 +3051,16 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         return copy_out(e, s, (void *)lp, 0x7FFFFFFF, !unicode_window(h));
     }
     case EM_GETTEXTRANGE_: {
-        TEXTRANGE_ *tr = (TEXTRANGE_ *)lp;
-        if (!tr || !tt_mem_readable(tr, sizeof *tr) || !tr->text) return 0;
-        int n = len(e), from = tr->chrg.cpMin, to = tr->chrg.cpMax;
+        TEXTRANGE_ tr{};
+        if (!re_peek((const TEXTRANGE_ *)lp, &tr) || !tr.text) return 0;
+        int n = len(e), from = tr.chrg.cpMin, to = tr.chrg.cpMax;
         if (from < 0) return 0;
         if (to == -1 && from == 0) to = n;
         if (to < 0 || from >= to) return 0;
         if (to > n) to = n;
         if (from > n) return 0;
         std::u16string s = range_text(e, from, to, false, false, false, true);
-        return copy_out(e, s, tr->text, 0x7FFFFFFF, !unicode_window(h));
+        return copy_out(e, s, tr.text, 0x7FFFFFFF, !unicode_window(h));
     }
     case EM_REPLACESEL_: {
         if ((e->text_mode & TM_RICHTEXT) && lp) {
@@ -3185,33 +3224,37 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_GETLINE_: {
         ensure_layout(e);
         int l = (int)wp;
-        if (!lp || !tt_mem_writable((void *)lp, sizeof(WORD))) return 0;
-        WORD cap = *(WORD *)lp;
-        if (l < 0 || l >= (int)e->lines.size()) { if (cap) { if (unicode_window(h)) *(WCHAR *)lp = 0; else *(char *)lp = 0; } return 0; }
+        WORD cap = 0;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(WORD)) || !tt_probe_peek_copy(&cap, (const void *)lp, sizeof(cap))) return 0;
+        auto write_empty_nul = [&]() {
+            if (unicode_window(h)) { WCHAR nul = 0; (void)tt_probe_poke_copy((void *)lp, &nul, sizeof nul); }
+            else { char nul = 0; (void)tt_probe_poke_copy((void *)lp, &nul, 1); }
+        };
+        if (l < 0 || l >= (int)e->lines.size()) { if (cap) write_empty_nul(); return 0; }
         const line &L = e->lines[(size_t)l];
         std::u16string s = range_text(e, L.start, L.end, false, false);
         if (L.end >= len(e) && (int)l == (int)e->lines.size() - 1 && multiline(h)) {
             if (e->version == 1) s.append(u"\r\n"); else s.push_back(u'\r');
         }
-        if (!cap) { if (unicode_window(h)) *(WCHAR *)lp = 0; else *(char *)lp = 0; return 0; }
+        if (!cap) { write_empty_nul(); return 0; }
 #if defined(__x86_64__)
         /* Win11 26100 x64 riched32 returns 0 for cap==1, whereas SysWOW64 i386 copies 1 char. */
-        if (e->version == 1 && cap == 1) { if (unicode_window(h)) *(WCHAR *)lp = 0; else *(char *)lp = 0; return 0; }
+        if (e->version == 1 && cap == 1) { write_empty_nul(); return 0; }
 #endif
         if (unicode_window(h)) {
             size_t k = std::min<size_t>(s.size(), (size_t)cap);
             size_t need = (k + (k < (size_t)cap ? 1u : 0u)) * 2u;
             if (need && !tt_mem_writable((void *)lp, need)) return 0;
-            if (k) memcpy((void *)lp, s.data(), k * 2u);
-            if (k < (size_t)cap) ((WCHAR *)lp)[k] = 0;
+            if (k && !tt_probe_poke_copy((void *)lp, s.data(), k * 2u)) return 0;
+            if (k < (size_t)cap) { WCHAR nul = 0; if (!tt_probe_poke_copy((WCHAR *)lp + k, &nul, sizeof nul)) return 0; }
             return (LRESULT)k;
         }
         std::string a = cp_encode(0, s);
         size_t k = std::min<size_t>(a.size(), (size_t)cap);
         size_t need = k + (k < (size_t)cap ? 1u : 0u);
         if (need && !tt_mem_writable((void *)lp, need)) return 0;
-        if (k) memcpy((void *)lp, a.data(), k);
-        if (k < (size_t)cap) ((char *)lp)[k] = 0;
+        if (k && !tt_probe_poke_copy((void *)lp, a.data(), k)) return 0;
+        if (k < (size_t)cap) { char nul = 0; if (!tt_probe_poke_copy((char *)lp + k, &nul, 1)) return 0; }
         return (LRESULT)k;
     }
     case EM_GETFIRSTVISIBLELINE_: return multiline(h) ? first_visible(e) : 0;
@@ -3251,8 +3294,8 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         return (LRESULT)(DWORD)UI_MAKELONG((WORD)(short)moved, 1);
     }
     case EM_SCROLLCARET_: e->scroll_caret_pending = 0; ensure_layout(e); scroll_to(e, std::min(e->caret, len(e))); caret_update(e); return 0;
-    case EM_GETSCROLLPOS_: { ensure_layout(e); POINT *p = (POINT *)lp; if (p && tt_mem_writable(p, sizeof *p)) { p->x = e->xscroll; p->y = e->yscroll; } return 1; }
-    case EM_SETSCROLLPOS_: { const POINT *p = (const POINT *)lp; if (p && tt_mem_readable(p, sizeof *p)) { e->scroll_caret_pending = 0; ensure_layout(e); set_xscroll(e, p->x, false); set_yscroll(e, p->y, false); caret_update(e); } return 1; }
+    case EM_GETSCROLLPOS_: { ensure_layout(e); POINT pt = { e->xscroll, e->yscroll }; if (lp) (void)re_poke((POINT *)lp, pt); return 1; }
+    case EM_SETSCROLLPOS_: { POINT pt{}; if (re_peek((const POINT *)lp, &pt)) { e->scroll_caret_pending = 0; ensure_layout(e); set_xscroll(e, pt.x, false); set_yscroll(e, pt.y, false); caret_update(e); } return 1; }
     case EM_GETTHUMB_: ensure_layout(e); return e->yscroll;
     case EM_POSFROMCHAR_: {
         /* 2.0: wParam the character, returns MAKELONG(x, y); 1.0 (and 3.0+): wParam a POINTL *, lParam the character */
@@ -3261,21 +3304,21 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (p < 0) p = 0;
         POINT pt = pos_of(e, std::min(p, len(e)));
         if (p > len(e)) { pt = pos_of(e, len(e)); }
-        if (ptr) { if (tt_mem_writable((void *)wp, sizeof(POINT))) *(POINT *)wp = pt; return 0; }
+        if (ptr) { (void)re_poke((POINT *)wp, pt); return 0; }
         return (LRESULT)(DWORD)UI_MAKELONG((WORD)(short)pt.x, (WORD)(short)pt.y);
     }
     case EM_CHARFROMPOS_: {
-        const POINT *p = (const POINT *)lp;
-        if (!p || !tt_mem_readable(p, sizeof *p)) return -1;
-        return char_from(e, *p);
+        POINT pt{};
+        if (!re_peek((const POINT *)lp, &pt)) return -1;
+        return char_from(e, pt);
     }
-    case EM_GETRECT_: { RECT *r = (RECT *)lp; if (r && tt_mem_writable(r, sizeof *r)) *r = format_rect(e); return 0; }
+    case EM_GETRECT_: { RECT fr = format_rect(e); if (lp) (void)re_poke((RECT *)lp, fr); return 0; }
     case EM_SETRECT_: case EM_SETRECTNP_: {
         const RECT *r = (const RECT *)lp;
-        if (r && !tt_mem_readable(r, sizeof *r)) return 0;
+        RECT nr{};
+        if (r && !re_peek(r, &nr)) return 0;
         if (!r) { e->use_user_rect = false; }
         else {
-            RECT nr = *r;
             if (wp == 0) {
                 RECT cl = {};
                 client_rect(h, &cl);
@@ -3320,28 +3363,31 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         return TRUE;
     }
     case EM_GETZOOM_: {
-        if (wp && tt_mem_writable((void *)wp, sizeof(int))) *(int *)wp = e->zoom_num;
-        if (lp && tt_mem_writable((void *)lp, sizeof(int))) *(int *)lp = e->zoom_den;
+        if (wp) (void)re_poke((int *)wp, e->zoom_num);
+        if (lp) (void)re_poke((int *)lp, e->zoom_den);
         return TRUE;
     }
     case EM_FINDTEXT_: case EM_FINDTEXTW_: case EM_FINDTEXTEX_: case EM_FINDTEXTEXW_: {
         FINDTEXTEX_ *ft = (FINDTEXTEX_ *)lp;
         bool ex = m == EM_FINDTEXTEX_ || m == EM_FINDTEXTEXW_;
-        if (!ft || (ex ? !tt_mem_writable(ft, sizeof *ft) : !tt_mem_readable(ft, offsetof(FINDTEXTEX_, found))) || !ft->text) return -1;
+        FINDTEXTEX_ snap{};
+        size_t fsz = ex ? sizeof snap : offsetof(FINDTEXTEX_, found);
+        if (!ft || (ex ? !tt_mem_writable(ft, sizeof *ft) : !tt_mem_readable(ft, fsz)) ||
+            !tt_probe_peek_copy(&snap, ft, fsz) || !snap.text) return -1;
         bool w = m == EM_FINDTEXTW_ || m == EM_FINDTEXTEXW_ || unicode_window(h);
         size_t plen = 0;
         std::u16string pat;
         if (w) {
-            if (!tt_peek_len((const WCHAR *)ft->text, &plen)) return -1;
-            pat.assign((const char16_t *)ft->text, plen);
+            if (!tt_peek_len((const WCHAR *)snap.text, &plen) || !re_peek_u16_s((const WCHAR *)snap.text, plen, pat)) return -1;
         } else {
-            if (!tt_peek_len((const char *)ft->text, &plen)) return -1;
-            pat = cp_decode(0, (const char *)ft->text, plen);
+            std::string raw;
+            if (!tt_peek_len((const char *)snap.text, &plen) || !re_peek_u8_s((const char *)snap.text, plen, raw)) return -1;
+            pat = cp_decode(0, raw.data(), raw.size());
         }
         int n = len(e);
         bool down = (wp & 1 /* FR_DOWN */) != 0, whole = (wp & 2) != 0, mcase = (wp & 4) != 0;
-        int from = ft->chrg.cpMin, to = ft->chrg.cpMax;
-        if (ex) { ft->found.cpMin = -1; ft->found.cpMax = -1; }
+        int from = snap.chrg.cpMin, to = snap.chrg.cpMax;
+        if (ex) { CHARRANGE_ nf = { -1, -1 }; (void)re_poke(&ft->found, nf); }
         if (pat.empty() || from < 0) return -1;
         if (from > n) from = n;
         if (to < 0 || to > n) to = n;
@@ -3362,10 +3408,10 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         else {
             /* upwards: cpMin is the start; cpMax is the lower bound when in [0, cpMin], otherwise 0 */
             int hib = std::min(from, n);
-            int lowb = (ft->chrg.cpMax >= 0 && ft->chrg.cpMax <= hib) ? ft->chrg.cpMax : 0;
+            int lowb = (snap.chrg.cpMax >= 0 && snap.chrg.cpMax <= hib) ? snap.chrg.cpMax : 0;
             for (int p = hib - (int)pat.size(); p >= lowb; p--) if (match_at(p)) { found = p; break; }
         }
-        if (found >= 0 && ex) { ft->found.cpMin = found; ft->found.cpMax = found + (int)pat.size(); }
+        if (found >= 0 && ex) { CHARRANGE_ rf = { found, found + (int)pat.size() }; (void)re_poke(&ft->found, rf); }
         return found;
     }
     case EM_FINDWORDBREAK_: {
@@ -3462,8 +3508,9 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         }
         struct FORMATRANGE_ { HDC hdc, hdcTarget; RECT rc, rcPage; CHARRANGE_ chrg; };
         FORMATRANGE_ *fr = (FORMATRANGE_ *)lp;
-        if (!tt_mem_readable(fr, sizeof *fr) || !tt_mem_writable(fr, sizeof *fr)) return 0;
-        HDC tdc = fr->hdcTarget ? fr->hdcTarget : fr->hdc;
+        FORMATRANGE_ snap{};
+        if (!fr || !tt_mem_writable(fr, sizeof *fr) || !re_peek(fr, &snap)) return 0;
+        HDC tdc = snap.hdcTarget ? snap.hdcTarget : snap.hdc;
         UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
         UI("gdi32", GetTextExtentPoint32W, BOOL (WINAPI *)(HDC, const WCHAR *, int, SIZE *));
         int dpix = tdc ? GetDeviceCaps_(tdc, 88 /* LOGPIXELSX */) : e->dpi;
@@ -3472,13 +3519,13 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (dpiy <= 0) dpiy = 96;
         int tpp_x = std::max(1, 1440 / dpix);
         int tpp_y = std::max(1, 1440 / dpiy);
-        int raw_w = (int)std::clamp<int64_t>(((int64_t)fr->rc.right - (int64_t)fr->rc.left) / tpp_x, 1, 0x3FFFFFFF);
+        int raw_w = (int)std::clamp<int64_t>(((int64_t)snap.rc.right - (int64_t)snap.rc.left) / tpp_x, 1, 0x3FFFFFFF);
         int avail_w = std::max(1, raw_w - (2 + e->lmargin + e->rmargin));
-        int avail_h = (int)std::clamp<int64_t>(((int64_t)fr->rc.bottom - (int64_t)fr->rc.top) / tpp_y, 0, 0x3FFFFFFF);
+        int avail_h = (int)std::clamp<int64_t>(((int64_t)snap.rc.bottom - (int64_t)snap.rc.top) / tpp_y, 0, 0x3FFFFFFF);
         int n = len(e);
-        int start = std::max(0, (int)fr->chrg.cpMin);
-        int end = (fr->chrg.cpMax < 0 || fr->chrg.cpMax > n) ? n : (int)fr->chrg.cpMax;
-        if (start > end) { fr->rc.bottom = fr->rc.top; return start; }
+        int start = std::max(0, (int)snap.chrg.cpMin);
+        int end = (snap.chrg.cpMax < 0 || snap.chrg.cpMax > n) ? n : (int)snap.chrg.cpMax;
+        if (start > end) { (void)re_poke(&fr->rc.bottom, snap.rc.top); return start; }
         window_dc wdc(e->hwnd, false);
         HDC mdc = tdc ? tdc : wdc.dc;
         int line_h = 16;
@@ -3512,23 +3559,24 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
             if (used_h + line_h > avail_h) break;
         }
         if (used_h == 0 && start == end) used_h = line_h;
-        int64_t bottom64 = (int64_t)fr->rc.top + used_h * (int64_t)tpp_y;
-        fr->rc.bottom = (LONG)std::clamp<int64_t>(bottom64, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
-        e->has_band = (fr->hdc != nullptr);
-        e->band_hdc = fr->hdc;
-        e->band_hdc_target = fr->hdcTarget;
-        e->band_rc = fr->rc;
+        int64_t bottom64 = (int64_t)snap.rc.top + used_h * (int64_t)tpp_y;
+        snap.rc.bottom = (LONG)std::clamp<int64_t>(bottom64, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
+        if (!re_poke(&fr->rc.bottom, snap.rc.bottom)) return 0;
+        e->has_band = (snap.hdc != nullptr);
+        e->band_hdc = snap.hdc;
+        e->band_hdc_target = snap.hdcTarget;
+        e->band_rc = snap.rc;
         e->band_cp_start = start;
-        if (wp != 0 && fr->hdc) {
+        if (wp != 0 && snap.hdc) {
             RECT saved_ur = e->user_rect;
             bool saved_use = e->use_user_rect;
             int saved_xs = e->xscroll, saved_ys = e->yscroll;
             bool saved_wl = e->windowless;
             RECT px = {
-                (LONG)((int64_t)fr->rc.left * dpix / 1440),
-                (LONG)((int64_t)fr->rc.top * dpiy / 1440),
-                (LONG)((int64_t)fr->rc.right * dpix / 1440),
-                (LONG)((int64_t)fr->rc.bottom * dpiy / 1440)
+                (LONG)((int64_t)snap.rc.left * dpix / 1440),
+                (LONG)((int64_t)snap.rc.top * dpiy / 1440),
+                (LONG)((int64_t)snap.rc.right * dpix / 1440),
+                (LONG)((int64_t)snap.rc.bottom * dpiy / 1440)
             };
             e->user_rect = px;
             e->use_user_rect = true;
@@ -3540,22 +3588,21 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
                 int li = line_of(e, std::min(start, len(e)));
                 if (li >= 0 && (size_t)li < e->lines.size()) e->yscroll = e->lines[(size_t)li].y;
             }
-            paint(e, fr->hdc);
+            paint(e, snap.hdc);
             e->user_rect = saved_ur;
             e->use_user_rect = saved_use;
             e->windowless = saved_wl;
             e->xscroll = saved_xs; e->yscroll = saved_ys;
             e->dirty = true;
         }
-        if (cp >= n && (fr->chrg.cpMax < 0 || fr->chrg.cpMax > n)) return n + 1;
+        if (cp >= n && (snap.chrg.cpMax < 0 || snap.chrg.cpMax > n)) return n + 1;
         return cp;
     }
     case EM_DISPLAYBAND_: {
         if (!lp) return 1;
-        if (!tt_mem_readable((const void *)lp, sizeof(RECT))) return 0;
-        if (!e->has_band || !e->band_hdc) return 1;
         RECT band_twips{};
-        memcpy(&band_twips, (const void *)lp, sizeof(RECT));
+        if (!tt_mem_readable((const void *)lp, sizeof(RECT)) || !tt_probe_peek_copy(&band_twips, (const void *)lp, sizeof(RECT))) return 0;
+        if (!e->has_band || !e->band_hdc) return 1;
         HDC dc = e->band_hdc;
         HDC tdc = e->band_hdc_target ? e->band_hdc_target : dc;
         UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
@@ -4418,12 +4465,12 @@ HRESULT re_outer_qi(re_IUnknown *u, const GUID *iid, void **out)
 {
     void *vt = nullptr;
     if (!u || !tt_peek_ptr(u, &vt) || !vt) {
-        if (out) { void *z = nullptr; tt_poke_copy(out, &z, sizeof z); }
+        if (out) { void *z = nullptr; (void)re_poke(out, z); }
         return (HRESULT)0x8000FFFF;
     }
     if (vt == &ts_inner_vtbl || vt == &host_unk_vtbl) {
         if (!re_unk_try_addref(u, vt, nullptr)) {
-            if (out) { void *z = nullptr; tt_poke_copy(out, &z, sizeof z); }
+            if (out) { void *z = nullptr; (void)re_poke(out, z); }
             return (HRESULT)0x8000FFFF;
         }
         auto *v = (const re_IUnknownVtbl *)vt;
@@ -4437,7 +4484,7 @@ HRESULT re_outer_qi(re_IUnknown *u, const GUID *iid, void **out)
     }
     auto fn = ts_unk_slot(u, &re_IUnknownVtbl::QueryInterface);
     if (!fn) {
-        if (out) { void *z = nullptr; tt_poke_copy(out, &z, sizeof z); }
+        if (out) { void *z = nullptr; (void)re_poke(out, z); }
         return (HRESULT)0x8000FFFF;
     }
     tt::AppCall app;
@@ -4513,23 +4560,27 @@ struct ReOuterPin {
 };
 
 ULONG WINAPI ts_inner_addref(re_IUnknown *iface);
+ULONG WINAPI ts_inner_release(re_IUnknown *iface);
 HRESULT WINAPI ts_inner_qi(re_IUnknown *iface, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return (HRESULT)0x80004003; /* E_POINTER */
-    *out = nullptr;
-    if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return (HRESULT)0x80070057;
+    void *null_p = nullptr;
+    if (!re_poke(out, null_p)) return (HRESULT)0x80004003; /* E_POINTER */
+    GUID g{};
+    if (!re_peek(iid, &g)) return (HRESULT)0x80070057;
     text_services *s = ts_from_unk(iface);
-    if (guid_eq(iid, &re_IID_IUnknown)) *out = &s->inner_unk;
-    else if (guid_eq(iid, &exp_IID_ITextServices)) *out = &s->ts_iface;
-    else if (guid_eq(iid, &exp_IID_IRichEditOle)) *out = &s->ole_iface;
-    else if (guid_eq(iid, &tt_tom::IID_ITextDocument) || guid_eq(iid, &tt_tom::IID_ITextDocument2Old) || guid_eq(iid, &tt_tom::IID_IDispatch))
-        *out = s->doc_iface;
+    void *res = nullptr;
+    if (guid_eq(&g, &re_IID_IUnknown)) res = &s->inner_unk;
+    else if (guid_eq(&g, &exp_IID_ITextServices)) res = &s->ts_iface;
+    else if (guid_eq(&g, &exp_IID_IRichEditOle)) res = &s->ole_iface;
+    else if (guid_eq(&g, &tt_tom::IID_ITextDocument) || guid_eq(&g, &tt_tom::IID_ITextDocument2Old) || guid_eq(&g, &tt_tom::IID_IDispatch))
+        res = s->doc_iface;
     else return (HRESULT)0x80004002; /* E_NOINTERFACE */
-    if (*out == &s->inner_unk) {
+    if (res == &s->inner_unk) {
         ts_inner_addref(&s->inner_unk);
-    } else if (!re_outer_addref_checked(s->outer_unk)) {
-        *out = nullptr;
-        return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
+        if (!re_poke(out, res)) { ts_inner_release(&s->inner_unk); return (HRESULT)0x80004003; }
+    } else {
+        if (!re_outer_addref_checked(s->outer_unk)) return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
+        if (!re_poke(out, res)) { re_outer_release(s->outer_unk); return (HRESULT)0x80004003; }
     }
     return 0;
 }
@@ -4594,8 +4645,7 @@ void ts_sync_host_rect(text_services *s, const RECT *prc)
 {
     RECT rc = s->editor.user_rect;
     if (prc) {
-        if (!tt_mem_readable(prc, sizeof(*prc))) return;
-        rc = *prc;
+        if (!re_peek(prc, &rc)) return;
     } else if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxGetClientRect)) {
         RECT hr_rc = {};
         HRESULT hr;
@@ -4673,8 +4723,8 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     }
     case EM_GETSEL_: {
         int lo = sel_lo(e), hi = sel_hi(e);
-        if (wp && tt_mem_writable((void *)wp, sizeof(DWORD))) *(DWORD *)wp = (DWORD)lo;
-        if (lp && tt_mem_writable((void *)lp, sizeof(DWORD))) *(DWORD *)lp = (DWORD)hi;
+        if (wp) (void)re_poke((DWORD *)wp, (DWORD)lo);
+        if (lp) (void)re_poke((DWORD *)lp, (DWORD)hi);
         res = UI_MAKELONG(lo & 0xFFFF, hi & 0xFFFF);
         break;
     }
@@ -4698,15 +4748,15 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         break;
     }
     case EM_EXGETSEL_: {
-        CHARRANGE_ *cr = (CHARRANGE_ *)lp;
-        if (cr && tt_mem_writable(cr, sizeof *cr)) { cr->cpMin = sel_lo(e); cr->cpMax = sel_hi(e); }
+        CHARRANGE_ cr = { sel_lo(e), sel_hi(e) };
+        if (lp) (void)re_poke((CHARRANGE_ *)lp, cr);
         break;
     }
     case EM_EXSETSEL_: {
         int old_lo = sel_lo(e), old_hi = sel_hi(e);
-        const CHARRANGE_ *cr = (const CHARRANGE_ *)lp;
-        if (cr && tt_mem_readable(cr, sizeof *cr)) {
-            int a = cr->cpMin, b = cr->cpMax;
+        CHARRANGE_ cr{};
+        if (re_peek((const CHARRANGE_ *)lp, &cr)) {
+            int a = cr.cpMin, b = cr.cpMax;
             if (a == 0 && b == -1) { a = 0; b = len(e) + 1; }
             else { if (a < 0) a = len(e) + 1; if (b < 0) b = len(e) + 1; }
             set_sel_raw(e, a, b);
@@ -4811,14 +4861,15 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         break;
     }
     case EM_GETTEXTRANGE_: {
-        TEXTRANGE_ *tr = (TEXTRANGE_ *)lp;
-        if (!tr || !tt_mem_readable(tr, sizeof *tr) || !tr->text) { res = 0; break; }
-        int a = tr->chrg.cpMin, b = tr->chrg.cpMax;
+        TEXTRANGE_ tr{};
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof tr) || !tt_probe_peek_copy(&tr, (const void *)lp, sizeof tr) || !tr.text) { res = 0; break; }
+        int a = tr.chrg.cpMin, b = tr.chrg.cpMax;
         if (b == -1) b = len(e);
         std::u16string t = range_text(e, a, b, false, false, false, true);
-        if (!tt_mem_writable(tr->text, (t.size() + 1) * 2)) { res = 0; break; }
-        memcpy(tr->text, t.data(), t.size() * 2);
-        ((WCHAR *)tr->text)[t.size()] = 0;
+        if (!tt_mem_writable(tr.text, (t.size() + 1) * 2)) { res = 0; break; }
+        if (!t.empty() && !tt_probe_poke_copy(tr.text, t.data(), t.size() * 2)) { res = 0; break; }
+        WCHAR nul = 0;
+        if (!tt_probe_poke_copy((WCHAR *)tr.text + t.size(), &nul, sizeof nul)) { res = 0; break; }
         res = (LRESULT)t.size();
         break;
     }
@@ -4826,7 +4877,9 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         std::u16string t = range_text(e, sel_lo(e), sel_hi(e), false, false, false, true);
         if (lp) {
             if (!tt_mem_writable((void *)lp, (t.size() + 1) * 2)) { res = 0; break; }
-            memcpy((void *)lp, t.data(), t.size() * 2); ((WCHAR *)lp)[t.size()] = 0;
+            if (!t.empty() && !tt_probe_poke_copy((void *)lp, t.data(), t.size() * 2)) { res = 0; break; }
+            WCHAR nul = 0;
+            if (!tt_probe_poke_copy((WCHAR *)lp + t.size(), &nul, sizeof nul)) { res = 0; break; }
         }
         res = (LRESULT)t.size();
         break;
@@ -4862,8 +4915,8 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     case EM_SETBKGNDCOLOR_: { COLORREF old = bk_color(e); e->sys_bk = wp != 0; if (!wp) e->bk = (COLORREF)lp; res = (LRESULT)old; break; }
     case EM_GETTEXTMODE_: res = e->text_mode; break;
     case EM_GETZOOM_:
-        if (wp && tt_mem_writable((void *)wp, sizeof(int))) *(int *)wp = e->zoom_num;
-        if (lp && tt_mem_writable((void *)lp, sizeof(int))) *(int *)lp = e->zoom_den;
+        if (wp) (void)re_poke((int *)wp, e->zoom_num);
+        if (lp) (void)re_poke((int *)lp, e->zoom_den);
         res = TRUE;
         break;
     case EM_SETZOOM_: {
@@ -4874,13 +4927,14 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         if (res) { free_fonts(e); e->dirty = true; }
         break;
     }
-    case EM_GETOLEINTERFACE_:
-        if (lp && tt_mem_writable((void *)lp, sizeof(void *))) {
-            *(void **)lp = &s->ole_iface;
+    case EM_GETOLEINTERFACE_: {
+        void *ole_p = &s->ole_iface;
+        if (lp && re_poke((void **)lp, ole_p)) {
             s->ole_iface.lpVtbl->AddRef(&s->ole_iface);
             res = TRUE;
         }
         break;
+    }
     case EM_SETOLECALLBACK_:
         res = re_ole_set_callback(&s->editor, (void *)lp);
         break;
@@ -4960,19 +5014,22 @@ HRESULT RE_THISCALL ts_TxGetHScroll(re_ITextServices *iface, LONG *plMin, LONG *
         (pfEnabled && !tt_mem_writable(pfEnabled, sizeof(*pfEnabled))))
         return (HRESULT)0x80004003; /* E_POINTER */
     text_services *s = ts_from_ts(iface);
-    if (!s->in_place_active) {
-        if (plMin) *plMin = 0; if (plMax) *plMax = 0; if (plPos) *plPos = 0; if (plPage) *plPage = 0; if (pfEnabled) *pfEnabled = FALSE;
-        return 0;
+    LONG vmin = 0, vmax = 0, vpos = 0, vpage = 0;
+    BOOL ven = FALSE;
+    if (s->in_place_active) {
+        layout(&s->editor);
+        RECT fr = format_rect(&s->editor);
+        LONG page = std::max<LONG>(0, fr.right - fr.left);
+        bool over = s->editor.doc_w > page;
+        vmax = over ? s->editor.doc_w : 0;
+        vpos = s->editor.xscroll;
+        vpage = page;
+        ven = s->editor.want_hscroll && over;
     }
-    layout(&s->editor);
-    RECT fr = format_rect(&s->editor);
-    LONG page = std::max<LONG>(0, fr.right - fr.left);
-    bool over = s->editor.doc_w > page;
-    if (plMin) *plMin = 0;
-    if (plMax) *plMax = over ? s->editor.doc_w : 0;
-    if (plPos) *plPos = s->editor.xscroll;
-    if (plPage) *plPage = page;
-    if (pfEnabled) *pfEnabled = s->editor.want_hscroll && over;
+    if ((plMin && !re_poke(plMin, vmin)) || (plMax && !re_poke(plMax, vmax)) ||
+        (plPos && !re_poke(plPos, vpos)) || (plPage && !re_poke(plPage, vpage)) ||
+        (pfEnabled && !re_poke(pfEnabled, ven)))
+        return (HRESULT)0x80004003;
     return 0;
 }
 
@@ -4985,19 +5042,22 @@ HRESULT RE_THISCALL ts_TxGetVScroll(re_ITextServices *iface, LONG *plMin, LONG *
         (pfEnabled && !tt_mem_writable(pfEnabled, sizeof(*pfEnabled))))
         return (HRESULT)0x80004003; /* E_POINTER */
     text_services *s = ts_from_ts(iface);
-    if (!s->in_place_active) {
-        if (plMin) *plMin = 0; if (plMax) *plMax = 0; if (plPos) *plPos = 0; if (plPage) *plPage = 0; if (pfEnabled) *pfEnabled = FALSE;
-        return 0;
+    LONG vmin = 0, vmax = 0, vpos = 0, vpage = 0;
+    BOOL ven = FALSE;
+    if (s->in_place_active) {
+        layout(&s->editor);
+        RECT fr = format_rect(&s->editor);
+        LONG page = std::max<LONG>(0, fr.bottom - fr.top);
+        bool over = s->editor.doc_h > page;
+        vmax = over ? s->editor.doc_h : 0;
+        vpos = s->editor.yscroll;
+        vpage = page;
+        ven = s->editor.want_vscroll && over;
     }
-    layout(&s->editor);
-    RECT fr = format_rect(&s->editor);
-    LONG page = std::max<LONG>(0, fr.bottom - fr.top);
-    bool over = s->editor.doc_h > page;
-    if (plMin) *plMin = 0;
-    if (plMax) *plMax = over ? s->editor.doc_h : 0;
-    if (plPos) *plPos = s->editor.yscroll;
-    if (plPage) *plPage = page;
-    if (pfEnabled) *pfEnabled = s->editor.want_vscroll && over;
+    if ((plMin && !re_poke(plMin, vmin)) || (plMax && !re_poke(plMax, vmax)) ||
+        (plPos && !re_poke(plPos, vpos)) || (plPage && !re_poke(plPage, vpage)) ||
+        (pfEnabled && !re_poke(pfEnabled, ven)))
+        return (HRESULT)0x80004003;
     return 0;
 }
 
@@ -5005,9 +5065,9 @@ HRESULT RE_THISCALL ts_OnTxSetCursor(re_ITextServices *iface, DWORD aspect, LONG
                                      HDC hdcDraw, HDC hicTargetDev, const RECT *lprcClient, INT x, INT y)
 {
     (void)aspect; (void)lindex; (void)pvAspect; (void)ptd; (void)hdcDraw; (void)hicTargetDev;
-    if (lprcClient && !tt_mem_readable(lprcClient, sizeof(*lprcClient))) return (HRESULT)0x80070057;
     text_services *s = ts_from_ts(iface);
-    const RECT &rc = lprcClient ? *lprcClient : s->editor.user_rect;
+    RECT rc = s->editor.user_rect;
+    if (lprcClient && !re_peek(lprcClient, &rc)) return (HRESULT)0x80070057;
     bool inside = x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom;
     if (inside) {
         if (auto fn = ts_host_slot(s->host, &re_ITextHostVtbl::TxSetCursor)) {
@@ -5025,11 +5085,11 @@ HRESULT RE_THISCALL ts_TxQueryHitPoint(re_ITextServices *iface, DWORD aspect, LO
 {
     (void)aspect; (void)lindex; (void)pvAspect; (void)ptd; (void)hdcDraw; (void)hicTargetDev;
     if (!pHitResult || !tt_mem_writable(pHitResult, sizeof(*pHitResult))) return (HRESULT)0x80004003;
-    if (lprcClient && !tt_mem_readable(lprcClient, sizeof(*lprcClient))) return (HRESULT)0x80070057;
     text_services *s = ts_from_ts(iface);
-    const RECT &rc = lprcClient ? *lprcClient : s->editor.user_rect;
-    *pHitResult = (x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom) ? 3 /* TXTHITRESULT_HIT */ : 0 /* TXTHITRESULT_NOHIT */;
-    return 0;
+    RECT rc = s->editor.user_rect;
+    if (lprcClient && !re_peek(lprcClient, &rc)) return (HRESULT)0x80070057;
+    DWORD hit = (x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom) ? 3u /* TXTHITRESULT_HIT */ : 0u /* TXTHITRESULT_NOHIT */;
+    return re_poke(pHitResult, hit) ? 0 : (HRESULT)0x80004003;
 }
 
 HRESULT RE_THISCALL ts_OnTxInPlaceActivate(re_ITextServices *iface, const RECT *prcClient)
@@ -5064,14 +5124,14 @@ HRESULT RE_THISCALL ts_OnTxUIDeactivate(re_ITextServices *iface)
 
 HRESULT RE_THISCALL ts_TxGetText(re_ITextServices *iface, WCHAR **pbstrText)
 {
-    if (!pbstrText || !tt_mem_writable(pbstrText, sizeof(*pbstrText))) return (HRESULT)0x80004003; /* E_POINTER */
-    *pbstrText = nullptr;
+    WCHAR *null_w = nullptr;
+    if (!re_poke(pbstrText, null_w)) return (HRESULT)0x80004003; /* E_POINTER */
     text_services *s = ts_from_ts(iface);
     /* Win11 26100: multiline ITextServices::TxGetText includes the final EOP '\r' (0x000D); single-line omits it. */
     std::u16string t = range_text(&s->editor, 0, len(&s->editor) + 1, false, true);
     WCHAR *b = tt_SysAllocStringLen((const WCHAR *)t.data(), (UINT)t.size());
     if (!b) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
-    *pbstrText = b;
+    if (!re_poke(pbstrText, b)) { tt_SysFreeString(b); return (HRESULT)0x80004003; }
     return 0;
 }
 
@@ -5125,8 +5185,8 @@ HRESULT RE_THISCALL ts_TxGetCurTargetX(re_ITextServices *iface, LONG *x)
     if (!x || !tt_mem_writable(x, sizeof(*x))) return (HRESULT)0x80004003;
     text_services *s = ts_from_ts(iface);
     POINT pt = pos_of(&s->editor, s->editor.caret);
-    *x = s->editor.goal_x >= 0 ? s->editor.goal_x : pt.x;
-    return 0;
+    LONG val = s->editor.goal_x >= 0 ? s->editor.goal_x : pt.x;
+    return re_poke(x, val) ? 0 : (HRESULT)0x80004003;
 }
 
 HRESULT RE_THISCALL ts_TxGetBaseLinePos(re_ITextServices *iface, LONG *x)
@@ -5134,29 +5194,30 @@ HRESULT RE_THISCALL ts_TxGetBaseLinePos(re_ITextServices *iface, LONG *x)
     if (!x || !tt_mem_writable(x, sizeof(*x))) return (HRESULT)0x80004003;
     text_services *s = ts_from_ts(iface);
     layout(&s->editor);
-    *x = s->editor.lines.empty() ? 12 : s->editor.lines[0].ascent;
-    return 0;
+    LONG val = s->editor.lines.empty() ? 12 : s->editor.lines[0].ascent;
+    return re_poke(x, val) ? 0 : (HRESULT)0x80004003;
 }
 
 HRESULT RE_THISCALL ts_TxGetNaturalSize(re_ITextServices *iface, DWORD aspect, HDC hdcDraw, HDC hicTargetDev,
                                         void *ptd, DWORD dwMode, const SIZE *psizelExtent, LONG *pwidth, LONG *pheight)
 {
     (void)aspect; (void)hdcDraw; (void)hicTargetDev; (void)ptd; (void)dwMode; (void)psizelExtent;
-    if (!pwidth || !pheight || !tt_mem_writable(pwidth, sizeof(*pwidth)) || !tt_mem_writable(pheight, sizeof(*pheight)))
+    LONG in_w = 0, in_h = 0;
+    if (!pwidth || !pheight || !tt_mem_writable(pwidth, sizeof(*pwidth)) || !tt_mem_writable(pheight, sizeof(*pheight)) ||
+        !re_peek(pwidth, &in_w) || !re_peek(pheight, &in_h))
         return (HRESULT)0x80070057;
     text_services *s = ts_from_ts(iface);
     RECT saved = s->editor.user_rect;
-    if (*pwidth > 0) {
-        s->editor.user_rect = { 0, 0, *pwidth, *pheight > 0 ? *pheight : 0x7FFF };
+    if (in_w > 0) {
+        s->editor.user_rect = { 0, 0, in_w, in_h > 0 ? in_h : 0x7FFF };
         s->editor.use_user_rect = true;
         s->editor.dirty = true;
     }
     layout(&s->editor);
-    *pwidth = s->editor.doc_w;
-    *pheight = s->editor.doc_h;
+    LONG out_w = s->editor.doc_w, out_h = s->editor.doc_h;
     s->editor.user_rect = saved;
     s->editor.dirty = true;
-    return 0;
+    return (re_poke(pwidth, out_w) && re_poke(pheight, out_h)) ? 0 : (HRESULT)0x80070057;
 }
 
 struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
@@ -5204,12 +5265,12 @@ struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
     }
     HRESULT WINAPI DragEnter(tt_tom::IDataObject_ *pDataObj, DWORD grfKeyState, tt_tom::POINTL_, DWORD *pdwEffect) override
     {
-        if (!pdwEffect || !tt_mem_writable(pdwEffect, sizeof(DWORD))) return (HRESULT)0x80070057;
+        DWORD allowed = 0, zero = 0;
+        if (!pdwEffect || !tt_mem_writable(pdwEffect, sizeof(DWORD)) || !re_peek(pdwEffect, &allowed) || !re_poke(pdwEffect, zero))
+            return (HRESULT)0x80070057;
         tt::CallRefs self_ref;
         AddRef();
         self_ref.hold(static_cast<tt_tom::IDropTarget_ *>(this));
-        DWORD allowed = *pdwEffect;
-        *pdwEffect = 0;
         can_accept_ = false;
         if (!pDataObj || !tt_probe_com_iface(pDataObj, 6, true)) return (HRESULT)0x80070057;
         if (readonly(&ts_->editor)) return 0;
@@ -5219,25 +5280,29 @@ struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
             if (cf_rtf) ok = query_fmt(pDataObj, (WORD)cf_rtf);
         }
         can_accept_ = ok;
-        if (ok) *pdwEffect = pick_effect(grfKeyState, allowed);
+        if (ok) {
+            DWORD eff = pick_effect(grfKeyState, allowed);
+            if (!re_poke(pdwEffect, eff)) return (HRESULT)0x80070057;
+        }
         return 0;
     }
     HRESULT WINAPI DragOver(DWORD grfKeyState, tt_tom::POINTL_, DWORD *pdwEffect) override
     {
-        if (!pdwEffect || !tt_mem_writable(pdwEffect, sizeof(DWORD))) return (HRESULT)0x80070057;
-        DWORD allowed = *pdwEffect;
-        *pdwEffect = (can_accept_ && !readonly(&ts_->editor)) ? pick_effect(grfKeyState, allowed) : 0;
-        return 0;
+        DWORD allowed = 0;
+        if (!pdwEffect || !tt_mem_writable(pdwEffect, sizeof(DWORD)) || !re_peek(pdwEffect, &allowed))
+            return (HRESULT)0x80070057;
+        DWORD eff = (can_accept_ && !readonly(&ts_->editor)) ? pick_effect(grfKeyState, allowed) : 0u;
+        return re_poke(pdwEffect, eff) ? 0 : (HRESULT)0x80070057;
     }
     HRESULT WINAPI DragLeave() override { can_accept_ = false; return 0; }
     HRESULT WINAPI Drop(tt_tom::IDataObject_ *pDataObj, DWORD grfKeyState, tt_tom::POINTL_, DWORD *pdwEffect) override
     {
-        if (!pdwEffect || !tt_mem_writable(pdwEffect, sizeof(DWORD))) return (HRESULT)0x80070057;
+        DWORD allowed = 0, zero = 0;
+        if (!pdwEffect || !tt_mem_writable(pdwEffect, sizeof(DWORD)) || !re_peek(pdwEffect, &allowed) || !re_poke(pdwEffect, zero))
+            return (HRESULT)0x80070057;
         tt::CallRefs self_ref;
         AddRef();
         self_ref.hold(static_cast<tt_tom::IDropTarget_ *>(this));
-        DWORD allowed = *pdwEffect;
-        *pdwEffect = 0;
         can_accept_ = false;
         if (!pDataObj || !tt_probe_com_iface(pDataObj, 6, true)) return (HRESULT)0x80070057;
         if (readonly(&ts_->editor)) return 0;
@@ -5274,7 +5339,7 @@ struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
                 if (const char *p = static_cast<const char *>(tt_GlobalLock(g))) {
                     size_t rlen = 0;
                     if (tt_safe_strnlen(p, 1, bytes, &rlen) && tt::try_str_reset_resize(st->rtf, rlen)) {
-                        if (rlen && !tt_peek_copy(st->rtf.data(), p, rlen)) st->rtf.clear();
+                        if (rlen && !tt_probe_peek_copy(st->rtf.data(), p, rlen)) st->rtf.clear();
                     }
                     tt_GlobalUnlock(g);
                 }
@@ -5287,7 +5352,7 @@ struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
             if (const char16_t *p = static_cast<const char16_t *>(tt_GlobalLock(g))) {
                 size_t wmax = bytes / sizeof(char16_t), wlen = 0;
                 if (tt_safe_wcsnlen(reinterpret_cast<const WCHAR *>(p), wmax, &wlen) && tt::try_str_reset_resize(st->text, wlen)) {
-                    if (!wlen || tt_peek_copy(st->text.data(), p, wlen * sizeof(char16_t))) have_text = true;
+                    if (!wlen || tt_probe_peek_copy(st->text.data(), p, wlen * sizeof(char16_t))) have_text = true;
                     else st->text.clear();
                 }
                 tt_GlobalUnlock(g);
@@ -5301,7 +5366,7 @@ struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
                 size_t alen = 0;
                 std::string astr;
                 if (tt_safe_strnlen(p, 1, bytes, &alen) && tt::try_str_reset_resize(astr, alen)) {
-                    if (!alen || tt_peek_copy(astr.data(), p, alen)) {
+                    if (!alen || tt_probe_peek_copy(astr.data(), p, alen)) {
                         st->text = tt_acp_to_u16(astr);
                         have_text = true;
                     }
@@ -5311,17 +5376,19 @@ struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
             release_stg(st->stg);
         }
 
+        DWORD out_eff = 0;
         if (!st->rtf.empty() && is_rtf(st->rtf.data(), st->rtf.size())) {
             load_rtf(&ts_->editor, st->rtf.data(), st->rtf.size(), true, true);
             ts_->editor.modified = true;
-            *pdwEffect = pick_effect(grfKeyState, allowed);
+            out_eff = pick_effect(grfKeyState, allowed);
         } else if (have_text) {
             insert_text(&ts_->editor, st->text, true, false, true);
-            *pdwEffect = pick_effect(grfKeyState, allowed);
+            out_eff = pick_effect(grfKeyState, allowed);
         }
         st_u.end();
         delete st;
-        if (*pdwEffect) {
+        if (out_eff) {
+            (void)re_poke(pdwEffect, out_eff);
             ts_->editor.dirty = true;
             if (auto fn = ts_host_slot(ts_->host, &re_ITextHostVtbl::TxViewChange)) { tt::AppCall app; fn(ts_->host, TRUE); }
         }
@@ -5331,12 +5398,13 @@ struct ReDropTarget final : tt::Com<ReDropTarget, tt_tom::IDropTarget_> {
 
 HRESULT RE_THISCALL ts_TxGetDropTarget(re_ITextServices *iface, void **ppDropTarget)
 {
-    if (!ppDropTarget || !tt_mem_writable(ppDropTarget, sizeof(*ppDropTarget))) return (HRESULT)0x80070057;
-    *ppDropTarget = nullptr;
+    void *null_p = nullptr;
+    if (!re_poke(ppDropTarget, null_p)) return (HRESULT)0x80070057;
     text_services *s = ts_from_ts(iface);
     auto *dt = new (std::nothrow) ReDropTarget(s);
     if (!dt) return (HRESULT)0x8007000E;
-    *ppDropTarget = static_cast<tt_tom::IDropTarget_ *>(dt);
+    void *res = static_cast<tt_tom::IDropTarget_ *>(dt);
+    if (!re_poke(ppDropTarget, res)) { dt->Release(); return (HRESULT)0x80070057; }
     return 0;
 }
 
@@ -5366,9 +5434,7 @@ HRESULT RE_THISCALL ts_TxGetCachedSize(re_ITextServices *iface, DWORD *pdwWidth,
     if (!pdwWidth || !pdwHeight || !tt_mem_writable(pdwWidth, sizeof(*pdwWidth)) || !tt_mem_writable(pdwHeight, sizeof(*pdwHeight)))
         return (HRESULT)0x80070057;
     text_services *s = ts_from_ts(iface);
-    *pdwWidth = s->cached_w;
-    *pdwHeight = s->cached_h;
-    return 0;
+    return (re_poke(pdwWidth, s->cached_w) && re_poke(pdwHeight, s->cached_h)) ? 0 : (HRESULT)0x80070057;
 }
 
 const re_ITextServicesVtbl ts_vtbl = {
@@ -5441,8 +5507,8 @@ static bool tom_ascii_ieq(const WCHAR *w, const char *a)
 {
     if (!w || !a) return false;
     for (size_t i = 0; i < 64; ++i) {
-        if (!tt_mem_readable(w + i, sizeof(WCHAR))) return false;
-        WCHAR c = w[i];
+        WCHAR c = 0;
+        if (!re_peek(w + i, &c)) return false;
         unsigned char b = (unsigned char)a[i];
         if (!c && !b) return true;
         if (!c || !b) return false;
@@ -5464,15 +5530,18 @@ static HRESULT tom_disp_lookup(const TomDispEntry *tbl, size_t ntbl, WCHAR **nam
         !tt::checked_mul((size_t)cnt, sizeof(LONG), &id_bytes) ||
         !tt_mem_readable(names, name_bytes) || !tt_mem_writable(ids, id_bytes))
         return E_INVALIDARG;
+    WCHAR *nm0 = nullptr;
+    if (!re_peek(names, &nm0)) return E_INVALIDARG;
     HRESULT hr = S_OK;
     for (UINT i = 0; i < cnt; ++i) {
-        ids[i] = -1;
-        if (i == 0 && names[0]) {
+        LONG out_id = -1;
+        if (i == 0 && nm0) {
             for (size_t k = 0; k < ntbl; ++k) {
-                if (tom_ascii_ieq(names[0], tbl[k].name)) { ids[0] = tbl[k].id; break; }
+                if (tom_ascii_ieq(nm0, tbl[k].name)) { out_id = tbl[k].id; break; }
             }
         }
-        if (ids[i] == -1) hr = E_DISP_UNKNOWNNAME;
+        if (!re_poke(ids + i, out_id)) return E_INVALIDARG;
+        if (out_id == -1) hr = E_DISP_UNKNOWNNAME;
     }
     return hr;
 }
@@ -5480,9 +5549,8 @@ static HRESULT tom_disp_lookup(const TomDispEntry *tbl, size_t ntbl, WCHAR **nam
 static HRESULT tom_check_iid_null(const GUID &riid)
 {
     const GUID *p = tt_refiid_ptr(riid);
-    if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
     GUID g{};
-    memcpy(&g, p, sizeof(g));
+    if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_probe_peek_copy(&g, p, sizeof(g))) return E_INVALIDARG;
     static const GUID kNull{};
     return (g == kNull) ? S_OK : (HRESULT)0x80020001u /* DISP_E_UNKNOWNINTERFACE */;
 }
@@ -5581,7 +5649,7 @@ static HRESULT tom_ret_long(void *res_void, LONG val)
         TomVariant v{};
         v.vt = 3 /* VT_I4 */;
         v.lVal = val;
-        memcpy(res_void, &v, sizeof(v));
+        if (!tt_probe_poke_copy(res_void, &v, sizeof(v))) return E_INVALIDARG;
     }
     return S_OK;
 }
@@ -5593,7 +5661,7 @@ static HRESULT tom_ret_float(void *res_void, float val)
         TomVariant v{};
         v.vt = 4 /* VT_R4 */;
         v.fltVal = val;
-        memcpy(res_void, &v, sizeof(v));
+        if (!tt_probe_poke_copy(res_void, &v, sizeof(v))) return E_INVALIDARG;
     }
     return S_OK;
 }
@@ -5601,11 +5669,13 @@ static HRESULT tom_ret_float(void *res_void, float val)
 static HRESULT tom_ret_bstr(void *res_void, WCHAR *bstr)
 {
     if (res_void) {
-        if (!tt_mem_writable(res_void, sizeof(TomVariant))) { if (bstr) tt_SysFreeString(bstr); return E_INVALIDARG; }
         TomVariant v{};
         v.vt = 8 /* VT_BSTR */;
         v.bstrVal = bstr;
-        memcpy(res_void, &v, sizeof(v));
+        if (!tt_mem_writable(res_void, sizeof(TomVariant)) || !tt_probe_poke_copy(res_void, &v, sizeof(v))) {
+            if (bstr) tt_SysFreeString(bstr);
+            return E_INVALIDARG;
+        }
     } else if (bstr) {
         tt_SysFreeString(bstr);
     }
@@ -5615,11 +5685,13 @@ static HRESULT tom_ret_bstr(void *res_void, WCHAR *bstr)
 static HRESULT tom_ret_disp(void *res_void, tt::IUnknown *obj)
 {
     if (res_void) {
-        if (!tt_mem_writable(res_void, sizeof(TomVariant))) { if (obj) obj->Release(); return E_INVALIDARG; }
         TomVariant v{};
         v.vt = 9 /* VT_DISPATCH */;
         v.pdispVal = obj;
-        memcpy(res_void, &v, sizeof(v));
+        if (!tt_mem_writable(res_void, sizeof(TomVariant)) || !tt_probe_poke_copy(res_void, &v, sizeof(v))) {
+            if (obj) obj->Release();
+            return E_INVALIDARG;
+        }
     } else if (obj) {
         obj->Release();
     }
@@ -5630,21 +5702,21 @@ struct TomTypeComp final : tt::Com<TomTypeComp, tt_tom::ITypeComp_re> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &tt_tom::IID_ITypeComp_re }); }
     HRESULT WINAPI Bind(WCHAR *, ULONG, WORD, tt_tom::ITypeInfo_ **ppTI, int *pDK, void *pBP) override
     {
-        bool ok_ti = ppTI && tt_mem_writable(ppTI, sizeof(*ppTI));
-        bool ok_dk = pDK && tt_mem_writable(pDK, sizeof(*pDK));
-        bool ok_bp = pBP && tt_mem_writable(pBP, sizeof(void *));
-        if (ok_ti) *ppTI = nullptr;
-        if (ok_dk) *pDK = 0 /* DESCKIND_NONE */;
-        if (ok_bp) memset(pBP, 0, sizeof(void *));
+        tt_tom::ITypeInfo_ *null_ti = nullptr;
+        int dk_none = 0 /* DESCKIND_NONE */;
+        void *null_bp = nullptr;
+        bool ok_ti = ppTI && tt_mem_writable(ppTI, sizeof(*ppTI)) && tt_probe_poke_copy(ppTI, &null_ti, sizeof(null_ti));
+        bool ok_dk = pDK && tt_mem_writable(pDK, sizeof(*pDK)) && tt_probe_poke_copy(pDK, &dk_none, sizeof(dk_none));
+        bool ok_bp = pBP && tt_mem_writable(pBP, sizeof(void *)) && tt_probe_poke_copy(pBP, &null_bp, sizeof(null_bp));
         if (!ok_ti || !ok_dk || !ok_bp) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI BindType(WCHAR *, ULONG, tt_tom::ITypeInfo_ **ppTI, tt_tom::ITypeComp_re **ppTC) override
     {
-        bool ok_ti = ppTI && tt_mem_writable(ppTI, sizeof(*ppTI));
-        bool ok_tc = ppTC && tt_mem_writable(ppTC, sizeof(*ppTC));
-        if (ok_ti) *ppTI = nullptr;
-        if (ok_tc) *ppTC = nullptr;
+        tt_tom::ITypeInfo_ *null_ti = nullptr;
+        tt_tom::ITypeComp_re *null_tc = nullptr;
+        bool ok_ti = ppTI && tt_mem_writable(ppTI, sizeof(*ppTI)) && tt_probe_poke_copy(ppTI, &null_ti, sizeof(null_ti));
+        bool ok_tc = ppTC && tt_mem_writable(ppTC, sizeof(*ppTC)) && tt_probe_poke_copy(ppTC, &null_tc, sizeof(null_tc));
         if (!ok_ti || !ok_tc) return E_POINTER;
         return S_OK;
     }
@@ -5683,11 +5755,11 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
         if (!tt_probe_poke_copy(pp, &res, sizeof(res))) { tc->Release(); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetFuncDesc(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return (HRESULT)0x8002802Bu; }
-    HRESULT WINAPI GetVarDesc(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return (HRESULT)0x8002802Bu; }
-    HRESULT WINAPI GetNames(LONG, WCHAR **, UINT, UINT *cnt) override { if (cnt && tt_mem_writable(cnt, sizeof(*cnt))) *cnt = 0; return (HRESULT)0x8002802Bu; }
-    HRESULT WINAPI GetRefTypeOfImplType(UINT, DWORD *h) override { if (h && tt_mem_writable(h, sizeof(*h))) *h = 0; return (HRESULT)0x8002802Bu; }
-    HRESULT WINAPI GetImplTypeFlags(UINT, int *f) override { if (f && tt_mem_writable(f, sizeof(*f))) *f = 0; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetFuncDesc(UINT, void **pp) override { void *z = nullptr; if (pp) (void)re_poke(pp, z); return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetVarDesc(UINT, void **pp) override { void *z = nullptr; if (pp) (void)re_poke(pp, z); return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetNames(LONG, WCHAR **, UINT, UINT *cnt) override { UINT z = 0; if (cnt) (void)re_poke(cnt, z); return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetRefTypeOfImplType(UINT, DWORD *h) override { DWORD z = 0; if (h) (void)re_poke(h, z); return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetImplTypeFlags(UINT, int *f) override { int z = 0; if (f) (void)re_poke(f, z); return (HRESULT)0x8002802Bu; }
     HRESULT WINAPI GetIDsOfNames(WCHAR **names, UINT cnt, LONG *ids) override
     {
         if (!names || !ids) return E_INVALIDARG;
@@ -5696,7 +5768,8 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
             !tt::checked_mul((size_t)cnt, sizeof(LONG), &id_bytes) ||
             (cnt && (!tt_mem_readable(names, name_bytes) || !tt_mem_writable(ids, id_bytes))))
             return E_INVALIDARG;
-        for (UINT i = 0; i < cnt; i++) ids[i] = -1;
+        LONG neg1 = -1;
+        for (UINT i = 0; i < cnt; i++) if (!re_poke(ids + i, neg1)) return E_INVALIDARG;
         return E_DISP_UNKNOWNNAME;
     }
     HRESULT WINAPI Invoke(void *inst, LONG memid, WORD flags, void *dp, void *res, void *ei, UINT *argerr) override
@@ -5735,12 +5808,12 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
         }
         return S_OK;
     }
-    HRESULT WINAPI GetDllEntry(LONG, int, WCHAR **a, WCHAR **b, WORD *c) override { if (a && tt_mem_writable(a, sizeof(*a))) *a = nullptr; if (b && tt_mem_writable(b, sizeof(*b))) *b = nullptr; if (c && tt_mem_writable(c, sizeof(*c))) *c = 0; return (HRESULT)0x800288BDu; }
-    HRESULT WINAPI GetRefTypeInfo(DWORD, tt_tom::ITypeInfo_ **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return (HRESULT)0x8002802Bu; }
-    HRESULT WINAPI AddressOfMember(LONG, int, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return (HRESULT)0x800288BDu; }
-    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return (HRESULT)0x800288BDu; }
-    HRESULT WINAPI GetMops(LONG memid, WCHAR **b) override { if (!b || !tt_mem_writable(b, sizeof(*b))) return E_INVALIDARG; *b = nullptr; return memid == -1 ? S_OK : (HRESULT)0x8002802Bu; }
-    HRESULT WINAPI GetContainingTypeLib(void **tl, UINT *i) override { if (tl && tt_mem_writable(tl, sizeof(*tl))) *tl = nullptr; if (i && tt_mem_writable(i, sizeof(*i))) *i = 0; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetDllEntry(LONG, int, WCHAR **a, WCHAR **b, WORD *c) override { WCHAR *zw = nullptr; WORD zc = 0; if (a) (void)re_poke(a, zw); if (b) (void)re_poke(b, zw); if (c) (void)re_poke(c, zc); return (HRESULT)0x800288BDu; }
+    HRESULT WINAPI GetRefTypeInfo(DWORD, tt_tom::ITypeInfo_ **pp) override { tt_tom::ITypeInfo_ *z = nullptr; if (pp) (void)re_poke(pp, z); return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI AddressOfMember(LONG, int, void **pp) override { void *z = nullptr; if (pp) (void)re_poke(pp, z); return (HRESULT)0x800288BDu; }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **pp) override { void *z = nullptr; if (pp) (void)re_poke(pp, z); return (HRESULT)0x800288BDu; }
+    HRESULT WINAPI GetMops(LONG memid, WCHAR **b) override { WCHAR *z = nullptr; if (!re_poke(b, z)) return E_INVALIDARG; return memid == -1 ? S_OK : (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetContainingTypeLib(void **tl, UINT *i) override { void *zt = nullptr; UINT zi = 0; if (tl) (void)re_poke(tl, zt); if (i) (void)re_poke(i, zi); return (HRESULT)0x8002802Bu; }
     void WINAPI ReleaseTypeAttr(tt_tom::TYPEATTR_ *p) override { if (p) tt_heap_free(p); }
     void WINAPI ReleaseFuncDesc(void *) override {}
     void WINAPI ReleaseVarDesc(void *) override {}
@@ -5777,24 +5850,24 @@ struct ClientSiteInPlace final : tt_tom::IOleInPlaceSite_ {
     HRESULT WINAPI OnUIActivate() override { return S_OK; }
     HRESULT WINAPI GetWindowContext(void **frame, void **doc, RECT *pos, RECT *clip, void *info) override
     {
-        if (frame && tt_mem_writable(frame, sizeof(*frame))) *frame = nullptr;
-        if (doc && tt_mem_writable(doc, sizeof(*doc))) *doc = nullptr;
+        void *null_ptr = nullptr;
+        if (frame && tt_mem_writable(frame, sizeof(*frame))) (void)tt_probe_poke_copy(frame, &null_ptr, sizeof(null_ptr));
+        if (doc && tt_mem_writable(doc, sizeof(*doc))) (void)tt_probe_poke_copy(doc, &null_ptr, sizeof(null_ptr));
         RECT rc{ 0, 0, 0, 0 };
         if (child->ed && child->ed->hwnd) {
             UI("user32", GetClientRect, BOOL (WINAPI *)(HWND, RECT *));
             if (GetClientRect_) GetClientRect_(child->ed->hwnd, &rc);
         }
-        if (pos && tt_mem_writable(pos, sizeof(*pos))) *pos = rc;
-        if (clip && tt_mem_writable(clip, sizeof(*clip))) *clip = rc;
-        if (info && tt_mem_readable(info, sizeof(UINT))) {
-            UINT cb = 0;
-            memcpy(&cb, info, sizeof(cb));
+        if (pos && tt_mem_writable(pos, sizeof(*pos))) (void)tt_probe_poke_copy(pos, &rc, sizeof(rc));
+        if (clip && tt_mem_writable(clip, sizeof(*clip))) (void)tt_probe_poke_copy(clip, &rc, sizeof(rc));
+        UINT cb = 0;
+        if (info && tt_mem_readable(info, sizeof(UINT)) && tt_probe_peek_copy(&cb, info, sizeof(cb))) {
             struct OLEINPLACEFRAMEINFO_re { UINT cb; BOOL fMDIApp; HWND hwndFrame; HANDLE haccel; UINT cAccelEntries; };
             if (cb >= sizeof(OLEINPLACEFRAMEINFO_re) && tt_mem_writable(info, sizeof(OLEINPLACEFRAMEINFO_re))) {
                 OLEINPLACEFRAMEINFO_re fi{};
                 fi.cb = cb;
                 fi.hwndFrame = child->ed ? child->ed->hwnd : nullptr;
-                memcpy(info, &fi, sizeof(fi));
+                (void)tt_probe_poke_copy(info, &fi, sizeof(fi));
             }
         }
         return S_OK;
@@ -5820,20 +5893,21 @@ struct ClientSite final : tt::Com<ClientSite, tt_tom::IOleClientSite_>, TomChild
     explicit ClientSite(re *e) : TomChild(e), inplace(static_cast<tt_tom::IOleClientSite_ *>(this), this) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == tt_tom::IID_IOleWindow || *piid == tt_tom::IID_IOleInPlaceSite) {
-            *out = static_cast<tt_tom::IOleInPlaceSite_ *>(&inplace);
+        void *z = nullptr;
+        if (!re_poke(out, z)) return E_POINTER;
+        GUID g{};
+        if (!re_peek(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        if (g == tt_tom::IID_IOleWindow || g == tt_tom::IID_IOleInPlaceSite) {
+            void *ip = static_cast<tt_tom::IOleInPlaceSite_ *>(&inplace);
+            if (!re_poke(out, ip)) return E_POINTER;
             AddRef();
             return S_OK;
         }
-        return qi(*piid, out, { &tt_tom::IID_IOleClientSite });
+        return qi(g, out, { &tt_tom::IID_IOleClientSite });
     }
     HRESULT WINAPI SaveObject() override { return S_OK; }
-    HRESULT WINAPI GetMoniker(DWORD, DWORD, void **ppmk) override { if (ppmk) *ppmk = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetContainer(void **pp) override { if (pp) *pp = nullptr; return (HRESULT)0x80004002; /* E_NOINTERFACE */ }
+    HRESULT WINAPI GetMoniker(DWORD, DWORD, void **ppmk) override { void *z = nullptr; if (ppmk) (void)re_poke(ppmk, z); return E_NOTIMPL; }
+    HRESULT WINAPI GetContainer(void **pp) override { void *z = nullptr; if (pp) (void)re_poke(pp, z); return (HRESULT)0x80004002; /* E_NOINTERFACE */ }
     HRESULT WINAPI ShowObject() override { return S_OK; }
     HRESULT WINAPI OnShowWindow(BOOL) override { return S_OK; }
     HRESULT WINAPI RequestNewObjectLayout() override
@@ -6050,8 +6124,8 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
     }
     HRESULT WINAPI GetDuplicate(tt_tom::ITextFont_ **f) override
     {
-        if (!f) return E_INVALIDARG;
-        *f = nullptr;
+        tt_tom::ITextFont_ *z = nullptr;
+        if (!re_poke(f, z)) return E_INVALIDARG;
         if (!live()) return E_CO_RELEASED;
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
@@ -6059,7 +6133,8 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!dup) return E_OUTOFMEMORY;
         dup->defined_mask = dmask;
         dup->style = style; dup->anim = anim;
-        *f = dup;
+        tt_tom::ITextFont_ *iface = dup;
+        if (!re_poke(f, iface)) { dup->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI SetDuplicate(tt_tom::ITextFont_ *f) override
@@ -6068,12 +6143,13 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         return S_OK;
     }
-    HRESULT WINAPI CanChange(LONG *pb) override { if (!live()) return E_CO_RELEASED; if (pb) *pb = -1; return S_OK; }
+    HRESULT WINAPI CanChange(LONG *pb) override { if (!live()) return E_CO_RELEASED; LONG v = -1; if (pb && !re_poke(pb, v)) return E_INVALIDARG; return S_OK; }
     HRESULT WINAPI IsEqual(tt_tom::ITextFont_ *f, LONG *pb) override
     {
         if (!live()) return E_CO_RELEASED;
-        if (!f) { if (pb) *pb = 0; return E_INVALIDARG; }
-        if (pb) *pb = (f == static_cast<tt_tom::ITextFont_ *>(this)) ? -1 : 0;
+        if (!f) { LONG z = 0; if (pb) (void)re_poke(pb, z); return E_INVALIDARG; }
+        LONG v = (f == static_cast<tt_tom::ITextFont_ *>(this)) ? -1 : 0;
+        if (pb && !re_poke(pb, v)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI Reset(LONG val) override
@@ -6126,9 +6202,8 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
-        if (!(dmask & tf_bit)) { *v = -9999999; return S_OK; }
-        *v = (snap.effects & bit) ? -1 : 0;
-        return S_OK;
+        LONG out = !(dmask & tf_bit) ? -9999999 : ((snap.effects & bit) ? -1 : 0);
+        return re_poke(v, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT set_eff(DWORD bit, uint32_t tf_bit, LONG v)
     {
@@ -6143,11 +6218,11 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         commit(tf_bit);
         return S_OK;
     }
-    HRESULT WINAPI GetStyle(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (defined_mask & TF_STYLE) ? style : -9999999; return S_OK; }
+    HRESULT WINAPI GetStyle(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; LONG out = (defined_mask & TF_STYLE) ? style : -9999999; return re_poke(v, out) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetStyle(LONG v) override { if (!live()) return E_CO_RELEASED; if (v == -9999999) return S_OK; style = v; defined_mask |= TF_STYLE; return S_OK; }
     HRESULT WINAPI GetAllCaps(LONG *v) override { return get_eff(CFE_ALLCAPS, TF_ALLCAPS, v); }
     HRESULT WINAPI SetAllCaps(LONG v) override { return set_eff(CFE_ALLCAPS, TF_ALLCAPS, v); }
-    HRESULT WINAPI GetAnimation(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (defined_mask & TF_ANIM) ? anim : -9999999; return S_OK; }
+    HRESULT WINAPI GetAnimation(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; LONG out = (defined_mask & TF_ANIM) ? anim : -9999999; return re_poke(v, out) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetAnimation(LONG v) override { if (!live()) return E_CO_RELEASED; if (v == -9999999) return S_OK; if (v < 0 || v > 6) return E_INVALIDARG; anim = v; defined_mask |= TF_ANIM; return S_OK; }
     HRESULT WINAPI GetBackColor(LONG *v) override
     {
@@ -6155,9 +6230,8 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
-        if (!(dmask & TF_BACKCOLOR)) { *v = -9999999; return S_OK; }
-        *v = (snap.effects & CFE_AUTOBACKCOLOR) ? -9999997 : (LONG)snap.back;
-        return S_OK;
+        LONG out = !(dmask & TF_BACKCOLOR) ? -9999999 : ((snap.effects & CFE_AUTOBACKCOLOR) ? -9999997 : (LONG)snap.back);
+        return re_poke(v, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetBackColor(LONG v) override
     {
@@ -6178,9 +6252,8 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
-        if (!(dmask & TF_FORECOLOR)) { *v = -9999999; return S_OK; }
-        *v = (snap.effects & CFE_AUTOCOLOR) ? -9999997 : (LONG)snap.color;
-        return S_OK;
+        LONG out = !(dmask & TF_FORECOLOR) ? -9999999 : ((snap.effects & CFE_AUTOCOLOR) ? -9999997 : (LONG)snap.color);
+        return re_poke(v, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetForeColor(LONG v) override
     {
@@ -6203,8 +6276,8 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
-        *v = (dmask & TF_KERNING) ? ((float)snap.kerning / 20.0f) : -9999999.0f;
-        return S_OK;
+        float out = (dmask & TF_KERNING) ? ((float)snap.kerning / 20.0f) : -9999999.0f;
+        return re_poke(v, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetKerning(float v) override
     {
@@ -6221,8 +6294,8 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
-        *v = (dmask & TF_LANG) ? (LONG)snap.lcid : -9999999;
-        return S_OK;
+        LONG out = (dmask & TF_LANG) ? (LONG)snap.lcid : -9999999;
+        return re_poke(v, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetLanguageID(LONG v) override
     {
@@ -6234,20 +6307,24 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
     }
     HRESULT WINAPI GetName(WCHAR **v) override
     {
-        if (!v) return E_INVALIDARG;
-        if (!live()) { *v = nullptr; return E_CO_RELEASED; }
+        WCHAR *z = nullptr;
+        if (!re_poke(v, z)) return E_INVALIDARG;
+        if (!live()) return E_CO_RELEASED;
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
         std::u16string nm = (dmask & TF_NAME) ? interned(snap.face) : std::u16string();
-        *v = re_alloc_bstr(nm.data(), nm.size());
-        return *v ? S_OK : E_OUTOFMEMORY;
+        WCHAR *bs = re_alloc_bstr(nm.data(), nm.size());
+        if (!bs) return E_OUTOFMEMORY;
+        if (!re_poke(v, bs)) { tt_SysFreeString(bs); return E_INVALIDARG; }
+        return S_OK;
     }
     HRESULT WINAPI SetName(WCHAR *v) override
     {
         if (!live()) return E_CO_RELEASED;
         size_t n = 0;
-        if (!v || !tt_peek_len(v, &n)) return E_INVALIDARG;
-        cf.face = intern(std::u16string((const char16_t *)v, n));
+        std::u16string s;
+        if (!v || !tt_peek_len(v, &n) || !re_peek_u16_s(v, n, s)) return E_INVALIDARG;
+        cf.face = intern(s);
         commit(TF_NAME);
         return S_OK;
     }
@@ -6259,8 +6336,8 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
-        *v = (dmask & TF_POSITION) ? ((float)snap.offset / 20.0f) : -9999999.0f;
-        return S_OK;
+        float out = (dmask & TF_POSITION) ? ((float)snap.offset / 20.0f) : -9999999.0f;
+        return re_poke(v, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetPosition(float v) override
     {
@@ -6281,8 +6358,8 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
-        *v = (dmask & TF_SIZE) ? ((float)snap.height / 20.0f) : -9999999.0f;
-        return S_OK;
+        float out = (dmask & TF_SIZE) ? ((float)snap.height / 20.0f) : -9999999.0f;
+        return re_poke(v, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetSize(float v) override
     {
@@ -6301,8 +6378,8 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
-        *v = (dmask & TF_SPACING) ? ((float)snap.spacing / 20.0f) : -9999999.0f;
-        return S_OK;
+        float out = (dmask & TF_SPACING) ? ((float)snap.spacing / 20.0f) : -9999999.0f;
+        return re_poke(v, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetSpacing(float v) override
     {
@@ -6325,9 +6402,8 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
-        if (!(dmask & TF_UNDERLINE)) { *v = -9999999; return S_OK; }
-        *v = (snap.effects & CFE_UNDERLINE) ? 1 : 0;
-        return S_OK;
+        LONG out = !(dmask & TF_UNDERLINE) ? -9999999 : ((snap.effects & CFE_UNDERLINE) ? 1 : 0);
+        return re_poke(v, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetUnderline(LONG v) override
     {
@@ -6343,9 +6419,8 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         CF snap; uint32_t dmask = ~0u;
         snapshot_live(snap, dmask);
-        if (!(dmask & TF_WEIGHT)) { *v = -9999999; return S_OK; }
-        *v = snap.weight ? snap.weight : ((snap.effects & CFE_BOLD) ? 700 : 400);
-        return S_OK;
+        LONG out = !(dmask & TF_WEIGHT) ? -9999999 : (snap.weight ? snap.weight : ((snap.effects & CFE_BOLD) ? 700 : 400));
+        return re_poke(v, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetWeight(LONG v) override
     {
@@ -6555,15 +6630,16 @@ struct TomPara final : tt::Com<TomPara, tt_tom::ITextPara_>, TomChild {
     }
     HRESULT WINAPI GetDuplicate(tt_tom::ITextPara_ **p) override
     {
-        if (!p) return E_INVALIDARG;
-        *p = nullptr;
+        tt_tom::ITextPara_ *z = nullptr;
+        if (!re_poke(p, z)) return E_INVALIDARG;
         if (!live()) return E_CO_RELEASED;
         auto *dup = new (std::nothrow) TomPara(nullptr, nullptr, current_pf(), true);
         if (!dup) return E_OUTOFMEMORY;
         dup->style = style; dup->hyph = hyph; dup->keep_tog = keep_tog; dup->keep_next = keep_next;
         dup->list_align = list_align; dup->list_lvl = list_lvl; dup->no_ln = no_ln;
         dup->pbb = pbb; dup->widow = widow; dup->list_tab = list_tab;
-        *p = dup;
+        tt_tom::ITextPara_ *iface = dup;
+        if (!re_poke(p, iface)) { dup->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI SetDuplicate(tt_tom::ITextPara_ *p) override
@@ -6582,48 +6658,48 @@ struct TomPara final : tt::Com<TomPara, tt_tom::ITextPara_>, TomChild {
         }
         return S_OK;
     }
-    HRESULT WINAPI CanChange(LONG *pb) override { if (!live()) return E_CO_RELEASED; if (pb) *pb = -1; return S_OK; }
-    HRESULT WINAPI IsEqual(tt_tom::ITextPara_ *p, LONG *pb) override { if (!live()) return E_CO_RELEASED; if (!p) { if (pb) *pb = 0; return E_INVALIDARG; } if (pb) *pb = (p == static_cast<tt_tom::ITextPara_ *>(this)) ? -1 : 0; return S_OK; }
+    HRESULT WINAPI CanChange(LONG *pb) override { if (!live()) return E_CO_RELEASED; LONG v = -1; if (pb && !re_poke(pb, v)) return E_INVALIDARG; return S_OK; }
+    HRESULT WINAPI IsEqual(tt_tom::ITextPara_ *p, LONG *pb) override { if (!live()) return E_CO_RELEASED; if (!p) { LONG z = 0; if (pb) (void)re_poke(pb, z); return E_INVALIDARG; } LONG v = (p == static_cast<tt_tom::ITextPara_ *>(this)) ? -1 : 0; if (pb && !re_poke(pb, v)) return E_INVALIDARG; return S_OK; }
     HRESULT WINAPI Reset(LONG) override { if (!live()) return E_CO_RELEASED; pf = ed ? ed->def_pf : PF(); commit(PFM_ALL2); return S_OK; }
-    HRESULT WINAPI GetStyle(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = style; return S_OK; }
+    HRESULT WINAPI GetStyle(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; return re_poke(v, style) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetStyle(LONG v) override { if (!live()) return E_CO_RELEASED; style = v; return S_OK; }
-    HRESULT WINAPI GetAlignment(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = pfa_to_tom_align(current_pf().align); return S_OK; }
+    HRESULT WINAPI GetAlignment(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; LONG out = pfa_to_tom_align(current_pf().align); return re_poke(v, out) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetAlignment(LONG v) override { if (!live()) return E_CO_RELEASED; if (v < 0 || v > 3) return E_INVALIDARG; pf = current_pf(); pf.align = tom_align_to_pfa(v); commit(PFM_ALIGNMENT); return S_OK; }
-    HRESULT WINAPI GetHyphenation(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = hyph; return S_OK; }
+    HRESULT WINAPI GetHyphenation(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; return re_poke(v, hyph) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetHyphenation(LONG v) override { if (!live()) return E_CO_RELEASED; hyph = v; return S_OK; }
-    HRESULT WINAPI GetFirstLineIndent(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)current_pf().offset / 20.0f; return S_OK; }
-    HRESULT WINAPI GetKeepTogether(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = keep_tog; return S_OK; }
+    HRESULT WINAPI GetFirstLineIndent(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; float out = (float)current_pf().offset / 20.0f; return re_poke(v, out) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetKeepTogether(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; return re_poke(v, keep_tog) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetKeepTogether(LONG v) override { if (!live()) return E_CO_RELEASED; keep_tog = v; return S_OK; }
-    HRESULT WINAPI GetKeepWithNext(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = keep_next; return S_OK; }
+    HRESULT WINAPI GetKeepWithNext(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; return re_poke(v, keep_next) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetKeepWithNext(LONG v) override { if (!live()) return E_CO_RELEASED; keep_next = v; return S_OK; }
-    HRESULT WINAPI GetLeftIndent(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)current_pf().start / 20.0f; return S_OK; }
-    HRESULT WINAPI GetLineSpacing(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)current_pf().spacing / 20.0f; return S_OK; }
-    HRESULT WINAPI GetLineSpacingRule(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = current_pf().rule; return S_OK; }
-    HRESULT WINAPI GetListAlignment(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = list_align; return S_OK; }
+    HRESULT WINAPI GetLeftIndent(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; float out = (float)current_pf().start / 20.0f; return re_poke(v, out) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetLineSpacing(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; float out = (float)current_pf().spacing / 20.0f; return re_poke(v, out) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetLineSpacingRule(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; LONG out = current_pf().rule; return re_poke(v, out) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetListAlignment(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; return re_poke(v, list_align) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetListAlignment(LONG v) override { if (!live()) return E_CO_RELEASED; list_align = v; return S_OK; }
-    HRESULT WINAPI GetListLevelIndex(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = list_lvl; return S_OK; }
+    HRESULT WINAPI GetListLevelIndex(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; return re_poke(v, list_lvl) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetListLevelIndex(LONG v) override { if (!live()) return E_CO_RELEASED; list_lvl = v; return S_OK; }
-    HRESULT WINAPI GetListStart(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = current_pf().numstart; return S_OK; }
+    HRESULT WINAPI GetListStart(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; LONG out = current_pf().numstart; return re_poke(v, out) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetListStart(LONG v) override { if (!live()) return E_CO_RELEASED; pf = current_pf(); pf.numstart = (uint16_t)v; commit(PFM_NUMBERINGSTART); return S_OK; }
-    HRESULT WINAPI GetListTab(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = list_tab; return S_OK; }
+    HRESULT WINAPI GetListTab(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; return re_poke(v, list_tab) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetListTab(float v) override { if (!live()) return E_CO_RELEASED; list_tab = v; return S_OK; }
-    HRESULT WINAPI GetListType(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = current_pf().numbering; return S_OK; }
+    HRESULT WINAPI GetListType(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; LONG out = current_pf().numbering; return re_poke(v, out) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetListType(LONG v) override { if (!live()) return E_CO_RELEASED; pf = current_pf(); pf.numbering = (uint16_t)v; commit(PFM_NUMBERING); return S_OK; }
-    HRESULT WINAPI GetNoLineNumber(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = no_ln; return S_OK; }
+    HRESULT WINAPI GetNoLineNumber(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; return re_poke(v, no_ln) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetNoLineNumber(LONG v) override { if (!live()) return E_CO_RELEASED; no_ln = v; return S_OK; }
-    HRESULT WINAPI GetPageBreakBefore(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = pbb; return S_OK; }
+    HRESULT WINAPI GetPageBreakBefore(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; return re_poke(v, pbb) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetPageBreakBefore(LONG v) override { if (!live()) return E_CO_RELEASED; pbb = v; return S_OK; }
-    HRESULT WINAPI GetRightIndent(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)current_pf().right / 20.0f; return S_OK; }
+    HRESULT WINAPI GetRightIndent(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; float out = (float)current_pf().right / 20.0f; return re_poke(v, out) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetRightIndent(float v) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(v)) return E_INVALIDARG; pf = current_pf(); pf.right = (int)(v * 20.0f); commit(PFM_RIGHTINDENT); return S_OK; }
     HRESULT WINAPI SetIndents(float start, float left, float right) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(start) || !tom_valid_f(left) || !tom_valid_f(right)) return E_INVALIDARG; pf = current_pf(); pf.offset = (int)(start * 20.0f); pf.start = (int)(left * 20.0f); pf.right = (int)(right * 20.0f); commit(PFM_STARTINDENT | PFM_OFFSET | PFM_RIGHTINDENT); return S_OK; }
     HRESULT WINAPI SetLineSpacing(LONG rule, float sp) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(sp)) return E_INVALIDARG; pf = current_pf(); pf.rule = (uint8_t)rule; pf.spacing = (int)(sp * 20.0f); commit(PFM_LINESPACING); return S_OK; }
-    HRESULT WINAPI GetSpaceAfter(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)current_pf().after / 20.0f; return S_OK; }
+    HRESULT WINAPI GetSpaceAfter(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; float out = (float)current_pf().after / 20.0f; return re_poke(v, out) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetSpaceAfter(float v) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(v)) return E_INVALIDARG; pf = current_pf(); pf.after = (int)(v * 20.0f); commit(PFM_SPACEAFTER); return S_OK; }
-    HRESULT WINAPI GetSpaceBefore(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)current_pf().before / 20.0f; return S_OK; }
+    HRESULT WINAPI GetSpaceBefore(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; float out = (float)current_pf().before / 20.0f; return re_poke(v, out) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetSpaceBefore(float v) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(v)) return E_INVALIDARG; pf = current_pf(); pf.before = (int)(v * 20.0f); commit(PFM_SPACEBEFORE); return S_OK; }
-    HRESULT WINAPI GetWidowControl(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = widow; return S_OK; }
+    HRESULT WINAPI GetWidowControl(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; return re_poke(v, widow) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetWidowControl(LONG v) override { if (!live()) return E_CO_RELEASED; widow = v; return S_OK; }
-    HRESULT WINAPI GetTabCount(LONG *cnt) override { if (!cnt) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *cnt = current_pf().ntabs; return S_OK; }
+    HRESULT WINAPI GetTabCount(LONG *cnt) override { if (!cnt) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; LONG out = current_pf().ntabs; return re_poke(cnt, out) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI AddTab(float pos, LONG, LONG) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(pos)) return E_INVALIDARG; pf = current_pf(); if (pf.ntabs >= 32) return E_FAIL; pf.tabs[pf.ntabs++] = (int)(pos * 20.0f); commit(PFM_TABSTOPS); return S_OK; }
     HRESULT WINAPI ClearAllTabs() override { if (!live()) return E_CO_RELEASED; pf = current_pf(); pf.ntabs = 0; commit(PFM_TABSTOPS); return S_OK; }
     HRESULT WINAPI DeleteTab(float pos) override
@@ -6647,9 +6723,10 @@ struct TomPara final : tt::Com<TomPara, tt_tom::ITextPara_>, TomChild {
         if (!live()) return E_CO_RELEASED;
         PF cur = current_pf();
         if (i < 0 || i >= cur.ntabs) return E_INVALIDARG;
-        if (pos) *pos = (float)cur.tabs[i] / 20.0f;
-        if (align) *align = 0;
-        if (leader) *leader = 0;
+        float pv = (float)cur.tabs[i] / 20.0f;
+        LONG z = 0;
+        if ((pos && !re_poke(pos, pv)) || (align && !re_poke(align, z)) || (leader && !re_poke(leader, z)))
+            return E_INVALIDARG;
         return S_OK;
     }
 };
@@ -6739,17 +6816,20 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     }
     HRESULT WINAPI GetText(WCHAR **bstr) override
     {
-        if (bstr && tt_mem_writable(bstr, sizeof(WCHAR *))) *bstr = nullptr;
+        WCHAR *z = nullptr;
+        bool ok_b = re_poke(bstr, z);
         if (!ed) return E_CO_RELEASED;
-        if (!bstr || !tt_mem_writable(bstr, sizeof(WCHAR *))) return E_INVALIDARG;
+        if (!ok_b) return E_INVALIDARG;
         LONG lo, hi; get_bounds(lo, hi);
         if (lo == hi) return S_OK;
         int n = len(ed);
         std::u16string s;
         if (lo < n) s.append(ed->d.text, (size_t)lo, (size_t)(std::min<LONG>(hi, n) - lo));
         if (hi > n && (ed->text_mode & TM_RICHTEXT)) s.push_back(u'\r');
-        *bstr = re_alloc_bstr(s.data(), s.size());
-        return *bstr ? S_OK : E_OUTOFMEMORY;
+        WCHAR *bs = re_alloc_bstr(s.data(), s.size());
+        if (!bs) return E_OUTOFMEMORY;
+        if (!re_poke(bstr, bs)) { tt_SysFreeString(bs); return E_INVALIDARG; }
+        return S_OK;
     }
     HRESULT WINAPI SetText(WCHAR *bstr) override
     {
@@ -6759,8 +6839,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         std::u16string raw;
         if (bstr) {
             size_t blen = 0;
-            if (!tt_peek_len(bstr, &blen)) return E_INVALIDARG;
-            raw.assign((const char16_t *)bstr, blen);
+            if (!tt_peek_len(bstr, &blen) || !re_peek_u16_s(bstr, blen, raw)) return E_INVALIDARG;
         }
         LONG lo, hi; get_bounds(lo, hi);
         int n = len(ed);
@@ -6781,8 +6860,8 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (!ed) return E_CO_RELEASED;
         if (!ch) return E_INVALIDARG;
         LONG lo, hi; get_bounds(lo, hi);
-        *ch = (lo < len(ed)) ? (LONG)ed->d.text[(size_t)lo] : (LONG)'\r';
-        return S_OK;
+        LONG out = (lo < len(ed)) ? (LONG)ed->d.text[(size_t)lo] : (LONG)'\r';
+        return re_poke(ch, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetChar(LONG ch) override
     {
@@ -6805,11 +6884,14 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT WINAPI GetDuplicate(tt_tom::ITextRange_ **r) override
     {
         if (!ed) return E_CO_RELEASED;
-        if (!r) return E_INVALIDARG;
-        *r = nullptr;
+        tt_tom::ITextRange_ *z = nullptr;
+        if (!re_poke(r, z)) return E_INVALIDARG;
         LONG lo, hi; get_bounds(lo, hi);
-        *r = new (std::nothrow) TomRange(ed, false, lo, hi);
-        return *r ? S_OK : E_OUTOFMEMORY;
+        auto *dup = new (std::nothrow) TomRange(ed, false, lo, hi);
+        if (!dup) return E_OUTOFMEMORY;
+        tt_tom::ITextRange_ *iface = dup;
+        if (!re_poke(r, iface)) { dup->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
     HRESULT WINAPI GetFormattedText(tt_tom::ITextRange_ **r) override { return GetDuplicate(r); }
     HRESULT WINAPI SetFormattedText(tt_tom::ITextRange_ *r) override
@@ -6828,7 +6910,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (txt) tt_SysFreeString(txt);
         return hr;
     }
-    HRESULT WINAPI GetStart(LONG *cp) override { if (!ed) return E_CO_RELEASED; if (!cp) return E_INVALIDARG; LONG lo, hi; get_bounds(lo, hi); *cp = lo; return S_OK; }
+    HRESULT WINAPI GetStart(LONG *cp) override { if (!ed) return E_CO_RELEASED; if (!cp) return E_INVALIDARG; LONG lo, hi; get_bounds(lo, hi); return re_poke(cp, lo) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetStart(LONG cp) override
     {
         if (!ed) return E_CO_RELEASED;
@@ -6838,7 +6920,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         LONG nlo, nhi; get_bounds(nlo, nhi);
         return (nlo == lo && nhi == hi) ? S_FALSE : S_OK;
     }
-    HRESULT WINAPI GetEnd(LONG *cp) override { if (!ed) return E_CO_RELEASED; if (!cp) return E_INVALIDARG; LONG lo, hi; get_bounds(lo, hi); *cp = hi; return S_OK; }
+    HRESULT WINAPI GetEnd(LONG *cp) override { if (!ed) return E_CO_RELEASED; if (!cp) return E_INVALIDARG; LONG lo, hi; get_bounds(lo, hi); return re_poke(cp, hi) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetEnd(LONG cp) override
     {
         if (!ed) return E_CO_RELEASED;
@@ -6851,12 +6933,15 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT WINAPI GetFont(tt_tom::ITextFont_ **f) override
     {
         if (!ed) return E_CO_RELEASED;
-        if (!f) return E_INVALIDARG;
-        *f = nullptr;
+        tt_tom::ITextFont_ *z = nullptr;
+        if (!re_poke(f, z)) return E_INVALIDARG;
         LONG lo, hi; get_bounds(lo, hi);
         CF cf = (lo < len(ed)) ? ed->d.cfs[ed->d.cf[(size_t)lo]] : ed->ins_cf;
-        *f = new (std::nothrow) TomFont(ed, this, cf, false);
-        return *f ? S_OK : E_OUTOFMEMORY;
+        auto *tf = new (std::nothrow) TomFont(ed, this, cf, false);
+        if (!tf) return E_OUTOFMEMORY;
+        tt_tom::ITextFont_ *iface = tf;
+        if (!re_poke(f, iface)) { tf->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
     HRESULT WINAPI SetFont(tt_tom::ITextFont_ *f) override
     {
@@ -6950,7 +7035,8 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
             tt_heap_free(fs);
             if (hr == S_OK && nm) {
                 size_t nmlen = 0;
-                if (tt_peek_len(nm, &nmlen) && nmlen) { mask |= TF_NAME; src.face = intern(std::u16string((const char16_t *)nm, nmlen)); }
+                std::u16string nm_s;
+                if (tt_peek_len(nm, &nmlen) && nmlen && re_peek_u16_s(nm, nmlen, nm_s)) { mask |= TF_NAME; src.face = intern(nm_s); }
                 tt_SysFreeString(nm);
             }
             tf_undo.end();
@@ -6970,11 +7056,14 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT WINAPI GetPara(tt_tom::ITextPara_ **p) override
     {
         if (!ed) return E_CO_RELEASED;
-        if (!p) return E_INVALIDARG;
-        *p = nullptr;
+        tt_tom::ITextPara_ *z = nullptr;
+        if (!re_poke(p, z)) return E_INVALIDARG;
         LONG lo, hi; get_bounds(lo, hi);
-        *p = new (std::nothrow) TomPara(ed, this, ed->d.pfs[pf_at(ed, (int)lo)], false);
-        return *p ? S_OK : E_OUTOFMEMORY;
+        auto *tp = new (std::nothrow) TomPara(ed, this, ed->d.pfs[pf_at(ed, (int)lo)], false);
+        if (!tp) return E_OUTOFMEMORY;
+        tt_tom::ITextPara_ *iface = tp;
+        if (!re_poke(p, iface)) { tp->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
     HRESULT WINAPI SetPara(tt_tom::ITextPara_ *p) override
     {
@@ -6991,8 +7080,8 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         }
         return S_OK;
     }
-    HRESULT WINAPI GetStoryLength(LONG *cch) override { if (!ed) return E_CO_RELEASED; if (!cch) return E_INVALIDARG; *cch = story_len(); return S_OK; }
-    HRESULT WINAPI GetStoryType(LONG *val) override { if (!ed) return E_CO_RELEASED; if (!val) return E_INVALIDARG; *val = 0 /* tomUnknownStory */; return S_OK; }
+    HRESULT WINAPI GetStoryLength(LONG *cch) override { if (!ed) return E_CO_RELEASED; if (!cch) return E_INVALIDARG; LONG v = story_len(); return re_poke(cch, v) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetStoryType(LONG *val) override { if (!ed) return E_CO_RELEASED; if (!val) return E_INVALIDARG; LONG v = 0 /* tomUnknownStory */; return re_poke(val, v) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI Collapse(LONG start) override
     {
         if (!ed) return E_CO_RELEASED;
@@ -7014,30 +7103,27 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         else return E_INVALIDARG;
         LONG d = (nhi - nlo) - (hi - lo);
         set_bounds(nlo, nhi);
-        if (delta) *delta = d;
+        if (delta && !re_poke(delta, d)) return E_INVALIDARG;
         return d ? S_OK : S_FALSE;
     }
     HRESULT WINAPI GetIndex(LONG unit, LONG *idx) override
     {
-        if (!idx || !tt_mem_writable(idx, sizeof *idx)) return E_INVALIDARG;
-        *idx = 0;
+        LONG z = 0;
+        if (!re_poke(idx, z)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         LONG lo, hi; get_bounds(lo, hi);
         int n = len(ed);
-        if (unit == 1 /* tomCharacter */) { *idx = lo + 1; return S_OK; }
-        if (unit == 6 /* tomStory */) { *idx = 1; return S_OK; }
-        if (unit == 4 /* tomParagraph */) {
+        LONG out = 0;
+        if (unit == 1 /* tomCharacter */) { out = lo + 1; }
+        else if (unit == 6 /* tomStory */) { out = 1; }
+        else if (unit == 4 /* tomParagraph */) {
             LONG c = 1;
             for (int i = 0; i < lo && i < n; i++) if (ed->d.text[(size_t)i] == u'\r') c++;
-            *idx = c;
-            return S_OK;
-        }
-        if (unit == 5 /* tomLine */) {
+            out = c;
+        } else if (unit == 5 /* tomLine */) {
             ensure_layout(ed);
-            *idx = (LONG)line_of(ed, std::min<int>((int)lo, n)) + 1;
-            return S_OK;
-        }
-        if (unit == 2 /* tomWord */) {
+            out = (LONG)line_of(ed, std::min<int>((int)lo, n)) + 1;
+        } else if (unit == 2 /* tomWord */) {
             auto is_w = [](char16_t ch) {
                 return (ch >= u'0' && ch <= u'9') || (ch >= u'A' && ch <= u'Z') || (ch >= u'a' && ch <= u'z') || ch == u'_' || ch >= 0x80;
             };
@@ -7048,10 +7134,11 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
                 if (now && !in) c++;
                 in = now;
             }
-            *idx = c;
-            return S_OK;
+            out = c;
+        } else {
+            return E_INVALIDARG;
         }
-        return E_INVALIDARG;
+        return re_poke(idx, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetIndex(LONG unit, LONG index, LONG extend) override
     {
@@ -7128,10 +7215,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     }
     HRESULT WINAPI InRange(tt_tom::ITextRange_ *r, LONG *pb) override
     {
-        if (pb) {
-            if (!tt_mem_writable(pb, sizeof(*pb))) return E_INVALIDARG;
-            *pb = 0;
-        }
+        if (pb) { LONG z = 0; if (!re_poke(pb, z)) return E_INVALIDARG; }
         if (!ed) return E_CO_RELEASED;
         if (!r || !tt_probe_com_slots(r, { 14, 16 })) return S_FALSE;
         tt::SelfPin<TomRange> self_pin(this);
@@ -7159,27 +7243,21 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         bool in = (lo >= a && hi <= b && (lo < b || (lo == hi && lo == b)));
         if (pb) {
             LONG val = in ? -1 : 0;
-            if (!tt_poke_copy(pb, &val, sizeof val)) return E_POINTER;
+            if (!re_poke(pb, val)) return E_POINTER;
         }
         return in ? S_OK : S_FALSE;
     }
     HRESULT WINAPI InStory(tt_tom::ITextRange_ *r, LONG *pb) override
     {
-        if (pb) {
-            if (!tt_mem_writable(pb, sizeof(*pb))) return E_INVALIDARG;
-            *pb = 0;
-        }
+        if (pb) { LONG z = 0; if (!re_poke(pb, z)) return E_INVALIDARG; }
         if (!ed) return E_CO_RELEASED;
         if (!r) return S_FALSE;
-        if (pb) *pb = -1;
+        if (pb) { LONG t = -1; if (!re_poke(pb, t)) return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI IsEqual(tt_tom::ITextRange_ *r, LONG *pb) override
     {
-        if (pb) {
-            if (!tt_mem_writable(pb, sizeof(*pb))) return E_INVALIDARG;
-            *pb = 0;
-        }
+        if (pb) { LONG z = 0; if (!re_poke(pb, z)) return E_INVALIDARG; }
         if (!ed) return E_CO_RELEASED;
         if (!r || !tt_probe_com_slots(r, { 14, 16 })) return S_FALSE;
         tt::SelfPin<TomRange> self_pin(this);
@@ -7207,7 +7285,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         bool eq = (lo == a && hi == b);
         if (pb) {
             LONG val = eq ? -1 : 0;
-            if (!tt_poke_copy(pb, &val, sizeof val)) return E_POINTER;
+            if (!re_poke(pb, val)) return E_POINTER;
         }
         return eq ? S_OK : S_FALSE;
     }
@@ -7233,19 +7311,19 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     }
     HRESULT WINAPI StartOf(LONG unit, LONG extend, LONG *delta) override
     {
-        if (delta) *delta = 0;
+        if (delta) { LONG z = 0; if (!re_poke(delta, z)) return E_INVALIDARG; }
         if (!ed) return E_CO_RELEASED;
         LONG lo, hi; get_bounds(lo, hi);
         if (unit == 1 /* tomCharacter */) {
             if (extend == 1 /* tomExtend */) return S_FALSE;
-            if (lo != hi) { set_bounds(lo, lo); if (delta) *delta = -1; return S_OK; }
+            if (lo != hi) { set_bounds(lo, lo); if (delta) { LONG v = -1; (void)re_poke(delta, v); } return S_OK; }
             return S_FALSE;
         }
         return S_OK;
     }
     HRESULT WINAPI EndOf(LONG unit, LONG extend, LONG *delta) override
     {
-        if (delta) *delta = 0;
+        if (delta) { LONG z = 0; if (!re_poke(delta, z)) return E_INVALIDARG; }
         if (!ed) return E_CO_RELEASED;
         LONG lo, hi; get_bounds(lo, hi);
         if (unit == 1 /* tomCharacter */) {
@@ -7253,19 +7331,19 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
             if (extend == 1 /* tomExtend */) {
                 set_bounds(lo, end);
                 LONG nlo, nhi; get_bounds(nlo, nhi);
-                if (nhi != hi) { if (delta) *delta = 1; return S_OK; }
+                if (nhi != hi) { if (delta) { LONG v = 1; (void)re_poke(delta, v); } return S_OK; }
                 return S_FALSE;
             }
             set_bounds(end, end);
             LONG nlo, nhi; get_bounds(nlo, nhi);
-            if (nlo != lo) { if (delta) *delta = 1; return S_OK; }
+            if (nlo != lo) { if (delta) { LONG v = 1; (void)re_poke(delta, v); } return S_OK; }
             return S_FALSE;
         }
         return S_OK;
     }
     HRESULT WINAPI Move(LONG unit, LONG count, LONG *delta) override
     {
-        if (delta) *delta = 0;
+        if (delta) { LONG z = 0; if (!re_poke(delta, z)) return E_INVALIDARG; }
         if (!ed) return E_CO_RELEASED;
         (void)unit;
         if (count == 0) return S_FALSE;
@@ -7280,12 +7358,12 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         LONG npos = (LONG)std::clamp<int64_t>((int64_t)base + (int64_t)rem, 0, (int64_t)lim);
         LONG d = (npos - base) + step;
         set_bounds(npos, npos);
-        if (delta) *delta = d;
+        if (delta) (void)re_poke(delta, d);
         return d ? S_OK : S_FALSE;
     }
     HRESULT WINAPI MoveStart(LONG unit, LONG count, LONG *delta) override
     {
-        if (delta) *delta = 0;
+        if (delta) { LONG z = 0; if (!re_poke(delta, z)) return E_INVALIDARG; }
         if (!ed) return E_CO_RELEASED;
         LONG lo, hi; get_bounds(lo, hi);
         LONG lim = story_len() > 0 ? story_len() - 1 : 0;
@@ -7293,12 +7371,12 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         LONG d = nlo - lo;
         (void)unit;
         set_bounds(nlo, std::max(nlo, hi));
-        if (delta) *delta = d;
+        if (delta) (void)re_poke(delta, d);
         return d ? S_OK : S_FALSE;
     }
     HRESULT WINAPI MoveEnd(LONG unit, LONG count, LONG *delta) override
     {
-        if (delta) *delta = 0;
+        if (delta) { LONG z = 0; if (!re_poke(delta, z)) return E_INVALIDARG; }
         if (!ed) return E_CO_RELEASED;
         if (count == 0) return S_FALSE;
         LONG lo, hi; get_bounds(lo, hi);
@@ -7307,18 +7385,18 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
             if (count > 0) {
                 if (hi >= lim) return S_FALSE;
                 set_bounds(lo, lim);
-                if (delta) *delta = 1;
+                if (delta) { LONG v = 1; (void)re_poke(delta, v); }
                 return S_OK;
             }
             if (hi == 0) return S_FALSE;
             set_bounds(0, 0);
-            if (delta) *delta = -1;
+            if (delta) { LONG v = -1; (void)re_poke(delta, v); }
             return S_OK;
         }
         LONG nhi = (LONG)std::clamp<int64_t>((int64_t)hi + (int64_t)count, 0, (int64_t)lim);
         LONG d = nhi - hi;
         set_bounds(std::min(lo, nhi), nhi);
-        if (delta) *delta = d;
+        if (delta) (void)re_poke(delta, d);
         return d ? S_OK : S_FALSE;
     }
     static bool cset_match_char(char16_t ch, bool is_str, const std::u16string &chars, LONG ctype)
@@ -7358,12 +7436,12 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT move_cset(PROPVARIANT *cset, LONG count, LONG *delta, bool is_until, int which /* 0=Move, 1=Start, 2=End */)
     {
         if (delta) {
-            if (!tt_mem_writable(delta, sizeof *delta)) return E_INVALIDARG;
-            *delta = 0;
+            LONG z = 0;
+            if (!re_poke(delta, z)) return E_INVALIDARG;
         }
         if (!ed) return E_CO_RELEASED;
         PROPVARIANT pv = {};
-        if (!cset || !tt_peek_copy(&pv, cset, sizeof pv)) return E_INVALIDARG;
+        if (!cset || !tt_probe_peek_copy(&pv, cset, sizeof pv)) return E_INVALIDARG;
         bool is_str = false;
         std::u16string chars;
         LONG ctype = 0;
@@ -7371,7 +7449,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (pv.vt == 8 /* VT_BSTR */) {
             is_str = true;
             src_str = pv.pwszVal;
-        } else if (pv.vt == (0x4000 | 8) && pv.punkVal && tt_peek_copy(&src_str, pv.punkVal, sizeof src_str)) {
+        } else if (pv.vt == (0x4000 | 8) && pv.punkVal && tt_probe_peek_copy(&src_str, pv.punkVal, sizeof src_str)) {
             is_str = true;
         } else if (pv.vt == 3 /* VT_I4 */ || pv.vt == 22 /* VT_INT */ || pv.vt == 19 /* VT_UI4 */) {
             ctype = pv.lVal;
@@ -7382,17 +7460,10 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         }
         if (is_str && src_str) {
             size_t clen = 0;
+            bool oom = false;
             if (!tt_peek_len(src_str, &clen)) return E_INVALIDARG;
-            if (clen > 0) {
-                size_t cbytes = 0, pbytes = 0;
-                if (clen > chars.max_size() ||
-                    __builtin_mul_overflow(clen, sizeof(char16_t), &cbytes) ||
-                    __builtin_add_overflow(cbytes, sizeof(char16_t), &pbytes) ||
-                    !tt::try_alloc_probe(pbytes))
-                    return E_OUTOFMEMORY;
-                chars.resize(clen);
-                if (!tt_peek_copy(&chars[0], src_str, cbytes)) return E_INVALIDARG;
-            }
+            if (clen > 0 && !re_peek_u16_s(src_str, clen, chars, &oom))
+                return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         }
         if (count == 0) return S_FALSE;
         LONG lo, hi; get_bounds(lo, hi);
@@ -7420,7 +7491,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
                 }
             }
             if (!found) return S_FALSE;
-            if (delta) *delta = moved;
+            if (delta && !re_poke(delta, moved)) return E_INVALIDARG;
             return S_OK;
         }
         LONG cur = pos;
@@ -7435,7 +7506,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (which == 0) set_bounds(cur, cur);
         else if (which == 1) set_bounds(cur, std::max(cur, hi));
         else set_bounds(std::min(lo, cur), cur);
-        if (delta) *delta = moved;
+        if (delta && !re_poke(delta, moved)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI MoveWhile(PROPVARIANT *cset, LONG count, LONG *d) override { return move_cset(cset, count, d, false, 0); }
@@ -7447,8 +7518,8 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT find_impl(WCHAR *bstr, LONG cch, LONG flags, LONG *l, int mode)
     {
         if (l) {
-            if (!tt_mem_writable(l, sizeof(*l))) return E_INVALIDARG;
-            *l = 0;
+            LONG z = 0;
+            if (!re_poke(l, z)) return E_INVALIDARG;
         }
         if (!ed) return E_CO_RELEASED;
         if (!bstr) return S_FALSE;
@@ -7457,17 +7528,20 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (!plen) return S_FALSE;
         int n = len(ed);
         if (n < 0 || plen > (size_t)n) return S_FALSE;
+        std::u16string pat;
+        bool oom = false;
+        if (!re_peek_u16_s(bstr, plen, pat, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         LONG lo, hi; get_bounds(lo, hi);
         bool mcase = (flags & 4 /* tomMatchCase */) != 0;
         bool mword = (flags & 2 /* tomMatchWord */) != 0;
         auto eq = [&](char16_t a, char16_t b) { return mcase ? a == b : tt_downcase16_hot(a) == tt_downcase16_hot(b); };
         auto match_at = [&](int p) -> bool {
             if (p < 0 || p + (int)plen > n) return false;
-            for (size_t k = 0; k < plen; k++) if (!eq(ed->d.text[(size_t)p + k], (char16_t)bstr[k])) return false;
+            for (size_t k = 0; k < plen; k++) if (!eq(ed->d.text[(size_t)p + k], pat[k])) return false;
             if (mword) {
-                if (p > 0 && is_word_char(ed->d.text[(size_t)p - 1]) && is_word_char((char16_t)bstr[0])) return false;
+                if (p > 0 && is_word_char(ed->d.text[(size_t)p - 1]) && is_word_char(pat[0])) return false;
                 int q = p + (int)plen;
-                if (q < n && is_word_char(ed->d.text[(size_t)q]) && is_word_char((char16_t)bstr[plen - 1])) return false;
+                if (q < n && is_word_char(ed->d.text[(size_t)q]) && is_word_char(pat[plen - 1])) return false;
             }
             return true;
         };
@@ -7486,7 +7560,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (mode == 0) set_bounds(found, found + (LONG)plen);
         else if (mode == 1) set_bounds(found, std::max<LONG>(found, hi));
         else set_bounds(std::min<LONG>(lo, found + (LONG)plen), found + (LONG)plen);
-        if (l) *l = (LONG)plen;
+        if (l) { LONG out_l = (LONG)plen; if (!re_poke(l, out_l)) return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI FindText(WCHAR *b, LONG c, LONG f, LONG *l) override { return find_impl(b, c, f, l, 0); }
@@ -7494,7 +7568,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT WINAPI FindTextEnd(WCHAR *b, LONG c, LONG f, LONG *l) override { return find_impl(b, c, f, l, 2); }
     HRESULT WINAPI Delete(LONG, LONG count, LONG *delta) override
     {
-        if (delta) *delta = 0;
+        if (delta) { LONG z = 0; if (!re_poke(delta, z)) return E_INVALIDARG; }
         if (!ed) return E_CO_RELEASED;
         tt::CtlRef<re> pin = tom_pin(ed);
         if (readonly(ed)) return E_ACCESS_DENIED_;
@@ -7515,7 +7589,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
             if (ed) doc_changed(ed);
             dead.flush();
         }
-        if (delta) *delta = removed;
+        if (delta) { LONG out_d = removed; (void)re_poke(delta, out_d); }
         return removed > 0 ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Cut(PROPVARIANT *var) override
@@ -7555,12 +7629,13 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     {
         if (!ed) return E_CO_RELEASED;
         bool ok = !readonly(ed) && can_paste();
-        if (pb) *pb = ok ? -1 : 0;
+        LONG v = ok ? -1 : 0;
+        if (pb && !re_poke(pb, v)) return E_INVALIDARG;
         return ok ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI CanEdit(LONG *pb) override { if (!ed) return E_CO_RELEASED; bool ok = !readonly(ed); if (pb) *pb = ok ? -1 : 0; return ok ? S_OK : S_FALSE; }
+    HRESULT WINAPI CanEdit(LONG *pb) override { if (!ed) return E_CO_RELEASED; bool ok = !readonly(ed); LONG v = ok ? -1 : 0; if (pb && !re_poke(pb, v)) return E_INVALIDARG; return ok ? S_OK : S_FALSE; }
     HRESULT WINAPI ChangeCase(LONG) override { return ed ? S_OK : E_CO_RELEASED; }
-    HRESULT WINAPI GetPoint(LONG, LONG *x, LONG *y) override { if (x) *x = 0; if (y) *y = 0; return ed ? S_OK : E_CO_RELEASED; }
+    HRESULT WINAPI GetPoint(LONG, LONG *x, LONG *y) override { LONG z = 0; if (x && !re_poke(x, z)) return E_INVALIDARG; if (y && !re_poke(y, z)) return E_INVALIDARG; return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI SetPoint(LONG, LONG, LONG, LONG) override { return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI ScrollIntoView(LONG bStart) override
     {
@@ -7570,17 +7645,17 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         scroll_to(ed, (int)(bStart ? lo : hi));
         return S_OK;
     }
-    HRESULT WINAPI GetEmbeddedObject(tt::IUnknown **ppv) override { if (ppv) *ppv = nullptr; return ed ? S_FALSE : E_CO_RELEASED; }
+    HRESULT WINAPI GetEmbeddedObject(tt::IUnknown **ppv) override { tt::IUnknown *z = nullptr; if (ppv && !re_poke(ppv, z)) return E_INVALIDARG; return ed ? S_FALSE : E_CO_RELEASED; }
     /* ITextSelection extra methods */
-    HRESULT WINAPI GetFlags(LONG *f) override { if (!f) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *f = sel_flags; return S_OK; }
+    HRESULT WINAPI GetFlags(LONG *f) override { if (!f) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; return re_poke(f, sel_flags) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetFlags(LONG f) override { if (!ed) return E_CO_RELEASED; sel_flags = f; return S_OK; }
     HRESULT WINAPI GetType(LONG *t) override
     {
         if (!t) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         LONG lo, hi; get_bounds(lo, hi);
-        *t = (lo == hi) ? 1 /* tomSelectionIP */ : 2 /* tomSelectionNormal */;
-        return S_OK;
+        LONG out = (lo == hi) ? 1 /* tomSelectionIP */ : 2 /* tomSelectionNormal */;
+        return re_poke(t, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI MoveLeft(LONG unit, LONG count, LONG extend, LONG *d) override
     {
@@ -7588,10 +7663,10 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         return extend ? MoveStart(unit, neg, d) : Move(unit, neg, d);
     }
     HRESULT WINAPI MoveRight(LONG unit, LONG count, LONG extend, LONG *d) override { return extend ? MoveEnd(unit, count, d) : Move(unit, count, d); }
-    HRESULT WINAPI MoveUp(LONG, LONG, LONG, LONG *d) override { if (d) *d = 0; return ed ? S_FALSE : E_CO_RELEASED; }
-    HRESULT WINAPI MoveDown(LONG, LONG, LONG, LONG *d) override { if (d) *d = 0; return ed ? S_FALSE : E_CO_RELEASED; }
-    HRESULT WINAPI HomeKey(LONG, LONG extend, LONG *d) override { if (d) *d = 0; if (!ed) return E_CO_RELEASED; LONG lo, hi; get_bounds(lo, hi); set_bounds(0, extend ? hi : 0); return S_OK; }
-    HRESULT WINAPI EndKey(LONG, LONG extend, LONG *d) override { if (d) *d = 0; if (!ed) return E_CO_RELEASED; LONG lo, hi; get_bounds(lo, hi); LONG e = len(ed); set_bounds(extend ? lo : e, e); return S_OK; }
+    HRESULT WINAPI MoveUp(LONG, LONG, LONG, LONG *d) override { LONG z = 0; if (d && !re_poke(d, z)) return E_INVALIDARG; return ed ? S_FALSE : E_CO_RELEASED; }
+    HRESULT WINAPI MoveDown(LONG, LONG, LONG, LONG *d) override { LONG z = 0; if (d && !re_poke(d, z)) return E_INVALIDARG; return ed ? S_FALSE : E_CO_RELEASED; }
+    HRESULT WINAPI HomeKey(LONG, LONG extend, LONG *d) override { LONG z = 0; if (d && !re_poke(d, z)) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; LONG lo, hi; get_bounds(lo, hi); set_bounds(0, extend ? hi : 0); return S_OK; }
+    HRESULT WINAPI EndKey(LONG, LONG extend, LONG *d) override { LONG z = 0; if (d && !re_poke(d, z)) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; LONG lo, hi; get_bounds(lo, hi); LONG e = len(ed); set_bounds(extend ? lo : e, e); return S_OK; }
     HRESULT WINAPI TypeText(WCHAR *bstr) override { return SetText(bstr); }
 };
 
@@ -7693,8 +7768,8 @@ struct TomStoryEnum final : tt::Com<TomStoryEnum, tt_tom::IEnumVARIANT_re>, TomC
     HRESULT WINAPI Next(ULONG celt, void *rgVar, ULONG *fetched) override
     {
         if (fetched) {
-            if (!tt_mem_writable(fetched, sizeof(*fetched))) return E_INVALIDARG;
-            *fetched = 0;
+            ULONG z = 0;
+            if (!tt_mem_writable(fetched, sizeof(*fetched)) || !tt_probe_poke_copy(fetched, &z, sizeof(z))) return E_INVALIDARG;
         }
         if (celt > 1 && !fetched) return E_INVALIDARG;
         if (celt == 0) return S_OK;
@@ -7706,9 +7781,12 @@ struct TomStoryEnum final : tt::Com<TomStoryEnum, tt_tom::IEnumVARIANT_re>, TomC
         TomVariant v{};
         v.vt = 9 /* VT_DISPATCH */;
         v.pdispVal = static_cast<tt_tom::ITextRange_ *>(rng);
-        memcpy(rgVar, &v, sizeof(v));
+        if (!tt_probe_poke_copy(rgVar, &v, sizeof(v))) {
+            rng->Release();
+            return E_INVALIDARG;
+        }
         pos_ = 1;
-        if (fetched) *fetched = 1;
+        if (fetched) { ULONG one = 1; (void)tt_probe_poke_copy(fetched, &one, sizeof(one)); }
         return celt == 1 ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -7721,9 +7799,13 @@ struct TomStoryEnum final : tt::Com<TomStoryEnum, tt_tom::IEnumVARIANT_re>, TomC
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(tt_tom::IEnumVARIANT_re **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_INVALIDARG;
-        *pp = new (std::nothrow) TomStoryEnum(ed, pos_);
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        tt_tom::IEnumVARIANT_re *z = nullptr;
+        if (!re_poke(pp, z)) return E_INVALIDARG;
+        auto *cl = new (std::nothrow) TomStoryEnum(ed, pos_);
+        if (!cl) return E_OUTOFMEMORY;
+        tt_tom::IEnumVARIANT_re *iface = cl;
+        if (!re_poke(pp, iface)) { cl->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
 };
 
@@ -7747,28 +7829,33 @@ struct TomStoryRanges final : tt::Com<TomStoryRanges, tt_tom::ITextStoryRanges_>
     }
     HRESULT WINAPI NewEnum(tt::IUnknown **ppunk) override
     {
-        if (!ppunk || !tt_mem_writable(ppunk, sizeof(*ppunk))) return E_INVALIDARG;
-        *ppunk = nullptr;
+        tt::IUnknown *z = nullptr;
+        if (!re_poke(ppunk, z)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         auto *en = new (std::nothrow) TomStoryEnum(ed);
-        *ppunk = static_cast<tt_tom::IEnumVARIANT_re *>(en);
-        return en ? S_OK : E_OUTOFMEMORY;
+        if (!en) return E_OUTOFMEMORY;
+        tt::IUnknown *iface = static_cast<tt_tom::IEnumVARIANT_re *>(en);
+        if (!re_poke(ppunk, iface)) { en->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
     HRESULT WINAPI Item(LONG index, tt_tom::ITextRange_ **ppRange) override
     {
-        if (!ppRange || !tt_mem_writable(ppRange, sizeof(*ppRange))) return E_INVALIDARG;
-        *ppRange = nullptr;
+        tt_tom::ITextRange_ *z = nullptr;
+        if (!re_poke(ppRange, z)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         if (index != 1) return E_INVALIDARG;
-        *ppRange = new (std::nothrow) TomRange(ed, false, 0, len(ed) + ((ed->text_mode & TM_RICHTEXT) ? 1 : 0));
-        return *ppRange ? S_OK : E_OUTOFMEMORY;
+        auto *rng = new (std::nothrow) TomRange(ed, false, 0, len(ed) + ((ed->text_mode & TM_RICHTEXT) ? 1 : 0));
+        if (!rng) return E_OUTOFMEMORY;
+        tt_tom::ITextRange_ *iface = rng;
+        if (!re_poke(ppRange, iface)) { rng->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
     HRESULT WINAPI GetCount(LONG *pCount) override
     {
         if (!pCount || !tt_mem_writable(pCount, sizeof(*pCount))) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
-        *pCount = 1;
-        return S_OK;
+        LONG one = 1;
+        return re_poke(pCount, one) ? S_OK : E_INVALIDARG;
     }
 };
 
@@ -7809,11 +7896,11 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         default: return (HRESULT)0x80020003u;
         }
     }
-    HRESULT WINAPI GetName(WCHAR **name) override { if (!name || !tt_mem_writable(name, sizeof *name)) return E_INVALIDARG; *name = nullptr; return ed ? S_OK : E_CO_RELEASED; }
+    HRESULT WINAPI GetName(WCHAR **name) override { WCHAR *z = nullptr; if (!re_poke(name, z)) return E_INVALIDARG; return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI GetSelection(tt_tom::ITextSelection_ **sel) override
     {
-        if (!sel || !tt_mem_writable(sel, sizeof *sel)) return E_INVALIDARG;
-        *sel = nullptr;
+        tt_tom::ITextSelection_ *z = nullptr;
+        if (!re_poke(sel, z)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         if (!ed->tom_sel) {
             ed->tom_sel = new (std::nothrow) TomRange(ed, true);
@@ -7822,24 +7909,24 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         auto *r = (TomRange *)ed->tom_sel;
         r->AddRef();
         tt_tom::ITextSelection_ *iface = static_cast<tt_tom::ITextSelection_ *>(r);
-        if (!tt_probe_poke_copy(sel, &iface, sizeof iface)) { r->Release(); return E_INVALIDARG; }
+        if (!re_poke(sel, iface)) { r->Release(); return E_INVALIDARG; }
         return S_OK;
     }
-    HRESULT WINAPI GetStoryCount(LONG *cnt) override { if (!cnt || !tt_mem_writable(cnt, sizeof *cnt)) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *cnt = 1; return S_OK; }
+    HRESULT WINAPI GetStoryCount(LONG *cnt) override { if (!cnt || !tt_mem_writable(cnt, sizeof *cnt)) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; LONG one = 1; return re_poke(cnt, one) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetStoryRanges(void **s) override
     {
-        if (!s || !tt_mem_writable(s, sizeof(*s))) return E_INVALIDARG;
-        *s = nullptr;
+        void *z = nullptr;
+        if (!re_poke(s, z)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         auto *sr = new (std::nothrow) TomStoryRanges(ed);
         if (!sr) return E_OUTOFMEMORY;
         void *iface = static_cast<tt_tom::ITextStoryRanges_ *>(sr);
-        if (!tt_probe_poke_copy(s, &iface, sizeof iface)) { sr->Release(); return E_INVALIDARG; }
+        if (!re_poke(s, iface)) { sr->Release(); return E_INVALIDARG; }
         return S_OK;
     }
-    HRESULT WINAPI GetSaved(LONG *val) override { if (!val || !tt_mem_writable(val, sizeof *val)) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *val = ed->modified ? 0 : -1; return S_OK; }
+    HRESULT WINAPI GetSaved(LONG *val) override { if (!val || !tt_mem_writable(val, sizeof *val)) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; LONG out = ed->modified ? 0 : -1; return re_poke(val, out) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetSaved(LONG val) override { if (!ed) return E_CO_RELEASED; ed->modified = (val == 0); return S_OK; }
-    HRESULT WINAPI GetDefaultTabStop(float *val) override { if (!val || !tt_mem_writable(val, sizeof *val)) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *val = def_tab; return S_OK; }
+    HRESULT WINAPI GetDefaultTabStop(float *val) override { if (!val || !tt_mem_writable(val, sizeof *val)) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; return re_poke(val, def_tab) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetDefaultTabStop(float val) override { if (!ed) return E_CO_RELEASED; if (!(val > 0.0f) || !std::isfinite(val)) return E_INVALIDARG; def_tab = val; return S_OK; }
     HRESULT WINAPI New() override { if (!ed) return E_CO_RELEASED; tt::CtlRef<re> pin = tom_pin(ed); tom_close_doc_file(ed); set_document(ed, doc(), false); if (ed) ed->modified = false; return S_OK; }
     HRESULT WINAPI Open(PROPVARIANT *var, LONG flags, LONG cp) override
@@ -7996,7 +8083,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         if (cnt && !tt_mem_writable(cnt, sizeof *cnt)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         ed->freeze_count++;
-        if (cnt) *cnt = ed->freeze_count;
+        if (cnt && !re_poke(cnt, ed->freeze_count)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI Unfreeze(LONG *cnt) override
@@ -8004,7 +8091,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         if (cnt && !tt_mem_writable(cnt, sizeof *cnt)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         if (ed->freeze_count > 0) ed->freeze_count--;
-        if (cnt) *cnt = ed->freeze_count;
+        if (cnt && !re_poke(cnt, ed->freeze_count)) return E_INVALIDARG;
         return ed->freeze_count == 0 ? S_OK : S_FALSE;
     }
     HRESULT WINAPI BeginEditCollection() override { return ed ? S_OK : E_CO_RELEASED; }
@@ -8014,6 +8101,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         if (prop && !tt_mem_writable(prop, sizeof *prop)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         tt::CtlRef<re> pin = tom_pin(ed);
+        LONG z = 0;
         if (cnt == 0 /* tomFalse */) {
             ed->undo_disabled = true;
             ed->undo_suspended = false;
@@ -8022,7 +8110,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
             ed->undo_fresh = false;
             re_ole_clear_undo(ed);
             ed->typing = false;
-            if (prop) *prop = 0;
+            if (prop && !re_poke(prop, z)) return E_INVALIDARG;
             return S_OK;
         }
         if (cnt == -1 /* tomTrue */) {
@@ -8031,19 +8119,19 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
                 if (!ed->undo_limit) ed->undo_limit = 100;
             }
             ed->last_undo_status = true;
-            if (prop) *prop = 0;
+            if (prop && !re_poke(prop, z)) return E_INVALIDARG;
             return S_FALSE;
         }
         if (cnt == -9999995 /* tomSuspend */) {
             if (!ed->undo_disabled) ed->undo_suspended = true;
-            if (prop) *prop = 0;
+            if (prop && !re_poke(prop, z)) return E_INVALIDARG;
             return S_FALSE;
         }
         if (cnt == -9999994 /* tomResume */) {
             ed->undo_suspended = false;
             ed->undo_disabled = false;
             if (!ed->undo_limit) ed->undo_limit = 100;
-            if (prop) *prop = 0;
+            if (prop && !re_poke(prop, z)) return E_INVALIDARG;
             return S_FALSE;
         }
         LONG done = 0;
@@ -8054,7 +8142,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
                 for (LONG i = 0; i < cnt && ed && !ed->undo.empty() && do_undo(ed, false); i++) done++;
             }
         }
-        if (prop) *prop = done;
+        if (prop && !re_poke(prop, done)) return E_INVALIDARG;
         return (cnt > 0 && done == cnt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Redo(LONG cnt, LONG *prop) override
@@ -8070,18 +8158,18 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
                 for (LONG i = 0; i < cnt && ed && !ed->redo.empty() && do_undo(ed, true); i++) done++;
             }
         }
-        if (prop) *prop = done;
+        if (prop && !re_poke(prop, done)) return E_INVALIDARG;
         return (cnt >= 0 && done == cnt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Range(LONG cp1, LONG cp2, tt_tom::ITextRange_ **range) override
     {
-        if (!range || !tt_mem_writable(range, sizeof *range)) return E_INVALIDARG;
-        *range = nullptr;
+        tt_tom::ITextRange_ *z = nullptr;
+        if (!re_poke(range, z)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         auto *r = new (std::nothrow) TomRange(ed, false, cp1, cp2);
         if (!r) return E_OUTOFMEMORY;
         tt_tom::ITextRange_ *iface = static_cast<tt_tom::ITextRange_ *>(r);
-        if (!tt_probe_poke_copy(range, &iface, sizeof iface)) { r->Release(); return E_INVALIDARG; }
+        if (!re_poke(range, iface)) { r->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI RangeFromPoint(LONG, LONG, tt_tom::ITextRange_ **range) override { return Range(0, 0, range); }
@@ -8112,26 +8200,30 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     HRESULT WINAPI SetEffectColor(LONG, DWORD) override { return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI GetEffectColor(LONG, DWORD *cr) override
     {
-        if (cr) { if (!tt_mem_writable(cr, sizeof *cr)) return E_INVALIDARG; *cr = 0; }
+        DWORD z = 0;
+        if (cr && !re_poke(cr, z)) return E_INVALIDARG;
         return ed ? S_OK : E_CO_RELEASED;
     }
     HRESULT WINAPI GetCaretType(LONG *t) override
     {
-        if (t) { if (!tt_mem_writable(t, sizeof *t)) return E_INVALIDARG; *t = 0; }
+        LONG z = 0;
+        if (t && !re_poke(t, z)) return E_INVALIDARG;
         return ed ? S_OK : E_CO_RELEASED;
     }
     HRESULT WINAPI SetCaretType(LONG) override { return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI GetImmContext(LONG *c) override
     {
-        if (c) { if (!tt_mem_writable(c, sizeof *c)) return E_INVALIDARG; *c = 0; }
+        LONG z = 0;
+        if (c && !re_poke(c, z)) return E_INVALIDARG;
         return ed ? S_OK : E_CO_RELEASED;
     }
     HRESULT WINAPI ReleaseImmContext(LONG) override { return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI GetPreferredFont(LONG, LONG, LONG, LONG, LONG cur_sz, WCHAR **b, LONG *pf, LONG *nsz) override
     {
-        if (b) { if (!tt_mem_writable(b, sizeof *b)) return E_INVALIDARG; *b = nullptr; }
-        if (pf) { if (!tt_mem_writable(pf, sizeof *pf)) return E_INVALIDARG; *pf = 0; }
-        if (nsz) { if (!tt_mem_writable(nsz, sizeof *nsz)) return E_INVALIDARG; *nsz = 0; }
+        WCHAR *zw = nullptr; LONG zl = 0;
+        if (b && !re_poke(b, zw)) return E_INVALIDARG;
+        if (pf && !re_poke(pf, zl)) return E_INVALIDARG;
+        if (nsz && !re_poke(nsz, zl)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         std::u16string face = interned(ed->def_cf.face);
         if (face.empty()) face = u"System";
@@ -8139,32 +8231,32 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         if (b) {
             bs = tt_SysAllocStringLen((const WCHAR *)face.data(), (UINT)face.size());
             if (!bs) return E_OUTOFMEMORY;
-            if (!tt_probe_poke_copy(b, &bs, sizeof bs)) { tt_SysFreeString(bs); return E_INVALIDARG; }
+            if (!re_poke(b, bs)) { tt_SysFreeString(bs); return E_INVALIDARG; }
         }
         LONG pitch = ed->def_cf.pitch;
         LONG sz = cur_sz > 0 ? cur_sz : (ed->def_cf.height / 20);
-        if (pf && !tt_probe_poke_copy(pf, &pitch, sizeof pitch)) {
-            if (bs) { WCHAR *z = nullptr; tt_probe_poke_copy(b, &z, sizeof z); tt_SysFreeString(bs); }
+        if (pf && !re_poke(pf, pitch)) {
+            if (bs) { (void)re_poke(b, zw); tt_SysFreeString(bs); }
             return E_INVALIDARG;
         }
-        if (nsz && !tt_probe_poke_copy(nsz, &sz, sizeof sz)) {
-            if (bs) { WCHAR *z = nullptr; tt_probe_poke_copy(b, &z, sizeof z); tt_SysFreeString(bs); }
+        if (nsz && !re_poke(nsz, sz)) {
+            if (bs) { (void)re_poke(b, zw); tt_SysFreeString(bs); }
             return E_INVALIDARG;
         }
         return S_OK;
     }
     HRESULT WINAPI GetNotificationMode(LONG *m) override
     {
-        if (m) { if (!tt_mem_writable(m, sizeof *m)) return E_INVALIDARG; *m = 0; }
+        LONG z = 0;
+        if (m && !re_poke(m, z)) return E_INVALIDARG;
         return ed ? S_OK : E_CO_RELEASED;
     }
     HRESULT WINAPI SetNotificationMode(LONG) override { return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI GetClientRect(LONG, LONG *l, LONG *t, LONG *r, LONG *b) override
     {
-        if ((l && !tt_mem_writable(l, sizeof *l)) || (t && !tt_mem_writable(t, sizeof *t)) ||
-            (r && !tt_mem_writable(r, sizeof *r)) || (b && !tt_mem_writable(b, sizeof *b)))
+        LONG z = 0;
+        if ((l && !re_poke(l, z)) || (t && !re_poke(t, z)) || (r && !re_poke(r, z)) || (b && !re_poke(b, z)))
             return E_INVALIDARG;
-        if (l) *l = 0; if (t) *t = 0; if (r) *r = 0; if (b) *b = 0;
         return ed ? S_OK : E_CO_RELEASED;
     }
     HRESULT WINAPI GetSelectionEx(tt_tom::ITextSelection_ **sel) override { return GetSelection(sel); }
@@ -8172,18 +8264,20 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     {
         if (!h || !tt_mem_writable(h, sizeof *h)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
-        *h = (LONG)(INT_PTR)ed->hwnd;
-        return S_OK;
+        LONG out = (LONG)(INT_PTR)ed->hwnd;
+        return re_poke(h, out) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetFEFlags(LONG *f) override
     {
-        if (f) { if (!tt_mem_writable(f, sizeof *f)) return E_INVALIDARG; *f = 0; }
+        LONG z = 0;
+        if (f && !re_poke(f, z)) return E_INVALIDARG;
         return ed ? S_OK : E_CO_RELEASED;
     }
     HRESULT WINAPI UpdateWindow() override { return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI CheckTextLimit(LONG, LONG *ex) override
     {
-        if (ex) { if (!tt_mem_writable(ex, sizeof *ex)) return E_INVALIDARG; *ex = 0; }
+        LONG z = 0;
+        if (ex && !re_poke(ex, z)) return E_INVALIDARG;
         return ed ? S_OK : E_CO_RELEASED;
     }
     HRESULT WINAPI IMEInProgress(LONG) override { return ed ? S_OK : E_CO_RELEASED; }
@@ -8200,12 +8294,14 @@ ULONG WINAPI ole_addref(re_IRichEditOle *iface) { return re_outer_addref(iface->
 ULONG WINAPI ole_release(re_IRichEditOle *iface) { return re_outer_release(iface->outer); }
 HRESULT WINAPI ole_GetClientSite(re_IRichEditOle *iface, void **pp)
 {
-    if (!pp) return E_POINTER;
-    *pp = nullptr;
+    void *z = nullptr;
+    if (!re_poke(pp, z)) return E_POINTER;
     if (!iface->ed) return E_CO_RELEASED;
     auto *cs = new (std::nothrow) ClientSite(iface->ed);
-    *pp = static_cast<tt_tom::IOleClientSite_ *>(cs);
-    return cs ? S_OK : E_OUTOFMEMORY;
+    if (!cs) return E_OUTOFMEMORY;
+    void *res = static_cast<tt_tom::IOleClientSite_ *>(cs);
+    if (!re_poke(pp, res)) { cs->Release(); return E_POINTER; }
+    return S_OK;
 }
 LONG WINAPI ole_GetObjectCount(re_IRichEditOle *iface) { return iface->ed ? (LONG)iface->ed->ole_objs.size() : 0; }
 LONG WINAPI ole_GetLinkCount(re_IRichEditOle *iface)
@@ -8217,10 +8313,10 @@ LONG WINAPI ole_GetLinkCount(re_IRichEditOle *iface)
 }
 HRESULT WINAPI ole_GetObject(re_IRichEditOle *iface, LONG iob, void *p, DWORD flags)
 {
-    if (!p || !tt_mem_readable(p, sizeof(tt_tom::REOBJECT_)) || !tt_mem_writable(p, sizeof(tt_tom::REOBJECT_)))
-        return E_INVALIDARG;
     tt_tom::REOBJECT_ in_reo = {};
-    memcpy(&in_reo, p, sizeof(in_reo));
+    if (!p || !tt_mem_readable(p, sizeof(tt_tom::REOBJECT_)) || !tt_mem_writable(p, sizeof(tt_tom::REOBJECT_)) ||
+        !tt_probe_peek_copy(&in_reo, p, sizeof(in_reo)))
+        return E_INVALIDARG;
     if (in_reo.cbStruct != sizeof(tt_tom::REOBJECT_)) return E_INVALIDARG;
     re *e = iface->ed;
     if (!e || e->dead) return E_CO_RELEASED;
@@ -8293,9 +8389,8 @@ HRESULT WINAPI ole_GetObject(re_IRichEditOle *iface, LONG iob, void *p, DWORD fl
 }
 HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
 {
-    if (!p || !tt_mem_readable(p, sizeof(tt_tom::REOBJECT_))) return E_INVALIDARG;
     tt_tom::REOBJECT_ reo = {};
-    memcpy(&reo, p, sizeof(reo));
+    if (!p || !tt_mem_readable(p, sizeof(tt_tom::REOBJECT_)) || !tt_probe_peek_copy(&reo, p, sizeof(reo))) return E_INVALIDARG;
     if (reo.cbStruct != sizeof(tt_tom::REOBJECT_)) return E_INVALIDARG;
     re *e = iface->ed;
     if (!e || e->dead) return E_CO_RELEASED;
@@ -8439,20 +8534,19 @@ HRESULT WINAPI ole_ConvertObject(re_IRichEditOle *iface, LONG iob, const GUID *c
     }
     if (idx < 0 || (size_t)idx >= e->ole_objs.size() || !e->ole_objs[(size_t)idx]) return E_INVALIDARG;
     GUID ng{};
-    memcpy(&ng, clsidNew, sizeof(GUID));
+    if (!tt_probe_peek_copy(&ng, clsidNew, sizeof(GUID))) return E_INVALIDARG;
     e->ole_objs[(size_t)idx]->item.clsid = ng;
     e->modified = true;
     return S_OK;
 }
 HRESULT WINAPI ole_ActivateAs(re_IRichEditOle *iface, const GUID *clsidOld, const GUID *clsidNew)
 {
-    if (!clsidOld || !clsidNew || !tt_mem_readable(clsidOld, sizeof(GUID)) || !tt_mem_readable(clsidNew, sizeof(GUID)))
+    GUID og{}, ng{};
+    if (!clsidOld || !clsidNew || !tt_mem_readable(clsidOld, sizeof(GUID)) || !tt_mem_readable(clsidNew, sizeof(GUID)) ||
+        !tt_probe_peek_copy(&og, clsidOld, sizeof(GUID)) || !tt_probe_peek_copy(&ng, clsidNew, sizeof(GUID)))
         return E_INVALIDARG;
     re *e = iface ? iface->ed : nullptr;
     if (!e) return E_CO_RELEASED;
-    GUID og{}, ng{};
-    memcpy(&og, clsidOld, sizeof(GUID));
-    memcpy(&ng, clsidNew, sizeof(GUID));
     for (re_ole_entry *en : e->ole_objs) {
         if (en && en->item.clsid == og) {
             en->item.clsid = ng;
@@ -8476,8 +8570,8 @@ struct ReEnumFormatEtc final : tt::Com<ReEnumFormatEtc, tt_tom::IEnumFORMATETC_>
     {
         if (celt > 1 && !fetched) return E_INVALIDARG;
         if (fetched) {
-            if (!tt_mem_writable(fetched, sizeof(*fetched))) return E_INVALIDARG;
-            *fetched = 0;
+            ULONG z = 0;
+            if (!re_poke(fetched, z)) return E_INVALIDARG;
         }
         if (celt) {
             size_t bytes = 0;
@@ -8485,8 +8579,11 @@ struct ReEnumFormatEtc final : tt::Com<ReEnumFormatEtc, tt_tom::IEnumFORMATETC_>
                 return E_INVALIDARG;
         }
         ULONG n = 0;
-        while (n < celt && pos < fmts.size()) rgelt[n++] = fmts[pos++];
-        if (fetched) *fetched = n;
+        while (n < celt && pos < fmts.size()) {
+            if (!re_poke(rgelt + n, fmts[pos])) return E_INVALIDARG;
+            n++; pos++;
+        }
+        if (fetched) (void)re_poke(fetched, n);
         return n == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -8498,11 +8595,13 @@ struct ReEnumFormatEtc final : tt::Com<ReEnumFormatEtc, tt_tom::IEnumFORMATETC_>
     HRESULT WINAPI Reset() override { pos = 0; return S_OK; }
     HRESULT WINAPI Clone(tt_tom::IEnumFORMATETC_ **out) override
     {
-        if (!out) return E_INVALIDARG;
+        tt_tom::IEnumFORMATETC_ *z = nullptr;
+        if (!re_poke(out, z)) return E_INVALIDARG;
         auto *c = new (std::nothrow) ReEnumFormatEtc();
-        if (!c) { *out = nullptr; return E_OUTOFMEMORY; }
+        if (!c) return E_OUTOFMEMORY;
         c->fmts = fmts; c->pos = pos;
-        *out = c;
+        tt_tom::IEnumFORMATETC_ *iface = c;
+        if (!re_poke(out, iface)) { c->Release(); return E_INVALIDARG; }
         return S_OK;
     }
 };
@@ -8514,26 +8613,30 @@ struct ReDataObject final : tt::Com<ReDataObject, tt_tom::IDataObject_> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &tt_tom::IID_IDataObject_ }); }
     HRESULT check_fmt(const tt_tom::FORMATETC_ *f) const
     {
-        if (!f || !tt_mem_readable(f, sizeof(*f))) return E_INVALIDARG;
-        if (f->dwAspect != 1 /* DVASPECT_CONTENT */) return (HRESULT)0x8004006B /* DV_E_DVASPECT */;
-        if (f->lindex != -1) return (HRESULT)0x80040068 /* DV_E_LINDEX */;
-        if (!(f->tymed & 1 /* TYMED_HGLOBAL */)) return (HRESULT)0x80040069 /* DV_E_TYMED */;
-        if (f->cfFormat == 13 /* CF_UNICODETEXT */ || f->cfFormat == 1 /* CF_TEXT */ || (cf_rtf && f->cfFormat == (WORD)cf_rtf))
+        tt_tom::FORMATETC_ fl{};
+        if (!re_peek(f, &fl)) return E_INVALIDARG;
+        if (fl.dwAspect != 1 /* DVASPECT_CONTENT */) return (HRESULT)0x8004006B /* DV_E_DVASPECT */;
+        if (fl.lindex != -1) return (HRESULT)0x80040068 /* DV_E_LINDEX */;
+        if (!(fl.tymed & 1 /* TYMED_HGLOBAL */)) return (HRESULT)0x80040069 /* DV_E_TYMED */;
+        if (fl.cfFormat == 13 /* CF_UNICODETEXT */ || fl.cfFormat == 1 /* CF_TEXT */ || (cf_rtf && fl.cfFormat == (WORD)cf_rtf))
             return S_OK;
         return (HRESULT)0x80040064 /* DV_E_FORMATETC */;
     }
     HRESULT WINAPI GetData(tt_tom::FORMATETC_ *f, tt_tom::STGMEDIUM_ *m) override
     {
-        if (!f || !m || !tt_mem_readable(f, sizeof(*f)) || !tt_mem_writable(m, sizeof(*m))) return E_INVALIDARG;
-        memset(m, 0, sizeof(*m));
-        HRESULT hr = check_fmt(f);
+        tt_tom::FORMATETC_ fl{};
+        tt_tom::STGMEDIUM_ zm{};
+        if (!f || !m || !tt_mem_readable(f, sizeof(*f)) || !tt_mem_writable(m, sizeof(*m)) ||
+            !tt_probe_peek_copy(&fl, f, sizeof(fl)) || !tt_probe_poke_copy(m, &zm, sizeof(zm)))
+            return E_INVALIDARG;
+        HRESULT hr = check_fmt(&fl);
         if (hr < 0) return hr;
         const void *src = nullptr;
         size_t sz = 0;
-        if (f->cfFormat == 13) {
+        if (fl.cfFormat == 13) {
             src = utext.c_str();
             if (!tt::checked_mul(utext.size() + 1, (size_t)2, &sz)) return E_OUTOFMEMORY;
-        } else if (f->cfFormat == 1) {
+        } else if (fl.cfFormat == 1) {
             src = atext.c_str();
             sz = atext.size() + 1;
         } else {
@@ -8546,67 +8649,76 @@ struct ReDataObject final : tt::Com<ReDataObject, tt_tom::IDataObject_> {
         if (!p) { tt_GlobalFree(g); return E_OUTOFMEMORY; }
         memcpy(p, src, sz);
         tt_GlobalUnlock(g);
-        m->tymed = 1 /* TYMED_HGLOBAL */;
-        m->h = g;
-        m->pUnkForRelease = nullptr;
+        tt_tom::STGMEDIUM_ out_m{};
+        out_m.tymed = 1 /* TYMED_HGLOBAL */;
+        out_m.h = g;
+        out_m.pUnkForRelease = nullptr;
+        if (!tt_probe_poke_copy(m, &out_m, sizeof(out_m))) { tt_GlobalFree(g); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI GetDataHere(tt_tom::FORMATETC_ *f, tt_tom::STGMEDIUM_ *m) override
     {
-        if (!f || !m || !tt_mem_readable(f, sizeof(*f)) || !tt_mem_writable(m, sizeof(*m))) return E_INVALIDARG;
-        if (m->tymed != 1 /* TYMED_HGLOBAL */) return (HRESULT)0x80040069 /* DV_E_TYMED */;
-        if (!m->h) return E_INVALIDARG;
-        HRESULT hr = check_fmt(f);
+        tt_tom::FORMATETC_ fl{};
+        tt_tom::STGMEDIUM_ ml{};
+        if (!f || !m || !tt_mem_readable(f, sizeof(*f)) || !tt_mem_writable(m, sizeof(*m)) ||
+            !tt_probe_peek_copy(&fl, f, sizeof(fl)) || !tt_probe_peek_copy(&ml, m, sizeof(ml)))
+            return E_INVALIDARG;
+        if (ml.tymed != 1 /* TYMED_HGLOBAL */) return (HRESULT)0x80040069 /* DV_E_TYMED */;
+        if (!ml.h) return E_INVALIDARG;
+        HRESULT hr = check_fmt(&fl);
         if (hr < 0) return hr;
         const void *src = nullptr;
         size_t sz = 0;
-        if (f->cfFormat == 13) {
+        if (fl.cfFormat == 13) {
             src = utext.c_str();
             if (!tt::checked_mul(utext.size() + 1, (size_t)2, &sz)) return E_OUTOFMEMORY;
-        } else if (f->cfFormat == 1) {
+        } else if (fl.cfFormat == 1) {
             src = atext.c_str();
             sz = atext.size() + 1;
         } else {
             src = rtf.c_str();
             sz = rtf.size() + 1;
         }
-        SIZE_T dst_sz = tt_GlobalSize(m->h);
+        SIZE_T dst_sz = tt_GlobalSize(ml.h);
         if (dst_sz < sz) {
             UI("kernel32", GlobalReAlloc, HANDLE (WINAPI *)(HANDLE, SIZE_T, UINT));
-            HANDLE nh = GlobalReAlloc_ ? GlobalReAlloc_(m->h, sz, 2 /* GMEM_MOVEABLE */) : nullptr;
+            HANDLE nh = GlobalReAlloc_ ? GlobalReAlloc_(ml.h, sz, 2 /* GMEM_MOVEABLE */) : nullptr;
             if (!nh) return (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */;
-            m->h = nh;
-            dst_sz = tt_GlobalSize(m->h);
+            ml.h = nh;
+            if (!tt_probe_poke_copy(m, &ml, sizeof(ml))) return E_INVALIDARG;
+            dst_sz = tt_GlobalSize(ml.h);
         }
-        void *p = tt_GlobalLock(m->h);
+        void *p = tt_GlobalLock(ml.h);
         if (!p || dst_sz < sz) {
-            if (p) tt_GlobalUnlock(m->h);
+            if (p) tt_GlobalUnlock(ml.h);
             return (HRESULT)0x80030070;
         }
         memcpy(p, src, sz);
-        tt_GlobalUnlock(m->h);
+        tt_GlobalUnlock(ml.h);
         return S_OK;
     }
     HRESULT WINAPI QueryGetData(tt_tom::FORMATETC_ *f) override { return check_fmt(f); }
     HRESULT WINAPI GetCanonicalFormatEtc(tt_tom::FORMATETC_ *in, tt_tom::FORMATETC_ *out) override
     {
-        if (!in || !out || !tt_mem_readable(in, sizeof(*in)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = *in;
-        out->ptd = nullptr;
+        tt_tom::FORMATETC_ fl{};
+        if (!re_peek(in, &fl)) return E_INVALIDARG;
+        fl.ptd = nullptr;
+        if (!re_poke(out, fl)) return E_INVALIDARG;
         return (HRESULT)0x00040130 /* DATA_S_SAMEFORMATETC */;
     }
     HRESULT WINAPI SetData(tt_tom::FORMATETC_ *, tt_tom::STGMEDIUM_ *, BOOL) override { return E_NOTIMPL; }
     HRESULT WINAPI EnumFormatEtc(DWORD dir, tt_tom::IEnumFORMATETC_ **out) override
     {
-        if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        tt_tom::IEnumFORMATETC_ *z = nullptr;
+        if (!re_poke(out, z)) return E_INVALIDARG;
         if (dir != 1 /* DATADIR_GET */) return E_NOTIMPL;
         auto *en = new (std::nothrow) ReEnumFormatEtc();
         if (!en) return E_OUTOFMEMORY;
         en->fmts.push_back({ 13, nullptr, 1, -1, 1 });
         en->fmts.push_back({ 1, nullptr, 1, -1, 1 });
         if (cf_rtf) en->fmts.push_back({ (WORD)cf_rtf, nullptr, 1, -1, 1 });
-        *out = en;
+        tt_tom::IEnumFORMATETC_ *iface = en;
+        if (!re_poke(out, iface)) { en->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI DAdvise(tt_tom::FORMATETC_ *, DWORD, void *, DWORD *) override { return (HRESULT)0x80040003 /* OLE_E_ADVISENOTSUPPORTED */; }
@@ -8616,9 +8728,10 @@ struct ReDataObject final : tt::Com<ReDataObject, tt_tom::IDataObject_> {
 
 HRESULT WINAPI ole_GetClipboardData(re_IRichEditOle *iface, CHARRANGE_ *chrg, DWORD reco, void **pp)
 {
-    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_INVALIDARG;
-    *pp = nullptr;
-    if (chrg && !tt_mem_readable(chrg, sizeof(*chrg))) return E_INVALIDARG;
+    void *z = nullptr;
+    if (!re_poke(pp, z)) return E_INVALIDARG;
+    CHARRANGE_ cr_snap{};
+    if (chrg && !re_peek(chrg, &cr_snap)) return E_INVALIDARG;
     re *e = iface->ed;
     if (!e || e->dead) return E_CO_RELEASED;
     ReOuterPin outer_pin(iface->outer);
@@ -8627,8 +8740,8 @@ HRESULT WINAPI ole_GetClipboardData(re_IRichEditOle *iface, CHARRANGE_ *chrg, DW
     int n = len(e);
     int lo, hi;
     if (chrg) {
-        lo = chrg->cpMin < 0 ? 0 : std::min((int)chrg->cpMin, n);
-        hi = chrg->cpMax < 0 ? n : std::min((int)chrg->cpMax, n);
+        lo = cr_snap.cpMin < 0 ? 0 : std::min((int)cr_snap.cpMin, n);
+        hi = cr_snap.cpMax < 0 ? n : std::min((int)cr_snap.cpMax, n);
         if (lo > hi) std::swap(lo, hi);
     } else {
         lo = std::min(sel_lo(e), n);
@@ -8787,18 +8900,22 @@ struct re_ole_host {
     LONG ref;
 };
 re_ole_host *host_from_unk(re_IUnknown *u) { return (re_ole_host *)((char *)u - offsetof(re_ole_host, unk)); }
+ULONG WINAPI host_release(re_IUnknown *iface);
 HRESULT WINAPI host_qi(re_IUnknown *iface, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
-    if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    void *z = nullptr;
+    if (!re_poke(out, z)) return E_POINTER;
+    GUID g{};
+    if (!re_peek(iid, &g)) return E_INVALIDARG;
     re_ole_host *h = host_from_unk(iface);
-    if (guid_eq(iid, &re_IID_IUnknown)) *out = &h->unk;
-    else if (guid_eq(iid, &exp_IID_IRichEditOle)) *out = &h->ole_iface;
-    else if (guid_eq(iid, &tt_tom::IID_ITextDocument) || guid_eq(iid, &tt_tom::IID_ITextDocument2Old) || guid_eq(iid, &tt_tom::IID_IDispatch))
-        *out = h->doc_iface;
+    void *res = nullptr;
+    if (guid_eq(&g, &re_IID_IUnknown)) res = &h->unk;
+    else if (guid_eq(&g, &exp_IID_IRichEditOle)) res = &h->ole_iface;
+    else if (guid_eq(&g, &tt_tom::IID_ITextDocument) || guid_eq(&g, &tt_tom::IID_ITextDocument2Old) || guid_eq(&g, &tt_tom::IID_IDispatch))
+        res = h->doc_iface;
     else return E_NOINTERFACE;
     __atomic_add_fetch(&h->ref, 1, __ATOMIC_RELAXED);
+    if (!re_poke(out, res)) { host_release(&h->unk); return E_POINTER; }
     return S_OK;
 }
 ULONG WINAPI host_addref(re_IUnknown *iface)
@@ -8825,8 +8942,8 @@ const re_IUnknownVtbl host_unk_vtbl = { host_qi, host_addref, host_release };
 
 LRESULT re_get_ole_interface(re *e, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return 0;
-    *out = nullptr;
+    void *z = nullptr;
+    if (!re_poke(out, z)) return 0;
     if (!e) return 0;
     if (!e->ole_host) {
         auto *h = new (std::nothrow) re_ole_host();
@@ -8843,7 +8960,8 @@ LRESULT re_get_ole_interface(re *e, void **out)
     }
     auto *h = (re_ole_host *)e->ole_host;
     h->unk.lpVtbl->AddRef(&h->unk);
-    *out = &h->ole_iface;
+    void *res = &h->ole_iface;
+    if (!re_poke(out, res)) { h->unk.lpVtbl->Release(&h->unk); return 0; }
     return 1;
 }
 
@@ -8927,8 +9045,8 @@ LRESULT re_selection_type(re *e)
 /* exports: windowless ITextServices, window procedures, and IIDs */
 static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return (LONG)0x80070057; /* E_INVALIDARG */
-    *out = nullptr;
+    void *null_p = nullptr;
+    if (!re_poke(out, null_p)) return (LONG)0x80070057; /* E_INVALIDARG */
     if (!host) return (LONG)0x80004003; /* E_POINTER */
     void *hvt = nullptr;
     if (!tt_peek_ptr(host, &hvt) || !hvt || !tt_mem_readable(hvt, sizeof(re_IUnknownVtbl))) return (LONG)0x80070057; /* E_INVALIDARG */
@@ -8966,9 +9084,10 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
         uint32_t cb = 0;
         if (hr == 0 && hcf && tt_peek_u32(hcf, &cb) && cf_size_ok(cb) && tt_mem_readable(hcf, cb)) {
             alignas(8) uint8_t cf_snap[sizeof(CHARFORMAT2W_)] = {};
-            memcpy(cf_snap, hcf, cb);
-            ((CHARFORMAT_HEAD *)cf_snap)->cbSize = cb;
-            cf_apply(s->editor.def_cf, cf_snap);
+            if (tt_probe_peek_copy(cf_snap, hcf, cb)) {
+                ((CHARFORMAT_HEAD *)cf_snap)->cbSize = cb;
+                cf_apply(s->editor.def_cf, cf_snap);
+            }
         }
     }
     s->editor.d = doc();
@@ -8995,7 +9114,7 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
     }
     ts_sync_host_rect(s, nullptr);
     void *unk_out = &s->inner_unk;
-    if (!tt_poke_copy(out, &unk_out, sizeof unk_out)) {
+    if (!re_poke(out, unk_out)) {
         ts_undo.end();
         ts_inner_release(&s->inner_unk);
         return (LONG)0x80004003; /* E_POINTER */
@@ -9009,9 +9128,10 @@ static WINAPI LRESULT tt_RichEdit10ANSIWndProc(HWND h, UINT m, WPARAM wp, LPARAM
 static WINAPI LRESULT tt_RichEditWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re50_proc(h, m, wp, lp); }
 static WINAPI LONG tt_DllGetVersion(DWORD *info)
 {
-    if (!info || !tt_mem_writable(info, 20) || info[0] < 20) return (LONG)0x80070057;
-    info[1] = 5; info[2] = 31; info[3] = 0; info[4] = 2;   /* 5.31, DLLVER_PLATFORM_NT */
-    return 0;
+    DWORD cb = 0;
+    if (!info || !tt_mem_writable(info, 20) || !tt_probe_peek_copy(&cb, info, sizeof(cb)) || cb < 20) return (LONG)0x80070057;
+    DWORD out[4] = { 5, 31, 0, 2 };   /* 5.31, DLLVER_PLATFORM_NT */
+    return tt_probe_poke_copy(info + 1, out, sizeof(out)) ? 0 : (LONG)0x80070057;
 }
 
 /* ---- msftedit Win10/11 exports (17) ---- */
@@ -9034,9 +9154,10 @@ static WINAPI LONG tt_ShutdownTextServices(void *pTextServices)
 {
     if (!pTextServices || !tt_probe_com_slots(pTextServices, { 2 }, false)) return (LONG)0x80070057;
     void *vt = nullptr;
-    memcpy(&vt, pTextServices, sizeof(void *));
     void *fn = nullptr;
-    memcpy(&fn, (const uint8_t *)vt + 2 * sizeof(void *), sizeof(void *));
+    if (!tt_probe_peek_copy(&vt, pTextServices, sizeof(void *)) || !vt ||
+        !tt_probe_peek_copy(&fn, (const uint8_t *)vt + 2 * sizeof(void *), sizeof(void *)) || !fn)
+        return (LONG)0x80070057;
     using rel_t = ULONG (WINAPI *)(void *);
     { tt::AppCall app; ((rel_t)fn)(pTextServices); }
     return 0;
@@ -9045,8 +9166,8 @@ static WINAPI LONG tt_ShutdownTextServices(void *pTextServices)
 static WINAPI LONG tt_msftedit_DllGetActivationFactory(void *activatableClassId, void **factory)
 {
     (void)activatableClassId;
-    if (!factory || !tt_mem_writable(factory, sizeof *factory)) return (LONG)0x80004003;
-    *factory = nullptr;
+    void *null_p = nullptr;
+    if (!re_poke(factory, null_p)) return (LONG)0x80004003;
     return (LONG)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
 }
 
@@ -9082,7 +9203,7 @@ static WINAPI DWORD tt_GetMathAlphanumericCode(DWORD ch_trail, WCHAR *pch)
     else if (cp >= 0x1D468u && cp < 0x1D482u) { out = (WCHAR)('A' + (cp - 0x1D468u)); code = 3; }
     else if (cp >= 0x1D482u && cp < 0x1D49Cu) { out = (WCHAR)('a' + (cp - 0x1D482u)); code = 3; }
     else if (cp >= 0x1D7CEu && cp <= 0x1D7D7u) { out = (WCHAR)('0' + (cp - 0x1D7CEu)); code = 1; }
-    if (pch && tt_mem_writable(pch, sizeof *pch)) *pch = out;
+    if (pch) (void)re_poke(pch, out);
     return code;
 }
 static WINAPI LONG tt_MathBuildUp(void *range, void *strs, LONG flags)

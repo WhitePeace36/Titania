@@ -22257,3 +22257,9 @@ src/gdi_text.cpp                      ^test_h45_p0_gdip_gditext_1440\b
 src/gdiplus_draw.cpp                  ^test_h45_p0_gdip_gditext_1440\b
 src/gdiplus_image.cpp                 ^test_h45_p0_gdip_gditext_1440\b
 tests/test_h45_p0_gdip_gditext_1440.c ^test_h45_p0_gdip_gditext_1440\b
+# test_h46_p1_av09_com06_1440: Bug Hunt 46 P1 H46-AV-09 & H46-COM-06 (advapi32_etw_elf_reg, richedit, p2_web_ext, usrmarshal)
+src/advapi32_etw_elf_reg.cpp          ^test_h46_p1_av09_com06_1440\b
+src/richedit.cpp                      ^test_h46_p1_av09_com06_1440\b
+src/p2_web_ext.cpp                    ^test_h46_p1_av09_com06_1440\b
+src/usrmarshal.cpp                    ^test_h46_p1_av09_com06_1440\b
+tests/test_h46_p1_av09_com06_1440.c   ^test_h46_p1_av09_com06_1440\b

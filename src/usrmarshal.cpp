@@ -540,12 +540,65 @@ static void recinfo_unmarshal_w(ULONG *flags, Wire &w, IRecordInfo **out)
 struct RecFieldList {
     std::vector<BSTR> names;
     std::vector<VARIANT> vals;
+    void drain_vals()
+    {
+        while (!vals.empty()) {
+            VARIANT tmp = vals.back();
+            vals.pop_back();
+            tt_VariantClear(&tmp);
+        }
+    }
+    void drain_names()
+    {
+        while (!names.empty()) {
+            BSTR b = names.back();
+            names.pop_back();
+            if (b) tt_SysFreeString(b);
+        }
+    }
     ~RecFieldList()
     {
-        for (VARIANT &v : vals) tt_VariantClear(&v);
-        for (BSTR b : names) if (b) tt_SysFreeString(b);
+        if (!tt_unwind_ending) drain_vals();
+        drain_names();
     }
 };
+
+static void drop_rec_field_list(void *p)
+{
+    auto *fl = static_cast<RecFieldList *>(p);
+    if (!fl) return;
+    if (!tt_unwind_ending && !fl->vals.empty()) {
+        tt::UnwindUndo rearm(fl, drop_rec_field_list, false);
+        fl->drain_vals();
+        rearm.end();
+    }
+    fl->drain_names();
+    delete fl;
+}
+
+struct RecFieldPair {
+    BSTR name = nullptr;
+    VARIANT val{};
+};
+
+static void drop_rec_field_pair(void *p)
+{
+    auto *q = static_cast<RecFieldPair *>(p);
+    if (!q) return;
+    if (!tt_unwind_ending && q->val.vt != VT_EMPTY) {
+        tt::UnwindUndo rearm(q, drop_rec_field_pair, false);
+        VARIANT tmp = q->val;
+        tt_VariantInit(&q->val);
+        tt_VariantClear(&tmp);
+        rearm.end();
+    }
+    if (q->name) {
+        BSTR nm = q->name;
+        q->name = nullptr;
+        tt_SysFreeString(nm);
+    }
+    tt_heap_free(q);
+}
 
 static bool record_extract_fields(IRecordInfo *ri, void *rec, RecFieldList &out)
 {
@@ -579,7 +632,7 @@ static ULONG record_payload_size(ULONG *flags, ULONG start, IRecordInfo *ri, voi
     if (rec_size && !tt_mem_readable(rec, rec_size)) { *err = STATUS_ACCESS_VIOLATION_; return size; }
     auto *fl = new (std::nothrow) RecFieldList();
     if (!fl) { *err = RPC_X_NO_MEMORY; return size; }
-    tt::UnwindUndo fl_u(fl, [](void *p) { delete static_cast<RecFieldList *>(p); }, false);
+    tt::UnwindUndo fl_u(fl, drop_rec_field_list, false);
     if (record_extract_fields(ri, rec, *fl)) {
         size = add_len_checked(size, 4, err);   /* field count */
         for (size_t i = 0; i < fl->names.size() && !*err; i++) {
@@ -589,6 +642,8 @@ static ULONG record_payload_size(ULONG *flags, ULONG start, IRecordInfo *ri, voi
     } else {
         size = add_len_checked(size, 4ull + (uint64_t)rec_size, err);
     }
+    fl->drain_vals();
+    fl->drain_names();
     fl_u.end();
     delete fl;
     return size;
@@ -603,7 +658,7 @@ static void record_payload_marshal(ULONG *flags, WireWrite &ww, IRecordInfo *ri,
     if (rec_size && !tt_mem_readable(rec, rec_size)) { ww.fail(STATUS_ACCESS_VIOLATION_); return; }
     auto *fl = new (std::nothrow) RecFieldList();
     if (!fl) { ww.fail(RPC_X_NO_MEMORY); return; }
-    tt::UnwindUndo fl_u(fl, [](void *p) { delete static_cast<RecFieldList *>(p); }, false);
+    tt::UnwindUndo fl_u(fl, drop_rec_field_list, false);
     if (record_extract_fields(ri, rec, *fl)) {
         if (ww.put<DWORD>(1u) && ww.put<DWORD>((DWORD)fl->names.size())) {
             ww.depth++;
@@ -617,6 +672,8 @@ static void record_payload_marshal(ULONG *flags, WireWrite &ww, IRecordInfo *ri,
         if (ww.put<DWORD>(2u) && ww.put<DWORD>(rec_size))
             ww.write(rec, rec_size);
     }
+    fl->drain_vals();
+    fl->drain_names();
     fl_u.end();
     delete fl;
 }
@@ -629,15 +686,10 @@ static void record_payload_unmarshal_into(ULONG *flags, Wire &w, IRecordInfo *ri
         if (!tt_probe_com_slots(ri, { 12 })) { w.fail(RPC_X_BAD_STUB_DATA); return; }
         w.depth++;
         for (DWORD i = 0; i < nf && !w.failed; i++) {
-            struct FieldPair { BSTR name = nullptr; VARIANT val{}; } *fp = new (std::nothrow) FieldPair();
+            auto *fp = static_cast<RecFieldPair *>(tt_heap_alloc(sizeof(RecFieldPair), true));
             if (!fp) { w.fail(RPC_X_NO_MEMORY); break; }
             tt_VariantInit(&fp->val);
-            tt::UnwindUndo fp_u(fp, [](void *p) {
-                auto *q = static_cast<FieldPair *>(p);
-                tt_VariantClear(&q->val);
-                if (q->name) tt_SysFreeString(q->name);
-                delete q;
-            }, false);
+            tt::UnwindUndo fp_u(fp, drop_rec_field_pair, false);
             bstr_unmarshal_w(w, &fp->name);
             if (!w.failed) variant_unmarshal_w(flags, w, &fp->val);
             if (!w.failed) {
@@ -645,10 +697,18 @@ static void record_payload_unmarshal_into(ULONG *flags, Wire &w, IRecordInfo *ri
                 { tt::AppCall app; phr = ri->PutField(4 /* INVOKE_PROPERTYPUT */, dst_rec, fp->name, &fp->val); }
                 if (phr < 0) w.fail((DWORD)phr);
             }
+            if (fp->val.vt != VT_EMPTY) {
+                VARIANT tmp = fp->val;
+                tt_VariantInit(&fp->val);
+                tt_VariantClear(&tmp);
+            }
+            if (fp->name) {
+                BSTR nm = fp->name;
+                fp->name = nullptr;
+                tt_SysFreeString(nm);
+            }
             fp_u.end();
-            tt_VariantClear(&fp->val);
-            if (fp->name) tt_SysFreeString(fp->name);
-            delete fp;
+            tt_heap_free(fp);
         }
         w.depth--;
     } else if (pmode == 2u) {
@@ -1514,8 +1574,43 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
                 }
                 alloc_byref = true;
             }
-            struct ByrefRecGuard { IRecordInfo *ri; void *rec; bool active; tt::IUnknown *old_ri; };
-            auto *brg = new (std::nothrow) ByrefRecGuard{ ri, dst_rec, alloc_byref, reused_byref ? nullptr : old_ri };
+            struct ByrefRecGuard {
+                IRecordInfo *ri; void *rec; bool active; bool taken; tt::IUnknown *old_ri;
+                static void drop(void *p)
+                {
+                    auto *g = static_cast<ByrefRecGuard *>(p);
+                    if (!g) return;
+                    if (g->active && g->rec) {
+                        g->active = false;
+                        if (byref_take(g->rec)) g->taken = true;
+                        else g->rec = nullptr;
+                    }
+                    if (g->taken && g->rec) {
+                        if (g->ri && !tt_unwind_ending) {
+                            IRecordInfo *clear_ri = g->ri;
+                            g->ri = nullptr;
+                            tt::UnwindUndo rearm(g, drop, false);
+                            if (tt_probe_com_slots(clear_ri, { 4 })) { tt::AppCall app; clear_ri->RecordClear(g->rec); }
+                            rearm.end();
+                        }
+                        void *rec = g->rec;
+                        g->rec = nullptr;
+                        g->taken = false;
+                        tt_heap_free(rec);
+                    }
+                    if (g->old_ri) {
+                        tt::IUnknown *o = g->old_ri;
+                        g->old_ri = nullptr;
+                        if (!tt_unwind_ending) {
+                            tt::UnwindUndo rearm(g, drop, false);
+                            tt::com_release_safe(o);
+                            rearm.end();
+                        }
+                    }
+                    delete g;
+                }
+            };
+            auto *brg = new (std::nothrow) ByrefRecGuard{ ri, dst_rec, alloc_byref, false, reused_byref ? nullptr : old_ri };
             if (!brg) {
                 if (alloc_byref && byref_take(dst_rec)) tt_heap_free(dst_rec);
                 if (!reused_byref && old_ri) tt::com_release_safe(old_ri);
@@ -1524,29 +1619,34 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
                 w.fail(RPC_X_NO_MEMORY);
                 return;
             }
-            tt::UnwindUndo br_u(brg, [](void *p) {
-                auto *g = static_cast<ByrefRecGuard *>(p);
-                ByrefRecGuard copy = *g;
-                delete g;
-                if (copy.active && byref_take(copy.rec)) {
-                    if (tt_probe_com_slots(copy.ri, { 4 })) { tt::AppCall app; copy.ri->RecordClear(copy.rec); }
-                    tt_heap_free(copy.rec);
-                }
-                if (copy.old_ri) tt::com_release_safe(copy.old_ri);
-            }, false);
+            tt::UnwindUndo br_u(brg, ByrefRecGuard::drop, false);
             if (pmode != 0u) {
                 record_payload_unmarshal_into(flags, w, ri, dst_rec, rec_size, pmode);
                 if (w.failed) {
-                    br_u.end();
-                    delete brg;
-                    if (alloc_byref && byref_take(dst_rec)) {
-                        if (tt_probe_com_slots(ri, { 4 })) { tt::AppCall app; ri->RecordClear(dst_rec); }
-                        tt_heap_free(dst_rec);
+                    if (brg->active && brg->rec) {
+                        brg->active = false;
+                        if (byref_take(brg->rec)) brg->taken = true;
+                        else brg->rec = nullptr;
+                    }
+                    if (brg->taken && brg->rec) {
+                        IRecordInfo *clear_ri = brg->ri;
+                        brg->ri = nullptr;
+                        if (clear_ri && tt_probe_com_slots(clear_ri, { 4 })) { tt::AppCall app; clear_ri->RecordClear(brg->rec); }
+                        void *rec = brg->rec;
+                        brg->rec = nullptr;
+                        brg->taken = false;
+                        tt_heap_free(rec);
                     } else if (reused_byref && tt_probe_com_slots(ri, { 4 })) {
                         tt::AppCall app;
                         ri->RecordClear(dst_rec);
                     }
-                    if (!reused_byref && old_ri) tt::com_release_safe(old_ri);
+                    if (brg->old_ri) {
+                        tt::IUnknown *o = brg->old_ri;
+                        brg->old_ri = nullptr;
+                        tt::com_release_safe(o);
+                    }
+                    br_u.end();
+                    delete brg;
                     ri_u.end();
                     tt::com_release_safe(ri);
                     return;
@@ -1568,7 +1668,27 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
             dst_rec = tt_CoTaskMemAlloc(alloc_sz);
             if (!dst_rec) { ri_u.end(); tt::com_release_safe(ri); w.fail(RPC_X_NO_MEMORY); return; }
             memset(dst_rec, 0, alloc_sz);
-            struct ValRecGuard { IRecordInfo *ri; void *rec; };
+            struct ValRecGuard {
+                IRecordInfo *ri; void *rec;
+                static void drop(void *p)
+                {
+                    auto *g = static_cast<ValRecGuard *>(p);
+                    if (!g) return;
+                    if (g->rec) {
+                        if (g->ri && !tt_unwind_ending) {
+                            IRecordInfo *clear_ri = g->ri;
+                            g->ri = nullptr;
+                            tt::UnwindUndo rearm(g, drop, false);
+                            if (tt_probe_com_slots(clear_ri, { 4 })) { tt::AppCall app; clear_ri->RecordClear(g->rec); }
+                            rearm.end();
+                        }
+                        void *rec = g->rec;
+                        g->rec = nullptr;
+                        tt_CoTaskMemFree(rec);
+                    }
+                    delete g;
+                }
+            };
             auto *vrg = new (std::nothrow) ValRecGuard{ ri, dst_rec };
             if (!vrg) {
                 tt_CoTaskMemFree(dst_rec);
@@ -1577,20 +1697,22 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
                 w.fail(RPC_X_NO_MEMORY);
                 return;
             }
-            tt::UnwindUndo vr_u(vrg, [](void *p) {
-                auto *g = static_cast<ValRecGuard *>(p);
-                ValRecGuard copy = *g;
-                delete g;
-                if (tt_probe_com_slots(copy.ri, { 4 })) { tt::AppCall app; copy.ri->RecordClear(copy.rec); }
-                tt_CoTaskMemFree(copy.rec);
-            }, false);
+            tt::UnwindUndo vr_u(vrg, ValRecGuard::drop, false);
             if (tt_probe_com_slots(ri, { 3 })) { tt::AppCall app; ri->RecordInit(dst_rec); }
             record_payload_unmarshal_into(flags, w, ri, dst_rec, rec_size, pmode);
             if (w.failed) {
+                if (vrg->ri) {
+                    IRecordInfo *clear_ri = vrg->ri;
+                    vrg->ri = nullptr;
+                    if (tt_probe_com_slots(clear_ri, { 4 })) { tt::AppCall app; clear_ri->RecordClear(vrg->rec); }
+                }
+                if (vrg->rec) {
+                    void *rec = vrg->rec;
+                    vrg->rec = nullptr;
+                    tt_CoTaskMemFree(rec);
+                }
                 vr_u.end();
                 delete vrg;
-                if (tt_probe_com_slots(ri, { 4 })) { tt::AppCall app; ri->RecordClear(dst_rec); }
-                tt_CoTaskMemFree(dst_rec);
                 ri_u.end();
                 tt::com_release_safe(ri);
                 return;

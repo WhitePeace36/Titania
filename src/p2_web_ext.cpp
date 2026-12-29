@@ -1536,6 +1536,20 @@ static bool read_local_html_file(const std::u16string &url_or_path, std::u16stri
     return true;
 }
 
+static void mshtml_dispex_free_var(void *p)
+{
+    VARIANT *v = static_cast<VARIANT *>(p);
+    if (!v) return;
+    if (!tt_unwind_ending && v->vt != VT_EMPTY) {
+        tt::UnwindUndo rearm(v, mshtml_dispex_free_var);
+        VARIANT tmp = *v;
+        tt_VariantInit(v);
+        tt_VariantClear(&tmp);
+        rearm.end();
+    }
+    tt_heap_free(v);
+}
+
 static void mshtml_dispex_set_prop(tt::IUnknown *win_unk, const char16_t *name, const VARIANT *val)
 {
     if (!win_unk || !val || !tt_probe_com_slots(win_unk, { 0 })) return;
@@ -1558,14 +1572,10 @@ static void mshtml_dispex_set_prop(tt::IUnknown *win_unk, const char16_t *name, 
     { tt::AppCall app; hr = reinterpret_cast<fn_gd>(vt[7])(dex, bn, 0x00000002u /* fdexNameEnsure */, &id); }
     refs.undo(bn);
     if (hr >= 0) {
-        VARIANT *arg = new (std::nothrow) VARIANT{};
+        VARIANT *arg = static_cast<VARIANT *>(tt_heap_alloc(sizeof(VARIANT), true));
         if (!arg) return;
         tt_VariantInit(arg);
-        tt::UnwindUndo arg_u(arg, [](void *p) {
-            VARIANT *v = static_cast<VARIANT *>(p);
-            tt_VariantClear(v);
-            delete v;
-        });
+        tt::UnwindUndo arg_u(arg, mshtml_dispex_free_var);
         if (tt_VariantCopy(arg, val) >= 0) {
             LONG named = -3 /* DISPID_PROPERTYPUT */;
             DISPPARAMS dp{};
@@ -1575,9 +1585,13 @@ static void mshtml_dispex_set_prop(tt::IUnknown *win_unk, const char16_t *name, 
             dp.cNamedArgs = 1;
             { tt::AppCall app; reinterpret_cast<fn_inv>(vt[8])(dex, id, 0x0409, 4 /* DISPATCH_PROPERTYPUT */, &dp, nullptr, nullptr, nullptr); }
         }
+        if (arg->vt != VT_EMPTY) {
+            VARIANT tmp = *arg;
+            tt_VariantInit(arg);
+            tt_VariantClear(&tmp);
+        }
         arg_u.end();
-        tt_VariantClear(arg);
-        delete arg;
+        tt_heap_free(arg);
     }
 }
 
@@ -1603,21 +1617,21 @@ static void mshtml_dispex_get_prop(tt::IUnknown *win_unk, const char16_t *name, 
     { tt::AppCall app; hr = reinterpret_cast<fn_gd>(vt[7])(dex, bn, 0x00000001u /* fdexNameCaseInsensitive */, &id); }
     refs.undo(bn);
     if (hr >= 0) {
-        VARIANT *res = new (std::nothrow) VARIANT{};
+        VARIANT *res = static_cast<VARIANT *>(tt_heap_alloc(sizeof(VARIANT), true));
         if (!res) return;
         tt_VariantInit(res);
-        tt::UnwindUndo res_u(res, [](void *p) {
-            VARIANT *v = static_cast<VARIANT *>(p);
-            tt_VariantClear(v);
-            delete v;
-        });
+        tt::UnwindUndo res_u(res, mshtml_dispex_free_var);
         DISPPARAMS dp{};
         HRESULT ihr;
         { tt::AppCall app; ihr = reinterpret_cast<fn_inv>(vt[8])(dex, id, 0x0409, 2 /* DISPATCH_PROPERTYGET */, &dp, res, nullptr, nullptr); }
         if (ihr >= 0) tt_VariantCopy(out, res);
+        if (res->vt != VT_EMPTY) {
+            VARIANT tmp = *res;
+            tt_VariantInit(res);
+            tt_VariantClear(&tmp);
+        }
         res_u.end();
-        tt_VariantClear(res);
-        delete res;
+        tt_heap_free(res);
     }
 }
 
@@ -1784,8 +1798,8 @@ static WINAPI HRESULT tt_ShowHTMLDialog(HWND hwndParent, ttcom::IMoniker *pMk, v
     VARIANT vin{};
     bool has_in = false;
     if (pvarArgIn) {
-        if (!tt_mem_readable(pvarArgIn, sizeof(VARIANT))) return E_INVALIDARG_;
-        memcpy(&vin, pvarArgIn, sizeof(vin));
+        if (!tt_mem_readable(pvarArgIn, sizeof(VARIANT)) || !tt_probe_peek_copy(&vin, pvarArgIn, sizeof(vin)))
+            return E_INVALIDARG_;
         has_in = true;
     }
     int w = 640, h = 480;
