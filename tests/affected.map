@@ -21905,3 +21905,7 @@ src/ntdll_rtl_str_ext.cpp             ^test_h36_p1_u02_ntstr_1440\b
 src/imagehlp.cpp                      ^test_h36_p1_u02_ntstr_1440\b
 src/qmgr.cpp                          ^test_h36_p1_u02_ntstr_1440\b
 tests/test_h36_p1_u02_ntstr_1440.c    ^test_h36_p1_u02_ntstr_1440\b
+# test_h42_p0_orpc_alpc_1440: Bug Hunt 42 P0/P1 (H42-NFI-02 orpc.cpp, H42-NFI-06/08 ntdll_alpc_ext.cpp)
+src/orpc.cpp                          ^test_h42_p0_orpc_alpc_1440\b
+src/ntdll_alpc_ext.cpp                ^test_h42_p0_orpc_alpc_1440\b
+tests/test_h42_p0_orpc_alpc_1440.c    ^test_h42_p0_orpc_alpc_1440\b

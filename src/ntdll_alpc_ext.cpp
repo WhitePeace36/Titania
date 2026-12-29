@@ -17,6 +17,7 @@
 #include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/io_threads.h"
+#include "util/try_alloc.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <cstring>
@@ -90,6 +91,42 @@ using namespace tt_alpc;
 inline bool probe_rd(const void *p, size_t n, NTSTATUS *st) { return tt_probe_read_range(p, n, st); }
 inline bool probe_wr(void *p, size_t n, NTSTATUS *st) { return tt_probe_write_range(p, n, st); }
 
+template <class C>
+static bool alpc_hash_insert_bytes(const C &c, size_t *out) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
+        size_t rehash_b = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_b) ||
+            !tt::checked_add(need, rehash_b, &need))
+            return false;
+    }
+    *out = need;
+    return true;
+}
+
+template <class C>
+static bool alpc_hash_insert_oom_ok(const C &c) noexcept
+{
+    size_t need = 0;
+    return alpc_hash_insert_bytes(c, &need) && tt::try_alloc_probe(need);
+}
+
+static bool alpc_deque_push_oom_ok(const std::deque<PortMsg> &dq) noexcept
+{
+    constexpr size_t chunk_bytes = sizeof(PortMsg) < 512u ? 512u : sizeof(PortMsg);
+    constexpr size_t per_chunk = sizeof(PortMsg) < 512u ? (512u / sizeof(PortMsg)) : 1u;
+    size_t chunks = dq.size() / per_chunk + 4u;
+    size_t map_bytes = 0, need = 0;
+    if (chunks < 16u) chunks = 16u;
+    if (!tt::checked_mul(chunks, (size_t)2u * sizeof(void *), &map_bytes) ||
+        !tt::checked_add(chunk_bytes, map_bytes, &need))
+        return false;
+    return tt::try_alloc_probe(need);
+}
+
 NTSTATUS get_port_checked(HANDLE h, bool allow_conn, bool allow_comm, DWORD req_right,
                           std::shared_ptr<PortChannel> &out)
 {
@@ -151,10 +188,10 @@ static WINAPI NTSTATUS tt_NtRequestPort(HANDLE port_h, PORT_MESSAGE_ *req_msg)
     pthread_mutex_unlock(&peer->mu);
     target = psrv ? psrv : peer;
 
-    pthread_mutex_lock(&target->mu);
-    if (target->disconnected) { pthread_mutex_unlock(&target->mu); return ST_PORT_DISCONNECTED; }
+    tt::ScopedLock lk(target->mu);
+    if (target->disconnected) return ST_PORT_DISCONNECTED;
+    if (!alpc_deque_push_oom_ok(target->inbox)) return ST_NO_MEMORY;
     target->queue(std::move(m));
-    pthread_mutex_unlock(&target->mu);
     return ST_OK;
 }
 
@@ -201,6 +238,8 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
 
     {
         tt::ScopedLock clk(ws->ch->mu);
+        if (!ws->ch->waiting_replies.count(mid) && !alpc_hash_insert_oom_ok(ws->ch->waiting_replies))
+            return ST_NO_MEMORY;
         ws->ch->waiting_replies.insert(mid);   /* before the reply goes: the answer to it may come at once */
         ws->reply_mid = mid;
     }
@@ -209,9 +248,21 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
         tt::ScopedLock tlk(ws->peer->mu);
         sst = ws->peer->disconnected ? ST_PORT_DISCONNECTED : ST_OK;
         if (!sst) {
-            ws->peer->pending_replies[mid] = ws->ch;
-            if (ws->peer->put_reply(mid, std::move(m))) pthread_cond_broadcast(&ws->peer->cv);
-            else { ws->peer->pending_replies.erase(mid); sst = ST_REPLY_MESSAGE_MISMATCH; }   /* nobody waits for it there */
+            if (!ws->peer->waiting_replies.count(mid)) {
+                sst = ST_REPLY_MESSAGE_MISMATCH;   /* nobody waits for it there */
+            } else {
+                size_t pr_need = 0, rep_need = 0, tot = 0;
+                bool pr_ok = ws->peer->pending_replies.count(mid) ? true : alpc_hash_insert_bytes(ws->peer->pending_replies, &pr_need);
+                bool rep_ok = ws->peer->replies.count(mid) ? true : alpc_hash_insert_bytes(ws->peer->replies, &rep_need);
+                if (!pr_ok || !rep_ok || !tt::checked_add(pr_need, rep_need, &tot) ||
+                    (tot && !tt::try_alloc_probe(tot))) {
+                    sst = ST_NO_MEMORY;
+                } else {
+                    ws->peer->pending_replies[mid] = ws->ch;
+                    ws->peer->put_reply(mid, std::move(m));
+                    pthread_cond_broadcast(&ws->peer->cv);
+                }
+            }
         }
     }
     if (sst) {
@@ -330,12 +381,12 @@ static WINAPI NTSTATUS tt_NtAlpcCancelMessage(HANDLE port_h, ULONG flags, ALPC_C
             }
         }
         if (cancelled && sender) {
-            pthread_mutex_lock(&sender->mu);
+            tt::ScopedLock slk(sender->mu);
             if (sender->waiting_replies.count(ctx.MessageId)) {
-                sender->aborted_replies.insert(ctx.MessageId);
+                if (sender->aborted_replies.count(ctx.MessageId) || alpc_hash_insert_oom_ok(sender->aborted_replies))
+                    sender->aborted_replies.insert(ctx.MessageId);
                 pthread_cond_broadcast(&sender->cv);
             }
-            pthread_mutex_unlock(&sender->mu);
         }
     }
     return cancelled ? ST_OK : ST_NOT_FOUND;
@@ -398,10 +449,26 @@ static WINAPI NTSTATUS tt_NtAlpcCreatePortSection(HANDLE port_h, ULONG flags, HA
             close(sec_fd);
             return ST_PORT_DISCONNECTED;
         }
+        if (!alpc_hash_insert_oom_ok(ch->sections)) {
+            close(sec_fd);
+            return ST_NO_MEMORY;
+        }
         ah = (HANDLE)(uintptr_t)(0x10000u + (ch->next_res_id++));
         ch->sections[ah] = PortSection{ ah, sec_fd, actual_sz, flags };
     }
-    if (!tt_poke_copy(alpc_sec_out, &ah, sizeof ah) || !tt_poke_copy(actual_size_out, &actual_sz, sizeof actual_sz)) {
+    NTSTATUS poke_st = ST_ACCESS_VIOLATION;
+    bool poked = probe_wr(alpc_sec_out, sizeof *alpc_sec_out, &poke_st) &&
+                 probe_wr(actual_size_out, sizeof *actual_size_out, &poke_st) &&
+                 tt_poke_copy(actual_size_out, &actual_sz, sizeof actual_sz);
+    if (poked) {
+        size_t done = 0;
+        poked = tt_poke_copy(alpc_sec_out, &ah, sizeof ah, &done);
+        if (!poked && done) {
+            HANDLE zh = nullptr;
+            (void)tt_poke_copy(alpc_sec_out, &zh, done, &done);
+        }
+    }
+    if (!poked) {
         int close_fd = -1;
         {
             tt::ScopedLock l(ch->mu);
@@ -409,7 +476,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreatePortSection(HANDLE port_h, ULONG flags, HA
             if (it != ch->sections.end()) { close_fd = it->second.fd; ch->sections.erase(it); }
         }
         if (close_fd >= 0) close(close_fd);
-        return ST_ACCESS_VIOLATION;
+        return poke_st;
     }
     return ST_OK;
 }
@@ -467,10 +534,11 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSectionView(HANDLE port_h, ULONG flags, AL
 
     {
         tt::ScopedLock l(ch->mu);
-        if (ch->disconnected) {
+        if (ch->disconnected || !alpc_hash_insert_oom_ok(ch->views)) {
+            NTSTATUS err = ch->disconnected ? ST_PORT_DISCONNECTED : ST_NO_MEMORY;
             l.unlock();
             tt_memory_unregister_unmap(base, reg_sz);
-            return ST_PORT_DISCONNECTED;
+            return err;
         }
         ch->views[base] = PortView{ attr.SectionHandle, base, reg_sz, attr.Flags };
     }
@@ -520,6 +588,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreateResourceReserve(HANDLE port_h, ULONG flags
     {
         tt::ScopedLock l(ch->mu);
         if (ch->disconnected) return ST_PORT_DISCONNECTED;
+        if (!alpc_hash_insert_oom_ok(ch->reserves)) return ST_NO_MEMORY;
         rh = (HANDLE)(uintptr_t)(0x20000u + (ch->next_res_id++));
         ch->reserves[rh] = PortReserve{ rh, msg_size };
     }
@@ -568,6 +637,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSecurityContext(HANDLE port_h, ULONG flags
     {
         tt::ScopedLock l(ch->mu);
         if (ch->disconnected) return ST_PORT_DISCONNECTED;
+        if (!alpc_hash_insert_oom_ok(ch->sec_contexts)) return ST_NO_MEMORY;
         ctx_h = (HANDLE)(uintptr_t)(0x30000u + (ch->next_res_id++));
         ch->sec_contexts[ctx_h] = PortSecCtx{ ctx_h, attr.Flags, false, qos };
     }
@@ -788,6 +858,8 @@ static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, 
         if (!zi.Buffer || !zi.Size) return ST_INVALID_PARAMETER;
         if (!probe_wr(zi.Buffer, zi.Size, &st)) return st;
         tt::ScopedLock l(g_alpc_zone_mu);
+        if (!g_alpc_msg_zones.count(ch.get()) && !alpc_hash_insert_oom_ok(g_alpc_msg_zones))
+            return ST_NO_MEMORY;
         g_alpc_msg_zones[ch.get()] = zi;
         return ST_OK;
     }

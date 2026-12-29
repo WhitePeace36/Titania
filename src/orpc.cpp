@@ -1844,6 +1844,29 @@ constexpr HRESULT RPC_E_FAULT_ = (HRESULT)0x80010104, RPC_E_INVALID_DATA_ = (HRE
 constexpr uint32_t AUX_NDR = 1;
 void *ndr_buffer(size_t n) { if (n > 0x7FFFFFF0u || n > SIZE_MAX - 8) return nullptr; return tt_heap_alloc(n + 8, true); }
 
+/* Copy guest bytes into w via tt_peek_copy (no TOCTOU host SIGSEGV and no artificial size cap). */
+bool put_guest_bytes(Wr &w, const void *src, size_t len)
+{
+    if (!len || w.err < 0) return true;
+    if (w.b.size() > 0x7FFFFFFFu || len > 0x7FFFFFFFu - w.b.size() || !w.b.reserve(w.b.size() + len)) {
+        w.err = E_OUTOFMEMORY;
+        return true;
+    }
+    const uint8_t *p = (const uint8_t *)src;
+    uint8_t chunk[4096];
+    while (len) {
+        size_t take = len < sizeof chunk ? len : sizeof chunk;
+        if (!tt_peek_copy(chunk, p, take)) {
+            w.err = E_POINTER;
+            return false;
+        }
+        w.put(chunk, take);
+        p += take;
+        len -= take;
+    }
+    return true;
+}
+
 /* Pre-check full RPCOLEMESSAGE writability and write Buffer last so a partial RW->RO fault never leaves a freed pointer. */
 bool poke_msg_out(RPCOLEMESSAGE_ *msg, void *b, const ULONG *blen, ULONG drep)
 {
@@ -1931,7 +1954,8 @@ struct ClientChannel final : ChannelBase {
         if (__atomic_load_n(&disconnected, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED_;
         Wr w;
         msg_start(w);
-        if (snap.BufferLength > 0) w.put(snap.Buffer, snap.BufferLength);
+        if (snap.BufferLength > 0 && !put_guest_bytes(w, snap.Buffer, snap.BufferLength))
+            return E_POINTER;
         void *old_buf = snap.Buffer;
         ULONG zlen = 0;
         void *zbuf = nullptr;
@@ -2249,7 +2273,7 @@ void exec_ndr(CallJob &j)
     if (hr >= 0) {
         uint32_t out_len = (msg.Buffer != req && msg.BufferLength) ? (uint32_t)msg.BufferLength : 0u;
         w.v<int32_t>(0); w.v<uint32_t>(out_len);
-        if (out_len) w.put(msg.Buffer, out_len);
+        if (out_len) (void)put_guest_bytes(w, msg.Buffer, out_len);
     } else {
         w.v<int32_t>(hr == RPC_E_FAULT_ ? (int32_t)0x800706F7 : (int32_t)hr); w.v<uint32_t>(0);
     }
