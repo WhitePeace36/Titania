@@ -11,6 +11,7 @@
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "util/win_path.h"
@@ -62,7 +63,8 @@ enum { fdintCABINET_INFO, fdintPARTIAL_FILE, fdintCOPY_FILE, fdintCLOSE_FILE_INF
 void set_erf(FDI *f, int oper)
 {
     if (!f || f->destroyed || !f->erf || !tt_mem_writable(f->erf, sizeof(ERF_))) return;
-    f->erf->oper = oper; f->erf->type = 0; f->erf->error = TRUE;
+    ERF_ e{ oper, 0, TRUE };
+    (void)tt_probe_poke_copy(f->erf, &e, sizeof(e));
 }
 /* Guest-addressable (< 2 GiB on non-LAA i386), SEH-unwind-safe staging buffer. */
 struct CabGuestBuf {
@@ -242,9 +244,19 @@ static CDECL BOOL tt_FDIIsCabinet(void *h, INT_PTR hf, FDICABINETINFO_ *info)
         if (c.error == "unsupported cabinet version") set_erf(f, FDIERROR_UNKNOWN_CABINET_VERSION);
         return FALSE;   /* Win11 26100: non-cabinet/short leaves ERF alone; bad version sets FDIERROR_UNKNOWN_CABINET_VERSION (3) */
     }
-    info->cbCabinet = (LONG)c.size; info->cFolders = (USHORT)c.folders.size(); info->cFiles = (USHORT)c.files.size();
-    info->setID = c.set_id; info->iCabinet = c.index;
-    info->fReserve = (c.flags & 4) != 0; info->hasprev = (c.flags & 1) != 0; info->hasnext = (c.flags & 2) != 0;
+    FDICABINETINFO_ out{};
+    out.cbCabinet = (LONG)c.size;
+    out.cFolders = (USHORT)c.folders.size();
+    out.cFiles = (USHORT)c.files.size();
+    out.setID = c.set_id;
+    out.iCabinet = c.index;
+    out.fReserve = (c.flags & 4) != 0;
+    out.hasprev = (c.flags & 1) != 0;
+    out.hasnext = (c.flags & 2) != 0;
+    if (!tt_mem_writable(info, sizeof(out)) || !tt_probe_poke_copy(info, &out, sizeof(out))) {
+        set_erf(f, FDIERROR_NOT_A_CABINET);
+        return FALSE;
+    }
     return TRUE;
 }
 static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, notify_t notify, void *decrypt, void *user)
@@ -536,9 +548,8 @@ struct FCIHandle {
 static inline void fci_set_erf(FCIState *st, int oper, int type)
 {
     if (!st || st->destroyed || !st->erf || !tt_mem_writable(st->erf, sizeof(ERF_))) return;
-    st->erf->oper = oper;
-    st->erf->type = type;
-    st->erf->error = TRUE;
+    ERF_ e{ oper, type, TRUE };
+    (void)tt_probe_poke_copy(st->erf, &e, sizeof(e));
 }
 
 struct FciOpenHandle {
@@ -728,6 +739,10 @@ static bool fci_emit_block(FCIState *st, const uint8_t *data, uint16_t ulen, fci
     FciDataBlock blk;
     blk.uncomp_len = ulen;
     if (st->cur_folder.comp_type == 0) {
+        if (!tt::try_vec_grow(blk.comp, ulen)) {
+            fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+            return false;
+        }
         blk.comp.assign(data, data + ulen);
     } else if (st->cur_folder.comp_type == 1) {
         z_stream zs = {};
@@ -743,6 +758,11 @@ static bool fci_emit_block(FCIState *st, const uint8_t *data, uint16_t ulen, fci
             }
         }
         uLong bound = deflateBound(&zs, (uLong)ulen) + 16;
+        if (!tt::try_vec_grow(blk.comp, 2u + bound)) {
+            deflateEnd(&zs);
+            fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+            return false;
+        }
         blk.comp.resize(2 + bound);
         blk.comp[0] = 'C';
         blk.comp[1] = 'K';
@@ -761,8 +781,16 @@ static bool fci_emit_block(FCIState *st, const uint8_t *data, uint16_t ulen, fci
 
         /* Maintain 32 KiB sliding history dictionary across CFDATA blocks within the folder */
         if (ulen >= FCI_MAX_CHUNK) {
+            if (!tt::try_vec_grow(st->cur_folder.mszip_hist, FCI_MAX_CHUNK)) {
+                fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+                return false;
+            }
             st->cur_folder.mszip_hist.assign(data + ulen - FCI_MAX_CHUNK, data + ulen);
         } else {
+            if (!tt::try_vec_grow(st->cur_folder.mszip_hist, st->cur_folder.mszip_hist.size() + ulen)) {
+                fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+                return false;
+            }
             st->cur_folder.mszip_hist.insert(st->cur_folder.mszip_hist.end(), data, data + ulen);
             if (st->cur_folder.mszip_hist.size() > FCI_MAX_CHUNK) {
                 size_t drop = st->cur_folder.mszip_hist.size() - FCI_MAX_CHUNK;
@@ -775,6 +803,10 @@ static bool fci_emit_block(FCIState *st, const uint8_t *data, uint16_t ulen, fci
         return false;
     }
 
+    if (!tt::try_vec_grow(st->cur_folder.blocks, st->cur_folder.blocks.size() + 1)) {
+        fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+        return false;
+    }
     ULONG cb_comp = (ULONG)blk.comp.size();
     st->cur_folder.blocks.push_back(std::move(blk));
     if (pfnfcis) {
@@ -852,6 +884,12 @@ static bool fci_flush_folder_impl(FCIState *st, fci_get_next_cab_t pfnfcignc, fc
         }
     }
 
+    if (!tt::try_vec_grow(st->folders, st->folders.size() + 1) ||
+        !tt::try_vec_grow(st->files, st->files.size() + st->cur_folder.files.size())) {
+        fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+        return false;
+    }
+
     FciFolder completed;
     completed.comp_type = st->cur_folder.comp_type;
     completed.blocks = std::move(st->cur_folder.blocks);
@@ -874,7 +912,7 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
     }
 
     CCAB_ next_ccab = st->ccab;
-    std::string next_cab_name, next_disk_name;
+    size_t next_cab_len = 0, next_disk_len = 0;
     if (fGetNextCab) {
         next_ccab.iCab++;
         if (pfnfcignc) {
@@ -892,7 +930,10 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
                 fci_set_erf(st, FCIERR_USER_ABORT, 0);
                 return false;
             }
-            next_ccab = *g_next;
+            if (!tt_probe_peek_copy(&next_ccab, g_next, sizeof(next_ccab))) {
+                fci_set_erf(st, FCIERR_USER_ABORT, 0);
+                return false;
+            }
         }
         if (next_ccab.cbReserveCFHeader > 60000u ||
             next_ccab.cbReserveCFFolder > 255u ||
@@ -900,8 +941,8 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
             fci_set_erf(st, FCIERR_CAB_FILE, 0);
             return false;
         }
-        next_cab_name.assign(next_ccab.szCab, strnlen(next_ccab.szCab, sizeof(next_ccab.szCab)));
-        next_disk_name.assign(next_ccab.szDisk, strnlen(next_ccab.szDisk, sizeof(next_ccab.szDisk)));
+        next_cab_len = strnlen(next_ccab.szCab, sizeof(next_ccab.szCab));
+        next_disk_len = strnlen(next_ccab.szDisk, sizeof(next_ccab.szDisk));
     }
 
     bool has_reserve = (st->ccab.cbReserveCFHeader || st->ccab.cbReserveCFFolder || st->ccab.cbReserveCFData);
@@ -910,8 +951,18 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
     if (fGetNextCab)           flags |= 0x0002u;
     if (has_reserve)           flags |= 0x0004u;
 
-    std::vector<uint8_t> cab;
-    cab.reserve(4096);
+    auto *cab_p = new (std::nothrow) std::vector<uint8_t>();
+    if (!cab_p) {
+        fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+        return false;
+    }
+    std::unique_ptr<std::vector<uint8_t>> cab_own(cab_p);
+    tt::UnwindUndo cab_undo(cab_p, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+    auto &cab = *cab_p;
+    if (!tt::try_vec_grow(cab, 4096)) {
+        fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+        return false;
+    }
 
     /* CFHEADER (36 bytes) */
     cab.push_back('M'); cab.push_back('S'); cab.push_back('C'); cab.push_back('F');
@@ -929,21 +980,35 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
     fci_put16(cab, st->cab_index);   /* Win11: 0 for the first cabinet with CCAB.iCab 0 or 1 */
 
     if (has_reserve) {
+        if (!tt::try_vec_grow(cab, cab.size() + 4u + st->ccab.cbReserveCFHeader)) {
+            fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+            return false;
+        }
         fci_put16(cab, (uint16_t)st->ccab.cbReserveCFHeader);
         cab.push_back((uint8_t)st->ccab.cbReserveCFFolder);
         cab.push_back((uint8_t)st->ccab.cbReserveCFData);
         cab.resize(cab.size() + st->ccab.cbReserveCFHeader, 0);
     }
     if (flags & 0x0001u) {
+        size_t need = st->prev_cab.size() + 1u + st->prev_disk.size() + 1u;
+        if (!tt::try_vec_grow(cab, cab.size() + need)) {
+            fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+            return false;
+        }
         cab.insert(cab.end(), st->prev_cab.begin(), st->prev_cab.end());
         cab.push_back(0);
         cab.insert(cab.end(), st->prev_disk.begin(), st->prev_disk.end());
         cab.push_back(0);
     }
     if (flags & 0x0002u) {
-        cab.insert(cab.end(), next_cab_name.begin(), next_cab_name.end());
+        size_t need = next_cab_len + 1u + next_disk_len + 1u;
+        if (!tt::try_vec_grow(cab, cab.size() + need)) {
+            fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+            return false;
+        }
+        cab.insert(cab.end(), (const uint8_t *)next_ccab.szCab, (const uint8_t *)next_ccab.szCab + next_cab_len);
         cab.push_back(0);
-        cab.insert(cab.end(), next_disk_name.begin(), next_disk_name.end());
+        cab.insert(cab.end(), (const uint8_t *)next_ccab.szDisk, (const uint8_t *)next_ccab.szDisk + next_disk_len);
         cab.push_back(0);
     }
 
@@ -957,11 +1022,24 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
         fci_set_erf(st, FCIERR_CAB_FILE, 0);
         return false;
     }
+    if (!tt::try_vec_grow(cab, after_folders)) {
+        fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+        return false;
+    }
     cab.resize(after_folders, 0);
 
     /* CFFILE table */
     fci_patch32(cab, 16, (uint32_t)cab.size());
     for (const auto &fe : st->files) {
+        size_t need = 16u + fe.name.size() + 1u;
+        if (cab.size() > 0x7FFFFFFFull - need) {
+            fci_set_erf(st, FCIERR_CAB_FILE, 0);
+            return false;
+        }
+        if (!tt::try_vec_grow(cab, cab.size() + need)) {
+            fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+            return false;
+        }
         fci_put32(cab, fe.size);
         fci_put32(cab, fe.uoff);
         fci_put16(cab, fe.folder);
@@ -970,53 +1048,60 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
         fci_put16(cab, fe.attribs);
         cab.insert(cab.end(), fe.name.begin(), fe.name.end());
         cab.push_back(0);
-        if (cab.size() > 0x7FFFFFFFull) {
-            fci_set_erf(st, FCIERR_CAB_FILE, 0);
-            return false;
-        }
     }
 
-    /* CFDATA blocks */
-    std::vector<uint8_t> csum_tmp;
-    for (size_t fi = 0; fi < st->folders.size(); fi++) {
-        if (cab.size() > 0x7FFFFFFFull || st->folders[fi].blocks.size() > 65535u) {
-            fci_set_erf(st, FCIERR_CAB_FILE, 0);
-            return false;
-        }
-        size_t f_entry = folders_off + fi * folder_rec_sz;
-        fci_patch32(cab, f_entry + 0, (uint32_t)cab.size());
-        fci_patch16(cab, f_entry + 4, (uint16_t)st->folders[fi].blocks.size());
-        fci_patch16(cab, f_entry + 6, st->folders[fi].comp_type);
-
-        for (const auto &blk : st->folders[fi].blocks) {
-            uint16_t cbData = (uint16_t)blk.comp.size();
-            uint16_t cbUncomp = blk.uncomp_len;
-            uint8_t len_hdr[4] = {
-                (uint8_t)(cbData & 0xFF), (uint8_t)(cbData >> 8),
-                (uint8_t)(cbUncomp & 0xFF), (uint8_t)(cbUncomp >> 8)
-            };
-            uint32_t csum_data = 0;
-            if (st->ccab.cbReserveCFData == 0) {
-                csum_data = cbData ? cab_csum(blk.comp.data(), cbData, 0) : 0;
-            } else {
-                csum_tmp.assign(st->ccab.cbReserveCFData + cbData, 0);
-                if (cbData) memcpy(csum_tmp.data() + st->ccab.cbReserveCFData, blk.comp.data(), cbData);
-                csum_data = cab_csum(csum_tmp.data(), (uint32_t)csum_tmp.size(), 0);
-            }
-            uint32_t csum = cab_csum(len_hdr, 4, csum_data);
-
-            size_t need = 8u + st->ccab.cbReserveCFData + cbData;
-            if (cab.size() > 0x7FFFFFFFull - need) {
+    /* CFDATA blocks (csum_tmp scoped so it is destroyed before any guest AppCall) */
+    {
+        std::vector<uint8_t> csum_tmp;
+        for (size_t fi = 0; fi < st->folders.size(); fi++) {
+            if (cab.size() > 0x7FFFFFFFull || st->folders[fi].blocks.size() > 65535u) {
                 fci_set_erf(st, FCIERR_CAB_FILE, 0);
                 return false;
             }
-            fci_put32(cab, csum);
-            fci_put16(cab, cbData);
-            fci_put16(cab, cbUncomp);
-            if (st->ccab.cbReserveCFData)
-                cab.resize(cab.size() + st->ccab.cbReserveCFData, 0);
-            if (cbData)
-                cab.insert(cab.end(), blk.comp.begin(), blk.comp.end());
+            size_t f_entry = folders_off + fi * folder_rec_sz;
+            fci_patch32(cab, f_entry + 0, (uint32_t)cab.size());
+            fci_patch16(cab, f_entry + 4, (uint16_t)st->folders[fi].blocks.size());
+            fci_patch16(cab, f_entry + 6, st->folders[fi].comp_type);
+
+            for (const auto &blk : st->folders[fi].blocks) {
+                uint16_t cbData = (uint16_t)blk.comp.size();
+                uint16_t cbUncomp = blk.uncomp_len;
+                uint8_t len_hdr[4] = {
+                    (uint8_t)(cbData & 0xFF), (uint8_t)(cbData >> 8),
+                    (uint8_t)(cbUncomp & 0xFF), (uint8_t)(cbUncomp >> 8)
+                };
+                uint32_t csum_data = 0;
+                if (st->ccab.cbReserveCFData == 0) {
+                    csum_data = cbData ? cab_csum(blk.comp.data(), cbData, 0) : 0;
+                } else {
+                    size_t csum_len = (size_t)st->ccab.cbReserveCFData + cbData;
+                    if (!tt::try_vec_grow(csum_tmp, csum_len)) {
+                        fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+                        return false;
+                    }
+                    csum_tmp.assign(csum_len, 0);
+                    if (cbData) memcpy(csum_tmp.data() + st->ccab.cbReserveCFData, blk.comp.data(), cbData);
+                    csum_data = cab_csum(csum_tmp.data(), (uint32_t)csum_tmp.size(), 0);
+                }
+                uint32_t csum = cab_csum(len_hdr, 4, csum_data);
+
+                size_t need = 8u + st->ccab.cbReserveCFData + cbData;
+                if (cab.size() > 0x7FFFFFFFull - need) {
+                    fci_set_erf(st, FCIERR_CAB_FILE, 0);
+                    return false;
+                }
+                if (!tt::try_vec_grow(cab, cab.size() + need)) {
+                    fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+                    return false;
+                }
+                fci_put32(cab, csum);
+                fci_put16(cab, cbData);
+                fci_put16(cab, cbUncomp);
+                if (st->ccab.cbReserveCFData)
+                    cab.resize(cab.size() + st->ccab.cbReserveCFData, 0);
+                if (cbData)
+                    cab.insert(cab.end(), blk.comp.begin(), blk.comp.end());
+            }
         }
     }
 
@@ -1035,34 +1120,39 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
         }
     }
 
-    std::string cab_path(st->ccab.szCabPath, strnlen(st->ccab.szCabPath, sizeof(st->ccab.szCabPath)));
-    std::string cab_name(st->ccab.szCab, strnlen(st->ccab.szCab, sizeof(st->ccab.szCab)));
-    std::string full_path = cab_path + cab_name;
-
     if (!tt_code_callable((const void *)st->open) || !tt_code_callable((const void *)st->write) ||
         !tt_code_callable((const void *)st->close)) {
         fci_set_erf(st, FCIERR_CAB_FILE, 0);
         return false;
     }
 
+    size_t cab_path_len = strnlen(st->ccab.szCabPath, sizeof(st->ccab.szCabPath));
+    size_t cab_name_len = strnlen(st->ccab.szCab, sizeof(st->ccab.szCab));
     CabGuestBuf g_path_buf, g_io_buf, g_err_buf;
-    char *g_full_path = g_path_buf.copy_a(full_path);
+    char *g_full_path = (char *)g_path_buf.reserve(cab_path_len + cab_name_len + 1u);
     int *g_err = (int *)g_err_buf.reserve(sizeof(int), true);
     if (!g_full_path || !g_err) {
         fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
         return false;
     }
+    if (cab_path_len) memcpy(g_full_path, st->ccab.szCabPath, cab_path_len);
+    if (cab_name_len) memcpy(g_full_path + cab_path_len, st->ccab.szCab, cab_name_len);
+    g_full_path[cab_path_len + cab_name_len] = '\0';
+
     /* _O_RDWR | _O_CREAT | _O_TRUNC | _O_BINARY = 0x8302; _S_IREAD | _S_IWRITE = 0x0180 */
     INT_PTR hf;
     { tt::AppCall ac; hf = st->open(g_full_path, 0x8302, 0x0180, g_err, st->pv); }
     if (hf == -1) {
-        fci_set_erf(st, FCIERR_CAB_FILE, *g_err);
+        int io_err = 0;
+        (void)tt_probe_peek_copy(&io_err, g_err, sizeof(io_err));
+        fci_set_erf(st, FCIERR_CAB_FILE, io_err);
         return false;
     }
 
     auto *oh = new (std::nothrow) FciOpenHandle{ st->close, hf, st->pv };
     if (!oh) {
-        *g_err = 0;
+        int z = 0;
+        (void)tt_probe_poke_copy(g_err, &z, sizeof(z));
         { tt::AppCall ac; st->close(hf, g_err, st->pv); }
         fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
         return false;
@@ -1080,13 +1170,16 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
             return false;
         }
         memcpy(g_chunk, cab.data() + written_total, chunk);
-        *g_err = 0;
+        int z = 0;
+        (void)tt_probe_poke_copy(g_err, &z, sizeof(z));
         UINT w;
         { tt::AppCall ac; w = st->write(hf, g_chunk, chunk, g_err, st->pv); }
         if (w != chunk) {
+            int io_err = 0;
+            (void)tt_probe_peek_copy(&io_err, g_err, sizeof(io_err));
             hf_undo.end();
             fci_unwind_close(oh);
-            fci_set_erf(st, FCIERR_CAB_FILE, *g_err);
+            fci_set_erf(st, FCIERR_CAB_FILE, io_err);
             return false;
         }
         written_total += w;
@@ -1094,11 +1187,16 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
 
     hf_undo.end();
     delete oh;
-    *g_err = 0;
+    {
+        int z = 0;
+        (void)tt_probe_poke_copy(g_err, &z, sizeof(z));
+    }
     int cr;
     { tt::AppCall ac; cr = st->close(hf, g_err, st->pv); }
     if (cr != 0) {
-        fci_set_erf(st, FCIERR_CAB_FILE, *g_err);
+        int io_err = 0;
+        (void)tt_probe_peek_copy(&io_err, g_err, sizeof(io_err));
+        fci_set_erf(st, FCIERR_CAB_FILE, io_err);
         return false;
     }
 
@@ -1106,8 +1204,15 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
     st->files.clear();
     st->cab_index++;
     if (fGetNextCab) {
-        st->prev_cab = cab_name;
-        st->prev_disk.assign(st->ccab.szDisk, strnlen(st->ccab.szDisk, sizeof(st->ccab.szDisk)));
+        size_t prev_cab_len = strnlen(st->ccab.szCab, sizeof(st->ccab.szCab));
+        size_t prev_disk_len = strnlen(st->ccab.szDisk, sizeof(st->ccab.szDisk));
+        if (!tt::try_str_reserve(st->prev_cab, prev_cab_len) ||
+            !tt::try_str_reserve(st->prev_disk, prev_disk_len)) {
+            fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+            return false;
+        }
+        st->prev_cab.assign(st->ccab.szCab, prev_cab_len);
+        st->prev_disk.assign(st->ccab.szDisk, prev_disk_len);
         st->ccab = next_ccab;
     } else {
         st->prev_cab.clear();
@@ -1128,39 +1233,67 @@ static bool fci_flush_cabinet_impl(FCIState *st, BOOL fGetNextCab, fci_get_next_
         for (const auto &fe : st->files) est += 17u + fe.name.size();
         for (const auto &blk : st->folders[0].blocks) est += 8u + st->ccab.cbReserveCFData + blk.comp.size();
         if (est > (uint64_t)st->ccab.cb) {
-            FciFolder all_folder = std::move(st->folders[0]);
-            std::vector<FciFileEntry> all_files = std::move(st->files);
+            struct FciSplitState {
+                FciFolder all_folder;
+                std::vector<FciFileEntry> all_files;
+            };
+            auto *sp = new (std::nothrow) FciSplitState();
+            if (!sp) {
+                fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+                return false;
+            }
+            std::unique_ptr<FciSplitState> sp_own(sp);
+            tt::UnwindUndo sp_undo(sp, [](void *p) { delete static_cast<FciSplitState *>(p); });
+            sp->all_folder = std::move(st->folders[0]);
+            sp->all_files = std::move(st->files);
             st->folders.clear();
             st->files.clear();
             size_t blk_i = 0;
             uint64_t uoff_cur = 0;
-            while (blk_i < all_folder.blocks.size()) {
+            while (blk_i < sp->all_folder.blocks.size()) {
                 uint64_t budget = st->ccab.cb > 0 ? (uint64_t)st->ccab.cb : 0x7FFFFFFFull;
                 uint64_t overhead = 128u + st->ccab.cbReserveCFHeader + 8u + st->ccab.cbReserveCFFolder;
-                for (const auto &fe : all_files) overhead += 17u + fe.name.size();
+                for (const auto &fe : sp->all_files) overhead += 17u + fe.name.size();
                 uint64_t used = overhead;
                 size_t blk_end = blk_i;
                 uint64_t uoff_next = uoff_cur;
-                while (blk_end < all_folder.blocks.size()) {
-                    uint64_t bsz = 8u + st->ccab.cbReserveCFData + all_folder.blocks[blk_end].comp.size();
+                while (blk_end < sp->all_folder.blocks.size()) {
+                    uint64_t bsz = 8u + st->ccab.cbReserveCFData + sp->all_folder.blocks[blk_end].comp.size();
                     if (blk_end > blk_i && (used + bsz > budget || (blk_end - blk_i) >= 65535u)) break;
                     used += bsz;
-                    uoff_next += all_folder.blocks[blk_end].uncomp_len;
+                    uoff_next += sp->all_folder.blocks[blk_end].uncomp_len;
                     blk_end++;
                 }
-                bool more = (blk_end < all_folder.blocks.size());
+                bool more = (blk_end < sp->all_folder.blocks.size());
+                size_t nblks = blk_end - blk_i;
                 FciFolder part;
-                part.comp_type = all_folder.comp_type;
-                part.blocks.assign(all_folder.blocks.begin() + (ptrdiff_t)blk_i, all_folder.blocks.begin() + (ptrdiff_t)blk_end);
+                part.comp_type = sp->all_folder.comp_type;
+                if (!tt::try_vec_grow(part.blocks, nblks) || !tt::try_vec_grow(st->folders, 1)) {
+                    fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+                    return false;
+                }
+                for (size_t k = blk_i; k < blk_end; k++)
+                    part.blocks.push_back(std::move(sp->all_folder.blocks[k]));
                 st->folders.clear();
                 st->folders.push_back(std::move(part));
                 st->files.clear();
-                for (const auto &fe : all_files) {
+                for (const auto &fe : sp->all_files) {
                     uint64_t fs = fe.uoff, fend = fs + fe.size;
                     bool in_slice = (fe.size == 0) ? (fs >= uoff_cur && (fs < uoff_next || (!more && fs == uoff_next)))
                                                    : (fs < uoff_next && fend > uoff_cur);
                     if (!in_slice) continue;
-                    FciFileEntry copy = fe;
+                    FciFileEntry copy;
+                    if (!tt::try_str_reserve(copy.name, fe.name.size()) ||
+                        !tt::try_vec_grow(st->files, st->files.size() + 1)) {
+                        fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+                        return false;
+                    }
+                    copy.name = fe.name;
+                    copy.size = fe.size;
+                    copy.uoff = fe.uoff;
+                    copy.date = fe.date;
+                    copy.time = fe.time;
+                    copy.attribs = fe.attribs;
                     bool from_prev = (fs < uoff_cur);
                     bool to_next = more && (fend > uoff_next);
                     copy.folder = (from_prev && to_next) ? 0xFFFFu : from_prev ? 0xFFFDu : to_next ? 0xFFFEu : 0u;
@@ -1358,6 +1491,12 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
             fci_set_erf(st, FCIERR_CAB_FILE, 0);
             return FALSE;
         }
+        if (!tt::try_vec_grow(st->cur_folder.pending, st->cur_folder.pending.size() + r)) {
+            src_undo.end();
+            fci_unwind_close(oh);
+            fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+            return FALSE;
+        }
         file_size = next_fsize;
         st->cur_folder.uncomp_bytes = next_folder_bytes;
         st->cur_folder.pending.insert(st->cur_folder.pending.end(), oh->rbuf, oh->rbuf + r);
@@ -1378,6 +1517,11 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
     { tt::AppCall ac; st->close(hf_src, &io_err, st->pv); }
 
     FciFileEntry fe;
+    if (!tt::try_str_reserve(fe.name, name_len) ||
+        !tt::try_vec_grow(st->cur_folder.files, st->cur_folder.files.size() + 1)) {
+        fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+        return FALSE;
+    }
     fe.name.assign(pszFileName, name_len);
     fe.size = file_size;
     fe.uoff = file_uoff;

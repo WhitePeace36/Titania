@@ -44,10 +44,12 @@ bool read_sz(tt_cab &c, uint64_t &off, std::string &out)
         if (const char *z = (const char *)memchr(buf, 0, n)) {
             size_t len = (size_t)(z - buf);
             if (out.size() + len >= 1024) return false;
+            if (!tt::try_str_reserve(out, out.size() + len)) return false;
             out.append(buf, len);
             off += len + 1;
             return true;
         }
+        if (!tt::try_str_reserve(out, out.size() + n)) return false;
         out.append(buf, n);
         off += n;
     }
@@ -75,6 +77,7 @@ bool tt_cab::open()
     std::string disk;
     if (flags & 1 /* cfhdrPREV_CABINET */) { if (!read_sz(*this, off, prev_cab) || !read_sz(*this, off, disk)) { error = "truncated header"; return false; } }
     if (flags & 2 /* cfhdrNEXT_CABINET */) { if (!read_sz(*this, off, next_cab) || !read_sz(*this, off, disk)) { error = "truncated header"; return false; } }
+    if (!tt::try_vec_grow(folders, nfolders)) { error = "out of memory"; return false; }
     folders.resize(nfolders);
     for (auto &f : folders) {
         uint8_t r[8];
@@ -83,6 +86,7 @@ bool tt_cab::open()
         off += 8 + res_folder;
     }
     off = files_off;
+    if (!tt::try_vec_grow(files, nfiles)) { error = "out of memory"; return false; }
     files.resize(nfiles);
     for (auto &f : files) {
         uint8_t r[16];
@@ -93,9 +97,12 @@ bool tt_cab::open()
         if (!(f.attribs & 0x80 /* _A_NAME_IS_UTF */)) f.name = tt::AU(f.name.c_str(), tt_file_cp()).c_str();
     }
     folder_segs.clear();
+    if (!tt::try_vec_grow(folder_segs, folders.size())) { error = "out of memory"; return false; }
     folder_segs.resize(folders.size());
-    for (size_t i = 0; i < folders.size(); i++)
+    for (size_t i = 0; i < folders.size(); i++) {
+        if (!tt::try_vec_grow(folder_segs[i], 1)) { error = "out of memory"; return false; }
         folder_segs[i].push_back({ this, folders[i].data_off, folders[i].ndata });
+    }
     return true;
 }
 
@@ -131,6 +138,10 @@ bool tt_cab::open_chain(const std::function<bool(const std::string &, tt_cab &)>
             }
         }
         size_t base_folder = folders.size();
+        if (!tt::try_vec_grow(chain, chain.size() + 1)) {
+            error = "out of memory";
+            return false;
+        }
         if (cont_folder && !folders.empty()) {
             if (nc->folders[0].comp != folders.back().comp) {
                 error = "continuation folder compression mismatch";
@@ -140,25 +151,55 @@ bool tt_cab::open_chain(const std::function<bool(const std::string &, tt_cab &)>
                 error = "too many cabinet folders";
                 return false;
             }
+            size_t add_f = nc->folders.size() - 1;
+            if (!tt::try_vec_grow(folder_segs.back(), folder_segs.back().size() + 1) ||
+                !tt::try_vec_grow(folders, folders.size() + add_f) ||
+                !tt::try_vec_grow(folder_segs, folder_segs.size() + add_f)) {
+                error = "out of memory";
+                return false;
+            }
             base_folder = folders.size() - 1;
             folder_segs.back().push_back({ nc.get(), nc->folders[0].data_off, nc->folders[0].ndata });
             for (size_t j = 1; j < nc->folders.size(); j++) {
+                std::vector<segment> seg;
+                if (!tt::try_vec_grow(seg, 1)) { error = "out of memory"; return false; }
+                seg.push_back({ nc.get(), nc->folders[j].data_off, nc->folders[j].ndata });
                 folders.push_back(nc->folders[j]);
-                folder_segs.push_back({ { nc.get(), nc->folders[j].data_off, nc->folders[j].ndata } });
+                folder_segs.push_back(std::move(seg));
             }
         } else {
             if (folders.size() + nc->folders.size() > 0xFFFCu) {
                 error = "too many cabinet folders";
                 return false;
             }
+            if (!tt::try_vec_grow(folders, folders.size() + nc->folders.size()) ||
+                !tt::try_vec_grow(folder_segs, folder_segs.size() + nc->folders.size())) {
+                error = "out of memory";
+                return false;
+            }
             for (size_t j = 0; j < nc->folders.size(); j++) {
+                std::vector<segment> seg;
+                if (!tt::try_vec_grow(seg, 1)) { error = "out of memory"; return false; }
+                seg.push_back({ nc.get(), nc->folders[j].data_off, nc->folders[j].ndata });
                 folders.push_back(nc->folders[j]);
-                folder_segs.push_back({ { nc.get(), nc->folders[j].data_off, nc->folders[j].ndata } });
+                folder_segs.push_back(std::move(seg));
             }
         }
         for (const auto &nf : nc->files) {
             if (nf.folder == 0xFFFD || nf.folder == 0xFFFF) continue;   /* already present in prev */
-            tt_cab_file copy = nf;
+            tt_cab_file copy;
+            if (!tt::try_str_reserve(copy.name, nf.name.size()) ||
+                !tt::try_vec_grow(files, files.size() + 1)) {
+                error = "out of memory";
+                return false;
+            }
+            copy.name = nf.name;
+            copy.size = nf.size;
+            copy.offset = nf.offset;
+            copy.folder = nf.folder;
+            copy.date = nf.date;
+            copy.time = nf.time;
+            copy.attribs = nf.attribs;
             if (copy.folder == 0xFFFE) {
                 if (folders.empty()) { error = "invalid continuation folder"; return false; }
                 copy.folder = (uint16_t)(folders.size() - 1);
@@ -249,6 +290,7 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
         if (fi < folder_segs.size()) {
             segs_ptr = &folder_segs[fi];
         } else {
+            if (!tt::try_vec_grow(es->fallback_segs, 1)) { error = "out of memory"; return false; }
             es->fallback_segs.assign(1, { this, fo.data_off, fo.ndata });
             segs_ptr = &es->fallback_segs;
         }
@@ -268,6 +310,7 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
                 if (!ulen) {
                     if (si + 1 >= segs.size()) { error = "data block continues in the next cabinet (not supported)"; ok = false; break; }
                     if (split_in.size() + clen > 65535u) { error = "split data block too large"; ok = false; break; }
+                    if (!tt::try_vec_grow(split_in, split_in.size() + clen)) { error = "out of memory"; ok = false; break; }
                     split_in.insert(split_in.end(), in.begin(), in.end());
                     continue;
                 }
@@ -275,6 +318,7 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
                 size_t in_len = clen;
                 if (!split_in.empty()) {
                     if (split_in.size() + clen > 65535u) { error = "split data block too large"; ok = false; break; }
+                    if (!tt::try_vec_grow(split_in, split_in.size() + clen)) { error = "out of memory"; ok = false; break; }
                     split_in.insert(split_in.end(), in.begin(), in.end());
                     in_ptr = split_in.data();
                     in_len = split_in.size();
@@ -296,8 +340,11 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
                     int r = inflate(&es->zs, Z_FINISH);
                     if ((r != Z_STREAM_END && r != Z_OK && r != Z_BUF_ERROR) || outb.size() - es->zs.avail_out != ulen) { error = "corrupt MSZIP block"; ok = false; break; }
                     data = outb.data();
-                    if (ulen >= 32768) hist.assign(data + ulen - 32768, data + ulen);
-                    else {
+                    if (ulen >= 32768) {
+                        if (!tt::try_vec_grow(hist, 32768)) { error = "out of memory"; ok = false; break; }
+                        hist.assign(data + ulen - 32768, data + ulen);
+                    } else {
+                        if (!tt::try_vec_grow(hist, hist.size() + ulen)) { error = "out of memory"; ok = false; break; }
                         hist.insert(hist.end(), data, data + ulen);
                         if (hist.size() > 32768) hist.erase(hist.begin(), hist.end() - 32768);
                     }

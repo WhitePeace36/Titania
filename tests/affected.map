@@ -21348,3 +21348,9 @@ packaging/steam/proton                ^test_h38_p1_bld_stub_pkg_1440\b
 packaging/arch/PKGBUILD               ^test_h38_p1_bld_stub_pkg_1440\b
 packaging/arch/.SRCINFO               ^test_h38_p1_bld_stub_pkg_1440\b
 tests/test_h38_p1_bld_stub_pkg_1440.c ^test_h38_p1_bld_stub_pkg_1440\b
+# test_h38_p1_share_cab_ndr_1440: Hunt 38 P1 Share + Cabinet + NDR Ext
+src/share.cpp                         ^test_h38_p1_share_cab_ndr_1440\b
+src/cabinet.cpp                       ^test_h38_p1_share_cab_ndr_1440\b
+src/cab.cpp                           ^test_h38_p1_share_cab_ndr_1440\b
+src/ndr_ext.cpp                       ^test_h38_p1_share_cab_ndr_1440\b
+tests/test_h38_p1_share_cab_ndr_1440.c ^test_h38_p1_share_cab_ndr_1440\b

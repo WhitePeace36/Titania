@@ -180,8 +180,9 @@ bool others_range(int fd, off_t start, int len)
 {
     struct flock f = {};
     f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = start; f.l_len = len;
-    if (fcntl(fd, F_OFD_GETLK, &f)) return false;
-    return f.l_type != F_UNLCK;
+    int r;
+    do r = fcntl(fd, F_OFD_GETLK, &f); while (r < 0 && errno == EINTR);
+    return r == 0 && f.l_type != F_UNLCK;
 }
 /* fn(first byte, how many) for each run of bytes in the mask, until one is true */
 template <class F> bool runs(uint16_t mask, F fn)
@@ -358,7 +359,9 @@ void init_lock_dir(void)
                 if (m != MAP_FAILED) {
                     auto *h = (share_hint *)m;
                     tt_nosuspend_enter();
+                    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
                     lk(fd, F_OFD_SETLKW, F_WRLCK, 0);
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
                     bool mismatch = false;
                     if (!others_range(fd, 1, 1) && !others_range(fd, 16, 48)) {
                         clear_old_files(h);
@@ -2304,7 +2307,9 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, std::string *
             if (target) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
             if (S_ISLNK(ss.st_mode)) {
                 std::string sp;
-                const char *src_p = tt_fd_path(o->u.file.fd, &sp) ? sp.c_str() : o->u.file.path;
+                bool have_sp = tt_fd_path(o->u.file.fd, &sp);
+                tt::Malloc<char> fp(have_sp ? nullptr : tt_file_path_dup(o));
+                const char *src_p = have_sp ? sp.c_str() : fp.get();
                 if (src_p) tt_link_mark_copy(src_p, &ss, name ? name->c_str() : dst, false);
             }
             tt_shortcuts_changed_unix(dst);
