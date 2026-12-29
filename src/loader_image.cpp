@@ -411,7 +411,7 @@ static int image_cache_open(const char *name, size_t size)
     int fd;
     do { fd = open(name, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     struct stat st;
-    if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode) || (size_t)st.st_size != size)) { close(fd); fd = -1; unlink(name); }
+    if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size != size)) { close(fd); fd = -1; unlink(name); }
     return fd;
 }
 
@@ -542,6 +542,7 @@ static int image_cache_map(const char *path, int src, const struct stat *st, con
  * whichever is further; the whole file when its headers cannot be read (map_pe's checks then reject it) */
 static off_t pe_mapped_length(int fd, off_t size)
 {
+    if (size < 0) return size;
     std::unique_ptr<uint8_t[]> h(new (std::nothrow) uint8_t[4096]);
     if (!h) return size;
     ssize_t rn = tt_pread_some(fd, h.get(), 4096, 0);
@@ -780,7 +781,14 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
         close(fd); *err = 193; image_status = not_pe_status(h, n > 0 ? (size_t)n : 0);
         return NULL;
     }
-    uint8_t *file = ((uint8_t*)mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0));
+    if ((uint64_t)st.st_size > (uint64_t)SIZE_MAX - 0xFFFu) {   /* exceeds address space / mmap page-rounded size_t */
+        uint8_t h[2] = {};
+        ssize_t n = tt_pread_some(fd, h, sizeof h, 0);
+        close(fd); *err = 193; /* ERROR_BAD_EXE_FORMAT */
+        image_status = (n >= 2 && h[0] == 'M' && h[1] == 'Z') ? (NTSTATUS)0xC000007B : not_pe_status(h, n > 0 ? (size_t)n : 0);
+        return NULL;
+    }
+    uint8_t *file = ((uint8_t*)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0));
     struct FdClose { int fd; ~FdClose() { close(fd); } } fd_guard{ fd };   /* open until the headers are mapped from it */
     if (file == MAP_FAILED) { *err = map_errno(errno); return NULL; }
     struct Unmap { uint8_t *p; size_t n; ~Unmap() { munmap(p, n); } } file_guard{ file, (size_t)st.st_size };

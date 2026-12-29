@@ -21462,3 +21462,10 @@ tools/audit_abi.py                    ^test_h40_p1_adv_vk32_1440\b
 packaging/arch/titania.install        ^test_h40_p1_adv_vk32_1440\b
 packaging/steam/build.sh              ^test_h40_p1_adv_vk32_1440\b
 tests/test_h40_p1_adv_vk32_1440.c     ^test_h40_p1_adv_vk32_1440\b
+
+# test_h40_p1_ncrypt_sip_1440: H38-SEC-02 NCrypt wrap blobs, H40-I386-13 >=4GiB load_pe_file, H38-COM-12 MsiSIP V1, H37-WSI-06 vblank unwind
+src/crypto_ncrypt.inc                 ^test_h40_p1_ncrypt_sip_1440\b
+src/loader_image.cpp                  ^test_h40_p1_ncrypt_sip_1440\b
+src/msisip.cpp                        ^test_h40_p1_ncrypt_sip_1440\b
+src/vblank.cpp                        ^test_h40_p1_ncrypt_sip_1440\b
+tests/test_h40_p1_ncrypt_sip_1440.c   ^test_h40_p1_ncrypt_sip_1440\b

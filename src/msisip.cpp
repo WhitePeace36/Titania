@@ -267,6 +267,21 @@ static bool msi_compute_digest(cfb::File &cf, const EVP_MD *md, std::vector<BYTE
     return true;
 }
 
+constexpr size_t kMinSubjSize = offsetof(MSISIP_SUBJECTINFO, dwReserved2);
+static_assert(kMinSubjSize == (sizeof(void *) == 8 ? 0x58u : 0x34u), "SIP_SUBJECTINFO min size");
+
+static bool read_subject_info(const MSISIP_SUBJECTINFO *src, MSISIP_SUBJECTINFO &dst)
+{
+    if (!src) return false;
+    DWORD cbSize = 0;
+    if (!tt_peek_u32(src, &cbSize) || cbSize < kMinSubjSize) return false;
+    size_t copy_len = std::min<size_t>(cbSize, sizeof(MSISIP_SUBJECTINFO));
+    dst = {};
+    if (!tt_peek_copy(&dst, src, copy_len)) return false;
+    dst.cbSize = cbSize;
+    return true;
+}
+
 static bool open_subject_fd(const MSISIP_SUBJECTINFO &subj, SubjectFd &sf, bool rw)
 {
     if (subj.hFile && subj.hFile != (HANDLE)(intptr_t)-1 && sf.open_handle(subj.hFile, rw))
@@ -330,7 +345,8 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
                                              DWORD *pdwEncodingType, DWORD dwIndex,
                                              DWORD *pcbSignedDataMsg, BYTE *pbSignedDataMsg)
 {
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
+    MSISIP_SUBJECTINFO subj{};
+    if (!read_subject_info(pSubjectInfo, subj) ||
         !pcbSignedDataMsg || !tt_mem_writable(pcbSignedDataMsg, sizeof *pcbSignedDataMsg)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -344,8 +360,6 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
         return FALSE;
     }
 
-    MSISIP_SUBJECTINFO subj{};
-    memcpy(&subj, pSubjectInfo, sizeof subj);
     SubjectFd sf;
     bool loaded = false;
     if (subj.hFile && subj.hFile != (HANDLE)(intptr_t)-1)
@@ -450,14 +464,13 @@ static WINAPI BOOL tt_MsiSIPPutSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
                                              DWORD cbSignedDataMsg, BYTE *pbSignedDataMsg)
 {
     (void)dwEncodingType;
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
+    MSISIP_SUBJECTINFO subj{};
+    if (!read_subject_info(pSubjectInfo, subj) ||
         !pdwIndex || !tt_mem_writable(pdwIndex, sizeof *pdwIndex) ||
         !cbSignedDataMsg || !pbSignedDataMsg || !tt_mem_readable(pbSignedDataMsg, cbSignedDataMsg)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    MSISIP_SUBJECTINFO subj{};
-    memcpy(&subj, pSubjectInfo, sizeof subj);
     SubjectFd sf;
     if (!open_subject_fd(subj, sf, true)) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -499,7 +512,8 @@ static WINAPI BOOL tt_MsiSIPPutSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
 
 static WINAPI BOOL tt_MsiSIPRemoveSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo, DWORD dwIndex)
 {
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo)) {
+    MSISIP_SUBJECTINFO subj{};
+    if (!read_subject_info(pSubjectInfo, subj)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -507,8 +521,6 @@ static WINAPI BOOL tt_MsiSIPRemoveSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo
         tt_set_last_error(CRYPT_E_NO_MATCH_);
         return FALSE;
     }
-    MSISIP_SUBJECTINFO subj{};
-    memcpy(&subj, pSubjectInfo, sizeof subj);
     SubjectFd sf;
     if (!open_subject_fd(subj, sf, true)) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -536,27 +548,12 @@ static WINAPI BOOL tt_MsiSIPRemoveSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo
 static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
                                                DWORD *pcbIndirectData, void *pIndirectData)
 {
-    constexpr size_t kMinSubjSize = offsetof(MSISIP_SUBJECTINFO, dwReserved2);
-    static_assert(kMinSubjSize == (sizeof(void *) == 8 ? 0x58u : 0x34u), "SIP_SUBJECTINFO min size");
-
-    if (!pSubjectInfo || !pcbIndirectData || !tt_mem_writable(pcbIndirectData, sizeof *pcbIndirectData) ||
-        !tt_mem_readable(pSubjectInfo, kMinSubjSize)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    DWORD cbSize = 0;
-    memcpy(&cbSize, pSubjectInfo, sizeof(cbSize));
-    if (cbSize < kMinSubjSize) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    size_t copy_len = std::min<size_t>(cbSize, sizeof(MSISIP_SUBJECTINFO));
-    if (!tt_mem_readable(pSubjectInfo, copy_len)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     MSISIP_SUBJECTINFO subj{};
-    memcpy(&subj, pSubjectInfo, copy_len);
+    if (!pcbIndirectData || !tt_mem_writable(pcbIndirectData, sizeof *pcbIndirectData) ||
+        !read_subject_info(pSubjectInfo, subj)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
 
     /* Win11 26100 requires non-NULL DigestAlgorithm.pszObjId and pgSubjectType == GUID_MSI_SIP. */
     if (!subj.DigestAlgorithm.pszObjId) {
@@ -726,15 +723,13 @@ static WINAPI BOOL tt_MsiSIPCreateIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
 
 static WINAPI BOOL tt_MsiSIPVerifyIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo, void *pIndirectData)
 {
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        !pIndirectData || !tt_mem_readable(pIndirectData, sizeof(MSISIP_INDIRECT_DATA))) {
+    MSISIP_SUBJECTINFO subj{};
+    MSISIP_INDIRECT_DATA ind{};
+    if (!read_subject_info(pSubjectInfo, subj) ||
+        !pIndirectData || !tt_peek_copy(&ind, pIndirectData, sizeof ind)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    MSISIP_SUBJECTINFO subj{};
-    MSISIP_INDIRECT_DATA ind{};
-    memcpy(&subj, pSubjectInfo, sizeof subj);
-    memcpy(&ind, pIndirectData, sizeof ind);
 
     size_t olen = 0;
     if (!ind.DigestAlgorithm.pszObjId || !tt_peek_len(ind.DigestAlgorithm.pszObjId, &olen) ||

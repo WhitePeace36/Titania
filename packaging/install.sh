@@ -40,20 +40,28 @@
 set -eu
 
 cmd=${1:-}
-PREFIX=${PREFIX:-/usr/local}
-BINDIR=${BINDIR:-$PREFIX/bin}
-LIBDIR=${LIBDIR:-$PREFIX/lib}
-DATADIR=${DATADIR:-$PREFIX/share}
+die() { echo "install.sh: $*" >&2; exit 1; }
+case ${PREFIX:-}${BINDIR:-}${LIBDIR:-}${DATADIR:-} in *"
+"*) die "paths with newlines are not supported" ;; esac
+strip_slashes() {
+    p=$1
+    while case $p in */) [ "$p" != / ] ;; *) false ;; esac; do p=${p%/}; done
+    printf '%s' "$p"
+}
+xdg_exec_quote() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\\\\\/g' -e 's/"/\\\\"/g' -e 's/\$/\\\\$/g' -e 's/`/\\\\`/g' -e 's/%/%%/g'
+}
+PREFIX=$(strip_slashes "${PREFIX:-/usr/local}")
+BINDIR=$(strip_slashes "${BINDIR:-${PREFIX%/}/bin}")
+LIBDIR=$(strip_slashes "${LIBDIR:-${PREFIX%/}/lib}")
+DATADIR=$(strip_slashes "${DATADIR:-${PREFIX%/}/share}")
 DESTDIR=${DESTDIR:-}
 BUILD=${BUILD:-build}
 BUILD32=${BUILD32:-build32}
 DEPS=${DEPS:-deps}
-TTLIB=$LIBDIR/titania
+TTLIB=${LIBDIR%/}/titania
 MANIFEST=$TTLIB/install-manifest
 
-die() { echo "install.sh: $*" >&2; exit 1; }
-case $PREFIX$BINDIR$LIBDIR$DATADIR in *"
-"*) die "paths with newlines are not supported" ;; esac
 for p in "$PREFIX" "$BINDIR" "$LIBDIR" "$DATADIR"; do
     case $p in /*) ;; *) die "$p: PREFIX, BINDIR, LIBDIR and DATADIR must be absolute" ;; esac
 done
@@ -143,18 +151,19 @@ do_install() {
     else
         echo "install.sh: $BUILD32/titania not built (make all32): 32-bit programs will not run" >&2
     fi
-    link "$TTLIB/x86_64/titania" "$BINDIR/titania"
+    link "$TTLIB/x86_64/titania" "${BINDIR%/}/titania"
     # the desktop's handler for Windows programs and shortcuts (the MIME types of shared-mime-info)
     desktop=$(mktemp)
+    exec_bin=$(xdg_exec_quote "${BINDIR%/}/titania")
     printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Titania' 'GenericName=Windows program runner' \
-        'Comment=Run Windows programs and shortcuts on Wayland' "Exec=$BINDIR/titania --open %f" \
+        'Comment=Run Windows programs and shortcuts on Wayland' "Exec=\"$exec_bin\" --open %f" \
         'Icon=titania' 'Terminal=false' 'StartupNotify=false' 'NoDisplay=true' \
         'MimeType=application/x-ms-dos-executable;application/vnd.microsoft.portable-executable;application/x-dosexec;application/x-msdownload;application/x-msdos-program;application/x-ms-ne-executable;application/x-msi;application/x-ms-shortcut;application/x-bat;' \
         >"$desktop"
-    file 644 "$desktop" "$DATADIR/applications/titania.desktop"
+    file 644 "$desktop" "${DATADIR%/}/applications/titania.desktop"
     rm -f "$desktop"
-    if [ -f "assets/titania-icon.svg" ]; then file 644 "assets/titania-icon.svg" "$DATADIR/icons/hicolor/scalable/apps/titania.svg"; fi
-    if [ -f "assets/titania-icon-512.png" ]; then file 644 "assets/titania-icon-512.png" "$DATADIR/icons/hicolor/512x512/apps/titania.png"; fi
+    if [ -f "assets/titania-icon.svg" ]; then file 644 "assets/titania-icon.svg" "${DATADIR%/}/icons/hicolor/scalable/apps/titania.svg"; fi
+    if [ -f "assets/titania-icon-512.png" ]; then file 644 "assets/titania-icon-512.png" "${DATADIR%/}/icons/hicolor/512x512/apps/titania.png"; fi
     # Titania's own components (packaging/deps.sh), found by the runtime at ../<name> (src/proton.cpp tt_bundled_path);
     # tree skips the build scripts' dot files (.stamp, .commit, ...)
     for c in dxvk vkd3d-proton vkd3d lib fonts; do if [ -d "$DEPS/$c" ]; then tree "$DEPS/$c" "$TTLIB/$c"; fi; done

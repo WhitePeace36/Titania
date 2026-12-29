@@ -46,7 +46,7 @@ for li, path in enumerate(libs):
         if name not in undef or name in seen:
             continue
         seen.add(name)
-        data = f[1] not in 'TtWwi'
+        data = f[1] not in 'TtWwiI'
         size = int(f[3], 16) if data and len(f) > 3 else 0
         if data and not size:
             sys.exit('gen_hostlibs: data symbol %s without a size' % name)

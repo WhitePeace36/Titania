@@ -1241,12 +1241,20 @@ LONG nc_wrap_with_key(ULONG_PTR wrap_h, bool wrap, const BYTE *in, size_t n, std
             oaep_info oi = { (const WCHAR *)u"SHA256", nullptr, 0 };
             ULONG enc_len = 0;
             NTSTATUS_ st = rsa_crypt(nk->k, true, ephem, sizeof ephem, &oi, nullptr, 0, &enc_len, PAD_OAEP);
-            std::vector<BYTE> enc_key(st ? 0 : enc_len);
-            if (!st) st = rsa_crypt(nk->k, true, ephem, sizeof ephem, &oi, enc_key.data(), enc_len, &enc_len, PAD_OAEP);
+            std::vector<BYTE> enc_key;
+            if (!st) {
+                if (!tt::try_vec_grow(enc_key, enc_len)) st = ST_NO_MEMORY;
+                else {
+                    enc_key.resize(enc_len);
+                    st = rsa_crypt(nk->k, true, ephem, sizeof ephem, &oi, enc_key.data(), enc_len, &enc_len, PAD_OAEP);
+                }
+            }
             OPENSSL_cleanse(ephem, sizeof ephem);
             if (st) { OPENSSL_cleanse(wrapped_body.data(), wrapped_body.size()); return nt2nte(st); }
             enc_key.resize(enc_len);
             DWORD hdr[2] = { NC_WRAP_MAGIC, (DWORD)enc_key.size() };
+            size_t total = sizeof hdr + enc_key.size() + wrapped_body.size();
+            if (!tt::try_vec_grow(out, total)) { OPENSSL_cleanse(wrapped_body.data(), wrapped_body.size()); return NTE_NO_MEMORY__; }
             out.assign((const BYTE *)hdr, (const BYTE *)hdr + sizeof hdr);
             out.insert(out.end(), enc_key.begin(), enc_key.end());
             out.insert(out.end(), wrapped_body.begin(), wrapped_body.end());
@@ -1257,13 +1265,11 @@ LONG nc_wrap_with_key(ULONG_PTR wrap_h, bool wrap, const BYTE *in, size_t n, std
             if (n < 8) return NTE_BAD_DATA___;
             DWORD hdr[2];
             memcpy(hdr, in, sizeof hdr);
-            if (hdr[0] != NC_WRAP_MAGIC || hdr[1] == 0 || hdr[1] > n - 8) return NTE_BAD_DATA___;
+            if (hdr[0] != NC_WRAP_MAGIC || hdr[1] != ec_bytes(nk->k->bits) || hdr[1] > n - 8) return NTE_BAD_DATA___;
             oaep_info oi = { (const WCHAR *)u"SHA256", nullptr, 0 };
             ULONG dec_len = 0;
-            NTSTATUS_ st = rsa_crypt(nk->k, false, (BYTE *)(in + 8), hdr[1], &oi, nullptr, 0, &dec_len, PAD_OAEP);
-            if (st || dec_len != 32) return NTE_BAD_DATA___;
             BYTE ephem[32];
-            st = rsa_crypt(nk->k, false, (BYTE *)(in + 8), hdr[1], &oi, ephem, sizeof ephem, &dec_len, PAD_OAEP);
+            NTSTATUS_ st = rsa_crypt(nk->k, false, (BYTE *)(in + 8), hdr[1], &oi, ephem, sizeof ephem, &dec_len, PAD_OAEP);
             if (st || dec_len != 32) { OPENSSL_cleanse(ephem, sizeof ephem); return NTE_BAD_DATA___; }
             std::vector<unsigned char> plain;
             NTSTATUS_ ust = aes_wrap_pad(ephem, sizeof ephem, false, in + 8 + hdr[1], n - 8 - hdr[1], plain);
@@ -1283,19 +1289,64 @@ LONG nc_wrap_with_key(ULONG_PTR wrap_h, bool wrap, const BYTE *in, size_t n, std
     }
     return NTE_INVALID_HANDLE__;
 }
-/* the export policy check of NCryptExportKey for every blob type (0: allowed); encrypted: a
- * password-encrypted PKCS#8 export, which NCRYPT_ALLOW_EXPORT_FLAG suffices for */
-LONG export_allowed(const nc_key *k, const WCHAR *type, bool encrypted)
-{
-    if (public_blob(type)) return 0;
-    if (!known_private_blob(type)) return NTE_INVALID_PARAMETER__;   /* before the policy (Win11 26100) */
-    if (!k->k->priv) return NTE_BAD_KEY_STATE___;
-    DWORD need = encrypted ? NC_ALLOW_EXPORT | NC_ALLOW_PLAINTEXT_EXPORT : NC_ALLOW_PLAINTEXT_EXPORT;
-    return k->export_policy & need ? 0 : NTE_NOT_SUPPORTED__;
-}
 bool is_nc_wrap_blob(const WCHAR *type)
 {
     return wieq(type, "OPAQUETRANSPORTBLOB") || wieq(type, "PROTECTEDKEYBLOB") || wieq(type, "Rfc3565KeyWrapBlob");
+}
+/* detect inner key blob format unwrapped from a transport/protected/RFC3565 envelope */
+const WCHAR *detect_wrapped_inner_type(const BYTE *data, DWORD n)
+{
+    if (!data || n < 4) return nullptr;
+    DWORD magic = 0;
+    memcpy(&magic, data, 4);
+    switch (magic) {
+    case RSA_PUB_MAGIC: case DH_PUB_MAGIC: case DSA_PUB_MAGIC: case DSA_PUB_V2:
+    case 0x314B4345u: case 0x334B4345u: case 0x354B4345u:
+    case 0x31534345u: case 0x33534345u: case 0x35534345u:
+        return (const WCHAR *)u"PUBLICBLOB";
+    case RSA_PRIV_MAGIC: case RSA_FULL_MAGIC: case DH_PRIV_MAGIC: case DSA_PRIV_MAGIC: case DSA_PRIV_V2:
+    case 0x324B4345u: case 0x344B4345u: case 0x364B4345u:
+    case 0x32534345u: case 0x34534345u: case 0x36534345u:
+        return (const WCHAR *)u"PRIVATEBLOB";
+    case ECDH_PUB_GENERIC: case ECDSA_PUB_GENERIC:
+        if (n >= 32) {
+            DWORD ver = 0, ct = 0;
+            memcpy(&ver, data + 4, 4);
+            memcpy(&ct, data + 8, 4);
+            if (ver == 1 && ct == 1) return (const WCHAR *)u"ECCFULLPUBLICBLOB";
+        }
+        return (const WCHAR *)u"PUBLICBLOB";
+    case ECDH_PRIV_GENERIC: case ECDSA_PRIV_GENERIC:
+        if (n >= 32) {
+            DWORD ver = 0, ct = 0;
+            memcpy(&ver, data + 4, 4);
+            memcpy(&ct, data + 8, 4);
+            if (ver == 1 && ct == 1) return (const WCHAR *)u"ECCFULLPRIVATEBLOB";
+        }
+        return (const WCHAR *)u"PRIVATEBLOB";
+    case MLKEM_PUB_MAGIC:  return (const WCHAR *)u"MLKEMPUBLICBLOB";
+    case MLKEM_PRIV_MAGIC: return (const WCHAR *)u"MLKEMPRIVATEBLOB";
+    case MLKEM_SEED_MAGIC: return (const WCHAR *)u"MLKEMPRIVATESEEDBLOB";
+    default: break;
+    }
+    if (data[0] == 0x30) return (const WCHAR *)u"PKCS8_PRIVATEKEY";
+    if (n >= 20 && (data[0] == 6 || data[0] == 7) && data[1] == 2) {
+        DWORD cmagic = 0;
+        memcpy(&cmagic, data + 8, 4);
+        if (cmagic == 0x31415352u && data[0] == 6) return (const WCHAR *)u"CAPIPUBLICBLOB";
+        if (cmagic == 0x32415352u && data[0] == 7) return (const WCHAR *)u"CAPIPRIVATEBLOB";
+    }
+    return nullptr;
+}
+/* the export policy check of NCryptExportKey for every blob type (0: allowed); encrypted: a
+ * password-encrypted PKCS#8 or key-wrapped export, which NCRYPT_ALLOW_EXPORT_FLAG suffices for */
+LONG export_allowed(const nc_key *k, const WCHAR *type, bool encrypted)
+{
+    if (public_blob(type)) return 0;
+    if (!known_private_blob(type) && !(encrypted && is_nc_wrap_blob(type))) return NTE_INVALID_PARAMETER__;   /* before the policy (Win11 26100) */
+    if (!k->k->priv) return NTE_BAD_KEY_STATE___;
+    DWORD need = encrypted ? NC_ALLOW_EXPORT | NC_ALLOW_PLAINTEXT_EXPORT : NC_ALLOW_PLAINTEXT_EXPORT;
+    return k->export_policy & need ? 0 : NTE_NOT_SUPPORTED__;
 }
 constexpr LONG CRYPT_E_BAD_ENCODE__ = (LONG)0x80092002, CRYPT_E_ASN1_EOD__ = (LONG)0x80093102,
                CRYPT_E_ASN1_CORRUPT__ = (LONG)0x80093103, CRYPT_E_ASN1_BADTAG__ = (LONG)0x8009310B,
@@ -1390,31 +1441,45 @@ static WINAPI LONG tt_NCryptImportKey(ULONG_PTR prov, ULONG_PTR impkey, const WC
     nc_ref<nc_prov> p(as_ncprov(prov));
     if (!p) return NTE_INVALID_HANDLE__;
     if (!out || !type) return RPC_NULL_REF;
-    if (!tt_mem_writable(out, sizeof *out) || !tt_safe_cwcsnlen(type, 256, nullptr)) return NTE_INVALID_PARAMETER__;
+    size_t tlen = 0;
+    if (!tt_mem_writable(out, sizeof *out) || !tt_safe_cwcsnlen(type, 256, &tlen)) return NTE_INVALID_PARAMETER__;
+    WCHAR type_buf[257];
+    if (tlen && !tt_peek_copy(type_buf, type, tlen * sizeof(WCHAR))) return NTE_INVALID_PARAMETER__;
+    type_buf[tlen] = 0;
+    type = type_buf;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_MACHINE_KEY | NCRYPT_OVERWRITE | NCRYPT_DO_NOT_FINALIZE | NCRYPT_NO_KEY_VALIDATION | 0x1 /* legacy */)) return NTE_BAD_FLAGS__;
     if (!data || !n || !tt_mem_readable(data, n)) return NTE_INVALID_PARAMETER__;
     if (!nc_params_readable(params)) return NTE_INVALID_PARAMETER__;
     if (p->is_pcp) {
-        ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
+        ULONG_PTR z = 0; tt_poke_copy(out, &z, sizeof z);
         struct stat tst{};
         if (stat("/dev/tpmrm0", &tst) == 0) return NTE_DEVICE_NOT_READY__;
         return NTE_NOT_SUPPORTED__;
     }
     std::vector<BYTE> unwrapped_buf;
+    struct UnwrapCleanse {
+        std::vector<BYTE> &b;
+        ~UnwrapCleanse() { if (!b.empty()) OPENSSL_cleanse(b.data(), b.size()); }
+    } unwrap_cleanse{ unwrapped_buf };
     if (impkey) {
         nc_ref<nc_key> ik(as_nckey(impkey));
         ref<cng_key> isk(ik ? nullptr : key_get((void *)impkey));
         if (!ik && !isk) return NTE_INVALID_HANDLE__;
         if (!is_nc_wrap_blob(type)) return NTE_NOT_SUPPORTED__;
-        LONG ur = nc_wrap_with_key(impkey, false, data, n, unwrapped_buf);
+        std::vector<BYTE> in_snap;
+        if (!tt::try_vec_grow(in_snap, n)) return NTE_NO_MEMORY__;
+        in_snap.resize(n);
+        if (!tt_peek_copy(in_snap.data(), data, n)) return NTE_INVALID_PARAMETER__;
+        LONG ur = nc_wrap_with_key(impkey, false, in_snap.data(), in_snap.size(), unwrapped_buf);
         if (ur) return ur;
+        if (unwrapped_buf.empty() || unwrapped_buf.size() > 0xFFFFFFFFu) return NTE_BAD_DATA___;
         data = unwrapped_buf.data();
         n = (DWORD)unwrapped_buf.size();
+        type = detect_wrapped_inner_type(data, n);
+        if (!type) return NTE_BAD_DATA___;
+    } else if (is_nc_wrap_blob(type)) {
+        return NTE_INVALID_PARAMETER__;
     }
-    struct UnwrapCleanse {
-        std::vector<BYTE> &b;
-        ~UnwrapCleanse() { if (!b.empty()) OPENSSL_cleanse(b.data(), b.size()); }
-    } unwrap_cleanse{ unwrapped_buf };
     EVP_PKEY *pk = nullptr;
     std::string alg;
     if (wieq(type, "PKCS8_PRIVATEKEY")) {
@@ -1511,7 +1576,12 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
     nc_ref<nc_key> k(as_nckey(h));
     if (!k) return NTE_INVALID_HANDLE__;
     if (!type || !res) return RPC_NULL_REF;
-    if (!tt_safe_cwcsnlen(type, 256, nullptr) || !tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
+    size_t tlen = 0;
+    if (!tt_safe_cwcsnlen(type, 256, &tlen) || !tt_mem_writable(res, sizeof *res)) return NTE_INVALID_PARAMETER__;
+    WCHAR type_buf[257];
+    if (tlen && !tt_peek_copy(type_buf, type, tlen * sizeof(WCHAR))) return NTE_INVALID_PARAMETER__;
+    type_buf[tlen] = 0;
+    type = type_buf;
     if (out && cb && !tt_mem_writable(out, cb)) return NTE_INVALID_PARAMETER__;
     if (flags & ~(NCRYPT_SILENT | 0x800 /* NCRYPT_EXPORT_LEGACY_FLAG */)) return NTE_BAD_FLAGS__;
     if (!k->finalized) return NTE_BAD_KEY_STATE___;
@@ -1576,11 +1646,17 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
         if (a->kind != AK_RSA) return NTE_NOT_SUPPORTED__;
         b = private_blob(a->pk, CALG_RSA_KEYX_);
     } else {
+        const WCHAR *inner_type = type;
+        if (expkey) {
+            bool use_ecc_full = (a->kind == AK_ECDH || a->kind == AK_ECDSA) && a->generic && a->curve != CURVE_25519;
+            inner_type = use_ecc_full ? (const WCHAR *)u"ECCFULLPRIVATEBLOB" : (const WCHAR *)u"PRIVATEBLOB";
+        }
         ULONG need = 0;
-        NTSTATUS_ st = tt_BCryptExportKey(a, nullptr, type, nullptr, 0, &need, 0);
+        NTSTATUS_ st = tt_BCryptExportKey(a, nullptr, inner_type, nullptr, 0, &need, 0);
         if (st) return nt2nte(st);
+        if (need && !tt::try_vec_grow(b, need)) return NTE_NO_MEMORY__;
         b.resize(need);
-        st = tt_BCryptExportKey(a, nullptr, type, b.data(), need, &need, 0);
+        st = tt_BCryptExportKey(a, nullptr, inner_type, b.data(), need, &need, 0);
         if (st) { OPENSSL_cleanse(b.data(), b.size()); return nt2nte(st); }
         b.resize(need);
     }
@@ -1591,9 +1667,13 @@ static WINAPI LONG tt_NCryptExportKey(ULONG_PTR h, ULONG_PTR expkey, const WCHAR
         if (wr) return wr;
         b = std::move(wrapped);
     }
-    *res = (DWORD)b.size();
     LONG r = 0;
-    if (out) { if (cb < b.size()) r = NTE_BUFFER_TOO_SMALL__; else memcpy(out, b.data(), b.size()); }
+    if (out) {
+        if (cb < b.size()) r = NTE_BUFFER_TOO_SMALL__;
+        else if (!b.empty() && !tt_poke_copy(out, b.data(), b.size())) r = NTE_INVALID_PARAMETER__;
+    }
+    DWORD out_sz = (DWORD)b.size();
+    if (r != NTE_INVALID_PARAMETER__ && !tt_poke_copy(res, &out_sz, sizeof out_sz)) r = NTE_INVALID_PARAMETER__;
     OPENSSL_cleanse(b.data(), b.size());
     return r;
 }

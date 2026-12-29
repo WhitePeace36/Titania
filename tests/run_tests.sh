@@ -9002,6 +9002,7 @@ finally:
 " "$R"
     echo "TEST_H40_P1_ADV_VK32_1440 FULL OK"
 '
+run "test_h40_p1_ncrypt_sip_1440 (H38-SEC-02 NCrypt wrapped blobs, H40-I386-13 >=4GiB PE size guard, H38-COM-12 MsiSIP V1 page-edge guard, H37-WSI-06 vblank TerminateThread unwind)" "TEST_H40_P1_NCRYPT_SIP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h40_p1_ncrypt_sip_1440.exe
 run "test_p0_bodycam_eac_p2_1440 (BODYCAM-EAC-X64WIN Part 2 early eac_wine_pid + proclist on TID==PID pre-PRCTL3 & failed-load cleanup + H37-AC-05 i386/x64 SUD dtor + H37-AC-08 BE launcher PROTON_ORIG_LAUNCHER_NAME --no-z-drive)" "TEST_P0_BODYCAM_EAC_P2_1440 FULL OK" python3 -I -c '
 import glob, os, re, shutil, struct, subprocess, sys, tempfile, time
 

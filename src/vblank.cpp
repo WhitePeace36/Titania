@@ -32,6 +32,7 @@
 #include "user.h"
 #include "display.h"
 #include "frame_trace.h"
+#include "util/unwind_undo.h"
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -360,7 +361,14 @@ void tt_vblank_wait(int mon, int64_t after_ns)
     void *orig_out = __atomic_load_n(&tt_wl_monitor(mon)->output, __ATOMIC_ACQUIRE);
     tt_vblank_query(mon, after_ns, &v);
     const uint64_t count0 = v.count;
+    /* Guard vblank_waiters across interruptible futex wait so TerminateThread unwind never leaks it */
+    tt::UnwindUndo waiter_undo((void *)nullptr,
+        [](void *p) { if (p) __atomic_sub_fetch((uint32_t *)p, 1u, __ATOMIC_RELEASE); },
+        /*at_end=*/true);
+    tt_nosuspend_enter();
     __atomic_add_fetch(&vblank_waiters, 1, __ATOMIC_SEQ_CST);
+    waiter_undo.held(&vblank_waiters);
+    tt_nosuspend_leave();
     for (;;) {
         uint32_t w = __atomic_load_n(&wake_word, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&tt_wl_monitor(mon)->output, __ATOMIC_ACQUIRE) != orig_out) break;
@@ -371,7 +379,10 @@ void tt_vblank_wait(int mon, int64_t after_ns)
         struct timespec abs = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
         tt_wait_syscall(SYS_futex, &wake_word, FUTEX_WAIT_BITSET_PRIVATE, w, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
     }
+    tt_nosuspend_enter();
+    waiter_undo.end();
     __atomic_sub_fetch(&vblank_waiters, 1, __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
 }
 
 /* Unified vertical timing + scanline computation (TIME-11: shared by D3DKMTGetScanLine and DirectDraw).
