@@ -1732,9 +1732,13 @@ public:
         if (id && !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
         if (!url) return E_POINTER;
         if (kind > 3) return E_INVALIDARG;
-        std::u16string u, lbl, lang;
-        if (!read_wstr_opt(url, u) || !read_wstr_opt(label, lbl) || !read_wstr_opt(language, lang)) return E_POINTER;
-        if (u.empty()) return E_INVALIDARG;
+        {
+            std::u16string u;
+            if (!read_wstr_opt(url, u)) return E_POINTER;
+            if (u.empty()) return E_INVALIDARG;
+        }
+        std::u16string lbl, lang;
+        if (!read_wstr_opt(label, lbl) || !read_wstr_opt(language, lang)) return E_POINTER;
         DWORD tid = 0;
         {
             tt::ScopedLock l(lock_);
@@ -2472,8 +2476,10 @@ public:
         if (!callback || !probe_vtable(callback, 5)) return E_POINTER;
         if (state && !probe_vtable(state, 3)) return E_INVALIDARG;
         if (bytestream && !probe_vtable(bytestream, 18)) return E_INVALIDARG;
-        std::u16string u;
-        if (!read_wstr_opt(url, u)) return E_POINTER;
+        {
+            std::u16string u;
+            if (!read_wstr_opt(url, u)) return E_POINTER;
+        }
         if (type > 1) return E_INVALIDARG;
         tt::CallRefs refs;
         IMFAsyncResult_ *res = nullptr;

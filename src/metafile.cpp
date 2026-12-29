@@ -24,6 +24,7 @@
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_array.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include <memory>
 #include <new>
@@ -98,18 +99,12 @@ void end(gdi_mf *m, size_t start)
 bool room(bytes &d, size_t n)
 {
     size_t want = 0;
-    if (!tt::checked_add(d.size(), n, &want) || !tt::checked_add(want, (size_t)4u, &want)) {
+    if (!tt::checked_add(d.size(), n, &want) || !tt::checked_add(want, (size_t)4u, &want) ||
+        !tt::try_vec_grow(d, want)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
     }
-    if (want <= d.capacity()) return true;
-    size_t dbl = d.capacity() <= SIZE_MAX / 2 ? 2 * d.capacity() : want;
-    for (size_t cap : { std::max(want, dbl), want }) {
-        void *volatile p = malloc(cap);   /* volatile: GCC removes a malloc that is only freed */
-        if (p) { free(p); d.reserve(cap); return true; }
-    }
-    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-    return false;
+    return true;
 }
 /* n bytes of the program's memory at the end of d, zeros for NULL: false when they cannot be read or do not fit (all under the GDI
  * lock). n is what the program says: nothing is allocated before that much can be read */
@@ -1387,23 +1382,21 @@ HGDIOBJ add_mf(int type, bytes d, HANDLE fh = (HANDLE)(intptr_t)-1)
 mf_obj *get_mf(HGDIOBJ h, int type) { gdi_guard g; return static_cast<mf_obj *>(gdi_get(h, type)); }
 bool probe_wstr(const WCHAR *s, std::u16string *out)
 {
-    out->clear();
-    if (!s) return true;
-    size_t n = 0;
-    if (!tt_safe_cwcsnlen(s, 32768, &n) || n == 32768) return false;
-    out->assign((const char16_t *)s, n);
-    return true;
+    return tt_peek_guest_wstr(s, *out, /*allow_null=*/true);
 }
 bool probe_astr(const char *s, std::u16string *out)
 {
     out->clear();
     if (!s) return true;
-    size_t n = 0;
-    if (!tt_safe_cstrnlen(s, 32768, &n) || n == 32768) return false;
-    std::string tmp(s, n);
+    std::string tmp;
+    if (!tt_peek_guest_astr(s, tmp)) return false;
+    if (tmp.empty()) return true;
     WCHAR *w = tt_acp2w(tmp.c_str(), -1);
     if (!w) return false;
-    out->assign((const char16_t *)w);
+    size_t wn = 0;
+    while (w[wn]) wn++;
+    if (!tt::try_str_reset_resize(*out, wn)) { free(w); return false; }
+    if (wn) memcpy(&(*out)[0], w, wn * sizeof(char16_t));
     free(w);
     return true;
 }
@@ -1411,37 +1404,66 @@ bool probe_desc_w(const WCHAR *desc, std::u16string *out)
 {
     out->clear();
     if (!desc) return true;
-    for (size_t i = 0; i < 65536; i++) {
-        if (!tt_mem_readable(desc + i, sizeof(WCHAR) * 2)) return false;
-        if (!desc[i] && !desc[i + 1]) {
-            out->assign((const char16_t *)desc, i + 2);
-            return true;
+    for (size_t off = 0;;) {
+        const size_t max_chars = (UINTPTR_MAX - (uintptr_t)desc) / sizeof(WCHAR);
+        if (off > max_chars) { out->clear(); return false; }
+        size_t seg = 0, next_sz = 0, bytes = 0;
+        if (!tt_safe_cwcsnlen(desc + off, max_chars - off + 1, &seg)) { out->clear(); return false; }
+        if (!tt::checked_add(out->size(), seg, &next_sz) || !tt::checked_add(next_sz, (size_t)1, &next_sz) ||
+            !tt::checked_mul(seg, sizeof(WCHAR), &bytes) || !tt::try_str_reserve(*out, next_sz)) {
+            out->clear();
+            return false;
         }
+        size_t base = out->size();
+        out->resize(next_sz);
+        if (seg && !tt_probe_peek_copy(&(*out)[base], desc + off, bytes)) { out->clear(); return false; }
+        (*out)[base + seg] = 0;
+        if (off > 0 && seg == 0) return true;
+        if (!tt::checked_add(off, seg + 1, &off)) { out->clear(); return false; }
     }
-    return false;
 }
 bool probe_desc_a(const char *desc, std::u16string *out)
 {
     out->clear();
     if (!desc) return true;
-    std::string s;
-    for (size_t i = 0; i < 65536; i++) {
-        if (!tt_mem_readable(desc + i, 2)) return false;
-        if (!desc[i] && !desc[i + 1]) {
-            s.assign(desc, i + 2);
-            break;
+    std::string seg_a;
+    for (size_t off = 0;;) {
+        const size_t max_bytes = UINTPTR_MAX - (uintptr_t)desc;
+        if (off > max_bytes) { out->clear(); return false; }
+        size_t seg = 0;
+        if (!tt_safe_cstrnlen(desc + off, max_bytes - off + 1, &seg)) { out->clear(); return false; }
+        if (seg) {
+            if (!tt::try_str_reset_resize(seg_a, seg) || !tt_probe_peek_copy(&seg_a[0], desc + off, seg)) {
+                out->clear();
+                return false;
+            }
+            WCHAR *w = tt_acp2w(seg_a.c_str(), -1);
+            if (!w) { out->clear(); return false; }
+            size_t wn = 0;
+            while (w[wn]) wn++;
+            size_t next_sz = 0;
+            if (!tt::checked_add(out->size(), wn, &next_sz) || !tt::checked_add(next_sz, (size_t)1, &next_sz) ||
+                !tt::try_str_reserve(*out, next_sz)) {
+                free(w);
+                out->clear();
+                return false;
+            }
+            size_t base = out->size();
+            out->resize(next_sz);
+            if (wn) memcpy(&(*out)[base], w, wn * sizeof(char16_t));
+            (*out)[base + wn] = 0;
+            free(w);
+        } else {
+            size_t next_sz = 0;
+            if (!tt::checked_add(out->size(), (size_t)1, &next_sz) || !tt::try_str_reserve(*out, next_sz)) {
+                out->clear();
+                return false;
+            }
+            out->push_back(u'\0');
+            if (off > 0) return true;
         }
+        if (!tt::checked_add(off, seg + 1, &off)) { out->clear(); return false; }
     }
-    if (s.empty()) return false;
-    for (size_t i = 0, k; i < s.size(); i = k + 1) {
-        k = s.find('\0', i);
-        if (k == std::string::npos) break;
-        std::u16string part;
-        if (!probe_astr(s.substr(i, k - i).c_str(), &part)) return false;
-        *out += part;
-        *out += u'\0';
-    }
-    return true;
 }
 /* the recorder's records -> a complete metafile */
 bytes finish(gdi_mf *m)
@@ -1588,7 +1610,8 @@ static WINAPI HGDIOBJ tt_CloseMetaFile(HDC h) { return close_recording(h, false)
 static WINAPI HDC tt_CreateEnhMetaFileW(HDC ref, const WCHAR *file, const RECT *r, const WCHAR *desc)
 {
     if (ref && !gdi_get_dc(ref)) return nullptr;
-    if (r && !tt_mem_readable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    RECT frame_copy = {};
+    if (r && !tt_probe_peek_copy(&frame_copy, r, sizeof frame_copy)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     std::u16string fname, dstr;
     if (!probe_wstr(file, &fname) || !probe_desc_w(desc, &dstr)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     HANDLE fh = (HANDLE)(intptr_t)-1;
@@ -1604,7 +1627,7 @@ static WINAPI HDC tt_CreateEnhMetaFileW(HDC ref, const WCHAR *file, const RECT *
     }
     m->file = std::move(fname);
     m->fh = fh;
-    if (r) { memcpy(&m->frame, r, sizeof m->frame); m->have_frame = true; }
+    if (r) { m->frame = frame_copy; m->have_frame = true; }
     if (desc) m->desc = std::move(dstr);   /* both NULs */
     return make_dc(m, ref);
 }

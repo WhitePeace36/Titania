@@ -22325,3 +22325,8 @@ src/p2_security_ext.cpp               ^test_h34_p2_sc09_paths_1440\b
 src/user32_mag_desk_ime_ext.cpp       ^test_h34_p2_sc09_paths_1440\b
 src/utildll.cpp                       ^test_h34_p2_sc09_paths_1440\b
 tests/test_h34_p2_sc09_paths_1440.c   ^test_h34_p2_sc09_paths_1440\b
+src/mshtml_xhr.cpp                    ^test_h35_p1_av05_06_qtz_1440\b
+src/metafile.cpp                      ^test_h35_p1_av05_06_qtz_1440\b
+src/quartz.cpp                        ^test_h35_p1_av05_06_qtz_1440\b
+src/mf_dxva_ifaces.cpp                ^test_h35_p1_av05_06_qtz_1440\b
+tests/test_h35_p1_av05_06_qtz_1440.c  ^test_h35_p1_av05_06_qtz_1440\b

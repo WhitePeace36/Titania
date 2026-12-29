@@ -151,7 +151,10 @@ public:
         GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
         if (giid == IID_IUnknown || giid == IID_ITypeInfo_x) {
-            AddRef(); *ppv = static_cast<::ITypeInfo *>(this); return S_OK;
+            ::ITypeInfo *self = static_cast<::ITypeInfo *>(this);
+            AddRef();
+            if (!tt_probe_poke_copy(ppv, &self, sizeof(self))) { Release(); return E_POINTER; }
+            return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -164,33 +167,32 @@ public:
     }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        *pp = nullptr;
+        if (!tt_probe_out_ptr(reinterpret_cast<void **>(pp))) return E_POINTER;
         auto *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!ta) return E_OUTOFMEMORY;
         ta->guid = diid_;
         ta->typekind = coclass_ ? 5 : 4; /* TKIND_COCLASS vs TKIND_DISPATCH */
-        *pp = ta;
+        if (!tt_probe_poke_copy(pp, &ta, sizeof(ta))) { tt_heap_free(ta); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetTypeComp(ITypeComp **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetVarDesc(UINT, VARDESC **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (pc && tt_mem_writable(pc, sizeof(UINT))) *pc = 0; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeComp(ITypeComp **p) override { if (p) (void)tt_probe_out_ptr(reinterpret_cast<void **>(p)); return E_NOTIMPL; }
+    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **p) override { if (p) (void)tt_probe_out_ptr(reinterpret_cast<void **>(p)); return E_NOTIMPL; }
+    HRESULT WINAPI GetVarDesc(UINT, VARDESC **p) override { if (p) (void)tt_probe_out_ptr(reinterpret_cast<void **>(p)); return E_NOTIMPL; }
+    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (pc) { UINT z = 0; (void)tt_probe_poke_copy(pc, &z, sizeof(z)); } return E_NOTIMPL; }
     HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetImplTypeFlags(UINT, INT *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(WCHAR **, UINT, MEMBERID *) override { return E_NOTIMPL; }
     HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetDocumentation(MEMBERID, BSTR *, BSTR *, DWORD *, BSTR *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *, BSTR *, WORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ::ITypeInfo **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetMops(MEMBERID, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ::ITypeInfo **p) override { if (p) (void)tt_probe_out_ptr(reinterpret_cast<void **>(p)); return E_NOTIMPL; }
+    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **p) override { if (p) (void)tt_probe_out_ptr(p); return E_NOTIMPL; }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **p) override { if (p) (void)tt_probe_out_ptr(p); return E_NOTIMPL; }
+    HRESULT WINAPI GetMops(MEMBERID, BSTR *p) override { if (p) (void)tt_probe_out_ptr(reinterpret_cast<void **>(p)); return E_NOTIMPL; }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **p, UINT *i) override
     {
-        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
-        if (i && tt_mem_writable(i, sizeof(UINT))) *i = 0;
+        if (p) (void)tt_probe_out_ptr(reinterpret_cast<void **>(p));
+        if (i) { UINT z = 0; (void)tt_probe_poke_copy(i, &z, sizeof(z)); }
         return E_NOTIMPL;
     }
     void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) tt_heap_free(p); }
@@ -200,11 +202,10 @@ public:
 
 HRESULT tt_mshtml_create_disp_typeinfo(const GUID &diid, ::ITypeInfo **out, bool coclass)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
-    auto *ti = new (std::nothrow) SimpleDispTypeInfo(diid, coclass);
+    if (!tt_probe_out_ptr(reinterpret_cast<void **>(out))) return E_POINTER;
+    ::ITypeInfo *ti = new (std::nothrow) SimpleDispTypeInfo(diid, coclass);
     if (!ti) return E_OUTOFMEMORY;
-    *out = ti;
+    if (!tt_probe_poke_copy(out, &ti, sizeof(ti))) { ti->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -1058,15 +1059,7 @@ static bool try_assign_str_x(std::string &dst, const char *p, size_t n)
 {
     dst.clear();
     if (!n) return true;
-    if (n > dst.max_size()) return false;
-    if (n > dst.capacity()) {
-        std::string().swap(dst);
-        size_t cap = n < 30 ? 30 : n, ab = 0;
-        if (!tt::checked_add(cap, (size_t)1, &ab)) return false;
-        void *volatile pr = malloc(ab);
-        if (!pr) return false;
-        free(pr);
-    }
+    if (!tt::try_str_reserve(dst, n)) return false;
     dst.assign(p, n);
     return true;
 }
