@@ -1074,7 +1074,7 @@ template <class C> size_t ms_number(const C *s, void *loc, std::string &out, boo
     }
     return (size_t)(p - s);
 }
-template <class T, bool keep_errno = false, class C> T ms_strto(const C *s, std::type_identity_t<C> **end, void *loc, unsigned rounding = 0, int digits = 19, bool ucrt = false)
+template <class T, bool keep_errno = false, class C> CDECL __attribute__((noinline)) T ms_strto(const C *s, std::type_identity_t<C> **end, void *loc, unsigned rounding = 0, int digits = 19, bool ucrt = false)
 {
     if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; if (end) *end = nullptr; return 0; }
     std::string t;
@@ -1144,7 +1144,7 @@ template <class T> [[gnu::noinline, gnu::cold]] T c99_long(const char *text, siz
 /* the UCRT's: C99 (INF, NAN, hex floats; no 'd' exponent), the host parser, which gets the number alone with '.' for the
  * locale's decimal point (bug: a copy of up to 4096 characters of whatever followed, and no digit beyond them) */
 /* ends: NULL ends a program without a handler (Win11 26100, sweep241 errno.*: strtod, wcstod, atof, _wtof, _atof_l, _wtof_l) */
-template <class T, bool keep_errno = false, bool ends = keep_errno, class C> T c99_strto(const C *s, std::type_identity_t<C> **end, void *loc)
+template <class T, bool keep_errno = false, bool ends = keep_errno, class C> CDECL __attribute__((noinline)) T c99_strto(const C *s, std::type_identity_t<C> **end, void *loc)
 {
     if (!s) {
         if (ends) tt_crt_invalid_or_end(); else tt_crt_invalid_parameter();
@@ -1186,27 +1186,33 @@ template <class T> int ato_status(T v, T min, int err) { tt_fp_mask mask; v = ma
 double crt_strtod(const char *s, char **end, void *loc) { return ms_strto<double>(s, end, loc); }
 
 /* msvcrt.dll's */
-static CDECL double tt_strtod(const char *s, char **e)
+static CDECL __attribute__((noinline, cold)) double strtod_null_cold(char **e)
 {
-    if (!s) { crt_refuse<CRT_MSVCRT>(); if (e) *e = nullptr; return 0; }
+    crt_refuse<CRT_MSVCRT>();
+    if (e) *e = nullptr;
+    return 0;
+}
+static CDECL __attribute__((no_stack_protector)) double tt_strtod(const char *s, char **e)
+{
+    if (__builtin_expect(!s, 0)) return strtod_null_cold(e);
     double r = ms_strto<double>(s, e, nullptr);
     if (__builtin_expect(!(tt_double_bits(r) >> 53) && !tt_fp_zero(r), 0)) _mm_setcsr(_mm_getcsr() | _MM_EXCEPT_DENORM);   /* a denormal; none of the others does (Win11 26100, sweep392 num.*) */
     return r;
 }
-static CDECL double tt__strtod_l(const char *s, char **e, void *l) { return ms_strto<double>(s, e, l); }
-static CDECL float tt_strtof(const char *s, char **e) { return ms_strto<float>(s, e, nullptr); }
-static CDECL float tt__strtof_l(const char *s, char **e, void *l) { return ms_strto<float>(s, e, l); }
-static CDECL double tt__strtold_l(const char *s, char **e, void *l) { return ms_strto<double>(s, e, l); }    /* long double is double */
+static CDECL __attribute__((no_stack_protector)) double tt__strtod_l(const char *s, char **e, void *l) { return ms_strto<double>(s, e, l); }
+static CDECL __attribute__((no_stack_protector)) float tt_strtof(const char *s, char **e) { return ms_strto<float>(s, e, nullptr); }
+static CDECL __attribute__((no_stack_protector)) float tt__strtof_l(const char *s, char **e, void *l) { return ms_strto<float>(s, e, l); }
+static CDECL __attribute__((no_stack_protector)) double tt__strtold_l(const char *s, char **e, void *l) { return ms_strto<double>(s, e, l); }    /* long double is double */
 /* atof, _wtof and their _l forms leave errno alone (Win11 26100, both DLLs: "1e400", "1e-400"; sweep241 errno.*) */
-static CDECL double tt_atof(const char *s) { return ms_strto<double, true>(s, nullptr, nullptr); }
-static CDECL double tt__atof_l(const char *s, void *l) { return ms_strto<double, true>(s, nullptr, l); }
-static CDECL double tt_wcstod(const WCHAR *s, WCHAR **e) { return ms_strto<double>(s, e, nullptr); }
-static CDECL double tt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<double>(s, e, l); }
-static CDECL float tt_wcstof(const WCHAR *s, WCHAR **e) { return ms_strto<float>(s, e, nullptr); }
-static CDECL float tt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<float>(s, e, l); }
-static CDECL double tt__wcstold_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<double>(s, e, l); }
-static CDECL double tt__wtof(const WCHAR *s) { return ms_strto<double, true>(s, nullptr, nullptr); }
-static CDECL double tt__wtof_l(const WCHAR *s, void *l) { return ms_strto<double, true>(s, nullptr, l); }
+static CDECL __attribute__((no_stack_protector)) double tt_atof(const char *s) { return ms_strto<double, true>(s, nullptr, nullptr); }
+static CDECL __attribute__((no_stack_protector)) double tt__atof_l(const char *s, void *l) { return ms_strto<double, true>(s, nullptr, l); }
+static CDECL __attribute__((no_stack_protector)) double tt_wcstod(const WCHAR *s, WCHAR **e) { return ms_strto<double>(s, e, nullptr); }
+static CDECL __attribute__((no_stack_protector)) double tt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<double>(s, e, l); }
+static CDECL __attribute__((no_stack_protector)) float tt_wcstof(const WCHAR *s, WCHAR **e) { return ms_strto<float>(s, e, nullptr); }
+static CDECL __attribute__((no_stack_protector)) float tt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<float>(s, e, l); }
+static CDECL __attribute__((no_stack_protector)) double tt__wcstold_l(const WCHAR *s, WCHAR **e, void *l) { return ms_strto<double>(s, e, l); }
+static CDECL __attribute__((no_stack_protector)) double tt__wtof(const WCHAR *s) { return ms_strto<double, true>(s, nullptr, nullptr); }
+static CDECL __attribute__((no_stack_protector)) double tt__wtof_l(const WCHAR *s, void *l) { return ms_strto<double, true>(s, nullptr, l); }
 /* the bug: _atodbl_l said _OVERFLOW for every ERANGE and nothing for denormals. Below least: _UNDERFLOW; a denormal for msvcrt.dll,
  * for ucrtbase.dll only what is lost (Win11 26100, sweep315 read.*._atodbl.*). Rounding: X87ReadRounding */
 static int atodbl(double *v, char *s, void *l, unsigned rounding, int digits, double least, bool ucrt)
@@ -1287,22 +1293,22 @@ static CDECL int tt___STRINGTOLD(void *v, char **endptr, const char *s, int flag
 }
 
 /* the UCRT's */
-static CDECL double ucrt_strtod(const char *s, char **e) { return c99_strto<double, false, true>(s, e, nullptr); }
-static CDECL double ucrt__strtod_l(const char *s, char **e, void *l) { return c99_strto<double, false, true>(s, e, l); }
-static CDECL double ucrt__strtold_l(const char *s, char **e, void *l) { return c99_strto<double>(s, e, l); }   /* (NULL not recorded: goes on) */
-static CDECL float ucrt_strtof(const char *s, char **e) { return c99_strto<float, false, true>(s, e, nullptr); }
-static CDECL float ucrt__strtof_l(const char *s, char **e, void *l) { return c99_strto<float, false, true>(s, e, l); }
-static CDECL double ucrt_atof(const char *s) { return c99_strto<double, true>(s, nullptr, nullptr); }
-static CDECL double ucrt__atof_l(const char *s, void *l) { return c99_strto<double, true>(s, nullptr, l); }
-static CDECL double ucrt_wcstod(const WCHAR *s, WCHAR **e) { return c99_strto<double, false, true>(s, e, nullptr); }
-static CDECL double ucrt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { return c99_strto<double, false, true>(s, e, l); }
-static CDECL double ucrt__wcstold_l(const WCHAR *s, WCHAR **e, void *l) { return c99_strto<double>(s, e, l); }
-static CDECL float ucrt_wcstof(const WCHAR *s, WCHAR **e) { return c99_strto<float, false, true>(s, e, nullptr); }
-static CDECL float ucrt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return c99_strto<float>(s, e, l); }
-static CDECL double ucrt_strtold(const char *s, char **e) { return ucrt__strtod_l(s, e, nullptr); }
-static CDECL double ucrt_wcstold(const WCHAR *s, WCHAR **e) { return ucrt__wcstold_l(s, e, nullptr); }
-static CDECL double ucrt__wtof(const WCHAR *s) { return c99_strto<double, true>(s, nullptr, nullptr); }
-static CDECL double ucrt__wtof_l(const WCHAR *s, void *l) { return c99_strto<double, true>(s, nullptr, l); }
+static CDECL __attribute__((no_stack_protector)) double ucrt_strtod(const char *s, char **e) { return c99_strto<double, false, true>(s, e, nullptr); }
+static CDECL __attribute__((no_stack_protector)) double ucrt__strtod_l(const char *s, char **e, void *l) { return c99_strto<double, false, true>(s, e, l); }
+static CDECL __attribute__((no_stack_protector)) double ucrt__strtold_l(const char *s, char **e, void *l) { return c99_strto<double>(s, e, l); }   /* (NULL not recorded: goes on) */
+static CDECL __attribute__((no_stack_protector)) float ucrt_strtof(const char *s, char **e) { return c99_strto<float, false, true>(s, e, nullptr); }
+static CDECL __attribute__((no_stack_protector)) float ucrt__strtof_l(const char *s, char **e, void *l) { return c99_strto<float, false, true>(s, e, l); }
+static CDECL __attribute__((no_stack_protector)) double ucrt_atof(const char *s) { return c99_strto<double, true>(s, nullptr, nullptr); }
+static CDECL __attribute__((no_stack_protector)) double ucrt__atof_l(const char *s, void *l) { return c99_strto<double, true>(s, nullptr, l); }
+static CDECL __attribute__((no_stack_protector)) double ucrt_wcstod(const WCHAR *s, WCHAR **e) { return c99_strto<double, false, true>(s, e, nullptr); }
+static CDECL __attribute__((no_stack_protector)) double ucrt__wcstod_l(const WCHAR *s, WCHAR **e, void *l) { return c99_strto<double, false, true>(s, e, l); }
+static CDECL __attribute__((no_stack_protector)) double ucrt__wcstold_l(const WCHAR *s, WCHAR **e, void *l) { return c99_strto<double>(s, e, l); }
+static CDECL __attribute__((no_stack_protector)) float ucrt_wcstof(const WCHAR *s, WCHAR **e) { return c99_strto<float, false, true>(s, e, nullptr); }
+static CDECL __attribute__((no_stack_protector)) float ucrt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return c99_strto<float>(s, e, l); }
+static CDECL __attribute__((no_stack_protector)) double ucrt_strtold(const char *s, char **e) { return c99_strto<double, false, true>(s, e, nullptr); }
+static CDECL __attribute__((no_stack_protector)) double ucrt_wcstold(const WCHAR *s, WCHAR **e) { return c99_strto<double>(s, e, nullptr); }
+static CDECL __attribute__((no_stack_protector)) double ucrt__wtof(const WCHAR *s) { return c99_strto<double, true>(s, nullptr, nullptr); }
+static CDECL __attribute__((no_stack_protector)) double ucrt__wtof_l(const WCHAR *s, void *l) { return c99_strto<double, true>(s, nullptr, l); }
 TT_EXPORTS("ucrtbase", ucrt_locale,
     { "setlocale", (void *)ucrt_setlocale }, { "_wsetlocale", (void *)ucrt__wsetlocale },
     { "_create_locale", (void *)ucrt__create_locale }, { "_wcreate_locale", (void *)ucrt__wcreate_locale }, { "_get_current_locale", (void *)ucrt__get_current_locale },
@@ -1325,8 +1331,8 @@ TT_EXPORTS("ucrtbase", ucrt_locale,
     { "_wcsupr_l", (void *)wcsupr_l_<true> }, { "_wcslwr_l", (void *)wcslwr_l_<true> },
     { "_wcsupr_s_l", (void *)wcsupr_s_l_<true> }, { "_wcslwr_s_l", (void *)wcslwr_s_l_<true> })
 /* the "_o_" names: no recording, so none of them ends a program that did not before */
-template <class T, class C> static CDECL T strto_o(const C *s, C **e) { return c99_strto<T>(s, e, nullptr); }
-template <class T, class C> static CDECL T strto_o_l(const C *s, C **e, void *l) { return c99_strto<T>(s, e, l); }
+template <class T, class C> static CDECL __attribute__((no_stack_protector)) T strto_o(const C *s, C **e) { return c99_strto<T>(s, e, nullptr); }
+template <class T, class C> static CDECL __attribute__((no_stack_protector)) T strto_o_l(const C *s, C **e, void *l) { return c99_strto<T>(s, e, l); }
 TT_EXPORTS("ucrtbase", ucrt_strtod,
     { "strtod", (void *)ucrt_strtod }, { "_strtod_l", (void *)ucrt__strtod_l }, { "strtof", (void *)ucrt_strtof }, { "_strtof_l", (void *)ucrt__strtof_l },
     { "strtold", (void *)ucrt_strtold }, { "_strtold_l", (void *)ucrt__strtold_l }, { "atof", (void *)ucrt_atof }, { "_atof_l", (void *)ucrt__atof_l },

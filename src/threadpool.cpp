@@ -569,6 +569,7 @@ inline bool leaves_state(const tt_thread *t)
 }
 void left_behind(item_owner *o, tt_thread *t) __attribute__((noinline, cold));
 __thread bool tp_let_go;   /* DisassociateCurrentThreadFromCallback ran in the simple callback on this thread (tp_current is null then) */
+__thread bool tp_own_disassoc;   /* DisassociateCurrentThreadFromCallback ran in one of our own DLLs' callbacks */
 WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in);
 
 /* one callback of o counted queued already, on this thread (a worker's, or for WT_EXECUTEINWAITTHREAD its waiter's);
@@ -624,6 +625,7 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
                     s->df.g = nullptr;
                 }
                 tp_let_go = false;
+                tp_own_disassoc = false;
             }, /*at_end=*/false);
             fin_unwind *fs = new (std::nothrow) fin_unwind{};
             tt_nosuspend_enter();
@@ -675,6 +677,7 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
         }
         if (in.disassoc_group) group_disassoc_done(in.disassoc_group);
         tp_let_go = false;
+        tp_own_disassoc = false;
     } else {
         owner_done(o, DONE_RUNNING);
     }
@@ -877,7 +880,7 @@ struct waiter;
 waiter *waiter_unstarted(void);
 void waiter_start(waiter *t);
 /* one look at every pool. pools_lock held, given up while it starts threads. -> something still waits, look again */
-bool inject_round(void)
+bool inject_round(bool set_proc_comm = false)
 {
     bool backlog = false;
     tp_pool *grow[16]; int ng = 0;
@@ -912,8 +915,19 @@ bool inject_round(void)
     waiter *w = waiter_unstarted();
     if (!ng && !w) return backlog;
     pthread_mutex_unlock(&pools_lock);
+    char own[16] = {};
+    if (set_proc_comm) {
+        /* a thread takes over the name of the one that starts it: the program's meanwhile, as the others have (PLU-4: tt-kuser) */
+        char name[16] = {};
+        prctl(PR_GET_NAME, own, 0, 0, 0);
+        int fd;
+        do { fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) { ssize_t k = tt_read_some_fd(fd, name, sizeof name - 1); close(fd); if (k > 0 && name[k - 1] == '\n') name[k - 1] = 0; }
+        if (name[0]) prctl(PR_SET_NAME, name, 0, 0, 0);
+    }
     for (int i = 0; i < ng; i++) start_workers(grow[i], 1);
     if (w) waiter_start(w);
+    if (set_proc_comm) prctl(PR_SET_NAME, own, 0, 0, 0);
     pthread_mutex_lock(&pools_lock);
     return true;
 }
@@ -1901,18 +1915,8 @@ void tt_tp_tick(void)
     int64_t now = pool_now_ns();
     if (now - __atomic_load_n(&last, __ATOMIC_RELAXED) < INJECT_NS / 2) return;
     __atomic_store_n(&last, now, __ATOMIC_RELAXED);
-    /* a thread takes over the name of the one that starts it: the program's meanwhile, as the others have (PLU-4: tt-kuser) */
-    char own[16], name[16] = {};
-    prctl(PR_GET_NAME, own, 0, 0, 0);
-    int fd;
-    do { fd = open("/proc/self/comm", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-    if (fd >= 0) { ssize_t k = tt_read_some_fd(fd, name, sizeof name - 1); close(fd); if (k > 0 && name[k - 1] == '\n') name[k - 1] = 0; }
-    if (name[0]) prctl(PR_SET_NAME, name, 0, 0, 0);
-    {
-        tt::ScopedLock l(pools_lock);
-        if (!inject_round()) { tp_test_hold(100); __atomic_store_n(&tt_tp_starved, false, __ATOMIC_RELEASE); }
-    }
-    prctl(PR_SET_NAME, own, 0, 0, 0);
+    tt::ScopedLock l(pools_lock);
+    if (!inject_round(true)) { tp_test_hold(100); __atomic_store_n(&tt_tp_starved, false, __ATOMIC_RELEASE); }
 }
 
 WINAPI DWORD tt_tp_worker_main(void *arg) { return worker_main(arg); }
@@ -2054,12 +2058,13 @@ static item_owner simple_owner = make_simple_owner(run_simple), legacy_owner = m
 bool tt_tp_runs_own_callback(void)
 {
     item_owner *o = tp_current;
-    if (!o || o->free_legacy) return false;
+    if (!o) return tp_own_disassoc;
+    if (o->free_legacy) return false;
     return tt_code_is_titania(o == &simple_owner || o == &legacy_owner ? tp_shared_fn : o->cb);
 }
 inline bool is_simple(const item_owner *o) { return o == &simple_owner || o->kind == 'P'; }
 /* ... or a simple callback of the program: NtTerminateThread (ntdll_thread.cpp); the others are not recorded */
-bool tt_tp_in_simple_callback(void) { return tp_current ? is_simple(tp_current) && !tt_tp_runs_own_callback() : tp_let_go; }
+bool tt_tp_in_simple_callback(void) { return tp_current ? is_simple(tp_current) && !tt_tp_runs_own_callback() : tp_let_go && !tp_own_disassoc; }
 /* Every kind loses the token. The rest only for the kinds that were recorded: work, timer, simple callbacks and work items;
  * nothing else happens in the wait thread. Waits, I/O and timer queues were not. o null: the callback let go of its object. */
 namespace {
@@ -2094,7 +2099,7 @@ static void run_simple_owned(item_owner *o, instance *in, void *)
 static void free_simple_owned(item_owner *o) { delete o; }
 static void destroy_simple_owned(item_owner *o, bool plain) { destroy_common(o, plain); owner_unref(o, plain); }
 
-static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
+static WINAPI __attribute__((noinline)) BOOL try_submit_cb_slow_ms(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb || !tt_code_callable((const void *)cb) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     static constexpr size_t ENV_V1_CORE = offsetof(callback_env, ActivationContext);
@@ -2124,9 +2129,13 @@ static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *c
     if (pool) pool_unref(pool);
     return TRUE;
 }
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
+{
+    return try_submit_cb_slow_ms(cb, ctx, env);
+}
 
 /* legacy QueueUserWorkItem: DWORD WINAPI fn(void *) */
-static WINAPI BOOL tt_QueueUserWorkItem(LPTHREAD_START fn, void *ctx, ULONG flags)
+static WINAPI __attribute__((noinline)) BOOL queue_user_work_item_slow_ms(LPTHREAD_START fn, void *ctx, ULONG flags)
 {
     if (!fn || !tt_code_callable((const void *)fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     simple_pair *p = (simple_pair *)malloc(sizeof *p);
@@ -2134,6 +2143,10 @@ static WINAPI BOOL tt_QueueUserWorkItem(LPTHREAD_START fn, void *ctx, ULONG flag
     *p = { (void *)fn, ctx, flags, __builtin_expect(tt_actctx_used, 0) ? tt_actctx_hold(nullptr) : nullptr };
     submit(&legacy_owner, p);
     return TRUE;
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_QueueUserWorkItem(LPTHREAD_START fn, void *ctx, ULONG flags)
+{
+    return queue_user_work_item_slow_ms(fn, ctx, flags);
 }
 /* Host-only internal threadpool submit for at_end=true unwinds (rtworkq.cpp): no TEB ActCtx, no LastError, plain locks. */
 extern "C" bool tt_tp_queue_work_internal(LPTHREAD_START fn, void *ctx)
@@ -2194,7 +2207,7 @@ WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
     in->disassociated = true;
     item_owner *o = in->owner;
     in->owner = nullptr;
-    if (tp_current == o) { tp_let_go = is_simple(o); tp_current = nullptr; }
+    if (tp_current == o) { tp_own_disassoc = tt_tp_runs_own_callback(); tp_let_go = is_simple(o); tp_current = nullptr; }
     /* Win11: TpReleaseCleanupGroupMembers still waits for active disassociated callbacks,
      * while WaitForThreadpool*Callbacks returns immediately on owner_done(DONE_RUNNING). */
     if (o->owner_group) {
@@ -2409,13 +2422,20 @@ static int wait_arm(wait_state *w, HANDLE h, const int64_t *timeout, bool mutexe
     }
     return was;
 }
-static WINAPI void tt_SetThreadpoolWait(wait_state *w, HANDLE h, const int64_t *timeout)
+static WINAPI __attribute__((noinline)) void set_wait_slow_ms(wait_state *w, HANDLE h, const int64_t *timeout)
 {
     item_owner *o = tp_pin_owner(w, TP_KIND_WAIT);
     if (!o) return;
     int r = (!h || !timeout || tt_mem_readable(timeout, sizeof(int64_t))) ? wait_arm(w, h, timeout) : FALSE;
     owner_unref(o);
     if (r == WAIT_REFUSED) raise_status((NTSTATUS)0xC000070A /* STATUS_THREADPOOL_HANDLE_EXCEPTION */);
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_SetThreadpoolWait(wait_state *w, HANDLE h, const int64_t *timeout)
+{
+    if (!w || (((uintptr_t)w & 7u) != 0)) return;
+    int64_t m = 0;
+    if (!tt_peek_i64(w, &m) || (uint64_t)m != tp_magic_val_ms(w, TP_KIND_WAIT)) return;
+    set_wait_slow_ms(w, h, timeout);
 }
 /* SetThreadpoolWait for a caller of our own that holds a lock: a handle Windows raises for is a wait that never signals */
 void tt_threadpool_wait_quiet(void *w, HANDLE h)
@@ -2427,15 +2447,22 @@ void tt_threadpool_wait_quiet(void *w, HANDLE h)
 }
 /* test hook (TITANIA_TEST_HOOKS=1, kernelext.exe tp-waits) */
 static WINAPI void tt_TitaniaTestWaitQuiet(wait_state *w, HANDLE h) { tt_threadpool_wait_quiet(w, h); }
-static WINAPI BOOL tt_SetThreadpoolWaitEx(wait_state *w, HANDLE h, const int64_t *timeout, void *reserved)
+static WINAPI __attribute__((noinline)) BOOL set_wait_ex_slow_ms(wait_state *w, HANDLE h, const int64_t *timeout)
 {
-    (void)reserved;
     item_owner *o = tp_pin_owner(w, TP_KIND_WAIT);
     if (!o) return FALSE;
     int r = (!h || !timeout || tt_mem_readable(timeout, sizeof(int64_t))) ? wait_arm(w, h, timeout) : FALSE;
     owner_unref(o);
     if (r == WAIT_REFUSED) { raise_status((NTSTATUS)0xC000070A /* STATUS_THREADPOOL_HANDLE_EXCEPTION */); return FALSE; }
     return r;
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_SetThreadpoolWaitEx(wait_state *w, HANDLE h, const int64_t *timeout, void *reserved)
+{
+    (void)reserved;
+    if (!w || (((uintptr_t)w & 7u) != 0)) return FALSE;
+    int64_t m = 0;
+    if (!tt_peek_i64(w, &m) || (uint64_t)m != tp_magic_val_ms(w, TP_KIND_WAIT)) return FALSE;
+    return set_wait_ex_slow_ms(w, h, timeout);
 }
 static WINAPI void tt_WaitForThreadpoolWaitCallbacks(wait_state *w, BOOL cancel)
 {
@@ -2479,8 +2506,17 @@ struct tp_iosb { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Informatio
 static_assert(sizeof(tp_iosb) == 2 * sizeof(void *), "IO_STATUS_BLOCK: 16 bytes on x64, 8 on i386");
 typedef void (WINAPI *TP_NATIVE_IO_CALLBACK)(instance *, void *, void *, tp_iosb *, tp_io *);
 typedef void (WINAPI *OVERLAPPED_COMPLETION)(DWORD, DWORD, void *);
-static pthread_rwlock_t io_lock = PTHREAD_RWLOCK_INITIALIZER;
-static std::unordered_map<uint64_t, io_binding> *io_bindings;   /* io_lock (lock order: io_lock -> o->lock) */
+struct alignas(64) TpIoShard {
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    std::unordered_map<uint64_t, io_binding> *bindings = nullptr;   /* lock order: sh.lock -> o->lock */
+};
+static TpIoShard io_shards[64];
+static inline TpIoShard &io_shard(uint64_t key)
+{
+    uint64_t h = key ^ (key >> 6) ^ (key >> 12);
+    return io_shards[h & 63u];
+}
+static pthread_mutex_t io_port_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t io_next_id = 1;
 static tt_object *io_port;
 
@@ -2515,12 +2551,13 @@ static item_owner legacy_io_owner = make_legacy_io_owner();
 /* a completion of a bound handle (any thread, also a native one) */
 static void io_erase_if_drained(tp_io *io)
 {
-    tt::ScopedWrLock wl(io_lock);
-    if (!io_bindings) return;
-    auto eit = io_bindings->find(io->id);
-    if (eit != io_bindings->end() && eit->second.io == io) {
+    TpIoShard &sh = io_shard(io->id);
+    tt::ScopedWrLock wl(sh.lock);
+    if (!sh.bindings) return;
+    auto eit = sh.bindings->find(io->id);
+    if (eit != sh.bindings->end() && eit->second.io == io) {
         pthread_mutex_lock(&io->owner.lock);
-        if (io->destroyed && io->pending_ops == 0) io_bindings->erase(eit);
+        if (io->destroyed && io->pending_ops == 0) sh.bindings->erase(eit);
         pthread_mutex_unlock(&io->owner.lock);
     }
 }
@@ -2528,11 +2565,12 @@ static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
 {
     tp_io *io = nullptr;
     item_owner *o = nullptr;
-    bool run = false, drop_op_ref = false, need_erase = false;
     {
-        tt::ScopedRdLock rl(io_lock);
-        auto it = io_bindings->find((uint64_t)key);   /* (set up before the port exists) */
-        if (it == io_bindings->end()) return;
+        TpIoShard &sh = io_shard((uint64_t)key);
+        tt::ScopedRdLock rl(sh.lock);
+        if (!sh.bindings) return;
+        auto it = sh.bindings->find((uint64_t)key);
+        if (it == sh.bindings->end()) return;
         io_binding b = it->second;
         if (b.legacy_fn) {
             rl.unlock();
@@ -2540,35 +2578,35 @@ static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
                 submit(&legacy_io_owner, pkt);
             return;
         }
-        /* the TP_IO lives while io_lock is held: destroy_io/io_unbind take wrlock to erase it */
+        /* Pin o under sh.lock and drop sh.lock before acquiring o->lock (zero sh.lock -> o->lock nesting). */
         io = b.io;
         o = &io->owner;
-        pthread_mutex_lock(&o->lock);
-        /* a started operation takes the completion, with none started it is dropped: an operation started after a cancelling wait calls
-         * back (bug: its completion was eaten by the skip of a start that never issued I/O, and the next wait hung) */
-        uint64_t cur = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
-        while (st_started(cur) > 0) {
-            if (__atomic_compare_exchange_n(&o->state, &cur, cur - ST_S_ONE + ST_Q_ONE, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
-                run = true;   /* stays outstanding: started -> queued */
-                break;
-            }
-        }
-        if (io->pending_ops > 0) {
-            io->pending_ops--;
-            drop_op_ref = true;
-            if (io->destroyed && io->pending_ops == 0) need_erase = true;
-        } else if (run) {
-            owner_ref(o);
-            drop_op_ref = true;
-        }
-        pthread_mutex_unlock(&o->lock);
+        owner_ref(o);
     }
+    bool run = false, drop_op_ref = false, need_erase = false;
+    pthread_mutex_lock(&o->lock);
+    /* a started operation takes the completion, with none started it is dropped: an operation started after a cancelling wait calls
+     * back (bug: its completion was eaten by the skip of a start that never issued I/O, and the next wait hung) */
+    uint64_t cur = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
+    while (st_started(cur) > 0) {
+        if (__atomic_compare_exchange_n(&o->state, &cur, cur - ST_S_ONE + ST_Q_ONE, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+            run = true;   /* stays outstanding: started -> queued */
+            break;
+        }
+    }
+    if (io->pending_ops > 0) {
+        io->pending_ops--;
+        drop_op_ref = true;
+        if (io->destroyed && io->pending_ops == 0) need_erase = true;
+    }
+    pthread_mutex_unlock(&o->lock);
     if (need_erase) io_erase_if_drained(io);
     if (run) {
         if (auto *pkt = new (std::nothrow) io_packet{ ov, status, bytes }) submit(o, pkt, nullptr, true);
         else owner_done(o, DONE_QUEUED);
     }
     if (drop_op_ref) owner_unref(o);
+    owner_unref(o);
 }
 /* a bound file object was destroyed (its last reference went). A BindIoCompletionCallback binding has no object to close, so it goes
  * now (review 251 L2: they stayed in the map for good, one node per socket a server ever accepted). A TP_IO's stays
@@ -2578,21 +2616,24 @@ static void io_unbind(ULONG_PTR key)
     tp_io *unref_io = nullptr;
     int unref_n = 0;
     {
-        tt::ScopedWrLock wl(io_lock);
-        auto it = io_bindings->find((uint64_t)key);
-        if (it != io_bindings->end()) {
-            if (it->second.legacy_fn) {
-                io_bindings->erase(it);
-            } else if (it->second.io) {
-                tp_io *io = it->second.io;
-                pthread_mutex_lock(&io->owner.lock);
-                if (io->destroyed) {
-                    unref_io = io;
-                    unref_n = io->pending_ops;
-                    io->pending_ops = 0;
-                    io_bindings->erase(it);
+        TpIoShard &sh = io_shard((uint64_t)key);
+        tt::ScopedWrLock wl(sh.lock);
+        if (sh.bindings) {
+            auto it = sh.bindings->find((uint64_t)key);
+            if (it != sh.bindings->end()) {
+                if (it->second.legacy_fn) {
+                    sh.bindings->erase(it);
+                } else if (it->second.io) {
+                    tp_io *io = it->second.io;
+                    pthread_mutex_lock(&io->owner.lock);
+                    if (io->destroyed) {
+                        unref_io = io;
+                        unref_n = io->pending_ops;
+                        io->pending_ops = 0;
+                        sh.bindings->erase(it);
+                    }
+                    pthread_mutex_unlock(&io->owner.lock);
                 }
-                pthread_mutex_unlock(&io->owner.lock);
             }
         }
     }
@@ -2603,24 +2644,37 @@ static WINAPI LONG tt_TitaniaTestIoBindings(void)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return -1;
-    tt::ScopedRdLock rl(io_lock);
-    return io_bindings ? (LONG)io_bindings->size() : 0;
+    LONG total = 0;
+    for (int i = 0; i < 64; i++) {
+        tt::ScopedRdLock rl(io_shards[i].lock);
+        if (io_shards[i].bindings) total += (LONG)io_shards[i].bindings->size();
+    }
+    return total;
 }
 /* binds h to the thread-pool port: 0 or the Win32 error */
 static DWORD io_bind(HANDLE h, io_binding b, uint64_t *id_out)
 {
-    uint64_t id;
-    {
-        tt::ScopedWrLock wl(io_lock);
-        if (!io_port) io_port = tt_iocp_new_sink(io_sink, io_unbind);
-        if (!io_port) return ERROR_NOT_ENOUGH_MEMORY;   /* the next bind tries again */
-        if (!io_bindings) io_bindings = new (std::nothrow) std::unordered_map<uint64_t, io_binding>();
-        if (!io_bindings) return ERROR_NOT_ENOUGH_MEMORY;
-        id = io_next_id++;
-        (*io_bindings)[id] = b;   /* before the bind: a completion may come at once */
+    tt_object *port = __atomic_load_n(&io_port, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!port, 0)) {
+        pthread_mutex_lock(&io_port_lock);
+        port = io_port;
+        if (!port) {
+            port = tt_iocp_new_sink(io_sink, io_unbind);
+            if (port) __atomic_store_n(&io_port, port, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&io_port_lock);
+        if (!port) return ERROR_NOT_ENOUGH_MEMORY;   /* the next bind tries again */
     }
-    DWORD err = tt_iocp_bind(h, io_port, (ULONG_PTR)id);
-    if (err) { tt::ScopedWrLock wl(io_lock); io_bindings->erase(id); }
+    uint64_t id = __atomic_fetch_add(&io_next_id, 1, __ATOMIC_RELAXED);
+    TpIoShard &sh = io_shard(id);
+    {
+        tt::ScopedWrLock wl(sh.lock);
+        if (!sh.bindings) sh.bindings = new (std::nothrow) std::unordered_map<uint64_t, io_binding>();
+        if (!sh.bindings) return ERROR_NOT_ENOUGH_MEMORY;
+        (*sh.bindings)[id] = b;   /* before the bind: a completion may come at once */
+    }
+    DWORD err = tt_iocp_bind(h, port, (ULONG_PTR)id);
+    if (err) { tt::ScopedWrLock wl(sh.lock); sh.bindings->erase(id); }
     else if (id_out) *id_out = id;
     return err;
 }
@@ -2635,12 +2689,13 @@ static void destroy_io(item_owner *o, bool plain)
     tp_io *io = (tp_io *)((uint8_t *)o - offsetof(tp_io, owner));
     tp_unreg(io, TP_KIND_IO, plain);
     {
-        if (plain) pthread_rwlock_wrlock(&io_lock); else tt::tt_rwlock_wrlock_ns(&io_lock);
+        TpIoShard &sh = io_shard(io->id);
+        if (plain) pthread_rwlock_wrlock(&sh.lock); else tt::tt_rwlock_wrlock_ns(&sh.lock);
         if (plain) tt_mutex_lock_plain(&o->lock); else pthread_mutex_lock(&o->lock);
         io->destroyed = true;
-        if (io->pending_ops == 0) io_bindings->erase(io->id);
+        if (sh.bindings && io->pending_ops == 0) sh.bindings->erase(io->id);
         if (plain) tt_mutex_unlock_plain(&o->lock); else pthread_mutex_unlock(&o->lock);
-        if (plain) pthread_rwlock_unlock(&io_lock); else tt::tt_rwlock_unlock_ns(&io_lock);
+        if (plain) pthread_rwlock_unlock(&sh.lock); else tt::tt_rwlock_unlock_ns(&sh.lock);
     }
     destroy_common(o, plain);
     owner_unref(o, plain);
@@ -2667,47 +2722,65 @@ static WINAPI tp_io *tt_CreateThreadpoolIo(HANDLE h, TP_IO_CALLBACK cb, void *ct
     if (!io) tt_set_last_error(err);
     return io;
 }
-static WINAPI void tt_StartThreadpoolIo(tp_io *io)
+static WINAPI __attribute__((noinline)) void start_io_slow_ms(tp_io *io)
 {
-    if (!io) return;
     item_owner *o = tp_pin_owner(io, TP_KIND_IO);
     if (!o) return;
-    {
-        tt::ScopedRdLock rl(io_lock);
-        pthread_mutex_lock(&o->lock);
-        if (!io->destroyed && !(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_CLOSED)) {
-            io->pending_ops++;
-            owner_ref(o);
-            __atomic_fetch_add(&o->state, ST_S_ONE, __ATOMIC_ACQ_REL);
-        }
-        pthread_mutex_unlock(&o->lock);
+    pthread_mutex_lock(&o->lock);
+    if (!io->destroyed && !(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_CLOSED)) {
+        io->pending_ops++;
+        owner_ref(o);
+        __atomic_fetch_add(&o->state, ST_S_ONE, __ATOMIC_ACQ_REL);
     }
+    pthread_mutex_unlock(&o->lock);
     owner_unref(o);
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_StartThreadpoolIo(tp_io *io)
+{
+    if (!io || (((uintptr_t)io & 7u) != 0)) return;
+    int64_t m = 0;
+    if (!tt_peek_i64(io, &m) || (uint64_t)m != tp_magic_val_ms(io, TP_KIND_IO)) return;
+    start_io_slow_ms(io);
 }
 /* an operation StartThreadpoolIo counted will not complete to the port (it failed, or completed synchronously on a
  * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS handle). Takes a started one; with none (a cancelling wait came
  * between the Start and this Cancel): nothing (no count below 0) */
-static WINAPI void tt_CancelThreadpoolIo(tp_io *io)
+static WINAPI __attribute__((noinline)) void cancel_io_slow_ms(tp_io *io)
 {
-    if (!io) return;
     item_owner *o = tp_pin_owner(io, TP_KIND_IO);
     if (!o) return;
-    bool drop_op_ref = false, need_erase = false;
-    {
-        tt::ScopedRdLock rl(io_lock);
-        pthread_mutex_lock(&o->lock);
-        if (io->pending_ops > 0) {
-            io->pending_ops--;
-            drop_op_ref = true;
-            if (io->destroyed && io->pending_ops == 0) need_erase = true;
-        }
-        pthread_mutex_unlock(&o->lock);
-    }
-    if (need_erase) io_erase_if_drained(io);
+    bool drop_op_ref = false, need_erase = false, reap = false;
     tp_test_hold(200);
-    owner_done(o, DONE_STARTED);   /* (under the lock: never below 0; may free a closed one) */
+    pthread_mutex_lock(&o->lock);
+    if (io->pending_ops > 0) {
+        io->pending_ops--;
+        drop_op_ref = true;
+        if (io->destroyed && io->pending_ops == 0) need_erase = true;
+    }
+    uint64_t cur = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (st_started(cur) == 0) break;
+        if (__atomic_compare_exchange_n(&o->state, &cur, cur - ST_S_ONE, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+            uint64_t after = cur - ST_S_ONE;
+            bool idle = !st_outstanding(after);
+            reap = idle && (after & ST_CLOSED) && !o->idle_waiters;
+            if ((idle || (after & ST_DROP)) && o->idle_waiters > 0)
+                pthread_cond_broadcast(&o->idle);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&o->lock);
+    if (need_erase) io_erase_if_drained(io);
+    if (reap) o->destroy(o, false);
     if (drop_op_ref) owner_unref(o);
     owner_unref(o);
+}
+static WINAPI __attribute__((no_stack_protector)) void tt_CancelThreadpoolIo(tp_io *io)
+{
+    if (!io || (((uintptr_t)io & 7u) != 0)) return;
+    int64_t m = 0;
+    if (!tt_peek_i64(io, &m) || (uint64_t)m != tp_magic_val_ms(io, TP_KIND_IO)) return;
+    cancel_io_slow_ms(io);
 }
 /* the started operations' completions are dropped when they come (o->lock taken here) */
 static bool io_skip_started(item_owner *o)

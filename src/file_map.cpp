@@ -172,15 +172,19 @@ bool apply_image_relocations(uint8_t *dst, size_t img_size, uint32_t pe, uint16_
  * relocated copy of a DYNAMIC_BASE image, so every view has the header and the code of the loaded one, wherever it lies:
  * the program and its DLLs (probe_images, *.section.*), found by the file itself, not its name; a built-in DLL's file in
  * the system folder, or its \KnownDlls section (sweep274; a memfd with the DLL's name: open_known_dll_section). */
-static uint64_t loaded_module_base(int fd, const pe_layout &l, const std::vector<uint8_t> &hdr, size_t img_size)
+static uint64_t loaded_module_base(int fd, const pe_layout &l, const std::vector<uint8_t> &hdr, size_t img_size, const struct stat *known_st = nullptr)
 {
     if (l.pe64 != (bool)TT_64) return 0;
-    struct stat st;
-    if (tt_pe_kernel_relocates(l.file_chars, l.dll_chars, l.align, l.has_cor) && !fstat(fd, &st))
-        if (const void *b = tt_share_image_by_stat(st))
-            return tt::with_module_by_addr(b, [&](tt_module *m) {
-                return m && m->base == b && m->size == img_size ? (uint64_t)(uintptr_t)b : 0;
-            });
+    if (tt_pe_kernel_relocates(l.file_chars, l.dll_chars, l.align, l.has_cor)) {
+        struct stat st;
+        const struct stat *pst = known_st;
+        if (!pst && !fstat(fd, &st)) pst = &st;
+        if (pst)
+            if (const void *b = tt_share_image_by_stat(*pst))
+                return tt::with_module_by_addr(b, [&](tt_module *m) {
+                    return m && m->base == b && m->size == img_size ? (uint64_t)(uintptr_t)b : 0;
+                });
+    }
     if (!tt_builtin_image_nt_off(hdr.data(), hdr.size())) return 0;
     std::string path;
     if (tt_fd_path(fd, &path)) {
@@ -200,7 +204,8 @@ static uint64_t loaded_module_base(int fd, const pe_layout &l, const std::vector
 void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_T req_len, uintptr_t hi_limit, bool no_exec, DWORD *err)
 {
     struct stat vst;
-    tt_img_hold vmark(fd >= 0 && !fstat(fd, &vst) && S_ISREG(vst.st_mode) ? tt_share_image_hold(vst.st_dev, vst.st_ino) : nullptr);
+    const bool have_vst = fd >= 0 && !fstat(fd, &vst);
+    tt_img_hold vmark(have_vst && S_ISREG(vst.st_mode) ? tt_share_image_hold(vst.st_dev, vst.st_ino) : nullptr);
     pe_layout l; std::vector<uint8_t> hdr;
     if (!pe_layout_of(fd, &l, hdr)) { *err = 193; return NULL; }
     size_t img_size = ((size_t)l.image_size + 0xFFF) & ~(size_t)0xFFF;
@@ -221,7 +226,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
      * else the next free place on the allocation granularity, honoring hi_limit (zero_bits) if set */
     uint8_t *base = NULL;
     uintptr_t cap = (hi_limit && hi_limit < tt_vm_place_top()) ? hi_limit : tt_vm_place_top();
-    const uint64_t loaded_base = loaded_module_base(fd, l, hdr, img_size);
+    const uint64_t loaded_base = loaded_module_base(fd, l, hdr, img_size, have_vst ? &vst : nullptr);
     bool already_loaded = loaded_base != 0;
     if (want) {
         if ((uintptr_t)want & 0xFFFF) { *err = 1132 /* ERROR_MAPPED_ALIGNMENT */; return NULL; }
@@ -514,9 +519,10 @@ struct fm_dev_ino_hash {
     }
 };
 static std::unordered_map<fm_dev_ino, std::vector<file_map_rec>, fm_dev_ino_hash> file_map_by_ino;
-struct fm_file { fm_dev_ino key; tt_share *mark; bool is_image; };   /* mark: cross-process share hold (SEC_FILE: B_MAPPED; SEC_IMAGE: IMAGE_BYTES + B_MAPPED) */
+struct fm_file { fm_dev_ino key; tt_share *mark; uint64_t gen; bool is_image; };   /* mark: cross-process share hold (SEC_FILE: B_MAPPED; SEC_IMAGE: IMAGE_BYTES + B_MAPPED) */
 static std::unordered_map<tt_object *, fm_file> file_map_by_obj;
 static uint32_t file_map_count = 0;
+static uint64_t file_map_add_gen = 0;
 
 static bool data_file(DWORD prot) { return (prot & 0x1800000u) == 0x800000u; }   /* SEC_FILE, not SEC_IMAGE */
 static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *known, tt_share **early)
@@ -530,8 +536,9 @@ static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *
     tt_img_hold imark(img ? tt_share_image_hold(st.st_dev, st.st_ino) : nullptr);
     tt::ScopedWrLock l(file_map_lock);
     if (file_map_by_obj.count(o)) return;
+    uint64_t gen = __atomic_add_fetch(&file_map_add_gen, 1u, __ATOMIC_ACQ_REL);
     file_map_by_ino[key].push_back({ o, st.st_dev, st.st_ino, prot });
-    file_map_by_obj[o] = { key, img ? std::exchange(imark.s, nullptr) : std::exchange(dmark.s, nullptr), img };
+    file_map_by_obj[o] = { key, img ? std::exchange(imark.s, nullptr) : std::exchange(dmark.s, nullptr), gen, img };
     __atomic_add_fetch(&file_map_count, 1u, __ATOMIC_RELEASE);
 }
 void tt_file_map_track(tt_object *o, int fd, DWORD prot) { file_map_track(o, fd, prot); }
@@ -791,12 +798,35 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
             DWORD page = prot & 0xFF, need = 0x1 /* FILE_READ_DATA */;
             if (page == 0x04 || page == 0x40) need |= 0x2 /* FILE_WRITE_DATA */;
             if (page >= 0x20) need |= 0x20 /* FILE_EXECUTE */;
-            int fl = fcntl(f->u.file.fd, F_GETFL);
-            if ((a && (a & need) != need) || ((need & 0x2) && fl >= 0 && (fl & O_ACCMODE) == O_RDONLY)) { tt_set_last_error(ERROR_ACCESS_DENIED); free(pn); return NULL; }
+            if (a && (a & need) != need) { tt_set_last_error(ERROR_ACCESS_DENIED); free(pn); return NULL; }
+            if (need & 0x2) {
+                int fl = fcntl(f->u.file.fd, F_GETFL);
+                if (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY) { tt_set_last_error(ERROR_ACCESS_DENIED); free(pn); return NULL; }
+            }
         }
         /* before the size is read: nobody cuts the file until the section holds it itself */
-        if (!fstat(f->u.file.fd, &st) && S_ISREG(st.st_mode)) early.s = tt_share_map(st.st_dev, st.st_ino);
+        uint64_t gen0 = __atomic_load_n(&file_map_add_gen, __ATOMIC_ACQUIRE);
         if (fstat(f->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); free(pn); return NULL; }
+        if (S_ISREG(st.st_mode)) {
+            bool need_restat = true;
+            if (__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) {
+                tt::ScopedRdLock l(file_map_lock);
+                auto it = file_map_by_ino.find({ st.st_dev, st.st_ino });
+                if (it != file_map_by_ino.end()) {
+                    for (const auto &m : it->second) {
+                        if (!data_file(m.prot)) continue;
+                        auto oit = file_map_by_obj.find(m.obj);
+                        if (oit != file_map_by_obj.end() && oit->second.mark) {
+                            early.s = tt_share_map(oit->second.mark);
+                            if (oit->second.gen <= gen0) need_restat = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!early.s) early.s = tt_share_map(st.st_dev, st.st_ino);
+            if (early.s && need_restat && fstat(f->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); free(pn); return NULL; }
+        }
         /* an empty file without a size: ERROR_FILE_INVALID (STATUS_MAPPED_FILE_SIZE_ZERO); a size beyond the file on a
          * section that cannot grow it (only PAGE_READWRITE/PAGE_EXECUTE_READWRITE do): ERROR_NOT_ENOUGH_MEMORY
          * (STATUS_SECTION_TOO_BIG), as NtCreateSection (ntdll_vm.cpp). Bug: both made a section, the first one whose
@@ -1083,7 +1113,7 @@ void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_
     return tt_map_view_raw_from(fd, sec_size, sec_prot, rsec, sec_obj, access, off, n, addr, hi_limit, err_out, nullptr);
 }
 extern uintptr_t tt_vm_place_top(void);   /* kernel32_vm.cpp: no view above it, not even at an address */
-static void *map_view_of_file_ex(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr, const void *ra)
+static WINAPI __attribute__((noinline)) void *map_view_of_file_ex_ms(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr, const void *ra)
 {
     DWORD granted; tt::Ref o = tt_ref_rights(h, TT_OBJ_MAPPING, &granted);   /* a handle opened/duplicated with tracked rights maps only what it may */
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
@@ -1112,13 +1142,15 @@ static void *map_view_of_file_ex(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZ
     if (!p) tt_set_last_error(err);
     return p;
 }
-static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr)
+static WINAPI __attribute__((noipa, no_stack_protector)) void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr)
 {
-    return map_view_of_file_ex(h, access, hi, lo, n, addr, __builtin_return_address(0));
+    const void *ra = __builtin_return_address(0);
+    return map_view_of_file_ex_ms(h, access, hi, lo, n, addr, ra);
 }
-static WINAPI void *tt_MapViewOfFile(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n)
+static WINAPI __attribute__((noipa, no_stack_protector)) void *tt_MapViewOfFile(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n)
 {
-    return map_view_of_file_ex(h, access, hi, lo, n, NULL, __builtin_return_address(0));
+    const void *ra = __builtin_return_address(0);
+    return map_view_of_file_ex_ms(h, access, hi, lo, n, NULL, ra);
 }
 /* Unmap any mapped view (SEC_IMAGE, MEM_MAPPED, or loaded native PE MEM_IMAGE — never builtin synthetic
  * DLLs or MEM_PRIVATE) containing p (or starting at p when exact_base is true). */
@@ -1153,7 +1185,7 @@ bool tt_unmap_view_local(const void *p, bool exact_base)
     }
     return true;
 }
-static WINAPI BOOL tt_UnmapViewOfFile(const void *p)
+static WINAPI __attribute__((noinline)) BOOL unmap_view_of_file_ms(const void *p)
 {
     /* only a view/image we mapped, and only its own extent: a stale or wrong address must not take
      * whatever is mapped there now (a thread's TEB, for one) */
@@ -1167,7 +1199,11 @@ static WINAPI BOOL tt_UnmapViewOfFile(const void *p)
     }
     return TRUE;
 }
-static WINAPI BOOL tt_UnmapViewOfFileEx(const void *p, ULONG f)
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_UnmapViewOfFile(const void *p)
+{
+    return unmap_view_of_file_ms(p);
+}
+static WINAPI __attribute__((noinline)) BOOL unmap_view_of_file_ex_ms(const void *p, ULONG f)
 {
     if (f & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (f & 2u /* MEM_PRESERVE_PLACEHOLDER */) {   /* a view mapped into a placeholder becomes the placeholder again */
@@ -1176,17 +1212,26 @@ static WINAPI BOOL tt_UnmapViewOfFileEx(const void *p, ULONG f)
         if (st) tt_set_last_error(st == (NTSTATUS)0xC0000017 ? ERROR_NOT_ENOUGH_MEMORY : 487 /* ERROR_INVALID_ADDRESS */);
         return !st;
     }
-    return tt_UnmapViewOfFile(p);
+    return unmap_view_of_file_ms(p);
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_UnmapViewOfFileEx(const void *p, ULONG f)
+{
+    if (__builtin_expect(!f, 1)) return unmap_view_of_file_ms(p);
+    return unmap_view_of_file_ex_ms(p, f);
 }
 /* NtFlushVirtualMemory (ntdll_vm.cpp: size 0 = to the end of the view, a free address fails); private memory
  * (STATUS_NOT_MAPPED_DATA) is not an error here, as in kernelbase */
-static WINAPI BOOL tt_FlushViewOfFile(const void *p, SIZE_T n)
+static WINAPI __attribute__((noinline)) BOOL flush_view_of_file_ms(const void *p, SIZE_T n)
 {
     struct IOSB { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } io = {};
     void *base = (void *)p; SIZE_T size = n;
     NTSTATUS st = tt_nt_flush_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, &size, &io);
     if (st) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_FlushViewOfFile(const void *p, SIZE_T n)
+{
+    return flush_view_of_file_ms(p, n);
 }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n)
 {

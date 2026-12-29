@@ -16,6 +16,7 @@
 #include "rtworkq.h"
 #include "mmcss.h"
 #include "com_server.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
@@ -29,12 +30,14 @@
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/sent_messages.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <limits.h>
 #include <new>
 #include <deque>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -614,8 +617,8 @@ pthread_cond_t ho_cv = PTHREAD_COND_INITIALIZER;
 UserQueue *ho_head = nullptr, *ho_tail = nullptr;
 bool ho_started = false;
 
-pthread_mutex_t queues_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<UserQueue *> user_queues;
+pthread_rwlock_t queues_lock = PTHREAD_RWLOCK_INITIALIZER;
+std::unordered_map<DWORD, UserQueue *> user_queues;
 DWORD next_queue = 0x10000;   /* private queues: MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK (0xFFFF0000) */
 MmcssInfo sys_mmcss[8];       /* MMCSS metadata for system queues 0..7 (under queues_lock) */
 int sys_mmcss_active[8];      /* atomic mirror of sys_mmcss[i].registered */
@@ -638,7 +641,7 @@ void insert_work_locked(UserQueue *q, IMFAsyncResult_ *r, LONG priority)
 bool snapshot_queue_mmcss(UserQueue *q, MmcssInfo *out)
 {
     if (!__atomic_load_n(&q->mmcss_active, __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedLock l(queues_lock);
+    tt::ScopedRdLock l(queues_lock);
     if (!q->mmcss.registered || !q->mmcss.cls[0]) return false;
     *out = q->mmcss;
     return true;
@@ -648,7 +651,7 @@ bool snapshot_sys_mmcss(DWORD queue, MmcssInfo *out)
 {
     DWORD idx = queue <= 7 ? queue : 1;
     if (!__atomic_load_n(&sys_mmcss_active[idx], __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedLock l(queues_lock);
+    tt::ScopedRdLock l(queues_lock);
     if (!sys_mmcss[idx].registered || !sys_mmcss[idx].cls[0]) return false;
     *out = sys_mmcss[idx];
     return true;
@@ -693,17 +696,37 @@ const Win32 &w32()
     return w;
 }
 
-void unref_queue(UserQueue *q)
+void finish_destroy_user_queue(void *p)
 {
-    if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) return;
+    UserQueue *q = (UserQueue *)p;
     DWORD target = (q->type == WQ_SERIAL) ? q->target_id : 0;
-    for (WorkEntry &e : q->items)
-        if (e.r && tt_probe_com_slots(e.r, { 2 }, false)) { tt::AppCall app; e.r->Release(); }
-    q->items.clear();
+    while (!q->items.empty()) {
+        IMFAsyncResult_ *r = q->items.front().r;
+        q->items.pop_front();
+        if (r && tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
+    }
     if (q->wake) w32().CloseHandle(q->wake);
     pthread_cond_destroy(&q->idle);
     pthread_mutex_destroy(&q->m);
     delete q;
+    if (target) tt_rtwq_unlock_work_queue(target);
+}
+
+void unref_queue(UserQueue *q)
+{
+    if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) return;
+    tt::UnwindUndo u(q, finish_destroy_user_queue);
+    while (!q->items.empty()) {
+        IMFAsyncResult_ *r = q->items.front().r;
+        q->items.pop_front();
+        if (r && tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
+    }
+    DWORD target = (q->type == WQ_SERIAL) ? q->target_id : 0;
+    if (q->wake) w32().CloseHandle(q->wake);
+    pthread_cond_destroy(&q->idle);
+    pthread_mutex_destroy(&q->m);
+    delete q;
+    u.end();
     if (target) tt_rtwq_unlock_work_queue(target);
 }
 void unref_queue_host_only(UserQueue *q)
@@ -714,14 +737,13 @@ void unref_queue_host_only(UserQueue *q)
 
 UserQueue *find_queue_locked(DWORD id)
 {
-    for (UserQueue *q : user_queues)
-        if (q->id == id) return q;
-    return nullptr;
+    auto it = user_queues.find(id);
+    return it != user_queues.end() ? it->second : nullptr;
 }
 
 UserQueue *find_queue(DWORD id)
 {
-    tt::ScopedLock l(queues_lock);
+    tt::ScopedRdLock l(queues_lock);
     UserQueue *q = find_queue_locked(id);
     if (q) __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
     return q;
@@ -736,13 +758,34 @@ DWORD alloc_queue_id_locked(void)
     }
 }
 
+bool user_queues_can_insert_locked(void)
+{
+    size_t need = 3u * sizeof(void *);
+    size_t sz = user_queues.size();
+    size_t bc = user_queues.bucket_count();
+    size_t next_sz = 0;
+    if (__builtin_add_overflow(sz, (size_t)1, &next_sz)) return false;
+    if (next_sz >= bc) {
+        size_t next_bc = 16;
+        if (bc > 0) {
+            if (__builtin_mul_overflow(bc, (size_t)2, &next_bc)) return false;
+            if (next_bc < 16) next_bc = 16;
+        }
+        size_t bkt_bytes = 0;
+        if (__builtin_mul_overflow(next_bc, sizeof(void *), &bkt_bytes)) return false;
+        if (__builtin_add_overflow(need, bkt_bytes, &need)) return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 void ensure_handover_helper(void);
 DWORD publish_queue(UserQueue *q)
 {
     ensure_handover_helper();
-    tt::ScopedLock l(queues_lock);
+    tt::ScopedWrLock l(queues_lock);
+    if (!user_queues_can_insert_locked()) return 0;
     q->id = alloc_queue_id_locked();
-    user_queues.push_back(q);
+    user_queues.emplace(q->id, q);
     return q->id;
 }
 
@@ -1217,6 +1260,15 @@ void invoke_async_take(IMFAsyncResult_ *r, LONG priority = 0, IMFAsyncCallback_ 
     }
 }
 
+void drop_work_entries(std::deque<WorkEntry> *d)
+{
+    while (!d->empty()) {
+        IMFAsyncResult_ *r = d->front().r;
+        d->pop_front();
+        if (r && tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
+    }
+}
+
 void destroy_queue(UserQueue *q, bool drop_items = true)
 {
     if (!drop_items) {
@@ -1228,27 +1280,33 @@ void destroy_queue(UserQueue *q, bool drop_items = true)
         unref_queue(q);
         return;
     }
-    std::deque<WorkEntry> dropped;
+    tt::UnwindUndo q_undo(q, [](void *p) { unref_queue((UserQueue *)p); });
+    tt::UnwindUndo q_host_undo(q, [](void *p) { if (tt_unwind_ending) unref_queue_host_only((UserQueue *)p); }, true);
     {
-        tt::ScopedLock l(q->m);
-        q->dead = true;
-        dropped.swap(q->items);
-        if (q->wake) w32().SetEvent(q->wake);
+        tt::Box<std::deque<WorkEntry>, drop_work_entries> dropped;
+        {
+            tt::ScopedLock l(q->m);
+            q->dead = true;
+            if (dropped) dropped->swap(q->items);
+            if (q->wake) w32().SetEvent(q->wake);
+        }
+        if (dropped) drop_work_entries(dropped.p);
     }
-    for (WorkEntry &e : dropped)
-        if (e.r && tt_probe_com_slots(e.r, { 2 }, false)) { tt::AppCall app; e.r->Release(); }
-    tt_undo_left();
+    tt_undo_left_below();
     {
         tt::ScopedLock l(q->m);
         while (q->running > (is_current_queue(q) ? 1 : 0) && !tt_process_is_shutting_down())
             tt::cond_wait_answering(&q->idle, &q->m);
     }
+    q_host_undo.end();
+    q_undo.end();
     unref_queue(q);
 }
 
 /* ================================================================== scheduled, waiting, periodic items */
 
 constexpr ULONGLONG KEY_SCHEDULED = 1ull << 32, KEY_WAITING = 2ull << 32, KEY_PERIODIC = 4ull << 32;
+constexpr int PERIODIC_STOPPED = 1 << 30;
 
 struct TimedItem {
     ULONGLONG key;
@@ -1256,13 +1314,15 @@ struct TimedItem {
     void *tp;                /* PTP_TIMER or PTP_WAIT (nullable for wait with hEvent == NULL) */
     void *cb;                /* periodic callback pointer */
     tt::IUnknown *ctx;
-    int refs;                /* periodic items: list + running callbacks (under timed_lock) */
+    int refs;                /* periodic items: atomic table + active callbacks (bit 30 = PERIODIC_STOPPED) */
     LONG priority;           /* waiting work item priority */
+    int mem_refs;            /* periodic items: atomic 1 for payload + 1 for timer teardown */
 };
 
 pthread_mutex_t timed_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t periodic_idle = PTHREAD_COND_INITIALIZER;
 int active_periodic = 0;
+int periodic_waiters = 0;
 std::vector<TimedItem *> timed_items;
 DWORD next_timed_key = 0;
 
@@ -1288,6 +1348,7 @@ struct Tp {
     void *(WINAPI *create_wait)(void *cb, void *ctx, void *env);
     void (WINAPI *wait_wait)(void *w, BOOL cancel);
     void (WINAPI *close_wait)(void *w);
+    void (WINAPI *disassociate)(void *inst);
 };
 
 const Tp &tp()
@@ -1300,6 +1361,7 @@ const Tp &tp()
         (decltype(Tp::create_wait))tt_builtin_lookup("kernel32", "CreateThreadpoolWait"),
         (decltype(Tp::wait_wait))tt_builtin_lookup("kernel32", "WaitForThreadpoolWaitCallbacks"),
         (decltype(Tp::close_wait))tt_builtin_lookup("kernel32", "CloseThreadpoolWait"),
+        (decltype(Tp::disassociate))tt_builtin_lookup("kernel32", "DisassociateCurrentThreadFromCallback"),
     };
     return t;
 }
@@ -1327,13 +1389,33 @@ void free_item(TimedItem *it)
     delete it;
 }
 
+void periodic_mem_unref(TimedItem *it)
+{
+    if (__atomic_sub_fetch(&it->mem_refs, 1, __ATOMIC_ACQ_REL) == 0)
+        delete it;
+}
+
+void periodic_dec_active(bool plain)
+{
+    __atomic_sub_fetch(&active_periodic, 1, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&periodic_waiters, __ATOMIC_SEQ_CST) > 0, 0)) {
+        if (plain) tt_mutex_lock_plain(&timed_lock);
+        else tt_mutex_lock_ns(&timed_lock);
+        pthread_cond_broadcast(&periodic_idle);
+        if (plain) tt_mutex_unlock_plain(&timed_lock);
+        else tt_mutex_unlock_ns(&timed_lock);
+    }
+}
+
 void release_periodic(TimedItem *it)
 {
-    {
-        tt::ScopedLock l(timed_lock);
-        if (--it->refs) return;
-    }
-    free_item(it);
+    if ((__atomic_sub_fetch(&it->refs, 1, __ATOMIC_SEQ_CST) & ~PERIODIC_STOPPED) != 0) return;
+    tt::UnwindUndo mem_u(it, [](void *p) { periodic_mem_unref((TimedItem *)p); }, true);
+    tt::IUnknown *ctx = it->ctx;
+    it->ctx = nullptr;
+    if (ctx && tt_probe_com_slots(ctx, { 2 }, false)) { tt::AppCall app; ctx->Release(); }
+    mem_u.end();
+    periodic_mem_unref(it);
 }
 
 void fire_item(TimedItem *it, bool wait)
@@ -1372,34 +1454,35 @@ WINAPI void wait_cb(void *, void *ctx, void *, DWORD) { fire_item((TimedItem *)c
 #endif
 }
 
-WINAPI void periodic_cb(void *, void *ctx, void *)
+WINAPI void periodic_cb(void *inst, void *ctx, void *)
 {
-    DWORD k = (DWORD)(uintptr_t)ctx;
-    TimedItem *it = nullptr;
-    /* the callback or ctx->Release ended the thread (bug: RtwqShutdown waited for it for ever). A removed item stays: freeing it calls the program */
-    tt::UnwindUndo active_undo(nullptr, [](void *p) {
-        if (!p) return;
-        tt_mutex_lock_plain(&timed_lock);
-        --active_periodic;
-        pthread_cond_broadcast(&periodic_idle);
-        tt_mutex_unlock_plain(&timed_lock);
-    }, true);
-    tt::UnwindUndo ref_undo(nullptr, [](void *p) {
-        if (!p) return;
-        tt_mutex_lock_plain(&timed_lock);
-        --((TimedItem *)p)->refs;
-        tt_mutex_unlock_plain(&timed_lock);
-    }, true);
-    {
-        tt::ScopedLock l(timed_lock);
-        for (TimedItem *t : timed_items)
-            if ((t->key & KEY_PERIODIC) && (DWORD)t->key == k) {
-                it = t; it->refs++; active_periodic++;
-                active_undo.held(it); ref_undo.held(it);
-                break;
-            }
-    }
+    TimedItem *it = (TimedItem *)ctx;
     if (!it) return;
+    /* Increment active_periodic BEFORE try_addref (Dekker seq_cst pair with cancel_all_timed_items) so
+     * RtwqShutdown never observes active_periodic == 0 while a tick is entering the callback. */
+    tt::UnwindUndo active_undo(nullptr, [](void *p) { if (p) periodic_dec_active(true); }, true);
+    __atomic_add_fetch(&active_periodic, 1, __ATOMIC_SEQ_CST);
+    active_undo.held(it);
+    int cur = __atomic_load_n(&it->refs, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (cur <= 0 || (cur & PERIODIC_STOPPED)) {
+            active_undo.end();
+            periodic_dec_active(false);
+            return;
+        }
+        if (__atomic_compare_exchange_n(&it->refs, &cur, cur + 1, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+            break;
+    }
+    /* Normal SEH unwind releases ctx + mem_ref; TerminateThread (tt_unwind_ending) does host-only ref drop. */
+    tt::UnwindUndo ref_undo_guest(it, [](void *p) { release_periodic((TimedItem *)p); });
+    tt::UnwindUndo ref_undo_host(it, [](void *p) {
+        if (tt_unwind_ending) __atomic_sub_fetch(&((TimedItem *)p)->refs, 1, __ATOMIC_SEQ_CST);
+    }, true);
+    /* Disassociate from the TP_TIMER now that it->refs + active_periodic own the callback lifetime:
+     * wait_timer only drains ticks that have not yet loaded it->refs, never the guest callback itself
+     * (so RemovePeriodicCallback cannot deadlock on caller locks and RtwqShutdown cannot hang if
+     * the guest callback exits its thread via ExitThread / TerminateThread). */
+    tp().disassociate(inst);
     PeriodicFrame frame{ it, nullptr };
     {
         bool com_ok = rtwq_com_mta_enter();
@@ -1408,24 +1491,16 @@ WINAPI void periodic_cb(void *, void *ctx, void *)
                                [](void *p) { periodic_frames = (PeriodicFrame *)p; });
         periodic_frames = &frame;
         { tt::AppCall app; invoke_periodic_callback(it->cb, it->ctx); }
-        bool free_now = false;
-        {
-            tt::ScopedLock l(timed_lock);
-            free_now = (--it->refs == 0);
-            ref_undo.end();
-        }
+        ref_undo_host.end();
+        ref_undo_guest.end();
         /* Release it->ctx before signaling RtwqShutdown() so callers can inspect/free ctx immediately after Shutdown. */
-        if (free_now) free_item(it);
+        release_periodic(it);
         pf_undo.back();
         periodic_frames = frame.prev;
         if (com_ok) { com_undo.end(); rtwq_com_mta_leave((void *)1); }
     }
-    {
-        tt::ScopedLock l(timed_lock);
-        --active_periodic;
-        pthread_cond_broadcast(&periodic_idle);
-        active_undo.end();
-    }
+    active_undo.end();
+    periodic_dec_active(false);
 }
 
 void stop_item(TimedItem *it)
@@ -1435,14 +1510,19 @@ void stop_item(TimedItem *it)
         tt_threadpool_wait_quiet(it->tp, nullptr);
         tp().wait_wait(it->tp, TRUE);
         tp().close_wait(it->tp);
+        it->tp = nullptr;
         return;
     }
-    tp().set_timer(it->tp, nullptr, 0, 0);
-    /* Per Windows MSDN, MFRemovePeriodicCallback/RtwqRemovePeriodicCallback does NOT block on an
-     * in-flight periodic callback (callers may hold a lock the callback acquires; it->refs keeps
-     * it and its IUnknown context alive until the callback returns). Shutdown waits for all (active_periodic). */
-    if (!(it->key & KEY_PERIODIC)) tp().wait_timer(it->tp, TRUE);
-    tp().close_timer(it->tp);
+    void *timer = it->tp;
+    it->tp = nullptr;
+    if (it->key & KEY_PERIODIC)
+        __atomic_fetch_or(&it->refs, PERIODIC_STOPPED, __ATOMIC_SEQ_CST);
+    tp().set_timer(timer, nullptr, 0, 0);
+    /* For KEY_PERIODIC, periodic_cb disassociates before invoking guest code, so wait_timer only
+     * drains ticks that may still read it->refs (no deadlock on caller locks, no hang on ExitThread). */
+    tp().wait_timer(timer, TRUE);
+    tp().close_timer(timer);
+    if (it->key & KEY_PERIODIC) periodic_mem_unref(it);
 }
 
 void drop_item(TimedItem *it)
@@ -1472,25 +1552,55 @@ HRESULT cancel_item(bool (*match)(const TimedItem *, ULONGLONG), ULONGLONG key)
     return S_OK;
 }
 
-void cancel_all_timed_items(void)
+void drop_all_timed_items(std::vector<TimedItem *> *v)
 {
-    std::vector<TimedItem *> all;
-    {
-        tt::ScopedLock l(timed_lock);
-        all.swap(timed_items);
-    }
-    for (TimedItem *it : all) {
+    for (size_t i = 0; i < v->size(); i++) {
+        TimedItem *it = (*v)[i];
+        if (!it) continue;
+        (*v)[i] = nullptr;
         stop_item(it);
         /* On Windows, RtwqShutdown() stops pending scheduled timers without releasing their
          * IRtwqAsyncResult reference (rtworkq/tests/rtworkq.c expects refcount == 1 after Release). */
         if (!(it->key & (KEY_PERIODIC | KEY_WAITING))) it->r = nullptr;
         drop_item(it);
     }
+}
+
+void cancel_all_timed_items(void)
+{
+    {
+        tt::Box<std::vector<TimedItem *>, drop_all_timed_items> all;
+        if (all) {
+            {
+                tt::ScopedLock l(timed_lock);
+                all->swap(timed_items);
+            }
+            drop_all_timed_items(all.p);
+        } else {
+            for (;;) {
+                TimedItem *it = nullptr;
+                {
+                    tt::ScopedLock l(timed_lock);
+                    if (timed_items.empty()) break;
+                    it = timed_items.back();
+                    timed_items.pop_back();
+                }
+                stop_item(it);
+                if (!(it->key & (KEY_PERIODIC | KEY_WAITING))) it->r = nullptr;
+                drop_item(it);
+            }
+        }
+    }
     /* Also wait for any periodic callback that was removed just before Shutdown and is still running. */
-    tt_undo_left();
+    tt_undo_left_below();
     int mine = current_thread_periodic_depth();
     tt::ScopedLock l(timed_lock);
-    while (active_periodic > mine && !tt_process_is_shutting_down()) tt::cond_wait_answering(&periodic_idle, &timed_lock);
+    __atomic_add_fetch(&periodic_waiters, 1, __ATOMIC_SEQ_CST);
+    tt::UnwindUndo pw_undo((void *)1, [](void *) { __atomic_sub_fetch(&periodic_waiters, 1, __ATOMIC_SEQ_CST); }, true);
+    while (__atomic_load_n(&active_periodic, __ATOMIC_SEQ_CST) > mine && !tt_process_is_shutting_down())
+        tt::cond_wait_answering(&periodic_idle, &timed_lock);
+    pw_undo.end();
+    __atomic_sub_fetch(&periodic_waiters, 1, __ATOMIC_SEQ_CST);
 }
 
 /* ================================================================== join & deadline tables */
@@ -1507,7 +1617,7 @@ DWORD next_deadline_seq = 1;
 bool valid_queue_id(DWORD queue)
 {
     if (queue <= 7) return true;
-    tt::ScopedLock l(queues_lock);
+    tt::ScopedRdLock l(queues_lock);
     return find_queue_locked(queue) != nullptr;
 }
 
@@ -1523,6 +1633,26 @@ MmcssInfo *queue_mmcss_locked(DWORD queue, bool follow_serial)
     return &q->mmcss;
 }
 
+void unpin_platform_events(std::vector<PlatformEvBox *> *v)
+{
+    for (size_t i = 0; i < v->size(); i++) {
+        PlatformEvBox *ev = (*v)[i];
+        if (!ev) continue;
+        (*v)[i] = nullptr;
+        ev->unpin();
+    }
+}
+
+void destroy_remaining_queues(std::vector<UserQueue *> *v)
+{
+    for (size_t i = 0; i < v->size(); i++) {
+        UserQueue *q = (*v)[i];
+        if (!q) continue;
+        (*v)[i] = nullptr;
+        destroy_queue(q);
+    }
+}
+
 }   /* namespace tt_rtworkq */
 using namespace tt_rtworkq;
 
@@ -1535,7 +1665,7 @@ bool tt_rtwq_started(void) { return platform_active(); }
 HRESULT tt_rtwq_startup(void)
 {
     tt_undo_left();
-    std::vector<PlatformEvBox *> listeners;
+    tt::Box<std::vector<PlatformEvBox *>, unpin_platform_events> listeners;
     bool set_starting = false;
     tt::UnwindUndo start_undo(nullptr, [](void *p) {
         if (!p) return;
@@ -1558,18 +1688,24 @@ HRESULT tt_rtwq_startup(void)
                 set_starting = true;
                 start_undo.held((void *)1);
             }
-            listeners = platform_events;
-            for (auto *ev : listeners) ev->pin();
+            if (listeners && !platform_events.empty() && tt::try_vec_grow(*listeners, platform_events.size())) {
+                listeners->assign(platform_events.begin(), platform_events.end());
+                for (auto *ev : *listeners) ev->pin();
+            }
         }
         sync_platform_active_locked();
     }
-    if (!listeners.empty() || set_starting) {
+    if ((listeners && !listeners->empty()) || set_starting) {
         tt::UnwindUndo tr_undo([]() -> void * { return (void *)(intptr_t)in_platform_transition; },
                                [](void *p) { in_platform_transition = (int)(intptr_t)p; });
         in_platform_transition++;
-        for (auto *ev : listeners) {
-            if (tt_probe_com_slots(ev->p, { 3 }, false)) { tt::AppCall app; ev->p->InitializationComplete(); }
-            ev->unpin();
+        if (listeners) {
+            for (size_t i = 0; i < listeners->size(); i++) {
+                PlatformEvBox *ev = (*listeners)[i];
+                if (tt_probe_com_slots(ev->p, { 3 }, false)) { tt::AppCall app; ev->p->InitializationComplete(); }
+                (*listeners)[i] = nullptr;
+                ev->unpin();
+            }
         }
         tr_undo.back();
         in_platform_transition--;
@@ -1586,7 +1722,7 @@ HRESULT tt_rtwq_startup(void)
 HRESULT tt_rtwq_shutdown(void)
 {
     tt_undo_left();
-    std::vector<PlatformEvBox *> listeners;
+    tt::Box<std::vector<PlatformEvBox *>, unpin_platform_events> listeners;
     bool set_shutting = false;
     tt::UnwindUndo mta_undo(nullptr, [](void *p) { if (p) tt_com_mta_usage(-1); });
     tt::UnwindUndo shut_undo(nullptr, [](void *p) {
@@ -1617,15 +1753,19 @@ HRESULT tt_rtwq_shutdown(void)
             set_shutting = true;
             shut_undo.held((void *)1);
         }
-        listeners = platform_events;
-        for (auto *ev : listeners) ev->pin();
+        if (listeners && !platform_events.empty() && tt::try_vec_grow(*listeners, platform_events.size())) {
+            listeners->assign(platform_events.begin(), platform_events.end());
+            for (auto *ev : *listeners) ev->pin();
+        }
     }
     {
         tt::UnwindUndo tr_undo([]() -> void * { return (void *)(intptr_t)in_platform_transition; },
                                [](void *p) { in_platform_transition = (int)(intptr_t)p; });
         in_platform_transition++;
-        for (auto *ev : listeners)
-            if (tt_probe_com_slots(ev->p, { 4 }, false)) { tt::AppCall app; ev->p->ShutdownStart(); }
+        if (listeners) {
+            for (auto *ev : *listeners)
+                if (tt_probe_com_slots(ev->p, { 4 }, false)) { tt::AppCall app; ev->p->ShutdownStart(); }
+        }
         bool still_down = false;
         {
             tt::ScopedLock l(platform_lock_m);
@@ -1638,23 +1778,49 @@ HRESULT tt_rtwq_shutdown(void)
                 join_entries.clear();
                 deadline_entries.clear();
             }
-            std::vector<UserQueue *> remaining;
             {
-                tt::ScopedLock l(queues_lock);
-                remaining.swap(user_queues);
-                platform_mmcss = {};
-                platform_mmcss_refs = 0;
-                for (int i = 0; i < 8; i++) {
-                    sys_mmcss[i] = {};
-                    __atomic_store_n(&sys_mmcss_active[i], 0, __ATOMIC_RELEASE);
-                    sys_long_running_refs[i] = 0;
+                tt::Box<std::vector<UserQueue *>, destroy_remaining_queues> remaining;
+                bool batched = false;
+                {
+                    tt::ScopedWrLock l(queues_lock);
+                    size_t n = user_queues.size();
+                    if (remaining && (!n || tt::try_vec_grow(*remaining, n))) {
+                        for (auto &kv : user_queues) remaining->push_back(kv.second);
+                        user_queues.clear();
+                        batched = true;
+                    }
+                    platform_mmcss = {};
+                    platform_mmcss_refs = 0;
+                    for (int i = 0; i < 8; i++) {
+                        sys_mmcss[i] = {};
+                        __atomic_store_n(&sys_mmcss_active[i], 0, __ATOMIC_RELEASE);
+                        sys_long_running_refs[i] = 0;
+                    }
+                }
+                if (batched) {
+                    destroy_remaining_queues(remaining.p);
+                } else {
+                    for (;;) {
+                        UserQueue *q = nullptr;
+                        {
+                            tt::ScopedWrLock l(queues_lock);
+                            if (user_queues.empty()) break;
+                            auto it = user_queues.begin();
+                            q = it->second;
+                            user_queues.erase(it);
+                        }
+                        destroy_queue(q);
+                    }
                 }
             }
-            for (UserQueue *q : remaining) destroy_queue(q);
         }
-        for (auto *ev : listeners) {
-            if (tt_probe_com_slots(ev->p, { 5 }, false)) { tt::AppCall app; ev->p->ShutdownComplete(); }
-            ev->unpin();
+        if (listeners) {
+            for (size_t i = 0; i < listeners->size(); i++) {
+                PlatformEvBox *ev = (*listeners)[i];
+                if (tt_probe_com_slots(ev->p, { 5 }, false)) { tt::AppCall app; ev->p->ShutdownComplete(); }
+                (*listeners)[i] = nullptr;
+                ev->unpin();
+            }
         }
         tr_undo.back();
         in_platform_transition--;
@@ -1776,6 +1942,11 @@ HRESULT tt_rtwq_allocate_work_queue(int type, DWORD *queue)
         if (!q->wake || !start_window_thread(q)) { q->refs = 1; unref_queue(q); return E_OUTOFMEMORY; }
     }
     DWORD id = publish_queue(q);
+    if (!id) {
+        if (type == WQ_WINDOW) destroy_queue(q, true);
+        else unref_queue(q);
+        return E_OUTOFMEMORY;
+    }
     tt_guest_write(queue, &id, sizeof(id));
     return S_OK;
 }
@@ -1792,6 +1963,10 @@ HRESULT tt_rtwq_allocate_serial_work_queue(DWORD target_queue, DWORD *queue)
     q->type = WQ_SERIAL;
     q->target_id = target_queue;
     DWORD id = publish_queue(q);
+    if (!id) {
+        unref_queue(q);   /* unlocks target_queue via WQ_SERIAL */
+        return E_OUTOFMEMORY;
+    }
     tt_guest_write(queue, &id, sizeof(id));
     return S_OK;
 }
@@ -1800,7 +1975,7 @@ HRESULT tt_rtwq_lock_work_queue(DWORD queue)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (queue <= 7) return S_OK;
-    tt::ScopedLock l(queues_lock);
+    tt::ScopedWrLock l(queues_lock);
     UserQueue *q = find_queue_locked(queue);
     if (!q) return RTWQ_E_INVALID_WORKQUEUE;
     q->locks++;
@@ -1812,14 +1987,12 @@ HRESULT tt_rtwq_unlock_work_queue(DWORD queue)
     if (queue <= 7) return S_OK;
     UserQueue *q = nullptr;
     {
-        tt::ScopedLock l(queues_lock);
-        for (size_t i = 0; i < user_queues.size(); i++) {
-            if (user_queues[i]->id != queue) continue;
-            if (--user_queues[i]->locks) return S_OK;
-            q = user_queues[i];
-            user_queues[i] = user_queues.back();
-            user_queues.pop_back();
-            break;
+        tt::ScopedWrLock l(queues_lock);
+        auto it = user_queues.find(queue);
+        if (it != user_queues.end()) {
+            if (--it->second->locks) return S_OK;
+            q = it->second;
+            user_queues.erase(it);
         }
     }
     if (!q) return RTWQ_E_INVALID_WORKQUEUE;
@@ -1846,8 +2019,9 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
     if (!mmcss && taskid) { free(cls); return E_INVALIDARG; }
     DWORD id = 0;
     {
-        tt::ScopedLock l(queues_lock);
-        for (UserQueue *q : user_queues) {
+        tt::ScopedWrLock l(queues_lock);
+        for (auto &kv : user_queues) {
+            UserQueue *q = kv.second;
             if (!q->is_shared || q->shared_priority != priority || !wcs_ieq(q->shared_class, cls)) continue;
             q->locks++;
             id = q->id;
@@ -1870,8 +2044,13 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
                 q->mmcss.registered = true;
                 __atomic_store_n(&q->mmcss_active, 1, __ATOMIC_RELEASE);
             }
+            if (!user_queues_can_insert_locked()) {
+                l.unlock();
+                unref_queue(q);
+                return E_OUTOFMEMORY;
+            }
             id = q->id = alloc_queue_id_locked();
-            user_queues.push_back(q);
+            user_queues.emplace(id, q);
         }
     }
     free(cls);
@@ -1890,7 +2069,7 @@ HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, UL
     tt::CallRefs r_ref;
     { tt::AppCall app; result->AddRef(); }
     r_ref.hold(result, [](void *p) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(p)); });
-    TimedItem *it = new (std::nothrow) TimedItem{ k, result, nullptr, nullptr, nullptr, 1, 0 };
+    TimedItem *it = new (std::nothrow) TimedItem{ k, result, nullptr, nullptr, nullptr, 1, 0, 0 };
     if (!it) return E_OUTOFMEMORY;
     r_ref.give(result);
     it->tp = tp().create_timer((void *)timer_cb, it, nullptr);
@@ -1937,7 +2116,7 @@ HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResul
     tt::CallRefs r_ref;
     { tt::AppCall app; result->AddRef(); }
     r_ref.hold(result, [](void *p) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(p)); });
-    TimedItem *it = new (std::nothrow) TimedItem{ k, result, nullptr, nullptr, nullptr, 1, priority };
+    TimedItem *it = new (std::nothrow) TimedItem{ k, result, nullptr, nullptr, nullptr, 1, priority, 0 };
     if (!it) return E_OUTOFMEMORY;
     r_ref.give(result);
     if (event) {
@@ -1976,18 +2155,20 @@ HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ct
         { tt::AppCall app; ctx->AddRef(); }
         c_ref.hold(ctx, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     }
-    TimedItem *it = new (std::nothrow) TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, (void *)cb, ctx, 1, 0 };
+    TimedItem *it = new (std::nothrow) TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, (void *)cb, ctx, 1, 0, 2 };
     if (!it) return E_OUTOFMEMORY;
     if (ctx) c_ref.give(ctx);
-    it->tp = tp().create_timer((void *)periodic_cb, (void *)(uintptr_t)seq, nullptr);
-    if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
+    it->tp = tp().create_timer((void *)periodic_cb, it, nullptr);
+    if (!it->tp) { it->mem_refs = 1; release_periodic(it); return E_OUTOFMEMORY; }
     LONGLONG due = -10 * 10000;
     {
         tt::ScopedLock l(timed_lock);
         if (!platform_active()) {
             l.unlock();
             tp().close_timer(it->tp);
-            free_item(it);
+            it->tp = nullptr;
+            it->mem_refs = 1;
+            release_periodic(it);
             return RTWQ_E_SHUTDOWN;
         }
         timed_items.push_back(it);
@@ -2051,7 +2232,7 @@ HRESULT tt_rtwq_get_work_queue_mmcss_class(DWORD queue, WCHAR *mmcss_class, DWOR
     if (!length) return E_POINTER;
     WCHAR tmp[MMCSS_CLASS_MAX];
     {
-        tt::ScopedLock l(queues_lock);
+        tt::ScopedRdLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, true);
         if (!info) return RTWQ_E_INVALID_WORKQUEUE;
         copy_wstr_trunc(tmp, MMCSS_CLASS_MAX, info->cls);
@@ -2076,7 +2257,7 @@ HRESULT tt_rtwq_get_work_queue_mmcss_priority(DWORD queue, LONG *priority)
     if (!priority) return E_POINTER;
     LONG p;
     {
-        tt::ScopedLock l(queues_lock);
+        tt::ScopedRdLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, true);
         if (!info) return RTWQ_E_INVALID_WORKQUEUE;
         p = info->priority;
@@ -2091,7 +2272,7 @@ HRESULT tt_rtwq_get_work_queue_mmcss_task_id(DWORD queue, DWORD *taskid)
     if (!taskid) return E_POINTER;
     DWORD id;
     {
-        tt::ScopedLock l(queues_lock);
+        tt::ScopedRdLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, true);
         if (!info) return RTWQ_E_INVALID_WORKQUEUE;
         if (!info->registered || !info->task_id) return E_FAIL;
@@ -2119,7 +2300,7 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
     if (!r) return E_OUTOFMEMORY;
     DWORD tid = taskid;
     {
-        tt::ScopedLock l(queues_lock);
+        tt::ScopedWrLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, false);
         if (!info) { l.unlock(); r->Release(); return RTWQ_E_INVALID_WORKQUEUE; }
         if (!tid) tid = alloc_mmcss_task_id();
@@ -2165,7 +2346,7 @@ HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCall
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     {
-        tt::ScopedLock l(queues_lock);
+        tt::ScopedRdLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, false);
         if (!info || !info->registered) return (HRESULT)0xC00D36B6u; /* MF_E_NOT_INITIALIZED */
         if (!cb) return E_INVALIDARG;
@@ -2177,7 +2358,7 @@ HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCall
     AsyncResult *r = AsyncResult::create(op, cb, state);
     if (!r) return E_OUTOFMEMORY;
     {
-        tt::ScopedLock l(queues_lock);
+        tt::ScopedWrLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, false);
         if (!info || !info->registered) { l.unlock(); r->Release(); return (HRESULT)0xC00D36B6u; }
         *info = {};
@@ -2222,7 +2403,7 @@ HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *ta
     if (cls[0] && !tid) tid = alloc_mmcss_task_id();
     LONG prio = cls[0] ? priority : 0;
     {
-        tt::ScopedLock l(queues_lock);
+        tt::ScopedWrLock l(queues_lock);
         copy_wstr_trunc(platform_mmcss.cls, MMCSS_CLASS_MAX, cls);
         platform_mmcss.task_id = tid;
         platform_mmcss.priority = prio;
@@ -2242,7 +2423,7 @@ HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *ta
 
 HRESULT tt_rtwq_unregister_platform_from_mmcss(void)
 {
-    tt::ScopedLock l(queues_lock);
+    tt::ScopedWrLock l(queues_lock);
     if (platform_mmcss_refs <= 0) return (HRESULT)0xC00D36B6u; /* MF_E_NOT_INITIALIZED */
     if (--platform_mmcss_refs > 0) return platform_active() ? S_OK : RTWQ_E_SHUTDOWN;
     platform_mmcss = {};
@@ -2289,7 +2470,7 @@ HRESULT tt_rtwq_cancel_deadline(HANDLE request)
 HRESULT tt_rtwq_set_long_running(DWORD queue_id, BOOL enable)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    tt::ScopedLock l(queues_lock);
+    tt::ScopedWrLock l(queues_lock);
     int *refs = nullptr;
     if (queue_id <= 7) refs = &sys_long_running_refs[queue_id];
     else if (UserQueue *q = find_queue_locked(queue_id)) refs = &q->long_running_refs;

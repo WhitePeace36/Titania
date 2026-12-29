@@ -87,9 +87,9 @@ bool fields_to_time(const TIME_FIELDS *f, int64_t *t)
     return true;
 }
 
-/* ---- bitmaps ---- */
-bool bit(const RTL_BITMAP *b, ULONG i) { return b->Buffer[i >> 5] >> (i & 31) & 1; }
-void set_range(RTL_BITMAP *b, ULONG start, ULONG count, bool on)
+/* ---- bitmaps (WINAPI + no_stack_protector so x64 callers incur 0 XMM6-15 spills) ---- */
+inline __attribute__((always_inline)) bool bit(const RTL_BITMAP *b, ULONG i) { return (b->Buffer[i >> 5] >> (i & 31)) & 1u; }
+WINAPI __attribute__((no_stack_protector)) void set_range(RTL_BITMAP *b, ULONG start, ULONG count, bool on)
 {
     while (count) {
         ULONG w = start >> 5, s = start & 31, n = count < 32 - s ? count : 32 - s;
@@ -98,7 +98,7 @@ void set_range(RTL_BITMAP *b, ULONG start, ULONG count, bool on)
         start += n; count -= n;
     }
 }
-bool range_is(const RTL_BITMAP *b, ULONG start, ULONG count, bool on)
+WINAPI __attribute__((no_stack_protector)) bool range_is(const RTL_BITMAP *b, ULONG start, ULONG count, bool on)
 {
     while (count) {
         ULONG w = start >> 5, s = start & 31, n = count < 32 - s ? count : 32 - s;
@@ -109,7 +109,7 @@ bool range_is(const RTL_BITMAP *b, ULONG start, ULONG count, bool on)
     return true;
 }
 /* the first run of count bits equal to on, starting at hint and wrapping; ~0u if none */
-ULONG find_run(const RTL_BITMAP *b, ULONG count, ULONG hint, bool on)
+WINAPI __attribute__((no_stack_protector)) ULONG find_run(const RTL_BITMAP *b, ULONG count, ULONG hint, bool on)
 {
     ULONG size = b->SizeOfBitMap;
     if (!count || count > size) return count ? ~0u : 0;   /* Win11 26100 (S142-WO-20): count==0 returns 0, ignoring hint */
@@ -133,12 +133,25 @@ ULONG find_run(const RTL_BITMAP *b, ULONG count, ULONG hint, bool on)
     if (r == ~0u && hint) r = scan(0, hint < size - count + 1 ? hint : size - count + 1);
     return r;
 }
-ULONG count_set(const RTL_BITMAP *b)
+inline __attribute__((always_inline)) ULONG popcnt32(ULONG x)
+{
+    x -= (x >> 1) & 0x55555555u;
+    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+    return (((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24;
+}
+WINAPI __attribute__((no_stack_protector)) ULONG count_set(const RTL_BITMAP *b)
 {
     ULONG n = 0, words = b->SizeOfBitMap >> 5, tail = b->SizeOfBitMap & 31;
-    for (ULONG i = 0; i < words; i++) n += (ULONG)__builtin_popcount(b->Buffer[i]);
-    if (tail) n += (ULONG)__builtin_popcount(b->Buffer[words] & ((1u << tail) - 1));
+    for (ULONG i = 0; i < words; i++) n += popcnt32(b->Buffer[i]);
+    if (tail) n += popcnt32(b->Buffer[words] & ((1u << tail) - 1));
     return n;
+}
+WINAPI __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) void fill_all_bits(RTL_BITMAP *b, ULONG val)
+{
+    if (!b || !b->Buffer) return;
+    ULONG *p = b->Buffer;
+    size_t words = (size_t)(((uint64_t)b->SizeOfBitMap + 31u) >> 5);
+    for (size_t i = 0; i < words; i++) p[i] = val;
 }
 
 /* ---- PE images (fault-safe per-header probing via pe_view.h) ---- */
@@ -1145,30 +1158,30 @@ static WINAPI void *tt_RtlImageRvaToVa(const void *nt, HMODULE base, ULONG rva, 
 
 /* ================================================================== bitmaps */
 
-static WINAPI void tt_RtlInitializeBitMap(RTL_BITMAP *b, ULONG *buf, ULONG size) { if (!b) return; b->SizeOfBitMap = size; b->Buffer = buf; }
-static WINAPI void tt_RtlSetAllBits(RTL_BITMAP *b) { if (!b || !b->Buffer) return; memset(b->Buffer, 0xFF, (size_t)((((uint64_t)b->SizeOfBitMap + 31u) / 32u) * 4u)); }
-static WINAPI void tt_RtlClearAllBits(RTL_BITMAP *b) { if (!b || !b->Buffer) return; memset(b->Buffer, 0, (size_t)((((uint64_t)b->SizeOfBitMap + 31u) / 32u) * 4u)); }
-static bool in_range(const RTL_BITMAP *b, ULONG start, ULONG count) { return count && start < b->SizeOfBitMap && count <= b->SizeOfBitMap - start; }
-static WINAPI void tt_RtlSetBits(RTL_BITMAP *b, ULONG start, ULONG count) { if (in_range(b, start, count)) set_range(b, start, count, true); }
-static WINAPI void tt_RtlClearBits(RTL_BITMAP *b, ULONG start, ULONG count) { if (in_range(b, start, count)) set_range(b, start, count, false); }
-static WINAPI BOOLEAN tt_RtlAreBitsSet(const RTL_BITMAP *b, ULONG start, ULONG count) { return in_range(b, start, count) && range_is(b, start, count, true); }
-static WINAPI BOOLEAN tt_RtlAreBitsClear(const RTL_BITMAP *b, ULONG start, ULONG count) { return in_range(b, start, count) && range_is(b, start, count, false); }
-static WINAPI ULONG tt_RtlFindSetBits(const RTL_BITMAP *b, ULONG count, ULONG hint) { return find_run(b, count, hint, true); }
-static WINAPI ULONG tt_RtlFindClearBits(const RTL_BITMAP *b, ULONG count, ULONG hint) { return find_run(b, count, hint, false); }
-static WINAPI ULONG tt_RtlFindSetBitsAndClear(RTL_BITMAP *b, ULONG count, ULONG hint)
+static WINAPI __attribute__((no_stack_protector)) void tt_RtlInitializeBitMap(RTL_BITMAP *b, ULONG *buf, ULONG size) { if (!b) return; b->SizeOfBitMap = size; b->Buffer = buf; }
+static WINAPI __attribute__((no_stack_protector)) void tt_RtlSetAllBits(RTL_BITMAP *b) { fill_all_bits(b, ~0u); }
+static WINAPI __attribute__((no_stack_protector)) void tt_RtlClearAllBits(RTL_BITMAP *b) { fill_all_bits(b, 0u); }
+static inline __attribute__((always_inline)) bool in_range(const RTL_BITMAP *b, ULONG start, ULONG count) { return count && start < b->SizeOfBitMap && count <= b->SizeOfBitMap - start; }
+static WINAPI __attribute__((no_stack_protector)) void tt_RtlSetBits(RTL_BITMAP *b, ULONG start, ULONG count) { if (in_range(b, start, count)) set_range(b, start, count, true); }
+static WINAPI __attribute__((no_stack_protector)) void tt_RtlClearBits(RTL_BITMAP *b, ULONG start, ULONG count) { if (in_range(b, start, count)) set_range(b, start, count, false); }
+static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_RtlAreBitsSet(const RTL_BITMAP *b, ULONG start, ULONG count) { return in_range(b, start, count) && range_is(b, start, count, true); }
+static WINAPI __attribute__((no_stack_protector)) BOOLEAN tt_RtlAreBitsClear(const RTL_BITMAP *b, ULONG start, ULONG count) { return in_range(b, start, count) && range_is(b, start, count, false); }
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_RtlFindSetBits(const RTL_BITMAP *b, ULONG count, ULONG hint) { return find_run(b, count, hint, true); }
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_RtlFindClearBits(const RTL_BITMAP *b, ULONG count, ULONG hint) { return find_run(b, count, hint, false); }
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_RtlFindSetBitsAndClear(RTL_BITMAP *b, ULONG count, ULONG hint)
 {
     ULONG r = find_run(b, count, hint, true);
     if (r != ~0u && count) set_range(b, r, count, false);
     return r;
 }
-static WINAPI ULONG tt_RtlFindClearBitsAndSet(RTL_BITMAP *b, ULONG count, ULONG hint)
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_RtlFindClearBitsAndSet(RTL_BITMAP *b, ULONG count, ULONG hint)
 {
     ULONG r = find_run(b, count, hint, false);
     if (r != ~0u && count) set_range(b, r, count, true);
     return r;
 }
-static WINAPI ULONG tt_RtlNumberOfSetBits(const RTL_BITMAP *b) { return count_set(b); }
-static WINAPI ULONG tt_RtlNumberOfClearBits(const RTL_BITMAP *b) { return b ? b->SizeOfBitMap - count_set(b) : 0; }
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_RtlNumberOfSetBits(const RTL_BITMAP *b) { return count_set(b); }
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_RtlNumberOfClearBits(const RTL_BITMAP *b) { return b ? b->SizeOfBitMap - count_set(b) : 0; }
 static WINAPI signed char tt_RtlFindLeastSignificantBit(ULONGLONG v) { return v ? (signed char)__builtin_ctzll(v) : (signed char)-1; }
 static WINAPI signed char tt_RtlFindMostSignificantBit(ULONGLONG v) { return v ? (signed char)(63 - __builtin_clzll(v)) : (signed char)-1; }
 

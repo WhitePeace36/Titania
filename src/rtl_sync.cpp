@@ -165,6 +165,7 @@ struct RWLOCK {
 TT_AI void cs_enter(CRITICAL_SECTION *cs) { tt_sync_enter_cs(cs); }
 TT_AI void cs_leave(CRITICAL_SECTION *cs) { tt_sync_leave_cs(cs); }
 TT_COLD_FN static uintptr_t cold_wait_sem(uintptr_t h, uintptr_t) { return (uintptr_t)tt_wait_single((HANDLE)h, INFINITE, false); }
+TT_COLD_FN static uintptr_t cold_close_handle(uintptr_t h, uintptr_t) { tt_handle_close((HANDLE)h); return 0; }
 }
 
 static WINAPI TT_NOSP void tt_RtlInitializeResource(RWLOCK *r)
@@ -180,15 +181,17 @@ static WINAPI TT_NOSP void tt_RtlInitializeResource(RWLOCK *r)
     r->dwTimeoutBoost = 0;
     r->DebugInfo = NULL;
 }
-static WINAPI void tt_RtlDeleteResource(RWLOCK *r)
+static WINAPI TT_NOSP void tt_RtlDeleteResource(RWLOCK *r)
 {
     if (!r) return;
     cs_enter(&r->rtlCS);
-    if (r->hSharedReleaseSemaphore) tt_handle_close(r->hSharedReleaseSemaphore);
-    if (r->hExclusiveReleaseSemaphore) tt_handle_close(r->hExclusiveReleaseSemaphore);
+    HANDLE hs = r->hSharedReleaseSemaphore;
+    HANDLE he = r->hExclusiveReleaseSemaphore;
     r->hSharedReleaseSemaphore = r->hExclusiveReleaseSemaphore = NULL;
     r->iNumberActive = 0; r->hOwningThreadId = 0;
     cs_leave(&r->rtlCS);
+    if (hs) TT_COLD_CALL(cold_close_handle, hs, 0);
+    if (he) TT_COLD_CALL(cold_close_handle, he, 0);
     tt_sync_delete_cs(&r->rtlCS);
 }
 /* wait: block until it is ours; FALSE without waiting when it is busy */
