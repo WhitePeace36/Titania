@@ -2024,6 +2024,7 @@ void tt_process::rundown_terminated(tt_thread *t)
 /* A stopped thread that holds locks of an interrupted call (susp_in 5) gives them back before it counts as ended
  * (process_suspend.cpp, term_deferred_entry). For all threads of a call at once, then the wait: each may want a lock
  * another one holds. Not done after 250 ms (a call over gigabytes): it goes on by itself, as inside a no-suspend region. */
+extern void tt_asleep_to_handler_locked(tt_thread *t, bool broadcast = false);   /* process_suspend.cpp */
 static void term_release(tt_thread *t)
 {
     if (__atomic_load_n(&t->susp_in, __ATOMIC_SEQ_CST) != 5 || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;
@@ -2103,7 +2104,10 @@ static bool terminate_other_threads(UINT code, bool teardown)
     }
     /* (after the wait: whoever is stopped by now claims nothing any more) */
     const bool done = !__atomic_load_n(&exit_tid, __ATOMIC_ACQUIRE);
-    for (size_t i = 0; done && i < ntargets; i++) term_release(targets[i].t);
+    for (size_t i = 0; done && i < ntargets; i++) {
+        tt_asleep_to_handler_locked(targets[i].t, false);
+        term_release(targets[i].t);
+    }
     uint64_t released = tt_monotonic_100ns();
     for (size_t i = 0; done && i < ntargets; i++) term_release_wait(targets[i].t, released);
     /* the stopped threads are terminated as far as the program can tell: their handles are
@@ -2226,6 +2230,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) susp_release(t);   /* SuspendThread or a freeze had stopped it on its way: let it get to its end */
     } else {
         DWORD ignored; suspend_thread(t, true, &ignored);   /* (no TEB write: the handle broker gets here) */
+        tt_asleep_to_handler_locked(t, false);
         /* it may have ended by itself meanwhile (its exit code stays) */
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             killed_running = true;

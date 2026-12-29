@@ -21942,3 +21942,9 @@ src/dxcore.cpp                        ^test_h37_p1_sc_vcrt_tdh_1440\b
 src/mshtml_doc.cpp                    ^test_h37_p1_sc_vcrt_tdh_1440\b
 src/mshtml_location.cpp               ^test_h37_p1_sc_vcrt_tdh_1440\b
 tests/test_h37_p1_sc_vcrt_tdh_1440.c  ^test_h37_p1_sc_vcrt_tdh_1440\b
+
+# test_h42_p0_csp_sleep_term_1440: Hunt 42 P0 H42-CSP-01 + Hunt 44 P1 H44-DLK-01
+src/process_suspend.cpp               ^test_h42_p0_csp_sleep_term_1440\b
+src/process_thread.cpp                ^test_h42_p0_csp_sleep_term_1440\b
+src/process.cpp                       ^test_h42_p0_csp_sleep_term_1440\b
+tests/test_h42_p0_csp_sleep_term_1440.c ^test_h42_p0_csp_sleep_term_1440\b

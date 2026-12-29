@@ -3341,13 +3341,12 @@ void tt_suspended_peb_restore(void)
  * render or job thread, pays nothing for it (bug: two system calls more, twice the time) */
 static int start_trampoline(pthread_t *th, const pthread_attr_t *a, tt_thread *t) { touch_stack(1); Sud32AllowGuard sud_allow; return next_pthread_create(th, a, thread_trampoline, t); }
 /* Kill an unstarted child thread whose creator failed or unwound during sa!=NULL SD/handle setup.
- * Safe under tt_nosuspend / at_end=true UnwindUndo (PlainLock + lock-free retire queue only). */
-static void thread_create_sd_kill_locked(tt_object *o)
+ * plain=true: at_end=true UnwindUndo (no tt_nosuspend nesting / tt_ns_blocked); plain=false: normal guest path. */
+static void thread_create_sd_kill_locked(tt_object *o, bool plain)
 {
     tt_thread *t = o->u.thread.t;
     bool killed = false;
-    {
-        tt::PlainLock lk(suspend_lock);
+    auto kill_locked = [&]() {
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
             while (st != START_RUNNING &&
@@ -3373,7 +3372,9 @@ static void thread_create_sd_kill_locked(tt_object *o)
                 if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) susp_release(t);
             }
         }
-    }
+    };
+    if (plain) { tt::PlainLock lk(suspend_lock); kill_locked(); }
+    else { tt::ScopedLock lk(suspend_lock); kill_locked(); }
     if (killed && __atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL))
         __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
 }
@@ -3382,7 +3383,7 @@ static void thread_create_sd_unwind(void *p)
     if (!p) return;
     auto *rn = (tt_retire_obj_node *)p;
     if (tt_object *o = __atomic_load_n(&rn->obj, __ATOMIC_ACQUIRE))
-        thread_create_sd_kill_locked(o);
+        thread_create_sd_kill_locked(o, /*plain=*/true);
     tt_retire_obj_at_end(rn);
 }
 struct ThreadCreateSdGuard {
@@ -3591,7 +3592,7 @@ static HANDLE thread_create_nt_body(SIZE_T commit_req, SIZE_T reserve_req, ULONG
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* pin o across publication + internal resume */
         h = tt_handle_alloc_flags_access(o, hflags, handle_access);
         if (!h) {
-            thread_create_sd_kill_locked(o);
+            thread_create_sd_kill_locked(o, /*plain=*/false);
             __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* pin (creator's ref still >= 1) */
             tt_object_release(o);   /* creator's ref */
             if (sd_guard) sd_guard->disarm_under_nosuspend();
@@ -3600,7 +3601,7 @@ static HANDLE thread_create_nt_body(SIZE_T commit_req, SIZE_T reserve_req, ULONG
         }
         if (hold_for_sd) {
             extern void tt_dr_ran(tt_thread *t);
-            tt::PlainLock lk(suspend_lock);
+            tt::ScopedLock lk(suspend_lock);
             if (t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
                 tt_suspended_peb_restore();
                 t->suspended = 0;
