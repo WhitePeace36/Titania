@@ -206,6 +206,12 @@ static void __attribute__((thiscall)) valid_dtor(void *obj)
 #endif
 
 static volatile int g_winrt_release_calls = 0;
+static volatile int g_copy_ctor_calls = 0;
+#ifdef _WIN64
+static void __cdecl valid_copy_ctor(void *dst, const void *src) { (void)dst; (void)src; g_copy_ctor_calls++; }
+#else
+static void __attribute__((thiscall)) valid_copy_ctor(void *dst, const void *src) { (void)dst; (void)src; g_copy_ctor_calls++; }
+#endif
 struct fake_unk {
     void **vtbl;
 };
@@ -217,6 +223,7 @@ static void *g_valid_vtbl[3] = { (void *)fake_qi, (void *)fake_addref, (void *)f
 #ifdef _WIN64
 
 /* x64 FH3 synthetic metadata placed inside our exe image so RVAs are in-module */
+struct fh3_catchblock64 { UINT flags; UINT type_info; int offset; UINT handler; UINT frame; };
 struct fh3_tryblock64 { int start_level, end_level, catch_level; UINT catchblock_count; UINT catchblock; };
 struct fh3_descr64 {
     UINT magic, unwind_count, unwind_table, tryblock_count, tryblock;
@@ -230,6 +237,8 @@ struct cxx_exc_type64 { UINT flags; UINT destructor; UINT custom_handler; UINT t
 struct type_info64 { const void *vtable; char *name; char mangled[16]; };
 
 static struct fh3_tryblock64 g_tb64 = { 0, 0, 1, 0, 0 };
+static struct fh3_catchblock64 g_cb64_bad;
+static struct fh3_tryblock64 g_tb64_bad;
 static struct fh3_descr64 g_descr64;
 static struct type_info64 g_ti64 = { NULL, NULL, ".H" };
 static struct cxx_type_info64 g_cti64;
@@ -266,6 +275,7 @@ static EXCEPTION_DISPOSITION invoke_fh3_64(pfn_cxx_fh3_64_t fh3, DWORD code)
 
 #else
 
+struct fh3_catchblock32 { UINT flags; const void *type_info; int offset; void *handler; };
 struct fh3_tryblock32 { int start_level, end_level, catch_level; UINT catchblock_count; const void *catchblock; };
 struct fh3_descr32 {
     UINT magic, unwind_count;
@@ -564,6 +574,32 @@ static void test_h40_cap05_eh_callbacks(void)
         rec.ExceptionInformation[2] = (ULONG_PTR)&g_throw64;
         rec.ExceptionInformation[3] = (ULONG_PTR)base;
         CHECK(exc_filter(&ep, &g_ti64, 0, &dst_obj) == 1);
+
+        /* Non-callable catch handler must skip BEFORE invoking copy_ctor */
+        g_cti64.copy_ctor = (UINT)((uintptr_t)valid_copy_ctor - (uintptr_t)base);
+        memset(&g_cb64_bad, 0, sizeof(g_cb64_bad));
+        g_cb64_bad.type_info = (UINT)((uintptr_t)&g_ti64 - (uintptr_t)base);
+        g_cb64_bad.offset = 8;
+        g_cb64_bad.handler = (UINT)((uintptr_t)&g_ti64 - (uintptr_t)base); /* non-exec .data */
+        g_tb64_bad.start_level = -1;
+        g_tb64_bad.end_level = 0;
+        g_tb64_bad.catch_level = 1;
+        g_tb64_bad.catchblock_count = 1;
+        g_tb64_bad.catchblock = (UINT)((uintptr_t)&g_cb64_bad - (uintptr_t)base);
+        memset(&g_descr64, 0, sizeof(g_descr64));
+        g_descr64.magic = 0x19930520u;
+        g_descr64.tryblock_count = 1;
+        g_descr64.tryblock = (UINT)((uintptr_t)&g_tb64_bad - (uintptr_t)base);
+        UINT descr_rva = (UINT)((uintptr_t)&g_descr64 - (uintptr_t)base);
+        int frame_slots[8] = { -2, -1, 0, 0, 0, 0, 0, 0 };
+        DISPATCHER_CONTEXT dc;
+        memset(&dc, 0, sizeof(dc));
+        dc.ControlPc = base;
+        dc.ImageBase = base;
+        dc.HandlerData = &descr_rva;
+        g_copy_ctor_calls = 0;
+        CHECK(((pfn_cxx_fh3_64_t)fh3_raw)(&rec, (ULONG64)(uintptr_t)frame_slots, &ctx, &dc) == ExceptionContinueSearch);
+        CHECK(g_copy_ctor_calls == 0);
 #else
         struct type_info32 ti32 = { NULL, NULL, ".H" };
         struct cxx_type_info32 cti32;
@@ -578,6 +614,22 @@ static void test_h40_cap05_eh_callbacks(void)
         rec.NumberParameters = 3;
         rec.ExceptionInformation[2] = (ULONG_PTR)&throw32;
         CHECK(exc_filter(&ep, &ti32, 0, &dst_obj) == 1);
+
+        /* Non-callable catch handler must skip BEFORE invoking copy_ctor */
+        cti32.copy_ctor = (void *)valid_copy_ctor;
+        struct fh3_catchblock32 cb32_bad = { 0, &ti32, 4, (void *)rw_page };
+        struct fh3_tryblock32 tb32_bad = { -1, 0, 1, 1, &cb32_bad };
+        struct fh3_descr32 d32_bad;
+        memset(&d32_bad, 0, sizeof(d32_bad));
+        d32_bad.magic = 0x19930520u;
+        d32_bad.tryblock_count = 1;
+        d32_bad.tryblock = &tb32_bad;
+        struct { struct cxx_frame32 f; int slot[4]; } fr32;
+        memset(&fr32, 0, sizeof(fr32));
+        fr32.f.trylevel = -1;
+        g_copy_ctor_calls = 0;
+        CHECK(call_cxx_fh3_32(fh3_raw, &d32_bad, &rec, &fr32.f, &ctx, NULL) == 1);
+        CHECK(g_copy_ctor_calls == 0);
 #endif
     }
 

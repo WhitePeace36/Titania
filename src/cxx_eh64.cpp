@@ -282,7 +282,7 @@ void destroy_object(const EXCEPTION_RECORD *r)
         if (tt_peek_ptr(obj, &unk_raw) && unk_raw && tt_peek_ptr(unk_raw, &vt) && vt &&
             tt_peek_ptr((void **)vt + 2, &rel) && tt_code_callable(rel)) {
             tt::AppCall app;
-            ((tt::IUnknown *)unk_raw)->Release();   /* C++/CX: the object is an interface pointer */
+            ((ULONG (WINAPI *)(void *))rel)(unk_raw);   /* C++/CX: the object is an interface pointer */
         }
     }
 }
@@ -568,18 +568,23 @@ void find_catch3(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
             for (UINT j = 0; j < t.catchblock_count; j++) {
                 catchblock_info cbv = {};
                 if (!peek_val(&cb[j], &cbv)) break;
+                const type_info_ *cti = nullptr;
+                const cxx_type_info *ty = nullptr;
                 if (info) {
-                    const type_info_ *cti = nullptr;
                     if (cbv.type_info) {
                         if (!rva_ok(base, mod_sz, cbv.type_info, offsetof(type_info_, mangled) + 1)) continue;
                         cti = rva<type_info_>(base, cbv.type_info);
                     }
-                    const cxx_type_info *ty = find_caught_type(info, exc_base, cti, cbv.flags);
+                    ty = find_caught_type(info, exc_base, cti, cbv.flags);
                     if (!ty) continue;
+                } else if (cbv.type_info) continue;                          /* not a C++ exception: catch (...) only */
+                if (!cbv.handler || !rva_ok(base, mod_sz, cbv.handler, 1)) continue;
+                void *handler = rva<void>(base, cbv.handler);
+                if (!tt_code_callable(handler)) continue;
+                if (info) {
                     uint8_t m0 = 0;
                     if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && cbv.offset) copy_exception(object, (void **)(orig_frame + cbv.offset), cbv.flags, ty, exc_base);
-                } else if (cbv.type_info) continue;                          /* not a C++ exception: catch (...) only */
-                if (!cbv.handler || !rva_ok(base, mod_sz, cbv.handler, 1) || !tt_code_callable(rva<void>(base, cbv.handler))) continue;
+                }
                 EXCEPTION_RECORD cr = {};
                 cr.ExceptionCode = STATUS_UNWIND_CONSOLIDATE;
                 cr.ExceptionFlags = 1 /* EXCEPTION_NONCONTINUABLE */;
@@ -588,7 +593,7 @@ void find_catch3(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
                 cr.ExceptionInformation[1] = orig_frame;
                 cr.ExceptionInformation[2] = (ULONG_PTR)d_guest;
                 cr.ExceptionInformation[3] = (ULONG_PTR)(LONG_PTR)t.start_level;
-                cr.ExceptionInformation[5] = (ULONG_PTR)rva<void>(base, cbv.handler);
+                cr.ExceptionInformation[5] = (ULONG_PTR)handler;
                 cr.ExceptionInformation[6] = (ULONG_PTR)rec;                    /* programs expect the record here */
                 cr.ExceptionInformation[7] = (ULONG_PTR)ctx;
                 cr.ExceptionInformation[9] = frame;
@@ -862,18 +867,23 @@ void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
             for (UINT j = 0; j < t.catchblock_count; j++) {
                 catch4 c;
                 if (!read_catch4(&cbp, end, &c, fn_beg)) break;
+                const type_info_ *cti = nullptr;
+                const cxx_type_info *ty = nullptr;
                 if (info) {
-                    const type_info_ *cti = nullptr;
                     if (c.type_info) {
                         if (!rva_ok(base, mod_sz, c.type_info, offsetof(type_info_, mangled) + 1)) continue;
                         cti = rva<type_info_>(base, c.type_info);
                     }
-                    const cxx_type_info *ty = find_caught_type(info, exc_base, cti, c.flags);
+                    ty = find_caught_type(info, exc_base, cti, c.flags);
                     if (!ty) continue;
+                } else if (c.type_info) continue;
+                if (!c.handler || !rva_ok(base, mod_sz, c.handler, 1)) continue;
+                void *handler = rva<void>(base, c.handler);
+                if (!tt_code_callable(handler)) continue;
+                if (info) {
                     uint8_t m0 = 0;
                     if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && c.offset) copy_exception((void *)rec->ExceptionInformation[1], (void **)(orig_frame + c.offset), c.flags, ty, exc_base);
-                } else if (c.type_info) continue;
-                if (!c.handler || !rva_ok(base, mod_sz, c.handler, 1) || !tt_code_callable(rva<void>(base, c.handler))) continue;
+                }
                 EXCEPTION_RECORD cr = {};
                 cr.ExceptionCode = STATUS_UNWIND_CONSOLIDATE;
                 cr.ExceptionFlags = 1;
@@ -883,7 +893,7 @@ void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
                 cr.ExceptionInformation[2] = (ULONG_PTR)(LONG_PTR)t.catch_level;
                 cr.ExceptionInformation[3] = (ULONG_PTR)(LONG_PTR)t.start_level;
                 cr.ExceptionInformation[4] = c.ret_addr[1] ? (ULONG_PTR)rva<void>(base, c.ret_addr[1]) : 0;
-                cr.ExceptionInformation[5] = (ULONG_PTR)rva<void>(base, c.handler);
+                cr.ExceptionInformation[5] = (ULONG_PTR)handler;
                 cr.ExceptionInformation[6] = (ULONG_PTR)rec;
                 cr.ExceptionInformation[7] = (ULONG_PTR)ctx;
                 cr.ExceptionInformation[8] = c.ret_addr[0] ? (ULONG_PTR)rva<void>(base, c.ret_addr[0]) : 0;

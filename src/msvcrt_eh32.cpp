@@ -159,9 +159,10 @@ static void local_unwind(seh_frame *f, const scope_entry *table, int stop, int t
     while (f->trylevel != top && f->trylevel != stop) {
         const scope_entry *e = &table[f->trylevel];
         f->trylevel = m.level = e->prev;
-        if (!e->filter && e->handler && tt_code_callable(e->handler)) {
+        void *handler = e->handler;
+        if (!e->filter && handler && tt_code_callable(handler)) {
             tt::AppCall app;
-            call_ebp_func(e->handler, frame_ebp(f));
+            call_ebp_func(handler, frame_ebp(f));
         }
     }
     *chain_slot() = m.r.Next;
@@ -186,21 +187,23 @@ static EXCEPTION_DISPOSITION seh_handler(EXCEPTION_RECORD *rec, seh_frame *f, CO
     if (tt_debug > 1 && tt_trace_budget(&eh3_trace_n, "except_handler3")) TT_TRACE("except_handler3: code %#x frame %p trylevel %d\n", rec->ExceptionCode, (void *)f, f->trylevel);
     for (int level = f->trylevel; level != top; level = table[level].prev) {
         const scope_entry *e = &table[level];
-        if (!e->filter || !tt_code_callable(e->filter)) continue;   /* a __finally or non-callable filter */
+        void *filter = e->filter;
+        if (!filter || !tt_code_callable(filter)) continue;   /* a __finally or non-callable filter */
         LONG r;
         {
             tt::AppCall app;
-            r = (LONG)call_ebp_func(e->filter, frame_ebp(f));
+            r = (LONG)call_ebp_func(filter, frame_ebp(f));
         }
-        if (tt_debug > 1 && tt_trace_budget(&eh3_trace_n, "except_handler3")) TT_TRACE("except_handler3: level %d filter %p -> %d\n", level, e->filter, (int)r);
+        if (tt_debug > 1 && tt_trace_budget(&eh3_trace_n, "except_handler3")) TT_TRACE("except_handler3: level %d filter %p -> %d\n", level, filter, (int)r);
         if (r < 0) return ExceptionContinueExecution;   /* EXCEPTION_CONTINUE_EXECUTION */
         if (r > 0) {                                    /* EXCEPTION_EXECUTE_HANDLER */
-            if (!tt_code_callable(e->handler)) continue;
+            void *handler = e->handler;
+            if (!tt_code_callable(handler)) continue;
             if (eh4) tt_cxx_destroy_thrown(rec);
             tt_RtlUnwind(&f->reg, NULL, rec, NULL);
             local_unwind(f, table, level, top);
             f->trylevel = e->prev;
-            jump_to_handler(e->handler, frame_ebp(f), frame_esp(f));
+            jump_to_handler(handler, frame_ebp(f), frame_esp(f));
         }
     }
     return ExceptionContinueSearch;
@@ -333,13 +336,13 @@ static void copy_exception_to(void *object, void **dest, UINT flags, const cxx_t
     else if (t->flags & CLASS_IS_SIMPLE_TYPE) {
         memmove(dest, object, t->size);
         if (t->size == sizeof(void *)) *dest = get_this_pointer(&t->offsets, *dest);   /* a pointer: adjust to the base */
-    } else if (t->copy_ctor) {
-        if (!tt_code_callable(t->copy_ctor)) return;
+    } else if (void *ctor = t->copy_ctor) {
+        if (!tt_code_callable(ctor)) return;
         void *src = get_this_pointer(&t->offsets, object);
         auto invoke = [=] {
             tt::AppCall app;
-            if (t->flags & CLASS_HAS_VIRTUAL_BASE_CLASS) ((copy_ctor_vb_t)t->copy_ctor)(dest, src, 1);
-            else ((copy_ctor_t)t->copy_ctor)(dest, src);
+            if (t->flags & CLASS_HAS_VIRTUAL_BASE_CLASS) ((copy_ctor_vb_t)ctor)(dest, src, 1);
+            else ((copy_ctor_t)ctor)(dest, src);
         };
         if (use_guard) guarded<true>(invoke);
         else invoke();
@@ -408,7 +411,7 @@ static void destroy_object(const EXCEPTION_RECORD *r)
         if (tt_peek_ptr(obj, &unk_raw) && unk_raw && tt_peek_ptr(unk_raw, &vt) && vt &&
             tt_peek_ptr((void **)vt + 2, &rel) && tt_code_callable(rel)) {
             tt::AppCall app;
-            ((tt::IUnknown *)unk_raw)->Release();   /* C++/CX: the object is an interface pointer */
+            ((ULONG (WINAPI *)(void *))rel)(unk_raw);   /* C++/CX: the object is an interface pointer */
         }
     }
 }
@@ -487,7 +490,8 @@ static void __attribute__((noinline)) cxx_local_unwind(cxx_frame *f, const cxx_f
             const unwind_info *u = &d->unwind_table[level];
             level = u->prev;
             f->trylevel = level;
-            if (u->handler && tt_code_callable(u->handler)) { tt::AppCall app; call_ebp_func(u->handler, &f->ebp); }
+            void *handler = u->handler;
+            if (handler && tt_code_callable(handler)) { tt::AppCall app; call_ebp_func(handler, &f->ebp); }
         }
         f->trylevel = last;
     }
@@ -592,7 +596,8 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
             const cxx_type_info *t = NULL;
             if (cxx) { if (!(t = find_caught_type(exc, cb))) continue; }
             else if (cb->type_info) continue;   /* SEH exceptions: only catch(...) */
-            if (!cb->handler || !tt_code_callable(cb->handler)) continue;
+            void *handler = cb->handler;
+            if (!handler || !tt_code_callable(handler)) continue;
             void *object = cxx ? (void *)rec->ExceptionInformation[1] : NULL;
             if (cxx) copy_exception(object, f, cb, t);
             while (tdepth && tmarks[tdepth - 1].hi <= (uintptr_t)f && tt_same_stack((uintptr_t)f, tmarks[tdepth - 1].hi)) tdepth--;   /* caught at or above the translator's frame */
@@ -617,7 +622,7 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
             void *addr;
             {
                 tt::AppCall app;
-                addr = (void *)(uintptr_t)call_ebp_func(cb->handler, &f->ebp);
+                addr = (void *)(uintptr_t)call_ebp_func(handler, &f->ebp);
             }
             ((void **)f)[-1] = saved_esp;
             catch_done((uintptr_t)f, tb->start_level);
@@ -801,9 +806,10 @@ extern "C" void tt_longjmp_unwind(const jump_buffer32 *buf)
     { tt_thread *t = tt_current(); if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, buf->Esp); }   /* Winsock calls in the frames it leaves end */
     if (buf->Cookie != JMP_COOKIE) return;
     if (buf->Registration && cur != buf->Registration) tt_RtlUnwind((void *)buf->Registration, NULL, NULL, NULL);
-    if (buf->Registration && buf->UnwindFunc && tt_code_callable((const void *)buf->UnwindFunc)) {
+    void *unwind_fn = (void *)buf->UnwindFunc;
+    if (buf->Registration && unwind_fn && tt_code_callable(unwind_fn)) {
         tt::AppCall app;
-        ((void (WINAPI *)(const jump_buffer32 *))buf->UnwindFunc)(buf);
+        ((void (WINAPI *)(const jump_buffer32 *))unwind_fn)(buf);
     }
 }
 /* a throw from Titania's own code (src/msvcrt_cxx.cpp): the dispatch walks the registration chain, so
