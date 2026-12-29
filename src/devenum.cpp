@@ -8545,7 +8545,11 @@ unsigned uevents(int &fd)   /* closes fd (-1) when it is of no more use */
     return (r & 3 ? EV_BLOCK : 0u) | (r & 12 ? EV_INPUT : 0u);
 }
 
-struct WatcherState { int in = -1, mount_fd = -1, nl_fd = -1; WatcherState *next_retired = nullptr; };
+struct WatcherState { uintptr_t gen = 0; int in = -1, mount_fd = -1, nl_fd = -1; WatcherState *next_retired = nullptr; };
+pthread_mutex_t watcher_state_lock = PTHREAD_MUTEX_INITIALIZER;
+WatcherState *active_watcher = nullptr;
+uintptr_t next_watcher_gen = 0;
+bool watcher_needs_restart = false;
 WatcherState *retired_watchers = nullptr;
 void drain_retired_watchers()
 {
@@ -8554,43 +8558,67 @@ void drain_retired_watchers()
     while (list) { WatcherState *n = list->next_retired; delete list; list = n; }
 }
 void ensure_watcher();
-void watcher_cleanup_impl(WatcherState *ws)
+void finish_watcher_state(WatcherState *ws)
 {
-    /* no more change events: back to sync_nodes' TTL, and rescan on the next call */
+    if (!ws) return;
+    if (ws->nl_fd >= 0) close(ws->nl_fd);
+    if (ws->mount_fd >= 0) close(ws->mount_fd);
+    if (ws->in >= 0) close(ws->in);
+    if (tt_unwind_ending || tt_nosuspend) {
+        WatcherState *h = __atomic_load_n(&retired_watchers, __ATOMIC_RELAXED);
+        do { ws->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_watchers, &h, ws, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    } else {
+        delete ws;
+    }
+}
+void detach_active_watcher_locked(WatcherState *&ws, bool mark_restart)
+{
+    /* no more change events: back to sync_nodes' TTL before a new watcher can start */
     __atomic_store_n(&watcher_active, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
-    if (ws) {
-        if (ws->nl_fd >= 0) close(ws->nl_fd);
-        if (ws->mount_fd >= 0) close(ws->mount_fd);
-        if (ws->in >= 0) close(ws->in);
-        if (tt_unwind_ending || tt_nosuspend) {
-            WatcherState *h = __atomic_load_n(&retired_watchers, __ATOMIC_RELAXED);
-            do { ws->next_retired = h; }
-            while (!__atomic_compare_exchange_n(&retired_watchers, &h, ws, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        } else {
-            delete ws;
-        }
-    }
+    ws = active_watcher;
+    active_watcher = nullptr;
     __atomic_store_n(&watcher_tid, 0, __ATOMIC_RELEASE);
+    if (mark_restart && !tt_process_is_terminating())
+        __atomic_store_n(&watcher_needs_restart, true, __ATOMIC_RELEASE);
     __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);
 }
-void watcher_cleanup_unwind(void *p) { watcher_cleanup_impl(static_cast<WatcherState *>(p)); }
+void watcher_cleanup_unwind(void *p)
+{
+    uintptr_t gen = (uintptr_t)p;
+    WatcherState *ws = nullptr;
+    {
+        tt::PlainLock l(watcher_state_lock);
+        if (active_watcher && active_watcher->gen == gen)
+            detach_active_watcher_locked(ws, true);
+    }
+    if (ws) finish_watcher_state(ws);
+}
 
 WINAPI DWORD watcher(void *)
 {
     drain_retired_watchers();
-    __atomic_store_n(&watcher_tid, (DWORD)syscall(SYS_gettid), __ATOMIC_RELEASE);
     auto *ws = new (std::nothrow) WatcherState{};
     if (!ws) {
         __atomic_store_n(&watcher_tid, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);
         return 0;
     }
+    uintptr_t gen = __atomic_add_fetch(&next_watcher_gen, 1, __ATOMIC_RELAXED);
+    if (!gen) gen = __atomic_add_fetch(&next_watcher_gen, 1, __ATOMIC_RELAXED);
+    ws->gen = gen;
     tt::UnwindUndo restart_unwind((void *)1, [](void *) {
         if (!tt_process_is_terminating()) ensure_watcher();
     }, false);
     tt::UnwindUndo watch_unwind(nullptr, watcher_cleanup_unwind, true);
-    watch_unwind.held(ws);
+    {
+        tt::ScopedLock l(watcher_state_lock);
+        active_watcher = ws;
+        __atomic_store_n(&watcher_needs_restart, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&watcher_tid, (DWORD)syscall(SYS_gettid), __ATOMIC_RELEASE);
+        watch_unwind.held((void *)gen);
+    }
     ws->in = watch_nodes();
     ws->mount_fd = tt_open_regular_ro("/proc/self/mountinfo");
     if (ws->mount_fd >= 0) {
@@ -8633,9 +8661,15 @@ WINAPI DWORD watcher(void *)
             else rescan_mounts_text(cur, true, false);
         }
     }
-    watch_unwind.end();
+    WatcherState *done_ws = nullptr;
+    {
+        tt::ScopedLock l(watcher_state_lock);
+        if (active_watcher && active_watcher->gen == gen)
+            detach_active_watcher_locked(done_ws, false);
+        watch_unwind.end();
+    }
     restart_unwind.end();
-    watcher_cleanup_impl(ws);
+    if (done_ws) finish_watcher_state(done_ws);
     return 0;
 }
 /* (called without notif_lock) */
@@ -8667,34 +8701,44 @@ Notif *add_notif(Notif *n)
 bool remove_notif(Notif *n)
 {
     tt_undo_left();
-    tt::ScopedLock l(notif_lock);
-    auto it = std::find(notifs.begin(), notifs.end(), n);
-    if (it == notifs.end() || n->magic != NOTIFY_MAGIC || n->dead) return false;
-    n->dead = true;
-    notifs.erase(it);
-    n->refs++;
-    /* wait for running callbacks, unless this is one of them */
-    if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
-        while (n->busy && !tt_process_only_exiter()) tt_cond_wait_look(&notif_cond, &notif_lock);
-    n->refs--;
-    if (!n->busy && !n->refs) { tt::kill_magic(n->magic); delete n; }
+    bool restart = false;
+    {
+        tt::ScopedLock l(notif_lock);
+        auto it = std::find(notifs.begin(), notifs.end(), n);
+        if (it == notifs.end() || n->magic != NOTIFY_MAGIC || n->dead) return false;
+        n->dead = true;
+        notifs.erase(it);
+        n->refs++;
+        /* wait for running callbacks, unless this is one of them */
+        if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
+            while (n->busy && !tt_process_only_exiter()) tt_cond_wait_look(&notif_cond, &notif_lock);
+        n->refs--;
+        if (!n->busy && !n->refs) { tt::kill_magic(n->magic); delete n; }
+        restart = !notifs.empty() && __atomic_load_n(&watcher_needs_restart, __ATOMIC_ACQUIRE);
+    }
+    if (restart && !tt_process_is_terminating()) ensure_watcher();
     return true;
 }
 bool remove_notif_by_id(uintptr_t handle_id)
 {
     tt_undo_left();
-    tt::ScopedLock l(notif_lock);
-    auto it = std::find_if(notifs.begin(), notifs.end(), [handle_id](const Notif *r) { return r->handle_id == handle_id; });
-    if (it == notifs.end()) return false;
-    Notif *n = *it;
-    if (n->magic != NOTIFY_MAGIC || n->dead) return false;
-    n->dead = true;
-    notifs.erase(it);
-    n->refs++;
-    if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
-        while (n->busy && !tt_process_only_exiter()) tt_cond_wait_look(&notif_cond, &notif_lock);
-    n->refs--;
-    if (!n->busy && !n->refs) { tt::kill_magic(n->magic); delete n; }
+    bool restart = false;
+    {
+        tt::ScopedLock l(notif_lock);
+        auto it = std::find_if(notifs.begin(), notifs.end(), [handle_id](const Notif *r) { return r->handle_id == handle_id; });
+        if (it == notifs.end()) return false;
+        Notif *n = *it;
+        if (n->magic != NOTIFY_MAGIC || n->dead) return false;
+        n->dead = true;
+        notifs.erase(it);
+        n->refs++;
+        if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
+            while (n->busy && !tt_process_only_exiter()) tt_cond_wait_look(&notif_cond, &notif_lock);
+        n->refs--;
+        if (!n->busy && !n->refs) { tt::kill_magic(n->magic); delete n; }
+        restart = !notifs.empty() && __atomic_load_n(&watcher_needs_restart, __ATOMIC_ACQUIRE);
+    }
+    if (restart && !tt_process_is_terminating()) ensure_watcher();
     return true;
 }
 }   /* namespace */
@@ -8974,6 +9018,26 @@ void tt_devnotify_window_destroyed(HWND hwnd)
             ++it;
         }
     }
+}
+
+void tt_devenum_thread_exit(DWORD tid)
+{
+    if (__builtin_expect(!tid || (__atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE) != tid &&
+                                  !__atomic_load_n(&watcher_needs_restart, __ATOMIC_ACQUIRE)), 1))
+        return;
+    WatcherState *ws = nullptr;
+    bool restart = false;
+    {
+        tt::ScopedLock l(watcher_state_lock);
+        if (active_watcher && __atomic_load_n(&watcher_tid, __ATOMIC_RELAXED) == tid) {
+            detach_active_watcher_locked(ws, true);
+            restart = true;
+        } else if (!active_watcher && __atomic_load_n(&watcher_needs_restart, __ATOMIC_ACQUIRE)) {
+            restart = true;
+        }
+    }
+    if (ws) finish_watcher_state(ws);
+    if (restart && !tt_process_is_terminating()) ensure_watcher();
 }
 
 void tt_devnotify_ensure_watcher(void)

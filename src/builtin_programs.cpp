@@ -217,7 +217,7 @@ struct KernelStub { const char *file; bool native; };
 const KernelStub kernel_stubs[] = {
     { "ntoskrnl.exe", true }, { "hal.dll", true }, { "kd.dll", true }, { "ci.dll", true },
     { "CLFS.SYS", true }, { "win32k.sys", true }, { "win32kbase.sys", true }, { "win32kfull.sys", true },
-    { "spoolsv.exe", false }, { "userinit.exe", false }, { "SearchIndexer.exe", false },
+    { "spoolsv.exe", false }, { "userinit.exe", false }, { "SearchIndexer.exe", false }, { "lsass.exe", false },
 };
 /* Standard kernel drivers advertised by WMI Win32_SystemDriver, SCM, SystemModuleInformation, and DxDiag */
 const char *const driver_stubs[] = {
@@ -1080,7 +1080,7 @@ void remove_stale_temps(const char *prefix)
         close(fd);
     };
     for (const char *rel : { "drive_c/windows", "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/system32/wbem", "drive_c/windows/SysWOW64/wbem",
-                             "drive_c/windows/system32/drivers", "drive_c/windows/SysWOW64/drivers" }) {
+                             "drive_c/windows/system32/drivers", "drive_c/windows/SysWOW64/drivers", "drive_c/windows/servicing" }) {
         std::string dir = prefix_path_str(prefix, rel);
         if (!dir.empty()) clean_dir(dir.c_str());
     }
@@ -1217,6 +1217,16 @@ void tt_builtin_programs_install(const char *prefix)
         p = sys64 + "/" + ks.file;
         bool dll = is_dll_file(ks.file);
         all &= write_file(p.c_str(), stub_pe(true, ks.file, dll), ks.file, dll);
+    }
+    {
+        bool skipped = false;
+        std::string srv = prefix_path_str(prefix, "drive_c/windows/servicing");
+        if (srv.empty() || !safe_prefix_dir(srv.c_str(), &skipped)) {
+            if (!skipped) all = false;
+        } else {
+            p = srv + "/TrustedInstaller.exe";
+            all &= write_file(p.c_str(), stub_pe(true, "TrustedInstaller.exe", false), "TrustedInstaller.exe", false);
+        }
     }
     for (const char *rel : { "drive_c/windows/system32/drivers", "drive_c/windows/SysWOW64/drivers" }) {
         std::string drv = prefix_path_str(prefix, rel);

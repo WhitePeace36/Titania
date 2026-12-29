@@ -3038,18 +3038,22 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
             size_t reg_off = (sizeof(SP_REGISTER_CONTROL_STATUSW) + 15u) & ~(size_t)15u;
             size_t fbytes = (file.size() + 1) * sizeof(WCHAR);
             size_t abytes = (args.size() + 1) * sizeof(WCHAR);
-            size_t args_off = (reg_off + fbytes + 15u) & ~(size_t)15u;
-            reg_buf = (BYTE *)tt_heap_alloc(args_off + abytes, false);
+            reg_buf = (BYTE *)tt_heap_alloc(reg_off + fbytes, false);
             if (!reg_buf) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (flags & 2) {
+                gargs = (WCHAR *)tt_heap_alloc(abytes, false);
+                if (!gargs) { tt_heap_free(reg_buf); set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                memcpy(gargs, wc(args), abytes);
+            }
             st = (SP_REGISTER_CONTROL_STATUSW *)reg_buf;
             gfile = (WCHAR *)(reg_buf + reg_off);
-            gargs = (WCHAR *)(reg_buf + args_off);
             memcpy(gfile, wc(file), fbytes);
-            memcpy(gargs, wc(args), abytes);
             *st = { sizeof *st, gfile, 0, 0 };
         }
         tt::UnwindUndo reg_undo(reg_buf, tt_heap_free);
+        tt::UnwindUndo args_undo(gargs, [](void *p) { if (p) tt_heap_free(p); });
         if (cb && call_file_cb(cb, ctx, SPFILENOTIFY_STARTREGISTRATION, (UINT_PTR)st, unreg) == FILEOP_SKIP) {
+            args_undo.end(); if (gargs) tt_heap_free(gargs);
             reg_undo.end(); tt_heap_free(reg_buf); continue;
         }
         HANDLE m = k32<ll_t>("LoadLibraryExW")(gfile, nullptr, 0x8 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
@@ -3080,6 +3084,8 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
         }
         if (st->FailureCode) tt_log("setupapi: %sregistering %s failed (code %u, error 0x%x)\n", unreg ? "un" : "", tt::U8(gfile).c_str(), st->FailureCode, st->Win32Error);
         BOOL abort = cb && call_file_cb(cb, ctx, SPFILENOTIFY_ENDREGISTRATION, (UINT_PTR)st, unreg) == FILEOP_ABORT;
+        args_undo.end();
+        if (gargs) tt_heap_free(gargs);
         reg_undo.end();
         tt_heap_free(reg_buf);
         if (abort) { set_error(ERR_CANCELLED); return FALSE; }
