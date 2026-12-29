@@ -8263,31 +8263,34 @@ public:
     }
     HRESULT WINAPI Skip(ULONG cFilters) override
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock l(lock_);
         size_t rem = pos_ < items_.size() ? items_.size() - pos_ : 0;
         bool ok = cFilters <= rem;
         pos_ += ok ? (size_t)cFilters : rem;
-        pthread_mutex_unlock(&lock_);
         return ok ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Reset() override
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock l(lock_);
         pos_ = 0;
-        pthread_mutex_unlock(&lock_);
         return S_OK;
     }
     HRESULT WINAPI Clone(IEnumRegFilters_ **ppEnum) override
     {
-        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(*ppEnum))) return E_POINTER;
-        *ppEnum = nullptr;
-        pthread_mutex_lock(&lock_);
-        std::vector<FilterRegEntry> copy = items_;
-        size_t p = pos_;
-        pthread_mutex_unlock(&lock_);
+        if (!ppEnum || !ds_poke(ppEnum, (IEnumRegFilters_ *)nullptr)) return E_POINTER;
+        size_t p = 0;
+        { tt::ScopedLock l(lock_); p = pos_; }
+        std::vector<FilterRegEntry> copy;
+        if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
+        for (const auto &e : items_) {
+            FilterRegEntry ec{};
+            if (!e.name.empty() && !tt::try_str_reserve(ec.name, e.name.size())) return E_OUTOFMEMORY;
+            ec = e;
+            copy.push_back(std::move(ec));
+        }
         auto *cl = new (std::nothrow) EnumRegFiltersImpl(std::move(copy), p);
         if (!cl) return E_OUTOFMEMORY;
-        *ppEnum = cl;
+        if (!ds_poke(ppEnum, static_cast<IEnumRegFilters_ *>(cl))) { cl->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -9378,9 +9381,11 @@ public:
     HRESULT WINAPI Reset() override { idx_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumMediaTypes_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = new (std::nothrow) AMStreamEnumMT(pin_, idx_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!out || !ds_poke(out, (IEnumMediaTypes_ *)nullptr)) return E_POINTER;
+        auto *cl = new (std::nothrow) AMStreamEnumMT(pin_, idx_);
+        if (!cl) return E_OUTOFMEMORY;
+        if (!ds_poke(out, static_cast<IEnumMediaTypes_ *>(cl))) { cl->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -12319,10 +12324,13 @@ public:
         HRESULT WINAPI Reset() override { tt::ScopedLock l(lock_); pos_ = 0; return S_OK; }
         HRESULT WINAPI Clone(IEnumPins_ **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            if (!out || !ds_poke(out, (IEnumPins_ *)nullptr)) return E_POINTER;
             size_t p = 0;
             { tt::ScopedLock l(lock_); p = pos_; }
-            auto *cl = new (std::nothrow) AMStreamEnumPins(pins_, p);
+            std::vector<std::shared_ptr<IPin_>> copy;
+            if (!tt::try_vec_grow(copy, pins_.size())) return E_OUTOFMEMORY;
+            for (const auto &pin : pins_) copy.push_back(pin);
+            auto *cl = new (std::nothrow) AMStreamEnumPins(std::move(copy), p);
             if (!cl) return E_OUTOFMEMORY;
             if (!ds_poke(out, static_cast<IEnumPins_ *>(cl))) { cl->Release(); return E_POINTER; }
             return S_OK;
@@ -19601,10 +19609,13 @@ public:
     HRESULT WINAPI Reset() override { tt::ScopedLock l(lock_); pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumConnections_wmp **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!out || !ds_poke(out, (IEnumConnections_wmp *)nullptr)) return E_POINTER;
         size_t p = 0;
         { tt::ScopedLock l(lock_); p = pos_; }
-        auto *cl = new (std::nothrow) WmpEnumConnectionsImpl(items_, p);
+        std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> copy;
+        if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
+        for (const auto &it : items_) copy.push_back(it);
+        auto *cl = new (std::nothrow) WmpEnumConnectionsImpl(std::move(copy), p);
         if (!cl) return E_OUTOFMEMORY;
         if (!ds_poke(out, static_cast<IEnumConnections_wmp *>(cl))) { cl->Release(); return E_POINTER; }
         return S_OK;
@@ -19704,10 +19715,13 @@ public:
     HRESULT WINAPI Reset() override { tt::ScopedLock l(lock_); pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumConnectionPoints_wmp **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!out || !ds_poke(out, (IEnumConnectionPoints_wmp *)nullptr)) return E_POINTER;
         size_t p = 0;
         { tt::ScopedLock l(lock_); p = pos_; }
-        auto *cl = new (std::nothrow) WmpEnumConnectionPointsImpl(cps_, p);
+        std::vector<IConnectionPoint_wmp *> copy;
+        if (!tt::try_vec_grow(copy, cps_.size())) return E_OUTOFMEMORY;
+        for (auto *cp : cps_) copy.push_back(cp);
+        auto *cl = new (std::nothrow) WmpEnumConnectionPointsImpl(std::move(copy), p);
         if (!cl) return E_OUTOFMEMORY;
         if (!ds_poke(out, static_cast<IEnumConnectionPoints_wmp *>(cl))) { cl->Release(); return E_POINTER; }
         return S_OK;
@@ -21660,9 +21674,11 @@ public:
     HRESULT WINAPI Reset() override { idx_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumOLEVERB_wmp **ppenum) override
     {
-        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
-        *ppenum = new (std::nothrow) WmpEnumOleVerb(idx_);
-        return *ppenum ? S_OK : E_OUTOFMEMORY;
+        if (!ppenum || !ds_poke(ppenum, (IEnumOLEVERB_wmp *)nullptr)) return E_POINTER;
+        auto *cl = new (std::nothrow) WmpEnumOleVerb(idx_);
+        if (!cl) return E_OUTOFMEMORY;
+        if (!ds_poke(ppenum, static_cast<IEnumOLEVERB_wmp *>(cl))) { cl->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -21675,10 +21691,12 @@ struct IEnumSTATDATA_wmp : tt::IUnknown {
     virtual HRESULT WINAPI Clone(IEnumSTATDATA_wmp **ppenum) = 0;
 };
 class WmpEnumStatData final : public tt::Com<WmpEnumStatData, IEnumSTATDATA_wmp> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<WindowsMediaPlayerImpl::WmpAdviseEntry> items_;
     size_t idx_;
 public:
     WmpEnumStatData(std::vector<WindowsMediaPlayerImpl::WmpAdviseEntry> items, size_t start = 0) : items_(std::move(items)), idx_(start) {}
+    ~WmpEnumStatData() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -21706,15 +21724,22 @@ public:
             }
             delete v;
         });
-        size_t rem = items_.size() - idx_;
-        ULONG want = (ULONG)std::min<size_t>(celt, rem);
+        size_t start = 0, want = 0;
+        {
+            tt::ScopedLock l(lock_);
+            start = idx_;
+            size_t rem = idx_ < items_.size() ? items_.size() - idx_ : 0;
+            want = std::min<size_t>((size_t)celt, rem);
+            idx_ = start + want;
+        }
         if (want > 0 && !tt::try_vec_grow(*staged, want)) {
+            { tt::ScopedLock l(lock_); if (idx_ == start + want) idx_ = start; }
             staged_undo.end();
             delete staged;
             return E_OUTOFMEMORY;
         }
-        for (ULONG i = 0; i < want; ++i) {
-            const auto &entry = items_[idx_ + i];
+        for (size_t i = 0; i < want; ++i) {
+            const auto &entry = items_[start + i];
             STATDATA_wmp sd{};
             sd.dwConnection = entry.cookie;
             sd.pAdvSink = entry.sink.get();
@@ -21736,26 +21761,35 @@ public:
             }
             staged_undo.end();
             delete staged;
+            tt::ScopedLock l(lock_);
+            if (idx_ == start + want) idx_ = start;
             return E_POINTER;
         }
         staged_undo.end();
         delete staged;
-        idx_ += got;
         return got == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
-        size_t rem = items_.size() - idx_;
+        tt::ScopedLock l(lock_);
+        size_t rem = idx_ < items_.size() ? items_.size() - idx_ : 0;
         if (celt <= rem) { idx_ += celt; return S_OK; }
         idx_ = items_.size();
         return S_FALSE;
     }
-    HRESULT WINAPI Reset() override { idx_ = 0; return S_OK; }
+    HRESULT WINAPI Reset() override { tt::ScopedLock l(lock_); idx_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumSTATDATA_wmp **ppenum) override
     {
-        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
-        *ppenum = new (std::nothrow) WmpEnumStatData(items_, idx_);
-        return *ppenum ? S_OK : E_OUTOFMEMORY;
+        if (!ppenum || !ds_poke(ppenum, (IEnumSTATDATA_wmp *)nullptr)) return E_POINTER;
+        size_t p = 0;
+        { tt::ScopedLock l(lock_); p = idx_; }
+        std::vector<WindowsMediaPlayerImpl::WmpAdviseEntry> copy;
+        if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
+        for (const auto &it : items_) copy.push_back(it);
+        auto *cl = new (std::nothrow) WmpEnumStatData(std::move(copy), p);
+        if (!cl) return E_OUTOFMEMORY;
+        if (!ds_poke(ppenum, static_cast<IEnumSTATDATA_wmp *>(cl))) { cl->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
