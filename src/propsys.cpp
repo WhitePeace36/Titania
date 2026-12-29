@@ -7664,8 +7664,7 @@ static WINAPI HRESULT tt_PropVariantToWinRTPropertyValue(const PROPVARIANT *pv_i
 
 static WINAPI HRESULT tt_WinRTPropertyValueToPropVariant(tt::IUnknown *punk, PROPVARIANT *pv_out)
 {
-    if (!pv_out || !tt_mem_writable(pv_out, sizeof(*pv_out))) return E_INVALIDARG;
-    memset(pv_out, 0, sizeof(*pv_out));
+    if (!pv_out || !tt_mem_writable(pv_out, sizeof(*pv_out)) || !tt_poke_zero(pv_out, sizeof(*pv_out))) return E_INVALIDARG;
     if (!punk) return S_OK; /* NULL WinRT IInspectable -> VT_EMPTY */
     if (!tt_probe_com_slots(punk, { 0, 1 }, false)) return E_INVALIDARG;
 
@@ -7677,7 +7676,7 @@ static WINAPI HRESULT tt_WinRTPropertyValueToPropVariant(tt::IUnknown *punk, PRO
         out.vt = VT_UNKNOWN;
         out.punkVal = punk;
         { tt::AppCall app; punk->AddRef(); }
-        if (!tt_poke_copy(pv_out, &out, sizeof(out))) {
+        if (!tt_mem_writable(pv_out, sizeof(out)) || !tt_poke_copy(pv_out, &out, sizeof(out))) {
             tt::com_release_safe(punk);
             return E_POINTER;
         }
@@ -7897,7 +7896,7 @@ static WINAPI HRESULT tt_WinRTPropertyValueToPropVariant(tt::IUnknown *punk, PRO
         return E_INVALIDARG;
     }
     if (hr < 0) return hr;
-    if (!tt_poke_copy(pv_out, &out, sizeof(out))) {
+    if (!tt_mem_writable(pv_out, sizeof(out)) || !tt_poke_copy(pv_out, &out, sizeof(out))) {
         PROPVARIANT tmp{};
         memcpy(&tmp, &out, sizeof(tmp));
         pv_clear(&tmp);

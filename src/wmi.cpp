@@ -167,7 +167,7 @@ struct VarBox {
     static std::shared_ptr<const VarBox> take(VARIANT &own)
     {
         auto sp = tt::try_make_shared<const VarBox>(std::move(own));
-        if (!sp) tt_VariantClear(&own);
+        if (!sp) { VARIANT tmp = own; tt_VariantInit(&own); tt_VariantClear(&tmp); }
         return sp;
     }
 };
@@ -3991,8 +3991,27 @@ public:
                 return WBEM_E_OUT_OF_MEMORY;
             snap->cls = o_.cls;
             snap->genus = o_.genus;
-            for (const prop &p : o_.props)
-                snap->props.push_back({ p.name, p.cim, p.s, p.n, p.null, p.d, p.bytes, p.i32s, p.strs });
+            for (const prop &p : o_.props) {
+                prop_snap ps{};
+                ps.cim = p.cim; ps.n = p.n; ps.null = p.null; ps.d = p.d;
+                if (!tt::try_str_reserve(ps.name, p.name.size()) ||
+                    !tt::try_str_reserve(ps.s, p.s.size()) ||
+                    !tt::try_vec_grow(ps.bytes, p.bytes.size()) ||
+                    !tt::try_vec_grow(ps.i32s, p.i32s.size()) ||
+                    !tt::try_vec_grow(ps.strs, p.strs.size()))
+                    return WBEM_E_OUT_OF_MEMORY;
+                ps.name.assign(p.name);
+                ps.s.assign(p.s);
+                ps.bytes.assign(p.bytes.begin(), p.bytes.end());
+                ps.i32s.assign(p.i32s.begin(), p.i32s.end());
+                for (const std::string &el : p.strs) {
+                    std::string ec;
+                    if (!tt::try_str_reserve(ec, el.size())) return WBEM_E_OUT_OF_MEMORY;
+                    ec.assign(el);
+                    ps.strs.push_back(std::move(ec));
+                }
+                snap->props.push_back(std::move(ps));
+            }
         }
 
         HRESULT ghr = wmi_guest_get(other, u"__CLASS", &snap->ov);
