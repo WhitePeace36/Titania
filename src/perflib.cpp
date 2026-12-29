@@ -16,6 +16,7 @@
 #include "util/filetime.h"
 #include "util/guid.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -27,6 +28,7 @@
 #include <string.h>
 #include <string>
 #include <time.h>
+#include <unordered_map>
 #include <vector>
 #include <new>
 
@@ -185,6 +187,39 @@ constexpr ULONG PERF_REG_COUNTER_ENGLISH_NAMES = 10;
 
 /* ------------------------------------------------------------------ internal state */
 
+struct GuidHash {
+    size_t operator()(const GUID &g) const noexcept {
+        uint64_t a = 0, b = 0;
+        memcpy(&a, &g, 8);
+        memcpy(&b, (const BYTE *)&g + 8, 8);
+        uint64_t h = a ^ (b * 0x9E3779B97F4A7C15ULL + 0x9E3779B97F4A7C15ULL + (a << 6) + (a >> 2));
+        return (size_t)(h ^ (h >> 32));
+    }
+};
+struct InstKeyView {
+    GUID set_guid;
+    ULONG instance_id;
+    const char16_t *name_ptr;
+    size_t name_len;
+    bool operator==(const InstKeyView &o) const noexcept {
+        return instance_id == o.instance_id && name_len == o.name_len && set_guid == o.set_guid &&
+               (!name_len || memcmp(name_ptr, o.name_ptr, name_len * sizeof(char16_t)) == 0);
+    }
+};
+struct InstKeyViewHash {
+    size_t operator()(const InstKeyView &k) const noexcept {
+        size_t h = GuidHash{}(k.set_guid);
+        h ^= (size_t)k.instance_id * 0x9E3779B1u + 0x9E3779B9u + (h << 6) + (h >> 2);
+        /* FNV-1a over UTF-16 code units */
+        uint64_t sh = 14695981039346656037ULL;
+        for (size_t i = 0; i < k.name_len; i++) {
+            sh ^= (uint16_t)k.name_ptr[i];
+            sh *= 1099511628211ULL;
+        }
+        h ^= (size_t)(sh ^ (sh >> 32)) + 0x9E3779B9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
 struct Counterset {
     PerfCountersetInfo info;
     std::vector<PerfCounterInfo> counters;
@@ -195,13 +230,18 @@ struct InstEntry {
     GUID set_guid;
     ULONG instance_id;
     ULONG data_size;
+    size_t vec_idx;
     std::u16string name;   /* canonical name without trailing NUL */
 };
 struct Provider {
     DWORD magic;
     GUID guid;
     std::vector<Counterset *> sets;
-    std::vector<InstEntry> instances;
+    std::unordered_map<GUID, Counterset *, GuidHash> sets_by_guid;
+    std::vector<InstEntry *> instances;
+    std::unordered_map<PerfCountersetInstance *, InstEntry *> inst_by_ptr;
+    std::unordered_map<InstKeyView, InstEntry *, InstKeyViewHash> inst_by_key;
+    std::unordered_map<GUID, size_t, GuidHash> inst_count_by_set;
 };
 struct QueryItem {
     GUID set_guid;
@@ -268,8 +308,8 @@ Query *query_locked(HANDLE h)
 }
 Counterset *set_locked(Provider *p, const GUID &g)
 {
-    for (Counterset *s : p->sets) if (s->info.CounterSetGuid == g) return s;
-    return nullptr;
+    auto it = p->sets_by_guid.find(g);
+    return it != p->sets_by_guid.end() ? it->second : nullptr;
 }
 Counterset *find_any_set_locked(const GUID &g)
 {
@@ -280,8 +320,8 @@ Counterset *find_any_set_locked(const GUID &g)
 }
 const InstEntry *instance_locked(Provider *p, PerfCountersetInstance *i)
 {
-    for (const InstEntry &x : p->instances) if (x.inst == i) return &x;
-    return nullptr;
+    auto it = p->inst_by_ptr.find(i);
+    return it != p->inst_by_ptr.end() ? it->second : nullptr;
 }
 /* the counter's storage in an instance, or NULL (unknown counter or instance); perf_lock held */
 BYTE *counter_locked(Provider *p, PerfCountersetInstance *i, ULONG id, ULONG *size, bool *by_ref, ULONG *err)
@@ -475,8 +515,12 @@ static WINAPI ULONG tt_PerfStopProvider(HANDLE h)
     Provider *p = provider_locked(h);
     if (!p) return ERR_INVALID_HANDLE;
     for (size_t i = 0; i < providers.size(); i++) if (providers[i] == p) { providers.erase(providers.begin() + i); break; }
+    p->inst_by_key.clear();
+    p->inst_by_ptr.clear();
+    p->inst_count_by_set.clear();
+    p->sets_by_guid.clear();
     for (Counterset *s : p->sets) delete s;
-    for (InstEntry &ie : p->instances) tt_heap_free(ie.inst);
+    for (InstEntry *ie : p->instances) { tt_heap_free(ie->inst); delete ie; }
     tt::kill_magic(p->magic);
     delete p;
     return 0;
@@ -509,54 +553,83 @@ static WINAPI ULONG tt_PerfSetCounterSetInfo(HANDLE h, PerfCountersetInfo *tmpl,
     Provider *p = provider_locked(h);
     if (!p) return ERR_INVALID_PARAMETER;
     if (set_locked(p, hdr.CounterSetGuid)) return ERR_ALREADY_EXISTS;
+    if (!tt::try_vec_grow(p->sets, p->sets.size() + 1) || !tt::try_alloc_probe(128)) return ERR_OUTOFMEMORY;
     Counterset *s = new (std::nothrow) Counterset();
     if (!s) return ERR_OUTOFMEMORY;
     s->info = hdr;
     s->counters = std::move(parsed);
     s->data_size = hdr.NumCounters * 8;
     p->sets.push_back(s);
+    p->sets_by_guid.emplace(hdr.CounterSetGuid, s);
     return 0;
 }
 static WINAPI PerfCountersetInstance *tt_PerfCreateInstance(HANDLE h, const GUID *set, const WCHAR *name, ULONG id)
 {
     if (!h || !set || !name) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
-    size_t nl = 0;
-    if (!tt_mem_readable(set, sizeof *set) || !tt_safe_cwcsnlen(name, 0x10001u, &nl)) {
-        tt_set_last_error(998 /* ERROR_NOACCESS */);
+    GUID set_g;
+    if (!tt_probe_read_guid(set, &set_g)) { tt_set_last_error(ERR_NOACCESS); return nullptr; }
+    std::u16string name_copy;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, name_copy, false, &oom)) {
+        tt_set_last_error(oom ? ERR_OUTOFMEMORY : ERR_NOACCESS);
         return nullptr;
     }
-    if (nl > 0x10000) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
-    GUID set_g = *set;
-    std::u16string name_copy((const char16_t *)name, nl);
+    const size_t nl = name_copy.size();
     tt::ScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
     if (!p) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
     Counterset *s = set_locked(p, set_g);
     if (!s) { tt_set_last_error(ERR_NOT_FOUND); return nullptr; }
     bool single = s->info.InstanceType == PERF_COUNTERSET_SINGLE_INSTANCE || s->info.InstanceType == PERF_COUNTERSET_SINGLE_AGGREGATE;
-    for (const InstEntry &x : p->instances) {
-        if (!(x.set_guid == set_g)) continue;
-        if (single || (x.instance_id == id && x.name == name_copy)) {
+    if (single) {
+        if (p->inst_count_by_set.find(set_g) != p->inst_count_by_set.end()) {
+            tt_set_last_error(ERR_ALREADY_EXISTS);
+            return nullptr;
+        }
+    } else {
+        InstKeyView kv = { set_g, id, name_copy.data(), nl };
+        if (p->inst_by_key.find(kv) != p->inst_by_key.end()) {
             tt_set_last_error(ERR_ALREADY_EXISTS);
             return nullptr;
         }
     }
-    size_t name_size = ((nl + 1) * 2 + 7) & ~(size_t)7;
-    size_t tmp_sz = 0, total = 0;
+    size_t name_chars = 0, name_bytes = 0, name_pad = 0, name_size = 0, tmp_sz = 0, total = 0;
+    if (!tt::checked_add(nl, (size_t)1, &name_chars) ||
+        !tt::checked_mul(name_chars, sizeof(WCHAR), &name_bytes) ||
+        !tt::checked_add(name_bytes, (size_t)7, &name_pad)) {
+        tt_set_last_error(ERR_OUTOFMEMORY);
+        return nullptr;
+    }
+    name_size = name_pad & ~(size_t)7;
     if (!tt::checked_add(sizeof(PerfCountersetInstance), (size_t)s->data_size, &tmp_sz) ||
         !tt::checked_add(tmp_sz, name_size, &total) || total > UINT32_MAX) {
         tt_set_last_error(ERR_OUTOFMEMORY);
         return nullptr;
     }
+    if (!tt::try_vec_grow(p->instances, p->instances.size() + 1) || !tt::try_alloc_probe(256)) {
+        tt_set_last_error(ERR_OUTOFMEMORY);
+        return nullptr;
+    }
+    InstEntry *ie = new (std::nothrow) InstEntry();
+    if (!ie) { tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
     PerfCountersetInstance *i = (PerfCountersetInstance *)tt_heap_alloc(total, true);
-    if (!i) { tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
+    if (!i) { delete ie; tt_set_last_error(ERR_OUTOFMEMORY); return nullptr; }
     i->CounterSetGuid = set_g;
     i->dwSize = (ULONG)total;
     i->InstanceId = id;
     i->InstanceNameOffset = (ULONG)(sizeof *i + s->data_size);
-    i->InstanceNameSize = (ULONG)((nl + 1) * 2);
-    memcpy((BYTE *)i + i->InstanceNameOffset, name_copy.c_str(), (nl + 1) * 2);
-    p->instances.push_back({ i, set_g, id, s->data_size, std::move(name_copy) });
+    i->InstanceNameSize = (ULONG)name_bytes;
+    memcpy((BYTE *)i + i->InstanceNameOffset, name_copy.c_str(), name_bytes);
+    ie->inst = i;
+    ie->set_guid = set_g;
+    ie->instance_id = id;
+    ie->data_size = s->data_size;
+    ie->vec_idx = p->instances.size();
+    ie->name = std::move(name_copy);
+    p->instances.push_back(ie);
+    p->inst_by_ptr.emplace(i, ie);
+    p->inst_by_key.emplace(InstKeyView{ set_g, id, ie->name.data(), ie->name.size() }, ie);
+    p->inst_count_by_set[set_g]++;
     return i;
 }
 static WINAPI ULONG tt_PerfDeleteInstance(HANDLE h, PerfCountersetInstance *inst)
@@ -565,25 +638,44 @@ static WINAPI ULONG tt_PerfDeleteInstance(HANDLE h, PerfCountersetInstance *inst
     tt::ScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
     if (!p) return ERR_INVALID_PARAMETER;
-    for (size_t k = 0; k < p->instances.size(); k++)
-        if (p->instances[k].inst == inst) { p->instances.erase(p->instances.begin() + k); tt_heap_free(inst); return 0; }
-    return ERR_NOT_FOUND;
+    auto it = p->inst_by_ptr.find(inst);
+    if (it == p->inst_by_ptr.end()) return ERR_NOT_FOUND;
+    InstEntry *ie = it->second;
+    p->inst_by_ptr.erase(it);
+    p->inst_by_key.erase(InstKeyView{ ie->set_guid, ie->instance_id, ie->name.data(), ie->name.size() });
+    auto cit = p->inst_count_by_set.find(ie->set_guid);
+    if (cit != p->inst_count_by_set.end()) {
+        if (cit->second <= 1) p->inst_count_by_set.erase(cit);
+        else cit->second--;
+    }
+    size_t idx = ie->vec_idx;
+    size_t last = p->instances.size() - 1;
+    if (idx != last) {
+        InstEntry *moved = p->instances[last];
+        p->instances[idx] = moved;
+        moved->vec_idx = idx;
+    }
+    p->instances.pop_back();
+    tt_heap_free(inst);
+    delete ie;
+    return 0;
 }
 static WINAPI PerfCountersetInstance *tt_PerfQueryInstance(HANDLE h, const GUID *set, const WCHAR *name, ULONG id)
 {
     if (!h || !set || !name) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
-    size_t nl = 0;
-    if (!tt_mem_readable(set, sizeof *set) || !tt_safe_cwcsnlen(name, 0x10001u, &nl)) {
-        tt_set_last_error(998 /* ERROR_NOACCESS */);
+    GUID set_g;
+    if (!tt_probe_read_guid(set, &set_g)) { tt_set_last_error(ERR_NOACCESS); return nullptr; }
+    std::u16string name_copy;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, name_copy, false, &oom)) {
+        tt_set_last_error(oom ? ERR_OUTOFMEMORY : ERR_NOACCESS);
         return nullptr;
     }
-    GUID set_g = *set;
-    std::u16string name_copy((const char16_t *)name, nl);
     tt::ScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
     if (!p) { tt_set_last_error(ERR_INVALID_PARAMETER); return nullptr; }
-    for (const InstEntry &x : p->instances)
-        if (x.set_guid == set_g && x.instance_id == id && x.name == name_copy) return x.inst;
+    auto it = p->inst_by_key.find(InstKeyView{ set_g, id, name_copy.data(), name_copy.size() });
+    if (it != p->inst_by_key.end()) return it->second->inst;
     tt_set_last_error(ERR_NOT_FOUND);
     return nullptr;
 }
@@ -919,16 +1011,17 @@ static WINAPI ULONG tt_PerfQueryCounterData(HANDLE hQuery, PerfDataHeader *pData
                     Counterset *pcs = set_locked(p, item.set_guid);
                     if (!pcs) continue;
                     if (!multi_counter && !find_counter_in_set(pcs, item.counter_id)) continue;
-                    for (const InstEntry &ie : p->instances) {
-                        if (!(ie.set_guid == item.set_guid)) continue;
+                    if (p->inst_count_by_set.find(item.set_guid) == p->inst_count_by_set.end()) continue;
+                    for (const InstEntry *ie : p->instances) {
+                        if (!(ie->set_guid == item.set_guid)) continue;
                         if (!multi_set) {
-                            matches.push_back({ &ie, pcs });
+                            matches.push_back({ ie, pcs });
                             break;
                         }
-                        if (item.instance_id != PERF_WILDCARD_INST_ID && ie.instance_id != item.instance_id)
+                        if (item.instance_id != PERF_WILDCARD_INST_ID && ie->instance_id != item.instance_id)
                             continue;
-                        if (wildcard_inst || u16_ieq(ie.name, item.instance_name))
-                            matches.push_back({ &ie, pcs });
+                        if (wildcard_inst || u16_ieq(ie->name, item.instance_name))
+                            matches.push_back({ ie, pcs });
                     }
                     if (!multi_set && !matches.empty()) break;
                 }
@@ -1069,9 +1162,10 @@ static WINAPI ULONG tt_PerfEnumerateCounterSetInstances(const WCHAR *szMachine, 
             if (!find_any_set_locked(set_guid)) return ERR_WMI_GUID_NOT_FOUND;
 
             for (Provider *p : providers) {
-                for (const InstEntry &ie : p->instances) {
-                    if (ie.set_guid == set_guid)
-                        append_instance_header(out, ie);
+                if (p->inst_count_by_set.find(set_guid) == p->inst_count_by_set.end()) continue;
+                for (const InstEntry *ie : p->instances) {
+                    if (ie->set_guid == set_guid)
+                        append_instance_header(out, *ie);
                 }
             }
         }

@@ -21374,3 +21374,8 @@ tests/test_h33_p2_iph_wt_mf_d3d_1440.c ^test_h33_p2_iph_wt_mf_d3d_1440\b
 src/msvcrt_str.cpp                     ^test_h34_p1_perf_str_prn_1440\b
 src/msvcrt_printf.cpp                  ^test_h34_p1_perf_str_prn_1440\b
 tests/test_h34_p1_perf_str_prn_1440.c  ^test_h34_p1_perf_str_prn_1440\b
+# test_h34_p1_sc_msi_perf_1440: Bug Hunt 34 P1 scaling + same-file P2s (msi_db, perflib, pdh)
+src/msi_db.cpp                        ^test_h34_p1_sc_msi_perf_1440\b
+src/perflib.cpp                       ^test_h34_p1_sc_msi_perf_1440\b
+src/pdh.cpp                           ^test_h34_p1_sc_msi_perf_1440\b
+tests/test_h34_p1_sc_msi_perf_1440.c  ^test_h34_p1_sc_msi_perf_1440\b

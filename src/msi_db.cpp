@@ -7,11 +7,13 @@
  * virtual _Tables, _Columns and _Streams tables).
  */
 #include "msi.h"
+#include "util/close_error.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/keep_errno.h"
 #include "util/peek_len.h"
 #include "util/random.h"
 #include "util/stack_room.h"
@@ -608,6 +610,121 @@ void Table::ensure_index() const
     }
     pk_built = true;
 }
+namespace {
+struct TableAux {
+    static constexpr size_t MAX_DISPLACED = 64;
+    std::unordered_map<const Row *, size_t> row_pos;
+    std::vector<size_t> displaced;   /* indices in t->rows that may be out of PK order */
+    bool full_dirty = false;
+    bool pos_valid = false;
+    size_t last_size = 0;
+    const Row *last_first = nullptr;
+    const Row *last_back = nullptr;
+    size_t last_cols = 0;
+    size_t last_pks = 0;
+};
+struct DbAux {
+    std::unordered_map<const Table *, TableAux> tables;
+};
+pthread_mutex_t g_db_aux_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<const Database *, std::unique_ptr<DbAux>> g_db_aux;
+
+DbAux *db_aux_get(const Database *db, bool create)
+{
+    if (!db) return nullptr;
+    tt::ScopedLock lk(g_db_aux_mu);
+    auto it = g_db_aux.find(db);
+    if (it != g_db_aux.end()) return it->second.get();
+    if (!create) return nullptr;
+    std::unique_ptr<DbAux> a(new (std::nothrow) DbAux());
+    if (!a) return nullptr;
+    DbAux *p = a.get();
+    g_db_aux.emplace(db, std::move(a));
+    return p;
+}
+void db_aux_drop(const Database *db)
+{
+    if (!db) return;
+    tt::ScopedLock lk(g_db_aux_mu);
+    g_db_aux.erase(db);
+}
+void db_aux_drop_table(const Database *db, const Table *t)
+{
+    if (DbAux *da = db_aux_get(db, false)) da->tables.erase(t);
+}
+void aux_reset(TableAux &a)
+{
+    a.row_pos.clear();
+    a.displaced.clear();
+    a.full_dirty = false;
+    a.pos_valid = false;
+    a.last_size = 0;
+    a.last_first = nullptr;
+    a.last_back = nullptr;
+    a.last_cols = 0;
+    a.last_pks = 0;
+}
+void aux_stamp(const Table &t, TableAux &a)
+{
+    a.last_size = t.rows.size();
+    a.last_first = t.rows.empty() ? nullptr : t.rows.front().get();
+    a.last_back = t.rows.empty() ? nullptr : t.rows.back().get();
+    a.last_cols = t.cols.size();
+    a.last_pks = t.pk_cols.size();
+}
+bool aux_fresh(const Table &t, const TableAux &a)
+{
+    return a.last_size == t.rows.size() &&
+           a.last_first == (t.rows.empty() ? nullptr : t.rows.front().get()) &&
+           a.last_back == (t.rows.empty() ? nullptr : t.rows.back().get()) &&
+           a.last_cols == t.cols.size() &&
+           a.last_pks == t.pk_cols.size();
+}
+void aux_mark_displaced(TableAux &a, size_t idx)
+{
+    if (a.full_dirty) return;
+    for (size_t x : a.displaced) if (x == idx) return;
+    if (a.displaced.size() >= TableAux::MAX_DISPLACED || !tt::try_vec_grow(a.displaced, a.displaced.size() + 1)) {
+        a.full_dirty = true;
+        a.displaced.clear();
+        return;
+    }
+    a.displaced.push_back(idx);
+}
+void aux_on_swap_remove(TableAux &a, size_t idx, size_t last)
+{
+    if (a.full_dirty) return;
+    bool moved_tracked = false;
+    for (size_t i = 0; i < a.displaced.size();) {
+        if (a.displaced[i] == idx) {
+            a.displaced[i] = a.displaced.back();
+            a.displaced.pop_back();
+            continue;
+        }
+        if (idx < last && a.displaced[i] == last) {
+            a.displaced[i] = idx;
+            moved_tracked = true;
+        }
+        i++;
+    }
+    if (idx < last && !moved_tracked) aux_mark_displaced(a, idx);
+}
+bool aux_ensure_pos(const Table &t, TableAux &a)
+{
+    if (a.pos_valid && aux_fresh(t, a)) return true;
+    size_t est = 0;
+    if (!tt::checked_mul(t.rows.size(), (size_t)48u, &est) || !tt::checked_add(est, (size_t)64u, &est) ||
+        !tt::try_alloc_probe(est))
+        return false;
+    a.row_pos.clear();
+    a.row_pos.reserve(t.rows.size() * 2 + 8);
+    for (size_t i = 0; i < t.rows.size(); i++) a.row_pos[t.rows[i].get()] = i;
+    a.pos_valid = true;
+    aux_stamp(t, a);
+    return true;
+}
+} /* namespace */
+
 static bool table_pk_less(const Table &t, const std::vector<size_t> &keys, const std::shared_ptr<Row> &a, const std::shared_ptr<Row> &b, Database *db = nullptr)
 {
     for (size_t c : keys) {
@@ -627,27 +744,163 @@ static bool table_pk_less(const Table &t, const std::vector<size_t> &keys, const
     }
     return false;
 }
+static void intern_row_pk_strings(Database *db, const Table &t, const std::vector<size_t> &keys, const Row &r)
+{
+    if (!db) return;
+    for (size_t c : keys)
+        if (is_string(t.cols[c].type) && !is_binary(t.cols[c].type) && !r.v[c].null())
+            db->intern(r.v[c].s);
+}
 static void table_sort_pk(Table &t, Database *db = nullptr)
 {
     t.rows_dirty = 0;
     const auto &keys = t.ensure_pk_cols();
-    if (!keys.empty()) {
-        if (db) {
-            for (const auto &r : t.rows)
-                for (size_t c : keys)
-                    if (is_string(t.cols[c].type) && !is_binary(t.cols[c].type) && !r->v[c].null())
-                        db->intern(r->v[c].s);
+    if (keys.empty() || t.rows.size() < 2) return;
+    const size_t n = t.rows.size(), nk = keys.size();
+    struct KeyCell { uint8_t is_null; int32_t iv; uint32_t sid; };
+    size_t cells = 0;
+    std::vector<KeyCell> kc;
+    std::vector<size_t> ord;
+    std::vector<std::shared_ptr<Row>> out;
+    if (db && tt::checked_mul(n, nk, &cells) && tt::try_vec_grow(kc, cells) &&
+        tt::try_vec_grow(ord, n) && tt::try_vec_grow(out, n)) {
+        kc.resize(cells);
+        ord.resize(n);
+        for (size_t i = 0; i < n; i++) {
+            ord[i] = i;
+            const Row &r = *t.rows[i];
+            for (size_t k = 0; k < nk; k++) {
+                size_t c = keys[k];
+                const Field &f = r.v[c];
+                KeyCell &cell = kc[i * nk + k];
+                if (f.null()) { cell = { 1, 0, 0 }; continue; }
+                if (!is_string(t.cols[c].type)) cell = { 0, f.integer(), 0 };
+                else cell = { 0, 0, db->intern(f.s) };
+            }
         }
-        std::stable_sort(t.rows.begin(), t.rows.end(), [&](const auto &a, const auto &b) { return table_pk_less(t, keys, a, b, db); });
+        std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+            const KeyCell *xa = &kc[a * nk], *xb = &kc[b * nk];
+            for (size_t k = 0; k < nk; k++) {
+                if (xa[k].is_null != xb[k].is_null) return xa[k].is_null != 0;
+                if (xa[k].is_null) continue;
+                size_t c = keys[k];
+                if (!is_string(t.cols[c].type)) {
+                    if (xa[k].iv != xb[k].iv) return xa[k].iv < xb[k].iv;
+                } else {
+                    if (xa[k].sid != xb[k].sid) return xa[k].sid < xb[k].sid;
+                    const ustr &sa = t.rows[a]->v[c].s, &sb = t.rows[b]->v[c].s;
+                    if (sa != sb) return sa < sb;
+                }
+            }
+            return false;
+        });
+        out.resize(n);
+        for (size_t i = 0; i < n; i++) out[i] = std::move(t.rows[ord[i]]);
+        t.rows.swap(out);
+        return;
     }
+    if (db) {
+        for (const auto &r : t.rows) intern_row_pk_strings(db, t, keys, *r);
+    }
+    std::stable_sort(t.rows.begin(), t.rows.end(), [&](const auto &a, const auto &b) { return table_pk_less(t, keys, a, b, db); });
+}
+static size_t find_row_index(Database *db, Table &t, TableAux *aux, const std::shared_ptr<Row> &r)
+{
+    if (aux && aux->pos_valid && aux_fresh(t, *aux)) {
+        auto it = aux->row_pos.find(r.get());
+        if (it != aux->row_pos.end() && it->second < t.rows.size() && t.rows[it->second].get() == r.get())
+            return it->second;
+    }
+    const auto &keys = t.ensure_pk_cols();
+    if (!t.rows_dirty && !keys.empty()) {
+        auto cmp = [&](const std::shared_ptr<Row> &a, const std::shared_ptr<Row> &b) { return table_pk_less(t, keys, a, b, db); };
+        auto it = std::lower_bound(t.rows.begin(), t.rows.end(), r, cmp);
+        for (; it != t.rows.end() && !cmp(r, *it); ++it)
+            if (it->get() == r.get()) return (size_t)(it - t.rows.begin());
+    }
+    if (aux && t.rows.size() > 64 && aux_ensure_pos(t, *aux)) {
+        auto it = aux->row_pos.find(r.get());
+        if (it != aux->row_pos.end() && it->second < t.rows.size() && t.rows[it->second].get() == r.get())
+            return it->second;
+    }
+    for (size_t i = 0; i < t.rows.size(); i++) if (t.rows[i].get() == r.get()) return i;
+    return SIZE_MAX;
 }
 void Table::ensure_sorted(Database *db)
 {
     if (!rows_dirty) return;
     uint8_t kind = rows_dirty;
     rows_dirty = 0;
-    if (kind == 2) table_sort_pk(*this, db);
-    else finish_bulk_rows();
+    if (kind == 2 && db) {
+        const auto &keys = ensure_pk_cols();
+        DbAux *da = db_aux_get(db, false);
+        TableAux *aux = nullptr;
+        if (da) {
+            auto it = da->tables.find(this);
+            if (it != da->tables.end()) aux = &it->second;
+        }
+        if (!keys.empty() && rows.size() >= 2 && aux && !aux->full_dirty && aux_fresh(*this, *aux) && !aux->displaced.empty()) {
+            std::sort(aux->displaced.begin(), aux->displaced.end());
+            aux->displaced.erase(std::unique(aux->displaced.begin(), aux->displaced.end()), aux->displaced.end());
+            while (!aux->displaced.empty() && aux->displaced.back() >= rows.size()) aux->displaced.pop_back();
+            const size_t m = aux->displaced.size();
+            if (m > 0) {
+                for (size_t idx : aux->displaced) intern_row_pk_strings(db, *this, keys, *rows[idx]);
+                auto cmp = [&](const std::shared_ptr<Row> &a, const std::shared_ptr<Row> &b) { return table_pk_less(*this, keys, a, b, db); };
+                if (m == 1) {
+                    size_t idx = aux->displaced[0];
+                    if (idx > 0 && cmp(rows[idx], rows[idx - 1])) {
+                        auto it = std::upper_bound(rows.begin(), rows.begin() + (ptrdiff_t)idx, rows[idx], cmp);
+                        auto tmp = std::move(rows[idx]);
+                        std::move_backward(it, rows.begin() + (ptrdiff_t)idx, rows.begin() + (ptrdiff_t)idx + 1);
+                        *it = std::move(tmp);
+                    } else if (idx + 1 < rows.size() && cmp(rows[idx + 1], rows[idx])) {
+                        auto it = std::lower_bound(rows.begin() + (ptrdiff_t)idx + 1, rows.end(), rows[idx], cmp);
+                        auto tmp = std::move(rows[idx]);
+                        std::move(rows.begin() + (ptrdiff_t)idx + 1, it, rows.begin() + (ptrdiff_t)idx);
+                        *(it - 1) = std::move(tmp);
+                    }
+                    aux_reset(*aux);
+                    aux_stamp(*this, *aux);
+                    return;
+                }
+                std::vector<std::shared_ptr<Row>> ext;
+                if (tt::try_vec_grow(ext, m)) {
+                    const size_t n = rows.size();
+                    size_t w = 0, di = 0;
+                    for (size_t i = 0; i < n; i++) {
+                        if (di < m && i == aux->displaced[di]) { ext.push_back(std::move(rows[i])); di++; }
+                        else { if (w != i) rows[w] = std::move(rows[i]); w++; }
+                    }
+                    std::stable_sort(ext.begin(), ext.end(), cmp);
+                    size_t a = n - m, dst = n;
+                    for (size_t b = m; b-- > 0;) {
+                        auto it = std::upper_bound(rows.begin(), rows.begin() + (ptrdiff_t)a, ext[b], cmp);
+                        size_t pos = (size_t)(it - rows.begin());
+                        size_t tail = a - pos;
+                        if (tail) std::move_backward(rows.begin() + (ptrdiff_t)pos, rows.begin() + (ptrdiff_t)a, rows.begin() + (ptrdiff_t)dst);
+                        dst -= tail;
+                        rows[--dst] = std::move(ext[b]);
+                        a = pos;
+                    }
+                    aux_reset(*aux);
+                    aux_stamp(*this, *aux);
+                    return;
+                }
+            } else {
+                aux_reset(*aux);
+                aux_stamp(*this, *aux);
+                return;
+            }
+        }
+        table_sort_pk(*this, db);
+        if (aux) { aux_reset(*aux); aux_stamp(*this, *aux); }
+    } else if (kind == 2) {
+        table_sort_pk(*this, nullptr);
+    } else {
+        finish_bulk_rows();
+        if (db) db_aux_drop_table(db, this);
+    }
 }
 static void table_insert_row(Database *db, Table &t, const std::shared_ptr<Row> &r)
 {
@@ -655,13 +908,62 @@ static void table_insert_row(Database *db, Table &t, const std::shared_ptr<Row> 
         if (is_string(t.cols[c].type) && !is_binary(t.cols[c].type) && !r->v[c].null())
             db->intern(r->v[c].s);
     const auto &keys = t.ensure_pk_cols();
-    if (keys.empty() || t.rows.empty() || (!t.rows_dirty && !table_pk_less(t, keys, r, t.rows.back(), db))) {
-        t.rows.push_back(r);
-    } else {
-        t.rows.push_back(r);
-        t.mark_dirty(2);
+    DbAux *da = db_aux_get(db, true);
+    TableAux *aux = da ? &da->tables[&t] : nullptr;
+    if (aux) {
+        if (!t.rows_dirty) {
+            if (!aux_fresh(t, *aux)) { aux_reset(*aux); aux_stamp(t, *aux); }
+        } else if (!aux_fresh(t, *aux)) {
+            aux_reset(*aux);
+            aux->full_dirty = true;
+        }
     }
+    bool in_order = keys.empty() || t.rows.empty() || (!t.rows_dirty && !table_pk_less(t, keys, r, t.rows.back(), db));
+    size_t idx = t.rows.size();
+    t.rows.push_back(r);
+    if (aux) {
+        if (aux->pos_valid) aux->row_pos[r.get()] = idx;
+        if (!in_order) aux_mark_displaced(*aux, idx);
+        aux_stamp(t, *aux);
+    }
+    if (!in_order) t.mark_dirty(2);
     if (t.pk_built && !keys.empty()) t.pk_index.emplace(encode_row_key(*r, keys), r);
+}
+static void table_remove_row(Database *db, Table &t, const std::shared_ptr<Row> &r)
+{
+    t.unindex_row(*r);
+    const auto &keys = t.ensure_pk_cols();
+    if (keys.empty()) {
+        t.rows.erase(std::remove(t.rows.begin(), t.rows.end(), r), t.rows.end());
+        db_aux_drop_table(db, &t);
+        return;
+    }
+    DbAux *da = db_aux_get(db, true);
+    TableAux *aux = da ? &da->tables[&t] : nullptr;
+    if (aux) {
+        if (!t.rows_dirty) {
+            if (!aux_fresh(t, *aux)) { aux_reset(*aux); aux_stamp(t, *aux); }
+        } else if (!aux_fresh(t, *aux)) {
+            aux_reset(*aux);
+            aux->full_dirty = true;
+        }
+    }
+    size_t idx = find_row_index(db, t, aux, r);
+    if (idx == SIZE_MAX) return;
+    size_t last = t.rows.size() - 1;
+    if (idx < last) {
+        t.rows[idx] = std::move(t.rows[last]);
+        if (aux && aux->pos_valid) aux->row_pos[t.rows[idx].get()] = idx;
+        if (aux) aux_on_swap_remove(*aux, idx, last);
+        t.mark_dirty(2);
+    } else if (aux) {
+        aux_on_swap_remove(*aux, last, last);
+    }
+    t.rows.pop_back();
+    if (aux) {
+        if (aux->pos_valid) aux->row_pos.erase(r.get());
+        aux_stamp(t, *aux);
+    }
 }
 void Table::add_row(const std::shared_ptr<Row> &r)
 {
@@ -723,15 +1025,22 @@ void Table::remove_row(const std::shared_ptr<Row> &r)
     bool all_int_pk = !keys.empty();
     for (size_t c : keys) if (is_string(cols[c].type)) { all_int_pk = false; break; }
     if (all_int_pk) {
-        for (size_t i = 0; i < rows.size(); i++) {
-            if (rows[i] == r) {
-                if (i + 1 < rows.size()) {
-                    rows[i] = std::move(rows.back());
-                    mark_dirty(1);
-                }
-                rows.pop_back();
-                return;
+        size_t idx = SIZE_MAX;
+        if (!rows_dirty) {
+            auto cmp = [&](const std::shared_ptr<Row> &a, const std::shared_ptr<Row> &b) { return table_pk_less(*this, keys, a, b); };
+            auto it = std::lower_bound(rows.begin(), rows.end(), r, cmp);
+            for (; it != rows.end() && !cmp(r, *it); ++it)
+                if (*it == r) { idx = (size_t)(it - rows.begin()); break; }
+        }
+        if (idx == SIZE_MAX) {
+            for (size_t i = 0; i < rows.size(); i++) if (rows[i] == r) { idx = i; break; }
+        }
+        if (idx != SIZE_MAX) {
+            if (idx + 1 < rows.size()) {
+                rows[idx] = std::move(rows.back());
+                mark_dirty(1);
             }
+            rows.pop_back();
         }
         return;
     }
@@ -877,6 +1186,7 @@ void unhold_file(HANDLE &h)
  * leaves the whole old or the whole new one. 1; 0: not possible here, nothing happened; -1: failed, the old one is there */
 int replace_file(const std::string &dest, HANDLE &h, cfb::VecBacking &img)
 {
+    tt::KeepErrno keep_errno;
     struct stat st;
     bool old = !lstat(dest.c_str(), &st);
     /* a link, a file with more names or of another owner stays what it is */
@@ -891,7 +1201,7 @@ int replace_file(const std::string &dest, HANDLE &h, cfb::VecBacking &img)
     bool made = false;
     if (!win || hold_file(u16(win.get()), true, n, &made)) return 0;
     tt::Ref to = tt::handle(n, TT_OBJ_FILE), from = tt::handle(h, TT_OBJ_FILE);
-    int fd = to ? to->u.file.fd : -1, e = 0;
+    int fd = to ? to->u.file.fd : -1;
     fremovexattr(fd, "user.DOSATTRIB");   /* of a file whose name begins with a dot (CreateFileW) */
     /* the group, the attributes and the descriptor are there before the bytes. Not possible: in place */
     if (made && old && (!from || !tt_save_beside_like(fd, from->u.file.fd, st))) {
@@ -899,9 +1209,10 @@ int replace_file(const std::string &dest, HANDLE &h, cfb::VecBacking &img)
         unhold_file(n);
         return 0;
     }
-    bool ok = made && tt_write_all_fd(fd, img.v.data(), img.v.size());
-    while (ok && fsync(fd) && (e = errno) != EINVAL) ok = e == EINTR;   /* (EINVAL: a file system without it) */
-    ok = ok && !rename(tmp.c_str(), dest.c_str());
+    /* Windows MsiDatabaseCommit does not force disk-platter flushes; atomic write + close-error check + rename
+     * prevents torn files on process crash and catches delayed write/quota errors without per-commit btrfs fsync stalls. */
+    bool ok = made && tt_write_all_fd(fd, img.v.data(), img.v.size()) &&
+              !tt_fd_close_error(fd) && !rename(tmp.c_str(), dest.c_str());
     if (!ok) {
         if (made) unlink(tmp.c_str());
         unhold_file(n);
@@ -952,7 +1263,7 @@ void Database::close_files()
     }
 }
 
-Database::~Database() { close_files(); }
+Database::~Database() { close_files(); db_aux_drop(this); }
 
 uint32_t Database::intern(const ustr &s)
 {
@@ -2046,7 +2357,6 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
         for (size_t j = 0; j < i && !t; j++) if (q.from[j] == q.from[i]) t = x.tabs[j];
         if (!t) t = db->table(q.from[i]);
         if (!t) return false;
-        t->ensure_sorted(db);
         x.tabs.push_back(t);
     }
     std::vector<Expr *> conj;
@@ -2100,6 +2410,9 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
             }
             checks[step].push_back(e);
         }
+    }
+    for (size_t step = 0; step < nt; step++) {
+        if (pk_rhs[step].empty()) x.tabs[nt - 1 - step]->ensure_sorted(db);
     }
     std::vector<std::unordered_map<std::string, std::vector<size_t>>> index(nt);
     for (size_t step = 1; step < nt; step++) {
@@ -2465,11 +2778,52 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         /* a primary key changes: the rows as they were, for a failed UPDATE to leave the table unchanged.
          * Two rows with one key would fail like on Windows (and the index, one row per key, would hide one). */
         std::vector<std::vector<Field>> saved;
-        if (touches_key) { saved.reserve(rows.size()); for (auto &tu : rows) saved.push_back(tu[0]->v); }
+        const auto &keys = t->ensure_pk_cols();
+        bool fast_pk = touches_key && !keys.empty() && !rows.empty() && t->pk_built &&
+                       t->pk_index.size() == t->rows.size() && rows.size() <= t->rows.size() / 4 + 1;
+        std::vector<ustr> old_pk;
+        std::vector<size_t> upd_idx;
+        DbAux *da = touches_key ? db_aux_get(db, true) : nullptr;
+        TableAux *aux = da ? &da->tables[t] : nullptr;
+        if (touches_key) {
+            if (aux) {
+                if (!t->rows_dirty) {
+                    if (!aux_fresh(*t, *aux)) { aux_reset(*aux); aux_stamp(*t, *aux); }
+                } else if (!aux_fresh(*t, *aux)) {
+                    aux_reset(*aux);
+                    aux->full_dirty = true;
+                }
+            }
+            saved.reserve(rows.size());
+            for (auto &tu : rows) saved.push_back(tu[0]->v);
+            if (aux && !aux->full_dirty && rows.size() <= TableAux::MAX_DISPLACED) {
+                upd_idx.reserve(rows.size());
+                for (auto &tu : rows) {
+                    size_t idx = find_row_index(db, *t, aux, tu[0]);
+                    if (idx == SIZE_MAX) { upd_idx.clear(); aux->full_dirty = true; aux->displaced.clear(); break; }
+                    upd_idx.push_back(idx);
+                }
+            }
+            if (fast_pk) {
+                old_pk.reserve(rows.size());
+                for (auto &tu : rows) {
+                    ustr k = encode_row_key(*tu[0], keys);
+                    auto it = t->pk_index.find(k);
+                    if (it != t->pk_index.end() && it->second.get() == tu[0].get()) t->pk_index.erase(it);
+                    old_pk.push_back(std::move(k));
+                }
+            }
+        }
+        std::vector<ustr> new_pk;
         auto undo = [&] {
             if (!touches_key) return;
             for (size_t i = 0; i < rows.size(); i++) rows[i][0]->v = saved[i];
-            t->invalidate_index();
+            if (fast_pk) {
+                for (const ustr &k : new_pk) t->pk_index.erase(k);
+                for (size_t i = 0; i < rows.size(); i++) t->pk_index.emplace(old_pk[i], rows[i][0]);
+            } else {
+                t->invalidate_index();
+            }
         };
         /* UPDATE parameters come first in the query, the WHERE parameters after them */
         for (auto &tu : rows)
@@ -2479,9 +2833,27 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
                     return E_FUNCTION_FAILED;
                 }
         if (touches_key) {
-            t->invalidate_index();
-            if (!t->keys_unique()) { undo(); return E_FUNCTION_FAILED; }
-            table_sort_pk(*t, db);
+            if (fast_pk) {
+                new_pk.reserve(rows.size());
+                for (auto &tu : rows) {
+                    ustr nk = encode_row_key(*tu[0], keys);
+                    if (!t->pk_index.emplace(nk, tu[0]).second) { undo(); return E_FUNCTION_FAILED; }
+                    new_pk.push_back(std::move(nk));
+                }
+            } else {
+                t->invalidate_index();
+                if (!t->keys_unique()) { undo(); return E_FUNCTION_FAILED; }
+            }
+            if (aux) {
+                if (!aux->full_dirty && !upd_idx.empty()) {
+                    for (size_t idx : upd_idx) aux_mark_displaced(*aux, idx);
+                } else if (!rows.empty()) {
+                    aux->full_dirty = true;
+                    aux->displaced.clear();
+                }
+                aux_stamp(*t, *aux);
+            }
+            if (!rows.empty()) t->mark_dirty(2);
         }
         for (auto &tu : rows) {
             for (size_t i = 0; i < q.set_cols.size(); i++) {
@@ -2503,17 +2875,25 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         if (!t) return E_BAD_QUERY_SYNTAX;
         if (t->name == u"_Streams") { for (auto &tu : rows) db->delete_stream(tu[0]->v[0].str()); return ERROR_SUCCESS; }
         if (t->name == u"_Storages") { for (auto &tu : rows) db->delete_storage(tu[0]->v[0].str()); return ERROR_SUCCESS; }
-        std::unordered_set<const Row *> gone;
-        gone.reserve(rows.size() * 2 + 8);
-        for (auto &tu : rows) {
-            for (size_t c = 0; c < t->cols.size(); c++) if (is_binary(t->cols[c].type) && !tu[0]->v[c].null()) db->delete_stream(tu[0]->v[c].s);
-            t->unindex_row(*tu[0]);
-            gone.insert(tu[0].get());
-        }
-        if (!gone.empty()) {
-            t->rows.erase(std::remove_if(t->rows.begin(), t->rows.end(),
-                                         [&](const std::shared_ptr<Row> &r) { return gone.count(r.get()) != 0; }),
-                          t->rows.end());
+        if (rows.size() <= TableAux::MAX_DISPLACED && !t->ensure_pk_cols().empty()) {
+            for (auto &tu : rows) {
+                for (size_t c = 0; c < t->cols.size(); c++) if (is_binary(t->cols[c].type) && !tu[0]->v[c].null()) db->delete_stream(tu[0]->v[c].s);
+                table_remove_row(db, *t, tu[0]);
+            }
+        } else {
+            std::unordered_set<const Row *> gone;
+            gone.reserve(rows.size() * 2 + 8);
+            for (auto &tu : rows) {
+                for (size_t c = 0; c < t->cols.size(); c++) if (is_binary(t->cols[c].type) && !tu[0]->v[c].null()) db->delete_stream(tu[0]->v[c].s);
+                t->unindex_row(*tu[0]);
+                gone.insert(tu[0].get());
+            }
+            if (!gone.empty()) {
+                t->rows.erase(std::remove_if(t->rows.begin(), t->rows.end(),
+                                             [&](const std::shared_ptr<Row> &r) { return gone.count(r.get()) != 0; }),
+                              t->rows.end());
+                db_aux_drop_table(db, t);
+            }
         }
         db->dirty = true;
         return ERROR_SUCCESS;
@@ -2551,6 +2931,7 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         Table *t = db->table(n);
         if (!t || t->name.empty() || n[0] == u'_') return E_BAD_QUERY_SYNTAX;
         for (auto &r : t->rows) for (size_t c = 0; c < t->cols.size(); c++) if (is_binary(t->cols[c].type) && !r->v[c].null()) db->delete_stream(r->v[c].s);
+        db_aux_drop_table(db, t);
         db->tables.erase(n);
         db->columns.erase(n);
         db->table_order.erase(std::remove(db->table_order.begin(), db->table_order.end(), n), db->table_order.end());
@@ -2564,7 +2945,7 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
             if (t->col(q.create[0].name) >= 0) return E_BAD_QUERY_SYNTAX;
             t->cols.push_back(q.create[0]);
             for (auto &r : t->rows) r->v.emplace_back();
-            if (q.create[0].type & T_KEY) t->invalidate_index();
+            if (q.create[0].type & T_KEY) { t->invalidate_index(); db_aux_drop_table(db, t); }
             if (!(q.create[0].type & T_TEMPORARY)) {
                 db->intern(q.create[0].name);
                 if (db->columns.count(t->name)) db->columns[t->name] = t->cols;
@@ -2576,6 +2957,7 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
             if (t->hold > 0) t->hold--;
             if (t->hold == 0) {
                 if (t->temporary) {
+                    db_aux_drop_table(db, t);
                     db->tables.erase(q.from[0]);
                 } else {
                     for (size_t c = t->cols.size(); c-- > 0;) {
@@ -2585,6 +2967,7 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
                         }
                     }
                     t->invalidate_index();
+                    db_aux_drop_table(db, t);
                 }
             }
         }
@@ -2845,7 +3228,7 @@ UINT view_modify(View *v, int mode, Record *rec)
         }
         if (!r) return E_FUNCTION_FAILED;
         if (db->read_only && !t->temporary && !r->temporary) return E_FUNCTION_FAILED;
-        t->remove_row(r);
+        table_remove_row(db, *t, r);
         db->dirty = true;
         return ERROR_SUCCESS;
     }

@@ -1578,6 +1578,7 @@ struct counter {
     const counter_desc *desc = nullptr;
     parsed_path path;
     std::string full_path;
+    uint64_t id = 0;
     DWORD_PTR user_data = 0;
     LONG scale_factor = 0;
     bool is_wildcard_inst = false;
@@ -1586,6 +1587,7 @@ struct counter {
 
 struct query {
     uint32_t magic = 0;
+    uint64_t id = 0;
     DWORD_PTR user_data = 0;
     std::vector<counter *> counters;
     /* Background collection thread for PdhCollectQueryDataEx */
@@ -1604,6 +1606,8 @@ constexpr uint32_t CMAGIC = 0x43484450u;
 static pthread_mutex_t pdh_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<query *> live_queries;
 static std::unordered_set<counter *> live_counters;
+static uint64_t next_query_id = 0;
+static uint64_t next_counter_id = 0;
 static DWORD default_realtime_source = DATA_SOURCE_REGISTRY_;
 
 query *as_query_locked(void *h)
@@ -1943,57 +1947,122 @@ PDH_STATUS compute_formatted_from_raw(const counter_desc *desc, LONG scale_facto
     return PDH_CSTATUS_VALID_DATA_;
 }
 
-PDH_STATUS collect_query_locked(query *q, LONGLONG *out_time)
+struct collect_job {
+    counter *c = nullptr;
+    uint64_t counter_id = 0;
+    const object_desc *obj = nullptr;
+    const counter_desc *desc = nullptr;
+    bool is_wildcard_inst = false;
+    std::string inst_pattern;
+};
+struct collect_result {
+    counter *c = nullptr;
+    uint64_t counter_id = 0;
+    bool is_wildcard_inst = false;
+    std::string inst_name;
+    PDH_RAW_COUNTER_ raw = {};
+    std::vector<std::pair<std::string, PDH_RAW_COUNTER_>> wild_samples;
+};
+
+PDH_STATUS snapshot_query_locked(query *q, std::vector<collect_job> &jobs)
+{
+    jobs.clear();
+    if (q->counters.empty()) return PDH_NO_DATA_;
+    if (!tt::try_vec_grow(jobs, q->counters.size()))
+        return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+    for (counter *c : q->counters) {
+        collect_job j;
+        j.c = c;
+        j.counter_id = c->id;
+        j.obj = c->obj;
+        j.desc = c->desc;
+        j.is_wildcard_inst = c->is_wildcard_inst;
+        if (c->is_wildcard_inst) {
+            j.inst_pattern = c->path.instance;
+        } else if (!c->instances.empty()) {
+            j.inst_pattern = c->instances[0].name;
+        } else if (c->path.has_instance) {
+            j.inst_pattern = c->path.instance;
+            if (c->path.instance_index > 0) {
+                j.inst_pattern += "#";
+                j.inst_pattern += std::to_string(c->path.instance_index);
+            }
+        }
+        jobs.push_back(std::move(j));
+    }
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+/* Runs all /proc reads & process enumeration completely off pdh_lock. */
+PDH_STATUS run_collect_jobs(const std::vector<collect_job> &jobs, std::vector<collect_result> &results, LONGLONG *out_time)
 {
     LONGLONG now = now_filetime_100ns();
     if (out_time) *out_time = now;
-    if (q->counters.empty()) return PDH_NO_DATA_;
+    results.clear();
+    if (!tt::try_vec_grow(results, jobs.size()))
+        return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
 
     collect_cache cache;
     cache.now_ft = now;
 
-    for (counter *c : q->counters) {
-        if (c->is_wildcard_inst) {
-            std::vector<std::string> insts = enumerate_instances_for_object(c->obj->name);
+    for (const collect_job &j : jobs) {
+        collect_result res;
+        res.c = j.c;
+        res.counter_id = j.counter_id;
+        res.is_wildcard_inst = j.is_wildcard_inst;
+        if (j.is_wildcard_inst) {
+            std::vector<std::string> insts = enumerate_instances_for_object(j.obj->name);
+            if (!tt::try_vec_grow(res.wild_samples, insts.size()))
+                return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+            for (const auto &nm : insts) {
+                if (!wild_match_ci(j.inst_pattern.c_str(), nm.c_str())) continue;
+                PDH_RAW_COUNTER_ r = {};
+                sample_one_instance(j.desc, nm, cache, r);
+                res.wild_samples.push_back({ nm, r });
+            }
+        } else {
+            res.inst_name = j.inst_pattern;
+            sample_one_instance(j.desc, j.inst_pattern, cache, res.raw);
+        }
+        results.push_back(std::move(res));
+    }
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+void commit_collect_locked(query *q, const std::vector<collect_result> &results)
+{
+    for (const collect_result &res : results) {
+        counter *c = as_counter_locked(res.c);
+        if (!c || c->id != res.counter_id || c->q != q) continue;
+        if (res.is_wildcard_inst) {
             std::unordered_map<std::string, inst_sample> prev_map;
             for (auto &old : c->instances) prev_map[old.name] = old;
             std::vector<inst_sample> updated;
-            updated.reserve(insts.size());
-            for (const auto &nm : insts) {
-                if (!wild_match_ci(c->path.instance.c_str(), nm.c_str())) continue;
+            if (!tt::try_vec_grow(updated, res.wild_samples.size())) continue;
+            for (const auto &pr : res.wild_samples) {
                 inst_sample is;
-                auto it = prev_map.find(nm);
+                auto it = prev_map.find(pr.first);
                 if (it != prev_map.end()) is = it->second;
-                else is.name = nm;
-                PDH_RAW_COUNTER_ r = {};
-                sample_one_instance(c->desc, nm, cache, r);
+                else is.name = pr.first;
                 is.prev = is.cur;
-                is.cur = r;
+                is.cur = pr.second;
                 is.samples++;
                 updated.push_back(std::move(is));
             }
             c->instances = std::move(updated);
         } else {
             if (c->instances.empty()) {
+                if (!tt::try_vec_grow(c->instances, 1)) continue;
                 inst_sample is;
-                if (c->path.has_instance) {
-                    is.name = c->path.instance;
-                    if (c->path.instance_index > 0) {
-                        is.name += "#";
-                        is.name += std::to_string(c->path.instance_index);
-                    }
-                }
+                is.name = res.inst_name;
                 c->instances.push_back(std::move(is));
             }
             inst_sample &is = c->instances[0];
-            PDH_RAW_COUNTER_ r = {};
-            sample_one_instance(c->desc, is.name, cache, r);
             is.prev = is.cur;
-            is.cur = r;
+            is.cur = res.raw;
             is.samples++;
         }
     }
-    return PDH_CSTATUS_VALID_DATA_;
 }
 
 void *bg_collect_thread_fn(void *arg)
@@ -2016,7 +2085,17 @@ void *bg_collect_thread_fn(void *arg)
             if (rc == ETIMEDOUT) break;
         }
         if (rc != ETIMEDOUT || q->stop_bg || q->bg_interval_sec == 0 || q->bg_gen != gen) continue;
-        collect_query_locked(q, nullptr);
+        std::vector<collect_job> jobs;
+        PDH_STATUS st = snapshot_query_locked(q, jobs);
+        pthread_mutex_unlock(&pdh_lock);
+
+        std::vector<collect_result> results;
+        if (st == PDH_CSTATUS_VALID_DATA_)
+            st = run_collect_jobs(jobs, results, nullptr);
+
+        pthread_mutex_lock(&pdh_lock);
+        if (q->stop_bg) break;
+        if (st == PDH_CSTATUS_VALID_DATA_) commit_collect_locked(q, results);
         tt_object *ev = q->bg_event_obj;
         if (ev) __atomic_add_fetch(&ev->refs, 1, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&pdh_lock);
@@ -2086,6 +2165,7 @@ static PDH_STATUS open_query_impl(bool has_src, const std::string &s, DWORD_PTR 
     q->user_data = user;
     {
         tt::ScopedLock l(pdh_lock);
+        q->id = ++next_query_id;
         live_queries.insert(q);
     }
     *out = q;
@@ -2132,6 +2212,7 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
         c = new (std::nothrow) counter();
         if (!c) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
         c->magic = CMAGIC;
+        c->id = ++next_counter_id;
         c->q = q;
         c->obj = obj;
         c->desc = desc;
@@ -2650,26 +2731,60 @@ static WINAPI PDH_STATUS tt_PdhExpandCounterPathW(const WCHAR *wild, WCHAR *out_
 
 static WINAPI PDH_STATUS tt_PdhCollectQueryData(void *hq)
 {
-    tt::ScopedLock l(pdh_lock);
-    query *q = as_query_locked(hq);
-    if (!q) return PDH_INVALID_HANDLE_;
-    if (!q->counters.empty()) tt_rpc_server_start();
-    return collect_query_locked(q, nullptr);
+    uint64_t qid = 0;
+    std::vector<collect_job> jobs;
+    {
+        tt::ScopedLock l(pdh_lock);
+        query *q = as_query_locked(hq);
+        if (!q) return PDH_INVALID_HANDLE_;
+        qid = q->id;
+        PDH_STATUS st = snapshot_query_locked(q, jobs);
+        if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    }
+    tt_rpc_server_start();
+    std::vector<collect_result> results;
+    PDH_STATUS st = run_collect_jobs(jobs, results, nullptr);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    {
+        tt::ScopedLock l(pdh_lock);
+        query *q = as_query_locked(hq);
+        if (!q || q->id != qid) return PDH_INVALID_HANDLE_;
+        commit_collect_locked(q, results);
+    }
+    return PDH_CSTATUS_VALID_DATA_;
 }
 
 static WINAPI PDH_STATUS tt_PdhCollectQueryDataWithTime(void *hq, LONGLONG *pllTimeStamp)
 {
     if (!pllTimeStamp || !tt_mem_writable(pllTimeStamp, sizeof(LONGLONG))) return PDH_INVALID_ARGUMENT_;
-    LONGLONG ts = 0;
-    PDH_STATUS st;
+    uint64_t qid = 0;
+    std::vector<collect_job> jobs;
+    PDH_STATUS snap_st = PDH_CSTATUS_VALID_DATA_;
     {
         tt::ScopedLock l(pdh_lock);
         query *q = as_query_locked(hq);
         if (!q) return PDH_INVALID_HANDLE_;
-        st = collect_query_locked(q, &ts);
+        qid = q->id;
+        snap_st = snapshot_query_locked(q, jobs);
     }
-    *pllTimeStamp = ts;
-    return st;
+    if (snap_st == PDH_NO_DATA_) {
+        LONGLONG now = now_filetime_100ns();
+        if (!tt_probe_poke_copy(pllTimeStamp, &now, sizeof now)) return PDH_INVALID_ARGUMENT_;
+        return PDH_NO_DATA_;
+    }
+    if (snap_st != PDH_CSTATUS_VALID_DATA_) return snap_st;
+    LONGLONG ts = 0;
+    std::vector<collect_result> results;
+    PDH_STATUS st = run_collect_jobs(jobs, results, &ts);
+    if (st != PDH_CSTATUS_VALID_DATA_) return st;
+    {
+        tt::ScopedLock l(pdh_lock);
+        query *q = as_query_locked(hq);
+        if (!q || q->id != qid) return PDH_INVALID_HANDLE_;
+        commit_collect_locked(q, results);
+    }
+    if (!tt_probe_poke_copy(pllTimeStamp, &ts, sizeof ts)) return PDH_INVALID_ARGUMENT_;
+    return PDH_CSTATUS_VALID_DATA_;
 }
 
 static WINAPI PDH_STATUS tt_PdhCollectQueryDataEx(void *hq, DWORD interval_sec, HANDLE hNewDataEvent)
@@ -2685,45 +2800,65 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryDataEx(void *hq, DWORD interval_sec, 
         }
     }
 
-    PDH_STATUS st = PDH_CSTATUS_VALID_DATA_;
+    uint64_t qid = 0;
+    std::vector<collect_job> jobs;
+    PDH_STATUS snap_st = PDH_CSTATUS_VALID_DATA_;
+    {
+        tt::ScopedLock l(pdh_lock);
+        query *q = as_query_locked(hq);
+        if (!q) {
+            snap_st = PDH_INVALID_HANDLE_;
+        } else {
+            qid = q->id;
+            snap_st = snapshot_query_locked(q, jobs);
+        }
+    }
+    if (snap_st != PDH_CSTATUS_VALID_DATA_) {
+        if (ev_obj) tt_object_release(ev_obj);
+        return snap_st;
+    }
+
+    std::vector<collect_result> results;
+    PDH_STATUS st = run_collect_jobs(jobs, results, nullptr);
+    if (st != PDH_CSTATUS_VALID_DATA_) {
+        if (ev_obj) tt_object_release(ev_obj);
+        return st;
+    }
+
     tt_object *old_ev = nullptr;
     tt_object *imm_ev = nullptr;
     {
         tt::ScopedLock l(pdh_lock);
         query *q = as_query_locked(hq);
-        if (!q) {
+        if (!q || q->id != qid) {
             old_ev = ev_obj;
             st = PDH_INVALID_HANDLE_;
         } else {
-            st = collect_query_locked(q, nullptr);
+            commit_collect_locked(q, results);
+            if (interval_sec > 0 && !q->has_bg) {
+                q->stop_bg = false;
+                pthread_attr_t attr;
+                pthread_attr_init(&attr);
+                pthread_attr_setstacksize(&attr, 128 << 10);
+                int rc = pthread_create(&q->bg_thread, &attr, bg_collect_thread_fn, q);
+                pthread_attr_destroy(&attr);
+                if (rc == 0) {
+                    q->has_bg = true;
+                } else {
+                    old_ev = ev_obj;
+                    st = (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+                }
+            }
             if (st == PDH_CSTATUS_VALID_DATA_) {
-                if (interval_sec > 0 && !q->has_bg) {
-                    q->stop_bg = false;
-                    pthread_attr_t attr;
-                    pthread_attr_init(&attr);
-                    pthread_attr_setstacksize(&attr, 128 << 10);
-                    int rc = pthread_create(&q->bg_thread, &attr, bg_collect_thread_fn, q);
-                    pthread_attr_destroy(&attr);
-                    if (rc == 0) {
-                        q->has_bg = true;
-                    } else {
-                        old_ev = ev_obj;
-                        st = (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
-                    }
+                old_ev = q->bg_event_obj;
+                q->bg_event_obj = ev_obj;
+                if (ev_obj) {
+                    __atomic_add_fetch(&ev_obj->refs, 1, __ATOMIC_RELAXED);
+                    imm_ev = ev_obj;
                 }
-                if (st == PDH_CSTATUS_VALID_DATA_) {
-                    old_ev = q->bg_event_obj;
-                    q->bg_event_obj = ev_obj;
-                    if (ev_obj) {
-                        __atomic_add_fetch(&ev_obj->refs, 1, __ATOMIC_RELAXED);
-                        imm_ev = ev_obj;
-                    }
-                    q->bg_interval_sec = interval_sec;
-                    q->bg_gen++;
-                    if (q->has_bg) pthread_cond_signal(&q->bg_cond);
-                }
-            } else {
-                old_ev = ev_obj;
+                q->bg_interval_sec = interval_sec;
+                q->bg_gen++;
+                if (q->has_bg) pthread_cond_signal(&q->bg_cond);
             }
         }
     }
