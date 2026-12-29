@@ -26,8 +26,10 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
+#include <atomic>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <cstring>
 #include <cfloat>
 #include <cmath>
@@ -80,6 +82,7 @@ struct Blob final : tt::Com<Blob, ID3D10Blob> {
 using namespace d3d10_ifaces;
 
 static void d3d10_heap_free(void *p) { if (p) tt_heap_free(p); }
+static bool zero_out(void *out) { void *z = nullptr; return out && tt_probe_poke_copy(out, &z, sizeof(z)); }
 
 template <class T>
 struct LowScratch {
@@ -98,6 +101,46 @@ struct LowScratch {
 };
 
 struct QiScratch { GUID iid; void *out; };
+
+static std::atomic<char *> g_d3d10_empty_str{nullptr};
+static const char *d3d10_empty_str() noexcept
+{
+    char *p = g_d3d10_empty_str.load(std::memory_order_acquire);
+    if (p) return p;
+    p = (char *)tt_heap_alloc(1, true);
+    if (!p) return "";
+    char *expected = nullptr;
+    if (!g_d3d10_empty_str.compare_exchange_strong(expected, p, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        tt_heap_free(p);
+        return expected;
+    }
+    return p;
+}
+
+struct D3D10ProfileTable { char s[2][3][8]; };
+static std::atomic<D3D10ProfileTable *> g_d3d10_prof_tbl{nullptr};
+static const char *d3d10_profile_str(bool v41, int idx) noexcept
+{
+    D3D10ProfileTable *t = g_d3d10_prof_tbl.load(std::memory_order_acquire);
+    if (!t) {
+        t = (D3D10ProfileTable *)tt_heap_alloc(sizeof(D3D10ProfileTable), true);
+        if (t) {
+            static const char src[2][3][8] = {
+                { "vs_4_0", "ps_4_0", "gs_4_0" },
+                { "vs_4_1", "ps_4_1", "gs_4_1" }
+            };
+            memcpy(t->s, src, sizeof(src));
+            D3D10ProfileTable *expected = nullptr;
+            if (!g_d3d10_prof_tbl.compare_exchange_strong(expected, t, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                tt_heap_free(t);
+                t = expected;
+            }
+        }
+    }
+    if (t) return t->s[v41 ? 1 : 0][idx];
+    static const char *const fallback[2][3] = { { "vs_4_0", "ps_4_0", "gs_4_0" }, { "vs_4_1", "ps_4_1", "gs_4_1" } };
+    return fallback[v41 ? 1 : 0][idx];
+}
 
 typedef HRESULT (WINAPI *core_create_t)(IDXGIFactory *, IDXGIObject *, UINT, UINT, tt::IUnknown **);
 typedef HRESULT (WINAPI *create_factory_t)(const GUID &, void **);
@@ -274,8 +317,7 @@ static const char *profile(const char *kind, void *dev)
         }
     }
     if (d1) tt::com_release_safe(d1);
-    static const char *names[2][3] = { { "vs_4_0", "ps_4_0", "gs_4_0" }, { "vs_4_1", "ps_4_1", "gs_4_1" } };
-    return names[v41][kind[0] == 'v' ? 0 : kind[0] == 'p' ? 1 : 2];
+    return d3d10_profile_str(v41, kind[0] == 'v' ? 0 : kind[0] == 'p' ? 1 : 2);
 }
 static WINAPI const char *tt_D3D10GetVertexShaderProfile(void *dev) { return profile("v", dev); }
 static WINAPI const char *tt_D3D10GetPixelShaderProfile(void *dev) { return profile("p", dev); }
@@ -457,35 +499,147 @@ struct StateBlock final : tt::Com<StateBlock, ID3D10StateBlock> {
     /* VS/GS/PS: shader, samplers, shader resources, constant buffers (D3D10_DST_VS + 4 * stage ..) */
     static constexpr unsigned set_slot[3][4] = { { 7, 20, 19, 3 }, { 17, 23, 22, 16 }, { 5, 6, 4, 10 } };
     static constexpr unsigned get_slot[3][4] = { { 43, 52, 51, 39 }, { 49, 55, 54, 48 }, { 41, 42, 40, 44 } };
-    void transfer(bool get)
+    struct TransferScratch {
+        tt::IUnknown *objs[8];
+        tt::IUnknown *dsv;
+        UINT u0, u1;
+        BOOL b0;
+        float bf[4];
+        VP vp[16];
+        RC sc[16];
+        UINT so_off[4];
+    };
+    HRESULT transfer(bool get)
     {
+        LowScratch<TransferScratch> tb;
+        if (!tb) return E_OUTOFMEMORY;
         for (UINT s = 0; s < 3; s++) {
             const unsigned *f = get ? get_slot[s] : set_slot[s];
             UINT t = 5 + 4 * s;
-            if (on(t, 0)) { if (get) dev_call(dev, f[0], &o.shader[s]); else dev_call(dev, f[0], o.shader[s]); }
-            for (UINT i = 0; i < 16; i++) if (on(t + 1, i)) dev_call(dev, f[1], i, 1u, &o.samplers[s][i]);
-            for (UINT i = 0; i < 128; i++) if (on(t + 2, i)) dev_call(dev, f[2], i, 1u, &o.srv[s][i]);
-            for (UINT i = 0; i < 14; i++) if (on(t + 3, i)) dev_call(dev, f[3], i, 1u, &o.cb[s][i]);
+            if (on(t, 0)) {
+                if (get) { tb->objs[0] = nullptr; dev_call(dev, f[0], &tb->objs[0]); o.shader[s] = tb->objs[0]; }
+                else dev_call(dev, f[0], o.shader[s]);
+            }
+            for (UINT i = 0; i < 16; i++) if (on(t + 1, i)) {
+                tb->objs[0] = get ? nullptr : o.samplers[s][i];
+                dev_call(dev, f[1], i, 1u, &tb->objs[0]);
+                if (get) o.samplers[s][i] = tb->objs[0];
+            }
+            for (UINT i = 0; i < 128; i++) if (on(t + 2, i)) {
+                tb->objs[0] = get ? nullptr : o.srv[s][i];
+                dev_call(dev, f[2], i, 1u, &tb->objs[0]);
+                if (get) o.srv[s][i] = tb->objs[0];
+            }
+            for (UINT i = 0; i < 14; i++) if (on(t + 3, i)) {
+                tb->objs[0] = get ? nullptr : o.cb[s][i];
+                dev_call(dev, f[3], i, 1u, &tb->objs[0]);
+                if (get) o.cb[s][i] = tb->objs[0];
+            }
         }
-        for (UINT i = 0; i < 16; i++)
-            if (on(17, i)) dev_call(dev, get ? 46 : 12, i, 1u, &o.vb[i], &vb_stride[i], &vb_off[i]);
-        if (on(18, 0)) { if (get) dev_call(dev, 47, &o.ib, &ib_fmt, &ib_off); else dev_call(dev, 13, o.ib, ib_fmt, ib_off); }
-        if (on(19, 0)) { if (get) dev_call(dev, 45, &o.il); else dev_call(dev, 11, o.il); }
-        if (on(20, 0)) { if (get) dev_call(dev, 50, &topology); else dev_call(dev, 18, topology); }
-        if (on(2, 0)) { if (get) dev_call(dev, 56, 8u, o.rtv, &o.dsv); else dev_call(dev, 24, 8u, o.rtv, o.dsv); }
-        if (on(3, 0)) { if (get) dev_call(dev, 58, &o.dss, &stencil_ref); else dev_call(dev, 26, o.dss, stencil_ref); }
-        if (on(4, 0)) { if (get) dev_call(dev, 57, &o.blend, blend_factor, &sample_mask); else dev_call(dev, 25, o.blend, blend_factor, sample_mask); }
+        for (UINT i = 0; i < 16; i++) if (on(17, i)) {
+            tb->objs[0] = get ? nullptr : o.vb[i];
+            tb->u0 = get ? 0u : vb_stride[i];
+            tb->u1 = get ? 0u : vb_off[i];
+            dev_call(dev, get ? 46 : 12, i, 1u, &tb->objs[0], &tb->u0, &tb->u1);
+            if (get) { o.vb[i] = tb->objs[0]; vb_stride[i] = tb->u0; vb_off[i] = tb->u1; }
+        }
+        if (on(18, 0)) {
+            if (get) {
+                tb->objs[0] = nullptr; tb->u0 = 0; tb->u1 = 0;
+                dev_call(dev, 47, &tb->objs[0], &tb->u0, &tb->u1);
+                o.ib = tb->objs[0]; ib_fmt = tb->u0; ib_off = tb->u1;
+            } else dev_call(dev, 13, o.ib, ib_fmt, ib_off);
+        }
+        if (on(19, 0)) {
+            if (get) { tb->objs[0] = nullptr; dev_call(dev, 45, &tb->objs[0]); o.il = tb->objs[0]; }
+            else dev_call(dev, 11, o.il);
+        }
+        if (on(20, 0)) {
+            if (get) { tb->u0 = 0; dev_call(dev, 50, &tb->u0); topology = tb->u0; }
+            else dev_call(dev, 18, topology);
+        }
+        if (on(2, 0)) {
+            if (get) {
+                memset(tb->objs, 0, sizeof(tb->objs));
+                tb->dsv = nullptr;
+                dev_call(dev, 56, 8u, tb->objs, &tb->dsv);
+                memcpy(o.rtv, tb->objs, sizeof(o.rtv));
+                o.dsv = tb->dsv;
+            } else {
+                memcpy(tb->objs, o.rtv, sizeof(o.rtv));
+                dev_call(dev, 24, 8u, tb->objs, o.dsv);
+            }
+        }
+        if (on(3, 0)) {
+            if (get) {
+                tb->objs[0] = nullptr; tb->u0 = 0;
+                dev_call(dev, 58, &tb->objs[0], &tb->u0);
+                o.dss = tb->objs[0]; stencil_ref = tb->u0;
+            } else dev_call(dev, 26, o.dss, stencil_ref);
+        }
+        if (on(4, 0)) {
+            if (get) {
+                tb->objs[0] = nullptr; memset(tb->bf, 0, sizeof(tb->bf)); tb->u0 = 0;
+                dev_call(dev, 57, &tb->objs[0], tb->bf, &tb->u0);
+                o.blend = tb->objs[0]; memcpy(blend_factor, tb->bf, sizeof(blend_factor)); sample_mask = tb->u0;
+            } else {
+                memcpy(tb->bf, blend_factor, sizeof(blend_factor));
+                dev_call(dev, 25, o.blend, tb->bf, sample_mask);
+            }
+        }
         if (on(21, 0)) {
-            if (get) { n_vp = 0; dev_call(dev, 61, &n_vp, (VP *)nullptr); if (n_vp > 16) n_vp = 16; dev_call(dev, 61, &n_vp, vp); }
-            else dev_call(dev, 30, n_vp, vp);
+            if (get) {
+                tb->u0 = 0;
+                dev_call(dev, 61, &tb->u0, (VP *)nullptr);
+                if (tb->u0 > 16) tb->u0 = 16;
+                memset(tb->vp, 0, sizeof(tb->vp));
+                dev_call(dev, 61, &tb->u0, tb->vp);
+                n_vp = tb->u0 > 16 ? 16 : tb->u0;
+                memcpy(vp, tb->vp, sizeof(vp));
+            } else {
+                memcpy(tb->vp, vp, sizeof(vp));
+                dev_call(dev, 30, n_vp, tb->vp);
+            }
         }
         if (on(22, 0)) {
-            if (get) { n_sc = 0; dev_call(dev, 62, &n_sc, (RC *)nullptr); if (n_sc > 16) n_sc = 16; dev_call(dev, 62, &n_sc, sc); }
-            else dev_call(dev, 31, n_sc, sc);
+            if (get) {
+                tb->u0 = 0;
+                dev_call(dev, 62, &tb->u0, (RC *)nullptr);
+                if (tb->u0 > 16) tb->u0 = 16;
+                memset(tb->sc, 0, sizeof(tb->sc));
+                dev_call(dev, 62, &tb->u0, tb->sc);
+                n_sc = tb->u0 > 16 ? 16 : tb->u0;
+                memcpy(sc, tb->sc, sizeof(sc));
+            } else {
+                memcpy(tb->sc, sc, sizeof(sc));
+                dev_call(dev, 31, n_sc, tb->sc);
+            }
         }
-        if (on(23, 0)) { if (get) dev_call(dev, 60, &o.rs); else dev_call(dev, 29, o.rs); }
-        if (on(1, 0)) { if (get) dev_call(dev, 59, 4u, o.so, so_off); else dev_call(dev, 27, 4u, o.so, so_off); }
-        if (on(24, 0)) { if (get) dev_call(dev, 53, &o.pred, &pred_value); else dev_call(dev, 21, o.pred, pred_value); }
+        if (on(23, 0)) {
+            if (get) { tb->objs[0] = nullptr; dev_call(dev, 60, &tb->objs[0]); o.rs = tb->objs[0]; }
+            else dev_call(dev, 29, o.rs);
+        }
+        if (on(1, 0)) {
+            if (get) {
+                memset(tb->objs, 0, 4 * sizeof(tt::IUnknown *));
+                memset(tb->so_off, 0, sizeof(tb->so_off));
+                dev_call(dev, 59, 4u, tb->objs, tb->so_off);
+                memcpy(o.so, tb->objs, sizeof(o.so));
+                memcpy(so_off, tb->so_off, sizeof(so_off));
+            } else {
+                memcpy(tb->objs, o.so, sizeof(o.so));
+                memcpy(tb->so_off, so_off, sizeof(so_off));
+                dev_call(dev, 27, 4u, tb->objs, tb->so_off);
+            }
+        }
+        if (on(24, 0)) {
+            if (get) {
+                tb->objs[0] = nullptr; tb->b0 = FALSE;
+                dev_call(dev, 53, &tb->objs[0], &tb->b0);
+                o.pred = tb->objs[0]; pred_value = tb->b0;
+            } else dev_call(dev, 21, o.pred, pred_value);
+        }
+        return S_OK;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D10StateBlock_ }); }
     HRESULT WINAPI Capture() override
@@ -494,16 +648,14 @@ struct StateBlock final : tt::Com<StateBlock, ID3D10StateBlock> {
         AddRef();
         refs.hold(static_cast<ID3D10StateBlock *>(this));
         release();
-        transfer(true);
-        return S_OK;
+        return transfer(true);
     }
     HRESULT WINAPI Apply() override
     {
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<ID3D10StateBlock *>(this));
-        transfer(false);
-        return S_OK;
+        return transfer(false);
     }
     HRESULT WINAPI ReleaseAllDeviceObjects() override
     {
@@ -515,11 +667,10 @@ struct StateBlock final : tt::Com<StateBlock, ID3D10StateBlock> {
     }
     HRESULT WINAPI GetDevice(tt::IUnknown **out) override
     {
-        if (!out || !user_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !zero_out(out)) return E_POINTER;
         tt::IUnknown *d = dev;
         if (!tt::com_addref_safe(d)) return E_FAIL;
-        if (!user_writable(out, sizeof(void *)) || !tt_probe_poke_copy(out, &d, sizeof(d))) {
+        if (!tt_probe_poke_copy(out, &d, sizeof(d))) {
             tt::com_release_safe(d);
             return E_POINTER;
         }
@@ -529,8 +680,8 @@ struct StateBlock final : tt::Com<StateBlock, ID3D10StateBlock> {
 }
 static WINAPI HRESULT tt_D3D10CreateStateBlock(tt::IUnknown *dev, D3D10_STATE_BLOCK_MASK_ *mask, ID3D10StateBlock **out)
 {
-    if (!out || !user_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
+    void *nullp = nullptr;
+    if (!out || !tt_poke_copy(out, &nullp, sizeof(nullp))) return E_POINTER;
     if (!dev || !tt_probe_com_slots(dev, {}, true) || !mask || !user_readable(mask, sizeof(D3D10_STATE_BLOCK_MASK_)))
         return E_INVALIDARG;
     D3D10_STATE_BLOCK_MASK_ local_mask;
@@ -567,8 +718,43 @@ static EffectVarImpl *invalid_var();
 static EffectPassImpl *invalid_pass();
 static EffectTechniqueImpl *invalid_technique();
 
+struct FxStr {
+    char *p = nullptr;
+    size_t n = 0;
+    FxStr() = default;
+    FxStr(FxStr &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    FxStr &operator=(FxStr &&o) noexcept { if (this != &o) { if (p) tt_heap_free(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; } return *this; }
+    FxStr(const FxStr &) = delete;
+    FxStr &operator=(const FxStr &) = delete;
+    ~FxStr() { if (p) tt_heap_free(p); }
+    void clear() noexcept { if (p) tt_heap_free(p); p = nullptr; n = 0; }
+    bool assign(const char *s, size_t len) noexcept
+    {
+        clear();
+        if (!len) return true;
+        if (len == SIZE_MAX) return false;
+        char *q = (char *)tt_heap_alloc(len + 1u, false);
+        if (!q) return false;
+        memcpy(q, s, len);
+        q[len] = 0;
+        p = q;
+        n = len;
+        return true;
+    }
+    bool assign(const char *s) noexcept { return assign(s, s ? strlen(s) : 0u); }
+    bool assign(const FxStr &o) noexcept { return assign(o.p, o.n); }
+    const char *c_str() const noexcept { return p ? p : d3d10_empty_str(); }
+    const char *data() const noexcept { return p ? p : d3d10_empty_str(); }
+    size_t size() const noexcept { return n; }
+    bool empty() const noexcept { return n == 0; }
+    bool operator==(const std::string &o) const noexcept { return n == o.size() && (!n || memcmp(p, o.data(), n) == 0); }
+    bool operator!=(const std::string &o) const noexcept { return !(*this == o); }
+    bool operator==(const FxStr &o) const noexcept { return n == o.n && (!n || memcmp(p, o.p, n) == 0); }
+    bool operator!=(const FxStr &o) const noexcept { return !(*this == o); }
+};
+
 struct TypeMember {
-    std::string name, semantic;
+    FxStr name, semantic;
     UINT offset = 0;
     EffectTypeImpl *type = nullptr;
 };
@@ -680,7 +866,7 @@ static INT fx_const_int(UINT ty, UINT v)
 struct EffectTypeImpl final : ID3D10EffectType_ {
     bool valid = false;
     bool has_data = false;
-    std::string type_name;
+    FxStr type_name;
     UINT cls = 0, ty = 0, raw_obj_type = 0, elements = 0, rows = 0, cols = 0;
     UINT packed_size = 0, unpacked_size = 0, stride = 0;
     std::vector<TypeMember> members;
@@ -689,18 +875,19 @@ struct EffectTypeImpl final : ID3D10EffectType_ {
     HRESULT WINAPI GetDesc(D3D10_EFFECT_TYPE_DESC_ *d) override
     {
         if (!valid) return E_FAIL;
-        if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
-        d->TypeName = type_name.c_str();
-        d->Class = cls;
-        d->Type = ty;
-        d->Elements = elements;
-        d->Members = (UINT)members.size();
-        d->Rows = rows;
-        d->Columns = cols;
-        d->PackedSize = packed_size;
-        d->UnpackedSize = unpacked_size;
-        d->Stride = stride;
-        return S_OK;
+        if (!d) return E_INVALIDARG;
+        D3D10_EFFECT_TYPE_DESC_ tmp{};
+        tmp.TypeName = type_name.c_str();
+        tmp.Class = cls;
+        tmp.Type = ty;
+        tmp.Elements = elements;
+        tmp.Members = (UINT)members.size();
+        tmp.Rows = rows;
+        tmp.Columns = cols;
+        tmp.PackedSize = packed_size;
+        tmp.UnpackedSize = unpacked_size;
+        tmp.Stride = stride;
+        return tt_probe_poke_copy(d, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     ID3D10EffectType_ *WINAPI GetMemberTypeByIndex(UINT i) override
     {
@@ -869,16 +1056,16 @@ struct FxBuf {
     size_t n = 0;
     FxBuf() = default;
     FxBuf(FxBuf &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
-    FxBuf &operator=(FxBuf &&o) noexcept { if (this != &o) { free(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; } return *this; }
+    FxBuf &operator=(FxBuf &&o) noexcept { if (this != &o) { if (p) tt_heap_free(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; } return *this; }
     FxBuf(const FxBuf &) = delete;
     FxBuf &operator=(const FxBuf &) = delete;
-    ~FxBuf() { free(p); }
-    void clear() { free(p); p = nullptr; n = 0; }
+    ~FxBuf() { if (p) tt_heap_free(p); }
+    void clear() { if (p) tt_heap_free(p); p = nullptr; n = 0; }
     bool alloc_zero(size_t sz)
     {
         clear();
         if (!sz) return true;
-        p = (BYTE *)calloc(1, sz);
+        p = (BYTE *)tt_heap_alloc(sz, true);
         if (!p) return false;
         n = sz;
         return true;
@@ -887,7 +1074,7 @@ struct FxBuf {
     {
         clear();
         if (!sz) return true;
-        p = (BYTE *)malloc(sz);
+        p = (BYTE *)tt_heap_alloc(sz, false);
         if (!p) return false;
         memcpy(p, src, sz);
         n = sz;
@@ -905,10 +1092,10 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
     EffectImpl *owner = nullptr;
     EffectVarImpl *parent_cb = nullptr;
     EffectTypeImpl *type = nullptr;
-    std::string name, semantic;
+    FxStr name, semantic;
     UINT flags = 0, buf_offset = 0, bind_point = 0;
     FxBuf data;                    /* backing store for cbuffer or standalone annotation */
-    std::vector<std::string> strings;
+    std::vector<FxStr> strings;
     UINT shader_base = 0;          /* starting index in EffectImpl::shaders */
     UINT state_base = 0;           /* starting index in EffectImpl's flat state array */
     EffectVarImpl *res_owner = nullptr; /* non-null for array-element views sharing parent's resources[] */
@@ -964,14 +1151,15 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
     HRESULT WINAPI GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *d) override
     {
         if (!valid) return E_FAIL;
-        if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
-        d->Name = name.c_str();
-        d->Semantic = semantic.empty() ? nullptr : semantic.c_str();
-        d->Flags = flags;
-        d->Annotations = (UINT)annotations.size();
-        d->BufferOffset = buf_offset;
-        d->ExplicitBindPoint = bind_point;
-        return S_OK;
+        if (!d) return E_INVALIDARG;
+        D3D10_EFFECT_VARIABLE_DESC_ tmp{};
+        tmp.Name = name.c_str();
+        tmp.Semantic = semantic.empty() ? nullptr : semantic.c_str();
+        tmp.Flags = flags;
+        tmp.Annotations = (UINT)annotations.size();
+        tmp.BufferOffset = buf_offset;
+        tmp.ExplicitBindPoint = bind_point;
+        return tt_probe_poke_copy(d, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT i) override { return (valid && i < annotations.size()) ? annotations[i] : invalid_var(); }
     ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *n) override
@@ -1047,7 +1235,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
         size_t avail = 0;
         BYTE *dst = storage(&avail);
         if (!dst || offset > avail || count > avail - offset) return E_INVALIDARG;
-        if (count) memcpy(dst + offset, src, count);
+        if (count && !tt_probe_peek_copy(dst + offset, src, count)) return E_INVALIDARG;
         touch();
         return S_OK;
     }
@@ -1058,7 +1246,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
         size_t avail = 0;
         BYTE *src = storage(&avail);
         if (!src || offset > avail || count > avail - offset) return E_INVALIDARG;
-        if (count) memcpy(dst, src + offset, count);
+        if (count && !tt_probe_poke_copy(dst, src + offset, count)) return E_INVALIDARG;
         return S_OK;
     }
 };
@@ -1102,7 +1290,7 @@ static UINT eval_idx_expr(const EffectImpl *fx, const EffectVarImpl *v, const Fx
 struct EffectPassImpl final : ID3D10EffectPass_ {
     bool valid = false;
     EffectImpl *owner = nullptr;
-    std::string name;
+    FxStr name;
     std::vector<EffectVarImpl *> annotations;
     bool has_shader[3] = {};            /* 0=VS, 1=GS, 2=PS */
     EffectVarImpl *shader_var[3] = {};
@@ -1142,10 +1330,11 @@ struct EffectPassImpl final : ID3D10EffectPass_ {
     HRESULT get_shader_desc(int stage, D3D10_PASS_SHADER_DESC_ *d)
     {
         if (!valid) return E_FAIL;
-        if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
-        d->pShaderVariable = shader_var[stage] ? &shader_var[stage]->shader_v : &invalid_var()->shader_v;
-        d->ShaderIndex = shader_var[stage] ? cur_shader_idx(stage) : 0;
-        return S_OK;
+        if (!d) return E_INVALIDARG;
+        D3D10_PASS_SHADER_DESC_ tmp{};
+        tmp.pShaderVariable = shader_var[stage] ? &shader_var[stage]->shader_v : &invalid_var()->shader_v;
+        tmp.ShaderIndex = shader_var[stage] ? cur_shader_idx(stage) : 0;
+        return tt_probe_poke_copy(d, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetVertexShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return get_shader_desc(0, d); }
     HRESULT WINAPI GetGeometryShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return get_shader_desc(1, d); }
@@ -1164,18 +1353,19 @@ struct EffectPassImpl final : ID3D10EffectPass_ {
 
 struct EffectTechniqueImpl final : ID3D10EffectTechnique_ {
     bool valid = false;
-    std::string name;
+    FxStr name;
     std::vector<EffectVarImpl *> annotations;
     std::vector<EffectPassImpl *> passes;
     BOOL WINAPI IsValid() override { return valid ? TRUE : FALSE; }
     HRESULT WINAPI GetDesc(D3D10_TECHNIQUE_DESC_ *d) override
     {
         if (!valid) return E_FAIL;
-        if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
-        d->Name = name.empty() ? nullptr : name.c_str();
-        d->Passes = (UINT)passes.size();
-        d->Annotations = (UINT)annotations.size();
-        return S_OK;
+        if (!d) return E_INVALIDARG;
+        D3D10_TECHNIQUE_DESC_ tmp{};
+        tmp.Name = name.empty() ? nullptr : name.c_str();
+        tmp.Passes = (UINT)passes.size();
+        tmp.Annotations = (UINT)annotations.size();
+        return tt_probe_poke_copy(d, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT i) override { return (valid && i < annotations.size()) ? annotations[i] : invalid_var(); }
     ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *n) override
@@ -1221,9 +1411,9 @@ struct FxRdefBind {
 
 struct FxShaderEntry {
     FxBuf blob;
-    std::vector<BYTE> input_sig_blob;
+    FxBuf input_sig_blob;
     std::vector<FxRdefBind> rdef_binds;
-    std::string so_decl;
+    FxStr so_decl;
     UINT ty_code = 0; /* 15=PS, 16=VS, 21=GS */
     UINT num_isgn = 0, num_osgn = 0;
     bool is_inline = false;
@@ -1347,16 +1537,20 @@ struct EffectImpl final : ID3D10Effect_ {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !user_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !zero_out(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !user_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID giid{};
+        if (!piid || !tt_probe_peek_copy(&giid, piid, sizeof(giid))) return E_INVALIDARG;
         /* Real Windows d3d10.dll returns E_NOINTERFACE for IID_IUnknown and IID_ID3D10Effect on both
          * ID3D10Effect and ID3D10EffectPool, and S_OK for IID_ID3D10EffectPool (effect.c:6846-6957). */
-        if (*piid == IID_ID3D10EffectPool_) {
+        if (giid == IID_ID3D10EffectPool_) {
+            void *res = is_pool ? (void *)static_cast<ID3D10EffectPool_ *>(&pool_v)
+                                : (void *)static_cast<ID3D10Effect_ *>(this);
             AddRef();
-            *out = is_pool ? (void *)static_cast<ID3D10EffectPool_ *>(&pool_v)
-                           : (void *)static_cast<ID3D10Effect_ *>(this);
+            if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
+                Release();
+                return E_POINTER;
+            }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -1365,11 +1559,10 @@ struct EffectImpl final : ID3D10Effect_ {
     BOOL WINAPI IsPool() override { return is_pool ? TRUE : FALSE; }
     HRESULT WINAPI GetDevice(void **out) override
     {
-        if (!out || !user_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
+        if (!out || !zero_out(out)) return E_INVALIDARG;
         tt::IUnknown *d = dev;
         if (d && !tt::com_addref_safe(d)) return E_FAIL;
-        if (!user_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &d, sizeof(d))) {
+        if (!tt_probe_poke_copy(out, &d, sizeof(d))) {
             if (d) tt::com_release_safe(d);
             return E_INVALIDARG;
         }
@@ -1377,14 +1570,15 @@ struct EffectImpl final : ID3D10Effect_ {
     }
     HRESULT WINAPI GetDesc(D3D10_EFFECT_DESC_ *d) override
     {
-        if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
-        d->IsChildEffect = is_child ? TRUE : FALSE;
-        d->ConstantBuffers = (UINT)cbuffers.size() - shared_cbs;
-        d->SharedConstantBuffers = shared_cbs;
-        d->GlobalVariables = (UINT)globals.size() - shared_vars;
-        d->SharedGlobalVariables = shared_vars;
-        d->Techniques = (UINT)all_techs.size();
-        return S_OK;
+        if (!d) return E_INVALIDARG;
+        D3D10_EFFECT_DESC_ tmp{};
+        tmp.IsChildEffect = is_child ? TRUE : FALSE;
+        tmp.ConstantBuffers = (UINT)cbuffers.size() - shared_cbs;
+        tmp.SharedConstantBuffers = shared_cbs;
+        tmp.GlobalVariables = (UINT)globals.size() - shared_vars;
+        tmp.SharedGlobalVariables = shared_vars;
+        tmp.Techniques = (UINT)all_techs.size();
+        return tt_probe_poke_copy(d, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     ID3D10EffectConstantBuffer_ *WINAPI GetConstantBufferByIndex(UINT i) override { return i < cbuffers.size() ? &cbuffers[i]->cb_v : &invalid_var()->cb_v; }
     ID3D10EffectConstantBuffer_ *WINAPI GetConstantBufferByName(const char *n) override
@@ -1449,19 +1643,21 @@ HRESULT WINAPI CbView::SetConstantBuffer(void *buf)
 HRESULT WINAPI CbView::GetConstantBuffer(void **buf)
 {
     if (!ok || !v->valid) return E_FAIL;
-    if (!buf || !user_writable(buf, sizeof(*buf))) return E_INVALIDARG;
-    *buf = nullptr;
+    if (!buf || !tt_poke(buf, (void *)nullptr)) return E_INVALIDARG;
     if (v->is_tbuffer) return D3DERR_INVALIDCALL_;
     tt::CallRefs refs;
     if (v->owner) { v->owner->AddRef(); refs.hold(static_cast<ID3D10Effect_ *>(v->owner)); }
     if (!v->d3d_buf && v->owner && v->owner->dev && v->type) {
         if (v->type->unpacked_size > UINT32_MAX - 15u) return E_OUTOFMEMORY;
-        D3D10_BUFFER_DESC_ bd{};
-        bd.ByteWidth = std::max<UINT>(16u, (v->type->unpacked_size + 15u) & ~15u);
-        bd.Usage = 0; /* D3D10_USAGE_DEFAULT */
-        bd.BindFlags = 4; /* D3D10_BIND_CONSTANT_BUFFER */
-        void *nb = nullptr;
-        HRESULT hr = dev_call_r<HRESULT>(v->owner->dev, 71 /* CreateBuffer */, (const D3D10_BUFFER_DESC_ *)&bd, (const void *)nullptr, &nb);
+        struct CreateBufScratch { D3D10_BUFFER_DESC_ bd; void *nb; };
+        LowScratch<CreateBufScratch> cs;
+        if (!cs) return E_OUTOFMEMORY;
+        cs->bd.ByteWidth = std::max<UINT>(16u, (v->type->unpacked_size + 15u) & ~15u);
+        cs->bd.Usage = 0; /* D3D10_USAGE_DEFAULT */
+        cs->bd.BindFlags = 4; /* D3D10_BIND_CONSTANT_BUFFER */
+        cs->nb = nullptr;
+        HRESULT hr = dev_call_r<HRESULT>(v->owner->dev, 71 /* CreateBuffer */, (const D3D10_BUFFER_DESC_ *)&cs->bd, (const void *)nullptr, &cs->nb);
+        void *nb = cs->nb;
         if (hr < 0 || !nb) return hr < 0 ? hr : E_FAIL;
         void *prev = v->d3d_buf;
         v->d3d_buf = nb;
@@ -1494,8 +1690,7 @@ HRESULT WINAPI CbView::SetTextureBuffer(void *srv)
 HRESULT WINAPI CbView::GetTextureBuffer(void **srv)
 {
     if (!ok || !v->valid) return E_FAIL;
-    if (!srv || !user_writable(srv, sizeof(*srv))) return E_INVALIDARG;
-    *srv = nullptr;
+    if (!srv || !tt_poke(srv, (void *)nullptr)) return E_INVALIDARG;
     if (!v->is_tbuffer) return D3DERR_INVALIDCALL_;
     void *p = v->d3d_tbuf;
     if (!p) return E_FAIL;
@@ -1560,7 +1755,10 @@ static HRESULT fx_vec_xfer(EffectVarImpl *v, bool ok, void *d, UINT caller_ty, U
     if (!tt::checked_add((size_t)off, (size_t)(n - 1u), &last_idx)) return E_INVALIDARG;
     if (elem_bytes > avail || last_idx > (avail - elem_bytes) / stride) return E_INVALIDARG;
     if (write ? !user_readable(d, caller_bytes) : !user_writable(d, caller_bytes)) return E_INVALIDARG;
-    BYTE *cbuf = (BYTE *)d;
+    tt::guest_array<BYTE, 256> staged(caller_bytes);
+    if (!staged.p) return E_OUTOFMEMORY;
+    if (write && !tt_peek_copy(staged.p, d, caller_bytes)) return E_INVALIDARG;
+    BYTE *cbuf = staged.p;
     for (UINT i = 0; i < n; i++) {
         size_t eoff = ((size_t)off + (size_t)i) * stride;
         for (UINT c = 0; c < comps; c++) {
@@ -1570,6 +1768,7 @@ static HRESULT fx_vec_xfer(EffectVarImpl *v, bool ok, void *d, UINT caller_ty, U
             else fx_write_elem(celem, caller_ty, elem, v->type->ty);
         }
     }
+    if (!write && !tt_poke_copy(d, staged.p, caller_bytes)) return E_INVALIDARG;
     if (write) v->touch();
     return S_OK;
 }
@@ -1598,18 +1797,35 @@ static HRESULT fx_matrix_xfer(EffectVarImpl *v, bool ok, float *d, UINT off, UIN
         !tt::checked_mul(caller_floats, 4u, &caller_bytes))
         return E_INVALIDARG;
     if (write ? !user_readable(d, caller_bytes) : !user_writable(d, caller_bytes)) return E_INVALIDARG;
+    if (write) {
+        tt::guest_array<uint32_t, 64> staged(caller_floats);
+        if (!staged.p) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(staged.p, d, caller_bytes)) return E_INVALIDARG;
+        for (UINT k = 0; k < n; k++) {
+            size_t eoff = ((size_t)off + (size_t)k) * elem_stride;
+            for (UINT r = 0; r < rows; r++) {
+                for (UINT c = 0; c < cols; c++) {
+                    size_t cell = eoff + (row_major ? ((size_t)r * 16u + (size_t)c * 4u) : ((size_t)c * 16u + (size_t)r * 4u));
+                    size_t fi = (size_t)k * 16u + (transpose ? ((size_t)c * 4u + r) : ((size_t)r * 4u + c));
+                    memcpy(base + cell, &staged.p[fi], 4);
+                }
+            }
+        }
+        v->touch();
+        return S_OK;
+    }
     for (UINT k = 0; k < n; k++) {
         size_t eoff = ((size_t)off + (size_t)k) * elem_stride;
         for (UINT r = 0; r < rows; r++) {
             for (UINT c = 0; c < cols; c++) {
                 size_t cell = eoff + (row_major ? ((size_t)r * 16u + (size_t)c * 4u) : ((size_t)c * 16u + (size_t)r * 4u));
                 size_t fi = (size_t)k * 16u + (transpose ? ((size_t)c * 4u + r) : ((size_t)r * 4u + c));
-                if (write) memcpy(base + cell, &d[fi], 4);
-                else memcpy(&d[fi], base + cell, 4);
+                uint32_t bits = 0;
+                memcpy(&bits, base + cell, 4);
+                if (!tt_poke((uint32_t *)&d[fi], bits)) return E_INVALIDARG;
             }
         }
     }
-    if (write) v->touch();
     return S_OK;
 }
 
@@ -1651,17 +1867,20 @@ HRESULT WINAPI MatrixView::GetMatrixTransposeArray(float *d, UINT off, UINT n) {
 HRESULT WINAPI StringView::GetString(const char **str)
 {
     if (!ok || !v->valid) return E_FAIL;
-    if (!str || !user_writable(str, sizeof(*str))) return E_INVALIDARG;
-    *str = v->strings.empty() ? "" : v->strings[0].c_str();
-    return S_OK;
+    if (!str) return E_INVALIDARG;
+    const char *s = v->strings.empty() ? d3d10_empty_str() : v->strings[0].c_str();
+    return tt_poke_copy(str, &s, sizeof(s)) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI StringView::GetStringArray(const char **strs, UINT off, UINT n)
 {
     if (!ok || !v->valid) return E_FAIL;
     if (!strs || (n && (n > SIZE_MAX / sizeof(*strs) || !user_writable(strs, (size_t)n * sizeof(*strs))))) return E_INVALIDARG;
     if (off > v->strings.size() || n > v->strings.size() - off) return E_INVALIDARG;
-    for (UINT i = 0; i < n; i++) strs[i] = v->strings[off + i].c_str();
-    return S_OK;
+    if (!n) return S_OK;
+    tt::guest_array<const char *, 32> staged(n);
+    if (!staged.p) return E_OUTOFMEMORY;
+    for (UINT i = 0; i < n; i++) staged.p[i] = v->strings[off + i].c_str();
+    return tt_poke_copy(strs, staged.p, (size_t)n * sizeof(*strs)) ? S_OK : E_INVALIDARG;
 }
 static HRESULT ensure_res_arr(EffectVarImpl *v)
 {
@@ -1842,8 +2061,7 @@ static void build_shader_sig_cache(FxShaderEntry &se)
         memcpy(&se.num_isgn, ic, 4);
         /* Build minimal 1-chunk DXBC container holding only ISGN (matches Win11 IAInputSignatureSize == 88 for 1 entry). */
         UINT total_sz = 36u + 8u + icsz;
-        if (tt::try_vec_grow(se.input_sig_blob, total_sz)) {
-            se.input_sig_blob.assign(total_sz, 0);
+        if (se.input_sig_blob.alloc_zero(total_sz)) {
             BYTE *p = se.input_sig_blob.data();
             memcpy(p + 0, "DXBC", 4);
             UINT ver = 1u, nchunks = 1u, off0 = 36u;
@@ -1908,57 +2126,58 @@ HRESULT WINAPI ShaderView::GetOutputSignatureElementDesc(UINT idx, UINT elem, vo
 HRESULT WINAPI ShaderView::GetShaderDesc(UINT idx, D3D10_EFFECT_SHADER_DESC_ *d)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
-    if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
-    memset(d, 0, sizeof(*d));
+    D3D10_EFFECT_SHADER_DESC_ tmp{};
+    if (!d || !tt_poke_copy(d, &tmp, sizeof(tmp))) return E_INVALIDARG;
     if (v->shader_base == 0xffffffffu) {
         if (idx != 0) return E_INVALIDARG;
-        d->IsInline = TRUE;
-        return S_OK;
+        tmp.IsInline = TRUE;
+        return tt_poke_copy(d, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     uint64_t pos = (uint64_t)v->shader_base + idx;
     if (pos >= v->owner->shaders.size()) return E_INVALIDARG;
     const auto &se = v->owner->shaders[(size_t)pos];
-    d->IsInline = se.is_inline ? TRUE : FALSE;
-    if (!se.so_decl.empty()) d->SODecl = se.so_decl.c_str();
+    tmp.IsInline = se.is_inline ? TRUE : FALSE;
+    if (!se.so_decl.empty()) tmp.SODecl = se.so_decl.c_str();
     if (!se.blob.empty()) {
-        d->pBytecode = se.blob.data();
-        d->BytecodeLength = (UINT)se.blob.size();
+        tmp.pBytecode = se.blob.data();
+        tmp.BytecodeLength = (UINT)se.blob.size();
     }
-    if (!se.input_sig_blob.empty()) d->pInputSignature = se.input_sig_blob.data();
-    d->NumInputSignatureEntries = se.num_isgn;
-    d->NumOutputSignatureEntries = se.num_osgn;
-    return S_OK;
+    if (!se.input_sig_blob.empty()) tmp.pInputSignature = se.input_sig_blob.data();
+    tmp.NumInputSignatureEntries = se.num_isgn;
+    tmp.NumOutputSignatureEntries = se.num_osgn;
+    return tt_poke_copy(d, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
 }
 struct D3D10_SO_DECLARATION_ENTRY_ { const char *SemanticName; UINT SemanticIndex; BYTE StartComponent, ComponentCount, OutputSlot; };
 static_assert(sizeof(D3D10_SO_DECLARATION_ENTRY_) == (sizeof(void *) == 8 ? 16u : 12u), "D3D10_SO_DECLARATION_ENTRY layout");
 /* ConstructGSWithSO's declaration ("[slot:]SEMANTIC[index][.mask]; ..." with "$SKIP" gaps, as fxc
  * writes it) into entries; 'names' owns the strings. false: malformed (the device would refuse it too). */
-static bool parse_so_decl(const std::string &decl, std::vector<std::string> &names, std::vector<D3D10_SO_DECLARATION_ENTRY_> &ents)
+static bool parse_so_decl(std::string_view decl, std::vector<std::string> &names, std::vector<bool> &skip, std::vector<D3D10_SO_DECLARATION_ENTRY_> &ents)
 {
-    std::vector<bool> skip;
     size_t i = 0;
     while (i <= decl.size()) {
         size_t e = decl.find(';', i);
-        if (e == std::string::npos) e = decl.size();
-        std::string t = decl.substr(i, e - i);
+        if (e == std::string_view::npos) e = decl.size();
+        std::string_view t = decl.substr(i, e - i);
         i = e + 1;
         size_t b = t.find_first_not_of(" \t\r\n"), z = t.find_last_not_of(" \t\r\n");
-        if (b == std::string::npos) continue;
+        if (b == std::string_view::npos) continue;
         t = t.substr(b, z - b + 1);
         if (ents.size() >= 64u /* D3D10_SO_SINGLE_BUFFER_COMPONENT_LIMIT */) return false;
         D3D10_SO_DECLARATION_ENTRY_ en{};
         if (t.size() > 2 && t[0] >= '0' && t[0] <= '3' && t[1] == ':') { en.OutputSlot = (BYTE)(t[0] - '0'); t = t.substr(2); }
         size_t dot = t.find('.');
-        std::string nm = t.substr(0, dot), mask = dot == std::string::npos ? std::string() : t.substr(dot + 1);
-        size_t d = nm.size();
-        while (d > 0 && nm[d - 1] >= '0' && nm[d - 1] <= '9') d--;
-        if (d == 0 || nm.size() - d > 9) return false;
-        for (size_t k = d; k < nm.size(); k++) en.SemanticIndex = en.SemanticIndex * 10u + (UINT)(nm[k] - '0');
-        nm.resize(d);
+        std::string_view nm_v = t.substr(0, dot), mask = dot == std::string_view::npos ? std::string_view() : t.substr(dot + 1);
+        size_t d = nm_v.size();
+        while (d > 0 && nm_v[d - 1] >= '0' && nm_v[d - 1] <= '9') d--;
+        if (d == 0 || nm_v.size() - d > 9) return false;
+        for (size_t k = d; k < nm_v.size(); k++) en.SemanticIndex = en.SemanticIndex * 10u + (UINT)(nm_v[k] - '0');
+        std::string nm;
+        if (!tt::try_str_reserve(nm, d)) return false;
+        nm.assign(nm_v.data(), d);
         bool is_skip = strcasecmp(nm.c_str(), "$SKIP") == 0;
         en.StartComponent = 0;
         en.ComponentCount = 4;
-        if (dot != std::string::npos) {
+        if (dot != std::string_view::npos) {
             if (mask.empty() || mask.size() > 4) return false;
             static const char xyzw[] = "xyzw", rgba[] = "rgba";
             for (size_t k = 0; k < mask.size(); k++) {
@@ -1971,12 +2190,11 @@ static bool parse_so_decl(const std::string &decl, std::vector<std::string> &nam
             }
             en.ComponentCount = (BYTE)mask.size();
         }
-        if (!tt::try_vec_grow(names, names.size() + 1u) || !tt::try_vec_grow(ents, ents.size() + 1u)) return false;
+        if (!tt::try_vec_grow(names, names.size() + 1u) || !tt::try_vec_grow(skip, skip.size() + 1u) || !tt::try_vec_grow(ents, ents.size() + 1u)) return false;
         names.push_back(is_skip ? std::string() : std::move(nm));
         skip.push_back(is_skip);
         ents.push_back(en);
     }
-    for (size_t k = 0; k < ents.size(); k++) ents[k].SemanticName = skip[k] ? nullptr : names[k].c_str();
     return !ents.empty();
 }
 static HRESULT create_shader_entry(tt::IUnknown *dev, FxShaderEntry &se)
@@ -1988,16 +2206,52 @@ static HRESULT create_shader_entry(tt::IUnknown *dev, FxShaderEntry &se)
     HRESULT hr;
     if (se.ty_code == 21 && !se.so_decl.empty()) {   /* ConstructGSWithSO: the GS (or a pass-through VS) streams out */
         std::vector<std::string> names;
+        std::vector<bool> skip;
         std::vector<D3D10_SO_DECLARATION_ENTRY_> ents;
-        if (!parse_so_decl(se.so_decl, names, ents)) return E_INVALIDARG;
+        if (!parse_so_decl(std::string_view(se.so_decl.data(), se.so_decl.size()), names, skip, ents)) return E_INVALIDARG;
         UINT stride = 0;
-        for (const auto &en : ents) if (en.OutputSlot == 0) stride += en.ComponentCount * 4u;
+        size_t str_bytes = 0;
+        for (size_t k = 0; k < ents.size(); k++) {
+            if (ents[k].OutputSlot == 0) stride += ents[k].ComponentCount * 4u;
+            if (!skip[k]) {
+                if (!tt::checked_add(str_bytes, names[k].size() + 1u, &str_bytes)) return E_OUTOFMEMORY;
+            }
+        }
+        size_t ents_off = sizeof(void *) < alignof(D3D10_SO_DECLARATION_ENTRY_) ? alignof(D3D10_SO_DECLARATION_ENTRY_) : sizeof(void *);
+        size_t ents_bytes = 0, total_bytes = 0;
+        if (!tt::checked_mul(ents.size(), sizeof(D3D10_SO_DECLARATION_ENTRY_), &ents_bytes) ||
+            !tt::checked_add(ents_off, ents_bytes, &total_bytes) ||
+            !tt::checked_add(total_bytes, str_bytes, &total_bytes))
+            return E_OUTOFMEMORY;
+        BYTE *low = (BYTE *)tt_heap_alloc(total_bytes, true);
+        if (!low) return E_OUTOFMEMORY;
+        tt::UnwindUndo low_undo(low, d3d10_heap_free);
+        void **low_sh = (void **)low;
+        auto *low_ents = (D3D10_SO_DECLARATION_ENTRY_ *)(low + ents_off);
+        char *low_str = (char *)(low + ents_off + ents_bytes);
+        for (size_t k = 0; k < ents.size(); k++) {
+            low_ents[k] = ents[k];
+            if (skip[k]) {
+                low_ents[k].SemanticName = nullptr;
+            } else {
+                memcpy(low_str, names[k].c_str(), names[k].size() + 1u);
+                low_ents[k].SemanticName = low_str;
+                low_str += names[k].size() + 1u;
+            }
+        }
         hr = dev_call_r<HRESULT>(dev, 81 /* CreateGeometryShaderWithStreamOutput */,
-            (const void *)se.blob.data(), (SIZE_T)se.blob.size(), (const D3D10_SO_DECLARATION_ENTRY_ *)ents.data(),
-            (UINT)ents.size(), stride, &sh);
+            (const void *)se.blob.data(), (SIZE_T)se.blob.size(), (const D3D10_SO_DECLARATION_ENTRY_ *)low_ents,
+            (UINT)ents.size(), stride, low_sh);
+        sh = *low_sh;
+        low_undo.end();
+        tt_heap_free(low);
     } else {
+        LowScratch<void *> low_sh;
+        if (!low_sh) return E_OUTOFMEMORY;
+        *low_sh.p = nullptr;
         hr = dev_call_r<HRESULT>(dev, create_slot,
-            (const void *)se.blob.data(), (SIZE_T)se.blob.size(), &sh);
+            (const void *)se.blob.data(), (SIZE_T)se.blob.size(), low_sh.p);
+        sh = *low_sh.p;
     }
     if (FAILED(hr) || !sh) return FAILED(hr) ? hr : E_FAIL;
     void *prev = se.d3d_shader;
@@ -2009,8 +2263,8 @@ static HRESULT create_shader_entry(tt::IUnknown *dev, FxShaderEntry &se)
 static HRESULT get_or_create_shader(EffectVarImpl *v, UINT idx, UINT expect_ty, void **out)
 {
     if (!v || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !user_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
+    void *nullp = nullptr;
+    if (!out || !tt_poke_copy(out, &nullp, sizeof(nullp))) return E_INVALIDARG;
     if (v->shader_base == 0xffffffffu) {
         if (idx != 0) return E_INVALIDARG;
         if (v->type && v->type->ty != expect_ty) return D3DERR_INVALIDCALL_;
@@ -2467,14 +2721,12 @@ HRESULT WINAPI BlendView::GetBackingStore(UINT idx, void *out)
     dst.SrcBlendAlpha = src.RenderTarget[0].SrcBlendAlpha;
     dst.DestBlendAlpha = src.RenderTarget[0].DestBlendAlpha;
     dst.BlendOpAlpha = src.RenderTarget[0].BlendOpAlpha;
-    memcpy(out, &dst, sizeof(dst));
-    return S_OK;
+    return tt_poke_copy(out, &dst, sizeof(dst)) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI BlendView::GetBlendState(UINT idx, void **out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !user_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
+    if (!out || !tt_poke(out, (void *)nullptr)) return E_INVALIDARG;
     EffectImpl *owner = v->owner;
     uint64_t pos64 = (uint64_t)v->state_base + idx;
     if (pos64 >= owner->blend_descs.size()) return E_INVALIDARG;
@@ -2500,7 +2752,9 @@ HRESULT WINAPI BlendView::GetBlendState(UINT idx, void **out)
     }
     if (!owner->d3d_blend_states[pos]) {
         if (!owner->dev) return E_FAIL;
-        void *bs = nullptr;
+        struct BlendScratch { D3D10_BLEND_DESC1_ d1; D3D10_BLEND_DESC_ d0; void *bs; };
+        LowScratch<BlendScratch> ls;
+        if (!ls) return E_OUTOFMEMORY;
         tt::IUnknown *dev1 = nullptr;
         HRESULT hr = E_FAIL;
         HRESULT qhr = E_NOINTERFACE;
@@ -2515,13 +2769,16 @@ HRESULT WINAPI BlendView::GetBlendState(UINT idx, void **out)
         }
         if (SUCCEEDED(qhr) && dev1) {
             refs.hold(dev1, d3d10_release_guest_unk);
-            hr = dev_call_r<HRESULT>(dev1, 99 /* CreateBlendState1 */, (const void *)&cur, &bs);
+            ls->d1 = cur;
+            ls->bs = nullptr;
+            hr = dev_call_r<HRESULT>(dev1, 99 /* CreateBlendState1 */, (const void *)&ls->d1, &ls->bs);
             refs.undo(dev1);
         } else {
-            D3D10_BLEND_DESC_ d0{};
-            GetBackingStore(idx, &d0);
-            hr = dev_call_r<HRESULT>(owner->dev, 83 /* CreateBlendState */, (const void *)&d0, &bs);
+            GetBackingStore(idx, &ls->d0);
+            ls->bs = nullptr;
+            hr = dev_call_r<HRESULT>(owner->dev, 83 /* CreateBlendState */, (const void *)&ls->d0, &ls->bs);
         }
+        void *bs = ls->bs;
         if (FAILED(hr) || !bs) return FAILED(hr) ? hr : E_FAIL;
         void *prev = owner->d3d_blend_states[pos];
         owner->d3d_blend_states[pos] = bs;
@@ -2541,8 +2798,8 @@ static HRESULT get_simple_state(EffectVarImpl *v, UINT idx, std::vector<Desc> &d
                                 std::vector<void *> &cache, unsigned slot, void **out)
 {
     if (!v || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !user_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
+    void *nullp = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &nullp, sizeof(nullp))) return E_INVALIDARG;
     EffectImpl *owner = v->owner;
     uint64_t pos64 = (uint64_t)v->state_base + idx;
     if (pos64 >= descs.size()) return E_INVALIDARG;
@@ -2567,9 +2824,13 @@ static HRESULT get_simple_state(EffectVarImpl *v, UINT idx, std::vector<Desc> &d
     }
     if (!cache[pos]) {
         if (!owner->dev) return E_FAIL;
-        Desc local_desc = descs[pos];
-        void *obj = nullptr;
-        HRESULT hr = dev_call_r<HRESULT>(owner->dev, slot, (const void *)&local_desc, &obj);
+        struct StateScratch { Desc d; void *obj; };
+        LowScratch<StateScratch> ls;
+        if (!ls) return E_OUTOFMEMORY;
+        ls->d = descs[pos];
+        ls->obj = nullptr;
+        HRESULT hr = dev_call_r<HRESULT>(owner->dev, slot, (const void *)&ls->d, &ls->obj);
+        void *obj = ls->obj;
         if (FAILED(hr) || !obj) return FAILED(hr) ? hr : E_FAIL;
         void *prev = cache[pos];
         cache[pos] = obj;
@@ -2577,7 +2838,7 @@ static HRESULT get_simple_state(EffectVarImpl *v, UINT idx, std::vector<Desc> &d
     }
     void *p = cache[pos];
     if (!p || !tt::com_addref_safe((tt::IUnknown *)p)) return E_FAIL;
-    if (!user_writable(out, sizeof(*out)) || !tt_poke_copy(out, &p, sizeof(p))) {
+    if (!tt_probe_poke_copy(out, &p, sizeof(p))) {
         tt::com_release_safe((tt::IUnknown *)p);
         return E_INVALIDARG;
     }
@@ -2592,8 +2853,7 @@ HRESULT WINAPI DsView::GetBackingStore(UINT idx, void *out)
     size_t pos = (size_t)pos64;
     D3D10_DEPTH_STENCIL_DESC_ ds = v->owner->ds_descs[pos];
     apply_ds_dyn(v->owner, pos, ds);
-    memcpy(out, &ds, sizeof(ds));
-    return S_OK;
+    return tt_poke_copy(out, &ds, sizeof(ds)) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI DsView::GetDepthStencilState(UINT idx, void **out)
 {
@@ -2608,8 +2868,7 @@ HRESULT WINAPI RsView::GetBackingStore(UINT idx, void *out)
     size_t pos = (size_t)pos64;
     D3D10_RASTERIZER_DESC_ rs = v->owner->rs_descs[pos];
     apply_rs_dyn(v->owner, pos, rs);
-    memcpy(out, &rs, sizeof(rs));
-    return S_OK;
+    return tt_poke_copy(out, &rs, sizeof(rs)) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI RsView::GetRasterizerState(UINT idx, void **out)
 {
@@ -2624,8 +2883,7 @@ HRESULT WINAPI SamplerView::GetBackingStore(UINT idx, void *out)
     size_t pos = (size_t)pos64;
     D3D10_SAMPLER_DESC_ ss = v->owner->sampler_descs[pos];
     apply_sampler_dyn(v->owner, pos, ss);
-    memcpy(out, &ss, sizeof(ss));
-    return S_OK;
+    return tt_poke_copy(out, &ss, sizeof(ss)) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI SamplerView::GetSampler(UINT idx, void **out)
 {
@@ -2634,21 +2892,21 @@ HRESULT WINAPI SamplerView::GetSampler(UINT idx, void **out)
 HRESULT WINAPI EffectPassImpl::GetDesc(D3D10_PASS_DESC_ *d)
 {
     if (!valid) return E_FAIL;
-    if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
-    memset(d, 0, sizeof(*d));
-    d->Name = name.empty() ? nullptr : name.c_str();
-    d->Annotations = (UINT)annotations.size();
-    eval_numeric(d->StencilRef, d->SampleMask, d->BlendFactor);
+    if (!d) return E_INVALIDARG;
+    D3D10_PASS_DESC_ tmp{};
+    tmp.Name = name.empty() ? nullptr : name.c_str();
+    tmp.Annotations = (UINT)annotations.size();
+    eval_numeric(tmp.StencilRef, tmp.SampleMask, tmp.BlendFactor);
     if (shader_var[0] && shader_var[0]->owner && shader_var[0]->shader_base != 0xffffffffu) {
         auto *so = shader_var[0]->owner;
         uint64_t pos = (uint64_t)shader_var[0]->shader_base + cur_shader_idx(0);
         if (pos < so->shaders.size() && !so->shaders[(size_t)pos].input_sig_blob.empty()) {
             const auto &sb = so->shaders[(size_t)pos].input_sig_blob;
-            d->pIAInputSignature = (BYTE *)sb.data();
-            d->IAInputSignatureSize = sb.size();
+            tmp.pIAInputSignature = (BYTE *)sb.data();
+            tmp.IAInputSignatureSize = sb.size();
         }
     }
-    return S_OK;
+    return tt_poke_copy(d, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
 }
 /* Set*() only writes the cbuffer's backing store; Apply copies it to the GPU buffer once per change.
  * A constant buffer updates only whole (no box), so an app buffer (SetConstantBuffer) larger than the
@@ -2656,9 +2914,10 @@ HRESULT WINAPI EffectPassImpl::GetDesc(D3D10_PASS_DESC_ *d)
 static void upload_cb(tt::IUnknown *dev, EffectVarImpl *cb, void *buf)
 {
     if (cb->user_managed || !cb->dirty) return;
-    D3D10_BUFFER_DESC_ bd{};
-    dev_call((tt::IUnknown *)buf, 12 /* ID3D10Buffer::GetDesc */, &bd);
-    if (bd.Usage != 0 /* DEFAULT */ || bd.ByteWidth > cb->data.size()) return;
+    LowScratch<D3D10_BUFFER_DESC_> bd;
+    if (!bd) return;
+    dev_call((tt::IUnknown *)buf, 12 /* ID3D10Buffer::GetDesc */, bd.p);
+    if (bd->Usage != 0 /* DEFAULT */ || bd->ByteWidth > cb->data.size()) return;
     dev_call(dev, 34 /* UpdateSubresource */, buf, 0u, (const void *)nullptr, (const void *)cb->data.data(), 0u, 0u);
     cb->dirty = false;
 }
@@ -2710,6 +2969,9 @@ HRESULT WINAPI EffectPassImpl::Apply(UINT)
     static constexpr unsigned set_srv[3] = { 19, 22, 4 };
     static constexpr unsigned set_cb[3]  = { 3, 16, 10 };
     static constexpr UINT expect_tys[3] = { 16, 21, 15 };
+    struct ApplyScratch { void *objs[128]; float bf[4]; };
+    LowScratch<ApplyScratch> as;
+    if (!as) return E_OUTOFMEMORY;
     for (int st = 0; st < 3; st++) {
         if (!has_shader[st]) continue;
         UINT sidx = cur_shader_idx(st);
@@ -2731,7 +2993,8 @@ HRESULT WINAPI EffectPassImpl::Apply(UINT)
                     if (SUCCEEDED(cb->cb_v.GetConstantBuffer(&buf)) && buf) {
                         refs.hold(buf, d3d10_release_guest_unk);
                         upload_cb(owner->dev, cb, buf);
-                        dev_call(owner->dev, set_cb[st], rb.bpt, 1u, &buf);
+                        as->objs[0] = buf;
+                        dev_call(owner->dev, set_cb[st], rb.bpt, 1u, &as->objs[0]);
                         refs.undo(buf);
                     }
                     break;
@@ -2742,7 +3005,8 @@ HRESULT WINAPI EffectPassImpl::Apply(UINT)
                     void *srv = nullptr;
                     if (SUCCEEDED(cb->cb_v.GetTextureBuffer(&srv)) && srv) {
                         refs.hold(srv, d3d10_release_guest_unk);
-                        dev_call(owner->dev, set_srv[st], rb.bpt, 1u, &srv);
+                        as->objs[0] = srv;
+                        dev_call(owner->dev, set_srv[st], rb.bpt, 1u, &as->objs[0]);
                         refs.undo(srv);
                     }
                     break;
@@ -2751,22 +3015,22 @@ HRESULT WINAPI EffectPassImpl::Apply(UINT)
                 for (auto *g : owner->globals) {
                     if (g->name != rb.name) continue;
                     UINT cnt = std::min<UINT>(rb.bcnt ? rb.bcnt : 1u, 128u - rb.bpt);
-                    void *srvs[128] = {};
-                    for (UINT k = 0; k < cnt && k < g->resources.size(); k++) srvs[k] = g->resources[k];
-                    dev_call(owner->dev, set_srv[st], rb.bpt, cnt, srvs);
+                    memset(as->objs, 0, (size_t)cnt * sizeof(void *));
+                    for (UINT k = 0; k < cnt && k < g->resources.size(); k++) as->objs[k] = g->resources[k];
+                    dev_call(owner->dev, set_srv[st], rb.bpt, cnt, as->objs);
                     break;
                 }
             } else if (rb.rtype == 3 && rb.bpt < 16u) { /* SAMPLER */
                 for (auto *g : owner->globals) {
                     if (g->name != rb.name) continue;
                     UINT cnt = std::min<UINT>(rb.bcnt ? rb.bcnt : 1u, 16u - rb.bpt);
-                    void *smps[16] = {};
+                    memset(as->objs, 0, (size_t)cnt * sizeof(void *));
                     for (UINT k = 0; k < cnt; k++) {
-                        g->samp_v.GetSampler(k, &smps[k]);
-                        if (smps[k]) refs.hold(smps[k], d3d10_release_guest_unk);
+                        g->samp_v.GetSampler(k, &as->objs[k]);
+                        if (as->objs[k]) refs.hold(as->objs[k], d3d10_release_guest_unk);
                     }
-                    dev_call(owner->dev, set_smp[st], rb.bpt, cnt, smps);
-                    for (UINT k = cnt; k--;) if (smps[k]) refs.undo(smps[k]);
+                    dev_call(owner->dev, set_smp[st], rb.bpt, cnt, as->objs);
+                    for (UINT k = cnt; k--;) if (as->objs[k]) refs.undo(as->objs[k]);
                     break;
                 }
             }
@@ -2780,7 +3044,8 @@ HRESULT WINAPI EffectPassImpl::Apply(UINT)
         UINT bidx = blend_idx_expr.empty() ? blend_idx : eval_idx_expr(owner, blend_var, blend_idx_expr, blend_idx);
         if (blend_var) blend_var->blend_v.GetBlendState(bidx, &bs);
         if (bs) refs.hold(bs, d3d10_release_guest_unk);
-        dev_call(owner->dev, 25 /* OMSetBlendState */, bs, (const float *)cur_bf, has_sample_mask ? cur_smask : 0xffffffffu);
+        memcpy(as->bf, cur_bf, sizeof(cur_bf));
+        dev_call(owner->dev, 25 /* OMSetBlendState */, bs, (const float *)as->bf, has_sample_mask ? cur_smask : 0xffffffffu);
         if (bs) refs.undo(bs);
     }
     if (has_ds || has_stencil_ref) {
@@ -2803,13 +3068,9 @@ HRESULT WINAPI EffectPassImpl::Apply(UINT)
 }
 
 /* ---- FX10 binary parser ---- */
-static inline bool try_copy_str(std::string &dst, const std::string &src) noexcept
+static inline bool try_copy_str(FxStr &dst, const FxStr &src) noexcept
 {
-    dst.clear();
-    if (src.empty()) return true;
-    if (!tt::try_str_reserve(dst, src.size())) return false;
-    dst.assign(src.data(), src.size());
-    return true;
+    return dst.assign(src);
 }
 
 template <class V, class T>
@@ -2885,6 +3146,18 @@ struct FxReader {
         if (!l) return true;
         if (!tt::try_str_reserve(out, l)) { oom = true; return false; }
         out.assign(p, l);
+        return true;
+    }
+    bool read_str_u(UINT off, FxStr &out, bool &oom) const
+    {
+        out.clear();
+        if (!off || off >= unstruct_len) return true;
+        const char *p = (const char *)(unstruct + off);
+        size_t max_l = unstruct_len - off;
+        size_t l = 0;
+        while (l < max_l && p[l]) l++;
+        if (!l) return true;
+        if (!out.assign(p, l)) { oom = true; return false; }
         return true;
     }
 };
@@ -3066,7 +3339,7 @@ static bool parse_annotations(FxReader &r, EffectImpl *fx, FxParseState &st, UIN
             for (UINT k = 0; k < cnt; k++) {
                 UINT so = 0;
                 if (!r.rd32(so)) return false;
-                std::string s;
+                FxStr s;
                 if (!r.read_str_u(so, s, st.oom)) return false;
                 if (!fx_push(av->strings, std::move(s))) { st.oom = true; return false; }
             }
@@ -3326,7 +3599,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         cb->bind_point = (bind_pt != 0xffffffffu) ? bind_pt : 0u;
         cb->flags = (bind_pt != 0xffffffffu ? 4u /* EXPLICIT_BIND_POINT */ : 0u);
         cb_ty->valid = true;
-        cb_ty->type_name = cb->is_tbuffer ? "tbuffer" : "cbuffer";
+        if (!cb_ty->type_name.assign(cb->is_tbuffer ? "tbuffer" : "cbuffer")) { fx->Release(); return E_OUTOFMEMORY; }
         cb_ty->cls = 4; /* D3D10_SVC_OBJECT */
         cb_ty->ty = cb->is_tbuffer ? 27u : 26u;
         cb_ty->unpacked_size = cb_sz;
@@ -3398,7 +3671,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         if (oty->ty == 4) { /* string */
             for (UINT k = 0; k < cnt; k++) {
                 UINT so = 0; if (!r.rd32(so)) break;
-                std::string s;
+                FxStr s;
                 if (!r.read_str_u(so, s, pst.oom) || !fx_push(ov->strings, std::move(s))) { fx->Release(); return E_OUTOFMEMORY; }
             }
         } else if (oty->ty == 15 || oty->ty == 16 || oty->ty == 21) { /* shader */
@@ -3639,14 +3912,18 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         fx->all_vars.push_back(av);
         fx->all_types.push_back(aty);
         aty->valid = true; aty->cls = 4; aty->ty = ty_code;
-        aty->type_name = ty_code == 16 ? "vertexshader" : ty_code == 15 ? "pixelshader" : "geometryshader";
+        if (!aty->type_name.assign(ty_code == 16 ? "vertexshader" : ty_code == 15 ? "pixelshader" : "geometryshader") ||
+            !av->name.assign("$Anonymous")) {
+            pst.oom = true;
+            return nullptr;
+        }
         av->valid = true; av->is_inline = true; av->owner = fx; av->type = aty;
-        av->name = "$Anonymous"; av->bind_point = 0;
+        av->bind_point = 0;
         av->shader_base = 0xffffffffu;
         fx->null_anon_shader[st] = av;
         return av;
     };
-    auto make_anon_shader = [&](UINT ty_code, FxBuf blob, std::string so_decl) -> EffectVarImpl * {
+    auto make_anon_shader = [&](UINT ty_code, FxBuf blob, FxStr so_decl) -> EffectVarImpl * {
         auto *av = new (std::nothrow) EffectVarImpl();
         auto *aty = new (std::nothrow) EffectTypeImpl();
         if (!av || !aty ||
@@ -3658,9 +3935,13 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         fx->all_vars.push_back(av);
         fx->all_types.push_back(aty);
         aty->valid = true; aty->cls = 4; aty->ty = ty_code;
-        aty->type_name = ty_code == 16 ? "vertexshader" : ty_code == 15 ? "pixelshader" : "geometryshader";
+        if (!aty->type_name.assign(ty_code == 16 ? "vertexshader" : ty_code == 15 ? "pixelshader" : "geometryshader") ||
+            !av->name.assign("$Anonymous")) {
+            pst.oom = true;
+            return nullptr;
+        }
         av->valid = true; av->is_inline = true; av->owner = fx; av->type = aty;
-        av->name = "$Anonymous"; av->bind_point = 0;
+        av->bind_point = 0;
         av->shader_base = (UINT)fx->shaders.size();
         FxShaderEntry se;
         se.blob = std::move(blob);
@@ -3769,7 +4050,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                 } else if (aty == 7) { /* inline shader */
                     UINT bo = 0, so_off = 0, blen = 0;
                     FxBuf blob;
-                    std::string so_decl;
+                    FxStr so_decl;
                     if (r.rd32_u(rhs, bo)) {
                         if (r.rd32_u((uint64_t)rhs + 4u, so_off) && so_off && !r.read_str_u(so_off, so_decl, pst.oom)) {
                             fx->Release(); return E_OUTOFMEMORY;
@@ -3810,10 +4091,8 @@ static tt::ComPtr<EffectImpl> acquire_pool(const void *pool)
 
 static HRESULT create_effect_common(void *data, SIZE_T len, UINT fx_flags, void *dev, void *pool, bool allow_fx41_blend, void **out)
 {
-    if (out) {
-        if (!user_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-    }
+    void *nullp = nullptr;
+    if (out && !tt_poke_copy(out, &nullp, sizeof(nullp))) return E_POINTER;
     if (!data || !len || !dev || !out) return D3DERR_INVALIDCALL_;
     bool want_child = (fx_flags & 1u /* D3D10_EFFECT_COMPILE_CHILD_EFFECT */) != 0;
     if (want_child != (pool != nullptr)) return E_INVALIDARG;
@@ -3846,10 +4125,8 @@ static WINAPI HRESULT tt_D3D10CreateEffectFromMemory1(void *data, SIZE_T len, UI
 static HRESULT create_effect_pool_common(void *data, SIZE_T len, UINT fx_flags, void *dev, bool allow_fx41_blend, void **out)
 {
     (void)fx_flags;
-    if (out) {
-        if (!user_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-    }
+    void *nullp = nullptr;
+    if (out && !tt_poke_copy(out, &nullp, sizeof(nullp))) return E_POINTER;
     if (!data || !len) return E_INVALIDARG;
     if (!dev || !out) return D3DERR_INVALIDCALL_;
     if (!user_readable(dev, sizeof(void *))) return E_NOTIMPL;
@@ -3904,14 +4181,9 @@ static bool d3d10_compile_inputs_ok(const void *src, SIZE_T n, const char *file,
 static WINAPI HRESULT tt_D3D10CompileShader(const char *src, SIZE_T n, const char *file, const void *defs, void *inc, const char *entry,
                                             const char *profile, UINT flags, void **shader, void **errors)
 {
-    if (shader) {
-        if (!user_writable(shader, sizeof(void *))) return E_INVALIDARG;
-        *shader = nullptr;
-    }
-    if (errors) {
-        if (!user_writable(errors, sizeof(void *))) return E_INVALIDARG;
-        *errors = nullptr;
-    }
+    void *nullp = nullptr;
+    if (shader && !tt_poke_copy(shader, &nullp, sizeof(nullp))) return E_INVALIDARG;
+    if (errors && !tt_poke_copy(errors, &nullp, sizeof(nullp))) return E_INVALIDARG;
     if (!profile || !d3d10_compile_inputs_ok(src, n, file, defs, inc, entry, profile)) return (HRESULT)0x8876086cu;
     return d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **)>(
         "D3DCompile")(src, n, file, defs, inc, entry, profile, flags, 0, shader, errors);
@@ -4143,14 +4415,9 @@ static void restore_empty_fx10_cbuffers(const char *src, SIZE_T src_len, UINT fx
 static WINAPI HRESULT tt_D3D10CompileEffectFromMemory(void *src, SIZE_T n, const char *file, const void *defs, void *inc, UINT hlsl_flags,
                                                       UINT fx_flags, void **effect, void **errors)
 {
-    if (effect) {
-        if (!user_writable(effect, sizeof(void *))) return E_INVALIDARG;
-        *effect = nullptr;
-    }
-    if (errors) {
-        if (!user_writable(errors, sizeof(void *))) return E_INVALIDARG;
-        *errors = nullptr;
-    }
+    void *nullp = nullptr;
+    if (effect && !tt_poke_copy(effect, &nullp, sizeof(nullp))) return E_INVALIDARG;
+    if (errors && !tt_poke_copy(errors, &nullp, sizeof(nullp))) return E_INVALIDARG;
     if (!d3d10_compile_inputs_ok(src, n, file, defs, inc, nullptr, nullptr)) return (HRESULT)0x8876086cu;
     auto fn = d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **)>("D3DCompile");
     if (!fn) return E_FAIL;
@@ -4164,8 +4431,17 @@ static WINAPI HRESULT tt_D3D10CompileEffectFromMemory(void *src, SIZE_T n, const
         compile_src = src_snap.data();
     }
     HRESULT hr = fn(compile_src, n, file, defs, inc, nullptr, "fx_4_0", hlsl_flags, fx_flags, effect, errors);
-    if (SUCCEEDED(hr) && effect && *effect && src_snap.size())
-        restore_empty_fx10_cbuffers((const char *)src_snap.data(), src_snap.size(), fx_flags, effect);
+    if (SUCCEEDED(hr) && effect && src_snap.size()) {
+        void *eff_ptr = nullptr;
+        if (tt_peek_copy(&eff_ptr, effect, sizeof(eff_ptr)) && eff_ptr) {
+            void *orig_eff = eff_ptr;
+            restore_empty_fx10_cbuffers((const char *)src_snap.data(), src_snap.size(), fx_flags, &eff_ptr);
+            if (eff_ptr != orig_eff && !tt_poke_copy(effect, &eff_ptr, sizeof(eff_ptr))) {
+                static_cast<ID3D10Blob *>(eff_ptr)->Release();
+                return E_INVALIDARG;
+            }
+        }
+    }
     return hr;
 }
 static WINAPI HRESULT tt_D3D10PreprocessShader(const char *src, SIZE_T n, const char *file, const void *defs, void *inc, void **text, void **errors)
@@ -4217,7 +4493,11 @@ struct signature_desc11 { const char *SemanticName; UINT SemanticIndex, Register
 struct variable_desc11 { const char *Name; UINT StartOffset, Size, uFlags; void *DefaultValue; UINT StartTexture; };
 const size_t SHADER_DESC10 = offsetof(shader_desc11, InputPrimitive), SIGNATURE_DESC10 = offsetof(signature_desc11, Stream),
              VARIABLE_DESC10 = offsetof(variable_desc11, StartTexture), TYPE_DESC10 = 7 * sizeof(UINT);
-inline HRESULT cut_desc(HRESULT hr, const void *full, void *out, size_t n) { if (hr >= 0) memcpy(out, full, n); return hr; }
+inline HRESULT cut_desc(HRESULT hr, const void *full, void *out, size_t n, HRESULT fail_hr = E_FAIL)
+{
+    if (hr >= 0 && !tt_probe_poke_copy(out, full, n)) return fail_hr;
+    return hr;
+}
 
 struct Refl10;
 struct Type10 { virtual HRESULT WINAPI GetDesc(void *); virtual Type10 *WINAPI GetMemberTypeByIndex(UINT); virtual Type10 *WINAPI GetMemberTypeByName(const char *);
@@ -4228,13 +4508,72 @@ struct CB10 { virtual HRESULT WINAPI GetDesc(void *); virtual Var10 *WINAPI GetV
 struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
     Refl11 *in;
     std::unordered_map<void *, void *> wrappers;   /* inner D3D11 object -> CB10 / Var10 / Type10 wrapper */
+    std::unordered_map<const void *, std::pair<void *, size_t>> low_ptrs;
+    std::vector<void *> low_allocs;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     explicit Refl10(Refl11 *r) : in(r) {}
     ~Refl10() {
         for (auto &kv : wrappers) ::operator delete(kv.second);
         wrappers.clear();
+        for (void *p : low_allocs) tt_heap_free(p);
+        low_allocs.clear();
+        low_ptrs.clear();
         pthread_mutex_destroy(&lock);
         in->Release();
+    }
+    const char *mirror_str(const char *s)
+    {
+        if (!s) return nullptr;
+        size_t len = strlen(s);
+        if (!len) return d3d10_empty_str();
+        {
+            tt::ScopedLock lk(lock);
+            auto it = low_ptrs.find((const void *)s);
+            if (it != low_ptrs.end() && it->second.second >= len + 1u) return (const char *)it->second.first;
+        }
+        char *copy = (char *)tt_heap_alloc(len + 1u, false);
+        if (!copy) return nullptr;
+        memcpy(copy, s, len + 1u);
+        tt::ScopedLock lk(lock);
+        auto it = low_ptrs.find((const void *)s);
+        if (it != low_ptrs.end() && it->second.second >= len + 1u) {
+            tt_heap_free(copy);
+            return (const char *)it->second.first;
+        }
+        if (!tt::try_vec_grow(low_allocs, low_allocs.size() + 1u) ||
+            (it == low_ptrs.end() && !d3d10_fx::d3d10_map_insert_ok(low_ptrs))) {
+            tt_heap_free(copy);
+            return nullptr;
+        }
+        low_allocs.push_back(copy);
+        low_ptrs[(const void *)s] = { copy, len + 1u };
+        return copy;
+    }
+    void *mirror_buf(const void *p, size_t sz)
+    {
+        if (!p || !sz) return nullptr;
+        {
+            tt::ScopedLock lk(lock);
+            auto it = low_ptrs.find(p);
+            if (it != low_ptrs.end() && it->second.second >= sz) return it->second.first;
+        }
+        void *copy = tt_heap_alloc(sz, false);
+        if (!copy) return nullptr;
+        memcpy(copy, p, sz);
+        tt::ScopedLock lk(lock);
+        auto it = low_ptrs.find(p);
+        if (it != low_ptrs.end() && it->second.second >= sz) {
+            tt_heap_free(copy);
+            return it->second.first;
+        }
+        if (!tt::try_vec_grow(low_allocs, low_allocs.size() + 1u) ||
+            (it == low_ptrs.end() && !d3d10_fx::d3d10_map_insert_ok(low_ptrs))) {
+            tt_heap_free(copy);
+            return nullptr;
+        }
+        low_allocs.push_back(copy);
+        low_ptrs[p] = { copy, sz };
+        return copy;
     }
     template <class W, class I> W *wrap(I *i)
     {
@@ -4254,41 +4593,79 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D10ShaderReflection_ }); }
     virtual HRESULT WINAPI GetDesc(void *d)
-    { if (!d || !user_writable(d, SHADER_DESC10)) return E_FAIL; UINT64 full[32] = {}; return cut_desc(in->GetDesc(full), full, d, SHADER_DESC10); }
+    {
+        if (!d || !user_writable(d, SHADER_DESC10)) return E_FAIL;
+        struct Buf { UINT64 full[32]; };
+        LowScratch<Buf> sc;
+        if (!sc) return E_OUTOFMEMORY;
+        HRESULT hr = in->GetDesc(sc->full);
+        if (hr >= 0) {
+            auto *sd = reinterpret_cast<shader_desc11 *>(sc->full);
+            if (sd->Creator && !(sd->Creator = mirror_str(sd->Creator))) return E_OUTOFMEMORY;
+        }
+        return cut_desc(hr, sc->full, d, SHADER_DESC10, E_FAIL);
+    }
     virtual CB10 *WINAPI GetConstantBufferByIndex(UINT i) { return wrap<CB10>(in->GetConstantBufferByIndex(i)); }
     virtual CB10 *WINAPI GetConstantBufferByName(const char *n)
     {
         std::string nc;
+        char *low_n = nullptr;
         if (n) {
-            if (!tt_read_guest_astr(n, nc, SIZE_MAX)) return wrap<CB10>(in->GetConstantBufferByName(""));
-            n = nc.c_str();
+            if (!tt_read_guest_astr(n, nc, SIZE_MAX)) return wrap<CB10>(in->GetConstantBufferByName(d3d10_empty_str()));
+            if (nc.empty()) {
+                n = d3d10_empty_str();
+            } else {
+                low_n = (char *)tt_heap_alloc(nc.size() + 1u, false);
+                if (!low_n) return wrap<CB10>(in->GetConstantBufferByName(d3d10_empty_str()));
+                memcpy(low_n, nc.c_str(), nc.size() + 1u);
+                n = low_n;
+            }
         }
-        return wrap<CB10>(in->GetConstantBufferByName(n));
+        tt::UnwindUndo undo(low_n, d3d10_heap_free);
+        Refl11CB *cb = in->GetConstantBufferByName(n);
+        undo.end();
+        if (low_n) tt_heap_free(low_n);
+        return wrap<CB10>(cb);
     }
     virtual HRESULT WINAPI GetResourceBindingDesc(UINT i, void *d)
     {
         struct bind_desc10 { const char *Name; UINT Type, BindPoint, BindCount, uFlags, ReturnType, Dimension, NumSamples; };
         if (!d || !user_writable(d, sizeof(bind_desc10))) return E_INVALIDARG;
-        UINT64 full[8] = {};
-        HRESULT hr = in->GetResourceBindingDesc(i, full);
+        struct Buf { UINT64 full[8]; };
+        LowScratch<Buf> sc;
+        if (!sc) return E_OUTOFMEMORY;
+        HRESULT hr = in->GetResourceBindingDesc(i, sc->full);
         if (hr >= 0) {
             bind_desc10 bd{};
-            memcpy(&bd, full, sizeof bd);
+            memcpy(&bd, sc->full, sizeof bd);
             bd.uFlags = 0;
-            memcpy(d, &bd, sizeof bd);
+            if (bd.Name && !(bd.Name = mirror_str(bd.Name))) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(d, &bd, sizeof bd)) return E_INVALIDARG;
         }
         return hr;
     }
     virtual HRESULT WINAPI GetInputParameterDesc(UINT i, void *d)
-    { if (!d || !user_writable(d, SIGNATURE_DESC10)) return E_INVALIDARG; UINT64 full[8] = {}; return cut_desc(in->GetInputParameterDesc(i, full), full, d, SIGNATURE_DESC10); }
+    {
+        if (!d || !user_writable(d, SIGNATURE_DESC10)) return E_INVALIDARG;
+        struct Buf { union { signature_desc11 s; UINT64 raw[8]; }; };
+        LowScratch<Buf> sc;
+        if (!sc) return E_OUTOFMEMORY;
+        HRESULT hr = in->GetInputParameterDesc(i, sc->raw);
+        if (hr >= 0 && sc->s.SemanticName && !(sc->s.SemanticName = mirror_str(sc->s.SemanticName)))
+            return E_OUTOFMEMORY;
+        return cut_desc(hr, &sc->s, d, SIGNATURE_DESC10, E_INVALIDARG);
+    }
     virtual HRESULT WINAPI GetOutputParameterDesc(UINT i, void *d)
     {
         if (!d || !user_writable(d, SIGNATURE_DESC10)) return E_INVALIDARG;
-        union { signature_desc11 s; UINT64 raw[8]; } full{};
-        HRESULT hr = in->GetOutputParameterDesc(i, full.raw);
+        struct Buf { union { signature_desc11 s; UINT64 raw[8]; }; };
+        LowScratch<Buf> sc;
+        if (!sc) return E_OUTOFMEMORY;
+        HRESULT hr = in->GetOutputParameterDesc(i, sc->raw);
         if (hr >= 0) {
-            if (full.s.SystemValueType >= 64u) full.s.SystemValueType = 0;
-            memcpy(d, &full.s, SIGNATURE_DESC10);
+            if (sc->s.SystemValueType >= 64u) sc->s.SystemValueType = 0;
+            if (sc->s.SemanticName && !(sc->s.SemanticName = mirror_str(sc->s.SemanticName))) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(d, &sc->s, SIGNATURE_DESC10)) return E_INVALIDARG;
         }
         return hr;
     }
@@ -4297,67 +4674,124 @@ HRESULT WINAPI CB10::GetDesc(void *d)
 {
     struct buffer_desc10 { const char *Name; UINT Type, Variables, Size, uFlags; };
     if (!d || !user_writable(d, sizeof(buffer_desc10))) return E_FAIL;
-    buffer_desc10 tmp{};
-    HRESULT hr = in->GetDesc(&tmp);
-    if (hr >= 0) memcpy(d, &tmp, sizeof tmp);
+    LowScratch<buffer_desc10> sc;
+    if (!sc) return E_OUTOFMEMORY;
+    HRESULT hr = in->GetDesc(sc.p);
+    if (hr >= 0) {
+        if (sc->Name && !(sc->Name = owner->mirror_str(sc->Name))) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(d, sc.p, sizeof(buffer_desc10))) return E_FAIL;
+    }
     return hr;
 }
 Var10 *WINAPI CB10::GetVariableByIndex(UINT i) { return owner->wrap<Var10>(in->GetVariableByIndex(i)); }
 Var10 *WINAPI CB10::GetVariableByName(const char *n)
 {
     std::string nc;
+    char *low_n = nullptr;
     if (n) {
-        if (!tt_read_guest_astr(n, nc, SIZE_MAX)) return owner->wrap<Var10>(in->GetVariableByName(""));
-        n = nc.c_str();
+        if (!tt_read_guest_astr(n, nc, SIZE_MAX)) return owner->wrap<Var10>(in->GetVariableByName(d3d10_empty_str()));
+        if (nc.empty()) {
+            n = d3d10_empty_str();
+        } else {
+            low_n = (char *)tt_heap_alloc(nc.size() + 1u, false);
+            if (!low_n) return owner->wrap<Var10>(in->GetVariableByName(d3d10_empty_str()));
+            memcpy(low_n, nc.c_str(), nc.size() + 1u);
+            n = low_n;
+        }
     }
-    return owner->wrap<Var10>(in->GetVariableByName(n));
+    tt::UnwindUndo undo(low_n, d3d10_heap_free);
+    Refl11Var *rv = in->GetVariableByName(n);
+    undo.end();
+    if (low_n) tt_heap_free(low_n);
+    return owner->wrap<Var10>(rv);
 }
 HRESULT WINAPI Var10::GetDesc(void *d)
-{ if (!d || !user_writable(d, VARIABLE_DESC10)) return E_FAIL; UINT64 full[16] = {}; return cut_desc(in->GetDesc(full), full, d, VARIABLE_DESC10); }
+{
+    if (!d || !user_writable(d, VARIABLE_DESC10)) return E_FAIL;
+    struct Buf { union { variable_desc11 v; UINT64 raw[16]; }; };
+    LowScratch<Buf> sc;
+    if (!sc) return E_OUTOFMEMORY;
+    HRESULT hr = in->GetDesc(sc->raw);
+    if (hr >= 0) {
+        if (sc->v.Name && !(sc->v.Name = owner->mirror_str(sc->v.Name))) return E_OUTOFMEMORY;
+        if (sc->v.DefaultValue && sc->v.Size && !(sc->v.DefaultValue = owner->mirror_buf(sc->v.DefaultValue, sc->v.Size)))
+            return E_OUTOFMEMORY;
+    }
+    return cut_desc(hr, &sc->v, d, VARIABLE_DESC10, E_FAIL);
+}
 Type10 *WINAPI Var10::GetType() { return owner->wrap<Type10>(in->GetType()); }
 HRESULT WINAPI Type10::GetDesc(void *d)
-{ if (!d || !user_writable(d, TYPE_DESC10)) return E_FAIL; UINT64 full[8] = {}; return cut_desc(in->GetDesc(full), full, d, TYPE_DESC10); }
+{
+    if (!d || !user_writable(d, TYPE_DESC10)) return E_FAIL;
+    struct Buf { UINT64 full[8]; };
+    LowScratch<Buf> sc;
+    if (!sc) return E_OUTOFMEMORY;
+    return cut_desc(in->GetDesc(sc->full), sc->full, d, TYPE_DESC10, E_FAIL);
+}
 Type10 *WINAPI Type10::GetMemberTypeByIndex(UINT i) { return owner->wrap<Type10>(in->GetMemberTypeByIndex(i)); }
 Type10 *WINAPI Type10::GetMemberTypeByName(const char *n)
 {
     std::string nc;
+    char *low_n = nullptr;
     if (n) {
-        if (!tt_read_guest_astr(n, nc, SIZE_MAX)) return owner->wrap<Type10>(in->GetMemberTypeByName(""));
-        n = nc.c_str();
+        if (!tt_read_guest_astr(n, nc, SIZE_MAX)) return owner->wrap<Type10>(in->GetMemberTypeByName(d3d10_empty_str()));
+        if (nc.empty()) {
+            n = d3d10_empty_str();
+        } else {
+            low_n = (char *)tt_heap_alloc(nc.size() + 1u, false);
+            if (!low_n) return owner->wrap<Type10>(in->GetMemberTypeByName(d3d10_empty_str()));
+            memcpy(low_n, nc.c_str(), nc.size() + 1u);
+            n = low_n;
+        }
     }
-    return owner->wrap<Type10>(in->GetMemberTypeByName(n));
+    tt::UnwindUndo undo(low_n, d3d10_heap_free);
+    Refl11Type *rt = in->GetMemberTypeByName(n);
+    undo.end();
+    if (low_n) tt_heap_free(low_n);
+    return owner->wrap<Type10>(rt);
 }
-const char *WINAPI Type10::GetMemberTypeName(UINT i) { return in->GetMemberTypeName(i); }
+const char *WINAPI Type10::GetMemberTypeName(UINT i) { return owner->mirror_str(in->GetMemberTypeName(i)); }
 }
 static WINAPI HRESULT tt_D3D10ReflectShader(const void *code, SIZE_T n, void **out)
 {
-    if (!out || !user_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
+    void *nullp = nullptr;
+    if (!out || !tt_poke_copy(out, &nullp, sizeof(nullp))) return E_INVALIDARG;
     tt_d3dc::DxbcBuf snap;
     if (tt_d3dc::snapshot_dxbc(code, n, snap, nullptr, E_INVALIDARG) < 0) return E_INVALIDARG;
     if (!d3d10_fx::find_dxbc_chunk(snap.data(), snap.size(), "RDEF", nullptr, nullptr))
         return E_INVALIDARG;
-    Refl11 *r = nullptr;
-    HRESULT hr = d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const GUID &, void **)>("D3DReflect")(snap.data(), snap.size(), IID_ID3D11ShaderReflection_, (void **)&r);
+    d3d10_fx::FxBuf low_snap;
+    if (!low_snap.assign(snap.data(), snap.size())) return E_OUTOFMEMORY;
+    struct ReflectScratch { GUID iid; void *out; UINT64 full[32]; };
+    LowScratch<ReflectScratch> rs;
+    if (!rs) return E_OUTOFMEMORY;
+    rs->iid = IID_ID3D11ShaderReflection_;
+    rs->out = nullptr;
+    HRESULT hr = d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const GUID &, void **)>("D3DReflect")(low_snap.data(), low_snap.size(), rs->iid, &rs->out);
+    Refl11 *r = static_cast<Refl11 *>(rs->out);
     if (FAILED(hr) || !r) return FAILED(hr) ? hr : E_FAIL;
-    UINT64 full[32] = {};
-    if (SUCCEEDED(r->GetDesc(full))) {
-        UINT ver = ((const UINT *)full)[0];
+    memset(rs->full, 0, sizeof(rs->full));
+    if (SUCCEEDED(r->GetDesc(rs->full))) {
+        UINT ver = ((const UINT *)rs->full)[0];
         UINT stype = (ver >> 16) & 0xffffu;
         UINT maj = (ver >> 4) & 0xfu;
         if (stype > 2u || maj != 4u) { r->Release(); return E_INVALIDARG; }
     }
     Refl10 *w = new (std::nothrow) Refl10(r);
     if (!w) { r->Release(); return E_OUTOFMEMORY; }
-    *out = static_cast<tt::IUnknown *>(w);
+    void *res = static_cast<tt::IUnknown *>(w);
+    if (!user_writable(out, sizeof(*out)) || !tt_poke_copy(out, &res, sizeof(res))) {
+        w->Release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 typedef HRESULT (WINAPI *blob_part_t)(const void *, SIZE_T, void **);
 static HRESULT d3d10_sig_blob(const char *fn, const void *d, SIZE_T n, void **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!user_writable(out, sizeof(void *))) return E_FAIL;
-    *out = nullptr;
+    void *nullp = nullptr;
+    if (!tt_poke_copy(out, &nullp, sizeof(nullp))) return E_FAIL;
     if (!d || !n || !user_readable(d, n)) return E_FAIL;
     return d3dc<blob_part_t>(fn)(d, n, out);
 }
