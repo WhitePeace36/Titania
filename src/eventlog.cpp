@@ -842,7 +842,14 @@ static WINAPI BOOL tt_ReportEventA(HANDLE h, WORD type, WORD cat, DWORD id, void
             if (!tt::try_str_reset_resize(local, slen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             if (slen && !tt_peek_copy(&local[0], sp, slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             tt::A16 w(local.c_str());
-            v.push_back(w.c_str() ? (const char16_t *)w.c_str() : u"");
+            if (!local.empty() && !w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            std::u16string u16;
+            if (w.c_str()) {
+                size_t wlen = tt_wcslen(w.c_str());
+                if (!tt::try_str_reset_resize(u16, wlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                if (wlen) memcpy(&u16[0], w.c_str(), wlen * sizeof(char16_t));
+            }
+            v.push_back(std::move(u16));
         } else {
             v.emplace_back();
         }

@@ -22134,3 +22134,10 @@ src/pipe.cpp                             ^test_h45_p1_pipe_reg_mfw_1440\b
 src/registry.cpp                         ^test_h45_p1_pipe_reg_mfw_1440\b
 src/mfwriter.cpp                         ^test_h45_p1_pipe_reg_mfw_1440\b
 tests/test_h45_p1_pipe_reg_mfw_1440.c    ^test_h45_p1_pipe_reg_mfw_1440\b
+
+# test_h45_p1_file_kuser_ev_1440: Bug Hunt 44/45 P1/P2 (file, kuser, kernel32_sysinfo, eventlog)
+src/file.cpp                          ^test_h45_p1_file_kuser_ev_1440\b
+src/kuser.cpp                         ^test_h45_p1_file_kuser_ev_1440\b
+src/kernel32_sysinfo.cpp              ^test_h45_p1_file_kuser_ev_1440\b
+src/eventlog.cpp                      ^test_h45_p1_file_kuser_ev_1440\b
+tests/test_h45_p1_file_kuser_ev_1440.c ^test_h45_p1_file_kuser_ev_1440\b

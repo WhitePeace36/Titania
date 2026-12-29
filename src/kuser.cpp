@@ -64,6 +64,7 @@
 #include "util/muldiv64.h"
 #include "util/random.h"
 #include "fingerprint.h"
+#include "util/keep_errno.h"
 #include "util/known_wait.h"
 #include "util/time64.h"
 #include <linux/membarrier.h>
@@ -457,6 +458,7 @@ void tt_kuser_zone_changed(void) { tt::ScopedLock l(update_lock); if (rw) update
 static void set_state_locked(clock_state s) { __atomic_store_n(&state, s, __ATOMIC_RELEASE); __atomic_store_n(&tt_kuser_mapped, s == CLOCK_RUNS, __ATOMIC_RELEASE); }
 static void kick(void)   /* the updater looks at the state and the periods again */
 {
+    tt::KeepErrno ke;
     __atomic_add_fetch(&period_wake, 1, __ATOMIC_RELEASE);
     syscall(SYS_futex, &period_wake, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
@@ -504,9 +506,24 @@ static void raise_system_time(uint64_t t)
 __attribute__((noinline, cold)) void tt_kuser_stamp_ahead(uint64_t t) { if (t <= tt_now_ft100()) raise_system_time(t); }
 /* No file made from now on is older than ft, a time that is over: Linux (6.13 and newer) stamps none before the last exact
  * stamp it gave, and gives an exact one when the last was looked at and is of the same tick. false: it does not */
+static int stamp_fd = -2;
 static bool files_reach(uint64_t ft)
 {
-    static const int fd = memfd_create("titania-stamp", MFD_CLOEXEC);
+    tt::KeepErrno ke;
+    int fd = __atomic_load_n(&stamp_fd, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(fd == -2, 0)) {
+        tt_nosuspend_enter();
+        int nfd = memfd_create("titania-stamp", MFD_CLOEXEC);
+        int exp = -2;
+        if (!__atomic_compare_exchange_n(&stamp_fd, &exp, nfd >= 0 ? nfd : -1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (nfd >= 0) close(nfd);
+            fd = exp;
+        } else {
+            fd = nfd >= 0 ? nfd : -1;
+        }
+        tt_nosuspend_leave();
+    }
+    if (fd < 0) return false;
     struct stat s;
     for (int i = 0; i < 4 && !fchmod(fd, 0600) && !fstat(fd, &s); i++) if (tt_unix_timespec_to_ft100(s.st_ctim) >= ft) return true;
     return false;
@@ -538,6 +555,7 @@ WINAPI __attribute__((noinline, cold)) uint64_t tt_kuser_until_100ns(uint64_t ft
  * back meanwhile; the wait ends all the same, its timeout is converted once) */
 WINAPI __attribute__((noinline, cold)) void tt_kuser_reach(int64_t ft)
 {
+    tt::KeepErrno ke;
     for (uint64_t left; (left = tt_kuser_until_100ns((uint64_t)ft)) && left <= 100000;) {
         struct timespec d = { 0, (long)left * 100 };
         clock_nanosleep(CLOCK_MONOTONIC, 0, &d, nullptr);
@@ -705,6 +723,7 @@ void tt_kuser_put32(size_t off, uint32_t v) { if (rw && off + 4 <= 4096) __atomi
 static uint32_t g_system_cookie;
 static WINAPI __attribute__((noinline, cold)) uint32_t system_cookie_init_ms(void)
 {
+    tt::KeepErrno ke;
     /* per boot, the same in every process, as on Windows (was random per process): from the host's boot id */
     char id[64] = ""; FILE *f = fopen("/proc/sys/kernel/random/boot_id", "re");
     if (f) { if (!fgets(id, sizeof id, f)) id[0] = 0; fclose(f); }

@@ -2,6 +2,7 @@
 #include "kernel32_internal.h"
 #include "util/guest_copy.h"
 #include "util/handle_rights.h"
+#include "util/keep_errno.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/cpu_topo.h"
@@ -607,6 +608,7 @@ static const std::vector<uint64_t> &get_nodes(void)
     if (!ct.n) { static const std::vector<uint64_t> empty_nodes; return empty_nodes; }
     topo &t = const_cast<topo &>(ct);
     if (auto *v = __atomic_load_n(&t.nodes, __ATOMIC_ACQUIRE)) return *v;
+    tt::KeepErrno ke;
     std::vector<uint64_t> *nv = new (std::nothrow) std::vector<uint64_t>(tt_topo_nodes(tt_fp::host_path(""), t.ids));
     if (!nv) { static const std::vector<uint64_t> empty_nodes; return empty_nodes; }
     std::vector<uint64_t> *expected = NULL;
@@ -623,6 +625,7 @@ static const tt_cpu_topo &get_topo_full(void)
     if (!ct.n) { static const tt_cpu_topo empty_full; return empty_full; }
     topo &t = const_cast<topo &>(ct);
     if (tt_cpu_topo *f = __atomic_load_n(&t.full, __ATOMIC_ACQUIRE)) return *f;
+    tt::KeepErrno ke;
     tt_cpu_topo *nf = tt_cpu_topo_read(tt_fp::host_path(""), t.ids);
     if (!nf) { static const tt_cpu_topo empty_full; return empty_full; }
     nf->nodes = get_nodes();
@@ -639,6 +642,7 @@ ULONGLONG tt_numa_mask(ULONG node) { const auto &ns = get_nodes(); return node <
 /* a node's free memory; of the only one what GlobalMemoryStatusEx calls available */
 ULONGLONG tt_numa_avail(ULONG node)
 {
+    tt::KeepErrno ke;
     tt_mem mem; tt_mem_snapshot(&mem);
     if (!tt_numa_highest()) return mem.avail;
     const std::string n = std::to_string(node), pre = "Node " + n + " ";
@@ -665,6 +669,7 @@ unsigned tt_topo_cache_kb(int level)
 extern "C" { BYTE tt_cpu_index[4096]; }
 static topo *topo_build(void)
 {
+    tt::KeepErrno ke;
     topo *nt = new (std::nothrow) topo();
     if (!nt) return nullptr;
     char buf[1024];
@@ -823,6 +828,7 @@ static uint64_t cached_clk_tck(void)
 }
 void tt_cpu_times_with_ctxt(tt_cpu_time *out, int n, unsigned long long *ctxt_out)
 {
+    tt::KeepErrno ke;
     memset(out, 0, sizeof *out * (size_t)(n > 0 ? n : 0));
     if (ctxt_out) *ctxt_out = 0;
     FILE *f = fopen("/proc/stat", "re");
@@ -911,6 +917,7 @@ static uint64_t tv_100ns(const struct timeval &t) { return (uint64_t)t.tv_sec * 
 /* fields 14 (utime), 15 (stime), 22 (starttime) of a /proc stat file; false when the task is gone */
 static bool proc_stat_times(const char *path, uint64_t *utime, uint64_t *stime, uint64_t *start)
 {
+    tt::KeepErrno ke;
     char buf[1024];
     int fd;
     do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
@@ -990,7 +997,7 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
         }
         return TRUE;
     }
-    struct rusage r; if (!getrusage(RUSAGE_SELF, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); }
+    { tt::KeepErrno ke; struct rusage r; if (!getrusage(RUSAGE_SELF, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
     extern uint64_t tt_proclist_create_time_ft(DWORD pid);
     if (!put_ft4(c, tt_proclist_create_time_ft(pid), e, 0, k, kt, u, ut)) {
         tt_set_last_error(ERROR_NOACCESS);
@@ -1050,7 +1057,7 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
         struct timespec b; clock_gettime(CLOCK_BOOTTIME, &b);
         start = (uint64_t)b.tv_sec * 10000000ull + (uint64_t)b.tv_nsec / 100; alive = true;
     }
-    if (self) { struct rusage r; if (!getrusage(RUSAGE_THREAD, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
+    if (self) { tt::KeepErrno ke; struct rusage r; if (!getrusage(RUSAGE_THREAD, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
     uint64_t cft = (thr && thr->create_time) ? thr->create_time : (alive ? boot_to_filetime(start) : 0);
     if (!put_ft4(c, cft, e, 0, k, kt, u, ut)) {
         tt_set_last_error(ERROR_NOACCESS);
@@ -1094,8 +1101,23 @@ static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
         return TRUE;
     }
     char p[48]; snprintf(p, sizeof p, "/proc/%u/io", (unsigned)pid);
-    FILE *f = fopen(p, "re");
-    if (!f) {
+    bool opened = false;
+    {
+        tt::KeepErrno ke;
+        FILE *f = fopen(p, "re");
+        if (f) {
+            opened = true;
+            char line[128]; unsigned long long v;
+            while (fgets(line, sizeof line, f)) {
+                if (sscanf(line, "rchar: %llu", &v) == 1) tmp.ReadTransferCount = v;
+                else if (sscanf(line, "wchar: %llu", &v) == 1) tmp.WriteTransferCount = v;
+                else if (sscanf(line, "syscr: %llu", &v) == 1) tmp.ReadOperationCount = v;
+                else if (sscanf(line, "syscw: %llu", &v) == 1) tmp.WriteOperationCount = v;
+            }
+            fclose(f);
+        }
+    }
+    if (!opened) {
         if (!is_self && tt_spawn_obj_ended(proc_ref.get())) {
             if (!tt_poke_copy(io, &tmp, sizeof tmp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
             return TRUE;
@@ -1103,14 +1125,6 @@ static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    char line[128]; unsigned long long v;
-    while (fgets(line, sizeof line, f)) {
-        if (sscanf(line, "rchar: %llu", &v) == 1) tmp.ReadTransferCount = v;
-        else if (sscanf(line, "wchar: %llu", &v) == 1) tmp.WriteTransferCount = v;
-        else if (sscanf(line, "syscr: %llu", &v) == 1) tmp.ReadOperationCount = v;
-        else if (sscanf(line, "syscw: %llu", &v) == 1) tmp.WriteOperationCount = v;
-    }
-    fclose(f);
     if (!tt_poke_copy(io, &tmp, sizeof tmp)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }

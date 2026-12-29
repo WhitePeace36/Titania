@@ -8,6 +8,8 @@
  */
 #include "nt_io.h"
 #include "frame_trace.h"
+#include "util/apc_hold.h"
+#include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/handle_rights.h"
 #include "util/fd_sync.h"
@@ -594,14 +596,23 @@ static bool get_prefix_real(std::string &pp_out, std::string &trim_out)
         if (!pp) return false;
         size_t pplen = strlen(pp.get());
         while (pplen > 1 && pp.get()[pplen - 1] == '/') pplen--;
-        prefix_real_src = tt_prefix;
+        size_t srclen = strlen(tt_prefix);
+        size_t trimlen = srclen;
+        while (trimlen > 1 && tt_prefix[trimlen - 1] == '/') trimlen--;
+        if (!tt::try_str_reserve(prefix_real_src, srclen) ||
+            !tt::try_str_reserve(prefix_real_val, pplen) ||
+            !tt::try_str_reserve(prefix_trimmed, trimlen))
+            return false;
+        prefix_real_src.assign(tt_prefix, srclen);
         prefix_real_val.assign(pp.get(), pplen);
-        prefix_trimmed = tt_prefix;
-        while (prefix_trimmed.size() > 1 && prefix_trimmed.back() == '/') prefix_trimmed.pop_back();
+        prefix_trimmed.assign(tt_prefix, trimlen);
     }
     if (prefix_real_val.empty()) return false;
-    pp_out = prefix_real_val;
-    trim_out = prefix_trimmed;
+    if (!tt::try_str_reserve(pp_out, prefix_real_val.size()) ||
+        !tt::try_str_reserve(trim_out, prefix_trimmed.size()))
+        return false;
+    pp_out.assign(prefix_real_val);
+    trim_out.assign(prefix_trimmed);
     return true;
 }
 
@@ -2120,16 +2131,18 @@ static WINAPI HANDLE tt_CreateFile2(LPCWSTR n, DWORD a, DWORD s, DWORD d, CREATE
 {
     if (d < 1 || d > 5) { set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
     if (!n || !*n) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-    if (ep && (!tt_mem_readable(ep, sizeof(*ep)) || ep->dwSize != sizeof(*ep))) {
+    CREATEFILE2_EXTENDED_PARAMETERS ep_snap = {};
+    if (ep && (!tt_peek_copy(&ep_snap, ep, sizeof ep_snap) || ep_snap.dwSize != sizeof ep_snap)) {
         set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D);
         return INVALID_HANDLE_VALUE;
     }
-    DWORD eff_flags = ep ? ((ep->dwFileFlags & 0xFFF00000u) | (ep->dwFileAttributes & 0x00007FFFu) | (ep->dwSecurityQosFlags & 0x000F0000u)) : 0;
+    DWORD eff_flags = ep ? ((ep_snap.dwFileFlags & 0xFFF00000u) | (ep_snap.dwFileAttributes & 0x00007FFFu) | (ep_snap.dwSecurityQosFlags & 0x000F0000u)) : 0;
+    void *sa = ep ? ep_snap.lpSecurityAttributes : NULL;
     static void *s_ntcf;
     if (void *fn = tt_ntdll_hooked(&s_ntcf, "NtCreateFile"))
-        return create_file_via_nt(fn, n, a, s, ep ? ep->lpSecurityAttributes : NULL, d, eff_flags);
+        return create_file_via_nt(fn, n, a, s, sa, d, eff_flags);
     char *p = tt_w2u(n, -1);
-    HANDLE h = create_file_sa(p, a, s, ep ? ep->lpSecurityAttributes : NULL, d, eff_flags);
+    HANDLE h = create_file_sa(p, a, s, sa, d, eff_flags);
     free(p);
     return h;
 }
@@ -2209,23 +2222,36 @@ static ssize_t console_write(int fd, const void *buf, DWORD n)
     if (!n) return 0;
     if (!buf || !tt_mem_readable(buf, n)) { errno = EFAULT; return -1; }
     constexpr size_t CHUNK = 1u << 20;
+    std::string staged;
     for (size_t done = 0; done < n;) {
         size_t chunk = std::min<size_t>(n - done, CHUNK);
-        std::string staged((const char *)buf + done, chunk);   /* copy guest memory outside console_wlock */
+        if (!tt::try_str_reset_resize(staged, chunk)) { errno = ENOMEM; return -1; }
+        if (!tt_peek_copy(&staged[0], (const char *)buf + done, chunk)) { errno = EFAULT; return -1; }   /* copy guest memory outside console_wlock */
         tt::ScopedLock l(console_wlock);   /* the pending byte, and the order of the writes */
         unsigned cp = tt_console_cp(true);
+        unsigned char lead = console_lead[fd];
+        size_t in_len = (lead ? 1u : 0u) + staged.size();
         std::string in;
-        if (console_lead[fd]) { in += (char)console_lead[fd]; console_lead[fd] = 0; }
-        in.append(staged);
-        if (tt_mb_tail(cp, in.data(), in.size())) { console_lead[fd] = (unsigned char)in.back(); in.pop_back(); }   /* a lead byte at the very end waits */
+        if (!tt::try_str_reset_resize(in, in_len)) { errno = ENOMEM; return -1; }
+        if (lead) { in[0] = (char)lead; memcpy(&in[1], staged.data(), staged.size()); }
+        else memcpy(&in[0], staged.data(), staged.size());
+        unsigned char next_lead = 0;
+        if (tt_mb_tail(cp, in.data(), in.size())) { next_lead = (unsigned char)in.back(); in.pop_back(); }   /* a lead byte at the very end waits */
         std::string u;
         if (!in.empty()) {
             int wn = tt_mb_to_utf16(cp, in.data(), (int)in.size(), nullptr, 0);
-            std::vector<WCHAR> w((size_t)(wn > 0 ? wn : 0) + 1);
+            size_t wlen = (size_t)(wn > 0 ? wn : 0) + 1u;
+            std::vector<WCHAR> w;
+            if (!tt::try_vec_grow(w, wlen)) { errno = ENOMEM; return -1; }
+            w.resize(wlen);
             if (wn > 0) tt_mb_to_utf16(cp, in.data(), (int)in.size(), w.data(), wn);
             int un = wn > 0 ? tt_utf16_to_utf8(w.data(), wn, nullptr, 0) : 0;
-            if (un > 0) { u.resize((size_t)un); tt_utf16_to_utf8(w.data(), wn, &u[0], un); }
+            if (un > 0) {
+                if (!tt::try_str_reset_resize(u, (size_t)un)) { errno = ENOMEM; return -1; }
+                tt_utf16_to_utf8(w.data(), wn, &u[0], un);
+            }
         }
+        console_lead[fd] = next_lead;
         for (size_t off = 0; off < u.size();) {
             ssize_t r = write(fd, u.data() + off, u.size() - off);
             if (r < 0) { if (errno == EINTR) continue; return -1; }
@@ -2886,21 +2912,25 @@ static WINAPI TT_NOSP BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWOR
  * failure at once (a bad handle, a bad parameter) returns FALSE and queues nothing; past the end of
  * the file the routine gets ERROR_HANDLE_EOF. */
 struct ex_apc { io_completion_t fn; DWORD err, bytes; void *ov; };
-static WINAPI void ex_apc_thunk(ULONG_PTR p) { ex_apc *a = (ex_apc *)p; ex_apc c = *a; free(a); c.fn(c.err, c.bytes, c.ov); }
-static void queue_ex_apc(io_completion_t fn, DWORD err, DWORD bytes, void *ov)
+static WINAPI void ex_apc_thunk(ULONG_PTR p)
 {
-    if (!fn) return;
-    ex_apc *a = (ex_apc *)malloc(sizeof *a);
-    if (!a) return;
-    a->fn = fn; a->err = err; a->bytes = bytes; a->ov = ov;
-    tt_queue_apc(tt_current(), ex_apc_thunk, (ULONG_PTR)a, tt_apc_drop_free);
+    ex_apc *a = (ex_apc *)p;
+    ex_apc c = *a;
+    free(a);
+    if (c.fn && tt_code_callable((const void *)c.fn)) c.fn(c.err, c.bytes, c.ov);
 }
-/* the transfer of an Ex call has ended: its result, then the routine */
+/* the transfer of an Ex call has ended: hold the APC before publishing the result */
 static BOOL ex_ends(OVERLAPPED *ov, io_completion_t cb, NTSTATUS st, DWORD err, DWORD n)
 {
+    tt_thread *th = tt_current();
+    struct tt_apc *a = cb ? tt_apc_hold(th, ex_apc_thunk, ex_apc{ cb, err, n, ov }) : nullptr;
+    if (cb && !a) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     tt_ov_store(ov, (DWORD)st, n);
     tt_ov_wake_if_needed(ov);
-    queue_ex_apc(cb, err, n, ov);
+    tt_apc_let_go(th, a);
     return TRUE;
 }
 static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion_t cb, bool write)
@@ -2910,6 +2940,7 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     tt::Ref o = file_handle(h, &ha);
     if (!o) return FALSE;
     if (n && (!b || !(write ? tt_mem_readable(b, n) : tt_mem_writable(b, n)))) { tt_set_last_error(write && !o->u.file.pipe && !o->u.file.hid ? 1784 /* ERROR_INVALID_USER_BUFFER */ : 998 /* ERROR_NOACCESS */); return FALSE; }   /* as ReadFile / WriteFile */
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int fd = o->u.file.fd;
     if (o->u.file.pipe) {
         extern BOOL tt_pipe_io_ex(HANDLE h, tt_object *o, void *buf, DWORD n, void *ov, io_completion_t cb, bool write, DWORD hacc);
@@ -2986,14 +3017,16 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         BOOL ok = write ? tt_WriteFile(h, b, n, &r, NULL)
                         : tt_ReadFile(h, b, n, &r, NULL);
         if (ok) {
-            ex_ends(ov, cb, 0, 0, r);
-            tt_set_last_error(last);
+            ok = ex_ends(ov, cb, 0, 0, r);
+            if (ok) tt_set_last_error(last);
         }
         return ok;
     }
+    OVERLAPPED ov_snap = {};
+    if (!tt_peek_copy(&ov_snap, ov, sizeof ov_snap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     /* sector-aligned as for ReadFile (bug: unchecked, a misaligned ReadFileEx succeeded) */
-    if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n, write, o->u.file.append)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (io_locked(o.get(), fd, ov, true, n, write, 0)) {
+    if (o->u.file.unbuffered && unbuffered_misaligned(fd, &ov_snap, n, write, o->u.file.append)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (io_locked(o.get(), fd, &ov_snap, true, n, write, 0)) {
         if (told) return ex_ends(ov, cb, (NTSTATUS)0xC0000054 /* STATUS_FILE_LOCK_CONFLICT */, ERROR_LOCK_VIOLATION, 0);
         tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE;   /* no routine */
     }
@@ -3002,7 +3035,7 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         if (u == 1 || u == -1) { tt_set_last_error(last); return TRUE; }
         if (u == 0) return FALSE;
     }
-    off_t off = (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset);
+    off_t off = (off_t)((uint64_t)ov_snap.OffsetHigh << 32 | ov_snap.Offset);
     int64_t r;
     if (write && (o->u.file.append || off == -1)) r = write_at_end(fd, b, n, false);   /* FILE_WRITE_TO_END_OF_FILE / FILE_APPEND_DATA */
     else {
@@ -3042,9 +3075,11 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
     }
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(ov, sizeof *ov, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (unbuffered_misaligned(fd, ov, n, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (false: pwritev takes no write-to-end offset, so ~0 stays rejected) */
+    OVERLAPPED ov_snap = {};
+    if (!tt_peek_copy(&ov_snap, ov, sizeof ov_snap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (unbuffered_misaligned(fd, &ov_snap, n, false)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (false: pwritev takes no write-to-end offset, so ~0 stays rejected) */
     if (a && !(a & (write ? 2u /* FILE_WRITE_DATA */ : 1u /* FILE_READ_DATA */))) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    if (io_locked(o.get(), fd, ov, true, n, write, 0)) { tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }
+    if (io_locked(o.get(), fd, &ov_snap, true, n, write, 0)) { tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }
     const size_t page = 4096;
     size_t pages = (size_t)(((uint64_t)n + page - 1) / page);
     size_t seg_bytes = 0;
@@ -3060,7 +3095,7 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
     }
     for (size_t i = 0; i < pages; i++) {
         uint64_t sb = 0;
-        tt_read_once(sb, &seg[i].Buffer);
+        if (!tt_peek_copy(&sb, &seg[i].Buffer, sizeof sb)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         iov[i].iov_base = (void *)(uintptr_t)sb;
         iov[i].iov_len = i + 1 < pages || !(n % page) ? page : n % page;
         if (!iov[i].iov_base || ((uintptr_t)iov[i].iov_base & (page - 1))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -3071,7 +3106,7 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
         }
     }
     tt_overlapped_start(ov);
-    off_t at = (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset);
+    off_t at = (off_t)((uint64_t)ov_snap.OffsetHigh << 32 | ov_snap.Offset);
     int64_t r = 0; ssize_t k;   /* (r: i386 totals past 2 GiB) */
     /* (whole: a short transfer before the end goes on, as one Windows request would) */
     size_t done_iov = 0, skip = 0;
@@ -3329,7 +3364,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_write_slow_ms(tt_object *raw
     ULONG key_val = 0;
     if (key) {
         if (!tt_probe_read_range(key, sizeof *key, &pst)) return pst;
-        memcpy(&key_val, key, sizeof key_val);
+        if (!tt_peek_copy(&key_val, key, sizeof key_val)) return (NTSTATUS)0xC0000005;
     }
     if (NTSTATUS est = nt_file_validate_event(ev, eobj)) return est;
     if (eobj) tt_event_reset(eobj.get());
@@ -3464,7 +3499,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_read_slow_ms(tt_object *raw_
     ULONG key_val = 0;
     if (key) {
         if (!tt_probe_read_range(key, sizeof *key, &pst)) return pst;
-        memcpy(&key_val, key, sizeof key_val);
+        if (!tt_peek_copy(&key_val, key, sizeof key_val)) return (NTSTATUS)0xC0000005;
     }
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
     if (NTSTATUS est = nt_file_validate_event(ev, eobj)) return est;
@@ -3488,8 +3523,8 @@ static WINAPI __attribute__((noinline)) NTSTATUS nt_read_slow_ms(tt_object *raw_
         NTSTATUS ast = nt_file_async(h, fobj.get(), eobj.get(), apc, apc_ctx, io, buf, len, has_off, off_val, key_val, false);
         if (__builtin_expect(tt_debug >= 2 && (len >= 0x10000u || (ast != 0 && ast != (NTSTATUS)0x103)), 0)) {
             ULONG_PTR ainfo = 0;
-            if (ast != (NTSTATUS)0x103 && tt_probe_read_range(&io->Information, sizeof ainfo, &pst))
-                memcpy(&ainfo, &io->Information, sizeof ainfo);
+            if (ast != (NTSTATUS)0x103)
+                (void)tt_peek_copy(&ainfo, &io->Information, sizeof ainfo);
             trace_large_nt_read(fobj.get(), len, ainfo, ast, ra);
         }
         return ast;
