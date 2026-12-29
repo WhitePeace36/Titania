@@ -5062,6 +5062,13 @@ public:
         resolution_ = dwResolution;
         return S_OK;
     }
+    static void drain_track_snap(std::vector<TrackEntry> &v)
+    {
+        while (!v.empty()) {
+            TrackEntry tmp = std::move(v.back());
+            v.pop_back();
+        }
+    }
     HRESULT WINAPI GetTrack(const GUID *rguidType, DWORD dwGroupBits, DWORD dwIndex, IDirectMusicTrack8_ **ppTrack) override
     {
         if (!tt_probe_out_ptr((void **)ppTrack)) return E_POINTER;
@@ -5072,9 +5079,16 @@ public:
         auto *snap = new (std::nothrow) std::vector<TrackEntry>();
         if (!snap) return E_OUTOFMEMORY;
         tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<TrackEntry> *>(p); });
+        bool oom = false;
         {
             tt::ScopedLock l(mtx_);
-            *snap = tracks_;
+            if (!tt::try_vec_grow(*snap, tracks_.size())) oom = true;
+            else *snap = tracks_;
+        }
+        if (oom) {
+            snap_undo.end();
+            delete snap;
+            return E_OUTOFMEMORY;
         }
         IDirectMusicTrack8_ *found = nullptr;
         DWORD match = 0;
@@ -5104,6 +5118,7 @@ public:
         if (!found) hr = DMUS_E_NOT_FOUND_;
         else if (!tt::com_addref_safe(found)) hr = E_POINTER;
         else if (!put_guest(ppTrack, found)) { dm_callref_release(found); hr = E_POINTER; }
+        drain_track_snap(*snap);
         snap_undo.end();
         delete snap;
         return hr;
@@ -5230,6 +5245,7 @@ public:
                 matched++;
             }
         }
+        drain_track_snap(*snap.v);
         return hr;
     }
     HRESULT WINAPI SetParam(const GUID *rguidType, DWORD dwGroupBits, DWORD dwIndex, MUSIC_TIME_ mtTime, void *pParam) override
@@ -5261,6 +5277,7 @@ public:
                 matched++;
             }
         }
+        drain_track_snap(*snap.v);
         return hr;
     }
     HRESULT WINAPI Clone(MUSIC_TIME_, MUSIC_TIME_, IDirectMusicSegment8_ **ppSegment) override
@@ -5767,7 +5784,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                 spawn_undo.held(this);
                 need_spawn = true;
             }
-            pthread_cond_signal(&player_cv_);
+            pthread_cond_broadcast(&player_cv_);
         }
         if (need_spawn) {
             auto *ps = new (std::nothrow) PlayerStart{ this, spawn_gen };
@@ -6486,7 +6503,7 @@ public:
                     it = active_plays_.erase(it);
                 } else ++it;
             }
-            if (!stopped_plays.empty()) pthread_cond_signal(&player_cv_);
+            if (!stopped_plays.empty()) pthread_cond_broadcast(&player_cv_);
         }
         if (!to_rel.empty() && graph_has_tool()) {
             REFERENCE_TIME now_rt = 0;
@@ -7025,13 +7042,13 @@ public:
             float t = 1.0f; if (!tt_probe_peek_copy(&t, pParam, sizeof(float))) return E_POINTER;
             if (t < 0.01f || t > 100.0f) return E_INVALIDARG;
             master_tempo_ = t;
-            pthread_cond_signal(&player_cv_);
+            pthread_cond_broadcast(&player_cv_);
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfMasterVolume_)) {
             if (dwSize < sizeof(LONG)) return E_INVALIDARG;
             if (!tt_probe_peek_copy(&master_volume_, pParam, sizeof(LONG))) return E_POINTER;
-            pthread_cond_signal(&player_cv_);
+            pthread_cond_broadcast(&player_cv_);
             return S_OK;
         }
         if (tt_guid_eq(g, GUID_PerfMasterGrooveLevel_)) {

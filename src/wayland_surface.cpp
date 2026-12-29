@@ -2,6 +2,7 @@
 #include "wayland_internal.h"
 #include "user_focus.h"
 #include "gamma.h"
+#include "util/keep_errno.h"
 #include "util/try_alloc.h"
 #include <cmath>
 #include <new>
@@ -15,39 +16,52 @@ static inline int clamp_i32_d(double v, int lo, int hi)
 
 /* ------------------------------------------------------------------ shm background buffer */
 
-static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
+/* Allocate and fill a solid-color SHM memfd off tt_wl_lock() (no Wayland state touched). */
+static int solid_buffer_make_fd(uint32_t argb, int w, int h, int *stride_out, size_t *size_out)
 {
-    if (w <= 0 || h <= 0) return NULL;
+    if (w <= 0 || h <= 0) return -1;
+    tt::KeepErrno ke;
     if (w == 1 && h == 1) {
-        /* 1x1 viewport background: pwrite avoids mmap/munmap TLB shootdowns while holding tt_wl_lock(). */
+        /* 1x1 viewport background: pwrite avoids mmap/munmap TLB shootdowns. */
         int fd = memfd_create("titania-bg", MFD_CLOEXEC);
-        if (fd < 0) return NULL;
+        if (fd < 0) return -1;
         ssize_t wr;
         do { wr = pwrite(fd, &argb, 4, 0); } while (wr < 0 && errno == EINTR);
-        if (wr != 4) { close(fd); return NULL; }
-        struct wl_shm_pool *pool = wl.shm ? wl_shm_create_pool(wl.shm, fd, 4) : NULL;
-        struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, argb >> 24 == 0xFF ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888) : NULL;
-        if (pool) wl_shm_pool_destroy(pool);
-        close(fd);
-        return b;
+        if (wr != 4) { close(fd); return -1; }
+        *stride_out = 4;
+        *size_out = 4;
+        return fd;
     }
     size_t stride_sz = 0, size = 0;
     if (!tt::checked_mul((size_t)w, (size_t)4u, &stride_sz) || stride_sz > (size_t)INT32_MAX ||
         !tt::checked_mul(stride_sz, (size_t)h, &size) || size > (size_t)INT32_MAX)
-        return NULL;
-    int stride = (int)stride_sz;
+        return -1;
     int fd = memfd_create("titania-bg", MFD_CLOEXEC);
-    if (fd < 0 || !tt_fd_fill(fd, size)) { if (fd >= 0) close(fd); return NULL; }
-    uint32_t *px = ((uint32_t*)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
-    if (px == MAP_FAILED) { close(fd); return NULL; }
+    if (fd < 0 || !tt_fd_fill(fd, size)) { if (fd >= 0) close(fd); return -1; }
+    uint32_t *px = ((uint32_t *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    if (px == MAP_FAILED) { close(fd); return -1; }
     for (size_t i = 0, n = (size_t)w * (size_t)h; i < n; i++) px[i] = argb;
     munmap(px, size);
+    *stride_out = (int)stride_sz;
+    *size_out = size;
+    return fd;
+}
+
+/* Under tt_wl_lock(): bind an already-filled memfd into a wl_buffer; always closes fd. */
+static struct wl_buffer *solid_buffer_bind_locked(int fd, uint32_t argb, int w, int h, int stride, size_t size)
+{
+    if (fd < 0) return NULL;
     struct wl_shm_pool *pool = wl.shm ? wl_shm_create_pool(wl.shm, fd, (int32_t)size) : NULL;
     struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, stride, argb >> 24 == 0xFF ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888) : NULL;
     if (pool) wl_shm_pool_destroy(pool);
-    close(fd);
+    { tt::KeepErrno ke; close(fd); }
     return b;
 }
+
+/* Single-slot staging cache for a non-viewporter solid background memfd prepared off tt_wl_lock(). */
+static struct { int fd = -1; uint32_t fill = 0; int w = 0, h = 0, stride = 0; size_t size = 0; } bg_stage;
+static uint32_t background_fill(const struct tt_wl_window *ww);
+static bool fullscreen_content_bars(const struct tt_wl_window *ww);
 
 /* Declare the opaque region whenever buffers switch between XRGB and ARGB: compositors (Weston)
  * recompute a surface's opacity only when its size or opaque region changes, so an ARGB buffer
@@ -196,12 +210,36 @@ static void send_full_damage(struct wl_surface *s)
     if (wl_surface_get_version(s) >= 4) wl_surface_damage_buffer(s, 0, 0, INT32_MAX, INT32_MAX);
     else wl_surface_damage(s, 0, 0, INT32_MAX, INT32_MAX);
 }
+static void prepare_solid_bg_locked(struct tt_wl_window *ww)
+{
+    if (wl.viewporter || !wl.shm || !ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
+    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && ww->gdi[ww->gdi_last].valid && !ww->gdi[ww->gdi_last].retired &&
+        !(fullscreen_content_bars(ww) && ww->gdi[ww->gdi_last].alpha) &&
+        ww->gdi[ww->gdi_last].w == ww->surf_w && ww->gdi[ww->gdi_last].h == ww->surf_h)
+        return;
+    uint32_t fill = background_fill(ww);
+    int bw = ww->surf_w, bh = ww->surf_h;
+    if (ww->bg && ww->attached_buf == ww->bg->b && ww->bg_fill == fill &&
+        ww->attached_surf_w == bw && ww->attached_surf_h == bh)
+        return;
+    if (bg_stage.fd >= 0 && bg_stage.fill == fill && bg_stage.w == bw && bg_stage.h == bh) return;
+    int stride = 0;
+    size_t size = 0;
+    tt_wl_unlock();
+    int fd = solid_buffer_make_fd(fill, bw, bh, &stride, &size);
+    tt_wl_lock();
+    if (fd < 0) return;
+    int old_fd = bg_stage.fd;
+    bg_stage = { fd, fill, bw, bh, stride, size };
+    if (old_fd >= 0) { tt::KeepErrno ke; close(old_fd); }
+}
 void tt_wl::prepare_background_locked(struct tt_wl_window *ww)
 {
-    if (!ww->surface || ww->gdi_last < 0) return;
+    if (!ww->surface) return;
+    if (ww->gdi_last < 0) { prepare_solid_bg_locked(ww); return; }
     tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last];
-    if (!g->b || !g->valid || g->writing || g->retired) return;
-    if (g->busy == 0 || ww->attached_buf == g->b) return;
+    if (!g->b || !g->valid || g->writing || g->retired) { prepare_solid_bg_locked(ww); return; }
+    if (g->busy == 0 || ww->attached_buf == g->b) { prepare_solid_bg_locked(ww); return; }
     /* Surface was detached/replaced before compositor released g->b: clone into a free slot
      * with tt_wl_lock() dropped across memfd/fill/mmap and the pixel copy, before any protocol ack/commit. */
     int src_idx = ww->gdi_last;
@@ -307,7 +345,7 @@ static uint32_t background_fill(const struct tt_wl_window *ww)
     }
     return (wl.alpha_mgr ? 255u : (uint32_t)ww->c_alpha) << 24;   /* (else apply_alpha_modifier does the constant alpha) */
 }
-static void attach_background_buf(struct tt_wl_window *ww)
+static void attach_background_buf(struct tt_wl_window *ww, bool allow_unlock)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
     if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && ww->gdi[ww->gdi_last].valid && !ww->gdi[ww->gdi_last].retired &&
@@ -355,9 +393,9 @@ static void attach_background_buf(struct tt_wl_window *ww)
         }
     }
     uint32_t fill = background_fill(ww);
-    declare_opaque(ww, fill >> 24 != 0xFF);
-    apply_alpha_modifier(ww);
     if (wl.viewporter) {
+        declare_opaque(ww, fill >> 24 != 0xFF);
+        apply_alpha_modifier(ww);
         bool same = ww->bg && ww->bg_fill == fill, attached = ww->bg && ww->attached_buf == ww->bg->b;
         if (same && attached && ww->bg->busy > 0) {
             wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
@@ -370,7 +408,12 @@ static void attach_background_buf(struct tt_wl_window *ww)
             buf_retire(ww->bg);
             ww->bg = NULL;
         }
-        if (!ww->bg) ww->bg = buf_wrap(solid_buffer(fill, 1, 1));
+        if (!ww->bg) {
+            int stride = 0;
+            size_t size = 0;
+            int fd = wl.shm ? solid_buffer_make_fd(fill, 1, 1, &stride, &size) : -1;
+            ww->bg = buf_wrap(solid_buffer_bind_locked(fd, fill, 1, 1, stride, size));
+        }
         if (!ww->bg) return;
         ww->bg_fill = fill;
         ww->bg->busy++;
@@ -380,23 +423,68 @@ static void attach_background_buf(struct tt_wl_window *ww)
         ww->attached_surf_h = ww->surf_h;
         wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
     } else {
+        int bw = ww->surf_w, bh = ww->surf_h;
+        if (ww->bg && ww->attached_buf == ww->bg->b && ww->bg_fill == fill &&
+            ww->attached_surf_w == bw && ww->attached_surf_h == bh) {
+            declare_opaque(ww, fill >> 24 != 0xFF);
+            apply_alpha_modifier(ww);
+            return;
+        }
+        if (!wl.shm) return;
+        int fd = -1, stride = 0;
+        size_t size = 0;
+        if (bg_stage.fd >= 0 && bg_stage.fill == fill && bg_stage.w == bw && bg_stage.h == bh) {
+            fd = bg_stage.fd; stride = bg_stage.stride; size = bg_stage.size;
+            bg_stage.fd = -1;
+        } else if (allow_unlock) {
+            struct wl_surface *orig_surf = ww->surface;
+            for (int tries = 0; tries < 2; tries++) {
+                tt_wl_unlock();
+                int tmp_fd = solid_buffer_make_fd(fill, bw, bh, &stride, &size);
+                tt_wl_lock();
+                if (tmp_fd < 0) return;
+                if (!ww->surface || ww->surface != orig_surf || !wl.shm || ww->surf_w <= 0 || ww->surf_h <= 0) {
+                    tt::KeepErrno ke;
+                    close(tmp_fd);
+                    return;
+                }
+                uint32_t cur_fill = background_fill(ww);
+                if (ww->surf_w == bw && ww->surf_h == bh && cur_fill == fill) {
+                    fd = tmp_fd;
+                    break;
+                }
+                { tt::KeepErrno ke; close(tmp_fd); }
+                bw = ww->surf_w; bh = ww->surf_h; fill = cur_fill;
+            }
+            if (fd < 0) return;
+        } else {
+            fd = solid_buffer_make_fd(fill, bw, bh, &stride, &size);
+            if (fd < 0) return;
+        }
+        struct tt_wl_buf *nb = buf_wrap(solid_buffer_bind_locked(fd, fill, bw, bh, stride, size));
+        if (!nb) return;
+        declare_opaque(ww, fill >> 24 != 0xFF);
+        apply_alpha_modifier(ww);
         if (ww->bg && ww->attached_buf == ww->bg->b) __atomic_store_n(&ww->attached_buf, (struct wl_buffer *)NULL, __ATOMIC_RELEASE);
         buf_retire(ww->bg);
-        ww->bg = buf_wrap(solid_buffer(fill, ww->surf_w, ww->surf_h));
-        if (!ww->bg) return;
+        ww->bg = nb;
         ww->bg_fill = fill;
         ww->bg->busy++;
         wl_surface_attach(ww->surface, ww->bg->b, 0, 0);
         __atomic_store_n(&ww->attached_buf, ww->bg->b, __ATOMIC_RELEASE);
-        ww->attached_surf_w = ww->surf_w;
-        ww->attached_surf_h = ww->surf_h;
+        ww->attached_surf_w = bw;
+        ww->attached_surf_h = bh;
     }
     send_full_damage(ww->surface);
 }
+static void attach_background_impl(struct tt_wl_window *ww, bool allow_unlock)
+{
+    attach_background_buf(ww, allow_unlock);
+    sync_window_geometry(ww);
+}
 void tt_wl::attach_background(struct tt_wl_window *ww)
 {
-    attach_background_buf(ww);
-    sync_window_geometry(ww);
+    attach_background_impl(ww, false);
 }
 
 /* GDI window content: copied into one of three shm buffers (a free one: the compositor releases
@@ -520,16 +608,19 @@ static void snap_compose_locked(const struct tt_wl_window *ww, compose_snap &s)
     s.c_pixel_alpha = ww->c_pixel_alpha;
     s.c_clip_on = ww->c_clip_on;
     s.boxes.clear();
-    if (s.c_clip_on) {
-        int nb = 0;
-        pixman_box32_t *bx = pixman_region32_rectangles((pixman_region32_t *)&ww->c_clip, &nb);
-        if (nb > 0) s.boxes.assign(bx, bx + nb);
-    }
-    s.nclip = s.boxes.size();
-    if (ww->c_solid_on) {
-        int nb = 0;
-        pixman_box32_t *bx = pixman_region32_rectangles((pixman_region32_t *)&ww->c_solid, &nb);
-        s.boxes.insert(s.boxes.end(), bx, bx + nb);
+    int nclip = 0, nsolid = 0;
+    pixman_box32_t *clip_bx = s.c_clip_on ? pixman_region32_rectangles((pixman_region32_t *)&ww->c_clip, &nclip) : NULL;
+    pixman_box32_t *solid_bx = ww->c_solid_on ? pixman_region32_rectangles((pixman_region32_t *)&ww->c_solid, &nsolid) : NULL;
+    if (nclip < 0) nclip = 0;
+    if (nsolid < 0) nsolid = 0;
+    size_t total = (size_t)nclip + (size_t)nsolid;
+    if (total > 0 && tt::try_vec_grow(s.boxes, total)) {
+        for (int i = 0; i < nclip; i++) s.boxes.push_back(clip_bx[i]);
+        s.nclip = s.boxes.size();
+        for (int i = 0; i < nsolid; i++) s.boxes.push_back(solid_bx[i]);
+    } else {
+        s.nclip = 0;
+        if (total > 0) s.c_clip_on = false;
     }
 }
 static bool in_solid_boxes(const compose_snap &s, int x, int y)
@@ -700,8 +791,8 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
     }
     /* DGR-3: fullscreen aspect-fit bars beside a content subsurface stay opaque black rather than attaching an alpha GDI glass buffer */
     if (fullscreen_content_bars(ww) && g->alpha) {
-        attach_background(ww);
-        wl_surface_commit(ww->surface);
+        attach_background_impl(ww, true);
+        if (ww->surface) wl_surface_commit(ww->surface);
         return;
     }
     bool prev_gdi = false;
@@ -1173,7 +1264,7 @@ void tt_wl_set_compose(struct tt_wl_window *ww, int const_alpha, uint32_t key, c
     }
     /* nothing drawn yet: no frame will bring the new state, the background follows it now */
     bool bg = ww->surface && ww->configured && ww->shown && ww->bg && ww->attached_buf == ww->bg->b && (ca_changed || ww->bg_fill != background_fill(ww));
-    if (bg) { attach_background(ww); wl_surface_commit(ww->surface); }
+    if (bg) { attach_background_impl(ww, true); if (ww->surface) wl_surface_commit(ww->surface); else bg = false; }
     tt_wl_unlock();
     if (bg) flush();
 }
@@ -1734,33 +1825,45 @@ static bool env_positive_u64(const char *name, uint64_t *out)
     return parse_positive_u64(getenv(name), out);
 }
 /* Per-program Wayland app_id: "steam_app_<id>" when SteamAppId/SteamGameId is a positive integer,
- * else the sanitized running .exe basename, falling back to "titania". */
-std::string tt_wl_app_id(void)
+ * else the sanitized running .exe basename, falling back to "titania". Zero heap allocations. */
+static const char *wl_app_id_buf(char *buf, size_t cap)
 {
     uint64_t sid = 0;
     if (env_positive_u64("SteamAppId", &sid) || env_positive_u64("SteamGameId", &sid)) {
-        char buf[64];
-        snprintf(buf, sizeof buf, "steam_app_%llu", (unsigned long long)sid);
+        snprintf(buf, cap, "steam_app_%llu", (unsigned long long)sid);
         return buf;
     }
     extern const char *tt_exe_path(void);
     const char *exe = tt_exe_path();
     if (!exe || !*exe) exe = (tt_argv && tt_argv[0]) ? tt_argv[0] : NULL;
-    if (exe && *exe) {
+    if (exe && *exe && cap > 1) {
         const char *base = exe;
         for (const char *p = exe; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
-        std::string out;
-        out.reserve(64);
+        size_t lim = cap - 1 < 200 ? cap - 1 : 200;
+        size_t n = 0;
         bool has_alnum = false;
-        for (const char *p = base; *p && out.size() < 200; p++) {
+        for (const char *p = base; *p && n < lim; p++) {
             unsigned char c = (unsigned char)*p;
-            if (c <= 0x20 || c == 0x7f || c == '/' || c == '\\') out.push_back('_');
+            if (c <= 0x20 || c == 0x7f || c == '/' || c == '\\') buf[n++] = '_';
             else {
                 if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0x80) has_alnum = true;
-                out.push_back((char)c);
+                buf[n++] = (char)c;
             }
         }
-        if (has_alnum && !out.empty()) return out;
+        buf[n] = '\0';
+        if (has_alnum && n > 0) return buf;
+    }
+    return "titania";
+}
+std::string tt_wl_app_id(void)
+{
+    char buf[208];
+    const char *s = wl_app_id_buf(buf, sizeof buf);
+    size_t len = strlen(s);
+    std::string out;
+    if (tt::try_str_reserve(out, len)) {
+        out.assign(s, len);
+        return out;
     }
     return "titania";
 }
@@ -1768,18 +1871,49 @@ std::string tt_wl_app_id(void)
 extern std::vector<tt_wl_icon_image> tt_wlhints_icon_scale(const std::vector<tt_wl_icon_image> &native_in, const std::vector<int> &sizes);
 struct tt_wl_ti_icon_t tt_wl::ti_icon;
 static void apply_icon(struct tt_wl_window *ww);
+static bool try_copy_icon_images(const std::vector<tt_wl_icon_image> &src, std::vector<tt_wl_icon_image> &dst)
+{
+    dst.clear();
+    if (!tt::try_vec_grow(dst, src.size())) return false;
+    for (const tt_wl_icon_image &im : src) {
+        tt_wl_icon_image copy;
+        copy.size = im.size;
+        if (!tt::try_vec_grow(copy.px, im.px.size())) { dst.clear(); return false; }
+        copy.px.assign(im.px.begin(), im.px.end());
+        dst.push_back(std::move(copy));
+    }
+    return true;
+}
+static bool try_probe_icon_scale(const std::vector<tt_wl_icon_image> &nat, const std::vector<int> &sizes)
+{
+    size_t bytes = 0;
+    if (!tt::checked_mul(nat.size() + sizes.size(), sizeof(tt_wl_icon_image), &bytes)) return false;
+    for (const tt_wl_icon_image &im : nat) {
+        size_t pb = 0;
+        if (!tt::checked_mul(im.px.size(), sizeof(uint32_t), &pb) || __builtin_add_overflow(bytes, pb, &bytes)) return false;
+    }
+    for (int sz : sizes) {
+        size_t ib = 0;
+        if (sz > 0 && gdi_buf_bytes(sz, sz, &ib)) {
+            if (__builtin_add_overflow(bytes, ib, &bytes)) return false;
+        }
+    }
+    return tt::try_alloc_probe(bytes);
+}
 static void icon_size(void *d, struct xdg_toplevel_icon_manager_v1 *m, int32_t size)
 {
     (void)d; (void)m;
     size_t ib = 0;
-    if (size > 0 && gdi_buf_bytes(size, size, &ib) && ib <= (size_t)INT32_MAX) ti_icon.pending.push_back(size);
+    if (size > 0 && gdi_buf_bytes(size, size, &ib) && ib <= (size_t)INT32_MAX &&
+        tt::try_vec_grow(ti_icon.pending, ti_icon.pending.size() + 1))
+        ti_icon.pending.push_back(size);
 }
 static void icon_done(void *d, struct xdg_toplevel_icon_manager_v1 *m)
 {
     (void)d; (void)m;
     tt_wl_lock();
     bool changed = (ti_icon.sizes != ti_icon.pending);
-    ti_icon.sizes = ti_icon.pending;
+    ti_icon.sizes.swap(ti_icon.pending);
     ti_icon.pending.clear();
     bool reapplied = false;
     if (wl.ok) {
@@ -1787,8 +1921,11 @@ static void icon_done(void *d, struct xdg_toplevel_icon_manager_v1 *m)
             if (ww && ww->win && ww->top && !ww->is_popup && ww->icon_images &&
                 ((changed && ww->icon_native && !ww->icon_native->empty()) ||
                  (!ww->icon_on_top && !ww->icon_images->empty()))) {
-                if (changed && ww->icon_native && !ww->icon_native->empty())
-                    *ww->icon_images = tt_wlhints_icon_scale(*ww->icon_native, ti_icon.sizes);
+                if (changed && ww->icon_native && !ww->icon_native->empty()) {
+                    if (!try_probe_icon_scale(*ww->icon_native, ti_icon.sizes)) continue;
+                    std::vector<tt_wl_icon_image> scaled = tt_wlhints_icon_scale(*ww->icon_native, ti_icon.sizes);
+                    ww->icon_images->swap(scaled);
+                }
                 apply_icon(ww);
                 reapplied = true;
             }
@@ -1799,7 +1936,14 @@ static void icon_done(void *d, struct xdg_toplevel_icon_manager_v1 *m)
 }
 const struct xdg_toplevel_icon_manager_v1_listener tt_wl::icon_manager_listener = { icon_size, icon_done };
 bool tt_wl_icon_supported(void) { return tt_wl_available() && ti_icon.mgr; }
-std::vector<int> tt_wl_icon_sizes(void) { tt_wl_lock(); std::vector<int> v = ti_icon.sizes; tt_wl_unlock(); return v; }
+std::vector<int> tt_wl_icon_sizes(void)
+{
+    std::vector<int> v;
+    tt_wl_lock();
+    if (tt::try_vec_grow(v, ti_icon.sizes.size())) v = ti_icon.sizes;
+    tt_wl_unlock();
+    return v;
+}
 void tt_wl::icon_release(struct xdg_toplevel_icon_v1 *icon, std::vector<struct wl_buffer *> *bufs)
 {
     if (icon) xdg_toplevel_icon_v1_destroy(icon);   /* first: the buffers must outlive it */
@@ -1831,7 +1975,8 @@ static void apply_icon(struct tt_wl_window *ww)
         struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)total);
         struct xdg_toplevel_icon_v1 *icon = pool ? xdg_toplevel_icon_manager_v1_create_icon(ti_icon.mgr) : NULL;
         std::vector<struct wl_buffer *> *bufs = icon ? new (std::nothrow) std::vector<struct wl_buffer *> : NULL;
-        if (!bufs) {
+        if (!bufs || !tt::try_vec_grow(*bufs, imgs->size())) {
+            delete bufs;
             if (icon) xdg_toplevel_icon_v1_destroy(icon);
             if (pool) wl_shm_pool_destroy(pool);
             munmap(map, total);
@@ -1868,8 +2013,23 @@ int tt_wl::icon_sets;   /* image sets alive (test hook: freed with their window)
 void tt_wl_set_icon(struct tt_wl_window *ww, const std::vector<tt_wl_icon_image> &images)
 {
     if (!ww || !wl.ok) return;
+    std::vector<tt_wl_icon_image> nat_copy;
+    if (!try_copy_icon_images(images, nat_copy)) return;
+    std::vector<int> snap_sizes;
     tt_wl_lock();
     if (!ww->win) { tt_wl_unlock(); return; }
+    if (!tt::try_vec_grow(snap_sizes, ti_icon.sizes.size())) { tt_wl_unlock(); return; }
+    snap_sizes = ti_icon.sizes;
+    tt_wl_unlock();
+    if (!try_probe_icon_scale(nat_copy, snap_sizes)) return;
+    std::vector<tt_wl_icon_image> scaled = tt_wlhints_icon_scale(nat_copy, snap_sizes);
+    std::vector<tt_wl_icon_image> old_nat, old_img;
+    tt_wl_lock();
+    if (!ww->win) { tt_wl_unlock(); return; }
+    if (ti_icon.sizes != snap_sizes) {
+        if (!try_probe_icon_scale(nat_copy, ti_icon.sizes)) { tt_wl_unlock(); return; }
+        scaled = tt_wlhints_icon_scale(nat_copy, ti_icon.sizes);
+    }
     if (!ww->icon_images) {
         auto *imgs = new (std::nothrow) std::vector<tt_wl_icon_image>;
         auto *nat  = imgs ? new (std::nothrow) std::vector<tt_wl_icon_image> : NULL;
@@ -1881,8 +2041,10 @@ void tt_wl_set_icon(struct tt_wl_window *ww, const std::vector<tt_wl_icon_image>
         ww->icon_native = new (std::nothrow) std::vector<tt_wl_icon_image>;
         if (!ww->icon_native) { tt_wl_unlock(); return; }
     }
-    *ww->icon_native = images;
-    *ww->icon_images = tt_wlhints_icon_scale(images, ti_icon.sizes);
+    old_nat.swap(*ww->icon_native);
+    ww->icon_native->swap(nat_copy);
+    old_img.swap(*ww->icon_images);
+    ww->icon_images->swap(scaled);
     apply_icon(ww);
     tt_wl_unlock();
     flush();
@@ -1996,13 +2158,16 @@ void tt_wl_set_owner(struct tt_wl_window *ww, struct tt_wl_window *owner, bool d
     tt_wl_lock();
     if (!ww->win) { tt_wl_unlock(); return; }
     if (owner && !owner->win) owner = NULL;
-    ww->owner_ww = owner; ww->want_dialog = dialog; ww->want_modal = modal;
     auto it = std::find(dlg.owned.begin(), dlg.owned.end(), ww);
     if (owner) {
-        if (it == dlg.owned.end()) dlg.owned.push_back(ww);
+        if (it == dlg.owned.end()) {
+            if (!tt::try_vec_grow(dlg.owned, dlg.owned.size() + 1)) { tt_wl_unlock(); return; }
+            dlg.owned.push_back(ww);
+        }
     } else if (it != dlg.owned.end()) {
         dlg.owned.erase(it);
     }
+    ww->owner_ww = owner; ww->want_dialog = dialog; ww->want_modal = modal;
     if (wl.ok) apply_dialog(ww);
     tt_wl_unlock();
     if (wl.ok) flush();
@@ -2042,19 +2207,26 @@ int tt_wl_test_h18a_surface(tt_window *w)
 {
     if (!w) return 0;
     tt_wl_lock();
-    auto saved_sizes = ti_icon.sizes;
-    auto saved_pending = ti_icon.pending;
+    std::vector<int> saved_sizes, saved_pending;
+    saved_sizes.swap(ti_icon.sizes);
+    saved_pending.swap(ti_icon.pending);
     bool saved_ok = wl.ok;
     struct xdg_toplevel_icon_manager_v1 *saved_mgr = ti_icon.mgr;
     int saved_sets = icon_sets;
-    ti_icon.sizes.clear();
-    ti_icon.pending.clear();
     ti_icon.mgr = NULL;   /* keep apply_icon a no-op on Wayland proxies */
     wl.ok = true;
 
     struct tt_wl_window tmp = {};
     tmp.win = w;
     tmp.top = (struct xdg_toplevel *)(uintptr_t)1;
+    if (!tt::try_vec_grow(wl.toplevels, wl.toplevels.size() + 1)) {
+        ti_icon.sizes.swap(saved_sizes);
+        ti_icon.pending.swap(saved_pending);
+        ti_icon.mgr = saved_mgr;
+        wl.ok = saved_ok;
+        tt_wl_unlock();
+        return 0;
+    }
     wl.toplevels.push_back(&tmp);
     tt_wl_unlock();
 
@@ -2085,7 +2257,8 @@ int tt_wl_test_h18a_surface(tt_window *w)
     ti_icon.mgr = saved_mgr;
     wl.ok = saved_ok;
     tt_wl_unlock();
-    return (has32 && has48 && has1028) ? 0x02 : 0;
+    bool solid_ok = test_solid_buffer_null_pool();
+    return (has32 && has48 && has1028 && solid_ok) ? 0x02 : 0;
 }
 /* test hooks: bit 0 a parent is set, bit 1 an xdg_dialog_v1 exists, bit 2 it is modal */
 int tt_wl_test_dialog(struct tt_wl_window *ww)
@@ -2126,8 +2299,8 @@ static bool attention_locked(struct tt_wl_window *ww)
         xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
         /* Omit set_surface (requestor surface) and set_serial so compositors like KWin treat this as
          * demands-attention rather than a same-app focus transfer (wlhints L2013). */
-        std::string app_id = tt_wl_app_id();
-        xdg_activation_token_v1_set_app_id(a->token, app_id.c_str());   /* the toplevels' app_id */
+        char app_id_buf[208];
+        xdg_activation_token_v1_set_app_id(a->token, wl_app_id_buf(app_id_buf, sizeof app_id_buf));   /* the toplevels' app_id */
         xdg_activation_token_v1_commit(a->token);
     }
     return ok;
@@ -2313,8 +2486,8 @@ bool tt_wl::focus_request(struct tt_wl_window *ww)
     xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
     xdg_activation_token_v1_set_serial(a->token, wl.last_serial, wl.seat);
     xdg_activation_token_v1_set_surface(a->token, f->surface);
-    std::string app_id = tt_wl_app_id();
-    xdg_activation_token_v1_set_app_id(a->token, app_id.c_str());
+    char app_id_buf[208];
+    xdg_activation_token_v1_set_app_id(a->token, wl_app_id_buf(app_id_buf, sizeof app_id_buf));
     xdg_activation_token_v1_commit(a->token);
     return true;
 }
@@ -2431,8 +2604,8 @@ void *tt_wl_child_token_begin(void)
                     xdg_activation_token_v1_add_listener(t, &child_token_listener, c);
                     xdg_activation_token_v1_set_serial(t, wl.last_serial, wl.seat);
                     xdg_activation_token_v1_set_surface(t, f->surface);
-                    std::string app_id = tt_wl_app_id();
-                    xdg_activation_token_v1_set_app_id(t, app_id.c_str());
+                    char app_id_buf[208];
+                    xdg_activation_token_v1_set_app_id(t, wl_app_id_buf(app_id_buf, sizeof app_id_buf));
                     xdg_activation_token_v1_commit(t);
                     __atomic_add_fetch(&child_requests, 1, __ATOMIC_RELAXED);
                 } else {
@@ -2748,7 +2921,8 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     ww->app_w = report_w; ww->app_h = report_h;
     size_limits(ww);   /* fullscreen left: the fixed size is back now, not with some later set_app_size */
     update_vk_viewport(ww);
-    attach_background(ww);
+    attach_background_impl(ww, true);
+    if (!ww->surface) { tt_wl_unlock(); return; }
     pres_request(ww, false);
     if ((ww->vk_surface || ww->vk_extras) && !ww->fb_content && !ww->pres_next_ns) pres_request(ww, true);
     update_constraint(ww);   /* clip region in surface units follows the new size/scale; committed right below */
@@ -2824,7 +2998,8 @@ static bool resize_for_scale_impl(struct tt_wl_window *ww, double ds, bool allow
         if (allow_unlock) prepare_background_locked(ww);
         if (!ww->win || !ww->configured || !ww->shown || !ww->surface) return false;
         update_vk_viewport(ww);
-        attach_background(ww);
+        attach_background_impl(ww, allow_unlock);
+        if (!ww->surface) return false;
         update_constraint(ww);
         wl_surface_commit(ww->surface);
         return true;
@@ -2838,14 +3013,15 @@ static bool resize_for_scale_impl(struct tt_wl_window *ww, double ds, bool allow
         if (allow_unlock) prepare_background_locked(ww);
         if (!ww->win || !ww->configured || !ww->shown || !ww->surface) return false;
         update_vk_viewport(ww);
-        attach_background(ww);
+        attach_background_impl(ww, allow_unlock);
+        if (!ww->surface) return false;
         update_constraint(ww);
         reposition_child_popups_locked(ww, false);
         wl_surface_commit(ww->surface);
-        pending_cfg_note note = { ww->win->hwnd, rw, rh, ww->cfg_fullscreen, ww->cfg_maximized, ww->activated };
+        pending_cfg_note note = { ww->win ? ww->win->hwnd : NULL, rw, rh, ww->cfg_fullscreen, ww->cfg_maximized, ww->activated };
         if (cfg_out) {
             *cfg_out = note;
-        } else if (wl.ok) {
+        } else if (wl.ok && note.hwnd) {
             if (auto *heap_note = new (std::nothrow) pending_cfg_note(note))
                 tt_wl_defer_delete(dispatch_cfg_note, heap_note);
         }
@@ -2860,7 +3036,8 @@ static bool resize_for_scale_impl(struct tt_wl_window *ww, double ds, bool allow
         if (allow_unlock) prepare_background_locked(ww);
         if (ww->configured && ww->shown && ww->surface) {
             update_vk_viewport(ww);
-            attach_background(ww);
+            attach_background_impl(ww, allow_unlock);
+            if (!ww->surface) return false;
             update_constraint(ww);
             reposition_child_popups_locked(ww, false);   /* the scale changed: so did the children's place in surface units */
             wl_surface_commit(ww->surface);
@@ -2927,13 +3104,17 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
             ww->scale = s;
             if (wl.pointer_focus == ww) cursor_scale_changed();
             if (!ww->is_popup && !ww->is_layer && tt_user32::proc_dpi_aware()) {
-                if (pending_scale_resizes.empty() || pending_scale_resizes.back() != ww)
+                if ((pending_scale_resizes.empty() || pending_scale_resizes.back() != ww) &&
+                    tt::try_vec_grow(pending_scale_resizes, pending_scale_resizes.size() + 1)) {
                     pending_scale_resizes.push_back(ww);
-                __atomic_add_fetch(&pending_dpi_count, 1, __ATOMIC_RELEASE);
+                    __atomic_add_fetch(&pending_dpi_count, 1, __ATOMIC_RELEASE);
+                }
                 if (ww->win && ww->shown && ww->out_last) {
                     uint32_t dpi = (scale120 * 4u + 2u) / 5u;
-                    pending_dpi_notes.push_back({ ww->win, dpi ? dpi : 96u });
-                    __atomic_add_fetch(&pending_dpi_count, 1, __ATOMIC_RELEASE);
+                    if (tt::try_vec_grow(pending_dpi_notes, pending_dpi_notes.size() + 1)) {
+                        pending_dpi_notes.push_back({ ww->win, dpi ? dpi : 96u });
+                        __atomic_add_fetch(&pending_dpi_count, 1, __ATOMIC_RELEASE);
+                    }
                 }
             }
         }
@@ -2946,13 +3127,24 @@ void tt_wl::test_fscale_preferred(struct tt_wl_window *ww, uint32_t scale120)
 }
 bool tt_wl::test_solid_buffer_null_pool(void)
 {
+    int stride = 0;
+    size_t size = 0;
+    const uint32_t want = 0xFFFF0000u;
+    int fd = solid_buffer_make_fd(want, 64, 32, &stride, &size);
+    if (fd < 0 || stride != 256 || size != 64u * 32u * 4u) {
+        if (fd >= 0) { tt::KeepErrno ke; close(fd); }
+        return false;
+    }
+    uint32_t first = 0, last = 0;
+    ssize_t r1 = pread(fd, &first, 4, 0);
+    ssize_t r2 = pread(fd, &last, 4, (off_t)(size - 4));
     tt_wl_lock();
     struct wl_shm *saved = wl.shm;
     wl.shm = NULL;
-    struct wl_buffer *b = solid_buffer(0xFFFF0000u, 2, 2);
+    struct wl_buffer *b = solid_buffer_bind_locked(fd, want, 64, 32, stride, size);
     wl.shm = saved;
     tt_wl_unlock();
-    return b == NULL;
+    return b == NULL && r1 == 4 && r2 == 4 && first == want && last == want;
 }
 static const struct wp_fractional_scale_v1_listener fscale_listener = { fscale_preferred };
 
@@ -2999,7 +3191,7 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
     if (!ww->top) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; return; }
     ww->surf_role = 1;
     xdg_toplevel_add_listener(ww->top, &toplevel_listener, ww);
-    { std::string app_id = tt_wl_app_id(); xdg_toplevel_set_app_id(ww->top, app_id.c_str()); }
+    { char app_id_buf[208]; xdg_toplevel_set_app_id(ww->top, wl_app_id_buf(app_id_buf, sizeof app_id_buf)); }
     if (wl.deco_mgr) {
         ww->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(wl.deco_mgr, ww->top);
         if (ww->deco) {
@@ -3051,6 +3243,12 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     ww->decorated = tt_window_wants_ssd(w);
     ww->resizable = (w->style & 0x00040000) != 0;            /* WS_THICKFRAME */
     tt_wl_lock();
+    if (!tt::try_vec_grow(wl.toplevels, wl.toplevels.size() + 1)) {
+        tt_wl_unlock();
+        free(ww->cached_title);
+        free(ww);
+        return NULL;
+    }
     wl.toplevels.push_back(ww);
     tt_wl_unlock();
     return ww;

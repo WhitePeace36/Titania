@@ -44,67 +44,8 @@ template <typename T> static inline bool d3drm_poke(T *dst, T v) { return tt_pro
 static bool d3drm_peek_len(const char *s, size_t *len) { return tt_peek_len(s, len); }
 
 template <typename T> using ComHolder = tt::ComBoxNode<T>;
-template <typename T>
-class ComBox {
-    ComHolder<T> *h_ = nullptr;
-public:
-    ComBox() = default;
-    explicit ComBox(ComHolder<T> *h) : h_(h) {}
-    ComBox(const ComBox &o) : h_(o.h_) { if (h_) h_->pin(); }
-    ComBox(ComBox &&o) noexcept : h_(o.h_) { o.h_ = nullptr; }
-    ComBox &operator=(const ComBox &o)
-    {
-        if (h_ != o.h_) {
-            ComHolder<T> *old = h_;
-            h_ = o.h_;
-            if (h_) h_->pin();
-            if (old) old->release();
-        }
-        return *this;
-    }
-    ComBox &operator=(ComBox &&o) noexcept
-    {
-        if (this != &o) {
-            ComHolder<T> *old = h_;
-            h_ = o.h_;
-            o.h_ = nullptr;
-            if (old) old->release();
-        }
-        return *this;
-    }
-    ~ComBox() { reset(); }
-    void reset()
-    {
-        ComHolder<T> *old = h_;
-        h_ = nullptr;
-        if (old) old->release();
-    }
-    void swap(ComBox &o) noexcept { ComHolder<T> *t = h_; h_ = o.h_; o.h_ = t; }
-    ComHolder<T> *take() noexcept { ComHolder<T> *h = h_; h_ = nullptr; return h; }
-    ComHolder<T> *share() const noexcept { if (h_) h_->pin(); return h_; }
-    explicit operator bool() const { return h_ != nullptr; }
-    ComHolder<T> *operator->() const { return h_; }
-};
-
-template <typename T>
-struct ComBoxPin {
-    ComHolder<T> *h_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit ComBoxPin(ComHolder<T> *h = nullptr)
-        : h_(h), undo_(h, [](void *p) { if (p) static_cast<ComHolder<T> *>(p)->release(); }) {}
-    __attribute__((always_inline)) ~ComBoxPin()
-    {
-        undo_.end();
-        if (h_) { ComHolder<T> *h = h_; h_ = nullptr; h->release(); }
-    }
-    void set(ComHolder<T> *h) { ComHolder<T> *old = h_; h_ = h; undo_.held(h); if (old) old->release(); }
-    void reset() { if (h_) { ComHolder<T> *h = h_; h_ = nullptr; undo_.held(nullptr); h->release(); } }
-    ComBox<T> detach_box() { ComHolder<T> *h = h_; h_ = nullptr; undo_.held(nullptr); return ComBox<T>(h); }
-    explicit operator bool() const { return h_ != nullptr; }
-    ComHolder<T> *operator->() const { return h_; }
-    ComBoxPin(const ComBoxPin &) = delete;
-    ComBoxPin &operator=(const ComBoxPin &) = delete;
-};
+template <typename T> using ComBox = tt::ComBox<T>;
+template <typename T> using ComBoxPin = tt::ComBoxPin<T>;
 
 template <typename T>
 struct HeapVecPin {
@@ -114,6 +55,12 @@ struct HeapVecPin {
         : v_(v), undo_(v, [](void *p) { delete static_cast<std::vector<T> *>(p); }) {}
     __attribute__((always_inline)) ~HeapVecPin()
     {
+        if (v_) {
+            while (!v_->empty()) {
+                [[maybe_unused]] T tmp = std::move(v_->back());
+                v_->pop_back();
+            }
+        }
         undo_.end();
         delete v_;
     }
@@ -130,6 +77,7 @@ struct D3drmSelfPin {
     tt::UnwindUndo undo_;
     static void drop(void *x)
     {
+        if (!x || tt_unwind_ending) return;
         auto *o = static_cast<T *>(x);
         if constexpr (requires { o->release(); }) o->release();
         else o->Release();
@@ -143,8 +91,8 @@ struct D3drmSelfPin {
     D3drmSelfPin(const D3drmSelfPin &) = delete;
     D3drmSelfPin &operator=(const D3drmSelfPin &) = delete;
 };
-template <typename T> static ComBox<T> adopt_com(T *p) { return ComBox<T>(ComHolder<T>::adopt(p)); }
-template <typename T> static ComBox<T> retain_com(T *p) { return ComBox<T>(ComHolder<T>::retain(p)); }
+template <typename T> static ComBox<T> adopt_com(T *p) { return ComBox<T>::adopt(p); }
+template <typename T> static ComBox<T> retain_com(T *p) { return ComBox<T>::retain(p); }
 
 static HRESULT d3drm_qi_safe(tt::IUnknown *p, const GUID &iid, void **out)
 {
@@ -695,9 +643,9 @@ static HRESULT d3drm_make_array(const GUID &iid, const std::vector<ComBox<T>> &s
     if (!raw) return E_OUTOFMEMORY;
     raw.vec().reserve(snap.size());
     for (const auto &e : snap) {
-        if (e && e->ptr && tt::com_addref_safe(e->ptr)) {
-            refs.hold(e->ptr, d3drm_rel_unk);
-            raw.vec().push_back(e->ptr);
+        if (e && e.get() && tt::com_addref_safe(e.get())) {
+            refs.hold(e.get(), d3drm_rel_unk);
+            raw.vec().push_back(e.get());
         }
     }
     auto *a = new (std::nothrow) D3DRMArray(iid, std::move(raw.vec()));
@@ -1003,9 +951,9 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
         *out = nullptr;
         ComBoxPin<tt::IUnknown> cur;
-        { tt::ScopedLock l(st_.mu); cur.set(enable_frame_.share()); }
-        if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+        { tt::ScopedLock l(st_.mu); cur.set(ComBox<tt::IUnknown>(enable_frame_)); }
+        if (cur && tt::com_addref_safe(cur.get())) {
+            if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -1171,10 +1119,10 @@ public:
             if (!tt_probe_out_ptr((void **)out)) return D3DRMERR_BADVALUE_;
             *out = nullptr;
             ComBoxPin<tt::IUnknown> cur;
-            { tt::ScopedLock l(t->st_.mu); cur.set(t->surface_.share()); }
+            { tt::ScopedLock l(t->st_.mu); cur.set(ComBox<tt::IUnknown>(t->surface_)); }
             if (!cur) return D3DRMERR_NOTFOUND_;
-            if (!tt::com_addref_safe(cur->ptr)) return E_POINTER;
-            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return D3DRMERR_BADVALUE_; }
+            if (!tt::com_addref_safe(cur.get())) return E_POINTER;
+            if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return D3DRMERR_BADVALUE_; }
             return D3DRM_OK_;
         }
         HRESULT WINAPI SetCacheOptions(LONG imp, DWORD fl) override { tt::ScopedLock l(t->st_.mu); t->cache_imp_ = imp; t->cache_flags_ = fl; return D3DRM_OK_; }
@@ -1731,9 +1679,9 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
         *out = nullptr;
         ComBoxPin<tt::IUnknown> cur;
-        { tt::ScopedLock l(st_.mu); cur.set(tex_.share()); }
-        if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+        { tt::ScopedLock l(st_.mu); cur.set(ComBox<tt::IUnknown>(tex_)); }
+        if (cur && tt::com_addref_safe(cur.get())) {
+            if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -1742,9 +1690,9 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
         *out = nullptr;
         ComBoxPin<tt::IUnknown> cur;
-        { tt::ScopedLock l(st_.mu); cur.set(mat_.share()); }
-        if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+        { tt::ScopedLock l(st_.mu); cur.set(ComBox<tt::IUnknown>(mat_)); }
+        if (cur && tt::com_addref_safe(cur.get())) {
+            if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -2061,10 +2009,10 @@ public:
         {
             tt::ScopedLock l(st_.mu);
             if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
-            cur.set(groups_[(size_t)id].mat.share());
+            cur.set(ComBox<tt::IUnknown>(groups_[(size_t)id].mat));
         }
-        if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+        if (cur && tt::com_addref_safe(cur.get())) {
+            if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -2076,10 +2024,10 @@ public:
         {
             tt::ScopedLock l(st_.mu);
             if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
-            cur.set(groups_[(size_t)id].tex.share());
+            cur.set(ComBox<tt::IUnknown>(groups_[(size_t)id].tex));
         }
-        if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+        if (cur && tt::com_addref_safe(cur.get())) {
+            if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -3051,7 +2999,7 @@ public:
         if (arr) {
             std::vector<tt::IUnknown *> items;
             if (!tt::try_vec_grow(items, created_faces.size())) return E_OUTOFMEMORY;
-            for (auto &f : created_faces) { f->ptr->AddRef(); items.push_back(f->ptr); }
+            for (auto &f : created_faces) { f.get()->AddRef(); items.push_back(f.get()); }
             auto *a = new (std::nothrow) D3DRMArray(IID_IDirect3DRMFaceArray_, std::move(items));
             if (!a) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
             if (!d3drm_poke(arr, static_cast<ID3DRMArray *>(a))) { a->Release(); return E_INVALIDARG; }
@@ -3818,10 +3766,10 @@ public:
             {
                 tt::ScopedLock l(b->st_.mu);
                 if (idx >= b->faces_.size()) return D3DRMERR_BADVALUE_;
-                cur.set(b->faces_[idx].share());
+                cur.set(ComBox<ID3DRMFace2>(b->faces_[idx]));
             }
-            if (!tt::com_addref_safe(cur->ptr)) return E_POINTER;
-            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+            if (!tt::com_addref_safe(cur.get())) return E_POINTER;
+            if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return E_INVALIDARG; }
             return D3DRM_OK_;
         }
     } i2;
@@ -3919,7 +3867,7 @@ public:
             {
                 tt::ScopedLock l(b->st_.mu);
                 for (auto it = b->faces_.begin(); it != b->faces_.end(); ++it) {
-                    if (*it && (*it)->ptr == f) { drop = std::move(*it); b->faces_.erase(it); break; }
+                    if (*it && it->get() == f) { drop = std::move(*it); b->faces_.erase(it); break; }
                 }
             }
             if (!drop) return D3DRMERR_NOTFOUND_;
@@ -4460,7 +4408,7 @@ public:
         if (!box) return E_OUTOFMEMORY;
         tt::ScopedLock l(st_.mu);
         bool exists = false;
-        for (auto &e : lights_) if (e && e->ptr == lt) { exists = true; break; }
+        for (auto &e : lights_) if (e && e.get() == lt) { exists = true; break; }
         if (!exists) lights_.push_back(std::move(box));
         return D3DRM_OK_;
     }
@@ -4471,7 +4419,7 @@ public:
         {
             tt::ScopedLock l(st_.mu);
             for (auto it = lights_.begin(); it != lights_.end(); ++it) {
-                if (*it && (*it)->ptr == lt) { drop = std::move(*it); lights_.erase(it); break; }
+                if (*it && it->get() == lt) { drop = std::move(*it); lights_.erase(it); break; }
             }
         }
         if (!drop) return D3DRMERR_NOTFOUND_;
@@ -4485,7 +4433,7 @@ public:
         if (!box) return E_OUTOFMEMORY;
         tt::ScopedLock l(st_.mu);
         bool exists = false;
-        for (auto &e : visuals_) if (e && e->ptr == vis) { exists = true; break; }
+        for (auto &e : visuals_) if (e && e.get() == vis) { exists = true; break; }
         if (!exists) visuals_.push_back(std::move(box));
         return D3DRM_OK_;
     }
@@ -4496,7 +4444,7 @@ public:
         {
             tt::ScopedLock l(st_.mu);
             for (auto it = visuals_.begin(); it != visuals_.end(); ++it) {
-                if (*it && (*it)->ptr == vis) { drop = std::move(*it); visuals_.erase(it); break; }
+                if (*it && it->get() == vis) { drop = std::move(*it); visuals_.erase(it); break; }
             }
         }
         if (!drop) return D3DRMERR_NOTFOUND_;
@@ -4888,9 +4836,9 @@ public:
             if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
             *out = nullptr;
             ComBoxPin<tt::IUnknown> cur;
-            { tt::ScopedLock l(f->st_.mu); cur.set(f->tex_.share()); }
-            if (cur && tt::com_addref_safe(cur->ptr)) {
-                if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+            { tt::ScopedLock l(f->st_.mu); cur.set(ComBox<tt::IUnknown>(f->tex_)); }
+            if (cur && tt::com_addref_safe(cur.get())) {
+                if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return E_INVALIDARG; }
             }
             return D3DRM_OK_;
         }
@@ -4969,9 +4917,9 @@ public:
             if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
             *out = nullptr;
             ComBoxPin<tt::IUnknown> cur;
-            { tt::ScopedLock l(f->st_.mu); cur.set(f->bg_depth_.share()); }
-            if (cur && tt::com_addref_safe(cur->ptr)) {
-                if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+            { tt::ScopedLock l(f->st_.mu); cur.set(ComBox<tt::IUnknown>(f->bg_depth_)); }
+            if (cur && tt::com_addref_safe(cur.get())) {
+                if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return E_INVALIDARG; }
             }
             return D3DRM_OK_;
         }
@@ -5061,9 +5009,9 @@ public:
             if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
             *out = nullptr;
             ComBoxPin<tt::IUnknown> cur;
-            { tt::ScopedLock l(f->st_.mu); cur.set(f->mat_.share()); }
-            if (cur && tt::com_addref_safe(cur->ptr)) {
-                if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+            { tt::ScopedLock l(f->st_.mu); cur.set(ComBox<tt::IUnknown>(f->mat_)); }
+            if (cur && tt::com_addref_safe(cur.get())) {
+                if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return E_INVALIDARG; }
             }
             return D3DRM_OK_;
         }
@@ -5112,10 +5060,10 @@ public:
             if (!hits) return E_OUTOFMEMORY;
             hits.vec().reserve(snap.vec().size());
             for (const auto &v : snap.vec()) {
-                if (v && v->ptr && tt::com_addref_safe(v->ptr)) {
-                    refs.hold(v->ptr, d3drm_rel_unk);
+                if (v && v.get() && tt::com_addref_safe(v.get())) {
+                    refs.hold(v.get(), d3drm_rel_unk);
                     D3DRMPickEntry e{};
-                    e.visual = v->ptr;
+                    e.visual = v.get();
                     f->addref();
                     e.frame = static_cast<ID3DRMFrame2 *>(&f->i2);
                     refs.hold(e.frame, d3drm_rel_unk);
@@ -5211,9 +5159,9 @@ public:
                 if (!out_vis) return E_OUTOFMEMORY;
                 out_vis.vec().reserve(k);
                 for (DWORD i = 0; i < k; i++) {
-                    if (snap.vec()[i] && snap.vec()[i]->ptr && tt::com_addref_safe(snap.vec()[i]->ptr)) {
-                        refs.hold(snap.vec()[i]->ptr, d3drm_rel_unk);
-                        out_vis.vec().push_back(snap.vec()[i]->ptr);
+                    if (snap.vec()[i] && snap.vec()[i].get() && tt::com_addref_safe(snap.vec()[i].get())) {
+                        refs.hold(snap.vec()[i].get(), d3drm_rel_unk);
+                        out_vis.vec().push_back(snap.vec()[i].get());
                     }
                 }
                 k = (DWORD)out_vis.vec().size();
@@ -5325,9 +5273,9 @@ public:
             {
                 tt::ScopedLock l(f->st_.mu);
                 copy = f->mat_override_;
-                cur_tex.set(f->mat_override_tex_.share());
+                cur_tex.set(ComBox<tt::IUnknown>(f->mat_override_tex_));
             }
-            if (cur_tex && tt::com_addref_safe(cur_tex->ptr)) copy.lpD3DRMTex = cur_tex->ptr;
+            if (cur_tex && tt::com_addref_safe(cur_tex.get())) copy.lpD3DRMTex = cur_tex.get();
             else copy.lpD3DRMTex = nullptr;
             copy.dwSize = sizeof copy;
             if (!tt_probe_poke_copy(ov, &copy, sizeof copy)) {
@@ -5722,7 +5670,7 @@ class D3DRM_D3DDevice1 final {
         ComBox<tt::IUnknown> b = retain_com(u);
         if (!b) return E_OUTOFMEMORY;
         tt::ScopedLock l(mu_);
-        for (const auto &e : vps_) if (e && e->ptr == u) return S_OK;
+        for (const auto &e : vps_) if (e && e.get() == u) return S_OK;
         vps_.push_back(std::move(b));
         return S_OK;
     }
@@ -5734,9 +5682,9 @@ class D3DRM_D3DDevice1 final {
         {
             tt::ScopedLock l(mu_);
             for (auto it = vps_.begin(); it != vps_.end(); ++it) {
-                if (*it && (*it)->ptr == vp) { drop = std::move(*it); vps_.erase(it); break; }
+                if (*it && it->get() == vp) { drop = std::move(*it); vps_.erase(it); break; }
             }
-            if (cur_vp_ && cur_vp_->ptr == vp) drop_cur = std::move(cur_vp_);
+            if (cur_vp_ && cur_vp_.get() == vp) drop_cur = std::move(cur_vp_);
         }
         return drop ? S_OK : (HRESULT)0x88760304u; /* D3DERR_NOVIEWPORTS */
     }
@@ -5749,20 +5697,20 @@ class D3DRM_D3DDevice1 final {
         {
             tt::ScopedLock l(mu_);
             if (vps_.empty()) return (HRESULT)0x88760304u;
-            if (flags == 2 /* D3DNEXT_HEAD */) hit.set(vps_.front().share());
-            else if (flags == 4 /* D3DNEXT_TAIL */) hit.set(vps_.back().share());
+            if (flags == 2 /* D3DNEXT_HEAD */) hit.set(ComBox<tt::IUnknown>(vps_.front()));
+            else if (flags == 4 /* D3DNEXT_TAIL */) hit.set(ComBox<tt::IUnknown>(vps_.back()));
             else {
                 for (size_t i = 0; i < vps_.size(); ++i) {
-                    if (vps_[i] && vps_[i]->ptr == ref) {
-                        if (i + 1 < vps_.size()) hit.set(vps_[i + 1].share());
+                    if (vps_[i] && vps_[i].get() == ref) {
+                        if (i + 1 < vps_.size()) hit.set(ComBox<tt::IUnknown>(vps_[i + 1]));
                         break;
                     }
                 }
             }
         }
         if (!hit) return (HRESULT)0x88760304u;
-        if (!tt::com_addref_safe(hit->ptr)) return E_POINTER;
-        if (!d3drm_poke(out, static_cast<void *>(hit->ptr))) { tt::com_release_safe(hit->ptr); return E_POINTER; }
+        if (!tt::com_addref_safe(hit.get())) return E_POINTER;
+        if (!d3drm_poke(out, static_cast<void *>(hit.get()))) { tt::com_release_safe(hit.get()); return E_POINTER; }
         return S_OK;
     }
 
@@ -5781,10 +5729,10 @@ class D3DRM_D3DDevice1 final {
         if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
         *out = nullptr;
         ComBoxPin<tt::IUnknown> cur;
-        { tt::ScopedLock l(mu_); cur.set(cur_vp_.share()); }
+        { tt::ScopedLock l(mu_); cur.set(ComBox<tt::IUnknown>(cur_vp_)); }
         if (!cur) return (HRESULT)0x88760307u; /* D3DERR_NOCURRENTVIEWPORT */
-        if (!tt::com_addref_safe(cur->ptr)) return E_POINTER;
-        if (!d3drm_poke(out, static_cast<void *>(cur->ptr))) { tt::com_release_safe(cur->ptr); return E_POINTER; }
+        if (!tt::com_addref_safe(cur.get())) return E_POINTER;
+        if (!d3drm_poke(out, static_cast<void *>(cur.get()))) { tt::com_release_safe(cur.get()); return E_POINTER; }
         return S_OK;
     }
 
@@ -5794,7 +5742,7 @@ class D3DRM_D3DDevice1 final {
         *out = nullptr;
         SurfHolder *h = get_surf_holder();
         if (h) {
-            tt::UnwindUndo h_undo(h, [](void *p) { static_cast<SurfHolder *>(p)->drop(); });
+            tt::UnwindUndo h_undo(h, [](void *p) { if (p && !tt_unwind_ending) static_cast<SurfHolder *>(p)->drop(); });
             if (h->ptr) {
                 void *q = nullptr;
                 HRESULT hr = d3drm_qi_safe(h->ptr, IID_IDirect3D1_, &q);
@@ -5851,7 +5799,7 @@ public:
         *out = nullptr;
         SurfHolder *h = get_surf_holder();
         if (!h || !h->ptr) { if (h) h->drop(); return E_FAIL; }
-        tt::UnwindUndo h_undo(h, [](void *p) { static_cast<SurfHolder *>(p)->drop(); });
+        tt::UnwindUndo h_undo(h, [](void *p) { if (p && !tt_unwind_ending) static_cast<SurfHolder *>(p)->drop(); });
         HRESULT hr = S_OK;
         if (v4) {
             static constexpr GUID IID_DDSurf4_ = { 0x0b2b8630, 0xad35, 0x11d0, { 0x8e, 0xa6, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b } };
@@ -5887,7 +5835,7 @@ public:
         SurfHolder *h = get_surf_holder();
         HRESULT hr = E_NOINTERFACE;
         if (h) {
-            tt::UnwindUndo h_undo(h, [](void *p) { static_cast<SurfHolder *>(p)->drop(); });
+            tt::UnwindUndo h_undo(h, [](void *p) { if (p && !tt_unwind_ending) static_cast<SurfHolder *>(p)->drop(); });
             if (h->ptr) hr = d3drm_qi_safe(h->ptr, g, out);
             h_undo.end();
             h->drop();
@@ -6632,7 +6580,7 @@ public:
         ComBox<tt::IUnknown> b = retain_com(lt);
         if (!b) return E_OUTOFMEMORY;
         tt::ScopedLock l(mu_);
-        for (const auto &e : lights_) if (e && e->ptr == lt) return S_OK;
+        for (const auto &e : lights_) if (e && e.get() == lt) return S_OK;
         lights_.push_back(std::move(b));
         return S_OK;
     }
@@ -6643,7 +6591,7 @@ public:
         {
             tt::ScopedLock l(mu_);
             for (auto it = lights_.begin(); it != lights_.end(); ++it) {
-                if (*it && (*it)->ptr == lt) { drop = std::move(*it); lights_.erase(it); break; }
+                if (*it && it->get() == lt) { drop = std::move(*it); lights_.erase(it); break; }
             }
         }
         return drop ? S_OK : (HRESULT)0x887602EDu; /* D3DERR_LIGHTNOTINVIEWPORT */
@@ -6656,20 +6604,20 @@ public:
         {
             tt::ScopedLock l(mu_);
             if (lights_.empty()) return (HRESULT)0x887602ECu;
-            if (flags == 2 /* D3DNEXT_HEAD */) hit.set(lights_.front().share());
-            else if (flags == 4 /* D3DNEXT_TAIL */) hit.set(lights_.back().share());
+            if (flags == 2 /* D3DNEXT_HEAD */) hit.set(ComBox<tt::IUnknown>(lights_.front()));
+            else if (flags == 4 /* D3DNEXT_TAIL */) hit.set(ComBox<tt::IUnknown>(lights_.back()));
             else {
                 for (size_t i = 0; i < lights_.size(); ++i) {
-                    if (lights_[i] && lights_[i]->ptr == ref) {
-                        if (i + 1 < lights_.size()) hit.set(lights_[i + 1].share());
+                    if (lights_[i] && lights_[i].get() == ref) {
+                        if (i + 1 < lights_.size()) hit.set(ComBox<tt::IUnknown>(lights_[i + 1]));
                         break;
                     }
                 }
             }
         }
         if (!hit) return (HRESULT)0x887602ECu;
-        if (!tt::com_addref_safe(hit->ptr)) return E_POINTER;
-        if (!d3drm_poke(out, hit->ptr)) { tt::com_release_safe(hit->ptr); return E_POINTER; }
+        if (!tt::com_addref_safe(hit.get())) return E_POINTER;
+        if (!d3drm_poke(out, hit.get())) { tt::com_release_safe(hit.get()); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetViewport2(D3DVIEWPORT_ *vp) override
@@ -6726,11 +6674,11 @@ public:
             vp.front = front_; vp.back = back_;
             vp.left = left_; vp.right = right_; vp.bottom = bottom_; vp.top = top_;
             vp.proj = proj_;
-            cam_com.set(camera_.share());
+            cam_com.set(ComBox<tt::IUnknown>(camera_));
         }
         mat_identity(vp.cam_world);
         mat_identity(vp.view);
-        D3DRMFrame *cf = cam_com ? D3DRMFrame::from_unknown(cam_com->ptr) : nullptr;
+        D3DRMFrame *cf = cam_com ? D3DRMFrame::from_unknown(cam_com.get()) : nullptr;
         if (cf) {
             cf->world_matrix(vp.cam_world);
             if (!mat_invert(vp.view, vp.cam_world)) mat_identity(vp.view);
@@ -6846,10 +6794,10 @@ public:
         ComBoxPin<tt::IUnknown> cur;
         {
             tt::ScopedLock l(d->st_.mu);
-            cur.set(d->target_.share());
+            cur.set(ComBox<tt::IUnknown>(d->target_));
         }
         tt::IUnknown *rt = nullptr;
-        if (cur && tt::com_addref_safe(cur->ptr)) rt = cur->ptr;
+        if (cur && tt::com_addref_safe(cur.get())) rt = cur.get();
         if (!dev_out) d->release();
         return rt;
     }
@@ -6881,8 +6829,8 @@ public:
         }
         mat_mul(world, local, parent_m);
         for (const auto &v : vis_snap) {
-            if (!v || !v->ptr) continue;
-            D3DRMMeshBuilder *mb = D3DRMMeshBuilder::from_unknown(v->ptr);
+            if (!v || !v.get()) continue;
+            D3DRMMeshBuilder *mb = D3DRMMeshBuilder::from_unknown(v.get());
             if (!mb) continue;
             std::vector<D3DRMMeshBuilder::RawTri> rts;
             mb->collect_triangles(rts);
@@ -7149,7 +7097,7 @@ public:
     {
         if (!dev || !cam) return D3DRMERR_BADOBJECT_;
         D3drmSelfPin self_pin(this);
-        ComBoxPin<tt::IUnknown> nc(retain_com(cam).take());
+        ComBoxPin<tt::IUnknown> nc(retain_com(cam));
         if (!nc) return E_OUTOFMEMORY;
         bool is_native_dev = false;
         {
@@ -7164,7 +7112,7 @@ public:
         }
         ComBoxPin<tt::IUnknown> nd;
         if (!is_native_dev) {
-            nd.set(retain_com(dev).take());
+            nd.set(retain_com(dev));
             if (!nd) return E_OUTOFMEMORY;
         }
         bool attached_dev = false;
@@ -7189,18 +7137,18 @@ public:
         }
         if (attached_dev) nd.reset();
         else if (!nd) {
-            nd.set(retain_com(dev).take());
+            nd.set(retain_com(dev));
             if (!nd) return E_OUTOFMEMORY;
         }
         ComBox<tt::IUnknown> oc;
         {
             tt::ScopedLock l(st_.mu);
-            ComHolder<tt::IUnknown> *od_raw = device_.take();
+            ComHolder<tt::IUnknown> *od_raw = device_.detach();
             oc = std::move(camera_);
-            device_ = nd.detach_box(); camera_ = nc.detach_box();
+            device_ = nd.take(); camera_ = nc.take();
             nd.set(od_raw);
             x_ = (LONG)x; y_ = (LONG)y; w_ = w; h_ = h;
-            if (d3d_vp_) d3d_vp_->ptr->set_rect(x, y, w, h);
+            if (d3d_vp_) d3d_vp_->set_rect(x, y, w, h);
         }
         return D3DRM_OK_;
     }
@@ -7215,9 +7163,9 @@ public:
         }
         if (dev) { *out = dev; return D3DRM_OK_; }
         ComBoxPin<tt::IUnknown> cur;
-        { tt::ScopedLock l(st_.mu); cur.set(device_.share()); }
-        if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return D3DRMERR_BADVALUE_; }
+        { tt::ScopedLock l(st_.mu); cur.set(ComBox<tt::IUnknown>(device_)); }
+        if (cur && tt::com_addref_safe(cur.get())) {
+            if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return D3DRMERR_BADVALUE_; }
         }
         return D3DRM_OK_;
     }
@@ -7226,18 +7174,18 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return D3DRMERR_BADVALUE_;
         *out = nullptr;
         ComBoxPin<tt::IUnknown> cur;
-        { tt::ScopedLock l(st_.mu); cur.set(camera_.share()); }
+        { tt::ScopedLock l(st_.mu); cur.set(ComBox<tt::IUnknown>(camera_)); }
         if (!cur) return D3DRM_OK_;
         void *q = nullptr;
-        if (d3drm_qi_safe(cur->ptr, v3 ? IID_IDirect3DRMFrame3_ : IID_IDirect3DRMFrame_, &q) == D3DRM_OK_ && q) {
+        if (d3drm_qi_safe(cur.get(), v3 ? IID_IDirect3DRMFrame3_ : IID_IDirect3DRMFrame_, &q) == D3DRM_OK_ && q) {
             if (!d3drm_poke(out, static_cast<tt::IUnknown *>(q))) {
                 tt::com_release_safe(static_cast<tt::IUnknown *>(q));
                 return D3DRMERR_BADVALUE_;
             }
             return D3DRM_OK_;
         }
-        if (tt::com_addref_safe(cur->ptr)) {
-            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return D3DRMERR_BADVALUE_; }
+        if (tt::com_addref_safe(cur.get())) {
+            if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return D3DRMERR_BADVALUE_; }
         }
         return D3DRM_OK_;
     }
@@ -7299,7 +7247,7 @@ public:
             if (!w || !h) return D3DRMERR_BADVALUE_;
             tt::ScopedLock l(v->st_.mu);
             v->x_ = x; v->y_ = y; v->w_ = w; v->h_ = h;
-            if (v->d3d_vp_) v->d3d_vp_->ptr->set_rect((DWORD)x, (DWORD)y, w, h);
+            if (v->d3d_vp_) v->d3d_vp_->set_rect((DWORD)x, (DWORD)y, w, h);
             return D3DRM_OK_;
         }
         HRESULT WINAPI ForceUpdate(DWORD, DWORD, DWORD, DWORD) override { return D3DRM_OK_; }
@@ -7340,8 +7288,8 @@ public:
                 }
                 vp = v->d3d_vp_;
             }
-            vp->ptr->AddRef();
-            *out = vp->ptr;
+            vp->AddRef();
+            *out = vp.get();
             return D3DRM_OK_;
         }
     } i1;
@@ -7629,9 +7577,9 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
         *out = nullptr;
         ComBoxPin<tt::IUnknown> cur;
-        { tt::ScopedLock l(st_.mu); cur.set(frame_.share()); }
-        if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+        { tt::ScopedLock l(st_.mu); cur.set(ComBox<tt::IUnknown>(frame_)); }
+        if (cur && tt::com_addref_safe(cur.get())) {
+            if (!d3drm_poke(out, cur.get())) { tt::com_release_safe(cur.get()); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -7731,7 +7679,7 @@ public:
         if (!box) return E_OUTOFMEMORY;
         tt::ScopedLock l(st_.mu);
         bool exists = false;
-        for (auto &e : anims_) if (e && e->ptr == a) { exists = true; break; }
+        for (auto &e : anims_) if (e && e.get() == a) { exists = true; break; }
         if (!exists) anims_.push_back(std::move(box));
         return D3DRM_OK_;
     }
@@ -7766,7 +7714,7 @@ public:
         {
             tt::ScopedLock l(st_.mu);
             for (auto it = anims_.begin(); it != anims_.end(); ++it) {
-                if (*it && (*it)->ptr == a) { drop = std::move(*it); anims_.erase(it); break; }
+                if (*it && it->get() == a) { drop = std::move(*it); anims_.erase(it); break; }
             }
         }
         if (!drop) return D3DRMERR_NOTFOUND_;
@@ -7831,16 +7779,16 @@ public:
     {
         if (!v || !lt || !tt_probe_com_iface(v, 3, true) || !tt_probe_com_iface(lt, 3, true)) return D3DRMERR_BADOBJECT_;
         D3drmSelfPin self_pin(this);
-        ComBoxPin<tt::IUnknown> nv(retain_com(v).take());
+        ComBoxPin<tt::IUnknown> nv(retain_com(v));
         if (!nv) return E_OUTOFMEMORY;
-        ComBoxPin<ID3DRMLight> nl(retain_com(lt).take());
+        ComBoxPin<ID3DRMLight> nl(retain_com(lt));
         if (!nl) return E_OUTOFMEMORY;
         ComBox<ID3DRMLight> ol;
         {
             tt::ScopedLock l(st_.mu);
-            ComHolder<tt::IUnknown> *ov_raw = visual_.take();
+            ComHolder<tt::IUnknown> *ov_raw = visual_.detach();
             ol = std::move(light_);
-            visual_ = nv.detach_box(); light_ = nl.detach_box();
+            visual_ = nv.take(); light_ = nl.take();
             nv.set(ov_raw);
             pt_ = { px, py, pz }; norm_ = { nx, ny, nz };
         }
@@ -7851,10 +7799,10 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
         *out = nullptr;
         ComBoxPin<tt::IUnknown> v;
-        { tt::ScopedLock l(st_.mu); v.set(visual_.share()); }
-        if (v && v->ptr) {
-            if (!tt::com_addref_safe(v->ptr)) return E_POINTER;
-            if (!d3drm_poke(out, v->ptr)) { tt::com_release_safe(v->ptr); return E_POINTER; }
+        { tt::ScopedLock l(st_.mu); v.set(ComBox<tt::IUnknown>(visual_)); }
+        if (v && v.get()) {
+            if (!tt::com_addref_safe(v.get())) return E_POINTER;
+            if (!d3drm_poke(out, v.get())) { tt::com_release_safe(v.get()); return E_POINTER; }
         }
         return D3DRM_OK_;
     }
@@ -7872,10 +7820,10 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
         *out = nullptr;
         ComBoxPin<ID3DRMLight> lt;
-        { tt::ScopedLock l(st_.mu); lt.set(light_.share()); }
-        if (lt && lt->ptr) {
-            if (!tt::com_addref_safe(lt->ptr)) return E_POINTER;
-            if (!d3drm_poke(out, lt->ptr)) { tt::com_release_safe(lt->ptr); return E_POINTER; }
+        { tt::ScopedLock l(st_.mu); lt.set(ComBox<ID3DRMLight>(light_)); }
+        if (lt && lt.get()) {
+            if (!tt::com_addref_safe(lt.get())) return E_POINTER;
+            if (!d3drm_poke(out, lt.get())) { tt::com_release_safe(lt.get()); return E_POINTER; }
         }
         return D3DRM_OK_;
     }

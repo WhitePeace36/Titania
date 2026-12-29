@@ -21821,3 +21821,9 @@ src/d3d10.cpp                         ^test_h43_p1_d3d10_k32p3_1440\b
 src/kernel32_p3_ext.cpp               ^test_h43_p1_d3d10_k32p3_1440\b
 src/msvcrt_ext.cpp                    ^test_h43_p1_d3d10_k32p3_1440\b
 tests/test_h43_p1_d3d10_k32p3_1440.c  ^test_h43_p1_d3d10_k32p3_1440\b
+# test_h44_p1_dlk_dmus_wl_1440: Hunt 44/43 P1/P2 (dmusic, mfsinks, d3drm, wayland_surface)
+src/dmusic.cpp                        ^test_h44_p1_dlk_dmus_wl_1440\b
+src/mfsinks.cpp                       ^test_h44_p1_dlk_dmus_wl_1440\b
+src/d3drm.cpp                         ^test_h44_p1_dlk_dmus_wl_1440\b
+src/wayland_surface.cpp               ^test_h44_p1_dlk_dmus_wl_1440\b
+tests/test_h44_p1_dlk_dmus_wl_1440.c  ^test_h44_p1_dlk_dmus_wl_1440\b

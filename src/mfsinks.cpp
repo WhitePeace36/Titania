@@ -383,7 +383,82 @@ public:
     /* recursive like Windows' critical section: a queued event asks the program's callback for its work queue
      * (GetParameters) under it, and samples and marker contexts are the program's too */
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t cond_mu_ = PTHREAD_MUTEX_INITIALIZER; /* non-recursive leaf lock paired with cond_ */
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
+    uint64_t cond_gen_ = 0;
+    void cond_broadcast()
+    {
+        tt::ScopedLock cl(cond_mu_);
+        cond_gen_++;
+        pthread_cond_broadcast(&cond_);
+    }
+    void cond_broadcast_plain()
+    {
+        tt_mutex_lock_plain(&cond_mu_);
+        cond_gen_++;
+        pthread_cond_broadcast(&cond_);
+        tt_mutex_unlock_plain(&cond_mu_);
+    }
+    /* Unwind-safe temporary full unlock of recursive lock_ (any depth >= 1) while waiting on non-recursive cond_mu_. */
+    struct RecursiveUnwindUnlock {
+        static constexpr unsigned kCap = sizeof(tt_unwind_locks.e) / sizeof(*tt_unwind_locks.e);
+        pthread_mutex_t *m_ = nullptr;
+        unsigned depth_ = 0;
+        unsigned saved_[kCap];
+        unsigned nsaved_ = 0;
+        void unlock(pthread_mutex_t *m)
+        {
+            m_ = m;
+            depth_ = 0;
+            nsaved_ = 0;
+            tt::NoStop ns;
+            unsigned n = tt_unwind_locks.n;
+            if (n > kCap) n = kCap;
+            for (unsigned i = 0; i < n; i++) {
+                if (tt_unwind_locks.e[i].obj == (void *)m) {
+                    tt_unwind_locks.e[i].obj = nullptr;
+                    saved_[nsaved_++] = i;
+                }
+            }
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            while (pthread_mutex_unlock(m) == 0) depth_++;
+        }
+        void relock()
+        {
+            if (!m_ || !depth_) return;
+            unsigned d = depth_;
+            depth_ = 0;
+            if (tt_mutex_is_region(m_)) {
+                for (unsigned i = 0; i < d; i++) pthread_mutex_lock(m_);
+                tt::NoStop ns;
+                for (unsigned k = 0; k < nsaved_; k++)
+                    if (saved_[k] < tt_unwind_locks.n) tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            } else {
+                tt::NoStop ns;
+                tt_mutex_lock_blocked(m_);
+                for (unsigned i = 1; i < d; i++) tt_mutex_lock_plain(m_);
+                for (unsigned k = 0; k < nsaved_; k++)
+                    if (saved_[k] < tt_unwind_locks.n) tt_unwind_locks.e[saved_[k]].obj = (void *)m_;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            }
+            nsaved_ = 0;
+        }
+    };
+    /* lock_ held (any recursion depth >= 1): unwinds lock_ completely while waiting on non-recursive cond_mu_ */
+    void cond_wait_until(int64_t deadline_ns)
+    {
+        RecursiveUnwindUnlock u;
+        {
+            tt::ScopedLock cl(cond_mu_);
+            uint64_t gen = cond_gen_;
+            u.unlock(&lock_);
+            while (cond_gen_ == gen && !tt_process_only_exiter()) {
+                if (!tt_cond_wait_look(&cond_, &cond_mu_, deadline_ns)) break;
+            }
+        }
+        u.relock();
+    }
     Renderer *r_;
     StreamSink stream_{ this };
     TypeHandler type_handler_{ this };
@@ -422,7 +497,10 @@ public:
                 break;
             }
         }
-        if (shutdown_ && render_tids_.empty()) pthread_cond_broadcast(&cond_);
+        if (shutdown_ && render_tids_.empty()) {
+            if (tt_unwind_ending) cond_broadcast_plain();
+            else cond_broadcast();
+        }
     }
     /* an exception left r_->render(): Shutdown waits for it no longer */
     static void render_unwound(void *p)
@@ -502,6 +580,7 @@ public:
         tt_mf_ifaces::delete_sink_ext_state(ext_);
         delete r_;
         pthread_cond_destroy(&cond_);
+        pthread_mutex_destroy(&cond_mu_);
         pthread_mutex_destroy(&lock_);
     }
     size_t queued_samples() { size_t n = 0; for (auto &i : items_) if (i.sample) n++; return n; }
@@ -620,14 +699,14 @@ public:
     void wait_cond_ms(DWORD wait_ms)
     {
         if (wait_ms == 0xFFFFFFFFu /* INFINITE */) {
-            if (!tt_process_only_exiter()) tt_cond_wait_look(&cond_, &lock_);
+            if (!tt_process_only_exiter()) cond_wait_until(-1);
             return;
         }
         if (wait_ms > 3600000u) wait_ms = 3600000u;
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)(wait_ms ? wait_ms : 1) * 1000000LL;
-        tt_cond_wait_look(&cond_, &lock_, deadline_ns);
+        cond_wait_until(deadline_ns);
     }
     /* presenter thread exited/unwound in a guest COM callback: unblock Shutdown() and drop ref */
     static void presenter_unwound(void *p)
@@ -646,7 +725,7 @@ public:
         LONG cur = __atomic_load_n(&s->int_refs_, __ATOMIC_ACQUIRE);
         while (cur > 1 && !__atomic_compare_exchange_n(&s->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         s->thread_running_ = false;
-        pthread_cond_broadcast(&s->cond_);
+        s->cond_broadcast_plain();
         tt_mutex_unlock_plain(&s->lock_);
     }
     static void release_sample_unwind(void *p)
@@ -671,14 +750,14 @@ public:
                 {
                     tt::ScopedLock l(lock_);
                     while (!shutdown_ && !tt_process_only_exiter() && (items_.empty() || state_ != RUNNING || timer_))
-                        tt_cond_wait_look(&cond_, &lock_);
+                        cond_wait_until(-1);
                     if (shutdown_ || tt_process_only_exiter()) {
                         /* the reference first: Shutdown waits for thread_running_, and after it the caller's last Release has to be the
                          * end of the sink and of what it holds of the program */
                         pres_undo.end();
                         bool last = !__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL);
                         thread_running_ = false;
-                        pthread_cond_broadcast(&cond_);
+                        cond_broadcast();
                         return last;
                     }
                     clock = clock_;
@@ -743,7 +822,7 @@ public:
         bool last = s->presenter_loop(pres_undo);
         if (last) delete s;
     }
-    void wake() { pthread_cond_broadcast(&cond_); }
+    void wake() { cond_broadcast(); }
 
     /* ---- IMFMediaSink ---- */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -956,7 +1035,7 @@ public:
                 }
                 if (!self) {
                     while ((!render_tids_.empty() || thread_running_) && !tt_process_only_exiter())
-                        tt_cond_wait_look(&cond_, &lock_);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
+                        cond_wait_until(-1);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
                 }
             }
             /* Register LIFO teardown matching original order on both normal return and SEH unwind:
