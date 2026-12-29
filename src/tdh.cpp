@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <new>
 
@@ -583,15 +584,30 @@ struct TdhPayloadFilter {
     BOOLEAN match_any;
     std::vector<SavedPredicate> preds;
 };
-std::vector<TdhPayloadFilter *> active_filters;
-std::vector<void *> active_aggregates;
+template <class C>
+static bool tdh_hash_insert_oom_ok(const C &c) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(need, rehash_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
+std::unordered_set<TdhPayloadFilter *> active_filters;
+std::unordered_set<void *> active_aggregates;
 
 struct TdhDecodingCtx {
     DWORD magic;
     std::unordered_map<DWORD, std::pair<uint64_t, DWORD>> params;
 };
 constexpr DWORD DECODING_CTX_MAGIC = 0x54444844u; /* "DHDT" */
-std::vector<TdhDecodingCtx *> active_decoding;
+std::unordered_set<TdhDecodingCtx *> active_decoding;
 
 struct alignas(8) tdh_context_param {
     ULONGLONG ParameterValue;
@@ -629,9 +645,8 @@ static bool decode_prop_name(const tdh_property_data_descriptor *props, const WC
 
 static bool filter_valid_locked(const void *p)
 {
-    for (TdhPayloadFilter *f : active_filters)
-        if (f == p && f->magic == PAYLOAD_FILTER_MAGIC) return true;
-    return false;
+    auto it = active_filters.find(const_cast<TdhPayloadFilter *>(static_cast<const TdhPayloadFilter *>(p)));
+    return it != active_filters.end() && (*it)->magic == PAYLOAD_FILTER_MAGIC;
 }
 
 static ULONG write_u16_out(const std::u16string &s, ULONG cap, ULONG *buf_size, WCHAR *buf)
@@ -1407,9 +1422,18 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
     memcpy(&f->desc, desc, sizeof f->desc);
     f->match_any = match_any;
     f->preds = std::move(saved);
+    bool inserted = false;
     {
         tt::ScopedLock lock(tdh_lock);
-        active_filters.push_back(f);
+        if (tdh_hash_insert_oom_ok(active_filters)) {
+            active_filters.insert(f);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        tt::kill_magic(f->magic);
+        delete f;
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     *out_filter = f;
     return ERROR_SUCCESS;
@@ -1420,21 +1444,18 @@ static WINAPI ULONG tt_TdhDeletePayloadFilter(void **filter)
     if (!filter || !tt_mem_writable(filter, sizeof *filter)) return ERROR_INVALID_PARAMETER;
     void *target = *filter;
     if (!target) return ERROR_INVALID_PARAMETER;
-    bool deleted = false;
+    TdhPayloadFilter *dead = nullptr;
     {
         tt::ScopedLock lock(tdh_lock);
-        for (size_t i = 0; i < active_filters.size(); i++) {
-            if (active_filters[i] == target) {
-                TdhPayloadFilter *f = active_filters[i];
-                active_filters.erase(active_filters.begin() + i);
-                tt::kill_magic(f->magic);
-                delete f;
-                deleted = true;
-                break;
-            }
+        auto it = active_filters.find(static_cast<TdhPayloadFilter *>(target));
+        if (it != active_filters.end()) {
+            dead = *it;
+            active_filters.erase(it);
+            tt::kill_magic(dead->magic);
         }
     }
-    if (!deleted) return ERROR_INVALID_PARAMETER;
+    if (!dead) return ERROR_INVALID_PARAMETER;
+    delete dead;
     *filter = nullptr;
     return ERROR_SUCCESS;
 }
@@ -1470,11 +1491,11 @@ static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, B
         BYTE *blob = (BYTE *)calloc(1, blob_sz);
         if (!blob) return ERROR_OUTOFMEMORY;
         memcpy(blob + 16, &blob_sz, 4);
-        if (!tt::try_vec_grow(active_aggregates, active_aggregates.size() + 1)) {
+        if (!tdh_hash_insert_oom_ok(active_aggregates)) {
             free(blob);
             return ERROR_OUTOFMEMORY;
         }
-        active_aggregates.push_back(blob);
+        active_aggregates.insert(blob);
 
         d.Ptr = (ULONGLONG)(uintptr_t)blob;
         d.Size = blob_sz;
@@ -1488,16 +1509,12 @@ static WINAPI ULONG tt_TdhCleanupPayloadEventFilterDescriptor(tdh_event_filter_d
 {
     if (!desc || !tt_mem_writable(desc, sizeof(*desc))) return ERROR_INVALID_PARAMETER;
     void *ptr = (void *)(uintptr_t)desc->Ptr;
+    bool owned = false;
     if (ptr) {
         tt::ScopedLock lock(tdh_lock);
-        for (size_t i = 0; i < active_aggregates.size(); i++) {
-            if (active_aggregates[i] == ptr) {
-                active_aggregates.erase(active_aggregates.begin() + i);
-                free(ptr);
-                break;
-            }
-        }
+        owned = active_aggregates.erase(ptr) != 0;
     }
+    if (owned) free(ptr);
     desc->Ptr = 0;
     desc->Size = 0;
     desc->Type = 0;
@@ -1506,10 +1523,8 @@ static WINAPI ULONG tt_TdhCleanupPayloadEventFilterDescriptor(tdh_event_filter_d
 
 static bool decoding_valid_locked(HANDLE h)
 {
-    for (auto *p : active_decoding) {
-        if ((HANDLE)p == h && p->magic == DECODING_CTX_MAGIC) return true;
-    }
-    return false;
+    auto it = active_decoding.find(static_cast<TdhDecodingCtx *>(h));
+    return it != active_decoding.end() && (*it)->magic == DECODING_CTX_MAGIC;
 }
 
 static WINAPI ULONG tt_TdhOpenDecodingHandle(HANDLE *handle)
@@ -1519,9 +1534,18 @@ static WINAPI ULONG tt_TdhOpenDecodingHandle(HANDLE *handle)
     TdhDecodingCtx *ctx = new (std::nothrow) TdhDecodingCtx();
     if (!ctx) return ERROR_NOT_ENOUGH_MEMORY;
     ctx->magic = DECODING_CTX_MAGIC;
+    bool inserted = false;
     {
         tt::ScopedLock lock(tdh_lock);
-        active_decoding.push_back(ctx);
+        if (tdh_hash_insert_oom_ok(active_decoding)) {
+            active_decoding.insert(ctx);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        tt::kill_magic(ctx->magic);
+        delete ctx;
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     *handle = (HANDLE)ctx;
     return ERROR_SUCCESS;
@@ -1530,17 +1554,19 @@ static WINAPI ULONG tt_TdhOpenDecodingHandle(HANDLE *handle)
 static WINAPI ULONG tt_TdhCloseDecodingHandle(HANDLE handle)
 {
     if (!handle) return ERROR_INVALID_HANDLE;
-    tt::ScopedLock lock(tdh_lock);
-    for (size_t i = 0; i < active_decoding.size(); i++) {
-        if ((HANDLE)active_decoding[i] == handle) {
-            TdhDecodingCtx *ctx = active_decoding[i];
-            active_decoding.erase(active_decoding.begin() + i);
-            tt::kill_magic(ctx->magic);
-            delete ctx;
-            return ERROR_SUCCESS;
+    TdhDecodingCtx *dead = nullptr;
+    {
+        tt::ScopedLock lock(tdh_lock);
+        auto it = active_decoding.find(static_cast<TdhDecodingCtx *>(handle));
+        if (it != active_decoding.end()) {
+            dead = *it;
+            active_decoding.erase(it);
+            tt::kill_magic(dead->magic);
         }
     }
-    return ERROR_INVALID_HANDLE;
+    if (!dead) return ERROR_INVALID_HANDLE;
+    delete dead;
+    return ERROR_SUCCESS;
 }
 
 static WINAPI ULONG tt_TdhSetDecodingParameter(HANDLE handle, const tdh_context_param *ctx_param)

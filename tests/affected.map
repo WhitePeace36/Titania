@@ -21934,3 +21934,11 @@ src/p2_web_ifaces.cpp                 ^test_h36_p1_p2_web_inst_1440\b
 src/p2_inst_ext.cpp                   ^test_h36_p1_p2_web_inst_1440\b
 src/wbemdisp.cpp                      ^test_h36_p1_p2_web_inst_1440\b
 tests/test_h36_p1_p2_web_inst_1440.c  ^test_h36_p1_p2_web_inst_1440\b
+
+# test_h37_p1_sc_vcrt_tdh_1440: Bug Hunt 37 P1 Scaling Batch (vcruntime, tdh, dxcore, mshtml_doc, mshtml_location)
+src/vcruntime.cpp                     ^test_h37_p1_sc_vcrt_tdh_1440\b
+src/tdh.cpp                           ^test_h37_p1_sc_vcrt_tdh_1440\b
+src/dxcore.cpp                        ^test_h37_p1_sc_vcrt_tdh_1440\b
+src/mshtml_doc.cpp                    ^test_h37_p1_sc_vcrt_tdh_1440\b
+src/mshtml_location.cpp               ^test_h37_p1_sc_vcrt_tdh_1440\b
+tests/test_h37_p1_sc_vcrt_tdh_1440.c  ^test_h37_p1_sc_vcrt_tdh_1440\b

@@ -15,12 +15,15 @@
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
 #include "util/locked_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <new>
 #include <pthread.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -658,6 +661,29 @@ static HRESULT addref_guest_sp_dc(std::shared_ptr<tt::IUnknown> &&sp, tt::IUnkno
 
 /* ================================================================== DocExtensionsImpl */
 
+template <class C>
+static bool doc_hash_insert_oom_ok(const C &c, size_t extra = 0) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (extra && !tt::checked_add(need, extra, &need)) return false;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(need, rehash_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
+static inline bool doc_u16_key_bytes(const std::u16string &s, size_t *out) noexcept
+{
+    size_t chars = 0;
+    return tt::checked_add(s.size(), (size_t)1u, &chars) &&
+           tt::checked_mul(chars, sizeof(char16_t), out);
+}
+
 class DocExtensionsImpl final : public IDocExtensions {
 public:
     IMshtmlDocumentHost *host_;
@@ -680,13 +706,143 @@ public:
     HWND doc_hwnd_ = nullptr;
     bool in_place_active_ = false;
     std::vector<std::u16string> named_dispids_;
+    std::unordered_map<std::u16string, size_t> named_dispid_idx_;
     struct DocExpando {
+        DISPID id = 0;
         std::u16string name;
+        std::u16string lower_name;
         std::shared_ptr<VariantBox> val;
         bool deleted = false;
     };
     std::vector<DocExpando> doc_expandos_;
+    std::unordered_map<std::u16string, size_t> doc_expando_idx_;
+    std::unordered_map<std::u16string, size_t> doc_expando_ci_idx_;
+    DISPID next_doc_expando_id_ = kDocExpandoBase;
+    size_t doc_expando_deleted_ = 0;
+    size_t doc_expando_ci_dups_ = 0;
+    bool doc_expandos_compacted_ = false;
     static constexpr DISPID kDocExpandoBase = 0x20000;
+
+    int find_doc_expando_id_locked(DISPID id) const
+    {
+        if (id < kDocExpandoBase || doc_expandos_.empty()) return -1;
+        if (!doc_expandos_compacted_) {
+            size_t idx = (size_t)(id - kDocExpandoBase);
+            if (idx < doc_expandos_.size() && !doc_expandos_[idx].deleted && doc_expandos_[idx].id == id)
+                return (int)idx;
+            return -1;
+        }
+        size_t lo = 0, hi = doc_expandos_.size();
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (doc_expandos_[mid].id < id) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < doc_expandos_.size() && !doc_expandos_[lo].deleted && doc_expandos_[lo].id == id)
+            return (int)lo;
+        return -1;
+    }
+
+    int find_doc_expando_name_locked(const std::u16string &s, const std::u16string &lower, bool ci) const
+    {
+        if (!ci) {
+            auto it = doc_expando_idx_.find(s);
+            if (it != doc_expando_idx_.end() && it->second < doc_expandos_.size() && !doc_expandos_[it->second].deleted)
+                return (int)it->second;
+            return -1;
+        }
+        auto cit = doc_expando_ci_idx_.find(lower);
+        if (cit != doc_expando_ci_idx_.end() && cit->second < doc_expandos_.size() && !doc_expandos_[cit->second].deleted)
+            return (int)cit->second;
+        return -1;
+    }
+
+    void maybe_compact_doc_expandos_locked()
+    {
+        if (doc_expando_deleted_ < 32 || doc_expando_deleted_ * 2 < doc_expandos_.size()) return;
+        size_t w = 0;
+        for (size_t i = 0; i < doc_expandos_.size(); i++) {
+            if (doc_expandos_[i].deleted) continue;
+            if (w != i) {
+                doc_expandos_[w] = std::move(doc_expandos_[i]);
+                auto it = doc_expando_idx_.find(doc_expandos_[w].name);
+                if (it != doc_expando_idx_.end()) it->second = w;
+                auto cit = doc_expando_ci_idx_.find(doc_expandos_[w].lower_name);
+                if (cit != doc_expando_ci_idx_.end() && cit->second == i) cit->second = w;
+            }
+            w++;
+        }
+        if (w == 0) {
+            std::vector<DocExpando>().swap(doc_expandos_);
+        } else {
+            doc_expandos_.resize(w);
+            size_t shrink_bytes = 0;
+            if (doc_expandos_.capacity() > 64 && doc_expandos_.capacity() > w * 4 &&
+                tt::checked_mul(w, sizeof(DocExpando), &shrink_bytes) && tt::try_alloc_probe(shrink_bytes))
+                doc_expandos_.shrink_to_fit();
+        }
+        doc_expando_deleted_ = 0;
+        doc_expandos_compacted_ = true;
+    }
+
+    void delete_doc_expando_at_locked(size_t idx, std::shared_ptr<VariantBox> &dropped)
+    {
+        if (idx >= doc_expandos_.size() || doc_expandos_[idx].deleted) return;
+        dropped = std::move(doc_expandos_[idx].val);
+        doc_expandos_[idx].deleted = true;
+        doc_expando_deleted_++;
+        doc_expando_idx_.erase(doc_expandos_[idx].name);
+        auto cit = doc_expando_ci_idx_.find(doc_expandos_[idx].lower_name);
+        if (cit != doc_expando_ci_idx_.end()) {
+            if (cit->second == idx) {
+                if (doc_expando_ci_dups_ == 0) {
+                    doc_expando_ci_idx_.erase(cit);
+                } else {
+                    size_t repl = SIZE_MAX;
+                    for (size_t j = idx + 1; j < doc_expandos_.size(); j++) {
+                        if (!doc_expandos_[j].deleted && doc_expandos_[j].lower_name == doc_expandos_[idx].lower_name) {
+                            repl = j;
+                            break;
+                        }
+                    }
+                    if (repl != SIZE_MAX) {
+                        cit->second = repl;
+                        doc_expando_ci_dups_--;
+                    } else {
+                        doc_expando_ci_idx_.erase(cit);
+                    }
+                }
+            } else if (doc_expando_ci_dups_ > 0) {
+                doc_expando_ci_dups_--;
+            }
+        }
+        maybe_compact_doc_expandos_locked();
+    }
+
+    HRESULT ensure_doc_expando_locked(const std::u16string &s, const std::u16string &lower, DISPID *out_id)
+    {
+        auto it = doc_expando_idx_.find(s);
+        if (it != doc_expando_idx_.end() && it->second < doc_expandos_.size() && !doc_expandos_[it->second].deleted) {
+            *out_id = doc_expandos_[it->second].id;
+            return S_OK;
+        }
+        if (next_doc_expando_id_ == INT_MAX) return E_OUTOFMEMORY;
+        size_t kb = 0;
+        if (!doc_u16_key_bytes(s, &kb)) return E_OUTOFMEMORY;
+        bool need_ci = (doc_expando_ci_idx_.find(lower) == doc_expando_ci_idx_.end());
+        if (!tt::try_vec_grow(doc_expandos_, doc_expandos_.size() + 1) ||
+            !doc_hash_insert_oom_ok(doc_expando_idx_, kb) ||
+            (need_ci && !doc_hash_insert_oom_ok(doc_expando_ci_idx_, kb)))
+            return E_OUTOFMEMORY;
+        DISPID did = next_doc_expando_id_++;
+        size_t idx = doc_expandos_.size();
+        doc_expandos_.push_back(DocExpando{ did, s, lower, nullptr, false });
+        doc_expando_idx_.emplace(s, idx);
+        if (need_ci) doc_expando_ci_idx_.emplace(lower, idx);
+        else doc_expando_ci_dups_++;
+        *out_id = did;
+        return S_OK;
+    }
 
     #define DOC_IUNK_DELEGATE \
         HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return e_->host_->host_qi_doc(r, p); } \
@@ -1010,7 +1166,6 @@ public:
                 UnwindHostPinDc pin(e_->host_);
                 if (vr && !tt_mem_writable(vr, sizeof(VARIANT))) return E_POINTER;
                 if (vr) tt_VariantInit(vr);
-                size_t idx = (size_t)(id - kDocExpandoBase);
                 const bool is_put = (f & 4 /* DISPATCH_PROPERTYPUT */) != 0 || (f & 8 /* DISPATCH_PROPERTYPUTREF */) != 0;
                 const bool is_get = (f & 2 /* DISPATCH_PROPERTYGET */) != 0;
                 const bool is_call = (f & 1 /* DISPATCH_METHOD */) != 0;
@@ -1021,10 +1176,10 @@ public:
                     if (!box) return hr;
                     std::shared_ptr<VariantBox> old;
                     pthread_mutex_lock(&e_->mu_);
-                    if (idx < e_->doc_expandos_.size()) {
-                        old = std::move(e_->doc_expandos_[idx].val);
-                        e_->doc_expandos_[idx].val = std::move(box);
-                        e_->doc_expandos_[idx].deleted = false;
+                    int eidx = e_->find_doc_expando_id_locked(id);
+                    if (eidx >= 0) {
+                        old = std::move(e_->doc_expandos_[(size_t)eidx].val);
+                        e_->doc_expandos_[(size_t)eidx].val = std::move(box);
                         pthread_mutex_unlock(&e_->mu_);
                         return S_OK;
                     }
@@ -1034,9 +1189,10 @@ public:
                 std::shared_ptr<VariantBox> box;
                 bool ok = false;
                 pthread_mutex_lock(&e_->mu_);
-                if (idx < e_->doc_expandos_.size() && !e_->doc_expandos_[idx].deleted) {
+                int eidx = e_->find_doc_expando_id_locked(id);
+                if (eidx >= 0) {
                     ok = true;
-                    box = e_->doc_expandos_[idx].val;
+                    box = e_->doc_expandos_[(size_t)eidx].val;
                 }
                 pthread_mutex_unlock(&e_->mu_);
                 if (!ok) return kDispEMember_dc;
@@ -1120,17 +1276,13 @@ public:
                 return kDispEUnknown_dc;
             bool ci = (grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0;
             bool ensure = (grfdex & 0x2u /* fdexNameEnsure */) != 0;
+            std::u16string lower = tt_u16_ascii_lower(s);
+            if (!s.empty() && lower.empty()) return E_OUTOFMEMORY;
             /* Check existing document expandos */
             DISPID hit_did = -1;
             pthread_mutex_lock(&e_->mu_);
-            for (size_t i = 0; i < e_->doc_expandos_.size(); i++) {
-                if (e_->doc_expandos_[i].deleted) continue;
-                bool match = ci ? tt_u16_ieq(e_->doc_expandos_[i].name, s) : (e_->doc_expandos_[i].name == s);
-                if (match) {
-                    hit_did = kDocExpandoBase + (DISPID)i;
-                    break;
-                }
-            }
+            int eidx = e_->find_doc_expando_name_locked(s, lower, ci);
+            if (eidx >= 0) hit_did = e_->doc_expandos_[(size_t)eidx].id;
             pthread_mutex_unlock(&e_->mu_);
             if (hit_did != -1) { *pid = hit_did; return S_OK; }
             bool found = false;
@@ -1152,33 +1304,31 @@ public:
                 if (ensure) {
                     DISPID did = -1;
                     pthread_mutex_lock(&e_->mu_);
-                    for (size_t i = 0; i < e_->doc_expandos_.size(); i++) {
-                        if (e_->doc_expandos_[i].name == s) {
-                            e_->doc_expandos_[i].deleted = false;
-                            did = kDocExpandoBase + (DISPID)i;
-                            break;
-                        }
-                    }
-                    if (did == -1) {
-                        did = kDocExpandoBase + (DISPID)e_->doc_expandos_.size();
-                        e_->doc_expandos_.push_back(DocExpando{ s, nullptr, false });
-                    }
+                    HRESULT ehr = e_->ensure_doc_expando_locked(s, lower, &did);
                     pthread_mutex_unlock(&e_->mu_);
+                    if (ehr < 0) return ehr;
                     *pid = did;
                     return S_OK;
                 }
                 return kDispEUnknown_dc;
             }
+            size_t kb = 0;
+            if (!doc_u16_key_bytes(s, &kb)) return E_OUTOFMEMORY;
             pthread_mutex_lock(&e_->mu_);
             DISPID did = -1;
-            for (size_t i = 0; i < e_->named_dispids_.size(); i++) {
-                if (e_->named_dispids_[i] == s) { did = (DISPID)(0x10000 + i); break; }
-            }
-            if (did < 0) {
-                did = (DISPID)(0x10000 + e_->named_dispids_.size());
+            auto nit = e_->named_dispid_idx_.find(s);
+            if (nit != e_->named_dispid_idx_.end()) {
+                did = (DISPID)(0x10000 + nit->second);
+            } else if (e_->named_dispids_.size() < (size_t)(kDocExpandoBase - 0x10000) &&
+                       tt::try_vec_grow(e_->named_dispids_, e_->named_dispids_.size() + 1) &&
+                       doc_hash_insert_oom_ok(e_->named_dispid_idx_, kb)) {
+                size_t idx = e_->named_dispids_.size();
                 e_->named_dispids_.push_back(s);
+                e_->named_dispid_idx_.emplace(s, idx);
+                did = (DISPID)(0x10000 + idx);
             }
             pthread_mutex_unlock(&e_->mu_);
+            if (did < 0) return E_OUTOFMEMORY;
             *pid = did;
             return S_OK;
         }
@@ -1187,8 +1337,33 @@ public:
             static const GUID kNull = {};
             return Invoke(id, kNull, lcid, wFlags, pdp, pvarRes, pei, nullptr);
         }
-        HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return S_OK; }
-        HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
+        HRESULT WINAPI DeleteMemberByName(BSTR bstrName, DWORD grfdex) override
+        {
+            if (!bstrName) return S_OK;
+            std::u16string s;
+            if (!tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(bstrName), s, 256) || s.empty())
+                return S_OK;
+            bool ci = (grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0;
+            std::u16string lower = ci ? tt_u16_ascii_lower(s) : std::u16string{};
+            if (ci && lower.empty()) return E_OUTOFMEMORY;
+            std::shared_ptr<VariantBox> dropped;
+            pthread_mutex_lock(&e_->mu_);
+            int idx = e_->find_doc_expando_name_locked(s, lower, ci);
+            if (idx >= 0) e_->delete_doc_expando_at_locked((size_t)idx, dropped);
+            pthread_mutex_unlock(&e_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI DeleteMemberByDispID(DISPID id) override
+        {
+            if (id >= kDocExpandoBase) {
+                std::shared_ptr<VariantBox> dropped;
+                pthread_mutex_lock(&e_->mu_);
+                int idx = e_->find_doc_expando_id_locked(id);
+                if (idx >= 0) e_->delete_doc_expando_at_locked((size_t)idx, dropped);
+                pthread_mutex_unlock(&e_->mu_);
+            }
+            return S_OK;
+        }
         HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 0; return S_OK; }
         HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER; *p = nullptr; return kDispEMember_dc; }
         HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (!p || !tt_mem_writable(p, sizeof(DISPID))) return E_POINTER; *p = -1; return S_FALSE; }
@@ -2282,6 +2457,14 @@ public:
         std::vector<DocExpando> dropped;
         pthread_mutex_lock(&mu_);
         dropped.swap(doc_expandos_);
+        doc_expando_idx_.clear();
+        doc_expando_ci_idx_.clear();
+        doc_expando_deleted_ = 0;
+        doc_expando_ci_dups_ = 0;
+        doc_expandos_compacted_ = false;
+        next_doc_expando_id_ = kDocExpandoBase;
+        named_dispids_.clear();
+        named_dispid_idx_.clear();
         pthread_mutex_unlock(&mu_);
         /* dropped releases VariantBox refs off-lock */
     }

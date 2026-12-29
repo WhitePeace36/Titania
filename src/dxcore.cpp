@@ -8,8 +8,11 @@
 #include "util/display_guid.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <new>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #define DXGI_ERROR_INVALID_CALL ((HRESULT)0x887A0001)
@@ -538,47 +541,76 @@ public:
     }
 };
 
+template <class C>
+static bool dxcore_hash_insert_oom_ok(const C &c, size_t extra = 0) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (extra && !tt::checked_add(need, extra, &need)) return false;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(need, rehash_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
+static inline uint64_t dxcore_luid_key(DWORD lo, LONG hi) noexcept
+{
+    return (static_cast<uint64_t>(static_cast<uint32_t>(hi)) << 32) | static_cast<uint64_t>(lo);
+}
+
 /* ---- IDXCoreAdapterFactory (immortal process singleton, matching Windows refcount & COM identity) ---- */
 
 class DXCoreAdapterFactoryImpl final : public dxcore_ifaces::IDXCoreAdapterFactory {
     struct NotifEntry {
-        uint32_t cookie;
         tt::IUnknown *object;
         uint32_t type;
         void *callback;
         void *context;
+        size_t obj_idx;
     };
     LONG refs_ = 0;
     /* Lock order: cache_lock_ -> notif_lock_. Never reverse; never delete objects while holding locks. */
     pthread_mutex_t cache_lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t notif_lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<DXCoreAdapterImpl *> live_adapters_;
-    std::vector<DXCoreAdapterListImpl *> live_lists_;
+    std::unordered_map<uint64_t, DXCoreAdapterImpl *> live_adapters_by_luid_;
+    std::unordered_set<tt::IUnknown *> live_adapter_objs_;
+    std::unordered_set<tt::IUnknown *> live_lists_;
     uint32_t next_cookie_ = 1;
-    std::vector<NotifEntry> notifs_;
+    std::unordered_map<uint32_t, NotifEntry> notifs_by_cookie_;
+    std::unordered_map<tt::IUnknown *, std::vector<uint32_t>> notifs_by_obj_;
 
     void detach_notifs_locked(tt::IUnknown *obj)
     {
         tt::ScopedLock nl(notif_lock_);
-        notifs_.erase(std::remove_if(notifs_.begin(), notifs_.end(),
-                                     [obj](const NotifEntry &e) { return e.object == obj; }),
-                      notifs_.end());
+        auto oit = notifs_by_obj_.find(obj);
+        if (oit == notifs_by_obj_.end()) return;
+        for (uint32_t c : oit->second) notifs_by_cookie_.erase(c);
+        notifs_by_obj_.erase(oit);
     }
 
     DXCoreAdapterImpl *get_or_create_adapter_locked(const tt_display_adapter &ad)
     {
-        for (DXCoreAdapterImpl *a : live_adapters_) {
-            const tt_display_adapter &info = a->info();
-            if (info.luid_low == ad.luid_low && info.luid_high == ad.luid_high) {
-                a->AddRef();
-                return a;
-            }
+        uint64_t lkey = dxcore_luid_key(ad.luid_low, ad.luid_high);
+        auto it = live_adapters_by_luid_.find(lkey);
+        if (it != live_adapters_by_luid_.end()) {
+            it->second->AddRef();
+            return it->second;
         }
         DXCoreAdapterImpl *obj = new (std::nothrow) DXCoreAdapterImpl(ad);
         if (!obj) return nullptr;
-        /* Hold 1 ref for the factory's live_adapters_ cache + 1 ref for the caller (Windows dxcore parity). */
+        if (!dxcore_hash_insert_oom_ok(live_adapters_by_luid_) ||
+            !dxcore_hash_insert_oom_ok(live_adapter_objs_)) {
+            delete obj;
+            return nullptr;
+        }
+        /* Hold 1 ref for the factory's live_adapters cache + 1 ref for the caller (Windows dxcore parity). */
         obj->refs_ = 2;
-        live_adapters_.push_back(obj);
+        live_adapters_by_luid_.emplace(lkey, obj);
+        live_adapter_objs_.insert(static_cast<tt::IUnknown *>(obj));
         return obj;
     }
 
@@ -595,8 +627,11 @@ public:
                 LONG next = (cur == 2 && __atomic_load_n(&refs_, __ATOMIC_ACQUIRE) == 0) ? 0 : (cur - 1);
                 if (__atomic_compare_exchange_n(&a->refs_, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     if (next == 0) {
-                        auto it = std::find(live_adapters_.begin(), live_adapters_.end(), a);
-                        if (it != live_adapters_.end()) live_adapters_.erase(it);
+                        const tt_display_adapter &info = a->info();
+                        auto lit = live_adapters_by_luid_.find(dxcore_luid_key(info.luid_low, info.luid_high));
+                        if (lit != live_adapters_by_luid_.end() && lit->second == a)
+                            live_adapters_by_luid_.erase(lit);
+                        live_adapter_objs_.erase(static_cast<tt::IUnknown *>(a));
                         detach_notifs_locked(static_cast<tt::IUnknown *>(a));
                         destroy = true;
                     } else {
@@ -620,8 +655,7 @@ public:
             while (cur > 0) {
                 if (__atomic_compare_exchange_n(&list->refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
                     if (cur == 1) {
-                        auto it = std::find(live_lists_.begin(), live_lists_.end(), list);
-                        if (it != live_lists_.end()) live_lists_.erase(it);
+                        live_lists_.erase(static_cast<tt::IUnknown *>(list));
                         detach_notifs_locked(static_cast<tt::IUnknown *>(list));
                         destroy = true;
                     } else {
@@ -661,13 +695,15 @@ public:
                     {
                         tt::ScopedLock cl(cache_lock_);
                         if (__atomic_load_n(&refs_, __ATOMIC_ACQUIRE) == 0) {
-                            for (auto it = live_adapters_.begin(); it != live_adapters_.end(); ) {
-                                DXCoreAdapterImpl *a = *it;
+                            for (auto it = live_adapters_by_luid_.begin(); it != live_adapters_by_luid_.end(); ) {
+                                DXCoreAdapterImpl *a = it->second;
                                 LONG ac = 1;
-                                if (__atomic_compare_exchange_n(&a->refs_, &ac, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                                if (tt::try_vec_grow(doomed, doomed.size() + 1) &&
+                                    __atomic_compare_exchange_n(&a->refs_, &ac, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                                    live_adapter_objs_.erase(static_cast<tt::IUnknown *>(a));
                                     detach_notifs_locked(static_cast<tt::IUnknown *>(a));
                                     doomed.push_back(a);
-                                    it = live_adapters_.erase(it);
+                                    it = live_adapters_by_luid_.erase(it);
                                 } else {
                                     ++it;
                                 }
@@ -706,7 +742,7 @@ public:
         if (match_all) {
             std::vector<tt_display_adapter> sys_adapters;
             tt_display_adapters(sys_adapters);
-            list_adapters.reserve(sys_adapters.size());
+            if (!tt::try_vec_grow(list_adapters, sys_adapters.size())) return E_OUTOFMEMORY;
             bool oom = false;
             {
                 tt::ScopedLock cl(cache_lock_);
@@ -726,9 +762,17 @@ public:
             for (DXCoreAdapterImpl *a : list_adapters) a->Release();
             return E_OUTOFMEMORY;
         }
+        bool list_inserted = false;
         {
             tt::ScopedLock cl(cache_lock_);
-            live_lists_.push_back(list);
+            if (dxcore_hash_insert_oom_ok(live_lists_)) {
+                live_lists_.insert(static_cast<tt::IUnknown *>(list));
+                list_inserted = true;
+            }
+        }
+        if (!list_inserted) {
+            delete list;
+            return E_OUTOFMEMORY;
         }
         *ppvAdapterList = static_cast<dxcore_ifaces::IDXCoreAdapterList *>(list);
         return S_OK;
@@ -749,14 +793,11 @@ public:
         /* Fast path: preserve COM identity if an instance for this LUID is already live */
         {
             tt::ScopedLock cl(cache_lock_);
-            for (DXCoreAdapterImpl *a : live_adapters_) {
-                const tt_display_adapter &info = a->info();
-                if (info.luid_low == luid.LowPart && info.luid_high == luid.HighPart) {
-                    if (!iid_ok) return E_NOINTERFACE;
-                    a->add_ref();
-                    found = a;
-                    break;
-                }
+            auto it = live_adapters_by_luid_.find(dxcore_luid_key(luid.LowPart, luid.HighPart));
+            if (it != live_adapters_by_luid_.end()) {
+                if (!iid_ok) return E_NOINTERFACE;
+                it->second->add_ref();
+                found = it->second;
             }
         }
 
@@ -803,28 +844,31 @@ public:
         {
             tt::ScopedLock cl(cache_lock_);
             /* AdapterListStale applies to IDXCoreAdapterList; other notifications apply to IDXCoreAdapter. */
-            bool owned = false;
-            if (notificationType == DXCoreNotif_AdapterListStale) {
-                for (DXCoreAdapterListImpl *l : live_lists_) {
-                    if (static_cast<tt::IUnknown *>(l) == dxCoreObject) { owned = true; break; }
-                }
-            } else {
-                for (DXCoreAdapterImpl *a : live_adapters_) {
-                    if (static_cast<tt::IUnknown *>(a) == dxCoreObject) { owned = true; break; }
-                }
-            }
+            bool owned = (notificationType == DXCoreNotif_AdapterListStale)
+                ? (live_lists_.find(dxCoreObject) != live_lists_.end())
+                : (live_adapter_objs_.find(dxCoreObject) != live_adapter_objs_.end());
             if (!owned) return E_INVALIDARG;
 
             tt::ScopedLock nl(notif_lock_);
-            for (size_t tries = 0; tries <= notifs_.size() + 1; tries++) {
+            for (size_t tries = 0; tries <= notifs_by_cookie_.size() + 1; tries++) {
                 uint32_t c = next_cookie_++;
                 if (!c) c = next_cookie_++;
-                bool used = false;
-                for (const auto &e : notifs_) if (e.cookie == c) { used = true; break; }
-                if (!used) { cookie = c; break; }
+                if (notifs_by_cookie_.find(c) == notifs_by_cookie_.end()) { cookie = c; break; }
             }
             if (!cookie) return E_OUTOFMEMORY;
-            notifs_.push_back({ cookie, dxCoreObject, notificationType, callbackFunction, callbackContext });
+            if (!dxcore_hash_insert_oom_ok(notifs_by_cookie_)) return E_OUTOFMEMORY;
+            auto oit = notifs_by_obj_.find(dxCoreObject);
+            if (oit == notifs_by_obj_.end()) {
+                if (!dxcore_hash_insert_oom_ok(notifs_by_obj_)) return E_OUTOFMEMORY;
+                oit = notifs_by_obj_.emplace(dxCoreObject, std::vector<uint32_t>{}).first;
+            }
+            if (!tt::try_vec_grow(oit->second, oit->second.size() + 1)) {
+                if (oit->second.empty()) notifs_by_obj_.erase(oit);
+                return E_OUTOFMEMORY;
+            }
+            size_t oidx = oit->second.size();
+            oit->second.push_back(cookie);
+            notifs_by_cookie_.emplace(cookie, NotifEntry{ dxCoreObject, notificationType, callbackFunction, callbackContext, oidx });
         }
         memcpy(eventCookie, &cookie, sizeof cookie);
         return S_OK;
@@ -833,10 +877,24 @@ public:
     {
         if (!eventCookie) return E_INVALIDARG;
         tt::ScopedLock l(notif_lock_);
-        auto it = std::find_if(notifs_.begin(), notifs_.end(),
-                               [eventCookie](const NotifEntry &e) { return e.cookie == eventCookie; });
-        if (it == notifs_.end()) return E_INVALIDARG;
-        notifs_.erase(it);
+        auto it = notifs_by_cookie_.find(eventCookie);
+        if (it == notifs_by_cookie_.end()) return E_INVALIDARG;
+        tt::IUnknown *obj = it->second.object;
+        size_t oidx = it->second.obj_idx;
+        notifs_by_cookie_.erase(it);
+        auto oit = notifs_by_obj_.find(obj);
+        if (oit != notifs_by_obj_.end()) {
+            auto &v = oit->second;
+            size_t last = v.size() - 1;
+            if (oidx != last) {
+                uint32_t moved = v[last];
+                v[oidx] = moved;
+                auto mit = notifs_by_cookie_.find(moved);
+                if (mit != notifs_by_cookie_.end()) mit->second.obj_idx = oidx;
+            }
+            v.pop_back();
+            if (v.empty()) notifs_by_obj_.erase(oit);
+        }
         return S_OK;
     }
 };

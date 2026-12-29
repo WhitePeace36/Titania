@@ -2476,18 +2476,192 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
     tt::IUnknown *frame_element_ = nullptr;
     std::shared_ptr<EventTargetStore> ev_store_ = tt_mshtml_create_event_store();
     struct WinExpando {
+        DISPID id = 0;
         std::u16string name;
+        std::u16string lower_name;
         std::shared_ptr<VariantBox> val;
         bool deleted = false;
     };
     std::vector<WinExpando> expandos_;
+    std::unordered_map<std::u16string, size_t> expando_idx_;
+    std::unordered_map<std::u16string, size_t> expando_ci_idx_;
+    DISPID next_expando_id_ = kWinExpandoBase;
+    size_t expando_deleted_ = 0;
+    size_t expando_ci_dups_ = 0;
+    bool expandos_compacted_ = false;
     std::vector<std::u16string> named_elems_; /* DISPID 0x30000000 + idx -> DOM element id/name */
+    std::unordered_map<std::u16string, size_t> named_elem_idx_;
 
     static constexpr DISPID kWinExpandoBase = 0x10000;
     static constexpr DISPID kWinScriptBase  = 0x20000000;
     static constexpr DISPID kWinScriptMax   = 0x2FFFFFFF;
     static constexpr DISPID kWinNamedBase   = 0x30000000;
     static constexpr DISPID kWinNamedMax    = 0x3FFFFFFF;
+
+    template <class C>
+    static bool win_hash_insert_oom_ok(const C &c, size_t extra = 0) noexcept
+    {
+        size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+        if (extra && !tt::checked_add(need, extra, &need)) return false;
+        if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+        if (next_sz >= c.bucket_count()) {
+            size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
+            size_t rehash_bytes = 0;
+            if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+                !tt::checked_add(need, rehash_bytes, &need))
+                return false;
+        }
+        return tt::try_alloc_probe(need);
+    }
+
+    static bool win_u16_key_bytes(const std::u16string &s, size_t *out) noexcept
+    {
+        size_t chars = 0;
+        return tt::checked_add(s.size(), (size_t)1u, &chars) &&
+               tt::checked_mul(chars, sizeof(char16_t), out);
+    }
+
+    int find_expando_id_locked(DISPID id) const
+    {
+        if (id < kWinExpandoBase || id >= kWinScriptBase || expandos_.empty()) return -1;
+        if (!expandos_compacted_) {
+            size_t idx = (size_t)(id - kWinExpandoBase);
+            if (idx < expandos_.size() && !expandos_[idx].deleted && expandos_[idx].id == id)
+                return (int)idx;
+            return -1;
+        }
+        size_t lo = 0, hi = expandos_.size();
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (expandos_[mid].id < id) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < expandos_.size() && !expandos_[lo].deleted && expandos_[lo].id == id)
+            return (int)lo;
+        return -1;
+    }
+
+    size_t next_expando_idx_locked(DISPID id) const
+    {
+        if (!expandos_compacted_) {
+            size_t idx = (size_t)(id - kWinExpandoBase) + 1;
+            return idx < expandos_.size() ? idx : expandos_.size();
+        }
+        size_t lo = 0, hi = expandos_.size();
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (expandos_[mid].id <= id) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    int find_expando_name_locked(const std::u16string &nm, const std::u16string &lower, bool ci) const
+    {
+        if (!ci) {
+            auto it = expando_idx_.find(nm);
+            if (it != expando_idx_.end() && it->second < expandos_.size() && !expandos_[it->second].deleted)
+                return (int)it->second;
+            return -1;
+        }
+        auto cit = expando_ci_idx_.find(lower);
+        if (cit != expando_ci_idx_.end() && cit->second < expandos_.size() && !expandos_[cit->second].deleted)
+            return (int)cit->second;
+        return -1;
+    }
+
+    void maybe_compact_expandos_locked()
+    {
+        if (expando_deleted_ < 32 || expando_deleted_ * 2 < expandos_.size()) return;
+        size_t w = 0;
+        for (size_t i = 0; i < expandos_.size(); i++) {
+            if (expandos_[i].deleted) continue;
+            if (w != i) {
+                expandos_[w] = std::move(expandos_[i]);
+                auto it = expando_idx_.find(expandos_[w].name);
+                if (it != expando_idx_.end()) it->second = w;
+                auto cit = expando_ci_idx_.find(expandos_[w].lower_name);
+                if (cit != expando_ci_idx_.end() && cit->second == i) cit->second = w;
+            }
+            w++;
+        }
+        if (w == 0) {
+            std::vector<WinExpando>().swap(expandos_);
+        } else {
+            expandos_.resize(w);
+            size_t shrink_bytes = 0;
+            if (expandos_.capacity() > 64 && expandos_.capacity() > w * 4 &&
+                tt::checked_mul(w, sizeof(WinExpando), &shrink_bytes) && tt::try_alloc_probe(shrink_bytes))
+                expandos_.shrink_to_fit();
+        }
+        expando_deleted_ = 0;
+        expandos_compacted_ = true;
+    }
+
+    void delete_expando_at_locked(size_t idx, std::shared_ptr<VariantBox> &dropped)
+    {
+        if (idx >= expandos_.size() || expandos_[idx].deleted) return;
+        dropped = std::move(expandos_[idx].val);
+        expandos_[idx].deleted = true;
+        expando_deleted_++;
+        expando_idx_.erase(expandos_[idx].name);
+        auto cit = expando_ci_idx_.find(expandos_[idx].lower_name);
+        if (cit != expando_ci_idx_.end()) {
+            if (cit->second == idx) {
+                if (expando_ci_dups_ == 0) {
+                    expando_ci_idx_.erase(cit);
+                } else {
+                    size_t repl = SIZE_MAX;
+                    for (size_t j = idx + 1; j < expandos_.size(); j++) {
+                        if (!expandos_[j].deleted && expandos_[j].lower_name == expandos_[idx].lower_name) {
+                            repl = j;
+                            break;
+                        }
+                    }
+                    if (repl != SIZE_MAX) {
+                        cit->second = repl;
+                        expando_ci_dups_--;
+                    } else {
+                        expando_ci_idx_.erase(cit);
+                    }
+                }
+            } else if (expando_ci_dups_ > 0) {
+                expando_ci_dups_--;
+            }
+        }
+        maybe_compact_expandos_locked();
+    }
+
+    HRESULT ensure_expando_locked(const std::u16string &nm, const std::u16string &lower,
+                                  std::shared_ptr<VariantBox> *put_val, std::shared_ptr<VariantBox> *old_val,
+                                  DISPID *out_id)
+    {
+        auto it = expando_idx_.find(nm);
+        if (it != expando_idx_.end() && it->second < expandos_.size() && !expandos_[it->second].deleted) {
+            if (put_val) {
+                if (old_val) *old_val = std::move(expandos_[it->second].val);
+                expandos_[it->second].val = std::move(*put_val);
+            }
+            if (out_id) *out_id = expandos_[it->second].id;
+            return S_OK;
+        }
+        if (next_expando_id_ >= kWinScriptBase) return E_OUTOFMEMORY;
+        size_t kb = 0;
+        if (!win_u16_key_bytes(nm, &kb)) return E_OUTOFMEMORY;
+        bool need_ci = (expando_ci_idx_.find(lower) == expando_ci_idx_.end());
+        if (!tt::try_vec_grow(expandos_, expandos_.size() + 1) ||
+            !win_hash_insert_oom_ok(expando_idx_, kb) ||
+            (need_ci && !win_hash_insert_oom_ok(expando_ci_idx_, kb)))
+            return E_OUTOFMEMORY;
+        DISPID eid = next_expando_id_++;
+        size_t idx = expandos_.size();
+        expandos_.push_back(WinExpando{ eid, nm, lower, put_val ? std::move(*put_val) : nullptr, false });
+        expando_idx_.emplace(nm, idx);
+        if (need_ci) expando_ci_idx_.emplace(lower, idx);
+        else expando_ci_dups_++;
+        if (out_id) *out_id = eid;
+        return S_OK;
+    }
 
     static bool u16_eq_ci_win(const std::u16string &a, const std::u16string &b)
     {
@@ -2580,18 +2754,15 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         bool ensure = (grfdex & 0x2u /* fdexNameEnsure */) != 0;
         /* 1. Built-in window properties/methods (IE treats case-insensitive unless strictly sensitive? Actually IE checks built-ins) */
         if (lookup_builtin_dispid(nm, ci, pid) == S_OK) return S_OK;
+        std::u16string lower = tt_u16_ascii_lower(nm);
+        if (!nm.empty() && lower.empty()) return E_OUTOFMEMORY;
         /* 2. Window expandos */
         {
             DISPID found_id = -1;
             {
                 tt::ScopedLock l(mu_);
-                for (size_t i = 0; i < expandos_.size(); i++) {
-                    if (expandos_[i].deleted) continue;
-                    if (ci ? u16_eq_ci_win(expandos_[i].name, nm) : (expandos_[i].name == nm)) {
-                        found_id = kWinExpandoBase + (DISPID)i;
-                        break;
-                    }
-                }
+                int idx = find_expando_name_locked(nm, lower, ci);
+                if (idx >= 0) found_id = expandos_[(size_t)idx].id;
             }
             if (found_id != -1) { *pid = found_id; return S_OK; }
         }
@@ -2615,20 +2786,19 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 if (ehr >= 0 && el) {
                     el->Release();
                     DISPID nid = -1;
-                    {
+                    size_t kb = 0;
+                    if (win_u16_key_bytes(lower, &kb)) {
                         tt::ScopedLock l(mu_);
-                        for (size_t i = 0; i < named_elems_.size(); i++) {
-                            if (u16_eq_ci_win(named_elems_[i], nm)) {
-                                nid = kWinNamedBase + (DISPID)i;
-                                break;
-                            }
-                        }
-                        if (nid == -1) {
-                            DISPID cand = kWinNamedBase + (DISPID)named_elems_.size();
-                            if (cand <= kWinNamedMax) {
-                                named_elems_.push_back(nm);
-                                nid = cand;
-                            }
+                        auto nit = named_elem_idx_.find(lower);
+                        if (nit != named_elem_idx_.end()) {
+                            nid = kWinNamedBase + (DISPID)nit->second;
+                        } else if (named_elems_.size() <= (size_t)(kWinNamedMax - kWinNamedBase) &&
+                                   tt::try_vec_grow(named_elems_, named_elems_.size() + 1) &&
+                                   win_hash_insert_oom_ok(named_elem_idx_, kb)) {
+                            size_t nidx = named_elems_.size();
+                            named_elems_.push_back(nm);
+                            named_elem_idx_.emplace(lower, nidx);
+                            nid = kWinNamedBase + (DISPID)nidx;
                         }
                     }
                     if (nid != -1) { *pid = nid; return S_OK; }
@@ -2641,21 +2811,12 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         /* 5. Ensure new expando on window */
         if (ensure) {
             DISPID eid = -1;
+            HRESULT ehr = S_OK;
             {
                 tt::ScopedLock l(mu_);
-                for (size_t i = 0; i < expandos_.size(); i++) {
-                    if (expandos_[i].name == nm) {
-                        expandos_[i].deleted = false;
-                        eid = kWinExpandoBase + (DISPID)i;
-                        break;
-                    }
-                }
-                if (eid == -1) {
-                    size_t idx = expandos_.size();
-                    expandos_.push_back(WinExpando{ nm, nullptr, false });
-                    eid = kWinExpandoBase + (DISPID)idx;
-                }
+                ehr = ensure_expando_locked(nm, lower, nullptr, nullptr, &eid);
             }
+            if (ehr < 0) return ehr;
             *pid = eid;
             return S_OK;
         }
@@ -2696,13 +2857,11 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 HRESULT hr = S_OK;
                 auto box = VariantBox::copy_from(pdp->rgvarg[0], &hr);
                 if (!box) return hr;
+                std::u16string lower = tt_u16_ascii_lower(nm);
+                if (!nm.empty() && lower.empty()) return E_OUTOFMEMORY;
                 std::shared_ptr<VariantBox> old;
                 tt::ScopedLock l(mu_);
-                for (auto &ex : expandos_) {
-                    if (ex.name == nm) { old = std::move(ex.val); ex.val = std::move(box); ex.deleted = false; return S_OK; }
-                }
-                expandos_.push_back(WinExpando{ nm, std::move(box), false });
-                return S_OK;
+                return ensure_expando_locked(nm, lower, &box, &old, nullptr);
             }
             if ((is_get || is_call) && res) {
                 auto *h = lock_host();
@@ -2720,7 +2879,6 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         }
         /* Window expando property */
         if (id >= kWinExpandoBase && id < kWinScriptBase) {
-            size_t idx = (size_t)(id - kWinExpandoBase);
             if (is_put && pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs >= 1 &&
                 pdp->rgvarg && tt_mem_readable(pdp->rgvarg, sizeof(VARIANT))) {
                 HRESULT hr = S_OK;
@@ -2729,10 +2887,10 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 std::shared_ptr<VariantBox> old;
                 {
                     tt::ScopedLock l(mu_);
-                    if (idx >= expandos_.size()) return DISP_E_MEMBERNOTFOUND;
-                    old = std::move(expandos_[idx].val);
-                    expandos_[idx].val = std::move(box);
-                    expandos_[idx].deleted = false;
+                    int idx = find_expando_id_locked(id);
+                    if (idx < 0) return DISP_E_MEMBERNOTFOUND;
+                    old = std::move(expandos_[(size_t)idx].val);
+                    expandos_[(size_t)idx].val = std::move(box);
                 }
                 return S_OK;
             }
@@ -2740,9 +2898,10 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             bool ok = false;
             {
                 tt::ScopedLock l(mu_);
-                if (idx < expandos_.size() && !expandos_[idx].deleted) {
+                int idx = find_expando_id_locked(id);
+                if (idx >= 0) {
                     ok = true;
-                    box = expandos_[idx].val;
+                    box = expandos_[(size_t)idx].val;
                 }
             }
             if (!ok) return DISP_E_MEMBERNOTFOUND;
@@ -3047,29 +3206,23 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             std::u16string nm;
             if (!bstrName || !read_guest_wstr_loc(reinterpret_cast<const WCHAR *>(bstrName), nm)) return S_OK;
             bool ci = (grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0;
+            std::u16string lower = ci ? tt_u16_ascii_lower(nm) : std::u16string{};
+            if (ci && !nm.empty() && lower.empty()) return E_OUTOFMEMORY;
             std::shared_ptr<VariantBox> dropped;
             {
                 tt::ScopedLock l(o_->mu_);
-                for (auto &ex : o_->expandos_) {
-                    if (!ex.deleted && (ci ? u16_eq_ci_win(ex.name, nm) : (ex.name == nm))) {
-                        dropped = std::move(ex.val);
-                        ex.deleted = true;
-                        break;
-                    }
-                }
+                int idx = o_->find_expando_name_locked(nm, lower, ci);
+                if (idx >= 0) o_->delete_expando_at_locked((size_t)idx, dropped);
             }
             return S_OK;
         }
         HRESULT WINAPI DeleteMemberByDispID(DISPID id) override
         {
             if (id >= kWinExpandoBase && id < kWinScriptBase) {
-                size_t idx = (size_t)(id - kWinExpandoBase);
                 std::shared_ptr<VariantBox> dropped;
                 tt::ScopedLock l(o_->mu_);
-                if (idx < o_->expandos_.size()) {
-                    dropped = std::move(o_->expandos_[idx].val);
-                    o_->expandos_[idx].deleted = true;
-                }
+                int idx = o_->find_expando_id_locked(id);
+                if (idx >= 0) o_->delete_expando_at_locked((size_t)idx, dropped);
             }
             return S_OK;
         }
@@ -3079,12 +3232,12 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
             *p = nullptr;
             if (id >= kWinExpandoBase && id < kWinScriptBase) {
-                size_t idx = (size_t)(id - kWinExpandoBase);
                 std::u16string nm;
                 {
                     tt::ScopedLock l(o_->mu_);
-                    if (idx >= o_->expandos_.size() || o_->expandos_[idx].deleted) return DISP_E_MEMBERNOTFOUND;
-                    nm = o_->expandos_[idx].name;
+                    int idx = o_->find_expando_id_locked(id);
+                    if (idx < 0) return DISP_E_MEMBERNOTFOUND;
+                    nm = o_->expandos_[(size_t)idx].name;
                 }
                 return mshtml_alloc_bstr(nm, p);
             }
@@ -3116,10 +3269,12 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             DISPID next_id = -1;
             {
                 tt::ScopedLock l(o_->mu_);
-                size_t start = (id == -1) ? 0 : ((id >= kWinExpandoBase && id < kWinScriptBase) ? (size_t)(id - kWinExpandoBase) + 1 : o_->expandos_.size());
+                size_t start = (id == -1) ? 0
+                    : ((id >= kWinExpandoBase && id < kWinScriptBase) ? o_->next_expando_idx_locked(id)
+                                                                       : o_->expandos_.size());
                 for (size_t i = start; i < o_->expandos_.size(); i++) {
                     if (!o_->expandos_[i].deleted) {
-                        next_id = kWinExpandoBase + (DISPID)i;
+                        next_id = o_->expandos_[i].id;
                         break;
                     }
                 }
@@ -3766,7 +3921,14 @@ public:
         {
             tt::ScopedLock l(mu_);
             dropped.swap(expandos_);
+            expando_idx_.clear();
+            expando_ci_idx_.clear();
+            expando_deleted_ = 0;
+            expando_ci_dups_ = 0;
+            expandos_compacted_ = false;
+            next_expando_id_ = kWinExpandoBase;
             named_elems_.clear();
+            named_elem_idx_.clear();
             dropped_perf = std::move(custom_perf_);
         }
         /* dropped & dropped_perf release VariantBox refs off-lock */
