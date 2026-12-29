@@ -21434,3 +21434,11 @@ src/security_objects.cpp              ^test_h40_p0_sec_cmsg_1440\b
 src/crypt_cmsg_param.cpp              ^test_h40_p0_sec_cmsg_1440\b
 src/crypt_message.cpp                 ^test_h40_p0_sec_cmsg_1440\b
 tests/test_h40_p0_sec_cmsg_1440.c     ^test_h40_p0_sec_cmsg_1440\b
+
+# test_h39_p2_ldr_seh_crt_1440: H39-PAR-12 RtlIsThreadWithinLoaderCallout, H39-I386-10 i386 _setjmp3, H38-CRT-09 crt_locale, H38-SEC-12 BCryptSetProperty/set_ffc_params
+src/ntdll_ldr.cpp                     ^test_h39_p2_ldr_seh_crt_1440\b
+src/loader.cpp                        ^test_h39_p2_ldr_seh_crt_1440\b
+src/seh_asm.S                         ^test_h39_p2_ldr_seh_crt_1440\b
+src/crt_locale.cpp                    ^test_h39_p2_ldr_seh_crt_1440\b
+src/crypto_cng_props.inc              ^test_h39_p2_ldr_seh_crt_1440\b
+tests/test_h39_p2_ldr_seh_crt_1440.c  ^test_h39_p2_ldr_seh_crt_1440\b

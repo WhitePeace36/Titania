@@ -768,7 +768,7 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
 
 /* ================================================================== PE checksum & import hash */
 
-extern bool tt_loader_lock_held(void); /* src/loader.cpp */
+extern bool tt_loader_in_callout(void); /* src/loader.cpp */
 
 namespace {
 
@@ -1947,7 +1947,7 @@ static WINAPI void tt_LdrSetDllManifestProber(void *prober, void *create_actctx_
 
 static WINAPI BOOLEAN tt_RtlIsThreadWithinLoaderCallout(void)
 {
-    return tt_loader_lock_held() ? TRUE : FALSE;
+    return tt_loader_in_callout() ? (BOOLEAN)1 : (BOOLEAN)0;
 }
 
 static WINAPI NTSTATUS tt_RtlComputePrivatizedDllName_U(const UNICODE_STRING *dll_name, UNICODE_STRING *real_name, UNICODE_STRING *local_name)

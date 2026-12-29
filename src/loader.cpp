@@ -6840,6 +6840,23 @@ static void builtin_richedit_attach(const char *lname)
         tt_richedit_attach(lname);
     }
 }
+static __thread int tl_loader_callout_depth;
+static void loader_callout_dec_undo(void *) { if (tl_loader_callout_depth > 0) tl_loader_callout_depth--; }
+bool tt_loader_in_callout(void)
+{
+    tt_undo_left();
+    return tl_loader_callout_depth > 0;
+}
+static __attribute__((noinline)) void notify_dll_callout(tt_module *m, ULONG reason)
+{
+    tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
+    tl_loader_callout_depth++;
+    tt_loader::notify_dll(m, reason);
+    callout_undo.back();
+    callout_undo.end();
+    if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+}
+
 /* one reference more to a builtin; from 0 it is loaded anew */
 static void builtin_ref(tt_module *m, bool dependency)
 {
@@ -6852,7 +6869,7 @@ static void builtin_ref(tt_module *m, bool dependency)
     /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
     if (m->ldr) m->ldr->LoadReason = (ULONG)(dependency ? LoadReasonStaticDependency : LoadReasonDynamicLoad);
     builtin_listed(m, true);
-    notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+    notify_dll_callout(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
     char lname[64];
     base_name_lower(m->name, lname, sizeof lname, true);
     if (m != __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE)) builtin_load_deps(m, lname);
@@ -6883,7 +6900,7 @@ static void builtin_load_deps(tt_module *m, const char *lname)
         else if (t) { module_ref(t); ldr_sync_refs(t); }
         else {
             t = builtin_module(dl, nullptr, true, names[i]);
-            notify_dll(t, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+            notify_dll_callout(t, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
             made.push_back(t);
         }
         deps[i] = t;
@@ -8429,7 +8446,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             protect_sections(m);
             if (!m->initialized && m->ldr && m->ldr->DdagNode)
                 __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
-            if (!no_resolve) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+            if (!no_resolve) notify_dll_callout(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
     } else if (((builtin_group(lname) && ovr != OVR_NATIVE_ONLY) && (by_path || allow_sys_builtin)) || only_builtin) {
         const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
@@ -8442,7 +8459,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             free(ags_file);
             ags_file = nullptr;
             new_builtin = true;
-            if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+            if (m) notify_dll_callout(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
             if (m) builtin_load_deps(m, blname);
             if (m) builtin_richedit_attach(blname);
             if (had_ags) comctl32_v6 = true;   /* sys_file = false below */
@@ -8460,7 +8477,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         auto ensure_fwd_target = [](const char *target) {
             if (!builtin_by_lname(target)) {
                 tt_module *tm = builtin_module(target);
-                if (tm) notify_dll(tm, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+                if (tm) notify_dll_callout(tm, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
                 if (tm) builtin_load_deps(tm, target);
             }
         };
@@ -11190,9 +11207,18 @@ BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
     dllmain_call c = { tt_module_entry(m), m, reason, reserved, TRUE };
     if (!c.ep) return TRUE;
     OwnContext own(m);
-    tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
+    tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
+    tl_loader_callout_depth++;
     DWORD code = 0;
-    if (!tt_seh_guard(dllmain_run, &c, nullptr, nullptr, &code)) {
+    bool ok;
+    {
+        tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
+        ok = tt_seh_guard(dllmain_run, &c, nullptr, nullptr, &code);
+    }
+    callout_undo.back();
+    callout_undo.end();
+    if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+    if (!ok) {
         tt_log("%s: exception %08x in DllMain(%s)\n", m->name, (unsigned)code, reason_name(reason));
         if (reason == DLL_PROCESS_ATTACH) m->init_status = code;
         return FALSE;
@@ -11213,10 +11239,19 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
     void *cbs = tls_callbacks(m);
     if (!cbs) return;
     OwnContext own(m);
-    tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
+    tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
+    tl_loader_callout_depth++;
     tls_call c = { m, reason, cbs };
     DWORD code = 0;
-    if (!tt_seh_guard(tls_callbacks_run, &c, nullptr, nullptr, &code))   /* as Windows: the module's remaining callbacks are skipped */
+    bool ok;
+    {
+        tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
+        ok = tt_seh_guard(tls_callbacks_run, &c, nullptr, nullptr, &code);
+    }
+    callout_undo.back();
+    callout_undo.end();
+    if (tl_loader_callout_depth > 0) tl_loader_callout_depth--;
+    if (!ok)   /* as Windows: the module's remaining callbacks are skipped */
         tt_log("%s: exception %08x in a TLS callback (%s)\n", m->name, (unsigned)code, reason_name(reason));
 }
 static void tls_callbacks_run(void *p)
@@ -11394,6 +11429,7 @@ void tt_loader_reset_abandoned_lock(void)
  * if the exiting thread still owns it (e.g. ExitThread siglongjmp'd out of DllMain/TLS callback). */
 void tt_loader_unlock_for_thread_exit(void)
 {
+    tl_loader_callout_depth = 0;
     pid_t me = (pid_t)syscall(SYS_gettid);
     bool owns_lock = ((pid_t)__atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE) == me);
     if (!owns_lock && !tl_attaching_top && !tl_snap_top) return;

@@ -393,7 +393,7 @@ NTSTATUS_ set_ffc_params(cng_akey *k, const BYTE *in, ULONG cb)
     if (k->finalized) return ST_INVALID_HANDLE;
     if (!in || cb < 12) return ST_INVALID_PARAMETER;
     ULONG len, magic, ck; memcpy(&len, in, 4); memcpy(&magic, in + 4, 4); memcpy(&ck, in + 8, 4);
-    if (len != cb || (k->bits && ck * 8 != (ULONG)k->bits)) return ST_INVALID_PARAMETER;
+    if (len != cb || !ck || (uint64_t)ck > (uint64_t)INT_MAX / 8u || (k->bits && (uint64_t)ck * 8u != (uint64_t)(unsigned)k->bits)) return ST_INVALID_PARAMETER;
     ffc_vals v;
     const BYTE *p = in + 12, *e = in + cb;
     if (k->kind == AK_DH) {
@@ -422,7 +422,7 @@ NTSTATUS_ set_ffc_params(cng_akey *k, const BYTE *in, ULONG cb)
     if (!pk) return ST_INVALID_PARAMETER;
     if (k->params) EVP_PKEY_free(k->params);
     k->params = pk;
-    k->bits = (int)ck * 8;
+    k->bits = (int)(ck * 8u);
     return ST_OK;
 }
 NTSTATUS_ set_key_property(cng_key *k, const WCHAR *prop, const BYTE *in, ULONG cb)
@@ -568,6 +568,7 @@ static __attribute__((noinline, cold)) void trace_set_prop_cold(const WCHAR *pro
 }
 static NTSTATUS_ set_property(void *h, const WCHAR *prop, const BYTE *in, ULONG cb, ULONG flags)
 {
+    if (flags) return ST_INVALID_PARAMETER;
     WCHAR pbuf[256];
     size_t plen = 0;
     if (!peek_prop_name(prop, pbuf, &plen)) return ST_INVALID_PARAMETER;
@@ -628,7 +629,7 @@ static NTSTATUS_ set_property(void *h, const WCHAR *prop, const BYTE *in, ULONG 
     case MAGIC_AKEY: {
         ref<cng_akey> k((cng_akey *)o);
         if (is_psn) {
-            if (flags || !in || (cb && cb > 256)) return ST_INVALID_PARAMETER;
+            if (!in || (cb && cb > 256)) return ST_INVALID_PARAMETER;
             int ps = mlkem_parse_ps(prop_str(in_ptr, in_cb));
             tt::ScopedLock l(k->lock);
             if (k->kind != AK_MLKEM) return ST_NOT_SUPPORTED;
@@ -639,7 +640,7 @@ static NTSTATUS_ set_property(void *h, const WCHAR *prop, const BYTE *in, ULONG 
             return ST_OK;
         }
         if (is(pname, "ECCParameters")) {
-            if (flags || !in || !cb) return ST_INVALID_PARAMETER;
+            if (!in || !cb) return ST_INVALID_PARAMETER;
             tt::ScopedLock l(k->lock);
             return set_ecc_explicit_params(k.get(), in_ptr, in_cb);
         }
@@ -667,7 +668,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_set_property_ms(void *h
 }
 static WINAPI TT_NOSP NTSTATUS_ tt_BCryptSetProperty(void *h, const WCHAR *prop, BYTE *in, ULONG cb, ULONG flags)
 {
-    if (!prop) return ST_INVALID_PARAMETER;
+    if (flags || !prop) return ST_INVALID_PARAMETER;
     return bcrypt_set_property_ms(h, prop, in, cb, flags);
 }
 

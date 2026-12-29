@@ -26,6 +26,7 @@
 #include <limits.h>
 #include <strings.h>
 #include "util/measured_copy.h"
+#include "util/try_alloc.h"
 
 const WORD *tt_crt_pctype(void);   /* msvcrt_str.cpp: the "C" ctype table */
 extern "C" bool tt_crt_cp_lead(unsigned cp, unsigned char c);   /* msvcrt_mbcs.cpp */
@@ -136,6 +137,16 @@ WCHAR *wkeepw(const WCHAR *s)
     return w;
 }
 std::string u8(const WCHAR *w) { std::string s; int n = tt_utf16_to_utf8(w, -1, nullptr, 0); if (n > 1) { s.resize((size_t)n); tt_utf16_to_utf8(w, -1, s.data(), n); s.resize((size_t)n - 1); } return s; }
+bool try_u8(const WCHAR *w, std::string &out)
+{
+    out.clear();
+    int n = tt_utf16_to_utf8(w, -1, nullptr, 0);
+    if (n <= 1) return true;
+    if (!tt::try_str_reset_resize(out, (size_t)n)) return false;
+    tt_utf16_to_utf8(w, -1, out.data(), n);
+    out.resize((size_t)n - 1);
+    return true;
+}
 /* a UTF-8 string in a category's code page, as the narrow forms give it to programs (bug: UTF-8) */
 std::string narrow_in(const std::string &u, unsigned cp)
 {
@@ -270,6 +281,33 @@ struct cat_spec { const tt_nls_locale *loc = nullptr; UINT cp = 65001; std::stri
 pthread_mutex_t intern_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<crt_locinfo *> interned;
 std::atomic<bool> crt_lconv_unsigned{false};
+void free_uninterned_locinfo(crt_locinfo *li)
+{
+    auto drop_s = [](char *p) { if (p && p != nomem_s) free(p); };
+    auto drop_w = [](WCHAR *p) { if (p && p != nomem_w) free(p); };
+    drop_s(li->key);
+    for (int i = 0; i < 6; i++) {
+        drop_s(li->lc_category[i].locale);
+        drop_w(li->lc_category[i].wlocale);
+        drop_w(li->locale_name[i]);
+    }
+    if (li->pclmap && li->pclmap != crt_lower_ascii) free((void *)(li->pclmap - 128));
+    if (li->pcumap && li->pcumap != crt_upper_ascii) free((void *)(li->pcumap - 128));
+    free(li->ctype1);
+    crt_lconv &c = li->lc;
+    drop_s(c.decimal_point); drop_w(c.W_decimal_point);
+    drop_s(c.thousands_sep); drop_w(c.W_thousands_sep);
+    drop_s(c.grouping);
+    drop_s(c.int_curr_symbol); drop_w(c.W_int_curr_symbol);
+    drop_s(c.currency_symbol); drop_w(c.W_currency_symbol);
+    drop_s(c.mon_decimal_point); drop_w(c.W_mon_decimal_point);
+    drop_s(c.mon_thousands_sep); drop_w(c.W_mon_thousands_sep);
+    drop_s(c.mon_grouping);
+    drop_s(c.positive_sign); drop_w(c.W_positive_sign);
+    drop_s(c.negative_sign); drop_w(c.W_negative_sign);
+    free(li->lc_time_curr);
+    delete li;
+}
 crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
 {
     std::string key;
@@ -279,6 +317,7 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     crt_locinfo *li = new (std::nothrow) crt_locinfo();
     if (!li) return nullptr;
     li->key = keep(key);
+    if (li->key == nomem_s) { free_uninterned_locinfo(li); return nullptr; }
     li->refcount = 1;
     bool same = true;
     for (int i = 2; i < 6; i++) if (spec[i].name != spec[1].name) same = false;
@@ -306,8 +345,11 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     bool dbcs = (ccp == 932 || ccp == 936 || ccp == 949 || ccp == 950 || ccp == 1361);
     bool utf8 = ct && ccp == 65001;   /* a UTF-8 locale: 0xC2..0xF4 start a sequence and are nothing else, the other high bytes nothing at all */
     li->pctype = tt_crt_pctype();
-    if (ct && !utf8) { li->pclmap = case_map(ccp, false); li->pcumap = case_map(ccp, true); }
-    else {
+    if (ct && !utf8) {
+        li->pclmap = case_map(ccp, false);
+        li->pcumap = case_map(ccp, true);
+        if (!li->pclmap || !li->pcumap) { free_uninterned_locinfo(li); return nullptr; }
+    } else {
         li->pclmap = crt_lower_ascii; li->pcumap = crt_upper_ascii;
     }
     if (ct) {
@@ -361,6 +403,7 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     c.n_sign_posn = ml ? (char)info_int(ml, 0x53) : def_val;
     li->lconv = &li->lc;
     li->lc_time_curr = time_block(time_strings(li->cat[CRT_LC_TIME]), malloc);
+    if (!li->lc_time_curr) { free_uninterned_locinfo(li); return nullptr; }
     ms_locinfo &m = li->ms.v;
     li->ms.magic[0] = MS_LOCINFO_MAGIC;
     m.refcount = 1; m.lc_codepage = li->lc_codepage; m.lc_collate_cp = li->lc_collate_cp; m.lc_clike = li->lc_clike; m.mb_cur_max = li->mb_cur_max;
@@ -372,6 +415,7 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     m.lconv_intl_refcount = li->lconv_intl_refcount; m.lconv_num_refcount = li->lconv_num_refcount; m.lconv_mon_refcount = li->lconv_mon_refcount;
     m.lconv = li->lconv; m.ctype1_refcount = li->ctype1_refcount; m.ctype1 = li->ctype1; m.pctype = li->pctype;
     m.pclmap = li->pclmap; m.pcumap = li->pcumap; m.lc_time_curr = li->lc_time_curr;
+    if (!tt::try_vec_grow(interned, interned.size() + 1)) { free_uninterned_locinfo(li); return nullptr; }
     interned.push_back(li);
     return li;
 }
@@ -631,12 +675,13 @@ const crt_lc_time_data *crt_time_data(void *locale, bool ucrt) { return crt_loci
 
 namespace tt_crt { bool crt_locale_was_changed(bool ucrt) { return loc_state[ucrt ? 1 : 0].locale_ever_changed.load(std::memory_order_acquire); } }
 
-template <crt_dll D> static char *setlocale_(int cat, const char *s, bool ucrt)
+template <crt_dll D> static crt_locinfo *setlocale_locinfo_(int cat, const char *s, bool ucrt)
 {
     if (cat < 0 || cat > 5) { crt_refuse<D>(); return nullptr; }
     tt::KeepErrno ke;
     crt_locinfo *cur = current(ucrt);
-    if (!s) return cur->lc_category[cat].locale;
+    if (!cur) return nullptr;
+    if (!s) return cur;
     int u = ucrt ? 1 : 0;
     __atomic_add_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
     cat_spec spec[6];
@@ -653,7 +698,12 @@ template <crt_dll D> static char *setlocale_(int cat, const char *s, bool ucrt)
     if (li != c_locale()) loc_state[u].locale_ever_changed.store(true, std::memory_order_release);
     set_current(ucrt, li);
     __atomic_sub_fetch(&crt_setlc_active[u], 1, __ATOMIC_ACQ_REL);
-    return li->lc_category[cat].locale;
+    return li;
+}
+template <crt_dll D> static char *setlocale_(int cat, const char *s, bool ucrt)
+{
+    crt_locinfo *li = setlocale_locinfo_<D>(cat, s, ucrt);
+    return li ? li->lc_category[cat].locale : nullptr;
 }
 static CDECL char *tt_setlocale(int cat, const char *s) { return setlocale_<CRT_MSVCRT>(cat, s, false); }
 static CDECL char *ucrt_setlocale(int cat, const char *s) { return setlocale_<CRT_UCRT>(cat, s, true); }
@@ -686,14 +736,16 @@ void tt_crt_locale_startup(void)
 __attribute__((constructor)) static void crt_locale_init_globals(void) { tt_crt_locale_startup(); }
 template <bool U> static CDECL unsigned int setlc_active_func_(void) { TT_LEAF(); return __atomic_load_n(&crt_setlc_active[U ? 1 : 0], __ATOMIC_ACQUIRE); }
 template <bool U> static CDECL unsigned int *unguarded_readlc_active_add_func_(void) { TT_LEAF(); return &crt_unguarded_readlc_active[U ? 1 : 0]; }
-static WCHAR *wsetlocale_(int cat, const WCHAR *s, bool ucrt)
+template <crt_dll D> static WCHAR *wsetlocale_(int cat, const WCHAR *s, bool ucrt)
 {
-    if (cat < 0 || cat > 5) { crt_einval(); return nullptr; }
-    if (s) { std::string a = u8(s); if (!setlocale_<CRT_SHARED>(cat, a.c_str(), ucrt)) return nullptr; }
-    return current(ucrt)->lc_category[cat].wlocale;
+    if (cat < 0 || cat > 5) { crt_refuse<D>(); return nullptr; }
+    std::string a;
+    if (s && !try_u8(s, a)) { errno = ENOMEM; return nullptr; }
+    crt_locinfo *li = setlocale_locinfo_<D>(cat, s ? a.c_str() : nullptr, ucrt);
+    return li ? li->lc_category[cat].wlocale : nullptr;
 }
-static CDECL WCHAR *tt__wsetlocale(int cat, const WCHAR *s) { return wsetlocale_(cat, s, false); }
-static CDECL WCHAR *ucrt__wsetlocale(int cat, const WCHAR *s) { return wsetlocale_(cat, s, true); }
+static CDECL WCHAR *tt__wsetlocale(int cat, const WCHAR *s) { return wsetlocale_<CRT_MSVCRT>(cat, s, false); }
+static CDECL WCHAR *ucrt__wsetlocale(int cat, const WCHAR *s) { return wsetlocale_<CRT_UCRT>(cat, s, true); }
 static crt_locale_struct *make_locale(int cat, const char *s, bool ucrt)
 {
     if (cat < 0 || cat > 5 || !s) { errno = EINVAL; return nullptr; }
@@ -710,7 +762,7 @@ static crt_locale_struct *make_locale(int cat, const char *s, bool ucrt)
 static void *ms_locale(crt_locale_struct *l) { if (l) l->locinfo = (crt_locinfo *)&l->locinfo->ms.v; return l; }
 static CDECL void *ucrt__create_locale(int cat, const char *s) { return make_locale(cat, s, true); }
 static CDECL void *tt__create_locale(int cat, const char *s) { return ms_locale(make_locale(cat, s, false)); }
-static crt_locale_struct *wmake_locale(int cat, const WCHAR *s, bool ucrt) { if (!s) { errno = EINVAL; return nullptr; } std::string a = u8(s); return make_locale(cat, a.c_str(), ucrt); }
+static crt_locale_struct *wmake_locale(int cat, const WCHAR *s, bool ucrt) { if (!s) { errno = EINVAL; return nullptr; } std::string a; if (!try_u8(s, a)) { errno = ENOMEM; return nullptr; } return make_locale(cat, a.c_str(), ucrt); }
 static CDECL void *ucrt__wcreate_locale(int cat, const WCHAR *s) { return wmake_locale(cat, s, true); }
 static CDECL void *tt__wcreate_locale(int cat, const WCHAR *s) { return ms_locale(wmake_locale(cat, s, false)); }
 static CDECL void tt__free_locale(void *l) { if (l) tt_heap_free(l); }

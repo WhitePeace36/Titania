@@ -1792,21 +1792,40 @@ tt__setjmp3:
     movl $0x56433230, 32(%ecx)
     movl $0, 36(%ecx)
     movl $0, 40(%ecx)
-    /* the compiler's arguments: UnwindFunc, TryLevel, UnwindData[0..] (__CxxLongjmpUnwind, the state,
-     * the FuncInfo for C++ frames; _seh_longjmp_unwind and the try level for SEH frames) */
+    movl $0, 44(%ecx)
+    movl $0, 48(%ecx)
+    movl $0, 52(%ecx)
+    movl $0, 56(%ecx)
+    movl $0, 60(%ecx)
+    /* the compiler's arguments: UnwindFunc, TryLevel, UnwindData[0..5] (__CxxLongjmpUnwind, the state,
+     * the FuncInfo for C++ frames; _seh_longjmp_unwind(4) and Registration->TryLevel/try level for SEH).
+     * When %fs:0 is -1 (chain end) or 0, leave TryLevel = -1 and UnwindFunc = 0 as MSVC _setjmp3 does. */
+    testl %eax, %eax
+    jz 2f
+    cmpl $-1, %eax
+    je 2f
     movl 8(%esp), %edx
     cmpl $1, %edx
-    jl 2f
+    jl 1f
     movl 12(%esp), %eax
     movl %eax, 36(%ecx)
     cmpl $2, %edx
-    jl 2f
+    jl 1f
     movl 16(%esp), %eax
     movl %eax, 28(%ecx)
-    cmpl $3, %edx
-    jl 2f
-    movl 20(%esp), %eax
-    movl %eax, 40(%ecx)
+    subl $2, %edx
+    jle 2f
+    cmpl $6, %edx
+    jle 3f
+    movl $6, %edx
+3:  movl 16(%esp,%edx,4), %eax
+    movl %eax, 36(%ecx,%edx,4)
+    decl %edx
+    jnz 3b
+    jmp 2f
+1:  movl 24(%ecx), %eax
+    movl 12(%eax), %eax
+    movl %eax, 28(%ecx)
 2:  xorl %eax, %eax
     ret
 
