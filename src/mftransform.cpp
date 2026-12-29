@@ -22,6 +22,7 @@
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/guid.h"
 #include "util/com_box.h"
@@ -5214,7 +5215,7 @@ struct MftBox {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             tt::IUnknown *raw = p;
             delete this;
-            if (raw) { tt::AppCall app; raw->Release(); }
+            tt::com_release_safe(raw);
         }
     }
 };
@@ -5504,6 +5505,32 @@ std::vector<Candidate> enumerate(const GUID &category, UINT32 flags, const MFT_R
 }
 }   /* namespace */
 
+static void drain_mft_boxes(void *p)
+{
+    auto *v = static_cast<std::vector<MftBox *> *>(p);
+    if (!v || v->empty() || tt_unwind_ending) return;
+    tt::UnwindUndo re_u(v, drain_mft_boxes);
+    while (!v->empty()) {
+        MftBox *b = v->back();
+        v->pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (b && !tt_unwind_ending) b->unpin();
+    }
+    re_u.end();
+}
+static void drain_mft_activates(void *p)
+{
+    auto *v = static_cast<std::vector<IMFActivate_ *> *>(p);
+    if (!v || v->empty() || tt_unwind_ending) return;
+    tt::UnwindUndo re_u(v, drain_mft_activates);
+    while (!v->empty()) {
+        IMFActivate_ *a = v->back();
+        v->pop_back();
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (a && !tt_unwind_ending) a->Release();
+    }
+    re_u.end();
+}
 static WINAPI HRESULT tt_MFTEnumEx(GUID category, UINT32 flags, const MFT_REGISTER_TYPE_INFO_ *in, const MFT_REGISTER_TYPE_INFO_ *out,
                                    IMFActivate_ ***activates, UINT32 *count)
 {
@@ -5515,29 +5542,66 @@ static WINAPI HRESULT tt_MFTEnumEx(GUID category, UINT32 flags, const MFT_REGIST
     if (!tt_poke(activates, (IMFActivate_ **)nullptr) || !tt_poke(count, (UINT32)0)) return E_POINTER;
     std::vector<Candidate> c = enumerate(category, flags, in, out);
     if (c.empty()) return S_OK;
-    IMFActivate_ **arr = (IMFActivate_ **)tt_CoTaskMemAlloc(c.size() * sizeof(IMFActivate_ *));
-    if (!arr) {
-        for (size_t j = 0; j < c.size(); j++) if (c[j].factory) c[j].factory->unpin();
+    tt::BoxVec<IMFActivate_ *> staged;
+    tt::UnwindUndo staged_u(staged.v, drain_mft_activates);
+    size_t arr_bytes = 0;
+    bool ok = staged.v && c.size() <= (size_t)UINT32_MAX &&
+              tt::checked_mul(c.size(), sizeof(IMFActivate_ *), &arr_bytes) &&
+              tt::try_vec_grow(*staged.v, c.size());
+    size_t built = 0;
+    if (ok) {
+        for (; built < c.size(); built++) {
+            auto *a = new (std::nothrow) MftActivate(c[built]);
+            if (!a) { ok = false; break; }
+            staged.v->push_back(a);
+            if (c[built].factory) { c[built].factory->unpin(); c[built].factory = nullptr; }
+        }
+    }
+    if (!ok) {
+        tt::BoxVec<MftBox *> rem;
+        tt::UnwindUndo rem_u(rem.v, drain_mft_boxes);
+        for (size_t j = built; j < c.size(); j++) {
+            MftBox *f = c[j].factory;
+            c[j].factory = nullptr;
+            if (f) {
+                if (rem.v && tt::try_vec_grow(*rem.v, rem.v->size() + 1)) rem.v->push_back(f);
+                else f->unpin();
+            }
+        }
+        std::vector<Candidate>().swap(c);
+        if (rem.v) drain_mft_boxes(rem.v);
+        rem_u.end();
+        if (staged.v) drain_mft_activates(staged.v);
+        staged_u.end();
         return E_OUTOFMEMORY;
     }
-    for (size_t i = 0; i < c.size(); i++) {
-        auto *a = new (std::nothrow) MftActivate(c[i]);
-        if (!a) {
-            for (size_t j = 0; j < i; j++) arr[j]->Release();
-            for (size_t j = i; j < c.size(); j++) if (c[j].factory) c[j].factory->unpin();
-            tt_CoTaskMemFree(arr);
-            return E_OUTOFMEMORY;
-        }
-        arr[i] = a;
-        if (c[i].factory) c[i].factory->unpin();
-    }
-    if (!tt_poke(activates, arr) || !tt_poke(count, (UINT32)c.size())) {
-        tt_poke(activates, (IMFActivate_ **)nullptr);
-        tt_poke(count, (UINT32)0);
-        for (size_t j = 0; j < c.size(); j++) arr[j]->Release();
-        tt_CoTaskMemFree(arr);
+    const size_t n = staged.v->size();
+    std::vector<Candidate>().swap(c);
+    if (!tt_mem_writable(activates, sizeof(*activates)) || !tt_mem_writable(count, sizeof(*count))) {
+        drain_mft_activates(staged.v);
+        staged_u.end();
         return E_POINTER;
     }
+    IMFActivate_ **arr = (IMFActivate_ **)tt_CoTaskMemAlloc(arr_bytes);
+    if (!arr) {
+        drain_mft_activates(staged.v);
+        staged_u.end();
+        return E_OUTOFMEMORY;
+    }
+    if (!tt_poke_copy(arr, staged.v->data(), arr_bytes) || !tt_poke(count, (UINT32)n)) {
+        tt_CoTaskMemFree(arr);
+        drain_mft_activates(staged.v);
+        staged_u.end();
+        return E_POINTER;
+    }
+    if (!tt_poke(activates, arr)) {
+        tt_poke(count, (UINT32)0);
+        tt_CoTaskMemFree(arr);
+        drain_mft_activates(staged.v);
+        staged_u.end();
+        return E_POINTER;
+    }
+    staged_u.end();
     return S_OK;
 }
 static WINAPI HRESULT tt_MFTEnum2(GUID category, UINT32 flags, const MFT_REGISTER_TYPE_INFO_ *in, const MFT_REGISTER_TYPE_INFO_ *out,
@@ -5753,24 +5817,37 @@ static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GU
 /* removes the local registrations match() selects; HRESULT_FROM_WIN32(ERROR_NOT_FOUND) when there is none */
 template <class F> static HRESULT unregister_local(F match)
 {
-    std::vector<MftBox *> drop;
-    bool found = false;
-    {
-        tt::ScopedLock l(local_lock);
-        size_t w = 0;
-        for (size_t i = 0; i < local_mfts.size(); i++) {
-            if (!match(local_mfts[i])) {
-                if (w != i) local_mfts[w] = std::move(local_mfts[i]);
-                w++;
-                continue;
+    tt::BoxVec<MftBox *> drop;
+    tt::UnwindUndo drop_u(drop.v, drain_mft_boxes);
+    bool found = false, more = false;
+    do {
+        more = false;
+        MftBox *one = nullptr;
+        {
+            tt::ScopedLock l(local_lock);
+            size_t w = 0;
+            for (size_t i = 0; i < local_mfts.size(); i++) {
+                if (more || !match(local_mfts[i])) {
+                    if (w != i) local_mfts[w] = std::move(local_mfts[i]);
+                    w++;
+                    continue;
+                }
+                found = true;
+                MftBox *f = local_mfts[i].factory;
+                if (!f) continue;
+                if (drop.v && tt::try_vec_grow(*drop.v, drop.v->size() + 1)) {
+                    drop.v->push_back(f);
+                } else {
+                    one = f;
+                    more = true;
+                }
             }
-            if (local_mfts[i].factory && tt::try_vec_grow(drop, drop.size() + 1))
-                drop.push_back(local_mfts[i].factory);
-            found = true;
+            local_mfts.resize(w);
         }
-        local_mfts.resize(w);
-    }
-    for (auto *f : drop) f->unpin();
+        if (one) one->unpin();
+        if (drop.v) drain_mft_boxes(drop.v);
+    } while (more);
+    drop_u.end();
     return found ? S_OK : (HRESULT)0x80070490;
 }
 static WINAPI HRESULT tt_MFTRegisterLocal(tt::IUnknown *factory, const GUID *category, const WCHAR *name, UINT32 flags, UINT32 nin,

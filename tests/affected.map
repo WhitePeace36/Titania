@@ -22155,3 +22155,10 @@ src/mfsession.cpp                     ^test_h45_p1_mfsess_dwf_ggu_1440\b
 src/dwrite_fontset.cpp                ^test_h45_p1_mfsess_dwf_ggu_1440\b
 src/shell_ext.cpp                     ^test_h45_p1_mfsess_dwf_ggu_1440\b
 tests/test_h45_p1_mfsess_dwf_ggu_1440.c ^test_h45_p1_mfsess_dwf_ggu_1440\b
+
+
+# test_h41_p0_mft_mfr_dw_1440: H41-AMI-01 P0 MFTEnumEx, H45-DSE-08 mftransform/mfreader, H45-NFI-04 dirwatch
+src/mftransform.cpp                   ^test_h41_p0_mft_mfr_dw_1440\b
+src/mfreader.cpp                      ^test_h41_p0_mft_mfr_dw_1440\b
+src/dirwatch.cpp                      ^test_h41_p0_mft_mfr_dw_1440\b
+tests/test_h41_p0_mft_mfr_dw_1440.c   ^test_h41_p0_mft_mfr_dw_1440\b

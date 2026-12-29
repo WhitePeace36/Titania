@@ -23,6 +23,7 @@
 #include "util/call_refs.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/plain_lock.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -2502,30 +2503,58 @@ public:
         *selected = sel;
         return S_OK;
     }
+    static void drain_stream_boxes(void *p)
+    {
+        auto *v = static_cast<std::vector<StreamBox *> *>(p);
+        if (!v || v->empty() || tt_unwind_ending) return;
+        tt::UnwindUndo re_u(v, drain_stream_boxes);
+        while (!v->empty()) {
+            StreamBox *b = v->back();
+            v->pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (b && !tt_unwind_ending) b->unpin();
+        }
+        re_u.end();
+    }
     HRESULT WINAPI SetStreamSelection(DWORD index, BOOL selected) override
     {
-        std::vector<DWORD> pd_indices;
-        std::vector<StreamBox *> drop_streams;
+        tt::SelfPin<GenericSourceReader> self_pin(this);
+        tt::BoxVec<DWORD> pd_indices;
+        tt::BoxVec<StreamBox *> drop_streams;
+        if (!pd_indices.v || !drop_streams.v) return E_OUTOFMEMORY;
+        tt::UnwindUndo drop_u(drop_streams.v, drain_stream_boxes);
         bool changed = false;
         {
             tt::ScopedLock l(lock_);
+            BOOL ns = selected ? TRUE : FALSE;
             if (index == ALL_STREAMS) {
-                pd_indices.reserve(streams_.size());
+                size_t need_pd = streams_.size(), need_drop = 0;
+                for (size_t i = 0; i < streams_.size(); i++)
+                    if (!ns && streams_[i].stream) need_drop++;
+                if ((need_pd && !tt::try_vec_grow(*pd_indices.v, pd_indices.v->size() + need_pd)) ||
+                    (need_drop && !tt::try_vec_grow(*drop_streams.v, drop_streams.v->size() + need_drop))) {
+                    drop_u.end();
+                    return E_OUTOFMEMORY;
+                }
                 for (size_t i = 0; i < streams_.size(); i++) {
-                    BOOL ns = selected ? TRUE : FALSE;
                     if (streams_[i].selected != ns) changed = true;
                     streams_[i].selected = ns;
-                    if (!ns && streams_[i].stream) { drop_streams.push_back(streams_[i].stream); streams_[i].stream = nullptr; }
-                    pd_indices.push_back(streams_[i].pd_index);
+                    if (!ns && streams_[i].stream) { drop_streams.v->push_back(streams_[i].stream); streams_[i].stream = nullptr; }
+                    pd_indices.v->push_back(streams_[i].pd_index);
                 }
             } else {
                 StreamInfo *s = stream_of(index);
-                if (!s) return MF_E_INVALIDSTREAMNUMBER;
-                BOOL ns = selected ? TRUE : FALSE;
+                if (!s) { drop_u.end(); return MF_E_INVALIDSTREAMNUMBER; }
+                size_t need_drop = (!ns && s->stream) ? 1u : 0u;
+                if (!tt::try_vec_grow(*pd_indices.v, pd_indices.v->size() + 1u) ||
+                    (need_drop && !tt::try_vec_grow(*drop_streams.v, drop_streams.v->size() + need_drop))) {
+                    drop_u.end();
+                    return E_OUTOFMEMORY;
+                }
                 if (s->selected != ns) changed = true;
                 s->selected = ns;
-                if (!ns && s->stream) { drop_streams.push_back(s->stream); s->stream = nullptr; }
-                pd_indices.push_back(s->pd_index);
+                if (!ns && s->stream) { drop_streams.v->push_back(s->stream); s->stream = nullptr; }
+                pd_indices.v->push_back(s->pd_index);
             }
             if (changed) {
                 need_restart_ = true;
@@ -2533,9 +2562,16 @@ public:
                 for (auto &si : streams_) { si.has_ts = false; si.last_ts = 0; si.eos = false; }
             }
         }
-        for (StreamBox *b : drop_streams) b->unpin();
-        if (pd_) {
-            for (DWORD pi : pd_indices) {
+        while (!drop_streams.v->empty()) {
+            StreamBox *b = drop_streams.v->back();
+            drop_streams.v->pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (b) b->unpin();
+        }
+        drop_u.end();
+        if (pd_ && tt_probe_com_slots(pd_, { selected ? (size_t)35 : (size_t)36 }, false)) {
+            for (DWORD pi : *pd_indices.v) {
+                tt::AppCall app;
                 if (selected) pd_->SelectStream(pi); else pd_->DeselectStream(pi);
             }
         }

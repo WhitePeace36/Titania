@@ -26,6 +26,7 @@
 #include "util/handle_rights.h"
 #include "util/io_closed.h"
 #include "util/apc_hold.h"
+#include "util/code_ptr.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/open_eintr.h"
@@ -699,14 +700,19 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
 }
 
 struct apc_args { dw_cb cb; DWORD err, bytes; OVERLAPPED_ *ov; };
-static WINAPI void apc_tramp(ULONG_PTR p) { apc_args a = *(apc_args *)p; free((void *)p); a.cb(a.err, a.bytes, a.ov); }
+static WINAPI void apc_tramp(ULONG_PTR p)
+{
+    apc_args a = *(apc_args *)p;
+    free((void *)p);
+    if (a.cb && tt_code_callable((const void *)a.cb)) a.cb(a.err, a.bytes, a.ov);
+}
 
 struct nt_io_apc_args { void (WINAPI *apc)(void *, void *, ULONG); void *ctx; void *iosb; };
 static WINAPI void nt_io_apc_tramp(ULONG_PTR p)
 {
     nt_io_apc_args a = *(nt_io_apc_args *)p;
     free((void *)p);
-    a.apc(a.ctx, a.iosb, 0);
+    if (a.apc && tt_code_callable((const void *)a.apc)) a.apc(a.ctx, a.iosb, 0);
 }
 
 /* detach one request under dw_lock; guest buffer copies & completions run outside dw_lock via complete_unlocked */
@@ -1670,6 +1676,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     if (!o || o->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* a file: STATUS_INVALID_PARAMETER (Win11 26100) */
     if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (ov && cb && !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
     tt_retire_obj_drain();
     tt::ObjRetireGuard o_guard(!ov ? o.get() : nullptr);
@@ -1783,7 +1790,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         if (ea && !(ea & 0x2 /* EVENT_MODIFY_STATE */)) return (NTSTATUS)0xC0000022;
     }
 
-    if (apc && __atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) return (NTSTATUS)0xC000000D;
+    if (apc && (!tt_code_callable(apc) || __atomic_load_n(&o->port, __ATOMIC_ACQUIRE))) return (NTSTATUS)0xC000000D;
     if (__atomic_load_n(&g_dw_sync_retire, __ATOMIC_ACQUIRE)) dw_sync_reap();
     tt_retire_obj_drain();
     bool async = o->u.file.overlapped;
@@ -1871,9 +1878,12 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         tt_ov_wake_if_needed(iosb);
     }
     if (ev_ref && ((ULONG)sstatus >> 30) != 3) tt_event_set(ev_ref.get());
-    if (apc && !__atomic_load_n(&o->port, __ATOMIC_ACQUIRE) && ((ULONG)sstatus >> 30) != 3) {
-        extern void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb);
-        tt_nt_queue_apc(tt_current(), apc, apc_ctx, iosb);
+    if (apc && tt_code_callable(apc) && !__atomic_load_n(&o->port, __ATOMIC_ACQUIRE) && ((ULONG)sstatus >> 30) != 3) {
+        nt_io_apc_args *a = (nt_io_apc_args *)malloc(sizeof *a);
+        if (a) {
+            *a = { (void (WINAPI *)(void *, void *, ULONG))apc, apc_ctx, iosb };
+            tt_queue_apc(tt_current(), nt_io_apc_tramp, (ULONG_PTR)a, tt_apc_drop_free);
+        }
     }
     return sstatus;
 }
