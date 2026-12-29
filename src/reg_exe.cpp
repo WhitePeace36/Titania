@@ -1,6 +1,6 @@
 /*
  * reg.exe (builtin program, src/builtin_programs.cpp; system32 and SysWOW64): Windows' registry console tool.
- *   reg query  KEY [/v NAME | /ve] [/s] [/reg:32 | /reg:64]
+ *   reg query  KEY [/v [ValueName] | /ve] [/s] [/f DATA [/k] [/d] [/c] [/e]] [/reg:32 | /reg:64]
  *   reg add    KEY [/v NAME | /ve] [/t TYPE] [/s SEPARATOR] [/d DATA] [/f] [/reg:32 | /reg:64]
  *   reg delete KEY [/v NAME | /ve | /va] [/f] [/reg:32 | /reg:64]
  *   reg copy   KEY1 KEY2 [/s] [/f] [/reg:32 | /reg:64]
@@ -14,13 +14,15 @@
  * KEY is ROOT\path with ROOT one of HKLM, HKCU, HKCR, HKU, HKCC or their full names; remote keys (\\machine\...) are
  * not supported. Without /f (/y) a change to something that exists asks on the console (Yes/No; end of input is No).
  * Output, messages and exit codes are Windows': 0 done (also when the user declined), 1 an error (compare: 0 identical,
- * 2 different, 1 error). query /f and save are not implemented: they print an error and exit 1.
+ * 2 different, 1 error). query /t, /z, /se and save are not implemented: they print an error and exit 1.
  */
 #include "cli_internal.h"
 #include "util/reg_walk.h"
 #include "util/stack_room.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <string.h>
+#include <string_view>
 
 namespace cli {
 namespace {
@@ -98,14 +100,21 @@ ws format_data(DWORD type, const std::vector<BYTE> &d)
     ws r;
     switch (type) {
     case R_SZ: case R_EXPAND_SZ: {
-        ws s((const char16_t *)d.data(), d.size() / 2);
-        size_t z = s.find(u'\0');
-        return z == ws::npos ? s : s.substr(0, z);
+        const char16_t *p = (const char16_t *)d.data();
+        size_t n = d.size() / 2, len = 0;
+        while (len < n && p[len]) len++;
+        if (tt::try_str_reserve(r, len)) r.assign(p, len);
+        return r;
     }
     case R_MULTI_SZ: {
-        ws s((const char16_t *)d.data(), d.size() / 2);
-        while (!s.empty() && s.back() == 0) s.pop_back();
-        for (char16_t c : s) { if (c) r += c; else r += u"\\0"; }
+        const char16_t *p = (const char16_t *)d.data();
+        size_t n = d.size() / 2;
+        while (n > 0 && p[n - 1] == 0) n--;
+        size_t out_len = n;
+        for (size_t i = 0; i < n; i++) if (!p[i]) out_len++;
+        if (tt::try_str_reserve(r, out_len)) {
+            for (size_t i = 0; i < n; i++) { if (p[i]) r += p[i]; else r += u"\\0"; }
+        }
         return r;
     }
     case R_DWORD: case R_DWORD_BE:
@@ -120,14 +129,22 @@ ws format_data(DWORD type, const std::vector<BYTE> &d)
         break;
     }
     static const char hx[] = "0123456789ABCDEF";
-    for (BYTE b : d) { r += (char16_t)hx[b >> 4]; r += (char16_t)hx[b & 15]; }
+    size_t out_len = 0;
+    if (!__builtin_mul_overflow(d.size(), (size_t)2, &out_len) && tt::try_str_reserve(r, out_len)) {
+        for (BYTE b : d) { r += (char16_t)hx[b >> 4]; r += (char16_t)hx[b & 15]; }
+    }
     return r;
+}
+
+void print_value_formatted(const ws &name, DWORD type, const ws &formatted)
+{
+    const char16_t *tn = type_name(type);
+    out(u"    " + (name.empty() ? ws(u"(Default)") : name) + u"    " + (tn ? ws(tn) : u"0x" + num(type, true)) + u"    " + formatted + u"\n");
 }
 
 void print_value(const ws &name, DWORD type, const std::vector<BYTE> &d)
 {
-    const char16_t *tn = type_name(type);
-    out(u"    " + (name.empty() ? ws(u"(Default)") : name) + u"    " + (tn ? ws(tn) : u"0x" + num(type, true)) + u"    " + format_data(type, d) + u"\n");
+    print_value_formatted(name, type, format_data(type, d));
 }
 
 bool get_value(HANDLE k, const ws *name, DWORD &type, std::vector<BYTE> &d)
@@ -204,31 +221,159 @@ unsigned query_value(HANDLE k, const ws &path, const ws *name, bool recurse, DWO
     return found;
 }
 
+bool match_find(std::u16string_view text, std::u16string_view pat, bool cs, bool exact)
+{
+    auto eq = [cs](char16_t a, char16_t b) { return cs ? a == b : lc(a) == lc(b); };
+    if (exact) {
+        if (text.size() != pat.size()) return false;
+        for (size_t i = 0; i < text.size(); i++) if (!eq(text[i], pat[i])) return false;
+        return true;
+    }
+    while (!pat.empty() && pat.front() == u'*') pat.remove_prefix(1);
+    while (!pat.empty() && pat.back() == u'*') pat.remove_suffix(1);
+    if (pat.empty()) return true;
+    /* Virtual leading '*' (star_pi = 0) gives unanchored O(N*M) wildcard search with zero allocations */
+    size_t ti = 0, pi = 0, star_pi = 0, match = 0;
+    while (ti < text.size()) {
+        if (pat[pi] == u'*') {
+            while (pi < pat.size() && pat[pi] == u'*') pi++;
+            if (pi == pat.size()) return true;
+            star_pi = pi;
+            match = ti;
+        } else if (pat[pi] == u'?' || eq(text[ti], pat[pi])) {
+            ti++; pi++;
+            if (pi == pat.size()) return true;
+        } else {
+            pi = star_pi;
+            ti = ++match;
+        }
+    }
+    return false;
+}
+
+struct QueryFind {
+    ws pat;
+    bool in_keys = false, in_vals = false, in_data = false;
+    bool cs = false, exact = false, recurse = false;
+    DWORD sam = 0;
+};
+
+LONG query_find(HANDLE k, const ws &path, bool key_matched, const QueryFind &q, const tt_reg_level &at, unsigned &found)
+{
+    auto emit_key = [&]() {
+        if (key_matched) { out(path + u"\n"); found++; }
+    };
+    if (tt_stack_ends(32768)) { emit_key(); return 0; }
+    std::vector<tt_reg_item> vs;
+    std::vector<ws> subs;
+    if (q.in_vals || q.in_data) {
+        LONG r = tt_reg_list_values(k, vs);
+        if (r) { emit_key(); return r; }
+    }
+    if (q.recurse || q.in_keys) {
+        LONG r = tt_reg_list_keys(k, subs);
+        if (r) { emit_key(); return r; }
+    }
+    if (key_matched) found++;
+    bool printed_header = false;
+    for (const tt_reg_item &v : vs) {
+        bool hit = q.in_vals && match_find(v.name, q.pat, q.cs, q.exact);
+        ws formatted;
+        bool have_fmt = false;
+        if (!hit && q.in_data) {
+            formatted = format_data(v.type, v.data);
+            have_fmt = true;
+            hit = match_find(formatted, q.pat, q.cs, q.exact);
+        }
+        if (hit) {
+            if (!printed_header) { out(path + u"\n"); printed_header = true; }
+            if (!have_fmt) formatted = format_data(v.type, v.data);
+            print_value_formatted(v.name, v.type, formatted);
+            found++;
+        }
+    }
+    if (printed_header) out(u"\n");
+    else if (key_matched) out(path + u"\n");
+    std::vector<tt_reg_item>().swap(vs);
+    for (const ws &name : subs) {
+        const ws s = tt_reg_walk_name(name), p = path + u"\\" + name.c_str();
+        const std::u16string_view leaf(name.data(), std::min(name.find(u'\0'), name.size()));
+        const bool km = q.in_keys && match_find(leaf, q.pat, q.cs, q.exact);
+        if (!q.recurse) {
+            if (km) { out(p + u"\n"); found++; }
+            continue;
+        }
+        HANDLE c;
+        if (RegOpenKeyExW_()(k, W(s), 0, K_READ | q.sam, &c)) {
+            if (km) { out(p + u"\n"); found++; }
+            continue;
+        }
+        const tt_reg_level below(c, &at);
+        if (below.again() || tt_stack_ends(32768)) {
+            if (km) { out(p + u"\n"); found++; }
+        } else {
+            query_find(c, p, km, q, below, found);
+        }
+        RegCloseKey_()(c);
+    }
+    return 0;
+}
+
+bool is_query_opt(const ws &a)
+{
+    return opt(a, u"v") || opt(a, u"ve") || opt(a, u"s") || opt(a, u"f") || opt(a, u"k") ||
+           opt(a, u"d") || opt(a, u"c") || opt(a, u"e") || opt(a, u"t") || opt(a, u"z") ||
+           opt(a, u"se") || opt(a, u"reg:32") || opt(a, u"reg:64");
+}
+
 int reg_query(const std::vector<ws> &a)
 {
     if (a.size() < 3) return syntax();
     Key key;
     if (!parse_key(a[2], key)) return bad_key();
-    bool ve = false, recurse = false, have_v = false, bad = false;
-    ws name;
+    bool ve = false, recurse = false, have_v = false, bare_v = false, bad = false;
+    bool have_f = false, search_k = false, search_d = false, cs = false, exact = false;
+    ws name, pat;
     DWORD sam = 0;
     for (size_t i = 3; i < a.size(); i++) {
         if (view_opt(a[i], sam, bad)) continue;
-        if (opt(a[i], u"v")) { if (have_v || i + 1 >= a.size()) return syntax(); have_v = true; name = a[++i]; }
+        if (opt(a[i], u"v")) {
+            if (have_v) return syntax();
+            have_v = true;
+            if (i + 1 >= a.size() || is_query_opt(a[i + 1])) bare_v = true;
+            else name = a[++i];
+        }
         else if (opt(a[i], u"ve")) { if (ve) return syntax(); ve = true; }
         else if (opt(a[i], u"s")) { if (recurse) return syntax(); recurse = true; }
-        else if (opt(a[i], u"f") || opt(a[i], u"k") || opt(a[i], u"d") || opt(a[i], u"c") || opt(a[i], u"e") ||
-                 opt(a[i], u"t") || opt(a[i], u"z") || opt(a[i], u"se")) {
+        else if (opt(a[i], u"f")) { if (have_f || i + 1 >= a.size()) return syntax(); have_f = true; pat = a[++i]; }
+        else if (opt(a[i], u"k")) { if (search_k) return syntax(); search_k = true; }
+        else if (opt(a[i], u"d")) { if (search_d) return syntax(); search_d = true; }
+        else if (opt(a[i], u"c")) { if (cs) return syntax(); cs = true; }
+        else if (opt(a[i], u"e")) { if (exact) return syntax(); exact = true; }
+        else if (opt(a[i], u"t") || opt(a[i], u"z") || opt(a[i], u"se")) {
             err(u"ERROR: reg query " + a[i] + u" is not supported.\n");
             return 1;
         } else return syntax();
     }
     if (bad || (have_v && ve)) return syntax();
+    if (!have_f && (bare_v || search_k || search_d || cs || exact)) return syntax();
+    if (have_f && (ve || (have_v && !bare_v))) return syntax();
     HANDLE k = key.root;
     if (!key.rest.empty()) if (LONG r = RegOpenKeyExW_()(key.root, W(key.rest), 0, K_READ | sam, &k)) return not_opened(r);
     out(u"\n");
     int rc = 0;
-    if (have_v || ve) {
+    if (have_f) {
+        QueryFind q;
+        q.pat = pat;
+        bool any_scope = search_k || search_d || bare_v;
+        q.in_keys = any_scope ? search_k : true;
+        q.in_vals = any_scope ? bare_v : true;
+        q.in_data = any_scope ? search_d : true;
+        q.cs = cs; q.exact = exact; q.recurse = recurse; q.sam = sam;
+        unsigned n = 0;
+        if (LONG r = query_find(k, key.display(), false, q, tt_reg_level(k), n); r && !tt_reg_gone(r)) rc = denied();
+        else out(u"End of search: " + num(n) + u" match(es) found.\n");
+    } else if (have_v || ve) {
         unsigned n = query_value(k, key.display(), have_v ? &name : nullptr, recurse, sam, tt_reg_level(k));
         if (recurse) out(u"End of search: " + num(n) + u" match(es) found.\n");
         else if (!n && have_v && !name.empty()) rc = not_found();
@@ -824,7 +969,7 @@ int usage(const ws &op)
         out(u"\nREG Operation [Parameter List]\n\n  Operation  [ QUERY   | ADD    | DELETE  | COPY    |\n"
             u"               SAVE    | LOAD   | UNLOAD  | RESTORE |\n               COMPARE | EXPORT | IMPORT  | FLAGS ]\n\n"
             u"Return Code: (Except for REG COMPARE)\n\n  0 - Successful\n  1 - Failed\n\nFor help on a specific operation type:\n\n  REG Operation /?\n\n");
-    else if (op == u"QUERY") out(u"\nREG QUERY KeyName [/v [ValueName] | /ve] [/s] [/reg:32 | /reg:64]\n\n");
+    else if (op == u"QUERY") out(u"\nREG QUERY KeyName [/v [ValueName] | /ve] [/s] [/f Data [/k] [/d] [/c] [/e]] [/reg:32 | /reg:64]\n\n");
     else if (op == u"ADD") out(u"\nREG ADD KeyName [{/v ValueName | /ve}] [/t Type] [/s Separator] [/d Data] [/f] [/reg:32 | /reg:64]\n\n");
     else if (op == u"DELETE") out(u"\nREG DELETE KeyName [/v ValueName | /ve | /va] [/f] [/reg:32 | /reg:64]\n\n");
     else if (op == u"COPY") out(u"\nREG COPY KeyName1 KeyName2 [/s] [/f] [/reg:32 | /reg:64]\n\n");

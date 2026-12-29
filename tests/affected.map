@@ -21286,3 +21286,10 @@ tests/test_p3_stack_bytes_w6_1440.c   ^test_p3_stack_bytes_w6_1440\b
 # test_p3_ll2_ws1b_ld1_1440: P3 WS-1b ShowWindow/redraw_rgn/upd_add/redraw_locked/g_startup_flags + LD-1 DefWindowProc identity
 src/user32_window.cpp                 ^test_p3_ll2_ws1b_ld1_1440\b
 tests/test_p3_ll2_ws1b_ld1_1440.c     ^test_p3_ll2_ws1b_ld1_1440\b
+# test_p3_reg_cryptmsg_1440: Wave 1440 P3 (RG-6 reg query /k /f, R9 mass value delete, CT-7 concurrent CryptMsg decode)
+src/reg_exe.cpp                       ^test_p3_reg_cryptmsg_1440\b
+src/registry.cpp                      ^test_p3_reg_cryptmsg_1440\b
+src/crypt_cmsg.cpp                    ^test_p3_reg_cryptmsg_1440\b
+src/crypt_cmsg_encode.cpp             ^test_p3_reg_cryptmsg_1440\b
+src/crypt_cmsg_param.cpp              ^test_p3_reg_cryptmsg_1440\b
+tests/test_p3_reg_cryptmsg_1440.c     ^test_p3_reg_cryptmsg_1440\b
