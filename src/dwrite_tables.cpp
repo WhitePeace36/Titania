@@ -13,6 +13,7 @@
 #include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/unwind_undo.h"
 #include FT_TRUETYPE_TABLES_H
@@ -550,12 +551,20 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IDWriteColorGlyphRunEnumerator, &IID_IDWriteColorGlyphRunEnumerator1 });
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID gval;
+        if (!tt_probe_guid_ref(iid, &gval)) return E_POINTER;
+        void *res = nullptr;
+        HRESULT hr = qi(gval, &res, { &IID_IDWriteColorGlyphRunEnumerator, &IID_IDWriteColorGlyphRunEnumerator1 });
+        if (hr == S_OK && !tt_probe_poke_copy(out, &res, sizeof res)) { Release(); return E_POINTER; }
+        return hr;
     }
     HRESULT WINAPI MoveNext(BOOL *has_run) override
     {
-        if (!has_run) return E_INVALIDARG;
-        *has_run = FALSE; valid = false;
+        BOOL out_v = FALSE;
+        if (!has_run || !tt_mem_writable(has_run, sizeof *has_run) || !tt_probe_poke_copy(has_run, &out_v, sizeof out_v))
+            return E_INVALIDARG;
+        valid = false;
         UINT32 n = (UINT32)glyphs.size();
         for (; layer < depth; layer++, next = 0) {
             while (next < n && of[next]->size() <= layer) next++;
@@ -575,21 +584,25 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
             cur.base.runColor = color < palette.size() ? palette[color] : DWRITE_COLOR_F_{ 0, 0, 0, 0 };
             cur.glyphImageFormat = image_format;
             cur.measuringMode = measuring_mode;
-            *has_run = TRUE; valid = true;
+            out_v = TRUE;
+            if (!tt_probe_poke_copy(has_run, &out_v, sizeof out_v)) return E_INVALIDARG;
+            valid = true;
             return S_OK;
         }
         return S_OK;
     }
     HRESULT WINAPI GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN_ **run) override
     {
-        if (!run) return E_INVALIDARG;
-        *run = valid ? &cur.base : nullptr;
+        if (!run || !tt_mem_writable(run, sizeof *run)) return E_INVALIDARG;
+        const DWRITE_COLOR_GLYPH_RUN_ *v = valid ? &cur.base : nullptr;
+        if (!tt_probe_poke_copy(run, &v, sizeof v)) return E_INVALIDARG;
         return valid ? S_OK : E_NOT_VALID_STATE_;
     }
     HRESULT WINAPI GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN1_ **run) override
     {
-        if (!run) return E_INVALIDARG;
-        *run = valid ? &cur : nullptr;
+        if (!run || !tt_mem_writable(run, sizeof *run)) return E_INVALIDARG;
+        const DWRITE_COLOR_GLYPH_RUN1_ *v = valid ? &cur : nullptr;
+        if (!tt_probe_poke_copy(run, &v, sizeof v)) return E_INVALIDARG;
         return valid ? S_OK : E_NOT_VALID_STATE_;
     }
 };

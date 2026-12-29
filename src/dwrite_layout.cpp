@@ -690,7 +690,16 @@ IDWriteFontFace *face_for(IDWriteFontCollection *c, const ws &family, int weight
 struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
     AppPtr<IDWriteFontFace> face; FLOAT size = 12; UINT16 glyph = 0; FLOAT advance = 0, ascent = 0, descent = 0; int reading = 0;
     ws locale;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteInlineObject }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID gval;
+        if (!tt_probe_guid_ref(iid, &gval)) return E_POINTER;
+        void *res = nullptr;
+        HRESULT hr = qi(gval, &res, { &IID_IDWriteInlineObject });
+        if (hr == S_OK && !layout_poke(out, res)) { Release(); return E_POINTER; }
+        return hr;
+    }
     HRESULT WINAPI Draw(void *ctx, IDWriteTextRenderer *r, FLOAT x, FLOAT y, BOOL sideways, BOOL rtl, tt::IUnknown *effect) override
     {
         (void)effect;
@@ -726,15 +735,22 @@ struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
     }
     HRESULT WINAPI GetMetrics(DWRITE_INLINE_OBJECT_METRICS_ *m) override
     {
-        if (!m) return E_INVALIDARG;
-        *m = { advance, 0.0f, 0.0f, FALSE };
-        return S_OK;
+        if (!m || !tt_mem_writable(m, sizeof *m)) return E_INVALIDARG;
+        DWRITE_INLINE_OBJECT_METRICS_ v = { advance, 0.0f, 0.0f, FALSE };
+        return tt_probe_poke_copy(m, &v, sizeof v) ? S_OK : E_INVALIDARG;
     }
-    HRESULT WINAPI GetOverhangMetrics(DWRITE_OVERHANG_METRICS_ *m) override { if (!m) return E_INVALIDARG; *m = { 0, 0, 0, 0 }; return S_OK; }
+    HRESULT WINAPI GetOverhangMetrics(DWRITE_OVERHANG_METRICS_ *m) override
+    {
+        if (!m || !tt_mem_writable(m, sizeof *m)) return E_INVALIDARG;
+        DWRITE_OVERHANG_METRICS_ v = { 0, 0, 0, 0 };
+        return tt_probe_poke_copy(m, &v, sizeof v) ? S_OK : E_INVALIDARG;
+    }
     HRESULT WINAPI GetBreakConditions(int *before, int *after) override
     {
-        if (!before || !after) return E_INVALIDARG;
-        *before = *after = DWRITE_BREAK_NEUTRAL;
+        if (!before || !after || !tt_mem_writable(before, sizeof *before) || !tt_mem_writable(after, sizeof *after))
+            return E_INVALIDARG;
+        if (!layout_poke(before, (int)DWRITE_BREAK_NEUTRAL) || !layout_poke(after, (int)DWRITE_BREAK_NEUTRAL))
+            return E_INVALIDARG;
         return S_OK;
     }
 };
@@ -837,7 +853,10 @@ struct Analysis final : IDWriteTextAnalysisSource1 {
             if (guest_locale) memcpy(guest_locale, locale->c_str(), lb);
         }
     }
-    HRESULT WINAPI QueryInterface(const GUID &, void **out) override { if (!out) return E_POINTER; *out = NULL; return E_NOINTERFACE; }
+    HRESULT WINAPI QueryInterface(const GUID &, void **out) override
+    {
+        return tt_probe_out_ptr(out) ? E_NOINTERFACE : E_POINTER;
+    }
     ULONG WINAPI AddRef() override { return 1; }
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI GetTextAtPosition(UINT32 pos, const WCHAR **t, UINT32 *n) override
@@ -867,7 +886,10 @@ struct Analysis final : IDWriteTextAnalysisSource1 {
 };
 struct AnalysisSink final : IDWriteTextAnalysisSink1 {
     Analysis *a;
-    HRESULT WINAPI QueryInterface(const GUID &, void **out) override { if (!out) return E_POINTER; *out = NULL; return E_NOINTERFACE; }
+    HRESULT WINAPI QueryInterface(const GUID &, void **out) override
+    {
+        return tt_probe_out_ptr(out) ? E_NOINTERFACE : E_POINTER;
+    }
     ULONG WINAPI AddRef() override { return 1; }
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI SetScriptAnalysis(UINT32 pos, UINT32 len, const DWRITE_SCRIPT_ANALYSIS_ *sa) override { for (UINT32 i = 0; i < len; i++) a->script[pos + i] = *sa; return S_OK; }

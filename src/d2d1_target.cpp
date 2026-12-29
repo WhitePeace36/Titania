@@ -4604,9 +4604,13 @@ struct BitmapRTObj final : Com<BitmapRTObj, RTFront<ID2D1BitmapRenderTarget>> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1BitmapRenderTarget }); }
     HRESULT WINAPI GetBitmap(ID2D1Bitmap **b) override
     {
-        if (!b) return E_POINTER;
-        *b = bitmap;
-        bitmap->AddRef();
+        if (!tt_probe_out_ptr(reinterpret_cast<void **>(b))) return E_POINTER;
+        ID2D1Bitmap *v = bitmap;
+        if (v) v->AddRef();
+        if (!tt_probe_poke_copy(b, &v, sizeof(v))) {
+            if (v) v->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };

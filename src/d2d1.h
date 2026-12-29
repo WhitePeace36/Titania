@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/code_ptr.h"
+#include "util/guest_probe.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <math.h>
@@ -436,15 +437,18 @@ public:
 protected:
     HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        void *z = nullptr;
+        if (!tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        bool match = *piid == IID_IUnknown;
-        for (const GUID *g : iids) match = match || *piid == *g;
+        GUID gval;
+        if (!piid || !tt_mem_readable(piid, sizeof(gval)) || !tt_probe_peek_copy(&gval, piid, sizeof(gval))) return E_POINTER;
+        bool match = gval == IID_IUnknown;
+        for (const GUID *g : iids) match = match || gval == *g;
         if (!match) return E_NOINTERFACE;
         AddRef();
-        *out = static_cast<I *>(this);
+        void *res = static_cast<I *>(this);
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { Release(); return E_POINTER; }
         return S_OK;
     }
 };

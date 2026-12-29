@@ -1877,9 +1877,16 @@ static void apply_dialog(struct tt_wl_window *ww)
      * given as a child control still makes one here (B owned by a control of A, A owned by B): the
      * link that would close it is left out, and sent once the chain no longer cycles. The chain is
      * what the compositor has now. */
-    int depth = 0;
-    for (struct tt_wl_window *a = p; a; a = a->parent_sent)
-        if (a == ww || ++depth > 64) { p = NULL; break; }
+    struct tt_wl_window *slow = p, *fast = p;
+    while (fast) {
+        if (fast == ww) { p = NULL; break; }
+        fast = fast->parent_sent;
+        if (!fast) break;
+        if (fast == ww) { p = NULL; break; }
+        fast = fast->parent_sent;
+        slow = slow->parent_sent;
+        if (fast == slow) { p = NULL; break; }
+    }
     unsigned gen = p ? p->map_gen : 0;
     bool reparented = false;
     if (p != ww->parent_sent || gen != ww->parent_gen) {   /* by mapping, not by proxy address (reused) */
