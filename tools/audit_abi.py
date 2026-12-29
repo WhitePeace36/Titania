@@ -34,12 +34,17 @@ Usage:
 """
 import argparse
 import concurrent.futures
+import contextlib
+import fcntl
 import glob
+import mmap
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -60,38 +65,58 @@ class Elf32:
     def __init__(self, path: str):
         self.path = path
         with open(path, 'rb') as f:
-            self.data = f.read()
-        if self.data[:4] != b'\x7fELF' or self.data[4] != 1 or self.data[5] != 1:
-            raise ValueError(f'{path}: not a 32-bit little-endian ELF')
-        e_machine = struct.unpack_from('<H', self.data, 18)[0]
-        if e_machine != 3:
-            raise ValueError(f'{path}: not EM_386 (machine={e_machine})')
-        e_shoff = struct.unpack_from('<I', self.data, 32)[0]
-        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', self.data, 46)
-        raw_secs = []
-        for i in range(e_shnum):
-            off = e_shoff + i * e_shentsize
-            sh = struct.unpack_from('<IIIIIIIIII', self.data, off)
-            raw_secs.append(sh)
-        shstr_off = raw_secs[e_shstrndx][4]
-        self.sections = []
-        self.sec_by_name = {}
-        for sh in raw_secs:
-            name_off, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, sh_info, sh_addralign, sh_entsize = sh
-            end = self.data.index(b'\0', shstr_off + name_off)
-            name = self.data[shstr_off + name_off:end].decode('utf-8', 'replace')
-            sec = dict(
-                name=name, type=sh_type, flags=sh_flags, addr=sh_addr,
-                offset=sh_offset, size=sh_size, link=sh_link, info=sh_info,
-                entsize=sh_entsize,
-            )
-            self.sections.append(sec)
-            self.sec_by_name[name] = sec
-        self.load_secs = [
-            s for s in self.sections
-            if s['addr'] and s['size'] and s['type'] != SHT_NOBITS
-        ]
-        self.symbols = self._parse_symtab()
+            if os.fstat(f.fileno()).st_size < 52:
+                raise ValueError(f'{path}: not a 32-bit little-endian ELF')
+            self.data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            if self.data[:4] != b'\x7fELF' or self.data[4] != 1 or self.data[5] != 1:
+                raise ValueError(f'{path}: not a 32-bit little-endian ELF')
+            e_machine = struct.unpack_from('<H', self.data, 18)[0]
+            if e_machine != 3:
+                raise ValueError(f'{path}: not EM_386 (machine={e_machine})')
+            e_shoff = struct.unpack_from('<I', self.data, 32)[0]
+            e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', self.data, 46)
+            raw_secs = []
+            for i in range(e_shnum):
+                off = e_shoff + i * e_shentsize
+                sh = struct.unpack_from('<IIIIIIIIII', self.data, off)
+                raw_secs.append(sh)
+            shstr_off = raw_secs[e_shstrndx][4]
+            self.sections = []
+            self.sec_by_name = {}
+            for sh in raw_secs:
+                name_off, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, sh_info, sh_addralign, sh_entsize = sh
+                end = self.data.find(b'\0', shstr_off + name_off)
+                if end < 0:
+                    raise ValueError(f'{path}: unterminated section name')
+                name = self.data[shstr_off + name_off:end].decode('utf-8', 'replace')
+                sec = dict(
+                    name=name, type=sh_type, flags=sh_flags, addr=sh_addr,
+                    offset=sh_offset, size=sh_size, link=sh_link, info=sh_info,
+                    entsize=sh_entsize,
+                )
+                self.sections.append(sec)
+                self.sec_by_name[name] = sec
+            self.load_secs = [
+                s for s in self.sections
+                if s['addr'] and s['size'] and s['type'] != SHT_NOBITS
+            ]
+            self.symbols = self._parse_symtab()
+            self.func_by_addr = {}
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if getattr(self, 'data', None) is not None:
+            self.data.close()
+            self.data = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     def va_to_off(self, va: int):
         for s in self.load_secs:
@@ -128,7 +153,9 @@ class Elf32:
             st_name, st_value, st_size, st_info, st_other, st_shndx = struct.unpack_from('<IIIBBH', self.data, off)
             if not st_name:
                 continue
-            end = self.data.index(b'\0', str_base + st_name)
+            end = self.data.find(b'\0', str_base + st_name)
+            if end < 0:
+                raise ValueError(f'{self.path}: unterminated symbol name')
             name = self.data[str_base + st_name:end].decode('utf-8', 'replace')
             syms.append((name, st_value, st_size, st_info & 0xf, st_shndx))
         return syms
@@ -155,13 +182,94 @@ def batch_cppfilt(names):
     return dict(zip(uniq, out))
 
 
+_ADDR2LINE_LOCK_PATH = '/tmp/titania-audit-abi.lock'
+
+
+def _lock_held_by_lineage(fd: int) -> bool:
+    """True if this process or an ancestor already holds an exclusive flock on fd's inode."""
+    try:
+        st = os.fstat(fd)
+        target = (st.st_dev, st.st_ino)
+        # 1. Check inherited fds (covers `flock <file> cmd` and `(flock 9; cmd) 9><file>`)
+        for name in os.listdir('/proc/self/fd'):
+            if int(name) == fd:
+                continue
+            try:
+                fst = os.stat(f'/proc/self/fd/{name}')
+                if (fst.st_dev, fst.st_ino) == target:
+                    with open(f'/proc/self/fdinfo/{name}', encoding='utf-8') as f:
+                        for line in f:
+                            if line.startswith('lock:') and 'FLOCK' in line and 'WRITE' in line:
+                                return True
+            except OSError:
+                continue
+        # 2. Check /proc/locks against ancestor PIDs (covers `flock -o <file> cmd`)
+        ancestors = set()
+        pid = os.getpid()
+        while pid > 0 and pid not in ancestors:
+            ancestors.add(pid)
+            ppid = 0
+            try:
+                with open(f'/proc/{pid}/status', encoding='utf-8') as f:
+                    for line in f:
+                        if line.startswith('PPid:'):
+                            ppid = int(line.split()[1])
+                            break
+            except (OSError, ValueError):
+                break
+            pid = ppid
+        dev_ino = f'{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}'
+        with open('/proc/locks', encoding='utf-8') as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 6 and parts[1] == 'FLOCK' and parts[3] == 'WRITE' and parts[5] == dev_ino:
+                    if int(parts[4]) in ancestors:
+                        return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+@contextlib.contextmanager
+def _addr2line_lock(path: str = _ADDR2LINE_LOCK_PATH):
+    """Serialize heavy addr2line runs across concurrent audit_abi.py processes without self-deadlock."""
+    fd = None
+    acquired = False
+    try:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o666)
+        except OSError:
+            fd = None
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except BlockingIOError:
+                if not _lock_held_by_lineage(fd):
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    acquired = True
+        yield
+    finally:
+        if fd is not None:
+            if acquired:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def batch_addr2line(binary, addrs):
     if not addrs:
         return {}
     uniq = sorted(set(addrs))
     inp = '\n'.join(f'{a:#x}' for a in uniq) + '\n'
-    p = subprocess.run(['addr2line', '-e', binary, '-f', '-C'],
-                       input=inp, stdout=subprocess.PIPE, text=True, check=True)
+    with _addr2line_lock():
+        p = subprocess.run(['addr2line', '-e', binary, '-f', '-C'],
+                           input=inp, stdout=subprocess.PIPE, text=True, check=True)
     lines = p.stdout.splitlines()
     res = {}
     for i, a in enumerate(uniq):
@@ -170,6 +278,24 @@ def batch_addr2line(binary, addrs):
             loc = lines[2 * i + 1]
             res[a] = (fn, loc)
     return res
+
+
+def resolve_export_details(binary: str, src_dir: str, exports):
+    """Lazily resolve demangled names and source file:line only for reported exports."""
+    need_dem = [e for e in exports if not e.demangled]
+    if need_dem:
+        demap = batch_cppfilt([e.mangled for e in need_dem])
+        for e in need_dem:
+            e.demangled = demap.get(e.mangled, e.mangled)
+    need_loc = [e for e in exports if not e.src_loc]
+    if need_loc and binary:
+        locmap = batch_addr2line(binary, [e.fn_va for e in need_loc])
+        cwd_prefix = (os.path.abspath(os.path.join(src_dir, '..')) + os.sep) if src_dir else ''
+        for e in need_loc:
+            _, loc = locmap.get(e.fn_va, ('', '??:0'))
+            if cwd_prefix and loc.startswith(cwd_prefix):
+                loc = loc[len(cwd_prefix):]
+            e.src_loc = loc
 
 
 def extract_exports_elf32(elf: Elf32, src_dir: str):
@@ -217,16 +343,7 @@ def extract_exports_elf32(elf: Elf32, src_dir: str):
                 exports.append(ExportEntry(dll=dll_norm, name=ename, fn_va=fva,
                                            table_sym=tname, mangled=mangled))
 
-    # Resolve demangled names and source file:line in batch
-    demap = batch_cppfilt([e.mangled for e in exports])
-    locmap = batch_addr2line(elf.path, [e.fn_va for e in exports])
-    cwd_prefix = os.path.abspath(os.path.join(src_dir, '..')) + os.sep
-    for e in exports:
-        e.demangled = demap.get(e.mangled, e.mangled)
-        fn, loc = locmap.get(e.fn_va, ('', '??:0'))
-        if loc.startswith(cwd_prefix):
-            loc = loc[len(cwd_prefix):]
-        e.src_loc = loc
+    elf.func_by_addr = func_by_addr
 
     # Cross-check against source TT_EXPORTS count
     src_tt_count = 0
@@ -243,9 +360,9 @@ def extract_exports_elf32(elf: Elf32, src_dir: str):
 
 HDR_RE = re.compile(r'^([0-9a-f]+) <(.*)>:$')
 INS_RE = re.compile(r'^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$')
-SYM_TARGET_RE = re.compile(r'^([0-9a-f]+) <([^>+]*)>$')
+SYM_TARGET_RE = re.compile(r'^(?:0x)?([0-9a-f]+) <([^>+]*)>$')
 JMP_OPS = {
-    'jmp', 'je', 'jne', 'jz', 'jnz', 'ja', 'jae', 'jb', 'jbe',
+    'jmp', 'jmpl', 'je', 'jne', 'jz', 'jnz', 'ja', 'jae', 'jb', 'jbe',
     'jg', 'jge', 'jl', 'jle', 'js', 'jns', 'jo', 'jno', 'jp', 'jnp',
 }
 
@@ -260,39 +377,81 @@ class DisasmFunc:
     head_insns: list = field(default_factory=list)
 
 
-def scan_disasm_i386(binary: str):
+def _parse_objdump_stream(stream, by_addr: dict, keep_head_addrs=None):
+    cur = None
+    for line in stream:
+        m = HDR_RE.match(line)
+        if m:
+            addr = int(m.group(1), 16)
+            cur = DisasmFunc(addr=addr, name=m.group(2))
+            by_addr[addr] = cur
+            continue
+        if cur is None:
+            continue
+        m = INS_RE.match(line)
+        if not m:
+            continue
+        op, arg = m.group(2), m.group(3).split('#', 1)[0].strip()
+        if (keep_head_addrs is None or cur.addr in keep_head_addrs) and len(cur.head_insns) < 24:
+            cur.head_insns.append((op, arg))
+        if op in ('ret', 'retl', 'retw'):
+            cur.pops.add(int(arg[1:], 16) if arg.startswith('$') else 0)
+        elif op in JMP_OPS:
+            if arg.startswith('*'):
+                cur.indirect_jmp = True
+            else:
+                t = SYM_TARGET_RE.match(arg)
+                if t:
+                    tgt = int(t.group(1), 16)
+                    if tgt != cur.addr:
+                        cur.tail_targets.add(tgt)
+
+
+def scan_disasm_i386(binary: str, target_addrs=None, sym_by_addr=None, keep_head_addrs=None):
     """Disassemble build32/titania and map function start addr -> DisasmFunc."""
     env = dict(os.environ, LC_ALL='C')
     by_addr = {}
-    cur = None
+    llvm_objdump = shutil.which('llvm-objdump')
+    if target_addrs is not None and sym_by_addr is not None and llvm_objdump:
+        pending = set(target_addrs)
+        queried = set()
+        for _ in range(9):  # initial targets + up to 8 tail-jump hops (matches resolve_pops)
+            syms = sorted({s for a in pending if a not in by_addr for s in sym_by_addr.get(a, ())})
+            queried |= pending
+            if syms:
+                rpath = None
+                try:
+                    with tempfile.NamedTemporaryFile('w', encoding='utf-8', delete=False) as tf:
+                        tf.write('--disassemble-symbols=' + ','.join(syms) + '\n')
+                        rpath = tf.name
+                    with subprocess.Popen(
+                        [llvm_objdump, '-d', '--no-show-raw-insn', '@' + rpath, binary],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        encoding='utf-8', errors='replace', bufsize=1 << 20, env=env,
+                    ) as p:
+                        _parse_objdump_stream(p.stdout, by_addr, keep_head_addrs)
+                    if p.returncode != 0:
+                        by_addr.clear()
+                        break
+                finally:
+                    if rpath:
+                        try:
+                            os.unlink(rpath)
+                        except OSError:
+                            pass
+            pending = {
+                tgt for a in pending
+                if a in by_addr and not by_addr[a].pops
+                for tgt in by_addr[a].tail_targets
+                if tgt not in queried
+            }
+            if not pending:
+                break
+        if by_addr or not target_addrs:
+            return by_addr
     with subprocess.Popen(['objdump', '-d', '--no-show-raw-insn', binary],
                           stdout=subprocess.PIPE, encoding='utf-8', errors='replace', bufsize=1 << 20, env=env) as p:
-        for line in p.stdout:
-            m = HDR_RE.match(line)
-            if m:
-                addr = int(m.group(1), 16)
-                cur = DisasmFunc(addr=addr, name=m.group(2))
-                by_addr[addr] = cur
-                continue
-            if cur is None:
-                continue
-            m = INS_RE.match(line)
-            if not m:
-                continue
-            op, arg = m.group(2), m.group(3).strip()
-            if len(cur.head_insns) < 24:
-                cur.head_insns.append((op, arg))
-            if op in ('ret', 'retl', 'retw'):
-                cur.pops.add(int(arg[1:], 16) if arg.startswith('$') else 0)
-            elif op in JMP_OPS:
-                if arg.startswith('*'):
-                    cur.indirect_jmp = True
-                else:
-                    t = SYM_TARGET_RE.match(arg)
-                    if t:
-                        tgt = int(t.group(1), 16)
-                        if tgt != cur.addr:
-                            cur.tail_targets.add(tgt)
+        _parse_objdump_stream(p.stdout, by_addr, keep_head_addrs)
     return by_addr
 
 
@@ -329,18 +488,18 @@ def disasm_reads_reg_before_write(f: DisasmFunc, reg: str):
             continue
         if op in ('call', 'calll') and '__x86.get_pc_thunk' in arg:
             continue
-        if op in ('call', 'calll', 'ret', 'retl', 'jmp'):
+        if op in ('call', 'calll', 'ret', 'retl', 'jmp', 'jmpl'):
             return False
         if not mentions(arg):
             continue
         # AT&T syntax: op src, dst (or single operand)
-        if op == 'xor' or op == 'xorl' or op == 'sub' or op == 'subl':
+        if op in ('xor', 'xorl', 'xorw', 'xorb', 'sub', 'subl', 'subw', 'subb'):
             parts = [x.strip() for x in arg.split(',')]
             if len(parts) == 2 and parts[0] == parts[1] and parts[0] in subregs:
                 return False  # xor %ecx, %ecx = write (zero)
-        if op in ('push', 'pushl', 'cmp', 'cmpl', 'test', 'testl'):
+        if op in ('push', 'pushl', 'pushw', 'cmp', 'cmpl', 'cmpw', 'cmpb', 'test', 'testl', 'testw', 'testb'):
             return True
-        if op in ('pop', 'popl'):
+        if op in ('pop', 'popl', 'popw'):
             return False
         parts = [x.strip() for x in arg.split(',')]
         if len(parts) == 2:
@@ -350,7 +509,7 @@ def disasm_reads_reg_before_write(f: DisasmFunc, reg: str):
                 return True
             if mentions(dst) and '(' in dst:
                 return True
-            if op in ('mov', 'movl', 'movzbl', 'movzwl', 'movsbl', 'movswl', 'lea', 'leal') and dst in subregs:
+            if op in ('mov', 'movb', 'movw', 'movl', 'movzbl', 'movzwl', 'movsbl', 'movswl', 'lea', 'leal') and dst in subregs:
                 return False  # overwritten without reading
             if mentions(dst):
                 return True  # add/or/and/shl/etc. read-modify-write
@@ -1389,9 +1548,9 @@ WINE_STDCALL16_HELPERS = {
 }
 
 
-def audit_arity(exports, disasm, dwarf_subprogs, wine_by_dll, wine_by_name):
+def audit_arity(exports, disasm, dwarf_subprogs, wine_by_dll, wine_by_name, binary=None, src_dir=None):
     stats = defaultdict(int)
-    findings = {
+    raw_findings = {
         'POP_MISMATCH': [],
         'CC_MISMATCH': [],
         'CDECL_ARITY_MISMATCH': [],
@@ -1423,12 +1582,13 @@ def audit_arity(exports, disasm, dwarf_subprogs, wine_by_dll, wine_by_name):
             is_bad_large_cdecl = (dsub.ret_type_size > 8 and pops and pops != {0}
                                   and spec and spec.kind in ('cdecl', 'varargs'))
             if is_small or is_bad_large_cdecl:
-                findings['SRET_ABI_HAZARD'].append(
-                    f'{exp.dll}!{exp.name} -> {exp.demangled} [{exp.src_loc}]: '
+                raw_findings['SRET_ABI_HAZARD'].append((
+                    exp,
+                    f'{exp.dll}!{exp.name}',
                     f'returns aggregate {dsub.ret_type_name} ({dsub.ret_type_size}B) by value on i386; '
                     f'compiled pops={sorted(pops)}'
-                    + (f', wine={spec.kind}({",".join(spec.args)}) pop={spec.expected_pop}' if spec else '')
-                )
+                    + (f', wine={spec.kind}({",".join(spec.args)}) pop={spec.expected_pop}' if spec else ''),
+                ))
 
         if spec is None:
             stats[f'wine_{mkind}'] += 1
@@ -1481,11 +1641,12 @@ def audit_arity(exports, disasm, dwarf_subprogs, wine_by_dll, wine_by_name):
             if dsub and dsub.has_params_info:
                 dwarf_bytes = sum(p[2] for p in dsub.param_sizes)
                 if spec.kind != 'varargs' and dwarf_bytes != expected_total:
-                    findings['NORET_ARITY_MISMATCH'].append(
-                        f'{exp.dll}!{exp.name} ({mkind}) -> {exp.demangled} [{exp.src_loc}]: '
+                    raw_findings['NORET_ARITY_MISMATCH'].append((
+                        exp,
+                        f'{exp.dll}!{exp.name} ({mkind})',
                         f'no ret in disasm; DWARF params={dwarf_bytes}B ({len(dsub.param_sizes)} args) '
-                        f'vs wine {spec_desc}'
-                    )
+                        f'vs wine {spec_desc}',
+                    ))
             continue
 
         if pops != {expected_pop}:
@@ -1493,10 +1654,11 @@ def audit_arity(exports, disasm, dwarf_subprogs, wine_by_dll, wine_by_name):
             if dsub and dsub.has_params_info:
                 d_bytes = sum(p[2] for p in dsub.param_sizes)
                 d_info = f'; DWARF={d_bytes}B ({len(dsub.param_sizes)} args, var={dsub.is_variadic})'
-            findings['POP_MISMATCH'].append(
-                f'{exp.dll}!{exp.name} ({mkind}) -> {exp.demangled} [{exp.src_loc}]: '
-                f'titania pops={sorted(pops)}{d_info} vs wine {spec_desc}'
-            )
+            raw_findings['POP_MISMATCH'].append((
+                exp,
+                f'{exp.dll}!{exp.name} ({mkind})',
+                f'titania pops={sorted(pops)}{d_info} vs wine {spec_desc}',
+            ))
             continue
 
         # 2. If pop matched, check fastcall / thiscall register usage when pop == 0 (or in general)
@@ -1507,33 +1669,43 @@ def audit_arity(exports, disasm, dwarf_subprogs, wine_by_dll, wine_by_name):
             r_edx = disasm_reads_reg_before_write(dfunc, 'edx') if need_edx else True
             # Check source line too for fastcall/thiscall attribute if suspicious
             if (need_ecx and r_ecx is False) or (need_edx and r_edx is False):
-                findings['CC_MISMATCH'].append(
-                    f'{exp.dll}!{exp.name} ({mkind}) -> {exp.demangled} [{exp.src_loc}]: '
+                raw_findings['CC_MISMATCH'].append((
+                    exp,
+                    f'{exp.dll}!{exp.name} ({mkind})',
                     f'pop matches ({sorted(pops)}) but prologue does not appear to read '
                     f'{"%ecx" if (need_ecx and r_ecx is False) else ""}'
                     f'{"/" if (need_ecx and r_ecx is False and need_edx and r_edx is False) else ""}'
                     f'{"%edx" if (need_edx and r_edx is False) else ""} '
-                    f'for wine {spec_desc}'
-                )
+                    f'for wine {spec_desc}',
+                ))
 
         # 3. For cdecl exports (pop == 0 on both sides), cross-check DWARF parameter bytes!
         if spec.kind == 'cdecl' and dsub and dsub.has_params_info:
             dwarf_bytes = sum(p[2] for p in dsub.param_sizes)
             if not dsub.is_variadic and dwarf_bytes != spec.total_arg_bytes:
-                findings['CDECL_ARITY_MISMATCH'].append(
-                    f'{exp.dll}!{exp.name} ({mkind}) -> {exp.demangled} [{exp.src_loc}]: '
-                    f'DWARF params={dwarf_bytes}B ({len(dsub.param_sizes)} args) vs wine {spec_desc}'
-                )
+                raw_findings['CDECL_ARITY_MISMATCH'].append((
+                    exp,
+                    f'{exp.dll}!{exp.name} ({mkind})',
+                    f'DWARF params={dwarf_bytes}B ({len(dsub.param_sizes)} args) vs wine {spec_desc}',
+                ))
 
         # 4. For varargs exports, verify DWARF variadic flag (or fixed-arg count <= wine fixed)
         if spec.kind == 'varargs' and dsub and dsub.has_params_info:
             dwarf_bytes = sum(p[2] for p in dsub.param_sizes)
             if not dsub.is_variadic and dwarf_bytes != spec.total_arg_bytes:
-                findings['VARARGS_MISMATCH'].append(
-                    f'{exp.dll}!{exp.name} ({mkind}) -> {exp.demangled} [{exp.src_loc}]: '
-                    f'DWARF non-variadic params={dwarf_bytes}B ({len(dsub.param_sizes)} args) vs wine {spec_desc}'
-                )
+                raw_findings['VARARGS_MISMATCH'].append((
+                    exp,
+                    f'{exp.dll}!{exp.name} ({mkind})',
+                    f'DWARF non-variadic params={dwarf_bytes}B ({len(dsub.param_sizes)} args) vs wine {spec_desc}',
+                ))
 
+    flagged = [exp for items in raw_findings.values() for exp, _, _ in items]
+    resolve_export_details(binary, src_dir, flagged)
+    findings = {
+        cat: [f'{prefix} -> {exp.demangled} [{exp.src_loc}]: {detail}'
+              for exp, prefix, detail in items]
+        for cat, items in raw_findings.items()
+    }
     return stats, findings
 
 
@@ -1555,7 +1727,7 @@ PTR_ALIGN_GUARD_RE = re.compile(r'\btest[blqw]?\s+\$(?:15|0xf)\b|alignas\s*\(\s*
 LOCAL_PIC_CALL_RE = re.compile(r'^(\d+[fb]|__x86\.get_pc_thunk)', re.IGNORECASE)
 
 
-def audit_windows_pops(root: str, exports, disasm):
+def _load_windows_pops_tables(root: str):
     def rows(path):
         with open(os.path.join(root, path), encoding='utf-8') as f:
             return [l.rstrip('\n').split('\t') for l in f if l.strip() and l[0] != '#']
@@ -1564,6 +1736,11 @@ def audit_windows_pops(root: str, exports, disasm):
     known = {(r[0], r[1]): r[2:4] for r in rows('tools/stack_bytes_known.tsv')}
     with open(os.path.join(root, 'src/ordinals.inc'), encoding='utf-8') as f:
         ordinals = {(d, n): '#' + o for d, o, n in re.findall(r'\{ "([^"]+)", (\d+), "([^"]+)" \}', f.read())}
+    return windows, known, ordinals
+
+
+def audit_windows_pops(root: str, exports, disasm, tables=None):
+    windows, known, ordinals = tables if tables is not None else _load_windows_pops_tables(root)
     have, unknown = defaultdict(set), 0
     for e in exports:   # by its name, and by the ordinal that Windows exports without a name
         keys = [k for k in ((e.dll, e.name), (e.dll, ordinals.get((e.dll, e.name)))) if k in windows]
@@ -1880,6 +2057,8 @@ def main():
 
     any_issue = False
     exports = []
+    sym_by_addr = {}
+    target_addrs = set()
     dwarf_subprogs = {}
     struct_findings = []
     dwarf_stats = {'structs_inspected': 0, 'total_cus': 0, 'g1_cus': 0}
@@ -1890,8 +2069,9 @@ def main():
                 e_ident = bf.read(6)
             if len(e_ident) >= 6 and e_ident[:4] == b'\x7fELF' and e_ident[4] == 2:
                 sys.exit(f'error: {args.binary} is ELF64; i386 ABI/alignment audit requires an i386 (ELF32) binary compiled with -g')
-            elf = Elf32(args.binary)
-            exports, tables_read, src_tt_count, dyn_tables = extract_exports_elf32(elf, args.src)
+            with Elf32(args.binary) as elf:
+                exports, tables_read, src_tt_count, dyn_tables = extract_exports_elf32(elf, args.src)
+                sym_by_addr = elf.func_by_addr
             target_addrs = {e.fn_va for e in exports}
             emit(f'[ELF32] {args.binary}: {len(exports)} exports from {tables_read} static tables '
                  f'(src TT_EXPORTS count: {src_tt_count}; dynamic/empty tables: {dyn_tables})')
@@ -1906,9 +2086,23 @@ def main():
         elif do_arity or do_windows or do_struct_align:
             sys.exit(f'error: {args.binary} not found; build with `nice -n 12 make -j2 ARCH=i386 runtime`')
 
-    disasm = scan_disasm_i386(args.binary) if do_arity or do_windows else {}
+    win_tables = _load_windows_pops_tables(root) if do_windows else None
+    disasm = {}
+    if do_arity or do_windows:
+        if do_arity:
+            disasm_addrs = target_addrs
+            keep_head_addrs = target_addrs
+        else:
+            windows, _, ordinals = win_tables
+            disasm_addrs = {
+                e.fn_va for e in exports
+                if (e.dll, e.name) in windows or (e.dll, ordinals.get((e.dll, e.name))) in windows
+            }
+            keep_head_addrs = set()
+        disasm = scan_disasm_i386(args.binary, target_addrs=disasm_addrs, sym_by_addr=sym_by_addr,
+                                  keep_head_addrs=keep_head_addrs)
     if do_windows:
-        compared, unknown, known, bad = audit_windows_pops(root, exports, disasm)
+        compared, unknown, known, bad = audit_windows_pops(root, exports, disasm, tables=win_tables)
         emit(f"PART C: stack bytes against Windows 11's own code: {compared} compared, {unknown} not readable, "
              f"{known} known differences, {len(bad)} findings")
         for it in bad:
@@ -1923,7 +2117,8 @@ def main():
         emit('=' * 78)
         wine_by_dll, wine_by_name = parse_wine_specs(args.wine_specs)
         emit(f'[WINE] parsed {len(wine_by_dll)} Win32 .spec files from {args.wine_specs}')
-        stats, findings = audit_arity(exports, disasm, dwarf_subprogs, wine_by_dll, wine_by_name)
+        stats, findings = audit_arity(exports, disasm, dwarf_subprogs, wine_by_dll, wine_by_name,
+                                      binary=args.binary, src_dir=args.src)
         emit(f"[STATS] total={stats['total']} compared={stats['compared']} "
              f"(exact={stats['compared_exact']}, fallback={stats['compared_fallback']}) "
              f"titania_internal={stats['titania_internal']} wine_stub={stats['wine_stub']} "
@@ -1949,7 +2144,7 @@ def main():
                     if mm:
                         mingw[dll][mm.group(1)] = int(mm.group(2)) if mm.group(2) is not None else 0
             mm_comp = 0
-            mm_bad = []
+            mm_bad_raw = []
             for exp in exports:
                 if exp.name.startswith('Titania'):
                     continue
@@ -1968,7 +2163,12 @@ def main():
                 dsub = dwarf_subprogs.get(exp.fn_va)
                 exp_m = mpop + 4 if (mpop > 0 and dsub and dsub.ret_type_is_agg and dsub.ret_type_size > 8) else mpop
                 if pops != {exp_m}:
-                    mm_bad.append(f'{exp.dll}!{exp.name} (mingw:{mdll}): titania pops={sorted(pops)} vs mingw @{mpop} [{exp.src_loc}]')
+                    mm_bad_raw.append((exp, mdll, sorted(pops), mpop))
+            resolve_export_details(args.binary, args.src, [x[0] for x in mm_bad_raw])
+            mm_bad = [
+                f'{exp.dll}!{exp.name} (mingw:{mdll}): titania pops={pops_s} vs mingw @{mpop} [{exp.src_loc}]'
+                for exp, mdll, pops_s, mpop in mm_bad_raw
+            ]
             emit(f'\n--- MINGW_I686_IMPORT_LIB_CHECK (compared={mm_comp}, mismatches={len(mm_bad)}) ---')
             for it in sorted(mm_bad):
                 emit(f'  {it}')
