@@ -12,8 +12,10 @@
 #include "msi.h"
 #include "com.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/file_save.h"
 #include "util/guest_probe.h"
+#include "util/keep_errno.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include <errno.h>
@@ -120,6 +122,7 @@ std::shared_ptr<Blob> load_unix_stream_blob(const std::string &path, UINT *err_o
 /* Stream an fd-backed Blob to disk in 64 KiB chunks without loading the whole file into RAM. */
 bool export_fd_blob_to_file(int src_fd, uint64_t size, const std::string &dst_unix)
 {
+    tt::KeepErrno ke;
     size_t sl = dst_unix.rfind('/');
     std::string dir = sl != std::string::npos ? dst_unix.substr(0, sl + 1) : std::string();
     static uint64_t seq;
@@ -145,10 +148,19 @@ bool export_fd_blob_to_file(int src_fd, uint64_t size, const std::string &dst_un
         off += (uint64_t)got;
     }
     free(hbuf);
+    if (ok && tt_fd_sync(dfd, false) != 0) ok = false;
     if (close(dfd) != 0) ok = false;
     if (!ok || rename(tmp.c_str(), dst_unix.c_str()) != 0) {
         unlink(tmp.c_str());
         return false;
+    }
+    std::string pdir = dir.empty() ? std::string(".") : dir;
+    int pfd;
+    do { pfd = open(pdir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (pfd < 0 && errno == EINTR);
+    if (pfd >= 0) {
+        int e = tt_fd_sync(pfd, false);
+        close(pfd);
+        if (e && e != EROFS) return false;
     }
     return true;
 }

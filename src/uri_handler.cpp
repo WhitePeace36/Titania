@@ -99,7 +99,7 @@ bool write_file_if_changed(const std::string &p, const std::string &data)
 {
     std::string old;
     if (read_file_bounded(p, old) && old == data) return true;
-    return tt_write_file_atomic(p.c_str(), data.data(), data.size(), 0644, false);
+    return tt_write_file_atomic(p.c_str(), data.data(), data.size(), 0644, true);
 }
 
 /* Desktop Entry spec string escaping */

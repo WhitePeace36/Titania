@@ -31,6 +31,7 @@
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/keep_errno.h"
 #include "util/oleaut_decl.h"
 #include "util/sent_text.h"
 #include "util/str_conv.h"
@@ -4386,14 +4387,17 @@ static void paint_anim_sweep_dead(void)
         tt::ScopedLock l(anim_lock);
         for (auto it = anim_by_hwnd.begin(); it != anim_by_hwnd.end();) {
             auto &v = it->second;
-            for (size_t i = 0; i < v.size();) {
+            size_t keep = 0;
+            for (size_t i = 0; i < v.size(); i++) {
                 paint_anim *a = v[i];
                 if (tt_window_get(a->hwnd) != a->win) {
                     dead.push_back(a);
                     anim_to_hwnd.erase(a);
-                    v.erase(v.begin() + (long)i);
-                } else i++;
+                } else {
+                    v[keep++] = a;
+                }
             }
+            v.resize(keep);
             if (v.empty()) it = anim_by_hwnd.erase(it);
             else ++it;
         }
@@ -4522,14 +4526,17 @@ static WINAPI HRESULT tt_EndBufferedAnimation(HANDLE h, BOOL update)
             auto hit = anim_by_hwnd.find(aw);
             if (hit != anim_by_hwnd.end()) {
                 auto &v = hit->second;
-                for (size_t i = 0; i < v.size();) {
+                size_t keep = 0;
+                for (size_t i = 0; i < v.size(); i++) {
                     paint_anim *o = v[i];
                     if (o != a && (tt_window_get(o->hwnd) != o->win || o->ended)) {
                         dead.push_back(o);
                         anim_to_hwnd.erase(o);
-                        v.erase(v.begin() + (long)i);
-                    } else i++;
+                    } else {
+                        v[keep++] = o;
+                    }
                 }
+                v.resize(keep);
                 if (v.empty()) anim_by_hwnd.erase(hit);
                 __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
             }
@@ -4618,14 +4625,17 @@ static WINAPI HRESULT tt_BufferedPaintStopAllAnimations(HWND w)
         auto hit = anim_by_hwnd.find(w);
         if (hit != anim_by_hwnd.end()) {
             auto &v = hit->second;
-            for (size_t i = 0; i < v.size();) {
+            size_t keep = 0;
+            for (size_t i = 0; i < v.size(); i++) {
                 paint_anim *a = v[i];
                 if (a->ended || tt_window_get(a->hwnd) != a->win) {
                     dead.push_back(a);
                     anim_to_hwnd.erase(a);
-                    v.erase(v.begin() + (long)i);
-                } else i++;
+                } else {
+                    v[keep++] = a;
+                }
             }
+            v.resize(keep);
             if (v.empty()) anim_by_hwnd.erase(hit);
             __atomic_store_n(&anim_live_count, (uint32_t)anim_to_hwnd.size(), __ATOMIC_RELEASE);
         }
@@ -6481,28 +6491,61 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
     if (hr < 0 || bytes.size() != end_pos) return (LRESULT)(hr < 0 ? hr : E_FAIL);
 
     uint32_t tok = 0;
-    std::string dir = acc_lres_dir();
-    pthread_mutex_lock(&acc_lres_lock);
-    if (acc_lres_next == 0) acc_lres_next = 0x00010001u | (((uint32_t)getpid() & 0x3FFFu) << 16);
-    for (int tries = 0; tries < 256; tries++) {
-        uint32_t cand = acc_lres_next++;
-        if (acc_lres_next >= 0x7FFFFFFEu || acc_lres_next < 0x00010001u) acc_lres_next = 0x00010001u;
-        cand &= 0x7FFFFFFFu;
-        if (cand < 0x00010001u) cand += 0x00010001u;
+    auto next_cand = []() -> uint32_t {
+        uint32_t cur = __atomic_load_n(&acc_lres_next, __ATOMIC_RELAXED);
+        for (;;) {
+            uint32_t base = cur ? cur : (0x00010001u | (((uint32_t)getpid() & 0x3FFFu) << 16));
+            uint32_t cand = base & 0x7FFFFFFFu;
+            if (cand < 0x00010001u) cand += 0x00010001u;
+            uint32_t next = base + 1u;
+            if (next >= 0x7FFFFFFEu || next < 0x00010001u) next = 0x00010001u;
+            if (__atomic_compare_exchange_n(&acc_lres_next, &cur, next, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                return cand;
+        }
+    };
+    std::string dir;
+    {
+        tt::KeepErrno ke;
+        dir = acc_lres_dir();
         if (!dir.empty()) {
-            std::string p = acc_lres_file_path(dir, cand);
-            int fd;
-            do { fd = open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
-            if (fd >= 0) {
+            static uint64_t tmp_seq;
+            std::string tmp;
+            int fd = -1;
+            for (int t = 0; t < 64; t++) {
+                uint64_t s = __atomic_add_fetch(&tmp_seq, 1, __ATOMIC_RELAXED);
+                char tbuf[64];
+                snprintf(tbuf, sizeof tbuf, "/.lres-%u-%llx.tmp", (unsigned)getpid(), (unsigned long long)s);
+                tmp = dir + tbuf;
+                do { fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
+                if (fd >= 0 || errno != EEXIST) break;
+            }
+            if (fd < 0) {
+                if (errno != EEXIST) dir.clear();
+            } else {
                 bool ok = tt_write_all_fd(fd, bytes.data(), bytes.size());
-                close(fd);
-                if (ok) { tok = cand; break; }
-                unlink(p.c_str());
-            } else if (errno != EEXIST) {
-                dir.clear();
+                if (close(fd) != 0) ok = false;
+                if (ok) {
+                    for (int tries = 0; tries < 256; tries++) {
+                        uint32_t cand = next_cand();
+                        std::string p = acc_lres_file_path(dir, cand);
+                        if (link(tmp.c_str(), p.c_str()) == 0) {
+                            tok = cand;
+                            break;
+                        }
+                        if (errno != EEXIST) {
+                            dir.clear();
+                            break;
+                        }
+                    }
+                }
+                unlink(tmp.c_str());
             }
         }
-        if (dir.empty()) {
+    }
+    if (!tok && dir.empty()) {
+        tt::ScopedLock l(acc_lres_lock);
+        for (int tries = 0; tries < 256; tries++) {
+            uint32_t cand = next_cand();
             if (!acc_lres_table.count((LRESULT)cand)) {
                 acc_lres_table.emplace((LRESULT)cand, std::move(bytes));
                 tok = cand;
@@ -6510,7 +6553,6 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
             }
         }
     }
-    pthread_mutex_unlock(&acc_lres_lock);
     return tok ? (LRESULT)tok : (LRESULT)E_FAIL;
 }
 
@@ -6535,6 +6577,7 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
     pthread_mutex_unlock(&acc_lres_lock);
 
     if (!found) {
+        tt::KeepErrno ke;
         std::string dir = acc_lres_dir();
         if (!dir.empty()) {
             std::string p = acc_lres_file_path(dir, (uint32_t)lResult);
@@ -7042,17 +7085,17 @@ static WINAPI HRESULT tt_AccSetRunningUtilityState(HWND hwndApp, DWORD dwUtility
     if (dwUtilityStateMask & ~0x3u) return E_INVALIDARG_; /* ANRUS_ON_SCREEN_KEYBOARD_ACTIVE | ANRUS_TOUCH_MODIFICATION_ACTIVE */
     pthread_mutex_lock(&acc_util_lock);
     bool found = false;
-    for (size_t i = 0; i < acc_util_state.size();) {
-        if (tt_window_get(acc_util_state[i].hwnd) != acc_util_state[i].win) {
-            acc_util_state.erase(acc_util_state.begin() + (long)i);
-            continue;
-        }
+    size_t keep = 0;
+    for (size_t i = 0; i < acc_util_state.size(); i++) {
+        if (tt_window_get(acc_util_state[i].hwnd) != acc_util_state[i].win) continue;
         if (acc_util_state[i].hwnd == hwndApp && acc_util_state[i].win == w) {
             acc_util_state[i].state = (acc_util_state[i].state & ~dwUtilityStateMask) | (dwUtilityState & dwUtilityStateMask);
             found = true;
         }
-        i++;
+        if (keep != i) acc_util_state[keep] = acc_util_state[i];
+        keep++;
     }
+    acc_util_state.resize(keep);
     if (!found) acc_util_state.push_back(acc_util_entry{ hwndApp, w, dwUtilityState & dwUtilityStateMask });
     pthread_mutex_unlock(&acc_util_lock);
     return S_OK;
@@ -7069,14 +7112,14 @@ static WINAPI HRESULT tt_AccGetRunningUtilityState(HWND hwndApp, DWORD dwUtility
     }
     pthread_mutex_lock(&acc_util_lock);
     DWORD st = 0;
-    for (size_t i = 0; i < acc_util_state.size();) {
-        if (tt_window_get(acc_util_state[i].hwnd) != acc_util_state[i].win) {
-            acc_util_state.erase(acc_util_state.begin() + (long)i);
-            continue;
-        }
+    size_t keep = 0;
+    for (size_t i = 0; i < acc_util_state.size(); i++) {
+        if (tt_window_get(acc_util_state[i].hwnd) != acc_util_state[i].win) continue;
         if (acc_util_state[i].hwnd == hwndApp && acc_util_state[i].win == w) st = acc_util_state[i].state;
-        i++;
+        if (keep != i) acc_util_state[keep] = acc_util_state[i];
+        keep++;
     }
+    acc_util_state.resize(keep);
     pthread_mutex_unlock(&acc_util_lock);
     *pdwUtilityState = st & dwUtilityStateMask;
     return S_OK;
@@ -7344,17 +7387,6 @@ struct SHCREATEPROCESSINFOW_s32 {
     void *lpStartupInfo;
     void *lpProcessInformation;
 };
-static bool probe_opt_w_s32(const WCHAR *s, std::vector<WCHAR> &out)
-{
-    out.clear();
-    if (!s) return true;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(s, 32768, &len) || len >= 32768) return false;
-    out.resize(len + 1);
-    if (len) memcpy(out.data(), s, len * sizeof(WCHAR));
-    out[len] = 0;
-    return true;
-}
 static WINAPI BOOL tt_SHCreateProcessAsUserW(SHCREATEPROCESSINFOW_s32 *pscpi)
 {
     SHCREATEPROCESSINFOW_s32 info;
@@ -7362,33 +7394,49 @@ static WINAPI BOOL tt_SHCreateProcessAsUserW(SHCREATEPROCESSINFOW_s32 *pscpi)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::vector<WCHAR> file_buf, params_buf, dir_buf;
-    if (!probe_opt_w_s32(info.pszFile, file_buf) ||
-        !probe_opt_w_s32(info.pszParameters, params_buf) ||
-        !probe_opt_w_s32(info.pszCurrentDirectory, dir_buf)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    const bool has_file = info.pszFile != nullptr;
+    const bool has_params = info.pszParameters != nullptr;
+    const bool has_dir = info.pszCurrentDirectory != nullptr;
+    std::u16string file_s, params_s, dir_s;
+    bool oom = false;
+    if ((has_file && !tt_peek_guest_wstr(info.pszFile, file_s, false, &oom)) ||
+        (has_params && !tt_peek_guest_wstr(info.pszParameters, params_s, false, &oom)) ||
+        (has_dir && !tt_peek_guest_wstr(info.pszCurrentDirectory, dir_s, false, &oom))) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (file_buf.empty() && params_buf.empty()) {
+    if (!has_file && !has_params) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     std::vector<WCHAR> cmd_buf;
-    if (!file_buf.empty()) {
+    size_t cmd_need = 0;
+    if (has_file) {
+        size_t extra = (!params_s.empty() ? params_s.size() + 1u : 0u);
+        if (!tt::checked_add(file_s.size(), extra, &cmd_need) || !tt::checked_add(cmd_need, (size_t)3u, &cmd_need) ||
+            !tt::try_vec_grow(cmd_buf, cmd_need)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         cmd_buf.push_back('"');
-        cmd_buf.insert(cmd_buf.end(), file_buf.begin(), file_buf.end() - 1);
+        cmd_buf.insert(cmd_buf.end(), file_s.begin(), file_s.end());
         cmd_buf.push_back('"');
-        if (!params_buf.empty() && params_buf[0]) {
+        if (!params_s.empty()) {
             cmd_buf.push_back(' ');
-            cmd_buf.insert(cmd_buf.end(), params_buf.begin(), params_buf.end() - 1);
+            cmd_buf.insert(cmd_buf.end(), params_s.begin(), params_s.end());
         }
         cmd_buf.push_back(0);
     } else {
-        cmd_buf = params_buf;
+        if (!tt::checked_add(params_s.size(), (size_t)1u, &cmd_need) || !tt::try_vec_grow(cmd_buf, cmd_need)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        cmd_buf.insert(cmd_buf.end(), params_s.begin(), params_s.end());
+        cmd_buf.push_back(0);
     }
-    const WCHAR *app = file_buf.empty() ? nullptr : file_buf.data();
+    const WCHAR *app = has_file ? (const WCHAR *)file_s.c_str() : nullptr;
     WCHAR *cmd = cmd_buf.empty() ? nullptr : cmd_buf.data();
-    const WCHAR *dir = dir_buf.empty() ? nullptr : dir_buf.data();
+    const WCHAR *dir = has_dir ? (const WCHAR *)dir_s.c_str() : nullptr;
     if (info.hUserToken) {
         auto cpau = (BOOL (WINAPI *)(HANDLE, const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *))
             tt_builtin_lookup("advapi32", "CreateProcessAsUserW");

@@ -5757,12 +5757,18 @@ template <class F> static HRESULT unregister_local(F match)
     bool found = false;
     {
         tt::ScopedLock l(local_lock);
-        for (size_t i = 0; i < local_mfts.size();) {
-            if (!match(local_mfts[i])) { i++; continue; }
-            if (local_mfts[i].factory) drop.push_back(local_mfts[i].factory);
-            local_mfts.erase(local_mfts.begin() + i);
+        size_t w = 0;
+        for (size_t i = 0; i < local_mfts.size(); i++) {
+            if (!match(local_mfts[i])) {
+                if (w != i) local_mfts[w] = std::move(local_mfts[i]);
+                w++;
+                continue;
+            }
+            if (local_mfts[i].factory && tt::try_vec_grow(drop, drop.size() + 1))
+                drop.push_back(local_mfts[i].factory);
             found = true;
         }
+        local_mfts.resize(w);
     }
     for (auto *f : drop) f->unpin();
     return found ? S_OK : (HRESULT)0x80070490;

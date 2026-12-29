@@ -344,6 +344,7 @@ public:
     LONG app_refs_ = 1 + SELF_REFS, refs_ = 1;   /* COM references; internal references (+1 while app_refs_) */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t done_cond_ = PTHREAD_COND_INITIALIZER;
     /* configuration */
     Mode mode_ = MODE_AUDIO;
     DWORD flags_ = 0;
@@ -520,6 +521,7 @@ public:
         pthread_mutex_destroy(&xfer_lock_);
         pthread_mutex_destroy(&ext_lock_);
         pthread_mutex_destroy(&frame_lock_);
+        pthread_cond_destroy(&done_cond_);
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
     }
@@ -552,7 +554,7 @@ public:
     {
         tt::ScopedLock l(lock_);
         cmds_.push_back({ k, gen ? gen : gen_, arg, ev });
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&cond_);
     }
     void drain_worker_notify()
     {
@@ -634,7 +636,7 @@ public:
                 }
             }
             e->worker_done_ = true;
-            pthread_cond_broadcast(&e->cond_);
+            pthread_cond_broadcast(&e->done_cond_);
         }
         tt_mutex_unlock_plain(&e->lock_);
     }
@@ -736,7 +738,7 @@ public:
         ref_undo.end();
         bool last = !__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         worker_done_ = true;
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_broadcast(&done_cond_);
         pthread_mutex_unlock(&lock_);
         if (last) delete this;
     }
@@ -751,7 +753,7 @@ public:
         clock_gettime(CLOCK_MONOTONIC, &end);
         int64_t deadline_ns = (int64_t)(end.tv_sec + 10) * 1000000000LL + (int64_t)end.tv_nsec;
         while (!worker_done_)
-            if (tt_process_only_exiter() || !tt_cond_wait_look(&cond_, &lock_, deadline_ns)) return worker_done_;
+            if (tt_process_only_exiter() || !tt_cond_wait_look(&done_cond_, &lock_, deadline_ns)) return worker_done_;
         return true;
     }
     static double query_clock_time(tt_mf_ifaces::ComRef<IMFPresentationClock_> *clk, double fallback)
@@ -1485,7 +1487,7 @@ public:
                         clock_gettime(CLOCK_MONOTONIC, &scrub_deadline_);
                         scrub_deadline_.tv_nsec += SCRUB_TIMEOUT_MS * 1000000L;
                         if (scrub_deadline_.tv_nsec >= 1000000000) { scrub_deadline_.tv_sec++; scrub_deadline_.tv_nsec -= 1000000000; }
-                        pthread_cond_broadcast(&cond_);
+                        pthread_cond_signal(&cond_);
                         break;
                     }
                     seeked = false; playing = false;
@@ -1670,7 +1672,7 @@ public:
         net_ = NET_NO_SOURCE; err_code_ = ERR_SRC_NOT_SUPPORTED; err_ext_ = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         cmds_.push_back({ C_LOAD, ++gen_, 0, nullptr });   /* reports the error from the worker */
         url_.clear(); have_url_ = false;
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&cond_);
         return S_OK;
     }
     HRESULT set_source(const WCHAR *url, IMFByteStream_ *bs)
@@ -1698,7 +1700,7 @@ public:
                 net_ = have_url_ ? NET_LOADING : NET_EMPTY;
                 if (have_url_) cmds_.push_back({ C_LOAD, ++gen_, 0, nullptr });
                 else cmds_.push_back({ C_UNLOAD, ++gen_, 0, nullptr });   /* SetSource(NULL): the element empties */
-                pthread_cond_broadcast(&cond_);
+                pthread_cond_signal(&cond_);
             }
         }
         if (drop) drop->drop();
@@ -1748,7 +1750,7 @@ public:
         if (!have_url_) { net_ = NET_NO_SOURCE; return S_OK; }
         cmds_.push_back({ C_LOAD, ++gen_, 0, nullptr });
         net_ = NET_LOADING;
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&cond_);
         return S_OK;
     }
     /* "video/mp4", "audio/mpeg; codecs=..." -> what Titania's FFmpeg source and decoders handle */
@@ -1859,7 +1861,7 @@ public:
             if (!loaded_) { l.unlock(); notify(EV_SEEKED); notify(EV_TIMEUPDATE); return S_OK; }
             if (!paused && !step) seeking_ = true;
             cmds_.push_back({ step ? C_FRAMESTEP : C_SEEK, gen_, pos_, nullptr });
-            pthread_cond_broadcast(&cond_);
+            pthread_cond_signal(&cond_);
         }
         if (paused && !step) { notify(EV_SEEKED); notify(EV_TIMEUPDATE); }
         return S_OK;
@@ -1876,7 +1878,7 @@ public:
         if (r == default_rate_) return S_OK;
         default_rate_ = r;
         cmds_.push_back({ C_DEFRATE, gen_, 0, nullptr });
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&cond_);
         return S_OK;
     }
     double WINAPI GetPlaybackRate() override { tt::ScopedLock l(lock_); return rate_; }
@@ -1887,7 +1889,7 @@ public:
         if (r == rate_) return S_OK;
         rate_ = r;
         cmds_.push_back({ C_RATE, gen_, 0, nullptr });
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&cond_);
         return S_OK;
     }
     HRESULT WINAPI GetPlayed(IMFMediaTimeRange_ **out) override { return range(out, 1); }
@@ -1910,7 +1912,7 @@ public:
         if (!paused_) return S_OK;
         paused_ = false;
         cmds_.push_back({ C_PLAY, gen_, 0, nullptr });
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&cond_);
         return S_OK;
     }
     HRESULT WINAPI Pause() override
@@ -1926,7 +1928,7 @@ public:
             pgen = pos_gen_;
             if (playing_ && clock_ && !want_playing_) { clk = clock_; clk->grab(); }
             cmds_.push_back({ C_PAUSE, gen_, (LONGLONG)pgen, nullptr });
-            pthread_cond_broadcast(&cond_);
+            pthread_cond_signal(&cond_);
         }
         if (clk) {
             LONGLONG t = 0;
@@ -1946,7 +1948,7 @@ public:
         if (muted_ == (v != 0)) return S_OK;
         muted_ = v != 0;
         cmds_.push_back({ C_VOLUME, gen_, 0, nullptr });
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&cond_);
         return S_OK;
     }
     double WINAPI GetVolume() override { tt::ScopedLock l(lock_); return volume_; }
@@ -1958,7 +1960,7 @@ public:
         if (v == volume_) return S_OK;
         volume_ = v;
         cmds_.push_back({ C_VOLUME, gen_, 0, nullptr });
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&cond_);
         return S_OK;
     }
     BOOL WINAPI HasVideo() override { tt::ScopedLock l(lock_); return !shutdown_ && has_video_; }
@@ -2072,14 +2074,14 @@ public:
             if (gen == gen_ && !shutdown_ && !first_frame_sent_ && (!scrub || mark)) {
                 first_frame_sent_ = true;
                 cmds_.push_back({ C_FIRST_FRAME, gen_, 0, nullptr });
-                pthread_cond_broadcast(&cond_);
+                pthread_cond_signal(&cond_);
             }
         }
         if (!mark) return;
         tt::ScopedLock l(lock_);
         if (!scrub_ || seq != scrub_seq_ || scrub_done_) return;
         scrub_done_ = true;
-        if (scrub_started_) { cmds_.push_back({ C_SCRUB_DONE, gen_, (LONGLONG)seq, nullptr }); pthread_cond_broadcast(&cond_); }
+        if (scrub_started_) { cmds_.push_back({ C_SCRUB_DONE, gen_, (LONGLONG)seq, nullptr }); pthread_cond_signal(&cond_); }
     }
     HRESULT WINAPI OnVideoStreamTick(LONGLONG *pts) override
     {
@@ -2597,7 +2599,7 @@ public:
         if (b == balance_) return S_OK;
         balance_ = b;
         cmds_.push_back({ C_BALANCE, gen_, 0, nullptr });
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&cond_);
         return S_OK;
     }
     BOOL WINAPI IsPlaybackRateSupported(double r) override { return r >= 0.0 && r <= 8.0; }   /* no reverse playback */
@@ -2720,7 +2722,7 @@ public:
         if (shutdown_) return MF_E_SHUTDOWN;
         if (not_loaded()) return E_FAIL;
         cmds_.push_back({ C_APPLY_STREAMS, gen_, 0, nullptr });
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&cond_);
         return S_OK;
     }
     HRESULT WINAPI IsProtected(BOOL *prot) override
@@ -2767,7 +2769,7 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         marker_ = t;
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&cond_);
         return S_OK;
     }
     HRESULT WINAPI GetTimelineMarkerTimer(double *t) override
@@ -2778,7 +2780,7 @@ public:
         *t = v;
         return S_OK;
     }
-    HRESULT WINAPI CancelTimelineMarkerTimer() override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; marker_ = NAN; pthread_cond_broadcast(&cond_); return S_OK; }
+    HRESULT WINAPI CancelTimelineMarkerTimer() override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; marker_ = NAN; pthread_cond_signal(&cond_); return S_OK; }
     BOOL WINAPI IsStereo3D() override { return FALSE; }
     HRESULT WINAPI GetStereo3DFramePackingMode(DWORD *m) override
     {
@@ -2896,7 +2898,7 @@ public:
     }
     HRESULT WINAPI SetRealTimeMode(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; real_time_ = e != 0; return S_OK; }
     HRESULT WINAPI SetCurrentTimeEx(double t, DWORD mode) override { if (mode > 1) return E_INVALIDARG; return seek(t, false); }
-    HRESULT WINAPI EnableTimeUpdateTimer(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; timeupdate_timer_ = e != 0; pthread_cond_broadcast(&cond_); return S_OK; }
+    HRESULT WINAPI EnableTimeUpdateTimer(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; timeupdate_timer_ = e != 0; pthread_cond_signal(&cond_); return S_OK; }
 };
 
 SessionEvents::SessionEvents(Engine *eng, IMFMediaSession_ *s, unsigned g) : e(eng), session(s), gen(g) { e->ref(); s->AddRef(); }

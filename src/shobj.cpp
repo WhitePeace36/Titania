@@ -27,11 +27,13 @@
 #include "util/fd_pass.h"
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
+#include "util/keep_errno.h"
 #include "util/named_object.h"
 #include "util/open_eintr.h"
 #include "util/random.h"
 #include "util/run_dir.h"
 #include "util/sd_tail.h"
+#include "util/try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
@@ -481,8 +483,17 @@ static int alive_open(void)
 {
     static int fail_left = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_NO_TOKEN"); return h && h[0] == '1' && n ? atoi(n) : 0; }();
     if (fail_left > 0) { fail_left--; errno = EMFILE; return -1; }
-    int fd = tt_open_eintr((ns_dir() + "/alive").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int fd = tt_open_eintr((ns_dir() + "/alive").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        int e = errno;
+        close(fd);
+        errno = S_ISREG(st.st_mode) ? (e ? e : EINVAL) : EINVAL;
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     if (byte_lock(fd, page_pid, F_OFD_SETLK)) return fd;
     int e = errno; close(fd); errno = e;
     return -1;
@@ -490,6 +501,7 @@ static int alive_open(void)
 static DWORD alive_token(void)
 {
     if (__atomic_load_n(&alive_fd, __ATOMIC_ACQUIRE) >= 0) return 0;
+    tt::KeepErrno ke;
     tt::ScopedLock l(alive_init);
     if (alive_fd >= 0) return 0;
     page_pid = (uint32_t)getpid();
@@ -1041,7 +1053,6 @@ namespace {
 /* the boundary descriptor: one malloc'd block (AddSIDToBoundaryDescriptor may move it), freed by
  * DeleteBoundaryDescriptor. Entries: { uint32_t type, size; data, padded to 4 } */
 constexpr uint32_t BD_MAGIC = 0x444E4254;   /* "TBND" */
-constexpr size_t BD_MAX_TOTAL = 1u << 20;
 enum { BD_NAME = 1, BD_SID = 2, BD_LABEL = 3 };
 struct bd_head { uint32_t magic, items, total, flags; };
 struct bd_entry { uint32_t type, size; };
@@ -1056,18 +1067,22 @@ bool bd_valid(const void *p)
     }
     bd_head h = {};
     if (!tt_peek_copy(&h, p, sizeof h)) return false;
-    return h.magic == BD_MAGIC && h.total >= sizeof(bd_head) && h.total <= BD_MAX_TOTAL;
+    return h.magic == BD_MAGIC && h.total >= sizeof(bd_head);
 }
 bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reject_dup_label = false)
 {
     if (!bd || !tt_mem_writable(bd, sizeof(*bd)) || (size && (!data || !tt_mem_readable(data, size)))) return false;
     uint64_t padded = ((uint64_t)size + 3u) & ~3ull;
     uint64_t add = (uint64_t)sizeof(bd_entry) + padded;
-    if (add > BD_MAX_TOTAL) return false;
+    if (add > (uint64_t)UINT32_MAX || add > (uint64_t)SIZE_MAX) return false;
     void *cur = nullptr;
     if (!tt_peek_ptr(bd, &cur) || !cur) return false;
     std::vector<uint8_t> copy;
-    if (size) copy.assign((const uint8_t *)data, (const uint8_t *)data + size);
+    if (size) {
+        if (!tt::try_vec_grow(copy, size)) return false;
+        copy.resize(size);
+        if (!tt_peek_copy(copy.data(), data, size)) return false;
+    }
     bd_head *n = nullptr;
     {
         tt::ScopedLock l(g_bd_lock);
@@ -1076,9 +1091,10 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reje
         if (!g_bds.count(h_key) || !tt_mem_readable(h, sizeof(bd_head))) return false;
         const uint32_t cur_magic = __atomic_load_n(&h->magic, __ATOMIC_RELAXED);
         const uint32_t cur_total = __atomic_load_n(&h->total, __ATOMIC_RELAXED);
-        if (cur_magic != BD_MAGIC || cur_total < sizeof(bd_head) || cur_total > BD_MAX_TOTAL ||
+        uint64_t new_total = (uint64_t)cur_total + add;
+        if (cur_magic != BD_MAGIC || cur_total < sizeof(bd_head) ||
+            new_total > (uint64_t)UINT32_MAX || new_total > (uint64_t)SIZE_MAX ||
             !tt_mem_readable(h, cur_total)) return false;
-        if ((uint64_t)cur_total + add > BD_MAX_TOTAL) return false;
         if (reject_dup_label) {
             const uint8_t *p = (const uint8_t *)(h + 1), *end = (const uint8_t *)h + cur_total;
             while ((size_t)(end - p) >= sizeof(bd_entry)) {
@@ -1091,7 +1107,7 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reje
                 p += sizeof(bd_entry) + (size_t)epad;
             }
         }
-        n = (bd_head *)realloc(h, (size_t)((uint64_t)cur_total + add));
+        n = (bd_head *)realloc(h, (size_t)new_total);
         if (!n) return false;
         uintptr_t n_key = (uintptr_t)n;
         if (n_key != h_key) { g_bds.erase(h_key); g_bds.insert(n_key); }
@@ -1099,7 +1115,7 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reje
         e->type = type; e->size = size;
         if (padded) memset(e + 1, 0, (size_t)padded);
         if (size) memcpy(e + 1, copy.data(), size);
-        n->total = cur_total + (uint32_t)add;
+        n->total = (uint32_t)new_total;
         n->items++;
     }
     *bd = n;
@@ -1110,7 +1126,7 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reje
 std::string bd_key(const bd_head *h)
 {
     std::string name, label; std::vector<std::string> sids;
-    if (h && h->total >= sizeof(bd_head) && h->total <= BD_MAX_TOTAL) {
+    if (h && h->total >= sizeof(bd_head)) {
         const uint8_t *p = (const uint8_t *)(h + 1), *end = (const uint8_t *)h + h->total;
         while ((size_t)(end - p) >= sizeof(bd_entry)) {
             bd_entry e;
@@ -1119,18 +1135,27 @@ std::string bd_key(const bd_head *h)
             uint64_t padded = ((uint64_t)e.size + 3u) & ~3ull;
             if (e.size > avail || padded > avail) break;
             std::string d((const char *)(p + sizeof(bd_entry)), e.size);
-            if (e.type == BD_NAME) name = d; else if (e.type == BD_SID) sids.push_back(d); else label = d;
+            if (e.type == BD_NAME) name = std::move(d); else if (e.type == BD_SID) sids.push_back(std::move(d)); else label = std::move(d);
             p += sizeof(bd_entry) + (size_t)padded;
         }
     }
     std::sort(sids.begin(), sids.end());
-    std::string all;
-    auto field = [&all](char tag, const std::string &d) { uint32_t n = (uint32_t)d.size(); all += tag; all.append((const char *)&n, 4); all += d; };
+    uint64_t a = TT_FNV1A_64_OFFSET, b = 0x9E3779B97F4A7C15ull;
+    auto mix = [&](const void *src, size_t len) {
+        const auto *q = (const unsigned char *)src;
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = q[i];
+            a ^= c; a *= TT_FNV1A_64_PRIME;
+            b = (b ^ c) * TT_FNV1A_64_PRIME + 0x2545F4914F6CDD1Dull;
+        }
+    };
+    auto field = [&](char tag, const std::string &d) {
+        uint32_t n = (uint32_t)d.size();
+        mix(&tag, 1); mix(&n, 4); mix(d.data(), d.size());
+    };
     field('N', name);
     for (auto &s : sids) field('S', s);
     if (!label.empty()) field('L', label);
-    uint64_t a = TT_FNV1A_64_OFFSET, b = 0x9E3779B97F4A7C15ull;
-    for (unsigned char c : all) { a ^= c; a *= TT_FNV1A_64_PRIME; b = (b ^ c) * TT_FNV1A_64_PRIME + 0x2545F4914F6CDD1Dull; }
     char k[40]; snprintf(k, sizeof k, "%016llx%016llx", (unsigned long long)a, (unsigned long long)b);
     return k;
 }
@@ -1160,8 +1185,12 @@ static NTSTATUS pns_bd_snapshot(const void *bd, std::unique_ptr<uint8_t[]> &snap
     } else {
         if (!tt_peek_copy(&h, bd, sizeof h)) return (NTSTATUS)0xC000000D;
     }
-    if (h.magic != BD_MAGIC || h.total < sizeof h || h.total > BD_MAX_TOTAL) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
-    if (nt_probe && !tt_probe_read_range(bd, h.total, &st)) return st;
+    if (h.magic != BD_MAGIC || h.total < sizeof h) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    if (nt_probe) {
+        if (!tt_probe_read_range(bd, h.total, &st)) return st;
+    } else {
+        if (!tt_mem_readable(bd, h.total)) return (NTSTATUS)0xC000000D;
+    }
     std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[h.total]);
     if (!buf) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
     if (!tt_peek_copy(buf.get(), bd, h.total)) return nt_probe ? (NTSTATUS)0xC0000005 : (NTSTATUS)0xC000000D;

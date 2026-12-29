@@ -21966,3 +21966,12 @@ src/advapi32_ext.cpp                  ^test_h44_p1_adv_script_ps_1440\b
 src/p2_web_script_classes.cpp         ^test_h44_p1_adv_script_ps_1440\b
 src/propsys.cpp                       ^test_h44_p1_adv_script_ps_1440\b
 tests/test_h44_p1_adv_script_ps_1440.c ^test_h44_p1_adv_script_ps_1440\b
+
+src/mfengine.cpp                      ^test_h36_p2_mf_shell_io_1440\b
+src/mfwriter.cpp                      ^test_h36_p2_mf_shell_io_1440\b
+src/mftransform.cpp                   ^test_h36_p2_mf_shell_io_1440\b
+src/shell_ext.cpp                     ^test_h36_p2_mf_shell_io_1440\b
+src/shobj.cpp                         ^test_h36_p2_mf_shell_io_1440\b
+src/uri_handler.cpp                   ^test_h36_p2_mf_shell_io_1440\b
+src/msi_ext.cpp                       ^test_h36_p2_mf_shell_io_1440\b
+tests/test_h36_p2_mf_shell_io_1440.c  ^test_h36_p2_mf_shell_io_1440\b

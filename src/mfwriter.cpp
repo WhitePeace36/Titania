@@ -586,6 +586,8 @@ struct Stream {
     std::vector<uint8_t> src_copy;  /* tt_av_guard_2d */
     MF_SINK_WRITER_STATISTICS_ stats = {};
     DWORD queued = 0;               /* samples waiting for the worker */
+    DWORD throttled = 0;            /* WriteSample threads waiting on throttle_cond */
+    pthread_cond_t throttle_cond = PTHREAD_COND_INITIALIZER;
     /* media sink */
     IMFStreamSink_ *sink = nullptr;
     SinkEvents *events = nullptr;
@@ -613,6 +615,7 @@ struct Stream {
         if (input) input->Release();
         if (params) params->Release();
         if (sink) sink->Release();
+        pthread_cond_destroy(&throttle_cond);
     }
 };
 
@@ -650,7 +653,8 @@ class Writer final : public tt::Com<Writer, IMFSinkWriterEx_> {
 public:
     enum State { INITIAL, STARTING, WRITING, FINALIZING, FINALIZED, FAILED };   /* FAILED: BeginWriting failed halfway */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;   /* ops, throttling, sink requests, finalization */
+    pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;        /* finalization / worker exit waiters */
+    pthread_cond_t worker_cond_ = PTHREAD_COND_INITIALIZER; /* single-consumer worker ops / sink requests / markers */
     EncoderConfig config_{ this };
     FileMediaSink file_sink_{ this };
     State state_ = INITIAL;
@@ -677,6 +681,12 @@ public:
     void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
     bool is_quit() { tt::ScopedLock l(lock_); return quit_; }
 
+    void wake_throttled_all_locked()
+    {
+        for (auto *s : streams_)
+            if (s->throttled) pthread_cond_broadcast(&s->throttle_cond);
+    }
+
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -687,6 +697,8 @@ public:
             if (worker_ && !exited_ && state_ != FINALIZING) {
                 quit_ = true;
                 ops_.push_front(Op{ OP_QUIT, 0, nullptr, 0, nullptr });
+                pthread_cond_signal(&worker_cond_);
+                wake_throttled_all_locked();
                 pthread_cond_broadcast(&cond_);
                 if (!on_worker()) wait_worker = true;
             }
@@ -710,6 +722,7 @@ public:
         tt::com_release_safe(sink_);
         tt::com_release_safe(callback2_);
         tt::com_release_safe(callback_);
+        pthread_cond_destroy(&worker_cond_);
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
     }
@@ -1054,6 +1067,7 @@ public:
             w->state_ = FINALIZED;
         }
         w->exited_ = true;
+        w->wake_throttled_all_locked();
         pthread_cond_broadcast(&w->cond_);
     }
     static void unwind_worker_ref(void *p)
@@ -1077,10 +1091,11 @@ public:
         pthread_mutex_unlock(&lock_);
         for (;;) {
             pthread_mutex_lock(&lock_);
-            while (ops_.empty() && !quit_ && !tt_process_only_exiter()) tt_cond_wait_look(&cond_, &lock_);
+            while (ops_.empty() && !quit_ && !tt_process_only_exiter()) tt_cond_wait_look(&worker_cond_, &lock_);
             if (quit_ || ops_.empty()) {
                 exited_ = true;
                 worker_undo.end();
+                wake_throttled_all_locked();
                 pthread_cond_broadcast(&cond_);
                 pthread_mutex_unlock(&lock_);
                 return;
@@ -1090,6 +1105,7 @@ public:
             if (op.kind == OP_QUIT) {
                 exited_ = true;
                 worker_undo.end();
+                wake_throttled_all_locked();
                 pthread_cond_broadcast(&cond_);
                 pthread_mutex_unlock(&lock_);
                 return;
@@ -1098,7 +1114,7 @@ public:
             if (op.kind == OP_SAMPLE && s) {
                 s->queued--;
                 s->stats.dwByteCountQueued -= op.len < s->stats.dwByteCountQueued ? op.len : s->stats.dwByteCountQueued;
-                pthread_cond_broadcast(&cond_);
+                if (s->throttled) pthread_cond_signal(&s->throttle_cond);
             }
             HRESULT err = error_;
             pthread_mutex_unlock(&lock_);
@@ -1151,6 +1167,7 @@ public:
                     ops_.clear();
                     exited_ = true;   /* worker_thunk's internal ref keeps the writer alive until after OnFinalize */
                     worker_undo.end();
+                    wake_throttled_all_locked();
                     pthread_cond_broadcast(&cond_);
                     pthread_mutex_unlock(&lock_);
                     if (drop_box.v) {
@@ -1165,7 +1182,7 @@ public:
             if (hr < 0 && op.kind != OP_FINALIZE) {
                 pthread_mutex_lock(&lock_);
                 bool first = !quit_ && error_ >= 0;
-                if (first) error_ = hr;
+                if (first) { error_ = hr; wake_throttled_all_locked(); }
                 pthread_mutex_unlock(&lock_);
                 if (first && callback2_) { tt::AppCall app; callback2_->OnStreamError(op.stream, hr); }
             }
@@ -1473,7 +1490,7 @@ public:
         s->last_vpts = vpts;
         s->apts_floor = end;
         s->resync = false;
-        if (hr < 0 && error_ >= 0) error_ = hr;
+        if (hr < 0 && error_ >= 0) { error_ = hr; wake_throttled_all_locked(); }
     }
     /* converts n input samples (none: the resampler's rest) into the FIFO */
     HRESULT resample(Stream *s, const uint8_t **in, int n)
@@ -1586,10 +1603,10 @@ public:
             /* without requests: wait unless enough is queued to throttle the application anyway */
             if (quit_ || s->out.empty() || (!all && s->out.size() < THROTTLE)) break;
             if (!s->sink || tt_process_only_exiter()) break;
-            if (!all) { tt_cond_wait_look(&cond_, &lock_); continue; }
+            if (!all) { tt_cond_wait_look(&worker_cond_, &lock_); continue; }
             if (!until.tv_sec) { clock_gettime(CLOCK_MONOTONIC, &until); until.tv_sec += 10; }   /* a sink that stopped requesting */
             int64_t dl_ns = (int64_t)until.tv_sec * 1000000000LL + (int64_t)until.tv_nsec;
-            if (!tt_cond_wait_look(&cond_, &lock_, dl_ns)) break;
+            if (!tt_cond_wait_look(&worker_cond_, &lock_, dl_ns)) break;
         }
         pthread_mutex_unlock(&lock_);
         return S_OK;
@@ -1601,7 +1618,7 @@ public:
         if (!s) return;
         if (type == MEStreamSinkRequestSample) { s->requests++; s->stats.dwNumOutstandingSinkSampleRequests = s->requests; }
         else if (type == MEStreamSinkMarker) s->marker_seen = true;
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&worker_cond_);
     }
     /* DoFinalize on the worker: drain every stream, then the trailer or the sink's end */
     HRESULT finish()
@@ -1634,7 +1651,7 @@ public:
         for (;;) {
             bool all = true;
             for (auto *s : streams_) all = all && s->marker_seen;
-            if (all || quit_ || tt_process_only_exiter() || !tt_cond_wait_look(&cond_, &lock_, dl_ns)) break;
+            if (all || quit_ || tt_process_only_exiter() || !tt_cond_wait_look(&worker_cond_, &lock_, dl_ns)) break;
         }
         pthread_mutex_unlock(&lock_);
         IMFFinalizableMediaSink_ *fin = nullptr;
@@ -1678,7 +1695,7 @@ public:
     void enqueue(const Op &op)
     {
         ops_.push_back(op);
-        pthread_cond_broadcast(&cond_);
+        pthread_cond_signal(&worker_cond_);
     }
 
     /* ---------------------------------------------------------------- IMFSinkWriter */
@@ -1965,8 +1982,12 @@ public:
                 s->stats.llLastTimestampReceived = t;
                 s->stats.qwNumSamplesReceived++;
                 /* never on the worker (WriteSample from OnMarker): it would wait for itself */
-                while (throttle_ && !on_worker() && s->queued >= THROTTLE && state_ == WRITING && error_ >= 0 && !quit_ && !exited_ && !tt_process_only_exiter())
-                    tt_cond_wait_look(&cond_, &lock_);
+                if (throttle_ && !on_worker() && s->queued >= THROTTLE && state_ == WRITING && error_ >= 0 && !quit_ && !exited_ && !tt_process_only_exiter()) {
+                    s->throttled++;
+                    while (throttle_ && s->queued >= THROTTLE && state_ == WRITING && error_ >= 0 && !quit_ && !exited_ && !tt_process_only_exiter())
+                        tt_cond_wait_look(&s->throttle_cond, &lock_);
+                    s->throttled--;
+                }
                 if (state_ != WRITING || quit_ || exited_) hr = error_ < 0 ? error_ : MF_E_INVALIDREQUEST;
                 else if (error_ < 0) hr = error_;
                 else {
@@ -2029,6 +2050,7 @@ public:
                     it = ops_.erase(it);
                 } else ++it;
             }
+            if (!drop.empty()) wake_throttled_all_locked();
             enqueue(Op{ OP_FLUSH, index, nullptr, 0, nullptr });   /* after the sample the worker may be on */
         }
         if (!drop.empty()) {
@@ -2046,6 +2068,7 @@ public:
             return hr;
         }
         state_ = FINALIZING;
+        wake_throttled_all_locked();
         enqueue(Op{ OP_FINALIZE, 0, nullptr, 0, nullptr });
         if (callback_) { pthread_mutex_unlock(&lock_); return S_OK; }   /* OnFinalize tells the result */
         while (state_ != FINALIZED && !exited_ && !quit_ && !tt_process_only_exiter())
