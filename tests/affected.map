@@ -21734,3 +21734,9 @@ src/wic.cpp                           ^test_h37_p1_wic_sh32ui_1440\b
 src/shell32_ui.cpp                    ^test_h37_p1_wic_sh32ui_1440\b
 src/user32_display.cpp                ^test_h37_p1_wic_sh32ui_1440\b
 tests/test_h37_p1_wic_sh32ui_1440.c   ^test_h37_p1_wic_sh32ui_1440\b
+# test_h34_p1_dlk_abi_1440: Bug Hunt 34 P1 (mfreader, winmm_wave, gdiplus_metafile, user32_events)
+src/mfreader.cpp                      ^test_h34_p1_dlk_abi_1440\b
+src/winmm_wave.cpp                    ^test_h34_p1_dlk_abi_1440\b
+src/gdiplus_metafile.cpp              ^test_h34_p1_dlk_abi_1440\b
+src/user32_events.cpp                 ^test_h34_p1_dlk_abi_1440\b
+tests/test_h34_p1_dlk_abi_1440.c      ^test_h34_p1_dlk_abi_1440\b

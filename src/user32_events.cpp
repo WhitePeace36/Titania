@@ -3,6 +3,7 @@
 #include "user_focus.h"
 #include "portal.h"
 #include "util/guest_copy.h"
+#include "util/keep_errno.h"
 #include "util/peek_len.h"
 #include "util/run_dir.h"
 #include "util/unwind_undo.h"
@@ -1468,16 +1469,22 @@ static pthread_mutex_t raw_hid_slot_mu = PTHREAD_MUTEX_INITIALIZER;
 static int raw_hid_my_slot = -1;
 static void raw_hid_shm_init(void)
 {
+    tt::KeepErrno keep_errno;
     char dir[256] = "";
     if (!tt_shared_run_dir("raw-hid", dir, sizeof dir)) return;
-    std::string path = std::string(dir) + "/regs";
+    char path[sizeof dir + 8];
+    int n = snprintf(path, sizeof path, "%s/regs", dir);
+    if (n <= 0 || (size_t)n >= sizeof path) return;
     int fd;
-    do { fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
+    do { fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
     const size_t sz = RAW_HID_SHM_SLOTS * sizeof(RawHidSlot);
     struct stat st{};
-    if (fstat(fd, &st) != 0) { close(fd); return; }
-    if ((size_t)st.st_size < sz) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) != 0) {
+        close(fd);
+        return;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size < sz) {
         int r;
         do { r = posix_fallocate(fd, 0, (off_t)sz); } while (r == EINTR);
         if (r != 0) { close(fd); return; }

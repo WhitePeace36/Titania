@@ -945,6 +945,7 @@ GpStatus from_wmf_bits(const BYTE *bits, UINT n, const WmfPlaceable_ *pl, GpBitm
 }
 GpStatus from_bytes(const BYTE *p, size_t n, GpBitmap **out)
 {
+    if (n > UINT32_MAX) return GenericError;
     if (n >= 88 && p[0] == 1 && !p[1] && !p[2] && !p[3] && !memcmp(p + 40, " EMF", 4)) {
         HANDLE emf = gdi().SetEnhMetaFileBits((UINT)n, p);
         if (!emf) return GenericError;
@@ -1029,7 +1030,15 @@ GpStatus flush_played_gdi(GpMeta *m)
     }
     const Gdi &gd = gdi();
     DWORD eof[5] = { 14, 20, 0, 16, 20 };
-    DWORD total = (DWORD)(m->play.emf_hsize + m->played_size + 20), recs = m->played_n + 2;
+    size_t total_sz = 0;
+    if (!tt::checked_add(m->play.emf_hsize, m->played_size, &total_sz) ||
+        !tt::checked_add(total_sz, (size_t)20u, &total_sz) ||
+        total_sz > UINT32_MAX || m->played_n > UINT32_MAX - 2u ||
+        !tt::can_alloc_hw(total_sz)) {
+        m->played_size = 0; m->played_n = 0;
+        return OutOfMemory;
+    }
+    DWORD total = (DWORD)total_sz, recs = m->played_n + 2u;
     BYTE *emf = (BYTE *)malloc(total);
     if (!emf) { m->played_size = 0; m->played_n = 0; return OutOfMemory; }
     memcpy(emf, m->play.emf_bits, m->play.emf_hsize);
@@ -2276,19 +2285,25 @@ static WINAPI GpStatus tt_GdipPlayMetafileRecord(GpImage *img, INT type, UINT fl
     if (type == 1 /* EMR_HEADER */ || type == 14 /* EMR_EOF */) return Ok;
     if (size > UINT32_MAX - 11u) return InvalidParameter;
     UINT n = (8 + size + 3) & ~3u;
-    size_t o = m->played_size, need = 0;
-    if (!tt::checked_add(o, (size_t)n, &need)) return OutOfMemory;
+    size_t o = m->played_size, need = 0, total_sz = 0;
+    if (!tt::checked_add(o, (size_t)n, &need) ||
+        !tt::checked_add(m->play.emf_hsize, need, &total_sz) ||
+        !tt::checked_add(total_sz, (size_t)20u, &total_sz) ||
+        total_sz > UINT32_MAX || m->played_n > UINT32_MAX - 2u)
+        return OutOfMemory;
     if (need > m->played_cap) {
         size_t dbl = m->played_cap <= SIZE_MAX / 2 ? m->played_cap * 2 : need;
         size_t cap = std::max(need, dbl);
+        if (!tt::can_alloc_hw(cap)) cap = need;
+        if (!tt::can_alloc_hw(cap)) return OutOfMemory;
         BYTE *p = (BYTE *)realloc(m->played, cap);
         if (!p && cap > need) p = (BYTE *)realloc(m->played, cap = need);
         if (!p) return OutOfMemory;
         m->played = p; m->played_cap = cap;
     }
+    if (size && !tt_probe_peek_copy(&m->played[o + 8], data, size)) return InvalidParameter;
     tt_wr32_le(&m->played[o], (DWORD)type);
     tt_wr32_le(&m->played[o + 4], n);
-    if (size) memcpy(&m->played[o + 8], data, size);
     memset(&m->played[o + 8 + size], 0, n - 8 - size);
     m->played_size = o + n;
     m->played_n++;

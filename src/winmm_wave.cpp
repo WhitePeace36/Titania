@@ -31,6 +31,7 @@
 #include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/io_threads.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -1880,8 +1881,11 @@ struct player {
     HANDLE stop = nullptr;
     HANDLE wo = nullptr;       /* ps_lock: active waveOut handle for thread-exit cleanup */
     HANDLE done_ev = nullptr;  /* ps_lock: active completion event for thread-exit cleanup */
-    pid_t tid = 0;             /* ps_lock: the thread that plays it (0 until SND_ASYNC thread TID is known) */
-    int refs = 2;              /* ps_lock: 1 owned by ps_current slot + 1 owned by play() */
+    pid_t tid = 0;             /* ps_lock: the thread that plays it (spawner tid until play() claims it) */
+    bool play_tid_set = false; /* ps_lock: play() has recorded its own tid */
+    bool spawning = false;     /* ps_lock: tt_thread_create_native handoff in progress */
+    bool aborted = false;      /* ps_lock: spawner unwound before play_thread claimed ps_current */
+    int refs = 2;              /* ps_lock: 1 owned by ps_current slot + 1 owned by play() (+1 while spawning) */
     player *next_orphan = nullptr; /* ps_lock: retired players awaiting off-unwind handle close & delete */
 };
 pthread_mutex_t ps_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1960,9 +1964,11 @@ bool parse_wave(player *p)
             WORD cb = sz >= 18 ? tt_rd16_le(d + off + 24) : 0;
             /* cbSize must fit the chunk (bug: trusted, readers ran past the file copy); else plain 16-byte header */
             if (sz >= 18 && 18u + cb <= sz) {
+                if (!tt::try_vec_grow(p->fmt_buf, 18u + cb)) return false;
                 p->fmt_buf.resize(18u + cb);
                 memcpy(p->fmt_buf.data(), d + off + 8, 18u + cb);
             } else {
+                if (!tt::try_vec_grow(p->fmt_buf, sizeof(WAVEFORMATEX_))) return false;
                 p->fmt_buf.assign(sizeof(WAVEFORMATEX_), 0);
                 memcpy(p->fmt_buf.data(), d + off + 8, 16);
             }
@@ -2117,6 +2123,7 @@ bool decode_compressed_wave(player *p)
     if (!ok) return false;
     p->data = std::move(decoded);
     WAVEFORMATEX_ pcm = { 1, (WORD)ch, (DWORD)rate, (DWORD)(rate * ch * 2), (WORD)(ch * 2), 16, 0 };
+    if (!tt::try_vec_grow(p->fmt_buf, sizeof pcm)) return false;
     p->fmt_buf.resize(sizeof pcm);
     memcpy(p->fmt_buf.data(), &pcm, sizeof pcm);
     p->fmt = reinterpret_cast<const WAVEFORMATEX_ *>(p->fmt_buf.data());
@@ -2232,6 +2239,21 @@ bool read_alias(const WCHAR *alias, tt::TryBuf &out)
     }
     return false;
 }
+bool copy_guest_range(const BYTE *src, size_t n, tt::TryBuf &out)
+{
+    if (n && (!src || n > UINTPTR_MAX - (uintptr_t)src)) return false;
+    BYTE chunk[4096];
+    for (size_t off = 0; off < n; ) {
+        size_t step = n - off;
+        if (step > sizeof chunk) step = sizeof chunk;
+        if (!tt_probe_peek_copy(chunk, src + off, step) || !out.append(chunk, step)) {
+            out.reset();
+            return false;
+        }
+        off += step;
+    }
+    return true;
+}
 bool load_sound(const WCHAR *name, HMODULE mod, DWORD flags, tt::TryBuf &out)
 {
     out = tt::TryBuf{};
@@ -2243,16 +2265,18 @@ bool load_sound(const WCHAR *name, HMODULE mod, DWORD flags, tt::TryBuf &out)
         const BYTE *d = g ? api<const BYTE *(WINAPI *)(HANDLE)>("kernel32", "LockResource")(g) : nullptr;
         DWORD n = api<DWORD (WINAPI *)(HMODULE, HANDLE)>("kernel32", "SizeofResource")(mod, r);
         if (!d || !n) return false;
-        return out.append(d, n);
+        return copy_guest_range(d, n, out);
     }
     if (flags & SND_MEMORY) {
         const BYTE *d = (const BYTE *)name;
-        if (!tt_mem_readable(d, 12) || memcmp(d, "RIFF", 4)) return false;
-        uint32_t csz = (uint32_t)d[4] | ((uint32_t)d[5] << 8) | ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+        BYTE hdr[12];
+        if (!d || !tt_probe_peek_copy(hdr, d, sizeof hdr) || memcmp(hdr, "RIFF", 4)) return false;
+        uint32_t csz = tt_rd32_le(hdr + 4);
         if (csz < 4 || csz > SIZE_MAX - 8) return false;
         size_t n = 8 + (size_t)csz;
-        if (!tt_mem_readable(d, n)) return false;
-        return out.append(d, n);
+        if (n > UINTPTR_MAX - (uintptr_t)d) return false;
+        if (!out.append(hdr, sizeof hdr)) return false;
+        return copy_guest_range(d + sizeof hdr, n - sizeof hdr, out);
     }
     if ((flags & SND_ALIAS_ID) == SND_ALIAS_ID) {
         static const struct { WORD id; const char *name; } ids[] = {   /* sz_SND_ALIAS_* as WORD 'S' | (c << 8) */
@@ -2273,40 +2297,97 @@ bool load_sound(const WCHAR *name, HMODULE mod, DWORD flags, tt::TryBuf &out)
     if (flags & SND_FILENAME) return read_file(name, out);
     return read_alias(name, out) || read_file(name, out);   /* neither: an alias, else a file name */
 }
-/* plays p to the end (or until stopped) on the calling thread, then frees it */
-BOOL play(player *p)
+void ps_play_unwind(void *arg)
 {
-    auto create_event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
-    auto wait_multi = api<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD)>("kernel32", "WaitForMultipleObjects");
-    tt::UnwindUndo exit_undo(p, [](void *arg) {
-        player *q = (player *)arg;
-        {
-            tt::PlainLock l(ps_lock);
-            /* Leave q->wo/done_ev/stop intact and defer cleanup to ps_orphans (off-unwind):
-             * wave_out may still reference &q->hdr and q->pcm until tt_waveOutReset/Close runs. */
+    if (!arg) return;
+    player *q = (player *)arg;
+    {
+        tt::PlainLock l(ps_lock);
+        /* Leave q->wo/done_ev/stop intact and defer cleanup to ps_orphans (off-unwind):
+         * wave_out may still reference &q->hdr and q->pcm until tt_waveOutReset/Close runs. */
+        if (ps_current == q) {
+            ps_current = nullptr;
+            q->refs--;   /* drop play()'s ref; transfer ps_current's 1 ref to ps_orphans */
+            q->next_orphan = ps_orphans;
+            ps_orphans = q;
+        } else {
+            q->refs--;   /* tt_PlaySoundW already owns ps_current's ref */
+            if (q->refs <= 0) {
+                q->next_orphan = ps_orphans;
+                ps_orphans = q;
+            }
+        }
+    }
+    pthread_cond_broadcast(&ps_cv);
+}
+void ps_spawn_unwind(void *arg)
+{
+    if (!arg) return;
+    player *q = (player *)arg;
+    {
+        tt::PlainLock l(ps_lock);
+        if (!q->spawning) {
             if (ps_current == q) {
                 ps_current = nullptr;
-                q->refs--;   /* drop play()'s ref; transfer ps_current's 1 ref to ps_orphans */
+                q->refs--;
                 q->next_orphan = ps_orphans;
                 ps_orphans = q;
             } else {
-                q->refs--;   /* tt_PlaySoundW already owns ps_current's ref */
+                q->refs--;
                 if (q->refs <= 0) {
                     q->next_orphan = ps_orphans;
                     ps_orphans = q;
                 }
             }
+        } else {
+            q->spawning = false;
+            q->refs--;
+            if (!q->play_tid_set) {
+                q->aborted = true;
+                if (ps_current == q) {
+                    ps_current = nullptr;
+                    q->refs--;
+                }
+            }
+            if (q->refs <= 0) {
+                q->next_orphan = ps_orphans;
+                ps_orphans = q;
+            }
         }
-        pthread_cond_broadcast(&ps_cv);
-    }, /*at_end=*/true);
-    { tt::ScopedLock l(ps_lock); p->tid = tt_current()->tid; }
+    }
+    pthread_cond_broadcast(&ps_cv);
+}
+/* plays p to the end (or until stopped) on the calling thread, then frees it */
+BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
+{
+    tt::UnwindUndo exit_undo(nullptr, ps_play_unwind, /*at_end=*/true);
+    tt_nosuspend_enter();
+    if (handoff) handoff->end();
+    exit_undo.held(p);
+    tt_nosuspend_leave();
+    bool go = true;
+    HANDLE stop_ev = nullptr;
+    {
+        tt::ScopedLock l(ps_lock);
+        p->tid = tt_current()->tid;
+        p->play_tid_set = true;
+        stop_ev = p->stop;
+        go = !p->aborted && stop_ev != nullptr;
+    }
+    if (!go) {
+        exit_undo.end();
+        player_finish_cleanup(p, true);
+        return FALSE;
+    }
+    auto create_event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
+    auto wait_multi = api<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD)>("kernel32", "WaitForMultipleObjects");
     HANDLE done = create_event(nullptr, FALSE, FALSE, nullptr), wo = nullptr;
     { tt::ScopedLock l(ps_lock); p->done_ev = done; }
     BOOL ok = tt_waveOutOpen(&wo, WAVE_MAPPER, p->fmt, (DWORD_PTR)done, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR;
     if (ok) {
         { tt::ScopedLock l(ps_lock); p->wo = wo; }
         size_t total = p->pcm_len - p->pcm_len % p->fmt->nBlockAlign;
-        HANDLE hs[2] = { done, p->stop };
+        HANDLE hs[2] = { done, stop_ev };
         if (total <= 0x7FFFFFFFu) {
             p->hdr = {};
             p->hdr.lpData = (char *)p->pcm; p->hdr.dwBufferLength = (DWORD)total;
@@ -2365,6 +2446,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
         p->stop = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
     }
     player *orphan = nullptr;
+    tt::UnwindUndo spawn_undo(nullptr, ps_spawn_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(ps_lock);
         if ((flags & SND_NOSTOP) && ps_current) { l.unlock(); drain_ps_orphans(); if (p) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(p->stop); delete p; } return FALSE; }
@@ -2372,6 +2454,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
             /* if its thread was ended abruptly without running exit_undo (e.g. ExitProcess), reclaim its waveOut handle */
             if (tt_process_only_exiter() || (ps_current->tid != 0 && tt_thread_tid_stopped(ps_current->tid, false))) {
                 orphan = ps_current;
+                orphan->aborted = true;
                 ps_current = nullptr;
                 break;
             }
@@ -2379,21 +2462,47 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
             tt_cond_wait_look(&ps_cv, &ps_lock);
         }
         ps_current = p;
-        if (p) p->tid = (flags & SND_ASYNC) ? 0 : me;
+        if (p) {
+            p->tid = me;
+            spawn_undo.held(p);
+        }
     }
     if (orphan) player_finish_cleanup(orphan, false);
     drain_ps_orphans();
     if (!p) return TRUE;
-    if (!(flags & SND_ASYNC)) return play(p);
+    if (!(flags & SND_ASYNC)) return play(p, &spawn_undo);
+    {
+        tt::ScopedLock l(ps_lock);
+        p->refs++;
+        p->spawning = true;
+    }
     DWORD tid = 0, err = 0;
     HANDLE t = tt_thread_create_native((void *)play_thread, p, &err);
-    if (!t) { play(p); return TRUE; }
+    if (!t) {
+        {
+            tt::ScopedLock l(ps_lock);
+            p->spawning = false;
+            p->refs--;
+        }
+        play(p, &spawn_undo);
+        return TRUE;
+    }
     tid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId")(t);
+    bool del = false, wake = false;
     {   /* ExitProcess may end it before it gets to run */
         tt::ScopedLock l(ps_lock);
-        if (ps_current == p && p->tid == 0) p->tid = tt_linux_id(tid);
+        if (ps_current == p && !p->play_tid_set && tid) {
+            p->tid = tt_linux_id(tid);
+            wake = true;
+        }
+        p->spawning = false;
+        p->refs--;
+        del = (p->refs <= 0);
+        spawn_undo.end();
     }
+    if (wake) pthread_cond_broadcast(&ps_cv);
     api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
+    if (del) delete p;
     return TRUE;
 }
 

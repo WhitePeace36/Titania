@@ -1497,7 +1497,10 @@ public:
                 memcpy(&bps, raw.data() + body + 8, 4);
                 memcpy(&align, raw.data() + body + 12, 2);
                 memcpy(&bits, raw.data() + body + 14, 2);
-                have_fmt = (fmt_tag == 1 || fmt_tag == 3) && ch > 0 && rate > 0 && align > 0;
+                bool ok_bits = (fmt_tag == 3) ? (bits == 32 || bits == 64)
+                                              : (fmt_tag == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32));
+                uint32_t min_align = (uint32_t)ch * (uint32_t)(bits / 8u);
+                have_fmt = ok_bits && ch > 0 && rate > 0 && (uint32_t)align >= min_align;
             } else if (!memcmp(raw.data() + off, "data", 4)) {
                 tt::TryBuf pcm;
                 if (csz && !pcm.append(raw.data() + body, csz)) return false;
@@ -2187,6 +2190,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     /* the start is over; also when the program's source raised or the thread ended in it */
     static void start_over_unwind(void *self)
     {
+        if (!self) return;
         GenericSourceReader *r = static_cast<GenericSourceReader *>(self);
         tt::PlainLock sl(r->start_lock_);
         r->starting_ = false;
