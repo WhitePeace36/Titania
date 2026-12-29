@@ -6176,7 +6176,9 @@ static bool load_installer_entry(const std::string &spec, const char *default_en
         entry = spec.substr(comma + 1);
     }
     while (!dll.empty() && (dll.back() == ' ' || dll.back() == '\t')) dll.pop_back();
-    while (!entry.empty() && (entry.front() == ' ' || entry.front() == '\t')) entry.erase(entry.begin());
+    size_t epos = entry.find_first_not_of(" \t");
+    if (epos == std::string::npos) entry.clear();
+    else if (epos > 0) entry.erase(0, epos);
     while (!entry.empty() && (entry.back() == ' ' || entry.back() == '\t')) entry.pop_back();
     if (dll.empty()) return false;
     if (entry.empty()) entry = default_entry;

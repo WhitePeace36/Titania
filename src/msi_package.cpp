@@ -2907,8 +2907,8 @@ static void registry_value(const ustr &v, DWORD &type, std::vector<uint8_t> &dat
     if (v.find(u'\0') != ustr::npos) {
         /* [~]: REG_MULTI_SZ; leading/trailing separators only mark append/prepend */
         type = 7;
-        ustr s = v;
-        while (!s.empty() && s[0] == u'\0') s.erase(0, 1);
+        size_t off = v.find_first_not_of(u'\0');
+        ustr s = (off == ustr::npos) ? ustr() : v.substr(off);
         while (!s.empty() && s.back() == u'\0') s.pop_back();
         s += u'\0'; s += u'\0';
         const uint8_t *b = (const uint8_t *)s.c_str();

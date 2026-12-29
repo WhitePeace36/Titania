@@ -394,7 +394,9 @@ static void media_sources(HKEY_ root, const ustr &key, std::vector<std::pair<cha
     if (!reg_key_exists(root, key)) return;
     ustr rel;
     reg_get_str(root, key, u"MediaPackage", rel);
-    while (!rel.empty() && rel[0] == u'\\') rel.erase(0, 1);
+    size_t off = rel.find_first_not_of(u'\\');
+    if (off == ustr::npos) rel.clear();
+    else if (off > 0) rel.erase(0, off);
     std::vector<ustr> labels;
     for (auto &v : reg_values(root, key)) {
         ustr d;
@@ -4751,7 +4753,9 @@ static UINT apply_multiple(const ustr *list, const ustr *product, const ustr &pr
         if (b == ustr::npos) b = list->size();
         ustr x = list->substr(a, b - a);
         if (x.empty()) { if (b < list->size() || paths.empty()) return ERROR_PATH_NOT_FOUND; break; }
-        while (!x.empty() && x[0] == u' ') x.erase(0, 1);
+        size_t off = x.find_first_not_of(u' ');
+        if (off == ustr::npos) x.clear();
+        else if (off > 0) x.erase(0, off);
         while (!x.empty() && x.back() == u' ') x.pop_back();
         if (x.empty()) return E_PATCH_PACKAGE_OPEN_FAILED;
         ustr full = win_full_path(x);

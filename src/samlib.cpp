@@ -607,8 +607,9 @@ static bool lookup_handle_locked(SamState &st, HANDLE h, SamHandleEntry &out)
 static bool is_local_server_name(const std::u16string &name)
 {
     if (name.empty()) return true;
-    std::u16string s = name;
-    while (s.size() >= 2 && s[0] == u'\\' && s[1] == u'\\') s.erase(0, 2);
+    size_t off = 0;
+    while (off + 2 <= name.size() && name[off] == u'\\' && name[off + 1] == u'\\') off += 2;
+    std::u16string s = name.substr(off);
     if (s.empty() || s == u"." || u16_ieq(s, u"localhost") || s == u"127.0.0.1") return true;
     std::u16string comp = tt_utf8_to_u16(tt_fp::computer_name());
     if (!comp.empty() && u16_ieq(s, comp)) return true;

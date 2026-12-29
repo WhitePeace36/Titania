@@ -2775,8 +2775,8 @@ WINAPI HANDLE tt_SfcConnectToServer(const WCHAR *server)
             DWORD cn = 64;
             ustr loc;
             if (k32<BOOL (WINAPI *)(WCHAR *, DWORD *)>("GetComputerNameW")(comp, &cn)) loc = wz(comp);
-            ustr stripped = s;
-            while (!stripped.empty() && stripped[0] == u'\\') stripped.erase(stripped.begin());
+            size_t off = s.find_first_not_of(u'\\');
+            ustr stripped = (off == ustr::npos) ? ustr() : s.substr(off);
             if (!ieq(stripped, loc) && !ieq(stripped, u"localhost") && stripped != u".") {
                 tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */);
                 return nullptr;

@@ -20955,3 +20955,12 @@ src/p4_tail_w1.cpp                    ^test_h33_p1_eintr_sat_sc_1440\b
 src/proclist.cpp                      ^test_h33_p1_eintr_sat_sc_1440\b
 src/steam.cpp                         ^test_h33_p1_eintr_sat_sc_1440\b
 tests/test_h33_p1_eintr_sat_sc_1440.c ^test_h33_p1_eintr_sat_sc_1440\b
+# test_h33_p3_sc12_cfg_assoc_1440: Bug Hunt 33 P3 Wave 11 (H33-SC-12 O(N) leading-char stripping + H20-S5-34-DISCONNECT & H11W-18 pins)
+src/advpack.cpp                       ^test_h33_p3_sc12_cfg_assoc_1440\b
+src/devenum.cpp                       ^test_h33_p3_sc12_cfg_assoc_1440\b
+src/cfgmgr32_ext.cpp                  ^test_h33_p3_sc12_cfg_assoc_1440\b
+src/msi_package.cpp                   ^test_h33_p3_sc12_cfg_assoc_1440\b
+src/msi_product.cpp                   ^test_h33_p3_sc12_cfg_assoc_1440\b
+src/samlib.cpp                        ^test_h33_p3_sc12_cfg_assoc_1440\b
+src/shlwapi_assoc.cpp                 ^test_h33_p3_sc12_cfg_assoc_1440\b
+tests/test_h33_p3_sc12_cfg_assoc_1440.c ^test_h33_p3_sc12_cfg_assoc_1440\b

@@ -243,10 +243,13 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
                 while (!v && i <= def.size()) {
                     size_t j = def.find(',', i);
                     if (j == wstr::npos) j = def.size();
-                    wstr one = def.substr(i, j - i);
-                    while (!one.empty() && one[0] == ' ') one.erase(0, 1);
-                    while (!one.empty() && one.back() == ' ') one.pop_back();
-                    if (!one.empty()) v = open_key(shell, one.c_str());
+                    size_t s = i, e = j;
+                    while (s < e && def[s] == ' ') s++;
+                    while (e > s && def[e - 1] == ' ') e--;
+                    if (s < e) {
+                        wstr one = def.substr(s, e - s);
+                        v = open_key(shell, one.c_str());
+                    }
                     i = j + 1;
                 }
             }
