@@ -554,16 +554,31 @@ bool rect_win(GpPointF a, GpPointF b, INT win[4])
     win[1] = std::max((INT)RGN_INF_MIN, pix(std::min(a.Y, b.Y))); win[3] = std::min((INT)RGN_INF_MAX, pix(std::max(a.Y, b.Y)));
     return win[0] < win[2] && win[1] < win[3];
 }
+struct GuestBuf {
+    BYTE sbuf[2048];
+    BYTE *heap = nullptr;
+    BYTE *p = nullptr;
+    bool alloc(size_t n) {
+        if (n <= sizeof(sbuf)) { p = sbuf; return true; }
+        heap = static_cast<BYTE *>(tt_heap_alloc(n, false));
+        p = heap;
+        return heap != nullptr;
+    }
+    ~GuestBuf() { if (heap) tt_heap_free(heap); }
+    GuestBuf() = default;
+    GuestBuf(const GuestBuf &) = delete;
+    GuestBuf &operator=(const GuestBuf &) = delete;
+};
 RTree from_hrgn(HANDLE h, GpStatus *st)
 {
     const RgnApi &f = rgn_api();
     DWORD size = f.GetRegionData ? f.GetRegionData(h, 0, nullptr) : 0;
     if (size < sizeof(RgnHdr)) { *st = InvalidParameter; return nullptr; }
-    if ((size_t)size > std::vector<BYTE>().max_size() || !tt::try_alloc_probe(size)) { *st = OutOfMemory; return nullptr; }
-    std::vector<BYTE> buf(size);
-    if (f.GetRegionData(h, size, buf.data()) != size) { *st = InvalidParameter; return nullptr; }
+    GuestBuf buf;
+    if (!buf.alloc(size)) { *st = OutOfMemory; return nullptr; }
+    if (f.GetRegionData(h, size, buf.p) != size) { *st = InvalidParameter; return nullptr; }
     RgnHdr hdr;
-    memcpy(&hdr, buf.data(), sizeof hdr);
+    memcpy(&hdr, buf.p, sizeof hdr);
     size_t rects_bytes = 0, total_hdr = 0;
     if (hdr.dwSize < sizeof hdr ||
         !tt::checked_mul((size_t)hdr.nCount, sizeof(RECT_), &rects_bytes) ||
@@ -576,7 +591,7 @@ RTree from_hrgn(HANDLE h, GpStatus *st)
     if (!hdr.nCount) {
         res = rn_empty();
     } else {
-        const BYTE *rp = buf.data() + hdr.dwSize;
+        const BYTE *rp = buf.p + hdr.dwSize;
         GpPath p;   /* a path of its rectangles, also for one (Windows: GdipGetRegionData gives RegionDataPath, flags 0x6000) */
         p.fill = FillModeWinding;
         size_t npts = 0, pts_bytes = 0, need_bytes = 0;
@@ -1174,11 +1189,10 @@ static WINAPI GpStatus tt_GdipGetRegionHRgn(GpRegion *r, GpGraphics *g, HANDLE *
                 !tt::checked_add(sizeof(RgnHdr), rbytes, &total_bytes) ||
                 total_bytes > UINT32_MAX)
                 return OutOfMemory;
-            std::vector<BYTE> buf;
-            if (!tt::try_vec_grow(buf, total_bytes)) return OutOfMemory;
-            buf.resize(total_bytes);
+            GuestBuf buf;
+            if (!buf.alloc(total_bytes)) return OutOfMemory;
             RECT_ bound = { 0, 0, 0, 0 };
-            BYTE *dst = buf.data() + sizeof(RgnHdr);
+            BYTE *dst = buf.p + sizeof(RgnHdr);
             bool first = true;
             for (const Bands::Band &bd : b.b)
                 for (UINT i = 0; i < bd.n; i++) {
@@ -1189,9 +1203,9 @@ static WINAPI GpStatus tt_GdipGetRegionHRgn(GpRegion *r, GpGraphics *g, HANDLE *
                     dst += sizeof(rc);
                 }
             RgnHdr hdr = { sizeof(RgnHdr), 1 /* RDH_RECTANGLES */, (DWORD)nrects, (DWORD)rbytes, bound };
-            memcpy(buf.data(), &hdr, sizeof hdr);
+            memcpy(buf.p, &hdr, sizeof hdr);
             const RgnApi &f = rgn_api();
-            h = f.ExtCreateRegion ? f.ExtCreateRegion(nullptr, (DWORD)total_bytes, buf.data()) : nullptr;
+            h = f.ExtCreateRegion ? f.ExtCreateRegion(nullptr, (DWORD)total_bytes, buf.p) : nullptr;
             if (!h) return OutOfMemory;
         }
     }

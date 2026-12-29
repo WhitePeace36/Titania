@@ -281,6 +281,41 @@ struct SelfPin {
     SelfPin(const SelfPin &) = delete;
     SelfPin &operator=(const SelfPin &) = delete;
 };
+static void pv_detach_clear(PROPVARIANT *v)
+{
+    if (!v || v->vt == VT_EMPTY) return;
+    PROPVARIANT tmp = *v;
+    memset(v, 0, sizeof(*v));
+    wic_pv_clear(&tmp);
+}
+static void pv_free_cb(void *x)
+{
+    if (!x) return;
+    PROPVARIANT tmp = *(PROPVARIANT *)x;
+    memset(x, 0, sizeof(PROPVARIANT));
+    tt_heap_free(x);
+    wic_pv_clear(&tmp);
+}
+struct BoxedU16 {
+    std::u16string *p;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit BoxedU16(std::u16string *s)
+        : p(s), undo(s, [](void *x) { if (x) delete static_cast<std::u16string *>(x); }) {}
+    __attribute__((always_inline)) ~BoxedU16() { undo.end(); delete p; }
+    BoxedU16(const BoxedU16 &) = delete;
+    BoxedU16 &operator=(const BoxedU16 &) = delete;
+};
+static std::u16string *snapshot_wstr_box(const WCHAR *w, size_t nlen, HRESULT *err)
+{
+    size_t bytes = 0;
+    if (nlen && !tt::checked_mul(nlen, sizeof(WCHAR), &bytes)) { *err = E_OUTOFMEMORY; return nullptr; }
+    if (bytes && !tt::try_alloc_probe(bytes + 32)) { *err = E_OUTOFMEMORY; return nullptr; }
+    auto *s = new (std::nothrow) std::u16string(nlen, u'\0');
+    if (!s) { *err = E_OUTOFMEMORY; return nullptr; }
+    if (nlen && !tt_peek_copy(&(*s)[0], w, bytes)) { delete s; *err = E_INVALIDARG; return nullptr; }
+    *err = S_OK;
+    return s;
+}
 struct StreamBox {
     std::atomic<uint32_t> refs{1};
     IStream_ *s;
@@ -1839,7 +1874,7 @@ struct QElem {
     QElem() = default;
     QElem(const QElem &) = delete;
     QElem &operator=(const QElem &) = delete;
-    void clear() { wic_pv_clear(&schema); wic_pv_clear(&id); }
+    void clear() { pv_detach_clear(&schema); pv_detach_clear(&id); }
     void reset() {
         clear();
         index = 0; has_index = false; wildcard = false;
@@ -2188,8 +2223,8 @@ public:
     }
     static HRESULT commit_pv(PROPVARIANT *out, PROPVARIANT &v)
     {
-        if (!out) { wic_pv_clear(&v); return S_OK; }
-        if (!tt_poke_copy(out, &v, sizeof(v))) { wic_pv_clear(&v); return E_INVALIDARG; }
+        if (!out) { pv_detach_clear(&v); return S_OK; }
+        if (!tt_poke_copy(out, &v, sizeof(v))) { pv_detach_clear(&v); return E_INVALIDARG; }
         memset(&v, 0, sizeof(v));
         return S_OK;
     }
@@ -2198,9 +2233,13 @@ public:
         size_t wlen = 0;
         if (!wname || !tt_safe_cwcsnlen(wname, 32768, &wlen)) return E_INVALIDARG;
         if (out && !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        SelfPin self_pin(static_cast<IWICMetadataQueryReader_ *>(this));
-        const char16_t *p = (const char16_t *)wname;
+        HRESULT snap_hr = S_OK;
+        std::u16string *qs = snapshot_wstr_box(wname, wlen, &snap_hr);
+        if (!qs) return snap_hr;
+        BoxedU16 qbox(qs);
+        const char16_t *p = qbox.p->c_str();
         if (*p != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
+        SelfPin self_pin(static_cast<IWICMetadataQueryReader_ *>(this));
         tt::CallRefs refs;
         IWICMetadataReader_ *cur = nullptr;
         if (nested && !blocks.empty()) {
@@ -2211,34 +2250,42 @@ public:
         if (p[1] == 0) {
             if (!cur) return WINCODEC_ERR_INVALIDQUERYREQUEST;
             PROPVARIANT es = {}, eid = {};
-            auto *pv = new (std::nothrow) PROPVARIANT{};
+            auto *pv = (PROPVARIANT *)tt_heap_alloc(sizeof(PROPVARIANT), true);
             if (!pv) return E_OUTOFMEMORY;
-            tt::UnwindUndo pv_undo(pv, [](void *x) { wic_pv_clear((PROPVARIANT *)x); delete (PROPVARIANT *)x; });
+            tt::UnwindUndo pv_undo(pv, pv_free_cb);
             HRESULT hr;
             { tt::AppCall app; hr = cur->GetValue(&es, &eid, pv); }
             refs.undo(cur);
             HRESULT res = FAILED(hr) ? hr : commit_pv(out, *pv);
+            pv_detach_clear(pv);
             pv_undo.end();
-            wic_pv_clear(pv);
-            delete pv;
+            tt_heap_free(pv);
             return res;
         }
         struct QueryState {
             std::u16string loc, raw_seg;
             QElem e;
             std::vector<IWICMetadataReader_ *> roots;
-            PROPVARIANT qid = {}, sc = {}, v = {};
-            ~QueryState() {
-                wic_pv_clear(&v);
-                wic_pv_clear(&sc);
-                wic_pv_clear(&qid);
-                release_all(roots);
+            PROPVARIANT *gpv = nullptr;   /* [0]=sc, [1]=qid/id, [2]=v (< 2 GiB guest heap) */
+            void drain() {
+                if (gpv) {
+                    pv_detach_clear(&gpv[2]);
+                    pv_detach_clear(&gpv[0]);
+                    pv_detach_clear(&gpv[1]);
+                }
                 e.clear();
+                release_all(roots);
+            }
+            ~QueryState() {
+                drain();
+                if (gpv) { tt_heap_free(gpv); gpv = nullptr; }
             }
         };
         auto *st = new (std::nothrow) QueryState();
         if (!st) return E_OUTOFMEMORY;
-        tt::UnwindUndo st_undo(st, [](void *x) { delete static_cast<QueryState *>(x); });
+        st->gpv = (PROPVARIANT *)tt_heap_alloc(3 * sizeof(PROPVARIANT), true);
+        if (!st->gpv) { delete st; return E_OUTOFMEMORY; }
+        tt::UnwindUndo st_undo(st, [](void *x) { if (x) delete static_cast<QueryState *>(x); });
         if (nested) st->loc = location;
         HRESULT result = WINCODEC_ERR_INVALIDQUERYREQUEST;
         while (*p == '/') {
@@ -2253,21 +2300,21 @@ public:
             if (!cur) {
                 snapshot_root_blocks(st->roots);
                 if (st->e.wildcard) {
-                    wic_pv_clear(&st->qid);
-                    if (st->e.is_id) (void)wic_pv_copy(&st->qid, &st->e.id);
-                    else st->qid = wic_pv_wstr((const WCHAR *)st->e.name.c_str());
+                    pv_detach_clear(&st->gpv[1]);
+                    if (st->e.is_id) (void)wic_pv_copy(&st->gpv[1], &st->e.id);
+                    else st->gpv[1] = wic_pv_wstr((const WCHAR *)st->e.name.c_str());
                     HRESULT last_hr = WINCODEC_ERR_PROPERTYNOTFOUND;
                     bool found = false;
                     for (auto *r : st->roots) {
-                        wic_pv_clear(&st->sc);
-                        wic_pv_clear(&st->v);
-                        st->sc = resolve_schema(r, st->e);
+                        pv_detach_clear(&st->gpv[0]);
+                        pv_detach_clear(&st->gpv[2]);
+                        st->gpv[0] = resolve_schema(r, st->e);
                         HRESULT ghr;
-                        { tt::AppCall app; ghr = r->GetValue(&st->sc, &st->qid, &st->v); }
-                        wic_pv_clear(&st->sc);
+                        { tt::AppCall app; ghr = r->GetValue(&st->gpv[0], &st->gpv[1], &st->gpv[2]); }
+                        pv_detach_clear(&st->gpv[0]);
                         if (SUCCEEDED(ghr)) {
                             found = true;
-                            IWICMetadataReader_ *c = as_reader(st->v);
+                            IWICMetadataReader_ *c = as_reader(st->gpv[2]);
                             if (c) refs.hold(c, com_release_cb);
                             if (last) {
                                 if (c) {
@@ -2275,26 +2322,26 @@ public:
                                         st->loc += u"/";
                                         st->loc += st->raw_seg;
                                         tt::IUnknown *obj = as_writer ? make_nested_query_writer(c, st->loc) : (tt::IUnknown *)make_nested(c, st->loc);
-                                        if (!obj) { refs.undo(c); wic_pv_clear(&st->v); last_hr = E_OUTOFMEMORY; break; }
+                                        if (!obj) { refs.undo(c); pv_detach_clear(&st->gpv[2]); last_hr = E_OUTOFMEMORY; break; }
                                         PROPVARIANT uv = wic_pv_unknown(obj);
                                         last_hr = commit_pv(out, uv);
                                     } else last_hr = S_OK;
-                                    refs.undo(c); wic_pv_clear(&st->v);
-                                } else last_hr = commit_pv(out, st->v);
+                                    refs.undo(c); pv_detach_clear(&st->gpv[2]);
+                                } else last_hr = commit_pv(out, st->gpv[2]);
                             } else if (c) {
-                                wic_pv_clear(&st->v);
+                                pv_detach_clear(&st->gpv[2]);
                                 st->loc += u"/";
                                 st->loc += st->raw_seg;
                                 cur = c;
                                 last_hr = S_OK;
                             } else {
-                                wic_pv_clear(&st->v);
+                                pv_detach_clear(&st->gpv[2]);
                                 last_hr = WINCODEC_ERR_PROPERTYNOTFOUND;
                             }
                             break;
                         }
                     }
-                    wic_pv_clear(&st->qid);
+                    pv_detach_clear(&st->gpv[1]);
                     release_all(st->roots);
                     st->e.clear();
                     result = last_hr;
@@ -2331,14 +2378,14 @@ public:
                 if (is_short) {
                     PROPVARIANT es = {}, cid = {};
                     cid.vt = VT_CLSID; cid.puuid = &sg;
-                    wic_pv_clear(&st->v);
+                    pv_detach_clear(&st->gpv[2]);
                     HRESULT ghr;
-                    { tt::AppCall app; ghr = cur->GetValue(&es, &cid, &st->v); }
+                    { tt::AppCall app; ghr = cur->GetValue(&es, &cid, &st->gpv[2]); }
                     if (SUCCEEDED(ghr)) {
-                        IWICMetadataReader_ *c = as_reader(st->v);
+                        IWICMetadataReader_ *c = as_reader(st->gpv[2]);
                         if (c) {
                             refs.hold(c, com_release_cb);
-                            wic_pv_clear(&st->v);
+                            pv_detach_clear(&st->gpv[2]);
                             st->loc += u"/";
                             st->loc += st->raw_seg;
                             refs.undo(cur);
@@ -2355,21 +2402,25 @@ public:
                             }
                             continue;
                         }
-                        wic_pv_clear(&st->v);
+                        pv_detach_clear(&st->gpv[2]);
                     }
                 }
                 st->e.id = wic_pv_wstr((const WCHAR *)st->e.name.c_str());
             } else if (st->e.has_index) {
                 st->e.clear(); result = E_INVALIDARG; break;
             }
-            wic_pv_clear(&st->sc);
-            wic_pv_clear(&st->v);
-            st->sc = resolve_schema(cur, st->e);
-            { tt::AppCall app; hr = cur->GetValue(&st->sc, &st->e.id, &st->v); }
-            wic_pv_clear(&st->sc);
+            pv_detach_clear(&st->gpv[0]);
+            pv_detach_clear(&st->gpv[1]);
+            pv_detach_clear(&st->gpv[2]);
+            st->gpv[1] = st->e.id;
+            memset(&st->e.id, 0, sizeof(st->e.id));
+            st->gpv[0] = resolve_schema(cur, st->e);
+            { tt::AppCall app; hr = cur->GetValue(&st->gpv[0], &st->gpv[1], &st->gpv[2]); }
+            pv_detach_clear(&st->gpv[0]);
+            pv_detach_clear(&st->gpv[1]);
             st->e.clear();
             if (FAILED(hr)) { result = hr; break; }
-            IWICMetadataReader_ *c = as_reader(st->v);
+            IWICMetadataReader_ *c = as_reader(st->gpv[2]);
             if (c) refs.hold(c, com_release_cb);
             if (last) {
                 if (c) {
@@ -2377,22 +2428,23 @@ public:
                         st->loc += u"/";
                         st->loc += st->raw_seg;
                         tt::IUnknown *obj = as_writer ? make_nested_query_writer(c, st->loc) : (tt::IUnknown *)make_nested(c, st->loc);
-                        if (!obj) { refs.undo(c); wic_pv_clear(&st->v); result = E_OUTOFMEMORY; break; }
+                        if (!obj) { refs.undo(c); pv_detach_clear(&st->gpv[2]); result = E_OUTOFMEMORY; break; }
                         PROPVARIANT uv = wic_pv_unknown(obj);
                         result = commit_pv(out, uv);
                     } else result = S_OK;
                     refs.undo(c);
-                    wic_pv_clear(&st->v);
-                } else result = commit_pv(out, st->v);
+                    pv_detach_clear(&st->gpv[2]);
+                } else result = commit_pv(out, st->gpv[2]);
                 break;
             }
-            if (!c) { wic_pv_clear(&st->v); result = WINCODEC_ERR_PROPERTYNOTFOUND; break; }
-            wic_pv_clear(&st->v);
+            if (!c) { pv_detach_clear(&st->gpv[2]); result = WINCODEC_ERR_PROPERTYNOTFOUND; break; }
+            pv_detach_clear(&st->gpv[2]);
             st->loc += u"/";
             st->loc += st->raw_seg;
             refs.undo(cur);
             cur = c;   /* adopts as_reader's reference (tracked in refs) */
         }
+        st->drain();
         st_undo.end();
         delete st;
         if (cur) refs.undo(cur);
@@ -2401,24 +2453,32 @@ public:
     HRESULT WINAPI GetEnumerator(IEnumString_ **e) override
     {
         if (!e || !tt_mem_writable(e, sizeof(*e))) return E_INVALIDARG;
-        *e = nullptr;
+        if (!tt_poke(e, (IEnumString_ *)nullptr)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICMetadataQueryReader_ *>(this));
         EnumStrings *en = new (std::nothrow) EnumStrings();
-        if (!en) { *e = nullptr; return E_OUTOFMEMORY; }
-        tt::UnwindUndo en_undo(en, [](void *p) { ((EnumStrings *)p)->Release(); });
+        if (!en) return E_OUTOFMEMORY;
+        tt::UnwindUndo en_undo(en, [](void *p) { if (p) ((EnumStrings *)p)->Release(); });
         struct EnumState {
             std::vector<IWICMetadataReader_ *> roots;
             std::vector<std::pair<GUID, int>> seen;
-            PROPVARIANT id = {}, v = {};
-            ~EnumState() {
-                wic_pv_clear(&id);
-                wic_pv_clear(&v);
+            PROPVARIANT *gpv = nullptr;   /* [0]=id, [1]=v (< 2 GiB guest heap) */
+            void drain() {
+                if (gpv) {
+                    pv_detach_clear(&gpv[0]);
+                    pv_detach_clear(&gpv[1]);
+                }
                 release_all(roots);
+            }
+            ~EnumState() {
+                drain();
+                if (gpv) { tt_heap_free(gpv); gpv = nullptr; }
             }
         };
         auto *st = new (std::nothrow) EnumState();
         if (!st) { en_undo.end(); en->Release(); return E_OUTOFMEMORY; }
-        tt::UnwindUndo st_undo(st, [](void *p) { delete static_cast<EnumState *>(p); });
+        st->gpv = (PROPVARIANT *)tt_heap_alloc(2 * sizeof(PROPVARIANT), true);
+        if (!st->gpv) { delete st; en_undo.end(); en->Release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo st_undo(st, [](void *p) { if (p) delete static_cast<EnumState *>(p); });
         if (!nested) {
             snapshot_root_blocks(st->roots);
             for (auto *b : st->roots) {
@@ -2448,24 +2508,26 @@ public:
             { tt::AppCall app; chr = r->GetCount(&n); }
             if (SUCCEEDED(chr)) {
                 if (!wic_meta_count_ok(n, sizeof(ItemRef))) {
+                    st->drain();
                     st_undo.end(); delete st;
                     en_undo.end(); en->Release();
                     (void)tt_poke(e, (IEnumString_ *)nullptr);
                     return E_OUTOFMEMORY;
                 }
                 for (UINT i = 0; i < n; i++) {
-                    wic_pv_clear(&st->id);
-                    wic_pv_clear(&st->v);
+                    pv_detach_clear(&st->gpv[0]);
+                    pv_detach_clear(&st->gpv[1]);
                     HRESULT vhr;
-                    { tt::AppCall app; vhr = r->GetValueByIndex(i, nullptr, &st->id, &st->v); }
+                    { tt::AppCall app; vhr = r->GetValueByIndex(i, nullptr, &st->gpv[0], &st->gpv[1]); }
                     if (vhr != S_OK) continue;
                     size_t en_need = 0;
                     if (tt::checked_add(en->s.size(), (size_t)1, &en_need) && tt::try_vec_grow(en->s, en_need))
-                        en->s.push_back(u"/" + id_to_query(st->id));
-                    wic_pv_clear(&st->id); wic_pv_clear(&st->v);
+                        en->s.push_back(u"/" + id_to_query(st->gpv[0]));
+                    pv_detach_clear(&st->gpv[0]); pv_detach_clear(&st->gpv[1]);
                 }
             }
         }
+        st->drain();
         st_undo.end();
         delete st;
         en_undo.end();
@@ -2701,18 +2763,24 @@ public:
         HRESULT chr;
         { tt::AppCall app; chr = block_writer->GetCount(&cnt); }
         if (FAILED(chr) || !wic_meta_count_ok(cnt, sizeof(ItemRef))) return nullptr;
+        tt::CallRefs refs;
         int k = 0;
         for (UINT i = 0; i < cnt; i++) {
             IWICMetadataWriter_ *w = nullptr;
             HRESULT ghr;
             { tt::AppCall app; ghr = block_writer->GetWriterByIndex(i, &w); }
             if (SUCCEEDED(ghr) && w) {
+                refs.hold(w, QueryReader::com_release_cb);
                 if (tt_probe_com_slots(w, { 3, 5, 6, 7, 9, 11 })) {
                     GUID f = {};
                     { tt::AppCall app; w->GetMetadataFormat(&f); }
-                    if (f == fmt && k++ == idx) { if (out_idx) *out_idx = i; return w; }
+                    if (f == fmt && k++ == idx) {
+                        if (out_idx) *out_idx = i;
+                        refs.give(w);
+                        return w;
+                    }
                 }
-                tt::com_release_safe(w);
+                refs.undo(w);
             }
         }
         return nullptr;
@@ -2723,90 +2791,140 @@ public:
         HRESULT chr;
         { tt::AppCall app; chr = parent->GetCount(&cnt); }
         if (FAILED(chr) || !wic_meta_count_ok(cnt, sizeof(ItemRef))) return nullptr;
+        auto *iv = (PROPVARIANT *)tt_heap_alloc(sizeof(PROPVARIANT), true);
+        if (!iv) return nullptr;
+        tt::UnwindUndo iv_undo(iv, pv_free_cb);
+        tt::CallRefs refs;
+        IWICMetadataWriter_ *found = nullptr;
         int k = 0;
         for (UINT i = 0; i < cnt; i++) {
-            PROPVARIANT iv = {};
+            pv_detach_clear(iv);
             HRESULT vhr;
-            { tt::AppCall app; vhr = parent->GetValueByIndex(i, nullptr, nullptr, &iv); }
+            { tt::AppCall app; vhr = parent->GetValueByIndex(i, nullptr, nullptr, iv); }
             if (vhr == S_OK) {
-                if (IWICMetadataWriter_ *cw = as_writer(iv)) {
+                if (IWICMetadataWriter_ *cw = as_writer(*iv)) {
+                    refs.hold(cw, QueryReader::com_release_cb);
                     GUID cf = {};
                     { tt::AppCall app; cw->GetMetadataFormat(&cf); }
-                    if (cf == fmt && k++ == idx) { wic_pv_clear(&iv); return cw; }
-                    tt::com_release_safe(cw);
+                    if (cf == fmt && k++ == idx) {
+                        found = cw;
+                        break;
+                    }
+                    refs.undo(cw);
                 }
-                wic_pv_clear(&iv);
+                pv_detach_clear(iv);
             }
         }
-        return nullptr;
+        pv_detach_clear(iv);
+        iv_undo.end();
+        tt_heap_free(iv);
+        if (found) refs.give(found);
+        return found;
     }
+    /* Borrows initial cur (owned by caller's CallRefs); p points into caller's boxed host string. */
     static HRESULT walk_writer_path(IWICMetadataWriter_ *cur, const char16_t *p, const PROPVARIANT *v)
     {
         if (p[0] == '/' && p[1] == 0) {
             PROPVARIANT es = {}, eid = {};
             HRESULT hr;
             { tt::AppCall app; hr = v ? cur->SetValue(&es, &eid, v) : cur->RemoveValue(&es, &eid); }
-            tt::com_release_safe(cur);
             return hr;
         }
+        struct WalkState {
+            QElem se;
+            PROPVARIANT *gpv = nullptr;   /* [0]=sc, [1]=id (< 2 GiB guest heap) */
+            void drain() {
+                if (gpv) {
+                    pv_detach_clear(&gpv[0]);
+                    pv_detach_clear(&gpv[1]);
+                }
+                se.clear();
+            }
+            ~WalkState() {
+                drain();
+                if (gpv) { tt_heap_free(gpv); gpv = nullptr; }
+            }
+        };
+        auto *st = new (std::nothrow) WalkState();
+        if (!st) return E_OUTOFMEMORY;
+        st->gpv = (PROPVARIANT *)tt_heap_alloc(2 * sizeof(PROPVARIANT), true);
+        if (!st->gpv) { delete st; return E_OUTOFMEMORY; }
+        tt::UnwindUndo st_undo(st, [](void *x) { if (x) delete static_cast<WalkState *>(x); });
+        tt::CallRefs refs;
+        IWICMetadataWriter_ *owned_cur = nullptr;
+        HRESULT result = WINCODEC_ERR_INVALIDQUERYREQUEST;
         while (*p == '/') {
             p++;
-            QElem se;
-            HRESULT hr = parse_elem(p, se);
-            if (FAILED(hr)) { se.clear(); tt::com_release_safe(cur); return hr; }
-            if (*p && *p != '/') { se.clear(); tt::com_release_safe(cur); return WINCODEC_ERR_INVALIDQUERYREQUEST; }
+            st->se.reset();
+            HRESULT hr = parse_elem(p, st->se);
+            if (FAILED(hr)) { result = hr; break; }
+            if (*p && *p != '/') { result = WINCODEC_ERR_INVALIDQUERYREQUEST; break; }
             if (*p == '/') {
                 GUID cf = {};
                 IWICMetadataWriter_ *child = nullptr;
-                if (!se.is_id && wic_short_name_to_guid((const WCHAR *)se.name.c_str(), se.name.size(), &cf)) {
-                    child = find_child_writer(cur, cf, se.index);
-                    if (v && !child && se.index == 0) {
+                if (!st->se.is_id && wic_short_name_to_guid((const WCHAR *)st->se.name.c_str(), st->se.name.size(), &cf)) {
+                    child = find_child_writer(cur, cf, st->se.index);
+                    if (child) refs.hold(child, QueryReader::com_release_cb);
+                    if (v && !child && st->se.index == 0) {
                         hr = wic_create_metadata_writer(&cf, nullptr, 0, &child);
-                        if (SUCCEEDED(hr)) {
+                        if (SUCCEEDED(hr) && child) {
+                            refs.hold(child, QueryReader::com_release_cb);
                             PROPVARIANT empty_schema = {};
-                            PROPVARIANT id = wic_pv_wstr((const WCHAR *)se.name.c_str());
+                            pv_detach_clear(&st->gpv[1]);
+                            st->gpv[1] = wic_pv_wstr((const WCHAR *)st->se.name.c_str());
                             PROPVARIANT uv = {}; uv.vt = VT_UNKNOWN; uv.punkVal = child;
-                            { tt::AppCall app; hr = cur->SetValue(&empty_schema, &id, &uv); }
-                            wic_pv_clear(&id);
-                            if (FAILED(hr)) { tt::com_release_safe(child); child = nullptr; }
+                            { tt::AppCall app; hr = cur->SetValue(&empty_schema, &st->gpv[1], &uv); }
+                            pv_detach_clear(&st->gpv[1]);
+                            if (FAILED(hr)) { refs.undo(child); child = nullptr; }
                         }
                     }
                 }
-                se.clear();
-                if (!child) { tt::com_release_safe(cur); return FAILED(hr) ? hr : WINCODEC_ERR_PROPERTYNOTFOUND; }
-                tt::com_release_safe(cur);
+                st->se.clear();
+                if (!child) { result = FAILED(hr) ? hr : WINCODEC_ERR_PROPERTYNOTFOUND; break; }
+                if (owned_cur) refs.undo(owned_cur);
+                owned_cur = child;
                 cur = child;
                 continue;
             }
             PROPVARIANT empty_schema = {};
-            if (!v && !se.is_id && !se.has_schema) {
+            if (!v && !st->se.is_id && !st->se.has_schema) {
                 GUID cf = {};
-                if (wic_short_name_to_guid((const WCHAR *)se.name.c_str(), se.name.size(), &cf)) {
+                if (wic_short_name_to_guid((const WCHAR *)st->se.name.c_str(), st->se.name.size(), &cf)) {
                     PROPVARIANT cid = {}; cid.vt = VT_CLSID; cid.puuid = &cf;
                     { tt::AppCall app; hr = cur->RemoveValue(&empty_schema, &cid); }
-                    if (SUCCEEDED(hr)) { se.clear(); tt::com_release_safe(cur); return hr; }
+                    if (SUCCEEDED(hr)) { result = hr; break; }
                 }
             }
-            if (!se.is_id) se.id = wic_pv_wstr((const WCHAR *)se.name.c_str());
-            PROPVARIANT sc = QueryReader::resolve_schema(cur, se);
-            { tt::AppCall app; hr = v ? cur->SetValue(&sc, &se.id, v) : cur->RemoveValue(&sc, &se.id); }
-            wic_pv_clear(&sc);
-            se.clear();
-            tt::com_release_safe(cur);
-            return hr;
+            pv_detach_clear(&st->gpv[0]);
+            pv_detach_clear(&st->gpv[1]);
+            if (!st->se.is_id) st->gpv[1] = wic_pv_wstr((const WCHAR *)st->se.name.c_str());
+            else { st->gpv[1] = st->se.id; memset(&st->se.id, 0, sizeof(st->se.id)); }
+            st->gpv[0] = QueryReader::resolve_schema(cur, st->se);
+            { tt::AppCall app; hr = v ? cur->SetValue(&st->gpv[0], &st->gpv[1], v) : cur->RemoveValue(&st->gpv[0], &st->gpv[1]); }
+            result = hr;
+            break;
         }
-        tt::com_release_safe(cur);
-        return WINCODEC_ERR_INVALIDQUERYREQUEST;
+        st->drain();
+        st_undo.end();
+        delete st;
+        if (owned_cur) refs.undo(owned_cur);
+        return result;
     }
     HRESULT WINAPI SetMetadataByName(const WCHAR *name, const PROPVARIANT *v) override
     {
         size_t nlen = 0;
-        if (!name || !v || !tt_safe_cwcsnlen(name, 32768, &nlen) || !tt_mem_readable(v, sizeof(*v))) return E_INVALIDARG;
+        if (!name || !v || !tt_safe_cwcsnlen(name, 32768, &nlen)) return E_INVALIDARG;
+        PROPVARIANT v_snap = {};
+        if (!tt_peek_copy(&v_snap, v, sizeof(v_snap))) return E_INVALIDARG;
         if (nlen == 0) return (HRESULT)0x88982F92u; /* WINCODEC_ERR_INVALIDQUERYCHARACTER (Win11 26100 S140-OPEN-11) */
-        if (name[0] != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
+        HRESULT snap_hr = S_OK;
+        std::u16string *qs = snapshot_wstr_box(name, nlen, &snap_hr);
+        if (!qs) return snap_hr;
+        BoxedU16 qbox(qs);
+        if ((*qbox.p)[0] != u'/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
         SelfPin self_pin(static_cast<IWICMetadataQueryWriter_ *>(this));
         if (block_writer) {
-            const char16_t *p = (const char16_t *)name + 1;
+            const char16_t *p = qbox.p->c_str() + 1;
             QElem e;
             HRESULT hr = parse_elem(p, e);
             if (FAILED(hr)) { e.clear(); return hr; }
@@ -2816,6 +2934,7 @@ public:
                 e.clear();
                 return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
             }
+            int root_idx = e.index;
             e.clear();
             for (const char16_t *vp = p; *vp == '/'; ) {
                 vp++;
@@ -2830,43 +2949,46 @@ public:
                         return WINCODEC_ERR_PROPERTYNOTFOUND;
                 }
             }
+            tt::CallRefs refs;
             UINT match_idx = 0;
-            IWICMetadataWriter_ *cur = find_root_writer(root_fmt, e.index, &match_idx);
+            IWICMetadataWriter_ *cur = find_root_writer(root_fmt, root_idx, &match_idx);
+            if (cur) refs.hold(cur, QueryReader::com_release_cb);
             if (!*p) {
-                if (IWICMetadataWriter_ *nw = as_writer(*v)) {
+                if (IWICMetadataWriter_ *nw = as_writer(v_snap)) {
+                    refs.hold(nw, QueryReader::com_release_cb);
                     { tt::AppCall app; hr = cur ? block_writer->SetWriterByIndex(match_idx, nw) : block_writer->AddWriter(nw); }
-                    tt::com_release_safe(nw);
-                    if (cur) tt::com_release_safe(cur);
                     return hr;
                 }
                 if (!cur) {
-                    if (e.index != 0) return WINCODEC_ERR_PROPERTYNOTFOUND;
+                    if (root_idx != 0) return WINCODEC_ERR_PROPERTYNOTFOUND;
                     hr = wic_create_metadata_writer(&root_fmt, nullptr, 0, &cur);
                     if (FAILED(hr)) return hr;
+                    refs.hold(cur, QueryReader::com_release_cb);
                     { tt::AppCall app; hr = block_writer->AddWriter(cur); }
-                    cur->Release();
                     return hr;
                 }
-                tt::com_release_safe(cur);
                 return S_OK;
             }
             if (!cur) {
-                if (e.index != 0) return WINCODEC_ERR_PROPERTYNOTFOUND;
+                if (root_idx != 0) return WINCODEC_ERR_PROPERTYNOTFOUND;
                 hr = wic_create_metadata_writer(&root_fmt, nullptr, 0, &cur);
                 if (FAILED(hr)) return hr;
+                refs.hold(cur, QueryReader::com_release_cb);
                 { tt::AppCall app; hr = block_writer->AddWriter(cur); }
-                if (FAILED(hr)) { cur->Release(); return hr; }
+                if (FAILED(hr)) return hr;
             }
-            return walk_writer_path(cur, p, v);
+            return walk_writer_path(cur, p, &v_snap);
         }
         if (nested_reader) {
+            tt::CallRefs refs;
             IWICMetadataWriter_ *cur = nullptr;
             HRESULT qhr;
             { GUID iid_mw = IID_IWICMetadataWriter; tt::AppCall app; qhr = nested_reader->QueryInterface(iid_mw, (void **)&cur); }
             if (qhr != S_OK || !cur)
                 return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-            if (!tt_probe_com_slots(cur, { 3, 5, 6, 7, 9, 11 })) { tt::com_release_safe(cur); return E_INVALIDARG; }
-            return walk_writer_path(cur, (const char16_t *)name, v);
+            refs.hold(cur, QueryReader::com_release_cb);
+            if (!tt_probe_com_slots(cur, { 3, 5, 6, 7, 9, 11 })) return E_INVALIDARG;
+            return walk_writer_path(cur, qbox.p->c_str(), &v_snap);
         }
         if (container == GUID_ContainerFormatPng) {
             auto has_ci_prefix = [](const WCHAR *s, const char *p) {
@@ -2877,44 +2999,54 @@ public:
                 }
                 return true;
             };
-            if (has_ci_prefix(name, "/sRGB/")) {
-                if (v->vt != VT_UI1) return E_INVALIDARG;
-            } else if (has_ci_prefix(name, "/gAMA/")) {
-                if (v->vt != VT_UI4) return E_INVALIDARG;
-            } else if (has_ci_prefix(name, "/tEXt/")) {
-                if (v->vt != VT_LPSTR && v->vt != VT_LPWSTR && v->vt != VT_BSTR)
+            const WCHAR *qname = (const WCHAR *)qbox.p->c_str();
+            if (has_ci_prefix(qname, "/sRGB/")) {
+                if (v_snap.vt != VT_UI1) return E_INVALIDARG;
+            } else if (has_ci_prefix(qname, "/gAMA/")) {
+                if (v_snap.vt != VT_UI4) return E_INVALIDARG;
+            } else if (has_ci_prefix(qname, "/tEXt/")) {
+                if (v_snap.vt != VT_LPSTR && v_snap.vt != VT_LPWSTR && v_snap.vt != VT_BSTR)
                     return WINCODEC_ERR_UNEXPECTEDMETADATATYPE;
             }
         }
         PROPVARIANT c = {};
-        HRESULT hr = wic_pv_copy(&c, v);
+        HRESULT hr = wic_pv_copy(&c, &v_snap);
         if (FAILED(hr)) return hr;
-        std::u16string key(nlen, u'\0');
-        if (nlen && !tt_peek_copy(&key[0], name, nlen * sizeof(WCHAR))) {
-            wic_pv_clear(&c);
-            return E_INVALIDARG;
-        }
-        QwItem *ni = new (std::nothrow) QwItem(std::move(key), c);
+        QwItem *ni = new (std::nothrow) QwItem(std::move(*qbox.p), c);
         if (!ni) { wic_pv_clear(&c); return E_OUTOFMEMORY; }
         QwItem *old = nullptr;
+        bool oom = false;
         {
             tt::ScopedLock l(mu);
             for (auto *&i : items)
                 if (!wcsicmp_((const WCHAR *)i->key.c_str(), (const WCHAR *)ni->key.c_str())) {
                     old = i; i = ni; ni = nullptr; break;
                 }
-            if (ni) items.push_back(ni);
+            if (ni) {
+                size_t need = 0;
+                if (!tt::checked_add(items.size(), (size_t)1, &need) || !tt::try_vec_grow(items, need)) {
+                    oom = true;
+                } else {
+                    items.push_back(ni);
+                    ni = nullptr;
+                }
+            }
         }
         if (old) old->release();
+        if (oom) { ni->release(); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI RemoveMetadataByName(const WCHAR *name) override
     {
         size_t nlen = 0;
         if (!name || !tt_safe_cwcsnlen(name, 32768, &nlen)) return E_INVALIDARG;
+        HRESULT snap_hr = S_OK;
+        std::u16string *qs = snapshot_wstr_box(name, nlen, &snap_hr);
+        if (!qs) return snap_hr;
+        BoxedU16 qbox(qs);
         SelfPin self_pin(static_cast<IWICMetadataQueryWriter_ *>(this));
         if (block_writer) {
-            const char16_t *p = (const char16_t *)name;
+            const char16_t *p = qbox.p->c_str();
             if (*p != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
             p++;
             QElem e;
@@ -2926,30 +3058,34 @@ public:
                 e.clear();
                 return WINCODEC_ERR_PROPERTYNOTFOUND;
             }
+            int root_idx = e.index;
             e.clear();
+            tt::CallRefs refs;
             UINT match_idx = 0;
-            IWICMetadataWriter_ *cur = find_root_writer(root_fmt, e.index, &match_idx);
+            IWICMetadataWriter_ *cur = find_root_writer(root_fmt, root_idx, &match_idx);
             if (!cur) return WINCODEC_ERR_PROPERTYNOTFOUND;
-            if (!*p) { tt::com_release_safe(cur); tt::AppCall app; return block_writer->RemoveWriterByIndex(match_idx); }
+            refs.hold(cur, QueryReader::com_release_cb);
+            if (!*p) { refs.undo(cur); tt::AppCall app; return block_writer->RemoveWriterByIndex(match_idx); }
             return walk_writer_path(cur, p, nullptr);
         }
         if (nested_reader) {
-            const char16_t *p = (const char16_t *)name;
+            const char16_t *p = qbox.p->c_str();
             if (*p != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
+            tt::CallRefs refs;
             IWICMetadataWriter_ *cur = nullptr;
             HRESULT qhr;
             { GUID iid_mw = IID_IWICMetadataWriter; tt::AppCall app; qhr = nested_reader->QueryInterface(iid_mw, (void **)&cur); }
             if (qhr != S_OK || !cur)
                 return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-            if (!tt_probe_com_slots(cur, { 3, 5, 6, 7, 9, 11 })) { tt::com_release_safe(cur); return E_INVALIDARG; }
+            refs.hold(cur, QueryReader::com_release_cb);
+            if (!tt_probe_com_slots(cur, { 3, 5, 6, 7, 9, 11 })) return E_INVALIDARG;
             return walk_writer_path(cur, p, nullptr);
         }
-        std::u16string key((const char16_t *)name, nlen);
         QwItem *dead = nullptr;
         {
             tt::ScopedLock l(mu);
             for (size_t k = 0; k < items.size(); k++)
-                if (!wcsicmp_((const WCHAR *)items[k]->key.c_str(), (const WCHAR *)key.c_str())) {
+                if (!wcsicmp_((const WCHAR *)items[k]->key.c_str(), (const WCHAR *)qbox.p->c_str())) {
                     dead = items[k];
                     items.erase(items.begin() + k);
                     break;

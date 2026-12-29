@@ -84,6 +84,24 @@ std::u16string lower(const WCHAR *s, size_t n = (size_t)-1)
     for (size_t i = 0; i < n && s[i]; i++) r += (char16_t)(s[i] >= 'A' && s[i] <= 'Z' ? s[i] + 32 : s[i]);
     return r;
 }
+template <class T, size_t N>
+struct GuestStage {
+    T sbuf[N];
+    T *heap = nullptr;
+    T *p = nullptr;
+    bool alloc(size_t n) {
+        if (n <= N) { p = sbuf; return true; }
+        size_t bytes = 0;
+        if (!tt::checked_mul(n, sizeof(T), &bytes)) return false;
+        heap = static_cast<T *>(tt_heap_alloc(bytes, false));
+        p = heap;
+        return heap != nullptr;
+    }
+    ~GuestStage() { if (heap) tt_heap_free(heap); }
+    GuestStage() = default;
+    GuestStage(const GuestStage &) = delete;
+    GuestStage &operator=(const GuestStage &) = delete;
+};
 /* a DC with the family's font at em pixels (style: FontStyle bits) */
 struct FontDC {
     HDC dc = nullptr;
@@ -323,17 +341,53 @@ static WINAPI GpStatus tt_GdipDeletePrivateFontCollection(GpFontCollection **c)
     }
     const Gdi &g = gdi();
     for (HANDLE h : col->mem) g.RemoveFontMemResourceEx(h);
-    for (auto &f : col->files) g.RemoveFontResourceExW((const WCHAR *)f.c_str(), 0x10 /* FR_PRIVATE */, nullptr);
+    for (auto &f : col->files) {
+        GuestStage<WCHAR, 512> path;
+        if (path.alloc(f.size() + 1)) {
+            if (!f.empty()) memcpy(path.p, f.data(), f.size() * sizeof(WCHAR));
+            path.p[f.size()] = 0;
+            g.RemoveFontResourceExW(path.p, 0x10 /* FR_PRIVATE */, nullptr);
+        }
+    }
     delete col;
     *c = nullptr;
     return Ok;
 }
-static GpStatus add_font_bytes(GpFontCollection *c, const BYTE *p, size_t n)
+static bool prep_family_pairs(const std::vector<std::u16string> &names,
+                              std::vector<std::pair<std::u16string, std::u16string>> &pairs)
+{
+    if (!tt::try_vec_grow(pairs, names.size())) return false;
+    for (const auto &f : names) {
+        if (f.empty() || f[0] == u'@') continue;
+        pairs.emplace_back(lower((const WCHAR *)f.c_str()), f);
+    }
+    return true;
+}
+static GpStatus add_font_bytes(GpFontCollection *c, const BYTE *p, size_t n, const WCHAR *file_opt)
 {
     std::vector<std::u16string> names;
     if (!font_families(p, n, names)) return FileNotFound;   /* Windows: not a font it can load */
+    std::vector<std::pair<std::u16string, std::u16string>> pairs;
+    if (!prep_family_pairs(names, pairs)) return OutOfMemory;
+    std::u16string fcopy;
+    if (file_opt) {
+        size_t flen = 0;
+        if (!tt_safe_cwcsnlen(file_opt, 32768, &flen)) return InvalidParameter;
+        size_t fbytes = 0;
+        if (flen && (!tt::checked_mul(flen, sizeof(WCHAR), &fbytes) || !tt::try_alloc_probe(fbytes + 32))) return OutOfMemory;
+        fcopy.resize(flen);
+        if (flen && !tt_peek_copy(&fcopy[0], file_opt, fbytes)) return InvalidParameter;
+    }
+    size_t map_probe = 0;
+    if (!tt::checked_mul(pairs.size(), (size_t)256, &map_probe)) return OutOfMemory;
     tt::ScopedLock lk(c->mu);
-    for (auto &f : names) add_family(c, f);
+    if (map_probe && !tt::try_alloc_probe(map_probe)) return OutOfMemory;
+    if (file_opt) {
+        size_t need = 0;
+        if (!tt::checked_add(c->files.size(), (size_t)1, &need) || !tt::try_vec_grow(c->files, need)) return OutOfMemory;
+        c->files.push_back(std::move(fcopy));
+    }
+    for (auto &pr : pairs) c->families.try_emplace(std::move(pr.first), std::move(pr.second));
     return Ok;
 }
 static WINAPI GpStatus tt_GdipPrivateAddFontFile(GpFontCollection *c, const WCHAR *file)
@@ -343,35 +397,47 @@ static WINAPI GpStatus tt_GdipPrivateAddFontFile(GpFontCollection *c, const WCHA
     HANDLE h = g.CreateFileW(file, 0x80000000, 1, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(intptr_t)-1) return FileNotFound;
     int64_t size = 0;
-    std::unique_ptr<BYTE, decltype(&free)> data(nullptr, &free);   /* checked: a vector aborts on OOM (-fno-exceptions) */
+    GuestStage<BYTE, 2048> data;
     DWORD got = 0;
     bool ok = g.GetFileSizeEx(h, &size) && size > 0 && size < 0x40000000;
-    if (ok) data.reset((BYTE *)malloc((size_t)size));
-    if (ok && data) ok = g.ReadFile(h, data.get(), (DWORD)size, &got, nullptr) && got == (DWORD)size;
+    bool alloc_ok = ok && data.alloc((size_t)size);
+    if (alloc_ok) ok = g.ReadFile(h, data.p, (DWORD)size, &got, nullptr) && got == (DWORD)size;
     g.CloseHandle(h);
-    if (ok && !data) return OutOfMemory;
+    if (ok && !alloc_ok) return OutOfMemory;
     if (!ok) return FileNotFound;
     if (!g.AddFontResourceExW(file, 0x10 /* FR_PRIVATE */, nullptr)) return FileNotFound;
-    GpStatus st = add_font_bytes(c, data.get(), (size_t)size);
+    GpStatus st = add_font_bytes(c, data.p, (size_t)size, file);
     if (st != Ok) { g.RemoveFontResourceExW(file, 0x10, nullptr); return st; }
-    tt::ScopedLock lk(c->mu);
-    c->files.push_back(std::u16string((const char16_t *)file));
     return Ok;
 }
 static WINAPI GpStatus tt_GdipPrivateAddMemoryFont(GpFontCollection *c, const void *mem, INT len)
 {
     if (!c || !mem || len <= 0 || c->installed || !tt_mem_readable(mem, (size_t)len)) return InvalidParameter;
-    std::unique_ptr<BYTE, decltype(&free)> copy((BYTE *)malloc((size_t)len), &free);
-    if (!copy) return OutOfMemory;
-    memcpy(copy.get(), mem, (size_t)len);
+    GuestStage<BYTE, 2048> copy;
+    if (!copy.alloc((size_t)len)) return OutOfMemory;
+    if (!tt_peek_copy(copy.p, mem, (size_t)len)) return InvalidParameter;
     std::vector<std::u16string> names;
-    if (!font_families(copy.get(), (size_t)len, names)) return FileNotFound;
+    if (!font_families(copy.p, (size_t)len, names)) return FileNotFound;
+    std::vector<std::pair<std::u16string, std::u16string>> pairs;
+    if (!prep_family_pairs(names, pairs)) return OutOfMemory;
+    size_t map_probe = 0;
+    if (!tt::checked_mul(pairs.size(), (size_t)256, &map_probe)) return OutOfMemory;
     DWORD n = 0;
-    HANDLE h = gdi().AddFontMemResourceEx(copy.get(), (DWORD)len, nullptr, &n);
+    HANDLE h = gdi().AddFontMemResourceEx(copy.p, (DWORD)len, nullptr, &n);
     if (!h) return FileNotFound;
-    tt::ScopedLock lk(c->mu);
-    for (auto &f : names) add_family(c, f);
-    c->mem.push_back(h);
+    bool oom = false;
+    {
+        tt::ScopedLock lk(c->mu);
+        size_t need = 0;
+        if ((map_probe && !tt::try_alloc_probe(map_probe)) ||
+            !tt::checked_add(c->mem.size(), (size_t)1, &need) || !tt::try_vec_grow(c->mem, need)) {
+            oom = true;
+        } else {
+            for (auto &pr : pairs) c->families.try_emplace(std::move(pr.first), std::move(pr.second));
+            c->mem.push_back(h);
+        }
+    }
+    if (oom) { gdi().RemoveFontMemResourceEx(h); return OutOfMemory; }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetFontCollectionFamilyCount(GpFontCollection *c, INT *n)
@@ -601,7 +667,9 @@ REAL em_px(const GpGraphics *g, const GpFont *f, REAL *sx, REAL *sy)
 static WINAPI GpStatus tt_GdipMeasureCharacterRanges(GpGraphics *g, const WCHAR *s, INT n, const GpFont *font, const GpRectF *rect,
                                                      const GpStringFormat *fmt, INT count, GpRegion **regions)
 {
-    if (!g || !s || !font || !rect || !fmt || !regions || !tt_mem_readable(rect, sizeof(*rect))) return InvalidParameter;
+    if (!g || !s || !font || !rect || !fmt || !regions) return InvalidParameter;
+    GpRectF r_snap{};
+    if (!tt_peek_copy(&r_snap, rect, sizeof(r_snap))) return InvalidParameter;
     if (n == -1) {
         size_t slen = 0;
         if (!tt_safe_wcsnlen(s, (size_t)INT_MAX, &slen) || slen >= (size_t)INT_MAX) return InvalidParameter;
@@ -609,20 +677,40 @@ static WINAPI GpStatus tt_GdipMeasureCharacterRanges(GpGraphics *g, const WCHAR 
     }
     if (n < 0) return InvalidParameter;
     size_t sbytes = 0;
-    if (n && (!tt::checked_mul((size_t)n, sizeof(WCHAR), &sbytes) || !tt_mem_readable(s, sbytes))) return InvalidParameter;
+    if (n && !tt::checked_mul((size_t)n, sizeof(WCHAR), &sbytes)) return InvalidParameter;
+    GuestStage<WCHAR, 1024> sbuf;
+    if (n) {
+        if (!sbuf.alloc((size_t)n)) return OutOfMemory;
+        if (!tt_peek_copy(sbuf.p, s, sbytes)) return InvalidParameter;
+    }
+    WCHAR empty_w[1] = { 0 };
+    const WCHAR *sp = n ? sbuf.p : empty_w;
     GP_LOCK(g);
     if (!gp_obj_valid(font, GP_KIND_FONT) || !gp_obj_valid(fmt, GP_KIND_STRFMT)) return InvalidParameter;
-    if (count < (INT)fmt->ranges.size()) return InvalidParameter;
-    if (!fmt->ranges.empty() && !tt_mem_readable(regions, fmt->ranges.size() * sizeof(*regions))) return InvalidParameter;
+    const size_t nranges = fmt->ranges.size();
+    if (count < (INT)nranges) return InvalidParameter;
+    std::vector<GpRegion *> reg_ptrs;
+    if (nranges) {
+        size_t rbytes = 0;
+        if (!tt::checked_mul(nranges, sizeof(*regions), &rbytes)) return InvalidParameter;
+        if (!tt::try_vec_grow(reg_ptrs, nranges)) return OutOfMemory;
+        reg_ptrs.resize(nranges);
+        if (!tt_peek_copy(reg_ptrs.data(), regions, rbytes)) return InvalidParameter;
+        for (GpRegion *rp : reg_ptrs)
+            if (rp && !gp_obj_valid(rp, GP_KIND_REGION)) return InvalidParameter;
+    }
     bool noclip = (fmt->flags & 0x4000) != 0;
     bool vert = (fmt->flags & 0x2) != 0;
-    if (rect->Width < 0) return Ok;   /* Win11: negative width leaves output regions unchanged */
-    if (!noclip && (rect->Height < 0 || (rect->Width == 0 && rect->Height == 0))) {
-        for (size_t r = 0; r < fmt->ranges.size(); r++) {
-            int64_t f = fmt->ranges[r].first, l = fmt->ranges[r].second;
-            if (l < 0) { f += l; l = -l; }
-            if (f < 0 || f > (int64_t)n || l > (int64_t)n - f) return InvalidParameter;
-            if (regions[r]) regions[r]->t = rn_empty();
+    if (r_snap.Width < 0) return Ok;   /* Win11: negative width leaves output regions unchanged */
+    /* Pre-validate all character ranges before mutating any output region */
+    for (size_t r = 0; r < nranges; r++) {
+        int64_t f = fmt->ranges[r].first, l = fmt->ranges[r].second;
+        if (l < 0) { f += l; l = -l; }
+        if (f < 0 || f > (int64_t)n || l > (int64_t)n - f) return InvalidParameter;
+    }
+    if (!noclip && (r_snap.Height < 0 || (r_snap.Width == 0 && r_snap.Height == 0))) {
+        for (size_t r = 0; r < nranges; r++) {
+            if (reg_ptrs[r]) reg_ptrs[r]->t = rn_empty();
         }
         return Ok;
     }
@@ -639,21 +727,20 @@ static WINAPI GpStatus tt_GdipMeasureCharacterRanges(GpGraphics *g, const WCHAR 
         lineh = (REAL)tm.tmHeight;
     }
     REAL pad = fmt->typographic ? 0 : em / 6;
-    REAL lx = (vert ? rect->Y : rect->X) * sx, ly = (vert ? rect->X : rect->Y) * sy;
-    REAL lw = (vert ? rect->Height : rect->Width) * sx, lh = (vert ? rect->Width : rect->Height) * sy;
+    REAL lx = (vert ? r_snap.Y : r_snap.X) * sx, ly = (vert ? r_snap.X : r_snap.Y) * sy;
+    REAL lw = (vert ? r_snap.Height : r_snap.Width) * sx, lh = (vert ? r_snap.Width : r_snap.Height) * sy;
     bool wrap = lw > 0 && !(fmt->flags & 0x1000 /* NoWrap */);
     std::vector<Line> lines;
-    tt::guest_array<int, 256> adv((size_t)(n ? n : 1));
-    if (!adv.p) return OutOfMemory;
-    break_lines(fd.dc, s, n, std::max(lw - 2 * pad, 1.f), wrap, lines, adv.p);
+    GuestStage<int, 512> adv;
+    if (!adv.alloc((size_t)(n ? n : 1))) return OutOfMemory;
+    break_lines(fd.dc, sp, n, std::max(lw - 2 * pad, 1.f), wrap, lines, adv.p);
     REAL perp_pad = (vert && !fmt->typographic) ? em / 8 : 0;
     REAL total = lineh * lines.size() + perp_pad;
     REAL y0 = lh > 0 ? ly + (fmt->line_align == 1 ? (lh - total) / 2 : fmt->line_align == 2 ? lh - total : 0)
                      : ly - (fmt->line_align == 1 ? total / 2 : fmt->line_align == 2 ? total : 0);
-    for (size_t r = 0; r < fmt->ranges.size(); r++) {
+    for (size_t r = 0; r < nranges; r++) {
         int64_t f = fmt->ranges[r].first, l = fmt->ranges[r].second;
         if (l < 0) { f += l; l = -l; }
-        if (f < 0 || f > (int64_t)n || l > (int64_t)n - f) return InvalidParameter;   /* Windows: a range past the string */
         INT first = (INT)f, len = (INT)l;
         RTree t = rn_empty();
         for (size_t li = 0; li < lines.size() && len > 0; li++) {
@@ -682,7 +769,7 @@ static WINAPI GpStatus tt_GdipMeasureCharacterRanges(GpGraphics *g, const WCHAR 
                               : GpRectF{ (x + xa) / sx, top / sy, (xb - xa) / sx, (bot - top) / sy };
             t = rn_combine(t, rn_rect(rr.X, rr.Y, rr.Width, rr.Height), CombineModeUnion);
         }
-        if (regions[r]) regions[r]->t = t;
+        if (reg_ptrs[r]) reg_ptrs[r]->t = t;
     }
     return Ok;
 }
@@ -772,9 +859,9 @@ bool glyph_path(HDC dc, UINT ch, REAL ox, REAL oy, REAL k, GpPath &p)
     GLYPHMETRICS_ gm = {};
     DWORD sz = f.GetGlyphOutlineW(dc, ch, 2u /* GGO_NATIVE */ | 0x100u /* GGO_UNHINTED */, &gm, 0, nullptr, &id);
     if (sz == 0xffffffffu || !sz) return true;
-    std::unique_ptr<BYTE[], decltype(&free)> buf((BYTE *)malloc(sz), &free);
-    if (!buf) return false;
-    if (f.GetGlyphOutlineW(dc, ch, 2u | 0x100u, &gm, sz, buf.get(), &id) == 0xffffffffu) return true;
+    GuestStage<BYTE, 2048> buf;
+    if (!buf.alloc(sz)) return false;
+    if (f.GetGlyphOutlineW(dc, ch, 2u | 0x100u, &gm, sz, buf.p, &id) == 0xffffffffu) return true;
     auto fx = [](const BYTE *q) { int32_t v; memcpy(&v, q, 4); return v / 65536.f; };
     auto pt = [&](const BYTE *q) { return GpPointF{ ox + fx(q) * k, oy - fx(q + 4) * k }; };
     size_t max_pts = (size_t)(sz / 8u + 2u) * 3u;
@@ -787,28 +874,29 @@ bool glyph_path(HDC dc, UINT ch, REAL ox, REAL oy, REAL k, GpPath &p)
     p.types.reserve(need_t);
     size_t o = 0;
     while (o + 16 <= sz) {   /* TTPOLYGONHEADER: cb, dwType, pfxStart */
-        DWORD cb; memcpy(&cb, buf.get() + o, 4);
-        if (cb < 16 || o + cb > sz) break;
-        GpPointF start = pt(buf.get() + o + 8);
+        DWORD cb; memcpy(&cb, buf.p + o, 4);
+        if (cb < 16 || cb > sz - o) break;
+        size_t end = o + cb;
+        GpPointF start = pt(buf.p + o + 8);
         p.pts.push_back(start); p.types.push_back(PathPointTypeStart);
         GpPointF cur = start;
         size_t c = o + 16;
-        while (c + 4 <= o + cb) {
-            WORD type, cpfx; memcpy(&type, buf.get() + c, 2); memcpy(&cpfx, buf.get() + c + 2, 2);
-            const BYTE *q = buf.get() + c + 4;
-            if (c + 4 + 8 * (size_t)cpfx > o + cb) break;
+        while (c + 4 <= end) {
+            WORD type, cpfx; memcpy(&type, buf.p + c, 2); memcpy(&cpfx, buf.p + c + 2, 2);
+            const BYTE *q = buf.p + c + 4;
+            if ((size_t)cpfx > (end - c - 4) / 8u) break;
             if (type == 1 /* TT_PRIM_LINE */) {
                 for (WORD i = 0; i < cpfx; i++) { cur = pt(q + 8 * i); p.pts.push_back(cur); p.types.push_back(PathPointTypeLine); }
             } else if (type == 2 /* TT_PRIM_QSPLINE */) {
                 for (WORD i = 0; i + 1 < cpfx; i++) {
                     GpPointF ctl = pt(q + 8 * i), nxt = pt(q + 8 * (i + 1));
-                    GpPointF end = i + 2 < cpfx ? GpPointF{ (ctl.X + nxt.X) / 2, (ctl.Y + nxt.Y) / 2 } : nxt;
+                    GpPointF end_pt = i + 2 < cpfx ? GpPointF{ (ctl.X + nxt.X) / 2, (ctl.Y + nxt.Y) / 2 } : nxt;
                     /* a quadratic as a cubic */
                     p.pts.push_back(GpPointF{ cur.X + 2.f / 3 * (ctl.X - cur.X), cur.Y + 2.f / 3 * (ctl.Y - cur.Y) });
-                    p.pts.push_back(GpPointF{ end.X + 2.f / 3 * (ctl.X - end.X), end.Y + 2.f / 3 * (ctl.Y - end.Y) });
-                    p.pts.push_back(end);
+                    p.pts.push_back(GpPointF{ end_pt.X + 2.f / 3 * (ctl.X - end_pt.X), end_pt.Y + 2.f / 3 * (ctl.Y - end_pt.Y) });
+                    p.pts.push_back(end_pt);
                     for (int k3 = 0; k3 < 3; k3++) p.types.push_back(PathPointTypeBezier);
-                    cur = end;
+                    cur = end_pt;
                 }
             } else if (type == 3 /* TT_PRIM_CSPLINE */) {
                 for (WORD i = 0; i + 2 < cpfx; i += 3) {
@@ -827,7 +915,11 @@ bool glyph_path(HDC dc, UINT ch, REAL ox, REAL oy, REAL k, GpPath &p)
 static WINAPI GpStatus tt_GdipAddPathString(GpPath *path, const WCHAR *s, INT n, const GpFontFamily *fam, INT style, REAL em,
                                             const GpRectF *rect, const GpStringFormat *fmt)
 {
-    if (!path || !s || !fam || !rect || !tt_mem_readable(rect, sizeof(*rect))) return InvalidParameter;
+    if (!path || !s || !fam || !rect) return InvalidParameter;
+    if (!gp_obj_valid(path, GP_KIND_PATH) || !gp_obj_valid(fam, GP_KIND_FAMILY) ||
+        (fmt && !gp_obj_valid(fmt, GP_KIND_STRFMT))) return InvalidParameter;
+    GpRectF r_snap{};
+    if (!tt_peek_copy(&r_snap, rect, sizeof(r_snap))) return InvalidParameter;
     if (n == -1) {
         size_t slen = 0;
         if (!tt_safe_wcsnlen(s, (size_t)INT_MAX, &slen) || slen >= (size_t)INT_MAX) return InvalidParameter;
@@ -835,8 +927,13 @@ static WINAPI GpStatus tt_GdipAddPathString(GpPath *path, const WCHAR *s, INT n,
     }
     if (n < 0) return InvalidParameter;
     size_t sbytes = 0;
-    if (n && (!tt::checked_mul((size_t)n, sizeof(WCHAR), &sbytes) || !tt_mem_readable(s, sbytes))) return InvalidParameter;
-    if (!n || rect->Width < 0 || em == 0) return Ok;   /* Win11: a zero em size adds nothing */
+    if (n && !tt::checked_mul((size_t)n, sizeof(WCHAR), &sbytes)) return InvalidParameter;
+    GuestStage<WCHAR, 1024> sbuf;
+    if (n) {
+        if (!sbuf.alloc((size_t)n)) return OutOfMemory;
+        if (!tt_peek_copy(sbuf.p, s, sbytes)) return InvalidParameter;
+    }
+    if (!n || r_snap.Width < 0 || em == 0) return Ok;   /* Win11: a zero em size adds nothing */
     const REAL ref = 1024;   /* outlines at a 1024 pixel em, scaled to em world units */
     FontDC fd(fam->name, ref, style);
     if (!fd.ok()) return OutOfMemory;
@@ -844,24 +941,24 @@ static WINAPI GpStatus tt_GdipAddPathString(GpPath *path, const WCHAR *s, INT n,
     gdi().GetTextMetricsW(fd.dc, &tm);
     REAL k = em / ref, pad = fmt && fmt->typographic ? 0 : em / 6;
     std::vector<Line> lines;
-    tt::guest_array<int, 256> adv((size_t)(n ? n : 1));
-    if (!adv.p) return OutOfMemory;
-    REAL avail = rect->Width > 0 ? (rect->Width - 2 * pad) / k : 0;
-    break_lines(fd.dc, s, n, std::max(avail, 1.f), rect->Width > 0 && !(fmt && (fmt->flags & 0x1000)), lines, adv.p);
+    GuestStage<int, 512> adv;
+    if (!adv.alloc((size_t)n)) return OutOfMemory;
+    REAL avail = r_snap.Width > 0 ? (r_snap.Width - 2 * pad) / k : 0;
+    break_lines(fd.dc, sbuf.p, n, std::max(avail, 1.f), r_snap.Width > 0 && !(fmt && (fmt->flags & 0x1000)), lines, adv.p);
     REAL lineh = tm.tmHeight * k, total = lineh * lines.size();
     INT la = fmt ? fmt->line_align : 0, al = fmt ? fmt->align : 0;
-    REAL y0 = rect->Height > 0 ? rect->Y + (la == 1 ? (rect->Height - total) / 2 : la == 2 ? rect->Height - total : 0) : rect->Y;
+    REAL y0 = r_snap.Height > 0 ? r_snap.Y + (la == 1 ? (r_snap.Height - total) / 2 : la == 2 ? r_snap.Height - total : 0) : r_snap.Y;
     const size_t orig_pts = path->pts.size(), orig_types = path->types.size();
     const bool orig_newfig = path->newfig;
     path->newfig = true;
     for (size_t li = 0; li < lines.size(); li++) {
         const Line &L = lines[li];
         REAL lwid = L.width * k;
-        REAL x = rect->X + pad + (rect->Width > 0 ? (al == 1 ? (rect->Width - 2 * pad - lwid) / 2 : al == 2 ? rect->Width - 2 * pad - lwid : 0) : 0);
+        REAL x = r_snap.X + pad + (r_snap.Width > 0 ? (al == 1 ? (r_snap.Width - 2 * pad - lwid) / 2 : al == 2 ? r_snap.Width - 2 * pad - lwid : 0) : 0);
         REAL base = y0 + lineh * li + tm.tmAscent * k;
         for (INT i = L.start; i < L.start + L.len; i++) {
             REAL cx = x + (i > L.start ? adv.p[i - 1] : 0) * k;
-            if (s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && !glyph_path(fd.dc, s[i], cx, base, k, *path)) {
+            if (sbuf.p[i] != ' ' && sbuf.p[i] != '\t' && sbuf.p[i] != '\n' && !glyph_path(fd.dc, sbuf.p[i], cx, base, k, *path)) {
                 path->pts.resize(orig_pts);
                 path->types.resize(orig_types);
                 path->newfig = orig_newfig;
@@ -875,8 +972,10 @@ static WINAPI GpStatus tt_GdipAddPathString(GpPath *path, const WCHAR *s, INT n,
 static WINAPI GpStatus tt_GdipAddPathStringI(GpPath *path, const WCHAR *s, INT n, const GpFontFamily *fam, INT style, REAL em,
                                              const GpRect *rect, const GpStringFormat *fmt)
 {
-    if (!rect || !tt_mem_readable(rect, sizeof(*rect))) return InvalidParameter;
-    GpRectF r{ (REAL)rect->X, (REAL)rect->Y, (REAL)rect->Width, (REAL)rect->Height };
+    if (!rect) return InvalidParameter;
+    GpRect gr{};
+    if (!tt_peek_copy(&gr, rect, sizeof(gr))) return InvalidParameter;
+    GpRectF r{ (REAL)gr.X, (REAL)gr.Y, (REAL)gr.Width, (REAL)gr.Height };
     return tt_GdipAddPathString(path, s, n, fam, style, em, &r, fmt);
 }
 

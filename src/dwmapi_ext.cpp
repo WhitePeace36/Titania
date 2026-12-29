@@ -529,8 +529,10 @@ static bool dwm_d3d_ensure(void **out_dev, void **out_ctx)
     /* Run LoadLibraryW and D3D11CreateDevice off dwm_d3d_lock to avoid loader-lock inversions. */
     auto pLoad = TT_BUILTIN_FN("kernel32", LoadLibraryW, HMODULE, const WCHAR *);
     auto pProc = TT_BUILTIN_FN("kernel32", GetProcAddress, void *, HMODULE, const char *);
-    HMODULE d3d11 = (pLoad && pProc) ? pLoad((const WCHAR *)u"d3d11.dll") : nullptr;
-    void *fn = d3d11 ? pProc(d3d11, "D3D11CreateDevice") : nullptr;
+    char16_t dll_name[] = u"d3d11.dll";
+    char proc_name[] = "D3D11CreateDevice";
+    HMODULE d3d11 = (pLoad && pProc) ? pLoad((const WCHAR *)dll_name) : nullptr;
+    void *fn = d3d11 ? pProc(d3d11, proc_name) : nullptr;
     void *dev = nullptr, *ctx = nullptr;
     HRESULT hr = E_FAIL;
     tt::CallRefs refs;   /* dev/ctx are released if a call below unwinds, or when they are not published */
@@ -544,12 +546,12 @@ static bool dwm_d3d_ensure(void **out_dev, void **out_ctx)
         if (dev) refs.hold(dev, dwm_release);
         if (ctx) refs.hold(ctx, dwm_release);
         /* the immediate context serializes itself (ID3D10Multithread), so no host lock is held across calls into it */
-        static const GUID kIID_ID3D10Multithread = { 0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };
+        GUID iid_mt = { 0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };
         void *qi = (hr >= 0 && ctx) ? dwm_com_slot(dev, 0) : nullptr;
         void *mt = nullptr;
         if (qi) {
             tt::AppCall app;
-            if (((HRESULT (WINAPI *)(void *, const GUID *, void **))qi)(dev, &kIID_ID3D10Multithread, &mt) < 0) mt = nullptr;
+            if (((HRESULT (WINAPI *)(void *, const GUID *, void **))qi)(dev, &iid_mt, &mt) < 0) mt = nullptr;
         }
         if (mt) {
             refs.hold(mt, dwm_release);
@@ -615,13 +617,13 @@ static bool dwm_create_shared_d3d_tex(HWND hwnd, int w, int h, const void *bits,
         tt::AppCall app;
         ((void (WINAPI *)(void *))flush)(ctx);
     }
-    static const GUID kIID_IDXGIResource = { 0x035f3ab4, 0x482e, 0x4e50, { 0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b } };
+    GUID iid_dxgi_res = { 0x035f3ab4, 0x482e, 0x4e50, { 0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b } };
     void *qi = dwm_com_slot(tex, 0);
     void *dxgi_res = nullptr;
     hr = E_FAIL;
     if (qi) {
         tt::AppCall app;
-        hr = ((HRESULT (WINAPI *)(void *, const GUID *, void **))qi)(tex, &kIID_IDXGIResource, &dxgi_res);
+        hr = ((HRESULT (WINAPI *)(void *, const GUID *, void **))qi)(tex, &iid_dxgi_res, &dxgi_res);
     }
     HANDLE hsh = nullptr;
     if (hr >= 0 && dxgi_res) {
@@ -665,12 +667,9 @@ static void dwm_upload_window_to_tex(HWND hwnd, void *tex, int w, int h)
 static WINAPI LONG tt_DwmpDxGetWindowSharedSurface(HWND hwnd, LUID_dwm_ adapterLuid, HANDLE hMonitor, DWORD dwFlags, DWORD *pFmt, HANDLE *phSurface, ULONGLONG *pUpdateId)
 {
     (void)adapterLuid; (void)hMonitor; (void)dwFlags;
+    if (!phSurface || !tt_mem_writable(phSurface, sizeof(HANDLE))) return DWM_E_INVALIDARG;
     if (pFmt && !tt_mem_writable(pFmt, sizeof(DWORD))) return DWM_E_INVALIDARG;
-    if (phSurface && tt_mem_writable(phSurface, sizeof(HANDLE))) *phSurface = nullptr;
-    else return DWM_E_INVALIDARG;
     if (pUpdateId && !tt_mem_writable(pUpdateId, sizeof(ULONGLONG))) return DWM_E_INVALIDARG;
-    if (pUpdateId) *pUpdateId = 0;
-    if (pFmt) *pFmt = 0;
     if (!hwnd || !dwm_is_window(hwnd)) return DWM_E_INVALIDARG;
 
     HANDLE hsurf = nullptr;
@@ -744,9 +743,15 @@ static WINAPI LONG tt_DwmpDxGetWindowSharedSurface(HWND hwnd, LUID_dwm_ adapterL
         }
         if (!hsurf) return DWM_E_INVALIDARG;
     }
-    if (pFmt) *pFmt = 87u; /* DXGI_FORMAT_B8G8R8A8_UNORM */
-    *phSurface = hsurf;
-    if (pUpdateId) *pUpdateId = upd ? upd : 1u;
+    DWORD fmt_val = 87u; /* DXGI_FORMAT_B8G8R8A8_UNORM */
+    ULONGLONG upd_val = upd ? upd : 1u;
+    if ((pFmt && !tt_mem_writable(pFmt, sizeof(DWORD))) ||
+        !tt_mem_writable(phSurface, sizeof(HANDLE)) ||
+        (pUpdateId && !tt_mem_writable(pUpdateId, sizeof(ULONGLONG))))
+        return DWM_E_INVALIDARG;
+    if (pFmt && !tt_poke(pFmt, fmt_val)) return DWM_E_INVALIDARG;
+    if (!tt_poke(phSurface, hsurf)) return DWM_E_INVALIDARG;
+    if (pUpdateId && !tt_poke_copy(pUpdateId, &upd_val, sizeof(upd_val))) return DWM_E_INVALIDARG;
     return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpDxUpdateWindowSharedSurface(HWND hwnd, ULONGLONG updateId, DWORD flags, HMONITOR hMonitor, const RECT *pDirtyRect)

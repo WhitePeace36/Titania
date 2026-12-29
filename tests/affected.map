@@ -22008,3 +22008,8 @@ src/iocp.cpp                          ^test_h45_p1_iocp_iph_gl_1440\b
 src/iphlpapi.cpp                      ^test_h45_p1_iocp_iph_gl_1440\b
 src/opengl.cpp                        ^test_h45_p1_iocp_iph_gl_1440\b
 tests/test_h45_p1_iocp_iph_gl_1440.c  ^test_h45_p1_iocp_iph_gl_1440\b
+src/wic_meta.cpp                      ^test_h45_p0_wicm_gdip_dwm_1440\b
+src/gdiplus_region.cpp                ^test_h45_p0_wicm_gdip_dwm_1440\b
+src/gdiplus_text.cpp                  ^test_h45_p0_wicm_gdip_dwm_1440\b
+src/dwmapi_ext.cpp                    ^test_h45_p0_wicm_gdip_dwm_1440\b
+tests/test_h45_p0_wicm_gdip_dwm_1440.c ^test_h45_p0_wicm_gdip_dwm_1440\b
