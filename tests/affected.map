@@ -22502,3 +22502,13 @@ src/loadperf.cpp                      ^test_h35_p2_sc10_u10_1440\b
 src/richedit_rtf.cpp                  ^test_h35_p2_sc10_u10_1440\b
 src/actctx.cpp                        ^test_h35_p2_sc10_u10_1440\b
 tests/test_h35_p2_sc10_u10_1440.c     ^test_h35_p2_sc10_u10_1440\b
+# test_h36_p2_unify_misc_1440: Bug Hunt 36 P2 Unify, Caps & errno Hygiene Batch
+src/netprofm.cpp                      ^test_h36_p2_unify_misc_1440\b
+src/ole32_moniker.cpp                 ^test_h36_p2_unify_misc_1440\b
+src/hnetcfg.cpp                       ^test_h36_p2_unify_misc_1440\b
+src/d3dcompiler_link.cpp              ^test_h36_p2_unify_misc_1440\b
+src/jsproxy.cpp                       ^test_h36_p2_unify_misc_1440\b
+src/odbc32.cpp                        ^test_h36_p2_unify_misc_1440\b
+src/msgbox.cpp                        ^test_h36_p2_unify_misc_1440\b
+src/newdev.cpp                        ^test_h36_p2_unify_misc_1440\b
+tests/test_h36_p2_unify_misc_1440.c   ^test_h36_p2_unify_misc_1440\b

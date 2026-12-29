@@ -15,9 +15,12 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/keep_errno.h"
+#include "util/try_alloc.h"
 #include "com.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,14 +66,14 @@ template <class F> F api(const char *dll, const char *name) { return (F)tt_built
 
 const WCHAR *wc(const ustr &s) { return (const WCHAR *)s.c_str(); }
 
-bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars = 32768)
+bool probe_wstr(const WCHAR *s, ustr &out)
 {
-    return tt_read_guest_wstr(s, out, max_chars);
+    return tt_peek_guest_wstr(s, out);
 }
 
-bool probe_astr(const char *s, std::string &out, size_t max_chars = 32768)
+bool probe_astr(const char *s, std::string &out)
 {
-    return tt_read_guest_astr(s, out, max_chars);
+    return tt_peek_guest_astr(s, out);
 }
 
 ustr ansi_to_u16(const std::string &a)
@@ -78,10 +81,17 @@ ustr ansi_to_u16(const std::string &a)
     if (a.empty()) return ustr();
     typedef int (WINAPI *mb_t)(UINT, DWORD, const char *, int, WCHAR *, int);
     auto fn = api<mb_t>("kernel32", "MultiByteToWideChar");
-    if (!fn) return ustr(a.begin(), a.end());
+    if (!fn) {
+        ustr out;
+        if (!tt::try_str_reset_resize(out, a.size())) return ustr();
+        for (size_t i = 0; i < a.size(); i++) out[i] = (unsigned char)a[i];
+        return out;
+    }
+    if (a.size() > (size_t)INT_MAX) return ustr();
     int n = fn(0, 0, a.data(), (int)a.size(), nullptr, 0);
     if (n <= 0) return ustr();
-    ustr out((size_t)n, u'\0');
+    ustr out;
+    if (!tt::try_str_reset_resize(out, (size_t)n)) return ustr();
     fn(0, 0, a.data(), (int)a.size(), (WCHAR *)out.data(), n);
     return out;
 }
@@ -143,6 +153,8 @@ bool validate_devinfo(void *dev_info_set, const void *dev_info_data)
 /* Verify INF file exists on disk (DOS->Unix + O_NOFOLLOW) and opens cleanly in setupapi. */
 bool verify_inf_file(const ustr &inf_w)
 {
+    tt::KeepErrno keep_errno;
+    if (inf_w.size() > (size_t)INT_MAX) { tt_set_last_error(ND_ERR_INVALID_PARAMETER); return false; }
     char *u8 = tt_w2u(wc(inf_w), (int)inf_w.size());
     if (!u8) { tt_set_last_error(ND_ERR_INVALID_PARAMETER); return false; }
     char *unix_p = tt_win_to_unix(u8);
@@ -355,13 +367,10 @@ WINAPI BOOL tt_DiInstallDevice(HWND parent, void *dev_info_set, void *dev_info_d
     if (!validate_reboot_bool(reboot)) return FALSE;
     if (!validate_devinfo(dev_info_set, dev_info_data)) return FALSE;
     if (drv_info_data) {
-        if (!tt_mem_readable(drv_info_data, sizeof(DWORD))) {
-            tt_set_last_error(ND_ERR_INVALID_USER_BUFFER);
-            return FALSE;
-        }
         DWORD cb = 0;
-        memcpy(&cb, drv_info_data, sizeof cb);
-        if (cb < sizeof(DWORD) || cb > 4096 || !tt_mem_readable(drv_info_data, cb)) {
+        if (!tt_mem_readable(drv_info_data, sizeof(DWORD)) ||
+            !tt_probe_peek_copy(&cb, drv_info_data, sizeof cb) ||
+            cb < sizeof(DWORD) || !tt_mem_readable(drv_info_data, cb)) {
             tt_set_last_error(ND_ERR_INVALID_USER_BUFFER);
             return FALSE;
         }
@@ -438,7 +447,7 @@ WINAPI void tt_DeviceInternetSettingUiW(HWND parent, HANDLE hinst, const WCHAR *
     (void)parent; (void)hinst; (void)show;
     if (cmdline) {
         ustr cmd;
-        if (!probe_wstr(cmdline, cmd, 4096)) {
+        if (!probe_wstr(cmdline, cmd)) {
             tt_set_last_error(ND_ERR_INVALID_PARAMETER);
             return;
         }
@@ -456,7 +465,7 @@ WINAPI BOOL tt_InstallWindowsUpdateDriver(HWND parent, const WCHAR *hw_id, DWORD
     if (!validate_reboot_bool(reboot)) return FALSE;
     if (hw_id) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(hw_id, 4096, &len) || len == 0 || len >= 4096) {
+        if (!tt_safe_cwcsnlen(hw_id, SIZE_MAX / sizeof(WCHAR), &len) || len == 0) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -483,7 +492,7 @@ WINAPI DWORD tt_pDiDeviceInstallActionW(HWND parent, HANDLE hinst, const WCHAR *
 {
     (void)parent; (void)hinst; (void)show;
     ustr cmd;
-    if (!cmdline || !probe_wstr(cmdline, cmd, 4096) || cmd.empty())
+    if (!cmdline || !probe_wstr(cmdline, cmd) || cmd.empty())
         return ND_ERR_INVALID_PARAMETER;
     return is_admin_token() ? ND_ERR_NO_SUCH_DEVINST : ND_ERR_ACCESS_DENIED;
 }
@@ -492,7 +501,7 @@ WINAPI DWORD tt_pDiDeviceInstallNotificationW(HWND parent, HANDLE hinst, const W
 {
     (void)parent; (void)hinst; (void)show;
     ustr cmd;
-    if (!cmdline || !probe_wstr(cmdline, cmd, 4096) || cmd.empty())
+    if (!cmdline || !probe_wstr(cmdline, cmd) || cmd.empty())
         return ND_ERR_INVALID_PARAMETER;
     return is_admin_token() ? ND_ERR_NO_SUCH_DEVINST : ND_ERR_ACCESS_DENIED;
 }

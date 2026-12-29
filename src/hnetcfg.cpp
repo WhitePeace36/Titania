@@ -26,6 +26,7 @@
 #include "util/reg_list.h"
 #include "util/ssdp_upnp.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
@@ -703,18 +704,34 @@ std::u16string normalize_image_path(const std::u16string &in)
     std::u16string cur = in;
     if (gfpn) {
         DWORD need = gfpn((const WCHAR *)in.c_str(), 0, nullptr, nullptr);
-        if (need > 0 && need < 32768) {
-            std::vector<WCHAR> buf(need + 1);
-            DWORD got = gfpn((const WCHAR *)in.c_str(), (DWORD)buf.size(), buf.data(), nullptr);
-            if (got > 0 && got < buf.size()) cur.assign((const char16_t *)buf.data(), got);
+        while (need > 0) {
+            std::u16string tmp;
+            if (!tt::try_str_reset_resize(tmp, (size_t)need)) break;
+            DWORD got = gfpn((const WCHAR *)in.c_str(), need, (WCHAR *)tmp.data(), nullptr);
+            if (!got) break;
+            if (got < need) {
+                tmp.resize(got);
+                cur = std::move(tmp);
+                break;
+            }
+            if (got == need) break;
+            need = got;
         }
     }
     if (glpn && !cur.empty()) {
         DWORD need = glpn((const WCHAR *)cur.c_str(), nullptr, 0);
-        if (need > 0 && need < 32768) {
-            std::vector<WCHAR> buf(need + 1);
-            DWORD got = glpn((const WCHAR *)cur.c_str(), buf.data(), (DWORD)buf.size());
-            if (got > 0 && got < buf.size()) cur.assign((const char16_t *)buf.data(), got);
+        while (need > 0) {
+            std::u16string tmp;
+            if (!tt::try_str_reset_resize(tmp, (size_t)need)) break;
+            DWORD got = glpn((const WCHAR *)cur.c_str(), (WCHAR *)tmp.data(), need);
+            if (!got) break;
+            if (got < need) {
+                tmp.resize(got);
+                cur = std::move(tmp);
+                break;
+            }
+            if (got == need) break;
+            need = got;
         }
     }
     return cur;
@@ -725,10 +742,28 @@ std::u16string current_exe_path()
     typedef DWORD (WINAPI *gmfn_t)(HMODULE, WCHAR *, DWORD);
     auto gmfn = kapi<gmfn_t>("kernel32", "GetModuleFileNameW");
     if (!gmfn) return {};
-    WCHAR buf[1024];
-    DWORD n = gmfn(nullptr, buf, (DWORD)(sizeof buf / sizeof *buf));
-    if (!n || n >= sizeof buf / sizeof *buf) return {};
-    return std::u16string((const char16_t *)buf, n);
+    WCHAR sbo[1024];
+    DWORD n = gmfn(nullptr, sbo, (DWORD)(sizeof sbo / sizeof *sbo));
+    if (!n) return {};
+    if (n < sizeof sbo / sizeof *sbo) {
+        std::u16string out;
+        if (!tt::try_str_reset_resize(out, n)) return {};
+        memcpy(&out[0], sbo, n * sizeof(WCHAR));
+        return out;
+    }
+    size_t cap = 2048;
+    for (;;) {
+        std::u16string out;
+        if (!tt::try_str_reset_resize(out, cap)) return {};
+        DWORD got = gmfn(nullptr, (WCHAR *)out.data(), (DWORD)cap);
+        if (!got) return {};
+        if (got < cap) {
+            out.resize(got);
+            return out;
+        }
+        if (cap >= (size_t)UINT32_MAX / 2) return {};
+        cap *= 2;
+    }
 }
 
 /* names, numbers and argument names of the interfaces (netfw.h, natupnp.h) */

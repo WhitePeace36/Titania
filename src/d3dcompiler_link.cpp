@@ -518,11 +518,11 @@ static void asm_close_inc(ID3DInclude_ *h, const void *d, bool guest)
 
 /* Heap-boxed per-frame state guarded by UnwindUndo so guest ID3DInclude SEH unwinds never leak. */
 template <class T> struct AsmUnwindBox {
-    T *p;
+    T *p = nullptr;
     tt::UnwindUndo u;
     static void drop(void *x) { delete static_cast<T *>(x); }
     __attribute__((always_inline)) AsmUnwindBox() : p(new (std::nothrow) T()), u(p, drop, false) {}
-    __attribute__((always_inline)) ~AsmUnwindBox() { u.end(); delete p; }
+    __attribute__((always_inline)) ~AsmUnwindBox() { auto *old = p; p = nullptr; u.end(); delete old; }
     T *operator->() const { return p; }
     T &operator*() const { return *p; }
     explicit operator bool() const { return p != nullptr; }

@@ -17,6 +17,7 @@
 #include "util/com_slots.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
 #include "oleauto.h"
@@ -182,8 +183,9 @@ public:
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        return qi(*p, out, { &IID_IDispatch_nlm, &IID_INetworkConnection });
+        GUID g = {};
+        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_probe_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        return qi(g, out, { &IID_IDispatch_nlm, &IID_INetworkConnection });
     }
     DISPATCH_STUBS
     HRESULT WINAPI GetNetwork(INetwork **out) override;
@@ -204,8 +206,9 @@ public:
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        return this->qi(*p, out, { &IID_IDispatch_nlm, iid_ });
+        GUID g = {};
+        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_probe_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        return this->qi(g, out, { &IID_IDispatch_nlm, iid_ });
     }
     DISPATCH_INFO_STUBS
     /* an IEnumVARIANT of the items (VT_DISPATCH): .NET's foreach over the tlbimp'd IEnumerable (bug: E_NOTIMPL
@@ -214,6 +217,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         std::vector<VARIANT> v;
+        if (!tt::try_vec_grow(v, l_.size())) return E_OUTOFMEMORY;
         for (const tt_netlist_if &i : l_) {
             Elem *el = new (std::nothrow) Elem(i);
             if (!el) {
@@ -246,7 +250,10 @@ public:
         if (n != 1 && !fetched) return E_INVALIDARG;
         if (!tt_probe_write_array(out, n, sizeof(Item *)) || (fetched && !tt_mem_writable(fetched, sizeof *fetched)))
             return E_POINTER;
+        const size_t left = l_.size() - pos_;
+        const size_t todo = (size_t)n < left ? (size_t)n : left;
         std::vector<Item *> tmp;
+        if (!tt::try_vec_grow(tmp, todo)) return E_OUTOFMEMORY;
         ULONG k = 0;
         for (; k < n && pos_ < l_.size(); k++, pos_++) {
             Item *el = new (std::nothrow) Elem(l_[pos_]);
@@ -310,8 +317,9 @@ public:
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        return qi(*p, out, { &IID_IDispatch_nlm, &IID_INetwork });
+        GUID g = {};
+        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_probe_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        return qi(g, out, { &IID_IDispatch_nlm, &IID_INetwork });
     }
     DISPATCH_STUBS
     static HRESULT str_out(const std::string &s, BSTR *out)
@@ -495,22 +503,25 @@ void on_change(void *)
         before.swap(last); last = now;
         auto find = [](const std::vector<tt_netlist_if> &v, unsigned idx) -> const tt_netlist_if * { for (const tt_netlist_if &i : v) if (i.index == idx) return &i; return nullptr; };
         unsigned t0 = total(before), t1 = total(now);
-        if (t0 != t1) ev[EV_LIST].push_back({ 0, {}, (int)t1 });
+        if (t0 != t1 && tt::try_vec_grow(ev[EV_LIST], ev[EV_LIST].size() + 1)) ev[EV_LIST].push_back({ 0, {}, (int)t1 });
         for (const tt_netlist_if &i : now) {
             const tt_netlist_if *b = find(before, i.index);
-            if (!b) ev[EV_NETWORK].push_back({ 1, network_id(i), 0 });
+            if (!b && tt::try_vec_grow(ev[EV_NETWORK], ev[EV_NETWORK].size() + 1)) ev[EV_NETWORK].push_back({ 1, network_id(i), 0 });
             if (!b || b->connectivity != i.connectivity) {
-                ev[EV_NETWORK].push_back({ 3, network_id(i), (int)i.connectivity });
-                ev[EV_CONNECTION].push_back({ 4, connection_id(i), (int)i.connectivity });
+                if (tt::try_vec_grow(ev[EV_NETWORK], ev[EV_NETWORK].size() + 1)) ev[EV_NETWORK].push_back({ 3, network_id(i), (int)i.connectivity });
+                if (tt::try_vec_grow(ev[EV_CONNECTION], ev[EV_CONNECTION].size() + 1)) ev[EV_CONNECTION].push_back({ 4, connection_id(i), (int)i.connectivity });
             }
         }
         for (const tt_netlist_if &i : before)
             if (!find(now, i.index)) {
-                ev[EV_NETWORK].push_back({ 3, network_id(i), 0 });
-                ev[EV_NETWORK].push_back({ 2, network_id(i), 0 });
-                ev[EV_CONNECTION].push_back({ 4, connection_id(i), 0 });
+                if (tt::try_vec_grow(ev[EV_NETWORK], ev[EV_NETWORK].size() + 2)) {
+                    ev[EV_NETWORK].push_back({ 3, network_id(i), 0 });
+                    ev[EV_NETWORK].push_back({ 2, network_id(i), 0 });
+                }
+                if (tt::try_vec_grow(ev[EV_CONNECTION], ev[EV_CONNECTION].size() + 1)) ev[EV_CONNECTION].push_back({ 4, connection_id(i), 0 });
             }
-        for (const sink &k : sinks) if (!ev[k.kind].empty()) { s.push_back(k); k.box->pin(); }
+        for (const sink &k : sinks)
+            if (!ev[k.kind].empty() && tt::try_vec_grow(s, s.size() + 1)) { s.push_back(k); k.box->pin(); }
     }
     for (const sink &k : s) {
         delivery *d = new (std::nothrow) delivery{ k.box, k.cookie, k.kind, k.apt, ev[k.kind] };
@@ -569,8 +580,9 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(i);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        return this->qi(*p, out, { &IID_IEnumConnections_nlm });
+        GUID g = {};
+        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        return this->qi(g, out, { &IID_IEnumConnections_nlm });
     }
     HRESULT WINAPI Next(ULONG n, CONNECTDATA_ *out, ULONG *got) override
     {
@@ -634,7 +646,7 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         auto *c = new (std::nothrow) ConnSnapEnum();
         if (!c) return E_OUTOFMEMORY;
-        c->items.reserve(items.size());
+        if (!tt::try_vec_grow(c->items, items.size())) { c->Release(); return E_OUTOFMEMORY; }
         for (const Entry &e : items) { e.box->pin(); c->items.push_back(e); }
         c->at = at;
         IEnumBase<CONNECTDATA_> *p = c;
@@ -654,8 +666,9 @@ public:
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        if (*p == IID_IUnknown || *p == IID_IConnectionPoint_nlm) {
+        GUID g = {};
+        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IConnectionPoint_nlm) {
             AddRef();
             void *res = static_cast<IConnectionPoint *>(this);
             if (!poke_out(out, &res, sizeof res)) { Release(); return E_POINTER; }
@@ -700,14 +713,19 @@ public:
         if (!box) return E_OUTOFMEMORY;
         refs.give(p);
         DWORD assigned = 0;
-        bool start;
+        bool start = false, oom = false;
         {
             tt::ScopedLock l(ev_lock);
-            start = !listening; listening = true;
-            if (start) last = tt_netlist_connected();   /* the state the sink knows: changes from here on */
-            assigned = next_cookie++;
-            sinks.push_back({ kind_, box, assigned, apt });
+            if (!tt::try_vec_grow(sinks, sinks.size() + 1)) {
+                oom = true;
+            } else {
+                start = !listening; listening = true;
+                if (start) last = tt_netlist_connected();   /* the state the sink knows: changes from here on */
+                assigned = next_cookie++;
+                sinks.push_back({ kind_, box, assigned, apt });
+            }
         }
+        if (oom) { box->unpin(); return E_OUTOFMEMORY; }
         if (start) tt_iphlp_listen(on_change, nullptr);
         if (!tt_poke_copy(cookie, &assigned, sizeof assigned)) {
             unadvise_ended(assigned);
@@ -732,10 +750,18 @@ public:
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         auto *en = new (std::nothrow) ConnSnapEnum();
         if (!en) return E_OUTOFMEMORY;
+        bool oom = false;
         {
             tt::ScopedLock l(ev_lock);
-            for (const sink &k : sinks) if (k.kind == kind_) { k.box->pin(); en->items.push_back({ k.box, k.cookie }); }
+            size_t need = 0;
+            for (const sink &k : sinks) if (k.kind == kind_) need++;
+            if (!tt::try_vec_grow(en->items, need)) {
+                oom = true;
+            } else {
+                for (const sink &k : sinks) if (k.kind == kind_) { k.box->pin(); en->items.push_back({ k.box, k.cookie }); }
+            }
         }
+        if (oom) { en->Release(); return E_OUTOFMEMORY; }
         tt::IUnknown *res = en;
         if (!poke_out(out, &res, sizeof res)) { en->Release(); return E_POINTER; }
         return S_OK;
@@ -757,6 +783,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         std::vector<tt::IUnknown *> v;
+        if (!tt::try_vec_grow(v, (size_t)EV_KINDS)) return E_OUTOFMEMORY;
         for (int k = 0; k < EV_KINDS; k++) v.push_back(&pts_[k]);
         tt::IUnknown *en = new (std::nothrow) SnapEnum<tt::IUnknown *>(v, &IID_IEnumConnectionPoints_nlm);
         if (!en) return E_OUTOFMEMORY;
@@ -767,9 +794,10 @@ public:
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
+        GUID g = {};
+        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
         for (int k = 0; k < EV_KINDS; k++)
-            if (*p == *event_iids[k]) {
+            if (g == *event_iids[k]) {
                 pts_[k].AddRef();
                 IConnectionPoint *cp = &pts_[k];
                 if (!poke_out(out, &cp, sizeof cp)) { pts_[k].Release(); return E_POINTER; }
@@ -789,20 +817,21 @@ public:
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        if (*p == IID_IConnectionPointContainer_nlm) {
+        GUID g = {};
+        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        if (g == IID_IConnectionPointContainer_nlm) {
             AddRef();
             void *res = static_cast<IConnectionPointContainer *>(&cpc_);
             if (!poke_out(out, &res, sizeof res)) { Release(); return E_POINTER; }
             return S_OK;
         }
-        if (*p == IID_INetworkCostManager) {
+        if (g == IID_INetworkCostManager) {
             AddRef();
             void *res = static_cast<INetworkCostManager *>(&cost_mgr_);
             if (!poke_out(out, &res, sizeof res)) { Release(); return E_POINTER; }
             return S_OK;
         }
-        return qi(*p, out, { &IID_IDispatch_nlm, &IID_INetworkListManager });
+        return qi(g, out, { &IID_IDispatch_nlm, &IID_INetworkListManager });
     }
     DISPATCH_STUBS
     HRESULT WINAPI GetNetworks(int flags, IEnumNetworks **out) override

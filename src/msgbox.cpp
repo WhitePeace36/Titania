@@ -104,6 +104,20 @@ std::unordered_set<box *> g_pending_boxes;
 void unpending_box(void *p) { tt::ScopedLock l(g_pending_boxes_lock); g_pending_boxes.erase((box *)p); }
 bool claim_pending_box(box *m) { tt::ScopedLock l(g_pending_boxes_lock); return g_pending_boxes.erase(m) != 0; }
 
+DWORD load_res_u16(HINSTANCE inst, UINT id, std::u16string &out)
+{
+    UI("user32", LoadStringW, int (WINAPI *)(HINSTANCE, UINT, LPWSTR, int));
+    if (!LoadStringW_) return 0;
+    const WCHAR *res = nullptr;
+    int len = LoadStringW_(inst, id, (LPWSTR)&res, 0);
+    if (len <= 0 || !res) return 0;
+    if (!tt::try_str_reset_resize(out, (size_t)len)) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!tt_peek_copy(&out[0], res, (size_t)len * sizeof(WCHAR))) { out.clear(); return ERROR_NOACCESS; }
+    size_t nul = out.find(u'\0');
+    if (nul != std::u16string::npos) out.resize(nul);
+    return 0;
+}
+
 DWORD res_string_w(HINSTANCE inst, LPCWSTR s, std::u16string &out)
 {
     out.clear();
@@ -115,11 +129,7 @@ DWORD res_string_w(HINSTANCE inst, LPCWSTR s, std::u16string &out)
         if (len && !tt_peek_copy(&out[0], s, len * sizeof(WCHAR))) { out.clear(); return ERROR_NOACCESS; }
         return 0;
     }
-    UI("user32", LoadStringW, int (WINAPI *)(HINSTANCE, UINT, LPWSTR, int));
-    WCHAR buf[1024] = {};
-    LoadStringW_(inst, (UINT)(uintptr_t)s, buf, 1024);
-    out.assign((const char16_t *)buf);
-    return 0;
+    return load_res_u16(inst, (UINT)(uintptr_t)s, out);
 }
 DWORD res_string_a(HINSTANCE inst, LPCSTR s, std::u16string &out)
 {
@@ -140,11 +150,7 @@ DWORD res_string_a(HINSTANCE inst, LPCSTR s, std::u16string &out)
         out.resize(tt_wcslen((const WCHAR *)out.c_str()));
         return 0;
     }
-    UI("user32", LoadStringW, int (WINAPI *)(HINSTANCE, UINT, LPWSTR, int));
-    WCHAR buf[1024] = {};
-    LoadStringW_(inst, (UINT)(uintptr_t)s, buf, 1024);
-    out.assign((const char16_t *)buf);
-    return 0;
+    return load_res_u16(inst, (UINT)(uintptr_t)s, out);
 }
 
 static const WCHAR *const BOX_PROP = (const WCHAR *)u"MsgBoxData", *OLDPROC_PROP = (const WCHAR *)u"MsgBoxOldProc";

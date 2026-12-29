@@ -2545,7 +2545,7 @@ template <class T> struct MkUnwindBox {
     tt::UnwindUndo undo;
     static void drop(void *p) { delete static_cast<T *>(p); }
     __attribute__((always_inline)) MkUnwindBox() : ptr(new (std::nothrow) T()), undo(ptr, drop, false) {}
-    ~MkUnwindBox() { undo.end(); delete ptr; }
+    __attribute__((always_inline)) ~MkUnwindBox() { auto *old = ptr; ptr = nullptr; undo.end(); delete old; }
     T *operator->() const { return ptr; }
     T &operator*() const { return *ptr; }
     explicit operator bool() const { return ptr != nullptr; }

@@ -11,8 +11,10 @@
  * output proxy strings via GlobalAlloc(GPTR, ...) per MSDN.
  */
 #include "titania.h"
+#include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/host_clock.h"
+#include "util/keep_errno.h"
 #include "util/peek_len.h"
 #include "util/proxy_list.h"
 #include "util/read_once.h"
@@ -302,10 +304,8 @@ class TryMap {
 
     static size_t hash_sv(std::string_view s) noexcept
     {
-        size_t h = (sizeof(size_t) == 8) ? (size_t)14695981039346656037ull : (size_t)2166136261u;
-        const size_t prime = (sizeof(size_t) == 8) ? (size_t)1099511628211ull : (size_t)16777619u;
-        for (char c : s) { h ^= (unsigned char)c; h *= prime; }
-        return h;
+        if constexpr (sizeof(size_t) == 8) return (size_t)tt_fnv1a_64(s.data(), s.size());
+        return (size_t)tt_fnv1a_32(s.data(), s.size());
     }
     bool rehash(size_t nc) noexcept
     {
@@ -585,6 +585,7 @@ static locale_t c_num_locale() noexcept
 
 static double parse_c_double(const char *s) noexcept
 {
+    tt::KeepErrno keep_errno;
     locale_t c = c_num_locale();
     return c ? strtod_l(s, nullptr, c) : strtod(s, nullptr);
 }
@@ -1150,6 +1151,7 @@ struct PacEval {
                 if (radix != 0 && (radix < 2 || radix > 36)) return JsVal::number(0.0);
             }
             JsStr a0; if (!sarg(0, a0)) return JsVal::undef();
+            tt::KeepErrno keep_errno;
             return JsVal::number((double)strtoll(a0.c_str(), nullptr, radix));
         }
         if (const PacFuncDef *fn = funcs.find(name)) return call_func(*fn, args);
@@ -1471,9 +1473,13 @@ struct PacEval {
                 if (!JsStr::try_make(t, big, &wd)) { aborted = true; return JsVal::undef(); }
                 ns = big.c_str();
             }
-            double d = (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X'))
-                           ? (double)strtoull(ns, nullptr, 16)
-                           : parse_c_double(ns);
+            double d;
+            {
+                tt::KeepErrno keep_errno;
+                d = (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X'))
+                        ? (double)strtoull(ns, nullptr, 16)
+                        : parse_c_double(ns);
+            }
             v = JsVal::number(d);
         } else if (at(i).kind == TokKind::Regex) {
             if (!JsStr::try_make(at(i).raw, rx_pat, &wd) ||
@@ -1888,6 +1894,7 @@ bool read_pac_file(const char *win_path, tt::TryBuf &out, DWORD *err_out)
 
 BOOL init_autoproxy_impl(DWORD version, char *tmpfile, char *mime, void *callbacks, AutoProxyScriptBuffer *buf)
 {
+    tt::KeepErrno keep_errno;
     (void)version; (void)mime; (void)callbacks;
     auto *script = new (std::nothrow) PacScriptBuf();
     if (!script) {
@@ -1950,6 +1957,7 @@ BOOL deinit_autoproxy_impl(char *mime, DWORD reserved)
 
 BOOL get_proxy_info_impl(const char *url, DWORD url_len, char *host, DWORD host_len, char **out_proxy, DWORD *out_len)
 {
+    tt::KeepErrno keep_errno;
     if (!url || !out_proxy || !out_len ||
         !tt_mem_writable(out_proxy, sizeof *out_proxy) ||
         !tt_mem_writable(out_len, sizeof *out_len)) {

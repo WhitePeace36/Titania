@@ -572,10 +572,29 @@ static void reg_enum_subkeys_w(HKEY k, std::vector<std::u16string> &out)
 static std::u16string get_sysdir_u16()
 {
     auto fn = TT_BUILTIN_FN("kernel32", GetSystemDirectoryW, UINT, LPWSTR, UINT);
-    WCHAR buf[MAX_PATH] = {};
     if (fn) {
+        WCHAR buf[MAX_PATH] = {};
         UINT n = fn(buf, MAX_PATH);
-        if (n > 0 && n < MAX_PATH) return std::u16string(reinterpret_cast<const char16_t *>(buf), n);
+        if (n > 0 && n < MAX_PATH) {
+            std::u16string out;
+            if (tt::try_str_reset_resize(out, n)) {
+                memcpy(&out[0], buf, n * sizeof(WCHAR));
+                return out;
+            }
+            return u"C:\\windows\\system32";
+        }
+        while (n >= MAX_PATH) {
+            std::u16string out;
+            if (!tt::try_str_reset_resize(out, (size_t)n)) break;
+            UINT got = fn(reinterpret_cast<WCHAR *>(out.data()), n);
+            if (!got) break;
+            if (got < n) {
+                out.resize(got);
+                return out;
+            }
+            if (got == n) break;
+            n = got;
+        }
     }
     return u"C:\\windows\\system32";
 }
