@@ -22405,3 +22405,9 @@ src/dshow_base.cpp                    ^test_h45_p1_dshb_dns_hid_1440\b
 src/dnsapi.cpp                        ^test_h45_p1_dshb_dns_hid_1440\b
 src/hid.cpp                           ^test_h45_p1_dshb_dns_hid_1440\b
 tests/test_h45_p1_dshb_dns_hid_1440.c ^test_h45_p1_dshb_dns_hid_1440\b
+
+# test_h35_p1_comrt_dbg_eat_1440: H35-SC-04 com_runtime, H35-CONT-03/H36-SC-09 debugapi, H34-UNIFY-02/H36-SC-06 eat_grouped_sat
+src/com_runtime.cpp                   ^test_h35_p1_comrt_dbg_eat_1440\b
+src/debugapi.cpp                      ^test_h35_p1_comrt_dbg_eat_1440\b
+src/eat_grouped_sat.cpp               ^test_h35_p1_comrt_dbg_eat_1440\b
+tests/test_h35_p1_comrt_dbg_eat_1440.c ^test_h35_p1_comrt_dbg_eat_1440\b

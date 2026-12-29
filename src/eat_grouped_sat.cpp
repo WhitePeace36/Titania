@@ -135,11 +135,8 @@ bool read_astr(const char *s, size_t /*max_chars*/, std::string &out)
     size_t n = 0;
     if (!tt_peek_len(s, &n)) return false;
     if (n) {
-        char *tmp = (char *)malloc(n);
-        if (!tmp) return false;
-        if (!tt_peek_copy(tmp, s, n)) { free(tmp); return false; }
-        out.assign(tmp, n);
-        free(tmp);
+        if (!tt_probe_try_resize_str(out, n)) return false;
+        if (!tt_probe_peek_copy(&out[0], s, n)) { out.clear(); return false; }
     }
     return true;
 }
@@ -151,26 +148,26 @@ bool read_wstr(const WCHAR *s, size_t /*max_chars*/, std::u16string &out)
     size_t n = 0, bytes = 0;
     if (!tt_peek_len(s, &n) || !tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
     if (n) {
-        if (!tt::try_str_reserve(out, n)) return false;
-        out.resize(n);
-        if (!tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
+        if (!tt_probe_try_resize_str(out, n)) return false;
+        if (!tt_probe_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
     }
     return true;
 }
 
 bool read_us(const void *p, std::u16string &out, sat_unicode_string *snap_out = nullptr)
 {
+    out.clear();
     if (!p || !tt_mem_readable(p, sizeof(sat_unicode_string))) return false;
     sat_unicode_string us = {};
-    memcpy(&us, p, sizeof(us));
+    if (!tt_probe_peek_copy(&us, p, sizeof(us))) return false;
     if (us.Length == 0) {
-        out.clear();
         if (snap_out) *snap_out = us;
         return true;
     }
     if ((us.Length & 1u) || us.Length > us.MaximumLength || !us.Buffer) return false;
     if (!tt_mem_readable(us.Buffer, us.Length)) return false;
-    out.assign((const char16_t *)us.Buffer, us.Length / 2);
+    if (!tt_probe_try_resize_str(out, us.Length / 2)) return false;
+    if (!tt_probe_peek_copy(&out[0], us.Buffer, us.Length)) { out.clear(); return false; }
     if (snap_out) *snap_out = us;
     return true;
 }
@@ -2659,18 +2656,20 @@ static WINAPI NTSTATUS tt_CredParseUserNameWithType(void *full_name, void *user_
     if (user_out && !tt_mem_writable(user_out, sizeof(sat_unicode_string))) return ST_INVALID_PARAM_;
     if (domain_out && !tt_mem_writable(domain_out, sizeof(sat_unicode_string))) return ST_INVALID_PARAM_;
     sat_unicode_string uu = {}, ud = {};
+    ULONG ty = 0;
     size_t bs = full.find(u'\\');
     if (bs != std::u16string::npos) {
         ud = { (USHORT)(bs * 2), (USHORT)(bs * 2), us.Buffer };
         size_t ulen = full.size() - bs - 1;
         uu = { (USHORT)(ulen * 2), (USHORT)(ulen * 2), us.Buffer + bs + 1 };
-        *type_out = 2 /* CredNtlmUserName */;
+        ty = 2u; /* CredNtlmUserName */
     } else {
         uu = us;
-        *type_out = (full.find(u'@') != std::u16string::npos) ? 1u /* CredUpnUserName */ : 0u;
+        ty = (full.find(u'@') != std::u16string::npos) ? 1u /* CredUpnUserName */ : 0u;
     }
-    if (user_out) memcpy(user_out, &uu, sizeof(uu));
-    if (domain_out) memcpy(domain_out, &ud, sizeof(ud));
+    if (!tt_probe_poke_copy(type_out, &ty, sizeof(ty))) return ST_INVALID_PARAM_;
+    if (user_out && !tt_probe_poke_copy(user_out, &uu, sizeof(uu))) return ST_INVALID_PARAM_;
+    if (domain_out && !tt_probe_poke_copy(domain_out, &ud, sizeof(ud))) return ST_INVALID_PARAM_;
     return ST_OK_;
 }
 
@@ -3746,53 +3745,40 @@ static WINAPI DWORD tt_LocalRpcBindingSetAuthInfoEx(void *binding, void *auth_in
     return ERR_CALL_NOT_IMPL_;
 }
 
-struct LocalRpcSecPolicy {
-    std::vector<uint8_t> sd;
-    DWORD flags;
-};
-
 struct IdpEnumCtx {
     DWORD flags;
     size_t index;
 };
 
-pthread_mutex_t g_local_rpc_sec_mu = PTHREAD_MUTEX_INITIALIZER;
-std::map<uintptr_t, LocalRpcSecPolicy> g_local_rpc_if_sec;
-std::map<std::pair<std::u16string, std::u16string>, LocalRpcSecPolicy> g_local_rpc_protseq_sec;
-
 pthread_mutex_t g_idp_enum_mu = PTHREAD_MUTEX_INITIALIZER;
 std::map<uintptr_t, IdpEnumCtx> g_idp_enum_ctxs;
 uintptr_t g_idp_enum_next_id = 0x49440001u;
 
-bool sechost_validate_and_copy_sd(const void *sd, std::vector<uint8_t> &out)
+bool sechost_validate_sd(const void *sd)
 {
-    out.clear();
     if (!sd) return false;
     NTSTATUS pst = 0;
     if (!tt_probe_sd_read(sd, &pst)) return false;
     sd_snap snap;
     if (!tt_sec::sd_copy(snap, (const SD_ *)sd, &pst)) return false;
-    size_t total = 20, max_end = 20;
-    DWORD off[4] = {};
     const bool rel = (snap.ctrl & 0x8000u) != 0; /* SE_SELF_RELATIVE */
-    if (rel) tt_read_once(off, (const uint8_t *)sd + 4);
-    for (int i = 0; i < 4; i++) {
-        if (!snap.part[i]) continue;
-        size_t plen = (i < 2) ? (size_t)tt_sec::sid_len(snap.part[i])
-                              : (size_t)((const ACL_ *)snap.part[i])->AclSize;
-        total += plen;
-        if (rel) {
+    if (rel) {
+        size_t max_end = 20;
+        DWORD off[4] = {};
+        if (!tt_probe_peek_copy(off, (const uint8_t *)sd + 4, sizeof(off))) return false;
+        for (int i = 0; i < 4; i++) {
+            if (!snap.part[i]) continue;
+            size_t plen = (i < 2) ? (size_t)tt_sec::sid_len(snap.part[i])
+                                  : (size_t)((const ACL_ *)snap.part[i])->AclSize;
             if (off[i] < 20u || (off[i] & 3u)) return false;
             size_t pend = 0;
             if (!tt::checked_add((size_t)off[i], plen, &pend)) return false;
             if (pend > max_end) max_end = pend;
         }
+        /* Reject self-relative SDs with unmapped/PAGE_NOACCESS interior pages between header and parts. */
+        if (!tt_probe_read_range(sd, max_end, &pst)) return false;
     }
-    /* Reject self-relative SDs with unmapped/PAGE_NOACCESS interior pages between header and parts. */
-    if (rel && !tt_probe_read_range(sd, max_end, &pst)) return false;
-    if (!tt::try_alloc_probe(total)) return false;
-    out = tt_sec::build_sd(snap, 0xFu);
-    return !out.empty();
+    return true;
 }
 
 bool sechost_known_rpc_protseq(const std::string &s)
@@ -3804,35 +3790,28 @@ bool sechost_known_rpc_protseq(const std::string &s)
 
 static WINAPI DWORD tt_SetLocalRpcServerInterfaceSecurity(void *if_spec, void *sd, DWORD flags)
 {
+    (void)flags;
     if (!if_spec || !tt_mem_readable(if_spec, sizeof(DWORD)))
         return ERR_INVALID_PARAM_;
-    std::vector<uint8_t> sd_bytes;
-    if (sd && !sechost_validate_and_copy_sd(sd, sd_bytes))
+    if (sd && !sechost_validate_sd(sd))
         return ERR_INVALID_SD_;
-    uintptr_t key = (uintptr_t)if_spec;
-    tt::ScopedLock lk(g_local_rpc_sec_mu);
-    g_local_rpc_if_sec[key] = LocalRpcSecPolicy{ std::move(sd_bytes), flags };
     return ERR_OK_;
 }
 
 static WINAPI DWORD tt_SetLocalRpcServerProtseqSecurity(const WCHAR *protseq, const WCHAR *ep, void *sd, DWORD flags)
 {
+    (void)flags;
     std::u16string ps_u16;
     if (!read_wstr(protseq, 256, ps_u16) || ps_u16.empty())
         return ERR_INVALID_PARAM_;
     std::string ps_ascii = u16_to_ascii(ps_u16);
     if (!sechost_known_rpc_protseq(ps_ascii))
         return ERR_RPC_PROTSEQ_NOT_SUPP_;
-    for (char &c : ps_ascii) c = (char)std::tolower((unsigned char)c);
     std::u16string ep_u16;
     if (ep && !read_wstr(ep, 512, ep_u16))
         return ERR_INVALID_PARAM_;
-    std::vector<uint8_t> sd_bytes;
-    if (sd && !sechost_validate_and_copy_sd(sd, sd_bytes))
+    if (sd && !sechost_validate_sd(sd))
         return ERR_INVALID_SD_;
-    auto key = std::make_pair(ascii_to_u16(ps_ascii), std::move(ep_u16));
-    tt::ScopedLock lk(g_local_rpc_sec_mu);
-    g_local_rpc_protseq_sec[std::move(key)] = LocalRpcSecPolicy{ std::move(sd_bytes), flags };
     return ERR_OK_;
 }
 

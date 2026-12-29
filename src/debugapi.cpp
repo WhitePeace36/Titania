@@ -283,7 +283,7 @@ void ev_lock(void)
 }
 void ev_unlock(void)
 {
-    if (__atomic_fetch_sub(&ev_lock_word, 1, __ATOMIC_RELEASE) != 1) { __atomic_store_n(&ev_lock_word, 0, __ATOMIC_RELEASE); tt_futex_wake(&ev_lock_word, INT_MAX); }
+    if (__atomic_fetch_sub(&ev_lock_word, 1, __ATOMIC_RELEASE) != 1) { __atomic_store_n(&ev_lock_word, 0, __ATOMIC_RELEASE); tt_futex_wake(&ev_lock_word, 1); }
 }
 /* the event in flight (event lock): what its thread waits for */
 struct ev_wait { uint32_t done, status; bool frozen, exc, locked; };   /* locked: its thread holds the event lock (send_event) */
@@ -3431,27 +3431,61 @@ bool tt_dbg_aedebug_launch(void)
     bool auto_on = (rquery(hkey, (const WCHAR *)k_auto, NULL, &type, (BYTE *)auto_val, &cb) == 0 &&
                     (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) &&
                     cb >= sizeof(WCHAR) && auto_val[0] == u'1');
-    WCHAR dbg_tpl[1024] = {};
-    DWORD dbg_type = 0, dbg_cb = sizeof(dbg_tpl) - sizeof(WCHAR);
-    bool have_dbg = auto_on &&
-                    (rquery(hkey, (const WCHAR *)k_dbg, NULL, &dbg_type, (BYTE *)dbg_tpl, &dbg_cb) == 0 &&
-                     (dbg_type == 1 || dbg_type == 2) && dbg_cb >= sizeof(WCHAR) && dbg_tpl[0]);
+    std::vector<WCHAR> dbg_buf;
+    DWORD dbg_type = 0, dbg_cb = 0;
+    bool have_dbg = false;
+    if (auto_on) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+            DWORD want_cb = dbg_cb;
+            LONG rc = rquery(hkey, (const WCHAR *)k_dbg, NULL, &dbg_type,
+                             dbg_buf.empty() ? NULL : (BYTE *)dbg_buf.data(), &want_cb);
+            if (rc == 0 && !dbg_buf.empty()) {
+                if ((dbg_type == 1 || dbg_type == 2) && want_cb >= sizeof(WCHAR)) {
+                    size_t chars = want_cb / sizeof(WCHAR);
+                    if (chars >= dbg_buf.size()) chars = dbg_buf.size() - 1;
+                    dbg_buf[chars] = 0;
+                    have_dbg = (dbg_buf[0] != 0);
+                }
+                break;
+            }
+            if ((rc == 0 && dbg_buf.empty()) || rc == 234 /* ERROR_MORE_DATA */) {
+                if ((dbg_type != 1 && dbg_type != 2) || want_cb < sizeof(WCHAR)) break;
+                size_t chars = (size_t)(want_cb / sizeof(WCHAR)) + ((want_cb & 1u) ? 1u : 0u);
+                size_t alloc_chars = 0;
+                if (chars > UINT32_MAX / sizeof(WCHAR) ||
+                    !tt::checked_add(chars, (size_t)1, &alloc_chars) ||
+                    !tt::try_vec_grow(dbg_buf, alloc_chars))
+                    break;
+                dbg_buf.assign(alloc_chars, 0);
+                dbg_cb = (DWORD)(chars * sizeof(WCHAR));
+                continue;
+            }
+            break;
+        }
+    }
     rclose(hkey);
     if (!have_dbg) return false;
-    dbg_tpl[std::min<size_t>(dbg_cb / sizeof(WCHAR), (sizeof(dbg_tpl) / sizeof(WCHAR)) - 1)] = 0;
 
     std::vector<WCHAR> tpl;
     if (dbg_type == 2 /* REG_EXPAND_SZ */) {
         typedef DWORD (WINAPI *exp_t)(const WCHAR *, WCHAR *, DWORD);
         if (auto exp = (exp_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW")) {
-            DWORD need = exp(dbg_tpl, NULL, 0);
-            if (need > 0 && need <= 4096) {
-                tpl.resize(need, 0);
-                if (!exp(dbg_tpl, tpl.data(), need)) tpl.clear();
+            DWORD cap = exp(dbg_buf.data(), NULL, 0);
+            bool exp_ok = false;
+            for (int attempt = 0; attempt < 4 && cap > 0; attempt++) {
+                size_t alloc_chars = 0;
+                if (!tt::checked_add((size_t)cap, (size_t)1, &alloc_chars) || !tt::try_vec_grow(tpl, alloc_chars))
+                    break;
+                tpl.assign(alloc_chars, 0);
+                DWORD got = exp(dbg_buf.data(), tpl.data(), cap);
+                if (got == 0) break;
+                if (got <= cap) { exp_ok = true; break; }
+                cap = got;
             }
+            if (!exp_ok) tpl.clear();
         }
     }
-    const WCHAR *src = tpl.empty() ? dbg_tpl : tpl.data();
+    const WCHAR *src = tpl.empty() ? dbg_buf.data() : tpl.data();
 
     struct AE_SEC_ATTR { DWORD len; void *sd; BOOL inherit; };
     struct AE_STARTUPINFOW {
@@ -3485,10 +3519,15 @@ bool tt_dbg_aedebug_launch(void)
     uint64_t vals[2] = { (uint64_t)gpid(), (uint64_t)(uintptr_t)ev };
     int arg_i = 0;
     std::vector<WCHAR> cmd;
-    cmd.reserve(256);
+    auto push_cmd = [&](WCHAR c) -> bool {
+        if (!tt::try_vec_grow(cmd, cmd.size() + 1)) return false;
+        cmd.push_back(c);
+        return true;
+    };
+    if (!tt::try_vec_grow(cmd, cmd.size() + 256)) { ch(ev); return false; }
     for (size_t i = 0; src[i]; ) {
         if (src[i] == u'%') {
-            if (src[i + 1] == u'%') { cmd.push_back(u'%'); i += 2; continue; }
+            if (src[i + 1] == u'%') { if (!push_cmd(u'%')) { ch(ev); return false; } i += 2; continue; }
             size_t j = i + 1;
             while (src[j] == u'l' || src[j] == u'h' || src[j] == u'I' || src[j] == u'z') {
                 if (src[j] == u'I' && ((src[j + 1] == u'6' && src[j + 2] == u'4') || (src[j + 1] == u'3' && src[j + 2] == u'2')))
@@ -3501,14 +3540,14 @@ bool tt_dbg_aedebug_launch(void)
                 char num[32];
                 const char *fmt = (sp == u'x' || sp == u'p') ? "%llx" : (sp == u'X' || sp == u'P') ? "%llX" : (sp == u'u') ? "%llu" : "%lld";
                 int n = snprintf(num, sizeof(num), fmt, (unsigned long long)vals[arg_i++]);
-                for (int k = 0; k < n; k++) cmd.push_back((WCHAR)(unsigned char)num[k]);
+                for (int k = 0; k < n; k++) if (!push_cmd((WCHAR)(unsigned char)num[k])) { ch(ev); return false; }
                 i = j + 1;
                 continue;
             }
         }
-        cmd.push_back(src[i++]);
+        if (!push_cmd(src[i++])) { ch(ev); return false; }
     }
-    cmd.push_back(0);
+    if (!push_cmd(0)) { ch(ev); return false; }
 
     AE_STARTUPINFOW si = {};
     si.cb = sizeof(si);

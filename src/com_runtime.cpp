@@ -732,7 +732,7 @@ HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, voi
     {
         tt::ScopedLock lk(servers_lock);
         for (server_dll &s : servers) if (s.mod == m) { s.used = true; s.models |= model; s.ok_since_100ns = 0; dup = true; break; }
-        if (!dup) servers.push_back({ m, false, true, model, 0 });
+        if (!dup && tt::try_vec_grow(servers, servers.size() + 1)) servers.push_back({ m, false, true, model, 0 });
     }
     if (dup) api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);   /* one reference per server is enough */
     return hr;
@@ -808,7 +808,8 @@ static HRESULT builtin_or_dll_class_object(const GUID &clsid, const GUID &iid, v
 }
 HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid, void **out)
 {
-    *out = nullptr;
+    void *z = nullptr;
+    if (!tt_probe_poke_copy(out, &z, sizeof(z))) return E_POINTER;
     if (ctx & CLSCTX_INPROC_SERVER) {   /* registration-free COM: the activation context before everything registered */
         HRESULT hr = sxs_class_object(clsid_in, iid, out);
         if (hr != REGDB_E_CLASSNOTREG) return hr;
@@ -847,11 +848,11 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
             tt_guid_format_a(clsid_in, lname, sizeof lname, false, true);
             HRESULT hr = inproc_from_registry(clsid_in, ctx, iid, out);
             if (hr >= 0) return hr;
-            *out = nullptr;
+            tt_probe_poke_copy(out, &z, sizeof(z));
             if (hr == REGDB_E_CLASSNOTREG && tt_redist_class(lname, REDIST_CLASS_MISSING) == 2) {   /* installed now: its server */
                 hr = inproc_from_registry(clsid_in, ctx, iid, out);
                 if (hr >= 0) return hr;
-                *out = nullptr;
+                tt_probe_poke_copy(out, &z, sizeof(z));
             }
             /* its registered server did not load: that error, as Windows (review 120 R2: on to the generic path) */
             if (hr != REGDB_E_CLASSNOTREG) {
@@ -928,21 +929,17 @@ static WINAPI __attribute__((noinline, cold)) void note_com_fail(const char *kin
 static WINAPI HRESULT tt_CoGetClassObject(const GUID *clsid, DWORD ctx, void *server, const GUID *iid, void **out)
 {
     (void)server;
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
-    *out = nullptr;
-    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
+    GUID local_clsid, local_iid;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)) ||
+        !tt_probe_peek_copy(&local_clsid, clsid, sizeof(GUID)) || !tt_probe_peek_copy(&local_iid, iid, sizeof(GUID)))
+        return E_INVALIDARG;
     if (ctx & 0x400000u /* CLSCTX_APPCONTAINER */) return E_INVALIDARG;
     if (tt_com_apartment() < 0) {
-        if (__builtin_expect(tt_debug, 0)) {
-            GUID g;
-            memcpy(&g, clsid, sizeof g);
-            note_com_fail("com", g, CO_E_NOTINITIALIZED, __builtin_return_address(0));
-        }
+        if (__builtin_expect(tt_debug, 0))
+            note_com_fail("com", local_clsid, CO_E_NOTINITIALIZED, __builtin_return_address(0));
         return CO_E_NOTINITIALIZED;
     }
-    GUID local_clsid, local_iid;
-    memcpy(&local_clsid, clsid, sizeof(GUID));
-    memcpy(&local_iid, iid, sizeof(GUID));
     HRESULT hr = tt_co_get_class_object(local_clsid, ctx, local_iid, out);
     if (__builtin_expect(tt_debug && hr < 0, 0))
         note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
@@ -1413,36 +1410,41 @@ static HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx
         tt_com_safe_release(cf);
         return E_FAIL;
     }
+    void *res = nullptr;
     {
         tt::UnwindUndo cf_undo(cf, [](void *p) { tt_com_safe_release(p); });
         GUID giid = iid;
-        { tt::AppCall app; hr = cf->CreateInstance(outer, giid, out); }
+        { tt::AppCall app; hr = cf->CreateInstance(outer, giid, &res); }
         cf_undo.end();
         tt_com_safe_release(cf);
     }
     /* a success code (S_FALSE) with an object is success (bug: the object was dropped unreleased and S_FALSE returned
      * with a NULL pointer; a factory's S_FALSE leaked the factory); a success without one fails instead of crashing */
-    if (hr >= 0 && *out) return S_OK;
-    *out = nullptr;
-    return hr < 0 ? hr : E_NOINTERFACE;
+    if (hr >= 0 && res) {
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
+            tt_com_safe_release(res);
+            return E_POINTER;
+        }
+        return S_OK;
+    }
+    void *z = nullptr;
+    bool ok = tt_probe_poke_copy(out, &z, sizeof(z));
+    if (hr < 0) return hr;
+    return ok ? E_NOINTERFACE : E_POINTER;
 }
 static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
-    *out = nullptr;
-    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
+    GUID local_clsid, local_iid;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)) ||
+        !tt_probe_peek_copy(&local_clsid, clsid, sizeof(GUID)) || !tt_probe_peek_copy(&local_iid, iid, sizeof(GUID)))
+        return E_INVALIDARG;
     long apt = tt_com_apartment();
     if (apt < 0) {
-        if (__builtin_expect(tt_debug, 0)) {
-            GUID g;
-            memcpy(&g, clsid, sizeof g);
-            note_com_fail("com", g, CO_E_NOTINITIALIZED, __builtin_return_address(0));
-        }
+        if (__builtin_expect(tt_debug, 0))
+            note_com_fail("com", local_clsid, CO_E_NOTINITIALIZED, __builtin_return_address(0));
         return CO_E_NOTINITIALIZED;
     }
-    GUID local_clsid, local_iid;
-    memcpy(&local_clsid, clsid, sizeof(GUID));
-    memcpy(&local_iid, iid, sizeof(GUID));
     if (local_clsid == CLSID_GlobalOptions && outer) return E_INVALIDARG;
     /* Forward (outer, iid) to IClassFactory::CreateInstance: non-aggregatable classes return
      * CLASS_E_NOAGGREGATION, while aggregatable classes (DirectShow, EVR, DMOs) return E_NOINTERFACE
@@ -1479,21 +1481,19 @@ struct MULTI_QI { const GUID *iid; void *itf; HRESULT hr; };
 static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, void *server, DWORD n, MULTI_QI *r)
 {
     (void)server;
-    if (!n || !r || !clsid || !tt_mem_readable(clsid, sizeof(GUID))) return E_INVALIDARG;
+    GUID local_clsid;
+    if (!n || !r || !clsid || !tt_mem_readable(clsid, sizeof(GUID)) ||
+        !tt_probe_peek_copy(&local_clsid, clsid, sizeof(GUID)))
+        return E_INVALIDARG;
     long apt = tt_com_apartment();
     if (apt < 0) {
-        if (__builtin_expect(tt_debug, 0)) {
-            GUID g;
-            memcpy(&g, clsid, sizeof g);
-            note_com_fail("com", g, CO_E_NOTINITIALIZED, __builtin_return_address(0));
-        }
+        if (__builtin_expect(tt_debug, 0))
+            note_com_fail("com", local_clsid, CO_E_NOTINITIALIZED, __builtin_return_address(0));
         return CO_E_NOTINITIALIZED;
     }
     if (!tt_probe_write_array(r, n, sizeof(MULTI_QI))) return E_INVALIDARG;
-    GUID local_clsid;
-    memcpy(&local_clsid, clsid, sizeof(GUID));
     if (local_clsid == CLSID_GlobalOptions && outer) return E_INVALIDARG;
-    struct MqiSnap { GUID iid; void *itf; };
+    struct MqiSnap { GUID iid; void *itf; HRESULT hr; };
     MqiSnap stack_snaps[16];
     MqiSnap *snaps = stack_snaps;
     tt::CallRefs refs;
@@ -1505,19 +1505,26 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
         refs.hold(snaps, free);
     }
     for (DWORD i = 0; i < n; i++) {
-        const GUID *piid = r[i].iid;
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        memcpy(&snaps[i].iid, piid, sizeof(GUID));
+        const GUID *piid = nullptr;
+        if (!tt_probe_peek_copy(&piid, &r[i].iid, sizeof(piid)) || !piid || !tt_mem_readable(piid, sizeof(GUID)) ||
+            !tt_probe_peek_copy(&snaps[i].iid, piid, sizeof(GUID)))
+            return E_INVALIDARG;
         snaps[i].itf = nullptr;
+        snaps[i].hr = E_NOINTERFACE;
     }
-    for (DWORD i = 0; i < n; i++) { r[i].itf = nullptr; r[i].hr = E_NOINTERFACE; }
+    for (DWORD i = 0; i < n; i++) {
+        void *z = nullptr;
+        HRESULT init_hr = E_NOINTERFACE;
+        if (!tt_probe_poke_copy(&r[i].itf, &z, sizeof(z)) || !tt_probe_poke_copy(&r[i].hr, &init_hr, sizeof(init_hr)))
+            return E_INVALIDARG;
+    }
     if (n == 1 && !outer) {
         tt::IUnknown *obj = nullptr;
         HRESULT hr = create_instance(local_clsid, nullptr, ctx, snaps[0].iid, (void **)&obj);
         if (hr) {
             if (__builtin_expect(tt_debug && hr < 0, 0))
                 note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
-            r[0].hr = hr;
+            tt_probe_poke_copy(&r[0].hr, &hr, sizeof(hr));
             return hr;
         }
         refs.hold(obj, tt_com_safe_release);
@@ -1530,9 +1537,15 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
                 obj = wrapped;
             }
         }
+        HRESULT ok_hr = S_OK;
+        if (!tt_probe_poke_copy(&r[0].itf, &obj, sizeof(obj)) || !tt_probe_poke_copy(&r[0].hr, &ok_hr, sizeof(ok_hr))) {
+            void *z = nullptr;
+            HRESULT init_hr = E_NOINTERFACE;
+            tt_probe_poke_copy(&r[0].itf, &z, sizeof(z));
+            tt_probe_poke_copy(&r[0].hr, &init_hr, sizeof(init_hr));
+            return E_POINTER;
+        }
         refs.give(obj);
-        r[0].itf = obj;
-        r[0].hr = S_OK;
         return S_OK;
     }
     tt::IUnknown *obj = nullptr;
@@ -1540,7 +1553,7 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
     if (hr) {
         if (__builtin_expect(tt_debug && hr < 0, 0))
             note_com_fail("com", local_clsid, hr, __builtin_return_address(0));
-        for (DWORD i = 0; i < n; i++) r[i].hr = hr;
+        for (DWORD i = 0; i < n; i++) tt_probe_poke_copy(&r[i].hr, &hr, sizeof(hr));
         return hr;
     }
     refs.hold(obj, tt_com_safe_release);
@@ -1564,30 +1577,59 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
             tt::AppCall app;
             qhr = obj->QueryInterface(giid, &itf);
         }
-        r[i].hr = qhr;
-        r[i].itf = itf;
-        if (qhr >= 0 && itf) {
-            snaps[i].itf = itf;
-            refs.hold(itf, tt_com_safe_release);
-        }
+        snaps[i].hr = qhr;
+        snaps[i].itf = itf;
+        if (qhr >= 0 && itf) refs.hold(itf, tt_com_safe_release);
         if (!qhr) got++;
     }
+    for (DWORD i = 0; i < n; i++) {
+        if (!tt_probe_poke_copy(&r[i].hr, &snaps[i].hr, sizeof(snaps[i].hr)) ||
+            !tt_probe_poke_copy(&r[i].itf, &snaps[i].itf, sizeof(snaps[i].itf))) {
+            void *z = nullptr;
+            HRESULT init_hr = E_NOINTERFACE;
+            for (DWORD j = 0; j <= i; j++) {
+                tt_probe_poke_copy(&r[j].itf, &z, sizeof(z));
+                tt_probe_poke_copy(&r[j].hr, &init_hr, sizeof(init_hr));
+            }
+            return E_POINTER;
+        }
+    }
     for (DWORD i = n; i-- > 0;) {
-        if (snaps[i].itf) refs.give(snaps[i].itf);
+        if (snaps[i].hr >= 0 && snaps[i].itf) refs.give(snaps[i].itf);
     }
     return got == n ? S_OK : got ? (HRESULT)0x00080012 /* CO_S_NOTALLINTERFACES */ : E_NOINTERFACE;
+}
+static bool try_hmod_set_insert(std::unordered_set<HMODULE> &set, HMODULE m)
+{
+    if (set.find(m) != set.end()) return true;
+    if (set.size() >= set.max_size()) return false;
+    size_t need = sizeof(HMODULE) + (size_t)64u;
+    size_t bc = set.bucket_count();
+    if (set.size() + 1u >= bc) {
+        size_t rb = 0;
+        if (!tt::checked_mul(std::max<size_t>(bc, (size_t)16u), (size_t)3u * sizeof(void *), &rb) ||
+            !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    if (!tt::try_alloc_probe(need)) return false;
+    set.insert(m);
+    return true;
 }
 static void com_unload_all_servers(void)
 {
     std::vector<HMODULE> unload;
     {
         tt::ScopedLock lk(servers_lock);
-        for (size_t i = 0; i < servers.size();) {
-            if (!servers[i].probing) {
+        size_t w = 0;
+        for (size_t i = 0; i < servers.size(); i++) {
+            if (!servers[i].probing && tt::try_vec_grow(unload, unload.size() + 1)) {
                 unload.push_back(servers[i].mod);
-                servers.erase(servers.begin() + (long)i);
-            } else i++;
+            } else {
+                if (w != i) servers[w] = servers[i];
+                w++;
+            }
         }
+        servers.resize(w);
     }
     auto fl = api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
     for (HMODULE m : unload) fl(m);
@@ -1601,6 +1643,7 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     typedef HRESULT (WINAPI *dcun_t)(void);
     struct ProbeCand {
         std::vector<HMODULE> mods;
+        std::unordered_set<HMODULE> mod_set;
         ProbeCand *next_retired = nullptr;
     };
     static ProbeCand *retired_probe_cands = nullptr;
@@ -1610,8 +1653,8 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     }
     auto *cand = new (std::nothrow) ProbeCand();
     if (!cand) return;
-    tt::BoxVec<HMODULE> ok_unload;   /* lives across DllCanUnloadNow */
-    if (!ok_unload.v) { delete cand; return; }
+    tt::Box<std::unordered_set<HMODULE>> ok_unload; /* lives across DllCanUnloadNow */
+    if (!ok_unload) { delete cand; return; }
     tt::BoxVec<HMODULE> unload;      /* lives across FreeLibrary */
     if (!unload.v) { delete cand; return; }
     tt::UnwindUndo probe_u((void *)nullptr, [](void *p) {
@@ -1619,8 +1662,8 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
         if (!pc) return;
         {
             tt::PlainLock lk(servers_lock);
-            for (HMODULE m : pc->mods)
-                for (server_dll &s : servers) if (s.mod == m) { s.probing = false; break; }
+            for (server_dll &s : servers)
+                if (pc->mod_set.find(s.mod) != pc->mod_set.end()) s.probing = false;
         }
         ProbeCand *h = __atomic_load_n(&retired_probe_cands, __ATOMIC_RELAXED);
         do { pc->next_retired = h; }
@@ -1633,6 +1676,8 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
         tt::ScopedLock lk(servers_lock);
         for (server_dll &s : servers) {
             if (s.probing) continue;
+            if (!tt::try_vec_grow(cand->mods, cand->mods.size() + 1) || !try_hmod_set_insert(cand->mod_set, s.mod))
+                break;
             s.probing = true;
             s.used = false;
             cand->mods.push_back(s.mod);
@@ -1646,7 +1691,7 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
         if (can && tt_code_callable((const void *)can)) {
             HRESULT hr = S_FALSE;
             { tt::AppCall app; hr = can(); }
-            if (hr == S_OK) ok_unload.v->push_back(m);
+            if (hr == S_OK) try_hmod_set_insert(*ok_unload, m);
         }
     }
     uint64_t now_100ns = tt_monotonic_100ns();
@@ -1654,30 +1699,36 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     uint64_t delay_100ns = (uint64_t)(delay == 0xFFFFFFFFu ? 600000u : delay) * 10000ull;
     {
         tt::ScopedLock lk(servers_lock);
-        for (HMODULE m : cand->mods) {
-            bool want = false;
-            for (HMODULE u : *ok_unload.v) if (u == m) { want = true; break; }
-            for (size_t i = 0; i < servers.size(); i++) {
-                if (servers[i].mod != m) continue;
-                bool eligible = is_sta ? ((servers[i].models & (SRV_MOD_STA | SRV_MOD_BOTH)) != 0)
-                                       : ((servers[i].models & (SRV_MOD_FREE | SRV_MOD_BOTH)) != 0);
-                if (want && !servers[i].used && eligible) {
-                    bool immediate = is_sta && (servers[i].models == SRV_MOD_STA);
-                    if (!servers[i].ok_since_100ns) servers[i].ok_since_100ns = now_100ns;
+        size_t w = 0;
+        for (size_t i = 0; i < servers.size(); i++) {
+            server_dll &s = servers[i];
+            bool drop = false;
+            if (cand->mod_set.find(s.mod) != cand->mod_set.end()) {
+                bool want = ok_unload->find(s.mod) != ok_unload->end();
+                bool eligible = is_sta ? ((s.models & (SRV_MOD_STA | SRV_MOD_BOTH)) != 0)
+                                       : ((s.models & (SRV_MOD_FREE | SRV_MOD_BOTH)) != 0);
+                if (want && !s.used && eligible) {
+                    bool immediate = is_sta && (s.models == SRV_MOD_STA);
+                    if (!s.ok_since_100ns) s.ok_since_100ns = now_100ns;
                     uint64_t need = immediate ? 0 : delay_100ns;
-                    if (need == 0 || (now_100ns - servers[i].ok_since_100ns) >= need) {
-                        unload.v->push_back(m);
-                        servers.erase(servers.begin() + (long)i);
+                    if ((need == 0 || (now_100ns - s.ok_since_100ns) >= need) &&
+                        tt::try_vec_grow(*unload.v, unload.v->size() + 1)) {
+                        unload.v->push_back(s.mod);
+                        drop = true;
                     } else {
-                        servers[i].probing = false;
+                        s.probing = false;
                     }
                 } else {
-                    if (!want || servers[i].used) servers[i].ok_since_100ns = 0;
-                    servers[i].probing = false;
+                    if (!want || s.used) s.ok_since_100ns = 0;
+                    s.probing = false;
                 }
-                break;
+            }
+            if (!drop) {
+                if (w != i) servers[w] = s;
+                w++;
             }
         }
+        servers.resize(w);
         probe_u.end();
     }
     delete cand;
