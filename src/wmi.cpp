@@ -2805,7 +2805,8 @@ static void set_null(prop &p)
 
 namespace {
 
-static void fill_variant(const prop &p, VARIANT *v)
+template <class P>
+static void fill_variant(const P &p, VARIANT *v)
 {
     tt_VariantInit(v);
     if (p.null) { v->vt = VT_NULL; return; }
@@ -3960,12 +3961,25 @@ public:
             std::vector<prop_snap> props;
             VARIANT ov, mv;
             CmpSnap() { tt_VariantInit(&ov); tt_VariantInit(&mv); }
+            static void clear_var(VARIANT &v)
+            {
+                VARIANT tmp = v;
+                tt_VariantInit(&v);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_VariantClear(&tmp);
+            }
             static void cleanup(void *x)
             {
                 auto *s = static_cast<CmpSnap *>(x);
                 if (!s) return;
-                if (!tt_unwind_ending) { tt_VariantClear(&s->mv); tt_VariantClear(&s->ov); }
+                VARIANT mv = s->mv, ov = s->ov;
+                tt_VariantInit(&s->mv);
+                tt_VariantInit(&s->ov);
                 delete s;
+                if (!tt_unwind_ending) {
+                    tt_VariantClear(&mv);
+                    tt_VariantClear(&ov);
+                }
             }
         };
         struct CmpSnapGuard {
@@ -3974,10 +3988,9 @@ public:
             __attribute__((always_inline)) explicit CmpSnapGuard(CmpSnap *x) : p(x), undo(x, CmpSnap::cleanup) {}
             __attribute__((always_inline)) ~CmpSnapGuard()
             {
+                undo.back();
                 undo.end();
-                tt_VariantClear(&p->mv);
-                tt_VariantClear(&p->ov);
-                delete p;
+                CmpSnap::cleanup(p);
             }
             CmpSnapGuard(const CmpSnapGuard &) = delete;
             CmpSnapGuard &operator=(const CmpSnapGuard &) = delete;
@@ -4017,29 +4030,63 @@ public:
         HRESULT ghr = wmi_guest_get(other, u"__CLASS", &snap->ov);
         if (FAILED(ghr)) return WBEM_S_DIFFERENT;
         bool cls_ok = false;
-        {
-            std::string ocls = snap->ov.vt == VT_BSTR ? u8(snap->ov.bstrVal) : "";
-            cls_ok = ieq(snap->cls, ocls);
+        if (snap->ov.vt == VT_BSTR) {
+            if (!snap->ov.bstrVal) {
+                cls_ok = snap->cls.empty();
+            } else {
+                std::u16string tmp;
+                if (tt_peek_guest_wstr((const WCHAR *)snap->ov.bstrVal, tmp))
+                    cls_ok = ieq(snap->cls, u8((const WCHAR *)tmp.c_str()));
+            }
+        } else {
+            cls_ok = snap->cls.empty();
         }
-        tt_VariantClear(&snap->ov);
+        CmpSnap::clear_var(snap->ov);
         if (!cls_ok) return WBEM_S_DIFFERENT;
 
         ghr = wmi_guest_get(other, u"__GENUS", &snap->ov);
         if (SUCCEEDED(ghr)) {
             bool match_g = (snap->ov.vt != VT_I4) || (snap->ov.lVal == snap->genus);
-            tt_VariantClear(&snap->ov);
+            CmpSnap::clear_var(snap->ov);
             if (!match_g) return WBEM_S_DIFFERENT;
+        } else {
+            CmpSnap::clear_var(snap->ov);
         }
         ghr = wmi_guest_get(other, u"__PROPERTY_COUNT", &snap->ov);
         if (SUCCEEDED(ghr)) {
             bool match_c = (snap->ov.vt != VT_I4) || ((size_t)snap->ov.lVal == snap->props.size());
-            tt_VariantClear(&snap->ov);
+            CmpSnap::clear_var(snap->ov);
             if (!match_c) return WBEM_S_DIFFERENT;
+        } else {
+            CmpSnap::clear_var(snap->ov);
         }
 
-        auto bstr_eq = [](BSTR a, BSTR b) -> bool {
-            UINT la = tt_SysStringLen(a), lb = tt_SysStringLen(b);
-            return la == lb && (la == 0 || memcmp(a, b, (size_t)la * sizeof(WCHAR)) == 0);
+        auto probe_bstr_len = [](BSTR s, UINT *len_out) -> bool {
+            if (!s) { *len_out = 0; return true; }
+            if ((uintptr_t)s < 4) return false;
+            DWORD blen = 0;
+            if (!tt_probe_peek_copy(&blen, (const uint8_t *)s - 4, sizeof(blen))) return false;
+            *len_out = blen / 2;
+            return true;
+        };
+        auto bstr_eq = [&](BSTR a, BSTR b) -> bool {
+            UINT la = 0, lb = 0;
+            if (!probe_bstr_len(a, &la) || !probe_bstr_len(b, &lb)) return false;
+            if (la != lb) return false;
+            if (la == 0) return true;
+            WCHAR ba[256], bb[256];
+            size_t off = 0;
+            while (off < (size_t)la) {
+                size_t chunk = (size_t)la - off;
+                if (chunk > 256) chunk = 256;
+                size_t nbytes = chunk * sizeof(WCHAR);
+                if (!tt_probe_peek_copy(ba, a + off, nbytes) ||
+                    !tt_probe_peek_copy(bb, b + off, nbytes))
+                    return false;
+                if (memcmp(ba, bb, nbytes) != 0) return false;
+                off += chunk;
+            }
+            return true;
         };
         auto sa_eq = [&](VARTYPE vt, SAFEARRAY *a, SAFEARRAY *b) -> bool {
             if (a == b) return true;
@@ -4085,10 +4132,7 @@ public:
             const prop_snap &ps = snap->props[idx];
             ghr = wmi_guest_get_u8(other, ps.name, &snap->ov);
             if (FAILED(ghr)) return WBEM_S_DIFFERENT;
-            {
-                prop tmp = { ps.name, ps.cim, ps.s, ps.n, ps.null, ps.d, {}, 0, false, ps.bytes, ps.i32s, ps.strs };
-                fill_variant(tmp, &snap->mv);
-            }
+            fill_variant(ps, &snap->mv);
             VARIANT &mv = snap->mv;
             VARIANT &ov = snap->ov;
             bool same = (mv.vt == ov.vt);
@@ -4129,7 +4173,8 @@ public:
                     }
                 }
             }
-            tt_VariantClear(&mv); tt_VariantClear(&ov);
+            CmpSnap::clear_var(snap->mv);
+            CmpSnap::clear_var(snap->ov);
             if (!same) return WBEM_S_DIFFERENT;
         }
         return WBEM_S_SAME;

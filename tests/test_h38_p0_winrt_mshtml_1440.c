@@ -1037,7 +1037,7 @@ static void test_winrt_h42_com09(void)
     uint32_t actual = 77;
     /* IIterator: 6 Current, 7 HasCurrent, 8 MoveNext, 9 GetMany */
     HRESULT hr = ((fn_iter_getmany)VT(iter)[9])(iter, 1, straddle_out, &actual);
-    CHECK(hr == E_POINTER && actual == 0, "GetMany RW->RO straddle hr=0x%08lx actual=%u", (unsigned long)hr, (unsigned)actual);
+    CHECK(hr == E_POINTER && actual == 77, "GetMany RW->RO straddle hr=0x%08lx actual=%u", (unsigned long)hr, (unsigned)actual);
 
     /* Legitimate GetMany still succeeds with cursor intact! */
     void *got_item = NULL;

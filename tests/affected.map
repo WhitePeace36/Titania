@@ -21924,3 +21924,9 @@ tests/test_h41_p0_ole32_mshtml_1440.c ^test_h41_p0_ole32_mshtml_1440\b
 # test_h44_p0_csi_oleaut_1440: Hunt 44 P0 H44-CSI-04 & P1 H44-CSI-05 (oleaut32_ext)
 src/oleaut32_ext.cpp                  ^test_h44_p0_csi_oleaut_1440\b
 tests/test_h44_p0_csi_oleaut_1440.c   ^test_h44_p0_csi_oleaut_1440\b
+# test_h44_p0_csi_wmi_winrt_1440: Hunt 44 P0 CSI WMI + WinRT (wmi, winrt_storage, winrt_classes_ext, windows_storage)
+src/wmi.cpp                           ^test_h44_p0_csi_wmi_winrt_1440\b
+src/util/winrt_storage.h              ^test_h44_p0_csi_wmi_winrt_1440\b
+src/winrt_classes_ext.cpp             ^test_h44_p0_csi_wmi_winrt_1440\b
+src/windows_storage.cpp               ^test_h44_p0_csi_wmi_winrt_1440\b
+tests/test_h44_p0_csi_wmi_winrt_1440.c ^test_h44_p0_csi_wmi_winrt_1440\b

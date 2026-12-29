@@ -2137,6 +2137,7 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
     }
     HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
+        tt::WinRtSelfPin self_pin(static_cast<IIterator_Inspectable_ws *>(this));
         return tt_winrt_iter_get_many(mu, idx, items, cap, out, actual);
     }
 };
@@ -2228,6 +2229,7 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
     }
     HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
+        tt::WinRtSelfPin self_pin(static_cast<IVectorView_Inspectable_ws *>(this));
         return tt_winrt_vec_get_many(items, start, cap, out, actual, true);
     }
 };

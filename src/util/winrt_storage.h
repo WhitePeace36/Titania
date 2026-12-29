@@ -5,7 +5,9 @@
 #include "titania.h"
 #include "winrt.h"
 #include "guest_probe.h"
+#include "box_vec.h"
 #include "call_refs.h"
+#include "try_alloc.h"
 #include "unwind_undo.h"
 #include <algorithm>
 #include <pthread.h>
@@ -155,31 +157,126 @@ struct WinRtTxStream {
     }
 };
 
+struct WinRtSelfPin {
+    tt::IUnknown *u;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit WinRtSelfPin(tt::IUnknown *x)
+        : u(x), undo(x, [](void *p) { if (p && !tt_unwind_ending) static_cast<tt::IUnknown *>(p)->Release(); })
+    { if (u) u->AddRef(); }
+    __attribute__((always_inline)) ~WinRtSelfPin() { undo.end(); if (u) u->Release(); }
+    WinRtSelfPin(const WinRtSelfPin &) = delete;
+    WinRtSelfPin &operator=(const WinRtSelfPin &) = delete;
+};
+
 } // namespace tt
+
+static inline bool tt_winrt_probe_zero(void *dst, size_t n)
+{
+    if (!n) return true;
+    if (!tt_mem_writable(dst, n)) return false;
+    alignas(64) static const uint8_t zeros[4096] = {};
+    size_t off = 0;
+    while (off < n) {
+        size_t chunk = n - off < sizeof(zeros) ? n - off : sizeof(zeros);
+        if (!tt_probe_poke_copy((uint8_t *)dst + off, zeros, chunk)) return false;
+        off += chunk;
+    }
+    return true;
+}
+
+static inline void tt_winrt_drain_inspectables(void *p)
+{
+    auto *v = static_cast<std::vector<tt::IInspectable *> *>(p);
+    if (!v) return;
+    while (!v->empty()) {
+        tt::IInspectable *el = v->back();
+        v->pop_back();
+        if (el) tt::com_release_safe(el);
+    }
+}
 
 static inline HRESULT tt_winrt_iter_get_many(pthread_mutex_t &mu, size_t &idx,
                                              const std::vector<tt::IInspectable *> &items,
                                              uint32_t cap, tt::IInspectable **out, uint32_t *actual)
 {
     if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_POINTER;
-    *actual = 0;
-    if (!cap) return S_OK;
     size_t bytes = 0;
-    if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes))
+    if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes)))
         return E_POINTER;
+    if (!cap) {
+        uint32_t zero = 0;
+        return tt_probe_poke_copy(actual, &zero, sizeof(zero)) ? S_OK : E_POINTER;
+    }
+    struct IterCursorRollback {
+        pthread_mutex_t *mu;
+        size_t *idx;
+        size_t start;
+        size_t end;
+        bool active;
+        static void rollback(void *p)
+        {
+            auto *r = static_cast<IterCursorRollback *>(p);
+            if (!r) return;
+            if (!tt_unwind_ending && r->active) {
+                tt::ScopedLock lk(*r->mu);
+                if (*r->idx == r->end) *r->idx = r->start;
+            }
+            delete r;
+        }
+    };
+    tt::BoxVec<tt::IInspectable *> staged;
+    auto *rb = new (std::nothrow) IterCursorRollback{ &mu, &idx, 0, 0, false };
+    if (!staged.v || !rb) { delete rb; return E_OUTOFMEMORY; }
+    tt::CallRefs refs;
+    refs.hold(staged.v, tt_winrt_drain_inspectables);
+    refs.hold(rb, IterCursorRollback::rollback);
     size_t start = 0, take = 0;
     {
         tt::ScopedLock lk(mu);
-        start = idx;
+        start = idx < items.size() ? idx : items.size();
         take = std::min((size_t)cap, items.size() - start);
         idx = start + take;
+        rb->start = start;
+        rb->end = start + take;
+        rb->active = (take > 0);
+    }
+    if (!take) {
+        refs.give(rb);
+        delete rb;
+        refs.give(staged.v);
+        uint32_t zero = 0;
+        return tt_probe_poke_copy(actual, &zero, sizeof(zero)) ? S_OK : E_POINTER;
+    }
+    if (!tt::try_vec_grow(*staged.v, take)) {
+        refs.undo(rb);
+        refs.give(staged.v);
+        return E_OUTOFMEMORY;
     }
     for (size_t k = 0; k < take; ++k) {
-        if (items[start + k]) { tt::AppCall app; items[start + k]->AddRef(); }
-        out[k] = items[start + k];
+        tt::IInspectable *el = items[start + k];
+        if (el) { tt::AppCall app; el->AddRef(); }
+        staged.v->push_back(el);
     }
-    *actual = (uint32_t)take;
-    return S_OK;
+    size_t copy_bytes = take * sizeof(void *);
+    uint32_t cnt = (uint32_t)take;
+    bool ok = tt_mem_writable(actual, sizeof(*actual)) && tt_mem_writable(out, copy_bytes);
+    bool wrote_out = false;
+    if (ok) {
+        ok = tt_probe_poke_copy(out, staged.v->data(), copy_bytes);
+        wrote_out = ok;
+    }
+    if (ok) ok = tt_probe_poke_copy(actual, &cnt, sizeof(cnt));
+    if (ok) {
+        refs.give(rb);
+        delete rb;
+        refs.give(staged.v);
+        return S_OK;
+    }
+    if (wrote_out) tt_winrt_probe_zero(out, copy_bytes);
+    refs.undo(rb);
+    tt_winrt_drain_inspectables(staged.v);
+    refs.give(staged.v);
+    return E_POINTER;
 }
 
 static inline HRESULT tt_winrt_vec_get_many(const std::vector<tt::IInspectable *> &items,
@@ -187,27 +284,54 @@ static inline HRESULT tt_winrt_vec_get_many(const std::vector<tt::IInspectable *
                                             uint32_t *actual, bool bounds_err)
 {
     if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_POINTER;
-    *actual = 0;
+    size_t bytes = 0;
+    if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes)))
+        return E_POINTER;
     if (bounds_err) {
-        if (cap) {
-            size_t bytes = 0;
-            if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes))
-                return E_POINTER;
-            memset(out, 0, bytes);
+        if (start > items.size()) {
+            uint32_t zero = 0;
+            if (!tt_probe_poke_copy(actual, &zero, sizeof(zero))) return E_POINTER;
+            return (HRESULT)0x8000000Bu /* E_BOUNDS */;
         }
-        if (start > items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
-        if (!cap || start == items.size()) return S_OK;
+        if (!cap || start == items.size()) {
+            if (bytes && !tt_winrt_probe_zero(out, bytes)) return E_POINTER;
+            uint32_t zero = 0;
+            return tt_probe_poke_copy(actual, &zero, sizeof(zero)) ? S_OK : E_POINTER;
+        }
     } else {
-        if (!cap || start >= items.size()) return S_OK;
-        size_t bytes = 0;
-        if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes))
-            return E_POINTER;
+        if (!cap || start >= items.size()) {
+            uint32_t zero = 0;
+            return tt_probe_poke_copy(actual, &zero, sizeof(zero)) ? S_OK : E_POINTER;
+        }
     }
-    uint32_t n = 0;
-    for (size_t i = start; i < items.size() && n < cap; ++i, ++n) {
-        if (items[i]) { tt::AppCall app; items[i]->AddRef(); }
-        out[n] = items[i];
+    size_t take = std::min((size_t)cap, items.size() - (size_t)start);
+    tt::BoxVec<tt::IInspectable *> staged;
+    if (!staged.v || !tt::try_vec_grow(*staged.v, take)) return E_OUTOFMEMORY;
+    tt::CallRefs refs;
+    refs.hold(staged.v, tt_winrt_drain_inspectables);
+    for (size_t k = 0; k < take; ++k) {
+        tt::IInspectable *el = items[(size_t)start + k];
+        if (el) { tt::AppCall app; el->AddRef(); }
+        staged.v->push_back(el);
     }
-    *actual = n;
-    return S_OK;
+    size_t copy_bytes = take * sizeof(void *);
+    uint32_t cnt = (uint32_t)take;
+    bool ok = tt_mem_writable(actual, sizeof(*actual)) &&
+              tt_mem_writable(out, bounds_err ? bytes : copy_bytes);
+    bool wrote_out = false;
+    if (ok && bounds_err && bytes > copy_bytes)
+        ok = tt_winrt_probe_zero((uint8_t *)out + copy_bytes, bytes - copy_bytes);
+    if (ok) {
+        ok = tt_probe_poke_copy(out, staged.v->data(), copy_bytes);
+        wrote_out = ok;
+    }
+    if (ok) ok = tt_probe_poke_copy(actual, &cnt, sizeof(cnt));
+    if (ok) {
+        refs.give(staged.v);
+        return S_OK;
+    }
+    if (wrote_out) tt_winrt_probe_zero(out, copy_bytes);
+    tt_winrt_drain_inspectables(staged.v);
+    refs.give(staged.v);
+    return E_POINTER;
 }

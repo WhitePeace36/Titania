@@ -11728,6 +11728,7 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
+        SelfPin self_pin(static_cast<IIterator_<tt::IInspectable *> *>(this));
         return tt_winrt_iter_get_many(mu_, idx_, items_, cap, out, actual);
     }
 };
@@ -11805,6 +11806,7 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t start, uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
     {
+        SelfPin self_pin(static_cast<IVectorView_<tt::IInspectable *> *>(this));
         return tt_winrt_vec_get_many(items_, start, cap, out, actual, false);
     }
 };
@@ -13671,10 +13673,33 @@ public:
     HRESULT WINAPI AddVideoEffectWithSettings(HSTRING id, uint8_t req, tt::IInspectable *cfg) override { return add_effect(video_effects_, id, req, cfg); }
     HRESULT WINAPI ClearEffects() override
     {
-        std::vector<EffectDef> da, dv;
-        { tt::ScopedLock l(mu_); da.swap(audio_effects_); dv.swap(video_effects_); }
-        for (auto &e : da) if (e.cfg) tt::com_release_safe(e.cfg);
-        for (auto &e : dv) if (e.cfg) tt::com_release_safe(e.cfg);
+        {
+            tt::ScopedLock l(mu_);
+            if (audio_effects_.empty() && video_effects_.empty()) return S_OK;
+        }
+        tt::BoxVec<EffectDef> da, dv;
+        if (!da.v || !dv.v) return E_OUTOFMEMORY;
+        auto drain_effects = [](void *p) {
+            auto *v = static_cast<std::vector<EffectDef> *>(p);
+            if (!v) return;
+            while (!v->empty()) {
+                tt::IInspectable *cfg = v->back().cfg;
+                v->pop_back();
+                if (cfg) tt::com_release_safe(cfg);
+            }
+        };
+        tt::CallRefs refs;
+        refs.hold(dv.v, drain_effects);
+        refs.hold(da.v, drain_effects);
+        {
+            tt::ScopedLock l(mu_);
+            da.v->swap(audio_effects_);
+            dv.v->swap(video_effects_);
+        }
+        drain_effects(da.v);
+        refs.give(da.v);
+        drain_effects(dv.v);
+        refs.give(dv.v);
         return S_OK;
     }
     HRESULT WINAPI PrepareFileTranscodeAsync(tt::IInspectable *src, tt::IInspectable *dst, tt::IInspectable *prof, tt::IInspectable **op) override
@@ -18775,47 +18800,60 @@ public:
     HRESULT WINAPI Insert(HSTRING key, Val value, uint8_t *replaced) override
     {
         if (!tt_probe_write_obj(replaced)) return E_POINTER;
-        *replaced = 0;
-        std::u16string k;
-        if (!read_hstring_u16(key, k)) return E_INVALIDARG;
-        Stored st{};
-        if (!Traits::store_from_in(value, st)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IMap_S_<Val> *>(this));
+        WinrtUnwindBox<std::u16string> k;
+        if (!k) return E_OUTOFMEMORY;
+        if (!read_hstring_u16(key, *k)) return E_INVALIDARG;
         bool was_rep = false;
-        Stored old{};
-        bool had_old = false;
         {
-            tt::ScopedLock l(mu_);
-            auto it = items_.find(k);
-            if (it != items_.end()) {
-                was_rep = true;
-                old = std::move(it->second);
-                had_old = true;
-                it->second = std::move(st);
-            } else {
-                items_.emplace(k, std::move(st));
+            Stored st{};
+            if (!Traits::store_from_in(value, st)) return E_INVALIDARG;
+            if constexpr (Traits::is_property_set) {
+                if (!tt_probe_write_obj(replaced)) {
+                    Traits::drop_stored(st);
+                    return E_POINTER;
+                }
             }
-            __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+            Stored old{};
+            bool had_old = false;
+            {
+                tt::ScopedLock l(mu_);
+                auto it = items_.find(*k);
+                if (it != items_.end()) {
+                    was_rep = true;
+                    old = std::move(it->second);
+                    had_old = true;
+                    it->second = std::move(st);
+                } else {
+                    items_.emplace(*k, std::move(st));
+                }
+                __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+            }
+            if (had_old) Traits::drop_stored(old);
         }
-        if (had_old) Traits::drop_stored(old);
-        *replaced = was_rep ? 1 : 0;
-        fire_changed(was_rep ? 3 /* ItemChanged */ : 1 /* ItemInserted */, k);
+        fire_changed(was_rep ? 3 /* ItemChanged */ : 1 /* ItemInserted */, *k);
+        if (!wr_poke(replaced, (uint8_t)(was_rep ? 1 : 0))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Remove(HSTRING key) override
     {
-        std::u16string k;
-        if (!read_hstring_u16(key, k)) return E_INVALIDARG;
-        Stored old{};
+        SelfPin self_pin(static_cast<IMap_S_<Val> *>(this));
+        WinrtUnwindBox<std::u16string> k;
+        if (!k) return E_OUTOFMEMORY;
+        if (!read_hstring_u16(key, *k)) return E_INVALIDARG;
         {
-            tt::ScopedLock l(mu_);
-            auto it = items_.find(k);
-            if (it == items_.end()) return E_BOUNDS;
-            old = std::move(it->second);
-            items_.erase(it);
-            __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+            Stored old{};
+            {
+                tt::ScopedLock l(mu_);
+                auto it = items_.find(*k);
+                if (it == items_.end()) return E_BOUNDS;
+                old = std::move(it->second);
+                items_.erase(it);
+                __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+            }
+            Traits::drop_stored(old);
         }
-        Traits::drop_stored(old);
-        fire_changed(2 /* ItemRemoved */, k);
+        fire_changed(2 /* ItemRemoved */, *k);
         return S_OK;
     }
     HRESULT WINAPI Clear() override
