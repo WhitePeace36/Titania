@@ -21655,3 +21655,10 @@ src/d2d1_clip.cpp                       ^test_h38_p2_dml_shf_d2d_1440\b
 src/amd_gpu.cpp                         ^test_h38_p2_dml_shf_d2d_1440\b
 src/comdlg_extra.cpp                    ^test_h38_p2_dml_shf_d2d_1440\b
 tests/test_h38_p2_dml_shf_d2d_1440.c    ^test_h38_p2_dml_shf_d2d_1440\b
+
+# test_h38_p0_winrt_mshtml_1440: Bug Hunt 38+41 P0 (H38-UI-01, H38-UI-02, H41-MEM-04, H38-COM-02)
+src/winrt_classes_ext.cpp             ^test_h38_p0_winrt_mshtml_1440\b
+src/mshtml_dom.cpp                    ^test_h38_p0_winrt_mshtml_1440\b
+src/taskschd.cpp                      ^test_h38_p0_winrt_mshtml_1440\b
+src/oleaut32_ext.cpp                  ^test_h38_p0_winrt_mshtml_1440\b
+tests/test_h38_p0_winrt_mshtml_1440.c ^test_h38_p0_winrt_mshtml_1440\b

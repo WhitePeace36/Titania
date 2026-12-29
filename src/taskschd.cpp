@@ -631,11 +631,13 @@ template <class Self, class Base = IDispatch> struct Disp : tt::Com<Self, Base> 
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (!(*piid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
         tt::CallRefs refs;
+        Base *self = static_cast<Self *>(this);
+        self->AddRef();
+        refs.hold(self);
         tt::IUnknown *ti = nullptr;
         HRESULT hr = disp_typeinfo(Self::iid(), &ti_cache, &ti);
         if (hr < 0) return hr;
         refs.hold(ti, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-        Base *self = static_cast<Self *>(this);
         return fn<HRESULT (WINAPI *)(void *, tt::IUnknown *, DISPID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *)>("oleaut32", "DispInvoke")(
             self, ti, id, flags, dp, res, ei, argerr);
     }
@@ -972,13 +974,32 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
         return S_OK;
     }
 };
-/* a collection's index: 1-based numbers, or a name (folders, tasks) */
-HRESULT index_of(const VARIANT &v, LONG *i, std::string *name)
+template <typename T>
+static inline bool ts_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
+
+template <class T> struct TsSelfPin {
+    T *p_;
+    tt::UnwindUndo undo_;
+    [[gnu::always_inline]] explicit TsSelfPin(T *p)
+        : p_(p), undo_(static_cast<void *>(p), [](void *x) { static_cast<T *>(x)->Release(); })
+    {
+        p_->AddRef();
+    }
+    [[gnu::always_inline]] ~TsSelfPin()
+    {
+        undo_.end();
+        p_->Release();
+    }
+    TsSelfPin(const TsSelfPin &) = delete;
+    TsSelfPin &operator=(const TsSelfPin &) = delete;
+};
+
+/* Coerce a non-BSTR collection index to 1-based LONG via VariantChangeType (may invoke guest IDispatch::Invoke). */
+HRESULT index_of_i4(const VARIANT &v, LONG *i)
 {
-    name->clear(); *i = 0;
-    if (v.vt == VT_BSTR) return read_bstr_u8(v.bstrVal, name) ? S_OK : E_INVALIDARG;
+    *i = 0;
     VARIANT t; tt_VariantInit(&t);
-    if (tt_VariantChangeType(&t, &v, 0, VT_I4)) return E_INVALIDARG;
+    if (tt_VariantChangeType(&t, &v, 0, VT_I4) < 0) return E_INVALIDARG;
     *i = t.lVal;
     return S_OK;
 }
@@ -1285,13 +1306,10 @@ struct TaskNamedValueCollection final : Part<TaskNamedValueCollection, ITaskName
     }
     HRESULT WINAPI get_Item(VARIANT index, ITaskNamedValuePair_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        *out = nullptr;
-        VARIANT iv{};
-        if (fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType")(&iv, &index, 0, VT_I4) < 0)
-            return E_INVALIDARG;
-        LONG i = iv.lVal;
-        if (i < 1) return E_INVALIDARG;
+        if (!out_ok(out) || !ts_poke(out, (ITaskNamedValuePair_ *)nullptr)) return E_POINTER;
+        TsSelfPin<TaskNamedValueCollection> self_pin(this);
+        LONG i = 0;
+        if (index_of_i4(index, &i) || i < 1) return E_INVALIDARG;
         TaskNamedValuePair *item = nullptr;
         {
             tt::ScopedLock l(tree_lock);
@@ -1300,7 +1318,7 @@ struct TaskNamedValueCollection final : Part<TaskNamedValueCollection, ITaskName
             item = make_part<TaskNamedValuePair>(q->kids[(size_t)i - 1]);
         }
         if (!item) return E_OUTOFMEMORY;
-        *out = item;
+        if (!ts_poke(out, static_cast<ITaskNamedValuePair_ *>(item))) { item->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override
@@ -1689,8 +1707,11 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
     }
     HRESULT WINAPI Remove(VARIANT index) override
     {
-        LONG idx = 0; std::string name;
-        if (index_of(index, &idx, &name)) return E_INVALIDARG;
+        TsSelfPin<TriggerCollection> self_pin(this);
+        LONG idx = 0;
+        if (index.vt != VT_BSTR && index_of_i4(index, &idx)) return E_INVALIDARG;
+        std::string name;
+        if (index.vt == VT_BSTR && !read_bstr_u8(index.bstrVal, &name)) return E_INVALIDARG;
         tt::ScopedLock l(tree_lock);
         Node *n = nth_parsed(find(p.root, "Triggers"), idx, name, nullptr);
         if (!n) return E_INVALIDARG;
@@ -1817,8 +1838,11 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
     }
     HRESULT WINAPI Remove(VARIANT index) override
     {
-        LONG idx = 0; std::string name;
-        if (index_of(index, &idx, &name)) return E_INVALIDARG;
+        TsSelfPin<ActionCollection> self_pin(this);
+        LONG idx = 0;
+        if (index.vt != VT_BSTR && index_of_i4(index, &idx)) return E_INVALIDARG;
+        std::string name;
+        if (index.vt == VT_BSTR && !read_bstr_u8(index.bstrVal, &name)) return E_INVALIDARG;
         tt::ScopedLock l(tree_lock);
         Node *n = nth_parsed(find(p.root, "Actions"), idx, name, nullptr);
         if (!n) return E_INVALIDARG;
@@ -2008,12 +2032,13 @@ struct RunningTaskCollection final : Disp<RunningTaskCollection, IRunningTaskCol
     HRESULT WINAPI get_Count(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, IRunningTask_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        LONG i; std::string name;
-        if (index_of(index, &i, &name) || !name.empty() || i < 1 || (size_t)i > items.size()) return E_INVALIDARG;
+        if (!out_ok(out) || !ts_poke(out, (IRunningTask_ *)nullptr)) return E_POINTER;
+        TsSelfPin<RunningTaskCollection> self_pin(this);
+        LONG i = 0;
+        if (index.vt == VT_BSTR || index_of_i4(index, &i) || i < 1 || (size_t)i > items.size()) return E_INVALIDARG;
         IRunningTask_ *it = items[(size_t)i - 1];
         { tt::AppCall app; it->AddRef(); }
-        if (!tt_poke(out, it)) { tt::com_release_safe(it); return E_POINTER; }
+        if (!ts_poke(out, it)) { tt::com_release_safe(it); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override { return enum_of<RunningTask, IDispatch>(items, out); }
@@ -2283,17 +2308,27 @@ struct RegisteredTaskCollection final : Disp<RegisteredTaskCollection, IRegister
     HRESULT WINAPI get_Count(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, IRegisteredTask_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        LONG i; std::string name;
-        if (index_of(index, &i, &name)) return E_INVALIDARG;
-        for (size_t k = 0; k < items.size(); k++)
-            if (name.empty() ? (LONG)k + 1 == i : !strcasecmp(items[k]->parts.back().c_str(), name.c_str())) {
-                IRegisteredTask_ *it = items[k];
-                { tt::AppCall app; it->AddRef(); }
-                if (!tt_poke(out, it)) { tt::com_release_safe(it); return E_POINTER; }
-                return S_OK;
+        if (!out_ok(out) || !ts_poke(out, (IRegisteredTask_ *)nullptr)) return E_POINTER;
+        TsSelfPin<RegisteredTaskCollection> self_pin(this);
+        LONG i = 0;
+        if (index.vt != VT_BSTR && index_of_i4(index, &i)) return E_INVALIDARG;
+        IRegisteredTask_ *it = nullptr;
+        bool by_name = false;
+        {
+            std::string name;
+            if (index.vt == VT_BSTR && !read_bstr_u8(index.bstrVal, &name)) return E_INVALIDARG;
+            by_name = !name.empty();
+            for (size_t k = 0; k < items.size(); k++) {
+                if (!by_name ? (LONG)k + 1 == i : !strcasecmp(items[k]->parts.back().c_str(), name.c_str())) {
+                    it = items[k];
+                    break;
+                }
             }
-        return name.empty() ? E_INVALIDARG : ERR_FILE_NOT_FOUND;
+        }
+        if (!it) return by_name ? ERR_FILE_NOT_FOUND : E_INVALIDARG;
+        { tt::AppCall app; it->AddRef(); }
+        if (!ts_poke(out, it)) { tt::com_release_safe(it); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override { return enum_of<RegisteredTask, IDispatch>(items, out); }
 };
@@ -2557,17 +2592,27 @@ struct FolderCollection final : Disp<FolderCollection, ITaskFolderCollection_> {
     HRESULT WINAPI get_Count(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, ITaskFolder_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        LONG i; std::string name;
-        if (index_of(index, &i, &name)) return E_INVALIDARG;
-        for (size_t k = 0; k < items.size(); k++)
-            if (name.empty() ? (LONG)k + 1 == i : !strcasecmp(items[k]->parts.back().c_str(), name.c_str()) || !strcasecmp(items[k]->path().c_str(), name.c_str())) {
-                ITaskFolder_ *it = items[k];
-                { tt::AppCall app; it->AddRef(); }
-                if (!tt_poke(out, it)) { tt::com_release_safe(it); return E_POINTER; }
-                return S_OK;
+        if (!out_ok(out) || !ts_poke(out, (ITaskFolder_ *)nullptr)) return E_POINTER;
+        TsSelfPin<FolderCollection> self_pin(this);
+        LONG i = 0;
+        if (index.vt != VT_BSTR && index_of_i4(index, &i)) return E_INVALIDARG;
+        ITaskFolder_ *it = nullptr;
+        bool by_name = false;
+        {
+            std::string name;
+            if (index.vt == VT_BSTR && !read_bstr_u8(index.bstrVal, &name)) return E_INVALIDARG;
+            by_name = !name.empty();
+            for (size_t k = 0; k < items.size(); k++) {
+                if (!by_name ? (LONG)k + 1 == i : !strcasecmp(items[k]->parts.back().c_str(), name.c_str()) || !strcasecmp(items[k]->path().c_str(), name.c_str())) {
+                    it = items[k];
+                    break;
+                }
             }
-        return name.empty() ? E_INVALIDARG : ERR_FILE_NOT_FOUND;
+        }
+        if (!it) return by_name ? ERR_FILE_NOT_FOUND : E_INVALIDARG;
+        { tt::AppCall app; it->AddRef(); }
+        if (!ts_poke(out, it)) { tt::com_release_safe(it); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override { return enum_of<TaskFolder, IDispatch>(items, out); }
 };

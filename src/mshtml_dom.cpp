@@ -93,6 +93,49 @@ struct DomSelfPin {
     DomSelfPin &operator=(const DomSelfPin &) = delete;
 };
 
+static void *mshtml_dom_own_fbase()
+{
+    static void *base = []() -> void * {
+        Dl_info dl{};
+        return dladdr((void *)&mshtml_dom_own_fbase, &dl) ? dl.dli_fbase : nullptr;
+    }();
+    return base;
+}
+
+static void *g_dom_node_vtbl = nullptr;
+static void *g_dom_attr_vtbl = nullptr;
+static void *g_txt_range_vtbl = nullptr;
+
+/* Validate vtbl belongs to our binary before QueryInterface, stage IID/out in guest-low scratch (non-LAA i386 safe),
+ * and verify the returned object's vtbl matches the exact final C++ class (blocks guest COM mocks & proxy type confusion). */
+static void *dom_downcast_qi(tt::IUnknown *u, const GUID &priv_iid, void *expected_vtbl)
+{
+    if (!u || !expected_vtbl) return nullptr;
+    void *base = mshtml_dom_own_fbase();
+    if (!base) return nullptr;
+    void *vtbl = nullptr;
+    if (!tt_probe_peek_copy(&vtbl, u, sizeof(vtbl)) || !vtbl) return nullptr;
+    Dl_info dl{};
+    if (!dladdr(vtbl, &dl) || dl.dli_fbase != base) return nullptr;
+    if (!tt_probe_com_slots(u, {})) return nullptr;
+    struct QiScratch { GUID g; void *raw; };
+    auto *sc = static_cast<QiScratch *>(tt_heap_alloc(sizeof(QiScratch), true));
+    if (!sc) return nullptr;
+    tt::UnwindUndo sc_undo(sc, tt_heap_free);
+    sc->g = priv_iid;
+    sc->raw = nullptr;
+    HRESULT hr = E_NOINTERFACE;
+    { tt::AppCall app; hr = u->QueryInterface(sc->g, &sc->raw); }
+    void *raw = (hr >= 0) ? sc->raw : nullptr;
+    sc_undo.end();
+    tt_heap_free(sc);
+    if (!raw) return nullptr;
+    void *raw_vtbl = nullptr;
+    if (!tt_probe_peek_copy(&raw_vtbl, raw, sizeof(raw_vtbl)) || raw_vtbl != expected_vtbl)
+        return nullptr;
+    return raw;
+}
+
 void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &st);
 
 static constexpr size_t kMaxDomDepth   = 512;
@@ -1868,7 +1911,10 @@ public:
             bool specified, bool expando, std::u16string ns_uri = {})
         : tree_priv_(std::move(tree)), name_(std::move(name)), ns_uri_(std::move(ns_uri)),
           value_(std::move(value)), specified_(specified), expando_(expando),
-          attr2_(this), attr3_(this), dispex_(this) {}
+          attr2_(this), attr3_(this), dispex_(this)
+    {
+        __atomic_store_n(&g_dom_attr_vtbl, *(void *const *)this, __ATOMIC_RELAXED);
+    }
     ~DomAttr() = default;
 
     void add_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_RELAXED); }
@@ -3719,9 +3765,11 @@ public:
             HRESULT hr = n_->set_attr_node(a, out ? &prev : nullptr);
             a->Release();
             if (hr >= 0 && prev && out) {
-                HRESULT qhr = prev->QueryInterface(IID_IHTMLDOMAttribute2_d, reinterpret_cast<void **>(out));
+                IHTMLDOMAttribute2_d *a2 = nullptr;
+                HRESULT qhr = prev->QueryInterface(IID_IHTMLDOMAttribute2_d, reinterpret_cast<void **>(&a2));
                 prev->Release();
                 if (qhr < 0) return qhr;
+                if (!dom_poke(out, a2)) { a2->Release(); return E_POINTER; }
             }
             return hr;
         }
@@ -3735,9 +3783,11 @@ public:
             HRESULT hr = n_->remove_attr_node(a, out ? &prev : nullptr);
             a->Release();
             if (hr >= 0 && prev && out) {
-                HRESULT qhr = prev->QueryInterface(IID_IHTMLDOMAttribute2_d, reinterpret_cast<void **>(out));
+                IHTMLDOMAttribute2_d *a2 = nullptr;
+                HRESULT qhr = prev->QueryInterface(IID_IHTMLDOMAttribute2_d, reinterpret_cast<void **>(&a2));
                 prev->Release();
                 if (qhr < 0) return qhr;
+                if (!dom_poke(out, a2)) { a2->Release(); return E_POINTER; }
             }
             return hr;
         }
@@ -4027,7 +4077,10 @@ public:
         : tree_priv_(std::move(tree)), type_(type), name_(std::move(name)), data_(std::move(data)),
           node2_(this), node3_(this), text_(this), text2_(this), comment_(this), comment2_(this), doctype_(this),
           event_target_(this), unique_name_(this), dispex_(this),
-          elem_(this), elem2_(this), elem3_(this), elem4_(this), elem6_(this), provide_cls_(this), cpc_(this), elem_sel_(this), style_bridge_(this) {}
+          elem_(this), elem2_(this), elem3_(this), elem4_(this), elem6_(this), provide_cls_(this), cpc_(this), elem_sel_(this), style_bridge_(this)
+    {
+        __atomic_store_n(&g_dom_node_vtbl, *(void *const *)this, __ATOMIC_RELAXED);
+    }
 
     ~DomNode()
     {
@@ -4051,22 +4104,14 @@ public:
 
     static DomNode *downcast_node(tt::IUnknown *u)
     {
-        if (!u || !tt_probe_com_slots(u, {})) return nullptr;
-        void *raw = nullptr;
-        GUID g = IID_TitaniaDomNode_priv;
-        HRESULT hr;
-        { tt::AppCall app; hr = u->QueryInterface(g, &raw); }
-        return (hr >= 0 && raw) ? static_cast<DomNode *>(raw) : nullptr;
+        return static_cast<DomNode *>(dom_downcast_qi(u, IID_TitaniaDomNode_priv,
+            __atomic_load_n(&g_dom_node_vtbl, __ATOMIC_RELAXED)));
     }
 
     static DomAttr *downcast_attr(tt::IUnknown *u)
     {
-        if (!u || !tt_probe_com_slots(u, {})) return nullptr;
-        void *raw = nullptr;
-        GUID g = IID_TitaniaDomAttr_priv;
-        HRESULT hr;
-        { tt::AppCall app; hr = u->QueryInterface(g, &raw); }
-        return (hr >= 0 && raw) ? static_cast<DomAttr *>(raw) : nullptr;
+        return static_cast<DomAttr *>(dom_downcast_qi(u, IID_TitaniaDomAttr_priv,
+            __atomic_load_n(&g_dom_attr_vtbl, __ATOMIC_RELAXED)));
     }
 
     /* Attribute helpers (caller holds tree_->mu_) */
@@ -4681,11 +4726,14 @@ public:
     HRESULT elem_insert_adjacent_element(BSTR where, IHTMLElement_d *ins, IHTMLElement_d **out)
     {
         if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
-        std::u16string w;
-        if (!read_bstr_d(where, w)) return E_INVALIDARG;
-        std::u16string wl = to_lower_u16(w);
-        bool before_begin = (wl == u"beforebegin"), after_begin = (wl == u"afterbegin");
-        bool before_end   = (wl == u"beforeend"),   after_end   = (wl == u"afterend");
+        bool before_begin = false, after_begin = false, before_end = false, after_end = false;
+        {
+            std::u16string w;
+            if (!read_bstr_d(where, w)) return E_INVALIDARG;
+            std::u16string wl = to_lower_u16(w);
+            before_begin = (wl == u"beforebegin"); after_begin = (wl == u"afterbegin");
+            before_end   = (wl == u"beforeend");   after_end   = (wl == u"afterend");
+        }
         if (!before_begin && !after_begin && !before_end && !after_end) return E_INVALIDARG;
         DomSelfPin<DomNode> self_pin(this);
         DomNode *el = downcast_node(ins);
@@ -4733,10 +4781,13 @@ public:
     HRESULT elem_apply_element(IHTMLElement_d *apply, BSTR where, IHTMLElement_d **out)
     {
         if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = nullptr; }
-        std::u16string w;
-        if (where && !read_bstr_d(where, w)) return E_INVALIDARG;
-        std::u16string wl = w.empty() ? std::u16string(u"outside") : to_lower_u16(w);
-        bool outside = (wl == u"outside"), inside = (wl == u"inside");
+        bool outside = false, inside = false;
+        {
+            std::u16string w;
+            if (where && !read_bstr_d(where, w)) return E_INVALIDARG;
+            std::u16string wl = w.empty() ? std::u16string(u"outside") : to_lower_u16(w);
+            outside = (wl == u"outside"); inside = (wl == u"inside");
+        }
         if (!outside && !inside) return E_INVALIDARG;
         DomSelfPin<DomNode> self_pin(this);
         DomNode *el = downcast_node(apply);
@@ -7738,9 +7789,11 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
             HRESULT hr = c_->owner_->set_attr_node(a, out ? &prev : nullptr);
             a->Release();
             if (hr >= 0 && prev && out) {
-                HRESULT qhr = prev->QueryInterface(IID_IHTMLDOMAttribute2_d, reinterpret_cast<void **>(out));
+                IHTMLDOMAttribute2_d *a2 = nullptr;
+                HRESULT qhr = prev->QueryInterface(IID_IHTMLDOMAttribute2_d, reinterpret_cast<void **>(&a2));
                 prev->Release();
                 if (qhr < 0) return qhr;
+                if (!dom_poke(out, a2)) { a2->Release(); return E_POINTER; }
             }
             return hr;
         }
@@ -8969,6 +9022,7 @@ public:
     HtmlTxtRangeObj(std::shared_ptr<DomTree> tree, DomNode *scope, bool collapsed_at_start = false)
         : tree_(std::move(tree)), scope_(scope), dispex_(this)
     {
+        __atomic_store_n(&g_txt_range_vtbl, *(void *const *)this, __ATOMIC_RELAXED);
         if (scope_) scope_->AddRef();
         if (collapsed_at_start) {
             start_ = 0; end_ = 0; full_end_ = false;
@@ -8984,17 +9038,14 @@ public:
     HtmlTxtRangeObj(std::shared_ptr<DomTree> tree, DomNode *scope, size_t s, size_t e, bool fe)
         : tree_(std::move(tree)), scope_(scope), start_(s), end_(e), full_end_(fe), dispex_(this)
     {
+        __atomic_store_n(&g_txt_range_vtbl, *(void *const *)this, __ATOMIC_RELAXED);
         if (scope_) scope_->AddRef();
     }
 
     static HtmlTxtRangeObj *downcast(IHTMLTxtRange_d *r)
     {
-        if (!r || !tt_probe_com_slots(r, {})) return nullptr;
-        void *raw = nullptr;
-        GUID g = IID_TitaniaTxtRange_priv;
-        HRESULT hr;
-        { tt::AppCall app; hr = r->QueryInterface(g, &raw); }
-        return (hr >= 0 && raw) ? static_cast<HtmlTxtRangeObj *>(raw) : nullptr;
+        return static_cast<HtmlTxtRangeObj *>(dom_downcast_qi(static_cast<tt::IUnknown *>(r), IID_TitaniaTxtRange_priv,
+            __atomic_load_n(&g_txt_range_vtbl, __ATOMIC_RELAXED)));
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -9398,14 +9449,16 @@ public:
     }
     HRESULT WINAPI setEndPoint(BSTR how_bstr, IHTMLTxtRange_d *other) override
     {
-        std::u16string how;
-        if (!read_bstr_d(how_bstr, how)) return E_INVALIDARG;
         int mode = 0;
-        if (tt_u16_ascii_ieq(how, "StartToStart")) mode = 1;
-        else if (tt_u16_ascii_ieq(how, "StartToEnd")) mode = 2;
-        else if (tt_u16_ascii_ieq(how, "EndToStart")) mode = 3;
-        else if (tt_u16_ascii_ieq(how, "EndToEnd")) mode = 4;
-        else return E_INVALIDARG;
+        {
+            std::u16string how;
+            if (!read_bstr_d(how_bstr, how)) return E_INVALIDARG;
+            if (tt_u16_ascii_ieq(how, "StartToStart")) mode = 1;
+            else if (tt_u16_ascii_ieq(how, "StartToEnd")) mode = 2;
+            else if (tt_u16_ascii_ieq(how, "EndToStart")) mode = 3;
+            else if (tt_u16_ascii_ieq(how, "EndToEnd")) mode = 4;
+            else return E_INVALIDARG;
+        }
         DomSelfPin<HtmlTxtRangeObj> self_pin(this);
         HtmlTxtRangeObj *o = downcast(other);
         if (!o) return E_INVALIDARG;
@@ -9435,14 +9488,16 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
         *p = 0;
-        std::u16string how;
-        if (!read_bstr_d(how_bstr, how)) return E_INVALIDARG;
         int mode = 0;
-        if (tt_u16_ascii_ieq(how, "StartToStart")) mode = 1;
-        else if (tt_u16_ascii_ieq(how, "StartToEnd")) mode = 2;
-        else if (tt_u16_ascii_ieq(how, "EndToStart")) mode = 3;
-        else if (tt_u16_ascii_ieq(how, "EndToEnd")) mode = 4;
-        else return E_INVALIDARG;
+        {
+            std::u16string how;
+            if (!read_bstr_d(how_bstr, how)) return E_INVALIDARG;
+            if (tt_u16_ascii_ieq(how, "StartToStart")) mode = 1;
+            else if (tt_u16_ascii_ieq(how, "StartToEnd")) mode = 2;
+            else if (tt_u16_ascii_ieq(how, "EndToStart")) mode = 3;
+            else if (tt_u16_ascii_ieq(how, "EndToEnd")) mode = 4;
+            else return E_INVALIDARG;
+        }
         DomSelfPin<HtmlTxtRangeObj> self_pin(this);
         HtmlTxtRangeObj *o = downcast(other);
         if (!o) return E_INVALIDARG;
@@ -9534,6 +9589,7 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
+        DomSelfPin<HtmlSelectionObj> self_pin(this);
         void *body = nullptr;
         tt_mshtml_dom_get_body(tree_, &body);
         DomNode *bn = DomNode::downcast_node(static_cast<tt::IUnknown *>(body));
@@ -9541,7 +9597,7 @@ public:
         auto *tr = new (std::nothrow) HtmlTxtRangeObj(tree_, bn, true /* collapsed */);
         if (bn) bn->Release();
         if (!tr) return E_OUTOFMEMORY;
-        *out = tr;
+        if (!dom_poke(out, static_cast<IDispatch *>(tr))) { tr->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI empty() override
@@ -12927,8 +12983,13 @@ HRESULT tt_mshtml_dom_adopt_node(const std::shared_ptr<DomTree> &tree, void *src
         break;
     }
     if (old_par_drop) old_par_drop->Release();
-    HRESULT hr = n->QueryInterface(IID_IHTMLDOMNode3_d, ppv);
+    void *res = nullptr;
+    HRESULT hr = n->QueryInterface(IID_IHTMLDOMNode3_d, &res);
     n->Release();
+    if (hr >= 0 && !dom_poke(ppv, res)) {
+        if (res) static_cast<tt::IUnknown *>(res)->Release();
+        return E_POINTER;
+    }
     return hr;
 }
 
@@ -13510,9 +13571,13 @@ HRESULT tt_mshtml_dom_get_computed_style(tt::IUnknown *elem_unk, void **ppv)
     *ppv = nullptr;
     if (!elem_unk || !tt_probe_com_slots(elem_unk, {})) return E_INVALIDARG;
     DomNode *n = DomNode::downcast_node(elem_unk);
-    if (!n) return tt_mshtml_create_computed_style(nullptr, ppv);
-    HRESULT hr = tt_mshtml_create_computed_style(&n->style_bridge_, ppv);
-    n->Release();
+    void *cs = nullptr;
+    HRESULT hr = tt_mshtml_create_computed_style(n ? &n->style_bridge_ : nullptr, &cs);
+    if (n) n->Release();
+    if (hr >= 0 && !dom_poke(ppv, cs)) {
+        if (cs) static_cast<tt::IUnknown *>(cs)->Release();
+        return E_POINTER;
+    }
     return hr;
 }
 
@@ -13895,30 +13960,10 @@ void tt_mshtml_dom_fire_body_onload(const std::shared_ptr<DomTree> &tree)
     }
 }
 
-static void *mshtml_dom_own_fbase()
-{
-    static void *base = []() -> void * {
-        Dl_info dl{};
-        return dladdr((void *)&mshtml_dom_own_fbase, &dl) ? dl.dli_fbase : nullptr;
-    }();
-    return base;
-}
-
 static bool is_same_tree_dom_node(tt::IUnknown *u, const std::shared_ptr<DomTree> &tree)
 {
-    void *base = mshtml_dom_own_fbase();
-    if (!base || !u || !tt_mem_readable(u, sizeof(void *))) return false;
-    void *vtbl = *(void **)u;
-    if (!vtbl) return false;
-    Dl_info dl{};
-    if (!dladdr(vtbl, &dl) || dl.dli_fbase != base) return false;
-    if (!tt_probe_com_slots(u, {})) return false;
-    void *raw = nullptr;
-    GUID g = IID_TitaniaDomNode_priv;
-    HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall app; hr = u->QueryInterface(g, &raw); }
-    if (hr < 0 || !raw) return false;
-    DomNode *dn = static_cast<DomNode *>(raw);
+    DomNode *dn = DomNode::downcast_node(u);
+    if (!dn) return false;
     bool same = (dn->load_tree().get() == tree.get());
     dn->Release();
     return same;

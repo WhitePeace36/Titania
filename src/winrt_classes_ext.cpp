@@ -119,7 +119,7 @@ template <class T> struct WinrtUnwindBox {
     tt::UnwindUndo undo;
     static void drop(void *p) { delete static_cast<T *>(p); }
     __attribute__((always_inline)) WinrtUnwindBox() : ptr(new (std::nothrow) T()), undo(ptr, drop, false) {}
-    ~WinrtUnwindBox() { undo.end(); delete ptr; }
+    __attribute__((always_inline)) ~WinrtUnwindBox() { undo.end(); delete ptr; }
     T *operator->() const { return ptr; }
     T &operator*() const { return *ptr; }
     explicit operator bool() const { return ptr != nullptr; }
@@ -1559,19 +1559,20 @@ public:
     }
     HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **val, uint32_t *actual) override
     {
-        if (!tt_probe_write_obj(actual)) return E_POINTER;
-        *actual = 0;
+        if (!wr_poke(actual, 0u)) return E_POINTER;
         size_t bytes = 0;
-        if (cap && (!tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !val || !tt_mem_writable(val, bytes))) return E_POINTER;
-        if (cap) memset(val, 0, bytes);
+        if (cap && (!tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !val || !zero_out(val, bytes))) return E_POINTER;
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
         auto *staged = new (std::nothrow) std::vector<tt::IInspectable *>();
         if (!staged) return E_OUTOFMEMORY;
         refs.hold(staged, [](void *p) { delete static_cast<std::vector<tt::IInspectable *> *>(p); });
+        size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0u;
+        uint32_t want = (uint32_t)((size_t)cap < avail ? (size_t)cap : avail);
+        if (!tt::try_vec_grow(*staged, want)) return E_OUTOFMEMORY;
         uint32_t n = 0;
-        for (; n < cap && idx_ + n < items_.size(); n++) {
+        for (; n < want; n++) {
             tt::IInspectable *el = items_[idx_ + n];
             if (el) {
                 { tt::AppCall app; el->AddRef(); }
@@ -1579,9 +1580,10 @@ public:
             }
             staged->push_back(el);
         }
-        if (n && !tt_probe_poke_copy(val, staged->data(), (size_t)n * sizeof(void *))) return E_POINTER;
-        if (!wr_poke(actual, n)) {
-            if (n) wr_poke_zero(val, (size_t)n * sizeof(void *));
+        if (n && !tt_probe_write_array(val, n, sizeof(void *))) return E_POINTER;
+        if (!wr_poke(actual, n)) return E_POINTER;
+        if (n && !tt_probe_poke_copy(val, staged->data(), (size_t)n * sizeof(void *))) {
+            wr_poke(actual, 0u);
             return E_POINTER;
         }
         idx_ += n;
@@ -7443,13 +7445,17 @@ public:
             }
             tmp.push_back(kv);
         }
-        if (!tt_probe_poke_copy(out, tmp.data(), want * sizeof(IDevKVP_ *))) {
+        uint32_t got = (uint32_t)want;
+        if (!tt_probe_write_array(out, want, sizeof(IDevKVP_ *))) {
             for (auto *p : tmp) p->Release();
             return E_POINTER;
         }
-        uint32_t got = (uint32_t)want;
         if (!wr_poke(actual, got)) {
-            wr_poke_zero(out, want * sizeof(IDevKVP_ *));
+            for (auto *p : tmp) p->Release();
+            return E_POINTER;
+        }
+        if (!tt_probe_poke_copy(out, tmp.data(), want * sizeof(IDevKVP_ *))) {
+            wr_poke(actual, 0u);
             for (auto *p : tmp) p->Release();
             return E_POINTER;
         }
@@ -13613,8 +13619,10 @@ class MediaTranscoderImpl final : public IMediaTranscoder_ {
     std::vector<EffectDef> audio_effects_, video_effects_;
     HRESULT add_effect(std::vector<EffectDef> &vec, HSTRING id, uint8_t req, tt::IInspectable *cfg)
     {
-        std::u16string s;
-        if (!read_hstring_u16(id, s) || s.empty()) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IMediaTranscoder_ *>(this));
+        WinrtUnwindBox<std::u16string> s;
+        if (!s) return E_OUTOFMEMORY;
+        if (!read_hstring_u16(id, *s) || s->empty()) return E_INVALIDARG;
         if (cfg) {
             if (!tt_probe_com_iface(cfg, 3, true)) return E_INVALIDARG;
             { tt::AppCall app; cfg->AddRef(); }
@@ -13625,7 +13633,7 @@ class MediaTranscoderImpl final : public IMediaTranscoder_ {
             if (cfg) tt::com_release_safe(cfg);
             return E_OUTOFMEMORY;
         }
-        vec.push_back({ std::move(s), (uint8_t)(req ? 1 : 0), cfg });
+        vec.push_back({ std::move(*s), (uint8_t)(req ? 1 : 0), cfg });
         return S_OK;
     }
     ~MediaTranscoderImpl()
@@ -19965,14 +19973,18 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI HasFeature(HSTRING feature, tt::IInspectable *version, uint8_t *supported) override
     {
-        if (!tt_probe_write_obj(supported)) return E_POINTER;
-        *supported = 0;
-        std::u16string f, ver;
-        if (!feature || !read_hstring_u16(feature, f)) return E_INVALIDARG;
-        if (version && !xml_unbox_opt_string(version, ver)) return E_INVALIDARG;
-        std::u16string fl = tt_u16_ascii_lower(f);
-        bool ver_ok = ver.empty() || ver == u"1.0" || ver == u"2.0";
-        if (ver_ok && (fl == u"xml" || fl == u"core")) *supported = 1;
+        if (!wr_poke(supported, (uint8_t)0)) return E_POINTER;
+        SelfPin self_pin(static_cast<IXmlDomImplementation_dom_ *>(this));
+        struct HasFeatureBuf { std::u16string f, ver; };
+        WinrtUnwindBox<HasFeatureBuf> b;
+        if (!b) return E_OUTOFMEMORY;
+        if (!feature || !read_hstring_u16(feature, b->f)) return E_INVALIDARG;
+        if (version && !xml_unbox_opt_string(version, b->ver)) return E_INVALIDARG;
+        std::u16string fl = tt_u16_ascii_lower(b->f);
+        bool ver_ok = b->ver.empty() || b->ver == u"1.0" || b->ver == u"2.0";
+        if (ver_ok && (fl == u"xml" || fl == u"core")) {
+            if (!wr_poke(supported, (uint8_t)1)) return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -20021,9 +20033,11 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (outer->type_ == XMLNT_Element || outer->type_ == XMLNT_Document ||
                 outer->type_ == XMLNT_DocumentFragment || outer->type_ == XMLNT_EntityReference)
                 return E_FAIL;
-            std::u16string s;
-            if (!xml_unbox_opt_string(v, s)) return E_INVALIDARG;
-            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ = std::move(s); }
+            SelfPin self_pin(static_cast<IXmlElement_dom_ *>(outer));
+            WinrtUnwindBox<std::u16string> s;
+            if (!s) return E_OUTOFMEMORY;
+            if (!xml_unbox_opt_string(v, *s)) return E_INVALIDARG;
+            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ = std::move(*s); }
             return S_OK;
         }
         HRESULT WINAPI get_NodeType(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = outer->type_; return S_OK; }
@@ -20228,12 +20242,15 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI put_Prefix(tt::IInspectable *v) override
         {
             if (outer->type_ != XMLNT_Element && outer->type_ != XMLNT_Attribute) return E_FAIL;
-            std::u16string pfx, old_p, loc;
-            if (!xml_unbox_opt_string(v, pfx)) return E_INVALIDARG;
+            SelfPin self_pin(static_cast<IXmlElement_dom_ *>(outer));
+            WinrtUnwindBox<std::u16string> pfx;
+            if (!pfx) return E_OUTOFMEMORY;
+            if (!xml_unbox_opt_string(v, *pfx)) return E_INVALIDARG;
+            std::u16string old_p, loc;
             tt::ScopedLock l(g_xml_dom_mu);
             split_qname(outer->name_, old_p, loc);
-            outer->prefix_ = pfx;
-            outer->name_ = pfx.empty() ? loc : (pfx + u":" + loc);
+            outer->prefix_ = *pfx;
+            outer->name_ = pfx->empty() ? loc : (*pfx + u":" + loc);
             return S_OK;
         }
     } node_;
@@ -20959,31 +20976,47 @@ public:
     }
     HRESULT WINAPI SetAttributeNS(tt::IInspectable *ns, HSTRING qname, HSTRING val) override
     {
-        std::u16string ns_s, k, v;
-        if (!xml_unbox_opt_string(ns, ns_s) || !qname || !read_hstring_u16(qname, k) || k.empty() || !read_hstring_u16(val, v))
+        SelfPin self_pin(static_cast<IXmlElement_dom_ *>(this));
+        WinrtUnwindBox<std::u16string> ns_s;
+        if (!ns_s) return E_OUTOFMEMORY;
+        if (!xml_unbox_opt_string(ns, *ns_s)) return E_INVALIDARG;
+        std::u16string k, v;
+        if (!qname || !read_hstring_u16(qname, k) || k.empty() || !read_hstring_u16(val, v))
             return E_INVALIDARG;
-        { tt::ScopedLock l(g_xml_dom_mu); set_attr_locked(std::move(k), std::move(v), std::move(ns_s)); }
+        { tt::ScopedLock l(g_xml_dom_mu); set_attr_locked(std::move(k), std::move(v), std::move(*ns_s)); }
         return S_OK;
     }
     HRESULT WINAPI GetAttributeNS(tt::IInspectable *ns, HSTRING loc, HSTRING *o) override
     {
         if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
-        std::u16string ns_s, k, val;
-        if (!xml_unbox_opt_string(ns, ns_s) || !read_hstring_u16(loc, k)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IXmlElement_dom_ *>(this));
+        WinrtUnwindBox<std::u16string> ns_s;
+        if (!ns_s) return E_OUTOFMEMORY;
+        if (!xml_unbox_opt_string(ns, *ns_s)) return E_INVALIDARG;
+        std::u16string k, val;
+        if (!read_hstring_u16(loc, k)) return E_INVALIDARG;
         {
             tt::ScopedLock l(g_xml_dom_mu);
             for (auto *a : attrs_) {
-                if (a->ns_uri_ == ns_s && a->local_name() == k) { val = a->value_; break; }
+                if (a->ns_uri_ == *ns_s && a->local_name() == k) { val = a->value_; break; }
             }
         }
-        return make_hstring_u16_out(val, o);
+        HSTRING h = nullptr;
+        HRESULT hr = make_hstring_u16_out(val, &h);
+        if (hr < 0) return hr;
+        if (!wr_poke(o, h)) { if (h) tt_hstring_delete(h); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI RemoveAttributeNS(tt::IInspectable *ns, HSTRING loc) override
     {
-        std::u16string ns_s, k;
-        if (!xml_unbox_opt_string(ns, ns_s) || !read_hstring_u16(loc, k)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IXmlElement_dom_ *>(this));
+        WinrtUnwindBox<std::u16string> ns_s;
+        if (!ns_s) return E_OUTOFMEMORY;
+        if (!xml_unbox_opt_string(ns, *ns_s)) return E_INVALIDARG;
+        std::u16string k;
+        if (!read_hstring_u16(loc, k)) return E_INVALIDARG;
         XmlDomNodeImpl *rem = nullptr;
-        { tt::ScopedLock l(g_xml_dom_mu); remove_attr_by_name_locked(k, true, ns_s, &rem); }
+        { tt::ScopedLock l(g_xml_dom_mu); remove_attr_by_name_locked(k, true, *ns_s, &rem); }
         if (rem) rem->Release();
         return S_OK;
     }
@@ -20997,19 +21030,26 @@ public:
         HRESULT hr = E_FAIL;
         { tt::ScopedLock l(g_xml_dom_mu); hr = set_attr_node_locked(na, true, &prev); }
         na->Release();
-        if (hr >= 0 && prev) *o = prev->as_attr();
+        if (hr >= 0 && prev && !wr_poke(o, static_cast<tt::IInspectable *>(prev->as_attr()))) {
+            prev->Release();
+            return E_POINTER;
+        }
         return hr;
     }
     HRESULT WINAPI GetAttributeNodeNS(tt::IInspectable *ns, HSTRING loc, tt::IInspectable **o) override
     {
         if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
-        std::u16string ns_s, k;
-        if (!xml_unbox_opt_string(ns, ns_s) || !read_hstring_u16(loc, k)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IXmlElement_dom_ *>(this));
+        WinrtUnwindBox<std::u16string> ns_s;
+        if (!ns_s) return E_OUTOFMEMORY;
+        if (!xml_unbox_opt_string(ns, *ns_s)) return E_INVALIDARG;
+        std::u16string k;
+        if (!read_hstring_u16(loc, k)) return E_INVALIDARG;
         XmlDomNodeImpl *got = nullptr;
         {
             tt::ScopedLock l(g_xml_dom_mu);
             for (auto *a : attrs_) {
-                if (a->ns_uri_ == ns_s && a->local_name() == k) { a->retain(); got = a; break; }
+                if (a->ns_uri_ == *ns_s && a->local_name() == k) { a->retain(); got = a; break; }
             }
         }
         if (got && !wr_poke(o, static_cast<tt::IInspectable *>(got->as_attr()))) { got->Release(); return E_POINTER; }
@@ -21098,13 +21138,17 @@ public:
     HRESULT WINAPI GetNamedItemNS(tt::IInspectable *ns, HSTRING name, IXmlNode_dom_ **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        std::u16string ns_s, k;
-        if (!xml_unbox_opt_string(ns, ns_s) || !read_hstring_u16(name, k)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IXmlNamedNodeMap_dom_ *>(this));
+        WinrtUnwindBox<std::u16string> ns_s;
+        if (!ns_s) return E_OUTOFMEMORY;
+        if (!xml_unbox_opt_string(ns, *ns_s)) return E_INVALIDARG;
+        std::u16string k;
+        if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         XmlDomNodeImpl *got = nullptr;
         {
             tt::ScopedLock l(g_xml_dom_mu);
             for (auto *a : owner_->attr_vec()) {
-                if (a->node_ns() == ns_s && a->local_name() == k) { a->retain(); got = a; break; }
+                if (a->node_ns() == *ns_s && a->local_name() == k) { a->retain(); got = a; break; }
             }
         }
         if (got && !wr_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
@@ -21113,11 +21157,15 @@ public:
     HRESULT WINAPI RemoveNamedItemNS(tt::IInspectable *ns, HSTRING name, IXmlNode_dom_ **prev) override
     {
         if (!tt_probe_out_ptr((void **)prev)) return E_POINTER;
-        std::u16string ns_s, k;
-        if (!xml_unbox_opt_string(ns, ns_s) || !read_hstring_u16(name, k)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IXmlNamedNodeMap_dom_ *>(this));
+        WinrtUnwindBox<std::u16string> ns_s;
+        if (!ns_s) return E_OUTOFMEMORY;
+        if (!xml_unbox_opt_string(ns, *ns_s)) return E_INVALIDARG;
+        std::u16string k;
+        if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         XmlDomNodeImpl *p = nullptr;
-        { tt::ScopedLock l(g_xml_dom_mu); owner_->remove_attr_by_name_locked(k, true, ns_s, &p); }
-        if (p) *prev = p->as_node();
+        { tt::ScopedLock l(g_xml_dom_mu); owner_->remove_attr_by_name_locked(k, true, *ns_s, &p); }
+        if (p && !wr_poke(prev, p->as_node())) { p->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetNamedItemNS(IXmlNode_dom_ *node, IXmlNode_dom_ **prev) override
@@ -21658,21 +21706,29 @@ public:
     HRESULT WINAPI CreateAttributeNS(tt::IInspectable *ns, HSTRING qn, IXmlAttribute_dom_ **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        std::u16string ns_s, s;
-        if (!xml_unbox_opt_string(ns, ns_s) || !qn || !read_hstring_u16(qn, s) || s.empty()) return E_INVALIDARG;
-        auto *n = XmlDomNodeImpl::make(XMLNT_Attribute, std::move(s), {}, std::move(ns_s));
+        SelfPin self_pin(static_cast<IXmlDocument_dom_ *>(this));
+        WinrtUnwindBox<std::u16string> ns_s;
+        if (!ns_s) return E_OUTOFMEMORY;
+        if (!xml_unbox_opt_string(ns, *ns_s)) return E_INVALIDARG;
+        std::u16string s;
+        if (!qn || !read_hstring_u16(qn, s) || s.empty()) return E_INVALIDARG;
+        auto *n = XmlDomNodeImpl::make(XMLNT_Attribute, std::move(s), {}, std::move(*ns_s));
         if (!n) return E_OUTOFMEMORY;
-        *v = n->as_attr();
+        if (!wr_poke(v, n->as_attr())) { n->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI CreateElementNS(tt::IInspectable *ns, HSTRING qn, IXmlElement_dom_ **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        std::u16string ns_s, s;
-        if (!xml_unbox_opt_string(ns, ns_s) || !qn || !read_hstring_u16(qn, s) || s.empty()) return E_INVALIDARG;
-        auto *el = XmlDomNodeImpl::make(XMLNT_Element, std::move(s), {}, std::move(ns_s));
+        SelfPin self_pin(static_cast<IXmlDocument_dom_ *>(this));
+        WinrtUnwindBox<std::u16string> ns_s;
+        if (!ns_s) return E_OUTOFMEMORY;
+        if (!xml_unbox_opt_string(ns, *ns_s)) return E_INVALIDARG;
+        std::u16string s;
+        if (!qn || !read_hstring_u16(qn, s) || s.empty()) return E_INVALIDARG;
+        auto *el = XmlDomNodeImpl::make(XMLNT_Element, std::move(s), {}, std::move(*ns_s));
         if (!el) return E_OUTOFMEMORY;
-        *v = el;
+        if (!wr_poke(v, static_cast<IXmlElement_dom_ *>(el))) { el->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetElementById(HSTRING id, IXmlElement_dom_ **v) override
