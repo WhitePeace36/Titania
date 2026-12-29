@@ -9254,6 +9254,14 @@ run "test_h39_p0_ole_shl_cry_1440 (Bug Hunt 38/39/40 P0/P1: H39-UNW-01 ole32_pro
 run "test_h42_p1_csp_sync_ws2_1440 (Hunt 42 P1 H42-CSP-02/03/05/08/09: InitOnceExecuteOnce/RtlRunOnceExecuteOnce UnwindUndo & fault-safe peek/poke, WSAAccept LPCONDITIONPROC fd UnwindUndo & emu probe, sock_teardown nosuspend, seh/seh32 unwind_guard fences, lock-held STL OOM probes)" "TEST_H42_P1_CSP_SYNC_WS2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h42_p1_csp_sync_ws2_1440.exe
 run "test_h42_p0_propsys_wmi_1440 (H38-COM-04 + H39-TOC-01 + H41-COR-08 propsys staging/probes/guest-low pv; H39-TOC-02 + H40-GCA-06/08 + H41-MEM-05/08 + H41-COR-01/05 wmi SelfPin/enumerator staging/OOM guards)" "TEST_H42_P0_PROPSYS_WMI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h42_p0_propsys_wmi_1440.exe
 run "test_h42_p0_uia_rtwq_p2ws_1440 (Hunt 38/40/41/42 P0+P1 uiautomation/rtworkq/p2_web_script_classes: unref_queue end-before-delete, UIA SelfPin/GetChildrenAsNativeArray/cache RO+unwind, p2ws Enum/SelfPin/GetDispID)" "TEST_H42_P0_UIA_RTWQ_P2WS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h42_p0_uia_rtwq_p2ws_1440.exe
+run "test_p0_bodycam_eac_p3_1440 (BODYCAM-EAC-SUD: disable x64+i386 SUD for EOS EAC processes unless TITANIA_SYSCALL_DISPATCH=1)" "TEST_P0_BODYCAM_EAC_P3_1440 OK" sh -c '
+  base="prlimit --core=1 env -u EAC_LAUNCHERDIR -u TITANIA_SYSCALL_DISPATCH -u TITANIA_EAC WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1"
+  $base ../titania test_p0_bodycam_eac_p3_1440.exe --normal &&
+  $base EAC_LAUNCHERDIR=/nowhere ../titania test_p0_bodycam_eac_p3_1440.exe --eos-child &&
+  $base EAC_LAUNCHERDIR=/nowhere TITANIA_SYSCALL_DISPATCH=1 ../titania test_p0_bodycam_eac_p3_1440.exe --eos-force-sud &&
+  $base EAC_LAUNCHERDIR=/nowhere TITANIA_EAC=0 ../titania test_p0_bodycam_eac_p3_1440.exe --eos-eac-off &&
+  echo "TEST_P0_BODYCAM_EAC_P3_1440 OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

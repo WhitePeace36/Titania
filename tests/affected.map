@@ -21639,3 +21639,6 @@ src/uiautomation.cpp                  ^test_h42_p0_uia_rtwq_p2ws_1440\b
 src/rtworkq.cpp                       ^test_h42_p0_uia_rtwq_p2ws_1440\b
 src/p2_web_script_classes.cpp         ^test_h42_p0_uia_rtwq_p2ws_1440\b
 tests/test_h42_p0_uia_rtwq_p2ws_1440.c ^test_h42_p0_uia_rtwq_p2ws_1440\b
+src/syscall.cpp                       ^test_p0_bodycam_eac_p3_1440\b
+src/anticheat.cpp                     ^test_p0_bodycam_eac_p3_1440\b
+tests/test_p0_bodycam_eac_p3_1440.c   ^test_p0_bodycam_eac_p3_1440\b

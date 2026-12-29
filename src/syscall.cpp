@@ -50,8 +50,8 @@
  *    stubs and numbers (win32u_table.inc), the same bytes and table page.
  *
  * Stubs exist for every number with a name (Windows has them all): unimplemented ones answer STATUS_NOT_IMPLEMENTED.
- * Without Syscall User Dispatch (Linux before 5.11, TITANIA_SYSCALL_DISPATCH=0, the EOS anti-cheat bootstrapper,
- * which makes Linux system calls of its own) the stubs still serve every call; only a "syscall" the program
+ * Without Syscall User Dispatch (Linux before 5.11, TITANIA_SYSCALL_DISPATCH=0, EOS EAC processes,
+ * which make Linux system calls of their own) the stubs still serve every call; only a "syscall" the program
  * executes itself runs as a Linux system call, as before (one log line under TITANIA_DEBUG).
  * 32-bit programs: WOW64's "call fs:[0xC0]" (TEB->WOW32Reserved, Wow64Transition) goes to tt_wow64_transition
  * with the same table (their numbers are the 64-bit kernel's). 32-bit ntdll keeps plain exports.
@@ -1810,8 +1810,11 @@ static void sud_init(const char *exe)
 {
     const char *e = getenv("TITANIA_SYSCALL_DISPATCH");
     if (e && !strcmp(e, "0")) { TT_TRACE("syscall: TITANIA_SYSCALL_DISPATCH=0: no Syscall User Dispatch\n"); return; }
-    extern int tt_anticheat_main_launcher(void);   /* anticheat.cpp: process.cpp named the program's kind already */
-    if (exe && tt_anticheat_main_launcher() == 2) { TT_TRACE("syscall: the EOS bootstrapper makes Linux system calls: no Syscall User Dispatch\n"); return; }
+    extern bool tt_anticheat_eos_process(void);   /* anticheat.cpp: process.cpp named the program's kind already */
+    if (exe && (!e || strcmp(e, "1") != 0) && tt_anticheat_eos_process()) {
+        TT_TRACE("syscall: EOS EAC process runs native Linux syscalls from anonymous memory: no Syscall User Dispatch\n");
+        return;
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = tt_sig_entry<sigsys_handler>;
@@ -2527,9 +2530,13 @@ static void sud32_init(const char *exe)
     if (sud32_inited) return;
     sud32_inited = true;
     if (!exe) return;
-    if (const char *env = getenv("TITANIA_SYSCALL_DISPATCH"); env && !strcmp(env, "0")) return;
-    extern int tt_anticheat_main_launcher(void);   /* anticheat.cpp: process.cpp named the program's kind already */
-    if (tt_anticheat_main_launcher() == 2) { TT_TRACE("syscall: the EOS bootstrapper makes Linux system calls: no Syscall User Dispatch\n"); return; }
+    const char *env = getenv("TITANIA_SYSCALL_DISPATCH");
+    if (env && !strcmp(env, "0")) { TT_TRACE("syscall: TITANIA_SYSCALL_DISPATCH=0: no Syscall User Dispatch\n"); return; }
+    extern bool tt_anticheat_eos_process(void);   /* anticheat.cpp: process.cpp named the program's kind already */
+    if ((!env || strcmp(env, "1") != 0) && tt_anticheat_eos_process()) {
+        TT_TRACE("syscall: EOS EAC process runs native Linux syscalls from anonymous memory: no Syscall User Dispatch\n");
+        return;
+    }
     if (!tt_vdso_exec_range(&vdso32_lo, &vdso32_len)) return;
     vdso32_vsyscall = (uintptr_t)getauxval(AT_SYSINFO);
     vdso32_find_sigreturns();
