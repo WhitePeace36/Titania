@@ -21948,3 +21948,9 @@ src/process_suspend.cpp               ^test_h42_p0_csp_sleep_term_1440\b
 src/process_thread.cpp                ^test_h42_p0_csp_sleep_term_1440\b
 src/process.cpp                       ^test_h42_p0_csp_sleep_term_1440\b
 tests/test_h42_p0_csp_sleep_term_1440.c ^test_h42_p0_csp_sleep_term_1440\b
+
+# test_h44_p1_csi_uia_task_sh_1440: Bug Hunt 44 P1 H44-CSI-06/07/08 (uiautomation, taskschd, shell32_pidl)
+src/uiautomation.cpp                  ^test_h44_p1_csi_uia_task_sh_1440\b
+src/taskschd.cpp                      ^test_h44_p1_csi_uia_task_sh_1440\b
+src/shell32_pidl.cpp                  ^test_h44_p1_csi_uia_task_sh_1440\b
+tests/test_h44_p1_csi_uia_task_sh_1440.c ^test_h44_p1_csi_uia_task_sh_1440\b

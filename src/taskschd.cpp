@@ -895,22 +895,29 @@ HRESULT copy_part(tt::IUnknown *src, Node *dst_root, const char *elem)
 
 /* ------------------------------------------------------------------ IEnumVARIANT over dispatch objects */
 struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
-    std::vector<IDispatch *> items; ULONG at = 0;
+    std::vector<IDispatch *> items;
+    ULONG at = 0;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     struct AdoptTag {};
     EnumVariant(AdoptTag, std::vector<IDispatch *> &&v, ULONG start = 0) : items(std::move(v)), at(start) {}
-    ~EnumVariant() { for (auto *i : items) if (i) { tt::AppCall app; i->Release(); } }
-    static void release_disp(void *p) { if (p) { tt::AppCall app; static_cast<IDispatch *>(p)->Release(); } }
+    ~EnumVariant()
+    {
+        pthread_mutex_destroy(&mu_);
+        for (auto *i : items) if (i) tt::com_release_safe(i);
+    }
+    static void release_disp(void *p) { tt::com_release_safe(static_cast<IDispatch *>(p)); }
     static EnumVariant *create(const std::vector<IDispatch *> &v, ULONG start = 0)
     {
         tt::CallRefs refs;
         std::vector<IDispatch *> owned;
-        owned.reserve(v.size());
+        if (!tt::try_vec_grow(owned, v.size())) return nullptr;
         for (auto *i : v) {
             if (!i) continue;
-            { tt::AppCall app; i->AddRef(); }
+            if (!tt::com_addref_safe(i)) continue;
             refs.hold(i, release_disp);
             owned.push_back(i);
         }
+        if (start > owned.size()) start = (ULONG)owned.size();
         auto *e = new (std::nothrow) EnumVariant(AdoptTag{}, std::move(owned), start);
         if (!e) return nullptr;
         for (auto *i : e->items) refs.give(i);
@@ -925,52 +932,158 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
         }
         return e;
     }
+    struct StagedVars {
+        std::vector<VARIANT> vars;
+        static void cleanup(void *p)
+        {
+            auto *s = static_cast<StagedVars *>(p);
+            if (!s) return;
+            tt::UnwindUndo retry(s, cleanup);
+            while (!s->vars.empty()) {
+                VARIANT elem = s->vars.back();
+                s->vars.pop_back();
+                if (elem.vt == VT_DISPATCH && elem.pdispVal)
+                    tt::com_release_safe(elem.pdispVal);
+            }
+            retry.end();
+            delete s;
+        }
+    };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_ }); }
     HRESULT WINAPI Next(ULONG n, VARIANT *v, ULONG *got) override
     {
         if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
-        if (at >= items.size()) { if (got) *got = 0; return n == 0 ? S_OK : S_FALSE; }
-        if (!v) {
-            ULONG adv = n < (ULONG)(items.size() - at) ? n : (ULONG)(items.size() - at);
-            at += adv;
+        bool at_eof = false, null_v = false;
+        ULONG base = 0, todo = 0;
+        {
+            tt::ScopedLock l(mu_);
+            if (at >= items.size()) {
+                at_eof = true;
+            } else if (!v) {
+                /* Win11 taskschd:scheduler parity: Next(n, NULL) advances cursor before returning E_POINTER. */
+                ULONG adv = n < (ULONG)(items.size() - at) ? n : (ULONG)(items.size() - at);
+                at += adv;
+                null_v = true;
+            } else {
+                base = at;
+                ULONG avail = (ULONG)(items.size() - base);
+                todo = n < avail ? n : avail;
+            }
+        }
+        if (at_eof) {
+            ULONG z = 0;
+            if (got && !tt_probe_poke_copy(got, &z, sizeof z)) return E_POINTER;
+            return n == 0 ? S_OK : S_FALSE;
+        }
+        if (null_v) {
+            ULONG z = 0;
+            if (got) (void)tt_probe_poke_copy(got, &z, sizeof z);
             return E_POINTER;
         }
-        ULONG want = n < (ULONG)(items.size() - at) ? n : (ULONG)(items.size() - at);
-        if (want && !tt_probe_write_array(v, want, sizeof(VARIANT))) return E_POINTER;
+        if (todo == 0) {
+            ULONG z = 0;
+            if (got && !tt_probe_poke_copy(got, &z, sizeof z)) return E_POINTER;
+            return S_OK;
+        }
+        if (!tt_probe_write_array(v, todo, sizeof(VARIANT))) return E_POINTER;
+        ULONG probed = todo;
+        {
+            tt::ScopedLock l(mu_);
+            if (at >= items.size()) {
+                at_eof = true;
+            } else {
+                base = at;
+                ULONG avail = (ULONG)(items.size() - base);
+                todo = n < avail ? n : avail;
+                at = base + todo;
+            }
+        }
+        if (at_eof) {
+            ULONG z = 0;
+            if (got && !tt_probe_poke_copy(got, &z, sizeof z)) return E_POINTER;
+            return S_FALSE;
+        }
+        if (todo > probed && !tt_probe_write_array(v, todo, sizeof(VARIANT))) {
+            tt::ScopedLock l(mu_);
+            if (at == base + todo) at = base;
+            return E_POINTER;
+        }
         tt::CallRefs self;
         AddRef();
         self.hold(this);
-        ULONG k = 0;
-        while (k < n && at < items.size()) {
-            IDispatch *d = items[at];
+        auto *staged = new (std::nothrow) StagedVars();
+        if (!staged || !tt::try_vec_grow(staged->vars, todo)) {
+            delete staged;
+            tt::ScopedLock l(mu_);
+            if (at == base + todo) at = base;
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo staged_u(staged, StagedVars::cleanup);
+        for (ULONG i = 0; i < todo; ++i) {
+            IDispatch *d = items[base + i];
             if (!tt::com_addref_safe(d)) break;
             VARIANT elem;
             tt_VariantInit(&elem);
             elem.vt = VT_DISPATCH;
             elem.pdispVal = d;
-            if (!tt_poke_copy(&v[k], &elem, sizeof elem)) {
-                tt::com_release_safe(d);
-                if (got) tt_poke_copy(got, &k, sizeof k);
-                return E_POINTER;
-            }
-            at++;
-            k++;
+            staged->vars.push_back(elem);
         }
-        if (got && !tt_poke_copy(got, &k, sizeof k)) return E_POINTER;
+        ULONG k = (ULONG)staged->vars.size();
+        if (k < todo) {
+            tt::ScopedLock l(mu_);
+            if (at == base + todo) at = base + k;
+        }
+        size_t vbytes = (size_t)k * sizeof(VARIANT);
+        if ((k && !tt_probe_write_array(v, k, sizeof(VARIANT))) ||
+            (got && !tt_mem_writable(got, sizeof(*got)))) {
+            { tt::ScopedLock l(mu_); if (at == base + k) at = base; }
+            staged_u.end();
+            StagedVars::cleanup(staged);
+            return E_POINTER;
+        }
+        if (got && !tt_probe_poke_copy(got, &k, sizeof k)) {
+            { tt::ScopedLock l(mu_); if (at == base + k) at = base; }
+            staged_u.end();
+            StagedVars::cleanup(staged);
+            return E_POINTER;
+        }
+        if (k && !tt_probe_poke_copy(v, staged->vars.data(), vbytes)) {
+            if (got) { ULONG z = 0; (void)tt_probe_poke_copy(got, &z, sizeof z); }
+            { tt::ScopedLock l(mu_); if (at == base + k) at = base; }
+            staged_u.end();
+            StagedVars::cleanup(staged);
+            return E_POINTER;
+        }
+        staged_u.end();
+        delete staged;
         return k == n ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { ULONG left = (ULONG)items.size() - at; if (n > left) { at = (ULONG)items.size(); return S_FALSE; } at += n; return S_OK; }
-    HRESULT WINAPI Reset() override { at = 0; return S_OK; }
+    HRESULT WINAPI Skip(ULONG n) override
+    {
+        tt::ScopedLock l(mu_);
+        ULONG left = at < items.size() ? (ULONG)(items.size() - at) : 0;
+        if (n > left) { at = (ULONG)items.size(); return S_FALSE; }
+        at += n;
+        return S_OK;
+    }
+    HRESULT WINAPI Reset() override
+    {
+        tt::ScopedLock l(mu_);
+        at = 0;
+        return S_OK;
+    }
     HRESULT WINAPI Clone(IEnumVARIANT_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         tt::CallRefs self;
         AddRef();
         self.hold(this);
-        auto *c = EnumVariant::create(items, at);
-        if (!c) { IEnumVARIANT_ *z = nullptr; tt_poke_copy(out, &z, sizeof z); return E_OUTOFMEMORY; }
+        ULONG cur_at;
+        { tt::ScopedLock l(mu_); cur_at = at; }
+        auto *c = EnumVariant::create(items, cur_at);
+        if (!c) { IEnumVARIANT_ *z = nullptr; (void)tt_probe_poke_copy(out, &z, sizeof z); return E_OUTOFMEMORY; }
         IEnumVARIANT_ *res = c;
-        if (!tt_poke_copy(out, &res, sizeof res)) { c->Release(); return E_POINTER; }
+        if (!tt_probe_poke_copy(out, &res, sizeof res)) { c->Release(); return E_POINTER; }
         return S_OK;
     }
 };

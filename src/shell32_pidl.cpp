@@ -1311,13 +1311,26 @@ public:
             return hr;
         }
         if (gbhid == BHID_SFUIObject_s32 || gbhid == BHID_DataObject_s32) {
+            const tt_shell::Pidl &a = abs();
+            size_t asz = a.size();
+            void *gpidl = tt_heap_alloc(asz ? asz : 2, asz == 0);
+            if (!gpidl) return E_OUTOFMEMORY;
+            if (asz) memcpy(gpidl, a.data(), asz);
+            tt::UnwindUndo undo_pidl(gpidl, [](void *p) { tt_heap_free(p); }, false);
             IShellFolder_s32 *parent = nullptr;
             const void *child = nullptr;
+            GUID iid_sf = IID_IShellFolder_s32;
             auto bind = TT_BUILTIN_FN("shell32", SHBindToParent, HRESULT, const void *, const GUID *, void **, const void **);
-            HRESULT hr = bind ? bind(abs().data(), &IID_IShellFolder_s32, (void **)&parent, &child) : E_FAIL;
-            if (hr < 0 || !parent) return hr < 0 ? hr : E_FAIL;
+            HRESULT hr = bind ? bind(gpidl, &iid_sf, (void **)&parent, &child) : E_FAIL;
+            if (hr < 0 || !parent) {
+                undo_pidl.end();
+                tt_heap_free(gpidl);
+                return hr < 0 ? hr : E_FAIL;
+            }
             if (!tt_probe_com_slots(parent, { 10 }, false)) {
                 tt::com_release_safe(parent);
+                undo_pidl.end();
+                tt_heap_free(gpidl);
                 return E_FAIL;
             }
             {
@@ -1326,6 +1339,8 @@ public:
                 undo_p.end();
             }
             tt::com_release_safe(parent);
+            undo_pidl.end();
+            tt_heap_free(gpidl);
             return hr;
         }
         static const GUID BHID_SFViewObject_s32 = { 0x3981e226, 0xf559, 0x11d3, { 0x8e, 0x3a, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xd5 } };
@@ -1389,10 +1404,16 @@ public:
             if (!children) return E_OUTOFMEMORY;
             auto drop_children = [](void *x) {
                 auto *v = static_cast<std::vector<IShellItem_s32 *> *>(x);
-                for (auto *ci : *v) ci->Release();
+                if (!v) return;
+                while (!v->empty()) {
+                    auto *ci = v->back();
+                    v->pop_back();
+                    ci->Release();
+                }
                 delete v;
             };
             tt::UnwindUndo undo_ch(children, drop_children);
+            bool oom = false;
             IShellFolder_s32 *sf = nullptr;
             if (BindToHandler(pbc, BHID_SFObject_s32, IID_IShellFolder_s32, (void **)&sf) == S_OK && sf) {
                 tt::UnwindUndo undo_sf(sf, rel_com_safe);
@@ -1411,7 +1432,13 @@ public:
                                 if (nhr != S_OK || got != 1 || !child_pidl) break;
                                 tt_shell::Pidl full = tt_shell::pidl_concat(abs(), child_pidl);
                                 sh_free_mem(child_pidl);
-                                if (auto *ci = new (std::nothrow) ShellItem2Impl(std::move(full))) children->push_back(ci);
+                                auto *ci = new (std::nothrow) ShellItem2Impl(std::move(full));
+                                if (!ci || !tt::try_vec_grow(*children, children->size() + 1)) {
+                                    if (ci) ci->Release();
+                                    oom = true;
+                                    break;
+                                }
+                                children->push_back(ci);
                             }
                         }
                         undo_eidl.end();
@@ -1420,6 +1447,11 @@ public:
                 }
                 undo_sf.end();
                 tt::com_release_safe(sf);
+            }
+            if (oom) {
+                undo_ch.end();
+                drop_children(children);
+                return E_OUTOFMEMORY;
             }
             IEnumShellItems_s32 *en = new_enum_shell_items(*children);
             undo_ch.end();
@@ -2942,12 +2974,15 @@ static WINAPI HRESULT tt_SHBindToObject(IShellFolder_s32 *psf, const void *pidl,
 
 static WINAPI HRESULT tt_SHBindToFolderIDListParent(IShellFolder_s32 *psf, const void *pidl, const GUID *riid, void **ppv, const void **ppidlLast)
 {
-    if (ppidlLast && tt_shell::can_write(ppidlLast, sizeof(*ppidlLast))) *ppidlLast = nullptr;
     if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_INVALIDARG;
-    *ppv = nullptr;
-    if (!pidl || !riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (ppidlLast && !tt_shell::can_write(ppidlLast, sizeof(*ppidlLast))) return E_POINTER;
     GUID giid{};
-    memcpy(&giid, riid, sizeof(giid));
+    if (!riid || !tt_probe_peek_copy(&giid, riid, sizeof(giid))) return E_INVALIDARG;
+    /* Win11 (shell32:shlfolder) zeroes *ppv and *ppidlLast even when pidl is NULL. */
+    void *nullp = nullptr;
+    if (!tt_probe_poke_copy(ppv, &nullp, sizeof(nullp))) return E_INVALIDARG;
+    if (ppidlLast && !tt_probe_poke_copy(ppidlLast, &nullp, sizeof(nullp))) return E_POINTER;
+    if (!pidl) return E_INVALIDARG;
     tt_shell::Pidl snap = tt_shell::pidl_copy(pidl);
     if (snap.size() < 2) return E_INVALIDARG;
 
@@ -2982,32 +3017,41 @@ static WINAPI HRESULT tt_SHBindToFolderIDListParent(IShellFolder_s32 *psf, const
         return E_INVALIDARG;
     }
 
+    void *bound = nullptr;
     HRESULT hr;
     {
         tt::UnwindUndo undo_desk(desktop, [](void *x) { if (x) static_cast<IShellFolder_s32 *>(x)->Release(); });
         if (simple) {
             tt::AppCall app;
-            hr = psf->QueryInterface(giid, ppv);
+            hr = psf->QueryInterface(giid, &bound);
         } else {
             tt::UnwindUndo undo_par(parent, sh_free_mem);
-            { tt::AppCall app; hr = psf->BindToObject(parent, nullptr, giid, ppv); }
+            { tt::AppCall app; hr = psf->BindToObject(parent, nullptr, giid, &bound); }
             undo_par.end();
         }
+        tt::UnwindUndo undo_bound(hr >= 0 ? bound : nullptr, rel_com_safe);
         undo_desk.end();
-    }
-    sh_free_mem(parent);
-    if (desktop) desktop->Release();
-    if (hr >= 0 && ppidlLast) {
-        const void *last = (const uint8_t *)pidl + last_off;
-        if (!tt_shell::can_write(ppidlLast, sizeof(*ppidlLast)) || !tt_poke_copy(ppidlLast, &last, sizeof(last))) {
-            void *bound = nullptr;
-            if (tt_shell::can_read(ppv, sizeof(bound)) && tt_peek_copy(&bound, ppv, sizeof(bound)) && bound) {
-                void *nullp = nullptr;
-                if (tt_shell::can_write(ppv, sizeof(nullp))) (void)tt_poke_copy(ppv, &nullp, sizeof(nullp));
-                tt::com_release_safe(static_cast<tt::IUnknown *>(bound));
+        sh_free_mem(parent);
+        if (desktop) desktop->Release();
+        if (hr >= 0) {
+            const void *last = (const uint8_t *)pidl + last_off;
+            bool ok = tt_shell::can_write(ppv, sizeof(*ppv)) &&
+                      (!ppidlLast || tt_shell::can_write(ppidlLast, sizeof(*ppidlLast)));
+            if (ok) {
+                ok = tt_probe_poke_copy(ppv, &bound, sizeof(bound));
+                if (ok && ppidlLast && !tt_probe_poke_copy(ppidlLast, &last, sizeof(last))) {
+                    void *z = nullptr;
+                    (void)tt_probe_poke_copy(ppv, &z, sizeof(z));
+                    ok = false;
+                }
             }
-            return E_POINTER;
+            if (!ok) {
+                undo_bound.end();
+                tt::com_release_safe(static_cast<tt::IUnknown *>(bound));
+                return E_POINTER;
+            }
         }
+        undo_bound.end();
     }
     return hr;
 }
