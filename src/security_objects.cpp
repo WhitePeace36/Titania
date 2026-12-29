@@ -1718,13 +1718,14 @@ static DWORD assign_sd(const SD_ *parent, const SD_ *creator, bool container, DW
     NTSTATUS pst = 0;
     if (parent && !sd_copy(p, parent, &pst, &bad_acl)) return bad_acl ? 1336 /* ERROR_INVALID_ACL */ : ERROR_INVALID_SECURITY_DESCR;
     if (creator && !sd_copy(c, creator, &pst, &bad_acl)) return bad_acl ? 1336 : ERROR_INVALID_SECURITY_DESCR;
-    if (!map || !tt_mem_readable(map, sizeof *map)) return ERROR_INVALID_PARAMETER;
+    GENERIC_MAPPING_ gm{};
+    if (!map || !tt_peek_copy(&gm, map, sizeof gm)) return ERROR_INVALID_PARAMETER;
     acl_overflow = false;
     if (!t && (!c.part[0] || !c.part[1])) return t.err ? t.err : ERROR_NO_TOKEN;
     sid_buf to, tg;
     if (t) { to = token_owner_sid(t.t); tt::ScopedLock l(t->lock); tg = t->group; }
     sd_view v = { { c.part[0] ? c.part[0] : to.b, c.part[1] ? c.part[1] : tg.b, NULL, NULL }, 0 };
-    if (c.part[0] && !(flags & SEF_AVOID_OWNER_CHECK) && !owner_allowed(c.part[0])) return ERROR_INVALID_OWNER;
+    if (c.part[0] && !(flags & SEF_AVOID_OWNER_CHECK) && !(token ? (t && owner_allowed(c.part[0], t.t)) : owner_allowed(c.part[0]))) return ERROR_INVALID_OWNER;
     /* the DACL */
     eff_dacl pd; bool pinh = false;
     if (parent && (p.ctrl & 4) && p.part[3]) { pd.acl.assign(p.part[3], p.part[3] + ((const ACL_ *)p.part[3])->AclSize); pinh = inherits_any(pd, container); }
@@ -1733,17 +1734,17 @@ static DWORD assign_sd(const SD_ *parent, const SD_ *creator, bool container, DW
     if (cdacl && (!cdef || !pinh)) {
         if (!c.part[3]) v.ctrl |= 4;
         else if ((flags & SEF_DACL_AUTO_INHERIT) && !(c.ctrl & 0x1000) && pinh) {
-            eff_dacl e = compose_dacl(c.part[3], true, c.ctrl, true, &pd, container, v.part[0], v.part[1], map);
-            std::vector<BYTE> m = mapped_acl((const ACL_ *)e.acl.data(), map);
+            eff_dacl e = compose_dacl(c.part[3], true, c.ctrl, true, &pd, container, v.part[0], v.part[1], &gm);
+            std::vector<BYTE> m = mapped_acl((const ACL_ *)e.acl.data(), &gm);
             dacl = m; v.ctrl |= 4 | 0x400;
-        } else { dacl = mapped_acl((const ACL_ *)c.part[3], map); v.ctrl |= 4 | (c.ctrl & 0x1000); if (flags & SEF_DACL_AUTO_INHERIT) v.ctrl |= 0x400; }
+        } else { dacl = mapped_acl((const ACL_ *)c.part[3], &gm); v.ctrl |= 4 | (c.ctrl & 0x1000); if (flags & SEF_DACL_AUTO_INHERIT) v.ctrl |= 0x400; }
     } else if (pinh) {
         std::vector<BYTE> aces; WORD n = 0;
-        inherit_aces((const ACL_ *)pd.acl.data(), container, v.part[0], v.part[1], map, aces, n);
+        inherit_aces((const ACL_ *)pd.acl.data(), container, v.part[0], v.part[1], &gm, aces, n);
         dacl = make_acl(aces, n); v.ctrl |= 4 | ((flags & SEF_DACL_AUTO_INHERIT) ? 0x400 : 0);
     } else if (t) {
         std::vector<BYTE> d = token_default_dacl(t.t);
-        if (!d.empty()) { dacl = mapped_acl((const ACL_ *)d.data(), map); v.ctrl |= 4; }
+        if (!d.empty()) { dacl = mapped_acl((const ACL_ *)d.data(), &gm); v.ctrl |= 4; }
     }
     if (!dacl.empty()) v.part[3] = dacl.data();
     /* the SACL */
@@ -1757,11 +1758,11 @@ static DWORD assign_sd(const SD_ *parent, const SD_ *creator, bool container, DW
                 if (sacl_label_needs_relabel((const ACL_ *)c.part[2], lim) && !(t && token_priv_enabled(t.t, 32))) return ERROR_PRIVILEGE_NOT_HELD;
             }
         }
-        if (c.part[2]) { sacl = mapped_acl((const ACL_ *)c.part[2], map); v.part[2] = sacl.data(); }
+        if (c.part[2]) { sacl = mapped_acl((const ACL_ *)c.part[2], &gm); v.part[2] = sacl.data(); }
         v.ctrl |= 0x10 | (c.ctrl & 0x2000);
     } else if (psinh) {
         std::vector<BYTE> aces; WORD n = 0;
-        inherit_aces((const ACL_ *)ps.acl.data(), container, v.part[0], v.part[1], map, aces, n);
+        inherit_aces((const ACL_ *)ps.acl.data(), container, v.part[0], v.part[1], &gm, aces, n);
         sacl = make_acl(aces, n); v.part[2] = sacl.data(); v.ctrl |= 0x10 | ((flags & SEF_SACL_AUTO_INHERIT) ? 0x800 : 0);
     }
     if (acl_overflow) return 1336;   /* ERROR_INVALID_ACL: what the child inherits does not fit an ACL */
@@ -1774,11 +1775,13 @@ static WINAPI BOOL tt_CreatePrivateObjectSecurityEx(SD_ *parent, SD_ *creator, v
     (void)type;
     if (!out) { tt_set_last_error(998); return FALSE; }
     bool out_ok = tt_mem_writable(out, sizeof *out);
-    if (out_ok) *out = nullptr;
+    if (out_ok) tt_poke(out, (void *)nullptr);
     std::vector<BYTE> b;
     if (DWORD e = assign_sd(parent, creator, container, flags, token, map, b)) { tt_set_last_error(e); return FALSE; }
     if (!out_ok) { tt_set_last_error(998); return FALSE; }
-    if (!(*out = heap_copy(b))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    BYTE *p = heap_copy(b);
+    if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!tt_poke(out, (void *)p)) { tt_heap_free(p); tt_set_last_error(998); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_CreatePrivateObjectSecurity(SD_ *parent, SD_ *creator, void **out, BOOL container, HANDLE token, GENERIC_MAPPING_ *map)
@@ -1853,7 +1856,7 @@ static WINAPI BOOL tt_SetPrivateObjectSecurityEx(DWORD what, SD_ *mod, void **ob
     }
     BYTE *n = heap_copy(build_sd(cur, 0xF));
     if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    *obj = n;
+    if (!tt_poke(obj, (void *)n)) { tt_heap_free(n); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     tt_heap_free(old);
     return TRUE;
 }
@@ -1865,7 +1868,10 @@ WINAPI NTSTATUS_S tt_sec::tt_RtlNewSecurityObjectEx(SD_ *parent, SD_ *creator, v
     if (!out || !tt_mem_writable(out, sizeof *out)) return (NTSTATUS_S)0xC0000005;
     std::vector<BYTE> b;
     if (DWORD e = assign_sd(parent, creator, container, flags, token, map, b)) return e == ERROR_NO_TOKEN ? (NTSTATUS_S)0xC000007C : win_to_nt(e);
-    return (*out = heap_copy(b)) ? 0 : (NTSTATUS_S)0xC0000017;
+    BYTE *p = heap_copy(b);
+    if (!p) return (NTSTATUS_S)0xC0000017;
+    if (!tt_poke(out, (void *)p)) { tt_heap_free(p); return (NTSTATUS_S)0xC0000005; }
+    return 0;
 }
 WINAPI NTSTATUS_S tt_sec::tt_RtlNewSecurityObject(SD_ *parent, SD_ *creator, void **out, BOOLEAN container, HANDLE token, GENERIC_MAPPING_ *map)
 { return tt_RtlNewSecurityObjectEx(parent, creator, out, NULL, container, 0, token, map); }

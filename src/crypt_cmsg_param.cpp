@@ -3,6 +3,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
+#include "util/try_alloc.h"
 #include <memory>
 
 /* ================================================================== CryptMsgGetParam */
@@ -161,7 +162,7 @@ const bytes *signer_digest(msg_t *m, DWORD i)
     const EVP_MD *md = hash_md(oid);
     if (!md || m->streamed || (m->flags & F_DETACHED)) return nullptr;
     hasher *h = new (std::nothrow) hasher;
-    if (!h || !h->init(md)) { delete h; return nullptr; }
+    if (!h || !h->init(md) || !tt::try_alloc_probe(sizeof(void *) * 8 + oid.size() + 1)) { delete h; return nullptr; }
     if (!m->content_tlv) h->update(m->content.data(), m->content.size());
     else { tlv t; DWORD e; if (der_read(m->content.data(), m->content.size(), t, &e)) h->update(t.v, t.len); }
     m->digests[oid] = h;
@@ -591,8 +592,10 @@ struct OwnedCertInfo {
                     FallibleBytes val;
                     if (!val.copy_guest(ext.Value.pbData, ext.Value.cbData)) continue;
                     tlv t; DWORD err;
-                    if (der_read(val.data(), val.size(), t, &err) && t.tag == 0x04)
+                    if (der_read(val.data(), val.size(), t, &err) && t.tag == 0x04) {
+                        if (!tt::try_vec_grow(ski_vals, ski_vals.size() + 1)) return false;
                         ski_vals.emplace_back(t.v, t.v + t.len);
+                    }
                 }
             }
         }
@@ -709,16 +712,25 @@ bool add_signer_locked(msg_t *m, signer_t &s)
     }
     bool ok = sign_signer(m, s);
     DWORD e2 = tt_get_last_error();
+    if (!ok) { delete s.h; s.h = nullptr; return fail(e2); }
     bool known = m->digests.count(s.hash.oid) != 0;
-    if (ok && !known) {   /* its digest for CMSG_COMPUTED_HASH_PARAM and verification */
+    if (!tt::try_vec_grow(m->signers, m->signers.size() + 1) ||
+        (!known && !tt::try_vec_grow(m->digest_algs, m->digest_algs.size() + 1))) {
+        delete s.h; s.h = nullptr;
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    if (!known) {   /* its digest for CMSG_COMPUTED_HASH_PARAM and verification */
         if (hasher *h = new (std::nothrow) hasher) {
-            m->digest_algs.push_back(s.hash);
-            h->init(hash_md(s.hash.oid)); h->value = s.h->value; h->done = true;
-            m->digests[s.hash.oid] = h;
+            if (tt::try_alloc_probe(sizeof(void *) * 8 + s.hash.oid.size() + 1)) {
+                m->digest_algs.push_back(s.hash);
+                h->init(hash_md(s.hash.oid)); h->value = s.h->value; h->done = true;
+                m->digests[s.hash.oid] = h;
+            } else {
+                delete h;
+            }
         }
     }
     delete s.h; s.h = nullptr;
-    if (!ok) return fail(e2);
     m->signers.push_back(std::move(s));
     m->modified = true;
     return true;
@@ -787,6 +799,8 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (m->decrypted) return fail(E_ALREADY_DECRYPTED);
         if (!own.hCryptProv) return fail(ERROR_INVALID_PARAMETER);
         const recipient_t &r = m->recipients[k];
+        if ((flags & F_RELEASE) && !tt::try_vec_grow(m->release_provs, m->release_provs.size() + 1))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
         if (!decrypt_with(m, own.hCryptProv, own.dwKeySpec, r.alg, r.key, (DWORD)k)) return FALSE;
         if (flags & F_RELEASE) m->release_provs.push_back(own.hCryptProv);
         return TRUE;
@@ -804,6 +818,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (kp.cbData) {
             FallibleBytes fb;
             if (!fb.copy_guest(kp.pbData, kp.cbData)) return fail(E_INVALIDARG_);
+            if (!tt::try_vec_grow(ka.par, fb.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
             ka.par.assign(fb.data(), fb.data() + fb.size());
         }
         const BLOB &ekb = kt.EncryptedKey;
@@ -811,6 +826,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (ekb.cbData) {
             FallibleBytes fb;
             if (!fb.copy_guest(ekb.pbData, ekb.cbData)) return fail(E_INVALIDARG_);
+            if (!tt::try_vec_grow(ek, fb.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
             ek.assign(fb.data(), fb.data() + fb.size());
         }
         tt::UnwindLock l(m->lock);
@@ -819,6 +835,8 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         if (own.dwRecipientIndex >= m->recipients.size()) return fail(E_INVALID_INDEX);
         if (m->decrypted) return fail(E_ALREADY_DECRYPTED);
         if (!own.hCryptProv) return fail(ERROR_INVALID_PARAMETER);
+        if ((flags & F_RELEASE) && !tt::try_vec_grow(m->release_provs, m->release_provs.size() + 1))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
         if (!decrypt_with(m, own.hCryptProv, own.dwKeySpec, ka, ek, own.dwRecipientIndex)) return FALSE;
         if (flags & F_RELEASE) m->release_provs.push_back(own.hCryptProv);
         return TRUE;
@@ -830,10 +848,14 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         tlv t; DWORD err;
         if (!para || !tt_peek_copy(&b, para, sizeof b) || !raw.copy_guest(b.pbData, b.cbData) ||
             !der_read(raw.data(), raw.size(), t, &err) || t.tag != 0x30) return fail(E_ASN1_BADTAG);
-        bytes elem(t.start, t.start + t.total);
+        bytes elem;
+        if (!tt::try_vec_grow(elem, t.total)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        elem.assign(t.start, t.start + t.total);
         tt::UnwindLock l(m->lock);
         if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
-        (ctrl == 10 ? m->certs : m->crls).push_back(std::move(elem));   /* the element (bug: trailing bytes went into the message) */
+        auto &v = (ctrl == 10 ? m->certs : m->crls);
+        if (!tt::try_vec_grow(v, v.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        v.push_back(std::move(elem));   /* the element (bug: trailing bytes went into the message) */
         m->modified = true;
         return TRUE;
     }
@@ -872,14 +894,21 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         tlv t; DWORD err = 0;
         if (!ablob.copy_guest(own.blob.pbData, own.blob.cbData) ||
             !der_read(ablob.data(), ablob.size(), t, &err)) return fail(err ? err : E_ASN1_EOD);
-        bytes wrap = der_wrap(0x31, bytes(t.start, t.start + t.total));
-        tlv w; der_read(wrap.data(), wrap.size(), w, &err);
+        bytes elem;
+        if (!tt::try_vec_grow(elem, t.total)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        elem.assign(t.start, t.start + t.total);
+        bytes wrap = der_wrap(0x31, elem);
+        tlv w{};
+        if (!der_read(wrap.data(), wrap.size(), w, &err)) return fail(err ? err : E_ASN1_CORRUPT);
         std::vector<attr_t> at;
         if (!read_attrs(w, at, &err)) return fail(err);
+        if (at.size() != 1) return fail(E_ASN1_CORRUPT);
         tt::UnwindLock l(m->lock);
         if (m->type != M_SIGNED || !m->done) return fail(E_INVALID_MSG_TYPE);
         if (own.dwSignerIndex >= m->signers.size()) return fail(E_INVALID_INDEX);
-        m->signers[own.dwSignerIndex].unauth.push_back(std::move(at[0]));
+        auto &u = m->signers[own.dwSignerIndex].unauth;
+        if (!tt::try_vec_grow(u, u.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        u.push_back(std::move(at[0]));
         m->signers[own.dwSignerIndex].unauth_dirty = true;
         m->modified = true;
         return TRUE;
@@ -910,6 +939,10 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         algid_t ha = s.hash;
         bool known = false;
         for (auto &a : m->digest_algs) if (a.oid == ha.oid) known = true;
+        if (!known && !tt::try_vec_grow(m->digest_algs, m->digest_algs.size() + 1))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!tt::try_vec_grow(m->signers, m->signers.size() + 1))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
         if (!known) m->digest_algs.push_back(ha);
         m->signers.push_back(std::move(s)); m->modified = true;
         return TRUE;
@@ -953,15 +986,13 @@ bool signer_cert_info(void *h, DWORD index, bytes &ci)
  * signature verifies (not checked with CMSG_SIGNER_ONLY_FLAG) */
 static WINAPI BOOL tt_CryptMsgGetAndVerifySigner(void *h, DWORD nstores, void **stores, DWORD flags, const CERT_CONTEXT **signer, DWORD *index)
 {
-    if (signer) {
-        if (!tt_mem_writable(signer, sizeof *signer)) return fail(E_INVALIDARG_);
-        *signer = nullptr;
-    }
+    if (signer && !tt_mem_writable(signer, sizeof *signer)) return fail(E_INVALIDARG_);
     DWORD want_idx = 0;
     if (index) {
         if (!tt_mem_writable(index, sizeof *index)) return fail(E_INVALIDARG_);
         if ((flags & 4) && !tt_peek_copy(&want_idx, index, sizeof want_idx)) return fail(E_INVALIDARG_);
     }
+    if (signer && !tt_poke(signer, (const CERT_CONTEXT *)nullptr)) return fail(E_INVALIDARG_);
     msg_ref mh(msg_get(h));
     msg_t *m = mh.get();
     if (!m || (nstores && !stores) || ((flags & 4) && !index)) return fail(E_INVALIDARG_);
@@ -974,7 +1005,7 @@ static WINAPI BOOL tt_CryptMsgGetAndVerifySigner(void *h, DWORD nstores, void **
         if (!store_snap) return fail(ERROR_NOT_ENOUGH_MEMORY);
         if (!tt_peek_copy(store_snap.get(), stores, sbytes)) return fail(E_INVALIDARG_);
     }
-    if (index && !(flags & 4)) *index = 0;
+    if (index && !(flags & 4)) tt_poke(index, (DWORD)0);
     const CERT_CONTEXT *found = nullptr;
     DWORD at = 0, err = E_NO_TRUSTED_SIGNER;
     {
@@ -1181,6 +1212,7 @@ bool countersigners(const signer_t &target, DWORD n, const SIGNER_ENCODE_INFO_ *
         if (!ok) *err = tt_get_last_error();
         delete s.h;
         if (!ok) return false;
+        if (!tt::try_vec_grow(out, out.size() + 1)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
         out.push_back(signer_der(s));
         if (i + 1 < n) {
             uintptr_t next_sp = 0;
@@ -1224,7 +1256,9 @@ static WINAPI BOOL tt_CryptMsgCountersign(void *h, DWORD index, DWORD n, const S
     if (index >= m->signers.size()) return fail(E_INVALID_INDEX);
     attr_t a; a.oid = "1.2.840.113549.1.9.6";   /* szOID_RSA_counterSign */
     a.vals = std::move(cs);
-    m->signers[index].unauth.push_back(std::move(a));
+    auto &u = m->signers[index].unauth;
+    if (!tt::try_vec_grow(u, u.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    u.push_back(std::move(a));
     m->signers[index].unauth_dirty = true;
     m->signers[index].unauth_raw = attrs_der(m->signers[index].unauth, 0xA1);
     m->modified = true;

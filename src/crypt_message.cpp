@@ -33,15 +33,25 @@ BOOL upd(void *h, const BYTE *d, DWORD n, BOOL final) { return api<update_t>("Cr
 BOOL param(void *h, DWORD t, DWORD i, void *b, DWORD *l) { return api<param_t>("CryptMsgGetParam")(h, t, i, b, l); }
 BOOL control(void *h, DWORD c, const void *p) { return api<control_t>("CryptMsgControl")(h, 0, c, p); }
 void close_keep_error(void *h) { DWORD e = tt_get_last_error(); api<close_t>("CryptMsgClose")(h); tt_set_last_error(e); }
-/* the pieces in order, the last one final; none: one empty final update */
-BOOL update_pieces(void *h, DWORD count, const BYTE **items, const DWORD *sizes)
+/* snapshot guest items/sizes arrays into host buffers once to avoid post-probe TOCTOU */
+bool snapshot_pieces(DWORD count, const BYTE **items, const DWORD *sizes, tt::TryBuf &items_tb, tt::TryBuf &sizes_tb)
 {
-    if (!count) return upd(h, nullptr, 0, TRUE);
+    if (!count) return true;
     if (!items || !sizes) return fail(E_INVALIDARG_);
     size_t ibytes = 0, sbytes = 0;
     if (!tt::checked_mul((size_t)count, sizeof(*items), &ibytes) || !tt_mem_readable(items, ibytes) ||
         !tt::checked_mul((size_t)count, sizeof(*sizes), &sbytes) || !tt_mem_readable(sizes, sbytes))
         return fail(E_ACCESS_VIOLATION);
+    if (!items_tb.resize(ibytes) || !sizes_tb.resize(sbytes))
+        return fail(0x8007000Eu /* E_OUTOFMEMORY */);
+    if (!tt_peek_copy(items_tb.data(), items, ibytes) || !tt_peek_copy(sizes_tb.data(), sizes, sbytes))
+        return fail(E_ACCESS_VIOLATION);
+    return true;
+}
+/* the pieces in order, the last one final; none: one empty final update */
+BOOL update_pieces_snap(void *h, DWORD count, const BYTE *const *items, const DWORD *sizes)
+{
+    if (!count) return upd(h, nullptr, 0, TRUE);
     for (DWORD i = 0; i < count; i++) {
         const BYTE *it = items[i];
         DWORD sz = sizes[i];
@@ -57,12 +67,11 @@ namespace {
 bool verify_para_ok(const VERIFY_MESSAGE_PARA_ *p, VERIFY_MESSAGE_PARA_ *out)
 {
     /* Windows accepts V1 (up to pvGetArg) and V2 (Win8+ CRYPT_VERIFY_MESSAGE_PARA_HAS_EXTRA_FIELDS with pStrongSignPara) */
-    if (!p || !tt_mem_readable(p, sizeof(DWORD))) return false;
-    DWORD cb = __atomic_load_n(&p->cbSize, __ATOMIC_RELAXED);
+    DWORD cb = 0;
+    if (!p || !tt_peek_copy(&cb, &p->cbSize, sizeof cb)) return false;
     if (cb != offsetof(VERIFY_MESSAGE_PARA_, pStrongSignPara) && cb != sizeof *p) return false;
-    if (!tt_mem_readable(p, cb)) return false;
     VERIFY_MESSAGE_PARA_ snap{};
-    memcpy(&snap, p, cb);
+    if (!tt_peek_copy(&snap, p, cb)) return false;
     if (snap.pfnGetSignerCertificate && !tt_code_callable((const void *)snap.pfnGetSignerCertificate)) return false;
     if ((snap.dwMsgAndCertEncodingType & 0xFFFF0000) != 0x10000) return false;
     *out = snap;
@@ -120,9 +129,11 @@ static WINAPI BOOL tt_CryptVerifyMessageSignature(VERIFY_MESSAGE_PARA_ *para, DW
 {
     const CERT_CONTEXT *null_cert = nullptr;
     DWORD zero = 0;
-    if (signer && (!tt_mem_writable(signer, sizeof *signer) || !tt_probe_poke_copy(signer, &null_cert, sizeof null_cert)))
+    if ((signer && !tt_mem_writable(signer, sizeof *signer)) ||
+        (dlen && !tt_mem_writable(dlen, sizeof *dlen)))
         return fail(E_ACCESS_VIOLATION);
-    if (dlen && !tt_mem_writable(dlen, sizeof *dlen)) return fail(E_ACCESS_VIOLATION);
+    if (signer && !tt_poke_copy(signer, &null_cert, sizeof null_cert))
+        return fail(E_ACCESS_VIOLATION);
     VERIFY_MESSAGE_PARA_ vp{};
     if (!verify_para_ok(para, &vp)) { if (dlen) tt_probe_poke_copy(dlen, &zero, sizeof zero); return fail(E_INVALIDARG_); }
     if (n && (!blob || !tt_mem_readable(blob, n))) { if (dlen) tt_probe_poke_copy(dlen, &zero, sizeof zero); return fail(E_ACCESS_VIOLATION); }
@@ -148,15 +159,19 @@ static WINAPI BOOL tt_CryptVerifyDetachedMessageSignature(VERIFY_MESSAGE_PARA_ *
                                                           const BYTE **items, DWORD *sizes, const CERT_CONTEXT **signer)
 {
     const CERT_CONTEXT *null_cert = nullptr;
-    if (signer && (!tt_mem_writable(signer, sizeof *signer) || !tt_probe_poke_copy(signer, &null_cert, sizeof null_cert)))
+    if (signer && (!tt_mem_writable(signer, sizeof *signer) || !tt_poke_copy(signer, &null_cert, sizeof null_cert)))
         return fail(E_ACCESS_VIOLATION);
     VERIFY_MESSAGE_PARA_ vp{};
     if (!verify_para_ok(para, &vp) || (count && (!items || !sizes))) return fail(E_INVALIDARG_);
     if (n && (!blob || !tt_mem_readable(blob, n))) return fail(E_ACCESS_VIOLATION);
+    tt::TryBuf items_tb, sizes_tb;
+    if (!snapshot_pieces(count, items, sizes, items_tb, sizes_tb)) return FALSE;
+    const BYTE *const *items_p = count ? (const BYTE *const *)items_tb.data() : nullptr;
+    const DWORD *sizes_p = count ? (const DWORD *)sizes_tb.data() : nullptr;
     void *h = dec_open(vp.dwMsgAndCertEncodingType, 4 /* CMSG_DETACHED_FLAG */, vp.hCryptProv);
     if (!h) return FALSE;
     tt::UnwindUndo h_undo(h, close_keep_error);
-    BOOL ok = upd(h, blob, n, TRUE) && update_pieces(h, count, items, sizes) && verify_signer(&vp, index, h, signer);
+    BOOL ok = upd(h, blob, n, TRUE) && update_pieces_snap(h, count, items_p, sizes_p) && verify_signer(&vp, index, h, signer);
     h_undo.end();
     close_keep_error(h);
     return ok;
@@ -201,38 +216,54 @@ const char *inner_oid(DWORD t)   /* dwInnerContentType: a CMSG_* type */
 static WINAPI BOOL tt_CryptSignMessage(SIGN_MESSAGE_PARA_ *para, BOOL detached, DWORD count, const BYTE **items, DWORD *sizes, BYTE *out, DWORD *len)
 {
     if (!para || !len) return fail(E_INVALIDARG_);
-    if (!tt_mem_writable(len, sizeof *len) || !tt_mem_readable(para, sizeof(DWORD))) return fail(E_ACCESS_VIOLATION);
-    DWORD cb = __atomic_load_n(&para->cbSize, __ATOMIC_RELAXED);
+    DWORD cb = 0, zero = 0;
+    if (!tt_mem_writable(len, sizeof *len) || !tt_peek_copy(&cb, &para->cbSize, sizeof cb)) return fail(E_ACCESS_VIOLATION);
     if (cb != offsetof(SIGN_MESSAGE_PARA_, dwFlags) && cb != offsetof(SIGN_MESSAGE_PARA_, HashEncryptionAlgorithm) && cb != sizeof *para) {
-        *len = 0; return fail(E_INVALIDARG_);
+        tt_poke_copy(len, &zero, sizeof zero); return fail(E_INVALIDARG_);
     }
-    if (!tt_mem_readable(para, cb)) { *len = 0; return fail(E_ACCESS_VIOLATION); }
     SIGN_MESSAGE_PARA_ sp{};
-    memcpy(&sp, para, cb);
-    if ((sp.dwMsgEncodingType & 0xFFFF0000) != 0x10000) { *len = 0; return fail(E_INVALIDARG_); }
+    if (!tt_peek_copy(&sp, para, cb)) { tt_poke_copy(len, &zero, sizeof zero); return fail(E_ACCESS_VIOLATION); }
+    if ((sp.dwMsgEncodingType & 0xFFFF0000) != 0x10000) { tt_poke_copy(len, &zero, sizeof zero); return fail(E_INVALIDARG_); }
     if (!detached && count > 1) return fail(E_INVALIDARG_);
     if ((count && (!items || !sizes)) || (sp.cMsgCert && !sp.rgpMsgCert) || (sp.cMsgCrl && !sp.rgpMsgCrl)) return fail(E_INVALIDARG_);
-    if (sp.pSigningCert && !tt_mem_readable(sp.pSigningCert, sizeof(CERT_CONTEXT))) return fail(E_ACCESS_VIOLATION);
+    CERT_CONTEXT sign_cc{};
+    if (sp.pSigningCert && !tt_peek_copy(&sign_cc, sp.pSigningCert, sizeof sign_cc)) return fail(E_ACCESS_VIOLATION);
     size_t cert_bytes = 0, crl_bytes = 0;
-    if (sp.cMsgCert && (!tt::checked_mul((size_t)sp.cMsgCert, sizeof(*sp.rgpMsgCert), &cert_bytes) ||
-                        !tt_mem_readable(sp.rgpMsgCert, cert_bytes))) return fail(E_ACCESS_VIOLATION);
-    if (sp.cMsgCrl && (!tt::checked_mul((size_t)sp.cMsgCrl, sizeof(*sp.rgpMsgCrl), &crl_bytes) ||
-                       !tt_mem_readable(sp.rgpMsgCrl, crl_bytes))) return fail(E_ACCESS_VIOLATION);
+    tt::TryBuf cert_ptrs_tb, crl_ptrs_tb, items_tb, sizes_tb;
+    if (sp.cMsgCert) {
+        if (!tt::checked_mul((size_t)sp.cMsgCert, sizeof(*sp.rgpMsgCert), &cert_bytes) ||
+            !tt_mem_readable(sp.rgpMsgCert, cert_bytes)) return fail(E_ACCESS_VIOLATION);
+        if (!cert_ptrs_tb.resize(cert_bytes)) return fail(0x8007000Eu /* E_OUTOFMEMORY */);
+        if (!tt_peek_copy(cert_ptrs_tb.data(), sp.rgpMsgCert, cert_bytes)) return fail(E_ACCESS_VIOLATION);
+    }
+    if (sp.cMsgCrl) {
+        if (!tt::checked_mul((size_t)sp.cMsgCrl, sizeof(*sp.rgpMsgCrl), &crl_bytes) ||
+            !tt_mem_readable(sp.rgpMsgCrl, crl_bytes)) return fail(E_ACCESS_VIOLATION);
+        if (!crl_ptrs_tb.resize(crl_bytes)) return fail(0x8007000Eu /* E_OUTOFMEMORY */);
+        if (!tt_peek_copy(crl_ptrs_tb.data(), sp.rgpMsgCrl, crl_bytes)) return fail(E_ACCESS_VIOLATION);
+    }
     tt::TryBuf certs_tb, crls_tb;
+    const CERT_CONTEXT *const *c_ptrs = sp.cMsgCert ? (const CERT_CONTEXT *const *)cert_ptrs_tb.data() : nullptr;
     for (DWORD i = 0; i < sp.cMsgCert; i++) {
-        const CERT_CONTEXT *cc = sp.rgpMsgCert[i];
+        const CERT_CONTEXT *cc = c_ptrs[i];
         if (!cc) return fail(E_INVALIDARG_);
-        if (!tt_mem_readable(cc, sizeof(CERT_CONTEXT))) return fail(E_ACCESS_VIOLATION);
-        BLOB b{ cc->cbCertEncoded, cc->pbCertEncoded };
+        CERT_CONTEXT cc_snap{};
+        if (!tt_peek_copy(&cc_snap, cc, sizeof cc_snap)) return fail(E_ACCESS_VIOLATION);
+        BLOB b{ cc_snap.cbCertEncoded, cc_snap.pbCertEncoded };
         if (!certs_tb.append(&b, sizeof(b))) return fail(0x8007000Eu /* E_OUTOFMEMORY */);
     }
+    const CRL_CONTEXT *const *r_ptrs = sp.cMsgCrl ? (const CRL_CONTEXT *const *)crl_ptrs_tb.data() : nullptr;
     for (DWORD i = 0; i < sp.cMsgCrl; i++) {
-        const CRL_CONTEXT *cr = sp.rgpMsgCrl[i];
+        const CRL_CONTEXT *cr = r_ptrs[i];
         if (!cr) return fail(E_INVALIDARG_);
-        if (!tt_mem_readable(cr, sizeof(CRL_CONTEXT))) return fail(E_ACCESS_VIOLATION);
-        BLOB b{ cr->cbCrlEncoded, cr->pbCrlEncoded };
+        CRL_CONTEXT cr_snap{};
+        if (!tt_peek_copy(&cr_snap, cr, sizeof cr_snap)) return fail(E_ACCESS_VIOLATION);
+        BLOB b{ cr_snap.cbCrlEncoded, cr_snap.pbCrlEncoded };
         if (!crls_tb.append(&b, sizeof(b))) return fail(0x8007000Eu /* E_OUTOFMEMORY */);
     }
+    if (!snapshot_pieces(count, items, sizes, items_tb, sizes_tb)) return FALSE;
+    const BYTE *const *items_p = count ? (const BYTE *const *)items_tb.data() : nullptr;
+    const DWORD *sizes_p = count ? (const DWORD *)sizes_tb.data() : nullptr;
     bool has_flags = cb >= offsetof(SIGN_MESSAGE_PARA_, HashEncryptionAlgorithm);
     ULONG_PTR prov = 0; DWORD spec = 0; BOOL free_prov = FALSE;
     SIGNER_ENCODE_INFO_ se; memset(&se, 0, sizeof se);
@@ -240,7 +271,7 @@ static WINAPI BOOL tt_CryptSignMessage(SIGN_MESSAGE_PARA_ *para, BOOL detached, 
         typedef BOOL (WINAPI *acq_t)(const CERT_CONTEXT *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
         if (!api<acq_t>("CryptAcquireCertificatePrivateKey")(sp.pSigningCert, 1 /* CACHE */ | 0x10000 /* ALLOW_NCRYPT */, nullptr, &prov, &spec, &free_prov)) return FALSE;
         se.cbSize = (DWORD)offsetof(SIGNER_ENCODE_INFO_, SignerId);   /* without the CMS fields */
-        se.pCertInfo = sp.pSigningCert->pCertInfo; se.hCryptProv = prov; se.dwKeySpec = spec;
+        se.pCertInfo = sign_cc.pCertInfo; se.hCryptProv = prov; se.dwKeySpec = spec;
         se.HashAlgorithm = sp.HashAlgorithm; se.pvHashAuxInfo = sp.pvHashAuxInfo;
         se.cAuthAttr = sp.cAuthAttr; se.rgAuthAttr = sp.rgAuthAttr; se.cUnauthAttr = sp.cUnauthAttr; se.rgUnauthAttr = sp.rgUnauthAttr;
         if (cb == sizeof sp && sp.HashEncryptionAlgorithm.pszObjId) {
@@ -258,7 +289,7 @@ static WINAPI BOOL tt_CryptSignMessage(SIGN_MESSAGE_PARA_ *para, BOOL detached, 
     /* the size query is an upper bound (as on Windows): DER ECDSA signatures vary in length, so the
      * signature is sized as the key's longest, and nothing is signed */
     void *h = msg_open_encode(sp.dwMsgEncodingType, mflags, 2 /* CMSG_SIGNED */, &si, inner, !out);
-    BOOL ok = h && update_pieces(h, count, items, sizes) && param(h, (mflags & 1) ? 3 : 2, 0, out, len);
+    BOOL ok = h && update_pieces_snap(h, count, items_p, sizes_p) && param(h, (mflags & 1) ? 3 : 2, 0, out, len);
     if (h) close_keep_error(h);
     if (free_prov) {
         DWORD e = tt_get_last_error();
@@ -278,31 +309,28 @@ namespace { struct HASHED_ENCODE_INFO_ { DWORD cbSize; ULONG_PTR hCryptProv; ALG
 static WINAPI BOOL tt_CryptHashMessage(HASH_MESSAGE_PARA_ *para, BOOL detached, DWORD count, const BYTE **items, DWORD *sizes,
                                        BYTE *out, DWORD *len, BYTE *hash, DWORD *hash_len)
 {
-    if (!para || !tt_mem_readable(para, sizeof *para)) return fail(E_INVALIDARG_);
-    HASH_MESSAGE_PARA_ hp;
-    memcpy(&hp, para, sizeof hp);
-    if (hp.cbSize != sizeof hp) return fail(E_INVALIDARG_);
+    HASH_MESSAGE_PARA_ hp{};
+    if (!para || !tt_peek_copy(&hp, para, sizeof hp) || hp.cbSize != sizeof hp) return fail(E_INVALIDARG_);
     if ((hp.dwMsgEncodingType & 0xFFFF0000) != 0x10000 || !len) return TRUE;
     if (!tt_mem_writable(len, sizeof *len) || (hash_len && !tt_mem_writable(hash_len, sizeof *hash_len))) return fail(E_ACCESS_VIOLATION);
-    if (count && (!items || !sizes)) return fail(E_INVALIDARG_);
-    size_t ibytes = 0, sbytes = 0;
-    if (count && (!tt::checked_mul((size_t)count, sizeof(*items), &ibytes) || !tt_mem_readable(items, ibytes) ||
-                  !tt::checked_mul((size_t)count, sizeof(*sizes), &sbytes) || !tt_mem_readable(sizes, sbytes)))
-        return fail(E_ACCESS_VIOLATION);
+    tt::TryBuf items_tb, sizes_tb;
+    if (!snapshot_pieces(count, items, sizes, items_tb, sizes_tb)) return FALSE;
+    const BYTE *const *items_p = count ? (const BYTE *const *)items_tb.data() : nullptr;
+    const DWORD *sizes_p = count ? (const DWORD *)sizes_tb.data() : nullptr;
     HASHED_ENCODE_INFO_ hi = { sizeof hi, hp.hCryptProv, hp.HashAlgorithm, hp.pvHashAuxInfo };
     DWORD flags = detached ? 4 /* CMSG_DETACHED_FLAG */ : 0;
     if (!out && !hash_len) {
         DWORD total = 0;
-        for (DWORD i = 0; i < count; i++) { if (total + sizes[i] < total) return fail(534 /* ERROR_ARITHMETIC_OVERFLOW */); total += sizes[i]; }
+        for (DWORD i = 0; i < count; i++) { if (total + sizes_p[i] < total) return fail(534 /* ERROR_ARITHMETIC_OVERFLOW */); total += sizes_p[i]; }
         DWORD l = ((DWORD (WINAPI *)(DWORD, DWORD, DWORD, const void *, const char *, DWORD))tt_builtin_lookup("crypt32", "CryptMsgCalculateEncodedLength"))(
             hp.dwMsgEncodingType, flags, 5 /* CMSG_HASHED */, &hi, nullptr, total);
         if (!l) return FALSE;
-        *len = l;
+        if (!tt_poke_copy(len, &l, sizeof l)) return fail(E_ACCESS_VIOLATION);
         return TRUE;
     }
     void *h = api<open_enc_t>("CryptMsgOpenToEncode")(hp.dwMsgEncodingType, flags, 5, &hi, nullptr, nullptr);
     if (!h) return FALSE;
-    BOOL ok = update_pieces(h, count, items, sizes) && param(h, 2 /* CMSG_CONTENT_PARAM */, 0, out, len);
+    BOOL ok = update_pieces_snap(h, count, items_p, sizes_p) && param(h, 2 /* CMSG_CONTENT_PARAM */, 0, out, len);
     if (ok && hash_len) ok = param(h, 22 /* CMSG_COMPUTED_HASH_PARAM */, 0, hash, hash_len);
     close_keep_error(h);
     return ok;
@@ -310,9 +338,8 @@ static WINAPI BOOL tt_CryptHashMessage(HASH_MESSAGE_PARA_ *para, BOOL detached, 
 namespace {
 bool hash_para_ok(const HASH_MESSAGE_PARA_ *p, HASH_MESSAGE_PARA_ *out)
 {
-    if (!p || !tt_mem_readable(p, sizeof *p)) return false;
-    HASH_MESSAGE_PARA_ hp;
-    memcpy(&hp, p, sizeof hp);
+    HASH_MESSAGE_PARA_ hp{};
+    if (!p || !tt_peek_copy(&hp, p, sizeof hp)) return false;
     if (hp.cbSize != sizeof hp || (hp.dwMsgEncodingType & 0xFFFF0000) != 0x10000) return false;
     *out = hp;
     return true;
@@ -345,11 +372,20 @@ static WINAPI BOOL tt_CryptVerifyDetachedMessageHash(HASH_MESSAGE_PARA_ *para, B
     if (hash_len && !tt_mem_writable(hash_len, sizeof *hash_len)) return fail(E_ACCESS_VIOLATION);
     if (count && (!items || !sizes)) return fail(E_INVALIDARG_);
     if (n && (!blob || !tt_mem_readable(blob, n))) return fail(E_ACCESS_VIOLATION);
+    tt::TryBuf items_tb, sizes_tb;
+    if (!snapshot_pieces(count, items, sizes, items_tb, sizes_tb)) return FALSE;
+    const BYTE *const *items_p = count ? (const BYTE *const *)items_tb.data() : nullptr;
+    const DWORD *sizes_p = count ? (const DWORD *)sizes_tb.data() : nullptr;
     void *h = dec_open(hp.dwMsgEncodingType, 4 /* CMSG_DETACHED_FLAG */, hp.hCryptProv);
     BOOL ok = h && upd(h, blob, n, TRUE);
+    if (ok) {
+        DWORD type = 0, tl = sizeof type;
+        if (!param(h, 1 /* CMSG_TYPE_PARAM */, 0, &type, &tl) || type != 5 /* CMSG_HASHED */)
+            ok = fail(0x80091004 /* CRYPT_E_INVALID_MSG_TYPE */);
+    }
     /* Windows: no pieces and no computed hash asked for: nothing is checked */
     if (ok && (count || hash_len)) {
-        ok = update_pieces(h, count, items, sizes) && control(h, 5 /* CMSG_CTRL_VERIFY_HASH */, nullptr);
+        ok = update_pieces_snap(h, count, items_p, sizes_p) && control(h, 5 /* CMSG_CTRL_VERIFY_HASH */, nullptr);
         if (ok && hash_len) ok = param(h, 22, 0, hash, hash_len);
     }
     if (h) close_keep_error(h);
@@ -364,24 +400,32 @@ struct ENVELOPED_ENCODE_INFO_ { DWORD cbSize; ULONG_PTR hCryptProv; ALGID Conten
 BOOL encrypt_message(const ENCRYPT_MESSAGE_PARA_ *para, DWORD n, const CERT_CONTEXT **certs, const BYTE *data, DWORD dl, BYTE *out, DWORD *len, const char *inner, bool inner_from_para = false)
 {
     if (!para || !len) return fail(E_INVALIDARG_);
-    if (!tt_mem_writable(len, sizeof *len) || !tt_mem_readable(para, sizeof(DWORD))) return fail(E_ACCESS_VIOLATION);
-    DWORD cb = __atomic_load_n(&para->cbSize, __ATOMIC_RELAXED);
-    if (cb != offsetof(ENCRYPT_MESSAGE_PARA_, dwFlags) && cb != sizeof *para) { *len = 0; return fail(E_INVALIDARG_); }
-    if (!tt_mem_readable(para, cb)) { *len = 0; return fail(E_ACCESS_VIOLATION); }
+    DWORD cb = 0, zero = 0;
+    if (!tt_mem_writable(len, sizeof *len) || !tt_peek_copy(&cb, &para->cbSize, sizeof cb)) return fail(E_ACCESS_VIOLATION);
+    if (cb != offsetof(ENCRYPT_MESSAGE_PARA_, dwFlags) && cb != sizeof *para) { tt_poke_copy(len, &zero, sizeof zero); return fail(E_INVALIDARG_); }
     ENCRYPT_MESSAGE_PARA_ ep{};
-    memcpy(&ep, para, cb);
-    if ((ep.dwMsgEncodingType & 0xFFFF0000) != 0x10000) { *len = 0; return fail(E_INVALIDARG_); }
-    if ((n && !certs) || (dl && !data)) { *len = 0; return fail(E_INVALIDARG_); }
+    if (!tt_peek_copy(&ep, para, cb)) { tt_poke_copy(len, &zero, sizeof zero); return fail(E_ACCESS_VIOLATION); }
+    if ((ep.dwMsgEncodingType & 0xFFFF0000) != 0x10000) { tt_poke_copy(len, &zero, sizeof zero); return fail(E_INVALIDARG_); }
+    if ((n && !certs) || (dl && !data)) { tt_poke_copy(len, &zero, sizeof zero); return fail(E_INVALIDARG_); }
     size_t cbytes = 0;
-    if (n && (!tt::checked_mul((size_t)n, sizeof(*certs), &cbytes) || !tt_mem_readable(certs, cbytes))) { *len = 0; return fail(E_ACCESS_VIOLATION); }
-    if (dl && !tt_mem_readable(data, dl)) { *len = 0; return fail(E_ACCESS_VIOLATION); }
+    tt::TryBuf cert_ptrs_tb;
+    if (n) {
+        if (!tt::checked_mul((size_t)n, sizeof(*certs), &cbytes) || !tt_mem_readable(certs, cbytes)) {
+            tt_poke_copy(len, &zero, sizeof zero); return fail(E_ACCESS_VIOLATION);
+        }
+        if (!cert_ptrs_tb.resize(cbytes)) { tt_poke_copy(len, &zero, sizeof zero); return fail(0x8007000Eu /* E_OUTOFMEMORY */); }
+        if (!tt_peek_copy(cert_ptrs_tb.data(), certs, cbytes)) { tt_poke_copy(len, &zero, sizeof zero); return fail(E_ACCESS_VIOLATION); }
+    }
+    if (dl && !tt_mem_readable(data, dl)) { tt_poke_copy(len, &zero, sizeof zero); return fail(E_ACCESS_VIOLATION); }
     tt::TryBuf ci_tb;
+    const CERT_CONTEXT *const *c_ptrs = n ? (const CERT_CONTEXT *const *)cert_ptrs_tb.data() : nullptr;
     for (DWORD i = 0; i < n; i++) {
-        const CERT_CONTEXT *cc = certs[i];
-        if (!cc) { *len = 0; return fail(E_INVALIDARG_); }
-        if (!tt_mem_readable(cc, sizeof(CERT_CONTEXT))) { *len = 0; return fail(E_ACCESS_VIOLATION); }
-        CERT_INFO *p = cc->pCertInfo;
-        if (!ci_tb.append(&p, sizeof(p))) { *len = 0; return fail(0x8007000Eu /* E_OUTOFMEMORY */); }
+        const CERT_CONTEXT *cc = c_ptrs[i];
+        if (!cc) { tt_poke_copy(len, &zero, sizeof zero); return fail(E_INVALIDARG_); }
+        CERT_CONTEXT cc_snap{};
+        if (!tt_peek_copy(&cc_snap, cc, sizeof cc_snap)) { tt_poke_copy(len, &zero, sizeof zero); return fail(E_ACCESS_VIOLATION); }
+        CERT_INFO *p = cc_snap.pCertInfo;
+        if (!ci_tb.append(&p, sizeof(p))) { tt_poke_copy(len, &zero, sizeof zero); return fail(0x8007000Eu /* E_OUTOFMEMORY */); }
     }
     ENVELOPED_ENCODE_INFO_ ei = { sizeof ei, ep.hCryptProv, ep.ContentEncryptionAlgorithm, ep.pvEncryptionAuxInfo, n, n ? (CERT_INFO **)ci_tb.data() : nullptr };
     DWORD flags = cb == sizeof ep && (ep.dwFlags & 1 /* CRYPT_MESSAGE_BARE_CONTENT_OUT_FLAG */) ? 1 : 0;
@@ -389,18 +433,17 @@ BOOL encrypt_message(const ENCRYPT_MESSAGE_PARA_ *para, DWORD n, const CERT_CONT
     void *h = api<open_enc_t>("CryptMsgOpenToEncode")(ep.dwMsgEncodingType, flags, 3 /* CMSG_ENVELOPED */, &ei, inner, nullptr);
     BOOL ok = h && upd(h, data, dl, TRUE) && param(h, flags ? 3 : 2, 0, out, len);
     if (h) close_keep_error(h);
-    if (!ok && tt_get_last_error() != ERROR_MORE_DATA) *len = 0;
+    if (!ok && tt_get_last_error() != ERROR_MORE_DATA) tt_poke_copy(len, &zero, sizeof zero);
     return ok;
 }
 /* decrypts with the first recipient whose certificate (with a private key) is in one of the stores */
 BOOL decrypt_message(const DECRYPT_MESSAGE_PARA_ *para, const BYTE *blob, DWORD n, std::vector<BYTE> &content, const CERT_CONTEXT **xchg)
 {
-    if (!para || !tt_mem_readable(para, sizeof(DWORD))) return fail(E_INVALIDARG_);
-    DWORD cb = __atomic_load_n(&para->cbSize, __ATOMIC_RELAXED);
+    DWORD cb = 0;
+    if (!para || !tt_peek_copy(&cb, &para->cbSize, sizeof cb)) return fail(E_INVALIDARG_);
     if (cb != offsetof(DECRYPT_MESSAGE_PARA_, dwFlags) && cb != sizeof *para) return fail(E_INVALIDARG_);
-    if (!tt_mem_readable(para, cb)) return fail(E_ACCESS_VIOLATION);
     DECRYPT_MESSAGE_PARA_ dp{};
-    memcpy(&dp, para, cb);
+    if (!tt_peek_copy(&dp, para, cb)) return fail(E_ACCESS_VIOLATION);
     if ((dp.dwMsgAndCertEncodingType & 0xFFFF0000) != 0x10000 || (dp.cCertStore && !dp.rghCertStore))
         return fail(E_INVALIDARG_);
     size_t st_bytes = 0;
@@ -409,7 +452,10 @@ BOOL decrypt_message(const DECRYPT_MESSAGE_PARA_ *para, const BYTE *blob, DWORD 
         return fail(E_ACCESS_VIOLATION);
     if (n && (!blob || !tt_mem_readable(blob, n))) return fail(E_ACCESS_VIOLATION);
     tt::TryBuf stores_tb;
-    if (dp.cCertStore && !stores_tb.append(dp.rghCertStore, st_bytes)) return fail(0x8007000Eu /* E_OUTOFMEMORY */);
+    if (dp.cCertStore) {
+        if (!stores_tb.resize(st_bytes)) return fail(0x8007000Eu /* E_OUTOFMEMORY */);
+        if (!tt_peek_copy(stores_tb.data(), dp.rghCertStore, st_bytes)) return fail(E_ACCESS_VIOLATION);
+    }
     void *const *stores_p = dp.cCertStore ? (void *const *)stores_tb.data() : nullptr;
     void *h = dec_open(dp.dwMsgAndCertEncodingType, 0, 0);
     if (!h) return FALSE;
@@ -483,9 +529,11 @@ static WINAPI BOOL tt_CryptDecryptMessage(DECRYPT_MESSAGE_PARA_ *para, const BYT
 {
     const CERT_CONTEXT *null_cert = nullptr;
     DWORD zero = 0;
-    if (xchg && (!tt_mem_writable(xchg, sizeof *xchg) || !tt_probe_poke_copy(xchg, &null_cert, sizeof null_cert)))
+    if ((xchg && !tt_mem_writable(xchg, sizeof *xchg)) ||
+        (len && !tt_mem_writable(len, sizeof *len)))
         return fail(E_ACCESS_VIOLATION);
-    if (len && !tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
+    if (xchg && !tt_poke_copy(xchg, &null_cert, sizeof null_cert))
+        return fail(E_ACCESS_VIOLATION);
     std::vector<BYTE> c;
     const CERT_CONTEXT *local_xchg = nullptr;
     if (!decrypt_message(para, blob, n, c, xchg ? &local_xchg : nullptr)) {
@@ -508,19 +556,20 @@ static WINAPI BOOL tt_CryptSignAndEncryptMessage(SIGN_MESSAGE_PARA_ *sp, ENCRYPT
                                                  const BYTE *data, DWORD dl, BYTE *out, DWORD *len)
 {
     if (!sp || !ep || !len) return fail(E_INVALIDARG_);
+    DWORD zero = 0;
     if (!tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
     const BYTE *items[1] = { data }; DWORD sizes[1] = { dl };
     DWORD sl = 0;
-    if (!tt_CryptSignMessage(sp, FALSE, 1, items, sizes, nullptr, &sl)) { *len = 0; return FALSE; }   /* an upper bound */
+    if (!tt_CryptSignMessage(sp, FALSE, 1, items, sizes, nullptr, &sl)) { tt_poke_copy(len, &zero, sizeof zero); return FALSE; }   /* an upper bound */
     const size_t sig_cap = sl ? sl : 1;
     BYTE *sig = (BYTE *)calloc(1, sig_cap);
-    if (!sig) { *len = 0; return fail(0x8007000Eu /* E_OUTOFMEMORY */); }
+    if (!sig) { tt_poke_copy(len, &zero, sizeof zero); return fail(0x8007000Eu /* E_OUTOFMEMORY */); }
     /* the size query: an envelope of the longest signed message; otherwise signed once, then enveloped */
     if (out && !tt_CryptSignMessage(sp, FALSE, 1, items, sizes, sig, &sl)) {
         DWORD err = tt_get_last_error();
         OPENSSL_cleanse(sig, sig_cap);
         free(sig);
-        *len = 0;
+        tt_poke_copy(len, &zero, sizeof zero);
         return fail(err);
     }
     BOOL ok = encrypt_message(ep, n, certs, sig, sl, out, len, "1.2.840.113549.1.7.2");
@@ -535,11 +584,14 @@ static WINAPI BOOL tt_CryptDecryptAndVerifyMessageSignature(DECRYPT_MESSAGE_PARA
 {
     const CERT_CONTEXT *null_cert = nullptr;
     DWORD zero = 0;
-    if (xchg && (!tt_mem_writable(xchg, sizeof *xchg) || !tt_probe_poke_copy(xchg, &null_cert, sizeof null_cert)))
+    if ((xchg && !tt_mem_writable(xchg, sizeof *xchg)) ||
+        (signer && !tt_mem_writable(signer, sizeof *signer)) ||
+        (len && !tt_mem_writable(len, sizeof *len)))
         return fail(E_ACCESS_VIOLATION);
-    if (signer && (!tt_mem_writable(signer, sizeof *signer) || !tt_probe_poke_copy(signer, &null_cert, sizeof null_cert)))
+    if (xchg && !tt_poke_copy(xchg, &null_cert, sizeof null_cert))
         return fail(E_ACCESS_VIOLATION);
-    if (len && !tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
+    if (signer && !tt_poke_copy(signer, &null_cert, sizeof null_cert))
+        return fail(E_ACCESS_VIOLATION);
     VERIFY_MESSAGE_PARA_ vp_snap{};
     if (!verify_para_ok(vp, &vp_snap)) { if (len) tt_probe_poke_copy(len, &zero, sizeof zero); return fail(E_INVALIDARG_); }
     auto *c = new (std::nothrow) std::vector<BYTE>();

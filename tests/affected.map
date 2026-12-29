@@ -21428,3 +21428,9 @@ src/dxva2.cpp                         ^test_h40_p0_dxva_dcomp_1440\b
 src/dcomp.cpp                         ^test_h40_p0_dxva_dcomp_1440\b
 src/gdiplus_region.cpp                ^test_h40_p0_dxva_dcomp_1440\b
 tests/test_h40_p0_dxva_dcomp_1440.c   ^test_h40_p0_dxva_dcomp_1440\b
+
+# test_h40_p0_sec_cmsg_1440: Bug Hunt 40 P0+P1 (H40-SEC-01 security_objects, H40-SEC-02 crypt_cmsg_param, H40-SEC-03 crypt_message)
+src/security_objects.cpp              ^test_h40_p0_sec_cmsg_1440\b
+src/crypt_cmsg_param.cpp              ^test_h40_p0_sec_cmsg_1440\b
+src/crypt_message.cpp                 ^test_h40_p0_sec_cmsg_1440\b
+tests/test_h40_p0_sec_cmsg_1440.c     ^test_h40_p0_sec_cmsg_1440\b
