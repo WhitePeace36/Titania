@@ -21391,3 +21391,8 @@ src/sync.cpp                          ^test_h39_p0_iocp_ws2_ac_1440\b
 src/ws2_32_afd.cpp                    ^test_h39_p0_iocp_ws2_ac_1440\b
 src/anticheat.cpp                     ^test_h39_p0_iocp_ws2_ac_1440\b
 tests/test_h39_p0_iocp_ws2_ac_1440.c  ^test_h39_p0_iocp_ws2_ac_1440\b
+# test_h38_p1_d3d10_cmp_1440: Hunt-38 P1/P2 d3d10 & d3dcompiler (H38-GFX-02/03, H38-VK-05, H38-PU-13)
+src/d3d10.cpp                         ^test_h38_p1_d3d10_cmp_1440\b
+src/d3dcompiler.cpp                   ^test_h38_p1_d3d10_cmp_1440\b
+src/d3d10_effect_ifaces.h             ^(test_h38_p1_d3d10_cmp_1440|d3d10|d3dcompiler)\b
+tests/test_h38_p1_d3d10_cmp_1440.c    ^test_h38_p1_d3d10_cmp_1440\b

@@ -19,6 +19,7 @@
  * HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND) and the runtime logs why once.
  */
 #include "d3dcompiler_int.h"
+#include "d3d10_effect_ifaces.h"
 #include "util/close_error.h"
 #include "util/com_slots.h"
 #include "util/file_save.h"
@@ -44,130 +45,7 @@
 std::string tt_bundled_path(const char *sub);   /* proton.cpp: Titania's own copy next to the runtime, or "" */
 
 namespace tt_d3dc {
-/* D3D10 Effect COM interfaces (d3d10effect.h): outside anonymous namespace so GCC never devirtualises
- * calls on caller-supplied ID3D10Effect implementations */
-struct D3D10_EFFECT_TYPE_DESC_ {
-    const char *TypeName;
-    UINT Class, Type, Elements, Members, Rows, Columns, PackedSize, UnpackedSize, Stride;
-};
-static_assert(sizeof(D3D10_EFFECT_TYPE_DESC_) == (TT_64 ? 48 : 40), "D3D10_EFFECT_TYPE_DESC layout");
-struct D3D10_EFFECT_VARIABLE_DESC_ {
-    const char *Name, *Semantic;
-    UINT Flags, Annotations, BufferOffset, ExplicitBindPoint;
-};
-static_assert(sizeof(D3D10_EFFECT_VARIABLE_DESC_) == (TT_64 ? 32 : 24), "D3D10_EFFECT_VARIABLE_DESC layout");
-struct D3D10_TECHNIQUE_DESC_ { const char *Name; UINT Passes, Annotations; };
-static_assert(sizeof(D3D10_TECHNIQUE_DESC_) == (TT_64 ? 16 : 12), "D3D10_TECHNIQUE_DESC layout");
-struct D3D10_EFFECT_DESC_ {
-    BOOL IsChildEffect;
-    UINT ConstantBuffers, SharedConstantBuffers, GlobalVariables, SharedGlobalVariables, Techniques;
-};
-static_assert(sizeof(D3D10_EFFECT_DESC_) == 24, "D3D10_EFFECT_DESC layout");
-struct D3D10_EFFECT_SHADER_DESC_ {
-    const BYTE *pInputSignature;
-    BOOL IsInline;
-    const BYTE *pBytecode;
-    UINT BytecodeLength;
-    const char *SODecl;
-    UINT NumInputSignatureEntries, NumOutputSignatureEntries;
-};
-static_assert(sizeof(D3D10_EFFECT_SHADER_DESC_) == (TT_64 ? 48 : 28), "D3D10_EFFECT_SHADER_DESC layout");
-struct D3D10_PASS_DESC_ {
-    const char *Name;
-    UINT Annotations;
-    BYTE *pIAInputSignature;
-    SIZE_T IAInputSignatureSize;
-    UINT StencilRef, SampleMask;
-    float BlendFactor[4];
-};
-static_assert(sizeof(D3D10_PASS_DESC_) == (TT_64 ? 56 : 40), "D3D10_PASS_DESC layout");
-struct ID3D10EffectShaderVariable_;
-struct D3D10_PASS_SHADER_DESC_ {
-    ID3D10EffectShaderVariable_ *pShaderVariable;
-    UINT ShaderIndex;
-};
-static_assert(sizeof(D3D10_PASS_SHADER_DESC_) == (TT_64 ? 16 : 8), "D3D10_PASS_SHADER_DESC layout");
-struct ID3D10EffectType_ {
-    virtual BOOL WINAPI IsValid() = 0;
-    virtual HRESULT WINAPI GetDesc(D3D10_EFFECT_TYPE_DESC_ *desc) = 0;
-    virtual ID3D10EffectType_ *WINAPI GetMemberTypeByIndex(UINT index) = 0;
-    virtual ID3D10EffectType_ *WINAPI GetMemberTypeByName(const char *name) = 0;
-    virtual ID3D10EffectType_ *WINAPI GetMemberTypeBySemantic(const char *semantic) = 0;
-    virtual const char *WINAPI GetMemberName(UINT index) = 0;
-    virtual const char *WINAPI GetMemberSemantic(UINT index) = 0;
-};
-struct ID3D10EffectConstantBuffer_;
-struct ID3D10EffectVariable_ {
-    virtual BOOL WINAPI IsValid() = 0;
-    virtual ID3D10EffectType_ *WINAPI GetType() = 0;
-    virtual HRESULT WINAPI GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *desc) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT index) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *name) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetMemberByIndex(UINT index) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetMemberByName(const char *name) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetMemberBySemantic(const char *semantic) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetElement(UINT index) = 0;
-    virtual ID3D10EffectConstantBuffer_ *WINAPI GetParentConstantBuffer() = 0;
-    virtual void *WINAPI AsScalar() = 0;
-    virtual void *WINAPI AsVector() = 0;
-    virtual void *WINAPI AsMatrix() = 0;
-    virtual void *WINAPI AsString() = 0;
-    virtual void *WINAPI AsShaderResource() = 0;
-    virtual void *WINAPI AsRenderTargetView() = 0;
-    virtual void *WINAPI AsDepthStencilView() = 0;
-    virtual ID3D10EffectConstantBuffer_ *WINAPI AsConstantBuffer() = 0;
-    virtual ID3D10EffectShaderVariable_ *WINAPI AsShader() = 0;
-    virtual void *WINAPI AsBlend() = 0;
-    virtual void *WINAPI AsDepthStencil() = 0;
-    virtual void *WINAPI AsRasterizer() = 0;
-    virtual void *WINAPI AsSampler() = 0;
-    virtual HRESULT WINAPI SetRawValue(void *data, UINT offset, UINT count) = 0;
-    virtual HRESULT WINAPI GetRawValue(void *data, UINT offset, UINT count) = 0;
-};
-struct ID3D10EffectConstantBuffer_ : ID3D10EffectVariable_ {
-    virtual HRESULT WINAPI SetConstantBuffer(void *buf) = 0;
-    virtual HRESULT WINAPI GetConstantBuffer(void **buf) = 0;
-    virtual HRESULT WINAPI SetTextureBuffer(void *srv) = 0;
-    virtual HRESULT WINAPI GetTextureBuffer(void **srv) = 0;
-};
-struct ID3D10EffectShaderVariable_ : ID3D10EffectVariable_ {
-    virtual HRESULT WINAPI GetShaderDesc(UINT index, D3D10_EFFECT_SHADER_DESC_ *desc) = 0;
-};
-struct ID3D10EffectPass_ {
-    virtual BOOL WINAPI IsValid() = 0;
-    virtual HRESULT WINAPI GetDesc(D3D10_PASS_DESC_ *desc) = 0;
-    virtual HRESULT WINAPI GetVertexShaderDesc(D3D10_PASS_SHADER_DESC_ *desc) = 0;
-    virtual HRESULT WINAPI GetGeometryShaderDesc(D3D10_PASS_SHADER_DESC_ *desc) = 0;
-    virtual HRESULT WINAPI GetPixelShaderDesc(D3D10_PASS_SHADER_DESC_ *desc) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT index) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *name) = 0;
-    virtual HRESULT WINAPI Apply(UINT flags) = 0;
-    virtual HRESULT WINAPI ComputeStateBlockMask(void *mask) = 0;
-};
-struct ID3D10EffectTechnique_ {
-    virtual BOOL WINAPI IsValid() = 0;
-    virtual HRESULT WINAPI GetDesc(D3D10_TECHNIQUE_DESC_ *desc) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT index) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *name) = 0;
-    virtual ID3D10EffectPass_ *WINAPI GetPassByIndex(UINT index) = 0;
-    virtual ID3D10EffectPass_ *WINAPI GetPassByName(const char *name) = 0;
-    virtual HRESULT WINAPI ComputeStateBlockMask(void *mask) = 0;
-};
-struct ID3D10Effect_ : tt::IUnknown {
-    virtual BOOL WINAPI IsValid() = 0;
-    virtual BOOL WINAPI IsPool() = 0;
-    virtual HRESULT WINAPI GetDevice(void **device) = 0;
-    virtual HRESULT WINAPI GetDesc(D3D10_EFFECT_DESC_ *desc) = 0;
-    virtual ID3D10EffectConstantBuffer_ *WINAPI GetConstantBufferByIndex(UINT index) = 0;
-    virtual ID3D10EffectConstantBuffer_ *WINAPI GetConstantBufferByName(const char *name) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetVariableByIndex(UINT index) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetVariableByName(const char *name) = 0;
-    virtual ID3D10EffectVariable_ *WINAPI GetVariableBySemantic(const char *semantic) = 0;
-    virtual ID3D10EffectTechnique_ *WINAPI GetTechniqueByIndex(UINT index) = 0;
-    virtual ID3D10EffectTechnique_ *WINAPI GetTechniqueByName(const char *name) = 0;
-    virtual HRESULT WINAPI Optimize() = 0;
-    virtual BOOL WINAPI IsOptimized() = 0;
-};
+using namespace tt_d3d10_fx;
 
 /* D3D11 Shader Tracing COM interface (d3d11shadertracing.h) */
 struct D3D11_TRACE_STEP_ {
@@ -613,7 +491,7 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
     uint32_t nwords = chunks[sh_idx].size / 4;
     uint32_t prog_words = rd32(shdr + 4);
     if (prog_words < 2 || prog_words > nwords) return;
-    auto rd_w = [&](uint32_t idx) -> uint32_t { return rd32(shdr + 4 * idx); };
+    auto rd_w = [&](uint32_t idx) -> uint32_t { return rd32(shdr + (size_t)idx * 4u); };
 
     struct Inst {
         uint32_t pos = 0, len = 0, opc = 0, tok = 0;
@@ -915,11 +793,11 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
     size_t n = blob->GetBufferSize();
     if (!d || n < 36 || rd32(d) != TAG_DXBC) return;
     uint32_t total = rd32(d + 24), nchunks = rd32(d + 28);
-    if (total < 36 || total > n || nchunks > 64 || 32u + 4u * nchunks > total) return;
+    if (total < 36 || total > n || nchunks > (total - 32u) / 4u) return;
     unsigned char *isgn = nullptr, *osgn = nullptr, *shdr = nullptr;
     uint32_t isgn_sz = 0, osgn_sz = 0, shdr_sz = 0;
     for (uint32_t i = 0; i < nchunks; i++) {
-        uint32_t off = rd32(d + 32 + 4 * i);
+        uint32_t off = rd32(d + 32u + (size_t)i * 4u);
         if (off > total - 8) return;
         uint32_t tag = rd32(d + off), csz = rd32(d + off + 4);
         if (csz > total - 8 - off) return;
@@ -936,7 +814,7 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
 
     uint8_t in_read[64] = {}, out_written[64] = {}, temp_written[64] = {};
     bool prim_id_read = false, depth_written = false, cov_written = false, saw_loop = false;
-    auto rd_w = [&](uint32_t idx) -> uint32_t { return rd32(shdr + 4 * idx); };
+    auto rd_w = [&](uint32_t idx) -> uint32_t { return rd32(shdr + (size_t)idx * 4u); };
 
     for (uint32_t pos = 2; pos < prog_words;) {
         uint32_t tok = rd_w(pos);
@@ -1021,9 +899,9 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
 
     bool changed = false;
     if (isgn && isgn_sz >= 8) {
-        uint32_t cnt = rd32(isgn);
-        for (uint32_t i = 0; i < cnt && (size_t)i * 24u + 24u <= (size_t)isgn_sz - 8u; i++) {
-            unsigned char *e = isgn + 8u + i * 24u;
+        uint32_t cnt = std::min<uint32_t>(rd32(isgn), (isgn_sz - 8u) / 24u);
+        for (uint32_t i = 0; i < cnt; i++) {
+            unsigned char *e = isgn + 8u + (size_t)i * 24u;
             uint32_t sysv = rd32(e + 8), reg = rd32(e + 16);
             uint8_t mask = e[20], rw = e[21], nw = rw;
             if (reg < 64) nw = (uint8_t)(in_read[reg] & mask);
@@ -1032,9 +910,9 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
         }
     }
     if (osgn && osgn_sz >= 8) {
-        uint32_t cnt = rd32(osgn);
-        for (uint32_t i = 0; i < cnt && (size_t)i * 24u + 24u <= (size_t)osgn_sz - 8u; i++) {
-            unsigned char *e = osgn + 8u + i * 24u;
+        uint32_t cnt = std::min<uint32_t>(rd32(osgn), (osgn_sz - 8u) / 24u);
+        for (uint32_t i = 0; i < cnt; i++) {
+            unsigned char *e = osgn + 8u + (size_t)i * 24u;
             uint32_t sysv = rd32(e + 8), reg = rd32(e + 16);
             uint8_t rw = e[21], nw = rw;
             if (reg < 64) nw = (uint8_t)((~out_written[reg]) & 0xfu);
@@ -1446,7 +1324,7 @@ bool parse_dxbc(const void *src, SIZE_T n, std::vector<dxbc_chunk> &out)
         }
     }
     spans.reset();
-    out.reserve(count);
+    if (!tt::try_vec_grow(out, count)) return false;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t off = rd32(d + 32 + 4 * i);
         uint32_t sz = rd32(d + off + 4);
@@ -1848,6 +1726,7 @@ static WINAPI HRESULT tt_D3DSetBlobPart(const void *d, SIZE_T n, int part, UINT 
     HRESULT shr = snapshot_dxbc(d, n, snap, &cs, E_INVALIDARG_);
     if (shr < 0) return shr;
     std::erase_if(cs, [](const chunk &c) { return c.tag == TAG_PRIV; });
+    if (!tt::try_vec_grow(cs, cs.size() + 1u)) return E_OUTOFMEMORY_;
     cs.push_back({ TAG_PRIV, size ? part_snap.data() : nullptr, (uint32_t)size });
     return build_dxbc(cs, out);
 }
@@ -2270,12 +2149,13 @@ bool parse_shdr_insts(const void *src, SIZE_T size, std::vector<sm4_inst> &insts
         uint32_t op = tok & 0x7FFu;
         uint32_t len = (tok >> 24) & 0x7Fu;
         if (op == 53 /* CUSTOMDATA */) {
-            if (pos + 2 > total_dwords) return false;
+            if (total_dwords - pos < 2) return false;
             len = rd32(sh->data + (size_t)(pos + 1) * 4);
             if (len < 2 || len > total_dwords - pos) return false;
         } else if (len == 0 || len > total_dwords - pos) {
             return false;
         }
+        if (!tt::try_vec_grow(insts, insts.size() + 1u)) return false;
         insts.push_back({ (SIZE_T)(pos - 2) * 4, (SIZE_T)len * 4, pos, len, op, !is_sm4_non_exec_opcode(op) });
         pos += len;
     }
@@ -2362,7 +2242,7 @@ static WINAPI HRESULT tt_D3DGetTraceInstructionOffsets(const void *src, SIZE_T s
 
     bool include_non_exec = (flags & GET_INST_INCLUDE_NON_EXEC) != 0;
     std::vector<SIZE_T> matched;
-    matched.reserve(insts.size());
+    if (!tt::try_vec_grow(matched, insts.size())) return E_OUTOFMEMORY_;
     for (const auto &in : insts) if (include_non_exec || in.exec) matched.push_back(in.byte_offset);
 
     if (total_insts) *total_insts = matched.size();
