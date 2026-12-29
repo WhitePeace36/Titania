@@ -2571,9 +2571,21 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
             typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
             auto gtp = (gtp_t)tt_builtin_lookup("kernel32", "GetTempPathW");
             auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
-            WCHAR tp[512] = {};
-            DWORD n = gtp ? gtp(512, tp) : 0;
-            DWORD attr = (gfa && n > 0 && n < 512) ? gfa(tp) : 0xFFFFFFFFu;
+            WCHAR sbo[512];
+            WCHAR *tp = sbo;
+            std::vector<WCHAR> heap_tp;
+            DWORD cap = 512;
+            DWORD n = gtp ? gtp(cap, tp) : 0;
+            while (gtp && n >= cap) {
+                if (n == UINT32_MAX) { n = 0; break; }
+                size_t want = (size_t)n + 1u;
+                if (!tt::try_vec_grow(heap_tp, want)) { n = 0; break; }
+                heap_tp.resize(want);
+                tp = heap_tp.data();
+                cap = (DWORD)want;
+                n = gtp(cap, tp);
+            }
+            DWORD attr = (gfa && n > 0 && n < cap) ? gfa(tp) : 0xFFFFFFFFu;
             if (attr == 0xFFFFFFFFu || !(attr & 0x10u)) temp_ok = false;
         }
         if (temp_ok) {

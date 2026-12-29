@@ -33,7 +33,6 @@
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #include <memory>
@@ -936,54 +935,20 @@ bool canonicalize_bookmark_xml(const std::u16string &xml, std::u16string &out)
 
 /* ------------------------------------------------------------------ Per-thread extended status */
 
-pthread_mutex_t g_status_lock = PTHREAD_MUTEX_INITIALIZER;
-struct ext_status_slot {
-    pid_t tid;
-    std::u16string msg;
-};
-std::vector<ext_status_slot> *g_ext_status = nullptr;
-
-pid_t cur_tid() { return (pid_t)syscall(SYS_gettid); }
+thread_local std::u16string g_ext_status;
 
 void set_extended_status(const std::u16string &msg)
 {
-    pid_t tid = cur_tid();
-    pthread_mutex_lock(&g_status_lock);
-    if (!g_ext_status) {
-        g_ext_status = new (std::nothrow) std::vector<ext_status_slot>();
-        if (!g_ext_status) { pthread_mutex_unlock(&g_status_lock); return; }
+    if (msg.empty()) {
+        g_ext_status.clear();
+        return;
     }
-    for (auto &s : *g_ext_status) {
-        if (s.tid == tid) {
-            if (tt::try_str_reserve(s.msg, msg.size())) s.msg = msg;
-            pthread_mutex_unlock(&g_status_lock);
-            return;
-        }
-    }
-    std::u16string copy;
-    if (tt::try_str_reserve(copy, msg.size()) &&
-        tt::try_vec_grow(*g_ext_status, g_ext_status->size() + 1u)) {
-        copy = msg;
-        g_ext_status->push_back({ tid, std::move(copy) });
-    }
-    pthread_mutex_unlock(&g_status_lock);
+    if (tt::try_str_reserve(g_ext_status, msg.size())) g_ext_status = msg;
 }
 
-std::u16string get_extended_status()
+const std::u16string &get_extended_status()
 {
-    pid_t tid = cur_tid();
-    std::u16string out;
-    pthread_mutex_lock(&g_status_lock);
-    if (g_ext_status) {
-        for (const auto &s : *g_ext_status) {
-            if (s.tid == tid) {
-                out = s.msg;
-                break;
-            }
-        }
-    }
-    pthread_mutex_unlock(&g_status_lock);
-    return out;
+    return g_ext_status;
 }
 
 /* ------------------------------------------------------------------ Registry helpers */
@@ -4527,7 +4492,7 @@ static WINAPI HANDLE tt_EvtSubscribe(HANDLE session, HANDLE signal_event, const 
 
 static WINAPI DWORD tt_EvtGetExtendedStatus(DWORD buf_size, WCHAR *buf, DWORD *buf_used)
 {
-    std::u16string msg = get_extended_status();
+    const std::u16string &msg = get_extended_status();
     DWORD err = 0;
     if (!write_guest_wstr_chars(msg, buf_size, buf, buf_used, &err)) {
         tt_set_last_error(err);

@@ -21717,3 +21717,9 @@ src/mfplat.cpp                        ^test_h43_p0_oleole_mfplat_1440\b
 src/mf_video_classes.cpp              ^test_h43_p0_oleole_mfplat_1440\b
 src/winmm_timer.cpp                   ^test_h43_p0_oleole_mfplat_1440\b
 tests/test_h43_p0_oleole_mfplat_1440.c ^test_h43_p0_oleole_mfplat_1440\b
+# test_h36_p1_wevt_crypt_1440: Bug Hunt 36 P1/P2 (wevtapi H36-SC-05, crypt_chain H36-SC-05, crypt_msg H36-SC-09, security_access H36-SC-08)
+src/wevtapi.cpp                         ^test_h36_p1_wevt_crypt_1440\b
+src/crypt_chain.cpp                     ^test_h36_p1_wevt_crypt_1440\b
+src/crypt_msg.cpp                       ^test_h36_p1_wevt_crypt_1440\b
+src/security_access.cpp                 ^test_h36_p1_wevt_crypt_1440\b
+tests/test_h36_p1_wevt_crypt_1440.c     ^test_h36_p1_wevt_crypt_1440\b

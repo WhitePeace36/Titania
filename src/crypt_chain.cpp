@@ -417,7 +417,45 @@ bool is_ms_root(const CERT_CONTEXT *c);
 pthread_mutex_t auto_lock = PTHREAD_MUTEX_INITIALIZER;
 void *auto_roots;                          /* the roots installed or fetched by this process */
 void *aia_certs;                           /* intermediate CAs fetched via AIA caIssuers (never trusted roots) */
-std::vector<std::string> *auto_failed;     /* thumbprints whose retrieval failed (process-wide, for the session) */
+struct FailedCache {
+    static constexpr size_t HALF_CAP = 256;
+    std::unordered_set<std::string> hot, warm;
+    bool has(const std::string &k)
+    {
+        if (hot.find(k) != hot.end()) return true;
+        auto wit = warm.find(k);
+        if (wit == warm.end()) return false;
+        auto node = warm.extract(wit);
+        if (hot.size() >= HALF_CAP) { warm.clear(); hot.swap(warm); }
+        hot.insert(std::move(node));
+        return true;
+    }
+    void add(const std::string &k)
+    {
+        if (hot.find(k) != hot.end()) return;
+        if (auto wit = warm.find(k); wit != warm.end()) {
+            auto node = warm.extract(wit);
+            if (hot.size() >= HALF_CAP) { warm.clear(); hot.swap(warm); }
+            hot.insert(std::move(node));
+            return;
+        }
+        if (hot.size() >= HALF_CAP) { warm.clear(); hot.swap(warm); }
+        if (tt::try_alloc_probe(k.size() + 64u)) hot.insert(k);
+    }
+};
+FailedCache *auto_failed;                  /* thumbprints/AIA URLs whose retrieval failed (bounded 2-gen negative cache) */
+void auto_failed_add_locked(const std::string &k)
+{
+    if (k.empty()) return;
+    if (!auto_failed) {
+        if (!tt::try_alloc_probe(sizeof(FailedCache) + FailedCache::HALF_CAP * 4u * sizeof(void *))) return;
+        auto_failed = new (std::nothrow) FailedCache();
+        if (!auto_failed) return;
+        auto_failed->hot.reserve(FailedCache::HALF_CAP);
+        auto_failed->warm.reserve(FailedCache::HALF_CAP);
+    }
+    auto_failed->add(k);
+}
 struct auto_resolv_stamp {
     bool valid = false, exists = false;
     dev_t dev = 0; ino_t ino = 0; off_t size = 0;
@@ -622,13 +660,15 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
         }
         if (!md_match || !network) continue;
         char hex[41]; for (int i = 0; i < 20; i++) snprintf(hex + 2 * i, 3, "%02X", a.sha1[i]);
+        std::string hex_key;
+        if (tt::try_str_reserve(hex_key, 40)) hex_key.assign(hex, 40);
         {
             uint64_t off_until = 0;
             {
                 tt::ScopedLock l(auto_lock);
                 off_until = auto_offline_until;
                 if (off_until && boottime_ms() >= off_until) { auto_offline_until = 0; off_until = 0; }
-                if (!off_until && auto_failed && std::find(auto_failed->begin(), auto_failed->end(), hex) != auto_failed->end()) continue;
+                if (!off_until && auto_failed && !hex_key.empty() && auto_failed->has(hex_key)) continue;
             }
             if (off_until) {
                 auto_resolv_stamp cur = stat_auto_resolv();
@@ -640,7 +680,7 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
                         return added;
                     }
                 }
-                if (auto_failed && std::find(auto_failed->begin(), auto_failed->end(), hex) != auto_failed->end()) continue;
+                if (auto_failed && !hex_key.empty() && auto_failed->has(hex_key)) continue;
             }
         }
         if (++tries > 3 || mono_ms() >= deadline) break;
@@ -653,8 +693,7 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
         TT_TRACE("crypt32: automatic root update: %s not retrieved or not the listed certificate\n", url.c_str());
         tt::ScopedLock l(auto_lock);
         if (fr == FETCH_UNREACHABLE) { auto_offline_until = boottime_ms() + 5 * 60 * 1000; auto_offline_resolv = pre_resolv; break; }
-        if (!auto_failed) auto_failed = new (std::nothrow) std::vector<std::string>();
-        if (auto_failed) auto_failed->push_back(hex);
+        auto_failed_add_locked(hex_key);
     }
     return added;
 }
@@ -677,7 +716,7 @@ bool auto_retrieve_aia(const CERT_CONTEXT *top, uint64_t deadline)
             if (strncasecmp(url.c_str(), "http://", 7) && strncasecmp(url.c_str(), "https://", 8)) continue;
             {
                 tt::ScopedLock l(auto_lock);
-                if (auto_failed && std::find(auto_failed->begin(), auto_failed->end(), url) != auto_failed->end()) continue;
+                if (auto_failed && auto_failed->has(url)) continue;
             }
             ++tries;
             tt::TryBuf der;
@@ -720,8 +759,7 @@ bool auto_retrieve_aia(const CERT_CONTEXT *top, uint64_t deadline)
                 }
             }
             tt::ScopedLock l(auto_lock);
-            if (!auto_failed) auto_failed = new (std::nothrow) std::vector<std::string>();
-            if (auto_failed && auto_failed->size() < 512) auto_failed->push_back(url);
+            auto_failed_add_locked(url);
         }
         tt_heap_free(aia);
     }
