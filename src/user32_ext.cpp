@@ -337,11 +337,12 @@ bool tt_window_draws_nowhere(tt_window *w)
         if (!p) break;
         w = p;
     }
-    if (!(w->exstyle & WS_EX_LAYERED_)) return false;
+    bool nrb = (w->exstyle & 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */) != 0;
+    if (!(w->exstyle & WS_EX_LAYERED_)) return !tt_is_child(w) && nrb;
     uint8_t st = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE);
     if (st == 2) return true;   /* (but for UpdateLayeredWindow's own DC) */
-    if (st == 1) return tt_is_child(w) && (w->exstyle & 0x00200000u);
-    return !(__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & W_F_LATE);
+    if (st == 1) return nrb;
+    return nrb || !(__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & W_F_LATE);
 }
 extern "C" void tt_gdi_lock_update_changed(HWND hwnd);   /* places the DCs in use of a window and its children again */
 static void redraw_all(HWND h)
@@ -874,6 +875,24 @@ static WINAPI BOOL tt_IsWindowArranged(HWND h)
     if (!w->visible || w->minimized || w->maximized || w->fullscreen || tt_is_child(w)) return FALSE;
     return __atomic_load_n(&w->tiled, __ATOMIC_RELAXED) ? TRUE : FALSE;
 }
+static bool foreign_parent_nrb(tt_window *w)
+{
+    HWND cur = (tt_is_child(w) && !(w->exstyle & WS_EX_LAYERED_)) ? w->parent : nullptr;
+    for (int d = 0; cur && d < 64; d++) {
+        if (tt_window *p = tt_window_get(cur)) {
+            if (!tt_is_child(p) || (p->exstyle & WS_EX_LAYERED_)) return tt_window_draws_nowhere(p);
+            cur = p->parent;
+        } else {
+            tt_xwin_info i;
+            if (!tt_xwin_query(cur, &i)) return false;
+            bool is_child = tt_is_child_style(i.style) || ((i.style & 0x40000000u /* WS_CHILD */) && i.parent);
+            if (!is_child || (i.exstyle & WS_EX_LAYERED_))
+                return (i.exstyle & 0x00200000u /* WS_EX_NOREDIRECTIONBITMAP */) != 0;
+            cur = (HWND)(uintptr_t)i.parent;
+        }
+    }
+    return false;
+}
 /* drawing helpers: they draw through gdi32, whose device contexts are still placeholders */
 static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
 {
@@ -931,30 +950,50 @@ static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
     }
     u32<rdw_t>("RedrawWindow")(h, nullptr, nullptr, 0x0001 | 0x0004 | 0x0400 /* RDW_INVALIDATE | RDW_ERASE | RDW_FRAME */);
     u32<sm_t>("SendMessageW")(h, 0x000F /* WM_PAINT */, 0, 0);
-    if (dctype != 4 && dctype != 12 && rw > 0 && rh > 0) {
-        HDC src = client_only ? u32<gdc_t>("GetDC")(h) : u32<gdc_t>("GetWindowDC")(h);
-        if (src) {
-            if (!client_only) {
-                /* Fill NC border in target DC before blitting if headless GetWindowDC leaves frame blank */
-                RECT r = { 0, 0, rw, rh };
-                HBRUSH br = u32<gscb_t>("GetSysColorBrush")(15 /* COLOR_BTNFACE */);
-                if (br) u32<fr_t>("FillRect")(dc, &r, br);
+    w = tt_window_get(h);
+    if (w && dctype != 4 && dctype != 12 && rw > 0 && rh > 0) {
+        bool ulw_drawn = (w->exstyle & WS_EX_LAYERED_) &&
+                         __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 2 &&
+                         (__atomic_load_n(&w->ulw_flags, __ATOMIC_ACQUIRE) & ULW_F_DRAWN) != 0;
+        bool no_redir = tt_window_draws_nowhere(w) || foreign_parent_nrb(w);
+        if (no_redir && !((flags & 2u /* PW_RENDERFULLCONTENT */) && ulw_drawn)) {
+            auto pPb = (pb_t)tt_builtin_lookup("gdi32", "PatBlt");
+            if (pPb) pPb(dc, 0, 0, rw, rh, 0x00000042 /* BLACKNESS */);
+        } else if (ulw_drawn) {
+            HDC src = tt_gdi_ulw_dc(h, false);
+            if (src) {
+                auto pBb = (bb_t)tt_builtin_lookup("gdi32", "BitBlt");
+                if (pBb) {
+                    RECT wc = tt_rect_load(&w->client);
+                    pBb(dc, 0, 0, rw, rh, src, client_only ? wc.left : 0, client_only ? wc.top : 0, 0x00CC0020 /* SRCCOPY */);
+                }
+                u32<rdc_t>("ReleaseDC")(h, src);
             }
-            auto pBb = (bb_t)tt_builtin_lookup("gdi32", "BitBlt");
-            if (pBb) {
-                if (client_only) pBb(dc, 0, 0, rw, rh, src, 0, 0, 0x00CC0020 /* SRCCOPY */);
-                else {
-                    /* Blit full window DC (or client area into its NC offset) */
-                    HDC cdc = u32<gdc_t>("GetDC")(h);
-                    if (cdc) {
-                        RECT wc = tt_rect_load(&w->client);
-                        int cw = wc.right - wc.left, ch = wc.bottom - wc.top;
-                        if (cw > 0 && ch > 0) pBb(dc, wc.left, wc.top, cw, ch, cdc, 0, 0, 0x00CC0020 /* SRCCOPY */);
-                        u32<rdc_t>("ReleaseDC")(h, cdc);
+        } else {
+            HDC src = client_only ? u32<gdc_t>("GetDC")(h) : u32<gdc_t>("GetWindowDC")(h);
+            if (src) {
+                if (!client_only) {
+                    /* Fill NC border in target DC before blitting if headless GetWindowDC leaves frame blank */
+                    RECT r = { 0, 0, rw, rh };
+                    HBRUSH br = u32<gscb_t>("GetSysColorBrush")(15 /* COLOR_BTNFACE */);
+                    if (br) u32<fr_t>("FillRect")(dc, &r, br);
+                }
+                auto pBb = (bb_t)tt_builtin_lookup("gdi32", "BitBlt");
+                if (pBb) {
+                    if (client_only) pBb(dc, 0, 0, rw, rh, src, 0, 0, 0x00CC0020 /* SRCCOPY */);
+                    else {
+                        /* Blit full window DC (or client area into its NC offset) */
+                        HDC cdc = u32<gdc_t>("GetDC")(h);
+                        if (cdc) {
+                            RECT wc = tt_rect_load(&w->client);
+                            int cw = wc.right - wc.left, ch = wc.bottom - wc.top;
+                            if (cw > 0 && ch > 0) pBb(dc, wc.left, wc.top, cw, ch, cdc, 0, 0, 0x00CC0020 /* SRCCOPY */);
+                            u32<rdc_t>("ReleaseDC")(h, cdc);
+                        }
                     }
                 }
+                u32<rdc_t>("ReleaseDC")(h, src);
             }
-            u32<rdc_t>("ReleaseDC")(h, src);
         }
     }
     return TRUE;
