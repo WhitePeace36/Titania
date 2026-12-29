@@ -500,7 +500,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         if (vt[40] && tt_code_callable(vt[40])) { tt::AppCall app; url_hr = ((get_url_t)vt[40])(doc2, &u); }
                         if (url_hr >= 0 && u) {
                             size_t ulen = 0;
-                            if (tt_peek_len(u, &ulen)) {
+                            if (tt_safe_cwcsnlen(u, SIZE_MAX, &ulen)) {
                                 std::string du = utf8(u);
                                 if (!du.empty()) {
                                     tt::ScopedLock l(owner->mu);
@@ -886,24 +886,24 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         src = BodySource{};
         VARIANT v = in;
         if (v.vt == (VT_VARIANT | VT_BYREF)) {
-            if (!v.pvarVal || !tt_peek_copy(&v, v.pvarVal, sizeof(v))) return E_INVALIDARG;
+            if (!v.pvarVal || !tt_probe_peek_copy(&v, v.pvarVal, sizeof(v))) return E_INVALIDARG;
             if (v.vt == (VT_VARIANT | VT_BYREF)) return E_INVALIDARG;
         }
         if (v.vt == (VT_BYREF | VT_ARRAY | VT_UI1) || v.vt == (VT_BYREF | VT_ARRAY | VT_I1)) {
-            if (!v.byref || !tt_peek_copy(&v.parray, v.byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
+            if (!v.byref || !tt_probe_peek_copy(&v.parray, v.byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
             v.vt &= (VARTYPE)~VT_BYREF;
         } else if (v.vt == (VT_BYREF | VT_DISPATCH) || v.vt == (VT_BYREF | VT_UNKNOWN)) {
-            if (!v.byref || !tt_peek_copy(&v.punkVal, v.byref, sizeof(void *))) return E_INVALIDARG;
+            if (!v.byref || !tt_probe_peek_copy(&v.punkVal, v.byref, sizeof(void *))) return E_INVALIDARG;
             v.vt &= (VARTYPE)~VT_BYREF;
         } else if (v.vt == (VT_BYREF | VT_BSTR)) {
-            if (!v.byref || !tt_peek_copy(&v.bstrVal, v.byref, sizeof(BSTR))) return E_INVALIDARG;
+            if (!v.byref || !tt_probe_peek_copy(&v.bstrVal, v.byref, sizeof(BSTR))) return E_INVALIDARG;
             v.vt = VT_BSTR;
         }
         switch (v.vt) {
         case VT_EMPTY: case VT_NULL: case VT_ERROR: return S_OK;
         case VT_BSTR: {
             size_t blen = 0;
-            if (v.bstrVal && !tt_peek_len(v.bstrVal, &blen)) return E_INVALIDARG;
+            if (v.bstrVal && !tt_safe_cwcsnlen(v.bstrVal, SIZE_MAX, &blen)) return E_INVALIDARG;
             if (!try_utf8(v.bstrVal, src.bytes)) return E_OUTOFMEMORY;
             src.is_text = true;
             if (!src.bytes.empty()) src.kind = BodySource::BYTES;
@@ -1679,7 +1679,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             tt::ScopedLock l(mu);
             st = state;
         }
-        if (!tt_poke_copy(s, &st, sizeof(st))) return E_POINTER;
+        if (!tt_probe_poke_copy(s, &st, sizeof(st))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI put_onreadystatechange(IDispatch *d) override
@@ -1763,7 +1763,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             ready = done && (state == COMPLETE || completed);
         }
         VARIANT_BOOL vb = ready ? VARIANT_TRUE : VARIANT_FALSE;
-        if (ok && !tt_poke_copy(ok, &vb, sizeof vb)) return E_POINTER;
+        if (ok && !tt_probe_poke_copy(ok, &vb, sizeof vb)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI getOption(int opt, VARIANT *v) override

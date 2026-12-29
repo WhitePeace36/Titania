@@ -317,7 +317,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         HRESULT hr = S_OK;
         if (p) {
             { tt::AppCall app; p->AddRef(); }
-            if (!tt_poke(retval, p)) {
+            if (!tt_probe_poke_copy(retval, &p, sizeof(p))) {
                 tt::com_release_safe(p);
                 hr = E_POINTER;
             }
@@ -366,7 +366,7 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         HRESULT hr = S_OK;
         if (p) {
             { tt::AppCall app; p->AddRef(); }
-            if (!tt_poke(retval, p)) {
+            if (!tt_probe_poke_copy(retval, &p, sizeof(p))) {
                 tt::com_release_safe(p);
                 hr = E_POINTER;
             }

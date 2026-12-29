@@ -1270,7 +1270,7 @@ public:
             if (!in_type_ || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             f = pending_sample_ ? 0 : 1u /* MFT_INPUT_STATUS_ACCEPT_DATA */;
         }
-        if (!tt_poke(flags, f)) return E_POINTER;
+        if (!tt_probe_poke_copy(flags, &f, sizeof(f))) return E_POINTER;
         return S_OK;
     }
 
@@ -1287,7 +1287,7 @@ public:
 #endif
                  ) ? 1u /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
         }
-        if (!tt_poke(flags, f)) return E_POINTER;
+        if (!tt_probe_poke_copy(flags, &f, sizeof(f))) return E_POINTER;
         return S_OK;
     }
 
@@ -1396,7 +1396,7 @@ public:
         if (n < 1) return E_INVALIDARG;
         if (!tt_mem_writable(bufs, sizeof(*bufs))) return E_POINTER;
         MFT_OUTPUT_DATA_BUFFER_ out_buf = {};
-        if (!tt_peek_copy(&out_buf, bufs, sizeof(out_buf))) return E_POINTER;
+        if (!tt_probe_peek_copy(&out_buf, bufs, sizeof(out_buf))) return E_POINTER;
         if (out_buf.dwStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
         if (out_buf.pSample && !probe_obj(out_buf.pSample, 43)) return E_INVALIDARG;
 
@@ -1603,7 +1603,8 @@ public:
         out_buf.dwStatus = 0;
         out_buf.pEvents = nullptr;
         if (created) out_buf.pSample = out_sample;
-        if (!tt_poke(status, (DWORD)0) || !tt_poke_copy(bufs, &out_buf, sizeof(out_buf))) return E_POINTER;
+        DWORD st0 = 0;
+        if (!tt_probe_poke_copy(status, &st0, sizeof(st0)) || !tt_probe_poke_copy(bufs, &out_buf, sizeof(out_buf))) return E_POINTER;
         if (created) refs.give(out_sample);
         return S_OK;
     }

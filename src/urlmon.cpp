@@ -13221,7 +13221,7 @@ public:
     {
         std::string m;
         GUID g{};
-        if (!mime || !clsid || !read_guest_astr(mime, m) || !tt_peek_copy(&g, clsid, sizeof g))
+        if (!mime || !clsid || !read_guest_astr(mime, m) || !tt_probe_peek_copy(&g, clsid, sizeof g))
             return E_INVALIDARG_;
         pthread_mutex_lock(&mu_);
         map_[std::move(m)] = g;
@@ -13917,13 +13917,13 @@ public:
             HRESULT hr = S_OK;
             { tt::AppCall app; hr = inner_->GetBindInfo(grfBINDF, pbindinfo); }
             DWORD f = 0;
-            if (grfBINDF && tt_peek_copy(&f, grfBINDF, sizeof f)) {
+            if (grfBINDF && tt_probe_peek_copy(&f, grfBINDF, sizeof f)) {
                 if (blocking_) f &= ~(DWORD)(0x1 | 0x2 | 0x80); /* strip BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE | BINDF_PULLDATA */
                 if (download_file_) {
                     f &= ~(DWORD)(0x1 | 0x2); /* strip BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE */
                     f |= 0x80u /* BINDF_PULLDATA */;
                 }
-                tt_poke_copy(grfBINDF, &f, sizeof f);
+                tt_probe_poke_copy(grfBINDF, &f, sizeof f);
             }
             return hr;
         }
@@ -14933,7 +14933,7 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
                 out_bi.stgmedData.tymed = TYMED_NULL_;
                 out_bi.stgmedData.h = nullptr;
             }
-            if (!tt_poke_copy(pbindinfo, &out_bi, copy_sz)) {
+            if (!tt_probe_poke_copy(pbindinfo, &out_bi, copy_sz)) {
                 if (out_bi.stgmedData.tymed != TYMED_NULL_) {
                     if (auto rsm = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium"))
                         rsm(&out_bi.stgmedData);

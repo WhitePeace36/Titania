@@ -99,7 +99,7 @@ static bool read_guest_bstr(const WCHAR *s, ws &out_s)
     out_s.clear();
     if (!s) return true;
     size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
+    if (!tt_safe_cwcsnlen(s, SIZE_MAX, &len)) return false;
     if (len > out_s.max_size()) return false;
     size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
@@ -109,7 +109,7 @@ static bool read_guest_bstr(const WCHAR *s, ws &out_s)
         if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe)) return false;
     }
     out_s.resize(len);
-    if (bytes && !tt_peek_copy(out_s.data(), s, bytes)) { ws().swap(out_s); return false; }
+    if (bytes && !tt_probe_peek_copy(out_s.data(), s, bytes)) { ws().swap(out_s); return false; }
     return true;
 }
 
@@ -117,11 +117,11 @@ static bool unwrap_wsh_var(const VARIANT *src, VARIANT &out)
 {
     tt_VariantInit(&out);
     VARIANT cur;
-    if (!src || !tt_peek_copy(&cur, src, sizeof(VARIANT))) return false;
+    if (!src || !tt_probe_peek_copy(&cur, src, sizeof(VARIANT))) return false;
     for (int depth = 0; cur.vt == (VT_VARIANT | VT_BYREF); depth++) {
         if (depth >= 8 || !cur.pvarVal) return false;
         VARIANT inner;
-        if (!tt_peek_copy(&inner, cur.pvarVal, sizeof(VARIANT))) return false;
+        if (!tt_probe_peek_copy(&inner, cur.pvarVal, sizeof(VARIANT))) return false;
         cur = inner;
     }
     if (!(cur.vt & VT_BYREF)) {
@@ -132,32 +132,32 @@ static bool unwrap_wsh_var(const VARIANT *src, VARIANT &out)
     VARTYPE base = (VARTYPE)(cur.vt & ~VT_BYREF);
     if (base & VT_ARRAY) {
         SAFEARRAY *psa = nullptr;
-        if (!tt_peek_copy(&psa, cur.byref, sizeof(psa))) return false;
+        if (!tt_probe_peek_copy(&psa, cur.byref, sizeof(psa))) return false;
         out.vt = base;
         out.parray = psa;
         return true;
     }
     switch (base) {
     case VT_I1: case VT_UI1:
-        if (!tt_peek_copy(&out.bVal, cur.byref, 1)) return false;
+        if (!tt_probe_peek_copy(&out.bVal, cur.byref, 1)) return false;
         out.vt = base; return true;
     case VT_I2: case VT_UI2: case VT_BOOL:
-        if (!tt_peek_copy(&out.iVal, cur.byref, 2)) return false;
+        if (!tt_probe_peek_copy(&out.iVal, cur.byref, 2)) return false;
         out.vt = base; return true;
     case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR:
-        if (!tt_peek_copy(&out.lVal, cur.byref, 4)) return false;
+        if (!tt_probe_peek_copy(&out.lVal, cur.byref, 4)) return false;
         out.vt = base; return true;
     case VT_I8: case VT_UI8: case VT_R8: case VT_DATE: case VT_CY:
-        if (!tt_peek_copy(&out.llVal, cur.byref, 8)) return false;
+        if (!tt_probe_peek_copy(&out.llVal, cur.byref, 8)) return false;
         out.vt = base; return true;
     case VT_DECIMAL:
-        if (!tt_peek_copy(&out.decVal, cur.byref, sizeof(DECIMAL_))) return false;
+        if (!tt_probe_peek_copy(&out.decVal, cur.byref, sizeof(DECIMAL_))) return false;
         out.vt = VT_DECIMAL; return true;
     case VT_BSTR:
-        if (!tt_peek_copy(&out.bstrVal, cur.byref, sizeof(BSTR))) return false;
+        if (!tt_probe_peek_copy(&out.bstrVal, cur.byref, sizeof(BSTR))) return false;
         out.vt = VT_BSTR; return true;
     case VT_UNKNOWN: case VT_DISPATCH:
-        if (!tt_peek_copy(&out.punkVal, cur.byref, sizeof(void *))) return false;
+        if (!tt_probe_peek_copy(&out.punkVal, cur.byref, sizeof(void *))) return false;
         out.vt = base; return true;
     default:
         return false;
@@ -169,7 +169,7 @@ static HRESULT wsh_validate_invoke(DISPPARAMS *dp_in, DISPPARAMS &dp_snap, VARIA
     if (res && !tt_probe_write_obj(res)) return E_POINTER;
     dp_snap = {};
     if (dp_in) {
-        if (!tt_peek_copy(&dp_snap, dp_in, sizeof(DISPPARAMS))) return E_POINTER;
+        if (!tt_probe_peek_copy(&dp_snap, dp_in, sizeof(DISPPARAMS))) return E_POINTER;
         if (dp_snap.cNamedArgs > dp_snap.cArgs) return E_INVALIDARG;
         if (dp_snap.cArgs > 0 && !tt_probe_read_array(dp_snap.rgvarg, dp_snap.cArgs, sizeof(VARIANT)))
             return E_POINTER;
@@ -202,7 +202,7 @@ static bool var_to_i4(const VARIANT *pv, LONG &out_v)
     if (v.vt == VT_I2) { out_v = v.iVal; return true; }
     if (v.vt == VT_BSTR && v.bstrVal) {
         size_t n = 0;
-        if (!tt_peek_len(v.bstrVal, &n)) return false;
+        if (!tt_safe_cwcsnlen(v.bstrVal, SIZE_MAX, &n)) return false;
     }
     VARIANT tmp; tt_VariantInit(&tmp);
     if (VariantChangeType_() && VariantChangeType_()(&tmp, &v, 0, VT_I4) >= 0) {
@@ -220,7 +220,7 @@ static bool var_to_bool(const VARIANT *pv, bool &out_b)
     if (v.vt == VT_BOOL) { out_b = (v.boolVal != 0); return true; }
     if (v.vt == VT_BSTR && v.bstrVal) {
         size_t n = 0;
-        if (!tt_peek_len(v.bstrVal, &n)) return false;
+        if (!tt_safe_cwcsnlen(v.bstrVal, SIZE_MAX, &n)) return false;
     }
     VARIANT tmp; tt_VariantInit(&tmp);
     if (VariantChangeType_() && VariantChangeType_()(&tmp, &v, 0, VT_BOOL) >= 0) {

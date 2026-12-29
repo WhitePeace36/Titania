@@ -2298,7 +2298,8 @@ public:
         refs.hold(mk, [](void *p) { tt::AppCall app; static_cast<ttcom::IMoniker *>(p)->Release(); });
         static const GUID kIID_IMoniker = { 0x0000000f, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
         if (g == IID_IUnknown || g == kIID_IMoniker) {
-            if (!tt_poke(ppvOut, (void *)mk)) return E_POINTER;
+            void *out_p = mk;
+            if (!tt_probe_poke_copy(ppvOut, &out_p, sizeof(out_p))) return E_POINTER;
             refs.give(mk);
             return S_OK;
         }

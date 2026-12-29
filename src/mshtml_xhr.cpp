@@ -8,6 +8,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/take_msg.h"
 #include "http.h"
@@ -1973,7 +1974,7 @@ public:
             bstr_u.end();
             tt_SysFreeString(xml_bstr);
         }
-        if (!tt_poke_copy(p, &xml_disp, sizeof(xml_disp))) {
+        if (!tt_probe_poke_copy(p, &xml_disp, sizeof(xml_disp))) {
             xml_u.end();
             tt::com_release_safe(xml_disp);
             return E_POINTER;

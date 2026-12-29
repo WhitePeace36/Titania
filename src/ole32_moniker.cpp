@@ -2162,7 +2162,8 @@ static WINAPI HRESULT tt_CreateAntiMoniker(IMoniker **out)
     return anti_create(1, out);
 }
 
-template <class T> static inline bool zero_out(T **out) { return out && tt_poke(out, static_cast<T *>(nullptr)); }
+template <typename T> static inline bool pm_poke(T *p, T v) { return tt_probe_poke_copy(p, &v, sizeof(v)); }
+template <class T> static inline bool zero_out(T **out) { return out && pm_poke(out, static_cast<T *>(nullptr)); }
 
 class PointerMoniker final : public IMoniker {
     LONG refs_ = 1;
@@ -2174,21 +2175,21 @@ class PointerMoniker final : public IMoniker {
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *cid) override
         {
-            if (!cid || !tt_poke_copy(cid, &CLSID_PointerMoniker, sizeof(*cid))) return E_POINTER;
+            if (!cid || !tt_probe_poke_copy(cid, &CLSID_PointerMoniker, sizeof(*cid))) return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD ctx, void *pvctx, DWORD flags, DWORD *sz) override
         {
             if (!sz) return E_INVALIDARG;
             if (!tt_mem_writable(sz, sizeof(*sz))) return E_POINTER;
-            if (!owner->obj_) return tt_poke(sz, (DWORD)64) ? S_OK : E_POINTER;
+            if (!owner->obj_) return pm_poke(sz, (DWORD)64) ? S_OK : E_POINTER;
             tt::CallRefs self;
             owner->AddRef();
             self.hold(static_cast<IMoniker *>(owner));
             typedef HRESULT (WINAPI *f_t)(ULONG *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
             ULONG s = 64;
             HRESULT hr = api<f_t>("ole32", "CoGetMarshalSizeMax")(&s, &IID_IUnknown, owner->obj_, ctx, pvctx, flags);
-            if (!tt_poke(sz, (DWORD)s)) return E_POINTER;
+            if (!pm_poke(sz, (DWORD)s)) return E_POINTER;
             return hr;
         }
         HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD ctx, void *pvctx, DWORD flags) override
@@ -2203,7 +2204,7 @@ class PointerMoniker final : public IMoniker {
             if (!zero_out(out)) return E_POINTER;
             const GUID *piid = tt_refiid_ptr(iid);
             GUID giid;
-            if (!piid || !tt_peek_copy(&giid, piid, sizeof(GUID))) return E_POINTER;
+            if (!piid || !tt_probe_peek_copy(&giid, piid, sizeof(GUID))) return E_POINTER;
             tt::CallRefs self;
             owner->AddRef();
             self.hold(static_cast<IMoniker *>(owner));
@@ -2217,7 +2218,7 @@ class PointerMoniker final : public IMoniker {
             void *res = nullptr;
             hr = owner->QueryInterface(giid, &res);
             if (hr < 0) return hr;
-            if (!tt_poke(out, res)) { tt::com_release_safe(static_cast<tt::IUnknown *>(res)); return E_POINTER; }
+            if (!pm_poke(out, res)) { tt::com_release_safe(static_cast<tt::IUnknown *>(res)); return E_POINTER; }
             return hr;
         }
         HRESULT WINAPI ReleaseMarshalData(void *pstm) override
@@ -2267,7 +2268,7 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) return E_INVALIDARG;
         GUID giid;
-        if (!tt_peek_copy(&giid, piid, sizeof(GUID))) return E_POINTER;
+        if (!tt_probe_peek_copy(&giid, piid, sizeof(GUID))) return E_POINTER;
         void *res = nullptr;
         if (giid == IID_IUnknown || giid == IID_IMoniker || giid == IID_IPersistStream || giid == CLSID_PointerMoniker)
             res = static_cast<IMoniker *>(this);
@@ -2276,12 +2277,12 @@ public:
         else
             return E_NOINTERFACE;
         AddRef();
-        if (!tt_poke(out, res)) { Release(); return E_POINTER; }
+        if (!pm_poke(out, res)) { Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetClassID(GUID *id) override
     {
-        if (!id || !tt_poke_copy(id, &CLSID_PointerMoniker, sizeof(*id))) return E_POINTER;
+        if (!id || !tt_probe_poke_copy(id, &CLSID_PointerMoniker, sizeof(*id))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
@@ -2293,7 +2294,7 @@ public:
         if (!out || !zero_out(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         GUID giid;
-        if (!piid || !tt_peek_copy(&giid, piid, sizeof(GUID))) return E_POINTER;
+        if (!piid || !tt_probe_peek_copy(&giid, piid, sizeof(GUID))) return E_POINTER;
         tt::IUnknown *o = obj_;
         if (!o) return (HRESULT)0x8000FFFF;   /* E_UNEXPECTED */
         if (!tt_probe_com_iface(o, 3, true)) return E_POINTER;
@@ -2302,7 +2303,7 @@ public:
         void *res = nullptr;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = o->QueryInterface(giid, &res); }
-        if (hr >= 0 && !tt_poke(out, res)) {
+        if (hr >= 0 && !pm_poke(out, res)) {
             if (res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
             hr = E_POINTER;
         }
@@ -2315,7 +2316,7 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         AddRef();
-        if (!tt_poke(out, static_cast<IMoniker *>(this))) { Release(); return E_POINTER; }
+        if (!pm_poke(out, static_cast<IMoniker *>(this))) { Release(); return E_POINTER; }
         return MK_S_REDUCED_TO_SELF;
     }
     HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_if_not_generic, IMoniker **out) override
@@ -2346,7 +2347,7 @@ public:
     }
     HRESULT WINAPI Hash(DWORD *out) override
     {
-        if (!out || !tt_poke(out, (DWORD)(uintptr_t)obj_)) return E_POINTER;
+        if (!out || !pm_poke(out, (DWORD)(uintptr_t)obj_)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override { return S_OK; }
@@ -2363,7 +2364,7 @@ public:
         if (!other) return E_INVALIDARG;
         if (IsEqual(other) == S_OK) {
             AddRef();
-            if (!tt_poke(out, static_cast<IMoniker *>(this))) { Release(); return E_POINTER; }
+            if (!pm_poke(out, static_cast<IMoniker *>(this))) { Release(); return E_POINTER; }
             return MK_S_US;
         }
         return MK_E_NOPREFIX;
@@ -2384,7 +2385,7 @@ public:
     }
     HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *, WCHAR *name, ULONG *eaten, IMoniker **out) override
     {
-        if (!out || !eaten || !zero_out(out) || !tt_poke_zero(eaten, sizeof(*eaten)))
+        if (!out || !eaten || !zero_out(out) || !pm_poke(eaten, (ULONG)0))
             return E_POINTER;
         tt::UnwindUndo self_undo(static_cast<IMoniker *>(this), [](void *p) { static_cast<IMoniker *>(p)->Release(); });
         AddRef();
@@ -2418,7 +2419,7 @@ public:
     }
     HRESULT WINAPI IsSystemMoniker(DWORD *out) override
     {
-        if (!out || !tt_poke(out, (DWORD)MKSYS_POINTERMONIKER)) return E_POINTER;
+        if (!out || !pm_poke(out, (DWORD)MKSYS_POINTERMONIKER)) return E_POINTER;
         return S_OK;
     }
     bool is_null() const { return obj_ == nullptr; }

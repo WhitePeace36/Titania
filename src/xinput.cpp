@@ -34,6 +34,7 @@
 #include "util/stdcall_takes.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include "util/try_shared.h"
@@ -991,6 +992,28 @@ void apply_filter_locked(const tt_si_policy &pol, std::shared_ptr<const tt_si_so
     xi.filter = std::move(src);
     publish_filter_meta_locked();
 }
+/* Non-COMDAT Steam Input source snapshot/check (avoids COMDAT tt_si_source::now tt_peek_table relocs). */
+static bool xinput_si_read_env(void **env, void **version)
+{
+    void *pp = nullptr;
+    return tt_peb && tt_probe_peek_copy(&pp, tt_peb + PEB_ProcessParameters, sizeof(pp)) && pp &&
+           tt_probe_peek_copy(env, &((RTL_USER_PROCESS_PARAMETERS *)pp)->Environment, sizeof(*env)) &&
+           tt_probe_peek_copy(version, &((RTL_USER_PROCESS_PARAMETERS *)pp)->EnvironmentVersion, sizeof(*version));
+}
+static tt_si_source xinput_si_source_now()
+{
+    tt_si_source s;
+    if (!xinput_si_read_env(&s.env, &s.version)) s.env = nullptr;
+    if (tt_si_getenv("SteamVirtualGamepadInfo", s.file)) s.file_id = tt_si_file_id_of(s.file.c_str());
+    return s;
+}
+static bool xinput_si_source_same(const tt_si_source &s)
+{
+    void *e = nullptr, *v = nullptr;
+    return s.env && xinput_si_read_env(&e, &v) && e == s.env && v == s.version &&
+           (s.file.empty() || tt_si_file_id_of(s.file.c_str()) == s.file_id);
+}
+
 void refresh_filter(bool force = false)   /* no lock held */
 {
     pthread_mutex_lock(&xi.lock);
@@ -998,8 +1021,8 @@ void refresh_filter(bool force = false)   /* no lock held */
     std::shared_ptr<const tt_si_source> src = xi.filter;
     pthread_mutex_unlock(&xi.lock);
     if (empty) return;
-    if (!force && src && src->same()) return;
-    src = tt::try_make_shared<const tt_si_source>(tt_si_source::now());
+    if (!force && src && xinput_si_source_same(*src)) return;
+    src = tt::try_make_shared<const tt_si_source>(xinput_si_source_now());
     if (!src) return;
     tt_si_policy pol;
     tt_si_load_policy(pol);
@@ -1072,7 +1095,7 @@ void open_device(const std::string &path)
             if (found) break;
         }
     }
-    std::shared_ptr<const tt_si_source> src = tt::try_make_shared<const tt_si_source>(tt_si_source::now());
+    std::shared_ptr<const tt_si_source> src = tt::try_make_shared<const tt_si_source>(xinput_si_source_now());
     if (!src) {
         if (p->fd >= 0) close(p->fd);
         delete p;
@@ -1996,8 +2019,8 @@ static void lock_filtered()
         std::shared_ptr<const tt_si_source> src = xi.filter;
         if (src && src == checked) return;
         pthread_mutex_unlock(&xi.lock);
-        if (src && src->same()) { checked = std::move(src); continue; }
-        src = tt::try_make_shared<const tt_si_source>(tt_si_source::now());
+        if (src && xinput_si_source_same(*src)) { checked = std::move(src); continue; }
+        src = tt::try_make_shared<const tt_si_source>(xinput_si_source_now());
         if (!src) {
             pthread_mutex_lock(&xi.lock);
             return;

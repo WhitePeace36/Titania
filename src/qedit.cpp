@@ -13,6 +13,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/unwind_undo.h"
 #include <new>
@@ -231,7 +232,7 @@ public:
                 staged = (BYTE *)malloc(sz);
                 if (!staged) return E_OUTOFMEMORY;
                 tt::UnwindUndo staged_undo(staged, free, false);
-                tt_guest_read(staged, p, sz);
+                while (__builtin_expect(!tt_probe_peek_copy(staged, p, sz), 0)) tt_raise_guest_fault(false);
                 staged_undo.end();
             }
             BYTE *old = nullptr;

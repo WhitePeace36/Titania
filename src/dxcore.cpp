@@ -7,6 +7,7 @@
 #include "display.h"
 #include "util/display_guid.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include <algorithm>
 #include <new>
 #include <vector>
@@ -776,7 +777,7 @@ public:
         }
         if (!found) return E_INVALIDARG;
         void *iface = static_cast<dxcore_ifaces::IDXCoreAdapter *>(found);
-        if (!tt_poke_copy(ppvAdapter, &iface, sizeof iface)) {
+        if (!tt_probe_poke_copy(ppvAdapter, &iface, sizeof iface)) {
             found->Release();
             return E_POINTER;
         }

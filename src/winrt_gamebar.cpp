@@ -103,7 +103,7 @@ class GameBarFactory final : public tt::IActivationFactory {
             list.push_back({ id, eh });
         }
         EventRegistrationToken out = { id };
-        if (!tt_poke_copy(token, &out, sizeof out)) {
+        if (!tt_probe_poke_copy(token, &out, sizeof out)) {
             tt::IUnknown *drop = nullptr;
             {
                 tt::ScopedLock l(lock_);

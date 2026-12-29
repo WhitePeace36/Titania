@@ -638,39 +638,39 @@ bool date_to_ft(double d, FILETIME_ps *out)
     return st2ft(&st, out) != 0;
 }
 
-bool try_read_pv(const PROPVARIANT *p, PV *out) { return p && tt_peek_copy(out, p, sizeof(*out)); }
-bool try_write_pv(PROPVARIANT *dst, const PV &v) { return dst && tt_poke_copy(dst, &v, sizeof(v)); }
-bool try_read_var(const void *p, VAR *out) { return p && tt_peek_copy(out, p, sizeof(*out)); }
-bool try_read_guid(const GUID *p, GUID *out) { return p && tt_peek_copy(out, p, sizeof(*out)); }
-bool try_read_pkey(const PROPERTYKEY *p, PROPERTYKEY *out) { return p && tt_peek_copy(out, p, sizeof(*out)); }
+bool try_read_pv(const PROPVARIANT *p, PV *out) { return p && tt_probe_peek_copy(out, p, sizeof(*out)); }
+bool try_write_pv(PROPVARIANT *dst, const PV &v) { return dst && tt_probe_poke_copy(dst, &v, sizeof(v)); }
+bool try_read_var(const void *p, VAR *out) { return p && tt_probe_peek_copy(out, p, sizeof(*out)); }
+bool try_read_guid(const GUID *p, GUID *out) { return p && tt_probe_peek_copy(out, p, sizeof(*out)); }
+bool try_read_pkey(const PROPERTYKEY *p, PROPERTYKEY *out) { return p && tt_probe_peek_copy(out, p, sizeof(*out)); }
 
 PV read_pv(const PROPVARIANT *p)
 {
     PV v = {};
-    if (p) tt_peek_copy(&v, p, sizeof v);
+    if (p) tt_probe_peek_copy(&v, p, sizeof v);
     return v;
 }
 
-void write_pv(PROPVARIANT *dst, const PV &v) { if (dst) tt_poke_copy(dst, &v, sizeof v); }
+void write_pv(PROPVARIANT *dst, const PV &v) { if (dst) tt_probe_poke_copy(dst, &v, sizeof v); }
 
 VAR read_var(const void *p)
 {
     VAR v = {};
-    if (p) tt_peek_copy(&v, p, sizeof v);
+    if (p) tt_probe_peek_copy(&v, p, sizeof v);
     return v;
 }
 
 GUID read_guid(const GUID *p)
 {
     GUID g = {};
-    if (p) tt_peek_copy(&g, p, sizeof g);
+    if (p) tt_probe_peek_copy(&g, p, sizeof g);
     return g;
 }
 
 PROPERTYKEY read_pkey(const PROPERTYKEY *p)
 {
     PROPERTYKEY k = {};
-    if (p) tt_peek_copy(&k, p, sizeof k);
+    if (p) tt_probe_peek_copy(&k, p, sizeof k);
     return k;
 }
 

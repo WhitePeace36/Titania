@@ -5,6 +5,7 @@
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/unwind_lock.h"
 #include <atomic>
@@ -1032,7 +1033,8 @@ public:
             tok->gen = 0;
         }
         if (rel_held) refs.hold(rel_held, [](void *p) { tt::AppCall a; ((IMediaBuffer *)p)->Release(); });
-        if (incomplete && !tt_poke(&bufs[0].dwStatus, (DWORD)DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE)) return E_POINTER;
+        DWORD st_inc = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
+        if (incomplete && !tt_probe_poke_copy(&bufs[0].dwStatus, &st_inc, sizeof(st_inc))) return E_POINTER;
         if (set_len) { tt::AppCall a; out_buf->SetLength(new_dlen); }
         return hr;
     }

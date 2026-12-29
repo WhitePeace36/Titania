@@ -11,6 +11,7 @@
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include "util/try_alloc.h"
 #include <cstdarg>
@@ -1365,7 +1366,7 @@ public:
     {
         if (out_action) {
             IAsyncAction_CM *nul = nullptr;
-            if (!tt_poke_copy(out_action, &nul, sizeof(nul))) return E_POINTER;
+            if (!tt_probe_poke_copy(out_action, &nul, sizeof(nul))) return E_POINTER;
         }
         ShutdownAsyncAction *act = nullptr;
 
@@ -1376,7 +1377,7 @@ public:
                 act = new (std::nothrow) ShutdownAsyncAction(true);
                 if (!act) return E_OUTOFMEMORY;
                 IAsyncAction_CM *out_ptr = act;
-                if (!tt_poke_copy(out_action, &out_ptr, sizeof(out_ptr))) {
+                if (!tt_probe_poke_copy(out_action, &out_ptr, sizeof(out_ptr))) {
                     act->Release();
                     return E_POINTER;
                 }
@@ -1389,7 +1390,7 @@ public:
             lk2.unlock();
 
             IAsyncAction_CM *out_ptr = act;
-            if (!tt_poke_copy(out_action, &out_ptr, sizeof(out_ptr))) {
+            if (!tt_probe_poke_copy(out_action, &out_ptr, sizeof(out_ptr))) {
                 bool removed = false;
                 {
                     tt::ScopedLock lk_rb(lock_);
@@ -2069,7 +2070,7 @@ public:
     {
         if (!operation || !tt_mem_writable(operation, sizeof(*operation))) return E_POINTER;
         IAsyncAction_CM *nul = nullptr;
-        if (!tt_poke_copy(operation, &nul, sizeof(nul))) return E_POINTER;
+        if (!tt_probe_poke_copy(operation, &nul, sizeof(nul))) return E_POINTER;
         if (!queue_) return E_FAIL;
         return queue_->request_shutdown(operation);
     }
@@ -2600,7 +2601,7 @@ public:
         if (size) {
             if (!tt::try_vec_grow(msg, size)) return E_OUTOFMEMORY;
             msg.resize(size);
-            if (!tt_peek_copy(msg.data(), data, size)) return E_POINTER;
+            if (!tt_probe_peek_copy(msg.data(), data, size)) return E_POINTER;
         }
         tt::ScopedLock lk2(lock_);
         msgs_.push_back(std::move(msg));
@@ -2619,7 +2620,7 @@ public:
             if (msgs_.front().size() > buf_sz) {
                 DWORD need = (DWORD)msgs_.front().size();
                 lk2.unlock();
-                if (bytes_out) tt_poke_copy(bytes_out, &need, sizeof need);
+                if (bytes_out) tt_probe_poke_copy(bytes_out, &need, sizeof need);
                 return (HRESULT)0x8007007Au; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
             }
             msg = std::move(msgs_.front());
@@ -2629,12 +2630,12 @@ public:
         lk2.unlock();
         if (!have) {
             DWORD z = 0;
-            if (bytes_out && !tt_poke_copy(bytes_out, &z, sizeof z)) return E_POINTER;
+            if (bytes_out && !tt_probe_poke_copy(bytes_out, &z, sizeof z)) return E_POINTER;
             return S_FALSE;
         }
-        if (!msg.empty() && !tt_poke_copy(buf, msg.data(), msg.size())) return E_POINTER;
+        if (!msg.empty() && !tt_probe_poke_copy(buf, msg.data(), msg.size())) return E_POINTER;
         DWORD n = (DWORD)msg.size();
-        if (bytes_out && !tt_poke_copy(bytes_out, &n, sizeof n)) return E_POINTER;
+        if (bytes_out && !tt_probe_poke_copy(bytes_out, &n, sizeof n)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

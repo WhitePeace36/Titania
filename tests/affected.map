@@ -20625,3 +20625,22 @@ src/devenum.cpp                       ^test_h32_p281_unblk_1440\b
 src/oleaut32_typelib.cpp              ^test_h32_p281_unblk_1440\b
 src/cfgmgr32_ext.cpp                  ^test_h32_p281_unblk_1440\b
 tests/test_h32_p281_unblk_1440.c      ^test_h32_p281_unblk_1440\b
+
+# test_h32_comdat_b3_1440: Bug Hunt 32 H32-AV-05 COMDAT tt_peek_table wave b3
+src/ole32_moniker.cpp                 ^test_h32_comdat_b3_1440\b
+src/msxml_http.cpp                    ^test_h32_comdat_b3_1440\b
+src/coremessaging.cpp                 ^test_h32_comdat_b3_1440\b
+src/propsys.cpp                       ^test_h32_comdat_b3_1440\b
+src/mfplat.cpp                        ^test_h32_comdat_b3_1440\b
+src/mf_video_classes.cpp              ^test_h32_comdat_b3_1440\b
+src/urlmon.cpp                        ^test_h32_comdat_b3_1440\b
+src/xinput.cpp                        ^test_h32_comdat_b3_1440\b
+src/qedit.cpp                         ^test_h32_comdat_b3_1440\b
+src/cli_wscript_exe.cpp               ^test_h32_comdat_b3_1440\b
+src/activeds.cpp                      ^test_h32_comdat_b3_1440\b
+src/winrt_gamebar.cpp                 ^test_h32_comdat_b3_1440\b
+src/shdocvw.cpp                       ^test_h32_comdat_b3_1440\b
+src/mshtml_xhr.cpp                    ^test_h32_comdat_b3_1440\b
+src/dxcore.cpp                        ^test_h32_comdat_b3_1440\b
+src/dsound_fx.cpp                     ^test_h32_comdat_b3_1440\b
+tests/test_h32_comdat_b3_1440.c       ^test_h32_comdat_b3_1440\b

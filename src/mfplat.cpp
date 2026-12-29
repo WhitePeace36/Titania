@@ -2490,7 +2490,7 @@ public:
         if (!cProps || !tt_mem_writable(cProps, sizeof(DWORD))) return E_INVALIDARG;
         DWORD cnt;
         { tt::ScopedLock l(mu_); cnt = (DWORD)items_.size(); }
-        if (!tt_poke(cProps, cnt)) return E_POINTER;
+        if (!tt_probe_poke_copy(cProps, &cnt, sizeof(cnt))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
@@ -2502,15 +2502,16 @@ public:
             if (iProp >= items_.size()) return E_INVALIDARG;
             k = items_[iProp].key;
         }
-        if (!tt_poke_copy(pkey, &k, sizeof(k))) return E_POINTER;
+        if (!tt_probe_poke_copy(pkey, &k, sizeof(k))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *pv) override
     {
         if (!pv || !tt_mem_writable(pv, sizeof(PROPVARIANT))) return E_INVALIDARG;
-        if (!tt_poke_zero(pv, sizeof(*pv))) return E_POINTER;
+        PROPVARIANT z{};
+        if (!tt_probe_poke_copy(pv, &z, sizeof(z))) return E_POINTER;
         PROPERTYKEY k{};
-        if (!key || !tt_peek_copy(&k, key, sizeof(k))) return S_FALSE;
+        if (!key || !tt_probe_peek_copy(&k, key, sizeof(k))) return S_FALSE;
         Holder *snap = nullptr;
         {
             tt::ScopedLock l(mu_);
@@ -2526,7 +2527,7 @@ public:
     HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) override
     {
         PROPERTYKEY k{};
-        if (!key || !tt_peek_copy(&k, key, sizeof(k)) || !pv || !tt_mem_readable(pv, sizeof(PROPVARIANT)))
+        if (!key || !tt_probe_peek_copy(&k, key, sizeof(k)) || !pv || !tt_mem_readable(pv, sizeof(PROPVARIANT)))
             return E_INVALIDARG;
         Holder *holder = new (std::nothrow) Holder;
         if (!holder) return E_OUTOFMEMORY;
