@@ -32,6 +32,7 @@
 #include "util/oleaut_decl.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -8527,7 +8528,7 @@ static std::shared_ptr<xmlDoc> xsl_clone_node_doc(xmlNodePtr n)
         if (c->type == XML_ELEMENT_NODE) xmlDocSetRootElement(d, c);
         else xmlAddChild((xmlNodePtr)d, c);
     }
-    return d ? std::shared_ptr<xmlDoc>(d, xmlFreeDoc) : nullptr;
+    return tt::try_wrap_shared<xmlDoc>(d, xmlFreeDoc);
 }
 static bool xpath_literal(const VARIANT &v, std::string &expr)
 {
@@ -9800,7 +9801,7 @@ struct XslTemplate final : IXSLTemplate {
             if (!c) return hr;
             new_cfg = xslt_settings(x->doc);
         }
-        auto cs = std::shared_ptr<CompiledSheet>(new (std::nothrow) CompiledSheet(c));
+        auto cs = tt::try_make_shared<CompiledSheet>(c);
         if (!cs) { xslt.free_style(c); return E_OUTOFMEMORY; }
         {
             LOCK;
@@ -10374,16 +10375,19 @@ struct XslProcessor final : IXSLProcessor {
                 ok = true;
             } else if (probe_com_slots3(sp->punkVal)) {
                 auto clone_one_node = [&](IXMLDOMNode *nd) -> HRESULT {
-                    NodeProbe np(nd);
-                    if (np.ptr) {
-                        DocMultiLock dl(nullptr, nullptr, np.ptr);
-                        xmlNodePtr xn = unwrap_locked(np.ptr);
-                        if (!xn) return E_FAIL;
-                        auto d = xsl_clone_node_doc(xn);
-                        if (!d) return E_OUTOFMEMORY;
-                        if (!tt::try_vec_grow(param.node_docs, param.node_docs.size() + 1)) return E_OUTOFMEMORY;
-                        param.node_docs.push_back({ std::move(d), xn->type == XML_DOCUMENT_NODE });
-                        return S_OK;
+                    {
+                        NodeProbe np(nd);
+                        if (np.ptr) {
+                            DocMultiLock dl(nullptr, nullptr, np.ptr);
+                            xmlNodePtr xn = unwrap_locked(np.ptr);
+                            if (xn) {
+                                auto d = xsl_clone_node_doc(xn);
+                                if (!d) return E_OUTOFMEMORY;
+                                if (!tt::try_vec_grow(param.node_docs, param.node_docs.size() + 1)) return E_OUTOFMEMORY;
+                                param.node_docs.push_back({ std::move(d), xn->type == XML_DOCUMENT_NODE });
+                                return S_OK;
+                            }
+                        }
                     }
                     if (!tt_probe_com_iface(nd, 35, true)) return E_INVALIDARG;
                     BSTR x = NULL;
@@ -10398,8 +10402,9 @@ struct XslProcessor final : IXSLProcessor {
                         ? xmlReadMemory(xs.data(), (int)xs.size(), "", NULL, XML_PARSE_NONET | XML_PARSE_NOWARNING | XML_PARSE_NOERROR | XML_PARSE_HUGE)
                         : NULL;
                     if (!pd) return E_FAIL;
-                    if (!tt::try_vec_grow(param.node_docs, param.node_docs.size() + 1)) { xmlFreeDoc(pd); return E_OUTOFMEMORY; }
-                    param.node_docs.push_back({ std::shared_ptr<xmlDoc>(pd, xmlFreeDoc), false });
+                    auto d = tt::try_wrap_shared<xmlDoc>(pd, xmlFreeDoc);
+                    if (!d || !tt::try_vec_grow(param.node_docs, param.node_docs.size() + 1)) return E_OUTOFMEMORY;
+                    param.node_docs.push_back({ std::move(d), false });
                     return S_OK;
                 };
                 IXMLDOMNode *nd = NULL;

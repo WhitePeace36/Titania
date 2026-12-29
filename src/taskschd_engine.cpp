@@ -35,6 +35,7 @@
 #include "util/sid.h"
 #include "util/time64.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "util/wipe.h"
@@ -176,8 +177,10 @@ bool tt_sched_process_there(void)
     if (!tt_prefix) return false;
     std::string b = std::string(tt_prefix) + "/tasksched/engine.lock";
     int fd;
-    do { fd = open(b.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    do { fd = open(b.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
     int fr;
     do { fr = flock(fd, LOCK_SH | LOCK_NB); } while (fr < 0 && errno == EINTR);
     bool held = fr != 0;   /* (the scheduler holds it exclusively) */
@@ -650,7 +653,8 @@ bool start_action(Inst *in)
     while (acts && in->action < acts->kids.size()) {
         Node *a = acts->kids[in->action];
         if (a->name == "ComHandler" || a->name == "ShowMessage") {
-            auto act = std::make_shared<AsyncAction>();
+            auto act = tt::try_make_shared<AsyncAction>();
+            if (!act) { in->result = E_OUTOFMEMORY; return false; }
             act->done_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
             if (a->name == "ComHandler") {
                 act->kind = AsyncAction::COM_HANDLER;
@@ -1125,7 +1129,7 @@ bool first_logon(void)
     std::string idf = state_dir(nullptr) + "/instance", id;
     {
         char b[64] = "";
-        int fd = tt_open_regular_ro(idf.c_str());
+        int fd = tt_open_regular_ro(idf.c_str(), nullptr, /*nofollow=*/true);
         size_t n = 0;
         if (fd >= 0) {
             if (!tt_read_all_fd(fd, b, sizeof b - 1, &n)) n = 0;
@@ -2500,11 +2504,13 @@ int tt_svchost_main(void)
     tt_token_elevate_process();   /* M2: the service's own token, whoever started it */
     /* one scheduler per prefix: the engine lock, then the socket (a crashed scheduler's file is replaced) */
     int lk;
-    do { lk = open(engine_lock_path().c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); } while (lk < 0 && errno == EINTR);
+    do { lk = open(engine_lock_path().c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600); } while (lk < 0 && errno == EINTR);
     if (lk < 0) return 1;
+    struct stat lk_st{};
+    if (fstat(lk, &lk_st) != 0 || !S_ISREG(lk_st.st_mode)) { close(lk); return 1; }
     /* (again for 2 s: tt_sched_process_there holds it for a moment, an earlier scheduler until it has ended; bug: no start) */
     for (int64_t end = mono_ms() + 2000; tt_flock_eintr_blocked(lk, LOCK_EX | LOCK_NB);) {
-        if (errno != EWOULDBLOCK || mono_ms() >= end) return 1;
+        if (errno != EWOULDBLOCK || mono_ms() >= end) { close(lk); return 1; }
         usleep(2000);
     }
     sockaddr_un a; socklen_t l;

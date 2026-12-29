@@ -3835,27 +3835,34 @@ public:
         auto *sinks_p = hold_comrefs(refs, sinks);
         auto *transforms_p = hold_comrefs(refs, transforms);
         teardown();
-        std::vector<EventListener *> drop;
-        std::deque<IMFMediaEvent_ *> drop_ev;
         tt_undo_left();   /* flush any jumped-out rearm pins on this stack before taking anchor_->lock */
         {
-            tt::ScopedLock lk(anchor_->lock);
-            drop.swap(parked_);
-            for (auto *p : drop) {
-                p->stopped = true;
-                p->discarded = true;
-                while (!p->parked_events.empty()) {
-                    drop_ev.push_back(p->parked_events.front());
-                    p->parked_events.pop_front();
+            tt::CallRefs drop_refs;
+            {
+                std::vector<EventListener *> drop;
+                std::vector<IMFMediaEvent_ *> drop_ev;
+                {
+                    tt::ScopedLock lk(anchor_->lock);
+                    drop.swap(parked_);
+                    for (auto *p : drop) {
+                        p->stopped = true;
+                        p->discarded = true;
+                        while (!p->parked_events.empty() && tt::try_vec_grow(drop_ev, drop_ev.size() + 1)) {
+                            drop_ev.push_back(p->parked_events.front());
+                            p->parked_events.pop_front();
+                        }
+                    }
+                    /* PLY-5 (MF-R): wait for any listener on another thread that already decided to rearm
+                     * before shutting down sinks / returning from Shutdown, excluding this thread's own pins. */
+                    while (anchor_->rearming > (int)tt_pin_count(anchor_) && !tt_process_only_exiter())
+                        tt_cond_wait_look(&anchor_->rearm_cond, &anchor_->lock);
                 }
+                /* Hold listeners first (LIFO: events release before listeners) and destroy drop/drop_ev
+                 * before any Release/Shutdown AppCall so SEH/longjmp cannot leak stack containers or refs. */
+                for (auto *p : drop) drop_refs.hold(p);
+                for (auto *pe : drop_ev) drop_refs.hold(pe, [](void *x) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(x)); });
             }
-            /* PLY-5 (MF-R): wait for any listener on another thread that already decided to rearm
-             * before shutting down sinks / returning from Shutdown, excluding this thread's own pins. */
-            while (anchor_->rearming > (int)tt_pin_count(anchor_) && !tt_process_only_exiter())
-                tt_cond_wait_look(&anchor_->rearm_cond, &anchor_->lock);
         }
-        for (auto *pe : drop_ev) pe->Release();
-        for (auto *p : drop) p->Release();
         if (acts_p) {
             for (IMFActivate_ *a : *acts_p) {
                 tt::AppCall app;

@@ -23,6 +23,7 @@ extern bool tt_printer_merge_devmode(const WCHAR *name, const tt_devmodew *in, t
 #include "util/copy_over.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
@@ -5648,31 +5649,42 @@ static WINAPI BOOL tt_QuerySpoolMode(HANDLE hp, DWORD *opts, ULONG *ver)
     return TRUE;
 }
 
+static WINAPI LONG tt_UnRegisterForPrintAsyncNotifications(HANDLE hreg);
+
 static WINAPI LONG tt_RegisterForPrintAsyncNotifications(LPCWSTR name, const ws_guid_ *type, DWORD user_filter, DWORD conv_style, void *cb, HANDLE *ph_notify)
 {
     NTSTATUS st = 0;
-    if (!ph_notify || !tt_probe_write_range(ph_notify, sizeof(HANDLE), &st)) return (LONG)0x80070057;
-    *ph_notify = nullptr;
-    if (!type || !tt_probe_read_range(type, sizeof(GUID), &st)) return (LONG)0x80070057;
+    if (!ph_notify || !tt_probe_write_range(ph_notify, sizeof(HANDLE), &st) || !tt_poke(ph_notify, (HANDLE)nullptr)) return (LONG)0x80070057;
+    GUID schema{};
+    if (!type || !tt_probe_read_range(type, sizeof(GUID), &st) || !tt_peek_copy(&schema, type, sizeof(GUID))) return (LONG)0x80070057;
     if (conv_style > 1u) return (LONG)0x80070057;
     auto *cb_if = static_cast<tt_winspool_com::IPrintAsyncNotifyCallback_ *>(cb);
     if (!cb_if || !tt_probe_com_slots(cb_if, { 3, 4 }, true)) return (LONG)0x80070057;
     { tt::AppCall app; cb_if->AddRef(); }
-    auto reg = std::make_shared<async_notify_reg>();
+    auto reg = tt::try_make_shared<async_notify_reg>();
+    if (!reg) { tt::com_release_safe(cb_if); return (LONG)0x8007000E; }
+    reg->cb = cb_if;
     reg->printer_lower = name ? lower_w(read_str_arg(name, true)) : tt_wstr{};
-    memcpy(&reg->schema, type, sizeof(GUID));
+    reg->schema = schema;
     reg->user_filter = user_filter;
     reg->conv_style = conv_style;
-    reg->cb = cb_if;
     HANDLE h = nullptr;
+    bool pushed = false;
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
-        h = (HANDLE)s.next_async_reg_id++;
-        reg->handle = h;
-        s.async_regs.push_back(std::move(reg));
+        if (tt::try_vec_grow(s.async_regs, s.async_regs.size() + 1)) {
+            h = (HANDLE)s.next_async_reg_id++;
+            reg->handle = h;
+            s.async_regs.push_back(std::move(reg));
+            pushed = true;
+        }
     }
-    *ph_notify = h;
+    if (!pushed) return (LONG)0x8007000E;
+    if (!tt_probe_write_range(ph_notify, sizeof(h), &st) || !tt_poke(ph_notify, h)) {
+        tt_UnRegisterForPrintAsyncNotifications(h);
+        return (LONG)0x80070057;
+    }
     return 0 /* S_OK */;
 }
 
@@ -5694,7 +5706,8 @@ static WINAPI DWORD tt_SetJobNamedProperty(HANDLE hp, DWORD job_id, const void *
     PrintNamedProperty_ p{};
     memcpy(&p, prop, sizeof(p));
     if (!non_empty_wstr(p.propertyName)) return ERR_INVALID_PARAM_;
-    auto sp = std::make_shared<stored_job_prop>();
+    auto sp = tt::try_make_shared<stored_job_prop>();
+    if (!sp) return ERR_NOT_ENOUGH_MEM_;
     sp->orig_name = read_str_arg(p.propertyName, true);
     sp->type = p.propertyValue.ePropertyType;
     if (sp->type == 1u /* kPropertyTypeString */) {

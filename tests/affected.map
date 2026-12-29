@@ -21881,3 +21881,9 @@ tests/test_h42_p0_gfx_dw_wic_1440.c   ^test_h42_p0_gfx_dw_wic_1440\b
 src/crypto_cng.inc                    ^test_h44_p1_ws_chan_cng_1440\b
 src/webservices_channel.cpp           ^test_h44_p1_ws_chan_cng_1440\b
 tests/test_h44_p1_ws_chan_cng_1440.c  ^test_h44_p1_ws_chan_cng_1440\b
+# test_h34_p1_av06_u05_1440: Bug Hunt 34 P1 (H34-AV-06 mfsession, H34-UNIFY-05 winspool/msxml/taskschd, H34-ABI-06 taskschd engine.lock)
+src/mfsession.cpp                     ^test_h34_p1_av06_u05_1440\b
+src/msxml.cpp                         ^test_h34_p1_av06_u05_1440\b
+src/taskschd_engine.cpp               ^test_h34_p1_av06_u05_1440\b
+src/winspool_ext.cpp                  ^test_h34_p1_av06_u05_1440\b
+tests/test_h34_p1_av06_u05_1440.c     ^test_h34_p1_av06_u05_1440\b
