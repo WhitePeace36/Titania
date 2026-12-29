@@ -642,26 +642,23 @@ class ScriptHostImpl final : public IScriptHost {
             return (hr < 0) ? hr : E_FAIL;
         }
 
-        auto entry = tt::try_make_shared<EngineEntry>();
-        if (!entry) {
+        auto *eh = new (std::nothrow) std::shared_ptr<EngineEntry>(tt::try_make_shared<EngineEntry>());
+        if (!eh || !*eh) {
+            delete eh;
             safe_release_com(as);
-            return E_OUTOFMEMORY;
-        }
-        entry->clsid = clsid;
-        entry->as = as;
-        entry->site = new (std::nothrow) MshtmlActiveScriptSite(host_);
-        if (!entry->site) {
-            close_engine(entry);
-            return E_OUTOFMEMORY;
-        }
-        auto *eh = new (std::nothrow) std::shared_ptr<EngineEntry>(std::move(entry));
-        if (!eh) {
-            close_engine(entry);
             return E_OUTOFMEMORY;
         }
         tt::CallRefs refs;
         auto del_eh = [](void *p) { delete static_cast<std::shared_ptr<EngineEntry> *>(p); };
         refs.hold(eh, del_eh);
+        EngineEntry *ep = eh->get();
+        ep->clsid = clsid;
+        ep->as = as;
+        ep->site = new (std::nothrow) MshtmlActiveScriptSite(host_);
+        if (!ep->site) {
+            close_engine(*eh);
+            return E_OUTOFMEMORY;
+        }
         tt::UnwindUndo eh_u(eh, [](void *p) {
             close_engine(*static_cast<std::shared_ptr<EngineEntry> *>(p));
         });
@@ -669,7 +666,6 @@ class ScriptHostImpl final : public IScriptHost {
             auto *u = static_cast<tt::IUnknown *>(p);
             safe_release_com(u);
         };
-        EngineEntry *ep = eh->get();
 
         /* 1. IObjectSafety (exact Trident sequence) */
         IObjectSafety_s *safety = nullptr;
@@ -993,7 +989,7 @@ class ScriptHostImpl final : public IScriptHost {
             int d = __atomic_add_fetch(counter_, 1, __ATOMIC_ACQ_REL);
             ok_ = (d <= kMaxScriptRecursion);
         }
-        ~DepthGuard() { __atomic_sub_fetch(counter_, 1, __ATOMIC_ACQ_REL); }
+        __attribute__((always_inline)) ~DepthGuard() { on_unwind_.end(); __atomic_sub_fetch(counter_, 1, __ATOMIC_ACQ_REL); }
     };
 
     template <class T>
@@ -1002,7 +998,7 @@ class ScriptHostImpl final : public IScriptHost {
         tt::UnwindUndo undo_;
         static void del(void *x) { delete static_cast<T *>(x); }
         __attribute__((always_inline)) explicit UnwindBox(T *raw) : p(raw), undo_(raw, del) {}
-        __attribute__((always_inline)) ~UnwindBox() { undo_.end(); delete p; }
+        __attribute__((always_inline)) ~UnwindBox() { T *q = p; p = nullptr; undo_.end(); delete q; }
         UnwindBox(const UnwindBox &) = delete;
         UnwindBox &operator=(const UnwindBox &) = delete;
     };
@@ -1144,6 +1140,7 @@ public:
             tt::ScopedLock l(mu_);
             if (closed_) return;
             all_connected_ = true;
+            if (!tt::try_vec_grow(snap, engines_.size())) return;
             snap = engines_;
         }
         for (const auto &e : snap) {
@@ -1196,6 +1193,7 @@ public:
         {
             tt::ScopedLock l(mu_);
             if (closed_) return kDispEUnknown_s;
+            if (!tt::try_vec_grow(snap, engines_.size())) return E_OUTOFMEMORY;
             snap = engines_;
         }
         if (snap.empty()) return kDispEUnknown_s;
@@ -1261,22 +1259,24 @@ public:
                 hr = sd->GetIDsOfNames(kNull, &w, 1, 0x0409, &inner);
             }
             if (hr >= 0 && inner != -1) {
-                std::u16string canonical = name;
+                BSTR mb = nullptr;
                 if (sdx) {
-                    BSTR mb = nullptr;
                     HRESULT mhr = E_FAIL;
                     { tt::AppCall app; mhr = sdx->GetMemberName(inner, &mb); }
-                    if (mhr >= 0 && mb) {
-                        std::u16string tmp;
-                        if (tt_read_guest_wstr(mb, tmp, 512) && !tmp.empty()) canonical = std::move(tmp);
-                        tt_SysFreeString(mb);
-                    }
+                    if (mhr < 0) mb = nullptr;
+                    if (mb) refs.hold(mb, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
                 }
                 if (sdx) refs.undo(sdx);
                 refs.undo(sd);
                 refs.undo(bnm);
                 DISPID mapped = -1;
                 {
+                    std::u16string canonical;
+                    if (!mb || !tt_peek_guest_wstr(mb, canonical) || canonical.empty()) {
+                        if (!tt::try_str_reset_resize(canonical, name.size())) return E_OUTOFMEMORY;
+                        if (!name.empty()) memcpy(&canonical[0], name.data(), name.size() * sizeof(char16_t));
+                    }
+                    if (mb) refs.undo(mb);
                     tt::ScopedLock l(mu_);
                     if (closed_) return kDispEUnknown_s;
                     for (size_t k = 0; k < disp_map_.size(); k++) {
@@ -1288,6 +1288,7 @@ public:
                     if (mapped == -1) {
                         mapped = kScriptDispidBase + (DISPID)disp_map_.size();
                         if (mapped > kScriptDispidMax) return E_OUTOFMEMORY;
+                        if (!tt::try_vec_grow(disp_map_, disp_map_.size() + 1)) return E_OUTOFMEMORY;
                         disp_map_.push_back(MappedDisp{ i, inner, std::move(canonical) });
                     }
                 }
@@ -1390,6 +1391,7 @@ public:
         {
             tt::ScopedLock l(mu_);
             if (closed_) return S_OK;
+            if (!tt::try_vec_grow(snap, engines_.size())) return E_OUTOFMEMORY;
             snap = engines_;
         }
         for (const auto &e : snap) {

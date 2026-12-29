@@ -22411,3 +22411,8 @@ src/com_runtime.cpp                   ^test_h35_p1_comrt_dbg_eat_1440\b
 src/debugapi.cpp                      ^test_h35_p1_comrt_dbg_eat_1440\b
 src/eat_grouped_sat.cpp               ^test_h35_p1_comrt_dbg_eat_1440\b
 tests/test_h35_p1_comrt_dbg_eat_1440.c ^test_h35_p1_comrt_dbg_eat_1440\b
+src/cli_wscript_exe.cpp               ^test_h36_p1_av04_u03_1440\b
+src/mshtml_script.cpp                 ^test_h36_p1_av04_u03_1440\b
+src/hlink.cpp                         ^test_h36_p1_av04_u03_1440\b
+src/util/sent_text.h                  ^test_h36_p1_av04_u03_1440\b
+tests/test_h36_p1_av04_u03_1440.c     ^test_h36_p1_av04_u03_1440\b

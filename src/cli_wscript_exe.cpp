@@ -96,21 +96,47 @@ struct WshActiveScriptError : IUnknown {
 
 static bool read_guest_bstr(const WCHAR *s, ws &out_s)
 {
-    out_s.clear();
-    if (!s) return true;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(s, SIZE_MAX, &len)) return false;
-    if (len > out_s.max_size()) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    if (len > out_s.capacity()) {
-        ws().swap(out_s);
-        size_t probe = 0;
-        if (!tt::checked_add(bytes, sizeof(WCHAR) + 64u, &probe) || !tt::try_alloc_probe(probe)) return false;
+    return tt_peek_guest_wstr(s, out_s, true);
+}
+
+struct WshDispEntry { const char16_t *name; DISPID id; };
+
+static HRESULT wsh_get_type_info_count(UINT *pct)
+{
+    if (!pct) return E_POINTER;
+    UINT z = 0;
+    return tt_probe_poke_copy(pct, &z, sizeof z) ? S_OK : E_POINTER;
+}
+
+static HRESULT wsh_get_type_info(ITypeInfo **pp)
+{
+    if (pp && !tt_probe_out_ptr(reinterpret_cast<void **>(pp))) return E_POINTER;
+    return E_NOTIMPL;
+}
+
+static HRESULT wsh_get_ids(const WshDispEntry *map, size_t map_n, WCHAR **names, UINT cNames, DISPID *ids)
+{
+    if (!names || !ids || !cNames) return E_INVALIDARG;
+    if (!tt_probe_read_array(names, cNames, sizeof(*names)) ||
+        !tt_probe_write_array(ids, cNames, sizeof(*ids)))
+        return E_POINTER;
+    WCHAR *first = nullptr;
+    if (!tt_probe_peek_copy(&first, names, sizeof(first))) return E_POINTER;
+    if (!first) return E_INVALIDARG;
+    for (UINT i = 0; i < cNames; i++) {
+        DISPID unk = -1;
+        if (!tt_probe_poke_copy(ids + i, &unk, sizeof(unk))) return E_POINTER;
     }
-    out_s.resize(len);
-    if (bytes && !tt_probe_peek_copy(out_s.data(), s, bytes)) { ws().swap(out_s); return false; }
-    return true;
+    ws n;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(first, n, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+    for (size_t i = 0; i < map_n; i++) {
+        if (ieq(n, map[i].name)) {
+            if (!tt_probe_poke_copy(ids, &map[i].id, sizeof(DISPID))) return E_POINTER;
+            return cNames == 1 ? S_OK : DISP_E_UNKNOWNNAME;
+        }
+    }
+    return DISP_E_UNKNOWNNAME;
 }
 
 static bool unwrap_wsh_var(const VARIANT *src, VARIANT &out)
@@ -249,20 +275,14 @@ struct WshTextStream : IDispatch {
     }
     ULONG WINAPI AddRef() override { return (ULONG)refs.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = (ULONG)refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (pct) *pct = 0; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { return wsh_get_type_info_count(pct); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **pp) override { return wsh_get_type_info(pp); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override {
-        if (!names || !ids || !cNames || !names[0]) return E_INVALIDARG;
-        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
-        ws n((const char16_t *)names[0]);
-        if (ieq(n, u"Write"))              { ids[0] = 1; return S_OK; }
-        if (ieq(n, u"WriteLine"))          { ids[0] = 2; return S_OK; }
-        if (ieq(n, u"WriteBlankLines"))    { ids[0] = 3; return S_OK; }
-        if (ieq(n, u"ReadLine"))           { ids[0] = 4; return S_OK; }
-        if (ieq(n, u"ReadAll"))            { ids[0] = 5; return S_OK; }
-        if (ieq(n, u"AtEndOfStream"))      { ids[0] = 6; return S_OK; }
-        if (ieq(n, u"Close"))              { ids[0] = 7; return S_OK; }
-        return DISP_E_UNKNOWNNAME;
+        static constexpr WshDispEntry map[] = {
+            { u"Write", 1 }, { u"WriteLine", 2 }, { u"WriteBlankLines", 3 },
+            { u"ReadLine", 4 }, { u"ReadAll", 5 }, { u"AtEndOfStream", 6 }, { u"Close", 7 },
+        };
+        return wsh_get_ids(map, sizeof(map) / sizeof(map[0]), names, cNames, ids);
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override {
         DISPPARAMS snap;
@@ -346,16 +366,13 @@ struct WshArguments : IDispatch {
     }
     ULONG WINAPI AddRef() override { return (ULONG)refs.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = (ULONG)refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (pct) *pct = 0; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { return wsh_get_type_info_count(pct); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **pp) override { return wsh_get_type_info(pp); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override {
-        if (!names || !ids || !cNames || !names[0]) return E_INVALIDARG;
-        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
-        ws n((const char16_t *)names[0]);
-        if (ieq(n, u"Item"))   { ids[0] = 0; return S_OK; }
-        if (ieq(n, u"Count"))  { ids[0] = 1; return S_OK; }
-        if (ieq(n, u"length")) { ids[0] = 2; return S_OK; }
-        return DISP_E_UNKNOWNNAME;
+        static constexpr WshDispEntry map[] = {
+            { u"Item", 0 }, { u"Count", 1 }, { u"length", 2 },
+        };
+        return wsh_get_ids(map, sizeof(map) / sizeof(map[0]), names, cNames, ids);
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override {
         DISPPARAMS snap;
@@ -443,21 +460,17 @@ struct WshHostObj : IDispatch {
     }
     ULONG WINAPI AddRef() override { return (ULONG)refs.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = (ULONG)refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (pct) *pct = 0; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { return wsh_get_type_info_count(pct); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **pp) override { return wsh_get_type_info(pp); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override {
-        if (!names || !ids || !cNames || !names[0]) return E_INVALIDARG;
-        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
-        static const struct { const char16_t *n; DISPID id; } map[] = {
+        static constexpr WshDispEntry map[] = {
             { u"Name", 1 }, { u"Application", 2 }, { u"FullName", 3 }, { u"Path", 4 },
             { u"Interactive", 5 }, { u"Arguments", 6 }, { u"ScriptFullName", 7 },
             { u"ScriptName", 8 }, { u"Version", 9 }, { u"BuildVersion", 10 },
             { u"Timeout", 11 }, { u"Echo", 12 }, { u"Quit", 13 }, { u"Sleep", 14 },
             { u"CreateObject", 15 }, { u"StdIn", 16 }, { u"StdOut", 17 }, { u"StdErr", 18 },
         };
-        ws n((const char16_t *)names[0]);
-        for (const auto &m : map) if (ieq(n, m.n)) { ids[0] = m.id; return S_OK; }
-        return DISP_E_UNKNOWNNAME;
+        return wsh_get_ids(map, sizeof(map) / sizeof(map[0]), names, cNames, ids);
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override {
         DISPPARAMS snap;
@@ -586,38 +599,55 @@ struct WshSite : WshActiveScriptSite {
     }
     ULONG WINAPI AddRef() override { return (ULONG)refs.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = (ULONG)refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI GetLCID(LCID *plcid) override { if (plcid) *plcid = 0x0409; return S_OK; }
+    HRESULT WINAPI GetLCID(LCID *plcid) override {
+        if (!plcid) return E_POINTER;
+        LCID l = 0x0409;
+        return tt_probe_poke_copy(plcid, &l, sizeof l) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI GetItemInfo(const WCHAR *name, DWORD mask, IUnknown **ppunk, ITypeInfo **ppti) override {
-        if (ppti) *ppti = nullptr;
-        if (ppunk) *ppunk = nullptr;
-        if (name && (ieq(ws((const char16_t *)name), u"WScript") || ieq(ws((const char16_t *)name), u"WSH"))) {
+        if (ppti && !tt_probe_out_ptr(reinterpret_cast<void **>(ppti))) return E_POINTER;
+        if (ppunk && !tt_probe_out_ptr(reinterpret_cast<void **>(ppunk))) return E_POINTER;
+        if (!name) return E_INVALIDARG;
+        ws nm;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, nm, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (ieq(nm, u"WScript") || ieq(nm, u"WSH")) {
             if ((mask & 1 /* SCRIPTINFO_IUNKNOWN */) && ppunk && host) {
-                *ppunk = static_cast<IDispatch *>(host);
+                IUnknown *unk = static_cast<IDispatch *>(host);
                 host->AddRef();
+                if (!tt_probe_poke_copy(ppunk, &unk, sizeof unk)) {
+                    host->Release();
+                    return E_POINTER;
+                }
             }
             return S_OK;
         }
         return (HRESULT)0x8002802Bu /* TYPE_E_ELEMENTNOTFOUND */;
     }
-    HRESULT WINAPI GetDocVersionString(BSTR *pbstr) override { if (pbstr) *pbstr = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetDocVersionString(BSTR *pbstr) override {
+        if (pbstr && !tt_probe_out_ptr(reinterpret_cast<void **>(pbstr))) return E_POINTER;
+        return E_NOTIMPL;
+    }
     HRESULT WINAPI OnScriptTerminate(const VARIANT *, const EXCEPINFO *) override { return S_OK; }
     HRESULT WINAPI OnStateChange(LONG) override { return S_OK; }
     HRESULT WINAPI OnScriptError(IUnknown *punk) override {
         if (host && (host->quitted || host->timed_out)) return S_OK;   /* (the end of the time has a message of its own) */
         ULONG line = 0; LONG col = 0;
         ws src, desc;
-        if (punk) {
+        if (punk && tt_probe_com_iface(punk, 3, true)) {
             WshActiveScriptError *se = nullptr;
             if (punk->QueryInterface(IID_IActiveScriptErr_, (void **)&se) >= 0 && se) {
-                DWORD ctx = 0;
-                se->GetSourcePosition(&ctx, &line, &col);
-                EXCEPINFO ei = {};
-                if (se->GetExceptionInfo(&ei) >= 0) {
-                    if (ei.bstrSource) { src = ws((const char16_t *)ei.bstrSource); tt_SysFreeString(ei.bstrSource); }
-                    if (ei.bstrDescription) { desc = ws((const char16_t *)ei.bstrDescription); tt_SysFreeString(ei.bstrDescription); }
-                    if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                if (tt_probe_com_iface(se, 6, true)) {
+                    DWORD ctx = 0;
+                    se->GetSourcePosition(&ctx, &line, &col);
+                    EXCEPINFO ei = {};
+                    if (se->GetExceptionInfo(&ei) >= 0) {
+                        if (ei.bstrSource) { tt_peek_guest_wstr(ei.bstrSource, src, true); tt_SysFreeString(ei.bstrSource); }
+                        if (ei.bstrDescription) { tt_peek_guest_wstr(ei.bstrDescription, desc, true); tt_SysFreeString(ei.bstrDescription); }
+                        if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                    }
                 }
-                se->Release();
+                if (tt_probe_com_iface(se, 3, true)) se->Release();
             }
         }
         if (src.empty()) src = u"Windows Script Host";

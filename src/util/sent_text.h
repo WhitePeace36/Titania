@@ -4,6 +4,7 @@
 #include "titania.h"
 #include "unwind_undo.h"
 #include <limits.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <string>
 
@@ -12,8 +13,34 @@ namespace tt {
 /* The text of a list or combo box item. LB_GETTEXT and CB_GETLBTEXT carry no buffer size: a procedure can write more
  * than the length it gave. The block is therefore in the program's heap, as on Windows, never in the host's or on the
  * stack, has at least 2048 bytes, and is read only up to `room` characters. */
-struct SpareBlock { void *p = nullptr; ~SpareBlock() { tt_heap_free(p); } };
-inline thread_local SpareBlock t_item_block;   /* the last small block of this thread: no heap call per message */
+struct ItemBlockTls {
+    void *p;
+    bool armed;
+};
+inline thread_local ItemBlockTls t_item_block;   /* the last small block of this thread: no heap call per message */
+inline pthread_once_t g_item_block_once = PTHREAD_ONCE_INIT;
+inline pthread_key_t g_item_block_key;
+inline bool g_item_block_key_ok = false;
+
+inline void item_block_tls_dtor(void *arg)
+{
+    auto *slot = static_cast<ItemBlockTls *>(arg);
+    void *p = slot->p;
+    slot->p = nullptr;
+    slot->armed = false;
+    if (p) tt_heap_free(p);
+}
+inline void item_block_key_init()
+{
+    g_item_block_key_ok = (pthread_key_create(&g_item_block_key, item_block_tls_dtor) == 0);
+}
+inline WINAPI __attribute__((noinline, cold)) bool item_block_arm_tls(ItemBlockTls *slot)
+{
+    pthread_once(&g_item_block_once, item_block_key_init);
+    if (!g_item_block_key_ok || pthread_setspecific(g_item_block_key, slot) != 0) return false;
+    slot->armed = true;
+    return true;
+}
 struct ItemText {
     static constexpr size_t SMALL = 2048;
     const LRESULT len;      /* the length message's answer */
@@ -42,7 +69,9 @@ struct ItemText {
     __attribute__((always_inline)) ~ItemText()
     {
         u.end();
-        if (data && (room + 1) * 2 <= SMALL && !t_item_block.p) t_item_block.p = data;
+        if (data && (room + 1) * 2 <= SMALL && !t_item_block.p &&
+            (__builtin_expect(t_item_block.armed, 1) || item_block_arm_tls(&t_item_block)))
+            t_item_block.p = data;
         else tt_heap_free(data);
     }
     ItemText(const ItemText &) = delete;
