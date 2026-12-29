@@ -99,20 +99,20 @@ typedef struct {
     HRESULT (WINAPI *QI)(MockObj *, REFIID, void **);
     ULONG   (WINAPI *AddRef)(MockObj *);
     ULONG   (WINAPI *Release)(MockObj *);
-    HRESULT (WINAPI *Slot3)(MockObj *, void *, void *, void *, void *);
+    HRESULT (WINAPI *Slot3)(MockObj *, void *, void *);
     HRESULT (WINAPI *Slot4)(MockObj *, void *, void *, void *, void *);
     HRESULT (WINAPI *Slot5)(MockObj *, void *, void *, void *, void *);
-    HRESULT (WINAPI *Slot6)(MockObj *, void *, void *, void *, void *);
+    HRESULT (WINAPI *Slot6)(MockObj *, void *);
     HRESULT (WINAPI *Slot7)(MockObj *, void *, void *, void *, void *);
     HRESULT (WINAPI *Slot8)(MockObj *, void *, void *, void *, void *);
     HRESULT (WINAPI *Slot9)(MockObj *, void *, void *, void *, void *);
     HRESULT (WINAPI *Slot10)(MockObj *, void *, void *, void *, void *);
     HRESULT (WINAPI *Slot11)(MockObj *, void *, void *, void *, void *);
-    HRESULT (WINAPI *Slot12)(MockObj *, void *, void *, void *, void *);
+    HRESULT (WINAPI *Slot12)(MockObj *, void *);
     HRESULT (WINAPI *Slot13)(MockObj *, void *, void *, void *, void *);
     HRESULT (WINAPI *Slot14)(MockObj *, void *, void *, void *, void *);
     HRESULT (WINAPI *Slot15)(MockObj *, void *, void *, void *, void *);
-    HRESULT (WINAPI *Slot16)(MockObj *, void *, void *, void *, void *);
+    HRESULT (WINAPI *Slot16)(MockObj *, void *);
     HRESULT (WINAPI *Slot17)(MockObj *, void *, void *, void *, void *);
 } MockVtbl;
 
@@ -189,9 +189,9 @@ static ULONG WINAPI mock_release(MockObj *self)
     return (ULONG)r;
 }
 
-static HRESULT WINAPI mock_slot3_invoke(MockObj *self, void *a, void *b, void *c, void *d)
+static HRESULT WINAPI mock_slot3_invoke(MockObj *self, void *a, void *b)
 {
-    (void)a; (void)b; (void)c; (void)d;
+    (void)a; (void)b;
     self->invoke_calls++;
     if (self->protect_on_slot3) {
         void *pg = self->protect_on_slot3;
@@ -201,9 +201,8 @@ static HRESULT WINAPI mock_slot3_invoke(MockObj *self, void *a, void *b, void *c
     return S_OK;
 }
 
-static HRESULT WINAPI mock_slot6(MockObj *self, void *a, void *b, void *c, void *d)
+static HRESULT WINAPI mock_slot6(MockObj *self, void *a)
 {
-    (void)b; (void)c; (void)d;
     if (self->protect_on_slot6) {
         void *pg = self->protect_on_slot6;
         self->protect_on_slot6 = NULL;
@@ -218,9 +217,8 @@ static HRESULT WINAPI mock_slot6(MockObj *self, void *a, void *b, void *c, void 
     return S_OK;
 }
 
-static HRESULT WINAPI mock_slot12(MockObj *self, void *a, void *b, void *c, void *d)
+static HRESULT WINAPI mock_slot12(MockObj *self, void *a)
 {
-    (void)b; (void)c; (void)d;
     if (self->drop_on_slot12) {
         IUnknown *dr = self->drop_on_slot12;
         self->drop_on_slot12 = NULL;
@@ -241,9 +239,8 @@ static HRESULT WINAPI mock_slot12(MockObj *self, void *a, void *b, void *c, void
     return E_FAIL;
 }
 
-static HRESULT WINAPI mock_slot16(MockObj *self, void *a, void *b, void *c, void *d)
+static HRESULT WINAPI mock_slot16(MockObj *self, void *a)
 {
-    (void)b; (void)c; (void)d;
     if (self->protect_on_slot16) {
         void *pg = self->protect_on_slot16;
         self->protect_on_slot16 = NULL;

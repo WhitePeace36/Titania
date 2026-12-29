@@ -202,7 +202,7 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
             if (!t) t = next_token++;
             listeners.push_back({ t, listener });
         }
-        if (!tt_poke(token, t)) {
+        if (!tt_probe_poke_copy(token, &t, sizeof(t))) {
             IDWriteFontDownloadListener *dropped = NULL;
             {
                 tt::ScopedLock g(lock);
@@ -309,7 +309,7 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
         IDWriteFontFace3 *out_face = NULL;
         HRESULT hr = dwrite_create_face_from_file(f, unix_path, index, simulations, &out_face);
         if (FAILED(hr)) return hr == E_INVALIDARG ? DWRITE_E_FILEFORMAT : hr;
-        if (!tt_poke(fontface, out_face)) {
+        if (!tt_probe_poke_copy(fontface, &out_face, sizeof(out_face))) {
             if (out_face) tt::com_release_safe(out_face);
             return E_INVALIDARG;
         }
@@ -328,7 +328,7 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
         if (!f) return DWRITE_E_FILENOTFOUND;
         IDWriteFontFile *cloned = dwrite_clone_font_file(f, unix_path);
         if (!cloned) return E_OUTOFMEMORY;
-        if (!tt_poke(fontfile, cloned)) {
+        if (!tt_probe_poke_copy(fontfile, &cloned, sizeof(cloned))) {
             tt::com_release_safe(cloned);
             return E_INVALIDARG;
         }
@@ -404,8 +404,8 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
             struct stat st;
             if (stat(unix_path.c_str(), &st) != 0) return DWRITE_E_FILENOTFOUND;
             int64_t t = stat_file_time(st);
-            writetime->dwLowDateTime = (DWORD)t;
-            writetime->dwHighDateTime = (DWORD)((UINT64)t >> 32);
+            FILETIME ft = { (DWORD)t, (DWORD)((UINT64)t >> 32) };
+            if (!tt_probe_poke_copy(writetime, &ft, sizeof(ft))) return E_INVALIDARG;
             return S_OK;
         }
         SelfPin<FontFaceReference> self_pin(this);
@@ -437,7 +437,7 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
         { tt::AppCall app; hr = s->GetLastWriteTime(&t); }
         if (FAILED(hr)) return hr;
         FILETIME ft = { (DWORD)t, (DWORD)(t >> 32) };
-        if (!tt_poke_copy(writetime, &ft, sizeof(ft))) return E_INVALIDARG;
+        if (!tt_probe_poke_copy(writetime, &ft, sizeof(ft))) return E_INVALIDARG;
         return S_OK;
     }
     int WINAPI GetLocality() override { return DWRITE_LOCALITY_LOCAL_; }
@@ -469,7 +469,7 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
         HRESULT hr = dwrite_create_face_from_file_axes(f, unix_path, index, sims,
             axis_values.empty() ? nullptr : axis_values.data(), (UINT32)axis_values.size(), &out_face);
         if (FAILED(hr)) return hr == E_INVALIDARG ? DWRITE_E_FILEFORMAT : hr;
-        if (!tt_poke(fontface, out_face)) {
+        if (!tt_probe_poke_copy(fontface, &out_face, sizeof(out_face))) {
             if (out_face) tt::com_release_safe(out_face);
             return E_INVALIDARG;
         }
@@ -916,7 +916,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         IDWriteFontFaceReference1 *ref = NULL;
         HRESULT hr = entries[index]->get_ref1(&ref);
         if (FAILED(hr)) return hr;
-        if (!tt_poke(reference, static_cast<IDWriteFontFaceReference *>(ref))) {
+        IDWriteFontFaceReference *out_ref = ref;
+        if (!tt_probe_poke_copy(reference, &out_ref, sizeof(out_ref))) {
             if (ref) ref->Release();
             return E_INVALIDARG;
         }
@@ -958,9 +959,13 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         for (size_t i = 0; i < entries.size(); i++) {
             if (entries[i]->matches_identity(*opath, ofile, oidx, osims)) {
                 UINT32 idx_val = (UINT32)i;
+                UINT32 invalid_idx = 0xFFFFFFFFu;
                 BOOL ex_val = TRUE;
-                if (!tt_poke(index, idx_val)) return E_INVALIDARG;
-                if (!tt_poke(exists, ex_val)) { (void)tt_poke(index, 0xFFFFFFFFu); return E_INVALIDARG; }
+                if (!tt_probe_poke_copy(index, &idx_val, sizeof(idx_val))) return E_INVALIDARG;
+                if (!tt_probe_poke_copy(exists, &ex_val, sizeof(ex_val))) {
+                    (void)tt_probe_poke_copy(index, &invalid_idx, sizeof(invalid_idx));
+                    return E_INVALIDARG;
+                }
                 return S_OK;
             }
         }
@@ -988,9 +993,13 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         for (size_t i = 0; i < entries.size(); i++) {
             if (entries[i]->matches_identity(st->opath, st->ofile.get(), oidx, osims)) {
                 UINT32 idx_val = (UINT32)i;
+                UINT32 invalid_idx = 0xFFFFFFFFu;
                 BOOL ex_val = TRUE;
-                if (!tt_poke(index, idx_val)) return E_INVALIDARG;
-                if (!tt_poke(exists, ex_val)) { (void)tt_poke(index, 0xFFFFFFFFu); return E_INVALIDARG; }
+                if (!tt_probe_poke_copy(index, &idx_val, sizeof(idx_val))) return E_INVALIDARG;
+                if (!tt_probe_poke_copy(exists, &ex_val, sizeof(ex_val))) {
+                    (void)tt_probe_poke_copy(index, &invalid_idx, sizeof(invalid_idx));
+                    return E_INVALIDARG;
+                }
                 return S_OK;
             }
         }
@@ -1131,7 +1140,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         std::unique_ptr<DWRITE_FONT_AXIS_VALUE_[]> av(num_values ? new (std::nothrow) DWRITE_FONT_AXIS_VALUE_[num_values] : nullptr);
         if (num_values) {
             if (!av) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(av.get(), axis_values, cb)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(av.get(), axis_values, cb)) return E_INVALIDARG;
         }
         std::vector<std::pair<double, size_t>> scored;
         for (size_t i = 0; i < entries.size(); i++) {
@@ -1145,7 +1154,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!vec_ready(fs->entries, scored.size())) { delete fs; return E_OUTOFMEMORY; }
         for (const auto &p : scored) fs->entries.push_back(entries[p.second]);
         fs->publish();
-        *fontset = fs;
+        IDWriteFontSet1 *out_fs = fs;
+        if (!tt_probe_poke_copy(fontset, &out_fs, sizeof(out_fs))) { fs->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     HRESULT WINAPI GetFirstFontResources(IDWriteFontSet1 **fontset) override
@@ -1207,7 +1217,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                         bool ok_rk = !FAILED(hr2) && (rs == 0 || (rk != NULL && tt_mem_readable(rk, rs)));
                         if (ok_rk) {
                             std::unique_ptr<char[]> rk_copy(rs ? new (std::nothrow) char[rs] : nullptr);
-                            if (rs == 0 || (rk_copy && tt_peek_copy(rk_copy.get(), rk, rs))) {
+                            if (rs == 0 || (rk_copy && tt_probe_peek_copy(rk_copy.get(), rk, rs))) {
                                 handled = true;
                                 MemKey mk{ (void *)ldr, e->index, rs ? std::string(rk_copy.get(), rs) : std::string() };
                                 if (st->mem_seen_set.insert(std::move(mk)).second) st->picked.push_back(e);
@@ -1234,7 +1244,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!fs) return E_OUTOFMEMORY;
         fs->entries = std::move(st->picked);
         fs->publish();
-        if (!tt_poke(fontset, static_cast<IDWriteFontSet1 *>(fs))) {
+        IDWriteFontSet1 *out_fs = fs;
+        if (!tt_probe_poke_copy(fontset, &out_fs, sizeof(out_fs))) {
             fs->Release();
             return E_INVALIDARG;
         }
@@ -1251,7 +1262,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         std::unique_ptr<UINT32[]> snap(num_indices ? new (std::nothrow) UINT32[num_indices] : nullptr);
         if (num_indices) {
             if (!snap) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(snap.get(), indices, cb)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(snap.get(), indices, cb)) return E_INVALIDARG;
             for (UINT32 i = 0; i < num_indices; i++)
                 if (snap[i] >= entries.size()) return E_INVALIDARG;
         }
@@ -1269,7 +1280,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 fs->entries.push_back(entries[snap[i]]);
         }
         fs->publish();
-        if (!tt_poke(fontset, static_cast<IDWriteFontSet1 *>(fs))) {
+        IDWriteFontSet1 *out_fs = fs;
+        if (!tt_probe_poke_copy(fontset, &out_fs, sizeof(out_fs))) {
             fs->Release();
             return E_INVALIDARG;
         }
@@ -1286,7 +1298,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         std::unique_ptr<DWRITE_FONT_AXIS_RANGE_[]> ar(num_ranges ? new (std::nothrow) DWRITE_FONT_AXIS_RANGE_[num_ranges] : nullptr);
         if (num_ranges) {
             if (!ar) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(ar.get(), axis_ranges, cb)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(ar.get(), axis_ranges, cb)) return E_INVALIDARG;
         }
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
@@ -1303,7 +1315,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
             }
         }
         fs->publish();
-        *fontset = fs;
+        IDWriteFontSet1 *out_fs = fs;
+        if (!tt_probe_poke_copy(fontset, &out_fs, sizeof(out_fs))) { fs->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     /* Slot 4 of IDWriteFontSet1: GetFilteredFonts(props, num_properties, select_any_property, fontset) */
@@ -1344,7 +1357,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         std::unique_ptr<DWRITE_FONT_AXIS_RANGE_[]> ar(num_ranges ? new (std::nothrow) DWRITE_FONT_AXIS_RANGE_[num_ranges] : nullptr);
         if (num_ranges) {
             if (!ar) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(ar.get(), ranges, cb)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(ar.get(), ranges, cb)) return E_INVALIDARG;
         }
         std::vector<UINT32> found;
         for (size_t idx = 0; idx < entries.size(); idx++) {
@@ -1361,8 +1374,9 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         }
         size_t copy_n = std::min<size_t>(num_indices, found.size());
         if (copy_n && (!tt::checked_mul(copy_n, sizeof(UINT32), &cb) || !tt_mem_writable(indices, cb))) return E_INVALIDARG;
-        *actual_num_indices = (UINT32)found.size();
-        if (copy_n) memcpy(indices, found.data(), copy_n * sizeof(UINT32));
+        UINT32 actual_val = (UINT32)found.size();
+        if (copy_n && !tt_probe_poke_copy(indices, found.data(), cb)) return E_INVALIDARG;
+        if (!tt_probe_poke_copy(actual_num_indices, &actual_val, sizeof(actual_val))) return E_INVALIDARG;
         return num_indices < found.size() ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
     }
     /* Slot 6 of IDWriteFontSet1: GetFilteredFontIndices(props, ...) */
@@ -1388,8 +1402,9 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         }
         size_t cb = 0, copy_n = std::min<size_t>(num_indices, found.size());
         if (copy_n && (!tt::checked_mul(copy_n, sizeof(UINT32), &cb) || !tt_mem_writable(indices, cb))) return E_INVALIDARG;
-        *actual_num_indices = (UINT32)found.size();
-        if (copy_n) memcpy(indices, found.data(), copy_n * sizeof(UINT32));
+        UINT32 actual_val = (UINT32)found.size();
+        if (copy_n && !tt_probe_poke_copy(indices, found.data(), cb)) return E_INVALIDARG;
+        if (!tt_probe_poke_copy(actual_num_indices, &actual_val, sizeof(actual_val))) return E_INVALIDARG;
         return num_indices < found.size() ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
     }
     /* Slot 7 of IDWriteFontSet1: GetFontAxisRanges(font_index, ...) */
@@ -1444,7 +1459,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         IDWriteFontFaceReference1 *ref = NULL;
         HRESULT hr = entries[index]->get_ref1(&ref);
         if (FAILED(hr)) return hr;
-        if (!tt_poke(reference, ref)) {
+        if (!tt_probe_poke_copy(reference, &ref, sizeof(ref))) {
             if (ref) ref->Release();
             return E_INVALIDARG;
         }
@@ -1460,7 +1475,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         IDWriteFontResource *res = NULL;
         HRESULT hr = dwrite_create_font_resource(e->file.get(), e->unix_path, e->index, &res);
         if (FAILED(hr)) return hr;
-        if (!tt_poke(resource, res)) {
+        if (!tt_probe_poke_copy(resource, &res, sizeof(res))) {
             if (res) res->Release();
             return E_INVALIDARG;
         }
@@ -1477,7 +1492,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         HRESULT hr = dwrite_create_face_from_file_axes(e->file.get(), e->unix_path, e->index, e->sims,
             e->axis_values.empty() ? nullptr : e->axis_values.data(), (UINT32)e->axis_values.size(), &ff);
         if (FAILED(hr)) return hr;
-        if (!tt_poke(fontface, ff)) {
+        if (!tt_probe_poke_copy(fontface, &ff, sizeof(ff))) {
             if (ff) ff->Release();
             return E_INVALIDARG;
         }
@@ -1549,7 +1564,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         std::unique_ptr<DWRITE_FONT_AXIS_VALUE_[]> ax_copy(axis_value_count ? new (std::nothrow) DWRITE_FONT_AXIS_VALUE_[axis_value_count] : nullptr);
         if (axis_value_count) {
             if (!ax_copy) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(ax_copy.get(), axis_values, cb)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(ax_copy.get(), axis_values, cb)) return E_INVALIDARG;
         }
         std::vector<std::pair<double, size_t>> scored;
         for (size_t i = 0; i < entries.size(); i++) {
@@ -1563,7 +1578,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!vec_ready(fs->entries, scored.size())) { delete fs; return E_OUTOFMEMORY; }
         for (const auto &p : scored) fs->entries.push_back(entries[p.second]);
         fs->publish();
-        *fonts = fs;
+        IDWriteFontSet4 *out_fs = fs;
+        if (!tt_probe_poke_copy(fonts, &out_fs, sizeof(out_fs))) { fs->Release(); return E_INVALIDARG; }
         return S_OK;
     }
 };
@@ -1879,11 +1895,11 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         auto &e = wk->e;
         if (num_values) {
             e->axis_values.resize(num_values);
-            if (!tt_peek_copy(e->axis_values.data(), axis_values, val_cb)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(e->axis_values.data(), axis_values, val_cb)) return E_INVALIDARG;
         }
         if (num_ranges) {
             e->axis_ranges.resize(num_ranges);
-            if (!tt_peek_copy(e->axis_ranges.data(), axis_ranges, rng_cb)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(e->axis_ranges.data(), axis_ranges, rng_cb)) return E_INVALIDARG;
         }
         { tt::AppCall app; fontfile->AddRef(); }
         refs.hold(fontfile, com_release_app);

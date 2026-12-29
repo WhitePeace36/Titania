@@ -3163,7 +3163,7 @@ public:
         if (i) return DISP_E_BADINDEX;
         ITypeInfo *t = ti;
         { tt::AppCall app; t->AddRef(); }
-        if (!tt_poke(out, t)) { tt::com_release_safe(t); return E_POINTER; }
+        if (!tt_probe_poke_copy(out, &t, sizeof(t))) { tt::com_release_safe(t); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids) override

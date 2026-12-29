@@ -851,7 +851,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
             tt::UnwindUndo c_undo(cur, [](void *p) { static_cast<tt::ComBoxNode<IAsyncOpCompletedHandler_> *>(p)->release(); });
             IAsyncOpCompletedHandler_ *out_h = cur->ptr;
             { tt::AppCall app; out_h->AddRef(); }
-            if (!tt_poke(h, out_h)) {
+            if (!tt_probe_poke_copy(h, &out_h, sizeof(out_h))) {
                 tt::com_release_safe(out_h);
                 c_undo.end();
                 cur->release();
@@ -878,7 +878,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
             tt::UnwindUndo r_undo(res, [](void *p) { static_cast<tt::ComBoxNode<tt::IInspectable> *>(p)->release(); });
             tt::IInspectable *out_r = res->ptr;
             { tt::AppCall app; out_r->AddRef(); }
-            if (!tt_poke(out, out_r)) {
+            if (!tt_probe_poke_copy(out, &out_r, sizeof(out_r))) {
                 tt::com_release_safe(out_r);
                 r_undo.end();
                 res->release();
@@ -1015,7 +1015,7 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
             tt::UnwindUndo c_undo(cur, [](void *p) { static_cast<tt::ComBoxNode<IAsyncOpCompletedHandler_> *>(p)->release(); });
             IAsyncOpCompletedHandler_ *out_h = cur->ptr;
             { tt::AppCall app; out_h->AddRef(); }
-            if (!tt_poke(h, out_h)) {
+            if (!tt_probe_poke_copy(h, &out_h, sizeof(out_h))) {
                 tt::com_release_safe(out_h);
                 c_undo.end();
                 cur->release();
@@ -1381,8 +1381,11 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
         if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
         *op = nullptr;
         if (FAILED(deferred_err)) {
-            *op = new (std::nothrow) CompletedOpenReadOp(nullptr, deferred_err);
-            return *op ? S_OK : E_OUTOFMEMORY;
+            auto *res_op = new (std::nothrow) CompletedOpenReadOp(nullptr, deferred_err);
+            if (!res_op) return E_OUTOFMEMORY;
+            IAsyncOpRasWithCT_ *out_op = res_op;
+            if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res_op->Release(); return E_POINTER; }
+            return S_OK;
         }
         tt::CallRefs refs;
         AddRef();
@@ -1403,14 +1406,20 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
             auto create_on_file = (HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **))
                 tt_builtin_lookup("shcore", "CreateRandomAccessStreamOnFile");
             if (!create_on_file) {
-                *op = new (std::nothrow) CompletedOpenReadOp(nullptr, E_FAIL);
-                return *op ? S_OK : E_OUTOFMEMORY;
+                auto *res_op = new (std::nothrow) CompletedOpenReadOp(nullptr, E_FAIL);
+                if (!res_op) return E_OUTOFMEMORY;
+                IAsyncOpRasWithCT_ *out_op = res_op;
+                if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res_op->Release(); return E_POINTER; }
+                return S_OK;
             }
             HRESULT hr = create_on_file((const WCHAR *)file_path.c_str(), 0 /* FileAccessMode_Read */,
                                         &IID_IRandomAccessStream, (void **)&opened);
             if (FAILED(hr) || !opened) {
-                *op = new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_FAIL);
-                return *op ? S_OK : E_OUTOFMEMORY;
+                auto *res_op = new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_FAIL);
+                if (!res_op) return E_OUTOFMEMORY;
+                IAsyncOpRasWithCT_ *out_op = res_op;
+                if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res_op->Release(); return E_POINTER; }
+                return S_OK;
             }
             refs.hold(opened, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
         } else if (!http_url.empty()) {
@@ -1418,8 +1427,11 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
             if (!fetched_ct) return E_OUTOFMEMORY;
             HRESULT hr = ws_http_fetch_to_ras(http_url, &opened, *fetched_ct);
             if (FAILED(hr) || !opened) {
-                *op = new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_FAIL);
-                return *op ? S_OK : E_OUTOFMEMORY;
+                auto *res_op = new (std::nothrow) CompletedOpenReadOp(nullptr, FAILED(hr) ? hr : E_FAIL);
+                if (!res_op) return E_OUTOFMEMORY;
+                IAsyncOpRasWithCT_ *out_op = res_op;
+                if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res_op->Release(); return E_POINTER; }
+                return S_OK;
             }
             refs.hold(opened, [](void *x) { tt::com_release_safe(static_cast<IRandomAccessStream_ *>(x)); });
             auto *wrapped = RasWithContentTypeObj::create(opened, *fetched_ct);
@@ -1428,7 +1440,8 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
             refs.undo(opened);
             auto *res_op = new (std::nothrow) CompletedOpenReadOp(wrapped);
             if (!res_op) return E_OUTOFMEMORY;
-            if (!tt_poke(op, static_cast<IAsyncOpRasWithCT_ *>(res_op))) { res_op->Release(); return E_POINTER; }
+            IAsyncOpRasWithCT_ *out_op = res_op;
+            if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res_op->Release(); return E_POINTER; }
             return S_OK;
         } else {
             return E_FAIL;
@@ -1439,7 +1452,8 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
         refs.undo(opened);
         auto *res_op = new (std::nothrow) CompletedOpenReadOp(wrapped);
         if (!res_op) return E_OUTOFMEMORY;
-        if (!tt_poke(op, static_cast<IAsyncOpRasWithCT_ *>(res_op))) {
+        IAsyncOpRasWithCT_ *out_op = res_op;
+        if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) {
             res_op->Release();
             return E_POINTER;
         }
@@ -1538,7 +1552,8 @@ struct RasRefFactory final : tt::IActivationFactory {
             std::u16string ct = ws_content_type_for_path(path);
             auto *obj = new (std::nothrow) RandomAccessStreamRefObj(std::move(path), std::move(ct));
             if (!obj) return E_OUTOFMEMORY;
-            if (!tt_poke(out, static_cast<IRandomAccessStreamReference_ *>(obj))) { obj->Release(); return E_POINTER; }
+            IRandomAccessStreamReference_ *out_ref = obj;
+            if (!tt_probe_poke_copy(out, &out_ref, sizeof(out_ref))) { obj->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI CreateFromUri(tt::IInspectable *uri, IRandomAccessStreamReference_ **out) override
@@ -1588,7 +1603,8 @@ struct RasRefFactory final : tt::IActivationFactory {
                                                                   hr_from_win32(50 /* ERROR_NOT_SUPPORTED */));
             }
             if (!obj) return E_OUTOFMEMORY;
-            if (!tt_poke(out, static_cast<IRandomAccessStreamReference_ *>(obj))) { obj->Release(); return E_POINTER; }
+            IRandomAccessStreamReference_ *out_ref = obj;
+            if (!tt_probe_poke_copy(out, &out_ref, sizeof(out_ref))) { obj->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI CreateFromStream(IRandomAccessStream_ *stream, IRandomAccessStreamReference_ **out) override
@@ -1596,12 +1612,12 @@ struct RasRefFactory final : tt::IActivationFactory {
             /* Win11 26100 (run18/p27_sweep269:58-63, W19-82): zero *out first (faults on NULL/bad out),
              * NULL stream -> E_POINTER, unreadable stream -> C0000005, non-IRandomAccessStream -> E_NOINTERFACE. */
             IRandomAccessStreamReference_ *zero = nullptr;
-            tt_guest_write(out, &zero, sizeof(zero));
+            while (__builtin_expect(!tt_probe_poke_copy(out, &zero, sizeof(zero)), 0)) tt_raise_guest_fault(true);
             if (!stream) return E_POINTER;
             void *vtbl = nullptr;
-            tt_guest_read(&vtbl, stream, sizeof(vtbl));
+            while (__builtin_expect(!tt_probe_peek_copy(&vtbl, stream, sizeof(vtbl)), 0)) tt_raise_guest_fault(false);
             void *qi_fn = nullptr;
-            tt_guest_read(&qi_fn, vtbl, sizeof(qi_fn));
+            while (__builtin_expect(!tt_probe_peek_copy(&qi_fn, vtbl, sizeof(qi_fn)), 0)) tt_raise_guest_fault(false);
             if (!tt_code_callable(qi_fn)) tt_raise_av(false, qi_fn);
             IRandomAccessStream_ *ras = nullptr;
             HRESULT hr = E_NOINTERFACE;
@@ -1611,9 +1627,11 @@ struct RasRefFactory final : tt::IActivationFactory {
             if (!ras) return E_NOINTERFACE;
             auto *obj = new (std::nothrow) RandomAccessStreamRefObj(ras, u"application/octet-stream");
             if (!obj) { tt::com_release_safe(ras); return E_OUTOFMEMORY; }
-            if (!tt_poke_copy(out, &obj, sizeof(obj))) {
+            IRandomAccessStreamReference_ *out_ref = obj;
+            if (!tt_probe_poke_copy(out, &out_ref, sizeof(out_ref))) {
                 obj->Release();
                 tt_raise_guest_fault(true);
+                return E_POINTER;
             }
             return S_OK;
         }
@@ -2088,7 +2106,7 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
         } else {
             tt::IInspectable *elem = items[i];
             if (elem) { tt::AppCall app; elem->AddRef(); }
-            if (!tt_poke(cur, elem)) {
+            if (!tt_probe_poke_copy(cur, &elem, sizeof(elem))) {
                 if (elem) { tt::AppCall app; elem->Release(); }
                 hr = E_POINTER;
             }
@@ -2184,7 +2202,7 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
         tt::IInspectable *elem = items[index];
         if (elem) { tt::AppCall app; elem->AddRef(); }
         HRESULT hr = S_OK;
-        if (!tt_poke(item, elem)) {
+        if (!tt_probe_poke_copy(item, &elem, sizeof(elem))) {
             if (elem) { tt::AppCall app; elem->Release(); }
             hr = E_POINTER;
         }
@@ -2409,7 +2427,7 @@ struct StorageItemObj final : IStorageItem_ws {
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageStreamTransaction>");
             if (tx) tx->Release();
             if (!res) return E_OUTOFMEMORY;
-            if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+            { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
             return S_OK;
         }
         HRESULT copy_or_move(IStorageFolder_ws *dst, HSTRING newName, int32_t option, bool is_move, tt::IInspectable **op)
@@ -2448,7 +2466,7 @@ struct StorageItemObj final : IStorageItem_ws {
                 }
                 auto *res = new (std::nothrow) CompletedWsAsyncAction(hr);
                 if (!res) return E_OUTOFMEMORY;
-                if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+                { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
                 return S_OK;
             }
             auto cp = tt_copy_file_over;
@@ -2465,14 +2483,14 @@ struct StorageItemObj final : IStorageItem_ws {
                     u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
                 nf->Release();
                 if (!res) return E_OUTOFMEMORY;
-                if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+                { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
                 return S_OK;
             }
             DWORD e = tt_get_last_error();
             auto *res = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 2), IID_IAsyncOp_StorageFile_ws,
                 u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
             if (!res) return E_OUTOFMEMORY;
-            if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+            { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
             return S_OK;
         }
         HRESULT WINAPI CopyOverloadDefaultNameAndOptions(IStorageFolder_ws *dst, tt::IInspectable **op) override { return copy_or_move(dst, nullptr, 2, false, op); }
@@ -2493,7 +2511,7 @@ struct StorageItemObj final : IStorageItem_ws {
                 ? S_OK : hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
             auto *res = new (std::nothrow) CompletedWsAsyncAction(hr);
             if (!res) return E_OUTOFMEMORY;
-            if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+            { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
             return S_OK;
         }
         HRESULT WINAPI MoveOverloadDefaultNameAndOptions(IStorageFolder_ws *dst, tt::IInspectable **op) override { return copy_or_move(dst, nullptr, 2, true, op); }
@@ -2521,7 +2539,7 @@ struct StorageItemObj final : IStorageItem_ws {
             }
             auto *res = new (std::nothrow) CompletedWsAsyncAction(hr);
             if (!res) return E_OUTOFMEMORY;
-            if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+            { tt::IInspectable *out_op = res; if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; } }
             return S_OK;
         }
     };
@@ -3411,9 +3429,10 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
             items->push_back(si);
         }
         ULONG got = (ULONG)items->size();
-        if (got && !tt_poke_copy(rgelt, items->data(), (size_t)got * sizeof(*rgelt))) return E_POINTER;
-        if (pceltFetched && !tt_poke(pceltFetched, got)) {
-            if (got) tt_poke_zero(rgelt, (size_t)got * sizeof(*rgelt));
+        if (got && !tt_probe_poke_copy(rgelt, items->data(), (size_t)got * sizeof(*rgelt))) return E_POINTER;
+        if (pceltFetched && !tt_probe_poke_copy(pceltFetched, &got, sizeof(got))) {
+            IShellItem_ws *z = nullptr;
+            for (ULONG i = 0; i < got; i++) (void)tt_probe_poke_copy(&rgelt[i], &z, sizeof(z));
             return E_POINTER;
         }
         for (ULONG i = 0; i < got; i++) refs.give((*items)[i]);
@@ -3445,7 +3464,8 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
             if (!tt_probe_com_slots(cl, { 1, 2 }, false)) { tt::com_release_safe(cl); return E_FAIL; }
             auto *obj = new (std::nothrow) EnumShellItemsObj(cl);
             if (!obj) { tt::com_release_safe(cl); return E_OUTOFMEMORY; }
-            if (!tt_poke(ppenum, static_cast<IEnumShellItems_ws *>(obj))) { obj->Release(); return E_POINTER; }
+            IEnumShellItems_ws *out_enum = obj;
+            if (!tt_probe_poke_copy(ppenum, &out_enum, sizeof(out_enum))) { obj->Release(); return E_POINTER; }
             return S_OK;
         }
         return E_FAIL;
@@ -3901,7 +3921,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
                     u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
                 if (!res) return E_OUTOFMEMORY;
                 tt::IInspectable *out_op = res;
-                if (!tt_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
+                if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
                 return S_OK;
             }
             if (!resolve_app_uri(raw, win_path)) return E_INVALIDARG;
@@ -3931,7 +3951,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
                     u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
                 if (!res) return E_OUTOFMEMORY;
                 tt::IInspectable *out_op = res;
-                if (!tt_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
+                if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
                 return S_OK;
             }
             if (!tt::com_addref_safe(dataRequested)) return E_INVALIDARG;
@@ -3943,7 +3963,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
             sf->Release();
             if (!res) return E_OUTOFMEMORY;
             tt::IInspectable *out_op = res;
-            if (!tt_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
+            if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI ReplaceWithStreamedFileAsync(IStorageFile_ws *fileToReplace, tt::IUnknown *dataRequested, tt::IInspectable *, tt::IInspectable **op) override
@@ -3961,7 +3981,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
                     u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>");
                 if (!res) return E_OUTOFMEMORY;
                 tt::IInspectable *out_op = res;
-                if (!tt_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
+                if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
                 return S_OK;
             }
             if (!tt::com_addref_safe(dataRequested)) return E_INVALIDARG;
@@ -3973,7 +3993,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
             sf->Release();
             if (!res) return E_OUTOFMEMORY;
             tt::IInspectable *out_op = res;
-            if (!tt_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
+            if (!tt_probe_poke_copy(op, &out_op, sizeof(out_op))) { res->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI CreateStreamedFileFromUriAsync(HSTRING displayName, IUriRuntimeClass_ws *uri, tt::IInspectable *, tt::IInspectable **op) override
