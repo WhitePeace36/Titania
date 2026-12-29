@@ -1568,12 +1568,13 @@ public:
         auto *staged = new (std::nothrow) std::vector<tt::IInspectable *>();
         if (!staged) return E_OUTOFMEMORY;
         refs.hold(staged, [](void *p) { delete static_cast<std::vector<tt::IInspectable *> *>(p); });
-        size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0u;
+        const size_t base = idx_ < items_.size() ? idx_ : items_.size();
+        const size_t avail = items_.size() - base;
         uint32_t want = (uint32_t)((size_t)cap < avail ? (size_t)cap : avail);
         if (!tt::try_vec_grow(*staged, want)) return E_OUTOFMEMORY;
         uint32_t n = 0;
         for (; n < want; n++) {
-            tt::IInspectable *el = items_[idx_ + n];
+            tt::IInspectable *el = items_[base + n];
             if (el) {
                 { tt::AppCall app; el->AddRef(); }
                 refs.hold(el, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
@@ -1586,7 +1587,7 @@ public:
             wr_poke(actual, 0u);
             return E_POINTER;
         }
-        idx_ += n;
+        idx_ = (base + n <= items_.size()) ? (base + n) : items_.size();
         for (tt::IInspectable *el : *staged) if (el) refs.give(el);
         return S_OK;
     }
