@@ -587,11 +587,23 @@ struct Node {
     bool raw = false;             /* below a colour management effect: bitmaps keep their own encoding, it converts */
     bool leaf() const { return !e; }
 };
+struct PinRef {
+    tt::IUnknown *ref_obj = nullptr;
+    PinRef() = default;
+    explicit PinRef(tt::IUnknown *r) : ref_obj(r) {}
+    PinRef(PinRef &&o) noexcept : ref_obj(o.ref_obj) { o.ref_obj = nullptr; }
+    PinRef &operator=(PinRef &&o) noexcept
+    {
+        if (this != &o) { if (ref_obj) pin_release(ref_obj); ref_obj = o.ref_obj; o.ref_obj = nullptr; }
+        return *this;
+    }
+    ~PinRef() { if (ref_obj) pin_release(ref_obj); }
+    PinRef(const PinRef &) = delete;
+    PinRef &operator=(const PinRef &) = delete;
+};
 struct Graph {
     std::vector<Node> nodes;      /* inputs before their users: the output is the last one */
-    std::vector<Pin<Effect>> fx_pins;
-    std::vector<Pin<Bitmap>> bmp_pins;
-    std::vector<Pin<CommandList>> list_pins;
+    std::vector<PinRef> pins;
     HRESULT build(Effect *root, Device *dev, std::vector<Override> *given = nullptr)
     {
         /* with a stack of its own: graphs can be deeper than the thread's */
@@ -652,11 +664,11 @@ struct Graph {
                 if (it->second < 0) return D2DERR_CYCLIC_GRAPH;
                 s.in.push_back(it->second);
             } else if (child) {
-                fx_pins.push_back(std::move(child_pin));
+                pins.emplace_back(child_pin.detach_ref());
                 hr = enter(child, raw);
             } else {
-                if (bpin) bmp_pins.push_back(std::move(bpin));
-                if (lpin) list_pins.push_back(std::move(lpin));
+                if (bpin) pins.emplace_back(bpin.detach_ref());
+                if (lpin) pins.emplace_back(lpin.detach_ref());
                 n.raw = raw;
                 if (HRESULT bad = domain(n.bmp ? n.bmp->dev : n.list->dev)) return bad;
                 if (n.list) hr = n.list->usable();
@@ -1260,14 +1272,19 @@ struct Renderer {
         }
         if (ext == FX_EXT_BITMAP_SOURCE) {
             Bitmap *tmp = ext_bitmap_source_pin(e);
-            if (tmp && tmp->w && tmp->h) {
-                EffectResult src_res = { tmp, false, 0, 0, 1.0 / fmax(fabs((double)e.f(1)[0]) * h.sx(), 1e-6), 1.0 / fmax(fabs((double)e.f(1)[1]) * h.sy(), 1e-6) };
-                coords(o, src_res, Hom(), fx.a, true);
-                pass(o, dev->ps_fx, fx, &src_res, dev->sampler(e.u(2) != 0, 0, 0));
-                tmp->Release();
-                return;
+            if (tmp) {
+                tt::UnwindUndo tmp_u(static_cast<ID2D1Bitmap1 *>(tmp), pin_release_v);
+                if (tmp->w && tmp->h) {
+                    EffectResult src_res = { tmp, false, 0, 0, 1.0 / fmax(fabs((double)e.f(1)[0]) * h.sx(), 1e-6), 1.0 / fmax(fabs((double)e.f(1)[1]) * h.sy(), 1e-6) };
+                    coords(o, src_res, Hom(), fx.a, true);
+                    pass(o, dev->ps_fx, fx, &src_res, dev->sampler(e.u(2) != 0, 0, 0));
+                    tmp_u.end();
+                    pin_release(static_cast<ID2D1Bitmap1 *>(tmp));
+                    return;
+                }
+                tmp_u.end();
+                pin_release(static_cast<ID2D1Bitmap1 *>(tmp));
             }
-            if (tmp) tmp->Release();
         }
         UINT32 ow = o.b->w, oh = o.b->h;
         size_t out_n = 0;
@@ -1851,12 +1868,12 @@ HRESULT effect_render(EffectHost &h, Effect *e, const D2D1_RECT_F &region, Effec
 HRESULT effect_required(const EffectHost &h, Effect *e, const D2D1_RECT_F &region, const EffectInput *in, D2D1_RECT_F *out, UINT32 n)
 {
     std::vector<Override> given;
-    std::vector<Pin<Effect>> given_pins;
+    std::vector<PinRef> given_pins;
     for (UINT32 i = 0; i < n; i++) {
         auto t = effect_of(in[i].effect);
         if (!t || in[i].index >= t->inputs.size()) return E_INVALIDARG;
         given.push_back({ t.get(), in[i].index, to_pixels(h, in[i].rect), -1 });
-        given_pins.push_back(std::move(t));
+        given_pins.emplace_back(t.detach_ref());
     }
     Graph g;
     HRESULT hr = g.build(e, h.dev, &given);

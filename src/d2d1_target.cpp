@@ -455,24 +455,19 @@ struct RT {
         memset(&p, 0, sizeof p);
         *srv = nullptr; *samp = nullptr;
         if (for_op) set_op_own(nullptr); else set_srv_own(nullptr);
-        auto c_pin = brush_core(b);
-        if (!c_pin) { set_error(E_INVALIDARG); return false; }
-        BrushCore *c = c_pin.get();
-        tt::IUnknown *c_ref = c_pin.ref_obj;
-        c_pin.detach();
-        tt::UnwindUndo c_u(c_ref, pin_release_v);
-        auto done = [&](bool ok) { c_u.end(); pin_release(c_ref); return ok; };
-        if (c->factory != factory) { set_error(D2DERR_WRONG_FACTORY); return done(false); }
+        auto c = brush_core(b);
+        if (!c) { set_error(E_INVALIDARG); return false; }
+        if (c->factory != factory) { set_error(D2DERR_WRONG_FACTORY); return false; }
         p.misc[0] = std::clamp(c->opacity, 0.f, 1.f);
         Mat m = mul(c->xf, space ? dev_xf_for(*space) : dev_xf()), inv;
         switch (c->kind) {
         case BR_SOLID: {
             float a = c->color.a;
             p.color[0] = c->color.r * a; p.color[1] = c->color.g * a; p.color[2] = c->color.b * a; p.color[3] = a;
-            return done(true);
+            return true;
         }
         case BR_LINEAR: {
-            if (!invert(m, &inv)) return done(false);
+            if (!invert(m, &inv)) return false;
             float dx = c->p1.x - c->p0.x, dy = c->p1.y - c->p0.y, L2 = dx * dx + dy * dy;
             if (L2 > 0) {
                 p.m0[0] = (inv._11 * dx + inv._12 * dy) / L2;
@@ -484,10 +479,10 @@ struct RT {
             *srv = c->stops->srv_for(dev);
             *samp = dev->sampler(true, 0, 0);
             if (*srv) { if (for_op) set_op_own(c->stops); else set_srv_own(c->stops); }
-            return done(*srv != nullptr);
+            return *srv != nullptr;
         }
         case BR_RADIAL: {
-            if (!invert(m, &inv) || c->rx == 0 || c->ry == 0) return done(false);
+            if (!invert(m, &inv) || c->rx == 0 || c->ry == 0) return false;
             float rx = c->rx, ry = c->ry;
             p.m0[0] = inv._11 / rx; p.m0[1] = inv._21 / rx; p.m0[2] = (inv._31 - c->p0.x) / rx;
             p.m1[0] = inv._12 / ry; p.m1[1] = inv._22 / ry; p.m1[2] = (inv._32 - c->p0.y) / ry;
@@ -500,28 +495,20 @@ struct RT {
             *srv = c->stops->srv_for(dev);
             *samp = dev->sampler(true, 0, 0);
             if (*srv) { if (for_op) set_op_own(c->stops); else set_srv_own(c->stops); }
-            return done(*srv != nullptr);
+            return *srv != nullptr;
         }
-        case BR_BITMAP: return done(bitmap_brush(c, c->bmp, m, p, srv, samp, for_op));
+        case BR_BITMAP: return bitmap_brush(c.get(), c->bmp, m, p, srv, samp, for_op);
         case BR_IMAGE: {
-            auto bm_pin = bitmap_of(c->img, factory);
-            if (bm_pin && c->src.left == 0 && c->src.top == 0 && c->src.right == bm_pin->w * 96.f / bm_pin->dpix && c->src.bottom == bm_pin->h * 96.f / bm_pin->dpiy) {
-                Bitmap *bm = bm_pin.get();
-                tt::IUnknown *bm_ref = bm_pin.ref_obj;
-                bm_pin.detach();
-                tt::UnwindUndo bm_u(bm_ref, pin_release_v);
-                bool ok = bitmap_brush(c, bm, m, p, srv, samp, for_op);
-                bm_u.end();
-                pin_release(bm_ref);
-                return done(ok);
-            }
-            bm_pin.reset();
+            auto bm = bitmap_of(c->img, factory);
+            if (bm && c->src.left == 0 && c->src.top == 0 && c->src.right == bm->w * 96.f / bm->dpix && c->src.bottom == bm->h * 96.f / bm->dpiy)
+                return bitmap_brush(c.get(), bm.get(), m, p, srv, samp, for_op);
+            bm.reset();
             Mat t;
             Bitmap *tile = image_tile(*c, m, &t, space);
-            return done(tile && bitmap_brush(c, tile, mul(t, m), p, srv, samp, for_op));
+            return tile && bitmap_brush(c.get(), tile, mul(t, m), p, srv, samp, for_op);
         }
         }
-        return done(false);
+        return false;
     }
     /* m: the bitmap's DIPs to device pixels */
     bool bitmap_brush(const BrushCore *c, Bitmap *bm, const Mat &m, Params &p, void **srv, void **samp, bool for_op = false)
@@ -562,13 +549,23 @@ struct RT {
         if (!opacity) set_error(E_FAIL);
         return opacity;
     }
+    struct MaskBox {
+        Mask *m;
+        tt::UnwindUndo u;
+        __attribute__((always_inline)) MaskBox() : m(new (std::nothrow) Mask()),
+            u(m, [](void *p) { delete static_cast<Mask *>(p); }) {}
+        __attribute__((always_inline)) ~MaskBox() { u.end(); delete m; }
+        MaskBox(const MaskBox &) = delete;
+        MaskBox &operator=(const MaskBox &) = delete;
+    };
     void fill_polys(const std::vector<Poly> &polys, bool nonzero, bool aliased, Params &p, void *srv, void *samp)
     {
         ClipInfo ci;
         if (!clip_info(ci, false)) return;
-        Mask m;
-        if (!rasterize(polys, nonzero, ci.sc, aliased, m)) return;
-        draw_mask(p, srv, samp, ci, m);
+        MaskBox mb;
+        if (!mb.m) { set_error(E_OUTOFMEMORY); return; }
+        if (!rasterize(polys, nonzero, ci.sc, aliased, *mb.m)) return;
+        draw_mask(p, srv, samp, ci, *mb.m);
     }
     void fill_path(const Path &path, ID2D1Brush *b, bool aliased, ID2D1Brush *opacity_brush = nullptr)
     {
@@ -800,19 +797,28 @@ struct RT {
         dev->lru.splice(dev->lru.end(), dev->lru, it->second.pos);
         return draw_slot(it->second, ix, iy, b, opacity_brush);
     }
-    bool draw_slot(MaskSlot &sl, float ix, float iy, ID2D1Brush *b, ID2D1Brush *opacity_brush)
+    bool draw_slot(MaskSlot sl, float ix, float iy, ID2D1Brush *b, ID2D1Brush *opacity_brush)
     {
         if (sl.empty) return true;
+        dev->tiles++;
+        tt::UnwindUndo tile_u(this, [](void *p) {
+            auto *rt = static_cast<RT *>(p);
+            FLock l(rt->factory);
+            rt->dev->tiles--;
+            rt->opacity = false;
+        });
+        auto done = [&]() { tile_u.end(); dev->tiles--; };
         Params p; void *srv, *samp;
-        if (!setup_brush(b, p, &srv, &samp)) return true;
+        if (!setup_brush(b, p, &srv, &samp)) { done(); return true; }
         ClipInfo ci;
-        if (!clip_info(ci, false)) return true;
-        if (opacity_brush && !setup_opacity(opacity_brush, p)) return true;
+        if (!clip_info(ci, false)) { done(); return true; }
+        if (opacity_brush && !setup_opacity(opacity_brush, p)) { done(); return true; }
         int x = (int)ix + sl.x0, y = (int)iy + sl.y0;
         p.mode[1] = 1;
         p.vp[2] = (float)x; p.vp[3] = (float)y;
         draw_quad(p, srv, samp, ci, { x, y, x + sl.w, y + sl.h }, sl.srv);
         opacity = false;
+        done();
         return true;
     }
     /* tint: a colour the pixels are multiplied with (sprites) */
@@ -821,15 +827,10 @@ struct RT {
         Params p; D2D1_RECT_F d; Pin<Bitmap> bm_pin;
         if (!can_draw() || !setup_bitmap(bmp, dst, src, p, &d, &bm_pin)) return;
         Bitmap *bm = bm_pin.get();
-        tt::IUnknown *bm_ref = bm_pin.ref_obj;
-        bm_pin.detach();
-        tt::UnwindUndo bm_u(bm_ref, pin_release_v);
         p.misc[0] = std::clamp(alpha, 0.f, 1.f);
         if (tint) { p.grad[0] = 1 - tint->r * tint->a; p.grad[1] = 1 - tint->g * tint->a; p.grad[2] = 1 - tint->b * tint->a; p.grad[3] = 1 - tint->a; }
         set_srv_own(bm);
         fill_rect_params(d, p, bm->srv, dev->sampler(linear, 0, 0));
-        bm_u.end();
-        pin_release(bm_ref);
     }
     /* the bitmap's src rectangle stretched to dst (NULL: all of it, at its size) as a brush; false: nothing to draw */
     bool setup_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, const D2D1_RECT_F *src, Params &p, D2D1_RECT_F *out, Pin<Bitmap> *obm)
@@ -875,16 +876,11 @@ struct RT {
         Params p; void *srv, *samp; D2D1_RECT_F d; Pin<Bitmap> bm_pin;
         if (!setup_brush(b, p, &srv, &samp) || !setup_bitmap(mask, dst, src, op, &d, &bm_pin)) return;
         Bitmap *bm = bm_pin.get();
-        tt::IUnknown *bm_ref = bm_pin.ref_obj;
-        bm_pin.detach();
-        tt::UnwindUndo bm_u(bm_ref, pin_release_v);
         op_srv = bm->srv;
         set_op_own(bm);
         op_samp = dev->sampler(true, 0, 0);
         if (use_opacity()) fill_rect_params(d, p, srv, samp);
         opacity = false;
-        bm_u.end();
-        pin_release(bm_ref);
     }
     /* a glyph's coverage in the atlas (rasterised on first use); false: it does not fit */
     bool glyph_slot(const GlyphKey &k, const Mat &m, GlyphSlot *out, bool *reset, bool *unlocked)
@@ -894,11 +890,13 @@ struct RT {
         *unlocked = true;
         PathSink *ps = path_sink_create();
         if (!ps) { set_error(E_OUTOFMEMORY); return false; }
+        MaskBox mk_box;
+        if (!mk_box.m) { path_sink_release(ps); set_error(E_OUTOFMEMORY); return false; }
+        Mask &mk = *mk_box.m;
         IDWriteFontFace *face = (IDWriteFontFace *)k.face;
         bool had_face = std::find(dev->faces.begin(), dev->faces.end(), (tt::IUnknown *)face) != dev->faces.end();
         bool took_ref = false, addref_failed = false;
         HRESULT hr = S_OK;
-        Mask mk;
         bool have_mask = false, too_big = false;
         {
             FUnlock u(factory);
@@ -906,13 +904,15 @@ struct RT {
             crefs.hold(ps, [](void *x) { path_sink_release((PathSink *)x); });
             { tt::AppCall ac; hr = face->GetGlyphRunOutline(k.em, &k.glyph, nullptr, nullptr, 1, FALSE, FALSE, path_sink_iface(ps)); }
             if (SUCCEEDED(hr)) {
-                std::vector<Poly> polys;
-                Mat g = { m._11, m._12, m._21, m._22, (k.sub & 3) * 0.25f, (k.sub >> 2) * 0.25f };
-                flatten(path_sink_path(ps), g, 0.1f, polys, false);
-                IRect all = { -4096, -4096, 4096, 4096 };
-                if (rasterize(polys, path_sink_path(ps).fill_mode == D2D1_FILL_MODE_WINDING, all, k.flags & 1, mk)) {
-                    if (mk.w > 512 || mk.h > 512) too_big = true;
-                    else have_mask = true;
+                {
+                    std::vector<Poly> polys;
+                    Mat g = { m._11, m._12, m._21, m._22, (k.sub & 3) * 0.25f, (k.sub >> 2) * 0.25f };
+                    flatten(path_sink_path(ps), g, 0.1f, polys, false);
+                    IRect all = { -4096, -4096, 4096, 4096 };
+                    if (rasterize(polys, path_sink_path(ps).fill_mode == D2D1_FILL_MODE_WINDING, all, k.flags & 1, mk)) {
+                        if (mk.w > 512 || mk.h > 512) too_big = true;
+                        else have_mask = true;
+                    }
                 }
                 if (!too_big && !had_face) {
                     if (tt::com_addref_safe(face)) took_ref = true;
@@ -1634,20 +1634,15 @@ void RT::begin_draw()
                     if (tt_probe_com_iface(lk, 3, true)) { tt::AppCall ac; lk->Release(); }
                     return;
                 }
-                wic_lock = lk;
-                lk_u.end();
                 hr = wic_lock_fits(width(), height(), stride, size, data);
                 if (SUCCEEDED(hr) && target->tex) {
                     if (!tt_mem_readable(data, size)) set_error(E_INVALIDARG);
                     else {
                         Bitmap *tgt = target;
                         tgt->AddRef();
-                        tt::UnwindUndo tgt_u(static_cast<ID2D1Bitmap1 *>(tgt), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+                        tt::UnwindUndo tgt_u(static_cast<ID2D1Bitmap1 *>(tgt), [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Bitmap1 *>(p)->Release(); });
                         {
                             FUnlock unl(factory);
-                            tt::CallRefs lrefs;
-                            { tt::AppCall ac; lk->AddRef(); }
-                            lrefs.hold(lk, [](void *p) { if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; static_cast<IWICBitmapLock_ *>(p)->Release(); } });
                             OwnCtxLock cl(dev);
                             d3d::update(dev->ctx, tgt->tex, nullptr, data, stride);
                         }
@@ -1656,6 +1651,20 @@ void RT::begin_draw()
                     }
                 }
                 else if (FAILED(hr)) set_error(hr);
+                if (wic_lock) {
+                    IWICBitmapLock_ *old = wic_lock;
+                    wic_lock = nullptr;
+                    FUnlock u(factory);
+                    if (tt_probe_com_iface(old, 3, true)) { tt::AppCall ac; old->Release(); }
+                }
+                if (!drawing || !target || !target->wic_target || (INT)width() != r.Width || (INT)height() != r.Height) {
+                    lk_u.end();
+                    FUnlock u(factory);
+                    if (tt_probe_com_iface(lk, 3, true)) { tt::AppCall ac; lk->Release(); }
+                    return;
+                }
+                wic_lock = lk;
+                lk_u.end();
             } else {
                 set_error(FAILED(hr) ? hr : E_FAIL);
             }
@@ -1793,11 +1802,16 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
         *ppd = v;
         return S_OK;
     }
-    Pin<BrushCore> brush_of(tt::IUnknown *effect, ID2D1Brush **out)
+    __attribute__((always_inline)) Pin<BrushCore> brush_of(tt::IUnknown *effect, ID2D1Brush **out)
     {
-        auto c = live_pin<BrushCore>(effect, ObjKind::Brush);
-        *out = c ? static_cast<ID2D1Brush *>(c->self) : brush;
-        return c;
+        LiveEntry e{};
+        if (effect && live_pin_raw(effect, ObjKind::Brush, &e)) {
+            auto *c = static_cast<BrushCore *>(e.obj);
+            *out = static_cast<ID2D1Brush *>(c->self);
+            return Pin<BrushCore>(c, e.ref_obj);
+        }
+        *out = brush;
+        return {};
     }
     HRESULT WINAPI DrawGlyphRun(void *, FLOAT x, FLOAT y, UINT32 measuring, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, tt::IUnknown *effect) override
     {
@@ -2071,7 +2085,7 @@ struct ComPin {
     tt::IUnknown *u;
     tt::UnwindUndo undo;
     __attribute__((always_inline)) explicit ComPin(tt::IUnknown *x = nullptr)
-        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
+        : u(x), undo(x, [](void *p) { if (p && !tt_unwind_ending) ((tt::IUnknown *)p)->Release(); })
     { if (u) u->AddRef(); }
     __attribute__((always_inline)) void pin(tt::IUnknown *x) { u = x; if (u) { u->AddRef(); undo.held(u); } }
     __attribute__((always_inline)) ~ComPin() { undo.end(); if (u) u->Release(); }
@@ -2118,11 +2132,11 @@ HRESULT bitmap_from_wic(Device *d, IWICBitmapSource_ *src, const D2D1_PIXEL_FORM
     *out = bm;
     return hr;
 }
-static Pin<GradientStops> stops_of(ID2D1GradientStopCollection *g)
+static inline __attribute__((always_inline)) Pin<GradientStops> stops_of(ID2D1GradientStopCollection *g)
 {
     return live_pin<GradientStops>(g, ObjKind::GradientStops);
 }
-static Pin<RT> rt_of(tt::IUnknown *o)
+static inline __attribute__((always_inline)) Pin<RT> rt_of(tt::IUnknown *o)
 {
     return live_pin<RT>(o, ObjKind::RenderTarget);
 }
@@ -2169,7 +2183,14 @@ static HRESULT make_compatible_rt(RT *parent, const D2D1_SIZE_F *size, const D2D
 #define RECORD(call) do { if (__builtin_expect(r->list != nullptr, 0)) { r->record([&] { return r->list->call; }); return; } } while (0)
 template <class I> struct RTFront : I {
     RT *r = nullptr;
-    static Pin<BrushCore> pin_brush(ID2D1Brush *&b) { auto p = b ? brush_core(b) : Pin<BrushCore>{}; if (p) b = static_cast<ID2D1Brush *>(p->self); return p; }
+    static inline __attribute__((always_inline)) Pin<BrushCore> pin_brush(ID2D1Brush *&b)
+    {
+        LiveEntry e{};
+        if (!b || !live_pin_or_qi_raw(b, IID_ID2D1Brush, ObjKind::Brush, &e)) return {};
+        auto *c = static_cast<BrushCore *>(e.obj);
+        b = static_cast<ID2D1Brush *>(c->self);
+        return Pin<BrushCore>(c, e.ref_obj);
+    }
     /* Fault-safe non-clamped read (works for both guest and host-stack pointers) before taking FLock. */
     template <class T> static bool probe_opt(const T *p, T &v, const T *&out_p)
     {
@@ -3761,23 +3782,31 @@ template <class I> struct DCFront : RTFront<I> {
         RTL;
         RECORD(ink(ink, b, style));
         if (!r->can_draw()) return;
-        std::vector<Poly> polys;
-        HRESULT hr = ink_polys(ink, style, r->factory, r->dev_xf(), 0.2f, &polys);
+        tt::BoxVec<Poly> polys;
+        if (!polys.v) { r->set_error(E_OUTOFMEMORY); return; }
+        HRESULT hr = ink_polys(ink, style, r->factory, r->dev_xf(), 0.2f, polys.v);
         if (FAILED(hr)) { r->set_error(hr); return; }
         Params p; void *srv, *samp;
-        if (r->setup_brush(b, p, &srv, &samp)) r->fill_polys(polys, true, r->aa == D2D1_ANTIALIAS_MODE_ALIASED, p, srv, samp);
+        if (r->setup_brush(b, p, &srv, &samp)) r->fill_polys(*polys.v, true, r->aa == D2D1_ANTIALIAS_MODE_ALIASED, p, srv, samp);
     }
     void WINAPI DrawGradientMesh(tt::IUnknown *mesh) override
     {
         ComPin self_pin(r->self);
-        tt::ComPtr<tt::IUnknown> pin;
+        ComPin mesh_pin;
         RTL;
         RECORD(gradient_mesh(mesh));
         if (!r->can_draw()) return;
         const D2D1_GRADIENT_MESH_PATCH *ps = nullptr;
         UINT32 n = 0;
-        HRESULT hr = gradient_mesh_patches(mesh, r->dev, &ps, &n, &pin);
-        if (FAILED(hr)) { r->set_error(hr); return; }
+        {
+            tt::ComPtr<tt::IUnknown> pin;
+            HRESULT hr = gradient_mesh_patches(mesh, r->dev, &ps, &n, &pin);
+            if (FAILED(hr)) { r->set_error(hr); return; }
+            if (pin) mesh_pin.pin(pin.get());
+        }
+        tt::BoxVec<Poly> polys;
+        if (!polys.v || !tt::try_vec_grow(*polys.v, 1)) { r->set_error(E_OUTOFMEMORY); return; }
+        polys.v->resize(1);
         Mat m = r->dev_xf();
         auto eval_pt = [](const D2D1_POINT_2F cp[16], float u, float v) -> Pt {
             float bu[4] = { (1 - u) * (1 - u) * (1 - u), 3 * u * (1 - u) * (1 - u), 3 * u * u * (1 - u), u * u * u };
@@ -3803,10 +3832,9 @@ template <class I> struct DCFront : RTFront<I> {
                     Params par = {};
                     par.misc[0] = 1.0f;
                     par.color[0] = cr * ca; par.color[1] = cg * ca; par.color[2] = cb * ca; par.color[3] = ca;
-                    std::vector<Poly> polys(1);
-                    polys[0].p = { apply(m, eval_pt(cp, u0, v0)), apply(m, eval_pt(cp, u1, v0)),
-                                   apply(m, eval_pt(cp, u1, v1)), apply(m, eval_pt(cp, u0, v1)) };
-                    r->fill_polys(polys, false, r->aa == D2D1_ANTIALIAS_MODE_ALIASED, par, nullptr, nullptr);
+                    (*polys.v)[0].p = { apply(m, eval_pt(cp, u0, v0)), apply(m, eval_pt(cp, u1, v0)),
+                                        apply(m, eval_pt(cp, u1, v1)), apply(m, eval_pt(cp, u0, v1)) };
+                    r->fill_polys(*polys.v, false, r->aa == D2D1_ANTIALIAS_MODE_ALIASED, par, nullptr, nullptr);
                 }
             }
         }
@@ -4709,6 +4737,7 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw, const BrushSpace *s
     dev->tiles++;
     tt::UnwindUndo tile_undo(&s, [](void *p) {
         RT *st = (RT *)p;
+        FLock l(st->factory);
         st->dev->tiles--;
         st->drawing = false;
         st->set_target(nullptr);

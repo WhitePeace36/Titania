@@ -15,6 +15,8 @@
 #include "titania.h"
 #include "com.h"
 #include "util/code_ptr.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <math.h>
 #include <vector>
 
@@ -475,35 +477,71 @@ inline void live_reg_obj(const void *iface, void *obj, RefT *ref_obj, ObjKind ki
         kind,
     });
 }
+static inline void pin_release_v(void *p) { if (p && !tt_unwind_ending) pin_release(static_cast<tt::IUnknown *>(p)); }
 template <class T> struct Pin {
     T *p = nullptr;
     tt::IUnknown *ref_obj = nullptr;
-    Pin() = default;
-    Pin(T *ptr, tt::IUnknown *ro) : p(ptr), ref_obj(ro) {}
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) Pin() : undo(nullptr, pin_release_v) {}
+    __attribute__((always_inline)) Pin(T *ptr, tt::IUnknown *ro) : p(ptr), ref_obj(ro), undo(ro, pin_release_v) {}
     Pin(const Pin &) = delete;
     Pin &operator=(const Pin &) = delete;
-    Pin(Pin &&o) noexcept : p(o.p), ref_obj(o.ref_obj) { o.p = nullptr; o.ref_obj = nullptr; }
-    Pin &operator=(Pin &&o) noexcept
+    __attribute__((always_inline)) Pin(Pin &&o) noexcept : p(o.p), ref_obj(o.ref_obj), undo(o.ref_obj, pin_release_v)
     {
-        if (this != &o) { reset(); p = o.p; ref_obj = o.ref_obj; o.p = nullptr; o.ref_obj = nullptr; }
+        o.undo.held(nullptr);
+        o.p = nullptr;
+        o.ref_obj = nullptr;
+    }
+    __attribute__((always_inline)) Pin &operator=(Pin &&o) noexcept
+    {
+        if (this != &o) {
+            reset();
+            p = o.p;
+            ref_obj = o.ref_obj;
+            undo.held(ref_obj);
+            o.undo.held(nullptr);
+            o.p = nullptr;
+            o.ref_obj = nullptr;
+        }
         return *this;
     }
-    ~Pin() { reset(); }
-    void reset() { if (ref_obj) pin_release(ref_obj); p = nullptr; ref_obj = nullptr; }
+    __attribute__((always_inline)) ~Pin() { reset(); }
+    __attribute__((always_inline)) void reset()
+    {
+        tt::IUnknown *ro = ref_obj;
+        p = nullptr;
+        ref_obj = nullptr;
+        undo.held(nullptr);
+        if (ro) pin_release(ro);
+    }
     T *get() const { return p; }
     T *operator->() const { return p; }
     T &operator*() const { return *p; }
     explicit operator bool() const { return p != nullptr; }
-    T *detach() { T *r = p; p = nullptr; ref_obj = nullptr; return r; }
+    __attribute__((always_inline)) T *detach()
+    {
+        T *r = p;
+        p = nullptr;
+        ref_obj = nullptr;
+        undo.held(nullptr);
+        return r;
+    }
+    __attribute__((always_inline)) tt::IUnknown *detach_ref()
+    {
+        tt::IUnknown *ro = ref_obj;
+        p = nullptr;
+        ref_obj = nullptr;
+        undo.held(nullptr);
+        return ro;
+    }
 };
-static inline void pin_release_v(void *p) { pin_release(static_cast<tt::IUnknown *>(p)); }
-template <class T> inline Pin<T> live_pin(const void *iface, ObjKind kind)
+template <class T> static inline __attribute__((always_inline)) Pin<T> live_pin(const void *iface, ObjKind kind)
 {
     LiveEntry e{};
     if (!iface || !live_pin_raw(iface, kind, &e)) return {};
     return Pin<T>(static_cast<T *>(e.obj), e.ref_obj);
 }
-template <class T> inline Pin<T> live_pin_or_qi(tt::IUnknown *u, const GUID &public_iid, ObjKind kind)
+template <class T> static inline __attribute__((always_inline)) Pin<T> live_pin_or_qi(tt::IUnknown *u, const GUID &public_iid, ObjKind kind)
 {
     LiveEntry e{};
     if (!u || !live_pin_or_qi_raw(u, public_iid, kind, &e)) return {};

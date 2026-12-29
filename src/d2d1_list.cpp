@@ -16,10 +16,6 @@
 
 namespace d2d {
 
-Pin<CommandList> list_of(ID2D1Image *img)
-{
-    return live_pin<CommandList>(img, ObjKind::CommandList);
-}
 CommandList::~CommandList()
 {
     live_unreg(static_cast<ID2D1CommandList *>(this));

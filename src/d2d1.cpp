@@ -54,7 +54,12 @@ void pin_release(tt::IUnknown *u)
 {
     if (!u) return;
     if (__builtin_expect(t_flock_factory != nullptr, 0)) {
-        t_flock_factory->dropped_faces.push_back(u);
+        if (tt::try_vec_grow(t_flock_factory->dropped_faces, t_flock_factory->dropped_faces.size() + 1)) {
+            t_flock_factory->dropped_faces.push_back(u);
+            return;
+        }
+        FUnlock unl(t_flock_factory);
+        u->Release();
         return;
     }
     u->Release();
@@ -84,17 +89,24 @@ ID2D1Factory *factory_iface(Factory *f) { return f; }
 
 HRESULT WINAPI Factory::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *out = nullptr; return E_POINTER; }
-    if (*piid == IID_ID2D1Multithread) {
+    GUID g;
+    if (!piid || !tt_peek_copy(&g, piid, sizeof g)) return E_POINTER;
+    if (g == IID_ID2D1Multithread) {
         auto *mt = new (std::nothrow) Multithread(this);
-        if (!mt) { *out = nullptr; return E_OUTOFMEMORY; }
-        *out = static_cast<ID2D1Multithread *>(mt);
+        if (!mt) return E_OUTOFMEMORY;
+        void *p = static_cast<ID2D1Multithread *>(mt);
+        if (!tt_poke(out, p)) { mt->Release(); return E_POINTER; }
         return S_OK;
     }
-    return qi(*piid, out, { &IID_ID2D1Factory, &IID_ID2D1Factory1, &IID_ID2D1Factory2, &IID_ID2D1Factory3, &IID_ID2D1Factory4,
-                            &IID_ID2D1Factory5, &IID_ID2D1Factory6, &IID_ID2D1Factory7, &IID_ID2D1Factory8 });
+    void *res = nullptr;
+    HRESULT hr = qi(g, &res, { &IID_ID2D1Factory, &IID_ID2D1Factory1, &IID_ID2D1Factory2, &IID_ID2D1Factory3, &IID_ID2D1Factory4,
+                               &IID_ID2D1Factory5, &IID_ID2D1Factory6, &IID_ID2D1Factory7, &IID_ID2D1Factory8 });
+    if (FAILED(hr)) return hr;
+    if (!tt_poke(out, res)) { static_cast<tt::IUnknown *>(res)->Release(); return E_POINTER; }
+    return S_OK;
 }
 
 UINT system_dpi()
@@ -1003,10 +1015,6 @@ bool live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind kind, L
     }
     return false;
 }
-Pin<BrushCore> brush_core(ID2D1Brush *b)
-{
-    return live_pin_or_qi<BrushCore>(b, IID_ID2D1Brush, ObjKind::Brush);
-}
 /* a brush of its own with the same properties (the application may change or release the original) */
 bool is_image(ID2D1Image *img) { return bitmap_of(img) || list_of(img) || effect_of(img) || is_custom_effect(img) || image_source_bitmap(img, nullptr, nullptr) == S_OK; }
 /* Atomically pins img in live_map if it is any live Titania image kind; caller owns the returned ref. */
@@ -1286,10 +1294,6 @@ HRESULT bitmap_color(HRESULT hr, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitm
     return hr;
 }
 /* ---- layers and drawing state blocks ---- */
-Pin<StateBlock> state_block_of(ID2D1DrawingStateBlock *b)
-{
-    return live_pin<StateBlock>(b, ObjKind::StateBlock);
-}
 HRESULT WINAPI Factory::CreateDrawingStateBlock(const D2D1_DRAWING_STATE_DESCRIPTION *d, IDWriteRenderingParams *p, ID2D1DrawingStateBlock **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;

@@ -476,16 +476,24 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
     memcpy(v, e->b, n);
     if (is_iface_prop(e->type) && e->color) {
         if (e->name == "WicBitmapSource") {
-            std::shared_ptr<WicSrcHold> hold;
+            auto *hbox = new (std::nothrow) std::shared_ptr<WicSrcHold>();
+            if (!hbox) { memset(v, 0, n); return E_OUTOFMEMORY; }
             {
                 tt::ScopedLock l(g_bmpsrc_lock);
                 auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
-                if (it != g_bmpsrc_map.end()) hold = it->second.wic;
+                if (it != g_bmpsrc_map.end()) *hbox = it->second.wic;
             }
-            if (hold && hold->src) {
+            tt::UnwindUndo hu(hbox, [](void *p) {
+                auto *b = static_cast<std::shared_ptr<WicSrcHold> *>(p);
+                if (!tt_unwind_ending) { FUnlock u(t_flock_factory); delete b; }
+            });
+            if (*hbox && (*hbox)->src) {
+                tt::IUnknown *src = (*hbox)->src;
                 FUnlock unl(t_flock_factory);
-                if (tt_probe_com_iface(hold->src, 3, true)) { tt::AppCall ac; hold->src->AddRef(); }
+                if (tt_probe_com_iface(src, 3, true)) { tt::AppCall ac; src->AddRef(); }
             }
+            hu.end();
+            delete hbox;
         } else {
             reinterpret_cast<tt::IUnknown *>(e->color)->AddRef();
         }
@@ -544,10 +552,6 @@ template <class I> HRESULT PropsT<I>::GetSubProperties(UINT32 i, ID2D1Properties
 }
 
 /* ---- the effect ---- */
-Pin<Effect> effect_of(tt::IUnknown *o)
-{
-    return live_pin<Effect>(o, ObjKind::Effect);
-}
 Effect::Effect(Device *d, const EffectDesc &k) : dev(d), desc(k), inputs(k.inputs)
 {
     output.e = this;
@@ -657,7 +661,7 @@ struct SelfPin {
     tt::IUnknown *u;
     tt::UnwindUndo undo;
     __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
-        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
+        : u(x), undo(x, [](void *p) { if (p && !tt_unwind_ending) ((tt::IUnknown *)p)->Release(); })
     { if (u) u->AddRef(); }
     __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
     SelfPin(const SelfPin &) = delete;
@@ -2779,9 +2783,11 @@ HRESULT WINAPI Factory::RegisterEffectFromString(const GUID &clsid, const WCHAR 
 HRESULT WINAPI Factory::RegisterEffectFromStream(const GUID &clsid, tt::IUnknown *stream, const void *b, UINT32 n, void *factory_fn)
 {
     const GUID *pclsid = tt_refiid_ptr(clsid);
-    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    GUID clsid_v;
+    if (!pclsid || !tt_peek_copy(&clsid_v, pclsid, sizeof clsid_v)) return E_INVALIDARG;
     if (!stream || !tt_probe_com_slots(stream, { 3 }) || !factory_fn || !tt_code_callable(factory_fn) || (n && !b))
         return E_INVALIDARG;
+    SelfPin self_pin(static_cast<ID2D1Factory1 *>(this));
     auto *buf = new (std::nothrow) tt::TryBuf();
     if (!buf) return E_OUTOFMEMORY;
     tt::UnwindUndo bu(buf, [](void *p) { delete (tt::TryBuf *)p; });
@@ -2847,7 +2853,7 @@ HRESULT WINAPI Factory::RegisterEffectFromStream(const GUID &clsid, tt::IUnknown
     }
     bu.end();
     delete buf;
-    return this->RegisterEffectFromString(clsid, (const WCHAR *)u16.c_str(), b, n, factory_fn);
+    return this->RegisterEffectFromString(clsid_v, (const WCHAR *)u16.c_str(), b, n, factory_fn);
 }
 HRESULT WINAPI Factory::UnregisterEffect(const GUID &clsid)
 {

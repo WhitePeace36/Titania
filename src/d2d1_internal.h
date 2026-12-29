@@ -793,6 +793,7 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
+static void __attribute__((noinline, cold)) release_dropped_faces(std::vector<tt::IUnknown *> &src);
 /* WINAPI noinline slow-path helpers: ms_abi preserves XMM6-15 so single-threaded WINAPI callers suffer 0 XMM spills.
  * Lock acquisition/release and tt_unwind_locks push/pop run atomically under tt::NoStop (no mutex leak on TerminateThread). */
 static Factory *WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f, uintptr_t fp, unsigned *at_out)
@@ -808,8 +809,13 @@ static Factory *WINAPI __attribute__((noinline, cold)) flock_enter_ms(Factory *f
                 [](void *p) {
                     if (p) {
                         Factory *ff = (Factory *)p;
-                        if (!--ff->flock_depth && t_flock_factory == ff) t_flock_factory = nullptr;
+                        std::vector<tt::IUnknown *> v;
+                        if (!--ff->flock_depth) {
+                            if (t_flock_factory == ff) t_flock_factory = nullptr;
+                            if (!tt_unwind_ending && !ff->dropped_faces.empty()) v.swap(ff->dropped_faces);
+                        }
                         pthread_mutex_unlock(&ff->lock);
+                        if (!v.empty()) release_dropped_faces(v);
                     }
                 }, ++tt_unwind_seq };
             tt_unwind_locks.n = n + 1;
@@ -1389,9 +1395,11 @@ struct Bitmap final : Com<Bitmap, ID2D1Bitmap1> {
  * another factory (its cache is under that factory's lock). Takes no lock for the checks. src/d2d1_ink.cpp */
 HRESULT image_source_bitmap(ID2D1Image *img, Factory *f, Bitmap **out);
 /* Titania's bitmap behind b, or (f given) the pixels of an image source of f, or empty Pin */
-static Pin<Bitmap> bitmap_of(ID2D1Image *b, Factory *f = nullptr)
+static inline __attribute__((always_inline)) Pin<Bitmap> bitmap_of(ID2D1Image *b, Factory *f = nullptr)
 {
-    if (auto p = live_pin<Bitmap>(b, ObjKind::Bitmap)) return p;
+    LiveEntry e{};
+    if (b && live_pin_raw(b, ObjKind::Bitmap, &e))
+        return Pin<Bitmap>(static_cast<Bitmap *>(e.obj), e.ref_obj);
     Bitmap *r = nullptr;
     if (f && SUCCEEDED(image_source_bitmap(b, f, &r)) && r)
         return Pin<Bitmap>(r, r);
@@ -1849,7 +1857,10 @@ private:
     HRESULT check_geometry(ID2D1Geometry *g);
     HRESULT take_image(ID2D1Image *&img);   /* may it be in this list? An effect becomes a copy, which the list keeps */
 };
-Pin<CommandList> list_of(ID2D1Image *img);
+static inline __attribute__((always_inline)) Pin<CommandList> list_of(ID2D1Image *img)
+{
+    return live_pin<CommandList>(img, ObjKind::CommandList);
+}
 void rt_detach_list(struct RT *rt);   /* the list was closed while it was rt's target */
 /* the list onto dc; base[unit]: the transform its coordinates in that unit mode (D2D1_UNIT_MODE) get */
 HRESULT list_play(CommandList *l, ID2D1DeviceContext3 *dc, const Mat base[2]);
@@ -1889,7 +1900,10 @@ HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext
 HRESULT color_context_from_wic(Factory *f, IWICColorContext_ *wic, ID2D1ColorContext **out);
 /* after creating a bitmap (hr) with a colour context from its properties: both or nothing */
 HRESULT bitmap_color(HRESULT hr, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **b);
-Pin<BrushCore> brush_core(ID2D1Brush *b);
+static inline __attribute__((always_inline)) Pin<BrushCore> brush_core(ID2D1Brush *b)
+{
+    return live_pin_or_qi<BrushCore>(b, IID_ID2D1Brush, ObjKind::Brush);
+}
 ID2D1Brush *brush_clone(const BrushCore &c);
 HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 gamma, UINT32 extend, GradientStops **out);
 bool format_ok(const D2D1_PIXEL_FORMAT &pf);
@@ -1906,6 +1920,9 @@ HRESULT gradient_mesh_patches(tt::IUnknown *mesh, Device *d, const D2D1_GRADIENT
 HRESULT gradient_mesh_bounds(tt::IUnknown *mesh, Device *d, const Mat &xf, D2D1_RECT_F *bounds);
 HRESULT gdi_metafile_check(tt::IUnknown *mf, Factory *f, D2D1_RECT_F *bounds = nullptr);
 HRESULT gdi_metafile_play(tt::IUnknown *mf, Factory *f);
-Pin<StateBlock> state_block_of(ID2D1DrawingStateBlock *b);
+static inline __attribute__((always_inline)) Pin<StateBlock> state_block_of(ID2D1DrawingStateBlock *b)
+{
+    return live_pin<StateBlock>(b, ObjKind::StateBlock);
+}
 UINT system_dpi();
 } // namespace d2d

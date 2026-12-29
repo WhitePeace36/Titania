@@ -142,7 +142,10 @@ struct VertexBufferCache {
     std::unordered_map<GUID, tt::IUnknown *, BytesHash<GUID>> buffers;
     ~VertexBufferCache() { for (auto &kv : buffers) if (kv.second) kv.second->Release(); }
 };
-Pin<Effect> effect_of(tt::IUnknown *o);
+static inline __attribute__((always_inline)) Pin<Effect> effect_of(tt::IUnknown *o)
+{
+    return live_pin<Effect>(o, ObjKind::Effect);
+}
 bool is_custom_effect(tt::IUnknown *o);
 HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::shared_ptr<VertexBufferCache> vb_cache = {});
 /* a frozen copy of the effect and all effects below it, for a command list on `dev`; *depth: of the lists in it */
