@@ -2042,6 +2042,21 @@ static WINAPI NTSTATUS_S tt_RtlAppxIsFileOwnedByTrustedInstaller(HANDLE file, BO
     return ST_OK;
 }
 
+template <class C>
+static bool sec_hash_insert_oom_ok(const C &c) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(need, rehash_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 static WINAPI void *tt_RtlCreateBoundaryDescriptor(const UNICODE_STRING *name, ULONG flags)
 {
     NTSTATUS pst = 0;
@@ -2052,10 +2067,14 @@ static WINAPI void *tt_RtlCreateBoundaryDescriptor(const UNICODE_STRING *name, U
     if (!o) return nullptr;
     o->name = std::move(s);
     o->flags = flags;
-    pthread_mutex_lock(&g_bd_mu);
-    uintptr_t id = (g_bd_next_id += 4u) | 2u;
-    g_bd_map[id] = std::move(o);
-    pthread_mutex_unlock(&g_bd_mu);
+    uintptr_t id = 0;
+    {
+        tt::ScopedLock l(g_bd_mu);
+        if (!sec_hash_insert_oom_ok(g_bd_map)) return nullptr;
+        id = (g_bd_next_id += 4u) | 2u;
+        while (!id || g_bd_map.find(id) != g_bd_map.end()) id = (g_bd_next_id += 4u) | 2u;
+        g_bd_map[id] = std::move(o);
+    }
     return (void *)id;
 }
 
@@ -2067,11 +2086,14 @@ static WINAPI NTSTATUS_S tt_RtlAddSIDToBoundaryDescriptor(void **bd, const void 
     if (!tt_probe_read_val(bd, &h, &pst) || !h) return ST_INVALID_PARAMETER;
     std::vector<BYTE> s;
     if (!sid_read_checked(sid, s, &pst)) return (NTSTATUS_S)pst;
-    pthread_mutex_lock(&g_bd_mu);
-    auto it = g_bd_map.find((uintptr_t)h);
-    if (it == g_bd_map.end()) { pthread_mutex_unlock(&g_bd_mu); return ST_INVALID_HANDLE; }
-    it->second->sids.push_back(std::move(s));
-    pthread_mutex_unlock(&g_bd_mu);
+    {
+        tt::ScopedLock l(g_bd_mu);
+        auto it = g_bd_map.find((uintptr_t)h);
+        if (it == g_bd_map.end()) return ST_INVALID_HANDLE;
+        if (!tt::try_vec_grow(it->second->sids, it->second->sids.size() + 1u))
+            return ST_NO_MEMORY_S;
+        it->second->sids.push_back(std::move(s));
+    }
     return ST_OK;
 }
 
@@ -2083,11 +2105,14 @@ static WINAPI NTSTATUS_S tt_RtlAddIntegrityLabelToBoundaryDescriptor(void **bd, 
     if (!tt_probe_read_val(bd, &h, &pst) || !h) return ST_INVALID_PARAMETER;
     std::vector<BYTE> s;
     if (!sid_read_checked(label_sid, s, &pst)) return (NTSTATUS_S)pst;
-    pthread_mutex_lock(&g_bd_mu);
-    auto it = g_bd_map.find((uintptr_t)h);
-    if (it == g_bd_map.end()) { pthread_mutex_unlock(&g_bd_mu); return ST_INVALID_HANDLE; }
-    it->second->integrity_sid = std::move(s);
-    pthread_mutex_unlock(&g_bd_mu);
+    std::vector<BYTE> old_label;
+    {
+        tt::ScopedLock l(g_bd_mu);
+        auto it = g_bd_map.find((uintptr_t)h);
+        if (it == g_bd_map.end()) return ST_INVALID_HANDLE;
+        old_label = std::move(it->second->integrity_sid);
+        it->second->integrity_sid = std::move(s);
+    }
     return ST_OK;
 }
 
@@ -2095,10 +2120,11 @@ static WINAPI void tt_RtlDeleteBoundaryDescriptor(void *bd)
 {
     if (!bd) return;
     std::unique_ptr<BoundaryDescObj> o;
-    pthread_mutex_lock(&g_bd_mu);
-    auto it = g_bd_map.find((uintptr_t)bd);
-    if (it != g_bd_map.end()) { o = std::move(it->second); g_bd_map.erase(it); }
-    pthread_mutex_unlock(&g_bd_mu);
+    {
+        tt::ScopedLock l(g_bd_mu);
+        auto it = g_bd_map.find((uintptr_t)bd);
+        if (it != g_bd_map.end()) { o = std::move(it->second); g_bd_map.erase(it); }
+    }
 }
 
 static WINAPI NTSTATUS_S tt_RtlQueryProtectedPolicy(const GUID *guid, ULONG_PTR *val)
@@ -2106,18 +2132,21 @@ static WINAPI NTSTATUS_S tt_RtlQueryProtectedPolicy(const GUID *guid, ULONG_PTR 
     NTSTATUS pst = 0;
     if (!guid || !val) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(val, sizeof *val, &pst)) return (NTSTATUS_S)pst;
-    *val = 0;
+    BYTE gb[16];
+    if (!tt_probe_read_range(guid, 16, &pst) || !tt_peek_copy(gb, guid, 16))
+        return pst ? (NTSTATUS_S)pst : ST_ACCESS_VIOLATION;
     GuidKey k{};
-    if (!tt_probe_read_range(guid, 16, &pst)) return (NTSTATUS_S)pst;
-    memcpy(&k.lo, guid, 8);
-    memcpy(&k.hi, (const BYTE *)guid + 8, 8);
+    memcpy(&k.lo, gb, 8);
+    memcpy(&k.hi, gb + 8, 8);
     ULONG_PTR out = 0;
-    pthread_mutex_lock(&g_ppol_mu);
-    auto it = g_ppol_map.find(k);
-    bool found = (it != g_ppol_map.end());
-    if (found) out = it->second;
-    pthread_mutex_unlock(&g_ppol_mu);
-    if (found) *val = out;
+    bool found = false;
+    {
+        tt::ScopedLock l(g_ppol_mu);
+        auto it = g_ppol_map.find(k);
+        found = (it != g_ppol_map.end());
+        if (found) out = it->second;
+    }
+    if (!tt_poke(val, found ? out : (ULONG_PTR)0)) return ST_ACCESS_VIOLATION;
     return found ? ST_OK : ST_NOT_FOUND_S;
 }
 
@@ -2126,17 +2155,25 @@ static WINAPI NTSTATUS_S tt_RtlSetProtectedPolicy(const GUID *guid, ULONG_PTR va
     NTSTATUS pst = 0;
     if (!guid) return ST_INVALID_PARAMETER;
     if (old_val && !tt_probe_write_range(old_val, sizeof *old_val, &pst)) return (NTSTATUS_S)pst;
+    BYTE gb[16];
+    if (!tt_probe_read_range(guid, 16, &pst) || !tt_peek_copy(gb, guid, 16))
+        return pst ? (NTSTATUS_S)pst : ST_ACCESS_VIOLATION;
     GuidKey k{};
-    if (!tt_probe_read_range(guid, 16, &pst)) return (NTSTATUS_S)pst;
-    memcpy(&k.lo, guid, 8);
-    memcpy(&k.hi, (const BYTE *)guid + 8, 8);
-    pthread_mutex_lock(&g_ppol_mu);
+    memcpy(&k.lo, gb, 8);
+    memcpy(&k.hi, gb + 8, 8);
     ULONG_PTR prev = 0;
-    auto it = g_ppol_map.find(k);
-    if (it != g_ppol_map.end()) prev = it->second;
-    g_ppol_map[k] = val;
-    pthread_mutex_unlock(&g_ppol_mu);
-    if (old_val) *old_val = prev;
+    {
+        tt::ScopedLock l(g_ppol_mu);
+        auto it = g_ppol_map.find(k);
+        if (it != g_ppol_map.end()) {
+            prev = it->second;
+            it->second = val;
+        } else {
+            if (!sec_hash_insert_oom_ok(g_ppol_map)) return ST_NO_MEMORY_S;
+            g_ppol_map.emplace(k, val);
+        }
+    }
+    if (old_val && !tt_poke(old_val, prev)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 

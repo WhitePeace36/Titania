@@ -951,10 +951,42 @@ static WINAPI HRESULT psf_create_stub(IPSFactoryBuffer_ *This, const GUID &iid, 
     }
     return S_OK;
 }
+template <class C>
+static bool rpc_hash_insert_oom_ok(const C &c) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(need, rehash_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
+static void free_unregistered_proxy(void *arg)
+{
+    auto *sp = static_cast<StdProxy *>(arg);
+    {
+        tt::ScopedLock l(stdproxy_live_lock);
+        auto it = live_stdproxies.find(&sp->PVtbl);
+        if (it != live_stdproxies.end() && it->second == sp)
+            live_stdproxies.erase(it);
+    }
+    tt::IUnknown *bo = sp->base_object;
+    void *bp = sp->base_proxy;
+    free(sp->owned_vtbl);
+    free(sp);
+    if (bo) { tt::AppCall app; tt_com_safe_release(bo); }
+    if (bp) { tt::AppCall app; tt_com_safe_release(bp); }
+}
+
 static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *outer, const GUID &iid, void **proxy, void **itf)
 {
     if (!proxy || !itf || !tt_mem_writable(proxy, sizeof(*proxy)) || !tt_mem_writable(itf, sizeof(*itf))) return E_POINTER;
-    *proxy = *itf = nullptr;
+    if (!tt_poke(proxy, (void *)nullptr) || !tt_poke(itf, (void *)nullptr)) return E_POINTER;
     const GUID *req_iid = tt_refiid_ptr(iid);
     if (!req_iid || !tt_mem_readable(req_iid, sizeof(GUID))) return E_POINTER;
     CStdPSFactoryBuffer_ *f = (CStdPSFactoryBuffer_ *)This;
@@ -1016,15 +1048,7 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
     p->piid = piid;
     p->outer = outer ? outer : (tt::IUnknown *)p;
     p->factory = This;
-    tt::UnwindUndo p_undo(p, [](void *arg) {
-        auto *sp = static_cast<StdProxy *>(arg);
-        tt::IUnknown *bo = sp->base_object;
-        void *bp = sp->base_proxy;
-        free(sp->owned_vtbl);
-        free(sp);
-        if (bo) { tt::AppCall app; tt_com_safe_release(bo); }
-        if (bp) { tt::AppCall app; tt_com_safe_release(bp); }
-    });
+    tt::UnwindUndo p_undo(p, free_unregistered_proxy);
     if (info->pDelegatedIIDs && info->pDelegatedIIDs[index]) {
         typedef HRESULT (WINAPI *psclsid_t)(const GUID &, GUID *);
         typedef HRESULT (WINAPI *gco_t)(const GUID &, DWORD, void *, const GUID &, void **);
@@ -1051,19 +1075,45 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
          * interface registered to its proxy DLL) */
         if (hr < 0) { p->base_proxy = nullptr; p->base_object = nullptr; p->lazy_base = &base; hr = S_OK; }
     }
-    proxy_outer_addref(p);
-    This->lpVtbl->AddRef(This);
+    if (!tt_mem_writable(proxy, sizeof(*proxy)) || !tt_mem_writable(itf, sizeof(*itf))) {
+        p_undo.end();
+        free_unregistered_proxy(p);
+        return E_POINTER;
+    }
+    bool map_ok = false;
     {
         tt::ScopedLock l(stdproxy_live_lock);
-        live_stdproxies[&p->PVtbl] = p;
-        p_undo.end();
+        if (live_stdproxies.find(&p->PVtbl) != live_stdproxies.end() || rpc_hash_insert_oom_ok(live_stdproxies)) {
+            live_stdproxies[&p->PVtbl] = p;
+            map_ok = true;
+        }
     }
-    if (!tt_poke(proxy, (void *)p) || !tt_poke(itf, (void *)&p->PVtbl)) {
-        tt_poke(proxy, (void *)nullptr);
+    if (!map_ok) {
+        p_undo.end();
+        free_unregistered_proxy(p);
+        return E_OUTOFMEMORY;
+    }
+    proxy_outer_addref(p);
+    This->lpVtbl->AddRef(This);
+    p_undo.end();
+    if (!tt_mem_writable(proxy, sizeof(*proxy)) || !tt_mem_writable(itf, sizeof(*itf)) ||
+        !tt_poke(proxy, (void *)p)) {
         tt::UnwindUndo rel_u(p, [](void *x) { proxy_release(x); });
         proxy_outer_release(p);
         rel_u.end();
         proxy_release(p);
+        return E_POINTER;
+    }
+    if (!tt_poke(itf, (void *)&p->PVtbl)) {
+        if (tt_poke(proxy, (void *)nullptr)) {
+            tt::UnwindUndo rel_u(p, [](void *x) { proxy_release(x); });
+            proxy_outer_release(p);
+            rel_u.end();
+            proxy_release(p);
+        } else {
+            /* *proxy turned read-only while holding p: keep p alive so guest memory never sees a freed pointer. */
+            proxy_outer_release(p);
+        }
         return E_POINTER;
     }
     return S_OK;

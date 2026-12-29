@@ -21747,3 +21747,10 @@ src/util/audio_keep.h                 ^test_h36_p0_exp_dlk_fx_1440\b
 src/dsound_fx.cpp                     ^test_h36_p0_exp_dlk_fx_1440\b
 src/ntdll_alpc_ext.cpp                ^test_h36_p0_exp_dlk_fx_1440\b
 tests/test_h36_p0_exp_dlk_fx_1440.c   ^test_h36_p0_exp_dlk_fx_1440\b
+
+# test_h43_p1_sni_rpc_cnet_1440: Bug Hunt 43 P1 + 40 P1 (cryptnet, rpcproxy, security_aclapi, ntdll_sec_syscalls)
+src/cryptnet.cpp                      ^test_h43_p1_sni_rpc_cnet_1440\b
+src/rpcproxy.cpp                      ^test_h43_p1_sni_rpc_cnet_1440\b
+src/security_aclapi.cpp               ^test_h43_p1_sni_rpc_cnet_1440\b
+src/ntdll_sec_syscalls.cpp            ^test_h43_p1_sni_rpc_cnet_1440\b
+tests/test_h43_p1_sni_rpc_cnet_1440.c ^test_h43_p1_sni_rpc_cnet_1440\b
