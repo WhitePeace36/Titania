@@ -51,6 +51,7 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread u
 #include "util/com_slots.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/random.h"
 #include "util/try_alloc.h"
@@ -130,12 +131,20 @@ struct IPersistPropertyBag_ : tt::IUnknown {
 extern "C" {
 WINAPI uint64_t tt_qpc_fast_100ns(void);
 WINAPI WCHAR *tt_SysAllocString(const WCHAR *s);
+WINAPI void tt_SysFreeString(WCHAR *s);
 }
 bool tt_audio_ensure_mmdevices_registry();   /* the endpoint store, once per process (below; registry.cpp) */
 
 using namespace tt_wasapi;
 
 namespace {
+
+struct StackGuid {
+    GUID g;
+    __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { __asm__ volatile("" : "+m"(g)); }
+    operator const GUID &() const { return g; }
+};
+static inline bool zero_out(void *out) { void *z = nullptr; return out && tt_probe_poke_copy(out, &z, sizeof z); }
 
 const GUID GUID_NULL_ = {};
 TT_GUID(IID_IDirectSound_, 0x279AFA83, 0x4981, 0x11CE, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60);
@@ -5609,14 +5618,14 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t_->part_qi(iid, out); }
         ULONG WINAPI AddRef() override { return t_->AddRef(); }
         ULONG WINAPI Release() override { return t_->Release(); }
-        HRESULT WINAPI GetType(int *type) override { if (!type) return E_POINTER; *type = 0 /* Unknown_Connector */; return S_OK; }
-        HRESULT WINAPI GetDataFlow(int *flow) override { if (!flow) return E_POINTER; *flow = t_->flow(); return S_OK; }
+        HRESULT WINAPI GetType(int *type) override { int v = 0 /* Unknown_Connector */; return type && tt_probe_poke_copy(type, &v, sizeof v) ? S_OK : E_POINTER; }
+        HRESULT WINAPI GetDataFlow(int *flow) override { int v = t_->flow(); return flow && tt_probe_poke_copy(flow, &v, sizeof v) ? S_OK : E_POINTER; }
         HRESULT WINAPI ConnectTo(IConnector *to) override
         {
             if (!to || !tt_probe_com_slots(to, { 0 }, false)) return E_POINTER;
             SelfPin<EndpointTopology> pin(t_);
             IConnector *c = nullptr;
-            GUID iid_con = IID_IConnector;
+            StackGuid iid_con(IID_IConnector);
             HRESULT qhr;
             { tt::AppCall app; qhr = to->QueryInterface(iid_con, (void **)&c); }
             if (qhr != S_OK || !c) return E_NOINTERFACE;
@@ -5633,7 +5642,7 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
             return flow == t_->flow() ? E_INVALIDARG : (HRESULT)0x80070224 /* ERROR_DEVICE_ALREADY_ATTACHED */;
         }
         HRESULT WINAPI Disconnect() override { return (HRESULT)0x80071779; /* ERROR_FILE_READ_ONLY: a permanent connection */ }
-        HRESULT WINAPI IsConnected(BOOL *on) override { if (!on) return E_POINTER; *on = TRUE; return S_OK; }
+        HRESULT WINAPI IsConnected(BOOL *on) override { BOOL v = TRUE; return on && tt_probe_poke_copy(on, &v, sizeof v) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetConnectedTo(IConnector **to) override { return none(to); }
         HRESULT WINAPI GetConnectorIdConnectedTo(LPWSTR *id) override { return none(id); }
         HRESULT WINAPI GetDeviceIdConnectedTo(LPWSTR *id) override { return none(id); }
@@ -5647,84 +5656,99 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
         ULONG WINAPI Release() override { return t_->Release(); }
         HRESULT WINAPI GetName(LPWSTR *name) override
         {
-            if (!name) return E_POINTER;
+            if (!name || !tt_mem_writable(name, sizeof *name)) return E_POINTER;
             std::string desc, dev, iface, friendly;
-            { tt::ScopedLock l(be.lock); desc = t_->d_->desc; }
+            {
+                tt::ScopedLock l(be.lock);
+                if (!tt::try_str_reserve(desc, t_->d_->desc.size())) return E_OUTOFMEMORY;
+                desc = t_->d_->desc;
+            }
             endpoint_names(desc, &dev, &iface, &friendly);
             return dup(dev, name);
         }
-        HRESULT WINAPI GetLocalId(UINT *id) override { if (!id) return E_POINTER; *id = PART_ID; return S_OK; }
-        HRESULT WINAPI GetGlobalId(LPWSTR *id) override { return id ? dup(t_->d_->id + "/00010000", id) : E_POINTER; }
-        HRESULT WINAPI GetPartType(int *type) override { if (!type) return E_POINTER; *type = 0 /* Connector */; return S_OK; }
+        HRESULT WINAPI GetLocalId(UINT *id) override { UINT v = PART_ID; return id && tt_probe_poke_copy(id, &v, sizeof v) ? S_OK : E_POINTER; }
+        HRESULT WINAPI GetGlobalId(LPWSTR *id) override
+        {
+            if (!id || !tt_mem_writable(id, sizeof *id)) return E_POINTER;
+            std::string gid;
+            if (!tt::try_str_reserve(gid, t_->d_->id.size() + 9)) return E_OUTOFMEMORY;
+            gid = t_->d_->id;
+            gid += "/00010000";
+            return dup(gid, id);
+        }
+        HRESULT WINAPI GetPartType(int *type) override { int v = 0 /* Connector */; return type && tt_probe_poke_copy(type, &v, sizeof v) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetSubType(GUID *g) override
         {
             if (!g) return E_POINTER;
-            *g = t_->d_->flow == eRender ? KSNODETYPE_SPEAKER_ : KSNODETYPE_MICROPHONE_;   /* (PKEY_AudioEndpoint_JackSubType) */
-            return S_OK;
+            GUID sub = t_->d_->flow == eRender ? KSNODETYPE_SPEAKER_ : KSNODETYPE_MICROPHONE_;   /* (PKEY_AudioEndpoint_JackSubType) */
+            return tt_probe_poke_copy(g, &sub, sizeof sub) ? S_OK : E_POINTER;
         }
-        HRESULT WINAPI GetControlInterfaceCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
+        HRESULT WINAPI GetControlInterfaceCount(UINT *n) override { UINT v = 0; return n && tt_probe_poke_copy(n, &v, sizeof v) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetControlInterface(UINT, tt::IUnknown **out) override { return none(out); }
         HRESULT WINAPI EnumPartsIncoming(tt::IUnknown **out) override { return none(out); }
         HRESULT WINAPI EnumPartsOutgoing(tt::IUnknown **out) override { return none(out); }
         HRESULT WINAPI GetTopologyObject(IDeviceTopology **out) override
         {
-            if (!out) return E_POINTER;
-            *out = t_;
+            if (!zero_out(out)) return E_POINTER;
+            IDeviceTopology *res = t_;
             t_->AddRef();
+            if (!tt_probe_poke_copy(out, &res, sizeof res)) { t_->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI Activate(DWORD ctx, const GUID &, void **out) override
         {
-            if (!out) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             return ctx & 1 /* CLSCTX_INPROC_SERVER */ ? E_NOINTERFACE : E_INVALIDARG;
         }
         /* no control whose changes could be told */
         HRESULT WINAPI RegisterControlChangeCallback(const GUID &, tt::IUnknown *cb) override { return cb ? E_INVALIDARG : E_POINTER; }
         HRESULT WINAPI UnregisterControlChangeCallback(tt::IUnknown *cb) override { return cb ? E_NOTFOUND : E_INVALIDARG; }
     } part_{ this };
-    template <class T> static HRESULT none(T **out) { if (!out) return E_POINTER; *out = nullptr; return E_NOTFOUND; }
-    static HRESULT dup(const std::string &s, LPWSTR *out) { *out = co_u8dup(s.c_str()); return *out ? S_OK : E_OUTOFMEMORY; }
+    template <class T> static HRESULT none(T **out) { return zero_out(out) ? E_NOTFOUND : E_POINTER; }
+    static HRESULT dup(const std::string &s, LPWSTR *out)
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        LPWSTR res = co_u8dup(s.c_str());
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(out, &res, sizeof res)) { tt_CoTaskMemFree(res); return E_POINTER; }
+        return S_OK;
+    }
     HRESULT part_qi(const GUID &iid, void **out)   /* the connector's identity: IConnector and IPart */
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        if (*piid == IID_IPart) *out = static_cast<IPart *>(&part_);
-        else if (*piid == IID_IConnector || *piid == IID_IUnknown) *out = static_cast<IConnector *>(&con_);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        void *iface = nullptr;
+        if (g == IID_IPart) iface = static_cast<IPart *>(&part_);
+        else if (g == IID_IConnector || g == IID_IUnknown) iface = static_cast<IConnector *>(&con_);
         else return E_NOINTERFACE;
         AddRef();
-        return S_OK;
+        return tt_com_qi_publish_ref(out, iface, static_cast<IDeviceTopology *>(this));
     }
 public:
     explicit EndpointTopology(Device *d) : d_(d) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDeviceTopology }); }
-    HRESULT WINAPI GetConnectorCount(UINT *n) override { if (!n) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetConnectorCount(UINT *n) override { UINT v = 1; return n && tt_probe_poke_copy(n, &v, sizeof v) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetConnector(UINT i, IConnector **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         return i ? E_INVALIDARG : part_qi(IID_IConnector, (void **)out);
     }
-    HRESULT WINAPI GetSubunitCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
-    HRESULT WINAPI GetSubunit(UINT, tt::IUnknown **out) override { if (!out) return E_POINTER; *out = nullptr; return E_INVALIDARG; }
+    HRESULT WINAPI GetSubunitCount(UINT *n) override { UINT v = 0; return n && tt_probe_poke_copy(n, &v, sizeof v) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetSubunit(UINT, tt::IUnknown **out) override { return zero_out(out) ? E_INVALIDARG : E_POINTER; }
     HRESULT WINAPI GetPartById(UINT id, IPart **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         return id == PART_ID ? part_qi(IID_IPart, (void **)out) : E_INVALIDARG;
     }
     HRESULT WINAPI GetDeviceId(LPWSTR *id) override { return id ? dup(d_->id, id) : E_POINTER; }
     HRESULT WINAPI GetSignalPath(IPart *from, IPart *to, BOOL, tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!zero_out(out)) return E_POINTER;
         if (!from || !to || !tt_probe_com_slots(from, { 0 }, false) || !tt_probe_com_slots(to, { 0 }, false))
             return E_POINTER;
         for (IPart *p : { from, to }) {
             IPart *q = nullptr;
-            GUID iid_part = IID_IPart;
+            StackGuid iid_part(IID_IPart);
             HRESULT qhr;
             { tt::AppCall app; qhr = p->QueryInterface(iid_part, (void **)&q); }
             if (qhr != S_OK || !q) return E_NOINTERFACE;
@@ -5741,16 +5765,20 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IPropertyBag_ }); }
     HRESULT WINAPI Read(LPCWSTR name, PROPVARIANT *var, void *) override
     {
-        if (!name || !var) return E_POINTER;
-        if (!tt_wasapi::wstr_ieq(name, u"DSGuid")) return E_INVALIDARG;
+        if (!name || !var || !tt_mem_writable(var, sizeof *var)) return E_POINTER;
+        std::u16string wname;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, wname, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (!tt_wasapi::wstr_ieq((const WCHAR *)wname.c_str(), u"DSGuid")) return E_INVALIDARG;
         WCHAR *w = tt_u2w(guid_.c_str(), -1);
         if (!w) return E_OUTOFMEMORY;
         WCHAR *bstr = tt_SysAllocString(w);
         free(w);
         if (!bstr) return E_OUTOFMEMORY;
-        memset(var, 0, sizeof(*var));
-        var->vt = VT_BSTR;
-        var->pwszVal = bstr;
+        PROPVARIANT pv{};
+        pv.vt = VT_BSTR;
+        pv.pwszVal = bstr;
+        if (!tt_probe_poke_copy(var, &pv, sizeof pv)) { tt_SysFreeString(bstr); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Write(LPCWSTR, PROPVARIANT *) override { return E_NOTIMPL; }
@@ -5767,7 +5795,7 @@ class MMDevice final : public tt::Com<MMDevice, IMMDevice> {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return dev_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return dev_->AddRef(); }
         ULONG WINAPI Release() override { return dev_->Release(); }
-        HRESULT WINAPI GetDataFlow(int *flow) override { if (!flow) return E_POINTER; *flow = dev_->d_->flow; return S_OK; }
+        HRESULT WINAPI GetDataFlow(int *flow) override { int v = dev_->d_->flow; return flow && tt_probe_poke_copy(flow, &v, sizeof v) ? S_OK : E_POINTER; }
     } endpoint_{ this };
     class Activator final : public IMMDeviceActivator {
         MMDevice *dev_;
@@ -5778,11 +5806,10 @@ class MMDevice final : public tt::Com<MMDevice, IMMDevice> {
         ULONG WINAPI Release() override { return dev_->Release(); }
         HRESULT WINAPI Activate(const GUID &iid, IMMDevice *dev, PROPVARIANT *params, void **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-            *out = nullptr;
+            if (!zero_out(out)) return E_POINTER;
             const GUID *piid = tt_refiid_ptr(iid);
             GUID g = {};
-            if (!piid || !tt_peek_copy(&g, piid, sizeof(g)) || !dev || !tt_probe_com_slots(dev, { 3 }, false)) return E_POINTER;
+            if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(g)) || !dev || !tt_probe_com_slots(dev, { 3 }, false)) return E_POINTER;
             tt::AppCall app;
             return dev->Activate(g, 0x17 /* CLSCTX_ALL */, params, out);
         }
@@ -5791,21 +5818,16 @@ public:
     MMDevice(Device *d, bool follow_default) : d_(d), follow_default_(follow_default) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        if (*piid == IID_IMMEndpoint) { AddRef(); *out = static_cast<IMMEndpoint *>(&endpoint_); return S_OK; }
-        if (*piid == IID_IMMDeviceActivator) { AddRef(); *out = static_cast<IMMDeviceActivator *>(&activator_); return S_OK; }
-        return qi(*piid, out, { &IID_IMMDevice });
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IMMEndpoint) { AddRef(); return tt_com_qi_publish_ref(out, static_cast<IMMEndpoint *>(&endpoint_), static_cast<IMMDevice *>(this)); }
+        if (g == IID_IMMDeviceActivator) { AddRef(); return tt_com_qi_publish_ref(out, static_cast<IMMDeviceActivator *>(&activator_), static_cast<IMMDevice *>(this)); }
+        return qi(g, out, { &IID_IMMDevice });
     }
     HRESULT WINAPI Activate(const GUID &iid, DWORD, PROPVARIANT *, void **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        const GUID &riid = *piid;
+        GUID riid{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &riid)) return E_POINTER;
         tt::IUnknown *o = nullptr;
         if (riid == IID_IAudioClient || riid == IID_IAudioClient2 || riid == IID_IAudioClient3) {
             tt::ScopedLock l(be.lock);   /* a sink that comes now finds the client in g_clients, or is seen here */
@@ -5851,7 +5873,7 @@ public:
                 if (hr < 0 || !flt) return hr;
                 if (!target->guid.empty()) {
                     tt_wasapi::IPersistPropertyBag_ *ppb = nullptr;
-                    if (flt->QueryInterface(IID_IPersistPropertyBag_, (void **)&ppb) == S_OK && ppb) {
+                    if (flt->QueryInterface(StackGuid(IID_IPersistPropertyBag_), (void **)&ppb) == S_OK && ppb) {
                         if (auto *bag = new (std::nothrow) DSGuidBag(target->guid)) {
                             ppb->Load(bag, nullptr);
                             bag->Release();
@@ -5859,7 +5881,7 @@ public:
                         ppb->Release();
                     }
                 }
-                *out = flt;
+                if (!tt_probe_poke_copy(out, &flt, sizeof flt)) { tt::com_release_safe(flt); return E_POINTER; }
                 return S_OK;
             } else {
                 if (__builtin_expect(tt_debug, 0)) trace_unsupported_iid("IMMDevice::Activate", riid);
@@ -5875,22 +5897,26 @@ public:
     {
         if (!out) return E_POINTER;
         if (access > 2 /* STGM_READWRITE */) return E_INVALIDARG;   /* *out untouched (Windows; Wine's propstore.c; bug: S_OK) */
-        *out = new (std::nothrow) PropertyStore(d_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        auto *ps = new (std::nothrow) PropertyStore(d_);
+        if (!ps) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(out, &ps, sizeof ps)) { ps->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetId(LPWSTR *id) override
     {
-        if (!id) return E_POINTER;
-        *id = co_u8dup(d_->id.c_str());
-        return *id ? S_OK : E_OUTOFMEMORY;
+        if (!id || !tt_mem_writable(id, sizeof *id)) return E_POINTER;
+        LPWSTR res = co_u8dup(d_->id.c_str());
+        if (!res) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(id, &res, sizeof res)) { tt_CoTaskMemFree(res); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetState(DWORD *s) override
     {
-        if (!s) return E_POINTER;
+        if (!s || !tt_mem_writable(s, sizeof *s)) return E_POINTER;
         DWORD v;
         { tt::ScopedLock l(be.lock); v = d_->state; }
-        *s = v;
-        return S_OK;
+        return tt_probe_poke_copy(s, &v, sizeof v) ? S_OK : E_POINTER;
     }
 };
 
@@ -5899,13 +5925,20 @@ class DeviceCollection final : public tt::Com<DeviceCollection, IMMDeviceCollect
 public:
     explicit DeviceCollection(std::vector<Device *> l) : list_(std::move(l)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMMDeviceCollection }); }
-    HRESULT WINAPI GetCount(UINT *n) override { if (!n) return E_POINTER; *n = (UINT)list_.size(); return S_OK; }
+    HRESULT WINAPI GetCount(UINT *n) override { UINT v = (UINT)list_.size(); return n && tt_probe_poke_copy(n, &v, sizeof v) ? S_OK : E_POINTER; }
     HRESULT WINAPI Item(UINT i, IMMDevice **out) override
     {
         if (!out) return E_POINTER;
-        if (i >= list_.size()) { *out = nullptr; return E_INVALIDARG; }
-        *out = new (std::nothrow) MMDevice(list_[i], false);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (i >= list_.size()) {
+            void *z = nullptr;
+            if (!tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
+            return E_INVALIDARG;
+        }
+        if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        auto *dev = new (std::nothrow) MMDevice(list_[i], false);
+        if (!dev) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(out, &dev, sizeof dev)) { dev->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 

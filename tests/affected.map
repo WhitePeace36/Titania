@@ -22022,3 +22022,7 @@ src/unixlib.cpp                       ^test_h45_p1_unix_http_ac_1440\b
 src/httpapi.cpp                       ^test_h45_p1_unix_http_ac_1440\b
 src/anticheat.cpp                     ^test_h45_p1_unix_http_ac_1440\b
 tests/test_h45_p1_unix_http_ac_1440.c ^test_h45_p1_unix_http_ac_1440\b
+src/winmm_mci.cpp                     ^test_h45_p0_mci_vfw_aud_1440\b
+src/msvfw32.cpp                       ^test_h45_p0_mci_vfw_aud_1440\b
+src/audio.cpp                         ^test_h45_p0_mci_vfw_aud_1440\b
+tests/test_h45_p0_mci_vfw_aud_1440.c  ^test_h45_p0_mci_vfw_aud_1440\b

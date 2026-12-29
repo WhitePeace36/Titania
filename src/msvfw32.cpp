@@ -2204,6 +2204,43 @@ static CDECL DWORD tt_ICCompress(HANDLE hic, DWORD dwFlags, BITMAPINFOHEADER_ *l
 
 /* ================================================================== DrawDib state & table */
 
+/* Guest-visible (< 2 GiB on non-LAA i386) DrawDib buffer backed by tt_heap_alloc. */
+struct DdGuestBuf {
+    uint8_t *p = nullptr;
+    size_t   len = 0;
+    size_t   cap = 0;
+    DdGuestBuf() = default;
+    ~DdGuestBuf() { reset(); }
+    DdGuestBuf(const DdGuestBuf &) = delete;
+    DdGuestBuf &operator=(const DdGuestBuf &) = delete;
+    void reset() { if (p) { tt_heap_free(p); p = nullptr; } len = cap = 0; }
+    bool assign(const void *src, size_t n)
+    {
+        if (!n) { len = 0; return true; }
+        if (n > cap) {
+            uint8_t *np = (uint8_t *)tt_heap_alloc(n, false);
+            if (!np) return false;
+            if (p) tt_heap_free(p);
+            p = np;
+            cap = n;
+        }
+        memcpy(p, src, n);
+        len = n;
+        return true;
+    }
+    void adopt(uint8_t *np, size_t n)
+    {
+        if (p) tt_heap_free(p);
+        p = np;
+        len = n;
+        cap = n;
+    }
+    uint8_t *data() { return p; }
+    const uint8_t *data() const { return p; }
+    size_t size() const { return len; }
+    bool empty() const { return len == 0; }
+};
+
 struct DrawDibState {
     pthread_mutex_t      op_mtx;
     HANDLE               h = nullptr;
@@ -2217,8 +2254,8 @@ struct DrawDibState {
     int                  dxSrc = 0, dySrc = 0;
     UINT                 begin_flags = 0;
     std::vector<uint8_t> bi_in_buf;
-    std::vector<uint8_t> bi_out_buf;
-    std::vector<uint8_t> frame_buf;
+    DdGuestBuf           bi_out_buf;
+    DdGuestBuf           frame_buf;
     bool                 has_frame = false;
     HANDLE               hic = nullptr;
     bool                 hic_begun = false;
@@ -3973,11 +4010,19 @@ static WINAPI HANDLE tt_DrawDibOpen(void)
 {
     auto *dd = new (std::nothrow) DrawDibState();
     if (!dd) return nullptr;
-    tt::ScopedLock l(g_dd_lock);
-    if ((g_next_dd += 4) == 0) g_next_dd = 0x40420000u;
-    HANDLE h = (HANDLE)g_next_dd;
-    dd->h = h;
-    g_dds.push_back(dd);
+    HANDLE h = nullptr;
+    {
+        tt::ScopedLock l(g_dd_lock);
+        if (!tt::try_vec_grow(g_dds, g_dds.size() + 1)) {
+            l.unlock();
+            delete dd;
+            return nullptr;
+        }
+        if ((g_next_dd += 4) == 0) g_next_dd = 0x40420000u;
+        h = (HANDLE)g_next_dd;
+        dd->h = h;
+        g_dds.push_back(dd);
+    }
     return h;
 }
 
@@ -4017,9 +4062,9 @@ static WINAPI BOOL tt_DrawDibEnd(HANDLE hdd)
         if (dd->own_pal && dd->hpal) { old_pal = dd->hpal; dd->hpal = nullptr; dd->own_pal = false; }
         dd->begun = false;
         dd->has_frame = false;
-        dd->frame_buf.clear();
+        dd->frame_buf.reset();
         dd->bi_in_buf.clear();
-        dd->bi_out_buf.clear();
+        dd->bi_out_buf.reset();
     }
     close_dd_hic(old_hic, old_hic_begun);
     if (old_pal) {
@@ -4039,8 +4084,9 @@ static bool copy_guest_dib_header(const BITMAPINFOHEADER_ *lpbi, std::vector<uin
     if (!dib_dims(lpbi, &iw, &ih, &in_td) || in_td) return false;
     size_t in_hdr_sz = dib_header_bytes(lpbi);
     if (!in_hdr_sz || !tt_mem_readable(lpbi, in_hdr_sz)) return false;
+    if (!tt::try_vec_grow(out, in_hdr_sz)) return false;
     out.resize(in_hdr_sz);
-    memcpy(out.data(), lpbi, in_hdr_sz);
+    if (!tt_probe_peek_copy(out.data(), lpbi, in_hdr_sz)) return false;
     const auto *snap = (const BITMAPINFOHEADER_ *)out.data();
     if (!dib_dims(snap, &iw, &ih, &in_td) || in_td) return false;
     size_t snap_sz = dib_header_bytes(snap);
@@ -4108,7 +4154,26 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
         hic_refs.give(new_hic);
     }
 
-    std::vector<uint8_t> new_bi_in(bi_snap.begin(), bi_snap.begin() + (ptrdiff_t)in_hdr_sz);
+    std::vector<uint8_t> new_bi_in;
+    if (!tt::try_vec_grow(new_bi_in, in_hdr_sz)) {
+        close_dd_hic(new_hic, new_hic_begun);
+        if (new_pal) {
+            auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+            if (del_obj) del_obj(new_pal);
+        }
+        return FALSE;
+    }
+    uint8_t *g_bi_out = (uint8_t *)tt_heap_alloc(new_bi_out.size(), false);
+    if (!g_bi_out) {
+        close_dd_hic(new_hic, new_hic_begun);
+        if (new_pal) {
+            auto del_obj = lookup_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+            if (del_obj) del_obj(new_pal);
+        }
+        return FALSE;
+    }
+    memcpy(g_bi_out, new_bi_out.data(), new_bi_out.size());
+    new_bi_in.assign(bi_snap.begin(), bi_snap.begin() + (ptrdiff_t)in_hdr_sz);
 
     *out_old_hic = dd->hic;
     *out_old_hic_begun = dd->hic_begun;
@@ -4131,7 +4196,7 @@ static BOOL drawdib_begin_locked(DrawDibState *dd, HDC hdc, int dxDst, int dyDst
     dd->dxSrc = dxSrc; dd->dySrc = dySrc;
     dd->begin_flags = wFlags;
     dd->bi_in_buf = std::move(new_bi_in);
-    dd->bi_out_buf = std::move(new_bi_out);
+    dd->bi_out_buf.adopt(g_bi_out, new_bi_out.size());
     dd->has_frame = false;
     dd->begun = true;
     return TRUE;
@@ -4236,7 +4301,8 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
         BITMAPINFOHEADER_ *eff_bi = !bi_snap.empty() ? (BITMAPINFOHEADER_ *)bi_snap.data() : nullptr;
         if (!eff_bi) {
             if (!dd->begun || dd->bi_in_buf.size() < sizeof(BITMAPINFOHEADER_)) return FALSE;
-            in_hdr = dd->bi_in_buf;
+            if (!tt::try_vec_grow(in_hdr, dd->bi_in_buf.size())) return FALSE;
+            in_hdr.assign(dd->bi_in_buf.begin(), dd->bi_in_buf.end());
             eff_bi = (BITMAPINFOHEADER_ *)in_hdr.data();
         } else if (!dd->begun || !(wFlags & DDF_SAME_DRAW_) || dib_headers_differ(dd->bi_in_buf, eff_bi)) {
             need_begin = true;
@@ -4268,13 +4334,14 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
             if (dd->bi_out_buf.size() < sizeof(BITMAPINFOHEADER_)) break;
             if (!hdc) hdc = dd->hdc;
             if (!dd->hic && !bi_snap.empty()) {
-                dd->bi_out_buf = bi_snap;
+                if (!dd->bi_out_buf.assign(bi_snap.data(), bi_snap.size())) break;
             }
             dd->dxDst = dxDst; dd->dyDst = dyDst;
             dd->dxSrc = dxSrc; dd->dySrc = dySrc;
             if (hdc) dd->hdc = hdc;
 
-            out_hdr = dd->bi_out_buf;
+            if (!tt::try_vec_grow(out_hdr, dd->bi_out_buf.size())) break;
+            out_hdr.assign(dd->bi_out_buf.data(), dd->bi_out_buf.data() + dd->bi_out_buf.size());
             auto *out_bi = (BITMAPINFOHEADER_ *)out_hdr.data();
             size_t out_img_bytes = 0;
             if (!dib_image_bytes(out_bi, &out_img_bytes)) break;
@@ -4320,8 +4387,9 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
                 if (!tt_peek_copy(frame_raw, lpBits, out_img_bytes)) break;
             }
 
-            dd->frame_buf.assign(frame_raw, frame_raw + out_img_bytes);
-            dd->bi_out_buf = out_hdr;
+            if (!dd->bi_out_buf.assign(out_hdr.data(), out_hdr.size())) break;
+            draw_refs.give(frame_raw);
+            dd->frame_buf.adopt(frame_raw, out_img_bytes);
             dd->has_frame = true;
 
             if (wFlags & DDF_DONTDRAW_) {
@@ -4349,7 +4417,7 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
 
             int64_t tb0 = monotonic_ms();
             int lines = stretch_dib(hdc, xDst, yDst, dxDst, dyDst, xSrc, (int)gdi_y64, dxSrc, dySrc,
-                                    dd->frame_buf.data(), out_bi, DIB_RGB_COLORS_, SRCCOPY_);
+                                    dd->frame_buf.data(), dd->bi_out_buf.data(), DIB_RGB_COLORS_, SRCCOPY_);
             int64_t t_blt = monotonic_ms() - tb0;
 
             if ((wFlags & DDF_HALFTONE_) && set_stretch && old_stretch) set_stretch(hdc, old_stretch);
@@ -4387,12 +4455,12 @@ static WINAPI void *tt_DrawDibGetBuffer(HANDLE hdd, BITMAPINFOHEADER_ *lpbi, DWO
         frame_ptr = dd->frame_buf.data();
         if (lpbi && dwSize >= sizeof(BITMAPINFOHEADER_) && !dd->bi_out_buf.empty()) {
             size_t n = std::min<size_t>(dwSize, dd->bi_out_buf.size());
+            if (!tt::try_vec_grow(bi_copy, n)) return nullptr;
             bi_copy.assign(dd->bi_out_buf.data(), dd->bi_out_buf.data() + n);
         }
     }
     if (!bi_copy.empty()) {
-        if (!tt_mem_writable(lpbi, bi_copy.size())) return nullptr;
-        memcpy(lpbi, bi_copy.data(), bi_copy.size());
+        if (!tt_probe_poke_copy(lpbi, bi_copy.data(), bi_copy.size())) return nullptr;
     }
     return frame_ptr;
 }
