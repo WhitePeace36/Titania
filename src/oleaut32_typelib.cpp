@@ -2075,23 +2075,54 @@ HRESULT automation_string(VARIANT *v)
     v->vt = VT_BSTR; v->bstrVal = b;
     return p && !b ? E_OUTOFMEMORY : S_OK;
 }
+struct FillExcepState {
+    IErrorInfo *e;
+    EXCEPINFO tmp;
+};
+static void fill_excep_unwind(void *p)
+{
+    auto *st = static_cast<FillExcepState *>(p);
+    if (!st) return;
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo cont(st, fill_excep_unwind);
+        if (st->tmp.bstrSource) { BSTR b = st->tmp.bstrSource; st->tmp.bstrSource = nullptr; tt_SysFreeString(b); }
+        if (st->tmp.bstrDescription) { BSTR b = st->tmp.bstrDescription; st->tmp.bstrDescription = nullptr; tt_SysFreeString(b); }
+        if (st->tmp.bstrHelpFile) { BSTR b = st->tmp.bstrHelpFile; st->tmp.bstrHelpFile = nullptr; tt_SysFreeString(b); }
+        if (st->e) { IErrorInfo *e = st->e; st->e = nullptr; tt::com_release_safe(e); }
+        cont.end();
+    }
+    tt_heap_free(st);
+}
 void fill_excepinfo(EXCEPINFO *ei, HRESULT code)
 {
     if (!ei) return;
     EXCEPINFO tmp = {};
     tmp.scode = code;
     typedef HRESULT (WINAPI *gei_t)(ULONG, tt::IUnknown **);
+    auto gei = fn<gei_t>("oleaut32", "GetErrorInfo");
     tt::IUnknown *u = nullptr;
-    if (fn<gei_t>("oleaut32", "GetErrorInfo")(0, &u) == S_OK && u) {
-        IErrorInfo *e = (IErrorInfo *)u;   /* GetErrorInfo hands out an IErrorInfo */
-        if (tt_probe_com_slots(e, { 4, 5, 6, 7 })) {
-            tt::AppCall app;
-            e->GetSource(&tmp.bstrSource);
-            e->GetDescription(&tmp.bstrDescription);
-            e->GetHelpFile(&tmp.bstrHelpFile);
-            e->GetHelpContext(&tmp.dwHelpContext);
+    if (gei && gei(0, &u) == S_OK && u) {
+        auto *st = static_cast<FillExcepState *>(tt_heap_alloc(sizeof(FillExcepState), true));
+        if (st) {
+            st->e = (IErrorInfo *)u;   /* GetErrorInfo hands out an IErrorInfo */
+            st->tmp.scode = code;
+            tt::UnwindUndo st_undo(st, fill_excep_unwind);
+            if (tt_probe_com_slots(st->e, { 4, 5, 6, 7 })) {
+                tt::AppCall app;
+                st->e->GetSource(&st->tmp.bstrSource);
+                st->e->GetDescription(&st->tmp.bstrDescription);
+                st->e->GetHelpFile(&st->tmp.bstrHelpFile);
+                st->e->GetHelpContext(&st->tmp.dwHelpContext);
+            }
+            IErrorInfo *e = st->e;
+            st->e = nullptr;
+            tt::com_release_safe(e);
+            tmp = st->tmp;
+            st_undo.end();
+            tt_heap_free(st);
+        } else {
+            tt::com_release_safe(u);
         }
-        tt::com_release_safe(e);
     }
     if (!tt_poke_copy(ei, &tmp, sizeof tmp)) {
         tt_SysFreeString(tmp.bstrSource);

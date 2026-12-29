@@ -20,6 +20,7 @@
 #include "util/fd_io.h"
 #include "util/io_threads.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
@@ -421,6 +422,14 @@ static inline void *com_vslot(const void *obj, size_t idx)
 /* Non-COMDAT wrappers so tt_peek_table relocs stay in .text rather than COMDAT class methods. */
 [[gnu::noinline, gnu::noipa]] static bool ds_probe_read(const void *p, size_t n) { return tt_probe_read(p, n); }
 [[gnu::noinline, gnu::noipa]] static bool ds_probe_write(void *p, size_t n) { return tt_probe_write(p, n); }
+static inline bool ds_in_user_range(const void *p, size_t n)
+{
+    if (!n) return true;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t max = tt_probe_user_max();
+    uintptr_t last = a + n - 1u;
+    return a && a <= max && last >= a && last <= max;
+}
 
 static inline void safe_guest_addref(tt::IUnknown *p)
 {
@@ -659,7 +668,7 @@ public:
             do { r = pread(j.fd, j.dst + j.done, j.len - j.done, (off_t)pos); }
             while (r < 0 && errno == EINTR);
             if (r == 0) { j.hr = E_DS_END_OF_FILE; return; }
-            if (r < 0) { j.hr = hr_from_win32(tt_errno_to_win(errno)); return; }
+            if (r < 0) { j.hr = (errno == EFAULT) ? E_DS_ACCESS_VIOLATION : hr_from_win32(tt_errno_to_win(errno)); return; }
             j.done += (uint32_t)r;
         }
         j.hr = S_OK;
@@ -737,7 +746,7 @@ public:
                     } else if (cqe.res == -EINTR || cqe.res == -EAGAIN) {
                         retry_.push_back(ji);
                     } else {
-                        j.hr = hr_from_win32(tt_errno_to_win(-cqe.res));
+                        j.hr = (cqe.res == -EFAULT) ? E_DS_ACCESS_VIOLATION : hr_from_win32(tt_errno_to_win(-cqe.res));
                     }
                 }
                 __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
@@ -864,7 +873,7 @@ public:
         uint64_t ino = (uint64_t)st.st_ino;
         bi.nFileIndexHigh = (DWORD)(ino >> 32);
         bi.nFileIndexLow  = (DWORD)(ino & 0xFFFFFFFFu);
-        memcpy(info, &bi, sizeof bi);
+        if (!tt_probe_poke_copy(info, &bi, sizeof bi)) return E_POINTER;
         return S_OK;
     }
 
@@ -881,6 +890,20 @@ public:
         int to_close = -1;
         {
             tt::ScopedLock l(lock_);
+            if (inflight_ > 0) inflight_--;
+            if (closed_ && inflight_ == 0 && fd_ >= 0) {
+                to_close = fd_;
+                fd_ = -1;
+            }
+        }
+        if (to_close >= 0) close(to_close);
+    }
+
+    void release_fd_plain()
+    {
+        int to_close = -1;
+        {
+            tt::PlainLock l(lock_);
             if (inflight_ > 0) inflight_--;
             if (closed_ && inflight_ == 0 && fd_ >= 0) {
                 to_close = fd_;
@@ -1112,9 +1135,10 @@ public:
             pending_.swap(keep);
             if (pending_.empty() && ev_obj_) tt_event_reset(ev_obj_);
         }
-        /* Write to guest buffers strictly off-lock to avoid host-fault-fatal on concurrent unmap */
-        if (!matched.empty()) memcpy(requests, matched.data(), matched.size() * sizeof(*requests));
-        *numRequests = (UINT32)matched.size();
+        /* Write to guest buffers strictly off-lock with fault-safe copy */
+        UINT32 nout = (UINT32)matched.size();
+        if (nout && !tt_probe_poke_copy(requests, matched.data(), (size_t)nout * sizeof(*requests))) return E_POINTER;
+        if (!tt_probe_poke_copy(numRequests, &nout, sizeof nout)) return E_POINTER;
         return S_OK;
     }
 
@@ -1322,7 +1346,7 @@ class DsD3D12Uploader {
     {
         if (bytes == 0) bytes = 256;
         if (staging_ && staging_cap_ >= bytes) return staging_;
-        if (staging_) { safe_guest_release(staging_); staging_ = nullptr; staging_cap_ = 0; }
+        if (staging_) { tt::IUnknown *p = staging_; staging_ = nullptr; staging_cap_ = 0; safe_guest_release(p); }
         if (!dev_ || !tt_probe_com_iface(dev_, 28, true)) return nullptr;
 
         uint64_t alloc_sz = bytes < (1ull << 20) ? (1ull << 20) : bytes;
@@ -1436,13 +1460,13 @@ public:
 
     void cleanup()
     {
-        if (staging_) { safe_guest_release(staging_); staging_ = nullptr; staging_cap_ = 0; }
-        if (fence_)   { safe_guest_release(fence_);   fence_ = nullptr; }
-        if (cl_)      { safe_guest_release(cl_);      cl_ = nullptr; }
-        if (ca_)      { safe_guest_release(ca_);      ca_ = nullptr; }
-        if (cq_)      { safe_guest_release(cq_);      cq_ = nullptr; }
-        if (ev_)      { if (k32().CloseHandle) k32().CloseHandle(ev_); ev_ = nullptr; }
-        if (dev_)     { safe_guest_release(dev_);     dev_ = nullptr; }
+        if (staging_) { tt::IUnknown *p = staging_; staging_ = nullptr; staging_cap_ = 0; safe_guest_release(p); }
+        if (fence_)   { tt::IUnknown *p = fence_;   fence_   = nullptr; safe_guest_release(p); }
+        if (cl_)      { tt::IUnknown *p = cl_;      cl_      = nullptr; safe_guest_release(p); }
+        if (ca_)      { tt::IUnknown *p = ca_;      ca_      = nullptr; safe_guest_release(p); }
+        if (cq_)      { tt::IUnknown *p = cq_;      cq_      = nullptr; safe_guest_release(p); }
+        if (ev_)      { HANDLE h = ev_; ev_ = nullptr; if (k32().CloseHandle) k32().CloseHandle(h); }
+        if (dev_)     { tt::IUnknown *p = dev_;     dev_     = nullptr; safe_guest_release(p); }
         fence_val_ = 0;
         completed_val_ = 0;
         inited_ = false;
@@ -1458,8 +1482,9 @@ public:
         if (!stg) return E_OUTOFMEMORY;
         void *mapped = nullptr;
         if (!map_staging(stg, &mapped, size)) return E_FAIL;
-        if (size) memcpy(mapped, data, size);
+        bool copied = !size || tt_probe_poke_copy(mapped, data, size);
         unmap_staging(stg);
+        if (!copied) return E_DS_ACCESS_VIOLATION;
         if (!reset_cmd()) return E_FAIL;
         if (!tt_probe_com_iface(cl_, 16, true)) return E_FAIL;
         auto copy_buf = (void (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64, tt::IUnknown *, UINT64, UINT64))com_vslot(cl_, 15);
@@ -1515,7 +1540,10 @@ public:
                 uint64_t abs_off = 0;
                 if (!tt::checked_add(fp.Offset, dst_off, &abs_off) || abs_off > total_bytes ||
                     copy_n > total_bytes - abs_off) { copy_hr = E_INVALIDARG; break; }
-                if (copy_n) memcpy(static_cast<uint8_t *>(mapped) + (size_t)abs_off, data + src_off, copy_n);
+                if (copy_n && !tt_probe_poke_copy(static_cast<uint8_t *>(mapped) + (size_t)abs_off, data + src_off, copy_n)) {
+                    copy_hr = E_DS_ACCESS_VIOLATION;
+                    break;
+                }
                 if (!tt::checked_add(src_off, (size_t)row_bytes, &src_off)) src_off = size;
             }
         }
@@ -1594,7 +1622,10 @@ public:
                     uint64_t abs_off = 0;
                     if (!tt::checked_add(fps[i].Offset, dst_off, &abs_off) || abs_off > total_bytes ||
                         copy_n > total_bytes - abs_off) { copy_hr = E_INVALIDARG; break; }
-                    if (copy_n) memcpy(static_cast<uint8_t *>(mapped) + (size_t)abs_off, data + src_off, copy_n);
+                    if (copy_n && !tt_probe_poke_copy(static_cast<uint8_t *>(mapped) + (size_t)abs_off, data + src_off, copy_n)) {
+                        copy_hr = E_DS_ACCESS_VIOLATION;
+                        break;
+                    }
                     if (!tt::checked_add(src_off, (size_t)rbytes[i], &src_off)) src_off = size;
                 }
             }
@@ -1630,8 +1661,9 @@ public:
         if (!stg) return E_OUTOFMEMORY;
         void *mapped = nullptr;
         if (!map_staging(stg, &mapped, size)) return E_FAIL;
-        if (size) memcpy(mapped, data, size);
+        bool copied = !size || tt_probe_poke_copy(mapped, data, size);
         unmap_staging(stg);
+        if (!copied) return E_DS_ACCESS_VIOLATION;
 
         if (!reset_cmd()) return E_FAIL;
         if (!tt_probe_com_iface(cl_, 19, true)) return E_FAIL;
@@ -1691,6 +1723,7 @@ class DsQueue final : public IDStorageQueue2 {
     bool counted_ = false;
     bool worker_started_ = false;
     bool worker_done_ = false;
+    pid_t worker_tid_ = 0;
     pid_t closer_tid_ = 0;
 
     pthread_mutex_t err_lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -1703,11 +1736,11 @@ class DsQueue final : public IDStorageQueue2 {
 
     static void release_cmd_refs(Cmd &c)
     {
-        if (c.file)       { c.file->Release();          c.file = nullptr; }
-        if (c.status_arr) { c.status_arr->Release();    c.status_arr = nullptr; }
-        if (c.d3d_res)    { safe_guest_release(c.d3d_res); c.d3d_res = nullptr; }
-        if (c.fence)      { safe_guest_release(c.fence);   c.fence = nullptr; }
-        if (c.ev_obj)     { tt_object_release(c.ev_obj);   c.ev_obj = nullptr; }
+        if (c.file)       { DsFile *f = c.file; c.file = nullptr; f->Release(); }
+        if (c.status_arr) { DsStatusArray *s = c.status_arr; c.status_arr = nullptr; s->Release(); }
+        if (c.d3d_res)    { tt::IUnknown *r = c.d3d_res; c.d3d_res = nullptr; safe_guest_release(r); }
+        if (c.fence)      { tt::IUnknown *fe = c.fence; c.fence = nullptr; safe_guest_release(fe); }
+        if (c.ev_obj)     { tt_object *ev = c.ev_obj; c.ev_obj = nullptr; tt_object_release(ev); }
     }
 
     void record_error(HRESULT hr, const Cmd &c)
@@ -1738,8 +1771,9 @@ class DsQueue final : public IDStorageQueue2 {
         UINT8 dst_type = (UINT8)((c.req.Options.Types >> 1) & 0x7Fu);
         if (dst_type == DS_DST_MEMORY) {
             if (size == 0) return S_OK;
-            if (!ds_probe_write(c.req.Destination.Memory.Buffer, size)) return E_DS_ACCESS_VIOLATION;
-            memcpy(c.req.Destination.Memory.Buffer, data, size);
+            if (!ds_in_user_range(c.req.Destination.Memory.Buffer, size) ||
+                !tt_probe_poke_copy(c.req.Destination.Memory.Buffer, data, size))
+                return E_DS_ACCESS_VIOLATION;
             return S_OK;
         }
         if (dst_type == DS_DST_BUFFER) {
@@ -1789,7 +1823,8 @@ class DsQueue final : public IDStorageQueue2 {
             if (src_sz > 0) {
                 if (!ds_probe_read(c.req.Source.Memory.Source, src_sz)) return E_DS_ACCESS_VIOLATION;
                 if (!src_owner.alloc(src_sz)) return E_OUTOFMEMORY;
-                memcpy(src_owner.ptr, c.req.Source.Memory.Source, src_sz);
+                if (!tt_probe_peek_copy(src_owner.ptr, c.req.Source.Memory.Source, src_sz))
+                    return E_DS_ACCESS_VIOLATION;
                 src_ptr = src_owner.ptr;
             } else {
                 src_ptr = nullptr;
@@ -1805,16 +1840,8 @@ class DsQueue final : public IDStorageQueue2 {
             uint16_t nt = 0; uint32_t ts = 0, lts = 0; size_t parsed_u = 0;
             if (!tt_gdeflate::parse_header(src_ptr, src_sz, nt, ts, lts, parsed_u) || parsed_u != usize)
                 return E_DS_DECOMPRESSION_ERROR;
-            if (dst_type == DS_DST_MEMORY) {
-                if (usize > 0 && !ds_probe_write(c.req.Destination.Memory.Buffer, usize))
-                    return E_DS_ACCESS_VIOLATION;
-                size_t got = 0;
-                if (!tt_gdeflate::decompress(src_ptr, src_sz,
-                                             static_cast<uint8_t *>(c.req.Destination.Memory.Buffer),
-                                             usize, &got, cpu_decomp_threads()) || got != usize)
-                    return E_DS_DECOMPRESSION_ERROR;
-                return S_OK;
-            }
+            if (dst_type == DS_DST_MEMORY && usize > 0 && !ds_probe_write(c.req.Destination.Memory.Buffer, usize))
+                return E_DS_ACCESS_VIOLATION;
             DsBuf decomp;
             if (!decomp.alloc(usize)) return E_OUTOFMEMORY;
             size_t got = 0;
@@ -1842,13 +1869,9 @@ class DsQueue final : public IDStorageQueue2 {
         return E_INVALIDARG;
     }
 
-    void worker_loop()
-    {
+    struct WorkerState {
+        DsQueue *q = nullptr;
         DsUring ring;
-        ring.init(128);
-
-        HRESULT batch_first_err = S_OK;
-
         std::vector<Cmd> work;
         std::vector<DsReadJob> jobs;
         std::vector<DsBuf> bufs;
@@ -1857,11 +1880,138 @@ class DsQueue final : public IDStorageQueue2 {
         std::vector<HRESULT> prep_hr;
         std::vector<size_t> valid_jobs;
         std::vector<DsReadJob> compact;
+        size_t work_idx = 0;
+        size_t reqs_accounted = 0;
+        size_t batch_start = 0;
+        size_t batch_n = 0;
+    };
+
+    static void worker_state_unwind_end(void *p)
+    {
+        auto *ws = static_cast<WorkerState *>(p);
+        if (!ws) return;
+        for (size_t k = 0; k < ws->batch_n && k < ws->acquired_fd.size(); k++) {
+            if (ws->acquired_fd[k]) {
+                ws->acquired_fd[k] = 0;
+                size_t wi = ws->batch_start + k;
+                if (wi < ws->work.size() && ws->work[wi].file)
+                    ws->work[wi].file->release_fd_plain();
+            }
+        }
+        ws->batch_n = 0;
+        if (ws->reqs_accounted < ws->work.size()) {
+            uint32_t dropped = 0;
+            for (size_t j = ws->reqs_accounted; j < ws->work.size(); j++) {
+                if (ws->work[j].type == DS_CMD_REQUEST) dropped++;
+            }
+            ws->reqs_accounted = ws->work.size();
+            if (dropped) {
+                tt::PlainLock l(ws->q->lock_);
+                uint32_t cur = ws->q->queued_reqs_;
+                __atomic_store_n(&ws->q->queued_reqs_, cur >= dropped ? cur - dropped : 0u, __ATOMIC_RELEASE);
+            }
+        }
+        ws->ring.destroy();
+    }
+
+    static void worker_state_unwind_seh(void *p)
+    {
+        auto *ws = static_cast<WorkerState *>(p);
+        if (!ws) return;
+        for (size_t k = 0; k < ws->batch_n && k < ws->acquired_fd.size(); k++) {
+            if (ws->acquired_fd[k]) {
+                ws->acquired_fd[k] = 0;
+                size_t wi = ws->batch_start + k;
+                if (wi < ws->work.size() && ws->work[wi].file)
+                    ws->work[wi].file->release_fd();
+            }
+        }
+        ws->batch_n = 0;
+        if (ws->reqs_accounted < ws->work.size()) {
+            uint32_t dropped = 0;
+            for (size_t j = ws->reqs_accounted; j < ws->work.size(); j++) {
+                if (ws->work[j].type == DS_CMD_REQUEST) dropped++;
+            }
+            if (dropped) {
+                tt::ScopedLock l(ws->q->lock_);
+                ws->reqs_accounted = ws->work.size();
+                uint32_t cur = ws->q->queued_reqs_;
+                __atomic_store_n(&ws->q->queued_reqs_, cur >= dropped ? cur - dropped : 0u, __ATOMIC_RELEASE);
+            } else {
+                ws->reqs_accounted = ws->work.size();
+            }
+        }
+        ws->bufs.clear();
+        ws->ring.destroy();
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo cont(ws, worker_state_unwind_seh, /*at_end=*/false);
+            while (ws->work_idx < ws->work.size()) {
+                release_cmd_refs(ws->work[ws->work_idx]);
+                ws->work_idx++;
+            }
+            ws->q->uploader_.cleanup();
+            cont.end();
+        }
+        tt_nosuspend_enter();
+        for (auto *e = tt_undos.top; e-- != tt_undos.e;)
+            if (e->obj == ws && e->undo == worker_state_unwind_end) { e->obj = nullptr; break; }
+        tt_nosuspend_leave();
+        delete ws;
+    }
+
+    static void worker_entry_unwind_end(void *p)
+    {
+        DsQueue *q = static_cast<DsQueue *>(p);
+        if (!q) return;
+        tt::PlainLock l(q->lock_);
+        q->worker_done_ = true;
+        q->worker_tid_ = 0;
+        pthread_cond_broadcast(&q->cv_);
+    }
+
+    static void worker_entry_unwind_seh(void *p)
+    {
+        DsQueue *q = static_cast<DsQueue *>(p);
+        if (!q) return;
+        {
+            tt::ScopedLock l(q->lock_);
+            q->worker_done_ = true;
+            q->worker_tid_ = 0;
+            pthread_cond_broadcast(&q->cv_);
+            for (auto *e = tt_undos.top; e-- != tt_undos.e;)
+                if (e->obj == q && e->undo == worker_entry_unwind_end) { e->obj = nullptr; break; }
+        }
+        if (!tt_unwind_ending) q->drop_alive_ref();
+    }
+
+    void worker_loop()
+    {
+        auto *ws = new (std::nothrow) WorkerState();
+        if (!ws) return;
+        ws->q = this;
+        ws->ring.init(128);
+        tt::UnwindUndo ws_end(ws, worker_state_unwind_end, /*at_end=*/true);
+        tt::UnwindUndo ws_seh(ws, worker_state_unwind_seh, /*at_end=*/false);
+
+        HRESULT batch_first_err = S_OK;
+
+        DsUring &ring = ws->ring;
+        auto &work = ws->work;
+        auto &jobs = ws->jobs;
+        auto &bufs = ws->bufs;
+        auto &direct_mem = ws->direct_mem;
+        auto &acquired_fd = ws->acquired_fd;
+        auto &prep_hr = ws->prep_hr;
+        auto &valid_jobs = ws->valid_jobs;
+        auto &compact = ws->compact;
 
         for (;;) {
             work.clear();
             {
                 tt::ScopedLock l(lock_);
+                ws->work_idx = 0;
+                ws->reqs_accounted = 0;
+                ws->batch_n = 0;
                 while (submitted_.empty() && !closed_ && !tt_process_only_exiter() && !tt_process_is_terminating())
                     tt_cond_wait_look(&cv_, &lock_);
                 if (submitted_.empty() && (closed_ || tt_process_only_exiter() || tt_process_is_terminating())) break;
@@ -1888,14 +2038,17 @@ class DsQueue final : public IDStorageQueue2 {
                         !tt::try_vec_grow(prep_hr, n) || !tt::try_vec_grow(valid_jobs, n) ||
                         !tt::try_vec_grow(compact, n)) {
                         for (size_t k = 0; k < n; k++) {
+                            ws->work_idx = i + k;
                             Cmd &c = work[i + k];
                             if (batch_first_err == S_OK) batch_first_err = E_OUTOFMEMORY;
                             if (!c.cancelled) record_error(E_OUTOFMEMORY, c);
                             release_cmd_refs(c);
+                            ws->work_idx = i + k + 1;
                         }
                         {
                             tt::ScopedLock l(lock_);
                             __atomic_store_n(&queued_reqs_, queued_reqs_ >= n ? queued_reqs_ - (uint32_t)n : 0u, __ATOMIC_RELEASE);
+                            ws->reqs_accounted = run_end;
                         }
                         i = run_end;
                         continue;
@@ -1907,6 +2060,8 @@ class DsQueue final : public IDStorageQueue2 {
                     acquired_fd.assign(n, 0);
                     prep_hr.assign(n, S_OK);
                     valid_jobs.clear();
+                    ws->batch_start = i;
+                    ws->batch_n = n;
 
                     for (size_t k = 0; k < n; k++) {
                         Cmd &c = work[i + k];
@@ -1957,8 +2112,12 @@ class DsQueue final : public IDStorageQueue2 {
                     }
 
                     for (size_t k = 0; k < n; k++) {
+                        ws->work_idx = i + k;
                         Cmd &c = work[i + k];
-                        if (acquired_fd[k]) c.file->release_fd();
+                        if (acquired_fd[k]) {
+                            acquired_fd[k] = 0;
+                            c.file->release_fd();
+                        }
                         HRESULT rhr = prep_hr[k] < 0 ? prep_hr[k] : jobs[k].hr;
                         HRESULT hr = execute_single_request(c, direct_mem[k] ? nullptr : &bufs[k],
                                                             direct_mem[k] != 0, c.req.Source.File.Size, rhr);
@@ -1967,16 +2126,20 @@ class DsQueue final : public IDStorageQueue2 {
                             if (!c.cancelled) record_error(hr, c);
                         }
                         release_cmd_refs(c);
+                        ws->work_idx = i + k + 1;
                     }
+                    ws->batch_n = 0;
                     bufs.clear();
                     {
                         tt::ScopedLock l(lock_);
                         __atomic_store_n(&queued_reqs_, queued_reqs_ >= n ? queued_reqs_ - (uint32_t)n : 0u, __ATOMIC_RELEASE);
+                        ws->reqs_accounted = run_end;
                     }
                     i = run_end;
                     continue;
                 }
 
+                ws->work_idx = i;
                 Cmd &c = work[i++];
                 if (c.type == DS_CMD_REQUEST) {
                     HRESULT hr = execute_single_request(c, nullptr, false, 0, S_OK);
@@ -1985,12 +2148,18 @@ class DsQueue final : public IDStorageQueue2 {
                         if (!c.cancelled) record_error(hr, c);
                     }
                     release_cmd_refs(c);
-                    tt::ScopedLock l(lock_);
-                    if (queued_reqs_ > 0) __atomic_store_n(&queued_reqs_, queued_reqs_ - 1u, __ATOMIC_RELEASE);
+                    ws->work_idx = i;
+                    {
+                        tt::ScopedLock l(lock_);
+                        if (queued_reqs_ > 0) __atomic_store_n(&queued_reqs_, queued_reqs_ - 1u, __ATOMIC_RELEASE);
+                        ws->reqs_accounted = i;
+                    }
                 } else if (c.type == DS_CMD_STATUS) {
                     if (c.status_arr) c.status_arr->complete(c.status_idx, batch_first_err);
                     batch_first_err = S_OK;
                     release_cmd_refs(c);
+                    ws->work_idx = i;
+                    ws->reqs_accounted = i;
                 } else if (c.type == DS_CMD_SIGNAL) {
                     HRESULT shr = S_OK;
                     if (c.fence && tt_probe_com_iface(c.fence, 11, true)) {
@@ -2003,25 +2172,46 @@ class DsQueue final : public IDStorageQueue2 {
                         record_error(shr, c);
                     }
                     release_cmd_refs(c);
+                    ws->work_idx = i;
+                    ws->reqs_accounted = i;
                 } else if (c.type == DS_CMD_EVENT) {
                     if (c.ev_obj) tt_event_set(c.ev_obj);
                     release_cmd_refs(c);
+                    ws->work_idx = i;
+                    ws->reqs_accounted = i;
                 }
             }
         }
 
         ring.destroy();
         uploader_.cleanup();
+        tt_nosuspend_enter();
+        ws_seh.end();
+        ws_end.end();
+        tt_nosuspend_leave();
+        delete ws;
     }
 
     static DWORD WINAPI worker_entry(void *arg)
     {
         DsQueue *q = static_cast<DsQueue *>(arg);
+        const pid_t tid = (pid_t)syscall(SYS_gettid);
+        tt::UnwindUndo entry_end((void *)nullptr, worker_entry_unwind_end, /*at_end=*/true);
+        tt::UnwindUndo entry_seh((void *)nullptr, worker_entry_unwind_seh, /*at_end=*/false);
+        {
+            tt::ScopedLock l(q->lock_);
+            q->worker_tid_ = tid;
+            entry_end.held(q);
+            entry_seh.held(q);
+        }
         q->worker_loop();
         {
             tt::ScopedLock l(q->lock_);
             q->worker_done_ = true;
+            q->worker_tid_ = 0;
             pthread_cond_broadcast(&q->cv_);
+            entry_seh.end();
+            entry_end.end();
         }
         q->drop_alive_ref();
         return 0;
@@ -2105,7 +2295,7 @@ public:
     {
         if (!tt_probe_read_obj(request)) return;
         DSTORAGE_REQUEST snap = {};
-        memcpy(&snap, request, sizeof snap);
+        if (!tt_probe_peek_copy(&snap, request, sizeof snap)) return;
 
         tt::CallRefs self;
         AddRef();
@@ -2284,7 +2474,9 @@ public:
         HANDLE th = nullptr;
         {
             tt::ScopedLock l(lock_);
+            if (worker_tid_ && worker_tid_ == me) return;
             while (worker_started_ && !worker_done_ && !tt_process_is_shutting_down()) {
+                if (worker_tid_ && worker_tid_ == me) return;
                 if (!closer_tid_ || tt_thread_tid_stopped(closer_tid_, false)) {
                     closer_tid_ = me;
                     th = worker_thread_;
@@ -2448,7 +2640,7 @@ public:
         if (!tt_probe_read_obj(desc)) return E_POINTER;
 
         DSTORAGE_QUEUE_DESC snap = {};
-        memcpy(&snap, desc, sizeof snap);
+        if (!tt_probe_peek_copy(&snap, desc, sizeof snap)) return E_POINTER;
         if (snap.SourceType != DS_SOURCE_FILE && snap.SourceType != DS_SOURCE_MEMORY)
             return E_DS_INVALID_SOURCE_TYPE;
         if (snap.Capacity < DS_MIN_QUEUE_CAP || snap.Capacity > DS_MAX_QUEUE_CAP)
@@ -2742,8 +2934,8 @@ static WINAPI HRESULT tt_DStorageSetConfiguration(const tt_ds::DSTORAGE_CONFIGUR
 {
     tt_ds::DSTORAGE_CONFIGURATION1 cfg1 = {};
     if (configuration) {
-        if (!tt_probe_read_obj(configuration)) return E_POINTER;
-        memcpy(&cfg1, configuration, sizeof(*configuration));
+        if (!tt_probe_read_obj(configuration) || !tt_probe_peek_copy(&cfg1, configuration, sizeof(*configuration)))
+            return E_POINTER;
     }
     tt::ScopedLock l(tt_ds::gstate().lock);
     if (tt_ds::gstate().active_queues > 0 || tt_ds::gstate().active_files > 0)
@@ -2756,8 +2948,8 @@ static WINAPI HRESULT tt_DStorageSetConfiguration1(const tt_ds::DSTORAGE_CONFIGU
 {
     tt_ds::DSTORAGE_CONFIGURATION1 cfg1 = {};
     if (configuration) {
-        if (!tt_probe_read_obj(configuration)) return E_POINTER;
-        memcpy(&cfg1, configuration, sizeof(cfg1));
+        if (!tt_probe_read_obj(configuration) || !tt_probe_peek_copy(&cfg1, configuration, sizeof(cfg1)))
+            return E_POINTER;
         if (cfg1.ForceFileBuffering && !cfg1.DisableBypassIO) return E_INVALIDARG;
     }
     tt::ScopedLock l(tt_ds::gstate().lock);

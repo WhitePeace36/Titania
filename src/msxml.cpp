@@ -1164,23 +1164,56 @@ HRESULT tt_VariantCopyInd_(VARIANT *d, const VARIANT *s)
 }
 static void addref_com_safe(IUnknown *p) { if (p && probe_com_slots3(p)) { tt::AppCall app; p->AddRef(); } }
 static void free_bstr_safe(void *p) { tt_SysFreeString(static_cast<BSTR>(p)); }
+static void unaccess_sa_safe(void *p)
+{
+    typedef HRESULT (WINAPI *unaccess_fn)(SAFEARRAY *);
+    static void *slot_;
+    unaccess_fn const fn = (unaccess_fn)tt_cached_builtin(&slot_, "oleaut32", "SafeArrayUnaccessData");
+    if (fn && p && !tt_unwind_ending) fn(static_cast<SAFEARRAY *>(p));
+}
 static HRESULT read_byte_safearray(SAFEARRAY *sa_in, tt::TryBuf *out)
 {
-    if (!sa_in) return E_INVALIDARG;
+    if (out) out->clear();
+    if (!sa_in || !out) return E_INVALIDARG;
+    typedef HRESULT (WINAPI *access_fn)(SAFEARRAY *, void **);
+    static void *access_slot_;
+    access_fn const fn_access = (access_fn)tt_cached_builtin(&access_slot_, "oleaut32", "SafeArrayAccessData");
+    if (!fn_access) return E_FAIL;
+    void *pv = nullptr;
+    HRESULT ahr = fn_access(sa_in, &pv);
+    if (ahr < 0) return ahr;
+    tt::UnwindUndo sa_undo(sa_in, unaccess_sa_safe);
     SAFEARRAY sa{};
-    if (!tt_probe_peek_copy(&sa, sa_in, sizeof(sa))) return E_INVALIDARG;
-    if (sa.cDims != 1 || sa.cbElements != 1) return E_INVALIDARG;
+    if (!tt_probe_peek_copy(&sa, sa_in, sizeof(sa)) || sa.cDims != 1 || sa.cbElements != 1) {
+        sa_undo.end();
+        unaccess_sa_safe(sa_in);
+        return E_INVALIDARG;
+    }
     size_t n = sa.rgsabound[0].cElements;
-    if (!n) return S_OK;
-    if (!sa.pvData || !tt_mem_readable(sa.pvData, n)) return E_INVALIDARG;
+    if (!n) {
+        sa_undo.end();
+        unaccess_sa_safe(sa_in);
+        return S_OK;
+    }
+    if (!pv || !tt_mem_readable(pv, n)) {
+        sa_undo.end();
+        unaccess_sa_safe(sa_in);
+        return E_INVALIDARG;
+    }
+    tt::TryBuf tmp;
     char chunk[2048];
-    const char *src = static_cast<const char *>(sa.pvData);
+    const char *src = static_cast<const char *>(pv);
+    HRESULT hr = S_OK;
     for (size_t off = 0; off < n; ) {
         size_t take = n - off < sizeof(chunk) ? (n - off) : sizeof(chunk);
-        if (!tt_probe_peek_copy(chunk, src + off, take)) return E_INVALIDARG;
-        if (!out->append(chunk, take)) return E_OUTOFMEMORY;
+        if (!tt_probe_peek_copy(chunk, src + off, take)) { hr = E_INVALIDARG; break; }
+        if (!tmp.append(chunk, take)) { hr = E_OUTOFMEMORY; break; }
         off += take;
     }
+    sa_undo.end();
+    unaccess_sa_safe(sa_in);
+    if (hr < 0) return hr;
+    out->swap(tmp);
     return S_OK;
 }
 static void free_var_box_safe(void *p)
