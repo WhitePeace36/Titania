@@ -2538,13 +2538,16 @@ struct RectClip final : Obj<IDCompRectClip, DCompKind::RectClip> {
 };
 
 struct TileNode { UINT gx, gy; ComNode *tex; TileNode *next; };
+static void free_tiles_unwind(void *p);
 static void free_tiles(TileNode *head)
 {
     while (head) {
         TileNode *nx = head->next;
         ComNode *t = head->tex;
         delete head;
-        com_unpin(t);
+        tt::UnwindUndo rest_u(nx, free_tiles_unwind);
+        if (t) com_unpin(t);
+        rest_u.end();
         head = nx;
     }
 }
@@ -3416,14 +3419,25 @@ struct TargetJunk {
     std::vector<Item> stale_items;
     void release()
     {
-        for (Item &it : stale_items) { ComNode *tx = it.tex; it.tex = NULL; com_unpin(tx); }
-        stale_items.clear();
-        for (void **o : { &rtv, &bb, &chain }) { rel(*o); *o = NULL; }
-        com_unpin(chain_dev); chain_dev = NULL;
-        com_unpin(adev); adev = NULL;
+        if (tt_unwind_ending) return;
+        while (!stale_items.empty()) {
+            ComNode *tx = stale_items.back().tex;
+            stale_items.pop_back();
+            if (tx) com_unpin(tx);
+        }
+        for (void **o : { &rtv, &bb, &chain }) {
+            if (void *p = *o) { *o = NULL; rel(p); }
+        }
+        if (ComNode *p = chain_dev) { chain_dev = NULL; com_unpin(p); }
+        if (ComNode *p = adev) { adev = NULL; com_unpin(p); }
         tt_vk_blend_next(NULL);   /* (as rel_chain) */
-        if (latency) { k32_close(latency); latency = NULL; }
-        if (pipe) { pipe_free(pipe); pipe = NULL; }
+        if (HANDLE h = latency) { latency = NULL; k32_close(h); }
+        if (Pipe *p = pipe) { pipe = NULL; pipe_free(p); }
+        while (!scene.nodes.empty()) {
+            tt::IUnknown *u = scene.nodes.back().content;
+            scene.nodes.pop_back();
+            if (u) u->Release();
+        }
         scene = Scene();
     }
     ~TargetJunk() { release(); }
@@ -3516,9 +3530,9 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
             if (!presenting) close(&junk);
             del = drop(&junk);
         }
+        delete del;
         junk.release();
         if (old_root) old_root->Release();
-        delete del;
     }
     /* the D3D11 device of what it shows, host-pinned; NULL: nothing yet. (The first content's; compose finds out if another's
      * is the first one visible.) */
@@ -4029,16 +4043,24 @@ enum { DEV_CreateBuffer = 3, DEV_CreateShaderResourceView = 7, DEV_CreateVertexS
        CTX_RSSetScissorRects = 45, CTX_UpdateSubresource = 48, CTX1_SwapDeviceContextState = 131, CTX1_ClearView = 132 };
 TT_GUID(IID_ID3D11Device1, 0xa04bfb29, 0x08ef, 0x43d6, 0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86);
 TT_GUID(IID_ID3D11DeviceContext1, 0xbb2c6faa, 0xb5fb, 0x4082, 0x8e, 0x6b, 0x38, 0x8b, 0x8c, 0xfa, 0x90, 0xe1);
+void pipe_free_unwind(void *q);
 void pipe_free(Pipe *p)
 {
-    if (!p) return;
-    void *objs[15] = { p->ctx1, p->state, p->vs, p->ps, p->cb, p->gvs, p->gps, p->gcb, p->blend, p->noblend, p->rast, p->linear, p->point, p->scratch, p->dev };
-    struct { void *tex, *rtv; } layers[max_layers];
-    for (int i = 0; i < max_layers; i++) { layers[i].tex = p->layers[i].tex; layers[i].rtv = p->layers[i].rtv; }
+    if (!p || tt_unwind_ending) return;
+    tt::UnwindUndo u(p, pipe_free_unwind);
+    for (int i = max_layers; i--;) {
+        if (void *rtv = p->layers[i].rtv) { p->layers[i].rtv = NULL; rel(rtv); }
+        if (void *tex = p->layers[i].tex) { p->layers[i].tex = NULL; rel(tex); }
+    }
+    void **objs[15] = { &p->ctx1, &p->state, &p->vs, &p->ps, &p->cb, &p->gvs, &p->gps, &p->gcb,
+                        &p->blend, &p->noblend, &p->rast, &p->linear, &p->point, &p->scratch, &p->dev };
+    for (void **slot : objs) {
+        if (void *o = *slot) { *slot = NULL; rel(o); }
+    }
+    u.end();
     delete p;
-    for (void *o : objs) rel(o);
-    for (auto &l : layers) { rel(l.rtv); rel(l.tex); }
 }
+void pipe_free_unwind(void *q) { pipe_free(static_cast<Pipe *>(q)); }
 void pipe_restore_prev(void *p)
 {
     if (!p || tt_unwind_ending) return;
@@ -4625,18 +4647,26 @@ void drop_item_vec(void *p)
 {
     if (!p || tt_unwind_ending) return;
     auto *v = static_cast<std::vector<Item> *>(p);
-    for (Item &it : *v) {
-        ComNode *tx = it.tex;
-        it.tex = NULL;
-        com_unpin(tx);
+    tt::UnwindUndo retry(v, drop_item_vec);
+    while (!v->empty()) {
+        ComNode *tx = v->back().tex;
+        v->pop_back();
+        if (tx) com_unpin(tx);
     }
-    v->clear();
+    retry.end();
 }
 void drop_item_vec_free(void *p)
 {
     if (!p || tt_unwind_ending) return;
-    drop_item_vec(p);
-    delete static_cast<std::vector<Item> *>(p);
+    auto *v = static_cast<std::vector<Item> *>(p);
+    tt::UnwindUndo retry(v, drop_item_vec_free);
+    while (!v->empty()) {
+        ComNode *tx = v->back().tex;
+        v->pop_back();
+        if (tx) com_unpin(tx);
+    }
+    retry.end();
+    delete v;
 }
 void rel_chain_unwind(void *p) { if (p && !tt_unwind_ending) rel_chain(p); }
 /* t's tree, at the next frame's time, into its swapchain (made when there is none); called with lock held and dev's
@@ -4652,7 +4682,7 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
             stale->swap(t->scratch_items);
             pthread_mutex_unlock(&lock);
             tt::UnwindUndo stale_u(stale, drop_item_vec_free);
-            for (Item &it : *stale) { ComNode *tx = it.tex; it.tex = NULL; com_unpin(tx); }
+            while (!stale->empty()) { ComNode *tx = stale->back().tex; stale->pop_back(); if (tx) com_unpin(tx); }
             stale_u.end();
             delete stale;
             pthread_mutex_lock(&lock);
@@ -4660,7 +4690,7 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
             std::vector<Item> local_stale;
             local_stale.swap(t->scratch_items);
             pthread_mutex_unlock(&lock);
-            for (Item &it : local_stale) { ComNode *tx = it.tex; it.tex = NULL; com_unpin(tx); }
+            while (!local_stale.empty()) { ComNode *tx = local_stale.back().tex; local_stale.pop_back(); if (tx) com_unpin(tx); }
             pthread_mutex_lock(&lock);
         }
         if (t->dead || t->presenting || t->claims) return NULL;
@@ -4762,8 +4792,7 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
             out = t->chain; ref(out);
         }
         tt::UnwindUndo out_u(out, rel_chain_unwind);
-        for (Item &it : items) { ComNode *tx = it.tex; it.tex = NULL; com_unpin(tx); }
-        items.clear();
+        while (!items.empty()) { ComNode *tx = items.back().tex; items.pop_back(); if (tx) com_unpin(tx); }
         items_u.end();
         d_u.end();
         com_unpin(d); d = NULL;
@@ -4795,7 +4824,7 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
         tt::UnwindUndo d_u(d, com_unpin_cb);
         tt::UnwindUndo drop_u(drop, drop_item_vec_free);
         if (drop) {
-            for (Item &it : *drop) { ComNode *tx = it.tex; it.tex = NULL; com_unpin(tx); }
+            while (!drop->empty()) { ComNode *tx = drop->back().tex; drop->pop_back(); if (tx) com_unpin(tx); }
             drop_u.end();
             delete drop;
         }
@@ -4954,45 +4983,58 @@ template <class P> bool show(Target *t, P pick, const Ask &a)
 /* outside the lock (a new thread runs the program's DllMain functions): what animate() wants done */
 void *pin_wanted; bool animator_wanted;
 void start_animator();
+struct HoldState {
+    HoldBatch batch;
+    TargetJunk junk;
+};
+void drop_hold_state_end(void *p)
+{
+    if (!p) return;
+    drop_hold_batch_at_end(&static_cast<HoldState *>(p)->batch);
+}
+void drop_hold_state_drain(HoldState *st)
+{
+    st->junk.release();
+    while (!st->batch.v.empty()) {
+        Target *del = NULL;
+        {
+            Lock l;
+            if (!st->batch.v.empty()) {
+                Target *cur = st->batch.v.back();
+                st->batch.v.back() = NULL;
+                st->batch.v.pop_back();
+                if (cur) del = cur->drop(&st->junk);
+            }
+        }
+        delete del;
+        st->junk.release();
+    }
+}
+void drop_hold_state_seh(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    HoldState *st = static_cast<HoldState *>(p);
+    tt::UnwindUndo retry(st, drop_hold_state_seh);
+    drop_hold_state_drain(st);
+    retry.end();
+    tt_nosuspend_enter();
+    for (auto *e = tt_undos.top; e-- != tt_undos.e;)
+        if (e->obj == st && e->undo == drop_hold_state_end) { e->obj = nullptr; break; }
+    tt_nosuspend_leave();
+    delete st;
+}
 /* the targets pick() chooses (asked under the lock), the program's sync interval for the first only (one wait for a
  * refresh, review 107 R-L8) */
 template <class P> bool show_targets(P pick, Ask a)
 {
     bool shown = false;
-    /* Heap-allocated HoldBatch so obj is never on the stack (at_end=true runs even after frame/thread exit):
+    /* Heap-allocated HoldState so obj is never on the stack (at_end=true runs even after frame/thread exit):
      * - hover_end (at_end=true, outer): PlainLock-only holds-- on TerminateThread (zero Lock/AppCall/delete).
-     * - hover_seh (at_end=false, inner): runs first on normal SEH unwind (outside tt_nosuspend), clears each
-     *   slot and drops/deletes dead targets cleanly, then nulls hover_end via end_ptr before deleting batch. */
-    struct HoldState {
-        HoldBatch batch;
-        tt::UnwindUndo *end_u = NULL;
-    };
-    auto drop_state_end = [](void *p) {
-        if (!p) return;
-        drop_hold_batch_at_end(&static_cast<HoldState *>(p)->batch);
-    };
-    auto drop_state_seh = [](void *p) {
-        if (!p || tt_unwind_ending) return;
-        HoldState *st = static_cast<HoldState *>(p);
-        for (Target *&slot : st->batch.v) {
-            TargetJunk junk;
-            Target *del = NULL;
-            {
-                Lock l;
-                if (Target *cur = slot) {
-                    slot = NULL;
-                    del = cur->drop(&junk);
-                }
-            }
-            junk.release();
-            delete del;
-        }
-        if (st->end_u) st->end_u->held(nullptr);
-        delete st;
-    };
+     * - hover_seh (at_end=false, inner): runs first on normal SEH unwind (outside tt_nosuspend), drains back-to-front
+     *   under chained-SEH re-arming, then clears hover_end before deleting state. */
     HoldState *st = NULL;
-    tt::UnwindUndo hover_end((void *)nullptr, drop_state_end, true);
-    tt::UnwindUndo hover_seh((void *)nullptr, drop_state_seh, false);
+    tt::UnwindUndo hover_end((void *)nullptr, drop_hold_state_end, true);
+    tt::UnwindUndo hover_seh((void *)nullptr, drop_hold_state_seh, false);
     {
         Lock l;
         for (Target *t : targets) {
@@ -5000,7 +5042,6 @@ template <class P> bool show_targets(P pick, Ask a)
             if (!st) {
                 st = new (std::nothrow) HoldState();
                 if (!st) break;
-                st->end_u = &hover_end;
                 hover_end.held(st);
                 hover_seh.held(st);
             }
@@ -5010,18 +5051,18 @@ template <class P> bool show_targets(P pick, Ask a)
         }
     }
     if (st) {
-        for (size_t i = 0; i < st->batch.v.size(); i++) {
-            Target *t = st->batch.v[i];
+        while (!st->batch.v.empty()) {
+            Target *t = st->batch.v.back();
             if (show(t, pick, a)) { shown = true; a.sync = 0; }
-            TargetJunk junk;
             Target *del = NULL;
             {
                 Lock l;
-                st->batch.v[i] = NULL;
-                del = t->drop(&junk);
+                st->batch.v.back() = NULL;
+                st->batch.v.pop_back();
+                del = t->drop(&st->junk);
             }
-            junk.release();
             delete del;
+            st->junk.release();
         }
         hover_seh.held(nullptr);
         hover_end.held(nullptr);
@@ -5572,6 +5613,148 @@ void tt_dcomp_attach(void)
 void tt_dcomp_window_changed(void) { wake_animator(); }
 void tt_dcomp_hook_glass_d3d(void) { hook_glass_d3d(); }
 
+static __attribute__((noinline)) int64_t dcomp_test_h46_animator_due_seh()
+{
+    /* H46-COM-05: animator_drop_due_seh chained-SEH re-arming, boxed TargetJunk, del-before-release, due_end clearing. */
+    static jmp_buf h46_jb;
+    static int h46_rel[6], h46_ord[8], h46_ord_n, h46_jumps, h46_retry_seen;
+    memset(h46_rel, 0, sizeof(h46_rel));
+    memset(h46_ord, 0, sizeof(h46_ord));
+    h46_ord_n = 0; h46_jumps = 0; h46_retry_seen = 0;
+    struct H46Mock final : tt::IUnknown {
+        int idx, jump_val;
+        H46Mock(int i, int jv) : idx(i), jump_val(jv) {}
+        HRESULT WINAPI QueryInterface(const GUID &, void **o) override { if (o) *o = NULL; return E_NOINTERFACE; }
+        ULONG WINAPI AddRef() override { return 1; }
+        ULONG WINAPI Release() override
+        {
+            h46_rel[idx]++;
+            if (h46_ord_n < 8) h46_ord[h46_ord_n++] = idx;
+            if (jump_val) {
+                int jv = jump_val;
+                jump_val = 0;
+                _longjmp(h46_jb, jv);
+            }
+            return 0;
+        }
+    };
+    Core core;
+    H46Mock mDev1(0, 2), mAdev1(1, 3), mCont1(2, 0), mDev0(3, 0), mCdev0(4, 0), mCont0(5, 0);
+    ComNode *dev1 = new (std::nothrow) ComNode(&mDev1);
+    ComNode *adev1 = new (std::nothrow) ComNode(&mAdev1);
+    ComNode *dev0 = new (std::nothrow) ComNode(&mDev0);
+    ComNode *cdev0 = new (std::nothrow) ComNode(&mCdev0);
+    Target *t0 = new (std::nothrow) Target(&core);
+    Target *t1 = new (std::nothrow) Target(&core);
+    AnimatorDueBatch *b = new (std::nothrow) AnimatorDueBatch();
+    if (!dev1 || !adev1 || !dev0 || !cdev0 || !t0 || !t1 || !b) {
+        delete dev1; delete adev1; delete dev0; delete cdev0; delete t0; delete t1; delete b;
+        return -1;
+    }
+    t1->dead = true; t1->holds = 1; t1->adev = adev1;
+    Node n1 = {}; n1.content = &mCont1; t1->scene.nodes.push_back(n1);
+    t0->dead = true; t0->holds = 1; t0->chain_dev = cdev0;
+    Node n0 = {}; n0.content = &mCont0; t0->scene.nodes.push_back(n0);
+    b->v.push_back({ t0, dev0 });
+    b->v.push_back({ t1, dev1 });
+    auto run_inner = +[](AnimatorDueBatch *batch) __attribute__((noinline)) {
+        tt::UnwindUndo due_end(batch, animator_drop_due_end, true);
+        tt::UnwindUndo due_seh(batch, animator_drop_due_seh, false);
+        _longjmp(h46_jb, 1);
+    };
+    unsigned saved_locks = tt_unwind_locks.n;
+#if !TT_64
+    uintptr_t saved_fs0 = tt_undo_chain();
+#endif
+    int rc = _setjmp(h46_jb);
+    if (rc == 0) {
+        run_inner(b);
+    } else {
+        h46_jumps++;
+        tt_unwind_locks.n = saved_locks;
+#if !TT_64
+        tt_undo_chain_set(saved_fs0);
+#endif
+        if (rc == 2 || rc == 3) {
+            for (auto *e = tt_undos.top; e-- != tt_undos.e;) {
+                if (e->obj == b && e->undo == animator_drop_due_seh) { h46_retry_seen++; break; }
+                if (e->obj == b && e->undo == animator_drop_due_end) break;
+            }
+        }
+        if (h46_jumps <= 4) tt_undo_left();
+    }
+    bool ok = (h46_jumps == 3 && h46_retry_seen == 2 && h46_ord_n == 6);
+    for (int i = 0; i < 6; i++) if (h46_rel[i] != 1 || h46_ord[i] != i) ok = false;
+    return ok ? 1 : 0;
+}
+
+static __attribute__((noinline)) int64_t dcomp_test_h46_drop_item_vec()
+{
+    /* H46-COM-05: drop_item_vec_free & drop_item_vec chained-SEH re-arming back-to-front drain. */
+    static jmp_buf h46v_jb;
+    static int h46v_rel[3], h46v_ord[4], h46v_ord_n, h46v_jumps;
+    struct H46VecMock final : tt::IUnknown {
+        int idx, jump_val;
+        H46VecMock(int i, int jv) : idx(i), jump_val(jv) {}
+        HRESULT WINAPI QueryInterface(const GUID &, void **o) override { if (o) *o = NULL; return E_NOINTERFACE; }
+        ULONG WINAPI AddRef() override { return 1; }
+        ULONG WINAPI Release() override
+        {
+            h46v_rel[idx]++;
+            if (h46v_ord_n < 4) h46v_ord[h46v_ord_n++] = idx;
+            if (jump_val) {
+                int jv = jump_val;
+                jump_val = 0;
+                _longjmp(h46v_jb, jv);
+            }
+            return 0;
+        }
+    };
+    auto run_case = [](bool free_vec) -> bool {
+        memset(h46v_rel, 0, sizeof(h46v_rel));
+        memset(h46v_ord, 0, sizeof(h46v_ord));
+        h46v_ord_n = 0; h46v_jumps = 0;
+        H46VecMock m0(0, 0), m1(1, 3), m2(2, 2);
+        ComNode *c0 = new (std::nothrow) ComNode(&m0);
+        ComNode *c1 = new (std::nothrow) ComNode(&m1);
+        ComNode *c2 = new (std::nothrow) ComNode(&m2);
+        std::vector<Item> local_v;
+        std::vector<Item> *v = free_vec ? new (std::nothrow) std::vector<Item>() : &local_v;
+        if (!c0 || !c1 || !c2 || !v) {
+            delete c0; delete c1; delete c2;
+            if (free_vec) delete v;
+            return false;
+        }
+        v->resize(3);
+        (*v)[0].tex = c0; (*v)[1].tex = c1; (*v)[2].tex = c2;
+        auto run_inner = +[](std::vector<Item> *vp, bool fv) __attribute__((noinline)) {
+            tt::UnwindUndo u(vp, fv ? drop_item_vec_free : drop_item_vec);
+            _longjmp(h46v_jb, 1);
+        };
+        unsigned saved_locks = tt_unwind_locks.n;
+#if !TT_64
+        uintptr_t saved_fs0 = tt_undo_chain();
+#endif
+        int rc = _setjmp(h46v_jb);
+        if (rc == 0) {
+            run_inner(v, free_vec);
+        } else {
+            h46v_jumps++;
+            tt_unwind_locks.n = saved_locks;
+#if !TT_64
+            tt_undo_chain_set(saved_fs0);
+#endif
+            if (h46v_jumps <= 4) tt_undo_left();
+        }
+        bool ok = (h46v_jumps == 3 && h46v_ord_n == 3 &&
+                   h46v_rel[0] == 1 && h46v_rel[1] == 1 && h46v_rel[2] == 1 &&
+                   h46v_ord[0] == 2 && h46v_ord[1] == 1 && h46v_ord[2] == 0);
+        if (!free_vec && !local_v.empty()) ok = false;
+        return ok;
+    };
+    return (run_case(true) && run_case(false)) ? 1 : 0;
+}
+
 /* test hook (TITANIA_TEST_HOOKS=1): 0: frames composed | items drawn << 32; 1, 2: see below; 3: keep a copy of each
  * composed frame from now on, 4: no more, 6: no more but keep the last; 5: the animator's thread is there, 7: how often
  * it looked what to do; 8: fairness waits that ran out (2 ms); 9: targets whose swapchain has alpha; 10: the next swapchain cannot be made; 0x40000000 | y << 14 | x: a pixel of it; -3 without test hooks */
@@ -5580,6 +5763,8 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
     const char *v = getenv("TITANIA_TEST_HOOKS");
     if (!v || v[0] != '1') return -3;
     if (what & 0x40000000) return shot_pixel((UINT)what & 0x3FFF, (UINT)what >> 14 & 0x3FFF);
+    if (what == 15) return dcomp_test_h46_animator_due_seh();
+    if (what == 16) return dcomp_test_h46_drop_item_vec();
     if (what == 12) {
         /* H25 RD #5: compose_with else-branch must heap-box drop across non-SEH longjmp. */
         static jmp_buf h25_jb;

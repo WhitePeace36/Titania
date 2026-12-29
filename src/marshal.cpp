@@ -360,20 +360,33 @@ public:
             size_t count = 0;
             void clear_args()
             {
-                for (size_t i = 0; i < count; i++) {
-                    if (owned[i]) { owned[i] = 0; (void)tt_VariantClear(&guest_args[i]); }
+                while (count > 0) {
+                    size_t i = --count;
+                    if (owned && owned[i]) {
+                        owned[i] = 0;
+                        if (!tt_unwind_ending && guest_args) (void)tt_VariantClear(&guest_args[i]);
+                    }
                 }
-                if (guest_args) { tt_heap_free(guest_args); guest_args = nullptr; }
-                if (guest_dp) { tt_heap_free(guest_dp); guest_dp = nullptr; }
+                if (VARIANT *ga = guest_args) { guest_args = nullptr; if (!tt_unwind_ending) tt_heap_free(ga); }
+                if (DISPPARAMS *gd = guest_dp) { guest_dp = nullptr; if (!tt_unwind_ending) tt_heap_free(gd); }
             }
             void clear()
             {
                 clear_args();
                 if (res_owned && guest_res) {
                     res_owned = false;
-                    (void)tt_VariantClear(guest_res);
+                    if (!tt_unwind_ending) (void)tt_VariantClear(guest_res);
                 }
-                if (guest_res) { tt_heap_free(guest_res); guest_res = nullptr; }
+                if (VARIANT *gr = guest_res) { guest_res = nullptr; if (!tt_unwind_ending) tt_heap_free(gr); }
+            }
+            static void unwind_clear(void *p)
+            {
+                if (!p || tt_unwind_ending) return;
+                auto *s = static_cast<ArgsCopyState *>(p);
+                tt::UnwindUndo retry(s, unwind_clear);
+                s->clear();
+                retry.end();
+                delete s;
             }
         };
         ArgsCopyState *ac = nullptr;
@@ -403,12 +416,7 @@ public:
                 tt_VariantInit(ac->guest_res);
             }
         }
-        tt::UnwindUndo ac_undo(ac, [](void *p) {
-            if (!p) return;
-            auto *s = static_cast<ArgsCopyState *>(p);
-            s->clear();
-            delete s;
-        });
+        tt::UnwindUndo ac_undo(ac, ArgsCopyState::unwind_clear);
         if (ac && ac->guest_dp) {
             for (UINT i = 0; i < snap_dp.cArgs; i++) {
                 VARIANT src_v{};
@@ -871,38 +879,72 @@ static StubTeardown stub_detach_locked(StubMgr *sm)
 }
 static void stub_finish_teardown_now(StubTeardown *td)
 {
+    if (!td || tt_unwind_ending) return;
     bool vtbl_ok = valid_vtbl_match(td->identity, td->orig_vtbl);
     if (vtbl_ok) {
-        for (tt::IUnknown *p : td->ifaces) safe_release(p);
-        safe_release(td->identity);
+        while (!td->ifaces.empty()) {
+            tt::IUnknown *p = td->ifaces.back();
+            td->ifaces.pop_back();
+            if (p) safe_release(p);
+        }
+        if (tt::IUnknown *id = td->identity) {
+            td->identity = nullptr;
+            safe_release(id);
+        }
+    } else {
+        td->ifaces.clear();
+        td->identity = nullptr;
     }
+}
+static void stub_finish_teardown_sta_unwind(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    auto *t = static_cast<StubTeardown *>(p);
+    tt::UnwindUndo retry(t, stub_finish_teardown_sta_unwind);
+    stub_finish_teardown_now(t);
+    retry.end();
+}
+static void stub_finish_teardown_heap_unwind(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    auto *t = static_cast<StubTeardown *>(p);
+    tt::UnwindUndo retry(t, stub_finish_teardown_heap_unwind);
+    stub_finish_teardown_now(t);
+    if (StubMgr *sm = t->sm) { t->sm = nullptr; sm->release_cpp(); }
+    retry.end();
+    delete t;
 }
 static void stub_finish_teardown(StubTeardown &td, bool async_sta = false)
 {
     if (!td.sm) return;
     long apt = td.sm->apt;
-    if (apt > 0 && apt != kSyntheticHostStaApt && apt != tt_com_apartment()) {
-        if (async_sta) {
-            StubTeardown *heap_td = new (std::nothrow) StubTeardown(std::move(td));
-            if (heap_td) {
-                td.sm = nullptr;
-                auto run = [](void *p) {
-                    auto *t = static_cast<StubTeardown *>(p);
-                    stub_finish_teardown_now(t);
-                    t->sm->release_cpp();
-                    delete t;
-                };
-                if (!orpc::apartment_run_async(apt, run, heap_td)) run(heap_td);
+    StubTeardown *heap_td = new (std::nothrow) StubTeardown(std::move(td));
+    if (heap_td) {
+        td.sm = nullptr;
+        if (apt > 0 && apt != kSyntheticHostStaApt && apt != tt_com_apartment()) {
+            if (async_sta) {
+                if (!orpc::apartment_run_async(apt, stub_finish_teardown_heap_unwind, heap_td))
+                    stub_finish_teardown_heap_unwind(heap_td);
                 return;
             }
+            tt::UnwindUndo u(heap_td, stub_finish_teardown_heap_unwind);
+            if (orpc::call_sta(apt, stub_finish_teardown_sta_unwind, heap_td) < 0)
+                stub_finish_teardown_now(heap_td);
+            if (StubMgr *sm = heap_td->sm) { heap_td->sm = nullptr; sm->release_cpp(); }
+            u.end();
+            delete heap_td;
+            return;
         }
-        if (orpc::call_sta(apt, [](void *p) { stub_finish_teardown_now(static_cast<StubTeardown *>(p)); }, &td) < 0)
+        stub_finish_teardown_heap_unwind(heap_td);
+        return;
+    }
+    if (apt > 0 && apt != kSyntheticHostStaApt && apt != tt_com_apartment()) {
+        if (orpc::call_sta(apt, stub_finish_teardown_sta_unwind, &td) < 0)
             stub_finish_teardown_now(&td);
     } else {
         stub_finish_teardown_now(&td);
     }
-    td.sm->release_cpp();
-    td.sm = nullptr;
+    if (StubMgr *sm = td.sm) { td.sm = nullptr; sm->release_cpp(); }
 }
 
 static StubMgr *stub_get_or_create(tt::IUnknown *id, long apt)
@@ -1017,6 +1059,14 @@ static void marshal_drain_teardowns()
     }
 }
 
+static void marshal_drain_teardowns_unwind(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    tt::UnwindUndo retry(p, marshal_drain_teardowns_unwind);
+    marshal_drain_teardowns();
+    retry.end();
+}
+
 struct StubPinUndo { StubMgr *sm; pid_t tid; StubPinUndo *next_retired = nullptr; };
 static StubPinUndo *retired_stub_pins = nullptr;
 static void marshal_drain_retired()
@@ -1062,7 +1112,7 @@ static bool stub_add_strong(StubMgr *sm)
     bool pinned = false;
     tt::IUnknown *id = nullptr;
     void *vtbl = nullptr;
-    tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
+    tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
     tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
     {
         tt::ScopedLock l(table_lock);
@@ -1113,7 +1163,7 @@ static void stub_release_strong(StubMgr *sm, bool last_release_closes, bool asyn
     void *vtbl = nullptr;
     StubTeardown td;
     sm->addref_cpp();
-    tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
+    tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
     tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
     {
         tt::ScopedLock l(table_lock);
@@ -1182,7 +1232,7 @@ static tt::IUnknown *stub_acquire_identity(StubMgr *sm)
     if (!pu) return nullptr;
     tt::IUnknown *id = nullptr;
     void *vtbl = nullptr;
-    tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
+    tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
     tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
     {
         tt::ScopedLock l(table_lock);
@@ -1230,7 +1280,7 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
     tt::IUnknown *id = nullptr;
     tt::IUnknown *cached = nullptr;
     void *vtbl = nullptr;
-    tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
+    tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
     tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
     {
         tt::ScopedLock l(table_lock);
@@ -1683,7 +1733,7 @@ public:
             g->rollback();
             delete g;
         });
-        tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
+        tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
         tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
         {
             tt::ScopedLock l(table_lock);
@@ -1858,7 +1908,7 @@ public:
             if (!p) return;
             static_cast<StubMgr *>(p)->release_cpp_deferred();
         }, true);
-        tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
+        tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
         tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
         {
             tt::ScopedLock l(table_lock);
@@ -2395,16 +2445,40 @@ struct InprocProxyManager {
                 bool committed = false;
                 static void drop(MqiStage *s)
                 {
-                    if (!s || s->committed) return;
-                    for (auto &it : s->items) {
-                        if (tt::IUnknown *u = it.pItf) {
-                            it.pItf = nullptr;
-                            safe_release(u);
-                        }
+                    if (!s || s->committed || tt_unwind_ending) return;
+                    while (!s->items.empty()) {
+                        tt::IUnknown *u = s->items.back().pItf;
+                        s->items.pop_back();
+                        if (u) safe_release(u);
                     }
                 }
+                static void unwind_drop(void *p)
+                {
+                    if (!p || tt_unwind_ending) return;
+                    auto *s = static_cast<MqiStage *>(p);
+                    tt::UnwindUndo retry(s, unwind_drop);
+                    drop(s);
+                    retry.end();
+                    delete s;
+                }
             };
-            tt::Box<MqiStage, MqiStage::drop> st;
+            struct MqiGuard {
+                MqiStage *p;
+                tt::UnwindUndo u;
+                __attribute__((always_inline)) MqiGuard() : p(new (std::nothrow) MqiStage()), u(p, MqiStage::unwind_drop) {}
+                __attribute__((always_inline)) ~MqiGuard()
+                {
+                    if (p) {
+                        MqiStage::drop(p);
+                        u.end();
+                        delete p;
+                    }
+                }
+                MqiStage *operator->() const { return p; }
+                explicit operator bool() const { return p != nullptr; }
+                MqiGuard(const MqiGuard &) = delete;
+                MqiGuard &operator=(const MqiGuard &) = delete;
+            } st;
             if (!st || !tt::try_vec_grow(st->items, (size_t)cMQIs) ||
                 !tt::try_vec_grow(st->iids, (size_t)cMQIs) ||
                 !tt::try_vec_grow(st->valid, (size_t)cMQIs))
@@ -2527,14 +2601,19 @@ struct InprocProxyManager {
         detached_ = true;
         return td;
     }
+    static void unwind_proxy_teardown(void *p)
+    {
+        if (!p || tt_unwind_ending) return;
+        auto *t = static_cast<ProxyTeardown *>(p);
+        tt::UnwindUndo retry(t, unwind_proxy_teardown);
+        t->finish();
+        retry.end();
+        delete t;
+    }
     static void finish_proxy_teardown(ProxyTeardown *td)
     {
         if (!td) return;
-        tt::UnwindUndo u(td, [](void *p) {
-            auto *t = static_cast<ProxyTeardown *>(p);
-            t->finish();
-            delete t;
-        });
+        tt::UnwindUndo u(td, unwind_proxy_teardown);
         td->finish();
         u.end();
         delete td;
@@ -3014,7 +3093,7 @@ void tt_marshal_revoke_apartment(long apt)
         tt::IUnknown *id = nullptr;
         void *vtbl = nullptr;
         StubTeardown td;
-        tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
+        tt::UnwindUndo td_drain_u(nullptr, marshal_drain_teardowns_unwind);
         tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
         {
             tt::ScopedLock l(table_lock);

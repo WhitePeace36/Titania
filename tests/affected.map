@@ -22296,3 +22296,8 @@ src/opcservices.cpp                   ^test_h46_p1_uni02_istrm_1440\b
 src/p123_com_classes.cpp              ^test_h46_p1_uni02_istrm_1440\b
 src/gdiplus_metafile.cpp              ^test_h46_p1_uni02_istrm_1440\b
 tests/test_h46_p1_uni02_istrm_1440.c  ^test_h46_p1_uni02_istrm_1440\b
+# test_h46_p1_com_dcomp_mar_1440: Bug Hunt 46 P1 H46-COM-04/H46-COM-05 (marshal, dcomp, dcomp_animator)
+src/marshal.cpp                      ^test_h46_p1_com_dcomp_mar_1440\b
+src/dcomp.cpp                        ^test_h46_p1_com_dcomp_mar_1440\b
+src/dcomp_animator.inc               ^test_h46_p1_com_dcomp_mar_1440\b
+tests/test_h46_p1_com_dcomp_mar_1440.c ^test_h46_p1_com_dcomp_mar_1440\b
