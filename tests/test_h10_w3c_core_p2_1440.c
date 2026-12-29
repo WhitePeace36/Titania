@@ -204,10 +204,10 @@ static void test_h10k12_fls_terminate_in_wait(DWORD want_slot, int with_ctx)
     CHECK(hA != NULL && WaitForSingleObject(ta.started, 3000) == WAIT_OBJECT_0 && ta.linux_tid != 0,
           "term_wait(ctx=%d): worker A did not start", with_ctx);
 
-    /* Wait until worker A is actually blocked in pthread_cond_wait (SYS_futex) inside fls_wait_runs */
+    /* Wait until worker A is actually blocked in fls_wait_runs (SYS_futex / SYS_futex_waitv, untimed) */
     unsigned long long op = 0, ts_ptr = 0;
-    CHECK(read_futex_timeout_ptr(ta.linux_tid, &op, &ts_ptr) == 1,
-          "term_wait(ctx=%d): worker A did not block in SYS_futex", with_ctx);
+    CHECK(read_futex_timeout_ptr(ta.linux_tid, &op, &ts_ptr) == 1 && ts_ptr == 0,
+          "term_wait(ctx=%d): worker A did not block in SYS_futex/SYS_futex_waitv", with_ctx);
 
     CHECK(TerminateThread(hA, 0xDEAD), "term_wait(ctx=%d): TerminateThread failed gle=%lu",
           with_ctx, GetLastError());
@@ -362,8 +362,8 @@ static int read_futex_timeout_ptr(unsigned long ltid, unsigned long long *op_out
                 long nr = -1;
                 unsigned long long a0 = 0, a1 = 0, a2 = 0, a3 = 0;
                 if (sscanf(buf, "%ld %llx %llx %llx %llx", &nr, &a0, &a1, &a2, &a3) == 5) {
-                    /* x86_64 SYS_futex=202; i386 SYS_futex=240, SYS_futex_time64=422 */
-                    if (nr == 202 || nr == 240 || nr == 422) {
+                    /* x86_64 SYS_futex=202; i386 SYS_futex=240, SYS_futex_time64=422; both SYS_futex_waitv=449 */
+                    if (nr == 202 || nr == 240 || nr == 422 || nr == 449) {
                         *op_out = a1;
                         *ts_ptr_out = a3;
                         return 1;

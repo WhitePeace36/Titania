@@ -7800,7 +7800,7 @@ static bool check_exe_local_redirect(const char *name, bool known, bool from_api
 }
 
 static void d3d_without_device(tt_module *m);   /* below, at steam_redirect */
-tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency)
+tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency, const tt_load_call_save *call_save)
 {
     DWORD dummy; if (!err) err = &dummy;
     if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
@@ -7883,8 +7883,41 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         if (m) { refs_settle(); return m; }
     }
     pthread_mutex_lock(&tt_loader_lock);
-    tt::UnwindUndo ldr_undo(&tt_loader_lock, [](void *p) { tt_mutex_unlock_unwind((pthread_mutex_t *)p); });
-    tt::UnwindUndo ru_undo(nullptr, [](void *p) { if (p) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); });
+    struct LoadSlowUndo {
+        bool lock_held = true;
+        bool unsettled = false;
+        bool has_cs = false;
+        char *dir = nullptr;
+        const char *prev_dir = nullptr;
+        DWORD prev_flags = 0;
+        NTSTATUS prev_img = 0;
+    };
+    auto *su = new (std::nothrow) LoadSlowUndo{};
+    if (!su) { pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (call_save) {
+        su->has_cs = true;
+        su->dir = call_save->dir;
+        su->prev_dir = call_save->prev_dir;
+        su->prev_flags = call_save->prev_flags;
+        su->prev_img = call_save->prev_img;
+    }
+    tt::UnwindUndo slow_undo(su, [](void *p) {
+        auto *s = (LoadSlowUndo *)p;
+        if (s->unsettled) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+        if (s->lock_held) tt_mutex_unlock_unwind(&tt_loader_lock);
+        if (s->has_cs) {
+            load_dir = s->prev_dir;
+            load_flags = s->prev_flags;
+            image_status = s->prev_img;
+            free(s->dir);
+        }
+        delete s;
+    });
+    struct SlowUndoFree {
+        LoadSlowUndo *su;
+        tt::UnwindUndo &u;
+        ~SlowUndoFree() { u.end(); delete su; }
+    } su_guard{ su, slow_undo };
     if (keep_locked) *keep_locked = true;
     DWORD eff_lf = load_flags & 0x1f00;
     if (!eff_lf && !(load_flags & 8)) eff_lf = tt_default_dll_dirs() & 0x1e00;
@@ -7898,7 +7931,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     };
     auto take = [&](tt_module *m) {
         add_ref(m);
-        ldr_undo.end();
+        su->lock_held = false;
         if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock);
         return m;
     };
@@ -7906,7 +7939,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     if (m && m->refcount > 0) return take(m);
     DllOverride ovr = (builtin_only_dll && known) ? OVR_NONE : dll_override_mode(lname);
     if (ovr == OVR_DISABLED) {
-        ldr_undo.end();
+        su->lock_held = false;
         pthread_mutex_unlock(&tt_loader_lock);
         *err = ERROR_MOD_NOT_FOUND;
         return NULL;
@@ -7948,7 +7981,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
     /* API-set redirects and bare KnownDLLs (e.g. ucrtbase.dll, clbcatq.dll) resolve from system32/builtin only. */
     bool sys_only_disk = from_apiset || (known && !by_path && ovr == OVR_NONE);
 
-    if (!lp.ensure()) { ldr_undo.end(); pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (!lp.ensure()) { su->lock_held = false; pthread_mutex_unlock(&tt_loader_lock); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     char (&path)[4096] = lp.p->path;
     bool have_file = false, new_builtin = false;
     struct ScanOwner { bool on = false; ~ScanOwner() { if (on) scan_clear(); } } scan_owner;   /* this load's scan */
@@ -8218,7 +8251,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
                 if (m->ldr) ddag_unlink_and_free(m->ldr->DdagNode);
                 tt_heap_free(m->ldr);
                 drop_image(m);
-                ldr_undo.end();
+                su->lock_held = false;
                 pthread_mutex_unlock(&tt_loader_lock); *err = ierr; return NULL;
             }
             /* Initialize MSVC /GS SecurityCookie from IMAGE_LOAD_CONFIG_DIRECTORY before sections become read-only. */
@@ -8256,7 +8289,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         if ((m = builtin_by_lname(blname))) add_ref(m);   /* by path: loaded already */
         else {
             __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* until new_builtin's DLLs are complete, below */
-            ru_undo.held((void *)1);
+            su->unsettled = true;
             m = builtin_module(blname, ags_file, dependency);
             bool had_ags = ags_file != nullptr;
             free(ags_file);
@@ -8292,8 +8325,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
          * ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
         else if (!strcmp(lname, "gdi32")) ensure_fwd_target("win32u");
     }
-    if (new_builtin) { ru_undo.end(); __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); }
-    ldr_undo.end();
+    if (new_builtin) { su->unsettled = false; __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); }
+    su->lock_held = false;
     if (!(keep_locked && m && !m->builtin)) pthread_mutex_unlock(&tt_loader_lock);
     /* dcomp.dll loaded by a running program: composition swapchains are ours from now on (Godot makes its swapchain
      * before its DComp device: review 107 R-L7). For a load-time import (before processes_attached), defer until

@@ -105,92 +105,56 @@ static void unload_freed_in_load(void)
         x = tt_modules;
     }
 }
-static __attribute__((noipa)) HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0, const void *caller = nullptr)
+extern const char *tt_loader_swap_explicit_path(const char *p);
+struct ExplicitPathClear {
+    const char *prev;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) ExplicitPathClear()
+        : prev(tt_loader_swap_explicit_path(nullptr)),
+          undo((void *)prev, [](void *p) { tt_loader_swap_explicit_path((const char *)p); }) {}
+    __attribute__((always_inline)) ~ExplicitPathClear() { undo.end(); tt_loader_swap_explicit_path(prev); }
+};
+static TT_COLD_FN HMODULE u8_load_hooked_builtin(tt_module *m)
 {
-    load_init_status = 0;
-    if (!name || !*name) { free(dir); tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
-    DWORD err = 0;
-    NTSTATUS prev_img = image_status;
-    image_status = 0;
-    const char *prev_dir = load_dir;
-    DWORD prev_flags = load_flags;
-    bool locked = false;
-    tt_module *m;
-    tt::UnwindUndo dir_u(dir, [](void *p) { free(p); });
-    tt::UnwindUndo ldir_u((void *)prev_dir, [](void *p) { load_dir = (const char *)p; });
-    tt::UnwindUndo lflg_u((void *)(uintptr_t)prev_flags, [](void *p) { load_flags = (DWORD)((uintptr_t)p & 0xFFFFFFFFu); });
-    tt::UnwindUndo limg_u((void *)(uintptr_t)(uint32_t)prev_img, [](void *p) { image_status = (NTSTATUS)((uintptr_t)p & 0xFFFFFFFFu); });
-again:
-    load_dir = dir; load_flags = flags;
-    m = tt_load_library_impl(name, &err, &locked);
-    load_dir = prev_dir; load_flags = prev_flags;
-    if (__builtin_expect(!m, 0) && err == ERROR_NOACCESS) {   /* (only from resolve_imports: an export table it needs is closed) */
-        if (closed_page()) goto again;
-        err = 193;   /* ERROR_BAD_EXE_FORMAT */
+    ExplicitPathClear exp_clear;
+    typedef BOOL (WINAPI *dllmain_t)(HMODULE, DWORD, void *);
+    dllmain_t fn = nullptr;
+    void *ep = nullptr;
+    {
+        tt::ScopedLock l(tt_loader_lock);
+        if (tt_peek_ptr(&m->ldr->EntryPoint, &ep) && ep && ep != m->entry && tt_code_callable(ep) && hooked_builtin_claim(m))
+            fn = (dllmain_t)ep;
     }
-    ldir_u.end(); lflg_u.end();
-    NTSTATUS cur_img = image_status;
-    image_status = prev_img;
-    limg_u.end();
-    dir_u.end();
-    free(dir);
-    if (!m) {
-        TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err);
-        tt_diag_note_fail("dll", name, err, caller ? caller : __builtin_return_address(0));
-        if (err == 193 && cur_img) { load_init_status = (DWORD)cur_img; tt_set_last_nt_error(cur_img); }
-        else { load_init_status = 0; ldr_set_last_err(err); }
-        return NULL;
-    }
-    /* For native DLLs, load_library_impl kept tt_loader_lock held across notify_dll(LOADED) -> DllMain so
-     * no other thread can observe or FreeLibrary m before DllMain completes.
-     * Clear explicit_search_path during DllMain so its own LoadLibrary calls don't inherit LdrLoadDll PathToFile. */
-    extern const char *tt_loader_swap_explicit_path(const char *p);
-    struct ExplicitPathClear {
-        const char *prev;
-        tt::UnwindUndo undo;
-        __attribute__((always_inline)) ExplicitPathClear()
-            : prev(tt_loader_swap_explicit_path(nullptr)),
-              undo((void *)prev, [](void *p) { tt_loader_swap_explicit_path((const char *)p); }) {}
-        __attribute__((always_inline)) ~ExplicitPathClear() { undo.end(); tt_loader_swap_explicit_path(prev); }
-    } exp_clear;
-    if (m->builtin) {
-        if (m->nfwd_deps && __atomic_load_n(&forwarder_unattached, __ATOMIC_ACQUIRE)) tt_process_attach_module(m);
-        typedef BOOL (WINAPI *dllmain_t)(HMODULE, DWORD, void *);
-        dllmain_t fn = nullptr;
-        void *ep = nullptr;
-        if (m->ldr && tt_peek_ptr(&m->ldr->EntryPoint, &ep) && ep != m->entry) {
-            tt::ScopedLock l(tt_loader_lock);
-            if (tt_peek_ptr(&m->ldr->EntryPoint, &ep) && ep && ep != m->entry && tt_code_callable(ep) && hooked_builtin_claim(m))
-                fn = (dllmain_t)ep;
-        }
-        if (fn) {
-            BOOL ok;
-            { tt::AppCall app; ok = fn((HMODULE)m->base, 1 /* DLL_PROCESS_ATTACH */, nullptr); }
-            if (!ok) {
-                { tt::AppCall app; fn((HMODULE)m->base, 0 /* DLL_PROCESS_DETACH */, nullptr); }
-                {
-                    tt::UnwindLock lk(tt_loader_lock);
-                    hooked_builtin_drop(m);
-                    if (m->refcount > 0 && module_unref(m) == 0) {
-                        ldr_sync_refs(m);
-                        if (!strcmp(m->name, "riched20.dll") || !strcmp(m->name, "riched32.dll") || !strcmp(m->name, "msftedit.dll"))
-                            ::tt_richedit_detach(m->name);
-                        notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
-                        builtin_listed(m, false);
-                        if (m->ldr) tt_poke(&m->ldr->EntryPoint, m->entry);
-                        builtin_release_deps(m);
-                    } else {
-                        ldr_sync_refs(m);
-                    }
+    if (fn) {
+        BOOL ok;
+        { tt::AppCall app; ok = fn((HMODULE)m->base, 1 /* DLL_PROCESS_ATTACH */, nullptr); }
+        if (!ok) {
+            { tt::AppCall app; fn((HMODULE)m->base, 0 /* DLL_PROCESS_DETACH */, nullptr); }
+            {
+                tt::UnwindLock lk(tt_loader_lock);
+                hooked_builtin_drop(m);
+                if (m->refcount > 0 && module_unref(m) == 0) {
+                    ldr_sync_refs(m);
+                    if (!strcmp(m->name, "riched20.dll") || !strcmp(m->name, "riched32.dll") || !strcmp(m->name, "msftedit.dll"))
+                        ::tt_richedit_detach(m->name);
+                    notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
+                    builtin_listed(m, false);
+                    if (m->ldr) tt_poke(&m->ldr->EntryPoint, m->entry);
+                    builtin_release_deps(m);
+                } else {
+                    ldr_sync_refs(m);
                 }
-                load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
-                tt_set_last_nt_error((NTSTATUS)0xC0000142);
-                return NULL;
             }
+            load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
+            tt_set_last_nt_error((NTSTATUS)0xC0000142);
+            return NULL;
         }
-        return m->base;
     }
-    if (!locked) return m->base;   /* loaded and initialised before */
+    return m->base;
+}
+static __attribute__((noinline)) HMODULE u8_load_attach_locked(tt_module *m, LPCSTR name, const void *caller)
+{
+    ExplicitPathClear exp_clear;
     tt::UnwindUndo ldr_undo(&tt_loader_lock, [](void *p) { tt_mutex_unlock_unwind((pthread_mutex_t *)p); });
     tt_process_attach_module(m);
     if (m->init_failed) {   /* DllMain returned FALSE or ended with an exception: unloaded again */
@@ -202,7 +166,7 @@ again:
         pthread_mutex_unlock(&tt_loader_lock);
         refs_left_check();
         load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
-        tt_diag_note_fail("dll", name, 0xC0000142u, caller ? caller : __builtin_return_address(0));
+        tt_diag_note_fail("dll", name, 0xC0000142u, caller);
         tt_set_last_nt_error((NTSTATUS)0xC0000142);
         return NULL;
     }
@@ -212,6 +176,55 @@ again:
     pthread_mutex_unlock(&tt_loader_lock);
     refs_left_check();
     return h;
+}
+static __attribute__((noipa)) HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0, const void *caller = nullptr)
+{
+    load_init_status = 0;
+    if (!name || !*name) { free(dir); tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
+    DWORD err = 0;
+    NTSTATUS prev_img = image_status;
+    image_status = 0;
+    const char *prev_dir = load_dir;
+    DWORD prev_flags = load_flags;
+    bool locked = false;
+    tt_module *m;
+    const tt_load_call_save call_save = { dir, prev_dir, prev_flags, prev_img };
+again:
+    load_dir = dir; load_flags = flags;
+    m = tt_load_library_impl(name, &err, &locked, false, &call_save);
+    load_dir = prev_dir; load_flags = prev_flags;
+    NTSTATUS cur_img = image_status;
+    image_status = prev_img;
+    if (__builtin_expect(!m, 0) && err == ERROR_NOACCESS) {   /* (only from resolve_imports: an export table it needs is closed) */
+        bool retry = false;
+        if (dir) { tt::UnwindUndo du(dir, free); retry = closed_page(); du.end(); }
+        else retry = closed_page();
+        if (retry) { locked = false; image_status = 0; goto again; }
+        err = 193;   /* ERROR_BAD_EXE_FORMAT */
+    }
+    free(dir);
+    if (!m) {
+        TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err);
+        tt_diag_note_fail("dll", name, err, caller ? caller : __builtin_return_address(0));
+        if (err == 193 && cur_img) { load_init_status = (DWORD)cur_img; tt_set_last_nt_error(cur_img); }
+        else { load_init_status = 0; ldr_set_last_err(err); }
+        return NULL;
+    }
+    /* For native DLLs, load_library_impl kept tt_loader_lock held across notify_dll(LOADED) -> DllMain so
+     * no other thread can observe or FreeLibrary m before DllMain completes.
+     * Clear explicit_search_path during DllMain so its own LoadLibrary calls don't inherit LdrLoadDll PathToFile. */
+    if (m->builtin) {
+        if (__builtin_expect(m->nfwd_deps && __atomic_load_n(&forwarder_unattached, __ATOMIC_ACQUIRE), 0)) {
+            ExplicitPathClear exp_clear;
+            tt_process_attach_module(m);
+        }
+        void *ep = nullptr;
+        if (__builtin_expect(m->ldr && tt_peek_ptr(&m->ldr->EntryPoint, &ep) && ep != m->entry, 0))
+            return u8_load_hooked_builtin(m);
+        return m->base;
+    }
+    if (!locked) return m->base;   /* loaded and initialised before */
+    return u8_load_attach_locked(m, name, caller ? caller : __builtin_return_address(0));
 }
 static TT_COLD_FN HMODULE load_library_w_chained(LPCWSTR name, bool *handled)
 {
