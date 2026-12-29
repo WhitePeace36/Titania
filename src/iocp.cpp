@@ -1906,6 +1906,7 @@ static TT_AI void iocp_undo_held(tt::UnwindUndo &undo, void *obj)
     for (auto *t = tt_undos.top; t-- != tt_undos.e;)
         if (t->self == (uintptr_t)&undo) { t->obj = obj; break; }
 }
+static WINAPI __attribute__((noinline)) bool iocp_mem_writable(void *p, size_t n) { return tt_mem_writable(p, n); }
 static TT_AI void iocp_oref_drop_unguard(tt_object *o, tt::UnwindUndo &undo)
 {
     tt_nosuspend_enter();
@@ -1955,9 +1956,9 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, 
     }
     DWORD b = (DWORD)pk.bytes;
     OVERLAPPED_ *o_ov = (OVERLAPPED_ *)pk.ov;
-    if (__builtin_expect(!tt_mem_writable_ms(bytes, sizeof b) ||
-                         !tt_mem_writable_ms(key, sizeof pk.key) ||
-                         !tt_mem_writable_ms(ov, sizeof o_ov) ||
+    if (__builtin_expect(!iocp_mem_writable(bytes, sizeof b) ||
+                         !iocp_mem_writable(key, sizeof pk.key) ||
+                         !iocp_mem_writable(ov, sizeof o_ov) ||
                          !tt_poke_copy(bytes, &b, sizeof b) ||
                          !tt_poke_copy(key, &pk.key, sizeof pk.key) ||
                          !tt_poke_copy(ov, &o_ov, sizeof o_ov), 0)) {
@@ -2045,8 +2046,10 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
         tt_set_last_error(r == PR_ABANDONED ? 735 /* ERROR_ABANDONED_WAIT_0 */ : r == PR_ALERTED ? WAIT_IO_COMPLETION : WAIT_TIMEOUT);
         return FALSE;
     }
-    bool copy_ok = true;
-    for (size_t i = 0; i < n; i++) {
+    size_t nbytes = n * sizeof(*e);
+    bool copy_ok = iocp_mem_writable(removed, sizeof(*removed)) &&
+                   (!nbytes || iocp_mem_writable(e, nbytes));
+    for (size_t i = 0; copy_ok && i < n; i++) {
         OVERLAPPED_ *o_ov = (OVERLAPPED_ *)pk[i].ov;
         DWORD b = (DWORD)pk[i].bytes;
         if (__builtin_expect(!tt_poke(&e[i].lpCompletionKey, pk[i].key) ||
@@ -4515,8 +4518,8 @@ static WINAPI TT_NOSP LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, vo
     ULONG depth = p ? (ULONG)__atomic_load_n(&p->count, __ATOMIC_ACQUIRE) : 0;
     if (__builtin_expect(p && __atomic_load_n(&p->sh, __ATOMIC_ACQUIRE) != NULL, 0)) depth += iocp_query_shared_depth_ms(p);
     iocp_oref_drop(o);
-    if (__builtin_expect(!tt_mem_writable_ms(buf, sizeof depth) ||
-                         (ret_len && !tt_mem_writable_ms(ret_len, sizeof need)) ||
+    if (__builtin_expect(!iocp_mem_writable(buf, sizeof depth) ||
+                         (ret_len && !iocp_mem_writable(ret_len, sizeof need)) ||
                          !tt_poke_copy(buf, &depth, sizeof depth) ||
                          (ret_len && !tt_poke_copy(ret_len, &need, sizeof need)), 0))
         return (LONG)0xC0000005;
@@ -4583,9 +4586,9 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, voi
         return 0x102;   /* STATUS_TIMEOUT */
     }
     void *st_ptr = (void *)(uintptr_t)(uint32_t)pk.status;
-    if (__builtin_expect(!tt_mem_writable_ms(key, sizeof *key) ||
-                         !tt_mem_writable_ms(ctx, sizeof *ctx) ||
-                         !tt_mem_writable_ms(io, sizeof *io) ||
+    if (__builtin_expect(!iocp_mem_writable(key, sizeof *key) ||
+                         !iocp_mem_writable(ctx, sizeof *ctx) ||
+                         !iocp_mem_writable(io, sizeof *io) ||
                          !tt_poke(key, pk.key) ||
                          !tt_poke(ctx, pk.ov) ||
                          !tt_poke(&io->Pointer, st_ptr) ||
@@ -4635,6 +4638,12 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
     if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
     iocp_oref_drop_unguard(o, o_undo);
+    if (__builtin_expect(r == PR_OK &&
+                         (!iocp_mem_writable(written, sizeof *written) ||
+                          (n && !iocp_mem_writable(info, n * sizeof(FIOCI_)))), 0)) {
+        iocp_free_packets_unguard(pk, pk_buf, pk_undo);
+        return (LONG)0xC0000005;
+    }
     ULONG w = (ULONG)n;
     if (__builtin_expect(!tt_poke(written, w), 0)) {
         iocp_free_packets_unguard(pk, pk_buf, pk_undo);
@@ -4714,9 +4723,9 @@ void tt_iocp_cancel_waiters(tt_object *o, const uint32_t *cancel_flag)
     if (!p) return;
     tt_thread *wake[64];
     tt_nosuspend_enter();   /* (taken off the port and woken, or neither) */
+    bool had_looker = false;
     for (;;) {
         int n = 0;
-        bool had_looker = false;
         bool more = false;
         port_lock(p);
         for (waiter **pp = &p->waiters; *pp; ) {

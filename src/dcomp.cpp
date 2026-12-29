@@ -521,18 +521,21 @@ HRESULT qi(void *o, const GUID &iid, void **out)
 {
     if (!out || !tt_poke(out, (void *)NULL)) return E_POINTER;
     if (!o) return E_POINTER;
-    tt::GuestScratch<QiScratch> sc;
-    if (!sc) return E_OUTOFMEMORY;
-    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
-    sc->g = iid;
-    sc->res = NULL;
+    void *res = NULL;
     HRESULT hr;
     {
-        tt::AppCall app;
-        hr = vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(o, 0)(o, &sc->g, &sc->res);
+        tt::GuestScratch<QiScratch> sc;
+        if (!sc) return E_OUTOFMEMORY;
+        tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
+        sc->g = iid;
+        sc->res = NULL;
+        {
+            tt::AppCall app;
+            hr = vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(o, 0)(o, &sc->g, &sc->res);
+        }
+        res = sc->res;
+        sc_u.end();
     }
-    void *res = sc->res;
-    sc_u.end();
     if (res && !tt_poke(out, res)) {
         rel(res);
         return E_POINTER;
@@ -1556,38 +1559,45 @@ bool d12_make_buffers(void *dev, UINT n, UINT w, UINT h, UINT fmt, UINT usage, t
 {
     for (UINT i = 0; i < 16; i++) out[i] = NULL;
     if (n > 16) return false;
-    struct D12BufScratch { HeapProps hp; ResDesc rd; GUID iid; void *res; };
-    tt::GuestScratch<D12BufScratch> sc;
-    if (!sc) return false;
-    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
-    sc->hp = { 1 /* DEFAULT */, 0, 0, 0, 0 };
-    sc->rd = { 3 /* TEXTURE2D */, 0, w, h, 1, 1, fmt, 1, 0, 0, 1u /* ALLOW_RENDER_TARGET */ | (usage & 0x400 ? 4u : 0u) };
-    sc->iid = IID_ID3D12Resource;
     tt::CallRefs nrefs;
-    for (UINT i = 0; i < n; i++) {
-        sc->res = NULL;
-        HRESULT hr = d12_vf<HRESULT (WINAPI *)(void *, const HeapProps *, UINT, const ResDesc *, UINT, const void *, const GUID *, void **)>(
-            dev, D12_CreateCommittedResource, &sc->hp, 0, &sc->rd, RS_PRESENT, nullptr, &sc->iid, &sc->res);
-        void *res = sc->res;
-        bool fail_hook = ((int)i == __atomic_load_n(&d12_fail_at, __ATOMIC_RELAXED) &&
-                          __atomic_exchange_n(&d12_fail_at, -1, __ATOMIC_RELAXED) == (int)i);
-        if (hr < 0 || !res || fail_hook) {
-            d12_rel(res);
-            for (UINT j = 0; j < 16; j++) out[j] = NULL;   /* none or all: nrefs releases all prior nodes */
-            sc_u.end();
-            return false;
+    void *fail_res = NULL;
+    bool ok = true;
+    {
+        struct D12BufScratch { HeapProps hp; ResDesc rd; GUID iid; void *res; };
+        tt::GuestScratch<D12BufScratch> sc;
+        if (!sc) return false;
+        tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
+        sc->hp = { 1 /* DEFAULT */, 0, 0, 0, 0 };
+        sc->rd = { 3 /* TEXTURE2D */, 0, w, h, 1, 1, fmt, 1, 0, 0, 1u /* ALLOW_RENDER_TARGET */ | (usage & 0x400 ? 4u : 0u) };
+        sc->iid = IID_ID3D12Resource;
+        for (UINT i = 0; i < n; i++) {
+            sc->res = NULL;
+            HRESULT hr = d12_vf<HRESULT (WINAPI *)(void *, const HeapProps *, UINT, const ResDesc *, UINT, const void *, const GUID *, void **)>(
+                dev, D12_CreateCommittedResource, &sc->hp, 0, &sc->rd, RS_PRESENT, nullptr, &sc->iid, &sc->res);
+            void *res = sc->res;
+            bool fail_hook = ((int)i == __atomic_load_n(&d12_fail_at, __ATOMIC_RELAXED) &&
+                              __atomic_exchange_n(&d12_fail_at, -1, __ATOMIC_RELAXED) == (int)i);
+            if (hr < 0 || !res || fail_hook) {
+                fail_res = res;
+                ok = false;
+                break;
+            }
+            auto *node = tt::ComBoxNode<tt::IUnknown>::adopt(static_cast<tt::IUnknown *>(res));
+            if (!node) {
+                ok = false;
+                break;
+            }
+            nrefs.hold(node, d12_unpin_node);
+            out[i] = node;
         }
-        auto *node = tt::ComBoxNode<tt::IUnknown>::adopt(static_cast<tt::IUnknown *>(res));
-        if (!node) {
-            for (UINT j = 0; j < 16; j++) out[j] = NULL;
-            sc_u.end();
-            return false;
-        }
-        nrefs.hold(node, d12_unpin_node);
-        out[i] = node;
+        sc_u.end();
+    }
+    if (!ok) {
+        d12_rel(fail_res);
+        for (UINT j = 0; j < 16; j++) out[j] = NULL;   /* none or all: nrefs releases all prior nodes */
+        return false;
     }
     for (UINT i = 0; i < n; i++) nrefs.give(out[i]);
-    sc_u.end();
     return true;
 }
 bool d12_buffers(SwapChain *sc)
@@ -1597,30 +1607,32 @@ bool d12_buffers(SwapChain *sc)
 bool d12_init(SwapChain *sc)
 {
     D12 *d = sc->d12;
-    struct D12InitScratch { GUID iid; DescHeapDesc hd; void *out; };
-    tt::GuestScratch<D12InitScratch> gs;
-    if (!gs) return false;
-    tt::UnwindUndo gs_u(gs.heap ? (void *)gs.get() : nullptr, dcomp_heap_free_unwind);
-    gs->iid = IID_ID3D12Device; gs->out = NULL;
-    if (d12_vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(d->queue, Q_GetDevice, &gs->iid, &gs->out) < 0 || !gs->out) { d->dev = NULL; gs_u.end(); return false; }
-    d->dev = gs->out;
-    gs->iid = IID_ID3D12Fence; gs->out = NULL;
-    if (d12_vf<HRESULT (WINAPI *)(void *, uint64_t, UINT, const GUID *, void **)>(d->dev, D12_CreateFence, 0, 0, &gs->iid, &gs->out) < 0) { d->fence = NULL; gs_u.end(); return false; }
-    d->fence = gs->out;
-    gs->iid = IID_ID3D12CommandAllocator;
-    for (void *&a : d->alloc) {
-        gs->out = NULL;
-        if (d12_vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(d->dev, D12_CreateCommandAllocator, 0 /* DIRECT */, &gs->iid, &gs->out) < 0) { a = NULL; gs_u.end(); return false; }
-        a = gs->out;
+    {
+        struct D12InitScratch { GUID iid; DescHeapDesc hd; void *out; };
+        tt::GuestScratch<D12InitScratch> gs;
+        if (!gs) return false;
+        tt::UnwindUndo gs_u(gs.heap ? (void *)gs.get() : nullptr, dcomp_heap_free_unwind);
+        gs->iid = IID_ID3D12Device; gs->out = NULL;
+        if (d12_vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(d->queue, Q_GetDevice, &gs->iid, &gs->out) < 0 || !gs->out) { d->dev = NULL; gs_u.end(); return false; }
+        d->dev = gs->out;
+        gs->iid = IID_ID3D12Fence; gs->out = NULL;
+        if (d12_vf<HRESULT (WINAPI *)(void *, uint64_t, UINT, const GUID *, void **)>(d->dev, D12_CreateFence, 0, 0, &gs->iid, &gs->out) < 0) { d->fence = NULL; gs_u.end(); return false; }
+        d->fence = gs->out;
+        gs->iid = IID_ID3D12CommandAllocator;
+        for (void *&a : d->alloc) {
+            gs->out = NULL;
+            if (d12_vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(d->dev, D12_CreateCommandAllocator, 0 /* DIRECT */, &gs->iid, &gs->out) < 0) { a = NULL; gs_u.end(); return false; }
+            a = gs->out;
+        }
+        gs->iid = IID_ID3D12GraphicsCommandList; gs->out = NULL;
+        if (d12_vf<HRESULT (WINAPI *)(void *, UINT, UINT, void *, void *, const GUID *, void **)>(d->dev, D12_CreateCommandList, 0, 0, d->alloc[0], nullptr, &gs->iid, &gs->out) < 0) { d->list = NULL; gs_u.end(); return false; }
+        d->list = gs->out;
+        d12_vf<HRESULT (WINAPI *)(void *)>(d->list, CL_Close);
+        gs->hd = { 2 /* RTV */, 1, 0, 0 }; gs->iid = IID_ID3D12DescriptorHeap; gs->out = NULL;
+        if (d12_vf<HRESULT (WINAPI *)(void *, const DescHeapDesc *, const GUID *, void **)>(d->dev, D12_CreateDescriptorHeap, &gs->hd, &gs->iid, &gs->out) < 0) d->rtv_heap = NULL;
+        else d->rtv_heap = gs->out;
+        gs_u.end();
     }
-    gs->iid = IID_ID3D12GraphicsCommandList; gs->out = NULL;
-    if (d12_vf<HRESULT (WINAPI *)(void *, UINT, UINT, void *, void *, const GUID *, void **)>(d->dev, D12_CreateCommandList, 0, 0, d->alloc[0], nullptr, &gs->iid, &gs->out) < 0) { d->list = NULL; gs_u.end(); return false; }
-    d->list = gs->out;
-    d12_vf<HRESULT (WINAPI *)(void *)>(d->list, CL_Close);
-    gs->hd = { 2 /* RTV */, 1, 0, 0 }; gs->iid = IID_ID3D12DescriptorHeap; gs->out = NULL;
-    if (d12_vf<HRESULT (WINAPI *)(void *, const DescHeapDesc *, const GUID *, void **)>(d->dev, D12_CreateDescriptorHeap, &gs->hd, &gs->iid, &gs->out) < 0) d->rtv_heap = NULL;
-    else d->rtv_heap = gs->out;
-    gs_u.end();
     d->ev = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("CreateEventW")(NULL, FALSE, FALSE, NULL);
     return d->ev && d12_buffers(sc);
 }
@@ -4124,16 +4136,20 @@ bool set_shaders(Pipe *p, void *ctx, const std::vector<Cut> &cuts, const Item &i
 {
     bool general = it.ncuts || !is_affine(it.m);
     if (general && !p->gps) {
-        struct GenScratch { BufDesc bd; void *out; };
-        tt::GuestScratch<GenScratch> gs;
-        bool gok = gs && d11_create_shader(p->dev, DEV_CreateVertexShader, general_vs, sizeof general_vs, &p->gvs) >= 0;
+        bool gok = d11_create_shader(p->dev, DEV_CreateVertexShader, general_vs, sizeof general_vs, &p->gvs) >= 0;
         if (gok) {
-            tt::UnwindUndo gs_u(gs.heap ? (void *)gs.get() : nullptr, dcomp_heap_free_unwind);
-            gs->bd = { 480, 0 /* DEFAULT */, 4 /* CONSTANT_BUFFER */, 0, 0, 0 };
-            gs->out = NULL;
-            gok = d11_vf<HRESULT (WINAPI *)(void *, const BufDesc *, const void *, void **)>(p->dev, DEV_CreateBuffer, &gs->bd, nullptr, &gs->out) >= 0;
-            p->gcb = gs->out;
-            gs_u.end();
+            struct GenScratch { BufDesc bd; void *out; };
+            tt::GuestScratch<GenScratch> gs;
+            if (!gs) {
+                gok = false;
+            } else {
+                tt::UnwindUndo gs_u(gs.heap ? (void *)gs.get() : nullptr, dcomp_heap_free_unwind);
+                gs->bd = { 480, 0 /* DEFAULT */, 4 /* CONSTANT_BUFFER */, 0, 0, 0 };
+                gs->out = NULL;
+                gok = d11_vf<HRESULT (WINAPI *)(void *, const BufDesc *, const void *, void **)>(p->dev, DEV_CreateBuffer, &gs->bd, nullptr, &gs->out) >= 0;
+                p->gcb = gs->out;
+                gs_u.end();
+            }
         }
         gok = gok && d11_create_shader(p->dev, DEV_CreatePixelShader, general_ps, sizeof general_ps, &p->gps) >= 0;
         if (!gok) {
@@ -4188,29 +4204,31 @@ void *new_chain(Target *t, void *dev, UINT cw, UINT ch, bool want, bool alpha, H
     if (t->failed && cw == t->fail_w && ch == t->fail_h && (int64_t)tt_qpc_100ns() < t->retry) return NULL;
     void *dxgi = NULL, *adapter = NULL, *factory = NULL, *chain = NULL;
     tt::UnwindUndo dxgi_u((void *)nullptr, d11_rel_unwind), adap_u((void *)nullptr, d11_rel_unwind), fac_u((void *)nullptr, d11_rel_unwind);
-    struct ChainScratch { GUID iid; SwapDesc1 d; void *out; };
-    tt::GuestScratch<ChainScratch> cs;
-    if (!cs) return NULL;
-    tt::UnwindUndo cs_u(cs.heap ? (void *)cs.get() : nullptr, dcomp_heap_free_unwind);
-    qi(dev, IID_IDXGIDevice, &dxgi);
-    if (dxgi) { dxgi_u.held(dxgi); cs->out = NULL; d11_vf<HRESULT (WINAPI *)(void *, void **)>(dxgi, DXGIDEV_GetAdapter, &cs->out); adapter = cs->out; }
-    if (adapter) { adap_u.held(adapter); cs->iid = IID_IDXGIFactory2; cs->out = NULL; d11_vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(adapter, DXGIOBJ_GetParent, &cs->iid, &cs->out); factory = cs->out; }
-    if (factory) fac_u.held(factory);
-    if (__atomic_exchange_n(&fail_chain, false, __ATOMIC_RELAXED)) { fac_u.end(); rel(factory); factory = NULL; }
-    cs->d = { cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, want ? 3u : 2u, 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, want ? 0x40u /* FRAME_LATENCY_WAITABLE_OBJECT */ : 0 };
     HRESULT hr = E_FAIL;
     tt::UnwindUndo ch_u((void *)nullptr, d11_rel_unwind);
-    if (factory) {
-        tt::UnwindUndo blend_u((void *)(uintptr_t)1, [](void *) { tt_vk_blend_next(NULL); });
-        tt_vk_blend_next(alpha ? t->hwnd : NULL);   /* (DXGI has no alpha mode for a window's swapchain) */
-        cs->out = NULL;
-        hr = d11_vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(factory, FAC_CreateSwapChainForHwnd, dev, t->hwnd, &cs->d, nullptr, nullptr, &cs->out);
-        chain = cs->out;
-        if (chain) ch_u.held(chain);
-        blend_u.end();
-        tt_vk_blend_next(NULL);
+    {
+        struct ChainScratch { GUID iid; SwapDesc1 d; void *out; };
+        tt::GuestScratch<ChainScratch> cs;
+        if (!cs) return NULL;
+        tt::UnwindUndo cs_u(cs.heap ? (void *)cs.get() : nullptr, dcomp_heap_free_unwind);
+        qi(dev, IID_IDXGIDevice, &dxgi);
+        if (dxgi) { dxgi_u.held(dxgi); cs->out = NULL; d11_vf<HRESULT (WINAPI *)(void *, void **)>(dxgi, DXGIDEV_GetAdapter, &cs->out); adapter = cs->out; }
+        if (adapter) { adap_u.held(adapter); cs->iid = IID_IDXGIFactory2; cs->out = NULL; d11_vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(adapter, DXGIOBJ_GetParent, &cs->iid, &cs->out); factory = cs->out; }
+        if (factory) fac_u.held(factory);
+        if (__atomic_exchange_n(&fail_chain, false, __ATOMIC_RELAXED)) { fac_u.end(); rel(factory); factory = NULL; }
+        cs->d = { cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, want ? 3u : 2u, 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, want ? 0x40u /* FRAME_LATENCY_WAITABLE_OBJECT */ : 0 };
+        if (factory) {
+            tt::UnwindUndo blend_u((void *)(uintptr_t)1, [](void *) { tt_vk_blend_next(NULL); });
+            tt_vk_blend_next(alpha ? t->hwnd : NULL);   /* (DXGI has no alpha mode for a window's swapchain) */
+            cs->out = NULL;
+            hr = d11_vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(factory, FAC_CreateSwapChainForHwnd, dev, t->hwnd, &cs->d, nullptr, nullptr, &cs->out);
+            chain = cs->out;
+            if (chain) ch_u.held(chain);
+            blend_u.end();
+            tt_vk_blend_next(NULL);
+        }
+        cs_u.end();
     }
-    cs_u.end();
     fac_u.end(); rel(factory);
     adap_u.end(); rel(adapter);
     dxgi_u.end(); rel(dxgi);
@@ -4330,17 +4348,20 @@ bool target_chain(Target *t, ComNode *dev_node, bool want, const std::vector<Ite
         keep_u.end();
     }
     if (!t->rtv) {
-        struct RtvScratch { GUID iid; void *bb; void *rtv; };
-        tt::GuestScratch<RtvScratch> rs;
-        if (!rs) return false;
-        tt::UnwindUndo rs_u(rs.heap ? (void *)rs.get() : nullptr, dcomp_heap_free_unwind);
-        rs->iid = IID_ID3D11Texture2D;
-        rs->bb = NULL; rs->rtv = NULL;
-        d11_vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(t->chain, SC_GetBuffer, 0u, &rs->iid, &rs->bb);
-        t->bb = rs->bb;
-        HRESULT rhr = t->bb ? d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(dev, DEV_CreateRenderTargetView, t->bb, nullptr, &rs->rtv) : E_FAIL;
-        t->rtv = rs->rtv;
-        rs_u.end();
+        HRESULT rhr = E_FAIL;
+        {
+            struct RtvScratch { GUID iid; void *bb; void *rtv; };
+            tt::GuestScratch<RtvScratch> rs;
+            if (!rs) return false;
+            tt::UnwindUndo rs_u(rs.heap ? (void *)rs.get() : nullptr, dcomp_heap_free_unwind);
+            rs->iid = IID_ID3D11Texture2D;
+            rs->bb = NULL; rs->rtv = NULL;
+            d11_vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(t->chain, SC_GetBuffer, 0u, &rs->iid, &rs->bb);
+            t->bb = rs->bb;
+            rhr = t->bb ? d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(dev, DEV_CreateRenderTargetView, t->bb, nullptr, &rs->rtv) : E_FAIL;
+            t->rtv = rs->rtv;
+            rs_u.end();
+        }
         if (!t->bb || rhr < 0) {
             void *obb = t->bb; t->bb = t->rtv = NULL; rel(obb);
             return false;
@@ -4461,17 +4482,24 @@ void *layer_open(Target *t, void *ctx, const Layer &l)
     auto &x = t->pipe->layers[l.depth];
     if (x.rtv && (x.w != t->cw || x.h != t->ch)) { void *ortv = x.rtv, *otex = x.tex; x = {}; rel(ortv); rel(otex); }
     if (!x.rtv) {
-        struct LayerScratch { TexDesc d; void *tex; void *rtv; };
-        tt::GuestScratch<LayerScratch> ls;
-        if (!ls) return NULL;
-        tt::UnwindUndo ls_u(ls.heap ? (void *)ls.get() : nullptr, dcomp_heap_free_unwind);
-        ls->d = { t->cw, t->ch, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0x20 | 0x8 /* RENDER_TARGET | SHADER_RESOURCE */, 0, 0 };
-        ls->tex = NULL; ls->rtv = NULL;
-        if (d11_vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(t->pipe->dev, DEV_CreateTexture2D, &ls->d, nullptr, &ls->tex) < 0) { ls_u.end(); x = {}; return NULL; }
-        x.tex = ls->tex;
-        if (d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(t->pipe->dev, DEV_CreateRenderTargetView, x.tex, nullptr, &ls->rtv) < 0) { ls_u.end(); void *otex = x.tex; x = {}; rel(otex); return NULL; }
-        x.rtv = ls->rtv;
-        ls_u.end();
+        bool lok = false;
+        {
+            struct LayerScratch { TexDesc d; void *tex; void *rtv; };
+            tt::GuestScratch<LayerScratch> ls;
+            if (!ls) return NULL;
+            tt::UnwindUndo ls_u(ls.heap ? (void *)ls.get() : nullptr, dcomp_heap_free_unwind);
+            ls->d = { t->cw, t->ch, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0x20 | 0x8 /* RENDER_TARGET | SHADER_RESOURCE */, 0, 0 };
+            ls->tex = NULL; ls->rtv = NULL;
+            if (d11_vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(t->pipe->dev, DEV_CreateTexture2D, &ls->d, nullptr, &ls->tex) >= 0 && ls->tex) {
+                x.tex = ls->tex;
+                if (d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(t->pipe->dev, DEV_CreateRenderTargetView, x.tex, nullptr, &ls->rtv) >= 0) {
+                    x.rtv = ls->rtv;
+                    lok = true;
+                }
+            }
+            ls_u.end();
+        }
+        if (!lok) { void *otex = x.tex; x = {}; rel(otex); return NULL; }
         x.w = t->cw; x.h = t->ch;
     }
     float zero[4] = { 0, 0, 0, 0 };

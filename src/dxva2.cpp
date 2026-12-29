@@ -453,7 +453,6 @@ public:
             !tt_mem_writable(ppBuffer, sizeof(*ppBuffer)) ||
             !tt_mem_writable(pBufferSize, sizeof(*pBufferSize)))
             return E_POINTER;
-        auto zero_out = [](void **p) { void *z = nullptr; return tt_probe_poke_copy(p, &z, sizeof(z)); };
         UINT zsz = 0;
         if (!zero_out(ppBuffer) || !tt_probe_poke_copy(pBufferSize, &zsz, sizeof(zsz)))
             return E_POINTER;
@@ -926,18 +925,17 @@ public:
     }
     HRESULT WINAPI CreateVideoProcessor(const GUID &g, const void *desc, UINT rt, UINT substreams, void **proc) override
     {
-        if (!proc || !tt_mem_writable(proc, sizeof(*proc))) return E_POINTER;
-        *proc = nullptr;
+        if (!proc || !tt_mem_writable(proc, sizeof(*proc)) || !tt_poke(proc, (void *)nullptr)) return E_POINTER;
         const GUID *pg = tt_refiid_ptr(g);
-        if (!pg || !tt_mem_readable(pg, sizeof(GUID)) || !desc || !rt || substreams > 15) return E_INVALIDARG;
-        if (!tt_mem_readable(desc, sizeof(tt_dxva2::DXVA2_VideoDesc_))) return E_POINTER;
+        GUID g_copy = {};
+        if (!pg || !tt_peek_copy(&g_copy, pg, sizeof(GUID)) || !desc || !rt || substreams > 15) return E_INVALIDARG;
         tt_dxva2::DXVA2_VideoDesc_ vd = {};
-        memcpy(&vd, desc, sizeof(vd));
-        if (!(*pg == DXVA2_VideoProcSoftwareDevice_) || !vd.SampleWidth || !vd.SampleHeight || !vd.Format)
+        if (!tt_probe_peek_copy(&vd, desc, sizeof(vd))) return E_POINTER;
+        if (!(g_copy == DXVA2_VideoProcSoftwareDevice_) || !vd.SampleWidth || !vd.SampleHeight || !vd.Format)
             return E_INVALIDARG;
         tt::CallRefs self; AddRef(); self.hold(this);
         if (!tt::com_addref_safe(dev_)) return E_INVALIDARG;
-        auto *p = new (std::nothrow) tt_dxva2::VideoProcessor(this, dev_, *pg, vd, rt, substreams);
+        auto *p = new (std::nothrow) tt_dxva2::VideoProcessor(this, dev_, g_copy, vd, rt, substreams);
         if (!p) { tt::com_release_safe(dev_); return E_OUTOFMEMORY; }
         void *res = static_cast<tt_dxva2::IDirectXVideoProcessor_ *>(p);
         if (!tt_poke_copy(proc, &res, sizeof(res))) { p->Release(); return E_POINTER; }

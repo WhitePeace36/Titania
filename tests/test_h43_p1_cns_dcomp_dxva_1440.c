@@ -492,10 +492,53 @@ typedef struct {
 } OBJECT_ATTRIBUTES_t;
 
 typedef LONG (WINAPI *nt_remove_iocp_t)(HANDLE, ULONG_PTR *, void **, IO_STATUS_BLOCK_t *, LONGLONG *);
+typedef LONG (WINAPI *nt_remove_iocp_ex_t)(HANDLE, void *, ULONG, ULONG *, LONGLONG *, BOOLEAN);
 typedef LONG (WINAPI *nt_query_iocp_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
 typedef LONG (WINAPI *nt_create_iocp_t)(HANDLE *, DWORD, OBJECT_ATTRIBUTES_t *, ULONG);
 typedef LONG (WINAPI *nt_open_iocp_t)(HANDLE *, DWORD, OBJECT_ATTRIBUTES_t *);
 typedef LONG (WINAPI *nt_create_wcp_t)(HANDLE *, DWORD, OBJECT_ATTRIBUTES_t *);
+
+typedef struct {
+    ULONG_PTR CompletionKey;
+    ULONG_PTR CompletionValue;
+    IO_STATUS_BLOCK_t IoStatusBlock;
+} FIOCI_t;
+
+typedef struct {
+    HANDLE port;
+    HANDLE ready_ev;
+    OVERLAPPED_ENTRY *entries;
+    ULONG *removed;
+    BOOL ok;
+    DWORD gle;
+} GqcsExArgs;
+
+static DWORD WINAPI gqcs_ex_waiter(void *arg)
+{
+    GqcsExArgs *a = (GqcsExArgs *)arg;
+    SetEvent(a->ready_ev);
+    a->ok = GetQueuedCompletionStatusEx(a->port, a->entries, 2, a->removed, 5000, FALSE);
+    a->gle = GetLastError();
+    return 0;
+}
+
+typedef struct {
+    nt_remove_iocp_ex_t fn;
+    HANDLE port;
+    HANDLE ready_ev;
+    FIOCI_t *info;
+    ULONG *written;
+    LONG st;
+} NtRemoveExArgs;
+
+static DWORD WINAPI nt_remove_ex_waiter(void *arg)
+{
+    NtRemoveExArgs *a = (NtRemoveExArgs *)arg;
+    LONGLONG to = -50000000LL;
+    SetEvent(a->ready_ev);
+    a->st = a->fn(a->port, a->info, 2, a->written, &to, FALSE);
+    return 0;
+}
 
 typedef struct {
     HANDLE port;
@@ -539,12 +582,13 @@ static void test_iocp(void)
 {
     HMODULE hnt = GetModuleHandleA("ntdll.dll");
     nt_remove_iocp_t pNtRemove = (nt_remove_iocp_t)GetProcAddress(hnt, "NtRemoveIoCompletion");
+    nt_remove_iocp_ex_t pNtRemoveEx = (nt_remove_iocp_ex_t)GetProcAddress(hnt, "NtRemoveIoCompletionEx");
     nt_query_iocp_t pNtQuery = (nt_query_iocp_t)GetProcAddress(hnt, "NtQueryIoCompletion");
     nt_create_iocp_t pNtCreate = (nt_create_iocp_t)GetProcAddress(hnt, "NtCreateIoCompletion");
     nt_open_iocp_t pNtOpen = (nt_open_iocp_t)GetProcAddress(hnt, "NtOpenIoCompletion");
     nt_create_wcp_t pNtCreateWcp = (nt_create_wcp_t)GetProcAddress(hnt, "NtCreateWaitCompletionPacket");
-    CHECK(pNtRemove && pNtQuery && pNtCreate && pNtOpen && pNtCreateWcp, "ntdll iocp exports missing");
-    if (!pNtRemove || !pNtQuery || !pNtCreate || !pNtOpen || !pNtCreateWcp) return;
+    CHECK(pNtRemove && pNtRemoveEx && pNtQuery && pNtCreate && pNtOpen && pNtCreateWcp, "ntdll iocp exports missing");
+    if (!pNtRemove || !pNtRemoveEx || !pNtQuery || !pNtCreate || !pNtOpen || !pNtCreateWcp) return;
 
     /* H43-CNS-11: GetQueuedCompletionStatus post-wait RW->RO partial clobber */
     {
@@ -608,6 +652,63 @@ static void test_iocp(void)
         if (pKey) VirtualFree(pKey, 0, MEM_RELEASE);
         if (pCtx) VirtualFree(pCtx, 0, MEM_RELEASE);
         if (pIosb) VirtualFree(pIosb, 0, MEM_RELEASE);
+        if (ev) CloseHandle(ev);
+        if (port) CloseHandle(port);
+    }
+
+    /* H43-CNS-11 sibling: GetQueuedCompletionStatusEx post-wait RW->RO partial clobber */
+    {
+        HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+        HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        OVERLAPPED_ENTRY *entries = (OVERLAPPED_ENTRY *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        ULONG *removed = (ULONG *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(port && ev && entries && removed, "GQCSEx setup failed");
+        if (port && ev && entries && removed) {
+            entries[0].lpCompletionKey = (ULONG_PTR)0x33445566u;
+            *removed = 0x99u;
+            GqcsExArgs a = { port, ev, entries, removed, TRUE, 0 };
+            HANDLE th = CreateThread(NULL, 0, gqcs_ex_waiter, &a, 0, NULL);
+            WaitForSingleObject(ev, 2000);
+            Sleep(40);
+            DWORD old = 0;
+            VirtualProtect(removed, 4096, PAGE_READONLY, &old);
+            PostQueuedCompletionStatus(port, 42, 0xFACE, (LPOVERLAPPED)(uintptr_t)0x1111);
+            WaitForSingleObject(th, 5000);
+            CloseHandle(th);
+            CHECK(a.ok == FALSE && a.gle == ERROR_NOACCESS,
+                  "GQCSEx post-wait RO expected FALSE/998 got %d/%lu", a.ok, (unsigned long)a.gle);
+            CHECK(entries[0].lpCompletionKey == (ULONG_PTR)0x33445566u,
+                  "GQCSEx clobbered RW entries[0] on RO removed: key=0x%lx", (unsigned long)entries[0].lpCompletionKey);
+        }
+        if (entries) VirtualFree(entries, 0, MEM_RELEASE);
+        if (removed) VirtualFree(removed, 0, MEM_RELEASE);
+        if (ev) CloseHandle(ev);
+        if (port) CloseHandle(port);
+    }
+
+    /* H43-CNS-11 sibling: NtRemoveIoCompletionEx post-wait RW->RO partial clobber */
+    {
+        HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+        HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        FIOCI_t *info = (FIOCI_t *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        ULONG *written = (ULONG *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(port && ev && info && written, "NtRemoveEx setup failed");
+        if (port && ev && info && written) {
+            *written = 0x778899AAu;
+            NtRemoveExArgs a = { pNtRemoveEx, port, ev, info, written, 0 };
+            HANDLE th = CreateThread(NULL, 0, nt_remove_ex_waiter, &a, 0, NULL);
+            WaitForSingleObject(ev, 2000);
+            Sleep(40);
+            DWORD old = 0;
+            VirtualProtect(info, 4096, PAGE_READONLY, &old);
+            PostQueuedCompletionStatus(port, 55, 0xDEAD, (LPOVERLAPPED)(uintptr_t)0x2222);
+            WaitForSingleObject(th, 5000);
+            CloseHandle(th);
+            CHECK((ULONG)a.st == 0xC0000005u, "NtRemoveEx post-wait RO expected 0xC0000005 got 0x%lx", (unsigned long)a.st);
+            CHECK(*written == 0x778899AAu, "NtRemoveEx clobbered RW written on RO info: written=0x%lx", (unsigned long)*written);
+        }
+        if (info) VirtualFree(info, 0, MEM_RELEASE);
+        if (written) VirtualFree(written, 0, MEM_RELEASE);
         if (ev) CloseHandle(ev);
         if (port) CloseHandle(port);
     }
