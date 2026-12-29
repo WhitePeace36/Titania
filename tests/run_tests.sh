@@ -9658,6 +9658,7 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_P0_BODYCAM_EAC_P8_1440 OK")
 '
+run "test_h37_p1_unify_qi_prb_1440 (H37-UNIFY-01/04 P1: wgi_ff/winrt/d2d1_geom QI hardening, activeds ads_probe_com_slot/ADsSD QI, advapi32_sec_audit_ext resolve_trustee_sid & probers, d2d1_geom read_xf/AddArc)" "TEST_H37_P1_UNIFY_QI_PRB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h37_p1_unify_qi_prb_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

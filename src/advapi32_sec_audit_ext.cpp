@@ -350,8 +350,8 @@ static BOOL access_check_by_type_audit_alarm_impl(const SD_ *sd, void *self_sid,
         }
         for (DWORD i = 0; i < nlist; i++) {
             const GUID *ot = nullptr;
-            memcpy(&ot, &list[i].ObjectType, sizeof ot);
-            if (ot && !tt_mem_readable(ot, 16)) {
+            if (!tt_probe_peek_copy(&ot, &list[i].ObjectType, sizeof ot) ||
+                (ot && !tt_mem_readable(ot, 16))) {
                 tt_set_last_error(ERR_NOACCESS_);
                 return FALSE;
             }
@@ -642,14 +642,12 @@ static WINAPI BOOLEAN tt_AuditLookupCategoryGuidFromCategoryId(int cat_id, GUID_
 
 static WINAPI BOOLEAN tt_AuditLookupCategoryIdFromCategoryGuid(const GUID_S_ *cat_guid, int *out_id)
 {
-    if (!cat_guid || !out_id ||
-        !tt_mem_readable(cat_guid, sizeof(*cat_guid)) ||
-        !tt_mem_writable(out_id, sizeof(*out_id))) {
+    GUID_S_ g = {};
+    if (!tt_probe_read_guid(cat_guid, &g) ||
+        !out_id || !tt_mem_writable(out_id, sizeof(*out_id))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    GUID_S_ g = {};
-    memcpy(&g, cat_guid, sizeof g);
     for (int i = 0; i < 9; i++) {
         if (memcmp(&g, &kAuditCatGuids[i], sizeof(GUID_S_)) == 0) {
             *out_id = i;
@@ -662,8 +660,8 @@ static WINAPI BOOLEAN tt_AuditLookupCategoryIdFromCategoryGuid(const GUID_S_ *ca
 
 static BOOLEAN audit_lookup_name_a_via_w(const char *w_export, const GUID_S_ *guid, char **ppsz_name)
 {
-    if (!guid || !ppsz_name ||
-        !tt_mem_readable(guid, sizeof(*guid)) ||
+    GUID_S_ g = {};
+    if (!tt_probe_read_guid(guid, &g) || !ppsz_name ||
         !tt_mem_writable(ppsz_name, sizeof(*ppsz_name))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
@@ -676,7 +674,7 @@ static BOOLEAN audit_lookup_name_a_via_w(const char *w_export, const GUID_S_ *gu
         return FALSE;
     }
     WCHAR *wstr = nullptr;
-    if (!wfn(guid, &wstr) || !wstr) return FALSE;
+    if (!wfn(&g, &wstr) || !wstr) return FALSE;
     std::u16string u16;
     safe_read_wstr(wstr, 1024, u16);
     tt_heap_free(wstr);
@@ -990,25 +988,35 @@ static bool resolve_account_or_sid_u16(const std::u16string &text, sid_buf &out)
     DWORD sl = sizeof(out.b), dl = 64;
     WCHAR dom[64] = {};
     int use = 0;
-    return tt_LookupAccountNameW(nullptr, reinterpret_cast<const WCHAR *>(text.c_str()),
-                                 out.b, &sl, dom, &dl, &use) != FALSE;
+    if (tt_LookupAccountNameW(nullptr, reinterpret_cast<const WCHAR *>(text.c_str()),
+                              out.b, &sl, dom, &dl, &use))
+        return true;
+    if (tt_get_last_error() == ERR_INSUFFICIENT_BUFFER_ && dl > 64 && sl <= sizeof(out.b)) {
+        std::vector<WCHAR> dyn_dom;
+        if (!tt::try_vec_grow(dyn_dom, dl)) return false;
+        dyn_dom.resize(dl);
+        sl = sizeof(out.b);
+        return tt_LookupAccountNameW(nullptr, reinterpret_cast<const WCHAR *>(text.c_str()),
+                                     out.b, &sl, dyn_dom.data(), &dl, &use) != FALSE;
+    }
+    return false;
 }
 
 template <class C, class T>
 static bool resolve_trustee_sid(const T *t, sid_buf &out)
 {
-    if (!t || !tt_mem_readable(t, sizeof(*t))) return false;
     T tr = {};
-    memcpy(&tr, t, sizeof tr);
+    if (!t || !tt_mem_readable(t, sizeof(*t)) || !tt_probe_peek_copy(&tr, t, sizeof tr)) return false;
     if (!tr.ptstrName) return false;
     if (tr.TrusteeForm == 0 /* TRUSTEE_IS_SID */) {
         NTSTATUS pst = 0;
         return sid_copy(out, tr.ptstrName, &pst);
     }
     if (tr.TrusteeForm == 3 /* TRUSTEE_IS_OBJECTS_AND_SID */) {
-        if (!tt_mem_readable(tr.ptstrName, sizeof(OBJECTS_AND_SID_S_))) return false;
         OBJECTS_AND_SID_S_ os = {};
-        memcpy(&os, tr.ptstrName, sizeof os);
+        if (!tt_mem_readable(tr.ptstrName, sizeof(OBJECTS_AND_SID_S_)) ||
+            !tt_probe_peek_copy(&os, tr.ptstrName, sizeof os))
+            return false;
         NTSTATUS pst = 0;
         return sid_copy(out, os.pSid, &pst);
     }
@@ -1017,19 +1025,19 @@ static bool resolve_trustee_sid(const T *t, sid_buf &out)
         name = tr.ptstrName;
     } else if (tr.TrusteeForm == 4 /* TRUSTEE_IS_OBJECTS_AND_NAME */) {
         using ON = typename std::conditional<std::is_same_v<C, WCHAR>, OBJECTS_AND_NAME_W_S_, OBJECTS_AND_NAME_A_S_>::type;
-        if (!tt_mem_readable(tr.ptstrName, sizeof(ON))) return false;
         ON on = {};
-        memcpy(&on, tr.ptstrName, sizeof on);
+        if (!tt_mem_readable(tr.ptstrName, sizeof(ON)) || !tt_probe_peek_copy(&on, tr.ptstrName, sizeof on))
+            return false;
         name = on.ptstrName;
     } else {
         return false;
     }
     std::u16string u16;
     if constexpr (std::is_same_v<C, WCHAR>) {
-        if (!safe_read_wstr(name, 256, u16) || u16.empty()) return false;
+        if (!tt_peek_guest_wstr(name, u16) || u16.empty()) return false;
     } else {
         std::string a;
-        if (!safe_read_astr(name, 256, a) || a.empty()) return false;
+        if (!tt_peek_guest_astr(name, a) || a.empty()) return false;
         u16 = tt_acp_to_u16(a);
     }
     return resolve_account_or_sid_u16(u16, out);
@@ -1436,36 +1444,34 @@ static WINAPI void tt_BuildImpersonateExplicitAccessWithNameA(EXPLICIT_ACCESS_A_
 static WINAPI TRUSTEE_W_S_ *tt_GetMultipleTrusteeW(const TRUSTEE_W_S_ *t)
 {
     SaveLastError sle;
-    if (!t || !tt_mem_readable(t, sizeof(*t))) return nullptr;
     TRUSTEE_W_S_ tr = {};
-    memcpy(&tr, t, sizeof tr);
+    if (!t || !tt_mem_readable(t, sizeof(*t)) || !tt_probe_peek_copy(&tr, t, sizeof tr)) return nullptr;
     return tr.pMultipleTrustee;
 }
 
 static WINAPI TRUSTEE_A_S_ *tt_GetMultipleTrusteeA(const TRUSTEE_A_S_ *t)
 {
     SaveLastError sle;
-    if (!t || !tt_mem_readable(t, sizeof(*t))) return nullptr;
     TRUSTEE_A_S_ tr = {};
-    memcpy(&tr, t, sizeof tr);
+    if (!t || !tt_mem_readable(t, sizeof(*t)) || !tt_probe_peek_copy(&tr, t, sizeof tr)) return nullptr;
     return tr.pMultipleTrustee;
 }
 
 static WINAPI int tt_GetMultipleTrusteeOperationW(const TRUSTEE_W_S_ *t)
 {
     SaveLastError sle;
-    if (!t || !tt_mem_readable(t, sizeof(*t))) return 0 /* NO_MULTIPLE_TRUSTEE */;
     TRUSTEE_W_S_ tr = {};
-    memcpy(&tr, t, sizeof tr);
+    if (!t || !tt_mem_readable(t, sizeof(*t)) || !tt_probe_peek_copy(&tr, t, sizeof tr))
+        return 0 /* NO_MULTIPLE_TRUSTEE */;
     return tr.MultipleTrusteeOperation;
 }
 
 static WINAPI int tt_GetMultipleTrusteeOperationA(const TRUSTEE_A_S_ *t)
 {
     SaveLastError sle;
-    if (!t || !tt_mem_readable(t, sizeof(*t))) return 0 /* NO_MULTIPLE_TRUSTEE */;
     TRUSTEE_A_S_ tr = {};
-    memcpy(&tr, t, sizeof tr);
+    if (!t || !tt_mem_readable(t, sizeof(*t)) || !tt_probe_peek_copy(&tr, t, sizeof tr))
+        return 0 /* NO_MULTIPLE_TRUSTEE */;
     return tr.MultipleTrusteeOperation;
 }
 
@@ -1478,9 +1484,9 @@ static DWORD alist_to_acl(const ACTRL_ALIST_S_<C, T> *alist, bool is_sacl,
     acl_out.clear();
     protected_out = false;
     if (!alist) return ERR_SUCCESS_;
-    if (!tt_mem_readable(alist, sizeof(*alist))) return ERR_INVALID_PARAMETER_;
     ACTRL_ALIST_S_<C, T> hdr = {};
-    memcpy(&hdr, alist, sizeof hdr);
+    if (!tt_mem_readable(alist, sizeof(*alist)) || !tt_probe_peek_copy(&hdr, alist, sizeof hdr))
+        return ERR_INVALID_PARAMETER_;
     size_t prop_bytes = 0;
     if (hdr.cEntries > 0 && (!hdr.pPropertyAccessList ||
                              !tt::checked_mul((size_t)hdr.cEntries, sizeof(ACTRL_PROPERTY_ENTRY_S_<C, T>), &prop_bytes) ||
@@ -1493,13 +1499,14 @@ static DWORD alist_to_acl(const ACTRL_ALIST_S_<C, T> *alist, bool is_sacl,
 
     for (ULONG p = 0; p < hdr.cEntries; p++) {
         ACTRL_PROPERTY_ENTRY_S_<C, T> pe = {};
-        memcpy(&pe, &hdr.pPropertyAccessList[p], sizeof pe);
+        if (!tt_probe_peek_copy(&pe, &hdr.pPropertyAccessList[p], sizeof pe))
+            return ERR_INVALID_PARAMETER_;
         if (pe.fListFlags & ACTRL_ACCESS_PROTECTED_) protected_out = true;
         if (!pe.pAccessEntryList) continue;
-        if (!tt_mem_readable(pe.pAccessEntryList, sizeof(ACTRL_ACCESS_ENTRY_LIST_S_<C, T>)))
-            return ERR_INVALID_PARAMETER_;
         ACTRL_ACCESS_ENTRY_LIST_S_<C, T> el = {};
-        memcpy(&el, pe.pAccessEntryList, sizeof el);
+        if (!tt_mem_readable(pe.pAccessEntryList, sizeof(ACTRL_ACCESS_ENTRY_LIST_S_<C, T>)) ||
+            !tt_probe_peek_copy(&el, pe.pAccessEntryList, sizeof el))
+            return ERR_INVALID_PARAMETER_;
         size_t el_bytes = 0;
         if (el.cEntries > 0 && (!el.pAccessList ||
                                 !tt::checked_mul((size_t)el.cEntries, sizeof(ACTRL_ACCESS_ENTRY_S_<C, T>), &el_bytes) ||
@@ -1507,7 +1514,8 @@ static DWORD alist_to_acl(const ACTRL_ALIST_S_<C, T> *alist, bool is_sacl,
             return ERR_INVALID_PARAMETER_;
         for (ULONG e = 0; e < el.cEntries; e++) {
             ACTRL_ACCESS_ENTRY_S_<C, T> en = {};
-            memcpy(&en, &el.pAccessList[e], sizeof en);
+            if (!tt_probe_peek_copy(&en, &el.pAccessList[e], sizeof en))
+                return ERR_INVALID_PARAMETER_;
             sid_buf s = {};
             if (!resolve_trustee_sid<C, T>(&en.Trustee, s)) return ERR_INVALID_PARAMETER_;
             DWORD slen = sid_len(s.b);
@@ -1893,9 +1901,9 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
 
     std::vector<MergedProp> props;
     if (old_list) {
-        if (!tt_mem_readable(old_list, sizeof(*old_list))) return ERR_INVALID_PARAMETER_;
         ACTRL_ALIST_S_<C, T> ohdr = {};
-        memcpy(&ohdr, old_list, sizeof ohdr);
+        if (!tt_mem_readable(old_list, sizeof(*old_list)) || !tt_probe_peek_copy(&ohdr, old_list, sizeof ohdr))
+            return ERR_INVALID_PARAMETER_;
         size_t oprop_bytes = 0;
         if (ohdr.cEntries > 0 &&
             (!ohdr.pPropertyAccessList ||
@@ -1904,7 +1912,8 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
             return ERR_INVALID_PARAMETER_;
         for (ULONG p = 0; p < ohdr.cEntries; p++) {
             ACTRL_PROPERTY_ENTRY_S_<C, T> pe = {};
-            memcpy(&pe, &ohdr.pPropertyAccessList[p], sizeof pe);
+            if (!tt_probe_peek_copy(&pe, &ohdr.pPropertyAccessList[p], sizeof pe))
+                return ERR_INVALID_PARAMETER_;
             MergedProp mp;
             mp.list_flags = pe.fListFlags;
             if (pe.lpProperty) {
@@ -1918,10 +1927,10 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
                 mp.has_name = !mp.name.empty();
             }
             if (pe.pAccessEntryList) {
-                if (!tt_mem_readable(pe.pAccessEntryList, sizeof(ACTRL_ACCESS_ENTRY_LIST_S_<C, T>)))
-                    return ERR_INVALID_PARAMETER_;
                 ACTRL_ACCESS_ENTRY_LIST_S_<C, T> el = {};
-                memcpy(&el, pe.pAccessEntryList, sizeof el);
+                if (!tt_mem_readable(pe.pAccessEntryList, sizeof(ACTRL_ACCESS_ENTRY_LIST_S_<C, T>)) ||
+                    !tt_probe_peek_copy(&el, pe.pAccessEntryList, sizeof el))
+                    return ERR_INVALID_PARAMETER_;
                 size_t el_bytes = 0;
                 if (el.cEntries > 0 &&
                     (!el.pAccessList ||
@@ -1930,7 +1939,8 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
                     return ERR_INVALID_PARAMETER_;
                 for (ULONG e = 0; e < el.cEntries; e++) {
                     ACTRL_ACCESS_ENTRY_S_<C, T> en = {};
-                    memcpy(&en, &el.pAccessList[e], sizeof en);
+                    if (!tt_probe_peek_copy(&en, &el.pAccessList[e], sizeof en))
+                        return ERR_INVALID_PARAMETER_;
                     MergedEntry me = {};
                     if (!resolve_trustee_sid<C, T>(&en.Trustee, me.sid)) return ERR_INVALID_PARAMETER_;
                     me.fAccessFlags = en.fAccessFlags;
@@ -1966,7 +1976,7 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
     tt::TryBuf batch_tb;
     for (ULONG i = 0; i < c_entries; i++) {
         ACTRL_ACCESS_ENTRY_S_<C, T> en = {};
-        if (!tt_peek_copy(&en, &in_entries[i], sizeof en)) return ERR_INVALID_PARAMETER_;
+        if (!tt_probe_peek_copy(&en, &in_entries[i], sizeof en)) return ERR_INVALID_PARAMETER_;
         MergedEntry me = {};
         if (!resolve_trustee_sid<C, T>(&en.Trustee, me.sid)) return ERR_INVALID_PARAMETER_;
         me.Access = en.Access;

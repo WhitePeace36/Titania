@@ -22526,3 +22526,11 @@ src/anticheat.cpp                     ^test_p0_bodycam_eac_p8_1440\b
 Makefile                              ^test_p0_bodycam_eac_p8_1440\b
 tests/anticheat_unix.c                ^test_p0_bodycam_eac_p8_1440\b
 tests/test_p0_bodycam_eac_p8_1440.c   ^test_p0_bodycam_eac_p8_1440\b
+
+# test_h37_p1_unify_qi_prb_1440: H37-UNIFY-01/04 P1 QI & drifted probers batch
+src/wgi_ff.cpp                        ^test_h37_p1_unify_qi_prb_1440\b
+src/winrt.cpp                         ^test_h37_p1_unify_qi_prb_1440\b
+src/activeds.cpp                      ^test_h37_p1_unify_qi_prb_1440\b
+src/advapi32_sec_audit_ext.cpp        ^test_h37_p1_unify_qi_prb_1440\b
+src/d2d1_geom.cpp                     ^test_h37_p1_unify_qi_prb_1440\b
+tests/test_h37_p1_unify_qi_prb_1440.c ^test_h37_p1_unify_qi_prb_1440\b

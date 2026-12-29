@@ -825,11 +825,7 @@ struct StrokeStyle final : Com<StrokeStyle, ID2D1StrokeStyle1> {
     ~StrokeStyle() { unpublish(); factory_release(factory); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        return qi(*piid, out, { &IID_ID2D1Resource, &IID_ID2D1StrokeStyle, &IID_ID2D1StrokeStyle1 });
+        return qi(iid, out, { &IID_ID2D1Resource, &IID_ID2D1StrokeStyle, &IID_ID2D1StrokeStyle1 });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory_iface(factory); ((tt::IUnknown *)*f)->AddRef(); }
     UINT32 WINAPI GetStartCap() override { return p.start_cap; }
@@ -1021,10 +1017,9 @@ namespace {
 
 static inline bool read_xf(const D2D1_MATRIX_3X2_F *xf, Mat *out)
 {
+    static_assert(sizeof(*out) == sizeof(*xf));
     if (!xf) { *out = IDENTITY; return true; }
-    if (!tt_mem_readable(xf, sizeof(*xf))) return false;
-    memcpy(out, xf, sizeof(*out));
-    return true;
+    return tt_mem_readable(xf, sizeof(*xf)) && tt_probe_peek_copy(out, xf, sizeof(*out));
 }
 
 /* the ID2D1Geometry methods, shared by every geometry class */
@@ -1040,12 +1035,13 @@ template <class D, class I> struct Geom : Com<D, I> {
     ~Geom() { unpublish(); factory_release(core.factory); }
     HRESULT geo_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> extra)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_ID2D1Resource || *piid == IID_ID2D1Geometry) { this->AddRef(); *out = static_cast<I *>(this); return S_OK; }
-        return this->qi(*piid, out, extra);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        bool ok = (g == IID_IUnknown || g == IID_ID2D1Resource || g == IID_ID2D1Geometry);
+        for (const GUID *e : extra) if (e && g == *e) { ok = true; break; }
+        if (!ok) return E_NOINTERFACE;
+        this->AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<I *>(this), static_cast<I *>(this));
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory_iface(core.factory); ((tt::IUnknown *)*f)->AddRef(); }
     HRESULT WINAPI GetBounds(const D2D1_MATRIX_3X2_F *xf, D2D1_RECT_F *bounds) override
@@ -1402,11 +1398,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     ~Sink();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        return qi(*piid, out, { &IID_ID2D1SimplifiedGeometrySink, &IID_ID2D1GeometrySink });
+        return qi(iid, out, { &IID_ID2D1SimplifiedGeometrySink, &IID_ID2D1GeometrySink });
     }
     bool check_open()
     {
@@ -1574,13 +1566,12 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     void WINAPI AddArc(const D2D1_ARC_SEGMENT *a) override
     {
         if (!a) return;
-        if (!tt_mem_readable(a, sizeof(*a))) {
+        D2D1_ARC_SEGMENT av;
+        if (!tt_mem_readable(a, sizeof(*a)) || !tt_probe_peek_copy(&av, a, sizeof av)) {
             FLock l(factory);
             if (!closed && error == S_OK) error = E_INVALIDARG;
             return;
         }
-        D2D1_ARC_SEGMENT av;
-        memcpy(&av, a, sizeof av);
         FLock l(factory);
         if (!check_open()) return;
         size_t before = fig().segs.size();

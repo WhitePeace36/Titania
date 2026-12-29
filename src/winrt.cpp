@@ -65,11 +65,10 @@ const WCHAR *tt_hstring_buffer(HSTRING h, uint32_t *len)
         return empty_w;
     }
     tt_hstr_hdr_ hdr{};
-    if (!tt_mem_readable(h, sizeof hdr)) {
+    if (!tt_mem_readable(h, sizeof hdr) || !tt_probe_peek_copy(&hdr, h, sizeof hdr)) {
         if (len) *len = 0;
         return nullptr;
     }
-    memcpy(&hdr, h, sizeof hdr);
     if (hdr.len == 0) {
         if (len) *len = 0;
         return empty_w;
@@ -80,8 +79,7 @@ const WCHAR *tt_hstring_buffer(HSTRING h, uint32_t *len)
         return nullptr;
     }
     WCHAR nul = 1;
-    memcpy(&nul, hdr.buf + hdr.len, sizeof(WCHAR));
-    if (nul != 0) {
+    if (!tt_probe_peek_copy(&nul, hdr.buf + hdr.len, sizeof(WCHAR)) || nul != 0) {
         if (len) *len = 0;
         return nullptr;
     }
@@ -695,13 +693,12 @@ struct RestrictedError final : IErrorInfo_ {
     RestrictedError() { tear.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         GUID g{};
-        memcpy(&g, piid, sizeof g);
-        if (g == IID_IUnknown || g == IID_IErrorInfo_ || g == IID_IAgileObject) { AddRef(); *out = static_cast<IErrorInfo_ *>(this); return S_OK; }
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IErrorInfo_ || g == IID_IAgileObject) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IErrorInfo_ *>(this), static_cast<IErrorInfo_ *>(this));
+        }
         if (g == IID_IRestrictedErrorInfo_) {
             if (app) {
                 tt::UnwindUndo self_undo(static_cast<IErrorInfo_ *>(this), [](void *p) { static_cast<IErrorInfo_ *>(p)->Release(); });
@@ -710,14 +707,15 @@ struct RestrictedError final : IErrorInfo_ {
                 HRESULT hr = E_NOINTERFACE;
                 if (tt_probe_com_iface(a, 3, true)) {
                     { tt::AppCall call; a->AddRef(); }
-                    if (tt_poke(out, static_cast<void *>(a))) hr = S_OK;
+                    if (tt_com_qi_publish(out, static_cast<void *>(a))) hr = S_OK;
                     else { tt_com_safe_release(a); hr = E_POINTER; }
                 }
                 self_undo.end();
                 Release();
                 return hr;
             }
-            AddRef(); *out = &tear; return S_OK;
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IRestrictedErrorInfo_ *>(&tear), static_cast<IErrorInfo_ *>(this));
         }
         return E_NOINTERFACE;
     }

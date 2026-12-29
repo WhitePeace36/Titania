@@ -83,18 +83,22 @@ static bool ads_read_bstr(const WCHAR *s, std::u16string &out)
 
 static void *ads_probe_com_slot(void *o, size_t slot)
 {
-    if (!o || !tt_mem_readable(o, sizeof(void *))) return nullptr;
     void *vt = nullptr;
-    memcpy(&vt, o, sizeof(vt));
-    if (!vt || !tt_mem_readable(vt, (slot + 1) * sizeof(void *))) return nullptr;
+    if (!o || !tt_mem_readable(o, sizeof(void *)) || !tt_probe_peek_copy(&vt, o, sizeof(vt)) || !vt)
+        return nullptr;
+    size_t vbytes = 0;
+    if (slot >= SIZE_MAX / sizeof(void *) || !tt::checked_mul(slot + 1, sizeof(void *), &vbytes) ||
+        !tt_mem_readable(vt, vbytes))
+        return nullptr;
     void *fn = nullptr;
-    memcpy(&fn, (const uint8_t *)vt + slot * sizeof(void *), sizeof(fn));
+    if (!tt_probe_peek_copy(&fn, static_cast<const uint8_t *>(vt) + slot * sizeof(void *), sizeof(fn)))
+        return nullptr;
     return tt_code_callable(fn) ? fn : nullptr;
 }
 
 static bool probe_com_vtable(void *p)
 {
-    return ads_probe_com_slot(p, 0) && ads_probe_com_slot(p, 1) && ads_probe_com_slot(p, 2);
+    return tt_probe_com_iface(p, 3, true);
 }
 
 struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
@@ -180,16 +184,12 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        *ppv = nullptr;
-        const GUID *piid = tt_refiid_ptr(riid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_com_qi_publish(ppv, nullptr)) return E_POINTER;
         GUID g{};
-        memcpy(&g, piid, sizeof(GUID));
+        if (!tt_probe_read_guid(tt_refiid_ptr(riid), &g)) return E_INVALIDARG;
         if (g == IID_IUnknown || g == IID_IDispatch_ads_ || g == IID_IADsSecurityDescriptor_) {
             AddRef();
-            *ppv = static_cast<IADsSecurityDescriptor_ *>(this);
-            return S_OK;
+            return tt_com_qi_publish_ref(ppv, static_cast<IADsSecurityDescriptor_ *>(this), static_cast<IADsSecurityDescriptor_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -1099,12 +1099,11 @@ static WINAPI HRESULT tt_ADsEnumerateNext(void *e, ULONG n, VARIANT_ *vars, ULON
 static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, const WCHAR *password, DWORD flags, const GUID *iid, void **obj)
 {
     if (!path && !iid && !obj) return E_FAIL;
-    if (!iid || !obj || !tt_mem_writable(obj, sizeof(*obj)) || !tt_mem_readable(iid, sizeof(GUID)))
+    GUID req_iid{};
+    if (!iid || !obj || !tt_mem_writable(obj, sizeof(*obj)) || !tt_probe_read_guid(iid, &req_iid) ||
+        !tt_probe_out_ptr(obj))
         return E_INVALIDARG;
-    *obj = nullptr;
     if (!path) return E_FAIL;
-    GUID req_iid;
-    memcpy(&req_iid, iid, sizeof(req_iid));
     std::u16string wpath, wuser, wpass;
     tt_wipe_on_exit w_pass_guard{ wpass };
     if (!tt_read_guest_wstr(path, wpath, 32768)) return E_INVALIDARG;
@@ -1186,9 +1185,10 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
 static WINAPI HRESULT tt_ADsGetObject(const WCHAR *path, const GUID *iid, void **obj)
 {
     if (!path && !iid && !obj) return E_FAIL;
-    if (!iid || !obj || !tt_mem_writable(obj, sizeof(*obj)) || !tt_mem_readable(iid, sizeof(GUID)))
+    GUID req_iid{};
+    if (!iid || !obj || !tt_mem_writable(obj, sizeof(*obj)) || !tt_probe_read_guid(iid, &req_iid) ||
+        !tt_probe_out_ptr(obj))
         return E_INVALIDARG;
-    *obj = nullptr;
     if (!path) return E_FAIL;
     std::u16string wpath;
     if (!tt_read_guest_wstr(path, wpath, 32768)) return E_INVALIDARG;
@@ -1197,9 +1197,9 @@ static WINAPI HRESULT tt_ADsGetObject(const WCHAR *path, const GUID *iid, void *
     if (colon == std::u16string::npos || !colon || colon > 64) return E_FAIL;
     if (colon + 1 < wpath.size() && wpath[colon + 1] == u'\\')
         return E_FAIL;
-    HRESULT hr = tt_ADsOpenObject((const WCHAR *)wpath.c_str(), nullptr, nullptr, ADS_SECURE_AUTHENTICATION, iid, obj);
+    HRESULT hr = tt_ADsOpenObject((const WCHAR *)wpath.c_str(), nullptr, nullptr, ADS_SECURE_AUTHENTICATION, &req_iid, obj);
     if (hr != S_OK && hr != E_ADS_BAD_PATHNAME && hr != E_INVALIDARG && hr != E_POINTER && hr != E_FAIL)
-        hr = tt_ADsOpenObject((const WCHAR *)wpath.c_str(), nullptr, nullptr, 0, iid, obj);
+        hr = tt_ADsOpenObject((const WCHAR *)wpath.c_str(), nullptr, nullptr, 0, &req_iid, obj);
     return hr;
 }
 

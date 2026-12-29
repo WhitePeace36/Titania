@@ -182,11 +182,15 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid_in, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid_in);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IAsyncInfo) { AddRef(); *out = static_cast<IAsyncInfo *>(&info_); return S_OK; }
-        return qi(*piid, out, { &IID_IInspectable, &IID_IAgileObject, &iid() });
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid_in), out, &g)) return E_POINTER;
+        void *iface = nullptr;
+        if (g == IID_IAsyncInfo) iface = static_cast<IAsyncInfo *>(&info_);
+        else if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == iid())
+            iface = static_cast<IAsyncOp *>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(out, iface, static_cast<IAsyncOp *>(this));
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &iid(), &IID_IAsyncInfo }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
@@ -471,11 +475,15 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == typed_iid()) { AddRef(); *out = typed_ptr(); return S_OK; }
-        return qi(*piid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IForceFeedbackEffect });
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        void *iface = nullptr;
+        if (g == typed_iid()) iface = typed_ptr();
+        else if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IForceFeedbackEffect)
+            iface = static_cast<IForceFeedbackEffect *>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(out, iface, static_cast<IForceFeedbackEffect *>(this));
     }
     const GUID &typed_iid() const
     {
@@ -899,13 +907,15 @@ public:
     const GUID *kind_iid() const { return type == T_PERIODIC ? &IID_IPeriodicForceEffectFactory : type == T_CONDITION ? &IID_IConditionForceEffectFactory : nullptr; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override   /* a static object: references do not matter */
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || (kind_iid() && *piid == IID_IAgileObject) || *piid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
-        else if (kind_iid() && *piid == *kind_iid()) *out = static_cast<IKindFactory *>(&kinds);
-        else { *out = nullptr; return E_NOINTERFACE; }
-        return S_OK;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_IInspectable || (kind_iid() && g == IID_IAgileObject) || g == IID_IActivationFactory)
+            iface = static_cast<tt::IActivationFactory *>(this);
+        else if (kind_iid() && g == *kind_iid())
+            iface = static_cast<IKindFactory *>(&kinds);
+        else return E_NOINTERFACE;
+        return tt_com_qi_publish(out, iface) ? S_OK : E_POINTER;
     }
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }
