@@ -33,6 +33,7 @@ extern void tt_com_mark_security_initialized(void);   /* src/misc.cpp */
 #include "util/plain_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include <deque>
 #include <memory>
 #include <new>
@@ -495,6 +496,10 @@ public:
         if ((ty == 4u || ty == 8u) && local.u) {
             if (!tt_probe_com_slots(local.u, {})) return E_INVALIDARG;
             kept = local.u;
+        }
+        AddRef();
+        tt::UnwindUndo self_u(this, [](void *p) { static_cast<DataObjectProxy *>(p)->Release(); });
+        if (kept) {
             tt::AppCall app;
             kept->AddRef();
         }
@@ -502,6 +507,8 @@ public:
         HRESULT hr = marshal_apt_invoke(src_apt_, [&]() { return target_->GetDataHere(f, &local); });
         u_undo.end();
         if (kept) safe_release(kept);
+        self_u.end();
+        Release();
         return hr;
     }
     HRESULT WINAPI QueryGetData(FORMATETC_m *f) override { return marshal_apt_invoke(src_apt_, [&]() { return target_->QueryGetData(f); }); }
@@ -695,7 +702,6 @@ std::unordered_map<uint64_t, StubMgr *> stubs_by_oid;
 std::unordered_map<tt::IUnknown *, StubMgr *> stubs_by_id;
 std::vector<InprocProxyManager *> active_proxies;
 std::unordered_map<uint64_t, Entry> table;   /* by cookie */
-std::deque<uint64_t> disc_oids_q;
 std::unordered_set<uint64_t> disc_oids;
 uint64_t next_oid = 1;
 uint64_t next_cookie = 1;
@@ -1572,12 +1578,14 @@ public:
         GUID target_iid = (req_iid == GUID{}) ? hdr.iid : req_iid;
         if (sa.wNumEntries > 0) {
             size_t extra = (size_t)sa.wNumEntries * 2;
-            std::vector<BYTE> buf(extra);
-            hr = read_all(st, buf.data(), (ULONG)extra);
+            tt::BoxVec<BYTE> buf_box;
+            if (!buf_box.v || !tt::try_vec_grow(*buf_box.v, extra)) return E_OUTOFMEMORY;
+            buf_box.v->resize(extra);
+            hr = read_all(st, buf_box.v->data(), (ULONG)extra);
             if (hr < 0) return hr;
             if (extra >= sizeof(RemoteData)) {
                 RemoteData rd{};
-                memcpy(&rd, buf.data(), sizeof rd);
+                memcpy(&rd, buf_box.v->data(), sizeof rd);
                 if (rd.magic == REMOTE_MAGIC) {
                     hr = orpc::import_itf(rd.ref, target_iid, out);
                     if (hr >= 0) tt_com_mark_security_initialized();
@@ -1723,12 +1731,14 @@ public:
         }
         if (sa.wNumEntries > 0) {
             size_t extra = (size_t)sa.wNumEntries * 2;
-            std::vector<BYTE> buf(extra);
-            hr = read_all(st, buf.data(), (ULONG)extra);
+            tt::BoxVec<BYTE> buf_box;
+            if (!buf_box.v || !tt::try_vec_grow(*buf_box.v, extra)) return E_OUTOFMEMORY;
+            buf_box.v->resize(extra);
+            hr = read_all(st, buf_box.v->data(), (ULONG)extra);
             if (hr < 0) return hr;
             if (extra >= sizeof(RemoteData)) {
                 RemoteData rd{};
-                memcpy(&rd, buf.data(), sizeof rd);
+                memcpy(&rd, buf_box.v->data(), sizeof rd);
                 if (rd.magic == REMOTE_MAGIC) { orpc::drop_ref(rd.ref); return S_OK; }
             }
             return CO_E_OBJNOTCONNECTED;
@@ -2483,12 +2493,17 @@ void disconnect(tt::IUnknown *identity)
             }
             uint64_t oid = sm->oid;
             td = stub_detach_locked(sm);
-            if (td.sm && disc_oids.insert(oid).second) {
-                disc_oids_q.push_back(oid);
-                while (disc_oids_q.size() > 4096) {
-                    disc_oids.erase(disc_oids_q.front());
-                    disc_oids_q.pop_front();
+            if (td.sm && !disc_oids.count(oid)) {
+                size_t bbytes = 0, probe = 0;
+                bool ok = true;
+                if (disc_oids.size() + 1 >= disc_oids.bucket_count()) {
+                    size_t nb = 0;
+                    ok = tt::checked_mul(disc_oids.bucket_count(), (size_t)2u, &nb) &&
+                         tt::checked_add(nb, (size_t)16u, &nb) &&
+                         tt::checked_mul(nb, sizeof(void *), &bbytes);
                 }
+                if (ok && tt::checked_add((size_t)64u, bbytes, &probe) && tt::try_alloc_probe(probe))
+                    disc_oids.insert(oid);
             }
             break;
         }

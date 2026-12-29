@@ -1092,9 +1092,11 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
 void tt_wl::stop_repeat(void)
 {
     tt_wl_lock();
-    struct itimerspec its = { 0 };
-    if (wl.repeat_fd >= 0) timerfd_settime(wl.repeat_fd, 0, &its, NULL);
-    wl.repeat_key = 0;
+    if (wl.repeat_key) {
+        struct itimerspec its = { 0 };
+        if (wl.repeat_fd >= 0) timerfd_settime(wl.repeat_fd, 0, &its, NULL);
+        wl.repeat_key = 0;
+    }
     tt_wl_unlock();
 }
 /* Deferred layer-surface dismissals and post-grab focus loss, drained at the end of the event_thread
@@ -1249,7 +1251,7 @@ static void kb_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, 
     bool down = state == WL_KEYBOARD_KEY_STATE_PRESSED;
     key_event(key, down, false);
     tt_wl_lock();
-    if (down && wl.keyboard_focus && wl.keymap && xkb_keymap_key_repeats(wl.keymap, key + 8) && wl.repeat_rate > 0 && wl.repeat_fd >= 0) {
+    if (down && key && wl.keyboard_focus && wl.keymap && xkb_keymap_key_repeats(wl.keymap, key + 8) && wl.repeat_rate > 0 && wl.repeat_fd >= 0) {
         wl.repeat_key = key;
         /* rate 1: { 1, 0 } (a tv_nsec of 1e9 is EINVAL); delay <= 0: 1 ns (an all-zero it_value disarms the timer) */
         struct itimerspec its = { wl.repeat_rate == 1 ? timespec{ 1, 0 } : timespec{ 0, 1000000000L / wl.repeat_rate },

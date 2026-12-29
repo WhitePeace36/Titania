@@ -12,6 +12,7 @@
 #include "../seh_diag.h"
 #include "guest_probe.h"
 #include "rwlock.h"
+#include "wow64_mirror.h"
 #include "../console_session.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -209,8 +210,13 @@ static void veh_unlink_locked(veh *head, veh *v)
     if (v->blink == head) __atomic_store_n(&head->flink, v->flink, __ATOMIC_RELEASE);
     else v->blink->flink = v->flink;
     v->flink->blink = v->blink;
-    if (head->flink == head && tt_peb)
-        __atomic_fetch_and((uint32_t *)(tt_peb + PEB_CrossProcessFlags), ~(head == &veh_list ? PEB_CPF_USING_VEH : PEB_CPF_USING_VCH), __ATOMIC_RELEASE);
+    if (head->flink == head && tt_peb) {
+        uint32_t bit = head == &veh_list ? PEB_CPF_USING_VEH : PEB_CPF_USING_VCH;
+        __atomic_fetch_and((uint32_t *)(tt_peb + PEB_CrossProcessFlags), ~bit, __ATOMIC_RELEASE);
+#if !TT_64
+        tt_peb64_and_u32(PEB64_CrossProcessFlags, ~bit);
+#endif
+    }
 }
 static __attribute__((noinline, cold)) void veh_finish_unlink(veh *head, veh *target, uint64_t id)
 {
@@ -355,7 +361,13 @@ static void *add_veh(veh *head, ULONG first, veh_fn fn)
                 if (v->blink == head) __atomic_store_n(&head->flink, v, __ATOMIC_RELEASE);
                 else v->blink->flink = v;
             }
-            if (tt_peb) __atomic_fetch_or((uint32_t *)(tt_peb + PEB_CrossProcessFlags), head == &veh_list ? PEB_CPF_USING_VEH : PEB_CPF_USING_VCH, __ATOMIC_RELEASE);
+            if (tt_peb) {
+                uint32_t bit = head == &veh_list ? PEB_CPF_USING_VEH : PEB_CPF_USING_VCH;
+                __atomic_fetch_or((uint32_t *)(tt_peb + PEB_CrossProcessFlags), bit, __ATOMIC_RELEASE);
+#if !TT_64
+                tt_peb64_or_u32(PEB64_CrossProcessFlags, bit);
+#endif
+            }
             ns->retire_next = NULL;
             ns->count = n;
             size_t k = 0;

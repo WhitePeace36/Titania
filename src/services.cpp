@@ -59,6 +59,7 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <new>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "util/fnv1a.h"
 #include "util/byte_lock.h"
@@ -2442,10 +2443,10 @@ static void start_explorer_host(void)
     if (!tt_prefix || !*tt_prefix) return;
     int fd = open_lock("explorer.lock");
     if (fd < 0) return;
-    if (!flock(fd, LOCK_EX | LOCK_NB)) {
+    if (!tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB)) {
         int all = open_lock("svchost.lock");
         if (all >= 0) {
-            flock(all, LOCK_SH | LOCK_NB);
+            tt_flock_eintr_blocked(all, LOCK_SH | LOCK_NB);
             pid_t child; char *exe = nullptr;
             int r = spawn_service_host(EXPLORER_EXE, nullptr, fd, all, &child, &exe);
             close(all);
@@ -2483,7 +2484,7 @@ static void spawn_passive_svchost_batch(const std::vector<int> &groups, const st
     if (groups.empty() || groups.size() != lock_fds.size()) return;
     int all = open_lock("svchost.lock");
     if (all < 0) return;
-    flock(all, LOCK_SH | LOCK_NB);
+    tt_flock_eintr_blocked(all, LOCK_SH | LOCK_NB);
     int rp[2] = { -1, -1 };
     if (pipe2(rp, O_CLOEXEC)) { close(all); return; }
     /* Move source fds >= 24 so adddup2 to 3, 4, 5..5+k-1 can never collide with a later source fd */
@@ -2563,7 +2564,7 @@ static DWORD start_host(int g, int fd, bool *failed)
     int all = open_lock("svchost.lock");
     if (all < 0) return 0;
     /* (not blocking: held exclusively only by a waiter for the hosts' end; a host then just is not waited for) */
-    flock(all, LOCK_SH | LOCK_NB);
+    tt_flock_eintr_blocked(all, LOCK_SH | LOCK_NB);
     pid_t child; char *exe = nullptr;
     int r = spawn_service_host(hc, host_name(g).c_str(), fd, all, &child, &exe, boot);
     close(all);   /* (the host's descriptor keeps it) */
@@ -2608,7 +2609,7 @@ static DWORD host_pid(int g, bool wait)
     if (fd >= 0) {
         std::unique_ptr<dir_watch> w;   /* (only made when there is something to wait for) */
         for (uint64_t end = now_ms() + 1000;;) {   /* another process may be starting it: its pid file comes right after the lock */
-            if (!flock(fd, LOCK_EX | LOCK_NB)) { got = start_host(g, fd, &local_failed); break; }
+            if (!tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB)) { got = start_host(g, fd, &local_failed); break; }
             if ((got = host_listed(g)) || !wait) break;
             uint64_t now = now_ms();
             if (now >= end) break;
@@ -3276,7 +3277,7 @@ void tt_services_process_start(void)
         if (!hg.autostart[g]) continue;
         int fd = open_lock(host_file(g, ".lock"));
         if (fd < 0) continue;
-        if (flock(fd, LOCK_EX | LOCK_NB)) { close(fd); continue; }   /* already running */
+        if (tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB)) { close(fd); continue; }   /* already running */
         bool imm = false, any_auto = false;
         if (host_name(g) == "netsvcs") any_auto = any_autostart_installed(&imm);
         if (any_auto) {
@@ -3923,33 +3924,67 @@ template <class C> static void put_str(C *&p, const std::string &s, C **slot)
     memcpy(p, w.c_str(), n * sizeof(C)); p += n;
 }
 static size_t wlen(const std::string &s) { tt::U16 w(s.c_str()); return tt_wcslen(w.c_str()) + 1; }
-/* The last 256 resume handles this process was given: the position the list had reached, and the last service returned (its name;
+/* Resume handles this process was given: the position the list had reached, and the last service returned (its name;
  * the handle is the position plus a multiple of 65536 when that stands for another name already). The next call goes on after
- * that name (bug: at the position: a service deleted or created in between was left out or given twice). A handle that is
- * not known (any more) is a position */
+ * that name (bug: at the position: a service deleted or created in between was left out or given twice). Entries are refcounted
+ * so concurrent/interleaved enumerations sharing a cursor cannot evict each other, and each page advance/completion retires the
+ * previous handle; no artificial cap evicts live cursors. A handle that is not known is a position. */
+struct ResumeSlot { std::string last; uint32_t refs; };
 static pthread_mutex_t g_resume_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::deque<std::pair<DWORD, std::string>> g_resume;   /* the newest last */
-static std::deque<std::pair<DWORD, std::string>>::iterator resume_find(DWORD h)
-{
-    return std::find_if(g_resume.begin(), g_resume.end(), [h](const auto &r) { return r.first == h; });
-}
+static std::unordered_map<DWORD, ResumeSlot> g_resume;
+static uint16_t g_resume_tag = 0;   /* advances on retire (1..0xFFFF) so retired handles are not immediately reused */
 static DWORD resume_handle(DWORD pos, const std::string &last)
 {
     tt::ScopedLock l(g_resume_lock);
-    DWORD h = pos;
-    auto it = resume_find(h);
-    while (it != g_resume.end() && it->second != last) it = resume_find(h += 0x10000);
-    if (it != g_resume.end()) g_resume.erase(it);
-    else if (g_resume.size() >= 256) g_resume.pop_front();
-    g_resume.emplace_back(h, last);
+    DWORD lo = pos & 0xFFFFu;
+    DWORD start_h = ((DWORD)g_resume_tag << 16) | lo;
+    if (!start_h) start_h = 0x10000u | lo;
+    DWORD h = start_h;
+    for (;;) {
+        auto it = g_resume.find(h);
+        if (it == g_resume.end()) break;
+        if (it->second.last == last) {
+            if (it->second.refs < UINT32_MAX) it->second.refs++;
+            return h;
+        }
+        DWORD next = h + 0x10000u;
+        if (!next) next = 0x10000u;
+        if (next == start_h) return start_h;
+        h = next;
+    }
+    size_t bbytes = 0, base = 0, probe = 0;
+    if (g_resume.size() + 1 >= g_resume.bucket_count()) {
+        size_t nb = 0;
+        if (!tt::checked_mul(g_resume.bucket_count(), (size_t)2u, &nb) ||
+            !tt::checked_add(nb, (size_t)16u, &nb) ||
+            !tt::checked_mul(nb, sizeof(void *), &bbytes))
+            return h;
+    }
+    if (tt::checked_add((size_t)64u, last.size(), &base) &&
+        tt::checked_add(base, bbytes, &probe) &&
+        tt::try_alloc_probe(probe))
+        g_resume.emplace(h, ResumeSlot{ last, 1u });
     return h;
+}
+static void resume_erase(DWORD h)
+{
+    if (!h) return;
+    tt::ScopedLock l(g_resume_lock);
+    auto it = g_resume.find(h);
+    if (it != g_resume.end()) {
+        if (it->second.refs > 1u) it->second.refs--;
+        else {
+            g_resume.erase(it);
+            g_resume_tag = (g_resume_tag == 0xFFFFu) ? 1u : (uint16_t)(g_resume_tag + 1u);
+        }
+    }
 }
 static size_t resume_start(DWORD h, const std::vector<view> &list)
 {
     tt::ScopedLock l(g_resume_lock);
-    auto it = resume_find(h);
+    auto it = g_resume.find(h);
     if (it == g_resume.end()) return std::min<size_t>(h & 0xFFFF, list.size());
-    return std::upper_bound(list.begin(), list.end(), it->second, [](const std::string &n, const view &v) { return strcasecmp(n.c_str(), v.name.c_str()) < 0; }) - list.begin();
+    return std::upper_bound(list.begin(), list.end(), it->second.last, [](const std::string &n, const view &v) { return strcasecmp(n.c_str(), v.name.c_str()) < 0; }) - list.begin();
 }
 template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count,
                                              DWORD *resume, const std::string *group)
@@ -3980,7 +4015,8 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
     std::sort(pick.begin(), pick.end(), [](const view &a, const view &b) { return strcasecmp(a.name.c_str(), b.name.c_str()) < 0; });
     const size_t P = sizeof(void *);
     size_t entry = ((ex ? 2 * P + 36 : 2 * P + 28) + P - 1) & ~(P - 1);   /* ENUM_SERVICE_STATUS(_PROCESS) */
-    size_t start = resume ? resume_start(*resume, pick) : 0;
+    DWORD in_resume = resume ? *resume : 0;
+    size_t start = resume ? resume_start(in_resume, pick) : 0;
     auto clen = [](const std::string &s) { return sizeof(C) == 1 ? ua(s).size() + 1 : wlen(s); };
     size_t used = 0, n = 0;
     for (size_t i = start; i < pick.size(); i++) {
@@ -4009,11 +4045,18 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
             rest += entry + text_b;
         }
         *need = (DWORD)rest;
-        if (resume && n) *resume = resume_handle((DWORD)(start + n), pick[start + n - 1].name);
+        if (resume && n) {
+            DWORD next = resume_handle((DWORD)(start + n), pick[start + n - 1].name);
+            resume_erase(in_resume);
+            *resume = next;
+        }
         tt_set_last_error(ERROR_MORE_DATA_);
         return FALSE;
     }
-    if (resume) *resume = 0;
+    if (resume) {
+        resume_erase(in_resume);
+        *resume = 0;
+    }
     return TRUE;
 }
 static std::string group_a(const char *g) { return a8(g); }
@@ -4340,25 +4383,25 @@ static void *register_handler(const std::string &name, handler_ex hex, handler_p
 static WINAPI void *tt_RegisterServiceCtrlHandlerExW(const WCHAR *n, handler_ex h, void *ctx)
 {
     size_t nl = 0;
-    if (n && !tt_safe_cwcsnlen(n, 32768, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
+    if (n && !tt_safe_cwcsnlen(n, 32768, &nl)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return nullptr; }
     return register_handler(w8(n), h, nullptr, ctx);
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerExA(const char *n, handler_ex h, void *ctx)
 {
     size_t nl = 0;
-    if (n && !tt_safe_cstrnlen(n, 32768, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
+    if (n && !tt_safe_cstrnlen(n, 32768, &nl)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return nullptr; }
     return register_handler(a8(n), h, nullptr, ctx);
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerW(const WCHAR *n, handler_plain h)
 {
     size_t nl = 0;
-    if (n && !tt_safe_cwcsnlen(n, 32768, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
+    if (n && !tt_safe_cwcsnlen(n, 32768, &nl)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return nullptr; }
     return register_handler(w8(n), nullptr, h, nullptr);
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerA(const char *n, handler_plain h)
 {
     size_t nl = 0;
-    if (n && !tt_safe_cstrnlen(n, 32768, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
+    if (n && !tt_safe_cstrnlen(n, 32768, &nl)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return nullptr; }
     return register_handler(a8(n), nullptr, h, nullptr);
 }
 static running *find_active_running(void *h)
@@ -4432,11 +4475,15 @@ static WINAPI BOOL tt_QueryServiceObjectSecurity(HANDLE h, DWORD what, BYTE *sd,
     DWORD granted = 0;
     bool scm = is_scm(h, &granted);
     if (!scm && !service_of(h, s)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!need) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(need, sizeof *need) || (len && sd && !tt_mem_writable(sd, len))) {
+        tt_set_last_error(ERROR_INVALID_ADDRESS_);
+        return FALSE;
+    }
     if (!sd_rights(scm ? granted : s.access, what, false)) return FALSE;
     std::vector<BYTE> cur = scm ? scm_sd() : service_sd(s);
     if (cur.empty()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    DWORD dummy;
-    return adv<BOOL (WINAPI *)(void *, DWORD, BYTE *, DWORD, DWORD *)>("GetPrivateObjectSecurity")(cur.data(), what, sd, len, need ? need : &dummy);
+    return adv<BOOL (WINAPI *)(void *, DWORD, BYTE *, DWORD, DWORD *)>("GetPrivateObjectSecurity")(cur.data(), what, sd, len, need);
 }
 /* the parts `what` names replace the SCM's or the service's (WRITE_DAC for the DACL, WRITE_OWNER for owner and group,
  * an owner the caller's token may set), stored self-relative (a standard service's in <name>.sd, review 162 re-check) */

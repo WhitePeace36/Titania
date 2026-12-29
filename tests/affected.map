@@ -20705,3 +20705,12 @@ src/dssenh.cpp                        ^test_h32_unify_fd_sh_1440\b
 src/mm_drivers.cpp                    ^test_h32_unify_fd_sh_1440\b
 src/p4_doc_satellites.cpp             ^test_h32_unify_fd_sh_1440\b
 tests/test_h32_unify_fd_sh_1440.c     ^test_h32_unify_fd_sh_1440\b
+src/marshal.cpp                       ^test_h29_marshal_etw_aud_1440\b
+src/audio.cpp                         ^test_h29_marshal_etw_aud_1440\b
+src/etw.cpp                           ^test_h29_marshal_etw_aud_1440\b
+src/rpcrt4.cpp                        ^test_h29_marshal_etw_aud_1440\b
+src/services.cpp                      ^test_h29_marshal_etw_aud_1440\b
+src/fiber.cpp                         ^test_h29_marshal_etw_aud_1440\b
+src/util/veh_common.h                 ^test_h29_marshal_etw_aud_1440\b
+src/wayland_input.cpp                 ^test_h29_marshal_etw_aud_1440\b
+tests/test_h29_marshal_etw_aud_1440.c ^test_h29_marshal_etw_aud_1440\b

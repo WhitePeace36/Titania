@@ -15,6 +15,7 @@
 #include "util/stack_sizes.h"
 #include "util/plain_lock.h"
 #include "util/unwind_undo.h"
+#include "util/wow64_mirror.h"
 #include <unordered_set>
 #include <vector>
 
@@ -599,6 +600,10 @@ static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
     live_fiber_add(f);
     TEB_FIELD(tt_fiber *, TEB_FiberData) = f;
     __atomic_fetch_or(&TEB_FIELD(uint16_t, TEB_SameTebFlags), (uint16_t)TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
+#if !TT_64
+    if (uint8_t *teb64 = tt_teb64_of(tt_teb()))
+        __atomic_fetch_or((uint16_t *)(teb64 + TEB64_SameTebFlags), (uint16_t)TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
+#endif
     return f;
 }
 static WINAPI void *tt_ConvertThreadToFiber(void *param) { return tt_ConvertThreadToFiberEx(param, 0); }
@@ -614,6 +619,10 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
     }
     if (!live_fiber(f, true)) { free(new_e); tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */); return FALSE; }
     __atomic_fetch_and(&TEB_FIELD(uint16_t, TEB_SameTebFlags), (uint16_t)~TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
+#if !TT_64
+    if (uint8_t *teb64 = tt_teb64_of(tt_teb()))
+        __atomic_fetch_and((uint16_t *)(teb64 + TEB64_SameTebFlags), (uint16_t)~TEB_STF_HAS_FIBER_DATA, __ATOMIC_RELEASE);
+#endif
     TEB_FIELD(void *, TEB_FiberData) = NULL;
     tt_actctx_fiber_demote();
     f->actctx = nullptr;

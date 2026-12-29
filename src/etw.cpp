@@ -8,6 +8,7 @@
  * TraceQueryInformation/TraceSetInformation, OpenTrace/ProcessTrace/CloseTrace real-time delivery, and
  * EventAccessControl/Query/Remove security descriptors. */
 #include "titania.h"
+#include "util/box_vec.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
 #include "util/plain_lock.h"
@@ -1171,7 +1172,9 @@ static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *c
         (cb && !tt_code_callable(cb)))
         return ERROR_INVALID_PARAMETER;
     GUID g = *guid;
-    std::vector<PendingCallback> pending;
+    tt::BoxVec<PendingCallback> pending_box;
+    if (!pending_box.v) return ERROR_NOT_ENOUGH_MEMORY;
+    std::vector<PendingCallback> &pending = *pending_box.v;
     {
         tt::ScopedLock lock(etw_lock);
         uint32_t tag;
@@ -1528,7 +1531,7 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
     return rc;
 }
 
-static ULONG control_trace_impl(ULONG64 h, const std::string &name_u8, bool has_name, void *props_ptr, ULONG code, bool wide)
+static ULONG control_trace_impl(ULONG64 h, std::string name_u8, bool has_name, void *props_ptr, ULONG code, bool wide)
 {
     ULONG total_sz = 0;
     if (ULONG e = trace_props_check(props_ptr, &total_sz)) return e;
@@ -1544,7 +1547,9 @@ static ULONG control_trace_impl(ULONG64 h, const std::string &name_u8, bool has_
         if (!lf_ok) return ERROR_NOACCESS;
     }
 
-    std::vector<PendingCallback> disable_cbs;
+    tt::BoxVec<PendingCallback> disable_cbs_box;
+    if (!disable_cbs_box.v) return ERROR_NOT_ENOUGH_MEMORY;
+    std::vector<PendingCallback> &disable_cbs = *disable_cbs_box.v;
     ULONG rc = ERROR_SUCCESS;
     {
         tt::ScopedLock lock(etw_lock);
@@ -1629,6 +1634,8 @@ static ULONG control_trace_impl(ULONG64 h, const std::string &name_u8, bool has_
             break;
         }
     }
+    std::string().swap(name_u8);
+    std::string().swap(upd_lf);
     if (!disable_cbs.empty()) invoke_callbacks(disable_cbs);
     return rc;
 }
@@ -1678,7 +1685,9 @@ static ULONG enable_trace_impl(ULONG64 session_h, const GUID *provider, ULONG co
     GUID guid;
     tt_read_once(guid, provider);   /* a bad pointer faults here, not under the lock */
     provider = &guid;
-    std::vector<PendingCallback> cbs;
+    tt::BoxVec<PendingCallback> cbs_box;
+    if (!cbs_box.v) return ERROR_NOT_ENOUGH_MEMORY;
+    std::vector<PendingCallback> &cbs = *cbs_box.v;
     {
         tt::ScopedLock lock(etw_lock);
         TraceSession *s = find_session_by_handle_locked(session_h);
@@ -2189,13 +2198,35 @@ static WINAPI ULONG tt_EventActivityIdControl(ULONG code, GUID *id)
     GUID old;
     memcpy(&old, cur, sizeof old);
     switch (code) {
-    case 1: memcpy(id, &old, sizeof old); break;
-    case 2: memcpy(cur, id, sizeof *id); break;
-    case 3: new_unique_guid(id); break;
-    case 4: memcpy(cur, id, sizeof *id); memcpy(id, &old, sizeof old); break;
-    case 5: { GUID n; new_unique_guid(&n); memcpy(cur, &n, sizeof n); memcpy(id, &old, sizeof old); break; }
+    case 1:
+        return tt_poke_copy(id, &old, sizeof old) ? ERROR_SUCCESS : ERROR_NOACCESS;
+    case 2: {
+        GUID in;
+        if (!tt_peek_copy(&in, id, sizeof in)) return ERROR_NOACCESS;
+        memcpy(cur, &in, sizeof in);
+        return ERROR_SUCCESS;
     }
-    return ERROR_SUCCESS;
+    case 3: {
+        GUID n;
+        new_unique_guid(&n);
+        return tt_poke_copy(id, &n, sizeof n) ? ERROR_SUCCESS : ERROR_NOACCESS;
+    }
+    case 4: {
+        GUID in;
+        if (!tt_peek_copy(&in, id, sizeof in)) return ERROR_NOACCESS;
+        if (!tt_poke_copy(id, &old, sizeof old)) return ERROR_NOACCESS;
+        memcpy(cur, &in, sizeof in);
+        return ERROR_SUCCESS;
+    }
+    case 5: {
+        GUID n;
+        new_unique_guid(&n);
+        if (!tt_poke_copy(id, &old, sizeof old)) return ERROR_NOACCESS;
+        memcpy(cur, &n, sizeof n);
+        return ERROR_SUCCESS;
+    }
+    }
+    return ERROR_INVALID_PARAMETER;
 }
 
 /* ------------------------------------------------------------------ classic (MOF/WPP) providers */
@@ -2311,15 +2342,19 @@ static WINAPI ULONG tt_StartTraceA(ULONG64 *h, const char *name, void *props)
 }
 static WINAPI ULONG tt_ControlTraceW(ULONG64 h, const WCHAR *name, void *props, ULONG code)
 {
-    bool has = name && *name;
+    size_t nl = 0;
+    if (name && !tt_safe_cwcsnlen(name, 32768, &nl)) return ERROR_NOACCESS;
+    bool has = nl > 0;
     std::string ns;
-    if (has) { char *u = tt_w2u(name, -1); if (u) { ns = u; free(u); } }
-    return control_trace_impl(h, ns, has, props, code, true);
+    if (has) { char *u = tt_w2u(name, (int)nl); if (u) { ns = u; free(u); } }
+    return control_trace_impl(h, std::move(ns), has, props, code, true);
 }
 static WINAPI ULONG tt_ControlTraceA(ULONG64 h, const char *name, void *props, ULONG code)
 {
-    bool has = name && *name;
-    return control_trace_impl(h, has ? acp_to_u8(name, -1) : std::string(), has, props, code, false);
+    size_t nl = 0;
+    if (name && !tt_safe_cstrnlen(name, 32768, &nl)) return ERROR_NOACCESS;
+    bool has = nl > 0;
+    return control_trace_impl(h, has ? acp_to_u8(name, (int)nl) : std::string(), has, props, code, false);
 }
 static WINAPI ULONG tt_QueryTraceW(ULONG64 h, const WCHAR *name, void *props) { return tt_ControlTraceW(h, name, props, 0); }
 static WINAPI ULONG tt_QueryTraceA(ULONG64 h, const char *name, void *props) { return tt_ControlTraceA(h, name, props, 0); }
@@ -2506,7 +2541,9 @@ static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size,
         if (has_inst) need += sizeof(etw_trace_provider_instance_info) + (ULONG)(enables.size() * sizeof(etw_trace_enable_info));
         if (!tt_poke(ret, need)) return ERROR_INVALID_PARAMETER;
         if (!out || out_size < need) return ERROR_INSUFFICIENT_BUFFER;
-        std::vector<BYTE> all(need);
+        std::vector<BYTE> all;
+        if (!tt::try_vec_grow(all, need)) return ERROR_NOT_ENOUGH_MEMORY;
+        all.resize(need);
         BYTE *p = all.data();
         etw_trace_guid_info gi = { has_inst ? 1u : 0u, 0 };
         memcpy(p, &gi, sizeof gi);
@@ -2798,8 +2835,9 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         do { u->next_retired = h; }
         while (!__atomic_compare_exchange_n(&retired_ptus, &h, u, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     }, true);
-    std::vector<ConsumerBatch> batches;
-    batches.reserve(count);
+    tt::BoxVec<ConsumerBatch> batches_box;
+    if (!batches_box.v || !tt::try_vec_grow(*batches_box.v, count)) { delete ptu; return ERROR_NOT_ENOUGH_MEMORY; }
+    std::vector<ConsumerBatch> &batches = *batches_box.v;
     {
         tt::ScopedLock lock(etw_lock);
         /* Pre-validate ALL handles before draining any session. */
@@ -2855,13 +2893,15 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         }
         if (fd < 0 || bsz < 4096u) { if (fd >= 0) close(fd); continue; }
         ptu->active_etl_fd = fd;
-        if (!tt::try_alloc_probe(bsz)) {
+        tt::BoxVec<BYTE> buf_box;
+        if (!buf_box.v || !tt::try_vec_grow(*buf_box.v, bsz)) {
             ptu->active_etl_fd = -1;
             close(fd);
             rc = ERROR_NOT_ENOUGH_MEMORY;
             break;
         }
-        std::vector<BYTE> buf(bsz);
+        buf_box.v->resize(bsz);
+        std::vector<BYTE> &buf = *buf_box.v;
         for (uint64_t off = 0; off < fsz && rc == ERROR_SUCCESS; ) {
             if (__atomic_load_n(&b.consumer->closing, __ATOMIC_ACQUIRE)) { rc = ERROR_CANCELLED; break; }
             size_t chunk = (fsz - off) < bsz ? (size_t)(fsz - off) : (size_t)bsz;
@@ -3504,7 +3544,9 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
         return !ret_len || tt_poke(ret_len, tmp.Wnode.BufferSize) ? 0u : 0xC0000005u;
     };
 
-    std::vector<PendingCallback> disable_cbs;
+    tt::BoxVec<PendingCallback> disable_cbs_box;
+    if (!disable_cbs_box.v) return 0xC0000017u; /* STATUS_NO_MEMORY */
+    std::vector<PendingCallback> &disable_cbs = *disable_cbs_box.v;
     NTSTATUS st = 0;
     {
         tt::ScopedLock lock(etw_lock);
@@ -3623,6 +3665,8 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
             }
         }
     }
+    std::string().swap(name_u8);
+    std::string().swap(log_file);
     if (!disable_cbs.empty()) invoke_callbacks(disable_cbs);
     return st;
 }
@@ -3761,7 +3805,7 @@ struct etw_wnode_method_item {
     ULONG DataBlockOffset;
     ULONG SizeDataBlock;
 };
-static ULONG wmi_exec_method_impl(HANDLE h, const std::u16string &inst_w, ULONG method, ULONG in_sz, void *in_buf, ULONG *out_sz, void *out_buf)
+static ULONG wmi_exec_method_impl(HANDLE h, std::u16string inst_w, ULONG method, ULONG in_sz, void *in_buf, ULONG *out_sz, void *out_buf)
 {
     if (in_sz && !in_buf) return ERROR_INVALID_PARAMETER;
     if (in_sz && !tt_mem_readable(in_buf, in_sz)) return ERROR_NOACCESS;
@@ -3811,13 +3855,16 @@ static ULONG wmi_exec_method_impl(HANDLE h, const std::u16string &inst_w, ULONG 
     size_t data_off = (name_off + 2u + name_bytes + 7u) & ~(size_t)7u;
     size_t payload_cap = std::max<size_t>(in_sz, out_cap);
     size_t total_sz = 0;
-    if (!tt::checked_add(data_off, payload_cap, &total_sz) || total_sz > 0xFFFFFFFFu || !tt::try_alloc_probe(total_sz)) {
+    tt::BoxVec<BYTE> buf_box;
+    if (!tt::checked_add(data_off, payload_cap, &total_sz) || total_sz > 0xFFFFFFFFu ||
+        !buf_box.v || !tt::try_vec_grow(*buf_box.v, total_sz)) {
         tt::ScopedLock lock(etw_lock);
         callback_done_locked(slot_ptr);
         slot_unwind.end();
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    std::vector<BYTE> buf(total_sz, 0);
+    buf_box.v->assign(total_sz, 0);
+    std::vector<BYTE> &buf = *buf_box.v;
     auto *mi = (etw_wnode_method_item *)buf.data();
     mi->WnodeHeader.BufferSize = (ULONG)total_sz;
     mi->WnodeHeader.Guid = g;
@@ -3829,6 +3876,7 @@ static ULONG wmi_exec_method_impl(HANDLE h, const std::u16string &inst_w, ULONG 
     USHORT nb16 = (USHORT)name_bytes;
     memcpy(buf.data() + name_off, &nb16, 2);
     if (name_bytes) memcpy(buf.data() + name_off + 2, inst_w.data(), name_bytes);
+    std::u16string().swap(inst_w);
     if (in_sz && !tt_peek_copy(buf.data() + data_off, in_buf, in_sz)) {
         tt::ScopedLock lock(etw_lock);
         callback_done_locked(slot_ptr);
@@ -3866,20 +3914,25 @@ static WINAPI ULONG tt_WmiExecuteMethodA(HANDLE h, const char *name, ULONG metho
 {
     size_t nl = 0;
     if (!name || !tt_safe_cstrnlen(name, 32768, &nl)) return ERROR_INVALID_PARAMETER;
-    std::string a(nl, '\0');
-    if (nl && !tt_peek_copy(a.data(), name, nl)) return ERROR_NOACCESS;
-    std::string u8 = acp_to_u8(a.c_str(), (int)nl);
-    tt::U16 w(u8.c_str());
-    std::u16string iw = w.c_str() ? (const char16_t *)w.c_str() : u"";
-    return wmi_exec_method_impl(h, iw, method, in_sz, in_buf, out_sz, out_buf);
+    std::u16string iw;
+    {
+        std::string a;
+        if (!tt::try_str_reset_resize(a, nl)) return ERROR_NOT_ENOUGH_MEMORY;
+        if (nl && !tt_peek_copy(a.data(), name, nl)) return ERROR_NOACCESS;
+        std::string u8 = acp_to_u8(a.c_str(), (int)nl);
+        tt::U16 w(u8.c_str());
+        if (w.c_str()) iw = (const char16_t *)w.c_str();
+    }
+    return wmi_exec_method_impl(h, std::move(iw), method, in_sz, in_buf, out_sz, out_buf);
 }
 static WINAPI ULONG tt_WmiExecuteMethodW(HANDLE h, const WCHAR *name, ULONG method, ULONG in_sz, void *in_buf, ULONG *out_sz, void *out_buf)
 {
     size_t nl = 0;
     if (!name || !tt_safe_cwcsnlen(name, 32768, &nl)) return ERROR_INVALID_PARAMETER;
-    std::u16string iw(nl, u'\0');
+    std::u16string iw;
+    if (!tt::try_str_reset_resize(iw, nl)) return ERROR_NOT_ENOUGH_MEMORY;
     if (nl && !tt_peek_copy(iw.data(), name, nl * sizeof(WCHAR))) return ERROR_NOACCESS;
-    return wmi_exec_method_impl(h, iw, method, in_sz, in_buf, out_sz, out_buf);
+    return wmi_exec_method_impl(h, std::move(iw), method, in_sz, in_buf, out_sz, out_buf);
 }
 static WINAPI ULONG tt_WmiSetSingleInstanceA(HANDLE h, const char *name, ULONG reserved, ULONG sz, void *buf)
 {
@@ -3916,7 +3969,9 @@ static WINAPI ULONG tt_WmiDevInstToInstanceNameA(char *out, ULONG out_len, char 
     char tmp[32]; int n = snprintf(tmp, sizeof tmp, "_%lu", (unsigned long)idx);
     size_t need = dl + (size_t)n + 1;
     if (!out || out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (ULONG)need; }
-    std::string snap(dl, '\0');
+    std::string snap;
+    if (!tt::try_str_reserve(snap, need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    snap.resize(dl);
     if (dl && !tt_peek_copy(snap.data(), devinst, dl)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     snap.append(tmp, (size_t)n + 1);
     if (!tt_poke_copy(out, snap.data(), need)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
@@ -3929,7 +3984,9 @@ static WINAPI ULONG tt_WmiDevInstToInstanceNameW(WCHAR *out, ULONG out_len, WCHA
     char tmp[32]; int n = snprintf(tmp, sizeof tmp, "_%lu", (unsigned long)idx);
     size_t need = dl + (size_t)n + 1;
     if (!out || out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (ULONG)need; }
-    std::vector<WCHAR> snap(need);
+    std::vector<WCHAR> snap;
+    if (!tt::try_vec_grow(snap, need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    snap.resize(need);
     if (dl && !tt_peek_copy(snap.data(), devinst, dl * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     for (int i = 0; i <= n; i++) snap[dl + (size_t)i] = (WCHAR)tmp[i];
     if (!tt_poke_copy(out, snap.data(), need * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
