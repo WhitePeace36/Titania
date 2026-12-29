@@ -43,10 +43,14 @@
 #include "util/ascii.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/lru_map.h"
 #include "util/random.h"
+#include "util/str_conv.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "rpc_server_flag.h"
+#include <algorithm>
 #include <atomic>
 #include <errno.h>
 #include <poll.h>
@@ -320,23 +324,27 @@ template <typename C> std::string u8_of(const C *s, size_t cap)
     size_t n = 0;
     while (n < cap && s[n]) n++;
     if (!n) return {};
-    char *u = sizeof(C) == 2 ? tt_w2u((const WCHAR *)s, (int)n) : tt_a2u((const char *)s, (int)n, tt_acp);
-    std::string r = u ? u : "";
-    free(u);
-    return r;
+    if constexpr (sizeof(C) == 2) {
+        return tt_u16_to_utf8((const WCHAR *)s, n);
+    } else {
+        std::u16string w;
+        if (!tt_acp_to_u16((const char *)s, n, w)) return {};
+        return tt_u16_to_utf8(w);
+    }
 }
 template <typename C> std::vector<C> c_of(const std::string &u8)
 {
     std::vector<C> r;
     if (u8.empty()) return r;
+    std::u16string w;
+    if (!tt_utf8_to_u16(u8, w)) return r;
     if constexpr (sizeof(C) == 2) {
-        WCHAR *w = tt_u2w(u8.data(), (int)u8.size());
-        if (w) r.assign(w, w + tt_wcslen(w));
-        free(w);
+        if (tt::try_vec_grow(r, w.size()))
+            r.assign(reinterpret_cast<const WCHAR *>(w.data()), reinterpret_cast<const WCHAR *>(w.data()) + w.size());
     } else {
-        char *a = tt_u2a(u8.data(), (int)u8.size(), tt_acp);
-        if (a) r.assign(a, a + strlen(a));
-        free(a);
+        std::string a;
+        if (tt_u16_to_acp(w, a) && tt::try_vec_grow(r, a.size()))
+            r.assign(a.data(), a.data() + a.size());
     }
     return r;
 }
@@ -347,12 +355,8 @@ template <typename C> void put_field(C *dst, size_t cap, const std::string &u8)
     if (n) memcpy(dst, s.data(), n * sizeof(C));
     dst[n] = 0;
 }
-std::u16string w16(const std::string &u8)
-{
-    std::vector<WCHAR> w = c_of<WCHAR>(u8);
-    return std::u16string((const char16_t *)w.data(), w.size());
-}
-std::string u8s(const std::u16string &w) { return u8_of((const WCHAR *)w.c_str(), w.size()); }
+std::u16string w16(const std::string &u8) { return tt_utf8_to_u16(u8); }
+std::string u8s(const std::u16string &w) { return tt_u16_to_utf8(w); }
 std::string dec(DWORD v) { char b[12]; snprintf(b, sizeof b, "%u", (unsigned)v); return b; }
 /* a decimal number of the file; anything else leaves *v */
 bool num(const std::string *s, DWORD *v)
@@ -571,8 +575,17 @@ void write_link(std::vector<pbk::line> &l, size_t idx, const link_info &d)
         dev = pbk::device_block(l, pbk::link_block(l, i));
         if (dev.b >= dev.e) break;
         std::vector<pbk::span> g = pbk::phone_groups(l, dev);
-        if (j >= d.phones.size()) {   /* numbers that are gone, from the last */
-            for (size_t k = g.size(); k-- > j;) l.erase(l.begin() + (ptrdiff_t)g[k].b, l.begin() + (ptrdiff_t)g[k].e);
+        if (j >= d.phones.size()) {   /* numbers that are gone, compacted in one O(N) pass */
+            if (j < g.size()) {
+                size_t dst = g[j].b, cur = j, end = g.back().e;
+                for (size_t src = g[j].b; src < end; src++) {
+                    while (cur < g.size() && src >= g[cur].e) cur++;
+                    if (cur < g.size() && src >= g[cur].b) continue;
+                    if (dst != src) l[dst] = std::move(l[src]);
+                    dst++;
+                }
+                l.erase(l.begin() + (ptrdiff_t)dst, l.begin() + (ptrdiff_t)end);
+            }
             break;
         }
         if (j >= g.size()) {   /* a new group after the last one (before LastSelectedPhone and the like) */
@@ -915,17 +928,10 @@ template <typename C> void take_secret(std::u16string &dst, const C *src, size_t
     size_t n = 0;
     while (n < cap && src[n]) n++;
     if constexpr (sizeof(C) == 2) {
-        dst.assign((const char16_t *)src, n);
+        if (n && tt::try_str_reset_resize(dst, n))
+            memcpy(&dst[0], src, n * sizeof(char16_t));
     } else if (n) {
-        char *u = tt_a2u((const char *)src, (int)n, tt_acp);
-        size_t ul = u ? strlen(u) : 0;
-        WCHAR *w = u ? tt_u2w(u, (int)ul) : nullptr;
-        if (u) { explicit_bzero(u, ul); free(u); }
-        if (!w) return;
-        size_t wl = tt_wcslen(w);
-        dst.assign((const char16_t *)w, wl);
-        explicit_bzero(w, wl * sizeof(WCHAR));
-        free(w);
+        (void)tt_acp_to_u16((const char *)src, n, dst);
     }
 }
 /* the text RasGet* gives instead of a saved password, given back: keep the saved one */
@@ -1578,7 +1584,9 @@ static DWORD set_custom_auth(const wstr &book, const wstr &entry, const BYTE *da
     return change_entry(book, entry, [&](pbk::file &f, int s) -> DWORD {
         std::vector<pbk::line> &l = f.lines(s);
         pbk::span eb = pbk::entry_block(l);
-        for (size_t i = eb.e; i-- > eb.b;) if (pbk::key_is(l[i].key, "CustomAuthData")) l.erase(l.begin() + (ptrdiff_t)i);
+        l.erase(std::remove_if(l.begin() + (ptrdiff_t)eb.b, l.begin() + (ptrdiff_t)eb.e,
+                               [](const pbk::line &ln) { return pbk::key_is(ln.key, "CustomAuthData"); }),
+                l.begin() + (ptrdiff_t)eb.e);
         if (cb) pbk::set(l, pbk::entry_block(l), "CustomAuthData", h);
         return 0;
     });
@@ -2089,8 +2097,10 @@ static std::unordered_set<void *> g_ras_adv_props;
 static std::unordered_set<void *> g_ddm_allocs;
 static std::unordered_set<void *> g_rna_allocs;
 static std::unordered_set<HANDLE> g_rna_macs;
-static std::unordered_set<std::string> g_rna_drivers;
-static std::unordered_map<std::string, DWORD> g_suprv_access;
+static constexpr size_t kMaxRnaDrivers = 4096;
+static constexpr size_t kMaxSuprvAccess = 4096;
+static tt::LruMap<std::string, uint8_t> g_rna_drivers;
+static tt::LruMap<std::string, DWORD> g_suprv_access;
 static DWORD g_suprv_admin_cfg = 0;
 static DWORD g_rna_dial_settings = 0;
 static DWORD g_rna_ip_info = 0;
@@ -3155,22 +3165,30 @@ static WINAPI DWORD tt_SuprvGetAccessInfo(const char *user, void *info)
     bool found_u = false;
     {
         tt::ScopedLock lk(ras_conn_lock);
-        auto it = g_suprv_access.find(u);
-        if (it != g_suprv_access.end()) { flags = it->second; found_u = true; }
+        if (DWORD *p = g_suprv_access.find(u)) { flags = *p; found_u = true; }
     }
     if (!found_u) return ERROR_FILE_NOT_FOUND;
-    memcpy(info, &flags, sizeof(flags));
+    if (!tt_probe_poke_copy(info, &flags, sizeof(flags))) return ERROR_INVALID_PARAMETER;
     return 0;
 }
 static WINAPI DWORD tt_SuprvSetAccessInfo(const char *user, void *info)
 {
     bool ok = false;
     std::string u = ras_ascii_lower(user, UNLEN_ + 1, &ok);
-    if (!ok || !info || !tt_mem_readable(info, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     DWORD flags = 0;
-    memcpy(&flags, info, sizeof(flags));
+    if (!ok || !info || !tt_mem_readable(info, sizeof(DWORD)) || !tt_probe_peek_copy(&flags, info, sizeof(flags)))
+        return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(ras_conn_lock);
-    g_suprv_access[std::move(u)] = flags;
+    if (DWORD *p = g_suprv_access.find(u)) {
+        *p = flags;
+        return 0;
+    }
+    size_t key2 = 0, probe = 0;
+    if (!tt::checked_mul(u.size(), (size_t)2u, &key2) ||
+        !tt::checked_add((size_t)65536u, key2, &probe) ||
+        !tt::try_alloc_probe(probe))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    g_suprv_access.put(u, flags, kMaxSuprvAccess);
     return 0;
 }
 static WINAPI DWORD tt_SuprvGetAdminConfig(void *cfg)
@@ -3217,10 +3235,13 @@ static WINAPI DWORD tt_RnaFindDriver(const char *name, void *out)
     bool found_d = false;
     {
         tt::ScopedLock lk(ras_conn_lock);
-        found_d = (g_rna_drivers.count(drv) > 0);
+        found_d = (g_rna_drivers.find(drv) != nullptr);
     }
     if (!found_d) return ERROR_FILE_NOT_FOUND;
-    if (out) { DWORD one = 1; memcpy(out, &one, sizeof(one)); }
+    if (out) {
+        DWORD one = 1;
+        if (!tt_probe_poke_copy(out, &one, sizeof(one))) return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 static WINAPI DWORD tt_RnaInstallDriver(const char *name)
@@ -3229,7 +3250,13 @@ static WINAPI DWORD tt_RnaInstallDriver(const char *name)
     std::string drv = ras_ascii_lower(name, MAX_PATH_, &ok);
     if (!ok) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk(ras_conn_lock);
-    g_rna_drivers.insert(std::move(drv));
+    if (g_rna_drivers.find(drv)) return 0;
+    size_t key2 = 0, probe = 0;
+    if (!tt::checked_mul(drv.size(), (size_t)2u, &key2) ||
+        !tt::checked_add((size_t)65536u, key2, &probe) ||
+        !tt::try_alloc_probe(probe))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    g_rna_drivers.put(drv, 1, kMaxRnaDrivers);
     return 0;
 }
 static WINAPI DWORD tt_RnaGetDialSettings(void *settings)

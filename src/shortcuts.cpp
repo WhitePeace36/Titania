@@ -64,10 +64,32 @@ bool ends_ci(const std::string &s, const char *suf)
 }
 bool is_dir(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISDIR(st.st_mode); }
 bool is_file(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISREG(st.st_mode); }
-void mkdirs(const std::string &p)
+bool mkdirs(const std::string &p)
 {
-    for (size_t i = 1; i < p.size(); i++) if (p[i] == '/') mkdir(p.substr(0, i).c_str(), 0755);
-    mkdir(p.c_str(), 0755);
+    if (p.empty()) return false;
+    int dirfd = tt_open_eintr(p[0] == '/' ? "/" : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) return false;
+    size_t pos = p[0] == '/' ? 1 : 0;
+    while (pos < p.size()) {
+        while (pos < p.size() && p[pos] == '/') pos++;
+        if (pos >= p.size()) break;
+        size_t slash = p.find('/', pos);
+        std::string comp = (slash == std::string::npos) ? p.substr(pos) : p.substr(pos, slash - pos);
+        pos = (slash == std::string::npos) ? p.size() : slash + 1;
+        if (comp.empty() || comp == ".") continue;
+        if (comp == "..") { close(dirfd); return false; }
+        int next = tt_openat_eintr(dirfd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0) {
+            if (errno != ENOENT) { close(dirfd); return false; }
+            if (mkdirat(dirfd, comp.c_str(), 0755) != 0 && errno != EEXIST) { close(dirfd); return false; }
+            next = tt_openat_eintr(dirfd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (next < 0) { close(dirfd); return false; }
+        }
+        close(dirfd);
+        dirfd = next;
+    }
+    close(dirfd);
+    return true;
 }
 bool read_file(const std::string &p, std::string &out)
 {
@@ -358,7 +380,7 @@ std::string icon_png(const Blob &img, int *px)
     int32_t w = (int32_t)rd32(h + 4), hh = (int32_t)rd32(h + 8) / 2;
     int bpp = rd16(h + 14);
     uint32_t hsz = rd32(h), ncol = rd32(h + 32);
-    if (w <= 0 || hh <= 0 || w > 1024 || hh > 1024 || rd32(h + 16) != 0 /* BI_RGB only */) return "";
+    if (w <= 0 || hh <= 0 || rd32(h + 16) != 0 /* BI_RGB only */) return "";
     if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24 && bpp != 32) return "";
     if (bpp <= 8 && !ncol) ncol = 1u << bpp;
     if (bpp > 8) ncol = 0;
@@ -370,34 +392,39 @@ std::string icon_png(const Blob &img, int *px)
     size_t xstride = (size_t)xstride64, astride = (size_t)astride64, xbytes = (size_t)xbytes64;
     const uint8_t *x = h + bits, *a = h + bits + xbytes;
     bool have_mask = tt_dib_bytes(astride64, (uint64_t)hh, &abytes64, img.n - bits - xbytes);
-    std::vector<uint8_t> rgba((size_t)w * hh * 4);
+    size_t npix = 0, rgba_bytes = 0;
+    if (!tt::checked_mul((size_t)w, (size_t)hh, &npix) ||
+        !tt::checked_mul(npix, (size_t)4, &rgba_bytes) ||
+        !tt::try_alloc_probe(rgba_bytes)) return "";
+    std::unique_ptr<uint8_t[]> rgba(new (std::nothrow) uint8_t[rgba_bytes]);
+    if (!rgba) return "";
     bool any_alpha = false;
     for (int y = 0; y < hh; y++) {
-        const uint8_t *row = x + xstride * (hh - 1 - y);
+        const uint8_t *row = x + xstride * (size_t)(hh - 1 - y);
         for (int i = 0; i < w; i++) {
-            uint8_t *o = &rgba[((size_t)y * w + i) * 4];
+            uint8_t *o = &rgba[((size_t)y * (size_t)w + (size_t)i) * 4];
             uint8_t b = 0, g = 0, r = 0, al = 255;
-            if (bpp == 32) { b = row[i * 4]; g = row[i * 4 + 1]; r = row[i * 4 + 2]; al = row[i * 4 + 3]; if (al) any_alpha = true; }
-            else if (bpp == 24) { b = row[i * 3]; g = row[i * 3 + 1]; r = row[i * 3 + 2]; }
+            if (bpp == 32) { b = row[(size_t)i * 4]; g = row[(size_t)i * 4 + 1]; r = row[(size_t)i * 4 + 2]; al = row[(size_t)i * 4 + 3]; if (al) any_alpha = true; }
+            else if (bpp == 24) { b = row[(size_t)i * 3]; g = row[(size_t)i * 3 + 1]; r = row[(size_t)i * 3 + 2]; }
             else if (bpp == 8 || bpp == 4 || bpp == 1) {
                 unsigned idx = bpp == 8 ? row[i] : bpp == 4 ? (row[i / 2] >> (i & 1 ? 0 : 4)) & 15 : (row[i / 8] >> (7 - i % 8)) & 1;
-                if (idx < ncol) { const uint8_t *c = h + pal + idx * 4; b = c[0]; g = c[1]; r = c[2]; }
+                if (idx < ncol) { const uint8_t *c = h + pal + (size_t)idx * 4; b = c[0]; g = c[1]; r = c[2]; }
             } else return "";
             o[0] = r; o[1] = g; o[2] = b; o[3] = al;
         }
     }
     if (!(bpp == 32 && any_alpha) && have_mask)
         for (int y = 0; y < hh; y++) {
-            const uint8_t *row = a + astride * (hh - 1 - y);
-            for (int i = 0; i < w; i++) rgba[((size_t)y * w + i) * 4 + 3] = (row[i / 8] >> (7 - i % 8)) & 1 ? 0 : 255;
+            const uint8_t *row = a + astride * (size_t)(hh - 1 - y);
+            for (int i = 0; i < w; i++) rgba[((size_t)y * (size_t)w + (size_t)i) * 4 + 3] = (row[i / 8] >> (7 - i % 8)) & 1 ? 0 : 255;
         }
     png_image pi = {};
     pi.version = PNG_IMAGE_VERSION; pi.width = (png_uint_32)w; pi.height = (png_uint_32)hh; pi.format = PNG_FORMAT_RGBA;
     png_alloc_size_t n = 0;
-    if (!png_image_write_to_memory(&pi, nullptr, &n, 0, rgba.data(), 0, nullptr)) return "";
-    if (!n) return "";
-    std::string out(n, '\0');
-    if (!png_image_write_to_memory(&pi, out.data(), &n, 0, rgba.data(), 0, nullptr)) return "";
+    if (!png_image_write_to_memory(&pi, nullptr, &n, 0, rgba.get(), 0, nullptr)) return "";
+    std::string out;
+    if (!n || !tt::try_str_reset_resize(out, n)) return "";
+    if (!png_image_write_to_memory(&pi, out.data(), &n, 0, rgba.get(), 0, nullptr)) return "";
     out.resize(n);
     *px = w;
     return out;
@@ -527,8 +554,7 @@ void sweep_install(bool any)
     if (data_home().empty() || config_home().empty()) return;
     std::string sh = data_home() + "/titania/shortcut-sweep.sh", as = config_home() + "/autostart/titania-shortcut-sweep.desktop";
     if (!any) { unlink(as.c_str()); unlink(sh.c_str()); return; }
-    mkdirs(data_home() + "/titania");
-    mkdirs(config_home() + "/autostart");
+    if (!mkdirs(data_home() + "/titania") || !mkdirs(config_home() + "/autostart")) return;
     write_file(sh, SWEEP_SH, 0755);
     write_file(as, "[Desktop Entry]\nType=Application\nName=Titania shortcut cleanup\n"
                    "Comment=Removes menu entries of Windows programs whose Titania prefix or runtime is gone\n"
@@ -623,7 +649,7 @@ int sync_prefix(const std::string &prefix_in, bool verbose)
     /* the same program and arguments from the menu and the desktop: one entry */
     std::set<std::string> seen_targets, ids;
     std::string runtime = self_exe();
-    mkdirs(apps_dir());
+    if (!mkdirs(apps_dir())) return 1;
     unsigned made = 0;
     for (auto &e : found) {
         std::string key = lower(e.target) + "\n" + lower(e.name);
@@ -635,9 +661,10 @@ int sync_prefix(const std::string &prefix_in, bool verbose)
         remove_icons(e.id);
         if (!png.empty()) {
             std::string d = icon_dir(px_size);
-            mkdirs(d);
-            icon = d + "/titania-" + e.id + ".png";
-            if (!write_file(icon, png)) icon.clear();
+            if (mkdirs(d)) {
+                icon = d + "/titania-" + e.id + ".png";
+                if (!write_file(icon, png)) icon.clear();
+            }
         }
         if (write_file(apps_dir() + "/titania-" + e.id + ".desktop", entry_text(e, px.root, runtime, icon))) made++;
         if (verbose) printf("  %s -> %s\n", e.name.c_str(), e.target.c_str());

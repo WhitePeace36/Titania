@@ -438,21 +438,23 @@ struct ActivatableClassRegistrationImpl final : IActivatableClassRegistration_ {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !safe_read_range(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivatableClassReg_) {
-            AddRef();
-            *out = static_cast<IActivatableClassRegistration_ *>(this);
-            return S_OK;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID giid{};
+        if (!tt_probe_guid_ref(iid, &giid)) return E_INVALIDARG;
+        void *res = nullptr;
+        if (giid == IID_IUnknown || giid == IID_IInspectable || giid == IID_IAgileObject || giid == IID_IActivatableClassReg_) {
+            res = static_cast<IActivatableClassRegistration_ *>(this);
+        } else if (giid == IID_IDllServerActivatableReg_) {
+            res = &dll_tear;
+        } else {
+            return E_NOINTERFACE;
         }
-        if (*piid == IID_IDllServerActivatableReg_) {
-            AddRef();
-            *out = &dll_tear;
-            return S_OK;
+        AddRef();
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
+            Release();
+            return E_POINTER;
         }
-        *out = nullptr;
-        return E_NOINTERFACE;
+        return S_OK;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -463,55 +465,49 @@ struct ActivatableClassRegistrationImpl final : IActivatableClassRegistration_ {
     }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
     {
-        if (!safe_write_range(count, sizeof(ULONG)) || !safe_write_range(iids, sizeof(GUID *)))
-            return E_POINTER;
         return tt_winrt_iids(count, iids, { &IID_IActivatableClassReg_, &IID_IDllServerActivatableReg_ });
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *name) override
     {
-        if (!safe_write_range(name, sizeof(HSTRING))) return E_POINTER;
-        HSTRING h = nullptr;
-        HRESULT hr = tt_hstring_create(u"Windows.Foundation.ActivatableClassRegistration", &h);
-        *name = (hr >= 0) ? h : nullptr;
-        return hr;
+        return tt_hstring_create(u"Windows.Foundation.ActivatableClassRegistration", name);
     }
     HRESULT WINAPI GetTrustLevel(int *level) override
     {
-        if (!safe_write_range(level, sizeof(int))) return E_POINTER;
-        *level = trust_level;
+        if (!safe_write_range(level, sizeof(int)) || !tt_probe_poke_copy(level, &trust_level, sizeof(int)))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI get_ActivatableClassId(HSTRING *activatableClassId) override
     {
-        if (!safe_write_range(activatableClassId, sizeof(HSTRING))) return E_POINTER;
-        HSTRING h = nullptr;
-        HRESULT hr = tt_hstring_create(class_id.c_str(), &h);
-        *activatableClassId = (hr >= 0) ? h : nullptr;
-        return hr;
+        return tt_hstring_create(class_id.c_str(), activatableClassId);
     }
     HRESULT WINAPI get_ActivationType(int *activationType) override
     {
-        if (!safe_write_range(activationType, sizeof(int))) return E_POINTER;
-        *activationType = activation_type;
+        if (!safe_write_range(activationType, sizeof(int)) || !tt_probe_poke_copy(activationType, &activation_type, sizeof(int)))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI get_RegistrationScope(int *registrationScope) override
     {
-        if (!safe_write_range(registrationScope, sizeof(int))) return E_POINTER;
-        *registrationScope = registration_scope;
+        if (!safe_write_range(registrationScope, sizeof(int)) || !tt_probe_poke_copy(registrationScope, &registration_scope, sizeof(int)))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI get_RegisteredTrustLevel(int *trustLevel) override
     {
-        if (!safe_write_range(trustLevel, sizeof(int))) return E_POINTER;
-        *trustLevel = trust_level;
+        if (!safe_write_range(trustLevel, sizeof(int)) || !tt_probe_poke_copy(trustLevel, &trust_level, sizeof(int)))
+            return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI get_Attributes(void **attributes) override
     {
-        if (!safe_write_range(attributes, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_out_ptr(attributes)) return E_POINTER;
+        void *res = custom_attrs;
         if (custom_attrs) custom_attrs->AddRef();
-        *attributes = custom_attrs;
+        if (!tt_probe_poke_copy(attributes, &res, sizeof(res))) {
+            if (custom_attrs) custom_attrs->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -524,16 +520,12 @@ HRESULT WINAPI DllServerActivatableRegTearOff::GetRuntimeClassName(HSTRING *name
 HRESULT WINAPI DllServerActivatableRegTearOff::GetTrustLevel(int *level) { return owner->GetTrustLevel(level); }
 HRESULT WINAPI DllServerActivatableRegTearOff::get_DllPath(HSTRING *dllPath)
 {
-    if (!safe_write_range(dllPath, sizeof(HSTRING))) return E_POINTER;
-    HSTRING h = nullptr;
-    HRESULT hr = tt_hstring_create(owner->dll_path.c_str(), &h);
-    *dllPath = (hr >= 0) ? h : nullptr;
-    return hr;
+    return tt_hstring_create(owner->dll_path.c_str(), dllPath);
 }
 HRESULT WINAPI DllServerActivatableRegTearOff::get_ThreadingType(int *threadingType)
 {
-    if (!safe_write_range(threadingType, sizeof(int))) return E_POINTER;
-    *threadingType = owner->threading_type;
+    if (!safe_write_range(threadingType, sizeof(int)) || !tt_probe_poke_copy(threadingType, &owner->threading_type, sizeof(int)))
+        return E_POINTER;
     return S_OK;
 }
 
@@ -997,7 +989,6 @@ void sync_thread_state_live_locked()
     __atomic_store_n(&g_thread_state_live, live, __ATOMIC_RELEASE);
 }
 std::unordered_set<void *> g_live_vrf_states;
-std::vector<GUID> g_allowed_unmarshalers;
 std::vector<std::u16string> g_remote_bindings;
 std::unordered_map<std::u16string, GUID> g_ole1_clsids;
 std::vector<FuncDescAllocRecord> g_funcdesc_allocs;
@@ -1942,11 +1933,6 @@ static WINAPI HRESULT tt_CoAllowUnmarshalerCLSID(const GUID *clsid)
     NTSTATUS st = 0;
     GUID g{};
     if (!clsid || !tt_probe_read_val(clsid, &g, &st)) return E_INVALIDARG;
-    tt::ScopedLock l(g_state_lock);
-    for (const auto &e : g_allowed_unmarshalers) {
-        if (e == g) return S_OK;
-    }
-    g_allowed_unmarshalers.push_back(g);
     return S_OK;
 }
 
@@ -2609,9 +2595,10 @@ static WINAPI HRESULT tt_UpdateProcessTracing(ULONG_PTR dwFlags, BOOL bEnable)
 static WINAPI HRESULT tt_CLSIDFromOle1Class(const WCHAR *lpsz, GUID *lpclsid, BOOL fForceAssign)
 {
     NTSTATUS st = 0;
-    if (!lpclsid || !tt_probe_write_range(lpclsid, sizeof(GUID), &st))
+    GUID zero_g{};
+    if (!lpclsid || !tt_probe_write_range(lpclsid, sizeof(GUID), &st) ||
+        !tt_probe_poke_copy(lpclsid, &zero_g, sizeof(GUID)))
         return E_INVALIDARG;
-    memset(lpclsid, 0, sizeof(GUID));
 
     size_t len = 0;
     if (!lpsz || !tt_safe_cwcsnlen(lpsz, 1024, &len) || len == 0)
@@ -2620,10 +2607,8 @@ static WINAPI HRESULT tt_CLSIDFromOle1Class(const WCHAR *lpsz, GUID *lpclsid, BO
     auto progid_fn = cb_api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
     if (progid_fn) {
         GUID g{};
-        if (progid_fn(lpsz, &g) == S_OK) {
-            *lpclsid = g;
-            return S_OK;
-        }
+        if (progid_fn(lpsz, &g) == S_OK)
+            return tt_probe_poke_copy(lpclsid, &g, sizeof(GUID)) ? S_OK : E_INVALIDARG;
     }
 
     std::u16string key = ascii_lower_u16(lpsz, len);
@@ -2638,10 +2623,8 @@ static WINAPI HRESULT tt_CLSIDFromOle1Class(const WCHAR *lpsz, GUID *lpclsid, BO
                 found = true;
             }
         }
-        if (found) {
-            *lpclsid = found_clsid;
-            return S_OK;
-        }
+        if (found)
+            return tt_probe_poke_copy(lpclsid, &found_clsid, sizeof(GUID)) ? S_OK : E_INVALIDARG;
     }
 
     if (!fForceAssign) return CO_E_CLASSSTRING_;
@@ -2654,14 +2637,28 @@ static WINAPI HRESULT tt_CLSIDFromOle1Class(const WCHAR *lpsz, GUID *lpclsid, BO
         gen.d4[0] = 0xC0u;
         gen.d4[7] = 0x46u;
     }
+    bool inserted = true;
     {
         tt::ScopedLock l(g_state_lock);
         auto it = g_ole1_clsids.find(key);
-        if (it != g_ole1_clsids.end()) gen = it->second;
-        else g_ole1_clsids[key] = gen;
+        if (it != g_ole1_clsids.end()) {
+            gen = it->second;
+        } else {
+            size_t probe = 128u, key_bytes = 0, rehash_bytes = 0;
+            bool ok = tt::checked_mul(key.size() + 1u, sizeof(char16_t), &key_bytes) &&
+                      tt::checked_add(probe, key_bytes, &probe);
+            if (ok && g_ole1_clsids.size() + 1u >= g_ole1_clsids.bucket_count()) {
+                size_t bc = g_ole1_clsids.bucket_count();
+                size_t nb = bc > 16u ? bc : 16u;
+                ok = tt::checked_mul(nb, (size_t)3u * sizeof(void *), &rehash_bytes) &&
+                     tt::checked_add(probe, rehash_bytes, &probe);
+            }
+            if (!ok || !tt::try_alloc_probe(probe)) inserted = false;
+            else g_ole1_clsids.emplace(key, gen);
+        }
     }
-    *lpclsid = gen;
-    return S_OK;
+    if (!inserted) return E_OUTOFMEMORY;
+    return tt_probe_poke_copy(lpclsid, &gen, sizeof(GUID)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI void tt_CleanupOleStateInAllTls(void)

@@ -32,11 +32,13 @@
 #include "util/copy_over.h"
 #include <atomic>
 #include <algorithm>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <new>
 
@@ -193,6 +195,31 @@ static HRESULT ws_get_iids(ULONG *c, GUID **iids, std::initializer_list<const GU
     return tt_winrt_iids(c, iids, list);
 }
 
+static HRESULT ws_get_trust_level(int *l)
+{
+    int z = 0;
+    if (!l || !tt_mem_writable(l, sizeof(*l)) || !tt_probe_poke_copy(l, &z, sizeof(z))) return E_POINTER;
+    return S_OK;
+}
+
+#define WS_INSPECTABLE_FWD(owner) \
+    HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return (owner)->QueryInterface(i, o); } \
+    ULONG WINAPI AddRef() override { return (owner)->AddRef(); } \
+    ULONG WINAPI Release() override { return (owner)->Release(); } \
+    HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return (owner)->GetIids(c, i); } \
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return (owner)->GetRuntimeClassName(n); } \
+    HRESULT WINAPI GetTrustLevel(int *l) override { return (owner)->GetTrustLevel(l); }
+
+#define WS_INSPECTABLE_METHODS(cls_expr, ...) \
+    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { __VA_ARGS__ }); } \
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create((cls_expr), n); } \
+    HRESULT WINAPI GetTrustLevel(int *l) override { return ws_get_trust_level(l); }
+
+#define WS_FACTORY_INSPECTABLE_METHODS(...) \
+    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { __VA_ARGS__ }); } \
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); } \
+    HRESULT WINAPI GetTrustLevel(int *l) override { return ws_get_trust_level(l); }
+
 struct IClosable_ : tt::IInspectable {
     virtual HRESULT WINAPI Close(void) = 0;
 };
@@ -290,12 +317,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     struct ContentTypeTearOff final : IContentTypeProvider_ {
         RasWithContentTypeObj *p;
         explicit ContentTypeTearOff(RasWithContentTypeObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI get_ContentType(HSTRING *value) override
         {
             if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
@@ -305,12 +327,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     struct RasTearOff final : IRandomAccessStream_ {
         RasWithContentTypeObj *p;
         explicit RasTearOff(RasWithContentTypeObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI get_Size(uint64_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 6 }, false)) return E_FAIL; SelfPin pin(p); tt::AppCall app; return p->inner->get_Size(v); }
         HRESULT WINAPI put_Size(uint64_t v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 7 }, false)) return E_FAIL; SelfPin pin(p); tt::AppCall app; return p->inner->put_Size(v); }
         HRESULT WINAPI GetInputStreamAt(uint64_t pos, tt::IInspectable **s) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 8 }, false)) return E_FAIL; SelfPin pin(p); tt::AppCall app; return p->inner->GetInputStreamAt(pos, s); }
@@ -324,12 +341,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     struct InputTearOff final : IInputStream_ {
         RasWithContentTypeObj *p;
         explicit InputTearOff(RasWithContentTypeObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI ReadAsync(tt::IInspectable *buf, uint32_t count, uint32_t opts, tt::IInspectable **op) override
         {
             if (!p->inner_in) return E_NOINTERFACE;
@@ -342,12 +354,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     struct OutputTearOff final : IOutputStream_ {
         RasWithContentTypeObj *p;
         explicit OutputTearOff(RasWithContentTypeObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI WriteAsync(tt::IInspectable *buf, tt::IInspectable **op) override
         {
             if (!p->inner_out) return E_NOINTERFACE;
@@ -368,12 +375,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     struct ClosableTearOff final : IClosable_ {
         RasWithContentTypeObj *p;
         explicit ClosableTearOff(RasWithContentTypeObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI Close() override
         {
             if (!p->inner_close) return S_OK;
@@ -511,21 +513,9 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         if (!r) delete this;
         return r;
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
-    {
-        return ws_get_iids(c, iids, { &IID_IRandomAccessStreamWithContentType, &IID_IRandomAccessStream,
-                                      &IID_IContentTypeProvider, &IID_IInputStream, &IID_IOutputStream, &IID_IClosable });
-    }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
-    {
-        return tt_hstring_create(u"Windows.Storage.Streams.RandomAccessStreamWithContentType", n);
-    }
-    HRESULT WINAPI GetTrustLevel(int *l) override
-    {
-        if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER;
-        *l = 0;
-        return S_OK;
-    }
+    WS_INSPECTABLE_METHODS(u"Windows.Storage.Streams.RandomAccessStreamWithContentType",
+                           &IID_IRandomAccessStreamWithContentType, &IID_IRandomAccessStream,
+                           &IID_IContentTypeProvider, &IID_IInputStream, &IID_IOutputStream, &IID_IClosable)
 };
 
 static std::atomic<void *> g_inmem_vtbl{nullptr};   /* tells an InMemoryRasObj from the streams of the program */
@@ -534,12 +524,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     struct InputTearOff final : IInputStream_ {
         InMemoryRasObj *p;
         explicit InputTearOff(InMemoryRasObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI ReadAsync(tt::IInspectable *buf, uint32_t count, uint32_t opts, tt::IInspectable **op) override
         {
             return p->inner_in ? p->inner_in->ReadAsync(buf, count, opts, op) : E_NOINTERFACE;
@@ -548,12 +533,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     struct OutputTearOff final : IOutputStream_ {
         InMemoryRasObj *p;
         explicit OutputTearOff(InMemoryRasObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI WriteAsync(tt::IInspectable *buf, tt::IInspectable **op) override
         {
             return p->inner_out ? p->inner_out->WriteAsync(buf, op) : E_NOINTERFACE;
@@ -566,12 +546,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     struct ClosableTearOff final : IClosable_ {
         InMemoryRasObj *p;
         explicit ClosableTearOff(InMemoryRasObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI Close() override
         {
             if (p->inner && !p->closed.load(std::memory_order_acquire)) {
@@ -637,20 +612,8 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
-    {
-        return ws_get_iids(c, iids, { &IID_IRandomAccessStream, &IID_IInputStream, &IID_IOutputStream, &IID_IClosable });
-    }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
-    {
-        return tt_hstring_create(u"Windows.Storage.Streams.InMemoryRandomAccessStream", n);
-    }
-    HRESULT WINAPI GetTrustLevel(int *l) override
-    {
-        if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER;
-        *l = 0;
-        return S_OK;
-    }
+    WS_INSPECTABLE_METHODS(u"Windows.Storage.Streams.InMemoryRandomAccessStream",
+                           &IID_IRandomAccessStream, &IID_IInputStream, &IID_IOutputStream, &IID_IClosable)
     HRESULT WINAPI get_Size(uint64_t *v) override
     {
         if (closed.load(std::memory_order_acquire)) {
@@ -700,12 +663,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     struct AsyncInfoTearOff final : IAsyncInfo_ {
         CompletedOpenReadOp *p;
         explicit AsyncInfoTearOff(CompletedOpenReadOp *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI get_Id(uint32_t *id) override
         {
             if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
@@ -795,20 +753,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
         if (!r) delete this;
         return r;
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
-    {
-        return ws_get_iids(c, iids, { &op_iid, &IID_IAsyncInfo });
-    }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
-    {
-        return tt_hstring_create(cls_name, n);
-    }
-    HRESULT WINAPI GetTrustLevel(int *l) override
-    {
-        if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER;
-        *l = 0;
-        return S_OK;
-    }
+    WS_INSPECTABLE_METHODS(cls_name, &op_iid, &IID_IAsyncInfo)
     HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *h) override
     {
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
@@ -896,12 +841,7 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
     struct AsyncInfoTearOff final : IAsyncInfo_ {
         CompletedWsAsyncAction *p;
         explicit AsyncInfoTearOff(CompletedWsAsyncAction *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI get_Id(uint32_t *id) override
         {
             if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
@@ -970,9 +910,7 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IAsyncAction_ws, &IID_IAsyncInfo }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create(u"Windows.Foundation.IAsyncAction", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    WS_INSPECTABLE_METHODS(u"Windows.Foundation.IAsyncAction", &IID_IAsyncAction_ws, &IID_IAsyncInfo)
     HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *h) override
     {
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
@@ -1053,9 +991,7 @@ struct BasicPropertiesObj final : IBasicProperties_ws {
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IBasicProperties_ws }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create(u"Windows.Storage.FileProperties.BasicProperties", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    WS_INSPECTABLE_METHODS(u"Windows.Storage.FileProperties.BasicProperties", &IID_IBasicProperties_ws)
     HRESULT WINAPI get_Size(uint64_t *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
@@ -1105,7 +1041,7 @@ template <class T> struct WsUnwindBox {
     tt::UnwindUndo undo;
     static void drop(void *p) { delete static_cast<T *>(p); }
     __attribute__((always_inline)) WsUnwindBox() : ptr(new (std::nothrow) T()), undo(ptr, drop, false) {}
-    ~WsUnwindBox() { undo.end(); delete ptr; }
+    __attribute__((always_inline)) ~WsUnwindBox() { T *p = ptr; ptr = nullptr; undo.end(); delete p; }
     T *operator->() const { return ptr; }
     T &operator*() const { return *ptr; }
     explicit operator bool() const { return ptr != nullptr; }
@@ -1362,20 +1298,7 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
         if (!r) delete this;
         return r;
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
-    {
-        return ws_get_iids(c, iids, { &IID_IRandomAccessStreamReference });
-    }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
-    {
-        return tt_hstring_create(u"Windows.Storage.Streams.RandomAccessStreamReference", n);
-    }
-    HRESULT WINAPI GetTrustLevel(int *l) override
-    {
-        if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER;
-        *l = 0;
-        return S_OK;
-    }
+    WS_INSPECTABLE_METHODS(u"Windows.Storage.Streams.RandomAccessStreamReference", &IID_IRandomAccessStreamReference)
     HRESULT WINAPI OpenReadAsync(IAsyncOpRasWithCT_ **op) override
     {
         if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
@@ -1477,17 +1400,7 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
     }
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IActivationFactory }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
-    {
-        return tt_winrt_factory_class_name(n);
-    }
-    HRESULT WINAPI GetTrustLevel(int *l) override
-    {
-        if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER;
-        *l = 0;
-        return S_OK;
-    }
+    WS_FACTORY_INSPECTABLE_METHODS(&IID_IActivationFactory)
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1513,12 +1426,7 @@ struct RasRefFactory final : tt::IActivationFactory {
     struct StaticsTearOff final : IRandomAccessStreamReferenceStatics_ {
         RasRefFactory *p;
         explicit StaticsTearOff(RasRefFactory *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI CreateFromFile(tt::IInspectable *file, IRandomAccessStreamReference_ **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1666,20 +1574,7 @@ struct RasRefFactory final : tt::IActivationFactory {
         if (r == 0) delete this;
         return r;
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
-    {
-        return ws_get_iids(c, iids, { &IID_IActivationFactory, &IID_IRandomAccessStreamReferenceStatics });
-    }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
-    {
-        return tt_winrt_factory_class_name(n);
-    }
-    HRESULT WINAPI GetTrustLevel(int *l) override
-    {
-        if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER;
-        *l = 0;
-        return S_OK;
-    }
+    WS_FACTORY_INSPECTABLE_METHODS(&IID_IActivationFactory, &IID_IRandomAccessStreamReferenceStatics)
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
         if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
@@ -1992,12 +1887,7 @@ struct StorageStreamTransactionWsObj final : IStorageStreamTransaction_ws {
     struct ClosableTearOff final : IClosable_ {
         StorageStreamTransactionWsObj *p;
         explicit ClosableTearOff(StorageStreamTransactionWsObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI Close() override { p->tx.close(); return S_OK; }
     };
     std::atomic<ULONG> ref{1};
@@ -2022,9 +1912,7 @@ struct StorageStreamTransactionWsObj final : IStorageStreamTransaction_ws {
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IStorageStreamTransaction_ws, &IID_IClosable }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create(u"Windows.Storage.StorageStreamTransaction", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    WS_INSPECTABLE_METHODS(u"Windows.Storage.StorageStreamTransaction", &IID_IStorageStreamTransaction_ws, &IID_IClosable)
     HRESULT WINAPI get_Stream(IRandomAccessStream_ **value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
@@ -2089,9 +1977,7 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &iid }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create(u"Windows.Foundation.Collections.IIterator", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IIterator", &iid)
     HRESULT WINAPI get_Current(tt::IInspectable **cur) override
     {
         if (!cur || !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
@@ -2146,12 +2032,7 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
     struct IterTearOff final : IIterable_Inspectable_ws {
         WsInspectableVecViewObj *p;
         explicit IterTearOff(WsInspectableVecViewObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI First(IIterator_Inspectable_ws **first) override
         {
             if (!first || !tt_mem_writable(first, sizeof(*first))) return E_POINTER;
@@ -2190,9 +2071,7 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &vec_iid, &iter_iid }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create(u"Windows.Foundation.Collections.IVectorView", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IVectorView", &vec_iid, &iter_iid)
     HRESULT WINAPI GetAt(uint32_t index, tt::IInspectable **item) override
     {
         if (!item || !tt_mem_writable(item, sizeof(*item))) return E_POINTER;
@@ -2239,23 +2118,13 @@ struct StreamedFileDataRequestObj final : IOutputStream_ {
     struct ClosableTearOff final : IClosable_ {
         StreamedFileDataRequestObj *p;
         explicit ClosableTearOff(StreamedFileDataRequestObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI Close(void) override { p->closed = true; return S_OK; }
     };
     struct ReqTearOff final : IStreamedFileDataRequest_ws {
         StreamedFileDataRequestObj *p;
         explicit ReqTearOff(StreamedFileDataRequestObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI FailAndClose(int32_t) override { p->failed = true; p->closed = true; return S_OK; }
     };
     std::atomic<ULONG> ref{1};
@@ -2282,11 +2151,8 @@ struct StreamedFileDataRequestObj final : IOutputStream_ {
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override
-    { return ws_get_iids(c, iids, { &IID_IOutputStream, &IID_IClosable, &IID_IStreamedFileDataRequest_ws }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
-    { return tt_hstring_create(u"Windows.Storage.StreamedFileDataRequest", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    WS_INSPECTABLE_METHODS(u"Windows.Storage.StreamedFileDataRequest",
+                           &IID_IOutputStream, &IID_IClosable, &IID_IStreamedFileDataRequest_ws)
     HRESULT WINAPI WriteAsync(tt::IInspectable *buf, tt::IInspectable **op) override
     {
         if (closed || !inner) return (HRESULT)0x80000013u /* RO_E_CLOSED */;
@@ -2304,12 +2170,7 @@ struct StorageItemObj final : IStorageItem_ws {
     struct FileTearOff final : IStorageFile_ws {
         StorageItemObj *p;
         explicit FileTearOff(StorageItemObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI get_FileType(HSTRING *v) override
         {
             if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
@@ -2549,12 +2410,7 @@ struct StorageItemObj final : IStorageItem_ws {
     struct FolderTearOff final : IStorageFolder_ws {
         StorageItemObj *p;
         explicit FolderTearOff(StorageItemObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         static std::u16string join_dir(const std::u16string &dir, const std::u16string &child)
         {
             if (dir.empty()) return child;
@@ -2787,11 +2643,7 @@ struct StorageItemObj final : IStorageItem_ws {
     {
         return tt_hstring_create(is_folder ? u"Windows.Storage.StorageFolder" : u"Windows.Storage.StorageFile", n);
     }
-    HRESULT WINAPI GetTrustLevel(int *l) override
-    {
-        if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER;
-        *l = 0; return S_OK;
-    }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return ws_get_trust_level(l); }
     HRESULT WINAPI RenameAsyncOverloadDefaultOptions(HSTRING desiredName, tt::IInspectable **op) override
     {
         return RenameAsync(desiredName, 2 /* FailIfExists */, op);
@@ -2933,9 +2785,8 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IIterator_AccessListEntry_ws }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create(u"Windows.Foundation.Collections.IIterator`1<Windows.Storage.AccessCache.AccessListEntry>", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IIterator`1<Windows.Storage.AccessCache.AccessListEntry>",
+                           &IID_IIterator_AccessListEntry_ws)
     HRESULT WINAPI get_Current(AccessListEntry_ws *cur) override
     {
         if (!cur || !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
@@ -3009,12 +2860,7 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
     struct IterTearOff final : IIterable_AccessListEntry_ws {
         AccessListEntryViewObj *p;
         explicit IterTearOff(AccessListEntryViewObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI First(IIterator_AccessListEntry_ws **first) override
         {
             if (!first || !tt_mem_writable(first, sizeof(*first))) return E_POINTER;
@@ -3044,9 +2890,8 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IVectorView_AccessListEntry_ws, &IID_IIterable_AccessListEntry_ws }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create(u"Windows.Storage.AccessCache.AccessListEntryView", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    WS_INSPECTABLE_METHODS(u"Windows.Storage.AccessCache.AccessListEntryView",
+                           &IID_IVectorView_AccessListEntry_ws, &IID_IIterable_AccessListEntry_ws)
     HRESULT WINAPI GetAt(uint32_t index, AccessListEntry_ws *item) override
     {
         if (!item || !tt_mem_writable(item, sizeof(*item))) return E_POINTER;
@@ -3138,9 +2983,7 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
     }
     ULONG WINAPI AddRef() override { return ++ref; }
     ULONG WINAPI Release() override { ULONG r = --ref; if (!r) delete this; return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IStorageItemAccessList_ }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_hstring_create(u"Windows.Storage.AccessCache.StorageItemAccessList", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    WS_INSPECTABLE_METHODS(u"Windows.Storage.AccessCache.StorageItemAccessList", &IID_IStorageItemAccessList_)
 
     static bool extract_item_path(IStorageItem_ws *item, std::u16string &out)
     {
@@ -3644,8 +3487,80 @@ struct TaskAddDocObj final : IRunnableTask_ws {
 };
 
 /* Shared mutable state backing Global_WindowsStorage_* and storage caches */
+static bool path_is_equal_or_under(const std::u16string &cand_raw, const std::u16string &root_raw);
+static constexpr size_t kMaxPkgPathGrants = 4096;
+struct PkgPathGrants {
+    using Entry = std::pair<std::u16string, std::u16string>;
+    using ListIt = std::list<Entry>::iterator;
+    std::list<Entry> lru;
+    std::unordered_map<std::u16string, std::unordered_map<std::u16string, ListIt>> by_pkg;
+
+    bool grant(const std::u16string &pkg, const std::u16string &path)
+    {
+        auto pit = by_pkg.find(pkg);
+        if (pit != by_pkg.end()) {
+            auto it = pit->second.find(path);
+            if (it != pit->second.end()) {
+                lru.splice(lru.end(), lru, it->second);
+                return true;
+            }
+        }
+        size_t chars = 0, str_bytes = 0, probe = 256u;
+        if (!tt::checked_add(pkg.size(), path.size(), &chars) ||
+            !tt::checked_add(chars, (size_t)2u, &chars) ||
+            !tt::checked_mul(chars, (size_t)2u * sizeof(char16_t), &str_bytes) ||
+            !tt::checked_add(probe, str_bytes, &probe))
+            return false;
+        if (by_pkg.size() + 1u >= by_pkg.bucket_count()) {
+            size_t bc = by_pkg.bucket_count();
+            size_t nb = bc > 16u ? bc : 16u;
+            size_t rb = 0;
+            if (!tt::checked_mul(nb, (size_t)3u * sizeof(void *), &rb) ||
+                !tt::checked_add(probe, rb, &probe))
+                return false;
+        }
+        size_t inner_rb = 0;
+        if (pit != by_pkg.end()) {
+            if (pit->second.size() + 1u >= pit->second.bucket_count()) {
+                size_t bc = pit->second.bucket_count();
+                size_t nb = bc > 16u ? bc : 16u;
+                if (!tt::checked_mul(nb, (size_t)3u * sizeof(void *), &inner_rb)) return false;
+            }
+        } else {
+            inner_rb = 16u * 3u * sizeof(void *);
+        }
+        if (!tt::checked_add(probe, inner_rb, &probe) || !tt::try_alloc_probe(probe))
+            return false;
+        while (lru.size() >= kMaxPkgPathGrants && !lru.empty()) {
+            const Entry &old = lru.front();
+            auto op = by_pkg.find(old.first);
+            if (op != by_pkg.end()) {
+                op->second.erase(old.second);
+                if (op->second.empty()) by_pkg.erase(op);
+            }
+            lru.pop_front();
+        }
+        lru.emplace_back(pkg, path);
+        auto lit = std::prev(lru.end());
+        by_pkg[pkg][path] = lit;
+        return true;
+    }
+
+    bool query(const std::u16string &pkg, const std::u16string &path)
+    {
+        auto pit = by_pkg.find(pkg);
+        if (pit == by_pkg.end()) return false;
+        for (auto &kv : pit->second) {
+            if (path_is_equal_or_under(path, kv.first)) {
+                lru.splice(lru.end(), lru, kv.second);
+                return true;
+            }
+        }
+        return false;
+    }
+};
 static pthread_mutex_t g_ws_state_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::set<std::pair<std::u16string, std::u16string>> g_pkg_path_grants;
+static PkgPathGrants g_pkg_path_grants;
 static std::vector<std::u16string> g_frequent_places;
 static std::map<DWORD, tt::TryBuf> g_provider_settings;
 static std::map<DWORD, ULONG> g_change_reg_cookies;
@@ -3836,12 +3751,7 @@ class StorageFolderFactory final : public tt::IActivationFactory {
     struct StaticsTearOff final : IStorageFolderStatics_ws {
         StorageFolderFactory *p;
         explicit StaticsTearOff(StorageFolderFactory *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI GetFolderFromPathAsync(HSTRING path, tt::IInspectable **op) override
         {
             return get_storage_item_from_path_async(path, true, op);
@@ -3869,9 +3779,7 @@ public:
     }
     ULONG WINAPI AddRef() override { return ref.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IActivationFactory, &IID_IStorageFolderStatics_ws }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    WS_FACTORY_INSPECTABLE_METHODS(&IID_IActivationFactory, &IID_IStorageFolderStatics_ws)
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -3884,12 +3792,7 @@ class StorageFileFactory final : public tt::IActivationFactory {
     struct StaticsTearOff final : IStorageFileStatics_ws {
         StorageFileFactory *p;
         explicit StaticsTearOff(StorageFileFactory *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
-        ULONG WINAPI AddRef() override { return p->AddRef(); }
-        ULONG WINAPI Release() override { return p->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        WS_INSPECTABLE_FWD(p)
         HRESULT WINAPI GetFileFromPathAsync(HSTRING path, tt::IInspectable **op) override
         {
             return get_storage_item_from_path_async(path, false, op);
@@ -4062,9 +3965,7 @@ public:
     }
     ULONG WINAPI AddRef() override { return ref.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IActivationFactory, &IID_IStorageFileStatics_ws }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    WS_FACTORY_INSPECTABLE_METHODS(&IID_IActivationFactory, &IID_IStorageFileStatics_ws)
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -5168,9 +5069,10 @@ static WINAPI HRESULT tt_ws_GrantPathAccess_FullTrustCaller_ForPackage(const WCH
     std::u16string path, pkg;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
     if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024) || pkg.empty()) return E_INVALIDARG;
+    std::u16string lpkg = tt_windows_storage::lower_u16(pkg);
+    std::u16string lpath = tt_windows_storage::lower_u16(path);
     tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
-    tt_windows_storage::g_pkg_path_grants.insert({ tt_windows_storage::lower_u16(pkg), tt_windows_storage::lower_u16(path) });
-    return S_OK;
+    return tt_windows_storage::g_pkg_path_grants.grant(lpkg, lpath) ? S_OK : E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_ws_GrantWorkingDirectoryAccess_FullTrustCaller_ForPackage(const WCHAR *pszPath, const WCHAR *pszPkg)
 {
@@ -5181,24 +5083,18 @@ static WINAPI HRESULT tt_ws_QueryStorageAccess_FullTrustCaller_ForPackage(const 
     (void)dwFlags;
     /* Win11 26100 dereferences NULL pszPath / pszPkg directly. */
     if (!pszPath || !pszPkg) { ws_raise_av(0, 0); return E_INVALIDARG; }
-    if (!pfAccess || !tt_mem_writable(pfAccess, sizeof(*pfAccess))) return E_POINTER;
-    *pfAccess = FALSE;
+    BOOL allowed = FALSE;
+    if (!pfAccess || !tt_mem_writable(pfAccess, sizeof(*pfAccess)) ||
+        !tt_probe_poke_copy(pfAccess, &allowed, sizeof(allowed))) return E_POINTER;
     std::u16string path, pkg;
     if (!tt_windows_storage::read_wstr(pszPath, path) || path.empty()) return E_INVALIDARG;
     if (!tt_windows_storage::read_wstr(pszPkg, pkg, 1024) || pkg.empty()) return E_INVALIDARG;
     std::u16string lp = tt_windows_storage::lower_u16(pkg);
-    BOOL allowed = FALSE;
     {
         tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
-        for (const auto &kv : tt_windows_storage::g_pkg_path_grants) {
-            if (kv.first == lp && tt_windows_storage::path_is_equal_or_under(path, kv.second)) {
-                allowed = TRUE;
-                break;
-            }
-        }
+        if (tt_windows_storage::g_pkg_path_grants.query(lp, path)) allowed = TRUE;
     }
-    *pfAccess = allowed;
-    return S_OK;
+    return tt_probe_poke_copy(pfAccess, &allowed, sizeof(allowed)) ? S_OK : E_POINTER;
 }
 static WINAPI HRESULT tt_ws_QueryStorageAccess_FullTrustCaller_ForToken(const WCHAR *pszPath, HANDLE hToken, DWORD dwFlags, BOOL *pfAccess)
 {

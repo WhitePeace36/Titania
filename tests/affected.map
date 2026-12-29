@@ -22548,3 +22548,10 @@ src/oleaut32_record.cpp               ^test_h37_p2_dsds_oar_fm_1440\b
 src/file_map.cpp                      ^test_h37_p2_dsds_oar_fm_1440\b
 src/comm.cpp                          ^test_h37_p2_dsds_oar_fm_1440\b
 tests/test_h37_p2_dsds_oar_fm_1440.c  ^test_h37_p2_dsds_oar_fm_1440\b
+# test_h37_p2_ras_shc_sto_1440: Hunt 35/36/37 P2 rasapi32/shortcuts/windows_storage/combase_winrt_co_ext/combase_internal_ext
+src/rasapi32.cpp                      ^test_h37_p2_ras_shc_sto_1440\b
+src/shortcuts.cpp                     ^test_h37_p2_ras_shc_sto_1440\b
+src/windows_storage.cpp               ^test_h37_p2_ras_shc_sto_1440\b
+src/combase_winrt_co_ext.cpp          ^test_h37_p2_ras_shc_sto_1440\b
+src/combase_internal_ext.cpp          ^test_h37_p2_ras_shc_sto_1440\b
+tests/test_h37_p2_ras_shc_sto_1440.c  ^test_h37_p2_ras_shc_sto_1440\b
