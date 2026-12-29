@@ -1949,12 +1949,24 @@ static WINAPI NTSTATUS_S tt_RtlImpersonateSelfEx(ULONG level, DWORD access, HAND
     static void *imp_s_, *ott_s_;
     auto pImp = (NTSTATUS_S (WINAPI *)(ULONG))tt_cached_builtin(&imp_s_, "ntdll", "RtlImpersonateSelf");
     if (!pImp) return ST_NOT_SUPPORTED;
+    token *prev = (thr_tok && tt_thread_has_teb()) ? thread_token(tt_current()) : nullptr;
     NTSTATUS_S st = pImp(level);
-    if (st || !thr_tok) return st;
+    if (st || !thr_tok) {
+        token_unref(prev);
+        return st;
+    }
     auto pOtt = (NTSTATUS_S (WINAPI *)(HANDLE, DWORD, BOOLEAN, HANDLE *))tt_cached_builtin(&ott_s_, "ntdll", "NtOpenThreadToken");
-    if (!pOtt) return ST_OK;
+    if (!pOtt) {
+        token_unref(prev);
+        return ST_OK;
+    }
     st = pOtt((HANDLE)(intptr_t)-2, access ? access : 0x00020008u, TRUE, thr_tok);
-    if (st && tt_thread_has_teb()) set_thread_token(tt_current(), nullptr);
+    if (st) {
+        if (tt_thread_has_teb()) set_thread_token(tt_current(), prev);
+        else token_unref(prev);
+    } else {
+        token_unref(prev);
+    }
     return st;
 }
 

@@ -162,6 +162,34 @@ static void test_ntdll_sec(void *ro_page)
     CHECK(st_after == ST_NO_TOKEN, "RtlImpersonateSelfEx reverted impersonation after NtOpenThreadToken failure: st=0x%08lx",
           (unsigned long)st_after);
 
+    /* Pre-existing impersonation token must be preserved (NOT cleared to nullptr/process token)
+     * when RtlImpersonateSelfEx fails in NtOpenThreadToken! */
+    HANDLE ptok_pre = NULL, pre_imp = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &ptok_pre)) {
+        if (DuplicateTokenEx(ptok_pre, TOKEN_IMPERSONATE | TOKEN_QUERY, NULL,
+                             SecurityIdentification, TokenImpersonation, &pre_imp)) {
+            CHECK(SetThreadToken(NULL, pre_imp), "SetThreadToken(SecurityIdentification)");
+            tok = (HANDLE)(intptr_t)0x9999;
+            st = pImpEx(SecurityImpersonation, ACCESS_SYSTEM_SECURITY, &tok);
+            CHECK(st != STATUS_SUCCESS, "RtlImpersonateSelfEx failing while impersonating: st=0x%08lx", (unsigned long)st);
+            HANDLE preserved = NULL;
+            LONG st_pres = pOtt((HANDLE)(intptr_t)-2, TOKEN_QUERY, TRUE, &preserved);
+            CHECK(st_pres == STATUS_SUCCESS && preserved != NULL,
+                  "pre-existing impersonation preserved after failed RtlImpersonateSelfEx: st=0x%08lx", (unsigned long)st_pres);
+            if (preserved) {
+                SECURITY_IMPERSONATION_LEVEL lvl = SecurityDelegation;
+                DWORD rl = 0;
+                BOOL ok_lvl = GetTokenInformation(preserved, TokenImpersonationLevel, &lvl, sizeof(lvl), &rl);
+                CHECK(ok_lvl && lvl == SecurityIdentification,
+                      "pre-existing SecurityIdentification level preserved (ok=%d lvl=%d)", ok_lvl, (int)lvl);
+                CloseHandle(preserved);
+            }
+            RevertToSelf();
+            CloseHandle(pre_imp);
+        }
+        CloseHandle(ptok_pre);
+    }
+
     /* Success path */
     tok = NULL;
     st = pImpEx(SecurityImpersonation, TOKEN_QUERY, &tok);
@@ -396,6 +424,53 @@ static void test_advapi32_lsa_efs(void *ro_page)
     CHECK(pArsoAllowed((BOOLEAN *)ro_page) == ST_ACCESS_VIOLATION, "LsaIsUserArsoAllowed RO");
     BOOLEAN allowed = FALSE;
     CHECK(pArsoAllowed(&allowed) == STATUS_SUCCESS && allowed == TRUE, "LsaIsUserArsoAllowed ok");
+
+    /* Sibling LSA RO/peek-poke/OOM-guarded endpoints */
+    typedef LONG (WINAPI *pLsaEnumPrivs_t)(HANDLE, ULONG *, void **, ULONG, ULONG *);
+    typedef LONG (WINAPI *pLsaLookupPrivVal_t)(HANDLE, US_T *, LUID *);
+    typedef LONG (WINAPI *pLsaQuerySecObj_t)(HANDLE, DWORD, void **);
+    typedef LONG (WINAPI *pLsaQueryDomInfo_t)(HANDLE, int, void **);
+    typedef LONG (WINAPI *pLsaGetDevReg_t)(void **);
+    typedef LONG (WINAPI *pLsaSetLocalSys_t)(const void *, ULONG);
+    typedef LONG (WINAPI *pLsaQueryLocalSysAll_t)(ULONG *, void **);
+    pLsaEnumPrivs_t pEnumAllPriv = (pLsaEnumPrivs_t)(void *)GetProcAddress(hAdv, "LsaEnumeratePrivileges");
+    pLsaLookupPrivVal_t pLookupPriv = (pLsaLookupPrivVal_t)(void *)GetProcAddress(hAdv, "LsaLookupPrivilegeValue");
+    pLsaQuerySecObj_t pQuerySec = (pLsaQuerySecObj_t)(void *)GetProcAddress(hAdv, "LsaQuerySecurityObject");
+    pLsaQueryDomInfo_t pQueryDom = (pLsaQueryDomInfo_t)(void *)GetProcAddress(hAdv, "LsaQueryDomainInformationPolicy");
+    pLsaGetDevReg_t pGetDevReg = (pLsaGetDevReg_t)(void *)GetProcAddress(hAdv, "LsaGetDeviceRegistrationInfo");
+    pLsaSetLocalSys_t pSetLocalSys = (pLsaSetLocalSys_t)(void *)GetProcAddress(hAdv, "LsaSetLocalSystemAccess");
+    pLsaQueryLocalSysAll_t pQueryLocalSysAll = (pLsaQueryLocalSysAll_t)(void *)GetProcAddress(hAdv, "LsaQueryLocalSystemAccessAll");
+    CHECK(pEnumAllPriv && pLookupPriv && pQuerySec && pQueryDom && pGetDevReg && pSetLocalSys && pQueryLocalSysAll,
+          "sibling LSA exports present");
+    if (pEnumAllPriv && pLookupPriv && pQuerySec && pQueryDom && pGetDevReg && pSetLocalSys && pQueryLocalSysAll) {
+        HANDLE pol2 = NULL;
+        CHECK(pOpenPol(NULL, &oa, 0x000F0FFF, &pol2) == STATUS_SUCCESS && pol2 != NULL, "LsaOpenPolicy(pol2)");
+        ULONG ectx = 0, ecnt = 0;
+        void *ebuf = NULL;
+        CHECK(pEnumAllPriv(pol2, (ULONG *)ro_page, &ebuf, 4096, &ecnt) == ST_ACCESS_VIOLATION, "LsaEnumeratePrivileges RO ctx");
+        CHECK(pEnumAllPriv(pol2, &ectx, (void **)ro_page, 4096, &ecnt) == ST_ACCESS_VIOLATION, "LsaEnumeratePrivileges RO buf");
+        CHECK(pEnumAllPriv(pol2, &ectx, &ebuf, 4096, (ULONG *)ro_page) == ST_ACCESS_VIOLATION, "LsaEnumeratePrivileges RO cnt");
+        CHECK(pEnumAllPriv(pol2, &ectx, &ebuf, 4096, &ecnt) == STATUS_SUCCESS && ebuf != NULL && ecnt > 0, "LsaEnumeratePrivileges ok");
+        if (ebuf) pLsaFree(ebuf);
+
+        WCHAR priv_w[] = L"SeChangeNotifyPrivilege";
+        US_T priv_us = make_us(priv_w);
+        LUID pluid = { 0, 0 };
+        CHECK(pLookupPriv(pol2, &priv_us, (LUID *)ro_page) == ST_ACCESS_VIOLATION, "LsaLookupPrivilegeValue RO");
+        CHECK(pLookupPriv(pol2, &priv_us, &pluid) == STATUS_SUCCESS && pluid.LowPart == 23, "LsaLookupPrivilegeValue ok");
+        CHECK(pQuerySec(pol2, OWNER_SECURITY_INFORMATION, (void **)ro_page) == ST_ACCESS_VIOLATION, "LsaQuerySecurityObject RO");
+        CHECK(pQueryDom(pol2, 3, (void **)ro_page) == ST_ACCESS_VIOLATION, "LsaQueryDomainInformationPolicy RO");
+        CHECK(pGetDevReg((void **)ro_page) == ST_ACCESS_VIOLATION, "LsaGetDeviceRegistrationInfo RO");
+        pLsaClose(pol2);
+
+        CHECK(pSetLocalSys(acct_sid, 7) == STATUS_SUCCESS, "LsaSetLocalSystemAccess ok");
+        ULONG lcnt = 0; void *lents = NULL;
+        CHECK(pQueryLocalSysAll((ULONG *)ro_page, &lents) == ST_ACCESS_VIOLATION, "LsaQueryLocalSystemAccessAll RO cnt");
+        CHECK(pQueryLocalSysAll(&lcnt, (void **)ro_page) == ST_ACCESS_VIOLATION, "LsaQueryLocalSystemAccessAll RO ents");
+        CHECK(pQueryLocalSysAll(&lcnt, &lents) == STATUS_SUCCESS && lcnt >= 1 && lents != NULL, "LsaQueryLocalSystemAccessAll ok");
+        if (lents) pLsaFree(lents);
+        CHECK(pSetLocalSys(acct_sid, 0) == STATUS_SUCCESS, "LsaSetLocalSystemAccess clear");
+    }
 
     /* EncryptionDisable KeepErrno */
     errno = 42;
