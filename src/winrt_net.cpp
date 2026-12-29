@@ -364,8 +364,16 @@ template <class I, class O> struct Part : I {
 };
 
 template <class T> static inline bool out_ok(T *p) { return p && tt_mem_writable(p, sizeof(*p)); }
-HRESULT class_name(const char16_t *n, HSTRING *out) { if (!out_ok(out)) return E_POINTER; return tt_hstring_create(n, out); }
-HRESULT trust(int *t) { if (!out_ok(t)) return E_POINTER; *t = 0; return S_OK; }
+HRESULT class_name(const char16_t *n, HSTRING *out)
+{
+    if (!out_ok(out)) return E_POINTER;
+    HSTRING h = nullptr;
+    HRESULT hr = tt_hstring_create(n, &h);
+    if (hr < 0) return hr;
+    if (!tt_poke_copy(out, &h, sizeof(h))) { tt_hstring_delete(h); return E_POINTER; }
+    return S_OK;
+}
+HRESULT trust(int *t) { if (!out_ok(t)) return E_POINTER; int z = 0; return tt_poke_copy(t, &z, sizeof(z)) ? S_OK : E_POINTER; }
 
 std::u16string hstr_to_u16(HSTRING h)
 {
@@ -383,7 +391,11 @@ std::u16string utf8_to_u16(const std::string &s)
 HRESULT u16_to_hstr(const std::u16string &s, HSTRING *out)
 {
     if (!out_ok(out)) return E_POINTER;
-    return tt_hstring_create(s.c_str(), out);
+    HSTRING h = nullptr;
+    HRESULT hr = tt_hstring_create(s.c_str(), &h);
+    if (hr < 0) return hr;
+    if (!tt_poke_copy(out, &h, sizeof(h))) { tt_hstring_delete(h); return E_POINTER; }
+    return S_OK;
 }
 
 GUID derived_net_id(const uint8_t *adapter)
@@ -418,9 +430,9 @@ public:
 static HRESULT probe_qi_iid(const GUID *p, void **out, GUID *gid)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
-    if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-    memcpy(gid, p, sizeof(GUID));
+    void *z = nullptr;
+    if (!tt_poke_copy(out, &z, sizeof(z))) return E_POINTER;
+    if (!p || !tt_mem_readable(p, sizeof(GUID)) || !tt_peek_copy(gid, p, sizeof(GUID))) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -680,13 +692,12 @@ public:
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, IInspectable **out, UINT32 *n) override
     {
-        if (!out_ok(n)) return E_POINTER;
-        *n = 0;
+        if (!out_ok(n) || !tt_poke(n, (UINT32)0)) return E_POINTER;
         if (cap) {
             size_t bytes = 0;
             if (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes))
                 return E_POINTER;
-            memset(out, 0, bytes);
+            if (!tt_poke_zero(out, bytes)) return E_POINTER;
         }
         if (start > items.size()) return E_BOUNDS;
         tt::CallRefs refs;
@@ -702,9 +713,10 @@ public:
             refs.hold(item, [](void *p) { tt::com_release_safe(static_cast<IInspectable *>(p)); });
             if (!staged->push_back(item)) return E_OUTOFMEMORY;
         }
-        if (k && !tt_poke_copy(out, staged->buf.data(), (size_t)k * sizeof(*out))) return E_POINTER;
+        size_t k_bytes = (size_t)k * sizeof(*out);
+        if (k && (!tt_mem_writable(out, k_bytes) || !tt_poke_copy(out, staged->buf.data(), k_bytes))) return E_POINTER;
         if (!tt_poke(n, k)) {
-            if (k) tt_poke_zero(out, (size_t)k * sizeof(*out));
+            if (k) tt_poke_zero(out, k_bytes);
             return E_POINTER;
         }
         for (size_t j = 0; j < staged->size(); j++) refs.give((*staged)[j]);
@@ -764,13 +776,12 @@ HRESULT WINAPI ObjIterator::MoveNext(BYTE *v)
 }
 HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
 {
-    if (!out_ok(n)) return E_POINTER;
-    *n = 0;
+    if (!out_ok(n) || !tt_poke(n, (UINT32)0)) return E_POINTER;
     if (cap) {
         size_t bytes = 0;
         if (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes))
             return E_POINTER;
-        *out = nullptr;
+        if (!tt_poke_zero(out, bytes)) return E_POINTER;
     }
     tt::CallRefs refs;
     AddRef();
@@ -782,18 +793,24 @@ HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
     {
         tt::ScopedLock l(lock_);
         start = i_;
-        while (k < cap && i_ < v_->items.size()) { k++; i_++; }
+        UINT32 avail = i_ < v_->items.size() ? (UINT32)(v_->items.size() - i_) : 0;
+        k = cap < avail ? cap : avail;
     }
     for (UINT32 j = 0; j < k; j++) {
-        IInspectable *item = v_->items[start + j];
+        IInspectable *item = v_->items[(size_t)start + j];
         { tt::AppCall app; item->AddRef(); }
         refs.hold(item, [](void *p) { tt::com_release_safe(static_cast<IInspectable *>(p)); });
         if (!staged->push_back(item)) return E_OUTOFMEMORY;
     }
-    if (k && !tt_poke_copy(out, staged->buf.data(), (size_t)k * sizeof(*out))) return E_POINTER;
+    size_t k_bytes = (size_t)k * sizeof(*out);
+    if (k && (!tt_mem_writable(out, k_bytes) || !tt_poke_copy(out, staged->buf.data(), k_bytes))) return E_POINTER;
     if (!tt_poke(n, k)) {
-        if (k) tt_poke_zero(out, (size_t)k * sizeof(*out));
+        if (k) tt_poke_zero(out, k_bytes);
         return E_POINTER;
+    }
+    {
+        tt::ScopedLock l(lock_);
+        if (i_ == start) i_ = start + k;
     }
     for (size_t j = 0; j < staged->size(); j++) refs.give((*staged)[j]);
     return S_OK;
@@ -859,24 +876,38 @@ public:
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, HSTRING *out, UINT32 *n) override
     {
-        if (!out_ok(n)) return E_POINTER;
-        *n = 0;
+        if (!out_ok(n) || !tt_poke(n, (UINT32)0)) return E_POINTER;
         if (cap) {
             size_t bytes = 0;
             if (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes))
                 return E_POINTER;
-            memset(out, 0, bytes);
+            if (!tt_poke_zero(out, bytes)) return E_POINTER;
         }
         if (start > items.size()) return E_BOUNDS;
-        UINT32 k = 0;
-        for (; k < cap && start + k < items.size(); k++) {
-            HRESULT hr = u16_to_hstr(items[start + k], &out[k]);
+        size_t avail = items.size() - (size_t)start;
+        UINT32 count = (size_t)cap < avail ? cap : (UINT32)avail;
+        if (!count) return S_OK;
+        std::vector<HSTRING> staged;
+        if (!tt::try_vec_grow(staged, count)) return E_OUTOFMEMORY;
+        for (UINT32 k = 0; k < count; k++) {
+            HSTRING h = nullptr;
+            HRESULT hr = tt_hstring_create(items[(size_t)start + k].c_str(), &h);
             if (hr < 0) {
-                for (UINT32 j = 0; j < k; j++) { tt_hstring_delete(out[j]); out[j] = nullptr; }
+                for (HSTRING s : staged) tt_hstring_delete(s);
                 return hr;
             }
+            staged.push_back(h);
         }
-        *n = k;
+        size_t k_bytes = (size_t)count * sizeof(*out);
+        if (!tt_mem_writable(out, k_bytes) || !tt_poke_copy(out, staged.data(), k_bytes)) {
+            for (HSTRING s : staged) tt_hstring_delete(s);
+            return E_POINTER;
+        }
+        if (!tt_poke(n, count)) {
+            tt_poke_zero(out, k_bytes);
+            for (HSTRING s : staged) tt_hstring_delete(s);
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -920,32 +951,46 @@ HRESULT WINAPI StrIterator::MoveNext(BYTE *v)
 }
 HRESULT WINAPI StrIterator::GetMany(UINT32 cap, HSTRING *out, UINT32 *n)
 {
-    if (!out_ok(n)) return E_POINTER;
-    *n = 0;
+    if (!out_ok(n) || !tt_poke(n, (UINT32)0)) return E_POINTER;
     if (cap) {
         size_t bytes = 0;
         if (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes))
             return E_POINTER;
+        if (!tt_poke_zero(out, bytes)) return E_POINTER;
     }
-    std::vector<std::u16string> batch;
+    UINT32 start = 0, count = 0;
     {
         tt::ScopedLock l(lock_);
         UINT32 avail = i_ < v_->items.size() ? (UINT32)(v_->items.size() - i_) : 0;
-        UINT32 count = cap < avail ? cap : avail;
-        batch.reserve(count);
-        for (UINT32 k = 0; k < count; k++) batch.push_back(v_->items[i_ + k]);
-        i_ += count;
+        count = cap < avail ? cap : avail;
+        start = i_;
     }
-    std::vector<HSTRING> hs(batch.size(), nullptr);
-    for (size_t k = 0; k < batch.size(); k++) {
-        HRESULT hr = u16_to_hstr(batch[k], &hs[k]);
+    if (!count) return S_OK;
+    std::vector<HSTRING> hs;
+    if (!tt::try_vec_grow(hs, count)) return E_OUTOFMEMORY;
+    for (UINT32 k = 0; k < count; k++) {
+        HSTRING h = nullptr;
+        HRESULT hr = tt_hstring_create(v_->items[(size_t)start + k].c_str(), &h);
         if (hr < 0) {
-            for (size_t j = 0; j < k; j++) tt_hstring_delete(hs[j]);
+            for (HSTRING s : hs) tt_hstring_delete(s);
             return hr;
         }
+        hs.push_back(h);
     }
-    for (size_t k = 0; k < hs.size(); k++) out[k] = hs[k];
-    *n = (UINT32)hs.size();
+    size_t k_bytes = (size_t)count * sizeof(*out);
+    if (!tt_mem_writable(out, k_bytes) || !tt_poke_copy(out, hs.data(), k_bytes)) {
+        for (HSTRING s : hs) tt_hstring_delete(s);
+        return E_POINTER;
+    }
+    if (!tt_poke(n, count)) {
+        tt_poke_zero(out, k_bytes);
+        for (HSTRING s : hs) tt_hstring_delete(s);
+        return E_POINTER;
+    }
+    {
+        tt::ScopedLock l(lock_);
+        if (i_ == start) i_ = start + count;
+    }
     return S_OK;
 }
 
@@ -1912,10 +1957,16 @@ void on_network_status_change(void *)
     auto *copy = new (std::nothrow) std::vector<status_sink>();
     if (!copy) return;
     tt::UnwindUndo copy_undo(copy, [](void *p) { delete static_cast<std::vector<status_sink> *>(p); });
+    bool copied = false;
     {
         tt::ScopedLock l(status_lock);
-        *copy = status_sinks();
+        auto &sinks = status_sinks();
+        if (tt::try_vec_grow(*copy, sinks.size())) {
+            *copy = sinks;
+            copied = true;
+        }
     }
+    if (!copied) { copy_undo.end(); delete copy; return; }
     for (const auto &s : *copy) {
         status_delivery *d = new (std::nothrow) status_delivery{ s.handler, s.token, s.apt };
         if (!d) continue;
@@ -2127,11 +2178,17 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
             tt::ComBox<INetworkStatusChangedEventHandler> box = tt::ComBox<INetworkStatusChangedEventHandler>::retain(handler);
             if (!box) return E_OUTOFMEMORY;
             decltype(cookie->value) tok = 0;
+            bool added = false;
             {
                 tt::ScopedLock l(status_lock);
-                tok = next_status_token++;
-                status_sinks().push_back({ tok, std::move(box), apt });
+                auto &sinks = status_sinks();
+                if (tt::try_vec_grow(sinks, sinks.size() + 1)) {
+                    tok = next_status_token++;
+                    sinks.push_back({ tok, std::move(box), apt });
+                    added = true;
+                }
             }
+            if (!added) return E_OUTOFMEMORY;
             if (!tt_poke_copy(&cookie->value, &tok, sizeof(tok))) {
                 tt::ComBox<INetworkStatusChangedEventHandler> gone;
                 {
@@ -2220,10 +2277,10 @@ bool sockaddr_to_host_and_port(const void *sa, parsed_host &out, uint16_t *out_p
 {
     if (!sa || !tt_mem_readable(sa, sizeof(uint16_t))) return false;
     uint16_t fam = 0;
-    memcpy(&fam, sa, sizeof fam);
+    if (!tt_peek_copy(&fam, sa, sizeof fam)) return false;
     if (fam == 2 /* AF_INET */) {
-        if (!tt_mem_readable(sa, 16)) return false;
-        const uint8_t *b = (const uint8_t *)sa;
+        uint8_t b[16] = {};
+        if (!tt_mem_readable(sa, sizeof b) || !tt_peek_copy(b, sa, sizeof b)) return false;
         uint16_t port_be = 0;
         memcpy(&port_be, b + 2, 2);
         if (out_port) *out_port = ntohs(port_be);
@@ -2236,8 +2293,8 @@ bool sockaddr_to_host_and_port(const void *sa, parsed_host &out, uint16_t *out_p
         return true;
     }
     if (fam == 23 /* Windows AF_INET6 */ || fam == AF_INET6) {
-        if (!tt_mem_readable(sa, 28)) return false;
-        const uint8_t *b = (const uint8_t *)sa;
+        uint8_t b[28] = {};
+        if (!tt_mem_readable(sa, sizeof b) || !tt_peek_copy(b, sa, sizeof b)) return false;
         uint16_t port_be = 0;
         memcpy(&port_be, b + 2, 2);
         if (out_port) *out_port = ntohs(port_be);
@@ -2418,6 +2475,7 @@ static WINAPI HRESULT tt_TeredoExtAcquireTeredoConsumerHandle(DWORD consumerType
     uintptr_t h = 0;
     {
         tt::ScopedLock l(teredo_lock);
+        if (!tt::try_vec_grow(teredo_handles, teredo_handles.size() + 1)) return E_OUTOFMEMORY;
         h = next_teredo_handle++;
         if (!h) { h = 0x54455201u; next_teredo_handle = 0x54455202u; }
         teredo_handles.push_back(h);

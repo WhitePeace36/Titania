@@ -19,6 +19,8 @@
 #include "com.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/unwind_undo.h"
 #include "util/try_alloc.h"
 #include "util/stack_room.h"
@@ -130,6 +132,10 @@ struct CbHolder {
     uint32_t refs;
 };
 
+struct DebugClientObj;
+static ULONG obj_addref(DebugClientObj *o);
+static ULONG obj_release(DebugClientObj *o);
+
 struct DebugClientObj {
     IfaceStub client_iface;
     IfaceStub dataspaces_iface;
@@ -139,6 +145,8 @@ struct DebugClientObj {
     IfaceStub sysobj_iface;
 
     LONG ref = 1;
+    ULONG AddRef() { return obj_addref(this); }
+    ULONG Release() { return obj_release(this); }
     pthread_mutex_t sym_lock = PTHREAD_MUTEX_INITIALIZER; /* always acquired BEFORE lock */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     ~DebugClientObj() { pthread_mutex_destroy(&lock); pthread_mutex_destroy(&sym_lock); }
@@ -196,17 +204,24 @@ static void com_release(IUnknown_Obj *&p)
     if (p) {
         IUnknown_Obj *t = p;
         p = nullptr;
-        if (tt_probe_com_iface(t, 3, true)) {
+        if (tt_probe_com_slots(t, { 2 }, false)) {
             tt::AppCall app;
             t->lpVtbl->Release(t);
         }
     }
 }
-static void com_addref(IUnknown_Obj *p)
+static bool com_addref(IUnknown_Obj *p)
 {
-    if (p && tt_probe_com_iface(p, 3, true)) {
-        tt::AppCall app;
-        p->lpVtbl->AddRef(p);
+    if (!p || !tt_probe_com_slots(p, { 1 }, false)) return false;
+    tt::AppCall app;
+    p->lpVtbl->AddRef(p);
+    return true;
+}
+static void com_release_undo(void *p)
+{
+    if (p && !tt_unwind_ending) {
+        IUnknown_Obj *t = (IUnknown_Obj *)p;
+        com_release(t);
     }
 }
 static void cb_holder_release(CbHolder *&h)
@@ -219,7 +234,13 @@ static void cb_holder_release(CbHolder *&h)
         com_release(p);
     }
 }
-static void cb_holder_undo(void *p) { CbHolder *h = (CbHolder *)p; cb_holder_release(h); }
+static void cb_holder_undo(void *p)
+{
+    if (p && !tt_unwind_ending) {
+        CbHolder *h = (CbHolder *)p;
+        cb_holder_release(h);
+    }
+}
 
 /* ABI-exact E_NOTIMPL thunks for i386 (__stdcall stack cleanup) and x64 (ms_abi) */
 static WINAPI HRESULT ni_1(DWORD) { return E_NOTIMPL; }
@@ -709,21 +730,26 @@ static HRESULT dc_get_cb(DebugClientObj *o, CbHolder *DebugClientObj::*slot, voi
     }
     tt::UnwindUndo undo_h(h, cb_holder_undo);
     IUnknown_Obj *cur = h ? h->ptr : nullptr;
-    com_addref(cur);
+    bool added = cur ? com_addref(cur) : false;
+    tt::UnwindUndo undo_cur(added ? cur : nullptr, com_release_undo);
     undo_h.end();
     cb_holder_release(h);
     if (!tt_poke_copy(cb, &cur, sizeof cur)) {
-        com_release(cur);
+        undo_cur.end();
+        if (added) com_release(cur);
         return E_POINTER;
     }
+    undo_cur.end();
     return S_OK;
 }
 static HRESULT dc_set_cb(DebugClientObj *o, CbHolder *DebugClientObj::*slot, void *cb)
 {
     IUnknown_Obj *p = (IUnknown_Obj *)cb;
+    if (p && !tt_probe_com_slots(p, {}, true)) return E_INVALIDARG;
+    tt::SelfPin<DebugClientObj> pin(o);
     CbHolder *nh = nullptr;
     if (p) {
-        com_addref(p);
+        if (!com_addref(p)) return E_INVALIDARG;
         nh = new (std::nothrow) CbHolder{ p, 1 };
         if (!nh) { com_release(p); return E_OUTOFMEMORY; }
     }
@@ -774,20 +800,26 @@ static WINAPI HRESULT dc_GetOtherOutputMask(void *s, void *client, ULONG *mask)
 {
     (void)s;
     if (!mask || !tt_mem_writable(mask, sizeof *mask)) return E_INVALIDARG;
-    if (!client || !tt_probe_com_iface(client, 36, true)) return E_INVALIDARG;
+    if (!client || !tt_probe_com_slots(client, { 35 }, true)) return E_INVALIDARG;
     typedef HRESULT (WINAPI *get_mask_t)(void *, ULONG *);
-    auto *vtbl = *(const void *const **)client;
-    auto fn = (get_mask_t)vtbl[35];
+    const void *const *vtbl = nullptr;
+    get_mask_t fn = nullptr;
+    if (!tt_peek_copy(&vtbl, client, sizeof vtbl) || !vtbl ||
+        !tt_peek_copy(&fn, vtbl + 35, sizeof fn) || !tt_code_callable((const void *)fn))
+        return E_INVALIDARG;
     tt::AppCall app;
     return fn(client, mask);
 }
 static WINAPI HRESULT dc_SetOtherOutputMask(void *s, void *client, ULONG mask)
 {
     (void)s;
-    if (!client || !tt_probe_com_iface(client, 37, true)) return E_INVALIDARG;
+    if (!client || !tt_probe_com_slots(client, { 36 }, true)) return E_INVALIDARG;
     typedef HRESULT (WINAPI *set_mask_t)(void *, ULONG);
-    auto *vtbl = *(const void *const **)client;
-    auto fn = (set_mask_t)vtbl[36];
+    const void *const *vtbl = nullptr;
+    set_mask_t fn = nullptr;
+    if (!tt_peek_copy(&vtbl, client, sizeof vtbl) || !vtbl ||
+        !tt_peek_copy(&fn, vtbl + 36, sizeof fn) || !tt_code_callable((const void *)fn))
+        return E_INVALIDARG;
     tt::AppCall app;
     return fn(client, mask);
 }

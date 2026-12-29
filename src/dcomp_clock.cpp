@@ -10,7 +10,10 @@
 #include "module_lookup.h"
 #include "user.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <algorithm>
+#include <vector>
 
 void tt_display_primary_luid(DWORD *low, LONG *high);   /* display.cpp */
 #include <string.h>
@@ -48,7 +51,11 @@ TargetId target_of(int mon)
     return { low, high, low, high, (UINT)mon, (UINT)mon, (UINT)mon + 1 };
 }
 /* every frame: no system call (H9P-8) */
-template <class T> bool out_ok(T *p, size_t n = 1) { return p && tt_probe_write(p, n * sizeof *p); }
+template <class T> bool out_ok(T *p, size_t n = 1)
+{
+    size_t bytes = 0;
+    return p && tt::checked_mul(n, sizeof *p, &bytes) && tt_probe_write(p, bytes);
+}
 }
 
 /* the next tick (count), one of the handles (its index), WAIT_TIMEOUT, or the NTSTATUS of a wait that failed */
@@ -93,8 +100,7 @@ static WINAPI HRESULT tt_DCompositionGetFrameId(int type, uint64_t *id)
 {
     if (type < 0 || type > 2 || !out_ok(id)) return E_INVALIDARG;
     uint64_t begun = frame_now(tt_vblank_now()).id, r = type && begun ? begun - 1 : begun;
-    memcpy(id, &r, sizeof r);
-    return S_OK;
+    return tt_poke_copy(id, &r, sizeof r) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_DCompositionGetStatistics(uint64_t id, FrameStats *stats, UINT n, TargetId *targets, UINT *total)
@@ -106,10 +112,22 @@ static WINAPI HRESULT tt_DCompositionGetStatistics(uint64_t id, FrameStats *stat
     const int64_t bias = tt_suspend_bias_ns_at(now);
     const UINT64 start = (UINT64)(f.start + bias) / 100, period = (UINT64)f.period / 100;
     FrameStats s = { start, start + period, period };
-    memcpy(stats, &s, sizeof s);
-    TargetId t = fill ? target_of(0) : TargetId{};
-    for (UINT i = 0; i < fill; i++) { t.source = t.target = i; t.unique = i + 1; memcpy(targets + i, &t, sizeof t); }
-    if (total) memcpy(total, &mons, sizeof mons);
+    if (!tt_poke_copy(stats, &s, sizeof s)) return E_INVALIDARG;
+    if (fill) {
+        TargetId stack_t[16];
+        std::vector<TargetId> heap_t;
+        TargetId *dst_t = stack_t;
+        if (fill > 16) {
+            if (!tt::try_vec_grow(heap_t, fill)) return E_OUTOFMEMORY;
+            heap_t.resize(fill);
+            dst_t = heap_t.data();
+        }
+        TargetId t = target_of(0);
+        for (UINT i = 0; i < fill; i++) { t.source = t.target = i; t.unique = i + 1; dst_t[i] = t; }
+        size_t t_bytes = (size_t)fill * sizeof(TargetId);
+        if (!tt_mem_writable(targets, t_bytes) || !tt_poke_copy(targets, dst_t, t_bytes)) return E_INVALIDARG;
+    }
+    if (total && !tt_poke_copy(total, &mons, sizeof mons)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -119,8 +137,8 @@ static WINAPI HRESULT tt_DCompositionGetTargetStatistics(uint64_t id, const Targ
     const int64_t now = tt_vblank_now();
     Frame f;
     TargetId t;
-    if (!tt_probe_read(target, sizeof t) || !out_ok(stats) || !frame_of(id, now, f)) return E_INVALIDARG;
-    memcpy(&t, target, sizeof t);
+    if (!target || !tt_probe_read(target, sizeof t) || !tt_peek_copy(&t, target, sizeof t) ||
+        !out_ok(stats) || !frame_of(id, now, f)) return E_INVALIDARG;
     if (t.source >= (UINT)std::max(tt_wl_monitor_count(), 1)) return E_INVALIDARG;
     const TargetId known = target_of((int)t.source);
     if (memcmp(&t, &known, sizeof t)) return E_INVALIDARG;
@@ -135,8 +153,7 @@ static WINAPI HRESULT tt_DCompositionGetTargetStatistics(uint64_t id, const Targ
         s.presented = { (UINT)id, (UINT)(v.count + 1), (UINT)(v.count + 1), 0, s.present_time };
         s.completed = s.presented;
     }
-    memcpy(stats, &s, sizeof s);
-    return S_OK;
+    return tt_poke_copy(stats, &s, sizeof s) ? S_OK : E_INVALIDARG;
 }
 
 TT_EXPORTS("dcomp", dcomp_clock,

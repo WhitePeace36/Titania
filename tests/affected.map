@@ -21545,3 +21545,8 @@ src/crypt_sip.cpp                     ^test_h40_p1_sus_sip_iph_1440\b
 src/iphlpapi.cpp                      ^test_h40_p1_sus_sip_iph_1440\b
 src/util/flock_ns.h                   ^test_h40_p1_sus_sip_iph_1440\b
 tests/test_h40_p1_sus_sip_iph_1440.c  ^test_h40_p1_sus_sip_iph_1440\b
+# test_h41_p0_dbg_wnet_dc_1440: Hunt-41 H41-MEM-03 dbgeng, H41-MEM-02 winrt_net, H41-RND-04 dcomp_clock
+src/dbgeng.cpp                        ^test_h41_p0_dbg_wnet_dc_1440\b
+src/winrt_net.cpp                     ^test_h41_p0_dbg_wnet_dc_1440\b
+src/dcomp_clock.cpp                   ^test_h41_p0_dbg_wnet_dc_1440\b
+tests/test_h41_p0_dbg_wnet_dc_1440.c  ^test_h41_p0_dbg_wnet_dc_1440\b
