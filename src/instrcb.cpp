@@ -548,13 +548,13 @@ extern void *tt_ntdll_export(const char *name);   /* debugapi.cpp */
 extern void tt_capture_fp_context32(CONTEXT *ctx);   /* seh32.cpp */
 /* User APCs of a 32-bit program, as Windows delivers them (exception.c:2286-2404): KiUserApcDispatcher is entered with this at esp,
  * calls the routine and goes on with NtContinue(&ctx, alertable), which comes back to tt_instr_apc_call. */
-struct apc_frame { void *fn; ULONG_PTR a[3]; ULONG alertable; CONTEXT ctx; LONG ex[8]; /* CONTEXT_EX */ };
 struct apc_cb_data { ULONG_PTR Parameter; CONTEXT *ContextRecord; ULONG_PTR Reserved0, Reserved1; };   /* QUEUE_USER_APC_CALLBACK_DATA_CONTEXT */
-static_assert(sizeof(apc_frame) == 0x300 && offsetof(apc_frame, alertable) == 0x10 && offsetof(apc_frame, ctx) == 0x14, "the assembly below");
+struct apc_frame { void *fn; ULONG_PTR a[3]; ULONG alertable; CONTEXT ctx; LONG ex[8]; /* CONTEXT_EX */ apc_cb_data cb_data; };
+static_assert(sizeof(apc_frame) == 0x310 && offsetof(apc_frame, alertable) == 0x10 && offsetof(apc_frame, ctx) == 0x14, "the assembly below");
 extern "C" {
 extern __attribute__((visibility("hidden"))) char tt_KiUserApcDispatcher[], tt_instr_apc_resume[];
 /* true: the next queued one may follow (the alertable flag that NtContinue got, seh32.cpp) */
-__attribute__((visibility("hidden"))) bool tt_instr_apc_call(void *entry, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, apc_cb_data *d, uintptr_t guest_esp);
+__attribute__((visibility("hidden"))) bool tt_instr_apc_call(void *entry, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG has_data, uintptr_t guest_esp);
 /* r: tt_instr_apc_call's frame, edi, esi, ebx, ebp, return address and arguments */
 __attribute__((visibility("hidden"), used)) void tt_instr_apc_setup(apc_frame *f, const DWORD *r)
 {
@@ -573,7 +573,9 @@ __attribute__((visibility("hidden"), used)) void tt_instr_apc_setup(apc_frame *f
     memcpy(f->ex, ex, sizeof ex);
     f->fn = (void *)(uintptr_t)r[6]; memcpy(f->a, r + 7, sizeof f->a);
     f->alertable = 1;
-    if (r[10]) ((apc_cb_data *)(uintptr_t)r[10])->ContextRecord = &c;
+    /* Keep APC_CALLBACK_DATA inside the relocated guest-stack apc_frame so non-LAA i386 never sees >2 GiB SYSSTACK. */
+    f->cb_data = { f->a[1], &c, 0, 0 };
+    if (r[10]) f->a[1] = (ULONG_PTR)&f->cb_data;
 }
 /* through ntdll's export: a hook on NtContinue sees it, as Windows' dispatcher calls ZwContinue */
 __attribute__((visibility("hidden"), used)) void tt_instr_apc_continue(CONTEXT *ctx, ULONG alertable)
@@ -601,11 +603,11 @@ __asm__(".pushsection .text\n"
         "    movl 32(%ebp), %edx\n"         /* guest_esp (when running on SYSSTACK, place apc_frame on guest stack) */
         "    testl %edx, %edx\n"
         "    jnz 1f\n"
-        "    subl $0x300, %esp\n"
+        "    subl $0x310, %esp\n"
         "    andl $-16, %esp\n"
         "    movl %esp, %edx\n"
         "    jmp 2f\n"
-        "1:  subl $0x300, %edx\n"
+        "1:  subl $0x310, %edx\n"
         "    andl $-16, %edx\n"
         "2:  andl $-16, %esp\n"
         "    subl $8, %esp\n"
@@ -683,8 +685,7 @@ bool tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
     ULONG_PTR a1 = arg, a2 = 0, a3 = 0;
     ULONG flags = 0;
     tt_apc3_unwrap(fn, arg, &real, &a1, &a2, &a3, &flags);
-    apc_cb_data d = { a2, nullptr, 0, 0 };
-    const bool data = flags & 0x00010000u;
+    const bool data = (flags & 0x00010000u) != 0;
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
     uintptr_t prev_cur = 0, lowered_cur = 0, guest_esp = 0;
     const uintptr_t prev_wow_ebp = tt_wow64_last_ebp;
@@ -700,7 +701,7 @@ bool tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
                 guest_esp = gsp;
         }
     }
-    bool r = tt_instr_apc_call(kuad, real, a1, data ? (ULONG_PTR)&d : a2, a3, data ? &d : nullptr, guest_esp);
+    bool r = tt_instr_apc_call(kuad, real, a1, a2, a3, data ? 1u : 0u, guest_esp);
     tt_wow64_last_ebp = prev_wow_ebp;
     if (prev_cur) tt_syscall_stack_restore(prev_cur, lowered_cur);
     return r;

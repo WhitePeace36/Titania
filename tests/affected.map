@@ -21603,3 +21603,10 @@ src/rtl_sync.cpp                      ^test_h41_p1_rtl_xml_mshe_1440\b
 src/xmllite.cpp                       ^test_h41_p1_rtl_xml_mshe_1440\b
 src/mshtml_events.cpp                 ^test_h41_p1_rtl_xml_mshe_1440\b
 tests/test_h41_p1_rtl_xml_mshe_1440.c ^test_h41_p1_rtl_xml_mshe_1440\b
+
+# test_h42_p1_iwa_nt_csr_1440: Hunt 42 P1 instrcb/ntdll_prof_enclave/ntdll_csr/ntdll_ktm_syscalls
+src/instrcb.cpp                       ^test_h42_p1_iwa_nt_csr_1440\b
+src/ntdll_prof_enclave.cpp            ^test_h42_p1_iwa_nt_csr_1440\b
+src/ntdll_csr.cpp                     ^test_h42_p1_iwa_nt_csr_1440\b
+src/ntdll_ktm_syscalls.cpp            ^test_h42_p1_iwa_nt_csr_1440\b
+tests/test_h42_p1_iwa_nt_csr_1440.c   ^test_h42_p1_iwa_nt_csr_1440\b

@@ -224,9 +224,9 @@ inline bool probe_opt_retlen(ULONG *ret_len, NTSTATUS *st)
     return wr(ret_len, sizeof(ULONG), sizeof(ULONG), st);
 }
 
-inline void write_opt_retlen(ULONG *ret_len, ULONG v)
+inline bool write_opt_retlen(ULONG *ret_len, ULONG v)
 {
-    if (ret_len) (void)tt_probe_poke_copy(ret_len, &v, sizeof v);
+    return !ret_len || tt_probe_poke_copy(ret_len, &v, sizeof v);
 }
 
 inline bool read_guid(const tt_ktm::KtmGuid *p, tt_ktm::KtmGuid &out, NTSTATUS *st)
@@ -1486,14 +1486,26 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle,
     if (!probe_opt_retlen(ret_len, &st)) return st;
     if (info_len > 0 && !wr(info, info_len, sizeof(ULONG), &st)) return st;
 
+    ULONG fixed_need = 0;
+    switch (info_class) {
+    case 0: fixed_need = sizeof(TRANSACTIONMANAGER_BASIC_INFORMATION_); break;
+    case 1: fixed_need = sizeof(TRANSACTIONMANAGER_LOG_INFORMATION_); break;
+    case 2: break;
+    case 3: break;
+    case 4: fixed_need = sizeof(TRANSACTIONMANAGER_RECOVERY_INFORMATION_); break;
+    case 5: fixed_need = sizeof(TRANSACTIONMANAGER_OLDEST_INFORMATION_); break;
+    default: return ST_INVALID_INFO_CLASS;
+    }
+    if (fixed_need && info_len < fixed_need) {
+        if (!write_opt_retlen(ret_len, fixed_need)) return ST_ACCESS_VIOLATION;
+        return ST_BUFFER_TOO_SMALL;
+    }
+
     tt_ktm::KtmRef<tt_ktm::tm_state> m;
     if (NTSTATUS hst = ref_tm(tm_handle, tt_ktm::TM_QUERY_INFORMATION, m)) return hst;
 
     switch (info_class) {
     case 0: { /* TransactionManagerBasicInformation */
-        ULONG need = sizeof(TRANSACTIONMANAGER_BASIC_INFORMATION_);
-        write_opt_retlen(ret_len, need);
-        if (info_len < need) return ST_BUFFER_TOO_SMALL;
         TRANSACTIONMANAGER_BASIC_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
@@ -1501,20 +1513,19 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle,
             out.TmIdentity = m->id;
             out.VirtualClock = m->vclock;
         }
-        memcpy(info, &out, sizeof out);
+        if (!tt_probe_poke_copy(info, &out, sizeof out)) return ST_ACCESS_VIOLATION;
+        if (!write_opt_retlen(ret_len, fixed_need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case 1: { /* TransactionManagerLogInformation */
-        ULONG need = sizeof(TRANSACTIONMANAGER_LOG_INFORMATION_);
-        write_opt_retlen(ret_len, need);
-        if (info_len < need) return ST_BUFFER_TOO_SMALL;
         TRANSACTIONMANAGER_LOG_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
             tt::ScopedLock lk(reg.mu);
             out.LogIdentity = m->log_id;
         }
-        memcpy(info, &out, sizeof out);
+        if (!tt_probe_poke_copy(info, &out, sizeof out)) return ST_ACCESS_VIOLATION;
+        if (!write_opt_retlen(ret_len, fixed_need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case 2: { /* TransactionManagerLogPathInformation */
@@ -1522,41 +1533,43 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle,
         {
             auto &reg = tt_ktm::ktm_reg();
             tt::ScopedLock lk(reg.mu);
-            path = m->log_name;
+            if (!tt::try_str_reserve(path, m->log_name.size())) return ST_NO_MEMORY;
+            path.assign(m->log_name.data(), m->log_name.size());
         }
         ULONG path_bytes = (ULONG)(path.size() * sizeof(WCHAR));
         ULONG need = (ULONG)sizeof(ULONG) + path_bytes;
-        write_opt_retlen(ret_len, need);
-        if (info_len < need) return ST_BUFFER_TOO_SMALL;
-        memcpy(info, &path_bytes, sizeof path_bytes);
-        if (path_bytes) memcpy((BYTE *)info + sizeof(ULONG), path.data(), path_bytes);
-        if (info_len >= need + sizeof(WCHAR)) {
-            WCHAR nul = 0;
-            memcpy((BYTE *)info + need, &nul, sizeof nul);
+        if (info_len < need) {
+            if (!write_opt_retlen(ret_len, need)) return ST_ACCESS_VIOLATION;
+            return ST_BUFFER_TOO_SMALL;
         }
+        const bool add_nul = info_len >= need + sizeof(WCHAR);
+        const size_t total_wr = add_nul ? (size_t)need + sizeof(WCHAR) : (size_t)need;
+        if (!tt_mem_writable_ms(info, total_wr)) return ST_ACCESS_VIOLATION;
+        if (!tt_probe_poke_copy(info, &path_bytes, sizeof path_bytes)) return ST_ACCESS_VIOLATION;
+        if (path_bytes && !tt_probe_poke_copy((BYTE *)info + sizeof(ULONG), path.data(), path_bytes)) return ST_ACCESS_VIOLATION;
+        if (add_nul) {
+            WCHAR nul = 0;
+            if (!tt_probe_poke_copy((BYTE *)info + need, &nul, sizeof nul)) return ST_ACCESS_VIOLATION;
+        }
+        if (!write_opt_retlen(ret_len, need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case 3: { /* TransactionManagerOnlineProbeInformation */
-        write_opt_retlen(ret_len, 0);
+        if (!write_opt_retlen(ret_len, 0)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case 4: { /* TransactionManagerRecoveryInformation */
-        ULONG need = sizeof(TRANSACTIONMANAGER_RECOVERY_INFORMATION_);
-        write_opt_retlen(ret_len, need);
-        if (info_len < need) return ST_BUFFER_TOO_SMALL;
         TRANSACTIONMANAGER_RECOVERY_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
             tt::ScopedLock lk(reg.mu);
             out.LastRecoveredLsn = m->last_recovered_lsn;
         }
-        memcpy(info, &out, sizeof out);
+        if (!tt_probe_poke_copy(info, &out, sizeof out)) return ST_ACCESS_VIOLATION;
+        if (!write_opt_retlen(ret_len, fixed_need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case 5: { /* TransactionManagerOldestTransactionInformation */
-        ULONG need = sizeof(TRANSACTIONMANAGER_OLDEST_INFORMATION_);
-        write_opt_retlen(ret_len, need);
-        if (info_len < need) return ST_BUFFER_TOO_SMALL;
         TRANSACTIONMANAGER_OLDEST_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
@@ -1573,7 +1586,8 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle,
                 }
             }
         }
-        memcpy(info, &out, sizeof out);
+        if (!tt_probe_poke_copy(info, &out, sizeof out)) return ST_ACCESS_VIOLATION;
+        if (!write_opt_retlen(ret_len, fixed_need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     default:
@@ -1587,24 +1601,27 @@ static WINAPI NTSTATUS tt_NtSetInformationTransactionManager(HANDLE tm_handle, U
     NTSTATUS st = 0;
     if (info_len > 0 && !rd(info, info_len, sizeof(ULONG), &st)) return st;
 
-    tt_ktm::KtmRef<tt_ktm::tm_state> m;
-    if (NTSTATUS hst = ref_tm(tm_handle, tt_ktm::TM_SET_INFORMATION, m)) return hst;
-
+    TRANSACTIONMANAGER_RECOVERY_INFORMATION_ in{};
     switch (info_class) {
     case 3: /* TransactionManagerOnlineProbeInformation */
-        return ST_OK;
-    case 4: { /* TransactionManagerRecoveryInformation */
+        break;
+    case 4: /* TransactionManagerRecoveryInformation */
         if (info_len < sizeof(TRANSACTIONMANAGER_RECOVERY_INFORMATION_)) return ST_INFO_LENGTH_MISMATCH;
-        TRANSACTIONMANAGER_RECOVERY_INFORMATION_ in{};
-        memcpy(&in, info, sizeof in);
-        auto &reg = tt_ktm::ktm_reg();
-        tt::ScopedLock lk(reg.mu);
-        m->last_recovered_lsn = in.LastRecoveredLsn;
-        return ST_OK;
-    }
+        if (!tt_probe_peek_copy(&in, info, sizeof in)) return ST_ACCESS_VIOLATION;
+        break;
     default:
         return ST_INVALID_INFO_CLASS;
     }
+
+    tt_ktm::KtmRef<tt_ktm::tm_state> m;
+    if (NTSTATUS hst = ref_tm(tm_handle, tt_ktm::TM_SET_INFORMATION, m)) return hst;
+
+    if (info_class == 4u) {
+        auto &reg = tt_ktm::ktm_reg();
+        tt::ScopedLock lk(reg.mu);
+        m->last_recovered_lsn = in.LastRecoveredLsn;
+    }
+    return ST_OK;
 }
 
 static WINAPI NTSTATUS tt_NtRecoverTransactionManager(HANDLE tm_handle)
@@ -1709,7 +1726,7 @@ static WINAPI NTSTATUS tt_NtEnumerateTransactionObject(HANDLE root_handle, ULONG
     }
 
     KTMOBJECT_CURSOR_HDR_ hdr{};
-    memcpy(&hdr, cursor_buf, sizeof hdr);
+    if (!tt_probe_peek_copy(&hdr, cursor_buf, sizeof hdr)) return ST_ACCESS_VIOLATION;
     bool first_query = tt_ktm::guid_is_zero(hdr.LastQuery);
 
     std::vector<tt_ktm::KtmGuid> matching;
@@ -1723,6 +1740,7 @@ static WINAPI NTSTATUS tt_NtEnumerateTransactionObject(HANDLE root_handle, ULONG
                 auto *t = (tt_ktm::tx_state *)o->u.custom.data;
                 if (!t) continue;
                 if (has_tm_filter && (!t->has_tm || !tt_ktm::guid_eq(t->tm_id, filter_tm))) continue;
+                if (!tt::try_vec_grow(matching, matching.size() + 1u)) return ST_NO_MEMORY;
                 matching.push_back(t->id);
             }
         } else if (query_type == 1u) {
@@ -1730,7 +1748,10 @@ static WINAPI NTSTATUS tt_NtEnumerateTransactionObject(HANDLE root_handle, ULONG
                 tt_object *o = kv.second;
                 if (__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) <= 0) continue;
                 auto *m = (tt_ktm::tm_state *)o->u.custom.data;
-                if (m) matching.push_back(m->id);
+                if (m) {
+                    if (!tt::try_vec_grow(matching, matching.size() + 1u)) return ST_NO_MEMORY;
+                    matching.push_back(m->id);
+                }
             }
         } else if (query_type == 2u) {
             for (auto &kv : reg.rms) {
@@ -1739,6 +1760,7 @@ static WINAPI NTSTATUS tt_NtEnumerateTransactionObject(HANDLE root_handle, ULONG
                 auto *r = (tt_ktm::rm_state *)o->u.custom.data;
                 if (!r) continue;
                 if (has_tm_filter && !tt_ktm::guid_eq(r->tm_id, filter_tm)) continue;
+                if (!tt::try_vec_grow(matching, matching.size() + 1u)) return ST_NO_MEMORY;
                 matching.push_back(r->id);
             }
         } else {
@@ -1749,6 +1771,7 @@ static WINAPI NTSTATUS tt_NtEnumerateTransactionObject(HANDLE root_handle, ULONG
                 if (!e) continue;
                 if (has_rm_filter && !tt_ktm::guid_eq(e->rm_id, filter_rm)) continue;
                 if (has_tx_filter && !tt_ktm::guid_eq(e->tx_id, filter_tx)) continue;
+                if (!tt::try_vec_grow(matching, matching.size() + 1u)) return ST_NO_MEMORY;
                 matching.push_back(e->id);
             }
         }
@@ -1761,18 +1784,17 @@ static WINAPI NTSTATUS tt_NtEnumerateTransactionObject(HANDLE root_handle, ULONG
             start++;
     }
     ULONG cap = (cursor_len - (ULONG)sizeof(KTMOBJECT_CURSOR_HDR_)) / (ULONG)sizeof(tt_ktm::KtmGuid);
-    ULONG count = 0;
-    BYTE *dst = (BYTE *)cursor_buf + sizeof(KTMOBJECT_CURSOR_HDR_);
-    while (start < matching.size() && count < cap) {
-        memcpy(dst + count * sizeof(tt_ktm::KtmGuid), &matching[start], sizeof(tt_ktm::KtmGuid));
-        hdr.LastQuery = matching[start];
-        start++;
-        count++;
-    }
+    size_t avail = matching.size() > start ? matching.size() - start : 0;
+    ULONG count = (ULONG)(avail < (size_t)cap ? avail : (size_t)cap);
+    if (count > 0) hdr.LastQuery = matching[start + count - 1u];
     hdr.ObjectIdCount = count;
-    memcpy(cursor_buf, &hdr, sizeof hdr);
     ULONG out_bytes = (ULONG)(sizeof(KTMOBJECT_CURSOR_HDR_) + count * sizeof(tt_ktm::KtmGuid));
-    write_opt_retlen(ret_len, out_bytes);
+    if (!tt_mem_writable_ms(cursor_buf, out_bytes)) return ST_ACCESS_VIOLATION;
+    if (!tt_probe_poke_copy(cursor_buf, &hdr, sizeof hdr)) return ST_ACCESS_VIOLATION;
+    if (count > 0 && !tt_probe_poke_copy((BYTE *)cursor_buf + sizeof(KTMOBJECT_CURSOR_HDR_),
+                                         &matching[start], count * sizeof(tt_ktm::KtmGuid)))
+        return ST_ACCESS_VIOLATION;
+    if (!write_opt_retlen(ret_len, out_bytes)) return ST_ACCESS_VIOLATION;
     return count > 0 ? ST_OK : ST_NO_MORE_ENTRIES;
 }
 
@@ -1874,12 +1896,11 @@ static WINAPI NTSTATUS tt_NtQueryInformationResourceManager(HANDLE rm_handle, UL
     NTSTATUS st = 0;
     if (!probe_opt_retlen(ret_len, &st)) return st;
     if (info_len > 0 && !wr(info, info_len, sizeof(ULONG), &st)) return st;
+    if (info_class != 0u /* ResourceManagerBasicInformation */)
+        return ST_INVALID_INFO_CLASS;
 
     tt_ktm::KtmRef<tt_ktm::rm_state> r;
     if (NTSTATUS hst = ref_rm(rm_handle, tt_ktm::RM_QUERY_INFORMATION, r)) return hst;
-
-    if (info_class != 0u /* ResourceManagerBasicInformation */)
-        return ST_INVALID_INFO_CLASS;
 
     tt_ktm::KtmGuid gid{};
     std::u16string desc;
@@ -1887,20 +1908,27 @@ static WINAPI NTSTATUS tt_NtQueryInformationResourceManager(HANDLE rm_handle, UL
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
         gid = r->id;
-        desc = r->desc;
+        if (!tt::try_str_reserve(desc, r->desc.size())) return ST_NO_MEMORY;
+        desc.assign(r->desc.data(), r->desc.size());
     }
     ULONG desc_bytes = (ULONG)(desc.size() * sizeof(WCHAR));
     ULONG need = (ULONG)sizeof(RESOURCEMANAGER_BASIC_HEADER_) + desc_bytes;
-    write_opt_retlen(ret_len, need);
-    if (info_len < need) return ST_BUFFER_TOO_SMALL;
-
-    RESOURCEMANAGER_BASIC_HEADER_ hdr{ gid, desc_bytes };
-    memcpy(info, &hdr, sizeof hdr);
-    if (desc_bytes) memcpy((BYTE *)info + sizeof hdr, desc.data(), desc_bytes);
-    if (info_len >= need + sizeof(WCHAR)) {
-        WCHAR nul = 0;
-        memcpy((BYTE *)info + need, &nul, sizeof nul);
+    if (info_len < need) {
+        if (!write_opt_retlen(ret_len, need)) return ST_ACCESS_VIOLATION;
+        return ST_BUFFER_TOO_SMALL;
     }
+
+    const bool add_nul = info_len >= need + sizeof(WCHAR);
+    const size_t total_wr = add_nul ? (size_t)need + sizeof(WCHAR) : (size_t)need;
+    if (!tt_mem_writable_ms(info, total_wr)) return ST_ACCESS_VIOLATION;
+    RESOURCEMANAGER_BASIC_HEADER_ hdr{ gid, desc_bytes };
+    if (!tt_probe_poke_copy(info, &hdr, sizeof hdr)) return ST_ACCESS_VIOLATION;
+    if (desc_bytes && !tt_probe_poke_copy((BYTE *)info + sizeof hdr, desc.data(), desc_bytes)) return ST_ACCESS_VIOLATION;
+    if (add_nul) {
+        WCHAR nul = 0;
+        if (!tt_probe_poke_copy((BYTE *)info + need, &nul, sizeof nul)) return ST_ACCESS_VIOLATION;
+    }
+    if (!write_opt_retlen(ret_len, need)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -1909,17 +1937,17 @@ static WINAPI NTSTATUS tt_NtSetInformationResourceManager(HANDLE rm_handle, ULON
 {
     NTSTATUS st = 0;
     if (info_len > 0 && !rd(info, info_len, sizeof(ULONG), &st)) return st;
-
-    tt_ktm::KtmRef<tt_ktm::rm_state> r;
-    if (NTSTATUS hst = ref_rm(rm_handle, tt_ktm::RM_SET_INFORMATION, r)) return hst;
-
     if (info_class != 1u /* ResourceManagerCompletionInformation */)
         return ST_INVALID_INFO_CLASS;
     if (info_len != sizeof(RESOURCEMANAGER_COMPLETION_INFORMATION_))
         return ST_INFO_LENGTH_MISMATCH;
 
     RESOURCEMANAGER_COMPLETION_INFORMATION_ in{};
-    memcpy(&in, info, sizeof in);
+    if (!tt_probe_peek_copy(&in, info, sizeof in)) return ST_ACCESS_VIOLATION;
+
+    tt_ktm::KtmRef<tt_ktm::rm_state> r;
+    if (NTSTATUS hst = ref_rm(rm_handle, tt_ktm::RM_SET_INFORMATION, r)) return hst;
+
     tt::Ref iocp_ref;
     DWORD iocp_rights = 0;
     if (NTSTATUS ist = tt_nt_ref_rights(in.IoCompletionPortHandle, TT_OBJ_IOCP, iocp_ref, &iocp_rights))
@@ -2228,14 +2256,24 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG 
     if (!probe_opt_retlen(ret_len, &st)) return st;
     if (info_len > 0 && !wr(info, info_len, sizeof(ULONG), &st)) return st;
 
+    ULONG fixed_need = 0;
+    switch (info_class) {
+    case 0: fixed_need = sizeof(TRANSACTION_BASIC_INFORMATION_); break;
+    case 1: break;
+    case 2: break;
+    case 3: fixed_need = sizeof(TRANSACTION_ENLISTMENT_PAIR_); break;
+    default: return ST_INVALID_INFO_CLASS;
+    }
+    if (fixed_need && info_len < fixed_need) {
+        if (!write_opt_retlen(ret_len, fixed_need)) return ST_ACCESS_VIOLATION;
+        return ST_BUFFER_TOO_SMALL;
+    }
+
     tt_ktm::KtmRef<tt_ktm::tx_state> t;
     if (NTSTATUS hst = ref_tx(tx_handle, tt_ktm::TX_QUERY_INFORMATION, t)) return hst;
 
     switch (info_class) {
     case 0: { /* TransactionBasicInformation */
-        ULONG need = sizeof(TRANSACTION_BASIC_INFORMATION_);
-        write_opt_retlen(ret_len, need);
-        if (info_len < need) return ST_BUFFER_TOO_SMALL;
         TRANSACTION_BASIC_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
@@ -2244,7 +2282,8 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG 
             out.State = (t->state == 1) ? 3u /* CommittedNotify */ : 1u /* Normal */;
             out.Outcome = (t->state == 1) ? 2u /* Committed */ : (t->state == 2) ? 3u /* Aborted */ : 1u /* Undetermined */;
         }
-        memcpy(info, &out, sizeof out);
+        if (!tt_probe_poke_copy(info, &out, sizeof out)) return ST_ACCESS_VIOLATION;
+        if (!write_opt_retlen(ret_len, fixed_need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case 1: { /* TransactionPropertiesInformation */
@@ -2257,19 +2296,26 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG 
             hdr.IsolationFlags = t->isof;
             hdr.Timeout = t->timeout_100ns;
             hdr.Outcome = (t->state == 1) ? 2u : (t->state == 2) ? 3u : 1u;
-            desc = t->desc;
+            if (!tt::try_str_reserve(desc, t->desc.size())) return ST_NO_MEMORY;
+            desc.assign(t->desc.data(), t->desc.size());
         }
         ULONG desc_bytes = (ULONG)(desc.size() * sizeof(WCHAR));
         hdr.DescriptionLength = desc_bytes;
         ULONG need = (ULONG)sizeof(TRANSACTION_PROPERTIES_HEADER_) + desc_bytes;
-        write_opt_retlen(ret_len, need);
-        if (info_len < need) return ST_BUFFER_TOO_SMALL;
-        memcpy(info, &hdr, sizeof hdr);
-        if (desc_bytes) memcpy((BYTE *)info + sizeof hdr, desc.data(), desc_bytes);
-        if (info_len >= need + sizeof(WCHAR)) {
-            WCHAR nul = 0;
-            memcpy((BYTE *)info + need, &nul, sizeof nul);
+        if (info_len < need) {
+            if (!write_opt_retlen(ret_len, need)) return ST_ACCESS_VIOLATION;
+            return ST_BUFFER_TOO_SMALL;
         }
+        const bool add_nul = info_len >= need + sizeof(WCHAR);
+        const size_t total_wr = add_nul ? (size_t)need + sizeof(WCHAR) : (size_t)need;
+        if (!tt_mem_writable_ms(info, total_wr)) return ST_ACCESS_VIOLATION;
+        if (!tt_probe_poke_copy(info, &hdr, sizeof hdr)) return ST_ACCESS_VIOLATION;
+        if (desc_bytes && !tt_probe_poke_copy((BYTE *)info + sizeof hdr, desc.data(), desc_bytes)) return ST_ACCESS_VIOLATION;
+        if (add_nul) {
+            WCHAR nul = 0;
+            if (!tt_probe_poke_copy((BYTE *)info + need, &nul, sizeof nul)) return ST_ACCESS_VIOLATION;
+        }
+        if (!write_opt_retlen(ret_len, need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case 2: { /* TransactionEnlistmentInformation */
@@ -2282,23 +2328,26 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG 
                 if (__atomic_load_n(&eo->refs, __ATOMIC_ACQUIRE) <= 0) continue;
                 auto *e = (tt_ktm::enlist_state *)eo->u.custom.data;
                 if (!e || !tt_ktm::guid_eq(e->tx_id, t->id)) continue;
+                if (!tt::try_vec_grow(pairs, pairs.size() + 1u)) return ST_NO_MEMORY;
                 pairs.push_back({ e->id, e->rm_id });
             }
         }
         size_t need_sz = sizeof(ULONG) + pairs.size() * sizeof(TRANSACTION_ENLISTMENT_PAIR_);
         if (need_sz > 0xFFFFFFFFu) return ST_NO_MEMORY;
         ULONG need = (ULONG)need_sz;
-        write_opt_retlen(ret_len, need);
-        if (info_len < need) return ST_BUFFER_TOO_SMALL;
+        if (info_len < need) {
+            if (!write_opt_retlen(ret_len, need)) return ST_ACCESS_VIOLATION;
+            return ST_BUFFER_TOO_SMALL;
+        }
         ULONG count = (ULONG)pairs.size();
-        memcpy(info, &count, sizeof count);
-        if (count) memcpy((BYTE *)info + sizeof(ULONG), pairs.data(), count * sizeof(TRANSACTION_ENLISTMENT_PAIR_));
+        if (!tt_mem_writable_ms(info, need)) return ST_ACCESS_VIOLATION;
+        if (!tt_probe_poke_copy(info, &count, sizeof count)) return ST_ACCESS_VIOLATION;
+        if (count && !tt_probe_poke_copy((BYTE *)info + sizeof(ULONG), pairs.data(), count * sizeof(TRANSACTION_ENLISTMENT_PAIR_)))
+            return ST_ACCESS_VIOLATION;
+        if (!write_opt_retlen(ret_len, need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case 3: { /* TransactionSuperiorEnlistmentInformation */
-        ULONG need = sizeof(TRANSACTION_ENLISTMENT_PAIR_);
-        write_opt_retlen(ret_len, need);
-        if (info_len < need) return ST_BUFFER_TOO_SMALL;
         TRANSACTION_ENLISTMENT_PAIR_ sup{};
         bool found = false;
         {
@@ -2317,8 +2366,12 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG 
                 }
             }
         }
-        if (!found) return ST_ENLISTMENT_NOT_FOUND;
-        memcpy(info, &sup, sizeof sup);
+        if (!found) {
+            if (!write_opt_retlen(ret_len, fixed_need)) return ST_ACCESS_VIOLATION;
+            return ST_ENLISTMENT_NOT_FOUND;
+        }
+        if (!tt_probe_poke_copy(info, &sup, sizeof sup)) return ST_ACCESS_VIOLATION;
+        if (!write_opt_retlen(ret_len, fixed_need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     default:
@@ -2332,22 +2385,34 @@ static WINAPI NTSTATUS tt_NtSetInformationTransaction(HANDLE tx_handle, ULONG in
     NTSTATUS st = 0;
     if (info_len > 0 && !rd(info, info_len, sizeof(ULONG), &st)) return st;
 
+    TRANSACTION_PROPERTIES_HEADER_ hdr{};
+    std::u16string dstr;
+    HANDLE tm_h = nullptr;
+    switch (info_class) {
+    case 1: /* TransactionPropertiesInformation */
+        if (info_len < sizeof(TRANSACTION_PROPERTIES_HEADER_)) return ST_INFO_LENGTH_MISMATCH;
+        if (!tt_probe_peek_copy(&hdr, info, sizeof hdr)) return ST_ACCESS_VIOLATION;
+        if ((hdr.DescriptionLength & 1u) != 0 || hdr.DescriptionLength > 0xFFFEu) return ST_INVALID_PARAMETER;
+        if (hdr.DescriptionLength > info_len - sizeof(TRANSACTION_PROPERTIES_HEADER_)) return ST_INVALID_PARAMETER;
+        if (hdr.DescriptionLength > 0) {
+            if (!tt::try_str_reset_resize(dstr, hdr.DescriptionLength / 2)) return ST_NO_MEMORY;
+            if (!tt_probe_peek_copy(&dstr[0], (const BYTE *)info + sizeof(TRANSACTION_PROPERTIES_HEADER_), hdr.DescriptionLength))
+                return ST_ACCESS_VIOLATION;
+        }
+        break;
+    case 4: /* TransactionBindInformation */
+        if (info_len != sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH;
+        if (!tt_probe_peek_copy(&tm_h, info, sizeof tm_h)) return ST_ACCESS_VIOLATION;
+        break;
+    default:
+        return ST_INVALID_INFO_CLASS;
+    }
+
     tt_ktm::KtmRef<tt_ktm::tx_state> t;
     if (NTSTATUS hst = ref_tx(tx_handle, tt_ktm::TX_SET_INFORMATION, t)) return hst;
 
     switch (info_class) {
-    case 1: { /* TransactionPropertiesInformation */
-        if (info_len < sizeof(TRANSACTION_PROPERTIES_HEADER_)) return ST_INFO_LENGTH_MISMATCH;
-        TRANSACTION_PROPERTIES_HEADER_ hdr{};
-        memcpy(&hdr, info, sizeof hdr);
-        if ((hdr.DescriptionLength & 1u) != 0 || hdr.DescriptionLength > 0xFFFEu) return ST_INVALID_PARAMETER;
-        if (hdr.DescriptionLength > info_len - sizeof(TRANSACTION_PROPERTIES_HEADER_)) return ST_INVALID_PARAMETER;
-        std::u16string dstr;
-        if (hdr.DescriptionLength > 0) {
-            dstr.resize(hdr.DescriptionLength / 2);
-            if (!tt_peek_copy(&dstr[0], (const BYTE *)info + sizeof(TRANSACTION_PROPERTIES_HEADER_), hdr.DescriptionLength))
-                return ST_ACCESS_VIOLATION;
-        }
+    case 1: {
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
         if (t->state != 0) return ST_TRANSACTION_NOT_ACTIVE;
@@ -2365,10 +2430,7 @@ static WINAPI NTSTATUS tt_NtSetInformationTransaction(HANDLE tx_handle, ULONG in
         t->desc = std::move(dstr);
         return ST_OK;
     }
-    case 4: { /* TransactionBindInformation */
-        if (info_len != sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH;
-        HANDLE tm_h = nullptr;
-        memcpy(&tm_h, info, sizeof tm_h);
+    case 4: {
         tt_ktm::KtmRef<tt_ktm::tm_state> m;
         if (NTSTATUS mst = ref_tm(tm_h, tt_ktm::TM_BIND_TRANSACTION, m)) return mst;
         auto &reg = tt_ktm::ktm_reg();
@@ -2539,14 +2601,23 @@ static WINAPI NTSTATUS tt_NtQueryInformationEnlistment(HANDLE en_handle, ULONG i
     size_t align = (info_class == 1u) ? 1u : sizeof(ULONG);
     if (info_len > 0 && !wr(info, info_len, align, &st)) return st;
 
+    ULONG fixed_need = 0;
+    switch (info_class) {
+    case 0: fixed_need = sizeof(ENLISTMENT_BASIC_INFORMATION_); break;
+    case 1: break;
+    case 2: fixed_need = sizeof(ENLISTMENT_CRM_INFORMATION_); break;
+    default: return ST_INVALID_INFO_CLASS;
+    }
+    if (fixed_need && info_len < fixed_need) {
+        if (!write_opt_retlen(ret_len, fixed_need)) return ST_ACCESS_VIOLATION;
+        return ST_BUFFER_TOO_SMALL;
+    }
+
     tt_ktm::KtmRef<tt_ktm::enlist_state> e;
     if (NTSTATUS hst = ref_en(en_handle, tt_ktm::EN_QUERY_INFORMATION, e)) return hst;
 
     switch (info_class) {
     case 0: { /* EnlistmentBasicInformation */
-        ULONG need = sizeof(ENLISTMENT_BASIC_INFORMATION_);
-        write_opt_retlen(ret_len, need);
-        if (info_len < need) return ST_BUFFER_TOO_SMALL;
         ENLISTMENT_BASIC_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
@@ -2555,7 +2626,8 @@ static WINAPI NTSTATUS tt_NtQueryInformationEnlistment(HANDLE en_handle, ULONG i
             out.TransactionId = e->tx_id;
             out.ResourceManagerId = e->rm_id;
         }
-        memcpy(info, &out, sizeof out);
+        if (!tt_probe_poke_copy(info, &out, sizeof out)) return ST_ACCESS_VIOLATION;
+        if (!write_opt_retlen(ret_len, fixed_need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case 1: { /* EnlistmentRecoveryInformation */
@@ -2573,19 +2645,20 @@ static WINAPI NTSTATUS tt_NtQueryInformationEnlistment(HANDLE en_handle, ULONG i
             }
         }
         if (oom) return ST_NO_MEMORY;
-        write_opt_retlen(ret_len, need);
-        if (info_len < need) { free(copy); return ST_BUFFER_TOO_SMALL; }
+        if (info_len < need) {
+            free(copy);
+            if (!write_opt_retlen(ret_len, need)) return ST_ACCESS_VIOLATION;
+            return ST_BUFFER_TOO_SMALL;
+        }
         if (need > 0) {
-            bool ok = tt_poke_copy(info, copy, need);
+            bool ok = tt_probe_poke_copy(info, copy, need);
             free(copy);
             if (!ok) return ST_ACCESS_VIOLATION;
         }
+        if (!write_opt_retlen(ret_len, need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     case 2: { /* EnlistmentCrmInformation */
-        ULONG need = sizeof(ENLISTMENT_CRM_INFORMATION_);
-        write_opt_retlen(ret_len, need);
-        if (info_len < need) return ST_BUFFER_TOO_SMALL;
         ENLISTMENT_CRM_INFORMATION_ out{};
         {
             auto &reg = tt_ktm::ktm_reg();
@@ -2594,7 +2667,8 @@ static WINAPI NTSTATUS tt_NtQueryInformationEnlistment(HANDLE en_handle, ULONG i
             out.CrmResourceManagerId = e->rm_id;
             out.CrmEnlistmentId = e->id;
         }
-        memcpy(info, &out, sizeof out);
+        if (!tt_probe_poke_copy(info, &out, sizeof out)) return ST_ACCESS_VIOLATION;
+        if (!write_opt_retlen(ret_len, fixed_need)) return ST_ACCESS_VIOLATION;
         return ST_OK;
     }
     default:
@@ -2607,18 +2681,17 @@ static WINAPI NTSTATUS tt_NtSetInformationEnlistment(HANDLE en_handle, ULONG inf
 {
     NTSTATUS st = 0;
     if (info_len > 0 && !rd(info, info_len, 1, &st)) return st;
+    if (info_class != 1u /* EnlistmentRecoveryInformation */)
+        return ST_INVALID_INFO_CLASS;
 
     tt_ktm::KtmRef<tt_ktm::enlist_state> e;
     if (NTSTATUS hst = ref_en(en_handle, tt_ktm::EN_SET_INFORMATION, e)) return hst;
-
-    if (info_class != 1u /* EnlistmentRecoveryInformation */)
-        return ST_INVALID_INFO_CLASS;
 
     BYTE *staged = nullptr;
     if (info_len > 0) {
         staged = (BYTE *)malloc(info_len);
         if (!staged) return ST_NO_MEMORY;
-        if (!tt_peek_copy(staged, info, info_len)) { free(staged); return ST_ACCESS_VIOLATION; }
+        if (!tt_probe_peek_copy(staged, info, info_len)) { free(staged); return ST_ACCESS_VIOLATION; }
     }
     BYTE *old = nullptr;
     {

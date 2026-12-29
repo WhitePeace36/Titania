@@ -15,6 +15,7 @@
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include <pthread.h>
 #include <stdint.h>
@@ -151,6 +152,24 @@ static WINAPI CSR_CAPTURE_BUFFER_ *tt_CsrAllocateCaptureBuffer(ULONG ArgumentCou
 
     {
         tt::ScopedLock l(g_csr_lock);
+        if (g_csr_bufs.find(buf) == g_csr_bufs.end()) {
+            size_t need = sizeof(decltype(g_csr_bufs)::value_type) + 64u;
+            if (g_csr_bufs.size() + 1u >= g_csr_bufs.bucket_count()) {
+                size_t nb = g_csr_bufs.bucket_count() > 16u ? g_csr_bufs.bucket_count() : 16u;
+                size_t bbytes = 0;
+                if (__builtin_mul_overflow(nb, 3u * sizeof(void *), &bbytes) ||
+                    __builtin_add_overflow(need, bbytes, &need)) {
+                    l.unlock();
+                    tt_heap_free(mem);
+                    return nullptr;
+                }
+            }
+            if (!tt::try_alloc_probe(need)) {
+                l.unlock();
+                tt_heap_free(mem);
+                return nullptr;
+            }
+        }
         g_csr_bufs[buf] = CsrBufMeta{ ArgumentCount, (ULONG)total, mem + data_off };
     }
     return buf;
@@ -178,27 +197,35 @@ static ULONG csr_alloc_message_ptr_out(CSR_CAPTURE_BUFFER_ *CaptureBuffer, ULONG
     NTSTATUS pst = 0;
     if (!CaptureBuffer || !CapturedData) return 0;
     if (!tt_probe_write_range(CapturedData, sizeof(void *), &pst)) return 0;
-    if (!tt_probe_write_range(CaptureBuffer, offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), &pst)) {
+    constexpr size_t hdr_sz = offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray);
+    if (!tt_probe_write_range(CaptureBuffer, hdr_sz, &pst)) {
         void *nil = nullptr;
-        tt_poke_copy(CapturedData, &nil, sizeof(nil));
+        tt_probe_poke_copy(CapturedData, &nil, sizeof(nil));
         return 0;
     }
 
     if (MessageLength == 0) {
         void *nil = nullptr;
-        tt_poke_copy(CapturedData, &nil, sizeof(nil));
+        tt_probe_poke_copy(CapturedData, &nil, sizeof(nil));
         return 0;
     }
 
     ULONG aligned = 0;
     if (!align4_checked(MessageLength, &aligned)) {
         void *nil = nullptr;
-        tt_poke_copy(CapturedData, &nil, sizeof(nil));
+        tt_probe_poke_copy(CapturedData, &nil, sizeof(nil));
+        return 0;
+    }
+
+    CSR_CAPTURE_BUFFER_ hdr{};
+    if (!tt_probe_peek_copy(&hdr, CaptureBuffer, hdr_sz)) {
+        void *nil = nullptr;
+        tt_probe_poke_copy(CapturedData, &nil, sizeof(nil));
         return 0;
     }
 
     BYTE *base = reinterpret_cast<BYTE *>(CaptureBuffer);
-    ULONG total_size = CaptureBuffer->Size;
+    ULONG total_size = hdr.Size;
     ULONG max_ptrs = 0;
     BYTE *data_start = nullptr;
     bool known = false;
@@ -213,26 +240,25 @@ static ULONG csr_alloc_message_ptr_out(CSR_CAPTURE_BUFFER_ *CaptureBuffer, ULONG
         }
     }
 
-    if (total_size < offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray) ||
-        (uintptr_t)base + (size_t)total_size < (uintptr_t)base) {
+    if (total_size < hdr_sz || (uintptr_t)base + (size_t)total_size < (uintptr_t)base) {
         void *nil = nullptr;
-        tt_poke_copy(CapturedData, &nil, sizeof(nil));
+        tt_probe_poke_copy(CapturedData, &nil, sizeof(nil));
         return 0;
     }
 
     BYTE *buf_limit = base + total_size;
-    BYTE *free_ptr = reinterpret_cast<BYTE *>(CaptureBuffer->BufferEnd);
-    ULONG ptr_idx = CaptureBuffer->PointerCount;
+    BYTE *free_ptr = reinterpret_cast<BYTE *>(hdr.BufferEnd);
+    ULONG ptr_idx = hdr.PointerCount;
 
     if (known) {
         if (ptr_idx >= max_ptrs) {
             void *nil = nullptr;
-            tt_poke_copy(CapturedData, &nil, sizeof(nil));
+            tt_probe_poke_copy(CapturedData, &nil, sizeof(nil));
             return 0;
         }
         if (free_ptr < data_start || free_ptr > buf_limit || (size_t)(buf_limit - free_ptr) < (size_t)aligned) {
             void *nil = nullptr;
-            tt_poke_copy(CapturedData, &nil, sizeof(nil));
+            tt_probe_poke_copy(CapturedData, &nil, sizeof(nil));
             return 0;
         }
     } else {
@@ -241,15 +267,15 @@ static ULONG csr_alloc_message_ptr_out(CSR_CAPTURE_BUFFER_ *CaptureBuffer, ULONG
         if (ptr_idx == 0xFFFFFFFFu ||
             __builtin_add_overflow((size_t)ptr_idx, (size_t)1u, &next_cnt) ||
             __builtin_mul_overflow(next_cnt, sizeof(ULONG_PTR), &slot_off) ||
-            __builtin_add_overflow(offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), slot_off, &slot_end) ||
+            __builtin_add_overflow(hdr_sz, slot_off, &slot_end) ||
             slot_end > (size_t)total_size) {
             void *nil = nullptr;
-            tt_poke_copy(CapturedData, &nil, sizeof(nil));
+            tt_probe_poke_copy(CapturedData, &nil, sizeof(nil));
             return 0;
         }
         if (free_ptr < base + slot_end || free_ptr > buf_limit || (size_t)(buf_limit - free_ptr) < (size_t)aligned) {
             void *nil = nullptr;
-            tt_poke_copy(CapturedData, &nil, sizeof(nil));
+            tt_probe_poke_copy(CapturedData, &nil, sizeof(nil));
             return 0;
         }
     }
@@ -257,16 +283,25 @@ static ULONG csr_alloc_message_ptr_out(CSR_CAPTURE_BUFFER_ *CaptureBuffer, ULONG
     if (!tt_probe_write_range(&CaptureBuffer->PointerOffsetsArray[ptr_idx], sizeof(ULONG_PTR), &pst) ||
         !tt_probe_write_range(free_ptr, aligned, &pst)) {
         void *nil = nullptr;
-        tt_poke_copy(CapturedData, &nil, sizeof(nil));
+        tt_probe_poke_copy(CapturedData, &nil, sizeof(nil));
         return 0;
     }
 
     void *assigned = free_ptr;
-    if (!tt_poke_copy(CapturedData, &assigned, sizeof(assigned)))
+    void *new_end = free_ptr + aligned;
+    ULONG_PTR ptr_slot = (ULONG_PTR)CapturedData;
+    ULONG new_cnt = ptr_idx + 1u;
+    if (!tt_mem_writable_ms(CaptureBuffer, hdr_sz) ||
+        !tt_mem_writable_ms(&CaptureBuffer->PointerOffsetsArray[ptr_idx], sizeof(ptr_slot)) ||
+        !tt_probe_poke_copy(CapturedData, &assigned, sizeof(assigned)))
         return 0;
-    CaptureBuffer->BufferEnd = free_ptr + aligned;
-    CaptureBuffer->PointerOffsetsArray[ptr_idx] = (ULONG_PTR)CapturedData;
-    CaptureBuffer->PointerCount = ptr_idx + 1u;
+    if (!tt_probe_poke_copy(&CaptureBuffer->PointerOffsetsArray[ptr_idx], &ptr_slot, sizeof(ptr_slot)) ||
+        !tt_probe_poke_copy(&CaptureBuffer->BufferEnd, &new_end, sizeof(new_end)) ||
+        !tt_probe_poke_copy(&CaptureBuffer->PointerCount, &new_cnt, sizeof(new_cnt))) {
+        void *nil = nullptr;
+        tt_probe_poke_copy(CapturedData, &nil, sizeof(nil));
+        return 0;
+    }
     if (out_ptr) *out_ptr = assigned;
     return aligned;
 }
@@ -377,7 +412,9 @@ static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
         return ST_NO_MEMORY;
     size_t total_data = 0;
     for (ULONG i = 0; i < NumberOfStringsToCapture; i++) {
-        UNICODE_STRING *us = StringsToCapture[i];
+        UNICODE_STRING *us = nullptr;
+        if (!tt_probe_peek_copy(&us, &StringsToCapture[i], sizeof(us)))
+            return ST_ACCESS_VIOLATION;
         if (!us) continue;
         UNICODE_STRING copy = {};
         if (!tt_probe_read_val(us, &copy, &pst) || !tt_probe_write_range(us, sizeof(*us), &pst))
@@ -404,22 +441,21 @@ static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
         allocated_here = true;
     }
 
-    ULONG saved_ptr_count = 0;
-    void *saved_buf_end = nullptr;
-    if (!allocated_here && tt_probe_read_range(buf, offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), &pst)) {
-        saved_ptr_count = buf->PointerCount;
-        saved_buf_end = buf->BufferEnd;
-    }
+    constexpr size_t hdr_sz = offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray);
+    CSR_CAPTURE_BUFFER_ saved_hdr{};
+    bool have_saved_hdr = !allocated_here &&
+                          tt_probe_read_range(buf, hdr_sz, &pst) &&
+                          tt_probe_peek_copy(&saved_hdr, buf, hdr_sz);
 
     auto rollback = [&](size_t count_mutated, UNICODE_STRING *cur_us, const UNICODE_STRING *cur_orig) {
-        if (cur_us && cur_orig) tt_poke_copy(cur_us, cur_orig, sizeof(*cur_orig));
+        if (cur_us && cur_orig) tt_probe_poke_copy(cur_us, cur_orig, sizeof(*cur_orig));
         for (size_t j = 0; j < count_mutated; j++)
-            tt_poke_copy(saved[j].us, &saved[j].orig, sizeof(saved[j].orig));
+            tt_probe_poke_copy(saved[j].us, &saved[j].orig, sizeof(saved[j].orig));
         if (allocated_here) {
             tt_CsrFreeCaptureBuffer(buf);
-        } else if (tt_probe_write_range(buf, offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), &pst)) {
-            buf->PointerCount = saved_ptr_count;
-            buf->BufferEnd = saved_buf_end;
+        } else if (have_saved_hdr && tt_mem_writable_ms(buf, hdr_sz)) {
+            tt_probe_poke_copy(&buf->PointerCount, &saved_hdr.PointerCount, sizeof(saved_hdr.PointerCount));
+            tt_probe_poke_copy(&buf->BufferEnd, &saved_hdr.BufferEnd, sizeof(saved_hdr.BufferEnd));
         }
     };
 
@@ -461,7 +497,7 @@ static WINAPI int64_t *tt_CsrCaptureTimeout(ULONG Milliseconds, int64_t *Timeout
     NTSTATUS pst = 0;
     if (!Timeout || !tt_probe_write_range(Timeout, sizeof(*Timeout), &pst)) return nullptr;
     int64_t rel = -(int64_t)Milliseconds * 10000LL;
-    memcpy(Timeout, &rel, sizeof(rel));
+    if (!tt_probe_poke_copy(Timeout, &rel, sizeof(rel))) return nullptr;
     return Timeout;
 }
 
@@ -515,7 +551,7 @@ static WINAPI NTSTATUS tt_CsrClientConnectToServer(const WCHAR *ObjectDirectory,
     if (ServerToServerCall) {
         if (!tt_probe_write_range(ServerToServerCall, sizeof(BOOLEAN), &pst)) return pst;
         BOOLEAN f = FALSE;
-        memcpy(ServerToServerCall, &f, sizeof(f));
+        if (!tt_probe_poke_copy(ServerToServerCall, &f, sizeof(f))) return ST_ACCESS_VIOLATION;
     }
     if (!ObjectDirectory) return ST_INVALID_PARAMETER;
     if (!tt_probe_read_range(ObjectDirectory, sizeof(WCHAR), &pst)) return pst;
@@ -540,8 +576,11 @@ static WINAPI NTSTATUS tt_CsrClientCallServer(CSR_API_MSG_ *ApiMessage, CSR_CAPT
     NTSTATUS pst = 0;
     if (!ApiMessage) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(ApiMessage, sizeof(CSR_API_MSG_), &pst)) return pst;
-    ApiMessage->ApiNumber = ApiNumber;
-    ApiMessage->ReturnValue = ST_NOT_SUPPORTED;
+    NTSTATUS rv = ST_NOT_SUPPORTED;
+    if (!tt_mem_writable_ms(ApiMessage, sizeof(CSR_API_MSG_)) ||
+        !tt_probe_poke_copy(&ApiMessage->ApiNumber, &ApiNumber, sizeof(ApiNumber)) ||
+        !tt_probe_poke_copy(&ApiMessage->ReturnValue, &rv, sizeof(rv)))
+        return ST_ACCESS_VIOLATION;
     return ST_NOT_SUPPORTED;
 }
 
@@ -551,7 +590,8 @@ static WINAPI NTSTATUS tt_CsrClientSendMessage(CSR_API_MSG_ *ApiMessage, CSR_CAP
     NTSTATUS pst = 0;
     if (!ApiMessage) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(ApiMessage, sizeof(CSR_API_MSG_), &pst)) return pst;
-    ApiMessage->ReturnValue = ST_NOT_SUPPORTED;
+    NTSTATUS rv = ST_NOT_SUPPORTED;
+    if (!tt_probe_poke_copy(&ApiMessage->ReturnValue, &rv, sizeof(rv))) return ST_ACCESS_VIOLATION;
     return ST_NOT_SUPPORTED;
 }
 
@@ -592,7 +632,7 @@ static WINAPI NTSTATUS tt_CsrSetPriorityClass(HANDLE Process, ULONG *PriorityCla
             st = tt_nt_query_info_process_internal(Process, 18 /* ProcessPriorityClass */, ppc.get(), sizeof(*ppc.get()), nullptr);
         if (st < 0) return st;
         ULONG cur = ppc->PriorityClass;
-        memcpy(PriorityClass, &cur, sizeof(cur));
+        if (!tt_probe_poke_copy(PriorityClass, &cur, sizeof(cur))) return ST_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
 
@@ -640,12 +680,23 @@ bool apiset_lookup_host_u16(const US_CSR_ *name, std::u16string &host_out, NTSTA
     }
     if (!u.Length) return false;
     if (!tt_probe_read_range(u.Buffer, u.Length, pst)) return false;
-    std::string lname;
     size_t nchars = u.Length / 2;
-    lname.reserve(nchars);
+    std::u16string wbuf;
+    if (!tt::try_str_reset_resize(wbuf, nchars)) {
+        if (pst) *pst = ST_NO_MEMORY;
+        return false;
+    }
+    if (!tt_probe_peek_copy(&wbuf[0], u.Buffer, u.Length)) {
+        if (pst) *pst = ST_ACCESS_VIOLATION;
+        return false;
+    }
+    std::string lname;
+    if (!tt::try_str_reserve(lname, nchars)) {
+        if (pst) *pst = ST_NO_MEMORY;
+        return false;
+    }
     for (size_t i = 0; i < nchars; i++) {
-        WCHAR c = 0;
-        memcpy(&c, u.Buffer + i, sizeof c);
+        WCHAR c = (WCHAR)wbuf[i];
         if (c >= 'A' && c <= 'Z') c += 32;
         lname.push_back(c < 128 ? (char)c : '?');
     }
@@ -653,7 +704,12 @@ bool apiset_lookup_host_u16(const US_CSR_ *name, std::u16string &host_out, NTSTA
         lname.resize(lname.size() - 4);
     const char *host = tt_loader::apiset_resolve_host_dll(lname.c_str());
     if (!host) return false;
-    for (const char *p = host; *p; ++p) host_out.push_back((char16_t)(unsigned char)*p);
+    size_t hlen = strlen(host);
+    if (!tt::try_str_reserve(host_out, hlen)) {
+        if (pst) *pst = ST_NO_MEMORY;
+        return false;
+    }
+    for (size_t i = 0; i < hlen; ++i) host_out.push_back((char16_t)(unsigned char)host[i]);
     return true;
 }
 
@@ -680,26 +736,28 @@ static WINAPI NTSTATUS tt_ApiSetQuerySchema(const US_CSR_ *api_set_name, US_CSR_
     if (pst) return pst;
     if (host_name) {
         US_CSR_ out{};
-        memcpy(&out, host_name, sizeof out);
+        if (!tt_probe_peek_copy(&out, host_name, sizeof out)) return ST_ACCESS_VIOLATION;
         if (found) {
             size_t bytes = host.size() * 2;
             if (out.Buffer && out.MaximumLength >= bytes) {
                 const bool add_nul = out.MaximumLength >= bytes + 2;
-                if (!tt_probe_write_range(out.Buffer, add_nul ? bytes + 2 : bytes, &pst)) return pst;
-                memcpy(out.Buffer, host.data(), bytes);
+                const size_t wr_len = add_nul ? bytes + 2 : bytes;
+                if (!tt_probe_write_range(out.Buffer, wr_len, &pst)) return pst;
+                if (!tt_mem_writable_ms(out.Buffer, wr_len)) return ST_ACCESS_VIOLATION;
+                if (bytes && !tt_probe_poke_copy(out.Buffer, host.data(), bytes)) return ST_ACCESS_VIOLATION;
                 out.Length = (USHORT)bytes;
                 if (add_nul) {
                     WCHAR z = 0;
-                    memcpy((uint8_t *)out.Buffer + bytes, &z, 2);
+                    if (!tt_probe_poke_copy((uint8_t *)out.Buffer + bytes, &z, 2)) return ST_ACCESS_VIOLATION;
                 }
-                memcpy(host_name, &out, sizeof out);
+                if (!tt_probe_poke_copy(host_name, &out, sizeof out)) return ST_ACCESS_VIOLATION;
             } else {
                 out.Length = 0;
-                memcpy(host_name, &out, sizeof out);
+                if (!tt_probe_poke_copy(host_name, &out, sizeof out)) return ST_ACCESS_VIOLATION;
             }
         } else {
             out.Length = 0;
-            memcpy(host_name, &out, sizeof out);
+            if (!tt_probe_poke_copy(host_name, &out, sizeof out)) return ST_ACCESS_VIOLATION;
         }
     }
     return ST_SUCCESS;

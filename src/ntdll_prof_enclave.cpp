@@ -10,8 +10,11 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/handle_rights.h"
+#include "util/try_alloc.h"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <errno.h>
 #include <pthread.h>
@@ -78,6 +81,13 @@ inline bool is_pseudo_handle(HANDLE h)
 inline bool probe_rd(const void *p, size_t n, NTSTATUS *st) { return tt_probe_read_range(p, n, st); }
 inline bool probe_wr(void *p, size_t n, NTSTATUS *st) { return tt_probe_write_range(p, n, st); }
 
+bool poke_iosb(IOSB_ *iosb, NTSTATUS status, ULONG_PTR info)
+{
+    if (!tt_mem_writable_ms(iosb, sizeof(*iosb))) return false;
+    return tt_probe_poke_copy(&iosb->Status, &status, sizeof(status)) &&
+           tt_probe_poke_copy(&iosb->Information, &info, sizeof(info));
+}
+
 NTSTATUS validate_process_handle(HANDLE h, DWORD req_access)
 {
     if ((LONG_PTR)h == -1) return ST_OK;
@@ -137,21 +147,22 @@ NTSTATUS create_profile_common(HANDLE *out, HANDLE proc, void *base, SIZE_T size
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
     if (buf_size == 0) return ST_INVALID_PARAMETER_7;
+    if (!buf) return ST_ACCESS_VIOLATION;
+    if (!probe_wr(buf, buf_size, &st)) return st;
+    if (size == 0 || bucket_shift < 2 || bucket_shift > 31) return ST_INVALID_PARAMETER;
+    if (source > 32) return ST_INVALID_PARAMETER;
+
+    size_t buckets = ((size_t)(size - 1) >> bucket_shift) + 1;
+    size_t need_bytes = 0;
+    if (__builtin_mul_overflow(buckets, sizeof(ULONG), &need_bytes)) return ST_INVALID_PARAMETER;
+    if ((size_t)buf_size < need_bytes) return ST_BUFFER_TOO_SMALL;
+
     if (proc) {
         if ((st = validate_process_handle(proc, PROCESS_QUERY_INFORMATION_))) return st;
     } else {
         /* NULL process requests system-wide profiling, which requires SeSystemProfilePrivilege (11) */
         if (!tt_privilege_enabled(11)) return ST_PRIVILEGE_NOT_HELD;
     }
-    if (size == 0 || bucket_shift < 2 || bucket_shift > 31) return ST_INVALID_PARAMETER;
-    if (source > 32) return ST_INVALID_PARAMETER;
-    if (!buf) return ST_ACCESS_VIOLATION;
-    if (!probe_wr(buf, buf_size, &st)) return st;
-
-    size_t buckets = ((size_t)(size - 1) >> bucket_shift) + 1;
-    size_t need_bytes = 0;
-    if (__builtin_mul_overflow(buckets, sizeof(ULONG), &need_bytes)) return ST_INVALID_PARAMETER;
-    if ((size_t)buf_size < need_bytes) return ST_BUFFER_TOO_SMALL;
 
     auto *p = new (std::nothrow) ProfileObj();
     if (!p) return ST_NO_MEMORY;
@@ -194,7 +205,7 @@ static WINAPI NTSTATUS tt_NtCreateEnclave(HANDLE proc, void **base_addr, ULONG_P
     if (enclave_error && !probe_wr(enclave_error, sizeof *enclave_error, &st)) return st;
     if ((st = validate_process_handle(proc, PROCESS_VM_OPERATION_))) return st;
 
-    if (enclave_error) { ULONG z = 0; memcpy(enclave_error, &z, sizeof z); }
+    if (enclave_error) { ULONG z = 0; if (!tt_probe_poke_copy(enclave_error, &z, sizeof z)) return ST_ACCESS_VIOLATION; }
     return ST_NOT_SUPPORTED;
 }
 
@@ -211,8 +222,8 @@ static WINAPI NTSTATUS tt_NtLoadEnclaveData(HANDLE proc, void *base_addr, void *
     if ((st = validate_process_handle(proc, PROCESS_VM_WRITE_))) return st;
 
     if (!base_addr || buf_size == 0) return ST_INVALID_PARAMETER;
-    if (bytes_written) { SIZE_T z = 0; memcpy(bytes_written, &z, sizeof z); }
-    if (enclave_error) { ULONG z = 0; memcpy(enclave_error, &z, sizeof z); }
+    if (bytes_written) { SIZE_T z = 0; if (!tt_probe_poke_copy(bytes_written, &z, sizeof z)) return ST_ACCESS_VIOLATION; }
+    if (enclave_error) { ULONG z = 0; if (!tt_probe_poke_copy(enclave_error, &z, sizeof z)) return ST_ACCESS_VIOLATION; }
     return ST_NOT_SUPPORTED;
 }
 
@@ -225,7 +236,7 @@ static WINAPI NTSTATUS tt_NtInitializeEnclave(HANDLE proc, void *base_addr, void
     if ((st = validate_process_handle(proc, PROCESS_VM_OPERATION_))) return st;
 
     if (!base_addr) return ST_INVALID_PARAMETER;
-    if (enclave_error) { ULONG z = 0; memcpy(enclave_error, &z, sizeof z); }
+    if (enclave_error) { ULONG z = 0; if (!tt_probe_poke_copy(enclave_error, &z, sizeof z)) return ST_ACCESS_VIOLATION; }
     return ST_NOT_SUPPORTED;
 }
 
@@ -260,6 +271,7 @@ static WINAPI NTSTATUS tt_NtCreateProfileEx(HANDLE *out, HANDLE proc, void *base
                                             ULONG source, USHORT group_count, void *group_affinity)
 {
     NTSTATUS st = 0;
+    if (!probe_wr(out, sizeof *out, &st)) return st;
     if (group_count == 0) return ST_INVALID_PARAMETER;
     size_t ga_bytes = (size_t)group_count * sizeof(GROUP_AFFINITY_);
     if (!probe_rd(group_affinity, ga_bytes, &st)) return st;
@@ -306,9 +318,9 @@ static WINAPI NTSTATUS tt_NtCopyFileChunk(HANDLE src_h, HANDLE dst_h, HANDLE eve
     if (!tt_probe_write_iosb(iosb, &st)) return st;
     int64_t src_off = 0, dst_off = 0;
     if (!probe_rd(src_off_p, sizeof src_off, &st)) return st;
-    memcpy(&src_off, src_off_p, sizeof src_off);
+    if (!tt_probe_peek_copy(&src_off, src_off_p, sizeof src_off)) return ST_ACCESS_VIOLATION;
     if (!probe_rd(dst_off_p, sizeof dst_off, &st)) return st;
-    memcpy(&dst_off, dst_off_p, sizeof dst_off);
+    if (!tt_probe_peek_copy(&dst_off, dst_off_p, sizeof dst_off)) return ST_ACCESS_VIOLATION;
     if (src_key && !probe_rd(src_key, sizeof *src_key, &st)) return st;
     if (dst_key && !probe_rd(dst_key, sizeof *dst_key, &st)) return st;
 
@@ -345,18 +357,20 @@ static WINAPI NTSTATUS tt_NtCopyFileChunk(HANDLE src_h, HANDLE dst_h, HANDLE eve
     ULONG total_copied = 0;
     if (length > 0) {
         constexpr size_t CHUNK_SZ = 65536u;
-        std::vector<BYTE> buf(std::min<size_t>(length, CHUNK_SZ));
+        size_t chunk_sz = std::min<size_t>(length, CHUNK_SZ);
+        BYTE *buf = (BYTE *)malloc(chunk_sz);
+        if (!buf) return ST_NO_MEMORY;
+        struct FreeGuard { BYTE *p; ~FreeGuard() { free(p); } } buf_guard{ buf };
         int sfd = sref->u.file.fd;
         int dfd = dref->u.file.fd;
         while (total_copied < length) {
-            size_t want = std::min<size_t>(length - total_copied, buf.size());
+            size_t want = std::min<size_t>(length - total_copied, chunk_sz);
             ssize_t nr;
             do {
-                nr = pread(sfd, buf.data(), want, (off_t)(src_off + total_copied));
+                nr = pread(sfd, buf, want, (off_t)(src_off + total_copied));
             } while (nr < 0 && errno == EINTR);
             if (nr < 0) {
-                IOSB_ io = { { ST_IO_DEVICE_ERROR }, total_copied };
-                memcpy(iosb, &io, sizeof io);
+                if (!poke_iosb(iosb, ST_IO_DEVICE_ERROR, total_copied)) return ST_ACCESS_VIOLATION;
                 return ST_IO_DEVICE_ERROR;
             }
             if (nr == 0) break;
@@ -364,14 +378,13 @@ static WINAPI NTSTATUS tt_NtCopyFileChunk(HANDLE src_h, HANDLE dst_h, HANDLE eve
             while (written < (size_t)nr) {
                 ssize_t nw;
                 do {
-                    nw = pwrite(dfd, buf.data() + written, (size_t)nr - written,
+                    nw = pwrite(dfd, buf + written, (size_t)nr - written,
                                 (off_t)(dst_off + total_copied + written));
                 } while (nw < 0 && errno == EINTR);
                 if (nw <= 0) {
                     NTSTATUS err = (nw < 0 && (errno == ENOSPC || errno == EDQUOT || errno == EFBIG))
                                    ? ST_DISK_FULL : ST_IO_DEVICE_ERROR;
-                    IOSB_ io = { { err }, total_copied + written };
-                    memcpy(iosb, &io, sizeof io);
+                    if (!poke_iosb(iosb, err, total_copied + written)) return ST_ACCESS_VIOLATION;
                     return err;
                 }
                 written += (size_t)nw;
@@ -379,14 +392,12 @@ static WINAPI NTSTATUS tt_NtCopyFileChunk(HANDLE src_h, HANDLE dst_h, HANDLE eve
             total_copied += (ULONG)nr;
         }
         if (total_copied == 0) {
-            IOSB_ io = { { ST_END_OF_FILE }, 0 };
-            memcpy(iosb, &io, sizeof io);
+            if (!poke_iosb(iosb, ST_END_OF_FILE, 0)) return ST_ACCESS_VIOLATION;
             return ST_END_OF_FILE;
         }
     }
 
-    IOSB_ io = { { ST_OK }, total_copied };
-    memcpy(iosb, &io, sizeof io);
+    if (!poke_iosb(iosb, ST_OK, total_copied)) return ST_ACCESS_VIOLATION;
     if (ev_ref) tt_event_set(ev_ref.get());
     return ST_OK;
 }
@@ -404,8 +415,10 @@ static WINAPI NTSTATUS tt_NtQueryQuotaInformationFile(HANDLE file_h, IOSB_ *iosb
     BYTE sid_rev = 0, sid_sub_cnt = 0;
     if (start_sid) {
         if (!probe_rd(start_sid, 8, &st)) return st;
-        memcpy(&sid_rev, start_sid, 1);
-        memcpy(&sid_sub_cnt, (const BYTE *)start_sid + 1, 1);
+        BYTE sid_hdr[2] = {};
+        if (!tt_probe_peek_copy(sid_hdr, start_sid, sizeof sid_hdr)) return ST_ACCESS_VIOLATION;
+        sid_rev = sid_hdr[0];
+        sid_sub_cnt = sid_hdr[1];
         if (sid_rev == 1 && sid_sub_cnt <= 15) {
             if (!probe_rd(start_sid, 8u + 4u * (size_t)sid_sub_cnt, &st)) return st;
         }
@@ -423,8 +436,7 @@ static WINAPI NTSTATUS tt_NtQueryQuotaInformationFile(HANDLE file_h, IOSB_ *iosb
     if (start_sid && (sid_rev != 1 || sid_sub_cnt > 15)) return ST_INVALID_SID;
     if (!buf || len == 0) return ST_INVALID_PARAMETER;
 
-    IOSB_ io = { { ST_NO_MORE_ENTRIES }, 0 };
-    memcpy(iosb, &io, sizeof io);
+    if (!poke_iosb(iosb, ST_NO_MORE_ENTRIES, 0)) return ST_ACCESS_VIOLATION;
     return ST_NO_MORE_ENTRIES;
 }
 
@@ -443,8 +455,7 @@ static WINAPI NTSTATUS tt_NtSetQuotaInformationFile(HANDLE file_h, IOSB_ *iosb, 
 
     if (!buf || len == 0) return ST_INVALID_PARAMETER;
 
-    IOSB_ io = { { ST_NOT_SUPPORTED }, 0 };
-    memcpy(iosb, &io, sizeof io);
+    if (!poke_iosb(iosb, ST_NOT_SUPPORTED, 0)) return ST_ACCESS_VIOLATION;
     return ST_NOT_SUPPORTED;
 }
 
@@ -602,8 +613,10 @@ static WINAPI NTSTATUS tt_ShipAssertGetBufferInfo(void **buf, ULONG *size)
     NTSTATUS st = 0;
     if (buf && !probe_wr(buf, sizeof *buf, &st)) return st;
     if (size && !probe_wr(size, sizeof *size, &st)) return st;
-    if (buf) *buf = nullptr;
-    if (size) *size = 0;
+    void *nil = nullptr;
+    ULONG z = 0;
+    if (buf && !tt_probe_poke_copy(buf, &nil, sizeof nil)) return ST_ACCESS_VIOLATION;
+    if (size && !tt_probe_poke_copy(size, &z, sizeof z)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -632,16 +645,33 @@ pthread_mutex_t g_sqm_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<ULONG, SqmDpVal> g_sqm_common;
 ULONG64 g_sqm_next_session = 0x514D0001ULL;
 
-void sqm_copy_wstr(const WCHAR *s, std::u16string &out)
+bool sqm_copy_wstr(const WCHAR *s, std::u16string &out)
 {
     out.clear();
-    if (!s) return;
-    NTSTATUS pst = 0;
-    for (size_t i = 0; i < 4096; i++) {
-        WCHAR c = 0;
-        if (!tt_probe_read_val(s + i, &c, &pst) || !c) break;
-        out.push_back(c);
+    if (!s) return true;
+    size_t len = 0;
+    if (tt_probe_user_strnlen(s, sizeof(WCHAR), SIZE_MAX / sizeof(WCHAR), &len) != TT_PROBE_STR_OK)
+        return true;
+    if (!len) return true;
+    if (!tt::try_str_reset_resize(out, len)) return false;
+    if (!tt_probe_peek_copy(&out[0], s, len * sizeof(WCHAR))) { out.clear(); return true; }
+    return true;
+}
+
+SqmDpVal *sqm_get_or_create_locked(ULONG dp_id)
+{
+    auto it = g_sqm_common.find(dp_id);
+    if (it != g_sqm_common.end()) return &it->second;
+    size_t need = sizeof(decltype(g_sqm_common)::value_type) + 64u;
+    if (g_sqm_common.size() + 1u >= g_sqm_common.bucket_count()) {
+        size_t nb = std::max<size_t>(g_sqm_common.bucket_count(), 16u);
+        size_t bbytes = 0;
+        if (__builtin_mul_overflow(nb, 3u * sizeof(void *), &bbytes) ||
+            __builtin_add_overflow(need, bbytes, &need))
+            return nullptr;
     }
+    if (!tt::try_alloc_probe(need)) return nullptr;
+    return &g_sqm_common[dp_id];
 }
 
 } // namespace
@@ -649,12 +679,12 @@ void sqm_copy_wstr(const WCHAR *s, std::u16string &out)
 static WINAPI void tt_WinSqmAddToAverageDWORD(HANDLE sess, ULONG dp_id, ULONG val)
 {
     (void)sess;
-    pthread_mutex_lock(&g_sqm_mu);
-    auto &v = g_sqm_common[dp_id];
-    v.type = 4;
-    v.num += val;
-    v.count++;
-    pthread_mutex_unlock(&g_sqm_mu);
+    tt::ScopedLock lk(g_sqm_mu);
+    if (auto *v = sqm_get_or_create_locked(dp_id)) {
+        v->type = 4;
+        v->num += val;
+        v->count++;
+    }
 }
 
 static WINAPI void tt_WinSqmAddToStream(HANDLE sess, ULONG dp_id, ULONG n_entries, const void *entries)
@@ -676,62 +706,61 @@ static WINAPI void tt_WinSqmCheckEscalationAddToStreamEx(HANDLE sess, ULONG dp_i
 static WINAPI void tt_WinSqmCheckEscalationSetDWORD(HANDLE sess, ULONG dp_id, ULONG val, ULONG flags)
 {
     (void)sess; (void)flags;
-    pthread_mutex_lock(&g_sqm_mu);
-    auto &v = g_sqm_common[dp_id];
-    v.type = 1;
-    v.num = val;
-    pthread_mutex_unlock(&g_sqm_mu);
+    tt::ScopedLock lk(g_sqm_mu);
+    if (auto *v = sqm_get_or_create_locked(dp_id)) {
+        v->type = 1;
+        v->num = val;
+    }
 }
 
 static WINAPI void tt_WinSqmCheckEscalationSetDWORD64(HANDLE sess, ULONG dp_id, ULONG64 val, ULONG flags)
 {
     (void)sess; (void)flags;
-    pthread_mutex_lock(&g_sqm_mu);
-    auto &v = g_sqm_common[dp_id];
-    v.type = 2;
-    v.num = val;
-    pthread_mutex_unlock(&g_sqm_mu);
+    tt::ScopedLock lk(g_sqm_mu);
+    if (auto *v = sqm_get_or_create_locked(dp_id)) {
+        v->type = 2;
+        v->num = val;
+    }
 }
 
 static WINAPI void tt_WinSqmCheckEscalationSetString(HANDLE sess, ULONG dp_id, const WCHAR *val, ULONG flags)
 {
     (void)sess; (void)flags;
     std::u16string s;
-    sqm_copy_wstr(val, s);
-    pthread_mutex_lock(&g_sqm_mu);
-    auto &v = g_sqm_common[dp_id];
-    v.type = 3;
-    v.str = std::move(s);
-    pthread_mutex_unlock(&g_sqm_mu);
+    if (!sqm_copy_wstr(val, s)) return;
+    tt::ScopedLock lk(g_sqm_mu);
+    if (auto *v = sqm_get_or_create_locked(dp_id)) {
+        v->type = 3;
+        v->str = std::move(s);
+    }
 }
 
 static WINAPI NTSTATUS tt_WinSqmCommonDatapointDelete(ULONG dp_id)
 {
-    pthread_mutex_lock(&g_sqm_mu);
+    tt::ScopedLock lk(g_sqm_mu);
     g_sqm_common.erase(dp_id);
-    pthread_mutex_unlock(&g_sqm_mu);
     return ST_OK;
 }
 
 static WINAPI NTSTATUS tt_WinSqmCommonDatapointSetDWORD(ULONG dp_id, ULONG val, ULONG flags)
 {
     (void)flags;
-    pthread_mutex_lock(&g_sqm_mu);
-    auto &v = g_sqm_common[dp_id];
-    v.type = 1;
-    v.num = val;
-    pthread_mutex_unlock(&g_sqm_mu);
+    tt::ScopedLock lk(g_sqm_mu);
+    auto *v = sqm_get_or_create_locked(dp_id);
+    if (!v) return ST_NO_MEMORY;
+    v->type = 1;
+    v->num = val;
     return ST_OK;
 }
 
 static WINAPI NTSTATUS tt_WinSqmCommonDatapointSetDWORD64(ULONG dp_id, ULONG64 val, ULONG flags)
 {
     (void)flags;
-    pthread_mutex_lock(&g_sqm_mu);
-    auto &v = g_sqm_common[dp_id];
-    v.type = 2;
-    v.num = val;
-    pthread_mutex_unlock(&g_sqm_mu);
+    tt::ScopedLock lk(g_sqm_mu);
+    auto *v = sqm_get_or_create_locked(dp_id);
+    if (!v) return ST_NO_MEMORY;
+    v->type = 2;
+    v->num = val;
     return ST_OK;
 }
 
@@ -746,12 +775,12 @@ static WINAPI NTSTATUS tt_WinSqmCommonDatapointSetString(ULONG dp_id, const WCHA
 {
     (void)flags;
     std::u16string s;
-    sqm_copy_wstr(val, s);
-    pthread_mutex_lock(&g_sqm_mu);
-    auto &v = g_sqm_common[dp_id];
-    v.type = 3;
-    v.str = std::move(s);
-    pthread_mutex_unlock(&g_sqm_mu);
+    if (!sqm_copy_wstr(val, s)) return ST_NO_MEMORY;
+    tt::ScopedLock lk(g_sqm_mu);
+    auto *v = sqm_get_or_create_locked(dp_id);
+    if (!v) return ST_NO_MEMORY;
+    v->type = 3;
+    v->str = std::move(s);
     return ST_OK;
 }
 
@@ -773,7 +802,8 @@ static WINAPI NTSTATUS tt_WinSqmGetEscalationRuleStatus(const void *guid, ULONG 
     NTSTATUS st = 0;
     if (!status) return ST_INVALID_PARAMETER;
     if (!probe_wr(status, sizeof *status, &st)) return st;
-    *status = 0;
+    ULONG z = 0;
+    if (!tt_probe_poke_copy(status, &z, sizeof z)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -783,8 +813,11 @@ static WINAPI NTSTATUS tt_WinSqmGetInstrumentationProperty(ULONG prop, void *buf
     NTSTATUS st = 0;
     if (!size) return ST_INVALID_PARAMETER;
     if (!probe_wr(size, sizeof *size, &st)) return st;
-    if (buf && *size && !probe_wr(buf, *size, &st)) return st;
-    *size = 0;
+    ULONG sz = 0;
+    if (!tt_probe_peek_copy(&sz, size, sizeof sz)) return ST_ACCESS_VIOLATION;
+    if (buf && sz && !probe_wr(buf, sz, &st)) return st;
+    ULONG z = 0;
+    if (!tt_probe_poke_copy(size, &z, sizeof z)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -814,14 +847,14 @@ static WINAPI NTSTATUS tt_WinSqmSetEscalationInfo(HANDLE sess, const void *guid,
 static WINAPI void tt_WinSqmSetIfMinDWORD(HANDLE sess, ULONG dp_id, ULONG val)
 {
     (void)sess;
-    pthread_mutex_lock(&g_sqm_mu);
+    tt::ScopedLock lk(g_sqm_mu);
     auto it = g_sqm_common.find(dp_id);
     if (it == g_sqm_common.end() || val < it->second.num) {
-        auto &v = g_sqm_common[dp_id];
-        v.type = 1;
-        v.num = val;
+        if (auto *v = (it != g_sqm_common.end()) ? &it->second : sqm_get_or_create_locked(dp_id)) {
+            v->type = 1;
+            v->num = val;
+        }
     }
-    pthread_mutex_unlock(&g_sqm_mu);
 }
 
 static WINAPI void tt_WinSqmSetString(HANDLE sess, ULONG dp_id, const WCHAR *val)
