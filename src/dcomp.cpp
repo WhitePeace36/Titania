@@ -1635,7 +1635,7 @@ static void release_surface_obj(void *p) { if (p) tt_object_release(static_cast<
 struct FactoryMedia final : IDXGIFactoryMedia_ {
     LONG refs = 1;
     void *factory;
-    explicit FactoryMedia(void *f) : factory(f) { ref(f); }
+    explicit FactoryMedia(void *f) : factory(f) {}
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -1645,13 +1645,15 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_POINTER;
         GUID gid;
         if (!dcomp_read_ref(iid, &gid)) return E_POINTER;
         if (gid == IID_IDXGIFactoryMedia) {
             AddRef();
-            *out = static_cast<IDXGIFactoryMedia_ *>(this);
+            if (!tt_poke(out, static_cast<void *>(static_cast<IDXGIFactoryMedia_ *>(this)))) {
+                Release();
+                return E_POINTER;
+            }
             return S_OK;
         }
         /* Delegate IID_IUnknown and all other interfaces to the wrapped DXGI factory for COM identity. */
@@ -1662,8 +1664,7 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
     }
     HRESULT WINAPI CreateSwapChainForCompositionSurfaceHandle(tt::IUnknown *device, HANDLE hSurface, const SwapDesc1 *d, void *output, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return DXGI_ERROR_INVALID_CALL_;
-        *out = NULL;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return DXGI_ERROR_INVALID_CALL_;
         tt_object *raw_obj = NULL;
         DcompSurfaceHandleState *st = NULL;
         if (hSurface) {
@@ -1706,8 +1707,7 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
     }
     HRESULT WINAPI CreateDecodeSwapChainForCompositionSurfaceHandle(tt::IUnknown *, HANDLE, const void *, void *, void *, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = NULL;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_POINTER;
         return E_NOTIMPL;
     }
 };
@@ -1715,14 +1715,20 @@ HRESULT WINAPI hk_factory_qi(void *factory, const GUID &iid, void **out)
 {
     GUID gid;
     if (dcomp_read_ref(iid, &gid) && gid == IID_IDXGIFactoryMedia) {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = NULL;
-        FactoryMedia *fm = new (std::nothrow) FactoryMedia(factory);
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_POINTER;
+        FactoryMedia *fm = new (std::nothrow) FactoryMedia(nullptr);
         if (!fm) return E_OUTOFMEMORY;
+        tt::UnwindUndo fm_u(fm, [](void *p) { if (p && !tt_unwind_ending) static_cast<FactoryMedia *>(p)->Release(); });
+        if (factory) {
+            ref(factory);
+            fm->factory = factory;
+        }
         if (!tt_poke(out, static_cast<void *>(static_cast<IDXGIFactoryMedia_ *>(fm)))) {
+            fm_u.end();
             fm->Release();
             return E_POINTER;
         }
+        fm_u.end();
         return S_OK;
     }
     factory_qi_t q = __atomic_load_n(&dxvk_factory_qi, __ATOMIC_ACQUIRE);
@@ -5105,8 +5111,7 @@ HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out)
 }
 HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = NULL;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (tt::IUnknown *)NULL)) return E_POINTER;
     if (!h) return (HRESULT)0x80070006;   /* E_HANDLE */
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
     if (!o || o->u.custom.kind != DCOMP_SURFACE_HANDLE_KIND || !o->u.custom.data)
@@ -5115,7 +5120,10 @@ HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
     if (!hc) return E_OUTOFMEMORY;
     o.release();   /* ownership of the object reference transferred to hc */
     hc->publish();
-    *out = hc;
+    if (!tt_poke(out, static_cast<tt::IUnknown *>(hc))) {
+        hc->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT core_surface_from_hwnd(Core *c, HWND h, tt::IUnknown **out)

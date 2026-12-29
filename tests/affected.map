@@ -21102,3 +21102,12 @@ src/shell_ext.cpp                     ^test_h33_p1_comdat_zero_1440\b
 src/d2d1.cpp                          ^test_h33_p1_comdat_zero_1440\b
 src/mfsinks.cpp                       ^test_h33_p1_comdat_zero_1440\b
 tests/test_h33_p1_comdat_zero_1440.c  ^test_h33_p1_comdat_zero_1440\b
+src/dwrite.cpp                        ^test_h33_p1_dwt_dcp_rpc_1440\b
+src/dcomp.cpp                         ^test_h33_p1_dwt_dcp_rpc_1440\b
+src/rpcrt4_ext.cpp                    ^test_h33_p1_dwt_dcp_rpc_1440\b
+src/p3_adsldpc.cpp                    ^test_h33_p1_dwt_dcp_rpc_1440\b
+src/builtin_programs.cpp              ^test_h33_p1_dwt_dcp_rpc_1440\b
+src/fusion.cpp                        ^test_h33_p1_dwt_dcp_rpc_1440\b
+src/spawn.cpp                         ^test_h33_p1_dwt_dcp_rpc_1440\b
+src/shobj.cpp                         ^test_h33_p1_dwt_dcp_rpc_1440\b
+tests/test_h33_p1_dwt_dcp_rpc_1440.c  ^test_h33_p1_dwt_dcp_rpc_1440\b

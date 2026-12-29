@@ -16,6 +16,7 @@
 #include "util/com_box.h"
 #include "util/dir_rm.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/pe_view.h"
@@ -2952,6 +2953,7 @@ static bool copy_fd_to_temp_in_dir(int in_fd, int dst_dir_fd, const std::string 
         if (n < 0) { if (errno == EINTR) continue; ok = false; break; }
         if (!write_all_fd(out_fd, buf, (size_t)n)) { ok = false; break; }
     }
+    if (ok && tt_fd_sync(out_fd, false) != 0) ok = false;
     if (close(out_fd) != 0) ok = false;
     if (!ok) unlinkat(dst_dir_fd, tmp_name.c_str(), 0);
     return ok;
@@ -4239,6 +4241,17 @@ public:
             cleanup_dirs();
             pthread_mutex_unlock(&g_fusion_lock);
             return fail_hr;
+        }
+
+        int dir_sync_err = tt_fd_sync(ver_dir_fd, false);
+        if (dir_sync_err && dir_sync_err != EROFS) {
+            if (created_ver_dir) {
+                for (size_t i = 0; i < staged.size(); i++)
+                    unlinkat(ver_dir_fd, staged[i].final_name.c_str(), 0);
+            }
+            cleanup_dirs();
+            pthread_mutex_unlock(&g_fusion_lock);
+            return E_FAIL;
         }
 
         if (has_ref && !reg_add_install_ref_locked(asm_id, ref)) {

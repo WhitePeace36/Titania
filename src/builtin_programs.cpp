@@ -1232,12 +1232,7 @@ void tt_builtin_programs_install(const char *prefix)
     p = sys32 + "/stdole2.tlb";
     all &= write_missing(p.c_str(), tt_stdole2_w32, (size_t)(tt_stdole2_w32_end - tt_stdole2_w32));
     if (!key[0] || !all) return;   /* a stub that could not be written: tried again at the next start */
-    p = make_temp_path(stamp.c_str());
-    int fd = tt_open_eintr(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return;
-    bool ok = tt_write_all_fd(fd, key, strlen(key));
-    close(fd);
-    if (!ok || rename(p.c_str(), stamp.c_str())) unlink(p.c_str());
+    (void)tt_write_file_atomic(stamp.c_str(), key, strlen(key), 0644, true);
 }
 
 /* what the images depend on: this runtime's binary and whether ntdll's stubs are the native ones ("": not known) */
@@ -1397,12 +1392,7 @@ void tt_builtin_images_install(const char *prefix)
     }
 #endif
     if (!key[0] || !all) return;
-    p = make_temp_path(stamp.c_str());
-    int fd = tt_open_eintr(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return;
-    bool ok = tt_write_all_fd(fd, key, strlen(key));
-    close(fd);
-    if (!ok || rename(p.c_str(), stamp.c_str())) unlink(p.c_str());
+    (void)tt_write_file_atomic(stamp.c_str(), key, strlen(key), 0644, true);
 }
 
 /* WMI's builtins live in system32\wbem, as on Windows: their FullDllName (loader.cpp builtin_module) and image files */

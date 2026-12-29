@@ -336,7 +336,7 @@ static int ns_create(const std::string &path)
     static const int delay_ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TT_TEST_NS_CREATE_DELAY"); return h && h[0] == '1' && d ? atoi(d) : 0; }();
     int fd = tt_open_eintr(path.substr(0, path.rfind('/')).c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
     if (fd >= 0) {
-        while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+        tt_flock_eintr_blocked(fd, LOCK_EX);
         char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
         if (!linkat(AT_FDCWD, p, AT_FDCWD, path.c_str(), AT_SYMLINK_FOLLOW)) { if (delay_ms) usleep(delay_ms * 1000); return fd; }
         int e = errno; close(fd);
@@ -349,7 +349,7 @@ static int ns_create(const std::string &path)
     std::string tmp = path + sfx;
     fd = tt_open_eintr(tmp.c_str(), O_RDWR | O_CLOEXEC | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return -1;
-    while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+    tt_flock_eintr_blocked(fd, LOCK_EX);
     int r = link(tmp.c_str(), path.c_str()), e = errno;
     unlink(tmp.c_str());
     if (r) { close(fd); errno = e; return -1; }
@@ -402,8 +402,7 @@ int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool 
             return fd;
         }
         if (fd < 0) { *err = ns_error(errno); return -1; }
-        int fr;
-        do { fr = flock(fd, LOCK_EX | LOCK_NB); } while (fr < 0 && errno == EINTR);
+        int fr = tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB);
         if (fr == 0) {
             /* nobody holds it (a new name is locked): left over from a dead process, or its last holder is just
              * removing it. A new object gets a new file: a process may still map this one's page. */
@@ -698,8 +697,7 @@ static bool ns_held(const std::string &path)
 {
     int fd = tt_open_eintr(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    int r;
-    while ((r = flock(fd, LOCK_EX | LOCK_NB)) < 0 && errno == EINTR) {}
+    int r = tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB);
     bool held = r != 0;
     if (!held) while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
     /* one that is just being removed is locked, too, and gone in a moment (not for ever: two creators may look at each other's) */
@@ -757,7 +755,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     if (fresh) {
         init_page(p, type, init);
         if (built_sd && !tt_shobj_sd_put(fd, p, init_sd)) { munmap(p, PAGE_SIZE_); ns_discard(fd, path); close(fd); *err = 1450 /* ERROR_NO_SYSTEM_RESOURCES */; return NULL; }
-        while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}   /* downgrade: others may use it now */
+        tt_flock_eintr_blocked(fd, LOCK_SH);   /* downgrade: others may use it now */
     } else {
         if (__atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) != PAGE_MAGIC || p->type != (uint32_t)type) {
             munmap(p, PAGE_SIZE_); ns_release(fd, NULL); close(fd);
@@ -909,7 +907,7 @@ again:
             if (!size) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_PARAMETER; return false; }
             DWORD p = prot;
             fsetxattr(fd, PROT_XATTR, &p, sizeof p, 0);   /* (no xattrs there: openers take PAGE_EXECUTE_READWRITE) */
-            while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+            tt_flock_eintr_blocked(fd, LOCK_SH);
             out->fd = fd; out->size = size; out->prot = prot;
             return true;
         }
@@ -929,7 +927,7 @@ again:
         __atomic_store_n(&p->magic, FSEC_MAGIC, __ATOMIC_RELEASE);
         munmap(m, PAGE_SIZE_);
         out->slot = fsec_add(fd, data);
-        while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+        tt_flock_eintr_blocked(fd, LOCK_SH);
         out->fd = data; out->hold = fd; out->size = size; out->prot = prot;
         return true;
     }
@@ -1021,8 +1019,7 @@ int tt_ns_hold(int fd)
     char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
     int n = tt_open_eintr(p, O_RDWR | O_CLOEXEC);
     if (n < 0) return -1;
-    int fr;
-    while ((fr = flock(n, LOCK_SH | LOCK_NB)) < 0 && errno == EINTR) {}
+    int fr = tt_flock_eintr_blocked(n, LOCK_SH | LOCK_NB);
     if (fr || !ns_linked(n)) { close(n); return -1; }   /* (cannot block while we hold it) */
     return n;
 }
@@ -1255,7 +1252,7 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
             } else if (have_init_sd && !tt_sd_tail_put(fd, TT_SD_TAIL_OFF, init_sd)) {
                 ns_discard(fd, path); close(fd); fd = -1; err = 1450;
             } else {
-                while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+                tt_flock_eintr_blocked(fd, LOCK_SH);
             }
         } else if (fd >= 0) {
             ssize_t pr;

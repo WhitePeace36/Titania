@@ -38,6 +38,7 @@
 #include "util/clock_sync.h"
 #include "util/fd_io.h"
 #include "util/fd_pass.h"
+#include "util/flock_ns.h"
 #include "util/filetime.h"
 #include "util/open_eintr.h"
 #include "util/poll_eintr.h"
@@ -4842,7 +4843,7 @@ void job_destroy(void *p)
     bool last_holder = true;
     if (j->shm_fd >= 0) last_holder = !tt_byte_held(j->shm_fd, 0);
     /* If another process still holds LOCK_SH on hold_fd, do not prematurely fire KILL_ON_JOB_CLOSE. */
-    if (j->hold_fd >= 0 && flock(j->hold_fd, LOCK_EX | LOCK_NB) != 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) last_holder = false;
+    if (j->hold_fd >= 0 && tt_flock_eintr_blocked(j->hold_fd, LOCK_EX | LOCK_NB) != 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) last_holder = false;
     char path[40];
     snprintf(path, sizeof path, "/proc/self/fd/%d", j->life);
     const int look = j->life >= 0 ? tt_open_eintr(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
@@ -5007,9 +5008,7 @@ static bool job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd
         if (j->hold_fd < 0) {
             int m = memfd_create("titania-job", MFD_CLOEXEC);
             if (m >= 0) {
-                int fr;
-                do { fr = flock(m, LOCK_SH); } while (fr < 0 && errno == EINTR);
-                if (fr == 0) j->hold_fd = m;
+                if (tt_flock_eintr_blocked(m, LOCK_SH) == 0) j->hold_fd = m;
                 else close(m);
             }
         }
@@ -5019,12 +5018,9 @@ static bool job_export_state(const void *data, uint64_t *a, uint64_t *b, int *fd
     if (hfd >= 0) {
         char p[40];
         snprintf(p, sizeof p, "/proc/self/fd/%d", hfd);
-        int nh;
-        do { nh = open(p, O_RDWR | O_CLOEXEC); } while (nh < 0 && errno == EINTR);
+        int nh = tt_open_eintr(p, O_RDWR | O_CLOEXEC);
         if (nh >= 0) {
-            int fr;
-            do { fr = flock(nh, LOCK_SH | LOCK_NB); } while (fr < 0 && errno == EINTR);
-            if (fr == 0) *fd_out = fd2_bundle(nh, life);
+            if (tt_flock_eintr_blocked(nh, LOCK_SH | LOCK_NB) == 0) *fd_out = fd2_bundle(nh, life);
             close(nh);
         }
     }
@@ -5112,8 +5108,7 @@ static bool job_chain_get(const tt_spawn_shared *sh, pid_t pid, uint32_t idx, ui
     }
     std::string sp = job_chain_spill_path(pid);
     if (sp.empty()) return false;
-    int fd = -1;
-    do { fd = open(sp.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    int fd = tt_open_eintr(sp.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     tt_job_slot sl = {};
     uint64_t off = (uint64_t)(idx - 4u - ext_cap) * sizeof(tt_job_slot);
@@ -5150,10 +5145,9 @@ static bool job_chain_add_at(tt_spawn_shared *sh, pid_t pid, pid_t holder, uint3
     /* Spill dynamically to private per-process file beyond inline capacity (no artificial cap) */
     std::string sp = job_chain_spill_path(pid);
     if (sp.empty()) return false;
-    int fd = -1;
-    do { fd = open(sp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
-    while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+    tt::ScopedFlockFd sf(tt_open_eintr(sp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));
+    if (sf.fd() < 0 || sf.lock(LOCK_EX) != 0) return false;
+    int fd = sf.fd();
     struct stat st = {};
     bool ok = false;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -5176,8 +5170,6 @@ static bool job_chain_add_at(tt_spawn_shared *sh, pid_t pid, pid_t holder, uint3
             }
         }
     }
-    flock(fd, LOCK_UN);
-    close(fd);
     return ok;
 }
 

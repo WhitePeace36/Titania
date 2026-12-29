@@ -179,6 +179,19 @@ struct AsyncCall {
         pthread_mutex_destroy(&lock);
     }
 };
+template <class M>
+static bool rpc_map_can_insert(const M &m, size_t node_bytes)
+{
+    size_t need = node_bytes;
+    if (m.size() + 1 >= m.bucket_count()) {
+        size_t rb = 0;
+        if (!tt::checked_mul(std::max<size_t>(16u, m.bucket_count()), 3u * sizeof(void *), &rb) ||
+            !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 std::unordered_map<void *, AsyncCall *> g_async_calls;   /* protected by g_rpc_ext_lock */
 void async_call_unref(AsyncCall *ac)
 {
@@ -466,15 +479,22 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
     if (st) { delete ac; return st; }
     ac->as = as;
     bool inserted = false;
+    bool oom = false;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        inserted = g_async_calls.emplace(as, ac).second;
+        if (g_async_calls.find(as) != g_async_calls.end()) {
+            inserted = false;
+        } else if (!rpc_map_can_insert(g_async_calls, 64u)) {
+            oom = true;
+        } else {
+            inserted = g_async_calls.emplace(as, ac).second;
+        }
     }
-    if (!inserted) {
-        ndr::tt_ndr_async_client_finish(ac->ndr_state, RPC_S_INVALID_ASYNC_HANDLE, 0, nullptr, 0, nullptr);
+    if (oom || !inserted) {
+        ndr::tt_ndr_async_client_finish(ac->ndr_state, oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ASYNC_HANDLE, 0, nullptr, 0, nullptr);
         ac->ndr_state = nullptr;
         delete ac;
-        return RPC_S_INVALID_ASYNC_HANDLE;
+        return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ASYNC_HANDLE;
     }
     as->Lock = 0;
     as->Event = 0;
@@ -798,8 +818,11 @@ static WINAPI LONG tt_RpcCancelThreadEx(void *thread_handle, LONG timeout)
         return ERROR_ACCESS_DENIED;
     }
     tt::ScopedLock l(g_rpc_ext_lock);
-    if (g_cancelled_serials.insert(serial).second)
-        g_cancelled_serials_count.fetch_add(1, std::memory_order_release);
+    if (g_cancelled_serials.find(serial) == g_cancelled_serials.end()) {
+        if (!rpc_map_can_insert(g_cancelled_serials, 64u)) return RPC_S_OUT_OF_MEMORY_;
+        if (g_cancelled_serials.insert(serial).second)
+            g_cancelled_serials_count.fetch_add(1, std::memory_order_release);
+    }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcCancelThread(void *thread_handle)
@@ -813,6 +836,10 @@ static LONG ee_publish_handle(EeChain *c, RPC_ERROR_ENUM_HANDLE_ *h)
 {
     {
         tt::ScopedLock l(g_rpc_ext_lock);
+        if (!rpc_map_can_insert(g_live_ee, 64u)) {
+            delete c;
+            return RPC_S_OUT_OF_MEMORY_;
+        }
         g_live_ee.insert(c);
     }
     RPC_ERROR_ENUM_HANDLE_ out = { EE_MAGIC, c, c };
@@ -1178,7 +1205,13 @@ static WINAPI LONG tt_RpcObjectSetType(const GUID *obj, const GUID *type)
     if (t == nil_g) {
         g_obj_types.erase(o);
     } else {
-        g_obj_types[o] = t;
+        auto it = g_obj_types.find(o);
+        if (it != g_obj_types.end()) {
+            it->second = t;
+        } else {
+            if (!rpc_map_can_insert(g_obj_types, 64u)) return RPC_S_OUT_OF_MEMORY_;
+            g_obj_types.emplace(o, t);
+        }
     }
     return RPC_S_OK_LOCAL;
 }
@@ -1206,7 +1239,13 @@ static WINAPI LONG tt_RpcServerRegisterAuthInfoA(const char *princ, ULONG authn_
     if (princ && !tt_safe_cstrnlen(princ, 4096, &plen)) return RPC_S_INVALID_ARG;
     std::string ps = princ ? std::string(princ, plen) : std::string();
     tt::ScopedLock l(g_rpc_ext_lock);
-    g_server_auth[authn_svc] = { std::move(ps), get_key_fn, arg };
+    auto it = g_server_auth.find(authn_svc);
+    if (it != g_server_auth.end()) {
+        it->second = { std::move(ps), get_key_fn, arg };
+    } else {
+        if (!rpc_map_can_insert(g_server_auth, 128u)) return RPC_S_OUT_OF_MEMORY_;
+        g_server_auth.emplace(authn_svc, ServerAuthEntry{ std::move(ps), get_key_fn, arg });
+    }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_RpcServerRegisterAuthInfoW(const WCHAR *princ, ULONG authn_svc, void *get_key_fn, void *arg)
@@ -1429,7 +1468,13 @@ static WINAPI LONG tt_I_RpcBindingSetAsync(void *binding, void *blocking_fn)
 {
     if (!binding || tt_rpc_server_is_valid_binding(binding) != 0) return RPC_S_INVALID_BINDING;
     tt::ScopedLock l(g_rpc_ext_lock);
-    g_async_bindings[binding] = blocking_fn;
+    auto it = g_async_bindings.find(binding);
+    if (it != g_async_bindings.end()) {
+        it->second = blocking_fn;
+    } else {
+        if (!rpc_map_can_insert(g_async_bindings, 64u)) return RPC_S_OUT_OF_MEMORY_;
+        g_async_bindings.emplace(binding, blocking_fn);
+    }
     g_async_bindings_used.store(true, std::memory_order_release);
     return RPC_S_OK_LOCAL;
 }
@@ -1565,7 +1610,8 @@ struct RpcSsThreadSlot {
     RpcSsThreadSlot() : own(tt::try_make_shared<RpcSsThreadState>()) {
         if (own) {
             tt::ScopedLock l(g_rpc_ext_lock);
-            g_live_rpcss[own.get()] = own;
+            if (rpc_map_can_insert(g_live_rpcss, 64u))
+                g_live_rpcss[own.get()] = own;
         }
     }
     ~RpcSsThreadSlot() {
@@ -1583,7 +1629,8 @@ static std::shared_ptr<RpcSsThreadState> rpcss_cur(void)
     if (!t_rpcss.own) {
         if (auto sp = tt::try_make_shared<RpcSsThreadState>()) {
             tt::ScopedLock l(g_rpc_ext_lock);
-            g_live_rpcss[sp.get()] = sp;
+            if (rpc_map_can_insert(g_live_rpcss, 64u))
+                g_live_rpcss[sp.get()] = sp;
             t_rpcss.own = std::move(sp);
         }
     }
@@ -1927,16 +1974,7 @@ static WINAPI void *tt_RpcSsAllocate(SIZE_T sz)
         if (st) {
             tt::ScopedLock l(st->mu);
             if (st->enabled) {
-                size_t bbytes = 0;
-                if (st->allocs.size() + 1 >= st->allocs.bucket_count()) {
-                    size_t nb = 0;
-                    if (!tt::checked_mul(st->allocs.bucket_count(), (size_t)2u, &nb) ||
-                        !tt::checked_add(nb, (size_t)16u, &nb) ||
-                        !tt::checked_mul(nb, sizeof(void *), &bbytes))
-                        return p;
-                }
-                size_t probe = 0;
-                if (tt::checked_add((size_t)64u, bbytes, &probe) && tt::try_alloc_probe(probe))
+                if (rpc_map_can_insert(st->allocs, 64u))
                     st->allocs.insert(p);
             }
         }
@@ -2505,7 +2543,12 @@ static WINAPI void tt_NdrPipesInitialize(void *sm_v, void *pipes, const void *de
     tt::ScopedLock l(g_rpc_ext_lock);
     NdrPipeState ps;
     ps.stub_msg = sm_v;
-    g_ndr_pipes[pipes] = std::move(ps);
+    auto it = g_ndr_pipes.find(pipes);
+    if (it != g_ndr_pipes.end()) {
+        it->second = std::move(ps);
+    } else if (rpc_map_can_insert(g_ndr_pipes, 128u)) {
+        g_ndr_pipes.emplace(pipes, std::move(ps));
+    }
 }
 static WINAPI void tt_NdrPipesDone(void *sm_v)
 {
@@ -2970,6 +3013,10 @@ static WINAPI HRESULT tt_NdrpGetTypeFormatString(void *cookie, void **fmt, USHOR
     if (!copy.empty()) memcpy(buf, copy.data(), copy.size());
     {
         tt::ScopedLock l(g_rpc_ext_lock);
+        if (!rpc_map_can_insert(g_typegen_fmts, 64u)) {
+            tt_heap_free(buf);
+            return (HRESULT)0x8007000Eu;
+        }
         g_typegen_fmts.insert(buf);
     }
     *fmt = buf;
@@ -2984,6 +3031,10 @@ static WINAPI HRESULT tt_NdrpGetTypeGenCookie(void **cookie)
     if (!c) return (HRESULT)0x8007000Eu;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
+        if (!rpc_map_can_insert(g_typegen_cookies, 64u)) {
+            delete c;
+            return (HRESULT)0x8007000Eu;
+        }
         g_typegen_cookies.insert(c);
     }
     *cookie = c;
@@ -3084,11 +3135,12 @@ static WINAPI void tt_I_RpcRequestMutex(void **m)
         void *cur = nullptr;
         if (!tt_peek_ptr(m, &cur)) return;
         if (!cur) {
+            if (!rpc_map_can_insert(g_rpc_mutexes, 64u)) return;
             obj = tt::try_make_shared<RpcMutexObj>();
             if (!obj) return;
             void *key = obj.get();
             if (!tt_poke(m, key)) return;
-            g_rpc_mutexes[key] = obj;
+            g_rpc_mutexes.emplace(key, obj);
         } else {
             auto it = g_rpc_mutexes.find(cur);
             if (it != g_rpc_mutexes.end()) obj = it->second;
@@ -3213,7 +3265,20 @@ static WINAPI LONG tt_I_RpcNsInterfaceExported(ULONG syntax, WCHAR *name, void *
     if (!tt_safe_wcsnlen(name, 1024, &nlen) || nlen == 0) return RPC_S_INVALID_ARG;
     std::string key = std::to_string(syntax) + ":" + rpc_from_w(name);
     tt::ScopedLock l(g_rpc_ext_lock);
-    g_ns_exported_ifs[key].insert(if_spec);
+    auto it = g_ns_exported_ifs.find(key);
+    if (it == g_ns_exported_ifs.end()) {
+        size_t kb = 0;
+        if (!tt::checked_add(key.size(), (size_t)65u, &kb) ||
+            !rpc_map_can_insert(g_ns_exported_ifs, kb))
+            return RPC_S_OUT_OF_MEMORY_;
+        std::unordered_set<void *> s;
+        if (!rpc_map_can_insert(s, 64u)) return RPC_S_OUT_OF_MEMORY_;
+        s.insert(if_spec);
+        g_ns_exported_ifs.emplace(std::move(key), std::move(s));
+    } else if (it->second.find(if_spec) == it->second.end()) {
+        if (!rpc_map_can_insert(it->second, 64u)) return RPC_S_OUT_OF_MEMORY_;
+        it->second.insert(if_spec);
+    }
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_I_RpcNsInterfaceUnexported(ULONG syntax, WCHAR *name, void *if_spec)
@@ -3988,12 +4053,40 @@ static WINAPI LONG tt_I_RpcSetSystemHandle(void *handle, BYTE type, ULONG access
     if (!pDup(me, (HANDLE)handle, me, &dup, access_mask, FALSE, access_mask ? 0u : 2u /* DUPLICATE_SAME_ACCESS */))
         return RPC_S_INVALID_ARG;
     ULONG idx = 0;
+    bool oom = false;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
-        auto &tbl = g_sys_handles[call_obj];
-        idx = tbl.next_idx++;
-        if (idx == 0) idx = tbl.next_idx++;
-        tbl.items[idx] = { dup, type, access_mask };
+        auto it = g_sys_handles.find(call_obj);
+        if (it == g_sys_handles.end()) {
+            if (!rpc_map_can_insert(g_sys_handles, 128u)) {
+                oom = true;
+            } else {
+                RpcSysHandleTable tbl;
+                if (!rpc_map_can_insert(tbl.items, 64u)) {
+                    oom = true;
+                } else {
+                    idx = tbl.next_idx++;
+                    if (idx == 0) idx = tbl.next_idx++;
+                    tbl.items.emplace(idx, RpcSysHandleEntry{ dup, type, access_mask });
+                    g_sys_handles.emplace(call_obj, std::move(tbl));
+                }
+            }
+        } else {
+            auto &tbl = it->second;
+            ULONG cand = tbl.next_idx;
+            if (cand == 0) cand = 1;
+            if (tbl.items.find(cand) == tbl.items.end() && !rpc_map_can_insert(tbl.items, 64u)) {
+                oom = true;
+            } else {
+                idx = cand;
+                tbl.next_idx = idx + 1;
+                tbl.items[idx] = { dup, type, access_mask };
+            }
+        }
+    }
+    if (oom) {
+        tt_handle_close(dup);
+        return RPC_S_OUT_OF_MEMORY_;
     }
     *index = idx;
     return RPC_S_OK_LOCAL;
