@@ -214,12 +214,15 @@ void *worker(void *)
             if (k == joys.size()) continue;
             bool ok = st[k].first;
             const tt_joy_pad &s = st[k].second;
-            for (size_t i = 0; i < h->pending.size(); ) {
+            size_t pw = 0;
+            for (size_t i = 0; i < h->pending.size(); i++) {
                 tt_xusbh::pend p = h->pending[i];
                 /* (a system-event wait never succeeds: no 29-byte state into its 24-byte buffer, whatever wait_done says) */
-                if (!wait_done(h, p.w, ok, s) || (ok && p.w == W_EVENT)) { i++; continue; }
-                if (!tt_object_try_ref(h->obj)) { i++; continue; }
-                h->pending.erase(h->pending.begin() + (long)i);
+                if (!wait_done(h, p.w, ok, s) || (ok && p.w == W_EVENT) || !tt_object_try_ref(h->obj)) {
+                    if (pw != i) h->pending[pw] = h->pending[i];
+                    pw++;
+                    continue;
+                }
                 h->completing.begin();
                 ReadyItem item = { h->obj, h, p, ok ? 0u : ST_NOT_CONNECTED, 0u, {} };
                 if (ok) {
@@ -228,6 +231,7 @@ void *worker(void *)
                 }
                 ready.push_back(item);
             }
+            h->pending.erase(h->pending.begin() + (ptrdiff_t)pw, h->pending.end());
         }
         pthread_mutex_unlock(&xs.lock);
         for (const ReadyItem &item : ready) {
@@ -619,9 +623,16 @@ bool tt_xusb_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
     bool any = false;
     {
         tt::ScopedLock l(xs.lock);
-        for (size_t i = 0; i < h->pending.size(); )
-            if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial)) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + (long)i); }
-            else i++;
+        size_t pw = 0;
+        for (size_t i = 0; i < h->pending.size(); i++) {
+            if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial))
+                hit.push_back(h->pending[i]);
+            else {
+                if (pw != i) h->pending[pw] = h->pending[i];
+                pw++;
+            }
+        }
+        h->pending.erase(h->pending.begin() + (ptrdiff_t)pw, h->pending.end());
         if (!hit.empty()) h->completing.begin();
         if (syncs && !ov)
             for (tt_xusbh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
@@ -665,26 +676,38 @@ void tt_xusb_thread_gone(uint64_t thread)
     {
         tt::ScopedLock l(xs.lock);
         for (tt_xusbh *h : xs.handles) {
-            for (size_t i = 0; i < h->syncs.size(); ) {
+            size_t sw = 0;
+            for (size_t i = 0; i < h->syncs.size(); i++) {
                 tt_xusbh::sync *s = h->syncs[i];
                 if (s->issuer == thread) {
                     s->cancelled = true;
                     s->linked = false;
-                    h->syncs.erase(h->syncs.begin() + (long)i);
                     if (--s->refs == 0) { sync_drops.push_back(s->obj); delete s; }
-                } else i++;
+                } else {
+                    h->syncs[sw++] = s;
+                }
             }
+            h->syncs.resize(sw);
             if (__atomic_load_n(&h->obj->port, __ATOMIC_ACQUIRE)) continue;
-            for (size_t i = 0; i < h->pending.size(); ) {
-                if (h->pending[i].issuer != thread) { i++; continue; }
+            size_t pw = 0;
+            for (size_t i = 0; i < h->pending.size(); i++) {
+                if (h->pending[i].issuer != thread) {
+                    if (pw != i) h->pending[pw] = h->pending[i];
+                    pw++;
+                    continue;
+                }
                 /* before the ref: a dying handle completes it in tt_xusb_release, also without the APC (the thread never
                  * runs it; bug: queued anyway, it and its record leaked. Windows does not deliver it either) */
                 h->pending[i].nt.apc = nullptr;
-                if (!tt_object_try_ref(h->obj)) { i++; continue; }
+                if (!tt_object_try_ref(h->obj)) {
+                    if (pw != i) h->pending[pw] = h->pending[i];
+                    pw++;
+                    continue;
+                }
                 hit.push_back({ h->obj, h->pending[i] });
-                h->pending.erase(h->pending.begin() + (long)i);
                 h->completing.begin();
             }
+            h->pending.erase(h->pending.begin() + (ptrdiff_t)pw, h->pending.end());
             if (h->completing.under_way && tt_object_try_ref(h->obj)) to_drain.push_back(h->obj);
         }
     }

@@ -8,6 +8,7 @@
 #include "util/known_wait.h"
 #include "util/handle_rights.h"
 #include "util/apc_hold.h"
+#include "util/keep_errno.h"
 #include <sys/resource.h>
 #include <sys/vfs.h>
 #include <limits>
@@ -185,16 +186,19 @@ static int fl_dummy(void)
  * thread that is only about to wait does not (and one that sleeps already leaves with EINTR). */
 static void fl_kick(tt_flocks *l, bool shared_only = false)
 {
+    tt::KeepErrno ke;
     const pid_t pid = getpid();
     for (fl_kwait *w : l->kw) {
         if (w->kicked || (shared_only && w->excl)) continue;
-        dup3(fl_dummy(), w->fd, O_CLOEXEC);
+        int dr;
+        do { dr = dup3(fl_dummy(), w->fd, O_CLOEXEC); } while (dr < 0 && errno == EINTR);
+        bool dup_ok = (dr >= 0 || errno == EBADF);
         bool sent = false;
         for (int tries = 0; tries < 8; tries++) {
             if (syscall(SYS_tgkill, pid, w->tid, SIG_IOWAKE) == 0 || errno != EAGAIN) { sent = true; break; }
             syscall(SYS_sched_yield);
         }
-        if (sent) w->kicked = true;
+        if (dup_ok && sent) w->kicked = true;
     }
 }
 static void fl_unlist(tt_flocks *l, fl_kwait &w)   /* flocks_m held */
@@ -930,21 +934,22 @@ void tt_flocks_thread_gone(tt_thread *t)
     {
         tt::ScopedLock wg(flocks_wait_m);
         bool removed = false;
-        for (size_t i = 0; i < flocks_sync_waits.size(); ) {
-            if (flocks_sync_waits[i]->issuer == serial) {
-                sync_lk_wait *sw = flocks_sync_waits[i];   /* (its stack is still there) */
+        size_t w = 0;
+        for (size_t i = 0; i < flocks_sync_waits.size(); i++) {
+            sync_lk_wait *sw = flocks_sync_waits[i];   /* (its stack is still there) */
+            if (sw->issuer == serial) {
                 {
                     FLock g(sw->l);
                     fl_unlist(sw->l, sw->kw);
                     if (sw->kw.fd >= 0) { close(sw->kw.fd); sw->kw.fd = -1; }
                 }
                 to_unref.push_back(sw->l);   /* (lock_range's FlRef) */
-                flocks_sync_waits.erase(flocks_sync_waits.begin() + (long)i);
                 removed = true;
             } else {
-                i++;
+                flocks_sync_waits[w++] = sw;
             }
         }
+        flocks_sync_waits.resize(w);
         if (removed) fl_update_nwaits();
     }
     for (tt_flocks *l : to_unref) fl_unref(l);

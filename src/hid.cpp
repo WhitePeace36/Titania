@@ -1900,13 +1900,17 @@ static void evdev_on_joy_batch(void *, const tt_joy_event *evs, size_t nevs)
                 int type = e.type, code = e.code, v = e.value;
                 if (type < 0) {
                     h->dead = true;
-                    for (size_t i = 0; i < h->pending.size(); ) {
+                    size_t pw = 0;
+                    for (size_t i = 0; i < h->pending.size(); i++) {
                         if (tt_object_try_ref(h->obj)) {
                             h->completing.begin();
                             push_done(h->obj, h, std::move(h->pending[i]), ST_NOT_CONNECTED, nullptr, 0);
-                            h->pending.erase(h->pending.begin() + (long)i);
-                        } else i++;
+                        } else {
+                            if (pw != i) h->pending[pw] = std::move(h->pending[i]);
+                            pw++;
+                        }
                     }
+                    h->pending.erase(h->pending.begin() + (ptrdiff_t)pw, h->pending.end());
                     pthread_cond_broadcast(&h->c);
                 } else if (h->dead) {
                     continue;
@@ -2492,13 +2496,24 @@ void tt_hid_thread_gone(uint64_t thread)
         tt::ScopedLock l(hid_list.lock);
         for (tt_hidh *h : hid_list.handles) {
             pthread_mutex_lock(&h->m);
-            for (size_t i = 0; i < h->syncs.size(); )
-                if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
+            size_t sw = 0;
+            for (size_t i = 0; i < h->syncs.size(); i++)
+                if (h->syncs[i]->issuer != thread) h->syncs[sw++] = h->syncs[i];
+            h->syncs.resize(sw);
             if (!h->obj->port) {
-                for (auto *q : { &h->pending, &h->writes })
-                    for (size_t i = 0; i < q->size(); )
-                        if ((*q)[i].issuer == thread && tt_object_try_ref(h->obj)) { hit.push_back({ h->obj, (*q)[i] }); q->erase(q->begin() + (long)i); h->completing.begin(); }
-                        else i++;
+                for (auto *q : { &h->pending, &h->writes }) {
+                    size_t qw = 0;
+                    for (size_t i = 0; i < q->size(); i++) {
+                        if ((*q)[i].issuer == thread && tt_object_try_ref(h->obj)) {
+                            hit.push_back({ h->obj, std::move((*q)[i]) });
+                            h->completing.begin();
+                        } else {
+                            if (qw != i) (*q)[qw] = std::move((*q)[i]);
+                            qw++;
+                        }
+                    }
+                    q->erase(q->begin() + (ptrdiff_t)qw, q->end());
+                }
                 if (h->completing.under_way && tt_object_try_ref(h->obj)) to_drain.push_back(h->obj);
             }
             pthread_mutex_unlock(&h->m);
@@ -2933,7 +2948,13 @@ static WINAPI BOOLEAN tt_HidD_GetPreparsedData(HANDLE file, void **pd)
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(p, c->pp, c->pp_len);
     { tt::ScopedLock l(g_hid_pp_lock); g_hid_pp_bufs.insert(p); }
-    *pd = p;
+    if (!tt_poke_copy(pd, &p, sizeof p)) {
+        bool owned = false;
+        { tt::ScopedLock l(g_hid_pp_lock); owned = g_hid_pp_bufs.erase(p) != 0; }
+        if (owned) tt_heap_free(p);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOLEAN tt_HidD_FreePreparsedData(void *pd)

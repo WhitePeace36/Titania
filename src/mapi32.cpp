@@ -355,11 +355,12 @@ static inline bool checked_add_align8_u32(size_t &cb, size_t add)
     return true;
 }
 
+static ULONG mapi_free_buffer(LPVOID lpBuffer);
 static SCODE mapi_alloc_buffer(ULONG cbSize, LPVOID *lppBuffer)
 {
-    if (!lppBuffer || !tt_mem_writable(lppBuffer, sizeof(LPVOID)))
+    LPVOID zero = nullptr;
+    if (!lppBuffer || !tt_poke_copy(lppBuffer, &zero, sizeof zero))
         return MAPI_E_INVALID_PARAMETER;
-    *lppBuffer = nullptr;
     size_t total = 0;
     if (__builtin_add_overflow(sizeof(MapiAllocHdr), (size_t)cbSize, &total))
         return MAPI_E_NOT_ENOUGH_MEMORY;
@@ -374,15 +375,18 @@ static SCODE mapi_alloc_buffer(ULONG cbSize, LPVOID *lppBuffer)
     pthread_mutex_lock(&g_alloc_mu);
     g_live_allocs.insert(user);
     pthread_mutex_unlock(&g_alloc_mu);
-    *lppBuffer = user;
+    if (!tt_poke_copy(lppBuffer, &user, sizeof user)) {
+        mapi_free_buffer(user);
+        return MAPI_E_INVALID_PARAMETER;
+    }
     return S_OK;
 }
 
 static SCODE mapi_alloc_more(ULONG cbSize, LPVOID lpObject, LPVOID *lppBuffer)
 {
-    if (!lppBuffer || !tt_mem_writable(lppBuffer, sizeof(LPVOID)))
+    LPVOID zero = nullptr;
+    if (!lppBuffer || !tt_poke_copy(lppBuffer, &zero, sizeof zero))
         return MAPI_E_INVALID_PARAMETER;
-    *lppBuffer = nullptr;
     if (!lpObject)
         return MAPI_E_INVALID_PARAMETER;
 
@@ -415,7 +419,25 @@ static SCODE mapi_alloc_more(ULONG cbSize, LPVOID lpObject, LPVOID *lppBuffer)
     g_live_allocs.insert(user);
     pthread_mutex_unlock(&g_alloc_mu);
 
-    *lppBuffer = user;
+    if (!tt_poke_copy(lppBuffer, &user, sizeof user)) {
+        bool owned = false;
+        pthread_mutex_lock(&g_alloc_mu);
+        if (g_live_allocs.count(lpObject) != 0 && g_live_allocs.count(user) != 0) {
+            for (MapiAllocHdr **pp = &parent->next; *pp; pp = &(*pp)->next) {
+                if (*pp == hdr) {
+                    *pp = hdr->next;
+                    g_live_allocs.erase(user);
+                    hdr->magic = 0;
+                    hdr->next = nullptr;
+                    owned = true;
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_alloc_mu);
+        if (owned) tt_heap_free(hdr);
+        return MAPI_E_INVALID_PARAMETER;
+    }
     return S_OK;
 }
 
@@ -3344,7 +3366,12 @@ static WINAPI ULONG tt_MAPILogon(ULONG_PTR ulUIParam, LPSTR lpszProfileName, LPS
     ULONG_PTR s = g_next_session++;
     g_sessions.insert(s);
     pthread_mutex_unlock(&g_mapi_mu);
-    *lplhSession = s;
+    if (!tt_poke_copy(lplhSession, &s, sizeof s)) {
+        pthread_mutex_lock(&g_mapi_mu);
+        g_sessions.erase(s);
+        pthread_mutex_unlock(&g_mapi_mu);
+        return MAPI_E_FAILURE_SIMPLE;
+    }
     return MAPI_SUCCESS_SUCCESS;
 }
 
@@ -5876,18 +5903,23 @@ static WINAPI SCODE tt_MapStorageSCode(SCODE stg_sc)
     }
 }
 
+static WINAPI void tt_CloseIMsgSession(void *lpMsgSess);
 static WINAPI SCODE tt_OpenIMsgSession(void *lpMalloc, ULONG ulFlags, void **lppMsgSess)
 {
     (void)lpMalloc;
-    if (!lppMsgSess || !tt_mem_writable(lppMsgSess, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
-    *lppMsgSess = nullptr;
+    void *zero = nullptr;
+    if (!lppMsgSess || !tt_poke_copy(lppMsgSess, &zero, sizeof zero)) return MAPI_E_INVALID_PARAMETER;
     if (ulFlags != 0) return MAPI_E_UNKNOWN_FLAGS;
     MapiMsgSession *s = new (std::nothrow) MapiMsgSession();
     if (!s) return MAPI_E_NOT_ENOUGH_MEMORY;
     pthread_mutex_lock(&g_imsg_mu);
     g_imsg_sessions.insert(s);
     pthread_mutex_unlock(&g_imsg_mu);
-    *lppMsgSess = s;
+    void *sout = s;
+    if (!tt_poke_copy(lppMsgSess, &sout, sizeof sout)) {
+        tt_CloseIMsgSession(sout);
+        return MAPI_E_INVALID_PARAMETER;
+    }
     return S_OK;
 }
 
@@ -6254,10 +6286,11 @@ static WINAPI ULONG tt_BMAPIReadMail(ULONG_PTR *lplMsg, ULONG *lpnRecips, ULONG 
                                      ULONG flFlags, ULONG ulReserved)
 {
     (void)ulUIParam; (void)flFlags; (void)ulReserved;
-    if (!lplMsg || !tt_mem_writable(lplMsg, sizeof(ULONG_PTR))) return MAPI_E_FAILURE_SIMPLE;
-    *lplMsg = 0;
-    if (lpnRecips && tt_mem_writable(lpnRecips, sizeof(ULONG))) *lpnRecips = 0;
-    if (lpnFiles && tt_mem_writable(lpnFiles, sizeof(ULONG))) *lpnFiles = 0;
+    ULONG_PTR zero_msg = 0;
+    if (!lplMsg || !tt_poke_copy(lplMsg, &zero_msg, sizeof zero_msg)) return MAPI_E_FAILURE_SIMPLE;
+    ULONG zero_u = 0;
+    if (lpnRecips) (void)tt_poke_copy(lpnRecips, &zero_u, sizeof zero_u);
+    if (lpnFiles) (void)tt_poke_copy(lpnFiles, &zero_u, sizeof zero_u);
     std::string msgid;
     if (!lpszMessageID || !read_safe_opt_str(lpszMessageID, 256, msgid)) return MAPI_E_INVALID_MESSAGE;
     pthread_mutex_lock(&g_mapi_mu);
@@ -6277,7 +6310,12 @@ static WINAPI ULONG tt_BMAPIReadMail(ULONG_PTR *lplMsg, ULONG *lpnRecips, ULONG 
     }
     pthread_mutex_unlock(&g_mapi_mu);
     if (!found) return MAPI_E_INVALID_MESSAGE;
-    *lplMsg = h;
+    if (!tt_poke_copy(lplMsg, &h, sizeof h)) {
+        pthread_mutex_lock(&g_mapi_mu);
+        g_bmapi_reads.erase(h);
+        pthread_mutex_unlock(&g_mapi_mu);
+        return MAPI_E_FAILURE_SIMPLE;
+    }
     return MAPI_SUCCESS_SUCCESS;
 }
 
@@ -6347,14 +6385,20 @@ static WINAPI ULONG tt_cmc_logon(LPSTR service, LPSTR user, LPSTR password, LPST
                                  ULONG ui_id, USHORT version, ULONG flags, ULONG *session, LPVOID ext)
 {
     (void)service; (void)user; (void)password; (void)charset; (void)ui_id; (void)flags; (void)ext;
-    if (!session || !tt_mem_writable(session, sizeof(ULONG))) return CMC_E_INVALID_PARAM_CODE;
-    *session = 0;
+    ULONG zero = 0;
+    if (!session || !tt_poke_copy(session, &zero, sizeof zero)) return CMC_E_INVALID_PARAM_CODE;
     if (version > 100u) return CMC_E_UNSUPPORTED_VERSION;
     pthread_mutex_lock(&g_mapi_mu);
     ULONG_PTR s = g_next_session++;
     g_sessions.insert(s);
     pthread_mutex_unlock(&g_mapi_mu);
-    *session = (ULONG)s;
+    ULONG s32 = (ULONG)s;
+    if (!tt_poke_copy(session, &s32, sizeof s32)) {
+        pthread_mutex_lock(&g_mapi_mu);
+        g_sessions.erase(s);
+        pthread_mutex_unlock(&g_mapi_mu);
+        return CMC_E_INVALID_PARAM_CODE;
+    }
     return CMC_SUCCESS_CODE;
 }
 

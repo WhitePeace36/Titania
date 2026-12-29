@@ -2401,19 +2401,24 @@ class SystemClock final : public tt::AggCom<SystemClock, IReferenceClock_> {
             REFERENCE_TIME now = c->clock_now_locked(), next = sat_add_rt(now, 10000000);
             /* nothing to wait for: add() and the destructor signal (bug: it woke up every second for ever) */
             if (c->advises_.empty()) { tt_cond_wait_look(&c->cond_, &c->lock_); continue; }
-            for (size_t i = 0; i < c->advises_.size();) {
+            size_t w = 0;
+            for (size_t i = 0; i < c->advises_.size(); i++) {
                 Advise &a = c->advises_[i];
                 if (a.due <= now) {
                     if (a.period) {
                         w32.ReleaseSemaphore(a.h, 1, nullptr);
                         a.due = sat_add_rt(a.due, a.period);
                         if (a.due <= now) a.due = sat_add_rt(now, a.period);
+                    } else {
+                        w32.SetEvent(a.h);
+                        continue;
                     }
-                    else { w32.SetEvent(a.h); c->advises_.erase(c->advises_.begin() + (long)i); continue; }
                 }
                 if (a.due < next) next = a.due;
-                i++;
+                if (w != i) c->advises_[w] = a;
+                w++;
             }
+            c->advises_.erase(c->advises_.begin() + (ptrdiff_t)w, c->advises_.end());
             REFERENCE_TIME ms = (next - now) / 10000;
             cond_wait_ms(&c->cond_, &c->lock_, (DWORD)(ms < 1 ? 1 : ms > 1000 ? 1000 : ms));
         }
@@ -2429,7 +2434,7 @@ class SystemClock final : public tt::AggCom<SystemClock, IReferenceClock_> {
             advises_.push_back({ id, due, period, h });
             pthread_cond_broadcast(&cond_);
         }
-        *cookie = id;
+        if (!tt_poke_copy(cookie, &id, sizeof id)) { Unadvise(id); return E_POINTER; }
         return S_OK;
     }
 public:
@@ -2474,7 +2479,7 @@ public:
     }
     HRESULT WINAPI AdviseTime(REFERENCE_TIME base, REFERENCE_TIME offset, HANDLE ev, DWORD_PTR *cookie) override
     {
-        if (!cookie) return E_POINTER;
+        if (!cookie || !tt_mem_writable(cookie, sizeof *cookie)) return E_POINTER;
         if (!ev) return E_OUTOFMEMORY;   /* Win11 26100 quartz's answer to a NULL event */
         if (offset < 0) return E_INVALIDARG;
         REFERENCE_TIME due = sat_add_rt(base, offset);
@@ -2483,7 +2488,7 @@ public:
     }
     HRESULT WINAPI AdvisePeriodic(REFERENCE_TIME start, REFERENCE_TIME period, HANDLE sem, DWORD_PTR *cookie) override
     {
-        if (!cookie) return E_POINTER;
+        if (!cookie || !tt_mem_writable(cookie, sizeof *cookie)) return E_POINTER;
         if (!sem || start <= 0 || period <= 0) return E_INVALIDARG;
         return add(start, period, sem, cookie);
     }
@@ -2491,7 +2496,7 @@ public:
     {
         tt::ScopedLock l(lock_);
         for (size_t i = 0; i < advises_.size(); i++)
-            if (advises_[i].id == cookie) { advises_.erase(advises_.begin() + (long)i); return S_OK; }
+            if (advises_[i].id == cookie) { advises_[i] = advises_.back(); advises_.pop_back(); return S_OK; }
         return S_FALSE;
     }
 };

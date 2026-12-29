@@ -3841,12 +3841,14 @@ void update_remote_cache_locked(const mdns_rr &rr, int64_t now)
         if (a.type == T_AAAA_) return memcmp(a.ip6, b.ip6, 16) == 0;
         return true; /* SRV, TXT are unique per owner */
     };
-    for (size_t i = 0; i < sd_remote_cache.size(); ) {
-        if (sd_remote_cache[i].expires_ms <= now || matches_key(sd_remote_cache[i].rr, rr))
-            sd_remote_cache.erase(sd_remote_cache.begin() + (long)i);
-        else
-            i++;
+    size_t cw = 0;
+    for (size_t i = 0; i < sd_remote_cache.size(); i++) {
+        if (sd_remote_cache[i].expires_ms > now && !matches_key(sd_remote_cache[i].rr, rr)) {
+            if (cw != i) sd_remote_cache[cw] = std::move(sd_remote_cache[i]);
+            cw++;
+        }
     }
+    sd_remote_cache.erase(sd_remote_cache.begin() + (ptrdiff_t)cw, sd_remote_cache.end());
     if (rr.ttl == 0) return; /* TTL=0 goodbye removes record from cache */
     if (!tt::try_vec_grow(sd_remote_cache, sd_remote_cache.size() + 1)) return;
     int64_t ttl_ms = (int64_t)(rr.ttl > 7200 ? 7200 : rr.ttl) * 1000;
@@ -3956,15 +3958,15 @@ void mdns_handle_incoming(const BYTE *buf, size_t len, const sockaddr_storage &f
         }
 
         /* 3. Complete any active DnsServiceResolve requests */
-        for (size_t i = 0; i < sd_active_resolves.size(); ) {
+        size_t rw = 0;
+        for (size_t i = 0; i < sd_active_resolves.size(); i++) {
             resolve_op *op = sd_active_resolves[i];
-            if (op->state != SD_OP_PENDING) { i++; continue; }
+            if (op->state != SD_OP_PENDING) { sd_active_resolves[rw++] = op; continue; }
             std::string need_host;
             DNS_SERVICE_INSTANCE_ *inst = build_instance_from_cache_locked(op->canon_qname, op->query_name, op->if_index, now, true, &need_host);
             if (inst) {
                 op->state = SD_OP_DONE;
                 sd_ring_add_locked(sd_completed_tokens, op->token);
-                sd_active_resolves.erase(sd_active_resolves.begin() + (long)i);
                 auto *rd = new (std::nothrow) resolve_delivery{ op->cb, op->ctx, 0, inst };
                 if (rd) built_set->resolves.push_back(rd);
                 else tt_DnsServiceFreeInstance(inst);
@@ -3979,8 +3981,9 @@ void mdns_handle_incoming(const BYTE *buf, size_t len, const sockaddr_storage &f
                 if (!q4.empty()) followup_queries.push_back(std::move(q4));
                 if (!q6.empty()) followup_queries.push_back(std::move(q6));
             }
-            i++;
+            sd_active_resolves[rw++] = op;
         }
+        sd_active_resolves.resize(rw);
         pin_undo.held(pin_set);
         built_undo.held(built_set);
     }
@@ -4200,14 +4203,14 @@ WINAPI DWORD mdns_pump_thread(void *)
                     if (op->resend_ms < 60000) op->resend_ms *= 2;
                 }
             }
-            for (size_t i = 0; i < sd_active_resolves.size(); ) {
+            size_t rw = 0;
+            for (size_t i = 0; i < sd_active_resolves.size(); i++) {
                 resolve_op *op = sd_active_resolves[i];
                 if (op->state == SD_OP_PENDING && op->srv_fallback_ms > 0 && now >= op->srv_fallback_ms) {
                     DNS_SERVICE_INSTANCE_ *inst = build_instance_from_cache_locked(op->canon_qname, op->query_name, op->if_index, now, false, nullptr);
                     if (inst) {
                         op->state = SD_OP_DONE;
                         sd_ring_add_locked(sd_completed_tokens, op->token);
-                        sd_active_resolves.erase(sd_active_resolves.begin() + (long)i);
                         auto *rd = new (std::nothrow) resolve_delivery{ op->cb, op->ctx, 0, inst };
                         if (rd) fallback_resolves.push_back(rd);
                         else tt_DnsServiceFreeInstance(inst);
@@ -4224,8 +4227,9 @@ WINAPI DWORD mdns_pump_thread(void *)
                     op->next_send_ms = now + op->resend_ms;
                     if (op->resend_ms < 60000) op->resend_ms *= 2;
                 }
-                i++;
+                sd_active_resolves[rw++] = op;
             }
+            sd_active_resolves.resize(rw);
         }
         for (const auto &q : to_send) mdns_send_multicast(q);
         for (resolve_delivery *d : fallback_resolves) dispatch_resolve_delivery(d);
@@ -4401,18 +4405,19 @@ WINAPI DWORD reg_worker_thread(void *p)
                 }
 
                 /* Complete any pending DnsServiceResolve waiting for this service */
-                for (size_t i = 0; i < sd_active_resolves.size(); ) {
+                size_t rw = 0;
+                for (size_t i = 0; i < sd_active_resolves.size(); i++) {
                     resolve_op *rop = sd_active_resolves[i];
                     if (rop->state == SD_OP_PENDING && rop->canon_qname == svc.canon_instance && if_matches(rop->if_index, svc.if_index)) {
                         rop->state = SD_OP_DONE;
                         sd_ring_add_locked(sd_completed_tokens, rop->token);
-                        sd_active_resolves.erase(sd_active_resolves.begin() + (long)i);
                         matched_resolves.push_back(pending_resolve_match{ rop->cb, rop->ctx, svc });
                         sd_unref_resolve_locked(rop);
                         continue;
                     }
-                    i++;
+                    sd_active_resolves[rw++] = rop;
                 }
+                sd_active_resolves.resize(rw);
             }
         }
         sd_unref_reg_locked(op);
@@ -4866,13 +4871,17 @@ static WINAPI DWORD tt_DnsServiceDeRegister(DNS_SERVICE_REGISTER_REQUEST_ *pRequ
         removed = std::move(sd_reg_services[found]);
         sd_reg_services.erase(sd_reg_services.begin() + (long)found);
         /* Purge any cached records for this service instance so subsequent resolves cannot see stale entries. */
-        for (size_t i = 0; i < sd_remote_cache.size(); ) {
+        size_t cw = 0;
+        for (size_t i = 0; i < sd_remote_cache.size(); i++) {
             const mdns_rr &rr = sd_remote_cache[i].rr;
             bool match = (rr.canon_owner == removed.canon_instance) ||
                          (rr.type == T_PTR_ && canon_dns_name(rr.target) == removed.canon_instance);
-            if (match) sd_remote_cache.erase(sd_remote_cache.begin() + (long)i);
-            else i++;
+            if (!match) {
+                if (cw != i) sd_remote_cache[cw] = std::move(sd_remote_cache[i]);
+                cw++;
+            }
         }
+        sd_remote_cache.erase(sd_remote_cache.begin() + (ptrdiff_t)cw, sd_remote_cache.end());
         bool any_other_type = has_service_of_type_locked(removed.canon_type, 0);
         goodbye_pkt = build_mdns_response_pkt(removed, 0, !any_other_type); /* RFC 6762 §10.1 goodbye (TTL=0) */
 

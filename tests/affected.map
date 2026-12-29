@@ -22220,3 +22220,14 @@ src/dsound.cpp                        ^test_h45_p0_dsound_msacm_1440\b
 src/dsound_capture.cpp                ^test_h45_p0_dsound_msacm_1440\b
 src/msacm.cpp                         ^test_h45_p0_dsound_msacm_1440\b
 tests/test_h45_p0_dsound_msacm_1440.c ^test_h45_p0_dsound_msacm_1440\b
+# test_h34_p2_sc07_av07_1440: Bug Hunt 34 P2 H34-SC-07 & H34-AV-07
+src/hid.cpp                           ^test_h34_p2_sc07_av07_1440\b
+src/mapi32.cpp                        ^test_h34_p2_sc07_av07_1440\b
+src/msasn1.cpp                        ^test_h34_p2_sc07_av07_1440\b
+src/dnsapi.cpp                        ^test_h34_p2_sc07_av07_1440\b
+src/dshow_base.cpp                    ^test_h34_p2_sc07_av07_1440\b
+src/file_lock.cpp                     ^test_h34_p2_sc07_av07_1440\b
+src/qwave.cpp                         ^test_h34_p2_sc07_av07_1440\b
+src/ws2_32_ws1.cpp                    ^test_h34_p2_sc07_av07_1440\b
+src/xusb.cpp                          ^test_h34_p2_sc07_av07_1440\b
+tests/test_h34_p2_sc07_av07_1440.c    ^test_h34_p2_sc07_av07_1440\b

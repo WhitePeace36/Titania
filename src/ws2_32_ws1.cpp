@@ -1310,13 +1310,15 @@ void tt_nsp_thread_gone(uint64_t serial)
     {
         tt::ScopedLock lk(rnr_lock);
         for (rnr_lookup *l : rnr_live) {
-            for (size_t i = l->waiters.size(); i-- > 0; ) {
+            size_t wr = 0;
+            for (size_t i = 0; i < l->waiters.size(); i++) {
                 nsp_waiter *w = l->waiters[i];
-                if ((w->type == 2 || w->type == 3 || w->type == 4) && w->issuer_serial == serial) {
+                if ((w->type == 2 || w->type == 3 || w->type == 4) && w->issuer_serial == serial)
                     cancel.push_back(w);
-                    l->waiters.erase(l->waiters.begin() + (long)i);
-                }
+                else
+                    l->waiters[wr++] = w;
             }
+            l->waiters.resize(wr);
         }
         if (!cancel.empty()) { g_nsp_completing.begin(); completing = true; }
     }
@@ -1415,12 +1417,14 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
     {
         tt::ScopedLock lk(rnr_lock);
         if (rnr_lookup *l = rnr_get(h)) {
-            for (size_t i = l->waiters.size(); i-- > 0; ) {
-                if (l->waiters[i]->done.load(std::memory_order_acquire) != 0) {
+            size_t wr = 0;
+            for (size_t i = 0; i < l->waiters.size(); i++) {
+                if (l->waiters[i]->done.load(std::memory_order_acquire) != 0)
                     dead.push_back(l->waiters[i]);
-                    l->waiters.erase(l->waiters.begin() + (long)i);
-                }
+                else
+                    l->waiters[wr++] = l->waiters[i];
             }
+            l->waiters.resize(wr);
             if (w->type == 2 || w->type == 3 || w->type == 4) {
                 w->counted = true;
                 __atomic_add_fetch(&g_nsp_waiters_active, 1u, __ATOMIC_SEQ_CST);

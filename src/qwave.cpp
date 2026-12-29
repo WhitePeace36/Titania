@@ -163,8 +163,12 @@ bool is(const member &m, SOCKET s, uint64_t serial) { return m.s == s && m.seria
  * otherwise never ended by socket (review 172 L8) */
 void prune(qos *q)
 {
-    for (flow &f : q->flows)
-        for (size_t k = f.socks.size(); k-- > 0;) if (serial_of(f.socks[k].s) != f.socks[k].serial) f.socks.erase(f.socks.begin() + (long)k);
+    for (flow &f : q->flows) {
+        size_t w = 0;
+        for (size_t k = 0; k < f.socks.size(); k++)
+            if (serial_of(f.socks[k].s) == f.socks[k].serial) f.socks[w++] = f.socks[k];
+        f.socks.erase(f.socks.begin() + (ptrdiff_t)w, f.socks.end());
+    }
 }
 /* every socket of f: DSCP dscp */
 void mark(flow &f, int dscp) { for (member &m : f.socks) tt_sock_traffic_class(m.s, dscp << 2, nullptr, m.serial, nullptr); }
@@ -269,12 +273,15 @@ static WINAPI BOOL tt_QOSRemoveSocketFromFlow(HANDLE h, SOCKET s, DWORD flow_id,
         uint64_t serial = serial_of(s);
         prune(q);
         auto detach_pending = [&](DWORD fid) {
-            for (size_t j = q->pending.size(); j-- > 0; ) {
-                if (q->pending[j].flow_id == fid) {
-                    cancel_ovs.push_back(q->pending[j].ov);
-                    q->pending.erase(q->pending.begin() + (long)j);
+            size_t w = 0;
+            for (size_t j = 0; j < q->pending.size(); j++) {
+                if (q->pending[j].flow_id == fid) cancel_ovs.push_back(q->pending[j].ov);
+                else {
+                    if (w != j) q->pending[w] = q->pending[j];
+                    w++;
                 }
             }
+            q->pending.erase(q->pending.begin() + (ptrdiff_t)w, q->pending.end());
         };
         for (size_t i = 0; i < q->flows.size(); i++) {
             flow &f = q->flows[i];
@@ -282,7 +289,8 @@ static WINAPI BOOL tt_QOSRemoveSocketFromFlow(HANDLE h, SOCKET s, DWORD flow_id,
             if (!s) {   /* the whole flow */
                 DWORD fid = f.id;
                 for (member &m : f.socks) restore(m);
-                q->flows.erase(q->flows.begin() + (long)i);
+                if (i + 1 < q->flows.size()) q->flows[i] = std::move(q->flows.back());
+                q->flows.pop_back();
                 detach_pending(fid);
                 removed = true;
                 break;
@@ -290,10 +298,12 @@ static WINAPI BOOL tt_QOSRemoveSocketFromFlow(HANDLE h, SOCKET s, DWORD flow_id,
             for (size_t k = 0; k < f.socks.size(); k++) {
                 if (!is(f.socks[k], s, serial)) continue;
                 restore(f.socks[k]);
-                f.socks.erase(f.socks.begin() + (long)k);
+                f.socks[k] = f.socks.back();
+                f.socks.pop_back();
                 if (f.socks.empty()) {
                     DWORD fid = f.id;
-                    q->flows.erase(q->flows.begin() + (long)i);   /* a flow ends with its last socket */
+                    if (i + 1 < q->flows.size()) q->flows[i] = std::move(q->flows.back());
+                    q->flows.pop_back();   /* a flow ends with its last socket */
                     detach_pending(fid);
                 }
                 removed = true;
@@ -591,12 +601,15 @@ void tt_qwave_thread_gone(uint64_t serial)
     {
         tt::ScopedLock g(lock);
         for (qos *q : handles) {
-            for (size_t i = q->pending.size(); i-- > 0; ) {
-                if (q->pending[i].issuer == serial) {
-                    cancel_ovs.push_back(q->pending[i].ov);
-                    q->pending.erase(q->pending.begin() + (long)i);
+            size_t w = 0;
+            for (size_t i = 0; i < q->pending.size(); i++) {
+                if (q->pending[i].issuer == serial) cancel_ovs.push_back(q->pending[i].ov);
+                else {
+                    if (w != i) q->pending[w] = q->pending[i];
+                    w++;
                 }
             }
+            q->pending.erase(q->pending.begin() + (ptrdiff_t)w, q->pending.end());
         }
         if (!cancel_ovs.empty()) completing.begin();
         else completing.wait(&cv, &lock);
