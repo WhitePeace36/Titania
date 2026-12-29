@@ -212,6 +212,21 @@ struct ime_wnd_state {
 };
 pthread_mutex_t imm_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void imm_lock_region(void) { tt_mutex_region(&imm_lock); }
+
+template <class C>
+static bool imm_hash_insert_oom_ok(const C &c) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(need, rehash_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 std::unordered_map<DWORD, imc *> thread_default_imcs; /* per-thread default IMC (never destroyed by ImmDestroyContext) */
 std::unordered_set<imc *> live_imcs;     /* created IMCs not yet destroyed */
 std::vector<imc *> locked_imcs;          /* IMCs pinned by lock_count > 0 (vector so erase in at_end unwind never frees) */
@@ -1428,13 +1443,11 @@ UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify)
         if (flags & IACE_CHILDREN) {   /* every descendant too */
             typedef HWND (WINAPI *gw_t)(HWND, UINT); gw_t gw = api<gw_t>("user32", "GetWindow");
             std::unordered_set<HWND> seen;
-            if (tt::try_alloc_probe(64)) seen.insert(h);
+            if (imm_hash_insert_oom_ok(seen)) seen.insert(h);
             for (size_t k = 0; k < targets.size(); k++) {
                 for (HWND ch = gw(targets[k], 5 /* GW_CHILD */); ch; ch = gw(ch, 2 /* GW_HWNDNEXT */)) {
                     if (seen.count(ch)) break;
-                    if (seen.size() + 1 >= seen.bucket_count() &&
-                        !tt::try_alloc_probe(std::max<size_t>(64, seen.bucket_count() * 2 * sizeof(void *))))
-                        break;
+                    if (!imm_hash_insert_oom_ok(seen)) break;
                     seen.insert(ch);
                     if (!tt::try_vec_grow(targets, targets.size() + 1)) break;
                     targets.push_back(ch);
@@ -5251,7 +5264,7 @@ static WINAPI BOOL tt_ImmRegisterClient(void *pSharedInfo, HINSTANCE hDll)
     }
     tt::ScopedLock l(imm_lock);
     if (g_imm_clients.find(hDll) == g_imm_clients.end()) {
-        if (!tt::try_alloc_probe(64)) {
+        if (!imm_hash_insert_oom_ok(g_imm_clients)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
@@ -5270,7 +5283,7 @@ static WINAPI BOOL tt_ImmSetActiveContextConsoleIME(HWND hWnd, BOOL fFlag)
     if (it != g_console_ime_active.end()) {
         it->second = fFlag ? TRUE : FALSE;
     } else {
-        if (!tt::try_alloc_probe(64)) {
+        if (!imm_hash_insert_oom_ok(g_console_ime_active)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }

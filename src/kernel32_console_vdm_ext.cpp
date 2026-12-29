@@ -205,12 +205,13 @@ static bool is_wide_cjk_char(WCHAR ch)
 template <class Map>
 static bool map_insert_oom_ok(const Map &m, size_t extra_bytes = 0)
 {
-    size_t need = sizeof(typename Map::value_type) + 64u;
-    if (!tt::checked_add(need, extra_bytes, &need)) return false;
-    if (m.size() + 1u > m.bucket_count()) {
-        size_t nb = m.bucket_count() ? m.bucket_count() * 2u : 16u;
+    size_t need = sizeof(typename Map::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(need, extra_bytes, &need) || !tt::checked_add(m.size(), (size_t)1u, &next_sz))
+        return false;
+    if (next_sz >= m.bucket_count()) {
+        size_t base = m.bucket_count() > (size_t)16u ? m.bucket_count() : (size_t)16u;
         size_t bbytes = 0;
-        if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
             return false;
     }
     return tt::try_alloc_probe(need);

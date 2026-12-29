@@ -382,6 +382,22 @@ std::unordered_map<uintptr_t, LsaConn> lsa_handles;
 std::unordered_set<void *> lsa_return_bufs;
 uintptr_t lsa_next_id = 1;
 
+template <class C>
+static bool session_hash_insert_oom_ok(const C &c, size_t extra_bytes = 0) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(need, extra_bytes, &need) || !tt::checked_add(c.size(), (size_t)1u, &next_sz))
+        return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t base = std::max<size_t>(c.bucket_count(), (size_t)16u);
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(need, rehash_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 struct LsaPolicyNotif { int cls; HANDLE evt; };
 std::vector<LsaPolicyNotif> lsa_policy_notifs;
 
@@ -390,10 +406,7 @@ HANDLE lsa_alloc_handle(bool trusted, const std::string &name)
     tt::ScopedLock l(lsa_lock);
     constexpr uintptr_t kMaxIds = (UINTPTR_MAX >> 2) - 2u;
     if (lsa_handles.size() >= kMaxIds) return nullptr;
-    size_t probe_bytes = sizeof(LsaConn) + name.size() + 64u;
-    if (lsa_handles.size() + 1 >= lsa_handles.bucket_count())
-        probe_bytes += lsa_handles.bucket_count() * 2u * sizeof(void *) + 128u;
-    if (!tt::try_alloc_probe(probe_bytes)) return nullptr;
+    if (!session_hash_insert_oom_ok(lsa_handles, name.size())) return nullptr;
     uintptr_t h = 0;
     do {
         uintptr_t id = lsa_next_id++;
@@ -414,6 +427,11 @@ void *lsa_ret_alloc(size_t n)
     void *p = calloc(1, n ? n : 1);
     if (p) {
         tt::ScopedLock l(lsa_lock);
+        if (!lsa_return_bufs.count(p) && !session_hash_insert_oom_ok(lsa_return_bufs)) {
+            l.unlock();
+            free(p);
+            return nullptr;
+        }
         lsa_return_bufs.insert(p);
     }
     return p;
@@ -1294,6 +1312,11 @@ void *wts_alloc(size_t n, WtsAllocKind kind = WtsAllocKind::Generic)
     void *p = calloc(1, n ? n : 1);
     if (p) {
         tt::ScopedLock l(wts_srv_lock);
+        if (!wts_allocs.count(p) && !session_hash_insert_oom_ok(wts_allocs)) {
+            l.unlock();
+            free(p);
+            return nullptr;
+        }
         wts_allocs[p] = kind;
     }
     return p;
@@ -1357,10 +1380,7 @@ HANDLE wts_open_server_impl(const std::string &name, bool has_name, bool is_ex)
     tt::ScopedLock l(wts_srv_lock);
     constexpr uintptr_t kMaxIds = (UINTPTR_MAX >> 2) - 2u;
     std::string srv_name = has_name ? name : computer_name();
-    size_t probe_bytes = sizeof(WtsServer) + srv_name.size() + 64u;
-    if (wts_srv_handles.size() + 1 >= wts_srv_handles.bucket_count())
-        probe_bytes += wts_srv_handles.bucket_count() * 2u * sizeof(void *) + 128u;
-    if (wts_srv_handles.size() >= kMaxIds || !tt::try_alloc_probe(probe_bytes)) {
+    if (wts_srv_handles.size() >= kMaxIds || !session_hash_insert_oom_ok(wts_srv_handles, srv_name.size())) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -2502,7 +2522,16 @@ BOOL wts_set_user_config_impl(const C *srv, const C *user, DWORD cls, const C *b
         return FALSE;
     }
     tt::ScopedLock l(wts_srv_lock);
-    WtsUserCfg &cfg = wts_user_cfgs[wts_user_key(ustr)];
+    std::string ukey = wts_user_key(ustr);
+    auto uit = wts_user_cfgs.find(ukey);
+    if (uit == wts_user_cfgs.end()) {
+        if (!session_hash_insert_oom_ok(wts_user_cfgs, ukey.size())) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        uit = wts_user_cfgs.emplace(std::move(ukey), WtsUserCfg{}).first;
+    }
+    WtsUserCfg &cfg = uit->second;
     switch (cls) {
     case 0: cfg.InitialProgram = std::move(sv); return TRUE;
     case 1: cfg.WorkDirectory = std::move(sv); return TRUE;
@@ -2819,6 +2848,10 @@ static WINAPI void tt_QueryUnbiasedInterruptTimePrecise(ULONGLONG *t)
  * that fills an HSTRING_HEADER itself and passes it as a reference string (Microsoft's GameInput
  * service, through its OneSettings client) puts the buffer pointer at offset 16. */
 
+extern WINAPI void *tt_heap_alloc_ms(size_t n, bool zero);
+extern WINAPI void tt_heap_free_ms(void *p);
+#define TT_HSTR_NOSP __attribute__((no_stack_protector))
+
 namespace {
 struct hstr_hdr { uint32_t flags; uint32_t len; uint32_t reserved[2]; const WCHAR *buf; };
 struct hstr { uint32_t flags; uint32_t len; uint32_t reserved[2]; const WCHAR *buf; int refs; };   /* flags: 1 = reference */
@@ -2826,80 +2859,135 @@ static_assert(offsetof(hstr, buf) == 16 && offsetof(hstr, refs) == (TT_64 ? 24 :
 static_assert(sizeof(hstr_hdr) == offsetof(hstr, refs), "HSTRING_HEADER layout");
 const WCHAR empty_w[1] = { 0 };
 }
-static inline bool read_hstr_hdr(const hstr *h, hstr_hdr *out)
+static inline __attribute__((always_inline)) bool hstr_range_ok(const void *p, size_t n)
 {
-    return tt_mem_readable(h, sizeof *out) && tt_peek_copy(out, h, sizeof *out);
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p;
+    return a + n - 1 >= a;
 }
-static HRESULT make_hstring(const WCHAR *s, uint32_t n, hstr **out)
+static WINAPI __attribute__((noinline, cold)) TT_HSTR_NOSP bool hstr_probe_read_slow(const void *p, size_t n)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003;   /* E_POINTER */
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (last < a) return false;
+    for (;;) {
+        uint8_t b;
+        if (!tt_peek_u8((const void *)a, &b)) return false;
+        if ((a | 4095u) >= last) return true;
+        a = (a | 4095u) + 1;
+    }
+}
+static inline __attribute__((always_inline)) bool hstr_probe_read(const void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (__builtin_expect(last < a, 0)) return false;
+    if (__builtin_expect((a ^ last) >= 4096u, 0)) return hstr_probe_read_slow(p, n);
+    uint8_t b;
+    return tt_peek_u8(p, &b);
+}
+static inline __attribute__((always_inline)) bool hstr_touch_hdr(void *header)
+{
+    if (!hstr_range_ok(header, sizeof(hstr_hdr)) || !tt_touch_write_byte(header)) return false;
+    uintptr_t a = (uintptr_t)header, last = a + sizeof(hstr_hdr) - 1;
+    if (__builtin_expect((a ^ last) >= 4096u, 0))
+        return tt_touch_write_byte((void *)last);
+    return true;
+}
+static inline __attribute__((always_inline)) bool hstr_read_hdr(const hstr *h, uint32_t *flags, uint32_t *len, const WCHAR **buf)
+{
+    void *p = nullptr;
+    if (!hstr_range_ok(h, sizeof(hstr_hdr)) ||
+        !tt_peek_u32(&h->flags, flags) || !tt_peek_u32(&h->len, len) || !tt_peek_ptr(&h->buf, &p))
+        return false;
+    *buf = (const WCHAR *)p;
+    return true;
+}
+static inline __attribute__((always_inline)) bool hstr_inc_refs(int *p)
+{
+    __asm__ goto("1: lock addl $1, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : : "r"(p) : "cc", "memory" : fault);
+    return true;
+fault:
+    return false;
+}
+static WINAPI __attribute__((noinline)) TT_HSTR_NOSP HRESULT make_hstring(const WCHAR *s, uint32_t n, hstr **out)
+{
+    if (!out || !hstr_range_ok(out, sizeof *out)) return (HRESULT)0x80004003;   /* E_POINTER */
     if (n > 0x7FFFFFF0u / sizeof(WCHAR)) return (HRESULT)0x8007000E;
-    if (n && (!s || !tt_mem_readable(s, (size_t)n * sizeof(WCHAR)))) return (HRESULT)0x80004003;
-    hstr *h = (hstr *)tt_heap_alloc(offsetof(hstr, refs) + sizeof(int) + (n + 1) * sizeof(WCHAR), false);   /* the process heap, as Windows */
+    size_t nbytes = (size_t)n * sizeof(WCHAR);
+    if (n && !hstr_probe_read(s, nbytes)) return (HRESULT)0x80004003;
+    hstr *h = (hstr *)tt_heap_alloc_ms(offsetof(hstr, refs) + sizeof(int) + ((size_t)n + 1) * sizeof(WCHAR), false);   /* the process heap, as Windows */
     if (!h) return (HRESULT)0x8007000E;
     WCHAR *d = (WCHAR *)((char *)h + offsetof(hstr, refs) + sizeof(int));
-    if (n && !tt_peek_copy(d, s, (size_t)n * sizeof(WCHAR))) {
-        tt_heap_free(h);
+    if (n && !tt_peek_copy(d, s, nbytes)) {
+        tt_heap_free_ms(h);
         return (HRESULT)0x80004003;
     }
     d[n] = 0;
     h->flags = 0; h->len = n; h->reserved[0] = h->reserved[1] = 0; h->buf = d; h->refs = 1;
     if (!tt_poke(out, h)) {
-        tt_heap_free(h);
+        tt_heap_free_ms(h);
         return (HRESULT)0x80004003;
     }
     return 0;
 }
-static WINAPI HRESULT tt_WindowsCreateString(const WCHAR *s, uint32_t n, hstr **out)
+static WINAPI TT_HSTR_NOSP HRESULT tt_WindowsCreateString(const WCHAR *s, uint32_t n, hstr **out)
 {
     /* Windows (Wine's tests): no out is E_INVALIDARG, no characters for a length E_POINTER (both were the
      * 16-bit E_INVALIDARG 0x80000003) */
     if (!out) return (HRESULT)0x80070057;
-    if (!tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003;
     hstr *nil = nullptr;
-    if (!tt_poke(out, nil)) return (HRESULT)0x80004003;
+    if (!hstr_range_ok(out, sizeof *out) || !tt_poke(out, nil)) return (HRESULT)0x80004003;
     if (!s && n) return (HRESULT)0x80004003;
     if (!n) return 0;   /* the empty string is NULL */
     return make_hstring(s, n, out);
 }
-static WINAPI HRESULT tt_WindowsCreateStringReference(const WCHAR *s, uint32_t n, void *header, hstr **out)
+static WINAPI TT_HSTR_NOSP HRESULT tt_WindowsCreateStringReference(const WCHAR *s, uint32_t n, void *header, hstr **out)
 {
     if (!out || !header) return (HRESULT)0x80070057;   /* E_INVALIDARG */
-    if (!tt_mem_writable(out, sizeof *out) || !tt_mem_writable(header, sizeof(hstr_hdr))) return (HRESULT)0x80004003;   /* E_POINTER */
     hstr *nil = nullptr;
-    if (!tt_poke(out, nil)) return (HRESULT)0x80004003;
+    if (!hstr_range_ok(out, sizeof *out) || !tt_poke(out, nil) || !hstr_touch_hdr(header))
+        return (HRESULT)0x80004003;                    /* E_POINTER */
     if (!s && n) return (HRESULT)0x80004003;           /* E_POINTER */
     if (s) {
         if (n > 0x7FFFFFF0u / sizeof(WCHAR)) return (HRESULT)0x8007000E;
-        if (!tt_mem_readable(s, ((size_t)n + 1) * sizeof(WCHAR))) return (HRESULT)0x80004003;
+        if (!hstr_range_ok(s, ((size_t)n + 1) * sizeof(WCHAR))) return (HRESULT)0x80004003;
         WCHAR term = 0;
         if (!tt_peek_u16(s + n, &term)) return (HRESULT)0x80004003;
+        if (__builtin_expect((((uintptr_t)s ^ (uintptr_t)(s + n)) >= 4096u), 0) &&
+            !hstr_probe_read_slow(s, (size_t)n * sizeof(WCHAR)))
+            return (HRESULT)0x80004003;
         if (term) return (HRESULT)0x80000017;          /* E_STRING_NOT_NULL_TERMINATED, also for length 0 */
     }
     if (!n) return 0;
-    hstr_hdr hdr = { 1, n, { 0, 0 }, s };   /* only the header: refs would be past HSTRING_HEADER on x64 */
-    if (!tt_poke_copy(header, &hdr, sizeof hdr)) return (HRESULT)0x80004003;
+    hstr_hdr *hd = (hstr_hdr *)header;   /* only the header: refs would be past HSTRING_HEADER on x64 */
+    if (!tt_poke(&hd->flags, 1u) || !tt_poke(&hd->len, n) ||
+        !tt_poke(&hd->reserved[0], 0u) || !tt_poke(&hd->reserved[1], 0u) ||
+        !tt_poke(&hd->buf, s))
+        return (HRESULT)0x80004003;
     hstr *h = (hstr *)header;
     if (!tt_poke(out, h)) return (HRESULT)0x80004003;
     return 0;
 }
-static WINAPI HRESULT tt_WindowsDeleteString(hstr *h)
+static WINAPI TT_HSTR_NOSP HRESULT tt_WindowsDeleteString(hstr *h)
 {
-    if (h && !(h->flags & 1) && __atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL) == 0) tt_heap_free(h);
+    if (h && !(h->flags & 1) && __atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL) == 0) tt_heap_free_ms(h);
     return 0;
 }
-static WINAPI HRESULT tt_WindowsDuplicateString(hstr *h, hstr **out)
+static WINAPI TT_HSTR_NOSP HRESULT tt_WindowsDuplicateString(hstr *h, hstr **out)
 {
     if (!out) return (HRESULT)0x80070057;
-    if (!tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003;
     hstr *nil = nullptr;
-    if (!tt_poke(out, nil)) return (HRESULT)0x80004003;
+    if (!hstr_range_ok(out, sizeof *out) || !tt_poke(out, nil)) return (HRESULT)0x80004003;
     if (!h) return 0;
-    hstr_hdr hdr{};
-    if (!read_hstr_hdr(h, &hdr)) return (HRESULT)0x80004003;
-    if (hdr.flags & 1) return make_hstring(hdr.buf, hdr.len, out);   /* a reference becomes a real copy */
-    if (!tt_mem_writable(&h->refs, sizeof h->refs)) return (HRESULT)0x80004003;
-    __atomic_add_fetch(&h->refs, 1, __ATOMIC_ACQ_REL);
+    uint32_t flags = 0, len = 0;
+    const WCHAR *buf = nullptr;
+    if (!hstr_read_hdr(h, &flags, &len, &buf)) return (HRESULT)0x80004003;
+    if (flags & 1) return make_hstring(buf, len, out);   /* a reference becomes a real copy */
+    if (!hstr_range_ok(&h->refs, sizeof h->refs) || !hstr_inc_refs(&h->refs)) return (HRESULT)0x80004003;
     if (!tt_poke(out, h)) {
         __atomic_sub_fetch(&h->refs, 1, __ATOMIC_ACQ_REL);
         return (HRESULT)0x80004003;
@@ -2913,65 +3001,58 @@ static WINAPI const WCHAR *tt_WindowsGetStringRawBuffer(hstr *h, uint32_t *len)
 }
 static WINAPI uint32_t tt_WindowsGetStringLen(hstr *h) { return h ? h->len : 0; }
 static WINAPI BOOL tt_WindowsIsStringEmpty(hstr *h) { return !h || !h->len; }
-static WINAPI HRESULT tt_WindowsCompareStringOrdinal(hstr *a, hstr *b, int32_t *r)
+static WINAPI TT_HSTR_NOSP HRESULT tt_WindowsCompareStringOrdinal(hstr *a, hstr *b, int32_t *r)
 {
     if (!r) return (HRESULT)0x80070057;
-    if (!tt_mem_writable(r, sizeof *r)) return (HRESULT)0x80004003;
-    hstr_hdr ha{}, hb{};
-    if (a && !read_hstr_hdr(a, &ha)) return (HRESULT)0x80004003;
-    if (b && !read_hstr_hdr(b, &hb)) return (HRESULT)0x80004003;
-    uint32_t la = a ? ha.len : 0, lb = b ? hb.len : 0;
-    const WCHAR *pa = la ? ha.buf : empty_w, *pb = lb ? hb.buf : empty_w;
-    if (la && (!pa || (uint64_t)la > SIZE_MAX / sizeof(WCHAR) || !tt_mem_readable(pa, (size_t)la * sizeof(WCHAR))))
+    if (!hstr_range_ok(r, sizeof *r)) return (HRESULT)0x80004003;
+    uint32_t fa = 0, fb = 0, la = 0, lb = 0;
+    const WCHAR *pa = empty_w, *pb = empty_w;
+    if (a && !hstr_read_hdr(a, &fa, &la, &pa)) return (HRESULT)0x80004003;
+    if (b && !hstr_read_hdr(b, &fb, &lb, &pb)) return (HRESULT)0x80004003;
+    if (la && ((uint64_t)la > SIZE_MAX / sizeof(WCHAR) || !hstr_probe_read(pa, (size_t)la * sizeof(WCHAR))))
         return (HRESULT)0x80004003;
-    if (lb && (!pb || (uint64_t)lb > SIZE_MAX / sizeof(WCHAR) || !tt_mem_readable(pb, (size_t)lb * sizeof(WCHAR))))
+    if (lb && ((uint64_t)lb > SIZE_MAX / sizeof(WCHAR) || !hstr_probe_read(pb, (size_t)lb * sizeof(WCHAR))))
         return (HRESULT)0x80004003;
     int32_t c = 0;
-    uint32_t common = la < lb ? la : lb;
-    WCHAR ca[256], cb[256];
-    for (uint32_t off = 0; off < common && !c; ) {
-        uint32_t chunk = common - off > 256u ? 256u : common - off;
-        if (!tt_peek_copy(ca, pa + off, (size_t)chunk * sizeof(WCHAR)) ||
-            !tt_peek_copy(cb, pb + off, (size_t)chunk * sizeof(WCHAR)))
-            return (HRESULT)0x80004003;
-        for (uint32_t i = 0; i < chunk && !c; i++)
-            c = ca[i] < cb[i] ? -1 : ca[i] > cb[i] ? 1 : 0;
-        off += chunk;
+    if (pa != pb) {
+        uint32_t common = la < lb ? la : lb;
+        for (uint32_t i = 0; i < common; i++) {
+            uint16_t wa = 0, wb = 0;
+            if (!tt_peek_u16(pa + i, &wa) || !tt_peek_u16(pb + i, &wb))
+                return (HRESULT)0x80004003;
+            if (wa != wb) { c = wa < wb ? -1 : 1; break; }
+        }
     }
     if (!c) c = la < lb ? -1 : la > lb ? 1 : 0;
     if (!tt_poke(r, c)) return (HRESULT)0x80004003;
     return 0;
 }
-static WINAPI HRESULT tt_WindowsConcatString(hstr *a, hstr *b, hstr **out)
+static WINAPI TT_HSTR_NOSP HRESULT tt_WindowsConcatString(hstr *a, hstr *b, hstr **out)
 {
     if (!out) return (HRESULT)0x80070057;
-    if (!tt_mem_writable(out, sizeof *out)) return (HRESULT)0x80004003;
     hstr *nil = nullptr;
-    if (!tt_poke(out, nil)) return (HRESULT)0x80004003;
-    hstr_hdr ha{}, hb{};
-    if (a && !read_hstr_hdr(a, &ha)) return (HRESULT)0x80004003;
-    if (b && !read_hstr_hdr(b, &hb)) return (HRESULT)0x80004003;
-    uint32_t la = a ? ha.len : 0, lb = b ? hb.len : 0;
+    if (!hstr_range_ok(out, sizeof *out) || !tt_poke(out, nil)) return (HRESULT)0x80004003;
+    uint32_t fa = 0, fb = 0, la = 0, lb = 0;
+    const WCHAR *pa = nullptr, *pb = nullptr;
+    if (a && !hstr_read_hdr(a, &fa, &la, &pa)) return (HRESULT)0x80004003;
+    if (b && !hstr_read_hdr(b, &fb, &lb, &pb)) return (HRESULT)0x80004003;
     if (!la || !lb) return tt_WindowsDuplicateString(la ? a : lb ? b : nullptr, out);   /* one side empty: the other string itself, as Windows */
     uint64_t total = (uint64_t)la + lb;
     if (total > 0x7FFFFFF0u / sizeof(WCHAR)) return (HRESULT)0x8007000E;
-    const WCHAR *pa = ha.buf, *pb = hb.buf;
-    NTSTATUS pst;
-    if (!pa || !pb ||
-        !tt_probe_read_range(pa, (size_t)la * sizeof(WCHAR), &pst) ||
-        !tt_probe_read_range(pb, (size_t)lb * sizeof(WCHAR), &pst))
+    size_t ba = (size_t)la * sizeof(WCHAR), bb = (size_t)lb * sizeof(WCHAR);
+    if (!hstr_probe_read(pa, ba) || !hstr_probe_read(pb, bb))
         return (HRESULT)0x80004003;   /* E_POINTER */
-    hstr *h = (hstr *)tt_heap_alloc(offsetof(hstr, refs) + sizeof(int) + ((size_t)total + 1) * sizeof(WCHAR), false);
+    hstr *h = (hstr *)tt_heap_alloc_ms(offsetof(hstr, refs) + sizeof(int) + ((size_t)total + 1) * sizeof(WCHAR), false);
     if (!h) return (HRESULT)0x8007000E;
     WCHAR *d = (WCHAR *)((char *)h + offsetof(hstr, refs) + sizeof(int));
-    if (!tt_peek_copy(d, pa, (size_t)la * sizeof(WCHAR)) || !tt_peek_copy(d + la, pb, (size_t)lb * sizeof(WCHAR))) {
-        tt_heap_free(h);
+    if (!tt_peek_copy(d, pa, ba) || !tt_peek_copy(d + la, pb, bb)) {
+        tt_heap_free_ms(h);
         return (HRESULT)0x80004003;
     }
     d[total] = 0;
     h->flags = 0; h->len = (uint32_t)total; h->reserved[0] = h->reserved[1] = 0; h->buf = d; h->refs = 1;
     if (!tt_poke(out, h)) {
-        tt_heap_free(h);
+        tt_heap_free_ms(h);
         return (HRESULT)0x80004003;
     }
     return 0;

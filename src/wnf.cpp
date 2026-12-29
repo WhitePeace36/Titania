@@ -764,6 +764,17 @@ static WINAPI NTSTATUS_ tt_NtCreateWnfStateName(uint64_t *state_out, ULONG name_
     uint64_t encoded = 0;
     {
         tt::ScopedLock lk(wnf_store_lock);
+        auto &stmap = wnf_states();
+        size_t need = sizeof(std::pair<const uint64_t, wnf_state_entry>) + 64u, next_sz = 0;
+        if (!tt::checked_add(stmap.size(), (size_t)1u, &next_sz)) return ST_NO_MEMORY;
+        if (next_sz >= stmap.bucket_count()) {
+            size_t base = stmap.bucket_count() > (size_t)16u ? stmap.bucket_count() : (size_t)16u;
+            size_t rehash_bytes = 0;
+            if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+                !tt::checked_add(need, rehash_bytes, &need))
+                return ST_NO_MEMORY;
+        }
+        if (!tt::try_alloc_probe(need)) return ST_NO_MEMORY;
         uint64_t seq = wnf_next_seq++;
         uint64_t raw = 1ull /* Version=1 */
                      | ((uint64_t)(name_lifetime_arg & 3u) << 4)
@@ -780,7 +791,7 @@ static WINAPI NTSTATUS_ tt_NtCreateWnfStateName(uint64_t *state_out, ULONG name_
             e.has_type = true;
             memcpy(e.type_id, staged_type, 16);
         }
-        wnf_states()[encoded] = std::move(e);
+        stmap.emplace(encoded, std::move(e));
     }
     return tt_poke_copy(state_out, &encoded, sizeof encoded) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
 }
@@ -1039,9 +1050,16 @@ NTSTATUS tt_wnf_rtl_publish(uint64_t state_name, const void *type_id, const void
             if (cur_stamp != match_stamp) return (NTSTATUS)ST_UNSUCCESSFUL;
         }
         if (it == stmap.end()) {
-            size_t need = sizeof(std::pair<const uint64_t, wnf_state_entry>) + 64u + len;
-            if (stmap.size() + 1u > stmap.bucket_count())
-                need += (stmap.bucket_count() * 3u + 32u) * sizeof(void *);
+            size_t need = sizeof(std::pair<const uint64_t, wnf_state_entry>) + 64u, next_sz = 0;
+            if (!tt::checked_add(need, (size_t)len, &need) || !tt::checked_add(stmap.size(), (size_t)1u, &next_sz))
+                return (NTSTATUS)ST_NO_MEMORY;
+            if (next_sz >= stmap.bucket_count()) {
+                size_t base = stmap.bucket_count() > (size_t)16u ? stmap.bucket_count() : (size_t)16u;
+                size_t rehash_bytes = 0;
+                if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+                    !tt::checked_add(need, rehash_bytes, &need))
+                    return (NTSTATUS)ST_NO_MEMORY;
+            }
             if (!tt::try_alloc_probe(need)) return (NTSTATUS)ST_NO_MEMORY;
             wnf_state_entry e{};
             e.name = state_name;

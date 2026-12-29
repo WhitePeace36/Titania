@@ -606,6 +606,27 @@ void record_disc_oid_locked(uint64_t oid)
                    tt::checked_add(extra, rehash_b, &extra);
     if (probe_ok && tt::try_alloc_probe(extra)) disc_oids.insert(oid);
 }
+template <class C>
+static bool orpc_hash_insert_bytes(const C &c, size_t *out) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t base = c.bucket_count() > (size_t)16u ? c.bucket_count() : (size_t)16u;
+        size_t rehash_b = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_b) ||
+            !tt::checked_add(need, rehash_b, &need))
+            return false;
+    }
+    *out = need;
+    return true;
+}
+template <class C>
+static bool orpc_hash_insert_oom_ok(const C &c) noexcept
+{
+    size_t need = 0;
+    return orpc_hash_insert_bytes(c, &need) && tt::try_alloc_probe(need);
+}
 void free_export(Export *e) { for (ExportItf *x : e->itfs) delete x; delete e; }
 void pin_export_locked(Export *e, pthread_t self) { exp_pinners.push_back({ e, self, tt_thread_has_teb() ? tt_current()->tid : 0 }); }
 void unpin_export(Export *e, pthread_t self)
@@ -1335,9 +1356,17 @@ HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
         if (!p) {
             if (void **vt = vtbl_for(d)) p = new (std::nothrow) ProxyItf{ vt, m, d, g };
             if (p) {
-                m->itfs.push_back(p);
-                tt::ScopedLock pl(proxy_ptr_lock);
-                live_proxy_ptrs[p] = m;
+                bool ok = tt::try_vec_grow(m->itfs, m->itfs.size() + 1);
+                if (ok) {
+                    tt::ScopedLock pl(proxy_ptr_lock);
+                    if (live_proxy_ptrs.count(p) || orpc_hash_insert_oom_ok(live_proxy_ptrs)) {
+                        m->itfs.push_back(p);
+                        live_proxy_ptrs[p] = m;
+                    } else {
+                        ok = false;
+                    }
+                }
+                if (!ok) { delete p; p = nullptr; }
             }
         }
     }
@@ -2002,15 +2031,25 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
             if (!p) {
                 oom = true;
             } else {
-                if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE))
-                    __atomic_store_n(&ch->disconnected, true, __ATOMIC_RELEASE);
-                m->itfs.push_back(p);
-                {
+                bool ok = tt::try_vec_grow(m->itfs, m->itfs.size() + 1);
+                if (ok) {
                     tt::ScopedLock pl(proxy_ptr_lock);
-                    live_proxy_ptrs[itf] = m;
+                    if (live_proxy_ptrs.count(itf) || orpc_hash_insert_oom_ok(live_proxy_ptrs)) {
+                        if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE))
+                            __atomic_store_n(&ch->disconnected, true, __ATOMIC_RELEASE);
+                        m->itfs.push_back(p);
+                        live_proxy_ptrs[itf] = m;
+                    } else {
+                        ok = false;
+                    }
                 }
-                buf_undo.end();
-                ch_undo.end();
+                if (!ok) {
+                    delete p;
+                    oom = true;
+                } else {
+                    buf_undo.end();
+                    ch_undo.end();
+                }
             }
         }
     }
@@ -2435,6 +2474,13 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
         auto it = by_identity->find(id);
         if (it != by_identity->end()) { e = (*exports)[it->second]; drop_id = id; }
         else {
+            size_t ex_need = 0, bi_need = 0, tot = 0;
+            if (!orpc_hash_insert_bytes(*exports, &ex_need) ||
+                !orpc_hash_insert_bytes(*by_identity, &bi_need) ||
+                !tt::checked_add(ex_need, bi_need, &tot) ||
+                !tt::try_alloc_probe(tot)) {
+                lk.unlock(); id_undo.end(); safe_release(id); return E_OUTOFMEMORY;
+            }
             e = new (std::nothrow) Export{ next_oid++, id, apt, {}, {}, 0, 0, false, false };   /* keeps the identity's reference */
             if (!e) { lk.unlock(); id_undo.end(); safe_release(id); return E_OUTOFMEMORY; }
             if (!next_oid) next_oid = 1;
@@ -2560,7 +2606,7 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
             }
             claimed = true;
         }
-        bool won = false;
+        bool won = false, oom = false;
         {
             tt::ScopedLock l(prox_lock);
             ProxyMgr *existing = find_proxy_locked(ref.pid, ref.oid, cur_apt);
@@ -2568,13 +2614,19 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
                 mgr_addref(existing);
                 m = existing;
             } else {
-                proxies[ProxyKey{ ref.pid, ref.oid, cur_apt }] = cand;
-                {
-                    tt::ScopedLock pl(proxy_ptr_lock);
+                tt::ScopedLock pl(proxy_ptr_lock);
+                size_t p_need = 0, lp_need = 0, tot = 0;
+                if (!orpc_hash_insert_bytes(proxies, &p_need) ||
+                    !orpc_hash_insert_bytes(live_proxy_ptrs, &lp_need) ||
+                    !tt::checked_add(p_need, lp_need, &tot) ||
+                    !tt::try_alloc_probe(tot)) {
+                    oom = true;
+                } else {
+                    proxies[ProxyKey{ ref.pid, ref.oid, cur_apt }] = cand;
                     live_proxy_ptrs[cand] = cand;
+                    m = cand;
+                    won = true;
                 }
-                m = cand;
-                won = true;
             }
         }
         if (!won) {
@@ -2584,6 +2636,7 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
                 oneway(ref.pid, M_RELEASE, ref.oid, (DWORD)getpid(), 1);
         }
         release_sender_ref();
+        if (oom) return E_OUTOFMEMORY;
     }
     tt::UnwindUndo m_undo(m, [](void *p) { mgr_release(static_cast<ProxyMgr *>(p)); });
     HRESULT hr = mgr_qi(m, iid, out);

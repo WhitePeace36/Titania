@@ -451,18 +451,14 @@ static bool try_probe_uset_insert(const S &set, size_t add_count) noexcept
     if (!add_count) return true;
     size_t next_sz = 0, node_bytes = 0;
     if (!tt::checked_add(set.size(), add_count, &next_sz) ||
-        !tt::checked_mul(add_count, (size_t)64u, &node_bytes))
+        !tt::checked_mul(add_count, sizeof(typename S::value_type) + (size_t)64u, &node_bytes))
         return false;
     size_t probe = node_bytes;
     size_t bc = set.bucket_count();
-    if (bc == 0 || (double)next_sz > (double)bc * set.max_load_factor()) {
-        size_t nb = bc ? bc : 16u;
-        while (nb < next_sz) {
-            if (nb > SIZE_MAX / 2u) return false;
-            nb *= 2u;
-        }
+    if (next_sz >= bc) {
+        size_t base = std::max<size_t>(std::max<size_t>(bc, next_sz), (size_t)16u);
         size_t bbytes = 0;
-        if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(probe, bbytes, &probe))
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) || !tt::checked_add(probe, bbytes, &probe))
             return false;
     }
     return tt::try_alloc_probe(probe);
@@ -1206,12 +1202,12 @@ static bool read_guid_key(const void *p, GuidKey_ *out, DWORD *err_out)
 template <class Map>
 static bool map_insert_oom_ok(const Map &m)
 {
-    size_t need = sizeof(typename Map::value_type) + 64u;
-    if (m.size() + 1u >= m.bucket_count()) {
-        size_t nb = m.bucket_count() ? m.bucket_count() : 16u;
+    size_t need = sizeof(typename Map::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= m.bucket_count()) {
+        size_t base = std::max<size_t>(m.bucket_count(), (size_t)16u);
         size_t bbytes = 0;
-        if (!tt::checked_mul(nb, (size_t)3u, &nb) || !tt::checked_add(nb, (size_t)32u, &nb) ||
-            !tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
             return false;
     }
     return tt::try_alloc_probe(need);

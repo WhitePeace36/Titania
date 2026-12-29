@@ -91,6 +91,21 @@ std::vector<std::string> all_volume_names()
 struct vol_iter { DWORD magic; int next; };
 pthread_mutex_t g_vol_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<vol_iter *> g_vol_iters;
+
+template <class C>
+static bool k32m_hash_insert_oom_ok(const C &c) noexcept
+{
+    size_t need = sizeof(typename C::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t base = std::max<size_t>(c.bucket_count(), (size_t)16u);
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(need, rehash_bytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 }
 
 static WINAPI HANDLE tt_FindFirstVolumeW(WCHAR *out, DWORD n)
@@ -101,7 +116,15 @@ static WINAPI HANDLE tt_FindFirstVolumeW(WCHAR *out, DWORD n)
     if (!copy_w(vols[0], out, n, &err)) { tt_set_last_error(err); return INVALID_HANDLE_VALUE; }
     vol_iter *it = new (std::nothrow) vol_iter{ 0x564F4C49, 1 };
     if (!it) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    { tt::ScopedLock l(g_vol_lock); g_vol_iters.insert(it); }
+    {
+        tt::ScopedLock l(g_vol_lock);
+        if (!k32m_hash_insert_oom_ok(g_vol_iters)) {
+            delete it;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return INVALID_HANDLE_VALUE;
+        }
+        g_vol_iters.insert(it);
+    }
     return (HANDLE)it;
 }
 static bool vol_peek_next(HANDLE h, int *out_idx, std::string *out_vol)
@@ -866,10 +889,7 @@ void tt_vdl_note_eof(dev_t dev, ino_t ino, LONGLONG prev_size, LONGLONG new_size
     auto it = vdl_map->find(k);
     if (new_size > prev_size) {
         if (it == vdl_map->end()) {
-            size_t need = sizeof(std::pair<const vdl_key, int64_t>) + 64u;
-            if (vdl_map->size() + 1u > vdl_map->bucket_count())
-                need += (vdl_map->bucket_count() * 3u + 32u) * sizeof(void *);
-            if (!tt::try_alloc_probe(need)) return;
+            if (!k32m_hash_insert_oom_ok(*vdl_map)) return;
             vdl_map->emplace(k, prev_size);
         } else if (prev_size < it->second) {
             it->second = prev_size;
@@ -908,10 +928,7 @@ static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
     } else if (it != vdl_map->end()) {
         it->second = len;
     } else {
-        size_t need = sizeof(std::pair<const vdl_key, int64_t>) + 64u;
-        if (vdl_map->size() + 1u > vdl_map->bucket_count())
-            need += (vdl_map->bucket_count() * 3u + 32u) * sizeof(void *);
-        if (!tt::try_alloc_probe(need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return FALSE; }
+        if (!k32m_hash_insert_oom_ok(*vdl_map)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return FALSE; }
         vdl_map->emplace(k, len);
     }
     vdl_count.store(vdl_map->size(), std::memory_order_release);
@@ -1029,7 +1046,9 @@ void find_inode(const std::string &start_dir, const std::string &limit_root, dev
             struct stat dst;
             if (fstat(fd, &dst) || dst.st_dev != dev) { close(fd); continue; }
             if (is_root) { wave_root_ino = dst.st_ino; wave_root_ok = true; }
-            if (!visited.insert((uint64_t)dst.st_ino).second) { close(fd); continue; }
+            if (visited.count((uint64_t)dst.st_ino)) { close(fd); continue; }
+            if (!k32m_hash_insert_oom_ok(visited)) { close(fd); return; }
+            visited.insert((uint64_t)dst.st_ino);
             if (dst.st_ino == ino) {
                 out->push_back(d);
                 if (out->size() >= max) { close(fd); break; }

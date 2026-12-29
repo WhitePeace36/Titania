@@ -875,11 +875,12 @@ static bool uaw_read_str(const void *p, size_t max_chars, std::u16string &out)
 template <class Map>
 static bool map_insert_oom_ok(const Map &m)
 {
-    size_t need = sizeof(typename Map::value_type) + 64u;
-    if (m.size() + 1u > m.bucket_count()) {
-        size_t nb = m.bucket_count() ? m.bucket_count() * 2u : 16u;
+    size_t need = sizeof(typename Map::value_type) + 64u, next_sz = 0;
+    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= m.bucket_count()) {
+        size_t base = std::max<size_t>(m.bucket_count(), (size_t)16u);
         size_t bbytes = 0;
-        if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
             return false;
     }
     return tt::try_alloc_probe(need);
@@ -2526,18 +2527,7 @@ static WINAPI BOOL tt_HeapSetFlags(HANDLE hHeap, DWORD dwFlags)
         it->second = dwFlags;
         return TRUE;
     }
-    size_t bbytes = 0;
-    if (g_heap_flags_k2.size() + 1 >= g_heap_flags_k2.bucket_count()) {
-        size_t nb = 0;
-        if (!tt::checked_mul(g_heap_flags_k2.bucket_count(), (size_t)2u, &nb) ||
-            !tt::checked_add(nb, (size_t)16u, &nb) ||
-            !tt::checked_mul(nb, sizeof(void *), &bbytes)) {
-            tt_set_last_error(ERR_OUTOFMEMORY_K2);
-            return FALSE;
-        }
-    }
-    size_t probe = 0;
-    if (!tt::checked_add((size_t)64u, bbytes, &probe) || !tt::try_alloc_probe(probe)) {
+    if (!map_insert_oom_ok(g_heap_flags_k2)) {
         tt_set_last_error(ERR_OUTOFMEMORY_K2);
         return FALSE;
     }

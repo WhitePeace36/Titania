@@ -1920,17 +1920,22 @@ void share_chain(tt_http_share *s, std::vector<std::string> &certs)
     auto it = c.find(certs[0]);
     if (certs.size() > 1) {
         if (it == c.end() || it->second != certs) {
-            size_t need = certs[0].size() + 128;
-            bool ok = !__builtin_mul_overflow(certs.size(), sizeof(std::string), &need) &&
-                      !__builtin_add_overflow(need, certs[0].size() + 128, &need);
+            size_t need = 0;
+            bool ok = tt::checked_mul(certs.size(), sizeof(std::string), &need) &&
+                      tt::checked_add(need, sizeof(decltype(s->chains)::value_type) + 128u, &need) &&
+                      tt::checked_add(need, certs[0].size(), &need);
             for (size_t i = 0; ok && i < certs.size(); i++)
-                ok = !__builtin_add_overflow(need, certs[i].size() + 32, &need);
+                ok = tt::checked_add(need, certs[i].size(), &need) &&
+                     tt::checked_add(need, (size_t)32u, &need);
             if (ok && it == c.end()) {
-                size_t nb = std::max<size_t>(c.bucket_count() * 2, 16);
-                size_t bbytes = 0;
-                if (c.size() + 1 >= (size_t)(c.bucket_count() * c.max_load_factor()))
-                    ok = !__builtin_mul_overflow(nb, sizeof(void *), &bbytes) &&
-                         !__builtin_add_overflow(need, bbytes, &need);
+                size_t next_sz = 0;
+                ok = tt::checked_add(c.size(), (size_t)1u, &next_sz);
+                if (ok && next_sz >= c.bucket_count()) {
+                    size_t base = std::max<size_t>(c.bucket_count(), (size_t)16u);
+                    size_t bbytes = 0;
+                    ok = tt::checked_mul(base, (size_t)3u * sizeof(void *), &bbytes) &&
+                         tt::checked_add(need, bbytes, &need);
+                }
             }
             if (ok && tt::try_alloc_probe(need)) {
                 if (it != c.end()) it->second = certs;

@@ -20926,3 +20926,18 @@ src/msasn1.cpp                        ^test_h33_p1_afd_qmgr_abi_1440\b
 src/ntdll_alpc_ext.cpp                ^test_h33_p1_afd_qmgr_abi_1440\b
 src/ntdll_nls_ext.cpp                 ^test_h33_p1_afd_qmgr_abi_1440\b
 tests/test_h33_p1_afd_qmgr_abi_1440.c ^test_h33_p1_afd_qmgr_abi_1440\b
+
+# test_h33_p1_av01_rehash1_1440: Bug Hunt 33 P1 Wave 7 (H33-AV-01 rehash OOM probes Part 1 + H33-PERF-06 0-XMM WinRT HSTRING)
+src/file.cpp                          ^test_h33_p1_av01_rehash1_1440\b
+src/http.cpp                          ^test_h33_p1_av01_rehash1_1440\b
+src/imm.cpp                           ^test_h33_p1_av01_rehash1_1440\b
+src/kernel32_console_vdm_ext.cpp      ^test_h33_p1_av01_rehash1_1440\b
+src/kernel32_more.cpp                 ^test_h33_p1_av01_rehash1_1440\b
+src/kernel32_nls_cal_ext.cpp          ^test_h33_p1_av01_rehash1_1440\b
+src/kernelbase_internal_ext.cpp       ^test_h33_p1_av01_rehash1_1440\b
+src/kernelbase_win10_sec.cpp          ^test_h33_p1_av01_rehash1_1440\b
+src/menu.cpp                          ^test_h33_p1_av01_rehash1_1440\b
+src/orpc.cpp                          ^test_h33_p1_av01_rehash1_1440\b
+src/session.cpp                       ^test_h33_p1_av01_rehash1_1440\b
+src/wnf.cpp                           ^test_h33_p1_av01_rehash1_1440\b
+tests/test_h33_p1_av01_rehash1_1440.c ^test_h33_p1_av01_rehash1_1440\b
