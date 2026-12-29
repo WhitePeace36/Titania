@@ -785,15 +785,57 @@ static inline int tt_host_fault_log_slot(uintptr_t site, uintptr_t region, int s
 /* A walk of host frames faulted: out of the fault handler, back to the walk's guard. The interrupted code's signals are open again
  * first: the handler blocks SIG_SUSPEND (bug: it stayed blocked, and SuspendThread waited for ever for the thread and for every
  * thread it started). The guard goes before that: a SuspendThread that waited stops the thread right there, and a
- * SetThreadContext may take it away from the walk (bug: its next fault then jumped into the dead frame). */
-[[noreturn]] static inline void tt_walk_fault_jump(const ucontext_t *uc)
+ * SetThreadContext may take it away from the walk (bug: its next fault then jumped into the dead frame). The kernel entered the
+ * handler with default MXCSR (0x1f80) and x87 control word (0x037f): restore both from the signal frame before jumping. */
+[[noreturn]] static inline void tt_walk_fault_jump(const ucontext_t *uc, uint32_t mxcsr_mask)
 {
     extern __thread sigjmp_buf *tt_unwind_guard;
     sigjmp_buf *guard = tt_unwind_guard;
     tt_unwind_guard = NULL;
     if (tt_sig_top *top = tt_sig_top_of(uc); top && (uintptr_t)guard - (uintptr_t)uc->uc_stack.ss_sp >= top->trap - (uintptr_t)uc->uc_stack.ss_sp) top->trap = 0;   /* (SIGTRAP's handler is left too) */
+    if (uc->uc_mcontext.fpregs) {
+#ifdef __x86_64__
+        const uint16_t cwd = uc->uc_mcontext.fpregs->cwd;
+        const uint32_t mxcsr = uc->uc_mcontext.fpregs->mxcsr & mxcsr_mask;
+        __asm__ volatile("fldcw %0\n\tldmxcsr %1" : : "m"(cwd), "m"(mxcsr) : "memory");
+#else
+        const uint8_t *fp = (const uint8_t *)uc->uc_mcontext.fpregs;
+        uint16_t cwd, magic;
+        memcpy(&cwd, fp, 2);
+        memcpy(&magic, fp + 110, 2);
+        __asm__ volatile("fldcw %0" : : "m"(cwd) : "memory");
+        if (magic != 0xffffu) {
+            uint32_t mxcsr;
+            memcpy(&mxcsr, fp + 112 + 24, 4);
+            mxcsr &= mxcsr_mask;
+            __asm__ volatile("ldmxcsr %0" : : "m"(mxcsr) : "memory");
+        }
+#endif
+    }
     syscall(SYS_rt_sigprocmask, SIG_SETMASK, &uc->uc_sigmask, NULL, _NSIG / 8);
     tt_real_siglongjmp(*guard, 1);
+}
+/* TitaniaSehGuardTest(NULL, addr, 0x7E57000D) with TITANIA_TEST_HOOKS=1: read *addr under tt_unwind_guard
+ * while SIG_SUSPEND is blocked (as in suspend_handler's walk); returns 1 if the walk jumped without lifting PAGE_GUARD. */
+static inline DWORD tt_test_walk_in_suspend(const void *addr)
+{
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    sigset_t m, old;
+    sigemptyset(&m);
+    sigaddset(&m, SIG_SUSPEND);
+    pthread_sigmask(SIG_BLOCK, &m, &old);
+    sigjmp_buf jb, *outer = tt_unwind_guard;
+    volatile DWORD jumped = 0;
+    if (sigsetjmp(jb, 0) == 0) {
+        tt_unwind_guard = &jb;
+        volatile uint8_t v = *(const volatile uint8_t *)addr;
+        (void)v;
+    } else {
+        jumped = 1;
+    }
+    tt_unwind_guard = outer;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return jumped;
 }
 /* TitaniaSehGuardTest(NULL, bad, 0x7E570002) with TITANIA_TEST_HOOKS=1: a write to 'bad' with the stack pointer on the
  * alternate signal stack, as a fault inside one of the runtime's signal handlers has it */

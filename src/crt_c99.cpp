@@ -267,6 +267,7 @@ static CDECL int tt__heapmin(void) { tt_heap_compact_process(); tt_nosuspend_ent
 /* ------------------------------------------------------------------ conio: the console, not stdio. Input
  * comes from the terminal raw (no echo, no line buffering); _ungetch pushes one character back */
 extern int64_t tt_console_getch(bool wide, bool look);   /* console_input.cpp */
+extern bool tt_tty_fg(void);                             /* console_tty.cpp */
 extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);   /* pipe.cpp */
 extern ssize_t tt_pipe_raw_write(int fd, const void *buf, size_t n);        /* pipe.cpp */
 namespace {
@@ -282,12 +283,25 @@ int con_out() { static int fd = -2; if (fd == -2) { int t = tt_open_eintr("/dev/
 int raw_byte()
 {
     struct termios old, raw;
-    bool tty = !tcgetattr(0, &old);
-    if (tty) { raw = old; raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO); raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0; tcsetattr(0, TCSANOW, &raw); }
+    int r;
+    bool tty = tt_tty_fg();
+    if (tty) {
+        do { r = tcgetattr(0, &old); } while (r < 0 && errno == EINTR);
+        tty = !r;
+    }
+    if (tty) {
+        raw = old;
+        raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+        raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0;
+        do { r = tcsetattr(0, TCSANOW, &raw); } while (r < 0 && errno == EINTR);
+        if (r < 0) tty = false;
+    }
     unsigned char c = 0;
     ssize_t n;
     do { n = tt_pipe_raw_read(0, &c, 1, nullptr); } while (n < 0 && errno == EINTR);
-    if (tty) tcsetattr(0, TCSANOW, &old);
+    if (tty && tt_tty_fg()) {
+        do { r = tcsetattr(0, TCSANOW, &old); } while (r < 0 && errno == EINTR);
+    }
     return n == 1 ? (c == '\n' ? '\r' : c) : -1;
 }
 void put_utf8(unsigned cp)

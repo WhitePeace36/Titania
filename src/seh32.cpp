@@ -1617,9 +1617,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     extern __thread sigjmp_buf *tt_unwind_guard;
     /* A walk of host frames met a wrong unwind table (process.cpp, seh_host_unwind.cpp); memory faults only so SIGABRT is
      * never swallowed by siglongjmp. A protection fault may be its own next stack page or a guard page: those are opened
-     * first, below (bug: about half of all new threads lost their first exception across an API). */
+     * first, below (bug: about half of all new threads lost their first exception across an API). Not when SIG_SUSPEND is
+     * blocked in uc_sigmask (a walk inside the suspend handler): jump at once without lifting PAGE_GUARD or taking mem_lock. */
     bool walking = tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS);
-    if (walking && (in_fatal_crash || sig != SIGSEGV || si->si_code != SEGV_ACCERR)) tt_walk_fault_jump(uc);
+    if (walking && (in_fatal_crash || sig != SIGSEGV || si->si_code != SEGV_ACCERR || sigismember(&uc->uc_sigmask, SIG_SUSPEND) == 1)) tt_walk_fault_jump(uc, host_mxcsr_mask);
     /* Re-entrancy guard (SA_NODEFER is set): checked before tt_vm_fault/in_host_code so a secondary
      * fault during fatal crash logging never takes locks or enters Windows SEH dispatch. */
     if (in_fatal_crash) {
@@ -1742,7 +1743,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             if (host && !leaves) return;
         }
         if (vm == 1 && (!pe_thread || walking)) return;   /* host thread or unwind walker: lift & retry */
-        if (walking && !leaves) { tt_in_fault_handler--; tt_walk_fault_jump(uc); }
+        if (walking && !leaves) { tt_in_fault_handler--; tt_walk_fault_jump(uc, host_mxcsr_mask); }
         /* the trap flag carried into the runtime's own code, or a data breakpoint it touched (seh.cpp) */
         if (single_step && pe_thread) {
             if (!tt_step_host(pc, g)) g[REG_EFL] &= ~(greg_t)0x100;
@@ -2413,6 +2414,11 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
     if (only == 0x7E570008) return tt_test_vm_away((uintptr_t)arg);   /* tests/test_vm_free_unlocked_1440.c */
     if (only == 0x7E57000A) return arg ? tt_undos.n() : 0;   /* as seh.cpp */
     guard_test t = { cb, arg, only == 0x7E570001 };
+    if (only == 0x7E57000D) {
+        const char *h = getenv("TITANIA_TEST_HOOKS");
+        if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        return tt_test_walk_in_suspend(arg);
+    }
     if (t.held || only == 0x7E570002 || only == 0x7E570004 || only == 0x7E570006) {
         const char *h = getenv("TITANIA_TEST_HOOKS");
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;

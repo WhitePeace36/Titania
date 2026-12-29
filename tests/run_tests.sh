@@ -8822,6 +8822,56 @@ run "test_p3_stack_bytes_w1_1440 (Win11 26100 i386 __stdcall stack-pop arity fix
 run "test_p3_gdi_time_acm_1440 (TIME-18 mktime _dstbias & repeated/missing hour parity across 6 zones + GD-10/11, GD-13/13b, ACM-1 check)" "P3_GDI_TIME_ACM OK" sh -c 'for z in Asia/Tokyo Australia/Lord_Howe Europe/Vienna America/New_York Europe/Dublin America/Santiago; do env TZ="$z" WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_gdi_time_acm_1440.exe "$z" </dev/null || exit 1; done && env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_gdi_time_acm_1440.exe check </dev/null && echo P3_GDI_TIME_ACM OK'
 run "test_h33_p2_pidl_vfw_xml_1440 (Bug Hunt 33 P2/P3 Wave 12: shell32_pidl temp_props_by_path reclamation & tt::try_vec_grow, msvfw32 MCIWnd mciSendCommand integration & missing-file errors, cryptxml + src/util/xml_esc.h entity-complete escaping)" "TEST_H33_P2_PIDL_VFW_XML_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h33_p2_pidl_vfw_xml_1440.exe
 run "test_h33_p1_vk_kmt_etw_fib_1440 (Bug Hunt 33 P1 Wave A: SwitchToFiber XMM6-15, ETW WmiExecuteMethod ExitThread/TerminateThread unwind, D3DKMT pseudo-handle/ProcessList/NUL-0xFFFF O(N)/KMT_OK_1/WaitSync/COMDAT, Vulkan Bloom)" "TEST_H33_P1_VK_KMT_ETW_FIB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h33_p1_vk_kmt_etw_fib_1440.exe
+run "test_p3_seh_time_crt_1440 (KR1R-3 MXCSR/x87 CW after walk fault, KR1R-4 suspend-walk PAGE_GUARD preservation, TIME-15 post-2037 DST, CO-2b _getch tty_fg)" "TEST_P3_SEH_TIME_CRT_1440 OK" sh -c 'env TZ=Europe/Vienna WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_p3_seh_time_crt_1440.exe </dev/null && python3 -c "
+import os, pty, select, signal, sys, termios, time
+def check_bg(ign_ttou):
+    m, s = pty.openpty()
+    a = termios.tcgetattr(s)
+    a[3] |= termios.ICANON | termios.ECHO
+    termios.tcsetattr(s, termios.TCSANOW, a)
+    rp, wp = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(m); os.close(rp)
+        os.setsid()
+        import fcntl
+        fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+        os.dup2(s, 0); os.dup2(wp, 1); os.dup2(wp, 2)
+        os.close(s); os.close(wp)
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        child = os.fork()
+        if child == 0:
+            os.setpgid(0, 0)
+            signal.signal(signal.SIGTTOU, signal.SIG_IGN if ign_ttou else signal.SIG_DFL)
+            signal.signal(signal.SIGTTIN, signal.SIG_DFL)
+            env = dict(os.environ, WAYLAND_DISPLAY=\"titania-none-\" + str(os.getpid()), PIPEWIRE_REMOTE=\"titania-no-such-server\", TITANIA_STRICT=\"1\")
+            os.execve(\"../titania\", [\"../titania\", \"test_p3_seh_time_crt_1440.exe\", \"getch-bg\"], env)
+            os._exit(127)
+        os.setpgid(child, child)
+        deadline = time.monotonic() + 10.0
+        st = 0
+        while time.monotonic() < deadline:
+            wpid, st = os.waitpid(child, os.WNOHANG | os.WUNTRACED)
+            if wpid == child: break
+            time.sleep(0.02)
+        lflag = termios.tcgetattr(0)[3]
+        stopped = os.WIFSTOPPED(st)
+        sig = os.WSTOPSIG(st) if stopped else 0
+        try: os.killpg(child, signal.SIGKILL)
+        except OSError: pass
+        try: os.waitpid(child, 0)
+        except OSError: pass
+        ok = stopped and sig == signal.SIGTTIN and bool(lflag & termios.ICANON) and bool(lflag & termios.ECHO)
+        os._exit(0 if ok else (10 + sig))
+    os.close(s); os.close(wp)
+    _, st = os.waitpid(pid, 0)
+    os.close(m); os.close(rp)
+    if not (os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0):
+        sys.exit(f\"CO-2b bg check failed (ign_ttou={ign_ttou}, st={st})\")
+check_bg(False)
+check_bg(True)
+print(\"CO2B PTY OK\")
+"'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
