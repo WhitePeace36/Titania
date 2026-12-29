@@ -28,6 +28,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include <algorithm>
+#include <array>
 #include <errno.h>
 #include <fcntl.h>
 #include <new>
@@ -39,6 +40,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace msi {
 
@@ -675,13 +677,13 @@ std::vector<PatchSeq> patch_sequence(const PatchFile &pf, const ustr &product)
         specific.push_back(!r->str(2).empty());
     }
     /* a family with a row for this product: its row for all products (NULL ProductCode) is ignored */
+    std::unordered_set<ustr> spec_fams;
+    if (!product.empty())
+        for (size_t i = 0; i < out.size(); i++) if (specific[i]) spec_fams.insert(out[i].family);
     std::vector<PatchSeq> kept;
-    for (size_t i = 0; i < out.size(); i++) {
-        bool drop = false;
-        if (!specific[i] && !product.empty())
-            for (size_t k = 0; k < out.size(); k++) if (specific[k] && out[k].family == out[i].family) drop = true;
-        if (!drop) kept.push_back(out[i]);
-    }
+    kept.reserve(out.size());
+    for (size_t i = 0; i < out.size(); i++)
+        if (specific[i] || product.empty() || !spec_fams.count(out[i].family)) kept.push_back(std::move(out[i]));
     return kept;
 }
 
@@ -1399,17 +1401,27 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
     /* patches: those registered with the product (except the ones being removed) and the new ones, in one
      * sequence. Bug: registered patches came first, so an older patch of a family applied after a newer one
      * won. */
+    auto norm_code = [](const ustr &s) {
+        ustr r = s;
+        for (char16_t &ch : r) if (ch >= u'a' && ch <= u'z') ch = (char16_t)(ch - (u'a' - u'A'));
+        return r;
+    };
     std::vector<ustr> remove = split_semicolons(cl_value(cl, "MSIPATCHREMOVE"));
-    for (ustr &x : remove)
+    std::unordered_set<ustr> remove_set;
+    for (ustr &x : remove) {
         if (!valid_guid(x)) { PatchFile pf; if (!patch_open(x, pf)) x = pf.code; }
-    struct Cand { ustr path; bool registered; PatchFile pf; std::vector<PatchSeq> seq; DWORD state = 1; };
+        remove_set.insert(norm_code(x));
+    }
+    using Ver4 = std::array<unsigned, 4>;
+    struct SeqEntry { ustr family; Ver4 ver; int attrs; };
+    struct Cand { ustr path; bool registered; PatchFile pf; std::vector<SeqEntry> seq; DWORD state = 1; };
     std::vector<Cand> cands;
+    std::unordered_set<ustr> seen_codes;
     std::vector<std::pair<PatchFile, std::vector<uint32_t>>> removed;   /* removed patches and their transforms for this product */
     bool changed = false;
     if (installed)
         for (auto &kv : product_patches(pc)) {
-            bool drop = false;
-            for (auto &x : remove) if (ieq(x, kv.first)) drop = true;
+            bool drop = remove_set.count(norm_code(kv.first)) != 0;
             Cand c{ kv.second, true, {}, {}, 1 };
             UINT r = patch_open(kv.second, c.pf);
             if (drop) {
@@ -1419,46 +1431,143 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
                 continue;
             }
             if (r) { p->log("Registered patch %s cannot be applied (%u)", u8(kv.first).c_str(), r); return r; }
+            seen_codes.insert(norm_code(c.pf.code));
             cands.push_back(std::move(c));
         }
     for (auto &path : split_semicolons(cl_value(cl, "PATCH"))) {
         Cand c{ (path.size() > 1 && (path[1] == u':' || path[0] == u'\\')) ? path : dir + path, false, {}, {}, 1 };
         if (UINT r = patch_open(c.path, c.pf)) { p->log("Patch %s: cannot be opened (%u)", u8(c.path).c_str(), r); return r; }
         if (!targets(c.pf, pc)) { p->log("Patch %s (%s) does not target %s", u8(c.path).c_str(), u8(c.pf.code).c_str(), u8(pc).c_str()); return E_PATCH_TARGET_NOT_FOUND; }
-        bool dup = false;
-        for (auto &x : cands) if (ieq(x.pf.code, c.pf.code)) dup = true;
-        if (!dup) cands.push_back(std::move(c));
+        if (seen_codes.insert(norm_code(c.pf.code)).second) cands.push_back(std::move(c));
         changed = true;
     }
-    for (auto &c : cands) c.seq = patch_sequence(c.pf, pc);
+    for (auto &c : cands) {
+        auto raw = patch_sequence(c.pf, pc);
+        c.seq.reserve(raw.size());
+        for (auto &s : raw) {
+            Ver4 v;
+            version_parts(s.seq, v.data());
+            c.seq.push_back({ std::move(s.family), v, s.attrs });
+        }
+    }
     /* sequence: a patch goes before the first one of its family with a higher sequence, else in the order
-     * registered, then given */
-    std::vector<size_t> order;
+     * registered, then given (order-statistic treap + per-family Pareto frontier: O((P + sum F) log P)) */
+    struct OrderNode { OrderNode *l = nullptr, *r = nullptr, *p = nullptr; size_t sz = 1; uint32_t prio = 0; };
+    auto pull = [](OrderNode *u) {
+        u->sz = 1 + (u->l ? u->l->sz : 0) + (u->r ? u->r->sz : 0);
+        if (u->l) u->l->p = u;
+        if (u->r) u->r->p = u;
+    };
+    auto rank_of = [](const OrderNode *u) {
+        size_t r = u->l ? u->l->sz : 0;
+        for (const OrderNode *p = u->p; p; u = p, p = p->p)
+            if (u == p->r) r += (p->l ? p->l->sz : 0) + 1;
+        return r;
+    };
+    auto split_treap = [&](auto &self, OrderNode *u, size_t k, OrderNode *&a, OrderNode *&b) -> void {
+        if (!u) { a = b = nullptr; return; }
+        size_t ls = u->l ? u->l->sz : 0;
+        if (k <= ls) { self(self, u->l, k, a, u->l); b = u; }
+        else { self(self, u->r, k - ls - 1, u->r, b); a = u; }
+        pull(u);
+        if (a) a->p = nullptr;
+        if (b) b->p = nullptr;
+    };
+    auto merge_treap = [&](auto &self, OrderNode *a, OrderNode *b) -> OrderNode * {
+        if (!a || !b) return a ? a : b;
+        if (a->prio > b->prio) { a->r = self(self, a->r, b); pull(a); a->p = nullptr; return a; }
+        b->l = self(self, a, b->l); pull(b); b->p = nullptr; return b;
+    };
+    std::vector<OrderNode> nodes(cands.size());
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    for (auto &nd : nodes) { rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27; nd.prio = (uint32_t)((rng * 0x2545F4914F6CDD1DULL) >> 32); }
+    OrderNode *root = nullptr;
+    std::unordered_map<ustr, std::map<Ver4, OrderNode *>> fam_frontier;
     for (size_t i = 0; i < cands.size(); i++) {
-        size_t at = order.size();
-        for (size_t k = 0; k < order.size() && at == order.size(); k++)
-            for (auto &a : cands[i].seq) for (auto &b : cands[order[k]].seq) if (a.family == b.family && version_less(a.seq, b.seq)) at = k;
-        order.insert(order.begin() + at, i);
+        size_t at = i;
+        for (const auto &a : cands[i].seq) {
+            auto fit = fam_frontier.find(a.family);
+            if (fit == fam_frontier.end()) continue;
+            auto it = fit->second.upper_bound(a.ver);
+            if (it != fit->second.end()) {
+                size_t pos = rank_of(it->second);
+                if (pos < at) at = pos;
+            }
+        }
+        OrderNode *L = nullptr, *R = nullptr;
+        split_treap(split_treap, root, at, L, R);
+        root = merge_treap(merge_treap, merge_treap(merge_treap, L, &nodes[i]), R);
+        OrderNode *nd = &nodes[i];
+        for (const auto &a : cands[i].seq) {
+            auto &fm = fam_frontier[a.family];
+            auto it = fm.lower_bound(a.ver);
+            if (it != fm.end() && rank_of(it->second) <= at) continue;
+            if (it != fm.end() && it->first == a.ver) it->second = nd;
+            else it = fm.emplace_hint(it, a.ver, nd);
+            while (it != fm.begin()) {
+                auto prev = std::prev(it);
+                if (rank_of(prev->second) >= at) fm.erase(prev);
+                else break;
+            }
+        }
+    }
+    std::vector<size_t> order;
+    order.reserve(cands.size());
+    std::vector<const OrderNode *> stk;
+    for (const OrderNode *cur = root; cur || !stk.empty(); ) {
+        while (cur) { stk.push_back(cur); cur = cur->l; }
+        cur = stk.back(); stk.pop_back();
+        order.push_back((size_t)(cur - nodes.data()));
+        cur = cur->r;
     }
     /* supersedence (MsiPatchSequence: a later patch of the family with msidbPatchSequenceSupersedeEarlier) and
      * obsolescence (the codes in the RevisionNumber; Windows Installer 3.0+ uses them only for patches without
      * MsiPatchSequence): such patches stay registered, MSIPATCHSTATE_SUPERSEDED / _OBSOLETED, and are not applied */
     /* superseded only when every family of the patch is (Bug: one family was enough, and a two-family patch lost
      * the fix of its other family) */
-    for (auto &x : cands) {
+    struct FamSup { bool has_best = false, has_second = false; Ver4 best_ver{}, second_ver{}; size_t best_owner = 0; };
+    std::unordered_map<ustr, FamSup> fam_sup;
+    for (size_t yi = 0; yi < cands.size(); yi++) {
+        for (const auto &b : cands[yi].seq) {
+            if (!(b.attrs & 1)) continue;
+            auto &fs = fam_sup[b.family];
+            if (!fs.has_best) {
+                fs.has_best = true; fs.best_ver = b.ver; fs.best_owner = yi;
+            } else if (yi == fs.best_owner) {
+                if (b.ver > fs.best_ver) fs.best_ver = b.ver;
+            } else if (b.ver > fs.best_ver) {
+                fs.second_ver = fs.best_ver; fs.has_second = true;
+                fs.best_ver = b.ver; fs.best_owner = yi;
+            } else if (!fs.has_second || b.ver > fs.second_ver) {
+                fs.second_ver = b.ver; fs.has_second = true;
+            }
+        }
+    }
+    for (size_t xi = 0; xi < cands.size(); xi++) {
+        auto &x = cands[xi];
         bool all = !x.seq.empty();
-        for (auto &a : x.seq) {
+        for (const auto &a : x.seq) {
+            auto it = fam_sup.find(a.family);
             bool sup = false;
-            for (auto &y : cands)
-                if (&x != &y) for (auto &b : y.seq) if ((b.attrs & 1) && a.family == b.family && version_less(a.seq, b.seq)) sup = true;
-            if (!sup) all = false;
+            if (it != fam_sup.end() && it->second.has_best) {
+                if (it->second.best_owner != xi) sup = a.ver < it->second.best_ver;
+                else sup = it->second.has_second && a.ver < it->second.second_ver;
+            }
+            if (!sup) { all = false; break; }
         }
         if (all) x.state = 2;
     }
-    for (auto &y : cands) {
-        if (y.state != 1 || !y.seq.empty()) continue;
-        for (auto &code : obsoleted_codes(y.pf.obsoletes))
-            for (auto &x : cands) if (&x != &y && x.state == 1 && ieq(x.pf.code, code)) x.state = 4;
+    std::unordered_map<ustr, std::vector<size_t>> code_map;
+    code_map.reserve(cands.size());
+    for (size_t xi = 0; xi < cands.size(); xi++) code_map[norm_code(cands[xi].pf.code)].push_back(xi);
+    for (size_t yi = 0; yi < cands.size(); yi++) {
+        if (cands[yi].state != 1 || !cands[yi].seq.empty()) continue;
+        for (auto &code : obsoleted_codes(cands[yi].pf.obsoletes)) {
+            auto it = code_map.find(norm_code(code));
+            if (it == code_map.end()) continue;
+            for (size_t xi : it->second)
+                if (xi != yi && cands[xi].state == 1) cands[xi].state = 4;
+        }
     }
     for (size_t i : order) {
         Cand &c = cands[i];

@@ -13,6 +13,7 @@
 #include "util/ascii.h"
 #include "util/filetime.h"
 #include "util/handle_rights.h"
+#include "util/keep_errno.h"
 #include "util/named_object.h"
 #include "util/sid.h"
 #include "proclist.h"
@@ -759,18 +760,24 @@ std::string tt_effective_user_name(void)
 /* Per-child-PID primary tokens assigned via NtSetInformationProcess(ProcessAccessToken = 9). */
 static pthread_mutex_t proc_tok_map_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<DWORD, token *> proc_tok_map;
+static size_t proc_tok_prune_at = 64;
 
 static void prune_dead_proc_tokens_locked(std::vector<token *> &evict)
 {
+    if (proc_tok_map.size() < proc_tok_prune_at) return;
+    tt::KeepErrno ke;
     DWORD self_pid = (DWORD)getpid();
     for (auto it = proc_tok_map.begin(); it != proc_tok_map.end(); ) {
-        if (it->first != self_pid && kill((pid_t)it->first, 0) < 0 && errno == ESRCH) {
+        pid_t ep = (pid_t)it->first;
+        if (it->first != self_pid && ep > 0 && kill(ep, 0) < 0 && errno == ESRCH) {
             evict.push_back(it->second);
             it = proc_tok_map.erase(it);
         } else {
             ++it;
         }
     }
+    size_t sz = proc_tok_map.size();
+    proc_tok_prune_at = std::max<size_t>(64, sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
 }
 
 NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
@@ -829,7 +836,17 @@ BOOL tt_open_process_token_ex(HANDLE p, DWORD access, bool inherit, HANDLE *t)
             tt::ScopedLock l(proc_tok_map_lock);
             prune_dead_proc_tokens_locked(evict);
             auto it = proc_tok_map.find(pid);
-            if (it != proc_tok_map.end()) { tk = it->second; token_ref(tk); owned = true; }
+            if (it != proc_tok_map.end()) {
+                tt::KeepErrno ke;
+                pid_t ep = (pid_t)pid;
+                if (remote && ep > 0 && kill(ep, 0) < 0 && errno == ESRCH) {
+                    evict.push_back(it->second);
+                    proc_tok_map.erase(it);
+                    if (proc_tok_map.empty()) proc_tok_prune_at = 64;
+                } else {
+                    tk = it->second; token_ref(tk); owned = true;
+                }
+            }
         }
         for (token *e : evict) token_unref(e);
         if (!owned && remote && pid > 0 && !r->u.process.exited && !r->u.process.host && !tt_proc_stopped((pid_t)pid)) {

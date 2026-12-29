@@ -190,6 +190,10 @@ std::unordered_map<HDC, color_match_state> g_dc_color_match;
 std::unordered_map<HDC, layout_width_entry> g_dc_layout_width;
 std::unordered_map<HGDIOBJ, dpi_scale_entry> g_bitmap_dpi_scale;
 std::unordered_map<HGDIOBJ, dx_bm_state> g_dx_surface_bitmaps;
+size_t g_dc_color_match_prune_at = 64;
+size_t g_dc_layout_width_prune_at = 64;
+size_t g_bitmap_dpi_scale_prune_at = 64;
+size_t g_dx_surface_bitmaps_prune_at = 64;
 std::unordered_set<HGDIOBJ> g_user_stock_objs;
 std::unordered_map<HANDLE, HDC> g_spool_dc_map;
 std::unordered_set<HDC> g_gdi_dc_owned;
@@ -202,7 +206,9 @@ extern "C" void tt_gdi_opm_dc_erase(HDC hdc)
     if (!hdc || !__atomic_load_n(&g_opm_has_dc, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(g_opm_icm_lock);
     g_dc_color_match.erase(hdc);
+    if (g_dc_color_match.empty()) g_dc_color_match_prune_at = 64;
     g_dc_layout_width.erase(hdc);
+    if (g_dc_layout_width.empty()) g_dc_layout_width_prune_at = 64;
     if (g_gdi_dc_owned.erase(hdc)) {
         for (auto sit = g_spool_dc_map.begin(); sit != g_spool_dc_map.end(); ) {
             if (sit->second == hdc) sit = g_spool_dc_map.erase(sit);
@@ -218,7 +224,9 @@ extern "C" void tt_gdi_opm_obj_erase(HGDIOBJ obj)
     if (!obj || !__atomic_load_n(&g_opm_has_obj, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(g_opm_icm_lock);
     g_bitmap_dpi_scale.erase(obj);
+    if (g_bitmap_dpi_scale.empty()) g_bitmap_dpi_scale_prune_at = 64;
     g_dx_surface_bitmaps.erase(obj);
+    if (g_dx_surface_bitmaps.empty()) g_dx_surface_bitmaps_prune_at = 64;
     g_user_stock_objs.erase(obj);
     if (g_bitmap_dpi_scale.empty() && g_dx_surface_bitmaps.empty() && g_user_stock_objs.empty())
         __atomic_store_n(&g_opm_has_obj, 0u, __ATOMIC_RELEASE);
@@ -497,14 +505,16 @@ bool probe_and_snapshot_bmi(const void *pbmi, UINT usage, std::vector<uint8_t> &
 
 /* ---- Helper: prune stale GDI handle entries from side maps (no nested locks) ---- */
 template <class MapT>
-void prune_stale_gdi_map(MapT &m, int gdi_type)
+void prune_stale_gdi_map(MapT &m, size_t &prune_at, int gdi_type)
 {
     std::vector<std::pair<HGDIOBJ, const gdi_obj *>> snap;
     {
         tt::ScopedLock l(g_opm_icm_lock);
-        if (m.size() < 64) return;
+        if (m.size() < prune_at) return;
         snap.reserve(m.size());
         for (const auto &kv : m) snap.push_back({ kv.first, kv.second.obj });
+        size_t sz = m.size();
+        prune_at = std::max<size_t>(64, sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
     }
     std::vector<std::pair<HGDIOBJ, const gdi_obj *>> dead;
     {
@@ -520,6 +530,8 @@ void prune_stale_gdi_map(MapT &m, int gdi_type)
             auto it = m.find(kv.first);
             if (it != m.end() && it->second.obj == kv.second) m.erase(it);
         }
+        size_t sz = m.size();
+        prune_at = std::max<size_t>(64, sz <= SIZE_MAX / 2 ? sz * 2 : SIZE_MAX);
     }
 }
 
@@ -812,7 +824,7 @@ static WINAPI BOOL tt_ColorMatchToTarget(HDC hdc, HDC hdcTarget, DWORD action)
             return FALSE;
         }
     }
-    prune_stale_gdi_map(g_dc_color_match, G_DC);
+    prune_stale_gdi_map(g_dc_color_match, g_dc_color_match_prune_at, G_DC);
     tt::ScopedLock l(g_opm_icm_lock);
     if (action == 1u) {
         g_dc_color_match[hdc] = { dc_obj, hdcTarget, true };
@@ -1280,7 +1292,7 @@ static HGDIOBJ create_dx_surface_bitmap_common(HDC hdc, UINT uiWidth, UINT uiHei
         if (!hb) return nullptr;   /* gdi_add freed b, ERROR_NOT_ENOUGH_MEMORY */
         bm_obj = b;
     }
-    prune_stale_gdi_map(g_dx_surface_bitmaps, G_BITMAP);
+    prune_stale_gdi_map(g_dx_surface_bitmaps, g_dx_surface_bitmaps_prune_at, G_BITMAP);
     {
         tt::ScopedLock l(g_opm_icm_lock);
         g_bitmap_dpi_scale.erase(hb);
@@ -1320,7 +1332,7 @@ static WINAPI BOOL tt_BeginGdiRendering(HGDIOBJ hbm, BOOL bDiscard, ULONG_PTR re
             return FALSE;
         }
     }
-    prune_stale_gdi_map(g_dx_surface_bitmaps, G_BITMAP);
+    prune_stale_gdi_map(g_dx_surface_bitmaps, g_dx_surface_bitmaps_prune_at, G_BITMAP);
     {
         tt::ScopedLock l(g_opm_icm_lock);
         auto &st = g_dx_surface_bitmaps[hbm];
@@ -1639,7 +1651,7 @@ static WINAPI HGDIOBJ tt_CreateScaledCompatibleBitmap(HDC hdc, int cx, int cy, U
             gdi_guard g;
             bm_obj = gdi_get(hbm, G_BITMAP);
         }
-        prune_stale_gdi_map(g_bitmap_dpi_scale, G_BITMAP);
+        prune_stale_gdi_map(g_bitmap_dpi_scale, g_bitmap_dpi_scale_prune_at, G_BITMAP);
         tt::ScopedLock l(g_opm_icm_lock);
         g_dx_surface_bitmaps.erase(hbm);
         g_bitmap_dpi_scale[hbm] = { bm_obj, eff_scale };
@@ -1730,7 +1742,7 @@ static WINAPI HGDIOBJ tt_CreateDPIScaledDIBSection(HDC hdc, const BIH *pbmi, UIN
         gdi_guard g;
         bm_obj = gdi_get(hbm, G_BITMAP);
     }
-    prune_stale_gdi_map(g_bitmap_dpi_scale, G_BITMAP);
+    prune_stale_gdi_map(g_bitmap_dpi_scale, g_bitmap_dpi_scale_prune_at, G_BITMAP);
     {
         tt::ScopedLock l(g_opm_icm_lock);
         g_dx_surface_bitmaps.erase(hbm);
@@ -1940,7 +1952,7 @@ static WINAPI DWORD tt_SetLayoutWidth(HDC hdc, LONG wox, DWORD dwLayout)
         dc_fast_publish(dc);
         dc_obj = dc;
     }
-    prune_stale_gdi_map(g_dc_layout_width, G_DC);
+    prune_stale_gdi_map(g_dc_layout_width, g_dc_layout_width_prune_at, G_DC);
     {
         tt::ScopedLock l(g_opm_icm_lock);
         g_dc_layout_width[hdc] = { dc_obj, wox };
