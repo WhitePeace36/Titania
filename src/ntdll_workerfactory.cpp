@@ -22,6 +22,10 @@
 #include <unistd.h>
 #include <new>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 extern LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag);
 extern void tt_iocp_cancel_waiters(tt_object *o, const uint32_t *cancel_flag);
 
@@ -185,7 +189,7 @@ void wf_wait_undo(void *p)
     } while (!__atomic_compare_exchange_n(&g_retired_wf_waits, &head, g, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
 
-void drain_retired_wf_waits()
+TT_COLD_FN static uintptr_t drain_retired_wf_waits_slow(uintptr_t, uintptr_t)
 {
     wf_wait_guard *list = __atomic_exchange_n(&g_retired_wf_waits, nullptr, __ATOMIC_ACQ_REL);
     wf_wait_guard *requeue = nullptr;
@@ -211,6 +215,13 @@ void drain_retired_wf_waits()
         requeue = g->next_retire;
         wf_wait_undo(g);
     }
+    return 0;
+}
+
+static inline void drain_retired_wf_waits()
+{
+    if (__builtin_expect(__atomic_load_n(&g_retired_wf_waits, __ATOMIC_ACQUIRE) != nullptr, 0))
+        TT_COLD_CALL(drain_retired_wf_waits_slow, 0, 0);
 }
 
 NTSTATUS wf_ref(HANDLE h, DWORD want_right, tt::Ref &out_ref, worker_factory_obj **wf_out)
@@ -228,12 +239,11 @@ NTSTATUS wf_ref(HANDLE h, DWORD want_right, tt::Ref &out_ref, worker_factory_obj
 
 } // namespace
 
-static WINAPI NTSTATUS tt_NtCreateWorkerFactory(HANDLE *out_handle, DWORD desired_access, const void *oa,
-                                                HANDLE iocp_handle, HANDLE process_handle, void *start_routine,
-                                                void *start_parameter, ULONG max_thread_count,
-                                                SIZE_T stack_reserve, SIZE_T stack_commit)
+static WINAPI __attribute__((noinline)) NTSTATUS nt_create_wf_ms(HANDLE *out_handle, DWORD desired_access, const void *oa,
+                                                                 HANDLE iocp_handle, HANDLE process_handle, void *start_routine,
+                                                                 void *start_parameter, ULONG max_thread_count,
+                                                                 SIZE_T stack_reserve, SIZE_T stack_commit)
 {
-    drain_retired_wf_waits();
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out_handle, sizeof(HANDLE), &pst)) return pst;
     tt_oa oa_copy;
@@ -294,11 +304,19 @@ static WINAPI NTSTATUS tt_NtCreateWorkerFactory(HANDLE *out_handle, DWORD desire
     tt_object_release(o);
     return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
-
-static WINAPI NTSTATUS tt_NtQueryInformationWorkerFactory(HANDLE h, ULONG info_class, void *buf,
-                                                          ULONG len, ULONG *ret_len)
+static WINAPI TT_NOSP NTSTATUS tt_NtCreateWorkerFactory(HANDLE *out_handle, DWORD desired_access, const void *oa,
+                                                        HANDLE iocp_handle, HANDLE process_handle, void *start_routine,
+                                                        void *start_parameter, ULONG max_thread_count,
+                                                        SIZE_T stack_reserve, SIZE_T stack_commit)
 {
     drain_retired_wf_waits();
+    return nt_create_wf_ms(out_handle, desired_access, oa, iocp_handle, process_handle,
+                           start_routine, start_parameter, max_thread_count, stack_reserve, stack_commit);
+}
+
+static WINAPI __attribute__((noinline)) NTSTATUS nt_query_wf_ms(HANDLE h, ULONG info_class, void *buf,
+                                                                ULONG len, ULONG *ret_len)
+{
     NTSTATUS pst = 0;
     if (ret_len && !tt_probe_write_range(ret_len, sizeof(ULONG), &pst)) return pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
@@ -391,10 +409,15 @@ static WINAPI NTSTATUS tt_NtQueryInformationWorkerFactory(HANDLE h, ULONG info_c
     memcpy(buf, &out, need);
     return ST_OK;
 }
-
-static WINAPI NTSTATUS tt_NtSetInformationWorkerFactory(HANDLE h, ULONG info_class, const void *buf, ULONG len)
+static WINAPI TT_NOSP NTSTATUS tt_NtQueryInformationWorkerFactory(HANDLE h, ULONG info_class, void *buf,
+                                                                  ULONG len, ULONG *ret_len)
 {
     drain_retired_wf_waits();
+    return nt_query_wf_ms(h, info_class, buf, len, ret_len);
+}
+
+static WINAPI __attribute__((noinline)) NTSTATUS nt_set_wf_ms(HANDLE h, ULONG info_class, const void *buf, ULONG len)
+{
     NTSTATUS pst = 0;
     if (len && !tt_probe_read_range(buf, len, &pst)) return pst;
 
@@ -463,10 +486,14 @@ static WINAPI NTSTATUS tt_NtSetInformationWorkerFactory(HANDLE h, ULONG info_cla
         return ST_INVALID_INFO_CLASS;
     }
 }
-
-static WINAPI NTSTATUS tt_NtReleaseWorkerFactoryWorker(HANDLE h)
+static WINAPI TT_NOSP NTSTATUS tt_NtSetInformationWorkerFactory(HANDLE h, ULONG info_class, const void *buf, ULONG len)
 {
     drain_retired_wf_waits();
+    return nt_set_wf_ms(h, info_class, buf, len);
+}
+
+static WINAPI __attribute__((noinline)) NTSTATUS nt_release_wf_ms(HANDLE h)
+{
     tt::Ref ref;
     worker_factory_obj *wf = nullptr;
     if (NTSTATUS err = wf_ref(h, WF_RELEASE_WORKER, ref, &wf)) return err;
@@ -474,10 +501,16 @@ static WINAPI NTSTATUS tt_NtReleaseWorkerFactoryWorker(HANDLE h)
     if (!wf->shutdown) wf->release_count++;
     return ST_OK;
 }
-
-static WINAPI NTSTATUS tt_NtWorkerFactoryWorkerReady(HANDLE h)
+static WINAPI TT_NOSP NTSTATUS tt_NtReleaseWorkerFactoryWorker(HANDLE h)
 {
     drain_retired_wf_waits();
+    if (!h) return ST_INVALID_HANDLE;
+    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
+    return nt_release_wf_ms(h);
+}
+
+static WINAPI __attribute__((noinline)) NTSTATUS nt_ready_wf_ms(HANDLE h)
+{
     tt::Ref ref;
     worker_factory_obj *wf = nullptr;
     if (NTSTATUS err = wf_ref(h, WF_READY_WORKER, ref, &wf)) return err;
@@ -486,10 +519,16 @@ static WINAPI NTSTATUS tt_NtWorkerFactoryWorkerReady(HANDLE h)
     wf->total_workers++;
     return ST_OK;
 }
-
-static WINAPI NTSTATUS tt_NtShutdownWorkerFactory(HANDLE h, LONG *pending_worker_count)
+static WINAPI TT_NOSP NTSTATUS tt_NtWorkerFactoryWorkerReady(HANDLE h)
 {
     drain_retired_wf_waits();
+    if (!h) return ST_INVALID_HANDLE;
+    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
+    return nt_ready_wf_ms(h);
+}
+
+static WINAPI __attribute__((noinline)) NTSTATUS nt_shutdown_wf_ms(HANDLE h, LONG *pending_worker_count)
+{
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(pending_worker_count, sizeof(LONG), &pst)) return pst;
     tt::Ref ref;
@@ -506,15 +545,18 @@ static WINAPI NTSTATUS tt_NtShutdownWorkerFactory(HANDLE h, LONG *pending_worker
     if (!tt_poke_copy(pending_worker_count, &cur_pending, sizeof cur_pending)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
-
-static WINAPI NTSTATUS tt_NtWaitForWorkViaWorkerFactory(HANDLE h, void *mini_packets, ULONG count,
-                                                        ULONG *packets_returned, void *deferred_work)
+static WINAPI TT_NOSP NTSTATUS tt_NtShutdownWorkerFactory(HANDLE h, LONG *pending_worker_count)
 {
     drain_retired_wf_waits();
-    if (!count) return ST_INVALID_PARAMETER;
+    return nt_shutdown_wf_ms(h, pending_worker_count);
+}
+
+static WINAPI __attribute__((noinline)) NTSTATUS nt_wait_wf_ms(HANDLE h, void *mini_packets, ULONG count,
+                                                               ULONG *packets_returned, void *deferred_work)
+{
     NTSTATUS pst = 0;
     size_t buf_bytes = 0;
-    if (!mini_packets || !tt::checked_mul((size_t)count, sizeof(WF_FIOCI_), &buf_bytes))
+    if (!tt::checked_mul((size_t)count, sizeof(WF_FIOCI_), &buf_bytes))
         return ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(mini_packets, buf_bytes, &pst)) return pst;
     if (!tt_probe_write_range(packets_returned, sizeof(ULONG), &pst)) return pst;
@@ -570,6 +612,14 @@ static WINAPI NTSTATUS tt_NtWaitForWorkViaWorkerFactory(HANDLE h, void *mini_pac
     ULONG ret_n = (ULONG)got;
     if (!tt_poke_copy(packets_returned, &ret_n, sizeof ret_n)) return ST_ACCESS_VIOLATION;
     return (NTSTATUS)st;
+}
+static WINAPI TT_NOSP NTSTATUS tt_NtWaitForWorkViaWorkerFactory(HANDLE h, void *mini_packets, ULONG count,
+                                                                ULONG *packets_returned, void *deferred_work)
+{
+    drain_retired_wf_waits();
+    if (!count) return ST_INVALID_PARAMETER;
+    if (!mini_packets) return ST_ACCESS_VIOLATION;
+    return nt_wait_wf_ms(h, mini_packets, count, packets_returned, deferred_work);
 }
 
 #define WF_NTZW(n) TT_X(Nt##n), { "Zw" #n, (void *)tt_Nt##n }

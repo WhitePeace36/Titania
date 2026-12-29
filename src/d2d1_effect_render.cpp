@@ -1327,118 +1327,197 @@ struct Renderer {
         std::vector<float> &in0 = *in0_box.v, &in1 = *in1_box.v;
         cpu_read(a, in0);
         if (b && b->b) cpu_read(*b, in1);
-        tt::IUnknown *lut_pin = nullptr;
-        if (ext == FX_EXT_LUT3D && e.entries[0].color)
-            lut3d_check_and_addref(reinterpret_cast<tt::IUnknown *>(e.entries[0].color), dev->factory, &lut_pin);
-        for (UINT32 y = 0; y < oh; y++) {
-            double py = o.y + (y + 0.5) / o.ky;
-            for (UINT32 x = 0; x < ow; x++) {
-                double px = o.x + (x + 0.5) / o.kx;
-                float p[4];
-                sample_buf(in0, a, px, py, p);
-                float *dst = &out_buf[((size_t)y * ow + x) * 4u];
-                auto unpre = [](float v[4]) { if (v[3] > 1e-6f) { v[0] /= v[3]; v[1] /= v[3]; v[2] /= v[3]; } else v[0] = v[1] = v[2] = 0; };
-                auto pre = [](float v[4]) { v[0] *= v[3]; v[1] *= v[3]; v[2] *= v[3]; };
-                if (ext == FX_EXT_TABLE_TRANSFER || ext == FX_EXT_DISCRETE_TRANSFER) {
-                    bool disc = (ext == FX_EXT_DISCRETE_TRANSFER);
-                    bool cl = e.u(8) != 0;
-                    unpre(p);
-                    for (int ch = 0; ch < 4; ch++) {
-                        if (e.u((UINT32)ch * 2 + 1)) continue;
-                        const std::string &tb = e.entries[ch * 2].str;
-                        size_t nt = tb.size() / 4;
-                        if (!nt) continue;
-                        const float *tv = reinterpret_cast<const float *>(tb.data());
-                        float v = std::clamp(p[ch], 0.f, 1.f);
-                        if (disc) {
-                            size_t idx = std::min((size_t)(v * (float)nt), nt - 1);
-                            p[ch] = tv[idx];
-                        } else if (nt == 1) {
-                            p[ch] = tv[0];
-                        } else {
-                            float f = v * (float)(nt - 1);
-                            size_t i0 = std::min((size_t)f, nt - 1), i1 = std::min(i0 + 1, nt - 1);
-                            float t = f - (float)i0;
-                            p[ch] = tv[i0] * (1.f - t) + tv[i1] * t;
-                        }
+        auto unpre = [](float v[4]) { if (v[3] > 1e-6f) { v[0] /= v[3]; v[1] /= v[3]; v[2] /= v[3]; } else v[0] = v[1] = v[2] = 0; };
+        auto pre = [](float v[4]) { v[0] *= v[3]; v[1] *= v[3]; v[2] *= v[3]; };
+        auto for_each_px = [&](auto &&fn) {
+            for (UINT32 y = 0; y < oh; y++) {
+                double py = o.y + (y + 0.5) / o.ky;
+                float *row = &out_buf[(size_t)y * ow * 4u];
+                for (UINT32 x = 0; x < ow; x++) {
+                    double px = o.x + (x + 0.5) / o.kx;
+                    float p[4];
+                    sample_buf(in0, a, px, py, p);
+                    fn(px, py, p, row + (size_t)x * 4u);
+                }
+            }
+        };
+        switch (ext) {
+        case FX_EXT_TABLE_TRANSFER:
+        case FX_EXT_DISCRETE_TRANSFER: {
+            const bool disc = (ext == FX_EXT_DISCRETE_TRANSFER);
+            const bool cl = e.u(8) != 0;
+            bool skip[4];
+            const float *tv[4];
+            size_t nt[4];
+            for (int ch = 0; ch < 4; ch++) {
+                skip[ch] = e.u((UINT32)ch * 2 + 1) != 0;
+                const std::string &tb = e.entries[ch * 2].str;
+                nt[ch] = tb.size() / 4;
+                tv[ch] = reinterpret_cast<const float *>(tb.data());
+                if (!nt[ch]) skip[ch] = true;
+            }
+            for_each_px([&](double, double, float p[4], float *dst) {
+                unpre(p);
+                for (int ch = 0; ch < 4; ch++) {
+                    if (skip[ch]) continue;
+                    size_t n = nt[ch];
+                    const float *tvals = tv[ch];
+                    float v = std::clamp(p[ch], 0.f, 1.f);
+                    if (disc) {
+                        size_t idx = std::min((size_t)(v * (float)n), n - 1);
+                        p[ch] = tvals[idx];
+                    } else if (n == 1) {
+                        p[ch] = tvals[0];
+                    } else {
+                        float f = v * (float)(n - 1);
+                        size_t i0 = std::min((size_t)f, n - 1), i1 = std::min(i0 + 1, n - 1);
+                        float t = f - (float)i0;
+                        p[ch] = tvals[i0] * (1.f - t) + tvals[i1] * t;
                     }
-                    if (cl) for (int ch = 0; ch < 4; ch++) p[ch] = std::clamp(p[ch], 0.f, 1.f);
-                    pre(p);
-                    memcpy(dst, p, 16);
-                } else if (ext == FX_EXT_LUT3D) {
-                    bool straight = (e.u(1) == 2);
-                    if (!straight) unpre(p);
-                    float out3[3] = { p[0], p[1], p[2] };
-                    if (lut_pin) lut3d_sample_pinned(lut_pin, p[0], p[1], p[2], out3);
-                    p[0] = out3[0]; p[1] = out3[1]; p[2] = out3[2];
-                    if (!straight) pre(p);
-                    memcpy(dst, p, 16);
-                } else if (ext == FX_EXT_CHROMA_KEY) {
-                    unpre(p);
-                    const float *kc = e.f(0);
-                    float tol = e.f(1)[0];
-                    bool inv = e.u(2) != 0, feather = e.u(3) != 0;
-                    float dr = p[0] - kc[0], dg = p[1] - kc[1], db = p[2] - kc[2];
-                    float dist = sqrtf(dr * dr + dg * dg + db * db);
-                    float mask = (dist <= tol) ? 0.f : (feather && dist < tol * 1.5f ? (dist - tol) / fmaxf(tol * 0.5f, 1e-5f) : 1.f);
-                    if (inv) mask = 1.f - mask;
-                    p[3] *= mask;
-                    pre(p);
-                    memcpy(dst, p, 16);
-                } else if (ext == FX_EXT_CONTRAST) {
-                    unpre(p);
-                    float c = e.f(0)[0];
-                    bool cl = e.u(1) != 0;
-                    for (int ch = 0; ch < 3; ch++) {
-                        float v = cl ? std::clamp(p[ch], 0.f, 1.f) : p[ch];
-                        p[ch] = std::clamp((v - 0.5f) * (1.f + c) + 0.5f, 0.f, 1.f);
-                    }
-                    pre(p);
-                    memcpy(dst, p, 16);
-                } else if (ext == FX_EXT_POSTERIZE) {
-                    unpre(p);
-                    for (int ch = 0; ch < 3; ch++) {
-                        UINT32 lv = std::clamp(e.u((UINT32)ch), 2u, 16u);
-                        p[ch] = floorf(std::clamp(p[ch], 0.f, 1.f) * (float)(lv - 1) + 0.5f) / (float)(lv - 1);
-                    }
-                    pre(p);
-                    memcpy(dst, p, 16);
-                } else if (ext == FX_EXT_HDR_TONE_MAP) {
-                    unpre(p);
-                    float imax = fmaxf(e.f(0)[0], 1.f), omax = fmaxf(e.f(1)[0], 1.f);
-                    float ratio = omax / imax;
-                    for (int ch = 0; ch < 3; ch++) {
-                        float v = fmaxf(p[ch], 0.f);
-                        p[ch] = (v * (1.f + v * ratio)) / (1.f + v);
-                    }
-                    pre(p);
-                    memcpy(dst, p, 16);
-                } else if (ext == FX_EXT_VIGNETTE) {
-                    const float *vc = e.f(0);
-                    float trans = fmaxf(e.f(1)[0], 1e-4f), str = e.f(2)[0];
-                    float nx = ow > 1 ? ((float)x / (float)(ow - 1) * 2.f - 1.f) : 0.f;
-                    float ny = oh > 1 ? ((float)y / (float)(oh - 1) * 2.f - 1.f) : 0.f;
-                    float r = sqrtf(nx * nx + ny * ny);
-                    float f = std::clamp((r - (1.f - str)) / trans, 0.f, 1.f);
-                    float vr[4] = { vc[0] * vc[3], vc[1] * vc[3], vc[2] * vc[3], vc[3] };
+                }
+                if (cl) for (int ch = 0; ch < 4; ch++) p[ch] = std::clamp(p[ch], 0.f, 1.f);
+                pre(p);
+                memcpy(dst, p, 16);
+            });
+            break;
+        }
+        case FX_EXT_LUT3D: {
+            tt::IUnknown *lut_pin = nullptr;
+            if (e.entries[0].color)
+                lut3d_check_and_addref(reinterpret_cast<tt::IUnknown *>(e.entries[0].color), dev->factory, &lut_pin);
+            const bool straight = (e.u(1) == 2);
+            for_each_px([&](double, double, float p[4], float *dst) {
+                if (!straight) unpre(p);
+                float out3[3] = { p[0], p[1], p[2] };
+                if (lut_pin) lut3d_sample_pinned(lut_pin, p[0], p[1], p[2], out3);
+                p[0] = out3[0]; p[1] = out3[1]; p[2] = out3[2];
+                if (!straight) pre(p);
+                memcpy(dst, p, 16);
+            });
+            if (lut_pin) lut_pin->Release();
+            break;
+        }
+        case FX_EXT_CHROMA_KEY: {
+            const float *kc = e.f(0);
+            const float kr = kc[0], kg = kc[1], kb = kc[2];
+            const float tol = e.f(1)[0];
+            const bool inv = e.u(2) != 0, feather = e.u(3) != 0;
+            const float tol2 = tol >= 0.f ? tol * tol : -1.f;
+            const float fhi = tol * 1.5f;
+            const float fhi2 = fhi >= 0.f ? fhi * fhi : -1.f;
+            const float span = fmaxf(tol * 0.5f, 1e-5f);
+            for_each_px([&](double, double, float p[4], float *dst) {
+                unpre(p);
+                float dr = p[0] - kr, dg = p[1] - kg, db = p[2] - kb;
+                float d2 = dr * dr + dg * dg + db * db;
+                float mask;
+                if (d2 <= tol2) mask = 0.f;
+                else if (feather && d2 < fhi2) mask = (sqrtf(d2) - tol) / span;
+                else mask = 1.f;
+                if (inv) mask = 1.f - mask;
+                p[3] *= mask;
+                pre(p);
+                memcpy(dst, p, 16);
+            });
+            break;
+        }
+        case FX_EXT_CONTRAST: {
+            const float k = 1.f + e.f(0)[0];
+            const bool cl = e.u(1) != 0;
+            for_each_px([&](double, double, float p[4], float *dst) {
+                unpre(p);
+                for (int ch = 0; ch < 3; ch++) {
+                    float v = cl ? std::clamp(p[ch], 0.f, 1.f) : p[ch];
+                    p[ch] = std::clamp((v - 0.5f) * k + 0.5f, 0.f, 1.f);
+                }
+                pre(p);
+                memcpy(dst, p, 16);
+            });
+            break;
+        }
+        case FX_EXT_POSTERIZE: {
+            const float sc[3] = {
+                (float)(std::clamp(e.u(0), 2u, 16u) - 1u),
+                (float)(std::clamp(e.u(1), 2u, 16u) - 1u),
+                (float)(std::clamp(e.u(2), 2u, 16u) - 1u)
+            };
+            for_each_px([&](double, double, float p[4], float *dst) {
+                unpre(p);
+                for (int ch = 0; ch < 3; ch++)
+                    p[ch] = floorf(std::clamp(p[ch], 0.f, 1.f) * sc[ch] + 0.5f) / sc[ch];
+                pre(p);
+                memcpy(dst, p, 16);
+            });
+            break;
+        }
+        case FX_EXT_HDR_TONE_MAP: {
+            const float imax = fmaxf(e.f(0)[0], 1.f), omax = fmaxf(e.f(1)[0], 1.f);
+            const float ratio = omax / imax;
+            for_each_px([&](double, double, float p[4], float *dst) {
+                unpre(p);
+                for (int ch = 0; ch < 3; ch++) {
+                    float v = fmaxf(p[ch], 0.f);
+                    p[ch] = (v * (1.f + v * ratio)) / (1.f + v);
+                }
+                pre(p);
+                memcpy(dst, p, 16);
+            });
+            break;
+        }
+        case FX_EXT_VIGNETTE: {
+            const float *vc = e.f(0);
+            const float trans = fmaxf(e.f(1)[0], 1e-4f), cut = 1.f - e.f(2)[0];
+            const float vr[4] = { vc[0] * vc[3], vc[1] * vc[3], vc[2] * vc[3], vc[3] };
+            const float x_step = ow > 1 ? 2.f / (float)(ow - 1) : 0.f;
+            const float y_step = oh > 1 ? 2.f / (float)(oh - 1) : 0.f;
+            for (UINT32 y = 0; y < oh; y++) {
+                const double py = o.y + (y + 0.5) / o.ky;
+                const float ny = oh > 1 ? ((float)y * y_step - 1.f) : 0.f;
+                const float ny2 = ny * ny;
+                float *row = &out_buf[(size_t)y * ow * 4u];
+                for (UINT32 x = 0; x < ow; x++) {
+                    const double px = o.x + (x + 0.5) / o.kx;
+                    float p[4];
+                    sample_buf(in0, a, px, py, p);
+                    const float nx = ow > 1 ? ((float)x * x_step - 1.f) : 0.f;
+                    const float r = sqrtf(nx * nx + ny2);
+                    const float f = std::clamp((r - cut) / trans, 0.f, 1.f);
+                    float *dst = row + (size_t)x * 4u;
                     for (int ch = 0; ch < 4; ch++) dst[ch] = p[ch] * (1.f - f) + vr[ch] * f;
-                } else if (ext == FX_EXT_DISPLACEMENT_MAP) {
-                    float dpx[4];
+                }
+            }
+            break;
+        }
+        case FX_EXT_DISPLACEMENT_MAP: {
+            const float sc = e.f(0)[0];
+            const UINT32 xc = std::min(e.u(1), 3u), yc = std::min(e.u(2), 3u);
+            for (UINT32 y = 0; y < oh; y++) {
+                const double py = o.y + (y + 0.5) / o.ky;
+                float *row = &out_buf[(size_t)y * ow * 4u];
+                for (UINT32 x = 0; x < ow; x++) {
+                    const double px = o.x + (x + 0.5) / o.kx;
+                    float dpx[4], sp[4];
                     sample_buf(in1, *b, px, py, dpx);
-                    float sc = e.f(0)[0];
-                    UINT32 xc = std::min(e.u(1), 3u), yc = std::min(e.u(2), 3u);
-                    float sp[4];
                     sample_buf(in0, a, px + (dpx[xc] - 0.5f) * sc, py + (dpx[yc] - 0.5f) * sc, sp);
-                    memcpy(dst, sp, 16);
-                } else if (ext == FX_EXT_CONVOLVE_MATRIX) {
-                    UINT32 kw = std::max(e.u(2), 1u), kh = std::max(e.u(3), 1u);
-                    const std::string &km = e.entries[4].str;
-                    const float *kv = reinterpret_cast<const float *>(km.data());
-                    size_t kn = km.size() / 4;
-                    float div = fabsf(e.f(5)[0]) > 1e-6f ? e.f(5)[0] : 1.f, bias = e.f(6)[0];
-                    bool keep_a = e.u(8) != 0, cl = e.u(10) != 0;
+                    memcpy(row + (size_t)x * 4u, sp, 16);
+                }
+            }
+            break;
+        }
+        case FX_EXT_CONVOLVE_MATRIX: {
+            const UINT32 kw = std::max(e.u(2), 1u), kh = std::max(e.u(3), 1u);
+            const std::string &km = e.entries[4].str;
+            const float *kv = reinterpret_cast<const float *>(km.data());
+            const size_t kn = km.size() / 4;
+            const float div = fabsf(e.f(5)[0]) > 1e-6f ? e.f(5)[0] : 1.f, bias = e.f(6)[0];
+            const bool keep_a = e.u(8) != 0, cl = e.u(10) != 0;
+            const int cx = (int)(kw / 2), cy = (int)(kh / 2);
+            for (UINT32 y = 0; y < oh; y++) {
+                const double py = o.y + (y + 0.5) / o.ky;
+                float *row = &out_buf[(size_t)y * ow * 4u];
+                for (UINT32 x = 0; x < ow; x++) {
+                    const double px = o.x + (x + 0.5) / o.kx;
                     float acc[4] = {};
-                    int cx = (int)(kw / 2), cy = (int)(kh / 2);
                     for (UINT32 ky = 0; ky < kh; ky++) {
                         size_t row_off = 0;
                         if (!tt::checked_mul((size_t)ky, (size_t)kw, &row_off) || row_off >= kn) break;
@@ -1452,45 +1531,70 @@ struct Renderer {
                             for (int ch = 0; ch < 4; ch++) acc[ch] += sp[ch] * w0;
                         }
                     }
+                    float *dst = row + (size_t)x * 4u;
                     for (int ch = 0; ch < 4; ch++) dst[ch] = acc[ch] / div + bias;
-                    if (keep_a) dst[3] = p[3];
+                    if (keep_a) {
+                        float p[4];
+                        sample_buf(in0, a, px, py, p);
+                        dst[3] = p[3];
+                    }
                     if (cl) for (int ch = 0; ch < 4; ch++) dst[ch] = std::clamp(dst[ch], 0.f, 1.f);
-                } else if (ext == FX_EXT_SHARPEN) {
-                    float sh = e.f(0)[0], th = e.f(1)[0];
-                    float n0[4], n1[4], n2[4], n3[4];
-                    sample_buf(in0, a, px - 1, py, n0); sample_buf(in0, a, px + 1, py, n1);
-                    sample_buf(in0, a, px, py - 1, n2); sample_buf(in0, a, px, py + 1, n3);
-                    for (int ch = 0; ch < 3; ch++) {
-                        float diff = p[ch] - 0.25f * (n0[ch] + n1[ch] + n2[ch] + n3[ch]);
-                        dst[ch] = std::clamp(p[ch] + (fabsf(diff) > th ? diff * sh : 0.f), 0.f, 1.f);
-                    }
-                    dst[3] = p[3];
-                } else if (ext == FX_EXT_EDGE_DETECTION || ext == FX_EXT_EMBOSS) {
-                    float lum3[9];
-                    for (int dy = -1; dy <= 1; dy++)
-                        for (int dx = -1; dx <= 1; dx++) {
-                            float sp[4];
-                            sample_buf(in0, a, px + dx, py + dy, sp);
-                            lum3[(dy + 1) * 3 + (dx + 1)] = 0.299f * sp[0] + 0.587f * sp[1] + 0.114f * sp[2];
-                        }
-                    if (ext == FX_EXT_EDGE_DETECTION) {
-                        float s = e.f(0)[0], k = e.u(2) ? 1.f : 2.f;
-                        float gx = (lum3[2] + k * lum3[5] + lum3[8]) - (lum3[0] + k * lum3[3] + lum3[6]);
-                        float gy = (lum3[6] + k * lum3[7] + lum3[8]) - (lum3[0] + k * lum3[1] + lum3[2]);
-                        float mag = std::clamp(sqrtf(gx * gx + gy * gy) * s, 0.f, 1.f);
-                        dst[0] = dst[1] = dst[2] = mag; dst[3] = e.u(3) ? p[3] : 1.f;
-                    } else {
-                        float ht = e.f(0)[0], rad = e.f(1)[0] * 3.14159265f / 180.f;
-                        float gx = lum3[5] - lum3[3], gy = lum3[7] - lum3[1];
-                        float val = std::clamp(0.5f + (gx * cosf(rad) + gy * sinf(rad)) * ht, 0.f, 1.f);
-                        dst[0] = dst[1] = dst[2] = val * p[3]; dst[3] = p[3];
-                    }
-                } else {
-                    memcpy(dst, p, 16);
                 }
             }
+            break;
         }
-        if (lut_pin) lut_pin->Release();
+        case FX_EXT_SHARPEN: {
+            const float sh = e.f(0)[0], th = e.f(1)[0];
+            for_each_px([&](double px, double py, float p[4], float *dst) {
+                float n0[4], n1[4], n2[4], n3[4];
+                sample_buf(in0, a, px - 1, py, n0); sample_buf(in0, a, px + 1, py, n1);
+                sample_buf(in0, a, px, py - 1, n2); sample_buf(in0, a, px, py + 1, n3);
+                for (int ch = 0; ch < 3; ch++) {
+                    float diff = p[ch] - 0.25f * (n0[ch] + n1[ch] + n2[ch] + n3[ch]);
+                    dst[ch] = std::clamp(p[ch] + (fabsf(diff) > th ? diff * sh : 0.f), 0.f, 1.f);
+                }
+                dst[3] = p[3];
+            });
+            break;
+        }
+        case FX_EXT_EDGE_DETECTION: {
+            const float s = e.f(0)[0], k = e.u(2) ? 1.f : 2.f;
+            const bool keep_a = e.u(3) != 0;
+            for_each_px([&](double px, double py, float p[4], float *dst) {
+                float lum3[9];
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++) {
+                        float sp[4];
+                        sample_buf(in0, a, px + dx, py + dy, sp);
+                        lum3[(dy + 1) * 3 + (dx + 1)] = 0.299f * sp[0] + 0.587f * sp[1] + 0.114f * sp[2];
+                    }
+                float gx = (lum3[2] + k * lum3[5] + lum3[8]) - (lum3[0] + k * lum3[3] + lum3[6]);
+                float gy = (lum3[6] + k * lum3[7] + lum3[8]) - (lum3[0] + k * lum3[1] + lum3[2]);
+                float mag = std::clamp(sqrtf(gx * gx + gy * gy) * s, 0.f, 1.f);
+                dst[0] = dst[1] = dst[2] = mag; dst[3] = keep_a ? p[3] : 1.f;
+            });
+            break;
+        }
+        case FX_EXT_EMBOSS: {
+            const float ht = e.f(0)[0], rad = e.f(1)[0] * 3.14159265f / 180.f;
+            const float ca = cosf(rad), sa = sinf(rad);
+            auto lum_at = [&](double sx, double sy) {
+                float sp[4];
+                sample_buf(in0, a, sx, sy, sp);
+                return 0.299f * sp[0] + 0.587f * sp[1] + 0.114f * sp[2];
+            };
+            for_each_px([&](double px, double py, float p[4], float *dst) {
+                float gx = lum_at(px + 1, py) - lum_at(px - 1, py);
+                float gy = lum_at(px, py + 1) - lum_at(px, py - 1);
+                float val = std::clamp(0.5f + (gx * ca + gy * sa) * ht, 0.f, 1.f);
+                dst[0] = dst[1] = dst[2] = val * p[3]; dst[3] = p[3];
+            });
+            break;
+        }
+        default:
+            for_each_px([&](double, double, float p[4], float *dst) { memcpy(dst, p, 16); });
+            break;
+        }
         cpu_write(o, out_buf);
     }
     void draw(Node &n)

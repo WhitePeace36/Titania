@@ -22085,3 +22085,10 @@ src/dsound_capture.cpp                ^test_h37_p1_dinput_aud_1440\b
 src/mmdevapi.cpp                      ^test_h37_p1_dinput_aud_1440\b
 src/msacm.cpp                         ^test_h37_p1_dinput_aud_1440\b
 tests/test_h37_p1_dinput_aud_1440.c   ^test_h37_p1_dinput_aud_1440\b
+# test_h35_p2_perf_wf_usp_1440: Bug Hunt 35 P2 Perf (workerfactory, gdiplus blur, d2d1 effects, wic median-cut/premul, usp10)
+src/ntdll_workerfactory.cpp           ^test_h35_p2_perf_wf_usp_1440\b
+src/gdiplus_image.cpp                 ^test_h35_p2_perf_wf_usp_1440\b
+src/d2d1_effect_render.cpp            ^test_h35_p2_perf_wf_usp_1440\b
+src/wic_convert.cpp                   ^test_h35_p2_perf_wf_usp_1440\b
+src/usp10.cpp                         ^test_h35_p2_perf_wf_usp_1440\b
+tests/test_h35_p2_perf_wf_usp_1440.c  ^test_h35_p2_perf_wf_usp_1440\b

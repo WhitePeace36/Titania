@@ -592,22 +592,38 @@ void wic_convert(const wic_pf *s, const BYTE *src, size_t ss, const wic_pf *d, B
     int sid = s->id, did = d->id;
     if (lut_src(sid) && is32(did)) { lut_rows(s, src, ss, d, dst, ds, w, h, spal, nspal); return; }
     if (is32(sid) && (did == PFI_PRGBA64 || did == PFI_PBGRA64)) {
-        bool s_pm = sid == PFI_PBGRA || sid == PFI_PRGBA;
-        bool s_alpha = s_pm || sid == PFI_BGRA || sid == PFI_RGBA;
-        bool s_rgb = rgb_order(sid), d_rgb = did == PFI_PRGBA64;
+        /* exact truncating reciprocal for (c * 255u) / a across all c,a in [0,255]: 0 divisions */
+        static const struct Pm8Recip {
+            uint32_t t[256];
+            Pm8Recip() { t[0] = 0; for (unsigned a = 1; a < 256; a++) t[a] = ((255u << 16) + a - 1u) / a; }
+        } pm_recip;
+        const bool s_pm = sid == PFI_PBGRA || sid == PFI_PRGBA;
+        const bool s_alpha = s_pm || sid == PFI_BGRA || sid == PFI_RGBA;
+        const bool s_rgb = rgb_order(sid), d_rgb = did == PFI_PRGBA64;
+        const int r_idx = s_rgb ? 0 : 2, b_idx = s_rgb ? 2 : 0;
         for (UINT y = 0; y < h; y++) {
             const BYTE *p = src + y * ss; BYTE *o = dst + y * ds;
-            for (UINT x = 0; x < w; x++, p += 4, o += 8) {
-                UINT r = s_rgb ? p[0] : p[2], g = p[1], b = s_rgb ? p[2] : p[0], a = s_alpha ? p[3] : 255;
-                if (s_pm) {
-                    if (a) { r = std::min(255u, (r * 255u) / a); g = std::min(255u, (g * 255u) / a); b = std::min(255u, (b * 255u) / a); }
-                    else r = g = b = 0;
+            if (s_pm) {
+                for (UINT x = 0; x < w; x++, p += 4, o += 8) {
+                    UINT a = p[3], m = pm_recip.t[a];
+                    UINT r = std::min(255u, (p[r_idx] * m) >> 16);
+                    UINT g = std::min(255u, (p[1] * m) >> 16);
+                    UINT b = std::min(255u, (p[b_idx] * m) >> 16);
+                    UINT a16 = a * 257u, ka = 257u * a16;
+                    uint16_t r16 = (uint16_t)((r * ka) >> 16);
+                    uint16_t g16 = (uint16_t)((g * ka) >> 16);
+                    uint16_t b16 = (uint16_t)((b * ka) >> 16);
+                    wr16(o, d_rgb ? r16 : b16); wr16(o + 2, g16); wr16(o + 4, d_rgb ? b16 : r16); wr16(o + 6, (uint16_t)a16);
                 }
-                UINT a16 = a * 257u;
-                uint16_t r16 = (uint16_t)((r * 257u * a16) >> 16);
-                uint16_t g16 = (uint16_t)((g * 257u * a16) >> 16);
-                uint16_t b16 = (uint16_t)((b * 257u * a16) >> 16);
-                wr16(o, d_rgb ? r16 : b16); wr16(o + 2, g16); wr16(o + 4, d_rgb ? b16 : r16); wr16(o + 6, (uint16_t)a16);
+            } else {
+                for (UINT x = 0; x < w; x++, p += 4, o += 8) {
+                    UINT a = s_alpha ? p[3] : 255u;
+                    UINT a16 = a * 257u, ka = 257u * a16;
+                    uint16_t r16 = (uint16_t)((p[r_idx] * ka) >> 16);
+                    uint16_t g16 = (uint16_t)((p[1] * ka) >> 16);
+                    uint16_t b16 = (uint16_t)((p[b_idx] * ka) >> 16);
+                    wr16(o, d_rgb ? r16 : b16); wr16(o + 2, g16); wr16(o + 4, d_rgb ? b16 : r16); wr16(o + 6, (uint16_t)a16);
+                }
             }
         }
         return;
@@ -675,34 +691,66 @@ std::vector<WICColor> wic_median_cut(const BYTE *bgra, size_t stride, UINT w, UI
         for (UINT x = 0; x < w; x++) { uint32_t v; memcpy(&v, row + (size_t)x * 4u, 4); dst_row[x] = v | 0xff000000u; }
     }
     if (want) {
-        std::vector<std::pair<size_t, size_t>> boxes;
-        boxes.push_back({ 0, total });
+        struct mc_box { size_t off, len; uint8_t bch, range; };
+        auto mc_fit = [px](mc_box &b) {
+            if (b.len < 2) { b.bch = 0; b.range = 0; return; }
+            unsigned mn0 = 255, mx0 = 0, mn1 = 255, mx1 = 0, mn2 = 255, mx2 = 0;
+            const uint32_t *p = px + b.off;
+            for (size_t j = 0; j < b.len; j++) {
+                uint32_t v = p[j];
+                unsigned c0 = v & 255u, c1 = (v >> 8) & 255u, c2 = (v >> 16) & 255u;
+                if (c0 < mn0) mn0 = c0; if (c0 > mx0) mx0 = c0;
+                if (c1 < mn1) mn1 = c1; if (c1 > mx1) mx1 = c1;
+                if (c2 < mn2) mn2 = c2; if (c2 > mx2) mx2 = c2;
+            }
+            unsigned r0 = mx0 - mn0, r1 = mx1 - mn1, r2 = mx2 - mn2;
+            unsigned br = r0; uint8_t bc = 0;
+            if (r1 > br) { br = r1; bc = 1; }
+            if (r2 > br) { br = r2; bc = 2; }
+            b.bch = bc; b.range = (uint8_t)br;
+        };
+        std::vector<mc_box> boxes;
+        boxes.reserve(std::min<size_t>(want, 256u));
+        boxes.push_back({ 0, total, 0, 0 });
+        mc_fit(boxes[0]);
         while (boxes.size() < want) {
-            /* split the box with the largest channel range in place */
-            int best = -1, bch = 0, brange = 0;
+            /* split the box with the largest cached channel range in O(K) + O(len) 256-bin partition */
+            int best = -1; unsigned brange = 0;
             for (size_t i = 0; i < boxes.size(); i++) {
-                size_t off = boxes[i].first, len = boxes[i].second;
-                if (len < 2) continue;
-                int mn[3] = { 255, 255, 255 }, mx[3] = { 0, 0, 0 };
-                for (size_t j = 0; j < len; j++) {
-                    uint32_t v = px[off + j];
-                    for (int c = 0; c < 3; c++) { int k = (v >> (8 * c)) & 255; mn[c] = std::min(mn[c], k); mx[c] = std::max(mx[c], k); }
-                }
-                for (int c = 0; c < 3; c++) if (mx[c] - mn[c] > brange) { brange = mx[c] - mn[c]; bch = c; best = (int)i; }
+                if (boxes[i].range > brange) { brange = boxes[i].range; best = (int)i; }
             }
             if (best < 0) break;
-            size_t off = boxes[best].first, len = boxes[best].second, mid = len / 2;
-            int sh = 8 * bch;
-            std::sort(px + off, px + off + len, [sh](uint32_t a, uint32_t c) { return ((a >> sh) & 255) < ((c >> sh) & 255); });
-            boxes[best].second = mid;
-            boxes.push_back({ off + mid, len - mid });
+            size_t off = boxes[best].off, len = boxes[best].len, mid = len / 2;
+            int sh = 8 * (int)boxes[best].bch;
+            size_t hist[256] = {};
+            for (size_t j = 0; j < len; j++) hist[(px[off + j] >> sh) & 255u]++;
+            size_t acc = 0;
+            unsigned pivot = 0;
+            for (; pivot < 255; pivot++) {
+                acc += hist[pivot];
+                if (acc > mid) break;
+            }
+            /* 3-way Dutch-flag in-place partition: [off,lo) < pivot, [lo,hi) == pivot, [hi,off+len) > pivot */
+            size_t lo = off, idx = off, hi = off + len;
+            while (idx < hi) {
+                uint32_t v = px[idx];
+                unsigned k = (v >> sh) & 255u;
+                if (k < pivot) { px[idx] = px[lo]; px[lo] = v; lo++; idx++; }
+                else if (k > pivot) { hi--; px[idx] = px[hi]; px[hi] = v; }
+                else idx++;
+            }
+            boxes[best].len = mid;
+            mc_fit(boxes[best]);
+            mc_box right = { off + mid, len - mid, 0, 0 };
+            mc_fit(right);
+            boxes.push_back(right);
         }
         for (const auto &b : boxes) {
             uint64_t s[3] = { 0, 0, 0 };
-            size_t off = b.first, n = b.second;
+            size_t off = b.off, n = b.len;
             for (size_t j = 0; j < n; j++) {
                 uint32_t v = px[off + j];
-                for (int c = 0; c < 3; c++) s[c] += (v >> (8 * c)) & 255;
+                s[0] += v & 255u; s[1] += (v >> 8) & 255u; s[2] += (v >> 16) & 255u;
             }
             out.push_back(0xff000000u | (uint32_t)((s[2] + n / 2) / n) << 16 | (uint32_t)((s[1] + n / 2) / n) << 8 | (uint32_t)((s[0] + n / 2) / n));
         }

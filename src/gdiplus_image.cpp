@@ -1413,29 +1413,93 @@ GpStatus apply_effect(const Effect *e, BYTE *px, UINT w, UINT h, const GpRect &r
         bool expand = e->type == EfBlur && *(const BOOL *)(e->params + 4);
         (void)expand;
         INT r = (INT)ceilf(radius);
-        if (!r) return Ok;
+        if (!r || rc.Width <= 0 || rc.Height <= 0) return Ok;
         /* a separable Gaussian (sigma = radius / 3) over the rectangle, edges clamped */
         float sigma = std::max(radius / 3, 0.5f);
-        std::vector<float> k(2 * r + 1);
+        const INT klen = 2 * r + 1;
+        std::vector<float> k((size_t)klen);
         float sum = 0;
         for (INT i = -r; i <= r; i++) sum += k[i + r] = expf(-(float)(i * i) / (2 * sigma * sigma));
         for (float &v : k) v /= sum;
+        const float *kp = k.data();
+        const INT rw = rc.Width, rh = rc.Height;
         /* malloc: a failure is OutOfMemory, not std::terminate (review 261 M3); the vertical pass writes px directly,
          * each pixel once, after reading only its own original value */
         size_t tn;
-        if (__builtin_mul_overflow((size_t)rc.Width * 4, (size_t)rc.Height * sizeof(float), &tn)) return OutOfMemory;
+        if (__builtin_mul_overflow((size_t)rw * 4, (size_t)rh * sizeof(float), &tn)) return OutOfMemory;
         float *tmp = (float *)malloc(tn);
         if (!tmp) return OutOfMemory;
-        for (INT y = 0; y < rc.Height; y++) for (INT x = 0; x < rc.Width; x++) for (int c = 0; c < 4; c++) {
-            float acc = 0;
-            for (INT i = -r; i <= r; i++) { INT sx = std::clamp(x + i, 0, rc.Width - 1); acc += k[i + r] * px[((size_t)(rc.Y + y) * w + rc.X + sx) * 4 + c]; }
-            tmp[((size_t)y * rc.Width + x) * 4 + c] = acc;
+        /* Horizontal pass: accumulate all 4 channels in one tap sweep, split unclamped interior from borders */
+        const INT x_mid_lo = std::min(r, rw);
+        const INT x_mid_hi = std::max(x_mid_lo, rw - r);
+        for (INT y = 0; y < rh; y++) {
+            const BYTE *srow = px + ((size_t)(rc.Y + y) * w + rc.X) * 4;
+            float *trow = tmp + (size_t)y * rw * 4;
+            auto h_border = [&](INT x0, INT x1) {
+                for (INT x = x0; x < x1; x++) {
+                    float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                    for (INT i = -r; i <= r; i++) {
+                        INT sx = std::clamp(x + i, 0, rw - 1);
+                        const BYTE *sp = srow + (size_t)sx * 4;
+                        float kv = kp[i + r];
+                        a0 += kv * sp[0]; a1 += kv * sp[1]; a2 += kv * sp[2]; a3 += kv * sp[3];
+                    }
+                    float *dst = trow + (size_t)x * 4;
+                    dst[0] = a0; dst[1] = a1; dst[2] = a2; dst[3] = a3;
+                }
+            };
+            h_border(0, x_mid_lo);
+            for (INT x = x_mid_lo; x < x_mid_hi; x++) {
+                float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+                const BYTE *sp = srow + (size_t)(x - r) * 4;
+                for (INT t = 0; t < klen; t++, sp += 4) {
+                    float kv = kp[t];
+                    a0 += kv * sp[0]; a1 += kv * sp[1]; a2 += kv * sp[2]; a3 += kv * sp[3];
+                }
+                float *dst = trow + (size_t)x * 4;
+                dst[0] = a0; dst[1] = a1; dst[2] = a2; dst[3] = a3;
+            }
+            h_border(x_mid_hi, rw);
         }
-        for (INT y = 0; y < rc.Height; y++) for (INT x = 0; x < rc.Width; x++) for (int c = 0; c < 4; c++) {
-            float acc = 0;
-            for (INT i = -r; i <= r; i++) { INT sy = std::clamp(y + i, 0, rc.Height - 1); acc += k[i + r] * tmp[((size_t)sy * rc.Width + x) * 4 + c]; }
-            BYTE &d = px[((size_t)(rc.Y + y) * w + rc.X + x) * 4 + c];
-            d = e->type == EfBlur ? clamp8(acc) : c == 3 ? d : clamp8(d + (d - acc) * amount / 100.f);
+        /* Vertical pass: L1-tiled row-major y -> tile -> tap -> x*4 streaming (bit-exact tap order, SSE2 friendly) */
+        constexpr INT V_TILE = 128;
+        alignas(16) float acc[V_TILE * 4];
+        const bool is_blur = (e->type == EfBlur);
+        const float sharp_k = amount / 100.f;
+        for (INT y = 0; y < rh; y++) {
+            const bool y_inner = (y >= r && y < rh - r);
+            BYTE *drow_base = px + ((size_t)(rc.Y + y) * w + rc.X) * 4;
+            for (INT x0 = 0; x0 < rw; x0 += V_TILE) {
+                const INT chunk = std::min(V_TILE, rw - x0);
+                const size_t nf = (size_t)chunk * 4;
+                memset(acc, 0, nf * sizeof(float));
+                if (y_inner) {
+                    for (INT i = -r; i <= r; i++) {
+                        const float kv = kp[i + r];
+                        const float *sr = tmp + ((size_t)(y + i) * rw + x0) * 4;
+                        for (size_t j = 0; j < nf; j++) acc[j] += kv * sr[j];
+                    }
+                } else {
+                    for (INT i = -r; i <= r; i++) {
+                        const INT sy = std::clamp(y + i, 0, rh - 1);
+                        const float kv = kp[i + r];
+                        const float *sr = tmp + ((size_t)sy * rw + x0) * 4;
+                        for (size_t j = 0; j < nf; j++) acc[j] += kv * sr[j];
+                    }
+                }
+                BYTE *drow = drow_base + (size_t)x0 * 4;
+                if (is_blur) {
+                    for (size_t j = 0; j < nf; j++) drow[j] = clamp8(acc[j]);
+                } else {
+                    for (INT x = 0; x < chunk; x++) {
+                        BYTE *d = drow + (size_t)x * 4;
+                        const float *a = acc + (size_t)x * 4;
+                        d[0] = clamp8(d[0] + (d[0] - a[0]) * sharp_k);
+                        d[1] = clamp8(d[1] + (d[1] - a[1]) * sharp_k);
+                        d[2] = clamp8(d[2] + (d[2] - a[2]) * sharp_k);
+                    }
+                }
+            }
         }
         free(tmp);
         return Ok;
