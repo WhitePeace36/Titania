@@ -21167,3 +21167,8 @@ tests/test_h33_p1_com_unify_1440.c    ^test_h33_p1_com_unify_1440\b
 src/combase_internal_ext.cpp          ^test_p3_stack_bytes_w2_1440\b
 src/combase_winrt_co_ext.cpp          ^test_p3_stack_bytes_w2_1440\b
 tests/test_p3_stack_bytes_w2_1440.c   ^test_p3_stack_bytes_w2_1440\b
+
+# test_p3_stack_bytes_w3_1440: P3 stack-bytes W3 (33 sechost i386 __stdcall arity fixes)
+src/eat_grouped_sat.cpp               ^test_p3_stack_bytes_w3_1440\b
+tools/stack_bytes_known.tsv           ^test_p3_stack_bytes_w3_1440\b
+tests/test_p3_stack_bytes_w3_1440.c   ^test_p3_stack_bytes_w3_1440\b

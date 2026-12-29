@@ -183,39 +183,6 @@ rpcrt4	I_RpcTransServerNewConnection	4	12	import library: 12
 rpcrt4	NdrFullPointerInsertRefId	16	12	import library: 12
 rpcrt4	NdrFullPointerQueryPointer	20	16	import library: 16
 rpcrt4	NdrFullPointerQueryRefId	20	16	import library: 16
-sechost	BuildSecurityDescriptorForSharingAccess	16	20	prototype not known, Windows by a walk
-sechost	BuildSecurityDescriptorForSharingAccessEx	20	24	prototype not known, Windows by a walk
-sechost	CreateIsolatedProcess	28	44	prototype not known, Windows by a walk
-sechost	CreateIsolationContainer	16	24	prototype not known, Windows by a walk
-sechost	DecodeAttributeName	12	16	prototype not known, Windows by a walk
-sechost	DeleteIsolationContainer	12	4	prototype not known, Windows by a walk
-sechost	EncodeAttributeName	12	16	prototype not known, Windows by a walk
-sechost	GetCharFromDigit	8	4	prototype not known, Windows by a walk
-sechost	GetDefaultIdentityProvider	4	8	prototype not known, Windows by a walk
-sechost	GetEmbeddedImageMitigationPolicy	16	8	prototype not known, Windows by a walk
-sechost	GetIdentityProviderInfoByGUID	12	8	prototype not known, Windows by a walk
-sechost	GetIdentityProviderInfoByName	12	8	prototype not known, Windows by a walk
-sechost	GetOperandValue	36	16	prototype not known, Windows by a walk
-sechost	GetOperatorCodeAtIndex	4	8	prototype not known, Windows by a walk
-sechost	GetOperatorIndexByToken	4	12	prototype not known, Windows by a walk
-sechost	GetOperatorUnaryAtIndex	4	8	prototype not known, Windows by a walk
-sechost	GetPrintableOperandValue	32	16	prototype not known, Windows by a walk
-sechost	GetServiceProcessToken	12	8	prototype not known, Windows by a walk
-sechost	I_RegisterSvchostNotificationCallback	4	16	prototype not known, Windows by a walk
-sechost	I_ScRegisterPreshutdownRestart	8	12	prototype not known, Windows by a walk
-sechost	I_ScRpcBindA	4	8	prototype not known, Windows by a walk
-sechost	I_ScRpcBindW	4	8	prototype not known, Windows by a walk
-sechost	I_ScSendPnPMessage	28	24	import library: 24
-sechost	I_ScValidatePnPService	16	12	import library: 12
-sechost	LocalGetSidForString	32	12	prototype not known, Windows by a walk
-sechost	LocalRpcBindingCreateWithSecurity	20	16	prototype not known, Windows by a walk
-sechost	LocalRpcBindingSetAuthInfoEx	8	24	prototype not known, Windows by a walk
-sechost	LsaIOpenPolicyWithCreds	24	20	prototype not known, Windows by a walk
-sechost	QueryUserServiceName	20	16	prototype not known, Windows by a walk
-sechost	QueryUserServiceNameForContext	20	16	prototype not known, Windows by a walk
-sechost	ReparseServiceConfig	12	8	prototype not known, Windows by a walk
-sechost	RpcClientCapabilityCheck	4	12	prototype not known, Windows by a walk
-sechost	ScSendSynchronousPowerMessage	20	16	prototype not known, Windows by a walk
 setupapi	pSetupDiCrimsonLogDeviceInstall	28	24	import library: 24
 setupapi	pSetupGetUniqueServiceName	16	12	prototype not known, Windows by a walk
 setupapi	pSetupScanFileQueue	36	24	prototype not known, Windows by a walk

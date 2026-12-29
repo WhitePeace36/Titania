@@ -3096,13 +3096,12 @@ static WINAPI BOOL tt_CapabilityCheckForSingleSessionSku(HANDLE tok, const WCHAR
     return tt_CapabilityCheck(tok, cap_name, has_cap);
 }
 
-static WINAPI DWORD tt_RpcClientCapabilityCheck(void *binding, const WCHAR *cap_name, BOOL *has_cap)
+/* Win11 26100 sechost!RpcClientCapabilityCheck (@4 = 1 arg). */
+static WINAPI DWORD tt_RpcClientCapabilityCheck(const WCHAR *cap_name)
 {
-    (void)binding;
     std::u16string cap;
-    if (!read_wstr(cap_name, 1024, cap) || cap.empty() || !has_cap || !tt_mem_writable(has_cap, sizeof(*has_cap)))
+    if (!read_wstr(cap_name, 1024, cap) || cap.empty())
         return ERR_INVALID_PARAM_;
-    *has_cap = TRUE;
     return ERR_OK_;
 }
 
@@ -3142,9 +3141,10 @@ static WINAPI BOOL tt_ConvertSDToStringSDRootDomainW(void *root_sid, void *sd, D
     return fn ? fn(sd, rev, sec_info, str_sd, str_len) : FALSE;
 }
 
-static WINAPI DWORD tt_BuildSecurityDescriptorForSharingAccess(DWORD a1, DWORD a2, void *a3, void *a4, void **pp_sd)
+/* Win11 26100 sechost!BuildSecurityDescriptorForSharingAccess (@16 = 4 args). */
+static WINAPI DWORD tt_BuildSecurityDescriptorForSharingAccess(DWORD a1, DWORD a2, void *a3, void **pp_sd)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4;
+    (void)a1; (void)a2; (void)a3;
     if (!pp_sd || !tt_mem_writable(pp_sd, sizeof(*pp_sd))) return ERR_INVALID_PARAM_;
     *pp_sd = nullptr;
     auto fn = SAT_API("advapi32", ConvertStringSecurityDescriptorToSecurityDescriptorW, BOOL,
@@ -3153,10 +3153,11 @@ static WINAPI DWORD tt_BuildSecurityDescriptorForSharingAccess(DWORD a1, DWORD a
     return ERR_NOT_SUPPORTED_;
 }
 
-static WINAPI DWORD tt_BuildSecurityDescriptorForSharingAccessEx(DWORD a1, DWORD a2, void *a3, void *a4, DWORD flags, void **pp_sd)
+/* Win11 26100 sechost!BuildSecurityDescriptorForSharingAccessEx (@20 = 5 args). */
+static WINAPI DWORD tt_BuildSecurityDescriptorForSharingAccessEx(DWORD a1, DWORD a2, void *a3, DWORD flags, void **pp_sd)
 {
     (void)flags;
-    return tt_BuildSecurityDescriptorForSharingAccess(a1, a2, a3, a4, pp_sd);
+    return tt_BuildSecurityDescriptorForSharingAccess(a1, a2, a3, pp_sd);
 }
 
 static WINAPI NTSTATUS tt_QueryTransientObjectSecurityDescriptor(ULONG obj_type, const WCHAR *name, void **pp_sd)
@@ -3584,15 +3585,18 @@ static WINAPI DWORD tt_QueryLocalUserServiceName(const WCHAR *svc, WCHAR *buf, D
     return copy_user_svc_name(svc, buf, cch);
 }
 
-static WINAPI DWORD tt_QueryUserServiceName(const WCHAR *svc, const sat_luid *luid, WCHAR *buf, DWORD *cch)
+/* Win11 26100 sechost!QueryUserServiceName (@20 = 5 args). */
+static WINAPI DWORD tt_QueryUserServiceName(const WCHAR *svc, const sat_luid *luid, WCHAR *buf, DWORD *cch, DWORD flags)
 {
+    (void)flags;
     if (luid && !tt_mem_readable(luid, sizeof(*luid))) return ERR_INVALID_PARAM_;
     return copy_user_svc_name(svc, buf, cch);
 }
 
-static WINAPI DWORD tt_QueryUserServiceNameForContext(const WCHAR *svc, void *ctx, WCHAR *buf, DWORD *cch)
+/* Win11 26100 sechost!QueryUserServiceNameForContext (@20 = 5 args). */
+static WINAPI DWORD tt_QueryUserServiceNameForContext(const WCHAR *svc, void *ctx, WCHAR *buf, DWORD *cch, DWORD flags)
 {
-    (void)ctx;
+    (void)ctx; (void)flags;
     return copy_user_svc_name(svc, buf, cch);
 }
 
@@ -3620,10 +3624,10 @@ static WINAPI DWORD tt_I_QueryTagInformation(const WCHAR *machine, DWORD level, 
     return ERR_NOT_FOUND_;
 }
 
-static WINAPI DWORD tt_I_RegisterSvchostNotificationCallback(HANDLE h_status, DWORD flags, void *cb, void *ctx)
+/* Win11 26100 sechost!I_RegisterSvchostNotificationCallback (@4 = 1 arg). */
+static WINAPI DWORD tt_I_RegisterSvchostNotificationCallback(void *cb)
 {
-    (void)flags; (void)cb; (void)ctx;
-    return h_status ? ERR_OK_ : ERR_INVALID_HANDLE_;
+    return cb ? ERR_OK_ : ERR_INVALID_HANDLE_;
 }
 
 static WINAPI DWORD tt_I_ScBroadcastServiceControlMessage(DWORD ctrl, DWORD ev_type, void *ev_data, DWORD *denied)
@@ -3664,9 +3668,10 @@ static WINAPI DWORD tt_I_ScQueryServiceConfig(HANDLE svc, void *buf, ULONG *size
     return err ? err : ERR_INVALID_PARAM_;
 }
 
-static WINAPI DWORD tt_I_ScRegisterPreshutdownRestart(HANDLE h_status, DWORD action, DWORD delay)
+/* Win11 26100 sechost!I_ScRegisterPreshutdownRestart (@8 = 2 args). */
+static WINAPI DWORD tt_I_ScRegisterPreshutdownRestart(HANDLE h_status, DWORD action)
 {
-    (void)action; (void)delay;
+    (void)action;
     return h_status ? ERR_OK_ : ERR_INVALID_HANDLE_;
 }
 
@@ -3675,27 +3680,27 @@ static WINAPI DWORD tt_I_ScReparseServiceDatabase(HANDLE scm)
     return scm ? ERR_OK_ : ERR_INVALID_HANDLE_;
 }
 
-static WINAPI DWORD tt_I_ScRpcBindA(const char *machine, void **binding)
+/* Win11 26100 sechost!I_ScRpcBindA (@4 = 1 arg). */
+static WINAPI DWORD tt_I_ScRpcBindA(const char *machine)
 {
     std::string m;
     if (machine && !read_astr(machine, 256, m)) return ERR_INVALID_PARAM_;
-    if (!binding || !tt_mem_writable(binding, sizeof(*binding))) return ERR_INVALID_PARAM_;
-    *binding = nullptr;
     return ERR_RPC_UNAVAIL_;
 }
 
-static WINAPI DWORD tt_I_ScRpcBindW(const WCHAR *machine, void **binding)
+/* Win11 26100 sechost!I_ScRpcBindW (@4 = 1 arg). */
+static WINAPI DWORD tt_I_ScRpcBindW(const WCHAR *machine)
 {
     std::u16string m;
     if (machine && !read_wstr(machine, 256, m)) return ERR_INVALID_PARAM_;
-    if (!binding || !tt_mem_writable(binding, sizeof(*binding))) return ERR_INVALID_PARAM_;
-    *binding = nullptr;
     return ERR_RPC_UNAVAIL_;
 }
 
-static WINAPI DWORD tt_I_ScSendPnPMessage(HANDLE h_status, DWORD ctrl, DWORD ev_type, void *ev_data, DWORD data_sz, DWORD *res)
+/* Win11 26100 sechost!I_ScSendPnPMessage (@28 = 7 args). */
+static WINAPI DWORD tt_I_ScSendPnPMessage(HANDLE h_status, DWORD ctrl, DWORD ev_type, void *ev_data, DWORD data_sz,
+                                          DWORD *res, void *a7)
 {
-    (void)ctrl; (void)ev_type; (void)ev_data; (void)data_sz;
+    (void)ctrl; (void)ev_type; (void)ev_data; (void)data_sz; (void)a7;
     if (res) {
         if (!tt_mem_writable(res, sizeof(*res))) return ERR_INVALID_PARAM_;
         *res = ERR_OK_;
@@ -3712,8 +3717,10 @@ static WINAPI DWORD tt_I_ScSendTSMessage(DWORD op, DWORD session_id, void *data,
     return ERR_OK_;
 }
 
-static WINAPI DWORD tt_I_ScValidatePnPService(const WCHAR *machine, const WCHAR *svc, HANDLE *out_h)
+/* Win11 26100 sechost!I_ScValidatePnPService (@16 = 4 args). */
+static WINAPI DWORD tt_I_ScValidatePnPService(const WCHAR *machine, const WCHAR *svc, HANDLE *out_h, void *a4)
 {
+    (void)a4;
     std::u16string tmp;
     if (machine && !read_wstr(machine, 256, tmp)) return ERR_INVALID_PARAM_;
     if (!read_wstr(svc, 256, tmp) || tmp.empty()) return ERR_INVALID_PARAM_;
@@ -3722,17 +3729,19 @@ static WINAPI DWORD tt_I_ScValidatePnPService(const WCHAR *machine, const WCHAR 
     return ERR_OK_;
 }
 
-static WINAPI DWORD tt_LocalRpcBindingCreateWithSecurity(const WCHAR *ep, void *sd, DWORD flags, void **binding)
+/* Win11 26100 sechost!LocalRpcBindingCreateWithSecurity (@20 = 5 args). */
+static WINAPI DWORD tt_LocalRpcBindingCreateWithSecurity(const WCHAR *ep, void *sd, DWORD flags, void **binding, void *a5)
 {
-    (void)ep; (void)sd; (void)flags;
+    (void)ep; (void)sd; (void)flags; (void)a5;
     if (!binding || !tt_mem_writable(binding, sizeof(*binding))) return ERR_INVALID_PARAM_;
     *binding = nullptr;
     return ERR_CALL_NOT_IMPL_;
 }
 
-static WINAPI DWORD tt_LocalRpcBindingSetAuthInfoEx(void *binding, const WCHAR *princ, DWORD lvl, DWORD svc, void *id, DWORD authz)
+/* Win11 26100 sechost!LocalRpcBindingSetAuthInfoEx (@8 = 2 args). */
+static WINAPI DWORD tt_LocalRpcBindingSetAuthInfoEx(void *binding, void *auth_info)
 {
-    (void)princ; (void)lvl; (void)svc; (void)id; (void)authz;
+    (void)auth_info;
     if (!binding) return ERR_INVALID_HANDLE_;
     return ERR_CALL_NOT_IMPL_;
 }
@@ -3867,24 +3876,28 @@ static WINAPI DWORD tt_EnumerateIdentityProviders(DWORD flags, void **enum_ctx, 
     return ERR_NO_MORE_ITEMS_;
 }
 
-static WINAPI DWORD tt_GetDefaultIdentityProvider(DWORD flags, void **info_out)
+/* Win11 26100 sechost!GetDefaultIdentityProvider (@4 = 1 arg). */
+static WINAPI DWORD tt_GetDefaultIdentityProvider(void **info_out)
 {
-    (void)flags;
     if (!info_out || !tt_mem_writable(info_out, sizeof(*info_out))) return ERR_INVALID_PARAM_;
     *info_out = nullptr;
     return ERR_NOT_FOUND_;
 }
 
-static WINAPI DWORD tt_GetIdentityProviderInfoByGUID(const sat_guid *guid, void **info_out)
+/* Win11 26100 sechost!GetIdentityProviderInfoByGUID (@12 = 3 args). */
+static WINAPI DWORD tt_GetIdentityProviderInfoByGUID(const sat_guid *guid, void **info_out, void *a3)
 {
+    (void)a3;
     if (!guid || !tt_mem_readable(guid, sizeof(*guid)) || !info_out || !tt_mem_writable(info_out, sizeof(*info_out)))
         return ERR_INVALID_PARAM_;
     *info_out = nullptr;
     return ERR_NOT_FOUND_;
 }
 
-static WINAPI DWORD tt_GetIdentityProviderInfoByName(const WCHAR *name, void **info_out)
+/* Win11 26100 sechost!GetIdentityProviderInfoByName (@12 = 3 args). */
+static WINAPI DWORD tt_GetIdentityProviderInfoByName(const WCHAR *name, void **info_out, void *a3)
 {
+    (void)a3;
     std::u16string s;
     if (!read_wstr(name, 256, s) || s.empty() || !info_out || !tt_mem_writable(info_out, sizeof(*info_out)))
         return ERR_INVALID_PARAM_;
@@ -3952,10 +3965,10 @@ bool ieq_u16_ascii(const char16_t *a, size_t n, const char *b)
 }
 } // namespace
 
+/* Win11 26100 sechost!CreateIsolationContainer (@16 = 4 args). */
 static WINAPI DWORD tt_CreateIsolationContainer(const WCHAR *name, const WCHAR *display, const WCHAR *desc,
-                                                void *caps, DWORD cap_cnt, void **sid_out)
+                                                void **sid_out)
 {
-    (void)caps; (void)cap_cnt;
     if (sid_out) {
         if (!tt_mem_writable(sid_out, sizeof *sid_out)) return ERR_INVALID_PARAM_;
         *sid_out = nullptr;
@@ -3987,8 +4000,10 @@ static WINAPI DWORD tt_CreateIsolationContainer(const WCHAR *name, const WCHAR *
     return ERR_OK_;
 }
 
-static WINAPI DWORD tt_DeleteIsolationContainer(const WCHAR *name)
+/* Win11 26100 sechost!DeleteIsolationContainer (@12 = 3 args). */
+static WINAPI DWORD tt_DeleteIsolationContainer(const WCHAR *name, void *a2, DWORD flags)
 {
+    (void)a2; (void)flags;
     std::u16string nm;
     if (!read_wstr(name, 256, nm) || nm.empty()) return ERR_INVALID_PARAM_;
     tt::ScopedLock lk(g_iso_mu);
@@ -3997,13 +4012,10 @@ static WINAPI DWORD tt_DeleteIsolationContainer(const WCHAR *name)
 
 static WINAPI void tt_FreeContainer(void *p) { sechost_local_free(p); }
 
-static WINAPI BOOL tt_CreateIsolatedProcess(const WCHAR *container, const WCHAR *app, WCHAR *cmdline,
-                                            void *proc_attr, void *thr_attr, BOOL inherit, DWORD flags,
-                                            void *env, const WCHAR *cwd, void *si, void *pi)
+/* Win11 26100 sechost!CreateIsolatedProcess (@28 = 7 args). */
+static WINAPI BOOL tt_CreateIsolatedProcess(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7)
 {
-    (void)container; (void)app; (void)cmdline; (void)proc_attr; (void)thr_attr;
-    (void)inherit; (void)flags; (void)env; (void)cwd; (void)si;
-    if (pi && tt_mem_writable(pi, 16)) memset(pi, 0, 16);
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
     tt_set_last_error(ERR_NOT_SUPPORTED_);
     return FALSE;
 }
@@ -4017,8 +4029,10 @@ static WINAPI DWORD tt_GetEmbeddedContainerIsolationPolicy(const WCHAR *path, DW
     return ERR_OK_;
 }
 
-static WINAPI DWORD tt_GetEmbeddedImageMitigationPolicy(const WCHAR *path, DWORD *policy)
+/* Win11 26100 sechost!GetEmbeddedImageMitigationPolicy (@16 = 4 args). */
+static WINAPI DWORD tt_GetEmbeddedImageMitigationPolicy(const WCHAR *path, DWORD *policy, void *a3, void *a4)
 {
+    (void)a3; (void)a4;
     if (!policy || !tt_mem_writable(policy, sizeof *policy)) return ERR_INVALID_PARAM_;
     *policy = 0;
     std::u16string p;
@@ -4026,8 +4040,10 @@ static WINAPI DWORD tt_GetEmbeddedImageMitigationPolicy(const WCHAR *path, DWORD
     return ERR_OK_;
 }
 
-static WINAPI DWORD tt_GetServiceProcessToken(DWORD pid, HANDLE *token_out)
+/* Win11 26100 sechost!GetServiceProcessToken (@12 = 3 args). */
+static WINAPI DWORD tt_GetServiceProcessToken(DWORD pid, HANDLE *token_out, void *a3)
 {
+    (void)a3;
     if (!token_out || !tt_mem_writable(token_out, sizeof *token_out)) return ERR_INVALID_PARAM_;
     *token_out = nullptr;
     if (!pid) return ERR_INVALID_PARAM_;
@@ -4060,11 +4076,21 @@ static WINAPI BOOL tt_CredUnprotectEx(DWORD flags, WCHAR *in, DWORD cch_in, WCHA
     return tt_CredUnprotectW((flags & 1u) != 0, in, cch_in, out, cch_out);
 }
 
-static WINAPI WCHAR tt_GetCharFromDigit(BYTE digit)
+static WCHAR sechost_hex_char(BYTE digit)
 {
     if (digit < 10) return (WCHAR)('0' + digit);
     if (digit < 16) return (WCHAR)('A' + (digit - 10));
     return 0;
+}
+
+/* Win11 26100 sechost!GetCharFromDigit (@8 = 2 args). */
+static WINAPI DWORD tt_GetCharFromDigit(BYTE digit, WCHAR *ch_out)
+{
+    if (!ch_out || !tt_mem_writable(ch_out, sizeof *ch_out)) return ERR_INVALID_PARAM_;
+    WCHAR c = sechost_hex_char(digit);
+    if (!c) return ERR_INVALID_PARAM_;
+    *ch_out = c;
+    return ERR_OK_;
 }
 
 static WINAPI DWORD tt_GetDigitFromChar(WCHAR ch, BYTE *digit)
@@ -4076,11 +4102,11 @@ static WINAPI DWORD tt_GetDigitFromChar(WCHAR ch, BYTE *digit)
     return ERR_INVALID_PARAM_;
 }
 
-static WINAPI DWORD tt_EncodeAttributeName(const WCHAR *name, DWORD len, WCHAR **out, DWORD *out_len)
+/* Win11 26100 sechost!EncodeAttributeName (@12 = 3 args). */
+static WINAPI DWORD tt_EncodeAttributeName(const WCHAR *name, DWORD len, WCHAR **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAM_;
     *out = nullptr;
-    if (out_len) { if (!tt_mem_writable(out_len, sizeof *out_len)) return ERR_INVALID_PARAM_; *out_len = 0; }
     size_t in_bytes = 0;
     if (!name || !len || !tt::checked_mul((size_t)len, sizeof(WCHAR), &in_bytes) ||
         !tt_mem_readable(name, in_bytes)) return ERR_INVALID_PARAM_;
@@ -4107,23 +4133,22 @@ static WINAPI DWORD tt_EncodeAttributeName(const WCHAR *name, DWORD len, WCHAR *
             p[pos++] = c;
         } else {
             p[pos++] = '%';
-            p[pos++] = tt_GetCharFromDigit((BYTE)((c >> 12) & 0xF));
-            p[pos++] = tt_GetCharFromDigit((BYTE)((c >> 8) & 0xF));
-            p[pos++] = tt_GetCharFromDigit((BYTE)((c >> 4) & 0xF));
-            p[pos++] = tt_GetCharFromDigit((BYTE)(c & 0xF));
+            p[pos++] = sechost_hex_char((BYTE)((c >> 12) & 0xF));
+            p[pos++] = sechost_hex_char((BYTE)((c >> 8) & 0xF));
+            p[pos++] = sechost_hex_char((BYTE)((c >> 4) & 0xF));
+            p[pos++] = sechost_hex_char((BYTE)(c & 0xF));
         }
     }
     p[pos] = 0;
     *out = p;
-    if (out_len) *out_len = (DWORD)pos;
     return ERR_OK_;
 }
 
-static WINAPI DWORD tt_DecodeAttributeName(const WCHAR *name, DWORD len, WCHAR **out, DWORD *out_len)
+/* Win11 26100 sechost!DecodeAttributeName (@12 = 3 args). */
+static WINAPI DWORD tt_DecodeAttributeName(const WCHAR *name, DWORD len, WCHAR **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAM_;
     *out = nullptr;
-    if (out_len) { if (!tt_mem_writable(out_len, sizeof *out_len)) return ERR_INVALID_PARAM_; *out_len = 0; }
     size_t in_bytes = 0, out_bytes = 0;
     if (!name || !len || !tt::checked_mul((size_t)len, sizeof(WCHAR), &in_bytes) ||
         !tt_mem_readable(name, in_bytes)) return ERR_INVALID_PARAM_;
@@ -4145,43 +4170,41 @@ static WINAPI DWORD tt_DecodeAttributeName(const WCHAR *name, DWORD len, WCHAR *
     }
     p[pos] = 0;
     *out = p;
-    if (out_len) *out_len = pos;
     return ERR_OK_;
 }
 
 static WINAPI BOOL tt_IsArrayType(BYTE type) { return type == 0x50u ? TRUE : FALSE; }
 static WINAPI BOOL tt_IsValueSizeFixed(BYTE type) { return (type >= 0x01u && type <= 0x04u) ? TRUE : FALSE; }
 
-static WINAPI DWORD tt_GetOperatorIndexByToken(const WCHAR *token, DWORD len, DWORD *idx)
+/* Win11 26100 sechost!GetOperatorIndexByToken (@4 = 1 arg). */
+static WINAPI DWORD tt_GetOperatorIndexByToken(const WCHAR *token)
 {
-    if (!idx || !tt_mem_writable(idx, sizeof *idx)) return ERR_INVALID_PARAM_;
-    *idx = 0;
-    if (!token || !len || len > 64 || !tt_mem_readable(token, (size_t)len * sizeof(WCHAR))) return ERR_INVALID_PARAM_;
+    std::u16string s;
+    if (!read_wstr(token, 64, s) || s.empty()) return (DWORD)-1;
     for (DWORD i = 0; i < k_cond_op_count; i++) {
-        if (ieq_u16_ascii((const char16_t *)token, len, k_cond_ops[i].token)) {
-            *idx = i;
-            return ERR_OK_;
-        }
+        if (ieq_u16_ascii(s.data(), s.size(), k_cond_ops[i].token))
+            return i;
     }
-    return ERR_NOT_FOUND_;
+    return (DWORD)-1;
 }
 
-static WINAPI DWORD tt_GetOperatorCodeAtIndex(DWORD idx, BYTE *code)
+/* Win11 26100 sechost!GetOperatorCodeAtIndex (@4 = 1 arg). */
+static WINAPI BYTE tt_GetOperatorCodeAtIndex(DWORD idx)
 {
-    if (!code || !tt_mem_writable(code, sizeof *code) || idx >= k_cond_op_count) return ERR_INVALID_PARAM_;
-    *code = k_cond_ops[idx].opcode;
-    return ERR_OK_;
+    return idx < k_cond_op_count ? k_cond_ops[idx].opcode : 0;
 }
 
-static WINAPI DWORD tt_GetOperatorUnaryAtIndex(DWORD idx, BOOL *unary)
+/* Win11 26100 sechost!GetOperatorUnaryAtIndex (@4 = 1 arg). */
+static WINAPI BOOL tt_GetOperatorUnaryAtIndex(DWORD idx)
 {
-    if (!unary || !tt_mem_writable(unary, sizeof *unary) || idx >= k_cond_op_count) return ERR_INVALID_PARAM_;
-    *unary = k_cond_ops[idx].unary;
-    return ERR_OK_;
+    return idx < k_cond_op_count ? k_cond_ops[idx].unary : FALSE;
 }
 
-static WINAPI DWORD tt_GetOperandValue(const BYTE *buf, DWORD len, DWORD *consumed, void **val_out)
+/* Win11 26100 sechost!GetOperandValue (@36 = 9 args). */
+static WINAPI DWORD tt_GetOperandValue(const BYTE *buf, DWORD len, DWORD *consumed, void **val_out,
+                                       void *a5, void *a6, void *a7, void *a8, void *a9)
 {
+    (void)a5; (void)a6; (void)a7; (void)a8; (void)a9;
     if (consumed) { if (!tt_mem_writable(consumed, sizeof *consumed)) return ERR_INVALID_PARAM_; *consumed = 0; }
     if (!val_out || !tt_mem_writable(val_out, sizeof *val_out)) return ERR_INVALID_PARAM_;
     *val_out = nullptr;
@@ -4208,8 +4231,11 @@ static WINAPI DWORD tt_GetOperandValue(const BYTE *buf, DWORD len, DWORD *consum
     return ERR_OK_;
 }
 
-static WINAPI DWORD tt_GetPrintableOperandValue(const BYTE *buf, DWORD len, WCHAR **out, DWORD *out_len)
+/* Win11 26100 sechost!GetPrintableOperandValue (@32 = 8 args). */
+static WINAPI DWORD tt_GetPrintableOperandValue(const BYTE *buf, DWORD len, WCHAR **out, DWORD *out_len,
+                                                void *a5, void *a6, void *a7, void *a8)
 {
+    (void)a5; (void)a6; (void)a7; (void)a8;
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAM_;
     *out = nullptr;
     if (out_len) { if (!tt_mem_writable(out_len, sizeof *out_len)) return ERR_INVALID_PARAM_; *out_len = 0; }
@@ -4250,8 +4276,11 @@ static WINAPI DWORD tt_GetPrintableOperandValue(const BYTE *buf, DWORD len, WCHA
 
 static WINAPI void tt_FreeOperandValue(void *val) { sechost_local_free(val); }
 
-static WINAPI DWORD tt_LocalGetSidForString(const WCHAR *str, void **sid, DWORD *sid_len)
+/* Win11 26100 sechost!LocalGetSidForString (@32 = 8 args). */
+static WINAPI DWORD tt_LocalGetSidForString(const WCHAR *str, void **sid, DWORD *sid_len,
+                                            void *a4, void *a5, void *a6, void *a7, void *a8)
 {
+    (void)a4; (void)a5; (void)a6; (void)a7; (void)a8;
     if (!sid || !tt_mem_writable(sid, sizeof *sid)) return ERR_INVALID_PARAM_;
     *sid = nullptr;
     if (sid_len) { if (!tt_mem_writable(sid_len, sizeof *sid_len)) return ERR_INVALID_PARAM_; *sid_len = 0; }
@@ -4301,23 +4330,27 @@ static WINAPI DWORD tt_GetSharedServiceRegistryStateKey(HANDLE h_status, DWORD s
     return tt_GetServiceRegistryStateKey(h_status, state_type, access, ph_key);
 }
 
-static WINAPI DWORD tt_ReparseServiceConfig(HANDLE svc, DWORD flags)
+/* Win11 26100 sechost!ReparseServiceConfig (@12 = 3 args). */
+static WINAPI DWORD tt_ReparseServiceConfig(HANDLE svc, DWORD flags, void *a3)
 {
-    (void)flags;
+    (void)flags; (void)a3;
     if (!svc) return ERR_INVALID_HANDLE_;
     return ERR_OK_;
 }
 
-static WINAPI DWORD tt_ScSendSynchronousPowerMessage(HANDLE svc, DWORD ctrl, DWORD ev_type, void *ev_data)
+/* Win11 26100 sechost!ScSendSynchronousPowerMessage (@20 = 5 args). */
+static WINAPI DWORD tt_ScSendSynchronousPowerMessage(HANDLE svc, DWORD ctrl, DWORD ev_type, void *ev_data, void *a5)
 {
-    (void)ctrl; (void)ev_type; (void)ev_data;
+    (void)ctrl; (void)ev_type; (void)ev_data; (void)a5;
     if (!svc) return ERR_INVALID_HANDLE_;
     return ERR_OK_;
 }
 
-static WINAPI NTSTATUS tt_LsaIOpenPolicyWithCreds(const WCHAR *sys, void *obj_attrs, DWORD access, void *creds, HANDLE *pol_out)
+/* Win11 26100 sechost!LsaIOpenPolicyWithCreds (@24 = 6 args). */
+static WINAPI NTSTATUS tt_LsaIOpenPolicyWithCreds(const WCHAR *sys, void *obj_attrs, DWORD access, void *creds,
+                                                  HANDLE *pol_out, DWORD flags)
 {
-    (void)sys; (void)creds;
+    (void)sys; (void)creds; (void)flags;
     return tt_LsaLookupOpenLocalPolicy(obj_attrs, access, pol_out);
 }
 

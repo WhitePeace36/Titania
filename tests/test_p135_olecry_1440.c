@@ -1055,7 +1055,7 @@ static void test_eat_grouped_sat_caps(void)
     }
 
     /* R1 #5: sechost!EncodeAttributeName (>4096) & DecodeAttributeName (>16384) direct single-buffer round-trip */
-    typedef DWORD (WINAPI *pAttrEncDec)(const WCHAR *, DWORD, WCHAR **, DWORD *);
+    typedef DWORD (WINAPI *pAttrEncDec)(const WCHAR *, DWORD, WCHAR **);
     pAttrEncDec fnEnc = (pAttrEncDec)GetProcAddress(hsec, "EncodeAttributeName");
     pAttrEncDec fnDec = (pAttrEncDec)GetProcAddress(hsec, "DecodeAttributeName");
     if (fnEnc && fnDec) {
@@ -1063,12 +1063,13 @@ static void test_eat_grouped_sat_caps(void)
         WCHAR *src = (WCHAR *)malloc(AN * sizeof(WCHAR));
         for (DWORD i = 0; i < AN; i++) src[i] = L'!';
         WCHAR *enc = NULL, *dec = NULL;
-        DWORD enc_len = 0, dec_len = 0;
-        DWORD rc1 = fnEnc(src, AN, &enc, &enc_len);
+        DWORD rc1 = fnEnc(src, AN, &enc);
+        DWORD enc_len = enc ? (DWORD)wcslen(enc) : 0;
         CHECK(rc1 == 0 && enc != NULL && enc_len == AN * 5u,
               "R1 #5 EncodeAttributeName(5000) rc=%lu len=%lu", (unsigned long)rc1, (unsigned long)enc_len);
         if (enc) {
-            DWORD rc2 = fnDec(enc, enc_len, &dec, &dec_len);
+            DWORD rc2 = fnDec(enc, enc_len, &dec);
+            DWORD dec_len = dec ? (DWORD)wcslen(dec) : 0;
             CHECK(rc2 == 0 && dec != NULL && dec_len == AN && memcmp(dec, src, AN * sizeof(WCHAR)) == 0,
                   "R1 #5 DecodeAttributeName(25000) rc=%lu len=%lu", (unsigned long)rc2, (unsigned long)dec_len);
             if (dec) LocalFree(dec);
@@ -1084,10 +1085,9 @@ static void test_eat_grouped_sat_caps(void)
             int ok_toctou = 1;
             for (int iter = 0; iter < 200; iter++) {
                 WCHAR *e2 = NULL;
-                DWORD l2 = 0;
-                DWORD r2 = fnEnc(g_enc_flip_buf, 1024, &e2, &l2);
+                DWORD r2 = fnEnc(g_enc_flip_buf, 1024, &e2);
                 if (r2 == 0) {
-                    if (!e2 || e2[l2] != 0) ok_toctou = 0;
+                    if (!e2 || wcslen(e2) < 1024) ok_toctou = 0;
                     if (e2) LocalFree(e2);
                 } else if (r2 != ERROR_INVALID_PARAMETER || e2 != NULL) {
                     ok_toctou = 0;
