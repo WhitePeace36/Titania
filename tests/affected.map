@@ -22244,3 +22244,11 @@ src/clipboard.cpp                     ^test_h35_p2_cont06_a_1440\b
 src/oledrag.cpp                       ^test_h35_p2_cont06_a_1440\b
 src/user32_xlate.cpp                  ^test_h35_p2_cont06_a_1440\b
 tests/test_h35_p2_cont06_a_1440.c     ^test_h35_p2_cont06_a_1440\b
+
+# test_h38_p1_gdirgn_ief_env_1440: Hunt 37+38 P1 GDI Region/Draw/Misc + IEFrame + ProcessEnv
+src/gdi_region.cpp                    ^test_h38_p1_gdirgn_ief_env_1440\b
+src/gdi_misc.cpp                      ^test_h38_p1_gdirgn_ief_env_1440\b
+src/gdi_draw.cpp                      ^test_h38_p1_gdirgn_ief_env_1440\b
+src/ieframe_webbrowser.cpp            ^test_h38_p1_gdirgn_ief_env_1440\b
+src/process_env.cpp                   ^test_h38_p1_gdirgn_ief_env_1440\b
+tests/test_h38_p1_gdirgn_ief_env_1440.c ^test_h38_p1_gdirgn_ief_env_1440\b

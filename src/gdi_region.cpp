@@ -1,6 +1,7 @@
 /* gdi_region.cpp: the scanline rasteriser, regions, clipping, window surfaces and window DCs (split from gdi.cpp) */
 #include "gdi_internal.h"
 #include "util/guest_array.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "xwindow.h"
@@ -1524,9 +1525,48 @@ static WINAPI TT_NOSP HWND tt_WindowFromDC(HDC h)
 }
 typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; } PAINTSTRUCT_;
 void tt_window_painted(void);   /* user32.cpp */
-struct paint_caret_entry { HDC dc; HWND wnd; HWND caret_hwnd; uint64_t tid; };
-static std::vector<paint_caret_entry> paint_carets;
+struct paint_caret_key {
+    HDC dc;
+    uint64_t tid;
+    bool operator==(const paint_caret_key &o) const { return dc == o.dc && tid == o.tid; }
+};
+struct paint_caret_key_hash {
+    size_t operator()(const paint_caret_key &k) const {
+        size_t h1 = std::hash<void *>{}(k.dc);
+        size_t h2 = std::hash<uint64_t>{}(k.tid);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+struct paint_caret_entry { HWND wnd; HWND caret_hwnd; };
+struct paint_caret_slot {
+    paint_caret_entry top;
+    std::vector<paint_caret_entry> extra;   /* non-empty only on nested BeginPaint for the same (dc, tid) */
+};
+static std::unordered_map<paint_caret_key, paint_caret_slot, paint_caret_key_hash> paint_carets;
 static uint32_t paint_carets_n = 0;
+static size_t paint_carets_prune_at = 32;
+static void paint_carets_prune_locked()
+{
+    for (auto it = paint_carets.begin(); it != paint_carets.end(); ) {
+        auto &ex = it->second.extra;
+        if (!ex.empty()) {
+            ex.erase(std::remove_if(ex.begin(), ex.end(),
+                [](const paint_caret_entry &e) { return !tt_window_get(e.wnd); }), ex.end());
+        }
+        if (!tt_window_get(it->second.top.wnd)) {
+            if (!ex.empty()) {
+                it->second.top = ex.front();
+                ex.erase(ex.begin());
+                ++it;
+            } else {
+                it = paint_carets.erase(it);
+            }
+        } else {
+            ++it;
+        }
+    }
+    paint_carets_prune_at = std::max<size_t>(32u, paint_carets.size() * 2u);
+}
 static HWND parent_of_hwnd(HWND h)
 {
     tt_window *tw = tt_window_get(h);
@@ -1560,11 +1600,39 @@ static void paint_caret_hide(HWND h, HDC dc)
     BOOL hid = hide_fn ? hide_fn(ch) : FALSE;
     tt_set_last_error(saved_err);
     if (!hid) return;
-    gdi_guard g;
-    paint_carets.erase(std::remove_if(paint_carets.begin(), paint_carets.end(),
-        [](const paint_caret_entry &e) { return !tt_window_get(e.wnd); }), paint_carets.end());
-    paint_carets.push_back({ dc, h, ch, me->serial });
-    __atomic_store_n(&paint_carets_n, (uint32_t)paint_carets.size(), __ATOMIC_RELEASE);
+    bool stored = false;
+    {
+        gdi_guard g;
+        if (__builtin_expect(paint_carets.size() >= paint_carets_prune_at, 0))
+            paint_carets_prune_locked();
+        paint_caret_key key{ dc, me->serial };
+        auto it = paint_carets.find(key);
+        if (it != paint_carets.end()) {
+            if (tt::try_vec_grow(it->second.extra, it->second.extra.size() + 1u)) {
+                it->second.extra.push_back({ h, ch });
+                stored = true;
+            }
+        } else {
+            size_t bc = paint_carets.bucket_count();
+            size_t need = sizeof(std::pair<const paint_caret_key, paint_caret_slot>) + 64u;
+            bool probe_ok = true;
+            if (paint_carets.size() + 1u >= bc) {
+                size_t grow_b = std::max<size_t>(bc, 16u), bbytes = 0;
+                probe_ok = tt::checked_mul(grow_b, 3u * sizeof(void *), &bbytes) &&
+                           tt::checked_add(need, bbytes, &need);
+            }
+            if (probe_ok && tt::try_alloc_probe(need)) {
+                paint_carets.emplace(key, paint_caret_slot{ { h, ch }, {} });
+                stored = true;
+            }
+        }
+        __atomic_store_n(&paint_carets_n, (uint32_t)paint_carets.size(), __ATOMIC_RELEASE);
+    }
+    if (__builtin_expect(!stored, 0)) {
+        DWORD err2 = tt_get_last_error();
+        if (auto show_fn = TT_BUILTIN_FN("user32", ShowCaret, BOOL, HWND)) show_fn(ch);
+        tt_set_last_error(err2);
+    }
 }
 static void paint_caret_restore(HDC dc)
 {
@@ -1575,12 +1643,16 @@ static void paint_caret_restore(HDC dc)
     HWND ch = nullptr;
     {
         gdi_guard g;
-        for (size_t i = paint_carets.size(); i > 0; i--) {
-            if (paint_carets[i - 1].dc == dc && paint_carets[i - 1].tid == me->serial) {
-                ch = paint_carets[i - 1].caret_hwnd;
-                paint_carets.erase(paint_carets.begin() + (ptrdiff_t)(i - 1));
+        auto it = paint_carets.find(paint_caret_key{ dc, me->serial });
+        if (it != paint_carets.end()) {
+            if (!it->second.extra.empty()) {
+                ch = it->second.extra.back().caret_hwnd;
+                it->second.extra.pop_back();
+            } else {
+                ch = it->second.top.caret_hwnd;
+                paint_carets.erase(it);
+                if (paint_carets.empty()) paint_carets_prune_at = 32u;
                 __atomic_store_n(&paint_carets_n, (uint32_t)paint_carets.size(), __ATOMIC_RELEASE);
-                break;
             }
         }
     }

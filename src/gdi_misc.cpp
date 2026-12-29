@@ -5,6 +5,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include <memory>
 #include <new>
 #include <unordered_map>
@@ -307,12 +308,13 @@ static WINAPI BOOL tt_ExtFloodFill(HDC h, int x, int y, COLORREF c, UINT type)
         return type == 1 /* FLOODFILLSURFACE */ ? d == key : d != key;
     };
     if (!inside(sx, sy)) { pixman_region32_fini(&clip); gdi_end(dc, nullptr); return FALSE; }
-    uint64_t npix = (uint64_t)v.w * (uint64_t)v.h;
-    if (npix == 0 || npix > SIZE_MAX) {
+    size_t npix = 0;
+    if (v.w <= 0 || v.h <= 0 || !tt::checked_mul((size_t)v.w, (size_t)v.h, &npix)) {
         pixman_region32_fini(&clip); gdi_end(dc, nullptr); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
     }
-    uint8_t *seen = (uint8_t *)calloc((size_t)npix, 1);
-    size_t scap = std::min<size_t>((size_t)npix, 4096), sp = 0;
+    size_t seen_bytes = (npix >> 3) + ((npix & 7u) != 0u);
+    uint8_t *seen = tt::can_alloc_hw(seen_bytes) ? (uint8_t *)calloc(seen_bytes, 1) : nullptr;
+    size_t scap = std::min<size_t>(npix, 4096), sp = 0;
     int *stk = seen ? (int *)malloc(scap * 2 * sizeof(int)) : nullptr;
     if (!seen || !stk) {
         free(seen); free(stk);
@@ -322,16 +324,18 @@ static WINAPI BOOL tt_ExtFloodFill(HDC h, int x, int y, COLORREF c, UINT type)
     auto push = [&](int px, int py) {
         if (oom || px < 0 || py < 0 || px >= v.w || py >= v.h) return;
         size_t idx = (size_t)py * (size_t)v.w + (size_t)px;
-        if (seen[idx]) return;
+        uint8_t mask = (uint8_t)(1u << (idx & 7u));
+        if (seen[idx >> 3] & mask) return;
         if (!pixman_region32_contains_point(&clip, px, py, nullptr) || !inside(px, py)) return;
         if (sp == scap) {
-            size_t ncap = scap <= (size_t)npix / 2 ? scap * 2 : (size_t)npix;
-            if (ncap <= scap || ncap > SIZE_MAX / (2 * sizeof(int))) { oom = true; return; }
-            int *n = (int *)realloc(stk, ncap * 2 * sizeof(int));
+            size_t ncap = scap <= npix / 2 ? scap * 2 : npix;
+            size_t nbytes = 0;
+            if (ncap <= scap || !tt::checked_mul(ncap, 2 * sizeof(int), &nbytes) || !tt::can_alloc_hw(nbytes)) { oom = true; return; }
+            int *n = (int *)realloc(stk, nbytes);
             if (!n) { oom = true; return; }
             stk = n; scap = ncap;
         }
-        seen[idx] = 1;
+        seen[idx >> 3] |= mask;
         stk[sp * 2] = px; stk[sp * 2 + 1] = py; sp++;
     };
     push(sx, sy);
@@ -342,8 +346,10 @@ static WINAPI BOOL tt_ExtFloodFill(HDC h, int x, int y, COLORREF c, UINT type)
     }
     if (!oom) {
         for (int py = 0; py < v.h; py++)
-            for (int px = 0; px < v.w; px++)
-                if (seen[(size_t)py * (size_t)v.w + (size_t)px]) gdi_paint_pixel(&v, &clip, &p, px, py);
+            for (int px = 0; px < v.w; px++) {
+                size_t idx = (size_t)py * (size_t)v.w + (size_t)px;
+                if (seen[idx >> 3] & (uint8_t)(1u << (idx & 7u))) gdi_paint_pixel(&v, &clip, &p, px, py);
+            }
     }
     free(stk); free(seen);
     pixman_region32_fini(&clip);

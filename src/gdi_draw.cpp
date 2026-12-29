@@ -431,13 +431,29 @@ static void path_ensure_fig(gdi_dc *dc)
         p.use_fig_start = false;
     }
 }
-static void path_mark_closed(gdi_dc *dc)
+static inline __attribute__((always_inline)) gdi_dc *dc_locked(HDC h)
+{
+    return static_cast<gdi_dc *>(gdi_get_locked(h, G_DC));
+}
+struct gdi_guard_ms_in {
+    gdi_lock_hold_ms lock;
+    tt_unwind_entry on_unwind;
+    __attribute__((always_inline)) gdi_guard_ms_in() : on_unwind(nullptr, gdi_unlock_unwind) {}
+    __attribute__((always_inline)) ~gdi_guard_ms_in() {}
+    gdi_guard_ms_in(const gdi_guard_ms_in &) = delete;
+    gdi_guard_ms_in &operator=(const gdi_guard_ms_in &) = delete;
+};
+static inline __attribute__((always_inline)) void path_mark_closed(gdi_dc *dc)
 {
     gdi_path &p = dc->path;
     p.new_fig = true;
-    for (size_t i = p.type.size(); i > 0; i--) {
-        if ((p.type[i - 1] & ~1) == 6) {
-            p.fx = p.x[i - 1]; p.fy = p.y[i - 1];
+    const size_t n = p.type.size();
+    const BYTE *tp = p.type.data();
+    const double *xp = p.x.data();
+    const double *yp = p.y.data();
+    for (size_t i = n; i > 0; i--) {
+        if ((tp[i - 1] & ~1) == 6) {
+            p.fx = xp[i - 1]; p.fy = yp[i - 1];
             p.use_fig_start = true;
             return;
         }
@@ -677,6 +693,35 @@ static WINAPI __attribute__((noinline, cold)) BOOL line_to_slow(HDC h, int x, in
     }
     return emit(dc, { f }, false);
 }
+static inline __attribute__((always_inline)) void fast_cosmetic_seg(
+    uint8_t *base, ptrdiff_t pitch, int cx0, int cy0, int cx1, int cy1, uint32_t px,
+    int64_t ax, int64_t ay, int64_t bx, int64_t by)
+{
+    int64_t dx = bx - ax, dy = by - ay;
+    int64_t adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+    if (adx == 0 && ady == 0) return;
+    int sx = dx >= 0 ? 1 : -1, sy = dy >= 0 ? 1 : -1;
+    int px0 = (int)ax, py0 = (int)ay;
+    if (adx >= ady) {
+        int64_t err = 2 * ady - adx + (sy > 0 ? -1 : 0);
+        for (int64_t i = 0; i < adx; i++) {
+            if (px0 >= cx0 && px0 < cx1 && py0 >= cy0 && py0 < cy1)
+                ((uint32_t *)(base + (ptrdiff_t)py0 * pitch))[px0] = px;
+            px0 += sx;
+            if (err >= 0) { py0 += sy; err -= 2 * adx; }
+            err += 2 * ady;
+        }
+    } else {
+        int64_t err = 2 * adx - ady + (sx > 0 ? -1 : 0);
+        for (int64_t i = 0; i < ady; i++) {
+            if (px0 >= cx0 && px0 < cx1 && py0 >= cy0 && py0 < cy1)
+                ((uint32_t *)(base + (ptrdiff_t)py0 * pitch))[px0] = px;
+            py0 += sy;
+            if (err >= 0) { px0 += sx; err -= 2 * ady; }
+            err += 2 * adx;
+        }
+    }
+}
 static WINAPI TT_NOSP BOOL tt_LineTo(HDC h, int x, int y)
 {
     {
@@ -731,29 +776,7 @@ static WINAPI TT_NOSP BOOL tt_LineTo(HDC h, int x, int y)
                             }
                             if (cx0 >= cx1 || cy0 >= cy1) return TRUE;
                             uint32_t px = ((col & 0xFFu) << 16) | (col & 0xFF00u) | ((col >> 16) & 0xFFu);
-                            uint8_t *base = b->top;
-                            ptrdiff_t pitch = b->pitch;
-                            int sx = dx >= 0 ? 1 : -1, sy = dy >= 0 ? 1 : -1;
-                            int px0 = (int)ax, py0 = (int)ay;
-                            if (adx >= ady) {
-                                int64_t err = 2 * ady - adx + (sy > 0 ? -1 : 0);
-                                for (int64_t i = 0; i < adx; i++) {
-                                    if (px0 >= cx0 && px0 < cx1 && py0 >= cy0 && py0 < cy1)
-                                        ((uint32_t *)(base + (ptrdiff_t)py0 * pitch))[px0] = px;
-                                    px0 += sx;
-                                    if (err >= 0) { py0 += sy; err -= 2 * adx; }
-                                    err += 2 * ady;
-                                }
-                            } else {
-                                int64_t err = 2 * adx - ady + (sx > 0 ? -1 : 0);
-                                for (int64_t i = 0; i < ady; i++) {
-                                    if (px0 >= cx0 && px0 < cx1 && py0 >= cy0 && py0 < cy1)
-                                        ((uint32_t *)(base + (ptrdiff_t)py0 * pitch))[px0] = px;
-                                    py0 += sy;
-                                    if (err >= 0) { px0 += sx; err -= 2 * ady; }
-                                    err += 2 * adx;
-                                }
-                            }
+                            fast_cosmetic_seg(b->top, b->pitch, cx0, cy0, cx1, cy1, px, ax, ay, bx, by);
                             return TRUE;
                         }
                     }
@@ -803,7 +826,7 @@ template <class T> struct guest_counts_buf {
     }
 };
 using guest_points = guest_counts_buf<POINT>;
-static WINAPI BOOL tt_Polyline(HDC h, const POINT *pts, int n)
+static WINAPI __attribute__((noinline)) BOOL polyline_slow(HDC h, const POINT *pts, int n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts) return FALSE;
@@ -812,6 +835,74 @@ static WINAPI BOOL tt_Polyline(HDC h, const POINT *pts, int n)
     if (!copy.take(&pts, (size_t)n)) return FALSE;
     if (dc->mf) { tt_mf_poly(dc, MF_POLYLINE, pts, n); if (!recording(dc)) return TRUE; }
     return emit(dc, { points_figure(dc, pts, (size_t)n) }, false);
+}
+static WINAPI TT_NOSP BOOL tt_Polyline(HDC h, const POINT *pts, int n)
+{
+    if (__builtin_expect(!pts, 0)) return FALSE;
+    {
+        gdi_guard_ms_in g; gdi_dc *dc = dc_locked(h);
+        if (__builtin_expect(!dc, 0)) return FALSE;
+        if (__builtin_expect(n < 2, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* Win11 */
+        const gdi_bitmap *b = dc->surface;
+        if (__builtin_expect(n <= 64 && dc->kind == 0 && dc->type == G_MEMDC && !dc->mf && !recording(dc) &&
+                             !dc->track_bounds && !dc->visrgn && !dc->s.meta &&
+                             (!dc->s.clip || !dc->s.clip->r.data) &&
+                             dc->origin.x == 0 && dc->origin.y == 0 &&
+                             !(dc->s.layout & 1u) && dc->s.mapmode == 1 &&
+                             dc->s.wnd_ext.cx == 1 && dc->s.wnd_ext.cy == 1 &&
+                             dc->s.vp_ext.cx == 1 && dc->s.vp_ext.cy == 1 &&
+                             dc->s.world.m11 == 1.0 && dc->s.world.m22 == 1.0 &&
+                             dc->s.world.m12 == 0.0 && dc->s.world.m21 == 0.0 &&
+                             dc->s.world.dx == 0.0 && dc->s.world.dy == 0.0 &&
+                             dc->s.rop2 == 13 &&
+                             b && b->top && !b->window_surface && !b->view && b->argb(), 1)) {
+            gdi_pen *pen = static_cast<gdi_pen *>(gdi_get_locked_raw(dc->s.pen, G_PEN));
+            if (__builtin_expect(pen && !pen->ext && pen->style == 0 /* PS_SOLID */ && pen->width <= 1, 1)) {
+                COLORREF col = (pen->handle == stock[19]) ? dc->s.dc_pen : pen->color;
+                if (__builtin_expect((col >> 24) == 0u || (col >> 24) == 2u, 1)) {
+                    int64_t lx[64], ly[64];
+                    int64_t ox = (int64_t)dc->s.vp_org.x - (int64_t)dc->s.wnd_org.x;
+                    int64_t oy = (int64_t)dc->s.vp_org.y - (int64_t)dc->s.wnd_org.y;
+                    bool in_range = true;
+                    for (int i = 0; i < n; i++) {
+                        uint32_t ux = 0, uy = 0;
+                        if (__builtin_expect(!tt_peek_u32(&pts[i].x, &ux) || !tt_peek_u32(&pts[i].y, &uy), 0))
+                            return FALSE;
+                        int64_t ax = (int64_t)(int32_t)ux + ox;
+                        int64_t ay = (int64_t)(int32_t)uy + oy;
+                        lx[i] = ax; ly[i] = ay;
+                        if (ax < -(int64_t)0x40000000 || ax > (int64_t)0x40000000 ||
+                            ay < -(int64_t)0x40000000 || ay > (int64_t)0x40000000) in_range = false;
+                        if (i > 0) {
+                            int64_t dx = ax - lx[i - 1], dy = ay - ly[i - 1];
+                            if ((dx < 0 ? -dx : dx) > 4096 || (dy < 0 ? -dy : dy) > 4096) in_range = false;
+                        }
+                    }
+                    if (__builtin_expect(in_range, 1)) {
+                        int cx0 = dc->vis.left > 0 ? dc->vis.left : 0;
+                        int cy0 = dc->vis.top > 0 ? dc->vis.top : 0;
+                        int cx1 = dc->vis.right < b->w ? dc->vis.right : b->w;
+                        int cy1 = dc->vis.bottom < b->h ? dc->vis.bottom : b->h;
+                        if (dc->s.clip) {
+                            const pixman_box32_t &ce = dc->s.clip->r.extents;
+                            if (ce.x1 > cx0) cx0 = ce.x1;
+                            if (ce.y1 > cy0) cy0 = ce.y1;
+                            if (ce.x2 < cx1) cx1 = ce.x2;
+                            if (ce.y2 < cy1) cy1 = ce.y2;
+                        }
+                        if (cx0 < cx1 && cy0 < cy1) {
+                            uint32_t px = ((col & 0xFFu) << 16) | (col & 0xFF00u) | ((col >> 16) & 0xFFu);
+                            for (int i = 0; i + 1 < n; i++)
+                                fast_cosmetic_seg(b->top, b->pitch, cx0, cy0, cx1, cy1, px,
+                                                  lx[i], ly[i], lx[i + 1], ly[i + 1]);
+                        }
+                        return TRUE;
+                    }
+                }
+            }
+        }
+    }
+    return polyline_slow(h, pts, n);
 }
 static WINAPI BOOL tt_PolylineTo(HDC h, const POINT *pts, DWORD n)
 {
@@ -876,7 +967,7 @@ static WINAPI BOOL tt_PolyPolyline(HDC h, const POINT *pts, const DWORD *counts,
     for (DWORD i = 0; i < n; i++) { figs.push_back(points_figure(dc, pts, (size_t)cnt.p[i])); pts += cnt.p[i]; }
     return emit(dc, figs, false);
 }
-static WINAPI BOOL tt_Polygon(HDC h, const POINT *pts, int n)
+static WINAPI __attribute__((noinline)) BOOL polygon_impl(HDC h, const POINT *pts, int n)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts) return FALSE;
@@ -886,6 +977,11 @@ static WINAPI BOOL tt_Polygon(HDC h, const POINT *pts, int n)
     if (dc->mf) { tt_mf_poly(dc, MF_POLYGON, pts, n); if (!recording(dc)) return TRUE; }
     figure f = points_figure(dc, pts, (size_t)n); f.closed = true;
     return emit(dc, { f }, true, dc->s.polyfill == 2, true);
+}
+static WINAPI TT_NOSP BOOL tt_Polygon(HDC h, const POINT *pts, int n)
+{
+    if (__builtin_expect(!pts, 0)) return FALSE;
+    return polygon_impl(h, pts, n);
 }
 static WINAPI BOOL tt_PolyPolygon(HDC h, const POINT *pts, const INT *counts, int n)
 {
@@ -1229,7 +1325,7 @@ static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int e
     return emit(dc, { f }, true);
 }
 /* kind: 0 Arc, 1 Chord, 2 Pie, 3 ArcTo */
-static BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye, int kind)
+static WINAPI __attribute__((noinline)) BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye, int kind)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1278,10 +1374,10 @@ static BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe,
     }
     return emit(dc, { f }, kind == 1 || kind == 2);
 }
-static WINAPI BOOL tt_Arc(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 0); }
-static WINAPI BOOL tt_Chord(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 1); }
-static WINAPI BOOL tt_Pie(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 2); }
-static WINAPI BOOL tt_ArcTo(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 3); }
+static WINAPI TT_NOSP BOOL tt_Arc(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 0); }
+static WINAPI TT_NOSP BOOL tt_Chord(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 1); }
+static WINAPI TT_NOSP BOOL tt_Pie(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 2); }
+static WINAPI TT_NOSP BOOL tt_ArcTo(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye) { return arc_shape(h, l, t, r, b, xs, ys, xe, ye, 3); }
 static WINAPI BOOL tt_AngleArc(HDC h, int x, int y, DWORD radius, float start, float sweep)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
@@ -1312,9 +1408,15 @@ static WINAPI BOOL tt_AngleArc(HDC h, int x, int y, DWORD radius, float start, f
 /* ------------------------------------------------------------------ paths */
 
 /* a path call in the wrong path state: win32k's ERROR_CAN_NOT_COMPLETE (WOW64 leaves the error alone) */
-static void path_state_err() { if (TT_64) tt_set_last_error(ERROR_CAN_NOT_COMPLETE); }
-
-static WINAPI BOOL tt_BeginPath(HDC h)
+static inline void path_state_err() { if (TT_64) tt_set_last_error(ERROR_CAN_NOT_COMPLETE); }
+static inline void path_reset_reuse(gdi_path &p, bool open)
+{
+    p.x.clear(); p.y.clear(); p.type.clear();
+    p.open = open; p.closed = false; p.widened = false;
+    p.new_fig = true; p.use_fig_start = false;
+    p.fx = 0; p.fy = 0;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL begin_path_slow(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1323,7 +1425,20 @@ static WINAPI BOOL tt_BeginPath(HDC h)
     dc->path = gdi_path(); dc->path.open = true;
     return TRUE;
 }
-static WINAPI BOOL tt_EndPath(HDC h)
+static WINAPI TT_NOSP BOOL tt_BeginPath(HDC h)
+{
+    {
+        gdi_guard_ms_in g; gdi_dc *dc = dc_locked(h);
+        if (__builtin_expect(!dc, 0)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (__builtin_expect(dc->type == G_METADC, 0)) return FALSE;
+        if (__builtin_expect((dc->mf && dc->kind == 4) || dc->path.x.capacity() > 1024u, 0)) goto slow;
+        path_reset_reuse(dc->path, true);
+        return TRUE;
+    }
+slow:
+    return begin_path_slow(h);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL end_path_slow(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1333,7 +1448,21 @@ static WINAPI BOOL tt_EndPath(HDC h)
     dc->path.open = false; dc->path.closed = true;
     return TRUE;
 }
-static WINAPI BOOL tt_AbortPath(HDC h)
+static WINAPI TT_NOSP BOOL tt_EndPath(HDC h)
+{
+    {
+        gdi_guard_ms_in g; gdi_dc *dc = dc_locked(h);
+        if (__builtin_expect(!dc, 0)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (__builtin_expect(dc->type == G_METADC, 0)) return FALSE;
+        if (__builtin_expect(dc->mf && dc->kind == 4, 0)) goto slow;
+        if (__builtin_expect(!dc->path.open, 0)) { path_state_err(); return FALSE; }
+        dc->path.open = false; dc->path.closed = true;
+        return TRUE;
+    }
+slow:
+    return end_path_slow(h);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL abort_path_slow(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1342,7 +1471,20 @@ static WINAPI BOOL tt_AbortPath(HDC h)
     dc->path = gdi_path();
     return TRUE;
 }
-static WINAPI BOOL tt_CloseFigure(HDC h)
+static WINAPI TT_NOSP BOOL tt_AbortPath(HDC h)
+{
+    {
+        gdi_guard_ms_in g; gdi_dc *dc = dc_locked(h);
+        if (__builtin_expect(!dc, 0)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (__builtin_expect(dc->type == G_METADC, 0)) return FALSE;
+        if (__builtin_expect((dc->mf && dc->kind == 4) || dc->path.x.capacity() > 1024u, 0)) goto slow;
+        path_reset_reuse(dc->path, false);
+        return TRUE;
+    }
+slow:
+    return abort_path_slow(h);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL close_figure_slow(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1352,6 +1494,21 @@ static WINAPI BOOL tt_CloseFigure(HDC h)
     if (!dc->path.type.empty() && !dc->path.new_fig) { dc->path.type.back() |= 1; path_mark_closed(dc); }
     return TRUE;
 }
+static WINAPI TT_NOSP BOOL tt_CloseFigure(HDC h)
+{
+    {
+        gdi_guard_ms_in g; gdi_dc *dc = dc_locked(h);
+        if (__builtin_expect(!dc, 0)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (__builtin_expect(dc->type == G_METADC, 0)) return FALSE;
+        if (__builtin_expect(dc->mf && dc->kind == 4, 0)) goto slow;
+        if (__builtin_expect(!dc->path.open, 0)) { path_state_err(); return FALSE; }
+        size_t n = dc->path.type.size();
+        if (n && !dc->path.new_fig) { dc->path.type.data()[n - 1] |= 1; path_mark_closed(dc); }
+        return TRUE;
+    }
+slow:
+    return close_figure_slow(h);
+}
 static bool take_path(gdi_dc *dc, figures *out)
 {
     if (!dc->path.closed) { path_state_err(); return false; }
@@ -1359,7 +1516,7 @@ static bool take_path(gdi_dc *dc, figures *out)
     dc->path = gdi_path();
     return true;
 }
-static BOOL path_op(HDC h, bool do_fill, bool do_stroke)
+static WINAPI __attribute__((noinline)) BOOL path_op(HDC h, bool do_fill, bool do_stroke)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1389,9 +1546,9 @@ static BOOL path_op(HDC h, bool do_fill, bool do_stroke)
     draw_figures(dc, do_fill ? &figs : nullptr, dc->s.polyfill == 2, false, do_stroke ? &figs : nullptr, need);
     return TRUE;
 }
-static WINAPI BOOL tt_FillPath(HDC h) { return path_op(h, true, false); }
-static WINAPI BOOL tt_StrokePath(HDC h) { return path_op(h, false, true); }
-static WINAPI BOOL tt_StrokeAndFillPath(HDC h) { return path_op(h, true, true); }
+static WINAPI TT_NOSP BOOL tt_FillPath(HDC h) { return path_op(h, true, false); }
+static WINAPI TT_NOSP BOOL tt_StrokePath(HDC h) { return path_op(h, false, true); }
+static WINAPI TT_NOSP BOOL tt_StrokeAndFillPath(HDC h) { return path_op(h, true, true); }
 static WINAPI BOOL tt_FlattenPath(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);

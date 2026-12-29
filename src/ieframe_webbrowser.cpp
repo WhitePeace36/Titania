@@ -20,6 +20,7 @@
 #include "ui.h"
 #include "user.h"
 #include "util/ascii.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -3008,9 +3009,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
         HRESULT WINAPI put_href(WCHAR *v) override
         {
-            std::u16string url;
-            if (!v || !read_guest_wstr(v, url)) return E_INVALIDARG;
-            return o->navigate_from_put_href(url);
+            tt::Box<std::u16string> url;
+            if (!url) return E_OUTOFMEMORY;
+            if (!v || !read_guest_wstr(v, *url)) return E_INVALIDARG;
+            return o->navigate_from_put_href(*url);
         }
         HRESULT WINAPI get_href(WCHAR **p) override
         {
@@ -3023,18 +3025,21 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         template <typename Fn>
         HRESULT fwd_loc_put(Fn &&fn)
         {
+            tt::CallRefs refs;
             IHTMLLocation_ie *ml = nullptr;
             IHTMLDocument2_ie *md = o->ensure_mshtml_doc(nullptr, &ml);
-            if (!md || !ml) { if (md) md->Release(); if (ml) ml->Release(); return E_FAIL; }
+            if (md) refs.hold(md, release_unk_safe);
+            if (ml) refs.hold(ml, release_unk_safe);
+            if (!md || !ml) return E_FAIL;
             HRESULT hr = fn(ml);
             { tt::ScopedLock mlk(o->mshtml_mu_); o->mshtml_url_dirty_ = true; }
             WCHAR *nh = nullptr;
             if (SUCCEEDED(hr) && SUCCEEDED(ml->get_href(&nh)) && nh) {
-                std::u16string s;
-                if (read_guest_wstr(nh, s) && !s.empty()) o->navigate_from_put_href(s);
-                tt_SysFreeString(nh);
+                refs.hold(nh, free_bstr_ie);
+                tt::Box<std::u16string> s;
+                if (!s) return E_OUTOFMEMORY;
+                if (read_guest_wstr(nh, *s) && !s->empty()) o->navigate_from_put_href(*s);
             }
-            ml->Release(); md->Release();
             return hr;
         }
         template <typename Fn>
@@ -4887,8 +4892,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     HRESULT start_navigate(const std::u16string &raw_url)
     {
         SelfPin pin(this);
+        tt::Box<std::u16string> url_box;
+        if (!url_box) return E_OUTOFMEMORY;
+        std::u16string &url = *url_box;
         bool is_file = false, is_http = false;
-        std::u16string url = normalize_nav_url(raw_url, is_file, is_http);
+        url = normalize_nav_url(raw_url, is_file, is_http);
 
         /* Ensure a hidden message window exists off-lock (even for headless WebBrowser). */
         HWND h = ensure_hwnd_off_lock(nullptr);
@@ -5026,11 +5034,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     HRESULT navigate_from_put_href(const std::u16string &raw_url)
     {
         SelfPin pin(this);
+        struct PutHrefStrings { std::u16string url, prev_url, hdr; };
+        tt::Box<PutHrefStrings> st;
+        if (!st) return E_OUTOFMEMORY;
+        std::u16string &url = st->url;
+        std::u16string &prev_url = st->prev_url;
+        std::u16string &hdr = st->hdr;
         bool is_file = false, is_http = false;
-        std::u16string url = normalize_nav_url(raw_url, is_file, is_http);
+        url = normalize_nav_url(raw_url, is_file, is_http);
         HWND h = ensure_hwnd_off_lock(nullptr);
         tt::CallRefs refs;
-        std::u16string prev_url;
         SharedGuest<IDocHostUIHandler_ie> hui;
         uint32_t seq = 0;
         {
@@ -5069,7 +5082,6 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 }
             }
         }
-        std::u16string hdr;
         if (starts_with_ci(prev_url, "http://") || starts_with_ci(prev_url, "https://"))
             hdr = u"Referer: " + prev_url + u"\r\n";
         bool cancel = false;
@@ -5125,7 +5137,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
 
     void finish_navigation_on_ui(uint32_t seq, DWORD flags, bool first, bool ie_mode,
                                  const std::u16string &url, bool fetch_ok,
-                                 std::u16string title, std::u16string page, bool fetched)
+                                 const std::u16string &title, std::u16string page, bool fetched)
     {
         SelfPin pin(this);
         tt::CallRefs refs;
@@ -5154,15 +5166,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         });
 
         if (ie_mode) {
-            std::u16string eff_href = url;
             bool errored = (flags & NAV_FL_HTTP) && !fetch_ok;
-            if (errored) eff_href = u"res://ieframe.dll/dnserrordiagoff.htm#" + url;
-            show_navigated(seq, flags, url, std::move(page), fetched);
             {
+                tt::Box<std::u16string> eff_box;
+                if (!eff_box) { busy_undo.end(); return; }
+                *eff_box = errored ? (u"res://ieframe.dll/dnserrordiagoff.htm#" + url) : url;
+                show_navigated(seq, flags, url, std::move(page), fetched);
                 tt::ScopedLock lk(mu_);
                 if (seq != nav_seq_) { busy_undo.end(); return; }
                 current_url_ = url;
-                effective_href_ = eff_href;
+                effective_href_ = std::move(*eff_box);
                 location_name_ = title.empty() ? url : title;
                 doc_loaded_ = true;
                 is_first_load_ = false;
@@ -5266,7 +5279,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     {
         SelfPin pin(this);
         tt::CallRefs refs;
-        std::u16string url;
+        tt::Box<std::u16string> url_box;
+        if (!url_box) return;
+        std::u16string &url = *url_box;
         DWORD flags = 0;
         bool first = false;
         bool ie_mode = false;
@@ -5330,13 +5345,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         const bool need_http = (flags & NAV_FL_HTTP) != 0;
         const bool need_file = !need_http && !is_script && url.size() > drive + 1 && url[drive + 1] == u':';
 
+        static const std::u16string kEmpty;
         if ((need_http || need_file) && h) {
-            auto *raw_job = new (std::nothrow) NavFetchJob();
+            tt::Box<std::shared_ptr<NavFetchJob>> job_box;
+            auto *raw_job = job_box ? new (std::nothrow) NavFetchJob() : nullptr;
             if (!raw_job) {
-                finish_navigation_on_ui(seq, flags, first, ie_mode, url, false, {}, {}, true);
+                finish_navigation_on_ui(seq, flags, first, ie_mode, url, false, kEmpty, {}, true);
                 return;
             }
-            std::shared_ptr<NavFetchJob> job(raw_job);
+            std::shared_ptr<NavFetchJob> &job = *job_box;
+            job.reset(raw_job);
             job->hwnd = h;
             job->seq = seq;
             job->flags = flags;
@@ -5344,16 +5362,18 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             job->ie_mode = ie_mode;
             job->need_http = need_http;
             job->url = url;
-            std::shared_ptr<NavFetchJob> prev;
             {
-                tt::ScopedLock lk(mu_);
-                if (seq != nav_seq_) return;
-                prev = std::move(active_fetch_);
-                active_fetch_ = job;
-                busy_ = true;
-                ready_state_ = READYSTATE_LOADING_ie;
+                std::shared_ptr<NavFetchJob> prev;
+                {
+                    tt::ScopedLock lk(mu_);
+                    if (seq != nav_seq_) return;
+                    prev = std::move(active_fetch_);
+                    active_fetch_ = job;
+                    busy_ = true;
+                    ready_state_ = READYSTATE_LOADING_ie;
+                }
+                cancel_fetch_job(prev);
             }
-            cancel_fetch_job(prev);
             auto *arg = new (std::nothrow) std::shared_ptr<NavFetchJob>(job);
             DWORD err = 0;
             HANDLE th = arg ? tt_thread_create_internal(0, nav_fetch_thread, arg, 0, nullptr, &err) : nullptr;
@@ -5368,17 +5388,19 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             /* Fallback if thread creation fails */
             bool ok = need_http ? fetch_http_url_job(job) : ((job->page = read_page_file(url)), true);
-            finish_navigation_on_ui(seq, flags, first, ie_mode, url, ok, std::move(job->title), std::move(job->page), true);
+            finish_navigation_on_ui(seq, flags, first, ie_mode, url, ok, job->title, std::move(job->page), true);
             return;
         }
 
-        finish_navigation_on_ui(seq, flags, first, ie_mode, url, true, {}, {}, false);
+        finish_navigation_on_ui(seq, flags, first, ie_mode, url, true, kEmpty, {}, false);
     }
 
     void finish_fetch_async(uint32_t seq)
     {
         SelfPin pin(this);
-        std::shared_ptr<NavFetchJob> job;
+        tt::Box<std::shared_ptr<NavFetchJob>> job_box;
+        if (!job_box) return;
+        std::shared_ptr<NavFetchJob> &job = *job_box;
         {
             tt::ScopedLock lk(mu_);
             if (seq != nav_seq_ || !active_fetch_ || active_fetch_->seq != seq) return;
@@ -5386,7 +5408,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             job = std::move(active_fetch_);
         }
         finish_navigation_on_ui(job->seq, job->flags, job->first, job->ie_mode, job->url,
-                                job->ok, std::move(job->title), std::move(job->page), true);
+                                job->ok, job->title, std::move(job->page), true);
     }
 
     void handle_update_commands_async()
@@ -5602,7 +5624,9 @@ public:
     HRESULT WINAPI GoBack() override
     {
         SelfPin pin(this);
-        std::u16string target;
+        tt::Box<std::u16string> target_box;
+        if (!target_box) return E_OUTOFMEMORY;
+        std::u16string &target = *target_box;
         bool back_en = false, fwd_en = false;
         int prev_pos = -1;
         bool prev_ever_back = false;
@@ -5673,7 +5697,9 @@ public:
     HRESULT WINAPI GoForward() override
     {
         SelfPin pin(this);
-        std::u16string target;
+        tt::Box<std::u16string> target_box;
+        if (!target_box) return E_OUTOFMEMORY;
+        std::u16string &target = *target_box;
         bool back_en = false, fwd_en = false;
         int prev_pos = -1;
         HWND h = ensure_hwnd_off_lock(nullptr);
@@ -5738,10 +5764,11 @@ public:
     HRESULT WINAPI Navigate(WCHAR *URL, VAR_ie *, VAR_ie *, VAR_ie *, VAR_ie *) override
     {
         if (!URL) return S_FALSE;
-        std::u16string u;
-        if (!read_guest_wstr(URL, u)) return E_INVALIDARG;
-        if (u.empty()) return S_FALSE;
-        return start_navigate(u);
+        tt::Box<std::u16string> u;
+        if (!u) return E_OUTOFMEMORY;
+        if (!read_guest_wstr(URL, *u)) return E_INVALIDARG;
+        if (u->empty()) return S_FALSE;
+        return start_navigate(*u);
     }
     HRESULT WINAPI Refresh() override
     {
@@ -5957,7 +5984,15 @@ public:
     HRESULT WINAPI get_StatusBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, status_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
     HRESULT WINAPI put_StatusBar(int16_t v) override { { tt::ScopedLock lk(mu_); status_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONSTATUSBAR_ie, v); return S_OK; }
     HRESULT WINAPI get_StatusText(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; std::u16string s; { tt::ScopedLock lk(mu_); s = status_text_; } *p = alloc_bstr(s); return *p ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI put_StatusText(WCHAR *s) override { std::u16string u; if (!read_guest_wstr(s, u)) return E_INVALIDARG; { tt::ScopedLock lk(mu_); status_text_ = u; } fire_bstr_event(DISPID_STATUSTEXTCHANGE_ie, u); return S_OK; }
+    HRESULT WINAPI put_StatusText(WCHAR *s) override
+    {
+        tt::Box<std::u16string> u;
+        if (!u) return E_OUTOFMEMORY;
+        if (!read_guest_wstr(s, *u)) return E_INVALIDARG;
+        { tt::ScopedLock lk(mu_); status_text_ = *u; }
+        fire_bstr_event(DISPID_STATUSTEXTCHANGE_ie, *u);
+        return S_OK;
+    }
     HRESULT WINAPI get_ToolBar(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, tool_bar_); return S_OK; }
     HRESULT WINAPI put_ToolBar(int v) override { { tt::ScopedLock lk(mu_); tool_bar_ = v ? 1 : 0; persist_dirty_ = true; } fire_bool_event(DISPID_ONTOOLBAR_ie, v ? VARIANT_TRUE_ie : VARIANT_FALSE_ie); return S_OK; }
     HRESULT WINAPI get_MenuBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, menu_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
@@ -5982,9 +6017,10 @@ public:
             v.bstr = bs;
         }
         if (v.vt != VT_BSTR || !v.bstr) return E_INVALIDARG;
-        std::u16string u;
-        if (!read_guest_wstr(v.bstr, u)) return E_INVALIDARG;
-        return start_navigate(u);
+        tt::Box<std::u16string> u;
+        if (!u) return E_OUTOFMEMORY;
+        if (!read_guest_wstr(v.bstr, *u)) return E_INVALIDARG;
+        return start_navigate(*u);
     }
     HRESULT WINAPI QueryStatusWB(int cmdID, int *pcmdf) override
     {

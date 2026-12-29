@@ -18,6 +18,7 @@
 #include "util/file_times.h"
 #include "util/xattr_copy.h"
 #include "util/home_dir.h"
+#include "util/keep_errno.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include <cstddef>
@@ -1938,12 +1939,20 @@ char *tt_unix_to_win(const char *up)
 bool tt_process::mkdirs(const char *path)
 {
     if (!path) { errno = EINVAL; return false; }
+    auto is_existing_dir = [](const char *p) -> bool {
+        struct stat st;
+        if (!stat(p, &st) && S_ISDIR(st.st_mode)) return true;
+        errno = ENOTDIR;
+        return false;
+    };
     std::string tmp(path);
-    if (!mkdir(tmp.c_str(), 0755) || errno == EEXIST) return true;   /* (each start asks for a dozen that are there) */
+    if (!mkdir(tmp.c_str(), 0755)) return true;   /* (each start asks for a dozen that are there) */
+    if (errno == EEXIST) return is_existing_dir(tmp.c_str());
     if (errno != ENOENT) return false;
     int first = 0;
     for (size_t i = 1; i < tmp.size(); i++) if (tmp[i] == '/') { tmp[i] = 0; if (mkdir(tmp.c_str(), 0755) && errno != EEXIST && !first) first = errno; tmp[i] = '/'; }
-    if (!mkdir(tmp.c_str(), 0755) || errno == EEXIST) return true;
+    if (!mkdir(tmp.c_str(), 0755)) return true;
+    if (errno == EEXIST) return is_existing_dir(tmp.c_str());
     if (first) errno = first;
     return false;
 }
@@ -2544,10 +2553,15 @@ static void ssl_ca_bundle_init(const char *prefix)
                     if (r == 0) break;
                     if (!tt_write_all_fd(out, io, (size_t)r)) { ok = false; break; }
                 }
+                if (ok && tt_fd_sync(out, false)) ok = false;
                 if (close(out)) ok = false;
-                if (ok && linkat(dfd, tmp, dfd, "cert.pem", 0) && errno != EEXIST)
-                    (void)renameat2(dfd, tmp, dfd, "cert.pem", RENAME_NOREPLACE);
+                bool linked = false;
+                if (ok) {
+                    if (!linkat(dfd, tmp, dfd, "cert.pem", 0)) linked = true;
+                    else if (errno != EEXIST && !renameat2(dfd, tmp, dfd, "cert.pem", RENAME_NOREPLACE)) linked = true;
+                }
                 unlinkat(dfd, tmp, 0);
+                if (linked) (void)tt_fd_sync(dfd, false);
             }
             close(in);
         }
@@ -4021,13 +4035,14 @@ static char *pfr_nt_path_to_unix(const std::u16string &s_in, std::string *new_na
 /* usrc to another file system, on the disk with all it has but its streams. usrc stays. False: errno */
 static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
 {
+    tt::KeepErrno ke;
     int sfd;
     do sfd = open(usrc, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW); while (sfd < 0 && errno == EINTR);
-    if (sfd < 0) return false;
+    if (sfd < 0) { ke.e = errno; return false; }
     struct stat st;
     tt_btime birth;   /* (i386: times after January 2038) */
-    if (tt_stat_birth(sfd, "", AT_EMPTY_PATH, &st, &birth)) { int e = errno; close(sfd); errno = e; return false; }
-    if (!S_ISREG(st.st_mode)) { close(sfd); errno = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; return false; }
+    if (tt_stat_birth(sfd, "", AT_EMPTY_PATH, &st, &birth)) { ke.e = errno; close(sfd); return false; }
+    if (!S_ISREG(st.st_mode)) { close(sfd); ke.e = S_ISDIR(st.st_mode) ? EISDIR : EINVAL; return false; }
     const char *sl = strrchr(udst, '/');
     std::string tmp(udst, sl ? (size_t)(sl - udst) + 1 : 0);
     static unsigned pfr_seq;
@@ -4038,7 +4053,7 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
     int dfd;
     do dfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     while (dfd < 0 && errno == EINTR);
-    if (dfd < 0) { close(sfd); return false; }
+    if (dfd < 0) { ke.e = errno; close(sfd); return false; }
     char sbuf[1024];
     char *hbuf = (char *)malloc(65536);
     char *buf = hbuf ? hbuf : sbuf;
@@ -4072,7 +4087,7 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, bool replace)
     if (!err && (replace ? rename(tmp.c_str(), udst) : tt_move_noreplace(AT_FDCWD, tmp.c_str(), AT_FDCWD, udst))) err = errno;
     if (err) unlink(tmp.c_str());
     else err = tt_sync_folder(udst);
-    errno = err;
+    if (err) ke.e = err;
     return !err;
 }
 
@@ -4138,6 +4153,7 @@ static bool pfr_execute(const std::pair<std::u16string, std::u16string> &pr, std
 
 static void pfr_execute_all_locked(void)
 {
+    tt::KeepErrno ke;
     tt_reg_system reg_sys_;
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
