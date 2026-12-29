@@ -887,6 +887,7 @@ unsigned kernel_cap_bits()
 }
 bool read_caps(const std::string &dev, const char *what, std::vector<uint64_t> &w, unsigned *word_bits)
 {
+    tt::KeepErrno ke;
     w.clear();
     unsigned bits = kernel_cap_bits();
     FILE *f = fopen(sysfs("/sys/" + dev + "/device/capabilities/" + what).c_str(), "re");
@@ -914,6 +915,7 @@ bool read_caps(const std::string &dev, const char *what, std::vector<uint64_t> &
         if (!tt::try_vec_grow(w, w.size() + 1)) { w.clear(); break; }
         w.push_back((uint64_t)v);
     }
+    if (ferror(f)) w.clear();
     fclose(f);
     *word_bits = bits;
     return !w.empty();
