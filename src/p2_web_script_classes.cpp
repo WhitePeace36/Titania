@@ -2483,20 +2483,21 @@ public:
         if (!pRetItem || !tt_mem_writable(pRetItem, sizeof(VARIANT))) return E_POINTER;
         SelfPinS<DictionaryObj> self_pin(this);
         tt::CallRefs refs;
-        DispResult result(pRetItem);
+        VARIANT out_v;
+        tt_VariantInit(&out_v);
         DictKeyNorm kn;
         HRESULT hr = normalize_dict_key(Key, &kn);
-        if (hr < 0) return hr;
+        if (hr < 0) { tt_probe_poke_copy(pRetItem, &out_v, sizeof(out_v)); return hr; }
 
         VARIANT kcopy;
         hr = copy_deref(&kcopy, Key);
-        if (hr < 0) return hr;
+        if (hr < 0) { tt_probe_poke_copy(pRetItem, &out_v, sizeof(out_v)); return hr; }
         VarBox kb = adopt_var(kcopy);
-        if (!kb) return E_OUTOFMEMORY;
+        if (!kb) { tt_probe_poke_copy(pRetItem, &out_v, sizeof(out_v)); return E_OUTOFMEMORY; }
         VARIANT empty_v;
         tt_VariantInit(&empty_v);
         VarBox empty_vb = adopt_var(empty_v);
-        if (!empty_vb) return E_OUTOFMEMORY;
+        if (!empty_vb) { tt_probe_poke_copy(pRetItem, &out_v, sizeof(out_v)); return E_OUTOFMEMORY; }
 
         VarBox found_vb;
         pthread_mutex_lock(&mu_);
@@ -2508,9 +2509,15 @@ public:
         }
         pthread_mutex_unlock(&mu_);
 
-        if (!found_vb) return S_OK; /* VT_EMPTY */
+        if (!found_vb) return disp_set_variant(pRetItem, out_v, S_OK); /* VT_EMPTY */
         VarHolder *fh = pin_varbox(refs, found_vb);
-        return tt_VariantCopy(pRetItem, &fh->v);
+        hr = tt_VariantCopy(&out_v, &fh->v);
+        if (hr < 0) {
+            VARIANT z; tt_VariantInit(&z);
+            tt_probe_poke_copy(pRetItem, &z, sizeof(z));
+            return hr;
+        }
+        return disp_set_variant(pRetItem, out_v, S_OK);
     }
     HRESULT WINAPI Add(VARIANT *Key, VARIANT *Item) override
     {
@@ -2563,8 +2570,7 @@ public:
         pthread_mutex_lock(&mu_);
         VARIANT_BOOL ex = (find_locked(kn) != entries_.end()) ? VARIANT_TRUE : VARIANT_FALSE;
         pthread_mutex_unlock(&mu_);
-        *pExists = ex;
-        return S_OK;
+        return p2s_poke(pExists, ex) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Items(VARIANT *pItemsArray) override
     {
@@ -2575,16 +2581,20 @@ public:
         auto *snap = new (std::nothrow) std::vector<VarBox>();
         if (!snap) return E_OUTOFMEMORY;
         refs.hold(snap, [](void *x) { delete static_cast<std::vector<VarBox> *>(x); });
+        bool oom = false;
         pthread_mutex_lock(&mu_);
-        snap->reserve(entries_.size());
-        for (const Entry &e : entries_) snap->push_back(e.val);
+        if (!tt::try_vec_grow(*snap, entries_.size())) oom = true;
+        else for (const Entry &e : entries_) snap->push_back(e.val);
         pthread_mutex_unlock(&mu_);
+        if (oom) return E_OUTOFMEMORY;
 
         SAFEARRAY *sa = make_varbox_safearray(*snap);
         if (!sa) return E_OUTOFMEMORY;
-        pItemsArray->vt = VT_ARRAY | VT_VARIANT;
-        pItemsArray->parray = sa;
-        return S_OK;
+        VARIANT rv;
+        tt_VariantInit(&rv);
+        rv.vt = VT_ARRAY | VT_VARIANT;
+        rv.parray = sa;
+        return disp_set_variant(pItemsArray, rv, S_OK);
     }
     HRESULT WINAPI put_Key(VARIANT *Key, VARIANT *rhs) override
     {
@@ -2633,16 +2643,20 @@ public:
         auto *snap = new (std::nothrow) std::vector<VarBox>();
         if (!snap) return E_OUTOFMEMORY;
         refs.hold(snap, [](void *x) { delete static_cast<std::vector<VarBox> *>(x); });
+        bool oom = false;
         pthread_mutex_lock(&mu_);
-        snap->reserve(entries_.size());
-        for (const Entry &e : entries_) snap->push_back(e.key);
+        if (!tt::try_vec_grow(*snap, entries_.size())) oom = true;
+        else for (const Entry &e : entries_) snap->push_back(e.key);
         pthread_mutex_unlock(&mu_);
+        if (oom) return E_OUTOFMEMORY;
 
         SAFEARRAY *sa = make_varbox_safearray(*snap);
         if (!sa) return E_OUTOFMEMORY;
-        pKeysArray->vt = VT_ARRAY | VT_VARIANT;
-        pKeysArray->parray = sa;
-        return S_OK;
+        VARIANT rv;
+        tt_VariantInit(&rv);
+        rv.vt = VT_ARRAY | VT_VARIANT;
+        rv.parray = sa;
+        return disp_set_variant(pKeysArray, rv, S_OK);
     }
     HRESULT WINAPI Remove(VARIANT *Key) override
     {
@@ -2707,20 +2721,21 @@ public:
     {
         if (!HashVal || !tt_mem_writable(HashVal, sizeof(VARIANT))) return E_POINTER;
         SelfPinS<DictionaryObj> self_pin(this);
-        DispResult result(HashVal);
         DictKeyNorm kn;
         HRESULT hr = normalize_dict_key(Key, &kn);
+        VARIANT rv;
+        tt_VariantInit(&rv);
+        rv.vt = VT_I4;
         if (hr < 0) {
-            HashVal->vt = VT_I4;
-            HashVal->lVal = (LONG)~0u;
+            rv.lVal = (LONG)~0u;
+            tt_probe_poke_copy(HashVal, &rv, sizeof(rv));
             return hr;
         }
         pthread_mutex_lock(&mu_);
         LONG cm = compare_mode_;
         pthread_mutex_unlock(&mu_);
-        HashVal->vt = VT_I4;
-        HashVal->lVal = (LONG)dict_key_hash(kn, cm);
-        return S_OK;
+        rv.lVal = (LONG)dict_key_hash(kn, cm);
+        return tt_probe_poke_copy(HashVal, &rv, sizeof(rv)) ? S_OK : E_POINTER;
     }
 };
 

@@ -8915,9 +8915,9 @@ static WINAPI HRESULT tt_UiaIAccessibleFromProvider(IRawElementProviderSimple_ *
         if (ghr == S_OK && under && tt_probe_com_iface(under, 3, true)) {
             tt::UnwindUndo u_u(under, uia_unwind_release);
             if (tt_probe_com_slots(leg, {7})) { tt::AppCall app; leg->get_ChildId(&cid); }
-            u_u.end();
             l_u.end();
             tt::com_release_safe(leg);
+            u_u.end();
             VARIANT vc = {};
             vc.vt = VT_I4;
             vc.lVal = cid;

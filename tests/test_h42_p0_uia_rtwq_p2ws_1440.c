@@ -945,10 +945,49 @@ static void test_p2ws(void)
         }
     }
 
-    /* --- H41-SAT-03 #1: DictionaryObj::Invoke(9 put_CompareMode) re-entrant self-Release --- */
+    /* --- H41-SAT-03 #1: DictionaryObj::Invoke(9 put_CompareMode) + post-AppCall RO out on get_Item/Keys/Items/HashVal/Exists --- */
     {
         IDispatch *dict = NULL;
         HRESULT hr = CoCreateInstance(&kCLSID_Dictionary, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&dict);
+        if (hr == S_OK && dict) {
+            EvilDisp k = { &g_ed_vtbl, 1, NULL, 0, 0, NULL, 0, 0, 0, 0, 0, NULL };
+            EvilDisp v = { &g_ed_vtbl, 1, NULL, 0, 0, NULL, 0, 0, 0, 0, 0, NULL };
+            VARIANT add_args[2];
+            VariantInit(&add_args[0]); VariantInit(&add_args[1]);
+            add_args[0].vt = VT_DISPATCH; add_args[0].pdispVal = (IDispatch *)&v;
+            add_args[1].vt = VT_DISPATCH; add_args[1].pdispVal = (IDispatch *)&k;
+            hr = disp_invoke_simple(dict, 1 /* Add */, DISPATCH_METHOD, add_args, 2, NULL);
+            CHECK(hr == S_OK, "Dict::Add for RO out tests");
+
+            /* Keys -> RO pKeysArray during k->AddRef */
+            LONG kr = k.refs;
+            k.ro_page = page_out; k.ro_on_addref_n = (int)k.addrefs + 1;
+            hr = disp_invoke_simple(dict, 6 /* Keys */, DISPATCH_METHOD, NULL, 0, (VARIANT *)page_out);
+            CHECK(hr == E_POINTER, "Dict::Keys RO out returned 0x%08lx", (unsigned long)hr);
+            CHECK(k.refs == kr, "Dict::Keys released SAFEARRAY ref on RO out (%ld==%ld)", k.refs, kr);
+            protect_rw(page_out); k.ro_page = NULL;
+
+            /* Items -> RO pItemsArray during v->AddRef */
+            LONG vr = v.refs;
+            v.ro_page = page_out; v.ro_on_addref_n = (int)v.addrefs + 1;
+            hr = disp_invoke_simple(dict, 4 /* Items */, DISPATCH_METHOD, NULL, 0, (VARIANT *)page_out);
+            CHECK(hr == E_POINTER, "Dict::Items RO out returned 0x%08lx", (unsigned long)hr);
+            CHECK(v.refs == vr, "Dict::Items released SAFEARRAY ref on RO out (%ld==%ld)", v.refs, vr);
+            protect_rw(page_out); v.ro_page = NULL;
+
+            /* get_Item -> RO pRetItem during v->AddRef */
+            VARIANT karg; VariantInit(&karg); karg.vt = VT_DISPATCH; karg.pdispVal = (IDispatch *)&k;
+            v.ro_page = page_out; v.ro_on_addref_n = (int)v.addrefs + 1;
+            hr = disp_invoke_simple(dict, 0 /* Item */, DISPATCH_PROPERTYGET, &karg, 1, (VARIANT *)page_out);
+            CHECK(hr == E_POINTER, "Dict::get_Item RO out returned 0x%08lx", (unsigned long)hr);
+            CHECK(v.refs == vr, "Dict::get_Item released copied ref on RO out (%ld==%ld)", v.refs, vr);
+            protect_rw(page_out); v.ro_page = NULL;
+            dict->lpVtbl->Release(dict);
+            CHECK(k.refs == 1 && v.refs == 1, "Dict RO out test refs clean (%ld, %ld)", k.refs, v.refs);
+        }
+
+        dict = NULL;
+        hr = CoCreateInstance(&kCLSID_Dictionary, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&dict);
         if (hr == S_OK && dict) {
             EvilDisp ed = { &g_ed_vtbl, 1, (IUnknown *)dict, 1, 0, NULL, 0, 0, 0, 0, 1, NULL };
             VARIANT arg; VariantInit(&arg); arg.vt = VT_DISPATCH; arg.pdispVal = (IDispatch *)&ed;
