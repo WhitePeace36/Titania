@@ -1,7 +1,8 @@
 /*
  * Regression test for Hunt 42 P1 core/sync/SEH/Winsock fixes:
- *  - H42-CSP-02: InitOnceExecuteOnce / RtlRunOnceExecuteOnce UnwindUndo across InitFn
- *    (SEH unwind, TerminateThread, fault-safe *ctx read/write & bad once pointer).
+ *  - H42-CSP-02: InitOnceExecuteOnce / RtlRunOnceExecuteOnce Win11 NEVER_BACK parity on SEH unwind /
+ *    TerminateThread (remains in-progress; explicit InitOnceComplete(INIT_ONCE_INIT_FAILED) recovers)
+ *    + fault-safe CAS / *ctx read/write & bad once pointer.
  *  - H42-CSP-08: WSAAccept (accept_common) accepted fd UnwindUndo across LPCONDITIONPROC
  *    (SEH unwind + TerminateThread -> peer sees prompt RST/EOF, no fd leak) + ns->emu inheritance.
  *  - H42-CSP-03: sock_teardown outer tt_nosuspend across wait_reactor_finishing() + port/fd cleanup.
@@ -167,7 +168,8 @@ static DWORD WINAPI once_blocker_thread(void *arg)
 
 static void test_init_once_unwind(void)
 {
-    /* 1a: SEH exception out of InitOnceExecuteOnce with a concurrent waiter */
+    /* 1a: Win11 26100 NEVER_BACK parity: SEH exception out of InitFn leaves INIT_ONCE in-progress
+     * (state 1), blocking subsequent callers until explicit InitOnceComplete(INIT_ONCE_INIT_FAILED). */
     for (int mode = 0; mode < 2; mode++) {
         once_test_t t;
         memset(&t, 0, sizeof t);
@@ -176,24 +178,39 @@ static void test_init_once_unwind(void)
         t.ev_in_cb = CreateEventA(NULL, TRUE, FALSE, NULL);
         t.ev_release = CreateEventA(NULL, TRUE, FALSE, NULL);
 
-        /* Spawn waiter after cb starts, then release cb to throw SEH */
         struct seh_node n = { 0 };
-        /* First test without waiter to verify simple SEH unwind + retry */
         SetEvent(t.ev_release);
         int caught = seh_call(call_once_raise, &t, &n);
         CHECK(caught == 1 && n.code == 0xE0004202u, "mode=%d caught=%d code=%#lx", mode, caught, (unsigned long)n.code);
+        CHECK(t.once.Ptr == (void *)1, "mode=%d once.Ptr=%p (expected 1)", mode, t.once.Ptr);
 
-        /* Must NOT deadlock on retry */
-        void *ctx = NULL;
-        BOOL ok = InitOnceExecuteOnce(&t.once, once_cb_ok, &t, &ctx);
-        CHECK(ok && ctx == (void *)(ULONG_PTR)0x420200u, "mode=%d retry ok=%d ctx=%p", mode, (int)ok, ctx);
+        BOOL pending = TRUE;
+        CHECK(!InitOnceBeginInitialize(&t.once, INIT_ONCE_CHECK_ONLY, &pending, NULL) &&
+              GetLastError() == ERROR_GEN_FAILURE, "mode=%d CHECK_ONLY after unwind", mode);
+        CHECK(!InitOnceBeginInitialize(&t.once, INIT_ONCE_ASYNC, &pending, NULL) &&
+              GetLastError() == ERROR_INVALID_PARAMETER, "mode=%d ASYNC after unwind", mode);
+
+        /* Waiter thread must remain blocked until explicit InitOnceComplete(INIT_ONCE_INIT_FAILED) */
+        HANDLE hWait = CreateThread(NULL, 0, once_waiter_thread, &t, 0, NULL);
+        CHECK(hWait != NULL, "mode=%d CreateThread waiter", mode);
+        CHECK(WaitForSingleObject(hWait, 100) == WAIT_TIMEOUT, "mode=%d waiter should block (Win11 NEVER_BACK)", mode);
+
+        CHECK(InitOnceComplete(&t.once, INIT_ONCE_INIT_FAILED, NULL), "mode=%d explicit INIT_FAILED", mode);
+        DWORD wrc = WaitForSingleObject(hWait, 5000);
+        CHECK(wrc == WAIT_OBJECT_0, "mode=%d waiter woke after explicit INIT_FAILED (wrc=%lu)", mode, (unsigned long)wrc);
+        DWORD exit_code = 0;
+        GetExitCodeThread(hWait, &exit_code);
+        CHECK(exit_code == 1 && t.result_ctx == (void *)(ULONG_PTR)0x420200u,
+              "mode=%d waiter completed once: exit=%lu ctx=%p", mode, (unsigned long)exit_code, t.result_ctx);
         CHECK(t.cb_calls == 2, "mode=%d cb_calls=%ld", mode, (long)t.cb_calls);
+        CloseHandle(hWait);
 
         CloseHandle(t.ev_in_cb);
         CloseHandle(t.ev_release);
     }
 
-    /* 1b: TerminateThread while thread is inside InitFn + waiter thread wakes and completes */
+    /* 1b: Win11 26100 parity: TerminateThread inside InitFn leaves INIT_ONCE in-progress (no owner
+     * thread / kernel cleanup); explicit InitOnceComplete(INIT_ONCE_INIT_FAILED) recovers and wakes waiter. */
     {
         once_test_t t;
         memset(&t, 0, sizeof t);
@@ -213,8 +230,12 @@ static void test_init_once_unwind(void)
         CHECK(WaitForSingleObject(hBlk, 5000) == WAIT_OBJECT_0, "blocker exited");
         CloseHandle(hBlk);
 
+        CHECK(t.once.Ptr == (void *)1, "once.Ptr=%p after TerminateThread (expected 1)", t.once.Ptr);
+        CHECK(WaitForSingleObject(hWait, 100) == WAIT_TIMEOUT, "waiter stays blocked after TerminateThread (Win11 parity)");
+
+        CHECK(InitOnceComplete(&t.once, INIT_ONCE_INIT_FAILED, NULL), "explicit INIT_FAILED after TerminateThread");
         DWORD wrc = WaitForSingleObject(hWait, 5000);
-        CHECK(wrc == WAIT_OBJECT_0, "waiter woke after TerminateThread (wrc=%lu)", (unsigned long)wrc);
+        CHECK(wrc == WAIT_OBJECT_0, "waiter woke after explicit INIT_FAILED (wrc=%lu)", (unsigned long)wrc);
         DWORD exit_code = 0;
         GetExitCodeThread(hWait, &exit_code);
         CHECK(exit_code == 1 && t.result_ctx == (void *)(ULONG_PTR)0x420200u,

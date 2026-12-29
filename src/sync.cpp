@@ -7454,20 +7454,6 @@ static inline int init_once_complete_safe(INIT_ONCE *once, DWORD flags, void *ct
     }
 }
 
-/* Unwind/TerminateThread cleanup for init_once_slow: atomically reset sync-pending 1 -> 0
- * via fault-safe CAS and wake waiters without touching TEB/LastError or raw guest memory. */
-static void init_once_fail_unwind(void *p)
-{
-    if (!p) return;
-    uintptr_t *addr = (uintptr_t *)p;
-    uintptr_t v = 1;
-    for (;;) {
-        int r = init_once_try_cas(addr, &v, 0);
-        if (r == 1) { tt_WakeByAddressAll(addr); return; }
-        if (r < 0 || (v & 3) != 1) return;
-    }
-}
-
 static inline BOOL init_once_store_pending(BOOL *pending, BOOL val, bool probe_pending)
 {
     if (probe_pending) {
@@ -7482,7 +7468,7 @@ static inline BOOL init_once_store_pending(BOOL *pending, BOOL val, bool probe_p
     return TRUE;
 }
 
-static WINAPI BOOL init_once_begin_impl(INIT_ONCE *once, DWORD flags, BOOL *pending, void **ctx, bool probe_pending, tt::UnwindUndo *arm_undo = nullptr)
+static WINAPI BOOL init_once_begin_impl(INIT_ONCE *once, DWORD flags, BOOL *pending, void **ctx, bool probe_pending)
 {
     if (!once || (flags & ~3u) || (flags & 3u) == 3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uintptr_t *p = (uintptr_t *)&once->Ptr;
@@ -7510,11 +7496,8 @@ static WINAPI BOOL init_once_begin_impl(INIT_ONCE *once, DWORD flags, BOOL *pend
                 if (__builtin_expect(!pending || !tt_probe_write_range(pending, sizeof(BOOL), &st), 0))
                     return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)st);
             }
-            if (arm_undo) tt_nosuspend_enter();
             {
                 int cr = init_once_try_cas(p, &v, (flags & 2) ? 3 : 1);
-                if (cr == 1 && arm_undo) arm_undo->held(once);
-                if (arm_undo) tt_nosuspend_leave();
                 if (__builtin_expect(cr < 0, 0))
                     return (BOOL)TT_COLD_CALL(init_once_bad_pending, p, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
                 if (cr == 1) {
@@ -7595,45 +7578,39 @@ TT_COLD_FN static uintptr_t init_once_slow(uintptr_t a, uintptr_t)   /* not done
     void *param = c->param;
     void **ctx = c->ctx;
     BOOL pending;
-    tt::UnwindUndo once_undo(nullptr, init_once_fail_unwind, true);
-    if (!init_once_begin_impl(once, 0, &pending, ctx, false, &once_undo)) return FALSE;
+    if (!init_once_begin_impl(once, 0, &pending, ctx, false)) return FALSE;
     if (!pending) return TRUE;
-    auto finish_once = [&](DWORD fl, void *val) -> int {
-        tt_nosuspend_enter();
-        int r = init_once_complete_safe(once, fl, val);
-        once_undo.end();
-        tt_nosuspend_leave();
-        return r;
-    };
     if (!tt_code_callable((const void *)fn)) {
-        finish_once(4, NULL);
+        init_once_complete_safe(once, 4, NULL);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     void *v = NULL;
     if (ctx && __builtin_expect(!tt_peek_ptr(ctx, &v), 0)) {
         uintptr_t st = (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u);
-        finish_once(4, NULL);
+        init_once_complete_safe(once, 4, NULL);
         return TT_COLD_CALL(init_once_bad_read, (uintptr_t)ctx, st);
     }
     BOOL ok;
+    /* Win11 26100 parity (callback_exceptions_1440 NEVER_BACK): no SEH/thread-end unwind cleanup;
+     * if InitFn unwinds or terminates, INIT_ONCE remains in-progress (state 1). */
     { tt::AppCall app; ok = fn(once, param, &v); }
     if (ok) {
         if ((uintptr_t)v & 3) {
             /* Win11 26100: low 2 bits reserved (INIT_ONCE_CTX_RESERVED_BITS == 2); RtlRunOnceComplete
              * returns STATUS_INVALID_PARAMETER_3 and RtlRunOnceExecuteOnce raises it via RtlRaiseStatus. */
-            finish_once(4, NULL);
+            init_once_complete_safe(once, 4, NULL);
             tt_RaiseException(0xC00000F1u /* STATUS_INVALID_PARAMETER_3 */, 1 /* EXCEPTION_NONCONTINUABLE */, 0, nullptr);
             return FALSE;
         }
-        int r = finish_once(0, v);
+        int r = init_once_complete_safe(once, 0, v);
         if (__builtin_expect(r < 0, 0))
             return TT_COLD_CALL(init_once_bad_pending, (uintptr_t)once, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
         if (ctx && __builtin_expect(!tt_poke(ctx, v), 0))
             return TT_COLD_CALL(init_once_bad_pending, (uintptr_t)ctx, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
         return TRUE;
     }
-    finish_once(4, NULL);
+    init_once_complete_safe(once, 4, NULL);
     return FALSE;
 }
 /* (no stack protector: its check would be a call; the struct is only read by the callee) */
