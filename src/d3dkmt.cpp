@@ -880,18 +880,21 @@ struct kmt_fence_shm {
     uint64_t fence_value;
 };
 static_assert(offsetof(kmt_fence_shm, seq) == 4 && offsetof(kmt_fence_shm, fence_value) == 16 && sizeof(kmt_fence_shm) == 24);
+struct kmt_multi_waiter;
+
 struct kmt_fence_map {
     kmt_fence_shm *p = nullptr;
     int fd = -1;
     uint32_t wake_seq = 0;         /* per-shared-fence futex word: +2 per wake, bit 0 = waiter mark (WT-2b) */
+    std::vector<kmt_multi_waiter *> multi_waiter_list; /* guarded by st->sync_lock */
+    uint32_t watch_seen = 0;       /* owned by kmt_fence_watch_main */
+    bool watch_inited = false;     /* owned by kmt_fence_watch_main */
     ~kmt_fence_map() { if (p) munmap(p, KMT_FS_SIZE); if (fd >= 0) close(fd); }
 };
 static void kmt_fence_watch_kick(void);
 static inline uint32_t kmt_my_pid(void);
 static inline uint64_t kmt_my_start(void);
 static void kmt_gsync_unlink(const char *path, uint32_t pid, uint64_t start);
-
-struct kmt_multi_waiter;
 
 struct kmt_sync_obj {
     alignas(8) UINT64 fence_value = 0; /* process-local fences: FenceValueCPUVirtualAddress */
@@ -1790,14 +1793,17 @@ struct alignas(64) kmt_state {
     alignas(64) KmtFastRwLock fast_lock;
     static constexpr uint32_t FAST_ADAPTER_CAP = 16;
     static constexpr uint32_t FAST_DEV_CAP = 64;
-    static constexpr uint32_t FAST_SYNC_CAP = 1024;
+    static constexpr uint32_t FAST_SYNC_INIT_CAP = 256;
     alignas(64) kmt_fast_adapter fast_adapters[FAST_ADAPTER_CAP] = {};
     uint32_t fast_adapter_n = 0;
     bool fast_adapter_overflow = false;
     UINT fast_devices[FAST_DEV_CAP] = {};
     uint32_t fast_device_n = 0;
     bool fast_device_overflow = false;
-    kmt_fast_sync fast_syncs[FAST_SYNC_CAP] = {};
+    kmt_fast_sync fast_syncs_inline[FAST_SYNC_INIT_CAP] = {};
+    kmt_fast_sync *fast_syncs = fast_syncs_inline;
+    uint32_t fast_sync_cap = FAST_SYNC_INIT_CAP;
+    uint32_t fast_sync_n = 0;
     bool fast_sync_overflow = false;
     alignas(64) uint32_t wait_entering = 0;      /* Dekker-ordered with fast-path Signal for async_waiters */
     uint32_t async_waiters_n = 0;    /* atomic mirror of async_waiters.size() */
@@ -1832,6 +1838,8 @@ struct alignas(64) kmt_state {
     bool fence_watch_running = false;
     bool fence_watch_idle = false;   /* the watcher sleeps on fence_ctl only: a new waiter kicks it */
     uint32_t fence_ctl = 0;   /* futex word: bumped when fence_maps changes or a waiter needs the watcher */
+    uint32_t fence_wake = 0;  /* futex word: bumped by overflow futex_waitv shards without rebuilding fence_maps */
+    ~kmt_state() { if (fast_syncs != fast_syncs_inline) free(fast_syncs); }
 };
 
 static pthread_once_t kmt_once = PTHREAD_ONCE_INIT;
@@ -1884,27 +1892,178 @@ static void kmt_fast_devices_rebuild_locked(kmt_state *st)
     st->fast_device_overflow = ov;
     st->fast_lock.wrunlock();
 }
-static inline __attribute__((always_inline)) uint32_t kmt_sync_slot(UINT h)
+static inline __attribute__((always_inline)) uint32_t kmt_sync_slot(UINT h, uint32_t mask)
 {
-    return (h * 2654435761u) & (kmt_state::FAST_SYNC_CAP - 1u);
+    return (h * 2654435761u) & mask;
 }
-static void kmt_fast_syncs_rebuild_locked(kmt_state *st)
+static inline kmt_fast_sync kmt_fast_sync_make(UINT h, UINT flags, const std::shared_ptr<kmt_sync_obj> &obj)
 {
-    st->fast_lock.wrlock();
-    memset(st->fast_syncs, 0, sizeof st->fast_syncs);
-    bool ov = st->syncs.size() > (kmt_state::FAST_SYNC_CAP / 2u);
-    if (!ov) {
-        for (const auto &kv : st->syncs) {
-            if (!kv.second.obj) continue;
-            uint32_t idx = kmt_sync_slot(kv.first);
-            while (st->fast_syncs[idx].handle != 0) idx = (idx + 1u) & (kmt_state::FAST_SYNC_CAP - 1u);
-            st->fast_syncs[idx] = {
-                kv.first, kv.second.obj->type, kv.second.flags, kv.second.obj->shm != nullptr,
-                kv.second.obj->fence(), kv.second.obj->wake_seq_ptr(), &kv.second.obj->multi_waiters
-            };
+    return { h, obj->type, flags, obj->shm != nullptr, obj->fence(), obj->wake_seq_ptr(), &obj->multi_waiters };
+}
+static inline void kmt_fast_sync_put(kmt_fast_sync *tbl, uint32_t mask, const kmt_fast_sync &entry, uint32_t *n_io)
+{
+    uint32_t idx = kmt_sync_slot(entry.handle, mask);
+    while (tbl[idx].handle != 0 && tbl[idx].handle != entry.handle) idx = (idx + 1u) & mask;
+    if (tbl[idx].handle == 0) (*n_io)++;
+    tbl[idx] = entry;
+}
+static void kmt_fast_sync_erase_slot(kmt_fast_sync *tbl, uint32_t mask, uint32_t hole)
+{
+    uint32_t cur = (hole + 1u) & mask;
+    for (;;) {
+        UINT ch = tbl[cur].handle;
+        if (ch == 0) {
+            tbl[hole].handle = 0;
+            return;
+        }
+        uint32_t home = kmt_sync_slot(ch, mask);
+        if (((hole - home) & mask) < ((cur - home) & mask)) {
+            tbl[hole] = tbl[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+    }
+}
+static void kmt_fast_sync_erase_one(kmt_fast_sync *tbl, uint32_t mask, UINT h, uint32_t *n_io)
+{
+    uint32_t idx = kmt_sync_slot(h, mask);
+    for (uint32_t probe = 0; probe <= mask; probe++) {
+        UINT sh = tbl[idx].handle;
+        if (sh == h) {
+            kmt_fast_sync_erase_slot(tbl, mask, idx);
+            if (*n_io) (*n_io)--;
+            return;
+        }
+        if (sh == 0) return;
+        idx = (idx + 1u) & mask;
+    }
+}
+/* Full rebuild from st->syncs; only used to recover from OOM overflow or batch fallback. Caller holds st->lock (wrlock). */
+static void kmt_fast_sync_rebuild_from_map_locked(kmt_state *st)
+{
+    size_t need = st->syncs.size();
+    uint32_t cap = kmt_state::FAST_SYNC_INIT_CAP;
+    while ((size_t)cap < need * 2u || (need > 0 && (size_t)(cap / 2u) < need)) {
+        if (cap > (UINT32_MAX / 2u)) {
+            st->fast_lock.wrlock();
+            st->fast_sync_overflow = true;
+            st->fast_lock.wrunlock();
+            return;
+        }
+        cap *= 2u;
+    }
+    kmt_fast_sync *new_tbl = nullptr;
+    if (cap > kmt_state::FAST_SYNC_INIT_CAP) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)cap, sizeof(kmt_fast_sync), &bytes)) {
+            st->fast_lock.wrlock();
+            st->fast_sync_overflow = true;
+            st->fast_lock.wrunlock();
+            return;
+        }
+        new_tbl = (kmt_fast_sync *)calloc(cap, sizeof(kmt_fast_sync));
+        if (!new_tbl) {
+            st->fast_lock.wrlock();
+            st->fast_sync_overflow = true;
+            st->fast_lock.wrunlock();
+            return;
         }
     }
-    st->fast_sync_overflow = ov;
+    kmt_fast_sync *old_tbl = nullptr;
+    uint32_t mask = cap - 1u;
+    uint32_t n = 0;
+    if (new_tbl) {
+        for (const auto &kv : st->syncs) {
+            if (!kv.second.obj) continue;
+            kmt_fast_sync_put(new_tbl, mask, kmt_fast_sync_make(kv.first, kv.second.flags, kv.second.obj), &n);
+        }
+        st->fast_lock.wrlock();
+        old_tbl = st->fast_syncs;
+        st->fast_syncs = new_tbl;
+        st->fast_sync_cap = cap;
+        st->fast_sync_n = n;
+        st->fast_sync_overflow = false;
+        st->fast_lock.wrunlock();
+        if (old_tbl != st->fast_syncs_inline) free(old_tbl);
+    } else {
+        st->fast_lock.wrlock();
+        old_tbl = st->fast_syncs;
+        memset(st->fast_syncs_inline, 0, sizeof st->fast_syncs_inline);
+        for (const auto &kv : st->syncs) {
+            if (!kv.second.obj) continue;
+            kmt_fast_sync_put(st->fast_syncs_inline, mask, kmt_fast_sync_make(kv.first, kv.second.flags, kv.second.obj), &n);
+        }
+        st->fast_syncs = st->fast_syncs_inline;
+        st->fast_sync_cap = kmt_state::FAST_SYNC_INIT_CAP;
+        st->fast_sync_n = n;
+        st->fast_sync_overflow = false;
+        st->fast_lock.wrunlock();
+        if (old_tbl != st->fast_syncs_inline) free(old_tbl);
+    }
+}
+/* O(1) amortized incremental insert under st->lock (wrlock); grows dynamically with no 512 cliff. */
+static void kmt_fast_sync_insert_locked(kmt_state *st, UINT h, UINT flags, const std::shared_ptr<kmt_sync_obj> &obj)
+{
+    if (!h || !obj) return;
+    if (__builtin_expect(st->fast_sync_overflow, 0)) {
+        kmt_fast_sync_rebuild_from_map_locked(st);
+        return;
+    }
+    kmt_fast_sync entry = kmt_fast_sync_make(h, flags, obj);
+    if (__builtin_expect((st->fast_sync_n + 1u) * 2u > st->fast_sync_cap, 0)) {
+        uint32_t new_cap = st->fast_sync_cap <= (UINT32_MAX / 2u) ? (st->fast_sync_cap * 2u) : 0u;
+        size_t bytes = 0;
+        kmt_fast_sync *new_tbl = (new_cap && tt::checked_mul((size_t)new_cap, sizeof(kmt_fast_sync), &bytes))
+            ? (kmt_fast_sync *)calloc(new_cap, sizeof(kmt_fast_sync)) : nullptr;
+        if (!new_tbl) {
+            st->fast_lock.wrlock();
+            st->fast_sync_overflow = true;
+            st->fast_lock.wrunlock();
+            return;
+        }
+        uint32_t new_mask = new_cap - 1u;
+        uint32_t new_n = 0;
+        const kmt_fast_sync *cur_tbl = st->fast_syncs;
+        uint32_t cur_cap = st->fast_sync_cap;
+        for (uint32_t i = 0; i < cur_cap; i++) {
+            if (cur_tbl[i].handle != 0) kmt_fast_sync_put(new_tbl, new_mask, cur_tbl[i], &new_n);
+        }
+        kmt_fast_sync_put(new_tbl, new_mask, entry, &new_n);
+        st->fast_lock.wrlock();
+        kmt_fast_sync *old_tbl = st->fast_syncs;
+        st->fast_syncs = new_tbl;
+        st->fast_sync_cap = new_cap;
+        st->fast_sync_n = new_n;
+        st->fast_lock.wrunlock();
+        if (old_tbl != st->fast_syncs_inline) free(old_tbl);
+        return;
+    }
+    st->fast_lock.wrlock();
+    kmt_fast_sync_put(st->fast_syncs, st->fast_sync_cap - 1u, entry, &st->fast_sync_n);
+    st->fast_lock.wrunlock();
+}
+/* O(1) backward-shift delete under st->lock (wrlock). */
+static void kmt_fast_sync_erase_locked(kmt_state *st, UINT h)
+{
+    if (!h) return;
+    if (__builtin_expect(st->fast_sync_overflow, 0)) {
+        kmt_fast_sync_rebuild_from_map_locked(st);
+        return;
+    }
+    st->fast_lock.wrlock();
+    kmt_fast_sync_erase_one(st->fast_syncs, st->fast_sync_cap - 1u, h, &st->fast_sync_n);
+    st->fast_lock.wrunlock();
+}
+static void kmt_fast_sync_erase_batch_locked(kmt_state *st, const std::vector<UINT> &hs)
+{
+    if (hs.empty()) return;
+    if (__builtin_expect(st->fast_sync_overflow, 0)) {
+        kmt_fast_sync_rebuild_from_map_locked(st);
+        return;
+    }
+    st->fast_lock.wrlock();
+    uint32_t mask = st->fast_sync_cap - 1u;
+    for (UINT h : hs) kmt_fast_sync_erase_one(st->fast_syncs, mask, h, &st->fast_sync_n);
     st->fast_lock.wrunlock();
 }
 static inline __attribute__((always_inline)) bool kmt_fast_has_device(const kmt_state *st, UINT hdev)
@@ -1917,12 +2076,14 @@ static inline __attribute__((always_inline)) bool kmt_fast_has_device(const kmt_
 static inline __attribute__((always_inline)) const kmt_fast_sync *kmt_fast_find_sync(const kmt_state *st, UINT h)
 {
     if (__builtin_expect(!h || st->fast_sync_overflow, 0)) return nullptr;
-    uint32_t idx = kmt_sync_slot(h);
-    for (uint32_t probe = 0; probe < kmt_state::FAST_SYNC_CAP; probe++) {
-        const kmt_fast_sync &s = st->fast_syncs[idx];
+    const kmt_fast_sync *tbl = st->fast_syncs;
+    uint32_t mask = st->fast_sync_cap - 1u;
+    uint32_t idx = kmt_sync_slot(h, mask);
+    for (uint32_t probe = 0; probe <= mask; probe++) {
+        const kmt_fast_sync &s = tbl[idx];
         if (s.handle == h) return &s;
         if (s.handle == 0) return nullptr;
-        idx = (idx + 1u) & (kmt_state::FAST_SYNC_CAP - 1u);
+        idx = (idx + 1u) & mask;
     }
     return nullptr;
 }
@@ -2945,8 +3106,11 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
             if (ait->second.device == hDevice) ait = st->allocations.erase(ait);
             else ++ait;
         }
+        std::vector<UINT> erased_syncs;
+        bool erased_syncs_oom = false;
         for (auto sit = st->syncs.begin(); sit != st->syncs.end(); ) {
             if (sit->second.device == hDevice) {
+                UINT sh = sit->first;
                 if (sit->second.obj && sit->second.obj->global_handle) sync_ghs.push_back(sit->second.obj->global_handle);
                 if (sit->second.alive) {
                     __atomic_store_n(sit->second.alive.get(), false, __ATOMIC_SEQ_CST);
@@ -2957,6 +3121,10 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
                     dead_objs.push_back(sit->second.obj);
                 drop_sync.push_back(std::move(sit->second.obj));
                 sit = st->syncs.erase(sit);
+                if (!erased_syncs_oom) {
+                    if (tt::try_vec_grow(erased_syncs, erased_syncs.size() + 1u)) erased_syncs.push_back(sh);
+                    else erased_syncs_oom = true;
+                }
             } else {
                 if (sit->second.obj && ((__atomic_load_n(sit->second.obj->wake_seq_ptr(), __ATOMIC_SEQ_CST) & 1u) ||
                                         __atomic_load_n(&sit->second.obj->multi_waiters, __ATOMIC_SEQ_CST) != 0))
@@ -2964,7 +3132,8 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
                 ++sit;
             }
         }
-        kmt_fast_syncs_rebuild_locked(st);
+        if (erased_syncs_oom) kmt_fast_sync_rebuild_from_map_locked(st);
+        else kmt_fast_sync_erase_batch_locked(st, erased_syncs);
         l.unlock();
         drop_res.clear();
         drop_sync.clear();
@@ -4242,6 +4411,12 @@ static void kmt_multi_waiter_unregister_locked(kmt_multi_waiter *mw)
         for (size_t i = 0; i < v.size(); i++) {
             if (v[i] == mw) { v[i] = v.back(); v.pop_back(); break; }
         }
+        if (o->shm) {
+            auto &sv = o->shm->multi_waiter_list;
+            for (size_t i = 0; i < sv.size(); i++) {
+                if (sv[i] == mw) { sv[i] = sv.back(); sv.pop_back(); break; }
+            }
+        }
         __atomic_sub_fetch(&o->multi_waiters, 1u, __ATOMIC_SEQ_CST);
     }
     auto &all = mw->st->multi_waiters_all;
@@ -4309,15 +4484,21 @@ static bool kmt_multi_waiter_register_locked(kmt_multi_waiter *mw)
     size_t added = 0;
     for (; added < mw->objs.size(); added++) {
         auto &v = mw->objs[added]->multi_waiter_list;
-        if (!tt::try_vec_grow(v, v.size() + 1u)) {
+        bool ok = tt::try_vec_grow(v, v.size() + 1u);
+        if (ok && mw->objs[added]->shm) {
+            auto &sv = mw->objs[added]->shm->multi_waiter_list;
+            ok = tt::try_vec_grow(sv, sv.size() + 1u);
+        }
+        if (!ok) {
             for (size_t j = 0; j < added; j++) {
-                auto &rv = mw->objs[j]->multi_waiter_list;
-                rv.pop_back();
+                mw->objs[j]->multi_waiter_list.pop_back();
+                if (mw->objs[j]->shm) mw->objs[j]->shm->multi_waiter_list.pop_back();
                 __atomic_sub_fetch(&mw->objs[j]->multi_waiters, 1u, __ATOMIC_SEQ_CST);
             }
             return false;
         }
         v.push_back(mw);
+        if (mw->objs[added]->shm) mw->objs[added]->shm->multi_waiter_list.push_back(mw);
         __atomic_add_fetch(&mw->objs[added]->multi_waiters, 1u, __ATOMIC_SEQ_CST);
     }
     st->multi_waiters_all.push_back(mw);
@@ -4354,6 +4535,8 @@ static void kmt_sync_mark_dead(kmt_state *st, const std::vector<std::shared_ptr<
 struct kmt_futex_waitv { uint64_t val, uaddr; uint32_t flags, reserved; };   /* one layout on i386 and x64 */
 static constexpr uint32_t KMT_FUTEX2_SIZE_U32 = 0x02;   /* shared (no FUTEX2_PRIVATE): the pages are MAP_SHARED */
 static constexpr size_t KMT_FUTEX_WAITV_MAX = 128;
+static constexpr size_t KMT_FUTEX_MAIN_MAX  = KMT_FUTEX_WAITV_MAX - 2u; /* fence_ctl + fence_wake + 126 maps */
+static constexpr size_t KMT_FUTEX_SHARD_MAX = KMT_FUTEX_WAITV_MAX - 1u; /* shard state + 127 maps */
 
 static void kmt_fence_watch_kick(void)
 {
@@ -4374,18 +4557,94 @@ static void kmt_fence_shm_bump(kmt_fence_shm *p)
     if (cur & 1u) kmt_futex_wake(&p->seq, INT_MAX);
 }
 
+static void kmt_fence_watch_notify(kmt_state *st, const std::vector<kmt_fence_map *> &changed, bool wake_all)
+{
+    std::vector<tt_object *> to_signal, to_release;
+    {
+        tt::ScopedLock l(st->sync_lock);
+        if (!st->async_waiters.empty()) kmt_eval_async_waiters_locked(st, to_signal, to_release);
+        if (wake_all) {
+            for (kmt_multi_waiter *mw : st->multi_waiters_all) kmt_wake_priv_seq(&mw->seq);
+        } else {
+            for (kmt_fence_map *m : changed) {
+                for (kmt_multi_waiter *mw : m->multi_waiter_list)
+                    kmt_wake_priv_seq(&mw->seq);
+            }
+        }
+    }
+    for (tt_object *ev : to_signal) {
+        tt_event_set(ev);
+        tt_object_release(ev);
+    }
+    for (tt_object *ev : to_release) tt_object_release(ev);
+}
+
+enum : uint32_t { KMT_SHARD_IDLE = 0, KMT_SHARD_ARMED = 1, KMT_SHARD_CANCEL = 2, KMT_SHARD_STOP = 3 };
+struct kmt_fence_shard {
+    pthread_t th = {};
+    uint32_t state = KMT_SHARD_IDLE;
+    uint32_t waitv_err = 0;
+    uint32_t *wake_word = nullptr;
+    std::vector<kmt_futex_waitv> w;
+};
+static void *kmt_fence_shard_main(void *p)
+{
+    pthread_setname_np(pthread_self(), "tt-kmt-fshard");
+    auto *s = (kmt_fence_shard *)p;
+    for (;;) {
+        uint32_t stv = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+        while (stv == KMT_SHARD_IDLE) {
+            kmt_futex_wait_rel(&s->state, KMT_SHARD_IDLE, nullptr);
+            stv = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+        }
+        if (stv == KMT_SHARD_STOP) break;
+        if (stv == KMT_SHARD_ARMED) {
+            long r = syscall(SYS_futex_waitv, s->w.data(), (unsigned)s->w.size(), 0u, nullptr, CLOCK_MONOTONIC);
+            if (r < 0 && (errno == ENOSYS || errno == EPERM))
+                __atomic_store_n(&s->waitv_err, 1u, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == KMT_SHARD_ARMED) {
+                __atomic_add_fetch(s->wake_word, 1u, __ATOMIC_SEQ_CST);
+                kmt_futex_wake(s->wake_word, 1);
+            }
+        }
+        uint32_t cur = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+        while (cur != KMT_SHARD_STOP) {
+            if (__atomic_compare_exchange_n(&s->state, &cur, KMT_SHARD_IDLE, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+                kmt_futex_wake(&s->state, INT_MAX);
+                break;
+            }
+        }
+    }
+    return nullptr;
+}
+static void kmt_fence_shards_trim(std::vector<kmt_fence_shard *> &shards, size_t keep)
+{
+    while (shards.size() > keep) {
+        kmt_fence_shard *s = shards.back();
+        shards.pop_back();
+        __atomic_store_n(&s->state, KMT_SHARD_STOP, __ATOMIC_SEQ_CST);
+        kmt_futex_wake(&s->state, INT_MAX);
+        pthread_join(s->th, nullptr);
+        delete s;
+    }
+}
+
 static void *kmt_fence_watch_main(void *)
 {
     pthread_setname_np(pthread_self(), "tt-kmt-fence");
     kmt_state *st = g_kmt;
     std::vector<std::shared_ptr<kmt_fence_map>> maps;
     std::vector<uint32_t> seen;
+    std::vector<kmt_fence_map *> changed;
     std::vector<kmt_futex_waitv> w;
+    std::vector<kmt_fence_shard *> shards;
     bool have_waitv = true;
     bool rebuild = true;
     uint32_t ctl_seen = 0;
     for (;;) {
         bool notify = false;
+        bool changed_oom = false;
+        changed.clear();
         if (rebuild) {   /* the set changed: drop our references first, so a destroyed fence's page goes */
             rebuild = false;
             ctl_seen = __atomic_load_n(&st->fence_ctl, __ATOMIC_SEQ_CST);
@@ -4394,27 +4653,51 @@ static void *kmt_fence_watch_main(void *)
                 tt::ScopedLock l(st->sync_lock);
                 auto &v = st->fence_maps;
                 for (size_t i = 0; i < v.size();) {
-                    if (auto sp = v[i].lock()) { maps.push_back(std::move(sp)); i++; }
-                    else { v[i] = std::move(v.back()); v.pop_back(); }
+                    if (auto sp = v[i].lock()) {
+                        if (tt::try_vec_grow(maps, maps.size() + 1u)) maps.push_back(std::move(sp));
+                        i++;
+                    } else {
+                        v[i] = std::move(v.back());
+                        v.pop_back();
+                    }
                 }
             }
-            seen.resize(maps.size());
-            for (size_t i = 0; i < maps.size(); i++) {
-                seen[i] = __atomic_load_n(&maps[i]->p->seq, __ATOMIC_SEQ_CST);
-                kmt_fence_map_wake_single(maps[i].get());
+            if (tt::try_vec_grow(seen, maps.size())) {
+                seen.resize(maps.size());
+            } else {
+                maps.resize(seen.capacity());
+                seen.resize(maps.size());
             }
-            notify = true;   /* a signal before this snapshot: the waiters re-check */
+            for (size_t i = 0; i < maps.size(); i++) {
+                uint32_t q = __atomic_load_n(&maps[i]->p->seq, __ATOMIC_SEQ_CST);
+                seen[i] = q;
+                if (!maps[i]->watch_inited || (q & ~1u) != (maps[i]->watch_seen & ~1u)) {
+                    maps[i]->watch_inited = true;
+                    maps[i]->watch_seen = q;
+                    kmt_fence_map_wake_single(maps[i].get());
+                    if (!changed_oom) {
+                        if (tt::try_vec_grow(changed, changed.size() + 1u)) changed.push_back(maps[i].get());
+                        else changed_oom = true;
+                    }
+                    notify = true;   /* a signal before this snapshot: affected waiters re-check */
+                }
+            }
         }
         for (size_t i = 0; i < maps.size(); i++) {
             uint32_t q = __atomic_load_n(&maps[i]->p->seq, __ATOMIC_SEQ_CST);
             if ((q & ~1u) != (seen[i] & ~1u)) {
                 seen[i] = q;
+                maps[i]->watch_seen = q;
                 kmt_fence_map_wake_single(maps[i].get());
+                if (!changed_oom) {
+                    if (tt::try_vec_grow(changed, changed.size() + 1u)) changed.push_back(maps[i].get());
+                    else changed_oom = true;
+                }
                 notify = true;
             }
         }
         if (notify) {
-            kmt_sync_mark_dead(st, {});   /* nothing dies: evaluate async waiters, wake multi-wait sync_cond waiters */
+            kmt_fence_watch_notify(st, changed, changed_oom);
             continue;
         }
         bool idle;
@@ -4426,6 +4709,7 @@ static void *kmt_fence_watch_main(void *)
             if (!idle) __atomic_store_n(&st->fence_watch_idle, false, __ATOMIC_RELEASE);
         }
         if (idle) {   /* nobody here waits: no wake per signal until a waiter kicks fence_ctl */
+            if (!shards.empty()) kmt_fence_shards_trim(shards, 0);
             kmt_futex_wait_rel(&st->fence_ctl, ctl_seen, nullptr);
             if (__atomic_load_n(&st->fence_ctl, __ATOMIC_SEQ_CST) != ctl_seen) rebuild = true;
             continue;
@@ -4446,15 +4730,75 @@ static void *kmt_fence_watch_main(void *)
         if (quiet && __atomic_load_n(&st->fence_ctl, __ATOMIC_SEQ_CST) == ctl_seen) {
             bool waited = false;
             if (have_waitv && maps.size() < KMT_FUTEX_WAITV_MAX) {
-                w.resize(maps.size() + 1);
-                w[0] = { ctl_seen, (uint64_t)(uintptr_t)&st->fence_ctl, KMT_FUTEX2_SIZE_U32, 0 };
-                for (size_t i = 0; i < maps.size(); i++)
-                    w[i + 1] = { seen[i], (uint64_t)(uintptr_t)&maps[i]->p->seq, KMT_FUTEX2_SIZE_U32, 0 };
-                long r = syscall(SYS_futex_waitv, w.data(), (unsigned)w.size(), 0u, nullptr, CLOCK_MONOTONIC);
-                if (r < 0 && (errno == ENOSYS || errno == EPERM)) have_waitv = false;   /* kernel < 5.16, seccomp */
-                else waited = true;
+                if (!shards.empty()) kmt_fence_shards_trim(shards, 0);
+                if (tt::try_vec_grow(w, maps.size() + 1u)) {
+                    w.resize(maps.size() + 1u);
+                    w[0] = { ctl_seen, (uint64_t)(uintptr_t)&st->fence_ctl, KMT_FUTEX2_SIZE_U32, 0 };
+                    for (size_t i = 0; i < maps.size(); i++)
+                        w[i + 1u] = { seen[i], (uint64_t)(uintptr_t)&maps[i]->p->seq, KMT_FUTEX2_SIZE_U32, 0 };
+                    long r = syscall(SYS_futex_waitv, w.data(), (unsigned)w.size(), 0u, nullptr, CLOCK_MONOTONIC);
+                    if (r < 0 && (errno == ENOSYS || errno == EPERM)) have_waitv = false;   /* kernel < 5.16, seccomp */
+                    else waited = true;
+                }
+            } else if (have_waitv && maps.size() >= KMT_FUTEX_WAITV_MAX) {
+                size_t rem = maps.size() - KMT_FUTEX_MAIN_MAX;
+                size_t need_shards = (rem + KMT_FUTEX_SHARD_MAX - 1u) / KMT_FUTEX_SHARD_MAX;
+                if (shards.size() > need_shards) kmt_fence_shards_trim(shards, need_shards);
+                bool shards_ok = tt::try_vec_grow(w, KMT_FUTEX_WAITV_MAX) && tt::try_vec_grow(shards, need_shards);
+                while (shards_ok && shards.size() < need_shards) {
+                    auto *sh = new (std::nothrow) kmt_fence_shard();
+                    if (!sh || !tt::try_vec_grow(sh->w, KMT_FUTEX_WAITV_MAX)) {
+                        delete sh;
+                        shards_ok = false;
+                        break;
+                    }
+                    sh->wake_word = &st->fence_wake;
+                    sigset_t all, old;
+                    sigfillset(&all);
+                    pthread_sigmask(SIG_SETMASK, &all, &old);
+                    int cr = pthread_create(&sh->th, nullptr, kmt_fence_shard_main, sh);
+                    pthread_sigmask(SIG_SETMASK, &old, nullptr);
+                    if (cr) { delete sh; shards_ok = false; break; }
+                    shards.push_back(sh);
+                }
+                if (shards_ok) {
+                    uint32_t wake_seen = __atomic_load_n(&st->fence_wake, __ATOMIC_SEQ_CST);
+                    for (size_t c = 0; c < need_shards; c++) {
+                        size_t off = KMT_FUTEX_MAIN_MAX + c * KMT_FUTEX_SHARD_MAX;
+                        size_t cnt = maps.size() - off;
+                        if (cnt > KMT_FUTEX_SHARD_MAX) cnt = KMT_FUTEX_SHARD_MAX;
+                        kmt_fence_shard *sh = shards[c];
+                        sh->w.resize(cnt + 1u);
+                        sh->w[0] = { KMT_SHARD_ARMED, (uint64_t)(uintptr_t)&sh->state, KMT_FUTEX2_SIZE_U32, 0 };
+                        for (size_t j = 0; j < cnt; j++)
+                            sh->w[j + 1u] = { seen[off + j], (uint64_t)(uintptr_t)&maps[off + j]->p->seq, KMT_FUTEX2_SIZE_U32, 0 };
+                        __atomic_store_n(&sh->state, KMT_SHARD_ARMED, __ATOMIC_RELEASE);
+                        kmt_futex_wake(&sh->state, 1);
+                    }
+                    w.resize(KMT_FUTEX_MAIN_MAX + 2u);
+                    w[0] = { ctl_seen, (uint64_t)(uintptr_t)&st->fence_ctl, KMT_FUTEX2_SIZE_U32, 0 };
+                    w[1] = { wake_seen, (uint64_t)(uintptr_t)&st->fence_wake, KMT_FUTEX2_SIZE_U32, 0 };
+                    for (size_t i = 0; i < KMT_FUTEX_MAIN_MAX; i++)
+                        w[i + 2u] = { seen[i], (uint64_t)(uintptr_t)&maps[i]->p->seq, KMT_FUTEX2_SIZE_U32, 0 };
+                    long r = syscall(SYS_futex_waitv, w.data(), (unsigned)w.size(), 0u, nullptr, CLOCK_MONOTONIC);
+                    if (r < 0 && (errno == ENOSYS || errno == EPERM)) have_waitv = false;
+                    else waited = true;
+                    for (size_t c = 0; c < need_shards; c++) {
+                        kmt_fence_shard *sh = shards[c];
+                        uint32_t cur = KMT_SHARD_ARMED;
+                        if (__atomic_compare_exchange_n(&sh->state, &cur, KMT_SHARD_CANCEL, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+                            kmt_futex_wake(&sh->state, INT_MAX);
+                        while ((cur = __atomic_load_n(&sh->state, __ATOMIC_ACQUIRE)) != KMT_SHARD_IDLE)
+                            kmt_futex_wait_rel(&sh->state, cur, nullptr);
+                        if (__atomic_load_n(&sh->waitv_err, __ATOMIC_ACQUIRE)) {
+                            have_waitv = false;
+                            waited = false;
+                        }
+                    }
+                    if (!have_waitv) kmt_fence_shards_trim(shards, 0);
+                }
             }
-            if (!waited) {   /* no futex_waitv, or more pages than it takes: poll */
+            if (!waited) {   /* kernel < 5.16 / seccomp / shard spawn OOM fallback */
                 struct timespec ts = { 0, 2000000 };
                 kmt_futex_wait_rel(&st->fence_ctl, ctl_seen, &ts);
             }
@@ -4498,6 +4842,7 @@ static bool kmt_fence_watch_add(const std::shared_ptr<kmt_fence_map> &m)
             if (r) return false;
             st->fence_watch_running = true;
         }
+        if (!tt::try_vec_grow(st->fence_maps, st->fence_maps.size() + 1u)) return false;
         st->fence_maps.push_back(m);
     }
     kmt_fence_watch_kick();
@@ -4566,7 +4911,7 @@ static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
                 st->global_syncs[h_global] = obj;
             }
             st->syncs[h_local] = { h_local, d.hDevice, d.Info.Flags, obj, std::move(alive) };
-            kmt_fast_syncs_rebuild_locked(st);
+            kmt_fast_sync_insert_locked(st, h_local, d.Info.Flags, obj);
         }
     }
     if (ins_err != KMT_STATUS_SUCCESS) {
@@ -4666,7 +5011,7 @@ static NTSTATUS kmt_destroy_sync_handle(UINT hSyncObject)
                         __atomic_load_n(&dropped->multi_waiters, __ATOMIC_SEQ_CST) != 0))
             wake_obj = dropped;
         st->syncs.erase(it);
-        kmt_fast_syncs_rebuild_locked(st);
+        kmt_fast_sync_erase_locked(st, hSyncObject);
     }
     dropped.reset();
     if (gh) {
@@ -4741,7 +5086,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSynchronizationObject(void *p)
         h_local = alloc_handle_locked(st);
         if (!h_local) return KMT_STATUS_NO_MEMORY;
         st->syncs[h_local] = { h_local, 0, KMT_SYNC_FLAG_SHARED, obj, std::move(alive) };
-        kmt_fast_syncs_rebuild_locked(st);
+        kmt_fast_sync_insert_locked(st, h_local, KMT_SYNC_FLAG_SHARED, obj);
     }
     d.hSyncObject = h_local;
     if (!tt_poke_copy(p, &d, sizeof d)) {
@@ -4774,7 +5119,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle(void *p)
         h_local = alloc_handle_locked(st);
         if (!h_local) return KMT_STATUS_NO_MEMORY;
         st->syncs[h_local] = { h_local, 0, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, bundle->sync, std::move(alive) };
-        kmt_fast_syncs_rebuild_locked(st);
+        kmt_fast_sync_insert_locked(st, h_local, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, bundle->sync);
     }
     d.hSyncObject = h_local;
     if (!tt_poke_copy(p, &d, sizeof d)) {
@@ -4810,7 +5155,7 @@ static WINAPI NTSTATUS tt_D3DKMTOpenSyncObjectFromNtHandle2(void *p)
         if (!h_local) return KMT_STATUS_NO_MEMORY;
         UINT flags = d.Flags | KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY;
         st->syncs[h_local] = { h_local, d.hDevice, flags, bundle->sync, std::move(alive) };
-        kmt_fast_syncs_rebuild_locked(st);
+        kmt_fast_sync_insert_locked(st, h_local, flags, bundle->sync);
     }
     d.hSyncObject = h_local;
     if (bundle->sync->type == KMT_SYNC_MONITORED_FENCE || bundle->sync->type == KMT_SYNC_PERIODIC_MONITORED_FENCE) {
@@ -6447,7 +6792,7 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
             st->resources.erase(h_res);
             return KMT_STATUS_NO_MEMORY;
         }
-        if (h_sync) kmt_fast_syncs_rebuild_locked(st);
+        if (h_sync) kmt_fast_sync_insert_locked(st, h_sync, KMT_SYNC_FLAG_SHARED | KMT_SYNC_FLAG_NT_SECURITY, opt_sync);
         st->resources[h_res].allocations = std::move(res_allocs);
     }
 
