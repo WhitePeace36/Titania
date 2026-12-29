@@ -81,8 +81,14 @@ static_assert(offsetof(SE_SET_FILE_CACHE_INFORMATION_, OriginClaimInfo) == (TT_6
 bool probe_opt_us(const UNICODE_STRING *us, NTSTATUS *pst)
 {
     if (!us) return true;
-    std::u16string tmp;
-    return tt_probe_unicode_string(us, tmp, pst);
+    UNICODE_STRING u = {};
+    if (!tt_probe_read_range(us, sizeof u, pst)) return false;
+    if (!tt_peek_copy(&u, us, sizeof u)) {
+        if (pst) *pst = (NTSTATUS)ST_ACCESS_VIOLATION;
+        return false;
+    }
+    if (u.Length == 0) return true;
+    return tt_probe_read_range(u.Buffer, u.Length, pst);
 }
 
 bool probe_tok_groups_read(const void *grps, NTSTATUS *pst)
@@ -133,7 +139,10 @@ bool probe_priv_set_read(const void *privs, bool required, NTSTATUS *pst)
     }
     DWORD hdr[2] = {};
     if (!tt_probe_read_range(privs, sizeof hdr, pst)) return false;
-    memcpy(hdr, privs, sizeof hdr);
+    if (!tt_peek_copy(hdr, privs, sizeof hdr)) {
+        *pst = (NTSTATUS)ST_ACCESS_VIOLATION;
+        return false;
+    }
     size_t lbytes = 0, total = 0;
     if (hdr[0] && (!tt::checked_mul((size_t)hdr[0], 12u, &lbytes) ||
                    !tt::checked_add((size_t)8u, lbytes, &total))) {
@@ -189,12 +198,26 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByTypeResultListAndAuditAlarm(const UNI
                                                                        DWORD *granted_list, NTSTATUS_S *status_list,
                                                                        BOOLEAN *on_close)
 {
-    (void)handle_id; (void)audit_type; (void)flags; (void)creation;
+    (void)handle_id; (void)audit_type; (void)creation;
     NTSTATUS pst = 0;
     if (!probe_opt_us(subsystem, &pst)) return (NTSTATUS_S)pst;
     if (!probe_opt_us(type_name, &pst)) return (NTSTATUS_S)pst;
     if (!probe_opt_us(obj_name, &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_write_range(on_close, sizeof(BOOLEAN), &pst)) return (NTSTATUS_S)pst;
+    if (!nlist) return ST_INVALID_PARAMETER;
+    size_t out_bytes = 0;
+    if ((size_t)nlist > (size_t)-1 / sizeof(OBJECT_TYPE_LIST_) ||
+        !tt::checked_mul((size_t)nlist, sizeof(DWORD), &out_bytes))
+        return ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(granted_list, out_bytes, &pst)) return (NTSTATUS_S)pst;
+    if (!tt_probe_write_range(status_list, out_bytes, &pst)) return (NTSTATUS_S)pst;
+    if (sd && !tt_probe_read_range(sd, 20 /* SECURITY_DESCRIPTOR_MIN_LENGTH */, &pst)) return (NTSTATUS_S)pst;
+    token *imp = thread_token(tt_current());
+    if (!imp) return ST_NO_IMPERSONATION_TOK;
+    token_unref(imp);
+    if (!(flags & 0x1u /* AUDIT_ALLOW_NO_PRIVILEGE */) &&
+        !token_priv_enabled(process_token(), 21 /* SeAuditPrivilege */))
+        return ST_PRIVILEGE_NOT_HELD;
     BYTE priv_buf[64] = {};
     ULONG priv_len = sizeof priv_buf;
     NTSTATUS_S st = nt_access_check_result_list_host_privs(sd, self_sid, (HANDLE)(LONG_PTR)-5 /* NtCurrentThreadToken */,
@@ -203,7 +226,7 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByTypeResultListAndAuditAlarm(const UNI
     if (st == (NTSTATUS_S)0xC000007C /* STATUS_NO_TOKEN */) return ST_NO_IMPERSONATION_TOK;
     if (st == ST_OK) {
         BOOLEAN no_close = FALSE;
-        memcpy(on_close, &no_close, sizeof no_close);
+        if (!tt_poke_copy(on_close, &no_close, sizeof no_close)) return ST_ACCESS_VIOLATION;
     }
     return st;
 }
@@ -218,19 +241,30 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByTypeResultListAndAuditAlarmByHandle(c
                                                                                DWORD *granted_list, NTSTATUS_S *status_list,
                                                                                BOOLEAN *on_close)
 {
-    (void)handle_id; (void)audit_type; (void)flags; (void)creation;
+    (void)handle_id; (void)audit_type; (void)creation;
     NTSTATUS pst = 0;
     if (!probe_opt_us(subsystem, &pst)) return (NTSTATUS_S)pst;
     if (!probe_opt_us(type_name, &pst)) return (NTSTATUS_S)pst;
     if (!probe_opt_us(obj_name, &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_write_range(on_close, sizeof(BOOLEAN), &pst)) return (NTSTATUS_S)pst;
+    if (!nlist) return ST_INVALID_PARAMETER;
+    size_t out_bytes = 0;
+    if ((size_t)nlist > (size_t)-1 / sizeof(OBJECT_TYPE_LIST_) ||
+        !tt::checked_mul((size_t)nlist, sizeof(DWORD), &out_bytes))
+        return ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(granted_list, out_bytes, &pst)) return (NTSTATUS_S)pst;
+    if (!tt_probe_write_range(status_list, out_bytes, &pst)) return (NTSTATUS_S)pst;
+    if (sd && !tt_probe_read_range(sd, 20 /* SECURITY_DESCRIPTOR_MIN_LENGTH */, &pst)) return (NTSTATUS_S)pst;
+    if (!(flags & 0x1u /* AUDIT_ALLOW_NO_PRIVILEGE */) &&
+        !token_priv_enabled(process_token(), 21 /* SeAuditPrivilege */))
+        return ST_PRIVILEGE_NOT_HELD;
     BYTE priv_buf[64] = {};
     ULONG priv_len = sizeof priv_buf;
     NTSTATUS_S st = nt_access_check_result_list_host_privs(sd, self_sid, client_token, desired, list, nlist, map,
                                                            priv_buf, &priv_len, granted_list, status_list);
     if (st == ST_OK) {
         BOOLEAN no_close = FALSE;
-        memcpy(on_close, &no_close, sizeof no_close);
+        if (!tt_poke_copy(on_close, &no_close, sizeof no_close)) return ST_ACCESS_VIOLATION;
     }
     return st;
 }
@@ -472,7 +506,7 @@ static WINAPI NTSTATUS_S tt_NtDeleteObjectAuditAlarm(const UNICODE_STRING *subsy
     (void)handle_id;
     NTSTATUS pst = 0;
     if (!probe_opt_us(subsystem, &pst)) return (NTSTATUS_S)pst;
-    if (generate_on_close && !priv_enabled(21 /* SeAuditPrivilege */))
+    if (generate_on_close && !token_priv_enabled(process_token(), 21 /* SeAuditPrivilege */))
         return ST_PRIVILEGE_NOT_HELD;
     return ST_OK;
 }
@@ -492,12 +526,14 @@ static WINAPI NTSTATUS_S tt_NtOpenObjectAuditAlarm(const UNICODE_STRING *subsyst
     if (sd && !probe_sd_read(sd, &pst)) return (NTSTATUS_S)pst;
     if (!probe_priv_set_read(privs, false, &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_write_range(generate_on_close, sizeof(BOOLEAN), &pst)) return (NTSTATUS_S)pst;
+    if (!token_priv_enabled(process_token(), 21 /* SeAuditPrivilege */))
+        return ST_PRIVILEGE_NOT_HELD;
     DWORD err = 0;
     token *k = token_of(client_token, 0x8u /* TOKEN_QUERY */, &err);
     if (!k) return token_err_to_nt_ext(client_token, err);
     token_unref(k);
     BOOLEAN no_close = FALSE;
-    memcpy(generate_on_close, &no_close, sizeof no_close);
+    if (!tt_poke_copy(generate_on_close, &no_close, sizeof no_close)) return ST_ACCESS_VIOLATION;
     return ST_OK;
 }
 
@@ -510,6 +546,8 @@ static WINAPI NTSTATUS_S tt_NtPrivilegeObjectAuditAlarm(const UNICODE_STRING *su
     NTSTATUS pst = 0;
     if (!probe_opt_us(subsystem, &pst)) return (NTSTATUS_S)pst;
     if (!probe_priv_set_read(privs, true, &pst)) return (NTSTATUS_S)pst;
+    if (!token_priv_enabled(process_token(), 21 /* SeAuditPrivilege */))
+        return ST_PRIVILEGE_NOT_HELD;
     DWORD err = 0;
     token *k = token_of(client_token, 0x8u /* TOKEN_QUERY */, &err);
     if (!k) return token_err_to_nt_ext(client_token, err);
@@ -528,6 +566,8 @@ static WINAPI NTSTATUS_S tt_NtPrivilegedServiceAuditAlarm(const UNICODE_STRING *
     if (!probe_opt_us(subsystem, &pst)) return (NTSTATUS_S)pst;
     if (!probe_opt_us(service_name, &pst)) return (NTSTATUS_S)pst;
     if (!probe_priv_set_read(privs, true, &pst)) return (NTSTATUS_S)pst;
+    if (!token_priv_enabled(process_token(), 21 /* SeAuditPrivilege */))
+        return ST_PRIVILEGE_NOT_HELD;
     DWORD err = 0;
     token *k = token_of(client_token, 0x8u /* TOKEN_QUERY */, &err);
     if (!k) return token_err_to_nt_ext(client_token, err);

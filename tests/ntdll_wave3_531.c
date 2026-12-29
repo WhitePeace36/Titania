@@ -833,11 +833,12 @@ static void test_security(void)
     CHECKX(f_acrla(&subsys, NULL, &tname, &oname, &sd, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, (ACCESS_MASK *)guard_page, ast, &on_close), ST_GUARD);
     arm_guard(guard_page);
     CHECKX(f_acrla(&subsys, NULL, &tname, &oname, guard_page, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, granted, ast, &on_close), ST_GUARD);
-    CHECKX(f_acrlah(&subsys, NULL, itok, &tname, &oname, &sd, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, granted, ast, &on_close), ST_SUCCESS);
+    CHECKX(f_acrlah(&subsys, NULL, itok, &tname, &oname, &sd, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, granted, ast, &on_close), ST_PRIVILEGE_NOT_HELD);
+    CHECKX(f_acrlah(&subsys, NULL, itok, &tname, &oname, &sd, NULL, 0x1, 0, 1 /* AUDIT_ALLOW_NO_PRIVILEGE */, otl, 2, &gm, FALSE, granted, ast, &on_close), ST_SUCCESS);
     CHECKX(on_close, FALSE);
     CHECKX(ast[0], ST_SUCCESS);
     arm_guard(guard_page);
-    CHECKX(f_acrlah(&subsys, NULL, itok, &tname, &oname, &sd, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, granted, ast, (BOOLEAN *)guard_page), ST_GUARD);
+    CHECKX(f_acrlah(&subsys, NULL, itok, &tname, &oname, &sd, NULL, 0x1, 0, 1, otl, 2, &gm, FALSE, granted, ast, (BOOLEAN *)guard_page), ST_GUARD);
 
     /* NtImpersonateThread */
     SECURITY_QUALITY_OF_SERVICE sqos = { sizeof sqos, SecurityImpersonation, SECURITY_DYNAMIC_TRACKING, FALSE };
@@ -849,9 +850,10 @@ static void test_security(void)
     CHECKX(f_impt((HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-2, &bad_sqos), ST_BAD_IMPERSONATION_LVL);
     CHECKX(f_impt((HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-2, &sqos), ST_SUCCESS);
 
-    /* Now thread is impersonating -> ResultListAndAuditAlarm succeeds! */
+    /* Now thread is impersonating: flags=0 requires SeAuditPrivilege, flags=AUDIT_ALLOW_NO_PRIVILEGE succeeds */
     on_close = TRUE;
-    CHECKX(f_acrla(&subsys, NULL, &tname, &oname, &sd, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, granted, ast, &on_close), ST_SUCCESS);
+    CHECKX(f_acrla(&subsys, NULL, &tname, &oname, &sd, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, granted, ast, &on_close), ST_PRIVILEGE_NOT_HELD);
+    CHECKX(f_acrla(&subsys, NULL, &tname, &oname, &sd, NULL, 0x1, 0, 1 /* AUDIT_ALLOW_NO_PRIVILEGE */, otl, 2, &gm, FALSE, granted, ast, &on_close), ST_SUCCESS);
     CHECKX(on_close, FALSE);
     CHECK(RevertToSelf());
 
@@ -931,18 +933,16 @@ static void test_security(void)
     CloseHandle(hf_wo);
     DeleteFileW(tmp_file);
 
-    /* Audit Alarm syscalls (4) */
+    /* Audit Alarm syscalls (4): unprivileged caller lacks SeAuditPrivilege -> ST_PRIVILEGE_NOT_HELD */
     PRIVILEGE_SET pset = {};
     pset.PrivilegeCount = 0;
     on_close = TRUE;
     CHECKX(f_delaud(&subsys, NULL, FALSE), ST_SUCCESS);
     CHECKX(f_delaud(&subsys, NULL, TRUE), ST_PRIVILEGE_NOT_HELD);
-    CHECKX(f_opnaud(&subsys, NULL, &tname, &oname, &sd, ptok, 1, 1, &pset, FALSE, TRUE, &on_close), ST_SUCCESS);
-    CHECKX(on_close, FALSE);
-    CHECKX(f_opnaud(&subsys, NULL, &tname, &oname, &sd, (HANDLE)(LONG_PTR)-1, 1, 1, &pset, FALSE, TRUE, &on_close), ST_OBJECT_TYPE_MISMATCH);
-    CHECKX(f_pobj(&subsys, NULL, ptok, 1, &pset, TRUE), ST_SUCCESS);
-    CHECKX(f_pobj(&subsys, NULL, (HANDLE)(LONG_PTR)-2, 1, &pset, TRUE), ST_OBJECT_TYPE_MISMATCH);
-    CHECKX(f_psvc(&subsys, &tname, ptok, &pset, TRUE), ST_SUCCESS);
+    CHECKX(f_opnaud(&subsys, NULL, &tname, &oname, &sd, ptok, 1, 1, &pset, FALSE, TRUE, &on_close), ST_PRIVILEGE_NOT_HELD);
+    CHECKX(on_close, TRUE);
+    CHECKX(f_pobj(&subsys, NULL, ptok, 1, &pset, TRUE), ST_PRIVILEGE_NOT_HELD);
+    CHECKX(f_psvc(&subsys, &tname, ptok, &pset, TRUE), ST_PRIVILEGE_NOT_HELD);
     arm_guard(guard_page);
     CHECKX(f_psvc(&subsys, &tname, ptok, guard_page, TRUE), ST_GUARD);
 

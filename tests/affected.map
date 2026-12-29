@@ -21583,3 +21583,8 @@ tests/test_p0_sigfence_a_1440.c       ^test_p0_sigfence_a_1440\b
 src/orpc.cpp                          ^test_h40_p0_orpc_dev_1440\b
 src/devenum.cpp                       ^test_h40_p0_orpc_dev_1440\b
 tests/test_h40_p0_orpc_dev_1440.c     ^test_h40_p0_orpc_dev_1440\b
+# test_h40_p1_sec_http_dsh_1440: Bug Hunt 40 P1 (H40-W11-03 ntdll_sec_syscalls, H40-NFR-06 httpapi, H40-COM-08 dshow_render)
+src/ntdll_sec_syscalls.cpp            ^test_h40_p1_sec_http_dsh_1440\b
+src/httpapi.cpp                       ^test_h40_p1_sec_http_dsh_1440\b
+src/dshow_render.cpp                  ^test_h40_p1_sec_http_dsh_1440\b
+tests/test_h40_p1_sec_http_dsh_1440.c ^test_h40_p1_sec_http_dsh_1440\b

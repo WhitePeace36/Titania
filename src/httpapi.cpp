@@ -21,6 +21,7 @@
 #include "titania.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/handle_rights.h"
 #include "util/io_threads.h"
 #include "util/keep_errno.h"
 #include "util/named_object.h"
@@ -4264,7 +4265,8 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
     const BYTE *cp = (const BYTE *)chunks_raw;
     for (USHORT i = 0; i < count; i++) {
         HTTP_DATA_CHUNK_ ch;
-        memcpy(&ch, cp + (size_t)i * sizeof ch, sizeof ch);
+        if (!tt_peek_copy(&ch, cp + (size_t)i * sizeof ch, sizeof ch))
+            return ERR_NOACCESS;
         if (ch.DataChunkType == ChunkFromMemory) {
             if (ch.FromMemory.BufferLength > 0 && !ch.FromMemory.pBuffer)
                 return ERR_INVALID_PARAMETER;
@@ -4284,10 +4286,14 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
                 }
             }
         } else if (ch.DataChunkType == ChunkFromFileHandle) {
-            tt::Ref f = tt::handle(ch.FromFileHandle.FileHandle, TT_OBJ_FILE);
+            DWORD hacc = 0;
+            tt::Ref f = tt_ref_rights(ch.FromFileHandle.FileHandle, TT_OBJ_FILE, &hacc);
             /* Reject sockets, pipes, directories, and non-regular files (M3) */
             if (!f || f->u.file.fd < 0 || f->u.file.sock || f->u.file.pipe || f->u.file.is_dir)
                 return ERR_INVALID_HANDLE;
+            DWORD eff = hacc ? hacc : f->u.file.access;
+            if (eff && !(eff & 0x0001u /* FILE_READ_DATA */))
+                return ERR_ACCESS_DENIED;
             int fd = f->u.file.fd;
             uint64_t off = ch.FromFileHandle.ByteRange.StartingOffset;
             uint64_t len = ch.FromFileHandle.ByteRange.Length;
@@ -4308,7 +4314,7 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
                 std::unique_ptr<char[]> chunk(new (std::nothrow) char[first]);
                 if (!chunk) return ERR_NOT_ENOUGH_MEMORY;
                 ssize_t got = tt_pread_some(fd, chunk.get(), first, off);
-                if (got < 0) return tt_errno_to_win(errno);
+                if (got < 0) return errno == EBADF ? ERR_ACCESS_DENIED : tt_errno_to_win(errno);
                 if ((size_t)got < first) return ERR_HANDLE_EOF;
                 TxSegment seg;
                 if (!seg.mem.append(chunk.get(), (size_t)got))
@@ -4400,7 +4406,8 @@ ULONG gather_data_chunks(USHORT count, const void *chunks_raw, tt::TryBuf &out_b
     const BYTE *cp = (const BYTE *)chunks_raw;
     for (USHORT i = 0; i < count; i++) {
         HTTP_DATA_CHUNK_ ch;
-        memcpy(&ch, cp + (size_t)i * sizeof ch, sizeof ch);
+        if (!tt_peek_copy(&ch, cp + (size_t)i * sizeof ch, sizeof ch))
+            return ERR_NOACCESS;
         if (ch.DataChunkType == ChunkFromMemory) {
             if (ch.FromMemory.BufferLength > 0 && !ch.FromMemory.pBuffer)
                 return ERR_INVALID_PARAMETER;
@@ -4411,10 +4418,14 @@ ULONG gather_data_chunks(USHORT count, const void *chunks_raw, tt::TryBuf &out_b
                     return ERR_NOT_ENOUGH_MEMORY;
             }
         } else if (ch.DataChunkType == ChunkFromFileHandle) {
-            tt::Ref f = tt::handle(ch.FromFileHandle.FileHandle, TT_OBJ_FILE);
+            DWORD hacc = 0;
+            tt::Ref f = tt_ref_rights(ch.FromFileHandle.FileHandle, TT_OBJ_FILE, &hacc);
             /* Reject sockets, pipes, directories, and non-regular files (M3) */
             if (!f || f->u.file.fd < 0 || f->u.file.sock || f->u.file.pipe || f->u.file.is_dir)
                 return ERR_INVALID_HANDLE;
+            DWORD eff = hacc ? hacc : f->u.file.access;
+            if (eff && !(eff & 0x0001u /* FILE_READ_DATA */))
+                return ERR_ACCESS_DENIED;
             int fd = f->u.file.fd;
             uint64_t off = ch.FromFileHandle.ByteRange.StartingOffset;
             uint64_t len = ch.FromFileHandle.ByteRange.Length;
@@ -4436,7 +4447,7 @@ ULONG gather_data_chunks(USHORT count, const void *chunks_raw, tt::TryBuf &out_b
                 while (rem > 0) {
                     size_t want = (size_t)std::min<uint64_t>(rem, buf_sz);
                     ssize_t got = tt_pread_some(fd, chunk.get(), want, cur);
-                    if (got < 0) return tt_errno_to_win(errno);
+                    if (got < 0) return errno == EBADF ? ERR_ACCESS_DENIED : tt_errno_to_win(errno);
                     if (got == 0) return ERR_HANDLE_EOF;
                     if (!out_body.append(chunk.get(), (size_t)got)) return ERR_NOT_ENOUGH_MEMORY;
                     cur += (uint64_t)got;
@@ -4915,7 +4926,10 @@ static WINAPI ULONG tt_HttpCreateHttpHandle(HANDLE *out_handle, ULONG reserved)
     g_queues.push_back(q);
     __atomic_add_fetch(&g_http_queue_count, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_mu);
-    memcpy(out_handle, &h, sizeof h);
+    if (!tt_poke_copy(out_handle, &h, sizeof h)) {
+        tt_handle_close_if(h, o);
+        return ERR_NOACCESS;
+    }
     return NO_ERROR;
 }
 
@@ -5483,7 +5497,10 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
                 tt_object_release(pinned); /* handle_alloc_counted already dropped the counted handle on failure */
                 return ERR_NOT_ENOUGH_MEMORY;
             }
-            memcpy(out_handle, &h, sizeof h);
+            if (!tt_poke_copy(out_handle, &h, sizeof h)) {
+                tt_handle_close_if(h, pinned);
+                return ERR_NOACCESS;
+            }
             return NO_ERROR;
         }
         for (HttpQueue *q : g_queues) {
@@ -5524,7 +5541,10 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
     g_queues.push_back(q);
     __atomic_add_fetch(&g_http_queue_count, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_mu);
-    memcpy(out_handle, &h, sizeof h);
+    if (!tt_poke_copy(out_handle, &h, sizeof h)) {
+        tt_handle_close_if(h, o);
+        return ERR_NOACCESS;
+    }
     return NO_ERROR;
 }
 
@@ -6655,7 +6675,8 @@ static WINAPI ULONG tt_HttpControlService(HANDLE control_channel, ULONG op_code,
     (void)control_channel; (void)op_code;
     if (ret_len && !tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
     if (buf && buf_len && !tt_mem_readable(buf, buf_len)) return ERR_NOACCESS;
-    if (ret_len) *ret_len = 0;
+    ULONG zero = 0;
+    if (ret_len && !tt_poke_copy(ret_len, &zero, sizeof zero)) return ERR_NOACCESS;
     return ERR_ACCESS_DENIED;
 }
 
@@ -6665,8 +6686,9 @@ static WINAPI ULONG tt_HttpGetCounters(HANDLE control_channel, ULONG group, ULON
     if (blocks && !tt_mem_writable(blocks, sizeof *blocks)) return ERR_NOACCESS;
     if (ret_len && !tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
     if (buf && buf_len && !tt_mem_writable(buf, buf_len)) return ERR_NOACCESS;
-    if (blocks) *blocks = 0;
-    if (ret_len) *ret_len = 0;
+    ULONG zero = 0;
+    if (blocks && !tt_poke_copy(blocks, &zero, sizeof zero)) return ERR_NOACCESS;
+    if (ret_len && !tt_poke_copy(ret_len, &zero, sizeof zero)) return ERR_NOACCESS;
     return NO_ERROR;
 }
 
@@ -6764,11 +6786,10 @@ static WINAPI ULONG tt_HttpEvaluateRequest(HANDLE queue, uint64_t req_id, ULONG 
 {
     (void)req_id; (void)flags;
     if (!get_queue_obj(queue)) return ERR_INVALID_HANDLE;
-    if (ret_len) {
-        if (!tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
-        *ret_len = 0;
-    }
+    if (ret_len && !tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
     if (out_len && (!out_buf || !tt_mem_writable(out_buf, out_len))) return ERR_NOACCESS;
+    ULONG zero = 0;
+    if (ret_len && !tt_poke_copy(ret_len, &zero, sizeof zero)) return ERR_NOACCESS;
     return ERR_NOT_SUPPORTED;
 }
 
@@ -6827,7 +6848,8 @@ static WINAPI ULONG tt_HttpPrepareUrl(void *reserved, ULONG flags, const WCHAR *
     if (reserved || flags) return ERR_INVALID_PARAMETER;
     if (!prepared_url) return ERR_INVALID_PARAMETER;
     if (!tt_mem_writable(prepared_url, sizeof *prepared_url)) return ERR_NOACCESS;
-    *prepared_url = nullptr;
+    WCHAR *null_w = nullptr;
+    if (!tt_poke_copy(prepared_url, &null_w, sizeof null_w)) return ERR_NOACCESS;
     size_t len = 0, elems = 0, bytes = 0;
     if (!url || !tt_peek_len(url, &len) || len == 0)
         return ERR_INVALID_PARAMETER;
@@ -6845,7 +6867,10 @@ static WINAPI ULONG tt_HttpPrepareUrl(void *reserved, ULONG flags, const WCHAR *
         return ERR_NOACCESS;
     }
     copy[len] = 0;
-    *prepared_url = copy;
+    if (!tt_poke_copy(prepared_url, &copy, sizeof copy)) {
+        if (heap_free) heap_free(heap, 0, copy);
+        return ERR_NOACCESS;
+    }
     return NO_ERROR;
 }
 
@@ -6856,11 +6881,10 @@ static WINAPI ULONG tt_HttpQueryRequestProperty(HANDLE queue, uint64_t id, ULONG
     (void)id; (void)prop_id; (void)ov;
     if (!get_queue_obj(queue)) return ERR_INVALID_HANDLE;
     if (qualifier_len && (!qualifier || !tt_mem_readable(qualifier, qualifier_len))) return ERR_NOACCESS;
-    if (bytes_ret) {
-        if (!tt_mem_writable(bytes_ret, sizeof *bytes_ret)) return ERR_NOACCESS;
-        *bytes_ret = 0;
-    }
+    if (bytes_ret && !tt_mem_writable(bytes_ret, sizeof *bytes_ret)) return ERR_NOACCESS;
     if (out_len && (!out_buf || !tt_mem_writable(out_buf, out_len))) return ERR_NOACCESS;
+    ULONG zero = 0;
+    if (bytes_ret && !tt_poke_copy(bytes_ret, &zero, sizeof zero)) return ERR_NOACCESS;
     return ERR_NOT_SUPPORTED;
 }
 
