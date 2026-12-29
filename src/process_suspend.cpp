@@ -1593,12 +1593,14 @@ static stop_view mask_host_context(tt_thread *t, void *ucv, CONTEXT *c)
         volatile stop_view v = VIEW_LIVE;
         if (sigsetjmp(jb, 1) == 0) {
             tt_unwind_guard = &jb;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             _Unwind_Backtrace(host_unwrap_frame, &w);
             if (w.kued) v = show_dispatch(t, &w, c);
 #ifdef __x86_64__
             else if (w.apc_f && show_apc_frame(t, w.apc_f, c)) v = VIEW_MASKED;
 #endif
         }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_unwind_guard = outer;
         errno = e;
         if (v != VIEW_LIVE) return v;
@@ -1758,7 +1760,12 @@ extern "C" uintptr_t tt_pe_take(CONTEXT *c, uint8_t *ymmh, bool *ymm)
     w.started = true;
     extern __thread sigjmp_buf *tt_unwind_guard;
     sigjmp_buf jb, *outer = tt_unwind_guard;
-    if (sigsetjmp(jb, 0) == 0) { tt_unwind_guard = &jb; _Unwind_Backtrace(pe_frame, &w); }   /* (the mask: seh.cpp host_raise_caller) */
+    if (sigsetjmp(jb, 0) == 0) {
+        tt_unwind_guard = &jb;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        _Unwind_Backtrace(pe_frame, &w);
+    }   /* (the mask: seh.cpp host_raise_caller) */
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_unwind_guard = outer;
     int i = w.pend ? pe_rec_at(w.slot) : -1;
     if (i < 0) return 0;

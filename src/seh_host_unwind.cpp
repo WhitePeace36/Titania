@@ -451,7 +451,11 @@ extern "C" WINAPI __attribute__((noinline, cold)) tt_undo_list::entry *tt_undo_g
 {
     undo_left(frame, self);
     const unsigned n = tt_undos.n();
-    if (n < tt_undos.cap) return tt_undos.top;
+    if (n < tt_undos.cap) {
+        const unsigned soft = tt_undos.cap - (tt_undos.cap >> 2);
+        tt_undos.limit = tt_undos.e + (n < soft ? soft : tt_undos.cap);
+        return tt_undos.top;
+    }
     free_at_thread_end();
     unsigned cap = tt_undos.cap ? tt_undos.cap * 2 : 32;
     tt_nosuspend_enter();
@@ -464,7 +468,7 @@ extern "C" WINAPI __attribute__((noinline, cold)) tt_undo_list::entry *tt_undo_g
     }
     *e++ = {};
     e[-1].frame = UINTPTR_MAX;
-    tt_undos = { e + n, e + 24, e, cap, 0 };
+    tt_undos = { e + n, e + cap - (cap >> 2), e, cap, 0 };
     tt_nosuspend_leave();
     return tt_undos.top;
 }

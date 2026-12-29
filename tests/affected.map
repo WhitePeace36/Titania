@@ -21800,3 +21800,7 @@ tests/test_p0_bodycam_eac_p4_1440.c   ^test_p0_bodycam_eac_p4_1440\b
 src/wininet.cpp                       ^test_h43_p1_wininet_http_1440\b
 src/httpapi.cpp                       ^test_h43_p1_wininet_http_1440\b
 tests/test_h43_p1_wininet_http_1440.c ^test_h43_p1_wininet_http_1440\b
+# test_h42_p1_csp_undo_sus_1440: Hunt 42 P1 H42-CSP-04/05 (tt_undo_grow limit scaling + mask_host_context & tt_pe_take signal fences)
+src/seh_host_unwind.cpp               ^test_h42_p1_csp_undo_sus_1440\b
+src/process_suspend.cpp               ^test_h42_p1_csp_undo_sus_1440\b
+tests/test_h42_p1_csp_undo_sus_1440.c ^test_h42_p1_csp_undo_sus_1440\b

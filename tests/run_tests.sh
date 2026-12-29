@@ -9302,6 +9302,7 @@ run "test_p0_bodycam_eac_p4_1440 (BODYCAM-EAC-P4: 47-bit wine/x86_64-unix/ntdll.
   echo "TEST_P0_BODYCAM_EAC_P4_1440 OK"
 '
 run "test_h43_p1_wininet_http_1440 (Bug Hunt 43 P1/P2 & Hunt 42 P1: wininet ScopedLock + OOM + RW->RO non-clobber + O_NOFOLLOW + KeepErrno off callbacks; httpapi ScopedLock)" "TEST_H43_P1_WININET_HTTP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h43_p1_wininet_http_1440.exe
+run "test_h42_p1_csp_undo_sus_1440 (Hunt 42 P1 H42-CSP-04/05: tt_undo_grow limit scaling past depth 24/64/100 + mask_host_context & tt_pe_take tt_unwind_guard signal fences)" "TEST_H42_P1_CSP_UNDO_SUS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h42_p1_csp_undo_sus_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
