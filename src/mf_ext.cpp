@@ -1166,7 +1166,7 @@ static WINAPI HRESULT tt_MFStreamDescriptorProtectMediaType(IMFStreamDescriptor_
     if (!sd) return E_POINTER;
     if (!tt_probe_com_iface(sd, 22, true)) return E_INVALIDARG;
     tt::AppCall app;
-    return sd->SetUINT32(MF_SD_PROTECTED, protect ? 1u : 0u);
+    return sd->SetUINT32(StackGuid(MF_SD_PROTECTED), protect ? 1u : 0u);
 }
 
 /* error tracing (MFRecordError@4, MFTraceError@20, MFTraceFuncEnter@16): traced with TITANIA_DEBUG; the
@@ -1984,20 +1984,18 @@ static WINAPI HRESULT tt_MFReadSequencerSegmentOffset(const PROPVARIANT *var, DW
     tt::IUnknown *unk = (tt::IUnknown *)snap.punkVal;
     if (snap.vt != VT_UNKNOWN || !unk || !tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
     IMFAttributes_ *a = nullptr;
-    GUID attr_iid = IID_IMFAttributes;
     HRESULT hr;
-    { tt::AppCall app; hr = unk->QueryInterface(attr_iid, (void **)&a); }
+    { tt::AppCall app; hr = unk->QueryInterface(StackGuid(IID_IMFAttributes), (void **)&a); }
     if (hr < 0 || !a) return E_INVALIDARG;
     if (!tt_probe_com_iface(a, 9, true)) { tt::com_release_safe(a); return E_INVALIDARG; }
     tt::CallRefs refs;
     refs.hold(a, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
     UINT v = 0;
     ULONGLONG o = 0;
-    GUID k_elem = MF_TOPONODE_SEQUENCE_ELEMENTID, k_off = MF_EVENT_PRESENTATION_TIME_OFFSET;
     {
         tt::AppCall app;
-        hr = a->GetUINT32(k_elem, &v);
-        if (hr >= 0) hr = a->GetUINT64(k_off, &o);
+        hr = a->GetUINT32(StackGuid(MF_TOPONODE_SEQUENCE_ELEMENTID), &v);
+        if (hr >= 0) hr = a->GetUINT64(StackGuid(MF_EVENT_PRESENTATION_TIME_OFFSET), &o);
     }
     refs.undo(a);
     if (hr < 0) return E_INVALIDARG;
@@ -2147,9 +2145,9 @@ HRESULT read_targets(IMFTranscodeProfile_ *profile, TranscodeTargets *t)
         if (!c || !tt_probe_com_iface(c, 33, true)) {
             hr = MF_E_TRANSCODE_NO_CONTAINERTYPE_;
         } else {
-            GUID k_ct = MF_TRANSCODE_CONTAINERTYPE_mfx, container = {};
+            GUID container = {};
             HRESULT ghr;
-            { tt::AppCall app; ghr = c->GetGUID(k_ct, &container); }
+            { tt::AppCall app; ghr = c->GetGUID(StackGuid(MF_TRANSCODE_CONTAINERTYPE_mfx), &container); }
             if (ghr < 0) hr = MF_E_TRANSCODE_NO_CONTAINERTYPE_;
             else t->container = container;
         }

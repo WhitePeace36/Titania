@@ -2595,11 +2595,16 @@ HRESULT WINAPI DeviceMonikerImpl::Save(void *pStm, BOOL)
     refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<ISeqStream_ds *>(p)); });
     const uint8_t *p = reinterpret_cast<const uint8_t *>(display_name_.c_str());
     size_t rem = (display_name_.size() + 1) * sizeof(char16_t);
+    size_t cap = rem < 65536u ? rem : 65536u;
+    BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
+    if (!gbuf) return E_OUTOFMEMORY;
+    refs.hold(gbuf, tt_heap_free);
     HRESULT hr = S_OK;
     while (rem > 0) {
-        ULONG chunk = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem;
+        ULONG chunk = rem < cap ? (ULONG)rem : (ULONG)cap;
+        memcpy(gbuf, p, chunk);
         ULONG wr = 0;
-        { tt::AppCall ac; hr = stm->Write(p, chunk, &wr); }
+        { tt::AppCall ac; hr = stm->Write(gbuf, chunk, &wr); }
         if (hr < 0) return hr;
         if (wr != chunk) return E_FAIL;
         p += chunk;
@@ -2839,64 +2844,78 @@ public:
     }
     HRESULT WINAPI Next(ULONG n, ttcom::IMoniker **out, ULONG *fetched) override
     {
-        if (fetched) {
-            if (!tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
-            *fetched = 0;
-        }
+        if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
         if (n > 1 && !fetched) return E_INVALIDARG;
         if (n > 0) {
             size_t bytes = 0;
             if (!out || !tt::checked_mul((size_t)n, sizeof(ttcom::IMoniker *), &bytes) || !tt_mem_writable(out, bytes))
                 return E_POINTER;
         }
-        size_t start = 0, end = 0;
-        pthread_mutex_lock(&lock_);
-        start = pos_;
-        size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
-        ULONG got = (ULONG)((size_t)n < avail ? (size_t)n : avail);
-        end = start + got;
-        pos_ = end;
-        pthread_mutex_unlock(&lock_);
-        for (size_t i = start; i < end; ++i) {
-            DeviceMonikerImpl *m = items_[i];
-            m->AddRef();
-            out[i - start] = m;
+        if (fetched && !ds_poke(fetched, (ULONG)0)) return E_POINTER;
+        if (n == 0) return S_OK;
+        size_t start = 0, got = 0;
+        {
+            tt::ScopedLock l(lock_);
+            start = pos_;
+            size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
+            got = (size_t)n < avail ? (size_t)n : avail;
+            pos_ = start + got;
         }
-        if (fetched) *fetched = got;
-        return got == n ? S_OK : S_FALSE;
+        if (got == 0) return S_FALSE;
+        std::vector<ttcom::IMoniker *> staged;
+        if (!tt::try_vec_grow(staged, got)) {
+            tt::ScopedLock l(lock_);
+            if (pos_ == start + got) pos_ = start;
+            return E_OUTOFMEMORY;
+        }
+        for (size_t i = 0; i < got; ++i) {
+            DeviceMonikerImpl *m = items_[start + i];
+            m->AddRef();
+            staged.push_back(m);
+        }
+        ULONG got_u = (ULONG)got;
+        bool ok = true;
+        if (fetched && !ds_poke(fetched, got_u)) ok = false;
+        if (ok && !tt_probe_poke_copy(out, staged.data(), got * sizeof(*out))) {
+            if (fetched) (void)ds_poke(fetched, (ULONG)0);
+            ok = false;
+        }
+        if (!ok) {
+            for (auto *m : staged) m->Release();
+            tt::ScopedLock l(lock_);
+            if (pos_ == start + got) pos_ = start;
+            return E_POINTER;
+        }
+        return got_u == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock l(lock_);
         size_t rem = pos_ < items_.size() ? items_.size() - pos_ : 0;
         bool ok = n <= rem;
         pos_ += ok ? (size_t)n : rem;
-        pthread_mutex_unlock(&lock_);
         return ok ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Reset() override
     {
-        pthread_mutex_lock(&lock_);
+        tt::ScopedLock l(lock_);
         pos_ = 0;
-        pthread_mutex_unlock(&lock_);
         return S_OK;
     }
     HRESULT WINAPI Clone(ttcom::IEnumMoniker **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        pthread_mutex_lock(&lock_);
-        size_t p = pos_;
-        pthread_mutex_unlock(&lock_);
+        if (!out || !ds_poke(out, (ttcom::IEnumMoniker *)nullptr)) return E_POINTER;
+        size_t p = 0;
+        { tt::ScopedLock l(lock_); p = pos_; }
         std::vector<DeviceMonikerImpl *> copy;
-        copy.reserve(items_.size());
+        if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
         for (auto *m : items_) { m->AddRef(); copy.push_back(m); }
         auto *cl = new (std::nothrow) DeviceEnumMoniker(std::move(copy), p);
         if (!cl) {
             for (auto *m : copy) if (m) m->Release();
             return E_OUTOFMEMORY;
         }
-        *out = cl;
+        if (!ds_poke(out, static_cast<ttcom::IEnumMoniker *>(cl))) { cl->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -4821,11 +4840,17 @@ public:
         AddRef();
         self_pin.hold(this);
         if (prop_name_) {
+            size_t nch = 0;
+            while (prop_name_[nch]) ++nch;
+            WCHAR *gname = (WCHAR *)tt_heap_alloc((nch + 1) * sizeof(WCHAR), false);
+            if (!gname) return E_OUTOFMEMORY;
+            memcpy(gname, prop_name_, (nch + 1) * sizeof(WCHAR));
+            self_pin.hold(gname, tt_heap_free);
             VARIANT v;
             tt_VariantInit(&v);
             v.vt = prop_vt_;
             HRESULT hr;
-            { tt::AppCall app; hr = bag->Read(prop_name_, &v, err); }
+            { tt::AppCall app; hr = bag->Read(gname, &v, err); }
             if (hr >= 0 && fcc_out_ && v.vt == VT_BSTR && v.bstrVal) {
                 std::u16string s;
                 if (safe_read_wstr(v.bstrVal, 16, &s) && s.size() >= 4) {
@@ -8177,16 +8202,15 @@ public:
     }
     HRESULT WINAPI Next(ULONG cFilters, REGFILTER_ **apRegFilter, ULONG *pcFetched) override
     {
-        if (pcFetched) {
-            if (!tt_mem_writable(pcFetched, sizeof(*pcFetched))) return E_POINTER;
-            *pcFetched = 0;
-        }
+        if (pcFetched && !tt_mem_writable(pcFetched, sizeof(*pcFetched))) return E_POINTER;
         if (cFilters > 1 && !pcFetched) return E_INVALIDARG;
         if (cFilters > 0) {
             size_t bytes = 0;
             if (!apRegFilter || !tt::checked_mul((size_t)cFilters, sizeof(REGFILTER_ *), &bytes) || !tt_mem_writable(apRegFilter, bytes))
                 return E_POINTER;
         }
+        if (pcFetched && !ds_poke(pcFetched, (ULONG)0)) return E_POINTER;
+        if (cFilters == 0) return S_OK;
         size_t start_pos = 0, want = 0;
         {
             tt::ScopedLock l(lock_);
@@ -8195,7 +8219,13 @@ public:
             want = (size_t)cFilters < avail ? (size_t)cFilters : avail;
             pos_ += want;
         }
-        ULONG got = 0;
+        if (want == 0) return S_FALSE;
+        std::vector<REGFILTER_ *> staged;
+        if (!tt::try_vec_grow(staged, want)) {
+            tt::ScopedLock l(lock_);
+            if (pos_ == start_pos + want) pos_ = start_pos;
+            return E_OUTOFMEMORY;
+        }
         for (size_t idx = 0; idx < want; ++idx) {
             const FilterRegEntry &e = items_[start_pos + idx];
             size_t name_bytes = 0, total = 0;
@@ -8204,7 +8234,7 @@ public:
                 tt::checked_add(sizeof(REGFILTER_), name_bytes, &total))
                 buf = (BYTE *)co_zalloc(total);
             if (!buf) {
-                for (ULONG k = 0; k < got; ++k) { tt_CoTaskMemFree(apRegFilter[k]); apRegFilter[k] = nullptr; }
+                for (auto *p : staged) tt_CoTaskMemFree(p);
                 tt::ScopedLock l(lock_);
                 if (pos_ == start_pos + want) pos_ = start_pos;
                 return E_OUTOFMEMORY;
@@ -8214,9 +8244,21 @@ public:
             rf->Name = (WCHAR *)(buf + sizeof(REGFILTER_));
             if (!e.name.empty()) memcpy(rf->Name, e.name.data(), e.name.size() * sizeof(WCHAR));
             rf->Name[e.name.size()] = 0;
-            apRegFilter[got++] = rf;
+            staged.push_back(rf);
         }
-        if (pcFetched) *pcFetched = got;
+        ULONG got = (ULONG)staged.size();
+        bool ok = true;
+        if (pcFetched && !ds_poke(pcFetched, got)) ok = false;
+        if (ok && !tt_probe_poke_copy(apRegFilter, staged.data(), (size_t)got * sizeof(*apRegFilter))) {
+            if (pcFetched) (void)ds_poke(pcFetched, (ULONG)0);
+            ok = false;
+        }
+        if (!ok) {
+            for (auto *p : staged) tt_CoTaskMemFree(p);
+            tt::ScopedLock l(lock_);
+            if (pos_ == start_pos + want) pos_ = start_pos;
+            return E_POINTER;
+        }
         return got == cFilters ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG cFilters) override
@@ -10294,14 +10336,12 @@ AMStreamEnumMT::AMStreamEnumMT(AMStreamPin *p, ULONG i) : pin_(p), idx_(i) { if 
 AMStreamEnumMT::~AMStreamEnumMT() { if (pin_) pin_->Release(); }
 HRESULT WINAPI AMStreamEnumMT::Next(ULONG n, AM_MEDIA_TYPE **out, ULONG *got)
 {
-    if (got) {
-        if (!tt_mem_writable(got, sizeof(*got))) return E_POINTER;
-        *got = 0;
-    }
     if (!out) return E_POINTER;
     if (n > 1 && !got) return E_POINTER;
+    if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+    if (n > 0 && (n > SIZE_MAX / sizeof(*out) || !tt_mem_writable(out, (size_t)n * sizeof(*out)))) return E_POINTER;
+    if (got && !ds_poke(got, (ULONG)0)) return E_POINTER;
     if (n == 0) return S_OK;
-    if (n > SIZE_MAX / sizeof(*out) || !tt_mem_writable(out, (size_t)n * sizeof(*out))) return E_POINTER;
     if (idx_ > 0 || !pin_) return S_FALSE;
     AM_MEDIA_TYPE tmp{};
     HRESULT hr = pin_->build_preferred_mt(&tmp);
@@ -10309,9 +10349,13 @@ HRESULT WINAPI AMStreamEnumMT::Next(ULONG n, AM_MEDIA_TYPE **out, ULONG *got)
     AM_MEDIA_TYPE *mt = (AM_MEDIA_TYPE *)ds::co_alloc(sizeof(AM_MEDIA_TYPE));
     if (!mt) { ds::mt_free(&tmp); return E_OUTOFMEMORY; }
     *mt = tmp;
-    out[0] = mt;
+    if (got && !ds_poke(got, (ULONG)1)) { ds::mt_delete(mt); return E_POINTER; }
+    if (!ds_poke(out, mt)) {
+        if (got) (void)ds_poke(got, (ULONG)0);
+        ds::mt_delete(mt);
+        return E_POINTER;
+    }
     idx_ = 1;
-    if (got) *got = 1;
     return n == 1 ? S_OK : S_FALSE;
 }
 
@@ -12186,9 +12230,11 @@ public:
     }
     class AMStreamEnumPins final : public tt::Com<AMStreamEnumPins, IEnumPins_> {
     public:
+        pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
         std::vector<std::shared_ptr<IPin_>> pins_;
         size_t pos_ = 0;
         AMStreamEnumPins(std::vector<std::shared_ptr<IPin_>> p, size_t pos = 0) : pins_(std::move(p)), pos_(pos) {}
+        ~AMStreamEnumPins() { pthread_mutex_destroy(&lock_); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             GUID g{};
@@ -12198,22 +12244,70 @@ public:
         }
         HRESULT WINAPI Next(ULONG n, IPin_ **out, ULONG *got) override
         {
-            if (got) { if (!tt_mem_writable(got, sizeof(*got))) return E_POINTER; *got = 0; }
             if (!out) return E_POINTER;
             if (n > 1 && !got) return E_POINTER;
+            if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
             if (n > SIZE_MAX / sizeof(*out) || (n && !tt_mem_writable(out, (size_t)n * sizeof(*out)))) return E_POINTER;
-            ULONG k = 0;
-            while (k < n && pos_ < pins_.size()) {
-                IPin_ *p = pins_[pos_++].get();
-                if (p) p->AddRef();
-                out[k++] = p;
+            if (got && !ds_poke(got, (ULONG)0)) return E_POINTER;
+            if (n == 0) return S_OK;
+            tt::SelfPin self_pin(this);
+            auto *staged = new (std::nothrow) std::vector<IPin_ *>();
+            if (!staged) return E_OUTOFMEMORY;
+            tt::UnwindUndo staged_undo(staged, [](void *p) {
+                auto *v = static_cast<std::vector<IPin_ *> *>(p);
+                while (!v->empty()) {
+                    IPin_ *item = v->back();
+                    v->pop_back();
+                    if (item && !tt_unwind_ending) tt::com_release_safe(item);
+                }
+                delete v;
+            });
+            size_t start = 0, take = 0;
+            {
+                tt::ScopedLock l(lock_);
+                start = pos_;
+                size_t rem = pos_ < pins_.size() ? pins_.size() - pos_ : 0;
+                take = std::min<size_t>((size_t)n, rem);
+                pos_ = start + take;
             }
-            if (got) *got = k;
+            if (take > 0 && !tt::try_vec_grow(*staged, take)) {
+                { tt::ScopedLock l(lock_); if (pos_ == start + take) pos_ = start; }
+                staged_undo.end();
+                delete staged;
+                return E_OUTOFMEMORY;
+            }
+            for (size_t i = 0; i < take; ++i) {
+                IPin_ *p = pins_[start + i].get();
+                if (p && !tt::com_addref_safe(p)) p = nullptr;
+                staged->push_back(p);
+            }
+            ULONG k = (ULONG)staged->size();
+            bool ok = true;
+            if (got && !ds_poke(got, k)) ok = false;
+            if (ok && k > 0 && !tt_probe_poke_copy(out, staged->data(), (size_t)k * sizeof(*out))) {
+                if (got) (void)ds_poke(got, (ULONG)0);
+                ok = false;
+            }
+            if (!ok) {
+                while (!staged->empty()) {
+                    IPin_ *item = staged->back();
+                    staged->pop_back();
+                    if (item) tt::com_release_safe(item);
+                }
+                staged_undo.end();
+                delete staged;
+                tt::ScopedLock l(lock_);
+                if (pos_ == start + take) pos_ = start;
+                return E_POINTER;
+            }
+            staged_undo.end();
+            delete staged;
             return k == n ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG n) override
         {
             /* Win11 26100 (amstream:amstream ok 4470): Skip(0) on empty and Skip(rem) reaching end return S_FALSE */
+            tt::ScopedLock l(lock_);
             size_t rem = pins_.size() - pos_;
             if ((size_t)n < rem) {
                 pos_ += (size_t)n;
@@ -12222,12 +12316,16 @@ public:
             pos_ = pins_.size();
             return S_FALSE;
         }
-        HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+        HRESULT WINAPI Reset() override { tt::ScopedLock l(lock_); pos_ = 0; return S_OK; }
         HRESULT WINAPI Clone(IEnumPins_ **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-            *out = new (std::nothrow) AMStreamEnumPins(pins_, pos_);
-            return *out ? S_OK : E_OUTOFMEMORY;
+            size_t p = 0;
+            { tt::ScopedLock l(lock_); p = pos_; }
+            auto *cl = new (std::nothrow) AMStreamEnumPins(pins_, p);
+            if (!cl) return E_OUTOFMEMORY;
+            if (!ds_poke(out, static_cast<IEnumPins_ *>(cl))) { cl->Release(); return E_POINTER; }
+            return S_OK;
         }
     };
     HRESULT WINAPI EnumPins(IEnumPins_ **out) override
@@ -13603,17 +13701,21 @@ HRESULT WINAPI FileWriterPersistStream::Load(void *pStm)
     if (!path) return E_OUTOFMEMORY;
     if (hdr[2] > 0) {
         DWORD rem_chars = hdr[2];
+        DWORD cap_chars = rem_chars < 4096u ? rem_chars : 4096u;
+        char16_t *gbuf = (char16_t *)tt_heap_alloc((size_t)cap_chars * sizeof(char16_t), false);
+        if (!gbuf) return E_OUTOFMEMORY;
+        refs.hold(gbuf, tt_heap_free);
         while (rem_chars > 0) {
-            DWORD chunk_chars = rem_chars < 4096u ? rem_chars : 4096u;
-            char16_t tmp[4096];
+            DWORD chunk_chars = rem_chars < cap_chars ? rem_chars : cap_chars;
             ULONG bytes = chunk_chars * (ULONG)sizeof(char16_t);
             got = 0;
-            { tt::AppCall ac; hr = stm->Read(tmp, bytes, &got); }
+            { tt::AppCall ac; hr = stm->Read(gbuf, bytes, &got); }
             if (hr < 0 || got != bytes) return hr < 0 ? hr : E_FAIL;
             if (!tt::try_str_reserve(*path, path->size() + chunk_chars)) return E_OUTOFMEMORY;
-            path->append(tmp, chunk_chars);
+            path->append(gbuf, chunk_chars);
             rem_chars -= chunk_chars;
         }
+        refs.undo(gbuf);
     }
     refs.undo(stm);
     {
@@ -13650,14 +13752,20 @@ HRESULT WINAPI FileWriterPersistStream::Save(void *pStm, BOOL fClearDirty)
     if (hr >= 0 && !path->empty()) {
         const uint8_t *p = reinterpret_cast<const uint8_t *>(path->data());
         size_t rem = path->size() * sizeof(char16_t);
+        size_t cap = rem < 65536u ? rem : 65536u;
+        BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
+        if (!gbuf) return E_OUTOFMEMORY;
+        refs.hold(gbuf, tt_heap_free);
         while (hr >= 0 && rem > 0) {
-            ULONG chunk = rem > 0x7FFFFFFFu ? 0x7FFFFFFFu : (ULONG)rem;
+            ULONG chunk = rem < cap ? (ULONG)rem : (ULONG)cap;
+            memcpy(gbuf, p, chunk);
             wr = 0;
-            { tt::AppCall ac; hr = stm->Write(p, chunk, &wr); }
+            { tt::AppCall ac; hr = stm->Write(gbuf, chunk, &wr); }
             if (hr >= 0 && wr != chunk) hr = E_FAIL;
             p += chunk;
             rem -= chunk;
         }
+        refs.undo(gbuf);
     }
     refs.undo(stm);
     if (hr >= 0 && fClearDirty) {
@@ -14739,10 +14847,13 @@ public:
                             HRESULT ghr = E_FAIL;
                             if (tt_probe_com_slots(pi.pFilter, { 3 })) { tt::AppCall app; ghr = pi.pFilter->GetClassID(&peer_clsid); }
                             if (ghr >= 0 && peer_clsid == CLSID_SmartTee && tt_probe_com_slots(pi.pFilter, { 11 })) {
-                                const WCHAR *want_pin = (cat == PIN_CATEGORY_PREVIEW_) ? DSW("Preview") : DSW("Capture");
+                                WCHAR want_buf[16] = {};
+                                const WCHAR *want_src = (cat == PIN_CATEGORY_PREVIEW_) ? DSW("Preview") : DSW("Capture");
+                                for (size_t wi = 0; wi < 15 && want_src[wi]; ++wi) want_buf[wi] = want_src[wi];
+                                asm volatile("" : "+m"(want_buf));
                                 IPin_ *st_out = nullptr;
                                 HRESULT fhr;
-                                { tt::AppCall app; fhr = pi.pFilter->FindPin(want_pin, &st_out); }
+                                { tt::AppCall app; fhr = pi.pFilter->FindPin(want_buf, &st_out); }
                                 if (fhr >= 0 && st_out) {
                                     refs.hold(st_out, rel_com);
                                     IPin_ *st_peer = nullptr;
@@ -14796,7 +14907,9 @@ public:
                 if (co_create_helper(CLSID_SmartTee, IID_IBaseFilter, (void **)&tee) >= 0 && tee) {
                     refs.hold(tee, rel_com);
                     HRESULT ahr = E_FAIL;
-                    if (tt_probe_com_slots(g, { 3 })) { tt::AppCall app; ahr = g->AddFilter(tee, DSW("Smart Tee")); }
+                    WCHAR tee_nm[16] = { 'S','m','a','r','t',' ','T','e','e',0 };
+                    asm volatile("" : "+m"(tee_nm));
+                    if (tt_probe_com_slots(g, { 3 })) { tt::AppCall app; ahr = g->AddFilter(tee, tee_nm); }
                     if (ahr >= 0) {
                         IPin_ *tee_in = nullptr;
                         IPin_ *tee_out = nullptr;
@@ -18013,28 +18126,31 @@ public:
                         { tt::AppCall app; lhr = rdr->Length(&total, &avail); }
                         if (lhr >= 0 && total > 0) {
                             size_t want = (size_t)(total < 65536 ? total : 65536);
-                            BYTE *hbuf = (BYTE *)calloc(1, want);
-                            if (hbuf) {
-                                refs.hold(hbuf, free);
+                            BYTE *gbuf = (BYTE *)tt_heap_alloc(want, true);
+                            if (gbuf) {
+                                refs.hold(gbuf, tt_heap_free);
                                 HRESULT shr;
-                                { tt::AppCall app; shr = rdr->SyncRead(0, (LONG)want, hbuf); }
+                                { tt::AppCall app; shr = rdr->SyncRead(0, (LONG)want, gbuf); }
                                 if (shr >= 0) {
-                                    std::vector<BYTE> hdr(hbuf, hbuf + want);
-                                    size_t before = found.size();
-                                    parse_avi_all_streams(hdr, found, fps_list, dur);
-                                    if (found.size() > before) {
-                                        parsed_container = true;
-                                    } else {
-                                        AM_MEDIA_TYPE wmt{};
-                                        if (parse_wave_header_mt(hdr.data(), hdr.size(), &wmt)) {
-                                            HRESULT mhr = S_OK;
-                                            auto sp = make_mt_shared(&wmt, &mhr);
-                                            ds::mt_free(&wmt);
-                                            if (sp) { found.push_back(std::move(sp)); fps_list.push_back(0.0); parsed_container = true; }
+                                    std::vector<BYTE> hdr;
+                                    if (tt::try_vec_grow(hdr, want)) {
+                                        hdr.assign(gbuf, gbuf + want);
+                                        size_t before = found.size();
+                                        parse_avi_all_streams(hdr, found, fps_list, dur);
+                                        if (found.size() > before) {
+                                            parsed_container = true;
+                                        } else {
+                                            AM_MEDIA_TYPE wmt{};
+                                            if (parse_wave_header_mt(hdr.data(), hdr.size(), &wmt)) {
+                                                HRESULT mhr = S_OK;
+                                                auto sp = make_mt_shared(&wmt, &mhr);
+                                                ds::mt_free(&wmt);
+                                                if (sp) { found.push_back(std::move(sp)); fps_list.push_back(0.0); parsed_container = true; }
+                                            }
                                         }
                                     }
                                 }
-                                refs.undo(hbuf);
+                                refs.undo(gbuf);
                             }
                         }
                     }
@@ -18083,13 +18199,25 @@ public:
     HRESULT WINAPI get_Filter(tt::IUnknown **pVal) override
     {
         if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
-        std::shared_ptr<IBaseFilter_> flt;
-        pthread_mutex_lock(&lock_);
-        flt = filter_;
-        pthread_mutex_unlock(&lock_);
-        *pVal = flt.get();
-        if (!flt) return S_FALSE;
-        tt::com_addref_safe(flt.get());
+        tt::Box<std::shared_ptr<IBaseFilter_>> flt;
+        if (!flt) return E_OUTOFMEMORY;
+        {
+            tt::ScopedLock l(lock_);
+            *flt = filter_;
+        }
+        IBaseFilter_ *raw = flt->get();
+        if (!raw) return ds_poke(pVal, (tt::IUnknown *)nullptr) ? S_FALSE : E_POINTER;
+        if (!tt::com_addref_safe(raw)) {
+            (void)ds_poke(pVal, (tt::IUnknown *)nullptr);
+            flt->reset();
+            return E_FAIL;
+        }
+        if (!ds_poke(pVal, static_cast<tt::IUnknown *>(raw))) {
+            tt::com_release_safe(raw);
+            flt->reset();
+            return E_POINTER;
+        }
+        flt->reset();
         return S_OK;
     }
     HRESULT WINAPI put_Filter(tt::IUnknown *newVal) override
@@ -19384,11 +19512,13 @@ TT_GUID(IID_IEnumConnections_wmp,      0xb196b287, 0xbab4, 0x101a, 0xb6, 0x9c, 0
 TT_GUID(IID_IEnumConnectionPoints_wmp, 0xb196b285, 0xbab4, 0x101a, 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07);
 
 class WmpEnumConnectionsImpl final : public tt::Com<WmpEnumConnectionsImpl, IEnumConnections_wmp> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> items_;
     size_t pos_ = 0;
 public:
     WmpEnumConnectionsImpl(std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> items, size_t pos = 0)
         : items_(std::move(items)), pos_(pos) {}
+    ~WmpEnumConnectionsImpl() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -19398,55 +19528,91 @@ public:
     }
     HRESULT WINAPI Next(ULONG n, CONNECTDATA_wmp *out, ULONG *got) override
     {
-        if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
-        if (got) *got = 0;
         if (!out) return E_POINTER;
         if (n > 1 && !got) return E_POINTER;
+        if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
         if (n > 0 && (n > SIZE_MAX / sizeof(*out) || !tt_mem_writable(out, (size_t)n * sizeof(*out)))) return E_POINTER;
-        tt::CallRefs self_pin;
-        AddRef();
-        self_pin.hold(this);
+        if (got && !ds_poke(got, (ULONG)0)) return E_POINTER;
+        if (n == 0) return S_OK;
+        tt::SelfPin self_pin(this);
         auto *buf = new (std::nothrow) std::vector<CONNECTDATA_wmp>();
         if (!buf) return E_OUTOFMEMORY;
-        self_pin.hold(buf, [](void *p) { delete static_cast<std::vector<CONNECTDATA_wmp> *>(p); });
-        tt::CallRefs out_refs;
-        ULONG k = 0;
-        while (k < n && pos_ < items_.size()) {
-            CONNECTDATA_wmp cd{};
-            cd.dwCookie = items_[pos_].first;
-            tt::IUnknown *u = items_[pos_].second.get();
-            ++pos_;
-            if (u) {
-                if (tt::com_addref_safe(u))
-                    out_refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-                else
-                    u = nullptr;
+        tt::UnwindUndo buf_undo(buf, [](void *p) {
+            auto *v = static_cast<std::vector<CONNECTDATA_wmp> *>(p);
+            while (!v->empty()) {
+                tt::IUnknown *u = v->back().pUnk;
+                v->pop_back();
+                if (u && !tt_unwind_ending) tt::com_release_safe(u);
             }
+            delete v;
+        });
+        size_t start = 0, take = 0;
+        {
+            tt::ScopedLock l(lock_);
+            start = pos_;
+            size_t rem = pos_ < items_.size() ? items_.size() - pos_ : 0;
+            take = std::min<size_t>((size_t)n, rem);
+            pos_ = start + take;
+        }
+        if (take > 0 && !tt::try_vec_grow(*buf, take)) {
+            { tt::ScopedLock l(lock_); if (pos_ == start + take) pos_ = start; }
+            buf_undo.end();
+            delete buf;
+            return E_OUTOFMEMORY;
+        }
+        for (size_t i = 0; i < take; ++i) {
+            CONNECTDATA_wmp cd{};
+            cd.dwCookie = items_[start + i].first;
+            tt::IUnknown *u = items_[start + i].second.get();
+            if (u && !tt::com_addref_safe(u)) u = nullptr;
             cd.pUnk = u;
             buf->push_back(cd);
-            ++k;
         }
-        if (k > 0 && !tt_probe_poke_copy(out, buf->data(), (size_t)k * sizeof(*out))) return E_POINTER;
-        if (got && !ds_poke(got, k)) return E_POINTER;
-        for (const auto &cd : *buf) if (cd.pUnk) out_refs.give(cd.pUnk);
+        ULONG k = (ULONG)buf->size();
+        bool ok = true;
+        if (got && !ds_poke(got, k)) ok = false;
+        if (ok && k > 0 && !tt_probe_poke_copy(out, buf->data(), (size_t)k * sizeof(*out))) {
+            if (got) (void)ds_poke(got, (ULONG)0);
+            ok = false;
+        }
+        if (!ok) {
+            while (!buf->empty()) {
+                tt::IUnknown *u = buf->back().pUnk;
+                buf->pop_back();
+                if (u) tt::com_release_safe(u);
+            }
+            buf_undo.end();
+            delete buf;
+            tt::ScopedLock l(lock_);
+            if (pos_ == start + take) pos_ = start;
+            return E_POINTER;
+        }
+        buf_undo.end();
+        delete buf;
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
+        tt::ScopedLock l(lock_);
         if (n > items_.size() - pos_) { pos_ = items_.size(); return S_FALSE; }
         pos_ += n;
         return S_OK;
     }
-    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Reset() override { tt::ScopedLock l(lock_); pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumConnections_wmp **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = new (std::nothrow) WmpEnumConnectionsImpl(items_, pos_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        size_t p = 0;
+        { tt::ScopedLock l(lock_); p = pos_; }
+        auto *cl = new (std::nothrow) WmpEnumConnectionsImpl(items_, p);
+        if (!cl) return E_OUTOFMEMORY;
+        if (!ds_poke(out, static_cast<IEnumConnections_wmp *>(cl))) { cl->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
 class WmpEnumConnectionPointsImpl final : public tt::Com<WmpEnumConnectionPointsImpl, IEnumConnectionPoints_wmp> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<IConnectionPoint_wmp *> cps_;
     size_t pos_ = 0;
 public:
@@ -19454,7 +19620,11 @@ public:
     {
         for (auto *cp : cps_) if (cp) cp->AddRef();
     }
-    ~WmpEnumConnectionPointsImpl() { for (auto *cp : cps_) if (cp) cp->Release(); }
+    ~WmpEnumConnectionPointsImpl()
+    {
+        for (auto *cp : cps_) if (cp) cp->Release();
+        pthread_mutex_destroy(&lock_);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -19464,32 +19634,83 @@ public:
     }
     HRESULT WINAPI Next(ULONG n, IConnectionPoint_wmp **out, ULONG *got) override
     {
-        if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
-        if (got) *got = 0;
         if (!out) return E_POINTER;
         if (n > 1 && !got) return E_POINTER;
+        if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
         if (n > 0 && (n > SIZE_MAX / sizeof(*out) || !tt_mem_writable(out, (size_t)n * sizeof(*out)))) return E_POINTER;
-        ULONG k = 0;
-        while (k < n && pos_ < cps_.size()) {
-            out[k] = cps_[pos_++];
-            if (out[k]) out[k]->AddRef();
-            ++k;
+        if (got && !ds_poke(got, (ULONG)0)) return E_POINTER;
+        if (n == 0) return S_OK;
+        tt::SelfPin self_pin(this);
+        auto *staged = new (std::nothrow) std::vector<IConnectionPoint_wmp *>();
+        if (!staged) return E_OUTOFMEMORY;
+        tt::UnwindUndo staged_undo(staged, [](void *p) {
+            auto *v = static_cast<std::vector<IConnectionPoint_wmp *> *>(p);
+            while (!v->empty()) {
+                IConnectionPoint_wmp *cp = v->back();
+                v->pop_back();
+                if (cp && !tt_unwind_ending) tt::com_release_safe(cp);
+            }
+            delete v;
+        });
+        size_t start = 0, take = 0;
+        {
+            tt::ScopedLock l(lock_);
+            start = pos_;
+            size_t rem = pos_ < cps_.size() ? cps_.size() - pos_ : 0;
+            take = std::min<size_t>((size_t)n, rem);
+            pos_ = start + take;
         }
-        if (got) *got = k;
+        if (take > 0 && !tt::try_vec_grow(*staged, take)) {
+            { tt::ScopedLock l(lock_); if (pos_ == start + take) pos_ = start; }
+            staged_undo.end();
+            delete staged;
+            return E_OUTOFMEMORY;
+        }
+        for (size_t i = 0; i < take; ++i) {
+            IConnectionPoint_wmp *cp = cps_[start + i];
+            if (cp && !tt::com_addref_safe(cp)) cp = nullptr;
+            staged->push_back(cp);
+        }
+        ULONG k = (ULONG)staged->size();
+        bool ok = true;
+        if (got && !ds_poke(got, k)) ok = false;
+        if (ok && k > 0 && !tt_probe_poke_copy(out, staged->data(), (size_t)k * sizeof(*out))) {
+            if (got) (void)ds_poke(got, (ULONG)0);
+            ok = false;
+        }
+        if (!ok) {
+            while (!staged->empty()) {
+                IConnectionPoint_wmp *cp = staged->back();
+                staged->pop_back();
+                if (cp) tt::com_release_safe(cp);
+            }
+            staged_undo.end();
+            delete staged;
+            tt::ScopedLock l(lock_);
+            if (pos_ == start + take) pos_ = start;
+            return E_POINTER;
+        }
+        staged_undo.end();
+        delete staged;
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
+        tt::ScopedLock l(lock_);
         if (n > cps_.size() - pos_) { pos_ = cps_.size(); return S_FALSE; }
         pos_ += n;
         return S_OK;
     }
-    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Reset() override { tt::ScopedLock l(lock_); pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumConnectionPoints_wmp **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = new (std::nothrow) WmpEnumConnectionPointsImpl(cps_, pos_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        size_t p = 0;
+        { tt::ScopedLock l(lock_); p = pos_; }
+        auto *cl = new (std::nothrow) WmpEnumConnectionPointsImpl(cps_, p);
+        if (!cl) return E_OUTOFMEMORY;
+        if (!ds_poke(out, static_cast<IEnumConnectionPoints_wmp *>(cl))) { cl->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -21387,13 +21608,11 @@ public:
     }
     HRESULT WINAPI Next(ULONG celt, OLEVERB_wmp *rgelt, ULONG *pceltFetched) override
     {
-        if (pceltFetched) {
-            if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
-            *pceltFetched = 0;
-        }
+        if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
         if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        if (celt > 0 && (!rgelt || celt > SIZE_MAX / sizeof(*rgelt) || !tt_mem_writable(rgelt, (size_t)celt * sizeof(*rgelt)))) return E_POINTER;
+        if (pceltFetched && !ds_poke(pceltFetched, (ULONG)0)) return E_POINTER;
         if (celt == 0) return S_OK;
-        if (!rgelt || celt > SIZE_MAX / sizeof(*rgelt) || !tt_mem_writable(rgelt, (size_t)celt * sizeof(*rgelt))) return E_POINTER;
         struct VerbDef { LONG verb; const char16_t *name; DWORD flags; DWORD attribs; };
         static const VerbDef k_verbs[5] = {
             { 0, u"Primary", 0, 2 /* OLEVERBATTRIB_ONCONTAINERMENU */ },
@@ -21402,24 +21621,33 @@ public:
             { -4, u"UIActivate", 0, 0 },
             { -3, u"Hide", 0, 0 }
         };
+        OLEVERB_wmp staged[5] = {};
         ULONG got = 0;
-        size_t start_idx = idx_;
-        while (got < celt && idx_ < 5) {
-            WCHAR *nm = co_dup_u16(k_verbs[idx_].name);
+        size_t cur = idx_;
+        while (got < celt && cur < 5) {
+            WCHAR *nm = co_dup_u16(k_verbs[cur].name);
             if (!nm) {
-                for (ULONG j = 0; j < got; ++j) tt_CoTaskMemFree(rgelt[j].lpszVerbName);
-                memset(rgelt, 0, (size_t)celt * sizeof(*rgelt));
-                idx_ = start_idx;
+                for (ULONG j = 0; j < got; ++j) tt_CoTaskMemFree(staged[j].lpszVerbName);
                 return E_OUTOFMEMORY;
             }
-            rgelt[got].lVerb = k_verbs[idx_].verb;
-            rgelt[got].lpszVerbName = nm;
-            rgelt[got].fuFlags = k_verbs[idx_].flags;
-            rgelt[got].grfAttribs = k_verbs[idx_].attribs;
-            ++idx_;
+            staged[got].lVerb = k_verbs[cur].verb;
+            staged[got].lpszVerbName = nm;
+            staged[got].fuFlags = k_verbs[cur].flags;
+            staged[got].grfAttribs = k_verbs[cur].attribs;
+            ++cur;
             ++got;
         }
-        if (pceltFetched) *pceltFetched = got;
+        bool ok = true;
+        if (pceltFetched && !ds_poke(pceltFetched, got)) ok = false;
+        if (ok && got > 0 && !tt_probe_poke_copy(rgelt, staged, (size_t)got * sizeof(*rgelt))) {
+            if (pceltFetched) (void)ds_poke(pceltFetched, (ULONG)0);
+            ok = false;
+        }
+        if (!ok) {
+            for (ULONG j = 0; j < got; ++j) tt_CoTaskMemFree(staged[j].lpszVerbName);
+            return E_POINTER;
+        }
+        idx_ = cur;
         return got == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -21461,41 +21689,57 @@ public:
     }
     HRESULT WINAPI Next(ULONG celt, STATDATA_wmp *rgelt, ULONG *pceltFetched) override
     {
-        if (pceltFetched) {
-            if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
-            *pceltFetched = 0;
-        }
+        if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
         if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        if (celt > 0 && (!rgelt || celt > SIZE_MAX / sizeof(*rgelt) || !tt_mem_writable(rgelt, (size_t)celt * sizeof(*rgelt)))) return E_POINTER;
+        if (pceltFetched && !ds_poke(pceltFetched, (ULONG)0)) return E_POINTER;
         if (celt == 0) return S_OK;
-        if (!rgelt || celt > SIZE_MAX / sizeof(*rgelt) || !tt_mem_writable(rgelt, (size_t)celt * sizeof(*rgelt))) return E_POINTER;
-        tt::CallRefs refs;
-        AddRef();
-        refs.hold(this, [](void *x) { static_cast<WmpEnumStatData *>(x)->Release(); });
+        tt::SelfPin self_pin(this);
+        auto *staged = new (std::nothrow) std::vector<STATDATA_wmp>();
+        if (!staged) return E_OUTOFMEMORY;
+        tt::UnwindUndo staged_undo(staged, [](void *p) {
+            auto *v = static_cast<std::vector<STATDATA_wmp> *>(p);
+            while (!v->empty()) {
+                tt::IUnknown *u = v->back().pAdvSink;
+                v->pop_back();
+                if (u && !tt_unwind_ending) tt::com_release_safe(u);
+            }
+            delete v;
+        });
         size_t rem = items_.size() - idx_;
         ULONG want = (ULONG)std::min<size_t>(celt, rem);
-        STATDATA_wmp stack_buf[16];
-        STATDATA_wmp *staged = stack_buf;
-        if (want > 16) {
-            staged = (STATDATA_wmp *)malloc((size_t)want * sizeof(STATDATA_wmp));
-            if (!staged) return E_OUTOFMEMORY;
-            refs.hold(staged, free);
+        if (want > 0 && !tt::try_vec_grow(*staged, want)) {
+            staged_undo.end();
+            delete staged;
+            return E_OUTOFMEMORY;
         }
-        ULONG got = 0;
-        while (got < want) {
-            const auto &entry = items_[idx_ + got];
+        for (ULONG i = 0; i < want; ++i) {
+            const auto &entry = items_[idx_ + i];
             STATDATA_wmp sd{};
             sd.dwConnection = entry.cookie;
             sd.pAdvSink = entry.sink.get();
-            if (sd.pAdvSink) {
-                if (tt::com_addref_safe(sd.pAdvSink))
-                    refs.hold(sd.pAdvSink, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-                else sd.pAdvSink = nullptr;
-            }
-            staged[got++] = sd;
+            if (sd.pAdvSink && !tt::com_addref_safe(sd.pAdvSink)) sd.pAdvSink = nullptr;
+            staged->push_back(sd);
         }
-        if (got && !tt_probe_poke_copy(rgelt, staged, (size_t)got * sizeof(STATDATA_wmp))) return E_POINTER;
-        if (pceltFetched && !tt_probe_poke_copy(pceltFetched, &got, sizeof(got))) return E_POINTER;
-        for (ULONG i = 0; i < got; ++i) if (staged[i].pAdvSink) refs.give(staged[i].pAdvSink);
+        ULONG got = (ULONG)staged->size();
+        bool ok = true;
+        if (pceltFetched && !ds_poke(pceltFetched, got)) ok = false;
+        if (ok && got > 0 && !tt_probe_poke_copy(rgelt, staged->data(), (size_t)got * sizeof(STATDATA_wmp))) {
+            if (pceltFetched) (void)ds_poke(pceltFetched, (ULONG)0);
+            ok = false;
+        }
+        if (!ok) {
+            while (!staged->empty()) {
+                tt::IUnknown *u = staged->back().pAdvSink;
+                staged->pop_back();
+                if (u) tt::com_release_safe(u);
+            }
+            staged_undo.end();
+            delete staged;
+            return E_POINTER;
+        }
+        staged_undo.end();
+        delete staged;
         idx_ += got;
         return got == celt ? S_OK : S_FALSE;
     }

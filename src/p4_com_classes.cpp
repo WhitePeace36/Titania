@@ -1097,44 +1097,74 @@ public:
             return E_POINTER;
         if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
         if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
-        if (celt == 0) { if (pCeltFetched) *pCeltFetched = 0; return S_OK; }
+        if (celt == 0) { if (pCeltFetched && !p4_poke(pCeltFetched, (ULONG)0)) return E_POINTER; return S_OK; }
         struct BatchCtx {
             std::vector<VarBox> batch;
             std::vector<VARIANT> tmp;
-            ~BatchCtx()
+            void drain()
             {
-                for (auto &v : tmp) tt_VariantClear(&v);
+                while (!tmp.empty()) {
+                    VARIANT v = tmp.back();
+                    tmp.pop_back();
+                    tt_VariantClear(&v);
+                }
+                while (!batch.empty()) {
+                    VarBox it = std::move(batch.back());
+                    batch.pop_back();
+                }
             }
+            ~BatchCtx() { drain(); }
         };
         auto *ctx = new (std::nothrow) BatchCtx();
         if (!ctx) return E_OUTOFMEMORY;
         tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<BatchCtx *>(p); });
-        pthread_mutex_lock(&mu_);
-        while (ctx->batch.size() < celt && idx_ < items_.size()) ctx->batch.push_back(items_[idx_++]);
-        pthread_mutex_unlock(&mu_);
-        ctx->tmp.resize(ctx->batch.size());
-        for (size_t i = 0; i < ctx->tmp.size(); i++) tt_VariantInit(&ctx->tmp[i]);
-        ULONG done = 0;
+        size_t start_idx = 0, take = 0;
+        {
+            tt::ScopedLock l(mu_);
+            start_idx = idx_;
+            size_t avail = idx_ < items_.size() ? items_.size() - idx_ : 0;
+            take = std::min<size_t>((size_t)celt, avail);
+            if (take > 0) {
+                if (!tt::try_vec_grow(ctx->batch, take)) {
+                    take = SIZE_MAX;
+                } else {
+                    for (size_t i = 0; i < take; i++) ctx->batch.push_back(items_[idx_++]);
+                }
+            }
+        }
+        if (take == SIZE_MAX) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
+        if (take > 0 && !tt::try_vec_grow(ctx->tmp, take)) {
+            { tt::ScopedLock l(mu_); if (idx_ == start_idx + take) idx_ = start_idx; }
+            ctx->drain(); ctx_undo.end(); delete ctx;
+            return E_OUTOFMEMORY;
+        }
         for (size_t i = 0; i < ctx->batch.size(); i++) {
+            VARIANT v; tt_VariantInit(&v);
             if (ctx->batch[i]) {
-                HRESULT hr = tt_VariantCopy(&ctx->tmp[i], &ctx->batch[i]->v);
+                HRESULT hr = tt_VariantCopy(&v, &ctx->batch[i]->v);
                 if (hr < 0) {
-                    ctx_undo.end();
-                    delete ctx;
+                    { tt::ScopedLock l(mu_); if (idx_ == start_idx + take) idx_ = start_idx; }
+                    ctx->drain(); ctx_undo.end(); delete ctx;
                     if (pCeltFetched) (void)p4_poke(pCeltFetched, (ULONG)0);
                     return hr;
                 }
             }
-            done++;
+            ctx->tmp.push_back(v);
         }
+        ULONG done = (ULONG)ctx->tmp.size();
         bool ok = true;
-        if (done > 0) ok = tt_probe_poke_copy(rgVar, ctx->tmp.data(), (size_t)done * sizeof(VARIANT));
-        if (ok && pCeltFetched && !p4_poke(pCeltFetched, done)) ok = false;
+        if (pCeltFetched && !p4_poke(pCeltFetched, done)) ok = false;
+        if (ok && done > 0 && !tt_probe_poke_copy(rgVar, ctx->tmp.data(), (size_t)done * sizeof(VARIANT))) {
+            if (pCeltFetched) (void)p4_poke(pCeltFetched, (ULONG)0);
+            ok = false;
+        }
         if (ok) {
             for (ULONG i = 0; i < done; i++) tt_VariantInit(&ctx->tmp[i]);
-        } else if (done > 0) {
-            (void)p4_poke_zero(rgVar, (size_t)done * sizeof(VARIANT));
+        } else {
+            tt::ScopedLock l(mu_);
+            if (idx_ == start_idx + take) idx_ = start_idx;
         }
+        ctx->drain();
         ctx_undo.end();
         delete ctx;
         if (!ok) return E_POINTER;
@@ -4336,43 +4366,68 @@ public:
             return E_POINTER;
         if (fetched && !tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER;
         if (c > 1 && !fetched) return E_POINTER;
-        if (c == 0) { if (fetched) *fetched = 0; return S_OK; }
+        if (c == 0) { if (fetched && !p4_poke(fetched, (ULONG)0)) return E_POINTER; return S_OK; }
         struct BatchCtx {
             std::vector<std::pair<DWORD, ComBox<IUnknown>>> snap;
             std::vector<CONNECTDATA_> out;
-            ~BatchCtx()
+            void drain()
             {
-                for (auto &d : out) {
-                    if (d.pUnk) tt::com_release_safe(d.pUnk);
+                while (!out.empty()) {
+                    IUnknown *u = out.back().pUnk;
+                    out.pop_back();
+                    if (u) tt::com_release_safe(u);
+                }
+                while (!snap.empty()) {
+                    auto it = std::move(snap.back());
+                    snap.pop_back();
                 }
             }
+            ~BatchCtx() { drain(); }
         };
         auto *ctx = new (std::nothrow) BatchCtx();
         if (!ctx) return E_OUTOFMEMORY;
         tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<BatchCtx *>(p); });
-        pthread_mutex_lock(&mu_);
-        while (ctx->snap.size() < c && idx_ < items_.size()) ctx->snap.push_back(items_[idx_++]);
-        pthread_mutex_unlock(&mu_);
-        ctx->out.reserve(ctx->snap.size());
+        size_t start_idx = 0, take = 0;
+        {
+            tt::ScopedLock l(mu_);
+            start_idx = idx_;
+            size_t avail = idx_ < items_.size() ? items_.size() - idx_ : 0;
+            take = std::min<size_t>((size_t)c, avail);
+            if (take > 0) {
+                if (!tt::try_vec_grow(ctx->snap, take)) {
+                    take = SIZE_MAX;
+                } else {
+                    for (size_t i = 0; i < take; i++) ctx->snap.push_back(items_[idx_++]);
+                }
+            }
+        }
+        if (take == SIZE_MAX) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
+        if (take > 0 && !tt::try_vec_grow(ctx->out, take)) {
+            { tt::ScopedLock l(mu_); if (idx_ == start_idx + take) idx_ = start_idx; }
+            ctx->drain(); ctx_undo.end(); delete ctx;
+            return E_OUTOFMEMORY;
+        }
         for (const auto &it : ctx->snap) {
             CONNECTDATA_ cd{};
             cd.dwCookie = it.first;
             IUnknown *u = it.second ? it.second->ptr : nullptr;
-            if (u && tt_probe_com_slots(u, {})) {
-                { tt::AppCall app; u->AddRef(); }
-                cd.pUnk = u;
-            }
+            if (u && tt::com_addref_safe(u)) cd.pUnk = u;
             ctx->out.push_back(cd);
         }
         ULONG n = (ULONG)ctx->out.size();
         bool ok = true;
-        if (n > 0) ok = tt_probe_poke_copy(rg, ctx->out.data(), (size_t)n * sizeof(CONNECTDATA_));
-        if (ok && fetched && !p4_poke(fetched, n)) ok = false;
+        if (fetched && !p4_poke(fetched, n)) ok = false;
+        if (ok && n > 0 && !tt_probe_poke_copy(rg, ctx->out.data(), (size_t)n * sizeof(CONNECTDATA_))) {
+            if (fetched) (void)p4_poke(fetched, (ULONG)0);
+            ok = false;
+        }
         if (ok) {
             for (auto &d : ctx->out) d.pUnk = nullptr;
-        } else if (n > 0) {
-            (void)p4_poke_zero(rg, (size_t)n * sizeof(CONNECTDATA_));
+        } else {
+            tt::ScopedLock l(mu_);
+            if (idx_ == start_idx + take) idx_ = start_idx;
         }
+        ctx->drain();
         ctx_undo.end();
         delete ctx;
         if (!ok) return E_POINTER;
@@ -5546,33 +5601,62 @@ public:
     HRESULT WINAPI _NewEnum(IUnknown **o) override
     {
         SelfPin pin(this);
-        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
-        *o = nullptr;
+        if (!o || !p4_poke(o, (IUnknown *)nullptr)) return E_POINTER;
         auto *snap = new (std::nothrow) std::vector<ComBox<_Parameter_>>();
         if (!snap) return E_OUTOFMEMORY;
+        auto drain_snap = [&]() {
+            while (!snap->empty()) {
+                ComBox<_Parameter_> it = std::move(snap->back());
+                snap->pop_back();
+            }
+        };
         tt::UnwindUndo snap_undo(snap, [](void *p) { delete static_cast<std::vector<ComBox<_Parameter_>> *>(p); });
-        pthread_mutex_lock(&mu_);
-        if (!tt::try_vec_grow(*snap, items_.size())) { pthread_mutex_unlock(&mu_); snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
-        *snap = items_;
-        pthread_mutex_unlock(&mu_);
+        bool snap_ok = true;
+        {
+            tt::ScopedLock l(mu_);
+            if (!tt::try_vec_grow(*snap, items_.size())) {
+                snap_ok = false;
+            } else {
+                for (const auto &it : items_) snap->push_back(it);
+            }
+        }
+        if (!snap_ok) { snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
         auto *vars = new (std::nothrow) std::vector<VarBox>();
-        if (!vars) { snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
+        if (!vars) { drain_snap(); snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
+        auto drain_vars = [&]() {
+            while (!vars->empty()) {
+                VarBox it = std::move(vars->back());
+                vars->pop_back();
+            }
+        };
         tt::UnwindUndo vars_undo(vars, [](void *p) { delete static_cast<std::vector<VarBox> *>(p); });
-        if (!tt::try_vec_grow(*vars, snap->size())) { vars_undo.end(); delete vars; snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
+        if (!tt::try_vec_grow(*vars, snap->size())) {
+            vars_undo.end(); delete vars;
+            drain_snap(); snap_undo.end(); delete snap;
+            return E_OUTOFMEMORY;
+        }
         for (auto &it : *snap) {
             if (!it || !it->ptr) continue;
             VARIANT v; tt_VariantInit(&v);
             v.vt = VT_DISPATCH;
-            { tt::AppCall app; it->ptr->AddRef(); }
+            if (!tt::com_addref_safe(it->ptr)) continue;
             v.pdispVal = static_cast<IDispatch *>(it->ptr);
             VarBox vb = adopt_var(v);
-            if (!vb) { vars_undo.end(); delete vars; snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
+            if (!vb) {
+                drain_vars(); vars_undo.end(); delete vars;
+                drain_snap(); snap_undo.end(); delete snap;
+                return E_OUTOFMEMORY;
+            }
             vars->push_back(std::move(vb));
         }
         auto *en = new (std::nothrow) SimpleEnumVariantObj(std::move(*vars));
+        tt::UnwindUndo en_undo(en, [](void *p) { if (p) static_cast<SimpleEnumVariantObj *>(p)->Release(); });
+        drain_vars();
         vars_undo.end(); delete vars;
+        drain_snap();
         snap_undo.end(); delete snap;
-        if (!en) return E_OUTOFMEMORY;
+        if (!en) { en_undo.end(); return E_OUTOFMEMORY; }
+        en_undo.end();
         IUnknown *out_u = static_cast<IUnknown *>(en);
         if (!p4_poke(o, out_u)) { en->Release(); return E_POINTER; }
         return S_OK;
@@ -7503,12 +7587,26 @@ public:
             std::vector<std::vector<VarBox>> snap;
             VARIANT cell;
             GetRowsCtx() { tt_VariantInit(&cell); }
-            ~GetRowsCtx() { tt_VariantClear(&cell); }
+            void drain()
+            {
+                VARIANT tmp_cell = cell;
+                tt_VariantInit(&cell);
+                tt_VariantClear(&tmp_cell);
+                while (!snap.empty()) {
+                    auto &row = snap.back();
+                    while (!row.empty()) {
+                        VarBox it = std::move(row.back());
+                        row.pop_back();
+                    }
+                    snap.pop_back();
+                }
+            }
+            ~GetRowsCtx() { drain(); }
         };
         auto *ctx = new (std::nothrow) GetRowsCtx();
         if (!ctx) return E_OUTOFMEMORY;
         tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<GetRowsCtx *>(p); });
-        auto fail = [&](HRESULT hr) { ctx_undo.end(); delete ctx; return hr; };
+        auto fail = [&](HRESULT hr) { ctx->drain(); ctx_undo.end(); delete ctx; return hr; };
         if (fields_arg.vt == VT_EMPTY || fields_arg.vt == VT_ERROR || fields_arg.vt == VT_NULL) {
             if (nf > 0 && !tt::try_vec_grow(ctx->cols, (size_t)nf)) return fail(E_OUTOFMEMORY);
             for (LONG i = 0; i < nf; i++) ctx->cols.push_back((size_t)i);
@@ -7517,10 +7615,12 @@ public:
             size_t idx = 0;
             if (!safe_read_wstr(fields_arg.bstrVal, &nm, true)) return fail(E_INVALIDARG);
             if (!flds_pin || !flds_pin.ptr()->find_field(nm, nullptr, &idx)) return fail(AD_ERR_ITEMNOTFOUND_);
+            if (!tt::try_vec_grow(ctx->cols, 1)) return fail(E_OUTOFMEMORY);
             ctx->cols.push_back(idx);
         } else {
             LONG idx = 0;
             if (!ado_variant_to_index(&fields_arg, &idx) || idx < 0 || idx >= nf) return fail(AD_ERR_ITEMNOTFOUND_);
+            if (!tt::try_vec_grow(ctx->cols, 1)) return fail(E_OUTOFMEMORY);
             ctx->cols.push_back((size_t)idx);
         }
 
@@ -7540,28 +7640,32 @@ public:
         if (start_row < 0 || start_row >= cnt) return fail(AD_ERR_NOCURRENTREC_);
 
         ADO_LONGPTR_ end_row = cnt;
-        pthread_mutex_lock(&mu_);
-        if (state_ == 0) { pthread_mutex_unlock(&mu_); return fail(AD_ERR_OBJECTCLOSED_); }
-        if (start_row < (ADO_LONGPTR_)mem_rows_.size()) {
-            ADO_LONGPTR_ avail = (ADO_LONGPTR_)mem_rows_.size() - start_row;
-            ADO_LONGPTR_ take = (rows < 0 || (ADO_LONGPTR_)rows > avail) ? avail : (ADO_LONGPTR_)rows;
-            end_row = start_row + take;
-            if (!tt::try_vec_grow(ctx->snap, (size_t)take)) {
-                pthread_mutex_unlock(&mu_);
-                return fail(E_OUTOFMEMORY);
-            }
-            for (ADO_LONGPTR_ r = start_row; r < end_row; r++) {
-                std::vector<VarBox> row_cp;
-                if (!tt::try_vec_grow(row_cp, mem_rows_[(size_t)r].size())) {
-                    pthread_mutex_unlock(&mu_);
-                    return fail(E_OUTOFMEMORY);
+        HRESULT snap_hr = S_OK;
+        {
+            tt::ScopedLock l(mu_);
+            if (state_ == 0) {
+                snap_hr = AD_ERR_OBJECTCLOSED_;
+            } else if (start_row < (ADO_LONGPTR_)mem_rows_.size()) {
+                ADO_LONGPTR_ avail = (ADO_LONGPTR_)mem_rows_.size() - start_row;
+                ADO_LONGPTR_ take = (rows < 0 || (ADO_LONGPTR_)rows > avail) ? avail : (ADO_LONGPTR_)rows;
+                end_row = start_row + take;
+                if (!tt::try_vec_grow(ctx->snap, (size_t)take)) {
+                    snap_hr = E_OUTOFMEMORY;
+                } else {
+                    for (ADO_LONGPTR_ r = start_row; r < end_row; r++) {
+                        std::vector<VarBox> row_cp;
+                        if (!tt::try_vec_grow(row_cp, mem_rows_[(size_t)r].size())) {
+                            snap_hr = E_OUTOFMEMORY;
+                            break;
+                        }
+                        for (const auto &vb : mem_rows_[(size_t)r]) row_cp.push_back(vb);
+                        ctx->snap.push_back(std::move(row_cp));
+                    }
+                    if (snap_hr >= 0) row_pos_idx_ = end_row;
                 }
-                row_cp = mem_rows_[(size_t)r];
-                ctx->snap.push_back(std::move(row_cp));
             }
-            row_pos_idx_ = end_row;
         }
-        pthread_mutex_unlock(&mu_);
+        if (snap_hr < 0) return fail(snap_hr);
 
         if (ctx->snap.empty()) return fail(AD_ERR_NOCURRENTREC_);
         SAFEARRAYBOUND bounds[2];
@@ -7590,7 +7694,10 @@ public:
                 }
                 LONG idx[2] = { (LONG)c, (LONG)r };
                 HRESULT phr = sa_put(sa, idx, &ctx->cell);
-                tt_VariantClear(&ctx->cell);
+                /* Detach cell before clearing so SEH inside VT_ARRAY SafeArrayDestroy cannot double-destroy via ctx_undo. */
+                VARIANT tmp_cell = ctx->cell;
+                tt_VariantInit(&ctx->cell);
+                tt_VariantClear(&tmp_cell);
                 if (phr < 0) {
                     sa_u.end();
                     sa_destroy(sa);
@@ -7598,9 +7705,10 @@ public:
                 }
             }
         }
-        sa_u.end();
+        ctx->drain();
         ctx_undo.end();
         delete ctx;
+        sa_u.end();
         VARIANT out_v; tt_VariantInit(&out_v);
         out_v.vt = VT_ARRAY | VT_VARIANT;
         out_v.parray = sa;

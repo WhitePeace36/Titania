@@ -21811,3 +21811,8 @@ tests/test_h44_p1_wlclip_bcp_1440.c   ^test_h44_p1_wlclip_bcp_1440\b
 # test_h43_p0_secobj_sni01_1440: Hunt 43 P0 H43-SNI-01 + P1 H43-SNI-11 (security_objects)
 src/security_objects.cpp              ^test_h43_p0_secobj_sni01_1440\b
 tests/test_h43_p0_secobj_sni01_1440.c ^test_h43_p0_secobj_sni01_1440\b
+# test_h43_p0_p4com_dshow_1440: Bug Hunt 42+43 P0/P1 (p4_com_classes, dshow_classes, mf_ext)
+src/p4_com_classes.cpp                ^test_h43_p0_p4com_dshow_1440\b
+src/dshow_classes.cpp                 ^test_h43_p0_p4com_dshow_1440\b
+src/mf_ext.cpp                        ^test_h43_p0_p4com_dshow_1440\b
+tests/test_h43_p0_p4com_dshow_1440.c  ^test_h43_p0_p4com_dshow_1440\b
