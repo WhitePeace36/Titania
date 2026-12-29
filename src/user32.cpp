@@ -74,6 +74,7 @@ WINAPI __attribute__((noinline, cold)) bool tt_user32::msgq_grow(struct tt_msgq 
     q->mask = 2 * cap - 1;
     return true;
 }
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 bool tt_stop_due(void);   /* process_suspend.cpp */
 WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_lock_slow(uint32_t *lk)
 {
@@ -85,20 +86,29 @@ WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_lock_slow(uint32_t *
     }
     for (;;) {
         if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
+        uintptr_t prev_futex = tt_blocked_futex;
+        tt_blocked_futex = (uintptr_t)lk;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
-            tt_ns_blocked--;
+            tt_ns_blocked--; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_blocked_futex = prev_futex;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_nosuspend_leave(); tt_nosuspend_enter();
             continue;
         }
-        tt_futex_wait(lk, 2u, NULL);
+        if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
+            tt_futex_wait(lk, 2u, NULL);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_blocked_futex = prev_futex;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
     }
 }
 WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_unlock_wake(uint32_t *lk)
 {
-    /* Wake all so a woken waiter stopped/terminated before re-acquiring cannot strand other waiters (SUSP-FUTEX-1). */
-    tt_futex_wake(lk, INT32_MAX);
+    /* tt_blocked_futex relays wake if a woken waiter is suspended/terminated (SUSP-FUTEX-1), so wake 1 avoids herds. */
+    tt_futex_wake(lk, 1);
 }
 WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_nosuspend_leave_slow(void)
 {

@@ -22348,3 +22348,11 @@ tests/test_h35_p1_heap_crt_gdip_1440.c ^test_h35_p1_heap_crt_gdip_1440\b
 src/ntdll_obj.cpp                     ^test_h35_p1_nt_obj_2_1440\b
 src/ntdll_syscalls_ext.cpp            ^test_h35_p1_nt_obj_2_1440\b
 tests/test_h35_p1_nt_obj_2_1440.c     ^test_h35_p1_nt_obj_2_1440\b
+
+# test_h34_p1_cont_vk_ws2_1440: Bug Hunt 34 P1 contention (H34-CONT-02/03/04/05)
+src/vulkan32.h                        ^test_h34_p1_cont_vk_ws2_1440\b
+src/atom.cpp                          ^test_h34_p1_cont_vk_ws2_1440\b
+src/ws2_32.cpp                        ^test_h34_p1_cont_vk_ws2_1440\b
+src/gdi.cpp                           ^test_h34_p1_cont_vk_ws2_1440\b
+src/user32.cpp                        ^test_h34_p1_cont_vk_ws2_1440\b
+tests/test_h34_p1_cont_vk_ws2_1440.c  ^test_h34_p1_cont_vk_ws2_1440\b

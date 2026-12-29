@@ -389,7 +389,8 @@ void claim_shared(shared_file *f, uint32_t cookie)
         if (c == cookie) return;
         if (c == TABLE_INIT && waited < 1000) { usleep(1000); waited++; continue; }   /* (a second at most) */
         if (c != TABLE_INIT && !__atomic_compare_exchange_n(&f->pad, &c, TABLE_INIT, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
-        f->idx[0].built = 0; f->idx[1].built = 0;
+        __atomic_store_n(&f->idx[0].built, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&f->idx[1].built, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&f->lock, 0, __ATOMIC_RELEASE);   /* a dead namespace's: nobody of this one holds it yet */
         __atomic_store_n(&f->pad, cookie, __ATOMIC_RELEASE);
         return;
@@ -469,7 +470,8 @@ struct shared_lock {
             }
             if (stale) {
                 if (__atomic_compare_exchange_n(&f->lock, &cur, me | (cur & WORD_WAITERS), false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                    f->idx[0].built = 0; f->idx[1].built = 0;   /* dead owner may have crashed mid-index update */
+                    __atomic_store_n(&f->idx[0].built, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&f->idx[1].built, 0u, __ATOMIC_RELEASE);   /* dead owner may have crashed mid-index update */
                     return;
                 }
                 continue;
@@ -516,10 +518,22 @@ void shared_idx_unlink(shared_index *idx, uint32_t h, uint16_t slot)
     idx->slot_prev[slot] = SHARED_NONE;
     idx->slot_next[slot] = SHARED_NONE;
 }
+/* Cross-process seqlock using shared_table::pad (odd while mutating under shared_lock, even when quiescent). */
+struct shared_seq_guard {
+    uint32_t *seq;
+    uint32_t cur;
+    explicit shared_seq_guard(shared_table *t) : seq(&t->pad) {
+        cur = __atomic_load_n(seq, __ATOMIC_RELAXED) | 1u;
+        __atomic_store_n(seq, cur, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+    ~shared_seq_guard() { __atomic_store_n(seq, cur + 1u, __ATOMIC_RELEASE); }
+};
 void shared_seed_global(shared_file *f)
 {
     shared_table *t = &f->t[0];
-    if (__builtin_expect(t->e[1].pinned != 0, 1)) return;
+    if (__builtin_expect(__atomic_load_n(&t->e[1].pinned, __ATOMIC_ACQUIRE) != 0, 1)) return;
+    shared_seq_guard sg(t);
     static const char16_t *const pinned[] = {
         u"StdExit", u"StdNewDocument", u"StdOpenDocument", u"StdEditDocument",
         u"StdNewfromTemplate", u"StdCloseDocument", u"StdShowItem", u"StdDoVerbItem",
@@ -542,19 +556,20 @@ void shared_seed_global(shared_file *f)
     }
     if (__atomic_load_n(&t->used, __ATOMIC_ACQUIRE) < 0x18u)
         __atomic_store_n(&t->used, 0x18u, __ATOMIC_RELEASE);
-    f->idx[0].built = 0;
+    __atomic_store_n(&f->idx[0].built, 0u, __ATOMIC_RELEASE);
 }
 void shared_idx_ensure(shared_file *f, int which)
 {
-    if (f->version != SHARED_VERSION) {
-        f->idx[0].built = 0;
-        f->idx[1].built = 0;
-        f->version = SHARED_VERSION;
+    if (__atomic_load_n(&f->version, __ATOMIC_ACQUIRE) != SHARED_VERSION) {
+        __atomic_store_n(&f->idx[0].built, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&f->idx[1].built, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&f->version, SHARED_VERSION, __ATOMIC_RELEASE);
     }
     if (which == 0) shared_seed_global(f);
     shared_index *idx = &f->idx[which];
-    if (idx->built) return;
     shared_table *t = &f->t[which];
+    if (__atomic_load_n(&idx->built, __ATOMIC_ACQUIRE) && !(__atomic_load_n(&t->pad, __ATOMIC_RELAXED) & 1u)) return;
+    shared_seq_guard sg(t);
     uint32_t first = which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST;
     uint32_t limit = which == 1 ? 0x2000u : (uint32_t)MAX_ATOMS;
     uint32_t used = __atomic_load_n(&t->used, __ATOMIC_ACQUIRE);
@@ -577,7 +592,7 @@ void shared_idx_ensure(shared_file *f, int which)
             idx->free_stack[idx->free_top++] = (uint16_t)k;
         }
     }
-    idx->built = 1;
+    __atomic_store_n(&idx->built, 1u, __ATOMIC_RELEASE);
 }
 int shared_lookup(shared_file *f, int which, uint32_t first, const char16_t *name, size_t len, uint32_t h)
 {
@@ -643,6 +658,7 @@ static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
     uint32_t first = which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST;
     int i = shared_lookup(f, which, first, n, len, h);
     if (i >= 0) {
+        shared_seq_guard sg(t);
         shared_entry &e = t->e[i];
         if (e.refs < 0xFFFF) e.refs++; else e.pinned = 1;
         *atom = (ATOM_)(MAXINTATOM_ + i);
@@ -660,15 +676,18 @@ static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
         k = used < first ? first : used;
         if (k >= limit) return ST_NO_MEMORY;
     }
-    shared_entry &e = t->e[k];
-    /* fill the entry while it is unused, then publish it with its first reference */
-    memcpy(e.name, n, len * 2); e.name[len] = 0;
-    e.len = (uint16_t)len;
-    e.pinned = which == 1;   /* user atoms (messages, clipboard formats) are never deleted */
-    t->hash[k] = h;
-    __atomic_store_n(&e.refs, 1, __ATOMIC_RELEASE);
-    if (k >= used) __atomic_store_n(&t->used, k + 1, __ATOMIC_RELEASE);
-    shared_idx_link(idx, h, (uint16_t)k);
+    {
+        shared_seq_guard sg(t);
+        shared_entry &e = t->e[k];
+        /* fill the entry while it is unused, then publish it with its first reference */
+        memcpy(e.name, n, len * 2); e.name[len] = 0;
+        e.len = (uint16_t)len;
+        e.pinned = which == 1;   /* user atoms (messages, clipboard formats) are never deleted */
+        t->hash[k] = h;
+        __atomic_store_n(&e.refs, 1, __ATOMIC_RELEASE);
+        if (k >= used) __atomic_store_n(&t->used, k + 1, __ATOMIC_RELEASE);
+        shared_idx_link(idx, h, (uint16_t)k);
+    }
     *atom = (ATOM_)(MAXINTATOM_ + k);
     return ST_SUCCESS;
 }
@@ -689,8 +708,53 @@ static NTST shared_find(int which, const WCHAR *name, size_t len, ATOM_ *atom)
     if (!f) return ST_OBJECT_NAME_NOT_FOUND;
     const char16_t *n = snap;
     uint32_t h = name_hash(n, len);
+    uint32_t first = which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST;
+    shared_table *t = &f->t[which];
+    shared_index *idx = &f->idx[which];
+    if (__atomic_load_n(&f->version, __ATOMIC_ACQUIRE) == SHARED_VERSION &&
+        (which != 0 || __atomic_load_n(&t->e[1].pinned, __ATOMIC_ACQUIRE) != 0) &&
+        __atomic_load_n(&idx->built, __ATOMIC_ACQUIRE) != 0u) {
+        for (int tries = 0; tries < 4; tries++) {
+            uint32_t s1 = __atomic_load_n(&t->pad, __ATOMIC_ACQUIRE);
+            if ((s1 & 1u) || __atomic_load_n(&f->lock, __ATOMIC_ACQUIRE) != 0u) break;
+            uint32_t used = __atomic_load_n(&t->used, __ATOMIC_ACQUIRE);
+            if (used > MAX_ATOMS) used = MAX_ATOMS;
+            uint32_t b = shared_bucket(h);
+            uint16_t cur = __atomic_load_n(&idx->bucket_head[b], __ATOMIC_RELAXED);
+            int found = -1;
+            bool aborted = false;
+            for (uint32_t steps = 0; cur != SHARED_NONE && cur < MAX_ATOMS; steps++) {
+                if (steps >= 64u && (steps >= MAX_ATOMS || __atomic_load_n(&t->pad, __ATOMIC_ACQUIRE) != s1)) {
+                    aborted = true;
+                    break;
+                }
+                uint16_t next = __atomic_load_n(&idx->slot_next[cur], __ATOMIC_RELAXED);
+                if (cur >= first && cur < used &&
+                    __atomic_load_n(&t->hash[cur], __ATOMIC_RELAXED) == h &&
+                    __atomic_load_n(&t->e[cur].refs, __ATOMIC_RELAXED) != 0u &&
+                    __atomic_load_n(&t->e[cur].len, __ATOMIC_RELAXED) == len) {
+                    char16_t buf[MAX_ATOM_LEN];
+                    for (size_t j = 0; j < len; j++)
+                        buf[j] = __atomic_load_n(&t->e[cur].name[j], __ATOMIC_RELAXED);
+                    if (same_name(buf, n, len)) { found = (int)cur; break; }
+                }
+                cur = next;
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            __asm__ __volatile__("" ::: "memory");
+            if (!aborted &&
+                __atomic_load_n(&t->pad, __ATOMIC_ACQUIRE) == s1 &&
+                __atomic_load_n(&idx->built, __ATOMIC_ACQUIRE) != 0u &&
+                __atomic_load_n(&f->version, __ATOMIC_ACQUIRE) == SHARED_VERSION &&
+                __atomic_load_n(&f->lock, __ATOMIC_ACQUIRE) == 0u) {
+                if (found < 0) return ST_OBJECT_NAME_NOT_FOUND;
+                *atom = (ATOM_)(MAXINTATOM_ + found);
+                return ST_SUCCESS;
+            }
+        }
+    }
     shared_lock l(f);
-    int i = shared_lookup(f, which, which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST, n, len, h);
+    int i = shared_lookup(f, which, first, n, len, h);
     if (i < 0) return ST_OBJECT_NAME_NOT_FOUND;
     *atom = (ATOM_)(MAXINTATOM_ + i);
     return ST_SUCCESS;
@@ -706,6 +770,7 @@ static NTST shared_delete(int which, ATOM_ a)
     shared_entry *e = shared_slot(&f->t[which], which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST, a);
     if (!e) return ST_INVALID_HANDLE;
     if (e->pinned) return ST_WAS_LOCKED;
+    shared_seq_guard sg(&f->t[which]);
     uint32_t next_refs = e->refs - 1;
     __atomic_store_n(&e->refs, next_refs, __ATOMIC_RELEASE);
     if (!next_refs) {
@@ -722,9 +787,49 @@ static bool shared_info(int which, ATOM_ a, char16_t *name, size_t *len, ULONG *
 {
     shared_file *f = shared_map();
     if (!f) return false;
+    uint32_t first = which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST;
+    size_t i = (size_t)a - MAXINTATOM_;
+    if (a < MAXINTATOM_ || i < first || i >= MAX_ATOMS) return false;
+    shared_table *t = &f->t[which];
+    if (__atomic_load_n(&f->version, __ATOMIC_ACQUIRE) == SHARED_VERSION &&
+        (which != 0 || __atomic_load_n(&t->e[1].pinned, __ATOMIC_ACQUIRE) != 0)) {
+        for (int tries = 0; tries < 4; tries++) {
+            uint32_t s1 = __atomic_load_n(&t->pad, __ATOMIC_ACQUIRE);
+            if ((s1 & 1u) || __atomic_load_n(&f->lock, __ATOMIC_ACQUIRE) != 0u) break;
+            uint32_t used = __atomic_load_n(&t->used, __ATOMIC_ACQUIRE);
+            bool present = false;
+            size_t elen = 0;
+            ULONG erefs = 0, epin = 0;
+            char16_t snap[256];
+            if (i < used) {
+                erefs = __atomic_load_n(&t->e[i].refs, __ATOMIC_RELAXED);
+                if (erefs != 0u) {
+                    present = true;
+                    uint16_t rlen = __atomic_load_n(&t->e[i].len, __ATOMIC_RELAXED);
+                    elen = rlen < 256 ? rlen : 255;
+                    for (size_t j = 0; j < elen; j++)
+                        snap[j] = __atomic_load_n(&t->e[i].name[j], __ATOMIC_RELAXED);
+                    epin = __atomic_load_n(&t->e[i].pinned, __ATOMIC_RELAXED);
+                }
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            __asm__ __volatile__("" ::: "memory");
+            if (__atomic_load_n(&t->pad, __ATOMIC_ACQUIRE) == s1 &&
+                __atomic_load_n(&f->version, __ATOMIC_ACQUIRE) == SHARED_VERSION &&
+                __atomic_load_n(&f->lock, __ATOMIC_ACQUIRE) == 0u) {
+                if (!present) return false;
+                *len = elen;
+                if (elen) memcpy(name, snap, elen * 2);
+                if (refs) *refs = erefs;
+                if (pinned) *pinned = epin;
+                return true;
+            }
+        }
+    }
     shared_lock l(f);
-    if (which == 0) shared_seed_global(f);
-    shared_entry *e = shared_slot(&f->t[which], which == 1 ? USER_ATOM_FIRST : GLOBAL_ATOM_FIRST, a);
+    if (__atomic_load_n(&t->pad, __ATOMIC_RELAXED) & 1u) shared_idx_ensure(f, which);
+    else if (which == 0) shared_seed_global(f);
+    shared_entry *e = shared_slot(t, first, a);
     if (!e) return false;
     *len = e->len < 256 ? e->len : 255;
     memcpy(name, e->name, *len * 2);

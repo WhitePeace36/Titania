@@ -18,10 +18,11 @@
 
 /* ------------------------------------------------------------------ handles */
 
-alignas(64) static uint32_t g_gdi_mu = 0;   /* 0=unlocked, 1=locked uncontended, 2=locked contended */
+alignas(64) static uint32_t g_gdi_mu = 0;   /* bit 0 = locked, bits 1..31 = waiter count (x2); tt_count_lock_acquire_slow */
 alignas(64) static uint32_t g_gdi_excl = 0; /* 1 while exclusive gdi_lock() is active/draining readers, 2: and readers sleep on it */
-static uint32_t g_gdi_late = 0;   /* threads that slept for the lock and found it taken again: new gdi_lock() calls let them go first */
-static uint32_t g_gdi_stripe_next = 0;   /* in the cache line every gdi_lock() has anyway */
+alignas(64) static uint32_t g_gdi_late = 0; /* threads that slept for the lock and found it taken again: new gdi_lock() calls let them go first */
+static uint32_t g_gdi_late_from, g_gdi_late_end, g_gdi_late_len;   /* the last round; approximate, only the speed depends on it */
+alignas(64) static uint32_t g_gdi_stripe_next = 0;   /* isolated read-mostly count of stripes ever handed out */
 struct alignas(64) gdi_reader_stripe {
     uint32_t in_use;   /* readers inside, and stripe_waited */
     int32_t  live_delta;
@@ -56,7 +57,6 @@ static inline __attribute__((always_inline)) void gdi_stripe_leave(int s)
  * race: with many threads nobody would draw between two wake-ups. With enough of them somebody has always waited that long,
  * so after each such round the lock is open for everyone for open_factor times as long: it costs a ninth of the time at most. */
 static const uint32_t late_us = 100, open_factor = 8;
-static uint32_t g_gdi_late_from, g_gdi_late_end, g_gdi_late_len;   /* the last round; approximate, only the speed depends on it */
 static uint32_t gdi_us(void)
 {
     struct timespec t;
@@ -113,44 +113,23 @@ static WINAPI __attribute__((noinline, cold)) void gdi_let_late_first(void)
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked--;
 }
+extern WINAPI void tt_count_lock_acquire_slow(uint32_t *l, int max_spin);   /* sync.cpp */
 static WINAPI __attribute__((noinline, cold)) void gdi_lock_slow(void)
 {
-    for (int i = 0; i < 200; i++) {
-        __builtin_ia32_pause();
-        uint32_t z = 0;
-        if (__atomic_load_n(&g_gdi_mu, __ATOMIC_RELAXED) == 0u &&
-            __atomic_compare_exchange_n(&g_gdi_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-            return;
-    }
-    uint32_t since = 0;
-    bool late = false;
-    while (__atomic_exchange_n(&g_gdi_mu, 2u, __ATOMIC_ACQUIRE) != 0u) {
-        if (!since) since = gdi_wait_start();
-        else if (!late && gdi_is_late(since)) { gdi_late_enter(); late = true; }
-        tt_ns_blocked++;
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (!late && __builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
-            tt_ns_blocked--;
-            tt_nosuspend_leave(); tt_nosuspend_enter();
-            continue;
-        }
-        tt_futex_wait(&g_gdi_mu, 2u, nullptr);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        tt_ns_blocked--;
-    }
-    if (late) gdi_late_leave();
+    tt_count_lock_acquire_slow(&g_gdi_mu, 200);
 }
 /* Both words are free before anybody is woken. Bug: the readers were woken first and took this thread's CPU while it still had
  * g_gdi_mu: next to 60 threads that measure text four that draw got 70 calls through in 0.35 s, one waited for 120 ms */
 static WINAPI __attribute__((noinline, cold)) void gdi_wake(uint32_t readers, uint32_t writers)
 {
-    if (writers == 2u) tt_futex_wake(&g_gdi_mu, INT_MAX);
+    if (writers != 0u) tt_futex_wake(&g_gdi_mu, 1);
     if (readers == 2u) tt_futex_wake(&g_gdi_excl, INT_MAX);
 }
 static inline __attribute__((always_inline)) void gdi_release(void)
 {
-    uint32_t readers = __atomic_exchange_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE), writers = __atomic_exchange_n(&g_gdi_mu, 0u, __ATOMIC_RELEASE);
-    if (__builtin_expect((readers | writers) > 1u, 0)) gdi_wake(readers, writers);
+    uint32_t readers = __atomic_exchange_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE);
+    uint32_t writers = __atomic_sub_fetch(&g_gdi_mu, 1u, __ATOMIC_RELEASE);
+    if (__builtin_expect((readers > 1u) | (writers != 0u), 0)) gdi_wake(readers, writers);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
 }
 WINAPI TT_NOSP void tt_gdi::gdi_lock_ms(void)
@@ -179,8 +158,11 @@ static WINAPI __attribute__((noinline, cold)) void gdi_nosuspend_leave_slow_ms(v
 static inline __attribute__((always_inline)) void gdi_nosuspend_leave_ms(void)
 {
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
-        gdi_nosuspend_leave_slow_ms();
+    if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0))
+            gdi_nosuspend_leave_slow_ms();
+    }
 }
 WINAPI TT_NOSP void tt_gdi::gdi_unlock_ms(void)
 {
