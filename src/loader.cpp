@@ -25,6 +25,7 @@
 #include "util/x64_thunk.h"
 #include "util/win_id.h"
 #include "util/code_ptr.h"
+#include "util/diag_ring.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -9377,63 +9378,31 @@ struct diag_fail_rec {
     uintptr_t caller;
     char msg[96];
 };
-struct diag_fail_ring {
-    uint32_t tid;
-    volatile sig_atomic_t writing;
-    uint32_t seq;
-    diag_fail_rec ent[32];
-};
-static diag_fail_ring diag_fail_slots[DIAG_SLOT_MAX];
-static uint32_t diag_fail_next;
-static __thread int diag_fail_slot = -1;
-static diag_fail_ring *diag_fail_cur()
-{
-    if (diag_fail_slot >= 0) return &diag_fail_slots[diag_fail_slot];
-    return nullptr;
-}
-static diag_fail_ring *diag_fail_claim()
-{
-    if (__builtin_expect(diag_fail_slot >= 0, 1)) return &diag_fail_slots[diag_fail_slot];
-    if (diag_fail_slot == -2) return nullptr;
-    uint32_t idx = __atomic_load_n(&diag_fail_next, __ATOMIC_RELAXED);
-    if (idx < DIAG_SLOT_MAX) idx = __atomic_fetch_add(&diag_fail_next, 1u, __ATOMIC_RELAXED);
-    if (idx < DIAG_SLOT_MAX) {
-        diag_fail_ring *r = &diag_fail_slots[idx];
-        __atomic_store_n(&r->tid, (uint32_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
-        diag_fail_slot = (int)idx;
-        return r;
-    }
-    diag_fail_slot = -2;
-    return nullptr;
-}
+using diag_fail_table = tt::DiagRing<diag_fail_rec, 32, DIAG_SLOT_MAX>;
+using diag_fail_ring = diag_fail_table::Slot;
+static diag_fail_table diag_fail_slots;
 
 WINAPI __attribute__((noinline, cold))
 void tt_diag_note_fail_slow(const char *kind, const char *detail, uint32_t status, const void *caller)
 {
     if (__builtin_expect(!tt_debug, 1)) return;
-    diag_fail_ring *r = diag_fail_claim();
-    if (!r) return;
-    uint32_t seq = r->seq;
-    diag_fail_rec &e = r->ent[seq & 31u];
-    __atomic_store_n(&r->writing, 1, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    e.seq = seq;
-    e.status = status;
-    e.caller = (uintptr_t)caller;
-    size_t p = 0;
-    if (kind && *kind) {
-        p = relay_append_str(e.msg, sizeof e.msg, p, kind);
-        p = relay_append_str(e.msg, sizeof e.msg, p, ":");
-    }
-    if (detail && *detail) {
-        for (const char *s = detail; *s && p + 1 < sizeof e.msg; s++) {
-            unsigned char ch = (unsigned char)*s;
-            e.msg[p++] = (ch >= 0x20 && ch != 0x7f) ? (char)ch : ' ';
+    diag_fail_slots.record([&](diag_fail_rec &e, uint32_t seq) {
+        e.seq = seq;
+        e.status = status;
+        e.caller = (uintptr_t)caller;
+        size_t p = 0;
+        if (kind && *kind) {
+            p = relay_append_str(e.msg, sizeof e.msg, p, kind);
+            p = relay_append_str(e.msg, sizeof e.msg, p, ":");
         }
-    }
-    e.msg[p] = '\0';
-    __atomic_store_n(&r->seq, seq + 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&r->writing, 0, __ATOMIC_RELEASE);
+        if (detail && *detail) {
+            for (const char *s = detail; *s && p + 1 < sizeof e.msg; s++) {
+                unsigned char ch = (unsigned char)*s;
+                e.msg[p++] = (ch >= 0x20 && ch != 0x7f) ? (char)ch : ' ';
+            }
+        }
+        e.msg[p] = '\0';
+    });
 }
 /* Deduplicated flight-recorder entry for repeated cached GetProcAddress misses under TITANIA_DEBUG=1:
  * skips re-recording the exact same (caller, tag) while it is still present in the 32-slot ring,
@@ -9442,7 +9411,7 @@ WINAPI __attribute__((noinline, cold))
 void tt_diag_note_gpa_miss_slow(const char *mod_name, const char *sym_name, uint16_t ord, const void *tag, uint32_t err, const void *caller)
 {
     if (__builtin_expect(!tt_debug, 1) || tt_code_is_titania(caller)) return;
-    diag_fail_ring *r = diag_fail_claim();
+    diag_fail_ring *r = diag_fail_slots.claim();
     if (!r) return;
     struct GpaDedup { const void *caller, *tag; uint32_t seq; };
     static __thread GpaDedup dedup[4];
@@ -9553,19 +9522,16 @@ static void diag_write_sc_rec(int fd, uint32_t log_tid, char *line, size_t cap, 
 void tt_diag_dump_flight_recorder(const char *reason)
 {
     if (__builtin_expect(!tt_debug, 1)) return;
-    const diag_fail_ring *cur_f = diag_fail_cur();
-    uint32_t f_total = cur_f ? cur_f->seq : 0;
-    uint32_t f_n = f_total < 32u ? f_total : 32u;
-    if (cur_f && cur_f->writing && f_n == 32u) f_n = 31u;
-    uint32_t f_start = f_total - f_n;
+    uint32_t f_start = 0, f_n = 0;
+    const diag_fail_rec *f_ent = diag_fail_slots.peek_cur(&f_start, &f_n);
 
     uint32_t s_start = 0, s_n = 0;
     const tt_diag_sc_rec *s_ent = tt_diag_syscall_ring_peek(&s_start, &s_n);
 
     uint32_t tid = (uint32_t)syscall(SYS_gettid);
     uint32_t ns_slots = tt_diag_syscall_slot_count();
-    uint32_t nf_slots = __atomic_load_n(&diag_fail_next, __ATOMIC_ACQUIRE);
-    if (nf_slots > DIAG_SLOT_MAX) nf_slots = DIAG_SLOT_MAX;
+    uint32_t nf_slots = diag_fail_slots.slot_count();
+    int cur_f_slot = diag_fail_slots.cur_slot();
 
     bool has_other = false;
     for (uint32_t i = 0; !has_other && i < ns_slots; i++) {
@@ -9576,8 +9542,8 @@ void tt_diag_dump_flight_recorder(const char *reason)
         if (sc && otid != tid) has_other = true;
     }
     for (uint32_t i = 0; !has_other && i < nf_slots; i++) {
-        if ((int)i == diag_fail_slot) continue;
-        const diag_fail_ring *r = &diag_fail_slots[i];
+        if ((int)i == cur_f_slot) continue;
+        const diag_fail_ring *r = &diag_fail_slots.slot(i);
         uint32_t otid = __atomic_load_n(&r->tid, __ATOMIC_ACQUIRE);
         if (otid && otid != tid && !__atomic_load_n(&r->writing, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE))
@@ -9600,7 +9566,7 @@ void tt_diag_dump_flight_recorder(const char *reason)
     relay_write_line(fd, tid, line, p);
 
     for (uint32_t i = 0; i < f_n; i++)
-        diag_write_fail_rec(fd, tid, line, sizeof line, "  fr-fail #", cur_f->ent[(f_start + i) & 31u]);
+        diag_write_fail_rec(fd, tid, line, sizeof line, "  fr-fail #", f_ent[(f_start + i) & 31u]);
     for (uint32_t i = 0; i < s_n; i++)
         diag_write_sc_rec(fd, tid, line, sizeof line, "  fr-sys #", s_ent[(s_start + i) & 63u]);
 
@@ -9651,8 +9617,8 @@ void tt_diag_dump_flight_recorder(const char *reason)
         o.sc = tt_diag_syscall_slot_peek(i, &o.tid, &o.s_start, &o.s_n, &o.s_total, &o.s_writing, &o.s_seq);
         if (!o.sc || o.tid == tid) continue;
         for (uint32_t fi = 0; fi < nf_slots; fi++) {
-            if ((int)fi == diag_fail_slot) continue;
-            const diag_fail_ring *r = &diag_fail_slots[fi];
+            if ((int)fi == cur_f_slot) continue;
+            const diag_fail_ring *r = &diag_fail_slots.slot(fi);
             if (__atomic_load_n(&r->tid, __ATOMIC_ACQUIRE) != o.tid) continue;
             fail_dumped[fi >> 6] |= 1ull << (fi & 63u);
             if (!__atomic_load_n(&r->writing, __ATOMIC_ACQUIRE)) {
@@ -9679,8 +9645,8 @@ void tt_diag_dump_flight_recorder(const char *reason)
     };
     for (int pass = 0; pass < 2; pass++) {
         for (uint32_t i = 0; i < nf_slots; i++) {
-            if ((int)i == diag_fail_slot || (fail_dumped[i >> 6] & (1ull << (i & 63u)))) continue;
-            const diag_fail_ring *r = &diag_fail_slots[i];
+            if ((int)i == cur_f_slot || (fail_dumped[i >> 6] & (1ull << (i & 63u)))) continue;
+            const diag_fail_ring *r = &diag_fail_slots.slot(i);
             uint32_t otid = __atomic_load_n(&r->tid, __ATOMIC_ACQUIRE);
             if (!otid || otid == tid || __atomic_load_n(&r->writing, __ATOMIC_ACQUIRE)) continue;
             uint32_t total = __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE);

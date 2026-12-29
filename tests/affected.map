@@ -21182,3 +21182,9 @@ tests/test_h33_p2_dmusic_wicm_1440.c  ^test_h33_p2_dmusic_wicm_1440\b
 src/p3_nobuiltin_a.cpp                ^test_p3_bcp_uisat_1440\b
 src/ui_satellites.cpp                 ^test_p3_bcp_uisat_1440\b
 tests/test_p3_bcp_uisat_1440.c        ^test_p3_bcp_uisat_1440\b
+
+# test_p3_unify_diagring_1440: H33-UNIFY-12 #1 (tt::DiagRing unification across loader.cpp & syscall.cpp)
+src/util/diag_ring.h                 ^test_p3_unify_diagring_1440\b
+src/loader.cpp                       ^test_p3_unify_diagring_1440\b
+src/syscall.cpp                      ^test_p3_unify_diagring_1440\b
+tests/test_p3_unify_diagring_1440.c  ^test_p3_unify_diagring_1440\b
