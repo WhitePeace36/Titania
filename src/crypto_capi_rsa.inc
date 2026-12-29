@@ -83,7 +83,7 @@ std::vector<BYTE> bn_le(EVP_PKEY *k, const char *name, size_t width)
     return v;
 }
 DWORD rsa_bits(EVP_PKEY *k) { return k ? (((DWORD)EVP_PKEY_get_bits(k) + 7u) & ~7u) : 0; }
-DWORD rsa_pubexp(EVP_PKEY *k) { BIGNUM *e = nullptr; DWORD v = 0; if (EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_RSA_E, &e)) { v = (DWORD)BN_get_word(e); BN_free(e); } return v; }
+TT_NOSP DWORD rsa_pubexp(EVP_PKEY *k) { BIGNUM *e = nullptr; DWORD v = 0; if (EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_RSA_E, &e)) { v = (DWORD)BN_get_word(e); BN_free(e); } return v; }
 std::vector<BYTE> blob_header(BYTE type, DWORD algid, DWORD magic, DWORD bits, DWORD exp)
 {
     std::vector<BYTE> b(20);
@@ -129,7 +129,7 @@ capi_key *rsa_key(EVP_PKEY *pk, DWORD algid, DWORD flags, capi_prov *p)
     k->is_dss = p && p->is_dss;
     return capi_reg(k);
 }
-bool has_private(EVP_PKEY *k)
+TT_NOSP bool has_private(EVP_PKEY *k)
 {
     BIGNUM *d = nullptr;
     bool r = EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_RSA_D, &d) == 1 ||
@@ -553,8 +553,8 @@ EVP_PKEY *rsa_from_pubkeyblob(const BYTE *d, size_t n)
     BYTE E[4] = { (BYTE)(exp >> 24), (BYTE)(exp >> 16), (BYTE)(exp >> 8), (BYTE)exp };
     return rsa_from(E, 4, N.data(), (ULONG)ml, nullptr, 0, nullptr, 0);
 }
-bool capi_is_prov(ULONG_PTR h) { return (bool)as_prov(h); }
-EVP_PKEY *capi_prov_key(ULONG_PTR h, DWORD spec, bool *exportable)
+TT_NOSP bool capi_is_prov(ULONG_PTR h) { return (bool)as_prov(h); }
+TT_NOSP EVP_PKEY *capi_prov_key(ULONG_PTR h, DWORD spec, bool *exportable)
 {
     auto p = as_prov(h);
     if (!p || (spec != 1 && spec != 2)) return nullptr;
@@ -563,7 +563,7 @@ EVP_PKEY *capi_prov_key(ULONG_PTR h, DWORD spec, bool *exportable)
     if (exportable) *exportable = p->keys[spec] && p->exportable[spec];
     return p->keys[spec];
 }
-EVP_PKEY *capi_key_pkey(ULONG_PTR h, bool *exportable)
+TT_NOSP EVP_PKEY *capi_key_pkey(ULONG_PTR h, bool *exportable)
 {
     auto k = as_ckey(h);
     if (!k) return nullptr;
@@ -573,7 +573,7 @@ EVP_PKEY *capi_key_pkey(ULONG_PTR h, bool *exportable)
     if (exportable) *exportable = k->flags & CRYPT_EXPORTABLE_;
     return k->pk;
 }
-bool capi_import_pkey(ULONG_PTR h, EVP_PKEY *k, DWORD spec, bool exportable, DWORD *err)
+TT_NOSP bool capi_import_pkey(ULONG_PTR h, EVP_PKEY *k, DWORD spec, bool exportable, DWORD *err)
 {
     auto p = as_prov(h);
     if (!p) { *err = ERROR_INVALID_HANDLE; return false; }
@@ -723,7 +723,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
     tt_set_last_error(0);
     return TRUE;
 }
-static WINAPI BOOL tt_CryptAcquireContextW(ULONG_PTR *out, const WCHAR *cont, const WCHAR *prov, DWORD type, DWORD flags)
+static WINAPI __attribute__((noinline)) BOOL crypt_acquire_context_w_ms(ULONG_PTR *out, const WCHAR *cont, const WCHAR *prov, DWORD type, DWORD flags)
 {
     std::string c, pn;
     if (cont) {
@@ -742,7 +742,11 @@ static WINAPI BOOL tt_CryptAcquireContextW(ULONG_PTR *out, const WCHAR *cont, co
     }
     return acquire(out, cont ? &c : nullptr, prov ? &pn : nullptr, type, flags);
 }
-static WINAPI BOOL tt_CryptAcquireContextA(ULONG_PTR *out, const char *cont, const char *prov, DWORD type, DWORD flags)
+static WINAPI TT_NOSP BOOL tt_CryptAcquireContextW(ULONG_PTR *out, const WCHAR *cont, const WCHAR *prov, DWORD type, DWORD flags)
+{
+    return crypt_acquire_context_w_ms(out, cont, prov, type, flags);
+}
+static WINAPI __attribute__((noinline)) BOOL crypt_acquire_context_a_ms(ULONG_PTR *out, const char *cont, const char *prov, DWORD type, DWORD flags)
 {
     std::string c, pn;
     if (cont) {
@@ -763,9 +767,14 @@ static WINAPI BOOL tt_CryptAcquireContextA(ULONG_PTR *out, const char *cont, con
     }
     return acquire(out, cont ? &c : nullptr, prov ? &pn : nullptr, type, flags);
 }
-static WINAPI BOOL tt_CryptReleaseContext(ULONG_PTR h, DWORD flags)
+static WINAPI TT_NOSP BOOL tt_CryptAcquireContextA(ULONG_PTR *out, const char *cont, const char *prov, DWORD type, DWORD flags)
+{
+    return crypt_acquire_context_a_ms(out, cont, prov, type, flags);
+}
+static WINAPI TT_NOSP BOOL tt_CryptReleaseContext(ULONG_PTR h, DWORD flags)
 {
     /* flags are an error, but the context is released all the same (Windows) */
+    if (!h) return fail(ERROR_INVALID_PARAMETER);
     if (!capi_release_prov(h, ERROR_INVALID_PARAMETER)) return FALSE;
     return flags ? fail(NTE_BAD_FLAGS) : TRUE;
 }
@@ -785,11 +794,11 @@ const alg_row algs[] = {
 };
 thread_local size_t enum_alg_pos, enum_cont_pos;
 }
-static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWORD *len, DWORD flags)
+static WINAPI __attribute__((noinline)) BOOL crypt_get_prov_param_ms(ULONG_PTR h, DWORD param, BYTE *out, DWORD *len, DWORD flags)
 {
     auto p = as_prov(h);
     if (!p) return fail(ERROR_INVALID_PARAMETER);
-    if (!len || !tt_mem_writable(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
+    if (!capi_probe_writable_ptr(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
     auto put = [&](const void *v, DWORD n) { return put_param(v, n, out, len); };
     switch (param) {
     case 4: return put(p->name.c_str(), (DWORD)p->name.size() + 1);                               /* PP_NAME */
@@ -909,11 +918,15 @@ static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWO
     default: return sym_CryptGetProvParam(h, param, out, len, flags);
     }
 }
+static WINAPI TT_NOSP BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWORD *len, DWORD flags)
+{
+    if (!h || !len) return fail(ERROR_INVALID_PARAMETER);
+    return crypt_get_prov_param_ms(h, param, out, len, flags);
+}
 /* CryptSetProvParam: PP_CLIENT_HWND works without a handle; PINs, security descriptors and UI
  * prompts are accepted (no smart cards, no UI); PP_DELETEKEY removes the container's key pairs */
-static WINAPI BOOL tt_CryptSetProvParam(ULONG_PTR h, DWORD param, const BYTE *data, DWORD flags)
+static WINAPI __attribute__((noinline)) BOOL crypt_set_prov_param_ms(ULONG_PTR h, DWORD param, const BYTE *data, DWORD flags)
 {
-    if (param == 1 /* PP_CLIENT_HWND */) return TRUE;
     auto p = as_prov(h);
     if (!p) return fail(ERROR_INVALID_PARAMETER);
     switch (param) {
@@ -931,13 +944,19 @@ static WINAPI BOOL tt_CryptSetProvParam(ULONG_PTR h, DWORD param, const BYTE *da
     default: return fail(NTE_BAD_TYPE);
     }
 }
+static WINAPI TT_NOSP BOOL tt_CryptSetProvParam(ULONG_PTR h, DWORD param, const BYTE *data, DWORD flags)
+{
+    if (param == 1 /* PP_CLIENT_HWND */) return TRUE;
+    if (!h) return fail(ERROR_INVALID_PARAMETER);
+    return crypt_set_prov_param_ms(h, param, data, flags);
+}
 
 /* ---- keys ---- */
-static WINAPI BOOL tt_CryptGenKey(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
+static WINAPI __attribute__((noinline)) BOOL crypt_gen_key_ms(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
 {
     auto p = as_prov(h);
     if (!p) return fail(ERROR_INVALID_PARAMETER);
-    if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
+    if (!capi_probe_writable_ptr(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     if (p->is_dss) {
         if (a == AT_SIGNATURE_ || a == CALG_DSS_SIGN_) {
             ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
@@ -1011,13 +1030,15 @@ static WINAPI BOOL tt_CryptGenKey(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
     memcpy(out, &kh, sizeof kh);
     return TRUE;
 }
-static WINAPI BOOL tt_CryptGetUserKey(ULONG_PTR h, DWORD spec, ULONG_PTR *out)
+static WINAPI TT_NOSP BOOL tt_CryptGenKey(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
+{
+    if (!h || !out) return fail(ERROR_INVALID_PARAMETER);
+    return crypt_gen_key_ms(h, a, f, out);
+}
+static WINAPI __attribute__((noinline)) BOOL crypt_get_user_key_ms(ULONG_PTR h, DWORD spec, ULONG_PTR *out)
 {
     auto p = as_prov(h);
-    if (out && !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
-    if (out) *out = 0;
     if (!p) return fail(ERROR_INVALID_PARAMETER);
-    if (!out) return fail(ERROR_INVALID_PARAMETER);
     if (spec != AT_KEYEXCHANGE_ && spec != AT_SIGNATURE_) return fail(NTE_BAD_KEY);
     EVP_PKEY *pk = nullptr;
     bool exp = false;
@@ -1037,25 +1058,40 @@ static WINAPI BOOL tt_CryptGetUserKey(ULONG_PTR h, DWORD spec, ULONG_PTR *out)
     EVP_PKEY_free(pk);
     return TRUE;
 }
-static WINAPI BOOL tt_CryptDuplicateKey(ULONG_PTR kk, DWORD *res, DWORD flags, ULONG_PTR *out)
+static WINAPI TT_NOSP BOOL tt_CryptGetUserKey(ULONG_PTR h, DWORD spec, ULONG_PTR *out)
 {
-    if (out && tt_mem_writable(out, sizeof *out)) *out = 0;
+    if (out) {
+        if (!capi_probe_writable_ptr(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
+        *out = 0;
+    }
+    if (!h || !out) return fail(ERROR_INVALID_PARAMETER);
+    return crypt_get_user_key_ms(h, spec, out);
+}
+static WINAPI __attribute__((noinline)) BOOL crypt_duplicate_key_ms(ULONG_PTR kk, ULONG_PTR *out)
+{
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (res || flags) return fail(ERROR_INVALID_PARAMETER);
-    if (!out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
     capi_key *n = k->clone();
     if (!n) return fail(ERROR_NOT_ENOUGH_MEMORY);
     *out = (ULONG_PTR)capi_reg(n);
     return TRUE;
 }
-static WINAPI BOOL tt_CryptDestroyKey(ULONG_PTR k) { return sym_CryptDestroyKey(k); }
-static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, ULONG_PTR pub, DWORD flags, ULONG_PTR *out)
+static WINAPI TT_NOSP BOOL tt_CryptDuplicateKey(ULONG_PTR kk, DWORD *res, DWORD flags, ULONG_PTR *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
-    *out = 0;
+    bool out_ok = out && capi_probe_writable_ptr(out, sizeof *out);
+    if (out_ok) *out = 0;
+    if (!kk || res || flags || !out_ok) return fail(ERROR_INVALID_PARAMETER);
+    return crypt_duplicate_key_ms(kk, out);
+}
+static WINAPI TT_NOSP BOOL tt_CryptDestroyKey(ULONG_PTR k)
+{
+    if (!k) return fail(ERROR_INVALID_PARAMETER);
+    return sym_CryptDestroyKey(k);
+}
+static WINAPI __attribute__((noinline)) BOOL crypt_import_key_ms(ULONG_PTR h, const BYTE *data, DWORD len, ULONG_PTR pub, DWORD flags, ULONG_PTR *out)
+{
     auto p = as_prov(h);
-    if (!p || !data) return fail(ERROR_INVALID_PARAMETER);
+    if (!p) return fail(ERROR_INVALID_PARAMETER);
     if (len < 8) return fail(NTE_BAD_DATA_);
     if (!tt_mem_readable(data, len)) return fail(ERROR_INVALID_PARAMETER);
     if (data[1] != 2 && data[1] != 3) return fail(NTE_BAD_VER__);
@@ -1199,11 +1235,18 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
     default: return sym_CryptImportKey(h, data, len, pub, flags, out);
     }
 }
-static WINAPI BOOL tt_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD type, DWORD flags, BYTE *d, DWORD *l)
+static WINAPI TT_NOSP BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, ULONG_PTR pub, DWORD flags, ULONG_PTR *out)
+{
+    if (!capi_probe_writable_ptr(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
+    *out = 0;
+    if (!h || !data) return fail(ERROR_INVALID_PARAMETER);
+    return crypt_import_key_ms(h, data, len, pub, flags, out);
+}
+static WINAPI __attribute__((noinline)) BOOL crypt_export_key_ms(ULONG_PTR kk, ULONG_PTR e, DWORD type, DWORD flags, BYTE *d, DWORD *l)
 {
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
+    if (!capi_probe_writable_ptr(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (e && !as_ckey(e)) return fail(ERROR_INVALID_PARAMETER);
     if (!k->raw_rsa_priv_blob.empty()) {
         if (type == 6 /* PUBLICKEYBLOB */) {
@@ -1265,11 +1308,16 @@ static WINAPI BOOL tt_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD type, DWOR
     }
     return sym_CryptExportKey(kk, e, type, flags, d, l);
 }
-static WINAPI BOOL tt_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWORD *l, DWORD f)
+static WINAPI TT_NOSP BOOL tt_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD type, DWORD flags, BYTE *d, DWORD *l)
+{
+    if (!kk || !l) return fail(ERROR_INVALID_PARAMETER);
+    return crypt_export_key_ms(kk, e, type, flags, d, l);
+}
+static WINAPI __attribute__((noinline)) BOOL crypt_get_key_param_ms(ULONG_PTR kk, DWORD param, BYTE *d, DWORD *l, DWORD f)
 {
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
+    if (!capi_probe_writable_ptr(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (f) return fail(NTE_BAD_FLAGS);
     capi_pk_pin pk(k.get());
     if (!pk && k->raw_rsa_priv_blob.empty()) return sym_CryptGetKeyParam(kk, param, d, l, f);
@@ -1297,12 +1345,17 @@ static WINAPI BOOL tt_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWORD
     }
     return put_param(&v, 4, d, l);
 }
-static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l, DWORD bl)
+static WINAPI TT_NOSP BOOL tt_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWORD *l, DWORD f)
+{
+    if (!kk || !l) return fail(ERROR_INVALID_PARAMETER);
+    return crypt_get_key_param_ms(kk, param, d, l, f);
+}
+static WINAPI __attribute__((noinline)) BOOL crypt_encrypt_ms(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l, DWORD bl)
 {
     auto k = as_ckey(kk);
     capi_pk_pin pk(k.get());
     if (!k || !pk) { k = capi_ref<capi_key>(); return sym_CryptEncrypt(kk, hh, fin, f, d, l, bl); }   /* (its own reference: an access violation would leak this one) */
-    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
+    if (!capi_probe_writable_ptr(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (f & ~0x40u /* CRYPT_OAEP */) return fail(NTE_BAD_FLAGS);
     if (k->algid != CALG_RSA_KEYX_) return fail(NTE_BAD_KEY);
     if (!fin) return fail(NTE_BAD_DATA_);
@@ -1328,12 +1381,17 @@ static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
     memcpy(d, r.data(), r.size()); *l = (DWORD)r.size();
     return TRUE;
 }
-static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l)
+static WINAPI TT_NOSP BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l, DWORD bl)
+{
+    if (!kk) return fail(ERROR_INVALID_PARAMETER);
+    return crypt_encrypt_ms(kk, hh, fin, f, d, l, bl);
+}
+static WINAPI __attribute__((noinline)) BOOL crypt_decrypt_ms(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l)
 {
     auto k = as_ckey(kk);
     capi_pk_pin pk(k.get());
     if (!k || !pk) { k = capi_ref<capi_key>(); return sym_CryptDecrypt(kk, hh, fin, f, d, l); }   /* (its own reference: an access violation would leak this one) */
-    if (!l || !tt_mem_writable(l, sizeof *l) || !d) return fail(ERROR_INVALID_PARAMETER);
+    if (!d || !capi_probe_writable_ptr(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (f & ~0x40u /* CRYPT_OAEP */) return fail(NTE_BAD_FLAGS);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
@@ -1356,13 +1414,18 @@ static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
     if (hh && (!capi_start(h.get()) || !capi_hash_update(h.get(), d, out.size()))) return fail(NTE_BAD_HASH);
     return TRUE;
 }
+static WINAPI TT_NOSP BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f, BYTE *d, DWORD *l)
+{
+    if (!kk) return fail(ERROR_INVALID_PARAMETER);
+    return crypt_decrypt_ms(kk, hh, fin, f, d, l);
+}
 
 /* ---- signatures ---- */
-static BOOL sign_hash(ULONG_PTR hh, DWORD spec, DWORD flags, BYTE *sig, DWORD *l)
+static WINAPI __attribute__((noinline)) BOOL sign_hash(ULONG_PTR hh, DWORD spec, DWORD flags, BYTE *sig, DWORD *l)
 {
     auto h = as_chash(hh);
     if (!h) return fail(ERROR_INVALID_PARAMETER);
-    if (!l || !tt_mem_writable(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
+    if (!capi_probe_writable_ptr(l, sizeof *l)) return fail(ERROR_INVALID_PARAMETER);
     if (flags & ~(0x1 /* CRYPT_NOHASHOID */ | 0x4 /* CRYPT_X931_FORMAT */)) return fail(NTE_BAD_FLAGS);
     if (spec != AT_KEYEXCHANGE_ && spec != AT_SIGNATURE_) return fail(NTE_BAD_ALGID);
     capi_prov *p = h->prov;
@@ -1415,9 +1478,9 @@ static BOOL sign_hash(ULONG_PTR hh, DWORD spec, DWORD flags, BYTE *sig, DWORD *l
     memcpy(sig, r.data(), sl); *l = (DWORD)sl;
     return TRUE;
 }
-static WINAPI BOOL tt_CryptSignHashW(ULONG_PTR h, DWORD spec, const WCHAR *desc, DWORD flags, BYTE *sig, DWORD *l) { (void)desc; return sign_hash(h, spec, flags, sig, l); }
-static WINAPI BOOL tt_CryptSignHashA(ULONG_PTR h, DWORD spec, const char *desc, DWORD flags, BYTE *sig, DWORD *l) { (void)desc; return sign_hash(h, spec, flags, sig, l); }
-static BOOL verify_sig(ULONG_PTR hh, const BYTE *sig, DWORD n, ULONG_PTR kk, DWORD flags)
+static WINAPI TT_NOSP BOOL tt_CryptSignHashW(ULONG_PTR h, DWORD spec, const WCHAR *desc, DWORD flags, BYTE *sig, DWORD *l) { (void)desc; return sign_hash(h, spec, flags, sig, l); }
+static WINAPI TT_NOSP BOOL tt_CryptSignHashA(ULONG_PTR h, DWORD spec, const char *desc, DWORD flags, BYTE *sig, DWORD *l) { (void)desc; return sign_hash(h, spec, flags, sig, l); }
+static WINAPI __attribute__((noinline)) BOOL verify_sig(ULONG_PTR hh, const BYTE *sig, DWORD n, ULONG_PTR kk, DWORD flags)
 {
     auto h = as_chash(hh);
     if (!h) return fail(ERROR_INVALID_PARAMETER);
@@ -1468,5 +1531,5 @@ static BOOL verify_sig(ULONG_PTR hh, const BYTE *sig, DWORD n, ULONG_PTR kk, DWO
     if (!ok) ok = try_verify(NULL, h->h.value, h->h.vlen);
     return ok ? TRUE : fail(NTE_BAD_SIGNATURE__);
 }
-static WINAPI BOOL tt_CryptVerifySignatureW(ULONG_PTR h, const BYTE *sig, DWORD n, ULONG_PTR k, const WCHAR *desc, DWORD flags) { (void)desc; return verify_sig(h, sig, n, k, flags); }
-static WINAPI BOOL tt_CryptVerifySignatureA(ULONG_PTR h, const BYTE *sig, DWORD n, ULONG_PTR k, const char *desc, DWORD flags) { (void)desc; return verify_sig(h, sig, n, k, flags); }
+static WINAPI TT_NOSP BOOL tt_CryptVerifySignatureW(ULONG_PTR h, const BYTE *sig, DWORD n, ULONG_PTR k, const WCHAR *desc, DWORD flags) { (void)desc; return verify_sig(h, sig, n, k, flags); }
+static WINAPI TT_NOSP BOOL tt_CryptVerifySignatureA(ULONG_PTR h, const BYTE *sig, DWORD n, ULONG_PTR k, const char *desc, DWORD flags) { (void)desc; return verify_sig(h, sig, n, k, flags); }
