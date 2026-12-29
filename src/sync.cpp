@@ -1560,7 +1560,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             if (!nh) drop_o();
         } else {
             if (!nh) nh = handle_alloc_flags_access(o, flags, want, pinned);
-            if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+            if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); } /* handle_alloc_elsewhere already dropped reserved o->handles pin */
             if (!tt_poke_copy(dst, &nh, sizeof nh)) {
                 tt_handle_close_if_force(nh, out_hold.get());
                 return fail(ERROR_NOACCESS);
@@ -1576,7 +1576,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
         tt::Ref hold(o);   /* keep o alive across tt_hbroker_put even if tmp is closed concurrently (e.g. WSACleanup) */
         HANDLE tmp = handle_alloc_flags_access(o, 0, want, pinned);
-        if (!tmp) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        if (!tmp) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); } /* handle_alloc_elsewhere already dropped reserved o->handles pin */
         if (o->type == TT_OBJ_FILE && o->u.file.sock) {
             extern void tt_sock_mark_shared(tt_object *o);
             tt_sock_mark_shared(o);
@@ -5439,38 +5439,77 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name
 }
 
 /* due: 100 ns units, negative = relative, positive = absolute UTC FILETIME; period in ms */
-static BOOL set_waitable_timer_impl(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume, bool has_wc)
+static WINAPI __attribute__((noinline)) void timer_sched_ms(tt_object *o) { timer_sched_locked(o); }
+static WINAPI __attribute__((noinline, cold)) void timer_clock_watch_ms(void) { timer_clock_watch(); }
+static WINAPI __attribute__((noinline, cold)) uint64_t timer_abs_left_ms(int64_t v) { return tt_timer_left_100ns(v); }
+static WINAPI __attribute__((noinline, cold)) bool timer_apc_setup_ms(tt_object *o, void *cb, void *arg)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
-    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
-    if (!handle_has_right(h, 0x2u /* TIMER_MODIFY_STATE */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
-    if (!due || period < 0) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
+    if (!cb) {
+        timer_apc_drop_locked(o);
+        return true;
+    }
+    timer_apc *k = (timer_apc *)o->u.timer.apc;
+    if (k) timer_apc_dequeue(k);
+    else if (!(k = (timer_apc *)calloc(1, sizeof *k))) return false;
+    k->fn = timer_apc_run;
+    k->call.fn = (void (WINAPI *)(void *, DWORD, DWORD))cb;
+    k->call.arg = arg;
+    o->u.timer.apc = k;
+    return true;
+}
+static WINAPI __attribute__((noinline, cold)) void timer_apc_thread_ms(tt_object *o, void *cb)
+{
+    if (cb) tt_thread_pin(tt_current());   /* the timer's APC goes to it for as long as the timer lives */
+    timer_set_apc_thread_locked(o, cb ? tt_current() : NULL);
+}
+static WINAPI __attribute__((noinline, cold)) void timer_due_recheck_ms(tt_object *o, int64_t due_ft)
+{
+    tt_timer_state *s = tt_tms(o);
+    s->due = tt_due_mono_ns(tt_timer_left_100ns(due_ft), mono_ns());
+    timer_sched_locked(o);
+}
+static WINAPI TT_NOSP BOOL set_waitable_timer_impl(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume, bool has_wc)
+{
+    DWORD rights = 0;
+    tt_object *o = tt_handle_get_ms(h, TT_OBJ_TIMER, &rights);
+    if (__builtin_expect(!o, 0)) return ms_bool_fail_nt((NTSTATUS)0xC0000008);
+    if (__builtin_expect(rights && !(rights & 0x2u /* TIMER_MODIFY_STATE */), 0)) {
+        oref_drop(o);
+        return ms_bool_fail_nt((NTSTATUS)0xC0000022);
+    }
+    if (__builtin_expect(!due || period < 0, 0)) {
+        oref_drop(o);
+        return ms_bool_fail_nt((NTSTATUS)0xC000000D);
+    }
     /* Win11 26100: high-res IRTimer rejects APC completion routines and resume/wake contexts. */
-    if (o->u.timer.is_ir_timer && (cb || resume || has_wc)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
+    if (__builtin_expect(o->u.timer.is_ir_timer && (cb || resume || has_wc), 0)) {
+        oref_drop(o);
+        return ms_bool_fail_nt((NTSTATUS)0xC000000D);
+    }
     /* saturating (bug, audit2 9.10: `now + (-*due) * 100` negated INT64_MIN and wrapped for due times past ~29 years
      * or a FILETIME past ~2630, so "never" fired at once); INT64_MAX: never due */
-    uint32_t seq = tt_clock_set_seq();
-    int64_t now = mono_ns();
+    uint32_t seq = __atomic_load_n(&clock_set_seq, __ATOMIC_SEQ_CST);
+    struct timespec ts;
+    ms_now(&ts);
+    int64_t now = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
     const LONGLONG v = *due;
-    const uint64_t left = tt_timer_left_100ns(v);
+    const uint64_t left = __builtin_expect(v <= 0, 1) ? (0 - (uint64_t)v) : timer_abs_left_ms(v);
     int64_t when = tt_due_mono_ns(left, now);
     /* a future absolute one: remembered as a FILETIME, a wall-clock set moves it. 0 and past ones are due now, as
      * relative ones (bug: 0 counted as absolute, so a "now, then every 16 ms" timer followed clock sets) */
     int64_t due_ft = v > 0 && left ? v : 0;
-    if (due_ft) timer_clock_watch();
-    timer_look(o.get());   /* due already: whoever waits for it has its expiry, though it is set again now */
-    tt_obj_lock(o.get());
-    if (!cb) timer_apc_drop_locked(o.get());
-    else {
-        timer_apc *k = (timer_apc *)o->u.timer.apc;
-        if (k) timer_apc_dequeue(k);
-        else if (!(k = (timer_apc *)calloc(1, sizeof *k))) { tt_obj_unlock(o.get()); tt_set_last_nt_error((NTSTATUS)0xC0000017); return FALSE; }
-        k->fn = timer_apc_run;
-        k->call.fn = (void (WINAPI *)(void *, DWORD, DWORD))cb; k->call.arg = arg;
-        o->u.timer.apc = k;
+    if (__builtin_expect(due_ft != 0, 0)) timer_clock_watch_ms();
+    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE), 0)) timer_look(o);   /* due already: whoever waits for it has its expiry, though it is set again now */
+    olock(o);
+    if (__builtin_expect(cb != NULL || o->u.timer.apc != NULL, 0)) {
+        if (!timer_apc_setup_ms(o, cb, arg)) {
+            ounlock(o);
+            oref_drop(o);
+            return ms_bool_fail_nt((NTSTATUS)0xC0000017);
+        }
     }
-    tt_shobj_lock(o.get());
-    tt_timer_state *s = tt_tms(o.get());
+    plock(o);
+    tt_timer_state *s = tt_tms(o);
     __atomic_store_n(&s->signaled, false, __ATOMIC_RELAXED);   /* setting a timer resets it */
     s->armed = true;
     s->gen++;
@@ -5478,29 +5517,27 @@ static BOOL set_waitable_timer_impl(HANDLE h, const LONGLONG *due, LONG period, 
     s->due_ft = due_ft;
     s->period = period;
     o->u.timer.period_ns = 0;
-    if (o->sh) o->sh->p->tm_period_ns = 0;
+    if (__builtin_expect(o->sh != NULL, 0)) o->sh->p->tm_period_ns = 0;
     o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
-    if (cb) tt_thread_pin(tt_current());   /* the timer's APC goes to it for as long as the timer lives */
-    timer_set_apc_thread_locked(o.get(), cb ? tt_current() : NULL);
-    timer_sched_locked(o.get());
-    if (due_ft && tt_clock_set_seq() != seq) {   /* set meanwhile: a handler may have missed it */
-        s->due = tt_due_mono_ns(tt_timer_left_100ns(due_ft), mono_ns());
-        timer_sched_locked(o.get());
-    }
-    tt_shobj_unlock(o.get());
-    tt_shobj_notify(o.get());   /* other processes' lists follow (tt_timer_sync) */
-    tt_obj_unlock(o.get());
+    if (__builtin_expect(cb != NULL || o->u.timer.apc_thread != NULL, 0)) timer_apc_thread_ms(o, cb);
+    timer_sched_ms(o);
+    if (__builtin_expect(due_ft != 0 && __atomic_load_n(&clock_set_seq, __ATOMIC_SEQ_CST) != seq, 0))
+        timer_due_recheck_ms(o, due_ft);
+    punlock(o);
+    if (__builtin_expect(o->sh != NULL, 0)) ms_page_notify(o);   /* other processes' lists follow (tt_timer_sync) */
+    ounlock(o);
+    oref_drop(o);
     tt_set_last_error(resume ? ERROR_NOT_SUPPORTED : 0);   /* Windows reports ERROR_SUCCESS; no wake from suspend: still TRUE */
     return TRUE;
 }
-static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume)
+static WINAPI TT_NOSP BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, BOOL resume)
 { return set_waitable_timer_impl(h, due, period, cb, arg, resume, false); }
-static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, void *wc, ULONG delay)
+static WINAPI TT_NOSP BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, void *wc, ULONG delay)
 {
     (void)delay;
-    if (wc) {
+    if (__builtin_expect(wc != NULL, 0)) {
         NTSTATUS pst = 0;
-        if (!tt_probe_read_range(wc, 8, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
+        if (!tt_probe_read_range(wc, 8, &pst)) return ms_bool_fail_nt(pst);
         ULONG ver = 0; DWORD fl = 0;
         memcpy(&ver, wc, sizeof ver);
         memcpy(&fl, (const uint8_t *)wc + 4, sizeof fl);
@@ -7398,7 +7435,7 @@ static DWORD tls_first_free(void)
     }
     return TLS_TOTAL;
 }
-static WINAPI DWORD tt_TlsAlloc(void)
+static WINAPI __attribute__((noinline)) DWORD tls_alloc_slow_ms(void)
 {
     pthread_mutex_lock(&tls_lock);
     if (DWORD i = tls_first_free(); i < TLS_TOTAL) {
@@ -7426,15 +7463,21 @@ static WINAPI DWORD tt_TlsAlloc(void)
     tt_set_last_error(ERROR_NO_MORE_ITEMS);
     return 0xFFFFFFFF;
 }
+static WINAPI TT_NOSP DWORD tt_TlsAlloc(void) { return tls_alloc_slow_ms(); }
 /* an index that is not allocated (out of range, freed already): ERROR_INVALID_PARAMETER */
-static WINAPI BOOL tt_TlsFree(DWORD i)
+static WINAPI __attribute__((noinline)) BOOL tls_free_slow_ms(DWORD i)
 {
     pthread_mutex_lock(&tls_lock);
-    bool ok = i < TLS_TOTAL && i != 16 && tls_bit_get(i);
+    bool ok = tls_bit_get(i);
     if (ok) tls_bit_set(i, false);
     pthread_mutex_unlock(&tls_lock);
     if (!ok) tt_set_last_error(ERROR_INVALID_PARAMETER);
     return ok;
+}
+static WINAPI TT_NOSP BOOL tt_TlsFree(DWORD i)
+{
+    if (__builtin_expect(i >= TLS_TOTAL || i == 16, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return tls_free_slow_ms(i);
 }
 static WINAPI TT_NOSP void *tt_TlsGetValue(DWORD i)
 {
@@ -7565,7 +7608,7 @@ static WINAPI __attribute__((noinline, cold)) void **ms_fls_chunk_new(TEB_FLS_DA
     return dc;
 }
 
-static WINAPI DWORD tt_FlsAlloc(fls_cb_t cb)
+static WINAPI __attribute__((noinline)) DWORD fls_alloc_slow_ms(fls_cb_t cb)
 {
     if (cb && !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFF; }
     for (;;) {
@@ -7629,6 +7672,7 @@ static WINAPI DWORD tt_FlsAlloc(fls_cb_t cb)
         return 0xFFFFFFFF;
     }
 }
+static WINAPI TT_NOSP DWORD tt_FlsAlloc(fls_cb_t cb) { return fls_alloc_slow_ms(cb); }
 static constexpr ULONG_PTR FLS_CB_FREEING_ = ~(ULONG_PTR)1;
 /* The callbacks in progress of ending threads and deleted fibers (tls_lock): FlsFree waits for those of its slot (recorded,
  * q1440.fls.while_the_callback_runs.*; bug: a DLL unloaded right after its FlsFree was executed after its unmap) */
@@ -7728,7 +7772,7 @@ static bool fls_free_test_oom(void)
 }
 /* the slot's callback runs (on this thread) for every non-NULL value of every thread and fiber;
  * keep the slot reserved (FLS_CB_FREEING_) until callbacks finish so FlsAlloc cannot reuse it mid-callback */
-static WINAPI BOOL tt_FlsFree(DWORD i)
+static WINAPI __attribute__((noinline)) BOOL fls_free_slow_ms(DWORD i)
 {
     const bool test_oom = fls_free_test_oom();
     /* Guard FLS_CB_FREEING_ cleanup and vals against SEH unwind, longjmp, or thread exit in fls_wait_runs / cb */
@@ -7802,6 +7846,14 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
     free(ctx);
     fls_drain_retired(retired);
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_FlsFree(DWORD i)
+{
+    if (__builtin_expect(!i || i > __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE), 0)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return fls_free_slow_ms(i);
 }
 /* Windows looks only at the range of the index, not whether it is allocated: 1 to FLS_MAX - 1 can be read and set, also
  * never allocated or freed again (26100, sweep130 fls.never_allocated, fls.freed); ERROR_INVALID_PARAMETER for the others

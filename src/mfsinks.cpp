@@ -1047,8 +1047,8 @@ HRESULT WINAPI TypeHandler::SetCurrentMediaType(IMFMediaType_ *type)
 {
     if (type && !tt_probe_com_iface(type, 33, true)) return E_POINTER;
     tt::CallRefs refs;
-    sink->AddRef();
-    refs.hold(sink);
+    sink->ref();
+    refs.hold(sink, [](void *p) { static_cast<Sink *>(p)->unref(); });
     ComRef<IMFMediaType_> next, old;
     if (type && !ComRef<IMFMediaType_>::retain(type, next)) return E_OUTOFMEMORY;
     auto *next_box = hold_comref(refs, next);
@@ -1296,6 +1296,8 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
     if (!sample) return E_POINTER;
     if (!tt_probe_com_iface(sample, 46, true)) return E_INVALIDARG;
     tt::CallRefs refs;
+    sink->ref();
+    refs.hold(sink, [](void *p) { static_cast<Sink *>(p)->unref(); });
     tt::CallEntry render_u(Sink::render_unwound);
     { tt::AppCall app; sample->AddRef(); }
     refs.hold(sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
@@ -1501,8 +1503,8 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
         sink->wake();
     }
     tt::CallRefs refs;
-    sink->AddRef();
-    refs.hold(sink);
+    sink->ref();
+    refs.hold(sink, [](void *p) { static_cast<Sink *>(p)->unref(); });
     for (auto &i : dropped) {
         if (i.sample) refs.hold(i.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
         else prop_clear(&i.context);
@@ -1544,8 +1546,8 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
         sink->wake();
     }
     tt::CallRefs refs;
-    sink->AddRef();
-    refs.hold(sink);
+    sink->ref();
+    refs.hold(sink, [](void *p) { static_cast<Sink *>(p)->unref(); });
     for (auto &i : dropped) {
         if (i.sample) refs.hold(i.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
         else sink->marker_done(i, E_ABORT_);

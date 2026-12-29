@@ -38,6 +38,25 @@ namespace {
 
 /* ================================================================== File Source (Async) */
 
+struct FilterPin {
+    BaseFilter *f;
+    tt::UnwindUndo undo;
+    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<BaseFilter *>(p)->inner_release(); }
+    __attribute__((always_inline)) explicit FilterPin(BaseFilter *x) : f(x), undo(nullptr, rel)
+    {
+        f->inner_addref();
+        undo.held(f);
+    }
+    __attribute__((always_inline)) ~FilterPin()
+    {
+        undo.back();
+        undo.end();
+        f->inner_release();
+    }
+    FilterPin(const FilterPin &) = delete;
+    FilterPin &operator=(const FilterPin &) = delete;
+};
+
 class AsyncReaderFilter;
 class AsyncPin;
 class AsyncReader final : public IAsyncReader_ {
@@ -68,6 +87,7 @@ public:
         if (mt && !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
         if (mt && !(mt->majortype == GUID_NULL_) && mt->subtype == GUID_NULL_ && !(mt->formattype == GUID_NULL_)) {
             if (!receiver || !tt_probe_com_iface(receiver, 10, true)) return E_POINTER;
+            FilterPin self_pin(filter_);
             {
                 tt::ScopedLock l(filter_->lock_);
                 if (peer_) return VFW_E_ALREADY_CONNECTED;
@@ -357,6 +377,7 @@ HRESULT AsyncReader::Request(IMediaSample_ *s, DWORD_PTR user)
     if (!s) return E_POINTER;
     if (!tt_probe_com_iface(s, 13, true)) return E_INVALIDARG;
     AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
+    FilterPin self_pin(f);
     LONGLONG pos; LONG len, got = 0;
     HRESULT hr = sample_range(s, &pos, &len);
     if (hr < 0) return hr;
@@ -403,10 +424,11 @@ HRESULT AsyncReader::SyncReadAligned(IMediaSample_ *s)
 {
     if (!s) return E_POINTER;
     if (!tt_probe_com_iface(s, 13, true)) return E_INVALIDARG;
+    AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
+    FilterPin self_pin(f);
     LONGLONG pos; LONG len, got = 0;
     HRESULT hr = sample_range(s, &pos, &len);
     if (hr < 0) return hr;
-    AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
     if (pos >= f->file_size()) {
         { tt::AppCall app; s->SetActualDataLength(0); }
         return S_OK;

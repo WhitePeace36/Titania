@@ -17,6 +17,9 @@
 extern int tt_mouse_buttons_swapped;
 extern HWND tt_gdi_dc_window(HDC h);
 extern int tt_host_pixel_geometry(void);
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 /* ------------------------------------------------------------------ monitors & display modes */
 
@@ -98,9 +101,8 @@ static HMONITOR monitor_by_flags(int i, bool on_screen, DWORD f)
     if (on_screen || (f & 2 /* MONITOR_DEFAULTTONEAREST */)) return HMONITOR_OF(i);
     return (f & 1 /* MONITOR_DEFAULTTOPRIMARY */) ? HMONITOR_OF(0) : NULL;
 }
-static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
+static WINAPI __attribute__((noinline)) HMONITOR monitor_from_window_ms(HWND h, DWORD f)
 {
-    if (f > 2 /* MONITOR_DEFAULTTONEAREST */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
     bool on_screen;
     if (tt_window *w = tt_window_get(h))
         return tt_one_monitor_list([&] {
@@ -113,7 +115,13 @@ static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
     tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
     return (!h && (f & 3)) ? HMONITOR_OF(0) : NULL;
 }
-static HMONITOR monitor_from_rect_inner(const RECT *r, DWORD f)
+static WINAPI TT_NOSP HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
+{
+    if (__builtin_expect(f > 2 /* MONITOR_DEFAULTTONEAREST */, 0)) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
+    if (__builtin_expect(!h && !(f & 3), 0)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    return monitor_from_window_ms(h, f);
+}
+static WINAPI __attribute__((noinline)) HMONITOR monitor_from_rect_inner(const RECT *r, DWORD f)
 {
     if (!is_interactive_winsta()) return monitor_by_flags(0, windisc_rect_on(r), f);
     return tt_one_monitor_list([&] {
@@ -122,25 +130,25 @@ static HMONITOR monitor_from_rect_inner(const RECT *r, DWORD f)
         return monitor_by_flags(i, on_screen, f);
     });
 }
-static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f)
+static WINAPI TT_NOSP HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f)
 {
-    if (f > 2 /* MONITOR_DEFAULTTONEAREST */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
+    if (__builtin_expect(f > 2 /* MONITOR_DEFAULTTONEAREST */, 0)) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
     NTSTATUS pst = 0;
-    if (!r || !tt_probe_read_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+    if (__builtin_expect(!r || !tt_probe_read_range(r, sizeof *r, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
     RECT rr;
     memcpy(&rr, r, sizeof rr);
     return monitor_from_rect_inner(&rr, f);
 }
-static WINAPI HMONITOR tt_MonitorFromPoint(POINT p, DWORD f)
+static WINAPI TT_NOSP HMONITOR tt_MonitorFromPoint(POINT p, DWORD f)
 {
-    if (f > 2 /* MONITOR_DEFAULTTONEAREST */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
+    if (__builtin_expect(f > 2 /* MONITOR_DEFAULTTONEAREST */, 0)) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
     RECT r = { p.x, p.y, p.x, p.y };
     return monitor_from_rect_inner(&r, f);
 }
 /* MONITORINFO (40 bytes) or MONITORINFOEX: Windows validates the monitor handle first
  * (ERROR_INVALID_MONITOR_HANDLE), then accepts exactly sizeof(MONITORINFO) or the EX size of the
  * call's character set (GetMonitorInfoA passes anything but MONITORINFOEXA on to the W call). */
-static BOOL get_monitor_info_w_inner(HMONITOR h, MONITORINFOEXW *mi, DWORD sz)
+static WINAPI __attribute__((noinline)) BOOL get_monitor_info_w_inner(HMONITOR h, MONITORINFOEXW *mi, DWORD sz)
 {
     int i = monitor_index(h);
     bool vis = is_interactive_winsta();
@@ -162,36 +170,43 @@ static BOOL get_monitor_info_w_inner(HMONITOR h, MONITORINFOEXW *mi, DWORD sz)
     if (sz == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, a.m->device, 64);
     return TRUE;
 }
-static WINAPI BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
+static WINAPI __attribute__((noinline)) BOOL get_monitor_info_a_ex_ms(HMONITOR h, MONITORINFOEXA *mi)
 {
-    int i = monitor_index(h);
-    if (i < 0 || i >= (is_interactive_winsta() ? tt_wl_monitor_count() : 1)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
-    NTSTATUS pst = 0;
-    if (!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    DWORD sz = mi->cbSize;
-    if (sz != offsetof(MONITORINFOEXW, szDevice) && sz != sizeof(MONITORINFOEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_probe_write_range(mi, sz, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    return get_monitor_info_w_inner(h, mi, sz);
-}
-static WINAPI BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi)
-{
-    int i = monitor_index(h);
-    if (i < 0 || i >= (is_interactive_winsta() ? tt_wl_monitor_count() : 1)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
-    NTSTATUS pst = 0;
-    if (!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    DWORD sz = mi->cbSize;
-    if (sz != sizeof(MONITORINFOEXA)) {
-        if (sz != offsetof(MONITORINFOEXW, szDevice) && sz != sizeof(MONITORINFOEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!tt_probe_write_range(mi, sz, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        return get_monitor_info_w_inner(h, (MONITORINFOEXW *)mi, sz);
-    }
-    if (!tt_probe_write_range(mi, sizeof(MONITORINFOEXA), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     MONITORINFOEXW w = { sizeof w };
     if (!get_monitor_info_w_inner(h, &w, sizeof w)) return FALSE;
     mi->rcMonitor = w.rcMonitor; mi->rcWork = w.rcWork; mi->dwFlags = w.dwFlags;
     memset(mi->szDevice, 0, sizeof mi->szDevice);
     tt_utf16_to_acp(w.szDevice, -1, mi->szDevice, 32);
     return TRUE;
+}
+static WINAPI __attribute__((noinline)) BOOL monitor_handle_valid_ms(HMONITOR h)
+{
+    int i = monitor_index(h);
+    return i >= 0 && i < (is_interactive_winsta() ? tt_wl_monitor_count() : 1);
+}
+static WINAPI TT_NOSP BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
+{
+    if (__builtin_expect(!monitor_handle_valid_ms(h), 0)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
+    NTSTATUS pst = 0;
+    if (__builtin_expect(!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    DWORD sz = mi->cbSize;
+    if (__builtin_expect(sz != offsetof(MONITORINFOEXW, szDevice) && sz != sizeof(MONITORINFOEXW), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (__builtin_expect(!tt_probe_write_range(mi, sz, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    return get_monitor_info_w_inner(h, mi, sz);
+}
+static WINAPI TT_NOSP BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi)
+{
+    if (__builtin_expect(!monitor_handle_valid_ms(h), 0)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
+    NTSTATUS pst = 0;
+    if (__builtin_expect(!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    DWORD sz = mi->cbSize;
+    if (sz != sizeof(MONITORINFOEXA)) {
+        if (__builtin_expect(sz != offsetof(MONITORINFOEXW, szDevice) && sz != sizeof(MONITORINFOEXW), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (__builtin_expect(!tt_probe_write_range(mi, sz, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        return get_monitor_info_w_inner(h, (MONITORINFOEXW *)mi, sz);
+    }
+    if (__builtin_expect(!tt_probe_write_range(mi, sizeof(MONITORINFOEXA), &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    return get_monitor_info_a_ex_ms(h, mi);
 }
 typedef BOOL (WINAPI *monenum_fn)(HMONITOR, HDC, RECT *, LPARAM);
 static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn fn, LPARAM lp)
@@ -2000,8 +2015,17 @@ static WINAPI BOOL tt_SetProcessDpiAwarenessContext(HANDLE c) { return set_proce
 static WINAPI BOOL tt_SetProcessDPIAware(void) { set_process_dpi_ctx(ctx_system_at(real_system_dpi())); return TRUE; }
 /* the calling thread's awareness, as on Windows, but only where it applies: a process aware by its
  * manifest alone works in logical units and is told so (programs scale their drawing by this) */
-static WINAPI BOOL tt_IsProcessDPIAware(void) { return (current_dpi_ctx() & 0xf) != 0 && __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE); }
-static WINAPI HANDLE tt_GetThreadDpiAwarenessContext(void) { tt_undo_left(); return (HANDLE)(uintptr_t)current_dpi_ctx(); }
+static WINAPI __attribute__((noinline, cold)) void dpi_init_cold_ms(void) { dpi_init(); }
+static WINAPI __attribute__((noinline)) UINT real_system_dpi_ms(void) { return real_system_dpi(); }
+static inline __attribute__((always_inline)) uint32_t current_dpi_ctx_ms(void)
+{
+    if (thread_dpi_ctx) return thread_dpi_ctx;
+    if (__builtin_expect(__atomic_load_n(&proc_dpi_once, __ATOMIC_ACQUIRE) != 2, 0)) dpi_init_cold_ms();
+    uint32_t c = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_ACQUIRE);
+    return c ? c : DPI_CTX_UNAWARE;
+}
+static WINAPI TT_NOSP BOOL tt_IsProcessDPIAware(void) { return (current_dpi_ctx_ms() & 0xf) != 0 && __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE); }
+static WINAPI TT_NOSP HANDLE tt_GetThreadDpiAwarenessContext(void) { tt_undo_left(); return (HANDLE)(uintptr_t)current_dpi_ctx_ms(); }
 static WINAPI HANDLE tt_SetThreadDpiAwarenessContext(HANDLE h)
 {
     tt_undo_left();   /* the context of a window procedure that a jump left */
@@ -2013,9 +2037,6 @@ static WINAPI HANDLE tt_SetThreadDpiAwarenessContext(HANDLE h)
     thread_dpi_ctx = (c & DPI_CTX_PROCESS_FLAG) ? 0 : c;   /* 0x80000000 | a valid context: back to the process context */
     return (HANDLE)(uintptr_t)prev;
 }
-#ifndef TT_NOSP
-#define TT_NOSP __attribute__((no_stack_protector))
-#endif
 static WINAPI __attribute__((noinline, cold)) HANDLE get_window_dpi_ctx_cold(HWND h)
 {
     if (h == HWND_FROM_INDEX(DESKTOP_INDEX)) return (HANDLE)(uintptr_t)DPI_CTX_PMV1;
@@ -2194,10 +2215,12 @@ static WINAPI BOOL tt_InheritWindowMonitor(HWND h, HWND inherit)
 }
 /* a system aware context answers its own DPI (one with 96 taken before the process became aware stays
  * at 96), per monitor ones the system DPI */
-static WINAPI UINT tt_GetDpiForSystem(void)
+static WINAPI TT_NOSP UINT tt_GetDpiForSystem(void)
 {
-    uint32_t c = current_dpi_ctx();
-    return (c & 0xf) == 1 ? ctx_dpi(c) : (c & 0xf) ? system_dpi() : 96;
+    uint32_t c = current_dpi_ctx_ms();
+    if ((c & 0xf) == 1) return ctx_dpi(c);
+    if ((c & 0xf) == 0) return 96;
+    return __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE) ? real_system_dpi_ms() : 96;
 }
 /* MDT_EFFECTIVE_DPI / MDT_ANGULAR_DPI / MDT_RAW_DPI, as the calling thread's context sees them */
 static BOOL get_dpi_for_monitor_inner(HMONITOR h, UINT type, UINT *x, UINT *y)
@@ -2499,20 +2522,29 @@ static void mm_snapshot(int out[4])
     memcpy(out, spi_mm, sizeof spi_mm);
     pthread_mutex_unlock(&access_lock);
 }
-WINAPI int tt_user32::tt_GetSystemMetrics(int i)
+static WINAPI __attribute__((noinline)) int get_system_metrics_display_ms(int i)
 {
     auto interactive = []() -> bool { return !tt_thread_has_teb() || is_interactive_winsta(); };
     auto primary_rect = [&]() -> RECT { return interactive() ? monitor_rect(0) : RECT{ 0, 0, 1024, 768 }; };
     switch (i) {
     case 0: { RECT p = primary_rect(); return p.right - p.left; }   /* SM_CXSCREEN (Win11 26100 preserves LastError: sweep136, S141-WO-26) */
     case 1: { RECT p = primary_rect(); return p.bottom - p.top; }   /* SM_CYSCREEN */
+    case 16: { RECT p = primary_rect(); return p.right - p.left; }  /* SM_CXFULLSCREEN: a maximized window's client area */
+    case 76: case 77: { RECT v = interactive() ? virtual_desktop_rect() : RECT{ 0, 0, 1024, 768 }; return i == 76 ? v.left : v.top; }
+    case 78: case 79: { RECT v = interactive() ? virtual_desktop_rect() : RECT{ 0, 0, 1024, 768 }; return i == 78 ? (v.right - v.left) : (v.bottom - v.top); }
+    case 80: return interactive() ? tt_wl_monitor_count() : 1;      /* SM_CMONITORS */
+    }
+    return 0;
+}
+static WINAPI __attribute__((noinline, cold)) int get_system_metrics_slow_ms(int i)
+{
+    auto interactive = []() -> bool { return !tt_thread_has_teb() || is_interactive_winsta(); };
+    auto primary_rect = [&]() -> RECT { return interactive() ? monitor_rect(0) : RECT{ 0, 0, 1024, 768 }; };
+    switch (i) {
     case 2: case 3: return ncm_snapshot().iScrollWidth; /* SM_CXVSCROLL, SM_CYHSCROLL */
     case 4: return ncm_snapshot().iCaptionHeight + 1;  /* SM_CYCAPTION */
-    case 5: case 6: return 1;                          /* SM_CXBORDER */
-    case 7: case 8: return 3;                          /* SM_CXDLGFRAME */
     case 9: case 10: return ncm_snapshot().iScrollHeight;  /* SM_CYVTHUMB, SM_CXHTHUMB */
     case 20: case 21: return ncm_snapshot().iScrollHeight; /* SM_CYVSCROLL, SM_CXHSCROLL: arrow buttons */
-    case 45: case 46: return 2;                        /* SM_CXEDGE */
     case 51: return ncm_snapshot().iSmCaptionHeight + 1; /* SM_CYSMCAPTION */
     case 54: return ncm_snapshot().iMenuWidth;         /* SM_CXMENUSIZE */
     case 55: return ncm_snapshot().iMenuHeight;        /* SM_CYMENUSIZE */
@@ -2527,17 +2559,12 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
         pthread_mutex_unlock(&access_lock);
         return sz;
     }
-    case 11: case 12: return 32;                       /* SM_CXICON */
-    case 13: case 14: return 32;                       /* SM_CXCURSOR */
     case 15: return ncm_snapshot().iMenuHeight + 1;    /* SM_CYMENU */
-    case 16: { RECT p = primary_rect(); return p.right - p.left; }   /* SM_CXFULLSCREEN: a maximized window's client area */
     case 17: {                                         /* SM_CYFULLSCREEN */
         RECT p = primary_rect();
         ncm_state s = ncm_snapshot();
         return (p.bottom - p.top) - (s.iCaptionHeight + 1);
     }
-    case 19: return 1;                                 /* SM_MOUSEPRESENT */
-    case 23: return __atomic_load_n(&::tt_mouse_buttons_swapped, __ATOMIC_RELAXED); /* SM_SWAPBUTTON */
     case 28: case 34: {                                /* SM_CXMIN, SM_CXMINTRACK */
         ncm_state s = ncm_snapshot();
         return 3 * std::max(s.caption_reg_w, 8) + s.iCaptionHeight + 4 + 4 * s.caption_ave_w + 2 * (s.iBorderWidth + 3 + s.iPaddedBorderWidth);
@@ -2549,13 +2576,6 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 30: tt_set_last_error(0); return ncm_snapshot().iCaptionWidth; /* SM_CXSIZE (Win11 clears LastError) */
     case 31: return ncm_snapshot().iCaptionHeight;     /* SM_CYSIZE */
     case 32: case 33: return ncm_snapshot().iBorderWidth + 3; /* SM_CXFRAME/SM_CYFRAME: iBorderWidth + SM_CXDLGFRAME */
-    case 36: return spi_load(spi_dblclk_w);            /* SM_CXDOUBLECLK */
-    case 37: return spi_load(spi_dblclk_h);
-    case 40: return __atomic_load_n(&spi_menu_drop, __ATOMIC_RELAXED);   /* SM_MENUDROPALIGNMENT */
-    case 70: return spi_load(spi_show_sounds);         /* SM_SHOWSOUNDS */
-    case 43: return 5;                                 /* SM_CMOUSEBUTTONS */
-    case 38: return spi_load(spi_icon_hspacing);       /* SM_CXICONSPACING */
-    case 39: return spi_load(spi_icon_vspacing);
     case 47: { int mm[4]; mm_snapshot(mm); return mm[0] + 6 + mm[1]; } /* SM_CXMINSPACING */
     case 48: { int mm[4]; mm_snapshot(mm); return ncm_snapshot().iCaptionHeight + 6 + mm[2]; } /* SM_CYMINSPACING */
     case 52: return ncm_snapshot().iSmCaptionWidth;    /* SM_CXSMSIZE */
@@ -2563,12 +2583,6 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 56: { int mm[4]; mm_snapshot(mm); return mm[3]; } /* SM_ARRANGE */
     case 57: { int mm[4]; mm_snapshot(mm); return mm[0] + 6; } /* SM_CXMINIMIZED */
     case 58: return ncm_snapshot().iCaptionHeight + 6; /* SM_CYMINIMIZED: SM_CYCAPTION + 5 */
-    case 63: return 3;                                 /* SM_NETWORK: present */
-    case 68: case 69: return 4;                        /* SM_CXDRAG, SM_CYDRAG (bug: 0, every move was a drag) */
-    case 83: return spi_load(spi_focus_border_w);          /* SM_CXFOCUSBORDER */
-    case 84: return spi_load(spi_focus_border_h);          /* SM_CYFOCUSBORDER */
-    case 85: return 4;                                 /* internal Win11 metric */
-    case 91: return 0;                                 /* SM_MOUSEHORIZONTALWHEELPRESENT */
     case 49: case 50: {                                /* SM_CXSMICON, SM_CYSMICON */
         if (tt_IsProcessDPIAware()) {
             int cw = ncm_snapshot().iCaptionWidth;
@@ -2581,54 +2595,100 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
         ncm_state s = ncm_snapshot();
         return ((i & 1) ? p.right - p.left : p.bottom - p.top) + 2 * (s.iBorderWidth + 3 + s.iPaddedBorderWidth) + (i < 61 ? 4 : 0);
     }
-    case 75: return 1;                                 /* SM_MOUSEWHEELPRESENT */
-    case 76: case 77: { RECT v = interactive() ? virtual_desktop_rect() : RECT{ 0, 0, 1024, 768 }; return i == 76 ? v.left : v.top; }
-    case 78: case 79: { RECT v = interactive() ? virtual_desktop_rect() : RECT{ 0, 0, 1024, 768 }; return i == 78 ? (v.right - v.left) : (v.bottom - v.top); }
-    case 80: return interactive() ? tt_wl_monitor_count() : 1;   /* SM_CMONITORS */
-    case 81: return 1;                                 /* SM_SAMEDISPLAYFORMAT */
-    case 82: return 1;                                 /* SM_IMMENABLED */
     case 87: tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0;   /* SM_MEDIACENTER: Windows 10/11 look up the Media Center
                                                                      * registry value, which is gone; its error stays (oracle) */
     case 92: return padded_border();                   /* SM_CXPADDEDBORDER */
-    case 93: return 1;                                 /* internal Win11 metric */
-    case 0x1000: return 0;                             /* SM_REMOTESESSION */
     default:
         if (i < 0 || (i >= 97 && i < 0x2000) || i > 0x2007) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
 }
+WINAPI TT_NOSP int tt_user32::tt_GetSystemMetrics(int i)
+{
+    switch (i) {
+    case 0: case 1: case 16:
+    case 76: case 77: case 78: case 79: case 80:
+        return get_system_metrics_display_ms(i);
+    case 5: case 6: return 1;                          /* SM_CXBORDER */
+    case 7: case 8: return 3;                          /* SM_CXDLGFRAME */
+    case 11: case 12: return 32;                       /* SM_CXICON */
+    case 13: case 14: return 32;                       /* SM_CXCURSOR */
+    case 19: return 1;                                 /* SM_MOUSEPRESENT */
+    case 23: return __atomic_load_n(&::tt_mouse_buttons_swapped, __ATOMIC_RELAXED); /* SM_SWAPBUTTON */
+    case 36: return spi_load(spi_dblclk_w);            /* SM_CXDOUBLECLK */
+    case 37: return spi_load(spi_dblclk_h);
+    case 38: return spi_load(spi_icon_hspacing);       /* SM_CXICONSPACING */
+    case 39: return spi_load(spi_icon_vspacing);
+    case 40: return __atomic_load_n(&spi_menu_drop, __ATOMIC_RELAXED);   /* SM_MENUDROPALIGNMENT */
+    case 43: return 5;                                 /* SM_CMOUSEBUTTONS */
+    case 45: case 46: return 2;                        /* SM_CXEDGE */
+    case 63: return 3;                                 /* SM_NETWORK: present */
+    case 68: case 69: return 4;                        /* SM_CXDRAG, SM_CYDRAG (bug: 0, every move was a drag) */
+    case 70: return spi_load(spi_show_sounds);         /* SM_SHOWSOUNDS */
+    case 75: return 1;                                 /* SM_MOUSEWHEELPRESENT */
+    case 81: return 1;                                 /* SM_SAMEDISPLAYFORMAT */
+    case 82: return 1;                                 /* SM_IMMENABLED */
+    case 83: return spi_load(spi_focus_border_w);      /* SM_CXFOCUSBORDER */
+    case 84: return spi_load(spi_focus_border_h);      /* SM_CYFOCUSBORDER */
+    case 85: return 4;                                 /* internal Win11 metric */
+    case 91: return 0;                                 /* SM_MOUSEHORIZONTALWHEELPRESENT */
+    case 93: return 1;                                 /* internal Win11 metric */
+    case 0x1000: return 0;                             /* SM_REMOTESESSION */
+    default: return get_system_metrics_slow_ms(i);
+    }
+}
+static inline __attribute__((always_inline)) int muldiv_inline(int a, int b, int c)
+{
+    if (!c) return -1;
+#ifndef __x86_64__
+    if (c == INT32_MIN) return -1;
+#endif
+    int64_t p = (int64_t)a * b;
+    bool neg = (p < 0) != (c < 0);
+    uint64_t up = p < 0 ? (uint64_t)-p : (uint64_t)p;
+    uint32_t uc = c < 0 ? 0u - (uint32_t)c : (uint32_t)c;
+    uint64_t num = up + (uc >> 1);
+    if ((uint32_t)(num >> 32) >= uc) return -1;
+    uint32_t rem;
+    uint32_t q = (uint32_t)tt_div64_32(num, uc, &rem);
+    if (q > (uint32_t)INT32_MAX) return -1;
+    return neg ? (int)(0u - q) : (int)q;
+}
 /* SM_CXSIZE at another DPI: the theme's 36 is 36.2 cut to a pixel (Win11 26100: 36 at 96, 72 at 192, 377 at 1000 DPI) */
-static int caption_width_for_dpi(int v96, UINT dpi) { return v96 == 36 ? MulDiv_(362, (int)dpi, 960) : MulDiv_(v96, (int)dpi, 96); }
+static inline __attribute__((always_inline)) int caption_width_for_dpi(int v96, UINT dpi) { return v96 == 36 ? muldiv_inline(362, (int)dpi, 960) : muldiv_inline(v96, (int)dpi, 96); }
+static WINAPI __attribute__((noinline, cold)) int metric_menu_check_dpi_cold(UINT dpi)
+{
+    ncm_state s = ncm_snapshot();
+    LOGFONTW lf = s.lfMenuFont;
+    if (dpi <= 480) lf.lfHeight = MulDiv_(lf.lfHeight, (int)dpi, 96);
+    int h = 0, ext = 0;
+    ncm_font_metrics(&lf, &h, &ext, nullptr);
+    return ((h + ext - 1) | 1);
+}
 /* the size metrics at another DPI (Windows scales them from their 96 DPI values): captions and the
  * menu bar keep their 1-pixel line, cursors come in 32/48/64, small icons are even; border/dlgframe/edge do not scale */
-static int metric_for_dpi(int i, int v96, UINT dpi)
+static WINAPI TT_NOSP int metric_for_dpi(int i, int v96, UINT dpi)
 {
     if (dpi == 96) return v96;
     switch (i) {
     case 2: case 3: case 9: case 10: case 11: case 12: case 20: case 21: case 31:
     case 38: case 39: case 52: case 53: case 54: case 55: case 92:
-        return MulDiv_(v96, (int)dpi, 96);           /* scroll bars, icons, buttons, menu buttons */
+        return muldiv_inline(v96, (int)dpi, 96);     /* scroll bars, icons, buttons, menu buttons */
     case 30: return caption_width_for_dpi(v96, dpi);
     case 32: case 33:                                /* SM_CXFRAME, SM_CYFRAME: scaled iBorderWidth + 3 */
-        return MulDiv_(v96 - 3, (int)dpi, 96) + 3;
-    case 71: case 72: {                              /* SM_CXMENUCHECK, SM_CYMENUCHECK: from scaled lfMenuFont */
-        ncm_state s = ncm_snapshot();
-        LOGFONTW lf = s.lfMenuFont;
-        if (dpi <= 480) lf.lfHeight = MulDiv_(lf.lfHeight, (int)dpi, 96);
-        int h = 0, ext = 0;
-        ncm_font_metrics(&lf, &h, &ext, nullptr);
-        return ((h + ext - 1) | 1);
+        return muldiv_inline(v96 - 3, (int)dpi, 96) + 3;
+    case 71: case 72:                                /* SM_CXMENUCHECK, SM_CYMENUCHECK: from scaled lfMenuFont */
+        return metric_menu_check_dpi_cold(dpi);
+    case 4: case 15: case 51:                        /* SM_CYCAPTION, SM_CYMENU, SM_CYSMCAPTION */
+        return muldiv_inline(v96 - 1, (int)dpi, 96) + 1;
+    case 13: case 14: { int c = muldiv_inline(32, (int)dpi, 96); return c >= 64 ? 64 : c >= 48 ? 48 : 32; }
+    case 49: case 50: return muldiv_inline(16, (int)dpi, 96) & ~1;
     }
-    case 4: case 15: case 51:                         /* SM_CYCAPTION, SM_CYMENU, SM_CYSMCAPTION */
-        return MulDiv_(v96 - 1, (int)dpi, 96) + 1;
-    case 13: case 14: { int c = MulDiv_(32, (int)dpi, 96); return c >= 64 ? 64 : c >= 48 ? 48 : 32; }
-    case 49: case 50: return MulDiv_(16, (int)dpi, 96) & ~1;
-    }
-    return v96;                                       /* screen sizes, borders/edges, counts, flags: no DPI */
+    return v96;                                      /* screen sizes, borders/edges, counts, flags: no DPI */
 }
-static WINAPI int tt_GetSystemMetricsForDpi(int i, UINT d)
+static WINAPI TT_NOSP int tt_GetSystemMetricsForDpi(int i, UINT d)
 {
-    if (d == 0 || (int)d < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (__builtin_expect(d == 0 || (int)d < 0, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return metric_for_dpi(i, tt_GetSystemMetrics(i), d);
 }
 /* SystemParametersInfo structures that start with cbSize. Windows accepts exactly these sizes, else FALSE and

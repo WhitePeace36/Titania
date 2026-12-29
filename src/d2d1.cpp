@@ -27,26 +27,34 @@
 #include "d2d1_effect.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/rwlock.h"
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include <unordered_map>
 namespace d2d {
 
-static pthread_mutex_t g_live_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<const void *, LiveEntry> &live_map()
+struct alignas(64) LiveShard {
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    std::unordered_map<const void *, LiveEntry> map;
+};
+static LiveShard &live_shard(const void *iface)
 {
-    static auto *m = new std::unordered_map<const void *, LiveEntry>();
-    return *m;
+    static auto *shards = new LiveShard[64]();
+    uintptr_t h = (uintptr_t)iface >> 4;
+    h ^= h >> 6;
+    return shards[h & 63];
 }
 void live_reg(const void *iface, LiveEntry e)
 {
-    tt::ScopedLock l(g_live_lock);
-    live_map()[iface] = e;
+    auto &s = live_shard(iface);
+    tt::ScopedWrLock l(s.lock);
+    s.map[iface] = e;
 }
 void live_unreg(const void *iface)
 {
-    tt::ScopedLock l(g_live_lock);
-    live_map().erase(iface);
+    auto &s = live_shard(iface);
+    tt::ScopedWrLock l(s.lock);
+    s.map.erase(iface);
 }
 thread_local Factory *t_flock_factory = nullptr;
 thread_local QiScope *t_qi_top = nullptr;
@@ -66,10 +74,11 @@ void pin_release(tt::IUnknown *u)
 }
 bool live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out)
 {
-    tt::ScopedLock l(g_live_lock);
-    auto &m = live_map();
-    auto it = m.find(iface);
-    if (it == m.end() || it->second.kind != kind) return false;
+    if (!iface) return false;
+    auto &s = live_shard(iface);
+    tt::ScopedRdLock l(s.lock);
+    auto it = s.map.find(iface);
+    if (it == s.map.end() || it->second.kind != kind) return false;
     if (!it->second.try_ref(it->second.ref_obj)) return false;
     if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(const_cast<void *>(iface));
     *out = it->second;
@@ -78,8 +87,9 @@ bool live_pin_raw(const void *iface, ObjKind kind, LiveEntry *out)
 bool live_contains(const void *iface)
 {
     if (!iface) return false;
-    tt::ScopedLock l(g_live_lock);
-    return live_map().count(iface) != 0;
+    auto &s = live_shard(iface);
+    tt::ScopedRdLock l(s.lock);
+    return s.map.count(iface) != 0;
 }
 
 /* ---- the factory ---- */
@@ -1368,39 +1378,53 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
     void WINAPI GetFill(ID2D1Brush **b) override
     {
         if (!b || !tt_mem_writable(b, sizeof(*b))) return;
-        tt::ComBox<ID2D1Brush> cur;
-        { FLock l(factory); cur = fill; }
-        ID2D1Brush *raw = cur.get();
-        if (raw) tt::com_addref_safe(raw);
-        *b = raw;
+        auto *cur = new (std::nothrow) tt::ComBox<ID2D1Brush>();
+        if (!cur) return;
+        tt::UnwindUndo cur_u(cur, [](void *p) { delete static_cast<tt::ComBox<ID2D1Brush> *>(p); });
+        { FLock l(factory); *cur = fill; }
+        ID2D1Brush *raw = cur->get();
+        if (raw) {
+            tt::com_addref_safe(raw);
+            if (!tt_probe_poke_copy(b, &raw, sizeof(raw))) tt::com_release_safe(raw);
+        } else {
+            tt_probe_poke_copy(b, &raw, sizeof(raw));
+        }
+        cur_u.end();
+        delete cur;
     }
     HRESULT WINAPI SetStroke(ID2D1Brush *b, FLOAT w, const FLOAT *d, UINT32 n, FLOAT off) override
     {
         if (!(w >= 0.0f) || !isfinite(w) || !isfinite(off)) return E_INVALIDARG;
         size_t dbytes = 0;
         if (n && (!d || !tt::checked_mul((size_t)n, sizeof(FLOAT), &dbytes) || !tt_mem_readable(d, dbytes))) return E_INVALIDARG;
-        FallibleVec<float> nd;
+        FallibleVec<float> *nd = nullptr;
+        tt::UnwindUndo nd_u(nullptr, [](void *p) { delete static_cast<FallibleVec<float> *>(p); });
         if (n) {
-            if (!nd.resize(n)) return E_OUTOFMEMORY;
-            memcpy(nd.data(), d, (size_t)n * sizeof(FLOAT));
-            for (float v : nd) if (!(v >= 0.0f) || !isfinite(v)) return E_INVALIDARG;
+            nd = new (std::nothrow) FallibleVec<float>();
+            if (!nd || !nd->resize(n)) { delete nd; return E_OUTOFMEMORY; }
+            nd_u.held(nd);
+            if (!tt_probe_peek_copy(nd->data(), d, dbytes)) { nd_u.end(); delete nd; return E_INVALIDARG; }
+            for (float v : *nd) if (!(v >= 0.0f) || !isfinite(v)) { nd_u.end(); delete nd; return E_INVALIDARG; }
         }
         tt::ComBox<ID2D1Brush> next, old;
         if (b) {
             auto c = brush_core(b);
-            if (!c) return E_INVALIDARG;
-            if (c->factory != factory) return D2DERR_WRONG_FACTORY;
+            if (!c) { nd_u.end(); delete nd; return E_INVALIDARG; }
+            if (c->factory != factory) { nd_u.end(); delete nd; return D2DERR_WRONG_FACTORY; }
             next = tt::ComBox<ID2D1Brush>::retain(b);
-            if (!next) return E_OUTOFMEMORY;
+            if (!next) { nd_u.end(); delete nd; return E_OUTOFMEMORY; }
         }
         {
             FLock l(factory);
             old = std::move(stroke);
             stroke = std::move(next);
             stroke_width = w;
-            dashes = std::move(nd);
+            if (nd) dashes = std::move(*nd);
+            else dashes.clear();
             dash_offset = off;
         }
+        nd_u.end();
+        delete nd;
         return S_OK;
     }
     UINT32 WINAPI GetStrokeDashesCount() override
@@ -1415,28 +1439,43 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
         bool write_b = b && tt_mem_writable(b, sizeof(*b));
         bool write_w = w && tt_mem_writable(w, sizeof(*w));
         bool write_off = off && tt_mem_writable(off, sizeof(*off));
-        tt::ComBox<ID2D1Brush> cur;
-        float sw = 1.0f, doff = 0.0f;
-        FallibleVec<float> ds;
-        {
-            FLock l(factory);
-            if (write_b) cur = stroke;
-            if (write_w) sw = stroke_width;
-            if (write_d && !ds.copy_from(dashes)) write_d = false;
-            if (write_off) doff = dash_offset;
-        }
+        tt::ComBox<ID2D1Brush> *cur = nullptr;
+        tt::UnwindUndo cur_u(nullptr, [](void *p) { delete static_cast<tt::ComBox<ID2D1Brush> *>(p); });
         if (write_b) {
-            ID2D1Brush *raw = cur.get();
-            if (raw) tt::com_addref_safe(raw);
-            *b = raw;
+            cur = new (std::nothrow) tt::ComBox<ID2D1Brush>();
+            if (!cur) write_b = false;
+            else cur_u.held(cur);
         }
-        if (write_w) *w = sw;
-        if (write_d) {
-            UINT32 copy = std::min(n, (UINT32)ds.size());
-            if (copy) memcpy(d, ds.data(), (size_t)copy * sizeof(FLOAT));
-            for (UINT32 i = copy; i < n; i++) d[i] = 0.0f;
+        float sw = 1.0f, doff = 0.0f;
+        {
+            FallibleVec<float> ds;
+            {
+                FLock l(factory);
+                if (write_b) *cur = stroke;
+                if (write_w) sw = stroke_width;
+                if (write_d && !ds.copy_from(dashes)) write_d = false;
+                if (write_off) doff = dash_offset;
+            }
+            if (write_w) tt_probe_poke_copy(w, &sw, sizeof(sw));
+            if (write_d) {
+                UINT32 copy = std::min(n, (UINT32)ds.size());
+                if (copy) tt_probe_poke_copy(d, ds.data(), (size_t)copy * sizeof(FLOAT));
+                float zero = 0.0f;
+                for (UINT32 i = copy; i < n; i++) tt_probe_poke_copy(d + i, &zero, sizeof(zero));
+            }
+            if (write_off) tt_probe_poke_copy(off, &doff, sizeof(doff));
+        } /* ds freed before guest AppCall in com_addref_safe */
+        if (write_b) {
+            ID2D1Brush *raw = cur->get();
+            if (raw) {
+                tt::com_addref_safe(raw);
+                if (!tt_probe_poke_copy(b, &raw, sizeof(raw))) tt::com_release_safe(raw);
+            } else {
+                tt_probe_poke_copy(b, &raw, sizeof(raw));
+            }
         }
-        if (write_off) *off = doff;
+        cur_u.end();
+        delete cur;
     }
 };
 
@@ -1828,19 +1867,15 @@ struct PrintControl final : tt::Com<PrintControl, ID2D1PrintControl> {
     PrintControl(Device *d, tt::IUnknown *w, tt::IUnknown *t, const D2D1_PRINT_CONTROL_PROPERTIES &p)
         : dev(d), wic(w), doc_target(t), props(p)
     {
+        /* Adopts caller-AddRef'd w and t so constructor never runs guest AppCalls. */
         d->AddRef();
-        tt::AppCall ac;
-        w->AddRef();
-        t->AddRef();
     }
     ~PrintControl()
     {
-        if (doc_target || wic) {
-            tt::AppCall ac;
-            if (doc_target) doc_target->Release();
-            if (wic) wic->Release();
-        }
-        dev->Release();
+        tt::CallRefs refs;
+        if (dev) refs.hold(dev, [](void *x) { static_cast<Device *>(x)->Release(); });
+        if (wic) refs.hold(wic, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        if (doc_target) tt::com_release_safe(doc_target);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1PrintControl }); }
     HRESULT WINAPI AddPage(ID2D1CommandList *cl_iface, D2D1_SIZE_F page_size, tt::IUnknown *ticket, D2D1_TAG *tag1, D2D1_TAG *tag2) override
@@ -1889,9 +1924,9 @@ struct PrintControl final : tt::Com<PrintControl, ID2D1PrintControl> {
             t = doc_target; doc_target = nullptr;
         }
         if (t || w) {
-            tt::AppCall ac;
-            if (t) t->Release();
-            if (w) w->Release();
+            tt::CallRefs refs;
+            if (w) refs.hold(w, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+            if (t) tt::com_release_safe(t);
         }
         return S_OK;
     }
@@ -1903,13 +1938,22 @@ HRESULT WINAPI Device::CreatePrintControl(tt::IUnknown *wic, tt::IUnknown *targe
     if (!wic || !target || !safe_com_vtable(wic) || !safe_com_vtable(target)) return E_INVALIDARG;
     D2D1_PRINT_CONTROL_PROPERTIES p = { 0, 150.0f, D2D1_COLOR_SPACE_SRGB };
     if (props_raw) {
-        if (!tt_mem_readable(props_raw, sizeof(p))) return E_INVALIDARG;
-        memcpy(&p, props_raw, sizeof(p));
+        if (!tt_mem_readable(props_raw, sizeof(p)) || !tt_peek_copy(&p, props_raw, sizeof(p))) return E_INVALIDARG;
         if (p.fontSubset > 2u || !(p.rasterDPI >= 0.0f) || !isfinite(p.rasterDPI) || p.colorSpace > 2u) return E_INVALIDARG;
     }
+    tt::CallRefs refs;
+    AddRef();
+    refs.hold(this);
+    { tt::AppCall ac; wic->AddRef(); }
+    refs.hold(wic, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+    { tt::AppCall ac; target->AddRef(); }
+    refs.hold(target, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
     auto *pc = new (std::nothrow) PrintControl(this, wic, target, p);
     if (!pc) return E_OUTOFMEMORY;
-    *out = pc;
+    refs.give(target);
+    refs.give(wic);
+    tt::IUnknown *res = pc;
+    if (!tt_poke(out, res)) { pc->Release(); return E_POINTER; }
     return S_OK;
 }
 

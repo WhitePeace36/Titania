@@ -20835,3 +20835,13 @@ src/shell32_folder.cpp                ^test_h32_rot_qi_p2_1440\b
 src/shell32_menu.cpp                  ^test_h32_rot_qi_p2_1440\b
 src/shfileinfo.cpp                    ^test_h32_rot_qi_p2_1440\b
 tests/test_h32_rot_qi_p2_1440.c       ^test_h32_rot_qi_p2_1440\b
+src/d2d1.cpp                          ^test_h32_perf_d2d_gdi_1440\b
+src/gdi.cpp                           ^test_h32_perf_d2d_gdi_1440\b
+src/user32_display.cpp                ^test_h32_perf_d2d_gdi_1440\b
+src/sync.cpp                          ^test_h32_perf_d2d_gdi_1440\b
+src/windows_storage.cpp               ^test_h32_perf_d2d_gdi_1440\b
+src/crypt_asn1.cpp                    ^test_h32_perf_d2d_gdi_1440\b
+src/gdiplus_image.cpp                 ^test_h32_perf_d2d_gdi_1440\b
+src/dshow_source.cpp                  ^test_h32_perf_d2d_gdi_1440\b
+src/mfsinks.cpp                       ^test_h32_perf_d2d_gdi_1440\b
+tests/test_h32_perf_d2d_gdi_1440.c    ^test_h32_perf_d2d_gdi_1440\b

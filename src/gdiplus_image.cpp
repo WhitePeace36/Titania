@@ -954,8 +954,9 @@ struct GpCachedBitmap { GpBitmap *b; };
 static WINAPI GpStatus tt_GdipCreateCachedBitmap(GpBitmap *src, GpGraphics *g, GpCachedBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    GpCachedBitmap *z = nullptr;
+    if (!tt_poke(out, z)) return InvalidParameter;
     if (!src || !g) return InvalidParameter;
     if (src->type != ImageTypeBitmap) return InvalidParameter;
     /* the device format: premultiplied BGRA, drawn without conversion */
@@ -965,9 +966,10 @@ static WINAPI GpStatus tt_GdipCreateCachedBitmap(GpBitmap *src, GpGraphics *g, G
     st = gp_bitmap_read(src, GpRect{ 0, 0, (INT)src->w, (INT)src->h }, b->pf, b->bits, b->stride);
     if (st != Ok) { delete b; return st; }
     b->dpix = g->dpix; b->dpiy = g->dpiy;   /* drawn 1:1 in device pixels */
-    *out = new (std::nothrow) GpCachedBitmap{ b };
-    if (!*out) { delete b; return OutOfMemory; }
-    gp_obj_reg(*out, GP_KIND_CACHEDBMP);
+    GpCachedBitmap *cb = new (std::nothrow) GpCachedBitmap{ b };
+    if (!cb) { delete b; return OutOfMemory; }
+    gp_obj_reg(cb, GP_KIND_CACHEDBMP);
+    if (!tt_poke(out, cb)) { gp_obj_unreg(cb, GP_KIND_CACHEDBMP); delete b; delete cb; return InvalidParameter; }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipDeleteCachedBitmap(GpCachedBitmap *c)
@@ -1445,25 +1447,26 @@ GpStatus apply_effect(const Effect *e, BYTE *px, UINT w, UINT h, const GpRect &r
 static WINAPI GpStatus tt_GdipCreateEffect(GUID guid, Effect **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    Effect *z = nullptr;
+    if (!tt_poke(out, z)) return InvalidParameter;
     for (auto &e : effects) if (*e.g == guid) {
         Effect *ef = new (std::nothrow) Effect();
         if (!ef) return OutOfMemory;
         ef->type = e.t;
         memset(ef->params, 0, sizeof ef->params);
         gp_obj_reg(ef, GP_KIND_EFFECT);
-        *out = ef;
+        if (!tt_poke(out, ef)) { gp_obj_unreg(ef, GP_KIND_EFFECT); delete ef; return InvalidParameter; }
         return Ok;
     }
-    *out = nullptr;
     return Win32Error;   /* Windows: an unknown effect GUID */
 }
 static WINAPI GpStatus tt_GdipDeleteEffect(Effect *e) { if (!gp_obj_unreg(e, GP_KIND_EFFECT)) return InvalidParameter; delete e; return Ok; }
 static WINAPI GpStatus tt_GdipGetEffectParameterSize(Effect *e, UINT *size)
 {
-    if (!e || !size) return InvalidParameter;
-    *size = effect_size(e->type);
+    if (!e || !size || !tt_mem_writable(size, sizeof(*size))) return InvalidParameter;
+    UINT sz = effect_size(e->type);
+    if (!tt_poke(size, sz)) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetEffectParameters(Effect *e, UINT *size, void *params)

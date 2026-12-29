@@ -5549,9 +5549,22 @@ static WINAPI HRESULT tt_ws_CFSFolder_AdjustForSlowColumn(const tt_windows_stora
 static WINAPI BOOL tt_ws_CFSFolder_IsCommonItem(const void *pidl)
 {
     if (!pidl || !tt_mem_readable(pidl, sizeof(WORD))) return FALSE;
-    WCHAR path[260] = {};
-    if (!tt_ws_SHGetPathFromIDListW(pidl, path) || !path[0]) return FALSE;
-    std::u16string ps((const char16_t *)path);
+    WCHAR stack_path[260] = {};
+    std::vector<WCHAR> dyn_path;
+    WCHAR *buf = stack_path;
+    DWORD cap = 260;
+    for (;;) {
+        if (tt_ws_SHGetPathFromIDListEx(pidl, buf, cap, 0)) break;
+        if (!buf[0] || buf[cap - 2] == 0) return FALSE;
+        if (cap > (DWORD)(0x7FFFFFFFu / 2u)) return FALSE;
+        DWORD ncap = cap * 2u;
+        if (!tt::try_vec_grow(dyn_path, ncap)) return FALSE;
+        dyn_path.resize(ncap);
+        buf = dyn_path.data();
+        cap = ncap;
+    }
+    if (!buf[0]) return FALSE;
+    std::u16string ps((const char16_t *)buf);
     const int common_idxs[] = { 5 /* ProgramData */, 22 /* PublicDesktop */, 23 /* PublicDocuments */ };
     for (int idx : common_idxs) {
         WCHAR *kf = nullptr;
