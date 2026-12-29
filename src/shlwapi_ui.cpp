@@ -654,7 +654,8 @@ static WINAPI DWORD tt_SHGetRestriction(const WCHAR *key, const WCHAR *sub, cons
 /* SHRestrictionLookup: a policy table ({id, app, value} up to id 0) with a parallel cache
  * (~0 = not read yet) */
 struct POLICYDATA_ { DWORD policy; const WCHAR *app, *key; };
-static WINAPI DWORD tt_SHRestrictionLookup(DWORD policy, const WCHAR *initial, const POLICYDATA_ *table, DWORD *cache)
+static WINAPI DWORD tt_SHRestrictionLookup(DWORD policy, const WCHAR *initial, const POLICYDATA_ *table, DWORD *cache,
+                                           ULONG_PTR /* a5 */, ULONG_PTR /* a6 */)
 {
     if (!table || !cache) return 0;
     std::u16string init_s;

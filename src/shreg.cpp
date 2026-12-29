@@ -766,7 +766,7 @@ static WINAPI HANDLE tt_SHRegDuplicateHKey(HANDLE k)
     return r;
 }
 /* HKCU or HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{clsid}[\value] */
-static WINAPI LONG tt_SHRegGetCLSIDKeyW(const GUID *g, const WCHAR *value, BOOL user, BOOL create, HANDLE *out)
+static WINAPI LONG tt_SHRegGetCLSIDKeyW(const GUID *g, const WCHAR *value, BOOL user, BOOL create, DWORD sam, HANDLE *out)
 {
     if (!g || !out || !tt_mem_readable(g, sizeof(*g)) || !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
     size_t vlen = 0;
@@ -779,8 +779,9 @@ static WINAPI LONG tt_SHRegGetCLSIDKeyW(const GUID *g, const WCHAR *value, BOOL 
     std::u16string p = w(s);
     if (value) { p += u"\\"; p.append((const char16_t *)value, vlen); }
     HANDLE root = user ? HKCU_ : HKLM_;
-    return create ? reg_create()(root, (const WCHAR *)p.c_str(), 0, nullptr, 0, 0x02000000, nullptr, out, nullptr)
-                  : reg_open()(root, (const WCHAR *)p.c_str(), 0, 0x02000000, out);
+    DWORD access = sam ? sam : 0x02000000u;
+    return create ? reg_create()(root, (const WCHAR *)p.c_str(), 0, nullptr, 0, access, nullptr, out, nullptr)
+                  : reg_open()(root, (const WCHAR *)p.c_str(), 0, access, out);
 }
 static WINAPI LONG tt_SHRegGetCLSIDKeyA(const GUID *g, const char *value, BOOL user, BOOL create, HANDLE *out)
 {
@@ -793,7 +794,7 @@ static WINAPI LONG tt_SHRegGetCLSIDKeyA(const GUID *g, const char *value, BOOL u
         v.assign((const char16_t *)x);
         free(x);
     }
-    return tt_SHRegGetCLSIDKeyW(g, wp(value, v), user, create, out);
+    return tt_SHRegGetCLSIDKeyW(g, wp(value, v), user, create, 0x02000000u, out);
 }
 
 #define US_EXPORTS \

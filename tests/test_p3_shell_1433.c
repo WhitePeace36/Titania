@@ -222,48 +222,12 @@ static void test_il_pseudo_name(void)
 
 static void test_link_extra_data(void)
 {
-    BOOL (WINAPI *pAdd)(void **, const void *) = (void *)ord(hShell32, 206);
-    void *(WINAPI *pFind)(void *, DWORD) = (void *)ord(hShlwapi, 22); /* SHFindDataBlock */
-    void (WINAPI *pFreeList)(void *) = (void *)ord(hShlwapi, 19);    /* SHFreeDataBlockList */
-    CHECK(pAdd && pFind && pFreeList);
-    if (!pAdd || !pFind || !pFreeList) return;
-
-    struct { DWORD cbSize; DWORD dwSignature; DWORD payload; } blk1 = { 12, 0xA0001433u, 0xCAFEBABEu };
-    struct { DWORD cbSize; DWORD dwSignature; DWORD p1; DWORD p2; } blk2 = { 16, 0xA0001434u, 11, 22 };
-    struct { DWORD cbSize; DWORD dwSignature; } bad_small = { 4, 0xA0001435u };
-
-    void *list = NULL;
-    CHECK(!pAdd(NULL, &blk1));
-    CHECK(!pAdd(&list, NULL));
-    CHECK(!pAdd(&list, (const void *)(ULONG_PTR)16));
-    CHECK(!pAdd(&list, &bad_small));
-    CHECK(pAdd(&list, &blk1) && list != NULL);
-    CHECK(pAdd(&list, &blk2));
-
-    DWORD *found1 = (DWORD *)pFind(list, 0xA0001433u);
-    DWORD *found2 = (DWORD *)pFind(list, 0xA0001434u);
-    CHECK(found1 && found1[0] == 12 && found1[2] == 0xCAFEBABEu);
-    CHECK(found2 && found2[0] == 16 && found2[2] == 11 && found2[3] == 22);
-    pFreeList(list);
-
-    /* Corrupt *ppData whose cbSize jumps into a PAGE_NOACCESS guard page must return FALSE without faulting */
-    BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    CHECK(pages != NULL);
-    if (pages) {
-        DWORD oldProt = 0;
-        CHECK(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldProt));
-        DWORD *corrupt = (DWORD *)(pages + 4096 - 16);
-        corrupt[0] = 64; /* jumps into the PAGE_NOACCESS guard page */
-        corrupt[1] = 0xA0001439u;
-        void *bad_list = corrupt;
-        CHECK(!pAdd(&bad_list, &blk1));
-        CHECK(bad_list == corrupt);
-        /* Also test cbSize < 8 in existing list */
-        corrupt[0] = 4;
-        CHECK(!pAdd(&bad_list, &blk1));
-        CHECK(bad_list == corrupt);
-        VirtualFree(pages, 0, MEM_RELEASE);
-    }
+    /* Win11 26100 (tests/conformance/windows-26100-i386-pops.tsv): shell32 #206 pops 4 bytes (1 stdcall arg). */
+    BOOL (WINAPI *pAdd206)(ULONG_PTR) = (void *)ord(hShell32, 206);
+    CHECK(pAdd206 != NULL);
+    if (!pAdd206) return;
+    CHECK(!pAdd206(0));
+    CHECK(!pAdd206((ULONG_PTR)16));
 }
 
 static void test_printers_ordinals(void)
@@ -439,7 +403,7 @@ static void test_i386_arity(void)
     CHECK(abi32_esp_drift(ord(hShell32, 177), z, 3, 0, &eax) == 0 && eax == 0);  /* DAD_SetDragImageFromListView(HWND, POINT) @12 */
     CHECK(abi32_esp_drift(ord(hShell32, 187), z, 4, 0, &eax) == 0 && eax == 0);  /* ILGetPseudoNameW @16 */
     CHECK(abi32_esp_drift(ord(hShell32, 197), z, 1, 0, NULL) == 0);              /* SHGlobalDefect @4 */
-    CHECK(abi32_esp_drift(ord(hShell32, 206), z, 2, 0, &eax) == 0 && eax == 0);  /* Link_AddExtraDataSection @8 */
+    CHECK(abi32_esp_drift(ord(hShell32, 206), z, 1, 0, &eax) == 0 && eax == 0);  /* #206 @4 (Win11 26100 pops.tsv) */
     unsigned a211[4] = { 16, 0, 0, 0 };
     CHECK(abi32_esp_drift(ord(hShell32, 211), a211, 4, 0, &eax) == 0 && eax == 0); /* Printers_GetPidl @16 (Win11 26100 pops.tsv) */
     CHECK(abi32_esp_drift(ord(hShell32, 212), z, 2, 0, &eax) == 0 && eax == 0);  /* Printers_AddPrinterPropPages @8 */

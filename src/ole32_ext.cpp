@@ -7291,14 +7291,13 @@ static WINAPI HRESULT tt_ReadStorageProperties(IStorage *pStg, const GUID *fmtid
     }
     return hr;
 }
-static WINAPI HRESULT tt_WriteStorageProperties(IStorage *pStg, const GUID *fmtid, DWORD flags, ULONG cProps, const void *rgpspec, const void *rgvar)
+static WINAPI HRESULT tt_WriteStorageProperties(IStorage *pStg, ULONG cProps, const void *rgpspec, const void *rgvar)
 {
     if (!pStg || !tt_mem_readable(pStg, sizeof(void *))) {
         ULONG_PTR info[2] = { 0u, (ULONG_PTR)pStg };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return E_INVALIDARG;
     }
-    if (!fmtid || !tt_mem_readable(fmtid, sizeof(GUID))) return E_INVALIDARG;
     size_t spec_bytes = 0, pv_bytes = 0;
     if (cProps && (!rgpspec || !rgvar ||
                    !tt::checked_mul((size_t)cProps, (size_t)(TT_64 ? 16 : 8), &spec_bytes) || !tt_mem_readable(rgpspec, spec_bytes) ||
@@ -7306,15 +7305,16 @@ static WINAPI HRESULT tt_WriteStorageProperties(IStorage *pStg, const GUID *fmti
         return E_INVALIDARG;
     auto create_pss = api<HRESULT (WINAPI *)(IStorage *, DWORD, void **)>("ole32", "StgCreatePropSetStg");
     if (!create_pss) return E_NOTIMPL;
+    static const GUID kFmtSummary = { 0xF29F85E0u, 0x4FF9u, 0x1068u, { 0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9 } };
     IPropertySetStorage_ext_ *pss = nullptr;
     HRESULT hr = create_pss(pStg, 0, (void **)&pss);
     if (hr < 0 || !pss) return hr < 0 ? hr : E_NOINTERFACE;
     tt::CallRefs refs;
     refs.hold(pss);
     IPropertyStorage_ext_ *ps = nullptr;
-    hr = pss->Open(fmtid, 0x00000012u /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, &ps);
+    hr = pss->Open(&kFmtSummary, 0x00000012u /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, &ps);
     if (hr == (HRESULT)0x80030002u /* STG_E_FILENOTFOUND */)
-        hr = pss->Create(fmtid, nullptr, flags, 0x00000012u /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, &ps);
+        hr = pss->Create(&kFmtSummary, nullptr, 0, 0x00000012u /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, &ps);
     if (hr >= 0 && ps) {
         refs.hold(ps);
         hr = ps->WriteMultiple(cProps, rgpspec, rgvar, 2u /* PID_FIRST_USABLE */);

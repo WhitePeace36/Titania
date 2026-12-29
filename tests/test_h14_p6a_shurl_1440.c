@@ -632,7 +632,7 @@ static void test_h14p6a_17_shlwapi_probes(void)
     /* shlwapi_ui.cpp */
     {
         typedef DWORD (WINAPI *pSHGetRestriction_t)(LPCWSTR, LPCWSTR, LPCWSTR);
-        typedef DWORD (WINAPI *pSHRestrictionLookup_t)(DWORD, LPCWSTR, const void *, DWORD *);
+        typedef DWORD (WINAPI *pSHRestrictionLookup_t)(DWORD, LPCWSTR, const void *, DWORD *, ULONG_PTR, ULONG_PTR);
         pSHGetRestriction_t pGR = (pSHGetRestriction_t)GetProcAddress(shl, "SHGetRestriction");
         if (!pGR) pGR = (pSHGetRestriction_t)GetProcAddress(shl, (LPCSTR)271);
         pSHRestrictionLookup_t pRL = (pSHRestrictionLookup_t)GetProcAddress(shl, "SHRestrictionLookup");
@@ -643,10 +643,10 @@ static void test_h14p6a_17_shlwapi_probes(void)
         }
         if (pRL) {
             DWORD cache[2] = { ~0u, ~0u };
-            DWORD r = pRL(1, NULL, g_noaccess, cache);
+            DWORD r = pRL(1, NULL, g_noaccess, cache, 0, 0);
             CHECK(r == 0, "SHRestrictionLookup(noaccess table) expected 0, got %lu", (unsigned long)r);
             struct { DWORD p; LPCWSTR a; LPCWSTR k; } tbl[2] = { { 1, L"Explorer", L"Test" }, { 0, NULL, NULL } };
-            r = pRL(1, NULL, tbl, (DWORD *)g_ro_page);
+            r = pRL(1, NULL, tbl, (DWORD *)g_ro_page, 0, 0);
             CHECK(r == 0, "SHRestrictionLookup(ro_page cache) expected 0, got %lu", (unsigned long)r);
         }
     }

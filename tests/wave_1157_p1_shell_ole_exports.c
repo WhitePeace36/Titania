@@ -358,7 +358,7 @@ static void test_ole32(void)
 
     HRESULT (WINAPI *pReadProps)(IStorage *, const GUID *, DWORD, ULONG, const PROPSPEC *, PROPVARIANT *) =
         (void *)GetProcAddress(m, "ReadStorageProperties");
-    HRESULT (WINAPI *pWriteProps)(IStorage *, const GUID *, DWORD, ULONG, const PROPSPEC *, const PROPVARIANT *) =
+    HRESULT (WINAPI *pWriteProps)(IStorage *, ULONG, const PROPSPEC *, const PROPVARIANT *) =
         (void *)GetProcAddress(m, "WriteStorageProperties");
     HRESULT (WINAPI *pCleanRot)(DWORD) = (void *)GetProcAddress(m, "CleanROTForApartment");
     void (WINAPI *pPumpPrio)(void) = (void *)GetProcAddress(m, "CoHandlePriorityEventsFromMessagePump");
@@ -366,12 +366,12 @@ static void test_ole32(void)
 
     CHECK(pReadProps && pWriteProps && pCleanRot && pPumpPrio && pCheckDde);
 
-    static const GUID kFmtId = { 0xA1B2C3D4, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA } };
+    static const GUID kFmtSummary = { 0xF29F85E0u, 0x4FF9u, 0x1068u, { 0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9 } };
     static const GUID kMissingFmt = { 0xDEADBEEF, 0x0000, 0x0000, { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 } };
 
     if (pReadProps && pWriteProps) {
-        CHECK_AV(pWriteProps(NULL, &kFmtId, 0, 0, NULL, NULL));
-        CHECK_AV(pReadProps(NULL, &kFmtId, 0, 0, NULL, NULL));
+        CHECK_AV(pWriteProps(NULL, 0, NULL, NULL));
+        CHECK_AV(pReadProps(NULL, &kFmtSummary, 0, 0, NULL, NULL));
 
         ILockBytes *lb = NULL;
         IStorage *stg = NULL;
@@ -381,8 +381,7 @@ static void test_ole32(void)
             hr = StgCreateDocfileOnILockBytes(lb, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &stg);
             CHECK(SUCCEEDED(hr) && stg != NULL);
             if (SUCCEEDED(hr) && stg) {
-                CHECK(pWriteProps(stg, NULL, 0, 0, NULL, NULL) == E_INVALIDARG);
-                CHECK(pWriteProps(stg, &kFmtId, 0, 1, NULL, NULL) == E_INVALIDARG);
+                CHECK(pWriteProps(stg, 1, NULL, NULL) == E_INVALIDARG);
 
                 PROPSPEC specs[2];
                 specs[0].ulKind = PRSPEC_PROPID;
@@ -397,12 +396,12 @@ static void test_ole32(void)
                 wvals[1].vt = VT_LPWSTR;
                 wvals[1].pwszVal = (LPWSTR)L"wave1157_prop";
 
-                hr = pWriteProps(stg, &kFmtId, 0, 2, specs, wvals);
+                hr = pWriteProps(stg, 2, specs, wvals);
                 CHECK(SUCCEEDED(hr));
 
                 PROPVARIANT rvals[2];
                 memset(rvals, 0, sizeof rvals);
-                hr = pReadProps(stg, &kFmtId, 0, 2, specs, rvals);
+                hr = pReadProps(stg, &kFmtSummary, 0, 2, specs, rvals);
                 CHECK(SUCCEEDED(hr));
                 CHECK(rvals[0].vt == VT_UI4 && rvals[0].ulVal == 0x12345678u);
                 CHECK(rvals[1].vt == VT_LPWSTR && rvals[1].pwszVal && wcscmp(rvals[1].pwszVal, L"wave1157_prop") == 0);
@@ -491,7 +490,7 @@ static void test_dwmapi(void)
 
     HRESULT (WINAPI *pAllocSD)(DWORD, void **) = (void *)GetProcAddress(m, MAKEINTRESOURCEA(136));
     HRESULT (WINAPI *pFreeSD)(void *) = (void *)GetProcAddress(m, MAKEINTRESOURCEA(137));
-    HRESULT (WINAPI *pSetXform)(UINT, const MIL_MATRIX_3X2D *) = (void *)GetProcAddress(m, MAKEINTRESOURCEA(112));
+    HRESULT (WINAPI *pSetXform)(ULONG_PTR) = (void *)GetProcAddress(m, MAKEINTRESOURCEA(112));
     HRESULT (WINAPI *pGetXform)(UINT, MIL_MATRIX_3X2D *) = (void *)GetProcAddress(m, "DwmGetGraphicsStreamTransformHint");
     HRESULT (WINAPI *pRegThumb)(HWND, HWND, HANDLE *) = (void *)GetProcAddress(m, "DwmRegisterThumbnail");
     HRESULT (WINAPI *pUnregThumb)(HANDLE) = (void *)GetProcAddress(m, "DwmUnregisterThumbnail");
@@ -515,11 +514,9 @@ static void test_dwmapi(void)
     }
 
     if (pSetXform && pGetXform) {
-        MIL_MATRIX_3X2D m_in = { 2.0, 0.5, -0.5, 2.0, 10.0, 20.0 };
         MIL_MATRIX_3X2D m_out = { 0 };
-        CHECK(pSetXform(1, &m_in) == (HRESULT)0x80263001);
-        CHECK(pSetXform(0, NULL) == (HRESULT)0x80263001);
-        CHECK(pSetXform(0, &m_in) == (HRESULT)0x80263001);
+        CHECK(pSetXform(1) == (HRESULT)0x80263001);
+        CHECK(pSetXform(0) == (HRESULT)0x80263001);
         CHECK(pGetXform(0, &m_out) == (HRESULT)0x80263001);
     }
 

@@ -177,12 +177,11 @@ static void test_d2_ole_comctl_dwm_apiset(void *ro, void *noacc)
     CHECK(mole && mcc && mdwm && mnt, "LoadLibrary D2 modules");
     if (!mole || !mcc || !mdwm || !mnt) return;
 
-    HRESULT (WINAPI *pWProps)(void *, const GUID *, DWORD, ULONG, const void *, const void *) = (void *)GetProcAddress(mole, "WriteStorageProperties");
+    HRESULT (WINAPI *pWProps)(void *, ULONG, const void *, const void *) = (void *)GetProcAddress(mole, "WriteStorageProperties");
     ULONG (WINAPI *pCfSz)(ULONG *, ULONG, CLIPFORMAT *) = (void *)GetProcAddress(mole, "CLIPFORMAT_UserSize");
     BYTE *(WINAPI *pCfM)(ULONG *, BYTE *, CLIPFORMAT *) = (void *)GetProcAddress(mole, "CLIPFORMAT_UserMarshal");
     BYTE *(WINAPI *pCfU)(ULONG *, BYTE *, CLIPFORMAT *) = (void *)GetProcAddress(mole, "CLIPFORMAT_UserUnmarshal");
-    static const GUID kFmt = { 1, 2, 3, { 4, 5, 6, 7, 8, 9, 10, 11 } };
-    CHECK_AV(pWProps(NULL, &kFmt, 0, 0, NULL, NULL), "WriteStorageProperties(NULL) -> AV");
+    CHECK_AV(pWProps(NULL, 0, NULL, NULL), "WriteStorageProperties(NULL) -> AV");
 
     /* CLIPFORMAT_UserSize: x64 adds +4 for all contexts; LOCAL marshals registered formats by name */
     ULONG fl_in = MAKELONG(MSHCTX_INPROC, NDR_LOCAL_DATA_REPRESENTATION);
@@ -237,7 +236,7 @@ static void test_d2_ole_comctl_dwm_apiset(void *ro, void *noacc)
 
     /* dwmapi #136/#112/#114/#118/#119 */
     HRESULT (WINAPI *pAllocSD)(DWORD, void **) = (void *)GetProcAddress(mdwm, MAKEINTRESOURCEA(136));
-    HRESULT (WINAPI *pSetXf)(UINT, const MIL_MAT_T *) = (void *)GetProcAddress(mdwm, MAKEINTRESOURCEA(112));
+    HRESULT (WINAPI *pSetXf)(ULONG_PTR) = (void *)GetProcAddress(mdwm, MAKEINTRESOURCEA(112));
     HRESULT (WINAPI *pGetXf)(UINT, MIL_MAT_T *) = (void *)GetProcAddress(mdwm, "DwmGetGraphicsStreamTransformHint");
     HRESULT (WINAPI *pRegTh)(HWND, HWND, HANDLE *) = (void *)GetProcAddress(mdwm, "DwmRegisterThumbnail");
     HRESULT (WINAPI *pUnregTh)(HANDLE) = (void *)GetProcAddress(mdwm, "DwmUnregisterThumbnail");
@@ -246,7 +245,7 @@ static void test_d2_ole_comctl_dwm_apiset(void *ro, void *noacc)
     HRESULT (WINAPI *pGetAsU)(DWORD *) = (void *)GetProcAddress(mdwm, "DwmpGetAssessmentUsage");
     CHECK_AV(pAllocSD(0, NULL), "DwmpAllocateSecurityDescriptor(NULL) -> AV");
     MIL_MAT_T m = { 1, 0, 0, 1, 0, 0 };
-    CHECK(pSetXf(0, NULL) == (HRESULT)0x80263001 && pSetXf(0, &m) == (HRESULT)0x80263001 && pGetXf(0, &m) == (HRESULT)0x80263001,
+    CHECK(pSetXf(0) == (HRESULT)0x80263001 && pSetXf(1) == (HRESULT)0x80263001 && pGetXf(0, &m) == (HRESULT)0x80263001,
           "GraphicsStreamTransformHint -> DWM_E_COMPOSITIONDISABLED");
     DWORD tt = 99;
     CHECK(pQTh(NULL, &tt) == E_INVALIDARG && tt == 99, "DwmpQueryThumbnailType(NULL) -> E_INVALIDARG unchanged");

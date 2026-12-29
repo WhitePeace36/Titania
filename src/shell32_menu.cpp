@@ -1025,18 +1025,19 @@ static WINAPI UINT tt_SHELL32_CDefFolderMenu_MergeMenu(HINSTANCE hinst, UINT idM
     tt_poke_copy(pqcm, &q, sizeof(q));
     return merged_any ? 1u : 0u;
 }
-static WINAPI HRESULT tt_SHELL32_CDrivesContextMenu_Create(HWND hwnd, IShellFolder_s32 *psf, const void *folder,
-    UINT n, const void **pidls, const GUID *riid, void **out)
+static WINAPI HRESULT tt_SHELL32_CDrivesContextMenu_Create(HWND hwnd, ULONG_PTR a2, ULONG_PTR a3,
+    const GUID *riid, void **out)
 {
+    (void)a2; (void)a3;
     if (!tt_probe_out_ptr(out)) return E_POINTER;
     GUID g{};
     if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
-    return make_menu(hwnd, folder, n, pidls, psf, nullptr, nullptr, g, out);
+    return make_menu(hwnd, nullptr, 0, nullptr, nullptr, nullptr, nullptr, g, out);
 }
-static WINAPI HRESULT tt_SHELL32_CLocationContextMenu_Create(HWND hwnd, IShellFolder_s32 *psf, const void *folder,
-    UINT n, const void **pidls, const GUID *riid, void **out)
+static WINAPI HRESULT tt_SHELL32_CLocationContextMenu_Create(HWND hwnd, ULONG_PTR a2,
+    const GUID *riid, void **out)
 {
-    return tt_SHELL32_CDrivesContextMenu_Create(hwnd, psf, folder, n, pidls, riid, out);
+    return tt_SHELL32_CDrivesContextMenu_Create(hwnd, a2, 0, riid, out);
 }
 static WINAPI HRESULT tt_SHELL32_CRecentDocsContextMenu_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **out)
 {
@@ -1046,10 +1047,10 @@ static WINAPI HRESULT tt_SHELL32_CRecentDocsContextMenu_CreateInstance(tt::IUnkn
     if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
     return make_menu(nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, g, out);
 }
-static WINAPI HRESULT tt_SHELL32_CreateFileFolderContextMenu(HWND hwnd, IShellFolder_s32 *psf, const void *folder,
-    UINT n, const void **pidls, const GUID *riid, void **out)
+static WINAPI HRESULT tt_SHELL32_CreateFileFolderContextMenu(HWND hwnd, ULONG_PTR a2, ULONG_PTR a3,
+    const GUID *riid, void **out)
 {
-    return tt_SHELL32_CDrivesContextMenu_Create(hwnd, psf, folder, n, pidls, riid, out);
+    return tt_SHELL32_CDrivesContextMenu_Create(hwnd, a2, a3, riid, out);
 }
 static WINAPI HRESULT tt_SHELL32_SendToMenu_InvokeTargetedCommand(void *pCtxMenu, void *pSite, void *pDataObj, const WCHAR *pszVerb)
 {
@@ -1057,7 +1058,7 @@ static WINAPI HRESULT tt_SHELL32_SendToMenu_InvokeTargetedCommand(void *pCtxMenu
     if (!pCtxMenu || !pDataObj) return E_INVALIDARG;
     return E_NOTIMPL;
 }
-static WINAPI HRESULT tt_SHELL32_SendToMenu_VerifyTargetedCommand(void *pCtxMenu, void *pDataObj, const WCHAR *pszVerb)
+static WINAPI HRESULT tt_SHELL32_SendToMenu_VerifyTargetedCommand(void *pCtxMenu, void *pDataObj, const WCHAR *pszVerb, ULONG_PTR /* unknown */)
 {
     (void)pszVerb;
     if (!pCtxMenu || !pDataObj) return E_INVALIDARG;

@@ -4085,7 +4085,8 @@ static WINAPI BOOL tt_I_PFXDecrypt(const char *pszObjId, const BYTE *pbParams, D
     }
     return TRUE;
 }
-static WINAPI BOOL tt_I_PFXHMAC(const BYTE *key, DWORD key_len, const BYTE *data, DWORD data_len, BYTE *mac, DWORD *mac_len)
+static WINAPI BOOL tt_I_PFXHMAC(const BYTE *key, DWORD key_len, const BYTE *data, DWORD data_len, BYTE *mac, DWORD *mac_len,
+                                ULONG_PTR /* a7 */, ULONG_PTR /* a8 */, ULONG_PTR /* a9 */, ULONG_PTR /* a10 */)
 {
     if (!mac_len || !tt_mem_writable(mac_len, sizeof *mac_len) || key_len > (DWORD)INT_MAX) return fail(ERROR_INVALID_PARAMETER);
     if ((key_len && (!key || !tt_mem_readable(key, key_len))) || (data_len && (!data || !tt_mem_readable(data, data_len))))

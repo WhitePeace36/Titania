@@ -21518,3 +21518,13 @@ src/mshtml_dom.cpp                    ^test_h34_p1_dom_winrt_inet_1440\b
 src/winrt_classes_ext.cpp             ^test_h34_p1_dom_winrt_inet_1440\b
 src/wininet.cpp                       ^test_h34_p1_dom_winrt_inet_1440\b
 tests/test_h34_p1_dom_winrt_inet_1440.c ^test_h34_p1_dom_winrt_inet_1440\b
+
+# test_p3_stack_bytes_w8_1440: Wave 8 i386 stdcall stack-pop parity (11 exports across 7 files)
+src/shell32_menu.cpp                  ^test_p3_stack_bytes_w8_1440\b
+src/crypt32_ext.cpp                   ^test_p3_stack_bytes_w8_1440\b
+src/dwmapi_ext.cpp                    ^test_p3_stack_bytes_w8_1440\b
+src/ole32_ext.cpp                     ^test_p3_stack_bytes_w8_1440\b
+src/shlwapi_ui.cpp                    ^test_p3_stack_bytes_w8_1440\b
+src/shreg.cpp                         ^test_p3_stack_bytes_w8_1440\b
+src/ordinals_win26100.cpp             ^test_p3_stack_bytes_w8_1440\b
+tests/test_p3_stack_bytes_w8_1440.c   ^test_p3_stack_bytes_w8_1440\b

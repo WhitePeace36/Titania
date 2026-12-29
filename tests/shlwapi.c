@@ -97,9 +97,9 @@ static void test_us_keys(void)
     RegCloseKey(dupk); RegCloseKey(k);
     /* SHRegGetCLSIDKey: Explorer\CLSID\{...} below HKCU or HKLM */
     static const GUID g = { 0x12345678, 0x1234, 0x5678, { 1, 2, 3, 4, 5, 6, 7, 8 } };
-    LONG (WINAPI *pGetClsidKeyW)(const GUID *, const WCHAR *, BOOL, BOOL, HKEY *) = (void *)GetProcAddress(GetModuleHandleA("shlwapi.dll"), (LPCSTR)344);
-    CHECK(pGetClsidKeyW && pGetClsidKeyW(&g, L"Sub", TRUE, FALSE, &k) == ERROR_FILE_NOT_FOUND);
-    CHECK(pGetClsidKeyW && pGetClsidKeyW(&g, L"Sub", TRUE, TRUE, &k) == 0);
+    LONG (WINAPI *pGetClsidKeyW)(const GUID *, const WCHAR *, BOOL, BOOL, REGSAM, HKEY *) = (void *)GetProcAddress(GetModuleHandleA("shlwapi.dll"), (LPCSTR)344);
+    CHECK(pGetClsidKeyW && pGetClsidKeyW(&g, L"Sub", TRUE, FALSE, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);
+    CHECK(pGetClsidKeyW && pGetClsidKeyW(&g, L"Sub", TRUE, TRUE, KEY_ALL_ACCESS, &k) == 0);
     RegCloseKey(k);
     CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CLSID\\{12345678-1234-5678-0102-030405060708}\\Sub", 0, KEY_READ, &k) == 0);
     RegCloseKey(k);
@@ -1567,7 +1567,7 @@ static void test_ui_helpers(void)
     ORD(pIniSet, 295, BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *));
     ORD(pCompat, 476, DWORD (WINAPI *)(IUnknown *, const CLSID *));
     ORD(pGetRestriction, 271, DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *));
-    ORD(pRestrictionLookup, 266, DWORD (WINAPI *)(DWORD, const WCHAR *, const POLICYDATA_T *, DWORD *));
+    ORD(pRestrictionLookup, 266, DWORD (WINAPI *)(DWORD, const WCHAR *, const POLICYDATA_T *, DWORD *, ULONG_PTR, ULONG_PTR));
     ORD(pUIVersion, 542, DWORD (WINAPI *)(void));
     ORD(pWhichPlatform, 276, UINT (WINAPI *)(void));
     BOOL (WINAPI *pLowMem)(DWORD) = (void *)GetProcAddress(shl, "SHIsLowMemoryMachine"); CHECK(pLowMem != NULL); if (!pLowMem) return;
@@ -1658,9 +1658,9 @@ static void test_ui_helpers(void)
         CHECK(pGetRestriction(NULL, L"TitaniaTest", L"NoThing") == 0);
         RegCreateKeyA(HKEY_CURRENT_USER, pk, &hk); RegSetValueExA(hk, "NoThing", 0, REG_DWORD, (BYTE *)&v, 4); RegCloseKey(hk);
         CHECK(pGetRestriction(NULL, L"TitaniaTest", L"NoThing") == 7);
-        CHECK(pRestrictionLookup(0x40000001, NULL, table, cache) == 7 && cache[0] == 7);
-        cache[0] = 3; CHECK(pRestrictionLookup(0x40000001, NULL, table, cache) == 3);   /* cached */
-        CHECK(pRestrictionLookup(0x40000002, NULL, table, cache) == 0 && pRestrictionLookup(1, NULL, NULL, cache) == 0);
+        CHECK(pRestrictionLookup(0x40000001, NULL, table, cache, 0, 0) == 7 && cache[0] == 7);
+        cache[0] = 3; CHECK(pRestrictionLookup(0x40000001, NULL, table, cache, 0, 0) == 3);   /* cached */
+        CHECK(pRestrictionLookup(0x40000002, NULL, table, cache, 0, 0) == 0 && pRestrictionLookup(1, NULL, NULL, cache, 0, 0) == 0);
         RegDeleteKeyA(HKEY_CURRENT_USER, pk);
     }
 

@@ -880,9 +880,9 @@ static WINAPI LONG tt_DwmpGetGlobalState(DWORD *pState)
 static WINAPI LONG tt_DwmpEnableRedirection(BOOL fEnable) { (void)fEnable; return DWM_S_OK; }
 static WINAPI LONG tt_DwmpOpenGraphicsStream(void *a1, void *a2) { (void)a1; (void)a2; return (LONG)E_NOTIMPL; }
 static WINAPI LONG tt_DwmpCloseGraphicsStream(void *a1) { (void)a1; return DWM_S_OK; }
-static WINAPI LONG tt_DwmpSetGraphicsStreamTransformHint(UINT idx, const MilMatrix3x2D_ *m)
+static WINAPI LONG tt_DwmpSetGraphicsStreamTransformHint(ULONG_PTR a1)
 {
-    (void)idx; (void)m;
+    (void)a1;
     return DWM_E_COMPOSITIONDISABLED;
 }
 static WINAPI LONG tt_DwmpActivateLivePreview(BOOL a1, HWND a2, HWND a3, DWORD a4, ULONG_PTR /* unknown */) { (void)a1; (void)a2; (void)a3; (void)a4; return DWM_S_OK; }

@@ -90,7 +90,8 @@ static WINAPI HRESULT ord_s32_SHFlushClipboard(void) { auto fn = TT_BUILTIN_FN("
 static WINAPI void ord_s32_SHFreeUnusedLibraries(void) { if (auto fn = TT_BUILTIN_FN("ole32", CoFreeUnusedLibraries, void)) fn(); }
 /* the shell's "OLE got loaded/unloaded" notification: COM is always resident here; Windows returns S_OK */
 static WINAPI HRESULT ord_s32_SHLoadOLE(LPARAM lParam) { (void)lParam; return S_OK; }
-static WINAPI HANDLE ord_s32_SHLocalAlloc(UINT flags, size_t cb) { return tt_LocalAlloc(flags, cb); }
+/* #200: Win11 26100 shell32 #200 is SHCreateDesktop(IDeskTray *) (@4), not NT4 SHLocalAlloc(@8). */
+static WINAPI HANDLE ord_s32_SHCreateDesktop(void *pdt) { (void)pdt; return nullptr; }
 static WINAPI HANDLE ord_s32_SHLocalFree(HANDLE h) { return tt_LocalFree(h); }
 static WINAPI HANDLE ord_s32_SHLocalReAlloc(HANDLE h, size_t cb, UINT flags) { return tt_LocalReAlloc(h, cb, flags); }
 /* SHChangeNotifyRegister that always delivers through SHChangeNotification_Lock handles (SHCNRF_NewDelivery) */
@@ -679,37 +680,11 @@ static WINAPI BOOL ord_s32_ILGetPseudoNameW(const void *pidl1, const void *pidl2
 /* #197 SHGlobalDefect: retired internal diagnostic hook (1-arg stdcall no-op on Win10/11). */
 static WINAPI void ord_s32_SHGlobalDefect(DWORD dwHndIfRelevant) { (void)dwHndIfRelevant; }
 
-/* #206 Link_AddExtraDataSection: adds a DATABLOCK_HEADER section to a data block list via shlwapi!SHAddDataBlock. */
-static WINAPI BOOL ord_s32_Link_AddExtraDataSection(void **ppData, const void *pSection)
+/* #206: Win11 26100 shell32 #206 takes 1 arg (@4); NT4 Link_AddExtraDataSection(@8) was retired in shell32 v6.0. */
+static WINAPI BOOL ord_s32_Link_AddExtraDataSection(ULONG_PTR a1)
 {
-    if (!ppData || !tt_mem_writable(ppData, sizeof *ppData)) return FALSE;
-    if (!pSection || !tt_mem_readable(pSection, 8)) return FALSE;
-    DWORD cb = 0;
-    memcpy(&cb, pSection, sizeof cb);
-    if (cb < 8 || cb > 0x7fffff00u || !tt_mem_readable(pSection, cb)) return FALSE;
-    void *cur = nullptr;
-    memcpy(&cur, ppData, sizeof cur);
-    if (cur) {
-        const BYTE *q = (const BYTE *)cur;
-        size_t total = 0;
-        for (;;) {
-            if (!tt_mem_readable(q, 4)) return FALSE;
-            DWORD sz = 0;
-            memcpy(&sz, q, 4);
-            if (!sz) break;
-            if (sz < 8 || sz > 0x7fffff00u || !tt_mem_readable(q, sz)) return FALSE;
-            if (!tt::checked_add(total, (size_t)sz, &total) || total > 0x7fffffffu) return FALSE;
-            q += sz;
-        }
-    }
-    /* Snapshot pSection into an aligned local buffer with the validated cb so SHAddDataBlock cannot TOCTOU re-read. */
-    std::vector<DWORD> snap(((size_t)cb + 3u) / 4u, 0);
-    memcpy(snap.data(), pSection, cb);
-    memcpy(snap.data(), &cb, sizeof cb);
-    auto add = TT_BUILTIN_FN("shlwapi", SHAddDataBlock, BOOL, void **, const void *);
-    if (!add || !add(&cur, snap.data())) return FALSE;
-    memcpy(ppData, &cur, sizeof cur);
-    return TRUE;
+    (void)a1;
+    return FALSE;
 }
 
 /* #211 Printers_GetPidl: returns a PIDL for the Printers folder or a named printer child (caller frees with ILFree). */
@@ -951,7 +926,7 @@ TT_EXPORTS("shell32", ord26100_shell32,
     ORD_X(166, ord_hr_6), ORD_X(172, ord_hr_5), ORD_X(175, ord_s32_SHGetSpecialFolderPathW), ORD_X(177, ord_s32_DAD_SetDragImageFromListView),
     ORD_X(181, ord_s32_RegisterShellHook), ORD_X(184, ord_hr_5), ORD_X(185, ord_s32_SHHandleDiskFull),
     ORD_X(187, ord_s32_ILGetPseudoNameW), ORD_X(188, ord_hr_1), ORD_X(197, ord_s32_SHGlobalDefect),
-    ORD_X(198, ord_hr_0), ORD_X(200, ord_s32_SHLocalAlloc), ORD_X(201, ord_s32_SHLocalFree), ORD_X(202, ord_s32_SHLocalReAlloc),
+    ORD_X(198, ord_hr_0), ORD_X(200, ord_s32_SHCreateDesktop), ORD_X(201, ord_s32_SHLocalFree), ORD_X(202, ord_s32_SHLocalReAlloc),
     ORD_X(203, ord_s32_AddCommasW), ORD_X(204, ord_s32_ShortSizeFormatW), ORD_X(206, ord_s32_Link_AddExtraDataSection), ORD_X(209, ord_s32_Int64ToString),
     ORD_X(210, ord_s32_LargeIntegerToString), ORD_X(211, ord_s32_Printers_GetPidl), ORD_X(212, ord_s32_Printers_AddPrinterPropPages), ORD_X(215, ord_hr_3),
     ORD_X(216, ord_hr_0), ORD_X(217, ord_hr_0), ORD_X(218, ord_hr_0), ORD_X(219, ord_hr_0),

@@ -215,15 +215,16 @@ static void test_bad_interface_ptr(void)
 
 static void test_local_heap_and_text(void)
 {
-    HLOCAL (WINAPI *la)(UINT, SIZE_T) = (void *)ord(200);
+    HANDLE (WINAPI *cd)(void *) = (void *)ord(200);
     HLOCAL (WINAPI *lf)(HLOCAL) = (void *)ord(201);
     HLOCAL (WINAPI *lr)(HLOCAL, SIZE_T, UINT) = (void *)ord(202);
     LPWSTR (WINAPI *commas)(DWORD, LPWSTR) = (void *)ord(203);
     LPWSTR (WINAPI *short_size)(DWORD, LPWSTR) = (void *)ord(204);
-    CHECK(la && lf && lr && commas && short_size);
-    if (!la || !lf || !lr || !commas || !short_size) return;
+    CHECK(cd && lf && lr && commas && short_size);
+    if (!cd || !lf || !lr || !commas || !short_size) return;
 
-    BYTE *p = la(LMEM_ZEROINIT, 16);
+    CHECK(cd(NULL) == NULL);   /* Win11 26100 shell32 #200 is SHCreateDesktop(@4) */
+    BYTE *p = LocalAlloc(LMEM_ZEROINIT, 16);
     CHECK(p != NULL && LocalSize(p) == 16);
     if (p) {
         BYTE zero[16] = { 0 };
@@ -233,8 +234,6 @@ static void test_local_heap_and_text(void)
         if (q) p = q;
         CHECK(lf(p) == NULL);
     }
-    SetLastError(0xdeadbeef);
-    CHECK(la(LMEM_FIXED, ~(SIZE_T)0 / 2) == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
     CHECK(lf(NULL) == NULL);
 
     WCHAR sep[8] = L",", expect[64], buf[64];
@@ -304,7 +303,7 @@ static void test_i386_arity(void)
     static WCHAR buf[64];
     static const struct { int ord; unsigned n; } calls[] = {
         { 54, 1 }, { 84, 2 }, { 86, 2 }, { 87, 1 }, { 91, 2 }, { 121, 0 }, { 123, 0 }, { 151, 1 }, { 185, 2 },
-        { 194, 4 }, { 200, 2 }, { 201, 1 }, { 202, 3 }, { 203, 2 }, { 204, 2 }, { 209, 7 }, { 210, 6 },
+        { 194, 4 }, { 200, 1 }, { 201, 1 }, { 202, 3 }, { 203, 2 }, { 204, 2 }, { 209, 7 }, { 210, 6 },
         { 525, 2 }, { 640, 6 }, { 641, 1 }, { 660, 1 },
     };
     for (unsigned i = 0; i < sizeof calls / sizeof *calls; i++) {

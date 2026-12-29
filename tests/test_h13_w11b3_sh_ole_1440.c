@@ -128,7 +128,7 @@ static void test_h13v4_shreg(void)
     typedef LSTATUS (WINAPI *pfn_QueryUSW)(HUSKEY, LPCWSTR, DWORD *, void *, DWORD *, BOOL, void *, DWORD);
     typedef LSTATUS (WINAPI *pfn_WriteUSA)(HUSKEY, LPCSTR, DWORD, const void *, DWORD, DWORD);
     typedef int     (WINAPI *pfn_GetIntW)(HKEY, LPCWSTR, int);
-    typedef LSTATUS (WINAPI *pfn_GetCLSIDW)(const GUID *, LPCWSTR, BOOL, BOOL, HKEY *);
+    typedef LSTATUS (WINAPI *pfn_GetCLSIDW)(const GUID *, LPCWSTR, BOOL, BOOL, REGSAM, HKEY *);
     typedef LSTATUS (WINAPI *pfn_GetCLSIDA)(const GUID *, LPCSTR, BOOL, BOOL, HKEY *);
 
     pfn_CreateUSW pCreateUSW = (pfn_CreateUSW)GetProcAddress(shlw, "SHRegCreateUSKeyW");
@@ -189,11 +189,11 @@ static void test_h13v4_shreg(void)
     /* 5. SHRegGetCLSIDKeyW/A pointer probes */
     HKEY outk = NULL;
     static const GUID dummy_g = { 0x11223344, 0x5566, 0x7788, { 1,2,3,4,5,6,7,8 } };
-    st = pGetCLSIDW((const GUID *)g_noaccess, NULL, TRUE, FALSE, &outk);
+    st = pGetCLSIDW((const GUID *)g_noaccess, NULL, TRUE, FALSE, KEY_READ, &outk);
     CHECK(st == ERROR_INVALID_PARAMETER, "H13V-4 GetCLSIDKeyW bad g got %ld", (long)st);
-    st = pGetCLSIDW(&dummy_g, NULL, TRUE, FALSE, (HKEY *)g_readonly);
+    st = pGetCLSIDW(&dummy_g, NULL, TRUE, FALSE, KEY_READ, (HKEY *)g_readonly);
     CHECK(st == ERROR_INVALID_PARAMETER, "H13V-4 GetCLSIDKeyW ro out got %ld", (long)st);
-    st = pGetCLSIDW(&dummy_g, (LPCWSTR)g_noaccess, TRUE, FALSE, &outk);
+    st = pGetCLSIDW(&dummy_g, (LPCWSTR)g_noaccess, TRUE, FALSE, KEY_READ, &outk);
     CHECK(st == ERROR_INVALID_PARAMETER, "H13V-4 GetCLSIDKeyW bad value got %ld", (long)st);
     st = pGetCLSIDA(&dummy_g, (LPCSTR)g_noaccess, TRUE, FALSE, &outk);
     CHECK(st == ERROR_INVALID_PARAMETER, "H13V-4 GetCLSIDKeyA bad value got %ld", (long)st);
