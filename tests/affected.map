@@ -20434,3 +20434,10 @@ src/wic_meta.cpp                      ^test_h31_sec_rpc_appm_1440\b
 src/rpc_rt.cpp                        ^test_h31_sec_rpc_appm_1440\b
 src/ndr_ext.cpp                       ^test_h31_sec_rpc_appm_1440\b
 tests/test_h31_sec_rpc_appm_1440.c    ^test_h31_sec_rpc_appm_1440\b
+# test_h30_sec_misc_1440: Bug Hunt 29/30 NetProfM probes, MSI CAB unique atomic temp files, WS2 EINTR, WevtAPI uncapped channels/reg_read_str, Crypt32 long container
+src/netprofm.cpp                      ^test_h30_sec_misc_1440\b
+src/msi_package.cpp                   ^test_h30_sec_misc_1440\b
+src/ws2_32_ext.cpp                    ^test_h30_sec_misc_1440\b
+src/wevtapi.cpp                       ^test_h30_sec_misc_1440\b
+src/crypt_keys.cpp                    ^test_h30_sec_misc_1440\b
+tests/test_h30_sec_misc_1440.c        ^test_h30_sec_misc_1440\b

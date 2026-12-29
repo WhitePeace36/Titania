@@ -357,10 +357,33 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
              * an ephemeral CRYPT_VERIFYCONTEXT handle has no container and fails unless NO_KEY_INFO is set. */
             typedef BOOL (WINAPI *gpp_t)(ULONG_PTR, DWORD, BYTE *, DWORD *, DWORD);
             gpp_t gpp = api<gpp_t>("advapi32", "CryptGetProvParam");
-            char cname[260] = {}, pname_a[260] = {};
-            DWORD clen = sizeof cname, plen = sizeof pname_a, ptype = 1, ptlen = sizeof ptype;
-            if (!gpp || !gpp(h, 6 /* PP_CONTAINER */, (BYTE *)cname, &clen, 0)) return nullptr;
-            if (!gpp(h, 4 /* PP_NAME */, (BYTE *)pname_a, &plen, 0)) pname_a[0] = 0;
+            auto get_prov_str = [&](DWORD param, std::string &out) -> bool {
+                DWORD len = 0;
+                if (!gpp || !gpp(h, param, nullptr, &len, 0)) return false;
+                if (len == 0) { out.clear(); return true; }
+                size_t cap = 0;
+                std::vector<char> buf;
+                if (!tt::checked_add((size_t)len, (size_t)1u, &cap) || !tt::try_vec_grow(buf, cap)) {
+                    tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+                    return false;
+                }
+                buf.assign(cap, 0);
+                DWORD got = len;
+                if (!gpp(h, param, (BYTE *)buf.data(), &got, 0)) return false;
+                size_t slen = got < buf.size() ? (size_t)got : buf.size() - 1u;
+                buf[slen] = 0;
+                size_t out_len = strnlen(buf.data(), slen);
+                if (!tt::try_str_reserve(out, out_len)) {
+                    tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+                    return false;
+                }
+                out.assign(buf.data(), out_len);
+                return true;
+            };
+            std::string cname, pname_a;
+            if (!get_prov_str(6 /* PP_CONTAINER */, cname)) return nullptr;
+            if (!get_prov_str(4 /* PP_NAME */, pname_a)) pname_a.clear();
+            DWORD ptype = 1, ptlen = sizeof ptype;
             gpp(h, 16 /* PP_PROVTYPE */, (BYTE *)&ptype, &ptlen, 0);
             cont = u2w(cname);
             pname = u2w(pname_a);

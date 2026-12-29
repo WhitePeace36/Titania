@@ -45,6 +45,7 @@
 #include "util/find_end.h"
 #include "util/copy_over.h"
 #include "util/host_clock.h"
+#include "util/random.h"
 #include "util/time64.h"
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
@@ -1565,6 +1566,29 @@ static bool write_whole(const std::string &path, const uint8_t *d, size_t n)
     return tt_write_file_atomic(path.c_str(), d, n, 0644, true);
 }
 
+static int open_unique_msi_tmp(const std::string &dst, std::string &tmp_out)
+{
+    const char *p = dst.c_str();
+    const char *sl = strrchr(p, '/');
+    size_t dir_len = sl ? (size_t)(sl - p + 1) : 0;
+    size_t base_len = dst.size() - dir_len;
+    static uint64_t seq = 0;
+    for (int tries = 0; tries < 16; tries++) {
+        uint64_t r = 0;
+        if (!tt_getrandom_full(&r, sizeof r)) r = ((uint64_t)getpid() << 32);
+        r ^= __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED);
+        char sfx[32];
+        snprintf(sfx, sizeof sfx, ".tt-msi.%016llx", (unsigned long long)r);
+        std::string cand = base_len <= 220 ? (dst + sfx) : (dst.substr(0, dir_len) + sfx);
+        int fd;
+        do { fd = open(cand.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) { tmp_out = std::move(cand); return fd; }
+        if (errno != EEXIST) return -1;
+    }
+    errno = EEXIST;
+    return -1;
+}
+
 /* Persistent meta-undo hooks for killed installations (defined in src/msi_rollback.cpp, IND-1) */
 void rb_note_shortcut(const ustr &lnk);
 void rb_note_svc_new(const ustr &name);
@@ -1759,10 +1783,8 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
     auto copy_file_atomic = [&](const std::string &src, const std::string &dst) -> bool {
         int rfd = open_reg_ro_nb(src);
         if (rfd < 0) return false;
-        std::string tmp = dst + ".tt-msi";
-        unlink(tmp.c_str());
-        int wfd;
-        do { wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (wfd < 0 && errno == EINTR);
+        std::string tmp;
+        int wfd = open_unique_msi_tmp(dst, tmp);
         if (wfd < 0) { int e = errno; close(rfd); errno = e; return false; }
         auto chunk = tt::try_make_unique<uint8_t[]>(65536);
         if (!chunk) { close(wfd); close(rfd); unlink(tmp.c_str()); errno = ENOMEM; return false; }
@@ -1810,10 +1832,8 @@ static UINT install_medium(Package *p, const InstallJob &job, const std::vector<
             make_dirs(f0.target.substr(0, f0.target.find_last_of(u'\\')));
             std::string u = unix_path(f0.target);
             if (u.empty()) { p->log("cannot write %s: invalid path", u8(f0.target).c_str()); return false; }
-            std::string tmp = u + ".tt-msi." + std::to_string(idx);
-            unlink(tmp.c_str());
-            int wfd;
-            do { wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644); } while (wfd < 0 && errno == EINTR);
+            std::string tmp;
+            int wfd = open_unique_msi_tmp(u, tmp);
             if (wfd < 0) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
             auto ins = active.try_emplace(idx);
             ins.first->second.fd = wfd;

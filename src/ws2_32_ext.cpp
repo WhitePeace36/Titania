@@ -589,8 +589,12 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
                 if (d.ss_family == AF_INET && !((sockaddr_in *)&d)->sin_port) ((sockaddr_in *)&d)->sin_port = htons(9);
                 if (d.ss_family == AF_INET6 && !((sockaddr_in6 *)&d)->sin6_port) ((sockaddr_in6 *)&d)->sin6_port = htons(9);
                 int u = socket(d.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-                ok = u >= 0 && !connect(u, (sockaddr *)&d, dl);
-                if (u >= 0) close(u);
+                if (u >= 0) {
+                    int rc;
+                    do { rc = connect(u, (sockaddr *)&d, dl); } while (rc < 0 && errno == EINTR);
+                    ok = rc == 0;
+                    close(u);
+                }
             }
             v.push_back({ ok ? 0 : 1, sa });
         }
@@ -769,7 +773,12 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             return keep_fail(WSAEINVAL);
         int u = socket(dst.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
         sockaddr_storage loc; socklen_t ll = sizeof loc;
-        bool ok = u >= 0 && !connect(u, (sockaddr *)&dst, dl) && !getsockname(u, (sockaddr *)&loc, &ll);
+        bool ok = false;
+        if (u >= 0) {
+            int rc;
+            do { rc = connect(u, (sockaddr *)&dst, dl); } while (rc < 0 && errno == EINTR);
+            ok = rc == 0 && !getsockname(u, (sockaddr *)&loc, &ll);
+        }
         int e = errno;
         if (u >= 0) close(u);
         if (!ok) { errno = e; return fail(); }
@@ -896,9 +905,10 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
         /* the connection ended before: FD_CLOSE again (after FD_READ for data still unread); epoll
          * no longer reports the hang-up */
         char c; LONG f = WS_FD_CLOSE;
-        ssize_t k = recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        ssize_t k;
+        do { k = recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT); } while (k < 0 && errno == EINTR);
         if (k > 0) { f |= WS_FD_READ; s->errs[0] = 0; }
-        else if (k < 0 && errno != EAGAIN && errno != EINTR) { int pe = errno; note_stream_rst(s, pe); if (!s->peek_err) s->peek_err = pe; }
+        else if (k < 0 && errno != EAGAIN) { int pe = errno; note_stream_rst(s, pe); if (!s->peek_err) s->peek_err = pe; }
         post_events(s, f);
     } else {
         int ce = (s->rd_eof || s->dead) ? s->errs[5] : 0; memset(s->errs, 0, sizeof s->errs); s->errs[5] = ce;

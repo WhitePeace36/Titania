@@ -36,6 +36,7 @@
 #include <unistd.h>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifndef ERROR_FILE_NOT_FOUND
@@ -357,7 +358,9 @@ F lookup_api(const char *dll, const char *name)
 
 std::u16string to_lower_u16(const std::u16string &s)
 {
-    std::u16string out = s;
+    std::u16string out;
+    if (!tt::try_str_reserve(out, s.size())) return out;
+    out = s;
     for (char16_t &c : out) {
         if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
     }
@@ -1039,12 +1042,16 @@ bool reg_read_str(HANDLE k, const char16_t *val_name, std::u16string &out)
         out.clear();
         return true;
     }
-    if (bytes > 65536) bytes = 65536;
-    std::vector<WCHAR> buf((bytes + 1) / 2 + 1, 0);
+    if (bytes > UINT32_MAX - 4u) return false;
+    size_t wlen = (size_t)(bytes / sizeof(WCHAR)) + 2u;
+    std::vector<WCHAR> buf;
+    if (!tt::try_vec_grow(buf, wlen)) return false;
+    buf.assign(wlen, 0);
     DWORD rd = (DWORD)(buf.size() * sizeof(WCHAR));
     if (qv(k, (const WCHAR *)val_name, nullptr, &type, buf.data(), &rd) != 0) return false;
     size_t n = rd / sizeof(WCHAR);
     while (n > 0 && buf[n - 1] == 0) n--;
+    if (!tt::try_str_reserve(out, n)) return false;
     out.assign((const char16_t *)buf.data(), n);
     return true;
 }
@@ -1197,11 +1204,29 @@ void enum_registry_subkeys(const char16_t *key_path, std::vector<std::u16string>
     if (!open || !en || !close) return;
     HANDLE k = nullptr;
     if (open(reg_hklm(), (const WCHAR *)key_path, 0, REG_KEY_READ_, &k) != 0) return;
-    WCHAR name[260];
-    for (DWORD i = 0; i < 4096; i++) {
-        DWORD n = 259;
-        if (en(k, i, name, &n, nullptr, nullptr, nullptr, nullptr) != 0) break;
-        out.emplace_back((const char16_t *)name, n);
+    std::vector<WCHAR> name;
+    if (!tt::try_vec_grow(name, 260u)) { close(k); return; }
+    name.resize(260u);
+    for (DWORD i = 0; ; i++) {
+        DWORD n = (DWORD)(name.size() - 1u);
+        LONG rc = en(k, i, name.data(), &n, nullptr, nullptr, nullptr, nullptr);
+        while (rc == 234 /* ERROR_MORE_DATA */) {
+            size_t next_sz = 0;
+            if (!tt::checked_mul(name.size(), (size_t)2, &next_sz) || next_sz > (size_t)UINT32_MAX ||
+                !tt::try_vec_grow(name, next_sz)) {
+                close(k);
+                return;
+            }
+            name.resize(next_sz);
+            n = (DWORD)(name.size() - 1u);
+            rc = en(k, i, name.data(), &n, nullptr, nullptr, nullptr, nullptr);
+        }
+        if (rc != 0) break;
+        std::u16string s;
+        if (!tt::try_str_reserve(s, n) || !tt::try_vec_grow(out, out.size() + 1u)) break;
+        s.assign((const char16_t *)name.data(), n);
+        out.push_back(std::move(s));
+        if (i == UINT32_MAX) break;
     }
     close(k);
 }
@@ -1209,12 +1234,13 @@ void enum_registry_subkeys(const char16_t *key_path, std::vector<std::u16string>
 std::vector<std::u16string> enumerate_all_channels()
 {
     std::vector<std::u16string> result;
+    std::unordered_set<std::u16string> seen;
     auto add_unique = [&](const std::u16string &ch) {
         if (!is_valid_channel_path(ch)) return;
-        for (const auto &e : result) {
-            if (eq_ci(e, ch)) return;
-        }
-        result.push_back(ch);
+        std::u16string lo = to_lower_u16(ch);
+        if (lo.empty() && !ch.empty()) return;
+        if (!seen.insert(std::move(lo)).second) return;
+        if (tt::try_vec_grow(result, result.size() + 1u)) result.push_back(ch);
     };
     for (const auto &b : kBuiltinChannels) add_unique(b.name);
     std::vector<std::u16string> reg_ch;
@@ -1394,10 +1420,13 @@ static const struct {
 std::vector<std::u16string> enumerate_all_publishers()
 {
     std::vector<std::u16string> out;
+    std::unordered_set<std::u16string> seen;
     auto add_unique = [&](const std::u16string &p) {
         if (p.empty()) return;
-        for (const auto &e : out) if (eq_ci(e, p)) return;
-        out.push_back(p);
+        std::u16string lo = to_lower_u16(p);
+        if (lo.empty()) return;
+        if (!seen.insert(std::move(lo)).second) return;
+        if (tt::try_vec_grow(out, out.size() + 1u)) out.push_back(p);
     };
     for (const auto &b : kBuiltinPublishers) add_unique(b.name);
 
