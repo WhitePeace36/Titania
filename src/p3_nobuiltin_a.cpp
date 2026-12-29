@@ -3258,7 +3258,8 @@ static void fe_raw_free_buf(void *p)
     size_t sz = st->buf_sz;
     BYTE *b = __atomic_exchange_n(&st->buf, (BYTE *)nullptr, __ATOMIC_ACQ_REL);
     if (b) {
-        tt_poke_zero(b, sz);
+        size_t w = 0;
+        tt_poke_zero(b, sz, &w);
         tt_heap_free(b);
     }
 }
@@ -3269,7 +3270,7 @@ static void fe_raw_cleanup_host(void *p)
     if (!st) return;
     size_t sz = st->buf_sz;
     BYTE *b = __atomic_exchange_n(&st->buf, (BYTE *)nullptr, __ATOMIC_ACQ_REL);
-    if (b) tt_poke_zero(b, sz);
+    if (b) { size_t w = 0; tt_poke_zero(b, sz, &w); }
     const bool defer = tt_unwind_ending || tt_nosuspend;
     if (st->fd >= 0) { close(st->fd); st->fd = -1; }
     if (defer) {

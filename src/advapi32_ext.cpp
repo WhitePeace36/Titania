@@ -4077,7 +4077,7 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
     if (!buf) { close(fd); return ERR_NOT_ENOUGH_MEMORY_; }
     tt::UnwindUndo fd_undo((void *)(intptr_t)fd, [](void *p) { close((int)(intptr_t)p); }, true);
     tt::UnwindUndo buf_free_undo(buf, [](void *p) { tt_heap_free(p); });
-    tt::UnwindUndo buf_wipe_undo(buf, [](void *p) { tt_poke_zero(p, kEfsBufSz); }, true);
+    tt::UnwindUndo buf_wipe_undo(buf, [](void *p) { size_t w = 0; tt_poke_zero(p, kEfsBufSz, &w); }, true);
     DWORD res = ERR_SUCCESS_;
     for (;;) {
         ssize_t n = read(fd, buf, kEfsBufSz);
@@ -4090,7 +4090,7 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
     }
     buf_wipe_undo.end();
     buf_free_undo.end();
-    tt_poke_zero(buf, kEfsBufSz);
+    { size_t w = 0; tt_poke_zero(buf, kEfsBufSz, &w); }
     tt_heap_free(buf);
     fd_undo.end();
     close(fd);
@@ -4119,7 +4119,7 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
     if (!buf) { close(fd); return ERR_NOT_ENOUGH_MEMORY_; }
     tt::UnwindUndo fd_undo((void *)(intptr_t)fd, [](void *p) { close((int)(intptr_t)p); }, true);
     tt::UnwindUndo buf_free_undo(buf, [](void *p) { tt_heap_free(p); });
-    tt::UnwindUndo buf_wipe_undo(buf, [](void *p) { tt_poke_zero(p, kEfsBufSz); }, true);
+    tt::UnwindUndo buf_wipe_undo(buf, [](void *p) { size_t w = 0; tt_poke_zero(p, kEfsBufSz, &w); }, true);
     DWORD res = ERR_SUCCESS_;
     for (;;) {
         ULONG len = (ULONG)kEfsBufSz;
@@ -4139,7 +4139,7 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
     }
     buf_wipe_undo.end();
     buf_free_undo.end();
-    tt_poke_zero(buf, kEfsBufSz);
+    { size_t w = 0; tt_poke_zero(buf, kEfsBufSz, &w); }
     tt_heap_free(buf);
     fd_undo.end();
     close(fd);

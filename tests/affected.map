@@ -21220,3 +21220,11 @@ tests/test_p3_sm_logcap_env_1440.c    ^test_p3_sm_logcap_env_1440\b
 src/ddraw.cpp                         ^test_p3_cont16_dd_mfs_1440\b
 src/mfsource.cpp                      ^test_p3_cont16_dd_mfs_1440\b
 tests/test_p3_cont16_dd_mfs_1440.c    ^test_p3_cont16_dd_mfs_1440\b
+
+# test_p0_poke_zero_prim_1440: P0 systemic tt_poke_zero / tt_poke_copy writable pre-probe primitive fix
+src/util/guest_copy.h                 ^test_p0_poke_zero_prim_1440\b
+src/ntdll_rtl_ext.cpp                 ^test_p0_poke_zero_prim_1440\b
+src/advapi32_ext.cpp                  ^test_p0_poke_zero_prim_1440\b
+src/crypto_ncrypt.inc                 ^test_p0_poke_zero_prim_1440\b
+src/p3_nobuiltin_a.cpp                ^test_p0_poke_zero_prim_1440\b
+tests/test_p0_poke_zero_prim_1440.c   ^test_p0_poke_zero_prim_1440\b

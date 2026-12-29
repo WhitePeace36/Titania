@@ -36,7 +36,19 @@
 #include <cpuid.h>
 #include <new>
 
-/* Out-of-line fault-safe copy entry points for src/util/guest_probe.h (avoids COMDAT tt_peek_table refs). */
+/* Out-of-line fault-safe copy & write-probe entry points (avoids COMDAT tt_peek_table refs and WINAPI XMM6-15 spills). */
+WINAPI bool tt_mem_writable_ms(void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (last < a) return false;   /* wraps around */
+    for (;;) {
+        if (!tt_touch_write_byte((void *)a)) return false;
+        if ((a | 4095u) >= last) return true;
+        a = (a | 4095u) + 1;
+    }
+}
 bool tt_probe_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy(dst, src, n); }
 bool tt_probe_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
 #include <atomic>

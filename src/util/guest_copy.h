@@ -25,8 +25,8 @@ template <bool release = false, typename T> static inline __attribute__((always_
 fault:
     return false;
 }
-/* a copy into the program's memory. Either side may fault (tt_peek_fault_addr/tt_peek_fault_vm say where); done: the bytes copied */
-static inline bool tt_poke_copy(void *dst, const void *src, size_t n, size_t *done = nullptr)
+/* Raw fault-safe copy without pre-probing dst; used by tt_peek_copy and done-tracking/pre-checked callers. */
+static inline bool tt_poke_copy_raw(void *dst, const void *src, size_t n, size_t *done = nullptr)
 {
     size_t rem = n;
     int ok = 1;
@@ -45,13 +45,22 @@ static inline bool tt_poke_copy(void *dst, const void *src, size_t n, size_t *do
     if (done) *done = n - rem;
     return ok != 0;
 }
+extern WINAPI bool tt_mem_writable_ms(void *p, size_t n);   /* ntdll_rtl_ext.cpp: ms_abi write-probe (0 XMM6-15 spills in WINAPI callers) */
+/* a copy into the program's memory. Either side may fault (tt_peek_fault_addr/tt_peek_fault_vm say where); done: the bytes copied.
+ * When !done, pre-check multi-page or wrapping dst ranges before writing so bad lengths cannot corrupt leading pages. */
+static inline bool tt_poke_copy(void *dst, const void *src, size_t n, size_t *done = nullptr)
+{
+    if (!done && n > 4096u - ((uintptr_t)dst & 4095u) && !tt_mem_writable_ms(dst, n)) return false;
+    return tt_poke_copy_raw(dst, src, n, done);
+}
 /* zeros into the program's memory, as tt_poke_copy */
 static inline bool tt_poke_zero(void *dst, size_t n, size_t *done = nullptr)
 {
+    if (!done && n && !tt_mem_writable_ms(dst, n)) return false;
     alignas(64) static const uint8_t zeros[4096] = {};
     size_t at = 0, part = 0;
     bool ok = true;
-    for (; ok && at < n; at += part) ok = tt_poke_copy((uint8_t *)dst + at, zeros, n - at < sizeof zeros ? n - at : sizeof zeros, &part);
+    for (; ok && at < n; at += part) ok = tt_poke_copy_raw((uint8_t *)dst + at, zeros, n - at < sizeof zeros ? n - at : sizeof zeros, &part);
     if (done) *done = at;
     return ok;
 }
@@ -63,7 +72,7 @@ static inline bool tt_peek_copy(void *dst, const void *src, size_t n, size_t *do
         *(volatile uint8_t *)dst = 0;
         *((volatile uint8_t *)dst + n - 1) = 0;
     }
-    return tt_poke_copy(dst, src, n, done);
+    return tt_poke_copy_raw(dst, src, n, done);
 }
 
 #endif

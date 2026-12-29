@@ -3243,7 +3243,7 @@ void dng_drop_guest_buf(void *p)
 {
     auto *g = static_cast<DngGuestBuf *>(p);
     if (g->data) {
-        if (g->len) tt_poke_zero(g->data, g->len);
+        if (g->len) { size_t w = 0; tt_poke_zero(g->data, g->len, &w); }
         tt_heap_free(g->data);
     }
     delete g;
@@ -3653,7 +3653,7 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
     if (!tt_poke(pcb_data, out_sz) || !tt_poke(ppb_data, out)) {
         ULONG zero = 0;
         tt_poke(pcb_data, zero);
-        if (plain_sz) tt_poke_zero(out, plain_sz);
+        if (plain_sz) { size_t w = 0; tt_poke_zero(out, plain_sz, &w); }
         delete desc_out;
         dng_free(mp, out);
         return NTE_INVALID_PARAMETER__;
@@ -3670,7 +3670,7 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
             dng_close<nc_prot_desc>(desc_out, NC_DESC_MAGIC);
             tt_poke(ppb_data, nul_b);
             tt_poke(pcb_data, zero);
-            if (plain_sz) tt_poke_zero(out, plain_sz);
+            if (plain_sz) { size_t w = 0; tt_poke_zero(out, plain_sz, &w); }
             dng_free(mp, out);
             return NTE_INVALID_PARAMETER__;
         }
