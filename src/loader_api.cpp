@@ -1647,9 +1647,13 @@ static bool is_known_core_dll(const char *lname)
 extern "C" WINAPI bool tt_thread_has_teb_ms(void);   /* process_thread.cpp: 0-spill ms_abi leaf */
 static inline HMODULE peb_image_base(void)
 {
-    uint8_t *peb = tt_thread_has_teb_ms() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
+    void *peb = tt_peb;
+    if (tt_thread_has_teb_ms()) {
+        void *tpeb = nullptr;
+        if (tt_peek_ptr(tt_teb() + TEB_Peb, &tpeb)) peb = tpeb;
+    }
     void *img = nullptr;
-    if (peb && tt_peek_ptr(peb + PEB_ImageBaseAddress, &img))
+    if (peb && tt_peek_ptr((uint8_t *)peb + PEB_ImageBaseAddress, &img))
         return (HMODULE)img;
     return tt_main_module ? (HMODULE)tt_main_module->base : NULL;
 }
@@ -3422,9 +3426,12 @@ static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
         return b;
     }
     if (!h) {
-        if (!tt_main_module) return NULL;
-        if (size) *size = tt_main_module->size;
-        return tt_main_module->base;
+        h = peb_image_base();
+        if (!h || ((uintptr_t)h & 3)) return NULL;
+        if (tt_main_module && (uint8_t *)h == tt_main_module->base) {
+            if (size) *size = tt_main_module->size;
+            return tt_main_module->base;
+        }
     }
     uint8_t *mod_base = tt::with_module_by_addr(h, [h, size](tt_module *m) -> uint8_t * {
         if (!m || m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)) return NULL;
@@ -3547,7 +3554,7 @@ static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, W
     NTSTATUS st = res_locate(have ? &c : NULL, type, name, lang, 3, false, &r);
     if (!st) return r;
     if (have && st != (NTSTATUS)0xC0000005 && st != (NTSTATUS)0xC000000D && res_has_mui_config(c)) {
-        HMODULE real_h = h ? h : (tt_main_module ? (HMODULE)tt_main_module->base : NULL);
+        HMODULE real_h = h ? h : peb_image_base();
         HMODULE alt = NULL;
         DWORD mui_err = 0;
         if (tt_alt_res_resolve(real_h, lang, &alt, &mui_err) && alt) {
@@ -3696,7 +3703,7 @@ static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res)
     memcpy(&ent, res, sizeof ent);
     bool raw_file = (((uintptr_t)h & 3u) == 1u);
     if ((uintptr_t)res < (uintptr_t)base || (uintptr_t)res - (uintptr_t)base >= size) {
-        HMODULE real_h = h ? h : (tt_main_module ? (HMODULE)tt_main_module->base : NULL);
+        HMODULE real_h = h ? h : peb_image_base();
         uint8_t *ab = nullptr; size_t asz = 0; bool araw = false;
         if (tt_alt_res_find_entry(real_h, res, &ab, &asz, &araw)) { base = ab; size = asz; raw_file = araw; }
     }
@@ -3951,7 +3958,7 @@ static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res)
     memcpy(&ent, res, sizeof ent);
     bool raw_file = (((uintptr_t)h & 3u) == 1u);
     if ((uintptr_t)res < (uintptr_t)base || (uintptr_t)res - (uintptr_t)base >= img_size) {
-        HMODULE real_h = h ? h : (tt_main_module ? (HMODULE)tt_main_module->base : NULL);
+        HMODULE real_h = h ? h : peb_image_base();
         uint8_t *ab = nullptr; size_t asz = 0; bool araw = false;
         if (tt_alt_res_find_entry(real_h, res, &ab, &asz, &araw)) { base = ab; img_size = asz; raw_file = araw; }
     }

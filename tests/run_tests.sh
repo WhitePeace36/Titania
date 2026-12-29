@@ -9499,6 +9499,7 @@ finally:
     os.unlink(lg_neg.name)
 print("TEST_P0_BODYCAM_EAC_P6_1440 OK")
 '
+run "test_h45_p1_sib_sus_sync_1440 (Bug Hunt 44/45 P1/P2 siblings & ABA: LdrQueryImageFileExecutionOptions RW->RO no-clobber, live PEB->ImageBaseAddress + fault-safe TEB->Peb, NtImpersonateThread SecurityIdentification downgrade, asleep GetThreadContext re-check, SetHandleInformation atomic + KeepErrno)" "TEST_H45_P1_SIB_SUS_SYNC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h45_p1_sib_sus_sync_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -446,6 +446,7 @@ static WINAPI NTSTATUS_S tt_NtImpersonateThread(HANDLE server_thread_h, HANDLE c
     token *dup = token_copy(src, new_kind);
     if (src_owned) token_unref(src);
     if (!dup) return ST_INSUFFICIENT_RES;
+    dup = impersonation_apply_downgrade(dup, false);
     set_thread_token(srv, dup);
     return ST_OK;
 }

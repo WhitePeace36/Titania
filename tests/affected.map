@@ -22116,3 +22116,14 @@ src/loader.cpp                        ^test_p0_bodycam_eac_p6_1440\b
 Makefile                              ^test_p0_bodycam_eac_p6_1440\b
 tests/anticheat_unix.c                ^test_p0_bodycam_eac_p6_1440\b
 tests/test_p0_bodycam_eac_p6_1440.c   ^test_p0_bodycam_eac_p6_1440\b
+
+
+# test_h45_p1_sib_sus_sync_1440: Bug Hunt 44/45 P1/P2 siblings & ABA (H45-SIB-02/03/04, H45-SIW-08, H44-SCW-05/08)
+src/ntdll_ldr.cpp                     ^test_h45_p1_sib_sus_sync_1440\b
+src/loader_api.cpp                    ^test_h45_p1_sib_sus_sync_1440\b
+src/ntdll_sec_syscalls.cpp            ^test_h45_p1_sib_sus_sync_1440\b
+src/security.cpp                      ^test_h45_p1_sib_sus_sync_1440\b
+src/security_internal.h               ^test_h45_p1_sib_sus_sync_1440\b
+src/process_suspend.cpp               ^test_h45_p1_sib_sus_sync_1440\b
+src/sync.cpp                          ^test_h45_p1_sib_sus_sync_1440\b
+tests/test_h45_p1_sib_sus_sync_1440.c ^test_h45_p1_sib_sus_sync_1440\b

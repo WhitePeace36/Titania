@@ -32,6 +32,7 @@ static_assert(tt_custom_kind_unique_check(TT_CK_TOOLHELP), "TT_OBJ_CUSTOM kind t
 #include "util/io_threads.h"
 #include "util/named_object.h"
 #include "util/try_alloc.h"
+#include "util/keep_errno.h"
 #include <stddef.h>
 #include <sys/stat.h>
 #include <string>
@@ -838,8 +839,13 @@ HANDLE tt_handle_alloc_sa(tt_object *o, const void *sa)
     if (sa) {
         if (tt_sa_inherit(sa)) flags = 1;
         if (o->type == TT_OBJ_FILE && !o->u.file.pipe && !o->sd && o->u.file.fd >= 0) {
-            struct stat st;
-            if (fstat(o->u.file.fd, &st) == 0 && S_ISFIFO(st.st_mode)) tt_object_created(o, sa);
+            bool is_fifo = false;
+            {
+                tt::KeepErrno ke;
+                struct stat st;
+                is_fifo = (fstat(o->u.file.fd, &st) == 0 && S_ISFIFO(st.st_mode));
+            }
+            if (is_fifo) tt_object_created(o, sa);
         }
     }
     return handle_alloc_flags_access(o, flags, 0);
@@ -854,7 +860,11 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
     if (o->type == TT_OBJ_SOCKET) fl |= 4u;
     else if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
         if (o->u.file.sock) fl |= 4u;
-        else if (!o->u.file.pipe) { struct stat st; if (!fstat(o->u.file.fd, &st) && S_ISSOCK(st.st_mode)) fl |= 4u; }
+        else if (!o->u.file.pipe) {
+            tt::KeepErrno ke;
+            struct stat st;
+            if (!fstat(o->u.file.fd, &st) && S_ISSOCK(st.st_mode)) fl |= 4u;
+        }
     }
     uint32_t idx = (uint32_t)(v / 4), s = hstripe_of(idx);
     const HandleSlot e = slot_at(idx);
@@ -1882,14 +1892,25 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetHandleInformation(H
 static WINAPI BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
 {
     if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) { tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */); return FALSE; }
-    tt::Ref o = tt::handle(h, 0);
-    if (!o) {
-        if (is_user_object_handle_val((uintptr_t)h) && tt_user_object_set_flags(h, (uint8_t)(m & 3u), (uint8_t)(f & 3u))) return TRUE;
-        tt_set_last_nt_error((NTSTATUS)0xC0000008);
-        return FALSE;
+    /* H44-SCW-05: validate slot and update flags atomically under one hstripe_lock to eliminate handle-slot ABA. */
+    uintptr_t v = (uintptr_t)h;
+    if (v >= 4) {
+        const HandleSlot e = slot_at(v / 4);
+        if (e.obj) {
+            uint32_t s = hstripe_of((uint32_t)(v / 4));
+            hstripe_lock(s);
+            bool ok = (*e.obj != nullptr);
+            if (ok) {
+                uint8_t mask = (uint8_t)(m & 3u);
+                if (mask) __atomic_store_n(e.flags, (uint8_t)((*e.flags & ~mask) | ((uint8_t)f & mask)), __ATOMIC_RELAXED);
+            }
+            hstripe_unlock(s);
+            if (ok) return TRUE;
+        }
     }
-    tt_handle_set_flags(h, (uint8_t)(m & 3), (uint8_t)(f & 3));
-    return TRUE;
+    if (is_user_object_handle_val(v) && tt_user_object_set_flags(h, (uint8_t)(m & 3u), (uint8_t)(f & 3u))) return TRUE;
+    tt_set_last_nt_error((NTSTATUS)0xC0000008);
+    return FALSE;
 }
 
 /* named objects: an index of this process's named objects (the shared namespace behind it is
@@ -2324,6 +2345,7 @@ static TT_AI bool q_claim(tt_wait_q *q, int v)
  * when their owner thread exits (abandon_mutexes). */
 static bool owner_gone(pid_t tid)
 {
+    tt::KeepErrno ke;
     char p[32]; snprintf(p, sizeof p, "/proc/self/task/%d", (int)tid);
     if (!access(p, F_OK)) return false;
     snprintf(p, sizeof p, "/proc/%d", (int)tid);   /* a thread of another process: /proc/<tid> resolves too */
@@ -4285,7 +4307,10 @@ void tt_thread_end_stamp(tt_thread *t, const struct rusage *cpu)
 void tt_thread_end_self(tt_thread *t)
 {
     struct rusage ru = {};
-    getrusage(RUSAGE_THREAD, &ru);
+    {
+        tt::KeepErrno ke;
+        getrusage(RUSAGE_THREAD, &ru);
+    }
     tt_thread_end_stamp(t, &ru);
 }
 /* t: the calling thread */

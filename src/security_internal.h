@@ -347,6 +347,7 @@ sid_buf token_integrity(const token *t);
 token *token_new(DWORD kind);
 token *token_of(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out = nullptr);
 void impersonate_anonymous_on(tt_thread *thr);
+token *impersonation_apply_downgrade(token *k, bool copy_on_downgrade);
 sid_buf token_owner_sid(const token *t);
 bool token_priv_enabled(token *t, DWORD luid);
 void token_ref(token *t);

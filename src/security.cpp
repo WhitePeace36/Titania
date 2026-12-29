@@ -1055,7 +1055,7 @@ static bool impersonation_needs_downgrade(token *target)
     if (caller->filtered && !target->filtered) return true;
     return !sid_eq(token_user_sid(caller).b, token_user_sid(target).b);
 }
-static token *impersonation_apply_downgrade(token *k, bool copy_on_downgrade)
+token *tt_sec::impersonation_apply_downgrade(token *k, bool copy_on_downgrade)
 {
     if (!k || !impersonation_needs_downgrade(k)) return k;
     DWORD dk = imp_kind(1 /* SecurityIdentification */) | (k->kind & IMP_ANONYMOUS);

@@ -3758,6 +3758,9 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
     DWORD err = 0;
     DWORD exc_active = 0;
     pthread_mutex_lock(&suspend_lock);
+    /* H45-SIB-04: re-check TT_SUSP_IN_SLEEP under suspend_lock in case a concurrent SuspendThread parked t after L3745. */
+    if (__atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) == TT_SUSP_IN_SLEEP)
+        tt_asleep_to_handler_locked(t, false);
     susp_ctx_lock(t);
     CONTEXT *sctx = __atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE);
     CONTEXT *sshown = __atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE);

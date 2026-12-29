@@ -712,13 +712,21 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
 {
     if (!key || !value) return ST_INVALID_PARAMETER;
     if ((uintptr_t)value > tt_probe_user_max()) return ST_ACCESS_VIOLATION;
-    size_t vn = 0;
     NTSTATUS pst = 0;
     std::u16string k;
     if (!tt_probe_unicode_string(key, k, &pst)) return pst;
     if (out_size && !tt_probe_write_range(out_size, sizeof(*out_size), &pst)) return pst;
-    if (!tt_safe_wcsnlen(value, 32768, &vn) || vn >= 32768) return ST_ACCESS_VIOLATION;
-    if (!tt_probe_read_range(value, (vn + 1) * sizeof(WCHAR), &pst)) return pst;
+    if (in_size && !tt_probe_write_range(data, in_size, &pst)) return pst;
+    std::u16string vname;
+    bool terminated = false;
+    for (size_t i = 0; i < 32768u; i++) {
+        WCHAR c = 0;
+        if (!tt_probe_read_val(value + i, &c, &pst)) return pst;
+        if (!c) { terminated = true; break; }
+        if (!tt::try_str_reserve(vname, vname.size() + 1u)) return ST_NO_MEMORY;
+        vname.push_back(c);
+    }
+    if (!terminated) return ST_ACCESS_VIOLATION;
     struct OA { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SD, *SQOS; };
     API(close, "ntdll", NtClose, NTSTATUS (WINAPI *NtClose_t)(HANDLE));
     size_t bs = k.find_last_of(u'\\');
@@ -729,20 +737,31 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
     OA oa = { sizeof oa, NULL, &ps, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
     HANDLE hk = NULL;
     if (NTSTATUS st = tt_nt_open_key_ex_internal(&hk, 1 /* KEY_QUERY_VALUE */, &oa, 0, false)) return st;
-    UNICODE_STRING vs = {}; vs.Length = vs.MaximumLength = (USHORT)(vn * 2); vs.Buffer = (WCHAR *)value;
+    UNICODE_STRING vs = {};
+    vs.Length = vs.MaximumLength = (USHORT)(vname.size() * 2);
+    vs.Buffer = (WCHAR *)vname.c_str();
+    auto poke_fault = []() -> NTSTATUS {
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACCESS_VIOLATION;
+    };
     /* KEY_VALUE_PARTIAL_INFORMATION { TitleIndex, Type, DataLength, Data[] } */
     std::vector<BYTE> buf;
     ULONG vt = 0, len = 0;
     NTSTATUS st;
     if (type == 4 /* REG_DWORD */) {
-        if (out_size) *out_size = sizeof(ULONG);
-        if (in_size < sizeof(ULONG)) st = ST_BUFFER_OVERFLOW;
-        else if (!(st = query_value_partial(hk, &vs, buf, &vt, &len, UINT32_MAX))) {
+        ULONG dw_len = sizeof(ULONG);
+        if (in_size < sizeof(ULONG)) {
+            st = ST_BUFFER_OVERFLOW;
+            if (out_size) {
+                if (!tt_probe_write_range(out_size, sizeof *out_size, &pst)) st = pst;
+                else if (!tt_poke_copy(out_size, &dw_len, sizeof dw_len)) st = poke_fault();
+            }
+        } else if (!(st = query_value_partial(hk, &vs, buf, &vt, &len, UINT32_MAX))) {
             ULONG v = 0;
-            if (vt == 4 && len >= 4) memcpy(&v, buf.data() + 12, 4);
-            else {   /* a string: hex digits */
+            if (vt == 4 && len >= 4 && 12u + 4u <= buf.size()) memcpy(&v, buf.data() + 12, 4);
+            else if (buf.size() > 12u) {   /* a string: hex digits */
                 const char16_t *s = (const char16_t *)(buf.data() + 12);
-                for (ULONG i = 0; i < len / 2 && s[i]; i++) {
+                ULONG chars = std::min<ULONG>(len / 2, (ULONG)((buf.size() - 12u) / 2));
+                for (ULONG i = 0; i < chars && s[i]; i++) {
                     char16_t c = s[i]; int d = c >= '0' && c <= '9' ? c - '0' : (c | 0x20) >= 'a' && (c | 0x20) <= 'f' ? (c | 0x20) - 'a' + 10 : -1;
                     if (d < 0) break;
                     v = v * 16 + (ULONG)d;
@@ -750,17 +769,24 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
             }
             if (!data) st = ST_ACCESS_VIOLATION;
             else if (!tt_probe_write_range(data, sizeof v, &pst)) st = pst;
-            else memcpy(data, &v, sizeof v);
+            else if (out_size && !tt_probe_write_range(out_size, sizeof *out_size, &pst)) st = pst;
+            else if (!tt_poke_copy(data, &v, sizeof v)) st = poke_fault();
+            else if (out_size && !tt_poke_copy(out_size, &dw_len, sizeof dw_len)) st = poke_fault();
         }
     } else {
         st = query_value_partial(hk, &vs, buf, &vt, &len, in_size);
-        if (!st || st == ST_BUFFER_OVERFLOW) {
-            if (out_size) *out_size = len;
-            if (!st && len) {
-                if (!data) st = ST_ACCESS_VIOLATION;
-                else if (!tt_probe_write_range(data, len, &pst)) st = pst;
-                else memcpy(data, buf.data() + 12, len);
+        if (st == ST_BUFFER_OVERFLOW || st == ST_BUFFER_TOO_SMALL) {
+            if (out_size) {
+                if (!tt_probe_write_range(out_size, sizeof *out_size, &pst)) st = pst;
+                else if (!tt_poke_copy(out_size, &len, sizeof len)) st = poke_fault();
             }
+        } else if (!st) {
+            const bool copy_data = len && 12u + len <= buf.size();
+            if (len && !data) st = ST_ACCESS_VIOLATION;
+            else if (copy_data && !tt_probe_write_range(data, len, &pst)) st = pst;
+            else if (out_size && !tt_probe_write_range(out_size, sizeof *out_size, &pst)) st = pst;
+            else if (copy_data && !tt_poke_copy(data, buf.data() + 12, len)) st = poke_fault();
+            else if (out_size && !tt_poke_copy(out_size, &len, sizeof len)) st = poke_fault();
         }
     }
     close(hk);
