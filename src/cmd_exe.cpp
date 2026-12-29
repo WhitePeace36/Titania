@@ -98,7 +98,6 @@ int in_call = 0;   /* inside call: a batch file returns to the caller */
 bool call_direct = false;   /* true only for the immediate command invoked by b_call */
 int inproc_depth = 0;   /* nested in-process cmd.exe recursion guard */
 CLI_API(kernel32, GetTempPathW, DWORD, (DWORD, WCHAR *))
-CLI_API(kernel32, GetTempFileNameW, UINT, (const WCHAR *, const WCHAR *, UINT, WCHAR *))
 CLI_API(kernel32, SetEndOfFile, BOOL, (HANDLE))
 CLI_API(kernel32, FormatMessageW, DWORD, (DWORD, const void *, DWORD, DWORD, WCHAR *, DWORD, void *))
 CLI_API(kernel32, CompareStringW, int, (DWORD, DWORD, const WCHAR *, int, const WCHAR *, int))
@@ -262,9 +261,15 @@ void fail(const IO &io, const ws &s) { write_to(io.err, s); }
 /* the system's text of an error, with its line end */
 ws sys_text(DWORD e)
 {
-    WCHAR b[512];
-    const DWORD n = FormatMessageW_()(0x1200 /* FROM_SYSTEM | IGNORE_INSERTS */, nullptr, e, 0x409, b, 512, nullptr);
-    return n ? ws((const char16_t *)b, n) : u"Error " + num(e) + u"\n";
+    WCHAR *b = nullptr;
+    const DWORD n = FormatMessageW_()(0x1300 /* ALLOCATE_BUFFER | FROM_SYSTEM | IGNORE_INSERTS */, nullptr, e, 0x409, (WCHAR *)&b, 0, nullptr);
+    if (!n || !b) {
+        if (b) LocalFree_()(b);
+        return u"Error " + num(e) + u"\n";
+    }
+    ws r((const char16_t *)b, n);
+    LocalFree_()(b);
+    return r;
 }
 /* rc of a command whose output is its result (echo, type, dir, set), or 1 when that did not get onto the disk (bug: ERRORLEVEL 0) */
 int told(const IO &io, int rc)
@@ -2582,16 +2587,44 @@ int run_body(const ws &body, IO io);
 /* FOR /F: the lines of the source, split into tokens */
 HANDLE open_temp_file(ws &path_out)
 {
-    tt::Malloc<WCHAR> tbuf((WCHAR *)malloc(2048 * sizeof(WCHAR)));
-    if (!tbuf) return BAD;
-    WCHAR *tdir = tbuf.get(), *tfile = tbuf.get() + 1024;
-    DWORD tdl = GetTempPathW_()(1024, tdir);
-    if (!tdl || tdl >= 1024 || !GetTempFileNameW_()(tdir, (const WCHAR *)u"cmd", 0, tfile)) return BAD;
+    ws tdir;
+    {
+        WCHAR b[1024];
+        DWORD l = GetTempPathW_()(1024, b);
+        if (!l) return BAD;
+        if (l < 1024) {
+            tdir.assign((const char16_t *)b, l);
+        } else {
+            for (int tries = 0; tries < 4; tries++) {
+                DWORD cap = l + 1;
+                if (cap < l || !tt::try_str_reset_resize(tdir, cap)) return BAD;
+                DWORD l2 = GetTempPathW_()(cap, (WCHAR *)&tdir[0]);
+                if (!l2) return BAD;
+                if (l2 < cap) { tdir.resize(l2); break; }
+                l = l2;
+                if (tries == 3) return BAD;
+            }
+        }
+    }
+    while (!tdir.empty() && !tdir.back()) tdir.pop_back();
+    if (tdir.empty()) return BAD;
+    if (tdir.back() != u'\\' && tdir.back() != u'/') tdir += u'\\';
+    static std::atomic<unsigned> tmp_seq{ 0 };
     SecAttr sa = { sizeof sa, nullptr, TRUE };
-    HANDLE th = CreateFileW_()(tfile, 0xC0000000u, 7, &sa, 2 /* CREATE_ALWAYS */, 0x04000100u /* TEMP | DELETE_ON_CLOSE */, nullptr);
-    if (th == BAD) { DeleteFileW_()(tfile); return BAD; }
-    path_out = ws((const char16_t *)tfile);
-    return th;
+    const unsigned pid = (unsigned)getpid();
+    for (unsigned tries = 0; tries < 0x10000u; tries++) {
+        unsigned seq = tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+        ws cand = tdir + u"cmd" + num(((unsigned long long)pid << 16) ^ (unsigned long long)seq, true) + u".tmp";
+        HANDLE th = CreateFileW_()(W(cand), 0xC0000000u, 7, &sa, 1 /* CREATE_NEW */, 0x04000100u /* TEMP | DELETE_ON_CLOSE */, nullptr);
+        if (th != BAD) {
+            path_out = std::move(cand);
+            return th;
+        }
+        DWORD e = GetLastError_()();
+        if (e != 80 /* ERROR_FILE_EXISTS */ && e != 183 /* ERROR_ALREADY_EXISTS */ && e != 32 /* ERROR_SHARING_VIOLATION */)
+            return BAD;
+    }
+    return BAD;
 }
 
 ws builtin_name_of(const ws &t)

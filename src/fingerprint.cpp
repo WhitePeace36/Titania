@@ -14,6 +14,7 @@
 #include "fingerprint.h"
 #include "prefix_tools.h"
 #include "util/guid.h"
+#include "util/keep_errno.h"
 #include "util/open_eintr.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -62,6 +63,7 @@ std::string host_path(const char *abs) { return fp_root() + abs; }
 
 std::string read_line(const std::string &abs)
 {
+    tt::KeepErrno ke;
     std::string p = fp_root() + abs;
     char buf[512] = "";
     FILE *f = fopen(p.c_str(), "re");
@@ -100,6 +102,7 @@ uint64_t machine_hash(const char *salt) { return fnv(machine_id(), fnv(salt)); }
  * whether this process could open it. */
 std::string dmi(const char *field)
 {
+    tt::KeepErrno ke;
     std::string p = "/sys/class/dmi/id/" + std::string(field);
     struct stat st;
     if (stat((fp_root() + p).c_str(), &st) || !(st.st_mode & S_IROTH)) return "";
@@ -157,6 +160,7 @@ static bool is_mmc_subdev(const char *n)
 }
 static std::string disk_serial(const std::string &n, udev_file *udev)
 {
+    tt::KeepErrno ke;
     std::string base = "/sys/block/" + n;
     std::string s = trim(read_line(base + "/device/serial"));
     if (s.empty()) s = trim(read_line(base + "/serial"));
@@ -262,6 +266,7 @@ static std::string real(const std::string &p)
 }
 std::string system_disk()
 {
+    tt::KeepErrno ke;
     static const std::string disk = [] {
         std::string src, type;
         if (!mount_of(real(std::string(tt_prefix ? tt_prefix : "") + "/drive_c"), &src, &type, true)) return std::string();
@@ -271,6 +276,7 @@ std::string system_disk()
 }
 bool disk_removable(const std::string &n)
 {
+    tt::KeepErrno ke;
     if (read_line("/sys/block/" + n + "/removable") == "1") return true;
     char *rp = realpath(host_path(("/sys/block/" + n).c_str()).c_str(), nullptr);
     bool usb = rp && strstr(rp, "/usb");
@@ -311,6 +317,7 @@ static bool kept_disks(const std::string &event, std::vector<disk> &out)
  * drive 0 and nvme0n1/nvme1n1 could swap between boots). One list for WMI and \\.\PhysicalDriveN. */
 std::vector<disk> physical_disks()
 {
+    tt::KeepErrno ke;
     const std::string event = read_line("/sys/kernel/uevent_seqnum");   /* (before the list; "" in some sandboxes: nothing is kept) */
     std::vector<disk> out;
     if (kept_disks(event, out)) return out;
@@ -379,6 +386,7 @@ std::vector<disk> physical_disks()
 }
 int volume_extent(const std::string &unix_path, unsigned long long *start, unsigned long long *len, unsigned *partno)
 {
+    tt::KeepErrno ke;
     *start = *len = 0; *partno = 0;
     std::string src, type;
     if (!mount_of(real(unix_path), &src, &type, true)) return -1;
@@ -436,6 +444,7 @@ std::string cpu_brand()
  * maximum; without cpufreq (a VM) the fixed clock /proc/cpuinfo shows, to 10 MHz. */
 unsigned cpu_mhz_host()
 {
+    tt::KeepErrno ke;
     static const unsigned mhz = [] {
         long long v = atoll(read_line("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency").c_str());
         if (v > 0) return (unsigned)(v / 1000);
@@ -533,6 +542,7 @@ std::string product_id()
  * own pattern, DESKTOP- and seven characters, from the machine id. */
 static std::string host_label()
 {
+    tt::KeepErrno ke;
     std::string h = read_line("/proc/sys/kernel/hostname");
     if (h.empty() && fp_root().empty()) { char b[256] = ""; gethostname(b, sizeof b - 1); h = b; }
     size_t dot = h.find('.'); if (dot != std::string::npos) h.resize(dot);
@@ -582,6 +592,7 @@ std::string dns_host_name()
 /* the adapter's burned-in address (ETHTOOL_GPERMADDR, no privilege needed); false: none (virtual) or unknown */
 bool permanent_mac(const std::string &ifname, unsigned char out[8], unsigned *len)
 {
+    tt::KeepErrno ke;
     if (!fp_root().empty() || ifname.size() >= IFNAMSIZ) return false;
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
@@ -715,6 +726,7 @@ static bool erofs_has_uuid(const struct statfs &fs, dev_t dev)
  * procfs or sysfs node was reopened O_RDONLY) */
 static bool fs_ioctl_serial(int fd, const char *path, uint32_t *out)
 {
+    tt::KeepErrno ke;
     struct stat st;
     if (fd >= 0 ? fstat(fd, &st) : !path || stat(path, &st)) return false;
     if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return false;
@@ -962,6 +974,7 @@ static pthread_mutex_t vol_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::map<dev_t, uint32_t> *vol_cache;   /* (vol_lock) every device asked for: no lookup twice */
 uint32_t volume_serial(dev_t dev, int fd, const char *path)
 {
+    tt::KeepErrno ke;
     if (dev == c_dev()) return c_serial();
     {
         tt::ScopedLock l(vol_lock);

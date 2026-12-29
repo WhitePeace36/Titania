@@ -12,6 +12,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
+#include "util/handle_rights.h"
 #include "util/reg_internal.h"
 #include "util/reg_list.h"
 #include <openssl/sha.h>
@@ -350,18 +351,22 @@ static WINAPI LONG tt_GetCurrentPackageInfo(UINT32 flags, UINT32 *len, BYTE *b, 
     if (count && !tt_mem_writable(count, sizeof(*count))) return ERROR_NOACCESS;
     return current_no_pkg_check(len, b, APPMODEL_ERROR_NO_PACKAGE);
 }
-static bool is_process_handle(HANDLE h)
+static LONG check_process_handle(HANDLE h)
 {
-    if (h == (HANDLE)(LONG_PTR)-1) return true;
-    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
-    return (bool)o;
+    if (h == (HANDLE)(LONG_PTR)-1) return 0;
+    DWORD rights = 0;
+    tt::Ref o = tt_ref_rights(h, TT_OBJ_PROCESS, &rights);
+    if (!o) return ERROR_INVALID_HANDLE;
+    if (!tt_rights_any(rights, 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */))
+        return ERROR_ACCESS_DENIED;
+    return 0;
 }
 static WINAPI LONG tt_GetPackageFullName(HANDLE process, UINT32 *len, WCHAR *b)
 {
     if (!process || !len) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_writable(len, sizeof(*len))) return ERROR_NOACCESS;
     if (!b && *len) return ERROR_INVALID_PARAMETER;
-    if (!is_process_handle(process)) { tt_set_last_error(ERROR_INVALID_HANDLE); return ERROR_INVALID_HANDLE; }
+    if (LONG err = check_process_handle(process)) return err;
     return APPMODEL_ERROR_NO_PACKAGE;
 }
 static WINAPI LONG tt_GetPackageFamilyName(HANDLE process, UINT32 *len, WCHAR *b) { return tt_GetPackageFullName(process, len, b); }

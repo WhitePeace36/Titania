@@ -22534,3 +22534,10 @@ src/activeds.cpp                      ^test_h37_p1_unify_qi_prb_1440\b
 src/advapi32_sec_audit_ext.cpp        ^test_h37_p1_unify_qi_prb_1440\b
 src/d2d1_geom.cpp                     ^test_h37_p1_unify_qi_prb_1440\b
 tests/test_h37_p1_unify_qi_prb_1440.c ^test_h37_p1_unify_qi_prb_1440\b
+# test_h37_p2_cons_cmd_fp_1440: Bug Hunt 37 P2 (H37-ABI-03 appmodel access, H37-ABI-05/06 console/tty/fingerprint KeepErrno, H37-SC-08 cmd_exe caps)
+src/appmodel.cpp                      ^test_h37_p2_cons_cmd_fp_1440\b
+src/console_output.cpp                ^test_h37_p2_cons_cmd_fp_1440\b
+src/console_tty.cpp                   ^test_h37_p2_cons_cmd_fp_1440\b
+src/fingerprint.cpp                   ^test_h37_p2_cons_cmd_fp_1440\b
+src/cmd_exe.cpp                       ^test_h37_p2_cons_cmd_fp_1440\b
+tests/test_h37_p2_cons_cmd_fp_1440.c  ^test_h37_p2_cons_cmd_fp_1440\b

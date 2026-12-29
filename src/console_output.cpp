@@ -22,6 +22,7 @@
 #include "util/fd_io.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
+#include "util/keep_errno.h"
 #include "util/sa_copy.h"
 #include "util/mb_tail.h"
 #include "util/try_alloc.h"
@@ -247,6 +248,7 @@ std::u16string title, original_title;
 
 static void sess_add_pid(tt_console_shm *shm, uint32_t pid)
 {
+    tt::KeepErrno ke;
     if (!shm || !pid) return;
     for (size_t i = 0; i < TT_CONSOLE_SHM_MAXPIDS; i++)
         if (__atomic_load_n(&shm->pids[i], __ATOMIC_ACQUIRE) == pid) return;
@@ -273,6 +275,7 @@ static tt_console_sess *sess_ref(tt_console_sess *s)
 }
 static tt_console_sess *sess_from_fd(int fd)
 {
+    tt::KeepErrno ke;
     if (fd < 0) return nullptr;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(tt_console_shm)) {
@@ -295,6 +298,7 @@ static inline void wake_shm_inq(tt_console_sess *s)
 }
 static tt_console_sess *sess_create_new(int w, int h, bool has_window)
 {
+    tt::KeepErrno ke;
     if (w <= 0 || h <= 0 || w > 32767 || h > 32767 || (uint64_t)w * (uint64_t)h > TT_CONSOLE_SHM_CELLS) { w = 80; h = 25; }
     int fd = (int)syscall(SYS_memfd_create, "titania-con2", 1u /* MFD_CLOEXEC */);
     if (fd < 0) return nullptr;
@@ -449,6 +453,7 @@ static int pcon_out_fd()
 }
 static void pcon_write(const std::string &out)
 {
+    tt::KeepErrno ke;
     int fd = pcon_out_fd();
     if (fd < 0 || out.empty()) return;
     size_t off = 0;
@@ -648,6 +653,7 @@ void sgr(std::string &out, WORD a)
 void move(std::string &out, Buffer *b, int x, int y) { char s[32]; snprintf(s, sizeof s, "\033[%d;%dH", y - b->window.Top + 1, x + 1); out += s; }
 void flush_fd(int fd, const std::string &out)
 {
+    tt::KeepErrno ke;
     if (fd < 0 || out.empty()) return;
     size_t off = 0;
     while (off < out.size()) {
@@ -713,6 +719,7 @@ void draw_all(Buffer *b)
 /* the cursor position the terminal reports, when stdin is the same terminal */
 bool query_cursor(int fd, int *x, int *y)
 {
+    tt::KeepErrno ke;
     if (!isatty(0) || !isatty(fd)) return false;
     if (!tt_console_tty_claim(true)) return false;   /* a thread or another process reads the keys: the report would be one */
     bool ok = false;
@@ -754,6 +761,7 @@ volatile sig_atomic_t out_resized = 0;
 
 static void sync_winch(Buffer *b)
 {
+    tt::KeepErrno ke;
     if (!b || !b->primary || b->fd < 0 || pcon_out_fd() >= 0) return;
     if (!__atomic_load_n(&out_resized, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&out_resized, 0, __ATOMIC_RELEASE);
@@ -785,6 +793,7 @@ static void sync_winch(Buffer *b)
 /* the terminal's buffer, made on first use */
 Buffer *primary(int fd)
 {
+    tt::KeepErrno ke;
     if (!primary_buf) {
         struct winsize ws = {};
         int w = 80, h = 25;
@@ -832,6 +841,7 @@ Buffer *primary(int fd)
 /* the buffer of a handle: an off-screen buffer object, ConDrv\Output, or the terminal's */
 Buffer *buffer_of(HANDLE h, DWORD *rights = nullptr)
 {
+    tt::KeepErrno ke;
     if (rights) *rights = 0;
     if (!tt_console_attached()) return nullptr;
     DWORD acc = 0;
@@ -1483,6 +1493,7 @@ int tt_console_buffer_kind(HANDLE h) { return tt_console_buffer_kind_ref(h, null
 /* file.cpp: bytes written to a terminal std handle: the model follows */
 void tt_console_written(int fd, const void *buf, size_t n)
 {
+    tt::KeepErrno ke;
     static int tty[3] = { -1, -1, -1 };
     if (fd < 1 || fd > 2 || !buf || !n) return;
     if (tty[fd] < 0) tty[fd] = isatty(fd) ? 1 : 0;
@@ -1644,6 +1655,7 @@ static WINAPI BOOL tt_WriteConsoleA(HANDLE h, const char *s, DWORD n, DWORD *wri
 
 static void console_largest_cells(HANDLE h, int *out_w, int *out_h)
 {
+    tt::KeepErrno ke;
     extern bool tt_console_font_cell(HANDLE h, SHORT *x, SHORT *y);
     SHORT fx = 8, fy = 16;
     tt_console_font_cell(h, &fx, &fy);
@@ -2129,6 +2141,7 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     DWORD init_colors[16];
     memcpy(init_colors, default_colors, sizeof init_colors);
     bool have_src = false;
+    tt::KeepErrno ke;
     {
         tt::ScopedLock l(lock);
         Buffer *src = active ? active : primary_buf;
@@ -2264,6 +2277,7 @@ static bool title_inited = false;
 [[gnu::noinline]] static void ensure_title_inited();
 static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
 {
+    tt::KeepErrno ke;
     if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     size_t n = 0;
     if (!t || !tt_safe_wcsnlen(t, 65536, &n)) { tt_set_last_error(12 /* ERROR_INVALID_ACCESS */); return FALSE; }   /* (sweep125) */
@@ -2410,6 +2424,7 @@ static WINAPI DWORD tt_GetConsoleOriginalTitleA(char *b, DWORD n) { return get_t
  * failed on it; libuv tty tests) */
 HANDLE tt_console_open_conout(void)
 {
+    tt::KeepErrno ke;
     if (!tt_console_attached()) return nullptr;
     bool headless = (tt_pcon_out_fd() >= 0) || (!isatty(1) && !isatty(2));
     tt::ScopedLock l(lock);
@@ -2490,6 +2505,7 @@ bool tt_console_cp_io(bool output, UINT *get, const UINT *set)
 /* ---- shared console session & ConDrv helpers ---- */
 void tt_console_echo(const WCHAR *s, size_t n)
 {
+    tt::KeepErrno ke;
     if (!s || !n) return;
     const bool pcon = tt_pcon_out_fd() >= 0;
     const int fd = isatty(1) ? 1 : isatty(2) ? 2 : 0;   /* (output redirected: the terminal of stdin) */
@@ -2555,6 +2571,7 @@ int tt_console_current_shm_fd(void)
 }
 bool tt_console_sess_attach_fd(int fd)
 {
+    tt::KeepErrno ke;
     tt_console_sess *s = sess_from_fd(fd);
     if (!s) return false;
     tt::ScopedLock l(lock);
@@ -2588,6 +2605,7 @@ bool tt_console_sess_attach_fd(int fd)
 }
 static bool sess_has_live_pids(tt_console_shm *shm)
 {
+    tt::KeepErrno ke;
     if (!shm) return false;
     uint32_t me = (uint32_t)getpid();
     for (size_t i = 0; i < TT_CONSOLE_SHM_MAXPIDS; i++) {
@@ -2603,6 +2621,7 @@ static bool sess_has_live_pids(tt_console_shm *shm)
 }
 void tt_console_sess_alloc_new(int w, int h, bool has_window)
 {
+    tt::KeepErrno ke;
     tt::ScopedLock l(lock);
     if (g_last_freed_sess) {
         if (g_last_freed_sess->shm && !sess_has_live_pids(g_last_freed_sess->shm))
@@ -2673,6 +2692,7 @@ void tt_console_sess_set_input_count(uint32_t n)
 }
 DWORD tt_console_sess_get_pids(DWORD *out, DWORD max_n)
 {
+    tt::KeepErrno ke;
     if (!tt_console_attached()) return 0;
     DWORD live[TT_CONSOLE_SHM_MAXPIDS];
     DWORD count = 0;
@@ -2765,6 +2785,7 @@ int tt_console_obj_export_alt_fd(tt_object *o)
 }
 tt_object *tt_console_obj_import_alt(int sfd, int afd, uint64_t meta)
 {
+    tt::KeepErrno ke;
     tt_console_sess *s = sess_from_fd(sfd);
     if (!s) { if (afd >= 0) close(afd); return nullptr; }
     if (afd < 0) { tt_console_sess_release(s); return nullptr; }
@@ -2810,6 +2831,7 @@ tt_object *tt_console_obj_import_alt(int sfd, int afd, uint64_t meta)
 }
 tt_object *tt_console_obj_import_meta(uint32_t kind, int fd, uint64_t meta)
 {
+    tt::KeepErrno ke;
     if ((int)kind == TT_CONDRV_SRV_KIND) {
         if (fd >= 0) close(fd);
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);

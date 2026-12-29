@@ -5,6 +5,7 @@
  * user's mode back, as does each way out by a signal. All of it also runs in signal handlers. */
 #include "titania.h"
 #include "console_session.h"
+#include "util/keep_errno.h"
 #include "util/open_eintr.h"
 #include "util/sig_entry.h"
 #include <errno.h>
@@ -36,6 +37,7 @@ tt_console_shm *console() { return __atomic_load_n(&bound, __ATOMIC_ACQUIRE) && 
 /* a process that did not end (a zombie did) */
 bool alive(uint32_t pid)
 {
+    tt::KeepErrno ke;
     if (pid == (uint32_t)self) return true;
     if (kill((pid_t)pid, 0) && errno == ESRCH) return false;
     char path[32] = "/proc/", digits[12], buf[512];
@@ -141,10 +143,10 @@ void adapt(tt_console_shm *s, uint32_t what, struct termios *t)
         t->c_cc[VMIN] = what == TT_TTY_KEYS ? 0 : 1; t->c_cc[VTIME] = 0;
     }
 }
-int tty_tcgetattr(int fd, struct termios *t) { int r; do { r = tcgetattr(fd, t); } while (r < 0 && errno == EINTR); return r; }
-int tty_tcsetattr(int fd, int act, const struct termios *t) { int r; do { r = tcsetattr(fd, act, t); } while (r < 0 && errno == EINTR); return r; }
-int tty_poll0(struct pollfd *p) { int r; do { r = poll(p, 1, 0); } while (r < 0 && errno == EINTR); return r; }
-int held() { int n = 0, r; do { r = ioctl(0, FIONREAD, &n); } while (r < 0 && errno == EINTR); return r || n < 0 ? 0 : n; }   /* bytes; in canonical mode of whole lines */
+int tty_tcgetattr(int fd, struct termios *t) { tt::KeepErrno ke; int r; do { r = tcgetattr(fd, t); } while (r < 0 && errno == EINTR); return r; }
+int tty_tcsetattr(int fd, int act, const struct termios *t) { tt::KeepErrno ke; int r; do { r = tcsetattr(fd, act, t); } while (r < 0 && errno == EINTR); return r; }
+int tty_poll0(struct pollfd *p) { tt::KeepErrno ke; int r; do { r = poll(p, 1, 0); } while (r < 0 && errno == EINTR); return r; }
+int held() { tt::KeepErrno ke; int n = 0, r; do { r = ioctl(0, FIONREAD, &n); } while (r < 0 && errno == EINTR); return r || n < 0 ? 0 : n; }   /* bytes; in canonical mode of whole lines */
 bool raw(const struct termios &t) { return !(t.c_lflag & (ICANON | ECHO)); }
 int test_wait_ms;                              /* test hook: bytes come between the change of the mode and the count; a child reads while its parent ends */
 void test_wait() { if (test_wait_ms) { const struct timespec w = { test_wait_ms / 1000, test_wait_ms % 1000 * 1000000L }; nanosleep(&w, nullptr); } }
@@ -246,12 +248,14 @@ void handle(int sig, void (*fn)(int, siginfo_t *, void *))   /* a tt_sig_entry<>
 /* may this process change the terminal: not a job in the background, which that would stop */
 bool tt_tty_fg(void)
 {
+    tt::KeepErrno ke;
     pid_t fg;
     do { fg = tcgetpgrp(0); } while (fg < 0 && errno == EINTR);
     return fg < 0 ? isatty(0) : fg == (group ? group : getpgrp());
 }
 void tt_tty_signals(void)
 {
+    tt::KeepErrno ke;
     static bool done;
     if (__atomic_exchange_n(&done, true, __ATOMIC_RELAXED)) return;
     for (int sig : { SIGTERM, SIGHUP, SIGALRM, SIGUSR1, SIGUSR2, SIGXCPU, SIGVTALRM, SIGPROF }) handle(sig, tt_sig_entry<on_end>);
@@ -262,6 +266,7 @@ static void leave(bool ends);
 /* console_output.cpp, under its lock: the process has the console with this shared memory now (-1: none) */
 void tt_tty_bind(int fd)
 {
+    tt::KeepErrno ke;
     leave(false);
     __atomic_store_n(&bound, false, __ATOMIC_RELEASE);
     if (view && __atomic_load_n(&view->inq.waiters, __ATOMIC_ACQUIRE))
@@ -292,6 +297,7 @@ bool tt_tty_pid_alive(uint32_t pid) { return alive(pid); }
 /* what this process does with the terminal from now on. false: the terminal is not its to change, and nothing is claimed */
 bool tt_tty_claim(uint32_t what)
 {
+    tt::KeepErrno ke;
     tt_console_shm *s = console();
     if (!s) return false;
     tt_tty_signals();
@@ -318,6 +324,7 @@ void tt_tty_asked(void)
 }
 bool tt_tty_owes(void)
 {
+    tt::KeepErrno ke;
     tt_console_shm *s = console();
     return s && __atomic_load_n(&s->tty.owed, __ATOMIC_ACQUIRE) && now_ms() - __atomic_load_n(&s->tty.asked, __ATOMIC_RELAXED) < 10000 && isatty(0);   /* (a file on stdin has none) */
 }
@@ -342,6 +349,7 @@ size_t tt_tty_answer(std::string &s, int *x, int *y)
  * after a pager or SIGKILL as well; in a busy loop a program that started then took the wrong mode for the user's) */
 bool tt_tty_look(void)
 {
+    tt::KeepErrno ke;
     tt_console_shm *s = console();
     if (!s) return false;
     tt_console_tty *t = &s->tty;
@@ -396,6 +404,7 @@ size_t tt_tty_took(const char *b, size_t n, bool line)
 /* SetConsoleMode: what is typed from now on is shown or not (bug: only a read changed that) */
 void tt_tty_mode_changed(void)
 {
+    tt::KeepErrno ke;
     tt_console_shm *s = console();
     if (!s || !isatty(0)) return;
     if (!plain(s, TT_TTY_NONE)) tt_tty_signals();
