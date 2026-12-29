@@ -2232,7 +2232,7 @@ public:
                     size_t arg_bytes = 0;
                     if (!ldp.rgvarg || !tt::checked_mul((size_t)ldp.cArgs, sizeof(VARIANT), &arg_bytes))
                         return E_INVALIDARG;
-                    if (!tt_probe_mem_readable_ms(ldp.rgvarg, arg_bytes)) return E_POINTER;
+                    if (!tt_mem_readable(ldp.rgvarg, arg_bytes)) return E_POINTER;
                     UINT n = ldp.cArgs > 4 ? 4 : ldp.cArgs;
                     for (UINT i = 0; i < n; i++) {
                         if (!tt_probe_peek_copy(&a[i], &ldp.rgvarg[ldp.cArgs - 1 - i], sizeof(VARIANT)))
@@ -2342,7 +2342,7 @@ public:
                     size_t arg_bytes = 0;
                     if (!ldp.rgvarg || !tt::checked_mul((size_t)ldp.cArgs, sizeof(VARIANT), &arg_bytes))
                         return E_INVALIDARG;
-                    if (!tt_probe_mem_readable_ms(ldp.rgvarg, arg_bytes)) return E_POINTER;
+                    if (!tt_mem_readable(ldp.rgvarg, arg_bytes)) return E_POINTER;
                     UINT n = ldp.cArgs > 2 ? 2 : ldp.cArgs;
                     for (UINT i = 0; i < n; i++) {
                         if (!tt_probe_peek_copy(&a[i], &ldp.rgvarg[ldp.cArgs - 1 - i], sizeof(VARIANT)))

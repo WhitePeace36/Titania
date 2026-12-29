@@ -291,8 +291,8 @@ static ULONG csr_alloc_message_ptr_out(CSR_CAPTURE_BUFFER_ *CaptureBuffer, ULONG
     void *new_end = free_ptr + aligned;
     ULONG_PTR ptr_slot = (ULONG_PTR)CapturedData;
     ULONG new_cnt = ptr_idx + 1u;
-    if (!tt_mem_writable_ms(CaptureBuffer, hdr_sz) ||
-        !tt_mem_writable_ms(&CaptureBuffer->PointerOffsetsArray[ptr_idx], sizeof(ptr_slot)) ||
+    if (!tt_mem_writable(CaptureBuffer, hdr_sz) ||
+        !tt_mem_writable(&CaptureBuffer->PointerOffsetsArray[ptr_idx], sizeof(ptr_slot)) ||
         !tt_probe_poke_copy(CapturedData, &assigned, sizeof(assigned)))
         return 0;
     if (!tt_probe_poke_copy(&CaptureBuffer->PointerOffsetsArray[ptr_idx], &ptr_slot, sizeof(ptr_slot)) ||
@@ -453,7 +453,7 @@ static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
             tt_probe_poke_copy(saved[j].us, &saved[j].orig, sizeof(saved[j].orig));
         if (allocated_here) {
             tt_CsrFreeCaptureBuffer(buf);
-        } else if (have_saved_hdr && tt_mem_writable_ms(buf, hdr_sz)) {
+        } else if (have_saved_hdr && tt_mem_writable(buf, hdr_sz)) {
             tt_probe_poke_copy(&buf->PointerCount, &saved_hdr.PointerCount, sizeof(saved_hdr.PointerCount));
             tt_probe_poke_copy(&buf->BufferEnd, &saved_hdr.BufferEnd, sizeof(saved_hdr.BufferEnd));
         }
@@ -577,7 +577,7 @@ static WINAPI NTSTATUS tt_CsrClientCallServer(CSR_API_MSG_ *ApiMessage, CSR_CAPT
     if (!ApiMessage) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(ApiMessage, sizeof(CSR_API_MSG_), &pst)) return pst;
     NTSTATUS rv = ST_NOT_SUPPORTED;
-    if (!tt_mem_writable_ms(ApiMessage, sizeof(CSR_API_MSG_)) ||
+    if (!tt_mem_writable(ApiMessage, sizeof(CSR_API_MSG_)) ||
         !tt_probe_poke_copy(&ApiMessage->ApiNumber, &ApiNumber, sizeof(ApiNumber)) ||
         !tt_probe_poke_copy(&ApiMessage->ReturnValue, &rv, sizeof(rv)))
         return ST_ACCESS_VIOLATION;
@@ -743,7 +743,7 @@ static WINAPI NTSTATUS tt_ApiSetQuerySchema(const US_CSR_ *api_set_name, US_CSR_
                 const bool add_nul = out.MaximumLength >= bytes + 2;
                 const size_t wr_len = add_nul ? bytes + 2 : bytes;
                 if (!tt_probe_write_range(out.Buffer, wr_len, &pst)) return pst;
-                if (!tt_mem_writable_ms(out.Buffer, wr_len)) return ST_ACCESS_VIOLATION;
+                if (!tt_mem_writable(out.Buffer, wr_len)) return ST_ACCESS_VIOLATION;
                 if (bytes && !tt_probe_poke_copy(out.Buffer, host.data(), bytes)) return ST_ACCESS_VIOLATION;
                 out.Length = (USHORT)bytes;
                 if (add_nul) {

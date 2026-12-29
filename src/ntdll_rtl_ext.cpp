@@ -37,40 +37,10 @@
 #include <cpuid.h>
 #include <new>
 
-/* Out-of-line fault-safe write-probe entry point for src/util/guest_copy.h (avoids COMDAT tt_peek_table refs and WINAPI XMM6-15 spills). */
-WINAPI __attribute__((no_stack_protector)) bool tt_mem_writable_ms(void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (last < a) return false;   /* wraps around */
-    for (;;) {
-        if (!tt_touch_write_byte((void *)a)) return false;
-        if ((a | 4095u) >= last) return true;
-        a = (a | 4095u) + 1;
-    }
-}
 /* Out-of-line WINAPI fault-safe probe entry points for src/util/guest_probe.h
  * (keeps tt_peek_table entries in non-COMDAT .text and avoids BB0 XMM6-15 spills & stack canaries in WINAPI callers). */
 WINAPI __attribute__((no_stack_protector)) bool tt_probe_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy(dst, src, n); }
 WINAPI __attribute__((no_stack_protector)) bool tt_probe_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
-WINAPI __attribute__((no_stack_protector)) bool tt_probe_mem_readable_ms(const void *p, size_t n)
-{
-    if (!n) return true;
-    if (!p) return false;
-    uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (last < a) return false;
-    for (;;) {
-        uint8_t b;
-        if (!tt_peek_u8((const void *)a, &b)) return false;
-        if ((a | 4095u) >= last) return true;
-        a = (a | 4095u) + 1;
-    }
-}
-WINAPI __attribute__((no_stack_protector)) bool tt_probe_mem_writable_ms(void *p, size_t n)
-{
-    return tt_mem_writable_ms(p, n);
-}
 WINAPI __attribute__((no_stack_protector)) bool tt_probe_out_ptr_ms(void **ppv)
 {
     uintptr_t a = (uintptr_t)ppv;
@@ -107,7 +77,7 @@ WINAPI __attribute__((no_stack_protector)) bool tt_probe_com_iface_ms(const void
     if (!tt_peek_ptr(obj, &vtbl) || !vtbl) return false;
     size_t vbytes = 0;
     if (!tt::checked_mul(min_slots, sizeof(void *), &vbytes)) return false;
-    if (!tt_probe_mem_readable_ms(vtbl, vbytes)) return false;
+    if (!tt_mem_readable(vtbl, vbytes)) return false;
     if (check_slots_nonnull) return tt_probe_com_iface_slots_ms(vtbl, min_slots);
     return true;
 }

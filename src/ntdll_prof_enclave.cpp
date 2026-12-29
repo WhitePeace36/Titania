@@ -83,7 +83,7 @@ inline bool probe_wr(void *p, size_t n, NTSTATUS *st) { return tt_probe_write_ra
 
 bool poke_iosb(IOSB_ *iosb, NTSTATUS status, ULONG_PTR info)
 {
-    if (!tt_mem_writable_ms(iosb, sizeof(*iosb))) return false;
+    if (!tt_mem_writable(iosb, sizeof(*iosb))) return false;
     return tt_probe_poke_copy(&iosb->Status, &status, sizeof(status)) &&
            tt_probe_poke_copy(&iosb->Information, &info, sizeof(info));
 }

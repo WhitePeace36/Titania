@@ -22057,3 +22057,10 @@ src/dshow_source.cpp                  ^test_h35_p1_av05_06_free_1440\b
 src/media_mv2_dlls.cpp                ^test_h35_p1_av05_06_free_1440\b
 src/wlanapi.cpp                       ^test_h35_p1_av05_06_free_1440\b
 tests/test_h35_p1_av05_06_free_1440.c ^test_h35_p1_av05_06_free_1440\b
+# test_h38_p1_probe_winapi_1440: H38-PU-01 WINAPI probe leaves (tt_mem_readable/tt_mem_writable/tt_probe_peek_copy/tt_probe_poke_copy)
+include/titania.h                     ^test_h38_p1_probe_winapi_1440\b
+src/kernel32_ext.cpp                  ^test_h38_p1_probe_winapi_1440\b
+src/ntdll_rtl_ext.cpp                 ^test_h38_p1_probe_winapi_1440\b
+src/util/guest_copy.h                 ^test_h38_p1_probe_winapi_1440\b
+src/util/guest_probe.h                ^test_h38_p1_probe_winapi_1440\b
+tests/test_h38_p1_probe_winapi_1440.c ^test_h38_p1_probe_winapi_1440\b

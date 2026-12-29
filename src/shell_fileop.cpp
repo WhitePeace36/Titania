@@ -136,10 +136,10 @@ static WINAPI BOOL tt_GetDiskFreeSpaceW(LPCWSTR root, DWORD *spc, DWORD *bps, DW
         if (!tt_read_guest_wstr(root, wroot)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         if (wroot.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     }
-    if ((spc && !tt_mem_writable_ms(spc, sizeof(DWORD))) ||
-        (bps && !tt_mem_writable_ms(bps, sizeof(DWORD))) ||
-        (free_clusters && !tt_mem_writable_ms(free_clusters, sizeof(DWORD))) ||
-        (total_clusters && !tt_mem_writable_ms(total_clusters, sizeof(DWORD)))) {
+    if ((spc && !tt_mem_writable(spc, sizeof(DWORD))) ||
+        (bps && !tt_mem_writable(bps, sizeof(DWORD))) ||
+        (free_clusters && !tt_mem_writable(free_clusters, sizeof(DWORD))) ||
+        (total_clusters && !tt_mem_writable(total_clusters, sizeof(DWORD)))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
@@ -167,10 +167,10 @@ static WINAPI BOOL tt_GetDiskFreeSpaceW(LPCWSTR root, DWORD *spc, DWORD *bps, DW
     DWORD spc_v = 8, bps_v = 512;
     DWORD free_v = f > 0xFFFFFFFFull ? 0xFFFFFFFFu : (DWORD)f;
     DWORD tot_v = t > 0xFFFFFFFFull ? 0xFFFFFFFFu : (DWORD)t;
-    if ((spc && !tt_mem_writable_ms(spc, sizeof(DWORD))) ||
-        (bps && !tt_mem_writable_ms(bps, sizeof(DWORD))) ||
-        (free_clusters && !tt_mem_writable_ms(free_clusters, sizeof(DWORD))) ||
-        (total_clusters && !tt_mem_writable_ms(total_clusters, sizeof(DWORD))) ||
+    if ((spc && !tt_mem_writable(spc, sizeof(DWORD))) ||
+        (bps && !tt_mem_writable(bps, sizeof(DWORD))) ||
+        (free_clusters && !tt_mem_writable(free_clusters, sizeof(DWORD))) ||
+        (total_clusters && !tt_mem_writable(total_clusters, sizeof(DWORD))) ||
         (spc && !tt_poke_copy(spc, &spc_v, sizeof spc_v)) ||
         (bps && !tt_poke_copy(bps, &bps_v, sizeof bps_v)) ||
         (free_clusters && !tt_poke_copy(free_clusters, &free_v, sizeof free_v)) ||
@@ -1359,7 +1359,7 @@ static void *build_mappings(const std::vector<std::pair<ws, ws>> &maps, bool ans
 static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi, bool skip = false)
 {
     SHFILEOPSTRUCTW_ snap{};
-    if (!req || !tt_mem_writable_ms(req, sizeof(*req)) || !tt_peek_copy(&snap, req, sizeof snap) || !snap.pFrom)
+    if (!req || !tt_mem_writable(req, sizeof(*req)) || !tt_peek_copy(&snap, req, sizeof snap) || !snap.pFrom)
         return ERROR_INVALID_PARAMETER;
     BOOL init_aborted = FALSE;
     if (!tt_poke_copy(&req->fAnyOperationsAborted, &init_aborted, sizeof init_aborted))
@@ -1395,10 +1395,10 @@ static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi, bool skip = false)
     }
     BOOL aborted_v = o.aborted ? TRUE : FALSE;
     void *maps_h = (o.f & FOF_WANTMAPPINGHANDLE) ? build_mappings(o.maps, ansi) : nullptr;
-    if (tt_mem_writable_ms(&req->fAnyOperationsAborted, sizeof req->fAnyOperationsAborted))
+    if (tt_mem_writable(&req->fAnyOperationsAborted, sizeof req->fAnyOperationsAborted))
         (void)tt_poke_copy(&req->fAnyOperationsAborted, &aborted_v, sizeof aborted_v);
     if (o.f & FOF_WANTMAPPINGHANDLE) {
-        if (!tt_mem_writable_ms(&req->hNameMappings, sizeof req->hNameMappings) ||
+        if (!tt_mem_writable(&req->hNameMappings, sizeof req->hNameMappings) ||
             !tt_poke_copy(&req->hNameMappings, &maps_h, sizeof maps_h)) {
             if (maps_h) {
                 tt_LocalFree(((mappings_hdr *)maps_h)->items);
@@ -1427,7 +1427,7 @@ static WINAPI int tt_SHFileOperationW(SHFILEOPSTRUCTW_ *op) { return fileop::fil
 static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
 {
     SHFILEOPSTRUCTW_ w{};
-    if (!op || !tt_mem_writable_ms(op, sizeof(*op)) || !tt_peek_copy(&w, op, sizeof w) || !w.pFrom)
+    if (!op || !tt_mem_writable(op, sizeof(*op)) || !tt_peek_copy(&w, op, sizeof w) || !w.pFrom)
         return ERROR_INVALID_PARAMETER;
     bool del = w.wFunc == FO_DELETE;
     WCHAR *f = nullptr, *t = nullptr;
@@ -1440,10 +1440,10 @@ static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
     u_t.end();
     u_f.end();
     free(t); free(f);
-    if (tt_mem_writable_ms(&op->fAnyOperationsAborted, sizeof op->fAnyOperationsAborted))
+    if (tt_mem_writable(&op->fAnyOperationsAborted, sizeof op->fAnyOperationsAborted))
         (void)tt_poke_copy(&op->fAnyOperationsAborted, &w.fAnyOperationsAborted, sizeof w.fAnyOperationsAborted);
     if (w.fFlags & FOF_WANTMAPPINGHANDLE) {
-        if (!tt_mem_writable_ms(&op->hNameMappings, sizeof op->hNameMappings) ||
+        if (!tt_mem_writable(&op->hNameMappings, sizeof op->hNameMappings) ||
             !tt_poke_copy(&op->hNameMappings, &w.hNameMappings, sizeof w.hNameMappings)) {
             if (w.hNameMappings) {
                 tt_LocalFree(((fileop::mappings_hdr *)w.hNameMappings)->items);

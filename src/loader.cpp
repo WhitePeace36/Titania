@@ -11530,7 +11530,7 @@ static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR 
     if (!cookie) return ldr_lock_fail(flags, (NTSTATUS)0xC00000F1);                  /* _3 */
     if (flags & 2) {
         if (tt_mutex_trylock_plain(&tt_loader_lock)) {
-            if (!tt_mem_writable_ms(disp, sizeof *disp) || !tt_poke(disp, (ULONG)2))
+            if (!tt_mem_writable(disp, sizeof *disp) || !tt_poke(disp, (ULONG)2))
                 return ldr_lock_fail(flags, tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : (NTSTATUS)0xC0000005);
             return 0;
         }   /* plain: the program holds it from here, no no-suspend region */
@@ -11547,7 +11547,7 @@ static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR 
         return ldr_lock_fail(flags, (NTSTATUS)0xC0000017);
     }
     ck.push_back(k);
-    bool ok = (!disp || tt_mem_writable_ms(disp, sizeof *disp)) && tt_mem_writable_ms(cookie, sizeof *cookie);
+    bool ok = (!disp || tt_mem_writable(disp, sizeof *disp)) && tt_mem_writable(cookie, sizeof *cookie);
     bool wrote_disp = false;
     if (ok && disp) {
         ok = tt_poke(disp, (ULONG)1);

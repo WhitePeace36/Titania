@@ -6187,7 +6187,7 @@ static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
  * Intentionally NOT clamped to tt_probe_user_max(): internal callers also probe host-stack/heap pointers
  * on non-LAA i386. On PAGE_GUARD, tt_vm_fault consumes the guard and returns false (Windows IsBad*Ptr parity);
  * on an unbuilt lazy builtin export directory, tt_lazy_export_dir builds it on SIGSEGV and retries. */
-bool tt_mem_readable(const void *p, size_t n)
+WINAPI __attribute__((no_stack_protector)) bool tt_mem_readable(const void *p, size_t n)
 {
     if (!n) return true;
     if (!p) return false;
@@ -6200,7 +6200,7 @@ bool tt_mem_readable(const void *p, size_t n)
         a = (a | 4095u) + 1;
     }
 }
-bool tt_mem_writable(void *p, size_t n)
+WINAPI __attribute__((no_stack_protector)) bool tt_mem_writable(void *p, size_t n)
 {
     if (!n) return true;
     if (!p) return false;

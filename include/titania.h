@@ -1026,8 +1026,8 @@ static inline bool tt_probe_oa(const void *oa_ptr, tt_oa &out, NTSTATUS *status,
     return true;
 }
 #endif
-bool tt_mem_readable(const void *p, size_t n);   /* probes without faulting (zero-syscall tt_peek_u8 per page; kernel32_ext.cpp) */
-bool tt_mem_writable(void *p, size_t n);         /* the same for writing (zero-syscall tt_touch_write_byte per page; kernel32_ext.cpp) */
+WINAPI bool tt_mem_readable(const void *p, size_t n);   /* probes without faulting (zero-syscall tt_peek_u8 per page; kernel32_ext.cpp) */
+WINAPI bool tt_mem_writable(void *p, size_t n);         /* the same for writing (zero-syscall tt_touch_write_byte per page; kernel32_ext.cpp) */
 /* page-wise guest string probing (1 tt_mem_readable call per 4 KiB page; safe_util.cpp):
  * unit is 1 (char) or 2 (WCHAR); writes the length in units (at most max) to *len if non-NULL */
 bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);

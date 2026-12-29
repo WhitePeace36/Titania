@@ -1894,7 +1894,7 @@ public:
 
     DML_BINDING_PROPERTIES *WINAPI __attribute__((no_stack_protector)) GetBindingProperties(DML_BINDING_PROPERTIES *ret) override
     {
-        if (ret && tt_mem_writable_ms(ret, sizeof(*ret))) {
+        if (ret && tt_mem_writable(ret, sizeof(*ret))) {
             DML_BINDING_PROPERTIES props = {};
             props.RequiredDescriptorCount = graph_.is_graph
                 ? (UINT32)(graph_.input_count + graph_.output_count + 1)
@@ -1934,7 +1934,7 @@ public:
             tt::ScopedLock lk(lock_);
             count = (UINT32)ops_.size();
         }
-        if (ret && tt_mem_writable_ms(ret, sizeof(*ret))) {
+        if (ret && tt_mem_writable(ret, sizeof(*ret))) {
             DML_BINDING_PROPERTIES props = {};
             props.RequiredDescriptorCount = count + 1;
             props.TemporaryResourceSize   = 0;
@@ -2296,7 +2296,7 @@ public:
                                        void *featureSupportData) override
     {
         if (!featureSupportData || featureSupportDataSize == 0 ||
-            !tt_mem_writable_ms(featureSupportData, featureSupportDataSize))
+            !tt_mem_writable(featureSupportData, featureSupportDataSize))
             return E_INVALIDARG;
 
         if (feature == DML_FEATURE_TENSOR_DATA_TYPE_SUPPORT) {

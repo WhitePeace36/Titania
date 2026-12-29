@@ -20,6 +20,7 @@
 #include "util/clock_sync.h"
 #include "util/leaf.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include "nt_due.h"
 #include <errno.h>
@@ -131,7 +132,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlFlsAlloc(void *callback, ULONG *index)
 {
     KeepLastError keep;
     if (!index) return ST_INVALID_PARAMETER;
-    if (!tt_mem_writable_ms(index, sizeof(*index))) return ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_obj(index)) return ST_ACCESS_VIOLATION;
     DWORD i = tt_sync_fls_alloc(callback);
     if (i == 0xFFFFFFFF) return ST_NO_MEMORY;
     if (!tt_poke(index, (ULONG)i)) {

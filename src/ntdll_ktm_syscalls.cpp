@@ -1544,7 +1544,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle,
         }
         const bool add_nul = info_len >= need + sizeof(WCHAR);
         const size_t total_wr = add_nul ? (size_t)need + sizeof(WCHAR) : (size_t)need;
-        if (!tt_mem_writable_ms(info, total_wr)) return ST_ACCESS_VIOLATION;
+        if (!tt_mem_writable(info, total_wr)) return ST_ACCESS_VIOLATION;
         if (!tt_probe_poke_copy(info, &path_bytes, sizeof path_bytes)) return ST_ACCESS_VIOLATION;
         if (path_bytes && !tt_probe_poke_copy((BYTE *)info + sizeof(ULONG), path.data(), path_bytes)) return ST_ACCESS_VIOLATION;
         if (add_nul) {
@@ -1789,7 +1789,7 @@ static WINAPI NTSTATUS tt_NtEnumerateTransactionObject(HANDLE root_handle, ULONG
     if (count > 0) hdr.LastQuery = matching[start + count - 1u];
     hdr.ObjectIdCount = count;
     ULONG out_bytes = (ULONG)(sizeof(KTMOBJECT_CURSOR_HDR_) + count * sizeof(tt_ktm::KtmGuid));
-    if (!tt_mem_writable_ms(cursor_buf, out_bytes)) return ST_ACCESS_VIOLATION;
+    if (!tt_mem_writable(cursor_buf, out_bytes)) return ST_ACCESS_VIOLATION;
     if (!tt_probe_poke_copy(cursor_buf, &hdr, sizeof hdr)) return ST_ACCESS_VIOLATION;
     if (count > 0 && !tt_probe_poke_copy((BYTE *)cursor_buf + sizeof(KTMOBJECT_CURSOR_HDR_),
                                          &matching[start], count * sizeof(tt_ktm::KtmGuid)))
@@ -1920,7 +1920,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationResourceManager(HANDLE rm_handle, UL
 
     const bool add_nul = info_len >= need + sizeof(WCHAR);
     const size_t total_wr = add_nul ? (size_t)need + sizeof(WCHAR) : (size_t)need;
-    if (!tt_mem_writable_ms(info, total_wr)) return ST_ACCESS_VIOLATION;
+    if (!tt_mem_writable(info, total_wr)) return ST_ACCESS_VIOLATION;
     RESOURCEMANAGER_BASIC_HEADER_ hdr{ gid, desc_bytes };
     if (!tt_probe_poke_copy(info, &hdr, sizeof hdr)) return ST_ACCESS_VIOLATION;
     if (desc_bytes && !tt_probe_poke_copy((BYTE *)info + sizeof hdr, desc.data(), desc_bytes)) return ST_ACCESS_VIOLATION;
@@ -2308,7 +2308,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG 
         }
         const bool add_nul = info_len >= need + sizeof(WCHAR);
         const size_t total_wr = add_nul ? (size_t)need + sizeof(WCHAR) : (size_t)need;
-        if (!tt_mem_writable_ms(info, total_wr)) return ST_ACCESS_VIOLATION;
+        if (!tt_mem_writable(info, total_wr)) return ST_ACCESS_VIOLATION;
         if (!tt_probe_poke_copy(info, &hdr, sizeof hdr)) return ST_ACCESS_VIOLATION;
         if (desc_bytes && !tt_probe_poke_copy((BYTE *)info + sizeof hdr, desc.data(), desc_bytes)) return ST_ACCESS_VIOLATION;
         if (add_nul) {
@@ -2340,7 +2340,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG 
             return ST_BUFFER_TOO_SMALL;
         }
         ULONG count = (ULONG)pairs.size();
-        if (!tt_mem_writable_ms(info, need)) return ST_ACCESS_VIOLATION;
+        if (!tt_mem_writable(info, need)) return ST_ACCESS_VIOLATION;
         if (!tt_probe_poke_copy(info, &count, sizeof count)) return ST_ACCESS_VIOLATION;
         if (count && !tt_probe_poke_copy((BYTE *)info + sizeof(ULONG), pairs.data(), count * sizeof(TRANSACTION_ENLISTMENT_PAIR_)))
             return ST_ACCESS_VIOLATION;
