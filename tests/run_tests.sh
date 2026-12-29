@@ -9108,6 +9108,7 @@ finally:
 '
 run "test_p0_sud_syscall_1440 (P0 COD-SUD-SYSCALL zero-SIGSYS host syscall helpers for VM/ws2_32/rpcrt4, H37-AC-03/04/07 i386 SUD fixes, H37-ABI-05/06 KeepErrno)" "TEST_P0_SUD_SYSCALL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p0_sud_syscall_1440.exe
 run "test_h37_p1_guest_probe_1440 (H37-PERF-01: WINAPI guest_probe.h out_ptr/read_guid/write_obj/com_iface page-guard, straddle zero-partial-write & XMM6-15 preservation)" "TEST_H37_P1_GUEST_PROBE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h37_p1_guest_probe_1440.exe
+run "test_h34_p1_com_h_1440 (Bug Hunt 34 P1 H34-PERF-01: zero-spill shrink-wrapped tt::Com::Release & tt::AggCom::AddRef/Release/InnerUnk::Release x64 XMM6-15 + i386 __stdcall + misaligned stack + MT stress)" "TEST_H34_P1_COM_H_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h34_p1_com_h_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

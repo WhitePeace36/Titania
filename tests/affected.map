@@ -21333,3 +21333,6 @@ tests/test_p0_sud_syscall_1440.c      ^test_p0_sud_syscall_1440\b
 src/util/guest_probe.h                ^test_h37_p1_guest_probe_1440\b
 src/ntdll_rtl_ext.cpp                 ^test_h37_p1_guest_probe_1440\b
 tests/test_h37_p1_guest_probe_1440.c  ^test_h37_p1_guest_probe_1440\b
+# test_h34_p1_com_h_1440: Bug Hunt 34 P1 H34-PERF-01 (zero-spill Com/AggCom refcount hot paths)
+include/com.h                         ^test_h34_p1_com_h_1440\b
+tests/test_h34_p1_com_h_1440.c        ^test_h34_p1_com_h_1440\b

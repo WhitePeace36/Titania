@@ -111,6 +111,11 @@ struct IUnknown {
 /* reference counting for a concrete class implementing interface I */
 template <class Derived, class I> class Com : public I {
     LONG refs_ = 1;
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector, visibility("hidden"))) destroy_cold(uintptr_t self, uintptr_t)
+    {
+        delete static_cast<Derived *>(reinterpret_cast<Com *>(self));
+        return 0;
+    }
 public:
     bool try_addref()
     {
@@ -121,11 +126,11 @@ public:
         }
         return false;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete static_cast<Derived *>(this);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
         return (ULONG)r;
     }
 protected:
@@ -148,6 +153,24 @@ inline bool com_outer_slot_ok(const tt::IUnknown *u, size_t slot)
     return tt_com_outer_slot_ok(u, slot);
 }
 
+/* Out-of-line cold forwarding helpers for aggregated AddRef/Release so non-aggregated AggCom::AddRef/Release
+ * stay 0-spill, 0-realign, and 0-canary on x64+i386 while sharing one COMDAT across AggCom instantiations. */
+template <class = void> struct com_agg_cold {
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector, visibility("hidden"))) addref(uintptr_t o_raw, uintptr_t)
+    {
+        auto *o = reinterpret_cast<tt::IUnknown *>(o_raw);
+        if (!com_outer_slot_ok(o, 1)) return 0;
+        tt::AppCall app;
+        return o->AddRef();
+    }
+    static ULONG WINAPI __attribute__((noinline, cold, no_stack_protector, visibility("hidden"))) release(tt::IUnknown *o)
+    {
+        if (!com_outer_slot_ok(o, 2)) return 0;
+        tt::AppCall app;
+        return o->Release();
+    }
+};
+
 /* Aggregatable COM base (CRTP — zero extra vtable slots, identical COM vtable layout to Com<Derived, I>).
  * Derived defines `HRESULT inner_qi(const GUID &iid, void **out)`. When aggregated (`outer_ != nullptr`),
  * the primary interface and any tear-offs delegating to it forward QI/AddRef/Release to `outer_`, while
@@ -166,22 +189,29 @@ template <class Derived, class I> class AggCom : public I {
             }
             return static_cast<Derived *>(self_)->inner_qi(g, out);
         }
-        ULONG WINAPI AddRef() override { return self_->inner_addref(); }
-        ULONG WINAPI Release() override { return self_->inner_release(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return self_->inner_addref(); }
+        ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return self_->inner_release(); }
     };
     LONG refs_ = 1;
     tt::IUnknown *outer_ = nullptr;
     InnerUnk inner_{ this };
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector, visibility("hidden"))) release_cold(uintptr_t self, uintptr_t o_raw)
+    {
+        if (auto *o = reinterpret_cast<tt::IUnknown *>(o_raw))
+            return com_agg_cold<>::release(o);
+        delete static_cast<Derived *>(reinterpret_cast<AggCom *>(self));
+        return 0;
+    }
 public:
     void set_outer(tt::IUnknown *outer) { outer_ = outer; }
     tt::IUnknown *outer() const { return outer_; }
     tt::IUnknown *controlling_unknown() { return outer_ ? outer_ : static_cast<I *>(this); }
     tt::IUnknown *inner_unknown() { return &inner_; }
-    ULONG inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG inner_release()
+    ULONG __attribute__((always_inline)) inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG __attribute__((always_inline)) inner_release()
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete static_cast<Derived *>(this);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(release_cold, this, 0);
         return (ULONG)r;
     }
     HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
@@ -191,23 +221,20 @@ public:
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         return static_cast<Derived *>(this)->inner_qi(g, out);
     }
-    ULONG WINAPI AddRef() override
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override
     {
-        if (tt::IUnknown *o = outer_) {
-            if (!com_outer_slot_ok(o, 1)) return 0;
-            tt::AppCall app;
-            return o->AddRef();
-        }
+        if (tt::IUnknown *o = outer_; __builtin_expect(o != nullptr, 0))
+            return (ULONG)TT_COLD_CALL(com_agg_cold<>::addref, o, 0);
         return inner_addref();
     }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
-        if (tt::IUnknown *o = outer_) {
-            if (!com_outer_slot_ok(o, 2)) return 0;
-            tt::AppCall app;
-            return o->Release();
+        tt::IUnknown *o = outer_;
+        if (__builtin_expect(o == nullptr, 1)) {
+            LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            if (__builtin_expect(r != 0, 1)) return (ULONG)r;
         }
-        return inner_release();
+        return (ULONG)TT_COLD_CALL(release_cold, this, o);
     }
 protected:
     HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
