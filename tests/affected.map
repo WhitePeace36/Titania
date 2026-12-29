@@ -22493,3 +22493,12 @@ tests/test_h46_p1_iocp_spn_apc_1440.c ^test_h46_p1_iocp_spn_apc_1440\b
 src/ntdll_obj.cpp                     ^test_h46_p1_ntobj_alpc_1440\b
 src/ntdll_syscalls_ext.cpp            ^test_h46_p1_ntobj_alpc_1440\b
 tests/test_h46_p1_ntobj_alpc_1440.c   ^test_h46_p1_ntobj_alpc_1440\b
+src/msctf.cpp                         ^test_h35_p2_sc10_u10_1440\b
+src/p4_doc_satellites.cpp             ^test_h35_p2_sc10_u10_1440\b
+src/p4_tail_w2.cpp                    ^test_h35_p2_sc10_u10_1440\b
+src/kernel32_console_vdm_ext.cpp      ^test_h35_p2_sc10_u10_1440\b
+src/kernel32_nls_cal_ext.cpp          ^test_h35_p2_sc10_u10_1440\b
+src/loadperf.cpp                      ^test_h35_p2_sc10_u10_1440\b
+src/richedit_rtf.cpp                  ^test_h35_p2_sc10_u10_1440\b
+src/actctx.cpp                        ^test_h35_p2_sc10_u10_1440\b
+tests/test_h35_p2_sc10_u10_1440.c     ^test_h35_p2_sc10_u10_1440\b

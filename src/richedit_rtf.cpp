@@ -15,6 +15,9 @@
  */
 #include "richedit.h"
 #include "fingerprint.h"
+#include "util/keep_errno.h"
+#include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include <errno.h>
 #include <iconv.h>
 #include <string.h>
@@ -93,24 +96,6 @@ static char16_t wingdings_char(unsigned char c)
     return c;
 }
 
-static bool utf8_valid(const char *s, size_t n)
-{
-    size_t i = 0;
-    while (i < n) {
-        unsigned char c = (unsigned char)s[i];
-        if (c < 0x80) { i++; continue; }
-        size_t len = (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
-        if (!len || i + len > n) return false;
-        for (size_t j = 1; j < len; j++) if (((unsigned char)s[i + j] & 0xC0) != 0x80) return false;
-        unsigned char c1 = (unsigned char)s[i + 1];
-        if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0) ||
-            (c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90))
-            return false;
-        i += len;
-    }
-    return true;
-}
-
 static void iconv_decode_with(iconv_t cd, const char *s, size_t n, std::u16string &out)
 {
     out.clear();
@@ -122,10 +107,23 @@ static void iconv_decode_with(iconv_t cd, const char *s, size_t n, std::u16strin
         char *o = chunk;
         size_t ol = sizeof(chunk);
         size_t r = iconv(cd, &in, &il, &o, &ol);
+        int ic_err = (r == (size_t)-1) ? errno : 0;
         size_t produced = (size_t)(o - chunk) / 2;
-        if (produced) out.append((const char16_t *)chunk, produced);
+        if (produced) {
+            size_t want = 0;
+            if (!tt::checked_add(out.size(), produced, &want) || !tt::try_str_reserve(out, want)) {
+                out.clear();
+                return;
+            }
+            out.append((const char16_t *)chunk, produced);
+        }
         if (r == (size_t)-1) {
-            if (errno == E2BIG && produced) continue;
+            if (ic_err == E2BIG && produced) continue;
+            size_t want = 0;
+            if (!tt::checked_add(out.size(), (size_t)1u, &want) || !tt::try_str_reserve(out, want)) {
+                out.clear();
+                return;
+            }
             out.push_back(u'?');   /* an invalid byte becomes '?' */
             in++; il--;
         }
@@ -133,6 +131,7 @@ static void iconv_decode_with(iconv_t cd, const char *s, size_t n, std::u16strin
 }
 static std::u16string iconv_decode(const char *name, const char *s, size_t n)
 {
+    tt::KeepErrno keep_errno;
     std::u16string out;
     iconv_t cd = iconv_open("UTF-16LE", name);
     if (cd == (iconv_t)-1) return out;
@@ -166,19 +165,28 @@ std::u16string cp_decode(unsigned cp, const char *s, size_t n)
 {
     std::u16string out;
     if (!n) return out;
-    if (cp == 1200) { out.assign((const char16_t *)s, n / 2); return out; }
-    if (cp == 42) { for (size_t i = 0; i < n; i++) out.push_back(symbol_char((unsigned char)s[i])); return out; }
-    if (cp == CP_WINGDINGS_INTERNAL) { for (size_t i = 0; i < n; i++) out.push_back(wingdings_char((unsigned char)s[i])); return out; }
+    if (cp == 1200) {
+        size_t units = n / 2;
+        if (units && tt::try_str_reset_resize(out, units)) memcpy(&out[0], s, units * 2);
+        return out;
+    }
+    if (cp == 42) {
+        if (!tt::try_str_reserve(out, n)) return out;
+        for (size_t i = 0; i < n; i++) out.push_back(symbol_char((unsigned char)s[i]));
+        return out;
+    }
+    if (cp == CP_WINGDINGS_INTERNAL) {
+        if (!tt::try_str_reserve(out, n)) return out;
+        for (size_t i = 0; i < n; i++) out.push_back(wingdings_char((unsigned char)s[i]));
+        return out;
+    }
     if (cp <= 3) cp = tt_cp_resolve(cp);   /* CP_ACP / CP_OEMCP / CP_MACCP / CP_THREAD_ACP */
     if (cp == 65001) {   /* text that is not UTF-8 is read as 1252 */
-        if (utf8_valid(s, n)) {
-            int k = tt_utf8_to_utf16(s, (int)n, nullptr, 0);
-            if (k > 0) { out.resize((size_t)k); tt_utf8_to_utf16(s, (int)n, (WCHAR *)&out[0], k); }
-            return out;
-        }
+        if (tt_utf8_to_u16_strict(s, n, out)) return out;
         cp = 1252;
     }
     if (cp == 1252 || cp == 28591 || cp == 20127) {
+        if (!tt::try_str_reserve(out, n)) return out;
         for (size_t i = 0; i < n; i++) {
             unsigned char c = (unsigned char)s[i];
             out.push_back(cp == 1252 && c >= 0x80 && c < 0xA0 ? (char16_t)cp1252_high[c - 0x80] : (char16_t)c);
@@ -203,17 +211,23 @@ std::string cp_encode(unsigned cp, const std::u16string &s)
 {
     std::string out;
     if (s.empty()) return out;
-    if (cp == 1200) { out.assign((const char *)s.data(), s.size() * 2); return out; }
+    if (cp == 1200) {
+        size_t bytes = 0;
+        if (tt::checked_mul(s.size(), (size_t)2u, &bytes) && tt::try_str_reset_resize(out, bytes))
+            memcpy(&out[0], s.data(), bytes);
+        return out;
+    }
     if (cp <= 3) cp = tt_cp_resolve(cp);
     if (cp == 65001) {
-        int k = tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), nullptr, 0);
-        if (k > 0) { out.resize((size_t)k); tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), &out[0], k); }
+        tt_u16_to_utf8(s, out);
         return out;
     }
     if (cp == 1252 || cp == 28591 || cp == 20127) {
+        if (!tt::try_str_reserve(out, s.size())) return out;
         for (char16_t c : s) { int b = cp == 1252 ? to_1252(c) : (c < (cp == 20127 ? 0x80 : 0x100) ? c : -1); out.push_back(b < 0 ? '?' : (char)b); }
         return out;
     }
+    tt::KeepErrno keep_errno;
     char nb[16];
     iconv_t cd = iconv_open(iconv_name(cp, nb, sizeof nb), "UTF-16LE");
     if (cd == (iconv_t)-1) return cp_encode(1252, s);
@@ -224,10 +238,23 @@ std::string cp_encode(unsigned cp, const std::u16string &s)
         char *o = chunk;
         size_t ol = sizeof(chunk);
         size_t r = iconv(cd, &in, &il, &o, &ol);
+        int ic_err = (r == (size_t)-1) ? errno : 0;
         size_t produced = (size_t)(o - chunk);
-        if (produced) out.append(chunk, produced);
+        if (produced) {
+            size_t want = 0;
+            if (!tt::checked_add(out.size(), produced, &want) || !tt::try_str_reserve(out, want)) {
+                out.clear();
+                break;
+            }
+            out.append(chunk, produced);
+        }
         if (r == (size_t)-1) {
-            if (errno == E2BIG && produced) continue;
+            if (ic_err == E2BIG && produced) continue;
+            size_t want = 0;
+            if (!tt::checked_add(out.size(), (size_t)1u, &want) || !tt::try_str_reserve(out, want)) {
+                out.clear();
+                break;
+            }
             out.push_back('?');
             in += 2; il -= 2;
         }
@@ -323,7 +350,13 @@ struct reader {
     bool cf_dirty = true;
 
     reader(const char *s, size_t n, const CF &b, const PF &bp, doc *out) : p(s), end(s + n), base(b), base_pf(bp), d(out) { st.cf = base; st.pf = base_pf; }
-    ~reader() { if (icd != (iconv_t)-1) iconv_close(icd); }
+    ~reader()
+    {
+        if (icd != (iconv_t)-1) {
+            tt::KeepErrno keep_errno;
+            iconv_close(icd);
+        }
+    }
 
     font_entry *find_font(int num) { for (auto &f : fonts) if (f.num == num) return &f; return nullptr; }
     unsigned cur_cp()
@@ -364,6 +397,7 @@ struct reader {
             out = cp_decode(cp, s, n);
             return;
         }
+        tt::KeepErrno keep_errno;
         if (cp != icd_cp) {
             if (icd != (iconv_t)-1) { iconv_close(icd); icd = (iconv_t)-1; }
             icd_cp = cp;

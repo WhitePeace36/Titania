@@ -38,7 +38,7 @@
 #include "util/guid_hash.h"
 #include "util/rwlock.h"
 #include "util/pe_view.h"
-#include "util/try_alloc.h"
+#include "util/keep_errno.h"
 #include "util/fd_io.h"
 #include "util/file_sources.h"
 #include "util/guest_copy.h"
@@ -537,15 +537,12 @@ static char *module_manifest(HMODULE mod, LPCWSTR name, size_t *len, DWORD *why 
 }
 static int open_reg_ro_nb(const char *path, struct stat *st_out)
 {
+    tt::KeepErrno keep_errno;
     if (!path || !path[0]) return -1;
-    int fd;
-    do { fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    int fd = tt_open_regular_ro(path, st_out);
     if (fd < 0) return -1;
-    struct stat st = {};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
     int fl = fcntl(fd, F_GETFL);
     if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-    if (st_out) *st_out = st;
     return fd;
 }
 static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWORD *why)
@@ -942,7 +939,7 @@ static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &
         uint16_t opt_sz = tt_pe_rd16(coff + 20u);
         if (__builtin_add_overflow((size_t)e_lfanew, (size_t)24u + opt_sz, &need_hdr) ||
             __builtin_add_overflow(need_hdr, (size_t)num_sec * 40u, &need_hdr) ||
-            (uint64_t)need_hdr > fsize) { close(fd); return false; }
+            (uint64_t)need_hdr > fsize || !tt::can_alloc_hw(need_hdr)) { close(fd); return false; }
         hdr.reset(new (std::nothrow) uint8_t[need_hdr]);
         if (!hdr || !tt_pread_all(fd, hdr.get(), need_hdr, 0) || !tt_pe_parse(hdr.get(), need_hdr, &pv, true)) {
             close(fd); return false;
@@ -950,7 +947,7 @@ static bool dll_manifest_smallest_id(const std::string &unix_path, std::string &
     } else if (!pv.sections_in_buf) {
         size_t need_hdr = 0;
         if (__builtin_add_overflow(pv.sections_off, (size_t)pv.num_sections * 40u, &need_hdr) ||
-            (uint64_t)need_hdr > fsize) { close(fd); return false; }
+            (uint64_t)need_hdr > fsize || !tt::can_alloc_hw(need_hdr)) { close(fd); return false; }
         hdr.reset(new (std::nothrow) uint8_t[need_hdr]);
         if (!hdr || !tt_pread_all(fd, hdr.get(), need_hdr, 0) || !tt_pe_parse(hdr.get(), need_hdr, &pv, true)) {
             close(fd); return false;

@@ -1769,7 +1769,9 @@ static WINAPI HRESULT tt_DRMAddLicense(DRMHSESSION_ hLicenseStorage, UINT uFlags
     rec.data = std::move(lic);
     rec.flags = uFlags;
     rec.shared = (uFlags == 1u);
-    it->second.session->licenses.push_back(std::move(rec));
+    auto &slics = it->second.session->licenses;
+    if (!tt::try_vec_grow(slics, slics.size() + 1u)) return E_OUTOFMEMORY;
+    slics.push_back(std::move(rec));
     return S_OK;
 }
 
@@ -1785,6 +1787,14 @@ static WINAPI HRESULT tt_DRMDeleteLicense(DRMHSESSION_ hSession, WCHAR *wszLicen
     for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
         if (vit->id == lid || vit->data == lid) {
             vec.erase(vit);
+            return S_OK;
+        }
+    }
+    for (auto mit = g_msdrm_machine_certs.begin(); mit != g_msdrm_machine_certs.end(); ++mit) {
+        if (mit->id == lid || mit->data == lid) {
+            g_msdrm_machine_certs.erase(mit);
+            if (g_msdrm_machine_certs.empty())
+                std::vector<DrmStoredLicense>().swap(g_msdrm_machine_certs);
             return S_OK;
         }
     }
@@ -1892,7 +1902,13 @@ static WINAPI HRESULT tt___AddMachineCertToLicenseStore(DRMHSESSION_ hSession, W
     rec.data = std::move(cert);
     rec.flags = uFlags;
     rec.shared = true;
-    g_msdrm_machine_certs.push_back(std::move(rec));
+    /* Replace the active machine certificate in place so repeated activations cannot leak unboundedly. */
+    if (!g_msdrm_machine_certs.empty()) {
+        g_msdrm_machine_certs[0] = std::move(rec);
+    } else {
+        if (!tt::try_vec_grow(g_msdrm_machine_certs, g_msdrm_machine_certs.size() + 1u)) return E_OUTOFMEMORY;
+        g_msdrm_machine_certs.push_back(std::move(rec));
+    }
     g_msdrm_machine_activated = true;
     return S_OK;
 }

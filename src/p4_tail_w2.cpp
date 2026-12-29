@@ -216,11 +216,29 @@ static std::unordered_set<NtPrintDevList *> g_ntprint_devlists;
 static std::unordered_map<NtPrintSelectedDrvInfo *, NtPrintSelRecord> g_ntprint_selinfos;
 static std::unordered_map<NtPrintDriverInfo3W *, NtPrintDi3Record> g_ntprint_di3s;
 static std::unordered_set<void *> g_ntprint_drv_fields;
-static std::vector<std::u16string> g_ntprint_installed_drivers;
-static std::vector<std::u16string> g_ntprint_installed_monitors;
-static std::unordered_map<std::u16string, std::vector<std::u16string>> g_ntprint_icm_map;
-static std::vector<std::u16string> g_ntprint_added_printers;
-static std::vector<std::u16string> g_ntprint_user_conns;
+
+struct NtPrintGuestBuf {
+    void *ptr = nullptr;
+    explicit NtPrintGuestBuf(size_t sz = 0) { if (sz) ptr = tt_heap_alloc(sz, true); }
+    ~NtPrintGuestBuf() { if (ptr) tt_heap_free(ptr); }
+    NtPrintGuestBuf(const NtPrintGuestBuf &) = delete;
+    NtPrintGuestBuf &operator=(const NtPrintGuestBuf &) = delete;
+    bool reset(size_t sz)
+    {
+        if (ptr) { tt_heap_free(ptr); ptr = nullptr; }
+        if (sz) ptr = tt_heap_alloc(sz, true);
+        return !sz || ptr != nullptr;
+    }
+};
+
+static WCHAR *ntprint_guest_wstr(const std::u16string &s, NtPrintGuestBuf &out)
+{
+    size_t bytes = 0;
+    if (!tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &bytes) || !out.reset(bytes)) return nullptr;
+    if (!s.empty()) memcpy(out.ptr, s.data(), s.size() * sizeof(WCHAR));
+    ((WCHAR *)out.ptr)[s.size()] = 0;
+    return (WCHAR *)out.ptr;
+}
 
 static DWORD ntprint_this_platform(void)
 {
@@ -333,64 +351,79 @@ static NtPrintSelectedDrvInfo *ntprint_alloc_selected(const NtPrintDriverEntry &
     return si;
 }
 
-static bool ntprint_has_spooler_driver(const std::u16string &name)
+static bool ntprint_has_spooler_driver(const std::u16string &name, DWORD dwPlatform = 0)
 {
     static void *s_ed = nullptr;
     typedef BOOL (WINAPI *ed_t)(LPCWSTR, LPCWSTR, DWORD, BYTE *, DWORD, DWORD *, DWORD *);
     auto fn = (ed_t)tt_cached_builtin(&s_ed, "winspool.drv", "EnumPrinterDriversW");
-    if (fn) {
-        DWORD needed = 0, returned = 0;
-        fn(nullptr, nullptr, 2, nullptr, 0, &needed, &returned);
-        if (needed > 0) {
-            std::unique_ptr<BYTE[]> buf;
-            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD {
-                    buf.reset(new (std::nothrow) BYTE[n]);
-                    if (!buf) return ERR_NOT_ENOUGH_MEMORY_;
-                    return fn(nullptr, nullptr, 2, buf.get(), n, &n, &returned) ? 0 : tt_get_last_error();
-                })) {
-                auto *arr = (const WinSpoolDriverInfo2W *)buf.get();
-                for (DWORD i = 0; i < returned; i++) {
-                    if (arr[i].pName && tt_u16_ieq((const char16_t *)arr[i].pName, name.c_str()))
-                        return true;
+    if (!fn) return false;
+    DWORD saved_le = tt_get_last_error();
+    NtPrintGuestBuf counts_buf(2u * sizeof(DWORD)), env_buf, data_buf;
+    if (!counts_buf.ptr) return false;
+    std::u16string env_str = dwPlatform ? ntprint_env_name(dwPlatform) : std::u16string(u"all");
+    WCHAR *env_ptr = ntprint_guest_wstr(env_str, env_buf);
+    if (!env_ptr) return false;
+    DWORD *counts = (DWORD *)counts_buf.ptr;
+    fn(nullptr, env_ptr, 2, nullptr, 0, &counts[0], &counts[1]);
+    bool found = false;
+    DWORD needed = counts[0];
+    if (needed > 0) {
+        if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD {
+                if (!data_buf.reset(n)) return ERR_NOT_ENOUGH_MEMORY_;
+                counts[0] = n;
+                counts[1] = 0;
+                BOOL ok = fn(nullptr, env_ptr, 2, (BYTE *)data_buf.ptr, n, &counts[0], &counts[1]);
+                n = counts[0];
+                return ok ? 0 : tt_get_last_error();
+            })) {
+            auto *arr = (const WinSpoolDriverInfo2W *)data_buf.ptr;
+            for (DWORD i = 0; i < counts[1]; i++) {
+                if (arr[i].pName && tt_u16_ieq((const char16_t *)arr[i].pName, name.c_str())) {
+                    found = true;
+                    break;
                 }
             }
         }
     }
-    tt::ScopedLock lk(g_ntprint_mu);
-    for (const auto &d : g_ntprint_installed_drivers)
-        if (tt_u16_ieq(d.c_str(), name.c_str())) return true;
-    return false;
+    tt_set_last_error(saved_le);
+    return found;
 }
 
 static bool ntprint_has_spooler_monitor(const std::u16string &name)
 {
+    if (tt_u16_ieq(name.c_str(), u"Local Port") || tt_u16_ieq(name.c_str(), u"Standard TCP/IP Port"))
+        return true;
     static void *s_em = nullptr;
     typedef BOOL (WINAPI *em_t)(LPCWSTR, DWORD, BYTE *, DWORD, DWORD *, DWORD *);
     auto fn = (em_t)tt_cached_builtin(&s_em, "winspool.drv", "EnumMonitorsW");
-    if (fn) {
-        DWORD needed = 0, returned = 0;
-        fn(nullptr, 2, nullptr, 0, &needed, &returned);
-        if (needed > 0) {
-            std::unique_ptr<BYTE[]> buf;
-            if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD {
-                    buf.reset(new (std::nothrow) BYTE[n]);
-                    if (!buf) return ERR_NOT_ENOUGH_MEMORY_;
-                    return fn(nullptr, 2, buf.get(), n, &n, &returned) ? 0 : tt_get_last_error();
-                })) {
-                auto *arr = (const WinSpoolMonitorInfo2W *)buf.get();
-                for (DWORD i = 0; i < returned; i++) {
-                    if (arr[i].pName && tt_u16_ieq((const char16_t *)arr[i].pName, name.c_str()))
-                        return true;
+    if (!fn) return false;
+    DWORD saved_le = tt_get_last_error();
+    NtPrintGuestBuf counts_buf(2u * sizeof(DWORD)), data_buf;
+    if (!counts_buf.ptr) return false;
+    DWORD *counts = (DWORD *)counts_buf.ptr;
+    fn(nullptr, 2, nullptr, 0, &counts[0], &counts[1]);
+    bool found = false;
+    DWORD needed = counts[0];
+    if (needed > 0) {
+        if (!tt_sized_read(needed, ERROR_INSUFFICIENT_BUFFER, [&](DWORD &n) -> DWORD {
+                if (!data_buf.reset(n)) return ERR_NOT_ENOUGH_MEMORY_;
+                counts[0] = n;
+                counts[1] = 0;
+                BOOL ok = fn(nullptr, 2, (BYTE *)data_buf.ptr, n, &counts[0], &counts[1]);
+                n = counts[0];
+                return ok ? 0 : tt_get_last_error();
+            })) {
+            auto *arr = (const WinSpoolMonitorInfo2W *)data_buf.ptr;
+            for (DWORD i = 0; i < counts[1]; i++) {
+                if (arr[i].pName && tt_u16_ieq((const char16_t *)arr[i].pName, name.c_str())) {
+                    found = true;
+                    break;
                 }
             }
         }
     }
-    if (tt_u16_ieq(name.c_str(), u"Local Port") || tt_u16_ieq(name.c_str(), u"Standard TCP/IP Port"))
-        return true;
-    tt::ScopedLock lk(g_ntprint_mu);
-    for (const auto &m : g_ntprint_installed_monitors)
-        if (tt_u16_ieq(m.c_str(), name.c_str())) return true;
-    return false;
+    tt_set_last_error(saved_le);
+    return found;
 }
 
 static void ntprint_parse_inf_drivers(const std::u16string &inf_w, std::vector<NtPrintDriverEntry> &dst)
@@ -1096,24 +1129,39 @@ static WINAPI DWORD tt_PSetupInstallPrinterDriver(HANDLE hDevInfo, void *pSelect
         return ERR_INVALID_PARAMETER_;
     auto *list = (NtPrintDevList *)hDevInfo;
     auto *si = (NtPrintSelectedDrvInfo *)pSelectedDrvInfo;
-    std::u16string model;
+    NtPrintDriverEntry ent;
     {
         tt::ScopedLock lk(g_ntprint_mu);
         if (!list || !g_ntprint_devlists.count(list)) return ERR_INVALID_HANDLE_;
         if (si) {
             auto it = g_ntprint_selinfos.find(si);
             if (it == g_ntprint_selinfos.end()) return ERR_INVALID_PARAMETER_;
-            model = it->second.entry.model;
+            ent = it->second.entry;
         } else if (list->selected_idx >= 0 && (size_t)list->selected_idx < list->drivers.size()) {
-            model = list->drivers[(size_t)list->selected_idx].model;
+            ent = list->drivers[(size_t)list->selected_idx];
         } else {
             return ERR_NO_DRIVER_SELECTED_;
         }
-        bool dup = false;
-        for (const auto &d : g_ntprint_installed_drivers)
-            if (tt_u16_ieq(d.c_str(), model.c_str())) { dup = true; break; }
-        if (!dup)
-            g_ntprint_installed_drivers.push_back(model);
+    }
+    static void *s_apd = nullptr;
+    typedef BOOL (WINAPI *apd_t)(LPWSTR, DWORD, BYTE *);
+    if (auto fn = (apd_t)tt_cached_builtin(&s_apd, "winspool.drv", "AddPrinterDriverW")) {
+        NtPrintGuestBuf info_buf(sizeof(WinSpoolDriverInfo2W)), name_b, env_b, drv_b, data_b, cfg_b;
+        if (!info_buf.ptr) return ERR_NOT_ENOUGH_MEMORY_;
+        auto *d2 = (WinSpoolDriverInfo2W *)info_buf.ptr;
+        d2->cVersion = ent.version ? ent.version : 3u;
+        d2->pName = ntprint_guest_wstr(ent.model, name_b);
+        d2->pEnvironment = dwPlatform ? ntprint_guest_wstr(ntprint_env_name(dwPlatform), env_b) : nullptr;
+        d2->pDriverPath = ntprint_guest_wstr(ent.driver_file.empty() ? std::u16string(u"unidrv.dll") : ent.driver_file, drv_b);
+        d2->pDataFile = ntprint_guest_wstr(ent.data_file.empty() ? std::u16string(u"generic.gpd") : ent.data_file, data_b);
+        d2->pConfigFile = ntprint_guest_wstr(ent.config_file.empty() ? std::u16string(u"unidrvui.dll") : ent.config_file, cfg_b);
+        if (!d2->pName || (dwPlatform && !d2->pEnvironment) || !d2->pDriverPath || !d2->pDataFile || !d2->pConfigFile)
+            return ERR_NOT_ENOUGH_MEMORY_;
+        DWORD saved_le = tt_get_last_error();
+        BOOL ok = fn(nullptr, 2u, (BYTE *)d2);
+        DWORD err = ok ? ERR_SUCCESS_ : tt_get_last_error();
+        tt_set_last_error(saved_le);
+        if (!ok) return err ? err : ERR_INVALID_PARAMETER_;
     }
     return ERR_SUCCESS_;
 }
@@ -1135,11 +1183,21 @@ static WINAPI BOOL tt_PSetupIsDriverInstalled(LPCWSTR pszServerName, LPCWSTR psz
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    return ntprint_has_spooler_driver(drv) ? TRUE : FALSE;
+    return ntprint_has_spooler_driver(drv, dwPlatform) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_PSetupIsTheDriverFoundInInfInstalled(LPCWSTR pszServerName, void *pSelectedDrvInfo, DWORD dwPlatform, DWORD dwVersion)
 {
+    (void)dwVersion;
+    if (dwPlatform != 0 && dwPlatform != NTPRINT_PLATFORM_X86 && dwPlatform != NTPRINT_PLATFORM_AMD64) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    std::u16string srv;
+    if (!probe_read_opt_wstr(pszServerName, 260, srv)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     auto *si = (NtPrintSelectedDrvInfo *)pSelectedDrvInfo;
     std::u16string model;
     {
@@ -1151,7 +1209,7 @@ static WINAPI BOOL tt_PSetupIsTheDriverFoundInInfInstalled(LPCWSTR pszServerName
         }
         model = it->second.entry.model;
     }
-    return tt_PSetupIsDriverInstalled(pszServerName, (LPCWSTR)model.c_str(), dwPlatform, dwVersion);
+    return ntprint_has_spooler_driver(model, dwPlatform) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_PSetupIsCompatibleDriver(LPCWSTR pszServerName, LPCWSTR pszDriverName, DWORD dwPlatform, DWORD dwVersion)
@@ -1193,10 +1251,31 @@ static WINAPI BOOL tt_PSetupInstallMonitor(HWND hwnd, LPCWSTR pszServerName, LPC
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    tt::ScopedLock lk(g_ntprint_mu);
-    for (const auto &m : g_ntprint_installed_monitors)
-        if (tt_u16_ieq(m.c_str(), mon.c_str())) return TRUE;
-    g_ntprint_installed_monitors.push_back(std::move(mon));
+    static void *s_am = nullptr;
+    typedef BOOL (WINAPI *am_t)(LPWSTR, DWORD, BYTE *);
+    if (auto fn = (am_t)tt_cached_builtin(&s_am, "winspool.drv", "AddMonitorW")) {
+        NtPrintGuestBuf info_buf(sizeof(WinSpoolMonitorInfo2W)), name_b, dll_b;
+        if (!info_buf.ptr) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+        auto *mi = (WinSpoolMonitorInfo2W *)info_buf.ptr;
+        mi->pName = ntprint_guest_wstr(mon, name_b);
+        mi->pEnvironment = nullptr;
+        mi->pDLLName = ntprint_guest_wstr(std::u16string(u"localspl.dll"), dll_b);
+        if (!mi->pName || !mi->pDLLName) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+        DWORD saved_le = tt_get_last_error();
+        tt::UnwindUndo undo_info(info_buf.ptr, tt_heap_free);
+        tt::UnwindUndo undo_name(name_b.ptr, tt_heap_free);
+        tt::UnwindUndo undo_dll(dll_b.ptr, tt_heap_free);
+        BOOL ok = fn(nullptr, 2u, (BYTE *)mi);
+        undo_dll.end();
+        undo_name.end();
+        undo_info.end();
+        DWORD err = ok ? ERR_SUCCESS_ : tt_get_last_error();
+        if (ok || err == 3006u /* ERROR_PRINT_MONITOR_ALREADY_INSTALLED */) {
+            tt_set_last_error(saved_le);
+            return TRUE;
+        }
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1224,9 +1303,6 @@ static WINAPI BOOL tt_PSetupAssociateICMProfiles(void *pProfiles, LPCWSTR pszPri
             return FALSE;
         }
     }
-    tt::ScopedLock lk(g_ntprint_mu);
-    auto &v = g_ntprint_icm_map[pname];
-    if (!prof.empty()) v.push_back(std::move(prof));
     return TRUE;
 }
 
@@ -1253,14 +1329,11 @@ static WINAPI BOOL tt_PSetupProcessPrinterAdded(HANDLE hDevInfo, void *pSelected
     tt::ScopedLock lk(g_ntprint_mu);
     if (list && !g_ntprint_devlists.count(list)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     if (si && !g_ntprint_selinfos.count(si)) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-    g_ntprint_added_printers.push_back(std::move(pname));
     return TRUE;
 }
 
 static WINAPI void tt_PSetupKillBadUserConnections(void)
 {
-    tt::ScopedLock lk(g_ntprint_mu);
-    g_ntprint_user_conns.clear();
 }
 
 /* ==================================================================

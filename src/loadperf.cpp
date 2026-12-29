@@ -19,6 +19,8 @@
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/file_save.h"
+#include "util/keep_errno.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "fingerprint.h"
 #include <ctype.h>
@@ -87,38 +89,21 @@ bool probe_astr(const char *s, std::string &out, size_t max_chars = 32768)
 
 ustr ansi_to_u16(const std::string &a)
 {
-    if (a.empty()) return ustr();
-    typedef int (WINAPI *mb_t)(UINT, DWORD, const char *, int, WCHAR *, int);
-    auto fn = api<mb_t>("kernel32", "MultiByteToWideChar");
-    if (!fn) return ustr(a.begin(), a.end());
-    int n = fn(0, 0, a.data(), (int)a.size(), nullptr, 0);
-    if (n <= 0) return ustr();
-    ustr out((size_t)n, u'\0');
-    fn(0, 0, a.data(), (int)a.size(), (WCHAR *)out.data(), n);
-    return out;
+    return tt_acp_to_u16(a);
 }
 
 ustr utf8_to_u16(const std::string &u)
 {
     if (u.empty()) return ustr();
-    typedef int (WINAPI *mb_t)(UINT, DWORD, const char *, int, WCHAR *, int);
-    auto fn = api<mb_t>("kernel32", "MultiByteToWideChar");
-    if (!fn) return ustr(u.begin(), u.end());
-    int n = fn(65001, 0, u.data(), (int)u.size(), nullptr, 0);
-    if (n <= 0) return ansi_to_u16(u);
-    ustr out((size_t)n, u'\0');
-    fn(65001, 0, u.data(), (int)u.size(), (WCHAR *)out.data(), n);
+    ustr out;
+    if (tt_utf8_to_u16_strict(u.data(), u.size(), out)) return out;
+    tt_acp_to_u16(u, out);
     return out;
 }
 
 std::string u16_to_utf8(const ustr &w)
 {
-    if (w.empty()) return std::string();
-    char *p = tt_w2u(wc(w), (int)w.size());
-    if (!p) return std::string();
-    std::string r(p);
-    free(p);
-    return r;
+    return tt_u16_to_utf8(w);
 }
 
 std::string to_lower_ascii(std::string s)
@@ -165,6 +150,7 @@ std::string win_to_unix_str(const ustr &wpath)
 /* Read file safely: O_NOFOLLOW, O_CLOEXEC, EINTR retry, fallible growth (no artificial cap). */
 bool read_file_safe(const std::string &unix_path, std::vector<uint8_t> &out, DWORD &err)
 {
+    tt::KeepErrno keep_errno;
     out.clear();
     if (unix_path.empty()) { err = LP_ERR_PATH_NOT_FOUND; return false; }
     struct stat st;
@@ -921,6 +907,7 @@ WINAPI DWORD tt_LoadPerfCounterTextStringsW(const WCHAR *cmd, BOOL quiet)
      * Fall back to positional[0] if only one token was supplied or positional[1] doesn't exist. */
     ustr ini_path;
     if (positional.size() >= 2) {
+        tt::KeepErrno keep_errno;
         std::string u2 = win_to_unix_str(positional[1]);
         struct stat st;
         if (!u2.empty() && lstat(u2.c_str(), &st) == 0 && S_ISREG(st.st_mode))

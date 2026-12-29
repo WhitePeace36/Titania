@@ -542,11 +542,11 @@ static WINAPI BOOL tt_SetConsoleLocalEUDC(HANDLE hConsoleHandle, WORD wCodePoint
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
-    if (!tt::try_alloc_probe(total_bytes)) {
+    std::vector<BYTE> glyph;
+    if (!tt::try_vec_grow(glyph, total_bytes)) {
         tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
         return FALSE;
     }
-    std::vector<BYTE> glyph;
     glyph.resize(total_bytes);
     if (!tt_peek_copy(glyph.data(), lpSB, total_bytes)) {
         tt_set_last_error(ERR_NOACCESS_K32);
@@ -726,22 +726,34 @@ static bool starts_with_ci_ascii(const std::u16string &s, const char *prefix)
     return true;
 }
 
-static std::u16string format_session_path_u16(DWORD session_id, const std::u16string &in_path)
+static bool format_session_path_u16(DWORD session_id, const std::u16string &in_path, std::u16string &out)
 {
-    if (starts_with_ci_ascii(in_path, "\\Sessions\\")) return in_path;
-    std::u16string rest = in_path;
-    if (rest.size() >= 4 && rest[0] == u'\\' && rest[1] == u'\\' &&
-        (rest[2] == u'?' || rest[2] == u'.') && rest[3] == u'\\') {
-        rest.erase(0, 4);
+    out.clear();
+    if (starts_with_ci_ascii(in_path, "\\Sessions\\")) {
+        if (!tt::try_str_reserve(out, in_path.size())) return false;
+        out = in_path;
+        return true;
+    }
+    size_t skip = 0;
+    if (in_path.size() >= 4 && in_path[0] == u'\\' && in_path[1] == u'\\' &&
+        (in_path[2] == u'?' || in_path[2] == u'.') && in_path[3] == u'\\') {
+        skip = 4;
     }
     char hdr[64];
-    snprintf(hdr, sizeof(hdr), "\\Sessions\\%u\\DosDevices", (unsigned)session_id);
-    std::u16string out;
-    out.reserve(strlen(hdr) + 1 + rest.size());
-    for (const char *p = hdr; *p; p++) out.push_back((char16_t)(unsigned char)*p);
-    if (rest.empty() || rest[0] != u'\\') out.push_back(u'\\');
-    out += rest;
-    return out;
+    int hlen = snprintf(hdr, sizeof(hdr), "\\Sessions\\%u\\DosDevices", (unsigned)session_id);
+    if (hlen < 0) return false;
+    size_t rest_len = in_path.size() - skip;
+    bool need_sep = (rest_len == 0 || in_path[skip] != u'\\');
+    size_t total = 0;
+    if (!tt::checked_add((size_t)hlen, need_sep ? (size_t)1u : (size_t)0u, &total) ||
+        !tt::checked_add(total, rest_len, &total) ||
+        !tt::try_str_reserve(out, total)) {
+        return false;
+    }
+    for (int i = 0; i < hlen; i++) out.push_back((char16_t)(unsigned char)hdr[i]);
+    if (need_sep) out.push_back(u'\\');
+    out.append(in_path, skip, rest_len);
+    return true;
 }
 
 /* 25. DosPathToSessionPathW (i386 @12) */
@@ -765,7 +777,11 @@ static WINAPI BOOL tt_DosPathToSessionPathW(DWORD SessionId, const WCHAR *InPath
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    std::u16string res = format_session_path_u16(SessionId, in);
+    std::u16string res;
+    if (!format_session_path_u16(SessionId, in, res)) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
+        return FALSE;
+    }
     size_t bytes = (res.size() + 1) * sizeof(WCHAR);
     WCHAR *buf = (WCHAR *)tt_local_alloc(bytes, true);
     if (!buf) {
@@ -808,7 +824,11 @@ static WINAPI BOOL tt_DosPathToSessionPathA(DWORD SessionId, const char *InPath,
         tt_set_last_error(ERR_NO_UNICODE_TRANS_K32);
         return FALSE;
     }
-    std::u16string in_w((size_t)need_w, u'\0');
+    std::u16string in_w;
+    if (!tt::try_str_reset_resize(in_w, (size_t)need_w)) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
+        return FALSE;
+    }
     int got_w = tt_mb_to_utf16(acp, in_a.data(), (int)in_a.size(),
                                reinterpret_cast<WCHAR *>(&in_w[0]), need_w);
     if (got_w <= 0) {
@@ -816,7 +836,11 @@ static WINAPI BOOL tt_DosPathToSessionPathA(DWORD SessionId, const char *InPath,
         return FALSE;
     }
     in_w.resize((size_t)got_w);
-    std::u16string res_w = format_session_path_u16(SessionId, in_w);
+    std::u16string res_w;
+    if (!format_session_path_u16(SessionId, in_w, res_w)) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEM_K32);
+        return FALSE;
+    }
     int need_a = tt_utf16_to_acp(reinterpret_cast<const WCHAR *>(res_w.c_str()), -1, nullptr, 0);
     if (need_a <= 0) {
         tt_set_last_error(ERR_NO_UNICODE_TRANS_K32);

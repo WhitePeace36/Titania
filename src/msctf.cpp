@@ -9526,9 +9526,7 @@ static BOOL WINAPI tt_TF_IsCtfmonRunning(void) { return FALSE; }
 static pthread_mutex_t g_marshal_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<DWORD, uint32_t> g_marshal_depth;
 
-static pthread_mutex_t g_cuas_lock = PTHREAD_MUTEX_INITIALIZER;
 static int32_t g_cuas_disabled = 0;
-static std::unordered_map<std::string, bool> g_cuas_app_fixes;
 
 typedef BOOL (WINAPI *peek_message_w_fn)(MSG_ *, HWND, UINT, UINT, UINT);
 typedef DWORD (WINAPI *wait_for_input_idle_fn)(HANDLE, DWORD);
@@ -9645,10 +9643,7 @@ static BOOL WINAPI tt_TF_CUASAppFix(LPCSTR pszApp)
     size_t len = 0;
     if (!pszApp || !tt_peek_len(pszApp, &len) || len == 0) return FALSE;
     std::string app;
-    if (len > app.max_size()) return FALSE;
-    size_t probe = 0;
-    if (__builtin_add_overflow(len, (size_t)65u, &probe) || !tt::try_alloc_probe(probe)) return FALSE;
-    app.resize(len);
+    if (!tt::try_str_reset_resize(app, len)) return FALSE;
     if (!tt_peek_copy(app.data(), pszApp, len)) return FALSE;
     for (char &c : app) {
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
@@ -9656,16 +9651,10 @@ static BOOL WINAPI tt_TF_CUASAppFix(LPCSTR pszApp)
 
     if (app == "disablecicero" || app == "disablecuas") {
         __atomic_store_n(&g_cuas_disabled, 1, __ATOMIC_RELEASE);
-        pthread_mutex_lock(&g_cuas_lock);
-        g_cuas_app_fixes[app] = true;
-        pthread_mutex_unlock(&g_cuas_lock);
         return TRUE;
     }
     if (app == "enablecicero" || app == "enablecuas") {
         __atomic_store_n(&g_cuas_disabled, 0, __ATOMIC_RELEASE);
-        pthread_mutex_lock(&g_cuas_lock);
-        g_cuas_app_fixes[app] = true;
-        pthread_mutex_unlock(&g_cuas_lock);
         return TRUE;
     }
 
@@ -9684,9 +9673,6 @@ static BOOL WINAPI tt_TF_CUASAppFix(LPCSTR pszApp)
         }
     }
 
-    pthread_mutex_lock(&g_cuas_lock);
-    g_cuas_app_fixes[app] = applied;
-    pthread_mutex_unlock(&g_cuas_lock);
     return applied ? TRUE : FALSE;
 }
 

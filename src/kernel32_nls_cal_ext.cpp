@@ -1042,6 +1042,9 @@ static DWORD collect_comp_names(int nameType, ULONG ulFlags, std::vector<std::u1
     tt::ScopedLock l(g_comp_names_lock);
     ensure_comp_names_init_locked();
     out.clear();
+    size_t want = (nameType == 0 || nameType == 2 ? 1u : 0u) +
+                  (nameType == 1 || nameType == 2 ? g_alt_comp_names.size() : 0u);
+    if (!tt::try_vec_grow(out, want)) return ERR_NOT_ENOUGH_MEMORY_K2;
     if (nameType == 0 || nameType == 2) out.push_back(g_primary_comp_name);
     if (nameType == 1 || nameType == 2) {
         for (const auto &e : g_alt_comp_names) out.push_back(e);
@@ -2396,15 +2399,11 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
     }
 
     /* Pre-allocate guest tag strings outside g_heap_k2_lock (avoids AB-BA with HeapLock(GetProcessHeap())). */
-    size_t added_bytes = 0;
-    if (names.size() > MAX_WIN32_HEAP_TAG_INDEX ||
-        !tt::checked_mul(names.size(), sizeof(HeapTagEntry), &added_bytes) ||
-        !tt::try_alloc_probe(added_bytes)) {
+    std::vector<HeapTagEntry> added;
+    if (names.size() > MAX_WIN32_HEAP_TAG_INDEX || !tt::try_vec_grow(added, names.size())) {
         tt_set_last_error(ERR_OUTOFMEMORY_K2);
         return 0u;
     }
-    std::vector<HeapTagEntry> added;
-    added.reserve(names.size());
     for (const auto &nm : names) {
         WCHAR *gstr = (WCHAR *)tt_heap_alloc(25u * sizeof(WCHAR), true);
         if (!gstr) {
@@ -2450,9 +2449,12 @@ void tt_k32_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free)
     tt::ScopedLock l(g_heap_k2_lock);
     auto it = g_heap_tags_k2.find(h);
     if (it != g_heap_tags_k2.end()) {
-        if (to_free) to_free->reserve(to_free->size() + it->second.tags.size());
-        for (auto &e : it->second.tags)
-            if (e.guest_name && to_free) to_free->push_back(e.guest_name);
+        size_t want = 0;
+        if (to_free && tt::checked_add(to_free->size(), it->second.tags.size(), &want) &&
+            tt::try_vec_grow(*to_free, want)) {
+            for (auto &e : it->second.tags)
+                if (e.guest_name) to_free->push_back(e.guest_name);
+        }
         g_heap_tags_k2.erase(it);
     }
     g_heap_flags_k2.erase(h);
@@ -2666,7 +2668,7 @@ static WINAPI DWORD tt_EnumerateLocalComputerNamesA(int NameType, ULONG ulFlags,
     if (rc != ERR_SUCCESS_K2) return rc;
 
     std::vector<std::string> alist;
-    alist.reserve(wlist.size());
+    if (!tt::try_vec_grow(alist, wlist.size())) return ERR_NOT_ENOUGH_MEMORY_K2;
     size_t need = 1;
     for (const auto &w : wlist) {
         std::string a = tt_u16_to_acp(w);
