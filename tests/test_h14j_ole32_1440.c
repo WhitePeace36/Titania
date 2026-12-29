@@ -892,7 +892,7 @@ static HRESULT WINAPI seh_get_class_obj(const GUID *c, const GUID *i, void **o)
     return E_FAIL;
 }
 typedef HRESULT (WINAPI *pInternalDoATClassCreate_t)(void *, const GUID *, const GUID *, IUnknown **);
-typedef HRESULT (WINAPI *pInternalCoRegDisconn_t)(const GUID *, DWORD, IUnknown *, void *, void *, void **);
+typedef HRESULT (WINAPI *pInternalCoRegDisconn_t)(const GUID *, DWORD, IUnknown *, void *, void **);
 
 struct atcc_ctx { pInternalDoATClassCreate_t fn; void *pfn; IUnknown *out; };
 static void call_atcc(void *arg)
@@ -928,7 +928,7 @@ static void test_h14j_14_nx_callbacks(void)
         if (reg_disc) {
             DirtyUnk du = { &g_du_vtbl };
             void *cookie = NULL;
-            HRESULT hr = reg_disc(&IID_IUnknown, 0, (IUnknown *)&du, nx, NULL, &cookie);
+            HRESULT hr = reg_disc(&IID_IUnknown, 0, (IUnknown *)&du, nx, &cookie);
             CHECK(hr == E_INVALIDARG && cookie == NULL, "H14J-14: InternalCoRegisterDisconnectCallback rejects NX callback (hr=0x%lx)", (unsigned long)hr);
         }
         VirtualFree(nx, 0, MEM_RELEASE);

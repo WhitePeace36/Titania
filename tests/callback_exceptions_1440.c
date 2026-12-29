@@ -1442,12 +1442,12 @@ static void x_jump_stale(void)
     SetThreadDpiAwarenessContext(before);
 }
 /* ---- combase: the call category of a call into a stub ---- */
-static HRESULT (WINAPI *g_can_call)(DWORD, const GUID *);
+static HRESULT (WINAPI *g_can_call)(DWORD);
 static HRESULT g_can;
 static HRESULT STDMETHODCALLTYPE stub_none(void *t) { (void)t; return E_NOTIMPL; }
-static HRESULT STDMETHODCALLTYPE stub_invoke(void *t, void *m, void *c) { (void)t; (void)m; (void)c; g_can = g_can_call(1, &IID_IUnknown); boom(); return S_OK; }
+static HRESULT STDMETHODCALLTYPE stub_invoke(void *t, void *m, void *c) { (void)t; (void)m; (void)c; g_can = g_can_call(1); boom(); return S_OK; }
 static void *g_stub_vt[10] = { stub_none, stub_none, stub_none, stub_none, stub_none, stub_invoke, stub_none, stub_none, stub_none, stub_none }, *g_stub[2] = { g_stub_vt };
-static void sta_invoke(void *f) { static char m[256]; DWORD fault = 0; ((HRESULT (WINAPI *)(void *, DWORD, void *, void *, void *, DWORD *))f)(m, 3 /* CALLCAT_INPUTSYNC */, g_stub, g_stub, NULL, &fault); }
+static void sta_invoke(void *f) { static char m[256]; DWORD fault = 0; ((HRESULT (WINAPI *)(void *, DWORD, void *, void *, void *, DWORD *, void *))f)(m, 3 /* CALLCAT_INPUTSYNC */, g_stub, g_stub, NULL, &fault, NULL); }
 static void stub_call(void *f) { static char m[256]; DWORD fault = 0; ((HRESULT (WINAPI *)(void *, void *, void *, void *, void *, DWORD *))f)(m, NULL, g_stub, g_stub, NULL, &fault); }
 static void x_combase(void)
 {
@@ -1457,9 +1457,9 @@ static void x_combase(void)
     CoInitialize(NULL);
     g_raise = 1;
     CHECK(seh_call(sta_invoke, sta, &n) == 1 && g_can == RPC_E_CANTCALLOUT_ININPUTSYNCCALL, "InternalSTAInvoke: %#lx inside", g_can);
-    CHECK(!g_can_call(1, &IID_IUnknown), "still inside the input-synchronous call: %#lx", g_can_call(1, &IID_IUnknown));
+    CHECK(!g_can_call(1), "still inside the input-synchronous call: %#lx", g_can_call(1));
     g_raise = 1;
-    CHECK(seh_call(stub_call, stub, &n) == 1 && !g_can && !g_can_call(1, &IID_IUnknown), "InternalStubInvoke: %#lx", g_can);
+    CHECK(seh_call(stub_call, stub, &n) == 1 && !g_can && !g_can_call(1), "InternalStubInvoke: %#lx", g_can);
 }
 /* ---- mshtml: an event can be sent again ---- */
 static IEventTarget *g_target;

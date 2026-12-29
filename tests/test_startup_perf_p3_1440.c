@@ -189,11 +189,11 @@ static void test_unf8_unf18(void)
     /* combase InternalCreateCAggId / CoGetStdMarshalEx with invalid/high IID pointer */
     HMODULE cb = LoadLibraryA("combase.dll");
     if (cb) {
-        typedef HRESULT (WINAPI *cagg_t)(const GUID *, DWORD, IUnknown *, const GUID *, void **);
+        typedef HRESULT (WINAPI *cagg_t)(const GUID *, void **);
         cagg_t pAgg = (cagg_t)(void *)GetProcAddress(cb, "InternalCreateCAggId");
         if (pAgg) {
             void *out = (void *)1;
-            HRESULT hr = pAgg((const GUID *)bad_hi, 0, NULL, &IID_IUnknown, &out);
+            HRESULT hr = pAgg((const GUID *)bad_hi, &out);
             CHECK(FAILED(hr));
         }
         IUnknown *u = NULL;

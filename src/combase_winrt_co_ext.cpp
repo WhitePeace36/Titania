@@ -2750,8 +2750,9 @@ static WINAPI void tt_ClearCleanupFlag(DWORD dwFlag)
     __atomic_fetch_and(&g_cleanup_flags, ~(dwFlag ? dwFlag : 1u), __ATOMIC_ACQ_REL);
 }
 
-static WINAPI HRESULT tt_FreePropVariantArrayWorker(ULONG cVariants, void *rgvars)
+static WINAPI HRESULT tt_FreePropVariantArrayWorker(ULONG cVariants, void *rgvars, BOOL fFlags)
 {
+    (void)fFlags;
     if (cVariants == 0) return S_OK;
     if (!rgvars) return E_INVALIDARG;
     if ((size_t)cVariants > SIZE_MAX / sizeof(PV_)) return E_INVALIDARG;
@@ -2996,7 +2997,7 @@ static WINAPI HRESULT tt_CoCreateInstanceFromPackage(const GUID *rclsid, tt::IUn
 }
 
 static WINAPI HRESULT tt_CoCreateInstanceExFromPackage(const GUID *rclsid, tt::IUnknown *pUnkOuter, DWORD dwClsContext,
-                                                       void *pServerInfo, const WCHAR *packageFullName,
+                                                       const WCHAR *packageFullName,
                                                        DWORD dwCount, void *pResults)
 {
     NTSTATUS st = 0;
@@ -3006,10 +3007,10 @@ static WINAPI HRESULT tt_CoCreateInstanceExFromPackage(const GUID *rclsid, tt::I
         if (!tt_safe_cwcsnlen(packageFullName, 256, &plen)) return E_INVALIDARG;
     }
     auto fn = cb_api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, void *, DWORD, void *)>("ole32", "CoCreateInstanceEx");
-    return fn ? fn(rclsid, pUnkOuter, dwClsContext, pServerInfo, dwCount, pResults) : E_FAIL;
+    return fn ? fn(rclsid, pUnkOuter, dwClsContext, nullptr, dwCount, pResults) : E_FAIL;
 }
 
-static WINAPI HRESULT tt_CoGetClassObjectFromPackage(const GUID *rclsid, DWORD dwClsContext, void *pServerInfo,
+static WINAPI HRESULT tt_CoGetClassObjectFromPackage(const GUID *rclsid, DWORD dwClsContext,
                                                      const WCHAR *packageFullName, const GUID *riid, void **ppv)
 {
     NTSTATUS st = 0;
@@ -3022,7 +3023,7 @@ static WINAPI HRESULT tt_CoGetClassObjectFromPackage(const GUID *rclsid, DWORD d
         if (!tt_safe_cwcsnlen(packageFullName, 256, &plen)) return E_INVALIDARG;
     }
     auto fn = cb_api<HRESULT (WINAPI *)(const GUID *, DWORD, void *, const GUID *, void **)>("ole32", "CoGetClassObject");
-    return fn ? fn(rclsid, dwClsContext, pServerInfo, riid, ppv) : E_FAIL;
+    return fn ? fn(rclsid, dwClsContext, nullptr, riid, ppv) : E_FAIL;
 }
 
 static WINAPI HRESULT tt_CoGetModuleArchitecture(const WCHAR *pwszFile, USHORT *pArch)
@@ -3038,7 +3039,7 @@ static WINAPI HRESULT tt_CoGetModuleArchitecture(const WCHAR *pwszFile, USHORT *
 }
 
 namespace {
-struct ConsoleHandleReg_ { ULONG_PTR cookie; HANDLE hIn, hOut, hErr; };
+struct ConsoleHandleReg_ { uint64_t cookie; HANDLE hIn, hOut, hErr; };
 struct RacTokenReg_ { uint64_t cookie; HANDLE token; };
 pthread_mutex_t g_cb26_lock = PTHREAD_MUTEX_INITIALIZER;
 tt::TryBuf g_console_regs;
@@ -3048,13 +3049,13 @@ uint64_t g_cb26_seq = 1;
 thread_local int g_tls_outgoing_call_state = 0;
 }
 
-static WINAPI HRESULT tt_CoRegisterConsoleHandles(HANDLE hStdIn, HANDLE hStdOut, HANDLE hStdErr, ULONG_PTR *pdwCookie)
+static WINAPI HRESULT tt_CoRegisterConsoleHandles(HANDLE hStdIn, HANDLE hStdOut, HANDLE hStdErr, uint64_t *pdwCookie)
 {
     NTSTATUS st = 0;
-    if (!pdwCookie || !tt_probe_write_range(pdwCookie, sizeof(ULONG_PTR), &st)) return E_INVALIDARG;
+    if (!pdwCookie || !tt_probe_write_range(pdwCookie, sizeof(uint64_t), &st)) return E_INVALIDARG;
     *pdwCookie = 0;
-    ULONG_PTR c = (ULONG_PTR)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
-    if (!c) c = (ULONG_PTR)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
+    uint64_t c = __atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
+    if (!c) c = __atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
     ConsoleHandleReg_ rec{ c, hStdIn, hStdOut, hStdErr };
     pthread_mutex_lock(&g_cb26_lock);
     bool ok = g_console_regs.append(&rec, sizeof(rec));
@@ -3063,7 +3064,7 @@ static WINAPI HRESULT tt_CoRegisterConsoleHandles(HANDLE hStdIn, HANDLE hStdOut,
     *pdwCookie = c;
     return S_OK;
 }
-static WINAPI HRESULT tt_CoRevokeConsoleHandles(ULONG_PTR dwCookie)
+static WINAPI HRESULT tt_CoRevokeConsoleHandles(uint64_t dwCookie)
 {
     if (!dwCookie) return E_INVALIDARG;
     bool found = false;

@@ -356,11 +356,11 @@ static void test_combase_internal_spoof(void)
     CHECK(h != NULL, "LoadLibrary(combase.dll)");
     if (!h) return;
 
-    typedef HRESULT (WINAPI *fn_create_stdid)(IUnknown *, DWORD, void *, DWORD, const GUID *, void **);
-    typedef HRESULT (WINAPI *fn_create_aggid)(const GUID *, DWORD, IUnknown *, const GUID *, void **);
+    typedef HRESULT (WINAPI *fn_create_stdid)(IUnknown *, DWORD, void **);
+    typedef HRESULT (WINAPI *fn_create_aggid)(const GUID *, void **);
     typedef HRESULT (WINAPI *fn_std_upd)(IUnknown *, DWORD);
-    typedef HRESULT (WINAPI *fn_std_getpm)(IUnknown *, void **);
-    typedef HRESULT (WINAPI *fn_std_getiu)(IUnknown *, IUnknown **);
+    typedef void   *(WINAPI *fn_std_getpm)(IUnknown *);
+    typedef IUnknown *(WINAPI *fn_std_getiu)(IUnknown *);
     typedef HRESULT (WINAPI *fn_agg_seth)(IUnknown *, IUnknown *);
     typedef ULONG   (WINAPI *fn_agg_rel)(IUnknown *);
 
@@ -376,18 +376,18 @@ static void test_combase_internal_spoof(void)
 
     if (pCreateStd && pStdUpd && pStdGetPM && pStdGetIU) {
         IUnknown *std_unk = NULL;
-        CHECK_HR(pCreateStd(NULL, 0, NULL, 0, &IID_IUnknown, (void **)&std_unk), S_OK, "InternalCreateIdentityHandler");
+        CHECK_HR(pCreateStd(NULL, 0, (void **)&std_unk), S_OK, "InternalCreateIdentityHandler");
         if (std_unk) {
             vt_std = *(void **)std_unk;
             /* Real inner IUnknown and real IMarshal tear-off both accepted */
             CHECK_HR(pStdUpd(std_unk, 1), S_OK, "InternalCStdIdentityUpdateFlags(real inner)");
-            IUnknown *pm = NULL;
-            CHECK_HR(pStdGetPM(std_unk, (void **)&pm), S_OK, "InternalCStdIdentityGetIProxyManager");
+            IUnknown *pm = (IUnknown *)pStdGetPM(std_unk);
+            CHECK(pm != NULL, "InternalCStdIdentityGetIProxyManager");
             if (pm) {
                 vt_std_to = *(void **)pm;
                 CHECK_HR(pStdUpd(pm, 2), S_OK, "InternalCStdIdentityUpdateFlags(real tear-off)");
-                IUnknown *iu = NULL;
-                CHECK_HR(pStdGetIU(pm, &iu), S_OK, "InternalCStdIdentityGetInternalUnk(real tear-off)");
+                IUnknown *iu = pStdGetIU(pm);
+                CHECK(iu != NULL, "InternalCStdIdentityGetInternalUnk(real tear-off)");
                 if (iu) IUnknown_Release(iu);
                 IUnknown_Release(pm);
             }
@@ -400,7 +400,7 @@ static void test_combase_internal_spoof(void)
     }
     if (pCreateAgg && pAggSetH && pAggRel) {
         IUnknown *agg_unk = NULL;
-        CHECK_HR(pCreateAgg(&kCLSID_Dummy, 0, NULL, &IID_IUnknown, (void **)&agg_unk), S_OK, "InternalCreateCAggId");
+        CHECK_HR(pCreateAgg(&kCLSID_Dummy, (void **)&agg_unk), S_OK, "InternalCreateCAggId");
         if (agg_unk) {
             vt_agg = *(void **)agg_unk;
             IUnknown *agg_m = NULL;
@@ -424,17 +424,13 @@ static void test_combase_internal_spoof(void)
         struct { void *vtbl; BYTE pad[128]; } forged;
         memset(&forged, 0xCC, sizeof(forged));
         forged.vtbl = vtbls[i];
-        void *out_pm = (void *)(uintptr_t)0x1234;
-        IUnknown *out_iu = (IUnknown *)(uintptr_t)0x1234;
         if (pStdGetPM) {
-            CHECK_HR(pStdGetPM((IUnknown *)&forged, &out_pm), E_INVALIDARG,
-                     "InternalCStdIdentityGetIProxyManager rejects forged host vtable");
-            CHECK(out_pm == NULL, "InternalCStdIdentityGetIProxyManager nulls out on forged vtable");
+            void *out_pm = pStdGetPM((IUnknown *)&forged);
+            CHECK(out_pm == NULL, "InternalCStdIdentityGetIProxyManager rejects forged host vtable -> NULL");
         }
         if (pStdGetIU) {
-            CHECK_HR(pStdGetIU((IUnknown *)&forged, &out_iu), E_INVALIDARG,
-                     "InternalCStdIdentityGetInternalUnk rejects forged host vtable");
-            CHECK(out_iu == NULL, "InternalCStdIdentityGetInternalUnk nulls out on forged vtable");
+            IUnknown *out_iu = pStdGetIU((IUnknown *)&forged);
+            CHECK(out_iu == NULL, "InternalCStdIdentityGetInternalUnk rejects forged host vtable -> NULL");
         }
         if (pAggRel) {
             CHECK(pAggRel((IUnknown *)&forged) == 0,

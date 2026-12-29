@@ -21162,3 +21162,8 @@ src/com_runtime.cpp                   ^test_h33_p1_com_unify_1440\b
 src/util/live_com.h                   ^test_h33_p1_com_unify_1440\b
 src/wic.cpp                           ^test_h33_p1_com_unify_1440\b
 tests/test_h33_p1_com_unify_1440.c    ^test_h33_p1_com_unify_1440\b
+
+# test_p3_stack_bytes_w2_1440: combase i386 __stdcall stack-pop arity parity (17 exports vs Win11 26100)
+src/combase_internal_ext.cpp          ^test_p3_stack_bytes_w2_1440\b
+src/combase_winrt_co_ext.cpp          ^test_p3_stack_bytes_w2_1440\b
+tests/test_p3_stack_bytes_w2_1440.c   ^test_p3_stack_bytes_w2_1440\b

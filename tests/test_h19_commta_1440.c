@@ -575,8 +575,8 @@ static void test_h19c4_id_handler_selfpin(void)
 {
     HMODULE hcb = LoadLibraryA("combase.dll");
     if (!hcb) return;
-    typedef HRESULT (WINAPI *pfn_stdid)(IUnknown *, DWORD, void *, DWORD, const GUID *, void **);
-    typedef HRESULT (WINAPI *pfn_aggid)(const GUID *, DWORD, IUnknown *, const GUID *, void **);
+    typedef HRESULT (WINAPI *pfn_stdid)(IUnknown *, DWORD, void **);
+    typedef HRESULT (WINAPI *pfn_aggid)(const GUID *, void **);
     pfn_stdid pStdId = (pfn_stdid)(void *)GetProcAddress(hcb, "InternalCreateIdentityHandler");
     pfn_aggid pAggId = (pfn_aggid)(void *)GetProcAddress(hcb, "InternalCreateCAggId");
     CHECK(pStdId && pAggId, "H19C-4: combase internal exports missing");
@@ -589,7 +589,7 @@ static void test_h19c4_id_handler_selfpin(void)
     /* Test StdIdentityHandler::QueryInterface: outer->AddRef releases inner AND makes *out read-only */
     EvilOuter eo1 = { &g_eo_vtbl, 1, NULL, page, 0, 0 };
     IUnknown *inner1 = NULL;
-    HRESULT hr = pStdId((IUnknown *)&eo1, 0, NULL, 0, &IID_IUnknown, (void **)&inner1);
+    HRESULT hr = pStdId((IUnknown *)&eo1, 0, (void **)&inner1);
     CHECK(hr == S_OK && inner1 != NULL, "H19C-4: InternalCreateIdentityHandler hr=%#lx", (unsigned long)hr);
     if (inner1) {
         eo1.inner_to_release = inner1;
@@ -600,19 +600,18 @@ static void test_h19c4_id_handler_selfpin(void)
     }
 
     DWORD old = 0;
-    VirtualProtect(page, 4096, PAGE_READWRITE, &old);
+    VirtualProtect(page, 4096, PAGE_READONLY, &old);
 
-    /* Test AggIdHandler::QueryInterface: outer->AddRef releases inner AND makes *out read-only */
-    EvilOuter eo2 = { &g_eo_vtbl, 1, NULL, page, 0, 0 };
+    /* Test AggIdHandler::QueryInterface (Win11 2-arg @8) with read-only *out -> E_POINTER */
     IUnknown *inner2 = NULL;
-    hr = pAggId(&IID_IStdIdentity_t, 0, (IUnknown *)&eo2, &IID_IUnknown, (void **)&inner2);
+    hr = pAggId(&IID_IStdIdentity_t, (void **)&inner2);
     CHECK(hr == S_OK && inner2 != NULL, "H19C-4: InternalCreateCAggId hr=%#lx", (unsigned long)hr);
     if (inner2) {
-        eo2.inner_to_release = inner2;
         hr = IUnknown_QueryInterface(inner2, &IID_IMarshal, (void **)page);
-        CHECK(hr == E_POINTER && eo2.addref_called == 1 && eo2.release_called == 1,
-              "H19C-4: AggIdHandler QI re-entrant Release + unwritable out (hr=%#lx ar=%d rl=%d)",
-              (unsigned long)hr, eo2.addref_called, eo2.release_called);
+        CHECK(hr == E_POINTER,
+              "H19C-4: AggIdHandler QI unwritable out (hr=%#lx)",
+              (unsigned long)hr);
+        IUnknown_Release(inner2);
     }
     VirtualFree(page, 0, MEM_RELEASE);
 
@@ -621,8 +620,8 @@ static void test_h19c4_id_handler_selfpin(void)
     for (int kind = 0; kind < 2; kind++) {
         IUnknown *u = NULL;
         hr = (kind == 0)
-            ? pStdId(NULL, 0, NULL, 0, &IID_IUnknown, (void **)&u)
-            : pAggId(&IID_IStdIdentity_t, 0, NULL, &IID_IUnknown, (void **)&u);
+            ? pStdId(NULL, 0, (void **)&u)
+            : pAggId(&IID_IStdIdentity_t, (void **)&u);
         CHECK(hr == S_OK && u != NULL, "H19C-4: create tear-off owner kind=%d hr=%#lx", kind, (unsigned long)hr);
         if (u) {
             IMarshal *im = NULL;

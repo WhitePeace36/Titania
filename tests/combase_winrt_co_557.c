@@ -205,7 +205,7 @@ typedef HRESULT (WINAPI *pfn_UpdateProcessTracing)(ULONG_PTR, BOOL);
 typedef HRESULT (WINAPI *pfn_CLSIDFromOle1Class)(LPCWSTR, LPCLSID, BOOL);
 typedef void    (WINAPI *pfn_CleanupOleStateInAllTls)(void);
 typedef void    (WINAPI *pfn_ClearCleanupFlag)(DWORD);
-typedef HRESULT (WINAPI *pfn_FreePropVariantArrayWorker)(ULONG, PROPVARIANT *);
+typedef HRESULT (WINAPI *pfn_FreePropVariantArrayWorker)(ULONG, PROPVARIANT *, BOOL);
 typedef HRESULT (WINAPI *pfn_GetCatalogHelper)(REFIID, void **);
 typedef HRESULT (WINAPI *pfn_GetFuncDescs)(ITypeInfo *, FUNCDESC ***);
 typedef HRESULT (WINAPI *pfn_ReleaseFuncDescs)(ITypeInfo *, FUNCDESC **);
@@ -1225,7 +1225,7 @@ int main(void)
         pvs[1].pwszVal = (LPWSTR)CoTaskMemAlloc(16);
         wcscpy(pvs[1].pwszVal, L"hello");
         ESP_BEGIN();
-        hr = fn_FreePropVariantArrayWorker(2, pvs);
+        hr = fn_FreePropVariantArrayWorker(2, pvs, FALSE);
         ESP_CHECK("FreePropVariantArrayWorker ESP");
         CHECK(hr == S_OK && pvs[0].vt == VT_EMPTY && pvs[1].vt == VT_EMPTY,
               "FreePropVariantArrayWorker clears PROPVARIANT array");
@@ -1236,7 +1236,7 @@ int main(void)
             cyc.vt = VT_VECTOR | VT_VARIANT;
             cyc.capropvar.cElems = 1;
             cyc.capropvar.pElems = &cyc;
-            CHECK(fn_FreePropVariantArrayWorker(1, &cyc) == DISP_E_BADVARTYPE && cyc.vt == VT_EMPTY,
+            CHECK(fn_FreePropVariantArrayWorker(1, &cyc, FALSE) == DISP_E_BADVARTYPE && cyc.vt == VT_EMPTY,
                   "C5: FreePropVariantArrayWorker rejects cyclic VT_VECTOR|VT_VARIANT -> DISP_E_BADVARTYPE");
         }
         /* C5: invalid vt propagates DISP_E_BADVARTYPE while still clearing valid siblings */
@@ -1246,7 +1246,7 @@ int main(void)
             mix[0].vt = 0xFFFF;
             mix[1].vt = VT_UI4;
             mix[1].ulVal = 99;
-            CHECK(fn_FreePropVariantArrayWorker(2, mix) == DISP_E_BADVARTYPE && mix[0].vt == VT_EMPTY && mix[1].vt == VT_EMPTY,
+            CHECK(fn_FreePropVariantArrayWorker(2, mix, FALSE) == DISP_E_BADVARTYPE && mix[0].vt == VT_EMPTY && mix[1].vt == VT_EMPTY,
                   "C5: FreePropVariantArrayWorker propagates DISP_E_BADVARTYPE and clears remaining elements");
         }
         /* C5: unmapped nested ca.p fails safely with E_INVALIDARG */
@@ -1256,11 +1256,11 @@ int main(void)
             badv.vt = VT_VECTOR | VT_UI4;
             badv.caul.cElems = 4;
             badv.caul.pElems = (ULONG *)g_noaccess;
-            CHECK(fn_FreePropVariantArrayWorker(1, &badv) == E_INVALIDARG && badv.vt == VT_EMPTY,
+            CHECK(fn_FreePropVariantArrayWorker(1, &badv, FALSE) == E_INVALIDARG && badv.vt == VT_EMPTY,
                   "C5: FreePropVariantArrayWorker probes nested ca.p -> E_INVALIDARG");
         }
-        CHECK(fn_FreePropVariantArrayWorker(0, NULL) == S_OK, "FreePropVariantArrayWorker(0, NULL) -> S_OK");
-        CHECK(fn_FreePropVariantArrayWorker(1, (PROPVARIANT *)g_noaccess) == E_INVALIDARG,
+        CHECK(fn_FreePropVariantArrayWorker(0, NULL, FALSE) == S_OK, "FreePropVariantArrayWorker(0, NULL) -> S_OK");
+        CHECK(fn_FreePropVariantArrayWorker(1, (PROPVARIANT *)g_noaccess, FALSE) == E_INVALIDARG,
               "FreePropVariantArrayWorker PAGE_NOACCESS");
 
         /* GetCatalogHelper (C4: separate IComCatalog and 5-arg IComCatalogSCM vtables) */

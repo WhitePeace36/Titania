@@ -154,11 +154,11 @@ static HRESULT (WINAPI *pCreateStreamOnHGlobal)(HGLOBAL, BOOL, void **);
 static HRESULT (WINAPI *pCoRegisterMallocSpy)(void *);
 static HRESULT (WINAPI *pCoRevokeMallocSpy)(void);
 
-static HRESULT (WINAPI *pInternalCreateCAggId)(const GUID *, DWORD, void *, const GUID *, void **);
+static HRESULT (WINAPI *pInternalCreateCAggId)(const GUID *, void **);
 static ULONG   (WINAPI *pInternalCAggIdRelease)(void *);
 static HRESULT (WINAPI *pInternalCAggIdSetHandler)(void *, void *);
-static HRESULT (WINAPI *pInternalCreateIdentityHandler)(void *, DWORD, void *, DWORD, const GUID *, void **);
-static HRESULT (WINAPI *pInternalCStdIdentityGetIProxyManager)(void *, void **);
+static HRESULT (WINAPI *pInternalCreateIdentityHandler)(void *, DWORD, void **);
+static void   *(WINAPI *pInternalCStdIdentityGetIProxyManager)(void *);
 
 static HRESULT (WINAPI *pSetRestrictedErrorInfo)(void *);
 static HRESULT (WINAPI *pRoGetMatchingRestrictedErrorInfo)(HRESULT, void **);
@@ -963,8 +963,7 @@ static void agg_set_handler_seh(void *p)
 }
 static void stdid_get_pm_seh(void *p)
 {
-    void *pm = NULL;
-    pInternalCStdIdentityGetIProxyManager(p, &pm);
+    (void)pInternalCStdIdentityGetIProxyManager(p);
 }
 
 struct agg_race_ctx {
@@ -1002,7 +1001,7 @@ static void test_h13o11_combase_internal(void)
 {
     /* 3a. InternalCAggIdSetHandler SEH unwind leak (pin must drop so ~AggIdHandler runs and releases good_h) */
     void *agg = NULL;
-    HRESULT hr = pInternalCreateCAggId(&kCLSID_CustomTest3, 0, NULL, &kIID_IUnknown, &agg);
+    HRESULT hr = pInternalCreateCAggId(&kCLSID_CustomTest3, &agg);
     CHECK(hr == S_OK && agg, "InternalCreateCAggId hr=0x%08lx", (unsigned long)hr);
     if (agg) {
         SimpleUnk good_h = { &g_simple_vt, 1, 0 };
@@ -1022,7 +1021,7 @@ static void test_h13o11_combase_internal(void)
     /* 3b. InternalCStdIdentityGetIProxyManager SEH unwind leak (sibling) */
     SimpleUnk outer = { &g_simple_vt, 1, 0 };
     void *stdid = NULL;
-    hr = pInternalCreateIdentityHandler(&outer, 0, NULL, 0, &kIID_IUnknown, &stdid);
+    hr = pInternalCreateIdentityHandler(&outer, 0, &stdid);
     CHECK(hr == S_OK && stdid, "InternalCreateIdentityHandler hr=0x%08lx", (unsigned long)hr);
     if (stdid) {
         outer.throw_on_addref = 1;
@@ -1038,7 +1037,7 @@ static void test_h13o11_combase_internal(void)
     SimpleUnk race_h = { &g_simple_vt, 1, 0 };
     for (int iter = 0; iter < 64; iter++) {
         void *a = NULL;
-        hr = pInternalCreateCAggId(&kCLSID_CustomTest3, 0, NULL, &kIID_IUnknown, &a);
+        hr = pInternalCreateCAggId(&kCLSID_CustomTest3, &a);
         if (hr != S_OK || !a) { CHECK(0, "InternalCreateCAggId iter=%d", iter); break; }
         struct agg_race_ctx rc = { a, &race_h, 0, 0 };
         HANDLE ths[4];
@@ -1056,7 +1055,7 @@ static void test_h13o11_combase_internal(void)
     /* 3d. Direct AggIdHandler::Release() racing 2x InternalCAggIdSetHandler (exercises Release <-> unpin_agg_id dead flag) */
     for (int iter = 0; iter < 64; iter++) {
         void *a = NULL;
-        hr = pInternalCreateCAggId(&kCLSID_CustomTest3, 0, NULL, &kIID_IUnknown, &a);
+        hr = pInternalCreateCAggId(&kCLSID_CustomTest3, &a);
         if (hr != S_OK || !a) { CHECK(0, "InternalCreateCAggId direct iter=%d", iter); break; }
         struct agg_race_ctx rc = { a, &race_h, 0, 0 };
         HANDLE ths[3];

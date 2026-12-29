@@ -880,7 +880,7 @@ static void WINAPI dummy_disc_cb(void *ctx) { (void)ctx; }
 static void test_com_runtime_and_disconnect(void)
 {
     /* 7a: InternalCoUnregisterDisconnectCallback probes punk before Release */
-    typedef HRESULT (WINAPI *pRegDisc)(REFIID, DWORD, IUnknown *, void *, void *, void **);
+    typedef HRESULT (WINAPI *pRegDisc)(REFIID, DWORD, IUnknown *, void *, void **);
     typedef HRESULT (WINAPI *pUnregDisc)(void *);
     pRegDisc fn_reg = (pRegDisc)gp("combase.dll", "InternalCoRegisterDisconnectCallback");
     pUnregDisc fn_unreg = (pUnregDisc)gp("combase.dll", "InternalCoUnregisterDisconnectCallback");
@@ -888,7 +888,7 @@ static void test_com_runtime_and_disconnect(void)
     if (fn_reg && fn_unreg) {
         CustUnk du = { { (IUnknownVtbl *)&g_cu_vt }, 1, 0 };
         void *cookie = NULL;
-        HRESULT hr = fn_reg(&IID_IUnknown, 0, &du.iface, (void *)dummy_disc_cb, NULL, &cookie);
+        HRESULT hr = fn_reg(&IID_IUnknown, 0, &du.iface, (void *)dummy_disc_cb, &cookie);
         CHECK(hr == S_OK && cookie != NULL && du.refs == 2, "InternalCoRegisterDisconnectCallback hr=0x%08lx", (unsigned long)hr);
         if (cookie) {
             du.iface.lpVtbl = (IUnknownVtbl *)g_noaccess;

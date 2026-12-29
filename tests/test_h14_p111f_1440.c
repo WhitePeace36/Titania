@@ -1587,8 +1587,8 @@ static void test_combase_fixes(void)
     CHECK(cb != NULL, "combase load");
     if (!cb) return;
 
-    HRESULT (WINAPI *pFreePv)(ULONG, PROPVARIANT *) =
-        (HRESULT (WINAPI *)(ULONG, PROPVARIANT *))GetProcAddress(cb, "FreePropVariantArrayWorker");
+    HRESULT (WINAPI *pFreePv)(ULONG, PROPVARIANT *, BOOL) =
+        (HRESULT (WINAPI *)(ULONG, PROPVARIANT *, BOOL))GetProcAddress(cb, "FreePropVariantArrayWorker");
     HRESULT (WINAPI *pSetRei)(void *) =
         (HRESULT (WINAPI *)(void *))GetProcAddress(cb, "SetRestrictedErrorInfo");
     HRESULT (WINAPI *pGetMatchRei)(HRESULT, void **) =
@@ -1602,7 +1602,7 @@ static void test_combase_fixes(void)
         pv.vt = VT_UNKNOWN;
         pv.punkVal = (IUnknown *)&unk;
 
-        HRESULT hr = pFreePv(1, &pv);
+        HRESULT hr = pFreePv(1, &pv, FALSE);
         CHECK(hr == S_OK && unk.release_calls == 1, "H14J-5 FreePropVariantArrayWorker hr=0x%08lx calls=%ld",
               (unsigned long)hr, (long)unk.release_calls);
         CHECK(unk.vt_seen_in_release == VT_EMPTY && unk.punk_seen_in_release == NULL,
@@ -1621,12 +1621,12 @@ static void test_combase_fixes(void)
         slot.caught = 0;
         if (setjmp(slot.jb) == 0) {
             slot.active = 1;
-            (void)pFreePv(1, &pv);
+            (void)pFreePv(1, &pv, FALSE);
             slot.active = 0;
         }
         TlsSetValue(g_seh_tls, NULL);
         CHECK(slot.caught == 1 && pv.vt == VT_EMPTY, "H14J-5 SEH left pv.vt=%u (want VT_EMPTY)", (unsigned)pv.vt);
-        (void)pFreePv(1, &pv);
+        (void)pFreePv(1, &pv, FALSE);
         CHECK(unk2.release_calls == 1, "H14J-5 repeat clear double-released (calls=%ld)", (long)unk2.release_calls);
     }
 

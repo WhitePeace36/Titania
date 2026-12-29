@@ -436,9 +436,9 @@ static void test_sib_h16io18_combase(void)
     CHECK(hcb != NULL, "LoadLibrary combase.dll");
     if (!hcb) return;
 
-    typedef HRESULT (WINAPI *pfn_CreateIdH)(IUnknown *, DWORD, void *, DWORD, const GUID *, void **);
-    typedef HRESULT (WINAPI *pfn_CreateAggId)(const GUID *, DWORD, IUnknown *, const GUID *, void **);
-    typedef HRESULT (WINAPI *pfn_RegDisc)(const GUID *, DWORD, IUnknown *, void *, void *, void **);
+    typedef HRESULT (WINAPI *pfn_CreateIdH)(IUnknown *, DWORD, void **);
+    typedef HRESULT (WINAPI *pfn_CreateAggId)(const GUID *, void **);
+    typedef HRESULT (WINAPI *pfn_RegDisc)(const GUID *, DWORD, IUnknown *, void *, void **);
     typedef HRESULT (WINAPI *pfn_GetStdMEx)(IUnknown *, DWORD, IUnknown **);
     typedef HRESULT (WINAPI *pfn_SetREI)(void *);
     typedef HRESULT (WINAPI *pfn_RoGetMatchREI)(HRESULT, void **);
@@ -472,7 +472,7 @@ static void test_sib_h16io18_combase(void)
     if (pCreateIdH) {
         EvilOuterUnk outer = { &g_eou_vtbl, 1, p1, p2, 0 };
         IUnknown *inner = NULL;
-        HRESULT hr = pCreateIdH((IUnknown *)&outer, 0, NULL, 0, &kIID_IUnknown, (void **)&inner);
+        HRESULT hr = pCreateIdH((IUnknown *)&outer, 0, (void **)&inner);
         CHECK(hr == S_OK && inner != NULL, "InternalCreateIdentityHandler hr=0x%lx", (unsigned long)hr);
         if (inner) {
             VirtualProtect(p1, 4096, PAGE_READWRITE, &old);
@@ -487,21 +487,17 @@ static void test_sib_h16io18_combase(void)
         }
     }
 
-    /* 4b: AggIdHandler::QueryInterface post-AppCall raw write + *piid re-read + rollback */
+    /* 4b: AggIdHandler::QueryInterface (Win11 2-arg @8) unwritable *out */
     if (pCreateAggId) {
-        EvilOuterUnk outer = { &g_eou_vtbl, 1, p1, p2, 0 };
         IUnknown *inner = NULL;
-        HRESULT hr = pCreateAggId(&kIID_IUnknown, 0, (IUnknown *)&outer, &kIID_IUnknown, (void **)&inner);
+        HRESULT hr = pCreateAggId(&kIID_IUnknown, (void **)&inner);
         CHECK(hr == S_OK && inner != NULL, "InternalCreateCAggId hr=0x%lx", (unsigned long)hr);
         if (inner) {
-            VirtualProtect(p1, 4096, PAGE_READWRITE, &old);
+            VirtualProtect(p1, 4096, PAGE_NOACCESS, &old);
             VirtualProtect(p2, 4096, PAGE_READWRITE, &old);
             memcpy(p2, &kIID_IMarshal, sizeof(GUID));
-            LONG refs_before = outer.refs;
-            outer.armed = 1;
             hr = IUnknown_QueryInterface(inner, (const GUID *)p2, (void **)p1);
-            CHECK(hr == E_POINTER, "AggIdHandler::QI post-AppCall unmap hr=0x%lx", (unsigned long)hr);
-            CHECK(outer.refs == refs_before, "AggIdHandler::QI leaked outer ref (%ld != %ld)", (long)outer.refs, (long)refs_before);
+            CHECK(hr == E_POINTER, "AggIdHandler::QI unwritable out hr=0x%lx", (unsigned long)hr);
             IUnknown_Release(inner);
         }
     }
@@ -510,7 +506,7 @@ static void test_sib_h16io18_combase(void)
     if (pRegDisc) {
         VirtualProtect(p1, 4096, PAGE_READWRITE, &old);
         EvilOuterUnk cb_unk = { &g_eou_vtbl, 1, p1, NULL, 1 };
-        HRESULT hr = pRegDisc(&kIID_IUnknown, 0, (IUnknown *)&cb_unk, (void *)dummy_disconnect_cb, NULL, (void **)p1);
+        HRESULT hr = pRegDisc(&kIID_IUnknown, 0, (IUnknown *)&cb_unk, (void *)dummy_disconnect_cb, (void **)p1);
         CHECK(hr == E_POINTER, "InternalCoRegisterDisconnectCallback post-AppCall unmap hr=0x%lx", (unsigned long)hr);
         CHECK(cb_unk.refs == 1, "InternalCoRegisterDisconnectCallback leaked ref (%ld)", (long)cb_unk.refs);
     }

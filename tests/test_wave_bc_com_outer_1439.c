@@ -632,8 +632,8 @@ static void test_ole32_psfactory_and_combase_avifile(void)
             }
         }
         /* InternalCreateIdentityHandler, InternalCreateCAggId, InternalCAggIdSetHandler */
-        typedef HRESULT (WINAPI *icih_t)(IUnknown *, DWORD, void *, DWORD, const GUID *, void **);
-        typedef HRESULT (WINAPI *iccai_t)(const GUID *, DWORD, IUnknown *, const GUID *, void **);
+        typedef HRESULT (WINAPI *icih_t)(IUnknown *, DWORD, void **);
+        typedef HRESULT (WINAPI *iccai_t)(const GUID *, void **);
         typedef HRESULT (WINAPI *icaish_t)(IUnknown *, IUnknown *);
         icih_t pCreateStdId = (icih_t)GetProcAddress(hcb, "InternalCreateIdentityHandler");
         iccai_t pCreateAggId = (iccai_t)GetProcAddress(hcb, "InternalCreateCAggId");
@@ -644,7 +644,7 @@ static void test_ole32_psfactory_and_combase_avifile(void)
             GuestOuter outer;
             outer_init(&outer);
             IUnknown *inner = NULL;
-            hr = pCreateStdId((IUnknown *)&outer, 0, NULL, 0, &IID_IUnknown, (void **)&inner);
+            hr = pCreateStdId((IUnknown *)&outer, 0, (void **)&inner);
             CHECK(hr == S_OK && inner != NULL, "InternalCreateIdentityHandler hr=%#lx", (unsigned long)hr);
             if (inner) {
                 IUnknown *m = NULL;
@@ -658,19 +658,17 @@ static void test_ole32_psfactory_and_combase_avifile(void)
             }
         }
         if (pCreateAggId && pSetHandler) {
-            GuestOuter outer, h1, h2;
-            outer_init(&outer);
+            GuestOuter h1, h2;
             outer_init(&h1);
             outer_init(&h2);
             IUnknown *inner = NULL;
-            hr = pCreateAggId(&kCLSID_SystemClock, 0, (IUnknown *)&outer, &IID_IUnknown, (void **)&inner);
+            hr = pCreateAggId(&kCLSID_SystemClock, (void **)&inner);
             CHECK(hr == S_OK && inner != NULL, "InternalCreateCAggId hr=%#lx", (unsigned long)hr);
             if (inner) {
                 IUnknown *m = NULL;
                 hr = IUnknown_QueryInterface(inner, &IID_IMarshal, (void **)&m);
                 CHECK(hr == S_OK && m != NULL, "AggIdHandler QI(IMarshal) hr=%#lx", (unsigned long)hr);
                 if (m) {
-                    exercise_delegating_iface("AggIdMarshalTearOff", &outer, m, inner, &IID_IMarshal);
                     IUnknown_Release(m);
                 }
                 /* Set guest handler h1, corrupt h1->lpVtbl, then replace via InternalCAggIdSetHandler -> no crash */

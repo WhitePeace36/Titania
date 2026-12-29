@@ -927,7 +927,7 @@ static void WINAPI dummy_disc_cb(void *ctx) { (void)ctx; }
 
 static void test_combase_internal_caps(HMODULE hCombase)
 {
-    typedef HRESULT (WINAPI *pfn_RegDisc)(REFIID, DWORD, IUnknown *, void *, void *, void **);
+    typedef HRESULT (WINAPI *pfn_RegDisc)(REFIID, DWORD, IUnknown *, void *, void **);
     typedef HRESULT (WINAPI *pfn_UnregDisc)(void *);
     typedef HRESULT (WINAPI *pfn_MarshalOR)(void *, REFIID, IUnknown *, DWORD, DWORD, void *);
     typedef HRESULT (WINAPI *pfn_ReleaseOR)(void *);
@@ -945,7 +945,7 @@ static void test_combase_internal_caps(HMODULE hCombase)
     void **cks = (void **)calloc((size_t)N_DC, sizeof(void *));
     int ok_dc = 0;
     for (int i = 0; i < N_DC; i++) {
-        if (pRegD(&IID_IUnknown, 0, (IUnknown *)&du, (void *)dummy_disc_cb, NULL, &cks[i]) == S_OK && cks[i])
+        if (pRegD(&IID_IUnknown, 0, (IUnknown *)&du, (void *)dummy_disc_cb, &cks[i]) == S_OK && cks[i])
             ok_dc++;
     }
     CHECK(ok_dc == N_DC, "combase_internal: 1040 InternalCoRegisterDisconnectCallback (> 1024)");

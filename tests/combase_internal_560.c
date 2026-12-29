@@ -158,7 +158,7 @@ typedef HRESULT (WINAPI *PFN_GCO)(const GUID *, const GUID *, void **);
 /* Function pointer types for all 34 CB-3 exports */
 typedef LONG    (WINAPI *fn_InternalAppInvokeExceptionFilter)(EXCEPTION_POINTERS *, void *, const GUID *, ULONG);
 typedef LONG    (WINAPI *fn_InternalCallAsProxyExceptionFilter)(EXCEPTION_POINTERS *);
-typedef LONG    (WINAPI *fn_InternalCallFrameExceptionFilter)(EXCEPTION_POINTERS *);
+typedef LONG    (WINAPI *fn_InternalCallFrameExceptionFilter)(EXCEPTION_POINTERS *, HRESULT *);
 typedef LONG    (WINAPI *fn_InternalServerExceptionFilter)(EXCEPTION_POINTERS *);
 
 typedef void    (WINAPI *fn_InternalCCFreeUnused)(DWORD);
@@ -167,32 +167,32 @@ typedef BOOL    (WINAPI *fn_InternalCCGetClassInformationFromKey)(DDECLASSINFO_T
 typedef BOOL    (WINAPI *fn_InternalCCSetDdeServerWindow)(DWORD, HWND);
 
 typedef HRESULT (WINAPI *fn_InternalCompleteObjRef)(OBJREF_T *, const OXID_INFO_T *, const GUID *, BOOL *);
-typedef HRESULT (WINAPI *fn_InternalCreateCAggId)(const GUID *, DWORD, IUnknown *, const GUID *, void **);
-typedef HRESULT (WINAPI *fn_InternalCreateIdentityHandler)(IUnknown *, DWORD, void *, DWORD, const GUID *, void **);
+typedef HRESULT (WINAPI *fn_InternalCreateCAggId)(const GUID *, void **);
+typedef HRESULT (WINAPI *fn_InternalCreateIdentityHandler)(IUnknown *, DWORD, void **);
 typedef HRESULT (WINAPI *fn_InternalFillLocalOXIDInfo)(OBJREF_T *, OXID_INFO_T *);
 typedef void    (WINAPI *fn_InternalFreeObjRef)(OBJREF_T *);
 typedef HRESULT (WINAPI *fn_InternalMarshalObjRef)(OBJREF_T *, const GUID *, IUnknown *, DWORD, DWORD, void *);
 typedef HRESULT (WINAPI *fn_InternalReleaseMarshalObjRef)(OBJREF_T *);
 typedef HRESULT (WINAPI *fn_InternalUnmarshalObjRef)(OBJREF_T *, void **, BOOL);
 
-typedef HRESULT (WINAPI *fn_InternalCMLSendReceive)(RPCOLEMESSAGE_T *, ULONG *, IRpcChannelBuffer_T *);
+typedef HRESULT (WINAPI *fn_InternalCMLSendReceive)(RPCOLEMESSAGE_T *, ULONG *, IRpcChannelBuffer_T *, void *);
 typedef HRESULT (WINAPI *fn_InternalCallerIsAppContainer)(BOOL *);
-typedef HRESULT (WINAPI *fn_InternalCanMakeOutCall)(DWORD, const GUID *);
+typedef HRESULT (WINAPI *fn_InternalCanMakeOutCall)(DWORD);
 typedef HRESULT (WINAPI *fn_InternalDoATClassCreate)(PFN_GCO, const GUID *, const GUID *, IUnknown **);
 typedef BOOL    (WINAPI *fn_InternalIsApartmentInitialized)(void);
 typedef HRESULT (WINAPI *fn_InternalOleModalLoopBlockFn)(void);
-typedef HRESULT (WINAPI *fn_InternalSTAInvoke)(RPCOLEMESSAGE_T *, DWORD, IRpcStubBuffer_T *, IRpcChannelBuffer_T *, void *, DWORD *);
+typedef HRESULT (WINAPI *fn_InternalSTAInvoke)(RPCOLEMESSAGE_T *, DWORD, IRpcStubBuffer_T *, IRpcChannelBuffer_T *, void *, DWORD *, void *);
 typedef HRESULT (WINAPI *fn_InternalSetAptCallCtrlOnTlsIfRequired)(void);
 typedef HRESULT (WINAPI *fn_InternalStubInvoke)(RPCOLEMESSAGE_T *, void *, IRpcStubBuffer_T *, IRpcChannelBuffer_T *, void *, DWORD *);
 
 typedef HRESULT (WINAPI *fn_HkOleRegisterObject)(const GUID *, const GUID *, void *, BOOL);
 typedef BOOL    (WINAPI *fn_InternalCoIsSurrogateProcess)(void);
-typedef HRESULT (WINAPI *fn_InternalCoRegisterDisconnectCallback)(const GUID *, DWORD, IUnknown *, void *, void *, void **);
+typedef HRESULT (WINAPI *fn_InternalCoRegisterDisconnectCallback)(const GUID *, DWORD, IUnknown *, void *, void **);
 typedef HRESULT (WINAPI *fn_InternalCoRegisterSurrogatedObject)(IUnknown *);
 typedef HRESULT (WINAPI *fn_InternalCoUnregisterDisconnectCallback)(void *);
 typedef HRESULT (WINAPI *fn_InternalGetWindowPropInterface)(HWND, DWORD_PTR, BOOL, STDOBJREF_T *, OXID_INFO_T *);
 typedef HRESULT (WINAPI *fn_InternalNotifyDDStartOrStop)(BOOL);
-typedef HRESULT (WINAPI *fn_InternalRegisterWindowPropInterface)(HWND, const STDOBJREF_T *, const OXID_INFO_T *, DWORD_PTR *);
+typedef HRESULT (WINAPI *fn_InternalRegisterWindowPropInterface)(HWND, const STDOBJREF_T *, const OXID_INFO_T *, DWORD_PTR *, DWORD);
 typedef void    (WINAPI *fn_InternalSetOleThunkWowPtr)(void *);
 
 static fn_InternalCanMakeOutCall g_pCanMakeOutCall = NULL;
@@ -284,8 +284,8 @@ static HRESULT WINAPI stub_invoke(IRpcStubBuffer_T *self, RPCOLEMESSAGE_T *m, IR
     self->invoke_calls++;
     if (m) m->rpcFlags = 0xBEEFu;
     if (self->check_can_make_outcall && g_pCanMakeOutCall) {
-        self->outcall_sync_hr      = g_pCanMakeOutCall(1u /* CALLCAT_SYNCHRONOUS */, &IID_IUnknown_L);
-        self->outcall_inputsync_hr = g_pCanMakeOutCall(3u /* CALLCAT_INPUTSYNC */, &IID_IUnknown_L);
+        self->outcall_sync_hr      = g_pCanMakeOutCall(1u /* CALLCAT_SYNCHRONOUS */);
+        self->outcall_inputsync_hr = g_pCanMakeOutCall(3u /* CALLCAT_INPUTSYNC */);
     }
     return S_OK;
 }
@@ -390,7 +390,7 @@ int main(void)
         CHECK(hr_tls_pre == CO_E_NOTINITIALIZED, "InternalSetAptCallCtrlOnTlsIfRequired CO_E_NOTINITIALIZED pre-init");
 
         ESP_BEGIN();
-        HRESULT hr_out_pre = pInternalCanMakeOutCall(1u, &IID_IUnknown_L);
+        HRESULT hr_out_pre = pInternalCanMakeOutCall(1u);
         ESP_CHECK("InternalCanMakeOutCall pre-init ESP");
         CHECK(hr_out_pre == CO_E_NOTINITIALIZED, "InternalCanMakeOutCall CO_E_NOTINITIALIZED pre-init");
 
@@ -442,11 +442,13 @@ int main(void)
         CHECK(pInternalCallAsProxyExceptionFilter(&ep_bp) == EXCEPTION_CONTINUE_SEARCH, "CallAsProxy BP -> CONTINUE_SEARCH");
         CHECK(pInternalCallAsProxyExceptionFilter((EXCEPTION_POINTERS *)g_noaccess) == EXCEPTION_CONTINUE_SEARCH, "CallAsProxy NOACCESS -> CONTINUE_SEARCH");
 
+        HRESULT cf_hr = S_OK;
         ESP_BEGIN();
-        CHECK(pInternalCallFrameExceptionFilter(&ep_av) == EXCEPTION_EXECUTE_HANDLER, "CallFrame AV -> EXECUTE_HANDLER");
+        CHECK(pInternalCallFrameExceptionFilter(&ep_av, &cf_hr) == EXCEPTION_EXECUTE_HANDLER, "CallFrame AV -> EXECUTE_HANDLER");
         ESP_CHECK("InternalCallFrameExceptionFilter ESP");
-        CHECK(pInternalCallFrameExceptionFilter(&ep_so) == EXCEPTION_CONTINUE_SEARCH, "CallFrame SO -> CONTINUE_SEARCH");
-        CHECK(pInternalCallFrameExceptionFilter((EXCEPTION_POINTERS *)g_noaccess) == EXCEPTION_CONTINUE_SEARCH, "CallFrame NOACCESS -> CONTINUE_SEARCH");
+        CHECK(cf_hr == (HRESULT)0x80010105, "CallFrame AV sets RPC_E_SERVERFAULT");
+        CHECK(pInternalCallFrameExceptionFilter(&ep_so, NULL) == EXCEPTION_CONTINUE_SEARCH, "CallFrame SO -> CONTINUE_SEARCH");
+        CHECK(pInternalCallFrameExceptionFilter((EXCEPTION_POINTERS *)g_noaccess, (HRESULT *)g_noaccess) == EXCEPTION_CONTINUE_SEARCH, "CallFrame NOACCESS -> CONTINUE_SEARCH");
 
         ESP_BEGIN();
         CHECK(pInternalServerExceptionFilter(&ep_av) == EXCEPTION_EXECUTE_HANDLER, "Server AV -> EXECUTE_HANDLER");
@@ -605,7 +607,7 @@ int main(void)
         /* InternalCreateIdentityHandler (non-aggregated & aggregated + IMarshal roundtrip) */
         IUnknown *id_unk = NULL;
         ESP_BEGIN();
-        hr = pInternalCreateIdentityHandler(NULL, 0, NULL, GetCurrentThreadId(), &IID_IUnknown_L, (void **)&id_unk);
+        hr = pInternalCreateIdentityHandler(NULL, 0, (void **)&id_unk);
         ESP_CHECK("InternalCreateIdentityHandler ESP");
         CHECK(hr == S_OK && id_unk != NULL, "CreateIdentityHandler non-agg S_OK");
         if (id_unk) {
@@ -624,9 +626,9 @@ int main(void)
 
         TestObj outer = { &g_testobj_vtbl, 1, NULL };
         void *bad_agg = NULL;
-        CHECK(pInternalCreateIdentityHandler((IUnknown *)&outer, 0, NULL, 0, &IID_IMarshal_L, &bad_agg) == CLASS_E_NOAGGREGATION, "IdentityHandler agg non-IUnknown -> CLASS_E_NOAGGREGATION");
+        CHECK(pInternalCreateIdentityHandler((IUnknown *)g_noaccess, 0, &bad_agg) == E_INVALIDARG, "IdentityHandler NOACCESS outer -> E_INVALIDARG");
         IUnknown *inner_id = NULL;
-        CHECK(pInternalCreateIdentityHandler((IUnknown *)&outer, 0, NULL, 0, &IID_IUnknown_L, (void **)&inner_id) == S_OK && inner_id != NULL, "IdentityHandler agg IUnknown S_OK");
+        CHECK(pInternalCreateIdentityHandler((IUnknown *)&outer, 0, (void **)&inner_id) == S_OK && inner_id != NULL, "IdentityHandler agg IUnknown S_OK");
         CHECK(outer.refs == 1, "IdentityHandler agg does not AddRef outer (zero cycle)");
         if (inner_id) {
             outer.inner = inner_id;
@@ -655,14 +657,14 @@ int main(void)
             outer.inner = NULL;
             IUnknown_Release(inner_id);
         }
-        CHECK(pInternalCreateIdentityHandler(NULL, 0, NULL, 0, &IID_IUnknown_L, (void **)g_noaccess) == E_POINTER, "IdentityHandler NOACCESS ppv");
+        CHECK(pInternalCreateIdentityHandler(NULL, 0, (void **)g_noaccess) == E_POINTER, "IdentityHandler NOACCESS ppv");
 
-        /* InternalCreateCAggId (non-aggregated & aggregated) */
+        /* InternalCreateCAggId (Win11 2-arg @8) */
         IUnknown *agg_unk = NULL;
         ESP_BEGIN();
-        hr = pInternalCreateCAggId(&CLSID_Test560, 0, NULL, &IID_IStdId_L, (void **)&agg_unk);
+        hr = pInternalCreateCAggId(&CLSID_Test560, (void **)&agg_unk);
         ESP_CHECK("InternalCreateCAggId ESP");
-        CHECK(hr == S_OK && agg_unk != NULL, "CreateCAggId non-agg S_OK");
+        CHECK(hr == S_OK && agg_unk != NULL, "CreateCAggId S_OK");
         if (agg_unk) {
             IMarshal *pm = NULL;
             CHECK(IUnknown_QueryInterface(agg_unk, &IID_IMarshal_L, (void **)&pm) == S_OK && pm != NULL, "CAggId QI(IMarshal)");
@@ -676,24 +678,13 @@ int main(void)
                 }
                 IMarshal_Release(pm);
             }
+            IUnknown *pstdid = NULL;
+            CHECK(IUnknown_QueryInterface(agg_unk, &IID_IStdId_L, (void **)&pstdid) == S_OK && pstdid != NULL, "CAggId QI(IStdIdentity)");
+            if (pstdid) IUnknown_Release(pstdid);
             IUnknown_Release(agg_unk);
         }
-        CHECK(pInternalCreateCAggId(&CLSID_Test560, 0, (IUnknown *)&outer, &IID_IMarshal_L, &bad_agg) == CLASS_E_NOAGGREGATION, "CreateCAggId agg non-IUnknown -> CLASS_E_NOAGGREGATION");
-        IUnknown *inner_agg = NULL;
-        CHECK(pInternalCreateCAggId(&CLSID_Test560, 0, (IUnknown *)&outer, &IID_IUnknown_L, (void **)&inner_agg) == S_OK && inner_agg != NULL, "CreateCAggId agg IUnknown S_OK");
-        CHECK(outer.refs == 1, "CreateCAggId agg zero cycle");
-        if (inner_agg) {
-            outer.inner = inner_agg;
-            IUnknown *pstdid = NULL;
-            CHECK(IUnknown_QueryInterface((IUnknown *)&outer, &IID_IStdId_L, (void **)&pstdid) == S_OK && pstdid != NULL, "M6: CAggId Agg QI(IStdIdentity)");
-            CHECK(outer.refs == 2, "M6: CAggId Agg IStdIdentity delegates AddRef to outer");
-            if (pstdid) IUnknown_Release(pstdid);
-            CHECK(outer.refs == 1, "M6: CAggId Agg IStdIdentity delegates Release to outer");
-            outer.inner = NULL;
-            IUnknown_Release(inner_agg);
-        }
-        CHECK(pInternalCreateCAggId((const GUID *)g_noaccess, 0, NULL, &IID_IUnknown_L, &bad_agg) == E_INVALIDARG, "CreateCAggId NOACCESS clsid");
-        CHECK(pInternalCreateCAggId(&CLSID_Test560, 0, NULL, &IID_IUnknown_L, (void **)g_noaccess) == E_POINTER, "CreateCAggId NOACCESS ppv");
+        CHECK(pInternalCreateCAggId((const GUID *)g_noaccess, &bad_agg) == E_INVALIDARG, "CreateCAggId NOACCESS clsid");
+        CHECK(pInternalCreateCAggId(&CLSID_Test560, (void **)g_noaccess) == E_POINTER, "CreateCAggId NOACCESS ppv");
 
         /* M4 regression: compact 72-byte OBJREF_STANDARD abutting PAGE_NOACCESS guard page */
         {
@@ -771,10 +762,9 @@ int main(void)
         CHECK(pInternalCallerIsAppContainer((BOOL *)g_noaccess) == E_POINTER, "InternalCallerIsAppContainer NOACCESS -> E_POINTER");
 
         ESP_BEGIN();
-        CHECK(pInternalCanMakeOutCall(1u, &IID_IUnknown_L) == S_OK, "CanMakeOutCall sync S_OK");
+        CHECK(pInternalCanMakeOutCall(1u) == S_OK, "CanMakeOutCall sync S_OK");
         ESP_CHECK("InternalCanMakeOutCall ESP");
-        CHECK(pInternalCanMakeOutCall(99u, &IID_IUnknown_L) == E_INVALIDARG, "CanMakeOutCall invalid callcat");
-        CHECK(pInternalCanMakeOutCall(1u, (const GUID *)g_noaccess) == E_INVALIDARG, "CanMakeOutCall NOACCESS riid");
+        CHECK(pInternalCanMakeOutCall(99u) == E_INVALIDARG, "CanMakeOutCall invalid callcat");
 
         IRpcChannelBuffer_T chnl = { &g_chnl_vtbl, 1, 0 };
         IRpcStubBuffer_T stub = { &g_stub_vtbl, 1, 0, FALSE, S_OK, S_OK };
@@ -783,12 +773,12 @@ int main(void)
         ULONG status = 0;
 
         ESP_BEGIN();
-        hr = pInternalCMLSendReceive(&msg, &status, &chnl);
+        hr = pInternalCMLSendReceive(&msg, &status, &chnl, NULL);
         ESP_CHECK("InternalCMLSendReceive ESP");
         CHECK(hr == S_OK && chnl.send_calls == 1 && status == 0x1234u && msg.cbBuffer == 42u, "CMLSendReceive dispatches SendReceive");
-        CHECK(pInternalCMLSendReceive((RPCOLEMESSAGE_T *)g_noaccess, &status, &chnl) == E_INVALIDARG, "CMLSendReceive NOACCESS msg");
-        CHECK(pInternalCMLSendReceive(&msg, (ULONG *)g_noaccess, &chnl) == E_INVALIDARG, "CMLSendReceive NOACCESS status");
-        CHECK(pInternalCMLSendReceive(&msg, &status, (IRpcChannelBuffer_T *)g_noaccess) == E_INVALIDARG, "CMLSendReceive NOACCESS chnl");
+        CHECK(pInternalCMLSendReceive((RPCOLEMESSAGE_T *)g_noaccess, &status, &chnl, NULL) == E_INVALIDARG, "CMLSendReceive NOACCESS msg");
+        CHECK(pInternalCMLSendReceive(&msg, (ULONG *)g_noaccess, &chnl, NULL) == E_INVALIDARG, "CMLSendReceive NOACCESS status");
+        CHECK(pInternalCMLSendReceive(&msg, &status, (IRpcChannelBuffer_T *)g_noaccess, NULL) == E_INVALIDARG, "CMLSendReceive NOACCESS chnl");
 
         /* C1 regression: exact 6-arg Windows InternalStubInvoke (@24 on i386), pIPIDEntry untouched */
         DWORD fake_stdid = 0x11223344u;
@@ -809,7 +799,7 @@ int main(void)
             struct { void **lpVtbl; } bad_stub = { trunc_vtbl };
             CHECK(pInternalStubInvoke(&msg, NULL, (IRpcStubBuffer_T *)&bad_stub, &chnl, NULL, &fault) == E_INVALIDARG,
                   "M7: StubInvoke rejects NULL vtable slot 5");
-            CHECK(pInternalSTAInvoke(&msg, 1u, (IRpcStubBuffer_T *)&bad_stub, &chnl, NULL, &fault) == E_INVALIDARG,
+            CHECK(pInternalSTAInvoke(&msg, 1u, (IRpcStubBuffer_T *)&bad_stub, &chnl, NULL, &fault, NULL) == E_INVALIDARG,
                   "M7: STAInvoke rejects NULL vtable slot 5");
         }
 
@@ -819,14 +809,14 @@ int main(void)
         stub.outcall_inputsync_hr = E_FAIL;
         fault = 0x1234u;
         ESP_BEGIN();
-        hr = pInternalSTAInvoke(&msg, 3u /* CALLCAT_INPUTSYNC */, &stub, &chnl, NULL, &fault);
+        hr = pInternalSTAInvoke(&msg, 3u /* CALLCAT_INPUTSYNC */, &stub, &chnl, NULL, &fault, NULL);
         ESP_CHECK("InternalSTAInvoke ESP");
         CHECK(hr == S_OK && stub.invoke_calls == 2 && fault == 0, "InternalSTAInvoke dispatches Invoke");
         CHECK(stub.outcall_sync_hr == (HRESULT)0x8001010D, "Nested sync outcall in INPUTSYNC blocked (RPC_E_CANTCALLOUT_ININPUTSYNCCALL)");
         CHECK(stub.outcall_inputsync_hr == S_OK, "Nested inputsync outcall in INPUTSYNC allowed");
-        CHECK(pInternalCanMakeOutCall(1u, &IID_IUnknown_L) == S_OK, "Sync outcall allowed again after STAInvoke unwinds");
-        CHECK(pInternalSTAInvoke((RPCOLEMESSAGE_T *)g_noaccess, 1u, &stub, &chnl, NULL, &fault) == E_INVALIDARG, "STAInvoke NOACCESS msg");
-        CHECK(pInternalSTAInvoke(&msg, 1u, (IRpcStubBuffer_T *)g_noaccess, &chnl, NULL, &fault) == E_INVALIDARG, "STAInvoke NOACCESS stub");
+        CHECK(pInternalCanMakeOutCall(1u) == S_OK, "Sync outcall allowed again after STAInvoke unwinds");
+        CHECK(pInternalSTAInvoke((RPCOLEMESSAGE_T *)g_noaccess, 1u, &stub, &chnl, NULL, &fault, NULL) == E_INVALIDARG, "STAInvoke NOACCESS msg");
+        CHECK(pInternalSTAInvoke(&msg, 1u, (IRpcStubBuffer_T *)g_noaccess, &chnl, NULL, &fault, NULL) == E_INVALIDARG, "STAInvoke NOACCESS stub");
 
         /* InternalDoATClassCreate */
         IUnknown *created = NULL;
@@ -872,12 +862,12 @@ int main(void)
         void *disc_cookie = NULL;
         LONG refs_before = obj.refs;
         ESP_BEGIN();
-        HRESULT hr = pInternalCoRegisterDisconnectCallback(&IID_IUnknown_L, 0, (IUnknown *)&obj, (void *)mock_disconnect_cb, (void *)(uintptr_t)0x1111u, &disc_cookie);
+        HRESULT hr = pInternalCoRegisterDisconnectCallback(&IID_IUnknown_L, 0, (IUnknown *)&obj, (void *)mock_disconnect_cb, &disc_cookie);
         ESP_CHECK("InternalCoRegisterDisconnectCallback ESP");
         CHECK(hr == S_OK && disc_cookie != NULL && obj.refs == refs_before + 1, "CoRegisterDisconnectCallback S_OK + ref");
         void *bad_cookie = NULL;
-        CHECK(pInternalCoRegisterDisconnectCallback(&IID_IUnknown_L, 0, (IUnknown *)&obj, (void *)mock_disconnect_cb, NULL, (void **)g_noaccess) == E_POINTER, "CoRegisterDisconnectCallback NOACCESS cookie");
-        CHECK(pInternalCoRegisterDisconnectCallback(&IID_IUnknown_L, 0, (IUnknown *)&obj, g_noaccess, NULL, &bad_cookie) == E_INVALIDARG && bad_cookie == NULL, "CoRegisterDisconnectCallback NOACCESS cb");
+        CHECK(pInternalCoRegisterDisconnectCallback(&IID_IUnknown_L, 0, (IUnknown *)&obj, (void *)mock_disconnect_cb, (void **)g_noaccess) == E_POINTER, "CoRegisterDisconnectCallback NOACCESS cookie");
+        CHECK(pInternalCoRegisterDisconnectCallback(&IID_IUnknown_L, 0, (IUnknown *)&obj, g_noaccess, &bad_cookie) == E_INVALIDARG && bad_cookie == NULL, "CoRegisterDisconnectCallback NOACCESS cb");
 
         ESP_BEGIN();
         hr = pInternalCoUnregisterDisconnectCallback(disc_cookie);
@@ -898,7 +888,7 @@ int main(void)
 
         DWORD_PTR wp_cookie = 0;
         ESP_BEGIN();
-        hr = pInternalRegisterWindowPropInterface(hwnd, &std_in, &ox_in, &wp_cookie);
+        hr = pInternalRegisterWindowPropInterface(hwnd, &std_in, &ox_in, &wp_cookie, 0);
         ESP_CHECK("InternalRegisterWindowPropInterface ESP");
         CHECK(hr == S_OK && wp_cookie != 0, "RegisterWindowPropInterface S_OK");
 
@@ -915,9 +905,9 @@ int main(void)
         CHECK(pInternalGetWindowPropInterface(hwnd, wp_cookie, TRUE, &std_out, &ox_out) == S_OK && std_out.oid == std_in.oid, "GetWindowPropInterface revoke S_OK");
         CHECK(pInternalGetWindowPropInterface(hwnd, wp_cookie, FALSE, &std_out, &ox_out) == E_FAIL, "GetWindowPropInterface after revoke -> E_FAIL");
 
-        CHECK(pInternalRegisterWindowPropInterface(NULL, &std_in, &ox_in, &wp_cookie) == E_INVALIDARG, "RegisterWindowPropInterface NULL hwnd");
-        CHECK(pInternalRegisterWindowPropInterface(hwnd, (const STDOBJREF_T *)g_noaccess, &ox_in, &wp_cookie) == E_INVALIDARG, "RegisterWindowPropInterface NOACCESS std");
-        CHECK(pInternalRegisterWindowPropInterface(hwnd, &std_in, &ox_in, (DWORD_PTR *)g_noaccess) == E_POINTER, "RegisterWindowPropInterface NOACCESS cookie");
+        CHECK(pInternalRegisterWindowPropInterface(NULL, &std_in, &ox_in, &wp_cookie, 0) == E_INVALIDARG, "RegisterWindowPropInterface NULL hwnd");
+        CHECK(pInternalRegisterWindowPropInterface(hwnd, (const STDOBJREF_T *)g_noaccess, &ox_in, &wp_cookie, 0) == E_INVALIDARG, "RegisterWindowPropInterface NOACCESS std");
+        CHECK(pInternalRegisterWindowPropInterface(hwnd, &std_in, &ox_in, (DWORD_PTR *)g_noaccess, 0) == E_POINTER, "RegisterWindowPropInterface NOACCESS cookie");
         CHECK(pInternalGetWindowPropInterface(hwnd, 1, FALSE, (STDOBJREF_T *)g_noaccess, &ox_out) == E_INVALIDARG, "GetWindowPropInterface NOACCESS std");
         CHECK(pInternalGetWindowPropInterface(hwnd, 1, FALSE, &std_out, (OXID_INFO_T *)g_noaccess) == E_INVALIDARG, "GetWindowPropInterface NOACCESS oxid");
 
@@ -927,7 +917,7 @@ int main(void)
             HWND tmp_w = CreateWindowExW(0, wc.lpszClassName, L"CB3Tmp", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
             CHECK(tmp_w != NULL, "C3: CreateWindowExW tmp_w");
             DWORD_PTR tmp_ck = 0;
-            CHECK(pInternalRegisterWindowPropInterface(tmp_w, &std_in, &ox_in, &tmp_ck) == S_OK && tmp_ck != 0,
+            CHECK(pInternalRegisterWindowPropInterface(tmp_w, &std_in, &ox_in, &tmp_ck, 0) == S_OK && tmp_ck != 0,
                   "C3: RegisterWindowPropInterface on tmp_w");
             CHECK(pInternalCCSetDdeServerWindow(0x5602u, tmp_w) == TRUE, "C3: CCSetDdeServerWindow on tmp_w");
             DestroyWindow(tmp_w);

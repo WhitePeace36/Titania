@@ -91,7 +91,7 @@ static HRESULT (WINAPI *pRoGetParamIID)(UINT32, const WCHAR **, const void *, GU
 static void    (WINAPI *pRoFreeParamExtra)(HANDLE);
 static const char *(WINAPI *pRoParamSig)(HANDLE);
 static HRESULT (WINAPI *pCoCIModPkg)(const GUID *, IUnknown *, DWORD, const WCHAR *, const GUID *, void **);
-static HRESULT (WINAPI *pCoGCOFromPkg)(const GUID *, DWORD, void *, const WCHAR *, const GUID *, void **);
+static HRESULT (WINAPI *pCoGCOFromPkg)(const GUID *, DWORD, const WCHAR *, const GUID *, void **);
 
 static HSTRING_ mk_hstr(const WCHAR *s)
 {
@@ -431,7 +431,7 @@ static void test_winrt_core_and_combase(void)
               "CoCreateInstanceFromPackage bad clsid");
         CHECK(pCoCIModPkg(&IID_IUnknown_t, NULL, CLSCTX_INPROC_SERVER, (const WCHAR *)g_noaccess, &IID_IUnknown_t, &outp) == E_INVALIDARG,
               "CoCreateInstanceFromPackage bad pkg");
-        CHECK(pCoGCOFromPkg(&IID_IUnknown_t, CLSCTX_INPROC_SERVER, NULL, (const WCHAR *)g_noaccess, &IID_IUnknown_t, &outp) == E_INVALIDARG,
+        CHECK(pCoGCOFromPkg(&IID_IUnknown_t, CLSCTX_INPROC_SERVER, (const WCHAR *)g_noaccess, &IID_IUnknown_t, &outp) == E_INVALIDARG,
               "CoGetClassObjectFromPackage bad pkg");
     }
 }
@@ -1036,7 +1036,7 @@ int main(void)
     pRoFreeParamExtra= (void (WINAPI *)(HANDLE))GetProcAddress(hcb, "RoFreeParameterizedTypeExtra");
     pRoParamSig      = (const char *(WINAPI *)(HANDLE))GetProcAddress(hcb, "RoParameterizedTypeExtraGetTypeSignature");
     pCoCIModPkg      = (HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const WCHAR *, const GUID *, void **))GetProcAddress(hcb, "CoCreateInstanceFromPackage");
-    pCoGCOFromPkg    = (HRESULT (WINAPI *)(const GUID *, DWORD, void *, const WCHAR *, const GUID *, void **))GetProcAddress(hcb, "CoGetClassObjectFromPackage");
+    pCoGCOFromPkg    = (HRESULT (WINAPI *)(const GUID *, DWORD, const WCHAR *, const GUID *, void **))GetProcAddress(hcb, "CoGetClassObjectFromPackage");
 
     CHECK(pRoInit && pRoUninit && pWinCreateStr && pWinDelStr && pWinGetRaw && pWinHasNull &&
           pRoGetAF && pRoActInst && pRoRegAF && pRoRevAF && pRoOrigErrW && pSetREI && pGetREI &&

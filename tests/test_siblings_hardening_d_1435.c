@@ -558,10 +558,10 @@ static void test_combase(void *noaccess_page)
     GenericObj unread_fn_obj = { &unread_fn_vt, 1 };
 
     typedef HRESULT (WINAPI *fn_marshal)(void *, const GUID *, void *, DWORD, DWORD, void *);
-    typedef HRESULT (WINAPI *fn_sta_inv)(void *, DWORD, void *, void *, void *, DWORD *);
+    typedef HRESULT (WINAPI *fn_sta_inv)(void *, DWORD, void *, void *, void *, DWORD *, void *);
     typedef HRESULT (WINAPI *fn_stub_inv)(void *, void *, void *, void *, void *, DWORD *);
     typedef HRESULT (WINAPI *fn_reg_surr)(void *);
-    typedef HRESULT (WINAPI *fn_reg_disc)(const GUID *, DWORD, void *, void *, void *, void **);
+    typedef HRESULT (WINAPI *fn_reg_disc)(const GUID *, DWORD, void *, void *, void **);
     typedef ULONG   (WINAPI *fn_agg_rel)(void *);
     typedef HRESULT (WINAPI *fn_agg_seth)(void *, void *);
     typedef HRESULT (WINAPI *fn_std_upd)(void *, DWORD);
@@ -589,17 +589,17 @@ static void test_combase(void *noaccess_page)
         CHECK(pMarshal(objref_buf, &kIID_IUnknown, &unread_fn_obj, 0, 3, NULL) == E_INVALIDARG, "InternalMarshalObjRef(unreadable fn)");
     }
     if (pStaInv) {
-        CHECK(pStaInv(rpc_msg, 0, &g_null_slot3_obj, &g_hostile_qi_obj, NULL, &fault) == E_INVALIDARG, "InternalSTAInvoke(null slot5)");
-        CHECK(pStaInv(rpc_msg, 0, &unread_fn_obj, &g_hostile_qi_obj, NULL, &fault) == E_INVALIDARG, "InternalSTAInvoke(unreadable fn)");
+        CHECK(pStaInv(rpc_msg, 0, &g_null_slot3_obj, &g_hostile_qi_obj, NULL, &fault, NULL) == E_INVALIDARG, "InternalSTAInvoke(null slot5)");
+        CHECK(pStaInv(rpc_msg, 0, &unread_fn_obj, &g_hostile_qi_obj, NULL, &fault, NULL) == E_INVALIDARG, "InternalSTAInvoke(unreadable fn)");
     }
     if (pStubInv) {
         CHECK(pStubInv(rpc_msg, NULL, &g_null_slot3_obj, &g_hostile_qi_obj, NULL, &fault) == E_INVALIDARG, "InternalStubInvoke(null slot5)");
     }
     if (pRegSurr) CHECK(pRegSurr(&unread_fn_obj) == E_INVALIDARG, "InternalCoRegisterSurrogatedObject(unreadable fn)");
-    if (pRegDisc) CHECK(pRegDisc(&kIID_IUnknown, 0, &unread_fn_obj, (void *)ok_qi, NULL, &cookie) == E_INVALIDARG, "InternalCoRegisterDisconnectCallback(unreadable fn)");
+    if (pRegDisc) CHECK(pRegDisc(&kIID_IUnknown, 0, &unread_fn_obj, (void *)ok_qi, &cookie) == E_INVALIDARG, "InternalCoRegisterDisconnectCallback(unreadable fn)");
     if (pAggRel) CHECK(pAggRel(&unread_fn_obj) == 0, "InternalCAggIdRelease(unreadable fn) == 0");
-    typedef HRESULT (WINAPI *fn_create_stdid)(void *, DWORD, void *, DWORD, const GUID *, void **);
-    typedef HRESULT (WINAPI *fn_create_aggid)(const GUID *, DWORD, void *, const GUID *, void **);
+    typedef HRESULT (WINAPI *fn_create_stdid)(void *, DWORD, void **);
+    typedef HRESULT (WINAPI *fn_create_aggid)(const GUID *, void **);
     typedef HRESULT (WINAPI *fn_deactivate)(void *, void **);
     fn_create_stdid pCreateStdId = (fn_create_stdid)GetProcAddress(h, "InternalCreateIdentityHandler");
     fn_create_aggid pCreateAggId = (fn_create_aggid)GetProcAddress(h, "InternalCreateCAggId");
@@ -609,7 +609,7 @@ static void test_combase(void *noaccess_page)
         CHECK(pAggSetH(&g_hostile_qi_obj, NULL) == E_INVALIDARG, "InternalCAggIdSetHandler(hostile QI) rejected without type confusion");
         if (pCreateAggId) {
             void *real_agg = NULL;
-            if (pCreateAggId(&kCLSID_CTask, 0, NULL, &kIID_IUnknown, &real_agg) == S_OK && real_agg) {
+            if (pCreateAggId(&kCLSID_CTask, &real_agg) == S_OK && real_agg) {
                 HostileForwardObj hf_agg = { &g_hf_vt, 1, real_agg };
                 CHECK(pAggSetH(&hf_agg, NULL) == E_INVALIDARG, "InternalCAggIdSetHandler(hostile-forward real AggId) rejected");
                 CHECK(refcount_of(real_agg) == 1, "real AggIdHandler refcount unchanged (1) after hostile-forward QI");
@@ -621,7 +621,7 @@ static void test_combase(void *noaccess_page)
         CHECK(pStdUpd(&g_hostile_qi_obj, 1) == E_INVALIDARG, "InternalCStdIdentityUpdateFlags(hostile QI) rejected without type confusion");
         if (pCreateStdId) {
             void *real_std = NULL;
-            if (pCreateStdId(NULL, 0, NULL, 0, &kIID_IUnknown, &real_std) == S_OK && real_std) {
+            if (pCreateStdId(NULL, 0, &real_std) == S_OK && real_std) {
                 HostileForwardObj hf_std = { &g_hf_vt, 1, real_std };
                 CHECK(pStdUpd(&hf_std, 1) == E_INVALIDARG, "InternalCStdIdentityUpdateFlags(hostile-forward real StdId) rejected");
                 CHECK(refcount_of(real_std) == 1, "real StdIdentityHandler refcount unchanged (1) after hostile-forward QI");
