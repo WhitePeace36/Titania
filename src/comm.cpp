@@ -28,6 +28,7 @@
 #include "util/open_eintr.h"
 #include "util/poll_eintr.h"
 #include "util/io_threads.h"
+#include "util/keep_errno.h"
 #include "util/unwind_undo.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <errno.h>
@@ -49,10 +50,12 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <new>
 #include <vector>
 
-static int comm_ioctl(int fd, unsigned long req, void *arg = nullptr)
+static int comm_ioctl(int fd, unsigned long req, void *arg = nullptr, int *err_out = nullptr)
 {
+    tt::KeepErrno keep_errno;
     int r;
     do { r = arg ? ioctl(fd, req, arg) : ioctl(fd, req); } while (r < 0 && errno == EINTR);
+    if (r < 0 && err_out) *err_out = errno;
     return r;
 }
 
@@ -107,6 +110,10 @@ constexpr DWORD DEFAULT_RXQUEUE = 4096;
 
 uint64_t now_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
 
+constexpr size_t COMM_ISSUER_SLOTS = 256;
+alignas(64) uint32_t g_comm_issuer_ops[COMM_ISSUER_SLOTS];
+inline size_t comm_issuer_slot(uint64_t serial) { return (size_t)((serial * 0x9e3779b97f4a7c15ULL) >> 56); }
+
 enum op_kind { OP_READ, OP_WRITE, OP_WAIT };
 using comm_apc_t = void (WINAPI *)(DWORD, DWORD, void *);
 struct comm_op {
@@ -130,6 +137,19 @@ struct comm_op {
     comm_op *next_free = nullptr;
     comm_apc_t apc = nullptr;
     tt_thread *apc_th = nullptr;
+    bool issuer_tracked = false;
+    void track_issuer()
+    {
+        if (issuer && !issuer_tracked) {
+            __atomic_add_fetch(&g_comm_issuer_ops[comm_issuer_slot(issuer)], 1u, __ATOMIC_ACQ_REL);
+            issuer_tracked = true;
+        }
+    }
+    ~comm_op()
+    {
+        if (issuer_tracked)
+            __atomic_sub_fetch(&g_comm_issuer_ops[comm_issuer_slot(issuer)], 1u, __ATOMIC_RELEASE);
+    }
 };
 comm_op *g_comm_op_retire = nullptr;
 void comm_op_retire_async(comm_op *op)
@@ -147,9 +167,9 @@ void comm_op_reap()
         list = nx;
     }
 }
-pthread_mutex_t g_comm_list_lock = PTHREAD_MUTEX_INITIALIZER;
+alignas(64) pthread_mutex_t g_comm_list_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<tt_comm *> g_comm_list;
-uint32_t g_comm_count;
+alignas(64) uint32_t g_comm_count;
 static inline void comm_clear_busy(tt_object *o, bool &busy)
 {
     if (!busy) return;
@@ -189,12 +209,12 @@ struct tt_comm {
 };
 
 namespace {
-void wake_engine(tt_comm *c) { uint64_t one = 1; while (write(c->wake, &one, 8) < 0 && errno == EINTR) {} }
+void wake_engine(tt_comm *c) { tt::KeepErrno keep_errno; uint64_t one = 1; while (write(c->wake, &one, 8) < 0 && errno == EINTR) {} }
 
 int modem_bits(tt_comm *c)
 {
-    int b = 0;
-    if (!c->lines || comm_ioctl(c->fd, TIOCMGET, &b) < 0) { if (c->lines && (errno == ENOTTY || errno == EINVAL)) c->lines = false; return 0; }
+    int b = 0, err = 0;
+    if (!c->lines || comm_ioctl(c->fd, TIOCMGET, &b, &err) < 0) { if (c->lines && (err == ENOTTY || err == EINVAL)) c->lines = false; return 0; }
     return b;
 }
 
@@ -491,7 +511,7 @@ tt_comm *comm_of(HANDLE h, tt::Ref &ref)
     return ref->u.file.comm;
 }
 
-bool get_tio(tt_comm *c, k_termios2 *t) { return comm_ioctl(c->fd, TCGETS2_, t) == 0; }
+bool get_tio(tt_comm *c, k_termios2 *t, int *err_out = nullptr) { return comm_ioctl(c->fd, TCGETS2_, t, err_out) == 0; }
 
 /* the communications device a name stands for: "COMn", "COMn:", "\\.\COMn", "\\?\COMn", or
  * a GUID_DEVINTERFACE_COMPORT path "\\?\...#com<n>#{86e0d1e0-8089-11d0-9ce4-08003e301f73}" (n 1..256) */
@@ -568,13 +588,15 @@ void fill_dcb(tt_comm *c, const k_termios2 &t, DCB_ *d)
 void set_lines(tt_comm *c, int set, int clear)
 {
     if (!c->lines) return;
-    if (set && comm_ioctl(c->fd, TIOCMBIS, &set) < 0 && (errno == ENOTTY || errno == EINVAL)) c->lines = false;
-    if (c->lines && clear && comm_ioctl(c->fd, TIOCMBIC, &clear) < 0 && (errno == ENOTTY || errno == EINVAL)) c->lines = false;
+    int err = 0;
+    if (set && comm_ioctl(c->fd, TIOCMBIS, &set, &err) < 0 && (err == ENOTTY || err == EINVAL)) c->lines = false;
+    if (c->lines && clear && comm_ioctl(c->fd, TIOCMBIC, &clear, &err) < 0 && (err == ENOTTY || err == EINVAL)) c->lines = false;
 }
 
 /* the queued operation: completes now, pends (overlapped handles) or waits (synchronous ones) */
 BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
 {
+    tt::KeepErrno keep_errno;
     tt_object *o = c->obj;
     if (__atomic_load_n(&g_comm_op_retire, __ATOMIC_ACQUIRE)) comm_op_reap();
     tt_test_until_closed(o);
@@ -729,6 +751,7 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
 {
     int n = com_number(wpath);
     if (!n) return NULL;
+    tt::KeepErrno keep_errno;
     std::string dev = com_device(n);
     bool rd = access & (0x80000000u | 0x10000000u | 1), wr = access & (0x40000000u | 0x10000000u | 2 | 4);
     int fd = tt_open_eintr(dev.c_str(), (rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
@@ -789,6 +812,7 @@ void tt_comm_release(tt_object *o)
 {
     tt_comm *c = o->u.file.comm;
     if (!c) return;
+    tt::KeepErrno keep_errno;
     {
         tt::ScopedLock lk(g_comm_list_lock);
         for (size_t i = 0; i < g_comm_list.size(); i++)
@@ -866,7 +890,9 @@ bool tt_comm_cancel(tt_object *o, void *ov, tt_thread *only)
 }
 bool tt_comm_cancel_sync(uint64_t serial)
 {
-    if (!serial || !__atomic_load_n(&g_comm_count, __ATOMIC_ACQUIRE)) return false;
+    if (!serial || !__atomic_load_n(&g_comm_count, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&g_comm_issuer_ops[comm_issuer_slot(serial)], __ATOMIC_ACQUIRE))
+        return false;
     bool any = false;
     tt::ScopedLock lk(g_comm_list_lock);
     for (tt_comm *c : g_comm_list) {
@@ -890,7 +916,9 @@ bool tt_comm_cancel_sync(uint64_t serial)
 }
 void tt_comm_thread_gone(tt_thread *t)
 {
-    if (!t || !t->serial || !__atomic_load_n(&g_comm_count, __ATOMIC_ACQUIRE)) return;
+    if (!t || !t->serial || !__atomic_load_n(&g_comm_count, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&g_comm_issuer_ops[comm_issuer_slot(t->serial)], __ATOMIC_ACQUIRE))
+        return;
     std::vector<tt_object *> snap;
     {
         tt::ScopedLock lk(g_comm_list_lock);
@@ -942,6 +970,7 @@ static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, b
     comm_op *op = new (std::nothrow) comm_op{ write ? OP_WRITE : OP_READ, nullptr, (uint8_t *)buf, n };
     if (!op) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     op->issuer = tt_issuer();
+    op->track_issuer();
     op->apc = apc;
     op->apc_th = apc_th;
     pthread_mutex_lock(&c->m);
@@ -976,6 +1005,7 @@ BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov
 /* FlushFileBuffers: until the queued writes and the device's output are sent */
 BOOL tt_comm_flush(tt_object *o)
 {
+    tt::KeepErrno keep_errno;
     tt_comm *c = o->u.file.comm;
     pthread_mutex_lock(&c->m);
     while (!c->writes.empty() && !c->stop)
@@ -993,7 +1023,8 @@ static WINAPI BOOL tt_GetCommState(HANDLE h, DCB_ *d)
     if (!c) return FALSE;
     if (!d || !tt_mem_writable(d, sizeof *d)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     k_termios2 t;
-    if (!get_tio(c, &t)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    int err = 0;
+    if (!get_tio(c, &t, &err)) { tt_set_last_error(tt_errno_to_win(err)); return FALSE; }
     DCB_ out{};
     { tt::ScopedLock l(c->m); fill_dcb(c, t, &out); }
     *d = out;
@@ -1011,7 +1042,8 @@ static WINAPI BOOL tt_SetCommState(HANDLE h, const DCB_ *d)
         (dcb.ByteSize == 5 && dcb.StopBits == 2) || (dcb.ByteSize != 5 && dcb.StopBits == 1) ||
         ((dcb.fOutX || dcb.fInX) && dcb.XonChar == dcb.XoffChar)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     k_termios2 t;
-    if (!get_tio(c, &t)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    int err = 0;
+    if (!get_tio(c, &t, &err)) { tt_set_last_error(tt_errno_to_win(err)); return FALSE; }
     t.c_cflag &= ~(tcflag_t)(CBAUD | CSIZE | CSTOPB | PARENB | PARODD | CMSPAR | CRTSCTS);
     t.c_cflag |= BOTHER | (dcb.ByteSize == 5 ? CS5 : dcb.ByteSize == 6 ? CS6 : dcb.ByteSize == 7 ? CS7 : CS8);
     t.c_ispeed = t.c_ospeed = dcb.BaudRate;
@@ -1028,7 +1060,7 @@ static WINAPI BOOL tt_SetCommState(HANDLE h, const DCB_ *d)
     if (dcb.fInX) t.c_iflag |= IXOFF;
     if (dcb.fOutxCtsFlow || dcb.fRtsControl == 2) t.c_cflag |= CRTSCTS;
     t.c_cc[K_VSTART] = (cc_t)dcb.XonChar; t.c_cc[K_VSTOP] = (cc_t)dcb.XoffChar;
-    if (comm_ioctl(c->fd, TCSETS2_, &t) < 0) { tt_set_last_error(errno == EINVAL ? ERROR_INVALID_PARAMETER : tt_errno_to_win(errno)); return FALSE; }
+    if (comm_ioctl(c->fd, TCSETS2_, &t, &err) < 0) { tt_set_last_error(err == EINVAL ? ERROR_INVALID_PARAMETER : tt_errno_to_win(err)); return FALSE; }
     tt::ScopedLock l(c->m);
     c->kept = dcb;
     set_lines(c, (dcb.fDtrControl ? TIOCM_DTR : 0) | (dcb.fRtsControl ? TIOCM_RTS : 0), (dcb.fDtrControl ? 0 : TIOCM_DTR) | (dcb.fRtsControl ? 0 : TIOCM_RTS));
@@ -1122,6 +1154,7 @@ static WINAPI BOOL tt_GetCommProperties(HANDLE h, COMMPROP_ *p)
 
 static WINAPI BOOL tt_PurgeComm(HANDLE h, DWORD flags)
 {
+    tt::KeepErrno keep_errno;
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
     if (!flags || (flags & ~0xFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1139,6 +1172,7 @@ static WINAPI BOOL tt_PurgeComm(HANDLE h, DWORD flags)
 
 static WINAPI BOOL tt_ClearCommError(HANDLE h, DWORD *errors, COMSTAT_ *st)
 {
+    tt::KeepErrno keep_errno;
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
     if ((errors && !tt_mem_writable(errors, sizeof *errors)) || (st && !tt_mem_writable(st, sizeof *st))) {
@@ -1173,6 +1207,7 @@ static WINAPI BOOL tt_EscapeCommFunction(HANDLE h, DWORD fn)
     if (fn < 1 || fn > 9) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
+    tt::KeepErrno keep_errno;
     tt::ScopedLock l(c->m);
     switch (fn) {
     case 1: tcflow(c->fd, TCOOFF); return TRUE;    /* SETXOFF: transmit as if XOFF was received */
@@ -1182,8 +1217,8 @@ static WINAPI BOOL tt_EscapeCommFunction(HANDLE h, DWORD fn)
     case 5: set_lines(c, TIOCM_DTR, 0); return TRUE;
     case 6: set_lines(c, 0, TIOCM_DTR); return TRUE;
     case 7: return TRUE;                            /* RESETDEV: printers only, nothing for a serial port */
-    case 8: if (comm_ioctl(c->fd, TIOCSBRK) < 0 && errno != ENOTTY && errno != EINVAL) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; } return TRUE;
-    case 9: if (comm_ioctl(c->fd, TIOCCBRK) < 0 && errno != ENOTTY && errno != EINVAL) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; } return TRUE;
+    case 8: { int err = 0; if (comm_ioctl(c->fd, TIOCSBRK, nullptr, &err) < 0 && err != ENOTTY && err != EINVAL) { tt_set_last_error(tt_errno_to_win(err)); return FALSE; } return TRUE; }
+    case 9: { int err = 0; if (comm_ioctl(c->fd, TIOCCBRK, nullptr, &err) < 0 && err != ENOTTY && err != EINVAL) { tt_set_last_error(tt_errno_to_win(err)); return FALSE; } return TRUE; }
     }
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
@@ -1251,6 +1286,7 @@ static WINAPI BOOL tt_WaitCommEvent(HANDLE h, DWORD *mask, OVL *ov)
     if (!op) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     op->mask_out = mask;
     op->issuer = tt_issuer();
+    op->track_issuer();
     DWORD n;
     return submit(c, op, &n, ov, o->u.file.overlapped);
 }
@@ -1259,6 +1295,7 @@ static WINAPI BOOL tt_TransmitCommChar(HANDLE h, char ch)
 {
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
+    tt::KeepErrno keep_errno;
     uint64_t end = now_ms() + 1000;
     for (;;) {
         ssize_t w = write(c->fd, &ch, 1);
@@ -1306,6 +1343,7 @@ const char16_t defaults_key[] = u"System\\CurrentControlSet\\Services\\Serial\\D
 /* "COMn" of a port that exists (a dosdevices link or the tty) */
 int port_name(const WCHAR *name, WCHAR *val)
 {
+    tt::KeepErrno keep_errno;
     if (!name) return 0;
     char a[16]; int i = 0;
     for (; name[i] && i < 15; i++) { if (name[i] > 0x7F) return 0; a[i] = (char)name[i]; }
@@ -1530,6 +1568,7 @@ bool build_dcb(const char *str, DCB_ *out, COMMTIMEOUTS_ *tout)
 
 void tt_comm_enumerate_ports(std::vector<std::pair<int, std::string>> &out)
 {
+    tt::KeepErrno keep_errno;
     out.clear();
     struct stat st;
     for (int n = 1; n <= 256; n++) {

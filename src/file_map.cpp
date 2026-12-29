@@ -108,11 +108,17 @@ DWORD win_prot_of_rwx(uint8_t m)
 }
 struct image_view_info { size_t size; bool dbg_reported; tt_share *mark; };
 std::map<uintptr_t, image_view_info> image_views;
-size_t image_views_n;
-pthread_mutex_t image_views_lock = PTHREAD_MUTEX_INITIALIZER;
+alignas(64) size_t image_views_n;
+alignas(64) pthread_mutex_t image_views_lock = PTHREAD_MUTEX_INITIALIZER;
+constexpr size_t SEC_RELOC_SLOTS = 64;
+alignas(64) uint32_t sec_reloc_base_count;
+alignas(64) uint32_t sec_reloc_slots[SEC_RELOC_SLOTS];
+alignas(64) pthread_rwlock_t sec_reloc_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<tt_object *, uint64_t> sec_reloc_base;
-uint32_t sec_reloc_base_count;
-pthread_rwlock_t sec_reloc_lock = PTHREAD_RWLOCK_INITIALIZER;
+inline size_t sec_reloc_slot(const tt_object *o)
+{
+    return (size_t)(((uint64_t)(uintptr_t)o * 0x9e3779b97f4a7c15ULL) >> 58);
+}
 
 /* In-kernel base relocation for DYNAMIC_BASE SEC_IMAGE sections (Win11 MiRelocateImage):
  * two-pass so an invalid relocation block never leaves dst partially mutated. */
@@ -217,7 +223,8 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
     const bool dyn_reloc = !no_exec && tt_pe_kernel_relocates(l.file_chars, l.dll_chars, l.align, l.has_cor);
     uint64_t pref_base = l.image_base;
     bool have_sec_base = false;
-    if (dyn_reloc && sec_obj && __atomic_load_n(&sec_reloc_base_count, __ATOMIC_ACQUIRE)) {
+    if (dyn_reloc && sec_obj && __atomic_load_n(&sec_reloc_base_count, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&sec_reloc_slots[sec_reloc_slot(sec_obj)], __ATOMIC_ACQUIRE)) {
         tt::ScopedRdLock lk(sec_reloc_lock);
         auto it = sec_reloc_base.find(sec_obj);
         if (it != sec_reloc_base.end()) { pref_base = it->second; have_sec_base = true; }
@@ -289,6 +296,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
             tt::ScopedWrLock lk(sec_reloc_lock);
             auto [it, ins] = sec_reloc_base.try_emplace(sec_obj, base_u64);
             if (ins) {
+                __atomic_add_fetch(&sec_reloc_slots[sec_reloc_slot(sec_obj)], 1u, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&sec_reloc_base_count, 1u, __ATOMIC_RELEASE);
                 inserted_sec_base = true;
             }
@@ -303,6 +311,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         auto it = sec_reloc_base.find(sec_obj);
         if (it != sec_reloc_base.end() && it->second == base_u64) {
             sec_reloc_base.erase(it);
+            __atomic_sub_fetch(&sec_reloc_slots[sec_reloc_slot(sec_obj)], 1u, __ATOMIC_RELEASE);
             __atomic_sub_fetch(&sec_reloc_base_count, 1u, __ATOMIC_RELEASE);
         }
         inserted_sec_base = false;
@@ -499,14 +508,15 @@ static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name, 
     }
     o->u.mapping.fd = s.fd; o->u.mapping.size = s.size; o->u.mapping.prot = prot;
     if (s.hold >= 0) { o->u.mapping.hold = s.hold; o->u.mapping.slot = s.slot; o->u.mapping.held = true; }
-    if (track_file || s.hold >= 0 || (prot & 0x1000000u)) file_map_track(o, s.fd, prot);
+    (void)track_file;
+    if (s.hold >= 0 || (prot & 0x1800000u)) file_map_track(o, s.fd, prot);
     o->name = name;
     if (!(o = tt_named_publish(o))) tt_set_last_error(ERROR_INVALID_HANDLE);   /* the name belongs to another kind of object */
     return o;
 }
 /* Active file-backed section objects: enforces Win11 CreateFile share/truncate/delete rules while a
  * CreateFileMapping handle stays open (even after the original file handle is closed). */
-static pthread_rwlock_t file_map_lock = PTHREAD_RWLOCK_INITIALIZER;
+alignas(64) static pthread_rwlock_t file_map_lock = PTHREAD_RWLOCK_INITIALIZER;
 struct file_map_rec { tt_object *obj; dev_t dev; ino_t ino; DWORD prot; };
 struct fm_dev_ino {
     dev_t dev; ino_t ino;
@@ -521,8 +531,14 @@ struct fm_dev_ino_hash {
 static std::unordered_map<fm_dev_ino, std::vector<file_map_rec>, fm_dev_ino_hash> file_map_by_ino;
 struct fm_file { fm_dev_ino key; tt_share *mark; uint64_t gen; bool is_image; };   /* mark: cross-process share hold (SEC_FILE: B_MAPPED; SEC_IMAGE: IMAGE_BYTES + B_MAPPED) */
 static std::unordered_map<tt_object *, fm_file> file_map_by_obj;
-static uint32_t file_map_count = 0;
+static constexpr size_t FILE_MAP_SLOTS = 256;
+alignas(64) static uint32_t file_map_count = 0;
 static uint64_t file_map_add_gen = 0;
+alignas(64) static uint32_t file_map_slots[FILE_MAP_SLOTS];
+static inline size_t file_map_slot(const tt_object *o)
+{
+    return (size_t)(((uint64_t)(uintptr_t)o * 0x9e3779b97f4a7c15ULL) >> 56);
+}
 
 static bool data_file(DWORD prot) { return (prot & 0x1800000u) == 0x800000u; }   /* SEC_FILE, not SEC_IMAGE */
 static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *known, tt_share **early)
@@ -539,17 +555,25 @@ static void file_map_track(tt_object *o, int fd, DWORD prot, const struct stat *
     uint64_t gen = __atomic_add_fetch(&file_map_add_gen, 1u, __ATOMIC_ACQ_REL);
     file_map_by_ino[key].push_back({ o, st.st_dev, st.st_ino, prot });
     file_map_by_obj[o] = { key, img ? std::exchange(imark.s, nullptr) : std::exchange(dmark.s, nullptr), gen, img };
+    __atomic_add_fetch(&file_map_slots[file_map_slot(o)], 1u, __ATOMIC_RELEASE);
     __atomic_add_fetch(&file_map_count, 1u, __ATOMIC_RELEASE);
 }
 void tt_file_map_track(tt_object *o, int fd, DWORD prot) { file_map_track(o, fd, prot); }
 void tt_file_map_untrack(tt_object *o)
 {
-    if (__atomic_load_n(&sec_reloc_base_count, __ATOMIC_ACQUIRE)) {
+    if (!o) return;
+    if ((o->u.mapping.prot & 0x1000000u /* SEC_IMAGE */) &&
+        __atomic_load_n(&sec_reloc_base_count, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&sec_reloc_slots[sec_reloc_slot(o)], __ATOMIC_ACQUIRE)) {
         tt::ScopedWrLock rl(sec_reloc_lock);
-        if (sec_reloc_base.erase(o))
+        if (sec_reloc_base.erase(o)) {
+            __atomic_sub_fetch(&sec_reloc_slots[sec_reloc_slot(o)], 1u, __ATOMIC_RELEASE);
             __atomic_sub_fetch(&sec_reloc_base_count, 1u, __ATOMIC_RELEASE);
+        }
     }
-    if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE)) return;
+    if (!((o->u.mapping.prot & 0x1800000u /* SEC_FILE | SEC_IMAGE */) || o->u.mapping.held)) return;
+    if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&file_map_slots[file_map_slot(o)], __ATOMIC_ACQUIRE)) return;
     tt_map_hold dmark;
     tt_img_hold imark;
     tt::ScopedWrLock l(file_map_lock);
@@ -566,6 +590,7 @@ void tt_file_map_untrack(tt_object *o)
         if (v.empty()) file_map_by_ino.erase(bit);
     }
     file_map_by_obj.erase(oit);
+    __atomic_sub_fetch(&file_map_slots[file_map_slot(o)], 1u, __ATOMIC_RELEASE);
     __atomic_sub_fetch(&file_map_count, 1u, __ATOMIC_RELEASE);
 }
 /* for a view of the section (o NULL: only its fd came, from another process) */
@@ -573,6 +598,8 @@ static tt_share *view_mark(tt_object *o, int fd)
 {
     struct stat st;
     if (!o) return fstat(fd, &st) || !S_ISREG(st.st_mode) ? nullptr : tt_share_map(st.st_dev, st.st_ino);
+    if (!__atomic_load_n(&file_map_count, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&file_map_slots[file_map_slot(o)], __ATOMIC_ACQUIRE)) return nullptr;
     tt_share *s = nullptr;   /* (stays while the caller has the section) */
     {
         tt::ScopedRdLock l(file_map_lock);

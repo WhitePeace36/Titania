@@ -22541,3 +22541,10 @@ src/console_tty.cpp                   ^test_h37_p2_cons_cmd_fp_1440\b
 src/fingerprint.cpp                   ^test_h37_p2_cons_cmd_fp_1440\b
 src/cmd_exe.cpp                       ^test_h37_p2_cons_cmd_fp_1440\b
 tests/test_h37_p2_cons_cmd_fp_1440.c  ^test_h37_p2_cons_cmd_fp_1440\b
+
+# test_h37_p2_dsds_oar_fm_1440: H37 P2 (H37-AV-06 dsound_ds/oleaut32_record, H37-CONT-07 file_map, H37-CONT-06/H37-ABI-06 comm)
+src/dsound_ds.cpp                     ^test_h37_p2_dsds_oar_fm_1440\b
+src/oleaut32_record.cpp               ^test_h37_p2_dsds_oar_fm_1440\b
+src/file_map.cpp                      ^test_h37_p2_dsds_oar_fm_1440\b
+src/comm.cpp                          ^test_h37_p2_dsds_oar_fm_1440\b
+tests/test_h37_p2_dsds_oar_fm_1440.c  ^test_h37_p2_dsds_oar_fm_1440\b

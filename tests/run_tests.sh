@@ -9660,6 +9660,7 @@ print("TEST_P0_BODYCAM_EAC_P8_1440 OK")
 '
 run "test_h37_p1_unify_qi_prb_1440 (H37-UNIFY-01/04 P1: wgi_ff/winrt/d2d1_geom QI hardening, activeds ads_probe_com_slot/ADsSD QI, advapi32_sec_audit_ext resolve_trustee_sid & probers, d2d1_geom read_xf/AddArc)" "TEST_H37_P1_UNIFY_QI_PRB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h37_p1_unify_qi_prb_1440.exe
 run "test_h37_p2_cons_cmd_fp_1440 (Bug Hunt 37 P2: H37-ABI-03 appmodel GetPackageFull/FamilyName access check, H37-ABI-05/06 console_output/console_tty/fingerprint KeepErrno, H37-SC-08 cmd_exe dynamic FormatMessageW & FOR /F long TEMP)" "TEST_H37_P2_CONS_CMD_FP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h37_p2_cons_cmd_fp_1440.exe
+run "test_h37_p2_dsds_oar_fm_1440 (H37 P2: dsound_ds & oleaut32_record RW->RO/NOACCESS partial-write clobbers, file_map teardown lock gating, comm issuer-gated thread exit & KeepErrno)" "TEST_H37_P2_DSDS_OAR_FM_1440 OK" sh -c 'exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 python3 -I ../../tests/serial_loop.py "$TITANIA_PREFIX/dosdevices/com7" ../titania test_h37_p2_dsds_oar_fm_1440.exe'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

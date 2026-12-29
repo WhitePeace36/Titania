@@ -16,6 +16,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
@@ -93,14 +94,14 @@ public:
     std::atomic<LONG> ref{1};
     ITypeInfo *ti = nullptr;
     GUID guid{};
-    BSTR name = nullptr;
+    std::basic_string<WCHAR> name;
+    bool has_name = false;
     ULONG size = 0;
     std::vector<Field> fields;
 
     ~RecordInfo()
     {
         for (Field &f : fields) tt::com_release_safe(f.sub);
-        tt_SysFreeString(name);
         tt::com_release_safe(ti);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -118,7 +119,7 @@ public:
     HRESULT WINAPI RecordInit(void *p) override
     {
         if (!p) return E_INVALIDARG;
-        if (size && !tt_poke_zero(p, size)) return E_POINTER;
+        if (size && (!tt_mem_writable(p, size) || !tt_poke_zero(p, size))) return E_POINTER;
         return S_OK;
     }
     static void clear_field(const Field &f, uint8_t *p)
@@ -238,14 +239,15 @@ public:
     HRESULT WINAPI GetGuid(GUID *g) override
     {
         if (!g) return E_INVALIDARG;
+        if (!tt_mem_writable(g, sizeof *g)) return E_POINTER;
         return tt_poke_copy(g, &guid, sizeof guid) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetName(BSTR *n) override
     {
         if (!n) return E_INVALIDARG;
         if (!tt_mem_writable(n, sizeof *n)) return E_POINTER;
-        BSTR b = name ? tt_SysAllocString(name) : nullptr;
-        if (name && !b) return E_OUTOFMEMORY;
+        BSTR b = has_name ? tt_SysAllocStringLen(name.c_str(), (UINT)name.size()) : nullptr;
+        if (has_name && !b) return E_OUTOFMEMORY;
         if (!tt_poke(n, b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
@@ -441,7 +443,7 @@ public:
     {
         if (!count) return E_INVALIDARG;
         ULONG req = 0;
-        if (!tt_peek_copy(&req, count, sizeof req)) return E_POINTER;
+        if (!tt_mem_writable(count, sizeof *count) || !tt_peek_copy(&req, count, sizeof req)) return E_POINTER;
         if (!names) {
             ULONG sz = (ULONG)fields.size();
             return tt_poke_copy(count, &sz, sizeof sz) ? S_OK : E_POINTER;
@@ -449,19 +451,31 @@ public:
         ULONG n = req < fields.size() ? req : (ULONG)fields.size();
         size_t bytes = 0;
         if (n && (!tt::checked_mul((size_t)n, sizeof(BSTR), &bytes) || !tt_mem_writable(names, bytes))) return E_POINTER;
-        for (ULONG i = 0; i < n; i++) {
-            BSTR b = tt_SysAllocString(fields[i].name.c_str());
-            if (b && tt_poke(names + i, b)) continue;
-            if (b) tt_SysFreeString(b);
-            while (i) {
-                BSTR prev = nullptr;
-                --i;
-                if (tt_peek_copy(&prev, names + i, sizeof prev)) tt_SysFreeString(prev);
-                tt_poke(names + i, (BSTR)nullptr);
+        std::vector<BSTR> staged;
+        if (n) {
+            if (!tt::try_vec_grow(staged, n)) return E_OUTOFMEMORY;
+            for (ULONG i = 0; i < n; i++) {
+                BSTR b = tt_SysAllocString(fields[i].name.c_str());
+                if (!b) {
+                    for (BSTR s : staged) tt_SysFreeString(s);
+                    return E_OUTOFMEMORY;
+                }
+                staged.push_back(b);
             }
-            return b ? E_POINTER : E_OUTOFMEMORY;
+            if (!tt_mem_writable(names, bytes) || !tt_mem_writable(count, sizeof *count) ||
+                !tt_poke_copy(names, staged.data(), bytes)) {
+                for (BSTR s : staged) tt_SysFreeString(s);
+                return E_POINTER;
+            }
         }
-        return tt_poke_copy(count, &n, sizeof n) ? S_OK : E_POINTER;
+        if (!tt_poke_copy(count, &n, sizeof n)) {
+            if (n) {
+                tt_poke_zero(names, bytes);
+                for (BSTR s : staged) tt_SysFreeString(s);
+            }
+            return E_POINTER;
+        }
+        return S_OK;
     }
     BOOL WINAPI IsMatchingType(IRecordInfo *o) override
     {
@@ -670,7 +684,14 @@ HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth)
         BSTR doc_name = nullptr;
         HRESULT dhr;
         { tt::AppCall app; dhr = ti->GetDocumentation(-1 /* MEMBERID_NIL */, &doc_name, nullptr, nullptr, nullptr); }
-        if (dhr >= 0) r->name = doc_name;
+        if (dhr >= 0 && doc_name) {
+            std::u16string dn;
+            if (tt_read_guest_wstr(doc_name, dn)) {
+                if (dn.size() > (size_t)UINT32_MAX || !tt::try_str_reserve(r->name, dn.size())) hr = E_OUTOFMEMORY;
+                else { r->name.assign((const WCHAR *)dn.data(), dn.size()); r->has_name = true; }
+                tt_SysFreeString(doc_name);
+            }
+        }
     }
     if (nvars && !tt_probe_com_slots(ti, { 6, 21 }, false)) { b.recs.pop_back(); r->Release(); return E_INVALIDARG; }
     bool has_names = tt_probe_com_slots(ti, { 7 }, false);
@@ -688,9 +709,18 @@ HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth)
             BSTR nm = nullptr; UINT got = 0;
             HRESULT nhr = E_FAIL;
             if (hr >= 0 && has_names) { tt::AppCall app; nhr = ti->GetNames(vd->memid, &nm, 1, &got); }
-            if (hr >= 0 && nhr >= 0 && got && nm) { f.name = nm; tt_SysFreeString(nm); }
+            if (hr >= 0 && nhr >= 0 && got && nm) {
+                std::u16string wn;
+                if (!tt_read_guest_wstr(nm, wn)) { hr = E_POINTER; }
+                else {
+                    if (!tt::try_str_reserve(f.name, wn.size())) hr = E_OUTOFMEMORY;
+                    else f.name.assign((const WCHAR *)wn.data(), wn.size());
+                    tt_SysFreeString(nm);
+                }
+            }
             if (f.sub) b.subs.pop_back();
-            if (hr >= 0) r->fields.push_back(f); else tt::com_release_safe(f.sub);
+            if (hr >= 0 && !tt::try_vec_grow(r->fields, r->fields.size() + 1)) hr = E_OUTOFMEMORY;
+            if (hr >= 0) r->fields.push_back(std::move(f)); else tt::com_release_safe(f.sub);
         }
         b.vars.pop_back();
         { tt::AppCall app; ti->ReleaseVarDesc(vd); }
@@ -707,14 +737,18 @@ HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth)
 extern "C" WINAPI HRESULT tt_GetRecordInfoFromTypeInfo(ITypeInfo *ti, IRecordInfo **out)
 {
     if (!ti || !out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IRecordInfo *)nullptr)) return E_POINTER;
     Build *b = new (std::nothrow) Build();
     if (!b) return E_OUTOFMEMORY;
     tt::UnwindUndo b_undo(static_cast<void *>(b), [](void *p) { delete static_cast<Build *>(p); });
-    HRESULT hr = make(*b, ti, out, 0);
+    IRecordInfo *res = nullptr;
+    HRESULT hr = make(*b, ti, &res, 0);
     b_undo.end();
     delete b;
+    if (hr >= 0 && !tt_poke(out, res)) {
+        if (res) res->Release();
+        return E_POINTER;
+    }
     return hr;
 }
 /* review 164 F4: a record src may stand for one of type dti (dri: that type's IRecordInfo, if any): Windows'
