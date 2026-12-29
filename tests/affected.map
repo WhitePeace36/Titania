@@ -21311,3 +21311,9 @@ tests/test_p3_cur_wl_perf16_1440.c    ^test_p3_cur_wl_perf16_1440\b
 src/user32_ext.cpp                    ^test_p3_ww1_gdi_paint_1440\b
 src/gdi_region.cpp                    ^test_p3_ww1_gdi_paint_1440\b
 tests/test_p3_ww1_gdi_paint_1440.c    ^test_p3_ww1_gdi_paint_1440\b
+# test_h34_p0_dxva_mfattr_1440: Bug Hunt 34 P0+P1 (dxva2, mf_attr, crypto_ncrypt, wpcap)
+src/dxva2.cpp                         ^test_h34_p0_dxva_mfattr_1440\b
+src/mf_attr.h                         ^test_h34_p0_dxva_mfattr_1440\b
+src/crypto_ncrypt.inc                 ^test_h34_p0_dxva_mfattr_1440\b
+src/wpcap.cpp                         ^test_h34_p0_dxva_mfattr_1440\b
+tests/test_h34_p0_dxva_mfattr_1440.c  ^test_h34_p0_dxva_mfattr_1440\b

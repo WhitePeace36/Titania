@@ -706,7 +706,7 @@ public:
         return qi(*piid, out, { &IID_IDirectXVideoAccelerationService, &IID_IDirectXVideoDecoderService });
     }
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT n, UINT fmt, UINT pool, DWORD, DWORD type, void **s, HANDLE *sh) override
-    { return create_surfaces(dev_, w, h, n, fmt, pool, type, s, sh); }
+    { tt::SelfPin<DecoderService> self(this); return create_surfaces(dev_, w, h, n, fmt, pool, type, s, sh); }
     HRESULT WINAPI GetDecoderDeviceGuids(UINT *count, GUID **guids) override { return no_guids(count, guids); }
     HRESULT WINAPI GetDecoderRenderTargets(const GUID &g, UINT *count, UINT **formats) override
     {
@@ -792,7 +792,7 @@ public:
         return qi(*piid, out, { &IID_IDirectXVideoAccelerationService, &IID_IDirectXVideoProcessorService });
     }
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT n, UINT fmt, UINT pool, DWORD, DWORD type, void **s, HANDLE *sh) override
-    { return create_surfaces(dev_, w, h, n, fmt, pool, type, s, sh); }
+    { tt::SelfPin<ProcessorService> self(this); return create_surfaces(dev_, w, h, n, fmt, pool, type, s, sh); }
     HRESULT WINAPI RegisterVideoProcessorSoftwareDevice(void *) override { return E_NOTIMPL_; }
     static bool sw_vp_input_ok(UINT fmt)
     {
@@ -1512,7 +1512,7 @@ public:
         if (shared && !tt_mem_writable(shared, sizeof(*shared))) return E_POINTER;
         if (!surfaces || !tt_mem_writable(surfaces, (size_t)num_surfaces * sizeof(*surfaces))) return E_POINTER;
         memset(surfaces, 0, (size_t)num_surfaces * sizeof(*surfaces));
-        tt::CallRefs self; AddRef(); self.hold(this);
+        tt::SelfPin<DxvahdDevice> self(this);
         if (type == 1 /* VIDEO_INPUT_PRIVATE */ && has_plugin_ && cbs_.ProposeVideoPrivateFormat) {
             HRESULT hr;
             { tt::AppCall app; hr = cbs_.ProposeVideoPrivateFormat(sw_dev_, &fmt); }
@@ -1524,7 +1524,7 @@ public:
     HRESULT WINAPI GetVideoProcessorDeviceCaps(DXVAHD_VPDEVCAPS_ *caps) override
     {
         if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
-        if (has_plugin_) { tt::AppCall app; return cbs_.GetVideoProcessorDeviceCaps(sw_dev_, &desc_, usage_, caps); }
+        if (has_plugin_) { tt::SelfPin<DxvahdDevice> self(this); tt::AppCall app; return cbs_.GetVideoProcessorDeviceCaps(sw_dev_, &desc_, usage_, caps); }
         memset(caps, 0, sizeof *caps);
         caps->DeviceType = 1 /* DXVAHD_DEVICE_TYPE_SOFTWARE */;
         caps->DeviceCaps = 0x4 | 0x8;   /* RGB_RANGE_CONVERSION | YCbCr_MATRIX_CONVERSION */
@@ -1544,7 +1544,7 @@ public:
         if (!count) return E_INVALIDARG;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)count, sizeof(*formats), &bytes) || !tt_mem_writable(formats, bytes)) return E_POINTER;
-        if (has_plugin_) { tt::AppCall app; return cbs_.GetVideoProcessorOutputFormats(sw_dev_, &desc_, usage_, count, formats); }
+        if (has_plugin_) { tt::SelfPin<DxvahdDevice> self(this); tt::AppCall app; return cbs_.GetVideoProcessorOutputFormats(sw_dev_, &desc_, usage_, count, formats); }
         constexpr UINT n = (UINT)(sizeof(dxvahd_output_formats) / sizeof(dxvahd_output_formats[0]));
         if (count != n) return E_INVALIDARG;
         memcpy(formats, dxvahd_output_formats, sizeof(dxvahd_output_formats));
@@ -1556,7 +1556,7 @@ public:
         if (!count) return E_INVALIDARG;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)count, sizeof(*formats), &bytes) || !tt_mem_writable(formats, bytes)) return E_POINTER;
-        if (has_plugin_) { tt::AppCall app; return cbs_.GetVideoProcessorInputFormats(sw_dev_, &desc_, usage_, count, formats); }
+        if (has_plugin_) { tt::SelfPin<DxvahdDevice> self(this); tt::AppCall app; return cbs_.GetVideoProcessorInputFormats(sw_dev_, &desc_, usage_, count, formats); }
         constexpr UINT n = (UINT)(sizeof(dxvahd_input_formats) / sizeof(dxvahd_input_formats[0]));
         if (count != n) return E_INVALIDARG;
         memcpy(formats, dxvahd_input_formats, sizeof(dxvahd_input_formats));
@@ -1568,7 +1568,7 @@ public:
         if (!count) return E_INVALIDARG;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)count, sizeof(*caps), &bytes) || !tt_mem_writable(caps, bytes)) return E_POINTER;
-        if (has_plugin_) { tt::AppCall app; return cbs_.GetVideoProcessorCaps(sw_dev_, &desc_, usage_, count, caps); }
+        if (has_plugin_) { tt::SelfPin<DxvahdDevice> self(this); tt::AppCall app; return cbs_.GetVideoProcessorCaps(sw_dev_, &desc_, usage_, count, caps); }
         if (count != 1) return E_INVALIDARG;
         memset(caps, 0, sizeof *caps);
         caps->VPGuid = DXVA2_VideoProcSoftwareDevice_;
@@ -1581,13 +1581,13 @@ public:
         if (!count) return E_INVALIDARG;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)count, sizeof(*rates), &bytes) || !tt_mem_writable(rates, bytes)) return E_POINTER;
-        if (has_plugin_) { tt::AppCall app; return cbs_.GetVideoProcessorCustomRates(sw_dev_, vp_guid, count, rates); }
+        if (has_plugin_) { tt::SelfPin<DxvahdDevice> self(this); tt::AppCall app; return cbs_.GetVideoProcessorCustomRates(sw_dev_, vp_guid, count, rates); }
         return E_INVALIDARG;   /* CustomRateCount is 0 */
     }
     HRESULT WINAPI GetVideoProcessorFilterRange(UINT filter, DXVAHD_FILTER_RANGE_DATA_ *range) override
     {
         if (!range || !tt_mem_writable(range, sizeof(*range))) return E_POINTER;
-        if (has_plugin_) { tt::AppCall app; return cbs_.GetVideoProcessorFilterRange(sw_dev_, filter, range); }
+        if (has_plugin_) { tt::SelfPin<DxvahdDevice> self(this); tt::AppCall app; return cbs_.GetVideoProcessorFilterRange(sw_dev_, filter, range); }
         return dxvahd_builtin_filter_range(filter, range) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI CreateVideoProcessor(const GUID *vp_guid, IDXVAHD_VideoProcessor_ **vp) override
@@ -1597,7 +1597,7 @@ public:
             *vp = nullptr;
         }
         if (!vp_guid || !vp || !tt_mem_readable(vp_guid, sizeof(*vp_guid))) return E_POINTER;
-        tt::CallRefs self; AddRef(); self.hold(this);
+        tt::SelfPin<DxvahdDevice> self(this);
         HANDLE sw_vp = nullptr;
         UINT max_streams = DXVAHD_MAX_STREAMS_;
         if (has_plugin_) {
@@ -1631,14 +1631,16 @@ DxvahdVideoProcessor::DxvahdVideoProcessor(DxvahdDevice *dev, HANDLE sw_vp, UINT
 }
 DxvahdVideoProcessor::~DxvahdVideoProcessor()
 {
-    if (dev_->has_plugin_ && dev_->cbs_.DestroyVideoProcessor && sw_vp_) { tt::AppCall app; dev_->cbs_.DestroyVideoProcessor(sw_vp_); }
-    dev_->Release();
     pthread_mutex_destroy(&lock_);
+    tt::UnwindUndo dev_undo(dev_, dxva2_release_undo);
+    if (dev_->has_plugin_ && dev_->cbs_.DestroyVideoProcessor && sw_vp_) { tt::AppCall app; dev_->cbs_.DestroyVideoProcessor(sw_vp_); }
+    dev_undo.end();
+    dev_->Release();
 }
 HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessBltState(UINT state, UINT size, const void *data)
 {
     if (!data) return E_POINTER;
-    tt::CallRefs self; AddRef(); self.hold(this);
+    tt::SelfPin<DxvahdVideoProcessor> self(this);
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_BLT_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
         if (!tt_mem_readable(data, size)) return E_POINTER;
@@ -1713,6 +1715,7 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessBltState(UINT state, UINT si
         if (size != sizeof(DXVAHD_BLT_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
         if (!tt_mem_writable(data, size)) return E_POINTER;
         if (dev_->has_plugin_ && dev_->cbs_.GetVideoProcessBltStatePrivate) {
+            tt::SelfPin<DxvahdVideoProcessor> self(this);
             tt::AppCall app;
             return dev_->cbs_.GetVideoProcessBltStatePrivate(sw_vp_, (DXVAHD_BLT_STATE_PRIVATE_DATA_ *)data);
         }
@@ -1753,7 +1756,7 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
 {
     if (!data) return E_POINTER;
     if (stream >= max_streams_) return E_INVALIDARG;
-    tt::CallRefs self; AddRef(); self.hold(this);
+    tt::SelfPin<DxvahdVideoProcessor> self(this);
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_STREAM_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
         if (!tt_mem_readable(data, size)) return E_POINTER;
@@ -1902,6 +1905,7 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UIN
         if (size != sizeof(DXVAHD_STREAM_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
         if (!tt_mem_writable(data, size)) return E_POINTER;
         if (dev_->has_plugin_ && dev_->cbs_.GetVideoProcessStreamStatePrivate) {
+            tt::SelfPin<DxvahdVideoProcessor> self(this);
             tt::AppCall app;
             return dev_->cbs_.GetVideoProcessStreamStatePrivate(sw_vp_, stream, (DXVAHD_STREAM_STATE_PRIVATE_DATA_ *)data);
         }

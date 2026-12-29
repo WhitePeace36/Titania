@@ -1815,7 +1815,7 @@ static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD
         tt_handle_close_if(reg->ev_handle, reg->ev_obj.get());
         delete reg;
         HANDLE z = nullptr;
-        memcpy(event, &z, sizeof z);
+        (void)tt_poke_copy(event, &z, sizeof z);
         return 0;
     }
 
@@ -1842,14 +1842,13 @@ static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD
     int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (efd < 0) { close(ifd); return NTE_FAIL__; }
 
-    static std::atomic<void *> create_ev_fn { nullptr };
-    void *f = create_ev_fn.load(std::memory_order_acquire);
-    if (!f) { f = tt_builtin_lookup("kernel32", "CreateEventW"); create_ev_fn.store(f, std::memory_order_release); }
-    auto cfn = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))f;
-    HANDLE h = cfn ? cfn(nullptr, FALSE, FALSE, nullptr) : nullptr;
-    if (!h) { close(efd); close(ifd); return NTE_NO_MEMORY__; }
-    tt::Ref ev = tt::handle(h, TT_OBJ_EVENT);
-    if (!ev) { tt_handle_close(h); close(efd); close(ifd); return NTE_NO_MEMORY__; }
+    tt_object *ev_raw = tt_object_new(TT_OBJ_EVENT);
+    if (!ev_raw) { close(efd); close(ifd); return NTE_NO_MEMORY__; }
+    tt_evs(ev_raw)->manual = false;
+    tt_evs(ev_raw)->signaled = false;
+    tt::Ref ev(tt_object_try_ref(ev_raw) ? ev_raw : nullptr);
+    HANDLE h = tt_handle_alloc_access(ev_raw, 0x001F0003u /* EVENT_ALL_ACCESS */);
+    if (!h) { tt_object_release(ev_raw); close(efd); close(ifd); return NTE_NO_MEMORY__; }
 
     NcNotifyReg *reg = new (std::nothrow) NcNotifyReg();
     if (!reg) { tt_handle_close_if(h, ev.get()); close(efd); close(ifd); return NTE_NO_MEMORY__; }
@@ -1867,7 +1866,29 @@ static WINAPI LONG tt_NCryptNotifyChangeKey(ULONG_PTR prov, HANDLE *event, DWORD
         tt::ScopedLock lk(nc_notify_lock);
         (*nc_notify_map)[h] = reg;
     }
-    memcpy(event, &h, sizeof h);
+    if (!tt_poke_copy(event, &h, sizeof h)) {
+        bool own = false;
+        {
+            tt::ScopedLock lk(nc_notify_lock);
+            if (nc_notify_map) {
+                auto it = nc_notify_map->find(h);
+                if (it != nc_notify_map->end() && it->second == reg) {
+                    nc_notify_map->erase(it);
+                    own = true;
+                }
+            }
+        }
+        if (own) {
+            uint64_t one = 1;
+            while (write(reg->stop_efd, &one, sizeof one) < 0 && errno == EINTR) {}
+            if (reg->started) pthread_join(reg->thr, nullptr);
+            if (reg->ifd >= 0) close(reg->ifd);
+            if (reg->stop_efd >= 0) close(reg->stop_efd);
+            tt_handle_close_if(reg->ev_handle, reg->ev_obj.get());
+            delete reg;
+        }
+        return NTE_INVALID_PARAMETER__;
+    }
     return 0;
 }
 namespace {
@@ -2966,15 +2987,14 @@ static WINAPI NTSTATUS_ tt_BCryptResolveProviders(const WCHAR *ctx, ULONG iface,
 static WINAPI NTSTATUS_ tt_BCryptRegisterConfigChangeNotify(HANDLE *phEvent)
 {
     if (!phEvent || !tt_mem_writable(phEvent, sizeof(*phEvent))) return ST_INVALID_PARAMETER;
-    static std::atomic<void *> create_ev_fn { nullptr };
-    void *f = create_ev_fn.load(std::memory_order_acquire);
-    if (!f) { f = tt_builtin_lookup("kernel32", "CreateEventW"); create_ev_fn.store(f, std::memory_order_release); }
-    auto fn = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))f;
-    if (!fn) return ST_NOT_SUPPORTED;
-    HANDLE h = fn(nullptr, TRUE, FALSE, nullptr);
-    if (!h) return ST_NO_MEMORY;
-    tt::Ref ev = tt::handle(h, TT_OBJ_EVENT);
-    if (!ev) { tt_handle_close(h); return ST_NO_MEMORY; }
+    tt_object *ev_raw = tt_object_new(TT_OBJ_EVENT);
+    if (!ev_raw) return ST_NO_MEMORY;
+    tt_evs(ev_raw)->manual = true;
+    tt_evs(ev_raw)->signaled = false;
+    tt::Ref ev(tt_object_try_ref(ev_raw) ? ev_raw : nullptr);
+    tt::Ref hold(tt_object_try_ref(ev_raw) ? ev_raw : nullptr);
+    HANDLE h = tt_handle_alloc_access(ev_raw, 0x001F0003u /* EVENT_ALL_ACCESS */);
+    if (!h) { tt_object_release(ev_raw); return ST_NO_MEMORY; }
     tt::Ref stale;
     {
         auto &st = cng_cfg();
@@ -2987,7 +3007,20 @@ static WINAPI NTSTATUS_ tt_BCryptRegisterConfigChangeNotify(HANDLE *phEvent)
             st.notify_events.emplace(h, std::move(ev));
         }
     }
-    *phEvent = h;
+    if (!tt_poke(phEvent, h)) {
+        tt::Ref dropped;
+        {
+            auto &st = cng_cfg();
+            tt::ScopedLock lk(st.lock);
+            auto it = st.notify_events.find(h);
+            if (it != st.notify_events.end() && it->second.get() == hold.get()) {
+                dropped = std::move(it->second);
+                st.notify_events.erase(it);
+            }
+        }
+        tt_handle_close_if(h, hold.get());
+        return ST_INVALID_PARAMETER;
+    }
     return ST_OK;
 }
 

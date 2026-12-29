@@ -620,7 +620,9 @@ struct PcapHandle {
     FILE *fp = nullptr;
     void *win_fp = nullptr;
     HANDLE owned_osfd = nullptr;
+    tt::Ref owned_osfd_obj;
     HANDLE event_handle = nullptr;
+    tt::Ref event_obj;
     std::vector<win_bpf_insn> filter;
     win_pcap_pkthdr *guest_hdr = nullptr;
     uint8_t *guest_pkt = nullptr;
@@ -658,6 +660,7 @@ struct PcapDumper {
     FILE *fp = nullptr;
     void *win_fp = nullptr;
     HANDLE owned_osfd = nullptr;
+    tt::Ref owned_osfd_obj;
 };
 
 static void set_err(char *errbuf, const char *msg)
@@ -862,7 +865,7 @@ static void *guest_malloc_bytes(size_t n)
     return fn_m ? fn_m(n) : tt_heap_alloc(n ? n : 1, false);
 }
 
-static PcapHandle *open_offline_from_fp(FILE *fp, uint32_t precision, HANDLE owned_osfd, char *errbuf)
+static PcapHandle *open_offline_from_fp(FILE *fp, uint32_t precision, HANDLE owned_osfd, tt::Ref owned_osfd_obj, char *errbuf)
 {
     uint32_t hdr[6];
     if (fread(hdr, 4, 6, fp) != 6) {
@@ -899,6 +902,7 @@ static PcapHandle *open_offline_from_fp(FILE *fp, uint32_t precision, HANDLE own
     p->linktype = (int)link;
     p->fp = fp;
     p->owned_osfd = owned_osfd;
+    p->owned_osfd_obj = std::move(owned_osfd_obj);
     { tt::ScopedLock l(g_pcap_lock); g_pcap_handles.insert(p); }
     return p;
 }
@@ -1189,7 +1193,7 @@ static CDECL PcapHandle *tt_pcap_open_offline_with_tstamp_precision(const char *
     if (fl >= 0) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     FILE *fp = fdopen(fd, "rb");
     if (!fp) { e = errno; ::close(fd); set_err(errbuf, strerror(e)); return nullptr; }
-    return open_offline_from_fp(fp, precision, nullptr, errbuf);
+    return open_offline_from_fp(fp, precision, nullptr, tt::Ref(), errbuf);
 }
 
 static CDECL PcapHandle *tt_pcap_open_offline(const char *fname, char *errbuf)
@@ -1205,16 +1209,15 @@ static CDECL PcapHandle *tt_pcap_hopen_offline_with_tstamp_precision(intptr_t os
     }
     HANDLE h = (HANDLE)osfd;
     if (!h || h == INVALID_HANDLE_VALUE) { set_err(errbuf, "invalid file handle"); return nullptr; }
-    tt_object *obj = tt_handle_get(h, TT_OBJ_FILE);
+    tt::Ref obj(tt_handle_get(h, TT_OBJ_FILE));
     if (!obj) { set_err(errbuf, "invalid file handle"); return nullptr; }
     int host_fd = obj->u.file.fd;
     int dupfd = (host_fd >= 0) ? ::fcntl(host_fd, F_DUPFD_CLOEXEC, 0) : -1;
     int e = dupfd < 0 ? errno : 0;
-    tt_object_release(obj);
     if (dupfd < 0) { set_err(errbuf, e ? strerror(e) : "invalid file descriptor"); return nullptr; }
     FILE *fp = fdopen(dupfd, "rb");
     if (!fp) { e = errno; ::close(dupfd); set_err(errbuf, strerror(e)); return nullptr; }
-    return open_offline_from_fp(fp, precision, h, errbuf);
+    return open_offline_from_fp(fp, precision, h, std::move(obj), errbuf);
 }
 
 static CDECL PcapHandle *tt_pcap_hopen_offline(intptr_t osfd, char *errbuf)
@@ -1330,8 +1333,8 @@ static void pcap_handle_destroy(PcapHandle *p)
     if (p->host && h.close_fn) h.close_fn(p->host);
     if (p->win_fp && !tt_unwind_ending && !tt_nosuspend && tt_thread_has_teb()) close_guest_fp(p->win_fp);
     if (p->fp) fclose(p->fp);
-    if (p->owned_osfd) tt_handle_close(p->owned_osfd);
-    if (p->event_handle) tt_handle_close(p->event_handle);
+    if (p->owned_osfd) tt_handle_close_if(p->owned_osfd, p->owned_osfd_obj.get());
+    if (p->event_handle) tt_handle_close_if(p->event_handle, p->event_obj.get());
     delete p;
 }
 
@@ -2025,7 +2028,7 @@ static CDECL void tt_pcap_dump_close(PcapDumper *d)
     { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_dumpers.erase(d)) return; }
     if (d->win_fp) close_guest_fp(d->win_fp);
     if (d->fp && d->fp != stdout) fclose(d->fp);
-    if (d->owned_osfd) tt_handle_close(d->owned_osfd);
+    if (d->owned_osfd) tt_handle_close_if(d->owned_osfd, d->owned_osfd_obj.get());
     delete d;
 }
 
@@ -2443,12 +2446,11 @@ static CDECL PcapDumper *tt_pcap_dump_hopen(PcapHandle *p, intptr_t osfd)
     if (!is_live_pcap(p)) return nullptr;
     HANDLE h = (HANDLE)osfd;
     if (!h || h == INVALID_HANDLE_VALUE) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid file handle"); return nullptr; }
-    tt_object *obj = tt_handle_get(h, TT_OBJ_FILE);
+    tt::Ref obj(tt_handle_get(h, TT_OBJ_FILE));
     if (!obj) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid file handle"); return nullptr; }
     int host_fd = obj->u.file.fd;
     int dupfd = (host_fd >= 0) ? ::fcntl(host_fd, F_DUPFD_CLOEXEC, 0) : -1;
     int e = dupfd < 0 ? errno : 0;
-    tt_object_release(obj);
     if (dupfd < 0) { snprintf(p->errbuf, sizeof(p->errbuf), "%s", e ? strerror(e) : "invalid fd"); return nullptr; }
     FILE *fp = fdopen(dupfd, "wb");
     if (!fp) { e = errno; ::close(dupfd); snprintf(p->errbuf, sizeof(p->errbuf), "%s", strerror(e)); return nullptr; }
@@ -2470,6 +2472,7 @@ static CDECL PcapDumper *tt_pcap_dump_hopen(PcapHandle *p, intptr_t osfd)
     if (!d) { fclose(fp); return nullptr; }
     d->fp = fp;
     d->owned_osfd = h;
+    d->owned_osfd_obj = std::move(obj);
     { tt::ScopedLock l(g_pcap_lock); g_pcap_dumpers.insert(d); }
     return d;
 }
@@ -2659,11 +2662,13 @@ static CDECL HANDLE tt_pcap_getevent(PcapHandle *p)
         if (p->event_handle) return p->event_handle;
         is_off = p->is_offline;
     }
-    static void *s_ce = nullptr;
-    auto fn_ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCWSTR))tt_cached_builtin(&s_ce, "kernel32", "CreateEventW");
-    if (!fn_ce) return nullptr;
-    HANDLE ev = fn_ce(nullptr, TRUE, is_off ? TRUE : FALSE, nullptr);
-    if (!ev) return nullptr;
+    tt_object *ev_raw = tt_object_new(TT_OBJ_EVENT);
+    if (!ev_raw) return nullptr;
+    tt_evs(ev_raw)->manual = true;
+    tt_evs(ev_raw)->signaled = is_off;
+    tt::Ref hold(tt_object_try_ref(ev_raw) ? ev_raw : nullptr);
+    HANDLE ev = tt_handle_alloc_access(ev_raw, 0x001F0003u /* EVENT_ALL_ACCESS */);
+    if (!ev) { tt_object_release(ev_raw); return nullptr; }
     HANDLE result = nullptr;
     bool discard = false;
     {
@@ -2675,10 +2680,11 @@ static CDECL HANDLE tt_pcap_getevent(PcapHandle *p)
             discard = true;
         } else {
             p->event_handle = ev;
+            p->event_obj = std::move(hold);
             result = ev;
         }
     }
-    if (discard) tt_handle_close(ev);
+    if (discard) tt_handle_close_if(ev, hold.get());
     return result;
 }
 
