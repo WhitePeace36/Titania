@@ -18,6 +18,7 @@
 #include "util/rwlock.h"
 #include "util/kernel_callback.h"
 #include "util/unwind_undo.h"
+#include "util/try_alloc.h"
 #include "util/code_ptr.h"
 #include "stack_room.h"
 #include "util/after_call.h"
@@ -204,34 +205,66 @@ static void dyn_fill_snap_locked(dyn_snap *ns)
         if (dyn_tiers[k]) ns->runs[ns->nruns++] = dyn_tiers[k];
     }
 }
+static inline bool dyn_try_hash_probe(size_t sz, size_t buckets, size_t node_bytes, size_t extra = 0) noexcept
+{
+    size_t need = node_bytes + 64u, next_sz = 0;
+    if (!tt::checked_add(need, extra, &need) || !tt::checked_add(sz, (size_t)1u, &next_sz)) return false;
+    if (next_sz >= buckets) {
+        size_t nb = buckets < 16u ? 16u : buckets, bbytes = 0;
+        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
+            !tt::checked_add(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 /* Amortized O(log N) Bentley-Saxe sorted run merge + atomic RCU snapshot publish. */
 static bool dyn_add_locked(dyn_table *d)
 {
     d->seq = ++dyn_seq;
     size_t dst = 0;
     while (dst + 1 < DYN_TIERS && dyn_tiers[dst]) dst++;
-    std::vector<dyn_entry> cur = { { d, d->start, d->end, d->end } }, tmp;
+    std::vector<dyn_entry> cur, tmp;
     std::vector<dyn_table *> purged;
-    auto merge_tier = [&](dyn_run *r) {
-        if (!r) return;
+    if (!tt::try_vec_grow(cur, 1)) return false;
+    cur.push_back({ d, d->start, d->end, d->end });
+    auto merge_tier = [&](dyn_run *r) -> bool {
+        if (!r) return true;
         std::vector<dyn_entry> live;
-        live.reserve(r->count);
+        if (!tt::try_vec_grow(live, r->count)) return false;
         for (size_t i = 0; i < r->count; i++) {
-            if (r->items[i].d->deleted) purged.push_back(r->items[i].d);
-            else live.push_back(r->items[i]);
+            if (r->items[i].d->deleted) {
+                if (!tt::try_vec_grow(purged, purged.size() + 1)) return false;
+                purged.push_back(r->items[i].d);
+            } else {
+                live.push_back(r->items[i]);
+            }
         }
-        if (live.empty()) return;
+        if (live.empty()) return true;
         tmp.clear();
-        tmp.reserve(cur.size() + live.size());
+        size_t merged_n = 0;
+        if (!tt::checked_add(cur.size(), live.size(), &merged_n) || !tt::try_vec_grow(tmp, merged_n)) return false;
         std::merge(cur.begin(), cur.end(), live.begin(), live.end(), std::back_inserter(tmp), dyn_entry_less);
         cur.swap(tmp);
+        return true;
     };
-    for (size_t k = 0; k < dst; k++) merge_tier(dyn_tiers[k]);
-    if (dyn_tiers[dst]) merge_tier(dyn_tiers[dst]);
+    for (size_t k = 0; k < dst; k++) if (!merge_tier(dyn_tiers[k])) return false;
+    if (dyn_tiers[dst] && !merge_tier(dyn_tiers[dst])) return false;
     dyn_run *nr = dyn_make_run(cur.data(), cur.size());
     if (!nr) return false;
     dyn_snap *ns = (dyn_snap *)malloc(sizeof(dyn_snap));
     if (!ns) { free(nr); return false; }
+    bool idx_ok = false;
+    if (d->growable) {
+        idx_ok = dyn_growables.find(d) != dyn_growables.end() ||
+                 dyn_try_hash_probe(dyn_growables.size(), dyn_growables.bucket_count(), sizeof(dyn_table *));
+    } else {
+        auto bit = dyn_by_table.find(d->table);
+        idx_ok = (bit != dyn_by_table.end())
+            ? tt::try_vec_grow(bit->second, bit->second.size() + 1)
+            : dyn_try_hash_probe(dyn_by_table.size(), dyn_by_table.bucket_count(),
+                                 sizeof(std::pair<RUNTIME_FUNCTION * const, std::vector<dyn_table *>>), sizeof(dyn_table *));
+    }
+    if (!idx_ok) { free(ns); free(nr); return false; }
     for (size_t k = 0; k < dst; k++) {
         if (dyn_tiers[k]) { dyn_retire_push_locked(&dyn_tiers[k]->retire); dyn_tiers[k] = NULL; }
     }
@@ -266,13 +299,18 @@ static void dyn_compact_locked(void)
     }
     std::vector<dyn_entry> live;
     std::vector<dyn_table *> purged;
-    live.reserve(dyn_live_count);
+    if (!tt::try_vec_grow(live, dyn_live_count)) return;
     for (size_t k = 0; k < DYN_TIERS; k++) {
         dyn_run *r = dyn_tiers[k];
         if (!r) continue;
         for (size_t i = 0; i < r->count; i++) {
-            if (r->items[i].d->deleted) purged.push_back(r->items[i].d);
-            else live.push_back(r->items[i]);
+            if (r->items[i].d->deleted) {
+                if (!tt::try_vec_grow(purged, purged.size() + 1)) return;
+                purged.push_back(r->items[i].d);
+            } else {
+                if (!tt::try_vec_grow(live, live.size() + 1)) return;
+                live.push_back(r->items[i]);
+            }
         }
     }
     std::sort(live.begin(), live.end(), dyn_entry_less);
@@ -2264,8 +2302,10 @@ static __attribute__((noinline, cold)) bool host_ctx_caller(const CONTEXT *ctx, 
     *caller = *ctx;
     if (sigsetjmp(jb, 0) == 0) {   /* without the mask (a system call for each exception): fault_handler gives it back when it jumps */
         tt_unwind_guard = &jb;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         found = tt_host_ctx_caller(ctx, caller, note);
     }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_unwind_guard = outer;
     return found;
 }
@@ -2935,8 +2975,10 @@ static __attribute__((noinline, cold)) bool host_raise_caller(DWORD code, const 
     *out = *ctx;
     if (sigsetjmp(jb, 0) == 0) {   /* without the mask (a system call for each exception): fault_handler gives it back when it jumps */
         tt_unwind_guard = &jb;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         found = tt_host_call_caller(out);
     }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_unwind_guard = outer;
     return found;
 }
@@ -3674,6 +3716,7 @@ static CONTEXT *host_fault_caller(ucontext_t *uc, const CONTEXT *fault, CONTEXT 
     *out = *fault;
     if (sigsetjmp(jb, 1) == 0) {   /* as program_return_slot: a wrong unwind table costs the walk, not the process */
         tt_unwind_guard = &jb;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         /* a call through a bad pointer: no code to step there, the walk starts in the caller (libgcc reads the
          * signal frame itself, so the frame says so for the time of the walk) */
         size_t ret = 0;
@@ -3683,6 +3726,7 @@ static CONTEXT *host_fault_caller(ucontext_t *uc, const CONTEXT *fault, CONTEXT 
             found = tt_host_fault_caller(out);
         }
     }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_unwind_guard = outer;
     g[REG_RIP] = rip; g[REG_RSP] = rsp;
     return found ? out : NULL;
@@ -5207,8 +5251,10 @@ static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
         sigjmp_buf jb, *outer = tt_unwind_guard;
         if (sigsetjmp(jb, 1) == 0) {
             tt_unwind_guard = &jb;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             _Unwind_Backtrace(host_frame, &w);
         }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_unwind_guard = outer;
         if (!w.found) { crash_write_line(tt_process::tt_log_fd_cached(), line, (size_t)len); return; }
     }

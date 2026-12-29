@@ -641,6 +641,18 @@ bool tt_object_is_permanent(tt_object *o)
     tt::ScopedLock l(perm_obj_lock);
     return perm_objs && perm_objs->count(o) != 0;
 }
+static inline bool sync_try_hash_probe(size_t sz, size_t buckets, size_t node_bytes) noexcept
+{
+    size_t need = node_bytes + 64u, next_sz = 0;
+    if (!tt::checked_add(sz, (size_t)1u, &next_sz)) return false;
+    if (next_sz >= buckets) {
+        size_t nb = buckets < 16u ? 16u : buckets, bbytes = 0;
+        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
+            !tt::checked_add(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 void tt_object_set_permanent(tt_object *o, bool on)
 {
     if (!o) return;
@@ -649,7 +661,9 @@ void tt_object_set_permanent(tt_object *o, bool on)
         tt::ScopedLock l(perm_obj_lock);
         if (on) {
             if (!perm_objs) perm_objs = new (std::nothrow) std::unordered_set<tt_object *>();
-            if (perm_objs && perm_objs->insert(o).second) {
+            if (perm_objs && perm_objs->find(o) == perm_objs->end() &&
+                sync_try_hash_probe(perm_objs->size(), perm_objs->bucket_count(), sizeof(tt_object *)) &&
+                perm_objs->insert(o).second) {
                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
                 __atomic_add_fetch(&perm_obj_count, 1, __ATOMIC_RELEASE);
             }
@@ -719,8 +733,10 @@ extern "C" bool tt_any_open_file_under(const char *dir_unix)
             const HandleSlot e = slot_at(i);
             tt_object *o = e.obj ? *e.obj : nullptr;
             if (o && o->type == TT_OBJ_FILE && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
-                __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-                snap.push_back(o);
+                if (tt::try_vec_grow(snap, snap.size() + 1)) {
+                    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+                    snap.push_back(o);
+                }
             }
         }
         hstripe_unlock(s);
@@ -1985,21 +2001,33 @@ tt_object *tt_named_open(const char *name) { tt_object *o = named_find(name, 0, 
 void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out)
 {
     tt::ScopedRdLock l(named_lock);
-    out.reserve(named_index.size());
+    if (!tt::try_vec_grow(out, out.size() + named_index.size())) return;
     for (const auto &kv : named_index) {
         tt_object *o = kv.second;
-        if (__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 0)
-            out.emplace_back(kv.first, o->type,
+        if (__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 0) {
+            std::string name;
+            if (!tt::try_str_reserve(name, kv.first.size())) break;
+            name.assign(kv.first);
+            out.emplace_back(std::move(name), o->type,
                              o->type == TT_OBJ_CUSTOM ? o->u.custom.kind
                                                       : (o->type == TT_OBJ_TIMER && o->u.timer.is_ir_timer ? 1 : 0));
+        }
     }
 }
 tt_object *tt_named_insert(tt_object *o)
 {
     NamedGap gap;
     tt::ScopedWrLock l(named_lock);
-    auto [it, added] = named_index.emplace(o->name, o);
-    if (added) {
+    auto it = named_index.find(o->name);
+    if (it == named_index.end()) {
+        std::string key;
+        if (!tt::try_str_reserve(key, strlen(o->name)) ||
+            !sync_try_hash_probe(named_index.size(), named_index.bucket_count(), sizeof(std::pair<const std::string, tt_object *>))) {
+            o->handles = 1;
+            return NULL;
+        }
+        key.assign(o->name);
+        named_index.emplace(std::move(key), o);
         o->handles = 1;
         if (is_steam_overlay_event(o)) {
             __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
@@ -7377,6 +7405,68 @@ TT_COLD_FN static uintptr_t init_once_bad_pending(uintptr_t p, uintptr_t st)
     tt_RaiseException(st == 0x80000001u ? 0x80000001u : 0xC0000005u, 0, 2, info);
     return FALSE;
 }
+TT_COLD_FN static uintptr_t init_once_bad_read(uintptr_t p, uintptr_t st)
+{
+    ULONG_PTR info[2] = { 0, (ULONG_PTR)p };
+    tt_RaiseException(st == 0x80000001u ? 0x80000001u : 0xC0000005u, 0, 2, info);
+    return FALSE;
+}
+
+/* Fault-safe CAS on guest INIT_ONCE::Ptr: 1 = swapped, 0 = mismatch (*exp updated), -1 = fault. */
+static inline int init_once_try_cas(uintptr_t *a, uintptr_t *exp, uintptr_t des)
+{
+#ifdef __SANITIZE_THREAD__
+    if (!tt_touch_write_byte(a)) return -1;
+    return __atomic_compare_exchange_n(a, exp, des, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 1 : 0;
+#else
+    bool ok;
+    __asm__ goto("1: lock cmpxchg %3, %1\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "=@ccz"(ok), "+m"(*a), "+a"(*exp)
+                 : "r"(des)
+                 : "cc", "memory"
+                 : fault);
+    return ok ? 1 : 0;
+fault:
+    return -1;
+#endif
+}
+
+/* Fault-safe InitOnceComplete (no LastError clobber, safe under tt_nosuspend):
+ * 1 = transitioned & woke waiters, 0 = not in progress / mode mismatch, -1 = guest fault. */
+static inline int init_once_complete_safe(INIT_ONCE *once, DWORD flags, void *ctx)
+{
+    uintptr_t *p = (uintptr_t *)&once->Ptr;
+    uintptr_t nv = (flags & 4) ? 0 : ((uintptr_t)ctx | 2);
+    void *vp = NULL;
+    if (!tt_peek_ptr(p, &vp)) return -1;
+    __atomic_signal_fence(__ATOMIC_ACQUIRE);
+    uintptr_t v = (uintptr_t)vp;
+    for (;;) {
+        if ((v & 3) == 1 || (v & 3) == 3) {
+            if (((v & 3) == 3 && !(flags & 2)) || ((v & 3) == 1 && (flags & 2))) return 0;
+            int r = init_once_try_cas(p, &v, nv);
+            if (r == 1) { tt_WakeByAddressAll(p); return 1; }
+            if (r < 0) return -1;
+            continue;
+        }
+        return 0;
+    }
+}
+
+/* Unwind/TerminateThread cleanup for init_once_slow: atomically reset sync-pending 1 -> 0
+ * via fault-safe CAS and wake waiters without touching TEB/LastError or raw guest memory. */
+static void init_once_fail_unwind(void *p)
+{
+    if (!p) return;
+    uintptr_t *addr = (uintptr_t *)p;
+    uintptr_t v = 1;
+    for (;;) {
+        int r = init_once_try_cas(addr, &v, 0);
+        if (r == 1) { tt_WakeByAddressAll(addr); return; }
+        if (r < 0 || (v & 3) != 1) return;
+    }
+}
 
 static inline BOOL init_once_store_pending(BOOL *pending, BOOL val, bool probe_pending)
 {
@@ -7384,23 +7474,35 @@ static inline BOOL init_once_store_pending(BOOL *pending, BOOL val, bool probe_p
         NTSTATUS st = 0;
         if (__builtin_expect(!pending || !tt_probe_write_range(pending, sizeof(BOOL), &st), 0))
             return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)st);
+        if (__builtin_expect(!tt_poke(pending, val), 0))
+            return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+        return TRUE;
     }
     *pending = val;
     return TRUE;
 }
 
-static WINAPI BOOL init_once_begin_impl(INIT_ONCE *once, DWORD flags, BOOL *pending, void **ctx, bool probe_pending)
+static WINAPI BOOL init_once_begin_impl(INIT_ONCE *once, DWORD flags, BOOL *pending, void **ctx, bool probe_pending, tt::UnwindUndo *arm_undo = nullptr)
 {
     if (!once || (flags & ~3u) || (flags & 3u) == 3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uintptr_t *p = (uintptr_t *)&once->Ptr;
     if (flags & 1 /* CHECK_ONLY: never begins an initialisation */) {
-        uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        void *vp = NULL;
+        if (__builtin_expect(!tt_peek_ptr(p, &vp), 0))
+            return (BOOL)TT_COLD_CALL(init_once_bad_read, p, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+        __atomic_signal_fence(__ATOMIC_ACQUIRE);
+        uintptr_t v = (uintptr_t)vp;
         if ((v & 3) != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE: STATUS_UNSUCCESSFUL */); return FALSE; }
-        if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
+        if (ctx && __builtin_expect(!tt_poke(ctx, (void *)(v & ~(uintptr_t)3)), 0))
+            return (BOOL)TT_COLD_CALL(init_once_bad_pending, ctx, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
         return init_once_store_pending(pending, FALSE, probe_pending);
     }
     for (;;) {
-        uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        void *vp = NULL;
+        if (__builtin_expect(!tt_peek_ptr(p, &vp), 0))
+            return (BOOL)TT_COLD_CALL(init_once_bad_read, p, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+        __atomic_signal_fence(__ATOMIC_ACQUIRE);
+        uintptr_t v = (uintptr_t)vp;
         switch (v & 3) {
         case 0:
             if (probe_pending) {
@@ -7408,20 +7510,29 @@ static WINAPI BOOL init_once_begin_impl(INIT_ONCE *once, DWORD flags, BOOL *pend
                 if (__builtin_expect(!pending || !tt_probe_write_range(pending, sizeof(BOOL), &st), 0))
                     return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)st);
             }
-            if (__atomic_compare_exchange_n(p, &v, (flags & 2) ? 3 : 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                if (probe_pending) {
-                    if (__builtin_expect(!tt_poke(pending, (BOOL)TRUE), 0)) {
-                        if (!(flags & 2)) {
-                            uintptr_t exp = 1;
-                            if (__atomic_compare_exchange_n(p, &exp, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-                                tt_WakeByAddressAll(p);
+            if (arm_undo) tt_nosuspend_enter();
+            {
+                int cr = init_once_try_cas(p, &v, (flags & 2) ? 3 : 1);
+                if (cr == 1 && arm_undo) arm_undo->held(once);
+                if (arm_undo) tt_nosuspend_leave();
+                if (__builtin_expect(cr < 0, 0))
+                    return (BOOL)TT_COLD_CALL(init_once_bad_pending, p, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+                if (cr == 1) {
+                    if (probe_pending) {
+                        if (__builtin_expect(!tt_poke(pending, (BOOL)TRUE), 0)) {
+                            uintptr_t st = (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u);
+                            if (!(flags & 2)) {
+                                uintptr_t exp = 1;
+                                if (init_once_try_cas(p, &exp, 0) == 1)
+                                    tt_WakeByAddressAll(p);
+                            }
+                            return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, st);
                         }
-                        return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+                        return TRUE;
                     }
+                    *pending = TRUE;
                     return TRUE;
                 }
-                *pending = TRUE;
-                return TRUE;
             }
             continue;
         case 1:   /* a synchronous initialisation in progress: wait for it */
@@ -7429,7 +7540,8 @@ static WINAPI BOOL init_once_begin_impl(INIT_ONCE *once, DWORD flags, BOOL *pend
             TT_COLD_CALL(init_once_wait, p, v);
             continue;
         case 2:
-            if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
+            if (ctx && __builtin_expect(!tt_poke(ctx, (void *)(v & ~(uintptr_t)3)), 0))
+                return (BOOL)TT_COLD_CALL(init_once_bad_pending, ctx, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
             return init_once_store_pending(pending, FALSE, probe_pending);
         default:  /* an asynchronous one: only async callers may join */
             if (!(flags & 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -7452,13 +7564,20 @@ static WINAPI BOOL tt_InitOnceComplete(INIT_ONCE *once, DWORD flags, void *ctx)
         nv = 0;
     } else nv = (uintptr_t)ctx | 2;
     for (;;) {
-        uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        void *vp = NULL;
+        if (__builtin_expect(!tt_peek_ptr(p, &vp), 0))
+            return (BOOL)TT_COLD_CALL(init_once_bad_read, p, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+        __atomic_signal_fence(__ATOMIC_ACQUIRE);
+        uintptr_t v = (uintptr_t)vp;
         if ((v & 3) == 1 || (v & 3) == 3) {
             if (((v & 3) == 3 && !(flags & 2)) || ((v & 3) == 1 && (flags & 2))) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
-            if (!__atomic_compare_exchange_n(p, &v, nv, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) continue;
+            int cr = init_once_try_cas(p, &v, nv);
+            if (__builtin_expect(cr < 0, 0))
+                return (BOOL)TT_COLD_CALL(init_once_bad_pending, p, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+            if (cr == 0) continue;
             tt_WakeByAddressAll(p);
             return TRUE;
         }
@@ -7471,39 +7590,64 @@ struct init_once_call { INIT_ONCE *once; init_once_fn fn; void *param; void **ct
 TT_COLD_FN static uintptr_t init_once_slow(uintptr_t a, uintptr_t)   /* not done yet: wait, or run the function */
 {
     const init_once_call *c = (const init_once_call *)a;
+    INIT_ONCE *once = c->once;
+    init_once_fn fn = c->fn;
+    void *param = c->param;
+    void **ctx = c->ctx;
     BOOL pending;
-    if (!init_once_begin_impl(c->once, 0, &pending, c->ctx, false)) return FALSE;
+    tt::UnwindUndo once_undo(nullptr, init_once_fail_unwind, true);
+    if (!init_once_begin_impl(once, 0, &pending, ctx, false, &once_undo)) return FALSE;
     if (!pending) return TRUE;
-    if (!tt_code_callable((const void *)c->fn)) {
-        tt_InitOnceComplete(c->once, 4, NULL);
+    auto finish_once = [&](DWORD fl, void *val) -> int {
+        tt_nosuspend_enter();
+        int r = init_once_complete_safe(once, fl, val);
+        once_undo.end();
+        tt_nosuspend_leave();
+        return r;
+    };
+    if (!tt_code_callable((const void *)fn)) {
+        finish_once(4, NULL);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    void *v = c->ctx ? *c->ctx : NULL;
+    void *v = NULL;
+    if (ctx && __builtin_expect(!tt_peek_ptr(ctx, &v), 0)) {
+        uintptr_t st = (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u);
+        finish_once(4, NULL);
+        return TT_COLD_CALL(init_once_bad_read, (uintptr_t)ctx, st);
+    }
     BOOL ok;
-    { tt::AppCall app; ok = c->fn(c->once, c->param, &v); }
+    { tt::AppCall app; ok = fn(once, param, &v); }
     if (ok) {
         if ((uintptr_t)v & 3) {
             /* Win11 26100: low 2 bits reserved (INIT_ONCE_CTX_RESERVED_BITS == 2); RtlRunOnceComplete
              * returns STATUS_INVALID_PARAMETER_3 and RtlRunOnceExecuteOnce raises it via RtlRaiseStatus. */
-            tt_InitOnceComplete(c->once, 4, NULL);
+            finish_once(4, NULL);
             tt_RaiseException(0xC00000F1u /* STATUS_INVALID_PARAMETER_3 */, 1 /* EXCEPTION_NONCONTINUABLE */, 0, nullptr);
             return FALSE;
         }
-        tt_InitOnceComplete(c->once, 0, v);
-        if (c->ctx) *c->ctx = v;
+        int r = finish_once(0, v);
+        if (__builtin_expect(r < 0, 0))
+            return TT_COLD_CALL(init_once_bad_pending, (uintptr_t)once, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+        if (ctx && __builtin_expect(!tt_poke(ctx, v), 0))
+            return TT_COLD_CALL(init_once_bad_pending, (uintptr_t)ctx, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
         return TRUE;
     }
-    tt_InitOnceComplete(c->once, 4, NULL);
+    finish_once(4, NULL);
     return FALSE;
 }
 /* (no stack protector: its check would be a call; the struct is only read by the callee) */
 __attribute__((no_stack_protector)) static WINAPI BOOL tt_InitOnceExecuteOnce(INIT_ONCE *once, init_once_fn fn, void *param, void **ctx)
 {
     if (__builtin_expect(!once, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    uintptr_t v = __atomic_load_n((uintptr_t *)&once->Ptr, __ATOMIC_ACQUIRE);
+    void *vp = NULL;
+    if (__builtin_expect(!tt_peek_ptr(&once->Ptr, &vp), 0))
+        return (BOOL)TT_COLD_CALL(init_once_bad_read, once, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+    __atomic_signal_fence(__ATOMIC_ACQUIRE);
+    uintptr_t v = (uintptr_t)vp;
     if ((v & 3) == 2) {   /* done: the common case, a leaf (TT_COLD_CALL) */
-        if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
+        if (ctx && __builtin_expect(!tt_poke(ctx, (void *)(v & ~(uintptr_t)3)), 0))
+            return (BOOL)TT_COLD_CALL(init_once_bad_pending, ctx, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
         return TRUE;
     }
     if (__builtin_expect(!fn, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -7843,6 +7987,7 @@ static uint32_t fls_runs_n, fls_waits;
 static pthread_cond_t fls_cond = PTHREAD_COND_INITIALIZER;
 static void fls_run_begin(DWORD slot, TEB_FLS_DATA_ *data)
 {
+    if (!tt::try_vec_grow(fls_runs, fls_runs.size() + 1)) return;
     fls_runs.push_back({ slot, tt_current()->serial, data });
     __atomic_store_n(&fls_runs_n, (uint32_t)fls_runs.size(), __ATOMIC_RELEASE);
 }

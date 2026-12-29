@@ -2,6 +2,7 @@
 #include "ws2_32_internal.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include "util/keep_errno.h"
 #include "util/read_once.h"
 #include "util/poll_eintr.h"
@@ -215,14 +216,37 @@ pthread_mutex_t g_deferred_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uint64_t, std::deque<int>> g_deferred_q;
 std::atomic<size_t> g_deferred_overflow{ 0 };
 
-void deferred_push(tt_sock *s, int fd)
+static inline bool sock_try_hash_probe(size_t sz, size_t buckets, size_t node_bytes, size_t extra = 0) noexcept
+{
+    size_t need = node_bytes + 64u, next_sz = 0;
+    if (!tt::checked_add(need, extra, &need) || !tt::checked_add(sz, (size_t)1u, &next_sz)) return false;
+    if (next_sz >= buckets) {
+        size_t nb = buckets < 16u ? 16u : buckets, bbytes = 0;
+        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) ||
+            !tt::checked_add(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
+bool deferred_push(tt_sock *s, int fd)
 {
     tt::ScopedLock lk(g_deferred_mu);
     int expected = -1;
     if (__atomic_compare_exchange_n(&s->deferred_fd, &expected, fd, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        return;
-    g_deferred_q[s->serial].push_back(fd);
+        return true;
+    auto it = g_deferred_q.find(s->serial);
+    if (it == g_deferred_q.end()) {
+        if (!sock_try_hash_probe(g_deferred_q.size(), g_deferred_q.bucket_count(),
+                                 sizeof(std::pair<const uint64_t, std::deque<int>>), 1024u))
+            return false;
+        it = g_deferred_q.emplace(s->serial, std::deque<int>{}).first;
+    } else if (!tt::try_alloc_probe(1024u)) {
+        return false;
+    }
+    it->second.push_back(fd);
     g_deferred_overflow.fetch_add(1, std::memory_order_release);
+    return true;
 }
 
 int deferred_pop(tt_sock *s)
@@ -647,7 +671,18 @@ static int tcp_bind_reserve(const tcp_bind_ent &b)
         __atomic_store_n(&b.s->in_excl_binds, false, __ATOMIC_RELEASE);
         return err;
     }
-    excl_binds_by_key[key].push_back(b);
+    auto bit = excl_binds_by_key.find(key);
+    bool key_ok = (bit != excl_binds_by_key.end())
+        ? tt::try_vec_grow(bit->second, bit->second.size() + 1)
+        : sock_try_hash_probe(excl_binds_by_key.size(), excl_binds_by_key.bucket_count(),
+                              sizeof(std::pair<const uint32_t, std::vector<tcp_bind_ent>>), sizeof(tcp_bind_ent));
+    if (!key_ok || !sock_try_hash_probe(excl_bind_sock_key.size(), excl_bind_sock_key.bucket_count(),
+                                        sizeof(std::pair<tt_sock * const, uint32_t>))) {
+        __atomic_store_n(&b.s->in_excl_binds, false, __ATOMIC_RELEASE);
+        return WSAENOBUFS;
+    }
+    if (bit != excl_binds_by_key.end()) bit->second.push_back(b);
+    else excl_binds_by_key[key].push_back(b);
     excl_bind_sock_key[b.s] = key;
     return 0;
 }
@@ -665,6 +700,12 @@ static void tcp_bind_update(const tcp_bind_ent &b)
     for (auto it = vec.begin(); it != vec.end(); ++it) {
         if (it->s != b.s) continue;
         if (new_key == old_key) { *it = b; return; }
+        auto nbit = excl_binds_by_key.find(new_key);
+        bool ok = (nbit != excl_binds_by_key.end())
+            ? tt::try_vec_grow(nbit->second, nbit->second.size() + 1)
+            : sock_try_hash_probe(excl_binds_by_key.size(), excl_binds_by_key.bucket_count(),
+                                  sizeof(std::pair<const uint32_t, std::vector<tcp_bind_ent>>), sizeof(tcp_bind_ent));
+        if (!ok) return;
         vec.erase(it);
         if (vec.empty()) excl_binds_by_key.erase(bit);
         excl_binds_by_key[new_key].push_back(b);
@@ -754,6 +795,7 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
                     if (other_active) need_listen = false;
                 }
                 if (!need_bind && !need_listen) continue;
+                if (!tt::try_vec_grow(todo, todo.size() + 1)) break;
                 int refs = __atomic_load_n(&e.o->refs, __ATOMIC_RELAXED);
                 while (refs > 0 && !__atomic_compare_exchange_n(&e.o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
                 if (refs <= 0) continue;
@@ -966,6 +1008,7 @@ extern void tt_ws2_notify_on_accept(tt_sock *s, int fd);        /* ws2_32_ext.cp
 static void sock_teardown(tt_object *o)
 {
     tt_sock *s = o->u.file.sock;
+    LazyDeque<sock_op *> rq, wq, notes;
     std::vector<sock_op *> c;
     uint8_t *tail_buf = nullptr; size_t tail_len = 0, tail_off = 0; int tail_fd = -1; linger tail_linger = {};
     HWND close_hwnd = nullptr; UINT close_msg = 0; ULONG_PTR close_wp = 0;
@@ -976,18 +1019,16 @@ static void sock_teardown(tt_object *o)
     __atomic_store_n(&o->u.file.fd, -1, __ATOMIC_SEQ_CST);
     abort_waiters_locked(s);   /* publish closed/fd=-1 before aborting waiters under wm */
     bool connected_stream = (s->type == SOCK_STREAM && s->state == ST_CONNECTED);
-    for (sock_op *op : s->rq) c.push_back(op);
-    for (sock_op *op : s->wq) c.push_back(op);
-    size_t n_rw = c.size();
-    for (sock_op *op : s->notes) c.push_back(op);
-    s->rq.clear(); s->wq.clear(); s->notes.clear();
+    std::swap(rq.p, s->rq.p);
+    std::swap(wq.p, s->wq.p);
+    std::swap(notes.p, s->notes.p);
     bool note_armed = s->note_armed; s->note_armed = false;
     __atomic_store_n(&s->rq_len, 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&s->wq_len, 0u, __ATOMIC_SEQ_CST);
     qlen_wake(s, &s->rq_waiting);
     qlen_wake(s, &s->wq_waiting);
     bool fin = false;
-    if (!c.empty()) { finishing_begin(); fin = true; }
+    if (!rq.empty() || !wq.empty() || !notes.empty()) { finishing_begin(); fin = true; }
     cancel_accepted_locked(s, nullptr, nullptr, c, fin);
     tt_object *acc_ls = s->accept_listener;
     s->accept_listener = nullptr;
@@ -1031,38 +1072,48 @@ static void sock_teardown(tt_object *o)
         /* Win11 afd.sys aborts pending connected-TCP recv/send/xmit on closesocket with
          * STATUS_CONNECTION_ABORTED (0xC0000241 -> ERROR_CONNECTION_ABORTED 1236), while
          * AcceptEx/ConnectEx/unconnected/notes complete with STATUS_CANCELLED (0xC0000120 -> 995). */
-        for (size_t i = 0; i < c.size(); i++) {
-            sock_op *op = c[i];
-            DWORD st = (i < n_rw && connected_stream &&
+        auto fin_op = [&](sock_op *op, bool is_rw) {
+            DWORD st = (is_rw && connected_stream &&
                         (op->kind == OP_RECV || op->kind == OP_SEND || op->kind == OP_XMIT))
                        ? 0xC0000241u : S_CANCELLED;
             finish(op, st, false);
-        }
+        };
+        for (sock_op *op : rq) fin_op(op, true);
+        for (sock_op *op : wq) fin_op(op, true);
+        for (sock_op *op : notes) fin_op(op, false);
+        for (sock_op *op : c) fin_op(op, false);
         finishing_end();
     }
     if (acc_ls) {
         if (tt_sock *ls = acc_ls->u.file.sock) {
-            std::vector<sock_op *> ac;
-            pthread_mutex_lock(&ls->m);
-            for (auto it = ls->rq.begin(); it != ls->rq.end(); ) {
-                if ((*it)->kind == OP_ACCEPT && (*it)->acc == o) { ac.push_back(*it); it = ls->rq.erase(it); }
-                else ++it;
-            }
-            if (!ac.empty()) {
-                uint32_t nsz = (uint32_t)ls->rq.size();
-                if (nsz == 0u) {
-                    __atomic_store_n(&ls->rq_len, 0u, __ATOMIC_SEQ_CST);
-                    qlen_wake(ls, &ls->rq_waiting);
-                } else {
-                    __atomic_store_n(&ls->rq_len, nsz, __ATOMIC_RELEASE);
+            for (;;) {
+                sock_op *ac[64];
+                size_t nac = 0;
+                bool more = false;
+                pthread_mutex_lock(&ls->m);
+                for (auto it = ls->rq.begin(); it != ls->rq.end(); ) {
+                    if ((*it)->kind == OP_ACCEPT && (*it)->acc == o) {
+                        if (nac == 64) { more = true; break; }
+                        ac[nac++] = *it;
+                        it = ls->rq.erase(it);
+                    } else ++it;
                 }
-                finishing_begin();
-                update_interest(ls);
-            }
-            pthread_mutex_unlock(&ls->m);
-            if (!ac.empty()) {
-                for (sock_op *op : ac) finish(op, S_CANCELLED, false);
+                if (nac) {
+                    uint32_t nsz = (uint32_t)ls->rq.size();
+                    if (nsz == 0u) {
+                        __atomic_store_n(&ls->rq_len, 0u, __ATOMIC_SEQ_CST);
+                        qlen_wake(ls, &ls->rq_waiting);
+                    } else {
+                        __atomic_store_n(&ls->rq_len, nsz, __ATOMIC_RELEASE);
+                    }
+                    finishing_begin();
+                    update_interest(ls);
+                }
+                pthread_mutex_unlock(&ls->m);
+                if (!nac) break;
+                for (size_t i = 0; i < nac; i++) finish(ac[i], S_CANCELLED, false);
                 finishing_end();
+                if (!more) break;
             }
         }
         tt_object_release(acc_ls);
@@ -1070,6 +1121,9 @@ static void sock_teardown(tt_object *o)
     afd_finish(pc);
     if (nr) tt_ws2_notify_closed(s, nr);   /* Win11 26100 (sweep382): closesocket queues nothing and wakes nobody */
     if (!s->type) afd_cancel(o, nullptr, nullptr);   /* \\Device\\Afd; polls issued on a socket outlive it, as on Windows */
+    /* Hold outer tt_nosuspend across wait_reactor_finishing() + teardown cleanup so TerminateThread/SetThreadContext
+     * sees tt_nosuspend >= 2 during wait_finish_slot and never aborts before fd close / port release / unpin. */
+    tt_nosuspend_enter();
     wait_reactor_finishing();
     if (own) close_sock_fd(fd, may_block);   /* (last: a linger wait delays no completion) */
     uint16_t freed_port = 0;
@@ -1077,6 +1131,7 @@ static void sock_teardown(tt_object *o)
     if (freed_port) excl_bind_promote_port(freed_port);
     if (ev) tt_object_release(ev);
     if (note_armed) addr_note_disarm(o);   /* (the caller still holds o) */
+    tt_nosuspend_leave();
 }
 /* CloseHandle of the last handle of a socket (iocp.cpp): what closesocket does. Before, pending
  * operations and the reactor's registration kept the object, so its completions never came and
@@ -1206,6 +1261,7 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
                         int ov = bind_overlap(ex, bent);
                         if (ov != 2 && ov != 3) continue;
                         if (ex.excl && !(is_udp_ip && ov == 3)) continue;
+                        if (!tt::try_vec_grow(peers, peers.size() + 1)) break;
                         int refs = __atomic_load_n(&ex.o->refs, __ATOMIC_RELAXED);
                         while (refs > 0 && !__atomic_compare_exchange_n(&ex.o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
                         if (refs > 0) peers.push_back(tt::Ref(ex.o));
@@ -1224,36 +1280,37 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
                 if (npinned) {
                     struct saved_peer { int fd, ra, rp; bool has_ra, has_rp; };
                     std::vector<saved_peer> saved;
-                    saved.reserve(npinned);
-                    int one = 1;
-                    tt::ScopedLock retry_lk(bind_reuse_retry_m);
-                    for (size_t i = 0; i < peers.size(); i++) {
-                        int pfd = peer_refs.p[i].fd;
-                        if (pfd < 0) continue;
-                        saved_peer sp = { pfd, 0, 0, false, false };
-                        socklen_t sl = sizeof(int);
-                        sp.has_ra = !getsockopt(pfd, SOL_SOCKET, SO_REUSEADDR, &sp.ra, &sl);
-                        sl = sizeof(int);
-                        if (is_tcp_ip) sp.has_rp = !getsockopt(pfd, SOL_SOCKET, SO_REUSEPORT, &sp.rp, &sl);
-                        saved.push_back(sp);
-                        setsockopt(pfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-                        if (is_tcp_ip) setsockopt(pfd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
-                    }
-                    if (!saved.empty()) {
-                        setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-                        if (is_tcp_ip) setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
-                        if (!bind(r.fd, (sockaddr *)&ss, n)) e = 0;
-                        else e = errno;
-                        if (e || is_udp_ip) {
-                            /* Restore peer and r.fd reuse options on failed retry (and always for UDP, where Linux
-                             * does not re-check SO_REUSEADDR after bind) so cross-process exclusivity is preserved. */
-                            for (const auto &sp : saved) {
-                                if (sp.has_ra) setsockopt(sp.fd, SOL_SOCKET, SO_REUSEADDR, &sp.ra, sizeof sp.ra);
-                                if (is_tcp_ip && sp.has_rp) setsockopt(sp.fd, SOL_SOCKET, SO_REUSEPORT, &sp.rp, sizeof sp.rp);
+                    if (tt::try_vec_grow(saved, npinned)) {
+                        int one = 1;
+                        tt::ScopedLock retry_lk(bind_reuse_retry_m);
+                        for (size_t i = 0; i < peers.size(); i++) {
+                            int pfd = peer_refs.p[i].fd;
+                            if (pfd < 0) continue;
+                            saved_peer sp = { pfd, 0, 0, false, false };
+                            socklen_t sl = sizeof(int);
+                            sp.has_ra = !getsockopt(pfd, SOL_SOCKET, SO_REUSEADDR, &sp.ra, &sl);
+                            sl = sizeof(int);
+                            if (is_tcp_ip) sp.has_rp = !getsockopt(pfd, SOL_SOCKET, SO_REUSEPORT, &sp.rp, &sl);
+                            saved.push_back(sp);
+                            setsockopt(pfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+                            if (is_tcp_ip) setsockopt(pfd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+                        }
+                        if (!saved.empty()) {
+                            setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+                            if (is_tcp_ip) setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+                            if (!bind(r.fd, (sockaddr *)&ss, n)) e = 0;
+                            else e = errno;
+                            if (e || is_udp_ip) {
+                                /* Restore peer and r.fd reuse options on failed retry (and always for UDP, where Linux
+                                 * does not re-check SO_REUSEADDR after bind) so cross-process exclusivity is preserved. */
+                                for (const auto &sp : saved) {
+                                    if (sp.has_ra) setsockopt(sp.fd, SOL_SOCKET, SO_REUSEADDR, &sp.ra, sizeof sp.ra);
+                                    if (is_tcp_ip && sp.has_rp) setsockopt(sp.fd, SOL_SOCKET, SO_REUSEPORT, &sp.rp, sizeof sp.rp);
+                                }
+                                int opt = (win_reuse && !win_excl) ? 1 : 0;
+                                setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+                                if (is_tcp_ip) setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof opt);
                             }
-                            int opt = (win_reuse && !win_excl) ? 1 : 0;
-                            setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
-                            if (is_tcp_ip) setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof opt);
                         }
                     }
                 }
@@ -1409,12 +1466,30 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     }
     if (cond) {
         if (!tt_code_callable((const void *)cond)) { close(fd); set_wsa(WSAEFAULT); return INVALID_SOCKET; }
+        tt::UnwindUndo fd_undo((void *)(intptr_t)(fd + 1), [](void *p) {
+            if (!p) return;
+            int se = errno;
+            int ufd = (int)(intptr_t)p - 1;
+            struct linger reset = { 1, 0 };
+            setsockopt(ufd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+            close(ufd);
+            errno = se;
+        }, true);
         int verdict = accept_condition(cond, data, fd, &ss, n);
         if (verdict == 2 /* CF_DEFER */) {
             /* On Windows the connection stays in the listen queue; park it in the listener's
              * deferred queue (head in deferred_fd, overflow in g_deferred_q) so concurrent
              * deferred accepts are never dropped and select/WSAPoll/FD_ACCEPT stay readable. */
-            deferred_push(r.s, fd);
+            tt_nosuspend_enter();
+            fd_undo.end();
+            bool pushed = deferred_push(r.s, fd);
+            if (!pushed) {
+                struct linger reset = { 1, 0 };
+                setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+                close(fd);
+            }
+            tt_nosuspend_leave();
+            if (!pushed) { set_wsa(WSAENOBUFS); return INVALID_SOCKET; }
             bool closed_now = false;
             pthread_mutex_lock(&r.s->m);
             closed_now = r.s->closed;
@@ -1425,13 +1500,17 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
             return INVALID_SOCKET;
         }
         if (verdict != 0 /* CF_ACCEPT */) {   /* (any other value is a rejection, too) */
+            tt_nosuspend_enter();
+            fd_undo.end();
             struct linger reset = { 1, 0 };   /* CF_REJECT: the peer gets a reset */
             setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
             close(fd);
+            tt_nosuspend_leave();
             if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_accept(r.s, r.fd);
             set_wsa(WSAECONNREFUSED);
             return INVALID_SOCKET;
         }
+        fd_undo.end();
     }
     if (__builtin_expect(r.s->notify != nullptr, 0)) tt_ws2_notify_on_accept(r.s, r.fd);
     tt_object *o = sock_create(fd, r.s->family, r.s->type, r.s->proto);
@@ -1450,9 +1529,15 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     const uint32_t k_sbuf = emu_key(0xFFFF, 0x1001), k_rbuf = emu_key(0xFFFF, 0x1002),
                    k_ling = emu_key(0xFFFF, 0x0080), k_dbg = emu_key(0xFFFF, 0x0001),
                    k_reuse = emu_key(0xFFFF, 0x0004), k_excl = emu_key(0xFFFF, ~0x0004);
+    size_t n_emu = 0;
     for (const auto &e : r.s->emu)
         if (e.first == k_sbuf || e.first == k_rbuf || e.first == k_ling || e.first == k_dbg ||
-            e.first == k_reuse || e.first == k_excl) ns->emu.push_back(e);
+            e.first == k_reuse || e.first == k_excl) n_emu++;
+    if (n_emu && tt::try_vec_grow(ns->emu, ns->emu.size() + n_emu)) {
+        for (const auto &e : r.s->emu)
+            if (e.first == k_sbuf || e.first == k_rbuf || e.first == k_ling || e.first == k_dbg ||
+                e.first == k_reuse || e.first == k_excl) ns->emu.push_back(e);
+    }
     if (r.s->ev) {
         ns->ev = r.s->ev; __atomic_add_fetch(&ns->ev->refs, 1, __ATOMIC_ACQ_REL);
         ev_bind_attach(ns->ev, ns);
@@ -2098,7 +2183,8 @@ static void emu_set(tt_sock *s, int level, int opt, int v)
 {
     tt::ScopedLock l(s->m);
     for (auto &e : s->emu) if (e.first == emu_key(level, opt)) { e.second = v; return; }
-    s->emu.push_back({ emu_key(level, opt), v });
+    if (tt::try_vec_grow(s->emu, s->emu.size() + 1))
+        s->emu.push_back({ emu_key(level, opt), v });
 }
 /* PMTUD_STATE (Windows) <-> IP_PMTUDISC_* (Linux) */
 static int pmtud_in(int w) { return w == 1 ? IP_PMTUDISC_DO : w == 2 ? IP_PMTUDISC_DONT : w == 3 ? IP_PMTUDISC_PROBE : IP_PMTUDISC_WANT; }

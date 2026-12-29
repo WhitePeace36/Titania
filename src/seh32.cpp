@@ -1491,8 +1491,10 @@ static void log_host_crash32(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thr
     sigjmp_buf jb; sigjmp_buf *prev = tt_unwind_guard;
     if (!sigsetjmp(jb, 1)) {
         tt_unwind_guard = &jb;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         _Unwind_Backtrace(host_frame32, &w);
     }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_unwind_guard = prev;
     tt_log("%s\n", line);
     alarm(0);
@@ -2412,8 +2414,10 @@ static __attribute__((noinline)) void test_walk_fault(DWORD code)
     sigjmp_buf jb, *outer = tt_unwind_guard;
     if (sigsetjmp(jb, 0) == 0) {
         tt_unwind_guard = &jb;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         __asm__ volatile("movb 16, %%al" : : : "eax", "memory");
     }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_unwind_guard = outer;
     tt_RaiseException(code, 0, 0, NULL);
 }

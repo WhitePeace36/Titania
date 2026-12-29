@@ -21621,3 +21621,10 @@ src/ole32_propset.cpp                 ^test_h39_p0_ole_shl_cry_1440\b
 src/shell32_pidl.cpp                  ^test_h39_p0_ole_shl_cry_1440\b
 src/crypt32_ext.cpp                   ^test_h39_p0_ole_shl_cry_1440\b
 tests/test_h39_p0_ole_shl_cry_1440.c  ^test_h39_p0_ole_shl_cry_1440\b
+
+# test_h42_p1_csp_sync_ws2_1440: Hunt 42 P1 H42-CSP-02/03/05/08/09 (sync, ws2_32_sock, seh, seh32)
+src/sync.cpp                          ^test_h42_p1_csp_sync_ws2_1440\b
+src/ws2_32_sock.cpp                   ^test_h42_p1_csp_sync_ws2_1440\b
+src/seh.cpp                           ^test_h42_p1_csp_sync_ws2_1440\b
+src/seh32.cpp                         ^test_h42_p1_csp_sync_ws2_1440\b
+tests/test_h42_p1_csp_sync_ws2_1440.c ^test_h42_p1_csp_sync_ws2_1440\b
