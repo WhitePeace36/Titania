@@ -1431,7 +1431,9 @@ static void *event_thread(void *p)
         };
         if (poll(fds, 3, pres_poll_timeout_ms(poll_now)) < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR) continue; break; }
         if (wl.wake_fd >= 0 && (fds[2].revents & POLLIN)) {
-            uint64_t n; ssize_t r = read(wl.wake_fd, &n, sizeof n); (void)r;
+            uint64_t n; ssize_t r;
+            do { r = read(wl.wake_fd, &n, sizeof n); } while (r < 0 && errno == EINTR);
+            (void)r;
         }
         bool got_wl = (fds[0].revents & POLLIN) != 0;
         if (got_wl) { if (wl_display_read_events(wl.display) < 0) break; }
@@ -1452,8 +1454,9 @@ static void *event_thread(void *p)
         if (got_wl && cb_dispatch() < 0) break;
         warp_dispatch();
         if (wl.repeat_fd >= 0 && (fds[1].revents & POLLIN)) {
-            uint64_t n;
-            if (read(wl.repeat_fd, &n, sizeof n) == sizeof n) {
+            uint64_t n; ssize_t r;
+            do { r = read(wl.repeat_fd, &n, sizeof n); } while (r < 0 && errno == EINTR);
+            if (r == (ssize_t)sizeof n) {
                 tt_wl_lock();
                 uint32_t rkey = wl.keyboard_focus ? wl.repeat_key : 0;
                 if (!wl.keyboard_focus) stop_repeat();

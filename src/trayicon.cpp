@@ -602,7 +602,7 @@ uint64_t retry_delay_ms()
 }
 void wake_thread()
 {
-    if (wake_fd >= 0) { uint64_t one = 1; ssize_t k = write(wake_fd, &one, sizeof one); (void)k; }
+    if (wake_fd >= 0) { uint64_t one = 1; ssize_t k; do { k = write(wake_fd, &one, sizeof one); } while (k < 0 && errno == EINTR); (void)k; }
 }
 void reconnect_mon(uint64_t now, uint64_t backoff, uint64_t &mon_retry_ms, uint64_t &icon_retry_ms)
 {
@@ -691,7 +691,7 @@ void *sni_thread(void *)
             if (poll_ms < 0 || rem < (uint64_t)poll_ms) poll_ms = (int)rem;
         }
         tt_poll_eintr(fds.data(), fds.size(), poll_ms);
-        if (fds[0].revents & POLLIN) { uint64_t v; ssize_t k = read(wake_fd, &v, sizeof v); (void)k; }
+        if (fds[0].revents & POLLIN) { uint64_t v; ssize_t k; do { k = read(wake_fd, &v, sizeof v); } while (k < 0 && errno == EINTR); (void)k; }
     }
     return nullptr;
 }

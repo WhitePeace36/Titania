@@ -22,14 +22,18 @@
 #include "titania.h"
 #include "util/handle_rights.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
+#include "util/close_error.h"
 #include "util/flock_ns.h"
 #include "util/host_clock.h"
+#include "util/keep_errno.h"
 #include "util/reg_internal.h"
 #include "util/reg_list.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <memory>
 #include <pthread.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -119,6 +123,23 @@ std::string path_of(const std::string &log)
 }
 bool pread_all(int fd, void *p, size_t n, uint64_t at) { return tt_pread_all(fd, p, n, at); }
 bool pwrite_all(int fd, const void *p, size_t n, uint64_t at) { return tt_pwrite_all(fd, p, n, at); }
+int ftruncate_eintr(int fd, off_t sz)
+{
+    int r;
+    do { r = ftruncate(fd, sz); } while (r < 0 && errno == EINTR);
+    return r;
+}
+int sync_parent_dir(const std::string &path)
+{
+    size_t sl = path.rfind('/');
+    std::string dir = (sl != std::string::npos) ? (sl ? path.substr(0, sl) : std::string("/")) : std::string(".");
+    int dfd;
+    do { dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (dfd < 0 && errno == EINTR);
+    if (dfd < 0) return errno;
+    int e = tt_fd_sync(dfd, false);
+    ::close(dfd);
+    return (e && e != EROFS) ? e : 0;
+}
 ELFEOF eof_of(const ELFHDR &h) { return { 40, 0x11111111, 0x22222222, 0x33333333, 0x44444444, h.StartOffset, h.EndOffset, h.CurrentRecordNumber, h.OldestRecordNumber, 40 }; }
 const DWORD MAX_RECORD = 0x40000;   /* one record at most (the strings' 31,839-character limit allows ~64 KiB each) */
 enum { ERROR_EVENTLOG_FILE_CORRUPT_ = 1500, ERROR_LOG_FILE_FULL_ = 1502 };
@@ -142,6 +163,7 @@ struct LogFile {
         std::string path = path_of(log);
         TT_TRACE("event log %s: the file is damaged; kept as %s.corrupt, a new log starts\n", log.c_str(), path.c_str());
         bool ok = !rename(path.c_str(), (path + ".corrupt").c_str());
+        if (ok) (void)sync_parent_dir(path);
         close();
         return ok;
     }
@@ -173,14 +195,14 @@ struct LogFile {
         for (int tries = 0; tries < 8; tries++) {
             if (!exclusive && !writer) {
                 /* Read-only fast path: O_RDONLY + LOCK_SH allows concurrent readers without serializing on LOCK_EX. */
-                do { fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+                do { fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
                 if (fd >= 0) {
                     struct stat st, ps;
                     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30)) { close(); err = ERROR_ACCESS_DENIED; return false; }
                     if (tt_flock_lock_ns_for(fd, LOCK_SH, 1000) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
                     locked = true;
                     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30) ||
-                        stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
+                        lstat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
                     if (st.st_size > 0) {
                         if (!pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
                         return true;
@@ -191,18 +213,26 @@ struct LogFile {
                     return false;
                 }
             }
-            do { fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0600); } while (fd < 0 && errno == EINTR);
+            do { fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, 0600); } while (fd < 0 && errno == EINTR);
             if (fd < 0) { err = ERROR_ACCESS_DENIED; return false; }
             struct stat st, ps;
             if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30)) { close(); err = ERROR_ACCESS_DENIED; return false; }
             if (tt_flock_lock_ns_for(fd, LOCK_EX, 1000) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
             locked = true;
             if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30) ||
-                stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }   /* put aside meanwhile: the new one */
+                lstat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }   /* put aside meanwhile: the new one */
             if (st.st_size == 0) {
-                h = { 48, LFLE, 1, 1, 48, 48, 1, 1, 0, 0, 0, 48 };   /* new: the first record will be number 1 */
-                ELFEOF e = eof_of(h);
-                if (!pwrite_all(fd, &h, sizeof h, 0) || !pwrite_all(fd, &e, sizeof e, 48)) { close(); err = ERROR_ACCESS_DENIED; return false; }
+                ELFHDR init_h = { 48, LFLE, 1, 1, 48, 48, 1, 1, 0, 0, 0, 48 };   /* new: the first record will be number 1 */
+                ELFEOF e = eof_of(init_h);
+                if (!pwrite_all(fd, &e, sizeof e, 48) || tt_fd_sync(fd, true) != 0 ||
+                    !pwrite_all(fd, &init_h, sizeof init_h, 0) || tt_fd_sync(fd, false) != 0 ||
+                    tt_fd_close_error(fd) != 0 || sync_parent_dir(path) != 0) {
+                    (void)ftruncate_eintr(fd, 0);
+                    close();
+                    err = ERROR_ACCESS_DENIED;
+                    return false;
+                }
+                h = init_h;
                 if (log == "System" || log == "Application") {
                     /* Seed initial Windows startup records (System: incl. EVENT_EventlogStarted 0x80001775; Application: 1 startup record). */
                     typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
@@ -234,7 +264,7 @@ struct LogFile {
                 if (tt_flock_lock_ns_for(fd, LOCK_SH, 1000) != 0) { close(); err = ERROR_ACCESS_DENIED; return false; }
                 tt_nosuspend_leave();
                 if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)(1u << 30) ||
-                    stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
+                    lstat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
                 if (!pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
             }
             return true;
@@ -242,13 +272,17 @@ struct LogFile {
         err = ERROR_ACCESS_DENIED;
         return false;
     }
-    void close()
+    int close()
     {
+        int e = 0;
         if (fd >= 0) {
-            if (locked) { locked = false; tt_flock_close_ns(fd); }
-            else ::close(fd);
+            int r;
+            if (locked) { locked = false; r = tt_flock_close_ns(fd); }
+            else r = ::close(fd);
+            if (r != 0 && errno != EINTR) e = errno;
             fd = -1;
         }
+        return e;
     }
     ~LogFile() { close(); }
     /* the head of the record at off, if it is record num and lies inside the log */
@@ -285,17 +319,74 @@ struct LogFile {
         *off = at;
         return true;
     }
-    bool put_header(const ELFHDR &n)
+    /* Crash-safe atomic replacement (CRS-1): stage compacted/cleared log into an O_EXCL|O_NOFOLLOW temp,
+     * sync data + verify close, take LOCK_EX on the new inode before rename, sync parent dir, then swap fd. */
+    bool replace_atomic(const ELFHDR &n, DWORD old_start, DWORD live, const std::vector<uint8_t> *rec)
     {
+        std::string path = path_of(log);
+        static uint32_t tmp_seq = 0;
+        std::string tmp;
+        int tfd = -1;
+        for (int tries = 0; tries < 16; tries++) {
+            char sfx[48];
+            snprintf(sfx, sizeof sfx, ".tmp.%u.%llu.%u", (unsigned)getpid(),
+                     (unsigned long long)tt_monotonic_100ns(),
+                     (unsigned)__atomic_add_fetch(&tmp_seq, 1u, __ATOMIC_RELAXED));
+            tmp = path + sfx;
+            do { tfd = ::open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); } while (tfd < 0 && errno == EINTR);
+            if (tfd >= 0) break;
+            if (errno != EEXIST) return false;
+        }
+        if (tfd < 0) return false;
         ELFEOF e = eof_of(n);
-        return pwrite_all(fd, &e, sizeof e, n.EndOffset) && pwrite_all(fd, &n, sizeof n, 0);
+        bool ok = pwrite_all(tfd, &n, sizeof n, 0);
+        if (ok && live) {
+            uint8_t sbuf[4096];
+            size_t cap = live > sizeof sbuf ? std::min<size_t>(live, 262144u) : sizeof sbuf;
+            std::unique_ptr<uint8_t[]> hbuf(live > sizeof sbuf ? new (std::nothrow) uint8_t[cap] : nullptr);
+            uint8_t *buf = hbuf ? hbuf.get() : sbuf;
+            size_t bufsz = hbuf ? cap : sizeof sbuf;
+            for (DWORD d = 0; ok && d < live;) {
+                DWORD k = (live - d < bufsz) ? (live - d) : (DWORD)bufsz;
+                ok = pread_all(fd, buf, k, old_start + d) && pwrite_all(tfd, buf, k, 48 + d);
+                d += k;
+            }
+        }
+        if (ok && rec && !rec->empty())
+            ok = pwrite_all(tfd, rec->data(), rec->size(), 48 + live);
+        if (ok)
+            ok = pwrite_all(tfd, &e, sizeof e, n.EndOffset) &&
+                 tt_fd_sync(tfd, false) == 0 &&
+                 tt_fd_close_error(tfd) == 0;
+        if (!ok) {
+            ::close(tfd);
+            unlink(tmp.c_str());
+            return false;
+        }
+        if (tt_flock_lock_ns(tfd, LOCK_EX | LOCK_NB) != 0) {
+            ::close(tfd);
+            unlink(tmp.c_str());
+            return false;
+        }
+        if (rename(tmp.c_str(), path.c_str()) != 0) {
+            tt_flock_close_ns(tfd);
+            unlink(tmp.c_str());
+            return false;
+        }
+        int dsync = sync_parent_dir(path);
+        int old_fd = fd;
+        fd = tfd;
+        if (old_fd >= 0) {
+            if (locked) tt_flock_close_ns(old_fd);
+            else ::close(old_fd);
+        }
+        locked = true;
+        h = n;
+        return dsync == 0;
     }
     /* a record at the end. A log at its size limit loses its oldest records, as far as its retention allows
-     * (0 overwrite as needed, 0xFFFFFFFF never, else only records older than that many seconds); the space
-     * they leave at the front is reclaimed (the rest moved down) once it is a quarter of the limit. The new
-     * header is written last. A crash while records move down leaves the header on the old, overwritten
-     * oldest record: a writer finds its oldest record bad (ERROR_EVENTLOG_FILE_CORRUPT) and the caller puts the
-     * file aside as for a bad header, so the log never stays stuck. */
+     * (0 overwrite as needed, 0xFFFFFFFF never, else only records older than that many seconds); front reclaim
+     * stages via atomic temp+sync+rename, and normal appends sync record+EOF before updating the header (CRS-1). */
     DWORD append(std::vector<uint8_t> &rec, DWORD max, DWORD retention)
     {
         ELFHDR n = h;
@@ -314,28 +405,36 @@ struct LogFile {
             if (retention == 0xFFFFFFFF || (retention && now - r.TimeWritten < retention)) return ERROR_LOG_FILE_FULL_;
             n.StartOffset += (DWORD)old.size(); n.OldestRecordNumber++;
         }
-        if (n.StartOffset > 48 && (n.StartOffset - 48 > max / 4 || n.StartOffset == n.EndOffset)) {   /* reclaim the front */
-            DWORD live = n.EndOffset - n.StartOffset;
-            if (live) {
-                std::vector<uint8_t> buf(live < (1u << 20) ? live : (1u << 20));
-                for (DWORD d = 0; d < live;) {
-                    DWORD k = live - d < buf.size() ? live - d : (DWORD)buf.size();
-                    if (!pread_all(fd, buf.data(), k, n.StartOffset + d) || !pwrite_all(fd, buf.data(), k, 48 + d)) return ERROR_LOG_FILE_FULL_;
-                    d += k;
-                }
-            }
-            n.StartOffset = 48; n.EndOffset = 48 + live;
-        }
+        bool reclaim = n.StartOffset > 48 && (n.StartOffset - 48 > max / 4 || n.StartOffset == n.EndOffset);
         EVREC r; memcpy(&r, rec.data(), sizeof r);
         r.RecordNumber = n.CurrentRecordNumber;
         memcpy(rec.data(), &r, sizeof r);
-        DWORD at = n.EndOffset;
-        n.EndOffset += need;
         n.CurrentRecordNumber++;
         n.MaxSize = max; n.Retention = retention;
-        if (!pwrite_all(fd, rec.data(), rec.size(), at) || !put_header(n)) return ERROR_LOG_FILE_FULL_;
-        int tr;
-        do { tr = ftruncate(fd, (off_t)n.EndOffset + (off_t)sizeof(ELFEOF)); } while (tr < 0 && errno == EINTR);   /* (the space reclaimed) */
+        if (reclaim) {
+            DWORD old_start = n.StartOffset;
+            DWORD live = n.EndOffset - n.StartOffset;
+            n.StartOffset = 48;
+            n.EndOffset = 48 + live + need;
+            return replace_atomic(n, old_start, live, &rec) ? 0 : ERROR_LOG_FILE_FULL_;
+        }
+        DWORD at = n.EndOffset;
+        n.EndOffset += need;
+        ELFEOF e = eof_of(n);
+        if (!pwrite_all(fd, rec.data(), rec.size(), at) ||
+            !pwrite_all(fd, &e, sizeof e, n.EndOffset) ||
+            tt_fd_sync(fd, true) != 0) {
+            ELFEOF old_eof = eof_of(h);
+            (void)pwrite_all(fd, &old_eof, sizeof old_eof, h.EndOffset);
+            (void)ftruncate_eintr(fd, (off_t)h.EndOffset + (off_t)sizeof(ELFEOF));
+            (void)tt_fd_sync(fd, false);
+            return ERROR_LOG_FILE_FULL_;
+        }
+        if (!pwrite_all(fd, &n, sizeof n, 0) ||
+            ftruncate_eintr(fd, (off_t)n.EndOffset + (off_t)sizeof(ELFEOF)) != 0 ||
+            tt_fd_sync(fd, false) != 0 ||
+            tt_fd_close_error(fd) != 0)
+            return ERROR_LOG_FILE_FULL_;
         h = n;
         return 0;
     }
@@ -429,6 +528,7 @@ struct Use {
 };
 HANDLE open_handle(const char16_t *server, const char16_t *name)
 {
+    tt::KeepErrno keep_errno;
     size_t nlen = 0;
     if (!name || !tt_safe_cwcsnlen((const WCHAR *)name, 1u << 20, &nlen) || nlen == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -448,7 +548,7 @@ HANDLE open_handle(const char16_t *server, const char16_t *name)
     e->log = log_of(e->source);
     log_limits(e->log, &e->max, &e->retention);
     int fd;
-    do { fd = ::open(path_of(e->log).c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0600); } while (fd < 0 && errno == EINTR);   /* (the store must be writable) */
+    do { fd = ::open(path_of(e->log).c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, 0600); } while (fd < 0 && errno == EINTR);   /* (the store must be writable) */
     if (fd < 0) { delete e; tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { ::close(fd); delete e; tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
@@ -464,7 +564,7 @@ HANDLE open_handle(const char16_t *server, const char16_t *name)
             if (ldir) {
                 mkdir(ldir, 0755);
                 int efd;
-                do { efd = ::open((std::string(ldir) + "/" + safe + ".evtx").c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0644); } while (efd < 0 && errno == EINTR);
+                do { efd = ::open((std::string(ldir) + "/" + safe + ".evtx").c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW, 0644); } while (efd < 0 && errno == EINTR);
                 if (efd >= 0) ::close(efd);
                 free(ldir);
             }
@@ -489,6 +589,7 @@ BOOL close_handle(HANDLE h)
 }
 BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std::vector<std::u16string> &strs, DWORD dlen, const void *data)
 {
+    tt::KeepErrno keep_errno;
     Use u(h);
     EvHandle *e = u.e;
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -530,6 +631,7 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
         if (f.set_aside() && f.open(e->log, true, true)) err = f.append(rec, e->max, e->retention);
         else err = f.err ? f.err : (DWORD)ERROR_EVENTLOG_FILE_CORRUPT_;
     }
+    if (!err && f.close() != 0) err = ERROR_LOG_FILE_FULL_;
     if (err) { tt_set_last_error(err); return FALSE; }
     std::vector<tt_object *> to_signal;
     {
@@ -552,6 +654,7 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
  * only the records read are read from the file */
 BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD *read, DWORD *needed, bool ansi)
 {
+    tt::KeepErrno keep_errno;
     /* Win11 26100 checks the handle first, then the flags and pointers (Wine's tests expect XP's reverse order) */
     Use u(h);
     EvHandle *e = u.e;
@@ -709,6 +812,7 @@ static WINAPI BOOL tt_ReadEventLogA(HANDLE h, DWORD flags, DWORD off, void *buf,
 /* the handle first, then the pointer (Win11 26100; Wine's tests expect XP's reverse order) */
 static BOOL counts(HANDLE h, DWORD *out, bool oldest)
 {
+    tt::KeepErrno keep_errno;
     Use u(h);
     if (!u.e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!out || !tt_mem_writable(out, sizeof(*out))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -757,6 +861,7 @@ static BOOL write_backup_file(const LogFile &f, const char16_t *backup)
  * replaced (ERROR_ALREADY_EXISTS) */
 static BOOL clear_log(HANDLE h, const char16_t *backup)
 {
+    tt::KeepErrno keep_errno;
     Use u(h);
     EvHandle *e = u.e;
     if (!e || e->is_backup) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -775,10 +880,7 @@ static BOOL clear_log(HANDLE h, const char16_t *backup)
     ELFHDR n = f.h;
     n.StartOffset = n.EndOffset = 48;
     n.OldestRecordNumber = n.CurrentRecordNumber;   /* numbers go on, as on Vista and later */
-    int tr = 0;
-    if (!f.put_header(n)) tr = -1;
-    else { do { tr = ftruncate(f.fd, 48 + sizeof(ELFEOF)); } while (tr < 0 && errno == EINTR); }
-    if (tr != 0) { tt_set_last_error(29); return FALSE; }
+    if (!f.replace_atomic(n, 48, 0, nullptr) || f.close() != 0) { tt_set_last_error(29); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_ClearEventLogW(HANDLE h, const WCHAR *backup) { return clear_log(h, (const char16_t *)backup); }
@@ -797,6 +899,7 @@ static WINAPI BOOL tt_ClearEventLogA(HANDLE h, const char *backup)
 
 static BOOL backup_log(HANDLE h, const char16_t *backup)
 {
+    tt::KeepErrno keep_errno;
     Use u(h);
     EvHandle *e = u.e;
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -825,6 +928,7 @@ static WINAPI BOOL tt_BackupEventLogA(HANDLE h, const char *backup)
 
 static HANDLE open_backup_handle(const char16_t *server, const char16_t *file)
 {
+    tt::KeepErrno keep_errno;
     size_t flen = 0;
     if (!file || !tt_safe_cwcsnlen((const WCHAR *)file, 32768, &flen)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -879,6 +983,7 @@ static WINAPI HANDLE tt_OpenBackupEventLogA(const char *server, const char *file
 
 static WINAPI BOOL tt_GetEventLogInformation(HANDLE h, DWORD level, void *buf, DWORD size, DWORD *needed)
 {
+    tt::KeepErrno keep_errno;
     /* the handle before the level (Win11 26100; Wine's tests expect XP's reverse order) */
     Use u(h);
     EvHandle *e = u.e;

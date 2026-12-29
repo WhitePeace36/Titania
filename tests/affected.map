@@ -21476,3 +21476,17 @@ src/msvcirt.cpp                       ^test_h40_p2_crt_lock_1440\b
 src/ntdll_crt.cpp                     ^test_h40_p2_crt_lock_1440\b
 src/util/lock_for.h                   ^test_h40_p2_crt_lock_1440\b
 tests/test_h40_p2_crt_lock_1440.c     ^test_h40_p2_crt_lock_1440\b
+
+# test_h34_p1_cio_evt_net_1440: Bug Hunt 34 P1/P2 (eventlog CRS-1/O_NOFOLLOW + EINTR wake signal/drain)
+src/eventlog.cpp                      ^test_h34_p1_cio_evt_net_1440\b
+src/http.cpp                          ^test_h34_p1_cio_evt_net_1440\b
+src/webservices_channel.cpp           ^test_h34_p1_cio_evt_net_1440\b
+src/orpc.cpp                          ^test_h34_p1_cio_evt_net_1440\b
+src/trayicon.cpp                      ^test_h34_p1_cio_evt_net_1440\b
+src/dirwatch.cpp                      ^test_h34_p1_cio_evt_net_1440\b
+src/wayland.cpp                       ^test_h34_p1_cio_evt_net_1440\b
+src/wayland_internal.h                ^test_h34_p1_cio_evt_net_1440\b
+src/devenum.cpp                       ^test_h34_p1_cio_evt_net_1440\b
+src/user32_rawpads.cpp                ^test_h34_p1_cio_evt_net_1440\b
+src/user32_xproc.cpp                  ^test_h34_p1_cio_evt_net_1440\b
+tests/test_h34_p1_cio_evt_net_1440.c  ^test_h34_p1_cio_evt_net_1440\b

@@ -2859,7 +2859,7 @@ long tt_ws_recv_some(tt_ws_conn *c, void *p, size_t n)
 void tt_ws_cancel(tt_ws_conn *c)
 {
     c->cancelled = true;
-    if (c->wake >= 0) { uint64_t one = 1; ssize_t w = write(c->wake, &one, sizeof one); (void)w; }
+    if (c->wake >= 0) { uint64_t one = 1; ssize_t w; do { w = write(c->wake, &one, sizeof one); } while (w < 0 && errno == EINTR); (void)w; }
     pthread_mutex_lock(&c->send_mu);
     c->send_cancelled = true;
     pthread_cond_broadcast(&c->send_cv);

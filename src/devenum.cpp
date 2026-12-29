@@ -8675,7 +8675,9 @@ WINAPI DWORD watcher(void *)
         if (poll(w, 4, -1) < 0) { if (errno == EINTR) continue; break; }
         bool pads = false, mounts = false;
         if (w[1].revents & POLLIN) {   /* tt_devenum_kick */
-            uint64_t v; if (read(kfd, &v, 8) != 8) {}
+            uint64_t v; ssize_t r;
+            do { r = read(kfd, &v, sizeof v); } while (r < 0 && errno == EINTR);
+            (void)r;
             pads = __atomic_exchange_n(&pads_kick, false, __ATOMIC_ACQ_REL);
             if (!pads) rescan_and_notify();   /* monitors changed */
         }

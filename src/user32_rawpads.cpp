@@ -273,7 +273,7 @@ static void *reader(void *arg)
             if (p->fd >= 0) { who.push_back(p); pf.push_back({ p->fd, POLLIN, 0 }); }
         }
         for (bool same = true; same && tt_poll_eintr(pf.data(), pf.size(), coming ? 10 : -1) > 0; ) {
-            if (pf[0].revents) { uint64_t v; (void)!read(wake, &v, sizeof v); same = false; }
+            if (pf[0].revents) { uint64_t v; ssize_t r; do { r = read(wake, &v, sizeof v); } while (r < 0 && errno == EINTR); (void)r; same = false; }
             for (size_t i = 0; i < who.size(); i++) {
                 raw_pad &p = *who[i];
                 if (!pf[i + 1].revents) continue;

@@ -222,6 +222,22 @@ static std::map<tt_object *, tt_dirwatch *> notify_handles;   /* FindFirstChange
 static uint32_t notify_count = 0;
 static uint64_t next_id = 1;
 static int ep = -1, wake_fd = -1;   /* wake_fd: there is something in pending (epoll data 0) */
+static void wake_signal()
+{
+    if (wake_fd < 0) return;
+    uint64_t one = 1;
+    ssize_t r;
+    do { r = write(wake_fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
+    (void)r;
+}
+static void wake_drain()
+{
+    if (wake_fd < 0) return;
+    uint64_t v;
+    ssize_t r;
+    do { r = read(wake_fd, &v, sizeof v); } while (r < 0 && errno == EINTR);
+    (void)r;
+}
 static std::map<uint64_t, dw_ino *> inos;   /* by id, out of next_id like the watches' */
 static std::set<uint64_t> pending;          /* watches with events that another thread has read, or left to the watcher */
 static void scanner_start_locked();
@@ -301,7 +317,7 @@ static void read_instance_locked(dw_ino *n, const tt_dirwatch *reader, char *buf
             if (e->mask & IN_IGNORED) n->subs.erase(s);
         }
     }
-    if (others && reader) eventfd_write(wake_fd, 1);   /* (no reader: the watcher, who takes pending next) */
+    if (others && reader) wake_signal();   /* (no reader: the watcher, who takes pending next) */
 }
 static void read_events_locked(tt_dirwatch *w, char *buf, size_t bufsz) { read_instance_locked(w->ino, w, buf, bufsz); }
 static void blind_locked(tt_dirwatch *w)
@@ -1204,7 +1220,7 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush, 
             if (lister) w->behind = w->found > LATER;
             if (!w->to_list.empty() || !w->to_watch.empty() || !w->held.empty()) {
                 if (lister) more = true;
-                else if (!more) { pending.insert(id); eventfd_write(wake_fd, 1); }
+                else if (!more) { pending.insert(id); wake_signal(); }
             }
         }
         pthread_mutex_unlock(&dw_lock);
@@ -1312,8 +1328,7 @@ static void *watcher(void *)
         std::set<uint64_t> ids;
         pthread_mutex_lock(&dw_lock);
         for (int i = 0; i < n; i++) {
-            eventfd_t v;
-            if (!evs[i].data.u64) { eventfd_read(wake_fd, &v); continue; }
+            if (!evs[i].data.u64) { wake_drain(); continue; }
             auto it = inos.find(evs[i].data.u64);
             if (it == inos.end()) continue;
             const auto &users = it->second->users;
@@ -1495,7 +1510,7 @@ static void watch_register_locked(tt_dirwatch *w)
         epoll_event e = {}; e.events = EPOLLIN; e.data.u64 = w->ino->id;
         w->ino->polled = !epoll_ctl(ep, EPOLL_CTL_ADD, w->ino->fd, &e);
     }
-    if (!w->held.empty()) { pending.insert(w->id); eventfd_write(wake_fd, 1); }   /* read by others meanwhile */
+    if (!w->held.empty()) { pending.insert(w->id); wake_signal(); }   /* read by others meanwhile */
     if (w->blind) scanner_start_locked();
 }
 /* How a request ends that no change ended: with 995, but after the last CloseHandle (o->handles is 0 by then) with success

@@ -385,6 +385,8 @@ __thread bool tt_com_call_impersonating;   /* CoImpersonateClient in that call (
 extern __thread bool tt_scm_system;   /* services.cpp: the SCM acts for RPCSS (service_class_object) */
 namespace {
 void apt_free(Apt *a);
+void efd_signal(int fd) { if (fd < 0) return; uint64_t one = 1; ssize_t r; do { r = write(fd, &one, sizeof one); } while (r < 0 && errno == EINTR); (void)r; }
+void efd_drain(int fd) { if (fd < 0) return; uint64_t v; ssize_t r; do { r = read(fd, &v, sizeof v); } while (r < 0 && errno == EINTR); (void)r; }
 
 /* runs the queued jobs: all of them (an rpc() wait: Windows' modal loop) or, for a WM_ORPC, those queued
  * up to and including its own. Each call is a posted message as on Windows, in order with the thread's
@@ -392,7 +394,7 @@ void apt_free(Apt *a);
  * the callee had posted ran before that message) */
 void drain(Apt *a, bool all, WPARAM upto = 0)
 {
-    if (all) { uint64_t v; (void)!read(a->efd, &v, sizeof v); }
+    if (all) efd_drain(a->efd);
     tt::UnwindUndo waits_undo(a, [](void *p) { Apt *ap = (Apt *)p; if (!--ap->waits && ap->free_pending) apt_free(ap); });
     a->waits++;   /* a job may end this apartment (its last window goes, CoUninitialize): it is freed below, not under us */
     for (;;) {
@@ -541,7 +543,7 @@ bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
         dead = a->dead;
         if (!dead) { j->seq = ++a->seq; a->q.push_back(j); seq = j->seq; }
     }
-    if (!dead) { uint64_t one = 1; (void)!write(a->efd, &one, sizeof one); post(a->hwnd, WM_ORPC, seq, 0); }
+    if (!dead) { efd_signal(a->efd); post(a->hwnd, WM_ORPC, seq, 0); }
     else j->unref();
     apt_leave(a);
     return !dead;
@@ -565,7 +567,7 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
         if (!dead) { j->seq = ++a->seq; a->q.push_back(j); seq = j->seq; }
     }
     if (!dead) {
-        uint64_t one = 1; (void)!write(a->efd, &one, sizeof one);
+        efd_signal(a->efd);
         post(a->hwnd, WM_ORPC, seq, 0);
     }
     apt_leave(a);
@@ -858,7 +860,7 @@ void watch_client(DWORD pid)
         if (fd >= 0) {
             fcntl(fd, F_SETFD, FD_CLOEXEC);
             watches.push_back({ pid, fd });
-            uint64_t one = 1; (void)!write(wake_fd, &one, sizeof one);
+            efd_signal(wake_fd);
             return;
         }
         if (errno != ESRCH) return;
@@ -891,7 +893,7 @@ DWORD WINAPI listener_thread(void *)
         int r;
         { tt_known_wait known; r = poll(pf.data(), pf.size(), -1); }
         if (r < 0) { if (errno == EINTR) continue; return 0; }
-        if (pf[1].revents) { uint64_t v; (void)!read(wake_fd, &v, sizeof v); }
+        if (pf[1].revents) efd_drain(wake_fd);
         for (size_t i = 2; i < pf.size(); i++) {
             if (!pf[i].revents) continue;
             DWORD pid = pids[i - 2];

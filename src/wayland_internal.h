@@ -523,7 +523,8 @@ static inline void wl_wake_event_thread(void)
     int fd = __atomic_load_n(&wl.wake_fd, __ATOMIC_ACQUIRE);
     if (fd >= 0) {
         uint64_t one = 1;
-        ssize_t r = write(fd, &one, sizeof one);
+        ssize_t r;
+        do { r = write(fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
         (void)r;
     }
 }

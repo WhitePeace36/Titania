@@ -150,7 +150,7 @@ static bool xm_wait_reply_poll(int fd, struct tt_msgq *mq, UINT timeout, tt_xm_h
         pollfd p[2] = { { fd, POLLIN, 0 }, { mq ? mq->xwait_fd1 - 1 : -1, POLLIN, 0 } };
         int k = poll(p, mq ? 2 : 1, to);
         if (k < 0 && errno != EINTR) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
-        if (k > 0 && (p[1].revents & POLLIN)) { uint64_t v; ssize_t r = read(mq->xwait_fd1 - 1, &v, sizeof v); (void)r; }
+        if (k > 0 && (p[1].revents & POLLIN)) { uint64_t v; ssize_t r; do { r = read(mq->xwait_fd1 - 1, &v, sizeof v); } while (r < 0 && errno == EINTR); (void)r; }
         if (k > 0 && p[0].revents) {
             bool ok = tt_xm_read(fd, rep, out);
             if (!ok) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);   /* the owner ended meanwhile */
@@ -1797,7 +1797,7 @@ static void *xwatch_thread(void *)
         for (const xwatch &x : snap) p.push_back(pollfd{ x.fd, POLLIN, 0 });
         int k = poll(p.data(), (nfds_t)p.size(), -1);
         if (k < 0) { if (errno == EINTR) continue; return NULL; }
-        if (p[0].revents) { uint64_t v; ssize_t r = read(xwatch_efd, &v, sizeof v); (void)r; }
+        if (p[0].revents) { uint64_t v; ssize_t r; do { r = read(xwatch_efd, &v, sizeof v); } while (r < 0 && errno == EINTR); (void)r; }
         bool parents = false;
         for (size_t i = 1; i < p.size(); i++) {
             if (!p[i].revents) continue;

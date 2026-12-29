@@ -2493,7 +2493,7 @@ static void channel_wake_locked(WS_CHANNEL *ch) {
     ch->aborted = true;
     ch->ends++;
     if (ch->pipeWakeEvent && ws_k32().SetEvent) ws_k32().SetEvent(ch->pipeWakeEvent);
-    if (ch->wakeFd >= 0) { uint64_t one = 1; ssize_t r = write(ch->wakeFd, &one, sizeof(one)); (void)r; }
+    if (ch->wakeFd >= 0) { uint64_t one = 1; ssize_t r; do { r = write(ch->wakeFd, &one, sizeof(one)); } while (r < 0 && errno == EINTR); (void)r; }
     else channel_shutdown_socket_locked(ch);
     if (ch->connectFd >= 0) shutdown(ch->connectFd, SHUT_RDWR);
     pthread_cond_broadcast(&ch->cond);
@@ -5608,10 +5608,21 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
 static void listener_wake(WS_LISTENER *l) {
     if (l->wakePipe[1] >= 0) {
         BYTE b = 1;
-        ssize_t r = write(l->wakePipe[1], &b, 1);
+        ssize_t r;
+        do { r = write(l->wakePipe[1], &b, 1); } while (r < 0 && errno == EINTR);
         (void)r;
     }
     if (l->pipeWakeEvent && ws_k32().SetEvent) ws_k32().SetEvent(l->pipeWakeEvent);
+}
+
+static void listener_drain_wake_pipe(WS_LISTENER *l) {
+    if (l->wakePipe[0] < 0) return;
+    BYTE drain[32];
+    for (;;) {
+        ssize_t r = read(l->wakePipe[0], drain, sizeof(drain));
+        if (r > 0 || (r < 0 && errno == EINTR)) continue;
+        break;
+    }
 }
 
 static void listener_wait_idle_locked(WS_LISTENER *l) {
@@ -5747,8 +5758,7 @@ HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
             return WS_E_ADDRESS_NOT_AVAILABLE;
         }
         pthread_mutex_lock(&listener->lock);
-        BYTE drain[32];
-        while (listener->wakePipe[0] >= 0 && read(listener->wakePipe[0], drain, sizeof(drain)) > 0) {}
+        listener_drain_wake_pipe(listener);
         if (listener->pipeWakeEvent) k.CloseHandle(listener->pipeWakeEvent);
         if (listener->pipeFirst) k.CloseHandle(listener->pipeFirst);
         listener->pipeName = std::move(pname);
@@ -5794,8 +5804,7 @@ HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
     }
 
     pthread_mutex_lock(&listener->lock);
-    BYTE drain[32];
-    while (listener->wakePipe[0] >= 0 && read(listener->wakePipe[0], drain, sizeof(drain)) > 0) {}
+    listener_drain_wake_pipe(listener);
     listener->closing = false;
     listener->listenFd = fd;
     listener->state = WS_LISTENER_STATE_OPEN;
@@ -5866,8 +5875,7 @@ HRESULT WINAPI WsResetListener(WS_LISTENER *listener, WS_ERROR *error) {
     if (listener->pipeWakeEvent && ws_k32().ResetEvent) ws_k32().ResetEvent(listener->pipeWakeEvent);
     listener->pipeName.clear();
     /* Drain wake pipe */
-    BYTE drain[32];
-    while (listener->wakePipe[0] >= 0 && read(listener->wakePipe[0], drain, sizeof(drain)) > 0) {}
+    listener_drain_wake_pipe(listener);
     listener->closing = false;
     listener->state = WS_LISTENER_STATE_CREATED;
     pthread_mutex_unlock(&listener->lock);
