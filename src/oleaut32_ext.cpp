@@ -1432,7 +1432,7 @@ struct FontPoint final : IConnectionPoint_ {
     std::map<DWORD, SinkRef> sinks;
     DWORD next = 0;
     ~FontPoint() = default;
-    std::vector<tt::IUnknown *> snapshot();   /* referenced */
+    void snapshot(std::vector<tt::IUnknown *> &out);   /* appends referenced sinks */
     HRESULT WINAPI QueryInterface(const GUID &id, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
@@ -1751,31 +1751,58 @@ struct OleFontImpl final : IFont_ {
     HRESULT WINAPI SetHdc(HANDLE hDC) override { (void)hDC; return S_OK; }
 };
 
-std::vector<tt::IUnknown *> FontPoint::snapshot()
+static void font_drain_sink_boxes(void *p)
 {
-    tt::CallRefs refs;
-    std::vector<SinkBox *> boxes;
+    auto *v = static_cast<std::vector<FontPoint::SinkBox *> *>(p);
+    if (!v || tt_unwind_ending) return;
+    tt::UnwindUndo retry(v, font_drain_sink_boxes);
+    while (!v->empty()) {
+        FontPoint::SinkBox *b = v->back();
+        v->pop_back();
+        if (b) b->unpin();
+    }
+    retry.end();
+}
+static void font_drain_sinks(void *p)
+{
+    auto *v = static_cast<std::vector<tt::IUnknown *> *>(p);
+    if (!v || tt_unwind_ending) return;
+    tt::UnwindUndo retry(v, font_drain_sinks);
+    while (!v->empty()) {
+        tt::IUnknown *u = v->back();
+        v->pop_back();
+        if (u) tt::com_release_safe(u);
+    }
+    retry.end();
+}
+void FontPoint::snapshot(std::vector<tt::IUnknown *> &out)
+{
+    tt::BoxVec<SinkBox *> boxes;
+    if (!boxes.v) return;
+    tt::UnwindUndo boxes_drain(boxes.v, font_drain_sink_boxes);
     {
         tt::ScopedLock l(o->lock);
-        boxes.reserve(sinks.size());
+        if (!tt::try_vec_grow(*boxes.v, sinks.size())) return;
         for (const auto &s : sinks) {
             SinkBox *b = s.second.node();
+            if (!b) continue;
             b->pin();
-            boxes.push_back(b);
+            boxes.v->push_back(b);
         }
     }
-    for (SinkBox *b : boxes) refs.hold(b, [](void *p) { static_cast<SinkBox *>(p)->unpin(); });
-    std::vector<tt::IUnknown *> v;
-    v.reserve(boxes.size());
-    for (SinkBox *b : boxes) {
-        if (tt::com_addref_safe(b->ptr)) {
-            v.push_back(b->ptr);
-            refs.hold(b->ptr, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    size_t out_total = 0;
+    if (tt::checked_add(out.size(), boxes.v->size(), &out_total) && tt::try_vec_grow(out, out_total)) {
+        for (size_t i = 0; i < boxes.v->size(); i++) {
+            SinkBox *b = (*boxes.v)[i];
+            if (b && tt::com_addref_safe(b->ptr)) out.push_back(b->ptr);
         }
     }
-    for (SinkBox *b : boxes) refs.undo(b);
-    for (tt::IUnknown *u : v) refs.give(u);
-    return v;
+    while (!boxes.v->empty()) {
+        SinkBox *b = boxes.v->back();
+        boxes.v->pop_back();
+        if (b) b->unpin();
+    }
+    boxes_drain.end();
 }
 HRESULT WINAPI FontPoint::QueryInterface(const GUID &id, void **out)
 {
@@ -1967,29 +1994,49 @@ void OleFontImpl::changed(LONG dispid)
 {
     static const char16_t *const names[] = { u"Name", nullptr, u"Size", u"Bold", u"Italic", u"Underline", u"Strikethrough", u"Weight", u"Charset" };
     static const GUID null_iid = {};
-    AddRef();   /* a sink may drop the program's last reference */
-    tt::CallRefs refs;
-    refs.hold(this, [](void *p) { static_cast<OleFontImpl *>(p)->Release(); });
-    auto evs = points.events.snapshot();
-    for (tt::IUnknown *u : evs) refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-    for (tt::IUnknown *u : evs) {   /* FontChanged(PropertyName) */
-        VARIANT arg; tt_VariantInit(&arg);
-        arg.vt = VT_BSTR;
-        arg.bstrVal = tt_SysAllocString((const WCHAR *)names[dispid]);
-        if (arg.bstrVal) refs.hold(arg.bstrVal, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
-        DISPPARAMS dp = { &arg, nullptr, 1, 0 };
-        if (tt_probe_com_iface(u, 7, true)) {
-            tt::AppCall app;
-            ((IDispatch *)u)->Invoke(9 /* DISPID_FONT_CHANGED */, null_iid, 0, 1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
+    if (dispid < 0 || (size_t)dispid >= sizeof(names) / sizeof(names[0])) return;
+    tt::SelfPin<IFont_> self_pin(this);   /* a sink may drop the program's last reference */
+    {
+        tt::BoxVec<tt::IUnknown *> evs;
+        if (evs.v) {
+            tt::UnwindUndo evs_drain(evs.v, font_drain_sinks);
+            points.events.snapshot(*evs.v);
+            std::reverse(evs.v->begin(), evs.v->end());
+            while (!evs.v->empty()) {   /* FontChanged(PropertyName) */
+                tt::IUnknown *u = evs.v->back();
+                if (!u) { evs.v->pop_back(); continue; }
+                VARIANT arg; tt_VariantInit(&arg);
+                arg.vt = VT_BSTR;
+                arg.bstrVal = names[dispid] ? tt_SysAllocString((const WCHAR *)names[dispid]) : nullptr;
+                tt::UnwindUndo bstr_u(arg.bstrVal, [](void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); });
+                DISPPARAMS dp = { &arg, nullptr, 1, 0 };
+                if (tt_probe_com_iface(u, 7, true)) {
+                    tt::AppCall app;
+                    ((IDispatch *)u)->Invoke(9 /* DISPID_FONT_CHANGED */, null_iid, 0, 1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
+                }
+                bstr_u.end();
+                if (arg.bstrVal) tt_SysFreeString(arg.bstrVal);
+                evs.v->pop_back();
+                tt::com_release_safe(u);
+            }
+            evs_drain.end();
         }
-        if (arg.bstrVal) refs.undo(arg.bstrVal);
-        refs.undo(u);
     }
-    auto nots = points.notify.snapshot();
-    for (tt::IUnknown *u : nots) refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-    for (tt::IUnknown *u : nots) {
-        if (tt_probe_com_iface(u, 4, true)) { tt::AppCall app; ((IPropertyNotifySink_ *)u)->OnChanged(dispid); }
-        refs.undo(u);
+    {
+        tt::BoxVec<tt::IUnknown *> nots;
+        if (nots.v) {
+            tt::UnwindUndo nots_drain(nots.v, font_drain_sinks);
+            points.notify.snapshot(*nots.v);
+            std::reverse(nots.v->begin(), nots.v->end());
+            while (!nots.v->empty()) {
+                tt::IUnknown *u = nots.v->back();
+                if (!u) { nots.v->pop_back(); continue; }
+                if (tt_probe_com_iface(u, 4, true)) { tt::AppCall app; ((IPropertyNotifySink_ *)u)->OnChanged(dispid); }
+                nots.v->pop_back();
+                tt::com_release_safe(u);
+            }
+            nots_drain.end();
+        }
     }
 }
 HRESULT WINAPI OleFontDispTearOff::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
@@ -5107,34 +5154,36 @@ ULONG WINAPI CreateTypeInfoView::Release() { return parent->Release(); }
     }
     case VT_USERDEFINED: {
         static __thread int alias_depth = 0;
-        tt_undo_left();
-        if (view && alias_depth < 16) {
-            int saved_depth = 0;
-            tt::UnwindUndo depth_undo(
-                [&] { return (void *)(uintptr_t)(saved_depth = alias_depth); },
-                [](void *p) { alias_depth = (int)(uintptr_t)p; });
-            struct AliasDepthGuard {
-                int &d; int saved; tt::UnwindUndo &u;
-                AliasDepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { d++; }
-                ~AliasDepthGuard() { u.back(); d = saved; }
-            } dg(alias_depth, saved_depth, depth_undo);
-            ITypeInfo *ref = nullptr;
-            if (view->GetRefTypeInfo(td.hreftype, &ref) >= 0 && ref) {
-                tt::UnwindUndo ref_undo(static_cast<void *>(ref), [](void *p) { tt::com_release_safe(static_cast<ITypeInfo *>(p)); });
-                if (tt_probe_com_slots(ref, { 3, 19 })) {
-                    TYPEATTR *ra = nullptr;
-                    HRESULT ghr;
-                    { tt::AppCall app; ghr = ref->GetTypeAttr(&ra); }
-                    if (ghr >= 0 && ra) {
-                        if (tt_mem_readable(ra, sizeof(TYPEATTR))) {
-                            *out_size = ra->cbSizeInstance;
-                            *out_align = ra->cbAlignment;
+        if (view) {
+            tt_undo_left();
+            if (alias_depth < 16) {
+                int saved_depth = 0;
+                tt::UnwindUndo depth_undo(
+                    [&] { return (void *)(uintptr_t)(saved_depth = alias_depth); },
+                    [](void *p) { alias_depth = (int)(uintptr_t)p; });
+                struct AliasDepthGuard {
+                    int &d; int saved; tt::UnwindUndo &u;
+                    AliasDepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { d++; }
+                    ~AliasDepthGuard() { u.back(); d = saved; }
+                } dg(alias_depth, saved_depth, depth_undo);
+                ITypeInfo *ref = nullptr;
+                if (view->GetRefTypeInfo(td.hreftype, &ref) >= 0 && ref) {
+                    tt::UnwindUndo ref_undo(static_cast<void *>(ref), [](void *p) { tt::com_release_safe(static_cast<ITypeInfo *>(p)); });
+                    if (tt_probe_com_slots(ref, { 3, 19 })) {
+                        TYPEATTR *ra = nullptr;
+                        HRESULT ghr;
+                        { tt::AppCall app; ghr = ref->GetTypeAttr(&ra); }
+                        if (ghr >= 0 && ra) {
+                            if (tt_mem_readable(ra, sizeof(TYPEATTR))) {
+                                *out_size = ra->cbSizeInstance;
+                                *out_align = ra->cbAlignment;
+                            }
+                            { tt::AppCall app; ref->ReleaseTypeAttr(ra); }
                         }
-                        { tt::AppCall app; ref->ReleaseTypeAttr(ra); }
                     }
+                    ref_undo.end();
+                    tt::com_release_safe(ref);
                 }
-                ref_undo.end();
-                tt::com_release_safe(ref);
             }
         }
         break;

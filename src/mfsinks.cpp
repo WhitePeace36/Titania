@@ -2656,12 +2656,12 @@ public:
             int64_t wait_ns = 0;
             bool stop = false, paused = false;
             {
-                tt::UnwindLock l(lock_);
+                tt::ScopedLock l(lock_);
                 if (shut_down_ || !client_ || !render_ || !p || gen_ != render_gen_) { stop = true; }
                 else if (ts_state_ == MFCLOCK_STATE_PAUSED) { paused = true; }
                 else {
-                    if (!bpf) { bpf = in_bits_ / 8 * channels_; frames = len / bpf; }
-                    else if (bpf != in_bits_ / 8 * channels_) { stop = true; }
+                    if (!bpf) { bpf = (in_bits_ / 8) * channels_; frames = bpf ? len / bpf : 0; }
+                    else if (bpf != (in_bits_ / 8) * channels_) { stop = true; }
                     if (!stop) {
                         UINT32 pad = 0;
                         HRESULT hr = client_->GetCurrentPadding(&pad);
@@ -2676,29 +2676,46 @@ public:
                             if (n && render_->GetBuffer(n, &dst) < 0) { stop = true; }
                             else {
                                 if (n) {
-                                    tt::UnwindUndo rel_undo(render_, [](void *r) { static_cast<tt_wasapi::IAudioRenderClient *>(r)->ReleaseBuffer(0, 0); });
+                                    /* Peek guest sample bytes without AppCall so tt_nosuspend stays intact across lock_ and GetBuffer/ReleaseBuffer. */
+                                    alignas(16) uint8_t raw[4096];
+                                    const UINT chunk_frames = std::max<UINT>(1u, (UINT)(sizeof(raw) / bpf));
                                     float *o = (float *)dst;
-                                    {
-                                        tt::AppCall app;   /* reads the program's buffer */
-                                        for (UINT i = 0; i < n; i++)
-                                            for (UINT c = 0; c < channels_; c++) {
-                                                size_t k = (size_t)(done + i) * channels_ + c;
-                                                float v = in_float_ ? ((float *)p)[k] : ((int16_t *)p)[k] / 32768.0f;
-                                                o[(size_t)i * channels_ + c] = v * chan_[c];
-                                            }
+                                    bool copy_ok = true;
+                                    for (UINT off = 0; off < n; ) {
+                                        const UINT take = std::min(n - off, chunk_frames);
+                                        if (!tt_probe_peek_copy(raw, p + (size_t)(done + off) * bpf, (size_t)take * bpf)) {
+                                            copy_ok = false;
+                                            break;
+                                        }
+                                        if (in_float_) {
+                                            const float *srcf = (const float *)raw;
+                                            for (UINT i = 0; i < take; i++)
+                                                for (UINT c = 0; c < channels_; c++)
+                                                    o[(size_t)(off + i) * channels_ + c] = srcf[(size_t)i * channels_ + c] * chan_[c];
+                                        } else {
+                                            const int16_t *srcs = (const int16_t *)raw;
+                                            for (UINT i = 0; i < take; i++)
+                                                for (UINT c = 0; c < channels_; c++)
+                                                    o[(size_t)(off + i) * channels_ + c] = (srcs[(size_t)i * channels_ + c] / 32768.0f) * chan_[c];
+                                        }
+                                        off += take;
                                     }
-                                    rel_undo.end();
-                                    render_->ReleaseBuffer(n, 0);
-                                    aud_written_ += n;
-                                    if (!playing_) { client_->Start(); playing_ = true; }
-                                    done += n;
-                                    end_ = t + (LONGLONG)done * 10000000 / rate_;
-                                    aud_origin_ = end_ - ticks_to_100ns(aud_written_, rate_);
-                                    aud_idle_ = false;
-                                    extend_locked(end_);
+                                    if (!copy_ok) {
+                                        render_->ReleaseBuffer(0, 0);
+                                        stop = true;
+                                    } else {
+                                        render_->ReleaseBuffer(n, 0);
+                                        aud_written_ += n;
+                                        if (!playing_) { client_->Start(); playing_ = true; }
+                                        done += n;
+                                        end_ = t + (LONGLONG)done * 10000000 / rate_;
+                                        aud_origin_ = end_ - ticks_to_100ns(aud_written_, rate_);
+                                        aud_idle_ = false;
+                                        extend_locked(end_);
+                                    }
                                 }
-                                if (done >= frames) { stop = true; }
-                                else {
+                                if (!stop && done >= frames) { stop = true; }
+                                else if (!stop) {
                                     UINT want = std::min(frames - done, std::max<UINT>(bufsize_ / 4, 1u));
                                     wait_ns = rate_ ? (int64_t)want * 1000000000LL / rate_ : 20000000LL;
                                     if (keep_.active() && wait_ns > 200000000LL) wait_ns = 200000000LL;

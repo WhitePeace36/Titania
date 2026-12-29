@@ -3917,41 +3917,83 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
     if (r->kind_ == KIND_VR) {
         FILTER_STATE st;
         { tt::ScopedLock sl(r->lock_); st = r->state_; }
-        tt::UnwindLock lk(r->frame_lock_);   /* writes the program's memory */
-        tt::AppCall app;
-        DWORD bpp = r->raw_bih_.biBitCount == 8 ? 1 : (r->raw_bih_.biBitCount == 16 || r->raw_bih_.biBitCount == 15) ? 2 : r->raw_bih_.biBitCount == 24 ? 3 : 4;
-        uint64_t stride64 = ((uint64_t)(uint32_t)r->raw_bih_.biWidth * bpp + 3u) & ~3ull;
-        int64_t bh = r->raw_bih_.biHeight;
-        uint64_t ah = (uint64_t)(bh < 0 ? -bh : bh);
-        uint64_t raw_sz64 = r->raw_bih_.biSizeImage;
-        if (!raw_sz64) {
-            if (ah && stride64 > ((uint64_t)INT32_MAX - sizeof(BITMAPINFOHEADER_)) / ah) return E_OUTOFMEMORY;
-            raw_sz64 = stride64 * ah;
-        }
-        if (raw_sz64 > (uint64_t)INT32_MAX - sizeof(BITMAPINFOHEADER_)) return E_OUTOFMEMORY;
-        size_t raw_sz = (size_t)raw_sz64;
-        size_t need = sizeof(BITMAPINFOHEADER_) + raw_sz;
-        if (!image) return dsr_poke_long(size, (LONG)need);
-        if (st != State_Paused) return (HRESULT)0x80040225 /* VFW_E_NOT_PAUSED */;
-        const bool whole = r->raw_frame_.empty() && bpp == 4;   /* 32 bpp and not cropped: only frame_ is kept, top-down */
-        if (whole ? (r->frame_.empty() || r->w_ <= 0 || (uint64_t)r->w_ > SIZE_MAX / 4 || r->frame_.size() < (size_t)r->w_ * 4)
-                  : r->raw_frame_.empty())
-            return E_UNEXPECTED;
-        if (caller_sz < 0 || (size_t)caller_sz < need) return E_OUTOFMEMORY;
-        if (!tt_mem_writable(image, need)) return E_POINTER;
-        memcpy(image, &r->raw_bih_, sizeof(BITMAPINFOHEADER_));
-        size_t copy_sz = std::min(raw_sz, whole ? r->frame_.size() : r->raw_frame_.size());
-        if (whole) {
-            const size_t line = (size_t)r->w_ * 4;
-            const size_t rows_sz = (r->frame_.size() / line) * line;
-            copy_sz = std::min(copy_sz, rows_sz);
-            for (size_t at = 0; at < copy_sz; at += line) {
-                size_t chunk = std::min(line, copy_sz - at);
-                size_t src = r->raw_bih_.biHeight > 0 ? rows_sz - line - at : at;
-                memcpy((BYTE *)image + sizeof(BITMAPINFOHEADER_) + at, r->frame_.data() + src, chunk);
+        auto vr_need_locked = [&](size_t *raw_out, size_t *need_out, DWORD *bpp_out) -> HRESULT {
+            DWORD bpp = r->raw_bih_.biBitCount == 8 ? 1 : (r->raw_bih_.biBitCount == 16 || r->raw_bih_.biBitCount == 15) ? 2 : r->raw_bih_.biBitCount == 24 ? 3 : 4;
+            uint64_t stride64 = ((uint64_t)(uint32_t)r->raw_bih_.biWidth * bpp + 3u) & ~3ull;
+            int64_t bh = r->raw_bih_.biHeight;
+            uint64_t ah = (uint64_t)(bh < 0 ? -bh : bh);
+            uint64_t raw_sz64 = r->raw_bih_.biSizeImage;
+            if (!raw_sz64) {
+                if (ah && stride64 > ((uint64_t)INT32_MAX - sizeof(BITMAPINFOHEADER_)) / ah) return E_OUTOFMEMORY;
+                raw_sz64 = stride64 * ah;
             }
-        } else if (copy_sz) memcpy((BYTE *)image + sizeof(BITMAPINFOHEADER_), r->raw_frame_.data(), copy_sz);
-        if (copy_sz < raw_sz) memset((BYTE *)image + sizeof(BITMAPINFOHEADER_) + copy_sz, 0, raw_sz - copy_sz);
+            if (raw_sz64 > (uint64_t)INT32_MAX - sizeof(BITMAPINFOHEADER_)) return E_OUTOFMEMORY;
+            *raw_out = (size_t)raw_sz64;
+            *need_out = sizeof(BITMAPINFOHEADER_) + (size_t)raw_sz64;
+            *bpp_out = bpp;
+            return S_OK;
+        };
+        size_t raw_sz = 0, need = 0;
+        DWORD bpp = 0;
+        {
+            tt::ScopedLock lk(r->frame_lock_);
+            HRESULT hr = vr_need_locked(&raw_sz, &need, &bpp);
+            if (hr < 0) return hr;
+            if (image) {
+                if (st != State_Paused) return (HRESULT)0x80040225 /* VFW_E_NOT_PAUSED */;
+                const bool whole = r->raw_frame_.empty() && bpp == 4;
+                if (whole ? (r->frame_.empty() || r->w_ <= 0 || (uint64_t)r->w_ > SIZE_MAX / 4 || r->frame_.size() < (size_t)r->w_ * 4)
+                          : r->raw_frame_.empty())
+                    return E_UNEXPECTED;
+                if (caller_sz < 0 || (size_t)caller_sz < need) return E_OUTOFMEMORY;
+            }
+        }
+        if (!image) return dsr_poke_long(size, (LONG)need);
+        if (!tt_mem_writable(image, need)) return E_POINTER;
+        size_t cap = need;
+        BYTE *tmp = (BYTE *)malloc(cap);
+        if (!tmp) return E_OUTOFMEMORY;
+        for (;;) {
+            size_t cur_raw = 0, cur_need = 0;
+            DWORD cur_bpp = 0;
+            bool copied = false;
+            {
+                tt::ScopedLock lk(r->frame_lock_);
+                HRESULT hr = vr_need_locked(&cur_raw, &cur_need, &cur_bpp);
+                if (hr < 0) { free(tmp); return hr; }
+                const bool whole = r->raw_frame_.empty() && cur_bpp == 4;   /* 32 bpp and not cropped: only frame_ is kept, top-down */
+                if (whole ? (r->frame_.empty() || r->w_ <= 0 || (uint64_t)r->w_ > SIZE_MAX / 4 || r->frame_.size() < (size_t)r->w_ * 4)
+                          : r->raw_frame_.empty()) {
+                    free(tmp);
+                    return E_UNEXPECTED;
+                }
+                if (caller_sz < 0 || (size_t)caller_sz < cur_need) { free(tmp); return E_OUTOFMEMORY; }
+                if (cur_need <= cap) {
+                    memcpy(tmp, &r->raw_bih_, sizeof(BITMAPINFOHEADER_));
+                    size_t copy_sz = std::min(cur_raw, whole ? r->frame_.size() : r->raw_frame_.size());
+                    if (whole) {
+                        const size_t line = (size_t)r->w_ * 4;
+                        const size_t rows_sz = (r->frame_.size() / line) * line;
+                        copy_sz = std::min(copy_sz, rows_sz);
+                        for (size_t at = 0; at < copy_sz; at += line) {
+                            size_t chunk = std::min(line, copy_sz - at);
+                            size_t src = r->raw_bih_.biHeight > 0 ? rows_sz - line - at : at;
+                            memcpy(tmp + sizeof(BITMAPINFOHEADER_) + at, r->frame_.data() + src, chunk);
+                        }
+                    } else if (copy_sz) memcpy(tmp + sizeof(BITMAPINFOHEADER_), r->raw_frame_.data(), copy_sz);
+                    if (copy_sz < cur_raw) memset(tmp + sizeof(BITMAPINFOHEADER_) + copy_sz, 0, cur_raw - copy_sz);
+                    copied = true;
+                }
+            }
+            if (copied) { need = cur_need; break; }
+            BYTE *ntmp = (BYTE *)realloc(tmp, cur_need);
+            if (!ntmp) { free(tmp); return E_OUTOFMEMORY; }
+            tmp = ntmp;
+            cap = cur_need;
+        }
+        bool poked = tt_mem_writable(image, need) && tt_probe_poke_copy(image, tmp, need);
+        free(tmp);
+        if (!poked) return E_POINTER;
         return dsr_poke_long(size, (LONG)need);
     }
     size_t need = 0;
@@ -3996,27 +4038,48 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
                         got += n;
                     }
                 }
-                {
-                    tt_unwind_entry u(tmp, free);
-                    tt::AppCall app;
-                    memcpy(image, tmp, got);
-                }
+                bool poked = tt_probe_poke_copy(image, tmp, got);
                 free(tmp);
+                if (!poked) return E_POINTER;
             }
             return S_OK;
         }
         return E_OUTOFMEMORY;
     }
-    tt::UnwindLock lk(r->frame_lock_);
-    tt::AppCall app;
-    if (r->w_ <= 0 || r->h_ <= 0 ||
-        (uint64_t)r->w_ * (uint64_t)r->h_ > ((uint64_t)INT32_MAX - sizeof(BITMAPINFOHEADER_)) / 4ull)
-        return E_UNEXPECTED;
-    need = r->dib_size();
-    if (r->frame_.empty() || r->frame_.size() < need - sizeof(BITMAPINFOHEADER_)) return E_UNEXPECTED;
-    if ((size_t)caller_sz < need) return E_OUTOFMEMORY;
     if (!tt_mem_writable(image, need)) return E_POINTER;
-    if (!r->make_dib((BYTE *)image)) return E_UNEXPECTED;
+    size_t cap = need;
+    BYTE *tmp = (BYTE *)malloc(cap);
+    if (!tmp) return E_OUTOFMEMORY;
+    for (;;) {
+        size_t cur_need = 0;
+        bool copied = false;
+        {
+            tt::ScopedLock lk(r->frame_lock_);
+            if (r->w_ <= 0 || r->h_ <= 0 ||
+                (uint64_t)r->w_ * (uint64_t)r->h_ > ((uint64_t)INT32_MAX - sizeof(BITMAPINFOHEADER_)) / 4ull) {
+                free(tmp);
+                return E_UNEXPECTED;
+            }
+            cur_need = r->dib_size();
+            if (r->frame_.empty() || r->frame_.size() < cur_need - sizeof(BITMAPINFOHEADER_)) {
+                free(tmp);
+                return E_UNEXPECTED;
+            }
+            if ((size_t)caller_sz < cur_need) { free(tmp); return E_OUTOFMEMORY; }
+            if (cur_need <= cap) {
+                if (!r->make_dib(tmp)) { free(tmp); return E_UNEXPECTED; }
+                copied = true;
+            }
+        }
+        if (copied) { need = cur_need; break; }
+        BYTE *ntmp = (BYTE *)realloc(tmp, cur_need);
+        if (!ntmp) { free(tmp); return E_OUTOFMEMORY; }
+        tmp = ntmp;
+        cap = cur_need;
+    }
+    bool poked = tt_mem_writable(image, need) && tt_probe_poke_copy(image, tmp, need);
+    free(tmp);
+    if (!poked) return E_POINTER;
     return dsr_poke_long(size, (LONG)need);
 }
 HRESULT BasicVideoImpl::GetVideoPaletteEntries(LONG, LONG, LONG *got, LONG *)

@@ -8,6 +8,7 @@
 #include "util/count_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/plain_lock.h"
 #include "util/keep_errno.h"
 #include "stack_room.h"
 #include "util/sig_entry.h"
@@ -2907,8 +2908,10 @@ DWORD tt_process::resume_thread(tt_thread *t)
         return prev;
     }
 }
+void tt_temp_resume_drain_retired(void);
 static WINAPI DWORD tt_ResumeThread(HANDLE h)
 {
+    tt_temp_resume_drain_retired();
     DWORD rights = 0;
     tt::Ref o = tt_ref_rights(h, TT_OBJ_THREAD, &rights);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
@@ -2918,6 +2921,7 @@ static WINAPI DWORD tt_ResumeThread(HANDLE h)
 }
 WINAPI DWORD tt_SuspendThread(HANDLE h)   /* (ntdll_thread.cpp too) */
 {
+    tt_temp_resume_drain_retired();
     tt::Ref href; DWORD rights = 0; tt_thread *t = thread_from_handle_rights(h, href, &rights);
     if (!t) {
         if (href && tt_thread_obj_remote(href.get())) {   /* a child's primary thread, another process's */
@@ -3618,27 +3622,99 @@ static void resume_thread_locked(tt_thread *t, bool *wake_kuser_out)
         if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
     }
 }
+struct TempResumeRetire {
+    tt_thread *t;
+    bool wake_kuser;
+    TempResumeRetire *next;
+};
+static TempResumeRetire *g_temp_resume_retired = nullptr;
+static TempResumeRetire *g_temp_resume_free = nullptr;
+static uint32_t g_temp_resume_free_cnt = 0;
+static pthread_mutex_t g_temp_resume_free_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static TempResumeRetire *temp_resume_node_alloc(void)
+{
+    TempResumeRetire *n = nullptr;
+    {
+        tt::ScopedLock l(g_temp_resume_free_lock);
+        if (g_temp_resume_free) {
+            n = g_temp_resume_free;
+            g_temp_resume_free = n->next;
+            g_temp_resume_free_cnt--;
+        }
+    }
+    if (!n) n = new (std::nothrow) TempResumeRetire();
+    if (n) { n->t = nullptr; n->wake_kuser = false; n->next = nullptr; }
+    return n;
+}
+static void temp_resume_node_free(TempResumeRetire *n)
+{
+    if (!n) return;
+    {
+        tt::ScopedLock l(g_temp_resume_free_lock);
+        if (g_temp_resume_free_cnt < 64) {
+            n->t = nullptr;
+            n->wake_kuser = false;
+            n->next = g_temp_resume_free;
+            g_temp_resume_free = n;
+            g_temp_resume_free_cnt++;
+            return;
+        }
+    }
+    delete n;
+}
+void tt_temp_resume_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_temp_resume_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    TempResumeRetire *list = __atomic_exchange_n(&g_temp_resume_retired, (TempResumeRetire *)nullptr, __ATOMIC_SEQ_CST);
+    bool wake = false;
+    while (list) {
+        TempResumeRetire *rn = list;
+        list = rn->next;
+        rn->next = nullptr;
+        if (rn->wake_kuser) wake = true;
+        tt_thread *t = rn->t;
+        temp_resume_node_free(rn);
+        if (t) tt_thread_unref(t);
+    }
+    if (wake) tt_kuser_woke();
+}
+/* Runs in at_end=true (tt_undo_thread_ended / TLS teardown): PlainLock-only, deferring tt_kuser_woke and tt_thread_unref. */
 static void temp_resume_undo(void *p)
 {
-    if (!p) return;
-    tt_thread *t = (tt_thread *)p;
-    resume_thread(t);
-    tt_thread_unref(t);
+    auto *rn = (TempResumeRetire *)p;
+    if (!rn) return;
+    tt_thread *t = rn->t;
+    if (t) {
+        bool wake_kuser = false;
+        {
+            tt::PlainLock pl(suspend_lock);
+            resume_thread_locked(t, &wake_kuser);
+        }
+        rn->wake_kuser = wake_kuser;
+    }
+    TempResumeRetire *head = __atomic_load_n(&g_temp_resume_retired, __ATOMIC_RELAXED);
+    do { rn->next = head; }
+    while (!__atomic_compare_exchange_n(&g_temp_resume_retired, &head, rn, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
 }
 /* Sole caller tt_process::thread_context already probed/copied guest CONTEXT into host stack buffer c. */
 static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
 {
     struct TempResume {
         tt::UnwindUndo undo;
-        tt_thread *held = nullptr;
+        TempResumeRetire *held = nullptr;
         [[gnu::always_inline]] TempResume() : undo(nullptr, temp_resume_undo, /*at_end=*/true) {}
         /* Caller holds suspend_lock so suspend_thread + undo arm is atomic w.r.t. TerminateThread. */
-        void arm_locked(tt_thread *thr)
+        void arm_locked(tt_thread *thr, TempResumeRetire *rn)
         {
             tt_nosuspend_enter();
             tt_thread_ref(thr);
-            held = thr;
-            undo.held(thr);
+            rn->t = thr;
+            rn->wake_kuser = false;
+            rn->next = nullptr;
+            held = rn;
+            undo.held(rn);
             tt_nosuspend_leave();
         }
         void disarm()
@@ -3646,15 +3722,18 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
             bool wake_kuser = false;
             pthread_mutex_lock(&suspend_lock);
             tt_nosuspend_enter();
-            tt_thread *thr = held;
+            TempResumeRetire *rn = held;
             held = nullptr;
             undo.held(nullptr);
             undo.end();
             tt_nosuspend_leave();
+            tt_thread *thr = rn ? rn->t : nullptr;
             if (thr) resume_thread_locked(thr, &wake_kuser);
             pthread_mutex_unlock(&suspend_lock);
             if (wake_kuser) tt_kuser_woke();
             if (thr) tt_thread_unref(thr);
+            if (rn) temp_resume_node_free(rn);
+            tt_temp_resume_drain_retired();
         }
         [[gnu::always_inline]] ~TempResume() { if (held) disarm(); }
     } temp_guard;
@@ -3726,17 +3805,22 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
     if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
         if (t->suspended) return ERROR_NOT_SUPPORTED;   /* not started */
         if (t->finished) return ERROR_ACCESS_DENIED;
+        tt_temp_resume_drain_retired();
+        TempResumeRetire *rn = temp_resume_node_alloc();
+        if (!rn) return ERROR_NOT_ENOUGH_MEMORY;
         DWORD err = 0;
         pthread_mutex_lock(&suspend_lock);
         if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
             pthread_mutex_unlock(&suspend_lock);
+            temp_resume_node_free(rn);
             return ERROR_ACCESS_DENIED;
         }
         if (suspend_thread(t, true, &err) == (DWORD)-1) {
             pthread_mutex_unlock(&suspend_lock);
+            temp_resume_node_free(rn);
             return err;
         }
-        temp_guard.arm_locked(t);
+        temp_guard.arm_locked(t, rn);
         pthread_mutex_unlock(&suspend_lock);
     }
     /* Created suspended and not started yet: it has no registers of its own so far. (Bug: with a SuspendThread
@@ -3816,6 +3900,7 @@ extern "C" void __attribute__((noreturn)) tt_restore_context_self32(CONTEXT *ctx
 #endif
 BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt_ymm *ymm)
 {
+    tt_temp_resume_drain_retired();
     tt::Ref href; DWORD rights = 0; tt_thread *t = thread_from_handle_rights(h, href, &rights);
     if (!t && href && tt_thread_obj_remote(href.get()) && c) {   /* a child's primary thread, another process's */
         if (!tt_rights_any(rights, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }

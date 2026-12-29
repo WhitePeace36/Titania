@@ -1981,6 +1981,7 @@ extern void tt_heap_thread_gone(uint64_t serial);   /* kernel32_heap.cpp: what i
 extern void tt_retire_obj_defer_enter(void), tt_retire_obj_defer_leave(void), tt_retire_obj_drain(void);   /* file.cpp */
 extern void tt_tp_drain_retired(void);   /* threadpool.cpp */
 extern void tt_state_drain_retired(void);   /* kernelbase_state_ext.cpp */
+extern void tt_temp_resume_drain_retired(void);   /* process_suspend.cpp */
 static void retire_obj_defer_undo(void *p)
 {
     if (!p) return;
@@ -2018,6 +2019,7 @@ void tt_process::rundown_terminated(tt_thread *t)
     ::tt_retire_obj_drain();
     ::tt_tp_drain_retired();
     ::tt_state_drain_retired();
+    ::tt_temp_resume_drain_retired();
     ::tt_heap_thread_gone(t->serial);
     rundown_owned(t);
 }
@@ -2255,6 +2257,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         ::tt_retire_obj_drain();
         ::tt_tp_drain_retired();
         ::tt_state_drain_retired();
+        ::tt_temp_resume_drain_retired();
     }
 }
 
