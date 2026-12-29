@@ -918,7 +918,7 @@ public:
         tt::CallRefs refs;
         auto *b = hold_comref(refs, snap);
         if (!b || !tt::com_addref_safe(b->ptr)) return MF_E_NO_CLOCK;
-        if (!tt_poke(clock, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
+        if (!tt_probe_poke_copy(clock, &b->ptr, sizeof(b->ptr))) { tt::com_release_safe(b->ptr); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Shutdown() override
@@ -3882,53 +3882,54 @@ public:
     void release_io_and_cleanup(tt::CallEntry *u = nullptr)
     {
         ComRef<IMFByteStream_> deferred_bs, bs;
-        std::vector<ArchiveStreamSink *> streams;
-        std::vector<ComRef<IMFMediaType_>> types;
-        tt::TryBuf data;
-#ifdef TT_HAVE_FFMPEG
-        AVFormatContext *fmt = nullptr, *init_fmt = nullptr;
-        AVIOContext *io = nullptr, *init_io = nullptr;
-        AVPacket *pkt = nullptr;
-#endif
         {
-            tt::ScopedLock l(lock_);
-            io_busy_ = false;
-            if (u) u->pop();   /* disarm unwind entry under lock_ before Release() can destroy this */
-            bs.swap(io_bs_);
-            streams.swap(io_streams_);
-            types.swap(io_types_);
-            data.swap(io_data_);
+            std::vector<ArchiveStreamSink *> streams;
+            std::vector<ComRef<IMFMediaType_>> types;
+            tt::TryBuf data;
 #ifdef TT_HAVE_FFMPEG
-            pkt = io_pkt_; io_pkt_ = nullptr;
-            if (io_init_fmt_ || io_init_io_) {
-                init_fmt = io_init_fmt_; io_init_fmt_ = nullptr;
-                init_io = io_init_io_; io_init_io_ = nullptr;
-                for (auto *x : streams_) x->av_st_ = nullptr;
-                for (auto *x : removed_streams_) x->av_st_ = nullptr;
-                for (auto *x : streams) x->av_st_ = nullptr;
-            }
+            AVFormatContext *fmt = nullptr, *init_fmt = nullptr;
+            AVIOContext *io = nullptr, *init_io = nullptr;
+            AVPacket *pkt = nullptr;
 #endif
-            if (close_pending_) {
-                close_pending_ = false;
-                detach_muxer_locked(
+            {
+                tt::ScopedLock l(lock_);
+                io_busy_ = false;
+                if (u) u->pop();   /* disarm unwind entry under lock_ before Release() can destroy this */
+                bs.swap(io_bs_);
+                streams.swap(io_streams_);
+                types.swap(io_types_);
+                data.swap(io_data_);
 #ifdef TT_HAVE_FFMPEG
-                    &fmt, &io
+                pkt = io_pkt_; io_pkt_ = nullptr;
+                if (io_init_fmt_ || io_init_io_) {
+                    init_fmt = io_init_fmt_; io_init_fmt_ = nullptr;
+                    init_io = io_init_io_; io_init_io_ = nullptr;
+                    for (auto *x : streams_) x->av_st_ = nullptr;
+                    for (auto *x : removed_streams_) x->av_st_ = nullptr;
+                    for (auto *x : streams) x->av_st_ = nullptr;
+                }
 #endif
-                );
-                deferred_bs.swap(bs_);
+                if (close_pending_) {
+                    close_pending_ = false;
+                    detach_muxer_locked(
+#ifdef TT_HAVE_FFMPEG
+                        &fmt, &io
+#endif
+                    );
+                    deferred_bs.swap(bs_);
+                }
+                pthread_cond_broadcast(&io_cond_);
             }
-            pthread_cond_broadcast(&io_cond_);
+#ifdef TT_HAVE_FFMPEG
+            if (pkt) av.av_packet_free(&pkt);
+            archive_free_ffmpeg(init_fmt, init_io);
+            archive_free_ffmpeg(fmt, io);
+#endif
         }
-#ifdef TT_HAVE_FFMPEG
-        if (pkt) av.av_packet_free(&pkt);
-        archive_free_ffmpeg(init_fmt, init_io);
-        archive_free_ffmpeg(fmt, io);
-#endif
-        deferred_bs.reset();
-        bs.reset();
-        streams.clear();
-        types.clear();
-        Release();   /* matches AddRef taken when io_busy_ was acquired */
+        tt::CallRefs refs;
+        refs.hold(this);   /* matches AddRef taken when io_busy_ was acquired */
+        hold_comref(refs, bs);
+        hold_comref(refs, deferred_bs);
     }
 
 #ifdef TT_HAVE_FFMPEG
@@ -4374,60 +4375,63 @@ public:
         tt::CallRefs refs;
         auto *b = hold_comref(refs, snap);
         if (!b || !tt::com_addref_safe(b->ptr)) return MF_E_NO_CLOCK;
-        if (!tt_poke(clock, b->ptr)) { tt::com_release_safe(b->ptr); return E_POINTER; }
+        if (!tt_probe_poke_copy(clock, &b->ptr, sizeof(b->ptr))) { tt::com_release_safe(b->ptr); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Shutdown() override
     {
         ComRef<IMFPresentationClock_> clock;
         ComRef<IMFByteStream_> bs;
-        ComRef<IMFMediaEventQueue_> sink_q;
-        std::vector<ComRef<IMFMediaEventQueue_>> queues;
-#ifdef TT_HAVE_FFMPEG
-        AVFormatContext *fmt = nullptr;
-        AVIOContext *io = nullptr;
-#endif
         {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            shutdown_ = true;
-            clock.swap(clock_);
-            sink_q = event_queue_;
-            queues = snapshot_queues_locked();
-            if (io_busy_) {
-                if (pthread_equal(pthread_self(), io_tid_)) {
-                    /* Reentrant Shutdown from inside IMFByteStream callback: defer muxer/bs teardown until FFmpeg unwinds */
-                    close_pending_ = true;
-                } else {
-                    while (io_busy_ && !tt_process_only_exiter()) tt_cond_wait_look(&io_cond_, &lock_);
-                    if (!io_busy_) {
-                        detach_muxer_locked(
+            ComRef<IMFMediaEventQueue_> sink_q;
+            std::vector<ComRef<IMFMediaEventQueue_>> queues;
 #ifdef TT_HAVE_FFMPEG
-                            &fmt, &io
+            AVFormatContext *fmt = nullptr;
+            AVIOContext *io = nullptr;
 #endif
-                        );
-                        bs.swap(bs_);
+            {
+                tt::ScopedLock l(lock_);
+                if (shutdown_) return MF_E_SHUTDOWN;
+                shutdown_ = true;
+                clock.swap(clock_);
+                sink_q = event_queue_;
+                queues = snapshot_queues_locked();
+                if (io_busy_) {
+                    if (pthread_equal(pthread_self(), io_tid_)) {
+                        /* Reentrant Shutdown from inside IMFByteStream callback: defer muxer/bs teardown until FFmpeg unwinds */
+                        close_pending_ = true;
+                    } else {
+                        while (io_busy_ && !tt_process_only_exiter()) tt_cond_wait_look(&io_cond_, &lock_);
+                        if (!io_busy_) {
+                            detach_muxer_locked(
+#ifdef TT_HAVE_FFMPEG
+                                &fmt, &io
+#endif
+                            );
+                            bs.swap(bs_);
+                        }
                     }
-                }
-            } else {
-                detach_muxer_locked(
+                } else {
+                    detach_muxer_locked(
 #ifdef TT_HAVE_FFMPEG
-                    &fmt, &io
+                        &fmt, &io
 #endif
-                );
-                bs.swap(bs_);
+                    );
+                    bs.swap(bs_);
+                }
             }
+            if (sink_q) { sink_q.get()->Shutdown(); sink_q.reset(); }
+            for (const auto &q : queues) q.get()->Shutdown();
+#ifdef TT_HAVE_FFMPEG
+            archive_free_ffmpeg(fmt, io);
+#endif
         }
-        if (sink_q) { sink_q.get()->Shutdown(); sink_q.reset(); }
-        for (const auto &q : queues) q.get()->Shutdown();
-        queues.clear();
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         hold_comref(refs, bs);
         auto *clk_b = hold_comref(refs, clock);
         if (clk_b) { { tt::AppCall app; clk_b->ptr->RemoveClockStateSink(&clock_sink_); } refs.undo(clk_b); }
-#ifdef TT_HAVE_FFMPEG
-        archive_free_ffmpeg(fmt, io);
-#endif
         return S_OK;
     }
 

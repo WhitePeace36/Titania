@@ -31,6 +31,9 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+/* Non-COMDAT wrapper so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
+template <typename T>
+static inline bool p2w_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
 #include "util/stack_room.h"
 #include "util/com_slots.h"
 #include <locale.h>
@@ -2537,15 +2540,15 @@ class MXXMLFilterObj final : public IMXXMLFilter {
         pthread_mutex_lock(&mu_); keep = slot; if (keep) keep->pin(); pthread_mutex_unlock(&mu_);
         tt::UnwindUndo keep_u(keep, release_com_box_node);
         if (keep) {
-            if (!tt::com_addref_safe(keep->ptr)) { keep_u.end(); keep->release(); tt_poke(o, (IUnknown *)nullptr); return E_FAIL_; }
-            if (!tt_poke(o, keep->ptr)) {
+            if (!tt::com_addref_safe(keep->ptr)) { keep_u.end(); keep->release(); p2w_poke(o, (IUnknown *)nullptr); return E_FAIL_; }
+            if (!p2w_poke(o, keep->ptr)) {
                 tt::com_release_safe(keep->ptr);
                 keep_u.end();
                 keep->release();
                 return E_POINTER_;
             }
         } else {
-            if (!tt_poke(o, (IUnknown *)nullptr)) return E_POINTER_;
+            if (!p2w_poke(o, (IUnknown *)nullptr)) return E_POINTER_;
         }
         keep_u.end();
         if (keep) keep->release();
@@ -2612,7 +2615,7 @@ public:
         auto it = feats_.find(n);
         VARIANT_BOOL fv = (it != feats_.end() && it->second) ? VARIANT_TRUE : VARIANT_FALSE;
         pthread_mutex_unlock(&mu_);
-        if (!tt_poke_copy(fValue, &fv, sizeof(fv))) return E_POINTER_;
+        if (!tt_probe_poke_copy(fValue, &fv, sizeof(fv))) return E_POINTER_;
         return S_OK;
     }
     HRESULT WINAPI putFeature(BSTR strName, VARIANT_BOOL fValue) override
@@ -2639,7 +2642,7 @@ public:
         }
         VARIANT empty_v;
         tt_VariantInit(&empty_v);
-        if (!tt_poke_copy(varValue, &empty_v, sizeof(empty_v))) return E_POINTER_;
+        if (!tt_probe_poke_copy(varValue, &empty_v, sizeof(empty_v))) return E_POINTER_;
         return S_OK;
     }
     HRESULT WINAPI putProperty(BSTR strName, VARIANT varValue) override
@@ -2659,7 +2662,7 @@ public:
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXEntityResolver *er = nullptr;
             HRESULT hr = r->getEntityResolver(&er);
-            if (!tt_poke(o, static_cast<IUnknown *>(er))) {
+            if (!p2w_poke(o, static_cast<IUnknown *>(er))) {
                 if (er) tt::com_release_safe(er);
                 return E_POINTER_;
             }
@@ -2705,7 +2708,7 @@ public:
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXContentHandler *ch = nullptr;
             HRESULT hr = r->getContentHandler(&ch);
-            if (!tt_poke(o, static_cast<IUnknown *>(ch))) {
+            if (!p2w_poke(o, static_cast<IUnknown *>(ch))) {
                 if (ch) tt::com_release_safe(ch);
                 return E_POINTER_;
             }
@@ -2751,7 +2754,7 @@ public:
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXDTDHandler *dh = nullptr;
             HRESULT hr = r->getDTDHandler(&dh);
-            if (!tt_poke(o, static_cast<IUnknown *>(dh))) {
+            if (!p2w_poke(o, static_cast<IUnknown *>(dh))) {
                 if (dh) tt::com_release_safe(dh);
                 return E_POINTER_;
             }
@@ -2797,7 +2800,7 @@ public:
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXErrorHandler *eh = nullptr;
             HRESULT hr = r->getErrorHandler(&eh);
-            if (!tt_poke(o, static_cast<IUnknown *>(eh))) {
+            if (!p2w_poke(o, static_cast<IUnknown *>(eh))) {
                 if (eh) tt::com_release_safe(eh);
                 return E_POINTER_;
             }
@@ -2857,7 +2860,7 @@ static HRESULT prop_get_iface(ISAXXMLReader *sax, const char16_t *name, T **out)
     tt_VariantInit(&v);
     if (sax->getProperty(reinterpret_cast<const WCHAR *>(name), &v) >= 0 &&
         (v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) && v.punkVal) {
-        if (!tt_poke(out, reinterpret_cast<T *>(v.punkVal))) {
+        if (!p2w_poke(out, reinterpret_cast<T *>(v.punkVal))) {
             tt::com_release_safe(v.punkVal);
             return E_POINTER_;
         }
@@ -3361,20 +3364,20 @@ public:
         auto get_arg_unk = [&](IUnknown **out_u) -> HRESULT {
             *out_u = nullptr;
             DISPPARAMS dsnap{};
-            if (!dp || !tt_peek_copy(&dsnap, dp, sizeof(dsnap)) || dsnap.cArgs < 1 || !dsnap.rgvarg)
+            if (!dp || !tt_probe_peek_copy(&dsnap, dp, sizeof(dsnap)) || dsnap.cArgs < 1 || !dsnap.rgvarg)
                 return (HRESULT)0x8002000E /* DISP_E_BADPARAMCOUNT */;
             VARIANT a{};
-            if (!tt_peek_copy(&a, dsnap.rgvarg, sizeof(a)))
+            if (!tt_probe_peek_copy(&a, dsnap.rgvarg, sizeof(a)))
                 return (HRESULT)0x8002000E /* DISP_E_BADPARAMCOUNT */;
             if (a.vt == (VT_VARIANT | VT_BYREF)) {
-                if (!a.pvarVal || !tt_peek_copy(&a, a.pvarVal, sizeof(a))) return E_INVALIDARG_;
+                if (!a.pvarVal || !tt_probe_peek_copy(&a, a.pvarVal, sizeof(a))) return E_INVALIDARG_;
                 if (a.vt == (VT_VARIANT | VT_BYREF)) return E_INVALIDARG_;
             }
             if (a.vt == VT_EMPTY || a.vt == VT_NULL) return S_OK;
             if (a.vt == VT_DISPATCH) { *out_u = a.pdispVal; return S_OK; }
             if (a.vt == VT_UNKNOWN) { *out_u = a.punkVal; return S_OK; }
             if (a.vt == (VT_BYREF | VT_DISPATCH) || a.vt == (VT_BYREF | VT_UNKNOWN)) {
-                if (!a.byref || !tt_peek_copy(out_u, a.byref, sizeof(IUnknown *))) return E_INVALIDARG_;
+                if (!a.byref || !tt_probe_peek_copy(out_u, a.byref, sizeof(IUnknown *))) return E_INVALIDARG_;
                 return S_OK;
             }
             return (HRESULT)0x80020005 /* DISP_E_TYPEMISMATCH */;
@@ -3386,7 +3389,7 @@ public:
                     tt_VariantInit(&outv);
                     outv.vt = VT_DISPATCH;
                     outv.pdispVal = h;
-                    if (!tt_poke_copy(res, &outv, sizeof(outv))) {
+                    if (!tt_probe_poke_copy(res, &outv, sizeof(outv))) {
                         if (h) tt::com_release_safe(h);
                         return E_POINTER_;
                     }
@@ -3469,7 +3472,7 @@ public:
             }
         }
         if (hr >= 0) {
-            if (!tt_poke_copy(pValue, &v, sizeof(v))) {
+            if (!tt_probe_poke_copy(pValue, &v, sizeof(v))) {
                 tt_VariantClear(&v);
                 return E_POINTER_;
             }
@@ -4281,8 +4284,8 @@ public:
         disp.reserve(items_.size());
         for (auto &e : items_) disp.emplace_back(static_cast<IDispatch *>(e.item.get()), true);
         auto *e = new (std::nothrow) DispatchVariantEnum(std::move(disp));
-        if (!e) { tt_poke(ppunk, (IUnknown *)nullptr); return E_OUTOFMEMORY_; }
-        if (!tt_poke(ppunk, static_cast<IUnknown *>(e))) { e->Release(); return E_POINTER_; }
+        if (!e) { p2w_poke(ppunk, (IUnknown *)nullptr); return E_OUTOFMEMORY_; }
+        if (!p2w_poke(ppunk, static_cast<IUnknown *>(e))) { e->Release(); return E_POINTER_; }
         return S_OK;
     }
 };
@@ -5389,8 +5392,8 @@ public:
             disp.emplace_back(d, false);
         }
         auto *e = new (std::nothrow) DispatchVariantEnum(std::move(disp));
-        if (!e) { tt_poke(ppunk, (IUnknown *)nullptr); return E_OUTOFMEMORY_; }
-        if (!tt_poke(ppunk, static_cast<IUnknown *>(e))) { e->Release(); return E_POINTER_; }
+        if (!e) { p2w_poke(ppunk, (IUnknown *)nullptr); return E_OUTOFMEMORY_; }
+        if (!p2w_poke(ppunk, static_cast<IUnknown *>(e))) { e->Release(); return E_POINTER_; }
         return S_OK;
     }
 };
@@ -5458,7 +5461,7 @@ public:
             keep_u.end();
             keep->release();
             if (hr >= 0) {
-                if (!tt_poke(ppDoc, res)) return E_POINTER_;
+                if (!p2w_poke(ppDoc, res)) return E_POINTER_;
                 if (res) self_ref.give(res);
             }
             return hr;
@@ -5485,7 +5488,7 @@ public:
         keep_u.end();
         keep->release();
         if (hr >= 0) {
-            if (!tt_poke(ppDoc, res)) return E_POINTER_;
+            if (!p2w_poke(ppDoc, res)) return E_POINTER_;
             if (res) self_ref.give(res);
         }
         return hr;

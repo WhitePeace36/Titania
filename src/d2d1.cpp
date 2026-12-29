@@ -1878,41 +1878,7 @@ struct PrintControl final : tt::Com<PrintControl, ID2D1PrintControl> {
         if (doc_target) tt::com_release_safe(doc_target);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1PrintControl }); }
-    HRESULT WINAPI AddPage(ID2D1CommandList *cl_iface, D2D1_SIZE_F page_size, tt::IUnknown *ticket, D2D1_TAG *tag1, D2D1_TAG *tag2) override
-    {
-        if (tag1 && !tt_mem_writable(tag1, sizeof(*tag1))) return E_INVALIDARG;
-        if (tag2 && !tt_mem_writable(tag2, sizeof(*tag2))) return E_INVALIDARG;
-        if (tag1) *tag1 = 0;
-        if (tag2) *tag2 = 0;
-        {
-            FLock l(dev->factory);
-            if (closed) return D2DERR_PRINT_JOB_CLOSED;
-        }
-        if (!cl_iface) return E_INVALIDARG;
-        if (!(page_size.width > 0.0f && page_size.height > 0.0f) || !isfinite(page_size.width) || !isfinite(page_size.height))
-            return E_INVALIDARG;
-        if (ticket && !safe_com_vtable(ticket)) return E_INVALIDARG;
-        auto cl = list_of(cl_iface);
-        if (!cl) return E_INVALIDARG;
-        if (cl->dev->factory != dev->factory) return D2DERR_WRONG_FACTORY;
-        if (cl->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
-        HRESULT hr = cl->usable();
-        if (FAILED(hr)) return hr;
-        auto *sink = new (std::nothrow) PrintTagSink();
-        if (!sink) return E_OUTOFMEMORY;
-        hr = cl->Stream(sink);
-        D2D1_TAG t1 = sink->t1, t2 = sink->t2;
-        sink->Release();
-        if (FAILED(hr)) return hr;
-        {
-            FLock l(dev->factory);
-            if (closed) return D2DERR_PRINT_JOB_CLOSED;
-            pages++;
-        }
-        if (tag1) *tag1 = t1;
-        if (tag2) *tag2 = t2;
-        return S_OK;
-    }
+    HRESULT WINAPI AddPage(ID2D1CommandList *cl_iface, D2D1_SIZE_F page_size, tt::IUnknown *ticket, D2D1_TAG *tag1, D2D1_TAG *tag2) override;
     HRESULT WINAPI Close() override
     {
         tt::IUnknown *w = nullptr, *t = nullptr;
@@ -1931,6 +1897,41 @@ struct PrintControl final : tt::Com<PrintControl, ID2D1PrintControl> {
         return S_OK;
     }
 };
+HRESULT WINAPI PrintControl::AddPage(ID2D1CommandList *cl_iface, D2D1_SIZE_F page_size, tt::IUnknown *ticket, D2D1_TAG *tag1, D2D1_TAG *tag2)
+{
+    if (tag1 && !tt_mem_writable(tag1, sizeof(*tag1))) return E_INVALIDARG;
+    if (tag2 && !tt_mem_writable(tag2, sizeof(*tag2))) return E_INVALIDARG;
+    if (tag1) *tag1 = 0;
+    if (tag2) *tag2 = 0;
+    {
+        FLock l(dev->factory);
+        if (closed) return D2DERR_PRINT_JOB_CLOSED;
+    }
+    if (!cl_iface) return E_INVALIDARG;
+    if (!(page_size.width > 0.0f && page_size.height > 0.0f) || !isfinite(page_size.width) || !isfinite(page_size.height))
+        return E_INVALIDARG;
+    if (ticket && !safe_com_vtable(ticket)) return E_INVALIDARG;
+    auto cl = list_of(cl_iface);
+    if (!cl) return E_INVALIDARG;
+    if (cl->dev->factory != dev->factory) return D2DERR_WRONG_FACTORY;
+    if (cl->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+    HRESULT hr = cl->usable();
+    if (FAILED(hr)) return hr;
+    auto *sink = new (std::nothrow) PrintTagSink();
+    if (!sink) return E_OUTOFMEMORY;
+    hr = cl->Stream(sink);
+    D2D1_TAG t1 = sink->t1, t2 = sink->t2;
+    sink->Release();
+    if (FAILED(hr)) return hr;
+    {
+        FLock l(dev->factory);
+        if (closed) return D2DERR_PRINT_JOB_CLOSED;
+        pages++;
+    }
+    if (tag1) *tag1 = t1;
+    if (tag2) *tag2 = t2;
+    return S_OK;
+}
 HRESULT WINAPI Device::CreatePrintControl(tt::IUnknown *wic, tt::IUnknown *target, const void *props_raw, tt::IUnknown **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;

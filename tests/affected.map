@@ -21096,3 +21096,9 @@ src/kernel32_ext.cpp                  ^test_h33_p1_wevt_msi_sat_1440\b
 src/skeleton.cpp                      ^test_h33_p1_wevt_msi_sat_1440\b
 src/activeds.cpp                      ^test_h33_p1_wevt_msi_sat_1440\b
 tests/test_h33_p1_wevt_msi_sat_1440.c ^test_h33_p1_wevt_msi_sat_1440\b
+src/p4_com_classes.cpp                ^test_h33_p1_comdat_zero_1440\b
+src/p2_web_ifaces.cpp                 ^test_h33_p1_comdat_zero_1440\b
+src/shell_ext.cpp                     ^test_h33_p1_comdat_zero_1440\b
+src/d2d1.cpp                          ^test_h33_p1_comdat_zero_1440\b
+src/mfsinks.cpp                       ^test_h33_p1_comdat_zero_1440\b
+tests/test_h33_p1_comdat_zero_1440.c  ^test_h33_p1_comdat_zero_1440\b

@@ -7832,7 +7832,7 @@ struct UndoUnitsEnum final : IEnumOleUndoUnits_se_ {
                 delete batch;
                 return E_FAIL;
             }
-            if (!tt_poke(rgElt + i, u)) {
+            if (!tt_probe_poke_copy(rgElt + i, &u, sizeof(u))) {
                 tt::com_release_safe(u);
                 for (ULONG j = 0; j < got; j++) {
                     IOleUndoUnit_se_ *prev = (*batch)[j] ? (*batch)[j]->ptr : nullptr;
@@ -7848,7 +7848,7 @@ struct UndoUnitsEnum final : IEnumOleUndoUnits_se_ {
         drain_batch(batch);
         b_undo.end();
         delete batch;
-        if (pcEltFetched) tt_poke(pcEltFetched, got);
+        if (pcEltFetched) (void)tt_probe_poke_copy(pcEltFetched, &got, sizeof(got));
         return got == cElt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG cElt) override
