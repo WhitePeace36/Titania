@@ -570,8 +570,26 @@ static inline __attribute__((always_inline)) uint32_t dc_get_state_fast(HDC h, i
     return dc_get_state_slow(h, field, def, reject_metadc);
 }
 
-static void dc_detach_locked(gdi_dc *dc, gdi_late_bits *late, bool keep_visrgn = false)
+/* Multi-slot companion to gdi_late_bits: zero heap allocs for 0-1 bitmaps, uncapped off-lock
+ * teardown when DeleteDC/RestoreDC releases multiple doomed bitmaps (or printer page + idle). */
+struct dc_late_bits {
+    gdi_late_bits first;
+    struct node { gdi_late_bits b; node *next; explicit node(node *nx) : next(nx) {} };
+    node *extra = nullptr;
+    ~dc_late_bits() { while (node *n = extra) { extra = n->next; delete n; } }
+    gdi_late_bits *slot()
+    {
+        if (!first.taken) return &first;
+        if (extra && !extra->b.taken) return &extra->b;
+        node *n = new (std::nothrow) node(extra);
+        if (n) { extra = n; return &n->b; }
+        return nullptr;
+    }
+};
+
+static void dc_detach_locked(gdi_dc *dc, gdi_late_bits *late, bool keep_visrgn = false, dc_late_bits *multi = nullptr)
 {
+    auto late_slot = [&]() -> gdi_late_bits * { return multi ? multi->slot() : late; };
     if (dc->in_win_dcs) {
         if (dc->win_dc_prev) dc->win_dc_prev->win_dc_next = dc->win_dc_next;
         else win_dc_head = dc->win_dc_next;
@@ -588,7 +606,7 @@ static void dc_detach_locked(gdi_dc *dc, gdi_late_bits *late, bool keep_visrgn =
             gdi_dcstate s = dc->saved.back();
             dc->saved.pop_back();
             state_release(s);
-            release_saved_bitmap(dc, s.bitmap, late);
+            release_saved_bitmap(dc, s.bitmap, late_slot());
         }
     }
     if (dc->visrgn) {
@@ -597,10 +615,10 @@ static void dc_detach_locked(gdi_dc *dc, gdi_late_bits *late, bool keep_visrgn =
     }
     if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
     if (dc->dcex_rgn) { if (gdi_obj *o = gdi_get_locked(dc->dcex_rgn)) destroy(o); dc->dcex_rgn = nullptr; dc->dcex_flags = 0; }
-    if (dc->kind == 0 && dc->surface && dc->surface != default_bitmap) { dc->surface->in_dc = nullptr; deselect(dc->surface, late); }
+    if (dc->kind == 0 && dc->surface && dc->surface != default_bitmap) { dc->surface->in_dc = nullptr; deselect(dc->surface, late_slot()); }
     if (gdi_print *p = dc->print) {   /* an unfinished document is cancelled */
-        if (dc->surface && dc->surface != default_bitmap && dc->surface != p->idle) destroy(dc->surface);   /* the page */
-        if (p->idle) destroy(p->idle);
+        if (dc->surface && dc->surface != default_bitmap && dc->surface != p->idle) destroy(dc->surface, late_slot());   /* the page */
+        if (p->idle) destroy(p->idle, late_slot());
         p->idle = nullptr;
         dc->surface = default_bitmap;
         if (p->busy) p->orphan = true;
@@ -710,7 +728,7 @@ static __attribute__((noinline)) BOOL delete_dc(HDC h)
     }
     HANDLE fh = (HANDLE)(intptr_t)-1;
     gdi_dc *recycle = nullptr;
-    gdi_late_bits late;
+    dc_late_bits late;
     {
         gdi_lock_hold g;
         gdi_dc *dc = gdi_get_dc_locked(h);
@@ -721,7 +739,7 @@ static __attribute__((noinline)) BOOL delete_dc(HDC h)
         }   /* (CloseMetaFile ends G_METADC: sweep118; DC-typed invalid handles preserve LastError: S120-GSA-14) */
         if (dc->owner_kind != 0) return TRUE;
         if (dc->mf) fh = tt_mf_detach_fh(dc);
-        dc_detach_locked(dc, &late);
+        dc_detach_locked(dc, nullptr, false, &late);
         recycle = dc;
     }
     g_dc_pool.free_dc_no_slot(recycle);
@@ -825,7 +843,7 @@ static WINAPI TT_NOSP int tt_SaveDC(HDC h)
 static void attach_bitmap(gdi_dc *dc, gdi_bitmap *b, gdi_late_bits *late = nullptr);
 static WINAPI __attribute__((noinline, cold)) BOOL restore_dc_slow(HDC h, int level)
 {
-    gdi_late_bits late;
+    dc_late_bits late;
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -838,7 +856,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL restore_dc_slow(HDC h, int le
         gdi_dcstate disc = dc->saved.back();
         dc->saved.pop_back();
         state_release(disc);
-        release_saved_bitmap(dc, disc.bitmap, &late);
+        release_saved_bitmap(dc, disc.bitmap, late.slot());
     }
     gdi_dcstate s = dc->saved.back();
     dc->saved.pop_back();
@@ -858,9 +876,9 @@ static WINAPI __attribute__((noinline, cold)) BOOL restore_dc_slow(HDC h, int le
     dc->s = s;
     if (dc->kind == 0) {   /* the bitmap of the restored state */
         gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get_locked(s.bitmap, G_BITMAP));
-        if (b && b != dc->surface && (!b->in_dc || b->in_dc == dc)) attach_bitmap(dc, b, &late);
+        if (b && b != dc->surface && (!b->in_dc || b->in_dc == dc)) attach_bitmap(dc, b, late.slot());
         else if (dc->surface) dc->s.bitmap = dc->surface->handle;
-        release_saved_bitmap(dc, s.bitmap, &late);
+        release_saved_bitmap(dc, s.bitmap, late.slot());
     }
     dc_fast_publish(dc);
     return TRUE;
@@ -2284,7 +2302,7 @@ static void display_mode_dims(int *vw, int *vh, int *bpp)
     int eb = m0 ? __atomic_load_n(&m0->emu_bpp, __ATOMIC_RELAXED) : 0;
     *bpp = eb ? eb : 32;
 }
-static void destroy_display_bitmap_locked(gdi_obj *cur)
+static void destroy_display_bitmap_locked(gdi_obj *cur, gdi_late_bits *late = nullptr)
 {
     __atomic_store_n(&tt_gdi::display_bmp_handle, 0u, __ATOMIC_RELEASE);
     display_bmp = nullptr;
@@ -2293,7 +2311,7 @@ static void destroy_display_bitmap_locked(gdi_obj *cur)
         cur->stock = false;
         cur->selected = 0;
         cur->doomed = false;
-        destroy(cur);
+        destroy(cur, late);
     }
 }
 bool tt_gdi::display_bitmap_stale_invalidate_locked()
@@ -2306,25 +2324,65 @@ bool tt_gdi::display_bitmap_stale_invalidate_locked()
     destroy_display_bitmap_locked(cur);
     return true;
 }
-static HGDIOBJ get_display_bitmap_locked()
+static HGDIOBJ get_display_bitmap_locked(gdi_late_bits *late = nullptr)
 {
     int vw, vh, bpp;
     display_mode_dims(&vw, &vh, &bpp);
     gdi_obj *cur = display_bmp ? gdi_get_locked(display_bmp, G_BITMAP) : nullptr;
     if (cur && display_bmp_w == vw && display_bmp_h == vh && display_bmp_bpp == bpp) return display_bmp;
-    destroy_display_bitmap_locked(cur);
+    destroy_display_bitmap_locked(cur, late);
     gdi_bitmap *b = new_bitmap(vw, vh, 32);
     if (!b) return nullptr;
     b->window_surface = true;
     b->selected = 1;
-    HGDIOBJ h = gdi_add(b);
-    if (!h) return nullptr;
+    HGDIOBJ h = gdi_add_locked(b);
+    if (!h) { destroy(b, late); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     display_bmp = h;
     display_bmp_w = vw;
     display_bmp_h = vh;
     display_bmp_bpp = bpp;
     __atomic_store_n(&tt_gdi::display_bmp_handle, (uint32_t)(uintptr_t)h, __ATOMIC_RELEASE);
     return h;
+}
+/* Allocate/replace the virtual-screen display bitmap outside gdi_lock (LONG-7). */
+static HGDIOBJ get_display_bitmap_offlock(gdi_late_bits *late)
+{
+    int vw, vh, bpp;
+    display_mode_dims(&vw, &vh, &bpp);
+    gdi_bitmap *b = new_bitmap(vw, vh, 32);
+    if (!b) return nullptr;
+    b->window_surface = true;
+    b->selected = 1;
+    HGDIOBJ h = nullptr;
+    bool retry = false;
+    {
+        gdi_lock_hold g;
+        int vw2, vh2, bpp2;
+        display_mode_dims(&vw2, &vh2, &bpp2);
+        gdi_obj *cur = display_bmp ? gdi_get_locked(display_bmp, G_BITMAP) : nullptr;
+        if (cur && display_bmp_w == vw2 && display_bmp_h == vh2 && display_bmp_bpp == bpp2) {
+            h = display_bmp;
+        } else if (vw2 == vw && vh2 == vh && bpp2 == bpp) {
+            destroy_display_bitmap_locked(cur, late);
+            h = gdi_add_locked(b);
+            if (h) {
+                display_bmp = h;
+                display_bmp_w = vw;
+                display_bmp_h = vh;
+                display_bmp_bpp = bpp;
+                __atomic_store_n(&tt_gdi::display_bmp_handle, (uint32_t)(uintptr_t)h, __ATOMIC_RELEASE);
+                b = nullptr;
+            } else {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            }
+        } else {
+            retry = true;
+        }
+    }
+    if (b) { free(b->mem); delete b; }
+    if (!retry) return h;
+    gdi_lock_hold g;
+    return get_display_bitmap_locked(late);
 }
 static WINAPI __attribute__((noinline, cold)) HGDIOBJ get_current_object_slow(HDC h, UINT type)
 {
@@ -2333,21 +2391,34 @@ static WINAPI __attribute__((noinline, cold)) HGDIOBJ get_current_object_slow(HD
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    gdi_lock_hold g;
-    gdi_dc *dc = gdi_get_dc_locked(h);
-    if (!dc || dc->type == G_METADC) return nullptr;
-    dc_fast_publish(dc);
-    switch (type) {
-    case G_PEN: case G_EXTPEN: return dc->s.pen;
-    case G_BRUSH: return dc->s.brush;
-    case G_FONT: return dc->s.font;
-    case G_PAL: return dc->s.palette;
-    case G_BITMAP:
-        if (dc->kind == 0) return dc->s.bitmap;
-        if ((dc->kind == 1 || dc->kind == 2 || dc->kind == 3) && !dc->print) return get_display_bitmap_locked();
-        return nullptr;
-    case 14: return tt_gdi_get_colorspace(dc->handle); /* OBJ_COLORSPACE */
+    gdi_late_bits late;
+    bool need_display_bmp = false;
+    {
+        gdi_lock_hold g;
+        gdi_dc *dc = gdi_get_dc_locked(h);
+        if (!dc || dc->type == G_METADC) return nullptr;
+        dc_fast_publish(dc);
+        switch (type) {
+        case G_PEN: case G_EXTPEN: return dc->s.pen;
+        case G_BRUSH: return dc->s.brush;
+        case G_FONT: return dc->s.font;
+        case G_PAL: return dc->s.palette;
+        case G_BITMAP:
+            if (dc->kind == 0) return dc->s.bitmap;
+            if ((dc->kind == 1 || dc->kind == 2 || dc->kind == 3) && !dc->print) {
+                int vw, vh, bpp;
+                display_mode_dims(&vw, &vh, &bpp);
+                if (display_bmp && gdi_get_locked(display_bmp, G_BITMAP) &&
+                    display_bmp_w == vw && display_bmp_h == vh && display_bmp_bpp == bpp)
+                    return display_bmp;
+                need_display_bmp = true;
+                break;
+            }
+            return nullptr;
+        case 14: return tt_gdi_get_colorspace(dc->handle); /* OBJ_COLORSPACE */
+        }
     }
+    if (need_display_bmp) return get_display_bitmap_offlock(&late);
     return nullptr;
 }
 static WINAPI TT_NOSP HGDIOBJ tt_GetCurrentObject(HDC h, UINT type)

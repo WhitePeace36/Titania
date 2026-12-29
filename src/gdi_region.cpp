@@ -913,7 +913,8 @@ static void client_size(tt_window *w, int *cw, int *ch)
 }
 int tt_window_glass(const tt_window *w);   /* user32_ext.cpp */
 /* exact: UpdateLayeredWindow was given the size */
-static gdi_bitmap *window_surface(tt_window *top, bool create, bool exact)
+static gdi_bitmap *window_surface(tt_window *top, bool create, bool exact,
+                                  std::vector<std::shared_ptr<uint8_t>> *old_backings = nullptr)
 {
     gdi_guard g;
     RECT sr; tt_window_surface_rect(top, &sr);   /* client area plus menu bar and scroll bars */
@@ -933,6 +934,7 @@ static gdi_bitmap *window_surface(tt_window *top, bool create, bool exact)
             if (!nb) return b;
             gdi_surface_wait_idle(b);
             for (int y = 0; y < std::min(ch, b->h); y++) memcpy(m + (long)y * stride, b->top + (long)y * b->pitch, (size_t)std::min(cw, b->w) * 4);
+            if (old_backings && e.backing) old_backings->push_back(std::move(e.backing));
             e.backing = std::move(nb);
             b->mem = b->top = m; b->w = cw; b->h = ch; b->stride = b->pitch = stride;
             e.seq++;
@@ -953,7 +955,11 @@ static gdi_bitmap *window_surface(tt_window *top, bool create, bool exact)
     b->surface_entry = &it->second;
     return b;
 }
-gdi_bitmap *gdi_window_surface(tt_window *top, bool create) { return window_surface(top, create, false); }
+gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
+{
+    std::vector<std::shared_ptr<uint8_t>> dead_backings;
+    return window_surface(top, create, false, &dead_backings);
+}
 extern "C" bool tt_gdi_is_own_dc(HDC h)
 {
     gdi_guard g;
@@ -993,6 +999,7 @@ extern "C++" void tt_gdi_class_destroyed(unsigned serial)
 void gdi_window_destroyed(tt_window *w)
 {
     std::vector<pending_present> jobs;
+    std::shared_ptr<uint8_t> dead_backing;
     {
         gdi_guard g;
         if (auto it = surfaces.find(w->hwnd); it != surfaces.end())
@@ -1049,10 +1056,12 @@ void gdi_window_destroyed(tt_window *w)
             for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next)
                 if (dc->surface == bmp) dc->surface = default_bitmap;
             bmp->surface_entry = nullptr;
+            dead_backing = std::move(it->second.backing);
             delete bmp;
             surfaces.erase(it);
         }
     }
+    dead_backing.reset();
     if (!jobs.empty()) dispatch_presents(jobs);
 }
 /* point a window DC at the window's place in its toplevel's surface, clipped as Windows clips it:
@@ -1064,12 +1073,13 @@ enum { DCX_WINDOW_ = 0x1, DCX_CLIPCHILDREN_ = 0x8, DCX_CLIPSIBLINGS_ = 0x10, DCX
        DCX_ULW_ = 0x40000000, DCX_ULW_SIZE_ = 0x20000000 /* ours: tt_gdi_ulw_dc */ };
 extern bool tt_window_draws_nowhere(tt_window *w), tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *layers);   /* user32_ext.cpp */
 extern void tt_layered_compose(tt_window *w);
-static bool place_window_dc(gdi_dc *dc, DWORD flags)
+static bool place_window_dc(gdi_dc *dc, DWORD flags,
+                            std::vector<std::shared_ptr<uint8_t>> *old_backings = nullptr)
 {
     tt_window *w = tt_window_get(dc->hwnd);
     if (!w) return false;
     tt_window *top = toplevel_of(w);
-    gdi_bitmap *surf = window_surface(top, true, (flags & DCX_ULW_SIZE_) && w == top);
+    gdi_bitmap *surf = window_surface(top, true, (flags & DCX_ULW_SIZE_) && w == top, old_backings);
     if (!surf) { if (!dc->surface) dc->surface = default_bitmap; return false; }
     dc->surface = surf;
     gdi_surface_wait_idle(dc->surface);
@@ -1306,6 +1316,7 @@ static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWO
     auto get_desktop = TT_BUILTIN_FN("user32", GetDesktopWindow, HWND);
     HWND desk = get_desktop ? get_desktop() : nullptr;
     std::vector<pending_present> jobs;
+    std::vector<std::shared_ptr<uint8_t>> dead_backings;
     HDC ret = nullptr;
     {
         gdi_guard g;
@@ -1334,7 +1345,7 @@ static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWO
                 if (gdi_dc *dc = gdi_get_dc(it->second)) {
                     if (!(flags & DCX_LOCKWINDOWUPDATE_)) dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
                     if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
-                    if (!dc->in_paint) place_window_dc(dc, flags);
+                    if (!dc->in_paint) place_window_dc(dc, flags, &dead_backings);
                     return it->second;
                 }
             }
@@ -1353,7 +1364,7 @@ static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWO
                     if (!(flags & DCX_LOCKWINDOWUPDATE_)) dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
                     dc->hwnd = hwnd; dc->whole_window = false;
                     if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
-                    if (!dc->in_paint) place_window_dc(dc, flags);
+                    if (!dc->in_paint) place_window_dc(dc, flags, &dead_backings);
                     ret = it->second;
                 }
             }
@@ -1366,7 +1377,7 @@ static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWO
             dc->owner_kind = is_own ? 1 : is_cls ? 2 : 0;
             dc->dcex_flags = flags & DCX_ULW_;
             if (rtl) dc->s.layout |= 1 /* LAYOUT_RTL */;
-            if (!place_window_dc(dc, flags)) { dc_free(dc); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+            if (!place_window_dc(dc, flags, &dead_backings)) { dc_free(dc); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             HDC h = (HDC)gdi_add(dc);
             if (h) {
                 if (is_own) own_dcs[hwnd] = h;
@@ -1380,16 +1391,18 @@ static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWO
 }
 extern "C" void tt_gdi_window_resized(HWND hwnd)
 {
+    std::vector<std::shared_ptr<uint8_t>> dead_backings;
     gdi_guard g;
     if (auto it = surfaces.find(hwnd); it != surfaces.end())
         gdi_surface_wait_idle(it->second.bmp);
     /* Re-place active window DCs on resize: keeps the surface valid, preserves explicit BeginPaint
      * update clip (dce.c:417), and lets full-client BeginPaint expand to the new client rect (dce.c:428). */
     for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next)
-        if (dc->hwnd == hwnd) place_window_dc(dc, DCX_USESTYLE_ | (dc->dcex_flags & DCX_LOCKWINDOWUPDATE_));
+        if (dc->hwnd == hwnd) place_window_dc(dc, DCX_USESTYLE_ | (dc->dcex_flags & DCX_LOCKWINDOWUPDATE_), &dead_backings);
 }
 extern "C" void tt_gdi_lock_update_changed(HWND hwnd)
 {
+    std::vector<std::shared_ptr<uint8_t>> dead_backings;
     gdi_guard g;
     for (gdi_dc *dc = win_dc_head; dc; dc = dc->win_dc_next) {
         if (!dc->hwnd) continue;
@@ -1401,7 +1414,7 @@ extern "C" void tt_gdi_lock_update_changed(HWND hwnd)
             if (!tw) break;
             cur = tw->parent;
         }
-        if (match) place_window_dc(dc, DCX_USESTYLE_ | (dc->dcex_flags & DCX_LOCKWINDOWUPDATE_));
+        if (match) place_window_dc(dc, DCX_USESTYLE_ | (dc->dcex_flags & DCX_LOCKWINDOWUPDATE_), &dead_backings);
     }
 }
 static WINAPI TT_NOSP HDC tt_GetDC(HWND h) { return window_dc(h, false, DCX_USESTYLE_); }
@@ -1411,6 +1424,7 @@ static WINAPI TT_NOSP HDC tt_GetWindowDC(HWND h) { return window_dc(h, true, DCX
 HDC tt_gdi_ulw_dc(HWND h, bool size) { return window_dc(h, true, DCX_USESTYLE_ | DCX_ULW_ | (size ? DCX_ULW_SIZE_ : 0)); }
 static WINAPI __attribute__((noinline, cold)) void get_dc_ex_apply_clip(HDC h_dc, HGDIOBJ clip, DWORD flags)
 {
+    std::vector<std::shared_ptr<uint8_t>> dead_backings;
     gdi_guard g;
     if (gdi_dc *dc = gdi_get_dc(h_dc)) {
         if (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_)) {
@@ -1427,7 +1441,7 @@ static WINAPI __attribute__((noinline, cold)) void get_dc_ex_apply_clip(HDC h_dc
         }
         if (flags & DCX_LOCKWINDOWUPDATE_) dc->dcex_flags |= DCX_LOCKWINDOWUPDATE_;
         else dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
-        if (dc->hwnd) place_window_dc(dc, flags);
+        if (dc->hwnd) place_window_dc(dc, flags, &dead_backings);
     }
 }
 static WINAPI TT_NOSP HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
@@ -1442,6 +1456,7 @@ static void refresh_held_dirty_locked(void);
 static WINAPI __attribute__((noinline)) int release_dc_impl(HWND hwnd, HDC h)
 {
     std::vector<pending_present> jobs;
+    std::vector<std::shared_ptr<uint8_t>> dead_backings;
     int ret = 0;
     bool recorder = false;
     {
@@ -1464,7 +1479,7 @@ static WINAPI __attribute__((noinline)) int release_dc_impl(HWND hwnd, HDC h)
             bool is_own = dc->owner_kind != 0;
             if (is_own) {
                 dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
-                if (dc->hwnd && !dc->in_paint) place_window_dc(dc, DCX_USESTYLE_);
+                if (dc->hwnd && !dc->in_paint) place_window_dc(dc, DCX_USESTYLE_, &dead_backings);
             }
             if (dc->kind == 1 && !dc->hwnd) {
                 if (!is_own) dc_free(dc);   /* reclaim detached cross-thread cache DC */
@@ -1587,7 +1602,7 @@ static void begin_paint_undo(void *p)
 }
 /* BeginPaint: the update region becomes the DC's clip and is validated; WM_NCPAINT if the frame is
  * due, WM_ERASEBKGND only if an erase was asked for (it erases the update region, nothing else). */
-static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
+static WINAPI __attribute__((noinline)) HDC begin_paint_impl(HWND h, PAINTSTRUCT_ *ps)
 {
     gdi_ensure_gui_thread();
     tt_window *w = tt_window_get(h);
@@ -1676,8 +1691,9 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
     }
     return dc;
 }
+static WINAPI TT_NOSP HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps) { return begin_paint_impl(h, ps); }
 void tt_user_painted(void);   /* user32_msg.cpp */
-static WINAPI BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps)
+static WINAPI __attribute__((noinline)) BOOL end_paint_impl(HWND h, const PAINTSTRUCT_ *ps)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     PAINTSTRUCT_ p;
@@ -1695,6 +1711,7 @@ static WINAPI BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps)
     if (defer_depth == 1) tt_user_painted();   /* (more: inside an UpdateWindow, whose caller may be half way through its own paint) */
     return TRUE;
 }
+static WINAPI TT_NOSP BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps) { return end_paint_impl(h, ps); }
 static WINAPI BOOL tt_GdiFlush(void)
 {
     std::vector<pending_present> jobs;

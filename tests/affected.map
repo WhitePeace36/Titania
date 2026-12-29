@@ -20651,3 +20651,12 @@ src/msxml.cpp                         ^test_h32_p0_mfsess_ptr_1440\b
 src/opcservices.cpp                   ^test_h32_p0_mfsess_ptr_1440\b
 src/xps.cpp                           ^test_h32_p0_mfsess_ptr_1440\b
 tests/test_h32_p0_mfsess_ptr_1440.c   ^test_h32_p0_mfsess_ptr_1440\b
+
+# test_h32_long_reg_gdi_1440: Bug Hunt 32 Lock-Contention & Parity (gdi_dc, gdi_region, registry, uring, kernel32_more, proclist)
+src/gdi_dc.cpp                        ^test_h32_long_reg_gdi_1440\b
+src/gdi_region.cpp                    ^test_h32_long_reg_gdi_1440\b
+src/registry.cpp                      ^test_h32_long_reg_gdi_1440\b
+src/uring.cpp                         ^test_h32_long_reg_gdi_1440\b
+src/kernel32_more.cpp                 ^test_h32_long_reg_gdi_1440\b
+src/proclist.cpp                      ^test_h32_long_reg_gdi_1440\b
+tests/test_h32_long_reg_gdi_1440.c    ^test_h32_long_reg_gdi_1440\b
