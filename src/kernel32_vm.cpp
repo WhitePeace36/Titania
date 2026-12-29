@@ -9740,8 +9740,50 @@ void tt_vm_release_eos_page(void)
         munmap((void *)lo, sz);
     }
 }
+struct eos_win_slot { uintptr_t lo, sz; };
+static eos_win_slot eos_win_pending[2];
+static int eos_win_count;
+static bool eos_win_released;
+/* Cut a 64 KiB trampoline window out of vm_free (still PROT_NONE until tt_vm_release_eos_windows()) so
+ * neither guest VirtualAlloc/DLL loads nor startup host mmap(NULL) can claim it before EAC's mmap hook. */
+void tt_vm_reserve_eos_window(uintptr_t lo, size_t size)
+{
+    if (!vm_npool || !lo || !size || (lo & 0xFFFFu) || (size & 0xFFFFu) || lo > ~(uintptr_t)0 - size) return;
+    const uintptr_t hi = lo + size;
+    bool unmap_now = false;
+    mem_lock_enter();
+    vm_free_node *fn = vm_free_at(lo);
+    if (fn && fn->lo <= lo && hi <= fn->hi && !region_overlaps_locked(lo, hi) && !vm_busy_overlaps_locked(lo, hi) &&
+        vm_cut(fn, lo, hi)) {
+        if (!eos_win_released && eos_win_count < (int)(sizeof eos_win_pending / sizeof eos_win_pending[0]))
+            eos_win_pending[eos_win_count++] = { lo, size };
+        else
+            unmap_now = true;
+    }
+    mem_lock_leave(false);
+    if (unmap_now) {
+        tt::KeepErrno keep_errno;
+        munmap((void *)lo, size);
+    }
+}
+void tt_vm_release_eos_windows(void)
+{
+    eos_win_slot todo[2];
+    mem_lock_enter();
+    eos_win_released = true;
+    int n = eos_win_count;
+    for (int i = 0; i < n; i++) todo[i] = eos_win_pending[i];
+    eos_win_count = 0;
+    mem_lock_leave(false);
+    if (n) {
+        tt::KeepErrno keep_errno;
+        for (int i = 0; i < n; i++) munmap((void *)todo[i].lo, todo[i].sz);
+    }
+}
 #else
 void tt_vm_release_eos_page(void) {}
+void tt_vm_reserve_eos_window(uintptr_t, size_t) {}
+void tt_vm_release_eos_windows(void) {}
 static uintptr_t user_limit = 0x7FFEFFFFu;
 uintptr_t tt_max_app_address(void) { return user_limit; }
 uintptr_t tt_vm_place_top(void) { return user_limit; }

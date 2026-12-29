@@ -4869,6 +4869,13 @@ int main(int argc, char **argv, char **envp)
     { extern void tt_proton_host_env_init(void); tt_proton_host_env_init(); }   /* host setenv: before GPU preload & first thread */
     { extern void tt_address_space_init(const char *exe, char **argv); tt_address_space_init(exe_path, argv); }   /* before anything is mapped for the program */
 #else
+    /* Preload ntdll.so before tt_address_space_init() on EOS games so ld-linux maps it in normal 47-bit
+     * ELF space next to libc.so.6 and tt_address_space_init() naturally excludes its VMA. */
+    {
+        extern bool tt_eac_enabled(void);
+        extern void tt_unixlib_preload_shim(void);
+        if (tt_eac_enabled() && getenv("EAC_LAUNCHERDIR")) tt_unixlib_preload_shim();
+    }
     { extern void tt_address_space_init(const char *exe, char **argv); tt_address_space_init(exe_path, argv); }   /* before anything is mapped for the program */
     /* The program's main thread starts now and waits until the process is set up: its id is what a parent's
      * CreateProcess reports, and the parent waits for it (the setup below takes 3-6 ms, the start before it 7) */

@@ -5678,6 +5678,24 @@ static __attribute__((noinline, cold)) void log_file_back_skip(const char *n, co
     if (tt_debug || tt_anticheat_eos_game())
         tt_log("file-back %s.dll from %s skipped: %s\n", n, path[0] ? path : "(no prefix)", why);
 }
+struct core_fb_record { const char *name; char path[PATH_MAX]; };
+static core_fb_record core_fb_paths[3] = { { "ntdll", "" }, { "kernel32", "" }, { "kernelbase", "" } };
+static void record_core_fb_path(const char *n, const char *p)
+{
+    for (auto &r : core_fb_paths) {
+        if (!strcmp(r.name, n)) {
+            snprintf(r.path, sizeof r.path, "%s", p ? p : "");
+            return;
+        }
+    }
+}
+void tt_builtin_log_core_file_back_paths(void)
+{
+    static bool logged;
+    if (!tt_debug || __atomic_exchange_n(&logged, true, __ATOMIC_RELAXED)) return;
+    for (const auto &r : core_fb_paths)
+        if (r.path[0]) tt_log("file-back: %s.dll -> %s\n", r.name, r.path);
+}
 /* Map [0, map_len) from fd per section with PROT_READ|PROT_WRITE (matching Wine virtual.c map_pe_header +
  * map_file_into_view), restore live header/IAT/saved .text pages, then tighten to RO / RX via mprotect(). */
 static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_t map_len, int fd,
@@ -5739,6 +5757,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     struct stat st = {};
     char (&path)[PATH_MAX] = fb.p->path;
     uint8_t (&hdr)[0x1000] = fb.p->hdr;
+    const bool is_core = !strcmp(n, "ntdll") || !strcmp(n, "kernel32") || !strcmp(n, "kernelbase");
     if (map_len > L.text_end && mod_size >= map_len) {
         auto try_open = [&](const char *cand, bool fallback_on_missing) -> bool {
             struct stat cst = {};
@@ -5769,7 +5788,6 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
             st = cst;
             return true;
         };
-        const bool is_core = !strcmp(n, "ntdll") || !strcmp(n, "kernel32") || !strcmp(n, "kernelbase");
         bool decided = false;
         if (is_core) {
             extern bool tt_syscall_stubs_native(void);
@@ -5778,16 +5796,22 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                 std::string rtd = tt_runtime_dir();
                 if (!rtd.empty()) {
                     char cand[PATH_MAX];
-                    int cn = snprintf(cand, sizeof cand, "%s/x86_64-windows/%s.dll", rtd.c_str(), n);
-                    if (cn > 0 && (size_t)cn < sizeof cand)
-                        decided = try_open(cand, /*fallback_on_missing=*/true);
+                    for (const char *sub : { "wine/x86_64-windows", "x86_64-windows" }) {
+                        int cn = snprintf(cand, sizeof cand, "%s/%s/%s.dll", rtd.c_str(), sub, n);
+                        if (cn > 0 && (size_t)cn < sizeof cand &&
+                            (decided = try_open(cand, /*fallback_on_missing=*/true)))
+                            break;
+                    }
                 }
             }
             if (!decided && tt_prefix && *tt_prefix) {
                 char cand[PATH_MAX];
-                int cn = snprintf(cand, sizeof cand, "%s/x86_64-windows/%s.dll", tt_prefix, n);
-                if (cn > 0 && (size_t)cn < sizeof cand)
-                    decided = try_open(cand, /*fallback_on_missing=*/true);
+                for (const char *sub : { "wine/x86_64-windows", "x86_64-windows" }) {
+                    int cn = snprintf(cand, sizeof cand, "%s/%s/%s.dll", tt_prefix, sub, n);
+                    if (cn > 0 && (size_t)cn < sizeof cand &&
+                        (decided = try_open(cand, /*fallback_on_missing=*/true)))
+                        break;
+                }
             }
         }
         if (!decided && tt_prefix && *tt_prefix) {
@@ -5829,7 +5853,8 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
                 ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? iat : nullptr, saved_text, &e);
                 close(fd);
                 fd = -1;
-                if (!ok) tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
+                if (ok) { if (is_core) record_core_fb_path(n, path); }
+                else tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
             }
             if (!ok) lazy_dir_build(d, false);
             chain_late(d);
@@ -5893,7 +5918,8 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     int e = 0;
     bool ok = file_back_map_sections(d.base, L, map_len, fd, hdr, iat_lo, iat_lo ? saved_iat : nullptr, saved_text, &e);
     close(fd);
-    if (!ok) tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
+    if (ok) { if (is_core) record_core_fb_path(n, path); }
+    else tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
 }
 /* Materialise loaded core/GUI builtin DLLs' (ntdll, kernel32, kernelbase, win32u, user32, gdi32) export directories
  * and back their headers, .text, .rdata, .pdata, and .rsrc with their system32 files (byte-for-byte identical except
@@ -6478,6 +6504,17 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         m->base = (uint8_t *)tt_vm_map(NULL, m->size, dir ? PROT_NONE : PROT_READ | PROT_WRITE,
                                        TT_VM_TOP_DOWN | TT_VM_HEADROOM | TT_VM_BUILTIN_GAP);
     if (!m->base) { tt_log("out of address space for %s\n", m->name); abort(); }
+#ifdef __x86_64__
+    /* Reserve a 64 KiB trampoline window immediately below ntdll.dll and kernel32.dll inside BUILTIN_GAP
+     * for EOS EAC processes so MAP_FIXED_NOREPLACE succeeds after tt_vm_release_eos_windows(). */
+    if ((!strcmp(lname_noext, "ntdll") || !strcmp(lname_noext, "kernel32")) && (uintptr_t)m->base >= 0x10000u) {
+        extern bool tt_anticheat_eos_process(void);
+        if (tt_anticheat_eos_process()) {
+            extern void tt_vm_reserve_eos_window(uintptr_t lo, size_t size);
+            tt_vm_reserve_eos_window((uintptr_t)m->base - 0x10000u, 0x10000u);
+        }
+    }
+#endif
     if (dir) mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
     builtin_headers(m->base, lname_noext, L, (uintptr_t)m->base);
     if (dir && !L.nt_body) m->entry = m->base + (L.thunk_end - LAZY_THUNK);

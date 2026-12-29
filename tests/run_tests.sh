@@ -9284,6 +9284,23 @@ run "test_h43_p1_ldr_share_1440 (Bug Hunt 43 P1/P2: loader_api load_datafile pee
 run "test_h34_p1_kmt_etw_vk_1440 (Bug Hunt 34 P1/P2: d3dkmt multi-waiter retire & cache-line pad, dbghelp ABA, vulkan evfd EINTR, etw off-lock flush/rt_cv/O_NOFOLLOW, esent fd_sync/poke, msvfw32 RLE delta, wldap32 BER neg int)" "TEST_H34_P1_KMT_ETW_VK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h34_p1_kmt_etw_vk_1440.exe
 run "test_h37_p1_ws2ext_rpc_1440 (Hunt 37 P1 WS2_32_ext + RPCRT4_ext: ProcessSocketNotifications IO_COMPLETION_MODIFY_STATE, ws2_32_ext KeepErrno + overlapped submit rollback, rpcrt4_ext async_recv_worker at_end UnwindUndo)" "TEST_H37_P1_WS2EXT_RPC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h37_p1_ws2ext_rpc_1440.exe
 run "test_h34_p2_cio06_sc08_1440 (Bug Hunt 34 P2 H34-CIO-06 & H34-SC-08: uncapped msi_product .lnk/Patches/adv-script, durable fsync+parent-dir sync across winspool/wmvcore/msi_product/proton/prefix_tools)" "TEST_H34_P2_CIO06_SC08_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_PRINT_CUPS=0 TITANIA_STRICT=1 prlimit --core=1 ../titania test_h34_p2_cio06_sc08_1440.exe
+run "test_p0_bodycam_eac_p4_1440 (BODYCAM-EAC-P4: 47-bit wine/x86_64-unix/ntdll.so preload, wine/x86_64-windows core DLL file-backing + debug path trace, +/-2GiB MAP_FIXED_NOREPLACE trampoline windows below ntdll & kernel32)" "TEST_P0_BODYCAM_EAC_P4_1440 OK" sh -c '
+  set -e
+  T=$(mktemp -d /tmp/bodycam_eac_p4.XXXXXX)
+  trap "rm -rf \"\$T\"" EXIT
+  base="prlimit --core=1 env -u EAC_LAUNCHERDIR -u TITANIA_EAC -u TITANIA_DEBUG -u TITANIA_LOG WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1"
+  $base ../titania test_p0_bodycam_eac_p4_1440.exe --normal
+  $base EAC_LAUNCHERDIR=/nowhere TITANIA_DEBUG=1 TITANIA_LOG="$T/eos.log" ../titania test_p0_bodycam_eac_p4_1440.exe --eos-child
+  case $(../titania --version) in
+    *i386*) ;;
+    *)
+      grep -q "file-back: ntdll.dll -> .*/wine/x86_64-windows/ntdll.dll" "$T/eos.log"
+      grep -q "file-back: kernel32.dll -> .*/wine/x86_64-windows/kernel32.dll" "$T/eos.log"
+      grep -q "file-back: kernelbase.dll -> .*/wine/x86_64-windows/kernelbase.dll" "$T/eos.log"
+      ;;
+  esac
+  echo "TEST_P0_BODYCAM_EAC_P4_1440 OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -149,12 +149,17 @@ do_build() {
         for f in "$tmp"/titania/*/titania "$tmp"/titania/*/ntdll.so "$tmp"/titania/*/wine*-preloader; do [ -f "$f" ] && strip --strip-debug "$f"; done
     fi
     # hard links made after strip (which writes a new file); install's cp -a keeps them links
-    mkdir -p "$tmp/titania/x86_64/x86_64-unix"
+    mkdir -p "$tmp/titania/x86_64/wine/x86_64-unix" "$tmp/titania/x86_64/x86_64-unix"
+    ln -f "$tmp/titania/x86_64/ntdll.so" "$tmp/titania/x86_64/wine/x86_64-unix/ntdll.so"
     ln -f "$tmp/titania/x86_64/ntdll.so" "$tmp/titania/x86_64/x86_64-unix/ntdll.so"
-    if [ -d "$b/x86_64-windows" ]; then
-        mkdir -p "$tmp/titania/x86_64/x86_64-windows"
+    core_win=
+    if [ -d "$b/wine/x86_64-windows" ]; then core_win="$b/wine/x86_64-windows"
+    elif [ -d "$b/x86_64-windows" ]; then core_win="$b/x86_64-windows"; fi
+    if [ -n "$core_win" ]; then
+        mkdir -p "$tmp/titania/x86_64/wine/x86_64-windows" "$tmp/titania/x86_64/x86_64-windows"
         for f in ntdll.dll kernel32.dll kernelbase.dll; do
-            cpf "$b/x86_64-windows/$f" "$tmp/titania/x86_64/x86_64-windows/$f" 644
+            cpf "$core_win/$f" "$tmp/titania/x86_64/wine/x86_64-windows/$f" 644
+            ln -f "$tmp/titania/x86_64/wine/x86_64-windows/$f" "$tmp/titania/x86_64/x86_64-windows/$f"
         done
     fi
     ln -f "$tmp/titania/x86_64/titania" "$tmp/titania/x86_64/wine64"

@@ -545,8 +545,8 @@ void tt_anticheat_name_prepare(void)
     }
     if (!named) prctl(PR_SET_NAME, TT_64 ? "wine64" : "wine", 0, 0, 0);
 #ifdef __x86_64__
-    /* Match Wine/Proton loader/main.c: dlopen x86_64-unix/ntdll.so right after PRCTL #1 and BEFORE
-     * PRCTL #2 and any PE DLL mmap() so EAC v1.9.0's _dl_debug_state hook sees ntdll.so first. */
+    /* Match Wine/Proton loader/main.c: dlopen wine/x86_64-unix/ntdll.so before PRCTL #2 and any PE DLL
+     * mmap() (idempotent fallback if process.cpp already preloaded it before tt_address_space_init()). */
     extern void tt_unixlib_preload_shim();
     tt_unixlib_preload_shim();
 #endif
@@ -557,8 +557,14 @@ void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loade
     if (!eos_game()) {
 #ifdef __x86_64__
         if (mapped) {
+            if (tt_anticheat_eos_process()) {
+                extern void tt_vm_release_eos_windows(void);   /* kernel32_vm.cpp */
+                tt_vm_release_eos_windows();
+            }
             extern void tt_builtin_file_back_base_dlls(void);   /* loader.cpp */
             tt_builtin_file_back_base_dlls();
+            extern void tt_builtin_log_core_file_back_paths(void);   /* loader.cpp */
+            tt_builtin_log_core_file_back_paths();
         }
 #endif
         tt_lazy_dir_plans_end();
@@ -608,7 +614,8 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         if (game_main_teb) {
             extern std::string tt_runtime_dir();
             /* these must never exist in the runtime: they would load with constructors running on the borrowed TEB */
-            udir = tt_runtime_dir() + "/x86_64-unix";
+            std::string rtd = tt_runtime_dir();
+            udir = is_dir(rtd + "/wine/x86_64-unix") ? (rtd + "/wine/x86_64-unix") : (rtd + "/x86_64-unix");
             /* Titania's handlers take gs != 0 for a PE thread: no async signal may run here as the main thread */
             sigset_t async;
             sigfillset(&async);
@@ -634,6 +641,10 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
 #endif
         prctl(PR_SET_NAME, comm_name.c_str(), 0, 0, 0);   /* the kernel keeps 15 characters, as for Wine */
 #ifdef __x86_64__
+        if (tt_anticheat_eos_process()) {
+            extern void tt_vm_release_eos_windows(void);   /* kernel32_vm.cpp */
+            tt_vm_release_eos_windows();
+        }
         extern void tt_builtin_file_back_base_dlls(void);   /* loader.cpp */
         tt_builtin_file_back_base_dlls();
         if (gs_borrowed) {
@@ -648,6 +659,8 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             syscall(SYS_arch_prctl, ARCH_SET_GS, saved_gs);
             pthread_sigmask(SIG_SETMASK, &mask, NULL);
         }
+        extern void tt_builtin_log_core_file_back_paths(void);   /* loader.cpp */
+        tt_builtin_log_core_file_back_paths();
 #endif
         extern void tt_note_native_hooks(void);   /* loader.cpp */
         tt_note_native_hooks();

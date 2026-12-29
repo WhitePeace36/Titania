@@ -21789,3 +21789,10 @@ src/proton.cpp                        ^test_h34_p2_cio06_sc08_1440\b
 src/winspool.cpp                      ^test_h34_p2_cio06_sc08_1440\b
 src/wmvcore.cpp                       ^test_h34_p2_cio06_sc08_1440\b
 tests/test_h34_p2_cio06_sc08_1440.c   ^test_h34_p2_cio06_sc08_1440\b
+# test_p0_bodycam_eac_p4_1440: BODYCAM-EAC-P4 (47-bit wine/x86_64-unix/ntdll.so, wine/x86_64-windows core DLLs, trampoline windows)
+src/kernel32_vm.cpp                   ^test_p0_bodycam_eac_p4_1440\b
+src/anticheat.cpp                     ^test_p0_bodycam_eac_p4_1440\b
+src/unixlib.cpp                       ^test_p0_bodycam_eac_p4_1440\b
+src/loader.cpp                        ^test_p0_bodycam_eac_p4_1440\b
+src/process.cpp                       ^test_p0_bodycam_eac_p4_1440\b
+tests/test_p0_bodycam_eac_p4_1440.c   ^test_p0_bodycam_eac_p4_1440\b

@@ -111,6 +111,10 @@ static bool elf_class_ok(const std::string &p)
 }
 static std::string ntdll_shim_path(const std::string &dir)
 {
+    if (TT_64) {
+        std::string w = dir + "/wine/x86_64-unix/ntdll.so";
+        if (elf_class_ok(w)) return w;
+    }
     std::string u = dir + (TT_64 ? "/x86_64-unix/ntdll.so" : "/i386-unix/ntdll.so");
     if (elf_class_ok(u)) return u;
     return dir + "/ntdll.so";
