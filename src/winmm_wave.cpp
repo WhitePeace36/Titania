@@ -2131,14 +2131,24 @@ bool read_file(const WCHAR *name, tt::TryBuf &out)
     auto create = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
     HANDLE h = create(name, 0x80000000 /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) {   /* not in the current directory: the search path, like Windows */
-        WCHAR *path = (WCHAR *)malloc(1024 * sizeof(WCHAR));
-        if (!path) return false;
         /* a name without an extension gets ".wav" (Windows; Wine's wave.c; bug: not found); one that
          * ends with a dot has an (empty) extension and does not */
         const WCHAR wav[] = { '.', 'w', 'a', 'v', 0 };
-        DWORD n = api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW")(nullptr, name, wav, 1024, path, nullptr);
-        if (n) h = create(path, 0x80000000, 1, nullptr, 3, 0, nullptr);
-        free(path);
+        auto search = api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW");
+        DWORD cap = search(nullptr, name, wav, 0, nullptr, nullptr);
+        std::vector<WCHAR> path;
+        for (int tries = 0; tries < 4 && cap > 0; tries++) {
+            size_t need = (size_t)cap + 1;
+            if (need > UINT32_MAX || !tt::try_vec_grow(path, need)) break;
+            path.resize(need);
+            DWORD n = search(nullptr, name, wav, (DWORD)need, path.data(), nullptr);
+            if (n == 0) break;
+            if (n < need) {
+                h = create(path.data(), 0x80000000, 1, nullptr, 3, 0, nullptr);
+                break;
+            }
+            cap = n;
+        }
         if (h == (HANDLE)(LONG_PTR)-1) return false;
     }
     int64_t fsz = 0;
@@ -2173,25 +2183,54 @@ bool read_file(const WCHAR *name, tt::TryBuf &out)
 bool read_alias(const WCHAR *alias, tt::TryBuf &out)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    WCHAR key[256];
     const char *pre = "AppEvents\\Schemes\\Apps\\.Default\\";
-    size_t k = 0;
-    for (; pre[k]; k++) key[k] = (WCHAR)pre[k];
-    for (size_t i = 0; alias[i] && k < 240; i++) key[k++] = alias[i];
     const char *post = "\\.Current";
-    for (size_t i = 0; post[i]; i++) key[k++] = (WCHAR)post[i];
+    size_t pre_len = strlen(pre), alen = tt_wcslen(alias), post_len = strlen(post);
+    size_t klen = 0;
+    if (!tt::checked_add(pre_len, alen, &klen) || !tt::checked_add(klen, post_len + 1, &klen))
+        return false;
+    std::vector<WCHAR> key;
+    if (!tt::try_vec_grow(key, klen)) return false;
+    key.resize(klen);
+    size_t k = 0;
+    for (size_t i = 0; i < pre_len; i++) key[k++] = (WCHAR)pre[i];
+    for (size_t i = 0; i < alen; i++) key[k++] = alias[i];
+    for (size_t i = 0; i < post_len; i++) key[k++] = (WCHAR)post[i];
     key[k] = 0;
-    WCHAR *buf = (WCHAR *)malloc(2048 * sizeof(WCHAR));
-    if (!buf) return false;
-    WCHAR *val = buf, *exp = buf + 1024;
-    DWORD size = 1024 * sizeof(WCHAR);
-    bool ok = !api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW")(
-                  (HANDLE)(LONG_PTR)(LONG)0x80000001 /* HKEY_CURRENT_USER */, key, nullptr, 0x2 | 0x4 | 0x10000000 /* RRF_RT_REG_SZ | EXPAND_SZ | NOEXPAND */,
-                  nullptr, val, &size) && val[0] &&
-              api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW")(val, exp, 1024) &&
-              read_file(exp, out);
-    free(buf);
-    return ok;
+
+    auto reg_get = api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
+    const HANDLE hkcu = (HANDLE)(LONG_PTR)(LONG)0x80000001; /* HKEY_CURRENT_USER */
+    constexpr DWORD kRegFlags = 0x2 | 0x4 | 0x10000000; /* RRF_RT_REG_SZ | EXPAND_SZ | NOEXPAND */
+    DWORD cb = 0;
+    if (reg_get(hkcu, key.data(), nullptr, kRegFlags, nullptr, nullptr, &cb) != 0 || cb < sizeof(WCHAR))
+        return false;
+    std::vector<WCHAR> val;
+    bool got_val = false;
+    for (int tries = 0; tries < 4; tries++) {
+        size_t wcap = ((size_t)cb + sizeof(WCHAR) - 1) / sizeof(WCHAR) + 1;
+        if (wcap - 1 > UINT32_MAX / sizeof(WCHAR) || !tt::try_vec_grow(val, wcap)) return false;
+        val.resize(wcap);
+        memset(val.data(), 0, wcap * sizeof(WCHAR));
+        DWORD bytes = (DWORD)((wcap - 1) * sizeof(WCHAR));
+        LONG rc = reg_get(hkcu, key.data(), nullptr, kRegFlags, nullptr, val.data(), &bytes);
+        if (rc == 0) { got_val = val[0] != 0; break; }
+        if (rc != 234 /* ERROR_MORE_DATA */ || bytes <= cb) break;
+        cb = bytes;
+    }
+    if (!got_val) return false;
+
+    auto expand = api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
+    DWORD need = expand(val.data(), nullptr, 0);
+    std::vector<WCHAR> exp;
+    for (int tries = 0; tries < 4 && need > 0; tries++) {
+        if (!tt::try_vec_grow(exp, need)) return false;
+        exp.resize(need);
+        DWORD n = expand(val.data(), exp.data(), need);
+        if (n == 0) return false;
+        if (n <= need) return read_file(exp.data(), out);
+        need = n;
+    }
+    return false;
 }
 bool load_sound(const WCHAR *name, HMODULE mod, DWORD flags, tt::TryBuf &out)
 {

@@ -68,10 +68,8 @@ void mkdirs(const std::string &p)
 }
 bool read_file(const std::string &p, std::string &out)
 {
-    int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int fd = tt_open_regular_ro(p.c_str());
     if (fd < 0) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
     out.clear();
     std::unique_ptr<char[]> b(new (std::nothrow) char[65536]);
     if (!b) { close(fd); return false; }

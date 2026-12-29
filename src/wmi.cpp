@@ -7724,37 +7724,53 @@ TT_COM_CLASS(WbemClassObject, CLSID_WbemClassObject, create_empty_class_object)
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_wbemprox_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
-    if (!clsid || !iid) return E_INVALIDARG;
-    if (!(*clsid == CLSID_WbemLocator) && !(*clsid == CLSID_WbemAdministrativeLocator) &&
-        !(*clsid == CLSID_WbemContext) && !(*clsid == CLSID_WbemRefresher) &&
-        !(*clsid == CLSID_UnsecuredApartment) && !(*clsid == CLSID_WbemClassObject))
+    void *nil = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(void *)) || !tt_poke_copy(out, &nil, sizeof(nil))) return E_POINTER;
+    GUID c{}, i{};
+    if (!clsid || !iid || !tt_peek_copy(&c, clsid, sizeof(GUID)) || !tt_peek_copy(&i, iid, sizeof(GUID)))
+        return E_INVALIDARG;
+    if (!(c == CLSID_WbemLocator) && !(c == CLSID_WbemAdministrativeLocator) &&
+        !(c == CLSID_WbemContext) && !(c == CLSID_WbemRefresher) &&
+        !(c == CLSID_UnsecuredApartment) && !(c == CLSID_WbemClassObject))
         return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
-    return tt_com_builtin_class_object(*clsid, *iid, out);
+    void *obj = nullptr;
+    HRESULT hr = tt_com_builtin_class_object(c, i, &obj);
+    if (SUCCEEDED(hr) && !tt_poke_copy(out, &obj, sizeof(obj))) {
+        if (obj) static_cast<tt::IUnknown *>(obj)->Release();
+        return E_POINTER;
+    }
+    return hr;
 }
 static WINAPI HRESULT tt_wbemprox_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_wbemprox_DllRegisterServer(void) { return S_OK; }
 
 static WINAPI HRESULT tt_wbemsvc_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
-    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)))
+    void *nil = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(void *)) || !tt_poke_copy(out, &nil, sizeof(nil))) return E_POINTER;
+    GUID c{}, i{};
+    if (!clsid || !iid || !tt_peek_copy(&c, clsid, sizeof(GUID)) || !tt_peek_copy(&i, iid, sizeof(GUID)))
         return E_INVALIDARG;
     return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE (Win11 wbemsvc.dll) */
 }
 
 static WINAPI HRESULT tt_fastprox_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
-    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)))
+    void *nil = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(void *)) || !tt_poke_copy(out, &nil, sizeof(nil))) return E_POINTER;
+    GUID c{}, i{};
+    if (!clsid || !iid || !tt_peek_copy(&c, clsid, sizeof(GUID)) || !tt_peek_copy(&i, iid, sizeof(GUID)))
         return E_INVALIDARG;
-    if (!(*clsid == CLSID_WbemContext) && !(*clsid == CLSID_WbemRefresher) &&
-        !(*clsid == CLSID_UnsecuredApartment) && !(*clsid == CLSID_WbemClassObject))
+    if (!(c == CLSID_WbemContext) && !(c == CLSID_WbemRefresher) &&
+        !(c == CLSID_UnsecuredApartment) && !(c == CLSID_WbemClassObject))
         return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
-    return tt_com_builtin_class_object(*clsid, *iid, out);
+    void *obj = nullptr;
+    HRESULT hr = tt_com_builtin_class_object(c, i, &obj);
+    if (SUCCEEDED(hr) && !tt_poke_copy(out, &obj, sizeof(obj))) {
+        if (obj) static_cast<tt::IUnknown *>(obj)->Release();
+        return E_POINTER;
+    }
+    return hr;
 }
 
 TT_EXPORTS("wbemprox", wbemprox,

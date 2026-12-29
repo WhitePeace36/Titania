@@ -20799,3 +20799,7 @@ src/dwrite.cpp                        ^test_h32_cont_p3_tail_1440\b
 src/winrt_net.cpp                     ^test_h32_cont_p3_tail_1440\b
 src/ole32_ole.cpp                     ^test_h32_cont_p3_tail_1440\b
 tests/test_h32_cont_p3_tail_1440.c    ^test_h32_cont_p3_tail_1440\b
+src/shortcuts.cpp                     ^test_h30_wmi_drag_dwm_1440\b
+src/wmi.cpp                           ^test_h30_wmi_drag_dwm_1440\b
+src/winmm_wave.cpp                    ^test_h30_wmi_drag_dwm_1440\b
+tests/test_h30_wmi_drag_dwm_1440.c    ^test_h30_wmi_drag_dwm_1440\b
