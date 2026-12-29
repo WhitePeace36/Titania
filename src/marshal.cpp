@@ -640,6 +640,14 @@ void invoke_extconn(tt::IUnknown *identity, void *orig_vtbl, bool add, bool last
 struct StubIface { GUID iid; tt::IUnknown *ptr; };
 struct InprocProxyManager;
 struct Entry;
+struct StubMgr;
+/* Detach a StubMgr under table_lock and collect its COM interface refs to release outside lock. */
+struct StubTeardown {
+    StubMgr *sm = nullptr;
+    tt::IUnknown *identity = nullptr;
+    void *orig_vtbl = nullptr;
+    std::vector<tt::IUnknown *> ifaces;
+};
 struct StubMgr {
     uint64_t oid = 0;
     tt::IUnknown *identity = nullptr; /* owns 1 ref until disconnected */
@@ -651,7 +659,10 @@ struct StubMgr {
     bool disconnected = false;
     uint32_t disconnecting = 0;
     LONG cpp_refs = 1;
-    tt_io_threads pinners;            /* threads in a call of the identity: it is not released meanwhile */
+    tt_io_threads pinners;            /* threads in a call of the identity: teardown waits for the last one to unpin */
+    StubTeardown pending_td;          /* detached while pinned: finished by the last thread to unpin */
+    bool pending_td_queued = false;
+    StubMgr *next_teardown = nullptr;
     std::vector<StubIface> ifaces;    /* cached QI'd pointers owned by the stub until disconnected */
     std::vector<GUID> ps_created_iids; /* IIDs for which custom IPSFactoryBuffer::CreateStub was already called */
     std::vector<Entry *> entries[2];  /* its entries in `table`: MSHLFLAGS_NORMAL ones (one per interface), all others */
@@ -696,7 +707,6 @@ template <class T> void list_del(std::vector<T *> &v, T *e, size_t T::*at)
 
 pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t table_cv = PTHREAD_COND_INITIALIZER;
-uint32_t table_cv_waiters = 0;
 /* the stubs that are not disconnected */
 std::unordered_map<uint64_t, StubMgr *> stubs_by_oid;
 std::unordered_map<tt::IUnknown *, StubMgr *> stubs_by_id;
@@ -762,13 +772,6 @@ static DWORD oxid_pid(uint64_t oxid)
     return (DWORD)(oxid >> 32);
 }
 
-/* Detach a StubMgr under table_lock and collect its COM interface refs to release outside lock. */
-struct StubTeardown {
-    StubMgr *sm = nullptr;
-    tt::IUnknown *identity = nullptr;
-    void *orig_vtbl = nullptr;
-    std::vector<tt::IUnknown *> ifaces;
-};
 static void proxy_detach_for_stub_locked(StubMgr *sm);
 static StubTeardown stub_detach_locked(StubMgr *sm)
 {
@@ -896,81 +899,62 @@ static bool stub_add_strong(StubMgr *sm)
     return true;
 }
 
-/* (wait with tt_cond_wait_look: a thread that TerminateThread ended in its call never unpins) */
-static bool stub_has_other_pinner_locked(StubMgr *sm)
+/* Running (non-suspended, non-terminated) pinners on other threads; tt_thread_tid_stopped arms look_epoch
+ * so SuspendThread/TerminateThread wakes tt_cond_wait_look(&table_cv, &table_lock). */
+static bool stub_has_other_running_pinner_locked(StubMgr *sm)
 {
     sm->pinners.drop_ended([](pid_t) {});
     pid_t self = tt_current()->tid;
-    for (pid_t t : sm->pinners.tids) if (t != self) return true;
+    for (pid_t t : sm->pinners.tids) {
+        if (t != self && !tt_thread_tid_stopped(t, true)) return true;
+    }
     return false;
 }
-static void table_cv_wait_locked()
+/* Detach immediately; if any live pinner is inside an identity call (including one suspended there),
+ * defer releasing the stub's COM refs to the last thread that unpins instead of blocking the apartment. */
+static StubTeardown stub_detach_or_defer_locked(StubMgr *sm, bool *detached_out = nullptr)
 {
-    table_cv_waiters++;
-    tt_cond_wait_look(&table_cv, &table_lock);
-    table_cv_waiters--;
+    StubTeardown td = stub_detach_locked(sm);
+    if (detached_out) *detached_out = (td.sm != nullptr);
+    if (!td.sm) return td;
+    sm->pinners.drop_ended([](pid_t) {});
+    if (!sm->pinners.idle()) {
+        sm->pending_td = std::move(td);
+        sm->pending_td_queued = false;
+        td.sm = nullptr;
+    }
+    return td;
 }
-static void stub_unpin_locked(StubMgr *sm)
+static StubTeardown stub_unpin_locked(StubMgr *sm)
 {
     sm->pinners.leave(tt_current()->tid);
-    if (table_cv_waiters > 0) pthread_cond_broadcast(&table_cv);
+    sm->pinners.drop_ended([](pid_t) {});
+    pthread_cond_broadcast(&table_cv);
+    StubTeardown td;
+    if (sm->pinners.idle() && sm->pending_td.sm && !sm->pending_td_queued) {
+        td = std::move(sm->pending_td);
+        sm->pending_td.sm = nullptr;
+    }
+    return td;
 }
 
-static void stub_release_strong(StubMgr *sm, bool last_release_closes, bool async_teardown = false)
+static StubMgr *pending_teardowns = nullptr; /* mutated under table_lock; atomic store/load allows lock-free empty check */
+static void marshal_drain_teardowns()
 {
-    if (!sm) return;
-    bool call_ec = false;
-    tt::IUnknown *id = nullptr;
-    void *vtbl = nullptr;
-    StubTeardown td;
-    sm->addref_cpp();
-    {
-        tt::ScopedLock l(table_lock);
-        if (!sm->disconnected) {
-            if (sm->ext_strong_refs > 0) sm->ext_strong_refs--;
-            call_ec = sm->has_ec;
-            id = sm->identity;
-            vtbl = sm->orig_vtbl;
-            for (;;) {
-                bool destroy = !sm->disconnected && !sm->disconnecting && (sm->ext_strong_refs == 0) &&
-                               (sm->weak_refs == 0 || (last_release_closes && !sm->has_ec));
-                if (!destroy) break;
-                if (stub_has_other_pinner_locked(sm)) {
-                    table_cv_wait_locked();
-                    continue;
-                }
-                td = stub_detach_locked(sm);
-                break;
-            }
+    if (__builtin_expect(!__atomic_load_n(&pending_teardowns, __ATOMIC_RELAXED), 1)) return;
+    for (;;) {
+        StubTeardown td;
+        {
+            tt::ScopedLock l(table_lock);
+            StubMgr *sm = __atomic_load_n(&pending_teardowns, __ATOMIC_RELAXED);
+            if (!sm) break;
+            __atomic_store_n(&pending_teardowns, sm->next_teardown, __ATOMIC_RELEASE);
+            sm->next_teardown = nullptr;
+            td = std::move(sm->pending_td);
+            sm->pending_td.sm = nullptr;
         }
+        stub_finish_teardown(td, true);
     }
-    if (call_ec) invoke_extconn(id, vtbl, false, last_release_closes);
-    stub_finish_teardown(td, async_teardown);
-    sm->release_cpp();
-}
-
-static void stub_release_weak(StubMgr *sm)
-{
-    if (!sm) return;
-    StubTeardown td;
-    sm->addref_cpp();
-    {
-        tt::ScopedLock l(table_lock);
-        if (!sm->disconnected) {
-            if (sm->weak_refs > 0) sm->weak_refs--;
-            for (;;) {
-                if (sm->disconnected || sm->disconnecting || sm->ext_strong_refs != 0 || sm->weak_refs != 0) break;
-                if (stub_has_other_pinner_locked(sm)) {
-                    table_cv_wait_locked();
-                    continue;
-                }
-                td = stub_detach_locked(sm);
-                break;
-            }
-        }
-    }
-    stub_finish_teardown(td);
-    sm->release_cpp();
 }
 
 struct StubPinUndo { StubMgr *sm; pid_t tid; StubPinUndo *next_retired = nullptr; };
@@ -996,20 +980,97 @@ static void stub_unpin_undo_cb(void *p)
     {
         tt::PlainLock l(table_lock);
         sm->pinners.leave(tid);
-        if (table_cv_waiters > 0) pthread_cond_broadcast(&table_cv);
+        pthread_cond_broadcast(&table_cv);
+        if (sm->pinners.idle() && sm->pending_td.sm && !sm->pending_td_queued) {
+            sm->pending_td_queued = true;
+            sm->next_teardown = __atomic_load_n(&pending_teardowns, __ATOMIC_RELAXED);
+            __atomic_store_n(&pending_teardowns, sm, __ATOMIC_RELEASE);
+        }
     }
     sm->release_cpp_deferred();
+}
+
+static void stub_release_strong(StubMgr *sm, bool last_release_closes, bool async_teardown = false)
+{
+    if (!sm) return;
+    marshal_drain_retired();
+    marshal_drain_teardowns();
+    StubPinUndo *pu = sm->has_ec ? new (std::nothrow) StubPinUndo{ sm, tt_current()->tid } : nullptr;
+    bool call_ec = false;
+    bool destroyed = false;
+    bool pinned = false;
+    tt::IUnknown *id = nullptr;
+    void *vtbl = nullptr;
+    StubTeardown td;
+    sm->addref_cpp();
+    tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
+    tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
+    {
+        tt::ScopedLock l(table_lock);
+        if (!sm->disconnected) {
+            if (sm->ext_strong_refs > 0) sm->ext_strong_refs--;
+            call_ec = sm->has_ec;
+            id = sm->identity;
+            vtbl = sm->orig_vtbl;
+            destroyed = !sm->disconnecting && (sm->ext_strong_refs == 0) &&
+                        (sm->weak_refs == 0 || (last_release_closes && !sm->has_ec));
+            if (call_ec && pu) {
+                sm->addref_cpp();
+                sm->pinners.enter();
+                td_drain_u.held((void *)1);
+                pin_u.held(pu);
+                pinned = true;
+            }
+            if (destroyed) td = stub_detach_or_defer_locked(sm);
+        }
+    }
+    if (!pinned) delete pu;
+    if (call_ec) invoke_extconn(id, vtbl, false, last_release_closes);
+    if (pinned) {
+        StubTeardown deferred_td;
+        {
+            tt::ScopedLock l(table_lock);
+            pin_u.end();
+            td_drain_u.end();
+            deferred_td = stub_unpin_locked(sm);
+        }
+        delete pu;
+        stub_finish_teardown(deferred_td, destroyed ? async_teardown : true);
+        sm->release_cpp();
+    } else {
+        stub_finish_teardown(td, async_teardown);
+    }
+    sm->release_cpp();
+}
+
+static void stub_release_weak(StubMgr *sm)
+{
+    if (!sm) return;
+    StubTeardown td;
+    sm->addref_cpp();
+    {
+        tt::ScopedLock l(table_lock);
+        if (!sm->disconnected) {
+            if (sm->weak_refs > 0) sm->weak_refs--;
+            if (!sm->disconnecting && sm->ext_strong_refs == 0 && sm->weak_refs == 0)
+                td = stub_detach_or_defer_locked(sm);
+        }
+    }
+    stub_finish_teardown(td);
+    sm->release_cpp();
 }
 
 /* Pin `sm` under table_lock long enough to take an owned COM ref on `sm->identity` (caller must release). */
 static tt::IUnknown *stub_acquire_identity(StubMgr *sm)
 {
     marshal_drain_retired();
+    marshal_drain_teardowns();
     if (!sm) return nullptr;
     StubPinUndo *pu = new (std::nothrow) StubPinUndo{ sm, tt_current()->tid };
     if (!pu) return nullptr;
     tt::IUnknown *id = nullptr;
     void *vtbl = nullptr;
+    tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
     tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
     {
         tt::ScopedLock l(table_lock);
@@ -1018,6 +1079,7 @@ static tt::IUnknown *stub_acquire_identity(StubMgr *sm)
         vtbl = sm->orig_vtbl;
         sm->addref_cpp();
         sm->pinners.enter();
+        td_drain_u.held((void *)1);
         pin_u.held(pu);
     }
     tt::IUnknown *ret = nullptr;
@@ -1025,12 +1087,21 @@ static tt::IUnknown *stub_acquire_identity(StubMgr *sm)
         { tt::AppCall app; id->AddRef(); }
         ret = id;
     }
+    StubTeardown td;
+    tt::IUnknown *drop_ret = nullptr;
     {
         tt::ScopedLock l(table_lock);
         pin_u.end();
-        stub_unpin_locked(sm);
+        td_drain_u.end();
+        td = stub_unpin_locked(sm);
+        if (ret && sm->disconnected) {
+            drop_ret = ret;
+            ret = nullptr;
+        }
     }
     delete pu;
+    if (drop_ret) safe_release(drop_ret);
+    stub_finish_teardown(td, true);
     sm->release_cpp();
     return ret;
 }
@@ -1039,6 +1110,7 @@ static tt::IUnknown *stub_acquire_identity(StubMgr *sm)
 static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **out_owned)
 {
     marshal_drain_retired();
+    marshal_drain_teardowns();
     *out_owned = nullptr;
     if (!sm) return RPC_E_DISCONNECTED_M;
     StubPinUndo *pu = new (std::nothrow) StubPinUndo{ sm, tt_current()->tid };
@@ -1046,6 +1118,7 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
     tt::IUnknown *id = nullptr;
     tt::IUnknown *cached = nullptr;
     void *vtbl = nullptr;
+    tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
     tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
     {
         tt::ScopedLock l(table_lock);
@@ -1058,25 +1131,45 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
         }
         sm->addref_cpp();
         sm->pinners.enter();
+        td_drain_u.held((void *)1);
         pin_u.held(pu);
     }
     auto unpin_normal = [&]() {
+        StubTeardown td;
         {
             tt::ScopedLock l(table_lock);
             pin_u.end();
-            stub_unpin_locked(sm);
+            td_drain_u.end();
+            td = stub_unpin_locked(sm);
         }
         delete pu;
+        stub_finish_teardown(td, true);
         sm->release_cpp();
     };
     if (cached) {
         HRESULT hr = RPC_E_DISCONNECTED_M;
+        tt::IUnknown *drop_cached = nullptr;
         if (valid_vtbl_match(id, vtbl) && tt_probe_com_slots(cached, { 1 }, false)) {
             { tt::AppCall app; cached->AddRef(); }
             *out_owned = cached;
             hr = S_OK;
         }
-        unpin_normal();
+        StubTeardown td;
+        {
+            tt::ScopedLock l(table_lock);
+            pin_u.end();
+            td_drain_u.end();
+            td = stub_unpin_locked(sm);
+            if (hr == S_OK && sm->disconnected) {
+                drop_cached = cached;
+                *out_owned = nullptr;
+                hr = RPC_E_DISCONNECTED_M;
+            }
+        }
+        delete pu;
+        if (drop_cached) safe_release(drop_cached);
+        stub_finish_teardown(td, true);
+        sm->release_cpp();
         return hr;
     }
     tt::IUnknown *got = nullptr;
@@ -1099,11 +1192,13 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
     { tt::AppCall app; got->AddRef(); }
     tt::IUnknown *drop_cache = nullptr;
     tt::IUnknown *drop_caller = nullptr;
+    StubTeardown td;
     {
         tt::ScopedLock l(table_lock);
         got_undo.end();
         pin_u.end();
-        stub_unpin_locked(sm);
+        td_drain_u.end();
+        td = stub_unpin_locked(sm);
         if (sm->disconnected) {
             drop_cache = got;
             drop_caller = got;
@@ -1118,9 +1213,10 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
         }
     }
     delete pu;
-    sm->release_cpp();
     if (drop_cache) safe_release(drop_cache);
     if (drop_caller) safe_release(drop_caller);
+    stub_finish_teardown(td, true);
+    sm->release_cpp();
     return hr;
 }
 }   /* namespace */
@@ -1609,10 +1705,12 @@ public:
         StubPinUndo *pu = weak ? new (std::nothrow) StubPinUndo{ nullptr, tt_current()->tid } : nullptr;
         if (weak && !pu) return E_OUTOFMEMORY;
         marshal_drain_retired();
+        marshal_drain_teardowns();
         tt::UnwindUndo sm_u(nullptr, [](void *p) {
             if (!p) return;
             static_cast<StubMgr *>(p)->release_cpp_deferred();
         }, true);
+        tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
         tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
         {
             tt::ScopedLock l(table_lock);
@@ -1625,6 +1723,7 @@ public:
                     pu->sm = sm;
                     sm->addref_cpp();
                     sm->pinners.enter();
+                    td_drain_u.held((void *)1);
                     pin_u.held(pu);
                     pinned = true;
                 }
@@ -1647,14 +1746,17 @@ public:
         if (pu && !pinned) { delete pu; pu = nullptr; }
         auto unpin_sm = [&]() {
             if (!pinned) return;
+            StubTeardown td;
             {
                 tt::ScopedLock l(table_lock);
                 pin_u.end();
-                stub_unpin_locked(sm);
+                td_drain_u.end();
+                td = stub_unpin_locked(sm);
                 pinned = false;
             }
             delete pu;
             pu = nullptr;
+            stub_finish_teardown(td, true);
             sm->release_cpp();
         };
         if (!sm) {
@@ -1683,7 +1785,7 @@ public:
         }
         /* For weak cross-apt unmarshal, take an owned identity ref (keeping the guest object alive)
          * and acquire the proxy's strong ref while pinned, then UNPIN before wrap_cross_apt_proxy_stub
-         * so disconnect() waiting on table_cv can never deadlock if handler/PS creation re-enters the server STA. */
+         * so the stub is not kept pinned while handler/PS creation re-enters the server STA. */
         tt::IUnknown *weak_id_ref = nullptr;
         tt::UnwindUndo wid_u(nullptr, [](void *p) { if (p) safe_release(static_cast<tt::IUnknown *>(p)); });
         if (weak) {
@@ -1960,7 +2062,10 @@ struct InprocProxyManager {
         }
         HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override
         {
+            if (m->rpc_disconnected || __atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE))
+                return CO_E_OBJNOTCONNECTED;
             tt::IUnknown *id = m->stub_identity_ref();
+            if (!id && m->stub) return CO_E_OBJNOTCONNECTED;
             tt::UnwindUndo id_undo(id, [](void *p) { if (p) safe_release(static_cast<tt::IUnknown *>(p)); });
             StdMarshal sm(nullptr, m->src_apt, true);
             void *fwd = m->forward_pv(pv, id);
@@ -2469,6 +2574,17 @@ HRESULT wrap_cross_apt_proxy_stub(StubMgr *sm, bool *adopted_strong, long src_ap
     return hr;
 }
 
+static void disc_wait_undo_cb(void *p)
+{
+    if (!p) return;
+    StubMgr *sm = static_cast<StubMgr *>(p);
+    {
+        tt::PlainLock l(table_lock);
+        if (sm->disconnecting > 0) sm->disconnecting--;
+    }
+    sm->release_cpp_deferred();
+}
+
 /* drops the stub of `identity` (CoDisconnectObject, IMarshal::DisconnectObject) WITHOUT calling ReleaseConnection (marshal.c:2489-2490, 2600-2601).
  * Another apartment than the object's changes nothing (Windows 11, sweep269 discon.*) */
 void disconnect(tt::IUnknown *identity)
@@ -2477,23 +2593,27 @@ void disconnect(tt::IUnknown *identity)
     long apt = tt_com_apartment();
     StubTeardown td;
     std::vector<StubMgr *> waited_refs;
+    tt::UnwindUndo disc_u(nullptr, disc_wait_undo_cb, true);
     {
         tt::ScopedLock l(table_lock);
         for (;;) {
             StubMgr *sm = stub_find_by_id_locked(identity);
             /* (the made-up apartment stands for one that is not known, the caller's own perhaps: a registered class object) */
             if (!sm || (sm->apt != apt && sm->apt != kSyntheticHostStaApt)) break;
-            if (stub_has_other_pinner_locked(sm)) {
+            if (stub_has_other_running_pinner_locked(sm)) {
                 sm->addref_cpp();
-                waited_refs.push_back(sm);
                 sm->disconnecting++;
-                table_cv_wait_locked();
+                disc_u.held(sm);
+                tt_cond_wait_look(&table_cv, &table_lock);
+                disc_u.held(nullptr);
                 sm->disconnecting--;
+                waited_refs.push_back(sm);
                 continue;
             }
             uint64_t oid = sm->oid;
-            td = stub_detach_locked(sm);
-            if (td.sm && !disc_oids.count(oid)) {
+            bool detached = false;
+            td = stub_detach_or_defer_locked(sm, &detached);
+            if (detached && !disc_oids.count(oid)) {
                 size_t bbytes = 0, probe = 0;
                 bool ok = true;
                 if (disc_oids.size() + 1 >= disc_oids.bucket_count()) {
@@ -2510,6 +2630,7 @@ void disconnect(tt::IUnknown *identity)
     }
     for (StubMgr *r : waited_refs) r->release_cpp();
     stub_finish_teardown(td);
+    marshal_drain_teardowns();
     tt_orpc_disconnect_object(identity, apt);
 }
 }   /* namespace */
@@ -2539,40 +2660,67 @@ void tt_marshal_revoke_apartment(long apt)
         sm->release_cpp();
     }
     /* 2. Disconnect all server stubs hosted in this apartment (calls ReleaseConnection(..., FALSE) then drops identity). */
-    struct ServerTeardown { StubTeardown td; int rem_strong; bool has_ec; };
-    std::vector<ServerTeardown> server_tds;
-    std::vector<StubMgr *> waited_refs;
+    marshal_drain_retired();
+    std::vector<StubMgr *> targets;
     {
         tt::ScopedLock l(table_lock);
-        for (;;) {
-            std::vector<StubMgr *> targets;
-            for (auto &it : stubs_by_oid) if (it.second->apt == apt) targets.push_back(it.second);
-            if (targets.empty()) break;
-            std::sort(targets.begin(), targets.end(), [](const StubMgr *a, const StubMgr *b) { return a->oid < b->oid; });
-            for (StubMgr *target : targets) {
-                if (stub_has_other_pinner_locked(target)) {
-                    target->addref_cpp();
-                    waited_refs.push_back(target);
-                    target->disconnecting++;
-                    table_cv_wait_locked();
-                    target->disconnecting--;
-                    break;   /* the lock was free: the other targets may be gone */
-                }
-                int rem = target->ext_strong_refs;
-                bool hec = target->has_ec;
-                StubTeardown td = stub_detach_locked(target); /* removes target from stubs_by_oid */
-                server_tds.push_back({ std::move(td), rem, hec });
+        for (auto &it : stubs_by_oid) {
+            if (it.second->apt == apt) {
+                it.second->addref_cpp();
+                targets.push_back(it.second);
             }
         }
+        std::sort(targets.begin(), targets.end(), [](const StubMgr *a, const StubMgr *b) { return a->oid < b->oid; });
     }
-    for (StubMgr *r : waited_refs) r->release_cpp();
-    for (auto &st : server_tds) {
-        if (st.has_ec && st.rem_strong > 0) {
-            for (int k = 0; k < st.rem_strong; k++)
-                invoke_extconn(st.td.identity, st.td.orig_vtbl, false, false);
+    for (StubMgr *target : targets) {
+        StubPinUndo *pu = target->has_ec ? new (std::nothrow) StubPinUndo{ target, tt_current()->tid } : nullptr;
+        int rem_strong = 0;
+        bool has_ec = false;
+        bool pinned = false;
+        tt::IUnknown *id = nullptr;
+        void *vtbl = nullptr;
+        StubTeardown td;
+        tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
+        tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
+        {
+            tt::ScopedLock l(table_lock);
+            if (!target->disconnected) {
+                rem_strong = target->ext_strong_refs;
+                has_ec = target->has_ec;
+                id = target->identity;
+                vtbl = target->orig_vtbl;
+                if (has_ec && rem_strong > 0 && pu) {
+                    target->addref_cpp();
+                    target->pinners.enter();
+                    td_drain_u.held((void *)1);
+                    pin_u.held(pu);
+                    pinned = true;
+                }
+                td = stub_detach_or_defer_locked(target); /* removes target from stubs_by_oid */
+            }
         }
-        stub_finish_teardown(st.td);
+        if (!pinned) delete pu;
+        if (has_ec && rem_strong > 0) {
+            for (int k = 0; k < rem_strong; k++)
+                invoke_extconn(id, vtbl, false, false);
+        }
+        if (pinned) {
+            StubTeardown deferred_td;
+            {
+                tt::ScopedLock l(table_lock);
+                pin_u.end();
+                td_drain_u.end();
+                deferred_td = stub_unpin_locked(target);
+            }
+            delete pu;
+            stub_finish_teardown(deferred_td);
+            target->release_cpp();
+        } else {
+            stub_finish_teardown(td);
+        }
+        target->release_cpp();
     }
+    marshal_drain_teardowns();
     ::tt_marshal_clear_registered_ps(apt);
 }
 namespace {

@@ -21528,3 +21528,5 @@ src/shlwapi_ui.cpp                    ^test_p3_stack_bytes_w8_1440\b
 src/shreg.cpp                         ^test_p3_stack_bytes_w8_1440\b
 src/ordinals_win26100.cpp             ^test_p3_stack_bytes_w8_1440\b
 tests/test_p3_stack_bytes_w8_1440.c   ^test_p3_stack_bytes_w8_1440\b
+src/marshal.cpp                       ^test_p3_lock6_10_crtloc_1440\b
+tests/test_p3_lock6_10_crtloc_1440.c  ^test_p3_lock6_10_crtloc_1440\b
