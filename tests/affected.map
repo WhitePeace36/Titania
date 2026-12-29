@@ -21379,3 +21379,9 @@ src/msi_db.cpp                        ^test_h34_p1_sc_msi_perf_1440\b
 src/perflib.cpp                       ^test_h34_p1_sc_msi_perf_1440\b
 src/pdh.cpp                           ^test_h34_p1_sc_msi_perf_1440\b
 tests/test_h34_p1_sc_msi_perf_1440.c  ^test_h34_p1_sc_msi_perf_1440\b
+# test_h38_p1_proc_fib_sip_1440: H38-KERN-01/H37-AC-04/H37-AC-06/H38-KERN-10/H39-I386-04/H39-TOC-07
+src/process_suspend.cpp               ^test_h38_p1_proc_fib_sip_1440\b
+src/process_thread.cpp                ^test_h38_p1_proc_fib_sip_1440\b
+src/fiber.cpp                         ^test_h38_p1_proc_fib_sip_1440\b
+src/crypt_sip.cpp                     ^test_h38_p1_proc_fib_sip_1440\b
+tests/test_h38_p1_proc_fib_sip_1440.c ^test_h38_p1_proc_fib_sip_1440\b

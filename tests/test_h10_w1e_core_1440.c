@@ -106,7 +106,7 @@ static DWORD WINAPI aba_hijack_thread(void *p)
     aba_hijack_t *c = (aba_hijack_t *)p;
     HANDLE probe = CreateEventA(NULL, TRUE, FALSE, NULL);
     if (!probe) return 0;
-    DWORD st = (DWORD)(((uintptr_t)probe / 4u) & 63u);
+    DWORD st = (DWORD)((((uintptr_t)probe / 4u) >> 6u) & 63u);
     CloseHandle(probe);
     if (st != c->target_stripe) return 0;
 
@@ -149,7 +149,7 @@ static void test_h10k1_process_aba(void)
     /* Learn main thread's stripe first. */
     HANDLE id_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     CHECK(id_ev != NULL, "H10K-1: create id event");
-    DWORD my_stripe = (DWORD)(((uintptr_t)id_ev / 4u) & 63u);
+    DWORD my_stripe = (DWORD)((((uintptr_t)id_ev / 4u) >> 6u) & 63u);
     CloseHandle(id_ev);
 
     /* Find a helper thread whose handle stripe matches main thread's stripe (at most 64 spawns). */

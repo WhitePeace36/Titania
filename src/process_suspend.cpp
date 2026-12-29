@@ -7,6 +7,7 @@
 #include "util/call_site.h"
 #include "util/count_lock.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/keep_errno.h"
 #include "stack_room.h"
 #include "util/sig_entry.h"
@@ -836,7 +837,6 @@ static void suspend_at_return(void *uc, bool dl)
     if (sigsetjmp(jb, 1) == 0) {
         tt_unwind_guard = &jb;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-#ifdef __x86_64__
         uintptr_t c;
         extern int tt_syscall_host_entry_pc(uintptr_t pc, uintptr_t *caller);
         if (__atomic_load_n(&guard_fault_test, __ATOMIC_RELAXED) && tt_syscall_host_entry_pc(pc, &c)) {
@@ -845,7 +845,6 @@ static void suspend_at_return(void *uc, bool dl)
             __asm__("" : "+r"(bad));
             (void)*bad;   /* a fault the guard takes, inside the host entry */
         }
-#endif
         const nostop_tab *ns = nostop_snapshot();
         if (susp_ret_slot && (uintptr_t)susp_ret_slot >= sp && *susp_ret_slot == (uintptr_t)tt_susp_ret_tramp) state = 1;
         else if (dl) {
@@ -2321,14 +2320,12 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         t->susp_rgn = true;
     }
     susp_ctx_unlock(t);
-#ifdef __x86_64__
     if (fresh) {
         uintptr_t hc;
         extern int tt_syscall_host_entry_pc(uintptr_t, uintptr_t *);
         if (tt_syscall_host_entry_pc(UC_PC(ucv), &hc))
             __atomic_add_fetch(&susp_host_entry_stops, 1, __ATOMIC_RELAXED);
     }
-#endif
     { extern bool tt_wait_called(uintptr_t, uintptr_t); tt_win_stack_of(t)->idle = !tt_unwind_locks.n && !__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) && (pe ? !pw.routine && tt_wait_called(pw.host_fn, pw.called) : pw.host_fn == 1); }
     if (uintptr_t pf = blocked_futex_from_uc(ucv)) wake_blocked_futex(pf);
     if (uint32_t *srw = writer_stopped.l) {
@@ -3518,19 +3515,28 @@ static inline void sync_mxcsr_set(CONTEXT *dst, const CONTEXT *src, DWORD prev_m
 extern bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm);
 DWORD tt_process::thread_context(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
 {
+    if (!c) return ERROR_NOACCESS;
+    if (!set && !tt_mem_writable(c, sizeof *c)) return ERROR_NOACCESS;
+    alignas(16) CONTEXT local;
+    if (!tt_peek_copy(&local, c, sizeof local)) return ERROR_NOACCESS;
     /* stopped at a debug event: dbg_ctx already carries its own DRs; do NOT clobber with live t->dr[] */
     if (__atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE)) {
-        DWORD req_f = c->ContextFlags;
-        if (::tt_dbg_thread_context_ex(t, c, set, ymm)) {
-            if (!set) c->ContextFlags = apply_exception_request_flags(req_f, 0x08000000u /* CONTEXT_EXCEPTION_ACTIVE */);
+        DWORD req_f = local.ContextFlags;
+        if (::tt_dbg_thread_context_ex(t, &local, set, ymm)) {
+            if (!set) {
+                local.ContextFlags = apply_exception_request_flags(req_f, 0x08000000u /* CONTEXT_EXCEPTION_ACTIVE */);
+                if (!tt_mem_writable(c, sizeof *c) || !tt_poke_copy(c, &local, sizeof local)) return ERROR_NOACCESS;
+            }
             return 0;
         }
     }
-    DWORD err = thread_context_regs(t, c, set, ymm);
-    if (!err && (c->ContextFlags & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) {
-        if (set) tt_dr_set(t, c);
-        else if (TT_64 || !t->suspended) tt_dr_get(t, c);   /* (x86, a thread that never ran: just what was set, recorded; it is in c already) */
+    DWORD err = thread_context_regs(t, &local, set, ymm);
+    if (!err && (local.ContextFlags & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) {
+        if (set) tt_dr_set(t, &local);
+        else if (TT_64 || !t->suspended) tt_dr_get(t, &local);   /* (x86, a thread that never ran: just what was set, recorded; it is in c already) */
     }
+    if (!err && !set && (!tt_mem_writable(c, sizeof *c) || !tt_poke_copy(c, &local, sizeof local)))
+        return ERROR_NOACCESS;
     return err;
 }
 /* a Get's YMM upper halves from the thread's (state 1), a Set's into them (pending: applied where it goes on) */
@@ -3540,19 +3546,69 @@ static void ymm_xfer(tt_thread *t, tt_ymm *ymm, bool set)
     if (!set) { ymm->state = t->susp_ymm ? 1 : 0; if (ymm->state) memcpy(ymm->h, t->susp_ymmh, 256); }
     else if (ymm->state) { memcpy(t->susp_ymmh, ymm->h, 256); t->susp_ymm = 3; }
 }
+static void resume_thread_locked(tt_thread *t, bool *wake_kuser_out)
+{
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;
+    int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) - t->dbg_frozen;
+    if (c > 0) {
+        if (wake_kuser_out && c == 1 && !t->dbg_frozen && __atomic_load_n(&t->susp_dirty, __ATOMIC_ACQUIRE))
+            *wake_kuser_out = true;
+        if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+    }
+}
+static void temp_resume_undo(void *p)
+{
+    if (!p) return;
+    tt_thread *t = (tt_thread *)p;
+    resume_thread(t);
+    tt_thread_unref(t);
+}
 static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
 {
+    if (!c) return ERROR_NOACCESS;
+    if (!set && !tt_mem_writable(c, sizeof *c)) return ERROR_NOACCESS;
+    alignas(16) CONTEXT guest;
+    if (!tt_peek_copy(&guest, c, sizeof guest)) return ERROR_NOACCESS;
     struct TempResume {
-        tt_thread *t; bool active = false;
-        ~TempResume() { if (active) resume_thread(t); }
-    } temp_guard{ t };
+        tt::UnwindUndo undo;
+        tt_thread *held = nullptr;
+        [[gnu::always_inline]] TempResume() : undo(nullptr, temp_resume_undo, /*at_end=*/true) {}
+        /* Caller holds suspend_lock so suspend_thread + undo arm is atomic w.r.t. TerminateThread. */
+        void arm_locked(tt_thread *thr)
+        {
+            tt_nosuspend_enter();
+            tt_thread_ref(thr);
+            held = thr;
+            undo.held(thr);
+            tt_nosuspend_leave();
+        }
+        void disarm()
+        {
+            bool wake_kuser = false;
+            pthread_mutex_lock(&suspend_lock);
+            tt_nosuspend_enter();
+            tt_thread *thr = held;
+            held = nullptr;
+            undo.held(nullptr);
+            undo.end();
+            tt_nosuspend_leave();
+            if (thr) resume_thread_locked(thr, &wake_kuser);
+            pthread_mutex_unlock(&suspend_lock);
+            if (wake_kuser) tt_kuser_woke();
+            if (thr) tt_thread_unref(thr);
+        }
+        [[gnu::always_inline]] ~TempResume() { if (held) disarm(); }
+    } temp_guard;
     /* stopped at a debug event: the context of the event (the exception's; what a debugger changes there is where the
      * thread goes on), not the registers of the wait it sits in */
     extern bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm);
     if (__atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE)) {
-        DWORD req_f = c->ContextFlags;
-        if (tt_dbg_thread_context_ex(t, c, set, ymm)) {
-            if (!set) c->ContextFlags = apply_exception_request_flags(req_f, 0x08000000u /* CONTEXT_EXCEPTION_ACTIVE */);
+        DWORD req_f = guest.ContextFlags;
+        if (tt_dbg_thread_context_ex(t, &guest, set, ymm)) {
+            if (!set) {
+                guest.ContextFlags = apply_exception_request_flags(req_f, 0x08000000u /* CONTEXT_EXCEPTION_ACTIVE */);
+                if (!tt_mem_writable(c, sizeof *c) || !tt_poke_copy(c, &guest, sizeof guest)) return ERROR_NOACCESS;
+            }
             return 0;
         }
     }
@@ -3561,10 +3617,9 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
      * on top, they waited 250 ms and read a context that was never allocated.) */
     if (t->suspended || t->dbg_gate) {   /* (dbg_gate: held before its start by a debugger's freeze, freeze_gate) */
         tt_thread_id(t);   /* it has bound: its stack is known */
-        /* copy guest buffer outside suspend_lock so a fault on c cannot leave suspend_lock held */
-        DWORD f = c->ContextFlags;
+        DWORD f = guest.ContextFlags;
         CONTEXT local;
-        if (set) memcpy(&local, c, sizeof local);
+        if (set) local = guest;
         bool oom = false;
         pthread_mutex_lock(&suspend_lock);
         bool unstarted = !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
@@ -3601,11 +3656,12 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         if (unstarted) {
             if (!set) {
                 extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
-                if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, &local, f & ~(DWORD)0x40 /* the XSTATE part: ymm */);
+                if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(&guest, &local, f & ~(DWORD)0x40 /* the XSTATE part: ymm */);
 #ifdef __x86_64__
-                if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
+                if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) guest.FltSave.MxCsr = guest.MxCsr;
 #endif
-                c->ContextFlags = apply_exception_request_flags(f, 0x08000000u /* CONTEXT_EXCEPTION_ACTIVE */);
+                guest.ContextFlags = apply_exception_request_flags(f, 0x08000000u /* CONTEXT_EXCEPTION_ACTIVE */);
+                if (!tt_mem_writable(c, sizeof *c) || !tt_poke_copy(c, &guest, sizeof guest)) return ERROR_NOACCESS;
             }
             return 0;
         }
@@ -3616,8 +3672,17 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         if (t->suspended) return ERROR_NOT_SUPPORTED;   /* not started */
         if (t->finished) return ERROR_ACCESS_DENIED;
         DWORD err = 0;
-        if (suspend_thread(t, false, &err) == (DWORD)-1) return err;
-        temp_guard.active = true;
+        pthread_mutex_lock(&suspend_lock);
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&suspend_lock);
+            return ERROR_ACCESS_DENIED;
+        }
+        if (suspend_thread(t, true, &err) == (DWORD)-1) {
+            pthread_mutex_unlock(&suspend_lock);
+            return err;
+        }
+        temp_guard.arm_locked(t);
+        pthread_mutex_unlock(&suspend_lock);
     }
     /* Created suspended and not started yet: it has no registers of its own so far. (Bug: with a SuspendThread
      * on top of CREATE_SUSPENDED the call waited 250 ms and then read a context that was never allocated.) */
@@ -3632,11 +3697,9 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         struct timespec nap = { 0, 50000 };
         nanosleep(&nap, NULL);
     }
-    /* (the program's buffer is copied outside the lock: a fault there must not leave it held. Serialize
-     * susp_ctx/susp_dirty updates with resume_thread under suspend_lock -> susp_ctx_lock.) */
-    DWORD f = c->ContextFlags;
+    DWORD f = guest.ContextFlags;
     CONTEXT mine;
-    if (set) memcpy(&mine, c, sizeof mine);   /* (memcpy: the program's may be less aligned) */
+    if (set) mine = guest;
     DWORD err = 0;
     DWORD exc_active = 0;
     pthread_mutex_lock(&suspend_lock);
@@ -3682,11 +3745,12 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
     if (!err && !set) {
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
         mine.ContextFlags = CONTEXT_ARCH | (TT_64 ? 0x1Fu : 0x3Fu);
-        if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, &mine, f & ~(DWORD)0x40);
+        if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(&guest, &mine, f & ~(DWORD)0x40);
 #ifdef __x86_64__
-        if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
+        if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) guest.FltSave.MxCsr = guest.MxCsr;
 #endif
-        c->ContextFlags = apply_exception_request_flags(f, exc_active);
+        guest.ContextFlags = apply_exception_request_flags(f, exc_active);
+        if (!tt_mem_writable(c, sizeof *c) || !tt_poke_copy(c, &guest, sizeof guest)) return ERROR_NOACCESS;
     }
     return err;
 }
@@ -3698,25 +3762,33 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
     tt::Ref href; DWORD rights = 0; tt_thread *t = thread_from_handle_rights(h, href, &rights);
     if (!t && href && tt_thread_obj_remote(href.get()) && c) {   /* a child's primary thread, another process's */
         if (!tt_rights_any(rights, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }
-        const DWORD xs = c->ContextFlags & TT_CTX_XSTATE;
+        if (!set && !tt_mem_writable(c, sizeof *c)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt_ctx_ymm<CONTEXT> a;   /* (c is the program's: only the CONTEXT itself) */
-        memcpy(&a.c, c, sizeof a.c);
+        if (!tt_peek_copy(&a.c, c, sizeof a.c)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        const DWORD xs = a.c.ContextFlags & TT_CTX_XSTATE;
         if (!ymm) a.c.ContextFlags &= ~TT_CTX_XSTATE;
         else if (set) a.y = *ymm;
         else a.y.state = 0;
         if (!tt_rthread_context(href.get(), &a.c, set)) return FALSE;
-        if (!set) { a.c.ContextFlags |= xs; memcpy(c, &a.c, sizeof a.c); if (ymm) *ymm = a.y; }
+        if (!set) {
+            a.c.ContextFlags |= xs;
+            if (!tt_mem_writable(c, sizeof *c) || !tt_poke_copy(c, &a.c, sizeof a.c)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+            if (ymm) *ymm = a.y;
+        }
         return TRUE;
     }
     if (!t || !c) { tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */); return FALSE; }
     if (!tt_rights_any(rights, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }
+    if (!set && !tt_mem_writable(c, sizeof *c)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    alignas(16) CONTEXT local;
+    if (!tt_peek_copy(&local, c, sizeof local)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     /* WOW64 rejects CONTEXT_i386 combined with unsupported/other-arch flags (e.g. 0xFFFFFFFF) */
-    if (!TT_64 && (c->ContextFlags & CONTEXT_ARCH) == CONTEXT_ARCH && (c->ContextFlags & ~0xF801007Fu)) {
+    if (!TT_64 && (local.ContextFlags & CONTEXT_ARCH) == CONTEXT_ARCH && (local.ContextFlags & ~0xF801007Fu)) {
         tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
         return FALSE;
     }
     if (t == tt_current()) {
-        DWORD f = c->ContextFlags;
+        DWORD f = local.ContextFlags;
         if (set) {
             /* By the parts asked for, as Windows: none of them (ContextFlags 0, or the architecture bit alone) changes
              * nothing and succeeds. (Bug: only the debug registers alone were accepted, everything else was
@@ -3732,45 +3804,45 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
             DWORD regs = parts & (TT_64 ? 0x0Bu : 0x2Bu);   /* control, integer, floating point (32-bit: + extended registers) */
 #ifdef __x86_64__
             if (regs && !self) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-            if (parts & 0x10) tt_dr_set(t, c);
+            if (parts & 0x10) tt_dr_set(t, &local);
             if ((parts & 0x40) && ymm && ymm->state) {
                 if (self) memcpy(self->ymmh, ymm->h, 256);
                 else tt_ymmh_load(ymm->h);
             }
             if (regs) {
                 CONTEXT *d = &self->ctx;
-                if (regs & 1) { d->Rip = c->Rip; d->Rsp = c->Rsp; d->EFlags = c->EFlags; d->SegCs = c->SegCs; }
+                if (regs & 1) { d->Rip = local.Rip; d->Rsp = local.Rsp; d->EFlags = local.EFlags; d->SegCs = local.SegCs; }
                 /* a system call's frame has the non-volatile registers only: the volatile ones are the kernel's on
                  * return, rax the status (Windows reports such a frame as CONTEXT_SERVICE_ACTIVE) */
                 if (regs & 2) {
-                    d->Rbx = c->Rbx; d->Rbp = c->Rbp; d->Rsi = c->Rsi; d->Rdi = c->Rdi;
-                    d->R12 = c->R12; d->R13 = c->R13; d->R14 = c->R14; d->R15 = c->R15;
+                    d->Rbx = local.Rbx; d->Rbp = local.Rbp; d->Rsi = local.Rsi; d->Rdi = local.Rdi;
+                    d->R12 = local.R12; d->R13 = local.R13; d->R14 = local.R14; d->R15 = local.R15;
                 }
                 if (regs & 8) {
                     DWORD prev_mx = d->MxCsr, prev_fmx = d->FltSave.MxCsr;
-                    memcpy(&d->FltSave, &c->FltSave, sizeof d->FltSave);
-                    d->MxCsr = c->MxCsr;
-                    sync_mxcsr_set(d, c, prev_mx, prev_fmx);
+                    memcpy(&d->FltSave, &local.FltSave, sizeof d->FltSave);
+                    d->MxCsr = local.MxCsr;
+                    sync_mxcsr_set(d, &local, prev_mx, prev_fmx);
                 }
                 self->apply = 1;
             }
 #else
             if ((regs & 2u) && !(regs & 1u) && !self) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-            if (parts & 0x10) tt_dr_set(t, c);
+            if (parts & 0x10) tt_dr_set(t, &local);
             if (regs & 1u) {
                 extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
                 extern void tt_capture_fp_context32(CONTEXT *ctx);
                 alignas(16) CONTEXT sc{};
                 tt_capture_context_self(&sc);
                 tt_capture_fp_context32(&sc);
-                tt_context_copy(&sc, c, CONTEXT_ARCH | regs);
-                /* tt_dr_set(t, c) already applied parts & 0x10u above; omit 0x10u here because sc.Dr0..Dr7 are zeroed */
+                tt_context_copy(&sc, &local, CONTEXT_ARCH | regs);
+                /* tt_dr_set(t, &local) already applied parts & 0x10u above; omit 0x10u here because sc.Dr0..Dr7 are zeroed */
                 sc.ContextFlags = CONTEXT_ARCH | regs;
                 tt_restore_context_self32(&sc, ((parts & 0x40u) && ymm && ymm->state) ? ymm->h : nullptr);
             }
             if (regs & 0x28u) {
                 extern void tt_apply_fp_context32(const CONTEXT *ctx, DWORD regs_mask);
-                tt_apply_fp_context32(c, regs);
+                tt_apply_fp_context32(&local, regs);
             }
             if ((parts & 0x40) && ymm && ymm->state) tt_ymmh_load(ymm->h);
 #endif
@@ -3790,12 +3862,13 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
                 tt_capture_fp_context32(&now);
 #endif
         }
-        if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, src, f & ~(DWORD)0x50 /* debug: below; no XSTATE part */);
+        if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(&local, src, f & ~(DWORD)0x50 /* debug: below; no XSTATE part */);
 #ifdef __x86_64__
-        if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
+        if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) local.FltSave.MxCsr = local.MxCsr;
 #endif
-        c->ContextFlags = apply_exception_request_flags(f, 0x10000000u /* CONTEXT_SERVICE_ACTIVE */);
-        if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);
+        local.ContextFlags = apply_exception_request_flags(f, 0x10000000u /* CONTEXT_SERVICE_ACTIVE */);
+        if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, &local);
+        if (!tt_mem_writable(c, sizeof *c) || !tt_poke_copy(c, &local, sizeof local)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         if (ymm) {   /* the YMM upper halves as the call found them (x64: its entry took them), else as they are now */
             if (self) memcpy(ymm->h, self->ymmh, 256);
             else tt_ymmh_save(ymm->h);
@@ -3803,8 +3876,9 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
         }
         return TRUE;
     }
-    DWORD err = thread_context(t, c, set, ymm);
+    DWORD err = thread_context(t, &local, set, ymm);
     if (err) { tt_set_last_error(err); return FALSE; }
+    if (!set && (!tt_mem_writable(c, sizeof *c) || !tt_poke_copy(c, &local, sizeof local))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 

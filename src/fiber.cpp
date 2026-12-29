@@ -68,20 +68,36 @@ struct tt_fiber {
     tt_thread *runner;            /* the thread that runs it, NULL while not running (not what the TEB names: the program can write that) */
     tt_conv_stack *conv;          /* for alloc_size == 0: owning/borrowed pthread stack record (conv_fiber_lock) */
     tt_fiber *retire_next;        /* intrusive retire list for at_end=true TerminateThread cleanup */
+#if !TT_64
+    void *alloc_raw;              /* base pointer returned by tt_heap_alloc for 16-byte over-alignment on i386 */
+#endif
     uint32_t magic;
     alignas(16) uint8_t fx[512];  /* FXSAVE area for FIBER_FLAG_FLOAT_SWITCH */
 };
-/* The program sees this address: from its heap, as on Windows (bug: host memory above 2 GiB in a 64-bit program that is not
- * large-address-aware). 32-bit: host memory lies in reach, and the heap aligns to 8 bytes only. */
+/* The program sees this address (CreateFiber/ConvertThreadToFiber, TEB->NtTib.FiberData): always from the
+ * guest heap below tt_max_app_address(). On i386 the guest heap aligns to 8 bytes only, so over-allocate by
+ * 15 bytes and align up to 16 for fxsave/fxrstor without leaking >2 GiB host glibc addresses in non-LAA 32-bit. */
 static tt_fiber *fiber_alloc(void)
 {
-    if (TT_64) return (tt_fiber *)tt_heap_alloc(sizeof(tt_fiber), true);
-    size_t sz = (sizeof(tt_fiber) + 15u) & ~(size_t)15u;
-    tt_fiber *f = (tt_fiber *)aligned_alloc(16, sz);
-    if (f) memset(f, 0, sizeof *f);
+#if TT_64
+    return (tt_fiber *)tt_heap_alloc(sizeof(tt_fiber), true);
+#else
+    void *raw = tt_heap_alloc(sizeof(tt_fiber) + 15u, true);
+    if (!raw) return nullptr;
+    tt_fiber *f = (tt_fiber *)(((uintptr_t)raw + 15u) & ~(uintptr_t)15u);
+    f->alloc_raw = raw;
     return f;
+#endif
 }
-static void fiber_free(tt_fiber *f) { if (TT_64) tt_heap_free(f); else free(f); }
+static void fiber_free(tt_fiber *f)
+{
+    if (!f) return;
+#if TT_64
+    tt_heap_free(f);
+#else
+    tt_heap_free(f->alloc_raw);
+#endif
+}
 static void fiber_init_fx(uint8_t fx[512])
 {
     memset(fx, 0, 512);

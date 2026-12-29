@@ -119,6 +119,8 @@ struct SIP_CAP_SET_V3_ {
 
 static_assert(sizeof(MS_ADDINFO_BLOB_) == (sizeof(void *) == 8 ? 32 : 20), "MS_ADDINFO_BLOB size");
 static_assert(sizeof(SIP_SUBJECTINFO_) == (sizeof(void *) == 8 ? 128 : 80), "SIP_SUBJECTINFO size");
+constexpr size_t SIP_SUBJECTINFO_V1_SIZE = offsetof(SIP_SUBJECTINFO_, dwReserved2);
+static_assert(SIP_SUBJECTINFO_V1_SIZE == (sizeof(void *) == 8 ? 88 : 52), "SIP_SUBJECTINFO V1 size");
 static_assert(sizeof(SIP_INDIRECT_DATA_) == (sizeof(void *) == 8 ? 64 : 32), "SIP_INDIRECT_DATA size");
 static_assert(sizeof(SIP_DISPATCH_INFO_) == (sizeof(void *) == 8 ? 56 : 28), "SIP_DISPATCH_INFO size");
 static_assert(sizeof(SIP_ADD_NEWPROVIDER_) == (sizeof(void *) == 8 ? 96 : 48), "SIP_ADD_NEWPROVIDER size");
@@ -253,6 +255,20 @@ bool is_builtin_sip(const GUID_ &g)
 {
     return guid_eq(g, GUID_SIP_PE) || guid_eq(g, GUID_SIP_CAB) || guid_eq(g, GUID_SIP_CAT) ||
            guid_eq(g, GUID_SIP_MSI) || guid_eq(g, GUID_SIP_FLAT);
+}
+
+/* Versioned SIP_SUBJECTINFO copy: read cbSize first so V1 callers (88 B x64 / 52 B i386) abutting a guard
+ * page are never over-read; zero-pad any omitted V2 tail fields. */
+bool peek_subject_info(const void *pSubjectInfo, SIP_SUBJECTINFO_ &out)
+{
+    out = {};
+    DWORD cb = 0;
+    if (!pSubjectInfo || !tt_peek_u32(pSubjectInfo, &cb) || cb < SIP_SUBJECTINFO_V1_SIZE)
+        return false;
+    size_t n = std::min<size_t>(cb, sizeof out);
+    if (!tt_peek_copy(&out, pSubjectInfo, n))
+        return false;
+    return out.cbSize >= SIP_SUBJECTINFO_V1_SIZE;
 }
 
 bool open_subject_source(const SIP_SUBJECTINFO_ *sis, SubjectFd &sf, FileView &out, bool *is_fd)
@@ -838,8 +854,7 @@ static bool pe_get_cert_entry_fd(int fd, uint64_t fsize, DWORD index,
 static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD *pdwEncodingType, DWORD dwIndex, DWORD *pcbSignedDataMsg, BYTE *pbSignedDataMsg)
 {
     SIP_SUBJECTINFO_ sis{};
-    if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
-        sis.cbSize < sizeof sis || sis.cbSize > 4096 ||
+    if (!peek_subject_info(pSubjectInfo, sis) ||
         !pdwEncodingType || !tt_mem_writable(pdwEncodingType, sizeof *pdwEncodingType) ||
         !pcbSignedDataMsg || !tt_mem_writable(pcbSignedDataMsg, sizeof *pcbSignedDataMsg))
         return fail(ERROR_INVALID_PARAMETER);
@@ -942,8 +957,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
 {
     (void)dwEncodingType;
     SIP_SUBJECTINFO_ sis{};
-    if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
-        sis.cbSize < sizeof sis || sis.cbSize > 4096 ||
+    if (!peek_subject_info(pSubjectInfo, sis) ||
         !pdwIndex || !tt_mem_writable(pdwIndex, sizeof *pdwIndex) ||
         !cbSignedDataMsg ||
         !pbSignedDataMsg || !tt_mem_readable(pbSignedDataMsg, cbSignedDataMsg))
@@ -1065,8 +1079,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
 static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD dwIndex)
 {
     SIP_SUBJECTINFO_ sis{};
-    if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
-        sis.cbSize < sizeof sis || sis.cbSize > 4096)
+    if (!peek_subject_info(pSubjectInfo, sis))
         return fail(ERROR_INVALID_PARAMETER);
 
     GUID_ subj{};
@@ -1133,8 +1146,7 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
 static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD *pcbIndirectData, SIP_INDIRECT_DATA_ *pIndirectData)
 {
     SIP_SUBJECTINFO_ sis{};
-    if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
-        sis.cbSize < sizeof sis || sis.cbSize > 4096 ||
+    if (!peek_subject_info(pSubjectInfo, sis) ||
         !pcbIndirectData || !tt_mem_writable(pcbIndirectData, sizeof *pcbIndirectData))
         return fail(ERROR_INVALID_PARAMETER);
 
@@ -1220,8 +1232,7 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
     SIP_SUBJECTINFO_ sis{};
     SIP_INDIRECT_DATA_ ids{};
     size_t oid_len = 0;
-    if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
-        sis.cbSize < sizeof sis || sis.cbSize > 4096 ||
+    if (!peek_subject_info(pSubjectInfo, sis) ||
         !pIndirectData || !tt_peek_copy(&ids, pIndirectData, sizeof ids) ||
         !ids.DigestAlgorithm.pszObjId ||
         !tt_safe_cstrnlen(ids.DigestAlgorithm.pszObjId, 256, &oid_len) || oid_len == 0 ||
@@ -1265,15 +1276,15 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
 
 static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V3_ *pCaps)
 {
-    if (!pSubjInfo || !tt_mem_readable(pSubjInfo, sizeof *pSubjInfo) ||
-        pSubjInfo->cbSize < sizeof *pSubjInfo ||
-        !pCaps || !tt_mem_writable(pCaps, sizeof *pCaps) || pCaps->cbSize < sizeof *pCaps)
+    SIP_SUBJECTINFO_ sis{};
+    DWORD caps_cb = 0;
+    if (!peek_subject_info(pSubjInfo, sis) ||
+        !pCaps || !tt_mem_writable(pCaps, sizeof *pCaps) ||
+        !tt_peek_u32(pCaps, &caps_cb) || caps_cb < sizeof *pCaps)
         return fail(ERROR_INVALID_PARAMETER);
 
-    const GUID_ *pg = nullptr;
     GUID_ subj{};
-    if (tt_peek_copy(&pg, &pSubjInfo->pgSubjectType, sizeof pg) && pg &&
-        tt_mem_readable(pg, sizeof subj) && tt_peek_copy(&subj, pg, sizeof subj)) {
+    if (sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj)) {
         typedef BOOL (WINAPI *caps_t)(SIP_SUBJECTINFO_ *, SIP_CAP_SET_V3_ *);
         caps_t custom_caps = nullptr;
         bool in_cache = false;
@@ -1308,9 +1319,9 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
         }
     }
 
-    pCaps->dwVersion = 2;
-    pCaps->isMultiSign = TRUE;
-    pCaps->dwFlags = 0;
+    SIP_CAP_SET_V3_ out = { caps_cb, 2, TRUE, 0 };
+    if (!tt_mem_writable(pCaps, sizeof *pCaps) || !tt_poke_copy(pCaps, &out, sizeof out))
+        return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 
@@ -1342,8 +1353,7 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
                                               BYTE *pbDigest, DWORD *pcbDigest)
 {
     SIP_SUBJECTINFO_ sis{};
-    if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
-        sis.cbSize < sizeof sis || sis.cbSize > 4096 ||
+    if (!peek_subject_info(pSubjectInfo, sis) ||
         !pcbDigest || !tt_mem_writable(pcbDigest, sizeof(DWORD)))
         return fail(ERROR_INVALID_PARAMETER);
     if (dwSig > 0 && (!pSig || !tt_mem_readable(pSig, dwSig))) return fail(ERROR_INVALID_PARAMETER);
