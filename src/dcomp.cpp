@@ -514,8 +514,50 @@ auto d11_vf(void *o, int slot, Args &&...args) -> decltype(vf<F>(o, slot)(o, std
 }
 ULONG rel(void *o) { if (!o) return 0; tt::AppCall app; return vf<ULONG (WINAPI *)(void *)>(o, 2)(o); }
 ULONG ref(void *o) { if (!o) return 0; tt::AppCall app; return vf<ULONG (WINAPI *)(void *)>(o, 1)(o); }
-HRESULT qi(void *o, const GUID &iid, void **out) { if (!out || !tt_poke(out, (void *)NULL)) return E_POINTER; if (!o) return E_POINTER; tt::AppCall app; return vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(o, 0)(o, &iid, out); }
+void dcomp_heap_free_unwind(void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }
+void animator_drain_retired_waits();
+struct QiScratch { GUID g; void *res; };
+HRESULT qi(void *o, const GUID &iid, void **out)
+{
+    if (!out || !tt_poke(out, (void *)NULL)) return E_POINTER;
+    if (!o) return E_POINTER;
+    tt::GuestScratch<QiScratch> sc;
+    if (!sc) return E_OUTOFMEMORY;
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
+    sc->g = iid;
+    sc->res = NULL;
+    HRESULT hr;
+    {
+        tt::AppCall app;
+        hr = vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(o, 0)(o, &sc->g, &sc->res);
+    }
+    void *res = sc->res;
+    sc_u.end();
+    if (res && !tt_poke(out, res)) {
+        rel(res);
+        return E_POINTER;
+    }
+    return hr;
+}
 HRESULT qi_guest(void *o, const GUID &iid, void **out) { return qi(o, iid, out); }
+HRESULT d11_create_shader(void *dev, int slot, const void *bc, size_t len, void **out_host)
+{
+    *out_host = NULL;
+    void *gb = tt_heap_alloc(len, false);
+    if (!gb) return E_OUTOFMEMORY;
+    memcpy(gb, bc, len);
+    tt::UnwindUndo gb_u(gb, dcomp_heap_free_unwind);
+    tt::GuestScratch<void *> out_s;
+    if (!out_s) { gb_u.end(); tt_heap_free(gb); return E_OUTOFMEMORY; }
+    tt::UnwindUndo os_u(out_s.heap ? (void *)out_s.get() : nullptr, dcomp_heap_free_unwind);
+    *out_s.get() = NULL;
+    HRESULT hr = d11_vf<HRESULT (WINAPI *)(void *, const void *, size_t, void *, void **)>(dev, slot, gb, len, nullptr, out_s.get());
+    *out_host = *out_s.get();
+    os_u.end();
+    gb_u.end();
+    tt_heap_free(gb);
+    return hr;
+}
 void d11_rel_unwind(void *p) { if (p && !tt_unwind_ending) rel(p); }
 using ComNode = tt::ComBoxNode<tt::IUnknown>;
 inline void *com_ptr(const ComNode *n) { return n ? (void *)n->ptr : NULL; }
@@ -598,7 +640,14 @@ struct Ctx {
     void init(void *dev)
     {
         if (dev) {
-            d11_vf<void (WINAPI *)(void *, void **)>(dev, DEV_GetImmediateContext, &ctx);
+            tt::GuestScratch<void *> sc;
+            if (sc) {
+                tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
+                *sc.get() = NULL;
+                d11_vf<void (WINAPI *)(void *, void **)>(dev, DEV_GetImmediateContext, sc.get());
+                ctx = *sc.get();
+                sc_u.end();
+            }
             if (ctx) ctx_undo.held(ctx);
         }
         if (ctx) {
@@ -1280,10 +1329,12 @@ struct SwapChain final : IDXGISwapChain4_ {
                     __atomic_store_n(&presents, 0, __ATOMIC_RELAXED);   /* the next present copies everything */
                 }
             }
+            tt::UnwindUndo ob_undo(old_back, com_unpin_cb), of_undo(old_front, com_unpin_cb);
             com_unpin(chk);
-            if (retry) { f_undo.end(); b_undo.end(); com_unpin(b); com_unpin(f); continue; }
-            if (r2 > 2) { f_undo.end(); b_undo.end(); com_unpin(b); com_unpin(f); return DXGI_ERROR_INVALID_CALL_; }
-            com_unpin(old_back); com_unpin(old_front);
+            if (retry) { b_undo.end(); com_unpin(b); f_undo.end(); com_unpin(f); continue; }
+            if (r2 > 2) { b_undo.end(); com_unpin(b); f_undo.end(); com_unpin(f); return DXGI_ERROR_INVALID_CALL_; }
+            ob_undo.end(); com_unpin(old_back);
+            of_undo.end(); com_unpin(old_front);
             return S_OK;
         }
     }
@@ -1327,8 +1378,14 @@ struct SwapChain final : IDXGISwapChain4_ {
     HRESULT WINAPI GetRestrictToOutput(void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_INVALIDARG;
-        ref(output);
-        if (!tt_poke(out, output)) { rel(output); return E_INVALIDARG; }
+        SelfPin<SwapChain> pin(this);
+        void *o = output;
+        if (o) {
+            ref(o);
+            tt::UnwindUndo o_u(o, d11_rel_unwind);
+            if (!tt_poke(out, o)) { o_u.end(); rel(o); return E_INVALIDARG; }
+            o_u.end();
+        }
         return S_OK;
     }
     HRESULT WINAPI SetBackgroundColor(const RGBA *c) override { RGBA col; if (!dcomp_read(c, &col)) return E_INVALIDARG; Lock l; bg = col; return S_OK; }
@@ -1499,29 +1556,38 @@ bool d12_make_buffers(void *dev, UINT n, UINT w, UINT h, UINT fmt, UINT usage, t
 {
     for (UINT i = 0; i < 16; i++) out[i] = NULL;
     if (n > 16) return false;
-    HeapProps hp = { 1 /* DEFAULT */, 0, 0, 0, 0 };
-    ResDesc rd = { 3 /* TEXTURE2D */, 0, w, h, 1, 1, fmt, 1, 0, 0, 1u /* ALLOW_RENDER_TARGET */ | (usage & 0x400 ? 4u : 0u) };
+    struct D12BufScratch { HeapProps hp; ResDesc rd; GUID iid; void *res; };
+    tt::GuestScratch<D12BufScratch> sc;
+    if (!sc) return false;
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
+    sc->hp = { 1 /* DEFAULT */, 0, 0, 0, 0 };
+    sc->rd = { 3 /* TEXTURE2D */, 0, w, h, 1, 1, fmt, 1, 0, 0, 1u /* ALLOW_RENDER_TARGET */ | (usage & 0x400 ? 4u : 0u) };
+    sc->iid = IID_ID3D12Resource;
     tt::CallRefs nrefs;
     for (UINT i = 0; i < n; i++) {
-        void *res = NULL;
+        sc->res = NULL;
         HRESULT hr = d12_vf<HRESULT (WINAPI *)(void *, const HeapProps *, UINT, const ResDesc *, UINT, const void *, const GUID *, void **)>(
-            dev, D12_CreateCommittedResource, &hp, 0, &rd, RS_PRESENT, nullptr, &IID_ID3D12Resource, &res);
+            dev, D12_CreateCommittedResource, &sc->hp, 0, &sc->rd, RS_PRESENT, nullptr, &sc->iid, &sc->res);
+        void *res = sc->res;
         bool fail_hook = ((int)i == __atomic_load_n(&d12_fail_at, __ATOMIC_RELAXED) &&
                           __atomic_exchange_n(&d12_fail_at, -1, __ATOMIC_RELAXED) == (int)i);
         if (hr < 0 || !res || fail_hook) {
             d12_rel(res);
             for (UINT j = 0; j < 16; j++) out[j] = NULL;   /* none or all: nrefs releases all prior nodes */
+            sc_u.end();
             return false;
         }
         auto *node = tt::ComBoxNode<tt::IUnknown>::adopt(static_cast<tt::IUnknown *>(res));
         if (!node) {
             for (UINT j = 0; j < 16; j++) out[j] = NULL;
+            sc_u.end();
             return false;
         }
         nrefs.hold(node, d12_unpin_node);
         out[i] = node;
     }
     for (UINT i = 0; i < n; i++) nrefs.give(out[i]);
+    sc_u.end();
     return true;
 }
 bool d12_buffers(SwapChain *sc)
@@ -1531,14 +1597,30 @@ bool d12_buffers(SwapChain *sc)
 bool d12_init(SwapChain *sc)
 {
     D12 *d = sc->d12;
-    if (d12_vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(d->queue, Q_GetDevice, &IID_ID3D12Device, &d->dev) < 0 || !d->dev) { d->dev = NULL; return false; }
-    if (d12_vf<HRESULT (WINAPI *)(void *, uint64_t, UINT, const GUID *, void **)>(d->dev, D12_CreateFence, 0, 0, &IID_ID3D12Fence, &d->fence) < 0) { d->fence = NULL; return false; }
-    for (void *&a : d->alloc)
-        if (d12_vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(d->dev, D12_CreateCommandAllocator, 0 /* DIRECT */, &IID_ID3D12CommandAllocator, &a) < 0) { a = NULL; return false; }
-    if (d12_vf<HRESULT (WINAPI *)(void *, UINT, UINT, void *, void *, const GUID *, void **)>(d->dev, D12_CreateCommandList, 0, 0, d->alloc[0], nullptr, &IID_ID3D12GraphicsCommandList, &d->list) < 0) { d->list = NULL; return false; }
+    struct D12InitScratch { GUID iid; DescHeapDesc hd; void *out; };
+    tt::GuestScratch<D12InitScratch> gs;
+    if (!gs) return false;
+    tt::UnwindUndo gs_u(gs.heap ? (void *)gs.get() : nullptr, dcomp_heap_free_unwind);
+    gs->iid = IID_ID3D12Device; gs->out = NULL;
+    if (d12_vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(d->queue, Q_GetDevice, &gs->iid, &gs->out) < 0 || !gs->out) { d->dev = NULL; gs_u.end(); return false; }
+    d->dev = gs->out;
+    gs->iid = IID_ID3D12Fence; gs->out = NULL;
+    if (d12_vf<HRESULT (WINAPI *)(void *, uint64_t, UINT, const GUID *, void **)>(d->dev, D12_CreateFence, 0, 0, &gs->iid, &gs->out) < 0) { d->fence = NULL; gs_u.end(); return false; }
+    d->fence = gs->out;
+    gs->iid = IID_ID3D12CommandAllocator;
+    for (void *&a : d->alloc) {
+        gs->out = NULL;
+        if (d12_vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(d->dev, D12_CreateCommandAllocator, 0 /* DIRECT */, &gs->iid, &gs->out) < 0) { a = NULL; gs_u.end(); return false; }
+        a = gs->out;
+    }
+    gs->iid = IID_ID3D12GraphicsCommandList; gs->out = NULL;
+    if (d12_vf<HRESULT (WINAPI *)(void *, UINT, UINT, void *, void *, const GUID *, void **)>(d->dev, D12_CreateCommandList, 0, 0, d->alloc[0], nullptr, &gs->iid, &gs->out) < 0) { d->list = NULL; gs_u.end(); return false; }
+    d->list = gs->out;
     d12_vf<HRESULT (WINAPI *)(void *)>(d->list, CL_Close);
-    DescHeapDesc hd = { 2 /* RTV */, 1, 0, 0 };
-    if (d12_vf<HRESULT (WINAPI *)(void *, const DescHeapDesc *, const GUID *, void **)>(d->dev, D12_CreateDescriptorHeap, &hd, &IID_ID3D12DescriptorHeap, &d->rtv_heap) < 0) d->rtv_heap = NULL;
+    gs->hd = { 2 /* RTV */, 1, 0, 0 }; gs->iid = IID_ID3D12DescriptorHeap; gs->out = NULL;
+    if (d12_vf<HRESULT (WINAPI *)(void *, const DescHeapDesc *, const GUID *, void **)>(d->dev, D12_CreateDescriptorHeap, &gs->hd, &gs->iid, &gs->out) < 0) d->rtv_heap = NULL;
+    else d->rtv_heap = gs->out;
+    gs_u.end();
     d->ev = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("CreateEventW")(NULL, FALSE, FALSE, NULL);
     return d->ev && d12_buffers(sc);
 }
@@ -3319,8 +3401,11 @@ struct TargetJunk {
     HANDLE latency = NULL;
     Pipe *pipe = NULL;
     Scene scene;
+    std::vector<Item> stale_items;
     void release()
     {
+        for (Item &it : stale_items) { ComNode *tx = it.tex; it.tex = NULL; com_unpin(tx); }
+        stale_items.clear();
         for (void **o : { &rtv, &bb, &chain }) { rel(*o); *o = NULL; }
         com_unpin(chain_dev); chain_dev = NULL;
         com_unpin(adev); adev = NULL;
@@ -3394,11 +3479,13 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
         if (adev) { j->adev = adev; adev = NULL; }
         drop_chain(j);
         if (pipe) { j->pipe = pipe; pipe = NULL; }
+        if (!scratch_items.empty()) j->stale_items.swap(scratch_items);
         if (!scene.nodes.empty()) j->scene = std::move(scene);
         scene = Scene();
     }
     void destroy() override
     {
+        animator_drain_retired_waits();
         Visual *old_root = NULL;
         TargetJunk junk;
         Target *del = NULL;
@@ -3531,20 +3618,25 @@ HRESULT WINAPI Visual::SetTransformParent(IDCompVisual *v)
         if (tp) tp->Release();
         return E_INVALIDARG;
     }
+    bool oom = false;
     {
         Lock l;
         if (tp != transform_parent) {
-            if (transform_parent && transform_parent != this) {
-                auto &tk = transform_parent->transform_kids;
-                tk.erase(std::remove(tk.begin(), tk.end(), this), tk.end());
+            if (tp && tp != this && !tt::try_vec_grow(tp->transform_kids, tp->transform_kids.size() + 1)) {
+                oom = true;
+            } else {
+                if (transform_parent && transform_parent != this) {
+                    auto &tk = transform_parent->transform_kids;
+                    tk.erase(std::remove(tk.begin(), tk.end(), this), tk.end());
+                }
+                transform_parent = tp;
+                if (tp && tp != this) tp->transform_kids.push_back(this);
+                touch();
             }
-            transform_parent = tp;
-            if (tp && tp != this) tp->transform_kids.push_back(this);
-            touch();
         }
     }
     if (tp) tp->Release();
-    return S_OK;
+    return oom ? E_OUTOFMEMORY : S_OK;
 }
 HRESULT WINAPI Visual::AddVisual(IDCompVisual *v, BOOL above, IDCompVisual *refv)
 {
@@ -3554,21 +3646,25 @@ HRESULT WINAPI Visual::AddVisual(IDCompVisual *v, BOOL above, IDCompVisual *refv
         if (rv) rv->Release();
         return E_INVALIDARG;
     }
-    bool ok = false;
+    bool ok = false, oom = false;
     {
         Lock l; touch();
         if ((!rv || rv->parent == this) && !nv->parent && !nv->target && !is_ancestor(nv, this)) {   /* not already in a tree, nor a loop */
-            size_t at;
-            /* with no reference: FALSE puts it on top of its siblings, TRUE at the bottom (as documented) */
-            if (!rv) at = above ? 0 : kids.size();
-            else { at = (size_t)(std::find(kids.begin(), kids.end(), rv) - kids.begin()); if (above) at++; }
-            nv->parent = this;
-            kids.insert(kids.begin() + (long)at, nv);   /* transfers nv's ref to kids */
-            ok = true;
+            if (!tt::try_vec_grow(kids, kids.size() + 1)) {
+                oom = true;
+            } else {
+                size_t at;
+                /* with no reference: FALSE puts it on top of its siblings, TRUE at the bottom (as documented) */
+                if (!rv) at = above ? 0 : kids.size();
+                else { at = (size_t)(std::find(kids.begin(), kids.end(), rv) - kids.begin()); if (above) at++; }
+                nv->parent = this;
+                kids.insert(kids.begin() + (long)at, nv);   /* transfers nv's ref to kids */
+                ok = true;
+            }
         }
     }
     if (rv) rv->Release();
-    if (!ok) { nv->Release(); return E_INVALIDARG; }
+    if (!ok) { nv->Release(); return oom ? E_OUTOFMEMORY : E_INVALIDARG; }
     return S_OK;
 }
 HRESULT WINAPI Visual::RemoveVisual(IDCompVisual *v)
@@ -3637,7 +3733,13 @@ int Xform::freeze(std::vector<Frozen> &out, uint64_t snapshot, Begin &begin)
     if (frozen_in == snapshot) return frozen;
     Frozen f = { kind, {}, {}, m };
     for (int i = 0; i < 16; i++) { if (p[i].c) p[i].start(begin.get()); f.p[i] = p[i]; }
-    for (Xform *x : members) f.members.push_back(x->freeze(out, snapshot, begin));
+    if (!members.empty() && !tt::try_vec_grow(f.members, members.size())) return -1;
+    for (Xform *x : members) {
+        int idx = x->freeze(out, snapshot, begin);
+        if (idx < 0) return -1;
+        f.members.push_back(idx);
+    }
+    if (!tt::try_vec_grow(out, out.size() + 1)) return -1;
     frozen_in = snapshot; frozen = (int)out.size();
     out.push_back(std::move(f));
     return frozen;
@@ -3655,11 +3757,11 @@ void sample(const Scene &s, Node &n, const Source &o, int64_t t)
     n.opacity = unit(o.opacity.at(t)) * unit(o.fade.at(t));
     for (int i = 0; i < 12; i++) n.clip[i] = i < 4 ? std::max(-8388608.0f, std::min(8388608.0f, o.clip[i].at(t))) : std::max(0.0f, o.clip[i].at(t));   /* (FLT_MAX as "no limit" would overflow) */
 }
-/* the tree under v as it is now (under the lock); id: this snapshot's number (Xform) */
-void snapshot(Scene &s, Visual *v, int parent, uint64_t id, Begin &begin, int depth,
+/* the tree under v as it is now (under the lock); id: this snapshot's number (Xform); false on OOM */
+bool snapshot(Scene &s, Visual *v, int parent, uint64_t id, Begin &begin, int depth,
               std::vector<Visual *> &vis_order)
 {
-    if (depth > 256) return;
+    if (depth > 256) return true;
     Node n = {};
     Source o = {};
     o.node = (int)s.nodes.size();
@@ -3668,7 +3770,6 @@ void snapshot(Scene &s, Visual *v, int parent, uint64_t id, Begin &begin, int de
     n.visible = v->visible;
     n.has_clip = v->has_clip || v->clipobj;
     n.content = v->content; n.content_sc = v->content_sc; n.content_handle = v->content_handle; n.content_sh = v->content_sh;
-    if (n.content) n.content->AddRef();
     bool moves = false;
     auto take = [&](Val &to, Val &from) { if (from.c) { from.start(begin.get()); moves = true; } to = from; };
     take(o.ox, v->ox); take(o.oy, v->oy); take(o.opacity, v->opacity);
@@ -3685,7 +3786,12 @@ void snapshot(Scene &s, Visual *v, int parent, uint64_t id, Begin &begin, int de
         o.t[i].xform = -1;
         if (x[i]) {
             o.t[i].m = x[i]->matrix(id);
-            if (x[i]->moves) { o.t[i].xform = x[i]->freeze(s.xforms, id, begin); moves = true; }
+            if (x[i]->moves) {
+                int fi = x[i]->freeze(s.xforms, id, begin);
+                if (fi < 0) return false;
+                o.t[i].xform = fi;
+                moves = true;
+            }
         }
         bool is_ident = o.t[i].xform < 0;
         for (int r = 0; is_ident && r < 4; r++)
@@ -3693,11 +3799,17 @@ void snapshot(Scene &s, Visual *v, int parent, uint64_t id, Begin &begin, int de
                 if (!(o.t[i].m.m[r][c] == ident44.m[r][c])) { is_ident = false; break; }
         o.t[i].ident = is_ident;
     }
+    if ((moves && !tt::try_vec_grow(s.sources, s.sources.size() + 1)) ||
+        !tt::try_vec_grow(s.nodes, s.nodes.size() + 1) ||
+        !tt::try_vec_grow(vis_order, vis_order.size() + 1))
+        return false;
+    if (n.content) n.content->AddRef();
     if (moves) { s.sources.push_back(o); s.next = begin.get(); }
     else sample(s, n, o, 0);
     s.nodes.push_back(n);
     vis_order.push_back(v);
-    for (Visual *k : v->kids) snapshot(s, k, o.node, id, begin, depth + 1, vis_order);
+    for (Visual *k : v->kids) if (!snapshot(s, k, o.node, id, begin, depth + 1, vis_order)) return false;
+    return true;
 }
 void resolve_transform_parents(Scene &s, const std::vector<Visual *> &vis_order)
 {
@@ -3710,18 +3822,18 @@ void resolve_transform_parents(Scene &s, const std::vector<Visual *> &vis_order)
         }
     }
 }
-/* n's clip: its bounds in the target, and as a Cut if it is not just that (round corners, a rotated visual) */
-void place_clip(Scene &s, Node &n)
+/* n's clip: its bounds in the target, and as a Cut if it is not just that (round corners, a rotated visual); false on OOM */
+bool place_clip(Scene &s, Node &n)
 {
     float c[12];
     memcpy(c, n.clip, sizeof c);
-    if (!(c[0] < c[2] && c[1] < c[3])) { n.cut = { 0, 0, 0, 0 }; return; }   /* (the bounds below would turn a reversed one round) */
+    if (!(c[0] < c[2] && c[1] < c[3])) { n.cut = { 0, 0, 0, 0 }; return true; }   /* (the bounds below would turn a reversed one round) */
     n.cut = isect(n.cut, bounds(n.g, { c[0], c[1], c[2], c[3] }));
-    if (n.cut.right <= n.cut.left || n.cut.bottom <= n.cut.top) return;
+    if (n.cut.right <= n.cut.left || n.cut.bottom <= n.cut.top) return true;
     bool round = false;
     for (int i = 4; i < 12; i += 2) round |= c[i] > 0 && c[i + 1] > 0;
     bool upright = is_affine(n.g) && ((n.g.m[0][1] == 0 && n.g.m[1][0] == 0) || (n.g.m[0][0] == 0 && n.g.m[1][1] == 0));
-    if (!round && upright) return;
+    if (!round && upright) return true;
     /* corners that meet on a side shrink together until they fit, as CSS has it (Windows' rule is not documented) */
     float w = c[2] - c[0], h = c[3] - c[1], k = 1;
     for (int i : { 4, 8 }) if (c[i] + c[i + 2] > w) k = std::min(k, w / (c[i] + c[i + 2]));
@@ -3729,32 +3841,56 @@ void place_clip(Scene &s, Node &n)
     for (int i = 4; i < 12; i++) c[i] *= k;
     Cut x;
     memcpy(x.v, c, sizeof c);
-    if (!invert(n.g, &x.inv)) { n.alpha = 0; return; }   /* seen edge-on: no area */
-    if (n.ncuts == max_cuts) { TT_TRACE("dcomp: more than %d round or rotated clips on one visual: the inner ones cut to their bounds\n", max_cuts); return; }
+    if (!invert(n.g, &x.inv)) { n.alpha = 0; return true; }   /* seen edge-on: no area */
+    if (n.ncuts == max_cuts) { TT_TRACE("dcomp: more than %d round or rotated clips on one visual: the inner ones cut to their bounds\n", max_cuts); return true; }
+    if (!tt::try_vec_grow(s.cuts, s.cuts.size() + 1)) return false;
     n.cuts[n.ncuts++] = (int)s.cuts.size();
     s.cuts.push_back(x);
+    return true;
 }
-/* each node's place in the target */
-void place(Scene &s)
+/* each node's place in the target; false on OOM */
+bool place(Scene &s)
 {
     s.cuts.clear(); s.layers.clear();
     const size_t N = s.nodes.size();
     /* Resolve global transform n.g / n.back honoring transform_parent overrides in arbitrary DAG order */
-    std::vector<uint8_t> state(N, 0); /* 0=unvisited, 1=visiting, 2=done */
-    std::vector<size_t> stk;
+    uint8_t state_sbo[64];
+    std::vector<uint8_t> state_vec;
+    uint8_t *state = state_sbo;
+    if (N <= 64) {
+        memset(state_sbo, 0, N);
+    } else {
+        if (!tt::try_vec_grow(state_vec, N)) return false;
+        state_vec.assign(N, 0);
+        state = state_vec.data();
+    }
+    size_t stk_sbo[64];
+    std::vector<size_t> stk_vec;
     for (size_t i = 0; i < N; i++) {
         if (state[i] == 2) continue;
-        stk.clear();
+        size_t stk_n = 0;
+        stk_vec.clear();
         size_t cur = i;
         while (state[cur] == 0) {
             state[cur] = 1;
-            stk.push_back(cur);
+            if (stk_vec.empty() && stk_n < 64) {
+                stk_sbo[stk_n++] = cur;
+            } else {
+                if (stk_vec.empty()) {
+                    if (!tt::try_vec_grow(stk_vec, 65)) return false;
+                    stk_vec.assign(stk_sbo, stk_sbo + 64);
+                }
+                if (!tt::try_vec_grow(stk_vec, stk_vec.size() + 1)) return false;
+                stk_vec.push_back(cur);
+            }
             int tp = s.nodes[cur].transform_parent >= 0 ? s.nodes[cur].transform_parent : s.nodes[cur].parent;
             if (tp < 0 || (size_t)tp >= N) break;
             cur = (size_t)tp;
         }
-        for (size_t k = stk.size(); k-- > 0;) {
-            size_t idx = stk[k];
+        const size_t *stk_p = stk_vec.empty() ? stk_sbo : stk_vec.data();
+        const size_t stk_len = stk_vec.empty() ? stk_n : stk_vec.size();
+        for (size_t k = stk_len; k-- > 0;) {
+            size_t idx = stk_p[k];
             Node &n = s.nodes[idx];
             int tp = n.transform_parent >= 0 ? n.transform_parent : n.parent;
             if (tp >= 0 && (size_t)tp < N && state[(size_t)tp] == 2) {
@@ -3777,15 +3913,17 @@ void place(Scene &s)
         n.alpha = n.visible ? (p ? p->alpha : 1.0f) * n.opacity : 0;
         int depth = n.layer >= 0 ? s.layers[(size_t)n.layer].depth + 1 : 0;
         if (n.alpha > 0 && n.opacity < 1 && !n.multiply && depth < max_layers) {
+            if (!tt::try_vec_grow(s.layers, s.layers.size() + 1)) return false;
             s.layers.push_back({ n.layer, depth, n.alpha });
             n.layer = (int)s.layers.size() - 1; n.alpha = 1;
         }
         if (!all_finite(&n.g.m[0][0], 9)) { n.g = ident33; n.alpha = 0; }   /* (a product of huge factors) */
-        if (n.has_clip) place_clip(s, n);   /* a clip is in the visual's own space (where its content is drawn) */
+        if (n.has_clip && !place_clip(s, n)) return false;   /* a clip is in the visual's own space (where its content is drawn) */
     }
+    return true;
 }
 /* busy: a surface of the tree is between BeginDraw and EndDraw (its texture is half drawn: not composed now, review 107 L7) */
-void collect(const Scene &s, std::vector<Item> &out, ComNode **dev, bool *busy)
+void collect(const Scene &s, std::vector<Item> &out, ComNode **dev, bool *busy, bool *oom = NULL)
 {
     for (const Node &n : s.nodes) {
         if (!n.content || !(n.alpha > 0) || (n.hide_back && n.back) || n.cut.right <= n.cut.left || n.cut.bottom <= n.cut.top) continue;
@@ -3812,6 +3950,7 @@ void collect(const Scene &s, std::vector<Item> &out, ComNode **dev, bool *busy)
                     for (TileNode *tl = f->tiles; tl; tl = tl->next) {
                         UINT x0 = tl->gx * VIRT_TILE, y0 = tl->gy * VIRT_TILE;
                         if (!tl->tex || x0 >= f->w || y0 >= f->h) continue;
+                        if (!tt::try_vec_grow(out, out.size() + 1)) { if (oom) *oom = true; return; }
                         Hom tm = then(affine(1, 0, 0, 1, (float)x0, (float)y0), m);
                         Item it = { com_pin(tl->tex), tm, n.cut, {}, n.ncuts, n.layer, n.alpha, opaque,
                                     std::min(VIRT_TILE, f->w - x0), std::min(VIRT_TILE, f->h - y0) };
@@ -3823,6 +3962,7 @@ void collect(const Scene &s, std::vector<Item> &out, ComNode **dev, bool *busy)
             }
         }
         if (tex && d && (!*dev || com_ptr(*dev) == com_ptr(d))) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) { if (oom) *oom = true; return; }
             if (!*dev) *dev = com_pin(d);
             Item it = { com_pin(tex), m, n.cut, {}, n.ncuts, n.layer, n.alpha, opaque, w, h };
             for (int k = 0; k < n.ncuts && k < max_cuts; k++) it.cuts[k] = n.cuts[k];
@@ -3831,10 +3971,10 @@ void collect(const Scene &s, std::vector<Item> &out, ComNode **dev, bool *busy)
         else if (tex && d) TT_TRACE("dcomp: content %p of another D3D device not composed\n", (void *)n.content);
     }
 }
-/* the scene at time t, if anything moved until then */
-void advance(Scene &s, int64_t t)
+/* the scene at time t, if anything moved until then; false on OOM */
+bool advance(Scene &s, int64_t t)
 {
-    if (s.next > t) return;
+    if (s.next > t) return true;
     s.next = never;
     for (Frozen &x : s.xforms) {   /* members come before their groups */
         float p[16];
@@ -3847,7 +3987,7 @@ void advance(Scene &s, int64_t t)
         for (const Val *v : { &o.ox, &o.oy, &o.opacity, &o.fade }) s.next = std::min(s.next, v->moves(t));
         for (const Val &v : o.clip) s.next = std::min(s.next, v.moves(t));
     }
-    place(s);
+    return place(s);
 }
 ComNode *Target::device() const
 {
@@ -3903,36 +4043,48 @@ Pipe *pipe_make(void *dev)
     if (!p) return NULL;
     tt::UnwindUndo p_undo(p, [](void *x) { if (x && !tt_unwind_ending) pipe_free(static_cast<Pipe *>(x)); });
     ref(dev); p->dev = dev;
+    struct PipeScratch { UINT fl; GUID iid; BufDesc bd; BlendDesc b; RastDesc r; SampDesc sl; void *out; };
+    tt::GuestScratch<PipeScratch> ps;
+    if (!ps) { p->ok = false; p_undo.end(); return p; }
+    tt::UnwindUndo ps_u(ps.heap ? (void *)ps.get() : nullptr, dcomp_heap_free_unwind);
     void *d1 = NULL, *ctx = NULL;
     tt::UnwindUndo d1_undo((void *)nullptr, d11_rel_unwind), ctx_undo((void *)nullptr, d11_rel_unwind);
     qi(dev, IID_ID3D11Device1, &d1);
     if (d1) d1_undo.held(d1);
-    d11_vf<void (WINAPI *)(void *, void **)>(dev, DEV_GetImmediateContext, &ctx);
+    ps->out = NULL;
+    d11_vf<void (WINAPI *)(void *, void **)>(dev, DEV_GetImmediateContext, &ps->out);
+    ctx = ps->out;
     if (ctx) {
         ctx_undo.held(ctx);
         qi(ctx, IID_ID3D11DeviceContext1, &p->ctx1);
         ctx_undo.end();
         rel(ctx);
     }
-    UINT fl = 0xb000 /* D3D_FEATURE_LEVEL_11_0 */;
-    bool ok = d1 && p->ctx1
-        && d11_vf<HRESULT (WINAPI *)(void *, UINT, const UINT *, UINT, UINT, const GUID *, UINT *, void **)>(d1, DEV1_CreateDeviceContextState, 0u, &fl, 1u, 7u, &IID_ID3D11Device, nullptr, &p->state) >= 0
-        && d11_vf<HRESULT (WINAPI *)(void *, const void *, size_t, void *, void **)>(dev, DEV_CreateVertexShader, quad_vs, sizeof quad_vs, nullptr, &p->vs) >= 0
-        && d11_vf<HRESULT (WINAPI *)(void *, const void *, size_t, void *, void **)>(dev, DEV_CreatePixelShader, quad_ps, sizeof quad_ps, nullptr, &p->ps) >= 0;
+    ps->fl = 0xb000 /* D3D_FEATURE_LEVEL_11_0 */;
+    ps->iid = IID_ID3D11Device;
+    bool ok = d1 && p->ctx1;
+    if (ok) {
+        ps->out = NULL;
+        ok = d11_vf<HRESULT (WINAPI *)(void *, UINT, const UINT *, UINT, UINT, const GUID *, UINT *, void **)>(d1, DEV1_CreateDeviceContextState, 0u, &ps->fl, 1u, 7u, &ps->iid, nullptr, &ps->out) >= 0;
+        p->state = ps->out;
+    }
+    ok = ok && d11_create_shader(dev, DEV_CreateVertexShader, quad_vs, sizeof quad_vs, &p->vs) >= 0
+            && d11_create_shader(dev, DEV_CreatePixelShader, quad_ps, sizeof quad_ps, &p->ps) >= 0;
     d1_undo.end();
     rel(d1);
-    BufDesc bd = { 64, 0 /* DEFAULT */, 4 /* CONSTANT_BUFFER */, 0, 0, 0 };
-    ok = ok && d11_vf<HRESULT (WINAPI *)(void *, const BufDesc *, const void *, void **)>(dev, DEV_CreateBuffer, &bd, nullptr, &p->cb) >= 0;
-    BlendDesc b = {}; b.rt[0] = { TRUE, 2 /* ONE */, 6 /* INV_SRC_ALPHA */, 1, 2, 6, 1, 0xF, {} };
-    ok = ok && d11_vf<HRESULT (WINAPI *)(void *, const BlendDesc *, void **)>(dev, DEV_CreateBlendState, &b, &p->blend) >= 0;
-    b.rt[0].enable = FALSE;
-    ok = ok && d11_vf<HRESULT (WINAPI *)(void *, const BlendDesc *, void **)>(dev, DEV_CreateBlendState, &b, &p->noblend) >= 0;
-    RastDesc r = { 3 /* SOLID */, 1 /* NONE */, FALSE, 0, 0, 0, TRUE, TRUE, FALSE, FALSE };
-    ok = ok && d11_vf<HRESULT (WINAPI *)(void *, const RastDesc *, void **)>(dev, DEV_CreateRasterizerState, &r, &p->rast) >= 0;
-    SampDesc sl = { 0x15 /* MIN_MAG_MIP_LINEAR */, 3, 3, 3, 0, 1, 1 /* NEVER */, { 0, 0, 0, 0 }, 0, 3.402823466e+38f };
-    ok = ok && d11_vf<HRESULT (WINAPI *)(void *, const SampDesc *, void **)>(dev, DEV_CreateSamplerState, &sl, &p->linear) >= 0;
-    sl.filter = 0;   /* MIN_MAG_MIP_POINT */
-    ok = ok && d11_vf<HRESULT (WINAPI *)(void *, const SampDesc *, void **)>(dev, DEV_CreateSamplerState, &sl, &p->point) >= 0;
+    ps->bd = { 64, 0 /* DEFAULT */, 4 /* CONSTANT_BUFFER */, 0, 0, 0 };
+    if (ok) { ps->out = NULL; ok = d11_vf<HRESULT (WINAPI *)(void *, const BufDesc *, const void *, void **)>(dev, DEV_CreateBuffer, &ps->bd, nullptr, &ps->out) >= 0; p->cb = ps->out; }
+    ps->b = {}; ps->b.rt[0] = { TRUE, 2 /* ONE */, 6 /* INV_SRC_ALPHA */, 1, 2, 6, 1, 0xF, {} };
+    if (ok) { ps->out = NULL; ok = d11_vf<HRESULT (WINAPI *)(void *, const BlendDesc *, void **)>(dev, DEV_CreateBlendState, &ps->b, &ps->out) >= 0; p->blend = ps->out; }
+    ps->b.rt[0].enable = FALSE;
+    if (ok) { ps->out = NULL; ok = d11_vf<HRESULT (WINAPI *)(void *, const BlendDesc *, void **)>(dev, DEV_CreateBlendState, &ps->b, &ps->out) >= 0; p->noblend = ps->out; }
+    ps->r = { 3 /* SOLID */, 1 /* NONE */, FALSE, 0, 0, 0, TRUE, TRUE, FALSE, FALSE };
+    if (ok) { ps->out = NULL; ok = d11_vf<HRESULT (WINAPI *)(void *, const RastDesc *, void **)>(dev, DEV_CreateRasterizerState, &ps->r, &ps->out) >= 0; p->rast = ps->out; }
+    ps->sl = { 0x15 /* MIN_MAG_MIP_LINEAR */, 3, 3, 3, 0, 1, 1 /* NEVER */, { 0, 0, 0, 0 }, 0, 3.402823466e+38f };
+    if (ok) { ps->out = NULL; ok = d11_vf<HRESULT (WINAPI *)(void *, const SampDesc *, void **)>(dev, DEV_CreateSamplerState, &ps->sl, &ps->out) >= 0; p->linear = ps->out; }
+    ps->sl.filter = 0;   /* MIN_MAG_MIP_POINT */
+    if (ok) { ps->out = NULL; ok = d11_vf<HRESULT (WINAPI *)(void *, const SampDesc *, void **)>(dev, DEV_CreateSamplerState, &ps->sl, &ps->out) >= 0; p->point = ps->out; }
+    ps_u.end();
     p->ok = ok;
     p_undo.end();
     if (!ok) TT_TRACE("dcomp: no drawing pipeline (scaled, rotated, translucent content is copied as it is)\n");
@@ -3943,19 +4095,27 @@ Pipe *pipe_make(void *dev)
 void *item_srv(Pipe *p, void *ctx, void *tex, const TexDesc &d)
 {
     void *src = tex;
+    struct SrvScratch { TexDesc sd; Box b; void *out; };
+    tt::GuestScratch<SrvScratch> sc;
+    if (!sc) return NULL;
+    tt::UnwindUndo sc_u(sc.heap ? (void *)sc.get() : nullptr, dcomp_heap_free_unwind);
     if (!(d.bind & 0x8 /* SHADER_RESOURCE */)) {
         if (!p->scratch || p->sd.w != d.w || p->sd.h != d.h || p->sd.format != d.format) {
             void *old = p->scratch; p->scratch = NULL; rel(old);
-            TexDesc sd = { d.w, d.h, 1, 1, d.format, 1, 0, 0, 0x8, 0, 0 };
-            if (d11_vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(p->dev, DEV_CreateTexture2D, &sd, nullptr, &p->scratch) < 0) { p->scratch = NULL; return NULL; }
-            p->sd = sd;
+            sc->sd = { d.w, d.h, 1, 1, d.format, 1, 0, 0, 0x8, 0, 0 };
+            sc->out = NULL;
+            if (d11_vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(p->dev, DEV_CreateTexture2D, &sc->sd, nullptr, &sc->out) < 0) { sc_u.end(); return NULL; }
+            p->scratch = sc->out;
+            p->sd = sc->sd;
         }
-        Box b = { 0, 0, 0, d.w, d.h, 1 };
-        d11_copy_subres(ctx, p->scratch, 0, 0, tex, &b);
+        sc->b = { 0, 0, 0, d.w, d.h, 1 };
+        d11_copy_subres(ctx, p->scratch, 0, 0, tex, &sc->b);
         src = p->scratch;
     }
-    void *srv = NULL;
-    if (d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(p->dev, DEV_CreateShaderResourceView, src, nullptr, &srv) < 0) return NULL;
+    sc->out = NULL;
+    if (d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(p->dev, DEV_CreateShaderResourceView, src, nullptr, &sc->out) < 0) { sc_u.end(); return NULL; }
+    void *srv = sc->out;
+    sc_u.end();
     return srv;
 }
 /* An item as a quad, its scissor r, on a W x H render target: the shaders and their constants. The plain pair takes
@@ -3964,10 +4124,19 @@ bool set_shaders(Pipe *p, void *ctx, const std::vector<Cut> &cuts, const Item &i
 {
     bool general = it.ncuts || !is_affine(it.m);
     if (general && !p->gps) {
-        BufDesc bd = { 480, 0 /* DEFAULT */, 4 /* CONSTANT_BUFFER */, 0, 0, 0 };
-        if (d11_vf<HRESULT (WINAPI *)(void *, const void *, size_t, void *, void **)>(p->dev, DEV_CreateVertexShader, general_vs, sizeof general_vs, nullptr, &p->gvs) < 0
-            || d11_vf<HRESULT (WINAPI *)(void *, const BufDesc *, const void *, void **)>(p->dev, DEV_CreateBuffer, &bd, nullptr, &p->gcb) < 0
-            || d11_vf<HRESULT (WINAPI *)(void *, const void *, size_t, void *, void **)>(p->dev, DEV_CreatePixelShader, general_ps, sizeof general_ps, nullptr, &p->gps) < 0) {
+        struct GenScratch { BufDesc bd; void *out; };
+        tt::GuestScratch<GenScratch> gs;
+        bool gok = gs && d11_create_shader(p->dev, DEV_CreateVertexShader, general_vs, sizeof general_vs, &p->gvs) >= 0;
+        if (gok) {
+            tt::UnwindUndo gs_u(gs.heap ? (void *)gs.get() : nullptr, dcomp_heap_free_unwind);
+            gs->bd = { 480, 0 /* DEFAULT */, 4 /* CONSTANT_BUFFER */, 0, 0, 0 };
+            gs->out = NULL;
+            gok = d11_vf<HRESULT (WINAPI *)(void *, const BufDesc *, const void *, void **)>(p->dev, DEV_CreateBuffer, &gs->bd, nullptr, &gs->out) >= 0;
+            p->gcb = gs->out;
+            gs_u.end();
+        }
+        gok = gok && d11_create_shader(p->dev, DEV_CreatePixelShader, general_ps, sizeof general_ps, &p->gps) >= 0;
+        if (!gok) {
             void *ogvs = p->gvs, *ogcb = p->gcb;
             p->gvs = p->gcb = p->gps = NULL;
             rel(ogvs); rel(ogcb);
@@ -4019,22 +4188,29 @@ void *new_chain(Target *t, void *dev, UINT cw, UINT ch, bool want, bool alpha, H
     if (t->failed && cw == t->fail_w && ch == t->fail_h && (int64_t)tt_qpc_100ns() < t->retry) return NULL;
     void *dxgi = NULL, *adapter = NULL, *factory = NULL, *chain = NULL;
     tt::UnwindUndo dxgi_u((void *)nullptr, d11_rel_unwind), adap_u((void *)nullptr, d11_rel_unwind), fac_u((void *)nullptr, d11_rel_unwind);
+    struct ChainScratch { GUID iid; SwapDesc1 d; void *out; };
+    tt::GuestScratch<ChainScratch> cs;
+    if (!cs) return NULL;
+    tt::UnwindUndo cs_u(cs.heap ? (void *)cs.get() : nullptr, dcomp_heap_free_unwind);
     qi(dev, IID_IDXGIDevice, &dxgi);
-    if (dxgi) { dxgi_u.held(dxgi); d11_vf<HRESULT (WINAPI *)(void *, void **)>(dxgi, DXGIDEV_GetAdapter, &adapter); }
-    if (adapter) { adap_u.held(adapter); d11_vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(adapter, DXGIOBJ_GetParent, &IID_IDXGIFactory2, &factory); }
+    if (dxgi) { dxgi_u.held(dxgi); cs->out = NULL; d11_vf<HRESULT (WINAPI *)(void *, void **)>(dxgi, DXGIDEV_GetAdapter, &cs->out); adapter = cs->out; }
+    if (adapter) { adap_u.held(adapter); cs->iid = IID_IDXGIFactory2; cs->out = NULL; d11_vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(adapter, DXGIOBJ_GetParent, &cs->iid, &cs->out); factory = cs->out; }
     if (factory) fac_u.held(factory);
     if (__atomic_exchange_n(&fail_chain, false, __ATOMIC_RELAXED)) { fac_u.end(); rel(factory); factory = NULL; }
-    SwapDesc1 d = { cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, want ? 3u : 2u, 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, want ? 0x40u /* FRAME_LATENCY_WAITABLE_OBJECT */ : 0 };
+    cs->d = { cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, want ? 3u : 2u, 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, want ? 0x40u /* FRAME_LATENCY_WAITABLE_OBJECT */ : 0 };
     HRESULT hr = E_FAIL;
     tt::UnwindUndo ch_u((void *)nullptr, d11_rel_unwind);
     if (factory) {
         tt::UnwindUndo blend_u((void *)(uintptr_t)1, [](void *) { tt_vk_blend_next(NULL); });
         tt_vk_blend_next(alpha ? t->hwnd : NULL);   /* (DXGI has no alpha mode for a window's swapchain) */
-        hr = d11_vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(factory, FAC_CreateSwapChainForHwnd, dev, t->hwnd, &d, nullptr, nullptr, &chain);
+        cs->out = NULL;
+        hr = d11_vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(factory, FAC_CreateSwapChainForHwnd, dev, t->hwnd, &cs->d, nullptr, nullptr, &cs->out);
+        chain = cs->out;
         if (chain) ch_u.held(chain);
         blend_u.end();
         tt_vk_blend_next(NULL);
     }
+    cs_u.end();
     fac_u.end(); rel(factory);
     adap_u.end(); rel(adapter);
     dxgi_u.end(); rel(dxgi);
@@ -4092,7 +4268,10 @@ void child_holes(HWND hwnd, UINT cw, UINT ch, std::vector<RECT> &out)
         if (w->exstyle & 0x200000u /* WS_EX_NOREDIRECTIONBITMAP */) continue;
         if (tt_vk_window_has_wayland_surface(c)) continue;
         RECT r = isect(tt_rect_load(&w->rect), lim);
-        if (r.right > r.left && r.bottom > r.top) out.push_back(r);
+        if (r.right > r.left && r.bottom > r.top) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) break;
+            out.push_back(r);
+        }
     }
 }
 /* Off-lock (caller holds Ctx and t->presenting == true). Mutates chain/cw/ch/latency under brief Lock. */
@@ -4151,8 +4330,18 @@ bool target_chain(Target *t, ComNode *dev_node, bool want, const std::vector<Ite
         keep_u.end();
     }
     if (!t->rtv) {
-        d11_vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(t->chain, SC_GetBuffer, 0u, &IID_ID3D11Texture2D, &t->bb);
-        if (!t->bb || d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(dev, DEV_CreateRenderTargetView, t->bb, nullptr, &t->rtv) < 0) {
+        struct RtvScratch { GUID iid; void *bb; void *rtv; };
+        tt::GuestScratch<RtvScratch> rs;
+        if (!rs) return false;
+        tt::UnwindUndo rs_u(rs.heap ? (void *)rs.get() : nullptr, dcomp_heap_free_unwind);
+        rs->iid = IID_ID3D11Texture2D;
+        rs->bb = NULL; rs->rtv = NULL;
+        d11_vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(t->chain, SC_GetBuffer, 0u, &rs->iid, &rs->bb);
+        t->bb = rs->bb;
+        HRESULT rhr = t->bb ? d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(dev, DEV_CreateRenderTargetView, t->bb, nullptr, &rs->rtv) : E_FAIL;
+        t->rtv = rs->rtv;
+        rs_u.end();
+        if (!t->bb || rhr < 0) {
             void *obb = t->bb; t->bb = t->rtv = NULL; rel(obb);
             return false;
         }
@@ -4242,7 +4431,8 @@ void draw(Target *t, void *ctx, void *rtv, const std::vector<Cut> &cuts, const I
         d11_vf<void (WINAPI *)(void *, UINT, const RECT *)>(ctx, CTX_RSSetScissorRects, 1u, &r);
         d11_vf<void (WINAPI *)(void *, UINT)>(ctx, CTX_IASetPrimitiveTopology, 5u /* TRIANGLESTRIP */);
         d11_vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetShaderResources, 0u, 1u, &srv);
-        d11_vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetSamplers, 0u, 1u, unscaled(it.m) ? &p->point : &p->linear);
+        void *samp = unscaled(it.m) ? p->point : p->linear;
+        d11_vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetSamplers, 0u, 1u, &samp);
         d11_vf<void (WINAPI *)(void *, UINT, UINT)>(ctx, CTX_Draw, 4u, 0u);
         void *none = NULL;
         d11_vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetShaderResources, 0u, 1u, &none);
@@ -4258,7 +4448,7 @@ void fold_layers(std::vector<Layer> &layers, std::vector<Item> &items, std::vect
     int sbo[32];
     int *n = sbo;
     if (layers.size() <= 32) memset(sbo, 0, layers.size() * sizeof(int));
-    else { scratch.assign(layers.size(), 0); n = scratch.data(); }
+    else { if (!tt::try_vec_grow(scratch, layers.size())) return; scratch.assign(layers.size(), 0); n = scratch.data(); }
     for (Item &it : items) if (it.layer >= 0) n[(size_t)it.layer]++;
     for (size_t i = layers.size(); i-- > 0;) if (n[i] && layers[i].parent >= 0) n[(size_t)layers[i].parent]++;
     auto up = [&](int &layer, float &alpha) { while (layer >= 0 && n[(size_t)layer] == 1) { alpha *= layers[(size_t)layer].alpha; layer = layers[(size_t)layer].parent; } };
@@ -4271,9 +4461,17 @@ void *layer_open(Target *t, void *ctx, const Layer &l)
     auto &x = t->pipe->layers[l.depth];
     if (x.rtv && (x.w != t->cw || x.h != t->ch)) { void *ortv = x.rtv, *otex = x.tex; x = {}; rel(ortv); rel(otex); }
     if (!x.rtv) {
-        TexDesc d = { t->cw, t->ch, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0x20 | 0x8 /* RENDER_TARGET | SHADER_RESOURCE */, 0, 0 };
-        if (d11_vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(t->pipe->dev, DEV_CreateTexture2D, &d, nullptr, &x.tex) < 0) { x = {}; return NULL; }
-        if (d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(t->pipe->dev, DEV_CreateRenderTargetView, x.tex, nullptr, &x.rtv) < 0) { void *otex = x.tex; x = {}; rel(otex); return NULL; }
+        struct LayerScratch { TexDesc d; void *tex; void *rtv; };
+        tt::GuestScratch<LayerScratch> ls;
+        if (!ls) return NULL;
+        tt::UnwindUndo ls_u(ls.heap ? (void *)ls.get() : nullptr, dcomp_heap_free_unwind);
+        ls->d = { t->cw, t->ch, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, 1, 0, 0, 0x20 | 0x8 /* RENDER_TARGET | SHADER_RESOURCE */, 0, 0 };
+        ls->tex = NULL; ls->rtv = NULL;
+        if (d11_vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(t->pipe->dev, DEV_CreateTexture2D, &ls->d, nullptr, &ls->tex) < 0) { ls_u.end(); x = {}; return NULL; }
+        x.tex = ls->tex;
+        if (d11_vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(t->pipe->dev, DEV_CreateRenderTargetView, x.tex, nullptr, &ls->rtv) < 0) { ls_u.end(); void *otex = x.tex; x = {}; rel(otex); return NULL; }
+        x.rtv = ls->rtv;
+        ls_u.end();
         x.w = t->cw; x.h = t->ch;
     }
     float zero[4] = { 0, 0, 0, 0 };
@@ -4418,27 +4616,58 @@ void rel_chain_unwind(void *p) { if (p && !tt_unwind_ending) rel_chain(p); }
  * do not stall on GPU work. Returns the swapchain, referenced (t->presenting stays true, guarded by pres_undo), or NULL. */
 void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, bool is_animator, tt::UnwindUndo &pres_undo)
 {
+    /* If an earlier thread was terminated inside compose_with after pres_undo dropped presenting,
+     * drain leftover pinned ComNode* entries off-lock before reusing t->scratch_items. */
+    if (__builtin_expect(!t->scratch_items.empty(), 0)) {
+        std::vector<Item> *stale = new (std::nothrow) std::vector<Item>();
+        if (stale) {
+            stale->swap(t->scratch_items);
+            pthread_mutex_unlock(&lock);
+            tt::UnwindUndo stale_u(stale, drop_item_vec_free);
+            for (Item &it : *stale) { ComNode *tx = it.tex; it.tex = NULL; com_unpin(tx); }
+            stale_u.end();
+            delete stale;
+            pthread_mutex_lock(&lock);
+        } else {
+            std::vector<Item> local_stale;
+            local_stale.swap(t->scratch_items);
+            pthread_mutex_unlock(&lock);
+            for (Item &it : local_stale) { ComNode *tx = it.tex; it.tex = NULL; com_unpin(tx); }
+            pthread_mutex_lock(&lock);
+        }
+        if (t->dead || t->presenting || t->claims) return NULL;
+    }
     void *dev = com_ptr(dev_node);
     if (t->scene.nodes.empty() && !t->chain) return NULL;
     int64_t frame = t->scene.next != never ? next_frame() : 0;
-    if (frame) advance(t->scene, frame);
+    bool oom = false;
+    if (frame && !advance(t->scene, frame)) oom = true;
     std::vector<Item> &items = t->scratch_items;
     items.clear();
     ComNode *d = NULL;
     void *out = NULL;
     bool busy = false;
-    collect(t->scene, items, &d, &busy);
-    if (!d && t->chain) d = com_pin(t->chain_dev);
-    bool mine = !busy && com_ptr(d) == dev && c.ctx;
-    if (busy) TT_TRACE("dcomp: target %p: a surface is being drawn, composed at the next commit\n", (void *)t);
-    else if (d && com_ptr(d) != dev) { *other = d; d = NULL; }
-    else if (mine) {
+    if (!oom) collect(t->scene, items, &d, &busy, &oom);
+    if (!oom && !d && t->chain) d = com_pin(t->chain_dev);
+    bool mine = !oom && !busy && com_ptr(d) == dev && c.ctx;
+    if (mine) {
         if (t->scene.cuts.empty()) { t->scratch_cuts.clear(); t->scratch_cuts_gen = 0; }
         else if (frame || t->scratch_cuts_gen != t->scene_gen) {
-            t->scratch_cuts.assign(t->scene.cuts.begin(), t->scene.cuts.end());
-            t->scratch_cuts_gen = frame ? 0 : t->scene_gen;
+            if (!tt::try_vec_grow(t->scratch_cuts, t->scene.cuts.size())) oom = true;
+            else {
+                t->scratch_cuts.assign(t->scene.cuts.begin(), t->scene.cuts.end());
+                t->scratch_cuts_gen = frame ? 0 : t->scene_gen;
+            }
         }
-        t->scratch_layers.assign(t->scene.layers.begin(), t->scene.layers.end());
+        if (!oom) {
+            if (!t->scene.layers.empty() && !tt::try_vec_grow(t->scratch_layers, t->scene.layers.size())) oom = true;
+            else t->scratch_layers.assign(t->scene.layers.begin(), t->scene.layers.end());
+        }
+        if (oom) mine = false;
+    }
+    if (busy) TT_TRACE("dcomp: target %p: a surface is being drawn, composed at the next commit\n", (void *)t);
+    else if (!oom && d && com_ptr(d) != dev) { *other = d; d = NULL; }
+    else if (mine) {
         uint64_t snap_gen = t->scene_gen;
         bool want = t->may == Target::YES, topmost = t->topmost;
         HWND hwnd = t->hwnd;
@@ -4463,7 +4692,10 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
                 choles.clear();
                 for (const RECT &hr_ : holes) {
                     RECT cr = isect(hr_, lim);
-                    if (cr.right > cr.left && cr.bottom > cr.top) choles.push_back(cr);
+                    if (cr.right > cr.left && cr.bottom > cr.top) {
+                        if (!tt::try_vec_grow(choles, choles.size() + 1)) break;
+                        choles.push_back(cr);
+                    }
                 }
                 if (!choles.empty()) {
                     void *ctx1 = t->pipe ? t->pipe->ctx1 : NULL;
@@ -4472,7 +4704,27 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
                     if (ctx1) {
                         tt::UnwindUndo ctx1_u(ctx1, d11_rel_unwind);
                         float zero[4] = { 0, 0, 0, 0 };
-                        d11_vf<void (WINAPI *)(void *, void *, const float *, const RECT *, UINT)>(ctx1, CTX1_ClearView, t->rtv, zero, choles.data(), (UINT)choles.size());
+                        RECT rsbo[16];
+                        RECT *grects = NULL;
+                        void *grects_heap = NULL;
+                        size_t nrects = choles.size();
+                        uintptr_t umax = tt_probe_user_max();
+                        if (nrects <= 16 && (uintptr_t)rsbo <= umax && umax - (uintptr_t)rsbo >= sizeof(rsbo) - 1u) {
+                            memcpy(rsbo, choles.data(), nrects * sizeof(RECT));
+                            grects = rsbo;
+                        } else {
+                            size_t rbytes = 0;
+                            if (tt::checked_mul(nrects, sizeof(RECT), &rbytes) && rbytes) {
+                                grects_heap = tt_heap_alloc(rbytes, false);
+                                if (grects_heap) { memcpy(grects_heap, choles.data(), rbytes); grects = (RECT *)grects_heap; }
+                            }
+                        }
+                        if (grects) {
+                            tt::UnwindUndo gr_u(grects_heap, dcomp_heap_free_unwind);
+                            d11_vf<void (WINAPI *)(void *, void *, const float *, const RECT *, UINT)>(ctx1, CTX1_ClearView, t->rtv, zero, grects, (UINT)nrects);
+                            gr_u.end();
+                            if (grects_heap) tt_heap_free(grects_heap);
+                        }
                         ctx1_u.end();
                         rel(ctx1);
                     }
@@ -4724,6 +4976,7 @@ template <class P> bool show_targets(P pick, Ask a)
                 hover_end.held(st);
                 hover_seh.held(st);
             }
+            if (!tt::try_vec_grow(st->batch.v, st->batch.v.size() + 1)) break;
             t->holds++;
             st->batch.v.push_back(t);
         }
@@ -4940,7 +5193,15 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             sc3_undo.end();
             d12_rel(sc3);
         }
-        d12_vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(win->ptr, SC_GetBuffer, bi, &IID_ID3D12Resource, &dst);
+        struct GetBufScratch { GUID iid; void *dst; };
+        tt::GuestScratch<GetBufScratch> gbs;
+        if (gbs) {
+            tt::UnwindUndo gbs_u(gbs.heap ? (void *)gbs.get() : nullptr, dcomp_heap_free_unwind);
+            gbs->iid = IID_ID3D12Resource; gbs->dst = NULL;
+            d12_vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(win->ptr, SC_GetBuffer, bi, &gbs->iid, &gbs->dst);
+            dst = gbs->dst;
+            gbs_u.end();
+        }
     }
     if (dst) {
         tt::UnwindUndo dst_undo(dst, [](void *p) { d12_rel(p); });
@@ -4964,17 +5225,20 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         /* Clear any part of the window not covered by the swapchain (DC-3) plus topmost=FALSE child holes (DC-1). */
         std::vector<RECT> &clears = clears_;
         clears.clear();
+        auto push_clear = [&](RECT r) {
+            if (tt::try_vec_grow(clears, clears.size() + 1)) clears.push_back(r);
+        };
         if (w <= 0 || hh <= 0) {
-            clears.push_back({ 0, 0, (LONG)ww, (LONG)wh });
+            push_clear({ 0, 0, (LONG)ww, (LONG)wh });
         } else {
-            if (dy > 0) clears.push_back({ 0, 0, (LONG)ww, (LONG)dy });
-            if (dy + hh < (int64_t)wh) clears.push_back({ 0, (LONG)(dy + hh), (LONG)ww, (LONG)wh });
-            if (dx > 0) clears.push_back({ 0, (LONG)dy, (LONG)dx, (LONG)(dy + hh) });
-            if (dx + w < (int64_t)ww) clears.push_back({ (LONG)(dx + w), (LONG)dy, (LONG)ww, (LONG)(dy + hh) });
+            if (dy > 0) push_clear({ 0, 0, (LONG)ww, (LONG)dy });
+            if (dy + hh < (int64_t)wh) push_clear({ 0, (LONG)(dy + hh), (LONG)ww, (LONG)wh });
+            if (dx > 0) push_clear({ 0, (LONG)dy, (LONG)dx, (LONG)(dy + hh) });
+            if (dx + w < (int64_t)ww) push_clear({ (LONG)(dx + w), (LONG)dy, (LONG)ww, (LONG)(dy + hh) });
             RECT wlim = { 0, 0, (LONG)ww, (LONG)wh };
             for (const RECT &hr_ : holes) {
                 RECT cr = isect(hr_, wlim);
-                if (cr.right > cr.left && cr.bottom > cr.top) clears.push_back(cr);
+                if (cr.right > cr.left && cr.bottom > cr.top) push_clear(cr);
             }
         }
         if (!clears.empty() && d->rtv_heap) {
@@ -4984,7 +5248,27 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             d12_vf<CpuDescHandle *(WINAPI *)(void *, CpuDescHandle *)>(d->rtv_heap, DH_GetCPUDescriptorHandleForHeapStart, &rtvh);
             d12_vf<void (WINAPI *)(void *, void *, const void *, CpuDescHandle)>(d->dev, D12_CreateRenderTargetView, dst, nullptr, rtvh);
             float zero[4] = { 0, 0, 0, 0 };
-            d12_vf<void (WINAPI *)(void *, CpuDescHandle, const float *, UINT, const RECT *)>(list, CL_ClearRenderTargetView, rtvh, zero, (UINT)clears.size(), clears.data());
+            RECT csbo[16];
+            RECT *gclears = NULL;
+            void *gclears_heap = NULL;
+            size_t nclears = clears.size();
+            uintptr_t umax = tt_probe_user_max();
+            if (nclears <= 16 && (uintptr_t)csbo <= umax && umax - (uintptr_t)csbo >= sizeof(csbo) - 1u) {
+                memcpy(csbo, clears.data(), nclears * sizeof(RECT));
+                gclears = csbo;
+            } else {
+                size_t cbytes = 0;
+                if (tt::checked_mul(nclears, sizeof(RECT), &cbytes) && cbytes) {
+                    gclears_heap = tt_heap_alloc(cbytes, false);
+                    if (gclears_heap) { memcpy(gclears_heap, clears.data(), cbytes); gclears = (RECT *)gclears_heap; }
+                }
+            }
+            if (gclears) {
+                tt::UnwindUndo gc_u(gclears_heap, dcomp_heap_free_unwind);
+                d12_vf<void (WINAPI *)(void *, CpuDescHandle, const float *, UINT, const RECT *)>(list, CL_ClearRenderTargetView, rtvh, zero, (UINT)nclears, gclears);
+                gc_u.end();
+                if (gclears_heap) tt_heap_free(gclears_heap);
+            }
             Barrier done_b = { 0, 0, dst, 0xFFFFFFFFu, RS_RENDER_TARGET, RS_PRESENT };
             d12_vf<void (WINAPI *)(void *, UINT, const Barrier *)>(list, CL_ResourceBarrier, 1, &done_b);
         } else {
@@ -5039,13 +5323,19 @@ HRESULT WINAPI TT_NOSP core_commit(Core *c)
                 s.nodes.clear(); s.cuts.clear(); s.layers.clear(); s.xforms.clear(); s.sources.clear();
                 s.next = never;
                 t->commit_vis_order.clear();
+                bool snap_ok = true;
                 if (t->root) {
-                    snapshot(s, t->root, -1, ++snapshots, begin, 0, t->commit_vis_order);
-                    resolve_transform_parents(s, t->commit_vis_order);
+                    snap_ok = snapshot(s, t->root, -1, ++snapshots, begin, 0, t->commit_vis_order);
+                    if (snap_ok) resolve_transform_parents(s, t->commit_vis_order);
                     t->commit_vis_order.clear();
                 }
-                if (s.next == never) place(s);
-                else advance(s, s.next);
+                if (snap_ok) snap_ok = (s.next == never) ? place(s) : advance(s, s.next);
+                if (__builtin_expect(!snap_ok, 0)) {
+                    fallback_old = std::move(s);
+                    s = Scene();
+                    hr = E_OUTOFMEMORY;
+                    break;
+                }
                 std::swap(t->scene, s);
                 t->scene_gen = c->gen;
                 bool oom = false;
@@ -5503,10 +5793,15 @@ struct DCompEffectObj final : IDCompEffectBlob {
     const uint32_t flags_ = 0; /* bit 0: compiled */
 
     DCompEffectObj(std::vector<uint8_t> &&h, std::vector<uint8_t> &&d, uint32_t fl)
-        : hlsl_(std::move(h)), dxbc_(std::move(d)), flags_(fl)
+        : hlsl_(std::move(h)), dxbc_(std::move(d)), flags_(fl) {}
+    bool register_live()
     {
         tt::ScopedLock l(g_dcomp_eff_mu);
+        size_t bc = g_dcomp_eff_objs.bucket_count();
+        size_t probe = (g_dcomp_eff_objs.size() + 1 >= bc) ? ((bc ? bc * 2 : 16) * sizeof(void *) + 64u) : 64u;
+        if (!tt::try_alloc_probe(probe)) return false;
         g_dcomp_eff_objs.insert(static_cast<IDCompEffectBlob *>(this));
+        return true;
     }
     ~DCompEffectObj()
     {
@@ -5611,7 +5906,7 @@ static WINAPI HRESULT tt_CreateEffectDescription(void *a1, void **ppOut)
         if (!tt_peek_copy(src.data(), a1, len)) return E_INVALIDARG;
     }
     auto *obj = new (std::nothrow) DCompEffectObj(std::move(src), {}, 0u);
-    if (!obj) return E_OUTOFMEMORY;
+    if (!obj || !obj->register_live()) { if (obj) obj->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(ppOut, static_cast<void *>(static_cast<IDCompEffectBlob *>(obj)))) { obj->Release(); return E_POINTER; }
     return S_OK;
 }
@@ -5671,7 +5966,7 @@ static WINAPI HRESULT tt_CompileEffectDescription(void *a1, void **ppOut)
     refs.undo(code_blob);
 
     auto *out_obj = new (std::nothrow) DCompEffectObj(std::move(*hlsl), std::move(*dxbc), 1u);
-    if (!out_obj) return E_OUTOFMEMORY;
+    if (!out_obj || !out_obj->register_live()) { if (out_obj) out_obj->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(ppOut, static_cast<void *>(static_cast<IDCompEffectBlob *>(out_obj)))) { out_obj->Release(); return E_POINTER; }
     return S_OK;
 }
@@ -5750,7 +6045,7 @@ static WINAPI HRESULT tt_DeserializeEffectDescription(void *a1, void **ppOut)
     if (hlen) hlsl.assign(wire.data() + 24u, wire.data() + 24u + hlen);
     if (dlen) dxbc.assign(wire.data() + 24u + hlen, wire.data() + 24u + hlen + dlen);
     auto *obj = new (std::nothrow) DCompEffectObj(std::move(hlsl), std::move(dxbc), flags);
-    if (!obj) return E_OUTOFMEMORY;
+    if (!obj || !obj->register_live()) { if (obj) obj->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(ppOut, static_cast<void *>(static_cast<IDCompEffectBlob *>(obj)))) { obj->Release(); return E_POINTER; }
     return S_OK;
 }

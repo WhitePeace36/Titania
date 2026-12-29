@@ -30,23 +30,31 @@ FilterBase *as_filter_effect_ref(tt::IUnknown *o, Core *c)
     return f;
 }
 
-/* under Lock: true if `from` reaches `target` through filter_inputs (cycle prevention) */
-bool filter_reaches_locked(const FilterBase *from, const FilterBase *target)
+/* under Lock: 1 if `from` reaches `target` through filter_inputs, 0 if not, -1 on OOM */
+int filter_reaches_locked(const FilterBase *from, const FilterBase *target)
 {
-    if (!from) return false;
-    if (from == target) return true;
+    if (!from) return 0;
+    if (from == target) return 1;
     std::vector<const FilterBase *> stack;
     std::unordered_set<const FilterBase *> seen;
+    if (!tt::try_vec_grow(stack, 1)) return -1;
     stack.push_back(from);
     while (!stack.empty()) {
         const FilterBase *cur = stack.back();
         stack.pop_back();
-        if (cur == target) return true;
-        if (!seen.insert(cur).second) continue;
-        for (const FilterBase *nx : cur->filter_inputs)
-            if (nx) stack.push_back(nx);
+        if (cur == target) return 1;
+        if (seen.find(cur) != seen.end()) continue;
+        size_t bc = seen.bucket_count();
+        size_t probe = (seen.size() + 1 >= bc) ? ((bc ? bc * 2 : 16) * sizeof(void *) + 64u) : 64u;
+        if (!tt::try_alloc_probe(probe)) return -1;
+        seen.insert(cur);
+        for (const FilterBase *nx : cur->filter_inputs) {
+            if (!nx) continue;
+            if (!tt::try_vec_grow(stack, stack.size() + 1)) return -1;
+            stack.push_back(nx);
+        }
     }
-    return false;
+    return 0;
 }
 
 template <class I> struct FilterObj : Obj<I, DCompKind::None>, FilterBase {
@@ -80,10 +88,13 @@ template <class I> struct FilterObj : Obj<I, DCompKind::None>, FilterBase {
             }
         }
         tt::IUnknown *old = NULL;
-        bool cycle = false;
+        bool cycle = false, oom = false;
         {
             Lock l;
-            if (in_fe && filter_reaches_locked(in_fe, this)) {
+            int reach = in_fe ? filter_reaches_locked(in_fe, this) : 0;
+            if (reach < 0) {
+                oom = true;
+            } else if (reach > 0) {
                 /* Win11 dcomp.dll accepts self/cyclic inputs in SetInput (returning S_OK) and defers
                  * cycle checks to Commit(). Drop the cyclic reference without storing a cycle edge so
                  * COM refcounts never leak and graph traversal stays acyclic. */
@@ -96,15 +107,23 @@ template <class I> struct FilterObj : Obj<I, DCompKind::None>, FilterBase {
                 this->touch();
             } else {
                 if (index >= inputs.size()) {
-                    inputs.resize((size_t)index + 1, NULL);
-                    filter_inputs.resize((size_t)index + 1, NULL);
+                    size_t want = (size_t)index + 1;
+                    if (!tt::try_vec_grow(inputs, want) || !tt::try_vec_grow(filter_inputs, want)) {
+                        oom = true;
+                    } else {
+                        inputs.resize(want, NULL);
+                        filter_inputs.resize(want, NULL);
+                    }
                 }
-                old = inputs[index];
-                inputs[index] = in_ref;
-                filter_inputs[index] = in_fe;
-                this->touch();
+                if (!oom) {
+                    old = inputs[index];
+                    inputs[index] = in_ref;
+                    filter_inputs[index] = in_fe;
+                    this->touch();
+                }
             }
         }
+        if (oom) { if (in_ref) in_ref->Release(); return E_OUTOFMEMORY; }
         if (cycle) { in_ref->Release(); }
         if (old) old->Release();
         return S_OK;

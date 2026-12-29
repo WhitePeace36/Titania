@@ -21702,3 +21702,11 @@ src/ole32_storage.cpp                 ^test_h43_p1_cns_iph_ncrypt_1440\b
 src/msisip.cpp                        ^test_h43_p1_cns_iph_ncrypt_1440\b
 src/crypt_sip.cpp                     ^test_h43_p1_cns_iph_ncrypt_1440\b
 tests/test_h43_p1_cns_iph_ncrypt_1440.c ^test_h43_p1_cns_iph_ncrypt_1440\b
+
+# test_h43_p1_cns_dcomp_dxva_1440: Hunt 43 P1/P2 dcomp/dxva2/iocp batch
+src/dcomp.cpp                         ^test_h43_p1_cns_dcomp_dxva_1440\b
+src/dcomp_animator.inc                ^test_h43_p1_cns_dcomp_dxva_1440\b
+src/dcomp_effects.inc                 ^test_h43_p1_cns_dcomp_dxva_1440\b
+src/dxva2.cpp                         ^test_h43_p1_cns_dcomp_dxva_1440\b
+src/iocp.cpp                          ^test_h43_p1_cns_dcomp_dxva_1440\b
+tests/test_h43_p1_cns_dcomp_dxva_1440.c ^test_h43_p1_cns_dcomp_dxva_1440\b

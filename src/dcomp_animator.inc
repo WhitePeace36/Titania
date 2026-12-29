@@ -152,9 +152,40 @@ bool animator_switch(Target *t)
     }
     return true;
 }
+struct AnimatorWaitHandle {
+    HANDLE h;
+    AnimatorWaitHandle *next = NULL;
+};
+AnimatorWaitHandle *retired_wait_handles = NULL;
+/* at_end = true: strictly PlainLock-only intrusive retire (no tt_handle_close/delete/ScopedLock). */
+void animator_retire_wait(void *p)
+{
+    auto *w = static_cast<AnimatorWaitHandle *>(p);
+    if (!w) return;
+    tt::PlainLock l(lock);
+    w->next = retired_wait_handles;
+    __atomic_store_n(&retired_wait_handles, w, __ATOMIC_RELEASE);
+}
+void animator_drain_retired_waits()
+{
+    if (__builtin_expect(__atomic_load_n(&retired_wait_handles, __ATOMIC_ACQUIRE) == NULL, 1)) return;
+    AnimatorWaitHandle *list = NULL;
+    {
+        Lock l;
+        list = retired_wait_handles;
+        __atomic_store_n(&retired_wait_handles, (AnimatorWaitHandle *)NULL, __ATOMIC_RELEASE);
+    }
+    while (list) {
+        AnimatorWaitHandle *next = list->next;
+        if (list->h) tt_handle_close(list->h);
+        delete list;
+        list = next;
+    }
+}
 /* the frame at time frame for t (held), unless somebody composed it already; dev_node: the device the animator may use for it */
 void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
 {
+    animator_drain_retired_waits();
     void *chain = NULL;
     ComNode *other = NULL;
     if (!animator_switch(t)) return;   /* (not on the old chain: its present in the context would wait for the GPU) */
@@ -162,20 +193,30 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
      * in the Present inside it, where the program's threads would wait as well; first for those of program threads that
      * could not take theirs. Not this frame after two refreshes. */
     HANDLE self = (HANDLE)(intptr_t)-1, wait = NULL;
-    { Lock l; if (t->latency && !t->dead) tt_duplicate_handle_internal(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */); }
+    AnimatorWaitHandle *wh = new (std::nothrow) AnimatorWaitHandle{ NULL, NULL };
+    tt::UnwindUndo wait_u((void *)nullptr, animator_retire_wait, /*at_end=*/true);
+    if (wh) {
+        Lock l;
+        if (t->latency && !t->dead && tt_duplicate_handle_internal(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
+            wh->h = wait;
+            wait_u.held(wh);
+        }
+    }
+    if (!wait) { delete wh; wh = NULL; }
     if (wait) {
         int64_t until = (int64_t)tt_monotonic_100ns() + std::max<int64_t>(100000, period * 2);
         for (bool own = false; !own;) {
             own = __atomic_load_n(&t->debt, __ATOMIC_RELAXED) <= 0;
             int64_t left = until - (int64_t)tt_monotonic_100ns();
             if (left < 0 || k32_wait(wait, (DWORD)(left / 10000)) != 0) {
+                wait_u.end();
+                delete wh;
                 k32_close(wait);
                 return;
             }
             if (!own) __atomic_sub_fetch(&t->debt, 1, __ATOMIC_RELAXED);
         }
     }
-    tt::UnwindUndo wait_u(wait, [](void *p) { if (p && !tt_unwind_ending) k32_close((HANDLE)p); });
     tt::UnwindUndo pres_u((void *)nullptr, target_drop_presenting, true);
     tt::UnwindUndo chain_u((void *)nullptr, rel_chain_unwind);
     tt::UnwindUndo other_u((void *)nullptr, com_unpin_cb);
@@ -201,8 +242,9 @@ void animator_show(Target *t, ComNode *dev_node, int64_t frame, int64_t period)
         break;
     }
     if (wait) {
-        wait_u.end();
         if (!chain) k32_release_sem(wait, 1, NULL);   /* (no frame: the count back) */
+        wait_u.end();
+        delete wh;
         k32_close(wait);
     }
     other_u.end(); com_unpin(other);
