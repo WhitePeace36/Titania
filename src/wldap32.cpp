@@ -656,27 +656,19 @@ static void ber_append_tag(std::vector<uint8_t> &out, ULONG tag)
 
 static void ber_append_len(std::vector<uint8_t> &out, size_t len)
 {
-    if (len < 0x80) {
+    if (len < 0x80u) {
         out.push_back((uint8_t)len);
-    } else if (len <= 0xFF) {
-        out.push_back(0x81);
-        out.push_back((uint8_t)len);
-    } else if (len <= 0xFFFF) {
-        out.push_back(0x82);
-        out.push_back((uint8_t)(len >> 8));
-        out.push_back((uint8_t)(len & 0xFF));
-    } else if (len <= 0xFFFFFF) {
-        out.push_back(0x83);
-        out.push_back((uint8_t)(len >> 16));
-        out.push_back((uint8_t)((len >> 8) & 0xFF));
-        out.push_back((uint8_t)(len & 0xFF));
-    } else {
-        out.push_back(0x84);
-        out.push_back((uint8_t)(len >> 24));
-        out.push_back((uint8_t)((len >> 16) & 0xFF));
-        out.push_back((uint8_t)((len >> 8) & 0xFF));
-        out.push_back((uint8_t)(len & 0xFF));
+        return;
     }
+    uint8_t tmp[8];
+    int n = 0;
+    uint64_t v = (uint64_t)len;
+    while (v > 0) {
+        tmp[n++] = (uint8_t)(v & 0xFFu);
+        v >>= 8;
+    }
+    out.push_back((uint8_t)(0x80u | (unsigned)n));
+    for (int i = n - 1; i >= 0; i--) out.push_back(tmp[i]);
 }
 
 static bool ber_check_capacity(std::vector<uint8_t> &out, size_t add_len)
@@ -688,9 +680,10 @@ static bool ber_check_capacity(std::vector<uint8_t> &out, size_t add_len)
 static void ber_encode_int_bytes(std::vector<uint8_t> &out, int64_t v)
 {
     uint8_t tmp[8];
+    uint64_t uv = (uint64_t)v;
     for (int i = 7; i >= 0; i--) {
-        tmp[i] = (uint8_t)(v & 0xFF);
-        v >>= 8;
+        tmp[i] = (uint8_t)(uv & 0xFFu);
+        uv >>= 8;
     }
     int start = 0;
     while (start < 7) {
@@ -780,10 +773,10 @@ static bool ber_read_tag_len(const uint8_t *data, size_t limit, size_t pos, ULON
 
 static bool ber_decode_int(const uint8_t *data, size_t len, int64_t *out)
 {
-    if (!data || len == 0 || len > 8) return false;
-    int64_t v = (data[0] & 0x80u) ? -1 : 0;
-    for (size_t i = 0; i < len; i++) v = (v << 8) | data[i];
-    *out = v;
+    if (!data || !out || len == 0 || len > 8) return false;
+    uint64_t uv = (data[0] & 0x80u) ? ~0ull : 0ull;
+    for (size_t i = 0; i < len; i++) uv = (uv << 8) | (uint64_t)data[i];
+    *out = (int64_t)uv;
     return true;
 }
 
@@ -2192,6 +2185,7 @@ static bool wrap_ldap_message(ULONG msgid, ULONG op_tag, const std::vector<uint8
 {
     std::vector<uint8_t> head, tail;
     if (op_body.size() > UINT32_MAX || !ber_write_int(head, 0x02, (int64_t)msgid) || !append_controls_ber(tail, ctrls)) return false;
+    if (!ber_check_capacity(head, 16)) return false;
     ber_append_tag(head, op_tag);
     ber_append_len(head, op_body.size());
     size_t size = 0, need = 0;
@@ -2468,8 +2462,10 @@ static void session_abandon_locked(LdapSession *s, ULONG msgid)
 {
     if (!s->connected || s->sock < 0) return;
     std::vector<uint8_t> op, body, wire;
+    if (!ber_check_capacity(op, 16)) return;
     ber_encode_int_bytes(op, (int64_t)msgid);
     if (!ber_write_int(body, 0x02, (int64_t)s->next_msgid++)) return;
+    if (!ber_check_capacity(body, 1 + op.size())) return;
     body.push_back(0x50);
     body.insert(body.end(), op.begin(), op.end());
     if (!ber_wrap_constructed(wire, 0x30, body)) return;

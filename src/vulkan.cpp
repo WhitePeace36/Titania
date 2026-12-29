@@ -8910,8 +8910,14 @@ bool sync_wait(rswap *r, int timeout_ms)
     if (evfd >= 0) {
         pollfd p[2] = { { r->sock, POLLIN, 0 }, { evfd, POLLIN, 0 } };
         int k = tt_poll_eintr(p, 2, timeout_ms);
-        uint64_t v;
-        if (k > 0 && p[1].revents && read(evfd, &v, sizeof v) < 0) { /* drained by an earlier wake */ }
+        if (k > 0 && p[1].revents) {
+            uint64_t v;
+            for (;;) {
+                ssize_t rr = read(evfd, &v, sizeof v);
+                if (rr > 0 || (rr < 0 && errno == EINTR)) continue;
+                break;
+            }
+        }
     } else so_wait(drm, hp, pp, n, timeout_ms < 0 || timeout_ms > 2 ? 2 : timeout_ms);   /* short, so the owner is heard too */
     return drain_nonblock(r);
 }
@@ -10655,7 +10661,12 @@ int tt_xp_test(HWND hwnd, int what)
         uint64_t v = 0, p7 = 7, p8 = 8;
         if (tl && so_eventfd(tdrm, tl, 7, ev) && so_eventfd(tdrm, tl, 8, ev)) {
             s->sync = true; im[0].release = tl; im[0].free_ = false; im[0].point = 7; im[0].watched = 7;
-            bool quiet = say(XP_RELEASE, 0, 6) && read(ev, &v, sizeof v) < 0 && so_wait(tdrm, &tl, &p7, 1, 0) == -1;   /* not for another present's answer */
+            bool quiet = say(XP_RELEASE, 0, 6);
+            if (quiet) {
+                ssize_t er;
+                do { er = read(ev, &v, sizeof v); } while (er < 0 && errno == EINTR);
+                quiet = (er < 0 && so_wait(tdrm, &tl, &p7, 1, 0) == -1);   /* not for another present's answer */
+            }
             bool fired = quiet && say(XP_RELEASE, 0, 7) && im[0].free_;
             int pr = fired ? tt_poll_fd_eintr(ev, POLLIN, 1000) : 0;
             if (fired && pr == 1 && so_wait(tdrm, &tl, &p7, 1, 0) == 0 && so_wait(tdrm, &tl, &p8, 1, 0) == -1) r |= 512;
@@ -11736,10 +11747,15 @@ int tt_xp_test(HWND hwnd, int what)
         int ev = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         uint64_t v = 0;
         bool watched = so_eventfd(drm, tl, 1, ev);
-        if (!so_eventfd(drm, 0, 1, ev) && !so_eventfd(drm, tl, 1, -1) && (!watched || (read(ev, &v, sizeof v) < 0 && errno == EAGAIN))) r |= 16;   /* no handle, no eventfd; quiet before the signal */
+        auto read_ev_eintr = [&](int efd) {
+            ssize_t rr;
+            do { rr = read(efd, &v, sizeof v); } while (rr < 0 && errno == EINTR);
+            return rr;
+        };
+        if (!so_eventfd(drm, 0, 1, ev) && !so_eventfd(drm, tl, 1, -1) && (!watched || (read_ev_eintr(ev) < 0 && errno == EAGAIN))) r |= 16;   /* no handle, no eventfd; quiet before the signal */
         bool cpuw = false, cpuw1 = false;   /* whether it waited for a fence on the CPU (TITANIA_XP_STATS counts that) */
         if (so_set_point(drm, carrier, tl, 1, -1, &cpuw1) && !cpuw1 && so_wait(drm, &tl, &p1, 1, 0) == 0 && so_wait(drm, &tl, &p2, 1, 0) == -1) r |= 32;   /* signalled now; the next point is not */
-        if (!watched || (tt_poll_fd_eintr(ev, POLLIN, 1000) == 1 && read(ev, &v, sizeof v) == (ssize_t)sizeof v)) r |= 64;   /* the eventfd saw it */
+        if (!watched || (tt_poll_fd_eintr(ev, POLLIN, 1000) == 1 && read_ev_eintr(ev) == (ssize_t)sizeof v)) r |= 64;   /* the eventfd saw it */
         /* a sync file that is none (the kernel refuses it): the point is still signalled, never left pending */
         int nul = tt_open_eintr("/dev/null", O_RDONLY | O_CLOEXEC);
         if (so_set_point(drm, carrier, tl, 2, nul, &cpuw) && cpuw && so_wait(drm, &tl, &p2, 1, 0) == 0) r |= 128;   /* ... and says that it waited */

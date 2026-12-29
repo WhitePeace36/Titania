@@ -11,6 +11,7 @@
 #include "util/code_ptr.h"
 #include "util/completing.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -35,6 +36,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+
+extern int tt_sync_folder(const char *path);   /* process_env.cpp */
 
 namespace {
 
@@ -1128,11 +1131,7 @@ template <class WriteFn>
     }
     if (fd < 0) return JET_errDiskIO;
     int err = write_fn(fd);
-    if (!err) {
-        int r;
-        do { r = fdatasync(fd); } while (r < 0 && errno == EINTR);
-        if (r != 0) err = errno;
-    }
+    if (!err) err = tt_fd_sync(fd, true);
     if (held && !on_smb(fd)) {
         (void)tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB);   /* before others can see it by its name */
     } else {
@@ -1165,15 +1164,7 @@ template <class WriteFn>
         return jet_err_from_errno(err);
     }
     /* make the rename itself durable; failure here leaves a consistent file either way */
-    size_t slash = path.rfind('/');
-    int dfd;
-    do { dfd = open(slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash).c_str(),
-                    O_RDONLY | O_DIRECTORY | O_CLOEXEC); } while (dfd < 0 && errno == EINTR);
-    if (dfd >= 0) {
-        int r;
-        do { r = fsync(dfd); } while (r < 0 && errno == EINTR);
-        close(dfd);
-    }
+    (void)tt_sync_folder(path.c_str());
     return JET_errSuccess;
 }
 
@@ -1965,7 +1956,11 @@ static WINAPI LONG tt_JetCreateInstanceW(ULONG_PTR *pinstance, const WCHAR *szIn
         h = inst->handle;
         g_instances[h] = std::move(inst);
     }
-    *pinstance = h;
+    if (!tt_poke(pinstance, h)) {
+        tt::ScopedWrLock lk(g_ese_lock);
+        g_instances.erase(h);
+        return JET_errInvalidParameter;
+    }
     return JET_errSuccess;
 }
 
@@ -2097,7 +2092,11 @@ static WINAPI LONG tt_JetInit2(ULONG_PTR *pinstance, ULONG grbit)
             inst->initialized = true;
         }
     }
-    if (write_out) *pinstance = out_inst;
+    if (write_out && !tt_poke(pinstance, out_inst)) {
+        tt::ScopedWrLock lk(g_ese_lock);
+        g_instances.erase(out_inst);
+        return JET_errInvalidParameter;
+    }
     return JET_errSuccess;
 }
 
@@ -2173,7 +2172,11 @@ static WINAPI LONG tt_JetBeginSessionW(ULONG_PTR instance, ULONG_PTR *psesid, co
         h = ses->handle;
         g_sessions[h] = std::move(ses);
     }
-    *psesid = h;
+    if (!tt_poke(psesid, h)) {
+        tt::ScopedWrLock lk(g_ese_lock);
+        g_sessions.erase(h);
+        return JET_errInvalidParameter;
+    }
     return JET_errSuccess;
 }
 
@@ -2519,7 +2522,11 @@ static WINAPI LONG tt_JetCreateTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *
         g_cursors.erase(h);
         return err;
     }
-    *ptableid = h;
+    if (!tt_poke(ptableid, h)) {
+        tt::ScopedWrLock lk(g_ese_lock);
+        g_cursors.erase(h);
+        return JET_errInvalidParameter;
+    }
     return JET_errSuccess;
 }
 
@@ -2696,7 +2703,11 @@ static WINAPI LONG tt_JetOpenTableW(ULONG_PTR sesid, ULONG dbid, const WCHAR *sz
         h = cur->handle;
         g_cursors[h] = std::move(cur);
     }
-    *ptableid = h;
+    if (!tt_poke(ptableid, h)) {
+        tt::ScopedWrLock lk(g_ese_lock);
+        g_cursors.erase(h);
+        return JET_errInvalidParameter;
+    }
     return JET_errSuccess;
 }
 
@@ -3852,7 +3863,11 @@ static WINAPI LONG tt_JetDupSession(ULONG_PTR sesid, ULONG_PTR *psesid)
         h = ns->handle;
         g_sessions[h] = std::move(ns);
     }
-    *psesid = h;
+    if (!tt_poke(psesid, h)) {
+        tt::ScopedWrLock lk(g_ese_lock);
+        g_sessions.erase(h);
+        return JET_errInvalidParameter;
+    }
     return JET_errSuccess;
 }
 
@@ -4733,7 +4748,11 @@ static WINAPI LONG tt_JetDupCursor(ULONG_PTR sesid, ULONG_PTR tableid, ULONG_PTR
         h = nc->handle;
         g_cursors[h] = std::move(nc);
     }
-    *ptableid = h;
+    if (!tt_poke(ptableid, h)) {
+        tt::ScopedWrLock lk(g_ese_lock);
+        g_cursors.erase(h);
+        return JET_errInvalidParameter;
+    }
     return JET_errSuccess;
 }
 
@@ -4794,7 +4813,11 @@ static WINAPI LONG tt_JetOpenTempTable3(ULONG_PTR sesid, const JET_COLUMNDEF_ *p
         g_cursors.erase(h);
         return JET_errInvalidParameter;
     }
-    *ptableid = h;
+    if (!tt_poke(ptableid, h)) {
+        tt::ScopedWrLock lk(g_ese_lock);
+        g_cursors.erase(h);
+        return JET_errInvalidParameter;
+    }
     return JET_errSuccess;
 }
 static WINAPI LONG tt_JetOpenTempTable2(ULONG_PTR sesid, const JET_COLUMNDEF_ *prgcolumndef, ULONG ccolumn,
@@ -6400,7 +6423,11 @@ static WINAPI LONG tt_JetOSSnapshotPrepare(ULONG_PTR *psnapId, ULONG grbit)
         snap.grbit = grbit;
         g_snapshots[id] = std::move(snap);
     }
-    *psnapId = id;
+    if (!tt_poke(psnapId, id)) {
+        tt::ScopedWrLock lk(g_ese_lock);
+        g_snapshots.erase(id);
+        return JET_errInvalidParameter;
+    }
     return JET_errSuccess;
 }
 static WINAPI LONG tt_JetOSSnapshotPrepareInstance(ULONG_PTR snapId, ULONG_PTR inst_h, ULONG grbit)

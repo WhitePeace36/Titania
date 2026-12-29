@@ -17,6 +17,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/keep_errno.h"
 #include "util/read_once.h"
 #include "util/try_alloc.h"
 #include "com.h"
@@ -419,6 +420,7 @@ static std::string u8_to_acp(const std::string &s)
 pthread_mutex_t etw_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t etw_cb_done = PTHREAD_COND_INITIALIZER;
 pthread_cond_t etw_trace_cv = PTHREAD_COND_INITIALIZER;
+uint32_t etw_multi_waiters = 0; /* under etw_lock: multi-session ProcessTrace waiters on etw_trace_cv */
 
 struct ActiveClassicCb {
     bool active;
@@ -514,14 +516,27 @@ struct TraceSessionMeta {
     ULONG64 start_time;
 };
 
+struct EtlFlushNode {
+    std::vector<BYTE> buf;
+    EtlFlushNode *next = nullptr;
+};
+
 struct TraceSession : TraceSessionMeta {
     bool active;
     bool system;
     std::vector<ProviderEnable> enables;
     std::deque<BufferedEvent> events;
-    /* File-mode (.etl) backing state */
+    /* Per-session real-time condvar (avoids waking unrelated sessions on EventWrite) */
+    pthread_cond_t rt_cv = PTHREAD_COND_INITIALIZER;
+    uint32_t rt_waiters = 0;      /* under etw_lock */
+    /* File-mode (.etl) backing state: etl_io_lock is ordered strictly OUTSIDE etw_lock */
+    pthread_mutex_t etl_io_lock = PTHREAD_MUTEX_INITIALIZER;
+    bool etl_closing = false;     /* under etw_lock: pins slot while off-lock close runs */
     int etl_fd = -1;
     std::vector<BYTE> etl_buf;
+    std::vector<BYTE> etl_spare;
+    EtlFlushNode *etl_flush_head = nullptr;
+    EtlFlushNode *etl_flush_tail = nullptr;
     ULONG etl_pos = 0;
     uint64_t etl_seq = 0;
     /* TraceSetInformation persisted state */
@@ -575,11 +590,19 @@ struct etl_sys_trace_hdr {
 };
 static_assert(sizeof(etl_sys_trace_hdr) == ETL_SYS_HDR_SZ, "SYSTEM_TRACE_HEADER layout");
 
-static void etl_init_buf_locked(TraceSession &s)
+static bool etl_init_buf_locked(TraceSession &s)
 {
     ULONG bsz = s.buffer_size * 1024u;
     if (bsz < 4096u) bsz = 4096u;
-    s.etl_buf.assign(bsz, 0);
+    if (s.etl_spare.size() == bsz) {
+        s.etl_buf.swap(s.etl_spare);
+        s.etl_spare.clear();
+        memset(s.etl_buf.data(), 0, bsz);
+    } else {
+        s.etl_buf.clear();
+        if (!tt::try_vec_grow(s.etl_buf, bsz)) { s.etl_pos = 0; return false; }
+        s.etl_buf.assign(bsz, 0);
+    }
     etl_wmi_buf_hdr wh = {};
     wh.BufferSize = bsz;
     wh.SavedOffset = ETL_WMI_HDR_SZ;
@@ -591,41 +614,47 @@ static void etl_init_buf_locked(TraceSession &s)
     wh.Offset = ETL_WMI_HDR_SZ;
     memcpy(s.etl_buf.data(), &wh, sizeof wh);
     s.etl_pos = ETL_WMI_HDR_SZ;
+    return true;
 }
 
-static void etl_flush_buf_locked(TraceSession &s)
+/* Open a regular .etl file off-lock without following symlinks or blocking on FIFOs. */
+static int etl_open_regular_file(const char *win_path)
 {
-    if (s.etl_fd < 0 || s.etl_buf.size() < ETL_WMI_HDR_SZ) return;
-    etl_wmi_buf_hdr wh = {};
-    memcpy(&wh, s.etl_buf.data(), sizeof wh);
-    wh.SavedOffset = s.etl_pos;
-    wh.CurrentOffset = s.etl_pos;
-    wh.Offset = s.etl_pos;
-    wh.TimeStamp = now_filetime();
-    memcpy(s.etl_buf.data(), &wh, sizeof wh);
-    if (tt_write_all_fd(s.etl_fd, s.etl_buf.data(), s.etl_buf.size()))
-        s.buffers_written++;
-    etl_init_buf_locked(s);
+    if (!win_path || !*win_path) return -1;
+    tt::KeepErrno keep;
+    char *u = tt_win_to_unix(win_path);
+    if (!u) return -1;
+    int fd;
+    do fd = open(u, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
+    while (fd < 0 && errno == EINTR);
+    free(u);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    int tr;
+    do tr = ftruncate(fd, 0); while (tr < 0 && errno == EINTR);
+    if (tr != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
-static void etl_open_locked(TraceSession &s)
+static bool etl_attach_fd_locked(TraceSession &s, int fd, long ncpu)
 {
-    if (s.etl_fd >= 0) { close(s.etl_fd); s.etl_fd = -1; }
     s.etl_buf.clear();
+    s.etl_spare.clear();
     s.etl_pos = 0;
     s.etl_seq = 0;
-    if (s.log_file.empty()) return;
-    char *u = tt_win_to_unix(s.log_file.c_str());
-    if (!u) return;
-    int fd;
-    do fd = open(u, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); while (fd < 0 && errno == EINTR);
-    free(u);
-    if (fd < 0) return;
+    if (!etl_init_buf_locked(s)) return false;
     s.etl_fd = fd;
-    etl_init_buf_locked(s);
     /* Write Buffer 0 header event: SYSTEM_TRACE_HEADER + TRACE_LOGFILE_HEADER */
     etw_trace_logfile_header lh = {};
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     lh.BufferSize = (ULONG)s.etl_buf.size();
     lh.Version = 0x000A0000u;
     lh.NumberOfProcessors = ncpu > 0 ? (ULONG)ncpu : 1u;
@@ -646,16 +675,73 @@ static void etl_open_locked(TraceSession &s)
         memcpy(s.etl_buf.data() + s.etl_pos + ETL_SYS_HDR_SZ, &lh, sizeof lh);
         s.etl_pos += rec_sz;
     }
+    return true;
 }
 
-static void etl_append_event_locked(TraceSession &s, const BufferedEvent &ev)
+static bool etl_stage_flush_locked(TraceSession &s)
 {
-    if (s.etl_fd < 0 || s.etl_buf.size() < ETL_WMI_HDR_SZ) return;
+    if (s.etl_fd < 0 || s.etl_buf.size() < ETL_WMI_HDR_SZ) return false;
+    etl_wmi_buf_hdr wh = {};
+    memcpy(&wh, s.etl_buf.data(), sizeof wh);
+    wh.SavedOffset = s.etl_pos;
+    wh.CurrentOffset = s.etl_pos;
+    wh.Offset = s.etl_pos;
+    wh.TimeStamp = now_filetime();
+    memcpy(s.etl_buf.data(), &wh, sizeof wh);
+    auto *node = new (std::nothrow) EtlFlushNode();
+    if (!node) {
+        s.events_lost++;
+        etl_init_buf_locked(s);
+        return false;
+    }
+    node->buf = std::move(s.etl_buf);
+    node->next = nullptr;
+    if (s.etl_flush_tail) s.etl_flush_tail->next = node;
+    else s.etl_flush_head = node;
+    s.etl_flush_tail = node;
+    etl_init_buf_locked(s);
+    return true;
+}
+
+static void etl_drain_flushes(TraceSession &s, ULONG64 expected_handle)
+{
+    tt::KeepErrno keep;
+    tt::ScopedLock io_lk(s.etl_io_lock);
+    for (;;) {
+        EtlFlushNode *node = nullptr;
+        int fd = -1;
+        {
+            tt::ScopedLock lock(etw_lock);
+            if ((expected_handle && s.handle != expected_handle) || s.etl_fd < 0 || !s.etl_flush_head)
+                break;
+            node = s.etl_flush_head;
+            s.etl_flush_head = node->next;
+            if (!s.etl_flush_head) s.etl_flush_tail = nullptr;
+            node->next = nullptr;
+            fd = s.etl_fd;
+        }
+        bool ok = tt_write_all_fd(fd, node->buf.data(), node->buf.size());
+        {
+            tt::ScopedLock lock(etw_lock);
+            if (ok && (!expected_handle || s.handle == expected_handle) && s.etl_fd == fd)
+                s.buffers_written++;
+            if (s.etl_spare.empty() && s.etl_fd == fd && s.active)
+                s.etl_spare = std::move(node->buf);
+        }
+        delete node;
+    }
+}
+
+static bool etl_append_event_locked(TraceSession &s, const BufferedEvent &ev)
+{
+    if (s.etl_fd < 0 || s.etl_buf.size() < ETL_WMI_HDR_SZ) return false;
     size_t pay = ev.data.size() > 65000 ? 65000 : ev.data.size();
     size_t raw_sz = 8u + sizeof(etw_event_header) + pay;
     size_t rec_sz = (raw_sz + 7u) & ~(size_t)7u;
-    if (rec_sz > 65535u || ETL_WMI_HDR_SZ + rec_sz > s.etl_buf.size()) return;
-    if (s.etl_pos + rec_sz > s.etl_buf.size()) etl_flush_buf_locked(s);
+    if (rec_sz > 65535u || ETL_WMI_HDR_SZ + rec_sz > s.etl_buf.size()) return false;
+    bool staged = false;
+    if (s.etl_pos + rec_sz > s.etl_buf.size()) staged = etl_stage_flush_locked(s);
+    if (s.etl_buf.size() < ETL_WMI_HDR_SZ || s.etl_pos + rec_sz > s.etl_buf.size()) return staged;
     BYTE *dst = s.etl_buf.data() + s.etl_pos;
     memset(dst, 0, rec_sz);
     ULONG marker = TT_64 ? ETL_EV_MARKER64 : ETL_EV_MARKER32;
@@ -667,25 +753,64 @@ static void etl_append_event_locked(TraceSession &s, const BufferedEvent &ev)
     memcpy(dst + 8, &ev.hdr, sizeof ev.hdr);
     if (pay) memcpy(dst + 8 + sizeof(ev.hdr), ev.data.data(), pay);
     s.etl_pos += (ULONG)rec_sz;
+    return staged;
 }
 
-static void etl_close_locked(TraceSession &s)
+static void etl_finish_close(TraceSession &s, ULONG64 expected_handle)
 {
-    if (s.etl_fd < 0) return;
-    if (s.etl_pos > ETL_WMI_HDR_SZ || s.buffers_written == 0) etl_flush_buf_locked(s);
-    /* Update EndTime and BuffersWritten in Buffer 0 TRACE_LOGFILE_HEADER */
-    etw_trace_logfile_header lh = {};
-    off_t lh_off = (off_t)(ETL_WMI_HDR_SZ + ETL_SYS_HDR_SZ);
-    if (tt_pread_all(s.etl_fd, &lh, sizeof lh, lh_off)) {
-        lh.EndTime = now_filetime();
-        lh.BuffersWritten = s.buffers_written;
-        lh.EventsLost = s.events_lost;
-        (void)tt_pwrite_all(s.etl_fd, &lh, sizeof lh, lh_off);
+    tt::KeepErrno keep;
+    tt::ScopedLock io_lk(s.etl_io_lock);
+    for (;;) {
+        EtlFlushNode *node = nullptr;
+        int fd = -1;
+        {
+            tt::ScopedLock lock(etw_lock);
+            if (s.handle != expected_handle || s.etl_fd < 0 || !s.etl_flush_head) break;
+            node = s.etl_flush_head;
+            s.etl_flush_head = node->next;
+            if (!s.etl_flush_head) s.etl_flush_tail = nullptr;
+            node->next = nullptr;
+            fd = s.etl_fd;
+        }
+        bool ok = tt_write_all_fd(fd, node->buf.data(), node->buf.size());
+        if (ok) {
+            tt::ScopedLock lock(etw_lock);
+            if (s.handle == expected_handle && s.etl_fd == fd) s.buffers_written++;
+        }
+        delete node;
     }
-    close(s.etl_fd);
-    s.etl_fd = -1;
-    s.etl_buf.clear();
-    s.etl_pos = 0;
+    int fd = -1;
+    ULONG bw = 0, lost = 0;
+    {
+        tt::ScopedLock lock(etw_lock);
+        if (s.handle == expected_handle) {
+            fd = s.etl_fd;
+            bw = s.buffers_written;
+            lost = s.events_lost;
+        }
+    }
+    if (fd >= 0) {
+        /* Update EndTime and BuffersWritten in Buffer 0 TRACE_LOGFILE_HEADER */
+        etw_trace_logfile_header lh = {};
+        off_t lh_off = (off_t)(ETL_WMI_HDR_SZ + ETL_SYS_HDR_SZ);
+        if (tt_pread_all(fd, &lh, sizeof lh, lh_off)) {
+            lh.EndTime = now_filetime();
+            lh.BuffersWritten = bw;
+            lh.EventsLost = lost;
+            (void)tt_pwrite_all(fd, &lh, sizeof lh, lh_off);
+        }
+        close(fd);
+    }
+    {
+        tt::ScopedLock lock(etw_lock);
+        if (s.handle == expected_handle) {
+            s.etl_fd = -1;
+            s.etl_buf.clear();
+            s.etl_spare.clear();
+            s.etl_pos = 0;
+            s.etl_closing = false;
+        }
+    }
 }
 TraceSession sessions[MAX_SESSIONS];
 uint32_t session_next_gen;
@@ -1308,55 +1433,67 @@ static ULONG write_event_impl(ULONGLONG h, const etw_event_descriptor *desc, con
         }
     }
 
-    tt::ScopedLock lock(etw_lock);
-    if (providers[idx].tag != tag) return ERROR_INVALID_HANDLE;
-    const GUID pguid = providers[idx].guid;
+    struct FlushTarget { ULONG slot; ULONG64 handle; } flush_list[MAX_SESSIONS];
+    ULONG flush_n = 0;
+    {
+        tt::ScopedLock lock(etw_lock);
+        if (providers[idx].tag != tag) return ERROR_INVALID_HANDLE;
+        const GUID pguid = providers[idx].guid;
 
-    LONGLONG ts = 0;
-    ULONG pid = 0, tid = 0;
-    bool got_meta = false;
-    bool pushed = false;
+        LONGLONG ts = 0;
+        ULONG pid = 0, tid = 0;
+        bool got_meta = false;
+        bool wake_multi = false;
 
-    for (ULONG s = 0; s < MAX_SESSIONS; s++) {
-        TraceSession &sess = sessions[s];
-        if (!sess.active) continue;
-        bool matched = false;
-        for (const auto &e : sess.enables) {
-            if (e.provider_guid == pguid && enable_matches(e, ed.Level, ed.Keyword)) {
-                matched = true;
-                break;
+        for (ULONG s = 0; s < MAX_SESSIONS; s++) {
+            TraceSession &sess = sessions[s];
+            if (!sess.active) continue;
+            bool matched = false;
+            for (const auto &e : sess.enables) {
+                if (e.provider_guid == pguid && enable_matches(e, ed.Level, ed.Keyword)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) continue;
+            sess.events_written++;
+            bool want_rt = (sess.log_file_mode & ETW_REAL_TIME_MODE) != 0;
+            bool want_file = sess.etl_fd >= 0;
+            if (!want_rt && !want_file) continue;
+            if (!got_meta) {
+                ts = now_filetime();
+                pid = current_pid();
+                tid = current_tid();
+                got_meta = true;
+            }
+            BufferedEvent ev;
+            memset(&ev.hdr, 0, sizeof ev.hdr);
+            ev.hdr.Size = sizeof ev.hdr;
+            ev.hdr.Flags = (TT_64 ? ETW_HDR_FLAG_64BIT : ETW_HDR_FLAG_32BIT) | (str_only ? ETW_HDR_FLAG_STRING_ONLY : 0);
+            ev.hdr.ThreadId = tid;
+            ev.hdr.ProcessId = pid;
+            ev.hdr.TimeStamp = ts;
+            ev.hdr.ProviderId = pguid;
+            ev.hdr.EventDescriptor = ed;
+            ev.hdr.ActivityId = act;
+            ev.logger_id = sess.logger_id;
+            ev.data = payload;
+            if (want_file && etl_append_event_locked(sess, ev)) {
+                flush_list[flush_n++] = { s, sess.handle };
+            }
+            if (want_rt) {
+                bool was_empty = sess.events.empty();
+                sess.events.push_back(std::move(ev));
+                if (was_empty) {
+                    if (sess.rt_waiters > 0) pthread_cond_broadcast(&sess.rt_cv);
+                    if (etw_multi_waiters > 0) wake_multi = true;
+                }
             }
         }
-        if (!matched) continue;
-        sess.events_written++;
-        bool want_rt = (sess.log_file_mode & ETW_REAL_TIME_MODE) != 0;
-        bool want_file = sess.etl_fd >= 0;
-        if (!want_rt && !want_file) continue;
-        if (!got_meta) {
-            ts = now_filetime();
-            pid = current_pid();
-            tid = current_tid();
-            got_meta = true;
-        }
-        BufferedEvent ev;
-        memset(&ev.hdr, 0, sizeof ev.hdr);
-        ev.hdr.Size = sizeof ev.hdr;
-        ev.hdr.Flags = (TT_64 ? ETW_HDR_FLAG_64BIT : ETW_HDR_FLAG_32BIT) | (str_only ? ETW_HDR_FLAG_STRING_ONLY : 0);
-        ev.hdr.ThreadId = tid;
-        ev.hdr.ProcessId = pid;
-        ev.hdr.TimeStamp = ts;
-        ev.hdr.ProviderId = pguid;
-        ev.hdr.EventDescriptor = ed;
-        ev.hdr.ActivityId = act;
-        ev.logger_id = sess.logger_id;
-        ev.data = payload;
-        if (want_file) etl_append_event_locked(sess, ev);
-        if (want_rt) {
-            sess.events.push_back(std::move(ev));
-            pushed = true;
-        }
+        if (wake_multi) pthread_cond_broadcast(&etw_trace_cv);
     }
-    if (pushed) pthread_cond_broadcast(&etw_trace_cv);
+    for (ULONG i = 0; i < flush_n; i++)
+        etl_drain_flushes(sessions[flush_list[i].slot], flush_list[i].handle);
     return ERROR_SUCCESS;
 }
 
@@ -1460,7 +1597,9 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
         return 161 /* ERROR_BAD_PATHNAME */;
 
     ULONG64 out_h = 0;
+    ULONG out_slot = MAX_SESSIONS;
     ULONG rc = ERROR_SUCCESS;
+    long ncpu = log_file.empty() ? 1 : sysconf(_SC_NPROCESSORS_ONLN);
     {
         tt::ScopedLock lock(etw_lock);
         ensure_system_sessions_locked();
@@ -1469,7 +1608,7 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
         } else {
             ULONG slot = MAX_SESSIONS;
             for (ULONG i = 0; i < MAX_SESSIONS; i++) {
-                if (!sessions[i].active) { slot = i; break; }
+                if (!sessions[i].active && !sessions[i].etl_closing) { slot = i; break; }
             }
             if (slot == MAX_SESSIONS) {
                 rc = ERROR_NO_SYSTEM_RESOURCES;
@@ -1514,17 +1653,35 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
                 s.start_time = (ULONG64)now_filetime();
                 s.enables.clear();
                 s.events.clear();
-                etl_open_locked(s);
+                s.etl_fd = -1;
+                s.etl_buf.clear();
+                s.etl_spare.clear();
+                s.etl_pos = 0;
+                s.etl_seq = 0;
 
                 if (ULONG we = write_session_props(s, props_ptr, wide)) {
-                    etl_close_locked(s);
                     s.active = false;
                     rc = we;
                 } else {
                     __atomic_add_fetch(&active_user_sessions, 1u, __ATOMIC_RELEASE);
                     out_h = s.handle;
+                    out_slot = slot;
                 }
             }
+        }
+    }
+    if (rc == ERROR_SUCCESS && out_slot < MAX_SESSIONS && !log_file.empty()) {
+        int fd = etl_open_regular_file(log_file.c_str());
+        if (fd >= 0) {
+            int drop_fd = -1;
+            {
+                TraceSession &s = sessions[out_slot];
+                tt::ScopedLock io_lk(s.etl_io_lock);
+                tt::ScopedLock lock(etw_lock);
+                if (!(s.active && s.handle == out_h && s.etl_fd < 0 && etl_attach_fd_locked(s, fd, ncpu)))
+                    drop_fd = fd;
+            }
+            if (drop_fd >= 0) close(drop_fd);
         }
     }
     *h = out_h;
@@ -1551,6 +1708,8 @@ static ULONG control_trace_impl(ULONG64 h, std::string name_u8, bool has_name, v
     if (!disable_cbs_box.v) return ERROR_NOT_ENOUGH_MEMORY;
     std::vector<PendingCallback> &disable_cbs = *disable_cbs_box.v;
     ULONG rc = ERROR_SUCCESS;
+    ULONG close_slot = MAX_SESSIONS, flush_slot = MAX_SESSIONS;
+    ULONG64 close_h = 0, flush_h = 0;
     {
         tt::ScopedLock lock(etw_lock);
         TraceSession *s = h ? find_session_by_handle_locked(h) : find_session_by_name_locked(name_u8);
@@ -1576,12 +1735,18 @@ static ULONG control_trace_impl(ULONG64 h, std::string name_u8, bool has_name, v
                     }
                 }
             }
-            etl_close_locked(*s);
+            if (s->etl_fd >= 0) {
+                if (s->etl_pos > ETL_WMI_HDR_SZ || (s->buffers_written == 0 && !s->etl_flush_head)) etl_stage_flush_locked(*s);
+                s->etl_closing = true;
+                close_slot = (ULONG)(s - sessions);
+                close_h = sh;
+            }
             s->active = false;
             __atomic_sub_fetch(&active_user_sessions, 1u, __ATOMIC_RELEASE);
             s->enables.clear();
             s->events.clear();
-            pthread_cond_broadcast(&etw_trace_cv);
+            if (s->rt_waiters > 0) pthread_cond_broadcast(&s->rt_cv);
+            if (etw_multi_waiters > 0) pthread_cond_broadcast(&etw_trace_cv);
             for (const auto &e : old_enables) {
                 refresh_provider_enables_locked(e.provider_guid);
                 for (ULONG i = 0; i < providers_hwm; i++) {
@@ -1621,9 +1786,14 @@ static ULONG control_trace_impl(ULONG64 h, std::string name_u8, bool has_name, v
             break;
         }
         case 3:   /* EVENT_TRACE_CONTROL_FLUSH */
-            if (s->etl_fd >= 0 && s->etl_pos > ETL_WMI_HDR_SZ) etl_flush_buf_locked(*s);
-            else if (!s->events.empty()) s->buffers_written++;
-            rc = write_session_props(*s, props_ptr, wide);
+            if (s->etl_fd >= 0 && (s->etl_pos > ETL_WMI_HDR_SZ || s->etl_flush_head)) {
+                if (s->etl_pos > ETL_WMI_HDR_SZ) etl_stage_flush_locked(*s);
+                flush_slot = (ULONG)(s - sessions);
+                flush_h = s->handle;
+            } else {
+                if (!s->events.empty()) s->buffers_written++;
+                rc = write_session_props(*s, props_ptr, wide);
+            }
             break;
         case 4:   /* EVENT_TRACE_CONTROL_INCREMENT_FILE */
             rc = write_session_props(*s, props_ptr, wide);
@@ -1633,6 +1803,13 @@ static ULONG control_trace_impl(ULONG64 h, std::string name_u8, bool has_name, v
             rc = write_session_props(*s, props_ptr, wide);
             break;
         }
+    }
+    if (close_slot < MAX_SESSIONS) etl_finish_close(sessions[close_slot], close_h);
+    if (flush_slot < MAX_SESSIONS) {
+        etl_drain_flushes(sessions[flush_slot], flush_h);
+        tt::ScopedLock lock(etw_lock);
+        TraceSession *s = find_session_by_handle_locked(flush_h);
+        rc = s ? write_session_props(*s, props_ptr, wide) : ERROR_WMI_INSTANCE_NOT_FOUND;
     }
     std::string().swap(name_u8);
     std::string().swap(upd_lf);
@@ -2801,7 +2978,13 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         etw_trace_logfile lf;
         std::vector<BufferedEvent> events;
     };
-    struct ProcessTraceUndo { std::vector<TraceConsumer *> cs; int active_etl_fd = -1; ProcessTraceUndo *next_retired = nullptr; };
+    struct ProcessTraceUndo {
+        std::vector<TraceConsumer *> cs;
+        int active_etl_fd = -1;
+        TraceSession *wait_sess = nullptr;
+        bool wait_multi = false;
+        ProcessTraceUndo *next_retired = nullptr;
+    };
     static ProcessTraceUndo *retired_ptus = nullptr;
     if (__builtin_expect(__atomic_load_n(&retired_ptus, __ATOMIC_RELAXED) != nullptr, 0)) {
         ProcessTraceUndo *list = __atomic_exchange_n(&retired_ptus, (ProcessTraceUndo *)nullptr, __ATOMIC_ACQ_REL);
@@ -2819,6 +3002,8 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         }
         {
             tt::PlainLock lock(etw_lock);
+            if (u->wait_sess) { u->wait_sess->rt_waiters--; u->wait_sess = nullptr; }
+            if (u->wait_multi) { etw_multi_waiters--; u->wait_multi = false; }
             for (TraceConsumer *c : u->cs) {
                 c->in_process--;
                 if (c->closing && c->in_process == 0) {
@@ -2987,6 +3172,8 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
             for (;;) {
                 any_events = false;
                 any_rt_active = false;
+                TraceSession *only_sess = nullptr;
+                ULONG rt_cnt = 0;
                 for (auto &b : batches) {
                     if (__atomic_load_n(&b.consumer->closing, __ATOMIC_ACQUIRE)) {
                         cancelled = true;
@@ -3011,13 +3198,28 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
                             s->buffers_written++;
                             any_events = true;
                         }
-                        if (b.process_mode & ETW_PROC_REAL_TIME)
+                        if (b.process_mode & ETW_PROC_REAL_TIME) {
                             any_rt_active = true;
+                            only_sess = s;
+                            rt_cnt++;
+                        }
                     }
                 }
                 if (cancelled || any_events || !any_rt_active)
                     break;
-                tt_cond_wait_look(&etw_trace_cv, &etw_lock);
+                if (batches.size() == 1 && rt_cnt == 1 && only_sess) {
+                    only_sess->rt_waiters++;
+                    ptu->wait_sess = only_sess;
+                    tt_cond_wait_look(&only_sess->rt_cv, &etw_lock);
+                    ptu->wait_sess = nullptr;
+                    only_sess->rt_waiters--;
+                } else {
+                    etw_multi_waiters++;
+                    ptu->wait_multi = true;
+                    tt_cond_wait_look(&etw_trace_cv, &etw_lock);
+                    ptu->wait_multi = false;
+                    etw_multi_waiters--;
+                }
             }
         }
         if (cancelled) { rc = ERROR_CANCELLED; break; }
@@ -3112,7 +3314,10 @@ static WINAPI ULONG tt_CloseTrace(ULONG64 h)
     TraceConsumer *c = find_consumer_by_handle_locked(h);
     if (!c) return ERROR_INVALID_HANDLE;
     __atomic_store_n(&c->closing, 1u, __ATOMIC_RELEASE);
-    pthread_cond_broadcast(&etw_trace_cv);
+    USHORT lid = (USHORT)(c->session_handle & 0xFFFFu);
+    if (lid >= 1 && lid <= MAX_SESSIONS && sessions[lid - 1].rt_waiters > 0)
+        pthread_cond_broadcast(&sessions[lid - 1].rt_cv);
+    if (etw_multi_waiters > 0) pthread_cond_broadcast(&etw_trace_cv);
     if (c->in_process > 0) return ERROR_CTX_CLOSE_PENDING;
     clear_consumer_slot_locked(*c);
     return ERROR_SUCCESS;
@@ -3548,6 +3753,8 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
     if (!disable_cbs_box.v) return 0xC0000017u; /* STATUS_NO_MEMORY */
     std::vector<PendingCallback> &disable_cbs = *disable_cbs_box.v;
     NTSTATUS st = 0;
+    ULONG close_slot = MAX_SESSIONS, flush_slot = MAX_SESSIONS;
+    ULONG64 close_h = 0, flush_h = 0;
     {
         tt::ScopedLock lock(etw_lock);
         ensure_system_sessions_locked();
@@ -3557,7 +3764,7 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
             if (find_session_by_name_locked(name_u8)) return 0xC0000035u;
             ULONG slot = MAX_SESSIONS;
             for (ULONG i = 0; i < MAX_SESSIONS; i++)
-                if (!sessions[i].active) { slot = i; break; }
+                if (!sessions[i].active && !sessions[i].etl_closing) { slot = i; break; }
             if (slot == MAX_SESSIONS) return 0xC000009Au;
             uint32_t gen;
             do { gen = __atomic_add_fetch(&session_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFFFFFu; } while (!gen);
@@ -3588,6 +3795,11 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
             s.start_time = (ULONG64)now_filetime();
             s.enables.clear();
             s.events.clear();
+            s.etl_fd = -1;
+            s.etl_buf.clear();
+            s.etl_spare.clear();
+            s.etl_pos = 0;
+            s.etl_seq = 0;
             st = write_out(s);
             if (st != 0) s.active = false;
             else __atomic_add_fetch(&active_user_sessions, 1u, __ATOMIC_RELEASE);
@@ -3611,12 +3823,18 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
                         }
                     }
                 }
-                etl_close_locked(*s);
+                if (s->etl_fd >= 0) {
+                    if (s->etl_pos > ETL_WMI_HDR_SZ || (s->buffers_written == 0 && !s->etl_flush_head)) etl_stage_flush_locked(*s);
+                    s->etl_closing = true;
+                    close_slot = (ULONG)(s - sessions);
+                    close_h = sh;
+                }
                 s->active = false;
                 __atomic_sub_fetch(&active_user_sessions, 1u, __ATOMIC_RELEASE);
                 s->enables.clear();
                 s->events.clear();
-                pthread_cond_broadcast(&etw_trace_cv);
+                if (s->rt_waiters > 0) pthread_cond_broadcast(&s->rt_cv);
+                if (etw_multi_waiters > 0) pthread_cond_broadcast(&etw_trace_cv);
                 for (const auto &e : old_enables) {
                     refresh_provider_enables_locked(e.provider_guid);
                     for (ULONG i = 0; i < providers_hwm; i++) {
@@ -3655,15 +3873,27 @@ NTSTATUS tt_etw_nt_trace_control(ULONG code, const void *in_buf, ULONG in_len,
                 break;
             }
             case 5: /* EtwFlushLoggerCode */
-                if (s->etl_fd >= 0 && s->etl_pos > ETL_WMI_HDR_SZ) etl_flush_buf_locked(*s);
-                else if (!s->events.empty()) s->buffers_written++;
-                st = write_out(*s);
+                if (s->etl_fd >= 0 && (s->etl_pos > ETL_WMI_HDR_SZ || s->etl_flush_head)) {
+                    if (s->etl_pos > ETL_WMI_HDR_SZ) etl_stage_flush_locked(*s);
+                    flush_slot = (ULONG)(s - sessions);
+                    flush_h = s->handle;
+                } else {
+                    if (!s->events.empty()) s->buffers_written++;
+                    st = write_out(*s);
+                }
                 break;
             case 6: /* EtwIncrementLoggerFile */
                 st = write_out(*s);
                 break;
             }
         }
+    }
+    if (close_slot < MAX_SESSIONS) etl_finish_close(sessions[close_slot], close_h);
+    if (flush_slot < MAX_SESSIONS) {
+        etl_drain_flushes(sessions[flush_slot], flush_h);
+        tt::ScopedLock lock(etw_lock);
+        TraceSession *s = find_session_by_handle_locked(flush_h);
+        st = s ? write_out(*s) : 0xC0000296u;
     }
     std::string().swap(name_u8);
     std::string().swap(log_file);

@@ -626,14 +626,14 @@ static bool decode_rle8(const uint8_t *src, size_t src_len, uint32_t w, uint32_t
 {
     uint64_t npx = 0;
     if (!tt::checked_mul((uint64_t)w, (uint64_t)h, &npx) || npx == 0 || npx > SIZE_MAX) return false;
-    if (!tt::try_alloc_probe((size_t)npx)) return false;
-    idx_buf.reserve((size_t)npx);
+    idx_buf.clear();
+    if (!tt::try_vec_grow(idx_buf, (size_t)npx)) return false;
     idx_buf.assign((size_t)npx, 0);
 
     size_t pos = 0;
     uint32_t x = 0, y = 0;   /* bottom-up scanline y=0 is bottom row */
 
-    while (pos + 1 < src_len && y < h) {
+    while (src_len - pos >= 2u && y < h) {
         uint8_t count = src[pos++];
         uint8_t val = src[pos++];
         if (count > 0) {
@@ -649,11 +649,11 @@ static bool decode_rle8(const uint8_t *src, size_t src_len, uint32_t w, uint32_t
             } else if (val == 1) {   /* End of bitmap */
                 break;
             } else if (val == 2) {   /* Delta */
-                if (pos + 1 >= src_len) break;
+                if (src_len - pos < 2u) break;
                 uint8_t dx = src[pos++];
                 uint8_t dy = src[pos++];
-                x = (x + dx <= w) ? (x + dx) : w;
-                y = (y + dy <= h) ? (y + dy) : h;
+                x = (dx <= w - x) ? (x + dx) : w;
+                y = (dy <= h - y) ? (y + dy) : h;
             } else {                 /* Absolute mode: val literal bytes, padded to 16-bit boundary */
                 size_t lit = val;
                 size_t avail = std::min<size_t>(lit, src_len - pos);
@@ -675,14 +675,14 @@ static bool decode_rle4(const uint8_t *src, size_t src_len, uint32_t w, uint32_t
 {
     uint64_t npx = 0;
     if (!tt::checked_mul((uint64_t)w, (uint64_t)h, &npx) || npx == 0 || npx > SIZE_MAX) return false;
-    if (!tt::try_alloc_probe((size_t)npx)) return false;
-    idx_buf.reserve((size_t)npx);
+    idx_buf.clear();
+    if (!tt::try_vec_grow(idx_buf, (size_t)npx)) return false;
     idx_buf.assign((size_t)npx, 0);
 
     size_t pos = 0;
     uint32_t x = 0, y = 0;
 
-    while (pos + 1 < src_len && y < h) {
+    while (src_len - pos >= 2u && y < h) {
         uint8_t count = src[pos++];
         uint8_t val = src[pos++];
         if (count > 0) {
@@ -698,11 +698,11 @@ static bool decode_rle4(const uint8_t *src, size_t src_len, uint32_t w, uint32_t
             } else if (val == 1) {
                 break;
             } else if (val == 2) {
-                if (pos + 1 >= src_len) break;
+                if (src_len - pos < 2u) break;
                 uint8_t dx = src[pos++];
                 uint8_t dy = src[pos++];
-                x = (x + dx <= w) ? (x + dx) : w;
-                y = (y + dy <= h) ? (y + dy) : h;
+                x = (dx <= w - x) ? (x + dx) : w;
+                y = (dy <= h - y) ? (y + dy) : h;
             } else {
                 size_t bytes = (size_t)(val + 1u) / 2u;
                 size_t avail_bytes = std::min<size_t>(bytes, src_len - pos);

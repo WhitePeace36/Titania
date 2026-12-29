@@ -47,6 +47,7 @@
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
+#include "util/retire_obj.h"
 #include "util/unwind_undo.h"
 #include <zlib.h>
 #include <memory>
@@ -3944,12 +3945,10 @@ HANDLE find_file_in_path_open(find_file_state &st,
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef DWORD (WINAPI *gfpn_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
     typedef DWORD (WINAPI *sp_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
     cf_t cf = api<cf_t>("kernel32", "CreateFileW");
     gfpn_t gfpn = api<gfpn_t>("kernel32", "GetFullPathNameW");
     sp_t sp = api<sp_t>("kernel32", "SearchPathW");
-    ch_t ch = api<ch_t>("kernel32", "CloseHandle");
-    if (!cf || !ch) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return NULL; }
+    if (!cf) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return NULL; }
 
     bool fatal_err = false;
     auto try_open = [&](const std::string &cand) -> HANDLE {
@@ -3982,10 +3981,31 @@ HANDLE find_file_in_path_open(find_file_state &st,
         HANDLE h = cf(wtmp, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr,
                       3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, NULL);
         if (h == (HANDLE)(LONG_PTR)-1) return NULL;
+        tt::Ref hold = tt::handle(h, TT_OBJ_FILE);
         st.tried.push_back(st.full_utf8);
 
         if (cb) {
-            tt::UnwindUndo close_h(h, [](void *p) { tt_handle_close((HANDLE)p); });
+            tt_retire_obj_node *node = hold ? tt_retire_obj_alloc(hold.get(), h) : nullptr;
+            if (hold && !node) {
+                tt_handle_close_if(h, hold.get());
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                fatal_err = true;
+                return NULL;
+            }
+            if (node) hold.release(); /* owned by node/close_h across guest AppCall */
+            tt::UnwindUndo close_h(node, [](void *p) {
+                auto *n = (tt_retire_obj_node *)p;
+                if (!n) return;
+                if (tt_unwind_ending || tt_nosuspend) {
+                    tt_retire_obj_at_end(n);
+                    return;
+                }
+                HANDLE nh = n->h;
+                tt_object *no = n->obj;
+                tt_retire_obj_free(n);
+                if (nh) tt_handle_close_if(nh, no);
+                if (no) tt_object_release(no);
+            }, /*at_end=*/false);
             DbgGuestBuf gbuf;
             BOOL accepted = FALSE;
             if constexpr (sizeof(C) == 1) {
@@ -4000,12 +4020,24 @@ HANDLE find_file_in_path_open(find_file_state &st,
                 if (gp) { tt::AppCall ac; accepted = cb(h, gp, caller_data); }
             }
             close_h.end();
-            if (!accepted) { ch(h); return NULL; }
+            if (node) {
+                hold = tt::Ref(node->obj);
+                tt_retire_obj_free(node);
+            }
+            if (!accepted) {
+                if (hold) tt_handle_close_if(h, hold.get());
+                return NULL;
+            }
         }
         bool wrote = false;
         if constexpr (sizeof(C) == 1) wrote = write_guest_str_a((char *)out_path, 260, st.full_utf8);
         else wrote = write_guest_str_w((WCHAR *)out_path, 260, st.full_utf8);
-        if (!wrote) { ch(h); tt_set_last_error(ERROR_INVALID_PARAMETER_); fatal_err = true; return NULL; }
+        if (!wrote) {
+            if (hold) tt_handle_close_if(h, hold.get());
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            fatal_err = true;
+            return NULL;
+        }
         return h;
     };
 

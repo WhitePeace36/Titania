@@ -21769,3 +21769,12 @@ src/loader_image.cpp                  ^test_h43_p1_ldr_share_1440\b
 src/loader_builtin.cpp                ^test_h43_p1_ldr_share_1440\b
 src/share.cpp                         ^test_h43_p1_ldr_share_1440\b
 tests/test_h43_p1_ldr_share_1440.c    ^test_h43_p1_ldr_share_1440\b
+# test_h34_p1_kmt_etw_vk_1440: Bug Hunt 34 P1/P2 (d3dkmt, dbghelp, vulkan, etw, esent, msvfw32, wldap32)
+src/d3dkmt.cpp                        ^test_h34_p1_kmt_etw_vk_1440\b
+src/dbghelp.cpp                       ^test_h34_p1_kmt_etw_vk_1440\b
+src/vulkan.cpp                        ^test_h34_p1_kmt_etw_vk_1440\b
+src/etw.cpp                           ^test_h34_p1_kmt_etw_vk_1440\b
+src/esent.cpp                         ^test_h34_p1_kmt_etw_vk_1440\b
+src/msvfw32.cpp                       ^test_h34_p1_kmt_etw_vk_1440\b
+src/wldap32.cpp                       ^test_h34_p1_kmt_etw_vk_1440\b
+tests/test_h34_p1_kmt_etw_vk_1440.c   ^test_h34_p1_kmt_etw_vk_1440\b
