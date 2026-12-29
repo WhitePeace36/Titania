@@ -20,6 +20,7 @@ static TT_COLD_FN HMODULE ldr_load_dll_via_hook(LPCWSTR name, HANDLE f, DWORD fl
 #include "util/pe_res.h"
 #include "util/traced.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guest_array.h"
 #include "util/guest_raise.h"
 #include "util/code_ptr.h"
@@ -2915,7 +2916,8 @@ static __attribute__((noinline)) bool query_process_image_via_nt(void *fn, HANDL
 static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LPWSTR buf, DWORD *size)
 {
     if ((flags & ~1u) || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD cap = *size;
+    DWORD cap = 0;
+    if (!tt_probe_peek_copy(&cap, size, sizeof(cap))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     std::u16string img;
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) {
@@ -2925,7 +2927,10 @@ static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LP
     }
     size_t n = img.size();
     if (n + 1 > cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_poke_copy(buf, img.c_str(), (n + 1) * 2) || !tt_poke(size, (DWORD)n)) {
+    DWORD out_n = (DWORD)n;
+    size_t bytes = (n + 1) * 2;
+    if (!buf || !tt_mem_writable(buf, bytes) || !tt_mem_writable(size, sizeof(out_n)) ||
+        !tt_probe_poke_copy(buf, img.c_str(), bytes) || !tt_probe_poke_copy(size, &out_n, sizeof(out_n))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
@@ -2935,7 +2940,8 @@ WCHAR *tt_image_of_handle(HANDLE process, bool native, DWORD *err) { return imag
 static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LPSTR buf, DWORD *size)
 {
     if ((flags & ~1u) || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD cap = *size;
+    DWORD cap = 0;
+    if (!tt_probe_peek_copy(&cap, size, sizeof(cap))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     std::u16string img;
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess")) {
@@ -2948,7 +2954,9 @@ static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LP
     size_t n = strlen(s);
     BOOL ok = n + 1 <= cap;
     if (ok) {
-        if (!tt_poke_copy(buf, s, n + 1) || !tt_poke(size, (DWORD)n)) {
+        DWORD out_n = (DWORD)n;
+        if (!buf || !tt_mem_writable(buf, n + 1) || !tt_mem_writable(size, sizeof(out_n)) ||
+            !tt_probe_poke_copy(buf, s, n + 1) || !tt_probe_poke_copy(size, &out_n, sizeof(out_n))) {
             tt_set_last_error(998 /* ERROR_NOACCESS */);
             ok = FALSE;
         }

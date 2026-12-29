@@ -111,8 +111,11 @@ struct Call {
     FullPtr full;
     Caps caps;                         /* client: what the caller's memory holds (review 153 H1) */
     std::vector<LogEntry> log;         /* what unmarshalling produced (rollback) */
+    std::vector<Check> checks;         /* heap-boxed in Call so unwind across AppCall never leaks */
+    std::vector<Deferred> defer;       /* heap-boxed in Call so unwind across AppCall never leaks */
     IRpcChannelBuffer_ *unwind_chan = nullptr;
     uint8_t *unwind_heap_buf = nullptr;
+    void *unwind_reply_buf = nullptr;
 };
 
 static inline bool ndr_buf_readable(const void *p, size_t n)
@@ -143,6 +146,7 @@ static void server_call_sctx_cleanup(Call *cp)
 }
 static void client_call_unwind(void *p)
 {
+    if (!p) return;
     Call *cp = static_cast<Call *>(p);
     if (cp->unwind_chan) {
         IRpcChannelBuffer_ *ch = cp->unwind_chan;
@@ -155,10 +159,16 @@ static void client_call_unwind(void *p)
         cp->unwind_heap_buf = nullptr;
         tt_heap_free(b);
     }
+    if (cp->unwind_reply_buf) {
+        void *rb = cp->unwind_reply_buf;
+        cp->unwind_reply_buf = nullptr;
+        rpc_free_buf(rb);
+    }
     delete cp;
 }
 static void server_call_unwind(void *p)
 {
+    if (!p) return;
     Call *cp = static_cast<Call *>(p);
     server_call_sctx_cleanup(cp);
     if (cp->frame) { tt_heap_free(cp->frame); cp->frame = nullptr; }
@@ -286,10 +296,11 @@ void do_param(Eng &e, Call &c, Param &p)
         }
         bool save_out = e.out_only;
         if (e.mode == M_UNMARSHAL && e.m->IsClient && !(p.attr & P_IN)) e.out_only = true;
-        std::vector<Deferred> local;
-        e.defer = &local;
+        c.defer.clear();
+        e.defer = &c.defer;
         e.walk(ptr, t);
-        e.run_deferred(local);
+        e.run_deferred(c.defer);
+        c.defer.clear();
         e.defer = nullptr;
         e.out_only = save_out;
         return;
@@ -316,14 +327,15 @@ void do_param(Eng &e, Call &c, Param &p)
             uint8_t *ptr = *(uint8_t **)slot;
             if (!ptr) { e.out_only = save_out; e.fail(RPC_X_NULL_REF_POINTER); return; }
             const uint8_t *target = (t[1] & FC_SIMPLE_POINTER) ? t + 2 : t + 2 + (int16_t)u16(t + 2);
-            std::vector<Deferred> local;
-            e.defer = &local;
+            c.defer.clear();
+            e.defer = &c.defer;
             if ((t[1] & FC_SIMPLE_POINTER) && base_wire_size(*target)) e.base(ptr, *target);
             else if (*target == FC_IP) { *(void **)ptr = nullptr; e.iface(ptr, target, true); }
             else {
                 e.walk(ptr, target);
             }
-            e.run_deferred(local);
+            e.run_deferred(c.defer);
+            c.defer.clear();
             e.defer = nullptr;
             e.out_only = save_out;
             return;
@@ -566,10 +578,11 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
     if (!st) {
         Eng e(&m, M_MARSHAL);
         e.dry = true;
-        FullPtr fp;
-        if (pr.oi_flags & OI_FULL_PTR) e.full = &fp;
+        c.full = FullPtr();
+        if (pr.oi_flags & OI_FULL_PTR) e.full = &c.full;
         m.Buffer = (uint8_t *)0;
         for (unsigned i = 0; i < pr.nparams && !e.err; i++) if ((pr.p[i].attr & P_IN) && !(pr.p[i].attr & P_RETURN)) do_param(e, c, pr.p[i]);
+        c.full = FullPtr();
         st = e.err;
         len = (size_t)(uintptr_t)m.Buffer;
     }
@@ -629,6 +642,7 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
             tt_heap_free(buf);
             if (!st && fault) { st = fault; res.fault = true; }
             if (st) sent = false;
+            else c.unwind_reply_buf = c.msg.Buffer;
         }
     } else if (buf) {
         if (object) { c.unwind_chan = nullptr; tt::AppCall app; chan->FreeBuffer(&c.msg); }
@@ -636,8 +650,8 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
     }
     if (sent) {
         Eng e(&m, M_UNMARSHAL);
-        std::vector<Check> checks;
-        e.checks = &checks;
+        c.checks.clear();
+        e.checks = &c.checks;
         if (pr.oi_flags & OI_FULL_PTR) e.full = &c.full;
         if (outs) e.caps = &c.caps;
         e.log = &c.log;
@@ -664,10 +678,11 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
             } else do_param(e, c, p);
         }
         e.finish_checks();
+        c.checks.clear();
         st = e.err;
         if (st) e.rollback();   /* what the reply produced goes; the caller's own pointers come back (review 153 H2) */
         if (object) { c.unwind_chan = nullptr; tt::AppCall app; chan->FreeBuffer(&c.msg); }
-        else rpc_free_buf(c.msg.Buffer);
+        else { c.unwind_reply_buf = nullptr; rpc_free_buf(c.msg.Buffer); }
     }
     if (st) clear_outs(c);
     if (b.gen && b.gen->unbind) {
@@ -765,8 +780,8 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
     /* [in] parameters */
     if (!st) {
         Eng e(&m, M_UNMARSHAL);
-        std::vector<Check> checks;
-        e.checks = &checks;
+        c.checks.clear();
+        e.checks = &c.checks;
         e.log = &c.log;
         if (pr.oi_flags & OI_FULL_PTR) e.full = &c.full;
         m.Buffer = m.BufferStart = (uint8_t *)msg->Buffer;
@@ -775,6 +790,7 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
         if (pr.handle && pr.handle[0] == FC_BIND_PRIMITIVE) *(void **)(c.frame + u16(pr.handle + 2)) = msg->Handle;
         for (unsigned i = 0; i < pr.nparams && !e.err; i++) if (pr.p[i].attr & P_IN) do_param(e, c, pr.p[i]);
         e.finish_checks();
+        c.checks.clear();
         if (!e.err && m.Buffer != m.BufferEnd) e.fail(RPC_X_BAD_STUB_DATA);   /* bytes nothing accounts for */
         for (unsigned i = 0; i < pr.nparams && !e.err; i++) {
             Param &p = pr.p[i];
@@ -803,10 +819,11 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
         if (pr.ret >= 0) memcpy(c.frame + pr.p[pr.ret].off, &ret, sizeof(void *));
         Eng e(&m, M_MARSHAL);
         e.dry = true;
-        FullPtr fp;
-        if (pr.oi_flags & OI_FULL_PTR) e.full = &fp;
+        c.full = FullPtr();
+        if (pr.oi_flags & OI_FULL_PTR) e.full = &c.full;
         m.Buffer = (uint8_t *)0;
         for (unsigned i = 0; i < pr.nparams && !e.err; i++) if (pr.p[i].attr & P_OUT) do_param(e, c, pr.p[i]);
+        c.full = FullPtr();
         st = e.err;
         size_t len = (size_t)(uintptr_t)m.Buffer;
         uint8_t *buf = nullptr;
@@ -879,6 +896,7 @@ struct AsyncNdrState {
     std::vector<uint8_t> frame_copy;
     Binding b;
     uint8_t *unwind_buf = nullptr;
+    uint8_t *unwind_reply_buf = nullptr;
     bool outs = false;
     bool has_ret = false;
     uint32_t ret_size = 0;
@@ -912,6 +930,7 @@ void async_unbind(AsyncNdrState *st_obj, DWORD *st)
 
 void async_start_unwind(void *p)
 {
+    if (!p) return;
     auto *as = static_cast<AsyncNdrState *>(p);
     if (as->unwind_buf) {
         tt_heap_free(as->unwind_buf);
@@ -924,6 +943,21 @@ void async_start_unwind(void *p)
             DWORD st = RPC_S_CALL_FAILED;
             async_unbind(as, &st);
         }
+        delete as->cp;
+        as->cp = nullptr;
+    }
+    delete as;
+}
+
+void async_finish_unwind(void *p)
+{
+    if (!p) return;
+    auto *as = static_cast<AsyncNdrState *>(p);
+    if (as->unwind_reply_buf) {
+        rpc_free_buf(as->unwind_reply_buf);
+        as->unwind_reply_buf = nullptr;
+    }
+    if (as->cp) {
         delete as->cp;
         as->cp = nullptr;
     }
@@ -982,10 +1016,11 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
     if (!st) {
         Eng e(&m, M_MARSHAL);
         e.dry = true;
-        FullPtr fp;
-        if (pr.oi_flags & OI_FULL_PTR) e.full = &fp;
+        c.full = FullPtr();
+        if (pr.oi_flags & OI_FULL_PTR) e.full = &c.full;
         m.Buffer = (uint8_t *)0;
         for (unsigned i = 0; i < pr.nparams && !e.err; i++) if ((pr.p[i].attr & P_IN) && !(pr.p[i].attr & P_RETURN)) do_param(e, c, pr.p[i]);
+        c.full = FullPtr();
         st = e.err;
         len = (size_t)(uintptr_t)m.Buffer;
     }
@@ -1043,6 +1078,8 @@ DWORD tt_ndr_async_client_finish(void *state_ptr, DWORD wire_st, DWORD fault, ui
 {
     auto *as = (AsyncNdrState *)state_ptr;
     if (!as) return RPC_S_INTERNAL_ERROR;
+    as->unwind_reply_buf = reply_buf;
+    tt::UnwindUndo as_undo(as, async_finish_unwind);
     Call &c = *as->cp;
     Proc &pr = c.pr;
     MIDL_STUB_MESSAGE_ &m = c.m;
@@ -1051,8 +1088,8 @@ DWORD tt_ndr_async_client_finish(void *state_ptr, DWORD wire_st, DWORD fault, ui
     bool is_fault = !wire_st && fault != 0;
     if (!st) {
         Eng e(&m, M_UNMARSHAL);
-        std::vector<Check> checks;
-        e.checks = &checks;
+        c.checks.clear();
+        e.checks = &c.checks;
         if (pr.oi_flags & OI_FULL_PTR) e.full = &c.full;
         if (as->outs) e.caps = &c.caps;
         e.log = &c.log;
@@ -1074,9 +1111,11 @@ DWORD tt_ndr_async_client_finish(void *state_ptr, DWORD wire_st, DWORD fault, ui
             } else do_param(e, c, p);
         }
         e.finish_checks();
+        c.checks.clear();
         st = e.err;
         if (st) e.rollback();
     }
+    as->unwind_reply_buf = nullptr;
     if (reply_buf) rpc_free_buf(reply_buf);
     if (st) clear_outs(c);
     async_unbind(as, &st);
@@ -1094,6 +1133,7 @@ DWORD tt_ndr_async_client_finish(void *state_ptr, DWORD wire_st, DWORD fault, ui
         if (!tt_mem_writable(reply_out, as->ret_size)) st = RPC_S_INVALID_ARG;
         else memcpy(reply_out, &retslot, as->ret_size);
     }
+    as_undo.end();
     delete as->cp;
     delete as;
     return st;

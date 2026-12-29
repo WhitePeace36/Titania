@@ -43,7 +43,9 @@ extern ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest);
 #include "util/apc_hold.h"
 #include "util/dos_attrib.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/flock_ns.h"
+#include "util/rwlock.h"
 #include "util/fnv1a.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
@@ -373,9 +375,28 @@ struct VolMountEntry {
     std::string orig_mp;
     std::string vol_name;
 };
-static pthread_mutex_t g_dosdev_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t g_dosdev_drive_mask = 0;   /* atomic bit (drive - 'a') set iff "X:" is in g_dosdev_map */
-static uint32_t g_dosdev_disk_present = 0; /* atomic: 1 iff <tt_prefix>/.tt_dosdevices was present at last sync */
+alignas(64) static pthread_rwlock_t g_dosdev_lock = PTHREAD_RWLOCK_INITIALIZER;
+alignas(64) static pthread_mutex_t g_dosdev_write_lock = PTHREAD_MUTEX_INITIALIZER;
+alignas(64) static uint32_t g_dosdev_drive_mask = 0;   /* atomic bit (drive - 'a') set iff "X:" is in g_dosdev_map */
+static uint32_t g_dosdev_disk_present = 0;             /* atomic: 1 iff <tt_prefix>/.tt_dosdevices was present at last sync */
+static uint32_t g_dosdev_write_gen = 0;                /* atomic: odd while off-lock save is in flight, even when idle */
+static uint32_t g_dosdev_reload_gen = 0;               /* atomic: bumped on each reload commit under g_dosdev_lock */
+struct alignas(64) DosDevStatSnap {
+    uint32_t seq = 0;                                  /* seqlock: odd while updating, even when consistent */
+    uint8_t valid = 0;
+    uint8_t exists = 0;
+    uint8_t settled = 0;
+    uint64_t pfx_hash = 0;
+    uint64_t pfx_len = 0;
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    int64_t size = 0;
+    int64_t mtim_sec = 0;
+    int64_t mtim_nsec = 0;
+    int64_t ctim_sec = 0;
+    int64_t ctim_nsec = 0;
+};
+static DosDevStatSnap g_dosdev_snap;
 static struct {
     bool valid = false;
     bool exists = false;
@@ -499,12 +520,61 @@ static bool dosdev_serialize_locked(std::vector<uint8_t> &out)
     return true;
 }
 
+static void dosdev_publish_snap_locked(uint64_t pfx_hash, size_t pfx_len)
+{
+    uint32_t s = __atomic_load_n(&g_dosdev_snap.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.seq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&g_dosdev_snap.valid, (uint8_t)(g_dosdev_stat.valid ? 1u : 0u), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.exists, (uint8_t)(g_dosdev_stat.exists ? 1u : 0u), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.settled, (uint8_t)(g_dosdev_stat.settled ? 1u : 0u), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.pfx_hash, pfx_hash, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.pfx_len, (uint64_t)pfx_len, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.dev, (uint64_t)g_dosdev_stat.dev, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.ino, (uint64_t)g_dosdev_stat.ino, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.size, (int64_t)g_dosdev_stat.size, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.mtim_sec, (int64_t)g_dosdev_stat.mtim.tv_sec, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.mtim_nsec, (int64_t)g_dosdev_stat.mtim.tv_nsec, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.ctim_sec, (int64_t)g_dosdev_stat.ctim.tv_sec, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.ctim_nsec, (int64_t)g_dosdev_stat.ctim.tv_nsec, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dosdev_snap.seq, s + 2u, __ATOMIC_RELEASE);
+}
+
+static bool dosdev_snap_matches(uint64_t pfx_hash, size_t pfx_len, bool exists, const struct stat &st)
+{
+    uint32_t s1 = __atomic_load_n(&g_dosdev_snap.seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((s1 & 1u) != 0, 0)) return false;
+    uint8_t valid = __atomic_load_n(&g_dosdev_snap.valid, __ATOMIC_RELAXED);
+    uint8_t snap_exists = __atomic_load_n(&g_dosdev_snap.exists, __ATOMIC_RELAXED);
+    uint8_t settled = __atomic_load_n(&g_dosdev_snap.settled, __ATOMIC_RELAXED);
+    uint64_t ph = __atomic_load_n(&g_dosdev_snap.pfx_hash, __ATOMIC_RELAXED);
+    uint64_t pl = __atomic_load_n(&g_dosdev_snap.pfx_len, __ATOMIC_RELAXED);
+    bool match = false;
+    if (valid && ph == pfx_hash && pl == (uint64_t)pfx_len && (snap_exists != 0) == exists) {
+        if (!exists) {
+            match = true;
+        } else if (settled) {
+            match = (__atomic_load_n(&g_dosdev_snap.dev, __ATOMIC_RELAXED) == (uint64_t)st.st_dev &&
+                     __atomic_load_n(&g_dosdev_snap.ino, __ATOMIC_RELAXED) == (uint64_t)st.st_ino &&
+                     __atomic_load_n(&g_dosdev_snap.size, __ATOMIC_RELAXED) == (int64_t)st.st_size &&
+                     __atomic_load_n(&g_dosdev_snap.mtim_sec, __ATOMIC_RELAXED) == (int64_t)st.st_mtim.tv_sec &&
+                     __atomic_load_n(&g_dosdev_snap.mtim_nsec, __ATOMIC_RELAXED) == (int64_t)st.st_mtim.tv_nsec &&
+                     __atomic_load_n(&g_dosdev_snap.ctim_sec, __ATOMIC_RELAXED) == (int64_t)st.st_ctim.tv_sec &&
+                     __atomic_load_n(&g_dosdev_snap.ctim_nsec, __ATOMIC_RELAXED) == (int64_t)st.st_ctim.tv_nsec);
+        }
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return match && __atomic_load_n(&g_dosdev_snap.seq, __ATOMIC_RELAXED) == s1;
+}
+
 static void dosdev_record_stat_locked(const char *pfx, bool exists, const struct stat &st)
 {
+    size_t plen = strlen(pfx);
+    uint64_t phash = tt_fnv1a_64(pfx, plen);
     if (g_dosdev_stat.prefix != pfx) {
-        size_t plen = strlen(pfx);
         if (!tt::try_str_reserve(g_dosdev_stat.prefix, plen)) {
             g_dosdev_stat.valid = false;
+            dosdev_publish_snap_locked(0, 0);
             __atomic_store_n(&g_dosdev_disk_present, exists ? 1u : 0u, __ATOMIC_RELEASE);
             return;
         }
@@ -530,46 +600,21 @@ static void dosdev_record_stat_locked(const char *pfx, bool exists, const struct
         g_dosdev_stat.mtim = {};
         g_dosdev_stat.ctim = {};
     }
+    dosdev_publish_snap_locked(phash, plen);
     __atomic_store_n(&g_dosdev_disk_present, exists ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
-static void dosdev_reload_locked(const char *pfx, const char *path, bool force = false)
+enum class DosDevReadRes { Loaded, Missing, Error };
+
+/* Open, verify regular file without blocking on FIFOs/symlinks, read, and parse off-lock. */
+static DosDevReadRes dosdev_read_offlock(const char *path, std::unordered_map<std::string, DosDevEntry> &fresh, struct stat &fst)
 {
-    struct stat st{};
-    bool exists = (lstat(path, &st) == 0 && S_ISREG(st.st_mode));
-    if (!force && g_dosdev_stat.valid && g_dosdev_stat.prefix == pfx && g_dosdev_stat.exists == exists) {
-        if (!exists) return;
-        if (g_dosdev_stat.settled &&
-            g_dosdev_stat.dev == st.st_dev && g_dosdev_stat.ino == st.st_ino &&
-            g_dosdev_stat.size == st.st_size &&
-            g_dosdev_stat.mtim.tv_sec == st.st_mtim.tv_sec && g_dosdev_stat.mtim.tv_nsec == st.st_mtim.tv_nsec &&
-            g_dosdev_stat.ctim.tv_sec == st.st_ctim.tv_sec && g_dosdev_stat.ctim.tv_nsec == st.st_ctim.tv_nsec)
-            return;
-    }
-    if (!exists) {
-        if (g_dosdev_stat.exists) {
-            g_dosdev_map.clear();
-            dosdev_recompute_mask_locked();
-        }
-        dosdev_record_stat_locked(pfx, false, st);
-        return;
-    }
-    int fd = tt_open_eintr(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        if (errno == ENOENT) {
-            if (g_dosdev_stat.exists) {
-                g_dosdev_map.clear();
-                dosdev_recompute_mask_locked();
-            }
-            struct stat empty_st{};
-            dosdev_record_stat_locked(pfx, false, empty_st);
-        }
-        return;
-    }
-    struct stat fst{};
-    bool ok = (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode));
+    fst = {};
+    int fd = tt_open_regular_ro(path, &fst, /*nofollow=*/true);
+    if (fd < 0) return errno == ENOENT ? DosDevReadRes::Missing : DosDevReadRes::Error;
+    bool ok = true;
     std::vector<uint8_t> buf;
-    if (ok && fst.st_size > 0) {
+    if (fst.st_size > 0) {
         if ((uint64_t)fst.st_size > (uint64_t)SIZE_MAX || !tt::try_vec_grow(buf, (size_t)fst.st_size)) ok = false;
     }
     uint8_t chunk[4096];
@@ -583,13 +628,15 @@ static void dosdev_reload_locked(const char *pfx, const char *path, bool force =
         buf.insert(buf.end(), chunk, chunk + nr);
     }
     close(fd);
-    if (!ok) return;
-    std::unordered_map<std::string, DosDevEntry> fresh;
-    if (dosdev_parse_blob(buf.data(), buf.size(), fresh)) {
-        g_dosdev_map.swap(fresh);
-        dosdev_recompute_mask_locked();
-        dosdev_record_stat_locked(pfx, true, fst);
-    }
+    if (!ok) return DosDevReadRes::Error;
+    return dosdev_parse_blob(buf.data(), buf.size(), fresh) ? DosDevReadRes::Loaded : DosDevReadRes::Error;
+}
+
+static bool dosdev_stat_eq(const struct stat &a, const struct stat &b)
+{
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+           a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec &&
+           a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
 }
 
 static void dosdev_sync_if_needed()
@@ -597,6 +644,10 @@ static void dosdev_sync_if_needed()
     tt::KeepErrno keep_errno;   /* path resolution / Win32 calls must never clobber CRT errno */
     const char *pfx = tt_prefix;
     if (!pfx || !*pfx) return;
+    /* If an in-process DefineDosDevice already updated RAM and is persisting off-lock, skip stale disk reload. */
+    uint32_t wg0 = __atomic_load_n(&g_dosdev_write_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((wg0 & 1u) != 0, 0)) return;
+
     size_t plen = strlen(pfx);
     static const char k_suf[] = "/.tt_dosdevices";
     char sbuf[512];
@@ -612,40 +663,63 @@ static void dosdev_sync_if_needed()
         heap_path.append(k_suf, sizeof(k_suf) - 1);
         path = heap_path.c_str();
     }
+    uint32_t rg0 = __atomic_load_n(&g_dosdev_reload_gen, __ATOMIC_ACQUIRE);
     struct stat st{};
     bool exists = (lstat(path, &st) == 0 && S_ISREG(st.st_mode));
     if (!exists && __atomic_load_n(&g_dosdev_disk_present, __ATOMIC_ACQUIRE) == 0) return;
-    tt::ScopedLock lk(g_dosdev_lock);
-    dosdev_reload_locked(pfx, path, false);
-}
+    uint64_t phash = tt_fnv1a_64(pfx, plen);
+    if (__builtin_expect(dosdev_snap_matches(phash, plen, exists, st), 1)) return;
 
-static void dosdev_save_locked()
-{
-    const char *pfx = tt_prefix;
-    if (!pfx || !*pfx) return;
-    size_t plen = strlen(pfx);
-    static const char k_suf[] = "/.tt_dosdevices";
-    std::string path;
-    size_t need = 0;
-    if (__builtin_add_overflow(plen, sizeof(k_suf) - 1, &need) || !tt::try_str_reserve(path, need)) return;
-    path.assign(pfx, plen);
-    path.append(k_suf, sizeof(k_suf) - 1);
-    bool any = false;
-    for (const auto &[k, entry] : g_dosdev_map) {
-        if (!entry.targets.empty()) { any = true; break; }
-    }
-    if (!any) {
-        (void)unlink(path.c_str());
-        struct stat empty_st{};
-        dosdev_record_stat_locked(pfx, false, empty_st);
+    if (!exists) {
+        tt::ScopedWrLock lk(g_dosdev_lock);
+        if (__atomic_load_n(&g_dosdev_write_gen, __ATOMIC_ACQUIRE) != wg0) return;
+        if (__atomic_load_n(&g_dosdev_reload_gen, __ATOMIC_ACQUIRE) != rg0) {
+            struct stat cur{};
+            if (lstat(path, &cur) == 0 && S_ISREG(cur.st_mode)) return;
+        }
+        if (g_dosdev_stat.exists) {
+            g_dosdev_map.clear();
+            dosdev_recompute_mask_locked();
+        }
+        dosdev_record_stat_locked(pfx, false, st);
+        __atomic_add_fetch(&g_dosdev_reload_gen, 1u, __ATOMIC_RELEASE);
         return;
     }
-    std::vector<uint8_t> blob;
-    if (!dosdev_serialize_locked(blob)) return;
-    if (tt_write_file_atomic(path.c_str(), blob.data(), blob.size(), 0644, true)) {
-        struct stat st{};
-        bool exists = (lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode));
-        dosdev_record_stat_locked(pfx, exists, st);
+
+    std::unordered_map<std::string, DosDevEntry> fresh;
+    struct stat fst{};
+    DosDevReadRes rr = dosdev_read_offlock(path, fresh, fst);
+    if (rr == DosDevReadRes::Error) return;
+
+    tt::ScopedWrLock lk(g_dosdev_lock);
+    if (__atomic_load_n(&g_dosdev_write_gen, __ATOMIC_ACQUIRE) != wg0) return;
+    if (__atomic_load_n(&g_dosdev_reload_gen, __ATOMIC_ACQUIRE) != rg0) {
+        struct stat cur{};
+        bool cur_exists = (lstat(path, &cur) == 0 && S_ISREG(cur.st_mode));
+        if (rr == DosDevReadRes::Missing ? cur_exists : (!cur_exists || !dosdev_stat_eq(cur, fst)))
+            return;
+    }
+    if (rr == DosDevReadRes::Missing) {
+        if (g_dosdev_stat.exists) {
+            g_dosdev_map.clear();
+            dosdev_recompute_mask_locked();
+        }
+        struct stat empty_st{};
+        dosdev_record_stat_locked(pfx, false, empty_st);
+    } else {
+        g_dosdev_map.swap(fresh);
+        dosdev_recompute_mask_locked();
+        dosdev_record_stat_locked(pfx, true, fst);
+    }
+    __atomic_add_fetch(&g_dosdev_reload_gen, 1u, __ATOMIC_RELEASE);
+}
+
+static void dosdev_sync_dir_offlock(const char *dir)
+{
+    int dfd = tt_open_eintr(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        (void)tt_fd_sync(dfd, false);
+        close(dfd);
     }
 }
 
@@ -671,6 +745,7 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
         }
     }
 
+    tt::ScopedLock wlk(g_dosdev_write_lock);
     tt::ScopedFlockFd flk;
     const char *pfx = tt_prefix;
     std::string spath;
@@ -683,10 +758,15 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
         if (!__builtin_add_overflow(plen, sizeof(k_lsuf) - 1, &lneed) && tt::try_str_reserve(lpath, lneed)) {
             lpath.assign(pfx, plen);
             lpath.append(k_lsuf, sizeof(k_lsuf) - 1);
-            int lfd = tt_open_eintr(lpath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+            int lfd = tt_open_eintr(lpath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
             if (lfd >= 0) {
-                flk.reset(lfd);
-                (void)flk.lock(LOCK_EX);
+                struct stat lst{};
+                if (fstat(lfd, &lst) == 0 && S_ISREG(lst.st_mode)) {
+                    flk.reset(lfd);
+                    (void)flk.lock(LOCK_EX);
+                } else {
+                    close(lfd);
+                }
             }
         }
         if (!__builtin_add_overflow(plen, sizeof(k_ssuf) - 1, &sneed) && tt::try_str_reserve(spath, sneed)) {
@@ -695,45 +775,100 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
         }
     }
 
-    tt::ScopedLock lk(g_dosdev_lock);
-    if (!spath.empty()) dosdev_reload_locked(pfx, spath.c_str(), true);
-    if (flags & 0x2u /* DDD_REMOVE_DEFINITION */) {
-        auto it = g_dosdev_map.find(key);
-        if (it == g_dosdev_map.end() || it->second.targets.empty()) {
-            tt_set_last_error(ERROR_FILE_NOT_FOUND);
-            return FALSE;
+    /* Reload latest cross-process state off g_dosdev_lock so readers never stall on disk I/O. */
+    std::unordered_map<std::string, DosDevEntry> disk_map;
+    struct stat disk_st{};
+    DosDevReadRes disk_rr = spath.empty() ? DosDevReadRes::Error : dosdev_read_offlock(spath.c_str(), disk_map, disk_st);
+
+    bool any = false;
+    bool need_persist = false;
+    std::vector<uint8_t> blob;
+    {
+        tt::ScopedWrLock lk(g_dosdev_lock);
+        if (disk_rr == DosDevReadRes::Loaded) {
+            g_dosdev_map.swap(disk_map);
+            dosdev_recompute_mask_locked();
+            dosdev_record_stat_locked(pfx, true, disk_st);
+            __atomic_add_fetch(&g_dosdev_reload_gen, 1u, __ATOMIC_RELEASE);
+        } else if (disk_rr == DosDevReadRes::Missing) {
+            if (g_dosdev_stat.exists) {
+                g_dosdev_map.clear();
+                dosdev_recompute_mask_locked();
+            }
+            struct stat empty_st{};
+            dosdev_record_stat_locked(pfx, false, empty_st);
+            __atomic_add_fetch(&g_dosdev_reload_gen, 1u, __ATOMIC_RELEASE);
         }
-        if ((flags & 0x4u /* DDD_EXACT_MATCH_ON_REMOVE */) && has_target && !target.empty()) {
-            std::string match_target = (flags & 0x1u /* DDD_RAW_TARGET_PATH */) ? target : ("\\??\\" + target);
-            auto &v = it->second.targets;
-            auto fit = std::find_if(v.begin(), v.end(), [&](const std::string &s) {
-                return !strcasecmp(s.c_str(), match_target.c_str());
-            });
-            if (fit == v.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-            v.erase(fit);
+
+        if (flags & 0x2u /* DDD_REMOVE_DEFINITION */) {
+            auto it = g_dosdev_map.find(key);
+            if (it == g_dosdev_map.end() || it->second.targets.empty()) {
+                tt_set_last_error(ERROR_FILE_NOT_FOUND);
+                return FALSE;
+            }
+            if ((flags & 0x4u /* DDD_EXACT_MATCH_ON_REMOVE */) && has_target && !target.empty()) {
+                std::string match_target = (flags & 0x1u /* DDD_RAW_TARGET_PATH */) ? target : ("\\??\\" + target);
+                auto &v = it->second.targets;
+                auto fit = std::find_if(v.begin(), v.end(), [&](const std::string &s) {
+                    return !strcasecmp(s.c_str(), match_target.c_str());
+                });
+                if (fit == v.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+                v.erase(fit);
+            } else {
+                it->second.targets.pop_back();
+            }
+            if (it->second.targets.empty()) {
+                g_dosdev_map.erase(it);
+                if (key.size() == 2 && key[0] >= 'a' && key[0] <= 'z' && key[1] == ':')
+                    __atomic_fetch_and(&g_dosdev_drive_mask, ~(1u << (key[0] - 'a')), __ATOMIC_RELEASE);
+            }
         } else {
-            it->second.targets.pop_back();
-        }
-        if (it->second.targets.empty()) {
-            g_dosdev_map.erase(it);
+            if (!has_target) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            std::string stored = (flags & 0x1u /* DDD_RAW_TARGET_PATH */) ? target : ("\\??\\" + target);
+            auto &entry = g_dosdev_map[key];
+            if (entry.orig_name.empty()) entry.orig_name = dev_u8;
+            entry.targets.push_back(std::move(stored));
             if (key.size() == 2 && key[0] >= 'a' && key[0] <= 'z' && key[1] == ':')
-                __atomic_fetch_and(&g_dosdev_drive_mask, ~(1u << (key[0] - 'a')), __ATOMIC_RELEASE);
+                __atomic_fetch_or(&g_dosdev_drive_mask, 1u << (key[0] - 'a'), __ATOMIC_RELEASE);
         }
-        dosdev_save_locked();
-        return TRUE;
+
+        if (!spath.empty()) {
+            for (const auto &[k, entry] : g_dosdev_map) {
+                if (!entry.targets.empty()) { any = true; break; }
+            }
+            if (!any || dosdev_serialize_locked(blob)) {
+                need_persist = true;
+                __atomic_add_fetch(&g_dosdev_write_gen, 1u, __ATOMIC_RELEASE);   /* odd: persist in flight */
+            } else {
+                __atomic_add_fetch(&g_dosdev_write_gen, 2u, __ATOMIC_RELEASE);   /* even: invalidate stale readers */
+            }
+        } else {
+            __atomic_add_fetch(&g_dosdev_write_gen, 2u, __ATOMIC_RELEASE);
+        }
     }
 
-    if (!has_target) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+    if (need_persist) {
+        struct stat post_st{};
+        bool post_exists = false;
+        bool stat_valid = false;
+        if (!any) {
+            struct stat ust{};
+            if (lstat(spath.c_str(), &ust) == 0 && S_ISREG(ust.st_mode)) {
+                if (unlink(spath.c_str()) == 0) dosdev_sync_dir_offlock(pfx);
+            }
+            post_exists = false;
+            stat_valid = true;
+        } else if (tt_write_file_atomic(spath.c_str(), blob.data(), blob.size(), 0644, true)) {
+            post_exists = (lstat(spath.c_str(), &post_st) == 0 && S_ISREG(post_st.st_mode));
+            stat_valid = true;
+        }
+        tt::ScopedWrLock lk(g_dosdev_lock);
+        if (stat_valid) dosdev_record_stat_locked(pfx, post_exists, post_st);
+        __atomic_add_fetch(&g_dosdev_write_gen, 1u, __ATOMIC_RELEASE);   /* even: persist complete */
     }
-    std::string stored = (flags & 0x1u /* DDD_RAW_TARGET_PATH */) ? target : ("\\??\\" + target);
-    auto &entry = g_dosdev_map[key];
-    if (entry.orig_name.empty()) entry.orig_name = dev_u8;
-    entry.targets.push_back(std::move(stored));
-    if (key.size() == 2 && key[0] >= 'a' && key[0] <= 'z' && key[1] == ':')
-        __atomic_fetch_or(&g_dosdev_drive_mask, 1u << (key[0] - 'a'), __ATOMIC_RELEASE);
-    dosdev_save_locked();
     return TRUE;
 }
 
@@ -776,7 +911,7 @@ extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t c
     if (__builtin_expect(!(__atomic_load_n(&g_dosdev_drive_mask, __ATOMIC_ACQUIRE) & (1u << (drive_lower - 'a'))), 1))
         return false;
     char key[3] = { drive_lower, ':', 0 };
-    tt::ScopedLock lk(g_dosdev_lock);
+    tt::ScopedRdLock lk(g_dosdev_lock);
     auto it = g_dosdev_map.find(key);
     if (it == g_dosdev_map.end() || it->second.targets.empty()) return false;
     const std::string &tgt = it->second.targets.back();
@@ -838,7 +973,7 @@ static BOOL set_volume_mount_point_impl(const std::u16string &mp_w, const std::u
         pCH(h);
         if (!ok) { tt_set_last_error(err); return FALSE; }
     }
-    tt::ScopedLock lk(g_dosdev_lock);
+    tt::ScopedWrLock lk(g_dosdev_lock);
     g_vol_mounts[to_lower_ascii(ms)] = { ms, vs };
     return TRUE;
 }
@@ -878,7 +1013,7 @@ static BOOL delete_volume_mount_point_impl(const std::u16string &mp_w)
     static dioc_t pDIOC = (dioc_t)tt_builtin_lookup("kernel32", "DeviceIoControl");
     static ch_t pCH = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
     {
-        tt::ScopedLock lk(g_dosdev_lock);
+        tt::ScopedWrLock lk(g_dosdev_lock);
         auto it = g_vol_mounts.find(to_lower_ascii(ms));
         if (it == g_vol_mounts.end()) {
             lk.unlock();
@@ -946,7 +1081,7 @@ static HANDLE find_first_volume_mount_point_impl(const std::u16string &rp_w, voi
 
     std::vector<std::string> found;
     {
-        tt::ScopedLock lk(g_dosdev_lock);
+        tt::ScopedRdLock lk(g_dosdev_lock);
         for (const auto &[mp, entry] : g_vol_mounts) {
             if (mp.size() > rs.size() && mp.compare(0, rs.size(), rs) == 0)
                 found.push_back(entry.orig_mp.substr(rs.size()));
@@ -1110,14 +1245,14 @@ DWORD tt_vol_mount_find_take(HANDLE h, DWORD (*accept)(const std::string &item, 
     std::string item;
     size_t idx = 0;
     {
-        tt::ScopedLock lk(g_dosdev_lock);
+        tt::ScopedRdLock lk(g_dosdev_lock);
         if (st->idx >= st->items.size()) return ERROR_NO_MORE_FILES;
         idx = st->idx;
         item = st->items[idx];
     }
     DWORD err = accept(item, ctx);
     if (err == 0) {
-        tt::ScopedLock lk(g_dosdev_lock);
+        tt::ScopedWrLock lk(g_dosdev_lock);
         if (st->idx == idx && idx < st->items.size()) st->idx++;
     }
     return err;
@@ -1139,7 +1274,7 @@ static BOOL set_volume_label_impl(const std::u16string *rp_w, const std::u16stri
     int drive;
     if (!tt_volume_root((const WCHAR *)root.c_str(), &drive)) return FALSE;
     const std::string key = { (char)('a' + drive), ':', '\\' };
-    tt::ScopedLock lk(g_dosdev_lock);
+    tt::ScopedWrLock lk(g_dosdev_lock);
     g_vol_labels[key] = std::move(lbl);
     return TRUE;
 }
@@ -6224,7 +6359,7 @@ static WINAPI BOOL tt_I_ScUnregisterDeviceNotification(void *handle)
 bool tt_query_custom_dos_devices(const char *name, std::vector<std::string> &out)
 {
     dosdev_sync_if_needed();
-    tt::ScopedLock lk(g_dosdev_lock);
+    tt::ScopedRdLock lk(g_dosdev_lock);
     if (name) {
         auto it = g_dosdev_map.find(to_lower_ascii(name));
         if (it == g_dosdev_map.end() || it->second.targets.empty()) return false;
@@ -6242,7 +6377,7 @@ bool tt_query_custom_dos_devices(const char *name, std::vector<std::string> &out
 bool tt_lookup_custom_vol_mount(const char *mount_path, std::string &vol_out)
 {
     if (!mount_path) return false;
-    tt::ScopedLock lk(g_dosdev_lock);
+    tt::ScopedRdLock lk(g_dosdev_lock);
     auto it = g_vol_mounts.find(to_lower_ascii(mount_path));
     if (it == g_vol_mounts.end()) return false;
     vol_out = it->second.vol_name;
@@ -6253,7 +6388,7 @@ void tt_list_custom_vol_mounts(const char *vol_name, std::vector<std::string> &o
 {
     if (!vol_name) return;
     std::string want = to_lower_ascii(vol_name);
-    tt::ScopedLock lk(g_dosdev_lock);
+    tt::ScopedRdLock lk(g_dosdev_lock);
     for (const auto &[mp, entry] : g_vol_mounts) {
         if (to_lower_ascii(entry.vol_name) == want) out.push_back(entry.orig_mp);
     }
@@ -6262,7 +6397,7 @@ void tt_list_custom_vol_mounts(const char *vol_name, std::vector<std::string> &o
 bool tt_lookup_custom_vol_label(const char *root_path, std::u16string &label_out)
 {
     if (!root_path) return false;
-    tt::ScopedLock lk(g_dosdev_lock);
+    tt::ScopedRdLock lk(g_dosdev_lock);
     auto it = g_vol_labels.find(to_lower_ascii(root_path));
     if (it == g_vol_labels.end()) return false;
     label_out = it->second;
