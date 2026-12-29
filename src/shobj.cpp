@@ -24,9 +24,11 @@
 #include "util/handle_rights.h"
 #include "security_internal.h"
 #include "util/sa_copy.h"
+#include "util/fd_pass.h"
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
 #include "util/named_object.h"
+#include "util/open_eintr.h"
 #include "util/random.h"
 #include "util/run_dir.h"
 #include "util/sd_tail.h"
@@ -329,28 +331,10 @@ static void ns_discard(int fd, const std::string &path)
  * initialised it as well (both "created"), and the first then waited for its lock as long as the object lived.
  * -1 + errno (EEXIST: the name exists).
  * Test hook (TITANIA_TEST_HOOKS=1, TT_TEST_NS_CREATE_DELAY=ms): the creator waits that long with the name visible. */
-static inline int open_eintr(const char *path, int flags, mode_t mode = 0)
-{
-    int fd;
-    do { fd = open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
-    return fd;
-}
-static inline int openat_eintr(int dirfd, const char *path, int flags)
-{
-    int fd;
-    do { fd = openat(dirfd, path, flags | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-    return fd;
-}
-static inline int ftruncate_eintr(int fd, off_t len)
-{
-    int r;
-    do { r = ftruncate(fd, len); } while (r < 0 && errno == EINTR);
-    return r;
-}
 static int ns_create(const std::string &path)
 {
     static const int delay_ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TT_TEST_NS_CREATE_DELAY"); return h && h[0] == '1' && d ? atoi(d) : 0; }();
-    int fd = open_eintr(path.substr(0, path.rfind('/')).c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    int fd = tt_open_eintr(path.substr(0, path.rfind('/')).c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
     if (fd >= 0) {
         while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
         char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
@@ -363,7 +347,7 @@ static int ns_create(const std::string &path)
     char sfx[48];   /* '%' only appears escaped in an object's name: no Open meets this one */
     snprintf(sfx, sizeof sfx, "%%tmp%ld.%u", (long)syscall(SYS_gettid), __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
     std::string tmp = path + sfx;
-    fd = open_eintr(tmp.c_str(), O_RDWR | O_CLOEXEC | O_CREAT | O_EXCL, 0600);
+    fd = tt_open_eintr(tmp.c_str(), O_RDWR | O_CLOEXEC | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return -1;
     while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
     int r = link(tmp.c_str(), path.c_str()), e = errno;
@@ -392,7 +376,7 @@ static void names_sweep(const std::string &dir)
     while (struct dirent *e = readdir(d)) {
         const char *n = e->d_name;
         if (!strchr("osn", n[0]) || n[1] != '.' || strstr(n, "%tmp")) continue;   /* (ns_create locks its private name only after making it) */
-        int fd = openat_eintr(dirfd(d), n, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        int fd = tt_openat_eintr(dirfd(d), n, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd < 0) continue;
         if (!tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB)) ns_discard(fd, dir + "/" + n);
         close(fd);
@@ -408,7 +392,7 @@ int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool 
      * thread that creates and closes the name in a loop is faster than we wake up (bug: after 16 rounds CreateMutex failed with
      * "access denied", which a program takes for a copy of itself with higher rights). The end is for a file that nobody can remove. */
     for (int attempt = 0; attempt < 10000; attempt++) {
-        int fd = open_eintr(path.c_str(), O_RDWR | O_CLOEXEC);
+        int fd = tt_open_eintr(path.c_str(), O_RDWR | O_CLOEXEC);
         if (fd < 0 && errno == ENOENT) {
             if (!create) { *err = ERROR_FILE_NOT_FOUND; return -1; }
             fd = ns_create(path);
@@ -498,7 +482,7 @@ static int alive_open(void)
 {
     static int fail_left = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_NO_TOKEN"); return h && h[0] == '1' && n ? atoi(n) : 0; }();
     if (fail_left > 0) { fail_left--; errno = EMFILE; return -1; }
-    int fd = open_eintr((ns_dir() + "/alive").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int fd = tt_open_eintr((ns_dir() + "/alive").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     if (byte_lock(fd, page_pid, F_OFD_SETLK)) return fd;
     int e = errno; close(fd); errno = e;
@@ -520,7 +504,7 @@ static DWORD alive_token(void)
 static bool owner_alive(uint32_t tid, uint32_t lock_pid, bool held_long)
 {
     char p[48]; snprintf(p, sizeof p, "/proc/%u/status", tid);   /* /proc/<tid> resolves for any thread of the namespace */
-    int fd = open_eintr(p, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return errno != ENOENT && errno != ESRCH;
     char b[512]; ssize_t n; do { n = read(fd, b, sizeof b - 1); } while (n < 0 && errno == EINTR); close(fd);
     if (n <= 0) return false;   /* exited meanwhile */
@@ -712,7 +696,7 @@ void tt_shobj_destroy(tt_object *o)
 /* the namespace file of path is in use (another kind of object holds the name): one name has one type */
 static bool ns_held(const std::string &path)
 {
-    int fd = open_eintr(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_eintr(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     int r;
     while ((r = flock(fd, LOCK_EX | LOCK_NB)) < 0 && errno == EINTR) {}
@@ -870,7 +854,7 @@ int fsec_reach(const fsec_page &h, DWORD *err)
         /* non-blocking until the opened inode is checked: the descriptor can be closed and its number reused for a
          * FIFO between the stat and the open, and a FIFO's O_RDONLY open without a writer blocks forever (inside a
          * no-suspend region, holding the name's shared lock; review 244 L1) */
-        int d = open_eintr(p, mode | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        int d = tt_open_eintr(p, mode | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
         if (d < 0) { denied |= errno == EACCES || errno == EPERM || errno == EROFS; continue; }
         int fl;
         if (!fstat(d, &st) && S_ISREG(st.st_mode) && st.st_dev == (dev_t)h.dev && st.st_ino == (ino_t)h.ino
@@ -888,7 +872,7 @@ bool section_in_dir(int fd, uint64_t size, DWORD prot)
     struct statvfs v;
     if (!fstatvfs(fd, &v) && ((v.f_blocks && size / v.f_frsize >= v.f_bavail) ||   /* (no blocks at all: a tmpfs without a limit) */
                               ((prot & 0xFFu) >= 0x10u && (v.f_flag & ST_NOEXEC)))) return false;
-    return size <= (uint64_t)INT64_MAX && !ftruncate_eintr(fd, (off_t)size);
+    return size <= (uint64_t)INT64_MAX && !tt_ftruncate_eintr(fd, (off_t)size);
 }
 }
 bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD prot, bool create, tt_named_sec *out, DWORD *err, const void *sa);
@@ -918,7 +902,7 @@ again:
              * data in a file of its own, which the others reach as they reach a user's file */
             own.fd = memfd_create("titania-mapping", MFD_CLOEXEC | ((prot & 0xFFu) >= 0x20u ? MFD_EXEC : MFD_NOEXEC_SEAL));
             if (own.fd < 0 && errno == EINVAL) own.fd = memfd_create("titania-mapping", MFD_CLOEXEC);
-            if (own.fd < 0 || size > (uint64_t)INT64_MAX || ftruncate_eintr(own.fd, (off_t)size) || ftruncate_eintr(fd, 0)) { ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            if (own.fd < 0 || size > (uint64_t)INT64_MAX || tt_ftruncate_eintr(own.fd, (off_t)size) || tt_ftruncate_eintr(fd, 0)) { ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
             file_fd = own.fd;
         }
         if (file_fd < 0) {
@@ -1005,45 +989,22 @@ int tt_named_section_bundle(int data_fd, int hold)
     int h = tt_ns_hold(hold), sv[2] = { -1, -1 };
     if (h < 0 || socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv)) { if (h >= 0) close(h); return -1; }
     int fds[2] = { data_fd, h };
-    alignas(struct cmsghdr) char cbuf[CMSG_SPACE(sizeof fds)] = {};
     char b = 'S';
     struct iovec iov = { &b, 1 };
-    struct msghdr m = {};
-    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
-    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
-    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof fds);
-    memcpy(CMSG_DATA(c), fds, sizeof fds);
-    ssize_t r;
-    do { r = sendmsg(sv[0], &m, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
+    ssize_t r = tt_send_fds(sv[0], &iov, 1, fds, 2, MSG_NOSIGNAL);
     close(sv[0]); close(h);
     if (r != 1) { close(sv[1]); return -1; }
     return sv[1];
 }
 bool tt_named_section_unbundle(int sock, int *data_fd, int *hold, int *slot)
 {
-    int fds[2] = { -1, -1 };
-    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof fds)] = {};
+    int fds[2] = { -1, -1 }, got = 0;
     char b = 0;
     struct iovec iov = { &b, 1 };
-    struct msghdr m = {};
-    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
-    ssize_t r;
-    do { r = recvmsg(sock, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC); } while (r < 0 && errno == EINTR);
+    ssize_t r = tt_recv_fds(sock, &iov, 1, fds, 2, &got, MSG_DONTWAIT);
     close(sock);
-    int got = 0;
-    bool bad = (r != 1) || ((m.msg_flags & MSG_CTRUNC) != 0);
-    for (struct cmsghdr *c = r >= 0 ? CMSG_FIRSTHDR(&m) : NULL; c; c = CMSG_NXTHDR(&m, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0)) continue;
-        size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        for (size_t i = 0; i < n; i++) {
-            int x; memcpy(&x, CMSG_DATA(c) + i * sizeof(int), sizeof x);
-            if (!bad && got < 2) fds[got++] = x;
-            else { bad = true; close(x); }
-        }
-    }
-    if (bad || got != 2) {
-        if (fds[0] >= 0) close(fds[0]);
-        if (fds[1] >= 0) close(fds[1]);
+    if (r != 1 || got != 2) {
+        for (int i = 0; i < got; i++) close(fds[i]);
         return false;
     }
     *data_fd = fds[0]; *hold = fds[1];
@@ -1058,7 +1019,7 @@ bool tt_named_section_unbundle(int sock, int *data_fd, int *hold, int *slot)
 int tt_ns_hold(int fd)
 {
     char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
-    int n = open_eintr(p, O_RDWR | O_CLOEXEC);
+    int n = tt_open_eintr(p, O_RDWR | O_CLOEXEC);
     if (n < 0) return -1;
     int fr;
     while ((fr = flock(n, LOCK_SH | LOCK_NB)) < 0 && errno == EINTR) {}

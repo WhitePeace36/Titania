@@ -7484,8 +7484,8 @@ bool read_all_fd(int fd, tt::TryBuf &out)
     char *chunk = heap ? heap.get() : stk;
     size_t csz = heap ? 65536 : sizeof stk;
     for (;;) {
-        ssize_t r = read(fd, chunk, csz);
-        if (r < 0) { if (errno == EINTR) continue; return false; }
+        ssize_t r = tt_read_some_fd(fd, chunk, csz);
+        if (r < 0) return false;
         if (r == 0) break;
         if (!tb.append(chunk, (size_t)r)) return false;
     }

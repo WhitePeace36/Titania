@@ -37,6 +37,7 @@
 #include "fingerprint.h"
 #include "util/clock_sync.h"
 #include "util/fd_io.h"
+#include "util/fd_pass.h"
 #include "util/filetime.h"
 #include "util/open_eintr.h"
 #include "util/poll_eintr.h"
@@ -549,45 +550,24 @@ static void proc_shared_fd_drop(const tt_object *o)
 }
 static int fdn_bundle(const int *fds, int n)
 {
-    if (n <= 0 || n > 8) return -1;
+    if (n <= 0 || n > TT_FD_PASS_MAX) return -1;
     int sv[2] = { -1, -1 };
     if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv)) return -1;
-    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 8)] = {};
     char b = (char)('0' + n);
     struct iovec iov = { &b, 1 };
-    struct msghdr m = {};
-    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = CMSG_SPACE((size_t)n * sizeof(int));
-    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
-    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN((size_t)n * sizeof(int));
-    memcpy(CMSG_DATA(c), fds, (size_t)n * sizeof(int));
-    ssize_t r;
-    do { r = sendmsg(sv[0], &m, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
+    ssize_t r = tt_send_fds(sv[0], &iov, 1, fds, n, MSG_NOSIGNAL);
     close(sv[0]);
     if (r != 1) { close(sv[1]); return -1; }
     return sv[1];
 }
 static int fdn_unbundle(int sock, int *out, int max_n)
 {
-    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 8)] = {};
     char b = 0;
     struct iovec iov = { &b, 1 };
-    struct msghdr m = {};
-    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
-    ssize_t r;
-    do { r = recvmsg(sock, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC); } while (r < 0 && errno == EINTR);
-    close(sock);
     int got = 0;
-    bool bad = (r != 1) || ((m.msg_flags & MSG_CTRUNC) != 0);
-    for (struct cmsghdr *c = r >= 0 ? CMSG_FIRSTHDR(&m) : NULL; c; c = CMSG_NXTHDR(&m, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0)) continue;
-        size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        for (size_t i = 0; i < n; i++) {
-            int x; memcpy(&x, CMSG_DATA(c) + i * sizeof(int), sizeof x);
-            if (!bad && got < max_n) out[got++] = x;
-            else { bad = true; close(x); }
-        }
-    }
-    if (bad || got != (int)(b - '0') || got <= 0) {
+    ssize_t r = tt_recv_fds(sock, &iov, 1, out, max_n, &got, MSG_DONTWAIT);
+    close(sock);
+    if (r != 1 || got != (int)(b - '0') || got <= 0) {
         for (int i = 0; i < got; i++) close(out[i]);
         return 0;
     }

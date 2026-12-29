@@ -13,6 +13,7 @@
 #include "util/file_save.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/open_eintr.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/com_box.h"
@@ -475,17 +476,9 @@ static bool pwrite_exact(int fd, uint64_t off, const void *buf, size_t len)
     return tt_pwrite_all(fd, buf, len, off);
 }
 
-static int ftruncate_eintr(int fd, off_t len)
-{
-    int r;
-    do { r = ftruncate(fd, len); } while (r != 0 && errno == EINTR);
-    return r;
-}
-
 static int open_regular_rw(const char *path, int extra_flags)
 {
-    int fd;
-    do { fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | extra_flags, 0666); } while (fd < 0 && errno == EINTR);
+    int fd = tt_open_eintr(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | extra_flags, 0666);
     if (fd < 0) return -1;
     struct stat st{};
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -503,7 +496,7 @@ static bool reserve_space(int fd, uint64_t size)
     struct stat st;
     if (fstat(fd, &st) != 0) return false;
     if (!tt_file_grow(fd, (uint64_t)st.st_size, size)) return true;
-    if (ftruncate_eintr(fd, st.st_size) != 0) {}
+    if (tt_ftruncate_eintr(fd, st.st_size) != 0) {}
     return false;
 }
 
@@ -1796,7 +1789,7 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd, bool update_offsets)
         }
     }
     if (active_map.empty() || (!has_chunks && file_extra_.empty())) {
-        if (ftruncate_eintr(out_fd, 0) != 0) return AVIERR_FILEWRITE_;
+        if (tt_ftruncate_eintr(out_fd, 0) != 0) return AVIERR_FILEWRITE_;
         if (out_fd == fd_) {
             file_size_ = 0;
             dirty_ = false;
@@ -2045,7 +2038,7 @@ HRESULT AviFileImpl::flush_avi_locked(int out_fd, bool update_offsets)
         wpos += idx1_buf.size();
     }
 
-    if (ftruncate_eintr(out_fd, (off_t)wpos) != 0) return AVIERR_FILEWRITE_;
+    if (tt_ftruncate_eintr(out_fd, (off_t)wpos) != 0) return AVIERR_FILEWRITE_;
     if (update_offsets) {
         for (size_t k = 0; k < order.size(); k++) {
             const auto &r = order[k];
@@ -2075,7 +2068,7 @@ HRESULT AviFileImpl::flush_wav_locked(int out_fd, bool update_offsets)
         }
     }
     if (!audio) {
-        if (ftruncate_eintr(out_fd, 0) != 0) return AVIERR_FILEWRITE_;
+        if (tt_ftruncate_eintr(out_fd, 0) != 0) return AVIERR_FILEWRITE_;
         if (out_fd == fd_) {
             file_size_ = 0;
             dirty_ = false;
@@ -2142,7 +2135,7 @@ HRESULT AviFileImpl::flush_wav_locked(int out_fd, bool update_offsets)
         wpos += 1;
     }
 
-    if (ftruncate_eintr(out_fd, (off_t)wpos) != 0) return AVIERR_FILEWRITE_;
+    if (tt_ftruncate_eintr(out_fd, (off_t)wpos) != 0) return AVIERR_FILEWRITE_;
     if (update_offsets) {
         for (size_t k = 0; k < audio->chunks.size(); k++) {
             auto &c = audio->chunks[k];

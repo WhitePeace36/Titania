@@ -8,12 +8,14 @@
  */
 #include "titania.h"
 #include "util/code_ptr.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/guest_probe.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/str_conv.h"
+#include "util/try_shared.h"
 #include "util/win_id.h"
 #include "proclist.h"
 #include <dirent.h>
@@ -39,30 +41,6 @@
 extern uint64_t tt_proclist_create_time_ft(DWORD pid);   /* proclist.cpp */
 
 namespace {
-
-template <class U>
-struct TrySharedAlloc {
-    using value_type = U;
-    void *buf;
-    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
-    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
-    U *allocate(size_t n) noexcept {
-        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
-        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
-        return n == 1 ? static_cast<U *>(buf) : nullptr;
-    }
-    void deallocate(U *p, size_t) noexcept { free(p); }
-    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
-    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
-};
-template <class T, class... Args>
-std::shared_ptr<T> try_shared(Args &&...args) noexcept {
-    void *cb = malloc(64);
-    if (!cb) return nullptr;
-    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!p) { free(cb); return nullptr; }
-    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
-}
 
 constexpr DWORD RM_ERR_SUCCESS              = 0;
 constexpr DWORD RM_ERR_INVALID_HANDLE       = 6;
@@ -237,29 +215,6 @@ static std::string basename_any(const std::string &path)
 
 /* ---- /proc inspection helpers ---- */
 
-static bool read_all_eintr(const char *path, std::string &out, size_t max_bytes = 262144)
-{
-    out.clear();
-    int fd;
-    do {
-        fd = open(path, O_RDONLY | O_CLOEXEC);
-    } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
-    char buf[2048];
-    while (out.size() < max_bytes) {
-        size_t want = std::min(sizeof(buf), max_bytes - out.size());
-        ssize_t r;
-        do {
-            r = read(fd, buf, want);
-        } while (r < 0 && errno == EINTR);
-        if (r < 0) { close(fd); return false; }
-        if (r == 0) break;
-        out.append(buf, (size_t)r);
-    }
-    close(fd);
-    return true;
-}
-
 struct ProcStatInfo {
     pid_t    ppid = 0;
     uint64_t start_ticks = 0;
@@ -272,7 +227,7 @@ static bool read_proc_stat(pid_t pid, ProcStatInfo &info)
     char path[64];
     snprintf(path, sizeof(path), "/proc/%u/stat", (unsigned)pid);
     std::string s;
-    if (!read_all_eintr(path, s, 4096) || s.empty()) return false;
+    if (!tt_read_regular_file(path, s, 4096) || s.empty()) return false;
     size_t lp = s.find('(');
     size_t rp = s.rfind(')');
     if (lp == std::string::npos || rp == std::string::npos || rp <= lp) return false;
@@ -703,7 +658,7 @@ static WINAPI DWORD tt_RmStartSession(DWORD *pSessionHandle, DWORD dwSessionFlag
     std::string key_ascii;
     generate_session_key(key_w, key_ascii);
 
-    auto sess = try_shared<RmSession>();
+    auto sess = tt::try_make_shared<RmSession>();
     if (!sess) return RM_ERR_NOT_ENOUGH_MEMORY;
     sess->key.assign((const char16_t *)key_w, CCH_RM_SESSION_KEY_);
 

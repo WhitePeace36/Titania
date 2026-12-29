@@ -1747,16 +1747,9 @@ bool read_all_fd(int fd, std::vector<unsigned char> &out, size_t max_bytes)
         return false;
     size_t want = (size_t)st.st_size;
     out.resize(want);
-    size_t got = 0;
-    while (got < want) {
-        ssize_t r = read(fd, out.data() + got, want - got);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            out.clear();
-            return false;
-        }
-        if (r == 0) { out.clear(); return false; }
-        got += (size_t)r;
+    if (!tt_read_all_fd(fd, out.data(), want)) {
+        out.clear();
+        return false;
     }
     return true;
 }

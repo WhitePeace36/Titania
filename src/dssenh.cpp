@@ -16,6 +16,7 @@
 #include "com.h"
 #include "crypt_int.h"
 #include "util/guest_copy.h"
+#include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
@@ -28,32 +29,6 @@
 #include <memory>
 #include <new>
 #include <pthread.h>
-
-namespace {
-template <class U>
-struct TrySharedAlloc {
-    using value_type = U;
-    void *buf;
-    explicit TrySharedAlloc(void *b) noexcept : buf(b) {}
-    template <class V> TrySharedAlloc(const TrySharedAlloc<V> &o) noexcept : buf(o.buf) {}
-    U *allocate(size_t n) noexcept {
-        static_assert(sizeof(U) <= 64, "shared_ptr control block exceeds 64 bytes");
-        static_assert(alignof(U) <= alignof(void *), "shared_ptr control block over-aligned");
-        return n == 1 ? static_cast<U *>(buf) : nullptr;
-    }
-    void deallocate(U *p, size_t) noexcept { free(p); }
-    template <class V> bool operator==(const TrySharedAlloc<V> &o) const noexcept { return buf == o.buf; }
-    template <class V> bool operator!=(const TrySharedAlloc<V> &o) const noexcept { return buf != o.buf; }
-};
-template <class T, class... Args>
-std::shared_ptr<T> try_shared(Args &&...args) noexcept {
-    void *cb = malloc(64);
-    if (!cb) return nullptr;
-    T *p = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (!p) { free(cb); return nullptr; }
-    return std::shared_ptr<T>(p, std::default_delete<T>(), TrySharedAlloc<char>(cb));
-}
-}
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -726,7 +701,7 @@ std::shared_ptr<DssKey> import_dsa_blob(uint64_t prov_id, const BYTE *data, DWOR
     BN_free(p); BN_free(q); BN_free(g); BN_free(pub); BN_clear_free(priv);
     if (!pkey) return nullptr;
 
-    auto k = try_shared<DssKey>();
+    auto k = tt::try_make_shared<DssKey>();
     if (!k) { EVP_PKEY_free(pkey); return nullptr; }
     k->prov_id = prov_id;
     k->algid = CALG_DSS_SIGN_;
@@ -831,7 +806,7 @@ std::shared_ptr<DssKey> import_dh_priv_blob(uint64_t prov_id, const BYTE *data, 
     BN_free(p); BN_free(g); BN_free(pub); BN_clear_free(priv);
     if (!pkey) return nullptr;
 
-    auto k = try_shared<DssKey>();
+    auto k = tt::try_make_shared<DssKey>();
     if (!k) { EVP_PKEY_free(pkey); return nullptr; }
     k->prov_id = prov_id;
     k->algid = hdr.aiKeyAlg;
@@ -844,7 +819,7 @@ std::shared_ptr<DssKey> import_dh_priv_blob(uint64_t prov_id, const BYTE *data, 
 
 std::shared_ptr<DssKey> duplicate_key_obj(const DssKey &src)
 {
-    auto dst = try_shared<DssKey>();
+    auto dst = tt::try_make_shared<DssKey>();
     if (!dst) return nullptr;
     dst->prov_id = src.prov_id;
     dst->algid = src.algid;
@@ -1013,7 +988,7 @@ static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContain
         return TRUE;
     }
 
-    auto prov = try_shared<DssProv>();
+    auto prov = tt::try_make_shared<DssProv>();
     if (!prov) return fail(NTE_NO_MEMORY_);
     prov->prov_type = prov_type;
     prov->flags = dwFlags;
@@ -1200,7 +1175,7 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
     else if (alg == AT_KEYEXCHANGE_) alg = CALG_DH_SF_;
 
     DWORD req_bits = (dwFlags >> 16) & 0xFFFFu;
-    auto k = try_shared<DssKey>();
+    auto k = tt::try_make_shared<DssKey>();
     if (!k) return fail(NTE_NO_MEMORY_);
     k->prov_id = p->id;
     k->algid = alg;
@@ -1321,7 +1296,7 @@ static WINAPI BOOL tt_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hBaseD
     explicit_bzero(d1, sizeof(d1));
     explicit_bzero(d2, sizeof(d2));
 
-    auto k = try_shared<DssKey>();
+    auto k = tt::try_make_shared<DssKey>();
     if (!k) {
         if (!derived.empty()) explicit_bzero(derived.data(), derived.size());
         return fail(NTE_NO_MEMORY_);
@@ -1695,7 +1670,7 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
             return fail_ossl(NTE_FAIL_);
         }
         /* Keep full DH agreed secret so KP_ALGID can select RC4/DES/3DES_112/3DES without over-reading */
-        k = try_shared<DssKey>();
+        k = tt::try_make_shared<DssKey>();
         if (!k) {
             if (!secret.empty()) explicit_bzero(secret.data(), secret.size());
             return fail(NTE_NO_MEMORY_);
@@ -1718,7 +1693,7 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
             (hdr.aiKeyAlg == CALG_3DES_112_ && klen != 16) ||
             (hdr.aiKeyAlg == CALG_3DES_ && klen != 24))
             return fail(NTE_BAD_DATA_);
-        k = try_shared<DssKey>();
+        k = tt::try_make_shared<DssKey>();
         if (!k) return fail(NTE_NO_MEMORY_);
         k->prov_id = p->id;
         k->algid = hdr.aiKeyAlg;
@@ -2043,7 +2018,7 @@ static WINAPI BOOL tt_CPCreateHash(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hKey,
     if (dwFlags) return fail(NTE_BAD_FLAGS_);
     if (!phHash || !tt_mem_writable(phHash, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
 
-    auto h = try_shared<DssHash>();
+    auto h = tt::try_make_shared<DssHash>();
     if (!h) return fail(NTE_NO_MEMORY_);
     h->prov_id = p->id;
     h->algid = Algid;
@@ -2100,7 +2075,7 @@ static WINAPI BOOL tt_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD *p
     auto src = lookup_hash(p->id, hHash);
     if (!src) return FALSE;
 
-    auto dst = try_shared<DssHash>();
+    auto dst = tt::try_make_shared<DssHash>();
     if (!dst) return fail(NTE_NO_MEMORY_);
     {
         tt::CallLock hlk(&src->mtx);

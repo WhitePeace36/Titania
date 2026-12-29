@@ -11,6 +11,7 @@
 #include "util/ascii.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
+#include "util/open_eintr.h"
 #include "util/time64.h"
 #include "util/try_alloc.h"
 #include <dirent.h>
@@ -949,12 +950,6 @@ std::string host_path(std::vector<std::string> &parts, bool *is_dir)
     }
     return p;
 }
-static int open_eintr(const char *path, int flags, mode_t mode = 0)
-{
-    int fd;
-    do { fd = open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
-    return fd;
-}
 /* a regular file, not through a symlink (H5; a FIFO would block) */
 static bool read_all(const std::string &p, std::vector<uint8_t> *out)
 {
@@ -1123,7 +1118,7 @@ bool save_state(const std::string &path, const TaskState &s)
     std::string d = std::string(b) + "sd=" + s.sd + "\n" + (s.hash.empty() ? "" : "hash=" + s.hash + "\n") + (s.hash_prev.empty() ? "" : "hashprev=" + s.hash_prev + "\n");
     return write_atomic(state_dir("state") + "/" + key(path), d.data(), d.size());
 }
-StateLock::StateLock() : fd(open_eintr((state_dir("state") + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600))
+StateLock::StateLock() : fd(tt_open_eintr((state_dir("state") + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600))
 {
     if (fd >= 0 && tt_flock_lock_ns_for(fd, LOCK_EX, 1000) != 0) { close(fd); fd = -1; }
 }
@@ -1220,7 +1215,7 @@ void update_armed(void)
     bool armed = false;
     for (auto &t : all) { if (!armed && watched_trigger(t.second)) armed = true; node_unref(t.second); }
     std::string f = state_dir(nullptr) + "/armed";
-    if (armed) { int fd = open_eintr(f.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644); if (fd >= 0) close(fd); }
+    if (armed) { int fd = tt_open_eintr(f.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644); if (fd >= 0) close(fd); }
     else unlink(f.c_str());
 }
 

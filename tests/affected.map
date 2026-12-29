@@ -20687,3 +20687,21 @@ tests/test_h32_unify_p1p2_1440.c      ^test_h32_unify_p1p2_1440\b
 src/kernel32_heap.cpp                 ^test_h32_heap_lock_1440\b
 src/file_lock.cpp                     ^test_h32_heap_lock_1440\b
 tests/test_h32_heap_lock_1440.c       ^test_h32_heap_lock_1440\b
+
+# test_h32_unify_fd_sh_1440: Bug Hunt 32 Code Unification (open_eintr/ftruncate_eintr, fd_io, fd_pass, try_shared)
+src/util/open_eintr.h                 ^test_h32_unify_fd_sh_1440\b
+src/builtin_programs.cpp              ^test_h32_unify_fd_sh_1440\b
+src/shobj.cpp                         ^test_h32_unify_fd_sh_1440\b
+src/spawn.cpp                         ^test_h32_unify_fd_sh_1440\b
+src/avifil32.cpp                      ^test_h32_unify_fd_sh_1440\b
+src/skeleton.cpp                      ^test_h32_unify_fd_sh_1440\b
+src/taskschd_model.cpp                ^test_h32_unify_fd_sh_1440\b
+src/crypt_msg.cpp                     ^test_h32_unify_fd_sh_1440\b
+src/wininet.cpp                       ^test_h32_unify_fd_sh_1440\b
+src/rstrtmgr.cpp                      ^test_h32_unify_fd_sh_1440\b
+src/cfb.cpp                           ^test_h32_unify_fd_sh_1440\b
+src/cmd_exe.cpp                       ^test_h32_unify_fd_sh_1440\b
+src/dssenh.cpp                        ^test_h32_unify_fd_sh_1440\b
+src/mm_drivers.cpp                    ^test_h32_unify_fd_sh_1440\b
+src/p4_doc_satellites.cpp             ^test_h32_unify_fd_sh_1440\b
+tests/test_h32_unify_fd_sh_1440.c     ^test_h32_unify_fd_sh_1440\b
