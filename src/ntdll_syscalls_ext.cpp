@@ -333,7 +333,7 @@ void PortChannel::queue(PortMsg &&m)
     if (has_completion_list)
         tt_alpc_cl_enqueue(this, &m.hdr, sizeof(m.hdr), m.payload.data(), m.payload.size(), mid);
     inbox.push_back(std::move(m));
-    pthread_cond_signal(&cv);
+    pthread_cond_broadcast(&cv);
     if (iocp_obj) tt_iocp_post(iocp_obj, (ULONG_PTR)iocp_key, (void *)(ULONG_PTR)mid, 0, 0);
 }
 

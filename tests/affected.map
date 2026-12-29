@@ -22343,3 +22343,6 @@ src/crt_c99.cpp                       ^test_h35_p1_heap_crt_gdip_1440\b
 src/gdiplus.cpp                       ^test_h35_p1_heap_crt_gdip_1440\b
 src/gdiplus.h                         ^test_h35_p1_heap_crt_gdip_1440\b
 tests/test_h35_p1_heap_crt_gdip_1440.c ^test_h35_p1_heap_crt_gdip_1440\b
+src/ntdll_obj.cpp                     ^test_h35_p1_nt_obj_2_1440\b
+src/ntdll_syscalls_ext.cpp            ^test_h35_p1_nt_obj_2_1440\b
+tests/test_h35_p1_nt_obj_2_1440.c     ^test_h35_p1_nt_obj_2_1440\b
