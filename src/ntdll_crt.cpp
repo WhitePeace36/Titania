@@ -10,9 +10,12 @@
  *           tolower toupper _stricmp _strcmpi _strnicmp _memicmp _strlwr _strupr _strlwr_s _strupr_s
  */
 #include "titania.h"
+#include "crt_o.h"
 #include "util/endian.h"
+#include "util/keep_errno.h"
 #include "util/leaf.h"
 #include "util/page_scan.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 #include <stdint.h>
 #include <string.h>
@@ -245,18 +248,54 @@ static CDECL TT_NOSP int tt__wcsset_s(WCHAR *s, size_t size, WCHAR c)
 
 typedef int (CDECL *vsscanf_common_fn)(uint64_t, const char *, size_t, const char *, void *, const void *);
 typedef int (CDECL *vswscanf_common_fn)(uint64_t, const WCHAR *, size_t, const WCHAR *, void *, const void *);
+typedef void *(CDECL *set_tl_iph_fn)(void *);
 static constexpr uint64_t NT_SCANF_SECURECRT = 1;
 static constexpr uint64_t NT_SCANF_LEGACY_WIDE = 2;
 static constexpr uint64_t NT_SCANF_MSVCRT = 1ull << 40;
+static constexpr uint64_t NT_SCANF_NO_FLOAT = 1ull << 41;
+
+static set_tl_iph_fn crt_set_tl_iph(void)
+{
+    static void *s_fn;
+    return (set_tl_iph_fn)tt_cached_builtin(&s_fn, "msvcrt", "_set_thread_local_invalid_parameter_handler");
+}
+static void restore_tl_iph(void *prev)
+{
+    if (auto fn = crt_set_tl_iph()) fn(prev);
+}
+
+/* Win11 ntdll's *_s scanf exports never invoke msvcrt/UCRT invalid-parameter handlers or mutate CRT errno. */
+struct NtScanfGuard {
+    tt_crt_o_pause o_pause;
+    tt::KeepErrno keep_errno;
+    void *prev_iph;
+    tt::UnwindUndo undo_iph;
+    __attribute__((always_inline)) NtScanfGuard()
+        : prev_iph(nullptr),
+          undo_iph([this]() {
+              auto fn = crt_set_tl_iph();
+              prev_iph = fn ? fn((void *)(uintptr_t)1) : nullptr;
+              return prev_iph;
+          }, restore_tl_iph)
+    {}
+    __attribute__((always_inline)) ~NtScanfGuard()
+    {
+        undo_iph.end();
+        restore_tl_iph(prev_iph);
+    }
+    NtScanfGuard(const NtScanfGuard &) = delete;
+    NtScanfGuard &operator=(const NtScanfGuard &) = delete;
+};
 
 static CDECL int tt_sscanf_s(const char *s, const char *fmt, ...)
 {
     static void *s_fn;
     auto fn = (vsscanf_common_fn)tt_cached_builtin(&s_fn, "msvcrt", "__stdio_common_vsscanf");
     if (!fn || !s || !fmt) return -1;
+    NtScanfGuard guard;
     tt_va_list ap;
     tt_va_start(ap, fmt);
-    int r = fn(NT_SCANF_SECURECRT | NT_SCANF_MSVCRT, s, (size_t)-1, fmt, nullptr, (const void *)ap);
+    int r = fn(NT_SCANF_SECURECRT | NT_SCANF_MSVCRT | NT_SCANF_NO_FLOAT, s, (size_t)-1, fmt, nullptr, (const void *)ap);
     tt_va_end(ap);
     return r;
 }
@@ -266,9 +305,10 @@ static CDECL int tt__snscanf_s(const char *s, size_t n, const char *fmt, ...)
     static void *s_fn;
     auto fn = (vsscanf_common_fn)tt_cached_builtin(&s_fn, "msvcrt", "__stdio_common_vsscanf");
     if (!fn || !s || !fmt) return -1;
+    NtScanfGuard guard;
     tt_va_list ap;
     tt_va_start(ap, fmt);
-    int r = fn(NT_SCANF_SECURECRT | NT_SCANF_MSVCRT, s, n, fmt, nullptr, (const void *)ap);
+    int r = fn(NT_SCANF_SECURECRT | NT_SCANF_MSVCRT | NT_SCANF_NO_FLOAT, s, n, fmt, nullptr, (const void *)ap);
     tt_va_end(ap);
     return r;
 }
@@ -278,9 +318,10 @@ static CDECL int tt_swscanf_s(const WCHAR *s, const WCHAR *fmt, ...)
     static void *s_fn;
     auto fn = (vswscanf_common_fn)tt_cached_builtin(&s_fn, "msvcrt", "__stdio_common_vswscanf");
     if (!fn || !s || !fmt) return -1;
+    NtScanfGuard guard;
     tt_va_list ap;
     tt_va_start(ap, fmt);
-    int r = fn(NT_SCANF_LEGACY_WIDE | NT_SCANF_SECURECRT | NT_SCANF_MSVCRT, s, (size_t)-1, fmt, nullptr, (const void *)ap);
+    int r = fn(NT_SCANF_LEGACY_WIDE | NT_SCANF_SECURECRT | NT_SCANF_MSVCRT | NT_SCANF_NO_FLOAT, s, (size_t)-1, fmt, nullptr, (const void *)ap);
     tt_va_end(ap);
     return r;
 }
@@ -290,9 +331,10 @@ static CDECL int tt__snwscanf_s(const WCHAR *s, size_t n, const WCHAR *fmt, ...)
     static void *s_fn;
     auto fn = (vswscanf_common_fn)tt_cached_builtin(&s_fn, "msvcrt", "__stdio_common_vswscanf");
     if (!fn || !s || !fmt) return -1;
+    NtScanfGuard guard;
     tt_va_list ap;
     tt_va_start(ap, fmt);
-    int r = fn(NT_SCANF_LEGACY_WIDE | NT_SCANF_SECURECRT | NT_SCANF_MSVCRT, s, n, fmt, nullptr, (const void *)ap);
+    int r = fn(NT_SCANF_LEGACY_WIDE | NT_SCANF_SECURECRT | NT_SCANF_MSVCRT | NT_SCANF_NO_FLOAT, s, n, fmt, nullptr, (const void *)ap);
     tt_va_end(ap);
     return r;
 }

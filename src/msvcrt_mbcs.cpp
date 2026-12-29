@@ -18,7 +18,7 @@
 #include "util/measured_copy.h"
 
 namespace {
-constexpr int EINVAL_ = 22, ERANGE_ = 34, EILSEQ_ = 42;
+constexpr int ENOMEM_ = 12, EINVAL_ = 22, ERANGE_ = 34, EILSEQ_ = 42;
 constexpr unsigned char M_MS = 0x01, M_MP = 0x02, M_M1 = 0x04, M_M2 = 0x08, M_SBUP = 0x10, M_SBLOW = 0x20;
 constexpr int MBC_SINGLE = 0, MBC_LEAD = 1, MBC_TRAIL = 2, MBC_ILLEGAL = -1;
 
@@ -36,19 +36,52 @@ extern "C" void tt_crt_invalid_parameter(void);
 /* the table and the page; index 0 of _mbctype is for EOF */
 extern "C" { unsigned char tt_crt_mbctype[257]; unsigned char tt_crt_mbcasemap[256]; }
 namespace {
-int mb_cp;            /* the multibyte code page */
-bool mb_dbcs;         /* it has lead bytes */
+/* Immutable per-codepage snapshot published via atomic release/acquire so lockless readers
+ * never observe torn tables or mismatched cp/dbcs flags against concurrent _setmbcp(). */
+struct mb_snapshot {
+    unsigned char mbctype[257];
+    unsigned char mbcasemap[256];
+    int cp;
+    bool dbcs;
+    mb_snapshot *next_cached;
+
+    unsigned char ctype(unsigned c) const { return mbctype[(c & 0xff) + 1]; }
+    bool lead(unsigned c) const { return (ctype(c) & M_M1) != 0; }
+    bool trail(unsigned c) const { return (ctype(c) & M_M2) != 0; }
+    bool is932() const { return cp == 932; }
+};
+const mb_snapshot mb_initial = {};
+const mb_snapshot *mb_state = &mb_initial;
+mb_snapshot *mb_cache = nullptr;
 pthread_mutex_t mb_lock = PTHREAD_MUTEX_INITIALIZER;
 template <crt_dll D = CRT_SHARED> void *fail_null(int e) { crt_refuse<D>(e); return nullptr; }
 
-unsigned char ctype(unsigned c) { return tt_crt_mbctype[(c & 0xff) + 1]; }
-bool lead(unsigned c) { return ctype(c) & M_M1; }
-bool trail(unsigned c) { return ctype(c) & M_M2; }
+const mb_snapshot *mb_cur(void) { return __atomic_load_n(&mb_state, __ATOMIC_ACQUIRE); }
+mb_snapshot *find_cached_locked(int cp)
+{
+    for (mb_snapshot *p = mb_cache; p; p = p->next_cached)
+        if (p->cp == cp) return p;
+    return nullptr;
+}
 
 /* the code page's table: lead/trail ranges, and single-byte case for Latin-1 pages */
 bool build_table(int cp)
 {
-    unsigned char t[257] = {}, cm[256] = {};
+    pthread_mutex_lock(&mb_lock);
+    if (mb_snapshot *s = find_cached_locked(cp)) {
+        if (mb_state != s) {
+            memcpy(tt_crt_mbctype, s->mbctype, sizeof tt_crt_mbctype);
+            memcpy(tt_crt_mbcasemap, s->mbcasemap, sizeof tt_crt_mbcasemap);
+            __atomic_store_n(&mb_state, s, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&mb_lock);
+        return true;
+    }
+    pthread_mutex_unlock(&mb_lock);
+
+    mb_snapshot *fresh = (mb_snapshot *)calloc(1, sizeof *fresh);
+    if (!fresh) return false;
+    unsigned char *t = fresh->mbctype, *cm = fresh->mbcasemap;
     const dbcs_t *d = nullptr;
     for (auto &p : dbcs_pages) if (p.cp == cp) d = &p;
     if (d) {
@@ -71,12 +104,26 @@ bool build_table(int cp)
         for (int c = 0xA1; c <= 0xA5; c++) t[c + 1] |= M_MP;   /* half-width kana punctuation */
         for (int c = 0xA6; c <= 0xDF; c++) t[c + 1] |= M_MS;   /* half-width katakana */
     }
+    fresh->cp = cp;
+    fresh->dbcs = d != nullptr;
+
+    mb_snapshot *discard = nullptr;
     pthread_mutex_lock(&mb_lock);
-    memcpy(tt_crt_mbctype, t, sizeof t);
-    memcpy(tt_crt_mbcasemap, cm, sizeof cm);
-    mb_cp = cp;
-    mb_dbcs = d != nullptr;
+    mb_snapshot *s = find_cached_locked(cp);
+    if (s) {
+        discard = fresh;
+    } else {
+        fresh->next_cached = mb_cache;
+        mb_cache = fresh;
+        s = fresh;
+    }
+    if (mb_state != s) {
+        memcpy(tt_crt_mbctype, s->mbctype, sizeof tt_crt_mbctype);
+        memcpy(tt_crt_mbcasemap, s->mbcasemap, sizeof tt_crt_mbcasemap);
+        __atomic_store_n(&mb_state, s, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&mb_lock);
+    if (discard) free(discard);
     return true;
 }
 UINT acp(void) { static UINT (WINAPI *f)(void) = (UINT (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetACP"); return f(); }
@@ -115,20 +162,20 @@ static CDECL int tt__setmbcp(int cp)
     default:
         if (cp < 0 || !valid_cp((UINT)cp)) { bool known = false; for (auto &p : dbcs_pages) if (p.cp == cp) known = true; if (!known) { errno = EINVAL_; return -1; } }
     }
-    build_table(cp);
+    if (!build_table(cp)) { errno = ENOMEM_; return -1; }
     return 0;
 }
-static CDECL int tt__getmbcp(void) { return mb_cp; }
+static CDECL int tt__getmbcp(void) { return mb_cur()->cp; }
 static CDECL unsigned char *tt___p__mbctype(void) { return tt_crt_mbctype; }
 static CDECL unsigned char *tt___p__mbcasemap(void) { return tt_crt_mbcasemap; }
 
 /* ---- byte classes */
-static CDECL int tt__ismbblead(unsigned c) { return lead(c) ? 1 : 0; }
-extern "C" bool tt_crt_mb_lead(unsigned char c) { return lead(c); }
-static CDECL int tt__ismbbtrail(unsigned c) { return trail(c) ? 1 : 0; }
+static CDECL int tt__ismbblead(unsigned c) { return mb_cur()->lead(c) ? 1 : 0; }
+extern "C" bool tt_crt_mb_lead(unsigned char c) { return mb_cur()->lead(c); }
+static CDECL int tt__ismbbtrail(unsigned c) { return mb_cur()->trail(c) ? 1 : 0; }
 static CDECL int tt__ismbblead_l(unsigned c, void *) { return tt__ismbblead(c); }
 static CDECL int tt__ismbbtrail_l(unsigned c, void *) { return tt__ismbbtrail(c); }
-static CDECL int tt__ismbbkana(unsigned c) { return mb_cp == 932 && (ctype(c) & (M_MS | M_MP)) ? 1 : 0; }
+static CDECL int tt__ismbbkana(unsigned c) { const mb_snapshot *mb = mb_cur(); return mb->is932() && (mb->ctype(c) & (M_MS | M_MP)) ? 1 : 0; }
 static CDECL int tt__ismbbkana_l(unsigned c, void *) { return tt__ismbbkana(c); }
 /* isleadbyte follows the locale's LC_CTYPE code page (DBCS lead byte -> _LEADBYTE = 0x8000);
  * accept signed char values (-128..255) except EOF (-1), matching Windows UCRT/Wine */
@@ -139,19 +186,26 @@ template <bool U = false> static CDECL int tt__isleadbyte_l(int c, void *loc)
     return tt_crt_cp_lead(cp, (unsigned char)c) ? 0x8000 : 0;
 }
 template <bool U = false> static CDECL int tt_isleadbyte(int c) { return tt__isleadbyte_l<U>(c, nullptr); }
+namespace {
+int ismbslead_with(const mb_snapshot *mb, const unsigned char *str, const unsigned char *cur)
+{
+    if (!mb->dbcs) return 0;
+    for (const unsigned char *p = str; p <= cur && *p; p++) { if (mb->lead(*p)) { if (p == cur) return -1; if (!*++p) break; } }
+    return 0;
+}
+}
 /* _ismbslead/_ismbstrail: is *cur a lead (trail) byte, scanning from str */
 static CDECL int tt__ismbslead(const unsigned char *str, const unsigned char *cur)
 {
     if (!str || !cur) { fail_null(EINVAL_); return 0; }
-    if (!mb_dbcs) return 0;
-    for (const unsigned char *p = str; p <= cur && *p; p++) { if (lead(*p)) { if (p == cur) return -1; if (!*++p) break; } }
-    return 0;
+    return ismbslead_with(mb_cur(), str, cur);
 }
 static CDECL int tt__ismbstrail(const unsigned char *str, const unsigned char *cur)
 {
     if (!str || !cur) { fail_null(EINVAL_); return 0; }
-    if (!mb_dbcs) return 0;
-    for (const unsigned char *p = str; p < cur && *p; p++) { if (lead(*p)) { if (!*++p) break; if (p == cur) return -1; } }
+    const mb_snapshot *mb = mb_cur();
+    if (!mb->dbcs) return 0;
+    for (const unsigned char *p = str; p < cur && *p; p++) { if (mb->lead(*p)) { if (!*++p) break; if (p == cur) return -1; } }
     return 0;
 }
 static CDECL int tt__ismbslead_l(const unsigned char *s, const unsigned char *c, void *) { return tt__ismbslead(s, c); }
@@ -161,8 +215,9 @@ static CDECL int tt__ismbstrail_l(const unsigned char *s, const unsigned char *c
  * single character, also the ones the locale does not print) */
 static CDECL int tt__mbbtype(unsigned char c, int type)
 {
-    if (type == 1) return trail(c) ? MBC_TRAIL : MBC_ILLEGAL;
-    if (lead(c)) return MBC_LEAD;
+    const mb_snapshot *mb = mb_cur();
+    if (type == 1) return mb->trail(c) ? MBC_TRAIL : MBC_ILLEGAL;
+    if (mb->lead(c)) return MBC_LEAD;
     static int (CDECL *crt_isprint)(int);
     if (!crt_isprint) crt_isprint = (int (CDECL *)(int))tt_builtin_lookup("msvcrt", "isprint");
     return crt_isprint(c) ? MBC_SINGLE : MBC_ILLEGAL;
@@ -172,10 +227,11 @@ static CDECL int tt__mbbtype_l(unsigned char c, int type, void *) { return tt__m
 static CDECL int tt__mbsbtype(const unsigned char *str, size_t n)
 {
     if (!str) { fail_null(EINVAL_); return MBC_ILLEGAL; }
+    const mb_snapshot *mb = mb_cur();
     int t = MBC_SINGLE;
     for (size_t k = 0; k <= n; k++) {
         if (!str[k]) return MBC_ILLEGAL;
-        t = (t == MBC_LEAD) ? (trail(str[k]) ? MBC_TRAIL : MBC_ILLEGAL) : (lead(str[k]) ? MBC_LEAD : MBC_SINGLE);
+        t = (t == MBC_LEAD) ? (mb->trail(str[k]) ? MBC_TRAIL : MBC_ILLEGAL) : (mb->lead(str[k]) ? MBC_LEAD : MBC_SINGLE);
         if (t == MBC_ILLEGAL && k < n) t = MBC_SINGLE;
     }
     return t;
@@ -184,17 +240,17 @@ static CDECL int tt__mbsbtype_l(const unsigned char *s, size_t n, void *) { retu
 
 /* ---- characters */
 namespace {
-unsigned next(const unsigned char *s, size_t *len)
+unsigned next(const mb_snapshot *mb, const unsigned char *s, size_t *len)
 {
-    if (lead(s[0]) && s[1]) { *len = 2; return (unsigned)s[0] << 8 | s[1]; }
+    if (mb->lead(s[0]) && s[1]) { *len = 2; return (unsigned)s[0] << 8 | s[1]; }
     *len = 1;
     return s[0];
 }
 /* the 932 conversions between full-width and ASCII, hiragana and katakana, upper and lower case */
-unsigned dbcs_case(unsigned c, bool upper)
+unsigned dbcs_case(const mb_snapshot *mb, unsigned c, bool upper)
 {
-    if (!mb_dbcs || c <= 0xff || c > 0xffff) return c;
-    if (mb_cp == 932) {
+    if (!mb->dbcs || c <= 0xff || c > 0xffff) return c;
+    if (mb->is932()) {
         if (!upper) {
             if (c >= 0x8260 && c <= 0x8279) return c + 0x21;   /* Ａ..Ｚ -> ａ..ｚ */
             if (c >= 0x839F && c <= 0x83B6) return c + 0x20;   /* Greek */
@@ -208,25 +264,26 @@ unsigned dbcs_case(unsigned c, bool upper)
     }
     char in[2] = { (char)(c >> 8), (char)c }, out[4];
     WCHAR w = 0, w2 = 0;
-    if (tt_mb_to_utf16((UINT)mb_cp, in, 2, &w, 1) != 1) return c;
+    if (tt_mb_to_utf16((UINT)mb->cp, in, 2, &w, 1) != 1) return c;
     tt_nls_case(nullptr, upper, &w, 1, &w2, 1);
     if (w2 == w) return c;
-    if (tt_utf16_to_mb((UINT)mb_cp, &w2, 1, out, sizeof out) == 2)
+    if (tt_utf16_to_mb((UINT)mb->cp, &w2, 1, out, sizeof out) == 2)
         return ((unsigned)(unsigned char)out[0] << 8) | (unsigned char)out[1];
     return c;
 }
-unsigned to_lower(unsigned c) { if (c < 0x100) return (ctype(c) & M_SBUP) ? tt_crt_mbcasemap[c] : c; return dbcs_case(c, false); }
-unsigned to_upper(unsigned c) { if (c < 0x100) return (ctype(c) & M_SBLOW) ? tt_crt_mbcasemap[c] : c; return dbcs_case(c, true); }
+unsigned to_lower(const mb_snapshot *mb, unsigned c) { if (c < 0x100) return (mb->ctype(c) & M_SBUP) ? mb->mbcasemap[c] : c; return dbcs_case(mb, c, false); }
+unsigned to_upper(const mb_snapshot *mb, unsigned c) { if (c < 0x100) return (mb->ctype(c) & M_SBLOW) ? mb->mbcasemap[c] : c; return dbcs_case(mb, c, true); }
 size_t put_char(unsigned char *d, unsigned c) { if (c > 0xff) { d[0] = (unsigned char)(c >> 8); d[1] = (unsigned char)c; return 2; } d[0] = (unsigned char)c; return 1; }
 }
-static CDECL unsigned tt__mbctolower(unsigned c) { return to_lower(c); }
-static CDECL unsigned tt__mbctoupper(unsigned c) { return to_upper(c); }
+static CDECL unsigned tt__mbctolower(unsigned c) { return to_lower(mb_cur(), c); }
+static CDECL unsigned tt__mbctoupper(unsigned c) { return to_upper(mb_cur(), c); }
 static CDECL unsigned tt__mbctolower_l(unsigned c, void *) { return tt__mbctolower(c); }
 static CDECL unsigned tt__mbctoupper_l(unsigned c, void *) { return tt__mbctoupper(c); }
 static CDECL unsigned char *tt__mbsinc(const unsigned char *p)
 {
     if (!p) return (unsigned char *)fail_null(EINVAL_);
-    if (lead(*p++) && *p) p++;   /* a lead byte before the terminator does not take it along */
+    const mb_snapshot *mb = mb_cur();
+    if (mb->lead(*p++) && *p) p++;   /* a lead byte before the terminator does not take it along */
     return (unsigned char *)p;
 }
 static CDECL unsigned char *tt__mbsinc_l(const unsigned char *p, void *) { return tt__mbsinc(p); }
@@ -244,9 +301,10 @@ static CDECL unsigned char *tt__mbsdec(const unsigned char *start, const unsigne
 {
     if (!start || !cur) return (unsigned char *)fail_null(EINVAL_);
     if (start >= cur) return nullptr;
-    if (!mb_dbcs) return (unsigned char *)cur - 1;
+    const mb_snapshot *mb = mb_cur();
+    if (!mb->dbcs) return (unsigned char *)cur - 1;
     const unsigned char *p = cur - 1;
-    while (--p >= start && lead(*p)) {}
+    while (--p >= start && mb->lead(*p)) {}
     return (unsigned char *)(cur - 1 - ((cur - p) & 1));
 }
 static CDECL unsigned char *tt__mbsdec_l(const unsigned char *s, const unsigned char *c, void *) { return tt__mbsdec(s, c); }
@@ -254,16 +312,16 @@ static CDECL unsigned tt__mbsnextc(const unsigned char *p)
 {
     if (!p) { fail_null(EINVAL_); return 0; }
     size_t l;
-    return next(p, &l);
+    return next(mb_cur(), p, &l);
 }
 static CDECL unsigned tt__mbsnextc_l(const unsigned char *p, void *) { return tt__mbsnextc(p); }
-static CDECL size_t tt__mbclen(const unsigned char *p) { if (!p) { fail_null(EINVAL_); return 0; } return lead(p[0]) && p[1] ? 2 : 1; }
+static CDECL size_t tt__mbclen(const unsigned char *p) { if (!p) { fail_null(EINVAL_); return 0; } return mb_cur()->lead(p[0]) && p[1] ? 2 : 1; }
 static CDECL size_t tt__mbclen_l(const unsigned char *p, void *) { return tt__mbclen(p); }
 static CDECL void tt__mbccpy(unsigned char *d, const unsigned char *s)
 {
     if (!d || !s) { fail_null(EINVAL_); return; }
     d[0] = s[0];
-    if (lead(s[0]) && s[1]) d[1] = s[1];
+    if (mb_cur()->lead(s[0]) && s[1]) d[1] = s[1];
 }
 static CDECL void tt__mbccpy_l(unsigned char *d, const unsigned char *s, void *) { tt__mbccpy(d, s); }
 static CDECL int tt__mbccpy_s(unsigned char *d, size_t n, int *copied, const unsigned char *s)
@@ -271,7 +329,7 @@ static CDECL int tt__mbccpy_s(unsigned char *d, size_t n, int *copied, const uns
     if (copied) *copied = 0;
     if (!d || !n) { fail_null(EINVAL_); return EINVAL_; }
     if (!s) { *d = 0; fail_null(EINVAL_); return EINVAL_; }
-    if (lead(s[0])) {
+    if (mb_cur()->lead(s[0])) {
         if (n < 2) { *d = 0; fail_null(ERANGE_); return ERANGE_; }
         if (!s[1]) { *d = 0; if (copied) *copied = 1; errno = EILSEQ_; return EILSEQ_; }   /* a lead byte without its trail */
         d[0] = s[0]; d[1] = s[1];
@@ -285,8 +343,9 @@ static CDECL int tt__mbccpy_s_l(unsigned char *d, size_t n, int *c, const unsign
 static CDECL size_t tt__mbslen(const unsigned char *s)
 {
     if (!s) { fail_null(EINVAL_); return (size_t)-1; }
+    const mb_snapshot *mb = mb_cur();
     size_t n = 0;
-    for (; *s; n++, s++) if (lead(*s) && !*++s) break;
+    for (; *s; n++, s++) if (mb->lead(*s) && !*++s) break;
     return n;
 }
 static CDECL size_t tt__mbslen_l(const unsigned char *s, void *) { return tt__mbslen(s); }
@@ -302,17 +361,19 @@ static CDECL size_t tt__mbsnlen_l(const unsigned char *s, size_t m, void *) { re
 static CDECL size_t tt__mbsnbcnt(const unsigned char *s, size_t n)
 {
     if (!s) { fail_null(EINVAL_); return 0; }
+    const mb_snapshot *mb = mb_cur();
     const unsigned char *p = s;
-    while (n-- && *p) { if (lead(*p)) { if (!p[1]) break; p += 2; } else p++; }
+    while (n-- && *p) { if (mb->lead(*p)) { if (!p[1]) break; p += 2; } else p++; }
     return (size_t)(p - s);
 }
 static CDECL size_t tt__mbsnbcnt_l(const unsigned char *s, size_t n, void *) { return tt__mbsnbcnt(s, n); }
 static CDECL size_t tt__mbsnccnt(const unsigned char *s, size_t n)
 {
     if (!s) { fail_null(EINVAL_); return 0; }
+    const mb_snapshot *mb = mb_cur();
     size_t c = 0, k = 0;
     while (k < n && s[k]) {
-        if (lead(s[k])) { if (k + 1 >= n || !s[k + 1]) break; k += 2; } else k++;
+        if (mb->lead(s[k])) { if (k + 1 >= n || !s[k + 1]) break; k += 2; } else k++;
         c++;
     }
     return c;
@@ -323,23 +384,24 @@ static CDECL size_t tt__mbsnccnt_l(const unsigned char *s, size_t n, void *) { r
 namespace {
 constexpr int NLSCMPERROR = 0x7fffffff;
 /* a double-byte character the code page maps (ucrt's case-blind compares fail on one it does not, via LCMapStringA) */
-bool dbcs_valid(const unsigned char *p)
+bool dbcs_valid(const mb_snapshot *mb, const unsigned char *p)
 {
-    const cp_table *t = tt_cp_find((unsigned)mb_cp);
+    const cp_table *t = tt_cp_find((unsigned)mb->cp);
     WCHAR w;
     return !t || tt_cp_mbstowcs(t, 8 /* MB_ERR_INVALID_CHARS */, (const char *)p, 2, &w, 1) == 1;
 }
 /* a lead byte before the terminator ends the string, as the terminator does */
 int cmp_n(const unsigned char *a, const unsigned char *b, size_t n, bool icase, bool bytes)
 {
+    const mb_snapshot *mb = mb_cur();
     while (n) {
         size_t la, lb;
-        unsigned ca = next(a, &la), cb = next(b, &lb);
+        unsigned ca = next(mb, a, &la), cb = next(mb, b, &lb);
         if (bytes && (la > n || lb > n)) { ca = *a; cb = *b; la = lb = 1; }   /* a character the count cuts: its first byte */
-        if (lead(*a) && !a[1]) ca = 0;
-        if (lead(*b) && !b[1]) cb = 0;
-        if (icase && ((la == 2 && !dbcs_valid(a)) || (lb == 2 && !dbcs_valid(b)))) { errno = EINVAL_; return NLSCMPERROR; }
-        if (icase) { ca = to_lower(ca); cb = to_lower(cb); }
+        if (mb->lead(*a) && !a[1]) ca = 0;
+        if (mb->lead(*b) && !b[1]) cb = 0;
+        if (icase && ((la == 2 && !dbcs_valid(mb, a)) || (lb == 2 && !dbcs_valid(mb, b)))) { errno = EINVAL_; return NLSCMPERROR; }
+        if (icase) { ca = to_lower(mb, ca); cb = to_lower(mb, cb); }
         if (ca != cb) return ca < cb ? -1 : 1;
         if (!ca) return 0;
         a += la; b += lb;
@@ -378,10 +440,11 @@ static CDECL int tt__mbsicoll_l(const unsigned char *a, const unsigned char *b, 
 static CDECL unsigned char *tt__mbschr(const unsigned char *s, unsigned c)
 {
     if (!s) return (unsigned char *)fail_null(EINVAL_);
+    const mb_snapshot *mb = mb_cur();
     for (;;) {
         size_t l;
-        unsigned ch = next(s, &l);
-        if (l == 1 && lead(ch)) return nullptr;   /* a lead byte before the terminator: not found */
+        unsigned ch = next(mb, s, &l);
+        if (l == 1 && mb->lead(ch)) return nullptr;   /* a lead byte before the terminator: not found */
         if (ch == c) return (unsigned char *)s;
         if (!ch) return nullptr;
         s += l;
@@ -391,11 +454,12 @@ static CDECL unsigned char *tt__mbschr_l(const unsigned char *s, unsigned c, voi
 static CDECL unsigned char *tt__mbsrchr(const unsigned char *s, unsigned c)
 {
     if (!s) return (unsigned char *)fail_null(EINVAL_);
+    const mb_snapshot *mb = mb_cur();
     const unsigned char *found = nullptr;
     for (;;) {
         size_t l;
-        unsigned ch = next(s, &l);
-        if (l == 1 && lead(ch)) return (unsigned char *)(found ? found : s + 1);   /* a lead byte before the terminator: the terminator */
+        unsigned ch = next(mb, s, &l);
+        if (l == 1 && mb->lead(ch)) return (unsigned char *)(found ? found : s + 1);   /* a lead byte before the terminator: the terminator */
         if (ch == c) found = s;
         if (!ch) return (unsigned char *)found;
         s += l;
@@ -405,9 +469,10 @@ static CDECL unsigned char *tt__mbsrchr_l(const unsigned char *s, unsigned c, vo
 static CDECL unsigned char *tt__mbsstr(const unsigned char *s, const unsigned char *sub)
 {
     if (!s || !sub) return (unsigned char *)fail_null(EINVAL_);
+    const mb_snapshot *mb = mb_cur();
     size_t n = strlen((const char *)sub);
     if (!n) return (unsigned char *)s;
-    for (; *s; s += (lead(*s) && s[1]) ? 2 : 1)
+    for (; *s; s += (mb->lead(*s) && s[1]) ? 2 : 1)
         if (!strncmp((const char *)s, (const char *)sub, n)) return (unsigned char *)s;
     return nullptr;
 }
@@ -418,10 +483,11 @@ static CDECL unsigned char *tt__mbsstr_l(const unsigned char *s, const unsigned 
 static CDECL size_t tt__mbsspn(const unsigned char *s, const unsigned char *set)
 {
     if (!s || !set) { fail_null(EINVAL_); return 0; }
+    const mb_snapshot *mb = mb_cur();
     const unsigned char *p, *q;
     for (p = s; *p; p++) {
         for (q = set; *q; q++) {
-            if (lead(*q)) {
+            if (mb->lead(*q)) {
                 if (!q[1]) break;
                 if (p[0] == q[0] && p[1] == q[1]) { p++; break; }
                 q++;
@@ -434,16 +500,17 @@ static CDECL size_t tt__mbsspn(const unsigned char *s, const unsigned char *set)
 static CDECL size_t tt__mbscspn(const unsigned char *s, const unsigned char *set)
 {
     if (!s || !set) { fail_null(EINVAL_); return 0; }
+    const mb_snapshot *mb = mb_cur();
     const unsigned char *p, *q;
     for (p = s; *p; p++) {
         for (q = set; *q; q++) {
-            if (lead(*q)) {
+            if (mb->lead(*q)) {
                 if (!q[1]) return 0;
                 if (p[0] == q[0] && p[1] == q[1]) return (size_t)(p - s);
                 q++;
             } else if (p[0] == q[0]) return (size_t)(p - s);
         }
-        if (lead(*p) && !*++p) break;
+        if (mb->lead(*p) && !*++p) break;
     }
     return (size_t)(p - s);
 }
@@ -456,28 +523,29 @@ static CDECL unsigned char *tt__mbsspnp(const unsigned char *s, const unsigned c
 static CDECL unsigned char *tt__mbspbrk(const unsigned char *s, const unsigned char *set)
 {
     if (!s || !set) return (unsigned char *)fail_null(EINVAL_);
+    const mb_snapshot *mb = mb_cur();
     /* as msvcrt.dll's (_mbscspn returning a pointer): a set ending in a lone lead byte matches any character, a lone
      * lead byte ends the string (bug: both stepped over the terminator and read past the caller's buffer) */
     for (; *s; s++) {
         for (const unsigned char *p = set; *p; p++) {
-            if (lead(*p)) {
+            if (mb->lead(*p)) {
                 if (!p[1] || (p[0] == s[0] && p[1] == s[1])) return (unsigned char *)s;
                 p++;
             } else if (*p == *s) return (unsigned char *)s;
         }
-        if (lead(*s) && !*++s) break;
+        if (mb->lead(*s) && !*++s) break;
     }
     return nullptr;
 }
 namespace {
-bool in_set(unsigned c, const unsigned char *set)
+bool in_set(const mb_snapshot *mb, unsigned c, const unsigned char *set)
 {
-    for (const unsigned char *p = set; *p;) { size_t l; if (next(p, &l) == c) return true; p += l; }
+    for (const unsigned char *p = set; *p;) { size_t l; if (next(mb, p, &l) == c) return true; p += l; }
     return false;
 }
-const unsigned char *scan_set(const unsigned char *s, const unsigned char *set, bool in)
+const unsigned char *scan_set(const mb_snapshot *mb, const unsigned char *s, const unsigned char *set, bool in)
 {
-    while (*s) { size_t l; unsigned c = next(s, &l); if (in_set(c, set) == in) break; s += l; }
+    while (*s) { size_t l; unsigned c = next(mb, s, &l); if (in_set(mb, c, set) == in) break; s += l; }
     return s;
 }
 }
@@ -488,11 +556,12 @@ static CDECL unsigned char *tt__mbspbrk_l(const unsigned char *s, const unsigned
 static CDECL unsigned char *tt__mbstok_s(unsigned char *s, const unsigned char *delim, unsigned char **ctx)
 {
     if (!delim || !ctx || (!s && !*ctx)) return (unsigned char *)fail_null(EINVAL_);
+    const mb_snapshot *mb = mb_cur();
     if (!s) s = *ctx;
-    s = (unsigned char *)scan_set(s, delim, false);
+    s = (unsigned char *)scan_set(mb, s, delim, false);
     if (!*s) { *ctx = s; return nullptr; }
-    unsigned char *tok = s, *e = (unsigned char *)scan_set(s, delim, true);
-    if (*e) { size_t l = (lead(*e) && e[1]) ? 2 : 1; for (size_t k = 0; k < l; k++) e[k] = 0; e += l; }
+    unsigned char *tok = s, *e = (unsigned char *)scan_set(mb, s, delim, true);
+    if (*e) { size_t l = (mb->lead(*e) && e[1]) ? 2 : 1; for (size_t k = 0; k < l; k++) e[k] = 0; e += l; }
     *ctx = e;
     return tok;
 }
@@ -514,13 +583,14 @@ template <crt_dll D> static CDECL int tt__mbscat_s(unsigned char *d, size_t n, c
     if (!s) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
     size_t i = strnlen((const char *)d, n), j;
     if (i == n) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }   /* not terminated */
+    const mb_snapshot *mb = mb_cur();
     int r = 0;
-    if (mb_dbcs && i && tt__ismbslead(d, d + i - 1)) { r = EILSEQ_; i--; }
+    if (mb->dbcs && i && ismbslead_with(mb, d, d + i - 1)) { r = EILSEQ_; i--; }
     bool was_lead = false;
     for (j = 0; i + j < n; j++) {
         unsigned char c = s[j];
         if (!c) break;
-        was_lead = mb_dbcs && !was_lead && lead(c);
+        was_lead = mb->dbcs && !was_lead && mb->lead(c);
         d[i + j] = c;
     }
     if (i + j == n) { *d = 0; fail_null<D>(ERANGE_); return ERANGE_; }
@@ -547,10 +617,11 @@ static CDECL unsigned char *tt__mbsncpy(unsigned char *d, const unsigned char *s
 {
     if (!n) return d;
     if (!d || !s) return (unsigned char *)fail_null(EINVAL_);
+    const mb_snapshot *mb = mb_cur();
     unsigned char *p = d;
     while (n) {
         n--;
-        if (lead(*s)) {
+        if (mb->lead(*s)) {
             *p++ = *s++;
             if (!(*p++ = *s++)) { p[-2] = 0; break; }   /* a lead byte without its trail: two NULs */
         } else if (!(*p++ = *s++)) break;
@@ -562,10 +633,11 @@ static CDECL unsigned char *tt__mbsnbcpy(unsigned char *d, const unsigned char *
 {
     if (!n) return d;
     if (!d || !s) return (unsigned char *)fail_null(EINVAL_);
+    const mb_snapshot *mb = mb_cur();
     unsigned char *p = d;
     while (n) {
         n--;
-        if (lead(*s)) {
+        if (mb->lead(*s)) {
             *p++ = *s++;
             if (!n) { p[-1] = 0; break; }                /* the count cuts the character */
             n--;
@@ -586,8 +658,9 @@ template <crt_dll D> static int mbsncpy_s_impl(unsigned char *d, size_t maxsize,
     if (!s) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
     if (!n) { *d = 0; return 0; }
     bool trunc = (n == (size_t)-1);
-    unsigned cp = loc ? crt_ctype_cp(loc) : (unsigned)mb_cp;
-    auto is_lead_b = [&](unsigned char ch) { return loc ? tt_crt_cp_lead(cp, ch) : lead(ch); };
+    const mb_snapshot *mb = loc ? nullptr : mb_cur();
+    unsigned cp = loc ? crt_ctype_cp(loc) : (unsigned)mb->cp;
+    auto is_lead_b = [&](unsigned char ch) { return loc ? tt_crt_cp_lead(cp, ch) : mb->lead(ch); };
     size_t pos = 0, chars = 0;
     while (s[pos] && (trunc || chars < n)) {
         bool lb = is_lead_b(s[pos]);
@@ -644,6 +717,7 @@ template <crt_dll D> static CDECL int tt__mbsnbcpy_s(unsigned char *d, size_t si
     if (!d || !size) { fail_null<D>(EINVAL_); return EINVAL_; }
     if (!n) { *d = 0; return 0; }
     if (!s) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
+    const mb_snapshot *mb = mb_cur();
     bool trunc = n == (size_t)-1;   /* _TRUNCATE; _mbscpy_s passes -2: everything */
     size_t pos = 0;
     bool was_lead = false;
@@ -652,7 +726,7 @@ template <crt_dll D> static CDECL int tt__mbsnbcpy_s(unsigned char *d, size_t si
             if (trunc) break;
             *d = 0; fail_null<D>(ERANGE_); return ERANGE_;
         }
-        was_lead = !was_lead && lead(s[pos]);
+        was_lead = !was_lead && mb->lead(s[pos]);
         d[pos] = s[pos];
         pos++;
     }
@@ -670,19 +744,21 @@ static CDECL unsigned char *tt__mbsncat(unsigned char *d, const unsigned char *s
 {
     if (!n) return d;
     if (!d || !s) return (unsigned char *)fail_null(EINVAL_);
+    const mb_snapshot *mb = mb_cur();
     unsigned char *p = d + strlen((char *)d);
-    while (n-- && *s) { if (lead(*s)) { if (!s[1]) break; *p++ = *s++; } *p++ = *s++; }
+    while (n-- && *s) { if (mb->lead(*s)) { if (!s[1]) break; *p++ = *s++; } *p++ = *s++; }
     *p = 0;
     return d;
 }
 /* n bytes of s to the end p of d, but never more than most: what _mbsnbcat_s has measured, whatever another thread makes of s */
 static void mbsnbcat_at(unsigned char *d, unsigned char *p, const unsigned char *s, size_t n, size_t most)
 {
+    const mb_snapshot *mb = mb_cur();
     /* a lead byte left alone at the end of d is overwritten */
-    if (mb_dbcs && p > d && tt__ismbslead(d, p - 1)) p--;
+    if (mb->dbcs && p > d && ismbslead_with(mb, d, p - 1)) p--;
     size_t k = 0;
     bool was_lead = false;
-    while (k < most && s[k]) { was_lead = !was_lead && lead(s[k]); p[k] = s[k]; k++; }
+    while (k < most && s[k]) { was_lead = !was_lead && mb->lead(s[k]); p[k] = s[k]; k++; }
     if (was_lead && k == n) k--;
     p[k] = 0;
 }
@@ -721,16 +797,17 @@ static CDECL int tt__mbsnbcat_s_l(unsigned char *d, size_t sz, const unsigned ch
 namespace {
 int map_case(unsigned char *s, bool upper)
 {
+    const mb_snapshot *mb = mb_cur();
     unsigned char *orig = s;
     while (*s) {
-        if (mb_dbcs && lead(s[0])) {
-            if (!s[1] || !dbcs_valid(s)) { *orig = 0; errno = EILSEQ_; return EILSEQ_; }
+        if (mb->dbcs && mb->lead(s[0])) {
+            if (!s[1] || !dbcs_valid(mb, s)) { *orig = 0; errno = EILSEQ_; return EILSEQ_; }
             unsigned c = (unsigned)s[0] << 8 | s[1];
-            unsigned m = upper ? to_upper(c) : to_lower(c);
+            unsigned m = upper ? to_upper(mb, c) : to_lower(mb, c);
             if (m > 0xff) { s[0] = (unsigned char)(m >> 8); s[1] = (unsigned char)m; }
             s += 2;
         } else {
-            s[0] = (unsigned char)(upper ? to_upper(s[0]) : to_lower(s[0]));
+            s[0] = (unsigned char)(upper ? to_upper(mb, s[0]) : to_lower(mb, s[0]));
             s++;
         }
     }
@@ -761,9 +838,10 @@ static CDECL int tt__mbsupr_s_l(unsigned char *s, size_t n, void *) { return tt_
 static CDECL unsigned char *tt__mbsrev(unsigned char *s)
 {
     if (!s) return (unsigned char *)fail_null(EINVAL_);
+    const mb_snapshot *mb = mb_cur();
     size_t n = strlen((char *)s);
     for (size_t k = 0; k < n; k++) {
-        if (lead(s[k])) {
+        if (mb->lead(s[k])) {
             if (k + 1 < n) { unsigned char t = s[k]; s[k] = s[k + 1]; s[k + 1] = t; k++; }
             else { s[--n] = 0; break; }
         }
@@ -798,36 +876,35 @@ static CDECL unsigned char *tt__mbsnbset_l(unsigned char *s, unsigned c, size_t 
 /* ---- character classes (single bytes by the C classes, double-byte by the 932 JIS rows) */
 namespace {
 bool sb(unsigned c) { return c < 0x100; }
-bool is932() { return mb_cp == 932; }
 }
 #define MBC_CLASS(name, single, dbl)                                                                       \
-    static CDECL int tt_##name(unsigned c) { return (sb(c) ? (single) : (c <= 0xffff && (dbl))) ? 1 : 0; } \
+    static CDECL int tt_##name(unsigned c) { const mb_snapshot *mb = mb_cur(); return (sb(c) ? (single) : (c <= 0xffff && (dbl))) ? 1 : 0; } \
     static CDECL int tt_##name##_l(unsigned c, void *) { return tt_##name(c); }
-MBC_CLASS(_ismbcalpha, (c < 0x80 && ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')) || (ctype(c) & (M_SBUP | M_SBLOW)),
-          is932() && ((c >= 0x8260 && c <= 0x8279) || (c >= 0x8281 && c <= 0x829a)))
-MBC_CLASS(_ismbcdigit, c >= '0' && c <= '9', is932() && c >= 0x824f && c <= 0x8258)
-MBC_CLASS(_ismbcupper, (c >= 'A' && c <= 'Z') || (ctype(c) & M_SBUP), is932() && c >= 0x8260 && c <= 0x8279)
-MBC_CLASS(_ismbclower, (c >= 'a' && c <= 'z') || (ctype(c) & M_SBLOW), is932() && c >= 0x8281 && c <= 0x829a)
-MBC_CLASS(_ismbcalnum, (c < 0x80 && ((c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z'))) || (ctype(c) & (M_SBUP | M_SBLOW)),
-          is932() && ((c >= 0x824f && c <= 0x8258) || (c >= 0x8260 && c <= 0x8279) || (c >= 0x8281 && c <= 0x829a)))
-MBC_CLASS(_ismbcspace, c == ' ' || (c >= 9 && c <= 13), is932() && c == 0x8140)
-MBC_CLASS(_ismbcpunct, c < 0x80 ? (c > 0x20 && c < 0x7f && !((c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z'))) : (is932() && (ctype(c) & M_MP)),
-          is932() && c >= 0x8141 && c <= 0x81ac)
-MBC_CLASS(_ismbcprint, (c >= 0x20 && c < 0x7f) || (is932() && (ctype(c) & (M_MS | M_MP))) || (!is932() && c >= 0xa0), lead(c >> 8) && trail(c & 0xff))
-MBC_CLASS(_ismbcgraph, (c > 0x20 && c < 0x7f) || (is932() && (ctype(c) & (M_MS | M_MP))) || (!is932() && c > 0xa0), lead(c >> 8) && trail(c & 0xff) && c != 0x8140)
-MBC_CLASS(_ismbchira, false, is932() && c >= 0x829f && c <= 0x82f1)
-MBC_CLASS(_ismbckata, false, is932() && c >= 0x8340 && c <= 0x8396 && c != 0x837f)
-MBC_CLASS(_ismbcsymbol, false, is932() && c >= 0x8141 && c <= 0x81ac && c != 0x817f)
-MBC_CLASS(_ismbcl0, false, is932() && c >= 0x8140 && c <= 0x889e && trail(c & 0xff))
-MBC_CLASS(_ismbcl1, false, is932() && c >= 0x889f && c <= 0x9872 && trail(c & 0xff))
-MBC_CLASS(_ismbcl2, false, is932() && c >= 0x989f && c <= 0xeaa4 && trail(c & 0xff))
-MBC_CLASS(_ismbclegal, false, lead(c >> 8) && trail(c & 0xff))
+MBC_CLASS(_ismbcalpha, (c < 0x80 && ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')) || (mb->ctype(c) & (M_SBUP | M_SBLOW)),
+          mb->is932() && ((c >= 0x8260 && c <= 0x8279) || (c >= 0x8281 && c <= 0x829a)))
+MBC_CLASS(_ismbcdigit, c >= '0' && c <= '9', mb->is932() && c >= 0x824f && c <= 0x8258)
+MBC_CLASS(_ismbcupper, (c >= 'A' && c <= 'Z') || (mb->ctype(c) & M_SBUP), mb->is932() && c >= 0x8260 && c <= 0x8279)
+MBC_CLASS(_ismbclower, (c >= 'a' && c <= 'z') || (mb->ctype(c) & M_SBLOW), mb->is932() && c >= 0x8281 && c <= 0x829a)
+MBC_CLASS(_ismbcalnum, (c < 0x80 && ((c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z'))) || (mb->ctype(c) & (M_SBUP | M_SBLOW)),
+          mb->is932() && ((c >= 0x824f && c <= 0x8258) || (c >= 0x8260 && c <= 0x8279) || (c >= 0x8281 && c <= 0x829a)))
+MBC_CLASS(_ismbcspace, c == ' ' || (c >= 9 && c <= 13), mb->is932() && c == 0x8140)
+MBC_CLASS(_ismbcpunct, c < 0x80 ? (c > 0x20 && c < 0x7f && !((c >= '0' && c <= '9') || ((c | 0x20) >= 'a' && (c | 0x20) <= 'z'))) : (mb->is932() && (mb->ctype(c) & M_MP)),
+          mb->is932() && c >= 0x8141 && c <= 0x81ac)
+MBC_CLASS(_ismbcprint, (c >= 0x20 && c < 0x7f) || (mb->is932() && (mb->ctype(c) & (M_MS | M_MP))) || (!mb->is932() && c >= 0xa0), mb->lead(c >> 8) && mb->trail(c & 0xff))
+MBC_CLASS(_ismbcgraph, (c > 0x20 && c < 0x7f) || (mb->is932() && (mb->ctype(c) & (M_MS | M_MP))) || (!mb->is932() && c > 0xa0), mb->lead(c >> 8) && mb->trail(c & 0xff) && c != 0x8140)
+MBC_CLASS(_ismbchira, false, mb->is932() && c >= 0x829f && c <= 0x82f1)
+MBC_CLASS(_ismbckata, false, mb->is932() && c >= 0x8340 && c <= 0x8396 && c != 0x837f)
+MBC_CLASS(_ismbcsymbol, false, mb->is932() && c >= 0x8141 && c <= 0x81ac && c != 0x817f)
+MBC_CLASS(_ismbcl0, false, mb->is932() && c >= 0x8140 && c <= 0x889e && mb->trail(c & 0xff))
+MBC_CLASS(_ismbcl1, false, mb->is932() && c >= 0x889f && c <= 0x9872 && mb->trail(c & 0xff))
+MBC_CLASS(_ismbcl2, false, mb->is932() && c >= 0x989f && c <= 0xeaa4 && mb->trail(c & 0xff))
+MBC_CLASS(_ismbclegal, false, mb->lead(c >> 8) && mb->trail(c & 0xff))
 #undef MBC_CLASS
 
 /* ---- 932 conversions */
 static CDECL unsigned tt__mbcjistojms(unsigned c)
 {
-    if (!is932()) return c;
+    if (!mb_cur()->is932()) return c;
     unsigned hi = c >> 8, lo = c & 0xff;
     if (hi < 0x21 || hi > 0x7e || lo < 0x21 || lo > 0x7e) { errno = EILSEQ_; return 0; }
     if (hi & 1) { lo += lo <= 0x5f ? 0x1f : 0x20; } else lo += 0x7e;
@@ -836,9 +913,10 @@ static CDECL unsigned tt__mbcjistojms(unsigned c)
 }
 static CDECL unsigned tt__mbcjmstojis(unsigned c)
 {
-    if (!is932()) return c;
+    const mb_snapshot *mb = mb_cur();
+    if (!mb->is932()) return c;
     unsigned hi = c >> 8, lo = c & 0xff;
-    if (!lead(hi) || !trail(lo) || hi >= 0xf0) { errno = EILSEQ_; return 0; }   /* 0xf0.. is user-defined: no JIS code */
+    if (!mb->lead(hi) || !mb->trail(lo) || hi >= 0xf0) { errno = EILSEQ_; return 0; }   /* 0xf0.. is user-defined: no JIS code */
     hi -= hi <= 0x9f ? 0x71 : 0xb1;
     hi = hi * 2 + 1;
     if (lo > 0x7f) lo--;
@@ -847,8 +925,8 @@ static CDECL unsigned tt__mbcjmstojis(unsigned c)
 }
 static CDECL unsigned tt__mbcjistojms_l(unsigned c, void *) { return tt__mbcjistojms(c); }
 static CDECL unsigned tt__mbcjmstojis_l(unsigned c, void *) { return tt__mbcjmstojis(c); }
-static CDECL unsigned tt__mbctohira(unsigned c) { return is932() && c >= 0x8340 && c <= 0x8393 && c != 0x837f ? c - (c >= 0x8380 ? 0xa2 : 0xa1) : c; }
-static CDECL unsigned tt__mbctokata(unsigned c) { return is932() && c >= 0x829f && c <= 0x82f1 ? c + (c >= 0x82de ? 0xa2 : 0xa1) : c; }
+static CDECL unsigned tt__mbctohira(unsigned c) { return mb_cur()->is932() && c >= 0x8340 && c <= 0x8393 && c != 0x837f ? c - (c >= 0x8380 ? 0xa2 : 0xa1) : c; }
+static CDECL unsigned tt__mbctokata(unsigned c) { return mb_cur()->is932() && c >= 0x829f && c <= 0x82f1 ? c + (c >= 0x82de ? 0xa2 : 0xa1) : c; }
 static CDECL unsigned tt__mbctohira_l(unsigned c, void *) { return tt__mbctohira(c); }
 static CDECL unsigned tt__mbctokata_l(unsigned c, void *) { return tt__mbctokata(c); }
 namespace {
@@ -861,7 +939,7 @@ const unsigned short half_kana[] = {   /* 0xa1..0xdf */
 /* _mbbtombc: an ASCII character to its full-width form (932); _mbctombb back */
 static CDECL unsigned tt__mbbtombc(unsigned c)
 {
-    if (!is932()) return c;
+    if (!mb_cur()->is932()) return c;
     if (c >= '0' && c <= '9') return c - '0' + 0x824f;
     if (c >= 'A' && c <= 'Z') return c - 'A' + 0x8260;
     if (c >= 'a' && c <= 'z') return c - 'a' + 0x8281;
@@ -878,7 +956,7 @@ static CDECL unsigned tt__mbbtombc(unsigned c)
  * become half-width katakana, the voiced forms lose their mark) */
 static CDECL unsigned tt__mbctombb(unsigned c)
 {
-    if (!is932()) return c;
+    if (!mb_cur()->is932()) return c;
     static const unsigned char punct[] = {   /* 0x8140..0x8197; 0 = none */
         0x20,0xa4,0xa1,0x2c,0x2e,0xa5,0x3a,0x3b,0x3f,0x21,0xde,0xdf,0x00,0x00,0x00,0x5e,
         0x7e,0x5f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xb0,0x00,0x00,0x2f,0x00,

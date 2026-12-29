@@ -34,6 +34,7 @@ WINAPI void tt_sync_init_cs(void *cs);
 WINAPI void tt_sync_delete_cs(void *cs);
 WINAPI void tt_sync_enter_cs(void *cs);
 WINAPI void tt_sync_leave_cs(void *cs);
+extern void *tt_crt_pioinfo[256];   /* msvcrt_io.cpp: ABI-fixed __pioinfo blocks */
 }
 
 namespace tt_msvcirt {
@@ -274,6 +275,22 @@ static int crt_setmode(int fd, int mode)
     auto fn = TT_BUILTIN_CDECL("msvcrt", _setmode, int, int, int);
     return fn ? fn(fd, mode) : -1;
 }
+/* Read-only ANSI text-mode query against msvcrt's ABI-fixed __pioinfo (never toggles _setmode). */
+static bool crt_fd_is_text(int fd)
+{
+    constexpr int FD_BLOCK = 32, MAX_FILES = 8192;
+    constexpr uint8_t WX_OPEN = 0x01, WX_TEXT = 0x80;
+    constexpr int EF_UTF8 = 0x01, EF_UTF16 = 0x02;
+    struct crt_ioinfo { HANDLE handle; uint8_t wxflag; char lookahead[3]; int exflag; crt_cs crit; };
+    static_assert(sizeof(crt_ioinfo) == (TT_64 ? 56 : 36), "msvcrt ioinfo layout");
+    if (fd < 0 || fd >= MAX_FILES) return false;
+    auto *blk = (crt_ioinfo *)__atomic_load_n(&tt_crt_pioinfo[fd / FD_BLOCK], __ATOMIC_ACQUIRE);
+    if (!blk) return false;
+    crt_ioinfo *info = &blk[fd % FD_BLOCK];
+    uint8_t wx = __atomic_load_n(&info->wxflag, __ATOMIC_RELAXED);
+    if ((wx & (WX_OPEN | WX_TEXT)) != (WX_OPEN | WX_TEXT)) return false;
+    return (__atomic_load_n(&info->exflag, __ATOMIC_RELAXED) & (EF_UTF8 | EF_UTF16)) == 0;
+}
 static int crt_fgetc(void *f)
 {
     auto fn = TT_BUILTIN_CDECL("msvcrt", fgetc, int, void *);
@@ -374,9 +391,9 @@ static IRT_MEMBER void istream_isfx(istream *self);
 static IRT_MEMBER int istream_getint(istream *self, char *str);
 static IRT_MEMBER int istream_getdouble(istream *self, char *str, int count);
 
-static inline crt_cs *sb_cs(streambuf *s) { return (s && s->do_lock < 0) ? &s->lock : nullptr; }
-static inline crt_cs *ios_cs(ios *s) { return (s && s->do_lock < 0) ? &s->lock : nullptr; }
-static inline crt_cs *ios_buf_cs(ios *s) { return (s && s->sb && s->sb->do_lock < 0) ? &s->sb->lock : nullptr; }
+static inline crt_cs *sb_cs(streambuf *s) { return (s && __atomic_load_n(&s->do_lock, __ATOMIC_RELAXED) < 0) ? &s->lock : nullptr; }
+static inline crt_cs *ios_cs(ios *s) { return (s && __atomic_load_n(&s->do_lock, __ATOMIC_RELAXED) < 0) ? &s->lock : nullptr; }
+static inline crt_cs *ios_buf_cs(ios *s) { return (s && s->sb && __atomic_load_n(&s->sb->do_lock, __ATOMIC_RELAXED) < 0) ? &s->sb->lock : nullptr; }
 
 /* SEH/longjmp-safe Windows CRITICAL_SECTION guard for callbacks (at_end=false: LeaveCS needs owning thread TEB) */
 struct ScopedCsLock {
@@ -412,22 +429,26 @@ struct ScopedCsLock {
 
 static inline ios *ostream_get_ios(const ostream *self);
 static inline ios *istream_get_ios(const istream *self);
-static IRT_MEMBER int ostream_opfx(ostream *self);
-static IRT_MEMBER void ostream_osfx(ostream *self);
+static int ostream_opfx_impl(ostream *self, crt_cs **out_ios, crt_cs **out_buf);
+static void ostream_osfx_impl(ostream *self, crt_cs *cs_ios, crt_cs *cs_buf);
+static int istream_ipfx_impl(istream *self, int need, crt_cs **out_ios, crt_cs **out_buf);
+static void istream_isfx_impl(istream *self, crt_cs *cs_ios, crt_cs *cs_buf);
 
 struct ScopedOstreamPfx {
     ostream *os;
     bool ok;
+    crt_cs *cs_ios;
+    crt_cs *cs_buf;
     tt::UnwindUndo undo_ios;
     tt::UnwindUndo undo_buf;
     __attribute__((always_inline)) explicit ScopedOstreamPfx(ostream *s)
-        : os(s), ok(false), undo_ios(nullptr, ScopedCsLock::drop), undo_buf(nullptr, ScopedCsLock::drop)
+        : os(s), ok(false), cs_ios(nullptr), cs_buf(nullptr),
+          undo_ios(nullptr, ScopedCsLock::drop), undo_buf(nullptr, ScopedCsLock::drop)
     {
-        if (ostream_opfx(os)) {
+        if (ostream_opfx_impl(os, &cs_ios, &cs_buf)) {
             ok = true;
-            ios *base = ostream_get_ios(os);
-            undo_ios.held(ios_cs(base));
-            undo_buf.held(ios_buf_cs(base));
+            undo_ios.held(cs_ios);
+            undo_buf.held(cs_buf);
         }
     }
     __attribute__((always_inline)) ~ScopedOstreamPfx()
@@ -435,7 +456,7 @@ struct ScopedOstreamPfx {
         if (ok) {
             undo_buf.end();
             undo_ios.end();
-            ostream_osfx(os);
+            ostream_osfx_impl(os, cs_ios, cs_buf);
         }
     }
     explicit operator bool() const { return ok; }
@@ -446,16 +467,18 @@ struct ScopedOstreamPfx {
 struct ScopedIstreamPfx {
     istream *is;
     bool ok;
+    crt_cs *cs_ios;
+    crt_cs *cs_buf;
     tt::UnwindUndo undo_ios;
     tt::UnwindUndo undo_buf;
     __attribute__((always_inline)) ScopedIstreamPfx(istream *s, int need)
-        : is(s), ok(false), undo_ios(nullptr, ScopedCsLock::drop), undo_buf(nullptr, ScopedCsLock::drop)
+        : is(s), ok(false), cs_ios(nullptr), cs_buf(nullptr),
+          undo_ios(nullptr, ScopedCsLock::drop), undo_buf(nullptr, ScopedCsLock::drop)
     {
-        if (istream_ipfx(is, need)) {
+        if (istream_ipfx_impl(is, need, &cs_ios, &cs_buf)) {
             ok = true;
-            ios *base = istream_get_ios(is);
-            undo_ios.held(ios_cs(base));
-            undo_buf.held(ios_buf_cs(base));
+            undo_ios.held(cs_ios);
+            undo_buf.held(cs_buf);
         }
     }
     __attribute__((always_inline)) ~ScopedIstreamPfx()
@@ -463,7 +486,7 @@ struct ScopedIstreamPfx {
         if (ok) {
             undo_buf.end();
             undo_ios.end();
-            istream_isfx(is);
+            istream_isfx_impl(is, cs_ios, cs_buf);
         }
     }
     explicit operator bool() const { return ok; }
@@ -818,12 +841,14 @@ static IRT_MEMBER char *streambuf_pptr(const streambuf *self) { return self ? se
 
 static IRT_MEMBER void streambuf_clrlock(streambuf *self)
 {
-    if (self && self->do_lock <= 0) self->do_lock++;
+    if (!self) return;
+    int cur = __atomic_load_n(&self->do_lock, __ATOMIC_RELAXED);
+    while (cur <= 0 && !__atomic_compare_exchange_n(&self->do_lock, &cur, cur + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
 }
 
 static IRT_MEMBER void streambuf_lock(streambuf *self)
 {
-    if (self && self->do_lock < 0) tt_sync_enter_cs(&self->lock);
+    if (crt_cs *cs = sb_cs(self)) tt_sync_enter_cs(cs);
 }
 
 static IRT_MEMBER crt_cs *streambuf_lockptr(streambuf *self)
@@ -924,7 +949,7 @@ static IRT_MEMBER void streambuf_setg(streambuf *self, char *ek, char *gp, char 
 
 static IRT_MEMBER void streambuf_setlock(streambuf *self)
 {
-    if (self) self->do_lock--;
+    if (self) __atomic_sub_fetch(&self->do_lock, 1, __ATOMIC_RELAXED);
 }
 
 static IRT_MEMBER void streambuf_setp(streambuf *self, char *pb, char *ep)
@@ -960,7 +985,7 @@ static IRT_MEMBER int streambuf_underflow(streambuf *self)
 
 static IRT_MEMBER void streambuf_unlock(streambuf *self)
 {
-    if (self && self->do_lock < 0) tt_sync_leave_cs(&self->lock);
+    if (crt_cs *cs = sb_cs(self)) tt_sync_leave_cs(cs);
 }
 
 static IRT_MEMBER int streambuf_xsgetn(streambuf *self, char *buffer, int count)
@@ -1276,13 +1301,12 @@ static IRT_MEMBER streambuf *filebuf_setbuf(filebuf *self, char *buffer, int len
 {
     if (!self) return nullptr;
     if (filebuf_is_open(self) && self->base.base != nullptr) return nullptr;
-    streambuf_lock(&self->base);
+    ScopedCsLock lk(sb_cs(&self->base));
     if (buffer == nullptr || length <= 0) {
         self->base.unbuffered = 1;
     } else {
         streambuf_setb(&self->base, buffer, buffer + length, 0);
     }
-    streambuf_unlock(&self->base);
     return &self->base;
 }
 
@@ -1308,13 +1332,9 @@ static IRT_MEMBER int filebuf_sync(filebuf *self)
     if (self->base.egptr != nullptr) {
         LONG offset = (LONG)(self->base.egptr - self->base.gptr);
         if (offset > 0) {
-            int mode = crt_setmode(self->fd, CRT_O_TEXT);
-            if (mode >= 0) {
-                crt_setmode(self->fd, mode);
-                if (mode & CRT_O_TEXT) {
-                    for (char *ptr = self->base.gptr; ptr < self->base.egptr; ptr++)
-                        if (*ptr == '\n') offset++;
-                }
+            if (crt_fd_is_text(self->fd)) {
+                for (char *ptr = self->base.gptr; ptr < self->base.egptr; ptr++)
+                    if (*ptr == '\n') offset++;
             }
             if (crt_lseek(self->fd, -offset, SEEK_CUR) < 0)
                 return IRT_EOF;
@@ -1773,13 +1793,9 @@ static IRT_MEMBER int stdiobuf_sync(stdiobuf *self)
         int fd = crt_fileno(self->file);
         if (fd < 0) return IRT_EOF;
         LONG offset = (LONG)(self->base.egptr - self->base.gptr);
-        int mode = crt_setmode(fd, CRT_O_TEXT);
-        if (mode >= 0) {
-            crt_setmode(fd, mode);
-            if (mode & CRT_O_TEXT) {
-                for (char *ptr = self->base.gptr; ptr < self->base.egptr; ptr++)
-                    if (*ptr == '\n') offset++;
-            }
+        if (crt_fd_is_text(fd)) {
+            for (char *ptr = self->base.gptr; ptr < self->base.egptr; ptr++)
+                if (*ptr == '\n') offset++;
         }
         if (crt_fseek(self->file, -offset, SEEK_CUR)) return IRT_EOF;
         self->base.gptr = self->base.egptr;
@@ -1906,15 +1922,15 @@ static CDECL LONG ios_bitalloc(void)
 static IRT_MEMBER void ios_clear(ios *self, int state)
 {
     if (!self) return;
-    ios_lock(self);
+    ScopedCsLock lk(ios_cs(self));
     self->state = state;
-    ios_unlock(self);
 }
 
 static CDECL void ios_clrlock(ios *self)
 {
     if (!self) return;
-    if (self->do_lock <= 0) self->do_lock++;
+    int cur = __atomic_load_n(&self->do_lock, __ATOMIC_RELAXED);
+    while (cur <= 0 && !__atomic_compare_exchange_n(&self->do_lock, &cur, cur + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
     if (self->sb) streambuf_clrlock(self->sb);
 }
 
@@ -1978,7 +1994,7 @@ static IRT_MEMBER LONG *ios_iword(const ios *self, int index)
 
 static CDECL void ios_lock(ios *self)
 {
-    if (self && self->do_lock < 0) tt_sync_enter_cs(&self->lock);
+    if (crt_cs *cs = ios_cs(self)) tt_sync_enter_cs(cs);
 }
 
 static CDECL void ios_lockbuf(ios *self)
@@ -2020,27 +2036,25 @@ static IRT_MEMBER int ios_rdstate(const ios *self) { return self ? self->state :
 static IRT_MEMBER LONG ios_setf(ios *self, LONG flags)
 {
     if (!self) return 0;
-    ios_lock(self);
+    ScopedCsLock lk(ios_cs(self));
     LONG prev = self->flags;
     self->flags |= flags;
-    ios_unlock(self);
     return prev;
 }
 
 static IRT_MEMBER LONG ios_setf_mask(ios *self, LONG flags, LONG mask)
 {
     if (!self) return 0;
-    ios_lock(self);
+    ScopedCsLock lk(ios_cs(self));
     LONG prev = self->flags;
     self->flags = (self->flags & ~mask) | (flags & mask);
-    ios_unlock(self);
     return prev;
 }
 
 static CDECL void ios_setlock(ios *self)
 {
     if (!self) return;
-    self->do_lock--;
+    __atomic_sub_fetch(&self->do_lock, 1, __ATOMIC_RELAXED);
     if (self->sb) streambuf_setlock(self->sb);
 }
 
@@ -2056,7 +2070,7 @@ static IRT_MEMBER ostream *ios_tie_get(const ios *self) { return self ? self->ti
 
 static CDECL void ios_unlock(ios *self)
 {
-    if (self && self->do_lock < 0) tt_sync_leave_cs(&self->lock);
+    if (crt_cs *cs = ios_cs(self)) tt_sync_leave_cs(cs);
 }
 
 static CDECL void ios_unlockbuf(ios *self)
@@ -2069,10 +2083,9 @@ static CDECL void ios_unlockc(void) { tt_sync_leave_cs(&ios_static_lock); }
 static IRT_MEMBER LONG ios_unsetf(ios *self, LONG flags)
 {
     if (!self) return 0;
-    ios_lock(self);
+    ScopedCsLock lk(ios_cs(self));
     LONG prev = self->flags;
     self->flags &= ~flags;
-    ios_unlock(self);
     return prev;
 }
 
@@ -2216,7 +2229,7 @@ static IRT_MEMBER ostream *ostream_flush(ostream *self)
     return self;
 }
 
-static IRT_MEMBER int ostream_opfx(ostream *self)
+static int ostream_opfx_impl(ostream *self, crt_cs **out_ios, crt_cs **out_buf)
 {
     if (!self) return 0;
     ios *base = ostream_get_ios(self);
@@ -2225,23 +2238,32 @@ static IRT_MEMBER int ostream_opfx(ostream *self)
         ios_clear(base, base->state | IOSTATE_failbit);
         return 0;
     }
-    ScopedCsLock lk_ios(ios_cs(base));
-    ScopedCsLock lk_buf(ios_buf_cs(base));
+    crt_cs *cs_ios = ios_cs(base);
+    ScopedCsLock lk_ios(cs_ios);
+    crt_cs *cs_buf = ios_buf_cs(base);
+    ScopedCsLock lk_buf(cs_buf);
     if (base->tie) ostream_flush(base->tie);
     lk_buf.disarm();
     lk_ios.disarm();
+    if (out_ios) *out_ios = cs_ios;
+    if (out_buf) *out_buf = cs_buf;
     return 1;
 }
 
-static IRT_MEMBER void ostream_osfx(ostream *self)
+static IRT_MEMBER int ostream_opfx(ostream *self)
+{
+    return ostream_opfx_impl(self, nullptr, nullptr);
+}
+
+static void ostream_osfx_impl(ostream *self, crt_cs *cs_ios, crt_cs *cs_buf)
 {
     if (!self) return;
     ios *base = ostream_get_ios(self);
     if (!base) return;
-    ios_unlockbuf(base);
+    if (cs_buf) tt_sync_leave_cs(cs_buf);
     ios_width_set(base, 0);
     {
-        tt::UnwindUndo undo_ios(ios_cs(base), ScopedCsLock::drop);
+        tt::UnwindUndo undo_ios(cs_ios, ScopedCsLock::drop);
         if (base->flags & FLAGS_unitbuf) ostream_flush(self);
         if (base->flags & FLAGS_stdio) {
             crt_fflush(crt_iob(1));
@@ -2249,7 +2271,15 @@ static IRT_MEMBER void ostream_osfx(ostream *self)
         }
         undo_ios.end();
     }
-    ios_unlock(base);
+    if (cs_ios) tt_sync_leave_cs(cs_ios);
+}
+
+static IRT_MEMBER void ostream_osfx(ostream *self)
+{
+    if (!self) return;
+    ios *base = ostream_get_ios(self);
+    if (!base) return;
+    ostream_osfx_impl(self, ios_cs(base), ios_buf_cs(base));
 }
 
 static IRT_MEMBER ostream *ostream_put(ostream *self, char c)
@@ -2848,7 +2878,7 @@ static IRT_MEMBER void istream_eatwhite(istream *self)
 
 static IRT_MEMBER int istream_gcount(const istream *self) { return self ? self->count : 0; }
 
-static IRT_MEMBER int istream_ipfx(istream *self, int need)
+static int istream_ipfx_impl(istream *self, int need, crt_cs **out_ios, crt_cs **out_buf)
 {
     if (!self) return 0;
     ios *base = istream_get_ios(self);
@@ -2858,8 +2888,10 @@ static IRT_MEMBER int istream_ipfx(istream *self, int need)
         ios_clear(base, base->state | IOSTATE_failbit);
         return 0;
     }
-    ScopedCsLock lk_ios(ios_cs(base));
-    ScopedCsLock lk_buf(ios_buf_cs(base));
+    crt_cs *cs_ios = ios_cs(base);
+    ScopedCsLock lk_ios(cs_ios);
+    crt_cs *cs_buf = ios_buf_cs(base);
+    ScopedCsLock lk_buf(cs_buf);
     if (base->tie && (!need || (base->sb && streambuf_in_avail(base->sb) < need)))
         ostream_flush(base->tie);
     if ((base->flags & FLAGS_skipws) && !need) {
@@ -2871,15 +2903,28 @@ static IRT_MEMBER int istream_ipfx(istream *self, int need)
     }
     lk_buf.disarm();
     lk_ios.disarm();
+    if (out_ios) *out_ios = cs_ios;
+    if (out_buf) *out_buf = cs_buf;
     return 1;
+}
+
+static IRT_MEMBER int istream_ipfx(istream *self, int need)
+{
+    return istream_ipfx_impl(self, need, nullptr, nullptr);
+}
+
+static void istream_isfx_impl(istream *self, crt_cs *cs_ios, crt_cs *cs_buf)
+{
+    if (!self) return;
+    if (cs_buf) tt_sync_leave_cs(cs_buf);
+    if (cs_ios) tt_sync_leave_cs(cs_ios);
 }
 
 static IRT_MEMBER void istream_isfx(istream *self)
 {
     ios *base = istream_get_ios(self);
     if (!base) return;
-    ios_unlockbuf(base);
-    ios_unlock(base);
+    istream_isfx_impl(self, ios_cs(base), ios_buf_cs(base));
 }
 
 static IRT_MEMBER istream *istream_get_str_delim(istream *self, char *str, int count, int delim)

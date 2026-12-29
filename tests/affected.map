@@ -21469,3 +21469,10 @@ src/loader_image.cpp                  ^test_h40_p1_ncrypt_sip_1440\b
 src/msisip.cpp                        ^test_h40_p1_ncrypt_sip_1440\b
 src/vblank.cpp                        ^test_h40_p1_ncrypt_sip_1440\b
 tests/test_h40_p1_ncrypt_sip_1440.c   ^test_h40_p1_ncrypt_sip_1440\b
+
+# test_h40_p2_crt_lock_1440: Hunt 38 P2 (H38-CRT-10, H38-CRT-13, H38-CRT-17, H38-KERN-12)
+src/msvcrt_mbcs.cpp                   ^test_h40_p2_crt_lock_1440\b
+src/msvcirt.cpp                       ^test_h40_p2_crt_lock_1440\b
+src/ntdll_crt.cpp                     ^test_h40_p2_crt_lock_1440\b
+src/util/lock_for.h                   ^test_h40_p2_crt_lock_1440\b
+tests/test_h40_p2_crt_lock_1440.c     ^test_h40_p2_crt_lock_1440\b
