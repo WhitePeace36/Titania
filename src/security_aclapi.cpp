@@ -483,11 +483,15 @@ static bool lit_at(const BYTE *b, size_t n, size_t &i, std::string &s, int depth
         if (l) memcpy(w.data(), d, l);
         char *u = tt_w2u(w.data(), -1);
         if (!u) return false;
-        size_t ulen = strlen(u);
-        if (!tt::try_str_reserve(s, ulen + 16u)) { free(u); return false; }
-        std::string str(u, ulen);
+        size_t ulen = strlen(u), cap = 0;
+        if (!tt::checked_add(ulen, (size_t)16u, &cap) || !tt::try_str_reserve(s, cap)) { free(u); return false; }
+        s.clear();
+        if (t == 0x10) { s.push_back('"'); s.append(u, ulen); s.push_back('"'); }
+        else if (t == 0xf9) { s.append("@User.", 6); s.append(u, ulen); }
+        else if (t == 0xfa) { s.append("@Resource.", 10); s.append(u, ulen); }
+        else if (t == 0xfb) { s.append("@Device.", 8); s.append(u, ulen); }
+        else s.append(u, ulen);
         free(u);
-        s = t == 0x10 ? "\"" + str + "\"" : t == 0xf9 ? "@User." + str : t == 0xfa ? "@Resource." + str : t == 0xfb ? "@Device." + str : str;
         return true;
     }
     if (t == 0x18) {
@@ -497,13 +501,33 @@ static bool lit_at(const BYTE *b, size_t n, size_t &i, std::string &s, int depth
             return false;
         s = "#"; char h[3]; for (DWORD k = 0; k < l; k++) { snprintf(h, sizeof h, "%02x", d[k]); s += h; } return true;
     }
-    if (t == 0x51) { if (l < 8 || !sid_valid(d) || sid_len(d) > l) return false; std::string x; if (!sddl_put_sid(x, d)) return false; s = "SID(" + x + ")"; return true; }
+    if (t == 0x51) {
+        if (l < 8 || !sid_valid(d) || sid_len(d) > l) return false;
+        std::string x;
+        if (!sddl_put_sid(x, d)) return false;
+        size_t cap = 0;
+        if (!tt::checked_add(x.size(), (size_t)5u, &cap) || !tt::try_str_reserve(s, cap)) return false;
+        s.clear(); s.append("SID(", 4); s.append(x); s.push_back(')');
+        return true;
+    }
     if (t == 0x50) {
         size_t end = i, save = i - l; i = save;
         s = "{";
         bool first = true;
-        while (i < end) { std::string one; if (!lit_at(b, n, i, one, depth + 1)) return false; if (!first) s += ", "; s += one; first = false; }
-        s += "}";
+        while (i < end) {
+            std::string one;
+            if (!lit_at(b, n, i, one, depth + 1)) return false;
+            size_t need = 0;
+            if (!tt::checked_add(s.size(), (size_t)(first ? 1u : 3u), &need) ||
+                !tt::checked_add(need, one.size(), &need) || !tt::try_str_reserve(s, need))
+                return false;
+            if (!first) s.append(", ", 2);
+            s.append(one);
+            first = false;
+        }
+        size_t need = 0;
+        if (!tt::checked_add(s.size(), (size_t)1u, &need) || !tt::try_str_reserve(s, need)) return false;
+        s.push_back('}');
         return i == end;
     }
     return false;
@@ -512,6 +536,15 @@ static bool lit_at(const BYTE *b, size_t n, size_t &i, std::string &s, int depth
 bool decompile(const BYTE *b, size_t n, std::string &out)
 {
     if (n < 4 || memcmp(b, "artx", 4)) return false;
+    auto build_str = [](std::initializer_list<std::string_view> parts, std::string &dst) -> bool {
+        size_t need = 0;
+        for (std::string_view sv : parts)
+            if (!tt::checked_add(need, sv.size(), &need)) return false;
+        if (!tt::try_str_reserve(dst, need)) return false;
+        dst.clear();
+        for (std::string_view sv : parts) dst.append(sv.data(), sv.size());
+        return true;
+    };
     std::vector<std::string> st;
     size_t i = 4;
     while (i < n) {
@@ -522,21 +555,48 @@ bool decompile(const BYTE *b, size_t n, std::string &out)
             const opdef *o = nullptr;
             for (const opdef &x : ops) if (x.tok == t) o = &x;
             if (!o) return false;
-            if (o->kind == 2) { if (st.size() < 2) return false; std::string r = st.back(); st.pop_back(); std::string l = st.back(); st.back() = "(" + l + " " + o->name + " " + r + ")"; }
-            else { if (st.empty()) return false; st.back() = "(" + std::string(o->name) + " " + st.back() + ")"; }
+            if (o->kind == 2) {
+                if (st.size() < 2) return false;
+                std::string r = std::move(st.back()); st.pop_back();
+                std::string l = std::move(st.back()), res;
+                if (!build_str({ "(", l, " ", o->name, " ", r, ")" }, res)) return false;
+                st.back() = std::move(res);
+            } else {
+                if (st.empty()) return false;
+                std::string res;
+                if (!build_str({ "(", o->name, " ", st.back(), ")" }, res)) return false;
+                st.back() = std::move(res);
+            }
             continue;
         }
-        if (t == 0xa0 || t == 0xa1) { i++; if (st.size() < 2) return false; std::string r = st.back(); st.pop_back(); st.back() = "(" + st.back() + (t == 0xa0 ? " && " : " || ") + r + ")"; continue; }
-        if (t == 0xa2) { i++; if (st.empty()) return false; st.back() = "(!" + st.back() + ")"; continue; }
+        if (t == 0xa0 || t == 0xa1) {
+            i++;
+            if (st.size() < 2) return false;
+            std::string r = std::move(st.back()); st.pop_back();
+            std::string res;
+            if (!build_str({ "(", st.back(), t == 0xa0 ? " && " : " || ", r, ")" }, res)) return false;
+            st.back() = std::move(res);
+            continue;
+        }
+        if (t == 0xa2) {
+            i++;
+            if (st.empty()) return false;
+            std::string res;
+            if (!build_str({ "(!", st.back(), ")" }, res)) return false;
+            st.back() = std::move(res);
+            continue;
+        }
         std::string s;
         if (!lit_at(b, n, i, s)) return false;
         if (!tt::try_vec_grow(st, st.size() + 1u)) return false;
         st.push_back(std::move(s));
     }
     if (st.size() != 1) return false;
-    out = st[0];
-    if (out[0] != '(') out = "(" + out + ")";
-    return true;
+    if (!st[0].empty() && st[0][0] == '(') {
+        out = std::move(st[0]);
+        return true;
+    }
+    return build_str({ "(", st[0], ")" }, out);
 }
 }   /* namespace cond */
 /* slack: what Windows' W length counts beyond the text (one per ACE; hex rights as their 10-character maximum) */

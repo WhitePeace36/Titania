@@ -211,6 +211,19 @@ bool peek_guest_der(const BYTE *src, DWORD len, tt::TryBuf &out)
     return true;
 }
 
+bool peek_guest_blob(const BLOB &src, tt::TryBuf &buf, BLOB &dst)
+{
+    buf.clear();
+    if (!src.cbData) { dst = { 0, nullptr }; return true; }
+    if (!src.pbData || !tt_mem_readable(src.pbData, src.cbData) || !buf.resize(src.cbData) ||
+        !tt_peek_copy(buf.data(), src.pbData, src.cbData)) {
+        buf.clear();
+        return false;
+    }
+    dst = { src.cbData, buf.bytes() };
+    return true;
+}
+
 void collect_cert_cdp(const CERT_CONTEXT *c, int nid, UrlCollection &out)
 {
     CERT_CONTEXT cs{};
@@ -865,10 +878,15 @@ int check_cert_against_crl(const CERT_CONTEXT *cert, const CRL_CONTEXT *crl, con
     if (crli.cCRLEntry && (!crli.rgCRLEntry || !tt::checked_mul((size_t)crli.cCRLEntry, sizeof(CRL_ENTRY), &ent_bytes) ||
                            !tt_mem_readable(crli.rgCRLEntry, ent_bytes)))
         return -1;
+    tt::TryBuf cert_sn_buf, ent_sn_buf;
+    BLOB cert_sn{};
+    if (crli.cCRLEntry && !peek_guest_blob(ci.SerialNumber, cert_sn_buf, cert_sn)) return -1;
     for (DWORD i = 0; i < crli.cCRLEntry; i++) {
         CRL_ENTRY e{};
-        if (!tt_peek_copy(&e, crli.rgCRLEntry + i, sizeof e)) return -1;
-        if (int_eq_blob(e.SerialNumber, ci.SerialNumber)) {
+        BLOB ent_sn{};
+        if (!tt_peek_copy(&e, crli.rgCRLEntry + i, sizeof e) || !peek_guest_blob(e.SerialNumber, ent_sn_buf, ent_sn))
+            return -1;
+        if (int_eq_blob(ent_sn, cert_sn)) {
             if (ft64(e.RevocationDate) <= when) {
                 DWORD reason = 0;
                 size_t eext_bytes = 0;
@@ -2148,9 +2166,7 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
         tt_raise_av(1, pwszOutput);
         return fail(ERROR_INVALID_PARAMETER);
     }
-    WCHAR nul = 0;
-    if ((!dst.empty() && !tt_poke_copy(pwszOutput, dst.data(), dst.size() * sizeof(WCHAR))) ||
-        !tt_poke_copy(pwszOutput + dst.size(), &nul, sizeof nul)) {
+    if (!tt_poke_copy(pwszOutput, dst.c_str(), out_bytes)) {
         tt_raise_av(1, pwszOutput);
         return fail(ERROR_INVALID_PARAMETER);
     }
