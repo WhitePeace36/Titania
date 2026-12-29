@@ -10001,10 +10001,22 @@ uintptr_t g_rangemap_seq = 1;
 static WINAPI DWORD tt_GetSymLoadError(void) { return g_sym_load_error; }
 static WINAPI void tt_SetSymLoadError(DWORD error) { g_sym_load_error = error; }
 
-static WINAPI void *tt_SymGetParentWindow(void)
+static WINAPI BOOL tt_SymGetParentWindow(void **hwnd)
 {
-    tt::ScopedLock l(sym_lock);
-    return sym_parent_hwnd;
+    if (!hwnd || !tt_mem_writable(hwnd, sizeof(*hwnd))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    void *cur;
+    {
+        tt::ScopedLock l(sym_lock);
+        cur = sym_parent_hwnd;
+    }
+    if (!tt_poke_copy(hwnd, &cur, sizeof cur)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static WINAPI BOOL tt_StackWalk2(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME_EX_ *f, void *ctx,
@@ -10209,15 +10221,20 @@ static WINAPI BOOL tt_SymGetSourceFileFromTokenByTokenNameW(HANDLE process, void
     (void)token_name;
     return tt_SymGetSourceFileFromTokenW(process, token, params, file_path, size);
 }
-static WINAPI BOOL tt_SymGetSourceFileTokenByTokenName(HANDLE process, DWORD64 base, const char *file, const char *token_name, void **token, DWORD *size)
+static WINAPI BOOL tt_SymGetSourceFileTokenByTokenName(HANDLE process, DWORD64 base, const char *file, const char *token_name, const char *token_params, void **token, DWORD *size)
 {
-    (void)token_name;
+    (void)token_name; (void)token_params;
     return tt_SymGetSourceFileToken(process, base, file, token, size);
 }
-static WINAPI BOOL tt_SymGetSourceFileTokenByTokenNameW(HANDLE process, DWORD64 base, const WCHAR *file, const WCHAR *token_name, void **token, DWORD *size)
+static WINAPI BOOL tt_SymGetSourceFileTokenByTokenNameW(HANDLE process, DWORD64 base, const WCHAR *file, const WCHAR *token_name, const WCHAR *token_params, void **token, DWORD *size)
 {
-    (void)token_name;
+    (void)token_name; (void)token_params;
     return tt_SymGetSourceFileTokenW(process, base, file, token, size);
+}
+static WINAPI HRESULT tt_EFN_DumpImage(void *client, void *info, DWORD flags)
+{
+    (void)client; (void)info; (void)flags;
+    return (HRESULT)0x80004001u /* E_NOTIMPL */;
 }
 static WINAPI BOOL tt_SymRegisterGetSourcePathPartCallback(void *cb, void *ctx) { (void)cb; (void)ctx; return TRUE; }
 static WINAPI BOOL tt_SymRegisterSourceFileUrlListCallback(void *cb, void *ctx) { (void)cb; (void)ctx; return TRUE; }
@@ -10402,7 +10419,7 @@ TT_EXPORTS("dbghelp", dbghelp,
     { "stack_force_ebp", (void *)tt_wdbg_stack_force_ebp }, { "stackdbg", (void *)tt_wdbg_stackdbg },
     { "sym", (void *)tt_wdbg_sym }, { "symsrv", (void *)tt_wdbg_symsrv },
     { "vc7fpo", (void *)tt_wdbg_vc7fpo },
-    { "_EFN_DumpImage", (void *)tt_wdbg_dh }, { "inlinedbg", (void *)tt_wdbg_block },
+    { "_EFN_DumpImage", (void *)tt_EFN_DumpImage }, { "inlinedbg", (void *)tt_wdbg_block },
     { "lmsourcesinfo", (void *)tt_wdbg_srcfiles }, { "optdbgdump", (void *)tt_wdbg_lmi },
     { "optdbgdumpaddr", (void *)tt_wdbg_block },
 #ifndef __x86_64__

@@ -1786,20 +1786,19 @@ static WINAPI DWORD tt_PowerWriteACProfileIndex(const GUID *scheme, const GUID *
 { return tt_PowerWriteACValueIndex(nullptr, scheme, sub, setting, val); }
 static WINAPI DWORD tt_PowerWriteDCProfileIndex(const GUID *scheme, const GUID *sub, const GUID *setting, DWORD val)
 { return tt_PowerWriteDCValueIndex(nullptr, scheme, sub, setting, val); }
-static WINAPI DWORD tt_PowerRestoreACDefaultIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD flags)
+static WINAPI DWORD tt_PowerRestoreACDefaultIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting)
 {
-    (void)flags;
     if (root || !setting || !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
     if (scheme && !tt_mem_readable(scheme, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
     if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
-static WINAPI DWORD tt_PowerRestoreDCDefaultIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD flags)
-{ return tt_PowerRestoreACDefaultIndex(root, scheme, sub, setting, flags); }
-static WINAPI DWORD tt_PowerRestoreACProfileIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting)
-{ return tt_PowerRestoreACDefaultIndex(root, scheme, sub, setting, 0); }
-static WINAPI DWORD tt_PowerRestoreDCProfileIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting)
-{ return tt_PowerRestoreACDefaultIndex(root, scheme, sub, setting, 0); }
+static WINAPI DWORD tt_PowerRestoreDCDefaultIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting)
+{ return tt_PowerRestoreACDefaultIndex(root, scheme, sub, setting); }
+static WINAPI DWORD tt_PowerRestoreACProfileIndex(const GUID *scheme, const GUID *sub, const GUID *setting)
+{ return tt_PowerRestoreACDefaultIndex(nullptr, scheme, sub, setting); }
+static WINAPI DWORD tt_PowerRestoreDCProfileIndex(const GUID *scheme, const GUID *sub, const GUID *setting)
+{ return tt_PowerRestoreACDefaultIndex(nullptr, scheme, sub, setting); }
 
 static WINAPI DWORD tt_PowerWriteFriendlyName(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting,
                                               const BYTE *buf, DWORD size)

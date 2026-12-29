@@ -3,9 +3,6 @@
 # dll	name	Windows	Titania	why it is left
 advapi32	LsaQueryLocalSystemAccessAll	4	8	prototype not known, Windows by a walk
 advapi32	LsaSetLocalSystemAccess	4	8	prototype not known, Windows by a walk
-avrt	AvCreateTaskIndex	12	16	prototype not known, Windows by a walk
-avrt	AvQueryTaskIndexValue	8	20	prototype not known, Windows by a walk
-avrt	AvTaskIndexYield	12	8	prototype not known, Windows by a walk
 cfgmgr32	CM_Export_Pnp_StateW	28	8	prototype not known, Windows by a walk
 combase	CoCreateInstanceExFromPackage	24	28	prototype not known, Windows by a walk
 combase	CoGetClassObjectFromPackage	20	24	prototype not known, Windows by a walk
@@ -26,10 +23,6 @@ combase	InternalRegisterWindowPropInterface	20	16	prototype not known, Windows b
 combase	InternalRevokeWindowPropInterface	20	8	prototype not known, Windows by a walk
 combase	InternalSTAInvoke	28	24	prototype not known, Windows by a walk
 crypt32	I_PFXHMAC	40	24	prototype not known, Windows by a walk
-dbghelp	SymGetParentWindow	4	0	prototype not known, Windows by a walk
-dbghelp	SymGetSourceFileTokenByTokenName	32	28	prototype not known, Windows by a walk
-dbghelp	SymGetSourceFileTokenByTokenNameW	32	28	prototype not known, Windows by a walk
-dbghelp	_EFN_DumpImage	12	24	prototype not known, Windows by a walk
 dnsapi	CreateSendBlob	4	16	prototype not known, Windows by a walk
 dnsapi	DnsApiOnNetworkChange	8	0	prototype not known, Windows by a walk
 dnsapi	DnsDeleteSettings	8	4	prototype not known, Windows by a walk
@@ -203,10 +196,6 @@ ntdll	RtlTlsAlloc	4	0	prototype not known, Windows by a walk
 ntdll	RtlValidateUserCallTarget	8	4	prototype not known, Windows by a walk
 ntdll	RtlWerpReportException	24	16	import library: 16
 ole32	WriteStorageProperties	16	24	prototype not known, Windows by a walk
-powrprof	PowerRestoreACDefaultIndex	16	20	import library: 20
-powrprof	PowerRestoreACProfileIndex	12	16	prototype not known, Windows by a walk
-powrprof	PowerRestoreDCDefaultIndex	16	20	import library: 20
-powrprof	PowerRestoreDCProfileIndex	12	16	prototype not known, Windows by a walk
 rpcrt4	I_RpcTransServerNewConnection	4	12	import library: 12
 rpcrt4	NdrFullPointerInsertRefId	16	12	import library: 12
 rpcrt4	NdrFullPointerQueryPointer	20	16	import library: 16

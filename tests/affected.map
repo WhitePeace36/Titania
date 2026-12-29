@@ -20995,3 +20995,9 @@ src/mssign32.cpp                      ^test_h33_p1_dwt_ese_caps_1440\b
 src/msls31.cpp                        ^test_h33_p1_dwt_ese_caps_1440\b
 src/ansi_compat.cpp                   ^test_h33_p1_dwt_ese_caps_1440\b
 tests/test_h33_p1_dwt_ese_caps_1440.c ^test_h33_p1_dwt_ese_caps_1440\b
+
+# test_p3_stack_bytes_w1_1440: Win11 26100 i386 __stdcall stack-pop arity fixes (avrt, dbghelp, powrprof)
+src/avrt.cpp                          ^test_p3_stack_bytes_w1_1440\b
+src/dbghelp.cpp                       ^test_p3_stack_bytes_w1_1440\b
+src/powrprof.cpp                      ^test_p3_stack_bytes_w1_1440\b
+tests/test_p3_stack_bytes_w1_1440.c   ^test_p3_stack_bytes_w1_1440\b

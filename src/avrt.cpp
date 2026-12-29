@@ -694,31 +694,34 @@ static WINAPI BOOL tt_AvRtWaitOnThreadOrderingGroup(HANDLE ctx)
     return ok;
 }
 
-static WINAPI HANDLE tt_AvCreateTaskIndex(LPCWSTR name, DWORD *index, DWORD *priority, DWORD flags)
+static WINAPI HANDLE tt_AvCreateTaskIndex(LPCWSTR name, DWORD *index, DWORD *priority)
 {
-    (void)flags;
     if (!name) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
     size_t n = 0;
     if (!tt_safe_cwcsnlen(name, 260, &n) || n == 0 || n >= 260) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
     if (!index || !tt_mem_writable(index, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (priority && !tt_mem_writable(priority, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    std::u16string safe_name(n, u'\0');
+    if (!tt_peek_copy(safe_name.data(), name, n * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     Task t;
-    if (!read_task(name, &t)) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
-    HANDLE h = set_characteristics(name, t, index);
-    if (h && priority) *priority = (DWORD)t.priority;
+    if (!read_task((const WCHAR *)safe_name.c_str(), &t)) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
+    HANDLE h = set_characteristics((const WCHAR *)safe_name.c_str(), t, index);
+    if (h && priority) {
+        DWORD prio = (DWORD)t.priority;
+        tt_poke_copy(priority, &prio, sizeof prio);
+    }
     return h;
 }
 
-static WINAPI BOOL tt_AvQueryTaskIndexValue(HANDLE h, DWORD info_class, void *buf, DWORD buf_len, DWORD *ret_len)
+static WINAPI BOOL tt_AvQueryTaskIndexValue(HANDLE h, DWORD *value)
 {
-    (void)info_class;
-    if (ret_len) {
-        if (!tt_mem_writable(ret_len, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        *ret_len = 0;
+    {
+        tt::ScopedLock sl(mm_lock);
+        if (!find(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     }
-    if (buf_len && (!buf || !tt_mem_writable(buf, buf_len))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock sl(mm_lock);
-    if (!find(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!value || !tt_mem_writable(value, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD zero = 0;
+    if (!tt_poke_copy(value, &zero, sizeof zero)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -731,9 +734,9 @@ static WINAPI BOOL tt_AvSetMultimediaMode(HANDLE h, DWORD mode)
     return TRUE;
 }
 
-static WINAPI BOOL tt_AvTaskIndexYield(HANDLE h, const int64_t *deadline)
+static WINAPI BOOL tt_AvTaskIndexYield(HANDLE h, uint64_t deadline)
 {
-    if (deadline && !tt_mem_readable(deadline, sizeof(int64_t))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    (void)deadline;
     {
         tt::ScopedLock sl(mm_lock);
         if (!find(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
