@@ -1447,7 +1447,8 @@ struct teb_arena {
     size_t size, first_off;
     unsigned slots;
     bool is_primary;
-    uint64_t used[8];   /* up to 512 slots per 8 MiB arena */
+    uint64_t used[8];    /* up to 512 slots per 8 MiB arena */
+    uint64_t dirty[8];   /* slots whose MEM_DECOMMIT failed and must be memset before reuse */
 };
 static pthread_mutex_t teb_arena_lock = PTHREAD_MUTEX_INITIALIZER;
 static teb_arena *teb_arenas;
@@ -1460,6 +1461,7 @@ static uint8_t *teb_slot_alloc(void)
         uint8_t *cbase = NULL;
         size_t csz = 0;
         uint8_t *teb = NULL;
+        bool need_zero = false;
         pthread_mutex_lock(&teb_arena_lock);
         for (int i = 0; i < teb_arena_n && ai < 0; i++) {
             teb_arena &a = teb_arenas[i];
@@ -1471,6 +1473,8 @@ static uint8_t *teb_slot_alloc(void)
                 int b = __builtin_ctzll(free_mask);
                 unsigned idx = w * 64u + (unsigned)b;
                 a.used[w] |= 1ULL << b;
+                need_zero = (a.dirty[w] & (1ULL << b)) != 0;
+                a.dirty[w] &= ~(1ULL << b);
                 ai = i; si = (int)idx;
                 if (a.is_primary && idx == 0) {
                     cbase = a.base + a.first_off;
@@ -1491,10 +1495,12 @@ static uint8_t *teb_slot_alloc(void)
         if (ai >= 0) {
             DWORD err = 0;
             if (tt_virtual_alloc(cbase, csz, 0x1000u /* MEM_COMMIT */, 0x04u /* PAGE_READWRITE */, &err) == cbase) {
-                memset(cbase, 0, csz);
+                /* Freshly committed anonymous / MEM_DECOMMITted pages are kernel zero-filled; only zero on decommit fallback. */
+                if (__builtin_expect(need_zero, 0)) memset(cbase, 0, csz);
                 return teb;
             }
             pthread_mutex_lock(&teb_arena_lock);
+            if (need_zero) teb_arenas[ai].dirty[(unsigned)si / 64u] |= 1ULL << ((unsigned)si & 63u);
             teb_arenas[ai].used[(unsigned)si / 64u] &= ~(1ULL << ((unsigned)si & 63u));
             pthread_mutex_unlock(&teb_arena_lock);
             return NULL;
@@ -1562,8 +1568,9 @@ static void teb_slot_free(uint8_t *teb)
     }
     pthread_mutex_unlock(&teb_arena_lock);
     if (ai < 0) return;
-    tt_virtual_free(cbase, csz, 0x4000u /* MEM_DECOMMIT */);
+    bool decommitted = (tt_virtual_free(cbase, csz, 0x4000u /* MEM_DECOMMIT */) == 0);
     pthread_mutex_lock(&teb_arena_lock);
+    if (!decommitted) teb_arenas[ai].dirty[(unsigned)si / 64u] |= 1ULL << ((unsigned)si & 63u);
     teb_arenas[ai].used[(unsigned)si / 64u] &= ~(1ULL << ((unsigned)si & 63u));
     pthread_mutex_unlock(&teb_arena_lock);
 }
@@ -3326,7 +3333,12 @@ HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     }
     t->arg = arg;
     if (hide_dbg) __atomic_store_n(&t->dbg_hidden, true, __ATOMIC_RELEASE);
-    if (teb_bits && t->teb) __atomic_fetch_or((uint16_t *)(t->teb + TEB_SameTebFlags), teb_bits, __ATOMIC_RELEASE);
+    if (teb_bits && t->teb) {
+        __atomic_fetch_or((uint16_t *)(t->teb + TEB_SameTebFlags), teb_bits, __ATOMIC_RELEASE);
+#if !TT_64
+        __atomic_fetch_or((uint16_t *)(tt_teb64_of(t->teb) + TEB64_SameTebFlags), teb_bits, __ATOMIC_RELEASE);
+#endif
+    }
     { extern void tt_actctx_thread_prepare(const tt_thread *t); tt_actctx_thread_prepare(t); }
     /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
     tt_thread *const cur = tt_thread_has_teb() ? tt_current() : nullptr;
@@ -3544,9 +3556,9 @@ static WINAPI HANDLE tt_CreateThread(void *sa, SIZE_T stack, DWORD (WINAPI *star
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err)
 {
     DWORD tid = 0, was;
-    HANDLE h = tt_thread_create_internal(0, (DWORD (WINAPI *)(void *))start, arg, 4 /* CREATE_SUSPENDED */, &tid, err);
+    HANDLE h = tt_thread_create_nt(0, 0, 0, (DWORD (WINAPI *)(void *))start, arg, 4 /* CREATE_SUSPENDED */,
+                                   &tid, err, nullptr, nullptr, false, 0, false, TEB_STF_SKIP_THREAD_ATTACH, nullptr);
     if (!h) return NULL;
-    if (tt::Ref r = tt::handle(h, TT_OBJ_THREAD)) __atomic_fetch_or((uint16_t *)(r->u.thread.t->teb + TEB_SameTebFlags), TEB_STF_SKIP_THREAD_ATTACH, __ATOMIC_RELEASE);
     tt_thread_op_by_id(tid, TT_MT_RESUME, 0, NULL, &was, NULL);
     return h;
 }

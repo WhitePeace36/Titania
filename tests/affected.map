@@ -20606,3 +20606,8 @@ src/combase_winrt_co_ext.cpp          ^test_h32_comdat_b1_1440\b
 src/d3d10.cpp                         ^test_h32_comdat_b1_1440\b
 src/shell32_pidl.cpp                  ^test_h32_comdat_b1_1440\b
 tests/test_h32_comdat_b1_1440.c       ^test_h32_comdat_b1_1440\b
+# test_h32_sib_proc_ui_1440: Hunt 32 proc/win32u/orpc (H32-ABI-03, H32-PERF-15, H32-SC-09, H32-CONT-14)
+src/process.cpp                       ^test_h32_sib_proc_ui_1440\b
+src/win32u_ext.cpp                    ^test_h32_sib_proc_ui_1440\b
+src/orpc.cpp                          ^test_h32_sib_proc_ui_1440\b
+tests/test_h32_sib_proc_ui_1440.c     ^test_h32_sib_proc_ui_1440\b

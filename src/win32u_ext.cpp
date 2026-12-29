@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <limits>
 #include <math.h>
 #include <string>
 #include <unordered_map>
@@ -1353,49 +1354,70 @@ static bool w32_read_sfnt_names(const WCHAR *nt_path, size_t wlen, std::string &
             break;
         }
     }
-    if (name_len < 6 || name_len > (4u << 20) || (uint64_t)name_off > fsize || name_len > fsize - name_off) { fclose(fp); return false; }
-    uint8_t *buf = (uint8_t *)malloc(name_len);
-    if (!buf) { fclose(fp); return false; }
-    bool ok = fseeko(fp, (off_t)name_off, SEEK_SET) == 0 && fread(buf, 1, name_len, fp) == name_len;
-    fclose(fp);
-    if (!ok) { free(buf); return false; }
-    uint16_t count = tt_rd16_be(buf + 2);
-    uint16_t str_off = tt_rd16_be(buf + 4);
+    uint8_t nhdr[6];
+    if (name_len < 6 || (uint64_t)name_off > fsize || name_len > fsize - name_off ||
+        (uint64_t)name_off > (uint64_t)std::numeric_limits<off_t>::max() ||
+        fseeko(fp, (off_t)name_off, SEEK_SET) != 0 || fread(nhdr, 1, 6, fp) != 6) {
+        fclose(fp);
+        return false;
+    }
+    uint16_t count = tt_rd16_be(nhdr + 2);
+    uint16_t str_off = tt_rd16_be(nhdr + 4);
+    size_t max_recs = (size_t)((name_len - 6u) / 12u);
+    if (count > max_recs) count = (uint16_t)max_recs;
+    size_t rec_bytes = (size_t)count * 12u;
+    uint8_t *recs = rec_bytes ? (uint8_t *)malloc(rec_bytes) : nullptr;
+    if (rec_bytes && (!recs || fread(recs, 1, rec_bytes, fp) != rec_bytes)) {
+        free(recs);
+        fclose(fp);
+        return false;
+    }
     int best_prio[3] = { 0, 0, 0 };   /* 0=fam(id1), 1=full(id4), 2=style(id2) */
     std::string *dsts[3] = { &fam, &full, &style };
+    uint8_t *sbuf = nullptr;
+    size_t scap = 0;
     for (uint16_t i = 0; i < count; i++) {
-        size_t ro = 6u + (size_t)i * 12u;
-        if (ro > name_len || name_len - ro < 12u) break;
-        uint16_t plat = tt_rd16_be(buf + ro);
-        uint16_t lang = tt_rd16_be(buf + ro + 4);
-        uint16_t nid = tt_rd16_be(buf + ro + 6);
-        uint16_t slen = tt_rd16_be(buf + ro + 8);
-        uint16_t soff = tt_rd16_be(buf + ro + 10);
+        const uint8_t *r = recs + (size_t)i * 12u;
+        uint16_t plat = tt_rd16_be(r);
+        uint16_t lang = tt_rd16_be(r + 4);
+        uint16_t nid = tt_rd16_be(r + 6);
+        uint16_t slen = tt_rd16_be(r + 8);
+        uint16_t soff = tt_rd16_be(r + 10);
         int slot = (nid == 1) ? 0 : (nid == 4) ? 1 : (nid == 2) ? 2 : -1;
-        if (slot < 0) continue;
-        size_t abs_off = (size_t)str_off + (size_t)soff;
+        if (slot < 0 || !slen) continue;
+        int prio = (plat == 3) ? ((lang == 0x0409) ? 4 : 3) : (plat == 1) ? ((lang == 0) ? 2 : 1) : 0;
+        if (prio <= best_prio[slot]) continue;
+        uint64_t abs_off = (uint64_t)str_off + (uint64_t)soff;
         if (abs_off > name_len || slen > name_len - abs_off) continue;
-        int prio = 0;
+        uint64_t file_off = (uint64_t)name_off + abs_off;
+        if (file_off > (uint64_t)std::numeric_limits<off_t>::max()) continue;
+        if (slen > scap) {
+            uint8_t *nb = (uint8_t *)realloc(sbuf, slen);
+            if (!nb) continue;
+            sbuf = nb;
+            scap = slen;
+        }
+        if (fseeko(fp, (off_t)file_off, SEEK_SET) != 0 || fread(sbuf, 1, slen, fp) != slen) continue;
         std::string val;
         if (plat == 3) {
-            prio = (lang == 0x0409) ? 4 : 3;
             for (size_t k = 0; k + 1 < slen; k += 2) {
-                uint16_t ch = tt_rd16_be(buf + abs_off + k);
+                uint16_t ch = tt_rd16_be(sbuf + k);
                 if (ch) val.push_back(ch < 0x80 ? (char)ch : '?');
             }
-        } else if (plat == 1) {
-            prio = (lang == 0) ? 2 : 1;
+        } else {
             for (size_t k = 0; k < slen; k++) {
-                uint8_t ch = buf[abs_off + k];
+                uint8_t ch = sbuf[k];
                 if (ch) val.push_back(ch < 0x80 ? (char)ch : '?');
             }
         }
-        if (prio > best_prio[slot] && !val.empty()) {
+        if (!val.empty()) {
             best_prio[slot] = prio;
             *dsts[slot] = std::move(val);
         }
     }
-    free(buf);
+    free(sbuf);
+    free(recs);
+    fclose(fp);
     return !fam.empty();
 }
 
@@ -1548,7 +1570,6 @@ static WINAPI ULONG tt_NtGdiPolyPolyDraw(HDC hdc, const W32_POINT *points, const
     }
     bool signed_counts = (function == 1 || function == 6);
     if (signed_counts && (INT)count < 0) return 0;
-    if (count > (1u << 22)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     /* Snapshot guest counts[] once so a racing thread cannot grow vertex counts after probing points[] */
     tt::guest_array<ULONG, 64> snap(count);
     if (!snap.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }

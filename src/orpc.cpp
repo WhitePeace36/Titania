@@ -43,6 +43,7 @@
 #include "util/plain_lock.h"
 #include "util/random.h"
 #include "util/run_dir.h"
+#include "util/rwlock.h"
 #include "util/sent_messages.h"
 #include <memory>
 #include "util/try_alloc.h"
@@ -375,8 +376,8 @@ struct Apt { long id; HWND hwnd; int efd; pthread_mutex_t lock; pthread_cond_t c
              int waits;            /* rpc() waits of the apartment's thread polling efd (nested calls) */
              bool free_pending;     /* ended inside such a wait: the outermost one frees it */
              WPARAM seq; };         /* the last queued job's number (its WM_ORPC's wParam) */
-pthread_mutex_t apts_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<Apt *> apts;
+pthread_rwlock_t apts_lock = PTHREAD_RWLOCK_INITIALIZER;
+std::unordered_map<long, Apt *> apts;
 __thread Apt *my_apt;
 }
 __thread DWORD tt_com_call_client;   /* the client process of the incoming call this thread runs, 0 outside one */
@@ -453,10 +454,25 @@ Apt *sta_here(void)
             0, cls, name, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
         making = false;
     }
-    tt::ScopedLock l(apts_lock);
-    apts.push_back(a);
-    my_apt = a;
-    a_undo.end();
+    size_t extra = 64, rehash_b = 0;
+    {
+        tt::ScopedWrLock l(apts_lock);
+        bool probe_ok = true;
+        if (apts.size() + 1 >= apts.bucket_count())
+            probe_ok = tt::checked_mul(std::max<size_t>(apts.bucket_count(), (size_t)16), 3 * sizeof(void *), &rehash_b) &&
+                       tt::checked_add(extra, rehash_b, &extra);
+        if (!probe_ok || !tt::try_alloc_probe(extra)) {
+            l.unlock();
+            if (a->hwnd) fn<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(a->hwnd);
+            a_undo.end();
+            if (a->efd >= 0) close(a->efd);
+            delete a;
+            return nullptr;
+        }
+        apts[id] = a;
+        my_apt = a;
+        a_undo.end();
+    }
     return a;
 }
 typedef BOOL (WINAPI *post_t)(HWND, UINT, WPARAM, LPARAM);
@@ -499,17 +515,20 @@ void apt_leave(Apt *a)
     }
     tt_nosuspend_leave();
 }
+Apt *apt_find_enter(long apt)
+{
+    tt::ScopedRdLock l(apts_lock);
+    auto it = apts.find(apt);
+    if (it == apts.end() || it->second->dead) return nullptr;
+    apt_enter(it->second);
+    return it->second;
+}
 /* runs fn on apartment apt's thread without waiting for it (now when that is us or the MTA); false: the
  * apartment is gone */
 bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nullptr)
 {
     if (apt <= 0 || apt == tt_com_apartment()) { f(arg); return true; }
-    Apt *a = nullptr;
-    {
-        tt::ScopedLock l(apts_lock);
-        for (Apt *x : apts) if (x->id == apt && !x->dead) a = x;
-        if (a) apt_enter(a);
-    }
+    Apt *a = apt_find_enter(apt);
     if (!a) return false;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
@@ -531,12 +550,7 @@ bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
 HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nullptr)
 {
     if (apt <= 0 || apt == tt_com_apartment()) { f(arg); return S_OK; }
-    Apt *a = nullptr;
-    {
-        tt::ScopedLock l(apts_lock);
-        for (Apt *x : apts) if (x->id == apt && !x->dead) a = x;
-        if (a) apt_enter(a);
-    }
+    Apt *a = apt_find_enter(apt);
     if (!a) return RPC_E_DISCONNECTED_;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
@@ -585,10 +599,12 @@ uint64_t next_oid;   /* starts at a random value: a stale reference (pid reuse) 
 void record_disc_oid_locked(uint64_t oid)
 {
     if (disc_oids.count(oid)) return;
-    size_t extra = 64;
-    if ((float)(disc_oids.size() + 1) > disc_oids.max_load_factor() * (float)disc_oids.bucket_count())
-        extra += std::max<size_t>(disc_oids.bucket_count() * 2, 16) * sizeof(void *);
-    if (tt::try_alloc_probe(extra)) disc_oids.insert(oid);
+    size_t extra = 64, rehash_b = 0;
+    bool probe_ok = true;
+    if (disc_oids.size() + 1 >= disc_oids.bucket_count())
+        probe_ok = tt::checked_mul(std::max<size_t>(disc_oids.bucket_count(), (size_t)16), 3 * sizeof(void *), &rehash_b) &&
+                   tt::checked_add(extra, rehash_b, &extra);
+    if (probe_ok && tt::try_alloc_probe(extra)) disc_oids.insert(oid);
 }
 void free_export(Export *e) { for (ExportItf *x : e->itfs) delete x; delete e; }
 void pin_export_locked(Export *e, pthread_t self) { exp_pinners.push_back({ e, self, tt_thread_has_teb() ? tt_current()->tid : 0 }); }
@@ -3220,8 +3236,9 @@ void orpc::apartment_ended(long apt)
     Apt *a = nullptr;
     if (apt > 0) {
         {
-            tt::ScopedLock l(apts_lock);
-            for (size_t i = 0; i < apts.size(); i++) if (apts[i]->id == apt && apts[i] == my_apt) { a = apts[i]; apts[i] = apts.back(); apts.pop_back(); break; }
+            tt::ScopedWrLock l(apts_lock);
+            auto it = apts.find(apt);
+            if (it != apts.end() && it->second == my_apt) { a = it->second; apts.erase(it); }
         }
         if (a) {
             /* posted releases of this apartment's objects run now, on its thread; the queued calls fail with
