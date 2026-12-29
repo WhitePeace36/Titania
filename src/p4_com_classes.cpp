@@ -7615,12 +7615,12 @@ public:
             size_t idx = 0;
             if (!safe_read_wstr(fields_arg.bstrVal, &nm, true)) return fail(E_INVALIDARG);
             if (!flds_pin || !flds_pin.ptr()->find_field(nm, nullptr, &idx)) return fail(AD_ERR_ITEMNOTFOUND_);
-            if (!tt::try_vec_grow(ctx->cols, 1)) return fail(E_OUTOFMEMORY);
+            if (!tt::try_vec_grow(ctx->cols, ctx->cols.size() + 1)) return fail(E_OUTOFMEMORY);
             ctx->cols.push_back(idx);
         } else {
             LONG idx = 0;
             if (!ado_variant_to_index(&fields_arg, &idx) || idx < 0 || idx >= nf) return fail(AD_ERR_ITEMNOTFOUND_);
-            if (!tt::try_vec_grow(ctx->cols, 1)) return fail(E_OUTOFMEMORY);
+            if (!tt::try_vec_grow(ctx->cols, ctx->cols.size() + 1)) return fail(E_OUTOFMEMORY);
             ctx->cols.push_back((size_t)idx);
         }
 
