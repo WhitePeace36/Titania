@@ -158,10 +158,11 @@ enum { PEND_NORMAL = 1, PEND_POSIX = 2, PEND_FROM_DEAD = 4, PEND_MASK = 7, LNK_P
 /* Lock order: per-entry e->mu, then its guard (canonical (dev, ino) order for pairs) -> shard.mu.
  * No system call for a file is made under shard.mu. */
 constexpr size_t SHARD_COUNT = 32;
-struct shard {
+struct alignas(64) shard {
     pthread_rwlock_t mu = PTHREAD_RWLOCK_INITIALIZER;
     std::unordered_map<dev_ino, entry *, dev_ino_hash> entries;
 };
+static_assert(alignof(shard) >= 64 && (sizeof(shard) % 64) == 0);
 shard shards[SHARD_COUNT];
 inline shard &shard_for(dev_t dev, ino_t ino) { return shards[dev_ino_hash{}(dev_ino{ dev, ino }) & (SHARD_COUNT - 1)]; }
 pthread_mutex_t images_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -468,8 +469,17 @@ void count_out(entry *e, uint16_t mask)
     lock_bytes(e->fd, e->at, last, F_UNLCK);
 }
 /* ---- per-id OFD locks (OBJ_DEV for FILE_OBJECT, LNK_DEV for hard-link name) */
-pthread_mutex_t id_mu = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<dev_ino, int, dev_ino_hash> id_counts;
+constexpr size_t ID_SHARDS = 32;
+struct alignas(64) id_shard {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<dev_ino, int, dev_ino_hash> counts;
+};
+static_assert(alignof(id_shard) >= 64 && (sizeof(id_shard) % 64) == 0);
+id_shard id_shards[ID_SHARDS];
+inline id_shard &id_shard_for(dev_t vdev, uint64_t id)
+{
+    return id_shards[dev_ino_hash{}(dev_ino{ vdev, (ino_t)id }) & (ID_SHARDS - 1)];
+}
 uint64_t local_next_id = 1;
 uint64_t alloc_id(void)
 {
@@ -481,27 +491,30 @@ void id_in(dev_t vdev, uint64_t id)
 {
     if (!id) return;
     const int fd = lock_file(vdev, (ino_t)id);
-    tt::ScopedLock l(id_mu);
-    if (!id_counts[{ vdev, (ino_t)id }]++ && fd >= 0) lk(fd, F_OFD_SETLK, F_RDLCK, lock_place((ino_t)id));
+    id_shard &s = id_shard_for(vdev, id);
+    tt::ScopedLock l(s.mu);
+    if (!s.counts[{ vdev, (ino_t)id }]++ && fd >= 0) lk(fd, F_OFD_SETLK, F_RDLCK, lock_place((ino_t)id));
 }
 void id_out(dev_t vdev, uint64_t id)
 {
     if (!id) return;
     const int fd = lock_file(vdev, (ino_t)id);
-    tt::ScopedLock l(id_mu);
-    auto it = id_counts.find({ vdev, (ino_t)id });
-    if (it == id_counts.end()) return;
+    id_shard &s = id_shard_for(vdev, id);
+    tt::ScopedLock l(s.mu);
+    auto it = s.counts.find({ vdev, (ino_t)id });
+    if (it == s.counts.end()) return;
     if (!--it->second) {
-        id_counts.erase(it);
+        s.counts.erase(it);
         if (fd >= 0) lk(fd, F_OFD_SETLK, F_UNLCK, lock_place((ino_t)id));
     }
 }
 bool id_held_here(dev_t vdev, uint64_t id)
 {
     if (!id) return false;
-    tt::ScopedLock l(id_mu);
-    auto it = id_counts.find({ vdev, (ino_t)id });
-    return it != id_counts.end() && it->second > 0;
+    id_shard &s = id_shard_for(vdev, id);
+    tt::ScopedLock l(s.mu);
+    auto it = s.counts.find({ vdev, (ino_t)id });
+    return it != s.counts.end() && it->second > 0;
 }
 bool id_held_other(dev_t vdev, uint64_t id)
 {

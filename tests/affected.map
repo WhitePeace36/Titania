@@ -20453,3 +20453,10 @@ src/crypt32.cpp                       ^test_h32_scale_core_1440\b
 src/msxml.cpp                         ^test_h32_scale_core_1440\b
 src/propsys.cpp                       ^test_h32_scale_core_1440\b
 tests/test_h32_scale_core_1440.c      ^test_h32_scale_core_1440\b
+# test_h32_cont_io_1440: Bug Hunt 32 I/O & VM contention fixes (uring, share, sd_tail, AWE, writewatch)
+src/uring.cpp                         ^test_h32_cont_io_1440\b
+src/share.cpp                         ^test_h32_cont_io_1440\b
+src/util/sd_tail.h                    ^test_h32_cont_io_1440\b
+src/ntdll_vm.cpp                      ^test_h32_cont_io_1440\b
+src/writewatch.cpp                    ^test_h32_cont_io_1440\b
+tests/test_h32_cont_io_1440.c         ^test_h32_cont_io_1440\b
