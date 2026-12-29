@@ -21975,3 +21975,8 @@ src/shobj.cpp                         ^test_h36_p2_mf_shell_io_1440\b
 src/uri_handler.cpp                   ^test_h36_p2_mf_shell_io_1440\b
 src/msi_ext.cpp                       ^test_h36_p2_mf_shell_io_1440\b
 tests/test_h36_p2_mf_shell_io_1440.c  ^test_h36_p2_mf_shell_io_1440\b
+
+
+# test_h34_p1_pipe_cont_cio_1440: Bug Hunt 34 P1/P2 pipe.cpp (H34-CONT-01, H34-CIO-02/07, H34-PERF-13)
+src/pipe.cpp                           ^test_h34_p1_pipe_cont_cio_1440\b
+tests/test_h34_p1_pipe_cont_cio_1440.c ^test_h34_p1_pipe_cont_cio_1440\b
