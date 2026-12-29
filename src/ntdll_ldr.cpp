@@ -2060,6 +2060,9 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
     if (new_flags && !tt_probe_write_range(new_flags, sizeof(ULONG), &pst)) return pst;
     if (file_name_size && !tt_probe_write_range(file_name_size, sizeof(SIZE_T), &pst)) return pst;
     if (required_length && !tt_probe_write_range(required_length, sizeof(SIZE_T), &pst)) return pst;
+    UNICODE_STRING orig_static = {};
+    if (static_str && !tt_peek_copy(&orig_static, static_str, sizeof orig_static))
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACCESS_VIOLATION;
     if (orig.empty()) return ST_INVALID_PARAMETER;
 
     /* Append extension if original_name has no dot after the last path separator */
@@ -2144,36 +2147,101 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
     }
 
     if (redirected.empty()) return ST_SXS_KEY_NOT_FOUND;
+    if (redirected.size() > 0x7FFEu) return ST_BUFFER_OVERFLOW;
 
-    SIZE_T need_bytes = (redirected.size() + 1) * sizeof(WCHAR);
-    if (required_length) *required_length = need_bytes;
-    if (file_name_size) *file_name_size = redirected.size() * sizeof(WCHAR);
+    const SIZE_T str_bytes = redirected.size() * sizeof(WCHAR);
+    const SIZE_T need_bytes = (redirected.size() + 1u) * sizeof(WCHAR);
+    auto poke_fault = []() -> NTSTATUS {
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACCESS_VIOLATION;
+    };
 
-    UNICODE_STRING *chosen = nullptr;
-    if (static_str && static_str->Buffer && static_str->MaximumLength >= need_bytes) {
-        if (!tt_probe_write_range(static_str->Buffer, need_bytes, &pst)) return pst;
-        memcpy(static_str->Buffer, redirected.data(), redirected.size() * 2);
-        static_str->Buffer[redirected.size()] = 0;
-        static_str->Length = (USHORT)(redirected.size() * 2);
-        chosen = static_str;
-    } else if (dynamic_str) {
-        UNICODE_STRING dyn_hdr = {};
-        WCHAR *alloc_dyn = nullptr;
-        NTSTATUS st = prepare_ustr(redirected, dyn_hdr, alloc_dyn);
-        if (st) return st;
-        st = publish_ustr(dynamic_str, dyn_hdr);
-        if (st) {
-            free_guest_ustr_buf(alloc_dyn);
-            return st;
+    const bool use_static = static_str && orig_static.Buffer && orig_static.MaximumLength >= need_bytes;
+    if (!use_static && !dynamic_str) {
+        if (required_length && !tt_probe_write_range(required_length, sizeof(*required_length), &pst)) return pst;
+        if (file_name_size && !tt_probe_write_range(file_name_size, sizeof(*file_name_size), &pst)) return pst;
+        SIZE_T orig_req = 0;
+        if (required_length) (void)tt_peek_copy(&orig_req, required_length, sizeof orig_req);
+        if (required_length && !tt_poke_copy(required_length, &need_bytes, sizeof need_bytes)) return poke_fault();
+        if (file_name_size && !tt_poke_copy(file_name_size, &str_bytes, sizeof str_bytes)) {
+            NTSTATUS fst = poke_fault();
+            if (required_length) (void)tt_poke_copy(required_length, &orig_req, sizeof orig_req);
+            return fst;
         }
-        chosen = dynamic_str;
-    } else {
         return ST_BUFFER_TOO_SMALL;
     }
 
-    if (new_name) *new_name = chosen;
-    if (new_flags) *new_flags = (chosen == dynamic_str) ? 1u /* RTL_DOS_APPLY_FILE_REDIRECTION_USTR_OUTFLAG_DYNAMIC_STRING_USED */ : 0u;
+    UNICODE_STRING *chosen = use_static ? static_str : dynamic_str;
+    UNICODE_STRING chosen_hdr = {}, orig_chosen = {};
+    WCHAR *alloc_dyn = nullptr;
+
+    if (use_static) {
+        if (!tt_probe_write_range(orig_static.Buffer, need_bytes, &pst) ||
+            !tt_probe_write_range(static_str, sizeof(*static_str), &pst) ||
+            (new_name && !tt_probe_write_range(new_name, sizeof(*new_name), &pst)) ||
+            (new_flags && !tt_probe_write_range(new_flags, sizeof(ULONG), &pst)) ||
+            (file_name_size && !tt_probe_write_range(file_name_size, sizeof(SIZE_T), &pst)) ||
+            (required_length && !tt_probe_write_range(required_length, sizeof(SIZE_T), &pst)))
+            return pst;
+        orig_chosen = orig_static;
+        chosen_hdr = orig_static;
+        chosen_hdr.Length = (USHORT)str_bytes;
+    } else {
+        if (!tt_probe_write_range(dynamic_str, sizeof(*dynamic_str), &pst) ||
+            (new_name && !tt_probe_write_range(new_name, sizeof(*new_name), &pst)) ||
+            (new_flags && !tt_probe_write_range(new_flags, sizeof(ULONG), &pst)) ||
+            (file_name_size && !tt_probe_write_range(file_name_size, sizeof(SIZE_T), &pst)) ||
+            (required_length && !tt_probe_write_range(required_length, sizeof(SIZE_T), &pst)))
+            return pst;
+        NTSTATUS st = prepare_ustr(redirected, chosen_hdr, alloc_dyn);
+        if (st) return st;
+        if (!tt_probe_write_range(dynamic_str, sizeof(*dynamic_str), &pst) ||
+            (new_name && !tt_probe_write_range(new_name, sizeof(*new_name), &pst)) ||
+            (new_flags && !tt_probe_write_range(new_flags, sizeof(ULONG), &pst)) ||
+            (file_name_size && !tt_probe_write_range(file_name_size, sizeof(SIZE_T), &pst)) ||
+            (required_length && !tt_probe_write_range(required_length, sizeof(SIZE_T), &pst))) {
+            free_guest_ustr_buf(alloc_dyn);
+            return pst;
+        }
+        (void)tt_peek_copy(&orig_chosen, dynamic_str, sizeof orig_chosen);
+    }
+
+    SIZE_T orig_req = 0, orig_fns = 0;
+    UNICODE_STRING *orig_nn = nullptr;
+    if (required_length) (void)tt_peek_copy(&orig_req, required_length, sizeof orig_req);
+    if (file_name_size) (void)tt_peek_copy(&orig_fns, file_name_size, sizeof orig_fns);
+    if (new_name) (void)tt_peek_copy(&orig_nn, new_name, sizeof orig_nn);
+
+    if (use_static && !tt_poke_copy(orig_static.Buffer, redirected.c_str(), need_bytes))
+        return poke_fault();
+
+    ULONG out_flags = use_static ? 0u : 1u /* RTL_DOS_APPLY_FILE_REDIRECTION_USTR_OUTFLAG_DYNAMIC_STRING_USED */;
+    bool wrote_chosen = false, wrote_req = false, wrote_fns = false, wrote_nn = false;
+    if (!tt_poke_copy(chosen, &chosen_hdr, sizeof chosen_hdr)) goto fail_poke;
+    wrote_chosen = true;
+    if (required_length) {
+        if (!tt_poke_copy(required_length, &need_bytes, sizeof need_bytes)) goto fail_poke;
+        wrote_req = true;
+    }
+    if (file_name_size) {
+        if (!tt_poke_copy(file_name_size, &str_bytes, sizeof str_bytes)) goto fail_poke;
+        wrote_fns = true;
+    }
+    if (new_name) {
+        if (!tt_poke_copy(new_name, &chosen, sizeof chosen)) goto fail_poke;
+        wrote_nn = true;
+    }
+    if (new_flags && !tt_poke_copy(new_flags, &out_flags, sizeof out_flags)) goto fail_poke;
     return ST_SUCCESS;
+
+fail_poke: {
+        NTSTATUS fst = poke_fault();
+        if (wrote_nn) (void)tt_poke_copy(new_name, &orig_nn, sizeof orig_nn);
+        if (wrote_fns) (void)tt_poke_copy(file_name_size, &orig_fns, sizeof orig_fns);
+        if (wrote_req) (void)tt_poke_copy(required_length, &orig_req, sizeof orig_req);
+        if (wrote_chosen) (void)tt_poke_copy(chosen, &orig_chosen, sizeof orig_chosen);
+        free_guest_ustr_buf(alloc_dyn);
+        return fst;
+    }
 }
 
 /* ================================================================== Win11 / Server 2025 Ldr* / Ldrp* (37 exports) */
@@ -2510,16 +2578,31 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileKeyOption(HANDLE key, const WCHAR *va
     std::vector<BYTE> kvi;
     ULONG vtype = 0, dlen = 0;
     NTSTATUS st = query_value_partial(key, &vus, kvi, &vtype, &dlen, buf_size);
+    auto poke_fault = []() -> NTSTATUS {
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACCESS_VIOLATION;
+    };
     if ((st == ST_SUCCESS || st == ST_BUFFER_OVERFLOW) && type != 0 && vtype != type)
         return ST_OBJECT_TYPE_MISMATCH;
     if (st == ST_BUFFER_OVERFLOW || st == ST_BUFFER_TOO_SMALL) {
-        if (ret_len) *ret_len = dlen;
+        if (ret_len) {
+            if (!tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return pst;
+            if (!tt_poke_copy(ret_len, &dlen, sizeof dlen)) return poke_fault();
+        }
         return st;
     }
     if (st) return st;
-    if (ret_len) *ret_len = dlen;
-    if (!buf || buf_size < dlen) return ST_BUFFER_OVERFLOW;
-    if (dlen && 12u + dlen <= kvi.size()) memcpy(buf, kvi.data() + 12, dlen);
+    if (!buf || buf_size < dlen) {
+        if (ret_len) {
+            if (!tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return pst;
+            if (!tt_poke_copy(ret_len, &dlen, sizeof dlen)) return poke_fault();
+        }
+        return ST_BUFFER_OVERFLOW;
+    }
+    const bool copy_data = dlen && 12u + dlen <= kvi.size();
+    if (copy_data && !tt_probe_write_range(buf, dlen, &pst)) return pst;
+    if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return pst;
+    if (copy_data && !tt_poke_copy(buf, kvi.data() + 12, dlen)) return poke_fault();
+    if (ret_len && !tt_poke_copy(ret_len, &dlen, sizeof dlen)) return poke_fault();
     return ST_SUCCESS;
 }
 

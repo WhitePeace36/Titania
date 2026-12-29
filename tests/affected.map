@@ -21909,3 +21909,7 @@ tests/test_h36_p1_u02_ntstr_1440.c    ^test_h36_p1_u02_ntstr_1440\b
 src/orpc.cpp                          ^test_h42_p0_orpc_alpc_1440\b
 src/ntdll_alpc_ext.cpp                ^test_h42_p0_orpc_alpc_1440\b
 tests/test_h42_p0_orpc_alpc_1440.c    ^test_h42_p0_orpc_alpc_1440\b
+# test_h43_p0_iwa02_ldr_sec_1440: Bug Hunt 43 P0 H43-IWA-02 (ntdll_ldr, ntdll_sec_ext)
+src/ntdll_ldr.cpp                     ^test_h43_p0_iwa02_ldr_sec_1440\b
+src/ntdll_sec_ext.cpp                 ^test_h43_p0_iwa02_ldr_sec_1440\b
+tests/test_h43_p0_iwa02_ldr_sec_1440.c ^test_h43_p0_iwa02_ldr_sec_1440\b

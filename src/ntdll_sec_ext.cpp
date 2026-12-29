@@ -611,7 +611,7 @@ static WINAPI BOOLEAN tt_RtlFirstFreeAce(ACL_ *acl, void **ace)
     if (!ace || !tt_probe_write_val(ace, (void *)nullptr, &st)) return FALSE;
     if (!acl || !tt_probe_read_range(acl, sizeof(ACL_), &st)) return FALSE;
     ACL_ hdr = {};
-    tt_read_once(hdr, acl);
+    if (!tt_peek_copy(&hdr, acl, sizeof(hdr))) return FALSE;
     if (hdr.AclRevision < 2 || hdr.AclRevision > 4) return FALSE;
     if (hdr.AclSize < sizeof(ACL_)) return hdr.AceCount == 0 ? TRUE : FALSE;
     if (!tt_probe_read_range(acl, hdr.AclSize, &st)) return FALSE;
@@ -619,12 +619,13 @@ static WINAPI BOOLEAN tt_RtlFirstFreeAce(ACL_ *acl, void **ace)
     for (WORD i = 0; i < hdr.AceCount; i++) {
         if ((size_t)(lim - p) < sizeof(ACE_HDR_)) return FALSE;
         WORD sz = 0;
-        tt_read_once(sz, p + 2);
-        if ((size_t)(lim - p) < sz) return FALSE;
+        if (!tt_peek_u16(p + 2, &sz)) return FALSE;
+        if (sz == 0) break; /* Win11: AceSize==0 stops advancing; break avoids O(AceCount) spin */
+        if (sz < sizeof(ACE_HDR_) || (size_t)(lim - p) < sz) return FALSE;
         p += sz;
     }
-    *ace = (p <= lim) ? (void *)p : nullptr;
-    return TRUE;
+    void *out = (p <= lim) ? (void *)p : nullptr;
+    return tt_poke(ace, out) ? TRUE : FALSE;
 }
 
 static WINAPI NTSTATUS tt_RtlAddAce(ACL_ *acl, DWORD rev, DWORD start, const void *list, DWORD list_len)
@@ -1698,13 +1699,20 @@ static DWORD rtl_caller_il_rid(void)
 
 static bool rtl_sacl_label_needs_relabel(const ACL_ *sacl, DWORD limit_il)
 {
-    if (!sacl) return false;
+    if (!sacl || sacl->AclSize < sizeof(ACL_)) return false;
     const BYTE *p = (const BYTE *)(sacl + 1);
-    for (WORD i = 0; i < sacl->AceCount; i++, p += tt_rd16_le(p + 2)) {
-        if (p[0] != 0x11) continue;
-        const BYTE *sid = p + 8;
-        if (sid[0] == 1 && sid[1] == 1 && memcmp(sid + 2, "\0\0\0\0\0\x10", 6) == 0 && tt_rd32_le(sid + 8) > limit_il)
-            return true;
+    const BYTE *lim = (const BYTE *)sacl + sacl->AclSize;
+    for (WORD i = 0; i < sacl->AceCount; i++) {
+        if ((size_t)(lim - p) < sizeof(ACE_HDR_)) break;
+        const WORD ace_sz = tt_rd16_le(p + 2);
+        if (ace_sz < sizeof(ACE_HDR_) || (size_t)(lim - p) < ace_sz) break;
+        if (p[0] == 0x11 && ace_sz >= 20u /* ACE_HDR_(4) + Mask(4) + S-1-16-X SID(12) */) {
+            const BYTE *sid = p + 8;
+            if (sid[0] == 1 && sid[1] == 1 && memcmp(sid + 2, "\0\0\0\0\0\x10", 6) == 0 &&
+                tt_rd32_le(sid + 8) > limit_il)
+                return true;
+        }
+        p += ace_sz;
     }
     return false;
 }
