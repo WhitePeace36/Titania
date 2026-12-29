@@ -1203,9 +1203,9 @@ static BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA 
     if (lvl != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (is_pipe_root_path(p)) {
-        if (!d || !tt_mem_writable(d, sizeof(*d))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        memset(d, 0, sizeof(*d));
-        d->dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+        WIN32_FILE_ATTRIBUTE_DATA out{};
+        out.dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+        if (!d || !tt_mem_writable(d, sizeof(*d)) || !tt_poke_copy(d, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
     if (is_raw_disk_device_path(p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1240,10 +1240,12 @@ static BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA 
     }
     if (tt_share_path_delete_pending(st.st_dev, st.st_ino, u)) { free_u(); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* STATUS_DELETE_PENDING */
     if (!d || !tt_mem_writable(d, sizeof(*d))) { free_u(); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    d->dwFileAttributes = attrs_from_stat(&st, u, nullptr, &birth) | rp; free_u();
-    unix_to_ft(&birth, &d->ftCreationTime); unix_to_ft(&tt_atime(st, birth), &d->ftLastAccessTime); unix_to_ft(&tt_mtime(st, birth), &d->ftLastWriteTime);
+    WIN32_FILE_ATTRIBUTE_DATA out{};
+    out.dwFileAttributes = attrs_from_stat(&st, u, nullptr, &birth) | rp; free_u();
+    unix_to_ft(&birth, &out.ftCreationTime); unix_to_ft(&tt_atime(st, birth), &out.ftLastAccessTime); unix_to_ft(&tt_mtime(st, birth), &out.ftLastWriteTime);
     uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
-    d->nFileSizeHigh = (DWORD)(sz >> 32); d->nFileSizeLow = (DWORD)sz;
+    out.nFileSizeHigh = (DWORD)(sz >> 32); out.nFileSizeLow = (DWORD)sz;
+    if (!tt_poke_copy(d, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
@@ -1835,9 +1837,10 @@ static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
     if (peb_cwd_w(ws)) {
         DWORD l = (DWORD)ws.size();
         if (l >= n) return l + 1;
-        if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return 0; }
-        memcpy(buf, ws.data(), (size_t)l * 2);
-        buf[l] = 0;
+        if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2) || !tt_poke_copy(buf, ws.c_str(), (size_t)(l + 1) * 2)) {
+            tt_set_last_error(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
+            return 0;
+        }
         return l;
     }
     char *tmp = tt_cwd_get();
@@ -1847,8 +1850,9 @@ static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     DWORD l = (DWORD)tt_wcslen(w);
     if (l >= n) { free(w); return l + 1; }
-    if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { free(w); tt_set_last_error(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return 0; }
-    memcpy(buf, w, (l + 1) * 2); free(w);
+    bool ok = buf && tt_mem_writable(buf, (size_t)(l + 1) * 2) && tt_poke_copy(buf, w, (size_t)(l + 1) * 2);
+    free(w);
+    if (!ok) { tt_set_last_error(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return 0; }
     return l;
 }
 DWORD tt_cwd_w(DWORD n, WCHAR *buf) { return tt_GetCurrentDirectoryW(n, buf); }   /* (rtl_path.cpp) */
@@ -2322,8 +2326,18 @@ static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
     size_t wl = w ? tt_wcslen(w) : l;
     if (wl >= n || !d) { free(w); return (DWORD)(wl + 1); }
     if (!tt_mem_writable(d, (wl + 1) * 2)) { free(w); tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (w) { memmove(d, w, (wl + 1) * 2); free(w); }
-    else memmove(d, s, (l + 1) * 2);
+    if (w) {
+        bool copied = tt_poke_copy(d, w, (wl + 1) * 2);
+        free(w);
+        if (!copied) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    } else {
+        std::u16string tmp;
+        if (!tt::try_str_reset_resize(tmp, l + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        if (!tt_peek_copy(&tmp[0], s, (l + 1) * 2) || !tt_poke_copy(d, tmp.data(), (l + 1) * 2)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
+        }
+    }
     return (DWORD)wl;
 }
 static WINAPI DWORD tt_GetShortPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
@@ -2339,8 +2353,18 @@ static WINAPI DWORD tt_GetShortPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
     size_t wl = w ? tt_wcslen(w) : l;
     if (wl >= n || !d) { free(w); return (DWORD)(wl + 1); }
     if (!tt_mem_writable(d, (wl + 1) * 2)) { free(w); tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (w) { memmove(d, w, (wl + 1) * 2); free(w); }
-    else memmove(d, s, (l + 1) * 2);
+    if (w) {
+        bool copied = tt_poke_copy(d, w, (wl + 1) * 2);
+        free(w);
+        if (!copied) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    } else {
+        std::u16string tmp;
+        if (!tt::try_str_reset_resize(tmp, l + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        if (!tt_peek_copy(&tmp[0], s, (l + 1) * 2) || !tt_poke_copy(d, tmp.data(), (l + 1) * 2)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
+        }
+    }
     return (DWORD)wl;
 }
 static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n)
@@ -2353,8 +2377,7 @@ static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n)
     tt::UA a(res.c_str(), tt_file_cp());
     size_t al = strlen(a);
     if (al >= n || !d) return (DWORD)(al + 1);
-    if (!tt_mem_writable(d, al + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    memmove(d, a, al + 1);
+    if (!tt_mem_writable(d, al + 1) || !tt_poke_copy(d, a, al + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return (DWORD)al;
 }
 /* drives: C: (drive_c), Z: (the host's /, unless TITANIA_NO_Z_DRIVE=1) and every prefix dosdevices/<letter>: link that leads to a directory */
@@ -2713,15 +2736,15 @@ static WINAPI BOOL tt_GetVolumeInformationW(LPCWSTR r, LPWSTR name, DWORD nl, DW
     if (serial && !tt_mem_writable(serial, sizeof *serial)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (maxc && !tt_mem_writable(maxc, sizeof *maxc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (flags && !tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (name) {
-        if (!lbl.empty()) memcpy(name, lbl.c_str(), lbl.size() * sizeof(WCHAR));
-        name[lbl.size()] = 0;
-    }
-    if (serial) *serial = drive_serial(d);
+    DWORD ser = serial ? drive_serial(d) : 0;
+    DWORD flg = fat ? TT_FAT_FLAGS : TT_NTFS_FLAGS;
+    if (name && !tt_poke_copy(name, lbl.c_str(), (lbl.size() + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (serial && !tt_poke(serial, ser)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     /* NTFS volume flags: CASE_SENSITIVE_SEARCH | CASE_PRESERVED_NAMES | UNICODE_ON_DISK | PERSISTENT_ACLS |
      * SUPPORTS_SPARSE_FILES | SUPPORTS_REPARSE_POINTS | SUPPORTS_OBJECT_IDS | NAMED_STREAMS | SUPPORTS_HARD_LINKS | SUPPORTS_OPEN_BY_FILE_ID */
-    if (maxc) *maxc = 255; if (flags) *flags = fat ? TT_FAT_FLAGS : TT_NTFS_FLAGS;
-    if (fs) memcpy(fs, kind, kl * sizeof(WCHAR));
+    if (maxc && !tt_poke(maxc, (DWORD)255)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (flags && !tt_poke(flags, flg)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (fs && !tt_poke_copy(fs, kind, kl * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
@@ -3950,8 +3973,7 @@ static WINAPI DWORD tt_GetCurrentDirectoryA(DWORD n, LPSTR buf)
     if (!a.c_str()) { free(tmp); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     DWORD al = (DWORD)strlen(a);
     if (al >= n || !buf) { free(tmp); return al + 1; }
-    if (!tt_mem_writable(buf, al + 1)) { free(tmp); tt_set_last_error(ERROR_NOACCESS); return 0; }
-    memcpy(buf, a, al + 1);
+    if (!tt_mem_writable(buf, al + 1) || !tt_poke_copy(buf, a, al + 1)) { free(tmp); tt_set_last_error(ERROR_NOACCESS); return 0; }
     free(tmp);
     return al;
 }

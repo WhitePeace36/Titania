@@ -16,6 +16,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include "util/com_box.h"
 #include <memory>
 #include <new>
 #include <pthread.h>
@@ -579,6 +580,61 @@ static HRESULT disp_put_arg(const DispSnap &s, VARIANT *out)
     return variant_copy_ind(out, &s.arg0);
 }
 
+struct BstrGuard {
+    BSTR b = nullptr;
+    tt::UnwindUndo u_;
+    static void drop(void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); }
+    __attribute__((always_inline)) explicit BstrGuard(BSTR s = nullptr) : b(s), u_(s, drop) {}
+    __attribute__((always_inline)) ~BstrGuard() { u_.end(); if (b) tt_SysFreeString(b); }
+    void reset(BSTR s = nullptr) { BSTR old = b; b = s; u_.held(s); if (old) tt_SysFreeString(old); }
+    BSTR detach() { BSTR r = b; b = nullptr; u_.held(nullptr); return r; }
+    BstrGuard(const BstrGuard &) = delete;
+    BstrGuard &operator=(const BstrGuard &) = delete;
+};
+
+template <class T>
+struct OwnComGuard {
+    T *p = nullptr;
+    tt::UnwindUndo u_;
+    static void drop(void *x) { if (x && !tt_unwind_ending) static_cast<T *>(x)->Release(); }
+    __attribute__((always_inline)) explicit OwnComGuard(T *v = nullptr) : p(v), u_(v, drop) {}
+    __attribute__((always_inline)) ~OwnComGuard() { u_.end(); if (p) p->Release(); }
+    void reset(T *v = nullptr) { T *old = p; p = v; u_.held(v); if (old) old->Release(); }
+    T *detach() { T *r = p; p = nullptr; u_.held(nullptr); return r; }
+    OwnComGuard(const OwnComGuard &) = delete;
+    OwnComGuard &operator=(const OwnComGuard &) = delete;
+};
+
+struct BoxVar {
+    VARIANT *v = nullptr;
+    tt::UnwindUndo u_;
+    static void drop(void *p)
+    {
+        if (!p) return;
+        auto *vp = static_cast<VARIANT *>(p);
+        VARIANT tmp = *vp;
+        delete vp;
+        if (!tt_unwind_ending) tt_VariantClear(&tmp);
+    }
+    __attribute__((always_inline)) BoxVar() : u_(nullptr, drop)
+    {
+        v = new (std::nothrow) VARIANT;
+        if (v) { tt_VariantInit(v); u_.held(v); }
+    }
+    __attribute__((always_inline)) ~BoxVar()
+    {
+        u_.end();
+        if (v) {
+            VARIANT tmp = *v;
+            delete v;
+            v = nullptr;
+            tt_VariantClear(&tmp);
+        }
+    }
+    BoxVar(const BoxVar &) = delete;
+    BoxVar &operator=(const BoxVar &) = delete;
+};
+
 static bool disp_arg_bstr(const DispSnap &s, UINT idx, BSTR *out, bool *owned)
 {
     *out = nullptr; *owned = false;
@@ -600,11 +656,10 @@ static bool disp_arg_bstr(const DispSnap &s, UINT idx, BSTR *out, bool *owned)
         *owned = true;
         return true;
     }
-    VARIANT ind; tt_VariantInit(&ind);
-    if (FAILED(variant_copy_ind(&ind, &v))) return false;
+    BoxVar ind;
+    if (!ind.v || FAILED(variant_copy_ind(ind.v, &v))) return false;
     VARIANT tmp; tt_VariantInit(&tmp);
-    bool ok = SUCCEEDED(tt_VariantChangeType(&tmp, &ind, 0, VT_BSTR));
-    tt_VariantClear(&ind);
+    bool ok = SUCCEEDED(tt_VariantChangeType(&tmp, ind.v, 0, VT_BSTR));
     if (ok) { *out = tmp.bstrVal; *owned = true; }
     return ok;
 }
@@ -636,11 +691,10 @@ static LONG disp_arg_long(const DispSnap &s, UINT idx, LONG def = 0)
     VARIANT v;
     if (!disp_arg(s, idx, &v)) return def;
     if (v.vt == VT_I4 || v.vt == VT_INT) return v.lVal;
-    VARIANT ind; tt_VariantInit(&ind);
-    if (FAILED(variant_copy_ind(&ind, &v))) return def;
+    BoxVar ind;
+    if (!ind.v || FAILED(variant_copy_ind(ind.v, &v))) return def;
     VARIANT tmp; tt_VariantInit(&tmp);
-    LONG out = SUCCEEDED(tt_VariantChangeType(&tmp, &ind, 0, VT_I4)) ? tmp.lVal : def;
-    tt_VariantClear(&ind);
+    LONG out = SUCCEEDED(tt_VariantChangeType(&tmp, ind.v, 0, VT_I4)) ? tmp.lVal : def;
     return out;
 }
 
@@ -653,44 +707,52 @@ static IDispatch *disp_arg_disp(const DispSnap &s, UINT idx)
     return nullptr;
 }
 
-static void set_result_disp(VARIANT *res, IDispatch *d)
+static HRESULT set_result_disp(VARIANT *res, IDispatch *d)
 {
-    if (!res) { if (d) d->Release(); return; }
-    tt_VariantInit(res);
-    res->vt = VT_DISPATCH;
-    res->pdispVal = d;   /* transfers caller's reference */
+    if (!res) { if (d) d->Release(); return S_OK; }
+    VARIANT v; tt_VariantInit(&v);
+    v.vt = VT_DISPATCH;
+    v.pdispVal = d;   /* transfers caller's reference */
+    if (!wb_poke(res, v)) { if (d) d->Release(); return E_POINTER; }
+    return S_OK;
 }
 
-static void set_result_unk(VARIANT *res, tt::IUnknown *u)
+static HRESULT set_result_unk(VARIANT *res, tt::IUnknown *u)
 {
-    if (!res) { if (u) u->Release(); return; }
-    tt_VariantInit(res);
-    res->vt = VT_UNKNOWN;
-    res->punkVal = u;    /* transfers caller's reference */
+    if (!res) { if (u) u->Release(); return S_OK; }
+    VARIANT v; tt_VariantInit(&v);
+    v.vt = VT_UNKNOWN;
+    v.punkVal = u;    /* transfers caller's reference */
+    if (!wb_poke(res, v)) { if (u) u->Release(); return E_POINTER; }
+    return S_OK;
 }
 
-static void set_result_bstr(VARIANT *res, BSTR b)
+static HRESULT set_result_bstr(VARIANT *res, BSTR b)
 {
-    if (!res) { tt_SysFreeString(b); return; }
-    tt_VariantInit(res);
-    res->vt = VT_BSTR;
-    res->bstrVal = b;
+    if (!res) { tt_SysFreeString(b); return S_OK; }
+    VARIANT v; tt_VariantInit(&v);
+    v.vt = VT_BSTR;
+    v.bstrVal = b;
+    if (!wb_poke(res, v)) { tt_SysFreeString(b); return E_POINTER; }
+    return S_OK;
 }
 
-static void set_result_i4(VARIANT *res, LONG v)
+static HRESULT set_result_i4(VARIANT *res, LONG val)
 {
-    if (!res) return;
-    tt_VariantInit(res);
-    res->vt = VT_I4;
-    res->lVal = v;
+    if (!res) return S_OK;
+    VARIANT v; tt_VariantInit(&v);
+    v.vt = VT_I4;
+    v.lVal = val;
+    return wb_poke(res, v) ? S_OK : E_POINTER;
 }
 
-static void set_result_bool(VARIANT *res, VARIANT_BOOL v)
+static HRESULT set_result_bool(VARIANT *res, VARIANT_BOOL val)
 {
-    if (!res) return;
-    tt_VariantInit(res);
-    res->vt = VT_BOOL;
-    res->boolVal = v;
+    if (!res) return S_OK;
+    VARIANT v; tt_VariantInit(&v);
+    v.vt = VT_BOOL;
+    v.boolVal = val;
+    return wb_poke(res, v) ? S_OK : E_POINTER;
 }
 
 /* ------------------------------------------------------------------ IEnumVARIANT over dispatch snapshot */
@@ -897,15 +959,16 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override { size_t cnt = 0; const auto *t = disp_tab(&cnt); return lookup_dispid(t, cnt, names, n, ids); }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemPrivilege> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         if (id == DISPID_VALUE_) {
             if (flags & DISPATCH_PROPERTYPUT_) return put_IsEnabled(disp_arg_long(dp, 0, 0) ? VARIANT_TRUE : VARIANT_FALSE);
-            VARIANT_BOOL v = VARIANT_FALSE; HRESULT hr = get_IsEnabled(&v); if (SUCCEEDED(hr)) set_result_bool(res, v); return hr;
+            VARIANT_BOOL v = VARIANT_FALSE; HRESULT hr = get_IsEnabled(&v); if (SUCCEEDED(hr)) hr = set_result_bool(res, v); return hr;
         }
-        if (id == 1) { BSTR b = nullptr; HRESULT hr = get_Name(&b); if (SUCCEEDED(hr)) set_result_bstr(res, b); return hr; }
-        if (id == 2) { BSTR b = nullptr; HRESULT hr = get_DisplayName(&b); if (SUCCEEDED(hr)) set_result_bstr(res, b); return hr; }
-        if (id == 3) { LONG v = 0; HRESULT hr = get_Identifier(&v); if (SUCCEEDED(hr)) set_result_i4(res, v); return hr; }
+        if (id == 1) { BSTR b = nullptr; HRESULT hr = get_Name(&b); if (SUCCEEDED(hr)) hr = set_result_bstr(res, b); return hr; }
+        if (id == 2) { BSTR b = nullptr; HRESULT hr = get_DisplayName(&b); if (SUCCEEDED(hr)) hr = set_result_bstr(res, b); return hr; }
+        if (id == 3) { LONG v = 0; HRESULT hr = get_Identifier(&v); if (SUCCEEDED(hr)) hr = set_result_i4(res, v); return hr; }
         return DISP_E_MEMBERNOTFOUND;
     }
     HRESULT WINAPI get_IsEnabled(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = __atomic_load_n(&st_->enabled, __ATOMIC_ACQUIRE); return S_OK; }
@@ -949,22 +1012,22 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override { size_t cnt = 0; const auto *t = disp_tab(&cnt); return lookup_dispid(t, cnt, names, n, ids); }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemPrivilegeSet> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         switch (id) {
-        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) set_result_unk(res, u); return hr; }
-        case DISPID_VALUE_: { ISWbemPrivilege *pr = nullptr; HRESULT hr = Item(disp_arg_long(dp, 0, 0), &pr); if (SUCCEEDED(hr)) set_result_disp(res, pr); return hr; }
-        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) set_result_i4(res, c); return hr; }
-        case 2: { ISWbemPrivilege *pr = nullptr; HRESULT hr = Add(disp_arg_long(dp, 0, 0), disp_arg_long(dp, 1, VARIANT_TRUE) ? VARIANT_TRUE : VARIANT_FALSE, &pr); if (SUCCEEDED(hr)) set_result_disp(res, pr); return hr; }
+        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) hr = set_result_unk(res, u); return hr; }
+        case DISPID_VALUE_: { ISWbemPrivilege *pr = nullptr; HRESULT hr = Item(disp_arg_long(dp, 0, 0), &pr); if (SUCCEEDED(hr)) hr = set_result_disp(res, pr); return hr; }
+        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) hr = set_result_i4(res, c); return hr; }
+        case 2: { ISWbemPrivilege *pr = nullptr; HRESULT hr = Add(disp_arg_long(dp, 0, 0), disp_arg_long(dp, 1, VARIANT_TRUE) ? VARIANT_TRUE : VARIANT_FALSE, &pr); if (SUCCEEDED(hr)) hr = set_result_disp(res, pr); return hr; }
         case 3: return Remove(disp_arg_long(dp, 0, 0));
         case 4: return DeleteAll();
         case 5: {
-            BSTR s = nullptr; bool own = false;
-            if (!disp_arg_bstr(dp, 0, &s, &own) || !s) { if (own) tt_SysFreeString(s); return DISP_E_TYPEMISMATCH; }
+            DispBstr s(dp, 0, true);
+            if (!s.ok) return DISP_E_TYPEMISMATCH;
             ISWbemPrivilege *pr = nullptr;
             HRESULT hr = AddAsString(s, disp_arg_long(dp, 1, VARIANT_TRUE) ? VARIANT_TRUE : VARIANT_FALSE, &pr);
-            if (own) tt_SysFreeString(s);
-            if (SUCCEEDED(hr)) set_result_disp(res, pr);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, pr);
             return hr;
         }
         default: return DISP_E_MEMBERNOTFOUND;
@@ -1105,17 +1168,18 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemSecurity> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         if (id == 1) {
             if (flags & DISPATCH_PROPERTYPUT_) return put_ImpersonationLevel(disp_arg_long(dp, 0, imp_));
-            LONG v = 0; HRESULT hr = get_ImpersonationLevel(&v); if (SUCCEEDED(hr)) set_result_i4(res, v); return hr;
+            LONG v = 0; HRESULT hr = get_ImpersonationLevel(&v); if (SUCCEEDED(hr)) hr = set_result_i4(res, v); return hr;
         }
         if (id == 2) {
             if (flags & DISPATCH_PROPERTYPUT_) return put_AuthenticationLevel(disp_arg_long(dp, 0, auth_));
-            LONG v = 0; HRESULT hr = get_AuthenticationLevel(&v); if (SUCCEEDED(hr)) set_result_i4(res, v); return hr;
+            LONG v = 0; HRESULT hr = get_AuthenticationLevel(&v); if (SUCCEEDED(hr)) hr = set_result_i4(res, v); return hr;
         }
-        if (id == 3) { ISWbemPrivilegeSet *ps = nullptr; HRESULT hr = get_Privileges(&ps); if (SUCCEEDED(hr)) set_result_disp(res, (IDispatch *)ps); return hr; }
+        if (id == 3) { ISWbemPrivilegeSet *ps = nullptr; HRESULT hr = get_Privileges(&ps); if (SUCCEEDED(hr)) hr = set_result_disp(res, (IDispatch *)ps); return hr; }
         return DISP_E_MEMBERNOTFOUND;
     }
     HRESULT WINAPI get_ImpersonationLevel(LONG *l) override { return wb_poke(l, imp_) ? S_OK : E_POINTER; }
@@ -1159,20 +1223,21 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemNamedValue> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         if (id == DISPID_VALUE_) {
             if (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
-                VARIANT v; tt_VariantInit(&v);
-                HRESULT hr = disp_put_arg(dp, &v);
-                if (SUCCEEDED(hr)) hr = put_Value(&v);
-                tt_VariantClear(&v);
+                BoxVar v;
+                if (!v.v) return E_OUTOFMEMORY;
+                HRESULT hr = disp_put_arg(dp, v.v);
+                if (SUCCEEDED(hr)) hr = put_Value(v.v);
                 return hr;
             }
             if (!res) return S_OK;
             return get_Value(res);
         }
-        if (id == 2) { BSTR b = nullptr; HRESULT hr = get_Name(&b); if (SUCCEEDED(hr)) set_result_bstr(res, b); return hr; }
+        if (id == 2) { BSTR b = nullptr; HRESULT hr = get_Name(&b); if (SUCCEEDED(hr)) hr = set_result_bstr(res, b); return hr; }
         return DISP_E_MEMBERNOTFOUND;
     }
     HRESULT WINAPI get_Value(VARIANT *val) override
@@ -1291,41 +1356,38 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemNamedValueSet> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         switch (id) {
-        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) set_result_unk(res, u); return hr; }
+        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) hr = set_result_unk(res, u); return hr; }
         case DISPID_VALUE_: {
-            BSTR nm = nullptr; bool own = false;
-            if (!disp_arg_bstr(dp, 0, &nm, &own) || !nm) { if (own) tt_SysFreeString(nm); return DISP_E_TYPEMISMATCH; }
+            DispBstr nm(dp, 0, true);
+            if (!nm.ok) return DISP_E_TYPEMISMATCH;
             ISWbemNamedValue *nv = nullptr;
             HRESULT hr = Item(nm, disp_arg_long(dp, 1, 0), &nv);
-            if (own) tt_SysFreeString(nm);
-            if (SUCCEEDED(hr)) set_result_disp(res, nv);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, nv);
             return hr;
         }
-        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) set_result_i4(res, c); return hr; }
+        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) hr = set_result_i4(res, c); return hr; }
         case 2: {
-            BSTR nm = nullptr; bool own = false;
-            if (!disp_arg_bstr(dp, 0, &nm, &own) || !nm) { if (own) tt_SysFreeString(nm); return DISP_E_TYPEMISMATCH; }
+            DispBstr nm(dp, 0, true);
+            if (!nm.ok) return DISP_E_TYPEMISMATCH;
             VARIANT arg_v;
-            VARIANT val; tt_VariantInit(&val);
-            HRESULT hr = disp_arg(dp, 1, &arg_v) ? variant_copy_ind(&val, &arg_v) : S_OK;
+            BoxVar val;
+            if (!val.v) return E_OUTOFMEMORY;
+            HRESULT hr = disp_arg(dp, 1, &arg_v) ? variant_copy_ind(val.v, &arg_v) : S_OK;
             ISWbemNamedValue *nv = nullptr;
-            if (SUCCEEDED(hr)) hr = Add(nm, &val, disp_arg_long(dp, 2, 0), &nv);
-            tt_VariantClear(&val);
-            if (own) tt_SysFreeString(nm);
-            if (SUCCEEDED(hr)) set_result_disp(res, nv);
+            if (SUCCEEDED(hr)) hr = Add(nm, val.v, disp_arg_long(dp, 2, 0), &nv);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, nv);
             return hr;
         }
         case 3: {
-            BSTR nm = nullptr; bool own = false;
-            if (!disp_arg_bstr(dp, 0, &nm, &own) || !nm) { if (own) tt_SysFreeString(nm); return DISP_E_TYPEMISMATCH; }
-            HRESULT hr = Remove(nm, disp_arg_long(dp, 1, 0));
-            if (own) tt_SysFreeString(nm);
-            return hr;
+            DispBstr nm(dp, 0, true);
+            if (!nm.ok) return DISP_E_TYPEMISMATCH;
+            return Remove(nm, disp_arg_long(dp, 1, 0));
         }
-        case 4: { ISWbemNamedValueSet *c = nullptr; HRESULT hr = Clone(&c); if (SUCCEEDED(hr)) set_result_disp(res, c); return hr; }
+        case 4: { ISWbemNamedValueSet *c = nullptr; HRESULT hr = Clone(&c); if (SUCCEEDED(hr)) hr = set_result_disp(res, c); return hr; }
         case 5: return DeleteAll();
         default: return DISP_E_MEMBERNOTFOUND;
         }
@@ -1436,20 +1498,21 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemQualifier> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         if (id == DISPID_VALUE_) {
             if (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
-                VARIANT v; tt_VariantInit(&v);
-                HRESULT hr = disp_put_arg(dp, &v);
-                if (SUCCEEDED(hr)) hr = put_Value(&v);
-                tt_VariantClear(&v);
+                BoxVar v;
+                if (!v.v) return E_OUTOFMEMORY;
+                HRESULT hr = disp_put_arg(dp, v.v);
+                if (SUCCEEDED(hr)) hr = put_Value(v.v);
                 return hr;
             }
             return res ? get_Value(res) : S_OK;
         }
-        if (id == 1) { BSTR b = nullptr; HRESULT hr = get_Name(&b); if (SUCCEEDED(hr)) set_result_bstr(res, b); return hr; }
-        if (id == 2) { VARIANT_BOOL b = 0; HRESULT hr = get_IsLocal(&b); if (SUCCEEDED(hr)) set_result_bool(res, b); return hr; }
+        if (id == 1) { BSTR b = nullptr; HRESULT hr = get_Name(&b); if (SUCCEEDED(hr)) hr = set_result_bstr(res, b); return hr; }
+        if (id == 2) { VARIANT_BOOL b = 0; HRESULT hr = get_IsLocal(&b); if (SUCCEEDED(hr)) hr = set_result_bool(res, b); return hr; }
         return DISP_E_MEMBERNOTFOUND;
     }
     HRESULT WINAPI get_Value(VARIANT *val) override
@@ -1510,44 +1573,41 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemQualifierSet> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         switch (id) {
-        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) set_result_unk(res, u); return hr; }
+        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) hr = set_result_unk(res, u); return hr; }
         case DISPID_VALUE_: {
-            BSTR nm = nullptr; bool own = false;
-            if (!disp_arg_bstr(dp, 0, &nm, &own) || !nm) { if (own) tt_SysFreeString(nm); return DISP_E_TYPEMISMATCH; }
+            DispBstr nm(dp, 0, true);
+            if (!nm.ok) return DISP_E_TYPEMISMATCH;
             ISWbemQualifier *q = nullptr;
             HRESULT hr = Item(nm, disp_arg_long(dp, 1, 0), &q);
-            if (own) tt_SysFreeString(nm);
-            if (SUCCEEDED(hr)) set_result_disp(res, q);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, q);
             return hr;
         }
-        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) set_result_i4(res, c); return hr; }
+        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) hr = set_result_i4(res, c); return hr; }
         case 2: {
-            BSTR nm = nullptr; bool own = false;
-            if (!disp_arg_bstr(dp, 0, &nm, &own) || !nm) { if (own) tt_SysFreeString(nm); return DISP_E_TYPEMISMATCH; }
+            DispBstr nm(dp, 0, true);
+            if (!nm.ok) return DISP_E_TYPEMISMATCH;
             VARIANT arg_v;
-            VARIANT val; tt_VariantInit(&val);
-            HRESULT hr = disp_arg(dp, 1, &arg_v) ? variant_copy_ind(&val, &arg_v) : S_OK;
+            BoxVar val;
+            if (!val.v) return E_OUTOFMEMORY;
+            HRESULT hr = disp_arg(dp, 1, &arg_v) ? variant_copy_ind(val.v, &arg_v) : S_OK;
             ISWbemQualifier *q = nullptr;
             if (SUCCEEDED(hr)) {
                 VARIANT_BOOL ps = disp_arg_long(dp, 2, 1) ? VARIANT_TRUE : VARIANT_FALSE;
                 VARIANT_BOOL pi = disp_arg_long(dp, 3, 1) ? VARIANT_TRUE : VARIANT_FALSE;
                 VARIANT_BOOL ov = disp_arg_long(dp, 4, 1) ? VARIANT_TRUE : VARIANT_FALSE;
-                hr = Add(nm, &val, ps, pi, ov, disp_arg_long(dp, 5, 0), &q);
+                hr = Add(nm, val.v, ps, pi, ov, disp_arg_long(dp, 5, 0), &q);
             }
-            tt_VariantClear(&val);
-            if (own) tt_SysFreeString(nm);
-            if (SUCCEEDED(hr)) set_result_disp(res, q);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, q);
             return hr;
         }
         case 3: {
-            BSTR nm = nullptr; bool own = false;
-            if (!disp_arg_bstr(dp, 0, &nm, &own) || !nm) { if (own) tt_SysFreeString(nm); return DISP_E_TYPEMISMATCH; }
-            HRESULT hr = Remove(nm, disp_arg_long(dp, 1, 0));
-            if (own) tt_SysFreeString(nm);
-            return hr;
+            DispBstr nm(dp, 0, true);
+            if (!nm.ok) return DISP_E_TYPEMISMATCH;
+            return Remove(nm, disp_arg_long(dp, 1, 0));
         }
         default: return DISP_E_MEMBERNOTFOUND;
         }
@@ -1646,24 +1706,25 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemProperty> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         switch (id) {
         case DISPID_VALUE_:
             if (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
-                VARIANT v; tt_VariantInit(&v);
-                HRESULT hr = disp_put_arg(dp, &v);
-                if (SUCCEEDED(hr)) hr = put_Value(&v);
-                tt_VariantClear(&v);
+                BoxVar v;
+                if (!v.v) return E_OUTOFMEMORY;
+                HRESULT hr = disp_put_arg(dp, v.v);
+                if (SUCCEEDED(hr)) hr = put_Value(v.v);
                 return hr;
             }
             return res ? get_Value(res) : S_OK;
-        case 1: { BSTR b = nullptr; HRESULT hr = get_Name(&b); if (SUCCEEDED(hr)) set_result_bstr(res, b); return hr; }
-        case 2: { VARIANT_BOOL b = 0; HRESULT hr = get_IsLocal(&b); if (SUCCEEDED(hr)) set_result_bool(res, b); return hr; }
-        case 3: { BSTR b = nullptr; HRESULT hr = get_Origin(&b); if (SUCCEEDED(hr)) set_result_bstr(res, b); return hr; }
-        case 4: { LONG c = 0; HRESULT hr = get_CIMType(&c); if (SUCCEEDED(hr)) set_result_i4(res, c); return hr; }
-        case 5: { ISWbemQualifierSet *q = nullptr; HRESULT hr = get_Qualifiers_(&q); if (SUCCEEDED(hr)) set_result_disp(res, q); return hr; }
-        case 6: { VARIANT_BOOL b = 0; HRESULT hr = get_IsArray(&b); if (SUCCEEDED(hr)) set_result_bool(res, b); return hr; }
+        case 1: { BSTR b = nullptr; HRESULT hr = get_Name(&b); if (SUCCEEDED(hr)) hr = set_result_bstr(res, b); return hr; }
+        case 2: { VARIANT_BOOL b = 0; HRESULT hr = get_IsLocal(&b); if (SUCCEEDED(hr)) hr = set_result_bool(res, b); return hr; }
+        case 3: { BSTR b = nullptr; HRESULT hr = get_Origin(&b); if (SUCCEEDED(hr)) hr = set_result_bstr(res, b); return hr; }
+        case 4: { LONG c = 0; HRESULT hr = get_CIMType(&c); if (SUCCEEDED(hr)) hr = set_result_i4(res, c); return hr; }
+        case 5: { ISWbemQualifierSet *q = nullptr; HRESULT hr = get_Qualifiers_(&q); if (SUCCEEDED(hr)) hr = set_result_disp(res, q); return hr; }
+        case 6: { VARIANT_BOOL b = 0; HRESULT hr = get_IsArray(&b); if (SUCCEEDED(hr)) hr = set_result_bool(res, b); return hr; }
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
@@ -1762,35 +1823,32 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemPropertySet> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         switch (id) {
-        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) set_result_unk(res, u); return hr; }
+        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) hr = set_result_unk(res, u); return hr; }
         case DISPID_VALUE_: {
-            BSTR nm = nullptr; bool own = false;
-            if (!disp_arg_bstr(dp, 0, &nm, &own) || !nm) { if (own) tt_SysFreeString(nm); return DISP_E_TYPEMISMATCH; }
+            DispBstr nm(dp, 0, true);
+            if (!nm.ok) return DISP_E_TYPEMISMATCH;
             ISWbemProperty *pr = nullptr;
             HRESULT hr = Item(nm, disp_arg_long(dp, 1, 0), &pr);
-            if (own) tt_SysFreeString(nm);
-            if (SUCCEEDED(hr)) set_result_disp(res, pr);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, pr);
             return hr;
         }
-        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) set_result_i4(res, c); return hr; }
+        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) hr = set_result_i4(res, c); return hr; }
         case 2: {
-            BSTR nm = nullptr; bool own = false;
-            if (!disp_arg_bstr(dp, 0, &nm, &own) || !nm) { if (own) tt_SysFreeString(nm); return DISP_E_TYPEMISMATCH; }
+            DispBstr nm(dp, 0, true);
+            if (!nm.ok) return DISP_E_TYPEMISMATCH;
             ISWbemProperty *pr = nullptr;
             HRESULT hr = Add(nm, disp_arg_long(dp, 1, CIM_STRING), disp_arg_long(dp, 2, 0) ? VARIANT_TRUE : VARIANT_FALSE, disp_arg_long(dp, 3, 0), &pr);
-            if (own) tt_SysFreeString(nm);
-            if (SUCCEEDED(hr)) set_result_disp(res, pr);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, pr);
             return hr;
         }
         case 3: {
-            BSTR nm = nullptr; bool own = false;
-            if (!disp_arg_bstr(dp, 0, &nm, &own) || !nm) { if (own) tt_SysFreeString(nm); return DISP_E_TYPEMISMATCH; }
-            HRESULT hr = Remove(nm, disp_arg_long(dp, 1, 0));
-            if (own) tt_SysFreeString(nm);
-            return hr;
+            DispBstr nm(dp, 0, true);
+            if (!nm.ok) return DISP_E_TYPEMISMATCH;
+            return Remove(nm, disp_arg_long(dp, 1, 0));
         }
         default: return DISP_E_MEMBERNOTFOUND;
         }
@@ -2055,18 +2113,22 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemObjectPath> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         if (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
-            VARIANT v; tt_VariantInit(&v);
-            HRESULT hr = disp_put_arg(dp, &v);
+            BoxVar v;
+            if (!v.v) return E_OUTOFMEMORY;
+            HRESULT hr = disp_put_arg(dp, v.v);
             if (FAILED(hr)) return hr;
-            BSTR s = nullptr; bool own = false;
-            if (v.vt == VT_BSTR) s = v.bstrVal;
+            BSTR s = nullptr;
+            BstrGuard own_s;
+            if (v.v->vt == VT_BSTR) s = v.v->bstrVal;
             else {
                 VARIANT tmp; tt_VariantInit(&tmp);
-                if (FAILED(tt_VariantChangeType(&tmp, &v, 0, VT_BSTR))) { tt_VariantClear(&v); return DISP_E_TYPEMISMATCH; }
-                s = tmp.bstrVal; own = true;
+                if (FAILED(tt_VariantChangeType(&tmp, v.v, 0, VT_BSTR))) return DISP_E_TYPEMISMATCH;
+                own_s.reset(tmp.bstrVal);
+                s = own_s.b;
             }
             switch (id) {
             case DISPID_VALUE_: hr = put_Path(s); break;
@@ -2079,8 +2141,6 @@ public:
             case 14: hr = put_Authority(s); break;
             default: hr = DISP_E_MEMBERNOTFOUND; break;
             }
-            if (own) tt_SysFreeString(s);
-            tt_VariantClear(&v);
             return hr;
         }
         BSTR b = nullptr; HRESULT hr = DISP_E_MEMBERNOTFOUND;
@@ -2092,17 +2152,17 @@ public:
         case 4:  hr = get_ParentNamespace(&b); break;
         case 5:  hr = get_DisplayName(&b); break;
         case 6:  hr = get_Class(&b); break;
-        case 7:  { VARIANT_BOOL v = 0; hr = get_IsClass(&v); if (SUCCEEDED(hr)) set_result_bool(res, v); return hr; }
+        case 7:  { VARIANT_BOOL v = 0; hr = get_IsClass(&v); if (SUCCEEDED(hr)) hr = set_result_bool(res, v); return hr; }
         case 8:  return SetAsClass();
-        case 9:  { VARIANT_BOOL v = 0; hr = get_IsSingleton(&v); if (SUCCEEDED(hr)) set_result_bool(res, v); return hr; }
+        case 9:  { VARIANT_BOOL v = 0; hr = get_IsSingleton(&v); if (SUCCEEDED(hr)) hr = set_result_bool(res, v); return hr; }
         case 10: return SetAsSingleton();
-        case 11: { ISWbemNamedValueSet *k = nullptr; hr = get_Keys(&k); if (SUCCEEDED(hr)) set_result_disp(res, k); return hr; }
-        case 12: { ISWbemSecurity *s = nullptr; hr = get_Security_(&s); if (SUCCEEDED(hr)) set_result_disp(res, s); return hr; }
+        case 11: { ISWbemNamedValueSet *k = nullptr; hr = get_Keys(&k); if (SUCCEEDED(hr)) hr = set_result_disp(res, k); return hr; }
+        case 12: { ISWbemSecurity *s = nullptr; hr = get_Security_(&s); if (SUCCEEDED(hr)) hr = set_result_disp(res, s); return hr; }
         case 13: hr = get_Locale(&b); break;
         case 14: hr = get_Authority(&b); break;
         default: return DISP_E_MEMBERNOTFOUND;
         }
-        if (SUCCEEDED(hr)) set_result_bstr(res, b);
+        if (SUCCEEDED(hr)) hr = set_result_bstr(res, b);
         return hr;
     }
     HRESULT WINAPI get_Path(BSTR *v) override
@@ -2686,92 +2746,116 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemObject> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         if (id >= DYN_PROP_BASE) {
             size_t idx = (size_t)(id - DYN_PROP_BASE);
-            pthread_mutex_lock(&dyn_lock_);
-            if (idx >= dyn_props_.size()) { pthread_mutex_unlock(&dyn_lock_); return DISP_E_MEMBERNOTFOUND; }
-            std::u16string pn = dyn_props_[idx];
-            pthread_mutex_unlock(&dyn_lock_);
+            BSTR pn_raw = nullptr;
+            {
+                std::u16string tmp;
+                pthread_mutex_lock(&dyn_lock_);
+                if (idx >= dyn_props_.size()) { pthread_mutex_unlock(&dyn_lock_); return DISP_E_MEMBERNOTFOUND; }
+                if (!tt::try_str_reserve(tmp, dyn_props_[idx].size())) { pthread_mutex_unlock(&dyn_lock_); return E_OUTOFMEMORY; }
+                tmp = dyn_props_[idx];
+                pthread_mutex_unlock(&dyn_lock_);
+                pn_raw = tt_SysAllocStringLen((const WCHAR *)tmp.c_str(), (UINT)tmp.size());
+            }
+            if (!pn_raw) return E_OUTOFMEMORY;
+            BstrGuard pn(pn_raw);
             if (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
-                VARIANT v; tt_VariantInit(&v);
-                HRESULT hr = disp_put_arg(dp, &v);
-                if (SUCCEEDED(hr)) hr = obj_->Put((LPCWSTR)pn.c_str(), 0, &v, 0);
-                tt_VariantClear(&v);
+                BoxVar v;
+                if (!v.v) return E_OUTOFMEMORY;
+                HRESULT hr = disp_put_arg(dp, v.v);
+                if (SUCCEEDED(hr)) hr = obj_->Put(pn.b, 0, v.v, 0);
                 return hr;
             }
             if (!res) return S_OK;
-            return obj_->Get((LPCWSTR)pn.c_str(), 0, res, nullptr, nullptr);
+            BoxVar out_v;
+            if (!out_v.v) return E_OUTOFMEMORY;
+            HRESULT hr = obj_->Get(pn.b, 0, out_v.v, nullptr, nullptr);
+            if (SUCCEEDED(hr)) {
+                VARIANT staged = *out_v.v;
+                if (!wb_poke(res, staged)) return E_POINTER;
+                tt_VariantInit(out_v.v);
+            }
+            return hr;
         }
         if (id >= DYN_METHOD_BASE) {
             size_t idx = (size_t)(id - DYN_METHOD_BASE);
-            std::u16string mn;
-            pthread_mutex_lock(&dyn_lock_);
-            if (idx >= dyn_methods_.size()) { pthread_mutex_unlock(&dyn_lock_); return DISP_E_MEMBERNOTFOUND; }
-            mn = dyn_methods_[idx];
-            pthread_mutex_unlock(&dyn_lock_);
-            BSTR m = tt_SysAllocStringLen((const WCHAR *)mn.c_str(), (UINT)mn.size());
-            if (!m) return E_OUTOFMEMORY;
-            ISWbemObject *in_disp = nullptr;
+            BSTR m_raw = nullptr;
+            {
+                std::u16string mn;
+                pthread_mutex_lock(&dyn_lock_);
+                if (idx >= dyn_methods_.size()) { pthread_mutex_unlock(&dyn_lock_); return DISP_E_MEMBERNOTFOUND; }
+                if (!tt::try_str_reserve(mn, dyn_methods_[idx].size())) { pthread_mutex_unlock(&dyn_lock_); return E_OUTOFMEMORY; }
+                mn = dyn_methods_[idx];
+                pthread_mutex_unlock(&dyn_lock_);
+                m_raw = tt_SysAllocStringLen((const WCHAR *)mn.c_str(), (UINT)mn.size());
+            }
+            if (!m_raw) return E_OUTOFMEMORY;
+            BstrGuard m(m_raw);
+            OwnComGuard<ISWbemObject> in_disp;
             if (dp.cArgs > 0) {
-                IWbemClassObject *in_sig = nullptr;
-                if (SUCCEEDED(obj_->GetMethod((LPCWSTR)mn.c_str(), 0, &in_sig, nullptr)) && in_sig) {
-                    IWbemClassObject *in_inst = nullptr;
-                    if (SUCCEEDED(in_sig->SpawnInstance(0, &in_inst)) && in_inst) {
-                        if (SUCCEEDED(in_sig->BeginEnumeration(WBEM_FLAG_NONSYSTEM_ONLY))) {
+                IWbemClassObject *in_sig_raw = nullptr;
+                if (SUCCEEDED(obj_->GetMethod(m.b, 0, &in_sig_raw, nullptr)) && in_sig_raw) {
+                    OwnComGuard<IWbemClassObject> in_sig(in_sig_raw);
+                    IWbemClassObject *in_inst_raw = nullptr;
+                    if (SUCCEEDED(in_sig.p->SpawnInstance(0, &in_inst_raw)) && in_inst_raw) {
+                        OwnComGuard<IWbemClassObject> in_inst(in_inst_raw);
+                        if (SUCCEEDED(in_sig.p->BeginEnumeration(WBEM_FLAG_NONSYSTEM_ONLY))) {
+                            struct EnumEnd {
+                                IWbemClassObject *sig;
+                                tt::UnwindUndo u_;
+                                static void drop(void *x) { if (x && !tt_unwind_ending) static_cast<IWbemClassObject *>(x)->EndEnumeration(); }
+                                __attribute__((always_inline)) explicit EnumEnd(IWbemClassObject *s) : sig(s), u_(s, drop) {}
+                                __attribute__((always_inline)) ~EnumEnd() { u_.end(); if (sig) sig->EndEnumeration(); }
+                            } enum_end(in_sig.p);
                             UINT ai = 0;
                             while (ai < dp.cArgs) {
-                                BSTR pname = nullptr;
-                                if (in_sig->Next(0, &pname, nullptr, nullptr, nullptr) != S_OK || !pname) {
-                                    if (pname) tt_SysFreeString(pname);
+                                BSTR pname_raw = nullptr;
+                                if (in_sig.p->Next(0, &pname_raw, nullptr, nullptr, nullptr) != S_OK || !pname_raw) {
+                                    if (pname_raw) tt_SysFreeString(pname_raw);
                                     break;
                                 }
+                                BstrGuard pname(pname_raw);
                                 VARIANT av;
                                 if (disp_arg(dp, ai, &av)) {
-                                    VARIANT iv; tt_VariantInit(&iv);
-                                    if (SUCCEEDED(variant_copy_ind(&iv, &av))) {
-                                        in_inst->Put(pname, 0, &iv, 0);
-                                        tt_VariantClear(&iv);
-                                    }
+                                    BoxVar iv;
+                                    if (iv.v && SUCCEEDED(variant_copy_ind(iv.v, &av)))
+                                        in_inst.p->Put(pname.b, 0, iv.v, 0);
                                 }
-                                tt_SysFreeString(pname);
                                 ai++;
                             }
-                            in_sig->EndEnumeration();
                         }
-                        in_disp = SWbemObject::create(in_inst, svc_);
-                        in_inst->Release();
+                        in_disp.reset(SWbemObject::create(in_inst.p, svc_));
                     }
-                    in_sig->Release();
                 }
             }
-            ISWbemObject *out_obj = nullptr;
-            HRESULT hr = ExecMethod_(m, in_disp, 0, nullptr, &out_obj);
-            if (in_disp) in_disp->Release();
-            tt_SysFreeString(m);
-            if (SUCCEEDED(hr) && out_obj) {
-                if (res) {
-                    tt::ComPtr<SWbemObject> ours = SWbemObject::acquire(out_obj);
-                    if (ours && SUCCEEDED(ours->inner()->Get((LPCWSTR)u"ReturnValue", 0, res, nullptr, nullptr))) {
-                        out_obj->Release();
-                    } else {
-                        set_result_disp(res, out_obj);
-                    }
+            ISWbemObject *out_raw = nullptr;
+            HRESULT hr = ExecMethod_(m.b, in_disp.p, 0, nullptr, &out_raw);
+            OwnComGuard<ISWbemObject> out_obj(out_raw);
+            if (SUCCEEDED(hr) && out_obj.p && res) {
+                tt::ComPtr<SWbemObject> ours = SWbemObject::acquire(out_obj.p);
+                BoxVar rv;
+                if (ours && rv.v && SUCCEEDED(ours->inner()->Get((LPCWSTR)u"ReturnValue", 0, rv.v, nullptr, nullptr))) {
+                    VARIANT staged = *rv.v;
+                    if (!wb_poke(res, staged)) return E_POINTER;
+                    tt_VariantInit(rv.v);
                 } else {
-                    out_obj->Release();
+                    return set_result_disp(res, out_obj.detach());
                 }
             }
             return hr;
         }
         switch (id) {
-        case 1: { ISWbemObjectPath *op = nullptr; HRESULT hr = Put_(disp_arg_long(dp, 0, 0), disp_arg_disp(dp, 1), &op); if (SUCCEEDED(hr)) set_result_disp(res, op); return hr; }
+        case 1: { ISWbemObjectPath *op = nullptr; HRESULT hr = Put_(disp_arg_long(dp, 0, 0), disp_arg_disp(dp, 1), &op); if (SUCCEEDED(hr)) hr = set_result_disp(res, op); return hr; }
         case 2: return PutAsync_(disp_arg_disp(dp, 0), disp_arg_long(dp, 1, 0), disp_arg_disp(dp, 2), disp_arg_disp(dp, 3));
         case 3: return Delete_(disp_arg_long(dp, 0, 0), disp_arg_disp(dp, 1));
         case 4: return DeleteAsync_(disp_arg_disp(dp, 0), disp_arg_long(dp, 1, 0), disp_arg_disp(dp, 2), disp_arg_disp(dp, 3));
-        case 5: { ISWbemObjectSet *s = nullptr; HRESULT hr = Instances_(disp_arg_long(dp, 0, WBEM_FLAG_RETURN_IMMEDIATELY), disp_arg_disp(dp, 1), &s); if (SUCCEEDED(hr)) set_result_disp(res, s); return hr; }
+        case 5: { ISWbemObjectSet *s = nullptr; HRESULT hr = Instances_(disp_arg_long(dp, 0, WBEM_FLAG_RETURN_IMMEDIATELY), disp_arg_disp(dp, 1), &s); if (SUCCEEDED(hr)) hr = set_result_disp(res, s); return hr; }
         case 6: return InstancesAsync_(disp_arg_disp(dp, 0), disp_arg_long(dp, 1, 0), disp_arg_disp(dp, 2), disp_arg_disp(dp, 3));
-        case 7: { ISWbemObjectSet *s = nullptr; HRESULT hr = Subclasses_(disp_arg_long(dp, 0, WBEM_FLAG_RETURN_IMMEDIATELY), disp_arg_disp(dp, 1), &s); if (SUCCEEDED(hr)) set_result_disp(res, s); return hr; }
+        case 7: { ISWbemObjectSet *s = nullptr; HRESULT hr = Subclasses_(disp_arg_long(dp, 0, WBEM_FLAG_RETURN_IMMEDIATELY), disp_arg_disp(dp, 1), &s); if (SUCCEEDED(hr)) hr = set_result_disp(res, s); return hr; }
         case 8: return SubclassesAsync_(disp_arg_disp(dp, 0), disp_arg_long(dp, 1, 0), disp_arg_disp(dp, 2), disp_arg_disp(dp, 3));
         case 9: {
             DispBstr a(dp, 0), rc(dp, 1), rr(dp, 2), r(dp, 3), raq(dp, 6), rq(dp, 7);
@@ -2780,7 +2864,7 @@ public:
             HRESULT hr = Associators_(a, rc, rr, r, disp_arg_long(dp, 4, 0) ? VARIANT_TRUE : VARIANT_FALSE,
                                       disp_arg_long(dp, 5, 0) ? VARIANT_TRUE : VARIANT_FALSE, raq, rq,
                                       disp_arg_long(dp, 8, WBEM_FLAG_RETURN_IMMEDIATELY), disp_arg_disp(dp, 9), &s);
-            if (SUCCEEDED(hr)) set_result_disp(res, s);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, s);
             return hr;
         }
         case 10: {
@@ -2798,7 +2882,7 @@ public:
             HRESULT hr = References_(rc, r, disp_arg_long(dp, 2, 0) ? VARIANT_TRUE : VARIANT_FALSE,
                                      disp_arg_long(dp, 3, 0) ? VARIANT_TRUE : VARIANT_FALSE, rq,
                                      disp_arg_long(dp, 5, WBEM_FLAG_RETURN_IMMEDIATELY), disp_arg_disp(dp, 6), &s);
-            if (SUCCEEDED(hr)) set_result_disp(res, s);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, s);
             return hr;
         }
         case 12: {
@@ -2814,7 +2898,7 @@ public:
             if (!method.ok) return DISP_E_TYPEMISMATCH;
             ISWbemObject *o = nullptr;
             HRESULT hr = ExecMethod_(method, disp_arg_disp(dp, 1), disp_arg_long(dp, 2, 0), disp_arg_disp(dp, 3), &o);
-            if (SUCCEEDED(hr)) set_result_disp(res, o);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, o);
             return hr;
         }
         case 14: {
@@ -2822,17 +2906,17 @@ public:
             if (!m.ok) return DISP_E_TYPEMISMATCH;
             return ExecMethodAsync_(disp_arg_disp(dp, 0), m, disp_arg_disp(dp, 2), disp_arg_long(dp, 3, 0), disp_arg_disp(dp, 4), disp_arg_disp(dp, 5));
         }
-        case 15: { ISWbemObject *c = nullptr; HRESULT hr = Clone_(&c); if (SUCCEEDED(hr)) set_result_disp(res, c); return hr; }
-        case 16: { BSTR t = nullptr; HRESULT hr = GetObjectText_(disp_arg_long(dp, 0, 0), &t); if (SUCCEEDED(hr)) set_result_bstr(res, t); return hr; }
-        case 17: { ISWbemObject *c = nullptr; HRESULT hr = SpawnDerivedClass_(disp_arg_long(dp, 0, 0), &c); if (SUCCEEDED(hr)) set_result_disp(res, c); return hr; }
-        case 18: { ISWbemObject *c = nullptr; HRESULT hr = SpawnInstance_(disp_arg_long(dp, 0, 0), &c); if (SUCCEEDED(hr)) set_result_disp(res, c); return hr; }
-        case 19: { VARIANT_BOOL vb = VARIANT_FALSE; HRESULT hr = CompareTo_(disp_arg_disp(dp, 0), disp_arg_long(dp, 1, 0), &vb); if (SUCCEEDED(hr)) set_result_bool(res, vb); return hr; }
-        case 20: { ISWbemQualifierSet *q = nullptr; HRESULT hr = get_Qualifiers_(&q); if (SUCCEEDED(hr)) set_result_disp(res, q); return hr; }
-        case 21: { ISWbemPropertySet *ps = nullptr; HRESULT hr = get_Properties_(&ps); if (SUCCEEDED(hr)) set_result_disp(res, ps); return hr; }
-        case 22: { ISWbemMethodSet *ms = nullptr; HRESULT hr = get_Methods_(&ms); if (SUCCEEDED(hr)) set_result_disp(res, ms); return hr; }
+        case 15: { ISWbemObject *c = nullptr; HRESULT hr = Clone_(&c); if (SUCCEEDED(hr)) hr = set_result_disp(res, c); return hr; }
+        case 16: { BSTR t = nullptr; HRESULT hr = GetObjectText_(disp_arg_long(dp, 0, 0), &t); if (SUCCEEDED(hr)) hr = set_result_bstr(res, t); return hr; }
+        case 17: { ISWbemObject *c = nullptr; HRESULT hr = SpawnDerivedClass_(disp_arg_long(dp, 0, 0), &c); if (SUCCEEDED(hr)) hr = set_result_disp(res, c); return hr; }
+        case 18: { ISWbemObject *c = nullptr; HRESULT hr = SpawnInstance_(disp_arg_long(dp, 0, 0), &c); if (SUCCEEDED(hr)) hr = set_result_disp(res, c); return hr; }
+        case 19: { VARIANT_BOOL vb = VARIANT_FALSE; HRESULT hr = CompareTo_(disp_arg_disp(dp, 0), disp_arg_long(dp, 1, 0), &vb); if (SUCCEEDED(hr)) hr = set_result_bool(res, vb); return hr; }
+        case 20: { ISWbemQualifierSet *q = nullptr; HRESULT hr = get_Qualifiers_(&q); if (SUCCEEDED(hr)) hr = set_result_disp(res, q); return hr; }
+        case 21: { ISWbemPropertySet *ps = nullptr; HRESULT hr = get_Properties_(&ps); if (SUCCEEDED(hr)) hr = set_result_disp(res, ps); return hr; }
+        case 22: { ISWbemMethodSet *ms = nullptr; HRESULT hr = get_Methods_(&ms); if (SUCCEEDED(hr)) hr = set_result_disp(res, ms); return hr; }
         case 23: { return res ? get_Derivation_(res) : S_OK; }
-        case 24: { ISWbemObjectPath *op = nullptr; HRESULT hr = get_Path_(&op); if (SUCCEEDED(hr)) set_result_disp(res, op); return hr; }
-        case 25: { ISWbemSecurity *s = nullptr; HRESULT hr = get_Security_(&s); if (SUCCEEDED(hr)) set_result_disp(res, s); return hr; }
+        case 24: { ISWbemObjectPath *op = nullptr; HRESULT hr = get_Path_(&op); if (SUCCEEDED(hr)) hr = set_result_disp(res, op); return hr; }
+        case 25: { ISWbemSecurity *s = nullptr; HRESULT hr = get_Security_(&s); if (SUCCEEDED(hr)) hr = set_result_disp(res, s); return hr; }
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
@@ -2964,11 +3048,11 @@ public:
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         switch (id) {
-        case 1: { BSTR s = nullptr; HRESULT hr = get_Name(&s); if (SUCCEEDED(hr)) set_result_bstr(res, s); return hr; }
-        case 2: { BSTR s = nullptr; HRESULT hr = get_Origin(&s); if (SUCCEEDED(hr)) set_result_bstr(res, s); return hr; }
-        case 3: { ISWbemObject *o = nullptr; HRESULT hr = get_InParameters(&o); if (SUCCEEDED(hr)) set_result_disp(res, o); return hr; }
-        case 4: { ISWbemObject *o = nullptr; HRESULT hr = get_OutParameters(&o); if (SUCCEEDED(hr)) set_result_disp(res, o); return hr; }
-        case 5: { ISWbemQualifierSet *q = nullptr; HRESULT hr = get_Qualifiers_(&q); if (SUCCEEDED(hr)) set_result_disp(res, q); return hr; }
+        case 1: { BSTR s = nullptr; HRESULT hr = get_Name(&s); if (SUCCEEDED(hr)) hr = set_result_bstr(res, s); return hr; }
+        case 2: { BSTR s = nullptr; HRESULT hr = get_Origin(&s); if (SUCCEEDED(hr)) hr = set_result_bstr(res, s); return hr; }
+        case 3: { ISWbemObject *o = nullptr; HRESULT hr = get_InParameters(&o); if (SUCCEEDED(hr)) hr = set_result_disp(res, o); return hr; }
+        case 4: { ISWbemObject *o = nullptr; HRESULT hr = get_OutParameters(&o); if (SUCCEEDED(hr)) hr = set_result_disp(res, o); return hr; }
+        case 5: { ISWbemQualifierSet *q = nullptr; HRESULT hr = get_Qualifiers_(&q); if (SUCCEEDED(hr)) hr = set_result_disp(res, q); return hr; }
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
@@ -3042,20 +3126,20 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemMethodSet> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         switch (id) {
-        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) set_result_unk(res, u); return hr; }
+        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) hr = set_result_unk(res, u); return hr; }
         case DISPID_VALUE_: {
-            BSTR nm = nullptr; bool own = false;
-            if (!disp_arg_bstr(dp, 0, &nm, &own) || !nm) { if (own) tt_SysFreeString(nm); return DISP_E_TYPEMISMATCH; }
+            DispBstr nm(dp, 0, true);
+            if (!nm.ok) return DISP_E_TYPEMISMATCH;
             ISWbemMethod *m = nullptr;
             HRESULT hr = Item(nm, disp_arg_long(dp, 1, 0), &m);
-            if (own) tt_SysFreeString(nm);
-            if (SUCCEEDED(hr)) set_result_disp(res, m);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, m);
             return hr;
         }
-        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) set_result_i4(res, c); return hr; }
+        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) hr = set_result_i4(res, c); return hr; }
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
@@ -3155,22 +3239,22 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemObjectSet> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         switch (id) {
-        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) set_result_unk(res, u); return hr; }
+        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) hr = set_result_unk(res, u); return hr; }
         case DISPID_VALUE_: {
-            BSTR path = nullptr; bool own = false;
-            if (!disp_arg_bstr(dp, 0, &path, &own) || !path) { if (own) tt_SysFreeString(path); return DISP_E_TYPEMISMATCH; }
+            DispBstr path(dp, 0, true);
+            if (!path.ok) return DISP_E_TYPEMISMATCH;
             ISWbemObject *o = nullptr;
             HRESULT hr = Item(path, disp_arg_long(dp, 1, 0), &o);
-            if (own) tt_SysFreeString(path);
-            if (SUCCEEDED(hr)) set_result_disp(res, o);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, o);
             return hr;
         }
-        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) set_result_i4(res, c); return hr; }
-        case 4: { ISWbemSecurity *s = nullptr; HRESULT hr = get_Security_(&s); if (SUCCEEDED(hr)) set_result_disp(res, s); return hr; }
-        case 5: { ISWbemObject *o = nullptr; HRESULT hr = ItemIndex(disp_arg_long(dp, 0, -1), &o); if (SUCCEEDED(hr)) set_result_disp(res, o); return hr; }
+        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) hr = set_result_i4(res, c); return hr; }
+        case 4: { ISWbemSecurity *s = nullptr; HRESULT hr = get_Security_(&s); if (SUCCEEDED(hr)) hr = set_result_disp(res, s); return hr; }
+        case 5: { ISWbemObject *o = nullptr; HRESULT hr = ItemIndex(disp_arg_long(dp, 0, -1), &o); if (SUCCEEDED(hr)) hr = set_result_disp(res, o); return hr; }
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
@@ -3310,6 +3394,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         switch (id) {
@@ -3318,7 +3403,7 @@ public:
             if (!path.ok) return DISP_E_TYPEMISMATCH;
             ISWbemObject *o = nullptr;
             HRESULT hr = Get(path, disp_arg_long(dp, 1, 0), disp_arg_disp(dp, 2), &o);
-            if (SUCCEEDED(hr)) set_result_disp(res, o);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, o);
             return hr;
         }
         case 2: {
@@ -3341,7 +3426,7 @@ public:
             if (!cls.ok) return DISP_E_TYPEMISMATCH;
             ISWbemObjectSet *s = nullptr;
             HRESULT hr = InstancesOf(cls, disp_arg_long(dp, 1, WBEM_FLAG_RETURN_IMMEDIATELY), disp_arg_disp(dp, 2), &s);
-            if (SUCCEEDED(hr)) set_result_disp(res, s);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, s);
             return hr;
         }
         case 6: {
@@ -3354,7 +3439,7 @@ public:
             if (!sup.ok) return DISP_E_TYPEMISMATCH;
             ISWbemObjectSet *s = nullptr;
             HRESULT hr = SubclassesOf(sup, disp_arg_long(dp, 1, WBEM_FLAG_RETURN_IMMEDIATELY), disp_arg_disp(dp, 2), &s);
-            if (SUCCEEDED(hr)) set_result_disp(res, s);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, s);
             return hr;
         }
         case 8: {
@@ -3367,7 +3452,7 @@ public:
             if (!q.ok || !lang.ok) return DISP_E_TYPEMISMATCH;
             ISWbemObjectSet *s = nullptr;
             HRESULT hr = ExecQuery(q, lang, disp_arg_long(dp, 2, WBEM_FLAG_RETURN_IMMEDIATELY), disp_arg_disp(dp, 3), &s);
-            if (SUCCEEDED(hr)) set_result_disp(res, s);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, s);
             return hr;
         }
         case 10: {
@@ -3383,7 +3468,7 @@ public:
                                        disp_arg_long(dp, 5, 0) ? VARIANT_TRUE : VARIANT_FALSE,
                                        disp_arg_long(dp, 6, 0) ? VARIANT_TRUE : VARIANT_FALSE, raq, rq,
                                        disp_arg_long(dp, 9, WBEM_FLAG_RETURN_IMMEDIATELY), disp_arg_disp(dp, 10), &s);
-            if (SUCCEEDED(hr)) set_result_disp(res, s);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, s);
             return hr;
         }
         case 12: {
@@ -3402,7 +3487,7 @@ public:
                                       disp_arg_long(dp, 3, 0) ? VARIANT_TRUE : VARIANT_FALSE,
                                       disp_arg_long(dp, 4, 0) ? VARIANT_TRUE : VARIANT_FALSE, rq,
                                       disp_arg_long(dp, 6, WBEM_FLAG_RETURN_IMMEDIATELY), disp_arg_disp(dp, 7), &s);
-            if (SUCCEEDED(hr)) set_result_disp(res, s);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, s);
             return hr;
         }
         case 14: {
@@ -3418,7 +3503,7 @@ public:
             if (!q.ok || !lang.ok) return DISP_E_TYPEMISMATCH;
             ISWbemEventSource *es = nullptr;
             HRESULT hr = ExecNotificationQuery(q, lang, disp_arg_long(dp, 2, WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY), disp_arg_disp(dp, 3), &es);
-            if (SUCCEEDED(hr)) set_result_disp(res, es);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, es);
             return hr;
         }
         case 16: {
@@ -3431,7 +3516,7 @@ public:
             if (!path.ok || !method.ok) return DISP_E_TYPEMISMATCH;
             ISWbemObject *o = nullptr;
             HRESULT hr = ExecMethod(path, method, disp_arg_disp(dp, 2), disp_arg_long(dp, 3, 0), disp_arg_disp(dp, 4), &o);
-            if (SUCCEEDED(hr)) set_result_disp(res, o);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, o);
             return hr;
         }
         case 18: {
@@ -3439,12 +3524,13 @@ public:
             if (!path.ok || !method.ok) return DISP_E_TYPEMISMATCH;
             return ExecMethodAsync(disp_arg_disp(dp, 0), path, method, disp_arg_disp(dp, 3), disp_arg_long(dp, 4, 0), disp_arg_disp(dp, 5), disp_arg_disp(dp, 6));
         }
-        case 19: { ISWbemSecurity *s = nullptr; HRESULT hr = get_Security_(&s); if (SUCCEEDED(hr)) set_result_disp(res, s); return hr; }
+        case 19: { ISWbemSecurity *s = nullptr; HRESULT hr = get_Security_(&s); if (SUCCEEDED(hr)) hr = set_result_disp(res, s); return hr; }
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
     HRESULT WINAPI Get(BSTR path, LONG flags, IDispatch *nvs, ISWbemObject **obj) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         if (!obj || !tt_poke_zero(obj, sizeof(*obj))) return E_POINTER;
         std::u16string sp;
         if (!probe_bstr_copy(path, &sp)) return WBEM_E_INVALID_PARAMETER;
@@ -3461,6 +3547,7 @@ public:
     }
     HRESULT WINAPI GetAsync(IDispatch *sink, BSTR path, LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string sp;
         if (!probe_bstr_copy(path, &sp)) return WBEM_E_INVALID_PARAMETER;
@@ -3476,6 +3563,7 @@ public:
     }
     HRESULT WINAPI Delete(BSTR path, LONG flags, IDispatch *nvs) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         std::u16string sp;
         if (!probe_bstr_copy(path, &sp)) return WBEM_E_INVALID_PARAMETER;
         BSTR p_safe = path ? tt_SysAllocStringLen((const WCHAR *)sp.c_str(), (UINT)sp.size()) : nullptr;
@@ -3487,6 +3575,7 @@ public:
     }
     HRESULT WINAPI DeleteAsync(IDispatch *sink, BSTR path, LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string sp;
         if (!probe_bstr_copy(path, &sp)) return WBEM_E_INVALID_PARAMETER;
@@ -3502,6 +3591,7 @@ public:
     }
     HRESULT WINAPI InstancesOf(BSTR cls, LONG flags, IDispatch *nvs, ISWbemObjectSet **set) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         if (!set || !tt_poke_zero(set, sizeof(*set))) return E_POINTER;
         std::u16string sc;
         if (!probe_bstr_copy(cls, &sc)) return WBEM_E_INVALID_PARAMETER;
@@ -3518,6 +3608,7 @@ public:
     }
     HRESULT WINAPI InstancesOfAsync(IDispatch *sink, BSTR cls, LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string sc;
         if (!probe_bstr_copy(cls, &sc)) return WBEM_E_INVALID_PARAMETER;
@@ -3533,6 +3624,7 @@ public:
     }
     HRESULT WINAPI SubclassesOf(BSTR sup, LONG flags, IDispatch *nvs, ISWbemObjectSet **set) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         if (!set || !tt_poke_zero(set, sizeof(*set))) return E_POINTER;
         std::u16string ss;
         if (!probe_bstr_copy(sup, &ss)) return WBEM_E_INVALID_PARAMETER;
@@ -3549,6 +3641,7 @@ public:
     }
     HRESULT WINAPI SubclassesOfAsync(IDispatch *sink, BSTR sup, LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string ss;
         if (!probe_bstr_copy(sup, &ss)) return WBEM_E_INVALID_PARAMETER;
@@ -3565,8 +3658,8 @@ public:
     }
     HRESULT WINAPI ExecQuery(BSTR query, BSTR lang, LONG flags, IDispatch *nvs, ISWbemObjectSet **set) override
     {
-        if (!set || !tt_mem_writable(set, sizeof(void *))) return E_POINTER;
-        *set = nullptr;
+        tt::SelfPin<SWbemServices> self_pin(this);
+        if (!set || !tt_poke_zero(set, sizeof(*set))) return E_POINTER;
         std::u16string sq, sl;
         if (!query || !probe_bstr_copy(query, &sq) || !probe_bstr_copy(lang, &sl))
             return WBEM_E_INVALID_PARAMETER;
@@ -3580,12 +3673,13 @@ public:
         tt_SysFreeString(wql);
         tt_SysFreeString(q_safe);
         if (FAILED(hr) || !en) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *set = new (std::nothrow) SWbemObjectSet(en, svc_);
+        ISWbemObjectSet *res = new (std::nothrow) SWbemObjectSet(en, svc_);
         en->Release();
-        return *set ? S_OK : E_OUTOFMEMORY;
+        return wb_poke_com(set, res);
     }
     HRESULT WINAPI ExecQueryAsync(IDispatch *sink, BSTR query, BSTR lang, LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string sq, sl;
         if (!query || !probe_bstr_copy(query, &sq) || !probe_bstr_copy(lang, &sl))
@@ -3607,8 +3701,8 @@ public:
                                  VARIANT_BOOL classes_only, VARIANT_BOOL schema_only, BSTR req_assoc_q, BSTR req_q,
                                  LONG flags, IDispatch *nvs, ISWbemObjectSet **set) override
     {
-        if (!set || !tt_mem_writable(set, sizeof(void *))) return E_POINTER;
-        *set = nullptr;
+        tt::SelfPin<SWbemServices> self_pin(this);
+        if (!set || !tt_poke_zero(set, sizeof(*set))) return E_POINTER;
         std::u16string sp;
         if (!path || !probe_bstr_copy(path, &sp) || sp.empty()) return WBEM_E_INVALID_PARAMETER;
         BSTR q = nullptr;
@@ -3622,6 +3716,7 @@ public:
                                       VARIANT_BOOL classes_only, VARIANT_BOOL schema_only, BSTR req_assoc_q, BSTR req_q,
                                       LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         std::u16string sp;
         if (!sink || !tt_probe_com_iface(sink, 7, true) || !path || !probe_bstr_copy(path, &sp) || sp.empty())
             return WBEM_E_INVALID_PARAMETER;
@@ -3636,8 +3731,8 @@ public:
                                 VARIANT_BOOL classes_only, VARIANT_BOOL schema_only, BSTR req_q,
                                 LONG flags, IDispatch *nvs, ISWbemObjectSet **set) override
     {
-        if (!set || !tt_mem_writable(set, sizeof(void *))) return E_POINTER;
-        *set = nullptr;
+        tt::SelfPin<SWbemServices> self_pin(this);
+        if (!set || !tt_poke_zero(set, sizeof(*set))) return E_POINTER;
         std::u16string sp;
         if (!path || !probe_bstr_copy(path, &sp) || sp.empty()) return WBEM_E_INVALID_PARAMETER;
         BSTR q = nullptr;
@@ -3651,6 +3746,7 @@ public:
                                      VARIANT_BOOL classes_only, VARIANT_BOOL schema_only, BSTR req_q,
                                      LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         std::u16string sp;
         if (!sink || !tt_probe_com_iface(sink, 7, true) || !path || !probe_bstr_copy(path, &sp) || sp.empty())
             return WBEM_E_INVALID_PARAMETER;
@@ -3664,6 +3760,7 @@ public:
     HRESULT WINAPI ExecNotificationQuery(BSTR q, BSTR lang, LONG flags, IDispatch *nvs, ISWbemEventSource **es) override;
     HRESULT WINAPI ExecNotificationQueryAsync(IDispatch *sink, BSTR q, BSTR lang, LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
         std::u16string sq, sl;
         if (!q || !probe_bstr_copy(q, &sq) || !probe_bstr_copy(lang, &sl))
@@ -3683,10 +3780,8 @@ public:
     }
     HRESULT WINAPI ExecMethod(BSTR path, BSTR method, IDispatch *in, LONG flags, IDispatch *nvs, ISWbemObject **out) override
     {
-        if (out) {
-            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-            *out = nullptr;
-        }
+        tt::SelfPin<SWbemServices> self_pin(this);
+        if (out && !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         std::u16string sp, sm;
         if (!path || !method || !probe_bstr_copy(path, &sp) || !probe_bstr_copy(method, &sm) || sp.empty() || sm.empty())
             return WBEM_E_INVALID_PARAMETER;
@@ -3702,14 +3797,16 @@ public:
         tt_SysFreeString(p_safe);
         tt_SysFreeString(m_safe);
         if (SUCCEEDED(hr) && out && out_co) {
-            *out = SWbemObject::create(out_co, svc_);
-            if (!*out) hr = E_OUTOFMEMORY;
+            ISWbemObject *res = SWbemObject::create(out_co, svc_);
+            out_co->Release();
+            return wb_poke_com(out, res);
         }
         if (out_co) out_co->Release();
         return hr;
     }
     HRESULT WINAPI ExecMethodAsync(IDispatch *sink, BSTR path, BSTR method, IDispatch *in, LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
+        tt::SelfPin<SWbemServices> self_pin(this);
         std::u16string sp, sm;
         if (!sink || !tt_probe_com_iface(sink, 7, true) || !path || !method ||
             !probe_bstr_copy(path, &sp) || !probe_bstr_copy(method, &sm))
@@ -3757,15 +3854,16 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override { size_t cnt = 0; const auto *t = disp_tab(&cnt); return lookup_dispid(t, cnt, names, n, ids); }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemEventSource> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         if (id == 1) {
             ISWbemObject *o = nullptr;
             HRESULT hr = NextEvent(disp_arg_long(dp, 0, -1), &o);
-            if (SUCCEEDED(hr) && o) set_result_disp(res, o);
+            if (SUCCEEDED(hr) && o) hr = set_result_disp(res, o);
             return hr;
         }
-        if (id == 2) { ISWbemSecurity *s = nullptr; HRESULT hr = get_Security_(&s); if (SUCCEEDED(hr)) set_result_disp(res, s); return hr; }
+        if (id == 2) { ISWbemSecurity *s = nullptr; HRESULT hr = get_Security_(&s); if (SUCCEEDED(hr)) hr = set_result_disp(res, s); return hr; }
         return DISP_E_MEMBERNOTFOUND;
     }
     HRESULT WINAPI NextEvent(LONG timeout_ms, ISWbemObject **obj) override
@@ -3792,9 +3890,9 @@ public:
 
 HRESULT WINAPI SWbemServices::ExecNotificationQuery(BSTR q, BSTR lang, LONG flags, IDispatch *nvs, ISWbemEventSource **es)
 {
+    tt::SelfPin<SWbemServices> self_pin(this);
     if (!es) return (HRESULT)0x800706F4u; /* HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER) */
-    if (!tt_mem_writable(es, sizeof(void *))) return E_POINTER;
-    *es = nullptr;
+    if (!tt_poke_zero(es, sizeof(*es))) return E_POINTER;
     std::u16string sq, sl;
     if ((q && !probe_bstr_copy(q, &sq)) || !probe_bstr_copy(lang, &sl))
         return WBEM_E_INVALID_PARAMETER;
@@ -3811,9 +3909,9 @@ HRESULT WINAPI SWbemServices::ExecNotificationQuery(BSTR q, BSTR lang, LONG flag
     tt_SysFreeString(q_safe);
     if (hr == (HRESULT)0x80041017u /* WBEM_E_INVALID_QUERY */) return (HRESULT)0x80041058u; /* WBEM_E_UNPARSABLE_QUERY */
     if (FAILED(hr) && hr != E_NOTIMPL) return hr;
-    *es = new (std::nothrow) SWbemEventSource(en, svc_);
+    ISWbemEventSource *res = new (std::nothrow) SWbemEventSource(en, svc_);
     if (en) en->Release();
-    return *es ? S_OK : E_OUTOFMEMORY;
+    return wb_poke_com(es, res);
 }
 
 HRESULT WINAPI SWbemSinkBridge::Indicate(LONG count, IWbemClassObject **objs)
@@ -3860,6 +3958,7 @@ HRESULT WINAPI SWbemSinkBridge::SetStatus(LONG flags, HRESULT hr_res, BSTR, IWbe
 
 HRESULT WINAPI SWbemObject::PutAsync_(IDispatch *sink, LONG flags, IDispatch *nvs, IDispatch *ctx_d)
 {
+    tt::SelfPin<SWbemObject> self_pin(this);
     if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
     if (!svc_) return WBEM_E_ACCESS_DENIED;
     auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
@@ -3872,6 +3971,7 @@ HRESULT WINAPI SWbemObject::PutAsync_(IDispatch *sink, LONG flags, IDispatch *nv
 
 HRESULT WINAPI SWbemObject::DeleteAsync_(IDispatch *sink, LONG flags, IDispatch *nvs, IDispatch *ctx_d)
 {
+    tt::SelfPin<SWbemObject> self_pin(this);
     if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
     if (!svc_) return WBEM_E_ACCESS_DENIED;
     BSTR p = self_path_or_class();
@@ -3887,8 +3987,8 @@ HRESULT WINAPI SWbemObject::DeleteAsync_(IDispatch *sink, LONG flags, IDispatch 
 
 HRESULT WINAPI SWbemObject::Instances_(LONG flags, IDispatch *nvs, ISWbemObjectSet **set)
 {
-    if (!set || !tt_mem_writable(set, sizeof(void *))) return E_POINTER;
-    *set = nullptr;
+    tt::SelfPin<SWbemObject> self_pin(this);
+    if (!set || !tt_poke_zero(set, sizeof(*set))) return E_POINTER;
     if (!svc_) return WBEM_E_FAILED;
     BSTR cls = self_path_or_class();
     if (!cls) return WBEM_E_FAILED;
@@ -3897,13 +3997,14 @@ HRESULT WINAPI SWbemObject::Instances_(LONG flags, IDispatch *nvs, ISWbemObjectS
     HRESULT hr = svc_->CreateInstanceEnum(cls, flags, ctx.p, &en);
     tt_SysFreeString(cls);
     if (FAILED(hr) || !en) return FAILED(hr) ? hr : WBEM_E_FAILED;
-    *set = new (std::nothrow) SWbemObjectSet(en, svc_);
+    ISWbemObjectSet *res = new (std::nothrow) SWbemObjectSet(en, svc_);
     en->Release();
-    return *set ? S_OK : E_OUTOFMEMORY;
+    return wb_poke_com(set, res);
 }
 
 HRESULT WINAPI SWbemObject::InstancesAsync_(IDispatch *sink, LONG flags, IDispatch *nvs, IDispatch *ctx_d)
 {
+    tt::SelfPin<SWbemObject> self_pin(this);
     if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
     if (!svc_) return WBEM_E_FAILED;
     BSTR cls = self_path_or_class();
@@ -3919,8 +4020,8 @@ HRESULT WINAPI SWbemObject::InstancesAsync_(IDispatch *sink, LONG flags, IDispat
 
 HRESULT WINAPI SWbemObject::Subclasses_(LONG flags, IDispatch *nvs, ISWbemObjectSet **set)
 {
-    if (!set || !tt_mem_writable(set, sizeof(void *))) return E_POINTER;
-    *set = nullptr;
+    tt::SelfPin<SWbemObject> self_pin(this);
+    if (!set || !tt_poke_zero(set, sizeof(*set))) return E_POINTER;
     if (!svc_) return WBEM_E_FAILED;
     BSTR cls = self_path_or_class();
     if (!cls) return WBEM_E_FAILED;
@@ -3929,13 +4030,14 @@ HRESULT WINAPI SWbemObject::Subclasses_(LONG flags, IDispatch *nvs, ISWbemObject
     HRESULT hr = svc_->CreateClassEnum(cls, flags, ctx.p, &en);
     tt_SysFreeString(cls);
     if (FAILED(hr) && hr != E_NOTIMPL) return hr;
-    *set = new (std::nothrow) SWbemObjectSet(en, svc_);
+    ISWbemObjectSet *res = new (std::nothrow) SWbemObjectSet(en, svc_);
     if (en) en->Release();
-    return *set ? S_OK : E_OUTOFMEMORY;
+    return wb_poke_com(set, res);
 }
 
 HRESULT WINAPI SWbemObject::SubclassesAsync_(IDispatch *sink, LONG flags, IDispatch *nvs, IDispatch *ctx_d)
 {
+    tt::SelfPin<SWbemObject> self_pin(this);
     if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
     if (!svc_) return WBEM_E_FAILED;
     BSTR cls = self_path_or_class();
@@ -3953,8 +4055,8 @@ HRESULT WINAPI SWbemObject::SubclassesAsync_(IDispatch *sink, LONG flags, IDispa
 HRESULT WINAPI SWbemObject::Associators_(BSTR a, BSTR rc, BSTR rr, BSTR r, VARIANT_BOOL co, VARIANT_BOOL so,
                                          BSTR raq, BSTR rq, LONG flags, IDispatch *nvs, ISWbemObjectSet **set)
 {
-    if (!set || !tt_mem_writable(set, sizeof(void *))) return E_POINTER;
-    *set = nullptr;
+    tt::SelfPin<SWbemObject> self_pin(this);
+    if (!set || !tt_poke_zero(set, sizeof(*set))) return E_POINTER;
     if (!svc_) return WBEM_E_FAILED;
     BSTR p = self_path_or_class();
     if (!p) return WBEM_E_FAILED;
@@ -3970,14 +4072,15 @@ HRESULT WINAPI SWbemObject::Associators_(BSTR a, BSTR rc, BSTR rr, BSTR r, VARIA
     tt_SysFreeString(wql);
     tt_SysFreeString(q);
     if (FAILED(hr) || !en) return FAILED(hr) ? hr : WBEM_E_FAILED;
-    *set = new (std::nothrow) SWbemObjectSet(en, svc_);
+    ISWbemObjectSet *res = new (std::nothrow) SWbemObjectSet(en, svc_);
     en->Release();
-    return *set ? S_OK : E_OUTOFMEMORY;
+    return wb_poke_com(set, res);
 }
 
 HRESULT WINAPI SWbemObject::AssociatorsAsync_(IDispatch *sink, BSTR a, BSTR rc, BSTR rr, BSTR r, VARIANT_BOOL co, VARIANT_BOOL so,
                                               BSTR raq, BSTR rq, LONG flags, IDispatch *nvs, IDispatch *ctx_d)
 {
+    tt::SelfPin<SWbemObject> self_pin(this);
     if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
     if (!svc_) return WBEM_E_FAILED;
     BSTR p = self_path_or_class();
@@ -4001,8 +4104,8 @@ HRESULT WINAPI SWbemObject::AssociatorsAsync_(IDispatch *sink, BSTR a, BSTR rc, 
 HRESULT WINAPI SWbemObject::References_(BSTR rc, BSTR r, VARIANT_BOOL co, VARIANT_BOOL so,
                                         BSTR rq, LONG flags, IDispatch *nvs, ISWbemObjectSet **set)
 {
-    if (!set || !tt_mem_writable(set, sizeof(void *))) return E_POINTER;
-    *set = nullptr;
+    tt::SelfPin<SWbemObject> self_pin(this);
+    if (!set || !tt_poke_zero(set, sizeof(*set))) return E_POINTER;
     if (!svc_) return WBEM_E_FAILED;
     BSTR p = self_path_or_class();
     if (!p) return WBEM_E_FAILED;
@@ -4018,14 +4121,15 @@ HRESULT WINAPI SWbemObject::References_(BSTR rc, BSTR r, VARIANT_BOOL co, VARIAN
     tt_SysFreeString(wql);
     tt_SysFreeString(q);
     if (FAILED(hr) || !en) return FAILED(hr) ? hr : WBEM_E_FAILED;
-    *set = new (std::nothrow) SWbemObjectSet(en, svc_);
+    ISWbemObjectSet *res = new (std::nothrow) SWbemObjectSet(en, svc_);
     en->Release();
-    return *set ? S_OK : E_OUTOFMEMORY;
+    return wb_poke_com(set, res);
 }
 
 HRESULT WINAPI SWbemObject::ReferencesAsync_(IDispatch *sink, BSTR rc, BSTR r, VARIANT_BOOL co, VARIANT_BOOL so,
                                              BSTR rq, LONG flags, IDispatch *nvs, IDispatch *ctx_d)
 {
+    tt::SelfPin<SWbemObject> self_pin(this);
     if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
     if (!svc_) return WBEM_E_FAILED;
     BSTR p = self_path_or_class();
@@ -4048,10 +4152,8 @@ HRESULT WINAPI SWbemObject::ReferencesAsync_(IDispatch *sink, BSTR rc, BSTR r, V
 
 HRESULT WINAPI SWbemObject::ExecMethod_(BSTR method, IDispatch *in, LONG flags, IDispatch *nvs, ISWbemObject **out)
 {
-    if (out) {
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-    }
+    tt::SelfPin<SWbemObject> self_pin(this);
+    if (out && !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     std::u16string sm;
     if (!method || !probe_bstr_copy(method, &sm) || sm.empty()) return WBEM_E_INVALID_PARAMETER;
     if (!svc_) return WBEM_E_METHOD_NOT_IMPLEMENTED;
@@ -4068,8 +4170,9 @@ HRESULT WINAPI SWbemObject::ExecMethod_(BSTR method, IDispatch *in, LONG flags, 
     tt_SysFreeString(m_safe);
     tt_SysFreeString(p);
     if (SUCCEEDED(hr) && out && out_co) {
-        *out = SWbemObject::create(out_co, svc_);
-        if (!*out) hr = E_OUTOFMEMORY;
+        ISWbemObject *res = SWbemObject::create(out_co, svc_);
+        out_co->Release();
+        return wb_poke_com(out, res);
     }
     if (out_co) out_co->Release();
     return hr;
@@ -4077,6 +4180,7 @@ HRESULT WINAPI SWbemObject::ExecMethod_(BSTR method, IDispatch *in, LONG flags, 
 
 HRESULT WINAPI SWbemObject::ExecMethodAsync_(IDispatch *sink, BSTR method, IDispatch *in, LONG flags, IDispatch *nvs, IDispatch *ctx_d)
 {
+    tt::SelfPin<SWbemObject> self_pin(this);
     std::u16string sm;
     if (!sink || !tt_probe_com_iface(sink, 7, true) || !method || !probe_bstr_copy(method, &sm))
         return WBEM_E_INVALID_PARAMETER;
@@ -4167,22 +4271,18 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
+        tt::SelfPin<SWbemLocator> self_pin(this);
         DispSnap dp; HRESULT phr = S_OK;
         if (!dp.init(p, res, ei, argerr, &phr)) return phr;
         if (id == 1) {
-            BSTR srv = nullptr, ns = nullptr, usr = nullptr, pw = nullptr, loc = nullptr, auth = nullptr;
-            bool os = false, on = false, ou = false, op = false, ol = false, oa = false;
-            bool ok = disp_arg_bstr(dp, 0, &srv, &os) && disp_arg_bstr(dp, 1, &ns, &on) &&
-                      disp_arg_bstr(dp, 2, &usr, &ou) && disp_arg_bstr(dp, 3, &pw, &op) &&
-                      disp_arg_bstr(dp, 4, &loc, &ol) && disp_arg_bstr(dp, 5, &auth, &oa);
+            DispBstr srv(dp, 0), ns(dp, 1), usr(dp, 2), pw(dp, 3), loc(dp, 4), auth(dp, 5);
+            if (!srv.ok || !ns.ok || !usr.ok || !pw.ok || !loc.ok || !auth.ok) return DISP_E_TYPEMISMATCH;
             ISWbemServices *svc = nullptr;
-            HRESULT hr = ok ? ConnectServer(srv, ns, usr, pw, loc, auth, disp_arg_long(dp, 6, 0), disp_arg_disp(dp, 7), &svc) : DISP_E_TYPEMISMATCH;
-            if (os) tt_SysFreeString(srv); if (on) tt_SysFreeString(ns); if (ou) tt_SysFreeString(usr);
-            if (op) tt_SysFreeString(pw); if (ol) tt_SysFreeString(loc); if (oa) tt_SysFreeString(auth);
-            if (SUCCEEDED(hr)) set_result_disp(res, svc);
+            HRESULT hr = ConnectServer(srv, ns, usr, pw, loc, auth, disp_arg_long(dp, 6, 0), disp_arg_disp(dp, 7), &svc);
+            if (SUCCEEDED(hr)) hr = set_result_disp(res, svc);
             return hr;
         }
-        if (id == 2) { ISWbemSecurity *s = nullptr; HRESULT hr = get_Security_(&s); if (SUCCEEDED(hr)) set_result_disp(res, s); return hr; }
+        if (id == 2) { ISWbemSecurity *s = nullptr; HRESULT hr = get_Security_(&s); if (SUCCEEDED(hr)) hr = set_result_disp(res, s); return hr; }
         return DISP_E_MEMBERNOTFOUND;
     }
     HRESULT WINAPI ConnectServer(BSTR server, BSTR ns, BSTR user, BSTR pw, BSTR locale, BSTR auth, LONG flags, IDispatch *nvs, ISWbemServices **out) override

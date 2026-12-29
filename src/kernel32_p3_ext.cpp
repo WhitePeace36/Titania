@@ -922,6 +922,23 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
     struct stat disk_st{};
     DosDevReadRes disk_rr = spath.empty() ? DosDevReadRes::Error : dosdev_read_offlock(spath.c_str(), disk_map, disk_st);
 
+    std::string match_target;
+    if ((flags & 0x2u /* DDD_REMOVE_DEFINITION */) &&
+        (flags & 0x4u /* DDD_EXACT_MATCH_ON_REMOVE */) && has_target && !target.empty()) {
+        if (flags & 0x1u /* DDD_RAW_TARGET_PATH */) {
+            if (!tt::try_str_reserve(match_target, target.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            match_target = target;
+        } else {
+            size_t need = 0;
+            if (!tt::checked_add(target.size(), (size_t)4, &need) || !tt::try_str_reserve(match_target, need)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            match_target.assign("\\??\\", 4);
+            match_target.append(target);
+        }
+    }
+
     bool any = false;
     bool need_persist = false;
     std::vector<uint8_t> blob;
@@ -949,7 +966,6 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
                 return FALSE;
             }
             if ((flags & 0x4u /* DDD_EXACT_MATCH_ON_REMOVE */) && has_target && !target.empty()) {
-                std::string match_target = (flags & 0x1u /* DDD_RAW_TARGET_PATH */) ? target : ("\\??\\" + target);
                 auto &v = it->second.targets;
                 auto fit = std::find_if(v.begin(), v.end(), [&](const std::string &s) {
                     return !strcasecmp(s.c_str(), match_target.c_str());
@@ -1636,11 +1652,27 @@ static BOOL check_name_legal_dos83_impl(const std::u16string &s, char *oem_name,
     if (oem_name && legal) {
         if (oem_size < s.size() + 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         if (!tt_probe_write(oem_name, s.size() + 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        for (size_t i = 0; i < s.size(); i++) oem_name[i] = (s[i] < 128) ? (char)s[i] : '_';
-        oem_name[s.size()] = 0;
     }
-    if (name_contains_spaces) *name_contains_spaces = has_space ? TRUE : FALSE;
-    *is_legal = legal ? TRUE : FALSE;
+    if (!tt_probe_write(is_legal, sizeof(*is_legal)) ||
+        (name_contains_spaces && !tt_probe_write(name_contains_spaces, sizeof(*name_contains_spaces)))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (oem_name && legal) {
+        std::string oem_buf;
+        if (!tt::try_str_reset_resize(oem_buf, s.size() + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        for (size_t i = 0; i < s.size(); i++) oem_buf[i] = (s[i] < 128) ? (char)s[i] : '_';
+        oem_buf[s.size()] = 0;
+        if (!tt_poke_copy(oem_name, oem_buf.data(), s.size() + 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
+    if (name_contains_spaces && !tt_poke(name_contains_spaces, (BOOL)(has_space ? TRUE : FALSE))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (!tt_poke(is_legal, (BOOL)(legal ? TRUE : FALSE))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2359,7 +2391,11 @@ static void backup_ctx_release(BackupStreamCtx *ctx)
 
 static BOOL backup_ctx_abort(void **ctx_ptr, bool expect_writing)
 {
-    void *raw = *ctx_ptr;
+    void *raw = nullptr;
+    if (!tt_peek_copy(&raw, ctx_ptr, sizeof raw)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     if (!raw) return TRUE;
     BackupStreamCtx *ctx = nullptr;
     bool destroy = false;
@@ -2375,8 +2411,11 @@ static BOOL backup_ctx_abort(void **ctx_ptr, bool expect_writing)
         g_backup_ctxs.pop_back();
         if (ctx->refs > 0 && --ctx->refs == 0) destroy = true;
     }
-    *ctx_ptr = nullptr;
     if (destroy) delete ctx;
+    if (!tt_poke(ctx_ptr, (void *)nullptr)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2390,11 +2429,10 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
     }
     if (abort) return backup_ctx_abort(ctx_ptr, false);
 
-    if (!bytes_read || !tt_probe_write(bytes_read, sizeof(*bytes_read))) {
+    if (!bytes_read || !tt_probe_write(bytes_read, sizeof(*bytes_read)) || !tt_poke(bytes_read, (DWORD)0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *bytes_read = 0;
     if (to_read && (!buf || !tt_probe_write(buf, to_read))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
@@ -2404,8 +2442,13 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
     if (!fo || fo->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!tt_rights_any(acc, 0x1u /* FILE_READ_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
 
+    void *cur_ctx = nullptr;
+    if (!tt_peek_copy(&cur_ctx, ctx_ptr, sizeof cur_ctx)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     BackupStreamCtx *ctx = nullptr;
-    if (!*ctx_ptr) {
+    if (!cur_ctx) {
         struct stat st{};
         if (fstat(fo->u.file.fd, &st) != 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         ctx = new (std::nothrow) BackupStreamCtx{};
@@ -2422,9 +2465,18 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
             }
         }
         if (!reg_ok) { delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        *ctx_ptr = ctx;
+        if (!tt_poke(ctx_ptr, (void *)ctx)) {
+            {
+                tt::ScopedLock lk(g_backup_lock);
+                auto it = std::find(g_backup_ctxs.begin(), g_backup_ctxs.end(), ctx);
+                if (it != g_backup_ctxs.end()) { *it = g_backup_ctxs.back(); g_backup_ctxs.pop_back(); }
+            }
+            delete ctx;
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
     } else {
-        ctx = backup_ctx_acquire(*ctx_ptr, false);
+        ctx = backup_ctx_acquire(cur_ctx, false);
         if (!ctx) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
@@ -2489,9 +2541,16 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
         }
     }
     backup_ctx_release(ctx);
-    if (done && stage) memcpy(buf, stage, done);
+    if (done && stage && !tt_poke_copy(buf, stage, done)) {
+        free(stage);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     free(stage);
-    *bytes_read = done;
+    if (!tt_poke(bytes_read, done)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     if (!ok && fail_err) tt_set_last_error(fail_err);
     return ok;
 }
@@ -2499,20 +2558,22 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
 static WINAPI BOOL tt_BackupSeek(HANDLE hfile, DWORD low, DWORD high, DWORD *low_seeked,
                                  DWORD *high_seeked, void **ctx_ptr)
 {
+    void *cur_ctx = nullptr;
     if (!low_seeked || !high_seeked || !ctx_ptr ||
         !tt_probe_write(low_seeked, sizeof(*low_seeked)) ||
         !tt_probe_write(high_seeked, sizeof(*high_seeked)) ||
-        !tt_probe_read(ctx_ptr, sizeof(*ctx_ptr))) {
+        !tt_probe_read(ctx_ptr, sizeof(*ctx_ptr)) ||
+        !tt_peek_copy(&cur_ctx, ctx_ptr, sizeof cur_ctx) ||
+        !tt_poke(low_seeked, (DWORD)0) ||
+        !tt_poke(high_seeked, (DWORD)0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *low_seeked = 0;
-    *high_seeked = 0;
-    if (!*ctx_ptr) return FALSE; /* Win11: unstarted context returns FALSE without changing GLE */
+    if (!cur_ctx) return FALSE; /* Win11: unstarted context returns FALSE without changing GLE */
     tt::Ref fo = tt::handle(hfile, TT_OBJ_FILE);
     if (!fo || fo->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
 
-    BackupStreamCtx *ctx = backup_ctx_acquire(*ctx_ptr, false);
+    BackupStreamCtx *ctx = backup_ctx_acquire(cur_ctx, false);
     if (!ctx) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2534,8 +2595,11 @@ static WINAPI BOOL tt_BackupSeek(HANDLE hfile, DWORD low, DWORD high, DWORD *low
         }
     }
     backup_ctx_release(ctx);
-    *low_seeked = (DWORD)(actual & 0xFFFFFFFFull);
-    *high_seeked = (DWORD)(actual >> 32);
+    if (!tt_poke(low_seeked, (DWORD)(actual & 0xFFFFFFFFull)) ||
+        !tt_poke(high_seeked, (DWORD)(actual >> 32))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     if (short_seek) {
         tt_set_last_error(ERROR_SEEK);
         ok = FALSE;
@@ -2553,11 +2617,10 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
     }
     if (abort) return backup_ctx_abort(ctx_ptr, true);
 
-    if (!bytes_written || !tt_probe_write(bytes_written, sizeof(*bytes_written))) {
+    if (!bytes_written || !tt_probe_write(bytes_written, sizeof(*bytes_written)) || !tt_poke(bytes_written, (DWORD)0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *bytes_written = 0;
     if (to_write && (!buf || !tt_probe_read(buf, to_write))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
@@ -2571,11 +2634,21 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
     if (to_write) {
         stage = (uint8_t *)malloc(to_write);
         if (!stage) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        memcpy(stage, buf, to_write);
+        if (!tt_peek_copy(stage, buf, to_write)) {
+            free(stage);
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
     }
 
+    void *cur_ctx = nullptr;
+    if (!tt_peek_copy(&cur_ctx, ctx_ptr, sizeof cur_ctx)) {
+        free(stage);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     BackupStreamCtx *ctx = nullptr;
-    if (!*ctx_ptr) {
+    if (!cur_ctx) {
         ctx = new (std::nothrow) BackupStreamCtx{};
         if (!ctx) { free(stage); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         ctx->writing = true;
@@ -2589,9 +2662,19 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
             }
         }
         if (!reg_ok) { delete ctx; free(stage); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        *ctx_ptr = ctx;
+        if (!tt_poke(ctx_ptr, (void *)ctx)) {
+            {
+                tt::ScopedLock lk(g_backup_lock);
+                auto it = std::find(g_backup_ctxs.begin(), g_backup_ctxs.end(), ctx);
+                if (it != g_backup_ctxs.end()) { *it = g_backup_ctxs.back(); g_backup_ctxs.pop_back(); }
+            }
+            delete ctx;
+            free(stage);
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
     } else {
-        ctx = backup_ctx_acquire(*ctx_ptr, true);
+        ctx = backup_ctx_acquire(cur_ctx, true);
         if (!ctx) {
             free(stage);
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -2642,7 +2725,10 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
     }
     backup_ctx_release(ctx);
     free(stage);
-    *bytes_written = off;
+    if (!tt_poke(bytes_written, off)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     if (!ok) tt_set_last_error(ERROR_WRITE_FAULT);
     return ok;
 }
@@ -4408,10 +4494,13 @@ static WINAPI BOOL tt_GetMailslotInfo(HANDLE h, DWORD *max_msg, DWORD *next_size
     mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
     mailslot_core_release(c);
-    if (max_msg) *max_msg = v_max;
-    if (next_size) *next_size = v_next;
-    if (msg_count) *msg_count = v_cnt;
-    if (timeout) *timeout = v_to;
+    if ((max_msg && !tt_poke(max_msg, v_max)) ||
+        (next_size && !tt_poke(next_size, v_next)) ||
+        (msg_count && !tt_poke(msg_count, v_cnt)) ||
+        (timeout && !tt_poke(timeout, v_to))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -4566,6 +4655,7 @@ static WINAPI DWORD tt_GetConsoleAliasW(const WCHAR *source, WCHAR *target_buf, 
         if (eit == g_con_aliases.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
         auto sit = eit->second.find(sk);
         if (sit == eit->second.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
+        if (!tt::try_str_reserve(val, sit->second.second.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         val = sit->second.second;
     }
     DWORD need = (DWORD)((val.size() + 1) * sizeof(WCHAR));
@@ -4596,13 +4686,14 @@ static WINAPI DWORD tt_GetConsoleAliasA(const char *source, char *target_buf, DW
         if (eit == g_con_aliases.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
         auto sit = eit->second.find(sk);
         if (sit == eit->second.end()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
+        if (!tt::try_str_reserve(val, sit->second.second.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         val = sit->second.second;
     }
     std::string a;
     if (!tt_u16_to_acp(val, a)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     DWORD need = (DWORD)(a.size() + 1);
     if (target_bytes < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(target_buf, a.c_str(), need);
+    if (!tt_poke_copy(target_buf, a.c_str(), need)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return need;
 }
 
@@ -4808,7 +4899,13 @@ static WINAPI DWORD tt_GetConsoleCommandHistoryW(WCHAR *buf, DWORD buf_bytes, co
         tt::ScopedLock lk(g_con_ext_lock);
         auto it = g_con_history.find(ek);
         if (it == g_con_history.end()) return 0;
-        lines = it->second;
+        if (!tt::try_vec_grow(lines, it->second.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        for (const auto &s : it->second) {
+            std::u16string cp;
+            if (!tt::try_str_reserve(cp, s.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            cp = s;
+            lines.push_back(std::move(cp));
+        }
     }
     DWORD written = 0;
     for (const auto &line : lines) {
@@ -4833,7 +4930,13 @@ static WINAPI DWORD tt_GetConsoleCommandHistoryA(char *buf, DWORD buf_bytes, con
         tt::ScopedLock lk(g_con_ext_lock);
         auto it = g_con_history.find(ek);
         if (it == g_con_history.end()) return 0;
-        lines = it->second;
+        if (!tt::try_vec_grow(lines, it->second.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        for (const auto &s : it->second) {
+            std::u16string cp;
+            if (!tt::try_str_reserve(cp, s.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            cp = s;
+            lines.push_back(std::move(cp));
+        }
     }
     DWORD written = 0;
     for (const auto &line : lines) {
@@ -4841,7 +4944,7 @@ static WINAPI DWORD tt_GetConsoleCommandHistoryA(char *buf, DWORD buf_bytes, con
         if (!tt_u16_to_acp(line, a)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         DWORD need = (DWORD)(a.size() + 1);
         if (need > buf_bytes - written) { tt_set_last_error(ERROR_BUFFER_OVERFLOW); return 0; }
-        memcpy(buf + written, a.c_str(), need);
+        if (!tt_poke_copy(buf + written, a.c_str(), need)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         written += need;
     }
     return written;
@@ -4859,11 +4962,10 @@ static WINAPI BOOL tt_GetConsoleInputExeNameW(DWORD buf_chars, WCHAR *buf)
         return TRUE; /* Win11: returns TRUE with ERROR_BUFFER_OVERFLOW when buffer too small */
     }
     size_t copy_bytes = (cur.size() + 1) * sizeof(WCHAR);
-    if (!tt_probe_write(buf, copy_bytes)) {
+    if (!tt_probe_write(buf, copy_bytes) || !tt_poke_copy(buf, cur.c_str(), copy_bytes)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    memcpy(buf, cur.c_str(), copy_bytes);
     return TRUE;
 }
 
@@ -4880,8 +4982,10 @@ static WINAPI BOOL tt_GetConsoleInputExeNameA(DWORD buf_chars, char *buf)
         tt_set_last_error(ERROR_BUFFER_OVERFLOW);
         return TRUE; /* Win11: returns TRUE with ERROR_BUFFER_OVERFLOW when buffer too small */
     }
-    if (!tt_probe_write(buf, a.size() + 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    memcpy(buf, a.c_str(), a.size() + 1);
+    if (!tt_probe_write(buf, a.size() + 1) || !tt_poke_copy(buf, a.c_str(), a.size() + 1)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -4925,7 +5029,9 @@ static WINAPI BOOL tt_ReadConsoleInputExW(HANDLE h, void *buf, DWORD len, DWORD 
         if (!pPeek) return FALSE;
         for (;;) {
             if (!pPeek(h, buf, len, read_out)) return FALSE;
-            if (*read_out > 0 || (flags & 0x2u /* CONSOLE_READ_NOWAIT */) || len == 0) return TRUE;
+            DWORD rd = 0;
+            if (!tt_peek_copy(&rd, read_out, sizeof rd)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+            if (rd > 0 || (flags & 0x2u /* CONSOLE_READ_NOWAIT */) || len == 0) return TRUE;
             auto pWait = k32_fn<DWORD (WINAPI *)(HANDLE, DWORD)>(&s_wait, "WaitForSingleObject");
             if (!pWait || pWait(h, 0xFFFFFFFFu) != 0) return TRUE;
         }
@@ -4935,7 +5041,7 @@ static WINAPI BOOL tt_ReadConsoleInputExW(HANDLE h, void *buf, DWORD len, DWORD 
         auto pNum = k32_fn<BOOL (WINAPI *)(HANDLE, DWORD *)>(&s_num, "GetNumberOfConsoleInputEvents");
         DWORD avail = 0;
         if (pNum && pNum(h, &avail) && avail == 0) {
-            *read_out = 0;
+            if (!tt_poke(read_out, (DWORD)0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
             return TRUE;
         }
     }
@@ -4956,7 +5062,9 @@ static WINAPI BOOL tt_ReadConsoleInputExA(HANDLE h, void *buf, DWORD len, DWORD 
         if (!pPeek) return FALSE;
         for (;;) {
             if (!pPeek(h, buf, len, read_out)) return FALSE;
-            if (*read_out > 0 || (flags & 0x2u) || len == 0) return TRUE;
+            DWORD rd = 0;
+            if (!tt_peek_copy(&rd, read_out, sizeof rd)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+            if (rd > 0 || (flags & 0x2u) || len == 0) return TRUE;
             auto pWait = k32_fn<DWORD (WINAPI *)(HANDLE, DWORD)>(&s_wait, "WaitForSingleObject");
             if (!pWait || pWait(h, 0xFFFFFFFFu) != 0) return TRUE;
         }
@@ -4966,7 +5074,7 @@ static WINAPI BOOL tt_ReadConsoleInputExA(HANDLE h, void *buf, DWORD len, DWORD 
         auto pNum = k32_fn<BOOL (WINAPI *)(HANDLE, DWORD *)>(&s_num, "GetNumberOfConsoleInputEvents");
         DWORD avail = 0;
         if (pNum && pNum(h, &avail) && avail == 0) {
-            *read_out = 0;
+            if (!tt_poke(read_out, (DWORD)0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
             return TRUE;
         }
     }
@@ -5249,9 +5357,9 @@ static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HAN
     SHORT cols = (SHORT)(size_coord & 0xFFFFu);
     SHORT rows = (SHORT)((size_coord >> 16) & 0xFFFFu);
     /* an empty size is refused, a negative one not (Windows: conpty checks for 0 here, ResizePseudoConsole for < 0) */
-    if (!cols || !rows || !out_hpcon || !tt_probe_write(out_hpcon, sizeof(*out_hpcon)))
+    if (!cols || !rows || !out_hpcon || !tt_probe_write(out_hpcon, sizeof(*out_hpcon)) ||
+        !tt_poke(out_hpcon, (void *)nullptr))
         return (HRESULT)0x80070057; /* E_INVALIDARG */
-    *out_hpcon = nullptr;
     if (!input || input == INVALID_HANDLE_VALUE || !output || output == INVALID_HANDLE_VALUE)
         return (HRESULT)0x80070057; /* E_INVALIDARG */
 
@@ -5326,7 +5434,17 @@ static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HAN
         delete pc;
         return (HRESULT)0x8007000Eu; /* E_OUTOFMEMORY */
     }
-    *out_hpcon = pc;
+    if (!tt_poke(out_hpcon, (void *)pc)) {
+        {
+            tt::ScopedLock lk(g_hpcon_lock);
+            auto it = std::find(g_hpcons.begin(), g_hpcons.end(), pc);
+            if (it != g_hpcons.end()) { *it = g_hpcons.back(); g_hpcons.pop_back(); }
+        }
+        if (pc->input && pc->input_obj) tt_handle_close_if(pc->input, pc->input_obj.get());
+        if (pc->output && pc->output_obj) tt_handle_close_if(pc->output, pc->output_obj.get());
+        delete pc;
+        return (HRESULT)0x80004003u; /* E_POINTER */
+    }
     return S_OK;
 }
 
@@ -5507,7 +5625,10 @@ static WINAPI BOOL tt_SetConsoleDisplayMode(HANDLE h, DWORD flags, DWORD *new_di
         tt::ScopedLock lk(g_con_ext_lock);
         g_con_display_mode = (flags == 1u) ? 1u : 0u;
     }
-    if (new_dims) *new_dims = (DWORD)(80u | (25u << 16));
+    if (new_dims && !tt_poke(new_dims, (DWORD)(80u | (25u << 16)))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -5540,9 +5661,14 @@ static WINAPI BOOL tt_GetConsoleFontInfo(HANDLE h, BOOL max_win, DWORD num_fonts
     }
     int ww = 80, wh = 25, mw = 80, mh = 25;
     tt_console_get_win_dims(h, &ww, &wh, &mw, &mh);
-    fonts[0].nFont = 0;
-    fonts[0].X = (SHORT)(max_win ? mw : ww);
-    fonts[0].Y = (SHORT)(max_win ? mh : wh);
+    CONSOLE_FONT_INFO_K32 fi{};
+    fi.nFont = 0;
+    fi.X = (SHORT)(max_win ? mw : ww);
+    fi.Y = (SHORT)(max_win ? mh : wh);
+    if (!tt_poke_copy(fonts, &fi, sizeof fi)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -5569,16 +5695,20 @@ static WINAPI BOOL tt_SetConsoleKeyShortcuts(BOOL set, BYTE reserve_keys, void *
 
 static WINAPI BOOL tt_GetConsoleKeyboardLayoutNameA(char *buf)
 {
-    if (!buf || !tt_probe_write(buf, 9)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memcpy(buf, "00000409", 9);
+    if (!buf || !tt_probe_write(buf, 9) || !tt_poke_copy(buf, "00000409", 9)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
 static WINAPI BOOL tt_GetConsoleKeyboardLayoutNameW(WCHAR *buf)
 {
-    if (!buf || !tt_probe_write(buf, 9 * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    static const char kl[] = "00000409";
-    for (int i = 0; i < 9; i++) buf[i] = (WCHAR)kl[i];
+    static const WCHAR kl[9] = { '0','0','0','0','0','4','0','9',0 };
+    if (!buf || !tt_probe_write(buf, sizeof kl) || !tt_poke_copy(buf, kl, sizeof kl)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -5737,8 +5867,9 @@ static WINAPI BOOL tt_GetUmsCompletionListEvent(void *list_ptr, HANDLE *ev_out)
     }
     UmsCompletionList *lst = ums_list_acquire(list_ptr);
     if (!lst) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *ev_out = lst->event;
+    HANDLE ev = lst->event;
     ums_list_release(lst);
+    if (!tt_poke(ev_out, ev)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
@@ -5860,24 +5991,30 @@ static WINAPI BOOL tt_QueryUmsThreadInformation(void *ctx_ptr, DWORD info_class,
     BOOL ok = FALSE;
     switch (info_class) {
     case 1 /* UmsThreadUserContext */:
-        if (ret_len) *ret_len = sizeof(void *);
-        if (!buf || len < sizeof(void *) || !tt_probe_write(buf, sizeof(void *))) {
+        if (ret_len && !tt_poke(ret_len, (ULONG)sizeof(void *))) {
+            tt_set_last_error(ERROR_NOACCESS);
+        } else if (!buf || len < sizeof(void *) || !tt_probe_write(buf, sizeof(void *))) {
             tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        } else if (!tt_poke_copy(buf, &ctx->user_ctx, sizeof(void *))) {
+            tt_set_last_error(ERROR_NOACCESS);
         } else {
-            memcpy(buf, &ctx->user_ctx, sizeof(void *));
             ok = TRUE;
         }
         break;
     case 5 /* UmsThreadIsSuspended */:
-    case 6 /* UmsThreadIsTerminated */:
-        if (ret_len) *ret_len = sizeof(BOOLEAN);
-        if (!buf || len < sizeof(BOOLEAN) || !tt_probe_write(buf, sizeof(BOOLEAN))) {
+    case 6 /* UmsThreadIsTerminated */: {
+        BOOLEAN bval = (info_class == 5) ? ctx->suspended : ctx->terminated;
+        if (ret_len && !tt_poke(ret_len, (ULONG)sizeof(BOOLEAN))) {
+            tt_set_last_error(ERROR_NOACCESS);
+        } else if (!buf || len < sizeof(BOOLEAN) || !tt_probe_write(buf, sizeof(BOOLEAN))) {
             tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        } else if (!tt_poke_copy(buf, &bval, sizeof(BOOLEAN))) {
+            tt_set_last_error(ERROR_NOACCESS);
         } else {
-            *(BOOLEAN *)buf = (info_class == 5) ? ctx->suspended : ctx->terminated;
             ok = TRUE;
         }
         break;
+    }
     default:
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         break;
@@ -5893,10 +6030,11 @@ static WINAPI BOOL tt_SetUmsThreadInformation(void *ctx_ptr, DWORD info_class, v
     if (!ctx) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BOOL ok = FALSE;
     if (info_class == 1 /* UmsThreadUserContext */) {
-        if (len != sizeof(void *) || !tt_probe_read(buf, sizeof(void *))) {
+        void *uval = nullptr;
+        if (len != sizeof(void *) || !tt_probe_read(buf, sizeof(void *)) || !tt_peek_copy(&uval, buf, sizeof(void *))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
         } else {
-            memcpy(&ctx->user_ctx, buf, sizeof(void *));
+            ctx->user_ctx = uval;
             ok = TRUE;
         }
     } else {
@@ -6002,9 +6140,13 @@ static WINAPI DWORD tt_EraseTape(HANDLE dev, DWORD type, BOOL immediate)
 static WINAPI DWORD tt_GetTapeParameters(HANDLE dev, DWORD op, DWORD *size, void *info)
 {
     if (op != 0 /* GET_TAPE_MEDIA_INFORMATION */ && op != 1 /* GET_TAPE_DRIVE_INFORMATION */) return ERROR_INVALID_FUNCTION;
-    if (!size || !tt_probe_write(size, sizeof(*size))) return ERROR_INVALID_PARAMETER;
+    DWORD cur = 0;
+    if (!size || !tt_probe_write(size, sizeof(*size)) || !tt_peek_copy(&cur, size, sizeof cur)) return ERROR_INVALID_PARAMETER;
     DWORD need = (op == 0) ? 32u : 36u;
-    if (*size < need) { *size = need; return ERROR_MORE_DATA; }
+    if (cur < need) {
+        if (!tt_poke(size, need)) return ERROR_NOACCESS;
+        return ERROR_MORE_DATA;
+    }
     (void)info;
     return tape_check_handle(dev, false);
 }
@@ -6060,8 +6202,8 @@ static WINAPI void tt_ApplicationRecoveryFinished(BOOL success)
 
 static WINAPI HRESULT tt_ApplicationRecoveryInProgress(BOOL *cancelled)
 {
-    if (!cancelled || !tt_probe_write(cancelled, sizeof(*cancelled))) return (HRESULT)0x80070057;
-    *cancelled = FALSE;
+    if (!cancelled || !tt_probe_write(cancelled, sizeof(*cancelled)) || !tt_poke(cancelled, (BOOL)FALSE))
+        return (HRESULT)0x80070057;
     return (HRESULT)0x80004005; /* E_FAIL: not currently in WER application recovery */
 }
 
@@ -6153,8 +6295,10 @@ static WINAPI BOOL tt_GetDevicePowerState(HANDLE dev, BOOL *on_out)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if (!on_out || !tt_probe_write(on_out, sizeof(*on_out))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *on_out = TRUE;
+    if (!on_out || !tt_probe_write(on_out, sizeof(*on_out)) || !tt_poke(on_out, (BOOL)TRUE)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -6185,12 +6329,12 @@ static WINAPI BOOL tt_SetSystemPowerState(BOOL suspend, BOOL force)
 static WINAPI BOOL tt_GetSystemRegistryQuota(DWORD *allowed, DWORD *used)
 {
     if ((allowed && !tt_probe_write(allowed, sizeof(*allowed))) ||
-        (used && !tt_probe_write(used, sizeof(*used)))) {
+        (used && !tt_probe_write(used, sizeof(*used))) ||
+        (allowed && !tt_poke(allowed, (DWORD)(256u * 1024u * 1024u))) ||
+        (used && !tt_poke(used, (DWORD)(4u * 1024u * 1024u)))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    if (allowed) *allowed = 256u * 1024u * 1024u;
-    if (used) *used = 4u * 1024u * 1024u;
     return TRUE;
 }
 
@@ -6215,7 +6359,7 @@ static WINAPI BOOL tt_GetThreadSelectorEntry(HANDLE thread, DWORD selector, LDT_
         tt_set_last_nt_error(st);
         return FALSE;
     }
-    memcpy(entry, &tdi.Entry, sizeof tdi.Entry);
+    if (!tt_poke_copy(entry, &tdi.Entry, sizeof tdi.Entry)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
@@ -6230,7 +6374,7 @@ static WINAPI BOOL tt_Wow64GetThreadSelectorEntry(HANDLE thread, DWORD selector,
     typedef LONG (WINAPI *get_t)(HANDLE, void *, ULONG, ULONG *);
     LONG st = ((get_t)tt_builtin_lookup("ntdll", "RtlWow64GetThreadSelectorEntry"))(thread, &tdi, sizeof tdi, nullptr);
     if (st) { tt_set_last_nt_error(st); return FALSE; }
-    memcpy(entry, &tdi.Entry, sizeof tdi.Entry);
+    if (!tt_poke_copy(entry, &tdi.Entry, sizeof tdi.Entry)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
@@ -6519,7 +6663,7 @@ static WINAPI BOOL tt_UTRegister(HMODULE hmod, const char *dll16, const char *in
         return FALSE;
     }
     (void)init_fn; (void)cb16; (void)buf;
-    if (cb32 && tt_probe_write(cb32, sizeof(*cb32))) *cb32 = nullptr;
+    if (cb32 && tt_probe_write(cb32, sizeof(*cb32))) tt_poke(cb32, (void *)nullptr);
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -6621,20 +6765,35 @@ static WINAPI void *tt_I_ScRegisterDeviceNotification(HANDLE recipient, DEV_BROA
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    auto *n = new (std::nothrow) ScDevNotify{};
-    if (!n) {
+    void *raw = tt_heap_alloc(sizeof(ScDevNotify), false);
+    if (!raw) {
         free(bytes);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
+    auto *n = new (raw) ScDevNotify{};
     n->magic = SC_DEVNOTIFY_MAGIC;
     n->recipient = recipient;
     n->flags = flags;
     n->filter_bytes = bytes;
     n->filter_size = sz;
 
-    tt::ScopedLock lk(g_sc_devnotify_lock);
-    g_sc_devnotifies.insert(n);
+    bool inserted = false;
+    {
+        tt::ScopedLock lk(g_sc_devnotify_lock);
+        size_t rehash = (g_sc_devnotifies.size() + 1 >= g_sc_devnotifies.bucket_count())
+            ? (g_sc_devnotifies.bucket_count() * 2 + 16) * sizeof(void *) : 0;
+        if (tt::try_alloc_probe(rehash + 64)) {
+            g_sc_devnotifies.insert(n);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        n->~ScDevNotify();
+        tt_heap_free(n);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     return n;
 }
 
@@ -6653,7 +6812,8 @@ static WINAPI BOOL tt_I_ScUnregisterDeviceNotification(void *handle)
         g_sc_devnotifies.erase(it);
     }
     n->magic = 0;
-    delete n;
+    n->~ScDevNotify();
+    tt_heap_free(n);
     return TRUE;
 }
 
@@ -6666,17 +6826,37 @@ static WINAPI BOOL tt_I_ScUnregisterDeviceNotification(void *handle)
 bool tt_query_custom_dos_devices(const char *name, std::vector<std::string> &out)
 {
     dosdev_sync_if_needed();
+    std::string key = name ? to_lower_ascii(name) : std::string();
     tt::ScopedRdLock lk(g_dosdev_lock);
     if (name) {
-        auto it = g_dosdev_map.find(to_lower_ascii(name));
+        auto it = g_dosdev_map.find(key);
         if (it == g_dosdev_map.end() || it->second.targets.empty()) return false;
+        size_t need = 0;
+        if (!tt::checked_add(out.size(), it->second.targets.size(), &need) || !tt::try_vec_grow(out, need))
+            return false;
         /* Return newest-first (Windows DefineDosDevice push/pop stack order) */
-        for (auto rit = it->second.targets.rbegin(); rit != it->second.targets.rend(); ++rit)
-            out.push_back(*rit);
+        for (auto rit = it->second.targets.rbegin(); rit != it->second.targets.rend(); ++rit) {
+            std::string s;
+            if (!tt::try_str_reserve(s, rit->size())) return false;
+            s = *rit;
+            out.push_back(std::move(s));
+        }
         return true;
     }
+    size_t add = 0;
     for (const auto &[k, entry] : g_dosdev_map) {
-        if (!entry.targets.empty()) out.push_back(entry.orig_name);
+        if (!entry.targets.empty()) add++;
+    }
+    size_t need = 0;
+    if (!tt::checked_add(out.size(), add, &need) || !tt::try_vec_grow(out, need))
+        return !out.empty();
+    for (const auto &[k, entry] : g_dosdev_map) {
+        if (!entry.targets.empty()) {
+            std::string s;
+            if (!tt::try_str_reserve(s, entry.orig_name.size())) break;
+            s = entry.orig_name;
+            out.push_back(std::move(s));
+        }
     }
     return !out.empty();
 }
@@ -6684,9 +6864,11 @@ bool tt_query_custom_dos_devices(const char *name, std::vector<std::string> &out
 bool tt_lookup_custom_vol_mount(const char *mount_path, std::string &vol_out)
 {
     if (!mount_path) return false;
+    std::string key = to_lower_ascii(mount_path);
     tt::ScopedRdLock lk(g_dosdev_lock);
-    auto it = g_vol_mounts.find(to_lower_ascii(mount_path));
+    auto it = g_vol_mounts.find(key);
     if (it == g_vol_mounts.end()) return false;
+    if (!tt::try_str_reserve(vol_out, it->second.vol_name.size())) return false;
     vol_out = it->second.vol_name;
     return true;
 }
@@ -6697,16 +6879,24 @@ void tt_list_custom_vol_mounts(const char *vol_name, std::vector<std::string> &o
     std::string want = to_lower_ascii(vol_name);
     tt::ScopedRdLock lk(g_dosdev_lock);
     for (const auto &[mp, entry] : g_vol_mounts) {
-        if (to_lower_ascii(entry.vol_name) == want) out.push_back(entry.orig_mp);
+        if (!strcasecmp(entry.vol_name.c_str(), want.c_str())) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) break;
+            std::string s;
+            if (!tt::try_str_reserve(s, entry.orig_mp.size())) break;
+            s = entry.orig_mp;
+            out.push_back(std::move(s));
+        }
     }
 }
 
 bool tt_lookup_custom_vol_label(const char *root_path, std::u16string &label_out)
 {
     if (!root_path) return false;
+    std::string key = to_lower_ascii(root_path);
     tt::ScopedRdLock lk(g_dosdev_lock);
-    auto it = g_vol_labels.find(to_lower_ascii(root_path));
+    auto it = g_vol_labels.find(key);
     if (it == g_vol_labels.end()) return false;
+    if (!tt::try_str_reserve(label_out, it->second.size())) return false;
     label_out = it->second;
     return true;
 }
@@ -7068,8 +7258,13 @@ void tt_con_snapshot_alias_exes(std::vector<std::u16string> &out)
 {
     out.clear();
     tt::ScopedLock lk(g_con_ext_lock);
-    out.reserve(g_con_aliases.size());
-    for (const auto &kv : g_con_aliases) out.push_back(kv.first);
+    if (!tt::try_vec_grow(out, g_con_aliases.size())) return;
+    for (const auto &kv : g_con_aliases) {
+        std::u16string k;
+        if (!tt::try_str_reserve(k, kv.first.size())) break;
+        k = kv.first;
+        out.push_back(std::move(k));
+    }
 }
 
 bool tt_con_snapshot_aliases(const std::u16string &exe_lower,
@@ -7079,7 +7274,15 @@ bool tt_con_snapshot_aliases(const std::u16string &exe_lower,
     tt::ScopedLock lk(g_con_ext_lock);
     auto it = g_con_aliases.find(exe_lower);
     if (it == g_con_aliases.end()) return false;
-    out.reserve(it->second.size());
-    for (const auto &kv : it->second) out.push_back(kv.second);
+    if (!tt::try_vec_grow(out, it->second.size())) return false;
+    for (const auto &kv : it->second) {
+        std::u16string a, b;
+        if (!tt::try_str_reserve(a, kv.second.first.size()) ||
+            !tt::try_str_reserve(b, kv.second.second.size()))
+            break;
+        a = kv.second.first;
+        b = kv.second.second;
+        out.push_back({ std::move(a), std::move(b) });
+    }
     return true;
 }

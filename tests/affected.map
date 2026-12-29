@@ -22039,3 +22039,9 @@ src/dshow_render.cpp                  ^test_h45_p1_dsh_mf_dse_1440\b
 src/mfplat.cpp                        ^test_h45_p1_dsh_mf_dse_1440\b
 src/mfplay.cpp                        ^test_h45_p1_dsh_mf_dse_1440\b
 tests/test_h45_p1_dsh_mf_dse_1440.c   ^test_h45_p1_dsh_mf_dse_1440\b
+# test_h41_p0_wbem_loc_siw06_1440: H41-MEM-05, H41-MEM-06, H45-SIW-06
+src/wbemdisp.cpp                          ^test_h41_p0_wbem_loc_siw06_1440\b
+src/mshtml_location.cpp                   ^test_h41_p0_wbem_loc_siw06_1440\b
+src/kernel32_p3_ext.cpp                   ^test_h41_p0_wbem_loc_siw06_1440\b
+src/file_path.cpp                         ^test_h41_p0_wbem_loc_siw06_1440\b
+tests/test_h41_p0_wbem_loc_siw06_1440.c   ^test_h41_p0_wbem_loc_siw06_1440\b
