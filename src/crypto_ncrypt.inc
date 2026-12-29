@@ -3343,7 +3343,8 @@ bool dng_insert_handle(void *h)
 
 struct DngSnapBuf {
     tt::TryBuf buf;
-    ~DngSnapBuf() { if (buf.size()) OPENSSL_cleanse(buf.data(), buf.size()); }
+    void reset() { if (buf.size()) OPENSSL_cleanse(buf.data(), buf.size()); buf.reset(); }
+    ~DngSnapBuf() { reset(); }
 };
 
 LONG dng_peek_buf(const BYTE *src, size_t n, tt::TryBuf &out)
@@ -3708,6 +3709,7 @@ static WINAPI LONG tt_NCryptProtectSecret(void *h_desc, DWORD flags, const BYTE 
         dng_put(d);
         static const BYTE empty = 0;
         LONG src = dng_seal(rule, cb_data ? in_snap.buf.bytes() : &empty, cb_data, *blob, true);
+        in_snap.reset();
         if (src != 0) {
             dng_drop_secret_vec(blob);
             return src;
@@ -3795,6 +3797,7 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
     {
         std::string rule;
         LONG urc = dng_unseal(blob_snap.buf.bytes(), cb_blob, rule, *plain);
+        blob_snap.reset();
         if (urc != 0) {
             delete desc_out;
             dng_drop_secret_vec(plain);

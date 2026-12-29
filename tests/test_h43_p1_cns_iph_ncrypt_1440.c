@@ -181,6 +181,20 @@ static void test_iphlpapi(void)
         CHECK(tbl == (void *)(uintptr_t)0x12345678u, "NhpAllocIfInfo clobbered ppTable=%p", tbl);
     }
 
+    /* 1d-2. GetCurrentThreadCompartmentScope (scope=RW, id=RO) non-clobber */
+    {
+        typedef DWORD (WINAPI *fn_GetThrCompScope)(DWORD *, DWORD *);
+        fn_GetThrCompScope pGetScope =
+            (fn_GetThrCompScope)GetProcAddress(hIph, "GetCurrentThreadCompartmentScope");
+        if (pGetScope) {
+            DWORD sc = 0xDEADBEEFu;
+            DWORD rc = pGetScope(&sc, (DWORD *)ro_page);
+            CHECK(rc == ERROR_INVALID_PARAMETER && sc == 0xDEADBEEFu,
+                  "GetCurrentThreadCompartmentScope (scope=RW, id=RO) rc=%lu sc=0x%08lx",
+                  (unsigned long)rc, (unsigned long)sc);
+        }
+    }
+
     /* 1e. KeepErrno across iphlpapi exports */
     fn_GetAdaptersInfo pGetAdaptersInfo = (fn_GetAdaptersInfo)GetProcAddress(hIph, "GetAdaptersInfo");
     fn_GetInterfaceInfo pGetInterfaceInfo = (fn_GetInterfaceInfo)GetProcAddress(hIph, "GetInterfaceInfo");

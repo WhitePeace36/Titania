@@ -1353,8 +1353,12 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
         : compute_subject_digest(&sis, f, md, digest, nullptr);
     if (!ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
 
-    if (digest.size() != ids.Digest.cbData ||
-        memcmp(digest.data(), ids.Digest.pbData, digest.size()) != 0)
+    if (digest.size() != ids.Digest.cbData || digest.size() > EVP_MAX_MD_SIZE)
+        return fail(TRUST_E_BAD_DIGEST_);
+    BYTE expected[EVP_MAX_MD_SIZE];
+    if (!tt_peek_copy(expected, ids.Digest.pbData, digest.size()))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (memcmp(digest.data(), expected, digest.size()) != 0)
         return fail(TRUST_E_BAD_DIGEST_);
     return TRUE;
 }

@@ -1245,8 +1245,8 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
             const ifc *lif = nullptr;
             if (find_if(list, *luid, 0, &lif) && !(lif->flags & IFF_LOOPBACK)) {
                 put_inet(best_src, fam, s, 0);
-                memcpy(best_dst, best_src, sizeof *best_dst);
-                return NO_ERROR_;
+                return (tt_mem_writable(best_dst, sizeof *best_dst) &&
+                        tt_poke_copy(best_dst, best_src, sizeof *best_dst)) ? NO_ERROR_ : ERR_INVALID_PARAMETER;
             }
         }
         bool local = false;
@@ -5850,8 +5850,10 @@ static WINAPI DWORD tt_SetJobCompartmentId(HANDLE job, DWORD id)
 }
 static WINAPI DWORD tt_GetCurrentThreadCompartmentScope(DWORD *scope, DWORD *id)
 {
-    if (scope) { if (!tt_mem_writable(scope, sizeof *scope)) return ERR_INVALID_PARAMETER; *scope = g_thr_comp_scope.load(std::memory_order_acquire); }
-    if (id) { if (!tt_mem_writable(id, sizeof *id)) return ERR_INVALID_PARAMETER; *id = tt_GetCurrentThreadCompartmentId(); }
+    if ((scope && !tt_mem_writable(scope, sizeof *scope)) || (id && !tt_mem_writable(id, sizeof *id)))
+        return ERR_INVALID_PARAMETER;
+    if (scope && !tt_poke(scope, g_thr_comp_scope.load(std::memory_order_acquire))) return ERR_INVALID_PARAMETER;
+    if (id && !tt_poke(id, tt_GetCurrentThreadCompartmentId())) return ERR_INVALID_PARAMETER;
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_SetCurrentThreadCompartmentScope(DWORD scope)
