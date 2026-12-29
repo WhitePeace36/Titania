@@ -65,10 +65,27 @@ static_assert(tt_custom_kind_unique_check(TT_CK_TOOLHELP), "TT_OBJ_CUSTOM kind t
 static constexpr uint32_t HSTRIPE_CNT = TT_HANDLE_STRIPES;
 static constexpr uint32_t HSTRIPE_MASK = HSTRIPE_CNT - 1;
 static constexpr uint32_t HSTRIPE_SLOTS = MAX_HANDLES / HSTRIPE_CNT;   /* 1024 slots per stripe */
-static tt_object *handles[MAX_HANDLES];
-static uint8_t handle_flags[MAX_HANDLES];   /* low 2 bits: HANDLE_FLAG_INHERIT 1, HANDLE_FLAG_PROTECT_FROM_CLOSE 2; upper bits: internal per-slot flags (ws2_32) */
-static DWORD handle_access[MAX_HANDLES];    /* granted access; 0: unrestricted (only sections track it) */
-static uint16_t handle_free_ring[HSTRIPE_CNT][HSTRIPE_SLOTS];   /* per-stripe FIFO ring of closed indices < next_fresh */
+static constexpr uint32_t HSTRIPE_CHUNK = 64;
+static constexpr uint32_t HSTRIPE_CHUNK_SHIFT = 6;
+static constexpr uint32_t HSTRIPE_CHUNK_MASK = HSTRIPE_CHUNK - 1;
+static_assert(TT_HANDLE_BLOCK % (HSTRIPE_CNT * HSTRIPE_CHUNK) == 0, "HandleBlock must hold whole stripe rounds");
+alignas(64) static tt_object *handles[MAX_HANDLES];
+alignas(64) static uint8_t handle_flags[MAX_HANDLES];   /* low 2 bits: HANDLE_FLAG_INHERIT 1, HANDLE_FLAG_PROTECT_FROM_CLOSE 2; upper bits: internal per-slot flags (ws2_32) */
+alignas(64) static DWORD handle_access[MAX_HANDLES];    /* granted access; 0: unrestricted (only sections track it) */
+alignas(64) static uint16_t handle_free_ring[HSTRIPE_CNT][HSTRIPE_SLOTS];   /* per-stripe FIFO ring of closed indices < next_fresh */
+
+static inline __attribute__((always_inline)) uint32_t hstripe_of(uint32_t idx)
+{
+    return (idx >> HSTRIPE_CHUNK_SHIFT) & HSTRIPE_MASK;
+}
+static inline __attribute__((always_inline)) uint32_t hstripe_first(uint32_t s)
+{
+    return s ? (s << HSTRIPE_CHUNK_SHIFT) : 1u;
+}
+static inline __attribute__((always_inline)) uint32_t hstripe_next(uint32_t idx)
+{
+    return ((idx + 1u) & HSTRIPE_CHUNK_MASK) ? (idx + 1u) : (idx + 1u + ((HSTRIPE_CNT - 1u) << HSTRIPE_CHUNK_SHIFT));
+}
 
 /* Forward declarations for zero-SysV-call WINAPI handle-table fast paths (defined below). */
 static WINAPI __attribute__((noinline, cold)) int ms_futex_wait(uint32_t *a, uint32_t v, const struct timespec *t);
@@ -76,13 +93,13 @@ static WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int
 static WINAPI __attribute__((noinline, cold)) void ms_nosuspend_slow(void);
 static WINAPI __attribute__((noinline)) void ms_object_destroy(tt_object *o);
 
-/* 64-stripe handle allocator: each stripe s owns indices i where (i & 63) == s (skipping 0),
- * eliminating global handle_lock contention across concurrent threads (DuplicateHandle, CloseHandle,
- * RegOpenKeyEx, CreateFile). Each thread pins to a distinct round-robin stripe on first use. */
+/* 64-stripe handle allocator: each stripe s owns contiguous 64-slot chunks where ((i >> 6) & 63) == s
+ * (skipping slot 0), giving each stripe exclusive cache lines in handles[], handle_access[], handle_flags[],
+ * and HandleBlock while eliminating global handle_lock contention across concurrent threads. */
 struct alignas(64) HandleStripe {
     uint32_t lock = 0;         /* bit 0 = locked, bits 1..31 = sleeper count (Waiter-Count futex lock) */
     uint32_t free_head = 0, free_tail = 0;
-    uint32_t next_fresh = 0;   /* 0 => lazy-init to (s ? s : HSTRIPE_CNT) */
+    uint32_t next_fresh = 0;   /* 0 => lazy-init to hstripe_first(s) */
     uint32_t high_water = 1;   /* max(next_fresh, max installed inherited idx + 1) in this stripe */
     uint32_t count = 0;        /* exact open handles in this stripe */
     /* the same for the slots behind the arrays: a list of closed ones < block_fresh (closed_tail: with a closed_head only) */
@@ -121,7 +138,10 @@ static inline __attribute__((always_inline)) void hstripe_unlock(uint32_t s)
     if (__builtin_expect(__atomic_sub_fetch(l, 1u, __ATOMIC_RELEASE) != 0, 0))
         ms_futex_wake(l, 1);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0)) ms_nosuspend_slow();
+    if (__builtin_expect(--tt_nosuspend == 0, 0)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) ms_nosuspend_slow();
+    }
 }
 /* (bug: the shared count was one for all stripes, brought up to date by 16s: a process with few handles showed none of those
  * it opened later) */
@@ -134,7 +154,7 @@ static inline __attribute__((always_inline)) void stripe_count_add(HandleStripe 
 static inline __attribute__((always_inline)) int stripe_pop_slot(uint32_t s)
 {
     HandleStripe &st = g_hstripes[s];
-    if (__builtin_expect(!st.next_fresh, 0)) st.next_fresh = s ? s : HSTRIPE_CNT;
+    if (__builtin_expect(!st.next_fresh, 0)) st.next_fresh = hstripe_first(s);
     /* Reuse FIFO-quarantined closed slots once >64 have queued in this stripe so
      * short-lived handle churn stays in a few pages instead of faulting all 832 KiB
      * while preserving a 64-handle no-immediate-reuse quarantine window. */
@@ -142,7 +162,7 @@ static inline __attribute__((always_inline)) int stripe_pop_slot(uint32_t s)
         return (int)handle_free_ring[s][st.free_head++ & (HSTRIPE_SLOTS - 1)];
     while (st.next_fresh < MAX_HANDLES) {
         uint32_t cand = st.next_fresh;
-        st.next_fresh += HSTRIPE_CNT;
+        st.next_fresh = hstripe_next(cand);
         if (__builtin_expect(cand >= 0x1380u && cand < 0x1390u, 0)) continue;   /* reserved for user objects 0x4E00..0x4E3F */
         if (!handles[cand]) return (int)cand;
     }
@@ -176,8 +196,9 @@ static uint32_t &next_closed(uint32_t i) { return g_hblocks[i / TT_HANDLE_BLOCK]
 static bool block_make(uint32_t b)
 {
     if (__atomic_load_n(&g_hblocks[b], __ATOMIC_ACQUIRE)) return true;
-    HandleBlock *n = (HandleBlock *)calloc(1, sizeof *n), *none = nullptr;
-    if (!n) return false;
+    HandleBlock *n = nullptr, *none = nullptr;
+    if (posix_memalign((void **)&n, 64, sizeof *n) != 0 || !n) return false;
+    memset(n, 0, sizeof *n);
     if (!__atomic_compare_exchange_n(&g_hblocks[b], &none, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(n);   /* another thread's */
     return true;
 }
@@ -201,10 +222,10 @@ static uint32_t block_pop_slot(uint32_t s, uint32_t limit)
 {
     HandleStripe &st = g_hstripes[s];
     if (const uint32_t i = st.closed_head) { st.closed_head = next_closed(i); return i; }
-    if (!st.block_fresh) st.block_fresh = TT_HANDLE_BLOCK + s;
+    if (!st.block_fresh) st.block_fresh = TT_HANDLE_BLOCK + (s << HSTRIPE_CHUNK_SHIFT);
     while (st.block_fresh < limit) {
         const uint32_t i = st.block_fresh;
-        st.block_fresh += HSTRIPE_CNT;
+        st.block_fresh = hstripe_next(i);
         if (!*slot_at(i).obj) return i;   /* (an inherited handle can have it) */
     }
     return 0;
@@ -213,6 +234,7 @@ static uint32_t block_pop_slot(uint32_t s, uint32_t limit)
  * (..._behind): in the first one the compiler then knows that it is an index of the arrays wherever that matters. */
 #define BEHIND_ARRAYS(h) __builtin_expect((uintptr_t)(h) / 4 >= MAX_HANDLES, 0)
 #define TT_BEHIND static __attribute__((noinline, cold)) WINAPI
+#define TT_NOSP __attribute__((no_stack_protector))
 /* the rights of an open handle there (0 for all others). It is called from the middle of hot functions: it saves every register
  * it uses, so that the compiler makes the same code around it as without it */
 static WINAPI __attribute__((noinline, cold, no_caller_saved_registers, target("general-regs-only"))) DWORD block_access(uintptr_t v)
@@ -222,12 +244,12 @@ static WINAPI __attribute__((noinline, cold, no_caller_saved_registers, target("
     return b && __atomic_load_n(&b->obj[i], __ATOMIC_ACQUIRE) ? __atomic_load_n(&b->access[i], __ATOMIC_ACQUIRE) : 0;
 }
 /* the same for any handle */
-static __attribute__((noinline, cold)) DWORD access_behind(HANDLE h)
+static __attribute__((noinline, cold)) TT_NOSP DWORD access_behind(HANDLE h)
 {
     const HandleSlot e = slot_at((uintptr_t)h / 4);
     return e.obj && __atomic_load_n(e.obj, __ATOMIC_ACQUIRE) ? __atomic_load_n(e.access, __ATOMIC_ACQUIRE) : 0;
 }
-template <uint8_t mask> static __attribute__((noinline, cold)) uint8_t flags_behind(HANDLE h)
+template <uint8_t mask> static __attribute__((noinline, cold)) TT_NOSP uint8_t flags_behind(HANDLE h)
 {
     const HandleSlot e = slot_at((uintptr_t)h / 4);
     if (!e.obj) return 0;
@@ -555,7 +577,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS block_close(uintptr_t v, 
         if (!expect && v >= 0x4E000000u && v < 0x50000000u) return ms_user_object_close_handle((HANDLE)v);
         return (NTSTATUS)0xC0000008;
     }
-    const uint32_t idx = (uint32_t)i, s = idx & HSTRIPE_MASK;
+    const uint32_t idx = (uint32_t)i, s = hstripe_of(idx);
     hstripe_lock(s);
     tt_object *o = *e.obj;
     NTSTATUS st = !o || (expect && o != expect) ? (NTSTATUS)0xC0000008 : (*e.flags & 2) && !force_unprotect ? (NTSTATUS)0xC0000235 : 0;
@@ -581,7 +603,7 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS handle_close_impl(HAN
     uintptr_t v = (uintptr_t)h;
     if (__builtin_expect(v / 4 >= MAX_HANDLES || v < 4, 0)) return block_close(v, expect, force_unprotect);   /* (slot 0 is never taken) */
     uint32_t idx = (uint32_t)(v / 4);
-    uint32_t s = idx & HSTRIPE_MASK;
+    uint32_t s = hstripe_of(idx);
     hstripe_lock(s);
     tt_object *o = handles[idx];
     if (__builtin_expect(!o || (expect && o != expect), 0)) {
@@ -693,7 +715,7 @@ extern "C" bool tt_any_open_file_under(const char *dir_unix)
     for (uint32_t s = 0; s < HSTRIPE_CNT; s++) {
         hstripe_lock(s);
         const uint32_t lim = g_hstripes[s].high_water;
-        for (uint32_t i = (s ? s : HSTRIPE_CNT); i < lim; i += HSTRIPE_CNT) {
+        for (uint32_t i = hstripe_first(s); i < lim; i = hstripe_next(i)) {
             const HandleSlot e = slot_at(i);
             tt_object *o = e.obj ? *e.obj : nullptr;
             if (o && o->type == TT_OBJ_FILE && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
@@ -737,7 +759,7 @@ void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value)
     mask &= 3u;
     const HandleSlot e = slot_at(v / 4);
     if (!mask || !e.obj) return;
-    uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
+    uint32_t s = hstripe_of((uint32_t)(v / 4));
     hstripe_lock(s);
     if (*e.obj) __atomic_store_n(e.flags, (uint8_t)((*e.flags & ~mask) | (value & mask)), __ATOMIC_RELAXED);
     hstripe_unlock(s);
@@ -757,7 +779,7 @@ void tt_handle_set_internal_flags(HANDLE h, uint8_t mask, uint8_t value)
     mask &= (uint8_t)~3u;
     const HandleSlot e = slot_at(v / 4);
     if (!mask || !e.obj) return;
-    uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
+    uint32_t s = hstripe_of((uint32_t)(v / 4));
     hstripe_lock(s);
     if (*e.obj) __atomic_store_n(e.flags, (uint8_t)((*e.flags & ~mask) | (value & mask)), __ATOMIC_RELAXED);
     hstripe_unlock(s);
@@ -818,7 +840,7 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
         if (o->u.file.sock) fl |= 4u;
         else if (!o->u.file.pipe) { struct stat st; if (!fstat(o->u.file.fd, &st) && S_ISSOCK(st.st_mode)) fl |= 4u; }
     }
-    uint32_t idx = (uint32_t)(v / 4), s = idx & HSTRIPE_MASK;
+    uint32_t idx = (uint32_t)(v / 4), s = hstripe_of(idx);
     const HandleSlot e = slot_at(idx);
     hstripe_lock(s);
     HandleStripe &st = g_hstripes[s];
@@ -855,7 +877,7 @@ static bool handle_replace(HANDLE h, tt_object *expect, tt_object *o, uint8_t fl
     uintptr_t v = (uintptr_t)h;
     const HandleSlot e = slot_at(v / 4);
     if (!e.obj) return false;
-    uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
+    uint32_t s = hstripe_of((uint32_t)(v / 4));
     hstripe_lock(s);
     bool ok = *e.obj == expect && !(*e.flags & 2);
     if (ok) { __atomic_store_n(e.flags, flags, __ATOMIC_RELAXED); __atomic_store_n(e.access, grant(o, access), __ATOMIC_RELAXED); if (!reserved) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(e.obj, o, __ATOMIC_RELEASE); }
@@ -874,7 +896,7 @@ int tt_handle_enum(HANDLE *out, int max, bool inheritable_only)
     for (uint32_t s = 0; s < HSTRIPE_CNT; s++) hstripe_lock(s);
     for (uint32_t s = 0; s < HSTRIPE_CNT && (!out || n < max); s++) {
         const uint32_t lim = g_hstripes[s].high_water;
-        for (uint32_t i = (s ? s : HSTRIPE_CNT); i < lim && (!out || n < max); i += HSTRIPE_CNT) {
+        for (uint32_t i = hstripe_first(s); i < lim && (!out || n < max); i = hstripe_next(i)) {
             const HandleSlot e = slot_at(i);
             if (e.obj && *e.obj && (!inheritable_only || (*e.flags & 1))) { if (out) out[n] = (HANDLE)(uintptr_t)(i * 4); n++; }
         }
@@ -938,7 +960,7 @@ void tt_handle_set_access(HANDLE h, DWORD access)
     uintptr_t v = (uintptr_t)h;
     const HandleSlot e = slot_at(v / 4);
     if (!e.obj) return;
-    uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
+    uint32_t s = hstripe_of((uint32_t)(v / 4));
     hstripe_lock(s);
     if (*e.obj) __atomic_store_n(e.access, grant(*e.obj, access), __ATOMIC_RELAXED);
     hstripe_unlock(s);
@@ -951,7 +973,7 @@ tt_object *tt_handle_get_rights_flags(HANDLE h, int type, DWORD *access_out, uin
     if (v < 4) return NULL;
     const HandleSlot e = slot_at(v / 4);
     if (!e.obj) return tt_handle_get_ms(h, type, access_out);
-    uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
+    uint32_t s = hstripe_of((uint32_t)(v / 4));
     hstripe_lock(s);
     tt_object *o = *e.obj;
     if (o) {
@@ -1239,14 +1261,16 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
             o->u.custom.kind == TT_CK_DCOMP_SURF || o->u.custom.kind == TT_CK_DCOMP_BC) {
             return dup_checked([](DWORD a) { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00020000u, 0x001F0003u); }, 0x001F0003u);
         }
+        if (o->u.custom.kind == TT_CK_TOOLHELP || o->u.custom.kind == TT_CK_PSS_SNAP)
+            return dup_checked(tt_section_access, 0x000F001Fu, 0x00100000u);
         if (o->u.custom.kind == TT_CSB_KIND || o->u.custom.kind == TT_CIB_KIND ||
             o->u.custom.kind == TT_CONDRV_IN_KIND || o->u.custom.kind == TT_CONDRV_OUT_KIND ||
             o->u.custom.kind == TT_CONDRV_SRV_KIND ||
-            o->u.custom.kind == TT_CK_HTTP_QUEUE) {
+            o->u.custom.kind == TT_CK_HTTP_QUEUE ||
+            o->u.custom.kind == TT_CK_VIRTDISK) {
             return dup_checked(tt_file_access, 0x001F01FFu);
         }
-        if (opts & 2) *want = granted;
-        return true;
+        return dup_checked([](DWORD a) { return map_sync_access(a, 0x0012FFFFu, 0x0012FFFFu, 0x0012FFFFu, 0x001FFFFFu); }, 0x001FFFFFu);
     }
     if (o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_THREAD) {
         if (opts & 2 /* DUPLICATE_SAME_ACCESS */) { *want = granted; return true; }
@@ -1290,7 +1314,7 @@ static tt_object *handle_get_access_flags(HANDLE h, DWORD *access_out, uint8_t *
     if (v < 4) return NULL;
     const HandleSlot e = slot_at(v / 4);
     if (!e.obj) return NULL;
-    uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
+    uint32_t s = hstripe_of((uint32_t)(v / 4));
     hstripe_lock(s);
     tt_object *o = *e.obj;
     if (o) {
@@ -1816,7 +1840,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL get_handle_info_slow(HANDLE h
     if (v >= 4) {
         const HandleSlot e = slot_at(v / 4);
         if (e.obj) {
-            uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
+            uint32_t s = hstripe_of((uint32_t)(v / 4));
             hstripe_lock(s);
             tt_object *o = *e.obj;
             DWORD fl = o ? (*e.flags & 3u) : 0;
@@ -1924,6 +1948,11 @@ static void named_unregister(tt_object *o)
 static bool handle_count_dec(tt_object *o)
 {
     if (!o->name) return __atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0;
+    int h = __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE);
+    while (h > 1) {
+        if (__atomic_compare_exchange_n(&o->handles, &h, h - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return false;
+    }
     tt::ScopedWrLock l(named_lock);
     if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL)) return false;
     if (!tt_object_is_permanent(o)) {
@@ -2007,8 +2036,7 @@ tt_object *tt_named_publish(tt_object *o)
  * would be a SysV call from the ms_abi hot paths and bring back the xmm6-15 spills */
 #define TT_AI inline __attribute__((always_inline))
 /* no stack protector on the wait paths: __stack_chk_fail is a SysV call (spills, as above); the
- * stack arrays there are bounded by the 64-object limit checked on entry */
-#define TT_NOSP __attribute__((no_stack_protector))
+ * stack arrays there are bounded by the 64-object limit checked on entry (TT_NOSP defined above) */
 
 /* ------------------------------------------------------------------ object locks and waits
  *
@@ -2188,7 +2216,10 @@ static TT_AI void ounlock(tt_object *o)
     bool outermost = (--olock_depth == 0);
     if (__builtin_expect(npend_wake != 0 || (outermost && pend_wcp_head != NULL), 0)) flush_wakes();
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (--tt_nosuspend == 0 && tt_suspend_pending) ms_nosuspend_slow();
+    if (__builtin_expect(--tt_nosuspend == 0, 0)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) ms_nosuspend_slow();
+    }
 }
 void tt_obj_lock(tt_object *o) { olock(o); }
 void tt_obj_unlock(tt_object *o) { ounlock(o); }
@@ -2361,7 +2392,10 @@ static TT_AI void apc_unlock(tt_thread *t)
 {
     unlk(&t->apc_lock);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (--tt_nosuspend == 0 && tt_suspend_pending) ms_nosuspend_slow();
+    if (__builtin_expect(--tt_nosuspend == 0, 0)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) ms_nosuspend_slow();
+    }
 }
 /* the thread's owned-mutex list holds a reference; guarded by t->apc_lock (pure leaf lock inside
  * tt_nosuspend) so Special User APCs running during wait_core cannot race with signallers handing
@@ -2551,7 +2585,7 @@ static TT_AI tt_object *href(HANDLE h, int type)
 /* the handle was closed, and maybe opened again, while its rights were read: once more, with the slot held still */
 static WINAPI __attribute__((noinline, cold)) tt_object *href_rights_locked(HANDLE h, int type, tt_object *stale, DWORD *access_out)
 {
-    const uint32_t idx = (uint32_t)((uintptr_t)h / 4), s = idx & HSTRIPE_MASK;
+    const uint32_t idx = (uint32_t)((uintptr_t)h / 4), s = hstripe_of(idx);
     oref_drop(stale);
     hstripe_lock(s);
     tt_object *o = handles[idx];
@@ -3020,18 +3054,30 @@ WINAPI __attribute__((noinline, cold)) void tt_count_lock_acquire_slow(uint32_t 
             }
             yield_once = false;
             struct timespec rel = { 0, 100000L };   /* 100 us bound: dead/suspended waiter cannot deadlock */
-            tt_count_lock_wait = l; tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_count_lock_wait = l;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_ns_blocked++;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_count_lock_stop(l)) { v = __atomic_load_n(l, __ATOMIC_RELAXED); continue; }
             ms_futex_wait(l, v, &rel);
-            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_count_lock_wait = NULL;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_ns_blocked--;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_count_lock_wait = NULL;
             v = __atomic_load_n(l, __ATOMIC_RELAXED);
             continue;
         }
         yield_once = false;
-        tt_count_lock_wait = l; tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_count_lock_wait = l;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked++;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_count_lock_stop(l)) { v = __atomic_load_n(l, __ATOMIC_RELAXED); continue; }
         ms_futex_wait(l, v, NULL);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_count_lock_wait = NULL;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_count_lock_wait = NULL;
         v = __atomic_load_n(l, __ATOMIC_RELAXED);
     }
 }
@@ -3716,7 +3762,7 @@ static WINAPI int tt_TitaniaTestWaitQueued(HANDLE thread)
     if (o && o->type != TT_OBJ_THREAD) {   /* sleepers counted in the locks of an object, its port and its handle */
         extern uint32_t tt_iocp_lock_sleepers(tt_object *o);   /* iocp.cpp */
         return (int)((__atomic_load_n(&o->lock, __ATOMIC_ACQUIRE) >> 1) + tt_iocp_lock_sleepers(o.get()) +
-                     (__atomic_load_n(&g_hstripes[((uintptr_t)thread / 4) & HSTRIPE_MASK].lock, __ATOMIC_ACQUIRE) >> 1));
+                     (__atomic_load_n(&g_hstripes[hstripe_of((uint32_t)((uintptr_t)thread / 4))].lock, __ATOMIC_ACQUIRE) >> 1));
     }
     if (!o || !o->u.thread.t) return -1;
     void *p = __atomic_load_n(&o->u.thread.t->wait_q, __ATOMIC_ACQUIRE);
@@ -3865,7 +3911,7 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
 
 /* ------------------------------------------------------------------ sleep */
 
-static WINAPI __attribute__((noinline)) DWORD ms_sched_yield(void) { sched_yield(); return 0; }
+static WINAPI __attribute__((noinline, noipa, used)) TT_NOSP DWORD ms_sched_yield(void) { sched_yield(); return 0; }
 static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_slow(DWORD ms, BOOL alertable)
 {
     if (!alertable && ms == 0) {
@@ -3970,15 +4016,9 @@ size_t tt_recent_sleeps_copy(const void **pcs, uint32_t *ms, uint32_t *repeats, 
     return n;
 }
 
-static __attribute__((always_inline)) inline void fast_sched_yield(void)
-{
-#ifdef __x86_64__
-    long r = SYS_sched_yield;
-    __asm__ __volatile__("syscall" : "+a"(r) : : "rcx", "r11", "memory");
-#else
-    ms_sched_yield();
-#endif
-}
+/* Call libc sched_yield() via ms_sched_yield() (zero raw syscall -> zero SUD SIGSYS traps).
+ * On x64, invoking the 0-arg ms_abi helper via asm call lets GCC shrink-wrap tt_Sleep/tt_SleepEx
+ * so the Sleep(0) fast path has zero stack-realign/frame/XMM6-15 spill overhead. */
 static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_cold_ms(DWORD ms, BOOL alertable, const void *ra)
 {
     if (__builtin_expect(tt_trace_gate, 0))
@@ -3986,30 +4026,47 @@ static WINAPI __attribute__((noinline, cold)) DWORD sleep_ex_cold_ms(DWORD ms, B
     if (ms == 0) {
         tt_thread *me = tt_current();
         if (!alertable) {
-            if (!me || !__builtin_expect(special_apc_pending(me), 0)) { fast_sched_yield(); return 0; }
+            if (!me || !__builtin_expect(special_apc_pending(me), 0)) return ms_sched_yield();
         } else if (me && !apc_pending(me) && !alert_pending(me) && !special_apc_pending(me)) {
-            fast_sched_yield(); return 0;
+            return ms_sched_yield();
         }
     }
     return sleep_ex_slow(ms, alertable);
 }
-static WINAPI TT_NOSP DWORD tt_SleepEx(DWORD ms, BOOL alertable)
+static WINAPI __attribute__((noinline, noipa)) TT_NOSP DWORD tt_SleepEx(DWORD ms, BOOL alertable)
 {
     if (__builtin_expect(!tt_trace_gate && ms == 0, 1)) {
         tt_thread *me = tt_current();
-        if (!alertable) {
-            if (!me || !__builtin_expect(special_apc_pending(me), 0)) { fast_sched_yield(); return 0; }
-        } else if (me && !apc_pending(me) && !alert_pending(me) && !special_apc_pending(me)) {
-            fast_sched_yield(); return 0;
+        bool fast = !alertable
+            ? (!me || !__builtin_expect(special_apc_pending(me), 0))
+            : (me && !apc_pending(me) && !alert_pending(me) && !special_apc_pending(me));
+        if (__builtin_expect(fast, 1)) {
+#ifdef __x86_64__
+            __asm__ __volatile__("call %P[fn]" : : [fn] "X"(ms_sched_yield)
+                                 : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11",
+                                   "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "memory", "cc");
+#else
+            ms_sched_yield();
+#endif
+            return 0;
         }
     }
     return sleep_ex_cold_ms(ms, alertable, __builtin_return_address(0));
 }
-static WINAPI TT_NOSP void tt_Sleep(DWORD ms)
+static WINAPI __attribute__((noinline, noipa)) TT_NOSP void tt_Sleep(DWORD ms)
 {
     if (__builtin_expect(!tt_trace_gate && ms == 0, 1)) {
         tt_thread *me = tt_current();
-        if (!me || !__builtin_expect(special_apc_pending(me), 0)) { fast_sched_yield(); return; }
+        if (!me || !__builtin_expect(special_apc_pending(me), 0)) {
+#ifdef __x86_64__
+            __asm__ __volatile__("call %P[fn]" : : [fn] "X"(ms_sched_yield)
+                                 : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11",
+                                   "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "memory", "cc");
+#else
+            ms_sched_yield();
+#endif
+            return;
+        }
     }
     sleep_ex_cold_ms(ms, FALSE, __builtin_return_address(0));
 }
@@ -6795,7 +6852,10 @@ __attribute__((noinline, cold)) const char *tt_waited_for(const void *word)
 static TT_AI void ab_nosuspend_leave(void)
 {
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    if (--tt_nosuspend == 0 && tt_suspend_pending) ms_nosuspend_slow();
+    if (__builtin_expect(--tt_nosuspend == 0, 0)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0)) ms_nosuspend_slow();
+    }
 }
 static TT_AI void ablock(addr_bucket *b) { tt_nosuspend_enter(); lk(&b->lock); }
 static TT_AI void abunlock(addr_bucket *b) { unlk(&b->lock); ab_nosuspend_leave(); }

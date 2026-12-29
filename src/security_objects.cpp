@@ -352,7 +352,9 @@ static const GENERIC_MAPPING_ *kobj_mapping_type(int type, int custom_kind)
         tx   = { tt_ktm::TX_GENERIC_READ, tt_ktm::TX_GENERIC_WRITE, tt_ktm::TX_GENERIC_EXECUTE, tt_ktm::TX_ALL_ACCESS },
         tm   = { tt_ktm::TM_GENERIC_READ, tt_ktm::TM_GENERIC_WRITE, tt_ktm::TM_GENERIC_EXECUTE, tt_ktm::TM_ALL_ACCESS },
         rm   = { tt_ktm::RM_GENERIC_READ, tt_ktm::RM_GENERIC_WRITE, tt_ktm::RM_GENERIC_EXECUTE, tt_ktm::RM_ALL_ACCESS },
-        en   = { tt_ktm::EN_GENERIC_READ, tt_ktm::EN_GENERIC_WRITE, tt_ktm::EN_GENERIC_EXECUTE, tt_ktm::EN_ALL_ACCESS };
+        en   = { tt_ktm::EN_GENERIC_READ, tt_ktm::EN_GENERIC_WRITE, tt_ktm::EN_GENERIC_EXECUTE, tt_ktm::EN_ALL_ACCESS },
+        sec  = { 0x20005, 0x20002, 0x20008, 0xF001F },
+        custom_any = { 0x0012FFFFu, 0x0012FFFFu, 0x0012FFFFu, 0x001FFFFFu };
     if (type == TT_OBJ_CUSTOM) {
         switch (custom_kind) {
         case 0x4E544442 /* DBG_OBJ_KIND */: return &dbg;
@@ -377,10 +379,13 @@ static const GENERIC_MAPPING_ *kobj_mapping_type(int type, int custom_kind)
         case tt_ktm::KIND_TM: return &tm;
         case tt_ktm::KIND_RM: return &rm;
         case tt_ktm::KIND_EN: return &en;
+        case TT_CK_TOOLHELP: case TT_CK_PSS_SNAP: return &sec;
         case TT_CSB_KIND: case TT_CIB_KIND: case TT_CONDRV_IN_KIND: case TT_CONDRV_OUT_KIND: case TT_CONDRV_SRV_KIND:
-        case TT_CK_HTTP_QUEUE:
+        case TT_CK_HTTP_QUEUE: case TT_CK_VIRTDISK:
             return &file_mapping;
-        default: break;
+        case 'K': case 'J': case TT_CK_KEYED_EVENT: case TT_CK_DIR: case TT_CK_PNS: case TT_CK_SYMLINK:
+            break;   /* handled by object_mapping() below */
+        default: return &custom_any;
         }
     }
     tt_object tmp = {};
@@ -922,7 +927,7 @@ static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, 
     const GENERIC_MAPPING_ *m = kobj_mapping_type(obj_type, custom_kind);
     DWORD valid = m->GenericAll;
     if (obj_type == TT_OBJ_MAPPING || obj_type == TT_OBJ_KEY ||
-        (obj_type == TT_OBJ_CUSTOM && custom_kind == 'K'))
+        (obj_type == TT_OBJ_CUSTOM && (custom_kind == 'K' || custom_kind == TT_CK_TOOLHELP || custom_kind == TT_CK_PSS_SNAP)))
         valid |= 0x00100000u;
     if (desired & ~0xF31FFFFFu) return ERROR_ACCESS_DENIED;
     DWORD eff = desired & 0x001FFFFFu;

@@ -21228,3 +21228,7 @@ src/advapi32_ext.cpp                  ^test_p0_poke_zero_prim_1440\b
 src/crypto_ncrypt.inc                 ^test_p0_poke_zero_prim_1440\b
 src/p3_nobuiltin_a.cpp                ^test_p0_poke_zero_prim_1440\b
 tests/test_p0_poke_zero_prim_1440.c   ^test_p0_poke_zero_prim_1440\b
+# test_p0_sync_sigfence_1440: P0 sync.cpp fixes (SIB-SIGFENCE-1, COD-SUD-SYSCALL, H35-CONT-01/05, H35-ABI-03, H36-PERF-17)
+src/sync.cpp                          ^test_p0_sync_sigfence_1440\b
+src/security_objects.cpp              ^test_p0_sync_sigfence_1440\b
+tests/test_p0_sync_sigfence_1440.c    ^test_p0_sync_sigfence_1440\b
