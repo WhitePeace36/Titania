@@ -9237,6 +9237,7 @@ for fd in fds.values():
     os.close(fd)
 PY
 P=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.01; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR="$D/input" TITANIA_SYSFS="$D" prlimit --core=1 ../titania test_h40_p0_xinp_wsi_1440.exe "$D"; R=$?; wait $P; PR=$?; [ $R -eq 0 ] && [ $PR -eq 0 ]' sh "$PAD32"
+run "test_h40_p1_sus_sip_iph_1440 (H40-CORE-01 condvar tt_blocked_futex relay, H40-SEC-05 CryptSIP refcount/pCaps, H40-I386-05 iphlpapi MIB guest heap, H40-DLK-02 flock LOCK_UN EINTR)" "TEST_H40_P1_SUS_SIP_IPH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h40_p1_sus_sip_iph_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

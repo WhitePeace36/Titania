@@ -725,6 +725,12 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
     auto pfCaps = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, SIP_CAP_SET_V3_ *))load_sip_reg_func(subj, "GetCaps", loaded_mods, &mod);
     auto pfSealed = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, const BYTE *, DWORD, BYTE *, DWORD *))load_sip_reg_func(subj, "GetSealedDigest", loaded_mods, &mod);
 
+    auto free_loaded = [&]() {
+        if (auto pf = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FreeLibrary")) {
+            for (const auto &m : loaded_mods) pf(m.second);
+        }
+    };
+
     bool custom = d.pfGet || d.pfPut || d.pfCreate || d.pfVerify || d.pfRemove;
     if (custom) {
         d.hSIP = mod ? mod : (HANDLE)(uintptr_t)0x53495001;
@@ -747,6 +753,7 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
         d.pfVerify = p_ver ? p_ver : tt_CryptSIPVerifyIndirectData;
         d.pfRemove = p_rem ? p_rem : tt_CryptSIPRemoveSignedDataMsg;
     } else {
+        free_loaded();
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
@@ -754,11 +761,18 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
         tt::ScopedLock l(sip_lock);
         if (!g_sip_cache) {
             g_sip_cache = new (std::nothrow) std::vector<SipCacheEntry>();
-            if (!g_sip_cache) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (!g_sip_cache) { l.unlock(); free_loaded(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         }
         bool exists = false;
         for (auto &e : *g_sip_cache) if (guid_eq(e.guid, subj)) { e.disp = d; e.pfGetCaps = pfCaps; e.pfGetSealedDigest = pfSealed; exists = true; break; }
-        if (!exists) g_sip_cache->push_back(SipCacheEntry{ subj, d, pfCaps, pfSealed });
+        if (!exists) {
+            if (!tt::try_vec_grow(*g_sip_cache, g_sip_cache->size() + 1)) {
+                l.unlock();
+                free_loaded();
+                return fail(ERROR_NOT_ENOUGH_MEMORY);
+            }
+            g_sip_cache->push_back(SipCacheEntry{ subj, d, pfCaps, pfSealed });
+        }
     }
     d.cbSize = saved_sz;
     if (!tt_poke_copy(pSipDispatch, &d, sizeof d)) return fail(ERROR_INVALID_PARAMETER);
@@ -1287,6 +1301,7 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
     if (sis.pgSubjectType && tt_peek_copy(&subj, sis.pgSubjectType, sizeof subj)) {
         typedef BOOL (WINAPI *caps_t)(SIP_SUBJECTINFO_ *, SIP_CAP_SET_V3_ *);
         caps_t custom_caps = nullptr;
+        HANDLE temp_mod = nullptr;
         bool in_cache = false;
         {
             tt::ScopedLock l(sip_lock);
@@ -1308,15 +1323,33 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
             } else {
                 std::vector<std::pair<std::string, HANDLE>> mods;
                 custom_caps = (caps_t)load_sip_reg_func(subj, "GetCaps", mods);
+                if (!mods.empty()) temp_mod = mods[0].second;
             }
         }
+        auto free_temp = [](void *h) {
+            if (auto pf = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FreeLibrary")) pf((HANDLE)h);
+        };
+        /* FreeLibrary runs guest DllMain(DLL_PROCESS_DETACH), so at_end must stay false. */
+        tt::UnwindUndo mod_undo(temp_mod, free_temp);
+        if (!temp_mod) mod_undo.end();
         if (custom_caps && tt_code_callable((const void *)custom_caps) &&
             tt_builtin_thunk_target((const void *)custom_caps) != (const void *)tt_CryptSIPGetCaps) {
             SipDepthGuard guard;
-            if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
-            tt::AppCall app;
-            return custom_caps(pSubjInfo, pCaps);
+            if (!guard.ok) {
+                if (temp_mod) { mod_undo.end(); free_temp(temp_mod); }
+                return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
+            }
+            BOOL r;
+            { tt::AppCall app; r = custom_caps(pSubjInfo, pCaps); }
+            if (temp_mod) {
+                DWORD err = tt_get_last_error();
+                mod_undo.end();
+                free_temp(temp_mod);
+                tt_set_last_error(err);
+            }
+            return r;
         }
+        if (temp_mod) { mod_undo.end(); free_temp(temp_mod); }
     }
 
     SIP_CAP_SET_V3_ out = { caps_cb, 2, TRUE, 0 };
@@ -1368,6 +1401,7 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
     if (!is_builtin_sip(subj)) {
         typedef BOOL (WINAPI *sealed_t)(SIP_SUBJECTINFO_ *, const BYTE *, DWORD, BYTE *, DWORD *);
         sealed_t custom_sealed = nullptr;
+        HANDLE temp_mod = nullptr;
         bool in_cache = false;
         bool loaded_sip = false;
         {
@@ -1391,17 +1425,35 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
             } else {
                 std::vector<std::pair<std::string, HANDLE>> mods;
                 custom_sealed = (sealed_t)load_sip_reg_func(subj, "GetSealedDigest", mods);
+                if (!mods.empty()) temp_mod = mods[0].second;
             }
         }
+        auto free_temp = [](void *h) {
+            if (auto pf = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FreeLibrary")) pf((HANDLE)h);
+        };
+        tt::UnwindUndo mod_undo(temp_mod, free_temp);
+        if (!temp_mod) mod_undo.end();
         if (custom_sealed && tt_code_callable((const void *)custom_sealed) &&
             tt_builtin_thunk_target((const void *)custom_sealed) != (const void *)tt_CryptSIPGetSealedDigest) {
             SipDepthGuard guard;
-            if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
-            tt::AppCall app;
-            return custom_sealed((SIP_SUBJECTINFO_ *)pSubjectInfo, pSig, dwSig, pbDigest, pcbDigest);
+            if (!guard.ok) {
+                if (temp_mod) { mod_undo.end(); free_temp(temp_mod); }
+                return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
+            }
+            BOOL r;
+            { tt::AppCall app; r = custom_sealed((SIP_SUBJECTINFO_ *)pSubjectInfo, pSig, dwSig, pbDigest, pcbDigest); }
+            if (temp_mod) {
+                DWORD err = tt_get_last_error();
+                mod_undo.end();
+                free_temp(temp_mod);
+                tt_set_last_error(err);
+            }
+            return r;
         }
+        if (temp_mod) { mod_undo.end(); free_temp(temp_mod); }
         if (loaded_sip) return fail(ERROR_NOINTERFACE_);
-        *pcbDigest = 0;
+        DWORD zero = 0;
+        if (!tt_poke_copy(pcbDigest, &zero, sizeof zero)) return fail(ERROR_INVALID_PARAMETER);
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
     /* Win11 26100: Flat/CAT/CAB/MSI built-in SIPs do not implement sealing -> ERROR_NOINTERFACE (632), *pcbDigest untouched. */
@@ -1448,16 +1500,17 @@ static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pS
     }
 
     if (!pbDigest) {
-        *pcbDigest = final_len;
+        if (!tt_poke_copy(pcbDigest, &final_len, sizeof final_len)) return fail(ERROR_INVALID_PARAMETER);
         return TRUE;
     }
     if (avail < final_len) {
-        *pcbDigest = final_len;
+        if (!tt_poke_copy(pcbDigest, &final_len, sizeof final_len)) return fail(ERROR_INVALID_PARAMETER);
         return fail(ERROR_INSUFFICIENT_BUFFER_);
     }
-    if (!tt_mem_writable(pbDigest, final_len)) return fail(ERROR_INVALID_PARAMETER);
-    memcpy(pbDigest, final_dig, final_len);
-    *pcbDigest = final_len;
+    if (!tt_mem_writable(pbDigest, final_len) || !tt_mem_writable(pcbDigest, sizeof final_len))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_poke_copy(pbDigest, final_dig, final_len) || !tt_poke_copy(pcbDigest, &final_len, sizeof final_len))
+        return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 

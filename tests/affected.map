@@ -21539,3 +21539,9 @@ tests/test_h34_p1_av04_b_1440.c       ^test_h34_p1_av04_b_1440\b
 src/xinput.cpp                        ^test_h40_p0_xinp_wsi_1440\b
 src/wayland_surface.cpp               ^test_h40_p0_xinp_wsi_1440\b
 tests/test_h40_p0_xinp_wsi_1440.c     ^test_h40_p0_xinp_wsi_1440\b
+# test_h40_p1_sus_sip_iph_1440: H40-CORE-01, H40-SEC-05, H40-I386-05, H40-DLK-02
+src/process_suspend.cpp               ^test_h40_p1_sus_sip_iph_1440\b
+src/crypt_sip.cpp                     ^test_h40_p1_sus_sip_iph_1440\b
+src/iphlpapi.cpp                      ^test_h40_p1_sus_sip_iph_1440\b
+src/util/flock_ns.h                   ^test_h40_p1_sus_sip_iph_1440\b
+tests/test_h40_p1_sus_sip_iph_1440.c  ^test_h40_p1_sus_sip_iph_1440\b

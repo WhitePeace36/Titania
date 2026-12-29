@@ -60,7 +60,7 @@ static inline int tt_flock_lock_ns_for(int fd, int op, unsigned ms)
 static inline void tt_flock_unlock_ns(int fd)
 {
     int saved = errno;
-    if (fd >= 0) flock(fd, LOCK_UN);
+    if (fd >= 0) while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
     tt_nosuspend_leave();
     errno = saved;
 }

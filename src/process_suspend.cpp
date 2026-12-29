@@ -1976,8 +1976,10 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
      * SIG_SUSPEND or lock unlock inside tt_thread_teardown can re-enter suspend_handler mid-cleanup. */
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
+    uintptr_t bf = tt_blocked_futex;
     tt_nosuspend = tt_ns_blocked = tt_suspend_pending = 0;
     tt_blocked_futex = 0;
+    if (bf) wake_blocked_futex(bf);
     tt_srw_writer = NULL;
     tt_srw_writer_lock = NULL;
     tt_unwind_guard = NULL;
@@ -2575,9 +2577,12 @@ int tt_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock, co
     uint32_t *w = (uint32_t *)c;
     uint32_t seq = __atomic_load_n(&w[0], __ATOMIC_ACQUIRE);
     pthread_mutex_unlock(m);
+    const uintptr_t prev_futex = tt_blocked_futex;
     tt_nosuspend_enter();
     __atomic_add_fetch(&w[1], 1u, __ATOMIC_SEQ_CST);
     tt_cond_wait_word = &w[1];
+    tt_blocked_futex = (uintptr_t)&w[0];
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_nosuspend_leave();
     /* the futex knows MONOTONIC and REALTIME only: any other clock is taken as REALTIME (callers pass these two) */
     int op = FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | (clock == CLOCK_MONOTONIC ? 0 : FUTEX_CLOCK_REALTIME);
@@ -2587,6 +2592,8 @@ int tt_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock, co
     tt_cond_wait_word = NULL;
     __atomic_sub_fetch(&w[1], 1u, __ATOMIC_SEQ_CST);
     tt_nosuspend_leave();
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_blocked_futex = prev_futex;
     pthread_mutex_lock(m);
     return (e == ETIMEDOUT || e == EINVAL) ? e : 0;
 }
@@ -2632,11 +2639,14 @@ bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_n
     uint32_t *w = (uint32_t *)c;
     uint32_t seq = __atomic_load_n(&w[0], __ATOMIC_ACQUIRE);
     pthread_mutex_unlock(m);
+    const uintptr_t prev_futex = tt_blocked_futex;
     tt_nosuspend_enter();
     __atomic_add_fetch(&w[1], 1u, __ATOMIC_SEQ_CST);
     tt_cond_wait_word = &w[1];
     __atomic_add_fetch(&tt_look_waiters, 1u, __ATOMIC_SEQ_CST);
     tt_look_in_wait = true;
+    tt_blocked_futex = (uintptr_t)&w[0];
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_nosuspend_leave();
     struct { uint64_t val, uaddr; uint32_t flags, reserved; } fv[2] = {
         { seq, (uintptr_t)&w[0], 2 /* FUTEX_32 */ | FUTEX_PRIVATE_FLAG, 0 },
@@ -2652,6 +2662,8 @@ bool tt_cond_wait_look(pthread_cond_t *c, pthread_mutex_t *m, int64_t deadline_n
     tt_cond_wait_word = NULL;
     __atomic_sub_fetch(&w[1], 1u, __ATOMIC_SEQ_CST);
     tt_nosuspend_leave();
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_blocked_futex = prev_futex;
     pthread_mutex_lock(m);
     if (r < 0 && e != EAGAIN && e != EINTR && e != ETIMEDOUT &&
         __atomic_load_n(&w[0], __ATOMIC_ACQUIRE) == seq &&

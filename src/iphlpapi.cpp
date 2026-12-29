@@ -619,7 +619,19 @@ static void fill_row(IF_ROW2 *r, const ifc &i)
 }
 static pthread_mutex_t g_mib_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_mib_tables;
-static void mib_track(void *p) { if (!p) return; tt::ScopedLock l(g_mib_lock); g_mib_tables.insert(p); }
+static bool mib_track(void *p)
+{
+    if (!p) return false;
+    tt::ScopedLock l(g_mib_lock);
+    size_t probe = 64u;
+    if (g_mib_tables.size() + 1 >= g_mib_tables.bucket_count()) {
+        size_t nb = g_mib_tables.bucket_count() ? g_mib_tables.bucket_count() * 2 + 16 : 32;
+        if (!tt::checked_mul(nb, sizeof(void *), &probe)) return false;
+    }
+    if (!tt::try_alloc_probe(probe)) return false;
+    g_mib_tables.insert(p);
+    return true;
+}
 static WINAPI void tt_FreeMibTable(void *p);
 static WINAPI DWORD tt_GetIfTable2(void **table)
 {
@@ -631,11 +643,15 @@ static WINAPI DWORD tt_GetIfTable2(void **table)
     }
     if (!tt_mem_writable(table, sizeof *table)) return ERR_INVALID_PARAMETER;
     std::vector<ifc> list = interfaces();
-    char *t = (char *)calloc(1, 8 + list.size() * sizeof(IF_ROW2));
-    if (!t) return 8;
+    size_t rows_bytes = 0, need = 0;
+    if (!tt::checked_mul(list.size(), sizeof(IF_ROW2), &rows_bytes) ||
+        !tt::checked_add((size_t)8, rows_bytes, &need))
+        return ERR_NOT_ENOUGH_MEMORY;
+    char *t = (char *)tt_heap_alloc(need, true);
+    if (!t) return ERR_NOT_ENOUGH_MEMORY;
     *(ULONG *)t = (ULONG)list.size();
     for (size_t k = 0; k < list.size(); k++) fill_row((IF_ROW2 *)(t + 8) + k, list[k]);
-    mib_track(t);
+    if (!mib_track(t)) { tt_heap_free(t); return ERR_NOT_ENOUGH_MEMORY; }
     if (!tt_poke(table, (void *)t)) { tt_FreeMibTable(t); return ERR_INVALID_PARAMETER; }
     tt_set_last_error(0);
     return NO_ERROR_;
@@ -649,7 +665,7 @@ static WINAPI void tt_FreeMibTable(void *p)
 {
     if (!p) return;
     { tt::ScopedLock l(g_mib_lock); if (!g_mib_tables.erase(p)) return; }
-    free(p);
+    tt_heap_free(p);
 }
 bool tt_net::find_if(const std::vector<ifc> &list, uint64_t luid, DWORD index, const ifc **out)
 {
@@ -2463,11 +2479,15 @@ static WINAPI DWORD tt_GetBestRoute(DWORD dst, DWORD src, FWDROW *row)
 template <class T> static DWORD mib_table(const std::vector<T> &rows, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAMETER;
-    char *t = (char *)calloc(1, 8 + rows.size() * sizeof(T));
+    size_t rows_bytes = 0, need = 0;
+    if (!tt::checked_mul(rows.size(), sizeof(T), &rows_bytes) ||
+        !tt::checked_add((size_t)8, rows_bytes, &need))
+        return ERR_NOT_ENOUGH_MEMORY;
+    char *t = (char *)tt_heap_alloc(need, true);
     if (!t) return ERR_NOT_ENOUGH_MEMORY;
     *(ULONG *)t = (ULONG)rows.size();
-    if (!rows.empty()) memcpy(t + 8, rows.data(), rows.size() * sizeof(T));
-    mib_track(t);
+    if (!rows.empty()) memcpy(t + 8, rows.data(), rows_bytes);
+    if (!mib_track(t)) { tt_heap_free(t); return ERR_NOT_ENOUGH_MEMORY; }
     if (!tt_poke(out, (void *)t)) { tt_FreeMibTable(t); return ERR_INVALID_PARAMETER; }
     tt_set_last_error(0);
     return NO_ERROR_;
@@ -3326,17 +3346,17 @@ static WINAPI DWORD tt_CreateSortedAddressPairs(const void *srcs, ULONG nsrc, co
     if (!tt::checked_mul((size_t)ndst, sizeof(IN6_PAIR) + 2 * sizeof(sockaddr_in6), &need) ||
         !tt::checked_mul((size_t)ndst, sizeof(std::pair<int, ULONG>), &ord_bytes))
         return ERR_NOT_ENOUGH_MEMORY;
-    char *mem = (char *)calloc(1, need);
+    char *mem = (char *)tt_heap_alloc(need, true);
     if (!mem) return ERR_NOT_ENOUGH_MEMORY;
     auto *order = (std::pair<int, ULONG> *)malloc(ord_bytes);
-    if (!order) { free(mem); return ERR_NOT_ENOUGH_MEMORY; }
+    if (!order) { tt_heap_free(mem); return ERR_NOT_ENOUGH_MEMORY; }
     IN6_PAIR *p = (IN6_PAIR *)mem;
     sockaddr_in6 *addrs = (sockaddr_in6 *)(p + ndst);
     for (ULONG k = 0; k < ndst; k++) {
         sockaddr_in6 *t = &addrs[2 * k + 1];
         if (!tt_peek_copy(t, &dsts[k], sizeof *t) || t->sin6_family != WS_AF_INET6) {
             free(order);
-            free(mem);
+            tt_heap_free(mem);
             return ERR_INVALID_PARAMETER;
         }
     }
@@ -3354,7 +3374,7 @@ static WINAPI DWORD tt_CreateSortedAddressPairs(const void *srcs, ULONG nsrc, co
     std::stable_sort(order, order + ndst, [](const std::pair<int, ULONG> &a, const std::pair<int, ULONG> &b) { return a.first < b.first; });
     for (ULONG k = 0; k < ndst; k++) { p[k].src = &addrs[2 * order[k].second]; p[k].dst = &addrs[2 * order[k].second + 1]; }
     free(order);
-    mib_track(mem);
+    if (!mib_track(mem)) { tt_heap_free(mem); return ERR_NOT_ENOUGH_MEMORY; }
     if (!tt_poke(pairs, p) || !tt_poke(count, ndst)) { tt_FreeMibTable(mem); return ERR_INVALID_PARAMETER; }
     return NO_ERROR_;
 }
@@ -4341,12 +4361,16 @@ static_assert(sizeof(IFSTACK_ROW_) == 8 && alignof(IFSTACK_ROW_) == 4, "MIB_IFST
 static DWORD mib_table4(const std::vector<IFSTACK_ROW_> &rows, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAMETER;
-    char *t = (char *)calloc(1, 4 + rows.size() * sizeof(IFSTACK_ROW_));
+    size_t rows_bytes = 0, need = 0;
+    if (!tt::checked_mul(rows.size(), sizeof(IFSTACK_ROW_), &rows_bytes) ||
+        !tt::checked_add((size_t)4, rows_bytes, &need))
+        return ERR_NOT_ENOUGH_MEMORY;
+    char *t = (char *)tt_heap_alloc(need, true);
     if (!t) return ERR_NOT_ENOUGH_MEMORY;
     ULONG n = (ULONG)rows.size();
     memcpy(t, &n, 4);
-    if (!rows.empty()) memcpy(t + 4, rows.data(), rows.size() * sizeof(IFSTACK_ROW_));
-    mib_track(t);
+    if (!rows.empty()) memcpy(t + 4, rows.data(), rows_bytes);
+    if (!mib_track(t)) { tt_heap_free(t); return ERR_NOT_ENOUGH_MEMORY; }
     if (!tt_poke(out, (void *)t)) { tt_FreeMibTable(t); return ERR_INVALID_PARAMETER; }
     tt_set_last_error(0);
     return NO_ERROR_;
@@ -6085,9 +6109,9 @@ static WINAPI DWORD tt_GetFlVirtualInterfaceTable(USHORT family, void **tbl)
 {
     if (!family_arg(family) || !tbl || !tt_mem_writable(tbl, sizeof *tbl)) return ERR_INVALID_PARAMETER;
     if (!tt_poke(tbl, (void *)nullptr)) return ERR_INVALID_PARAMETER;
-    DWORD *out = (DWORD *)calloc(1, 16);
+    DWORD *out = (DWORD *)tt_heap_alloc(16, true);
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
-    mib_track(out);
+    if (!mib_track(out)) { tt_heap_free(out); return ERROR_NOT_ENOUGH_MEMORY; }
     if (!tt_poke(tbl, (void *)out)) { tt_FreeMibTable(out); return ERR_INVALID_PARAMETER; }
     return NO_ERROR_;
 }
