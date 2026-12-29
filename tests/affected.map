@@ -22555,3 +22555,9 @@ src/windows_storage.cpp               ^test_h37_p2_ras_shc_sto_1440\b
 src/combase_winrt_co_ext.cpp          ^test_h37_p2_ras_shc_sto_1440\b
 src/combase_internal_ext.cpp          ^test_h37_p2_ras_shc_sto_1440\b
 tests/test_h37_p2_ras_shc_sto_1440.c  ^test_h37_p2_ras_shc_sto_1440\b
+# test_h37_p2_rtl_ntth_nl_1440: Bug Hunt 37 P2 RTL/NTDLL 0-spill perf, KeepLastError TEB guard, H35-UNIFY-10 calendar
+src/ntdll_thread.cpp                  ^test_h37_p2_rtl_ntth_nl_1440\b
+src/rtl.cpp                           ^test_h37_p2_rtl_ntth_nl_1440\b
+src/rtl_path.cpp                      ^test_h37_p2_rtl_ntth_nl_1440\b
+src/ntdll_nls_ext.cpp                 ^test_h37_p2_rtl_ntth_nl_1440\b
+tests/test_h37_p2_rtl_ntth_nl_1440.c  ^test_h37_p2_rtl_ntth_nl_1440\b

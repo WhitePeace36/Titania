@@ -31,6 +31,8 @@ extern BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out);
 #include <limits.h>
 #include <time.h>
 
+#define TT_NOSP __attribute__((no_stack_protector))
+
 namespace {
 
 constexpr NTSTATUS ST_SUCCESS = 0, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NO_MEMORY = (NTSTATUS)0xC0000017,
@@ -46,43 +48,25 @@ struct RTL_BITMAP { ULONG SizeOfBitMap; TT_PAD64(pad) ULONG *Buffer; };
 
 template <class F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
 
-/* ---- civil dates (proleptic Gregorian, days since 1601-01-01) ---- */
-bool leap(int y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
-const int month_days[2][12] = { { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }, { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 } };
-int64_t days_from_civil(int y, int m, int d)
-{
-    y -= m <= 2;
-    int64_t era = (y >= 0 ? y : y - 399) / 400;
-    int64_t yoe = y - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + doe - 584694;                       /* 584694: days from 0000-03-01 to 1601-01-01 */
-}
-void civil_from_days(int64_t z, int *y, int *m, int *d)
-{
-    z += 584694;
-    int64_t era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097;
-    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    int64_t mp = (5 * doy + 2) / 153;
-    *d = (int)(doy - (153 * mp + 2) / 5 + 1);
-    *m = (int)(mp < 10 ? mp + 3 : mp - 9);
-    *y = (int)(yoe + era * 400 + (*m <= 2));
-}
-void time_to_fields(int64_t t, TIME_FIELDS *f)
+/* ---- civil dates (proleptic Gregorian, days since 1601-01-01; 134774 days before 1970-01-01) ---- */
+constexpr int64_t DAYS_1601_TO_1970 = 134774LL;
+WINAPI TT_NOSP void time_to_fields(int64_t t, TIME_FIELDS *f)
 {
     int64_t ms = t / 10000, days = ms / 86400000, rem = ms % 86400000;
-    int y, m, d;
-    civil_from_days(days, &y, &m, &d);
+    int64_t y; int m, d;
+    tt_civil_from_days(days - DAYS_1601_TO_1970, &y, &m, &d);
     f->Year = (SHORT)y; f->Month = (SHORT)m; f->Day = (SHORT)d;
     f->Hour = (SHORT)(rem / 3600000); f->Minute = (SHORT)(rem / 60000 % 60); f->Second = (SHORT)(rem / 1000 % 60);
     f->Milliseconds = (SHORT)(rem % 1000);
     f->Weekday = (SHORT)((days + 1) % 7);                   /* 1601-01-01 was a Monday */
 }
-bool fields_to_time(const TIME_FIELDS *f, int64_t *t)
+WINAPI TT_NOSP bool fields_to_time(const TIME_FIELDS *f, int64_t *t)
 {
-    if (f->Year < 1601 || f->Month < 1 || f->Month > 12 || f->Day < 1 || f->Day > month_days[leap(f->Year)][f->Month - 1] ||
+    if (f->Year < 1601 || f->Month < 1 || f->Month > 12 || f->Day < 1 || f->Day > tt_days_in_month(f->Year, f->Month) ||
         f->Hour < 0 || f->Hour > 23 || f->Minute < 0 || f->Minute > 59 || f->Second < 0 || f->Second > 59 ||
         f->Milliseconds < 0 || f->Milliseconds > 999)
         return false;
-    int64_t days = days_from_civil(f->Year, f->Month, f->Day);
+    int64_t days = tt_days_from_civil(f->Year, f->Month, f->Day) + DAYS_1601_TO_1970;
     *t = ((days * 86400 + f->Hour * 3600 + f->Minute * 60 + f->Second) * 1000 + f->Milliseconds) * 10000;
     return true;
 }
@@ -156,7 +140,7 @@ WINAPI __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patt
 
 /* ---- PE images (fault-safe per-header probing via pe_view.h) ---- */
 struct section { char name[8]; DWORD vsize, va, rawsize, rawptr, relocs, lines; WORD nrelocs, nlines; DWORD flags; };
-const section *rva_section(const uint8_t *nt, DWORD rva)
+WINAPI __attribute__((noinline, no_stack_protector)) const section *rva_section(const uint8_t *nt, DWORD rva)
 {
     return (const section *)tt_pe_probe_rva_section(nt, rva);
 }
@@ -274,8 +258,11 @@ std::u16string locale_str_opt(const tt_nls_locale *l, DWORD type, DWORD flags)
 UINT locale_uint(const tt_nls_locale *l, DWORD type, DWORD flags = 0)
 {
     std::u16string ws = locale_str_opt(l, type, flags);
-    char a[16]; tt_utf16_to_utf8((const WCHAR *)ws.c_str(), -1, a, sizeof a);
-    return (UINT)strtoul(a, nullptr, 10);
+    UINT v = 0;
+    size_t i = 0;
+    while (i < ws.size() && (ws[i] == u' ' || ws[i] == u'\t')) i++;
+    while (i < ws.size() && ws[i] >= u'0' && ws[i] <= u'9') v = v * 10u + (UINT)(ws[i++] - u'0');
+    return v;
 }
 
 int number_format(const tt_nls_locale *loc, DWORD flags, const WCHAR *value, const NUMBERFMTW_ *fmt, WCHAR *out, int n)
@@ -371,7 +358,7 @@ template <class C> int hex_digit(C c)   /* only the characters Windows' table kn
     return -1;
 }
 /* one IPv4 part or port: decimal, or (not strict) 0x hex / 0 octal */
-template <class C> bool ipv4_component(const C *&p, bool strict, uint32_t *out)
+template <class C> inline bool ipv4_component(const C *&p, bool strict, uint32_t *out)
 {
     if (*p == '.') { p++; return false; }   /* "1..2": the terminator is after the empty part's dot */
     int base = 10;
@@ -392,7 +379,7 @@ template <class C> bool ipv4_component(const C *&p, bool strict, uint32_t *out)
     return any;
 }
 /* term: null for the Ex forms (then trailing text fails); port: null when no port is wanted */
-template <class C> NTSTATUS ipv4_to_addr(const C *p, bool strict, const C **term, BYTE *addr, USHORT *port)
+template <class C> WINAPI TT_NOSP NTSTATUS ipv4_to_addr(const C *p, bool strict, const C **term, BYTE *addr, USHORT *port)
 {
     uint32_t f[4]; int n = 0;
     for (;;) {
@@ -516,7 +503,7 @@ fail:
 /* ISATAP (::0:5efe:a.b.c.d, also with the universal/local bit), IPv4-compatible (::a.b.c.d, not ::0.0.x.y)
  * and IPv4-mapped (::ffff:a.b.c.d) addresses end in dotted IPv4, as Windows prints them (glibc differs
  * for ISATAP and some compatible ones) */
-static bool ipv4_in_ipv6(const BYTE *a)
+static inline bool ipv4_in_ipv6(const BYTE *a)
 {
     auto w = [&](int i) { return (unsigned)(a[2 * i] << 8 | a[2 * i + 1]); };
     if (w(5) == 0x5efe && (w(4) & ~0x0200u) == 0) return true;
@@ -526,9 +513,26 @@ static bool ipv4_in_ipv6(const BYTE *a)
     if (w(4) == 0xffff && w(5) != 0) return false;
     return w(6) != 0;
 }
+static inline char *append_u32_dec(char *p, uint32_t v)
+{
+    char rev[10];
+    int k = 0;
+    do { rev[k++] = (char)('0' + (v % 10u)); v /= 10u; } while (v);
+    while (k) *p++ = rev[--k];
+    return p;
+}
+static inline char *append_u16_hex(char *p, unsigned v)
+{
+    static const char hx[] = "0123456789abcdef";
+    char rev[4];
+    int k = 0;
+    do { rev[k++] = hx[v & 0xFu]; v >>= 4; } while (v);
+    while (k) *p++ = rev[--k];
+    return p;
+}
 /* Windows' text for an IPv6 address: the longest run of two or more zero groups (the first of equal
  * runs) becomes "::", lower-case hex without leading zeros, the IPv4 forms above, %scope, [..]:port */
-static int ipv6_format(const BYTE *a, ULONG scope, USHORT port, char *out /* 64 */)
+static WINAPI TT_NOSP int ipv6_format(const BYTE *a, ULONG scope, USHORT port, char *out /* >=68 */)
 {
     auto w = [&](int i) { return (unsigned)(a[2 * i] << 8 | a[2 * i + 1]); };
     int end = ipv4_in_ipv6(a) ? 6 : 8, gap = -1, gap_len = 1;
@@ -542,15 +546,18 @@ static int ipv6_format(const BYTE *a, ULONG scope, USHORT port, char *out /* 64 
     for (int i = 0; i < end;) {
         if (i == gap) { *p++ = ':'; i += gap_len; if (i == end) *p++ = ':'; continue; }
         if (i > 0) *p++ = ':';
-        p += snprintf(p, 8, "%x", w(i));
+        p = append_u16_hex(p, w(i));
         i++;
     }
     if (end == 6) {
         if (p[-1] != ':') *p++ = ':';
-        p += snprintf(p, 16, "%u.%u.%u.%u", a[12], a[13], a[14], a[15]);
+        p = append_u32_dec(p, a[12]); *p++ = '.';
+        p = append_u32_dec(p, a[13]); *p++ = '.';
+        p = append_u32_dec(p, a[14]); *p++ = '.';
+        p = append_u32_dec(p, a[15]);
     }
-    if (scope) p += snprintf(p, 16, "%%%u", (unsigned)scope);
-    if (port) p += snprintf(p, 16, "]:%u", __builtin_bswap16(port));
+    if (scope) { *p++ = '%'; p = append_u32_dec(p, scope); }
+    if (port) { *p++ = ']'; *p++ = ':'; p = append_u32_dec(p, __builtin_bswap16(port)); }
     *p = 0;
     return (int)(p - out);
 }
@@ -848,7 +855,7 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_LdrGetProcedureAdd
 {
     return ldr_get_proc_fast(m, name, ord, out, flags, caller ? caller : __builtin_return_address(0));
 }
-static void *rtl_image_dir_to_data_impl(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size, bool probe_size);
+static WINAPI __attribute__((noinline, no_stack_protector)) void *rtl_image_dir_to_data_impl(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size, bool probe_size);
 /* a module's export by name, without load side effects or LastError clobber (NULL if absent or forwarded) */
 static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
 {
@@ -922,31 +929,32 @@ static WINAPI BOOLEAN tt_RtlCreateUnicodeStringFromAsciiz(UNICODE_STRING *s, con
     s->Buffer = b; s->Length = (USHORT)((got - 1) * 2); s->MaximumLength = (USHORT)(l * 2);
     return TRUE;
 }
-static WINAPI NTSTATUS tt_RtlUpcaseUnicodeString(UNICODE_STRING *dst, const UNICODE_STRING *src, BOOLEAN alloc)
+static WINAPI __attribute__((noinline)) NTSTATUS rtl_upcase_ustr_alloc(UNICODE_STRING *dst, const WCHAR *sbuf, USHORT len)
+{
+    if ((ULONG)len + 2u > 0xFFFFu) return ST_BUFFER_OVERFLOW;
+    if (len >= 2 && !sbuf) return (NTSTATUS)0xC0000005;
+    WCHAR *dbuf = (WCHAR *)tt_heap_alloc(len + 2u, false);
+    if (!dbuf) return ST_NO_MEMORY;
+    tt::UnwindUndo undo_dbuf((void *)dbuf, tt_heap_free);
+    for (USHORT i = 0; i < len / 2; i++) dbuf[i] = tt_upcase16_hot(sbuf[i]);
+    dbuf[len / 2] = 0;
+    dst->Buffer = dbuf;
+    dst->MaximumLength = (USHORT)(len + 2u);
+    dst->Length = len;
+    undo_dbuf.end();
+    return ST_SUCCESS;
+}
+static WINAPI TT_NOSP NTSTATUS tt_RtlUpcaseUnicodeString(UNICODE_STRING *dst, const UNICODE_STRING *src, BOOLEAN alloc)
 {
     if (!dst || !src) return ST_INVALID_PARAMETER;
     USHORT len = src->Length;
     const WCHAR *sbuf = src->Buffer;
-    WCHAR *dbuf = nullptr;
-    if (alloc) {
-        if ((ULONG)len + 2u > 0xFFFFu) return ST_BUFFER_OVERFLOW;
-        if (len >= 2 && !sbuf) return (NTSTATUS)0xC0000005;
-        dbuf = (WCHAR *)tt_heap_alloc(len + 2u, false);
-        if (!dbuf) return ST_NO_MEMORY;
-    } else {
-        if (dst->MaximumLength < len) return ST_BUFFER_OVERFLOW;
-        if (len >= 2 && (!sbuf || !dst->Buffer)) return (NTSTATUS)0xC0000005;
-        dbuf = dst->Buffer;
-    }
-    tt::UnwindUndo undo_dbuf(alloc ? (void *)dbuf : nullptr, tt_heap_free);
+    if (alloc) return rtl_upcase_ustr_alloc(dst, sbuf, len);
+    if (dst->MaximumLength < len) return ST_BUFFER_OVERFLOW;
+    if (len >= 2 && (!sbuf || !dst->Buffer)) return (NTSTATUS)0xC0000005;
+    WCHAR *dbuf = dst->Buffer;
     for (USHORT i = 0; i < len / 2; i++) dbuf[i] = tt_upcase16_hot(sbuf[i]);
-    if (alloc) {
-        dbuf[len / 2] = 0;
-        dst->Buffer = dbuf;
-        dst->MaximumLength = (USHORT)(len + 2u);
-    }
     dst->Length = len;
-    undo_dbuf.end();
     return ST_SUCCESS;
 }
 /* HASH_STRING_ALGORITHM_X65599 (0 = default, 1); case-insensitive hashes the upper-case form */
@@ -1043,25 +1051,33 @@ static WINAPI DWORD tt_RtlComputeCrc32(DWORD initial, const BYTE *data, LONG len
     if (!data) return 0;   /* no buffer: 0 whatever the initial value (Win11 26100) */
     return tt_crc32_update(initial, data, len > 0 ? (size_t)len : 0u);
 }
-static int hexv(WCHAR c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+static inline int hexv(WCHAR c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 /* "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}", braces required */
-static WINAPI NTSTATUS tt_RtlGUIDFromString(const UNICODE_STRING *s, GUID *g)
+static WINAPI TT_NOSP NTSTATUS tt_RtlGUIDFromString(const UNICODE_STRING *s, GUID *g)
 {
     if (!s || !g || !s->Buffer || s->Length != 38 * 2) return ST_INVALID_PARAMETER;
     const WCHAR *p = s->Buffer;
-    static const char tmpl[] = "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}";
-    uint8_t nib[32]; int k = 0;
-    for (int i = 0; i < 38; i++) {
-        if (tmpl[i] != 'x') { if (p[i] != (WCHAR)tmpl[i]) return ST_INVALID_PARAMETER; continue; }
-        int v = hexv(p[i]);
-        if (v < 0) return ST_INVALID_PARAMETER;
-        nib[k++] = (uint8_t)v;
-    }
-    auto num = [&](int from, int n) { uint64_t v = 0; for (int i = 0; i < n; i++) v = v << 4 | nib[from + i]; return v; };
-    GUID r;
-    r.d1 = (uint32_t)num(0, 8); r.d2 = (uint16_t)num(8, 4); r.d3 = (uint16_t)num(12, 4);
-    for (int i = 0; i < 8; i++) r.d4[i] = (uint8_t)num(16 + 2 * i, 2);
-    *g = r;
+    if (p[0] != '{' || p[9] != '-' || p[14] != '-' || p[19] != '-' || p[24] != '-' || p[37] != '}')
+        return ST_INVALID_PARAMETER;
+    auto parse = [&](int pos, int n, uint64_t *out) -> bool {
+        uint64_t v = 0;
+        for (int i = 0; i < n; i++) {
+            int d = hexv(p[pos + i]);
+            if (d < 0) return false;
+            v = (v << 4) | (uint64_t)d;
+        }
+        *out = v;
+        return true;
+    };
+    uint64_t v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0;
+    if (!parse(1, 8, &v1) || !parse(10, 4, &v2) || !parse(15, 4, &v3) || !parse(20, 4, &v4) || !parse(25, 12, &v5))
+        return ST_INVALID_PARAMETER;
+    g->d1 = (uint32_t)v1;
+    g->d2 = (uint16_t)v2;
+    g->d3 = (uint16_t)v3;
+    g->d4[0] = (uint8_t)(v4 >> 8);
+    g->d4[1] = (uint8_t)v4;
+    for (int i = 0; i < 6; i++) g->d4[2 + i] = (uint8_t)(v5 >> (40 - 8 * i));
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlStringFromGUID(const GUID *g, UNICODE_STRING *s)
@@ -1079,7 +1095,7 @@ static WINAPI NTSTATUS tt_RtlStringFromGUID(const GUID *g, UNICODE_STRING *s)
 
 /* ================================================================== NT time */
 
-static WINAPI BOOLEAN tt_RtlTimeToSecondsSince1970(const LARGE_INTEGER *t, ULONG *out)
+static WINAPI TT_NOSP BOOLEAN tt_RtlTimeToSecondsSince1970(const LARGE_INTEGER *t, ULONG *out)
 {
     if (!t || !out || t->QuadPart < 0) return FALSE;
     uint64_t s = (uint64_t)t->QuadPart / TICKS_PER_SEC;
@@ -1087,7 +1103,7 @@ static WINAPI BOOLEAN tt_RtlTimeToSecondsSince1970(const LARGE_INTEGER *t, ULONG
     *out = (ULONG)(s - SECS_1601_TO_1970);
     return TRUE;
 }
-static WINAPI BOOLEAN tt_RtlTimeToSecondsSince1980(const LARGE_INTEGER *t, ULONG *out)
+static WINAPI TT_NOSP BOOLEAN tt_RtlTimeToSecondsSince1980(const LARGE_INTEGER *t, ULONG *out)
 {
     if (!t || !out || t->QuadPart < 0) return FALSE;
     uint64_t s = (uint64_t)t->QuadPart / TICKS_PER_SEC;
@@ -1095,10 +1111,10 @@ static WINAPI BOOLEAN tt_RtlTimeToSecondsSince1980(const LARGE_INTEGER *t, ULONG
     *out = (ULONG)(s - SECS_1601_TO_1980);
     return TRUE;
 }
-static WINAPI void tt_RtlSecondsSince1970ToTime(ULONG s, LARGE_INTEGER *t) { if (t) t->QuadPart = (int64_t)((s + SECS_1601_TO_1970) * TICKS_PER_SEC); }
-static WINAPI void tt_RtlSecondsSince1980ToTime(ULONG s, LARGE_INTEGER *t) { if (t) t->QuadPart = (int64_t)((s + SECS_1601_TO_1980) * TICKS_PER_SEC); }
-static WINAPI void tt_RtlTimeToTimeFields(const LARGE_INTEGER *t, TIME_FIELDS *f) { if (t && f) time_to_fields(t->QuadPart < 0 ? 0 : t->QuadPart, f); }
-static WINAPI BOOLEAN tt_RtlTimeFieldsToTime(const TIME_FIELDS *f, LARGE_INTEGER *t)
+static WINAPI TT_NOSP void tt_RtlSecondsSince1970ToTime(ULONG s, LARGE_INTEGER *t) { if (t) t->QuadPart = (int64_t)((s + SECS_1601_TO_1970) * TICKS_PER_SEC); }
+static WINAPI TT_NOSP void tt_RtlSecondsSince1980ToTime(ULONG s, LARGE_INTEGER *t) { if (t) t->QuadPart = (int64_t)((s + SECS_1601_TO_1980) * TICKS_PER_SEC); }
+static WINAPI TT_NOSP void tt_RtlTimeToTimeFields(const LARGE_INTEGER *t, TIME_FIELDS *f) { if (t && f) time_to_fields(t->QuadPart < 0 ? 0 : t->QuadPart, f); }
+static WINAPI TT_NOSP BOOLEAN tt_RtlTimeFieldsToTime(const TIME_FIELDS *f, LARGE_INTEGER *t)
 {
     int64_t v;
     if (!f || !t || !fields_to_time(f, &v)) return FALSE;
@@ -1108,7 +1124,7 @@ static WINAPI BOOLEAN tt_RtlTimeFieldsToTime(const TIME_FIELDS *f, LARGE_INTEGER
 
 /* ================================================================== PE images */
 
-static void *rtl_image_dir_to_data_impl(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size, bool probe_size)
+static WINAPI __attribute__((noinline, no_stack_protector)) void *rtl_image_dir_to_data_impl(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size, bool probe_size)
 {
     NTSTATUS pst = 0;
     if (size && probe_size && !tt_probe_write_range(size, sizeof(*size), &pst)) return nullptr;
@@ -1129,16 +1145,16 @@ static void *rtl_image_dir_to_data_impl(HMODULE base, BOOLEAN image, USHORT dir,
     const section *s = rva_section(nt, rva);                         /* a file mapping: sections at their raw offsets */
     return s ? (uint8_t *)base + (rva - s->va + s->rawptr) : nullptr;
 }
-static WINAPI void *tt_RtlImageDirectoryEntryToData(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size)
+static WINAPI TT_NOSP void *tt_RtlImageDirectoryEntryToData(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size)
 {
     return rtl_image_dir_to_data_impl(base, image, dir, size, true);
 }
-static WINAPI void *tt_RtlImageRvaToSection(const void *nt, HMODULE base, ULONG rva)
+static WINAPI TT_NOSP void *tt_RtlImageRvaToSection(const void *nt, HMODULE base, ULONG rva)
 {
     (void)base;
     return (void *)rva_section((const uint8_t *)nt, rva);
 }
-static WINAPI void *tt_RtlImageRvaToVa(const void *nt, HMODULE base, ULONG rva, const section **cache)
+static WINAPI TT_NOSP void *tt_RtlImageRvaToVa(const void *nt, HMODULE base, ULONG rva, const section **cache)
 {
     uintptr_t ntaddr = (uintptr_t)nt, umax = tt_probe_user_max();
     uint32_t sig = 0;
@@ -1224,46 +1240,50 @@ static WINAPI ULONG tt_RtlRandom(ULONG *seed) { return tt_RtlRandomEx(seed); }
 /* ================================================================== IPv4 text */
 
 /* NULL strings, addresses or ports fail with STATUS_INVALID_PARAMETER (Windows crashes on some) */
-static WINAPI NTSTATUS tt_RtlIpv4StringToAddressA(const char *s, BOOLEAN strict, const char **term, void *addr)
+static WINAPI TT_NOSP NTSTATUS tt_RtlIpv4StringToAddressA(const char *s, BOOLEAN strict, const char **term, void *addr)
 {
     if (!s || !addr) return ST_INVALID_PARAMETER;
     return ipv4_to_addr(s, strict, term, (BYTE *)addr, nullptr);
 }
-static WINAPI NTSTATUS tt_RtlIpv4StringToAddressW(const WCHAR *s, BOOLEAN strict, const WCHAR **term, void *addr)
+static WINAPI TT_NOSP NTSTATUS tt_RtlIpv4StringToAddressW(const WCHAR *s, BOOLEAN strict, const WCHAR **term, void *addr)
 {
     if (!s || !addr) return ST_INVALID_PARAMETER;
     return ipv4_to_addr(s, strict, term, (BYTE *)addr, nullptr);
 }
-static WINAPI NTSTATUS tt_RtlIpv4StringToAddressExA(const char *s, BOOLEAN strict, void *addr, USHORT *port)
+static WINAPI TT_NOSP NTSTATUS tt_RtlIpv4StringToAddressExA(const char *s, BOOLEAN strict, void *addr, USHORT *port)
 {
     if (!s || !addr || !port) return ST_INVALID_PARAMETER;
     return ipv4_to_addr(s, strict, (const char **)nullptr, (BYTE *)addr, port);
 }
-static WINAPI NTSTATUS tt_RtlIpv4StringToAddressExW(const WCHAR *s, BOOLEAN strict, void *addr, USHORT *port)
+static WINAPI TT_NOSP NTSTATUS tt_RtlIpv4StringToAddressExW(const WCHAR *s, BOOLEAN strict, void *addr, USHORT *port)
 {
     if (!s || !addr || !port) return ST_INVALID_PARAMETER;
     return ipv4_to_addr(s, strict, (const WCHAR **)nullptr, (BYTE *)addr, port);
 }
-template <class C> static NTSTATUS ipv4_to_string_ex(const void *addr, USHORT port, C *buf, ULONG *len)
+template <class C> static WINAPI __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) NTSTATUS ipv4_to_string_ex(const void *addr, USHORT port, C *buf, ULONG *len)
 {
     if (!addr || !len) return ST_INVALID_PARAMETER;
     char t[32];
     const BYTE *a = (const BYTE *)addr;
-    int n = snprintf(t, sizeof t, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
-    if (port) n += snprintf(t + n, sizeof t - (size_t)n, ":%u", __builtin_bswap16(port));
-    ULONG need = (ULONG)n + 1;
+    char *p = append_u32_dec(t, a[0]); *p++ = '.';
+    p = append_u32_dec(p, a[1]); *p++ = '.';
+    p = append_u32_dec(p, a[2]); *p++ = '.';
+    p = append_u32_dec(p, a[3]);
+    if (port) { *p++ = ':'; p = append_u32_dec(p, __builtin_bswap16(port)); }
+    *p = 0;
+    ULONG need = (ULONG)(p - t) + 1;
     if (!buf || *len < need) { *len = need; return ST_INVALID_PARAMETER; }
     for (ULONG i = 0; i < need; i++) buf[i] = (C)t[i];
     *len = need;
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlIpv4AddressToStringExA(const void *a, USHORT port, char *buf, ULONG *len) { return ipv4_to_string_ex(a, port, buf, len); }
-static WINAPI NTSTATUS tt_RtlIpv4AddressToStringExW(const void *a, USHORT port, WCHAR *buf, ULONG *len) { return ipv4_to_string_ex(a, port, buf, len); }
+static WINAPI TT_NOSP NTSTATUS tt_RtlIpv4AddressToStringExA(const void *a, USHORT port, char *buf, ULONG *len) { return ipv4_to_string_ex(a, port, buf, len); }
+static WINAPI TT_NOSP NTSTATUS tt_RtlIpv4AddressToStringExW(const void *a, USHORT port, WCHAR *buf, ULONG *len) { return ipv4_to_string_ex(a, port, buf, len); }
 /* the end of the text; a NULL buffer gives buffer - 1 ((char *)~0 as on Windows), a NULL address NULL (Windows crashes).
  * The arithmetic in integers: an offset applied to a NULL pointer is undefined (make ubsan) */
 template<class C> static C *text_end(C *buf, ULONG n) { return (C *)((uintptr_t)buf + ((uintptr_t)n - 1) * sizeof(C)); }
-static WINAPI char *tt_RtlIpv4AddressToStringA(const void *addr, char *buf) { if (!addr) return nullptr; ULONG n = 16; if (ipv4_to_string_ex(addr, 0, buf, &n)) n = 0; return text_end(buf, n); }
-static WINAPI WCHAR *tt_RtlIpv4AddressToStringW(const void *addr, WCHAR *buf) { if (!addr) return nullptr; ULONG n = 16; if (ipv4_to_string_ex(addr, 0, buf, &n)) n = 0; return text_end(buf, n); }
+static WINAPI TT_NOSP char *tt_RtlIpv4AddressToStringA(const void *addr, char *buf) { if (!addr) return nullptr; ULONG n = 16; if (ipv4_to_string_ex(addr, 0, buf, &n)) n = 0; return text_end(buf, n); }
+static WINAPI TT_NOSP WCHAR *tt_RtlIpv4AddressToStringW(const void *addr, WCHAR *buf) { if (!addr) return nullptr; ULONG n = 16; if (ipv4_to_string_ex(addr, 0, buf, &n)) n = 0; return text_end(buf, n); }
 
 static WINAPI NTSTATUS tt_RtlIpv6StringToAddressA(const char *s, const char **term, void *addr)
 {
@@ -1285,21 +1305,21 @@ static WINAPI NTSTATUS tt_RtlIpv6StringToAddressExW(const WCHAR *s, void *addr, 
     if (!s || !addr || !scope || !port) return ST_INVALID_PARAMETER;
     return ipv6_to_addr(s, true, (const WCHAR **)nullptr, (BYTE *)addr, scope, port);
 }
-template <class C> static NTSTATUS ipv6_to_string_ex(const void *addr, ULONG scope, USHORT port, C *buf, ULONG *len)
+template <class C> static WINAPI __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) NTSTATUS ipv6_to_string_ex(const void *addr, ULONG scope, USHORT port, C *buf, ULONG *len)
 {
     if (!addr || !len) return ST_INVALID_PARAMETER;
-    char t[64];
+    char t[80];
     ULONG need = (ULONG)ipv6_format((const BYTE *)addr, scope, port, t) + 1;
     NTSTATUS st = ST_INVALID_PARAMETER;
     if (buf && *len >= need) { for (ULONG i = 0; i < need; i++) buf[i] = (C)t[i]; st = ST_SUCCESS; }
     *len = need;   /* also for a NULL or short buffer: the size needed */
     return st;
 }
-static WINAPI NTSTATUS tt_RtlIpv6AddressToStringExA(const void *a, ULONG scope, USHORT port, char *buf, ULONG *len) { return ipv6_to_string_ex(a, scope, port, buf, len); }
-static WINAPI NTSTATUS tt_RtlIpv6AddressToStringExW(const void *a, ULONG scope, USHORT port, WCHAR *buf, ULONG *len) { return ipv6_to_string_ex(a, scope, port, buf, len); }
+static WINAPI TT_NOSP NTSTATUS tt_RtlIpv6AddressToStringExA(const void *a, ULONG scope, USHORT port, char *buf, ULONG *len) { return ipv6_to_string_ex(a, scope, port, buf, len); }
+static WINAPI TT_NOSP NTSTATUS tt_RtlIpv6AddressToStringExW(const void *a, ULONG scope, USHORT port, WCHAR *buf, ULONG *len) { return ipv6_to_string_ex(a, scope, port, buf, len); }
 /* the end of the text; Windows also sets buf[45] (the longest text is 45 characters). One Ipv6 implementation
  * (topics 83 and 91): Wine's full Windows-verified tables pass on it. */
-static WINAPI char *tt_RtlIpv6AddressToStringA(const void *addr, char *buf)
+static WINAPI TT_NOSP char *tt_RtlIpv6AddressToStringA(const void *addr, char *buf)
 {
     if (!addr) return nullptr;   /* Windows crashes */
     if (!buf) return text_end(buf, 0);    /* Windows: (char *)~0 */
@@ -1307,7 +1327,7 @@ static WINAPI char *tt_RtlIpv6AddressToStringA(const void *addr, char *buf)
     ipv6_to_string_ex(addr, 0, 0, buf, &n);
     return buf + n - 1;
 }
-static WINAPI WCHAR *tt_RtlIpv6AddressToStringW(const void *addr, WCHAR *buf)
+static WINAPI TT_NOSP WCHAR *tt_RtlIpv6AddressToStringW(const void *addr, WCHAR *buf)
 {
     if (!addr) return nullptr;
     if (!buf) return buf;
@@ -1323,15 +1343,16 @@ enum : int {
     TU_REVERSE_CONTROLS = 0x40, TU_SIGNATURE = 0x8, TU_REVERSE_SIGNATURE = 0x80, TU_ILLEGAL_CHARS = 0x100, TU_ODD_LENGTH = 0x200,
     TU_NULL_BYTES = 0x1000, TU_UNICODE_MASK = 0xF, TU_REVERSE_MASK = 0xF0, TU_NOT_UNICODE_MASK = 0xF00, TU_NOT_ASCII_MASK = 0xF000,
 };
-static WINAPI BOOLEAN tt_RtlIsTextUnicode(const void *buf, INT len, INT *flags)
+static WINAPI TT_NOSP BOOLEAN tt_RtlIsTextUnicode(const void *buf, INT len, INT *flags)
 {
-    if (flags && !tt_mem_writable(flags, sizeof *flags)) return FALSE;
+    NTSTATUS pst = 0;
+    if (flags && !tt_probe_write_range(flags, sizeof *flags, &pst)) return FALSE;
     int want = flags ? *flags : ~0, got = 0;
     if (!buf || len < 2) { if (flags) *flags = 0; return FALSE; }
     const BYTE *b = (const BYTE *)buf;
     if (len & 1) got |= TU_ODD_LENGTH;
     int n = len / 2 < 256 ? len / 2 : 256;                       /* Windows looks at the first 256 WCHARs */
-    if (n && !tt_mem_readable(b, (size_t)n * 2)) { if (flags) *flags = 0; return FALSE; }
+    if (n && !tt_probe_read_range(b, (size_t)n * 2, &pst)) { if (flags) *flags = 0; return FALSE; }
     auto ch = [&](int i) { return (WCHAR)(b[2 * i] | b[2 * i + 1] << 8); };
     auto rch = [&](int i) { return (WCHAR)(b[2 * i] << 8 | b[2 * i + 1]); };
     if (n && ch(0) == 0xFEFF) got |= TU_SIGNATURE;
@@ -1364,13 +1385,13 @@ static WINAPI BOOLEAN tt_RtlIsTextUnicode(const void *buf, INT len, INT *flags)
     if (got & (TU_REVERSE_MASK | TU_NOT_UNICODE_MASK)) return FALSE;
     return (got & (TU_SIGNATURE | TU_ASCII16 | TU_STATISTICS | TU_CONTROLS | TU_NULL_BYTES)) != 0;
 }
-static WINAPI BOOL tt_IsTextUnicode(const void *buf, INT len, INT *flags) { return tt_RtlIsTextUnicode(buf, len, flags); }
+static WINAPI TT_NOSP BOOL tt_IsTextUnicode(const void *buf, INT len, INT *flags) { return tt_RtlIsTextUnicode(buf, len, flags); }
 
 /* ================================================================== kernel32: times */
 
 static uint64_t ft64(const FILETIME *f) { return (uint64_t)f->dwHighDateTime << 32 | f->dwLowDateTime; }
 static void set_ft(FILETIME *f, uint64_t v) { f->dwLowDateTime = (DWORD)v; f->dwHighDateTime = (DWORD)(v >> 32); }
-static WINAPI BOOL tt_FileTimeToDosDateTime(const FILETIME *ft, WORD *date, WORD *time_)
+static WINAPI TT_NOSP BOOL tt_FileTimeToDosDateTime(const FILETIME *ft, WORD *date, WORD *time_)
 {
     if (!ft || !date || !time_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uint64_t raw = ft64(ft);
@@ -1383,7 +1404,7 @@ static WINAPI BOOL tt_FileTimeToDosDateTime(const FILETIME *ft, WORD *date, WORD
     *time_ = (WORD)(f.Hour << 11 | f.Minute << 5 | f.Second / 2);
     return TRUE;
 }
-static WINAPI BOOL tt_DosDateTimeToFileTime(WORD date, WORD time_, FILETIME *ft)
+static WINAPI TT_NOSP BOOL tt_DosDateTimeToFileTime(WORD date, WORD time_, FILETIME *ft)
 {
     if (!ft) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     TIME_FIELDS f = { (SHORT)((date >> 9) + 1980), (SHORT)(date >> 5 & 15), (SHORT)(date & 31),
@@ -1474,8 +1495,8 @@ static WINAPI BOOL tt_SetProcessWorkingSetSizeEx(HANDLE h, SIZE_T mn, SIZE_T mx,
     if (st) { tt_set_last_error(st == (LONG)0xC000000D ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_SetProcessWorkingSetSize(HANDLE h, SIZE_T mn, SIZE_T mx) { return tt_SetProcessWorkingSetSizeEx(h, mn, mx, 0); }
-static WINAPI BOOL tt_GetProcessWorkingSetSize(HANDLE h, SIZE_T *mn, SIZE_T *mx) { DWORD f; return tt_GetProcessWorkingSetSizeEx(h, mn, mx, &f); }
+static WINAPI TT_NOSP BOOL tt_SetProcessWorkingSetSize(HANDLE h, SIZE_T mn, SIZE_T mx) { return tt_SetProcessWorkingSetSizeEx(h, mn, mx, 0); }
+static WINAPI TT_NOSP BOOL tt_GetProcessWorkingSetSize(HANDLE h, SIZE_T *mn, SIZE_T *mx) { DWORD f; return tt_GetProcessWorkingSetSizeEx(h, mn, mx, &f); }
 
 /* ================================================================== number and currency formatting (en-US data) */
 

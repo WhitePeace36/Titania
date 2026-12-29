@@ -23,6 +23,9 @@
 #include <time.h>
 #include <vector>
 
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);
+#define TT_NOSP __attribute__((no_stack_protector))
+
 namespace {
 
 constexpr NTSTATUS ST_SUCCESS             = 0;
@@ -385,7 +388,7 @@ static NTSTATUS cp_wc_to_mb(UINT cp, char *dst, DWORD dstlen, const WCHAR *src, 
     return ST_SUCCESS;
 }
 
-static NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc,
+static WINAPI NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc,
                                           UINT cp, bool upcase, bool nul_terminate, bool probe_dst = true)
 {
     NTSTATUS st = ST_SUCCESS;
@@ -620,7 +623,7 @@ void tt_nls_codepage_sync(void)
 
 /* ================================================================== NLS table init */
 
-static WINAPI void tt_RtlInitCodePageTable(USHORT *ptr, CPTABLEINFO_ *info)
+static WINAPI TT_NOSP void tt_RtlInitCodePageTable(USHORT *ptr, CPTABLEINFO_ *info)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!ptr || !info) return;
@@ -650,15 +653,15 @@ static WINAPI void tt_RtlInitCodePageTable(USHORT *ptr, CPTABLEINFO_ *info)
     info->WideCharTable  = p + p[0] + 1;
     info->MultiByteTable = ++p;
     p += 256;
-    USHORT oem_flag = 0;
-    if (!tt_probe_read_val(p, &oem_flag, &st)) return;
+    if (!tt_probe_read_range(p, sizeof(USHORT), &st)) return;
+    USHORT oem_flag = *p;
     p++;
     if (oem_flag) {
         if (!tt_probe_read_range(p, 257 * sizeof(USHORT), &st)) return;
         p += 256; /* optional OEM glyph table */
     }
-    USHORT dbcs_cnt = 0;
-    if (!tt_probe_read_val(p, &dbcs_cnt, &st)) return;
+    if (!tt_probe_read_range(p, sizeof(USHORT), &st)) return;
+    USHORT dbcs_cnt = *p;
     info->DBCSRanges = p;
     if (dbcs_cnt) {
         info->DBCSCodePage = 1;
@@ -788,7 +791,7 @@ static WINAPI WCHAR tt_RtlAnsiCharToUnicodeChar(char **ansi)
     return t->mb ? t->mb[ch] : (WCHAR)ch;
 }
 
-static NTSTATUS rtl_mb_to_unicode_size_impl(DWORD *size, LPCSTR str, ULONG len, bool probe_size)
+static WINAPI NTSTATUS rtl_mb_to_unicode_size_impl(DWORD *size, LPCSTR str, ULONG len, bool probe_size)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!size) return ST_ACCESS_VIOLATION;
@@ -808,7 +811,7 @@ static NTSTATUS rtl_mb_to_unicode_size_impl(DWORD *size, LPCSTR str, ULONG len, 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlMultiByteToUnicodeSize(DWORD *size, LPCSTR str, ULONG len)
+static WINAPI TT_NOSP NTSTATUS tt_RtlMultiByteToUnicodeSize(DWORD *size, LPCSTR str, ULONG len)
 {
     return rtl_mb_to_unicode_size_impl(size, str, len, true);
 }
@@ -961,12 +964,12 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeToCustomCPN(CPTABLEINFO_ *info, char *
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlUnicodeStringToOemString(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
+static WINAPI TT_NOSP NTSTATUS tt_RtlUnicodeStringToOemString(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
 {
     return convert_ustr_to_mb_string(dst, src, alloc, tt_oemcp, false, true);
 }
 
-static WINAPI NTSTATUS tt_RtlUnicodeStringToCountedOemString(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
+static WINAPI TT_NOSP NTSTATUS tt_RtlUnicodeStringToCountedOemString(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
 {
     return convert_ustr_to_mb_string(dst, src, alloc, tt_oemcp, false, false);
 }
@@ -1016,17 +1019,17 @@ static WINAPI NTSTATUS tt_RtlOemStringToUnicodeString(UNICODE_STRING *dst, const
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlUpcaseUnicodeStringToAnsiString(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
+static WINAPI TT_NOSP NTSTATUS tt_RtlUpcaseUnicodeStringToAnsiString(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
 {
     return convert_ustr_to_mb_string(dst, src, alloc, tt_acp, true, true);
 }
 
-static WINAPI NTSTATUS tt_RtlUpcaseUnicodeStringToOemString(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
+static WINAPI TT_NOSP NTSTATUS tt_RtlUpcaseUnicodeStringToOemString(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
 {
     return convert_ustr_to_mb_string(dst, src, alloc, tt_oemcp, true, true);
 }
 
-static WINAPI NTSTATUS tt_RtlUpcaseUnicodeStringToCountedOemString(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
+static WINAPI TT_NOSP NTSTATUS tt_RtlUpcaseUnicodeStringToCountedOemString(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
 {
     return convert_ustr_to_mb_string(dst, src, alloc, tt_oemcp, true, false, true);
 }
@@ -1173,8 +1176,10 @@ static int64_t g_RtlpFreezeTimeBias = 0;
 struct KeepLastError {
     bool ok;
     DWORD e;
-    KeepLastError() : ok(tt_thread_has_teb()), e(ok ? tt_get_last_error() : 0) {}
+    KeepLastError() : ok(tt_thread_has_teb_ms()), e(ok ? tt_get_last_error() : 0) {}
     ~KeepLastError() { if (ok) tt_set_last_error(e); }
+    KeepLastError(const KeepLastError &) = delete;
+    KeepLastError &operator=(const KeepLastError &) = delete;
 };
 
 void *nls_heap_alloc(SIZE_T bytes)
@@ -1204,13 +1209,17 @@ bool wildcard_match(const WCHAR *expr, size_t elen, const WCHAR *name, size_t nl
 
 } // namespace
 
-static WINAPI NTSTATUS tt_RtlInitStringEx(STRING_ *dst, const char *src)
+static WINAPI TT_NOSP NTSTATUS tt_RtlInitStringEx(STRING_ *dst, const char *src)
 {
     if (!dst) return ST_INVALID_PARAMETER;
     dst->Length = dst->MaximumLength = 0; dst->Buffer = (char *)src;   /* Windows: an empty string on NAME_TOO_LONG */
     if (!src) return ST_SUCCESS;
     size_t n = 0;
-    if (!tt_safe_strnlen(src, 1, 0xFFFFu, &n)) return ST_ACCESS_VIOLATION;
+    for (; n < 0xFFFFu; n++) {
+        uint8_t c = 0;
+        if (!tt_peek_u8(src + n, &c)) return ST_ACCESS_VIOLATION;
+        if (!c) break;
+    }
     if (n >= 0xFFFFu) return ST_NAME_TOO_LONG_;
     dst->Length = (USHORT)n;
     dst->MaximumLength = (USHORT)(n + 1);
@@ -1227,7 +1236,7 @@ static WINAPI void tt_RtlInitUTF8String(STRING_ *dst, const char *src)
     dst->Buffer = (char *)src;
 }
 
-static WINAPI NTSTATUS tt_RtlInitUTF8StringEx(STRING_ *dst, const char *src)
+static WINAPI TT_NOSP NTSTATUS tt_RtlInitUTF8StringEx(STRING_ *dst, const char *src)
 {
     return tt_RtlInitStringEx(dst, src);
 }
@@ -1335,7 +1344,7 @@ static WINAPI NTSTATUS tt_RtlUnicodeStringToUTF8String(STRING_ *dst, const UNICO
     return st;
 }
 
-static WINAPI BOOLEAN tt_RtlDoesNameContainWildCards(const UNICODE_STRING *expr)
+static WINAPI TT_NOSP BOOLEAN tt_RtlDoesNameContainWildCards(const UNICODE_STRING *expr)
 {
     NTSTATUS pst = ST_SUCCESS;
     UNICODE_STRING e = {};
@@ -1349,7 +1358,7 @@ static WINAPI BOOLEAN tt_RtlDoesNameContainWildCards(const UNICODE_STRING *expr)
     return FALSE;
 }
 
-static BOOLEAN rtl_name_in_expr_impl(const UNICODE_STRING *expr, const UNICODE_STRING *name,
+static WINAPI BOOLEAN rtl_name_in_expr_impl(const UNICODE_STRING *expr, const UNICODE_STRING *name,
                                      BOOLEAN ignore_case, const WCHAR *upcase_table, bool upcase_expr)
 {
     NTSTATUS pst = ST_SUCCESS;
@@ -1379,13 +1388,13 @@ static BOOLEAN rtl_name_in_expr_impl(const UNICODE_STRING *expr, const UNICODE_S
     return wildcard_match(e.Buffer, elen, up, nlen, FALSE) ? TRUE : FALSE;
 }
 
-static WINAPI BOOLEAN tt_RtlIsNameInExpression(const UNICODE_STRING *expr, const UNICODE_STRING *name,
+static WINAPI TT_NOSP BOOLEAN tt_RtlIsNameInExpression(const UNICODE_STRING *expr, const UNICODE_STRING *name,
                                                BOOLEAN ignore_case, const WCHAR *upcase_table)
 {
     return rtl_name_in_expr_impl(expr, name, ignore_case, upcase_table, false);
 }
 
-static WINAPI BOOLEAN tt_RtlIsNameInUnUpcasedExpression(const UNICODE_STRING *expr, const UNICODE_STRING *name,
+static WINAPI TT_NOSP BOOLEAN tt_RtlIsNameInUnUpcasedExpression(const UNICODE_STRING *expr, const UNICODE_STRING *name,
                                                         BOOLEAN ignore_case, const WCHAR *upcase_table)
 {
     return rtl_name_in_expr_impl(expr, name, ignore_case, upcase_table, true);
@@ -1435,7 +1444,7 @@ static WINAPI LONG tt_RtlCompareAltitudes(const UNICODE_STRING *a1, const UNICOD
 }
 
 template <typename T>
-static bool nls_peek_val(const T *p, T *out, NTSTATUS *st)
+static inline __attribute__((always_inline)) bool nls_peek_val(const T *p, T *out, NTSTATUS *st)
 {
     if (!tt_probe_read_range(p, sizeof(T), st)) return false;
     if (!tt_peek_copy(out, p, sizeof(T))) { if (st) *st = ST_ACCESS_VIOLATION; return false; }
@@ -1443,7 +1452,7 @@ static bool nls_peek_val(const T *p, T *out, NTSTATUS *st)
 }
 
 template <typename T>
-static bool nls_poke_val(T *p, const T &v, NTSTATUS *st)
+static inline __attribute__((always_inline)) bool nls_poke_val(T *p, const T &v, NTSTATUS *st)
 {
     if (!tt_probe_write_range(p, sizeof(T), st)) return false;
     if (!tt_poke_copy(p, &v, sizeof(T))) { if (st) *st = ST_ACCESS_VIOLATION; return false; }
@@ -1539,7 +1548,7 @@ static WINAPI NTSTATUS tt_RtlLengthSidAsUnicodeString(const void *sid, ULONG *le
     return ST_SUCCESS;
 }
 
-static WINAPI BOOLEAN tt_RtlGetIntegerAtom(const WCHAR *name, USHORT *atom)
+static WINAPI TT_NOSP BOOLEAN tt_RtlGetIntegerAtom(const WCHAR *name, USHORT *atom)
 {
     if (!name) return FALSE;
     NTSTATUS st = ST_SUCCESS;
@@ -1566,12 +1575,18 @@ static WINAPI BOOLEAN tt_RtlGetIntegerAtom(const WCHAR *name, USHORT *atom)
     return TRUE;
 }
 
-static WINAPI const WCHAR *tt_RtlGetNtSystemRoot(void)
+static WINAPI __attribute__((noinline, cold)) const WCHAR *rtl_get_nt_sysroot_slow(void)
 {
     extern bool tt_kuser_page(void);
     if (tt_kuser_page()) return (const WCHAR *)(uintptr_t)0x7FFE0030u;
     static const WCHAR kSysRoot[] = { 'C',':','\\','W','i','n','d','o','w','s',0 };
     return kSysRoot;
+}
+static WINAPI TT_NOSP const WCHAR *tt_RtlGetNtSystemRoot(void)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE), 1))
+        return (const WCHAR *)(uintptr_t)0x7FFE0030u;
+    return rtl_get_nt_sysroot_slow();
 }
 
 static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, USHORT machine, USHORT target_machine,
@@ -1676,7 +1691,7 @@ static WINAPI NTSTATUS tt_RtlReplaceSystemDirectoryInPath(UNICODE_STRING *path, 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlDosLongPathNameToNtPathName_U_WithStatus(const WCHAR *dos_name, UNICODE_STRING *nt_name,
+static WINAPI TT_NOSP NTSTATUS tt_RtlDosLongPathNameToNtPathName_U_WithStatus(const WCHAR *dos_name, UNICODE_STRING *nt_name,
                                                                       WCHAR **file_part, void *rel_name)
 {
     static void *s_fn;
@@ -1685,7 +1700,7 @@ static WINAPI NTSTATUS tt_RtlDosLongPathNameToNtPathName_U_WithStatus(const WCHA
     return fn ? fn(dos_name, nt_name, file_part, rel_name) : ST_INVALID_PARAMETER;
 }
 
-static WINAPI NTSTATUS tt_RtlDosLongPathNameToRelativeNtPathName_U_WithStatus(const WCHAR *dos_name, UNICODE_STRING *nt_name,
+static WINAPI TT_NOSP NTSTATUS tt_RtlDosLongPathNameToRelativeNtPathName_U_WithStatus(const WCHAR *dos_name, UNICODE_STRING *nt_name,
                                                                               WCHAR **file_part, void *rel_name)
 {
     static void *s_fn;
@@ -1833,7 +1848,7 @@ static WINAPI NTSTATUS tt_RtlLoadString(HMODULE mod, ULONG id, const WCHAR *lang
 
 /* ---- Time / PerfCounter / TimeZone ---- */
 
-static WINAPI ULONG64 tt_RtlGetInterruptTimePrecise(ULONG64 *perf_counter)
+static WINAPI TT_NOSP ULONG64 tt_RtlGetInterruptTimePrecise(ULONG64 *perf_counter)
 {
     uint64_t qpc = tt_qpc_fast_100ns();
     if (perf_counter) {
@@ -1843,7 +1858,13 @@ static WINAPI ULONG64 tt_RtlGetInterruptTimePrecise(ULONG64 *perf_counter)
     return qpc + tt_tick_offset_100ns;
 }
 
-static WINAPI NTSTATUS tt_RtlGetMultiTimePrecise(ULONG64 *ret_buf, ULONG types, ULONG *ret_types)
+static WINAPI __attribute__((noinline, cold)) void rtl_clock_sample_slow(uint64_t *qpc, uint64_t *intr, uint64_t *unb)
+{
+    tt_clock_sample s = tt_clock_sample_now();
+    *qpc = s.qpc; *intr = s.intr; *unb = s.unbiased;
+}
+
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetMultiTimePrecise(ULONG64 *ret_buf, ULONG types, ULONG *ret_types)
 {
     if (!ret_buf) return ST_INVALID_PARAMETER;
     ULONG out = types & 7u;
@@ -1854,9 +1875,8 @@ static WINAPI NTSTATUS tt_RtlGetMultiTimePrecise(ULONG64 *ret_buf, ULONG types, 
     if (ret_types && !tt_probe_write_range(ret_types, sizeof(ULONG), &st))
         return st ? st : ST_ACCESS_VIOLATION;
     uint64_t qpc, intr, unb;
-    if (out & 4u) {
-        tt_clock_sample s = tt_clock_sample_now();
-        qpc = s.qpc; intr = s.intr; unb = s.unbiased;
+    if (__builtin_expect((out & 4u) != 0, 0)) {
+        rtl_clock_sample_slow(&qpc, &intr, &unb);
     } else {
         qpc = tt_qpc_fast_100ns();
         intr = qpc + tt_tick_offset_100ns;
@@ -1873,7 +1893,7 @@ static WINAPI NTSTATUS tt_RtlGetMultiTimePrecise(ULONG64 *ret_buf, ULONG types, 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlGetSystemTimeAndBias(ULONG64 *sys_time, ULONG64 *bias, ULONG *bias_type)
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetSystemTimeAndBias(ULONG64 *sys_time, ULONG64 *bias, ULONG *bias_type)
 {
     NTSTATUS st = ST_SUCCESS;
     if (sys_time && !tt_probe_write_range(sys_time, sizeof(*sys_time), &st))
@@ -1891,7 +1911,7 @@ static WINAPI NTSTATUS tt_RtlGetSystemTimeAndBias(ULONG64 *sys_time, ULONG64 *bi
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlConvertHostPerfCounterToPerfCounter(ULONG64 host_pc, ULONG64 *guest_pc, void *r3, void *r4)
+static WINAPI TT_NOSP NTSTATUS tt_RtlConvertHostPerfCounterToPerfCounter(ULONG64 host_pc, ULONG64 *guest_pc, void *r3, void *r4)
 {
     (void)r3; (void)r4;
     if (!guest_pc) return ST_INVALID_PARAMETER;
@@ -1910,7 +1930,7 @@ static WINAPI NTSTATUS tt_RtlpCheckDynamicTimeZoneInformation(const void *dtzi, 
     return (dtzi && size >= 172u) ? ST_SUCCESS : ST_INVALID_PARAMETER;
 }
 
-static WINAPI BOOLEAN tt_RtlpTimeFieldsToTime(const void *tf, int64_t *time, void *r3)
+static WINAPI TT_NOSP BOOLEAN tt_RtlpTimeFieldsToTime(const void *tf, int64_t *time, void *r3)
 {
     (void)r3;
     static void *s_fn;
@@ -1918,7 +1938,7 @@ static WINAPI BOOLEAN tt_RtlpTimeFieldsToTime(const void *tf, int64_t *time, voi
     return fn ? fn(tf, time) : FALSE;
 }
 
-static WINAPI void tt_RtlpTimeToTimeFields(const int64_t *time, void *tf, void *r3)
+static WINAPI TT_NOSP void tt_RtlpTimeToTimeFields(const int64_t *time, void *tf, void *r3)
 {
     (void)r3;
     static void *s_fn;
@@ -2009,15 +2029,14 @@ static WINAPI NTSTATUS tt_RtlGetParentLocaleName(const WCHAR *locale_name, UNICO
 }
 
 /* the NTSTATUS form of GetFileMUIPath (kernelbase_p3_ext.cpp), which does the lookup; the caller's last error stays */
-static WINAPI NTSTATUS tt_RtlGetFileMUIPath(ULONG flags, const WCHAR *file_path, WCHAR *lang, ULONG *lang_len,
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetFileMUIPath(ULONG flags, const WCHAR *file_path, WCHAR *lang, ULONG *lang_len,
                                             WCHAR *mui_path, ULONG *mui_len, ULONG64 *enumerator)
 {
     auto fn = TT_BUILTIN_FN("kernelbase", GetFileMUIPath, BOOL, DWORD, const WCHAR *, WCHAR *, ULONG *, WCHAR *, ULONG *, ULONG64 *);
     if (!fn) return (NTSTATUS)0xC0000002;   /* STATUS_NOT_IMPLEMENTED */
-    DWORD keep = tt_get_last_error();
+    KeepLastError keep;
     BOOL ok = fn(flags, file_path, lang, lang_len, mui_path, mui_len, enumerator);
-    DWORD e = ok ? 0 : tt_get_last_error();
-    tt_set_last_error(keep);
+    DWORD e = ok ? 0 : (keep.ok ? tt_get_last_error() : ERROR_INVALID_PARAMETER);
     switch (e) {
     case 0: return ST_SUCCESS;
     case ERROR_NO_MORE_FILES: return (NTSTATUS)0x80000006;        /* STATUS_NO_MORE_FILES */
@@ -2027,7 +2046,7 @@ static WINAPI NTSTATUS tt_RtlGetFileMUIPath(ULONG flags, const WCHAR *file_path,
     }
 }
 
-static WINAPI NTSTATUS tt_RtlGetUILanguageInfo(ULONG flags, const WCHAR *langs, WCHAR *fallback,
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetUILanguageInfo(ULONG flags, const WCHAR *langs, WCHAR *fallback,
                                                ULONG *fallback_chars, ULONG *attrs)
 {
     (void)flags; (void)langs; (void)fallback;
@@ -2176,7 +2195,7 @@ static WINAPI NTSTATUS tt_RtlpConvertLCIDsToCultureNames(const UNICODE_STRING *l
     if (!nls_poke_val(&names->Length, out_len, &st)) return st ? st : ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlpCreateProcessRegistryInfo(void **info)
+static WINAPI TT_NOSP NTSTATUS tt_RtlpCreateProcessRegistryInfo(void **info)
 {
     if (info) {
         void *z = nullptr;
@@ -2185,7 +2204,7 @@ static WINAPI NTSTATUS tt_RtlpCreateProcessRegistryInfo(void **info)
     }
     return ST_SUCCESS;
 }
-static WINAPI void tt_RtlpGetDeviceFamilyInfoEnum(ULONG64 *os_ver, ULONG *dev_family, ULONG *dev_form)
+static WINAPI TT_NOSP void tt_RtlpGetDeviceFamilyInfoEnum(ULONG64 *os_ver, ULONG *dev_family, ULONG *dev_form)
 {
     NTSTATUS st = ST_SUCCESS;
     if (os_ver && !tt_probe_write_range(os_ver, sizeof(*os_ver), &st)) return;
@@ -2226,7 +2245,7 @@ static WINAPI NTSTATUS tt_RtlpGetUserOrMachineUILanguage4NLS(BOOLEAN machine, UL
     if (!nls_poke_val(lang, v, &st)) return st ? st : ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlpInitializeLangRegistryInfo(void **info)
+static WINAPI TT_NOSP NTSTATUS tt_RtlpInitializeLangRegistryInfo(void **info)
 {
     if (info) {
         void *z = nullptr;
@@ -2235,7 +2254,7 @@ static WINAPI NTSTATUS tt_RtlpInitializeLangRegistryInfo(void **info)
     }
     return ST_SUCCESS;
 }
-static WINAPI BOOLEAN tt_RtlpIsQualifiedLanguage(const void *reg, const WCHAR *lang, BOOLEAN *qualified)
+static WINAPI TT_NOSP BOOLEAN tt_RtlpIsQualifiedLanguage(const void *reg, const WCHAR *lang, BOOLEAN *qualified)
 {
     (void)reg;
     NTSTATUS st = ST_SUCCESS;
@@ -2245,7 +2264,7 @@ static WINAPI BOOLEAN tt_RtlpIsQualifiedLanguage(const void *reg, const WCHAR *l
     if (qualified && !nls_poke_val(qualified, ok, &st)) return FALSE;
     return ok;
 }
-static WINAPI NTSTATUS tt_RtlpLoadMachineUIByPolicy(void *reg, ULONG flags, void **out)
+static WINAPI TT_NOSP NTSTATUS tt_RtlpLoadMachineUIByPolicy(void *reg, ULONG flags, void **out)
 {
     (void)reg; (void)flags;
     if (out) {
@@ -2255,7 +2274,7 @@ static WINAPI NTSTATUS tt_RtlpLoadMachineUIByPolicy(void *reg, ULONG flags, void
     }
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlpLoadUserUIByPolicy(void *reg, ULONG flags, void **out)
+static WINAPI TT_NOSP NTSTATUS tt_RtlpLoadUserUIByPolicy(void *reg, ULONG flags, void **out)
 {
     (void)reg; (void)flags;
     if (out) {
@@ -2271,7 +2290,7 @@ static WINAPI void tt_RtlpMuiRegFreeRegistryInfo(void *info, ULONG flags) { (voi
 static WINAPI NTSTATUS tt_RtlpMuiRegLoadRegistryInfo(ULONG flags, void *info) { (void)flags; (void)info; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlpRefreshCachedUILanguage(const WCHAR *lang, ULONG flags) { (void)lang; (void)flags; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlpSetInstallLanguage(USHORT lang, ULONG flags) { (void)lang; (void)flags; return ST_SUCCESS; }
-static WINAPI NTSTATUS tt_RtlpSetPreferredUILanguages(ULONG flags, const WCHAR *buf, ULONG *num_langs)
+static WINAPI TT_NOSP NTSTATUS tt_RtlpSetPreferredUILanguages(ULONG flags, const WCHAR *buf, ULONG *num_langs)
 {
     (void)flags; (void)buf;
     if (num_langs) {
@@ -2281,7 +2300,7 @@ static WINAPI NTSTATUS tt_RtlpSetPreferredUILanguages(ULONG flags, const WCHAR *
     }
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlpSetUserPreferredUILanguages(ULONG flags, const WCHAR *buf, ULONG *num_langs)
+static WINAPI TT_NOSP NTSTATUS tt_RtlpSetUserPreferredUILanguages(ULONG flags, const WCHAR *buf, ULONG *num_langs)
 {
     (void)flags; (void)buf;
     if (num_langs) {

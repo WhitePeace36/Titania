@@ -14,6 +14,8 @@
 DWORD tt_cwd_w(DWORD n, WCHAR *buf);   /* file_path.cpp: GetCurrentDirectoryW */
 void tt_cwd_publish_reopen(void);      /* process_env.cpp: force-reopen PEB CurrentDirectoryHandle */
 DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *type_out);
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);
+#define TT_NOSP __attribute__((no_stack_protector))
 namespace {
 typedef LONG NTSTATUS_;
 constexpr NTSTATUS_ ST_SUCCESS = 0, ST_OBJECT_NAME_INVALID = (NTSTATUS_)0xC0000033, ST_NO_MEMORY = (NTSTATUS_)0xC0000017,
@@ -29,7 +31,7 @@ inline WCHAR up(WCHAR c) { return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c; }
 size_t wlen(const WCHAR *s) { size_t n = 0; while (s[n]) n++; return n; }
 bool ieq(const WCHAR *a, const char *b, size_t n) { for (size_t i = 0; i < n; i++) if (up(a[i]) != (WCHAR)b[i]) return false; return true; }
 
-ULONG path_type(const WCHAR *p)
+inline ULONG path_type(const WCHAR *p)
 {
     if (sep(p[0])) {
         if (!sep(p[1])) return PT_ROOTED;                        /* \foo */
@@ -361,7 +363,14 @@ DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_p
 }
 
 namespace {
-struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+struct KeepLastError {
+    bool ok;
+    DWORD e;
+    KeepLastError() : ok(tt_thread_has_teb_ms()), e(ok ? tt_get_last_error() : 0) {}
+    ~KeepLastError() { if (ok) tt_set_last_error(e); }
+    KeepLastError(const KeepLastError &) = delete;
+    KeepLastError &operator=(const KeepLastError &) = delete;
+};
 /* does dir (a DOS path) name an existing directory? */
 bool is_directory(const WCHAR *dir)
 {
@@ -371,7 +380,7 @@ bool is_directory(const WCHAR *dir)
     DWORD a = gfa ? gfa(dir) : 0xFFFFFFFF;
     return a != 0xFFFFFFFF && (a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */);
 }
-NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
+WINAPI NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
 {
     if (!dos || !*dos || !nt) return ST_OBJECT_NAME_INVALID;
     if (file_part) *file_part = NULL;
@@ -432,12 +441,22 @@ NTSTATUS_ dos_to_nt(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **file_part)
 }
 
 /* NULL: the access violation of reading it (Win11 26100; a caller's SEH sees it) */
-WINAPI ULONG tt_RtlDetermineDosPathNameType_U(const WCHAR *p)
+WINAPI __attribute__((noinline, cold)) ULONG raise_null_path_type(void)
 {
-    if (!p) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return PT_UNKNOWN; }
+    ULONG_PTR info[2] = { 0, 0 };
+    tt_RaiseException(0xC0000005u, 0, 2, info);
+    return PT_UNKNOWN;
+}
+WINAPI TT_NOSP ULONG tt_RtlDetermineDosPathNameType_U(const WCHAR *p)
+{
+    if (__builtin_expect(!p, 0)) return raise_null_path_type();
     return path_type(p);
 }
-WINAPI ULONG tt_RtlIsDosDeviceName_U(const WCHAR *p) { return p ? dos_device(p) : 0; }
+WINAPI TT_NOSP ULONG tt_RtlIsDosDeviceName_U(const WCHAR *p) { return p ? dos_device(p) : 0; }
+WINAPI __attribute__((noinline)) DWORD rtl_full_path_ms(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *type_out)
+{
+    return tt_rtl_full_path(name, size, buf, file_part, type_out);
+}
 WINAPI ULONG tt_RtlGetFullPathName_U(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part)
 {
     DWORD r = tt_rtl_full_path(name, size, buf, file_part, NULL);
@@ -446,23 +465,23 @@ WINAPI ULONG tt_RtlGetFullPathName_U(const WCHAR *name, ULONG size, WCHAR *buf, 
     return r;
 }
 /* the newer form: Win11 26100 returns STATUS_SUCCESS even when buffer is too small, writing required size (with NUL) */
-WINAPI NTSTATUS_ tt_RtlGetFullPathName_UEx(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *needed)
+WINAPI TT_NOSP NTSTATUS_ tt_RtlGetFullPathName_UEx(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *needed)
 {
     if (needed) *needed = 0;
     if (!name || !*name) return ST_OBJECT_NAME_INVALID;
     if (!buf && size) return ST_INVALID_PARAMETER;
-    DWORD r = tt_rtl_full_path(name, size, buf, file_part, NULL);
+    DWORD r = rtl_full_path_ms(name, size, buf, file_part, NULL);
     if (!r) return ST_OBJECT_NAME_INVALID;
     if (needed) *needed = r;
     return ST_SUCCESS;
 }
 /* CURDIR / RTL_RELATIVE_NAME_U: no name relative to an open directory handle is given (all zero: "use the full name") */
-WINAPI NTSTATUS_ tt_RtlDosPathNameToNtPathName_U_WithStatus(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *cd)
+WINAPI TT_NOSP NTSTATUS_ tt_RtlDosPathNameToNtPathName_U_WithStatus(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *cd)
 {
     if (cd) memset(cd, 0, sizeof(UNICODE_STRING) + sizeof(void *));   /* CURDIR { UNICODE_STRING DosPath; HANDLE Handle; } */
     return dos_to_nt(dos, nt, part);
 }
-WINAPI BOOLEAN tt_RtlDosPathNameToNtPathName_U(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *cd)
+WINAPI TT_NOSP BOOLEAN tt_RtlDosPathNameToNtPathName_U(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *cd)
 {
     return tt_RtlDosPathNameToNtPathName_U_WithStatus(dos, nt, part, cd) == ST_SUCCESS;
 }
@@ -479,12 +498,12 @@ struct RTL_RELATIVE_NAME_U_ {
 };
 static_assert(sizeof(RTL_RELATIVE_NAME_U_) == (TT_64 ? 32 : 16), "RTL_RELATIVE_NAME_U layout");
 
-WINAPI NTSTATUS_ tt_RtlDosPathNameToRelativeNtPathName_U_WithStatus(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *rel)
+WINAPI TT_NOSP NTSTATUS_ tt_RtlDosPathNameToRelativeNtPathName_U_WithStatus(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *rel)
 {
     if (rel) memset(rel, 0, sizeof(RTL_RELATIVE_NAME_U_));
     return dos_to_nt(dos, nt, part);
 }
-WINAPI BOOLEAN tt_RtlDosPathNameToRelativeNtPathName_U(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *rel)
+WINAPI TT_NOSP BOOLEAN tt_RtlDosPathNameToRelativeNtPathName_U(const WCHAR *dos, UNICODE_STRING *nt, WCHAR **part, void *rel)
 {
     return tt_RtlDosPathNameToRelativeNtPathName_U_WithStatus(dos, nt, part, rel) == ST_SUCCESS;
 }
@@ -505,12 +524,13 @@ WINAPI void tt_RtlReleaseRelativeName(void *rel_ptr)
         tt_heap_free(ref);
     }
 }
-WINAPI BOOLEAN tt_RtlDoesFileExists_U(const WCHAR *name)
+WINAPI TT_NOSP BOOLEAN tt_RtlDoesFileExists_U(const WCHAR *name)
 {
+    if (!name || !*name) return FALSE;
     KeepLastError keep;
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-    if (!name || !*name) return FALSE;
-    static const gfa_t gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+    static void *gfa_slot_;
+    auto gfa = (gfa_t)tt_cached_builtin(&gfa_slot_, "kernel32", "GetFileAttributesW");
     return gfa && gfa(name) != 0xFFFFFFFF;
 }
 /* bytes without the NUL; the size needed with it when buflen (bytes) is too small. Without a trailing backslash

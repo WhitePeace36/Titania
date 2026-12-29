@@ -51,7 +51,14 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_NO_MORE_ENTRIES = (NTSTATUS)0x8000001A,
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
-struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
+struct KeepLastError {
+    bool ok;
+    DWORD e;
+    KeepLastError() : ok(tt_thread_has_teb_ms()), e(ok ? tt_get_last_error() : 0) {}
+    ~KeepLastError() { if (ok) tt_set_last_error(e); }
+    KeepLastError(const KeepLastError &) = delete;
+    KeepLastError &operator=(const KeepLastError &) = delete;
+};
 
 struct OA { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
 struct CLIENT_ID_ { HANDLE UniqueProcess, UniqueThread; };
@@ -59,9 +66,9 @@ struct PS_ATTRIBUTE { ULONG_PTR Attribute; SIZE_T Size; union { ULONG_PTR Value;
 struct PS_ATTRIBUTE_LIST { SIZE_T TotalLength; PS_ATTRIBUTE Attributes[1]; };
 
 /* a failed kernel32 call -> NTSTATUS */
-NTSTATUS last_status(void)
+WINAPI TT_NOSP NTSTATUS last_status(void)
 {
-    switch (tt_get_last_error()) {
+    switch (tt_thread_has_teb_ms() ? tt_get_last_error() : 0u) {
     case ERROR_INVALID_HANDLE: return ST_INVALID_HANDLE;
     case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
     case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
@@ -75,7 +82,7 @@ NTSTATUS last_status(void)
     }
 }
 /* the thread object of a handle: INVALID_HANDLE / OBJECT_TYPE_MISMATCH (r always non-null on success, including -2) */
-NTSTATUS thread_ref(HANDLE h, tt::Ref &r, DWORD *rights = nullptr)
+TT_NOSP NTSTATUS thread_ref(HANDLE h, tt::Ref &r, DWORD *rights = nullptr)
 {
     if (rights) *rights = 0;
     LONG_PTR v = (LONG_PTR)h;
@@ -239,7 +246,7 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
 
 /* flags: THREAD_CREATE_FLAGS_CREATE_SUSPENDED 1, SKIP_THREAD_ATTACH 2, HIDE_FROM_DEBUGGER 4,
  * ..._LOADER_WORKER 0x10, SKIP_LOADER_INIT 0x20, BYPASS_PROCESS_FREEZE 0x40 */
-static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa, HANDLE process, void *start, void *arg, ULONG flags,
+static WINAPI NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa, HANDLE process, void *start, void *arg, ULONG flags,
                                          SIZE_T zero_bits, SIZE_T stack, SIZE_T max_stack, const PS_ATTRIBUTE_LIST *attrs,
                                          bool probe_out, bool probe_oa, bool probe_attr)
 {
@@ -349,7 +356,7 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
     }
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *oa, HANDLE process, void *start, void *arg, ULONG flags,
+static WINAPI TT_NOSP NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *oa, HANDLE process, void *start, void *arg, ULONG flags,
                                            SIZE_T zero_bits, SIZE_T stack, SIZE_T max_stack, PS_ATTRIBUTE_LIST *attrs)
 {
     return nt_create_thread_ex_impl(out, access, oa, process, start, arg, flags, zero_bits, stack, max_stack, attrs, true, true, true);
@@ -396,7 +403,7 @@ static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN 
     if (!out && ho) tt_handle_close_if(h, ho.get());
     return ST_SUCCESS;
 }
-static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid, bool probe_out, bool probe_in, void *ra)
+static WINAPI NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid, bool probe_out, bool probe_in, void *ra)
 {
     NTSTATUS pst = 0;
     if (probe_out) {
@@ -476,7 +483,7 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
                  tt_sud_unwrap_caller(ra));
     return st;
 }
-static WINAPI NTSTATUS tt_NtOpenThread(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid)
+static WINAPI TT_NOSP NTSTATUS tt_NtOpenThread(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid)
 {
     return nt_open_thread_impl(out, access, oa, cid, true, true, __builtin_return_address(0));
 }
@@ -997,7 +1004,7 @@ NTSTATUS tt_nt_set_context_thread_internal(HANDLE ht, const CONTEXT *ctx)
 {
     return nt_set_context_thread_impl(ht, ctx, false);
 }
-static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+static WINAPI NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
     const bool special = (flags & 1u) != 0;
     if (special) {
@@ -1066,12 +1073,12 @@ DWORD tt_queue_apc_by_id(DWORD tid, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_
     }
     return ok ? 0 : tt_apc_closed(t) ? 31 : ERROR_NOT_ENOUGH_MEMORY;
 }
-static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+static WINAPI TT_NOSP NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
     return queue_apc_with_reserve(h, nullptr, 0, fn, a1, a2, a3);
 }
 /* reserve: a UserApc reserve object or, in Ex on Windows 10 1809+, QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC (1) */
-static WINAPI NTSTATUS tt_NtQueueApcThreadEx(HANDLE h, HANDLE reserve, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+static WINAPI TT_NOSP NTSTATUS tt_NtQueueApcThreadEx(HANDLE h, HANDLE reserve, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
     if ((ULONG_PTR)reserve == 1) {
 #if !TT_64
@@ -1082,7 +1089,7 @@ static WINAPI NTSTATUS tt_NtQueueApcThreadEx(HANDLE h, HANDLE reserve, void *fn,
     }
     return queue_apc_with_reserve(h, reserve, 0, fn, a1, a2, a3);
 }
-static WINAPI NTSTATUS tt_NtQueueApcThreadEx2(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+static WINAPI TT_NOSP NTSTATUS tt_NtQueueApcThreadEx2(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
     if (flags & ~0x00010001u) return !TT_64 && (flags & 1) ? (NTSTATUS)0xC00000BB : ST_INVALID_PARAMETER;   /* WoW64 refuses a special APC first */
     return queue_apc_with_reserve(h, reserve, flags, fn, a1, a2, a3);
@@ -1120,7 +1127,26 @@ static WINAPI TT_NOSP NTSTATUS tt_NtTestAlert(void)
         nt_test_alert_run_apcs_slow();
     return alerted ? 0x00000101 /* STATUS_ALERTED */ : ST_SUCCESS;
 }
-static WINAPI BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int flags)
+#if TT_64
+static WINAPI __attribute__((noinline)) BOOL queue_user_apc2_special(void *fn, HANDLE thread, ULONG_PTR data)
+{
+    DWORD rights = 0;
+    tt::Ref o = tt_ref_rights(thread, TT_OBJ_THREAD, &rights);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!tt_rights_any(rights, 0x10 /* THREAD_SET_CONTEXT */)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (!o->u.thread.t) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    if (tt_apc_closed(o->u.thread.t)) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
+    if (!tt_queue_special_apc(o->u.thread.t, (void (WINAPI *)(ULONG_PTR))fn, data)) {
+        tt_set_last_error(tt_apc_closed(o->u.thread.t) ? 31 /* ERROR_GEN_FAILURE */ : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    return TRUE;
+}
+#endif
+static WINAPI TT_NOSP BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int flags)
 {
     if (flags & ~1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags & 1) {   /* QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC: x64 only (WoW64 returns ERROR_NOT_SUPPORTED) */
@@ -1128,20 +1154,7 @@ static WINAPI BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int
         tt_set_last_error(ERROR_NOT_SUPPORTED);
         return FALSE;
 #else
-        DWORD rights = 0;
-        tt::Ref o = tt_ref_rights(thread, TT_OBJ_THREAD, &rights);
-        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        if (!tt_rights_any(rights, 0x10 /* THREAD_SET_CONTEXT */)) {
-            tt_set_last_error(ERROR_ACCESS_DENIED);
-            return FALSE;
-        }
-        if (!o->u.thread.t) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-        if (tt_apc_closed(o->u.thread.t)) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
-        if (!tt_queue_special_apc(o->u.thread.t, (void (WINAPI *)(ULONG_PTR))fn, data)) {
-            tt_set_last_error(tt_apc_closed(o->u.thread.t) ? 31 /* ERROR_GEN_FAILURE */ : ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
-        return TRUE;
+        return queue_user_apc2_special(fn, thread, data);
 #endif
     }
     API(qa, "kernel32", QueueUserAPC, DWORD (WINAPI *QueueUserAPC_t)(void *, HANDLE, ULONG_PTR));
@@ -1189,11 +1202,15 @@ static WINAPI NTSTATUS tt_NtTerminateProcess(HANDLE h, LONG code)
     NTSTATUS st = last_status();
     return st == ST_ACCESS_DENIED && pr && !pr->u.process.host && tt_spawn_obj_ended(pr.get()) ? (NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */ : st;
 }
-static WINAPI void tt_RtlExitUserProcess(DWORD code)
+static WINAPI __attribute__((noinline, cold)) void rtl_exit_trace_cold(const void *caller, DWORD code)
+{
+    extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp */
+    tt_trace_exit("RtlExitUserProcess", tt_sud_unwrap_caller(caller), NULL, code);
+}
+static WINAPI TT_NOSP void tt_RtlExitUserProcess(DWORD code)
 {
     API(ep, "kernel32", ExitProcess, void (WINAPI *ExitProcess_t)(UINT));
-    extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp */
-    if (tt_debug) tt_trace_exit("RtlExitUserProcess", tt_sud_unwrap_caller(__builtin_return_address(0)), NULL, code);
+    if (__builtin_expect(tt_debug, 0)) rtl_exit_trace_cold(__builtin_return_address(0), code);
     ep(code);
 }
 static WINAPI __attribute__((noinline, cold)) BOOLEAN is_current_process_slow(HANDLE h)
@@ -1219,11 +1236,11 @@ static WINAPI TT_NOSP void *tt_RtlGetCurrentPeb(void)
 {
     return __builtin_expect(tt_thread_has_teb_ms(), 1) ? *(void *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
 }
-static WINAPI ULONG tt_NtGetCurrentProcessorNumber(void) { API(g, "kernel32", GetCurrentProcessorNumber, DWORD (WINAPI *GetCurrentProcessorNumber_t)(void)); return g(); }
+static WINAPI TT_NOSP ULONG tt_NtGetCurrentProcessorNumber(void) { API(g, "kernel32", GetCurrentProcessorNumber, DWORD (WINAPI *GetCurrentProcessorNumber_t)(void)); return g(); }
 extern "C" WINAPI DWORD tt_current_cpu_rdtscp_ms(void);   /* process_thread.cpp */
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number; BYTE Reserved; };
 static_assert(sizeof(PROCESSOR_NUMBER_) == 4, "PROCESSOR_NUMBER size");
-static WINAPI NTSTATUS tt_NtGetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *proc)
+static WINAPI TT_NOSP NTSTATUS tt_NtGetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *proc)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(proc, sizeof *proc, &pst)) return pst;
@@ -1231,9 +1248,9 @@ static WINAPI NTSTATUS tt_NtGetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *proc)
     memcpy(proc, &pn, sizeof pn);
     return ST_SUCCESS;
 }
-static WINAPI ULONG tt_NtGetTickCount(void) { API(g, "kernel32", GetTickCount, DWORD (WINAPI *GetTickCount_t)(void)); return g(); }
-static WINAPI NTSTATUS tt_NtFlushProcessWriteBuffers(void) { API(f, "kernel32", FlushProcessWriteBuffers, void (WINAPI *FlushProcessWriteBuffers_t)(void)); f(); return ST_SUCCESS; }
-static WINAPI NTSTATUS tt_NtFlushWriteBuffer(void) { __sync_synchronize(); return ST_SUCCESS; }
+static WINAPI TT_NOSP ULONG tt_NtGetTickCount(void) { API(g, "kernel32", GetTickCount, DWORD (WINAPI *GetTickCount_t)(void)); return g(); }
+static WINAPI TT_NOSP NTSTATUS tt_NtFlushProcessWriteBuffers(void) { API(f, "kernel32", FlushProcessWriteBuffers, void (WINAPI *FlushProcessWriteBuffers_t)(void)); f(); return ST_SUCCESS; }
+static WINAPI TT_NOSP NTSTATUS tt_NtFlushWriteBuffer(void) { __sync_synchronize(); return ST_SUCCESS; }
 
 /* ================================================================== tokens */
 
@@ -1263,7 +1280,7 @@ static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULO
     }
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_NtOpenProcessToken(HANDLE process, DWORD access, HANDLE *token) { return tt_NtOpenProcessTokenEx(process, access, 0, token); }
+static WINAPI TT_NOSP NTSTATUS tt_NtOpenProcessToken(HANDLE process, DWORD access, HANDLE *token) { return tt_NtOpenProcessTokenEx(process, access, 0, token); }
 static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLEAN as_self, ULONG attrs, HANDLE *token)
 {
     NTSTATUS pst = 0;
@@ -1290,7 +1307,7 @@ static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLE
     }
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_NtOpenThreadToken(HANDLE thread, DWORD access, BOOLEAN as_self, HANDLE *token) { return tt_NtOpenThreadTokenEx(thread, access, as_self, 0, token); }
+static WINAPI TT_NOSP NTSTATUS tt_NtOpenThreadToken(HANDLE thread, DWORD access, BOOLEAN as_self, HANDLE *token) { return tt_NtOpenThreadTokenEx(thread, access, as_self, 0, token); }
 
 #if !TT_64
 TT_EXPORTS("ntdll", ntdll_wow64_cpu, { "NtWow64GetCurrentProcessorNumber", (void *)tt_NtGetCurrentProcessorNumber },
