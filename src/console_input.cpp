@@ -774,24 +774,45 @@ struct Read {
     int refs = 1;                              /* qlock: 1 (waiter/undo) + 1 while linked */
     int efd = -1;                              /* done, or it is this thread's turn to read the terminal */
     tt_sio_on *sio = nullptr;                  /* heap-owned CancelIoEx registration (survives SetThreadContext) */
+    Read *prev = nullptr, *next = nullptr;     /* qlock: intrusive readers list (oldest first) */
     Read *next_retired = nullptr;              /* qlock: retired_reads intrusive list */
     tt_thread *const thread = tt_current();
     tt_object *obj = nullptr;                  /* the handle's: CancelIoEx */
     virtual ~Read() = default;
     virtual bool attempt() = 0;                /* takes its data; false: it has to wait. qlock held */
 };
-std::vector<Read *> readers;                   /* qlock; the oldest first */
+Read *readers_head = nullptr, *readers_tail = nullptr;   /* qlock; the oldest first */
+void readers_push_back(Read *r)
+{
+    r->prev = readers_tail;
+    r->next = nullptr;
+    if (readers_tail) readers_tail->next = r;
+    else readers_head = r;
+    readers_tail = r;
+    r->linked = true;
+}
+void readers_unlink(Read *r)
+{
+    if (!r->linked) return;
+    if (r->prev) r->prev->next = r->next;
+    else readers_head = r->next;
+    if (r->next) r->next->prev = r->prev;
+    else readers_tail = r->prev;
+    r->prev = r->next = nullptr;
+    r->linked = false;
+}
 void serve_readers()
 {
-    for (size_t i = 0; i < readers.size();) {
-        Read *r = readers[i];
-        if (!r->attempt()) { i++; continue; }
+    for (Read *r = readers_head; r;) {
+        if (!r->attempt()) { r = r->next; continue; }
+        Read *nxt = r->next;
+        /* only a TextRead leaving line_rem/mb_rem can satisfy an older reader that already returned false */
+        bool restart = (r->prev != nullptr) && r->text && (!line_rem.empty() || !mb_rem.empty());
         r->done = true;
         if (r->efd >= 0) efd_signal(r->efd);
-        r->linked = false;
-        readers.erase(readers.begin() + (ptrdiff_t)i);
+        readers_unlink(r);
         if (--r->refs == 0) delete r;
-        i = 0;                                 /* (what it left may be for an older one) */
+        r = restart ? readers_head : nxt;
     }
 }
 void drain_retired_reads()
@@ -835,9 +856,7 @@ void read_undo(void *p)
     if (!r) return;
     tt::PlainLock l(qlock);
     if (r->linked) {
-        auto it = std::find(readers.begin(), readers.end(), r);
-        if (it != readers.end()) readers.erase(it);
-        r->linked = false;
+        readers_unlink(r);
         r->refs--;
     }
     if (r->waiting) {
@@ -861,7 +880,7 @@ void read_undo(void *p)
         __atomic_store_n(&retired_reads, r, __ATOMIC_RELEASE);
     }
     if (!fd0_busy) {
-        if (!readers.empty()) efd_signal(readers.front()->efd);
+        if (readers_head) efd_signal(readers_head->efd);
         else if (any_waited()) watch_kick();
     }
 }
@@ -869,7 +888,7 @@ void read_undo(void *p)
 void pass_on()
 {
     if (fd0_busy) return;
-    if (!readers.empty()) efd_signal(readers.front()->efd);
+    if (readers_head) efd_signal(readers_head->efd);
     else if (q_empty() && any_waited()) watch_kick();
 }
 constexpr short GONE = POLLHUP | POLLERR | POLLNVAL;   /* the terminal was closed: the end of the input, which no wait may miss */
@@ -994,10 +1013,9 @@ bool read_wait(Read *r, tt::UnwindUndo &undo, DWORD *err)
         return false;
     }
     /* on purpose: CloseHandle does not wait for this read (sweep148 con2.cancelled_line_read.CloseHandle.ReadConsoleW hangs) */
-    r->linked = true;
     r->waiting = true;
     r->refs = 2;   /* 1 for readers + 1 for waiter/undo */
-    readers.push_back(r);
+    readers_push_back(r);
     __atomic_add_fetch(&readers_waiting, 1u, __ATOMIC_SEQ_CST);
     undo.held(r);
     inq_watch_kick();
@@ -1011,9 +1029,7 @@ bool read_wait(Read *r, tt::UnwindUndo &undo, DWORD *err)
         r->efd = -1;
     }
     if (r->linked) {
-        auto it = std::find(readers.begin(), readers.end(), r);
-        if (it != readers.end()) readers.erase(it);
-        r->linked = false;
+        readers_unlink(r);
         r->refs--;
     }
     sio_undo.end();
@@ -1098,7 +1114,7 @@ void *watch_main(void *)
         int ms = -1;
         {
             QueueLock l;
-            if (any_waited() && readers.empty() && !fd0_busy) {
+            if (any_waited() && !readers_head && !fd0_busy) {
                 if (look_for_wait()) {         /* (or it came just before the wait began) */
                     if (!q_empty()) publish_locked();   /* (it kicks this thread for an empty one: no pause below) */
                     wake_due = true;
@@ -1127,7 +1143,7 @@ void *watch_main(void *)
             }
             tt_tty_claim(TT_TTY_NONE);
             fd0_busy = fd0_watch = false;
-            if (!readers.empty()) pass_on();
+            if (readers_head) pass_on();
         }
         if (theirs) tt_poll_fd_eintr(watch_efd, POLLIN, 20);   /* another process reads what came */
     }
@@ -1690,17 +1706,16 @@ void tt_console_thread_gone(tt_thread *t)
 {
     {
         tt::ScopedLock l(qlock);
-        for (size_t i = readers.size(); i-- > 0;) {
-            Read *r = readers[i];
+        for (Read *r = readers_head, *nxt; r; r = nxt) {
+            nxt = r->next;
             if (r->thread == t) {
                 if (r->waiting) {
                     r->waiting = false;
                     __atomic_sub_fetch(&readers_waiting, 1u, __ATOMIC_SEQ_CST);
                 }
                 if (r->efd >= 0) { close(r->efd); r->efd = -1; }
-                r->linked = false;
+                readers_unlink(r);
                 r->owns_fd0 = false;
-                readers.erase(readers.begin() + (ptrdiff_t)i);
                 if (--r->refs == 0) {
                     if (r->sio) {
                         r->next_retired = retired_reads;

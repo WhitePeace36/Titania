@@ -944,30 +944,44 @@ static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_siz
         sz = 1u;
         while (sz < init_size && sz < (1u << 20)) sz <<= 1;
     }
-    HT_TABLE_ *ht = *out_ht;
+    HT_TABLE_ *ht = nullptr;
+    if (!tt_peek_copy(&ht, out_ht, sizeof ht)) return FALSE;
     bool owned = false;
     if (!ht) {
         ht = (HT_TABLE_ *)tt_heap_alloc(sizeof(HT_TABLE_), true);
         if (!ht) return FALSE;
         owned = true;
     } else {
-        if (!tt_mem_writable(ht, sizeof(HT_TABLE_))) return FALSE;
-        memset(ht, 0, sizeof(HT_TABLE_));
+        if (!tt_mem_writable(ht, sizeof(HT_TABLE_)) || !tt_poke_zero(ht, sizeof(HT_TABLE_))) return FALSE;
     }
     LIST_ENTRY_ *buckets = (LIST_ENTRY_ *)tt_heap_alloc((size_t)sz * sizeof(LIST_ENTRY_), true);
     if (!buckets) { if (owned) tt_heap_free(ht); return FALSE; }
     for (ULONG i = 0; i < sz; i++) { buckets[i].Flink = &buckets[i]; buckets[i].Blink = &buckets[i]; }
+    HT_TABLE_ tmp = {};
+    tmp.Flags = (flags & ~1u) | (owned ? 1u : 0u);
+    tmp.Shift = shift;
+    tmp.TableSize = sz;
+    tmp.DivisorMask = sz - 1u;
+    tmp.Directory = buckets;
     {
         tt::ScopedLock l(g_ht_lock);
         g_ht_dirs[buckets] = sz;
         if (owned) g_ht_tables.insert(ht);
     }
-    ht->Flags = (flags & ~1u) | (owned ? 1u : 0u);
-    ht->Shift = shift;
-    ht->TableSize = sz;
-    ht->DivisorMask = sz - 1u;
-    ht->Directory = buckets;
-    *out_ht = ht;
+    bool ok = owned ? ((*ht = tmp), tt_poke(out_ht, ht))
+                    : (tt_poke_copy(ht, &tmp, sizeof tmp) && tt_poke(out_ht, ht));
+    if (!ok) {
+        bool own_dir = false, own_ht = false;
+        {
+            tt::ScopedLock l(g_ht_lock);
+            own_dir = (g_ht_dirs.erase(buckets) != 0);
+            if (owned) own_ht = (g_ht_tables.erase(ht) != 0);
+        }
+        if (!owned && own_dir) (void)tt_poke_zero(ht, sizeof(HT_TABLE_));
+        if (own_dir) tt_heap_free(buckets);
+        if (own_ht) tt_heap_free(ht);
+        return FALSE;
+    }
     return TRUE;
 }
 

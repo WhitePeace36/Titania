@@ -1204,22 +1204,34 @@ static WINAPI BOOL tt_PvkPrivateKeyAcquireContextFromMemory(
 
     std::string tmp_name;
     ULONG_PTR hProv = 0;
+    DWORD key_spec = 0;
     bool ok = acquire_tmp_pvk_context(pwszProvName ? wprov.data() : nullptr, dwProvType,
-                                      pbData, cbData, pw, pdwKeySpec, &hProv, tmp_name);
+                                      pbData, cbData, pw, pdwKeySpec ? &key_spec : nullptr,
+                                      &hProv, tmp_name);
     if (!pw.empty()) explicit_bzero(pw.data(), pw.size());
     if (!ok) return FALSE;
 
+    std::vector<WCHAR> wtmp;
+    WCHAR *out = nullptr;
     if (ppwszTmpContainer) {
-        std::vector<WCHAR> wtmp = u2w(tmp_name);
-        auto *out = (WCHAR *)alloc_tracked_local(wtmp.size() * sizeof(WCHAR));
+        wtmp = u2w(tmp_name);
+        out = (WCHAR *)alloc_tracked_local(wtmp.size() * sizeof(WCHAR));
         if (!out) {
             release_tmp_pvk_context(hProv, pwszProvName ? wprov.data() : nullptr, dwProvType, wtmp.data());
             return fail(ERROR_OUTOFMEMORY_);
         }
         memcpy(out, wtmp.data(), wtmp.size() * sizeof(WCHAR));
-        *ppwszTmpContainer = out;
     }
-    *phCryptProv = hProv;
+    if ((ppwszTmpContainer && !tt_poke(ppwszTmpContainer, out)) ||
+        !tt_poke(phCryptProv, hProv) ||
+        (pdwKeySpec && !tt_poke(pdwKeySpec, key_spec))) {
+        if (ppwszTmpContainer) (void)tt_poke(ppwszTmpContainer, (WCHAR *)nullptr);
+        (void)tt_poke(phCryptProv, (ULONG_PTR)0);
+        if (wtmp.empty()) wtmp = u2w(tmp_name);
+        release_tmp_pvk_context(hProv, pwszProvName ? wprov.data() : nullptr, dwProvType, wtmp.data());
+        free_tracked_local(out);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
     return TRUE;
 }
 
@@ -1228,7 +1240,10 @@ static WINAPI BOOL tt_PvkPrivateKeyAcquireContextFromMemoryA(
     HWND hwndOwner, const char *pszKeyName, DWORD *pdwKeySpec,
     ULONG_PTR *phCryptProv, char **ppszTmpContainer)
 {
-    if (!phCryptProv) return fail(ERROR_INVALID_PARAMETER);
+    if (!phCryptProv || !tt_mem_writable(phCryptProv, sizeof *phCryptProv))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (pdwKeySpec && !tt_mem_writable(pdwKeySpec, sizeof *pdwKeySpec))
+        return fail(ERROR_INVALID_PARAMETER);
     if (ppszTmpContainer && !tt_mem_writable(ppszTmpContainer, sizeof *ppszTmpContainer))
         return fail(ERROR_INVALID_PARAMETER);
     std::string aprov, akey;
@@ -1238,26 +1253,37 @@ static WINAPI BOOL tt_PvkPrivateKeyAcquireContextFromMemoryA(
     std::vector<WCHAR> wkey  = pszKeyName  ? acp_to_wvec(akey)  : std::vector<WCHAR>{};
 
     WCHAR *wtmp = nullptr;
+    ULONG_PTR hProv = 0;
+    DWORD key_spec = 0;
     BOOL ok = tt_PvkPrivateKeyAcquireContextFromMemory(
         pszProvName ? wprov.data() : nullptr, dwProvType, pbData, cbData, hwndOwner,
-        pszKeyName ? wkey.data() : nullptr, pdwKeySpec, phCryptProv, ppszTmpContainer ? &wtmp : nullptr);
+        pszKeyName ? wkey.data() : nullptr, pdwKeySpec ? &key_spec : nullptr, &hProv, &wtmp);
     if (!akey.empty()) explicit_bzero(akey.data(), akey.size());
     if (!wkey.empty()) explicit_bzero(wkey.data(), wkey.size() * sizeof(WCHAR));
     if (!ok) return FALSE;
 
+    char *out = nullptr;
     if (ppszTmpContainer && wtmp) {
         std::string atmp = tt_u16_to_acp(wtmp, tt_wcslen(wtmp));
-        auto *out = (char *)alloc_tracked_local(atmp.size() + 1u);
+        out = (char *)alloc_tracked_local(atmp.size() + 1u);
         if (!out) {
-            release_tmp_pvk_context(*phCryptProv, pszProvName ? wprov.data() : nullptr, dwProvType, wtmp);
+            release_tmp_pvk_context(hProv, pszProvName ? wprov.data() : nullptr, dwProvType, wtmp);
             free_tracked_local(wtmp);
-            *phCryptProv = 0;
             return fail(ERROR_OUTOFMEMORY_);
         }
         memcpy(out, atmp.c_str(), atmp.size() + 1u);
-        free_tracked_local(wtmp);
-        *ppszTmpContainer = out;
     }
+    if ((ppszTmpContainer && !tt_poke(ppszTmpContainer, out)) ||
+        !tt_poke(phCryptProv, hProv) ||
+        (pdwKeySpec && !tt_poke(pdwKeySpec, key_spec))) {
+        if (ppszTmpContainer) (void)tt_poke(ppszTmpContainer, (char *)nullptr);
+        (void)tt_poke(phCryptProv, (ULONG_PTR)0);
+        release_tmp_pvk_context(hProv, pszProvName ? wprov.data() : nullptr, dwProvType, wtmp);
+        free_tracked_local(wtmp);
+        free_tracked_local(out);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    free_tracked_local(wtmp);
     return TRUE;
 }
 
@@ -1399,23 +1425,37 @@ static WINAPI BOOL tt_GetCryptProvFromCert(
 
     typedef BOOL (WINAPI *acqcert_t)(const CERT_CONTEXT *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
     auto acqcert = (acqcert_t)tt_builtin_lookup("crypt32", "CryptAcquireCertificatePrivateKey");
-    if (!acqcert || !acqcert(pCert, 0, nullptr, phCryptProv, pdwKeySpec, pfDidCryptAcquire))
+    ULONG_PTR hProv = 0;
+    DWORD keySpec = 0;
+    BOOL didAcq = FALSE;
+    if (!acqcert || !acqcert(pCert, 0, nullptr, &hProv, &keySpec, &didAcq))
         return FALSE;
 
+    DWORD provType = PROV_RSA_FULL_;
+    WCHAR *copy = nullptr;
     std::vector<BYTE> prop;
     if (cert_get_prop(pCert, 2 /* CERT_KEY_PROV_INFO_PROP_ID */, prop) && prop.size() >= sizeof(KEY_PROV_INFO)) {
         const auto *kpi = (const KEY_PROV_INFO *)prop.data();
-        if (pdwProviderType && kpi->dwProvType) *pdwProviderType = kpi->dwProvType;
+        if (kpi->dwProvType) provType = kpi->dwProvType;
         if (ppwszProviderName && kpi->pwszProvName) {
             std::vector<WCHAR> wname;
             if (read_safe_wstr(kpi->pwszProvName, wname) && wname.size() > 1) {
-                auto *copy = (WCHAR *)alloc_tracked_local(wname.size() * sizeof(WCHAR));
-                if (copy) {
-                    memcpy(copy, wname.data(), wname.size() * sizeof(WCHAR));
-                    *ppwszProviderName = copy;
-                }
+                copy = (WCHAR *)alloc_tracked_local(wname.size() * sizeof(WCHAR));
+                if (copy) memcpy(copy, wname.data(), wname.size() * sizeof(WCHAR));
             }
         }
+    }
+    if (!tt_poke(phCryptProv, hProv) || !tt_poke(pdwKeySpec, keySpec) ||
+        !tt_poke(pfDidCryptAcquire, didAcq) ||
+        (pdwProviderType && !tt_poke(pdwProviderType, provType)) ||
+        (copy && !tt_poke(ppwszProviderName, copy))) {
+        (void)tt_poke(phCryptProv, (ULONG_PTR)0);
+        (void)tt_poke(pdwKeySpec, (DWORD)0);
+        (void)tt_poke(pfDidCryptAcquire, (BOOL)FALSE);
+        if (ppwszProviderName) (void)tt_poke(ppwszProviderName, (WCHAR *)nullptr);
+        if (didAcq && hProv) release_tmp_pvk_context(hProv, nullptr, provType, nullptr);
+        free_tracked_local(copy);
+        return fail(ERROR_INVALID_PARAMETER);
     }
     return TRUE;
 }
@@ -1797,7 +1837,7 @@ static WINAPI HRESULT tt_SignerSignEx(
             return hr;
         }
         if (pSubjectInfo->pdwIndex && tt_mem_writable(pSubjectInfo->pdwIndex, sizeof(DWORD)))
-            *pSubjectInfo->pdwIndex = idx;
+            (void)tt_poke(pSubjectInfo->pdwIndex, idx);
     }
 
     /* 6. Populate SIGNER_CONTEXT if requested */
@@ -1818,7 +1858,19 @@ static WINAPI HRESULT tt_SignerSignEx(
             tt::ScopedLock l(g_sign_lock);
             g_signer_contexts.insert(ctx);
         }
-        *ppSignerContext = ctx;
+        if (!tt_poke(ppSignerContext, ctx)) {
+            bool erased = false;
+            {
+                tt::ScopedLock l(g_sign_lock);
+                erased = (g_signer_contexts.erase(ctx) != 0);
+            }
+            if (erased) {
+                tt_heap_free(blob);
+                tt_heap_free(ctx);
+            }
+            cleanup_handle(); cleanup_prov(); cleanup_certs();
+            return (HRESULT)E_INVALIDARG_;
+        }
     }
 
     cleanup_handle();
