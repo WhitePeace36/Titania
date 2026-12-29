@@ -2905,7 +2905,7 @@ typedef struct { UINT fd_count; SOCKET fd_array[1]; } WS_FD_SET;
  * dead descriptor or reported a reused one's readiness for the closed socket). A UDP error that is
  * nothing on Windows (udp_poll_err) is no readiness, and the wait goes on for the rest of the timeout
  * when nothing else is ready. end: 0, or when a wait that goes on is over (set here) */
-static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, bool *gone, int64_t &end)
+static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, bool *gone, int64_t &end, int *saved_errno = nullptr)
 {
     auto sk = [&](size_t i) -> tt_sock * { return refs[i].s; };
     if (timeout_ns > 0 && !end) {
@@ -2992,7 +2992,11 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
             for (size_t i = 0; i < n; i++) if (sk(i) && __atomic_load_n(&w[i].aborted, __ATOMIC_ACQUIRE)) aborted = true;
             if (aborted) { r = 0; break; }
             if (r >= 0 || e != EINTR) { errno = e; break; }
-            if (__atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) run_user_apcs();
+            if (__atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) {
+                if (saved_errno) errno = *saved_errno;
+                run_user_apcs();
+                if (saved_errno) *saved_errno = errno;
+            }
             if (timeout_ns > 0) { int64_t now = mono_ns(); if (now >= end) { r = 0; break; } timeout_ns = end - now; }
         }
     check_ready:
@@ -3331,7 +3335,7 @@ static WINAPI __attribute__((noinline, cold)) int wsapoll_slow(WSAPOLLFD *fds, U
     }
     int64_t timeout_ns = timeout < 0 ? -1 : (int64_t)timeout * 1000000LL;
     int64_t end = 0;
-    int r = poll_sockets(p, refs.p, n, timeout_ns, gone, end);
+    int r = poll_sockets(p, refs.p, n, timeout_ns, gone, end, &keep_errno.e);
     if (r < 0) return fail();
     r = 0;
     for (ULONG i = 0; i < n; i++) {

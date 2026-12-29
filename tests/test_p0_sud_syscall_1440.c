@@ -256,6 +256,16 @@ static void test_vm_hotpaths(void)
 }
 
 /* 3. Winsock hot paths (ws2_sys6: recv, send, sendto, ioctlsocket FIONREAD, WSAPoll) + H37-ABI-06 KeepErrno */
+static volatile LONG g_wsapoll_apc_ran = 0;
+static volatile int g_wsapoll_apc_saw_errno = 0;
+
+static void CALLBACK wsapoll_errno_apc(ULONG_PTR arg)
+{
+    g_wsapoll_apc_saw_errno = get_crt_errno();
+    set_crt_errno((int)arg);
+    InterlockedIncrement(&g_wsapoll_apc_ran);
+}
+
 static void test_winsock_hotpaths(void)
 {
     WSADATA wsa;
@@ -376,6 +386,23 @@ static void test_winsock_hotpaths(void)
         CHECK(recv(u2, urx, sizeof(urx), 0) == 8 && memcmp(umsg, urx, 8) == 0, "UDP XMM recv mismatch");
     }
 #endif
+
+    /* Review #1693: WSAPoll alertable wait delivering a user APC must expose pre-call CRT errno
+     * (not EINTR from ppoll) and preserve CRT errno mutations made by the APC across KeepErrno. */
+    {
+        WSAPOLLFD pfd = { srv, POLLRDNORM, 0 };
+        g_wsapoll_apc_ran = 0;
+        g_wsapoll_apc_saw_errno = -1;
+        set_crt_errno(12345);
+        CHECK(QueueUserAPC(wsapoll_errno_apc, GetCurrentThread(), 7777) != 0, "QueueUserAPC for WSAPoll failed");
+        int pr = WSAPoll(&pfd, 1, 50);
+        CHECK(pr == 0, "WSAPoll(50ms idle) returned %d (want 0)", pr);
+        CHECK(g_wsapoll_apc_ran == 1, "WSAPoll user APC did not run (ran=%ld)", (long)g_wsapoll_apc_ran);
+        CHECK(g_wsapoll_apc_saw_errno == 12345,
+              "WSAPoll user APC saw clobbered errno=%d (want 12345)", g_wsapoll_apc_saw_errno);
+        CHECK(get_crt_errno() == 7777,
+              "WSAPoll KeepErrno overwrote APC errno mutation (got %d, want 7777)", get_crt_errno());
+    }
 
     /* shutdown KeepErrno check (including SD_RECEIVE on stream socket + error path on unconnected socket) */
     set_crt_errno(12345);

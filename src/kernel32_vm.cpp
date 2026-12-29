@@ -9204,6 +9204,7 @@ static inline __attribute__((always_inline)) long vm_membarrier_raw(int cmd)
 }
 static WINAPI __attribute__((noinline, cold)) void fpwb_slow(void)
 {
+    tt::KeepErrno keep_errno;
     int st = __atomic_load_n(&fpwb_state, __ATOMIC_ACQUIRE);
     if (st == 0) {
         tt::ScopedLock l(fpwb_lock);

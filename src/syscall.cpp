@@ -2655,11 +2655,12 @@ void tt_syscall_stack_unwind(uintptr_t sp)
     if (!(fp >= lo && fp <= top) && !tt_sys_fiber_parked)
         tt_sys_stack_cur = top;
 }
-void tt_syscall_pc_set(uintptr_t pc)
+void tt_syscall_pc_set(uintptr_t)
 {
     if (!sud32_on) return;
-    bool allow = (pc - (uintptr_t)tt_sud32_host_entry < (uintptr_t)(tt_sud32_host_block + 1 - tt_sud32_host_entry));
-    __atomic_store_n(&tt_sud32_selector, allow ? 0 : 1, __ATOMIC_RELAXED);
+    /* Always BLOCK: forged NtContinue/SetThreadContext jumps to tt_sud32_host_entry cannot bypass
+     * sigsys_handler32's active-slot check, while legitimate replays trap once and validate held. */
+    __atomic_store_n(&tt_sud32_selector, 1, __ATOMIC_RELAXED);
 }
 void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc)
 {
