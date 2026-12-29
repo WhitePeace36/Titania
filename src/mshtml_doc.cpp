@@ -644,7 +644,7 @@ static HRESULT addref_guest_sp_dc(std::shared_ptr<tt::IUnknown> &&sp, tt::IUnkno
     tt::UnwindUndo kh_u(kh, [](void *p) { delete static_cast<std::shared_ptr<tt::IUnknown> *>(p); });
     tt::IUnknown *raw = kh->get();
     { tt::AppCall app; raw->AddRef(); }
-    bool ok = tt_poke_copy(out, &raw, sizeof(raw));
+    bool ok = tt_probe_poke_copy(out, &raw, sizeof(raw));
     if (!ok) {
         safe_guest_release_dc(raw);
         kh_u.end();
@@ -1334,7 +1334,7 @@ public:
             static constexpr GUID IID_IOleInPlaceSite_l = { 0x00000119, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
             void *raw = nullptr;
             if (e_->host_->host_get_client_site(IID_IOleInPlaceSite_l, &raw) >= 0 && raw) {
-                if (!tt_poke_copy(pp, &raw, sizeof(raw))) {
+                if (!tt_probe_poke_copy(pp, &raw, sizeof(raw))) {
                     safe_guest_release_dc(static_cast<tt::IUnknown *>(raw));
                     return E_POINTER;
                 }
@@ -1391,7 +1391,7 @@ public:
             if (site) e_->doc_view_.SetInPlaceSite(site);
             e_->host_->host_addref();
             IOleDocumentView_dc *dv = &e_->doc_view_;
-            if (!tt_poke_copy(ppView, &dv, sizeof(dv))) {
+            if (!tt_probe_poke_copy(ppView, &dv, sizeof(dv))) {
                 e_->host_->host_release();
                 return E_POINTER;
             }
@@ -1706,7 +1706,7 @@ public:
         {
             /* Win11 26100 (S149-RP-35): top-level HTMLDocument is not a viewlink slave -> S_OK with *p = NULL. */
             void *master = nullptr;
-            if (!p || !tt_poke_copy(p, &master, sizeof(master))) return E_POINTER;
+            if (!p || !tt_probe_poke_copy(p, &master, sizeof(master))) return E_POINTER;
             return S_OK;
         }
     };
@@ -1873,13 +1873,13 @@ public:
                 if (!buf) return E_OUTOFMEMORY;
                 memcpy(buf, &policy, sizeof(DWORD));
                 DWORD sz = sizeof(DWORD);
-                if (!tt_poke_copy(ppPolicy, &buf, sizeof(buf))) {
+                if (!tt_probe_poke_copy(ppPolicy, &buf, sizeof(buf))) {
                     tt_CoTaskMemFree(buf);
                     return E_POINTER;
                 }
-                if (!tt_poke_copy(pcbPolicy, &sz, sizeof(sz))) {
+                if (!tt_probe_poke_copy(pcbPolicy, &sz, sizeof(sz))) {
                     BYTE *z = nullptr;
-                    tt_poke_copy(ppPolicy, &z, sizeof(z));
+                    tt_probe_poke_copy(ppPolicy, &z, sizeof(z));
                     tt_CoTaskMemFree(buf);
                     return E_POINTER;
                 }
@@ -2053,7 +2053,8 @@ public:
             auto *seg = new (std::nothrow) SegmentObj(tt::ComBox<tt::IUnknown>{});
             if (!seg) return E_OUTOFMEMORY;
             if (pp) {
-                if (!tt_poke(pp, static_cast<void *>(static_cast<ISegment_dc *>(seg)))) {
+                void *v = static_cast<ISegment_dc *>(seg);
+                if (!tt_probe_poke_copy(pp, &v, sizeof(v))) {
                     seg->Release();
                     return E_POINTER;
                 }
@@ -2084,7 +2085,8 @@ public:
                 auto *seg = new (std::nothrow) SegmentObj(std::move(eb));
                 if (!seg) hr = E_OUTOFMEMORY;
                 else if (pp) {
-                    if (!tt_poke(pp, static_cast<void *>(static_cast<IElementSegment_dc *>(seg)))) {
+                    void *v = static_cast<IElementSegment_dc *>(seg);
+                    if (!tt_probe_poke_copy(pp, &v, sizeof(v))) {
                         seg->Release();
                         hr = E_POINTER;
                     }

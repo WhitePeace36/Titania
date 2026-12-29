@@ -71,21 +71,10 @@ template <class T>
 bool sh_vec_grow(std::vector<T> &v, size_t add)
 {
     size_t need = 0;
-    if (!tt::checked_add(v.size(), add, &need) || need > v.max_size()) return false;
-    if (need <= v.capacity()) return true;
-    size_t cap = v.capacity();
-    size_t want = (cap && cap <= v.max_size() - cap) ? std::max(need, cap * 2) : need;
-    auto probe = [](size_t n) {
-        size_t bytes = 0;
-        return tt::checked_mul(n, sizeof(T), &bytes) && tt::try_alloc_probe(bytes);
-    };
-    if (!probe(want)) {
-        if (want == need || !probe(need)) return false;
-        want = need;
-    }
-    v.reserve(want);
-    return true;
+    return tt::checked_add(v.size(), add, &need) && tt::try_vec_grow(v, need);
 }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool sh_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
 WCHAR *co_dup_wstr(const wstr &s)
 {
     size_t bytes = 0;
@@ -489,14 +478,14 @@ public:
     }
     HRESULT WINAPI GetCount(DWORD *cProps) override
     {
-        if (!cProps || !tt_shell::can_write(cProps, sizeof(*cProps))) return E_POINTER;
+        if (!cProps || !tt_mem_writable(cProps, sizeof(*cProps))) return E_POINTER;
         auto keys = collect_fs_keys(path_, overlay_);
         *cProps = (DWORD)keys.size();
         return S_OK;
     }
     HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
     {
-        if (!pkey || !tt_shell::can_write(pkey, sizeof(*pkey))) return E_POINTER;
+        if (!pkey || !tt_mem_writable(pkey, sizeof(*pkey))) return E_POINTER;
         auto keys = collect_fs_keys(path_, overlay_);
         if (iProp >= keys.size()) return E_INVALIDARG;
         *pkey = keys[iProp];
@@ -504,9 +493,9 @@ public:
     }
     HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *pv) override
     {
-        if (!pv || !tt_shell::can_write(pv, sizeof(*pv))) return E_POINTER;
+        if (!pv || !tt_mem_writable(pv, sizeof(*pv))) return E_POINTER;
         memset(pv, 0, sizeof(*pv));
-        if (!key || !tt_shell::can_read(key, sizeof(*key))) return E_INVALIDARG;
+        if (!key || !tt_mem_readable(key, sizeof(*key))) return E_INVALIDARG;
         PROPERTYKEY k = {};
         memcpy(&k, key, sizeof(k));
         if (overlay_) {
@@ -519,7 +508,7 @@ public:
     }
     HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) override
     {
-        if (!key || !pv || !tt_shell::can_read(key, sizeof(*key)) || !tt_shell::can_read(pv, sizeof(*pv)))
+        if (!key || !pv || !tt_mem_readable(key, sizeof(*key)) || !tt_mem_readable(pv, sizeof(*pv)))
             return E_INVALIDARG;
         if (!overlay_) return (HRESULT)0x80070005u /* E_ACCESSDENIED */;
         return overlay_->SetValue(key, pv);
@@ -621,7 +610,7 @@ class TransferStub_s32 final : public ITransferSource_s32, public ITransferDesti
         out.clear();
         if (!s) return false;
         for (size_t i = 0; i < max_chars; i++) {
-            if (!tt_shell::can_read(s + i, sizeof(WCHAR))) return false;
+            if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
             WCHAR c = s[i];
             if (!c) return true;
             out.push_back(c);
@@ -639,8 +628,8 @@ class TransferStub_s32 final : public ITransferSource_s32, public ITransferDesti
         { tt::AppCall app; hr = item->GetDisplayName(sigdn, &ws); }
         if (hr < 0 || !ws) return hr < 0 ? hr : E_FAIL;
         size_t len = 0, bytes = 0;
-        bool ok = tt_peek_len(ws, &len) && tt::checked_mul(len, sizeof(WCHAR), &bytes) &&
-                  tt::try_str_reset_resize(out, len) && (!len || tt_peek_copy(&out[0], ws, bytes));
+        bool ok = sh_peek_wlen(ws, &len) && tt::checked_mul(len, sizeof(WCHAR), &bytes) &&
+                  tt::try_str_reset_resize(out, len) && (!len || tt_probe_peek_copy(&out[0], ws, bytes));
         if (!ok) out.clear();
         tt_CoTaskMemFree(ws);
         return ok && !out.empty() ? S_OK : E_FAIL;
@@ -686,7 +675,7 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
@@ -720,7 +709,7 @@ public:
 
     HRESULT WINAPI Advise(ITransferAdviseSink *psink, DWORD *pdwCookie) override
     {
-        if (!pdwCookie || !tt_shell::can_write(pdwCookie, sizeof(*pdwCookie))) return E_POINTER;
+        if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(*pdwCookie))) return E_POINTER;
         *pdwCookie = 0;
         if (!tt_probe_com_iface(psink, 3, true)) return E_INVALIDARG;
         SelfPin pin(this);
@@ -743,7 +732,7 @@ public:
             c = next_cookie_++;
             sinks_.push_back({ c, box });
         }
-        if (!tt_shell::can_write(pdwCookie, sizeof(*pdwCookie)) || !tt_poke_copy(pdwCookie, &c, sizeof(c))) {
+        if (!tt_mem_writable(pdwCookie, sizeof(*pdwCookie)) || !tt_probe_poke_copy(pdwCookie, &c, sizeof(c))) {
             SinkBox *drop = nullptr;
             {
                 tt::ScopedLock lk(mu_);
@@ -799,10 +788,10 @@ public:
     }
     HRESULT WINAPI OpenItem(void *psi, DWORD flags, const GUID &riid, void **p) override
     {
-        if (!p || !tt_shell::can_write(p, sizeof(*p))) return E_POINTER;
+        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
         *p = nullptr;
         const GUID *piid = tt_refiid_ptr(riid);
-        if (!piid || !tt_shell::can_read(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         GUID giid{};
         memcpy(&giid, piid, sizeof(GUID));
         if (!psi || !tt_probe_com_iface(psi, 6, true)) return E_INVALIDARG;
@@ -826,7 +815,7 @@ public:
     HRESULT WINAPI MoveItem(void *psi, void *psiParentDst, const WCHAR *pszNameDst, DWORD flags, void **p) override
     {
         if (p) {
-            if (!tt_shell::can_write(p, sizeof(*p))) return E_POINTER;
+            if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
             *p = nullptr;
         }
         wstr src, dst_dir;
@@ -855,7 +844,7 @@ public:
     HRESULT WINAPI RecycleItem(void *psiSource, void *psiParentDest, DWORD flags, void **p) override
     {
         if (p) {
-            if (!tt_shell::can_write(p, sizeof(*p))) return E_POINTER;
+            if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
             *p = nullptr;
         }
         if (psiParentDest) return MoveItem(psiSource, psiParentDest, nullptr, flags, p);
@@ -878,7 +867,7 @@ public:
     HRESULT WINAPI RenameItem(void *psiSource, const WCHAR *pszNewName, DWORD flags, void **p) override
     {
         if (p) {
-            if (!tt_shell::can_write(p, sizeof(*p))) return E_POINTER;
+            if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
             *p = nullptr;
         }
         wstr src, new_name;
@@ -898,7 +887,7 @@ public:
     HRESULT WINAPI LinkItem(void *psiSource, void *psiParentDest, const WCHAR *pszNewName, DWORD flags, void **p) override
     {
         if (p) {
-            if (!tt_shell::can_write(p, sizeof(*p))) return E_POINTER;
+            if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
             *p = nullptr;
         }
         wstr src, dst_dir;
@@ -924,7 +913,7 @@ public:
     }
     HRESULT WINAPI ApplyPropertiesToItem(void *psiSource, void **p) override
     {
-        if (!p || !tt_shell::can_write(p, sizeof(*p))) return E_POINTER;
+        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
         *p = nullptr;
         if (!psiSource || !tt_probe_com_iface(psiSource, 6, true)) return E_INVALIDARG;
         SelfPin pin(this);
@@ -992,7 +981,7 @@ public:
     }
     HRESULT WINAPI GetDefaultDestinationName(void *psiSource, void *, WCHAR **p) override
     {
-        if (!p || !tt_shell::can_write(p, sizeof(*p))) return E_POINTER;
+        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
         *p = nullptr;
         wstr name;
         HRESULT hr = item_display_name(psiSource, 0 /* SIGDN_NORMALDISPLAY */, name);
@@ -1058,22 +1047,22 @@ public:
                               const GUID &riidItem, void **p1, const GUID &riidResources, void **p2) override
     {
         if (p1) {
-            if (!tt_shell::can_write(p1, sizeof(*p1))) return E_POINTER;
+            if (!tt_mem_writable(p1, sizeof(*p1))) return E_POINTER;
             *p1 = nullptr;
         }
         if (p2) {
-            if (!tt_shell::can_write(p2, sizeof(*p2))) return E_POINTER;
+            if (!tt_mem_writable(p2, sizeof(*p2))) return E_POINTER;
             *p2 = nullptr;
         }
         GUID gi{}, gr{};
         if (p1) {
             const GUID *pgi = tt_refiid_ptr(riidItem);
-            if (!pgi || !tt_shell::can_read(pgi, sizeof(GUID))) return E_INVALIDARG;
+            if (!pgi || !tt_mem_readable(pgi, sizeof(GUID))) return E_INVALIDARG;
             memcpy(&gi, pgi, sizeof(GUID));
         }
         if (p2) {
             const GUID *pgr = tt_refiid_ptr(riidResources);
-            if (!pgr || !tt_shell::can_read(pgr, sizeof(GUID))) return E_INVALIDARG;
+            if (!pgr || !tt_mem_readable(pgr, sizeof(GUID))) return E_INVALIDARG;
             memcpy(&gr, pgr, sizeof(GUID));
         }
         wstr nm;
@@ -1171,7 +1160,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
         if (*piid == IID_IUnknown || *piid == IID_IShellItem_s32 || *piid == IID_IShellItem2_s32) {
@@ -1434,7 +1423,7 @@ public:
 
     HRESULT WINAPI GetDisplayName(DWORD sigdn, WCHAR **out) override
     {
-        if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         wstr t;
         HRESULT hr = tt_shell::display_name(abs().data(), sigdn, t);

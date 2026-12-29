@@ -443,7 +443,7 @@ struct StateBlock final : tt::Com<StateBlock, ID3D10StateBlock> {
         *out = nullptr;
         tt::IUnknown *d = dev;
         if (!tt::com_addref_safe(d)) return E_FAIL;
-        if (!user_writable(out, sizeof(void *)) || !tt_poke_copy(out, &d, sizeof(d))) {
+        if (!user_writable(out, sizeof(void *)) || !tt_probe_poke_copy(out, &d, sizeof(d))) {
             tt::com_release_safe(d);
             return E_POINTER;
         }
@@ -1464,7 +1464,7 @@ struct EffectImpl final : ID3D10Effect_ {
         *out = nullptr;
         tt::IUnknown *d = dev;
         if (d && !tt::com_addref_safe(d)) return E_FAIL;
-        if (!user_writable(out, sizeof(*out)) || !tt_poke_copy(out, &d, sizeof(d))) {
+        if (!user_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &d, sizeof(d))) {
             if (d) tt::com_release_safe(d);
             return E_INVALIDARG;
         }

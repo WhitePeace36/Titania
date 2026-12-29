@@ -38,6 +38,9 @@
 namespace d3drm_impl {
 
 template <class T> static bool d3drm_vec_ready(std::vector<T> &v, size_t add = 1);
+template <typename T> static inline bool d3drm_poke(T *dst, T v) { return tt_probe_poke_copy(dst, &v, sizeof(v)); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool d3drm_peek_len(const char *s, size_t *len) { return tt_peek_len(s, len); }
 
 template <typename T>
 struct ComHolder {
@@ -176,7 +179,7 @@ static HRESULT d3drm_qi_safe(tt::IUnknown *p, const GUID &iid, void **out)
     HRESULT hr;
     { tt::AppCall app; hr = p->QueryInterface(local_iid, &res); }
     if (SUCCEEDED(hr) && res) {
-        if (!tt_poke(out, res)) {
+        if (!d3drm_poke(out, res)) {
             tt::com_release_safe(static_cast<tt::IUnknown *>(res));
             return E_POINTER;
         }
@@ -572,7 +575,7 @@ struct ObjState {
     {
         if (!s) { tt::ScopedLock l(mu); name.clear(); return D3DRM_OK_; }
         size_t n = 0;
-        if (!tt_peek_len(s, &n)) return E_INVALIDARG;
+        if (!d3drm_peek_len(s, &n)) return E_INVALIDARG;
         tt::TryBuf tb;
         if (n && !tb.append(s, n)) return E_OUTOFMEMORY;
         std::string tmp(tb.data() ? tb.data() : "", tb.size());
@@ -665,7 +668,7 @@ public:
         if (index >= items_.size()) return D3DRMERR_BADVALUE_;
         tt::IUnknown *item = items_[index];
         if (item && !tt::com_addref_safe(item)) return E_POINTER;
-        if (!tt_poke(out, (void *)item)) {
+        if (!d3drm_poke(out, (void *)item)) {
             if (item) tt::com_release_safe(item);
             return E_INVALIDARG;
         }
@@ -689,7 +692,7 @@ static HRESULT d3drm_make_array(const GUID &iid, const std::vector<ComBox<T>> &s
     auto *a = new (std::nothrow) D3DRMArray(iid, std::move(raw.vec()));
     if (!a) return E_OUTOFMEMORY;
     for (auto *p : a->items()) refs.give(p);
-    if (!tt_poke(out, static_cast<ID3DRMArray *>(a))) { a->Release(); return E_INVALIDARG; }
+    if (!d3drm_poke(out, static_cast<ID3DRMArray *>(a))) { a->Release(); return E_INVALIDARG; }
     return D3DRM_OK_;
 }
 
@@ -788,10 +791,10 @@ public:
             refs.hold(e.visual, d3drm_rel_unk);
             vis_out = e.visual;
         }
-        if (pick_desc && !tt_poke_copy(pick_desc, &e.desc, dsz)) return E_INVALIDARG;
-        if (visual && vis_out && !tt_poke(visual, vis_out)) return E_INVALIDARG;
-        if (frame_array && farr && !tt_poke(frame_array, farr)) {
-            if (visual && vis_out) (void)tt_poke(visual, (tt::IUnknown *)nullptr);
+        if (pick_desc && !tt_probe_poke_copy(pick_desc, &e.desc, dsz)) return E_INVALIDARG;
+        if (visual && vis_out && !d3drm_poke(visual, vis_out)) return E_INVALIDARG;
+        if (frame_array && farr && !d3drm_poke(frame_array, farr)) {
+            if (visual && vis_out) (void)d3drm_poke(visual, (tt::IUnknown *)nullptr);
             return E_INVALIDARG;
         }
         if (vis_out) refs.give(vis_out);
@@ -991,7 +994,7 @@ public:
         ComBoxPin<tt::IUnknown> cur;
         { tt::ScopedLock l(st_.mu); cur.set(enable_frame_.share()); }
         if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -1160,7 +1163,7 @@ public:
             { tt::ScopedLock l(t->st_.mu); cur.set(t->surface_.share()); }
             if (!cur) return D3DRMERR_NOTFOUND_;
             if (!tt::com_addref_safe(cur->ptr)) return E_POINTER;
-            if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return D3DRMERR_BADVALUE_; }
+            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return D3DRMERR_BADVALUE_; }
             return D3DRM_OK_;
         }
         HRESULT WINAPI SetCacheOptions(LONG imp, DWORD fl) override { tt::ScopedLock l(t->st_.mu); t->cache_imp_ = imp; t->cache_flags_ = fl; return D3DRM_OK_; }
@@ -1400,11 +1403,11 @@ public:
         if (!name || !type) return D3DRMERR_BADVALUE_;
         if ((uintptr_t)name >= 0x10000u) {
             size_t n = 0;
-            if (!tt_peek_len(name, &n) || n == 0) return D3DRMERR_BADVALUE_;
+            if (!d3drm_peek_len(name, &n) || n == 0) return D3DRMERR_BADVALUE_;
         }
         if ((uintptr_t)type >= 0x10000u) {
             size_t n = 0;
-            if (!tt_peek_len(type, &n) || n == 0) return D3DRMERR_BADVALUE_;
+            if (!d3drm_peek_len(type, &n) || n == 0) return D3DRMERR_BADVALUE_;
         }
         static void *s_fr = nullptr, *s_lr = nullptr, *s_lk = nullptr, *s_sz = nullptr;
         auto pFr = (HANDLE (WINAPI *)(HANDLE, const char *, const char *))tt_cached_builtin(&s_fr, "kernel32", "FindResourceA");
@@ -1426,7 +1429,7 @@ public:
     HRESULT init_file(const char *fn, bool from_load_tex)
     {
         size_t slen = 0;
-        if (!fn || !tt_peek_len(fn, &slen) || slen == 0)
+        if (!fn || !d3drm_peek_len(fn, &slen) || slen == 0)
             return from_load_tex ? D3DRMERR_FILENOTFOUND_ : D3DRMERR_BADOBJECT_;
         tt::IUnknown *rm_i1 = grab_creator_i1();
         {
@@ -1715,7 +1718,7 @@ public:
         ComBoxPin<tt::IUnknown> cur;
         { tt::ScopedLock l(st_.mu); cur.set(tex_.share()); }
         if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -1726,7 +1729,7 @@ public:
         ComBoxPin<tt::IUnknown> cur;
         { tt::ScopedLock l(st_.mu); cur.set(mat_.share()); }
         if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -2046,7 +2049,7 @@ public:
             cur.set(groups_[(size_t)id].mat.share());
         }
         if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -2061,7 +2064,7 @@ public:
             cur.set(groups_[(size_t)id].tex.share());
         }
         if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -2107,7 +2110,7 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
     }
     if (mode == D3DRMLOAD_FROMFILE_) {
         size_t slen = 0;
-        if (!source || !tt_peek_len((const char *)source, &slen) || slen == 0)
+        if (!source || !d3drm_peek_len((const char *)source, &slen) || slen == 0)
             return E_INVALIDARG;
         tt::TryBuf pbuf;
         if (!pbuf.append(source, slen) || !pbuf.append("", 1)) return E_OUTOFMEMORY;
@@ -3397,7 +3400,7 @@ public:
             DWORD pos_rem = 0;
             if ((flags & D3DRMLOAD_BYNAME_) && obj_id) {
                 size_t n = 0;
-                if (!tt_peek_len((const char *)obj_id, &n)) {
+                if (!d3drm_peek_len((const char *)obj_id, &n)) {
                     roots_undo.end(); delete roots; self_undo.end(); release(); return E_INVALIDARG;
                 }
                 if ((n && !name_buf.append(obj_id, n)) || !name_buf.append("", 1)) {
@@ -3594,7 +3597,7 @@ public:
         HRESULT WINAPI Save(const char *fn, DWORD, D3DRMSAVEOPTIONS) override
         {
             size_t slen = 0;
-            if (!fn || !tt_peek_len(fn, &slen) || slen == 0) return D3DRMERR_BADVALUE_;
+            if (!fn || !d3drm_peek_len(fn, &slen) || slen == 0) return D3DRMERR_BADVALUE_;
             tt::TryBuf pbuf;
             if (!pbuf.append(fn, slen) || !pbuf.append("", 1)) return E_OUTOFMEMORY;
             TryVec<D3DVECTOR_> vs;
@@ -3782,7 +3785,7 @@ public:
                 cur.set(b->faces_[idx].share());
             }
             if (!tt::com_addref_safe(cur->ptr)) return E_POINTER;
-            if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
             return D3DRM_OK_;
         }
     } i2;
@@ -3906,7 +3909,7 @@ public:
         {
             if (!indices || !idx_first || !cnt) return E_INVALIDARG;
             DWORD first = 0, count = 0;
-            if (!tt_peek_copy(&first, idx_first, sizeof first) || !tt_peek_copy(&count, cnt, sizeof count))
+            if (!tt_probe_peek_copy(&first, idx_first, sizeof first) || !tt_probe_peek_copy(&count, cnt, sizeof count))
                 return E_INVALIDARG;
             if (count == 0) return D3DRM_OK_;
             size_t bytes = 0;
@@ -3915,7 +3918,7 @@ public:
             std::vector<DWORD> raw;
             if (!tt::try_vec_grow(raw, (size_t)count)) return E_OUTOFMEMORY;
             raw.resize((size_t)count);
-            if (!tt_peek_copy(raw.data(), indices, bytes)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(raw.data(), indices, bytes)) return E_INVALIDARG;
             size_t nfaces = 0;
             for (size_t pos = 0; pos < raw.size(); ) {
                 DWORD n = raw[pos++];
@@ -4727,7 +4730,7 @@ public:
             DWORD orig_pos = 0, pos_rem = 0;
             if ((flags & D3DRMLOAD_BYNAME_) && obj_id) {
                 size_t n = 0;
-                if (!tt_peek_len((const char *)obj_id, &n)) {
+                if (!d3drm_peek_len((const char *)obj_id, &n)) {
                     roots_undo.end(); delete roots; self_undo.end(); release(); return E_INVALIDARG;
                 }
                 if ((n && !name_buf.append(obj_id, n)) || !name_buf.append("", 1)) {
@@ -4822,7 +4825,7 @@ public:
             ComBoxPin<tt::IUnknown> cur;
             { tt::ScopedLock l(f->st_.mu); cur.set(f->tex_.share()); }
             if (cur && tt::com_addref_safe(cur->ptr)) {
-                if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+                if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
             }
             return D3DRM_OK_;
         }
@@ -4903,7 +4906,7 @@ public:
             ComBoxPin<tt::IUnknown> cur;
             { tt::ScopedLock l(f->st_.mu); cur.set(f->bg_depth_.share()); }
             if (cur && tt::com_addref_safe(cur->ptr)) {
-                if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+                if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
             }
             return D3DRM_OK_;
         }
@@ -4995,7 +4998,7 @@ public:
             ComBoxPin<tt::IUnknown> cur;
             { tt::ScopedLock l(f->st_.mu); cur.set(f->mat_.share()); }
             if (cur && tt::com_addref_safe(cur->ptr)) {
-                if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+                if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
             }
             return D3DRM_OK_;
         }
@@ -5059,13 +5062,13 @@ public:
             auto *arr = new (std::nothrow) D3DRMPickedArray(IID_IDirect3DRMPicked2Array_, true, std::move(hits.vec()));
             if (!arr) return E_OUTOFMEMORY;
             for (const auto &e : arr->entries()) { refs.give(e.frame); refs.give(e.visual); }
-            if (!tt_poke(out, static_cast<ID3DRMPickedArray *>(arr))) { arr->Release(); return D3DRMERR_BADVALUE_; }
+            if (!d3drm_poke(out, static_cast<ID3DRMPickedArray *>(arr))) { arr->Release(); return D3DRMERR_BADVALUE_; }
             return D3DRM_OK_;
         }
         HRESULT WINAPI Save(const char *fn, DWORD, D3DRMSAVEOPTIONS) override
         {
             size_t slen = 0;
-            if (!fn || !tt_peek_len(fn, &slen) || slen == 0) return D3DRMERR_BADVALUE_;
+            if (!fn || !d3drm_peek_len(fn, &slen) || slen == 0) return D3DRMERR_BADVALUE_;
             tt::TryBuf pbuf;
             if (!pbuf.append(fn, slen) || !pbuf.append("", 1)) return E_OUTOFMEMORY;
             D3DRMMATRIX4D_ m{};
@@ -5134,8 +5137,8 @@ public:
             DWORD k = (DWORD)snap.vec().size();
             if (vis) {
                 DWORD avail = 0;
-                if (!tt_peek_copy(&avail, cnt, 4)) return E_INVALIDARG;
-                if (avail < k) { (void)tt_poke(cnt, k); return D3DRMERR_BADVALUE_; }
+                if (!tt_probe_peek_copy(&avail, cnt, 4)) return E_INVALIDARG;
+                if (avail < k) { (void)d3drm_poke(cnt, k); return D3DRMERR_BADVALUE_; }
                 if (k && !tt_probe_write_array(vis, k, sizeof(void *))) return E_INVALIDARG;
                 if (k) memset(vis, 0, k * sizeof(void *));
                 tt::CallRefs refs;
@@ -5149,12 +5152,12 @@ public:
                     }
                 }
                 k = (DWORD)out_vis.vec().size();
-                if (!tt_poke(cnt, k)) return E_INVALIDARG;
-                if (k && !tt_poke_copy(vis, out_vis.vec().data(), k * sizeof(tt::IUnknown *))) return E_INVALIDARG;
+                if (!d3drm_poke(cnt, k)) return E_INVALIDARG;
+                if (k && !tt_probe_poke_copy(vis, out_vis.vec().data(), k * sizeof(tt::IUnknown *))) return E_INVALIDARG;
                 for (auto *p : out_vis.vec()) refs.give(p);
                 return D3DRM_OK_;
             }
-            if (!tt_poke(cnt, k)) return E_INVALIDARG;
+            if (!d3drm_poke(cnt, k)) return E_INVALIDARG;
             return D3DRM_OK_;
         }
         HRESULT WINAPI InverseTransform(D3DVECTOR_ *d, D3DVECTOR_ *s) override { return f->i2.InverseTransform(d, s); }
@@ -5262,7 +5265,7 @@ public:
             if (cur_tex && tt::com_addref_safe(cur_tex->ptr)) copy.lpD3DRMTex = cur_tex->ptr;
             else copy.lpD3DRMTex = nullptr;
             copy.dwSize = sizeof copy;
-            if (!tt_poke_copy(ov, &copy, sizeof copy)) {
+            if (!tt_probe_poke_copy(ov, &copy, sizeof copy)) {
                 if (copy.lpD3DRMTex) tt::com_release_safe(copy.lpD3DRMTex);
                 return E_INVALIDARG;
             }
@@ -5694,7 +5697,7 @@ class D3DRM_D3DDevice1 final {
         }
         if (!hit) return (HRESULT)0x88760304u;
         if (!tt::com_addref_safe(hit->ptr)) return E_POINTER;
-        if (!tt_poke(out, static_cast<void *>(hit->ptr))) { tt::com_release_safe(hit->ptr); return E_POINTER; }
+        if (!d3drm_poke(out, static_cast<void *>(hit->ptr))) { tt::com_release_safe(hit->ptr); return E_POINTER; }
         return S_OK;
     }
 
@@ -5716,7 +5719,7 @@ class D3DRM_D3DDevice1 final {
         { tt::ScopedLock l(mu_); cur.set(cur_vp_.share()); }
         if (!cur) return (HRESULT)0x88760307u; /* D3DERR_NOCURRENTVIEWPORT */
         if (!tt::com_addref_safe(cur->ptr)) return E_POINTER;
-        if (!tt_poke(out, static_cast<void *>(cur->ptr))) { tt::com_release_safe(cur->ptr); return E_POINTER; }
+        if (!d3drm_poke(out, static_cast<void *>(cur->ptr))) { tt::com_release_safe(cur->ptr); return E_POINTER; }
         return S_OK;
     }
 
@@ -5733,7 +5736,7 @@ class D3DRM_D3DDevice1 final {
                 h_undo.end();
                 h->drop();
                 if (SUCCEEDED(hr) && q) {
-                    if (!tt_poke(out, q)) { tt::com_release_safe((tt::IUnknown *)q); return E_POINTER; }
+                    if (!d3drm_poke(out, q)) { tt::com_release_safe((tt::IUnknown *)q); return E_POINTER; }
                     return S_OK;
                 }
             } else {
@@ -5752,7 +5755,7 @@ class D3DRM_D3DDevice1 final {
                 void *q = nullptr;
                 HRESULT hr = d3drm_qi_safe(dd, IID_IDirect3D1_, &q);
                 if (SUCCEEDED(hr) && q) {
-                    if (!tt_poke(out, q)) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); return E_POINTER; }
+                    if (!d3drm_poke(out, q)) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); return E_POINTER; }
                     return S_OK;
                 }
             }
@@ -5790,14 +5793,14 @@ public:
             void *q = nullptr;
             if (FAILED(d3drm_qi_safe(h->ptr, IID_DDSurf4_, &q)) || !q) {
                 if (!tt::com_addref_safe(h->ptr)) hr = E_POINTER;
-                else if (!tt_poke(out, h->ptr)) { tt::com_release_safe(h->ptr); hr = E_POINTER; }
-            } else if (!tt_poke(out, static_cast<tt::IUnknown *>(q))) {
+                else if (!d3drm_poke(out, h->ptr)) { tt::com_release_safe(h->ptr); hr = E_POINTER; }
+            } else if (!d3drm_poke(out, static_cast<tt::IUnknown *>(q))) {
                 tt::com_release_safe(static_cast<tt::IUnknown *>(q));
                 hr = E_POINTER;
             }
         } else {
             if (!tt::com_addref_safe(h->ptr)) hr = E_POINTER;
-            else if (!tt_poke(out, h->ptr)) { tt::com_release_safe(h->ptr); hr = E_POINTER; }
+            else if (!d3drm_poke(out, h->ptr)) { tt::com_release_safe(h->ptr); hr = E_POINTER; }
         }
         h_undo.end();
         h->drop();
@@ -6601,7 +6604,7 @@ public:
         }
         if (!hit) return (HRESULT)0x887602ECu;
         if (!tt::com_addref_safe(hit->ptr)) return E_POINTER;
-        if (!tt_poke(out, hit->ptr)) { tt::com_release_safe(hit->ptr); return E_POINTER; }
+        if (!d3drm_poke(out, hit->ptr)) { tt::com_release_safe(hit->ptr); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetViewport2(D3DVIEWPORT_ *vp) override
@@ -7149,7 +7152,7 @@ public:
         ComBoxPin<tt::IUnknown> cur;
         { tt::ScopedLock l(st_.mu); cur.set(device_.share()); }
         if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return D3DRMERR_BADVALUE_; }
+            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return D3DRMERR_BADVALUE_; }
         }
         return D3DRM_OK_;
     }
@@ -7162,14 +7165,14 @@ public:
         if (!cur) return D3DRM_OK_;
         void *q = nullptr;
         if (d3drm_qi_safe(cur->ptr, v3 ? IID_IDirect3DRMFrame3_ : IID_IDirect3DRMFrame_, &q) == D3DRM_OK_ && q) {
-            if (!tt_poke(out, static_cast<tt::IUnknown *>(q))) {
+            if (!d3drm_poke(out, static_cast<tt::IUnknown *>(q))) {
                 tt::com_release_safe(static_cast<tt::IUnknown *>(q));
                 return D3DRMERR_BADVALUE_;
             }
             return D3DRM_OK_;
         }
         if (tt::com_addref_safe(cur->ptr)) {
-            if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return D3DRMERR_BADVALUE_; }
+            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return D3DRMERR_BADVALUE_; }
         }
         return D3DRM_OK_;
     }
@@ -7563,7 +7566,7 @@ public:
         ComBoxPin<tt::IUnknown> cur;
         { tt::ScopedLock l(st_.mu); cur.set(frame_.share()); }
         if (cur && tt::com_addref_safe(cur->ptr)) {
-            if (!tt_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
+            if (!d3drm_poke(out, cur->ptr)) { tt::com_release_safe(cur->ptr); return E_INVALIDARG; }
         }
         return D3DRM_OK_;
     }
@@ -7786,7 +7789,7 @@ public:
         { tt::ScopedLock l(st_.mu); v.set(visual_.share()); }
         if (v && v->ptr) {
             if (!tt::com_addref_safe(v->ptr)) return E_POINTER;
-            if (!tt_poke(out, v->ptr)) { tt::com_release_safe(v->ptr); return E_POINTER; }
+            if (!d3drm_poke(out, v->ptr)) { tt::com_release_safe(v->ptr); return E_POINTER; }
         }
         return D3DRM_OK_;
     }
@@ -7807,7 +7810,7 @@ public:
         { tt::ScopedLock l(st_.mu); lt.set(light_.share()); }
         if (lt && lt->ptr) {
             if (!tt::com_addref_safe(lt->ptr)) return E_POINTER;
-            if (!tt_poke(out, lt->ptr)) { tt::com_release_safe(lt->ptr); return E_POINTER; }
+            if (!d3drm_poke(out, lt->ptr)) { tt::com_release_safe(lt->ptr); return E_POINTER; }
         }
         return D3DRM_OK_;
     }
@@ -8489,7 +8492,7 @@ public:
         attach_texture(t);
         HRESULT hr = t->init_surface(surf);
         if (hr != D3DRM_OK_) return hr;
-        if (!tt_poke(out, v3 ? (void *)&t->i3 : (void *)&t->i2)) return D3DRMERR_BADVALUE_;
+        if (!d3drm_poke(out, v3 ? (void *)&t->i3 : (void *)&t->i2)) return D3DRMERR_BADVALUE_;
         refs.give(t);
         return D3DRM_OK_;
     }
@@ -8563,20 +8566,20 @@ public:
     {
         if (!p) { tt::ScopedLock l(mu_); search_path_.clear(); return D3DRM_OK_; }
         size_t n = 0;
-        if (!tt_peek_len(p, &n)) return E_INVALIDARG;
+        if (!d3drm_peek_len(p, &n)) return E_INVALIDARG;
         std::string tmp;
         if (!tt_probe_try_resize_str(tmp, n)) return E_OUTOFMEMORY;
-        if (n && !tt_peek_copy(tmp.data(), p, n)) return E_INVALIDARG;
+        if (n && !tt_probe_peek_copy(tmp.data(), p, n)) return E_INVALIDARG;
         tt::ScopedLock l(mu_); search_path_.swap(tmp); return D3DRM_OK_;
     }
     HRESULT add_search_path(const char *p)
     {
         if (!p) return D3DRMERR_BADVALUE_;
         size_t n = 0;
-        if (!tt_peek_len(p, &n)) return E_INVALIDARG;
+        if (!d3drm_peek_len(p, &n)) return E_INVALIDARG;
         std::string tmp;
         if (!tt_probe_try_resize_str(tmp, n)) return E_OUTOFMEMORY;
-        if (n && !tt_peek_copy(tmp.data(), p, n)) return E_INVALIDARG;
+        if (n && !tt_probe_peek_copy(tmp.data(), p, n)) return E_INVALIDARG;
         tt::ScopedLock l(mu_);
         size_t sep = search_path_.empty() ? 0u : 1u, need = 0;
         if (!tt::checked_add(search_path_.size(), sep, &need) ||
@@ -8656,9 +8659,9 @@ public:
         GUID want_mb_guid = {}, want_fr_guid = {};
         for (DWORD i = 0; i < num_iids; i++) {
             GUID *gp = nullptr;
-            if (!tt_peek_copy(&gp, iids + i, sizeof gp) || !tt_probe_read_guid(gp)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&gp, iids + i, sizeof gp) || !tt_probe_read_guid(gp)) return E_INVALIDARG;
             GUID g = {};
-            if (!tt_peek_copy(&g, gp, sizeof g)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&g, gp, sizeof g)) return E_INVALIDARG;
             if (!has_mb && (tt_guid_eq(g, IID_IDirect3DRMMeshBuilder_) || tt_guid_eq(g, IID_IDirect3DRMMeshBuilder2_) || tt_guid_eq(g, IID_IDirect3DRMMeshBuilder3_))) {
                 want_mb_guid = g; has_mb = true;
             }
@@ -8765,7 +8768,7 @@ public:
             r->i1.AddRef();
             d->owner_ref_ = &r->i1;
             r->attach_device(d);
-            if (!tt_poke(out, (void *)&d->i3)) return D3DRMERR_BADVALUE_;
+            if (!d3drm_poke(out, (void *)&d->i3)) return D3DRMERR_BADVALUE_;
             refs.give(d);
             return D3DRM_OK_;
         }
@@ -8780,7 +8783,7 @@ public:
             HRESULT hr = d->i3.InitFromD3D(d3d, dev);
             if (hr != D3DRM_OK_) return hr;
             r->attach_device(d);
-            if (!tt_poke(out, (void *)&d->i3)) return E_INVALIDARG;
+            if (!d3drm_poke(out, (void *)&d->i3)) return E_INVALIDARG;
             refs.give(d);
             return D3DRM_OK_;
         }
@@ -8798,7 +8801,7 @@ public:
             AddRef();
             d->owner_ref_ = this;
             r->attach_device(d);
-            if (!tt_poke(out, (void *)&d->i3)) return D3DRMERR_BADVALUE_;
+            if (!d3drm_poke(out, (void *)&d->i3)) return D3DRMERR_BADVALUE_;
             refs.give(d);
             return D3DRM_OK_;
         }

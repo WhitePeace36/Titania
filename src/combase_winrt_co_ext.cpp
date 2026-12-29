@@ -142,7 +142,7 @@ struct hstr_hdr_ {
 };
 static_assert(offsetof(hstr_hdr_, buf) == 16 && sizeof(hstr_hdr_) == (TT_64 ? 24 : 20), "HSTRING header layout");
 
-inline bool probe_hstring(HSTRING h, const WCHAR **out_buf, uint32_t *out_len)
+static bool probe_hstring(HSTRING h, const WCHAR **out_buf, uint32_t *out_len)
 {
     if (out_buf) *out_buf = nullptr;
     if (out_len) *out_len = 0;
@@ -589,7 +589,7 @@ struct AggStdMarshalInner final : tt::IUnknown {
             pin.hold(static_cast<tt::IUnknown *>(this));
             void *res = static_cast<void *>(&marshal_iface);
             { tt::AppCall app; out_unk->AddRef(); }
-            if (!tt_poke(out, res)) {
+            if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
                 tt_com_safe_release(out_unk);
                 return E_POINTER;
             }

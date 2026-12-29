@@ -880,20 +880,20 @@ class AxPluginSite final : public IOleClientSite_ax {
             RECT r{};
             { tt::ScopedLock l(s_->mu_); r = s_->pos_rect_; }
             bool ok = true;
-            if (ppFrame) { void *fp = frame; if (!tt_poke(ppFrame, fp)) ok = false; }
-            if (ok && ppDoc) { void *dp = doc; if (!tt_poke(ppDoc, dp)) ok = false; }
-            if (ok && lprcPosRect && !tt_poke_copy(lprcPosRect, &r, sizeof r)) ok = false;
-            if (ok && lprcClipRect && !tt_poke_copy(lprcClipRect, &r, sizeof r)) ok = false;
+            if (ppFrame) { void *fp = frame; if (!tt_probe_poke_copy(ppFrame, &fp, sizeof(fp))) ok = false; }
+            if (ok && ppDoc) { void *dp = doc; if (!tt_probe_poke_copy(ppDoc, &dp, sizeof(dp))) ok = false; }
+            if (ok && lprcPosRect && !tt_probe_poke_copy(lprcPosRect, &r, sizeof r)) ok = false;
+            if (ok && lprcClipRect && !tt_probe_poke_copy(lprcClipRect, &r, sizeof r)) ok = false;
             if (ok && lpFrameInfo) {
                 OLEINPLACEFRAMEINFO_ax fi{};
                 fi.cb = sizeof(OLEINPLACEFRAMEINFO_ax);
                 fi.hwndFrame = h;
-                if (!tt_poke_copy(lpFrameInfo, &fi, sizeof fi)) ok = false;
+                if (!tt_probe_poke_copy(lpFrameInfo, &fi, sizeof fi)) ok = false;
             }
             if (!ok) {
                 void *z = nullptr;
-                if (ppFrame) (void)tt_poke(ppFrame, z);
-                if (ppDoc) (void)tt_poke(ppDoc, z);
+                if (ppFrame) (void)tt_probe_poke_copy(ppFrame, &z, sizeof(z));
+                if (ppDoc) (void)tt_probe_poke_copy(ppDoc, &z, sizeof(z));
                 if (frame) frame->Release();
                 if (doc) doc->Release();
                 return E_POINTER;
@@ -912,7 +912,7 @@ class AxPluginSite final : public IOleClientSite_ax {
         HRESULT WINAPI OnPosRectChange(const RECT *r) override
         {
             RECT tmp{};
-            if (r && tt_peek_copy(&tmp, r, sizeof(tmp))) {
+            if (r && tt_probe_peek_copy(&tmp, r, sizeof(tmp))) {
                 tt::ScopedLock l(s_->mu_);
                 s_->pos_rect_ = tmp;
             }
@@ -1784,7 +1784,8 @@ public:
 
     HRESULT get_object(IDispatch **p) override
     {
-        if (!p || !tt_poke(p, (IDispatch *)nullptr)) return E_POINTER;
+        IDispatch *z = nullptr;
+        if (!p || !tt_probe_poke_copy(p, &z, sizeof(z))) return E_POINTER;
         auto *ch = box_com();
         if (!ch) return E_OUTOFMEMORY;
         tt::CallRefs refs;
@@ -1795,7 +1796,7 @@ public:
         probe_disp_prop_on(disp, kDispidSecurityCtx);
         { tt::AppCall app; disp->AddRef(); }
         refs.hold(disp, [](void *x) { IDispatch *d = static_cast<IDispatch *>(x); ax_safe_release(d); });
-        if (!tt_poke(p, disp)) return E_POINTER;
+        if (!tt_probe_poke_copy(p, &disp, sizeof(disp))) return E_POINTER;
         refs.give(disp);
         return S_OK;
     }
@@ -1810,7 +1811,8 @@ public:
 
     HRESULT query_wrapped_iface(const GUID &iid, void **ppv, tt::IUnknown *outer_elem) override
     {
-        if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
+        void *z = nullptr;
+        if (!ppv || !tt_probe_poke_copy(ppv, &z, sizeof(z))) return E_POINTER;
         if (!outer_elem) return E_NOINTERFACE;
         auto *ch = box_com();
         if (!ch) return E_OUTOFMEMORY;
@@ -1837,7 +1839,8 @@ public:
         wrap->outer = outer_elem;
         wrap->refs = 1;
         outer_elem->AddRef();
-        if (!tt_poke(ppv, (void *)wrap)) {
+        void *w = wrap;
+        if (!tt_probe_poke_copy(ppv, &w, sizeof(w))) {
             outer_elem->Release();
             return E_POINTER;
         }
@@ -1848,7 +1851,8 @@ public:
 
     HRESULT forward_get_dispid(const std::u16string &name, DWORD grfdex, DISPID *out_id) override
     {
-        if (!out_id || !tt_poke(out_id, (DISPID)-1)) return E_POINTER;
+        DISPID neg1 = -1;
+        if (!out_id || !tt_probe_poke_copy(out_id, &neg1, sizeof(neg1))) return E_POINTER;
         if (name.empty()) return kDispEUnknown_ax;
         auto *ch = box_com();
         if (!ch) return E_OUTOFMEMORY;
@@ -1891,7 +1895,7 @@ public:
                 disp_map_.push_back(inner);
             }
         }
-        if (!tt_poke(out_id, mapped)) return E_POINTER;
+        if (!tt_probe_poke_copy(out_id, &mapped, sizeof(mapped))) return E_POINTER;
         return S_OK;
     }
 

@@ -90,6 +90,14 @@ namespace tt_p123_com {
 
 using tt::IUnknown;
 
+template <typename T> static inline bool p123_poke(T *dst, T v) { return tt_probe_poke_copy(dst, &v, sizeof(v)); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool p123_poke_copy_done(void *dst, const void *src, size_t n, size_t *done) { return tt_poke_copy(dst, src, n, done); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool p123_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool p123_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
+
 /* ================================================================== Constants & HRESULTs */
 
 static constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_  = (HRESULT)0x80040111;
@@ -462,7 +470,7 @@ static bool safe_read_wstr(const WCHAR *p, std::u16string *out, size_t max_chars
     out->clear();
     if (!p) return true;
     size_t len = 0;
-    if (!tt_peek_len(p, &len)) return false;
+    if (!p123_peek_wlen(p, &len)) return false;
     if (len > max_chars) return false;
     if (!len) return true;
     size_t bytes = 0;
@@ -474,7 +482,7 @@ static bool safe_read_wstr(const WCHAR *p, std::u16string *out, size_t max_chars
             !tt::try_alloc_probe(ab)) return false;
     }
     out->resize(len);
-    if (!tt_peek_copy(&(*out)[0], p, bytes)) { out->clear(); return false; }
+    if (!tt_probe_peek_copy(&(*out)[0], p, bytes)) { out->clear(); return false; }
     return true;
 }
 
@@ -585,18 +593,18 @@ static bool is_optional_missing(const VARIANT &v)
 static void write_out_bool(const VARIANT &arg, VARIANT_BOOL val)
 {
     if (arg.vt == (VT_BYREF | VT_BOOL)) {
-        if (arg.pboolVal) tt_poke_copy(arg.pboolVal, &val, sizeof(val));
+        if (arg.pboolVal) tt_probe_poke_copy(arg.pboolVal, &val, sizeof(val));
         return;
     }
     if (arg.vt == (VT_BYREF | VT_VARIANT)) {
         if (!arg.pvarVal || !tt_mem_writable(arg.pvarVal, sizeof(VARIANT))) return;
         VARIANT old{};
-        if (!tt_peek_copy(&old, arg.pvarVal, sizeof(old))) return;
+        if (!tt_probe_peek_copy(&old, arg.pvarVal, sizeof(old))) return;
         VARIANT nv;
         tt_VariantInit(&nv);
         nv.vt = VT_BOOL;
         nv.boolVal = val;
-        if (tt_poke_copy(arg.pvarVal, &nv, sizeof(nv)))
+        if (tt_probe_poke_copy(arg.pvarVal, &nv, sizeof(nv)))
             tt_VariantClear(&old);
     }
 }
@@ -1205,11 +1213,11 @@ public:
         }
         bool ok = true;
         size_t done = 0;
-        if (take > 0) ok = tt_poke_copy(rgVar, tmp->data(), take * sizeof(VARIANT), &done);
+        if (take > 0) ok = p123_poke_copy_done(rgVar, tmp->data(), take * sizeof(VARIANT), &done);
         ULONG fetched = (ULONG)take;
-        if (ok && pCeltFetched && !tt_poke(pCeltFetched, fetched)) ok = false;
+        if (ok && pCeltFetched && !p123_poke(pCeltFetched, fetched)) ok = false;
         if (!ok) {
-            if (done) tt_poke_zero(rgVar, done);
+            if (done) p123_poke_zero(rgVar, done);
             for (VARIANT &tv : *tmp) tt_VariantClear(&tv);
             tmp_undo.end();
             delete tmp;
@@ -2419,7 +2427,7 @@ public:
             out.bstrVal = alloc_bstr_u16(str_out);
             if (!out.bstrVal) return E_OUTOFMEMORY;
         }
-        if (!tt_poke_copy(value, &out, sizeof(VARIANT))) {
+        if (!tt_probe_poke_copy(value, &out, sizeof(VARIANT))) {
             tt_VariantClear(&out);
             return E_POINTER;
         }
@@ -3976,7 +3984,7 @@ class XmlDocumentObj final : public IXMLDocument_ {
             if (!held) return E_UNEXPECTED_;
             GuestRefPin held_pin(held);
             { tt::AppCall app; held->ptr_->AddRef(); }
-            if (!tt_poke(ppimkName, held->ptr_)) {
+            if (!p123_poke(ppimkName, held->ptr_)) {
                 tt::com_release_safe(held->ptr_);
                 return E_POINTER;
             }
@@ -4630,14 +4638,14 @@ public:
         }
         if (!tmp.empty()) {
             size_t done = 0;
-            if (!tt_poke_copy(rgVar, tmp.data(), tmp.size() * sizeof(VARIANT), &done)) {
-                if (done) tt_poke_zero(rgVar, done);
+            if (!p123_poke_copy_done(rgVar, tmp.data(), tmp.size() * sizeof(VARIANT), &done)) {
+                if (done) p123_poke_zero(rgVar, done);
                 for (VARIANT &tv : tmp) tt_VariantClear(&tv);
                 return E_POINTER;
             }
         }
         ULONG fetched = (ULONG)tmp.size();
-        if (pFetched) tt_poke(pFetched, fetched);
+        if (pFetched) p123_poke(pFetched, fetched);
         return (fetched == celt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -6028,7 +6036,7 @@ public:
             hr = tt_VariantCopy(&tmp, &bin_);
         }
         if (hr < 0) return hr;
-        if (!tt_poke_copy(value, &tmp, sizeof(VARIANT))) {
+        if (!tt_probe_poke_copy(value, &tmp, sizeof(VARIANT))) {
             tt_VariantClear(&tmp);
             return E_POINTER;
         }
@@ -7008,7 +7016,7 @@ class ADsNamespaceObj final : public IADsOpenDSObject_ {
                 tt_VariantInit(&out);
                 out.vt = VT_ARRAY | VT_VARIANT;
                 out.parray = sa;
-                if (!tt_poke_copy(pv, &out, sizeof(out))) {
+                if (!tt_probe_poke_copy(pv, &out, sizeof(out))) {
                     if (sa_destroy) sa_destroy(sa);
                     hr = E_POINTER;
                 }
@@ -7732,7 +7740,7 @@ public:
         *ppmkRelPath = nullptr;
         if (!pmkOther || !tt_probe_com_iface(pmkOther, 4, true)) return E_INVALIDARG;
         { tt::AppCall app; pmkOther->AddRef(); }
-        if (!tt_poke(ppmkRelPath, pmkOther)) { tt::com_release_safe(pmkOther); return E_POINTER; }
+        if (!p123_poke(ppmkRelPath, pmkOther)) { tt::com_release_safe(pmkOther); return E_POINTER; }
         return MK_S_HIM_;
     }
     HRESULT WINAPI GetDisplayName(IUnknown *, IMoniker_ *, WCHAR **ppszDisplayName) override
@@ -7844,7 +7852,7 @@ class StdOleLinkObj final : public IOleObject_ {
             if (!b) return MK_E_UNAVAILABLE_;
             GuestRefPin b_pin(b);
             { tt::AppCall app; b->ptr_->AddRef(); }
-            if (!tt_poke(ppmk, b->ptr_)) { tt::com_release_safe(b->ptr_); return E_POINTER; }
+            if (!p123_poke(ppmk, b->ptr_)) { tt::com_release_safe(b->ptr_); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI SetSourceDisplayName(const WCHAR *pszStatusText) override
@@ -7897,7 +7905,7 @@ class StdOleLinkObj final : public IOleObject_ {
                 mk_undo.end();
                 tt::com_release_safe(mk);
                 if (hr < 0) return hr;
-                if (!tt_poke(ppszDisplayName, dn)) {
+                if (!p123_poke(ppszDisplayName, dn)) {
                     if (dn) tt_CoTaskMemFree(dn);
                     return E_POINTER;
                 }
@@ -8030,7 +8038,7 @@ class StdOleLinkObj final : public IOleObject_ {
             if (!b) return E_FAIL;
             GuestRefPin b_pin(b);
             if (!tt::com_addref_safe(b->ptr_)) return E_FAIL;
-            if (!tt_poke(ppunk, b->ptr_)) { tt::com_release_safe(b->ptr_); return E_POINTER; }
+            if (!p123_poke(ppunk, b->ptr_)) { tt::com_release_safe(b->ptr_); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI UnbindSource() override
@@ -8400,7 +8408,7 @@ public:
         if (b) {
             GuestRefPin b_pin(b);
             { tt::AppCall app; b->ptr_->AddRef(); }
-            if (!tt_poke(pp, b->ptr_)) { tt::com_release_safe(b->ptr_); return E_POINTER; }
+            if (!p123_poke(pp, b->ptr_)) { tt::com_release_safe(b->ptr_); return E_POINTER; }
         }
         return S_OK;
     }
@@ -8697,7 +8705,7 @@ public:
             }
             if (was_closed) return (HRESULT)0x8000FFFFu;
             if (hit) {
-                if (!tt_poke(resid, best_res)) {
+                if (!p123_poke(resid, best_res)) {
                     bool destroy_now = false;
                     {
                         tt::ScopedLock lk(mu_);
@@ -8726,7 +8734,7 @@ public:
             if (destroy_now) {
                 { tt::AppCall app; drv->ptr_->DestroyResource(created); }
                 hr = (HRESULT)0x8000FFFFu;
-            } else if (!tt_poke(resid, created)) {
+            } else if (!p123_poke(resid, created)) {
                 {
                     tt::ScopedLock lk(mu_);
                     auto it = std::find(active_.begin(), active_.end(), created);
@@ -8901,7 +8909,7 @@ public:
         if (!drv_box) { { tt::AppCall app; driver->Release(); } return E_OUTOFMEMORY; }
         auto *h = new (std::nothrow) HolderObj(drv_box);
         if (!h) { drv_box->drop(); return E_OUTOFMEMORY; }
-        if (!tt_poke(dispenser, static_cast<IHolder_ *>(h))) { h->Release(); return E_POINTER; }
+        if (!p123_poke(dispenser, static_cast<IHolder_ *>(h))) { h->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetContext(DWORD_PTR *id, DWORD_PTR *transid) override
@@ -9204,7 +9212,7 @@ public:
         *ppmkRelPath = nullptr;
         if (!pmkOther || !tt_probe_com_iface(pmkOther, 4, true)) return E_INVALIDARG;
         { tt::AppCall app; pmkOther->AddRef(); }
-        if (!tt_poke(ppmkRelPath, pmkOther)) { tt::com_release_safe(pmkOther); return E_POINTER; }
+        if (!p123_poke(ppmkRelPath, pmkOther)) { tt::com_release_safe(pmkOther); return E_POINTER; }
         return MK_S_HIM_;
     }
     HRESULT WINAPI GetDisplayName(IUnknown *, IMoniker_ *, WCHAR **ppszDisplayName) override
@@ -9522,7 +9530,7 @@ public:
             HRESULT hr = CreatePropertyByPosition((INT)idx, &ex, &prop);
             if (hr >= 0 && p->cArgs == 2) {
                 VARIANT arg0{};
-                if (tt_peek_copy(&arg0, &p->rgvarg[0], sizeof(arg0))) {
+                if (tt_probe_peek_copy(&arg0, &p->rgvarg[0], sizeof(arg0))) {
                     tt::UnwindUndo prop_undo(prop, [](void *u) { if (u) static_cast<ISharedProperty_ *>(u)->Release(); });
                     write_out_bool(arg0, ex);
                     prop_undo.end();
@@ -9541,7 +9549,7 @@ public:
             tt_SysFreeString(b);
             if (hr >= 0 && p->cArgs == 2) {
                 VARIANT arg0{};
-                if (tt_peek_copy(&arg0, &p->rgvarg[0], sizeof(arg0))) {
+                if (tt_probe_peek_copy(&arg0, &p->rgvarg[0], sizeof(arg0))) {
                     tt::UnwindUndo prop_undo(prop, [](void *u) { if (u) static_cast<ISharedProperty_ *>(u)->Release(); });
                     write_out_bool(arg0, ex);
                     prop_undo.end();
@@ -9595,7 +9603,7 @@ public:
             }
         }
         if (exists && existed) *exists = VARIANT_TRUE;
-        if (!tt_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
+        if (!p123_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_PropertyByPosition(INT index, ISharedProperty_ **property) override
@@ -9610,7 +9618,7 @@ public:
             it->second->addref_internal();
             out = it->second;
         }
-        if (!tt_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
+        if (!p123_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI CreateProperty(BSTR name, VARIANT_BOOL *exists, ISharedProperty_ **property) override
@@ -9642,7 +9650,7 @@ public:
             }
         }
         if (exists && existed) *exists = VARIANT_TRUE;
-        if (!tt_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
+        if (!p123_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Property(BSTR name, ISharedProperty_ **property) override
@@ -9660,7 +9668,7 @@ public:
             it->second->addref_internal();
             out = it->second;
         }
-        if (!tt_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
+        if (!p123_poke(property, static_cast<ISharedProperty_ *>(out))) { out->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -9742,7 +9750,7 @@ public:
             tt_SysFreeString(b);
             if (hr >= 0 && p->cArgs == 4) {
                 VARIANT arg0{};
-                if (tt_peek_copy(&arg0, &p->rgvarg[0], sizeof(arg0))) {
+                if (tt_probe_peek_copy(&arg0, &p->rgvarg[0], sizeof(arg0))) {
                     tt::UnwindUndo grp_undo(g, [](void *u) { if (u) static_cast<ISharedPropertyGroup_ *>(u)->Release(); });
                     write_out_bool(arg0, ex);
                     grp_undo.end();
@@ -9803,7 +9811,7 @@ public:
             }
         }
         if (exists && existed) *exists = VARIANT_TRUE;
-        if (!tt_poke(group, static_cast<ISharedPropertyGroup_ *>(out))) { out->Release(); return E_POINTER; }
+        if (!p123_poke(group, static_cast<ISharedPropertyGroup_ *>(out))) { out->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Group(BSTR name, ISharedPropertyGroup_ **group) override
@@ -9822,7 +9830,7 @@ public:
             it->second->addref_internal();
             out = it->second;
         }
-        if (!tt_poke(group, static_cast<ISharedPropertyGroup_ *>(out))) { out->Release(); return E_POINTER; }
+        if (!p123_poke(group, static_cast<ISharedPropertyGroup_ *>(out))) { out->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get__NewEnum(IUnknown **retval) override
@@ -9839,7 +9847,7 @@ public:
             for (const auto &kv : m) names.push_back(kv.first);
         }
         for (const auto &nm : names) en->push_bstr(nm);
-        if (!tt_poke(retval, static_cast<IUnknown *>(en))) { en->Release(); return E_POINTER; }
+        if (!p123_poke(retval, static_cast<IUnknown *>(en))) { en->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -10166,7 +10174,7 @@ public:
         if (b) {
             GuestRefPin b_pin(b);
             { tt::AppCall app; b->ptr_->AddRef(); }
-            if (!tt_poke(pp, b->ptr_)) { tt::com_release_safe(b->ptr_); return E_POINTER; }
+            if (!p123_poke(pp, b->ptr_)) { tt::com_release_safe(b->ptr_); return E_POINTER; }
         }
         return S_OK;
     }
