@@ -10,6 +10,7 @@
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/keep_errno.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #include "util/guid.h"
@@ -294,19 +295,62 @@ static XmlNode *msg_header_root(WS_MESSAGE *m) {
     return nullptr;
 }
 
+static inline bool ws_peek_raw(void *dst, const void *src, size_t n) {
+    return n == 0 || (src && tt_peek_copy(dst, src, n));
+}
+static inline bool ws_poke_raw(void *dst, const void *src, size_t n) {
+    return n == 0 || (dst && tt_mem_writable(dst, n) && tt_poke_copy(dst, src, n));
+}
+static HRESULT ws_take_u16(const WS_STRING &s, std::u16string &out) {
+    out.clear();
+    if (s.length == 0) return S_OK;
+    size_t bytes = 0;
+    if (!s.chars || !tt::checked_mul((size_t)s.length, sizeof(WCHAR), &bytes))
+        return E_INVALIDARG;
+    if (!tt::try_str_reset_resize(out, s.length)) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(out.data(), s.chars, bytes)) {
+        tt_wipe(out);
+        out.clear();
+        return E_INVALIDARG;
+    }
+    return S_OK;
+}
+static HRESULT ws_take_xml_bytes(const WS_XML_STRING &s, std::string &out) {
+    out.clear();
+    if (s.length == 0) return S_OK;
+    if (!s.bytes) return E_INVALIDARG;
+    if (!tt::try_str_reset_resize(out, s.length)) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(out.data(), s.bytes, s.length)) {
+        out.clear();
+        return E_INVALIDARG;
+    }
+    return S_OK;
+}
+static bool ws_copy_mapped_headers(const std::vector<MappedHeaderEntry> &src, std::vector<MappedHeaderEntry> &dst) {
+    dst.clear();
+    if (!tt::try_vec_grow(dst, src.size())) return false;
+    for (const auto &e : src) {
+        MappedHeaderEntry cp;
+        if (!tt::try_str_reserve(cp.name, e.name.size()) || !tt::try_str_reserve(cp.value, e.value.size()))
+            return false;
+        cp.name = e.name;
+        cp.value = e.value;
+        dst.push_back(std::move(cp));
+    }
+    return true;
+}
+
 static HRESULT apply_message_properties(WS_MESSAGE *m, const WS_MESSAGE_PROPERTY *props, ULONG count) {
-    if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
+    if (count > 0 && (!props || !probe_read_t(props, count))) return E_INVALIDARG;
     for (ULONG i = 0; i < count; ++i) {
-        const auto p = props[i];
-        if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
+        WS_MESSAGE_PROPERTY p{};
+        if (!ws_take(props + i, &p) || !p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
         switch (p.id) {
             case WS_MESSAGE_PROPERTY_MAX_PROCESSED_HEADERS:
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&m->maxProcessedHeaders, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&m->maxProcessedHeaders, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_MESSAGE_PROPERTY_IS_FAULT:
-                if (p.valueSize != sizeof(BOOL)) return E_INVALIDARG;
-                memcpy(&m->isFault, p.value, sizeof(BOOL));
+                if (p.valueSize != sizeof(BOOL) || !ws_peek_raw(&m->isFault, p.value, sizeof(BOOL))) return E_INVALIDARG;
                 break;
             case WS_MESSAGE_PROPERTY_HEAP_PROPERTIES:
             case WS_MESSAGE_PROPERTY_XML_READER_PROPERTIES:
@@ -323,8 +367,7 @@ HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
                                WS_ADDRESSING_VERSION addressingVersion,
                                const WS_MESSAGE_PROPERTY *properties, ULONG propertyCount,
                                WS_MESSAGE **message, WS_ERROR *error) {
-    if (!probe_write_t(message)) return E_INVALIDARG;
-    *message = nullptr;
+    if (!probe_write_t(message) || !tt_poke(message, (WS_MESSAGE *)nullptr)) return E_INVALIDARG;
     if (envelopeVersion < WS_ENVELOPE_VERSION_SOAP_1_1 || envelopeVersion > WS_ENVELOPE_VERSION_NONE)
         return E_INVALIDARG;
     if (addressingVersion < WS_ADDRESSING_VERSION_0_9 || addressingVersion > WS_ADDRESSING_VERSION_TRANSPORT)
@@ -341,7 +384,11 @@ HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
     hr = WsCreateHeap(m->heapMaxSize, 0, nullptr, 0, &m->heap, error);
     if (FAILED(hr)) { delete m; return hr; }
     ws_obj_register(m, MAGIC_MSG);
-    *message = m;
+    if (!tt_poke(message, m)) {
+        ws_obj_unregister(m, MAGIC_MSG);
+        delete m;
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -400,60 +447,44 @@ HRESULT WINAPI WsGetMessageProperty(WS_MESSAGE *message, WS_MESSAGE_PROPERTY_ID 
     MessageUse use;
     if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     if (!value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    auto put = [&](const void *src, ULONG sz) -> HRESULT {
+        if (valueSize != sz) return E_INVALIDARG;
+        return ws_poke_raw(value, src, sz) ? S_OK : E_INVALIDARG;
+    };
     switch (id) {
         case WS_MESSAGE_PROPERTY_STATE:
-            if (valueSize != sizeof(WS_MESSAGE_STATE)) return E_INVALIDARG;
-            memcpy(value, &message->state, sizeof(WS_MESSAGE_STATE));
-            return S_OK;
+            return put(&message->state, sizeof(WS_MESSAGE_STATE));
         case WS_MESSAGE_PROPERTY_HEAP:
-            if (valueSize != sizeof(WS_HEAP *)) return E_INVALIDARG;
-            memcpy(value, &message->heap, sizeof(WS_HEAP *));
-            return S_OK;
+            return put(&message->heap, sizeof(WS_HEAP *));
         case WS_MESSAGE_PROPERTY_ENVELOPE_VERSION:
-            if (valueSize != sizeof(WS_ENVELOPE_VERSION)) return E_INVALIDARG;
-            memcpy(value, &message->envelopeVersion, sizeof(WS_ENVELOPE_VERSION));
-            return S_OK;
+            return put(&message->envelopeVersion, sizeof(WS_ENVELOPE_VERSION));
         case WS_MESSAGE_PROPERTY_ADDRESSING_VERSION:
-            if (valueSize != sizeof(WS_ADDRESSING_VERSION)) return E_INVALIDARG;
-            memcpy(value, &message->addressingVersion, sizeof(WS_ADDRESSING_VERSION));
-            return S_OK;
+            return put(&message->addressingVersion, sizeof(WS_ADDRESSING_VERSION));
         case WS_MESSAGE_PROPERTY_HEADER_BUFFER:
             if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
             if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
             msg_ensure_header_buffer(message, error);
-            memcpy(value, &message->headerBuffer, sizeof(WS_XML_BUFFER *));
-            return S_OK;
+            return put(&message->headerBuffer, sizeof(WS_XML_BUFFER *));
         case WS_MESSAGE_PROPERTY_BODY_READER:
             if (valueSize != sizeof(WS_XML_READER *)) return E_INVALIDARG;
             if (message->state != WS_MESSAGE_STATE_READING) return WS_E_INVALID_OPERATION;
-            memcpy(value, &message->bodyReader, sizeof(WS_XML_READER *));
-            return S_OK;
+            return put(&message->bodyReader, sizeof(WS_XML_READER *));
         case WS_MESSAGE_PROPERTY_BODY_WRITER:
             if (valueSize != sizeof(WS_XML_WRITER *)) return E_INVALIDARG;
             if (message->state != WS_MESSAGE_STATE_WRITING) return WS_E_INVALID_OPERATION;
-            memcpy(value, &message->bodyWriter, sizeof(WS_XML_WRITER *));
-            return S_OK;
+            return put(&message->bodyWriter, sizeof(WS_XML_WRITER *));
         case WS_MESSAGE_PROPERTY_IS_ADDRESSED:
             if (valueSize != sizeof(BOOL)) return E_INVALIDARG;
             if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
-            memcpy(value, &message->isAddressed, sizeof(BOOL));
-            return S_OK;
+            return put(&message->isAddressed, sizeof(BOOL));
         case WS_MESSAGE_PROPERTY_IS_FAULT:
-            if (valueSize != sizeof(BOOL)) return E_INVALIDARG;
-            memcpy(value, &message->isFault, sizeof(BOOL));
-            return S_OK;
+            return put(&message->isFault, sizeof(BOOL));
         case WS_MESSAGE_PROPERTY_MAX_PROCESSED_HEADERS:
-            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            memcpy(value, &message->maxProcessedHeaders, sizeof(ULONG));
-            return S_OK;
+            return put(&message->maxProcessedHeaders, sizeof(ULONG));
         case WS_MESSAGE_PROPERTY_PROTECTION_LEVEL:
-            if (valueSize != sizeof(WS_PROTECTION_LEVEL)) return E_INVALIDARG;
-            memcpy(value, &message->protectionLevel, sizeof(WS_PROTECTION_LEVEL));
-            return S_OK;
+            return put(&message->protectionLevel, sizeof(WS_PROTECTION_LEVEL));
         case WS_MESSAGE_PROPERTY_SECURITY_CONTEXT:
-            if (valueSize != sizeof(WS_SECURITY_CONTEXT *)) return E_INVALIDARG;
-            memcpy(value, &message->securityContext, sizeof(WS_SECURITY_CONTEXT *));
-            return S_OK;
+            return put(&message->securityContext, sizeof(WS_SECURITY_CONTEXT *));
         default:
             return E_INVALIDARG;
     }
@@ -466,12 +497,10 @@ HRESULT WINAPI WsSetMessageProperty(WS_MESSAGE *message, WS_MESSAGE_PROPERTY_ID 
     if (!value || !probe_read(value, valueSize)) return E_INVALIDARG;
     switch (id) {
         case WS_MESSAGE_PROPERTY_IS_FAULT:
-            if (valueSize != sizeof(BOOL)) return E_INVALIDARG;
-            memcpy(&message->isFault, value, sizeof(BOOL));
+            if (valueSize != sizeof(BOOL) || !ws_peek_raw(&message->isFault, value, sizeof(BOOL))) return E_INVALIDARG;
             return S_OK;
         case WS_MESSAGE_PROPERTY_MAX_PROCESSED_HEADERS:
-            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            memcpy(&message->maxProcessedHeaders, value, sizeof(ULONG));
+            if (valueSize != sizeof(ULONG) || !ws_peek_raw(&message->maxProcessedHeaders, value, sizeof(ULONG))) return E_INVALIDARG;
             return S_OK;
         case WS_MESSAGE_PROPERTY_STATE:
         case WS_MESSAGE_PROPERTY_HEAP:
@@ -536,26 +565,33 @@ HRESULT WINAPI WsSetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
             std::string valStr;
             if (valueType == WS_XML_STRING_TYPE) {
                 const auto *xs = (const WS_XML_STRING *)value;
-                WS_XML_STRING xsCopy;
+                WS_XML_STRING xsCopy{};
                 if (valueSize != sizeof(WS_XML_STRING) || !take_xml_string(xs, xsCopy)) return E_INVALIDARG;
-                if (xs->bytes && xs->length > 0) valStr.assign((const char *)xs->bytes, xs->length);
+                HRESULT chr = ws_take_xml_bytes(xsCopy, valStr);
+                if (FAILED(chr)) return chr;
             } else if (valueType == WS_STRING_TYPE) {
-                WS_STRING ws;
-                if (valueSize != sizeof(WS_STRING) || !ws_take((const WS_STRING *)value, &ws) || !probe_ws_string(&ws))
+                WS_STRING ws{};
+                std::u16string tmp;
+                if (valueSize != sizeof(WS_STRING) || !ws_take((const WS_STRING *)value, &ws))
                     return E_INVALIDARG;
-                if (ws.chars && ws.length > 0) valStr = utf16_to_utf8(ws.chars, ws.length);
+                HRESULT chr = ws_take_u16(ws, tmp);
+                if (FAILED(chr)) return chr;
+                if (!tmp.empty()) valStr = utf16_to_utf8((const WCHAR *)tmp.data(), tmp.size());
             } else if (valueType == WS_WSZ_TYPE) {
-                if (!value || valueSize != sizeof(WCHAR *) || !probe_read(value, sizeof(WCHAR *)))
-                    return E_INVALIDARG;
                 const WCHAR *wsz = nullptr;
-                memcpy(&wsz, value, sizeof(wsz));
+                if (!value || valueSize != sizeof(WCHAR *) || !ws_peek_raw(&wsz, value, sizeof(wsz)))
+                    return E_INVALIDARG;
                 if (!wsz) {
                     if (writeOption == WS_WRITE_REQUIRED_POINTER || writeOption == WS_WRITE_REQUIRED_VALUE)
                         return E_INVALIDARG;
                 } else {
                     size_t wlen = 0;
                     if (!tt_safe_cwcsnlen(wsz, 1u << 20, &wlen)) return E_INVALIDARG;
-                    valStr = utf16_to_utf8(wsz, (ULONG)wlen);
+                    std::u16string tmp;
+                    WS_STRING ws{ (ULONG)wlen, (WCHAR *)wsz };
+                    HRESULT chr = ws_take_u16(ws, tmp);
+                    if (FAILED(chr)) return chr;
+                    if (!tmp.empty()) valStr = utf16_to_utf8((const WCHAR *)tmp.data(), tmp.size());
                 }
             } else {
                 return E_INVALIDARG;
@@ -662,8 +698,8 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
         if (!src || src->empty()) {
             if (readOption == WS_READ_OPTIONAL_POINTER) {
                 if (!value || valueSize != sizeof(void *) || !probe_write(value, valueSize)) return E_INVALIDARG;
-                void *np = nullptr; memcpy(value, &np, sizeof(void *));
-                return S_OK;
+                void *np = nullptr;
+                return ws_poke_raw(value, &np, sizeof(void *)) ? S_OK : E_INVALIDARG;
             }
             return WS_E_INVALID_FORMAT;
         }
@@ -679,11 +715,9 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
                 void *p = heap_alloc_zero(targetHeap, sizeof(xs));
                 if (!p) return WS_E_QUOTA_EXCEEDED;
                 memcpy(p, &xs, sizeof(xs));
-                memcpy(value, &p, sizeof(void *));
-            } else {
-                memcpy(value, &xs, sizeof(xs));
+                return ws_poke_raw(value, &p, sizeof(void *)) ? S_OK : E_INVALIDARG;
             }
-            return S_OK;
+            return ws_poke_raw(value, &xs, sizeof(xs)) ? S_OK : E_INVALIDARG;
         }
         if (valueType == WS_STRING_TYPE) {
             bool isPtr = (readOption == WS_READ_REQUIRED_POINTER || readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER);
@@ -697,19 +731,16 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
                 void *p = heap_alloc_zero(targetHeap, sizeof(ws));
                 if (!p) return WS_E_QUOTA_EXCEEDED;
                 memcpy(p, &ws, sizeof(ws));
-                memcpy(value, &p, sizeof(void *));
-            } else {
-                memcpy(value, &ws, sizeof(ws));
+                return ws_poke_raw(value, &p, sizeof(void *)) ? S_OK : E_INVALIDARG;
             }
-            return S_OK;
+            return ws_poke_raw(value, &ws, sizeof(ws)) ? S_OK : E_INVALIDARG;
         }
         if (valueType == WS_WSZ_TYPE) {
             if (valueSize != sizeof(WCHAR *)) return E_INVALIDARG;
             std::u16string u16 = utf8_to_utf16(src->data(), src->size());
             WCHAR *p = heap_dup_wstr(targetHeap, (const WCHAR *)u16.data(), (ULONG)u16.size(), true);
             if (!p) return WS_E_QUOTA_EXCEEDED;
-            memcpy(value, &p, sizeof(p));
-            return S_OK;
+            return ws_poke_raw(value, &p, sizeof(p)) ? S_OK : E_INVALIDARG;
         }
         return E_INVALIDARG;
     }
@@ -722,8 +753,8 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
     if (matches.empty()) {
         if (readOption == WS_READ_OPTIONAL_POINTER) {
             if (!value || valueSize != sizeof(void *) || !probe_write(value, valueSize)) return E_INVALIDARG;
-            void *np = nullptr; memcpy(value, &np, sizeof(void *));
-            return S_OK;
+            void *np = nullptr;
+            return ws_poke_raw(value, &np, sizeof(void *)) ? S_OK : E_INVALIDARG;
         }
         return WS_E_INVALID_FORMAT;
     }
@@ -849,8 +880,9 @@ HRESULT WINAPI WsGetCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
     if (headerIndex >= matches.size()) {
         if (readOption == WS_READ_OPTIONAL_POINTER) {
             if (valueSize != sizeof(void *)) return E_INVALIDARG;
-            void *np = nullptr; memcpy(value, &np, sizeof(void *));
-            if (headerAttributes) *headerAttributes = 0;
+            void *np = nullptr;
+            if (!ws_poke_raw(value, &np, sizeof(void *))) return E_INVALIDARG;
+            if (headerAttributes && !tt_poke(headerAttributes, (ULONG)0)) return E_INVALIDARG;
             return S_OK;
         }
         return WS_E_INVALID_FORMAT;
@@ -930,7 +962,8 @@ HRESULT WINAPI WsAddMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *heade
     WsFreeWriter(w);
     if (FAILED(hr)) return hr;
 
-    std::string nameStr(headerName->bytes ? (const char *)headerName->bytes : "", headerName->length);
+    std::string nameStr;
+    if (HRESULT nhr = ws_take_xml_bytes(nameCopy, nameStr); FAILED(nhr)) return nhr;
     message->mappedHeaders.push_back({ std::move(nameStr), std::move(valStr) });
     return S_OK;
 }
@@ -944,7 +977,8 @@ HRESULT WINAPI WsGetMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *heade
     WS_XML_STRING nameCopy;
     if (!take_xml_string(headerName, nameCopy) || !value || !probe_write(value, valueSize))
         return E_INVALIDARG;
-    std::string target(headerName->bytes ? (const char *)headerName->bytes : "", headerName->length);
+    std::string target;
+    if (HRESULT thr = ws_take_xml_bytes(nameCopy, target); FAILED(thr)) return thr;
     std::vector<const MappedHeaderEntry *> matches;
     for (const auto &e : message->mappedHeaders) {
         if (e.name.size() == target.size() && strncasecmp(e.name.c_str(), target.c_str(), target.size()) == 0)
@@ -954,8 +988,8 @@ HRESULT WINAPI WsGetMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *heade
     if (headerIndex >= matches.size()) {
         if (readOption == WS_READ_OPTIONAL_POINTER) {
             if (valueSize != sizeof(void *)) return E_INVALIDARG;
-            void *np = nullptr; memcpy(value, &np, sizeof(void *));
-            return S_OK;
+            void *np = nullptr;
+            return ws_poke_raw(value, &np, sizeof(void *)) ? S_OK : E_INVALIDARG;
         }
         return WS_E_INVALID_FORMAT;
     }
@@ -981,7 +1015,8 @@ HRESULT WINAPI WsRemoveMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *he
     WS_XML_STRING nameCopy;
     if (!take_xml_string(headerName, nameCopy)) return E_INVALIDARG;
     if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
-    std::string target(headerName->bytes ? (const char *)headerName->bytes : "", headerName->length);
+    std::string target;
+    if (HRESULT thr = ws_take_xml_bytes(nameCopy, target); FAILED(thr)) return thr;
     message->mappedHeaders.erase(
         std::remove_if(message->mappedHeaders.begin(), message->mappedHeaders.end(),
                        [&](const MappedHeaderEntry &e) {
@@ -999,9 +1034,9 @@ HRESULT WINAPI WsGetHeaderAttributes(WS_MESSAGE *message, WS_XML_READER *reader,
     if (!reader) return E_INVALIDARG;
     ReaderRef rref(reader);
     if (!rref || !probe_write_t(headerAttributes)) return E_INVALIDARG;
-    *headerAttributes = 0;
+    ULONG attrs = 0;
     const char *sNs = envelope_ns(message->envelopeVersion);
-    if (!sNs[0]) return S_OK;
+    if (!sNs[0]) return tt_poke(headerAttributes, attrs) ? S_OK : E_INVALIDARG;
 
     WS_XML_STRING sNsWs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
     static const BYTE kMu[] = "mustUnderstand", kRelay[] = "relay";
@@ -1013,7 +1048,7 @@ HRESULT WINAPI WsGetHeaderAttributes(WS_MESSAGE *message, WS_XML_READER *reader,
         if (SUCCEEDED(WsReadStartAttribute(reader, idx, nullptr))) {
             BOOL v = FALSE;
             if (SUCCEEDED(WsReadValue(reader, WS_BOOL_VALUE_TYPE, &v, sizeof(v), nullptr)) && v)
-                *headerAttributes |= WS_MUST_UNDERSTAND_HEADER_ATTRIBUTE;
+                attrs |= WS_MUST_UNDERSTAND_HEADER_ATTRIBUTE;
             WsReadEndAttribute(reader, nullptr);
         }
     }
@@ -1021,22 +1056,23 @@ HRESULT WINAPI WsGetHeaderAttributes(WS_MESSAGE *message, WS_XML_READER *reader,
         if (SUCCEEDED(WsReadStartAttribute(reader, idx, nullptr))) {
             BOOL v = FALSE;
             if (SUCCEEDED(WsReadValue(reader, WS_BOOL_VALUE_TYPE, &v, sizeof(v), nullptr)) && v)
-                *headerAttributes |= WS_RELAY_HEADER_ATTRIBUTE;
+                attrs |= WS_RELAY_HEADER_ATTRIBUTE;
             WsReadEndAttribute(reader, nullptr);
         }
     }
-    return S_OK;
+    return tt_poke(headerAttributes, attrs) ? S_OK : E_INVALIDARG;
 }
 
 HRESULT WINAPI WsMarkHeaderAsUnderstood(WS_MESSAGE *message, const WS_XML_NODE_POSITION *headerPosition,
                                         WS_ERROR *error) {
     MessageUse use;
     if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
-    if (!probe_read_t(headerPosition)) return E_INVALIDARG;
-    if (!message->headerBuffer || headerPosition->buffer != message->headerBuffer || !headerPosition->node ||
-        !xmlbuf_owns_node(message->headerBuffer, (const XmlNode *)headerPosition->node))
+    WS_XML_NODE_POSITION hp{};
+    if (!ws_take(headerPosition, &hp)) return E_INVALIDARG;
+    if (!message->headerBuffer || hp.buffer != message->headerBuffer || !hp.node ||
+        !xmlbuf_owns_node(message->headerBuffer, (const XmlNode *)hp.node))
         return E_INVALIDARG;
-    message->understoodHeaders.insert(headerPosition->node);
+    message->understoodHeaders.insert(hp.node);
     return S_OK;
 }
 
@@ -1279,10 +1315,10 @@ HRESULT WINAPI WsWriteBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bo
                            WS_ERROR *error) {
     MessageUse use;
     if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
-    if (!probe_read_t(bodyDescription)) return E_INVALIDARG;
+    WS_ELEMENT_DESCRIPTION localDesc{};
+    if (!ws_take(bodyDescription, &localDesc)) return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_WRITING || !message->bodyWriter)
         return WS_E_INVALID_OPERATION;
-    WS_ELEMENT_DESCRIPTION localDesc = *bodyDescription;
     WS_FAULT_DESCRIPTION faultDesc{};
     static const BYTE kFaultName[] = "Fault";
     WS_XML_STRING faultNameWs{ 5, (BYTE *)kFaultName, nullptr, 0 };
@@ -1294,8 +1330,9 @@ HRESULT WINAPI WsWriteBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bo
         if (!localDesc.typeDescription) {
             faultDesc.envelopeVersion = envVer;
             localDesc.typeDescription = &faultDesc;
-        } else if (probe_read_t((const WS_FAULT_DESCRIPTION *)localDesc.typeDescription)) {
-            envVer = ((const WS_FAULT_DESCRIPTION *)localDesc.typeDescription)->envelopeVersion;
+        } else if (ws_take((const WS_FAULT_DESCRIPTION *)localDesc.typeDescription, &faultDesc)) {
+            envVer = faultDesc.envelopeVersion;
+            localDesc.typeDescription = &faultDesc;
         }
         if (!localDesc.elementLocalName) localDesc.elementLocalName = &faultNameWs;
         if (!localDesc.elementNs) {
@@ -1411,10 +1448,10 @@ HRESULT WINAPI WsReadBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bod
                           WS_ERROR *error) {
     MessageUse use;
     if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
-    if (!probe_read_t(bodyDescription)) return E_INVALIDARG;
+    WS_ELEMENT_DESCRIPTION localDesc{};
+    if (!ws_take(bodyDescription, &localDesc)) return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_READING || !message->bodyReader)
         return WS_E_INVALID_OPERATION;
-    WS_ELEMENT_DESCRIPTION localDesc = *bodyDescription;
     WS_FAULT_DESCRIPTION faultDesc{};
     static const BYTE kFaultName[] = "Fault";
     WS_XML_STRING faultNameWs{ 5, (BYTE *)kFaultName, nullptr, 0 };
@@ -1426,8 +1463,9 @@ HRESULT WINAPI WsReadBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bod
         if (!localDesc.typeDescription) {
             faultDesc.envelopeVersion = envVer;
             localDesc.typeDescription = &faultDesc;
-        } else if (probe_read_t((const WS_FAULT_DESCRIPTION *)localDesc.typeDescription)) {
-            envVer = ((const WS_FAULT_DESCRIPTION *)localDesc.typeDescription)->envelopeVersion;
+        } else if (ws_take((const WS_FAULT_DESCRIPTION *)localDesc.typeDescription, &faultDesc)) {
+            envVer = faultDesc.envelopeVersion;
+            localDesc.typeDescription = &faultDesc;
         }
         if (!localDesc.elementLocalName) localDesc.elementLocalName = &faultNameWs;
         if (!localDesc.elementNs) {
@@ -1709,6 +1747,7 @@ struct WsNmfIo {
 };
 
 static bool ws_tls_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, int64_t deadline) {
+    tt::KeepErrno keep_errno;
     for (size_t sent = 0;;) {
         int out, err = SSL_ERROR_NONE;
         bool eintr = false;
@@ -1741,6 +1780,7 @@ static bool ws_tls_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, i
 }
 
 static bool sock_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, int64_t deadline) {
+    tt::KeepErrno keep_errno;
     if (tls) return ws_tls_write_all(fd, tls, data, len, deadline);
     size_t sent = 0;
     while (sent < len) {
@@ -1754,6 +1794,7 @@ static bool sock_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, int
 }
 
 static ssize_t sock_read_some(int fd, WsTls *tls, BYTE *buf, size_t maxLen, int64_t deadline) {
+    tt::KeepErrno keep_errno;
     while (tls) {
         if (tls->ended.load(std::memory_order_relaxed)) return -1;
         int n, out, err = SSL_ERROR_NONE;
@@ -1788,6 +1829,7 @@ static ssize_t sock_read_some(int fd, WsTls *tls, BYTE *buf, size_t maxLen, int6
 /* the TLS handshake on a non-blocking socket, each wait bounded by the timeout (bug: a blocking SSL_connect hung on a
  * silent server, and nothing could end it) */
 static bool ssl_connect_nb(int fd, SSL *ssl, int64_t deadline) {
+    tt::KeepErrno keep_errno;
     for (;;) {
         ERR_clear_error();
         errno = 0;
@@ -1808,6 +1850,7 @@ static bool ssl_connect_nb(int fd, SSL *ssl, int64_t deadline) {
 static bool channel_set_connect_fd(WS_CHANNEL *ch, int fd);
 /* sockets stay non-blocking: every wait is a poll that an abort's shutdown() ends */
 static int tcp_connect_host(WS_CHANNEL *ch, const std::string &host, USHORT port, int64_t deadline, WS_IP_VERSION ipVer) {
+    tt::KeepErrno keep_errno;
     struct addrinfo hints{};
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_family = (ipVer == WS_IP_VERSION_4) ? AF_INET : (ipVer == WS_IP_VERSION_6) ? AF_INET6 : AF_UNSPEC;
@@ -2000,7 +2043,6 @@ static size_t url_temp_heap_size_ch(ULONG charCount) {
         size_t total = 0;
         if (tt::checked_add(est, (size_t)16384u, &total) && total > need) need = total;
     }
-    if (need > 4u * 1024u * 1024u) need = 4u * 1024u * 1024u;
     return need;
 }
 
@@ -2108,13 +2150,14 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
     if (!desc) return S_OK;
     out->malformed = true;
     WS_SECURITY_DESCRIPTION d;
-    if (!ws_take(desc, &d) || !d.securityBindingCount) return E_INVALIDARG;
+    if (!ws_take(desc, &d) || !d.securityBindingCount || !d.securityBindings) return E_INVALIDARG;
     bool bad = false;
     ULONG seen = 0, authTargets = 0, v = 0;
     for (ULONG i = 0; i < d.securityBindingCount; ++i) {
         WS_SECURITY_BINDING *at = nullptr;
         WS_SECURITY_BINDING b;
         if (!ws_take(d.securityBindings + i, &at) || !ws_take(at, &b)) return E_INVALIDARG;
+        if (b.propertyCount && !b.properties) return E_INVALIDARG;
         const bool ssl = b.bindingType == WS_SSL_TRANSPORT_SECURITY_BINDING_TYPE, auth = b.bindingType == WS_HTTP_HEADER_AUTH_SECURITY_BINDING_TYPE;
         const bool sspi = b.bindingType == WS_TCP_SSPI_TRANSPORT_SECURITY_BINDING_TYPE;
         const bool pipeSspi = b.bindingType == WS_NAMEDPIPE_SSPI_TRANSPORT_SECURITY_BINDING_TYPE;
@@ -2140,14 +2183,21 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
                     if (cc.credentialType == 1 || cc.credentialType == 2) {
                         WS_STORE_CERT_CREDENTIAL sc{};
                         if (!ws_take((const WS_STORE_CERT_CREDENTIAL *)credential, &sc) ||
-                            !probe_ws_string(&sc.storeName) || !probe_ws_string(&sc.value) ||
-                            sc.storeName.length == 0 || sc.value.length == 0)
+                            sc.storeName.length == 0 || sc.value.length == 0) {
                             bad = true;
-                        else {
-                            out->clientCertType = cc.credentialType;
-                            out->clientCertStoreLoc = sc.storeLocation;
-                            out->clientCertStoreName.assign((const char16_t *)sc.storeName.chars, sc.storeName.length);
-                            out->clientCertValue.assign((const char16_t *)sc.value.chars, sc.value.length);
+                        } else {
+                            std::u16string sname, sval;
+                            HRESULT h1 = ws_take_u16(sc.storeName, sname);
+                            if (h1 == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+                            HRESULT h2 = SUCCEEDED(h1) ? ws_take_u16(sc.value, sval) : h1;
+                            if (h2 == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+                            if (FAILED(h2)) bad = true;
+                            else {
+                                out->clientCertType = cc.credentialType;
+                                out->clientCertStoreLoc = sc.storeLocation;
+                                out->clientCertStoreName = std::move(sname);
+                                out->clientCertValue = std::move(sval);
+                            }
                         }
                     } else if (cc.credentialType == 3) {
                         WS_CUSTOM_CERT_CREDENTIAL cust{};
@@ -2207,15 +2257,24 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
             if (!ws_take(credential, &base)) return E_INVALIDARG;
             if (base.credentialType == 1 /* WS_STRING_WINDOWS_INTEGRATED_AUTH_CREDENTIAL_TYPE */) {
                 WS_STRING_WINDOWS_INTEGRATED_AUTH_CREDENTIAL wc{};
-                if (!ws_take((const WS_STRING_WINDOWS_INTEGRATED_AUTH_CREDENTIAL *)credential, &wc) ||
-                    !probe_ws_string(&wc.username) || !probe_ws_string(&wc.password) || !probe_ws_string(&wc.domain)) {
+                if (!ws_take((const WS_STRING_WINDOWS_INTEGRATED_AUTH_CREDENTIAL *)credential, &wc)) {
                     bad = true;
                 } else {
-                    out->sspiCred.enabled = true;
-                    out->sspiCred.defaultCred = false;
-                    if (wc.username.chars && wc.username.length) out->sspiCred.user.assign((const char16_t *)wc.username.chars, wc.username.length);
-                    if (wc.password.chars && wc.password.length) out->sspiCred.pass.assign((const char16_t *)wc.password.chars, wc.password.length);
-                    if (wc.domain.chars && wc.domain.length) out->sspiCred.domain.assign((const char16_t *)wc.domain.chars, wc.domain.length);
+                    std::u16string u, pw, dom;
+                    HRESULT hu = ws_take_u16(wc.username, u);
+                    if (hu == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+                    HRESULT hp = SUCCEEDED(hu) ? ws_take_u16(wc.password, pw) : hu;
+                    if (hp == E_OUTOFMEMORY) { tt_wipe(pw); return E_OUTOFMEMORY; }
+                    HRESULT hd = SUCCEEDED(hp) ? ws_take_u16(wc.domain, dom) : hp;
+                    if (hd == E_OUTOFMEMORY) { tt_wipe(pw); return E_OUTOFMEMORY; }
+                    if (FAILED(hd)) { tt_wipe(pw); bad = true; }
+                    else {
+                        out->sspiCred.enabled = true;
+                        out->sspiCred.defaultCred = false;
+                        out->sspiCred.user = std::move(u);
+                        out->sspiCred.pass = std::move(pw);
+                        out->sspiCred.domain = std::move(dom);
+                    }
                 }
             } else if (base.credentialType == 2 /* DEFAULT */ || base.credentialType == 3 /* OPAQUE */) {
                 out->sspiCred.enabled = true;
@@ -2234,16 +2293,25 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
                 if (!ws_take(credential, &base)) return E_INVALIDARG;
                 if (base.credentialType == 1 /* WS_STRING_WINDOWS_INTEGRATED_AUTH_CREDENTIAL_TYPE */) {
                     WS_STRING_WINDOWS_INTEGRATED_AUTH_CREDENTIAL wc{};
-                    if (!ws_take((const WS_STRING_WINDOWS_INTEGRATED_AUTH_CREDENTIAL *)credential, &wc) ||
-                        !probe_ws_string(&wc.username) || !probe_ws_string(&wc.password) || !probe_ws_string(&wc.domain)) {
+                    if (!ws_take((const WS_STRING_WINDOWS_INTEGRATED_AUTH_CREDENTIAL *)credential, &wc)) {
                         bad = true;
                     } else {
-                        dst.enabled = true;
-                        dst.defaultCred = false;
-                        dst.schemes = scheme;
-                        if (wc.username.chars && wc.username.length) dst.user.assign((const char16_t *)wc.username.chars, wc.username.length);
-                        if (wc.password.chars && wc.password.length) dst.pass.assign((const char16_t *)wc.password.chars, wc.password.length);
-                        if (wc.domain.chars && wc.domain.length) dst.domain.assign((const char16_t *)wc.domain.chars, wc.domain.length);
+                        std::u16string u, pw, dom;
+                        HRESULT hu = ws_take_u16(wc.username, u);
+                        if (hu == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+                        HRESULT hp = SUCCEEDED(hu) ? ws_take_u16(wc.password, pw) : hu;
+                        if (hp == E_OUTOFMEMORY) { tt_wipe(pw); return E_OUTOFMEMORY; }
+                        HRESULT hd = SUCCEEDED(hp) ? ws_take_u16(wc.domain, dom) : hp;
+                        if (hd == E_OUTOFMEMORY) { tt_wipe(pw); return E_OUTOFMEMORY; }
+                        if (FAILED(hd)) { tt_wipe(pw); bad = true; }
+                        else {
+                            dst.enabled = true;
+                            dst.defaultCred = false;
+                            dst.schemes = scheme;
+                            dst.user = std::move(u);
+                            dst.pass = std::move(pw);
+                            dst.domain = std::move(dom);
+                        }
                     }
                 } else if (base.credentialType == 2 /* DEFAULT */ || base.credentialType == 3 /* OPAQUE */) {
                     dst.enabled = true;
@@ -2261,6 +2329,7 @@ static HRESULT read_security(const WS_SECURITY_DESCRIPTION *desc, WS_CHANNEL_BIN
     if (transport) out->level = WS_PROTECTION_LEVEL_SIGN_AND_ENCRYPT;
     bool unprotected = false;   /* the program says so itself */
     const ULONG last = server ? WS_SECURITY_PROPERTY_SERVICE_IDENTITIES : WS_SECURITY_PROPERTY_TRANSPORT_PROTECTION_LEVEL;   /* a client has no other */
+    if (d.propertyCount && !d.properties) return E_INVALIDARG;
     for (ULONG i = 0; i < d.propertyCount; ++i) {
         WS_SECURITY_PROPERTY p;
         if (!ws_take(d.properties + i, &p) || !p.id || (ULONG)p.id > WS_SECURITY_PROPERTY_SERVICE_IDENTITIES) return E_INVALIDARG;
@@ -2462,6 +2531,7 @@ static size_t channel_max_msg_bytes(const WS_CHANNEL *ch) {
 
 /* Caller MUST hold ch->lock and ch->io.idle() (or be in destructor). */
 static void channel_close_socket_locked(WS_CHANNEL *ch) {
+    tt::KeepErrno keep_errno;
     delete ch->tls;
     ch->tls = nullptr;
     delete ch->sspi;
@@ -2483,6 +2553,7 @@ static void channel_close_socket_locked(WS_CHANNEL *ch) {
 }
 
 static void channel_shutdown_socket_locked(WS_CHANNEL *ch) {
+    tt::KeepErrno keep_errno;
     if (ch->tls) ch->tls->ended.store(true, std::memory_order_relaxed);
     if (ch->sockFd >= 0) shutdown(ch->sockFd, SHUT_RDWR);
     if (ch->pipeWakeEvent && ws_k32().SetEvent) ws_k32().SetEvent(ch->pipeWakeEvent);
@@ -2490,6 +2561,7 @@ static void channel_shutdown_socket_locked(WS_CHANNEL *ch) {
 
 /* ends every I/O of the channel (ch->lock held): what waits for the peer and what waits for its turn */
 static void channel_wake_locked(WS_CHANNEL *ch) {
+    tt::KeepErrno keep_errno;
     ch->aborted = true;
     ch->ends++;
     if (ch->pipeWakeEvent && ws_k32().SetEvent) ws_k32().SetEvent(ch->pipeWakeEvent);
@@ -2588,12 +2660,11 @@ static void channel_forget_messages_locked(WS_CHANNEL *ch) {
 
 static void channel_abort_native(WS_CHANNEL *ch) {
     if (!ch) return;
-    pthread_mutex_lock(&ch->lock);
+    tt::ScopedLock l(ch->lock);
     channel_wake_locked(ch);
     ch->state = WS_CHANNEL_STATE_FAULTED;
     channel_drop_ended_locked(ch);
     if (ch->io.idle()) channel_close_socket_locked(ch);
-    pthread_mutex_unlock(&ch->lock);
 }
 
 static void channel_delete(WS_CHANNEL *ch) {
@@ -2603,18 +2674,15 @@ static void channel_delete(WS_CHANNEL *ch) {
     delete ch;
     if (freeCb && inst && tt_code_callable((const void *)freeCb)) { tt::AppCall app; freeCb(inst); }
 }
-/* A call has left the channel, whose lock it gives back here */
-static void channel_left_locked(WS_CHANNEL *ch) {
-    const bool last = !--ch->calls && ch->objGone;
-    pthread_mutex_unlock(&ch->lock);
-    if (last) channel_delete(ch);
-}
 
 static void channel_finish_free(WS_CHANNEL *channel) {
-    pthread_mutex_lock(&channel->lock);
-    channel->objGone = true;
-    channel->calls++;
-    channel_left_locked(channel);   /* (deletes it, or the last call inside does) */
+    bool last = false;
+    {
+        tt::ScopedLock l(channel->lock);
+        channel->objGone = true;
+        last = (channel->calls == 0);
+    }
+    if (last) channel_delete(channel);
 }
 using ChannelRef = WsObjRef<WS_CHANNEL, MAGIC_CHAN, channel_finish_free>;
 
@@ -2809,16 +2877,20 @@ struct ChannelCall {
     void end(bool left = false) {
         if (!active) return;
         WS_MESSAGE *gone = nullptr;
-        pthread_mutex_lock(&ch->lock);
-        active = false;
-        if (opens && ch->opener == tid) ch->opener = 0;
-        if (owns && ch->owner[dir] == tid) {
-            tt::ScopedLock links(g_links);
-            ch->owner[dir] = 0;
-            if (!keep || ch->freed || (ch->msg[dir] && ch->msg[dir]->freed)) gone = channel_unlink_locked(ch, dir);
+        bool last = false;
+        {
+            tt::ScopedLock l(ch->lock);
+            active = false;
+            if (opens && ch->opener == tid) ch->opener = 0;
+            if (owns && ch->owner[dir] == tid) {
+                tt::ScopedLock links(g_links);
+                ch->owner[dir] = 0;
+                if (!keep || ch->freed || (ch->msg[dir] && ch->msg[dir]->freed)) gone = channel_unlink_locked(ch, dir);
+            }
+            io_leave_locked(left);
+            last = !--ch->calls && ch->objGone;
         }
-        io_leave_locked(left);
-        channel_left_locked(ch);
+        if (last) channel_delete(ch);
         delete gone;
     }
 };
@@ -2867,100 +2939,80 @@ static bool nmf_parse_mbint31_buf(const BYTE *buf, size_t len, size_t &pos, uint
 }
 
 static HRESULT apply_channel_properties(WS_CHANNEL *ch, const WS_CHANNEL_PROPERTY *props, ULONG count, bool atCreate) {
-    if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
+    if (count > 0 && (!props || !probe_read_t(props, count))) return E_INVALIDARG;
     for (ULONG i = 0; i < count; ++i) {
-        const auto p = props[i];
-        if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
+        WS_CHANNEL_PROPERTY p{};
+        if (!ws_take(props + i, &p) || !p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
         switch (p.id) {
             case WS_CHANNEL_PROPERTY_MAX_BUFFERED_MESSAGE_SIZE: {
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
                 ULONG v = 0;
-                memcpy(&v, p.value, sizeof(ULONG));
-                if (v == 0) return E_INVALIDARG;
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&v, p.value, sizeof(ULONG)) || v == 0) return E_INVALIDARG;
                 ch->maxBufferedMsgSize = v;
                 break;
             }
             case WS_CHANNEL_PROPERTY_MAX_STREAMED_MESSAGE_SIZE:
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&ch->maxStreamedMsgSize, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&ch->maxStreamedMsgSize, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_ENCODING:
-                if (!atCreate || p.valueSize != sizeof(WS_ENCODING)) return E_INVALIDARG;
-                memcpy(&ch->encoding, p.value, sizeof(WS_ENCODING));
+                if (!atCreate || p.valueSize != sizeof(WS_ENCODING) || !ws_peek_raw(&ch->encoding, p.value, sizeof(WS_ENCODING))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_ENVELOPE_VERSION:
-                if (!atCreate || p.valueSize != sizeof(WS_ENVELOPE_VERSION)) return E_INVALIDARG;
-                memcpy(&ch->envelopeVersion, p.value, sizeof(WS_ENVELOPE_VERSION));
+                if (!atCreate || p.valueSize != sizeof(WS_ENVELOPE_VERSION) || !ws_peek_raw(&ch->envelopeVersion, p.value, sizeof(WS_ENVELOPE_VERSION))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_ADDRESSING_VERSION:
-                if (!atCreate || p.valueSize != sizeof(WS_ADDRESSING_VERSION)) return E_INVALIDARG;
-                memcpy(&ch->addressingVersion, p.value, sizeof(WS_ADDRESSING_VERSION));
+                if (!atCreate || p.valueSize != sizeof(WS_ADDRESSING_VERSION) || !ws_peek_raw(&ch->addressingVersion, p.value, sizeof(WS_ADDRESSING_VERSION))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_MAX_SESSION_DICTIONARY_SIZE:
-                if (!atCreate || !is_session_channel_type(ch->type) || p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&ch->maxSessionDictSize, p.value, sizeof(ULONG));
+                if (!atCreate || !is_session_channel_type(ch->type) || p.valueSize != sizeof(ULONG) ||
+                    !ws_peek_raw(&ch->maxSessionDictSize, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_STATE:
             case WS_CHANNEL_PROPERTY_CHANNEL_TYPE:
             case WS_CHANNEL_PROPERTY_IS_SESSION_SHUT_DOWN:
                 return E_INVALIDARG;
             case WS_CHANNEL_PROPERTY_ASYNC_CALLBACK_MODEL:
-                if (p.valueSize != sizeof(WS_CALLBACK_MODEL)) return E_INVALIDARG;
-                memcpy(&ch->asyncCallbackModel, p.value, sizeof(WS_CALLBACK_MODEL));
+                if (p.valueSize != sizeof(WS_CALLBACK_MODEL) || !ws_peek_raw(&ch->asyncCallbackModel, p.value, sizeof(WS_CALLBACK_MODEL))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_IP_VERSION:
-                if (p.valueSize != sizeof(WS_IP_VERSION)) return E_INVALIDARG;
-                memcpy(&ch->ipVersion, p.value, sizeof(WS_IP_VERSION));
+                if (p.valueSize != sizeof(WS_IP_VERSION) || !ws_peek_raw(&ch->ipVersion, p.value, sizeof(WS_IP_VERSION))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_RESOLVE_TIMEOUT:
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&ch->resolveTimeout, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&ch->resolveTimeout, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_CONNECT_TIMEOUT:
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&ch->connectTimeout, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&ch->connectTimeout, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_SEND_TIMEOUT:
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&ch->sendTimeout, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&ch->sendTimeout, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_RECEIVE_RESPONSE_TIMEOUT:
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&ch->recvRespTimeout, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&ch->recvRespTimeout, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_RECEIVE_TIMEOUT:
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&ch->recvTimeout, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&ch->recvTimeout, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_CLOSE_TIMEOUT:
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&ch->closeTimeout, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&ch->closeTimeout, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_ENABLE_TIMEOUTS:
-                if (p.valueSize != sizeof(BOOL)) return E_INVALIDARG;
-                memcpy(&ch->enableTimeouts, p.value, sizeof(BOOL));
+                if (p.valueSize != sizeof(BOOL) || !ws_peek_raw(&ch->enableTimeouts, p.value, sizeof(BOOL))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_TRANSFER_MODE:
-                if (p.valueSize != sizeof(WS_TRANSFER_MODE)) return E_INVALIDARG;
-                memcpy(&ch->transferMode, p.value, sizeof(WS_TRANSFER_MODE));
+                if (p.valueSize != sizeof(WS_TRANSFER_MODE) || !ws_peek_raw(&ch->transferMode, p.value, sizeof(WS_TRANSFER_MODE))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_NO_DELAY:
-                if (p.valueSize != sizeof(BOOL)) return E_INVALIDARG;
-                memcpy(&ch->noDelay, p.value, sizeof(BOOL));
+                if (p.valueSize != sizeof(BOOL) || !ws_peek_raw(&ch->noDelay, p.value, sizeof(BOOL))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_FAULTS_AS_ERRORS:
-                if (p.valueSize != sizeof(BOOL)) return E_INVALIDARG;
-                memcpy(&ch->faultsAsErrors, p.value, sizeof(BOOL));
+                if (p.valueSize != sizeof(BOOL) || !ws_peek_raw(&ch->faultsAsErrors, p.value, sizeof(BOOL))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_ALLOW_UNSECURED_FAULTS:
-                if (p.valueSize != sizeof(BOOL)) return E_INVALIDARG;
-                memcpy(&ch->allowUnsecuredFaults, p.value, sizeof(BOOL));
+                if (p.valueSize != sizeof(BOOL) || !ws_peek_raw(&ch->allowUnsecuredFaults, p.value, sizeof(BOOL))) return E_INVALIDARG;
                 break;
             case WS_CHANNEL_PROPERTY_CUSTOM_CHANNEL_CALLBACKS: {
-                if (!atCreate || p.valueSize != sizeof(WS_CUSTOM_CHANNEL_CALLBACKS)) return E_INVALIDARG;
                 WS_CUSTOM_CHANNEL_CALLBACKS cbs{};
-                memcpy(&cbs, p.value, sizeof(cbs));
-                if (!validate_custom_channel_cbs(cbs)) return E_INVALIDARG;
+                if (!atCreate || p.valueSize != sizeof(WS_CUSTOM_CHANNEL_CALLBACKS) ||
+                    !ws_peek_raw(&cbs, p.value, sizeof(cbs)) || !validate_custom_channel_cbs(cbs)) return E_INVALIDARG;
                 ch->customCbs = cbs;
                 ch->isCustom = true;
                 break;
@@ -2981,8 +3033,7 @@ HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING c
                                const WS_CHANNEL_PROPERTY *properties, ULONG propertyCount,
                                const WS_SECURITY_DESCRIPTION *securityDescription,
                                WS_CHANNEL **channel, WS_ERROR *error) {
-    if (!probe_write_t(channel)) return E_INVALIDARG;
-    *channel = nullptr;
+    if (!probe_write_t(channel) || !tt_poke(channel, (WS_CHANNEL *)nullptr)) return E_INVALIDARG;
     if (channelBinding > WS_NAMEDPIPE_CHANNEL_BINDING) return E_INVALIDARG;
     bool validPair = false;
     switch (channelBinding) {
@@ -3047,8 +3098,7 @@ HRESULT WINAPI WsCreateChannelForListener(WS_LISTENER *listener, const WS_CHANNE
                                           ULONG propertyCount, WS_CHANNEL **channel, WS_ERROR *error) {
     if (!listener) return E_INVALIDARG;
     ListenerRef lref(listener);
-    if (!lref || !probe_write_t(channel)) return E_INVALIDARG;
-    *channel = nullptr;
+    if (!lref || !probe_write_t(channel) || !tt_poke(channel, (WS_CHANNEL *)nullptr)) return E_INVALIDARG;
     WS_CHANNEL *ch = new (std::nothrow) WS_CHANNEL();
     if (!ch) return E_OUTOFMEMORY;
     ch->type = listener->channelType;
@@ -3099,45 +3149,43 @@ void WINAPI WsFreeChannel(WS_CHANNEL *channel) {
     if (!pin) return;
     bool destroyNow = false;
     if (!ws_obj_begin_free(channel, MAGIC_CHAN, &destroyNow)) return;
-    pthread_mutex_lock(&channel->lock);
+    tt::ScopedLock l(channel->lock);
     channel_wake_locked(channel);
     channel_wait_idle_locked(channel);
     channel_close_socket_locked(channel);
     channel_forget_messages_locked(channel);
     channel->freed = true;
-    pthread_mutex_unlock(&channel->lock);
 }
 
 HRESULT WINAPI WsResetChannel(WS_CHANNEL *channel, WS_ERROR *error) {
     if (!channel) return E_INVALIDARG;
     ChannelRef cref(channel);
     if (!cref) return E_INVALIDARG;
-    pthread_mutex_lock(&channel->lock);
-    if (channel->state != WS_CHANNEL_STATE_CREATED && channel->state != WS_CHANNEL_STATE_CLOSED) {
-        pthread_mutex_unlock(&channel->lock);
-        return WS_E_INVALID_OPERATION;
+    {
+        tt::ScopedLock l(channel->lock);
+        if (channel->state != WS_CHANNEL_STATE_CREATED && channel->state != WS_CHANNEL_STATE_CLOSED)
+            return WS_E_INVALID_OPERATION;
+        channel_wait_idle_locked(channel);
+        channel_close_socket_locked(channel);
+        channel->aborted = false;
+        channel->state = WS_CHANNEL_STATE_CREATED;
+        channel_forget_messages_locked(channel);
+        channel->isSessionShutDown = FALSE;
+        channel->recvPayload = tt::TryBuf();
+        channel->lastHttpPayload = tt::TryBuf();
+        channel->lastHttpAction.clear();
+        channel->lastHttpHeaders.clear();
+        channel->lastHttpReused = false;
+        channel->httpBasicAuthorized = false;
+        if (channel->clientCert) { X509_free(channel->clientCert); channel->clientCert = nullptr; }
+        if (channel->clientKey) { EVP_PKEY_free(channel->clientKey); channel->clientKey = nullptr; }
+        for (X509 *ix : channel->clientCertChain) X509_free(ix);
+        channel->clientCertChain.clear();
+        channel->sessionDictStorage.clear();
+        channel->sessionDictEntries.clear();
+        channel->sessionDict = {};
+        channel->sessionDictBytes = 0;
     }
-    channel_wait_idle_locked(channel);
-    channel_close_socket_locked(channel);
-    channel->aborted = false;
-    channel->state = WS_CHANNEL_STATE_CREATED;
-    channel_forget_messages_locked(channel);
-    channel->isSessionShutDown = FALSE;
-    channel->recvPayload = tt::TryBuf();
-    channel->lastHttpPayload = tt::TryBuf();
-    channel->lastHttpAction.clear();
-    channel->lastHttpHeaders.clear();
-    channel->lastHttpReused = false;
-    channel->httpBasicAuthorized = false;
-    if (channel->clientCert) { X509_free(channel->clientCert); channel->clientCert = nullptr; }
-    if (channel->clientKey) { EVP_PKEY_free(channel->clientKey); channel->clientKey = nullptr; }
-    for (X509 *ix : channel->clientCertChain) X509_free(ix);
-    channel->clientCertChain.clear();
-    channel->sessionDictStorage.clear();
-    channel->sessionDictEntries.clear();
-    channel->sessionDict = {};
-    channel->sessionDictBytes = 0;
-    pthread_mutex_unlock(&channel->lock);
     if (channel->isCustom && channel->customCbs.resetChannelCallback && channel->customInstance) {
         if (!tt_code_callable((const void *)channel->customCbs.resetChannelCallback)) return E_INVALIDARG;
         tt::AppCall app;
@@ -3167,13 +3215,11 @@ HRESULT WINAPI WsGetChannelProperty(WS_CHANNEL *channel, WS_CHANNEL_PROPERTY_ID 
     if (channel->isCustom && channel->customCbs.getChannelPropertyCallback && channel->customInstance &&
         id == WS_CHANNEL_PROPERTY_CUSTOM_CHANNEL_INSTANCE) {
         if (valueSize != sizeof(void *)) return E_INVALIDARG;
-        memcpy(value, &channel->customInstance, sizeof(void *));
-        return S_OK;
+        return ws_poke_raw(value, &channel->customInstance, sizeof(void *)) ? S_OK : E_INVALIDARG;
     }
     auto out_u32 = [&](uint32_t v) -> HRESULT {
         if (valueSize != sizeof(uint32_t)) return E_INVALIDARG;
-        memcpy(value, &v, sizeof(uint32_t));
-        return S_OK;
+        return ws_poke_raw(value, &v, sizeof(uint32_t)) ? S_OK : E_INVALIDARG;
     };
     switch (id) {
         case WS_CHANNEL_PROPERTY_MAX_BUFFERED_MESSAGE_SIZE: return out_u32(channel->maxBufferedMsgSize);
@@ -3203,8 +3249,7 @@ HRESULT WINAPI WsGetChannelProperty(WS_CHANNEL *channel, WS_CHANNEL_PROPERTY_ID 
         case WS_CHANNEL_PROPERTY_TRANSPORT_URL: {
             if (valueSize != sizeof(WS_STRING)) return E_INVALIDARG;
             WS_STRING s{ (ULONG)channel->urlUtf16.size(), channel->urlUtf16.empty() ? nullptr : (WCHAR *)channel->urlUtf16.data() };
-            memcpy(value, &s, sizeof(s));
-            return S_OK;
+            return ws_poke_raw(value, &s, sizeof(s)) ? S_OK : E_INVALIDARG;
         }
         default:
             if (channel->isCustom && channel->customCbs.getChannelPropertyCallback && channel->customInstance) {
@@ -3248,10 +3293,12 @@ static HRESULT channel_parse_url(WS_CHANNEL *ch, const WS_STRING &urlStr, WS_ERR
             ch->path += utf16_to_utf8(u->query.chars, u->query.length);
         }
         std::u16string url;
-        if (urlStr.chars && urlStr.length > 0) url.assign((const char16_t *)urlStr.chars, urlStr.length);
-        ch->urlUtf8 = url.empty() ? std::string() : utf16_to_utf8((const WCHAR *)url.data(), (ULONG)url.size());
-        tt::ScopedLock l(ch->lock);   /* (a call from before the last close may read it: send_message_body) */
-        ch->urlUtf16.swap(url);
+        hr = ws_take_u16(urlStr, url);
+        if (SUCCEEDED(hr)) {
+            ch->urlUtf8 = url.empty() ? std::string() : utf16_to_utf8((const WCHAR *)url.data(), (ULONG)url.size());
+            tt::ScopedLock l(ch->lock);   /* (a call from before the last close may read it: send_message_body) */
+            ch->urlUtf16.swap(url);
+        }
     }
     WsFreeHeap(tmp);
     return hr;
@@ -3309,10 +3356,9 @@ static HRESULT ws_tls_revocation(SSL *ssl, bool offlineOk) {
 }
 
 static bool channel_set_connect_fd(WS_CHANNEL *ch, int fd) {
-    pthread_mutex_lock(&ch->lock);
+    tt::ScopedLock l(ch->lock);
     bool ok = fd < 0 || !ch->aborted;
     if (ok) ch->connectFd = fd;
-    pthread_mutex_unlock(&ch->lock);
     return ok;
 }
 
@@ -3324,9 +3370,11 @@ static HRESULT extract_endpoint_spn(const WS_ENDPOINT_IDENTITY *ident, const std
         base.identityType == WS_DNS_ENDPOINT_IDENTITY_TYPE) {
         struct WsStrIdent { WS_ENDPOINT_IDENTITY id; WS_STRING val; };
         WsStrIdent si{};
-        if (!ws_take((const WsStrIdent *)ident, &si) || !probe_ws_string(&si.val)) return E_INVALIDARG;
-        if (si.val.chars && si.val.length) {
-            std::u16string s((const char16_t *)si.val.chars, si.val.length);
+        if (!ws_take((const WsStrIdent *)ident, &si)) return E_INVALIDARG;
+        if (si.val.length) {
+            std::u16string s;
+            HRESULT hr = ws_take_u16(si.val, s);
+            if (FAILED(hr)) return hr;
             *outSpn = (base.identityType == WS_DNS_ENDPOINT_IDENTITY_TYPE) ? (u"host/" + s) : std::move(s);
             return S_OK;
         }
@@ -3632,9 +3680,11 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
     const int64_t deadline = ws_deadline_ns(ch->enableTimeouts ? ws_clamp_timeout(ch->connectTimeout) : -1);
     int fd = tcp_connect_host(ch, ch->host, ch->port, deadline, ch->ipVersion);
     if (fd < 0) {
-        pthread_mutex_lock(&ch->lock);
-        bool aborted = ch->aborted;
-        pthread_mutex_unlock(&ch->lock);
+        bool aborted = false;
+        {
+            tt::ScopedLock l(ch->lock);
+            aborted = ch->aborted;
+        }
         return aborted ? WS_E_OPERATION_ABORTED : WS_E_ENDPOINT_UNREACHABLE;
     }
 
@@ -3668,16 +3718,25 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
         X509 *cliCert = nullptr;
         EVP_PKEY *cliKey = nullptr;
         std::vector<X509 *> cliChain;
+        bool chainOom = false;
         {
             tt::ScopedLock l(ch->lock);
             cliCert = ch->clientCert;
             cliKey = ch->clientKey;
             if (cliCert) X509_up_ref(cliCert);
             if (cliKey) EVP_PKEY_up_ref(cliKey);
-            cliChain.reserve(ch->clientCertChain.size());
-            for (X509 *ix : ch->clientCertChain) {
-                if (ix && X509_up_ref(ix) == 1) cliChain.push_back(ix);
+            if (!tt::try_vec_grow(cliChain, ch->clientCertChain.size())) {
+                chainOom = true;
+            } else {
+                for (X509 *ix : ch->clientCertChain) {
+                    if (ix && X509_up_ref(ix) == 1) cliChain.push_back(ix);
+                }
             }
+        }
+        if (chainOom) {
+            if (cliCert) X509_free(cliCert);
+            if (cliKey) EVP_PKEY_free(cliKey);
+            return E_OUTOFMEMORY;
         }
         if (cliCert && cliKey) {
             bool cok = (SSL_CTX_use_certificate(res->ctx, cliCert) == 1 &&
@@ -3768,18 +3827,16 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error,
         nmfDone = true;
     }
 
-    pthread_mutex_lock(&ch->lock);
-    if (ch->aborted) {
-        pthread_mutex_unlock(&ch->lock);
-        return WS_E_OPERATION_ABORTED;
+    {
+        tt::ScopedLock l(ch->lock);
+        if (ch->aborted) return WS_E_OPERATION_ABORTED;
+        ch->connectFd = -1;
+        ch->sockFd = std::exchange(res->fd, -1);
+        ch->sslCtx = std::exchange(res->ctx, nullptr);
+        ch->tls = std::exchange(res->tls, nullptr);
+        ch->sspi = sspi.release();
+        ch->nmfPreambleDone = nmfDone;
     }
-    ch->connectFd = -1;
-    ch->sockFd = std::exchange(res->fd, -1);
-    ch->sslCtx = std::exchange(res->ctx, nullptr);
-    ch->tls = std::exchange(res->tls, nullptr);
-    ch->sspi = sspi.release();
-    ch->nmfPreambleDone = nmfDone;
-    pthread_mutex_unlock(&ch->lock);
     return S_OK;
 }
 
@@ -3793,10 +3850,12 @@ static HRESULT ws_extract_cert_and_key(const void *certCtx, X509 **outCert, EVP_
     if constexpr (sizeof(long) <= sizeof(DWORD)) {
         if (cp.der_len > (DWORD)LONG_MAX) return WS_E_SECURITY_SYSTEM_FAILURE;
     }
-    if (!tt::try_alloc_probe(cp.der_len)) return E_OUTOFMEMORY;
-    const unsigned char *p = cp.der;
+    tt::TryBuf derBuf;
+    if (!derBuf.resize(cp.der_len)) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(derBuf.bytes(), cp.der, cp.der_len)) return WS_E_SECURITY_SYSTEM_FAILURE;
+    const unsigned char *p = derBuf.bytes();
     X509 *x = d2i_X509(nullptr, &p, (long)cp.der_len);
-    if (!x) return WS_E_SECURITY_SYSTEM_FAILURE;
+    if (!x) { ERR_clear_error(); return WS_E_SECURITY_SYSTEM_FAILURE; }
     auto acpk = (BOOL (WINAPI *)(const void *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *))
         tt_builtin_lookup("crypt32", "CryptAcquireCertificatePrivateKey");
     auto crc = (BOOL (WINAPI *)(ULONG_PTR, DWORD))tt_builtin_lookup("advapi32", "CryptReleaseContext");
@@ -3962,6 +4021,7 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
         return FAILED(hr) ? hr : channel_opened(channel);
     }
     if (channel->binding == WS_UDP_CHANNEL_BINDING) {
+        tt::KeepErrno keep_errno;
         if (channel->scheme != WS_URL_SOAPUDP_SCHEME_TYPE) return WS_E_INVALID_ENDPOINT_URL;
         struct addrinfo hints{};
         hints.ai_socktype = SOCK_DGRAM;
@@ -4009,12 +4069,13 @@ HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *async
         channel->state = WS_CHANNEL_STATE_CLOSED;
         return hr;
     }
-    pthread_mutex_lock(&channel->lock);
-    channel_wake_locked(channel);
-    channel_wait_idle_locked(channel);
-    channel_close_socket_locked(channel);
-    channel->state = WS_CHANNEL_STATE_CLOSED;
-    pthread_mutex_unlock(&channel->lock);
+    {
+        tt::ScopedLock l(channel->lock);
+        channel_wake_locked(channel);
+        channel_wait_idle_locked(channel);
+        channel_close_socket_locked(channel);
+        channel->state = WS_CHANNEL_STATE_CLOSED;
+    }
     return S_OK;
 }
 
@@ -4135,6 +4196,7 @@ HRESULT WINAPI WsWriteMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
 
 static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool isResponse,
                                          bool *closeAfterOut, WS_ERROR *error) {
+    tt::KeepErrno keep_errno;
     *closeAfterOut = isResponse;   /* until all of the answer is here: one that comes late must not become the answer of the next request */
     int timeout = ch->enableTimeouts ? ws_clamp_timeout(isResponse ? ch->recvRespTimeout : ch->recvTimeout) : -1;
     const int64_t deadline = ws_deadline_ns(timeout);
@@ -4269,7 +4331,9 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
             std::string szLine(bodyBuf.data() + bodyPos, lineLen);
             size_t semi = szLine.find(';');
             if (semi != std::string::npos) szLine.resize(semi);
-            while (!szLine.empty() && (szLine.front() == ' ' || szLine.front() == '\t')) szLine.erase(szLine.begin());
+            size_t lead = 0;
+            while (lead < szLine.size() && (szLine[lead] == ' ' || szLine[lead] == '\t')) ++lead;
+            if (lead) szLine.erase(0, lead);
             while (!szLine.empty() && (szLine.back() == ' ' || szLine.back() == '\t')) szLine.pop_back();
             if (szLine.empty() || !isxdigit((unsigned char)szLine[0])) return WS_E_INVALID_FORMAT;
             errno = 0;
@@ -4381,6 +4445,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
 
 /* WS-36: check if a kept HTTP connection has already been closed by the peer (FIN / close_notify / error) */
 static bool http_kept_conn_dead(WS_CHANNEL *ch) {
+    tt::KeepErrno keep_errno;
     if (ch->sockFd < 0) return true;
     if (!ch->recvRest.empty()) return false;
     struct pollfd pfd{};
@@ -4639,6 +4704,7 @@ static void parse_www_authenticate_headers(const std::vector<MappedHeaderEntry> 
 /* CLR-22 + WS-36: read HTTP response with idle-close retry and HTTP header auth challenge-response */
 static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE *msg, bool *overOut, WS_ERROR *error,
                                                      ChannelCall *callerIo = nullptr) {
+    *overOut = true;
     struct WritePin {
         WS_CHANNEL *ch;
         bool held = false;
@@ -4706,8 +4772,10 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
             if (ch->lastHttpPayload.size() &&
                 !savedPayload.append(ch->lastHttpPayload.data(), ch->lastHttpPayload.size()))
                 return E_OUTOFMEMORY;
+            if (!tt::try_str_reserve(savedAction, ch->lastHttpAction.size()) ||
+                !ws_copy_mapped_headers(ch->lastHttpHeaders, savedHeaders))
+                return E_OUTOFMEMORY;
             savedAction = ch->lastHttpAction;
-            savedHeaders = ch->lastHttpHeaders;
         }
     }
 
@@ -4919,15 +4987,24 @@ static HRESULT write_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAG
                 deadline = ws_deadline_ns(timeout);
             }
             bool basicAuth = false;
+            bool needSnapshot = (reused || channel->security.serviceAuth.enabled);
+            tt::TryBuf snapPayload;
+            std::string snapAction;
+            std::vector<MappedHeaderEntry> snapHeaders;
+            if (needSnapshot) {
+                if ((payloadLen && !snapPayload.append(payload, payloadLen)) ||
+                    !tt::try_str_reserve(snapAction, message->transportAction.size()) ||
+                    !ws_copy_mapped_headers(message->mappedHeaders, snapHeaders))
+                    return E_OUTOFMEMORY;
+                snapAction = message->transportAction;
+            }
             {
                 tt::ScopedLock l(channel->lock);
                 basicAuth = channel->httpBasicAuthorized;
-                if (!channel->onWire[ChannelCall::READ] && (reused || channel->security.serviceAuth.enabled)) {
-                    channel->lastHttpPayload = tt::TryBuf();
-                    if (payloadLen && !channel->lastHttpPayload.append(payload, payloadLen))
-                        return E_OUTOFMEMORY;
-                    channel->lastHttpAction = message->transportAction;
-                    channel->lastHttpHeaders = message->mappedHeaders;
+                if (!channel->onWire[ChannelCall::READ] && needSnapshot) {
+                    channel->lastHttpPayload.swap(snapPayload);
+                    channel->lastHttpAction.swap(snapAction);
+                    channel->lastHttpHeaders.swap(snapHeaders);
                     channel->lastHttpReused = reused;
                 } else {
                     channel->lastHttpReused = false;
@@ -5015,6 +5092,7 @@ static HRESULT write_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAG
     }
 
     if (channel->binding == WS_UDP_CHANNEL_BINDING) {
+        tt::KeepErrno keep_errno;
         if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
         struct sockaddr_storage peer;
         socklen_t peerLen;
@@ -5108,6 +5186,7 @@ static HRESULT read_message_start(ChannelCall &io, WS_CHANNEL *channel, WS_MESSA
             }
             io.closeAfter = false;
         } else if (channel->binding == WS_UDP_CHANNEL_BINDING) {
+            tt::KeepErrno keep_errno;
             if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
             std::unique_ptr<BYTE[]> udpBuf(new (std::nothrow) BYTE[65535]);
             if (!udpBuf) return E_OUTOFMEMORY;
@@ -5153,6 +5232,11 @@ static HRESULT read_message_start(ChannelCall &io, WS_CHANNEL *channel, WS_MESSA
                     channel->sessionDictBytes > channel->maxSessionDictSize - entryCost) {
                     channel->state = WS_CHANNEL_STATE_FAULTED;
                     return WS_E_QUOTA_EXCEEDED;
+                }
+                if (!tt::try_alloc_probe(slen + 64u) ||
+                    !tt::try_vec_grow(channel->sessionDictEntries, channel->sessionDictEntries.size() + 1)) {
+                    channel->state = WS_CHANNEL_STATE_FAULTED;
+                    return E_OUTOFMEMORY;
                 }
                 channel->sessionDictStorage.emplace_back((const char *)xmlData + pos, slen);
                 pos += slen;
@@ -5270,6 +5354,7 @@ static HRESULT send_message_body(bool foreign, WS_CHANNEL *channel, WS_MESSAGE *
     std::u16string url;
     if (!message->isAddressed && message->addressingVersion != WS_ADDRESSING_VERSION_TRANSPORT) {
         tt::ScopedLock l(channel->lock);
+        if (!tt::try_str_reserve(url, channel->urlUtf16.size())) return E_OUTOFMEMORY;
         url = channel->urlUtf16;
     }
     if (!url.empty()) {
@@ -5444,7 +5529,7 @@ static HRESULT receive_message(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAGE 
     if (matched && md.bodyElementDescription && value)
         hr = WsReadBody(message, md.bodyElementDescription, readOption, heap, value, valueSize, error);
     if (SUCCEEDED(hr)) hr = read_message_end(io, channel, message, error);
-    if (SUCCEEDED(hr) && index) *index = matchedIdx;
+    if (SUCCEEDED(hr) && index && !tt_poke(index, matchedIdx)) return E_INVALIDARG;
     return hr;
 }
 
@@ -5502,40 +5587,34 @@ HRESULT WINAPI WsRequestReply(WS_CHANNEL *channel, WS_MESSAGE *requestMessage,
  * ========================================================================= */
 
 static HRESULT apply_listener_properties(WS_LISTENER *l, const WS_LISTENER_PROPERTY *props, ULONG count, bool atCreate) {
-    if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
+    if (count > 0 && (!props || !probe_read_t(props, count))) return E_INVALIDARG;
     for (ULONG i = 0; i < count; ++i) {
-        const auto p = props[i];
-        if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
+        WS_LISTENER_PROPERTY p{};
+        if (!ws_take(props + i, &p) || !p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
         switch (p.id) {
             case WS_LISTENER_PROPERTY_LISTEN_BACKLOG:
-                if (!atCreate || p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&l->listenBacklog, p.value, sizeof(ULONG));
+                if (!atCreate || p.valueSize != sizeof(ULONG) || !ws_peek_raw(&l->listenBacklog, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_LISTENER_PROPERTY_IP_VERSION:
-                if (!atCreate || p.valueSize != sizeof(WS_IP_VERSION)) return E_INVALIDARG;
-                memcpy(&l->ipVersion, p.value, sizeof(WS_IP_VERSION));
+                if (!atCreate || p.valueSize != sizeof(WS_IP_VERSION) || !ws_peek_raw(&l->ipVersion, p.value, sizeof(WS_IP_VERSION))) return E_INVALIDARG;
                 break;
             case WS_LISTENER_PROPERTY_STATE:
             case WS_LISTENER_PROPERTY_CHANNEL_TYPE:
             case WS_LISTENER_PROPERTY_CHANNEL_BINDING:
                 return E_INVALIDARG;
             case WS_LISTENER_PROPERTY_ASYNC_CALLBACK_MODEL:
-                if (p.valueSize != sizeof(WS_CALLBACK_MODEL)) return E_INVALIDARG;
-                memcpy(&l->asyncCallbackModel, p.value, sizeof(WS_CALLBACK_MODEL));
+                if (p.valueSize != sizeof(WS_CALLBACK_MODEL) || !ws_peek_raw(&l->asyncCallbackModel, p.value, sizeof(WS_CALLBACK_MODEL))) return E_INVALIDARG;
                 break;
             case WS_LISTENER_PROPERTY_CONNECT_TIMEOUT:
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&l->connectTimeout, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&l->connectTimeout, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_LISTENER_PROPERTY_CLOSE_TIMEOUT:
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&l->closeTimeout, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&l->closeTimeout, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_LISTENER_PROPERTY_CUSTOM_LISTENER_CALLBACKS: {
-                if (!atCreate || p.valueSize != sizeof(WS_CUSTOM_LISTENER_CALLBACKS)) return E_INVALIDARG;
                 WS_CUSTOM_LISTENER_CALLBACKS cbs{};
-                memcpy(&cbs, p.value, sizeof(cbs));
-                if (!validate_custom_listener_cbs(cbs)) return E_INVALIDARG;
+                if (!atCreate || p.valueSize != sizeof(WS_CUSTOM_LISTENER_CALLBACKS) ||
+                    !ws_peek_raw(&cbs, p.value, sizeof(cbs)) || !validate_custom_listener_cbs(cbs)) return E_INVALIDARG;
                 l->customCbs = cbs;
                 l->isCustom = true;
                 break;
@@ -5555,8 +5634,8 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
                                 const WS_LISTENER_PROPERTY *properties, ULONG propertyCount,
                                 const WS_SECURITY_DESCRIPTION *securityDescription,
                                 WS_LISTENER **listener, WS_ERROR *error) {
-    if (!probe_write_t(listener)) return E_INVALIDARG;
-    *listener = nullptr;
+    tt::KeepErrno keep_errno;
+    if (!probe_write_t(listener) || !tt_poke(listener, (WS_LISTENER *)nullptr)) return E_INVALIDARG;
     if (channelBinding > WS_NAMEDPIPE_CHANNEL_BINDING) return E_INVALIDARG;
     if ((channelBinding == WS_HTTP_CHANNEL_BINDING && channelType != WS_CHANNEL_TYPE_REPLY) ||
         ((channelBinding == WS_TCP_CHANNEL_BINDING || channelBinding == WS_NAMEDPIPE_CHANNEL_BINDING) &&
@@ -5606,6 +5685,7 @@ HRESULT WINAPI WsCreateListener(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING 
 }
 
 static void listener_wake(WS_LISTENER *l) {
+    tt::KeepErrno keep_errno;
     if (l->wakePipe[1] >= 0) {
         BYTE b = 1;
         ssize_t r;
@@ -5616,6 +5696,7 @@ static void listener_wake(WS_LISTENER *l) {
 }
 
 static void listener_drain_wake_pipe(WS_LISTENER *l) {
+    tt::KeepErrno keep_errno;
     if (l->wakePipe[0] < 0) return;
     BYTE drain[32];
     for (;;) {
@@ -5634,11 +5715,12 @@ static void listener_wait_idle_locked(WS_LISTENER *l) {
 }
 
 static void destroy_listener(WS_LISTENER *listener) {
-    pthread_mutex_lock(&listener->lock);
-    listener->closing = true;
-    listener_wake(listener);
-    listener_wait_idle_locked(listener);   /* freed without a close: an acceptor still uses it */
-    pthread_mutex_unlock(&listener->lock);
+    {
+        tt::ScopedLock l(listener->lock);
+        listener->closing = true;
+        listener_wake(listener);
+        listener_wait_idle_locked(listener);   /* freed without a close: an acceptor still uses it */
+    }
     auto freeCb = listener->isCustom ? listener->customCbs.freeListenerCallback : nullptr;
     void *inst = listener->customInstance;
     listener->magic = 0;
@@ -5651,11 +5733,10 @@ void WINAPI WsFreeListener(WS_LISTENER *listener) {
     if (!pin) return;
     bool destroyNow = false;
     if (!ws_obj_begin_free(listener, MAGIC_LIST, &destroyNow)) return;
-    pthread_mutex_lock(&listener->lock);
+    tt::ScopedLock l(listener->lock);
     listener->closing = true;
     listener_wake(listener);
     listener_wait_idle_locked(listener);
-    pthread_mutex_unlock(&listener->lock);
 }
 
 HRESULT WINAPI WsGetListenerProperty(WS_LISTENER *listener, WS_LISTENER_PROPERTY_ID id,
@@ -5665,8 +5746,7 @@ HRESULT WINAPI WsGetListenerProperty(WS_LISTENER *listener, WS_LISTENER_PROPERTY
     if (!lref || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
     auto out_u32 = [&](uint32_t v) -> HRESULT {
         if (valueSize != sizeof(uint32_t)) return E_INVALIDARG;
-        memcpy(value, &v, sizeof(uint32_t));
-        return S_OK;
+        return ws_poke_raw(value, &v, sizeof(uint32_t)) ? S_OK : E_INVALIDARG;
     };
     switch (id) {
         case WS_LISTENER_PROPERTY_LISTEN_BACKLOG: return out_u32(listener->listenBacklog);
@@ -5681,8 +5761,7 @@ HRESULT WINAPI WsGetListenerProperty(WS_LISTENER *listener, WS_LISTENER_PROPERTY
         case WS_LISTENER_PROPERTY_MULTICAST_LOOPBACK: return out_u32((uint32_t)listener->multicastLoopback);
         case WS_LISTENER_PROPERTY_CUSTOM_LISTENER_INSTANCE:
             if (valueSize != sizeof(void *)) return E_INVALIDARG;
-            memcpy(value, &listener->customInstance, sizeof(void *));
-            return S_OK;
+            return ws_poke_raw(value, &listener->customInstance, sizeof(void *)) ? S_OK : E_INVALIDARG;
         default:
             if (listener->isCustom && listener->customCbs.getListenerPropertyCallback && listener->customInstance) {
                 if (!tt_code_callable((const void *)listener->customCbs.getListenerPropertyCallback)) return E_INVALIDARG;
@@ -5757,19 +5836,21 @@ HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
             k.CloseHandle(wakeEv);
             return WS_E_ADDRESS_NOT_AVAILABLE;
         }
-        pthread_mutex_lock(&listener->lock);
-        listener_drain_wake_pipe(listener);
-        if (listener->pipeWakeEvent) k.CloseHandle(listener->pipeWakeEvent);
-        if (listener->pipeFirst) k.CloseHandle(listener->pipeFirst);
-        listener->pipeName = std::move(pname);
-        listener->pipeWakeEvent = wakeEv;
-        listener->pipeFirst = hFirst;
-        listener->closing = false;
-        listener->state = WS_LISTENER_STATE_OPEN;
-        pthread_mutex_unlock(&listener->lock);
+        {
+            tt::ScopedLock l(listener->lock);
+            listener_drain_wake_pipe(listener);
+            if (listener->pipeWakeEvent) k.CloseHandle(listener->pipeWakeEvent);
+            if (listener->pipeFirst) k.CloseHandle(listener->pipeFirst);
+            listener->pipeName = std::move(pname);
+            listener->pipeWakeEvent = wakeEv;
+            listener->pipeFirst = hFirst;
+            listener->closing = false;
+            listener->state = WS_LISTENER_STATE_OPEN;
+        }
         return S_OK;
     }
 
+    tt::KeepErrno keep_errno;
     bool isUdp = (listener->channelBinding == WS_UDP_CHANNEL_BINDING);
     std::string cleanBindHost = strip_ipv6_brackets(listener->bindHost);
     struct addrinfo hints{};
@@ -5803,12 +5884,13 @@ HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
         return WS_E_ADDRESS_NOT_AVAILABLE;
     }
 
-    pthread_mutex_lock(&listener->lock);
-    listener_drain_wake_pipe(listener);
-    listener->closing = false;
-    listener->listenFd = fd;
-    listener->state = WS_LISTENER_STATE_OPEN;
-    pthread_mutex_unlock(&listener->lock);
+    {
+        tt::ScopedLock l(listener->lock);
+        listener_drain_wake_pipe(listener);
+        listener->closing = false;
+        listener->listenFd = fd;
+        listener->state = WS_LISTENER_STATE_OPEN;
+    }
     return S_OK;
 }
 
@@ -5825,14 +5907,16 @@ HRESULT WINAPI WsCloseListener(WS_LISTENER *listener, const WS_ASYNC_CONTEXT *as
         listener->state = WS_LISTENER_STATE_CLOSED;
         return hr;
     }
-    pthread_mutex_lock(&listener->lock);
-    listener->closing = true;
-    listener->state = WS_LISTENER_STATE_CLOSED;
-    listener_wake(listener);
-    listener_wait_idle_locked(listener);
-    if (listener->listenFd >= 0) { close(listener->listenFd); listener->listenFd = -1; }
-    if (listener->pipeFirst && ws_k32().CloseHandle) { ws_k32().CloseHandle(listener->pipeFirst); listener->pipeFirst = nullptr; }
-    pthread_mutex_unlock(&listener->lock);
+    tt::KeepErrno keep_errno;
+    {
+        tt::ScopedLock l(listener->lock);
+        listener->closing = true;
+        listener->state = WS_LISTENER_STATE_CLOSED;
+        listener_wake(listener);
+        listener_wait_idle_locked(listener);
+        if (listener->listenFd >= 0) { close(listener->listenFd); listener->listenFd = -1; }
+        if (listener->pipeFirst && ws_k32().CloseHandle) { ws_k32().CloseHandle(listener->pipeFirst); listener->pipeFirst = nullptr; }
+    }
     return S_OK;
 }
 
@@ -5848,14 +5932,16 @@ HRESULT WINAPI WsAbortListener(WS_LISTENER *listener, WS_ERROR *error) {
         listener->state = WS_LISTENER_STATE_FAULTED;
         return hr;
     }
-    pthread_mutex_lock(&listener->lock);
-    listener->closing = true;
-    listener->state = WS_LISTENER_STATE_FAULTED;
-    listener_wake(listener);
-    listener_wait_idle_locked(listener);
-    if (listener->listenFd >= 0) { close(listener->listenFd); listener->listenFd = -1; }
-    if (listener->pipeFirst && ws_k32().CloseHandle) { ws_k32().CloseHandle(listener->pipeFirst); listener->pipeFirst = nullptr; }
-    pthread_mutex_unlock(&listener->lock);
+    tt::KeepErrno keep_errno;
+    {
+        tt::ScopedLock l(listener->lock);
+        listener->closing = true;
+        listener->state = WS_LISTENER_STATE_FAULTED;
+        listener_wake(listener);
+        listener_wait_idle_locked(listener);
+        if (listener->listenFd >= 0) { close(listener->listenFd); listener->listenFd = -1; }
+        if (listener->pipeFirst && ws_k32().CloseHandle) { ws_k32().CloseHandle(listener->pipeFirst); listener->pipeFirst = nullptr; }
+    }
     return S_OK;
 }
 
@@ -5863,22 +5949,22 @@ HRESULT WINAPI WsResetListener(WS_LISTENER *listener, WS_ERROR *error) {
     if (!listener) return E_INVALIDARG;
     ListenerRef lref(listener);
     if (!lref) return E_INVALIDARG;
-    pthread_mutex_lock(&listener->lock);
-    if (listener->state != WS_LISTENER_STATE_CREATED && listener->state != WS_LISTENER_STATE_CLOSED &&
-        listener->state != WS_LISTENER_STATE_FAULTED) {
-        pthread_mutex_unlock(&listener->lock);
-        return WS_E_INVALID_OPERATION;
+    {
+        tt::KeepErrno keep_errno;
+        tt::ScopedLock l(listener->lock);
+        if (listener->state != WS_LISTENER_STATE_CREATED && listener->state != WS_LISTENER_STATE_CLOSED &&
+            listener->state != WS_LISTENER_STATE_FAULTED)
+            return WS_E_INVALID_OPERATION;
+        listener_wait_idle_locked(listener);
+        if (listener->listenFd >= 0) { close(listener->listenFd); listener->listenFd = -1; }
+        if (listener->pipeFirst && ws_k32().CloseHandle) { ws_k32().CloseHandle(listener->pipeFirst); listener->pipeFirst = nullptr; }
+        if (listener->pipeWakeEvent && ws_k32().ResetEvent) ws_k32().ResetEvent(listener->pipeWakeEvent);
+        listener->pipeName.clear();
+        /* Drain wake pipe */
+        listener_drain_wake_pipe(listener);
+        listener->closing = false;
+        listener->state = WS_LISTENER_STATE_CREATED;
     }
-    listener_wait_idle_locked(listener);
-    if (listener->listenFd >= 0) { close(listener->listenFd); listener->listenFd = -1; }
-    if (listener->pipeFirst && ws_k32().CloseHandle) { ws_k32().CloseHandle(listener->pipeFirst); listener->pipeFirst = nullptr; }
-    if (listener->pipeWakeEvent && ws_k32().ResetEvent) ws_k32().ResetEvent(listener->pipeWakeEvent);
-    listener->pipeName.clear();
-    /* Drain wake pipe */
-    listener_drain_wake_pipe(listener);
-    listener->closing = false;
-    listener->state = WS_LISTENER_STATE_CREATED;
-    pthread_mutex_unlock(&listener->lock);
     if (listener->isCustom && listener->customCbs.resetListenerCallback && listener->customInstance) {
         if (!tt_code_callable((const void *)listener->customCbs.resetListenerCallback)) return E_INVALIDARG;
         tt::AppCall app;
@@ -5972,6 +6058,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
     if (!call) return E_OUTOFMEMORY;
     HRESULT hr = call->open(channel);
     if (FAILED(hr)) return hr;
+    tt::KeepErrno keep_errno;
     {
         tt::ScopedLock l(channel->lock);
         if (channel->aborted) return WS_E_OPERATION_ABORTED;
@@ -5979,28 +6066,35 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
         if (channel->wakeFd < 0) return WS_E_OTHER;
     }
 
-    pthread_mutex_lock(&listener->lock);
-    const bool isPipe = (listener->channelBinding == WS_NAMEDPIPE_CHANNEL_BINDING);
-    if (listener->closing || listener->state != WS_LISTENER_STATE_OPEN ||
-        (isPipe ? listener->pipeName.empty() : listener->listenFd < 0)) {
-        bool wasClosing = listener->closing;
-        pthread_mutex_unlock(&listener->lock);
-        return wasClosing ? WS_E_OPERATION_ABORTED : WS_E_INVALID_OPERATION;
+    bool isPipe = false;
+    pid_t self = 0;
+    int lfd = -1;
+    int wakeFd = -1;
+    HANDLE hPipe = nullptr;
+    HANDLE listPipeWake = nullptr;
+    std::u16string pname;
+    {
+        tt::ScopedLock l(listener->lock);
+        isPipe = (listener->channelBinding == WS_NAMEDPIPE_CHANNEL_BINDING);
+        if (listener->closing || listener->state != WS_LISTENER_STATE_OPEN ||
+            (isPipe ? listener->pipeName.empty() : listener->listenFd < 0))
+            return listener->closing ? WS_E_OPERATION_ABORTED : WS_E_INVALID_OPERATION;
+        if ((isPipe && !tt::try_str_reserve(pname, listener->pipeName.size())) ||
+            !tt::try_vec_grow(listener->acceptors.tids, listener->acceptors.tids.size() + 1))
+            return E_OUTOFMEMORY;
+        listener->acceptors.enter();
+        self = listener->acceptors.tids.back();
+        lfd = listener->listenFd;
+        wakeFd = listener->wakePipe[0];
+        hPipe = isPipe ? std::exchange(listener->pipeFirst, nullptr) : nullptr;
+        listPipeWake = listener->pipeWakeEvent;
+        if (isPipe) pname = listener->pipeName;
     }
-    listener->acceptors.enter();
-    pid_t self = listener->acceptors.tids.back();
-    int lfd = listener->listenFd;
-    int wakeFd = listener->wakePipe[0];
-    HANDLE hPipe = isPipe ? std::exchange(listener->pipeFirst, nullptr) : nullptr;
-    HANDLE listPipeWake = listener->pipeWakeEvent;
-    std::u16string pname = isPipe ? listener->pipeName : std::u16string();
-    pthread_mutex_unlock(&listener->lock);
 
     auto release_acceptor = [&]() {
-        pthread_mutex_lock(&listener->lock);
+        tt::ScopedLock l(listener->lock);
         listener->acceptors.leave(self);
         if (listener->acceptors.idle()) pthread_cond_broadcast(&listener->cond);
-        pthread_mutex_unlock(&listener->lock);
     };
 
     if (isPipe) {
@@ -6070,13 +6164,12 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
         k.CloseHandle(opEv);
         if (SUCCEEDED(acceptHr)) {
             /* Pre-create next listening instance so back-to-back clients connect without racing */
-            pthread_mutex_lock(&listener->lock);
+            tt::ScopedLock l(listener->lock);
             if (!listener->closing && !listener->pipeFirst) {
                 HANDLE hNext = k.CreateNamedPipeW((const WCHAR *)pname.c_str(),
                                                   0x00000003u | 0x40000000u, 0, 255u, 65536u, 65536u, 0, nullptr);
                 if (hNext != INVALID_HANDLE_VALUE) listener->pipeFirst = hNext;
             }
-            pthread_mutex_unlock(&listener->lock);
         }
         release_acceptor();
         {
@@ -6206,30 +6299,25 @@ struct WS_SERVICE_PROXY {
 
 
 static HRESULT apply_proxy_properties(WS_SERVICE_PROXY *p, const WS_PROXY_PROPERTY *props, ULONG count) {
-    if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
+    if (count > 0 && (!props || !probe_read_t(props, count))) return E_INVALIDARG;
     for (ULONG i = 0; i < count; ++i) {
-        const auto pr = props[i];
-        if (!pr.value || !probe_read(pr.value, pr.valueSize)) return E_INVALIDARG;
+        WS_PROXY_PROPERTY pr{};
+        if (!ws_take(props + i, &pr) || !pr.value || !probe_read(pr.value, pr.valueSize)) return E_INVALIDARG;
         switch (pr.id) {
             case WS_PROXY_PROPERTY_CALL_TIMEOUT:
-                if (pr.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&p->callTimeout, pr.value, sizeof(ULONG));
+                if (pr.valueSize != sizeof(ULONG) || !ws_peek_raw(&p->callTimeout, pr.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_PROXY_PROPERTY_MAX_CALL_POOL_SIZE:
-                if (pr.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&p->maxCallPoolSize, pr.value, sizeof(ULONG));
+                if (pr.valueSize != sizeof(ULONG) || !ws_peek_raw(&p->maxCallPoolSize, pr.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_PROXY_PROPERTY_MAX_PENDING_CALLS:
-                if (pr.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&p->maxPendingCalls, pr.value, sizeof(ULONG));
+                if (pr.valueSize != sizeof(ULONG) || !ws_peek_raw(&p->maxPendingCalls, pr.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_PROXY_PROPERTY_MAX_CLOSE_TIMEOUT:
-                if (pr.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&p->maxCloseTimeout, pr.value, sizeof(ULONG));
+                if (pr.valueSize != sizeof(ULONG) || !ws_peek_raw(&p->maxCloseTimeout, pr.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case WS_PROXY_FAULT_LANG_ID:
-                if (pr.valueSize != sizeof(WORD)) return E_INVALIDARG;
-                memcpy(&p->faultLangId, pr.value, sizeof(WORD));
+                if (pr.valueSize != sizeof(WORD) || !ws_peek_raw(&p->faultLangId, pr.value, sizeof(WORD))) return E_INVALIDARG;
                 break;
             case WS_PROXY_PROPERTY_MESSAGE_PROPERTIES:
                 break;
@@ -6245,8 +6333,7 @@ HRESULT WINAPI WsCreateServiceProxy(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BIND
                                     const WS_PROXY_PROPERTY *proxyProperties, ULONG proxyPropertyCount,
                                     const WS_CHANNEL_PROPERTY *channelProperties, ULONG channelPropertyCount,
                                     WS_SERVICE_PROXY **serviceProxy, WS_ERROR *error) {
-    if (!probe_write_t(serviceProxy)) return E_INVALIDARG;
-    *serviceProxy = nullptr;
+    if (!probe_write_t(serviceProxy) || !tt_poke(serviceProxy, (WS_SERVICE_PROXY *)nullptr)) return E_INVALIDARG;
 
     WS_SERVICE_PROXY *p = new (std::nothrow) WS_SERVICE_PROXY();
     if (!p) return E_OUTOFMEMORY;
@@ -6262,7 +6349,11 @@ HRESULT WINAPI WsCreateServiceProxy(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BIND
     }
     if (FAILED(hr)) { delete p; return hr; }
     ws_obj_register(p, MAGIC_PROXY);
-    *serviceProxy = p;
+    if (!tt_poke(serviceProxy, p)) {
+        ws_obj_unregister(p, MAGIC_PROXY);
+        delete p;
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -6293,8 +6384,8 @@ static HRESULT read_template(WS_BINDING_TEMPLATE_TYPE type, const void *templ, U
     *security = nullptr;
     auto join = [&](size_t off, size_t templOff, Props *out) -> HRESULT {
         Props a{}, b{};
-        if (policy) memcpy(&a, (const BYTE *)policy + off, sizeof a);
-        if (templ) memcpy(&b, (const BYTE *)templ + templOff, sizeof b);
+        if (policy && !ws_peek_raw(&a, (const BYTE *)policy + off, sizeof a)) return E_INVALIDARG;
+        if (templ && !ws_peek_raw(&b, (const BYTE *)templ + templOff, sizeof b)) return E_INVALIDARG;
         size_t bytes = 0;
         if (!a.count) a.p = nullptr;
         if (!b.count) b.p = nullptr;
@@ -6304,8 +6395,8 @@ static HRESULT read_template(WS_BINDING_TEMPLATE_TYPE type, const void *templ, U
         if (!bytes) return S_OK;
         auto *all = (WS_CHANNEL_PROPERTY *)heap_alloc_zero(heap, bytes);
         if (!all) return WS_E_QUOTA_EXCEEDED;
-        if (a.count) memcpy(all, a.p, a.count * sizeof *all);
-        if (b.count) memcpy(all + a.count, b.p, b.count * sizeof *all);
+        if (a.count && !ws_peek_raw(all, a.p, a.count * sizeof *all)) return E_INVALIDARG;
+        if (b.count && !ws_peek_raw(all + a.count, b.p, b.count * sizeof *all)) return E_INVALIDARG;
         out->p = all;
         out->count = a.count + b.count;
         return S_OK;
@@ -6341,7 +6432,8 @@ static HRESULT read_template(WS_BINDING_TEMPLATE_TYPE type, const void *templ, U
         Props pr{};
         hr = join(head + i * sizeof(Props), head + i * step, &pr);
         desc->b[i].binding = { bindings[i], (WS_SECURITY_BINDING_PROPERTY *)pr.p, pr.count };
-        if (templ) memcpy(&desc->b[i].localCertCredential, (const BYTE *)templ + head + i * step + sizeof(Props), sizeof(void *));
+        if (templ && !ws_peek_raw(&desc->b[i].localCertCredential, (const BYTE *)templ + head + i * step + sizeof(Props), sizeof(void *)))
+            return E_INVALIDARG;
         desc->list[i] = &desc->b[i].binding;
     }
     if (FAILED(hr)) return hr;
@@ -6356,8 +6448,7 @@ HRESULT WINAPI WsCreateServiceProxyFromTemplate(WS_CHANNEL_TYPE channelType,
                                                 void *templateValue, ULONG templateSize,
                                                 const void *templateDescription, ULONG templateDescriptionSize,
                                                 WS_SERVICE_PROXY **serviceProxy, WS_ERROR *error) {
-    if (!probe_write_t(serviceProxy)) return E_INVALIDARG;
-    *serviceProxy = nullptr;
+    if (!probe_write_t(serviceProxy) || !tt_poke(serviceProxy, (WS_SERVICE_PROXY *)nullptr)) return E_INVALIDARG;
     if (!templateDescription) return E_INVALIDARG;
     WS_HEAP *tmp = nullptr;
     WS_CHANNEL_PROPERTIES chProps{};
@@ -6446,24 +6537,19 @@ HRESULT WINAPI WsGetServiceProxyProperty(WS_SERVICE_PROXY *serviceProxy, WS_PROX
             return E_INVALIDARG; /* write-only on Windows */
         case WS_PROXY_PROPERTY_MAX_CALL_POOL_SIZE:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            memcpy(value, &serviceProxy->maxCallPoolSize, sizeof(ULONG));
-            return S_OK;
+            return ws_poke_raw(value, &serviceProxy->maxCallPoolSize, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
         case WS_PROXY_PROPERTY_STATE:
             if (valueSize != sizeof(WS_SERVICE_PROXY_STATE)) return E_INVALIDARG;
-            memcpy(value, &serviceProxy->state, sizeof(WS_SERVICE_PROXY_STATE));
-            return S_OK;
+            return ws_poke_raw(value, &serviceProxy->state, sizeof(WS_SERVICE_PROXY_STATE)) ? S_OK : E_INVALIDARG;
         case WS_PROXY_PROPERTY_MAX_PENDING_CALLS:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            memcpy(value, &serviceProxy->maxPendingCalls, sizeof(ULONG));
-            return S_OK;
+            return ws_poke_raw(value, &serviceProxy->maxPendingCalls, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
         case WS_PROXY_PROPERTY_MAX_CLOSE_TIMEOUT:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            memcpy(value, &serviceProxy->maxCloseTimeout, sizeof(ULONG));
-            return S_OK;
+            return ws_poke_raw(value, &serviceProxy->maxCloseTimeout, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
         case WS_PROXY_FAULT_LANG_ID:
             if (valueSize != sizeof(WORD)) return E_INVALIDARG;
-            memcpy(value, &serviceProxy->faultLangId, sizeof(WORD));
-            return S_OK;
+            return ws_poke_raw(value, &serviceProxy->faultLangId, sizeof(WORD)) ? S_OK : E_INVALIDARG;
         default:
             return E_INVALIDARG;
     }
@@ -6473,9 +6559,19 @@ HRESULT WINAPI WsAbandonCall(WS_SERVICE_PROXY *serviceProxy, ULONG callId, WS_ER
     if (!serviceProxy) return E_INVALIDARG;
     ProxyRef pref(serviceProxy);
     if (!pref) return E_INVALIDARG;
-    pthread_mutex_lock(&serviceProxy->lock);
+    tt::ScopedLock l(serviceProxy->lock);
+    if (serviceProxy->abandonedCalls.count(callId)) return S_OK;
+    size_t next = serviceProxy->abandonedCalls.size() + 1;
+    size_t bc = serviceProxy->abandonedCalls.bucket_count();
+    size_t probeBytes = 64u;
+    if (next > bc) {
+        size_t nb = std::max<size_t>(bc * 2 + 16u, 32u);
+        size_t bbytes = 0;
+        if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(bbytes, (size_t)64u, &probeBytes))
+            return E_OUTOFMEMORY;
+    }
+    if (!tt::try_alloc_probe(probeBytes)) return E_OUTOFMEMORY;
     serviceProxy->abandonedCalls.insert(callId);
-    pthread_mutex_unlock(&serviceProxy->lock);
     return S_OK;
 }
 
@@ -6548,23 +6644,25 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
     for (ULONG i = 0; i < callPropertyCount; ++i) {
         WS_CALL_PROPERTY cp;
         if (!ws_take(&callProperties[i], &cp) || !cp.value || !probe_read(cp.value, cp.valueSize)) return E_INVALIDARG;
-        if (cp.id == WS_CALL_PROPERTY_CHECK_MUST_UNDERSTAND && cp.valueSize == sizeof(BOOL))
-            memcpy(&checkMu, cp.value, sizeof(BOOL));
-        else if (cp.id == WS_CALL_PROPERTY_SEND_MESSAGE_CONTEXT && cp.valueSize == sizeof(sendCb)) {
-            memcpy(&sendCb, cp.value, sizeof(sendCb));
+        if (cp.id == WS_CALL_PROPERTY_CHECK_MUST_UNDERSTAND && cp.valueSize == sizeof(BOOL)) {
+            if (!ws_peek_raw(&checkMu, cp.value, sizeof(BOOL))) return E_INVALIDARG;
+        } else if (cp.id == WS_CALL_PROPERTY_SEND_MESSAGE_CONTEXT && cp.valueSize == sizeof(sendCb)) {
+            if (!ws_peek_raw(&sendCb, cp.value, sizeof(sendCb))) return E_INVALIDARG;
             if (sendCb.callback && !tt_code_callable((const void *)sendCb.callback)) return E_INVALIDARG;
         } else if (cp.id == WS_CALL_PROPERTY_RECEIVE_MESSAGE_CONTEXT && cp.valueSize == sizeof(recvCb)) {
-            memcpy(&recvCb, cp.value, sizeof(recvCb));
+            if (!ws_peek_raw(&recvCb, cp.value, sizeof(recvCb))) return E_INVALIDARG;
             if (recvCb.callback && !tt_code_callable((const void *)recvCb.callback)) return E_INVALIDARG;
+        } else if (cp.id == WS_CALL_PROPERTY_CALL_ID && cp.valueSize == sizeof(ULONG)) {
+            if (!ws_peek_raw(&callId, cp.value, sizeof(ULONG))) return E_INVALIDARG;
         }
-        else if (cp.id == WS_CALL_PROPERTY_CALL_ID && cp.valueSize == sizeof(ULONG))
-            memcpy(&callId, cp.value, sizeof(ULONG));
     }
 
     if (callId != 0) {
-        pthread_mutex_lock(&serviceProxy->lock);
-        bool aband = serviceProxy->abandonedCalls.count(callId) != 0;
-        pthread_mutex_unlock(&serviceProxy->lock);
+        bool aband = false;
+        {
+            tt::ScopedLock l(serviceProxy->lock);
+            aband = serviceProxy->abandonedCalls.count(callId) != 0;
+        }
         if (aband) return WS_E_OPERATION_ABANDONED;
     }
 
@@ -6636,23 +6734,22 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
                             const void *argSrc = nullptr;
                             if (!ws_take_at(sd->fields, pd.inputMessageIndex, &field) || !ws_take(&arguments[i], &argSrc)) { hr = E_INVALIDARG; break; }
                             if (pd.outputMessageIndex != 0xFFFF && argSrc) {
-                                if (!probe_read(argSrc, sizeof(void *))) { hr = E_INVALIDARG; break; }
-                                memcpy(&argSrc, argSrc, sizeof(void *));
+                                if (!ws_peek_raw(&argSrc, argSrc, sizeof(void *))) { hr = E_INVALIDARG; break; }
                             }
                             size_t endOff = 0;
                             if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) {
                                 if (argSrc && tt::checked_add((size_t)f->countOffset, sizeof(ULONG), &endOff) &&
-                                    endOff <= inBodyBuf.size() && probe_read(argSrc, sizeof(ULONG)))
-                                    memcpy(inBodyBuf.data() + f->countOffset, argSrc, sizeof(ULONG));
+                                    endOff <= inBodyBuf.size() && probe_read(argSrc, sizeof(ULONG)) &&
+                                    !ws_peek_raw(inBodyBuf.data() + f->countOffset, argSrc, sizeof(ULONG))) { hr = E_INVALIDARG; break; }
                             } else if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY) {
                                 if (argSrc && tt::checked_add((size_t)f->offset, sizeof(void *), &endOff) &&
-                                    endOff <= inBodyBuf.size() && probe_read(argSrc, sizeof(void *)))
-                                    memcpy(inBodyBuf.data() + f->offset, argSrc, sizeof(void *));
+                                    endOff <= inBodyBuf.size() && probe_read(argSrc, sizeof(void *)) &&
+                                    !ws_peek_raw(inBodyBuf.data() + f->offset, argSrc, sizeof(void *))) { hr = E_INVALIDARG; break; }
                             } else {
                                 ULONG sz = (f->options & WS_FIELD_POINTER) ? (ULONG)sizeof(void *) : ws_type_size(f->type, f->typeDescription);
                                 if (sz > 0 && argSrc && tt::checked_add((size_t)f->offset, (size_t)sz, &endOff) &&
-                                    endOff <= inBodyBuf.size() && probe_read(argSrc, sz))
-                                    memcpy(inBodyBuf.data() + f->offset, argSrc, sz);
+                                    endOff <= inBodyBuf.size() && probe_read(argSrc, sz) &&
+                                    !ws_peek_raw(inBodyBuf.data() + f->offset, argSrc, sz)) { hr = E_INVALIDARG; break; }
                             }
                         }
                     }
@@ -6753,22 +6850,22 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
                     if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) {
                         if (tt::checked_add((size_t)f->countOffset, sizeof(ULONG), &endOff) &&
                             endOff <= outBodyBuf.size() && probe_write(argDst, sizeof(ULONG)))
-                            memcpy(argDst, outBodyBuf.data() + f->countOffset, sizeof(ULONG));
+                            ws_poke_raw(argDst, outBodyBuf.data() + f->countOffset, sizeof(ULONG));
                     } else if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY) {
                         if (tt::checked_add((size_t)f->offset, sizeof(void *), &endOff) &&
                             endOff <= outBodyBuf.size() && probe_write(argDst, sizeof(void *)))
-                            memcpy(argDst, outBodyBuf.data() + f->offset, sizeof(void *));
+                            ws_poke_raw(argDst, outBodyBuf.data() + f->offset, sizeof(void *));
                     } else {
                         ULONG sz = (f->options & WS_FIELD_POINTER) ? (ULONG)sizeof(void *) : ws_type_size(f->type, f->typeDescription);
                         if (sz > 0 && tt::checked_add((size_t)f->offset, (size_t)sz, &endOff) &&
                             endOff <= outBodyBuf.size() && probe_write(argDst, sz))
-                            memcpy(argDst, outBodyBuf.data() + f->offset, sz);
+                            ws_poke_raw(argDst, outBodyBuf.data() + f->offset, sz);
                     }
                 }
             }
         } else if (const void *arg = nullptr; SUCCEEDED(hr) && !hasOutSd && !outBodyBuf.empty() && operation->parameterCount >= 2 &&
                    ws_take(&arguments[1], &arg) && probe_write((void *)arg, outBodyBuf.size())) {
-            memcpy((void *)arg, outBodyBuf.data(), outBodyBuf.size());
+            ws_poke_raw((void *)arg, outBodyBuf.data(), outBodyBuf.size());
         }
     }
 
@@ -6843,9 +6940,9 @@ HRESULT WINAPI WsCreateServiceEndpointFromTemplate(WS_CHANNEL_TYPE channelType,
                                                    void *templateValue, ULONG templateSize,
                                                    const void *templateDescription, ULONG templateDescriptionSize,
                                                    WS_SERVICE_ENDPOINT **serviceEndpoint, WS_ERROR *error) {
-    if (!ws_obj_valid(heap, MAGIC_HEAP) || !probe_write_t(serviceEndpoint))
+    if (!ws_obj_valid(heap, MAGIC_HEAP) || !probe_write_t(serviceEndpoint) ||
+        !tt_poke(serviceEndpoint, (WS_SERVICE_ENDPOINT *)nullptr))
         return E_INVALIDARG;
-    *serviceEndpoint = nullptr;
     if (authorizationCallback && !tt_code_callable((const void *)authorizationCallback))
         return E_INVALIDARG;
 
@@ -6857,47 +6954,46 @@ HRESULT WINAPI WsCreateServiceEndpointFromTemplate(WS_CHANNEL_TYPE channelType,
     ep->authorizationCallback = authorizationCallback;
     ep->properties = properties;
     ep->propertyCount = propertyCount;
-    if (addressUrl && probe_ws_string(addressUrl)) {
-        HRESULT hr = heap_dup_ws_string(heap, *addressUrl, &ep->address.url, true);
-        if (FAILED(hr)) return hr;
+    if (addressUrl) {
+        WS_STRING addrCopy{};
+        std::u16string u16;
+        if (ws_take(addressUrl, &addrCopy) && SUCCEEDED(ws_take_u16(addrCopy, u16))) {
+            WS_STRING local{ (ULONG)u16.size(), u16.empty() ? nullptr : (WCHAR *)u16.data() };
+            HRESULT hr = heap_dup_ws_string(heap, local, &ep->address.url, true);
+            if (FAILED(hr)) return hr;
+        }
     }
     HRESULT hr = read_template(templateType, templateValue, templateSize, templateDescription, templateDescriptionSize,
                                heap, &ep->channelProperties, &ep->securityDescription);
     if (FAILED(hr)) return hr;
-    *serviceEndpoint = ep;
-    return S_OK;
+    return tt_poke(serviceEndpoint, ep) ? S_OK : E_INVALIDARG;
 }
 
 HRESULT WINAPI WsCreateServiceHost(const WS_SERVICE_ENDPOINT **endpoints, const USHORT endpointCount,
                                    const WS_SERVICE_PROPERTY *serviceProperties, ULONG servicePropertyCount,
                                    WS_SERVICE_HOST **serviceHost, WS_ERROR *error) {
-    if (!probe_write_t(serviceHost)) return E_INVALIDARG;
-    *serviceHost = nullptr;
-    if (endpointCount > 0 && !probe_read_t(endpoints, endpointCount)) return E_INVALIDARG;
-    if (servicePropertyCount > 0 && !probe_read_t(serviceProperties, servicePropertyCount)) return E_INVALIDARG;
+    if (!probe_write_t(serviceHost) || !tt_poke(serviceHost, (WS_SERVICE_HOST *)nullptr)) return E_INVALIDARG;
+    if (endpointCount > 0 && (!endpoints || !probe_read_t(endpoints, endpointCount))) return E_INVALIDARG;
+    if (servicePropertyCount > 0 && (!serviceProperties || !probe_read_t(serviceProperties, servicePropertyCount))) return E_INVALIDARG;
 
     auto *h = new (std::nothrow) WS_SERVICE_HOST();
     if (!h) return E_OUTOFMEMORY;
 
     for (ULONG i = 0; i < servicePropertyCount; ++i) {
-        const auto p = serviceProperties[i];
-        if (!p.value || !probe_read(p.value, p.valueSize)) { delete h; return E_INVALIDARG; }
+        WS_SERVICE_PROPERTY p{};
+        if (!ws_take(serviceProperties + i, &p) || !p.value || !probe_read(p.value, p.valueSize)) { delete h; return E_INVALIDARG; }
         switch (p.id) {
             case WS_SERVICE_PROPERTY_HOST_USER_STATE:
-                if (p.valueSize != sizeof(void *)) { delete h; return E_INVALIDARG; }
-                memcpy(&h->hostUserState, p.value, sizeof(void *));
+                if (p.valueSize != sizeof(void *) || !ws_peek_raw(&h->hostUserState, p.value, sizeof(void *))) { delete h; return E_INVALIDARG; }
                 break;
             case WS_SERVICE_PROPERTY_FAULT_DISCLOSURE:
-                if (p.valueSize != sizeof(WS_FAULT_DISCLOSURE)) { delete h; return E_INVALIDARG; }
-                memcpy(&h->faultDisclosure, p.value, sizeof(WS_FAULT_DISCLOSURE));
+                if (p.valueSize != sizeof(WS_FAULT_DISCLOSURE) || !ws_peek_raw(&h->faultDisclosure, p.value, sizeof(WS_FAULT_DISCLOSURE))) { delete h; return E_INVALIDARG; }
                 break;
             case WS_SERVICE_PROPERTY_FAULT_LANGID:
-                if (p.valueSize != sizeof(WORD)) { delete h; return E_INVALIDARG; }
-                memcpy(&h->faultLangId, p.value, sizeof(WORD));
+                if (p.valueSize != sizeof(WORD) || !ws_peek_raw(&h->faultLangId, p.value, sizeof(WORD))) { delete h; return E_INVALIDARG; }
                 break;
             case WS_SERVICE_PROPERTY_CLOSE_TIMEOUT:
-                if (p.valueSize != sizeof(ULONG)) { delete h; return E_INVALIDARG; }
-                memcpy(&h->closeTimeout, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&h->closeTimeout, p.value, sizeof(ULONG))) { delete h; return E_INVALIDARG; }
                 break;
             default:
                 break;
@@ -6921,9 +7017,10 @@ HRESULT WINAPI WsCreateServiceHost(const WS_SERVICE_ENDPOINT **endpoints, const 
             e->hasContract = true;
             e->ep.contract = &e->contractCopy;
         }
-        if (probe_ws_string(&e->ep.address.url) && e->ep.address.url.length > 0) {
-            e->urlCopy.assign((const char16_t *)e->ep.address.url.chars, e->ep.address.url.length);
-            e->ep.address.url.chars = (WCHAR *)e->urlCopy.data();
+        if (e->ep.address.url.length > 0) {
+            HRESULT uhr = ws_take_u16(e->ep.address.url, e->urlCopy);
+            if (uhr == E_OUTOFMEMORY) { delete e; delete h; return E_OUTOFMEMORY; }
+            if (SUCCEEDED(uhr)) e->ep.address.url.chars = (WCHAR *)e->urlCopy.data();
         }
         HRESULT hr = WsCreateListener(e->ep.channelType, e->ep.channelBinding, nullptr, 0,
                                       e->ep.securityDescription, &e->listener, error);
@@ -6932,7 +7029,11 @@ HRESULT WINAPI WsCreateServiceHost(const WS_SERVICE_ENDPOINT **endpoints, const 
     }
 
     ws_obj_register(h, MAGIC_HOST);
-    *serviceHost = h;
+    if (!tt_poke(serviceHost, h)) {
+        ws_obj_unregister(h, MAGIC_HOST);
+        delete h;
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -7194,15 +7295,17 @@ static void *service_host_accept_thread(void *arg) {
             if (host->stopFlag.load(std::memory_order_acquire)) break;
             continue;
         }
-        pthread_mutex_lock(&host->lock);
-        if (host->stopFlag.load(std::memory_order_acquire)) {
-            pthread_mutex_unlock(&host->lock);
+        bool stopped = false;
+        {
+            tt::ScopedLock l(host->lock);
+            stopped = host->stopFlag.load(std::memory_order_acquire);
+            if (!stopped) entry->activeChannel = ch;
+        }
+        if (stopped) {
             WsCloseChannel(ch, nullptr, nullptr);
             WsFreeChannel(ch);
             break;
         }
-        entry->activeChannel = ch;
-        pthread_mutex_unlock(&host->lock);
 
         /* Handle request/reply loop on accepted channel (keep-alive HTTP and duplex session net.tcp) */
         WS_MESSAGE *inMsg = nullptr, *outMsg = nullptr;
@@ -7268,9 +7371,10 @@ static void *service_host_accept_thread(void *arg) {
         if (outMsg) WsFreeMessage(outMsg);
         if (inMsg) WsFreeMessage(inMsg);
 
-        pthread_mutex_lock(&host->lock);
-        entry->activeChannel = nullptr;
-        pthread_mutex_unlock(&host->lock);
+        {
+            tt::ScopedLock l(host->lock);
+            entry->activeChannel = nullptr;
+        }
 
         WsCloseChannel(ch, nullptr, nullptr);
         WsFreeChannel(ch);
@@ -7307,10 +7411,11 @@ HRESULT WINAPI WsOpenServiceHost(WS_SERVICE_HOST *serviceHost, const WS_ASYNC_CO
             WsAbortServiceHost(serviceHost, nullptr);
             return E_OUTOFMEMORY;
         }
-        pthread_mutex_lock(&serviceHost->lock);
-        e->thread = tid;
-        e->threadRunning = true;
-        pthread_mutex_unlock(&serviceHost->lock);
+        {
+            tt::ScopedLock l(serviceHost->lock);
+            e->thread = tid;
+            e->threadRunning = true;
+        }
     }
     serviceHost->state = WS_SERVICE_HOST_STATE_OPEN;
     return S_OK;
@@ -7320,16 +7425,21 @@ static void host_stop_all(WS_SERVICE_HOST *h, bool abortMode) {
     h->stopFlag.store(true, std::memory_order_release);
     std::vector<WS_LISTENER *> listeners;
     std::vector<pthread_t> toJoin;
-    pthread_mutex_lock(&h->lock);
-    for (auto *e : h->endpoints) {
-        if (e->activeChannel) channel_abort_native(e->activeChannel);
-        if (e->listener) listeners.push_back(e->listener);
-        if (e->threadRunning) {
-            toJoin.push_back(e->thread);
-            e->threadRunning = false;
+    bool haveLists = tt::try_vec_grow(listeners, h->endpoints.size()) &&
+                     tt::try_vec_grow(toJoin, h->endpoints.size());
+    {
+        tt::ScopedLock l(h->lock);
+        for (auto *e : h->endpoints) {
+            if (e->activeChannel) channel_abort_native(e->activeChannel);
+            if (haveLists) {
+                if (e->listener) listeners.push_back(e->listener);
+                if (e->threadRunning) {
+                    toJoin.push_back(e->thread);
+                    e->threadRunning = false;
+                }
+            }
         }
     }
-    pthread_mutex_unlock(&h->lock);
 
     for (auto *l : listeners) {
         if (abortMode) WsAbortListener(l, nullptr);
@@ -7389,24 +7499,19 @@ HRESULT WINAPI WsGetServiceHostProperty(WS_SERVICE_HOST *serviceHost, WS_SERVICE
     switch (id) {
         case WS_SERVICE_PROPERTY_HOST_USER_STATE:
             if (valueSize != sizeof(void *)) return E_INVALIDARG;
-            memcpy(value, &serviceHost->hostUserState, sizeof(void *));
-            return S_OK;
+            return ws_poke_raw(value, &serviceHost->hostUserState, sizeof(void *)) ? S_OK : E_INVALIDARG;
         case WS_SERVICE_PROPERTY_FAULT_DISCLOSURE:
             if (valueSize != sizeof(WS_FAULT_DISCLOSURE)) return E_INVALIDARG;
-            memcpy(value, &serviceHost->faultDisclosure, sizeof(WS_FAULT_DISCLOSURE));
-            return S_OK;
+            return ws_poke_raw(value, &serviceHost->faultDisclosure, sizeof(WS_FAULT_DISCLOSURE)) ? S_OK : E_INVALIDARG;
         case WS_SERVICE_PROPERTY_FAULT_LANGID:
             if (valueSize != sizeof(WORD)) return E_INVALIDARG;
-            memcpy(value, &serviceHost->faultLangId, sizeof(WORD));
-            return S_OK;
+            return ws_poke_raw(value, &serviceHost->faultLangId, sizeof(WORD)) ? S_OK : E_INVALIDARG;
         case WS_SERVICE_PROPERTY_HOST_STATE:
             if (valueSize != sizeof(WS_SERVICE_HOST_STATE)) return E_INVALIDARG;
-            memcpy(value, &serviceHost->state, sizeof(WS_SERVICE_HOST_STATE));
-            return S_OK;
+            return ws_poke_raw(value, &serviceHost->state, sizeof(WS_SERVICE_HOST_STATE)) ? S_OK : E_INVALIDARG;
         case WS_SERVICE_PROPERTY_CLOSE_TIMEOUT:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            memcpy(value, &serviceHost->closeTimeout, sizeof(ULONG));
-            return S_OK;
+            return ws_poke_raw(value, &serviceHost->closeTimeout, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
         default:
             return E_INVALIDARG;
     }
@@ -7418,8 +7523,7 @@ HRESULT WINAPI WsGetOperationContextProperty(const WS_OPERATION_CONTEXT *context
     if (!valid_opctx(context) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
     auto write_ptr = [&](const void *p) -> HRESULT {
         if (valueSize != sizeof(void *)) return E_INVALIDARG;
-        memcpy(value, &p, sizeof(void *));
-        return S_OK;
+        return ws_poke_raw(value, &p, sizeof(void *)) ? S_OK : E_INVALIDARG;
     };
     switch (id) {
         case WS_OPERATION_CONTEXT_PROPERTY_CHANNEL:              return write_ptr(context->channel);
@@ -7432,8 +7536,7 @@ HRESULT WINAPI WsGetOperationContextProperty(const WS_OPERATION_CONTEXT *context
         case WS_OPERATION_CONTEXT_PROPERTY_LISTENER:             return write_ptr(context->listener);
         case WS_OPERATION_CONTEXT_PROPERTY_ENDPOINT_ADDRESS:
             if (valueSize != sizeof(WS_ENDPOINT_ADDRESS)) return E_INVALIDARG;
-            memcpy(value, &context->endpointAddress, sizeof(WS_ENDPOINT_ADDRESS));
-            return S_OK;
+            return ws_poke_raw(value, &context->endpointAddress, sizeof(WS_ENDPOINT_ADDRESS)) ? S_OK : E_INVALIDARG;
         default:
             return E_INVALIDARG;
     }
@@ -7446,16 +7549,12 @@ HRESULT WINAPI WsRegisterOperationForCancel(const WS_OPERATION_CONTEXT *context,
     if (!valid_opctx(context) || !tt_code_callable((const void *)cancelCallback)) return E_INVALIDARG;
     if (freestateCallback && !tt_code_callable((const void *)freestateCallback)) return E_INVALIDARG;
     auto *ctx = const_cast<WS_OPERATION_CONTEXT *>(context);
-    pthread_mutex_lock(&ctx->cancelLock);
-    if (ctx->cancelRegistered) {
-        pthread_mutex_unlock(&ctx->cancelLock);
-        return WS_E_INVALID_OPERATION;
-    }
+    tt::ScopedLock l(ctx->cancelLock);
+    if (ctx->cancelRegistered) return WS_E_INVALID_OPERATION;
     ctx->cancelRegistered = true;
     ctx->cancelCb = cancelCallback;
     ctx->freeStateCb = freestateCallback;
     ctx->cancelUserState = userState;
-    pthread_mutex_unlock(&ctx->cancelLock);
     return S_OK;
 }
 
@@ -7502,23 +7601,27 @@ static bool valid_policy(const WS_POLICY *p) {
 
 HRESULT WINAPI WsCreateMetadata(const WS_METADATA_PROPERTY *properties, ULONG propertyCount,
                                 WS_METADATA **metadata, WS_ERROR *error) {
-    if (!probe_write_t(metadata)) return E_INVALIDARG;
-    *metadata = nullptr;
-    if (propertyCount > 0 && !probe_read_t(properties, propertyCount)) return E_INVALIDARG;
+    if (!probe_write_t(metadata) || !tt_poke(metadata, (WS_METADATA *)nullptr)) return E_INVALIDARG;
+    if (propertyCount > 0 && (!properties || !probe_read_t(properties, propertyCount))) return E_INVALIDARG;
     auto *m = new (std::nothrow) WS_METADATA();
     if (!m) return E_OUTOFMEMORY;
     HRESULT hr = WsCreateHeap(4u * 1024u * 1024u, 0, nullptr, 0, &m->heap, error);
     if (FAILED(hr)) { delete m; return hr; }
     for (ULONG i = 0; i < propertyCount; ++i) {
-        const auto p = properties[i];
-        if (!p.value || !probe_read(p.value, p.valueSize)) { delete m; return E_INVALIDARG; }
-        if (p.id == WS_METADATA_PROPERTY_MAX_DOCUMENTS && p.valueSize == sizeof(ULONG))
-            memcpy(&m->maxDocuments, p.value, sizeof(ULONG));
-        else if (p.id == WS_METADATA_PROPERTY_VERIFY_HOST_NAMES && p.valueSize == sizeof(BOOL))
-            memcpy(&m->verifyHostNames, p.value, sizeof(BOOL));
+        WS_METADATA_PROPERTY p{};
+        if (!ws_take(properties + i, &p) || !p.value || !probe_read(p.value, p.valueSize)) { delete m; return E_INVALIDARG; }
+        if (p.id == WS_METADATA_PROPERTY_MAX_DOCUMENTS && p.valueSize == sizeof(ULONG)) {
+            if (!ws_peek_raw(&m->maxDocuments, p.value, sizeof(ULONG))) { delete m; return E_INVALIDARG; }
+        } else if (p.id == WS_METADATA_PROPERTY_VERIFY_HOST_NAMES && p.valueSize == sizeof(BOOL)) {
+            if (!ws_peek_raw(&m->verifyHostNames, p.value, sizeof(BOOL))) { delete m; return E_INVALIDARG; }
+        }
     }
     ws_obj_register(m, MAGIC_META);
-    *metadata = m;
+    if (!tt_poke(metadata, m)) {
+        ws_obj_unregister(m, MAGIC_META);
+        delete m;
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -7556,16 +7659,13 @@ HRESULT WINAPI WsGetMetadataProperty(WS_METADATA *metadata, WS_METADATA_PROPERTY
     switch (id) {
         case WS_METADATA_PROPERTY_STATE:
             if (valueSize != sizeof(WS_METADATA_STATE)) return E_INVALIDARG;
-            memcpy(value, &metadata->state, sizeof(WS_METADATA_STATE));
-            return S_OK;
+            return ws_poke_raw(value, &metadata->state, sizeof(WS_METADATA_STATE)) ? S_OK : E_INVALIDARG;
         case WS_METADATA_PROPERTY_MAX_DOCUMENTS:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            memcpy(value, &metadata->maxDocuments, sizeof(ULONG));
-            return S_OK;
+            return ws_poke_raw(value, &metadata->maxDocuments, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
         case WS_METADATA_PROPERTY_VERIFY_HOST_NAMES:
             if (valueSize != sizeof(BOOL)) return E_INVALIDARG;
-            memcpy(value, &metadata->verifyHostNames, sizeof(BOOL));
-            return S_OK;
+            return ws_poke_raw(value, &metadata->verifyHostNames, sizeof(BOOL)) ? S_OK : E_INVALIDARG;
         case WS_METADATA_PROPERTY_HEAP_REQUESTED_SIZE:
             return WsGetHeapProperty(metadata->heap, WS_HEAP_PROPERTY_REQUESTED_SIZE, value, valueSize, error);
         default:
@@ -7861,9 +7961,10 @@ HRESULT WINAPI WsGetMetadataEndpoints(WS_METADATA *metadata, WS_METADATA_ENDPOIN
     if (!metadata) return E_INVALIDARG;
     MetadataRef mref(metadata);
     if (!mref || !probe_write_t(endpoints)) return E_INVALIDARG;
-    endpoints->endpointCount = (ULONG)metadata->endpoints.size();
-    endpoints->endpoints = metadata->endpoints.empty() ? nullptr : metadata->endpoints.data();
-    return S_OK;
+    WS_METADATA_ENDPOINTS out{};
+    out.endpointCount = (ULONG)metadata->endpoints.size();
+    out.endpoints = metadata->endpoints.empty() ? nullptr : metadata->endpoints.data();
+    return ws_poke_raw(endpoints, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
 }
 
 HRESULT WINAPI WsGetMissingMetadataDocumentAddress(WS_METADATA *metadata, WS_ENDPOINT_ADDRESS **address,
@@ -7871,18 +7972,17 @@ HRESULT WINAPI WsGetMissingMetadataDocumentAddress(WS_METADATA *metadata, WS_END
     if (!metadata) return E_INVALIDARG;
     MetadataRef mref(metadata);
     if (!mref || !probe_write_t(address)) return E_INVALIDARG;
-    if (metadata->missingDocIdx < metadata->missingDocs.size()) {
-        *address = metadata->missingDocs[metadata->missingDocIdx++];
-    } else {
-        *address = nullptr;
-    }
+    WS_ENDPOINT_ADDRESS *next = (metadata->missingDocIdx < metadata->missingDocs.size())
+        ? metadata->missingDocs[metadata->missingDocIdx] : nullptr;
+    if (!tt_poke(address, next)) return E_INVALIDARG;
+    if (next) metadata->missingDocIdx++;
     return S_OK;
 }
 
 HRESULT WINAPI WsGetPolicyAlternativeCount(WS_POLICY *policy, ULONG *count, WS_ERROR *error) {
     if (!valid_policy(policy) || !probe_write_t(count)) return E_INVALIDARG;
-    *count = (ULONG)policy->alternatives.size();
-    return S_OK;
+    ULONG n = (ULONG)policy->alternatives.size();
+    return tt_poke(count, n) ? S_OK : E_INVALIDARG;
 }
 
 HRESULT WINAPI WsGetPolicyProperty(WS_POLICY *policy, WS_POLICY_PROPERTY_ID id,
@@ -7891,20 +7991,16 @@ HRESULT WINAPI WsGetPolicyProperty(WS_POLICY *policy, WS_POLICY_PROPERTY_ID id,
     switch (id) {
         case WS_POLICY_PROPERTY_STATE:
             if (valueSize != sizeof(WS_POLICY_STATE)) return E_INVALIDARG;
-            memcpy(value, &policy->state, sizeof(WS_POLICY_STATE));
-            return S_OK;
+            return ws_poke_raw(value, &policy->state, sizeof(WS_POLICY_STATE)) ? S_OK : E_INVALIDARG;
         case WS_POLICY_PROPERTY_MAX_ALTERNATIVES:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            memcpy(value, &policy->maxAlternatives, sizeof(ULONG));
-            return S_OK;
+            return ws_poke_raw(value, &policy->maxAlternatives, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
         case WS_POLICY_PROPERTY_MAX_DEPTH:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            memcpy(value, &policy->maxDepth, sizeof(ULONG));
-            return S_OK;
+            return ws_poke_raw(value, &policy->maxDepth, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
         case WS_POLICY_PROPERTY_MAX_EXTENSIONS:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            memcpy(value, &policy->maxExtensions, sizeof(ULONG));
-            return S_OK;
+            return ws_poke_raw(value, &policy->maxExtensions, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
         default:
             return E_INVALIDARG;
     }
@@ -7991,9 +8087,8 @@ HRESULT WINAPI WsCreateXmlSecurityToken(WS_XML_BUFFER *tokenXml, WS_SECURITY_KEY
                                         ULONG propertyCount, WS_SECURITY_TOKEN **token, WS_ERROR *error) {
     if (!tokenXml) return E_INVALIDARG;
     XmlBufRef bref(tokenXml);
-    if (!bref || !probe_write_t(token))
+    if (!bref || !probe_write_t(token) || !tt_poke(token, (WS_SECURITY_TOKEN *)nullptr))
         return E_INVALIDARG;
-    *token = nullptr;
     if (propertyCount > 0 && !probe_read_t(properties, propertyCount)) return E_INVALIDARG;
 
     auto *t = new (std::nothrow) WS_SECURITY_TOKEN();
@@ -8010,7 +8105,8 @@ HRESULT WINAPI WsCreateXmlSecurityToken(WS_XML_BUFFER *tokenXml, WS_SECURITY_KEY
             }
         }
     }
-    if (tokenKey && probe_read_t(tokenKey)) t->keyType = tokenKey->keyHandleType;
+    WS_SECURITY_KEY_HANDLE keySnap{};
+    if (tokenKey && ws_take(tokenKey, &keySnap)) t->keyType = keySnap.keyHandleType;
     ws_obj_register(t, MAGIC_TOKEN);
     if (!tt_poke(token, t)) {
         ws_obj_unregister(t, MAGIC_TOKEN);
@@ -8037,34 +8133,27 @@ HRESULT WINAPI WsGetSecurityTokenProperty(WS_SECURITY_TOKEN *securityToken,
     switch (id) {
         case WS_SECURITY_TOKEN_PROPERTY_KEY_TYPE:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            memcpy(value, &securityToken->keyType, sizeof(ULONG));
-            return S_OK;
+            return ws_poke_raw(value, &securityToken->keyType, sizeof(ULONG)) ? S_OK : E_INVALIDARG;
         case WS_SECURITY_TOKEN_PROPERTY_VALID_FROM_TIME:
             if (valueSize != sizeof(WS_DATETIME)) return E_INVALIDARG;
-            memcpy(value, &securityToken->validFrom, sizeof(WS_DATETIME));
-            return S_OK;
+            return ws_poke_raw(value, &securityToken->validFrom, sizeof(WS_DATETIME)) ? S_OK : E_INVALIDARG;
         case WS_SECURITY_TOKEN_PROPERTY_VALID_TILL_TIME:
             if (valueSize != sizeof(WS_DATETIME)) return E_INVALIDARG;
-            memcpy(value, &securityToken->validTill, sizeof(WS_DATETIME));
-            return S_OK;
+            return ws_poke_raw(value, &securityToken->validTill, sizeof(WS_DATETIME)) ? S_OK : E_INVALIDARG;
         case WS_SECURITY_TOKEN_PROPERTY_SERIALIZED_XML:
             if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
-            memcpy(value, &securityToken->serializedXml, sizeof(WS_XML_BUFFER *));
-            return S_OK;
+            return ws_poke_raw(value, &securityToken->serializedXml, sizeof(WS_XML_BUFFER *)) ? S_OK : E_INVALIDARG;
         case WS_SECURITY_TOKEN_PROPERTY_ATTACHED_REFERENCE_XML:
             if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
-            memcpy(value, &securityToken->attachedRefXml, sizeof(WS_XML_BUFFER *));
-            return S_OK;
+            return ws_poke_raw(value, &securityToken->attachedRefXml, sizeof(WS_XML_BUFFER *)) ? S_OK : E_INVALIDARG;
         case WS_SECURITY_TOKEN_PROPERTY_UNATTACHED_REFERENCE_XML:
             if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
-            memcpy(value, &securityToken->unattachedRefXml, sizeof(WS_XML_BUFFER *));
-            return S_OK;
+            return ws_poke_raw(value, &securityToken->unattachedRefXml, sizeof(WS_XML_BUFFER *)) ? S_OK : E_INVALIDARG;
         case WS_SECURITY_TOKEN_PROPERTY_SYMMETRIC_KEY: {
             if (valueSize != sizeof(WS_BYTES)) return E_INVALIDARG;
             WS_BYTES b{ (ULONG)securityToken->symmetricKey.size(),
                         securityToken->symmetricKey.empty() ? nullptr : securityToken->symmetricKey.data() };
-            memcpy(value, &b, sizeof(b));
-            return S_OK;
+            return ws_poke_raw(value, &b, sizeof(b)) ? S_OK : E_INVALIDARG;
         }
         default:
             return E_INVALIDARG;
@@ -8079,19 +8168,16 @@ HRESULT WINAPI WsGetSecurityContextProperty(WS_SECURITY_CONTEXT *securityContext
     switch (id) {
         case WS_SECURITY_CONTEXT_PROPERTY_IDENTIFIER:
             if (valueSize != sizeof(WS_UNIQUE_ID)) return E_INVALIDARG;
-            memcpy(value, &securityContext->identifier, sizeof(WS_UNIQUE_ID));
-            return S_OK;
+            return ws_poke_raw(value, &securityContext->identifier, sizeof(WS_UNIQUE_ID)) ? S_OK : E_INVALIDARG;
         case WS_SECURITY_CONTEXT_PROPERTY_USERNAME: {
             if (valueSize != sizeof(WS_STRING)) return E_INVALIDARG;
             WS_STRING s{ (ULONG)securityContext->username.size(),
                          securityContext->username.empty() ? nullptr : (WCHAR *)securityContext->username.data() };
-            memcpy(value, &s, sizeof(s));
-            return S_OK;
+            return ws_poke_raw(value, &s, sizeof(s)) ? S_OK : E_INVALIDARG;
         }
         case WS_SECURITY_CONTEXT_PROPERTY_SAML_ASSERTION:
             if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
-            memcpy(value, &securityContext->samlAssertion, sizeof(WS_XML_BUFFER *));
-            return S_OK;
+            return ws_poke_raw(value, &securityContext->samlAssertion, sizeof(WS_XML_BUFFER *)) ? S_OK : E_INVALIDARG;
         default:
             return E_INVALIDARG;
     }
@@ -8156,13 +8242,12 @@ HRESULT WINAPI WsRequestSecurityToken(WS_CHANNEL *channel,
     (void)asyncContext;
     if (!channel) return E_INVALIDARG;
     ChannelRef cref(channel);
-    if (!cref || !probe_write_t(token)) return E_INVALIDARG;
-    *token = nullptr;
+    if (!cref || !probe_write_t(token) || !tt_poke(token, (WS_SECURITY_TOKEN *)nullptr)) return E_INVALIDARG;
     {
         tt::ScopedLock l(channel->lock);
         if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
     }
-    if (propertyCount > 0 && !probe_read_t(properties, propertyCount)) return E_INVALIDARG;
+    if (propertyCount > 0 && (!properties || !probe_read_t(properties, propertyCount))) return E_INVALIDARG;
 
     ULONG trustVer = 1; /* 1=Feb2005, 2=1.3 */
     ULONG keyType = 1;  /* 1=Symmetric, 2=Asymmetric, 3=Bearer */
@@ -8179,22 +8264,23 @@ HRESULT WINAPI WsRequestSecurityToken(WS_CHANNEL *channel,
         switch (p.id) {
             case 1: { /* WS_REQUEST_SECURITY_TOKEN_PROPERTY_APPLIES_TO */
                 WS_ENDPOINT_ADDRESS ea{};
-                if (p.valueSize != sizeof(ea) || !ws_take((const WS_ENDPOINT_ADDRESS *)p.value, &ea) ||
-                    !probe_ws_string(&ea.url))
+                std::u16string tmp;
+                if (p.valueSize != sizeof(ea) || !ws_take((const WS_ENDPOINT_ADDRESS *)p.value, &ea))
                     return E_INVALIDARG;
-                if (ea.url.chars && ea.url.length) appliesToUrl = utf16_to_utf8(ea.url.chars, ea.url.length);
+                HRESULT uhr = ws_take_u16(ea.url, tmp);
+                if (FAILED(uhr)) return uhr;
+                if (!tmp.empty()) appliesToUrl = utf16_to_utf8((const WCHAR *)tmp.data(), tmp.size());
                 break;
             }
             case 2: /* WS_REQUEST_SECURITY_TOKEN_PROPERTY_TRUST_VERSION */
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&trustVer, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&trustVer, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case 4: { /* WS_REQUEST_SECURITY_TOKEN_PROPERTY_ISSUED_TOKEN_TYPE */
                 WS_XML_STRING xs{};
                 const WS_XML_STRING *xp = (const WS_XML_STRING *)p.value;
                 if (p.valueSize != sizeof(xs) || !take_xml_string(xp, xs))
                     return E_INVALIDARG;
-                if (xs.bytes && xs.length) tokenType.assign((const char *)xs.bytes, xs.length);
+                if (HRESULT shr = ws_take_xml_bytes(xs, tokenType); FAILED(shr)) return shr;
                 break;
             }
             case 5: { /* WS_REQUEST_SECURITY_TOKEN_PROPERTY_REQUEST_ACTION */
@@ -8202,16 +8288,14 @@ HRESULT WINAPI WsRequestSecurityToken(WS_CHANNEL *channel,
                 const WS_XML_STRING *xp = (const WS_XML_STRING *)p.value;
                 if (p.valueSize != sizeof(xs) || !take_xml_string(xp, xs))
                     return E_INVALIDARG;
-                if (xs.bytes && xs.length) reqAction.assign((const char *)xs.bytes, xs.length);
+                if (HRESULT shr = ws_take_xml_bytes(xs, reqAction); FAILED(shr)) return shr;
                 break;
             }
             case 7: /* WS_REQUEST_SECURITY_TOKEN_PROPERTY_ISSUED_TOKEN_KEY_TYPE */
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&keyType, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&keyType, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case 8: /* WS_REQUEST_SECURITY_TOKEN_PROPERTY_ISSUED_TOKEN_KEY_SIZE */
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
-                memcpy(&keySize, p.value, sizeof(ULONG));
+                if (p.valueSize != sizeof(ULONG) || !ws_peek_raw(&keySize, p.value, sizeof(ULONG))) return E_INVALIDARG;
                 break;
             case 9: { /* WS_REQUEST_SECURITY_TOKEN_PROPERTY_ISSUED_TOKEN_KEY_ENTROPY */
                 WS_BYTES b{};
@@ -8220,7 +8304,7 @@ HRESULT WINAPI WsRequestSecurityToken(WS_CHANNEL *channel,
                 if (b.length) {
                     if (!tt::try_vec_grow(entropy, b.length)) return E_OUTOFMEMORY;
                     entropy.resize(b.length);
-                    memcpy(entropy.data(), b.bytes, b.length);
+                    if (!tt_peek_copy(entropy.data(), b.bytes, b.length)) return E_INVALIDARG;
                 }
                 break;
             }

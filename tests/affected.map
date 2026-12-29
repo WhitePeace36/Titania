@@ -21877,3 +21877,7 @@ src/dwrite_layout.cpp                 ^test_h42_p0_gfx_dw_wic_1440\b
 src/wic.cpp                           ^test_h42_p0_gfx_dw_wic_1440\b
 src/mfreader.cpp                      ^test_h42_p0_gfx_dw_wic_1440\b
 tests/test_h42_p0_gfx_dw_wic_1440.c   ^test_h42_p0_gfx_dw_wic_1440\b
+# test_h44_p1_ws_chan_cng_1440: Hunt 43/44 P1 (H43-SNI-06 crypto_cng.inc + webservices_channel.cpp CLR-2/WS-34/TOCTOU/OOM)
+src/crypto_cng.inc                    ^test_h44_p1_ws_chan_cng_1440\b
+src/webservices_channel.cpp           ^test_h44_p1_ws_chan_cng_1440\b
+tests/test_h44_p1_ws_chan_cng_1440.c  ^test_h44_p1_ws_chan_cng_1440\b

@@ -14,6 +14,7 @@
  * (cr::legacy_libctx), MD2 and RC4 are implemented here. */
 #include <atomic>
 #include <unordered_set>
+#include "util/guest_raise.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -161,22 +162,34 @@ template <class T> struct obj_lock {
 /* ---- property helpers: a NULL buffer asks for the size; a short one fails and leaves it untouched */
 NTSTATUS_ put_bytes(const void *v, ULONG n, BYTE *out, ULONG cb, ULONG *res)
 {
-    *res = n;
-    if (!out) return ST_OK;
-    if (cb < n) return ST_BUFFER_TOO_SMALL;
+    if (!res || !tt_mem_writable(res, sizeof *res)) return ST_INVALID_PARAMETER;
+    if (!out) return tt_poke(res, n) ? ST_OK : ST_INVALID_PARAMETER;
+    if (cb < n) return tt_poke(res, n) ? ST_BUFFER_TOO_SMALL : ST_INVALID_PARAMETER;
     if (n && !tt_mem_writable(out, n)) return ST_INVALID_PARAMETER;
-    memcpy(out, v, n);
+    if (!tt_poke(res, n)) return ST_INVALID_PARAMETER;
+    if (n && !tt_poke_copy(out, v, n)) return ST_INVALID_PARAMETER;
     return ST_OK;
 }
 NTSTATUS_ put_dword(DWORD v, BYTE *out, ULONG cb, ULONG *res) { return put_bytes(&v, 4, out, cb, res); }
 NTSTATUS_ put_wstr(const char *s, BYTE *out, ULONG cb, ULONG *res)
 {
     ULONG n = (ULONG)(strlen(s) + 1) * 2;
-    *res = n;
-    if (!out) return ST_OK;
-    if (cb < n) return ST_BUFFER_TOO_SMALL;
+    if (!res || !tt_mem_writable(res, sizeof *res)) return ST_INVALID_PARAMETER;
+    if (!out) return tt_poke(res, n) ? ST_OK : ST_INVALID_PARAMETER;
+    if (cb < n) return tt_poke(res, n) ? ST_BUFFER_TOO_SMALL : ST_INVALID_PARAMETER;
     if (n && !tt_mem_writable(out, n)) return ST_INVALID_PARAMETER;
-    for (ULONG i = 0; i < n / 2; i++) ((WCHAR *)out)[i] = (WCHAR)s[i];
+    WCHAR tmp[128];
+    size_t chars = n / 2;
+    if (chars <= 128) {
+        for (size_t i = 0; i < chars; i++) tmp[i] = (WCHAR)(unsigned char)s[i];
+        if (!tt_poke(res, n) || !tt_poke_copy(out, tmp, n)) return ST_INVALID_PARAMETER;
+        return ST_OK;
+    }
+    if (!tt_poke(res, n)) return ST_INVALID_PARAMETER;
+    for (ULONG i = 0; i < n / 2; i++) {
+        WCHAR ch = (WCHAR)(unsigned char)s[i];
+        if (!tt_poke_copy(out + i * 2, &ch, 2)) return ST_INVALID_PARAMETER;
+    }
     return ST_OK;
 }
 NTSTATUS_ put_lengths(DWORD lo, DWORD hi, DWORD inc, BYTE *out, ULONG cb, ULONG *res) { DWORD v[3] = { lo, hi, inc }; return put_bytes(v, 12, out, cb, res); }
@@ -427,25 +440,30 @@ struct digest {
         if (h == H_MD2) { memset(&m2, 0, sizeof m2); return true; }
         const EVP_MD *md = md_of(h);
         if (!md) return false;
-        if (!c && !(c = EVP_MD_CTX_new())) return false;
-        return EVP_DigestInit_ex(c, md, NULL);
+        if (!c && !(c = EVP_MD_CTX_new())) { ERR_clear_error(); return false; }
+        if (!EVP_DigestInit_ex(c, md, NULL)) { ERR_clear_error(); return false; }
+        return true;
     }
     bool update(const void *p, size_t n)
     {
         if (h == H_MD2) { md2_update(&m2, (const unsigned char *)p, n); return true; }
-        return EVP_DigestUpdate(c, p, n);
+        if (!EVP_DigestUpdate(c, p, n)) { ERR_clear_error(); return false; }
+        return true;
     }
     bool final(unsigned char *out)
     {
         if (h == H_MD2) { md2_final(&m2, out); return true; }
-        unsigned l; return EVP_DigestFinal_ex(c, out, &l);
+        unsigned l;
+        if (!EVP_DigestFinal_ex(c, out, &l)) { ERR_clear_error(); return false; }
+        return true;
     }
     bool copy_from(const digest &o)
     {
         h = o.h; m2 = o.m2;
         if (!o.c) return true;
-        if (!c && !(c = EVP_MD_CTX_new())) return false;
-        return EVP_MD_CTX_copy_ex(c, o.c);
+        if (!c && !(c = EVP_MD_CTX_new())) { ERR_clear_error(); return false; }
+        if (!EVP_MD_CTX_copy_ex(c, o.c)) { ERR_clear_error(); return false; }
+        return true;
     }
 };
 const alg_desc *hdesc(int h) { return alg_by_hash(h); }
@@ -479,12 +497,45 @@ struct cng_hash : cng_obj, pooled<cng_hash> {
 bool hmac_prepare(int h, const void *key, size_t klen, std::vector<unsigned char> &k0)
 {
     unsigned bl = hash_block(h);
+    if (!bl || !tt::try_vec_grow(k0, bl)) return false;
     k0.assign(bl, 0);
     if (klen > bl) {
         digest d;
         if (!d.init(h) || !d.update(key, klen) || !d.final(k0.data())) return false;
     } else if (klen) memcpy(k0.data(), key, klen);
     return true;
+}
+NTSTATUS_ hmac_prepare_guest(int h, const BYTE *key, size_t klen, std::vector<unsigned char> &k0)
+{
+    unsigned bl = hash_block(h);
+    if (!bl || !tt::try_vec_grow(k0, bl)) return ST_NO_MEMORY;
+    k0.assign(bl, 0);
+    if (klen > bl) {
+        digest d;
+        if (!d.init(h)) return ST_NOT_SUPPORTED;
+        unsigned char chunk[4096];
+        size_t off = 0;
+        while (off < klen) {
+            size_t take = klen - off < sizeof chunk ? klen - off : sizeof chunk;
+            if (!tt_peek_copy(chunk, key + off, take)) {
+                OPENSSL_cleanse(chunk, sizeof chunk);
+                return ST_INVALID_PARAMETER;
+            }
+            if (!d.update(chunk, take)) {
+                OPENSSL_cleanse(chunk, sizeof chunk);
+                return ST_NOT_SUPPORTED;
+            }
+            off += take;
+        }
+        OPENSSL_cleanse(chunk, sizeof chunk);
+        if (!d.final(k0.data())) return ST_NOT_SUPPORTED;
+    } else if (klen) {
+        if (!tt_peek_copy(k0.data(), key, klen)) {
+            OPENSSL_cleanse(k0.data(), k0.size());
+            return ST_INVALID_PARAMETER;
+        }
+    }
+    return ST_OK;
 }
 bool hmac_inner_start(digest &dg, int h, const std::vector<unsigned char> &k0)
 {
@@ -510,9 +561,9 @@ bool hmac_once(int h, const void *key, size_t klen, const std::initializer_list<
     std::vector<unsigned char> k0;
     digest dg;
     unsigned char inner[64];
-    if (!hmac_prepare(h, key, klen, k0) || !hmac_inner_start(dg, h, k0)) return false;
-    for (auto &p : parts) if (!dg.update(p.first, p.second)) return false;
-    bool ok = dg.final(inner) && hmac_outer(h, k0, inner, out);
+    bool ok = hmac_prepare(h, key, klen, k0) && hmac_inner_start(dg, h, k0);
+    for (auto &p : parts) if (ok && !dg.update(p.first, p.second)) ok = false;
+    if (ok) ok = dg.final(inner) && hmac_outer(h, k0, inner, out);
     OPENSSL_cleanse(inner, sizeof inner); OPENSSL_cleanse(k0.data(), k0.size());
     return ok;
 }
@@ -530,13 +581,14 @@ bool cng_hash::start()
         if (gmac && !ivlen) { mac_started = false; return true; }   /* waits for the nonce */
         if (!mac) {
             EVP_MAC *m = EVP_MAC_fetch(NULL, gmac ? "GMAC" : "CMAC", NULL);
-            if (!m) return false;
+            if (!m) { ERR_clear_error(); return false; }
             mac = EVP_MAC_CTX_new(m); EVP_MAC_free(m);
-            if (!mac) return false;
+            if (!mac) { ERR_clear_error(); return false; }
         }
         OSSL_PARAM p[3] = { OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_CIPHER, (char *)aes_name(k0.size(), gmac ? "GCM" : "CBC"), 0),
                             gmac ? OSSL_PARAM_construct_octet_string(OSSL_MAC_PARAM_IV, iv, ivlen) : OSSL_PARAM_construct_end(), OSSL_PARAM_construct_end() };
-        mac_started = EVP_MAC_init(mac, k0.data(), k0.size(), p);
+        mac_started = EVP_MAC_init(mac, k0.data(), k0.size(), p) != 0;
+        if (!mac_started) ERR_clear_error();
         return mac_started;
     }
     return hmac ? hmac_inner_start(dg, d->hash, k0) : dg.init(d->hash);
@@ -554,8 +606,7 @@ cng_hash *hash_get(void *h)
 
 static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
-    void *z = nullptr; memcpy(out, &z, sizeof z);
+    if (!out || !tt_mem_writable(out, sizeof(void *)) || !tt_poke(out, (void *)nullptr)) return ST_INVALID_PARAMETER;
     if (!id || !tt_safe_cwcsnlen(id, 256, nullptr) || !*id) return ST_INVALID_PARAMETER;
     /* the primitive provider is the only one: "Microsoft Primitive Provider" (or NULL) */
     if (impl) {
@@ -577,7 +628,7 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
     cng_alg *a = alg_new(d, flags);
     if (!a) return ST_NO_MEMORY;
     publish(a, MAGIC_ALG);
-    memcpy(out, &a, sizeof a);
+    if (!tt_poke(out, (void *)a)) { obj_destroy<cng_alg>(a, MAGIC_ALG); return ST_INVALID_PARAMETER; }
     return ST_OK;
 }
 static WINAPI NTSTATUS_ tt_BCryptOpenAlgorithmProvider(void **out, const WCHAR *id, const WCHAR *impl, ULONG flags)
@@ -625,13 +676,12 @@ static WINAPI TT_NOSP NTSTATUS_ tt_BCryptGenRandom(void *alg, BYTE *buf, ULONG n
     }
     return bcrypt_gen_random_ms(alg, buf, n, flags);
 }
-static WINAPI NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { if (!on || !tt_mem_writable(on, sizeof *on)) return ST_INVALID_PARAMETER; *on = FALSE; return ST_OK; }
+static WINAPI NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { BYTE z = FALSE; if (!on || !tt_mem_writable(on, sizeof *on) || !tt_poke_copy(on, &z, sizeof z)) return ST_INVALID_PARAMETER; return ST_OK; }
 
 static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
     if (a->d->cls != CLS_HASH) return ST_NOT_SUPPORTED;
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
-    void *z = nullptr; memcpy(out, &z, sizeof z);
+    if (!out || !tt_mem_writable(out, sizeof(void *)) || !tt_poke(out, (void *)nullptr)) return ST_INVALID_PARAMETER;
     if (flags & ~0x20u /* BCRYPT_HASH_REUSABLE_FLAG */) return ST_INVALID_PARAMETER;
     if (cbsecret && (!secret || !tt_mem_readable(secret, cbsecret))) return ST_INVALID_PARAMETER;
     if (obj && cbobj < a->d->object_len) return ST_BUFFER_TOO_SMALL;   /* the caller's object buffer must hold the object */
@@ -641,17 +691,22 @@ static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYT
     cng_hash *h = new (std::nothrow) cng_hash();
     if (!h) return ST_NO_MEMORY;
     h->d = a->d; h->hmac = a->hmac; h->reusable = (flags & 0x20) || a->reusable;
-    bool ok = true;
-    if (h->hmac) ok = hmac_prepare(a->d->hash, secret, cbsecret, h->k0);
-    else if (mac) h->k0.assign(secret, secret + cbsecret);
-    if (!ok || !h->start()) { obj_put(h); return ST_NOT_SUPPORTED; }   /* never delete directly: a stale handle may hold a reference */
+    if (h->hmac) {
+        NTSTATUS_ pst = hmac_prepare_guest(a->d->hash, secret, cbsecret, h->k0);
+        if (pst != ST_OK) { obj_put(h); return pst; }
+    } else if (mac) {
+        if (!tt::try_vec_grow(h->k0, cbsecret)) { obj_put(h); return ST_NO_MEMORY; }
+        h->k0.resize(cbsecret);
+        if (cbsecret && !tt_peek_copy(h->k0.data(), secret, cbsecret)) { obj_put(h); return ST_INVALID_PARAMETER; }
+    }
+    if (!h->start()) { obj_put(h); return ST_NOT_SUPPORTED; }   /* never delete directly: a stale handle may hold a reference */
     publish(h, MAGIC_HASH);
-    memcpy(out, &h, sizeof h);
+    if (!tt_poke(out, (void *)h)) { obj_destroy<cng_hash>(h, MAGIC_HASH); return ST_INVALID_PARAMETER; }
     return ST_OK;
 }
 static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_create_hash_ms(void *alg, void **out, BYTE *obj, ULONG cbobj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
-    if (out && tt_mem_writable(out, sizeof(void *))) { void *z = nullptr; memcpy(out, &z, sizeof z); }
+    if (out && tt_mem_writable(out, sizeof(void *))) tt_poke(out, (void *)nullptr);
     cng_alg *a = alg_get(alg);
     if (!a) return ST_INVALID_HANDLE;
     NTSTATUS_ st = create_hash(a, out, cbobj, obj, secret, cbsecret, flags);
@@ -662,14 +717,29 @@ static WINAPI TT_NOSP NTSTATUS_ tt_BCryptCreateHash(void *alg, void **out, BYTE 
 {
     return bcrypt_create_hash_ms(alg, out, obj, cbobj, secret, cbsecret, flags);
 }
-static NTSTATUS_ hash_update(cng_hash *x, const BYTE *in, ULONG n)
+static NTSTATUS_ hash_update(cng_hash *x, const BYTE *in, ULONG n, bool raise_av = false)
 {
     if (x->done) return ST_INVALID_HANDLE;   /* Win11 26100: a finished single-use hash, before the arguments */
     if (n && (!in || !tt_mem_readable(in, n))) return ST_INVALID_PARAMETER;
     if (!n) return ST_OK;
-    if (x->mac) return x->mac_started && EVP_MAC_update(x->mac, in, n) ? ST_OK : ST_INVALID_PARAMETER;
-    if (x->d->hash == H_AES_GMAC) return ST_INVALID_PARAMETER;   /* no nonce yet */
-    return x->dg.update(in, n) ? ST_OK : ST_INVALID_PARAMETER;
+    if (x->mac && !x->mac_started) return ST_INVALID_PARAMETER;
+    if (!x->mac && x->d->hash == H_AES_GMAC) return ST_INVALID_PARAMETER;   /* no nonce yet */
+    unsigned char chunk[4096];
+    ULONG off = 0;
+    NTSTATUS_ st = ST_OK;
+    while (off < n) {
+        size_t take = (size_t)(n - off) < sizeof chunk ? (size_t)(n - off) : sizeof chunk;
+        while (!tt_peek_copy(chunk, in + off, take)) {
+            OPENSSL_cleanse(chunk, sizeof chunk);
+            if (!raise_av) return ST_INVALID_PARAMETER;
+            tt_raise_guest_fault(false);
+        }
+        bool ok = x->mac ? (EVP_MAC_update(x->mac, chunk, take) != 0) : x->dg.update(chunk, take);
+        if (!ok) { ERR_clear_error(); st = ST_INVALID_PARAMETER; break; }
+        off += (ULONG)take;
+    }
+    OPENSSL_cleanse(chunk, sizeof chunk);
+    return st;
 }
 static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_hash_data_ms(void *h, BYTE *in, ULONG n, ULONG flags)
 {
@@ -677,7 +747,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_hash_data_ms(void *h, B
     if (!x) return ST_INVALID_HANDLE;
     if (flags) return ST_INVALID_PARAMETER;
     obj_lock l(x.get());
-    return hash_update(x.get(), in, n);
+    return hash_update(x.get(), in, n, true);
 }
 static WINAPI TT_NOSP NTSTATUS_ tt_BCryptHashData(void *h, BYTE *in, ULONG n, ULONG flags)
 {
@@ -687,14 +757,21 @@ static WINAPI TT_NOSP NTSTATUS_ tt_BCryptHashData(void *h, BYTE *in, ULONG n, UL
 static NTSTATUS_ hash_finish(cng_hash *x, BYTE *out, ULONG cb)
 {
     if (x->done) return ST_INVALID_HANDLE;
-    if (!out || cb != x->size() || (cb && !tt_mem_writable(out, cb))) return ST_INVALID_PARAMETER;
+    if (!out || cb != x->size() || cb > 64 || (cb && !tt_mem_writable(out, cb))) return ST_INVALID_PARAMETER;
+    unsigned char dig[64];
     bool ok;
-    if (x->mac) { size_t l = 0; ok = x->mac_started && EVP_MAC_final(x->mac, out, &l, cb); }
+    if (x->mac) { size_t l = 0; ok = x->mac_started && EVP_MAC_final(x->mac, dig, &l, cb) != 0; }
     else if (x->d->hash == H_AES_GMAC) ok = false;
-    else if (x->hmac) { unsigned char inner[64]; ok = x->dg.final(inner) && hmac_outer(x->d->hash, x->k0, inner, out); OPENSSL_cleanse(inner, sizeof inner); }
-    else ok = x->dg.final(out);
-    if (!ok) return ST_INVALID_PARAMETER;
+    else if (x->hmac) { unsigned char inner[64]; ok = x->dg.final(inner) && hmac_outer(x->d->hash, x->k0, inner, dig); OPENSSL_cleanse(inner, sizeof inner); }
+    else ok = x->dg.final(dig);
+    if (!ok) { ERR_clear_error(); OPENSSL_cleanse(dig, sizeof dig); return ST_INVALID_PARAMETER; }
     x->done = true;
+    bool poked = !cb || (tt_mem_writable(out, cb) && tt_poke_copy(out, dig, cb));
+    OPENSSL_cleanse(dig, sizeof dig);
+    if (!poked) {
+        if (x->reusable) x->start();
+        return ST_INVALID_PARAMETER;
+    }
     /* BCRYPT_HASH_REUSABLE_FLAG: ready for the next message, with the same key */
     if (x->reusable && !x->start()) return ST_NO_MEMORY;
     return ST_OK;
@@ -725,13 +802,15 @@ static WINAPI NTSTATUS_ tt_BCryptDuplicateHash(void *h, void **out, BYTE *obj, U
     if (x->spent) return ST_INVALID_HANDLE;
     cng_hash *n = new (std::nothrow) cng_hash();
     if (!n) return ST_NO_MEMORY;
-    n->d = x->d; n->hmac = x->hmac; n->reusable = x->reusable; n->done = x->done; n->k0 = x->k0;
+    n->d = x->d; n->hmac = x->hmac; n->reusable = x->reusable; n->done = x->done;
+    if (!tt::try_vec_grow(n->k0, x->k0.size())) { obj_put(n); return ST_NO_MEMORY; }
+    n->k0 = x->k0;
     memcpy(n->iv, x->iv, sizeof n->iv); n->ivlen = x->ivlen; n->mac_started = x->mac_started;
     bool ok = n->dg.copy_from(x->dg);
-    if (ok && x->mac) ok = (n->mac = EVP_MAC_CTX_dup(x->mac)) != nullptr;
+    if (ok && x->mac && !(n->mac = EVP_MAC_CTX_dup(x->mac))) { ERR_clear_error(); ok = false; }
     if (!ok) { obj_put(n); return ST_NO_MEMORY; }
     publish(n, MAGIC_HASH);
-    *out = n;
+    if (!tt_poke(out, (void *)n)) { obj_destroy<cng_hash>(n, MAGIC_HASH); return ST_INVALID_PARAMETER; }
     return ST_OK;
 }
 /* BCryptHash: one call; plain digests skip the hash object */
@@ -745,8 +824,22 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_hash_ms(void *alg, BYTE
     if (secret && !a->hmac && a->d->hash != H_AES_CMAC && a->d->hash != H_AES_GMAC) return ST_INVALID_PARAMETER;   /* a key for a plain hash */
     const EVP_MD *md = !a->hmac ? md_of(a->d->hash) : nullptr;
     if (md && a->d->hash != H_MD4) {
-        unsigned l;
-        return EVP_Digest(in, cbin, out, &l, md, NULL) ? ST_OK : ST_INVALID_PARAMETER;
+        digest dg;
+        if (!dg.init(a->d->hash)) return ST_INVALID_PARAMETER;
+        unsigned char chunk[4096];
+        ULONG off = 0;
+        while (off < cbin) {
+            size_t take = (size_t)(cbin - off) < sizeof chunk ? (size_t)(cbin - off) : sizeof chunk;
+            if (!tt_peek_copy(chunk, in + off, take)) { OPENSSL_cleanse(chunk, sizeof chunk); return ST_INVALID_PARAMETER; }
+            if (!dg.update(chunk, take)) { OPENSSL_cleanse(chunk, sizeof chunk); return ST_INVALID_PARAMETER; }
+            off += (ULONG)take;
+        }
+        OPENSSL_cleanse(chunk, sizeof chunk);
+        unsigned char dig[64];
+        if (cbout > sizeof dig || !dg.final(dig)) { OPENSSL_cleanse(dig, sizeof dig); return ST_INVALID_PARAMETER; }
+        bool poked = !cbout || (tt_mem_writable(out, cbout) && tt_poke_copy(out, dig, cbout));
+        OPENSSL_cleanse(dig, sizeof dig);
+        return poked ? ST_OK : ST_INVALID_PARAMETER;
     }
     void *h;
     NTSTATUS_ s = create_hash(a, &h, 0, nullptr, secret, cbsecret, 0);
