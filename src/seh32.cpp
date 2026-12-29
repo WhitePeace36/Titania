@@ -157,6 +157,8 @@ extern "C" void tt_seh_frames_left(uintptr_t sp)
     if (__builtin_expect(veh_calls.n != 0, 0)) veh_calls.unwind(sp);
     uintptr_t f = top_filter_frame;
     if (__builtin_expect(f != 0, 0) && frame_left(f, sp)) { top_filter_frame = 0; top_filter_fn = nullptr; top_filter_depth = 0; top_filter_unhandled = false; }
+    uintptr_t ef = top_filter_exc_frame;
+    if (__builtin_expect(ef != 0, 0) && frame_left(ef, sp)) { top_filter_exc_frame = 0; tt_top_filter_exc_leave(true); }
     if (__builtin_expect(tt_heap_noser != 0, 0) && frame_left(tt_heap_noser, sp)) tt_heap_noser = 0;
     tt_thread *t = tt_current();
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
@@ -621,6 +623,7 @@ struct seh32_fiber_state {
     bool used;   /* false: nothing in progress on the fiber's stack, every count is 0 */
     veh_call_stack veh_calls;
     uintptr_t top_filter_frame;
+    uintptr_t top_filter_exc_frame;
     veh_fn top_filter_fn;
     int top_filter_depth;
     bool top_filter_unhandled;
@@ -632,6 +635,7 @@ static __attribute__((always_inline)) inline void fiber_swap_fields(seh32_fiber_
 {
     veh_calls.swap_with(s->veh_calls);
     std::swap(s->top_filter_frame, top_filter_frame);
+    std::swap(s->top_filter_exc_frame, top_filter_exc_frame);
     std::swap(s->top_filter_fn, top_filter_fn);
     std::swap(s->top_filter_depth, top_filter_depth);
     std::swap(s->top_filter_unhandled, top_filter_unhandled);
@@ -645,6 +649,7 @@ static __attribute__((noinline, cold)) void fiber_swap_oom(void)
     fiber_swap_fields(&lost);
     lost.veh_calls.drop_all();
     tt_nosuspend_leave();
+    if (lost.top_filter_exc_frame) tt_top_filter_exc_leave(true);
     lost.undos.drop();
 }
 [[gnu::no_stack_protector]] static __attribute__((noinline)) seh32_fiber_state *fiber_swap_used(seh32_fiber_state *slot, bool used)
@@ -660,12 +665,12 @@ static __attribute__((noinline, cold)) void fiber_swap_oom(void)
 extern "C" void *tt_seh_fiber_swap(void *to)   /* seh.cpp has the same */
 {
     auto *slot = (seh32_fiber_state *)to;
-    const bool used = veh_calls.n || top_filter_frame || dispatch_held || tt_undos.top != tt_undos.e;
+    const bool used = veh_calls.n || top_filter_frame || top_filter_exc_frame || dispatch_held || tt_undos.top != tt_undos.e;
     if (__builtin_expect(used || (slot && slot->used), 0)) slot = fiber_swap_used(slot, used);
     if (__builtin_expect(!tt_undos.e, 0)) tt_undo_ready();
     return slot;
 }
-extern "C" void tt_seh_fiber_free(void *raw) { auto *s = (seh32_fiber_state *)raw; s->veh_calls.drop_all(); s->undos.drop(); free(raw); }
+extern "C" void tt_seh_fiber_free(void *raw) { auto *s = (seh32_fiber_state *)raw; if (s->top_filter_exc_frame) tt_top_filter_exc_leave(true); s->veh_calls.drop_all(); s->undos.drop(); free(raw); }
 
 /* SafeSEH validation (Win11 RtlIsValidHandler): for handlers inside a loaded native PE32 image,
  * reject IMAGE_DLLCHARACTERISTICS_NO_SEH (0x0400) and verify membership in SEHandlerTable when present.

@@ -418,7 +418,11 @@ static inline void exit_fault_park(void)
     if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0)) tt_exit_process((int)0xC0000005);
 }
 
+extern bool tt_top_filter_exc_enter(uint32_t code, const void *addr, bool is_av, uint64_t av_op, uint64_t av_addr);
+extern void tt_top_filter_exc_leave(bool owned);
+
 static __thread uintptr_t top_filter_frame;
+static __thread uintptr_t top_filter_exc_frame;
 static __thread veh_fn top_filter_fn;
 static __thread int top_filter_depth;
 static __thread bool top_filter_unhandled;
@@ -445,7 +449,20 @@ static __attribute__((noinline)) LONG invoke_top_filter(EXCEPTION_POINTERS *ep, 
     top_filter_fn = f;
     top_filter_depth = (nested && prev_fn == f) ? (prev_depth + 1) : 1;
     top_filter_unhandled = from_unhandled || (nested && prev_unh);
+    bool stashed = false;
+    if (from_unhandled && ep && ep->ExceptionRecord) {
+        const EXCEPTION_RECORD *rec = ep->ExceptionRecord;
+        stashed = tt_top_filter_exc_enter(rec->ExceptionCode, rec->ExceptionAddress,
+            rec->ExceptionCode == 0xC0000005u && rec->NumberParameters >= 2,
+            rec->NumberParameters >= 2 ? (uint64_t)rec->ExceptionInformation[0] : 0,
+            rec->NumberParameters >= 2 ? (uint64_t)rec->ExceptionInformation[1] : 0);
+        if (stashed) top_filter_exc_frame = here;
+    }
     LONG r = f(ep);
+    if (stashed && top_filter_exc_frame == here) {
+        top_filter_exc_frame = 0;
+        tt_top_filter_exc_leave(true);
+    }
     if (other_stack || nested) {
         top_filter_frame = prev_frame;
         top_filter_fn = prev_fn;
@@ -481,6 +498,7 @@ static inline void veh_thread_exit_common(void)
         veh_calls.n = 0;
     }
     top_filter_frame = 0;
+    if (top_filter_exc_frame) { top_filter_exc_frame = 0; tt_top_filter_exc_leave(true); }
     top_filter_fn = nullptr;
     top_filter_depth = 0;
     top_filter_unhandled = false;

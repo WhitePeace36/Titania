@@ -20223,3 +20223,11 @@ src/iocp.cpp                          ^test_h29_core_iocp_nls_1440\b
 src/ntdll_rtl_ext.cpp                 ^test_h29_core_iocp_nls_1440\b
 src/nls.cpp                           ^test_h29_core_iocp_nls_1440\b
 tests/test_h29_core_iocp_nls_1440.c   ^test_h29_core_iocp_nls_1440\b
+# test_selfterm_diag_1440: unconditional self-TerminateProcess/NtTerminateProcess + top-level filter stash diagnostics
+src/process_thread.cpp                ^test_selfterm_diag_1440\b
+src/ntdll_thread.cpp                  ^test_selfterm_diag_1440\b
+src/msvcrt.cpp                        ^test_selfterm_diag_1440\b
+src/seh.cpp                           ^test_selfterm_diag_1440\b
+src/seh32.cpp                         ^test_selfterm_diag_1440\b
+src/util/veh_common.h                 ^test_selfterm_diag_1440\b
+tests/test_selfterm_diag_1440.c       ^test_selfterm_diag_1440\b

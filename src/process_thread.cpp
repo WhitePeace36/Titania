@@ -1473,6 +1473,64 @@ extern "C" void tt_shutdown_set_detach_dll(const char *name)
 {
     __atomic_store_n(&shutdown_detach_dll, name, __ATOMIC_RELEASE);
 }
+/* Always-on 1-line diagnostic for direct self-termination (not normal ExitProcess): once per process so
+ * NtTerminateProcess -> kernel32!TerminateProcess reports the guest caller rather than titania+0x.... */
+__attribute__((noinline, cold)) void tt_log_self_terminate(const char *what, const void *caller, unsigned code)
+{
+    static int logged;
+    if (__atomic_exchange_n(&logged, 1, __ATOMIC_ACQ_REL)) return;
+    extern void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    if (caller) tt_code_name(caller, c, sizeof c);
+    else snprintf(c, sizeof c, "null");
+    tt_log("self-%s(code=0x%x) from %s\n", what, code, c);
+}
+/* Pending unhandled exception stashed across SetUnhandledExceptionFilter (call_top_filter): if the filter
+ * terminates the process directly instead of returning, flush it unconditionally before logs are drained. */
+static struct {
+    int state;   /* 0=empty, 1=writing, 2=active, 3=flushed */
+    uint32_t code;
+    const void *addr;
+    bool is_av;
+    uint64_t av_op, av_addr;
+    char loc[96];
+} top_filter_exc;
+bool tt_top_filter_exc_enter(uint32_t code, const void *addr, bool is_av, uint64_t av_op, uint64_t av_addr)
+{
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&top_filter_exc.state, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return false;
+    top_filter_exc.code = code;
+    top_filter_exc.addr = addr;
+    top_filter_exc.is_av = is_av;
+    top_filter_exc.av_op = av_op;
+    top_filter_exc.av_addr = av_addr;
+    extern void tt_code_name(const void *pc, char *out, size_t n);
+    if (addr) tt_code_name(addr, top_filter_exc.loc, sizeof top_filter_exc.loc);
+    else snprintf(top_filter_exc.loc, sizeof top_filter_exc.loc, "0x0");
+    __atomic_store_n(&top_filter_exc.state, 2, __ATOMIC_RELEASE);
+    return true;
+}
+void tt_top_filter_exc_leave(bool owned)
+{
+    if (!owned) return;
+    int expected = 2;
+    __atomic_compare_exchange_n(&top_filter_exc.state, &expected, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+static void top_filter_exc_flush(void)
+{
+    int expected = 2;
+    if (!__atomic_compare_exchange_n(&top_filter_exc.state, &expected, 3, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    if (top_filter_exc.is_av)
+        tt_log("unhandled exception 0x%x at %p (%s) during top-level filter: %s of address 0x%llx\n",
+               top_filter_exc.code, top_filter_exc.addr, top_filter_exc.loc,
+               top_filter_exc.av_op == 8 ? "execute" : top_filter_exc.av_op ? "write" : "read",
+               (unsigned long long)top_filter_exc.av_addr);
+    else
+        tt_log("unhandled exception 0x%x at %p (%s) during top-level filter\n",
+               top_filter_exc.code, top_filter_exc.addr, top_filter_exc.loc);
+}
 static void exit_teardown(int code)
 {
     __atomic_store_n(&shutdown_detach_dll, (const char *)nullptr, __ATOMIC_RELEASE);
@@ -1480,6 +1538,7 @@ static void exit_teardown(int code)
     if (tt_dbg_on) tt_dbg_process_exit((DWORD)code);   /* EXIT_PROCESS_DEBUG_EVENT: the debugger sees it before the process ends */
     shutdown_watchdog_arm((UINT)code, false);
     set_shutdown_phase("log_flush");
+    top_filter_exc_flush();
     tt_log_flush_sync();
     set_shutdown_phase("timer_rundown");
     tt_timer_rundown(NULL);   /* the process's threads end: its timers with a completion routine stop everywhere */
@@ -1645,6 +1704,7 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
         for (;;) pause();                             /* another thread is ending the process */
     }
     TT_TRACE("process shutdown, exit code %u\n", code);
+    top_filter_exc_flush();
     __atomic_store_n(&shutdown_code, code, __ATOMIC_RELEASE);
     __atomic_store_n(&shutdown_in_progress, 1, __ATOMIC_RELEASE);   /* LdrShutdownProcess: DXVK skips its waits on threads then */
     tt_look_wake();
@@ -1971,14 +2031,23 @@ static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
 {
     TT_TRACE("TerminateProcess(%p, %u)\n", h, code);
     if (h == (HANDLE)(LONG_PTR)-1) {
-        if (tt_debug) tt_trace_exit("TerminateProcess", __builtin_return_address(0), h, code);
+        const void *caller = __builtin_return_address(0);
+        if (tt_debug) tt_trace_exit("TerminateProcess", caller, h, code);
+        tt_log_self_terminate("TerminateProcess", caller, code);
         tt_exit_process((int)code);
     }
     extern bool tt_spawn_terminate_obj(tt_object *o, UINT code);
+    extern bool tt_spawn_obj_ended(tt_object *o);
     DWORD rights = 0;
     tt::Ref po = tt_ref_rights(h, TT_OBJ_PROCESS, &rights);
     if (!po) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     if (!tt_rights_any(rights, 0x1 /* PROCESS_TERMINATE */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
+    if (tt_process_is_self(po.get()) && !tt_spawn_obj_ended(po.get())) {
+        const void *caller = __builtin_return_address(0);
+        if (tt_debug) tt_trace_exit("TerminateProcess", caller, h, code);
+        tt_log_self_terminate("TerminateProcess", caller, code);
+        tt_exit_process((int)code);
+    }
     if (tt_spawn_terminate_obj(po.get(), code)) return TRUE;
     tt_set_last_nt_error(po->u.process.host ? (NTSTATUS)0xC0000022 : (NTSTATUS)0xC000010A);
     return FALSE;

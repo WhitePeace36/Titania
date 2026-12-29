@@ -1159,6 +1159,11 @@ static WINAPI NTSTATUS tt_NtTerminateProcess(HANDLE h, LONG code)
         uint64_t desired = (1ULL << 32) | (uint32_t)code;
         if (!__atomic_compare_exchange_n(&null_term_state, &expected, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             UINT c = (UINT)(expected & 0xFFFFFFFFu);
+            const void *caller = tt_sud_unwrap_caller(__builtin_return_address(0));
+            extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);
+            extern void tt_log_self_terminate(const char *what, const void *caller, unsigned code);
+            if (tt_debug) tt_trace_exit("NtTerminateProcess", caller, h, c);
+            tt_log_self_terminate("NtTerminateProcess", caller, c);
             API(tp, "kernel32", TerminateProcess, BOOL (WINAPI *TerminateProcess_t)(HANDLE, UINT));
             tp((HANDLE)(LONG_PTR)-1, c);
             return ST_SUCCESS;
@@ -1171,12 +1176,17 @@ static WINAPI NTSTATUS tt_NtTerminateProcess(HANDLE h, LONG code)
     if (NTSTATUS st = process_ref(h, pr, &self, &prights)) return st;
     if (!tt_rights_any(prights, 0x1 /* PROCESS_TERMINATE */)) return ST_ACCESS_DENIED;
     API(tp, "kernel32", TerminateProcess, BOOL (WINAPI *TerminateProcess_t)(HANDLE, UINT));
-    extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp */
-    if (tt_debug && self) tt_trace_exit("NtTerminateProcess", tt_sud_unwrap_caller(__builtin_return_address(0)), h, (unsigned)code);   /* (a raw syscall: the program's code) */
+    extern bool tt_spawn_obj_ended(tt_object *o);
+    if (self && (!pr || !tt_spawn_obj_ended(pr.get()))) {
+        const void *caller = tt_sud_unwrap_caller(__builtin_return_address(0));   /* (a raw syscall: the program's code) */
+        extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp */
+        extern void tt_log_self_terminate(const char *what, const void *caller, unsigned code);          /* process_thread.cpp */
+        if (tt_debug) tt_trace_exit("NtTerminateProcess", caller, h, (unsigned)code);
+        tt_log_self_terminate("NtTerminateProcess", caller, (unsigned)code);
+    }
     KeepLastError keep;
     if (tp(h, (UINT)code)) return ST_SUCCESS;
     NTSTATUS st = last_status();
-    extern bool tt_spawn_obj_ended(tt_object *o);
     return st == ST_ACCESS_DENIED && pr && !pr->u.process.host && tt_spawn_obj_ended(pr.get()) ? (NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */ : st;
 }
 static WINAPI void tt_RtlExitUserProcess(DWORD code)

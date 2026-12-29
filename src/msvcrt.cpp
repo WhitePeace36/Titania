@@ -1075,7 +1075,10 @@ static CDECL int tt___CppXcptFilter(DWORD code, void *ptrs) { TT_LEAF(); (void)p
 static CDECL LONG tt___crtUnhandledException(void *ptrs) { static void *s; return ((LONG (WINAPI *)(void *))tt_builtin_export_hookable(&s, "kernel32", "UnhandledExceptionFilter"))(ptrs); }
 static CDECL void tt___crtTerminateProcess(UINT code)
 {
-    if (tt_debug) tt_trace_exit("__crtTerminateProcess", __builtin_return_address(0), NULL, (unsigned)code);
+    const void *caller = __builtin_return_address(0);
+    if (tt_debug) tt_trace_exit("__crtTerminateProcess", caller, NULL, (unsigned)code);
+    extern void tt_log_self_terminate(const char *what, const void *caller, unsigned code);
+    tt_log_self_terminate("__crtTerminateProcess", caller, (unsigned)code);
     tt_exit_process(code);
 }
 /* msvcr100/msvcr120's kernel32 wrappers (the CRT's own downlevel layer; programs built against those
