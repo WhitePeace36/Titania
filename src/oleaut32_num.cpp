@@ -17,7 +17,30 @@
 #include <string>
 #include <wctype.h>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 namespace {
+static TT_COLD_FN uintptr_t oa_num_resolve_cold(uintptr_t dll, uintptr_t name)
+{
+    if (!dll || !name) return 0;
+    return (uintptr_t)tt_builtin_lookup((const char *)dll, (const char *)name);
+}
+template <class F> static inline __attribute__((always_inline)) F oa_num_cached(void **slot, const char *dll, const char *name)
+{
+    void *p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!p, 0)) {
+        p = (void *)TT_COLD_CALL(oa_num_resolve_cold, (uintptr_t)dll, (uintptr_t)name);
+        if (p) __atomic_store_n(slot, p, __ATOMIC_RELEASE);
+    }
+    return (F)p;
+}
+static TT_COLD_FN uintptr_t oa_num_set_gle_cold(uintptr_t err, uintptr_t)
+{
+    tt_set_last_error((DWORD)err);
+    return 0;
+}
 __attribute__((format(printf, 3, 4)))
 static int oa_num_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
 {
@@ -47,10 +70,12 @@ struct u128 {
     u128 &operator++(int) { *this = *this + 1; return *this; }
     unsigned divmod(unsigned k)              /* *this /= k, returns the remainder */
     {
-        uint32_t limb[4] = { (uint32_t)(hi >> 32), (uint32_t)hi, (uint32_t)(lo >> 32), (uint32_t)lo };
-        uint64_t r = 0;
-        for (int i = 0; i < 4; i++) { uint64_t cur = (r << 32) | limb[i]; limb[i] = (uint32_t)(cur / k); r = cur % k; }
-        hi = (uint64_t)limb[0] << 32 | limb[1]; lo = (uint64_t)limb[2] << 32 | limb[3];
+        uint64_t r = 0, cur;
+        cur = (uint32_t)(hi >> 32); uint32_t l0 = (uint32_t)(cur / k); r = cur % k;
+        cur = (r << 32) | (uint32_t)hi; uint32_t l1 = (uint32_t)(cur / k); r = cur % k;
+        cur = (r << 32) | (uint32_t)(lo >> 32); uint32_t l2 = (uint32_t)(cur / k); r = cur % k;
+        cur = (r << 32) | (uint32_t)lo; uint32_t l3 = (uint32_t)(cur / k); r = cur % k;
+        hi = ((uint64_t)l0 << 32) | l1; lo = ((uint64_t)l2 << 32) | l3;
         return (unsigned)r;
     }
     bool odd() const { return lo & 1; }
@@ -71,15 +96,16 @@ u128 shr_round(u128 p, int s)
 }
 struct dec { u128 m; int scale = 0; bool neg = false; };
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-WCHAR locale_char(LCID lcid, DWORD type, WCHAR dflt)
+WINAPI TT_NOSP WCHAR locale_char(LCID lcid, DWORD type, WCHAR dflt)
 {
-    WCHAR b[8] = {};
-    auto gli = api<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoW");
+    WCHAR b[8];
+    b[0] = 0;
+    static void *s_gli;
+    auto gli = oa_num_cached<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>(&s_gli, "kernel32", "GetLocaleInfoW");
     return gli && gli(lcid, type, b, 8) > 1 ? b[0] : dflt;
 }
-WCHAR dec_sep(LCID l) { return locale_char(l, 0x0E /* LOCALE_SDECIMAL */, '.'); }
-WCHAR thou_sep(LCID l) { return locale_char(l, 0x0F /* LOCALE_STHOUSAND */, ','); }
+WINAPI TT_NOSP WCHAR dec_sep(LCID l) { return locale_char(l, 0x0E /* LOCALE_SDECIMAL */, '.'); }
+WINAPI TT_NOSP WCHAR thou_sep(LCID l) { return locale_char(l, 0x0F /* LOCALE_STHOUSAND */, ','); }
 bool space(WCHAR c) { return c == ' ' || c == '\t' || c == 0xA0 || c == 0x202F || c == 0x3000; }
 
 /* digits (no leading zeros) times 10^exp10 -> dec, rounding half to even to fit 96 bits / scale 28 */
@@ -147,22 +173,21 @@ HRESULT parse_number(const WCHAR *s, LCID lcid, dec *out)
     if (exp10 < -1000) { out->m = u128(); out->scale = 0; out->neg = false; return S_OK; }
     return from_digits(digits, exp10, neg, out);
 }
-std::u16string to_text(const dec &d, LCID lcid)
+WINAPI TT_NOSP BSTR dec_to_bstr(const dec &d, LCID lcid)
 {
-    char buf[64]; int n = 0; u128 m = d.m;
+    char buf[40]; int n = 0; u128 m = d.m;
     do { buf[n++] = (char)('0' + m.divmod(10)); } while (!m.zero());
-    while (n <= d.scale) buf[n++] = '0';
-    std::u16string s;
-    if (d.neg && !d.m.zero()) s += u'-';
-    for (int i = n - 1; i >= d.scale; i--) s += (char16_t)buf[i];
+    while (n <= d.scale) { buf[n++] = '0'; __asm__ volatile("" : "+r"(n)); }
+    WCHAR out[48]; int out_n = 0;
+    if (d.neg && !d.m.zero()) out[out_n++] = '-';
+    for (int i = n - 1; i >= d.scale; i--) out[out_n++] = (WCHAR)(unsigned char)buf[i];
     int last = 0; while (last < d.scale && buf[last] == '0') last++;   /* trailing zeros are not printed */
     if (last < d.scale) {
-        s += (char16_t)dec_sep(lcid);
-        for (int i = d.scale - 1; i >= last; i--) s += (char16_t)buf[i];
+        out[out_n++] = dec_sep(lcid);
+        for (int i = d.scale - 1; i >= last; i--) out[out_n++] = (WCHAR)(unsigned char)buf[i];
     }
-    return s;
+    return tt_SysAllocStringLen(out, (UINT)out_n);
 }
-BSTR to_bstr(const std::u16string &s) { return tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); }
 dec from_decimal(const DECIMAL_ &x) { dec d; d.m = u128::make(x.Hi32, x.Lo64); d.scale = x.scale; d.neg = (x.sign & 0x80) != 0; return d; }
 HRESULT to_decimal(const dec &d, DECIMAL_ *x)
 {
@@ -172,7 +197,7 @@ HRESULT to_decimal(const dec &d, DECIMAL_ *x)
     return S_OK;
 }
 /* to an integer count of 10^-k units, half to even */
-HRESULT to_scaled_int(const dec &d, int k, int64_t *out)
+WINAPI TT_NOSP HRESULT to_scaled_int(const dec &d, int k, int64_t *out)
 {
     u128 m = d.m;
     for (int s = d.scale; s < k; s++) m *= 10;                  /* < 2^96 * 10^4: fits */
@@ -202,6 +227,17 @@ dec from_double(double v)
     if (from_digits(digits, exp10, neg, &d) < 0) d.m = u128::make(~0ULL, ~0ULL);   /* overflow marker: to_decimal fails */
     return d;
 }
+__attribute__((noinline)) HRESULT from_double_slow(double v, DECIMAL_ *out)
+{
+    return to_decimal(from_double(v), out);
+}
+__attribute__((noinline)) HRESULT from_float_slow(float v, DECIMAL_ *out)
+{
+    char b[32]; oa_num_c_snprintf(b, sizeof b, "%.7G", (double)v);
+    WCHAR w[32]; for (int i = 0; ; i++) { w[i] = (WCHAR)(unsigned char)b[i]; if (!b[i]) break; }
+    dec d; HRESULT hr = parse_number(w, 0x409, &d);
+    return hr < 0 ? hr : to_decimal(d, out);
+}
 double to_double(const dec &d)
 {
     double m = (double)d.m.hi * 18446744073709551616.0 + (double)d.m.lo;
@@ -215,9 +251,10 @@ long days_from_civil(long y, unsigned m, unsigned d)
 }
 bool leap(long y) { return tt_is_leap_year(y); }
 unsigned month_days(long y, unsigned m) { return (unsigned)tt_days_in_month(y, (int)m); }
-bool ieq_prefix(const WCHAR *s, size_t n, const WCHAR *name)
+WINAPI TT_NOSP bool ieq_prefix(const WCHAR *s, size_t n, const WCHAR *name)
 {
-    size_t k = tt_wcslen(name);
+    size_t k = 0;
+    while (name[k]) k++;
     if (!k || k != n) return false;
     for (size_t i = 0; i < n; i++) if (tt_downcase16_hot(s[i]) != tt_downcase16_hot(name[i])) return false;
     return true;
@@ -226,15 +263,22 @@ struct tok { int kind; int64_t num; int digits; WCHAR sep; };     /* kind: 0 num
 }
 
 /* VAR_TIMEVALUEONLY 1, VAR_DATEVALUEONLY 2 */
-static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, DATE *out)
+static WINAPI TT_NOSP HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, DATE *out)
 {
     if (!s) return DISP_E_TYPEMISMATCH;
     if (!out) return E_INVALIDARG;
-    auto gli = api<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoW");
-    WCHAR names[24][64] = {}, am[16] = {}, pm[16] = {}, order[4] = {};
-    for (int i = 0; i < 12; i++) { gli(lcid, 0x38 + i, names[i], 64); gli(lcid, 0x44 + i, names[12 + i], 64); }
-    gli(lcid, 0x28 /* LOCALE_S1159 */, am, 16); gli(lcid, 0x29 /* LOCALE_S2359 */, pm, 16);
-    gli(lcid, 0x21 /* LOCALE_IDATE: 0 MDY, 1 DMY, 2 YMD */, order, 4);
+    static void *s_gli, *s_glt;
+    auto gli = oa_num_cached<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>(&s_gli, "kernel32", "GetLocaleInfoW");
+    WCHAR names[24][64], am[16], pm[16], order[4];
+    am[0] = 0; pm[0] = 0; order[0] = 0;
+    for (int i = 0; i < 12; i++) {
+        names[i][0] = 0; names[12 + i][0] = 0;
+        if (gli) { gli(lcid, 0x38 + i, names[i], 64); gli(lcid, 0x44 + i, names[12 + i], 64); }
+    }
+    if (gli) {
+        gli(lcid, 0x28 /* LOCALE_S1159 */, am, 16); gli(lcid, 0x29 /* LOCALE_S2359 */, pm, 16);
+        gli(lcid, 0x21 /* LOCALE_IDATE: 0 MDY, 1 DMY, 2 YMD */, order, 4);
+    }
     WCHAR date_sep = locale_char(lcid, 0x1D /* LOCALE_SDATE */, '/');
     WCHAR time_sep = locale_char(lcid, 0x1E /* LOCALE_STIME */, ':');
     bool dot_is_date = (date_sep == '.');
@@ -328,7 +372,8 @@ static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, 
         return yy >= 100 && yy <= 9999 && mm >= 1 && mm <= 12 && dd_ >= 1 && dd_ <= (int64_t)month_days((long)yy, (unsigned)mm);
     };
     int ord = order[0] == '1' ? 1 : order[0] == '2' ? 2 : 0;
-    SYSTEMTIME_ now_st = {}; api<void (WINAPI *)(SYSTEMTIME_ *)>("kernel32", "GetLocalTime")(&now_st);
+    SYSTEMTIME_ now_st = {};
+    if (auto glt = oa_num_cached<void (WINAPI *)(SYSTEMTIME_ *)>(&s_glt, "kernel32", "GetLocalTime")) glt(&now_st);
     if (month_name) {
         have_date = true; m = month_name;
         if (ndate == 2) {               /* "January 5, 2024", "5 January 2024", "2024 January 5" */
@@ -360,7 +405,7 @@ static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, 
             try_ymd(a, dd[0], b, dd[1], c, dd[2]);
             try_ymd(c, dd[2], b, dd[1], a, dd[0]);
         }
-        if (!ok) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
+        if (!ok) { TT_COLD_CALL(oa_num_set_gle_cold, 0, 0); return DISP_E_TYPEMISMATCH; }
     } else if (ndate == 2) {
         have_date = true;
         int64_t a = dn[0], b = dn[1];
@@ -377,51 +422,62 @@ static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, 
             if (b >= 1 && b <= 12 && dd[1] <= 2 && a > 0 && valid_ymd(year(a, dd[0]), b, 1)) { y = year(a, dd[0]); m = b; d = 1; ok = true; }
             else if (a >= 1 && a <= 12 && dd[0] <= 2 && b > 0 && valid_ymd(year(b, dd[1]), a, 1)) { y = year(b, dd[1]); m = a; d = 1; ok = true; }
         }
-        if (!ok) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
-    } else if (ndate == 1) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
-    if (!have_date && !have_time) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
-    if (have_date && !valid_ymd(y, m, d)) { tt_set_last_error(0); return DISP_E_TYPEMISMATCH; }
+        if (!ok) { TT_COLD_CALL(oa_num_set_gle_cold, 0, 0); return DISP_E_TYPEMISMATCH; }
+    } else if (ndate == 1) { TT_COLD_CALL(oa_num_set_gle_cold, 0, 0); return DISP_E_TYPEMISMATCH; }
+    if (!have_date && !have_time) { TT_COLD_CALL(oa_num_set_gle_cold, 0, 0); return DISP_E_TYPEMISMATCH; }
+    if (have_date && !valid_ymd(y, m, d)) { TT_COLD_CALL(oa_num_set_gle_cold, 0, 0); return DISP_E_TYPEMISMATCH; }
     double days = have_date && !(flags & 1) ? (double)(days_from_civil((long)y, (unsigned)m, (unsigned)d) - days_from_civil(1899, 12, 30)) : 0;
     double frac = (flags & 2) ? 0 : (hh * 3600.0 + mi * 60.0 + ss) / 86400.0;
     *out = days >= 0 ? days + frac : days - frac;
     return S_OK;
 }
 /* the locale's short date and long time, without the part that is zero (a time alone, a date alone) */
-static WINAPI HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags, BSTR *out)
+static WINAPI TT_NOSP HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags, BSTR *out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
+    bool nz_int = !(v > -1.0 && v < 1.0);
+    static void *s_vtst, *s_gdf, *s_gtf;
+    auto vtst = oa_num_cached<INT (WINAPI *)(DATE, SYSTEMTIME_ *)>(&s_vtst, "oleaut32", "VariantTimeToSystemTime");
     SYSTEMTIME_ st;
-    if (!api<INT (WINAPI *)(DATE, SYSTEMTIME_ *)>("oleaut32", "VariantTimeToSystemTime")(v, &st)) return E_INVALIDARG;
+    if (!vtst || !vtst(v, &st)) return E_INVALIDARG;
     bool use_nls = (flags & 0x80 /* VARIANT_USE_NLS */) != 0;
     bool date = (flags & 2) || !(flags & 1), time = (flags & 1) || !(flags & 2);
     if (!(flags & 3) && !use_nls) {
-        date = trunc(v) != 0;
+        date = nz_int;
         time = st.wHour || st.wMinute || st.wSecond || !date;
     }
-    auto gdf = api<int (WINAPI *)(LCID, DWORD, const SYSTEMTIME_ *, const WCHAR *, WCHAR *, int)>("kernel32", "GetDateFormatW");
-    auto gtf = api<int (WINAPI *)(LCID, DWORD, const SYSTEMTIME_ *, const WCHAR *, WCHAR *, int)>("kernel32", "GetTimeFormatW");
+    auto gdf = oa_num_cached<int (WINAPI *)(LCID, DWORD, const SYSTEMTIME_ *, const WCHAR *, WCHAR *, int)>(&s_gdf, "kernel32", "GetDateFormatW");
+    auto gtf = oa_num_cached<int (WINAPI *)(LCID, DWORD, const SYSTEMTIME_ *, const WCHAR *, WCHAR *, int)>(&s_gtf, "kernel32", "GetTimeFormatW");
     WCHAR b[160]; int n = 0;
     if (date) {
         SYSTEMTIME_ fmt_st = st;
         bool pre1601 = fmt_st.wYear < 1601;
         if (pre1601) fmt_st.wYear = leap(fmt_st.wYear) ? 2000 : 1901;
-        int k = gdf(lcid, 1 /* DATE_SHORTDATE */, &fmt_st, nullptr, b, 80);
+        int k = gdf ? gdf(lcid, 1 /* DATE_SHORTDATE */, &fmt_st, nullptr, b, 80) : 0;
         if (k <= 0) return E_INVALIDARG;
         n = k - 1;
         if (pre1601) {
-            WCHAR ysrc[8], ydst[8];
-            int sl = snprintf((char *)ysrc, 8, "%u", (unsigned)fmt_st.wYear);
-            int dl = snprintf((char *)ydst, 8, "%u", (unsigned)st.wYear);
+            auto u16_to_w = [](unsigned u, WCHAR dst[8]) -> int {
+                WCHAR tmp[8]; int len = 0;
+                do { tmp[len++] = (WCHAR)('0' + (u % 10u)); u /= 10u; } while (u);
+                for (int i = 0; i < len; i++) dst[i] = tmp[len - 1 - i];
+                return len;
+            };
             WCHAR ws[8], wd[8];
-            for (int i = 0; i < sl; i++) ws[i] = (WCHAR)((char *)ysrc)[i];
-            for (int i = 0; i < dl; i++) wd[i] = (WCHAR)((char *)ydst)[i];
+            int sl = u16_to_w((unsigned)fmt_st.wYear, ws);
+            int dl = u16_to_w((unsigned)st.wYear, wd);
             for (int i = 0; i + sl <= n; i++) {
                 bool match = true;
                 for (int j = 0; j < sl; j++) if (b[i + j] != ws[j]) { match = false; break; }
                 if (match) {
-                    memmove(b + i + dl, b + i + sl, (size_t)(n - i - sl) * sizeof(WCHAR));
-                    memcpy(b + i, wd, (size_t)dl * sizeof(WCHAR));
+                    int tail = n - i - sl;
+                    if (dl > sl) {
+                        for (int j = tail - 1; j >= 0; j--) b[i + dl + j] = b[i + sl + j];
+                    } else if (dl < sl) {
+                        for (int j = 0; j < tail; j++) b[i + dl + j] = b[i + sl + j];
+                    }
+                    for (int j = 0; j < dl; j++) b[i + j] = wd[j];
                     n += dl - sl;
                     break;
                 }
@@ -430,7 +486,7 @@ static WINAPI HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags, BSTR *o
     }
     if (time) {
         if (n) b[n++] = ' ';
-        int k = gtf(lcid, 0, &st, nullptr, b + n, 80);
+        int k = gtf ? gtf(lcid, 0, &st, nullptr, b + n, 80) : 0;
         if (k <= 0) return E_INVALIDARG;
         n += k - 1;
     }
@@ -439,41 +495,41 @@ static WINAPI HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags, BSTR *o
 }
 
 /* as Windows: VarParseNumFromStr (currency, &H/&O, parentheses, ...) + VarNumFromParseNum (oleaut32_var.cpp) */
-HRESULT tt_ole_num_from_str(const WCHAR *s, LCID lcid, ULONG flags, VARTYPE vt, VARIANT *out);
-static WINAPI HRESULT tt_VarDecFromStr(const WCHAR *s, LCID lcid, ULONG flags, DECIMAL_ *out)
+WINAPI HRESULT tt_ole_num_from_str_ms(const WCHAR *s, LCID lcid, ULONG flags, VARTYPE vt, VARIANT *out);
+static WINAPI TT_NOSP HRESULT tt_VarDecFromStr(const WCHAR *s, LCID lcid, ULONG flags, DECIMAL_ *out)
 {
     if (!s) return DISP_E_TYPEMISMATCH;
     if (!out) return E_INVALIDARG;
     VARIANT v;
-    HRESULT hr = tt_ole_num_from_str(s, lcid, flags, VT_DECIMAL, &v);
+    HRESULT hr = tt_ole_num_from_str_ms(s, lcid, flags, VT_DECIMAL, &v);
     if (hr >= 0) { *out = v.decVal; out->wReserved = 0; }   /* the VARIANT's vt shares that WORD */
     return hr;
 }
-static WINAPI HRESULT tt_VarCyFromStr(const WCHAR *s, LCID lcid, ULONG flags, CY_ *out)
+static WINAPI TT_NOSP HRESULT tt_VarCyFromStr(const WCHAR *s, LCID lcid, ULONG flags, CY_ *out)
 {
     if (!s) return DISP_E_TYPEMISMATCH;
     if (!out) return E_INVALIDARG;
     VARIANT v;
-    HRESULT hr = tt_ole_num_from_str(s, lcid, flags, VT_CY, &v);
+    HRESULT hr = tt_ole_num_from_str_ms(s, lcid, flags, VT_CY, &v);
     if (hr >= 0) *out = v.cyVal;
     return hr;
 }
-static WINAPI HRESULT tt_VarBstrFromDec(const DECIMAL_ *x, LCID lcid, ULONG flags, BSTR *out)
+static WINAPI TT_NOSP HRESULT tt_VarBstrFromDec(const DECIMAL_ *x, LCID lcid, ULONG flags, BSTR *out)
 {
     (void)flags;
     if (!x || !out) return E_INVALIDARG;
     if (x->scale > 28 || (x->sign & 0x7F)) return E_INVALIDARG;
-    *out = to_bstr(to_text(from_decimal(*x), lcid));
+    *out = dec_to_bstr(from_decimal(*x), lcid);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
-static WINAPI HRESULT tt_VarBstrFromCy(CY_ c, LCID lcid, ULONG flags, BSTR *out)
+static WINAPI TT_NOSP HRESULT tt_VarBstrFromCy(CY_ c, LCID lcid, ULONG flags, BSTR *out)
 {
-    if (flags & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
+    if (flags & ~0xD00003FFu) { TT_COLD_CALL(oa_num_set_gle_cold, ERROR_INVALID_PARAMETER, 0); return E_INVALIDARG; }
     if (!out) return E_INVALIDARG;
-    *out = to_bstr(to_text(from_cy(c.int64), lcid));
+    *out = dec_to_bstr(from_cy(c.int64), lcid);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
-static WINAPI HRESULT tt_VarCyFromDec(const DECIMAL_ *x, CY_ *out)
+static WINAPI TT_NOSP HRESULT tt_VarCyFromDec(const DECIMAL_ *x, CY_ *out)
 {
     if (!x || !out) return E_INVALIDARG;
     if (x->scale > 28 || (x->sign & 0x7F)) return E_INVALIDARG;
@@ -485,20 +541,37 @@ static WINAPI HRESULT tt_VarDecFromCy(CY_ c, DECIMAL_ *out) { if (!out) return E
 static WINAPI HRESULT tt_VarDecFromI4(LONG v, DECIMAL_ *out) { if (!out) return E_INVALIDARG; dec d; d.neg = v < 0; d.m = u128(v < 0 ? (uint64_t)(-(int64_t)v) : (uint64_t)v); return to_decimal(d, out); }
 static WINAPI HRESULT tt_VarDecFromI8(LONGLONG v, DECIMAL_ *out) { if (!out) return E_INVALIDARG; dec d; d.neg = v < 0; d.m = u128(v < 0 ? 0 - (uint64_t)v : (uint64_t)v); return to_decimal(d, out); }
 static WINAPI HRESULT tt_VarDecFromUI8(ULONGLONG v, DECIMAL_ *out) { if (!out) return E_INVALIDARG; dec d; d.m = u128(v); return to_decimal(d, out); }
-static WINAPI HRESULT tt_VarDecFromR8(double v, DECIMAL_ *out)
+static WINAPI TT_NOSP HRESULT tt_VarDecFromR8(double v, DECIMAL_ *out)
 {
     if (!out) return E_INVALIDARG;
     if (!isfinite(v)) return DISP_E_OVERFLOW;
-    return to_decimal(from_double(v), out);
+    if (v >= -999999999999999.0 && v <= 999999999999999.0) {
+        int64_t iv = (int64_t)v;
+        if ((double)iv == v) {
+            out->scale = 0;
+            out->sign = iv < 0 ? 0x80 : 0;
+            out->Hi32 = 0;
+            out->Lo64 = iv < 0 ? (0ull - (uint64_t)iv) : (uint64_t)iv;
+            return S_OK;
+        }
+    }
+    return from_double_slow(v, out);
 }
-static WINAPI HRESULT tt_VarDecFromR4(float v, DECIMAL_ *out)
+static WINAPI TT_NOSP HRESULT tt_VarDecFromR4(float v, DECIMAL_ *out)
 {
     if (!out) return E_INVALIDARG;
     if (!isfinite(v)) return DISP_E_OVERFLOW;
-    char b[32]; oa_num_c_snprintf(b, sizeof b, "%.7G", (double)v);
-    WCHAR w[32]; for (int i = 0; ; i++) { w[i] = (WCHAR)(unsigned char)b[i]; if (!b[i]) break; }
-    dec d; HRESULT hr = parse_number(w, 0x409, &d);
-    return hr < 0 ? hr : to_decimal(d, out);
+    if (v >= -9999999.0f && v <= 9999999.0f) {
+        int32_t iv = (int32_t)v;
+        if ((float)iv == v) {
+            out->scale = 0;
+            out->sign = iv < 0 ? 0x80 : 0;
+            out->Hi32 = 0;
+            out->Lo64 = iv < 0 ? (uint64_t)(-(int64_t)iv) : (uint64_t)iv;
+            return S_OK;
+        }
+    }
+    return from_float_slow(v, out);
 }
 static WINAPI HRESULT tt_VarR8FromDec(const DECIMAL_ *x, double *out)
 {
@@ -507,7 +580,7 @@ static WINAPI HRESULT tt_VarR8FromDec(const DECIMAL_ *x, double *out)
     *out = to_double(from_decimal(*x));
     return S_OK;
 }
-static WINAPI HRESULT tt_VarI8FromDec(const DECIMAL_ *x, LONGLONG *out)
+static WINAPI TT_NOSP HRESULT tt_VarI8FromDec(const DECIMAL_ *x, LONGLONG *out)
 {
     if (!x || !out) return E_INVALIDARG;
     if (x->scale > 28 || (x->sign & 0x7F)) return E_INVALIDARG;
@@ -515,7 +588,7 @@ static WINAPI HRESULT tt_VarI8FromDec(const DECIMAL_ *x, LONGLONG *out)
     if (hr >= 0) *out = v;
     return hr;
 }
-static WINAPI HRESULT tt_VarI4FromDec(const DECIMAL_ *x, LONG *out)
+static WINAPI TT_NOSP HRESULT tt_VarI4FromDec(const DECIMAL_ *x, LONG *out)
 {
     if (!out) return E_INVALIDARG;
     LONGLONG v; HRESULT hr = tt_VarI8FromDec(x, &v);
@@ -555,13 +628,13 @@ HRESULT tt_ole_date_from_str(const WCHAR *s, LCID l, DATE *o) { return tt_VarDat
 HRESULT tt_ole_bstr_from_date(DATE v, LCID l, ULONG flags, BSTR *o) { return tt_VarBstrFromDate(v, l, flags, o); }
 HRESULT tt_ole_bstr_from_dec(const DECIMAL_ *x, LCID l, BSTR *o) { return tt_VarBstrFromDec(x, l, 0, o); }
 HRESULT tt_ole_bstr_from_cy(CY_ c, LCID l, BSTR *o) { return tt_VarBstrFromCy(c, l, 0, o); }
-WINAPI HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o) { return tt_VarDecFromR8(v, o); }
+WINAPI TT_NOSP HRESULT tt_ole_dec_from_r8(double v, DECIMAL_ *o) { return tt_VarDecFromR8(v, o); }
 HRESULT tt_ole_dec_from_i8(LONGLONG v, DECIMAL_ *o) { return tt_VarDecFromI8(v, o); }
 HRESULT tt_ole_dec_from_cy(CY_ c, DECIMAL_ *o) { return tt_VarDecFromCy(c, o); }
 
 /* OleTranslateColor: OLE_COLOR -> COLORREF. 0x80000000|n is system color n, 0x01xxxxxx a palette
  * index (needs the palette), 0x02xxxxxx a palette-relative RGB, 0x00xxxxxx plain RGB */
-static WINAPI HRESULT tt_OleTranslateColor(DWORD clr, HANDLE hpal, DWORD *out)
+static WINAPI TT_NOSP HRESULT tt_OleTranslateColor(DWORD clr, HANDLE hpal, DWORD *out)
 {
     DWORD r;
     switch (clr >> 24) {
@@ -570,14 +643,17 @@ static WINAPI HRESULT tt_OleTranslateColor(DWORD clr, HANDLE hpal, DWORD *out)
         r = clr;
         if (!hpal) break;   /* no palette: the index is not checked */
         BYTE e[4];
-        auto gpe = api<UINT (WINAPI *)(HANDLE, UINT, UINT, BYTE *)>("gdi32", "GetPaletteEntries");
+        static void *s_gpe;
+        auto gpe = oa_num_cached<UINT (WINAPI *)(HANDLE, UINT, UINT, BYTE *)>(&s_gpe, "gdi32", "GetPaletteEntries");
         if (!gpe || gpe(hpal, clr & 0xFFFF, 1, e) != 1) return E_INVALIDARG;
         break;
     }
     case 0x02: r = clr; break;
     case 0x80: {
         if ((clr & 0xFFFFFF) > 30) return E_INVALIDARG;     /* COLOR_* range */
-        r = api<DWORD (WINAPI *)(int)>("user32", "GetSysColor")((int)(clr & 0xFFFFFF));
+        static void *s_gsc;
+        auto gsc = oa_num_cached<DWORD (WINAPI *)(int)>(&s_gsc, "user32", "GetSysColor");
+        r = gsc ? gsc((int)(clr & 0xFFFFFF)) : 0;
         break;
     }
     default: return E_INVALIDARG;

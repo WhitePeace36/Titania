@@ -19,6 +19,10 @@
 extern int tt_ux_theme_class(HANDLE h);
 extern BOOL tt_ux_is_dialog_texture_enabled(HWND w);
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 namespace {
 
 constexpr HRESULT UX_S_OK = 0;
@@ -53,9 +57,62 @@ static pthread_mutex_t g_ux_ext_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, DWORD> g_wta_nc_flags;
 static uint32_t g_wta_nc_live = 0;
 
-template <class F> F ux_fn(void **slot, const char *dll, const char *name)
+TT_COLD_FN uintptr_t ux_resolve_cold(uintptr_t dll, uintptr_t name)
 {
-    return (F)tt_cached_builtin(slot, dll, name);
+    if (!dll || !name) return 0;
+    return (uintptr_t)tt_builtin_lookup((const char *)dll, (const char *)name);
+}
+
+template <class F> inline __attribute__((always_inline)) F ux_fn(void **slot, const char *dll, const char *name)
+{
+    void *p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!p, 0)) {
+        p = (void *)TT_COLD_CALL(ux_resolve_cold, (uintptr_t)dll, (uintptr_t)name);
+        if (p) __atomic_store_n(slot, p, __ATOMIC_RELEASE);
+    }
+    return (F)p;
+}
+
+static inline __attribute__((always_inline)) void ux_zero(void *dst, size_t n)
+{
+    uint8_t *d = (uint8_t *)dst;
+    if (n) __asm__ volatile("cld\n\trep stosb" : "+D"(d), "+c"(n) : "a"(0) : "memory");
+}
+
+WINAPI TT_NOSP bool ux_writable(void *p, size_t n)
+{
+    if (!n) return true;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t last = a + n - 1;
+    if (!a || last < a) return false;
+    uintptr_t cur = a;
+    for (;;) {
+        if (!tt_touch_write_byte((void *)cur)) return false;
+        if ((cur | 4095u) >= last) return true;
+        cur = (cur | 4095u) + 1;
+    }
+}
+
+WINAPI TT_NOSP bool ux_peek_copy(void *dst, const void *src, size_t n)
+{
+    return tt_peek_copy(dst, src, n);
+}
+
+WINAPI TT_NOSP bool ux_poke_copy(void *dst, const void *src, size_t n)
+{
+    return tt_poke_copy(dst, src, n);
+}
+
+WINAPI TT_NOSP bool ux_peek_wstr_len(const WCHAR *s, size_t max_chars, size_t *len_out)
+{
+    if (!s) return false;
+    for (size_t i = 0; i < max_chars; i++) {
+        WCHAR c = 0;
+        if (!tt_peek_u16(s + i, &c)) return false;
+        if (!c) { if (len_out) *len_out = i; return true; }
+    }
+    if (len_out) *len_out = max_chars;
+    return true;
 }
 
 /* Must match UxClass in shell_ext.cpp */
@@ -66,7 +123,18 @@ enum {
     UXC_REBAR = 15, UXC_COMBOBOX = 16, UXC_SPIN = 17, UXC_TASKDIALOG = 18, UXC_GENERIC = 19,
 };
 
-bool ux_valid_theme(HANDLE h) { return h && tt_ux_theme_class(h) != UXC_NONE; }
+WINAPI TT_NOSP __attribute__((noinline)) int ux_theme_class_ms(HANDLE h)
+{
+    if (!h) return UXC_NONE;
+    return tt_ux_theme_class(h);
+}
+WINAPI TT_NOSP bool ux_valid_theme(HANDLE h) { return ux_theme_class_ms(h) != UXC_NONE; }
+
+WINAPI TT_NOSP __attribute__((noinline)) bool ux_can_alloc_hw_ms(size_t n)
+{
+    if (!n) return true;
+    return tt::can_alloc_hw(n);
+}
 
 int ux_max_part(int cls)
 {
@@ -93,7 +161,7 @@ int ux_max_part(int cls)
     }
 }
 
-bool ux_valid_dc(HDC dc)
+WINAPI TT_NOSP bool ux_valid_dc(HDC dc)
 {
     if (!dc) return false;
     typedef DWORD (WINAPI *got_t)(HANDLE);
@@ -102,7 +170,7 @@ bool ux_valid_dc(HDC dc)
     return fn && fn(dc) != 0;
 }
 
-int ux_sys_metric(int idx)
+WINAPI TT_NOSP int ux_sys_metric(int idx)
 {
     typedef int (WINAPI *gsm_t)(int);
     static void *slot_;
@@ -110,29 +178,31 @@ int ux_sys_metric(int idx)
     return fn ? fn(idx) : 0;
 }
 
-bool ux_copy_wstr(LPWSTR dst, int cchMax, const WCHAR *src)
+WINAPI TT_NOSP bool ux_copy_wstr(LPWSTR dst, int cchMax, const WCHAR *src)
 {
     if (!dst || cchMax <= 0) return false;
-    size_t len = tt_wcslen(src);
+    size_t len = 0;
+    while (src[len]) len++;
     if ((int)len >= cchMax) {
-        memcpy(dst, src, (size_t)(cchMax - 1) * sizeof(WCHAR));
+        for (int i = 0; i < cchMax - 1; i++) dst[i] = src[i];
         dst[cchMax - 1] = 0;
         return false;
     }
-    memcpy(dst, src, (len + 1) * sizeof(WCHAR));
+    for (size_t i = 0; i <= len; i++) dst[i] = src[i];
     return true;
 }
 
-void ux_default_logfont(LOGFONTW_ *lf, int font_id)
+WINAPI TT_NOSP void ux_default_logfont(LOGFONTW_ *lf, int font_id)
 {
-    memset(lf, 0, sizeof *lf);
+    ux_zero(lf, sizeof *lf);
     typedef BOOL (WINAPI *spi_t)(UINT, UINT, void *, UINT);
     static void *slot_;
     auto spi = ux_fn<spi_t>(&slot_, "user32", "SystemParametersInfoW");
     if (font_id == 806 /* TMT_ICONTITLEFONT */ && spi) {
         if (spi(0x001F /* SPI_GETICONTITLELOGFONT */, sizeof(LOGFONTW_), lf, 0)) return;
     }
-    NONCLIENTMETRICSW_ ncm = {};
+    NONCLIENTMETRICSW_ ncm;
+    ux_zero(&ncm, sizeof ncm);
     ncm.cbSize = sizeof(ncm) - sizeof(int); /* Windows XP/Vista compatible base size */
     if (spi && spi(0x0029 /* SPI_GETNONCLIENTMETRICS */, ncm.cbSize, &ncm, 0)) {
         switch (font_id) {
@@ -148,10 +218,10 @@ void ux_default_logfont(LOGFONTW_ *lf, int font_id)
     lf->lfWeight = (font_id == 801 || font_id == 802) ? 700 : 400;
     lf->lfCharSet = 1; /* DEFAULT_CHARSET */
     static const WCHAR face[] = { 'S','e','g','o','e',' ','U','I',0 };
-    memcpy(lf->lfFaceName, face, sizeof face);
+    for (size_t i = 0; i < sizeof(face) / sizeof(face[0]); i++) lf->lfFaceName[i] = face[i];
 }
 
-bool ux_wstr_ieq(const WCHAR *a, const char *b)
+WINAPI TT_NOSP bool ux_wstr_ieq(const WCHAR *a, const char *b)
 {
     if (!a || !b) return false;
     while (*a && *b) {
@@ -165,35 +235,36 @@ bool ux_wstr_ieq(const WCHAR *a, const char *b)
 
 } // namespace
 
-static WINAPI HRESULT tt_DrawThemeEdge(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, const RECT *pDestRect, UINT uEdge, UINT uFlags, RECT *pContentRect)
+static WINAPI TT_NOSP HRESULT tt_DrawThemeEdge(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, const RECT *pDestRect, UINT uEdge, UINT uFlags, RECT *pContentRect)
 {
     (void)iPartId; (void)iStateId;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!pDestRect || !tt_mem_readable(pDestRect, sizeof(RECT))) return UX_E_POINTER;
+    RECT rc;
+    if (!pDestRect || !ux_peek_copy(&rc, pDestRect, sizeof(RECT))) return UX_E_POINTER;
     if (!ux_valid_dc(hdc)) return UX_E_INVALIDARG;
-    if (pContentRect && !tt_mem_writable(pContentRect, sizeof(RECT))) return UX_E_POINTER;
+    if (pContentRect && !ux_writable(pContentRect, sizeof(RECT))) return UX_E_POINTER;
     typedef BOOL (WINAPI *de_t)(HDC, RECT *, UINT, UINT);
     static void *slot_;
     auto fn = ux_fn<de_t>(&slot_, "user32", "DrawEdge");
-    RECT rc = *pDestRect;
     if (fn) fn(hdc, &rc, uEdge, uFlags);
     if (pContentRect) *pContentRect = rc;
     return UX_S_OK;
 }
 
-static WINAPI HRESULT tt_DrawThemeIcon(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, const RECT *pRect, HANDLE himl, int iImageIndex)
+static WINAPI TT_NOSP HRESULT tt_DrawThemeIcon(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, const RECT *pRect, HANDLE himl, int iImageIndex)
 {
     (void)iPartId; (void)iStateId;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!pRect || !tt_mem_readable(pRect, sizeof(RECT))) return UX_E_POINTER;
+    RECT rc;
+    if (!pRect || !ux_peek_copy(&rc, pRect, sizeof(RECT))) return UX_E_POINTER;
     if (!ux_valid_dc(hdc) || !himl) return UX_E_INVALIDARG;
     typedef BOOL (WINAPI *ild_t)(HANDLE, int, HDC, int, int, int, int, DWORD, DWORD, UINT);
     static void *slot_;
     auto fn = ux_fn<ild_t>(&slot_, "comctl32", "ImageList_DrawEx");
     if (!fn) return (HRESULT)0x80004005;
-    int w = pRect->right - pRect->left;
-    int h = pRect->bottom - pRect->top;
-    return fn(himl, iImageIndex, hdc, pRect->left, pRect->top, w > 0 ? w : 0, h > 0 ? h : 0, 0xFFFFFFFFu, 0xFFFFFFFFu, 1 /* ILD_TRANSPARENT */) ? UX_S_OK : (HRESULT)0x80004005;
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    return fn(himl, iImageIndex, hdc, rc.left, rc.top, w > 0 ? w : 0, h > 0 ? h : 0, 0xFFFFFFFFu, 0xFFFFFFFFu, 1 /* ILD_TRANSPARENT */) ? UX_S_OK : (HRESULT)0x80004005;
 }
 
 static WINAPI HRESULT tt_EnableTheming(BOOL fEnable)
@@ -214,35 +285,36 @@ static WINAPI void tt_SetThemeAppProperties(DWORD dwFlags)
     __atomic_store_n(&g_theme_app_props, dwFlags, __ATOMIC_RELEASE);
 }
 
-static WINAPI HRESULT tt_GetThemeBackgroundExtent(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, const RECT *pContentRect, RECT *pExtentRect)
+static WINAPI TT_NOSP HRESULT tt_GetThemeBackgroundExtent(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, const RECT *pContentRect, RECT *pExtentRect)
 {
     if (!pContentRect || !pExtentRect) return UX_E_POINTER;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!tt_mem_readable(pContentRect, sizeof(RECT)) || !tt_mem_writable(pExtentRect, sizeof(RECT)))
+    RECT content;
+    if (!ux_peek_copy(&content, pContentRect, sizeof(RECT)) || !ux_writable(pExtentRect, sizeof(RECT)))
         return UX_E_POINTER;
     typedef HRESULT (WINAPI *cr_t)(HANDLE, HDC, int, int, const RECT *, RECT *);
     static void *slot_;
     auto fn = ux_fn<cr_t>(&slot_, "uxtheme", "GetThemeBackgroundContentRect");
     RECT probe = { 100, 100, 200, 200 }, inner = probe;
     if (fn && fn(hTheme, hdc, iPartId, iStateId, &probe, &inner) == UX_S_OK) {
-        pExtentRect->left = pContentRect->left - (inner.left - probe.left);
-        pExtentRect->top = pContentRect->top - (inner.top - probe.top);
-        pExtentRect->right = pContentRect->right + (probe.right - inner.right);
-        pExtentRect->bottom = pContentRect->bottom + (probe.bottom - inner.bottom);
+        pExtentRect->left = content.left - (inner.left - probe.left);
+        pExtentRect->top = content.top - (inner.top - probe.top);
+        pExtentRect->right = content.right + (probe.right - inner.right);
+        pExtentRect->bottom = content.bottom + (probe.bottom - inner.bottom);
     } else {
-        *pExtentRect = *pContentRect;
+        *pExtentRect = content;
     }
     return UX_S_OK;
 }
 
-static WINAPI HRESULT tt_GetThemeBackgroundRegion(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, const RECT *pRect, HANDLE *pRegion)
+static WINAPI TT_NOSP HRESULT tt_GetThemeBackgroundRegion(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, const RECT *pRect, HANDLE *pRegion)
 {
     (void)hdc;
     if (!pRect || !pRegion) return UX_E_POINTER;
-    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    int cls = ux_theme_class_ms(hTheme);
     if (!cls) return UX_E_HANDLE;
     RECT rc = {};
-    if (!tt_peek_copy(&rc, pRect, sizeof(rc)) || !tt_mem_writable(pRegion, sizeof(HANDLE)))
+    if (!ux_peek_copy(&rc, pRect, sizeof(rc)) || !ux_writable(pRegion, sizeof(HANDLE)))
         return UX_E_POINTER;
     /* Parts with TMT_BGTYPE == BT_NONE (e.g. Rebar RP_BAND) have no region: E_UNEXPECTED without modifying *pRegion */
     if (cls == UXC_REBAR && iPartId == 3 /* RP_BAND */)
@@ -252,7 +324,7 @@ static WINAPI HRESULT tt_GetThemeBackgroundRegion(HANDLE hTheme, HDC hdc, int iP
     static void *slot_;
     auto fn = ux_fn<crr_t>(&slot_, "gdi32", "CreateRectRgn");
     HANDLE rgn = fn ? fn(rc.left, rc.top, rc.right, rc.bottom) : nullptr;
-    if (!tt_poke_copy(pRegion, &rgn, sizeof(rgn))) {
+    if (!ux_poke_copy(pRegion, &rgn, sizeof(rgn))) {
         if (rgn) {
             typedef BOOL (WINAPI *do_t)(HANDLE);
             static void *do_slot_;
@@ -263,14 +335,13 @@ static WINAPI HRESULT tt_GetThemeBackgroundRegion(HANDLE hTheme, HDC hdc, int iP
     return rgn ? UX_S_OK : (HRESULT)0x8007000E;
 }
 
-static WINAPI HRESULT tt_GetThemeBitmap(HANDLE hTheme, int iPartId, int iStateId, int iPropId, ULONG dwFlags, HANDLE *phBitmap)
+static WINAPI TT_NOSP HRESULT tt_GetThemeBitmap(HANDLE hTheme, int iPartId, int iStateId, int iPropId, ULONG dwFlags, HANDLE *phBitmap)
 {
     (void)dwFlags;
     if (!phBitmap) return UX_E_POINTER;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!tt_mem_writable(phBitmap, sizeof(HANDLE))) return UX_E_POINTER;
     HANDLE zero = nullptr;
-    if (!tt_poke_copy(phBitmap, &zero, sizeof(zero))) return UX_E_POINTER;
+    if (!ux_poke_copy(phBitmap, &zero, sizeof(zero))) return UX_E_POINTER;
     if (iPropId != 0 && iPropId != 2 /* TMT_DIBDATA */ && iPropId != 8 /* TMT_GLYPHDIBDATA */ && iPropId != 3001 /* TMT_IMAGEFILE */)
         return UX_E_PROP_NOT_FOUND;
     typedef HRESULT (WINAPI *gps_t)(HANDLE, HDC, int, int, const RECT *, int, SIZE *);
@@ -293,7 +364,7 @@ static WINAPI HRESULT tt_GetThemeBitmap(HANDLE hTheme, int iPartId, int iStateId
     size_t px = 0, dib_bytes = 0;
     if (__builtin_mul_overflow((size_t)sz.cx, (size_t)sz.cy, &px) ||
         __builtin_mul_overflow(px, (size_t)4, &dib_bytes) ||
-        !tt::can_alloc_hw(dib_bytes))
+        !ux_can_alloc_hw_ms(dib_bytes))
         return (HRESULT)0x8007000E;
     HDC dc = pCcdc ? pCcdc(nullptr) : nullptr;
     if (!dc) return (HRESULT)0x8007000E;
@@ -306,7 +377,7 @@ static WINAPI HRESULT tt_GetThemeBitmap(HANDLE hTheme, int iPartId, int iStateId
     if (pDtb) pDtb(hTheme, dc, iPartId, iStateId, &rc, nullptr);
     pSo(dc, old);
     pDdc(dc);
-    if (!tt_poke_copy(phBitmap, &bmp, sizeof(bmp))) {
+    if (!ux_poke_copy(phBitmap, &bmp, sizeof(bmp))) {
         typedef BOOL (WINAPI *do_t)(HANDLE);
         static void *s7;
         if (auto pDo = ux_fn<do_t>(&s7, "gdi32", "DeleteObject")) pDo(bmp);
@@ -315,13 +386,13 @@ static WINAPI HRESULT tt_GetThemeBitmap(HANDLE hTheme, int iPartId, int iStateId
     return UX_S_OK;
 }
 
-static WINAPI HRESULT tt_GetThemeBool(HANDLE hTheme, int iPartId, int iStateId, int iPropId, BOOL *pfVal)
+static WINAPI TT_NOSP HRESULT tt_GetThemeBool(HANDLE hTheme, int iPartId, int iStateId, int iPropId, BOOL *pfVal)
 {
     (void)iStateId;
     if (!pfVal) return UX_E_POINTER;
-    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    int cls = ux_theme_class_ms(hTheme);
     if (!cls) return UX_E_HANDLE;
-    if (!tt_mem_writable(pfVal, sizeof(BOOL))) return UX_E_POINTER;
+    if (!ux_writable(pfVal, sizeof(BOOL))) return UX_E_POINTER;
     switch (iPropId) {
     case 1001 /* TMT_FLATMENUS */:
     case 2202 /* TMT_AUTOSIZE */:
@@ -355,44 +426,49 @@ static WINAPI HRESULT tt_GetThemeBool(HANDLE hTheme, int iPartId, int iStateId, 
     }
 }
 
-static WINAPI HRESULT tt_GetThemeDocumentationProperty(LPCWSTR pszThemeName, LPCWSTR pszPropertyName, LPWSTR pszValueBuff, int cchMaxValChars)
+static WINAPI TT_NOSP HRESULT tt_GetThemeDocumentationProperty(LPCWSTR pszThemeName, LPCWSTR pszPropertyName, LPWSTR pszValueBuff, int cchMaxValChars)
 {
     if (!pszThemeName || !pszPropertyName || !pszValueBuff) return UX_E_POINTER;
     size_t tlen = 0, plen = 0;
-    if (!tt_safe_wcsnlen(pszThemeName, 32768, &tlen) || !tt_safe_wcsnlen(pszPropertyName, 260, &plen)) return UX_E_POINTER;
+    if (!ux_peek_wstr_len(pszThemeName, 32768, &tlen) || !ux_peek_wstr_len(pszPropertyName, 260, &plen)) return UX_E_POINTER;
     if (cchMaxValChars <= 0 || tlen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return UX_E_INVALIDARG; }
-    std::u16string prop_s((const char16_t *)pszPropertyName, plen);
-    const WCHAR *prop_w = (const WCHAR *)prop_s.c_str();
+    WCHAR prop_w[16];
+    const WCHAR *val = nullptr;
     static const WCHAR v_disp[] = { 'W','i','n','d','o','w','s',' ','A','e','r','o',0 };
     static const WCHAR v_comp[] = { 'M','i','c','r','o','s','o','f','t',' ','C','o','r','p','o','r','a','t','i','o','n',0 };
     static const WCHAR v_ver[]  = { '1','.','0',0 };
     static const WCHAR v_empty[] = { 0 };
-    const WCHAR *val = nullptr;
-    if (ux_wstr_ieq(prop_w, "DisplayName") || ux_wstr_ieq(prop_w, "Tooltip") || ux_wstr_ieq(prop_w, "Description"))
-        val = v_disp;
-    else if (ux_wstr_ieq(prop_w, "Company") || ux_wstr_ieq(prop_w, "Author") || ux_wstr_ieq(prop_w, "Copyright"))
-        val = v_comp;
-    else if (ux_wstr_ieq(prop_w, "Version"))
-        val = v_ver;
-    else if (ux_wstr_ieq(prop_w, "URL"))
-        val = v_empty;
-    else {
+    if (plen < 16) {
+        if (plen && !ux_peek_copy(prop_w, pszPropertyName, plen * sizeof(WCHAR))) return UX_E_POINTER;
+        prop_w[plen] = 0;
+        if (ux_wstr_ieq(prop_w, "DisplayName") || ux_wstr_ieq(prop_w, "Tooltip") || ux_wstr_ieq(prop_w, "Description"))
+            val = v_disp;
+        else if (ux_wstr_ieq(prop_w, "Company") || ux_wstr_ieq(prop_w, "Author") || ux_wstr_ieq(prop_w, "Copyright"))
+            val = v_comp;
+        else if (ux_wstr_ieq(prop_w, "Version"))
+            val = v_ver;
+        else if (ux_wstr_ieq(prop_w, "URL"))
+            val = v_empty;
+    }
+    if (!val) {
         tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */);
         return (HRESULT)0x80070002u;
     }
-    size_t write_cch = tt_wcslen(val) + 1;
+    size_t vlen = 0;
+    while (val[vlen]) vlen++;
+    size_t write_cch = vlen + 1;
     if (write_cch > (size_t)cchMaxValChars) write_cch = (size_t)cchMaxValChars;
-    if (!tt_mem_writable(pszValueBuff, write_cch * sizeof(WCHAR))) return UX_E_POINTER;
+    if (!ux_writable(pszValueBuff, write_cch * sizeof(WCHAR))) return UX_E_POINTER;
     return ux_copy_wstr(pszValueBuff, cchMaxValChars, val) ? UX_S_OK : (HRESULT)0x8007007A /* ERROR_INSUFFICIENT_BUFFER */;
 }
 
-static WINAPI HRESULT tt_GetThemeEnumValue(HANDLE hTheme, int iPartId, int iStateId, int iPropId, int *piVal)
+static WINAPI TT_NOSP HRESULT tt_GetThemeEnumValue(HANDLE hTheme, int iPartId, int iStateId, int iPropId, int *piVal)
 {
     (void)iStateId;
     if (!piVal) return UX_E_POINTER;
-    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    int cls = ux_theme_class_ms(hTheme);
     if (!cls) return UX_E_HANDLE;
-    if (!tt_mem_writable(piVal, sizeof(int))) return UX_E_POINTER;
+    if (!ux_writable(piVal, sizeof(int))) return UX_E_POINTER;
     switch (iPropId) {
     case 4001 /* TMT_BGTYPE */:
         *piVal = (cls == UXC_REBAR && iPartId == 3 /* RP_BAND */) ? 2 /* BT_NONE */ : 1 /* BT_BORDERFILL */;
@@ -417,23 +493,23 @@ static WINAPI HRESULT tt_GetThemeEnumValue(HANDLE hTheme, int iPartId, int iStat
     }
 }
 
-static WINAPI HRESULT tt_GetThemeFilename(HANDLE hTheme, int iPartId, int iStateId, int iPropId, LPWSTR pszThemeFileName, int cchMaxBuffChars)
+static WINAPI TT_NOSP HRESULT tt_GetThemeFilename(HANDLE hTheme, int iPartId, int iStateId, int iPropId, LPWSTR pszThemeFileName, int cchMaxBuffChars)
 {
     (void)iPartId; (void)iStateId; (void)iPropId;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
     if (!pszThemeFileName || cchMaxBuffChars <= 0) return UX_E_INVALIDARG;
-    if (!tt_mem_writable(pszThemeFileName, sizeof(WCHAR))) return UX_E_POINTER;
+    if (!ux_writable(pszThemeFileName, sizeof(WCHAR))) return UX_E_POINTER;
     pszThemeFileName[0] = 0;
     return UX_E_PROP_NOT_FOUND;
 }
 
-static WINAPI HRESULT tt_GetThemeFont(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, int iPropId, LOGFONTW_ *pFont)
+static WINAPI TT_NOSP HRESULT tt_GetThemeFont(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, int iPropId, LOGFONTW_ *pFont)
 {
     (void)iStateId;
     if (!pFont) return UX_E_POINTER;
-    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    int cls = ux_theme_class_ms(hTheme);
     if (!cls) return UX_E_HANDLE;
-    if (!tt_mem_writable(pFont, sizeof(LOGFONTW_))) return UX_E_POINTER;
+    if (!ux_writable(pFont, sizeof(LOGFONTW_))) return UX_E_POINTER;
     if (iPropId == 210 /* TMT_FONT */ || iPropId == 2601 /* TMT_GLYPHFONT */ || (iPropId >= 801 && iPropId <= 806)) {
         ux_default_logfont(pFont, (iPropId >= 801 && iPropId <= 806) ? iPropId : 805);
         if (iPropId == 210 /* TMT_FONT */) {
@@ -451,12 +527,12 @@ static WINAPI HRESULT tt_GetThemeFont(HANDLE hTheme, HDC hdc, int iPartId, int i
     return UX_E_PROP_NOT_FOUND;
 }
 
-static WINAPI HRESULT tt_GetThemeInt(HANDLE hTheme, int iPartId, int iStateId, int iPropId, int *piVal)
+static WINAPI TT_NOSP HRESULT tt_GetThemeInt(HANDLE hTheme, int iPartId, int iStateId, int iPropId, int *piVal)
 {
     (void)iPartId; (void)iStateId;
     if (!piVal) return UX_E_POINTER;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!tt_mem_writable(piVal, sizeof(int))) return UX_E_POINTER;
+    if (!ux_writable(piVal, sizeof(int))) return UX_E_POINTER;
     switch (iPropId) {
     case 2401 /* TMT_IMAGECOUNT */:            *piVal = 4; return UX_S_OK;
     case 2402 /* TMT_ALPHALEVEL */:            *piVal = 255; return UX_S_OK;
@@ -485,13 +561,13 @@ static WINAPI HRESULT tt_GetThemeInt(HANDLE hTheme, int iPartId, int iStateId, i
     }
 }
 
-static WINAPI HRESULT tt_GetThemeIntList(HANDLE hTheme, int iPartId, int iStateId, int iPropId, INTLIST_ *pIntList)
+static WINAPI TT_NOSP HRESULT tt_GetThemeIntList(HANDLE hTheme, int iPartId, int iStateId, int iPropId, INTLIST_ *pIntList)
 {
     (void)iStateId;
     if (!pIntList) return UX_E_POINTER;
-    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    int cls = ux_theme_class_ms(hTheme);
     if (!cls) return UX_E_HANDLE;
-    if (!tt_mem_writable(pIntList, sizeof(int) * 2)) return UX_E_POINTER;
+    if (!ux_writable(pIntList, sizeof(int) * 2)) return UX_E_POINTER;
     if (iPropId == 6000 /* TMT_TRANSITIONDURATIONS */ && cls == UXC_BUTTON && iPartId == 1 /* BP_PUSHBUTTON */) {
         /* 6-state Aero push-button transition duration matrix: [state_count, d(1,1)..d(6,6)] */
         static const int kPushBtnDur[37] = {
@@ -503,27 +579,27 @@ static WINAPI HRESULT tt_GetThemeIntList(HANDLE hTheme, int iPartId, int iStateI
             100, 100, 100, 0, 0, 0,
             0, 0, 0, 0, 0, 0,
         };
-        if (!tt_mem_writable(pIntList, sizeof(int) * 38)) return UX_E_POINTER;
+        if (!ux_writable(pIntList, sizeof(int) * 38)) return UX_E_POINTER;
         pIntList->iValueCount = 37;
-        memcpy(pIntList->iValues, kPushBtnDur, sizeof kPushBtnDur);
+        if (!ux_poke_copy(pIntList->iValues, kPushBtnDur, sizeof kPushBtnDur)) return UX_E_POINTER;
         return UX_S_OK;
     }
     pIntList->iValueCount = 0;
     return UX_E_PROP_NOT_FOUND;
 }
 
-static WINAPI HRESULT tt_GetThemeMargins(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, int iPropId, RECT *prc, MARGINS_ *pMargins)
+static WINAPI TT_NOSP HRESULT tt_GetThemeMargins(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, int iPropId, RECT *prc, MARGINS_ *pMargins)
 {
     if (!pMargins) return UX_E_POINTER;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!tt_mem_writable(pMargins, sizeof(MARGINS_))) return UX_E_POINTER;
-    if (prc && !tt_mem_readable(prc, sizeof(RECT))) return UX_E_POINTER;
+    if (!ux_writable(pMargins, sizeof(MARGINS_))) return UX_E_POINTER;
+    RECT probe = { 0, 0, 100, 100 };
+    if (prc && !ux_peek_copy(&probe, prc, sizeof(RECT))) return UX_E_POINTER;
     if (iPropId != 3601 /* TMT_SIZINGMARGINS */ && iPropId != 3602 /* TMT_CONTENTMARGINS */ && iPropId != 3603 /* TMT_CAPTIONMARGINS */)
         return UX_E_PROP_NOT_FOUND;
     typedef HRESULT (WINAPI *cr_t)(HANDLE, HDC, int, int, const RECT *, RECT *);
     static void *slot_;
     auto fn = ux_fn<cr_t>(&slot_, "uxtheme", "GetThemeBackgroundContentRect");
-    RECT probe = prc ? *prc : RECT{ 0, 0, 100, 100 };
     RECT inner = probe;
     if (fn && fn(hTheme, hdc, iPartId, iStateId, &probe, &inner) == UX_S_OK) {
         pMargins->cxLeftWidth = inner.left - probe.left;
@@ -536,12 +612,12 @@ static WINAPI HRESULT tt_GetThemeMargins(HANDLE hTheme, HDC hdc, int iPartId, in
     return UX_S_OK;
 }
 
-static WINAPI HRESULT tt_GetThemeMetric(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, int iPropId, int *piVal)
+static WINAPI TT_NOSP HRESULT tt_GetThemeMetric(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, int iPropId, int *piVal)
 {
     (void)hdc;
     if (!piVal) return UX_E_POINTER;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!tt_mem_writable(piVal, sizeof(int))) return UX_E_POINTER;
+    if (!ux_writable(piVal, sizeof(int))) return UX_E_POINTER;
     switch (iPropId) {
     case 1201 /* TMT_SIZINGBORDERWIDTH */: *piVal = ux_sys_metric(32 /* SM_CXSIZEFRAME */); return UX_S_OK;
     case 1202 /* TMT_SCROLLBARWIDTH */:    *piVal = ux_sys_metric(2 /* SM_CXVSCROLL */); return UX_S_OK;
@@ -557,12 +633,12 @@ static WINAPI HRESULT tt_GetThemeMetric(HANDLE hTheme, HDC hdc, int iPartId, int
     }
 }
 
-static WINAPI HRESULT tt_GetThemePosition(HANDLE hTheme, int iPartId, int iStateId, int iPropId, POINT *pPoint)
+static WINAPI TT_NOSP HRESULT tt_GetThemePosition(HANDLE hTheme, int iPartId, int iStateId, int iPropId, POINT *pPoint)
 {
     (void)iPartId; (void)iStateId;
     if (!pPoint) return UX_E_POINTER;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!tt_mem_writable(pPoint, sizeof(POINT))) return UX_E_POINTER;
+    if (!ux_writable(pPoint, sizeof(POINT))) return UX_E_POINTER;
     switch (iPropId) {
     case 3401 /* TMT_OFFSET */:
     case 3402 /* TMT_TEXTSHADOWOFFSET */:
@@ -580,11 +656,11 @@ static WINAPI HRESULT tt_GetThemePosition(HANDLE hTheme, int iPartId, int iState
     }
 }
 
-static WINAPI HRESULT tt_GetThemePropertyOrigin(HANDLE hTheme, int iPartId, int iStateId, int iPropId, int *pOrigin)
+static WINAPI TT_NOSP HRESULT tt_GetThemePropertyOrigin(HANDLE hTheme, int iPartId, int iStateId, int iPropId, int *pOrigin)
 {
     if (!pOrigin) return UX_E_POINTER;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!tt_mem_writable(pOrigin, sizeof(int))) return UX_E_POINTER;
+    if (!ux_writable(pOrigin, sizeof(int))) return UX_E_POINTER;
     DWORD c = 0;
     typedef HRESULT (WINAPI *gtc_t)(HANDLE, int, int, int, DWORD *);
     static void *slot_;
@@ -604,12 +680,12 @@ static WINAPI HRESULT tt_GetThemePropertyOrigin(HANDLE hTheme, int iPartId, int 
     return UX_S_OK;
 }
 
-static WINAPI HRESULT tt_GetThemeRect(HANDLE hTheme, int iPartId, int iStateId, int iPropId, RECT *pRect)
+static WINAPI TT_NOSP HRESULT tt_GetThemeRect(HANDLE hTheme, int iPartId, int iStateId, int iPropId, RECT *pRect)
 {
     (void)iPartId; (void)iStateId;
     if (!pRect) return UX_E_POINTER;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!tt_mem_writable(pRect, sizeof(RECT))) return UX_E_POINTER;
+    if (!ux_writable(pRect, sizeof(RECT))) return UX_E_POINTER;
     if (iPropId == 5002 /* TMT_DEFAULTPANESIZE */) {
         *pRect = { 0, 0, 100, 24 };
         return UX_S_OK;
@@ -617,21 +693,21 @@ static WINAPI HRESULT tt_GetThemeRect(HANDLE hTheme, int iPartId, int iStateId, 
     return UX_E_PROP_NOT_FOUND;
 }
 
-static WINAPI HRESULT tt_GetThemeStream(HANDLE hTheme, int iPartId, int iStateId, int iPropId, void **ppvStream, DWORD *pcbStream, HINSTANCE hInst)
+static WINAPI TT_NOSP HRESULT tt_GetThemeStream(HANDLE hTheme, int iPartId, int iStateId, int iPropId, void **ppvStream, DWORD *pcbStream, HINSTANCE hInst)
 {
     (void)iPartId; (void)iStateId; (void)iPropId; (void)hInst;
     if (!ppvStream) return UX_E_POINTER;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!tt_mem_writable(ppvStream, sizeof(void *))) return UX_E_POINTER;
+    if (!ux_writable(ppvStream, sizeof(void *))) return UX_E_POINTER;
     *ppvStream = nullptr;
     if (pcbStream) {
-        if (!tt_mem_writable(pcbStream, sizeof(DWORD))) return UX_E_POINTER;
+        if (!ux_writable(pcbStream, sizeof(DWORD))) return UX_E_POINTER;
         *pcbStream = 0;
     }
     return UX_E_PROP_NOT_FOUND;
 }
 
-static WINAPI HRESULT tt_GetThemeString(HANDLE hTheme, int iPartId, int iStateId, int iPropId, LPWSTR pszBuff, int cchMaxBuffChars)
+static WINAPI TT_NOSP HRESULT tt_GetThemeString(HANDLE hTheme, int iPartId, int iStateId, int iPropId, LPWSTR pszBuff, int cchMaxBuffChars)
 {
     (void)iPartId; (void)iStateId;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
@@ -639,15 +715,15 @@ static WINAPI HRESULT tt_GetThemeString(HANDLE hTheme, int iPartId, int iStateId
     if (iPropId == 601 /* TMT_DISPLAYNAME */ || iPropId == 3201 /* TMT_TEXT */) {
         static const WCHAR aero[] = { 'A','e','r','o',0 };
         size_t write_cch = 5 < (size_t)cchMaxBuffChars ? 5 : (size_t)cchMaxBuffChars;
-        if (!tt_mem_writable(pszBuff, write_cch * sizeof(WCHAR))) return UX_E_POINTER;
+        if (!ux_writable(pszBuff, write_cch * sizeof(WCHAR))) return UX_E_POINTER;
         return ux_copy_wstr(pszBuff, cchMaxBuffChars, aero) ? UX_S_OK : (HRESULT)0x8007007A;
     }
-    if (!tt_mem_writable(pszBuff, sizeof(WCHAR))) return UX_E_POINTER;
+    if (!ux_writable(pszBuff, sizeof(WCHAR))) return UX_E_POINTER;
     pszBuff[0] = 0;
     return UX_E_PROP_NOT_FOUND;
 }
 
-static WINAPI BOOL tt_GetThemeSysBool(HANDLE hTheme, int iBoolID)
+static WINAPI TT_NOSP BOOL tt_GetThemeSysBool(HANDLE hTheme, int iBoolID)
 {
     if (hTheme && !ux_valid_theme(hTheme)) { tt_set_last_error(0x80070006u /* E_HANDLE */); return FALSE; }
     tt_set_last_error(0);
@@ -655,7 +731,7 @@ static WINAPI BOOL tt_GetThemeSysBool(HANDLE hTheme, int iBoolID)
     return FALSE;
 }
 
-static WINAPI HANDLE tt_GetThemeSysColorBrush(HANDLE hTheme, int iColorID)
+static WINAPI TT_NOSP HANDLE tt_GetThemeSysColorBrush(HANDLE hTheme, int iColorID)
 {
     if (hTheme && !ux_valid_theme(hTheme)) { tt_set_last_error(0x80070006u /* E_HANDLE */); return nullptr; }
     typedef DWORD (WINAPI *gtsc_t)(HANDLE, int);
@@ -667,24 +743,24 @@ static WINAPI HANDLE tt_GetThemeSysColorBrush(HANDLE hTheme, int iColorID)
     return pCsb ? pCsb(c) : nullptr;
 }
 
-static WINAPI HRESULT tt_GetThemeSysFont(HANDLE hTheme, int iFontID, LOGFONTW_ *plf)
+static WINAPI TT_NOSP HRESULT tt_GetThemeSysFont(HANDLE hTheme, int iFontID, LOGFONTW_ *plf)
 {
     if (hTheme && !ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!plf || !tt_mem_writable(plf, sizeof(LOGFONTW_))) return UX_E_POINTER;
+    if (!plf || !ux_writable(plf, sizeof(LOGFONTW_))) return UX_E_POINTER;
     if (iFontID < 801 || iFontID > 806) return UX_E_INVALIDARG;
     ux_default_logfont(plf, iFontID);
     return UX_S_OK;
 }
 
-static WINAPI HRESULT tt_GetThemeSysInt(HANDLE hTheme, int iIntID, int *piValue)
+static WINAPI TT_NOSP HRESULT tt_GetThemeSysInt(HANDLE hTheme, int iIntID, int *piValue)
 {
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!piValue || !tt_mem_writable(piValue, sizeof(int))) return UX_E_POINTER;
+    if (!piValue || !ux_writable(piValue, sizeof(int))) return UX_E_POINTER;
     if (iIntID == 1301 /* TMT_MINCOLORDEPTH */) { *piValue = 16; return UX_S_OK; }
     return UX_E_PROP_NOT_FOUND;
 }
 
-static WINAPI int tt_GetThemeSysSize(HANDLE hTheme, int iSizeID)
+static WINAPI TT_NOSP int tt_GetThemeSysSize(HANDLE hTheme, int iSizeID)
 {
     if (hTheme && !ux_valid_theme(hTheme)) { tt_set_last_error(0x80070006u /* E_HANDLE */); return 0; }
     tt_set_last_error(0);
@@ -708,26 +784,26 @@ static WINAPI int tt_GetThemeSysSize(HANDLE hTheme, int iSizeID)
     }
 }
 
-static WINAPI HRESULT tt_GetThemeSysString(HANDLE hTheme, int iStringID, LPWSTR pszStringBuff, int cchMaxStringChars)
+static WINAPI TT_NOSP HRESULT tt_GetThemeSysString(HANDLE hTheme, int iStringID, LPWSTR pszStringBuff, int cchMaxStringChars)
 {
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
     if (!pszStringBuff || cchMaxStringChars <= 0) return UX_E_INVALIDARG;
     static const WCHAR css[] = { 'N','o','r','m','a','l','C','o','l','o','r',0 };
     if (iStringID == 1401 /* TMT_CSSNAME */ || iStringID == 1402 /* TMT_XMLNAME */) {
         size_t write_cch = 12 < (size_t)cchMaxStringChars ? 12 : (size_t)cchMaxStringChars;
-        if (!tt_mem_writable(pszStringBuff, write_cch * sizeof(WCHAR))) return UX_E_POINTER;
+        if (!ux_writable(pszStringBuff, write_cch * sizeof(WCHAR))) return UX_E_POINTER;
         return ux_copy_wstr(pszStringBuff, cchMaxStringChars, css) ? UX_S_OK : (HRESULT)0x8007007A;
     }
-    if (!tt_mem_writable(pszStringBuff, sizeof(WCHAR))) return UX_E_POINTER;
+    if (!ux_writable(pszStringBuff, sizeof(WCHAR))) return UX_E_POINTER;
     pszStringBuff[0] = 0;
     return UX_E_PROP_NOT_FOUND;
 }
 
-static WINAPI HRESULT tt_GetThemeTextMetrics(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, void *ptm)
+static WINAPI TT_NOSP HRESULT tt_GetThemeTextMetrics(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, void *ptm)
 {
     (void)iPartId; (void)iStateId;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!ptm || !tt_mem_writable(ptm, 60)) return UX_E_POINTER;
+    if (!ptm || !ux_writable(ptm, 60)) return UX_E_POINTER;
     typedef BOOL (WINAPI *gtm_t)(HDC, void *);
     typedef HDC (WINAPI *gdc_t)(HWND);
     typedef int (WINAPI *rdc_t)(HWND, HDC);
@@ -743,13 +819,14 @@ static WINAPI HRESULT tt_GetThemeTextMetrics(HANDLE hTheme, HDC hdc, int iPartId
     return ok ? UX_S_OK : (HRESULT)0x80004005;
 }
 
-static WINAPI HRESULT tt_GetThemeTransitionDuration(HANDLE hTheme, int iPartId, int iStateIdFrom, int iStateIdTo, int iPropId, DWORD *pdwDuration)
+static WINAPI TT_NOSP HRESULT tt_GetThemeTransitionDuration(HANDLE hTheme, int iPartId, int iStateIdFrom, int iStateIdTo, int iPropId, DWORD *pdwDuration)
 {
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!pdwDuration || !tt_mem_writable(pdwDuration, sizeof(DWORD))) return UX_E_INVALIDARG;
+    if (!pdwDuration || !ux_writable(pdwDuration, sizeof(DWORD))) return UX_E_INVALIDARG;
     if (iStateIdFrom <= 0 || iStateIdTo <= 0) return UX_E_INVALIDARG;
     *pdwDuration = 0;
-    INTLIST_ list = {};
+    INTLIST_ list;
+    list.iValueCount = 0;
     HRESULT hr = tt_GetThemeIntList(hTheme, iPartId, 0, iPropId, &list);
     if (hr != UX_S_OK) return hr;
     int states = list.iValueCount > 0 ? list.iValues[0] : 0;
@@ -759,11 +836,12 @@ static WINAPI HRESULT tt_GetThemeTransitionDuration(HANDLE hTheme, int iPartId, 
     return UX_S_OK;
 }
 
-static WINAPI HRESULT tt_HitTestThemeBackground(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, DWORD dwOptions, const RECT *pRect, HANDLE hrgn, POINT ptTest, WORD *pwHitTestCode)
+static WINAPI TT_NOSP HRESULT tt_HitTestThemeBackground(HANDLE hTheme, HDC hdc, int iPartId, int iStateId, DWORD dwOptions, const RECT *pRect, HANDLE hrgn, POINT ptTest, WORD *pwHitTestCode)
 {
     (void)hdc; (void)iPartId; (void)iStateId;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
-    if (!pRect || !pwHitTestCode || !tt_mem_readable(pRect, sizeof(RECT)) || !tt_mem_writable(pwHitTestCode, sizeof(WORD)))
+    RECT rc;
+    if (!pRect || !pwHitTestCode || !ux_peek_copy(&rc, pRect, sizeof(RECT)) || !ux_writable(pwHitTestCode, sizeof(WORD)))
         return UX_E_POINTER;
     if (hrgn) {
         typedef BOOL (WINAPI *pir_t)(HANDLE, int, int);
@@ -774,17 +852,17 @@ static WINAPI HRESULT tt_HitTestThemeBackground(HANDLE hTheme, HDC hdc, int iPar
             return UX_S_OK;
         }
     }
-    if (ptTest.x < pRect->left || ptTest.x >= pRect->right || ptTest.y < pRect->top || ptTest.y >= pRect->bottom) {
+    if (ptTest.x < rc.left || ptTest.x >= rc.right || ptTest.y < rc.top || ptTest.y >= rc.bottom) {
         *pwHitTestCode = 0 /* HTNOWHERE */;
         return UX_S_OK;
     }
     WORD code = 1 /* HTCLIENT */;
     if (dwOptions & 0x00F0u /* HTTB_RESIZINGBORDER */) {
         int b = 4;
-        bool l = (dwOptions & 0x0010u) && ptTest.x < pRect->left + b;
-        bool r = (dwOptions & 0x0040u) && ptTest.x >= pRect->right - b;
-        bool t = (dwOptions & 0x0020u) && ptTest.y < pRect->top + b;
-        bool bm = (dwOptions & 0x0080u) && ptTest.y >= pRect->bottom - b;
+        bool l = (dwOptions & 0x0010u) && ptTest.x < rc.left + b;
+        bool r = (dwOptions & 0x0040u) && ptTest.x >= rc.right - b;
+        bool t = (dwOptions & 0x0020u) && ptTest.y < rc.top + b;
+        bool bm = (dwOptions & 0x0080u) && ptTest.y >= rc.bottom - b;
         if (t && l) code = 13 /* HTTOPLEFT */;
         else if (t && r) code = 14 /* HTTOPRIGHT */;
         else if (bm && l) code = 16 /* HTBOTTOMLEFT */;
@@ -801,7 +879,7 @@ static WINAPI HRESULT tt_HitTestThemeBackground(HANDLE hTheme, HDC hdc, int iPar
     return UX_S_OK;
 }
 
-static WINAPI BOOL tt_IsThemeDialogTextureEnabled(HWND hwnd)
+static __attribute__((noinline)) BOOL ux_is_dlg_tex_slow(HWND hwnd)
 {
     if (!tt_window_get(hwnd)) {
         if (tt_xwin_owner(hwnd, NULL)) return FALSE;
@@ -811,9 +889,18 @@ static WINAPI BOOL tt_IsThemeDialogTextureEnabled(HWND hwnd)
     return tt_ux_is_dialog_texture_enabled(hwnd);
 }
 
-static WINAPI BOOL tt_IsThemePartDefined(HANDLE hTheme, int iPartId, int iStateId)
+static WINAPI TT_NOSP BOOL tt_IsThemeDialogTextureEnabled(HWND hwnd)
 {
-    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    if (!hwnd) {
+        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return FALSE;
+    }
+    return ux_is_dlg_tex_slow(hwnd);
+}
+
+static WINAPI TT_NOSP BOOL tt_IsThemePartDefined(HANDLE hTheme, int iPartId, int iStateId)
+{
+    int cls = ux_theme_class_ms(hTheme);
     if (!cls) {
         tt_set_last_error(0x80070006u /* E_HANDLE */);
         return FALSE;
@@ -852,13 +939,13 @@ static WINAPI DWORD tt_GetImmersiveColorFromColorSetEx(UINT dwImmersiveColorSet,
 static DWORD g_immersive_color_set = 0;
 static int32_t g_immersive_color_set_loaded = 0;
 
-static WINAPI DWORD tt_GetImmersiveUserColorSetPreference(BOOL bForceCheckRegistry, BOOL bSkipCheckOnFail)
+static WINAPI TT_NOSP DWORD tt_GetImmersiveUserColorSetPreference(BOOL bForceCheckRegistry, BOOL bSkipCheckOnFail)
 {
     if (!bForceCheckRegistry && __atomic_load_n(&g_immersive_color_set_loaded, __ATOMIC_ACQUIRE))
         return __atomic_load_n(&g_immersive_color_set, __ATOMIC_ACQUIRE);
     typedef LONG (WINAPI *rgv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
     static void *slot_;
-    auto pRgv = (rgv_t)tt_cached_builtin(&slot_, "advapi32", "RegGetValueW");
+    auto pRgv = ux_fn<rgv_t>(&slot_, "advapi32", "RegGetValueW");
     DWORD val = 0, cb = sizeof(val);
     bool ok = false;
     if (pRgv) {
@@ -885,9 +972,9 @@ static size_t g_dark_hwnds_prune_at = 256;
 static uint32_t g_dark_hwnds_live = 0;
 static uint32_t g_pan_hwnds_live = 0;
 
-static WINAPI BOOL tt_AllowDarkModeForWindow(HWND hWnd, BOOL allow)
+static __attribute__((noinline)) BOOL ux_allow_dark_slow(HWND hWnd, BOOL allow)
 {
-    if (!hWnd || !tt_window_get(hWnd)) return FALSE;
+    if (!tt_window_get(hWnd)) return FALSE;
     pthread_mutex_lock(&g_dark_hwnd_mu);
     /* Win11 26100 (uxtheme ord #133): returns the previous per-window dark-mode-allowed state. */
     BOOL prev = (g_dark_hwnds.find(hWnd) != g_dark_hwnds.end()) ? TRUE : FALSE;
@@ -909,6 +996,12 @@ static WINAPI BOOL tt_AllowDarkModeForWindow(HWND hWnd, BOOL allow)
     return prev;
 }
 
+static WINAPI TT_NOSP BOOL tt_AllowDarkModeForWindow(HWND hWnd, BOOL allow)
+{
+    if (!hWnd) return FALSE;
+    return ux_allow_dark_slow(hWnd, allow);
+}
+
 static WINAPI int tt_SetPreferredAppMode(int appMode)
 {
     if (appMode >= 0 && appMode < 4)
@@ -916,11 +1009,11 @@ static WINAPI int tt_SetPreferredAppMode(int appMode)
     return (int)__atomic_load_n(&g_preferred_app_mode, __ATOMIC_ACQUIRE);
 }
 
-static BOOL read_personalize_dark(const char16_t *value_name)
+static WINAPI TT_NOSP BOOL read_personalize_dark(const char16_t *value_name)
 {
     typedef LONG (WINAPI *rgv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
     static void *slot_;
-    auto pRgv = (rgv_t)tt_cached_builtin(&slot_, "advapi32", "RegGetValueW");
+    auto pRgv = ux_fn<rgv_t>(&slot_, "advapi32", "RegGetValueW");
     DWORD val = 1, cb = sizeof(val);
     if (pRgv && pRgv((HANDLE)(ULONG_PTR)0x80000001u /* HKEY_CURRENT_USER */,
                      (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
@@ -930,7 +1023,7 @@ static BOOL read_personalize_dark(const char16_t *value_name)
     return FALSE;
 }
 
-static WINAPI BOOL tt_ShouldAppsUseDarkMode(void)
+static WINAPI TT_NOSP BOOL tt_ShouldAppsUseDarkMode(void)
 {
     int32_t m = __atomic_load_n(&g_preferred_app_mode, __ATOMIC_ACQUIRE);
     if (m == 2) return TRUE;
@@ -940,16 +1033,22 @@ static WINAPI BOOL tt_ShouldAppsUseDarkMode(void)
 
 static WINAPI void tt_FlushMenuThemes(void) {}
 
-static WINAPI BOOL tt_IsDarkModeAllowedForWindow(HWND hWnd)
+static __attribute__((noinline)) BOOL ux_is_dark_allowed_slow(HWND hWnd)
 {
-    if (!hWnd || !tt_window_get(hWnd)) return FALSE;
+    if (!tt_window_get(hWnd)) return FALSE;
     pthread_mutex_lock(&g_dark_hwnd_mu);
     BOOL allowed = g_dark_hwnds.find(hWnd) != g_dark_hwnds.end() ? TRUE : FALSE;
     pthread_mutex_unlock(&g_dark_hwnd_mu);
     return allowed;
 }
 
-static WINAPI BOOL tt_ShouldSystemUseDarkMode(void)
+static WINAPI TT_NOSP BOOL tt_IsDarkModeAllowedForWindow(HWND hWnd)
+{
+    if (!hWnd || !__atomic_load_n(&g_dark_hwnds_live, __ATOMIC_ACQUIRE)) return FALSE;
+    return ux_is_dark_allowed_slow(hWnd);
+}
+
+static WINAPI TT_NOSP BOOL tt_ShouldSystemUseDarkMode(void)
 {
     return read_personalize_dark(u"SystemUsesLightTheme");
 }
@@ -966,12 +1065,12 @@ static const WCHAR k_imm_name2[] = { 'S','y','s','t','e','m','A','c','c','e','n'
 static const WCHAR *const k_imm_names[] = { k_imm_name0, k_imm_name1, k_imm_name2 };
 
 static WINAPI DWORD tt_uxtheme_ord94_GetImmersiveColorSetCount(void) { return 50u; }
-static WINAPI UINT tt_uxtheme_ord96_GetImmersiveColorTypeFromName(const WCHAR *name)
+static WINAPI TT_NOSP UINT tt_uxtheme_ord96_GetImmersiveColorTypeFromName(const WCHAR *name)
 {
     size_t len = 0;
-    if (!name || !tt_safe_cwcsnlen(name, 256, &len) || len < 9 || len >= 256) return ~0u;
+    if (!name || !ux_peek_wstr_len(name, 256, &len) || len < 9 || len >= 256) return ~0u;
     WCHAR buf[256];
-    if (!tt_peek_copy(buf, name, len * sizeof(WCHAR))) return ~0u;
+    if (!ux_peek_copy(buf, name, len * sizeof(WCHAR))) return ~0u;
     buf[len] = 0;
     /* Color type names passed here have the "Immersive" prefix (e.g. L"ImmersiveApplicationBackground") */
     static const char pfx[] = "Immersive";
@@ -1067,9 +1166,9 @@ extern "C" void tt_uxtheme_ext_window_destroyed(HWND h)
     }
 }
 
-static WINAPI BOOL tt_BeginPanningFeedback(HWND hwnd)
+static __attribute__((noinline)) BOOL ux_begin_pan_slow(HWND hwnd)
 {
-    if (!hwnd || !tt_window_get(hwnd)) return FALSE;
+    if (!tt_window_get(hwnd)) return FALSE;
     pthread_mutex_lock(&g_pan_mu);
     if (g_pan_hwnds.size() > g_pan_hwnds_prune_at) {
         for (auto it = g_pan_hwnds.begin(); it != g_pan_hwnds.end(); )
@@ -1084,9 +1183,15 @@ static WINAPI BOOL tt_BeginPanningFeedback(HWND hwnd)
     return TRUE;
 }
 
-static WINAPI BOOL tt_UpdatePanningFeedback(HWND hwnd, LONG lTotalOverpanOffsetX, LONG lTotalOverpanOffsetY, BOOL fInInertia)
+static WINAPI TT_NOSP BOOL tt_BeginPanningFeedback(HWND hwnd)
 {
-    if (!hwnd || !tt_window_get(hwnd)) return FALSE;
+    if (!hwnd) return FALSE;
+    return ux_begin_pan_slow(hwnd);
+}
+
+static __attribute__((noinline)) BOOL ux_update_pan_slow(HWND hwnd, LONG lTotalOverpanOffsetX, LONG lTotalOverpanOffsetY, BOOL fInInertia)
+{
+    if (!tt_window_get(hwnd)) return FALSE;
     pthread_mutex_lock(&g_pan_mu);
     auto it = g_pan_hwnds.find(hwnd);
     if (it == g_pan_hwnds.end()) {
@@ -1098,16 +1203,27 @@ static WINAPI BOOL tt_UpdatePanningFeedback(HWND hwnd, LONG lTotalOverpanOffsetX
     return TRUE;
 }
 
-static WINAPI BOOL tt_EndPanningFeedback(HWND hwnd, BOOL fAnimateBack)
+static WINAPI TT_NOSP BOOL tt_UpdatePanningFeedback(HWND hwnd, LONG lTotalOverpanOffsetX, LONG lTotalOverpanOffsetY, BOOL fInInertia)
 {
-    (void)fAnimateBack;
-    if (!hwnd) return FALSE;
+    if (!hwnd || !__atomic_load_n(&g_pan_hwnds_live, __ATOMIC_ACQUIRE)) return FALSE;
+    return ux_update_pan_slow(hwnd, lTotalOverpanOffsetX, lTotalOverpanOffsetY, fInInertia);
+}
+
+static __attribute__((noinline)) BOOL ux_end_pan_slow(HWND hwnd)
+{
     pthread_mutex_lock(&g_pan_mu);
     size_t erased = g_pan_hwnds.erase(hwnd);
     if (g_pan_hwnds.empty()) g_pan_hwnds_prune_at = 256;
     __atomic_store_n(&g_pan_hwnds_live, g_pan_hwnds.empty() ? 0u : 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_pan_mu);
     return erased ? TRUE : FALSE;
+}
+
+static WINAPI TT_NOSP BOOL tt_EndPanningFeedback(HWND hwnd, BOOL fAnimateBack)
+{
+    (void)fAnimateBack;
+    if (!hwnd || !__atomic_load_n(&g_pan_hwnds_live, __ATOMIC_ACQUIRE)) return FALSE;
+    return ux_end_pan_slow(hwnd);
 }
 
 struct dtpb_ex_slot_ {
@@ -1118,9 +1234,8 @@ struct dtpb_ex_slot_ {
 };
 static thread_local dtpb_ex_slot_ g_dtpb_ex_active[8];
 static thread_local int g_dtpb_ex_depth;
-static void dtpb_ex_restore(void *p)
+static WINAPI TT_NOSP void dtpb_ex_restore_ms(dtpb_ex_slot_ *s)
 {
-    auto *s = static_cast<dtpb_ex_slot_ *>(p);
     static void *s_sel, *s_org, *s_del, *s_sbr;
     auto sel_clip = ux_fn<int (WINAPI *)(HDC, HANDLE)>(&s_sel, "gdi32", "SelectClipRgn");
     auto set_org = ux_fn<BOOL (WINAPI *)(HDC, int, int, POINT *)>(&s_org, "gdi32", "SetViewportOrgEx");
@@ -1140,15 +1255,17 @@ static void dtpb_ex_restore(void *p)
     }
     g_dtpb_ex_depth--;
 }
+static void dtpb_ex_restore(void *p) { dtpb_ex_restore_ms(static_cast<dtpb_ex_slot_ *>(p)); }
 
-static WINAPI HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc, DWORD dwFlags, const RECT *prc)
+static WINAPI TT_NOSP HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc, DWORD dwFlags, const RECT *prc)
 {
     if (!hwnd || !hdc) return UX_E_HANDLE;
     RECT rc_copy{};
-    if (prc && (!tt_mem_readable(prc, sizeof(RECT)) || !tt_peek_copy(&rc_copy, prc, sizeof(RECT))))
+    if (prc && !ux_peek_copy(&rc_copy, prc, sizeof(RECT)))
         return UX_E_POINTER;
     if (dwFlags == 0) {
-        auto fn = (HRESULT (WINAPI *)(HWND, HDC, const RECT *))tt_builtin_lookup("uxtheme", "DrawThemeParentBackground");
+        static void *s_dtpb;
+        auto fn = ux_fn<HRESULT (WINAPI *)(HWND, HDC, const RECT *)>(&s_dtpb, "uxtheme", "DrawThemeParentBackground");
         return fn ? fn(hwnd, hdc, prc) : UX_S_OK;
     }
     static void *s_iw, *s_ga, *s_gdw, *s_gcr, *s_gwr, *s_mwp, *s_sm, *s_fr;
@@ -1249,7 +1366,7 @@ static WINAPI HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc, DWORD d
     }
     on_unwind.back();
     on_unwind.end();
-    dtpb_ex_restore(&slot);
+    dtpb_ex_restore_ms(&slot);
     return hr;
 }
 
@@ -1275,16 +1392,16 @@ struct TA_TRANSFORM_OPACITY_ux_ {
 static_assert(sizeof(TA_TRANSFORM_ux_) == 20);
 static_assert(sizeof(TA_TRANSFORM_OPACITY_ux_) == 28);
 
-static WINAPI HRESULT tt_GetThemeAnimationProperty(HANDLE hTheme, int iStoryboardId, int iTargetId, int eProperty,
+static WINAPI TT_NOSP HRESULT tt_GetThemeAnimationProperty(HANDLE hTheme, int iStoryboardId, int iTargetId, int eProperty,
                                                    void *pvProperty, DWORD cbSize, DWORD *pcbSizeOut)
 {
-    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    int cls = ux_theme_class_ms(hTheme);
     if (cls == UXC_NONE) return UX_E_INVALIDARG;
     if (pcbSizeOut) {
-        if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
+        if (!ux_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
         *pcbSizeOut = 0;
     }
-    if (cbSize && (!pvProperty || !tt_mem_writable(pvProperty, cbSize))) return UX_E_POINTER;
+    if (cbSize && (!pvProperty || !ux_writable(pvProperty, cbSize))) return UX_E_POINTER;
     if (eProperty < 0 || eProperty > 8)
         return UX_E_PROP_NOT_FOUND;
     /* Win11 26100 reports the 4-byte property size before failing lookup on classes without animation tables (e.g. BUTTON). */
@@ -1313,17 +1430,17 @@ static WINAPI HRESULT tt_GetThemeAnimationProperty(HANDLE hTheme, int iStoryboar
     return UX_S_OK;
 }
 
-static WINAPI HRESULT tt_GetThemeAnimationTransform(HANDLE hTheme, int iStoryboardId, int iTargetId,
+static WINAPI TT_NOSP HRESULT tt_GetThemeAnimationTransform(HANDLE hTheme, int iStoryboardId, int iTargetId,
                                                     DWORD dwTransformIndex, void *pTransform, DWORD cbSize,
                                                     DWORD *pcbSizeOut)
 {
-    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    int cls = ux_theme_class_ms(hTheme);
     if (cls == UXC_NONE) return UX_E_INVALIDARG;
     if (pcbSizeOut) {
-        if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
+        if (!ux_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
         *pcbSizeOut = 0;
     }
-    if (cbSize && (!pTransform || !tt_mem_writable(pTransform, cbSize))) return UX_E_POINTER;
+    if (cbSize && (!pTransform || !ux_writable(pTransform, cbSize))) return UX_E_POINTER;
     if (cls != UXC_GENERIC || iStoryboardId <= 0 || iTargetId <= 0 || dwTransformIndex > 0u)
         return UX_E_PROP_NOT_FOUND;
     TA_TRANSFORM_OPACITY_ux_ tr{};
@@ -1341,16 +1458,16 @@ static WINAPI HRESULT tt_GetThemeAnimationTransform(HANDLE hTheme, int iStoryboa
     return UX_S_OK;
 }
 
-static WINAPI HRESULT tt_GetThemeTimingFunction(HANDLE hTheme, int iTimingFunctionId, void *pTimingFunction,
+static WINAPI TT_NOSP HRESULT tt_GetThemeTimingFunction(HANDLE hTheme, int iTimingFunctionId, void *pTimingFunction,
                                                 DWORD cbSize, DWORD *pcbSizeOut)
 {
-    int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
+    int cls = ux_theme_class_ms(hTheme);
     if (cls == UXC_NONE) return UX_E_INVALIDARG;
     if (pcbSizeOut) {
-        if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
+        if (!ux_writable(pcbSizeOut, sizeof(DWORD))) return UX_E_POINTER;
         *pcbSizeOut = 0;
     }
-    if (cbSize && (!pTimingFunction || !tt_mem_writable(pTimingFunction, cbSize))) return UX_E_POINTER;
+    if (cbSize && (!pTimingFunction || !ux_writable(pTimingFunction, cbSize))) return UX_E_POINTER;
     if (cls != UXC_GENERIC || iTimingFunctionId <= 0 || iTimingFunctionId > 32)
         return UX_E_PROP_NOT_FOUND;
     TA_CUBIC_BEZIER_ux_ cb{};
@@ -1375,24 +1492,23 @@ struct IMMERSIVE_COLOR_PREFERENCE_ {
     DWORD crAccentColor;
 };
 
-static WINAPI HRESULT tt_GetUserColorPreference(IMMERSIVE_COLOR_PREFERENCE_ *pcpPreference, BOOL fForceReload)
+static WINAPI TT_NOSP HRESULT tt_GetUserColorPreference(IMMERSIVE_COLOR_PREFERENCE_ *pcpPreference, BOOL fForceReload)
 {
     if (!pcpPreference) return E_INVALIDARG;
-    if (!tt_mem_writable(pcpPreference, sizeof(*pcpPreference))) return E_POINTER;
+    if (!ux_writable(pcpPreference, sizeof(*pcpPreference))) return E_POINTER;
     IMMERSIVE_COLOR_PREFERENCE_ pref{};
     pref.dwColorSetIndex = tt_GetImmersiveUserColorSetPreference(fForceReload, FALSE);
     pref.crStartColor = 0x00D77800u;  /* Windows default blue accent */
     pref.crAccentColor = 0x00D77800u;
-    memcpy(pcpPreference, &pref, sizeof(pref));
+    if (!ux_poke_copy(pcpPreference, &pref, sizeof(pref))) return E_POINTER;
     return S_OK;
 }
 
-static WINAPI DWORD tt_GetColorFromPreference(const IMMERSIVE_COLOR_PREFERENCE_ *pcpPreference, int colorType,
+static WINAPI TT_NOSP DWORD tt_GetColorFromPreference(const IMMERSIVE_COLOR_PREFERENCE_ *pcpPreference, int colorType,
                                               BOOL fNoHighContrast, int mode)
 {
-    if (!pcpPreference || !tt_mem_readable(pcpPreference, sizeof(*pcpPreference))) return 0;
     IMMERSIVE_COLOR_PREFERENCE_ pref{};
-    memcpy(&pref, pcpPreference, sizeof(pref));
+    if (!pcpPreference || !ux_peek_copy(&pref, pcpPreference, sizeof(pref))) return 0;
     return tt_GetImmersiveColorFromColorSetEx(pref.dwColorSetIndex, (DWORD)colorType,
                                               fNoHighContrast, (DWORD)mode);
 }

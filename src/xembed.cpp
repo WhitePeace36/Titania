@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <new>
+#include <unordered_map>
 #include <vector>
 #include <deque>
 
@@ -41,6 +42,7 @@ uint32_t tt_xembed_pointer_in_flag = 0;
 namespace {
 struct sbuf { int fd; uint32_t *px; int w, h; uint32_t id; bool busy, live; RECT pend; bool pend_on; bool req; bool argb; };   /* req: asked for, no answer yet */
 struct client {
+    int refs;
     HWND e, parent; pid_t pid; int sock;
     bool parent_shown;           /* the parent is on screen (XE_PARENT) */
     pthread_mutex_t lock;
@@ -60,15 +62,38 @@ struct client {
     int refused_w, refused_h;    /* the parent's process refused a buffer of this size: not asked again until XE_EXPOSE */
     std::deque<tt_xp_msg> backlog;   /* messages that must not be lost and did not go out yet (send_locked) */
     /* windows of ours under E with children of other processes composed by the host (topic 107): their
-     * client areas as told last (XE_SUBCLIENT) */
-    std::vector<tt_xp_msg> subs;
+     * client areas as told last (XE_SUBCLIENT), keyed by HWND id */
+    std::unordered_map<uint32_t, tt_xp_msg> subs;
 };
 pthread_mutex_t clients_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<client *> clients;   /* live ones; closed clients are leaked (the reader may still run) */
+std::vector<client *> clients;   /* live ones; refcounted and freed once closed and unreferenced */
 int nclients;
 int nsubs;                       /* windows in all clients' subs (read without the lock) */
 client *pointer_in;              /* the pointer is over this E (input came, no XE_LEAVE yet) */
 inline void set_pointer_in(client *c) { pointer_in = c; __atomic_store_n(&tt_xembed_pointer_in_flag, c != NULL ? 1u : 0u, __ATOMIC_RELEASE); }
+void ref_client(client *c) { if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_RELAXED); }
+void unref_client(client *c)
+{
+    if (c && __atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (c->sock >= 0) close(c->sock);
+        pixman_region32_fini(&c->layers);
+        pthread_mutex_destroy(&c->lock);
+        delete c;
+    }
+}
+struct ClientRef {
+    client *p = nullptr;
+    ClientRef() = default;
+    explicit ClientRef(client *c) : p(c) {}
+    ClientRef(ClientRef &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ClientRef &operator=(ClientRef &&o) noexcept { if (this != &o) { unref_client(p); p = o.p; o.p = nullptr; } return *this; }
+    ~ClientRef() { unref_client(p); }
+    client *operator->() const { return p; }
+    client *get() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+    ClientRef(const ClientRef &) = delete;
+    ClientRef &operator=(const ClientRef &) = delete;
+};
 
 void add_rect(RECT &u, bool &on, const RECT &r)
 {
@@ -77,7 +102,7 @@ void add_rect(RECT &u, bool &on, const RECT &r)
     u.left = std::min(u.left, r.left); u.top = std::min(u.top, r.top); u.right = std::max(u.right, r.right); u.bottom = std::max(u.bottom, r.bottom);
 }
 client *find_locked(HWND e) { for (client *c : clients) if (c->e == e && !c->closed) return c; return NULL; }
-client *find(HWND e) { tt::ScopedLock l(clients_lock); return find_locked(e); }
+ClientRef find(HWND e) { tt::ScopedLock l(clients_lock); client *c = find_locked(e); if (c) ref_client(c); return ClientRef(c); }
 bool send_now(client *c, const tt_xp_msg &m)
 {
     ssize_t r;
@@ -157,14 +182,26 @@ bool got_buf(client *c, const tt_xp_msg &m, int fd)
 void close_client(client *c)
 {
     pthread_mutex_lock(&c->lock);
-    if (!c->closed) { c->closed = true; shutdown(c->sock, SHUT_RDWR); }   /* the reader closes it */
+    if (!c->closed) { c->closed = true; shutdown(c->sock, SHUT_RDWR); }
     c->backlog.clear();
     __atomic_sub_fetch(&nsubs, (int)c->subs.size(), __ATOMIC_RELAXED);   /* the host drops the nested children with E */
     c->subs.clear();
     pthread_mutex_unlock(&c->lock);
-    tt::ScopedLock l(clients_lock);
-    for (size_t i = 0; i < clients.size(); i++) if (clients[i] == c) { clients.erase(clients.begin() + (long)i); nclients = (int)clients.size(); break; }
-    if (pointer_in == c) set_pointer_in(NULL);
+    bool removed = false;
+    {
+        tt::ScopedLock l(clients_lock);
+        for (size_t i = 0; i < clients.size(); i++) {
+            if (clients[i] == c) {
+                clients[i] = clients.back();
+                clients.pop_back();
+                __atomic_store_n(&nclients, (int)clients.size(), __ATOMIC_RELEASE);
+                removed = true;
+                break;
+            }
+        }
+        if (pointer_in == c) set_pointer_in(NULL);
+    }
+    if (removed) unref_client(c);
 }
 
 void *reader(void *arg)
@@ -246,7 +283,7 @@ void *reader(void *arg)
     c->subs.clear();
     pthread_mutex_unlock(&c->lock);
     close_client(c);
-    close(c->sock);
+    unref_client(c);
     return NULL;
 }
 
@@ -267,26 +304,26 @@ HWND bitmap_window(HWND parent, bool *none)
     }
     return NULL;
 }
-client *open_client(HWND e, HWND parent)
+ClientRef open_client(HWND e, HWND parent)
 {
     pid_t pid = tt_xwin_owner(parent, NULL);
-    if (!pid) return NULL;
+    if (!pid) return ClientRef();
     { tt::ScopedLock l(asking_lock); askings.push_back({ e, parent }); }
     int s = tt_hbroker_window_embed(pid, (uint32_t)(uintptr_t)e, (uint32_t)(uintptr_t)parent);
     {
         tt::ScopedLock l(asking_lock);
         for (size_t i = 0; i < askings.size(); i++) if (askings[i].e == e && askings[i].parent == parent) { askings.erase(askings.begin() + (long)i); break; }
     }
-    if (s < 0) { TT_TRACE("window %p: process %d does not take it as an embedded child\n", e, (int)pid); return NULL; }
+    if (s < 0) { TT_TRACE("window %p: process %d does not take it as an embedded child\n", e, (int)pid); return ClientRef(); }
     /* the process at the other end composes E: the parent's, or (nested, topic 107) the one that composes the
      * parent's window, to which the parent's process redirected us. Asked from the socket, not taken from
      * anyone's word: swapchains on E and the focus calls of that process follow it. */
     struct ucred cr; socklen_t cl = sizeof cr;
-    if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.pid <= 0) { close(s); return NULL; }
+    if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.pid <= 0) { close(s); return ClientRef(); }
     if (cr.pid != pid) TT_TRACE("window %p: composed by process %d (the parent's process %d is embedded there)\n", e, (int)cr.pid, (int)pid);
     pid = cr.pid;
     client *c = new (std::nothrow) client();
-    if (!c) { close(s); return NULL; }
+    if (!c) { close(s); return ClientRef(); }
     /* shortcut: not asked again when a window above parent gets another parent */
     c->bitmap_there = tt_xwin_owner(bitmap_window(parent, &c->parent_none), NULL) == pid;
     pixman_region32_init(&c->layers);
@@ -299,22 +336,24 @@ client *open_client(HWND e, HWND parent)
     bool ok;
     {
         tt::ScopedLock l(clients_lock);
+        c->refs = 3;   /* caller + clients vector + reader thread */
         ok = pthread_create(&t, &at, reader, c) == 0;
-        if (ok) { clients.push_back(c); nclients = (int)clients.size(); }
+        if (ok) { clients.push_back(c); __atomic_store_n(&nclients, (int)clients.size(), __ATOMIC_RELEASE); }
     }
     pthread_attr_destroy(&at);
     if (!ok) {
-        pthread_mutex_destroy(&c->lock);
-        pixman_region32_fini(&c->layers); close(s); delete c; return NULL;
+        c->refs = 1;
+        unref_client(c);
+        return ClientRef();
     }
-    return c;
+    return ClientRef(c);
 }
 }
 
 void tt_xembed_update(HWND e, HWND parent, RECT rel, bool visible, bool accepts_input)
 {
-    client *c = find(e);
-    if (c && c->parent != parent) { close_client(c); c = NULL; }
+    ClientRef c = find(e);
+    if (c && c->parent != parent) { close_client(c.get()); c = ClientRef(); }
     if (!parent) return;
     if (!c && !(c = open_client(e, parent))) return;
     tt_xp_msg m = {}; m.op = XE_GEOM; m.id = visible; m.offset = (uint32_t)rel.left; m.stride = (uint32_t)rel.top;
@@ -322,13 +361,13 @@ void tt_xembed_update(HWND e, HWND parent, RECT rel, bool visible, bool accepts_
     m.flags = accepts_input ? 0u : (uint32_t)XE_GEOM_NO_INPUT;
     tt::ScopedLock l(c->lock);
     if (c->geom_sent && !memcmp(&c->geom, &m, sizeof m)) return;
-    if (send_locked(c, m, true)) { c->geom = m; c->geom_sent = true; }
+    if (send_locked(c.get(), m, true)) { c->geom = m; c->geom_sent = true; }
 }
 
 bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, const RECT *damage)
 {
     if (!__atomic_load_n(&nclients, __ATOMIC_RELAXED)) return false;
-    client *c = find(e);
+    ClientRef c = find(e);
     if (!c) return false;
     if (w <= 0 || h <= 0) return true;
     /* (bug: the white class brush of a browser's child covered its content); swapchains on E have channels of their own */
@@ -369,7 +408,7 @@ bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, con
         bool asking = false;
         for (sbuf &b : c->bufs) asking |= b.req && b.w == w && b.h == h && b.argb == hidden;
         if (!asking && (w != c->refused_w || h != c->refused_h))
-            for (sbuf &b : c->bufs) if (!b.busy && !b.req) { free_buf(c, b); ask_buf(c, b, w, h, hidden); break; }
+            for (sbuf &b : c->bufs) if (!b.busy && !b.req) { free_buf(c.get(), b); ask_buf(c.get(), b, w, h, hidden); break; }
         c->dirty = true;   /* the buffer coming (back) next presents it */
         return true;
     }
@@ -392,7 +431,7 @@ bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, con
     u.left = std::max(0L, (long)u.left); u.top = std::max(0L, (long)u.top); u.right = std::min((long)w, (long)u.right); u.bottom = std::min((long)h, (long)u.bottom);
     tt_xp_msg m = {}; m.op = XP_PRESENT; m.id = pick->id;
     m.offset = (uint32_t)u.left; m.stride = (uint32_t)u.top; m.w = (uint32_t)std::max(0L, (long)(u.right - u.left)); m.h = (uint32_t)std::max(0L, (long)(u.bottom - u.top));
-    if (send_locked(c, m)) { pick->busy = true; c->unsent_on = false; c->dirty = false; c->sent = !hidden || pixman_region32_not_empty(&c->layers); }
+    if (send_locked(c.get(), m)) { pick->busy = true; c->unsent_on = false; c->dirty = false; c->sent = !hidden || pixman_region32_not_empty(&c->layers); }
     else c->dirty = true;   /* not sent (the socket is full): the damage stays unsent, again with the next flush */
     return true;
 }
@@ -412,7 +451,7 @@ bool tt_xembed_origin(HWND parent, POINT *origin)
 int tt_xembed_parent_shown(HWND e)
 {
     if (!__atomic_load_n(&nclients, __ATOMIC_RELAXED)) return -1;
-    client *c = find(e);   /* (never freed) */
+    ClientRef c = find(e);
     return c ? __atomic_load_n(&c->parent_shown, __ATOMIC_ACQUIRE) : -1;
 }
 /* hbroker.cpp, listener thread: we are asking for an embed channel for our window child, whose parent is
@@ -428,7 +467,7 @@ bool tt_xembed_asked(uint32_t child, uint32_t parent)
 pid_t tt_xembed_host(HWND e)
 {
     if (!__atomic_load_n(&nclients, __ATOMIC_RELAXED)) return 0;
-    client *c = find(e);
+    ClientRef c = find(e);
     return c ? c->pid : 0;
 }
 bool tt_xembed_pointer_inside(void) { return __atomic_load_n(&pointer_in, __ATOMIC_RELAXED) != NULL; }
@@ -449,19 +488,20 @@ static bool sub_msg(HWND h, HWND root, tt_xp_msg *m)
 }
 int tt_xembed_redirect(HWND child, HWND h, HWND root)
 {
-    client *c = find(root);
+    ClientRef c = find(root);
     if (!c) return -1;
     {
         tt_xp_msg m;
         bool ok = sub_msg(h, root, &m);
         tt::ScopedLock l(c->lock);
         if (c->closed || !ok) return -1;
-        bool known = false;
-        for (tt_xp_msg &x : c->subs) if (x.id == m.id) { known = true; if (memcmp(&x, &m, sizeof m)) { x = m; send_locked(c, m, true); } }
-        if (!known) {
-            if (c->subs.size() >= XEMBED_MAX_SUBS) return -1;
-            c->subs.push_back(m); __atomic_add_fetch(&nsubs, 1, __ATOMIC_RELAXED);
-            send_locked(c, m, true);   /* before the request: the host places the child with it */
+        auto it = c->subs.find(m.id);
+        if (it != c->subs.end()) {
+            if (memcmp(&it->second, &m, sizeof m)) { it->second = m; send_locked(c.get(), m, true); }
+        } else {
+            c->subs.emplace(m.id, m);
+            __atomic_add_fetch(&nsubs, 1, __ATOMIC_RELAXED);
+            send_locked(c.get(), m, true);   /* before the request: the host places the child with it */
         }
     }
     /* the host checks that root is embedded there by us; the child's channel is then between it and child's process */
@@ -470,22 +510,40 @@ int tt_xembed_redirect(HWND child, HWND h, HWND root)
 void tt_xembed_subhosts_sync(void)
 {
     if (!__atomic_load_n(&nsubs, __ATOMIC_RELAXED)) return;
-    std::vector<client *> v;
-    { tt::ScopedLock l(clients_lock); v = clients; }   /* closed clients are never freed */
-    for (client *c : v) {
-        std::vector<tt_xp_msg> subs;
-        { tt::ScopedLock l(c->lock); if (c->closed) continue; subs = c->subs; }
-        for (tt_xp_msg &old : subs) {
-            tt_xp_msg m;
-            bool alive = sub_msg((HWND)(uintptr_t)old.id, c->e, &m);   /* window lock: not under c->lock */
-            if (!alive) m.flags = 0;
+    std::vector<ClientRef> v;
+    {
+        tt::ScopedLock l(clients_lock);
+        v.reserve(clients.size());
+        for (client *c : clients) {
+            if (c->closed) continue;
+            ref_client(c);
+            v.emplace_back(c);
+        }
+    }
+    for (ClientRef &c : v) {
+        std::vector<uint32_t> sub_ids;
+        {
             tt::ScopedLock l(c->lock);
-            for (size_t i = 0; i < c->subs.size(); i++) {
-                if (c->subs[i].id != m.id) continue;
-                if (memcmp(&c->subs[i], &m, sizeof m)) { c->subs[i] = m; send_locked(c, m, true); }
-                if (!alive) { c->subs.erase(c->subs.begin() + (long)i); __atomic_sub_fetch(&nsubs, 1, __ATOMIC_RELAXED); }
-                break;
-            }
+            if (c->closed || c->subs.empty()) continue;
+            sub_ids.reserve(c->subs.size());
+            for (const auto &kv : c->subs) sub_ids.push_back(kv.first);
+        }
+        struct SubUpd { tt_xp_msg m; bool alive; };
+        std::vector<SubUpd> upds;
+        upds.reserve(sub_ids.size());
+        for (uint32_t id : sub_ids) {
+            tt_xp_msg m;
+            bool alive = sub_msg((HWND)(uintptr_t)id, c->e, &m);   /* window lock: not under c->lock */
+            if (!alive) m.flags = 0;
+            upds.push_back({ m, alive });
+        }
+        tt::ScopedLock l(c->lock);
+        if (c->closed) continue;
+        for (const SubUpd &u : upds) {
+            auto it = c->subs.find(u.m.id);
+            if (it == c->subs.end()) continue;
+            if (memcmp(&it->second, &u.m, sizeof u.m)) { it->second = u.m; send_locked(c.get(), u.m, true); }
+            if (!u.alive) { c->subs.erase(it); __atomic_sub_fetch(&nsubs, 1, __ATOMIC_RELAXED); }
         }
     }
 }
@@ -497,25 +555,25 @@ static void say(client *c, uint32_t op, uint32_t id, uint64_t a = 0)
 }
 void tt_xembed_cursor(int idc)
 {
-    client *c;
-    { tt::ScopedLock l(clients_lock); c = pointer_in; }
+    ClientRef c;
+    { tt::ScopedLock l(clients_lock); if (pointer_in) { ref_client(pointer_in); c = ClientRef(pointer_in); } }
     if (!c) return;
     /* sent every time: the parent's process may show one of its own meanwhile, and it drops equal shapes (bug: ours were
      * dropped here). While it does not read, only the last one waits: they must not fill the backlog, which ends the channel */
     tt_xp_msg m = {}; m.op = XE_CURSOR; m.id = (uint32_t)idc;
     tt::ScopedLock l(c->lock);
-    if (!flush_backlog(c) && !c->backlog.empty() && c->backlog.back().op == XE_CURSOR) c->backlog.back() = m;
-    else send_locked(c, m, true);
+    if (!flush_backlog(c.get()) && !c->backlog.empty() && c->backlog.back().op == XE_CURSOR) c->backlog.back() = m;
+    else send_locked(c.get(), m, true);
 }
 void tt_xembed_focus(HWND e, HWND focus, bool on)
 {
     if (!__atomic_load_n(&nclients, __ATOMIC_RELAXED)) return;
-    if (client *c = find(e)) say(c, XE_FOCUS, on, (uint64_t)(uintptr_t)focus);
+    if (ClientRef c = find(e)) say(c.get(), XE_FOCUS, on, (uint64_t)(uintptr_t)focus);
 }
 /* the window of the parent's process that has the focus; e: our embedded window */
 HWND tt_xembed_host_focus(HWND e)
 {
-    client *c = find(e);
+    ClientRef c = find(e);
     pid_t pid = c ? tt_xwin_owner(c->parent, NULL) : 0;
     HWND f = pid ? (HWND)(uintptr_t)tt_hbroker_window_focus(pid, (uint32_t)(uintptr_t)c->parent) : NULL;
     return tt_window_get(f) ? NULL : f;   /* ours: it has not heard yet that we gave the focus up */
@@ -523,7 +581,7 @@ HWND tt_xembed_host_focus(HWND e)
 void tt_xembed_capture(HWND e, bool on)
 {
     if (!__atomic_load_n(&nclients, __ATOMIC_RELAXED)) return;
-    if (client *c = find(e)) say(c, XE_CAPTURE, on);
+    if (ClientRef c = find(e)) say(c.get(), XE_CAPTURE, on);
 }
 
 static uint64_t ms_now(void) { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
@@ -544,6 +602,50 @@ int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4])
         }
         return n;
     };
+    if (what == 14) {   /* H35-SC-06/SC-08: unbounded subhost map, O(S) subhost sync prune, and refcounted client teardown */
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
+        client *c = new (std::nothrow) client();
+        if (!c) { close(sv[0]); close(sv[1]); return -1; }
+        c->refs = 2;   /* local test ref + clients vector */
+        c->e = child; c->parent = parent; c->pid = getpid(); c->sock = sv[0];
+        pixman_region32_init(&c->layers);
+        pthread_mutex_init(&c->lock, NULL);
+        {
+            tt::ScopedLock l(clients_lock);
+            clients.push_back(c);
+            __atomic_store_n(&nclients, (int)clients.size(), __ATOMIC_RELEASE);
+        }
+        int64_t mask = 0;
+        const int want = XEMBED_MAX_SUBS + 32;   /* 96 > old 64 cap */
+        {
+            tt::ScopedLock l(c->lock);
+            for (int i = 0; i < want; i++) {
+                tt_xp_msg m = {};
+                m.op = XE_SUBCLIENT;
+                m.id = 0x70000000u + (uint32_t)i;   /* bogus HWND ids -> sub_msg returns false on sync */
+                m.flags = 1;
+                c->subs.emplace(m.id, m);
+            }
+            __atomic_add_fetch(&nsubs, want, __ATOMIC_RELAXED);
+        }
+        if ((int)c->subs.size() == want) mask |= 1;
+        tt_xembed_subhosts_sync();   /* must prune all dead subhosts in O(S) without crashing */
+        {
+            tt::ScopedLock l(c->lock);
+            if (c->subs.empty()) mask |= 2;
+        }
+        if (__atomic_load_n(&nsubs, __ATOMIC_RELAXED) == 0) mask |= 4;
+        close_client(c);
+        {
+            tt::ScopedLock l(clients_lock);
+            if (!find_locked(child)) mask |= 8;
+        }
+        if (__atomic_load_n(&c->refs, __ATOMIC_ACQUIRE) == 1) mask |= 16;   /* clients ref dropped; only our ref remains */
+        unref_client(c);   /* destroys c and closes sv[0] */
+        close(sv[1]);
+        return mask;
+    }
     if (what == 13) {   /* H7P-10: got_buf must require F_SEAL_SHRINK and valid dimensions before mmap */
         int sv[2];
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;

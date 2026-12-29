@@ -432,14 +432,36 @@ LRESULT WINAPI header_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!lp || (size_t)wp != d->order.size()) return FALSE;
         const int *arr = (const int *)lp;
         int n = (int)d->order.size();
-        if (n > 0 && !tt_mem_readable(arr, (size_t)n * sizeof(int))) return FALSE;
-        for (int k = 0; k < n; k++) {
-            int val = arr[k];
-            if (val >= 0 && val < n) {
-                auto it_pos = std::find(d->order.begin(), d->order.end(), val);
-                if (it_pos != d->order.end()) {
-                    d->order.erase(it_pos);
-                    d->order.insert(d->order.begin() + k, val);
+        if (n > 0) {
+            size_t bytes = 0;
+            std::vector<int> snap;
+            if (!tt::checked_mul((size_t)n, sizeof(int), &bytes) || !tt::try_vec_grow(snap, (size_t)n))
+                return FALSE;
+            snap.resize((size_t)n);
+            if (!tt_peek_copy(snap.data(), arr, bytes))
+                return FALSE;
+            std::vector<uint8_t> seen;
+            bool perm = tt::try_vec_grow(seen, (size_t)n);
+            if (perm) {
+                seen.assign((size_t)n, 0);
+                for (int k = 0; k < n; k++) {
+                    int val = snap[(size_t)k];
+                    if (val < 0 || val >= n || seen[(size_t)val]) { perm = false; break; }
+                    seen[(size_t)val] = 1;
+                }
+            }
+            if (perm) {
+                d->order.swap(snap);
+            } else {
+                for (int k = 0; k < n; k++) {
+                    int val = snap[(size_t)k];
+                    if (val >= 0 && val < n) {
+                        auto it_pos = std::find(d->order.begin(), d->order.end(), val);
+                        if (it_pos != d->order.end()) {
+                            d->order.erase(it_pos);
+                            d->order.insert(d->order.begin() + k, val);
+                        }
+                    }
                 }
             }
         }
@@ -3336,6 +3358,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x102F: {                                                                             /* LVM_SETITEMCOUNT */
         if (!owner_data(v)) { v->items.reserve(std::min<size_t>(wp, 0x10000)); return TRUE; }   /* a hint: never std::terminate on a huge count */
         int n = (int)wp, prev = v->od_count;
+        /* Win11 comctl32 documented LVS_OWNERDATA limit (100,000,000 items; pinned by wave_974 & test_h13_w8d_ctl_con_1440) */
         if (n < 0 || n > 100000000) return FALSE;
         UINT def = (v->ex & LVS_EX_CHECKBOXES) ? 0x1000u : 0u;
         if (n == 0) {

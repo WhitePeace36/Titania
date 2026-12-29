@@ -22379,3 +22379,11 @@ src/combobox.cpp                      ^test_h35_p2_cont06_b_1440\b
 src/scrollbar.cpp                     ^test_h35_p2_cont06_b_1440\b
 src/menu.cpp                          ^test_h35_p2_cont06_b_1440\b
 tests/test_h35_p2_cont06_b_1440.c     ^test_h35_p2_cont06_b_1440\b
+
+# test_h35_p2_perf_ux_ole_1440: Bug Hunt 35 P2 perf & scaling (uxtheme_ext, oleaut32_var, oleaut32_num, listview, xembed)
+src/uxtheme_ext.cpp                   ^test_h35_p2_perf_ux_ole_1440\b
+src/oleaut32_var.cpp                  ^test_h35_p2_perf_ux_ole_1440\b
+src/oleaut32_num.cpp                  ^test_h35_p2_perf_ux_ole_1440\b
+src/listview.cpp                      ^test_h35_p2_perf_ux_ole_1440\b
+src/xembed.cpp                        ^test_h35_p2_perf_ux_ole_1440\b
+tests/test_h35_p2_perf_ux_ole_1440.c  ^test_h35_p2_perf_ux_ole_1440\b
