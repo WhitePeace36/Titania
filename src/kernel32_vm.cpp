@@ -331,6 +331,33 @@ static inline void hidden_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex
 static inline void hidden_lock_leave(void) { pthread_mutex_unlock(&hidden_lock); tt_nosuspend_leave(); }
 uintptr_t tt_vm_hid_below2g = 0x7FFE0000u;
 uintptr_t tt_vm_hid_above2g = ~(uintptr_t)0;
+struct region_slab_hdr {
+    region_slab_hdr *next;
+    uintptr_t lo, hi;
+};
+static region_slab_hdr *region_pending_hide;   /* atomic: fault-allocated pool/table slabs pending tt_vm_hide_range */
+static int region_pool_eos = -1;               /* atomic: -1 unknown, 0 no, 1 EAC_LAUNCHERDIR set */
+
+static inline void vm_hid_bounds_lower_atomic(uintptr_t lo, uintptr_t hi)
+{
+    uintptr_t cur = __atomic_load_n(&tt_vm_hid_below2g, __ATOMIC_RELAXED);
+    while (lo < cur && !__atomic_compare_exchange_n(&tt_vm_hid_below2g, &cur, lo, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    if (hi > 0x7FFF0000u) {
+        uintptr_t a = lo > 0x7FFF0000u ? lo : 0x7FFF0000u;
+        uintptr_t ca = __atomic_load_n(&tt_vm_hid_above2g, __ATOMIC_RELAXED);
+        while (a < ca && !__atomic_compare_exchange_n(&tt_vm_hid_above2g, &ca, a, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    }
+}
+static inline void region_pending_hide_push_locked(region_slab_hdr *hdr, uintptr_t lo, uintptr_t hi)
+{
+    /* Publish slab onto region_pending_hide BEFORE lowering fast-path bounds so tt_vm_hidden_overlaps never misses it. */
+    hdr->lo = lo;
+    hdr->hi = hi;
+    region_slab_hdr *old = __atomic_load_n(&region_pending_hide, __ATOMIC_RELAXED);
+    __atomic_store_n(&hdr->next, old, __ATOMIC_RELAXED);
+    __atomic_store_n(&region_pending_hide, hdr, __ATOMIC_RELEASE);
+    vm_hid_bounds_lower_atomic(lo, hi);
+}
 static bool hidden_grow_locked(void)
 {
     if (hidden_cap > INT_MAX / 2) return false;
@@ -374,13 +401,7 @@ static bool hidden_grow_locked(void)
     if (l < hidden_nraw) memmove(&hidden_raw[l + 1], &hidden_raw[l], (size_t)(hidden_nraw - l) * sizeof(hidden_span));
     hidden_raw[l] = { slo, shi };
     hidden_nraw++;
-    if (slo < __atomic_load_n(&tt_vm_hid_below2g, __ATOMIC_RELAXED))
-        __atomic_store_n(&tt_vm_hid_below2g, slo, __ATOMIC_RELEASE);
-    if (shi > 0x7FFF0000u) {
-        uintptr_t a = slo > 0x7FFF0000u ? slo : 0x7FFF0000u;
-        if (a < __atomic_load_n(&tt_vm_hid_above2g, __ATOMIC_RELAXED))
-            __atomic_store_n(&tt_vm_hid_above2g, a, __ATOMIC_RELEASE);
-    }
+    vm_hid_bounds_lower_atomic(slo, shi);
     return true;
 }
 template <class F> static bool hidden_read(F &&f)
@@ -448,15 +469,7 @@ static void vm_hide_range_impl(const void *base, size_t size, bool accessible)
     uintptr_t hi = ((uintptr_t)base + size + 0xFFF) & ~(uintptr_t)0xFFF;
     if (hi <= lo) return;
     hidden_lock_enter();
-    if (accessible) {
-        if (lo < __atomic_load_n(&tt_vm_hid_below2g, __ATOMIC_RELAXED))
-            __atomic_store_n(&tt_vm_hid_below2g, lo, __ATOMIC_RELEASE);
-        if (hi > 0x7FFF0000u) {
-            uintptr_t a = lo > 0x7FFF0000u ? lo : 0x7FFF0000u;
-            if (a < __atomic_load_n(&tt_vm_hid_above2g, __ATOMIC_RELAXED))
-                __atomic_store_n(&tt_vm_hid_above2g, a, __ATOMIC_RELEASE);
-        }
-    }
+    if (accessible) vm_hid_bounds_lower_atomic(lo, hi);
     bool grew = false;
     if (hidden_nraw >= hidden_cap) grew = hidden_grow_locked();
     if (hidden_nraw < hidden_cap) {
@@ -496,24 +509,6 @@ void tt_vm_unhide_range(const void *base, size_t size)
     hidden_lock_leave();
     vm_changed();
 }
-struct region_slab_hdr {
-    region_slab_hdr *next;
-    uintptr_t lo, hi;
-};
-static region_slab_hdr *region_pending_hide;   /* atomic: fault-allocated pool slabs pending tt_vm_hide_range */
-static int region_pool_eos = -1;               /* atomic: -1 unknown, 0 no, 1 EAC_LAUNCHERDIR set */
-
-static inline void vm_hid_bounds_lower_atomic(uintptr_t lo, uintptr_t hi)
-{
-    uintptr_t cur = __atomic_load_n(&tt_vm_hid_below2g, __ATOMIC_RELAXED);
-    while (lo < cur && !__atomic_compare_exchange_n(&tt_vm_hid_below2g, &cur, lo, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
-    if (hi > 0x7FFF0000u) {
-        uintptr_t a = lo > 0x7FFF0000u ? lo : 0x7FFF0000u;
-        uintptr_t ca = __atomic_load_n(&tt_vm_hid_above2g, __ATOMIC_RELAXED);
-        while (a < ca && !__atomic_compare_exchange_n(&tt_vm_hid_above2g, &ca, a, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
-    }
-}
-
 static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
 {
     const region_slab_hdr *pend = __atomic_load_n(&region_pending_hide, __ATOMIC_ACQUIRE);
@@ -752,9 +747,9 @@ static void elf_refresh(void)
     bool have_prev = false;
     if (__atomic_load_n(&elf_inited, __ATOMIC_ACQUIRE)) {
         auto snap = [&]() {
-            have_prev = elf_have_seen_gen;
-            prev_adds = elf_seen_adds;
-            prev_subs = elf_seen_subs;
+            have_prev = __atomic_load_n(&elf_have_seen_gen, __ATOMIC_RELAXED);
+            prev_adds = __atomic_load_n(&elf_seen_adds, __ATOMIC_RELAXED);
+            prev_subs = __atomic_load_n(&elf_seen_subs, __ATOMIC_RELAXED);
         };
         if (!elf_read(snap)) {
             elf_lock_enter();
@@ -816,9 +811,9 @@ static void elf_refresh(void)
         __atomic_store_n(&elf_cur_view, v, __ATOMIC_RELEASE);
         __atomic_store_n(&elf_nspans, m, __ATOMIC_RELAXED);
         if (ctx.have_gen) {
-            elf_seen_adds = ctx.adds;
-            elf_seen_subs = ctx.subs;
-            elf_have_seen_gen = true;
+            __atomic_store_n(&elf_seen_adds, ctx.adds, __ATOMIC_RELAXED);
+            __atomic_store_n(&elf_seen_subs, ctx.subs, __ATOMIC_RELAXED);
+            __atomic_store_n(&elf_have_seen_gen, true, __ATOMIC_RELAXED);
         }
         __atomic_store_n(&elf_seq, q + 2, __ATOMIC_RELEASE);
         __atomic_store_n(&elf_inited, 1, __ATOMIC_RELEASE);
@@ -995,15 +990,9 @@ static WINAPI __attribute__((noinline, cold)) bool region_pool_grow_locked(void)
     if (eos == 0 || gettid() != getpid())
         prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, slab_bytes, (unsigned long)"titania-vmpool");
     constexpr size_t hdr_bytes = (sizeof(region_slab_hdr) + alignof(region_node) - 1) & ~(alignof(region_node) - 1);
-    if (region_in_fault) {
+    if (region_in_fault || tt_in_fault_handler) {
         /* Never acquire hidden_lock inside SIGSEGV fault handler (self-deadlock if faulting thread holds hidden_lock). */
-        region_slab_hdr *hdr = (region_slab_hdr *)p;
-        hdr->lo = (uintptr_t)p;
-        hdr->hi = (uintptr_t)p + slab_bytes;
-        vm_hid_bounds_lower_atomic(hdr->lo, hdr->hi);
-        region_slab_hdr *old = __atomic_load_n(&region_pending_hide, __ATOMIC_RELAXED);
-        __atomic_store_n(&hdr->next, old, __ATOMIC_RELAXED);
-        __atomic_store_n(&region_pending_hide, hdr, __ATOMIC_RELEASE);
+        region_pending_hide_push_locked((region_slab_hdr *)p, (uintptr_t)p, (uintptr_t)p + slab_bytes);
     } else {
         tt_vm_hide_range(p, slab_bytes);
     }
@@ -1503,9 +1492,9 @@ static bool range_in_allocation(region_node *n, uint8_t *a, size_t len, bool com
  * overflow. Each slab carries its own immutable capacity header so lock-free vm_read() seqlock readers can
  * never index past an older slab even if a concurrent writer grows the table and raises count. */
 template <class T, int InitCap> struct vm_span_tab {
-    struct slab { int cap; T items[1]; };
-    struct init_slab { int cap; T items[InitCap]; };
-    init_slab init{ InitCap, {} };
+    struct slab { region_slab_hdr hide_hdr; int cap; T items[1]; };
+    struct init_slab { region_slab_hdr hide_hdr; int cap; T items[InitCap]; };
+    init_slab init{ {}, InitCap, {} };
     slab *cur = reinterpret_cast<slab *>(&init);
     T *data = init.items;   /* writer-side shortcut under mem_lock */
     int count = 0;
@@ -1516,6 +1505,7 @@ template <class T, int InitCap> struct vm_span_tab {
     }
     __attribute__((noinline, cold)) bool grow_locked(int need)
     {
+        tt::KeepErrno keep_errno;
         int ncap = cur->cap;
         while (ncap < need) {
             if (ncap > INT_MAX / 2) return false;
@@ -1528,10 +1518,13 @@ template <class T, int InitCap> struct vm_span_tab {
         if (!bytes) return false;
         void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return false;
-        if (!tt_in_fault_handler && (gettid() != getpid() || !getenv("EAC_LAUNCHERDIR")))
+        if (!tt_in_fault_handler && !region_in_fault && (gettid() != getpid() || !getenv("EAC_LAUNCHERDIR")))
             prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, bytes, (unsigned long)"titania-vmpool");
-        tt_vm_hide_range(p, bytes);
         slab *ns = (slab *)p;
+        if (tt_in_fault_handler || region_in_fault)
+            region_pending_hide_push_locked(&ns->hide_hdr, (uintptr_t)p, (uintptr_t)p + bytes);
+        else
+            tt_vm_hide_range(p, bytes);
         ns->cap = ncap;
         int n = rget(count);
         if (n > 0) memcpy(ns->items, data, (size_t)n * sizeof(T));

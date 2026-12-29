@@ -1143,12 +1143,13 @@ public:
                 __atomic_store_n(&g_ax_hosts_live, 1u, __ATOMIC_RELEASE);
             }
         }
-        nh_u.end();
         if (oom) {
             new_ctrl->release();
+            nh_u.end();
             new_host->release();
             return E_OUTOFMEMORY;
         }
+        nh_u.end();
         tt::UnwindUndo oh_u(old_host, release_ax_node);
         tt::UnwindUndo oc_u(old_ctrl, release_ax_node);
         /* the control replaced on this window lets go of its site, as at WM_NCDESTROY (H2) */
@@ -2054,11 +2055,12 @@ static WINAPI HRESULT tt_AtlModuleAddTermFunc(ATL_MODULEW_ *pM, ATL_TERMFUNC_ pF
     if (ok) {
         elem->pNext = head;
         ok = tt_poke_copy(&pM->m_pTermFuncs, &elem, sizeof elem);
+        if (ok) elem_u.end();
     }
     cs_undo.end();
     atl_cs_leave(&pM->m_csStaticDataInit);
-    elem_u.end();
     if (!ok) {
+        elem_u.end();
         tt_heap_free(elem);
         return E_INVALIDARG;
     }

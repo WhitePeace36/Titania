@@ -24,6 +24,7 @@
 #include "crt_x87.h"
 #include "util/decimal_digits.h"
 #include "util/mem_block.h"
+#include "util/unwind_undo.h"
 #include <math.h>
 #include <string>
 #include <vector>
@@ -1125,30 +1126,34 @@ static CDECL __attribute__((noinline)) int to_console_raw(const char *data, size
     struct ConsoleScratch { DWORD done; char buf[2048]; };
     tt::GuestScratch<ConsoleScratch> sc;
     if (!sc) return -1;
+    tt::UnwindUndo sc_undo(sc.heap ? (void *)sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    int ret = (int)len;
     if (!len) {
         sc->done = 0;
-        return wf(h, sc->buf, 0, &sc->done, nullptr) ? 0 : -1;
-    }
-    /* Non-LAA i386 clamps WriteFile to tt_probe_user_max() (2 GiB): stream host-heap buffers through guest-low scratch. */
-    const uintptr_t umax = tt_probe_user_max();
-    const uintptr_t dp = (uintptr_t)data;
-    if (dp && dp <= umax && len - 1u <= umax - dp) {
-        for (size_t off = 0; off < len; ) {
-            DWORD chunk = (len - off > 0x40000000u) ? 0x40000000u : (DWORD)(len - off);
-            sc->done = 0;
-            if (!wf(h, data + off, chunk, &sc->done, nullptr)) return -1;
-            off += sc->done ? sc->done : chunk;
+        ret = wf(h, sc->buf, 0, &sc->done, nullptr) ? 0 : -1;
+    } else {
+        /* Non-LAA i386 clamps WriteFile to tt_probe_user_max() (2 GiB): stream host-heap buffers through guest-low scratch. */
+        const uintptr_t umax = tt_probe_user_max();
+        const uintptr_t dp = (uintptr_t)data;
+        if (dp && dp <= umax && len - 1u <= umax - dp) {
+            for (size_t off = 0; off < len; ) {
+                DWORD chunk = (len - off > 0x40000000u) ? 0x40000000u : (DWORD)(len - off);
+                sc->done = 0;
+                if (!wf(h, data + off, chunk, &sc->done, nullptr)) { ret = -1; break; }
+                off += sc->done ? sc->done : chunk;
+            }
+        } else {
+            for (size_t off = 0; off < len; ) {
+                DWORD chunk = (len - off > sizeof(sc->buf)) ? (DWORD)sizeof(sc->buf) : (DWORD)(len - off);
+                memcpy(sc->buf, data + off, chunk);
+                sc->done = 0;
+                if (!wf(h, sc->buf, chunk, &sc->done, nullptr)) { ret = -1; break; }
+                off += sc->done ? sc->done : chunk;
+            }
         }
-        return (int)len;
     }
-    for (size_t off = 0; off < len; ) {
-        DWORD chunk = (len - off > sizeof(sc->buf)) ? (DWORD)sizeof(sc->buf) : (DWORD)(len - off);
-        memcpy(sc->buf, data + off, chunk);
-        sc->done = 0;
-        if (!wf(h, sc->buf, chunk, &sc->done, nullptr)) return -1;
-        off += sc->done ? sc->done : chunk;
-    }
-    return (int)len;
+    sc_undo.end();
+    return ret;
 }
 static CDECL __attribute__((noinline)) int to_console(const out_buf<char> &s, bool = false) { return to_console_raw(s.data(), s.size()); }
 static CDECL __attribute__((noinline)) int to_console(const out_buf<WCHAR> &w, bool ucrt = false) { std::string a = from_wide<char>(w.data(), w.size(), nullptr, ucrt); return to_console_raw(a.data(), a.size()) < 0 ? -1 : (int)w.size(); }

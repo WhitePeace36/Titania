@@ -91,9 +91,15 @@ struct op {
 struct cqe_queue {
     std::vector<io_uring_cqe> buf;
     size_t head = 0;
-    bool empty() const noexcept { return head == buf.size(); }
-    const io_uring_cqe &front() const noexcept { return buf[head]; }
-    void pop_front() noexcept { if (++head == buf.size()) { buf.clear(); head = 0; } }
+    bool has_inline = false;
+    io_uring_cqe inline_one{};   /* last: io_uring_cqe ends with flexible array big_cqe[] */
+    bool empty() const noexcept { return !has_inline && head == buf.size(); }
+    const io_uring_cqe &front() const noexcept { return has_inline ? inline_one : buf[head]; }
+    void pop_front() noexcept
+    {
+        if (has_inline) { has_inline = false; return; }
+        if (++head == buf.size()) { buf.clear(); head = 0; }
+    }
 };
 /* The kernel runs a submission under the ring's own lock and one thread takes a ring's completions, so one ring did
  * not scale (8 threads read no faster than 1). A thread's file requests always use the same ring; each is set up at
@@ -208,9 +214,28 @@ void drain_cqes(ring &R, cqe_queue &out)
     if (head == tail) return;
     if (out.head == out.buf.size()) { out.buf.clear(); out.head = 0; }
     size_t cnt = (size_t)(tail - head), want = 0;
-    if (__builtin_add_overflow(out.buf.size(), cnt, &want) || !tt::try_vec_grow(out.buf, want)) return;
-    for (; head != tail; head++) out.buf.push_back(R.cqes[head & R.cq_mask]);
-    __atomic_store_n(R.cq_head, head, __ATOMIC_RELEASE);
+    if (out.head > 0 && (__builtin_add_overflow(out.buf.size(), cnt, &want) || want > out.buf.capacity())) {
+        size_t rem = out.buf.size() - out.head;
+        memmove(out.buf.data(), out.buf.data() + out.head, rem * sizeof(io_uring_cqe));
+        out.buf.resize(rem);
+        out.head = 0;
+    }
+    if (!__builtin_add_overflow(out.buf.size(), cnt, &want) && tt::try_vec_grow(out.buf, want)) {
+        for (; head != tail; head++) out.buf.push_back(R.cqes[head & R.cq_mask]);
+        __atomic_store_n(R.cq_head, head, __ATOMIC_RELEASE);
+        return;
+    }
+    /* OOM fallback: drain whatever fits in existing capacity, or one CQE inline if empty so reaper always makes progress. */
+    size_t spare = out.buf.capacity() - out.buf.size();
+    if (spare) {
+        size_t take = cnt < spare ? cnt : spare;
+        for (size_t i = 0; i < take; i++, head++) out.buf.push_back(R.cqes[head & R.cq_mask]);
+        __atomic_store_n(R.cq_head, head, __ATOMIC_RELEASE);
+    } else if (out.empty()) {
+        out.inline_one = R.cqes[head & R.cq_mask];
+        out.has_inline = true;
+        __atomic_store_n(R.cq_head, head + 1, __ATOMIC_RELEASE);
+    }
 }
 
 int setup_locked(ring &R)
