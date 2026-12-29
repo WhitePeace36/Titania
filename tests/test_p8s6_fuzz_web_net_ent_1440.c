@@ -396,7 +396,7 @@ typedef struct {
     DWORD (WINAPI *RasEnumEntriesW)(const WCHAR *, const WCHAR *, void *, DWORD *, DWORD *);
     DWORD (WINAPI *RasValidateEntryNameW)(const WCHAR *, const WCHAR *);
     DWORD (WINAPI *RasDeleteEntryW)(const WCHAR *, const WCHAR *);
-    DWORD (WINAPI *RasRegisterEntryChangeNotification)(const WCHAR *, const WCHAR *, HANDLE, DWORD, void *, HANDLE *);
+    DWORD (WINAPI *RasRegisterEntryChangeNotification)(const WCHAR *, const WCHAR *, DWORD, void *, void *, HANDLE *);
     DWORD (WINAPI *RasUnregisterEntryChangeNotification)(HANDLE);
 
     /* wldap32 (__cdecl on Win32!) */
@@ -444,10 +444,10 @@ typedef struct {
     const WCHAR *(WINAPI *GetPropertyName)(DWORD);
     HRESULT (WINAPI *GetPropertyFromName)(const WCHAR *, DWORD *);
     HRESULT (WINAPI *PrivateCoInternetCanonicalizeIUri)(void *, DWORD, void **);
-    HRESULT (WINAPI *UriFromHostAndScheme)(DWORD, const WCHAR *, DWORD, DWORD, DWORD, void **);
+    HRESULT (WINAPI *UriFromHostAndScheme)(const WCHAR *, DWORD, DWORD, DWORD, const WCHAR *, DWORD, DWORD, void **);
     HRESULT (WINAPI *IUriBuilderInternalCreateDomain)(void *, DWORD, WCHAR **);
-    HRESULT (WINAPI *FastMimeLookupKnownType)(const WCHAR *, DWORD *);
-    HRESULT (WINAPI *FastMimeGetFileExtension)(const WCHAR *, WCHAR *, DWORD);
+    const WCHAR *(WINAPI *FastMimeLookupKnownType)(const WCHAR *);
+    BOOL    (WINAPI *FastMimeGetFileExtension)(const char *, DWORD, char *, DWORD, DWORD *);
     DWORD   (WINAPI *CreateStringHashN)(const WCHAR *, DWORD);
     HRESULT (WINAPI *GetPortFromUrlScheme)(DWORD, DWORD *);
     BOOL    (WINAPI *IsDWORDProperty)(DWORD);
@@ -456,7 +456,7 @@ typedef struct {
     HRESULT (WINAPI *Bcp47IsWellFormed)(void *, BOOL *);
     HRESULT (WINAPI *Bcp47Normalize)(void *, void **);
     HRESULT (WINAPI *Bcp47FromLcid)(DWORD, void **);
-    HRESULT (WINAPI *Bcp47BufferFromLcid)(DWORD, WCHAR *, DWORD *);
+    HRESULT (WINAPI *Bcp47BufferFromLcid)(DWORD, WCHAR *, DWORD);
     HRESULT (WINAPI *LcidFromBcp47)(void *, DWORD *);
     HRESULT (WINAPI *Bcp47GetDistance)(void *, void *, double *);
     HRESULT (WINAPI *Bcp47GetIsoLanguageCode)(void *, void **);
@@ -508,6 +508,8 @@ typedef struct {
 } p8_api_t;
 
 static p8_api_t g_api;
+
+static void WINAPI p8_ras_notif_cb(void *ctx) { if (ctx) SetEvent((HANDLE)ctx); }
 
 #define LOAD_SYM(mod, fld, name) do { \
     if (mod) g_api.fld = (void *)GetProcAddress((mod), (name)); \
@@ -2452,7 +2454,7 @@ static void http_net_stage2_seed(sf_config_t *cfg, uint64_t seed, const p8_hn_en
                 if (g_api.RasRegisterEntryChangeNotification && g_api.RasUnregisterEntryChangeNotification) {
                     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
                     HANDLE hn = NULL;
-                    DWORD r1 = g_api.RasRegisterEntryChangeNotification(pbk_path, NULL, ev, 0, NULL, &hn);
+                    DWORD r1 = g_api.RasRegisterEntryChangeNotification(pbk_path, NULL, 0, (void *)p8_ras_notif_cb, ev, &hn);
                     DWORD r2 = hn ? g_api.RasUnregisterEntryChangeNotification(hn) : ERROR_INVALID_HANDLE;
                     CloseHandle(ev);
                     reg_ok = (r1 == 0 && r2 == 0) ? 1 : 0;
@@ -3103,7 +3105,7 @@ static void web_xml_stage1(sf_config_t *cfg) {
         volatile DWORD exc_iu = 0;
         SF_TRY {
             void *ut = NULL;
-            h1 = g_api.UriFromHostAndScheme(2 /* HTTP */, L"sub.example.com", 15, 8080, 0, &ut);
+            h1 = g_api.UriFromHostAndScheme(L"sub.example.com", 15, 0, 2 /* HTTP */, NULL, 0, 0, &ut);
             u = ut;
         } SF_CATCH(exc_iu) { h1 = (HRESULT)exc_iu; u = NULL; } SF_TRY_END;
         DWORD gle = exc_iu ? 0 : sf_gle_read();
@@ -3150,10 +3152,8 @@ static void web_xml_stage1(sf_config_t *cfg) {
         DWORD gle = sf_gle_read();
         HRESULT h2 = g_api.Bcp47IsWellFormed(hs_bad, &wf2);
         WCHAR buf[16] = { 0 };
-        DWORD cch = 2;
-        HRESULT h3 = g_api.Bcp47BufferFromLcid(0x0409, buf, &cch);
-        cch = 16;
-        HRESULT h4 = g_api.Bcp47BufferFromLcid(0x0409, buf, &cch);
+        HRESULT h3 = g_api.Bcp47BufferFromLcid(0x0409, buf, 2);
+        HRESULT h4 = g_api.Bcp47BufferFromLcid(0x0409, buf, 16);
         if (hs_ok) g_api.WindowsDeleteString(hs_ok);
         if (hs_bad) g_api.WindowsDeleteString(hs_bad);
         sf_log_step(cfg, "web_xml", 0, step, "bcp47_wf", (int64_t)(uint32_t)h1, gle,

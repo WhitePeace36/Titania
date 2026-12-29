@@ -3805,7 +3805,7 @@ static int run_winrt_ts_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
         HMODULE hnc = LoadLibraryW(L"windows.networking.connectivity.dll");
         if (hnc) {
             typedef HRESULT (WINAPI *vfn_t)(void);
-            typedef HRESULT (WINAPI *acq_t)(HANDLE *);
+            typedef HRESULT (WINAPI *acq_t)(DWORD, HANDLE *);
             typedef HRESULT (WINAPI *rel_t)(HANDLE);
             vfn_t pFix = (vfn_t)(void *)GetProcAddress(hnc, "FixDisabledComponentsForTeredo");
             vfn_t pRef = (vfn_t)(void *)GetProcAddress(hnc, "RefreshTeredoClientState");
@@ -3817,7 +3817,7 @@ static int run_winrt_ts_stage1(sf_config_t *cfg, const WCHAR *tmp_dir)
             volatile HRESULT h5 = E_NOTIMPL;
             if (pAcq && pRel) {
                 HANDLE th = NULL;
-                h3 = pAcq(&th);
+                h3 = pAcq(0, &th);
                 if (SUCCEEDED(h3) && th) {
                     h4 = pRel(th);
                     DWORD exc_tr = 0;

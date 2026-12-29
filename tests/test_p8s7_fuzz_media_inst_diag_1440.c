@@ -3149,7 +3149,7 @@ static void etw_dbg_stage1(sf_config_t *cfg) {
         if (g_dll.wevtapi) {
             typedef HANDLE (WINAPI *eq_t)(HANDLE, LPCWSTR, LPCWSTR, DWORD);
             typedef BOOL   (WINAPI *ec_t)(HANDLE);
-            typedef BOOL   (WINAPI *bx_t)(LPCWSTR, DWORD, DWORD, BYTE *, DWORD *);
+            typedef DWORD  (WINAPI *bx_t)(LPCWSTR, const void *, DWORD, void *, DWORD, BYTE *, DWORD *, DWORD *);
             eq_t pEQ = (eq_t)(void *)GetProcAddress(g_dll.wevtapi, "EvtQuery");
             ec_t pEC = (ec_t)(void *)GetProcAddress(g_dll.wevtapi, "EvtClose");
             bx_t pBX = (bx_t)(void *)GetProcAddress(g_dll.wevtapi, "EvtIntCreateBinXMLFromCustomXML");
@@ -3160,10 +3160,10 @@ static void etw_dbg_stage1(sf_config_t *cfg) {
                 if (hq) pEC(hq);
             }
             if (pBX) {
-                DWORD used = 0, exc_bx = 0;
+                DWORD used = 0, err_info = 0, rc_bx = 0, exc_bx = 0;
                 sf_gle_arm();
-                SF_TRY { pBX(L"<Event><System></Wrong></Event>", 0, 0, NULL, &used); } SF_CATCH(exc_bx) { (void)exc_bx; } SF_TRY_END;
-                g_badxml = exc_bx ? exc_bx : sf_gle_read();
+                SF_TRY { rc_bx = pBX(L"<Event><System></Wrong></Event>", NULL, 0, NULL, 0, NULL, &used, &err_info); } SF_CATCH(exc_bx) { (void)exc_bx; } SF_TRY_END;
+                g_badxml = exc_bx ? exc_bx : rc_bx;
             }
         }
         volatile HRESULT hr_rc = E_FAIL, hr_ri = E_FAIL;
@@ -3725,13 +3725,13 @@ static DWORD WINAPI etw_dbg_mt_worker(void *arg) {
                 EventUnregister(rh);
             }
         } else if (idx == 1 && g_dll.wevtapi) {
-            typedef BOOL (WINAPI *bx_t)(LPCWSTR, DWORD, DWORD, BYTE *, DWORD *);
+            typedef DWORD (WINAPI *bx_t)(LPCWSTR, const void *, DWORD, void *, DWORD, BYTE *, DWORD *, DWORD *);
             bx_t pBX = (bx_t)(void *)GetProcAddress(g_dll.wevtapi, "EvtIntCreateBinXMLFromCustomXML");
             if (pBX) {
-                BYTE b[256]; DWORD used = 0;
+                BYTE b[256]; DWORD used = 0, err_info = 0;
                 DWORD exc_bx = 0;
                 SF_TRY {
-                    pBX(L"<Event><System><EventID>1</EventID></System></Event>", 0, sizeof(b), b, &used);
+                    pBX(L"<Event><System><EventID>1</EventID></System></Event>", NULL, 0, NULL, sizeof(b), b, &used, &err_info);
                 } SF_CATCH(exc_bx) { (void)exc_bx; } SF_TRY_END;
             }
         } else if (g_dll.dbghelp) {
