@@ -293,6 +293,57 @@ static void test_h41_sat04_selfpin(void)
         }
     }
 
+    /* 1b. XmlElemCollectionObj::Invoke (item(0) with PoisonDispatch self-release + RO res_page) */
+    {
+        IDispatch *doc = NULL;
+        HRESULT hr = fCoCreateInstance(&kCLSID_XMLDocument, NULL, CLSCTX_INPROC_SERVER, &kIID_IDispatch, (void **)&doc);
+        if (hr == S_OK && doc) {
+            DISPID id_ce = 0;
+            CHECK(disp_get_id(doc, L"createElement", &id_ce) == S_OK, "XMLDocument.createElement");
+            VARIANT ca[2], parent_v, child_v;
+            fVariantInit(&ca[0]); fVariantInit(&ca[1]); fVariantInit(&parent_v); fVariantInit(&child_v);
+            ca[1].vt = VT_I4; ca[1].lVal = 0;
+            ca[0].vt = VT_BSTR; ca[0].bstrVal = fSysAllocString(L"root");
+            DISPPARAMS cdp = { ca, NULL, 2, 0 };
+            hr = IDispatch_Invoke(doc, id_ce, &kIID_NULL, 0, DISPATCH_METHOD, &cdp, &parent_v, NULL, NULL);
+            CHECK(hr == S_OK && parent_v.vt == VT_DISPATCH && parent_v.pdispVal != NULL, "createElement(root)");
+            fVariantClear(&ca[0]);
+            ca[0].vt = VT_BSTR; ca[0].bstrVal = fSysAllocString(L"item");
+            hr = IDispatch_Invoke(doc, id_ce, &kIID_NULL, 0, DISPATCH_METHOD, &cdp, &child_v, NULL, NULL);
+            CHECK(hr == S_OK && child_v.vt == VT_DISPATCH && child_v.pdispVal != NULL, "createElement(item)");
+            fVariantClear(&ca[0]);
+            if (parent_v.vt == VT_DISPATCH && parent_v.pdispVal && child_v.vt == VT_DISPATCH && child_v.pdispVal) {
+                /* IXMLElement::addChild is vtable slot 17 (QI..Invoke=0..6, get_tagName=7..put_text=16, addChild=17) */
+                typedef HRESULT (WINAPI *add_child_fn)(void *, void *, LONG, LONG);
+                void **vtbl = *(void ***)parent_v.pdispVal;
+                add_child_fn fadd = (add_child_fn)vtbl[17];
+                hr = fadd(parent_v.pdispVal, child_v.pdispVal, -1, -1);
+                CHECK(hr == S_OK, "IXMLElement.addChild hr=0x%08lx", (unsigned long)hr);
+
+                DISPID id_ch = 0;
+                CHECK(disp_get_id(parent_v.pdispVal, L"children", &id_ch) == S_OK, "XMLElement.children");
+                VARIANT col_v; fVariantInit(&col_v);
+                DISPPARAMS dp0 = { NULL, NULL, 0, 0 };
+                hr = IDispatch_Invoke(parent_v.pdispVal, id_ch, &kIID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &col_v, NULL, NULL);
+                CHECK(hr == S_OK && col_v.vt == VT_DISPATCH && col_v.pdispVal != NULL, "XMLElement.children hr=0x%08lx", (unsigned long)hr);
+                if (col_v.vt == VT_DISPATCH && col_v.pdispVal) {
+                    IDispatch *col = col_v.pdispVal;
+                    VirtualProtect(res_page, 4096, PAGE_READWRITE, &old_prot);
+                    PoisonDisp pd;
+                    init_poison_i4(&pd, (IUnknown *)col, res_page, 0);
+                    VARIANT a; fVariantInit(&a); a.vt = VT_DISPATCH; a.pdispVal = (IDispatch *)&pd;
+                    DISPPARAMS idp = { &a, NULL, 1, 0 };
+                    hr = IDispatch_Invoke(col, 0 /* item */, &kIID_NULL, 0, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &idp, (VARIANT *)res_page, NULL, NULL);
+                    CHECK(hr == E_POINTER && pd.released == 1 && pd.flipped_ro == 1,
+                          "XmlElemCollection.Invoke(item) self-release+RO hr=0x%08lx rel=%d ro=%d", (unsigned long)hr, pd.released, pd.flipped_ro);
+                }
+            }
+            fVariantClear(&child_v);
+            fVariantClear(&parent_v);
+            IDispatch_Release(doc);
+        }
+    }
+
     /* 2. MsiRecordObj::Invoke (StringData PUT with PoisonDispatch releasing MsiRecordObj) */
     {
         IDispatch *inst = NULL;

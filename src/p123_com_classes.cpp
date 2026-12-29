@@ -1293,7 +1293,6 @@ public:
             rollback_pos();
             return E_OUTOFMEMORY;
         }
-        if (take > 0) tmp->reserve(take);
         for (size_t i = 0; i < take; i++) {
             VARIANT v;
             tt_VariantInit(&v);
@@ -1364,7 +1363,6 @@ public:
         c->pos_ = pos_snap;
         tt::UnwindUndo c_undo(c, [](void *p) { if (p) static_cast<VariantEnumObj *>(p)->Release(); });
         bool ok = items_.empty() || tt::try_vec_grow(c->items_, items_.size());
-        if (ok && !items_.empty()) c->items_.reserve(items_.size());
         for (size_t i = 0; ok && i < items_.size(); i++) {
             VARIANT copy;
             tt_VariantInit(&copy);
@@ -3307,22 +3305,27 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (!probe_dispparams(p)) return E_INVALIDARG;
+        DISPPARAMS dp{};
+        VARIANT args[4]{};
+        if (!snapshot_dispparams(p, &dp, args, 4)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        if (res) tt_VariantInit(res);
+        if (res) { VARIANT empty; tt_VariantInit(&empty); if (!tt_probe_poke_copy(res, &empty, sizeof(empty))) return E_POINTER; }
+        tt::SelfPin pin(this);
         if (id == 1) {
             LONG len = 0;
             HRESULT hr = get_length(&len);
-            if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = len; }
+            if (hr >= 0) { HRESULT phr = p123_publish_i4(res, len); if (phr < 0) return phr; }
             return hr;
         }
-        if (id == 0 && p->cArgs >= 1) {
-            VARIANT v1 = p->rgvarg[p->cArgs - 1];
-            VARIANT v2; tt_VariantInit(&v2);
-            if (p->cArgs >= 2) v2 = p->rgvarg[p->cArgs - 2];
+        if (id == 0 && dp.cArgs >= 1) {
+            VARIANT v1, v2;
+            tt_VariantInit(&v1);
+            tt_VariantInit(&v2);
+            if (!peek_dp_arg(dp, args, 4, dp.cArgs - 1, &v1)) return E_INVALIDARG;
+            if (dp.cArgs >= 2 && !peek_dp_arg(dp, args, 4, dp.cArgs - 2, &v2)) return E_INVALIDARG;
             IDispatch *d = nullptr;
             HRESULT hr = item(v1, v2, &d);
-            if (hr >= 0 && res) { res->vt = VT_DISPATCH; res->pdispVal = d; } else if (d) d->Release();
+            if (hr >= 0) { HRESULT phr = p123_publish_disp(res, d); if (phr < 0) return phr; } else if (d) d->Release();
             return hr;
         }
         return DISP_E_MEMBERNOTFOUND;
@@ -3515,8 +3518,13 @@ public:
         }
         case 6: {
             if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-            std::u16string s; if (variant_to_bstr(args[1], &s) < 0) return DISP_E_TYPEMISMATCH;
-            UnwindBstr b(alloc_bstr_u16(s));
+            BSTR raw = nullptr;
+            {
+                std::u16string s;
+                if (variant_to_bstr(args[1], &s) < 0) return DISP_E_TYPEMISMATCH;
+                raw = alloc_bstr_u16(s);
+            }
+            UnwindBstr b(raw);
             return setAttribute(b.get(), args[0]);
         }
         case 7: {
@@ -3805,6 +3813,7 @@ static HRESULT xml_enum_next_impl(const std::shared_ptr<XmlNode> &parent, pthrea
                                   ULONG celt, VARIANT *rgVar, ULONG *pFetched)
 {
     if (celt > 1 && !pFetched) return E_INVALIDARG;
+    /* Zero *pFetched upfront when writable: MSXML parity requires *pFetched = 0 on E_POINTER celt overflow (tests/msxml.c:2357). */
     if (pFetched) {
         if (!tt_mem_writable(pFetched, sizeof(ULONG))) return E_POINTER;
         if (!p123_poke(pFetched, (ULONG)0)) return E_POINTER;
@@ -3822,7 +3831,6 @@ static HRESULT xml_enum_next_impl(const std::shared_ptr<XmlNode> &parent, pthrea
     }
     std::vector<VARIANT> tmp;
     if (take > 0 && !tt::try_vec_grow(tmp, take)) return E_OUTOFMEMORY;
-    if (take > 0) tmp.reserve(take);
     for (size_t i = 0; i < take; i++) {
         auto *el = new (std::nothrow) XmlElemObj(snap[start + i]);
         if (!el) {
@@ -4806,7 +4814,6 @@ public:
         };
         std::vector<VARIANT> tmp;
         if (take > 0 && !tt::try_vec_grow(tmp, take)) { rollback_pos(); return E_OUTOFMEMORY; }
-        if (take > 0) tmp.reserve(take);
         for (size_t i = 0; i < take; i++) {
             VARIANT v;
             tt_VariantInit(&v);
@@ -5501,8 +5508,7 @@ public:
                     if (res) {
                         BSTR b = tt_SysAllocStringLen(buf.data(), sz2);
                         if (!b) return E_OUTOFMEMORY;
-                        res->vt = VT_BSTR;
-                        res->bstrVal = b;
+                        return p123_publish_bstr(res, b);
                     }
                     return S_OK;
                 }
@@ -5510,33 +5516,30 @@ public:
             if (res) {
                 BSTR b = alloc_bstr_u16(u"");
                 if (!b) return E_OUTOFMEMORY;
-                res->vt = VT_BSTR;
-                res->bstrVal = b;
+                return p123_publish_bstr(res, b);
             }
             return S_OK;
         }
         case 3: { /* Language */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
             auto gl = api_fn<WORD (WINAPI *)(DWORD)>("msi", "MsiGetLanguage");
-            if (res) { res->vt = VT_I4; res->lVal = (LONG)(gl ? gl(h_) : 0); }
-            return S_OK;
+            return p123_publish_i4(res, (LONG)(gl ? gl(h_) : 0));
         }
         case 4: { /* Mode */
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+                if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
                 LONG flg = 0, val = 0;
-                if (!msi_strict_long(p->rgvarg[1], &flg) || !msi_strict_long(p->rgvarg[0], &val)) return DISP_E_TYPEMISMATCH;
+                if (!msi_strict_long(args[1], &flg) || !msi_strict_long(args[0], &val)) return DISP_E_TYPEMISMATCH;
                 auto sm = api_fn<UINT (WINAPI *)(DWORD, INT, BOOL)>("msi", "MsiSetMode");
                 UINT r = sm ? sm(h_, (INT)flg, val ? TRUE : FALSE) : 1;
                 return r == 0 ? S_OK : msi_throw(ex, u"Mode,Flag");
             }
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             LONG flg = 0;
-            if (!msi_strict_long(p->rgvarg[0], &flg)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_long(args[0], &flg)) return DISP_E_TYPEMISMATCH;
             auto gm = api_fn<BOOL (WINAPI *)(DWORD, INT)>("msi", "MsiGetMode");
-            if (res) { res->vt = VT_BOOL; res->boolVal = (gm && gm(h_, (INT)flg)) ? VARIANT_TRUE : VARIANT_FALSE; }
-            return S_OK;
+            return p123_publish_bool(res, (gm && gm(h_, (INT)flg)) ? VARIANT_TRUE : VARIANT_FALSE);
         }
         case 5: { /* Database */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
@@ -5549,84 +5552,78 @@ public:
                 if (ch) ch(hdb);
                 return E_OUTOFMEMORY;
             }
-            if (res) { res->vt = VT_DISPATCH; res->pdispVal = db; } else db->Release();
-            return S_OK;
+            return p123_publish_disp(res, db);
         }
         case 6: { /* DoAction */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string act;
-            if (!msi_strict_bstr(p->rgvarg[0], &act)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_bstr(args[0], &act)) return DISP_E_TYPEMISMATCH;
             auto da = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *)>("msi", "MsiDoActionW");
             UINT r = da ? da(h_, reinterpret_cast<const WCHAR *>(act.c_str())) : 1603;
             LONG st = (r == 0) ? 1 : (r == 1626) ? 0 : (r == 1602) ? 2 : (r == 259) ? 4 : 3;
-            if (res) { res->vt = VT_I4; res->lVal = st; }
-            return S_OK;
+            return p123_publish_i4(res, st);
         }
         case 7: { /* EvaluateCondition */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string cond;
             bool is_null = false;
-            if (!msi_strict_bstr(p->rgvarg[0], &cond, &is_null)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_bstr(args[0], &cond, &is_null)) return DISP_E_TYPEMISMATCH;
             auto ec = api_fn<INT (WINAPI *)(DWORD, const WCHAR *)>("msi", "MsiEvaluateConditionW");
             INT r = ec ? ec(h_, is_null ? nullptr : reinterpret_cast<const WCHAR *>(cond.c_str())) : 2;
-            if (res) { res->vt = VT_I4; res->lVal = (LONG)r; }
-            return S_OK;
+            return p123_publish_i4(res, (LONG)r);
         }
         case 8: { /* Message(kind, record) */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
             LONG kind = 0;
             DWORD hrec = 0;
-            if (!msi_strict_long(p->rgvarg[1], &kind) || !msi_extract_record_handle(p->rgvarg[0], &hrec))
+            if (!msi_strict_long(args[1], &kind) || !msi_extract_record_handle(args[0], &hrec))
                 return DISP_E_TYPEMISMATCH;
             auto pm = api_fn<INT (WINAPI *)(DWORD, INT, DWORD)>("msi", "MsiProcessMessage");
             INT r = pm ? pm(h_, (INT)kind, hrec) : 0;
-            if (res) { res->vt = VT_I4; res->lVal = (LONG)r; }
-            return S_OK;
+            return p123_publish_i4(res, (LONG)r);
         }
         case 9: { /* SetInstallLevel */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             LONG lv = 0;
-            if (!msi_strict_long(p->rgvarg[0], &lv)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_long(args[0], &lv)) return DISP_E_TYPEMISMATCH;
             auto sil = api_fn<UINT (WINAPI *)(DWORD, INT)>("msi", "MsiSetInstallLevel");
             UINT r = sil ? sil(h_, (INT)lv) : 1;
             return r == 0 ? S_OK : msi_throw(ex, u"SetInstallLevel,InstallLevel");
         }
         case 10: { /* FeatureCurrentState */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string feat;
-            if (!msi_strict_bstr(p->rgvarg[0], &feat)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_bstr(args[0], &feat)) return DISP_E_TYPEMISMATCH;
             auto gfs = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, INT *, INT *)>("msi", "MsiGetFeatureStateW");
             INT cur = -1, req = -1;
             UINT r = gfs ? gfs(h_, reinterpret_cast<const WCHAR *>(feat.c_str()), &cur, &req) : 1;
             if (r != 0) return msi_throw(ex, u"FeatureCurrentState,Feature");
-            if (res) { res->vt = VT_I4; res->lVal = (LONG)cur; }
-            return S_OK;
+            return p123_publish_i4(res, (LONG)cur);
         }
         case 11: { /* FeatureRequestState */
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+                if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
                 std::u16string feat;
                 LONG st = 0;
-                if (!msi_strict_bstr(p->rgvarg[1], &feat) || !msi_strict_long(p->rgvarg[0], &st)) return DISP_E_TYPEMISMATCH;
+                if (!msi_strict_bstr(args[1], &feat) || !msi_strict_long(args[0], &st)) return DISP_E_TYPEMISMATCH;
                 auto sfs = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, INT)>("msi", "MsiSetFeatureStateW");
                 UINT r = sfs ? sfs(h_, reinterpret_cast<const WCHAR *>(feat.c_str()), (INT)st) : 1;
                 return r == 0 ? S_OK : msi_throw(ex, u"FeatureRequestState,Feature");
             }
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string feat;
-            if (!msi_strict_bstr(p->rgvarg[0], &feat)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_bstr(args[0], &feat)) return DISP_E_TYPEMISMATCH;
             auto gfs = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, INT *, INT *)>("msi", "MsiGetFeatureStateW");
             INT cur = -1, req = -1;
             UINT r = gfs ? gfs(h_, reinterpret_cast<const WCHAR *>(feat.c_str()), &cur, &req) : 1;
             if (r != 0) return msi_throw(ex, u"FeatureRequestState,Feature");
-            if (res) { res->vt = VT_I4; res->lVal = (LONG)req; }
-            return S_OK;
+            return p123_publish_i4(res, (LONG)req);
         }
         default:
             return DISP_E_MEMBERNOTFOUND;
@@ -5651,16 +5648,16 @@ class MsiInstallerObj final : public IDispatch {
         }
     }
 
-    HRESULT handle_registry_value(DISPPARAMS *p, VARIANT *res)
+    HRESULT handle_registry_value(const DISPPARAMS &dp, const VARIANT *args, VARIANT *res)
     {
-        if (p->cArgs < 2 || p->cArgs > 3) return DISP_E_TYPEMISMATCH;
+        if (dp.cArgs < 2 || dp.cArgs > 3) return DISP_E_TYPEMISMATCH;
         LONG root = 0;
         std::u16string subkey;
-        if (!msi_strict_long(p->rgvarg[p->cArgs - 1], &root) || !msi_strict_bstr(p->rgvarg[p->cArgs - 2], &subkey))
+        if (!msi_strict_long(args[dp.cArgs - 1], &root) || !msi_strict_bstr(args[dp.cArgs - 2], &subkey))
             return DISP_E_TYPEMISMATCH;
         VARIANT vval;
         tt_VariantInit(&vval);
-        if (p->cArgs == 3 && unwrap_variant_value(p->rgvarg[0], &vval) < 0) return DISP_E_TYPEMISMATCH;
+        if (dp.cArgs == 3 && unwrap_variant_value(args[0], &vval) < 0) return DISP_E_TYPEMISMATCH;
 
         auto ropen = api_fn<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
         auto rclose = api_fn<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
@@ -5669,8 +5666,7 @@ class MsiInstallerObj final : public IDispatch {
         LONG lr = ropen(msi_reg_root(root), reinterpret_cast<const WCHAR *>(subkey.c_str()), 0, 0x20019 /* KEY_READ */, &hk);
         if (vval.vt == VT_EMPTY || (vval.vt == VT_ERROR && vval.lVal == (LONG)0x80020004u)) {
             if (lr == 0 && hk) rclose(hk);
-            if (res) { res->vt = VT_BOOL; res->boolVal = (lr == 0) ? VARIANT_TRUE : VARIANT_FALSE; }
-            return S_OK;
+            return p123_publish_bool(res, (lr == 0) ? VARIANT_TRUE : VARIANT_FALSE);
         }
         if (lr != 0 || !hk) return DISP_E_BADINDEX;
 
@@ -5697,9 +5693,8 @@ class MsiInstallerObj final : public IDispatch {
                 size_t wc = cb2 / 2;
                 const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.get());
                 while (wc > 0 && ws[wc - 1] == 0) wc--;
-                res->vt = VT_BSTR;
-                res->bstrVal = tt_SysAllocStringLen(ws, (UINT)wc);
-                break;
+                BSTR b = tt_SysAllocStringLen(ws, (UINT)wc);
+                return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
             }
             case 2 /* REG_EXPAND_SZ */: {
                 auto ees = api_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
@@ -5711,12 +5706,11 @@ class MsiInstallerObj final : public IDispatch {
                     if (!exp) return E_OUTOFMEMORY;
                     DWORD got = ees(ws, exp.get(), need + 1u);
                     UINT len = (got > 0) ? (UINT)(got <= need + 1u ? got - 1u : need) : 0u;
-                    res->vt = VT_BSTR;
-                    res->bstrVal = tt_SysAllocStringLen(exp.get(), len);
-                } else {
-                    res->vt = VT_BSTR; res->bstrVal = alloc_bstr_u16(u"");
+                    BSTR b = tt_SysAllocStringLen(exp.get(), len);
+                    return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
                 }
-                break;
+                BSTR b = alloc_bstr_u16(u"");
+                return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
             }
             case 7 /* REG_MULTI_SZ */: {
                 size_t wc = cb2 / 2;
@@ -5728,27 +5722,27 @@ class MsiInstallerObj final : public IDispatch {
                     while (i < wc && ws[i] != 0) joined.push_back((char16_t)ws[i++]);
                     if (i < wc) i++;
                 }
-                res->vt = VT_BSTR;
-                res->bstrVal = alloc_bstr_u16(joined);
-                break;
+                BSTR b = alloc_bstr_u16(joined);
+                return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
             }
             case 4 /* REG_DWORD */: {
                 DWORD dv = 0;
                 if (cb2 >= 4) memcpy(&dv, data.get(), 4);
-                res->vt = VT_I4; res->lVal = (LONG)dv;
-                break;
+                return p123_publish_i4(res, (LONG)dv);
             }
-            case 3 /* REG_BINARY */:
-                res->vt = VT_BSTR; res->bstrVal = alloc_bstr_u16(u"(REG_BINARY)");
-                break;
-            case 0 /* REG_NONE */:
-                res->vt = VT_EMPTY;
-                break;
-            default:
-                res->vt = VT_BSTR; res->bstrVal = alloc_bstr_u16(u"(REG_\?\?)");
-                break;
+            case 3 /* REG_BINARY */: {
+                BSTR b = alloc_bstr_u16(u"(REG_BINARY)");
+                return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
             }
-            return S_OK;
+            case 0 /* REG_NONE */: {
+                VARIANT empty; tt_VariantInit(&empty);
+                return p123_publish_var(res, &empty);
+            }
+            default: {
+                BSTR b = alloc_bstr_u16(u"(REG_\?\?)");
+                return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
+            }
+            }
         }
 
         LONG idx = 0;
@@ -5759,8 +5753,9 @@ class MsiInstallerObj final : public IDispatch {
             DWORD csz = 256;
             if (!rqi || rqi(hk, cls, &csz, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != 0) csz = 0;
             rclose(hk);
-            if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocStringLen(cls, csz); }
-            return S_OK;
+            if (!res) return S_OK;
+            BSTR b = tt_SysAllocStringLen(cls, csz);
+            return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
         }
         if (idx > 0) {
             auto rev = api_fn<LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegEnumValueW");
@@ -5768,7 +5763,10 @@ class MsiInstallerObj final : public IDispatch {
             DWORD nsz = 512;
             lr = rev ? rev(hk, (DWORD)(idx - 1), nm, &nsz, nullptr, nullptr, nullptr, nullptr) : 259;
             rclose(hk);
-            if (lr == 0 && res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocStringLen(nm, nsz); }
+            if (lr == 0 && res) {
+                BSTR b = tt_SysAllocStringLen(nm, nsz);
+                return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
+            }
             return S_OK;
         }
         auto rek = api_fn<LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, FILETIME_ *)>("advapi32", "RegEnumKeyExW");
@@ -5776,7 +5774,10 @@ class MsiInstallerObj final : public IDispatch {
         DWORD nsz = 512;
         lr = rek ? rek(hk, (DWORD)(-(uint32_t)idx - 1u), nm, &nsz, nullptr, nullptr, nullptr, nullptr) : 259;
         rclose(hk);
-        if (lr == 0 && res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocStringLen(nm, nsz); }
+        if (lr == 0 && res) {
+            BSTR b = tt_SysAllocStringLen(nm, nsz);
+            return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
+        }
         return S_OK;
     }
 
@@ -5846,9 +5847,11 @@ public:
         switch (id) {
         case 1: { /* CreateRecord(count) */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs < 1) return DISP_E_TYPEMISMATCH;
+            if (dp.cArgs < 1) return DISP_E_TYPEMISMATCH;
+            VARIANT a0;
+            if (!peek_dp_arg(dp, args, 4, dp.cArgs - 1, &a0)) return E_INVALIDARG;
             LONG cnt = 0;
-            if (!msi_strict_long(p->rgvarg[p->cArgs - 1], &cnt)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_long(a0, &cnt)) return DISP_E_TYPEMISMATCH;
             if (cnt < 0 || cnt > 65535) return msi_throw(ex, u"CreateRecord,Count");
             auto cr = api_fn<DWORD (WINAPI *)(UINT)>("msi", "MsiCreateRecord");
             DWORD hrec = cr ? cr((UINT)cnt) : 0;
@@ -5859,20 +5862,25 @@ public:
                 if (ch) ch(hrec);
                 return E_OUTOFMEMORY;
             }
-            if (res) { res->vt = VT_DISPATCH; res->pdispVal = rec; } else rec->Release();
-            return S_OK;
+            return p123_publish_disp(res, rec);
         }
         case 2: { /* OpenPackage(path, [options]) */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs < 1) return DISP_E_TYPEMISMATCH;
+            if (dp.cArgs < 1) return DISP_E_TYPEMISMATCH;
+            VARIANT a0;
+            if (!peek_dp_arg(dp, args, 4, dp.cArgs - 1, &a0)) return E_INVALIDARG;
             std::u16string path;
-            if (!msi_strict_bstr(p->rgvarg[p->cArgs - 1], &path)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_bstr(a0, &path)) return DISP_E_TYPEMISMATCH;
             LONG opts = 0;
-            if (p->cArgs >= 2 && !msi_opt_arg_empty(p->rgvarg[p->cArgs - 2])) {
-                if (!msi_strict_long(p->rgvarg[p->cArgs - 2], &opts)) return DISP_E_TYPEMISMATCH;
+            if (dp.cArgs >= 2) {
+                VARIANT a1;
+                if (!peek_dp_arg(dp, args, 4, dp.cArgs - 2, &a1)) return E_INVALIDARG;
+                if (!msi_opt_arg_empty(a1) && !msi_strict_long(a1, &opts)) return DISP_E_TYPEMISMATCH;
             }
-            for (UINT i = 2; i < p->cArgs; i++) {
-                if (!msi_opt_arg_empty(p->rgvarg[p->cArgs - 1 - i])) return DISP_E_TYPEMISMATCH;
+            for (UINT i = 2; i < dp.cArgs; i++) {
+                VARIANT ai;
+                if (!peek_dp_arg(dp, args, 4, dp.cArgs - 1 - i, &ai)) return E_INVALIDARG;
+                if (!msi_opt_arg_empty(ai)) return DISP_E_TYPEMISMATCH;
             }
             bool is_abs = path.size() >= 2 && ((path[1] == u':') || (path[0] == u'\\' && path[1] == u'\\') || path[0] == u'#');
             if (!is_abs) return msi_throw(ex, u"OpenPackage,PackagePath,Options");
@@ -5886,14 +5894,13 @@ public:
                 if (ch) ch(hprod);
                 return E_OUTOFMEMORY;
             }
-            if (res) { res->vt = VT_DISPATCH; res->pdispVal = sess; } else sess->Release();
-            return S_OK;
+            return p123_publish_disp(res, sess);
         }
         case 3: { /* OpenProduct(productCode) */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_TYPEMISMATCH;
+            if (dp.cArgs != 1) return DISP_E_TYPEMISMATCH;
             std::u16string pc;
-            if (!msi_strict_bstr(p->rgvarg[0], &pc)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_bstr(args[0], &pc)) return DISP_E_TYPEMISMATCH;
             auto op = api_fn<UINT (WINAPI *)(const WCHAR *, DWORD *)>("msi", "MsiOpenProductW");
             DWORD hprod = 0;
             UINT r = op ? op(reinterpret_cast<const WCHAR *>(pc.c_str()), &hprod) : 1;
@@ -5904,23 +5911,22 @@ public:
                 if (ch) ch(hprod);
                 return E_OUTOFMEMORY;
             }
-            if (res) { res->vt = VT_DISPATCH; res->pdispVal = sess; } else sess->Release();
-            return S_OK;
+            return p123_publish_disp(res, sess);
         }
         case 4: { /* OpenDatabase(path, openMode) */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 2) return DISP_E_TYPEMISMATCH;
+            if (dp.cArgs != 2) return DISP_E_TYPEMISMATCH;
             std::u16string path;
-            if (!msi_strict_bstr(p->rgvarg[1], &path)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_bstr(args[1], &path)) return DISP_E_TYPEMISMATCH;
             auto odb = api_fn<UINT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD *)>("msi", "MsiOpenDatabaseW");
             DWORD hdb = 0;
             LONG mode = 0;
             std::u16string mstr;
             UINT r = 1;
-            if (msi_strict_long(p->rgvarg[0], &mode)) {
+            if (msi_strict_long(args[0], &mode)) {
                 if (mode < 0 || mode >= 0x10000) return msi_throw(ex, u"OpenDatabase,DatabasePath,OpenMode");
                 r = odb ? odb(reinterpret_cast<const WCHAR *>(path.c_str()), (const WCHAR *)(uintptr_t)(uint32_t)mode, &hdb) : 1;
-            } else if (msi_strict_bstr(p->rgvarg[0], &mstr)) {
+            } else if (msi_strict_bstr(args[0], &mstr)) {
                 r = odb ? odb(reinterpret_cast<const WCHAR *>(path.c_str()), reinterpret_cast<const WCHAR *>(mstr.c_str()), &hdb) : 1;
             } else {
                 return DISP_E_TYPEMISMATCH;
@@ -5932,17 +5938,16 @@ public:
                 if (ch) ch(hdb);
                 return E_OUTOFMEMORY;
             }
-            if (res) { res->vt = VT_DISPATCH; res->pdispVal = db; } else db->Release();
-            return S_OK;
+            return p123_publish_disp(res, db);
         }
         case 5: { /* SummaryInformation(path, [updateCount]) */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs < 1 || p->cArgs > 2) return DISP_E_TYPEMISMATCH;
+            if (dp.cArgs < 1 || dp.cArgs > 2) return DISP_E_TYPEMISMATCH;
             std::u16string path;
             bool is_null = false;
-            if (!msi_strict_bstr(p->rgvarg[p->cArgs - 1], &path, &is_null)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_bstr(args[dp.cArgs - 1], &path, &is_null)) return DISP_E_TYPEMISMATCH;
             LONG upd = 0;
-            if (p->cArgs == 2 && !msi_opt_arg_empty(p->rgvarg[0]) && !msi_strict_long(p->rgvarg[0], &upd))
+            if (dp.cArgs == 2 && !msi_opt_arg_empty(args[0]) && !msi_strict_long(args[0], &upd))
                 return DISP_E_TYPEMISMATCH;
             if (is_null || path.empty()) return msi_throw(ex, u"SummaryInformation,PackagePath,UpdateCount");
             auto gsi = api_fn<UINT (WINAPI *)(DWORD, const WCHAR *, UINT, DWORD *)>("msi", "MsiGetSummaryInformationW");
@@ -5955,34 +5960,33 @@ public:
                 if (ch) ch(hsum);
                 return E_OUTOFMEMORY;
             }
-            if (res) { res->vt = VT_DISPATCH; res->pdispVal = si; } else si->Release();
-            return S_OK;
+            return p123_publish_disp(res, si);
         }
         case 6: /* UILevel */
             if (flags & DISPATCH_PROPERTYPUT_) {
-                if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+                if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
                 LONG lv = 0;
-                if (!msi_strict_long(p->rgvarg[0], &lv)) return DISP_E_TYPEMISMATCH;
+                if (!msi_strict_long(args[0], &lv)) return DISP_E_TYPEMISMATCH;
                 { tt::ScopedLock lk(mu_); ui_level_ = lv; }
                 auto sui = api_fn<DWORD (WINAPI *)(DWORD, HWND *)>("msi", "MsiSetInternalUI");
                 if (sui) sui((DWORD)lv, nullptr);
                 return S_OK;
             }
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (res) { LONG lv = tt::locked_copy(mu_, ui_level_); res->vt = VT_I4; res->lVal = lv; }
+            if (res) { LONG lv = tt::locked_copy(mu_, ui_level_); return p123_publish_i4(res, lv); }
             return S_OK;
         case 7: /* EnableLog */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
             return S_OK;
         case 8: { /* InstallProduct(path, [props]) */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs < 1 || p->cArgs > 2) return DISP_E_TYPEMISMATCH;
+            if (dp.cArgs < 1 || dp.cArgs > 2) return DISP_E_TYPEMISMATCH;
             std::u16string path, props;
-            if (!msi_strict_bstr(p->rgvarg[p->cArgs - 1], &path)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_bstr(args[dp.cArgs - 1], &path)) return DISP_E_TYPEMISMATCH;
             bool has_props = false;
-            if (p->cArgs == 2 && !msi_opt_arg_empty(p->rgvarg[0])) {
+            if (dp.cArgs == 2 && !msi_opt_arg_empty(args[0])) {
                 bool pnull = false;
-                if (!msi_strict_bstr(p->rgvarg[0], &props, &pnull)) return DISP_E_TYPEMISMATCH;
+                if (!msi_strict_bstr(args[0], &props, &pnull)) return DISP_E_TYPEMISMATCH;
                 has_props = !pnull;
             }
             auto ip = api_fn<UINT (WINAPI *)(const WCHAR *, const WCHAR *)>("msi", "MsiInstallProductW");
@@ -5992,28 +5996,27 @@ public:
         }
         case 9: /* Version */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (res) { res->vt = VT_BSTR; res->bstrVal = alloc_bstr_u16(u"5.0." TT_WIN_BUILD_U16 u".0"); }
+            if (res) {
+                BSTR b = alloc_bstr_u16(u"5.0." TT_WIN_BUILD_U16 u".0");
+                return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
+            }
             return S_OK;
         case 10: { /* LastErrorRecord */
             if (!(flags & DISPATCH_METHOD_)) return DISP_E_MEMBERNOTFOUND;
             auto gler = api_fn<DWORD (WINAPI *)(void)>("msi", "MsiGetLastErrorRecord");
             DWORD hrec = gler ? gler() : 0;
-            if (!hrec) {
-                if (res) { res->vt = VT_DISPATCH; res->pdispVal = nullptr; }
-                return S_OK;
-            }
+            if (!hrec) return p123_publish_disp(res, nullptr);
             auto *rec = new (std::nothrow) MsiRecordObj(hrec);
             if (!rec) {
                 auto ch = api_fn<UINT (WINAPI *)(DWORD)>("msi", "MsiCloseHandle");
                 if (ch) ch(hrec);
                 return E_OUTOFMEMORY;
             }
-            if (res) { res->vt = VT_DISPATCH; res->pdispVal = rec; } else rec->Release();
-            return S_OK;
+            return p123_publish_disp(res, rec);
         }
         case 11: /* RegistryValue */
             if (!(flags & (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_))) return DISP_E_MEMBERNOTFOUND;
-            return handle_registry_value(p, res);
+            return handle_registry_value(dp, args, res);
         case 12: { /* Environment(name) */
             if (flags & DISPATCH_PROPERTYPUT_) {
                 if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
@@ -6077,20 +6080,19 @@ public:
         }
         case 17: { /* ProductState(productCode) */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string pc;
-            if (!msi_strict_bstr(p->rgvarg[0], &pc)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_bstr(args[0], &pc)) return DISP_E_TYPEMISMATCH;
             auto qps = api_fn<INT (WINAPI *)(const WCHAR *)>("msi", "MsiQueryProductStateW");
             INT st = qps ? qps(reinterpret_cast<const WCHAR *>(pc.c_str())) : -1;
-            if (res) { res->vt = VT_I4; res->lVal = (LONG)st; }
-            return S_OK;
+            return p123_publish_i4(res, (LONG)st);
         }
         case 18: { /* ProductInfo(productCode, attr) */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 2) return DISP_E_BADPARAMCOUNT_;
             std::u16string pc, attr;
             bool pnull = false, anull = false;
-            if (!msi_strict_bstr(p->rgvarg[1], &pc, &pnull) || !msi_strict_bstr(p->rgvarg[0], &attr, &anull))
+            if (!msi_strict_bstr(args[1], &pc, &pnull) || !msi_strict_bstr(args[0], &attr, &anull))
                 return DISP_E_TYPEMISMATCH;
             if (pnull || anull) return msi_throw(ex, u"ProductInfo,Product,Attribute");
             auto gpi = api_fn<UINT (WINAPI *)(const WCHAR *, const WCHAR *, WCHAR *, DWORD *)>("msi", "MsiGetProductInfoW");
@@ -6098,7 +6100,10 @@ public:
             WCHAR buf[1024]; DWORD sz = 1024;
             UINT r = gpi(reinterpret_cast<const WCHAR *>(pc.c_str()), reinterpret_cast<const WCHAR *>(attr.c_str()), buf, &sz);
             if (r != 0) return msi_throw(ex, u"ProductInfo,Product,Attribute");
-            if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocStringLen(buf, sz < 1024 ? sz : 1023); }
+            if (res) {
+                BSTR b = tt_SysAllocStringLen(buf, sz < 1024 ? sz : 1023);
+                return b ? p123_publish_bstr(res, b) : E_OUTOFMEMORY;
+            }
             return S_OK;
         }
         case 35: { /* Products */
@@ -6114,14 +6119,13 @@ public:
             }
             auto *sl = new (std::nothrow) MsiStringListObj(std::move(list));
             if (!sl) return E_OUTOFMEMORY;
-            if (res) { res->vt = VT_DISPATCH; res->pdispVal = sl; } else sl->Release();
-            return S_OK;
+            return p123_publish_disp(res, sl);
         }
         case 40: { /* RelatedProducts(upgradeCode) */
             if (!(flags & DISPATCH_PROPERTYGET_)) return DISP_E_MEMBERNOTFOUND;
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
+            if (dp.cArgs != 1) return DISP_E_BADPARAMCOUNT_;
             std::u16string uc;
-            if (!msi_strict_bstr(p->rgvarg[0], &uc)) return DISP_E_TYPEMISMATCH;
+            if (!msi_strict_bstr(args[0], &uc)) return DISP_E_TYPEMISMATCH;
             auto erp = api_fn<UINT (WINAPI *)(const WCHAR *, DWORD, DWORD, WCHAR *)>("msi", "MsiEnumRelatedProductsW");
             std::vector<std::u16string> list;
             if (erp) {
@@ -6133,8 +6137,7 @@ public:
             }
             auto *sl = new (std::nothrow) MsiStringListObj(std::move(list));
             if (!sl) return E_OUTOFMEMORY;
-            if (res) { res->vt = VT_DISPATCH; res->pdispVal = sl; } else sl->Release();
-            return S_OK;
+            return p123_publish_disp(res, sl);
         }
         default:
             return DISP_E_MEMBERNOTFOUND;
@@ -10099,7 +10102,6 @@ public:
             tt::ScopedLock lk(g_spm_mu);
             const auto &m = spm_map();
             if (!m.empty() && !tt::try_vec_grow(names, m.size())) return E_OUTOFMEMORY;
-            names.reserve(m.size());
             for (const auto &kv : m) names.push_back(kv.first);
         }
         auto *en = new (std::nothrow) VariantEnumObj();
