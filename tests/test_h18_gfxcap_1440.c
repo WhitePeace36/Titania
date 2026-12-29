@@ -669,7 +669,7 @@ static void test_gdi_font_emf_caps(void)
     typedef int (WINAPI *pGdiGetVarDelta_t)(const void *, DWORD, DWORD, DWORD, const int16_t *, DWORD);
     typedef BOOL (WINAPI *pGetCharABCWidthsFloatI_t)(HDC, UINT, UINT, const WORD *, LPABCFLOAT);
     typedef BOOL (WINAPI *pGetTextExtentExPointWPri_t)(HDC, LPCWSTR, int, int, LPINT, LPINT, LPSIZE);
-    typedef ULONG_PTR (WINAPI *pGdiPrinterThunk_t)(void *, void *, ULONG);
+    typedef ULONG_PTR (WINAPI *pGdiPrinterThunk_t)(void *, void *, ULONG, ULONG);
     typedef BOOL (WINAPI *pIsValidEMR_t)(const void *, const void *);
 
     HMODULE gdi = GetModuleHandleA("gdi32.dll");
@@ -786,7 +786,7 @@ static void test_gdi_font_emf_caps(void)
         if (inbuf) {
             wr32_le(inbuf + 0, THUNK_SZ); /* cjSize */
             wr32_le(inbuf + 4, 0u);       /* ulID = 0 (ping) */
-            ULONG_PTR r = fnThunk(inbuf, NULL, 0);
+            ULONG_PTR r = fnThunk(inbuf, NULL, 0, 0);
             CHECK(r == 0u, "GdiPrinterThunk >16MiB r=%#lx gle=%lu", (unsigned long)r, (unsigned long)GetLastError());
             VirtualFree(inbuf, 0, MEM_RELEASE);
         }

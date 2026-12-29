@@ -4261,14 +4261,14 @@ static WINAPI ULONG tt_DdQueryVisRgnUniqueness(void)
 #define DD_ENTRY_7(n) static WINAPI DWORD tt_DdEntry##n(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
 #define DD_ENTRY_8(n) static WINAPI DWORD tt_DdEntry##n(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; return 0; }
 #define DD_ENTRY_11(n) static WINAPI DWORD tt_DdEntry##n(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void *a9, void *a10, void *a11) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; (void)a11; return 0; }
-DD_ENTRY_4(0)  DD_ENTRY_1(1)  DD_ENTRY_1(2)  DD_ENTRY_1(3)  DD_ENTRY_2(4)  DD_ENTRY_1(5)  DD_ENTRY_1(6)
-DD_ENTRY_3(7)  DD_ENTRY_2(8)  DD_ENTRY_2(9)  DD_ENTRY_2(10) DD_ENTRY_3(11) DD_ENTRY_2(12) DD_ENTRY_2(13)
-DD_ENTRY_2(14) DD_ENTRY_2(15) DD_ENTRY_8(16) DD_ENTRY_2(17) DD_ENTRY_8(18) DD_ENTRY_6(19) DD_ENTRY_1(20)
-DD_ENTRY_1(21) DD_ENTRY_1(22) DD_ENTRY_1(23) DD_ENTRY_2(24) DD_ENTRY_2(25) DD_ENTRY_5(26) DD_ENTRY_3(27)
-DD_ENTRY_2(28) DD_ENTRY_2(29) DD_ENTRY_2(30) DD_ENTRY_2(31) DD_ENTRY_2(32) DD_ENTRY_2(33) DD_ENTRY_1(34)
-DD_ENTRY_2(35) DD_ENTRY_2(36) DD_ENTRY_2(37) DD_ENTRY_2(38) DD_ENTRY_2(39) DD_ENTRY_2(40) DD_ENTRY_11(41)
-DD_ENTRY_2(42) DD_ENTRY_2(43) DD_ENTRY_2(44) DD_ENTRY_2(45) DD_ENTRY_2(46) DD_ENTRY_2(47) DD_ENTRY_2(48)
-DD_ENTRY_3(49) DD_ENTRY_3(50) DD_ENTRY_3(51) DD_ENTRY_2(52) DD_ENTRY_2(53) DD_ENTRY_2(54) DD_ENTRY_2(55)
+DD_ENTRY_6(0)  DD_ENTRY_4(1)  DD_ENTRY_1(2)  DD_ENTRY_1(3)  DD_ENTRY_1(4)  DD_ENTRY_7(5)  DD_ENTRY_1(6)
+DD_ENTRY_3(7)  DD_ENTRY_3(8)  DD_ENTRY_2(9)  DD_ENTRY_2(10) DD_ENTRY_3(11) DD_ENTRY_2(12) DD_ENTRY_2(13)
+DD_ENTRY_2(14) DD_ENTRY_1(15) DD_ENTRY_8(16) DD_ENTRY_8(17) DD_ENTRY_2(18) DD_ENTRY_6(19) DD_ENTRY_1(20)
+DD_ENTRY_1(21) DD_ENTRY_2(22) DD_ENTRY_2(23) DD_ENTRY_1(24) DD_ENTRY_2(25) DD_ENTRY_5(26) DD_ENTRY_2(27)
+DD_ENTRY_2(28) DD_ENTRY_2(29) DD_ENTRY_2(30) DD_ENTRY_2(31) DD_ENTRY_3(32) DD_ENTRY_2(33) DD_ENTRY_2(34)
+DD_ENTRY_2(35) DD_ENTRY_2(36) DD_ENTRY_2(37) DD_ENTRY_2(38) DD_ENTRY_3(39) DD_ENTRY_2(40) DD_ENTRY_11(41)
+DD_ENTRY_2(42) DD_ENTRY_2(43) DD_ENTRY_1(44) DD_ENTRY_2(45) DD_ENTRY_2(46) DD_ENTRY_2(47) DD_ENTRY_2(48)
+DD_ENTRY_3(49) DD_ENTRY_3(50) DD_ENTRY_3(51) DD_ENTRY_2(52) DD_ENTRY_2(53) DD_ENTRY_2(54) DD_ENTRY_3(55)
 DD_ENTRY_2(56)
 #undef DD_ENTRY_1
 #undef DD_ENTRY_2

@@ -1040,9 +1040,8 @@ static WINAPI HDC tt_bCreateDCW(const WCHAR *pwszDriver, const WCHAR *pwszDevice
     return tt_CreateDCExW(pwszDriver, pwszDevice, pwszPort, pdm, flags);
 }
 
-static WINAPI BOOL tt_InternalDeleteDC(HDC hdc, DWORD flags)
+static WINAPI BOOL tt_InternalDeleteDC(HDC hdc)
 {
-    (void)flags;
     if (hdc) {
         tt::ScopedLock l(gdi_ext_lock);
         g_dc_pldc.erase(hdc);
@@ -1069,7 +1068,7 @@ static WINAPI HDC tt_ModerncoreCreateICW(const WCHAR *driver, const WCHAR *devic
     return fn ? fn(driver, device, port, pdm) : nullptr;
 }
 
-static WINAPI BOOL tt_ModerncoreDeleteDC(HDC hdc) { return tt_InternalDeleteDC(hdc, 0); }
+static WINAPI BOOL tt_ModerncoreDeleteDC(HDC hdc) { return tt_InternalDeleteDC(hdc); }
 static WINAPI BOOL tt_ModerncoreGdiInit(void) { return TRUE; }
 
 static WINAPI void *tt_pldcGet(HDC hdc)
@@ -1133,11 +1132,10 @@ static WINAPI BOOL tt_GdiGetEntry(DWORD idx, void *entry_out)
     return FALSE;
 }
 
-static WINAPI BOOL tt_GdipIsAssertEnabled(void) { return FALSE; }
+static WINAPI BOOL tt_GdipIsAssertEnabled(DWORD flags) { (void)flags; return FALSE; }
 static WINAPI void *tt_GditGetCallerTLStorage(void) { return tls_caller_storage; }
-static WINAPI BOOL tt_GditPushCallerInfo(void *info, DWORD size)
+static WINAPI BOOL tt_GditPushCallerInfo(void *info)
 {
-    (void)size;
     if (tls_caller_info_depth >= 16) return FALSE;
     tls_caller_info_stack[tls_caller_info_depth++] = info;
     tls_caller_storage = info;

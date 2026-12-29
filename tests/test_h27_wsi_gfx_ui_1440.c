@@ -616,7 +616,7 @@ static void test_ctlref_and_ui_seh_unwinds(void)
 /* ============================================================================
  * 4. P2 #1 + P2 #2: ftsWordBreak overflow + removed caps
  * ============================================================================ */
-typedef int (WINAPI *fts_wb_t)(const WCHAR *, int, int, int);
+typedef int (WINAPI *fts_wb_t)(const WCHAR *, int, int, int, DWORD);
 typedef BOOL (WINAPI *imm_reg_cli_t)(void *, HINSTANCE);
 typedef BOOL (WINAPI *imm_con_act_t)(HWND, BOOL);
 typedef BOOL (WINAPI *imm_proc_key_t)(HWND, HKL, UINT, LPARAM, DWORD);
@@ -640,9 +640,9 @@ static void test_overflow_and_removed_caps(void)
             WCHAR *pg = (WCHAR *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (pg) {
                 pg[0] = L'a'; pg[1] = L' '; pg[2] = L'b'; pg[3] = 0;
-                int r = pFts(pg, 0, 0x40000001, 1 /* WB_RIGHT */);
+                int r = pFts(pg, 0, 0x40000001, 1 /* WB_RIGHT */, 0);
                 CHECK(r == 0, "ftsWordBreak overflow cch=0x40000001 returned %d", r);
-                CHECK(pFts(pg, 0, 3, 1) == 2, "ftsWordBreak normal call");
+                CHECK(pFts(pg, 0, 3, 1, 0) == 2, "ftsWordBreak normal call");
                 VirtualFree(pg, 0, MEM_RELEASE);
             }
         }

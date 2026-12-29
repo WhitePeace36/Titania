@@ -80,14 +80,14 @@ static void test_class_a(void)
 /* ---- Class C: 32-bit n*sizeof(...) integer overflow guards ---- */
 static void test_class_c(void)
 {
-    typedef BOOL (WINAPI *cget_ttf_t)(DWORD, const WCHAR *, DWORD, WCHAR *, void *, DWORD, WCHAR *, BOOL *);
+    typedef BOOL (WINAPI *cget_ttf_t)(const WCHAR *, DWORD, WCHAR *, void *, DWORD, WCHAR *, BOOL *);
     cget_ttf_t pGetTTF = (cget_ttf_t)gpa("gdi32.dll", "cGetTTFFromFOT");
     CHECK(pGetTTF != NULL, "cGetTTFFromFOT export");
     if (pGetTTF) {
         WCHAR out[8] = { L'X', 0 };
         BOOL rem = TRUE;
         SetLastError(0);
-        BOOL ok = pGetTTF(4, L"a.fot", 0x80000000u, out, NULL, 0, NULL, &rem);
+        BOOL ok = pGetTTF(L"a.fot", 0x80000000u, out, NULL, 0, NULL, &rem);
         CHECK(!ok && GetLastError() == ERROR_INVALID_PARAMETER,
               "cGetTTFFromFOT(0x80000000) ok=%d gle=%lu", ok, (unsigned long)GetLastError());
         CHECK(rem == FALSE, "cGetTTFFromFOT zeroed pbRemote");

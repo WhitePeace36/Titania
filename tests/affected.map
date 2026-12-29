@@ -21188,3 +21188,8 @@ src/util/diag_ring.h                 ^test_p3_unify_diagring_1440\b
 src/loader.cpp                       ^test_p3_unify_diagring_1440\b
 src/syscall.cpp                      ^test_p3_unify_diagring_1440\b
 tests/test_p3_unify_diagring_1440.c  ^test_p3_unify_diagring_1440\b
+# test_p3_stack_bytes_w4_1440: P3 gdi32 23 i386 __stdcall stack-pop arity fixes
+src/gdi_ddi_local_ext.cpp             ^test_p3_stack_bytes_w4_1440\b
+src/gdi_ext.cpp                       ^test_p3_stack_bytes_w4_1440\b
+src/gdi_font_emf_ext.cpp              ^test_p3_stack_bytes_w4_1440\b
+tests/test_p3_stack_bytes_w4_1440.c   ^test_p3_stack_bytes_w4_1440\b

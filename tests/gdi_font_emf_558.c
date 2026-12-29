@@ -199,7 +199,7 @@ int main(void)
     typedef BOOL      (WINAPI *pGdiPlayPageEMF_t)(HANDLE, HANDLE, const RECT *, const RECT *, const RECT *);
     typedef BOOL      (WINAPI *pGdiPlayPrivatePageEMF_t)(HANDLE, DWORD, const RECT *);
     typedef BOOL      (WINAPI *pGdiPlayScript_t)(HDC, const void *, DWORD, void *, DWORD, const void *, DWORD);
-    typedef ULONG_PTR (WINAPI *pGdiPrinterThunk_t)(void *, void *, ULONG);
+    typedef ULONG_PTR (WINAPI *pGdiPrinterThunk_t)(void *, void *, ULONG, ULONG);
     typedef BOOL      (WINAPI *pGdiResetDCEMF_t)(HANDLE, const void *);
     typedef BOOL      (WINAPI *pIsValidEnhMetaRecord_t)(const void *, const void *);
     typedef BOOL      (WINAPI *pIsValidEnhMetaRecordOffExt_t)(const void *, const void *, DWORD, DWORD);
@@ -878,12 +878,12 @@ int main(void)
         ESP_BEGIN();
         UMTHDR_T hdr0 = { sizeof(UMTHDR_T), 0u };
         BYTE out_b[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-        CHECK(fn_GdiPrinterThunk(&hdr0, out_b, sizeof out_b) == 0 && out_b[0] == 0, "GdiPrinterThunk id=0");
+        CHECK(fn_GdiPrinterThunk(&hdr0, out_b, sizeof out_b, 0) == 0 && out_b[0] == 0, "GdiPrinterThunk id=0");
         UMTHDR_T hdr_unk = { sizeof(UMTHDR_T), 999u };
-        CHECK(fn_GdiPrinterThunk(&hdr_unk, NULL, 0) == (ULONG_PTR)GDI_ERROR, "GdiPrinterThunk unknown id");
-        CHECK(fn_GdiPrinterThunk(NULL, NULL, 0) == (ULONG_PTR)GDI_ERROR, "GdiPrinterThunk NULL");
-        CHECK(fn_GdiPrinterThunk(noacc, NULL, 0) == (ULONG_PTR)GDI_ERROR, "GdiPrinterThunk noacc in");
-        CHECK(fn_GdiPrinterThunk(&hdr0, noacc, 8) == (ULONG_PTR)GDI_ERROR, "GdiPrinterThunk noacc out");
+        CHECK(fn_GdiPrinterThunk(&hdr_unk, NULL, 0, 0) == (ULONG_PTR)GDI_ERROR, "GdiPrinterThunk unknown id");
+        CHECK(fn_GdiPrinterThunk(NULL, NULL, 0, 0) == (ULONG_PTR)GDI_ERROR, "GdiPrinterThunk NULL");
+        CHECK(fn_GdiPrinterThunk(noacc, NULL, 0, 0) == (ULONG_PTR)GDI_ERROR, "GdiPrinterThunk noacc in");
+        CHECK(fn_GdiPrinterThunk(&hdr0, noacc, 8, 0) == (ULONG_PTR)GDI_ERROR, "GdiPrinterThunk noacc out");
         ESP_END("GdiPrinterThunk");
     }
 

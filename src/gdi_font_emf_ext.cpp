@@ -2967,9 +2967,10 @@ static WINAPI BOOL tt_GdiPlayScript(HDC hdc, const void *pScript, DWORD cjScript
     return play_emf_bytes_on_dc(hdc, script.get(), cjScript);
 }
 
-/* _GdiPrinterThunk@12 */
-static WINAPI ULONG_PTR tt_GdiPrinterThunk(void *pvIn, void *pvOut, ULONG cjOut)
+/* _GdiPrinterThunk@16 */
+static WINAPI ULONG_PTR tt_GdiPrinterThunk(void *pvIn, void *pvOut, ULONG cjOut, ULONG ulReserved)
 {
+    (void)ulReserved;
     if (!pvIn) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return (ULONG_PTR)GDI_ERR_;
@@ -3188,8 +3189,9 @@ static WINAPI BOOL tt_LpkpInitializeEditControl(void *pTable, DWORD cbSize)
     return TRUE;
 }
 
-static WINAPI int tt_ftsWordBreak(const WCHAR *text, int iCurrent, int cch, int code)
+static WINAPI int tt_ftsWordBreak(const WCHAR *text, int iCurrent, int cch, int code, DWORD dwReserved)
 {
+    (void)dwReserved;
     size_t bytes = 0;
     if (!text || cch <= 0 || !tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_readable(text, bytes)) return 0;
     auto is_delim = [](WCHAR c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
@@ -3208,10 +3210,10 @@ static WINAPI int tt_ftsWordBreak(const WCHAR *text, int iCurrent, int cch, int 
     return i;
 }
 
-static WINAPI BOOL tt_cGetTTFFromFOT(DWORD cwc, const WCHAR *pwszFOT, DWORD cwcTTF, WCHAR *pwszTTF,
+static WINAPI BOOL tt_cGetTTFFromFOT(const WCHAR *pwszFOT, DWORD cwcTTF, WCHAR *pwszTTF,
                                      void *pfl, DWORD cjDesc, WCHAR *pwszDesc, BOOL *pbRemote)
 {
-    (void)cwc; (void)pfl; (void)cjDesc; (void)pwszDesc;
+    (void)pfl; (void)cjDesc; (void)pwszDesc;
     if (pbRemote && tt_mem_writable(pbRemote, sizeof(BOOL))) *pbRemote = FALSE;
     size_t bytes = 0;
     if (!pwszFOT || !pwszTTF || cwcTTF == 0 ||
