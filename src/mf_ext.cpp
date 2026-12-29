@@ -727,7 +727,8 @@ static WINAPI HRESULT tt_MFSerializePresentationDescriptor(IMFPresentationDescri
                 if (!tt_probe_com_iface(cur, 36, true)) { refs.undo(cur); cur = nullptr; hr = E_UNEXPECTED_; }
             }
         }
-        std::vector<IMFMediaType_ *> types;
+        tt::BoxVec<IMFMediaType_ *> types;
+        if (!types.v) hr = E_OUTOFMEMORY;
         int32_t cur_index = -1;
         for (DWORD t = 0; t < ntypes && hr >= 0; t++) {
             IMFMediaType_ *mt = nullptr;
@@ -735,31 +736,36 @@ static WINAPI HRESULT tt_MFSerializePresentationDescriptor(IMFPresentationDescri
             if (hr >= 0 && mt) hold_c(mt);
             if (hr >= 0 && (!mt || !tt_probe_com_iface(mt, 32, true))) { if (mt) refs.undo(mt); hr = E_UNEXPECTED_; }
             if (hr < 0) break;
+            if (!tt::try_vec_grow(*types.v, types.v->size() + 1u)) { hr = E_OUTOFMEMORY; break; }
             if (cur && mt == cur) cur_index = (int32_t)t;
-            types.push_back(mt);
+            types.v->push_back(mt);
         }
         if (hr >= 0 && cur && cur_index < 0) {   /* match by attributes when GetCurrentMediaType returned a clone */
-            for (size_t t = 0; t < types.size(); t++) {
+            for (size_t t = 0; t < types.v->size(); t++) {
                 DWORD flags = 0;
                 HRESULT ehr;
-                { tt::AppCall app; ehr = cur->IsEqual(types[t], &flags); }
+                { tt::AppCall app; ehr = cur->IsEqual((*types.v)[t], &flags); }
                 if (ehr == S_OK) { cur_index = (int32_t)t; break; }
             }
         }
         if (hr >= 0 && cur && cur_index < 0) {   /* a current type outside the list goes last */
-            if (tt::com_addref_safe(cur)) {
+            if (!tt::try_vec_grow(*types.v, types.v->size() + 1u)) {
+                hr = E_OUTOFMEMORY;
+            } else if (tt::com_addref_safe(cur)) {
                 hold_c(cur);
-                types.push_back(cur);
-                cur_index = (int32_t)types.size() - 1;
+                types.v->push_back(cur);
+                cur_index = (int32_t)types.v->size() - 1;
             }
         }
         if (hr >= 0) hr = stm_put<uint32_t>(ms, id);
         if (hr >= 0) hr = stm_put<uint32_t>(ms, selected ? 1 : 0);
         if (hr >= 0) hr = ser_attrs()(sd, 0, ms);
-        if (hr >= 0) hr = stm_put<uint32_t>(ms, (uint32_t)types.size());
+        if (hr >= 0) hr = stm_put<uint32_t>(ms, (uint32_t)types.v->size());
         if (hr >= 0) hr = stm_put<int32_t>(ms, cur_index);
-        for (IMFMediaType_ *mt : types) if (hr >= 0) hr = ser_attrs()(mt, 0, ms);
-        for (size_t t = types.size(); t--;) refs.undo(types[t]);
+        if (types.v) {
+            for (IMFMediaType_ *mt : *types.v) if (hr >= 0) hr = ser_attrs()(mt, 0, ms);
+            for (size_t t = types.v->size(); t--;) refs.undo((*types.v)[t]);
+        }
         if (cur) refs.undo(cur);
         if (h) refs.undo(h);
         if (sd) refs.undo(sd);
@@ -789,6 +795,7 @@ HRESULT read_stream_descriptor(IStream_ *ms, IMFStreamDescriptor_ **sd, bool *se
         IMFMediaType_ *mt = nullptr;
         hr = tt_mf_create_media_type(&mt);
         if (hr < 0) break;
+        if (!tt::try_vec_grow(types, types.size() + 1u)) { mt->Release(); hr = E_OUTOFMEMORY; break; }
         types.push_back(mt);
         hr = deser_attrs()(mt, 0, ms);
     }
@@ -826,12 +833,20 @@ static WINAPI HRESULT tt_MFDeserializePresentationDescriptor(DWORD cb, const BYT
     if (hr >= 0) hr = tt_mf_create_attributes(&pd_attrs);
     if (hr >= 0) hr = deser_attrs()(pd_attrs, 0, ms);
     std::vector<IMFStreamDescriptor_ *> sds;
-    std::vector<bool> selected;
+    std::vector<uint8_t> selected;
     for (uint32_t i = 0; i < n && hr >= 0; i++) {
         IMFStreamDescriptor_ *sd = nullptr;
         bool sel = false;
         hr = read_stream_descriptor(ms, &sd, &sel);
-        if (hr >= 0) { sds.push_back(sd); selected.push_back(sel); }
+        if (hr >= 0) {
+            if (!tt::try_vec_grow(sds, sds.size() + 1u) || !tt::try_vec_grow(selected, selected.size() + 1u)) {
+                sd->Release();
+                hr = E_OUTOFMEMORY;
+                break;
+            }
+            sds.push_back(sd);
+            selected.push_back(sel ? 1u : 0u);
+        }
     }
     ms->Release();
     IMFPresentationDescriptor_ *pd = nullptr;
@@ -2036,6 +2051,7 @@ class TranscodeProfile final : public tt::Com<TranscodeProfile, IMFTranscodeProf
     ObjRef<IMFAttributes_> *sets_[3] = {};   /* audio, video, container */
     HRESULT set(int i, IMFAttributes_ *attrs)
     {
+        tt::SelfPin self_pin(static_cast<IMFTranscodeProfile_ *>(this));
         IMFAttributes_ *copy = nullptr;
         HRESULT hr = copy_attributes(attrs, &copy);   /* the caller's store, read outside our lock */
         if (hr < 0) return hr;
@@ -2055,8 +2071,9 @@ class TranscodeProfile final : public tt::Com<TranscodeProfile, IMFTranscodeProf
     }
     HRESULT get(int i, IMFAttributes_ **out)
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        IMFAttributes_ *zero = nullptr;
+        if (!out || !tt_probe_poke_copy(out, &zero, sizeof(zero))) return E_POINTER;
+        tt::CallRefs refs;
         ObjRef<IMFAttributes_> *cur;
         {
             tt::ScopedLock l(lock_);
@@ -2064,9 +2081,15 @@ class TranscodeProfile final : public tt::Com<TranscodeProfile, IMFTranscodeProf
             if (cur) cur->grab();
         }
         if (!cur) return S_OK;
-        HRESULT hr = copy_attributes(cur->ptr, out);   /* callers change their copy, not the profile */
-        cur->drop();
-        return hr;
+        refs.hold(cur, [](void *p) { static_cast<ObjRef<IMFAttributes_> *>(p)->drop(); });
+        IMFAttributes_ *copy = nullptr;
+        HRESULT hr = copy_attributes(cur->ptr, &copy);   /* callers change their copy, not the profile */
+        if (hr < 0) return hr;
+        if (!tt_probe_poke_copy(out, &copy, sizeof(copy))) {
+            if (copy) copy->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
 public:
     ~TranscodeProfile() { for (ObjRef<IMFAttributes_> *a : sets_) if (a) a->drop(); pthread_mutex_destroy(&lock_); }

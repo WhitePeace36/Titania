@@ -21588,3 +21588,8 @@ src/ntdll_sec_syscalls.cpp            ^test_h40_p1_sec_http_dsh_1440\b
 src/httpapi.cpp                       ^test_h40_p1_sec_http_dsh_1440\b
 src/dshow_render.cpp                  ^test_h40_p1_sec_http_dsh_1440\b
 tests/test_h40_p1_sec_http_dsh_1440.c ^test_h40_p1_sec_http_dsh_1440\b
+
+# test_h34_p0_dshow_mf_1440: Bug Hunt 34+35 P0/P1/P2 dshow_classes & mf_ext
+src/dshow_classes.cpp                 ^test_h34_p0_dshow_mf_1440\b
+src/mf_ext.cpp                        ^test_h34_p0_dshow_mf_1440\b
+tests/test_h34_p0_dshow_mf_1440.c     ^test_h34_p0_dshow_mf_1440\b
