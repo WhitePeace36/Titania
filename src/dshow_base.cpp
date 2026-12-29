@@ -56,53 +56,8 @@ struct FilterPin {
     FilterPin &operator=(const FilterPin &) = delete;
 };
 
-struct DShowBox {
-    LONG refs = 1;
-    tt::IUnknown *p;
-    explicit DShowBox(tt::IUnknown *u) : p(u) {}
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-    void unpin()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            tt::IUnknown *u = p;
-            delete this;
-            tt::com_release_safe(u);
-        }
-    }
-};
-
-class DShowRef {
-    DShowBox *b_ = nullptr;
-public:
-    DShowRef() = default;
-    explicit DShowRef(DShowBox *b) : b_(b) {}
-    DShowRef(const DShowRef &o) : b_(o.b_) { if (b_) b_->pin(); }
-    DShowRef(DShowRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
-    DShowRef &operator=(const DShowRef &o)
-    {
-        if (this != &o) {
-            if (o.b_) o.b_->pin();
-            reset();
-            b_ = o.b_;
-        }
-        return *this;
-    }
-    DShowRef &operator=(DShowRef &&o) noexcept
-    {
-        if (this != &o) { reset(); b_ = o.b_; o.b_ = nullptr; }
-        return *this;
-    }
-    ~DShowRef() { reset(); }
-    void reset()
-    {
-        DShowBox *old = b_;
-        b_ = nullptr;
-        if (old) old->unpin();
-    }
-    DShowBox *detach() noexcept { DShowBox *r = b_; b_ = nullptr; return r; }
-    explicit operator bool() const { return b_ != nullptr; }
-    DShowBox *operator->() const { return b_; }
-};
+using DShowBox = tt::ComBoxNode<tt::IUnknown>;
+using DShowRef = tt::ComBox<tt::IUnknown>;
 
 static pthread_rwlock_t g_slot_mu = PTHREAD_RWLOCK_INITIALIZER;
 /* Immortal heap-allocated slot table: never runs ~unordered_map() / COM Release() at host exit(). */
@@ -167,7 +122,7 @@ static tt::IUnknown *slot_addref(const void *key)
     DShowBox *b = slot_pin(key).detach();
     if (!b) return nullptr;
     tt::UnwindUndo u(b, unpin_dshow_box);
-    tt::IUnknown *p = b->p;
+    tt::IUnknown *p = b->ptr;
     bool ok = p && tt::com_addref_safe(p);
     u.back();
     u.end();
@@ -1425,9 +1380,9 @@ HRESULT MemInput::GetAllocator(IMemAllocator_ **alloc)
         }
     }
     drop.reset();
-    if (!keep || !keep->p) { tt_poke(alloc, (IMemAllocator_ *)nullptr); return E_OUTOFMEMORY; }
-    if (!tt::com_addref_safe(keep->p)) { tt_poke(alloc, (IMemAllocator_ *)nullptr); return E_FAIL; }
-    if (!tt_poke(alloc, static_cast<IMemAllocator_ *>(keep->p))) { tt::com_release_safe(keep->p); return E_POINTER; }
+    if (!keep || !keep.get()) { tt_poke(alloc, (IMemAllocator_ *)nullptr); return E_OUTOFMEMORY; }
+    if (!tt::com_addref_safe(keep.get())) { tt_poke(alloc, (IMemAllocator_ *)nullptr); return E_FAIL; }
+    if (!tt_poke(alloc, static_cast<IMemAllocator_ *>(keep.get()))) { tt::com_release_safe(keep.get()); return E_POINTER; }
     return S_OK;
 }
 HRESULT InputPin::notify_allocator(IMemAllocator_ *alloc, BOOL readonly)
@@ -2025,14 +1980,14 @@ void Renderer::eos_thread_proc(void *arg)
             clk = slot_pin(&r->clock_);
             start = r->start_;
         }
-        if (!clk || !clk->p) { send = true; break; }
+        if (!clk || !clk.get()) { send = true; break; }
         DShowBox *raw = clk.detach();
         REFERENCE_TIME t = 0;
         HRESULT ghr = E_FAIL;
         {
             tt::CallRefs refs;
             refs.hold(raw, [](void *p) { static_cast<DShowBox *>(p)->unpin(); });
-            auto *iclk = static_cast<IReferenceClock_ *>(raw->p);
+            auto *iclk = static_cast<IReferenceClock_ *>(raw->ptr);
             if (tt_probe_com_slots(iclk, { 3 })) {
                 tt::AppCall app;
                 ghr = iclk->GetTime(&t);
@@ -2087,14 +2042,14 @@ static bool renderer_stream_now(Renderer *r, REFERENCE_TIME *out)
 {
     if (r->state_ != State_Running || !r->clock_) return false;
     DShowRef clk = slot_pin(&r->clock_);
-    if (!clk || !clk->p) return false;
+    if (!clk || !clk.get()) return false;
     DShowBox *raw = clk.detach();
     REFERENCE_TIME t = 0;
     HRESULT ghr = E_FAIL;
     {
         tt::CallRefs refs;
         refs.hold(raw, [](void *p) { static_cast<DShowBox *>(p)->unpin(); });
-        auto *iclk = static_cast<IReferenceClock_ *>(raw->p);
+        auto *iclk = static_cast<IReferenceClock_ *>(raw->ptr);
         if (tt_probe_com_slots(iclk, { 3 })) {
             tt::AppCall app;
             ghr = iclk->GetTime(&t);

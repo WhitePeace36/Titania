@@ -564,18 +564,6 @@ static void dml_release_unk(void *p)
     if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p));
 }
 
-template <class T>
-struct DmlSelfPin {
-    T *p;
-    tt::UnwindUndo undo;
-    static T *pin(T *obj) { obj->AddRef(); return obj; }
-    __attribute__((always_inline)) explicit DmlSelfPin(T *obj)
-        : p(pin(obj)), undo(p, [](void *x) { static_cast<T *>(x)->Release(); }) {}
-    __attribute__((always_inline)) ~DmlSelfPin() { undo.end(); p->Release(); }
-    DmlSelfPin(const DmlSelfPin &) = delete;
-    DmlSelfPin &operator=(const DmlSelfPin &) = delete;
-};
-
 class PrivateDataStore {
     pthread_mutex_t               lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<PrivateDataEntry> entries_;
@@ -1757,7 +1745,7 @@ public:
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
-    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { DmlSelfPin<DmlOperator> pin(this); return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { tt::SelfPin<DmlOperator> pin(this); return pdata_.set_iface(g, d); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 };
@@ -1910,7 +1898,7 @@ public:
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
-    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { DmlSelfPin<DmlCompiledOperator> pin(this); return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { tt::SelfPin<DmlCompiledOperator> pin(this); return pdata_.set_iface(g, d); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 
@@ -1945,7 +1933,7 @@ public:
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
-    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { DmlSelfPin<DmlOperatorInitializer> pin(this); return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { tt::SelfPin<DmlOperatorInitializer> pin(this); return pdata_.set_iface(g, d); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 
@@ -2122,13 +2110,13 @@ public:
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
-    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { DmlSelfPin<DmlBindingTable> pin(this); return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { tt::SelfPin<DmlBindingTable> pin(this); return pdata_.set_iface(g, d); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 
     void WINAPI BindInputs(UINT32 bindingCount, const DML_BINDING_DESC *bindings) override
     {
-        DmlSelfPin<DmlBindingTable> self_pin(this);
+        tt::SelfPin<DmlBindingTable> self_pin(this);
         BindDropState *st = parse_bindings_state(bindingCount, bindings);
         if (!st) return;
         {
@@ -2140,7 +2128,7 @@ public:
 
     void WINAPI BindOutputs(UINT32 bindingCount, const DML_BINDING_DESC *bindings) override
     {
-        DmlSelfPin<DmlBindingTable> self_pin(this);
+        tt::SelfPin<DmlBindingTable> self_pin(this);
         BindDropState *st = parse_bindings_state(bindingCount, bindings);
         if (!st) return;
         {
@@ -2152,7 +2140,7 @@ public:
 
     void WINAPI BindTemporaryResource(const DML_BINDING_DESC *binding) override
     {
-        DmlSelfPin<DmlBindingTable> self_pin(this);
+        tt::SelfPin<DmlBindingTable> self_pin(this);
         BoundSlot next = parse_single(binding);
         auto *st = new (std::nothrow) BindDropState();
         {
@@ -2165,7 +2153,7 @@ public:
 
     void WINAPI BindPersistentResource(const DML_BINDING_DESC *binding) override
     {
-        DmlSelfPin<DmlBindingTable> self_pin(this);
+        tt::SelfPin<DmlBindingTable> self_pin(this);
         BoundSlot next = parse_single(binding);
         auto *st = new (std::nothrow) BindDropState();
         {
@@ -2178,7 +2166,7 @@ public:
 
     HRESULT WINAPI Reset(const DML_BINDING_TABLE_DESC *desc) override
     {
-        DmlSelfPin<DmlBindingTable> self_pin(this);
+        tt::SelfPin<DmlBindingTable> self_pin(this);
         auto *st = new (std::nothrow) BindDropState();
         if (!st) return E_OUTOFMEMORY;
         tt::ComBox<tt::IUnknown> next_disp;
@@ -2224,7 +2212,7 @@ public:
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
-    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { DmlSelfPin<DmlCommandRecorder> pin(this); return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { tt::SelfPin<DmlCommandRecorder> pin(this); return pdata_.set_iface(g, d); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
     HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
 
@@ -2313,7 +2301,7 @@ public:
 
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
-    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { DmlSelfPin<DmlDevice> pin(this); return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { tt::SelfPin<DmlDevice> pin(this); return pdata_.set_iface(g, d); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
 
     HRESULT WINAPI CheckFeatureSupport(UINT32 feature, UINT32 featureQueryDataSize,
@@ -2477,7 +2465,7 @@ public:
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
         if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
-        DmlSelfPin<DmlDevice> self_pin(this);
+        tt::SelfPin<DmlDevice> self_pin(this);
         tt::IUnknown *d = d3d12_dev_.get();
         if (!d || !tt_probe_com_iface(d, 3, true)) return E_FAIL;
         HRESULT hr = E_FAIL;

@@ -37,6 +37,7 @@
 #define TT_NOSP __attribute__((no_stack_protector))
 #include "util/com_slots.h"
 #include "util/code_ptr.h"
+#include "util/com_box.h"
 #include "util/take_msg.h"
 #include "module_lookup.h"
 #include "com.h"
@@ -4160,13 +4161,7 @@ HRESULT SurfIface::SetPrivateData(const GUID &tag, void *data, DWORD size, DWORD
     if (!ptag || !tt_mem_readable(ptag, sizeof(GUID))) return DDERR_INVALIDPARAMS;
     GUID g_tag = *ptag;
     if (!data || (flags & ~DDSPD_IUNKNOWNPOINTER)) return DDERR_INVALIDPARAMS;
-    tt::UnwindUndo pin_undo(nullptr, [](void *x) { if (x) static_cast<SurfIface *>(x)->Release(); });
-    this->AddRef();
-    pin_undo.held(this);
-    struct PinDrop {
-        SurfIface *f; tt::UnwindUndo *u;
-        ~PinDrop() { u->end(); f->Release(); }
-    } pin_drop{ this, &pin_undo };
+    tt::SelfPin pin(this);
     PrivData p;
     p.tag = g_tag;
     if (flags & DDSPD_IUNKNOWNPOINTER) {
@@ -4788,17 +4783,13 @@ public:
             { sizeof(DDPIXELFORMAT), DDPF_RGB | DDPF_ALPHAPIXELS, 0, 16, 0x0F00u, 0x00F0u, 0x000Fu, 0xF000u },
             { sizeof(DDPIXELFORMAT), DDPF_RGB, 0, 24, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0 },
         };
-        tt::UnwindUndo pin_undo(nullptr, [](void *x) { if (x) static_cast<Device7 *>(x)->Release(); });
-        AddRef();
-        pin_undo.held(this);
+        tt::SelfPin pin(this);
         for (const auto &f : fmts) {
             DDPIXELFORMAT local = f;
             HRESULT r = 0;
             { tt::AppCall app; r = cb(&local, ctx); }
             if (r == 0 /* D3DENUMRET_CANCEL */) break;
         }
-        pin_undo.end();
-        Release();
         return DD_OK;
     }
 

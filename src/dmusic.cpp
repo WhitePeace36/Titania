@@ -838,51 +838,8 @@ static inline void dm_callref_release(void *p)
     tt::com_release_safe(static_cast<DMUnknown *>(p));
 }
 
-struct DmSelfPin {
-    DMUnknown *p_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit DmSelfPin(DMUnknown *p)
-        : p_((p->AddRef(), p)), undo_(p, [](void *x) { static_cast<DMUnknown *>(x)->Release(); })
-    {
-    }
-    __attribute__((always_inline)) ~DmSelfPin()
-    {
-        undo_.end();
-        p_->Release();
-    }
-    DmSelfPin(const DmSelfPin &) = delete;
-    DmSelfPin &operator=(const DmSelfPin &) = delete;
-};
-
 template <class T>
 using ComRef = tt::ComBox<T>;
-
-template <class T>
-struct DmComPin {
-    ComRef<T> *box_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit DmComPin(ComRef<T> &&v = {})
-        : box_(new (std::nothrow) ComRef<T>(std::move(v))),
-          undo_(box_, [](void *p) { delete static_cast<ComRef<T> *>(p); })
-    {
-    }
-    __attribute__((always_inline)) ~DmComPin() { reset(); }
-    void reset()
-    {
-        if (box_) {
-            undo_.end();
-            ComRef<T> *b = box_;
-            box_ = nullptr;
-            delete b;
-        }
-    }
-    bool ok() const { return box_ != nullptr; }
-    T *get() const { return box_ ? box_->get() : nullptr; }
-    ComRef<T> &ref() { return *box_; }
-    explicit operator bool() const { return box_ && (bool)(*box_); }
-    DmComPin(const DmComPin &) = delete;
-    DmComPin &operator=(const DmComPin &) = delete;
-};
 
 /* Forward declarations of DirectMusic COM interfaces */
 struct IDirectMusicBuffer_;
@@ -1621,7 +1578,7 @@ public:
     }
     HRESULT WINAPI ParseDescriptor(IStream_ *pStream, DMUS_OBJECTDESC_ *pDesc) override
     {
-        DmSelfPin self_pin(outer_);
+        tt::SelfPin<DMUnknown> self_pin(outer_);
         if (script_mode_)
             return core_->parse_descriptor(pStream, pDesc, "DMSC", DMUS_E_SCRIPT_INVALID_FILE_, false, false);
         if (container_mode_)
@@ -1684,7 +1641,7 @@ public:
     HRESULT WINAPI IsDirty() override { return core_->is_dirty(); }
     HRESULT WINAPI Load(IStream_ *pStm) override
     {
-        DmSelfPin self_pin(outer_);
+        tt::SelfPin<DMUnknown> self_pin(outer_);
         uint64_t start_pos = 0;
         bool has_start = false;
         if (smf_pos_fix_ && tt_probe_com_iface(pStm, 6, true)) {
@@ -1710,7 +1667,7 @@ public:
     }
     HRESULT WINAPI Save(IStream_ *pStm, BOOL fClearDirty) override
     {
-        DmSelfPin self_pin(outer_);
+        tt::SelfPin<DMUnknown> self_pin(outer_);
         return unimpl_save_ ? E_NOTIMPL : core_->save_stream(pStm, fClearDirty);
     }
     HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override { return unimpl_size_max_ ? E_NOTIMPL : core_->get_size_max(pcbSize); }
@@ -1820,14 +1777,12 @@ public:
     DirectMusicSynthObj() : ks_tearoff_(this) {}
     ~DirectMusicSynthObj()
     {
-        DmComPin<IDirectMusicSynthSink_> sk;
-        ComRef<IDirectMusicSynthSink_> sk_fallback;
+        tt::ComBoxPin<IDirectMusicSynthSink_> sk;
         tt_midi::Engine *eng = nullptr;
         {
             tt::ScopedLock l(mtx_);
             open_ = false;
-            if (sk.ok()) sk.ref() = std::move(sink_);
-            else sk_fallback = std::move(sink_);
+            sk.set(std::move(sink_));
             eng = engine_;
             engine_ = nullptr;
             downloads_.clear();
@@ -1835,10 +1790,8 @@ public:
             chan_priority_.clear();
         }
         if (eng) delete eng;
-        IDirectMusicSynthSink_ *raw_sk = sk.ok() ? sk.get() : sk_fallback.get();
-        if (raw_sk && tt_probe_com_slots(raw_sk, { 3 })) { tt::AppCall app; (void)raw_sk->Init(nullptr); }
+        if (sk && tt_probe_com_slots(sk.get(), { 3 })) { tt::AppCall app; (void)sk.get()->Init(nullptr); }
         sk.reset();
-        sk_fallback.reset();
         pthread_mutex_destroy(&mtx_);
     }
 
@@ -2122,7 +2075,7 @@ public:
     HRESULT WINAPI SetMasterClock(DMReferenceClock *pClock) override
     {
         if (!tt_probe_com_slots(pClock, { 3 })) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         ComRef<DMReferenceClock> next = ComRef<DMReferenceClock>::retain(pClock);
         ComRef<DMReferenceClock> old;
         {
@@ -2148,7 +2101,7 @@ public:
 
     HRESULT WINAPI Activate(BOOL fEnable) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         ComRef<IDirectMusicSynthSink_> sk;
         {
             tt::ScopedLock l(mtx_);
@@ -2178,16 +2131,14 @@ public:
 
     HRESULT WINAPI SetSynthSink(IDirectMusicSynthSink_ *pSynthSink) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (pSynthSink && !tt_probe_com_slots(pSynthSink, { 3 })) return E_POINTER;
-        DmComPin<IDirectMusicSynthSink_> next;
-        DmComPin<IDirectMusicSynthSink_> old;
-        if (!next.ok() || !old.ok()) return E_OUTOFMEMORY;
-        next.ref() = ComRef<IDirectMusicSynthSink_>::retain(pSynthSink);
+        tt::ComBoxPin<IDirectMusicSynthSink_> next(ComRef<IDirectMusicSynthSink_>::retain(pSynthSink));
+        tt::ComBoxPin<IDirectMusicSynthSink_> old;
         {
             tt::ScopedLock l(mtx_);
-            old.ref() = std::move(sink_);
-            sink_ = next.ref();
+            old.set(std::move(sink_));
+            if (auto *n = next.node()) { n->pin(); sink_ = ComRef<IDirectMusicSynthSink_>(n); }
         }
         if (old && old.get() != next.get() && tt_probe_com_slots(old.get(), { 3 })) {
             tt::AppCall app;
@@ -2425,7 +2376,7 @@ public:
 
     HRESULT WINAPI Init(IDirectMusicSynth8_ *pSynth) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (pSynth && !tt_probe_com_slots(pSynth, { 18 })) return E_POINTER;
         DWORD rate = 22050, ch = 2;
         if (pSynth) {
@@ -2450,7 +2401,7 @@ public:
     HRESULT WINAPI SetMasterClock(DMReferenceClock *pClock) override
     {
         if (!tt_probe_com_slots(pClock, { 3 })) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         ComRef<DMReferenceClock> next = ComRef<DMReferenceClock>::retain(pClock);
         ComRef<DMReferenceClock> old;
         {
@@ -2512,15 +2463,15 @@ public:
         DMUnknown *buf = (DMUnknown *)pDirectSoundBuffer;
         if (ds && !tt_probe_com_slots(ds, { 0 })) return E_POINTER;
         if (buf && !tt_probe_com_slots(buf, { 0 })) return E_POINTER;
-        DmSelfPin self_pin(this);
-        DmComPin<DMUnknown> next_ds;
-        if (!next_ds.ok()) return E_OUTOFMEMORY;
-        next_ds.ref() = ComRef<DMUnknown>::retain(ds);
+        tt::SelfPin<DMUnknown> self_pin(this);
+        tt::ComBoxPin<DMUnknown> next_ds(ComRef<DMUnknown>::retain(ds));
         ComRef<DMUnknown> next_buf = ComRef<DMUnknown>::retain(buf);
         ComRef<DMUnknown> old_buf;
         {
             tt::ScopedLock l(mtx_);
-            dsound_.swap(next_ds.ref());
+            ComRef<DMUnknown> old_ds = std::move(dsound_);
+            dsound_ = next_ds.take();
+            next_ds.set(std::move(old_ds));
             old_buf = std::move(dsbuf_); dsbuf_ = std::move(next_buf);
         }
         return S_OK;
@@ -3169,7 +3120,7 @@ public:
 
     HRESULT download_buffer(IDirectMusicDownload_ *p)
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (!tt_probe_com_slots(p, { 3 })) return E_POINTER;
         struct DlOut { void *raw; DWORD sz; };
         DlOut *out = (DlOut *)tt_heap_alloc(sizeof(DlOut), true);
@@ -3221,7 +3172,7 @@ public:
 
     HRESULT WINAPI PlayBuffer(IDirectMusicBuffer_ *pBuffer) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (!tt_probe_com_slots(pBuffer, { 9, 10, 11 })) return E_POINTER;
         BYTE *raw = nullptr;
         DWORD used = 0;
@@ -3283,16 +3234,15 @@ public:
     HRESULT WINAPI GetLatencyClock(DMReferenceClock **ppClock) override
     {
         if (!tt_probe_out_ptr((void **)ppClock)) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (synth_) {
             HRESULT hr = synth_->GetLatencyClock(ppClock);
             if (hr >= 0) return hr;
         }
-        DmComPin<DMReferenceClock> clk;
-        if (!clk.ok()) return E_OUTOFMEMORY;
+        tt::ComBoxPin<DMReferenceClock> clk;
         {
             tt::ScopedLock l(mtx_);
-            clk.ref() = clock_;
+            clk.set(ComRef<DMReferenceClock>(clock_));
         }
         if (clk) {
             DMReferenceClock *raw = clk.get();
@@ -3602,7 +3552,7 @@ public:
         if (active_ports_.load(std::memory_order_acquire) > 0) return DMUS_E_DSOUND_ALREADY_SET_;
         DMUnknown *ds = (DMUnknown *)pDirectSound;
         if (ds && !tt_probe_com_slots(ds, { 0 })) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         ComRef<DMUnknown> next = ComRef<DMUnknown>::retain(ds);
         ComRef<DMUnknown> old;
         {
@@ -3618,7 +3568,7 @@ public:
     HRESULT WINAPI SetExternalMasterClock(DMReferenceClock *pClock) override
     {
         if (!tt_probe_com_slots(pClock, { 3 })) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         ComRef<DMReferenceClock> next = ComRef<DMReferenceClock>::retain(pClock);
         ComRef<DMReferenceClock> old;
         {
@@ -3671,10 +3621,9 @@ DirectMusicPortObj::~DirectMusicPortObj()
 
 HRESULT WINAPI DirectMusicPortObj::Activate(BOOL fActive)
 {
-    DmSelfPin self_pin(this);
+    tt::SelfPin<DMUnknown> self_pin(this);
     bool want = (fActive != FALSE);
-    DmComPin<DMUnknown> drop1, drop2, hold_src, r1;
-    if (!drop1.ok() || !drop2.ok() || !hold_src.ok() || !r1.ok()) return E_OUTOFMEMORY;
+    tt::ComBoxPin<DMUnknown> drop1, drop2, hold_src, r1;
     int add_refs = 0;
     {
         tt::ScopedLock pl(g_dm_parent_mtx);
@@ -3684,30 +3633,30 @@ HRESULT WINAPI DirectMusicPortObj::Activate(BOOL fActive)
         if (want) {
             if (parent_) parent_->adjust_active_ports(1);
             if (port_ds_set_) {
-                hold_src.ref() = port_dsound_;
+                hold_src.set(ComRef<DMUnknown>(port_dsound_));
                 add_refs = 1;
             } else if (parent_) {
-                hold_src.ref() = parent_->get_dsound_ref();
+                hold_src.set(parent_->get_dsound_ref());
                 add_refs = 2;
             }
         } else {
             if (parent_) parent_->adjust_active_ports(-1);
-            drop1.ref() = std::move(act_ds1_);
-            drop2.ref() = std::move(act_ds2_);
+            drop1.set(std::move(act_ds1_));
+            drop2.set(std::move(act_ds2_));
         }
     }
     if (add_refs > 0 && hold_src) {
-        r1.ref() = ComRef<DMUnknown>::retain(hold_src.get());
+        r1.set(ComRef<DMUnknown>::retain(hold_src.get()));
         ComRef<DMUnknown> r2 = (add_refs > 1) ? ComRef<DMUnknown>::retain(hold_src.get()) : ComRef<DMUnknown>{};
         tt::ScopedLock l(mtx_);
         if (active_) {
-            drop1.ref() = std::move(act_ds1_);
-            drop2.ref() = std::move(act_ds2_);
-            act_ds1_ = std::move(r1.ref());
+            drop1.set(std::move(act_ds1_));
+            drop2.set(std::move(act_ds2_));
+            act_ds1_ = r1.take();
             act_ds2_ = std::move(r2);
         } else {
-            drop1.ref() = std::move(r1.ref());
-            drop2.ref() = std::move(r2);
+            drop1.set(r1.take());
+            drop2.set(std::move(r2));
         }
     }
     if (synth_) {
@@ -3722,22 +3671,24 @@ HRESULT WINAPI DirectMusicPortObj::SetDirectSound(void *pDirectSound, void *)
 {
     DMUnknown *ds = (DMUnknown *)pDirectSound;
     if (ds && !tt_probe_com_slots(ds, { 0 })) return E_POINTER;
-    DmSelfPin self_pin(this);
-    DmComPin<DMUnknown> next, next_parent;
-    if (!next.ok() || !next_parent.ok()) return E_OUTOFMEMORY;
-    next.ref() = ComRef<DMUnknown>::retain(ds);
-    next_parent.ref() = ComRef<DMUnknown>::retain(ds);
+    tt::SelfPin<DMUnknown> self_pin(this);
+    tt::ComBoxPin<DMUnknown> next(ComRef<DMUnknown>::retain(ds));
+    tt::ComBoxPin<DMUnknown> next_parent(ComRef<DMUnknown>::retain(ds));
     ComRef<DMUnknown> old_parent;
     {
         tt::ScopedLock pl(g_dm_parent_mtx);
         tt::ScopedLock l(mtx_);
         if (!port_ds_set_) {
             port_ds_set_ = true;
-            port_dsound_.swap(next.ref());
+            ComRef<DMUnknown> old_ds = std::move(port_dsound_);
+            port_dsound_ = next.take();
+            next.set(std::move(old_ds));
         } else {
             if (parent_)
-                (void)parent_->replace_dsound_from_port(std::move(next_parent.ref()), old_parent);
-            port_dsound_.swap(next.ref());
+                (void)parent_->replace_dsound_from_port(next_parent.take(), old_parent);
+            ComRef<DMUnknown> old_ds = std::move(port_dsound_);
+            port_dsound_ = next.take();
+            next.set(std::move(old_ds));
         }
     }
     return S_OK;
@@ -4222,7 +4173,7 @@ public:
 
     HRESULT WINAPI SetParam(const GUID *rguidType, MUSIC_TIME_ mtTime, void *pParam) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (kind_ == DmTrackKind::SignPost || kind_ == DmTrackKind::Seq || kind_ == DmTrackKind::SysEx) return E_NOTIMPL;
         GUID g = {};
         if (!read_guid(rguidType, g)) return E_POINTER;
@@ -4467,7 +4418,7 @@ public:
             pch.resize(cPChannels);
             if (!tt_probe_peek_copy(pch.data(), pdwPChannels, bytes)) return E_POINTER;
         }
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         auto *node = tt::ComBoxNode<IDirectMusicTool8_>::retain(pTool);
         if (!node) return E_OUTOFMEMORY;
         ComRef<IDirectMusicTool8_> ref(node);
@@ -4680,7 +4631,7 @@ public:
     }
     void init(IDirectMusicSegment8_ *seg, IDirectMusicAudioPath_ *ap)
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         bool has_seg = false;
         if (seg) {
             ComRef<IDirectMusicSegment8_> s = ComRef<IDirectMusicSegment8_>::retain(seg);
@@ -5169,7 +5120,7 @@ public:
     {
         if (!tt_probe_com_slots(pTrack, { 3 })) return E_POINTER;
         if (dwGroupBits == 0) return E_INVALIDARG;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         auto *node = tt::ComBoxNode<IDirectMusicTrack8_>::retain(pTrack);
         if (!node) return E_OUTOFMEMORY;
         ComRef<IDirectMusicTrack8_> ref(node);
@@ -5202,7 +5153,7 @@ public:
     HRESULT WINAPI InitPlay(IDirectMusicSegmentState8_ **ppSegState, IDirectMusicPerformance8_ *, DWORD) override
     {
         if (!tt_probe_out_ptr((void **)ppSegState)) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         auto *st = new (std::nothrow) DirectMusicSegmentStateObj(0);
         if (!st) return E_OUTOFMEMORY;
         tt::CallRefs st_refs;
@@ -5225,7 +5176,7 @@ public:
     HRESULT WINAPI SetGraph(IDirectMusicGraph_ *pGraph) override
     {
         if (pGraph && !tt_probe_com_slots(pGraph, { 0 })) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         ComRef<IDirectMusicGraph_> next = ComRef<IDirectMusicGraph_>::retain(pGraph);
         ComRef<IDirectMusicGraph_> old;
         { tt::ScopedLock l(mtx_); old = std::move(graph_); graph_ = std::move(next); }
@@ -5950,7 +5901,7 @@ public:
     HRESULT perf_graph_stamp(DMUS_PMSG_ *pPMSG)
     {
         if (!pPMSG || !tt_mem_writable(pPMSG, sizeof(DMUS_PMSG_))) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         bool from_perf = (pPMSG->pGraph == static_cast<void *>(&graph_tearoff_));
         ComRef<IDirectMusicGraph_> gr;
         { tt::ScopedLock l(mtx_); gr = graph_; }
@@ -6000,7 +5951,7 @@ public:
 
     HRESULT WINAPI Init(IDirectMusic8_ **ppDirectMusic, void *pDirectSound, HWND hWnd) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (ppDirectMusic && !tt_mem_writable(ppDirectMusic, sizeof(void *))) return E_POINTER;
         if (pDirectSound && !tt_probe_com_iface(pDirectSound, 3, true)) return E_POINTER;
         {
@@ -6060,7 +6011,7 @@ public:
     HRESULT WINAPI InitAudio(IDirectMusic8_ **ppDirectMusic, void **ppDirectSound, HWND hWnd,
                              DWORD dwDefaultPathType, DWORD dwPChannelCount, DWORD, DMUS_AUDIOPARAMS_ *pParams) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (ppDirectMusic && !tt_mem_writable(ppDirectMusic, sizeof(void *))) return E_POINTER;
         if (ppDirectSound && !tt_mem_writable(ppDirectSound, sizeof(void *))) return E_POINTER;
         DMUS_AUDIOPARAMS_ ap_copy = {};
@@ -6162,7 +6113,7 @@ public:
     void dispatch_pmsg_through_graph(DMUS_PMSG_ *msg)
     {
         if (!msg) return;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         HRESULT hr = perf_graph_stamp(msg);
         if (hr != S_OK || !msg->pTool) {
             (void)FreePMsg(msg);
@@ -6391,15 +6342,14 @@ public:
 
     HRESULT WINAPI PlaySegment(IDirectMusicSegment8_ *pSegment, DWORD, int64_t i64StartTime, IDirectMusicSegmentState8_ **ppSegmentState) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (ppSegmentState && !tt_probe_out_ptr((void **)ppSegmentState)) return E_POINTER;
         if (!tt_probe_com_slots(pSegment, { 3 })) return E_POINTER;
-        DmComPin<IDirectMusicAudioPath_> ap;
-        if (!ap.ok()) return E_OUTOFMEMORY;
+        tt::ComBoxPin<IDirectMusicAudioPath_> ap;
         {
             tt::ScopedLock l(mtx_);
             if (!inited_) return DMUS_E_NOT_INIT_;
-            ap.ref() = default_ap_;
+            ap.set(ComRef<IDirectMusicAudioPath_>(default_ap_));
         }
         auto *st = new (std::nothrow) DirectMusicSegmentStateObj((MUSIC_TIME_)i64StartTime);
         if (!st) return E_OUTOFMEMORY;
@@ -6426,7 +6376,7 @@ public:
     HRESULT WINAPI PlaySegmentEx(DMUnknown *pSource, WCHAR *, DMUnknown *, DWORD dwFlags, int64_t i64StartTime,
                                  IDirectMusicSegmentState8_ **ppSegmentState, DMUnknown *, DMUnknown *pAudioPath) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (ppSegmentState && !tt_probe_out_ptr((void **)ppSegmentState)) return E_POINTER;
         if (!tt_probe_com_slots(pSource, { 0 })) return E_POINTER;
         if (pAudioPath && !tt_probe_com_slots(pAudioPath, { 0 })) return E_POINTER;
@@ -6446,13 +6396,12 @@ public:
             if (ahr == S_OK && raw_ap) refs.hold(raw_ap, dm_callref_release);
             else raw_ap = nullptr;
         }
-        DmComPin<IDirectMusicAudioPath_> ap;
-        if (!ap.ok()) return E_OUTOFMEMORY;
+        tt::ComBoxPin<IDirectMusicAudioPath_> ap;
         bool is_init = false;
         {
             tt::ScopedLock l(mtx_);
             is_init = inited_;
-            if (is_init && !raw_ap && !pAudioPath) ap.ref() = default_ap_;
+            if (is_init && !raw_ap && !pAudioPath) ap.set(ComRef<IDirectMusicAudioPath_>(default_ap_));
         }
         if (!is_init) return DMUS_E_NOT_INIT_;
         IDirectMusicAudioPath_ *use_ap = raw_ap ? raw_ap : ap.get();
@@ -6481,7 +6430,7 @@ public:
 
     HRESULT WINAPI Stop(IDirectMusicSegment8_ *pSegment, IDirectMusicSegmentState8_ *pSegmentState, MUSIC_TIME_, DWORD) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         std::vector<ComRef<DirectMusicSegmentStateObj>> to_rel;
         std::vector<ActivePlay> stopped_plays;
         {
@@ -6534,7 +6483,7 @@ public:
     {
         if (!pObj) return Stop(nullptr, nullptr, 0, 0);
         if (!tt_probe_com_slots(pObj, { 0 })) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         tt::CallRefs refs;
         IDirectMusicSegment8_ *seg = nullptr;
         HRESULT qhr = dm_qi_local(pObj, IID_IDirectMusicSegment8_, (void **)&seg);
@@ -6580,7 +6529,7 @@ public:
     HRESULT WINAPI SendPMsg(DMUS_PMSG_ *pPMSG) override
     {
         if (!pPMSG || !tt_mem_writable(pPMSG, sizeof(DMUS_PMSG_))) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         {
             tt::ScopedLock l(mtx_);
             if (!inited_) return DMUS_E_NO_MASTER_CLOCK_;
@@ -6692,13 +6641,12 @@ public:
     {
         if (prtNow && !tt_mem_writable(prtNow, sizeof(REFERENCE_TIME))) return E_POINTER;
         if (pmtNow && !tt_mem_writable(pmtNow, sizeof(MUSIC_TIME_))) return E_POINTER;
-        DmComPin<DMReferenceClock> clk;
-        if (!clk.ok()) return E_OUTOFMEMORY;
+        tt::ComBoxPin<DMReferenceClock> clk;
         REFERENCE_TIME off = 0, base = 0;
         {
             tt::ScopedLock l(mtx_);
             if (!inited_) return DMUS_E_NOT_INIT_;
-            clk.ref() = clock_;
+            clk.set(ComRef<DMReferenceClock>(clock_));
             off = time_offset_;
             base = start_rt_;
         }
@@ -6748,7 +6696,7 @@ public:
     }
     HRESULT WINAPI ClonePMsg(DMUS_PMSG_ *pSrc, DMUS_PMSG_ **ppCopy) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (!tt_probe_out_ptr((void **)ppCopy)) return E_POINTER;
         if (!pSrc || !tt_mem_readable(pSrc, sizeof(DMUS_PMSG_))) return E_POINTER;
         ULONG recorded_sz = 0;
@@ -6806,7 +6754,7 @@ public:
     HRESULT WINAPI SetGraph(IDirectMusicGraph_ *pGraph) override
     {
         if (pGraph && !tt_probe_com_slots(pGraph, { 0 })) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         ComRef<IDirectMusicGraph_> next = ComRef<IDirectMusicGraph_>::retain(pGraph);
         ComRef<IDirectMusicGraph_> old;
         { tt::ScopedLock l(mtx_); old = std::move(graph_); graph_ = std::move(next); }
@@ -6849,7 +6797,7 @@ public:
     }
     HRESULT WINAPI AddPort(IDirectMusicPort_ *pPort) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (pPort && !tt_mem_readable(pPort, sizeof(void *))) return E_POINTER;
         if (!pPort) {
             /* NULL port means add default port */
@@ -6912,7 +6860,7 @@ public:
     {
         if (dwMChannel >= 16) return E_INVALIDARG;
         if (pPort && !tt_probe_com_slots(pPort, { 0 })) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         ComRef<IDirectMusicPort_> next = ComRef<IDirectMusicPort_>::retain(pPort);
         ComRef<IDirectMusicPort_> old;
         {
@@ -7169,7 +7117,7 @@ public:
     }
     HRESULT WINAPI CreateStandardAudioPath(DWORD, DWORD dwPChannelCount, BOOL fActivate, IDirectMusicAudioPath_ **ppNewPath) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (!tt_probe_out_ptr((void **)ppNewPath)) return E_POINTER;
         ComRef<DMUnknown> ds_unk;
         {
@@ -7222,7 +7170,7 @@ public:
     HRESULT WINAPI SetDefaultAudioPath(IDirectMusicAudioPath_ *pAudioPath) override
     {
         if (pAudioPath && !tt_probe_com_slots(pAudioPath, { 0 })) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         ComRef<IDirectMusicAudioPath_> next = ComRef<IDirectMusicAudioPath_>::retain(pAudioPath);
         ComRef<IDirectMusicAudioPath_> old;
         { tt::ScopedLock l(mtx_); old = std::move(default_ap_); default_ap_ = std::move(next); }
@@ -7761,7 +7709,7 @@ public:
     HRESULT WINAPI SetDescriptor(DMUS_OBJECTDESC_ *pDesc) override { return core_.set_descriptor(pDesc); }
     HRESULT WINAPI ParseDescriptor(IStream_ *pStm, DMUS_OBJECTDESC_ *pDesc) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         if (tt_guid_eq(core_.clsid, CLSID_DirectSoundWave_))
             return core_.parse_descriptor(pStm, pDesc, "WAVE", DMUS_E_CHUNKNOTFOUND_, false, true,
                                           false, false, false, false, false, /*accept_category*/false);
@@ -7870,7 +7818,7 @@ public:
     {
         clear_err(pErrorInfo, S_OK);
         if (!pPerformance || !tt_probe_com_slots(pPerformance, { 0 })) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         ComRef<IDirectMusicPerformance8_> next = ComRef<IDirectMusicPerformance8_>::retain(pPerformance);
         ComRef<IDirectMusicPerformance8_> old;
         { tt::ScopedLock l(mtx_); old = std::move(perf_); perf_ = std::move(next); }
@@ -7887,7 +7835,7 @@ public:
 
     HRESULT WINAPI SetVariableVariant(WCHAR *pwszVar, VARIANT varValue, BOOL, DMUS_SCRIPT_ERRORINFO_ *pErrorInfo) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         clear_err(pErrorInfo, S_OK);
         char16_t key_buf[DMUS_MAX_NAME_ + 1];
         size_t key_len = 0;
@@ -7993,7 +7941,7 @@ public:
 
     HRESULT WINAPI SetVariableObject(WCHAR *pwszVar, DMUnknown *punkValue, DMUS_SCRIPT_ERRORINFO_ *pErrorInfo) override
     {
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         clear_err(pErrorInfo, S_OK);
         char16_t key_buf[DMUS_MAX_NAME_ + 1];
         size_t key_len = 0;
@@ -8320,8 +8268,7 @@ public:
             return DMUS_E_LOADER_NOCLASSID_;
 
         /* 1. Check cache first (loaded object OR metadata-only entry from ScanDirectory/SetObject) */
-        DmComPin<IDirectMusicObject_> cached;
-        if (!cached.ok()) return E_OUTOFMEMORY;
+        tt::ComBoxPin<IDirectMusicObject_> cached;
         std::unique_ptr<DMUS_OBJECTDESC_> meta_hit(new (std::nothrow) DMUS_OBJECTDESC_{});
         if (!meta_hit) return E_OUTOFMEMORY;
         bool found_meta = false;
@@ -8330,7 +8277,7 @@ public:
             for (auto &e : cache_) {
                 if (desc_matches(e.desc, d)) {
                     if (e.obj) {
-                        cached.ref() = e.obj;
+                        cached.set(ComRef<IDirectMusicObject_>(e.obj));
                         break;
                     } else if (!found_meta) {
                         *meta_hit = e.desc;
@@ -8609,7 +8556,7 @@ public:
     HRESULT WINAPI CacheObject(IDirectMusicObject_ *pObject) override
     {
         if (!tt_probe_com_slots(pObject, { 3 })) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         DMUS_OBJECTDESC_ d = {};
         d.dwSize = sizeof(d);
         HRESULT hr = E_FAIL;
@@ -8706,7 +8653,7 @@ public:
     HRESULT WINAPI ReleaseObjectByUnknown(DMUnknown *pObject) override
     {
         if (!tt_probe_com_slots(pObject, { 0 })) return E_POINTER;
-        DmSelfPin self_pin(this);
+        tt::SelfPin<DMUnknown> self_pin(this);
         tt::CallRefs refs;
         IDirectMusicObject_ *dmobj = nullptr;
         HRESULT qhr = dm_qi_local(pObject, IID_IDirectMusicObject_, (void **)&dmobj);
