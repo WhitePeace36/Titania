@@ -22568,3 +22568,11 @@ src/comdlg_print.cpp                  ^test_h38_p1_crtleg_prn_mf_1440\b
 src/mfsource.cpp                      ^test_h38_p1_crtleg_prn_mf_1440\b
 src/orpc_types.cpp                    ^test_h38_p1_crtleg_prn_mf_1440\b
 tests/test_h38_p1_crtleg_prn_mf_1440.c ^test_h38_p1_crtleg_prn_mf_1440\b
+
+# test_h38_p1_cry_ssl_asym_1440: Hunt 37+38 P1 Crypto/CNG/SSL/Cert batch
+src/crypto_cng_asym.inc               ^test_h38_p1_cry_ssl_asym_1440\b
+src/crypto_cng_sym.inc                ^test_h38_p1_cry_ssl_asym_1440\b
+src/crypto_ssl.inc                    ^test_h38_p1_cry_ssl_asym_1440\b
+src/crypt_cert.cpp                    ^test_h38_p1_cry_ssl_asym_1440\b
+src/crypt_keys.cpp                    ^test_h38_p1_cry_ssl_asym_1440\b
+tests/test_h38_p1_cry_ssl_asym_1440.c ^test_h38_p1_cry_ssl_asym_1440\b

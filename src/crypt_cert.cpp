@@ -277,31 +277,52 @@ static WINAPI BOOL tt_CertCompareCertificateName(DWORD enc, const BLOB *a, const
 }
 static WINAPI BOOL tt_CertComparePublicKeyInfo(DWORD enc, const SPKI *a, const SPKI *b)
 {
-    if (!a || !b || !tt_mem_readable(a, sizeof(SPKI)) || !tt_mem_readable(b, sizeof(SPKI))) return FALSE;
-    if ((enc & 0xFFFF) == 1 && a->PublicKey.cbData && b->PublicKey.cbData &&
-        a->Algorithm.pszObjId && b->Algorithm.pszObjId) {
+    SPKI as{}, bs{};
+    if (!a || !b || !tt_peek_copy(&as, a, sizeof as) || !tt_peek_copy(&bs, b, sizeof bs)) return FALSE;
+    if ((enc & 0xFFFF) == 1 && as.PublicKey.cbData && bs.PublicKey.cbData &&
+        as.Algorithm.pszObjId && bs.Algorithm.pszObjId) {
         size_t la = 0, lb = 0;
-        if (tt_safe_cstrnlen(a->Algorithm.pszObjId, 128, &la) && tt_safe_cstrnlen(b->Algorithm.pszObjId, 128, &lb) &&
-            !strcmp(a->Algorithm.pszObjId, "1.2.840.113549.1.1.1") && !strcmp(b->Algorithm.pszObjId, "1.2.840.113549.1.1.1")) {
-            if (!a->PublicKey.pbData || !b->PublicKey.pbData ||
-                !tt_mem_readable(a->PublicKey.pbData, a->PublicKey.cbData) ||
-                !tt_mem_readable(b->PublicKey.pbData, b->PublicKey.cbData))
-                return FALSE;
-            /* RSA keys compare by their decoded value when X509_ASN_ENCODING is requested */
-            DWORD e1, e2, s1 = 0, s2 = 0;
-            BYTE *k1 = (BYTE *)decode_alloc(x509_type(19), a->PublicKey.pbData, a->PublicKey.cbData, &e1, &s1);
-            BYTE *k2 = (BYTE *)decode_alloc(x509_type(19), b->PublicKey.pbData, b->PublicKey.cbData, &e2, &s2);
-            bool eq = k1 && k2 && s1 == s2 && !memcmp(k1, k2, s1);
-            if (k1) tt_heap_free(k1);
-            if (k2) tt_heap_free(k2);
-            if (k1 || k2) return eq;
+        char oida[129], oidb[129];
+        if (tt_safe_cstrnlen(as.Algorithm.pszObjId, 128, &la) && tt_safe_cstrnlen(bs.Algorithm.pszObjId, 128, &lb) &&
+            tt_peek_copy(oida, as.Algorithm.pszObjId, la) && tt_peek_copy(oidb, bs.Algorithm.pszObjId, lb)) {
+            oida[la] = 0; oidb[lb] = 0;
+            if (!strcmp(oida, "1.2.840.113549.1.1.1") && !strcmp(oidb, "1.2.840.113549.1.1.1")) {
+                if (!as.PublicKey.pbData || !bs.PublicKey.pbData ||
+                    !tt_mem_readable(as.PublicKey.pbData, as.PublicKey.cbData) ||
+                    !tt_mem_readable(bs.PublicKey.pbData, bs.PublicKey.cbData))
+                    return FALSE;
+                tt::TryBuf ba, bb;
+                if (!ba.resize(as.PublicKey.cbData) || !bb.resize(bs.PublicKey.cbData) ||
+                    !tt_peek_copy(ba.data(), as.PublicKey.pbData, as.PublicKey.cbData) ||
+                    !tt_peek_copy(bb.data(), bs.PublicKey.pbData, bs.PublicKey.cbData))
+                    return FALSE;
+                /* RSA keys compare by their decoded value when X509_ASN_ENCODING is requested */
+                DWORD e1, e2, s1 = 0, s2 = 0;
+                BYTE *k1 = (BYTE *)decode_alloc(x509_type(19), ba.bytes(), (DWORD)ba.size(), &e1, &s1);
+                BYTE *k2 = (BYTE *)decode_alloc(x509_type(19), bb.bytes(), (DWORD)bb.size(), &e2, &s2);
+                bool eq = k1 && k2 && s1 == s2 && !memcmp(k1, k2, s1);
+                if (k1) tt_heap_free(k1);
+                if (k2) tt_heap_free(k2);
+                if (k1 || k2) return eq;
+            }
         }
     }
-    if (a->PublicKey.cbData != b->PublicKey.cbData || a->PublicKey.cUnusedBits != b->PublicKey.cUnusedBits) return FALSE;
-    return !a->PublicKey.cbData || (a->PublicKey.pbData && b->PublicKey.pbData &&
-            tt_mem_readable(a->PublicKey.pbData, a->PublicKey.cbData) &&
-            tt_mem_readable(b->PublicKey.pbData, b->PublicKey.cbData) &&
-            !memcmp(a->PublicKey.pbData, b->PublicKey.pbData, a->PublicKey.cbData));
+    if (as.PublicKey.cbData != bs.PublicKey.cbData || as.PublicKey.cUnusedBits != bs.PublicKey.cUnusedBits) return FALSE;
+    if (!as.PublicKey.cbData) return TRUE;
+    if (!as.PublicKey.pbData || !bs.PublicKey.pbData ||
+        !tt_mem_readable(as.PublicKey.pbData, as.PublicKey.cbData) ||
+        !tt_mem_readable(bs.PublicKey.pbData, bs.PublicKey.cbData))
+        return FALSE;
+    BYTE ca[2048], cb[2048];
+    for (DWORD off = 0; off < as.PublicKey.cbData;) {
+        size_t take = std::min<size_t>(sizeof ca, (size_t)(as.PublicKey.cbData - off));
+        if (!tt_peek_copy(ca, as.PublicKey.pbData + off, take) ||
+            !tt_peek_copy(cb, bs.PublicKey.pbData + off, take) ||
+            memcmp(ca, cb, take))
+            return FALSE;
+        off += (DWORD)take;
+    }
+    return TRUE;
 }
 static WINAPI DWORD tt_CertGetPublicKeyLength(DWORD enc, const SPKI *k)
 {
@@ -371,39 +392,63 @@ static WINAPI BOOL tt_CertVerifyValidityNesting(const CERT_INFO *s, const CERT_I
 static bool oid_eq(const char *a, const char *b, size_t blen)
 {
     size_t alen = 0;
-    return a && tt_safe_cstrnlen(a, 4096, &alen) && alen == blen && !memcmp(a, b, blen);
+    if (!a || !tt_safe_cstrnlen(a, 4096, &alen) || alen != blen) return false;
+    char buf[256];
+    for (size_t off = 0; off < blen; off += sizeof buf) {
+        size_t n = std::min<size_t>(sizeof buf, blen - off);
+        if (!tt_peek_copy(buf, a + off, n) || memcmp(buf, b + off, n)) return false;
+    }
+    return true;
 }
 static WINAPI EXT *tt_CertFindExtension(const char *oid, DWORD n, EXT *exts)
 {
     size_t olen = 0, eb = 0;
     if (!n) return nullptr;
-    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || !exts ||
+    char oid_buf[4097];
+    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || (olen && !tt_peek_copy(oid_buf, oid, olen)) || !exts ||
         !tt::checked_mul((size_t)n, sizeof(EXT), &eb) || !tt_mem_readable(exts, eb)) return (EXT *)(intptr_t)fail(E_INVALIDARG_);
-    for (DWORD i = 0; i < n; i++) if (oid_eq(exts[i].pszObjId, oid, olen)) return &exts[i];
+    for (DWORD i = 0; i < n; i++) {
+        const char *eid = nullptr;
+        if (!tt_peek_copy(&eid, &exts[i].pszObjId, sizeof eid)) return (EXT *)(intptr_t)fail(E_INVALIDARG_);
+        if (oid_eq(eid, oid_buf, olen)) return &exts[i];
+    }
     return nullptr;   /* not found: Windows leaves the last error alone */
 }
 static WINAPI ATTR *tt_CertFindAttribute(const char *oid, DWORD n, ATTR *a)
 {
     size_t olen = 0, ab = 0;
     if (!n) return nullptr;
-    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || !a ||
+    char oid_buf[4097];
+    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || (olen && !tt_peek_copy(oid_buf, oid, olen)) || !a ||
         !tt::checked_mul((size_t)n, sizeof(ATTR), &ab) || !tt_mem_readable(a, ab)) return (ATTR *)(intptr_t)fail(E_INVALIDARG_);
-    for (DWORD i = 0; i < n; i++) if (oid_eq(a[i].pszObjId, oid, olen)) return &a[i];
+    for (DWORD i = 0; i < n; i++) {
+        const char *aid = nullptr;
+        if (!tt_peek_copy(&aid, &a[i].pszObjId, sizeof aid)) return (ATTR *)(intptr_t)fail(E_INVALIDARG_);
+        if (oid_eq(aid, oid_buf, olen)) return &a[i];
+    }
     return nullptr;   /* not found: Windows leaves the last error alone */
 }
 static WINAPI RDN_ATTR *tt_CertFindRDNAttr(const char *oid, NAME_INFO *ni)
 {
     size_t olen = 0, rb = 0;
-    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || !ni || !tt_mem_readable(ni, sizeof *ni)) return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
-    if (ni->cRDN && (!ni->rgRDN || !tt::checked_mul((size_t)ni->cRDN, sizeof(RDN), &rb) || !tt_mem_readable(ni->rgRDN, rb)))
+    char oid_buf[4097];
+    NAME_INFO nis{};
+    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || (olen && !tt_peek_copy(oid_buf, oid, olen)) ||
+        !ni || !tt_peek_copy(&nis, ni, sizeof nis)) return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
+    if (nis.cRDN && (!nis.rgRDN || !tt::checked_mul((size_t)nis.cRDN, sizeof(RDN), &rb) || !tt_mem_readable(nis.rgRDN, rb)))
         return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
-    for (DWORD i = 0; i < ni->cRDN; i++) {
+    for (DWORD i = 0; i < nis.cRDN; i++) {
+        RDN rdn{};
         size_t ab = 0;
-        if (ni->rgRDN[i].cRDNAttr && (!ni->rgRDN[i].rgRDNAttr ||
-            !tt::checked_mul((size_t)ni->rgRDN[i].cRDNAttr, sizeof(RDN_ATTR), &ab) ||
-            !tt_mem_readable(ni->rgRDN[i].rgRDNAttr, ab))) return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
-        for (DWORD k = 0; k < ni->rgRDN[i].cRDNAttr; k++)
-            if (oid_eq(ni->rgRDN[i].rgRDNAttr[k].pszObjId, oid, olen)) return &ni->rgRDN[i].rgRDNAttr[k];
+        if (!tt_peek_copy(&rdn, &nis.rgRDN[i], sizeof rdn)) return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
+        if (rdn.cRDNAttr && (!rdn.rgRDNAttr ||
+            !tt::checked_mul((size_t)rdn.cRDNAttr, sizeof(RDN_ATTR), &ab) ||
+            !tt_mem_readable(rdn.rgRDNAttr, ab))) return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
+        for (DWORD k = 0; k < rdn.cRDNAttr; k++) {
+            const char *rid = nullptr;
+            if (!tt_peek_copy(&rid, &rdn.rgRDNAttr[k].pszObjId, sizeof rid)) return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
+            if (oid_eq(rid, oid_buf, olen)) return &rdn.rgRDNAttr[k];
+        }
     }
     return nullptr;   /* not found: Windows leaves the last error alone */
 }

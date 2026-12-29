@@ -468,23 +468,41 @@ static WINAPI LONG tt_SslEnumCipherSuites(ULONG_PTR h_prov, ULONG_PTR h_priv_key
     if (!pp_suite || !pp_enum_state || !tt_mem_writable(pp_suite, sizeof(*pp_suite)) ||
         !tt_mem_writable(pp_enum_state, sizeof(*pp_enum_state)))
         return NTE_INVALID_PARAMETER__;
-    *pp_suite = nullptr;
+    if (!tt_poke(pp_suite, (NCRYPT_SSL_CIPHER_SUITE_ *)nullptr)) return NTE_INVALID_PARAMETER__;
+    void *state = nullptr;
+    if (!tt_peek_copy(&state, pp_enum_state, sizeof(state))) return NTE_INVALID_PARAMETER__;
     size_t pos = 0;
-    if (*pp_enum_state) {
-        if (!tt_mem_writable(*pp_enum_state, sizeof(size_t))) return NTE_INVALID_PARAMETER__;
-        pos = *(size_t *)*pp_enum_state;
+    if (state) {
+        if (!tt_mem_writable(state, sizeof(size_t)) || !tt_peek_copy(&pos, state, sizeof(pos)))
+            return NTE_INVALID_PARAMETER__;
     }
     constexpr size_t nsuites = sizeof(kSslSuites) / sizeof(kSslSuites[0]);
     if (pos >= nsuites) return NTE_NO_MORE_ITEMS__;
     auto *out = (NCRYPT_SSL_CIPHER_SUITE_ *)tt_local_alloc(sizeof(NCRYPT_SSL_CIPHER_SUITE_), true);
     if (!out) return NTE_NO_MEMORY__;
     ssl_fill_suite(out, kSslSuites[pos]);
-    if (!*pp_enum_state) {
-        *pp_enum_state = tt_local_alloc(sizeof(size_t), true);
-        if (!*pp_enum_state) { tt_heap_free(out); return NTE_NO_MEMORY__; }
+    bool alloc_state = (state == nullptr);
+    if (alloc_state) {
+        state = tt_local_alloc(sizeof(size_t), true);
+        if (!state) { tt_heap_free(out); return NTE_NO_MEMORY__; }
     }
-    *(size_t *)*pp_enum_state = pos + 1;
-    *pp_suite = out;
+    size_t next_pos = pos + 1;
+    if (!tt_poke_copy(state, &next_pos, sizeof(next_pos))) {
+        if (alloc_state) tt_heap_free(state);
+        tt_heap_free(out);
+        return NTE_INVALID_PARAMETER__;
+    }
+    if (!tt_poke(pp_suite, out)) {
+        if (alloc_state) tt_heap_free(state);
+        tt_heap_free(out);
+        return NTE_INVALID_PARAMETER__;
+    }
+    if (alloc_state && !tt_poke(pp_enum_state, state)) {
+        tt_poke(pp_suite, (NCRYPT_SSL_CIPHER_SUITE_ *)nullptr);
+        tt_heap_free(state);
+        tt_heap_free(out);
+        return NTE_INVALID_PARAMETER__;
+    }
     return 0;
 }
 
@@ -868,8 +886,9 @@ static WINAPI LONG tt_SslGenerateMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, U
     if (!p) return NTE_INVALID_HANDLE__;
     ssl_put(p);
     if (!ph_master || !tt_mem_writable(ph_master, sizeof(*ph_master))) return NTE_INVALID_PARAMETER__;
-    *ph_master = 0;
+    if (!tt_poke(ph_master, (ULONG_PTR)0)) return NTE_INVALID_PARAMETER__;
     SslCleanBuf pms;
+    EVP_PKEY *rsa_pub = nullptr;
     if (h_priv) {
         ssl_key *k1 = ssl_get<ssl_key>(h_priv, SSL_KEY_MAGIC);
         if (!k1) return NTE_INVALID_HANDLE__;
@@ -904,12 +923,89 @@ static WINAPI LONG tt_SslGenerateMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, U
             return NTE_INVALID_HANDLE__;
         }
         ssl_put(k1);
+    } else if (h_pub) {
+        ssl_key *kpub = ssl_get<ssl_key>(h_pub, SSL_KEY_MAGIC);
+        if (kpub) {
+            if (kpub->kind == SSLK_PREMASTER || kpub->kind == SSLK_MASTER) {
+                bool ok = pms.copy_from(kpub->secret_data(), kpub->secret_size());
+                ssl_put(kpub);
+                if (!ok) return NTE_NO_MEMORY__;
+            } else if (kpub->pkey && EVP_PKEY_get_base_id(kpub->pkey) == EVP_PKEY_RSA) {
+                EVP_PKEY_up_ref(kpub->pkey);
+                rsa_pub = kpub->pkey;
+                ssl_put(kpub);
+            } else {
+                ssl_put(kpub);
+                return NTE_INVALID_PARAMETER__;
+            }
+        } else {
+            EVP_PKEY *npk = cr::ncrypt_key_pkey(h_pub);
+            if (!npk) return NTE_INVALID_HANDLE__;
+            if (EVP_PKEY_get_base_id(npk) != EVP_PKEY_RSA) {
+                EVP_PKEY_free(npk);
+                return NTE_INVALID_PARAMETER__;
+            }
+            rsa_pub = npk;
+        }
+    }
+    if (rsa_pub) {
+        if (!pcb_res || !tt_mem_writable(pcb_res, sizeof(*pcb_res))) {
+            EVP_PKEY_free(rsa_pub);
+            return NTE_INVALID_PARAMETER__;
+        }
+        int rsz = EVP_PKEY_get_size(rsa_pub);
+        if (rsz <= 0) {
+            EVP_PKEY_free(rsa_pub);
+            return NTE_FAIL__;
+        }
+        if (!pb_out) {
+            DWORD out_sz = (DWORD)rsz;
+            EVP_PKEY_free(rsa_pub);
+            return tt_poke(pcb_res, out_sz) ? 0 : NTE_INVALID_PARAMETER__;
+        }
+        if (cb_out < (DWORD)rsz) {
+            DWORD out_sz = (DWORD)rsz;
+            EVP_PKEY_free(rsa_pub);
+            return tt_poke(pcb_res, out_sz) ? NTE_BUFFER_TOO_SMALL__ : NTE_INVALID_PARAMETER__;
+        }
+        if (!tt_mem_writable(pb_out, (size_t)rsz)) {
+            EVP_PKEY_free(rsa_pub);
+            return NTE_INVALID_PARAMETER__;
+        }
     }
     if (pms.empty()) {
-        if (!pms.alloc(48)) return NTE_NO_MEMORY__;
-        if (RAND_bytes(pms.data(), 48) != 1) { ERR_clear_error(); return NTE_FAIL__; }
-        pms.data()[0] = (BYTE)((protocol >> 8) & 0xFF);
-        pms.data()[1] = (BYTE)(protocol & 0xFF);
+        if (!pms.alloc(48)) { if (rsa_pub) EVP_PKEY_free(rsa_pub); return NTE_NO_MEMORY__; }
+        if (RAND_bytes(pms.data(), 48) != 1) { ERR_clear_error(); if (rsa_pub) EVP_PKEY_free(rsa_pub); return NTE_FAIL__; }
+        DWORD ver = protocol ? protocol : 0x0303u;
+        pms.data()[0] = (BYTE)((ver >> 8) & 0xFF);
+        pms.data()[1] = (BYTE)(ver & 0xFF);
+    }
+    SslCleanBuf ct;
+    if (rsa_pub) {
+        EVP_PKEY_CTX *ectx = EVP_PKEY_CTX_new(rsa_pub, nullptr);
+        size_t clen = 0;
+        bool oom = false;
+        bool ok = ectx && EVP_PKEY_encrypt_init(ectx) == 1 &&
+                  EVP_PKEY_CTX_set_rsa_padding(ectx, RSA_PKCS1_PADDING) == 1 &&
+                  EVP_PKEY_encrypt(ectx, nullptr, &clen, pms.data(), pms.size()) == 1 && clen > 0;
+        if (ok && clen > cb_out) {
+            DWORD out_sz = (DWORD)clen;
+            EVP_PKEY_CTX_free(ectx);
+            EVP_PKEY_free(rsa_pub);
+            return tt_poke(pcb_res, out_sz) ? NTE_BUFFER_TOO_SMALL__ : NTE_INVALID_PARAMETER__;
+        }
+        if (ok) {
+            if (!ct.alloc(clen)) { ok = false; oom = true; }
+            else if (EVP_PKEY_encrypt(ectx, ct.data(), &clen, pms.data(), pms.size()) == 1 && clen > 0) ct.n = clen;
+            else { ct.reset(); ok = false; }
+        }
+        if (ectx) EVP_PKEY_CTX_free(ectx);
+        EVP_PKEY_free(rsa_pub);
+        rsa_pub = nullptr;
+        if (!ok) {
+            ERR_clear_error();
+            return oom ? NTE_NO_MEMORY__ : NTE_FAIL__;
+        }
     }
     tt::TryBuf crnd, srnd, seed;
     if (!ssl_extract_randoms(params, crnd, srnd) ||
@@ -924,8 +1020,6 @@ static WINAPI LONG tt_SslGenerateMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, U
     bool prf_ok = tls_prf(md, pms.data(), pms.size(), "master secret", (const BYTE *)seed.data(), seed.size(), master.data(), 48, &prf_oom);
     pms.reset();
     if (!prf_ok) return prf_oom ? NTE_NO_MEMORY__ : NTE_FAIL__;
-    if (pcb_res && tt_mem_writable(pcb_res, sizeof(*pcb_res))) *pcb_res = 0;
-    (void)pb_out; (void)cb_out;
     auto *mk = new (std::nothrow) ssl_key();
     if (!mk) return NTE_NO_MEMORY__;
     mk->kind = SSLK_MASTER;
@@ -934,21 +1028,73 @@ static WINAPI LONG tt_SslGenerateMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, U
     mk->is_gcm = s ? s->is_gcm : true;
     mk->sha384_prf = s ? s->sha384_prf : false;
     mk->secret.assign(master.data(), master.data() + master.size());
+    if (!ct.empty()) {
+        DWORD out_sz = (DWORD)ct.size();
+        if (!tt_poke_copy(pb_out, ct.data(), ct.size()) || !tt_poke(pcb_res, out_sz)) {
+            delete mk;
+            return NTE_INVALID_PARAMETER__;
+        }
+    } else if (pcb_res && tt_mem_writable(pcb_res, sizeof(*pcb_res))) {
+        DWORD zero = 0;
+        tt_poke(pcb_res, zero);
+    }
     ssl_register(mk);
-    *ph_master = (ULONG_PTR)mk;
+    if (!tt_poke(ph_master, (ULONG_PTR)mk)) {
+        ssl_close((ULONG_PTR)mk);
+        return NTE_INVALID_PARAMETER__;
+    }
     return 0;
 }
 
 static WINAPI LONG tt_SslImportMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, ULONG_PTR *ph_master, DWORD protocol,
                                          DWORD suite, NCryptBufferDesc_ *params, BYTE *pb_enc, DWORD cb_enc, DWORD flags)
 {
-    (void)h_priv; (void)flags;
+    (void)flags;
     ssl_prov *p = ssl_get<ssl_prov>(h_prov, SSL_PROV_MAGIC);
     if (!p) return NTE_INVALID_HANDLE__;
     ssl_put(p);
     if (!ph_master || !tt_mem_writable(ph_master, sizeof(*ph_master))) return NTE_INVALID_PARAMETER__;
     if (!pb_enc || cb_enc == 0 || (size_t)cb_enc > (size_t)INT_MAX || !tt_mem_readable(pb_enc, cb_enc)) return NTE_INVALID_PARAMETER__;
-    *ph_master = 0;
+    if (!tt_poke(ph_master, (ULONG_PTR)0)) return NTE_INVALID_PARAMETER__;
+    SslCleanBuf enc_in;
+    if (!enc_in.alloc(cb_enc)) return NTE_NO_MEMORY__;
+    if (!tt_peek_copy(enc_in.data(), pb_enc, cb_enc)) return NTE_INVALID_PARAMETER__;
+    SslCleanBuf pms;
+    if (h_priv) {
+        EVP_PKEY *priv_pk = nullptr;
+        EVP_PKEY *owned_pk = nullptr;
+        ssl_key *sk = ssl_get<ssl_key>(h_priv, SSL_KEY_MAGIC);
+        if (sk) priv_pk = sk->pkey;
+        else { owned_pk = cr::ncrypt_key_pkey(h_priv); priv_pk = owned_pk; }
+        if (!priv_pk) { if (sk) ssl_put(sk); return NTE_INVALID_HANDLE__; }
+        if (EVP_PKEY_get_base_id(priv_pk) != EVP_PKEY_RSA) {
+            if (owned_pk) EVP_PKEY_free(owned_pk);
+            if (sk) ssl_put(sk);
+            return NTE_INVALID_PARAMETER__;
+        }
+        EVP_PKEY_CTX *dctx = EVP_PKEY_CTX_new(priv_pk, nullptr);
+        size_t dlen = 0;
+        bool oom = false;
+        bool ok = dctx && EVP_PKEY_decrypt_init(dctx) == 1 &&
+                  EVP_PKEY_CTX_set_rsa_padding(dctx, RSA_PKCS1_PADDING) == 1;
+        if (ok) EVP_PKEY_CTX_ctrl_str(dctx, "rsa_pkcs1_implicit_rejection", "0");
+        if (ok) ok = EVP_PKEY_decrypt(dctx, nullptr, &dlen, enc_in.data(), enc_in.size()) == 1 && dlen > 0;
+        if (ok) {
+            if (!pms.alloc(dlen)) { ok = false; oom = true; }
+            else if (EVP_PKEY_decrypt(dctx, pms.data(), &dlen, enc_in.data(), enc_in.size()) == 1 && dlen > 0) pms.n = dlen;
+            else { pms.reset(); ok = false; }
+        }
+        if (dctx) EVP_PKEY_CTX_free(dctx);
+        if (owned_pk) EVP_PKEY_free(owned_pk);
+        if (sk) ssl_put(sk);
+        if (!ok) {
+            ERR_clear_error();
+            return oom ? NTE_NO_MEMORY__ : NTE_BAD_DATA___;
+        }
+    } else {
+        pms = std::move(enc_in);
+    }
+    enc_in.reset();
     tt::TryBuf crnd, srnd, seed;
     if (!ssl_extract_randoms(params, crnd, srnd) ||
         !seed.append(crnd.data(), crnd.size()) ||
@@ -959,8 +1105,9 @@ static WINAPI LONG tt_SslImportMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, ULO
     SslCleanBuf master;
     if (!master.alloc(48)) return NTE_NO_MEMORY__;
     bool prf_oom = false;
-    if (!tls_prf(md, pb_enc, cb_enc, "master secret", (const BYTE *)seed.data(), seed.size(), master.data(), 48, &prf_oom))
-        return prf_oom ? NTE_NO_MEMORY__ : NTE_FAIL__;
+    bool prf_ok = tls_prf(md, pms.data(), pms.size(), "master secret", (const BYTE *)seed.data(), seed.size(), master.data(), 48, &prf_oom);
+    pms.reset();
+    if (!prf_ok) return prf_oom ? NTE_NO_MEMORY__ : NTE_FAIL__;
     auto *mk = new (std::nothrow) ssl_key();
     if (!mk) return NTE_NO_MEMORY__;
     mk->kind = SSLK_MASTER;
@@ -970,7 +1117,10 @@ static WINAPI LONG tt_SslImportMasterKey(ULONG_PTR h_prov, ULONG_PTR h_priv, ULO
     mk->sha384_prf = s ? s->sha384_prf : false;
     mk->secret.assign(master.data(), master.data() + master.size());
     ssl_register(mk);
-    *ph_master = (ULONG_PTR)mk;
+    if (!tt_poke(ph_master, (ULONG_PTR)mk)) {
+        ssl_close((ULONG_PTR)mk);
+        return NTE_INVALID_PARAMETER__;
+    }
     return 0;
 }
 

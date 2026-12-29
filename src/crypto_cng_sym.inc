@@ -45,9 +45,10 @@ struct auth_chain {
     EVP_CIPHER_CTX *c = nullptr;               /* GCM */
     unsigned char ctr[16], tagmask[16];        /* CCM: counter block, E(A0) */
     unsigned char ks[16]; unsigned ks_off = 16;   /* CCM: the keystream block a partial chunk left over */
-    std::vector<unsigned char> data, aad, nonce;  /* CCM: the payload so far (the CBC-MAC needs its length first) */
+    tt::TryBuf data, aad;                         /* CCM: the payload so far (the CBC-MAC needs its length first) */
+    unsigned char nonce[16] = {}; ULONG nonce_len = 0;
     uint64_t aad_len = 0;                         /* total chained AAD bytes fed (GCM & CCM) */
-    ~auth_chain() { if (c) EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(data.data(), data.size()); OPENSSL_cleanse(ks, sizeof ks); }
+    ~auth_chain() { if (c) EVP_CIPHER_CTX_free(c); if (data.size()) OPENSSL_cleanse(data.data(), data.size()); OPENSSL_cleanse(ks, sizeof ks); }
 };
 constexpr size_t MAX_CHAINS = 64;              /* abandoned chains beyond this are dropped, least recently used first */
 struct cng_key : cng_obj, pooled<cng_key> {
@@ -153,14 +154,19 @@ EVP_CIPHER_CTX *key_ctx(cng_key *k, int slot, bool enc)
 bool run(EVP_CIPHER_CTX *c, const unsigned char *in, unsigned char *out, size_t n)
 {
     if (!n) return true;
-    std::vector<unsigned char> tmp;
-    if (in != out && out < in + n && in < out + n) { tmp.assign(in, in + n); in = tmp.data(); }
+    tt::TryBuf tmp;
+    if (in != out && out < in + n && in < out + n) {
+        if (!tmp.assign(in, n)) return false;
+        in = tmp.bytes();
+    }
+    bool ok = true;
     while (n) {   /* EVP takes int lengths */
         int chunk = (int)std::min(n, (size_t)1 << 30), l = 0;
-        if (!EVP_CipherUpdate(c, out, &l, in, chunk) || l != chunk) return false;
+        if (!EVP_CipherUpdate(c, out, &l, in, chunk) || l != chunk) { ok = false; break; }
         in += chunk; out += chunk; n -= (size_t)chunk;
     }
-    return true;
+    if (tmp.size()) OPENSSL_cleanse(tmp.data(), tmp.size());
+    return ok;
 }
 /* the ECB primitive (whole blocks), DESX whitening around DES; caller holds the lock */
 bool ecb(cng_key *k, bool enc, const unsigned char *in, unsigned char *out, size_t n)
@@ -398,8 +404,13 @@ auth_chain *chain_clone(const auth_chain *c)
 {
     auto *d = new (std::nothrow) auth_chain();
     if (!d) return nullptr;
-    d->id = c->id; d->enc = c->enc; d->ks_off = c->ks_off; d->data = c->data; d->aad = c->aad; d->nonce = c->nonce; d->aad_len = c->aad_len;
+    d->id = c->id; d->enc = c->enc; d->ks_off = c->ks_off; d->aad_len = c->aad_len;
+    d->nonce_len = c->nonce_len;
+    memcpy(d->nonce, c->nonce, sizeof d->nonce);
     memcpy(d->ctr, c->ctr, 16); memcpy(d->tagmask, c->tagmask, 16); memcpy(d->ks, c->ks, 16);
+    if (!d->data.assign(c->data.data(), c->data.size()) || !d->aad.assign(c->aad.data(), c->aad.size())) {
+        delete d; return nullptr;
+    }
     if (c->c && (!(d->c = EVP_CIPHER_CTX_new()) || !EVP_CIPHER_CTX_copy(d->c, c->c))) { delete d; return nullptr; }
     return d;
 }
@@ -420,7 +431,7 @@ NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info
         if (auth_chain *old = chain_find(k, mac_id(ai))) chain_drop(k, old);   /* the buffer starts a new message */
         if (k->chains.size() >= MAX_CHAINS) chain_drop(k, k->chains.front());
         ch = new (std::nothrow) auth_chain();
-        if (!ch) return ST_NO_MEMORY;
+        if (!ch || !tt::try_vec_grow(k->chains, k->chains.size() + 1)) { delete ch; return ST_NO_MEMORY; }
         do ch->id = new_chain_id(); while (chain_find(k, ch->id));
         ch->enc = enc;
         k->chains.push_back(ch);
@@ -447,28 +458,31 @@ NTSTATUS_ auth_crypt(cng_key *k, bool enc, const BYTE *in, ULONG cbin, auth_info
             OPENSSL_cleanse(mac, sizeof mac);
         } else {
             if (!cont) {
-                ch->nonce.assign(ai->pbNonce, ai->pbNonce + ai->cbNonce);
+                ch->nonce_len = ai->cbNonce;
+                memcpy(ch->nonce, ai->pbNonce, ai->cbNonce);
                 if (ai->cbAuthData) {
-                    ch->aad.assign(ai->pbAuthData, ai->pbAuthData + ai->cbAuthData);
-                    ch->aad_len = ai->cbAuthData;
+                    if (!ch->aad.assign(ai->pbAuthData, ai->cbAuthData)) st = ST_NO_MEMORY;
+                    else ch->aad_len = ai->cbAuthData;
                 }
-                ccm_ctr_block(ch->ctr, ai->pbNonce, ai->cbNonce, 0);
-                if (!ecb(k, true, ch->ctr, ch->tagmask, 16)) st = ST_INTERNAL_ERROR;
+                if (!st) {
+                    ccm_ctr_block(ch->ctr, ai->pbNonce, ai->cbNonce, 0);
+                    if (!ecb(k, true, ch->ctr, ch->tagmask, 16)) st = ST_INTERNAL_ERROR;
+                }
             } else if (ai->cbAuthData && ai->cbData == 0) {
-                ch->aad.insert(ch->aad.end(), ai->pbAuthData, ai->pbAuthData + ai->cbAuthData);
-                ch->aad_len += ai->cbAuthData;
+                if (!ch->aad.append(ai->pbAuthData, ai->cbAuthData)) st = ST_NO_MEMORY;
+                else ch->aad_len += ai->cbAuthData;
             }
             /* the length field has 15 - nonce bytes: 65535 bytes at most with a 13-byte nonce
              * (bug: longer messages were truncated in B0 and the counter wrapped) */
-            ULONG q = 15 - (ULONG)ch->nonce.size();
+            ULONG q = 15 - ch->nonce_len;
             if (!st && q < 8 && (uint64_t)ch->data.size() + cbin > (1ull << (8 * q)) - 1) st = ST_INVALID_PARAMETER;
             /* CBC-MAC runs over the plaintext: keep it until the length is known */
-            if (!st && enc) ch->data.insert(ch->data.end(), in, in + cbin);
+            if (!st && enc && !ch->data.append(in, cbin)) st = ST_NO_MEMORY;
             if (!st && !ccm_ctr(k, ch, in, out, cbin)) st = ST_INTERNAL_ERROR;
-            if (!st && !enc) ch->data.insert(ch->data.end(), out, out + cbin);
+            if (!st && !enc && !ch->data.append(out, cbin)) st = ST_NO_MEMORY;
             if (!st && !chained) {
                 unsigned char mac[16];
-                if (!ccm_mac(k, ch->nonce.data(), (ULONG)ch->nonce.size(), ch->aad.data(), ch->aad.size(), ch->data.data(), ch->data.size(), ai->cbTag, mac))
+                if (!ccm_mac(k, ch->nonce, ch->nonce_len, ch->aad.bytes(), ch->aad.size(), ch->data.bytes(), ch->data.size(), ai->cbTag, mac))
                     st = ST_INTERNAL_ERROR;
                 for (ULONG i = 0; i < ai->cbTag; i++) mac[i] ^= ch->tagmask[i];
                 if (!st && enc) memcpy(ai->pbTag, mac, ai->cbTag);
@@ -693,7 +707,10 @@ cng_key *sym_key_new(cng_alg *a, const BYTE *secret, ULONG cb)
     if (!k) return nullptr;
     obj_ref(a);
     k->alg = a; k->d = a->d; k->mode = a->mode.load(); k->msg_block = a->msg_block.load(); k->eff_bits = a->eff_bits.load();
-    k->key.assign(secret, secret + cb);
+    if (cb) {
+        if (!tt::try_vec_grow(k->key, cb)) { obj_put(k); return nullptr; }
+        k->key.assign(secret, secret + cb);
+    }
     return k;
 }
 } // namespace

@@ -7,6 +7,7 @@
  */
 #include "crypt_int.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/wipe.h"
 #include <openssl/err.h>
@@ -683,10 +684,18 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
     if (key) EVP_PKEY_free(key);
     for (auto *c : certs) cert_free(c);
     if (!ok) return fail(err);
-    if (!out->pbData) { out->cbData = (DWORD)der.size(); return TRUE; }
-    if (out->cbData < der.size()) { out->cbData = (DWORD)der.size(); return fail(0 /* ERROR_SUCCESS on Win11 */); }
-    if (!tt_mem_writable(out->pbData, der.size())) return fail(E_ACCESS_VIOLATION);
-    memcpy(out->pbData, der.data(), der.size()); out->cbData = (DWORD)der.size();
+    BLOB ob{};
+    if (!tt_peek_copy(&ob, out, sizeof ob)) return fail(E_ACCESS_VIOLATION);
+    if (der.size() > UINT32_MAX) return fail(NTE_FAIL_);
+    DWORD dsz = (DWORD)der.size();
+    if (!ob.pbData) return tt_poke(&out->cbData, dsz) ? TRUE : fail(E_ACCESS_VIOLATION);
+    if (ob.cbData < dsz) {
+        if (!tt_poke(&out->cbData, dsz)) return fail(E_ACCESS_VIOLATION);
+        return fail(0 /* ERROR_SUCCESS on Win11 */);
+    }
+    if (dsz && !tt_mem_writable(ob.pbData, dsz)) return fail(E_ACCESS_VIOLATION);
+    if (dsz && !tt_poke_copy(ob.pbData, der.data(), dsz)) return fail(E_ACCESS_VIOLATION);
+    if (!tt_poke(&out->cbData, dsz)) return fail(E_ACCESS_VIOLATION);
     return TRUE;
 }
 static WINAPI BOOL tt_PFXExportCertStore(void *store, BLOB *out, const WCHAR *pw, DWORD flags) { return tt_PFXExportCertStoreEx(store, out, pw, nullptr, flags); }
