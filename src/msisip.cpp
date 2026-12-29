@@ -15,6 +15,7 @@
 #include "util/fd_sync.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include <openssl/evp.h>
 #include <algorithm>
@@ -141,22 +142,6 @@ struct SubjectFd {
     SubjectFd &operator=(const SubjectFd &) = delete;
     ~SubjectFd() { if (owned && fd >= 0) close(fd); }
 
-    static bool u16_to_utf8_trybuf(const WCHAR *w, size_t wlen, tt::TryBuf &out) {
-        char tmp[1024];
-        size_t pos = 0;
-        while (pos < wlen) {
-            size_t take = std::min<size_t>(256u, wlen - pos);
-            if (pos + take < wlen && w[pos + take - 1] >= 0xD800u && w[pos + take - 1] <= 0xDBFFu) take--;
-            if (!take) take = 1;
-            int got = tt_utf16_to_utf8(w + pos, (int)take, tmp, (int)sizeof(tmp));
-            if (got < 0) return false;
-            if (got > 0 && !out.append(tmp, (size_t)got)) return false;
-            pos += take;
-        }
-        char nul = 0;
-        return out.append(&nul, 1);
-    }
-
     bool open_wname(const WCHAR *wname, bool rw = false) {
         size_t wlen = 0, wbytes = 0;
         if (!wname || !tt_peek_len(wname, &wlen) || !wlen || !tt::checked_mul(wlen, sizeof(WCHAR), &wbytes))
@@ -172,7 +157,7 @@ struct SubjectFd {
             done += take;
         }
         tt::TryBuf u8;
-        if (!u16_to_utf8_trybuf(reinterpret_cast<const WCHAR *>(wbuf.data()), wlen, u8)) return false;
+        if (!tt_u16_to_utf8_trybuf(reinterpret_cast<const WCHAR *>(wbuf.data()), wlen, u8)) return false;
         char *upath = tt_win_to_unix(u8.data());
         if (!upath) return false;
         struct stat st{};

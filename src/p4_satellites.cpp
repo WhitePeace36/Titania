@@ -247,22 +247,6 @@ static inline bool sat_unk_vtable_ok(const void *pUnk)
     return true;
 }
 
-static inline bool sat_com_slots_callable(const void *obj, std::initializer_list<size_t> slots, bool check_iunk = false)
-{
-    if (!tt_probe_com_slots(obj, slots, check_iunk)) return false;
-    const void *vtbl = nullptr;
-    memcpy(&vtbl, obj, sizeof(void *));
-    const uint8_t *base = static_cast<const uint8_t *>(vtbl);
-    auto ok = [&](size_t idx) -> bool {
-        const void *fn = nullptr;
-        memcpy(&fn, base + idx * sizeof(void *), sizeof(void *));
-        return tt_code_callable(fn);
-    };
-    if (check_iunk && (!ok(0) || !ok(1) || !ok(2))) return false;
-    for (size_t s : slots) if (!ok(s)) return false;
-    return true;
-}
-
 struct SatFallibleBuf {
     uint8_t *p_ = nullptr;
     size_t n_ = 0, cap_ = 0;
@@ -2478,7 +2462,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
         if (!(*piid == IID_IStream_)) return E_NOINTERFACE;
         auto *s = static_cast<IStream_sat *>(pvObject);
-        if (!sat_com_slots_callable(s, {3, 5, 12}, true)) return E_INVALIDARG; /* Read, Seek, Stat */
+        if (!tt_probe_com_slots(s, {3, 5, 12}, true)) return E_INVALIDARG; /* Read, Seek, Stat */
         tt::ComBoxNode<IStream_sat> *new_node = tt::ComBoxNode<IStream_sat>::retain(s);
         if (!new_node) return E_OUTOFMEMORY;
         tt::ComBox<IStream_sat> new_stm(new_node);
@@ -3264,7 +3248,7 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
     HRESULT WINAPI AddPart(void *pPart) override {
         if (!pPart) return E_INVALIDARG;
         auto *u = static_cast<tt::IUnknown *>(pPart);
-        if (!sat_com_slots_callable(u, {1, 2})) return E_INVALIDARG;
+        if (!tt_probe_com_slots(u, {1, 2}, false)) return E_INVALIDARG;
         tt::CallRefs refs; AddRef(); refs.hold(this);
         if (!tt::com_addref_safe(u)) return E_INVALIDARG;
         refs.hold(u, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
@@ -3974,7 +3958,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI SetTextBody(DWORD dwTxtType, DWORD ietEncoding, HANDLE, IStream_sat *pStream, HANDLE *ph) override {
         if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
         if (ph) *ph = nullptr;
-        if (!sat_com_slots_callable(pStream, {3, 5, 12}, true)) return E_INVALIDARG;
+        if (!tt_probe_com_slots(pStream, {3, 5, 12}, true)) return E_INVALIDARG;
         const char *sub = (dwTxtType == 1 /* TXT_HTML */) ? "html" : "plain";
         HANDLE bh = nullptr;
         HRESULT hr = InsertBody(3 /* IBL_LAST */, (HANDLE)(intptr_t)-1, &bh);
@@ -6033,7 +6017,7 @@ static WINAPI HRESULT tt_wminet_CreateInstanceEnumWmi(BSTR strFilter, LONG lFlag
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPass; (void)strAuth;
     if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
     *ppEnum = nullptr;
-    if (!sat_com_slots_callable(pNs, {18})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(pNs, {18}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return pNs->CreateInstanceEnum(strFilter, lFlags, pCtx, ppEnum);
 }
@@ -6045,7 +6029,7 @@ static WINAPI HRESULT tt_wminet_ExecQueryWmi(BSTR strLang, BSTR strQuery, LONG l
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPass; (void)strAuth;
     if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
     *ppEnum = nullptr;
-    if (!sat_com_slots_callable(pNs, {20})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(pNs, {20}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return pNs->ExecQuery(strLang, strQuery, lFlags, pCtx, ppEnum);
 }
@@ -6056,7 +6040,7 @@ static WINAPI HRESULT tt_wminet_CloneEnumWbemClassObject(IEnumWbemClassObject **
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPass; (void)strAuth;
     if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
     *ppEnum = nullptr;
-    if (!sat_com_slots_callable(pCur, {6})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(pCur, {6}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return pCur->Clone(ppEnum);
 }
@@ -6064,7 +6048,7 @@ static WINAPI HRESULT tt_wminet_CloneEnumWbemClassObject(IEnumWbemClassObject **
 static WINAPI HRESULT tt_wminet_Get(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName, LONG lFlags, VARIANT *pVal, LONG *pvtType, LONG *plFlavor)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {4})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {4}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->Get(wszName, lFlags, pVal, pvtType, plFlavor);
 }
@@ -6072,7 +6056,7 @@ static WINAPI HRESULT tt_wminet_Get(int vFunc, IWbemClassObject *ptr, LPCWSTR ws
 static WINAPI HRESULT tt_wminet_Put(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName, LONG lFlags, VARIANT *pVal, LONG vtType)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {5})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {5}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->Put(wszName, lFlags, pVal, vtType);
 }
@@ -6080,7 +6064,7 @@ static WINAPI HRESULT tt_wminet_Put(int vFunc, IWbemClassObject *ptr, LPCWSTR ws
 static WINAPI HRESULT tt_wminet_Delete(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {6})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {6}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->Delete(wszName);
 }
@@ -6088,7 +6072,7 @@ static WINAPI HRESULT tt_wminet_Delete(int vFunc, IWbemClassObject *ptr, LPCWSTR
 static WINAPI HRESULT tt_wminet_GetObjectText(int vFunc, IWbemClassObject *ptr, LONG lFlags, BSTR *pstrText)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {13})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {13}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->GetObjectText(lFlags, pstrText);
 }
@@ -6098,7 +6082,7 @@ static WINAPI HRESULT tt_wminet_GetCurrentApartmentType(int vFunc, IComThreading
     (void)vFunc;
     if (!aptType || !tt_mem_writable(aptType, sizeof(DWORD))) return E_POINTER;
     if (ptr) {
-        if (!sat_com_slots_callable(ptr, {3})) return E_INVALIDARG;
+        if (!tt_probe_com_slots(ptr, {3}, false)) return E_INVALIDARG;
         tt::AppCall app;
         return ptr->GetCurrentApartmentType(aptType);
     }
@@ -6109,7 +6093,7 @@ static WINAPI HRESULT tt_wminet_GetCurrentApartmentType(int vFunc, IComThreading
 static WINAPI HRESULT tt_wminet_GetNames(int vFunc, IWbemClassObject *ptr, LPCWSTR wszQual, LONG lFlags, VARIANT *pQualVal, SAFEARRAY **pNames)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {7})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {7}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->GetNames(wszQual, lFlags, pQualVal, pNames);
 }
@@ -6117,7 +6101,7 @@ static WINAPI HRESULT tt_wminet_GetNames(int vFunc, IWbemClassObject *ptr, LPCWS
 static WINAPI HRESULT tt_wminet_BeginEnumeration(int vFunc, IWbemClassObject *ptr, LONG lEnumFlags)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {8})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {8}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->BeginEnumeration(lEnumFlags);
 }
@@ -6125,7 +6109,7 @@ static WINAPI HRESULT tt_wminet_BeginEnumeration(int vFunc, IWbemClassObject *pt
 static WINAPI HRESULT tt_wminet_Next(int vFunc, IWbemClassObject *ptr, LONG lFlags, BSTR *pstrName, VARIANT *pVal, LONG *pvtType, LONG *plFlavor)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {9})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {9}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->Next(lFlags, pstrName, pVal, pvtType, plFlavor);
 }
@@ -6133,7 +6117,7 @@ static WINAPI HRESULT tt_wminet_Next(int vFunc, IWbemClassObject *ptr, LONG lFla
 static WINAPI HRESULT tt_wminet_BeginMethodEnumeration(int vFunc, IWbemClassObject *ptr, LONG lEnumFlags)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {22})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {22}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->BeginMethodEnumeration(lEnumFlags);
 }
@@ -6141,7 +6125,7 @@ static WINAPI HRESULT tt_wminet_BeginMethodEnumeration(int vFunc, IWbemClassObje
 static WINAPI HRESULT tt_wminet_NextMethod(int vFunc, IWbemClassObject *ptr, LONG lFlags, BSTR *pstrName, IWbemClassObject **ppIn, IWbemClassObject **ppOut)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {23})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {23}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->NextMethod(lFlags, pstrName, ppIn, ppOut);
 }
@@ -6149,7 +6133,7 @@ static WINAPI HRESULT tt_wminet_NextMethod(int vFunc, IWbemClassObject *ptr, LON
 static WINAPI HRESULT tt_wminet_EndMethodEnumeration(int vFunc, IWbemClassObject *ptr)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {24})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {24}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->EndMethodEnumeration();
 }
@@ -6157,7 +6141,7 @@ static WINAPI HRESULT tt_wminet_EndMethodEnumeration(int vFunc, IWbemClassObject
 static WINAPI HRESULT tt_wminet_GetMethod(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName, LONG lFlags, IWbemClassObject **ppIn, IWbemClassObject **ppOut)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {19})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {19}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->GetMethod(wszName, lFlags, ppIn, ppOut);
 }
@@ -6165,7 +6149,7 @@ static WINAPI HRESULT tt_wminet_GetMethod(int vFunc, IWbemClassObject *ptr, LPCW
 static WINAPI HRESULT tt_wminet_GetMethodQualifierSet(int vFunc, IWbemClassObject *ptr, LPCWSTR wszMethod, IWbemQualifierSet **ppQual)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {25})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {25}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->GetMethodQualifierSet(wszMethod, ppQual);
 }
@@ -6173,7 +6157,7 @@ static WINAPI HRESULT tt_wminet_GetMethodQualifierSet(int vFunc, IWbemClassObjec
 static WINAPI HRESULT tt_wminet_GetPropertyQualifierSet(int vFunc, IWbemClassObject *ptr, LPCWSTR wszProp, IWbemQualifierSet **ppQual)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {11})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {11}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->GetPropertyQualifierSet(wszProp, ppQual);
 }
@@ -6181,7 +6165,7 @@ static WINAPI HRESULT tt_wminet_GetPropertyQualifierSet(int vFunc, IWbemClassObj
 static WINAPI HRESULT tt_wminet_QualifierSet_Get(int vFunc, IWbemQualifierSet *ptr, LPCWSTR wszName, LONG lFlags, VARIANT *pVal, LONG *plFlavor)
 {
     (void)vFunc;
-    if (!sat_com_slots_callable(ptr, {3})) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ptr, {3}, false)) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->Get(wszName, lFlags, pVal, plFlavor);
 }
@@ -7907,7 +7891,7 @@ static const GUID tt_IID_ISecurityInformation =
 
 static WINAPI HANDLE tt_CreateSecurityPage(ISecurityInformation_sat *psi)
 {
-    if (!sat_com_slots_callable(psi, {3})) {
+    if (!tt_probe_com_slots(psi, {3}, false)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -7919,7 +7903,7 @@ static WINAPI HANDLE tt_CreateSecurityPage(ISecurityInformation_sat *psi)
 static WINAPI BOOL tt_EditSecurity(HWND hwndOwner, ISecurityInformation_sat *psi)
 {
     (void)hwndOwner;
-    if (!sat_com_slots_callable(psi, {3})) {
+    if (!tt_probe_com_slots(psi, {3}, false)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

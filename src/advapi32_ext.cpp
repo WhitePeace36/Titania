@@ -319,23 +319,6 @@ static bool stage_guest_bytes_ext(const void *src, size_t nbytes, tt::TryBuf &ou
     return true;
 }
 
-static bool u16_to_utf8_trybuf_ext(const WCHAR *w, size_t wlen, tt::TryBuf &out)
-{
-    char tmp[2048];
-    size_t pos = 0;
-    while (pos < wlen) {
-        size_t take = std::min<size_t>(512u, wlen - pos);
-        if (pos + take < wlen && w[pos + take - 1] >= 0xD800u && w[pos + take - 1] <= 0xDBFFu) take--;
-        if (!take) take = 1;
-        int got = tt_utf16_to_utf8(w + pos, (int)take, tmp, (int)sizeof(tmp));
-        if (got < 0) return false;
-        if (got > 0 && !out.append(tmp, (size_t)got)) return false;
-        pos += take;
-    }
-    char nul = 0;
-    return out.append(&nul, 1);
-}
-
 static bool lsa_align8_add(size_t &sz, size_t bytes)
 {
     size_t al = 0;
@@ -3935,7 +3918,7 @@ static WINAPI BOOL tt_EncryptFileW(const WCHAR *f)
         return FALSE;
     }
     tt::TryBuf u8;
-    if (!u16_to_utf8_trybuf_ext((const WCHAR *)wb.data(), len, u8)) {
+    if (!tt_u16_to_utf8_trybuf((const WCHAR *)wb.data(), len, u8)) {
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
         return FALSE;
     }
@@ -4031,7 +4014,7 @@ static WINAPI DWORD tt_OpenEncryptedFileRawW(const WCHAR *filename, ULONG flags,
     if (bytes && !stage_guest_bytes_ext(filename, bytes, wb, &oom))
         return oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
     tt::TryBuf u8;
-    if (!u16_to_utf8_trybuf_ext((const WCHAR *)wb.data(), len, u8))
+    if (!tt_u16_to_utf8_trybuf((const WCHAR *)wb.data(), len, u8))
         return ERR_NOT_ENOUGH_MEMORY_;
     return open_efs_raw_utf8(u8.data(), flags, ctx_out);
 }

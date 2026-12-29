@@ -124,26 +124,6 @@ static inline bool vk_copy_proc_name(const char *name, char *buf, size_t cap)
     }
     return false;
 }
-template <class T>
-static bool vk_vec_grow(std::vector<T> &v, size_t add)
-{
-    size_t need = 0;
-    if (!tt::checked_add(v.size(), add, &need) || need > v.max_size()) return false;
-    if (need <= v.capacity()) return true;
-    size_t cap = v.capacity();
-    size_t want = (cap && cap <= v.max_size() - cap) ? std::max(need, cap * 2) : need;
-    auto probe = [](size_t n) {
-        size_t bytes = 0;
-        return tt::checked_mul(n, sizeof(T), &bytes) && tt::try_alloc_probe(bytes);
-    };
-    if (!probe(want)) {
-        if (want == need || !probe(need)) return false;
-        want = need;
-    }
-    v.reserve(want);
-    return true;
-}
-
 static size_t ext_pnext_node_size(VkStructureType t);
 static bool vk_pnext_readable(const void *head);
 static bool vk_pnext_writable(void *head);
@@ -806,7 +786,7 @@ static VkResult tt_wrap_vkEnumeratePhysicalDevices(VkInstance instance, uint32_t
                 if (total > acap) total = acap;
                 if ((rc == VK_SUCCESS || rc == VK_INCOMPLETE) && total > 0) {
                     std::vector<std::pair<int, VkPhysicalDevice>> ranked;
-                    if (vk_vec_grow(ranked, total)) {
+                    if (tt::try_vec_grow(ranked, total)) {
                         for (uint32_t i = 0; i < total; i++) ranked.emplace_back(vk_pd_pref_rank(instance, all[i], pref), all[i]);
                         std::stable_sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
                         uint32_t n = cap < total ? cap : total;
@@ -854,7 +834,7 @@ static bool enum_pd_groups_ranked(PFN_vkEnumeratePhysicalDeviceGroups fn, VkInst
     if (total > acap) total = acap;
     if (rc < 0 || !total) return false;
     std::vector<std::pair<int, uint32_t>> ranked;
-    if (!vk_vec_grow(ranked, total)) return false;
+    if (!tt::try_vec_grow(ranked, total)) return false;
     for (uint32_t g = 0; g < total; g++) {
         int best = INT_MAX;
         for (uint32_t d = 0; d < all[g].physicalDeviceCount && d < VK_MAX_DEVICE_GROUP_SIZE; d++)
@@ -2752,7 +2732,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
                 d.pNext = NULL;
                 if (d.pfnUserCallback) {
                     cb_wrap *w = (cb_wrap *)malloc(sizeof *w);
-                    if (!w || !vk_vec_grow(ci_wraps, 1)) {
+                    if (!w || !tt::try_vec_grow(ci_wraps, ci_wraps.size() + 1)) {
                         free(w);
                         for (cb_wrap *pw : ci_wraps) free(pw);
                         free(exts);
@@ -2773,7 +2753,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
                 d.pNext = NULL;
                 if (d.pfnCallback) {
                     cb_wrap *w = (cb_wrap *)malloc(sizeof *w);
-                    if (!w || !vk_vec_grow(ci_wraps, 1)) {
+                    if (!w || !tt::try_vec_grow(ci_wraps, ci_wraps.size() + 1)) {
                         free(w);
                         for (cb_wrap *pw : ci_wraps) free(pw);
                         free(exts);
@@ -3246,11 +3226,11 @@ static VkResult ext_win32_translate_device_exts(const VkDeviceCreateInfo *ci, st
     if (!ci || !ci->enabledExtensionCount || !ci->ppEnabledExtensionNames) return VK_SUCCESS;
     size_t want_cap = 0;
     if (!tt::checked_add((size_t)ci->enabledExtensionCount, (size_t)3, &want_cap) ||
-        !vk_vec_grow(*exts, want_cap))
+        !tt::try_vec_grow(*exts, want_cap))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     auto push_unique = [&](const char *name) -> bool {
         for (const char *e : *exts) if (!strcmp(e, name)) return true;
-        if (!vk_vec_grow(*exts, 1)) return false;
+        if (!tt::try_vec_grow(*exts, exts->size() + 1)) return false;
         exts->push_back(name);
         return true;
     };
@@ -3492,7 +3472,7 @@ static char *pnext_buf(pnext_room &r, size_t sz)
 {
     size_t at = (r.used + 7) & ~(size_t)7;
     if (sz <= sizeof r.buf - at) { r.used = at + sz; return r.buf + at; }
-    if (!tt::try_alloc_probe(sz) || !vk_vec_grow(r.more, 1)) return nullptr;
+    if (!tt::try_alloc_probe(sz) || !tt::try_vec_grow(r.more, r.more.size() + 1)) return nullptr;
     r.more.emplace_back(sz);   /* the vectors' data stay where they are when more grows */
     return r.more.back().data();
 }
@@ -5953,7 +5933,9 @@ static VkResult submit_snapshot_km(const VkWin32KeyedMutexAcquireReleaseInfoKHR_
             !vk_can_read(km.pAcquireKeys, b_key) ||
             !vk_can_read(km.pAcquireTimeouts, b_to))
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-        if (!vk_vec_grow(acqs, km.acquireCount)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        size_t need = 0;
+        if (!tt::checked_add(acqs.size(), (size_t)km.acquireCount, &need) || !tt::try_vec_grow(acqs, need))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         for (uint32_t j = 0; j < km.acquireCount; j++) {
             VkDeviceMemory mem = VK_NULL_HANDLE;
             uint64_t key = 0;
@@ -5974,7 +5956,9 @@ static VkResult submit_snapshot_km(const VkWin32KeyedMutexAcquireReleaseInfoKHR_
         if (!vk_can_read(km.pReleaseSyncs, b_sync) ||
             !vk_can_read(km.pReleaseKeys, b_key))
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-        if (!vk_vec_grow(rels, km.releaseCount)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        size_t need = 0;
+        if (!tt::checked_add(rels.size(), (size_t)km.releaseCount, &need) || !tt::try_vec_grow(rels, need))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         for (uint32_t j = 0; j < km.releaseCount; j++) {
             VkDeviceMemory mem = VK_NULL_HANDLE;
             uint64_t key = 0;
@@ -5991,7 +5975,9 @@ static VkResult submit_resolve_km_locked(const std::vector<raw_km_acq> &raw_acqs
                                          std::vector<submit_km_acq> &acqs, std::vector<submit_km_rel> &rels,
                                          VkDevice dev, void *qkey, bool ambiguous)
 {
-    if (!vk_vec_grow(acqs, raw_acqs.size()) || !vk_vec_grow(rels, raw_rels.size()))
+    size_t need_a = 0, need_r = 0;
+    if (!tt::checked_add(acqs.size(), raw_acqs.size(), &need_a) || !tt::try_vec_grow(acqs, need_a) ||
+        !tt::checked_add(rels.size(), raw_rels.size(), &need_r) || !tt::try_vec_grow(rels, need_r))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     for (const auto &ra : raw_acqs) {
         auto obj = ext_lookup_km_locked(dev, qkey, ambiguous, ra.mem);
@@ -6921,7 +6907,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
     if (tr != VK_SUCCESS) return tr;
     /* every device can present into another process's window (Chromium's GPU process does) */
     std::vector<const char *> exts;
-    if (!vk_vec_grow(exts, base_exts.size() + 8)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    size_t need_exts = 0;
+    if (!tt::checked_add(base_exts.size(), (size_t)8, &need_exts) || !tt::try_vec_grow(exts, need_exts))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
     exts.assign(base_exts.begin(), base_exts.end());
     remote_device_extensions(pd, ci, &exts);
     VkDeviceCreateInfo c = *ci;
@@ -6993,7 +6981,7 @@ static VkResult calibrateable_domains(VkResult (*real)(VkPhysicalDevice, uint32_
         if (n > hcap) n = hcap;
     }
     std::vector<VkTimeDomainKHR> mine;
-    if (!vk_vec_grow(mine, n)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (!tt::try_vec_grow(mine, n)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     for (uint32_t i = 0; i < n; i++) {
         VkTimeDomainKHR d = host[i];
         if (d == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR) continue;
@@ -7965,8 +7953,8 @@ static VkResult wsi_swapchain_time_domains(VkDevice dev, VkSwapchainKHR s, VkSwa
     std::vector<uint64_t> ids;
     for (int attempt = 0; attempt < 4; attempt++) {
         if (host.timeDomainCount > domains.size()) {
-            if (!vk_vec_grow(domains, host.timeDomainCount - domains.size()) ||
-                !vk_vec_grow(ids, host.timeDomainCount - ids.size()))
+            if (!tt::try_vec_grow(domains, host.timeDomainCount) ||
+                !tt::try_vec_grow(ids, host.timeDomainCount))
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         domains.resize(host.timeDomainCount);
@@ -8604,7 +8592,7 @@ bool make_images(rswap *r, VkDevice dev, const VkSwapchainCreateInfoKHR *ci, con
             vk_nosuspend ns;
             VkResult res = __atomic_load_n(&tt_real_vkCreateImage, __ATOMIC_ACQUIRE)(dev, &ic, NULL, &im.image);
             if (res != VK_SUCCESS) { TT_TRACE("remote swapchain: vkCreateImage(format %d, %zu modifiers) -> %d\n", ci->imageFormat, mods.size(), res); return false; }
-            if (!vk_vec_grow(r->images, 1)) {
+            if (!tt::try_vec_grow(r->images, r->images.size() + 1)) {
                 __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE)(dev, im.image, NULL);
                 return false;
             }
@@ -9638,7 +9626,9 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
                 }
             }
         } else {
-            if (!vk_vec_grow(local_sc, 1) || !vk_vec_grow(local_idx, 1) || !vk_vec_grow(local_pos, 1)) {
+            if (!tt::try_vec_grow(local_sc, local_sc.size() + 1) ||
+                !tt::try_vec_grow(local_idx, local_idx.size() + 1) ||
+                !tt::try_vec_grow(local_pos, local_pos.size() + 1)) {
                 one = VK_ERROR_OUT_OF_HOST_MEMORY;
             } else {
                 local_sc.push_back(scs[i]); local_idx.push_back(idxs[i]); local_pos.push_back(i);
@@ -10421,7 +10411,7 @@ static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateIn
         bool supported = false, enabled = false;
         for (uint32_t i = 0; i < n; i++) if (!strcmp(have[i].extensionName, want)) supported = true;
         for (const char *e : *exts) if (!strcmp(e, want)) enabled = true;
-        if (supported && !enabled && vk_vec_grow(*exts, 1)) exts->push_back(want);
+        if (supported && !enabled && tt::try_vec_grow(*exts, exts->size() + 1)) exts->push_back(want);
     }
 }
 static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const std::vector<const char *> &exts)
@@ -10432,7 +10422,7 @@ static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const VkDev
     for (uint32_t i = 0; i < ci->queueCreateInfoCount; i++) {
         VkDeviceQueueCreateInfo f;
         if (!vk_read_val(&ci->pQueueCreateInfos[i], &f)) break;
-        if (!f.flags && vk_vec_grow(d->families, 1)) d->families.push_back({ f.queueFamilyIndex, f.queueCount });
+        if (!f.flags && tt::try_vec_grow(d->families, d->families.size() + 1)) d->families.push_back({ f.queueFamilyIndex, f.queueCount });
     }
     bool all = true;   /* VK_KHR_image_format_list is core in 1.2: not needed by name */
     for (const char *want : remote_exts) {

@@ -10,6 +10,7 @@
 #include "util/com_slots.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
+#include "util/env_expand.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include "util/try_alloc.h"
@@ -494,50 +495,6 @@ static int sh_snapshot_str(const void *src, size_t unit, tt::TryBuf &out)   /* 0
     free(tmp);
     return rc;
 }
-static bool sh_expand_env_block_w(const WCHAR *env, const WCHAR *src, size_t n, tt::TryBuf &out)
-{
-    auto eq_ci = [](const WCHAR *a, const WCHAR *b, size_t k) {
-        for (size_t i = 0; i < k; i++) if (tt_upcase16(a[i]) != tt_upcase16(b[i])) return false;
-        return true;
-    };
-    auto find_var = [&](const WCHAR *name, size_t nl, const WCHAR **val, size_t *vl) -> bool {
-        if (!env || !nl) return false;
-        for (const WCHAR *p = env; *p; ) {
-            size_t len = tt_wcslen(p);
-            if (len > nl && p[nl] == '=' && eq_ci(p, name, nl)) {
-                *val = p + nl + 1;
-                *vl = len - nl - 1;
-                return true;
-            }
-            p += len + 1;
-        }
-        return false;
-    };
-    for (size_t i = 0; i < n; ) {
-        size_t j = i + 1;
-        if (src[i] != '%') {
-            while (j < n && src[j] != '%') j++;
-            if (!out.append(src + i, (j - i) * sizeof(WCHAR))) return false;
-            i = j;
-            continue;
-        }
-        while (j < n && src[j] != '%') j++;
-        if (j >= n) {
-            if (!out.append(src + i, (n - i) * sizeof(WCHAR))) return false;
-            break;
-        }
-        const WCHAR *val = nullptr; size_t vl = 0;
-        if (j > i + 1 && find_var(src + i + 1, j - i - 1, &val, &vl)) {
-            if (!out.append(val, vl * sizeof(WCHAR))) return false;
-            i = j + 1;
-            continue;
-        }
-        if (!out.append(src + i, (j - i) * sizeof(WCHAR))) return false;
-        i = j;
-    }
-    static const WCHAR nul = 0;
-    return out.append(&nul, sizeof(WCHAR));
-}
 static WINAPI DWORD tt_SHExpandEnvironmentStringsForUserW(HANDLE token, const WCHAR *s, WCHAR *d, DWORD n)
 {
     if (!token) return tt_SHExpandEnvironmentStringsW(s, d, n);
@@ -555,7 +512,7 @@ static WINAPI DWORD tt_SHExpandEnvironmentStringsForUserW(HANDLE token, const WC
         tt_set_last_error(rc == 1 ? 998 /* ERROR_NOACCESS */ : 8 /* ERROR_NOT_ENOUGH_MEMORY */);
         return 0;
     }
-    bool ok = sh_expand_env_block_w((const WCHAR *)env, (const WCHAR *)in_buf.data(), in_buf.size() / sizeof(WCHAR), out_buf);
+    bool ok = tt_expand_env_block_w((const WCHAR *)env, (const WCHAR *)in_buf.data(), in_buf.size() / sizeof(WCHAR), out_buf);
     destroy_env(env);
     if (!ok) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return 0; }
     size_t need = out_buf.size() / sizeof(WCHAR);
@@ -591,7 +548,7 @@ static WINAPI DWORD tt_SHExpandEnvironmentStringsForUserA(HANDLE token, const ch
     }
     WCHAR *wsrc = tt_acp2w(in_buf.data(), (int)(in_buf.size() - 1));
     if (!wsrc) { destroy_env(env); tt_set_last_error(8); return 0; }
-    bool ok = sh_expand_env_block_w((const WCHAR *)env, wsrc, tt_wcslen(wsrc), out_buf);
+    bool ok = tt_expand_env_block_w((const WCHAR *)env, wsrc, tt_wcslen(wsrc), out_buf);
     free(wsrc);
     destroy_env(env);
     if (!ok) { tt_set_last_error(8); return 0; }

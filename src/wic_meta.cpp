@@ -2053,17 +2053,12 @@ static std::unordered_set<const void *> live_wic_qrs;
 static pthread_mutex_t wic_qw_live_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<const void *> live_wic_qws;
 
-static bool wic_meta_count_fits_ram(UINT cnt, size_t elem_sz)
+static bool wic_meta_count_ok(UINT cnt, size_t elem_sz)
 {
     size_t est = 0;
-    if (cnt == 0) return true;
-    if (!tt::checked_mul((size_t)cnt, elem_sz, &est)) return false;
-    if (cnt > 1024u) {
-        long pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGE_SIZE);
-        uint64_t phys = (pages > 0 && psize > 0) ? (uint64_t)pages * (uint64_t)psize : 0;
-        if (phys && (uint64_t)est > phys) return false;
-    }
-    return true;
+    if (!cnt) return true;
+    if (!tt::checked_mul((size_t)cnt, elem_sz, &est) || !tt::can_alloc_hw(est)) return false;
+    return cnt <= 1024u || tt::try_alloc_probe(est);
 }
 
 class QueryReader final : public WicMetaCom<QueryReader, IWICMetadataQueryReader_> {
@@ -2142,7 +2137,7 @@ public:
             UINT cnt = 0;
             HRESULT chr;
             { tt::AppCall app; chr = block_reader->GetCount(&cnt); }
-            if (SUCCEEDED(chr) && wic_meta_count_fits_ram(cnt, sizeof(ItemRef))) {
+            if (SUCCEEDED(chr) && wic_meta_count_ok(cnt, sizeof(ItemRef))) {
                 for (UINT i = 0; i < cnt; i++) {
                     IWICMetadataReader_ *r = nullptr;
                     HRESULT rhr;
@@ -2468,7 +2463,7 @@ public:
             HRESULT chr;
             { tt::AppCall app; chr = r->GetCount(&n); }
             if (SUCCEEDED(chr)) {
-                if (!wic_meta_count_fits_ram(n, sizeof(ItemRef))) {
+                if (!wic_meta_count_ok(n, sizeof(ItemRef))) {
                     st_undo.end(); delete st;
                     en_undo.end(); en->Release();
                     (void)tt_poke(e, (IEnumString_ *)nullptr);
@@ -2721,7 +2716,7 @@ public:
         UINT cnt = 0;
         HRESULT chr;
         { tt::AppCall app; chr = block_writer->GetCount(&cnt); }
-        if (FAILED(chr) || !wic_meta_count_fits_ram(cnt, sizeof(ItemRef))) return nullptr;
+        if (FAILED(chr) || !wic_meta_count_ok(cnt, sizeof(ItemRef))) return nullptr;
         int k = 0;
         for (UINT i = 0; i < cnt; i++) {
             IWICMetadataWriter_ *w = nullptr;
@@ -2743,7 +2738,7 @@ public:
         UINT cnt = 0;
         HRESULT chr;
         { tt::AppCall app; chr = parent->GetCount(&cnt); }
-        if (FAILED(chr) || !wic_meta_count_fits_ram(cnt, sizeof(ItemRef))) return nullptr;
+        if (FAILED(chr) || !wic_meta_count_ok(cnt, sizeof(ItemRef))) return nullptr;
         int k = 0;
         for (UINT i = 0; i < cnt; i++) {
             PROPVARIANT iv = {};
@@ -3700,11 +3695,8 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
     { tt::AppCall app; chr = r->GetCount(&cnt); }
     if (SUCCEEDED(chr)) {
         if (budget && cnt > *budget) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
-        if (!wic_meta_count_fits_ram(cnt, sizeof(ItemRef))) {
+        if (!wic_meta_count_ok(cnt, sizeof(ItemRef))) {
             w_undo.end(); w->Release(); return E_OUTOFMEMORY;
-        }
-        if (cnt > 1024u) {
-            if (!tt::try_alloc_probe((size_t)cnt * sizeof(ItemRef))) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
         }
         struct PvTriple { PROPVARIANT sc, id, val; };
         auto clear_one = [](PROPVARIANT &v) { PROPVARIANT tmp = v; memset(&v, 0, sizeof v); wic_pv_clear(&tmp); };

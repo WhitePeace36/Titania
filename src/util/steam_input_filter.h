@@ -16,6 +16,7 @@
 #pragma once
 #include "titania.h"
 #include "ascii.h"
+#include "guest_probe.h"
 #include "try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -361,10 +362,10 @@ struct tt_si_source {
 
     static bool read_env(void **env, void **version)
     {
-        void *pp;
-        return tt_peb && tt_peek_ptr(tt_peb + PEB_ProcessParameters, &pp) && pp &&
-               tt_peek_ptr(&((RTL_USER_PROCESS_PARAMETERS *)pp)->Environment, env) &&
-               tt_peek_ptr(&((RTL_USER_PROCESS_PARAMETERS *)pp)->EnvironmentVersion, version);
+        void *pp = nullptr;
+        return tt_peb && tt_probe_peek_copy(&pp, tt_peb + PEB_ProcessParameters, sizeof(pp)) && pp &&
+               tt_probe_peek_copy(env, &((RTL_USER_PROCESS_PARAMETERS *)pp)->Environment, sizeof(*env)) &&
+               tt_probe_peek_copy(version, &((RTL_USER_PROCESS_PARAMETERS *)pp)->EnvironmentVersion, sizeof(*version));
     }
     static tt_si_source now()
     {

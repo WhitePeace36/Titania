@@ -534,23 +534,6 @@ static std::shared_ptr<TraceCursorSlot> find_cursor(ULONGLONG h)
     return trace_cursors.find(h);
 }
 
-static bool u16_to_utf8_trybuf(const WCHAR *w, size_t wlen, tt::TryBuf &out)
-{
-    char tmp[1024];
-    size_t pos = 0;
-    while (pos < wlen) {
-        size_t take = std::min<size_t>(256u, wlen - pos);
-        if (pos + take < wlen && w[pos + take - 1] >= 0xD800u && w[pos + take - 1] <= 0xDBFFu) take--;
-        if (!take) take = 1;
-        int got = tt_utf16_to_utf8(w + pos, (int)take, tmp, (int)sizeof(tmp));
-        if (got < 0) return false;
-        if (got > 0 && !out.append(tmp, (size_t)got)) return false;
-        pos += take;
-    }
-    char nul = 0;
-    return out.append(&nul, 1);
-}
-
 static bool open_etl_file_if_present(const WCHAR *path, int *out_fd, uint64_t *out_size)
 {
     *out_fd = -1;
@@ -570,7 +553,7 @@ static bool open_etl_file_if_present(const WCHAR *path, int *out_fd, uint64_t *o
         done += take;
     }
     tt::TryBuf u8;
-    if (!u16_to_utf8_trybuf(reinterpret_cast<const WCHAR *>(wbuf.data()), plen, u8)) return false;
+    if (!tt_u16_to_utf8_trybuf(reinterpret_cast<const WCHAR *>(wbuf.data()), plen, u8)) return false;
     char *upath = tt_win_to_unix(u8.data());
     if (!upath) return false;
     struct stat st{};

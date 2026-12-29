@@ -356,4 +356,24 @@ static inline bool tt_u16_to_utf8_strict(const std::u16string &in, std::string &
     return tt_u16_to_utf8_strict(in.data(), in.size(), out);
 }
 
+/* Surrogate-safe chunked UTF-16 -> UTF-8 encoder into tt::TryBuf (always appends trailing NUL). */
+static inline bool tt_u16_to_utf8_trybuf(const WCHAR *w, size_t wlen, tt::TryBuf &out)
+{
+    if (wlen && !w) return false;
+    char tmp[2048];
+    size_t pos = 0;
+    while (pos < wlen) {
+        size_t rem = wlen - pos;
+        size_t take = rem < 512u ? rem : 512u;
+        if (pos + take < wlen && w[pos + take - 1] >= 0xD800u && w[pos + take - 1] <= 0xDBFFu) take--;
+        if (!take) take = 1;
+        int got = tt_utf16_to_utf8(w + pos, (int)take, tmp, (int)sizeof(tmp));
+        if (got < 0) return false;
+        if (got > 0 && !out.append(tmp, (size_t)got)) return false;
+        pos += take;
+    }
+    char nul = 0;
+    return out.append(&nul, 1);
+}
+
 #endif

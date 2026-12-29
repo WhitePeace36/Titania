@@ -24,6 +24,7 @@
 #include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/k32_alloc.h"
+#include "util/pe_view.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "nt_hook_call.h"
@@ -1537,29 +1538,6 @@ static bool validate_pe_layout_fd(int fd, uint64_t sz, PeLayoutInfo &L, ResBytes
     return true;
 }
 
-static bool pe_rva_to_file64(const ResBytes &nt_hdrs, const PeLayoutInfo &L, uint64_t sz, uint32_t rva, uint64_t *out_off)
-{
-    size_t sec_rel = (size_t)(L.sec_off - L.pe_off);
-    for (uint16_t i = 0; i < L.nsec; i++) {
-        size_t o = sec_rel + (size_t)i * 40u;
-        if (o + 40u > nt_hdrs.size()) return false;
-        uint64_t vsz = rd32(&nt_hdrs[o + 8]);
-        uint64_t va = rd32(&nt_hdrs[o + 12]);
-        uint64_t raw_sz = rd32(&nt_hdrs[o + 16]);
-        uint64_t raw_ptr = rd32(&nt_hdrs[o + 20]);
-        uint64_t span = std::max(raw_sz, vsz);
-        if ((uint64_t)rva >= va && (uint64_t)rva < va + span) {
-            uint64_t delta = (uint64_t)rva - va;
-            if (delta >= raw_sz) return false;
-            uint64_t foff = raw_ptr + delta;
-            if (foff >= sz) return false;
-            *out_off = foff;
-            return true;
-        }
-    }
-    return false;
-}
-
 static bool parse_rsrc_id_fd(int fd, uint64_t rsrc_foff, uint64_t rsrc_sz, uint32_t name_field, ResIdKey &out)
 {
     if (!(name_field & 0x80000000u)) {
@@ -1613,8 +1591,9 @@ static bool parse_existing_rsrc_fd(int fd, uint64_t sz, const ResBytes &nt_hdrs,
     uint32_t rsrc_rva = rd32(&nt_hdrs[dd_rel + 2u * 8u]);
     uint64_t rsrc_sz = rd32(&nt_hdrs[dd_rel + 2u * 8u + 4u]);
     if (!rsrc_rva || !rsrc_sz) return true;
+    const uint8_t *sec_raw = nt_hdrs.data() + (size_t)(L.sec_off - L.pe_off);
     uint64_t rsrc_foff = 0;
-    if (!pe_rva_to_file64(nt_hdrs, L, sz, rsrc_rva, &rsrc_foff)) return true;
+    if (!tt_pe_rva_to_off_raw_sections(sec_raw, L.nsec, sz, rsrc_rva, &rsrc_foff)) return true;
     if (rsrc_sz > sz - rsrc_foff) rsrc_sz = sz - rsrc_foff;
 
     ResBytes te;
@@ -1645,7 +1624,7 @@ static bool parse_existing_rsrc_fd(int fd, uint64_t sz, const ResBytes &nt_hdrs,
                 uint32_t data_rva = rd32(de);
                 uint64_t data_sz = rd32(de + 4u);
                 uint64_t data_foff = 0;
-                if (!pe_rva_to_file64(nt_hdrs, L, sz, data_rva, &data_foff)) continue;
+                if (!tt_pe_rva_to_off_raw_sections(sec_raw, L.nsec, sz, data_rva, &data_foff)) continue;
                 if (data_sz > sz - data_foff || data_sz > SIZE_MAX) continue;
                 ResBytes tmp;
                 if (!tmp.alloc((size_t)data_sz)) return false;
@@ -1669,8 +1648,9 @@ static bool read_mui_resource_fd(int fd, uint64_t sz, ResBytes &mui_out, bool *f
     uint32_t rsrc_rva = rd32(&nt_hdrs[dd_rel + 2u * 8u]);
     uint64_t rsrc_sz = rd32(&nt_hdrs[dd_rel + 2u * 8u + 4u]);
     if (!rsrc_rva || !rsrc_sz) return true;
+    const uint8_t *sec_raw = nt_hdrs.data() + (size_t)(L.sec_off - L.pe_off);
     uint64_t rsrc_foff = 0;
-    if (!pe_rva_to_file64(nt_hdrs, L, sz, rsrc_rva, &rsrc_foff)) return true;
+    if (!tt_pe_rva_to_off_raw_sections(sec_raw, L.nsec, sz, rsrc_rva, &rsrc_foff)) return true;
     if (rsrc_sz > sz - rsrc_foff) rsrc_sz = sz - rsrc_foff;
 
     ResBytes te;
@@ -1702,7 +1682,7 @@ static bool read_mui_resource_fd(int fd, uint64_t sz, ResBytes &mui_out, bool *f
                 uint32_t data_rva = rd32(de);
                 uint64_t data_sz = rd32(de + 4u);
                 uint64_t data_foff = 0;
-                if (!pe_rva_to_file64(nt_hdrs, L, sz, data_rva, &data_foff) || data_sz > sz - data_foff || data_sz > SIZE_MAX) continue;
+                if (!tt_pe_rva_to_off_raw_sections(sec_raw, L.nsec, sz, data_rva, &data_foff) || data_sz > sz - data_foff || data_sz > SIZE_MAX) continue;
                 WORD lang = (WORD)(lname & 0xFFFFu);
                 if (!have_best || lang <= best_lang) {
                     have_best = true;

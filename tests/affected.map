@@ -20730,3 +20730,21 @@ src/p2_web_script_classes.cpp         ^test_h32_comdat_b4_1440\b
 src/dwrite.cpp                        ^test_h32_comdat_b4_1440\b
 src/taskschd.cpp                      ^test_h32_comdat_b4_1440\b
 tests/test_h32_comdat_b4_1440.c       ^test_h32_comdat_b4_1440\b
+
+# test_h32_unify_dup_a_1440: Bug Hunt 32 Code Unification & steam_input_filter COMDAT cleanup
+src/util/steam_input_filter.h         ^test_h32_unify_dup_a_1440\b
+src/util/env_expand.h                 ^test_h32_unify_dup_a_1440\b
+src/util/str_conv.h                   ^test_h32_unify_dup_a_1440\b
+src/util/pe_view.h                    ^test_h32_unify_dup_a_1440\b
+src/kernel32_ext.cpp                  ^test_h32_unify_dup_a_1440\b
+src/shlwapi_misc.cpp                  ^test_h32_unify_dup_a_1440\b
+src/p4_satellites.cpp                 ^test_h32_unify_dup_a_1440\b
+src/p4_tail_w4.cpp                    ^test_h32_unify_dup_a_1440\b
+src/vulkan.cpp                        ^test_h32_unify_dup_a_1440\b
+src/wic_meta.cpp                      ^test_h32_unify_dup_a_1440\b
+src/advapi32_etw_elf_reg.cpp          ^test_h32_unify_dup_a_1440\b
+src/msisip.cpp                        ^test_h32_unify_dup_a_1440\b
+src/advapi32_ext.cpp                  ^test_h32_unify_dup_a_1440\b
+src/kernelbase_p3_ext.cpp             ^test_h32_unify_dup_a_1440\b
+src/taskschd_engine.cpp               ^test_h32_unify_dup_a_1440\b
+tests/test_h32_unify_dup_a_1440.c     ^test_h32_unify_dup_a_1440\b

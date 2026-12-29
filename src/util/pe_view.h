@@ -271,8 +271,10 @@ static inline bool tt_pe_rva_to_off_raw_sections(const uint8_t *sec_raw, uint16_
         uint32_t raw     = tt_pe_rd32(s + 20u);
         uint32_t span    = vsize > rawsize ? vsize : rawsize;
         if (rva >= vaddr && rva - vaddr < span) {
-            uint64_t o = static_cast<uint64_t>(raw) + static_cast<uint64_t>(rva - vaddr);
-            if (o > fsize) return false;
+            uint32_t delta = rva - vaddr;
+            if (delta >= rawsize) return false;
+            uint64_t o = static_cast<uint64_t>(raw) + static_cast<uint64_t>(delta);
+            if (o >= fsize) return false;
             *off_out = o;
             return true;
         }

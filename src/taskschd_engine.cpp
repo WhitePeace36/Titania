@@ -27,6 +27,7 @@
 #include "util/com_slots.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
+#include "util/guid.h"
 #include "util/nosuspend.h"
 #include "util/oleaut_decl.h"
 #include "util/poll_eintr.h"
@@ -477,12 +478,9 @@ int64_t last_tick;
 
 std::string new_guid(void)
 {
-    struct { DWORD d1; WORD d2, d3; BYTE d4[8]; } g;
+    struct { DWORD d1; WORD d2, d3; BYTE d4[8]; } g{};
     fn<LONG (WINAPI *)(void *)>("ole32", "CoCreateGuid")(&g);
-    char b[48];
-    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4],
-             g.d4[5], g.d4[6], g.d4[7]);
-    return b;
+    return tt_guid_format_a(g);
 }
 bool setting(Node *t, const char *leaf, bool def) { bool v = def; if (Node *e = find(t, std::string("Settings/") + leaf)) parse_bool(e->text, &v); return v; }
 Node *load_path(const std::string &path)
@@ -1298,19 +1296,6 @@ void time_to_systime(int64_t t, SYSTEMTIME_ *out)
     out->wMinute = (WORD)tm.tm_min;
     out->wSecond = (WORD)tm.tm_sec;
 }
-bool parse_guid_str(const std::string &s, GUID *g)
-{
-    std::string t = s;
-    if (t.size() >= 2 && t.front() == '{' && t.back() == '}') t = t.substr(1, t.size() - 2);
-    return fn<LONG (WINAPI *)(const char *, GUID *)>("rpcrt4", "UuidFromStringA")(t.c_str(), g) == 0;
-}
-std::string format_guid_braced(const GUID &g)
-{
-    char b[48];
-    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g.d1, g.d2, g.d3,
-             g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-    return b;
-}
 
 /* ---- atsvc (1ff70682-0a51-30e8-076d-740be8cee98b v1.0) ---- */
 struct AtJob {
@@ -1829,7 +1814,7 @@ WINAPI void rpc_SchRpcEnumInstances(RPC_MESSAGE_ *msg)
     if (hr == S_OK) {
         for (const auto &in : instances(filter)) {
             GUID g = {};
-            if (parse_guid_str(in.guid, &g)) guids.push_back(g);
+            if (tt_guid_parse_a(in.guid.data(), in.guid.size(), &g)) guids.push_back(g);
         }
     }
     NdrWriter w;
@@ -1850,7 +1835,7 @@ WINAPI void rpc_SchRpcGetInstanceInfo(RPC_MESSAGE_ *msg)
     GUID want = r.guid();
     if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
 
-    std::string want_s = format_guid_braced(want);
+    std::string want_s = tt_guid_format_a(want);
     bool found = false;
     Instance inst;
     for (const auto &in : instances("")) {
@@ -1885,7 +1870,7 @@ WINAPI void rpc_SchRpcStopInstance(RPC_MESSAGE_ *msg)
     (void)r.u32(); /* flags */
     if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
 
-    std::string rep = request("stopi\t" + format_guid_braced(g), false);
+    std::string rep = request("stopi\t" + tt_guid_format_a(g), false);
     HRESULT hr = S_OK;
     if (rep.empty()) hr = SCHED_E_SERVICE_NOT_RUNNING;
     else if (!rep.compare(0, 4, "err\t")) hr = (HRESULT)strtoul(rep.c_str() + 4, nullptr, 16);
@@ -1943,7 +1928,7 @@ WINAPI void rpc_SchRpcRun(RPC_MESSAGE_ *msg)
     GUID g = {};
     std::string gs;
     HRESULT hr = run_task(path, (LONG)flags, args, &gs);
-    if (hr == S_OK && !gs.empty()) parse_guid_str(gs, &g);
+    if (hr == S_OK && !gs.empty()) tt_guid_parse_a(gs.data(), gs.size(), &g);
     NdrWriter w;
     w.guid(g);
     w.u32((uint32_t)hr);
