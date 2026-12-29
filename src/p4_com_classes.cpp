@@ -49,6 +49,7 @@ static bool p4_peek_len(const char *s, size_t *len) { return tt_peek_len(s, len)
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool p4_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/str_conv.h"
+#include "util/stream_copy.h"
 #include "util/try_alloc.h"
 #include "util/disp_table.h"
 #include "util/com_alloc.h"
@@ -743,24 +744,6 @@ static inline bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
         *fail_hr = E_INVALIDARG;
         return false;
     }
-    return true;
-}
-
-template <typename T>
-static bool try_vec_grow(std::vector<T> &v, size_t need)
-{
-    if (need <= v.capacity()) return true;
-    if (need > v.max_size()) return false;
-    size_t cap = v.capacity();
-    size_t grow = (cap && cap <= v.max_size() / 2 && cap * 2 > need) ? cap * 2 : need;
-    size_t bytes = 0;
-    if (!tt::checked_mul(grow, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes)) {
-        if (grow == need) return false;
-        grow = need;
-        if (!tt::checked_mul(grow, sizeof(T), &bytes) || !tt::try_alloc_probe(bytes))
-            return false;
-    }
-    v.reserve(grow);
     return true;
 }
 
@@ -1898,21 +1881,19 @@ static std::u16string gameux_extract_gdf_guid(const std::u16string &gdf_path)
         HANDLE hg = pLRes(hm, hr);
         const BYTE *p = hg ? (const BYTE *)pLock(hg) : nullptr;
         if (p && sz >= 38) {
-            size_t probe = 0;
-            void *volatile pr = tt::checked_add((size_t)sz, 65u, &probe) ? malloc(probe) : nullptr;
-            if (!pr) { pFree(hm); return {}; }
-            free(pr);
             std::string ascii;
             bool utf16 = (sz >= 2 && ((p[0] == 0xFF && p[1] == 0xFE) || (p[0] == '<' && p[1] == 0)));
             if (utf16) {
                 size_t start = (p[0] == 0xFF && p[1] == 0xFE) ? 2 : 0;
-                ascii.reserve((sz - start) / 2);
+                size_t chars = (sz - start) / 2;
+                if (!tt::try_str_reserve(ascii, chars)) { pFree(hm); return {}; }
                 for (size_t i = start; i + 1 < sz; i += 2) {
                     uint16_t ch = (uint16_t)p[i] | ((uint16_t)p[i + 1] << 8);
                     ascii.push_back(ch < 0x80 ? (char)ch : '?');
                 }
             } else {
-                ascii.assign((const char *)p, sz);
+                if (!tt::try_str_reset_resize(ascii, (size_t)sz)) { pFree(hm); return {}; }
+                memcpy(&ascii[0], p, sz);
             }
             for (char &c : ascii) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
             size_t pos = ascii.find("gameid");
@@ -10139,7 +10120,7 @@ public:
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
-        if (!try_vec_grow(buf_, end_pos)) {
+        if (!tt::try_vec_grow(buf_, end_pos)) {
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
@@ -10315,9 +10296,7 @@ public:
         close_f(h);
         std::vector<uint8_t> data;
         if (raw.size()) {
-            void *volatile pr = malloc(raw.size());
-            if (!pr) return E_OUTOFMEMORY;
-            free(pr);
+            if (!tt::try_vec_grow(data, raw.size())) return E_OUTOFMEMORY;
             const uint8_t *rp = reinterpret_cast<const uint8_t *>(raw.data());
             data.assign(rp, rp + raw.size());
         }
@@ -10456,7 +10435,7 @@ public:
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
-        if (!try_vec_grow(buf_, end_pos)) {
+        if (!tt::try_vec_grow(buf_, end_pos)) {
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
@@ -13058,19 +13037,22 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                 !tt_mem_readable(rgPropIDSets, is_bytes))
                 return E_INVALIDARG;
             struct PropIdSetSnap { GUID guid; std::vector<DWORD> ids; };
-            size_t snap_bytes = 0;
-            if (!tt::checked_mul((size_t)cPropIDSets, sizeof(PropIdSetSnap), &snap_bytes)) return E_OUTOFMEMORY;
-            void *volatile pr_snap = malloc(snap_bytes);
-            if (!pr_snap) return E_OUTOFMEMORY;
-            free(pr_snap);
             auto *snap = new (std::nothrow) std::vector<PropIdSetSnap>();
             if (!snap) return E_OUTOFMEMORY;
             tt::UnwindUndo snap_undo(snap, [](void *q) { delete static_cast<std::vector<PropIdSetSnap> *>(q); });
+            if (!tt::try_vec_grow(*snap, (size_t)cPropIDSets)) {
+                snap_undo.end();
+                delete snap;
+                return E_OUTOFMEMORY;
+            }
             const DBPROPIDSET_ *in_sets = (const DBPROPIDSET_ *)rgPropIDSets;
-            snap->reserve(cPropIDSets);
             for (ULONG s = 0; s < cPropIDSets; s++) {
                 DBPROPIDSET_ in{};
-                memcpy(&in, &in_sets[s], sizeof(in));
+                if (!tt_probe_peek_copy(&in, &in_sets[s], sizeof(in))) {
+                    snap_undo.end();
+                    delete snap;
+                    return E_INVALIDARG;
+                }
                 PropIdSetSnap item{ in.guidPropertySet, {} };
                 if (in.cPropertyIDs > 0) {
                     size_t id_bytes = 0;
@@ -13081,10 +13063,12 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                         delete snap;
                         return E_INVALIDARG;
                     }
-                    void *volatile pr_ids = malloc(id_bytes);
-                    if (!pr_ids) { snap_undo.end(); delete snap; return E_OUTOFMEMORY; }
-                    free(pr_ids);
-                    item.ids.resize(in.cPropertyIDs);
+                    if (!tt::try_vec_grow(item.ids, (size_t)in.cPropertyIDs)) {
+                        snap_undo.end();
+                        delete snap;
+                        return E_OUTOFMEMORY;
+                    }
+                    item.ids.resize((size_t)in.cPropertyIDs);
                     if (!tt_probe_peek_copy(item.ids.data(), in.rgPropertyIDs, id_bytes)) {
                         snap_undo.end();
                         delete snap;
@@ -13465,21 +13449,42 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
         HRESULT WINAPI CreateAccessor(DWORD dwFlags, ULONG_PTR cBindings, const DBBINDING_ rgBindings[],
                                       ULONG_PTR, ULONG_PTR *ph, DWORD rgStatus[]) override
         {
-            if (!ph || !tt_mem_writable(ph, sizeof(ULONG_PTR))) return E_INVALIDARG;
-            *ph = 0;
+            if (!ph || !tt_mem_writable(ph, sizeof(ULONG_PTR)) || !p4_poke(ph, (ULONG_PTR)0)) return E_INVALIDARG;
             size_t bbytes = 0, sbytes = 0;
             if (cBindings > 0 && (!rgBindings || !tt::checked_mul((size_t)cBindings, sizeof(DBBINDING_), &bbytes) || !tt_mem_readable(rgBindings, bbytes)))
                 return E_INVALIDARG;
             if (rgStatus && cBindings > 0 && (!tt::checked_mul((size_t)cBindings, sizeof(DWORD), &sbytes) || !tt_mem_writable(rgStatus, sbytes)))
                 return E_INVALIDARG;
             std::vector<DBBINDING_> copy;
-            if (cBindings > 0) copy.assign(rgBindings, rgBindings + cBindings);
-            if (rgStatus) for (ULONG_PTR i = 0; i < cBindings; i++) rgStatus[i] = 0;
+            if (cBindings > 0) {
+                if (!tt::try_vec_grow(copy, (size_t)cBindings)) return E_OUTOFMEMORY;
+                copy.resize((size_t)cBindings);
+                if (!tt_probe_peek_copy(copy.data(), rgBindings, bbytes)) return E_INVALIDARG;
+            }
+            if (rgStatus && sbytes > 0 && !p4_poke_zero(rgStatus, sbytes)) return E_INVALIDARG;
             ULONG_PTR h = (ULONG_PTR)__atomic_fetch_add(&next_h_, 1, __ATOMIC_RELAXED);
             pthread_mutex_lock(&mu_);
+            size_t need_bytes = 128u;
+            if (accs_.size() + 1u >= accs_.bucket_count()) {
+                size_t bc = std::max<size_t>(accs_.bucket_count(), 16u);
+                size_t bsz = 0;
+                if (!tt::checked_mul(bc, 3u * sizeof(void *), &bsz) || !tt::checked_add(bsz, (size_t)128u, &need_bytes)) {
+                    pthread_mutex_unlock(&mu_);
+                    return E_OUTOFMEMORY;
+                }
+            }
+            if (!tt::try_alloc_probe(need_bytes)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
             accs_[h] = AccEntry{ dwFlags, std::move(copy), 1 };
             pthread_mutex_unlock(&mu_);
-            *ph = h;
+            if (!p4_poke(ph, h)) {
+                pthread_mutex_lock(&mu_);
+                accs_.erase(h);
+                pthread_mutex_unlock(&mu_);
+                return E_INVALIDARG;
+            }
             return S_OK;
         }
         HRESULT WINAPI GetBindings(ULONG_PTR h, DWORD *pdwFlags, ULONG_PTR *pcBindings, DBBINDING_ **prgBindings) override
@@ -14635,13 +14640,11 @@ public:
         if (!pmt || !tt_mem_readable(pmt, sizeof(DMO_MEDIA_TYPE_))) return E_POINTER;
         StoredType st;
         st.set = true;
-        memcpy(&st.mt, pmt, sizeof(st.mt));
+        if (!tt_probe_peek_copy(&st.mt, pmt, sizeof(st.mt))) return E_POINTER;
         if (st.mt.cbFormat > 0) {
             if (!st.mt.pbFormat) return E_INVALIDARG;
-            void *volatile pr = malloc(st.mt.cbFormat);
-            if (!pr) return E_OUTOFMEMORY;
-            free(pr);
-            st.fmt.resize(st.mt.cbFormat);
+            if (!tt::try_vec_grow(st.fmt, (size_t)st.mt.cbFormat)) return E_OUTOFMEMORY;
+            st.fmt.resize((size_t)st.mt.cbFormat);
             if (!tt_probe_peek_copy(st.fmt.data(), st.mt.pbFormat, st.mt.cbFormat)) return E_INVALIDARG;
         }
         if (!(flags & 0x1u /* DMO_SET_TYPEF_TEST_ONLY */)) {
@@ -14659,16 +14662,14 @@ public:
         if (!pmt || !tt_mem_readable(pmt, sizeof(DMO_MEDIA_TYPE_))) return E_POINTER;
         StoredType st;
         st.set = true;
-        memcpy(&st.mt, pmt, sizeof(st.mt));
+        if (!tt_probe_peek_copy(&st.mt, pmt, sizeof(st.mt))) return E_POINTER;
         AecWfx_ w = {};
         if (has_prop_store_ && !valid_aec_dmo_mt(&st.mt, &w))
             return (flags & 0x1u) ? S_FALSE : (HRESULT)0x80040205; /* DMO_E_TYPE_NOT_ACCEPTED */
         if (st.mt.cbFormat > 0) {
             if (!st.mt.pbFormat) return E_INVALIDARG;
-            void *volatile pr = malloc(st.mt.cbFormat);
-            if (!pr) return E_OUTOFMEMORY;
-            free(pr);
-            st.fmt.resize(st.mt.cbFormat);
+            if (!tt::try_vec_grow(st.fmt, (size_t)st.mt.cbFormat)) return E_OUTOFMEMORY;
+            st.fmt.resize((size_t)st.mt.cbFormat);
             if (!tt_probe_peek_copy(st.fmt.data(), st.mt.pbFormat, st.mt.cbFormat)) return E_INVALIDARG;
         }
         if (!(flags & 0x1u)) {
@@ -14784,10 +14785,8 @@ public:
         if (cb > 0 && !ptr) return E_INVALIDARG;
         std::vector<uint8_t> tmp;
         if (cb > 0) {
-            void *volatile pr = malloc(cb);
-            if (!pr) return E_OUTOFMEMORY;
-            free(pr);
-            tmp.resize(cb);
+            if (!tt::try_vec_grow(tmp, (size_t)cb)) return E_OUTOFMEMORY;
+            tmp.resize((size_t)cb);
             if (!tt_probe_peek_copy(tmp.data(), ptr, cb)) return E_INVALIDARG;
         }
         pthread_mutex_lock(&mu_);
@@ -16800,16 +16799,15 @@ public:
         }
         std::vector<uint8_t> data;
         if (cb > 0) {
-            void *volatile pr = malloc(cb);
-            if (!pr) return E_OUTOFMEMORY;
-            free(pr);
-            data.resize(cb);
+            if (!tt::try_vec_grow(data, (size_t)cb)) return E_OUTOFMEMORY;
+            data.resize((size_t)cb);
             if (!tt_probe_peek_copy(data.data(), p, cb)) return E_INVALIDARG;
         }
         pthread_mutex_lock(&nd->mu);
         for (auto &v : nd->vals) {
             if (ascii_ieq(v.name, k)) { v.kind = 0; v.bin = std::move(data); pthread_mutex_unlock(&nd->mu); return S_OK; }
         }
+        if (!tt::try_vec_grow(nd->vals, nd->vals.size() + 1u)) { pthread_mutex_unlock(&nd->mu); return E_OUTOFMEMORY; }
         SpDataKeyNode::Val nv; nv.name = std::move(k); nv.kind = 0; nv.bin = std::move(data);
         nd->vals.push_back(std::move(nv));
         pthread_mutex_unlock(&nd->mu);
@@ -17530,12 +17528,10 @@ public:
         auto *ctx = new (std::nothrow) AddCtx();
         if (!ctx) return E_OUTOFMEMORY;
         tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<AddCtx *>(p); });
-        void *volatile pr_raw = malloc(bytes);
-        if (!pr_raw) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
-        free(pr_raw);
-        ctx->raw_ptrs.resize(cTokens);
+        if (!tt::try_vec_grow(ctx->raw_ptrs, (size_t)cTokens)) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
+        ctx->raw_ptrs.resize((size_t)cTokens);
         if (!tt_probe_peek_copy(ctx->raw_ptrs.data(), pToken, bytes)) { ctx_undo.end(); delete ctx; return E_INVALIDARG; }
-        ctx->add.reserve(std::min<size_t>(cTokens, 256u));
+        if (!tt::try_vec_grow(ctx->add, std::min<size_t>((size_t)cTokens, 256u))) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
         for (ULONG i = 0; i < cTokens; i++) {
             ISpObjectToken_ *tok = ctx->raw_ptrs[i];
             if (!tok || !(has_req ? tt_probe_com_slots(tok, {24}) : tt_probe_com_slots(tok, {}))) {
@@ -17551,13 +17547,13 @@ public:
             }
             { tt::AppCall app; tok->AddRef(); }
             ComBox<ISpObjectToken_> box = adopt_com(tok);
-            if (!box) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
+            if (!box || !tt::try_vec_grow(ctx->add, ctx->add.size() + 1u)) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
             ctx->add.push_back(std::move(box));
         }
         pthread_mutex_lock(&mu_);
         size_t new_cnt = 0;
         if (!tt::checked_add(tokens_.size(), ctx->add.size(), &new_cnt) ||
-            !try_vec_grow(tokens_, new_cnt)) {
+            !tt::try_vec_grow(tokens_, new_cnt)) {
             pthread_mutex_unlock(&mu_);
             ctx_undo.end();
             delete ctx;
@@ -18837,9 +18833,8 @@ static bool read_wfx_blob(const WAVEFORMATEX_ *w, std::vector<uint8_t> *out)
     if (!w || !out || !tt_probe_peek_copy(&hdr, w, sizeof(hdr))) return false;
     size_t total = 0;
     if (!tt::checked_add(sizeof(WAVEFORMATEX_), (size_t)hdr.cbSize, &total)) return false;
-    void *volatile pr = malloc(total);
-    if (!pr) return false;
-    free(pr);
+    out->clear();
+    if (!tt::try_vec_grow(*out, total)) return false;
     out->resize(total);
     if (!tt_probe_peek_copy(out->data(), w, total)) { out->clear(); return false; }
     memcpy(out->data(), &hdr, sizeof(hdr));
@@ -18999,7 +18994,10 @@ public:
         if (pos_ < data_.size()) {
             size_t avail = data_.size() - pos_;
             got = (ULONG)std::min(avail, (size_t)cb);
-            if (got > 0) tmp.assign(data_.begin() + (ptrdiff_t)pos_, data_.begin() + (ptrdiff_t)(pos_ + got));
+            if (got > 0) {
+                if (!tt::try_vec_grow(tmp, got)) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+                tmp.assign(data_.begin() + (ptrdiff_t)pos_, data_.begin() + (ptrdiff_t)(pos_ + got));
+            }
             pos_ += got;
         }
         pthread_mutex_unlock(&mu_);
@@ -19034,7 +19032,7 @@ public:
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
-        if (!try_vec_grow(data_, end_pos)) {
+        if (!tt::try_vec_grow(data_, end_pos)) {
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
@@ -19091,7 +19089,7 @@ public:
         if (sz > SIZE_MAX) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
-        if (!try_vec_grow(data_, (size_t)sz)) {
+        if (!tt::try_vec_grow(data_, (size_t)sz)) {
             pthread_mutex_unlock(&mu_);
             return E_OUTOFMEMORY;
         }
@@ -19108,13 +19106,16 @@ public:
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
         ComBox<IStream_> to;
+        bool same_self = false;
         {
             auto dst_sp = SpStreamObj::acquire(dst);
             if (!dst_sp && dst && tt_mem_readable(dst, sizeof(void *))) {
                 void *dst_vtbl = nullptr;
-                memcpy(&dst_vtbl, dst, sizeof(void *));
-                if (dst_vtbl == *(void **)static_cast<IStream_ *>(this)) return E_INVALIDARG;
+                if (tt_probe_peek_copy(&dst_vtbl, dst, sizeof(void *)) &&
+                    dst_vtbl == *(void **)static_cast<IStream_ *>(this))
+                    return E_INVALIDARG;
             }
+            if (dst_sp && dst_sp.get() == this) same_self = true;
             if (dst_sp && bs && bs->ptr) {
                 if (dst_sp->snap_open_stream(&to) >= 0 && to && to->ptr) dst = to->ptr;
             }
@@ -19128,25 +19129,48 @@ public:
             return bs_pin.ptr()->CopyTo(dst, cb, r, w);
         }
         if (!dst || !tt_probe_com_slots(dst, {4})) return E_INVALIDARG;
-        GuestBuf chunk_g;
-        size_t take = 0;
-        pthread_mutex_lock(&mu_);
-        if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
-        size_t avail = pos_ < data_.size() ? data_.size() - pos_ : 0;
-        take = (size_t)std::min<ULONGLONG>(cb, (ULONGLONG)avail);
-        if (take > 0) {
-            void *p = chunk_g.alloc(take, false);
-            if (!p) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
-            memcpy(p, data_.data() + pos_, take);
-            pos_ += take;
+        if (same_self) {
+            uint64_t r64 = 0, w64 = 0;
+            HRESULT hr = tt_copy_in_stream<IStream_>(this, this, cb, &r64, &w64);
+            if (r && !tt_probe_poke_copy(r, &r64, sizeof(r64))) return STG_E_INVALIDPOINTER_;
+            if (w && !tt_probe_poke_copy(w, &w64, sizeof(w64))) return STG_E_INVALIDPOINTER_;
+            return hr;
         }
-        pthread_mutex_unlock(&mu_);
-        ULONG wr = 0;
+        static constexpr size_t kChunk = 65536u;
+        GuestBuf chunk_g;
+        ULONGLONG total_r = 0, total_w = 0;
         HRESULT hr = S_OK;
-        if (take > 0) { tt::AppCall app; hr = dst->Write(chunk_g.data(), (ULONG)take, &wr); }
-        ULONGLONG r64 = (ULONGLONG)take, w64 = (ULONGLONG)wr;
-        if (r && !tt_probe_poke_copy(r, &r64, sizeof(r64))) return STG_E_INVALIDPOINTER_;
-        if (w && !tt_probe_poke_copy(w, &w64, sizeof(w64))) return STG_E_INVALIDPOINTER_;
+        if (cb > 0) {
+            size_t buf_sz = (size_t)std::min<ULONGLONG>(cb, (ULONGLONG)kChunk);
+            if (!chunk_g.alloc(buf_sz, false)) return E_OUTOFMEMORY;
+            while (total_r < cb) {
+                size_t want = (size_t)std::min<ULONGLONG>(cb - total_r, (ULONGLONG)buf_sz);
+                size_t take = 0;
+                pthread_mutex_lock(&mu_);
+                if (state_ != State::Open) {
+                    State s = state_;
+                    pthread_mutex_unlock(&mu_);
+                    hr = (s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_);
+                    if (total_r == 0) return hr;
+                    break;
+                }
+                if (pos_ < data_.size()) {
+                    take = std::min(want, data_.size() - pos_);
+                    memcpy(chunk_g.data(), data_.data() + pos_, take);
+                    pos_ += take;
+                }
+                pthread_mutex_unlock(&mu_);
+                if (take == 0) break;
+                total_r += (ULONGLONG)take;
+                if (!tt_probe_com_slots(dst, {4})) { hr = E_INVALIDARG; break; }
+                ULONG wr = 0;
+                { tt::AppCall app; hr = dst->Write(chunk_g.data(), (ULONG)take, &wr); }
+                total_w += (ULONGLONG)wr;
+                if (hr < 0 || wr < (ULONG)take) break;
+            }
+        }
+        if (r && !tt_probe_poke_copy(r, &total_r, sizeof(total_r))) return STG_E_INVALIDPOINTER_;
+        if (w && !tt_probe_poke_copy(w, &total_w, sizeof(total_w))) return STG_E_INVALIDPOINTER_;
         return hr;
     }
     HRESULT WINAPI Commit(DWORD fl) override

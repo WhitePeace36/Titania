@@ -59,48 +59,26 @@ static HRESULT copy_ascii(const char *s, UINT cch, WCHAR *out, UINT *actual)
 /* ===================================================================== property bags */
 static_assert(sizeof(VARIANT_) == sizeof(VARIANT));
 namespace {
-struct SelfPin {
-    tt::IUnknown *u;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
-        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
-    { if (u) u->AddRef(); }
-    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-template <class Derived, class I> class PinCom : public I {
-    LONG refs_ = 1;
-public:
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete static_cast<Derived *>(this);
-        return (ULONG)r;
-    }
-    bool try_addref()
-    {
-        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
-        while (r > 0) {
-            if (__atomic_compare_exchange_n(&refs_, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return true;
-        }
-        return false;
-    }
+using SelfPin = tt::SelfPin<tt::IUnknown>;
+template <class Derived, class I> class PinCom : public tt::Com<Derived, I> {
 protected:
     HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        void *zero = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_probe_poke_copy(out, &zero, sizeof(zero)))
+            return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         GUID g{};
         if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
         bool match = g == IID_IUnknown;
         for (const GUID *x : iids) match = match || g == *x;
         if (!match) return E_NOINTERFACE;
-        AddRef();
-        *out = static_cast<I *>(this);
+        this->AddRef();
+        void *res = static_cast<I *>(this);
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
+            this->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -2172,7 +2150,7 @@ public:
     WICDdsParameters dds_params = { 1, 1, 1, 1, 1, 77 /* DXGI_FORMAT_BC3_UNORM */, 1 /* WICDdsTexture2D */, 0 /* WICDdsAlphaModeUnknown */ };
     bool dds_bad_init = false;
     Encoder(const wic_codec *c, const EncKind *k) : codec(c), kind(k) {}
-    ~Encoder() { if (stream) { tt::AppCall app; stream->Release(); } }
+    ~Encoder() { tt::com_release_safe(stream); }
     bool is_dds() const { return *codec->container == GUID_ContainerFormatDds; }
     static bool dds_valid_params(const WICDdsParameters &p, uint64_t *out_total_bytes = nullptr)
     {
@@ -3625,13 +3603,16 @@ static FrameEncode *wic_frame_encode_try_pin(IWICBitmapFrameEncode_ *iface)
 HRESULT wic_frame_encode_write_source_proxy(IWICBitmapFrameEncode_ *iface, IWICBitmapSource_ *s, WICRect *prc)
 {
     if (!tt_probe_com_iface(iface, 12, true)) return E_INVALIDARG;
-    if (!prc || (prc->Width > 0 && prc->Height > 0)) { tt::AppCall app; return iface->WriteSource(s, prc); }
+    WICRect rc = {};
+    if (prc && !tt_peek_copy(&rc, prc, sizeof rc)) return E_INVALIDARG;
+    if (!prc || (rc.Width > 0 && rc.Height > 0)) { tt::AppCall app; return iface->WriteSource(s, prc); }
     if (FrameEncode *fe = wic_frame_encode_try_pin(iface)) {
+        tt::UnwindUndo fe_undo(fe, [](void *p) { if (p) static_cast<FrameEncode *>(p)->Release(); });
         HRESULT hr = S_OK;
         if (!fe->f->w) {
-            if (prc->Width < 0) {
+            if (rc.Width < 0) {
                 hr = WIC_E_OVERFLOW;
-            } else if (prc->Height < 0) {
+            } else if (rc.Height < 0) {
                 hr = fe->WriteSource(s, nullptr);
                 if (SUCCEEDED(hr)) fe->f->unexpected_size = true;
             } else {
@@ -3640,6 +3621,7 @@ HRESULT wic_frame_encode_write_source_proxy(IWICBitmapFrameEncode_ *iface, IWICB
         } else {
             hr = fe->WriteSource(s, nullptr);
         }
+        fe_undo.end();
         fe->Release();
         return hr;
     }
@@ -3694,11 +3676,11 @@ public:
     virtual const GUID &clsid() const = 0;
     virtual DWORD type() const = 0;
     virtual const char *name() const = 0;
-    HRESULT WINAPI GetComponentType(DWORD *t) override { if (!t) return E_INVALIDARG; *t = type(); return S_OK; }
-    HRESULT WINAPI GetCLSID(GUID *g) override { if (!g) return E_INVALIDARG; *g = clsid(); return S_OK; }
-    HRESULT WINAPI GetSigningStatus(DWORD *s) override { if (!s) return E_INVALIDARG; *s = 1; return S_OK; }
+    HRESULT WINAPI GetComponentType(DWORD *t) override { DWORD v = type(); return (t && tt_mem_writable(t, sizeof(*t)) && tt_probe_poke_copy(t, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetCLSID(GUID *g) override { GUID v = clsid(); return (g && tt_mem_writable(g, sizeof(*g)) && tt_probe_poke_copy(g, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetSigningStatus(DWORD *s) override { DWORD v = 1; return (s && tt_mem_writable(s, sizeof(*s)) && tt_probe_poke_copy(s, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetAuthor(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii("Microsoft", cch, s, a); }
-    HRESULT WINAPI GetVendorGUID(GUID *g) override { if (!g) return E_INVALIDARG; *g = GUID_VendorMicrosoft; return S_OK; }
+    HRESULT WINAPI GetVendorGUID(GUID *g) override { GUID v = GUID_VendorMicrosoft; return (g && tt_mem_writable(g, sizeof(*g)) && tt_probe_poke_copy(g, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetVersion(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii("1.0.0.0", cch, s, a); }
     HRESULT WINAPI GetSpecVersion(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii("1.0.0.0", cch, s, a); }
     HRESULT WINAPI GetFriendlyName(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii(name(), cch, s, a); }
@@ -3711,28 +3693,34 @@ public:
     const GUID &clsid() const override { return *pf->guid; }
     DWORD type() const override { return WICPixelFormat; }
     const char *name() const override { return pf->name; }
-    HRESULT WINAPI GetVersion(UINT cch, WCHAR *s, UINT *a) override { if (!a) return E_INVALIDARG; if (cch && !s) return E_INVALIDARG; *a = 0; return S_OK; }
-    HRESULT WINAPI GetSpecVersion(UINT cch, WCHAR *s, UINT *a) override { if (!a) return E_INVALIDARG; if (cch && !s) return E_INVALIDARG; *a = 0; return S_OK; }
+    HRESULT WINAPI GetVersion(UINT cch, WCHAR *s, UINT *a) override { UINT z = 0; if (!a || (cch && !s) || !tt_mem_writable(a, sizeof(*a)) || !tt_probe_poke_copy(a, &z, sizeof(z))) return E_INVALIDARG; return S_OK; }
+    HRESULT WINAPI GetSpecVersion(UINT cch, WCHAR *s, UINT *a) override { UINT z = 0; if (!a || (cch && !s) || !tt_mem_writable(a, sizeof(*a)) || !tt_probe_poke_copy(a, &z, sizeof(z))) return E_INVALIDARG; return S_OK; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICPixelFormatInfo, &IID_IWICPixelFormatInfo2 }); }
-    HRESULT WINAPI GetFormatGUID(GUID *g) override { if (!g) return E_INVALIDARG; *g = *pf->guid; return S_OK; }
+    HRESULT WINAPI GetFormatGUID(GUID *g) override { GUID v = *pf->guid; return (g && tt_mem_writable(g, sizeof(*g)) && tt_probe_poke_copy(g, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetColorContext(IWICColorContext_ **c) override
     {
-        if (!c) return E_INVALIDARG;
-        HRESULT hr = wic_create_color_context(c);
+        if (!tt_probe_out_ptr((void **)c)) return E_INVALIDARG;
+        IWICColorContext_ *cc = nullptr;
+        HRESULT hr = wic_create_color_context(&cc);
         if (FAILED(hr)) return hr;
-        (*c)->InitializeFromExifColorSpace(1);   /* sRGB */
+        cc->InitializeFromExifColorSpace(1);   /* sRGB */
+        if (!tt_probe_poke_copy(c, &cc, sizeof(cc))) {
+            cc->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
-    HRESULT WINAPI GetBitsPerPixel(UINT *b) override { if (!b) return E_INVALIDARG; *b = pf->bpp; return S_OK; }
-    HRESULT WINAPI GetChannelCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = pf->channels; return S_OK; }
+    HRESULT WINAPI GetBitsPerPixel(UINT *b) override { UINT v = pf->bpp; return (b && tt_mem_writable(b, sizeof(*b)) && tt_probe_poke_copy(b, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetChannelCount(UINT *n) override { UINT v = pf->channels; return (n && tt_mem_writable(n, sizeof(*n)) && tt_probe_poke_copy(n, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetChannelMask(UINT ch, UINT cb, BYTE *mask, UINT *actual) override
     {
-        if (!actual || ch >= pf->channels) return E_INVALIDARG;
+        if (!actual || ch >= pf->channels || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
         UINT len = (pf->bpp + 7) / 8;
-        *actual = len;
+        if (!tt_probe_poke_copy(actual, &len, sizeof(len))) return E_INVALIDARG;
         if (!mask) return S_OK;
-        if (cb < len) return E_INVALIDARG;
-        memset(mask, 0, len);
+        if (cb < len || !tt_mem_writable(mask, len)) return E_INVALIDARG;
+        BYTE local_mask[32] = {};
+        if (len > sizeof(local_mask)) return E_INVALIDARG;
         UINT lo, bits;
         switch (pf->id) {
         case PFI_555: case PFI_5551: lo = ch * 5; bits = ch == 3 ? 1 : 5; break;
@@ -3742,11 +3730,12 @@ public:
             bits = pf->bpp % pf->channels == 0 ? pf->bpp / pf->channels : pf->bpp / (pf->channels + 1);
             lo = ch * bits;
         }
-        for (UINT b = lo; b < lo + bits && b / 8 < len; b++) mask[b / 8] |= (BYTE)(1u << (b % 8));
+        for (UINT b = lo; b < lo + bits && b / 8 < len; b++) local_mask[b / 8] |= (BYTE)(1u << (b % 8));
+        if (!tt_probe_poke_copy(mask, local_mask, len)) return E_INVALIDARG;
         return S_OK;
     }
-    HRESULT WINAPI SupportsTransparency(BOOL *r) override { if (!r) return E_INVALIDARG; *r = (pf->flags & PF_ALPHA) != 0; return S_OK; }
-    HRESULT WINAPI GetNumericRepresentation(DWORD *r) override { if (!r) return E_INVALIDARG; *r = pf->num; return S_OK; }
+    HRESULT WINAPI SupportsTransparency(BOOL *r) override { BOOL v = (pf->flags & PF_ALPHA) != 0; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetNumericRepresentation(DWORD *r) override { DWORD v = pf->num; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
 };
 
 template <class D, class I> class CodecInfoBase : public InfoBase<D, I> {
@@ -3756,39 +3745,46 @@ public:
     const GUID &clsid() const override { return *c->clsid; }
     DWORD type() const override { return c->encoder ? WICEncoder : WICDecoder; }
     const char *name() const override { return c->name; }
-    HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = *c->container; return S_OK; }
+    HRESULT WINAPI GetContainerFormat(GUID *g) override { GUID v = *c->container; return (g && tt_mem_writable(g, sizeof(*g)) && tt_probe_poke_copy(g, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetPixelFormats(UINT count, GUID *fmts, UINT *actual) override
     {
-        if (!actual || (count && !fmts)) return E_INVALIDARG;
+        if (!actual || (count && !fmts) || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
         UINT n = 0; while (c->formats[n]) n++;
-        if (!fmts) { *actual = n; return S_OK; }
+        if (!fmts) return tt_probe_poke_copy(actual, &n, sizeof(n)) ? S_OK : E_INVALIDARG;
         UINT k = std::min(count, n);
-        for (UINT i = 0; i < k; i++) fmts[i] = *c->formats[i];
-        *actual = k;
-        return S_OK;
+        size_t bytes = 0;
+        if (k && (!tt::checked_mul((size_t)k, sizeof(GUID), &bytes) || !tt_mem_writable(fmts, bytes))) return E_INVALIDARG;
+        for (UINT i = 0; i < k; i++)
+            if (!tt_probe_poke_copy(&fmts[i], c->formats[i], sizeof(GUID))) return E_INVALIDARG;
+        return tt_probe_poke_copy(actual, &k, sizeof(k)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetColorManagementVersion(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii("1.0.0.0", cch, s, a); }
     HRESULT WINAPI GetDeviceManufacturer(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii("", cch, s, a); }
     HRESULT WINAPI GetDeviceModels(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii("", cch, s, a); }
     HRESULT WINAPI GetMimeTypes(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii(c->mime, cch, s, a); }
     HRESULT WINAPI GetFileExtensions(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii(c->exts, cch, s, a); }
-    HRESULT WINAPI DoesSupportAnimation(BOOL *r) override { if (!r) return E_INVALIDARG; *r = c->animation; return S_OK; }
-    HRESULT WINAPI DoesSupportChromaKey(BOOL *r) override { if (!r) return E_INVALIDARG; *r = *c->container == GUID_ContainerFormatGif || *c->container == GUID_ContainerFormatPng; return S_OK; }
-    HRESULT WINAPI DoesSupportLossless(BOOL *r) override { if (!r) return E_INVALIDARG; *r = c->lossless; return S_OK; }
-    HRESULT WINAPI DoesSupportMultiframe(BOOL *r) override { if (!r) return E_INVALIDARG; *r = c->multiframe; return S_OK; }
+    HRESULT WINAPI DoesSupportAnimation(BOOL *r) override { BOOL v = c->animation; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI DoesSupportChromaKey(BOOL *r) override { BOOL v = *c->container == GUID_ContainerFormatGif || *c->container == GUID_ContainerFormatPng; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI DoesSupportLossless(BOOL *r) override { BOOL v = c->lossless; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI DoesSupportMultiframe(BOOL *r) override { BOOL v = c->multiframe; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI MatchesMimeType(const WCHAR *mime, BOOL *r) override
     {
-        if (!mime || !r) return E_INVALIDARG;
-        *r = FALSE;
+        if (!mime || !r || !tt_mem_writable(r, sizeof(*r))) return E_INVALIDARG;
+        std::u16string mstr;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(mime, mstr, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        BOOL matched = FALSE;
         const char *m = c->mime;
         while (*m) {
             const char *e = strchr(m, ','); size_t l = e ? (size_t)(e - m) : strlen(m);
-            size_t k = 0;
-            while (k < l && mime[k] && tt_downcase16_hot(mime[k]) == tt_downcase16_hot((WCHAR)(unsigned char)m[k])) k++;
-            if (k == l && !mime[k]) { *r = TRUE; break; }
+            if (l == mstr.size()) {
+                size_t k = 0;
+                while (k < l && tt_downcase16_hot((WCHAR)mstr[k]) == tt_downcase16_hot((WCHAR)(unsigned char)m[k])) k++;
+                if (k == l) { matched = TRUE; break; }
+            }
             m += l; if (*m == ',') m++;
         }
-        return S_OK;
+        return tt_probe_poke_copy(r, &matched, sizeof(matched)) ? S_OK : E_INVALIDARG;
     }
 };
 
@@ -3798,19 +3794,24 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICBitmapCodecInfo, &IID_IWICBitmapDecoderInfo }); }
     HRESULT WINAPI GetPatterns(UINT size, WICBitmapPattern *p, UINT *count, UINT *actual) override
     {
-        if (!count || !actual) return E_INVALIDARG;
+        if (!count || !actual || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
         UINT total = c->npatterns * sizeof(WICBitmapPattern);
         for (UINT i = 0; i < c->npatterns; i++) total += 2 * c->patterns[i].len;
-        *count = c->npatterns; *actual = total;
+        if (!tt_probe_poke_copy(count, &c->npatterns, sizeof(UINT)) || !tt_probe_poke_copy(actual, &total, sizeof(total))) return E_INVALIDARG;
         if (!p) return S_OK;
         if (size < total) return WINCODEC_ERR_INSUFFICIENTBUFFER;
-        BYTE *extra = (BYTE *)(p + c->npatterns);
+        if (!tt_mem_writable(p, total)) return E_INVALIDARG;
+        tt::TryBuf stage;
+        if (!stage.resize(total)) return E_OUTOFMEMORY;
+        auto *sp = reinterpret_cast<WICBitmapPattern *>(stage.bytes());
+        BYTE *extra_off = reinterpret_cast<BYTE *>(p + c->npatterns);
+        BYTE *extra_st = stage.bytes() + c->npatterns * sizeof(WICBitmapPattern);
         for (UINT i = 0; i < c->npatterns; i++) {
-            p[i].Position = 0; p[i].Length = c->patterns[i].len; p[i].EndOfStream = FALSE;
-            p[i].Pattern = extra; memcpy(extra, c->patterns[i].bytes, c->patterns[i].len); extra += c->patterns[i].len;
-            p[i].Mask = extra; memset(extra, 0xff, c->patterns[i].len); extra += c->patterns[i].len;
+            sp[i].Position = 0; sp[i].Length = c->patterns[i].len; sp[i].EndOfStream = FALSE;
+            sp[i].Pattern = extra_off; memcpy(extra_st, c->patterns[i].bytes, c->patterns[i].len); extra_off += c->patterns[i].len; extra_st += c->patterns[i].len;
+            sp[i].Mask = extra_off; memset(extra_st, 0xff, c->patterns[i].len); extra_off += c->patterns[i].len; extra_st += c->patterns[i].len;
         }
-        return S_OK;
+        return tt_probe_poke_copy(p, stage.bytes(), total) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI MatchesPattern(IStream_ *s, BOOL *r) override
     {
@@ -3843,15 +3844,18 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICFormatConverterInfo }); }
     HRESULT WINAPI GetPixelFormats(UINT count, GUID *fmts, UINT *actual) override
     {
-        if (!actual || (count && !fmts)) return E_INVALIDARG;
+        if (!actual || (count && !fmts) || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
         size_t n; const wic_pf *l = wic_pf_list(&n);
         UINT k = 0, copied = 0;
         for (size_t i = 0; i < n; i++) if (l[i].flags & PF_CONVERT) {
-            if (fmts && copied < count) fmts[copied++] = *l[i].guid;
+            if (fmts && copied < count) {
+                if (!tt_probe_poke_copy(&fmts[copied], l[i].guid, sizeof(GUID))) return E_INVALIDARG;
+                copied++;
+            }
             k++;
         }
-        *actual = fmts ? copied : k;
-        return S_OK;
+        UINT out_n = fmts ? copied : k;
+        return tt_probe_poke_copy(actual, &out_n, sizeof(out_n)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI CreateInstance(IWICFormatConverter_ **c) override { return wic_create_converter(c); }
 };
@@ -3866,11 +3870,10 @@ static std::vector<std::pair<GUID, IWICComponentInfo_ *>> &ci_cache()
 
 HRESULT wic_create_component_info(const GUID &clsid, IWICComponentInfo_ **out)
 {
-    if (!out) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_INVALIDARG;
     GUID key = clsid;
     if (key == CLSID_WICPngDecoder1 || key == CLSID_WICPngDecoder2) key = CLSID_WICPngDecoder;
-    IWICComponentInfo_ *hit = nullptr;
+    IWICComponentInfo_ *hit = nullptr, *drop = nullptr;
     {
         tt::ScopedLock l(g_ci_cache_lock);
         for (auto &e : ci_cache())
@@ -3899,12 +3902,23 @@ HRESULT wic_create_component_info(const GUID &clsid, IWICComponentInfo_ **out)
                 if (FAILED(hr)) return hr;
             }
             if (!fresh) return WINCODEC_ERR_COMPONENTNOTFOUND;
-            ci_cache().push_back({ key, fresh });   /* cache owns 1 ref so singleton identity persists */
-            hit = fresh;
+            if (!tt::try_vec_grow(ci_cache(), ci_cache().size() + 1u)) {
+                drop = fresh;
+            } else {
+                ci_cache().push_back({ key, fresh });   /* cache owns 1 ref so singleton identity persists */
+                hit = fresh;
+            }
         }
     }
+    if (drop) {
+        drop->Release();
+        return E_OUTOFMEMORY;
+    }
     hit->AddRef();
-    *out = hit;
+    if (!tt_probe_poke_copy(out, &hit, sizeof(hit))) {
+        hit->Release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -3935,12 +3949,14 @@ IStream_ *wic_decoder_backing_stream(IWICBitmapDecoder_ *d)
 {
     Decoder *dec = wic_decoder_try_pin(d);
     if (!dec) return nullptr;
+    tt::UnwindUndo dec_undo(dec, [](void *p) { if (p) static_cast<Decoder *>(p)->Release(); });
     IStream_ *s = nullptr;
     {
         tt::ScopedLock l(dec->lock);
         if (dec->init) s = dec->stream;
     }
-    if (s) { tt::AppCall app; s->AddRef(); }
+    if (s && !tt::com_addref_safe(s)) s = nullptr;
+    dec_undo.end();
     dec->Release();
     return s;
 }
@@ -3957,12 +3973,14 @@ IStream_ *wic_frame_backing_stream(IWICBitmapFrameDecode_ *f)
         }
     }
     if (!dec) return nullptr;
+    tt::UnwindUndo dec_undo(dec, [](void *p) { if (p) static_cast<Decoder *>(p)->Release(); });
     IStream_ *s = nullptr;
     {
         tt::ScopedLock l(dec->lock);
         if (dec->init) s = dec->stream;
     }
-    if (s) { tt::AppCall app; s->AddRef(); }
+    if (s && !tt::com_addref_safe(s)) s = nullptr;
+    dec_undo.end();
     dec->Release();
     return s;
 }

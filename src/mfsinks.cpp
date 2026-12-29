@@ -60,7 +60,7 @@ template <class T> struct ComBox {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             T *p = ptr;
             delete this;
-            if (p) { tt::AppCall app; p->Release(); }
+            tt::com_release_safe(p);
         }
     }
 };
@@ -95,7 +95,7 @@ public:
         out.reset();
         if (!p) return true;
         ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
-        if (!b) { { tt::AppCall app; p->Release(); } return false; }
+        if (!b) { tt::com_release_safe(p); return false; }
         out.b_ = b;
         return true;
     }
@@ -103,7 +103,7 @@ public:
     {
         out.reset();
         if (!p) return true;
-        { tt::AppCall app; p->AddRef(); }
+        if (!tt::com_addref_safe(p)) return false;
         ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
         if (!b) { tt::com_release_safe(p); return false; }
         out.b_ = b;
@@ -116,7 +116,7 @@ public:
     void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
     ComBox<T> *take_box() { ComBox<T> *t = b_; b_ = nullptr; return t; }
     static ComRef from_box(ComBox<T> *b) { ComRef r; r.b_ = b; return r; }
-    T *export_ref() const { T *p = get(); if (p) { tt::AppCall app; p->AddRef(); } return p; }
+    T *export_ref() const { T *p = get(); if (p && !tt::com_addref_safe(p)) return nullptr; return p; }
 };
 template <class T> static ComBox<T> *hold_comref(tt::CallRefs &refs, ComRef<T> &r)
 {
@@ -1009,8 +1009,11 @@ HRESULT WINAPI TypeHandler::IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaTy
         if (sink->shutdown_) return sink->r_->is_grabber() ? MF_E_STREAMSINK_REMOVED : MF_E_SHUTDOWN;
     }
     if (!type || !tt_probe_com_iface(type, 33, true)) return E_POINTER;
+    tt::CallRefs refs;
+    sink->ref();
+    refs.hold(sink, [](void *p) { static_cast<Sink *>(p)->unref(); });
     if (sink->r_->supports(type)) return S_OK;
-    if (closest) *closest = nullptr;
+    if (closest && !tt_poke(closest, (IMFMediaType_ *)nullptr)) return E_POINTER;
     return MF_E_INVALIDMEDIATYPE;
 }
 HRESULT WINAPI TypeHandler::GetMediaTypeCount(DWORD *n)
@@ -1108,11 +1111,15 @@ HRESULT WINAPI TypeHandler::GetMajorType(GUID *major)
         }
     }
     tt::CallRefs refs;
+    sink->ref();
+    refs.hold(sink, [](void *p) { static_cast<Sink *>(p)->unref(); });
     if (t) refs.hold(t);
     auto *cb = hold_comref(refs, cur);
     if (!fixed) {
-        if (cb) { tt::AppCall app; hr = cb->ptr->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &g); }
-        else if (t) hr = t->GetGUID(MF_MT_MAJOR_TYPE, &g);
+        if (cb) {
+            if (!tt_probe_com_iface(cb->ptr, 33, true)) hr = E_INVALIDARG;
+            else { tt::AppCall app; hr = cb->ptr->GetGUID(StackGuid(MF_MT_MAJOR_TYPE), &g); }
+        } else if (t) hr = t->GetGUID(MF_MT_MAJOR_TYPE, &g);
         else hr = E_OUTOFMEMORY;
     }
     if (hr >= 0 && !tt_poke_copy(major, &g, sizeof(g))) return E_POINTER;
@@ -1904,7 +1911,7 @@ public:
         : type_(t), cb_(ComRef<IMFSampleGrabberSinkCallback_>::from_box(cb_box)),
           cb2_(ComRef<IMFSampleGrabberSinkCallback2_>::from_box(cb2_box)),
           ignore_clock_(ignore_clock), offset_(offset), major_(major) {}
-    ~Grabber() { { tt::AppCall app; type_->Release(); } cb_.reset(); cb2_.reset(); pthread_mutex_destroy(&cb_lock_); }
+    ~Grabber() { tt::com_release_safe(type_); cb_.reset(); cb2_.reset(); pthread_mutex_destroy(&cb_lock_); }
     ComRef<IMFSampleGrabberSinkCallback_> acquire_cb()
     {
         tt::ScopedLock l(cb_lock_);
@@ -1913,19 +1920,39 @@ public:
     /* the application's (partial) type: every attribute it sets must match */
     bool supports(IMFMediaType_ *t) override
     {
+        if (!t || !tt_probe_com_iface(type_, 33, true) || !tt_probe_com_iface(t, 33, true)) return false;
         UINT n = 0;
-        { tt::AppCall app; type_->GetCount(&n); }
+        HRESULT hr = S_OK;
+        { tt::AppCall app; hr = type_->GetCount(&n); }
+        if (hr < 0) return false;
+        if (!n) return true;
+        struct GrabberCmpStage { GUID k; PROPVARIANT pv; BOOL eq; };
+        tt::CallRefs refs;
+        auto *st = static_cast<GrabberCmpStage *>(tt_heap_alloc(sizeof(GrabberCmpStage), true));
+        if (!st) return false;
+        refs.hold(st, [](void *q) {
+            if (!q) return;
+            auto *s = static_cast<GrabberCmpStage *>(q);
+            prop_clear(&s->pv);
+            tt_heap_free(s);
+        });
         for (UINT i = 0; i < n; i++) {
-            GUID k = {}; PROPVARIANT pv = {}; BOOL eq = FALSE;
-            { tt::AppCall app; type_->GetItemByIndex(i, &k, &pv); }
-            { tt::AppCall app; t->CompareItem(k, pv, &eq); }
-            prop_clear(&pv);
-            if (!eq) return false;
+            memset(st, 0, sizeof(*st));
+            if (!tt_probe_com_iface(type_, 33, true)) return false;
+            { tt::AppCall app; hr = type_->GetItemByIndex(i, &st->k, &st->pv); }
+            if (hr < 0) return false;
+            if (!tt_probe_com_iface(t, 33, true)) return false;
+            { tt::AppCall app; hr = t->CompareItem(st->k, st->pv, &st->eq); }
+            prop_clear(&st->pv);
+            if (hr < 0 || !st->eq) return false;
         }
         return true;
     }
     DWORD type_count() override { return 0; }
-    void type_at(DWORD, IMFMediaType_ *t) override { type_->CopyAllItems(t); }
+    void type_at(DWORD, IMFMediaType_ *t) override
+    {
+        if (t && tt_probe_com_iface(type_, 33, true)) { tt::AppCall app; type_->CopyAllItems(t); }
+    }
     size_t target() override { return 4; }
     bool rateless() override { return ignore_clock_; }
     bool is_grabber() override { return true; }
@@ -1933,11 +1960,16 @@ public:
     bool has_default_type() override { return true; }
     bool use_clock_timer() override { return !ignore_clock_; }
     bool fixed_major_type(GUID *g) override { *g = major_; return true; }
-    LONGLONG sample_due_time(IMFSample_ *s) override { LONGLONG t = 0; { tt::AppCall app; s->GetSampleTime(&t); } return t + offset_; }
+    LONGLONG sample_due_time(IMFSample_ *s) override
+    {
+        LONGLONG t = 0;
+        if (tt_probe_com_iface(s, 36, true)) { tt::AppCall app; s->GetSampleTime(&t); }
+        return t + offset_;
+    }
     Due due(IMFSample_ *s, LONGLONG now, DWORD *wait) override
     {
         LONGLONG t = 0;
-        { tt::AppCall app; s->GetSampleTime(&t); }
+        if (tt_probe_com_iface(s, 36, true)) { tt::AppCall app; s->GetSampleTime(&t); }
         t += offset_;
         if (t <= now) return RENDER;
         *wait = wait_ms_100ns(t - now, sink->clock_rate_);
@@ -1956,7 +1988,7 @@ public:
         BYTE *p = nullptr; DWORD len = 0;
         { tt::AppCall app; hr = b->Lock(&p, nullptr, &len); }
         if (hr < 0) return;
-        refs.hold(b, [](void *o) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(o)->Unlock(); });
+        refs.hold(b, [](void *o) { if (!o) return; if (tt_probe_com_iface(o, 5, true)) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(o)->Unlock(); } });
         LONGLONG t = 0, d = 0;
         DWORD flags = 0;
         { tt::AppCall app; s->GetSampleTime(&t); s->GetSampleDuration(&d); s->GetSampleFlags(&flags); }
@@ -2470,7 +2502,7 @@ public:
         BYTE *p = nullptr; DWORD len = 0;
         { tt::AppCall app; bhr = b->Lock(&p, nullptr, &len); }
         if (bhr < 0) return;
-        refs.hold(b, [](void *o) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(o)->Unlock(); });
+        refs.hold(b, [](void *o) { if (!o) return; if (tt_probe_com_iface(o, 5, true)) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(o)->Unlock(); } });
         LONGLONG t = 0;
         { tt::AppCall app; s->GetSampleTime(&t); }
         if (len && (!p || !tt_mem_readable(p, len))) return;
@@ -3021,7 +3053,7 @@ public:
         BYTE *p = nullptr; DWORD len = 0;
         { tt::AppCall app; bhr = b->Lock(&p, nullptr, &len); }
         if (bhr < 0) return;
-        refs.hold(b, [](void *o) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(o)->Unlock(); });
+        refs.hold(b, [](void *o) { if (!o) return; if (tt_probe_com_iface(o, 5, true)) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(o)->Unlock(); } });
         LONGLONG t = -1;
         { tt::AppCall app; s->GetSampleTime(&t); }
         UINT w = 0, h = 0;
