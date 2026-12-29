@@ -20974,3 +20974,13 @@ src/cli_wscript_exe.cpp               ^test_h33_p2_cli_vm_dplay_1440\b
 src/kernel32_vm.cpp                   ^test_h33_p2_cli_vm_dplay_1440\b
 src/wer.cpp                           ^test_h33_p2_cli_vm_dplay_1440\b
 tests/test_h33_p2_cli_vm_dplay_1440.c ^test_h33_p2_cli_vm_dplay_1440\b
+
+# test_h33_p1_pipe_ldr_av05_1440: Bug Hunt 33 P1 Wave 9 (pipe, loader_api, mfsession, wmvcore, quartz, msctf, msxml)
+src/pipe.cpp                          ^test_h33_p1_pipe_ldr_av05_1440\b
+src/loader_api.cpp                    ^test_h33_p1_pipe_ldr_av05_1440\b
+src/mfsession.cpp                     ^test_h33_p1_pipe_ldr_av05_1440\b
+src/wmvcore.cpp                       ^test_h33_p1_pipe_ldr_av05_1440\b
+src/quartz.cpp                        ^test_h33_p1_pipe_ldr_av05_1440\b
+src/msctf.cpp                         ^test_h33_p1_pipe_ldr_av05_1440\b
+src/msxml.cpp                         ^test_h33_p1_pipe_ldr_av05_1440\b
+tests/test_h33_p1_pipe_ldr_av05_1440.c ^test_h33_p1_pipe_ldr_av05_1440\b

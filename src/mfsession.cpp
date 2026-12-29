@@ -1108,30 +1108,37 @@ extern "C" HRESULT tt_mf_create_transform_for_topo(IMFMediaType_ *in, bool allow
                                                    bool prefer_xvp, GUID *clsid_out, IMFTransform_ **out);
 
 /* the media types to try on a sink: current type only if set; otherwise enumerate all */
-static std::vector<IMFMediaType_ *> sink_types(IMFMediaTypeHandler_ *h, bool *enumerated_out = nullptr)
+static void sink_types(IMFMediaTypeHandler_ *h, std::vector<IMFMediaType_ *> &v, tt::CallRefs &refs, bool *enumerated_out = nullptr)
 {
-    std::vector<IMFMediaType_ *> v;
     if (enumerated_out) *enumerated_out = false;
-    if (!tt_probe_com_iface(h, 8, true)) return v;
+    if (!tt_probe_com_iface(h, 8, true)) return;
+    auto rel_mt = [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); };
     IMFMediaType_ *t = nullptr;
     HRESULT cur_hr;
     { tt::AppCall app; cur_hr = h->GetCurrentMediaType(&t); }
     if (cur_hr >= 0 && t) {
-        if (tt_probe_com_iface(t, 33, true)) v.push_back(t);
-        else tt::com_release_safe(t);
-        return v;
+        if (tt_probe_com_iface(t, 33, true) && tt::try_vec_grow(v, v.size() + 1)) {
+            refs.hold(t, rel_mt);
+            v.push_back(t);
+        } else {
+            tt::com_release_safe(t);
+        }
+        return;
     }
-    if (cur_hr == E_FAIL || cur_hr == (HRESULT)0xC00D6D60 /* MF_E_TRANSFORM_TYPE_NOT_SET */) return v;   /* sink explicitly has no media types to enumerate */
+    if (cur_hr == E_FAIL || cur_hr == (HRESULT)0xC00D6D60 /* MF_E_TRANSFORM_TYPE_NOT_SET */) return;   /* sink explicitly has no media types to enumerate */
     if (enumerated_out) *enumerated_out = true;
     for (DWORD i = 0; i < 64; i++) {
         t = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = h->GetMediaTypeByIndex(i, &t); }
         if (hr < 0 || !t) break;
-        if (tt_probe_com_iface(t, 33, true)) v.push_back(t);
-        else tt::com_release_safe(t);
+        if (tt_probe_com_iface(t, 33, true) && tt::try_vec_grow(v, v.size() + 1)) {
+            refs.hold(t, rel_mt);
+            v.push_back(t);
+        } else {
+            tt::com_release_safe(t);
+        }
     }
-    return v;
 }
 
 class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
@@ -1818,11 +1825,15 @@ public:
                 restore_optional_chain();
                 return MF_E_INVALIDMEDIATYPE;
             }
-            std::vector<IMFMediaType_ *> targets = sink_types(h);
-            for (IMFMediaType_ *mt : targets) crefs.hold(mt, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+            tt::BoxVec<IMFMediaType_ *> targets;
+            if (!targets.v) {
+                restore_optional_chain();
+                return E_OUTOFMEMORY;
+            }
+            sink_types(h, *targets.v, crefs);
             Node *last_ins = up;
             IMFMediaType_ *final_mt = nullptr;
-            hr = resolve_transforms(ctx, up, up_out, type, down, in, allow_dec, allow_conv, targets, h, nullptr, nullptr, &last_ins, &final_mt);
+            hr = resolve_transforms(ctx, up, up_out, type, down, in, allow_dec, allow_conv, *targets.v, h, nullptr, nullptr, &last_ins, &final_mt);
             if (final_mt) crefs.hold(final_mt, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
             if (hr >= 0) {
                 finish_optional_chain(last_ins, last_ins == up ? up_out : 0, final_mt ? final_mt : type);
@@ -3676,11 +3687,11 @@ public:
             {
                 tt::ScopedLock lk_s(lock_);
                 tt::ScopedLock lk(anchor_->lock);
-                for (size_t i = 0; i < parked_.size(); ) {
+                size_t w = 0;
+                for (size_t i = 0; i < parked_.size(); i++) {
                     EventListener *p = parked_[i];
-                    if (p->dead) { parked_.erase(parked_.begin() + (long)i); drop.push_back(p); continue; }
+                    if (p->dead) { drop.push_back(p); continue; }
                     if (!reused && p->gen == g && p->kind == kind) {
-                        parked_.erase(parked_.begin() + (long)i);
                         p->stopped = false;
                         p->generation++;
                         uint64_t reused_gen = p->generation;
@@ -3693,8 +3704,9 @@ public:
                         reused = p;
                         continue;
                     }
-                    i++;
+                    parked_[w++] = p;
                 }
+                parked_.resize(w);
             }
             for (auto *p : drop) p->Release();
             if (reused) {
@@ -3723,10 +3735,12 @@ public:
         std::vector<EventListener *> drop;
         {
             tt::ScopedLock lk(anchor_->lock);
-            for (size_t i = 0; i < parked_.size(); ) {
-                if (parked_[i]->dead) { drop.push_back(parked_[i]); parked_.erase(parked_.begin() + (long)i); }
-                else i++;
+            size_t w = 0;
+            for (size_t i = 0; i < parked_.size(); i++) {
+                if (parked_[i]->dead) drop.push_back(parked_[i]);
+                else parked_[w++] = parked_[i];
             }
+            parked_.resize(w);
             for (auto *l : listeners_) {
                 l->stopped = true;
                 l->generation++;

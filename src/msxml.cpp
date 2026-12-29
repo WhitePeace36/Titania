@@ -2148,6 +2148,17 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     std::unordered_map<xmlNodePtr, std::vector<std::string>> attr_order; /* start-tag attribute/xmlns order */
     std::string raw_dtd;                               /* raw <!DOCTYPE ...> text with \r\n */
     std::unordered_set<xmlAttrPtr> set_attrs;  /* attributes set via setAttribute (NormalizeAttributeValues) */
+    struct AttrCache {
+        uint64_t gen = 0;
+        xmlAttrPtr tail = nullptr;
+        std::unordered_map<std::string, xmlAttrPtr> by_name;
+    };
+    std::unordered_map<xmlNodePtr, AttrCache> attr_cache;
+    AttrCache *attr_cache_valid(xmlNodePtr e)
+    {
+        auto it = attr_cache.find(e);
+        return (it != attr_cache.end() && it->second.gen == dom_gen) ? &it->second : nullptr;
+    }
     std::vector<xmlNsPtr> detached_ns;         /* unlinked namespace declarations, freed with the document */
     std::unordered_map<xmlNodePtr, std::vector<std::pair<std::string, xmlAttrPtr>>> pi_attrs; /* cached PI/xmlns pseudo-attributes */
     std::unordered_map<xmlAttrPtr, xmlNodePtr> pi_attr_owners; /* reverse map: pseudo-attr -> owner element/PI */
@@ -3069,6 +3080,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         }
         dtd_order.clear();
         set_attrs.clear();
+        attr_cache.clear();
         sax_stack.clear();
         sax_writing = false;
         xdoc = d; node = (xmlNodePtr)d; d->_private = this;
@@ -3856,8 +3868,62 @@ struct Attribute : NodeImpl<IXMLDOMAttribute> {
     HRESULT WINAPI put_value(VARIANT v) override { return put_nodeValue(v); }
 };
 
-xmlAttrPtr find_attr(xmlNodePtr e, const std::string &qn)
+template <class M> static bool msx_map_insert_oom_ok(const M &m, size_t extra = 0)
 {
+    size_t need = 64u;
+    if (__builtin_add_overflow(need, extra, &need)) return false;
+    if (m.size() + 1u >= m.bucket_count()) {
+        size_t bkt = 0;
+        size_t bc = m.bucket_count() > 16u ? m.bucket_count() : 16u;
+        if (!tt::checked_mul(bc, 3u * sizeof(void *), &bkt) || __builtin_add_overflow(need, bkt, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+xmlAttrPtr find_attr(xmlNodePtr e, const std::string &qn, Document *d = nullptr)
+{
+    if (d) {
+        auto it = d->attr_cache.find(e);
+        if (it != d->attr_cache.end() && it->second.gen == d->dom_gen) {
+            auto ait = it->second.by_name.find(qn);
+            return ait != it->second.by_name.end() ? ait->second : NULL;
+        }
+        size_t n = 0;
+        xmlAttrPtr hit = NULL;
+        bool cache_oom = false;
+        for (xmlAttrPtr a = e->properties; a; a = a->next) {
+            if (!hit && qname((xmlNodePtr)a) == qn) hit = a;
+            if (!cache_oom && (++n >= 16u || it != d->attr_cache.end())) {
+                if (it == d->attr_cache.end() && !msx_map_insert_oom_ok(d->attr_cache, sizeof(Document::AttrCache))) {
+                    cache_oom = true;
+                    continue;
+                }
+                Document::AttrCache &ac = (it != d->attr_cache.end()) ? it->second : d->attr_cache[e];
+                ac.by_name.clear();
+                ac.tail = NULL;
+                ac.gen = 0;
+                bool ok = true;
+                for (xmlAttrPtr p = e->properties; p; p = p->next) {
+                    std::string pqn = qname((xmlNodePtr)p);
+                    if (ac.by_name.find(pqn) == ac.by_name.end() && !msx_map_insert_oom_ok(ac.by_name, pqn.size() + 1u)) {
+                        ok = false;
+                        break;
+                    }
+                    ac.by_name[std::move(pqn)] = p;
+                    ac.tail = p;
+                }
+                if (ok) {
+                    ac.gen = d->dom_gen;
+                    auto ait = ac.by_name.find(qn);
+                    return ait != ac.by_name.end() ? ait->second : NULL;
+                }
+                ac.by_name.clear();
+                ac.tail = NULL;
+                cache_oom = true;
+            }
+        }
+        return hit;
+    }
     for (xmlAttrPtr a = e->properties; a; a = a->next) if (qname((xmlNodePtr)a) == qn) return a;
     return NULL;
 }
@@ -3904,7 +3970,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
         tt_VariantInit(v);
         std::string n = utf8(name);
         if (xmlValidateName(X(n), 0)) { v->vt = VT_NULL; return E_FAIL; }   /* not an XML Name ("c:\\x.xml") */
-        xmlAttrPtr a = find_attr(node, n);
+        xmlAttrPtr a = find_attr(node, n, cur_doc());
         if (a) {
             std::string av = content((xmlNodePtr)a);
             Document *d = cur_doc();
@@ -3996,9 +4062,29 @@ struct Element : NodeImpl<IXMLDOMElement> {
                 return S_OK;
             }
         }
-        xmlAttrPtr a = find_attr(node, n);
+        xmlAttrPtr a = find_attr(node, n, d);
         if (a) this->set_content_locked((xmlNodePtr)a, X(v), false);
-        else { a = xmlSetProp(node, X(n), X(v)); if (a && d) { d->dom_gen++; d->dirty = true; } }
+        else {
+            Document::AttrCache *ac = d ? d->attr_cache_valid(node) : nullptr;
+            if (ac && n.find(':') == std::string::npos && !(node->doc && (node->doc->intSubset || node->doc->extSubset))) {
+                a = xmlNewDocProp(node->doc, X(n), NULL);
+                if (a) {
+                    xmlNodePtr t = xmlNewDocText(node->doc, X(v));
+                    if (t) { t->parent = (xmlNodePtr)a; a->children = a->last = t; }
+                    a->parent = node;
+                    if (!node->properties) node->properties = a;
+                    else if (ac->tail) { ac->tail->next = a; a->prev = ac->tail; }
+                    else { xmlAttrPtr p = node->properties; while (p->next) p = p->next; p->next = a; a->prev = p; }
+                    d->dom_gen++; d->dirty = true;
+                    if (ac->by_name.find(n) != ac->by_name.end() || msx_map_insert_oom_ok(ac->by_name, n.size() + 1u)) {
+                        ac->tail = a; ac->by_name[n] = a; ac->gen = d->dom_gen;
+                    }
+                }
+            } else {
+                a = xmlSetProp(node, X(n), X(v));
+                if (a && d) { d->dom_gen++; d->dirty = true; }
+            }
+        }
         if (a && d) d->set_attrs.insert(a);
         return S_OK;
     }
@@ -4007,7 +4093,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
         LOCK;
         std::string n = utf8(name);
         Document *d = cur_doc();
-        xmlAttrPtr a = find_attr(node, n);
+        xmlAttrPtr a = find_attr(node, n, d);
         if (a) {
             if (subtree_wrapped((xmlNodePtr)a)) { xmlUnlinkNode((xmlNodePtr)a); track_detached((xmlNodePtr)a); }
             else { if (d) d->set_attrs.erase(a); xmlRemoveProp(a); }
@@ -4042,7 +4128,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
         if (xmlValidateName(X(n), 0)) return E_FAIL;   /* not an XML Name; checked before out (Windows) */
         if (!out) return S_FALSE;
         LOCK;
-        xmlAttrPtr a = find_attr(node, n);
+        xmlAttrPtr a = find_attr(node, n, cur_doc());
         if (a) { *out = (IXMLDOMAttribute *)wrap_typed((xmlNodePtr)a, cur_doc()); return S_OK; }
         if (n == "xmlns" || n.compare(0, 6, "xmlns:") == 0) {
             for (xmlNsPtr ns = node->nsDef; ns; ns = ns->next) {
@@ -4069,9 +4155,15 @@ struct Element : NodeImpl<IXMLDOMElement> {
             if (a->parent) return E_FAIL;   /* already in use by another element */
             Document *src_doc = unwrap_doc_locked(ap.ptr);
             Document *d = cur_doc();
-            xmlAttrPtr old = find_attr(node, qname(a));
+            std::string aqn = qname(a);
+            xmlAttrPtr old = find_attr(node, aqn, d);
+            Document::AttrCache *ac = d ? d->attr_cache_valid(node) : nullptr;
             if (out) *out = old ? (IXMLDOMAttribute *)wrap_typed((xmlNodePtr)old, d) : NULL;
             if (old) {
+                if (ac) {
+                    ac->by_name.erase(aqn);
+                    if (ac->tail == old) ac->tail = (xmlAttrPtr)old->prev;
+                }
                 xmlUnlinkNode((xmlNodePtr)old);
                 if (old->_private) ((NodeUnk *)old->_private)->in_tree = false;
                 track_detached((xmlNodePtr)old);
@@ -4083,9 +4175,15 @@ struct Element : NodeImpl<IXMLDOMElement> {
             a->parent = node; set_doc(a, node->doc);
             if (a->_private) ((NodeUnk *)a->_private)->in_tree = true;
             if (!node->properties) node->properties = (xmlAttrPtr)a;
+            else if (ac && ac->tail) { ac->tail->next = (xmlAttrPtr)a; a->prev = (xmlNodePtr)ac->tail; }
             else { xmlAttrPtr p = node->properties; while (p->next) p = p->next; p->next = (xmlAttrPtr)a; a->prev = (xmlNodePtr)p; }
             if (src_doc && src_doc != d) { rebind_subtree(a, d, old_docs); src_doc->dom_gen++; }
-            if (d) d->dom_gen++;
+            if (d) {
+                d->dom_gen++;
+                if (ac && (ac->by_name.find(aqn) != ac->by_name.end() || msx_map_insert_oom_ok(ac->by_name, aqn.size() + 1u))) {
+                    ac->tail = (xmlAttrPtr)a; ac->by_name[aqn] = (xmlAttrPtr)a; ac->gen = d->dom_gen;
+                }
+            }
         }
         for (Document *d : old_docs) d->Release();
         return S_OK;
@@ -5357,7 +5455,7 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     {
         LOCK; if (!out) return E_INVALIDARG;
         std::string n = utf8(name);
-        xmlAttrPtr a = find_attr(elem, n);
+        xmlAttrPtr a = find_attr(elem, n, cur_doc());
         if (a) { *out = wrap((xmlNodePtr)a, cur_doc()); return S_OK; }
         if (xmlNsPtr ns = find_nsdef(elem, n)) {
             xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), elem, n, ns->href ? (const char *)ns->href : "");
@@ -5411,7 +5509,7 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
         LOCK;
         Document *d = cur_doc();
         std::string n = utf8(name);
-        xmlAttrPtr a = find_attr(elem, n);
+        xmlAttrPtr a = find_attr(elem, n, cur_doc());
         if (a) {
             if (out) *out = wrap((xmlNodePtr)a, d);
             xmlUnlinkNode((xmlNodePtr)a); d->detached.insert((xmlNodePtr)a);

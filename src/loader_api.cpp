@@ -30,6 +30,8 @@ static TT_COLD_FN HMODULE ldr_load_dll_via_hook(LPCWSTR name, HANDLE f, DWORD fl
 #include "util/share_map.h"
 #include <memory>
 #include <new>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 /* ------------------------------------------------------------------ kernel32 module exports */
@@ -946,11 +948,25 @@ static bool collectable(const tt_module *m)   /* not while a load still initiali
 {
     return !m->builtin && !m->pinned && m != tt_main_module && !module_dying(m) && !m->attaching;
 }
+template <class M> static bool ldr_set_insert_oom_ok(const M &m)
+{
+    size_t need = 64u;
+    if (m.size() + 1u >= m.bucket_count()) {
+        size_t bkt = 0;
+        size_t bc = m.bucket_count() > 16u ? m.bucket_count() : 16u;
+        if (__builtin_mul_overflow(bc, 3u * sizeof(void *), &bkt) || __builtin_add_overflow(need, bkt, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 static uint32_t collecting_state;   /* 0=idle, 1=collecting, 2=collecting with futex waiters (tt_module_hold) */
 static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
 {
     if (!collectable(m)) return false;
     std::vector<tt_module *> set{ m };
+    std::unordered_map<tt_module *, size_t> idx;
+    bool use_idx = ldr_set_insert_oom_ok(idx);
+    if (use_idx) idx.emplace(m, 0u);
     std::vector<std::vector<int>> edges;   /* edges[i]: indexes in set of the references set[i] holds */
     std::vector<int> inner{ 0 };           /* references each member gets from inside the set */
     for (size_t i = 0; i < set.size(); i++) {
@@ -959,7 +975,19 @@ static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
         edges.emplace_back();
         for (tt_module *d : deps) {
             if (!collectable(d)) continue;
-            size_t j = std::find(set.begin(), set.end(), d) - set.begin();
+            size_t j = set.size();
+            if (use_idx) {
+                auto it = idx.find(d);
+                if (it != idx.end()) {
+                    j = it->second;
+                } else if (ldr_set_insert_oom_ok(idx)) {
+                    idx.emplace(d, set.size());
+                } else {
+                    use_idx = false;
+                    idx.clear();
+                }
+            }
+            if (!use_idx) j = (size_t)(std::find(set.begin(), set.end(), d) - set.begin());
             if (j == set.size()) { set.push_back(d); inner.push_back(0); }
             inner[j]++;
             edges[i].push_back((int)j);
@@ -1085,6 +1113,9 @@ void tt_loader::forwarder_edge(const tt_module *owner, tt_module *t)
 {
     if (owner->builtin || owner == tt_main_module) return;
     std::vector<tt_module *> seen{ t };
+    std::unordered_set<tt_module *> seen_set;
+    bool use_set = ldr_set_insert_oom_ok(seen_set);
+    if (use_set) seen_set.insert(t);
     for (size_t i = 0; i < seen.size(); i++) {
         if (seen[i] == owner) {
             __atomic_store_n(&import_cycles, true, __ATOMIC_SEQ_CST);
@@ -1093,8 +1124,17 @@ void tt_loader::forwarder_edge(const tt_module *owner, tt_module *t)
         }
         std::vector<tt_module *> deps;
         module_refs(seen[i], deps);
-        for (tt_module *d : deps)
-            if (!d->builtin && d != tt_main_module && std::find(seen.begin(), seen.end(), d) == seen.end()) seen.push_back(d);
+        for (tt_module *d : deps) {
+            if (d->builtin || d == tt_main_module) continue;
+            bool is_new = false;
+            if (use_set) {
+                if (seen_set.find(d) != seen_set.end()) continue;
+                if (ldr_set_insert_oom_ok(seen_set)) { seen_set.insert(d); is_new = true; }
+                else { use_set = false; seen_set.clear(); }
+            }
+            if (!use_set) is_new = (std::find(seen.begin(), seen.end(), d) == seen.end());
+            if (is_new) seen.push_back(d);
+        }
     }
 }
 static bool count_unlocked(tt_module *m, int d)
@@ -1532,14 +1572,30 @@ static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, 
         return FALSE;
     }
     *out = NULL;
-    char *u8 = NULL;
+    char sbuf[520], *u8 = NULL;
     if (!(flags & 4) && name) {
         size_t unit = wide ? sizeof(WCHAR) : 1, slen = 0;
         if (!tt_mem_readable(name, unit) || !tt_safe_strnlen(name, unit, 32768, &slen)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */);
             return FALSE;
         }
-        u8 = wide ? tt_w2u((const WCHAR *)name, (int)slen) : tt_a2u((const char *)name, (int)slen, tt_acp);
+        if (wide) {
+            int n = tt_utf16_to_utf8((const WCHAR *)name, (int)slen, sbuf, (int)sizeof sbuf - 1);
+            if (n >= 0) { sbuf[n] = 0; u8 = sbuf; }
+            else u8 = tt_w2u((const WCHAR *)name, (int)slen);
+        } else {
+            if (slen < sizeof sbuf) {
+                bool ascii = true;
+                const char *src = (const char *)name;
+                for (size_t i = 0; i < slen; i++) {
+                    unsigned char ch = (unsigned char)src[i];
+                    if (ch >= 0x80) { ascii = false; break; }
+                    sbuf[i] = (char)ch;
+                }
+                if (ascii) { sbuf[slen] = 0; u8 = sbuf; }
+            }
+            if (!u8) u8 = tt_a2u((const char *)name, (int)slen, tt_acp);
+        }
         if (!u8) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
     bool null_name = !(flags & 4 /* FROM_ADDRESS */) && !name;
@@ -1571,7 +1627,7 @@ static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, 
         if (!(flags & 4)) trace_gmh(api, u8, h, caller);
         else if (!h) tt_trace_builtin_probe(api, name, caller);
     }
-    free(u8);
+    if (u8 && u8 != sbuf) free(u8);
     if (!h) {
         tt_set_last_error(ERROR_MOD_NOT_FOUND);
         return FALSE;
@@ -1939,13 +1995,13 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
     if (__builtin_expect(tt_test_hooks, 0)) test_exports_close(base + exp_rva);
     IMAGE_EXPORT_DIRECTORY ed;
     if (!tt_peek_copy(&ed, base + exp_rva, sizeof ed)) return NULL;   /* (another thread may unload it at this moment) */
-    if (!ed.NumberOfFunctions || ed.NumberOfFunctions > 0x100000u) return NULL;
+    if (!ed.NumberOfFunctions) return NULL;
     if (!rva_in(img_size, ed.AddressOfFunctions, (uint64_t)ed.NumberOfFunctions * 4u)) return NULL;
 
     bool by_name = ((uintptr_t)name >> 16) != 0;
     DWORD idx = (DWORD)-1;
     if (by_name) {
-        if (!ed.NumberOfNames || ed.NumberOfNames > 0x100000u) return NULL;
+        if (!ed.NumberOfNames) return NULL;
         if (!rva_in(img_size, ed.AddressOfNames, (uint64_t)ed.NumberOfNames * 4u)) return NULL;
         if (!rva_in(img_size, ed.AddressOfNameOrdinals, (uint64_t)ed.NumberOfNames * 2u)) return NULL;
         /* Read caller-supplied export name safely before binary searching (fast stack path, heap fallback for long mangled names) */
@@ -1974,9 +2030,9 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
             tlen++;
         }
         const char *target = heap_target.empty() ? sbuf : heap_target.c_str();
-        int lo = 0, hi = (int)ed.NumberOfNames - 1;
-        while (lo <= hi) {
-            int mid = lo + (hi - lo) / 2;
+        uint32_t lo = 0, hi = ed.NumberOfNames;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
             uint32_t nrva = 0;
             if (!tt_peek_u32(base + ed.AddressOfNames + (size_t)mid * 4u, &nrva) || nrva >= img_size) break;
             size_t lim = img_size - nrva;
@@ -1995,7 +2051,7 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
                 idx = ord_idx;
                 break;
             }
-            if (cmp < 0) hi = mid - 1; else lo = mid + 1;
+            if (cmp < 0) hi = mid; else lo = mid + 1;
         }
     } else {
         DWORD ord = (DWORD)((uintptr_t)name & 0xFFFFu);

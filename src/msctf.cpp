@@ -2280,14 +2280,14 @@ public:
     {
         ComBox<ITextStoreACP_> acp;
         ComBox<ITfContextOwnerCompositionSink_> ocs;
-        std::deque<PendingSessionEntry> drop_pending;
         CompositionImpl *drop_comp = nullptr;
         AcpSinkImpl *sink = nullptr;
         bool was_advised = false;
+        tt::Box<std::deque<PendingSessionEntry>> drop_pending;
         pthread_mutex_lock(&lock_);
         acp = std::move(text_store_);
         ocs = std::move(owner_comp_sink_);
-        drop_pending.swap(pending_sessions_);
+        if (drop_pending) drop_pending->swap(pending_sessions_);
         ime_queue_.clear();
         ime_sess_pending_ = false;
         wl_ime_.active = false;
@@ -2299,25 +2299,50 @@ public:
         acp_sink_ = nullptr;
         store_advised_ = false;
         pthread_mutex_unlock(&lock_);
-
-        drop_pending.clear();
-        release_composition(drop_comp);
-        ocs.reset();
         if (sink) sink->detach_ctx();
+
         auto *acp_h = acp.release_holder();
-        {
-            tt::UnwindUndo sink_guard(sink, [](void *p) { if (p) static_cast<AcpSinkImpl *>(p)->Release(); });
-            {
-                tt::UnwindUndo acp_guard(acp_h, ComBox<ITextStoreACP_>::unref_holder);
-                if (acp_h && call_unadvise && was_advised && sink && tt_probe_com_iface(acp_h->ptr, 5, true)) {
-                    tt::AppCall app;
-                    acp_h->ptr->UnadviseSink(sink);
-                }
-                acp_guard.end();
+        auto *ocs_h = ocs.release_holder();
+        tt::UnwindUndo sink_guard(sink, [](void *p) { if (p) static_cast<AcpSinkImpl *>(p)->Release(); });
+        tt::UnwindUndo acp_guard(acp_h, ComBox<ITextStoreACP_>::unref_holder);
+        tt::UnwindUndo ocs_guard(ocs_h, ComBox<ITfContextOwnerCompositionSink_>::unref_holder);
+        tt::UnwindUndo comp_guard(drop_comp, [](void *p) { if (p) release_composition(static_cast<CompositionImpl *>(p)); });
+
+        if (drop_pending) {
+            while (!drop_pending->empty()) {
+                auto *pes_h = drop_pending->front().pes.release_holder();
+                drop_pending->pop_front();
+                ComBox<ITfEditSession_>::unref_holder(pes_h);
             }
-            ComBox<ITextStoreACP_>::unref_holder(acp_h);
-            sink_guard.end();
+            drop_pending.u.end();
+            delete drop_pending.p;
+            drop_pending.p = nullptr;
+        } else {
+            for (;;) {
+                ComHolder<ITfEditSession_> *pes_h = nullptr;
+                bool has = false;
+                pthread_mutex_lock(&lock_);
+                if (!pending_sessions_.empty()) {
+                    pes_h = pending_sessions_.front().pes.release_holder();
+                    pending_sessions_.pop_front();
+                    has = true;
+                }
+                pthread_mutex_unlock(&lock_);
+                if (!has) break;
+                ComBox<ITfEditSession_>::unref_holder(pes_h);
+            }
         }
+        comp_guard.end();
+        release_composition(drop_comp);
+        ocs_guard.end();
+        ComBox<ITfContextOwnerCompositionSink_>::unref_holder(ocs_h);
+        if (acp_h && call_unadvise && was_advised && sink && tt_probe_com_iface(acp_h->ptr, 5, true)) {
+            tt::AppCall app;
+            acp_h->ptr->UnadviseSink(sink);
+        }
+        acp_guard.end();
+        ComBox<ITextStoreACP_>::unref_holder(acp_h);
+        sink_guard.end();
         if (sink) sink->Release();
     }
 

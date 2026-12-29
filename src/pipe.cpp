@@ -2506,7 +2506,8 @@ void side_drop(int fd, uint64_t thread)
     tt::ScopedLock l(side_lock);
     for (size_t i = side_waits.size(); i--; ) if (side_waits[i].fd == fd || (thread && side_waits[i].thread == thread)) {
         close(side_waits[i].fd);
-        side_waits.erase(side_waits.begin() + (ptrdiff_t)i);
+        side_waits[i] = side_waits.back();
+        side_waits.pop_back();
         __atomic_sub_fetch(&side_count, 1, __ATOMIC_RELEASE);
     }
 }
@@ -3109,12 +3110,25 @@ struct rioc_ep {
     int fd;
     tt_object *port;
     ULONG_PTR key;
-    std::vector<uint64_t> armed;
+    std::unordered_map<uint64_t, uint32_t> armed;
 };
 static pthread_mutex_t g_rioc_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<rioc_ep> g_rioc_eps;
+static std::unordered_map<int, size_t> g_rioc_idx;
 static int g_rioc_efd = -1;
 static bool g_rioc_started = false;
+
+template <class M> static bool rioc_map_insert_oom_ok(const M &m)
+{
+    size_t need = 64u;
+    if (m.size() + 1u >= m.bucket_count()) {
+        size_t bkt = 0;
+        size_t bc = m.bucket_count() > 16u ? m.bucket_count() : 16u;
+        if (__builtin_mul_overflow(bc, 3u * sizeof(void *), &bkt) || __builtin_add_overflow(need, bkt, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 
 static void pipe_rioc_send(int fd, uint32_t op, uint64_t ov, uint32_t status, uint32_t bytes)
 {
@@ -3156,8 +3170,10 @@ static void *rioc_watcher_thread(void *)
                 short rev = pfds[i + 1].revents;
                 if (!rev) continue;
                 int fd = snap_fds[i];
-                auto it = std::find_if(g_rioc_eps.begin(), g_rioc_eps.end(), [fd](const rioc_ep &e) { return e.fd == fd; });
-                if (it == g_rioc_eps.end()) continue;
+                auto iit = g_rioc_idx.find(fd);
+                if (iit == g_rioc_idx.end()) continue;
+                size_t idx = iit->second;
+                rioc_ep &ep = g_rioc_eps[idx];
                 bool eof = false;
                 if (rev & POLLIN) {
                     for (;;) {
@@ -3166,15 +3182,17 @@ static void *rioc_watcher_thread(void *)
                         do { r = recv(fd, &m, sizeof m, MSG_DONTWAIT); } while (r < 0 && errno == EINTR);
                         if (r == (ssize_t)sizeof m) {
                             if (m.op == 1u) {
-                                it->armed.push_back(m.ov);
+                                auto ait = ep.armed.find(m.ov);
+                                if (ait != ep.armed.end()) ait->second++;
+                                else if (rioc_map_insert_oom_ok(ep.armed)) ep.armed.emplace(m.ov, 1u);
                             } else if (m.op == 3u) {
-                                auto ait = std::find(it->armed.begin(), it->armed.end(), m.ov);
-                                if (ait != it->armed.end()) it->armed.erase(ait);
+                                auto ait = ep.armed.find(m.ov);
+                                if (ait != ep.armed.end() && --ait->second == 0) ep.armed.erase(ait);
                             } else if (m.op == 2u) {
-                                auto ait = std::find(it->armed.begin(), it->armed.end(), m.ov);
-                                if (ait != it->armed.end()) it->armed.erase(ait);
-                                __atomic_add_fetch(&it->port->refs, 1, __ATOMIC_ACQ_REL);
-                                posts.push_back({ it->port, it->key, m.ov, m.status, m.bytes });
+                                auto ait = ep.armed.find(m.ov);
+                                if (ait != ep.armed.end() && --ait->second == 0) ep.armed.erase(ait);
+                                __atomic_add_fetch(&ep.port->refs, 1, __ATOMIC_ACQ_REL);
+                                posts.push_back({ ep.port, ep.key, m.ov, m.status, m.bytes });
                             }
                         } else if (r == 0) {
                             eof = true;
@@ -3187,13 +3205,21 @@ static void *rioc_watcher_thread(void *)
                 }
                 if (!eof && (rev & (POLLHUP | POLLERR | POLLNVAL))) eof = true;
                 if (eof) {
-                    for (uint64_t ov : it->armed) {
-                        __atomic_add_fetch(&it->port->refs, 1, __ATOMIC_ACQ_REL);
-                        posts.push_back({ it->port, it->key, ov, (DWORD)ST_CANCELLED, 0 });
+                    for (const auto &kv : ep.armed) {
+                        for (uint32_t c = 0; c < kv.second; c++) {
+                            __atomic_add_fetch(&ep.port->refs, 1, __ATOMIC_ACQ_REL);
+                            posts.push_back({ ep.port, ep.key, kv.first, (DWORD)ST_CANCELLED, 0 });
+                        }
                     }
-                    closes.push_back(it->fd);
-                    drops.push_back(it->port);
-                    g_rioc_eps.erase(it);
+                    closes.push_back(ep.fd);
+                    drops.push_back(ep.port);
+                    size_t last = g_rioc_eps.size() - 1;
+                    if (idx != last) {
+                        g_rioc_eps[idx] = std::move(g_rioc_eps[last]);
+                        g_rioc_idx.find(g_rioc_eps[idx].fd)->second = idx;
+                    }
+                    g_rioc_eps.pop_back();
+                    g_rioc_idx.erase(iit);
                 }
             }
         }
@@ -3223,8 +3249,15 @@ static int pipe_rioc_create_relay(tt_object *port, ULONG_PTR key)
         if (rc != 0) { close(g_rioc_efd); g_rioc_efd = -1; close(sv[0]); close(sv[1]); return -1; }
         g_rioc_started = true;
     }
+    if (!tt::try_vec_grow(g_rioc_eps, g_rioc_eps.size() + 1u) ||
+        (g_rioc_idx.find(sv[0]) == g_rioc_idx.end() && !rioc_map_insert_oom_ok(g_rioc_idx))) {
+        close(sv[0]);
+        close(sv[1]);
+        return -1;
+    }
     __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
-    g_rioc_eps.push_back({ sv[0], port, key, {} });
+    g_rioc_idx[sv[0]] = g_rioc_eps.size();
+    g_rioc_eps.push_back(rioc_ep{ sv[0], port, key, {} });
     uint64_t one = 1;
     ssize_t wr;
     do { wr = write(g_rioc_efd, &one, sizeof one); } while (wr < 0 && errno == EINTR);

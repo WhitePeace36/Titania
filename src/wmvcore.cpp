@@ -57,6 +57,7 @@ struct StackGuid {
 #include <deque>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp: a wait for another thread in DLL_PROCESS_DETACH is endless */
@@ -1092,6 +1093,7 @@ public:
     std::vector<WmStream> streams;   /* in stream-number order */
     std::vector<size_t> outputs;     /* output number -> index in streams */
     std::vector<Attr> attrs;         /* header attributes */
+    std::unordered_map<WORD, size_t> attr_stream_counts;
     std::vector<Marker> markers;
     std::vector<Script> scripts;
     std::vector<CodecInfo> extra_codecs;
@@ -1113,7 +1115,7 @@ public:
             if (s.alloc_stream) s.alloc_stream->release();
             if (s.alloc_output) s.alloc_output->release();
         }
-        streams.clear(); outputs.clear(); attrs.clear(); markers.clear(); scripts.clear(); extra_codecs.clear();
+        streams.clear(); outputs.clear(); attrs.clear(); attr_stream_counts.clear(); markers.clear(); scripts.clear(); extra_codecs.clear();
         if (mf) mf->Release();
         mf = nullptr;
         editor_open = false;
@@ -1576,9 +1578,39 @@ public:
         for (auto &a : attrs) if (a.stream == stream && a.name == name) return &a;
         return nullptr;
     }
+    bool push_attr(Attr &&a)
+    {
+        WORD s = a.stream;
+        if (!tt::try_vec_grow(attrs, attrs.size() + 1)) return false;
+        if (attr_stream_counts.find(s) == attr_stream_counts.end()) {
+            size_t need = 64u;
+            if (attr_stream_counts.size() + 1u >= attr_stream_counts.bucket_count()) {
+                size_t bkt = 0;
+                if (!tt::checked_mul(std::max<size_t>(attr_stream_counts.bucket_count(), 16u), 3u * sizeof(void *), &bkt) ||
+                    __builtin_add_overflow(need, bkt, &need))
+                    return false;
+            }
+            if (!tt::try_alloc_probe(need)) return false;
+        }
+        attrs.push_back(std::move(a));
+        attr_stream_counts[s]++;
+        return true;
+    }
+    void erase_attr(size_t raw)
+    {
+        WORD s = attrs[raw].stream;
+        attrs.erase(attrs.begin() + (ptrdiff_t)raw);
+        auto it = attr_stream_counts.find(s);
+        if (it != attr_stream_counts.end() && it->second > 0) it->second--;
+    }
+    size_t stream_attr_count(WORD stream) const
+    {
+        auto it = attr_stream_counts.find(stream);
+        return it != attr_stream_counts.end() ? it->second : 0;
+    }
     void add_attr(const char *name, int type, const void *v, size_t n, WORD stream = 0, WORD lang = 0)
     {
-        attrs.push_back({ stream, lang, name, type, std::vector<BYTE>((const BYTE *)v, (const BYTE *)v + n) });
+        push_attr({ stream, lang, name, type, std::vector<BYTE>((const BYTE *)v, (const BYTE *)v + n) });
     }
     void add_dword(const char *name, int type, DWORD v) { add_attr(name, type, &v, 4); }
     void add_string(const char *name, const char *v)
@@ -2388,21 +2420,25 @@ public:
     HRESULT get_expected_packets(QWORD ms_dur, QWORD *n)
     {
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
-        if (!ms_dur) { *n = 0; return S_OK; }
+        if (!ms_dur) { QWORD z = 0; return tt_probe_poke_copy(n, &z, sizeof(z)) ? S_OK : E_POINTER; }
         uint64_t total_bps = 0;
         tt::CallRefs refs;
         self_->AddRef();
         refs.hold(self_);
-        std::vector<tt::ComBoxNode<IWMStreamConfig_> *> snap;
-        std::vector<WORD> rem;
+        tt::BoxVec<tt::ComBoxNode<IWMStreamConfig_> *> snap;
+        tt::BoxVec<WORD> rem;
+        if (!snap.v || !rem.v) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(plock_);
-            rem = removed_core_streams_;
-            snap = extra_streams_;
-            for (auto *b : snap) b->pin();
+            if (!tt::try_vec_grow(*rem.v, removed_core_streams_.size()) ||
+                !tt::try_vec_grow(*snap.v, extra_streams_.size()))
+                return E_OUTOFMEMORY;
+            *rem.v = removed_core_streams_;
+            *snap.v = extra_streams_;
+            for (auto *b : *snap.v) b->pin();
         }
-        for (auto *b : snap) refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<IWMStreamConfig_> *>(x)->unpin(); });
-        for (auto *b : snap) {
+        for (auto *b : *snap.v) refs.hold(b, [](void *x) { static_cast<tt::ComBoxNode<IWMStreamConfig_> *>(x)->unpin(); });
+        for (auto *b : *snap.v) {
             DWORD br = 0;
             if (tt_probe_com_iface(b->ptr, 12, true)) {
                 HRESULT hr = E_FAIL;
@@ -2413,15 +2449,13 @@ public:
         if (c_) {
             tt::ScopedLock l(c_->lock);
             for (const auto &s : c_->streams)
-                if (std::find(rem.begin(), rem.end(), s.number) == rem.end()) total_bps += s.bitrate;
+                if (std::find(rem.v->begin(), rem.v->end(), s.number) == rem.v->end()) total_bps += s.bitrate;
         }
         if (!total_bps) total_bps = 64000;
         double bytes = ((double)total_bps / 8.0) * ((double)ms_dur / 1000.0);
         double pkts_d = (bytes + 7999.0) / 8000.0;
-        if (pkts_d < 1.0) *n = 1;
-        else if (pkts_d >= 18446744073709551616.0) *n = UINT64_MAX;
-        else *n = (QWORD)pkts_d;
-        return S_OK;
+        QWORD out = pkts_d < 1.0 ? 1 : (pkts_d >= 18446744073709551616.0 ? UINT64_MAX : (QWORD)pkts_d);
+        return tt_probe_poke_copy(n, &out, sizeof(out)) ? S_OK : E_POINTER;
     }
 };
 
@@ -2516,6 +2550,31 @@ class HeaderInfo final : public TearOff<IWMHeaderInfo3_> {
         }
         return nullptr;
     }
+    static HRESULT peek_guest_u8(const WCHAR *p, std::string &out, bool non_empty, HRESULT bad_ptr_hr)
+    {
+        std::u16string w;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(p, w, false, &oom)) return oom ? E_OUTOFMEMORY : bad_ptr_hr;
+        if (non_empty && w.empty()) return E_INVALIDARG;
+        if (w.empty()) { out.clear(); return S_OK; }
+        char *u = tt_w2u((const WCHAR *)w.c_str(), (int)w.size());
+        if (!u) return E_OUTOFMEMORY;
+        size_t ulen = strlen(u);
+        if (!tt::try_str_reserve(out, ulen)) { free(u); return E_OUTOFMEMORY; }
+        out.assign(u, ulen);
+        free(u);
+        return S_OK;
+    }
+    static HRESULT copy_guest_bytes(const BYTE *value, DWORD len, std::vector<BYTE> &out)
+    {
+        out.clear();
+        if (!len) return S_OK;
+        if (!value || !tt_mem_readable(value, len)) return E_INVALIDARG;
+        if (!tt::try_vec_grow(out, len)) return E_OUTOFMEMORY;
+        out.resize(len);
+        if (!tt_probe_peek_copy(out.data(), value, len)) { out.clear(); return E_INVALIDARG; }
+        return S_OK;
+    }
     /* copies a value with the size protocol (NULL value: the size) */
     template <class N> static HRESULT value_out(const Attr &a, int *type, BYTE *value, N *len)
     {
@@ -2537,7 +2596,7 @@ public:
             tt::ScopedLock l(c_->lock);
             if (!open_ok()) return NS_E_INVALID_REQUEST;
             if (stream && !always_open_ && !c_->by_number(stream)) return E_INVALIDARG;
-            for (const auto &a : c_->attrs) if (a.stream == stream) n++;
+            n = (WORD)c_->stream_attr_count(stream);
         }
         *count = n;
         return S_OK;
@@ -2570,12 +2629,12 @@ public:
     {
         if (!stream || !name || !type || !len) return E_INVALIDARG;
         if (!tt_mem_readable(stream, sizeof(*stream)) || !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
-        size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(name, 4096, &nlen)) return E_POINTER;
+        std::string key;
+        HRESULT khr = peek_guest_u8(name, key, false, E_POINTER);
+        if (khr < 0) return khr;
         WORD stream_val = *stream, vcap = *len;
         asm volatile("" : "+r"(stream_val), "+r"(vcap));
         if (value && vcap && !tt_mem_writable(value, vcap)) return E_POINTER;
-        std::string key = tt::U8(name).c_str();
         Attr snap;
         {
             tt::ScopedLock l(c_->lock);
@@ -2591,18 +2650,19 @@ public:
     HRESULT WINAPI SetAttribute(WORD stream, const WCHAR *name, int type, const BYTE *value, WORD len) override
     {
         if (!name || type < T_DWORD || type > T_GUID) return E_INVALIDARG;
-        size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(name, 4096, &nlen) || nlen == 0) return E_INVALIDARG;
-        if (len && (!value || !tt_mem_readable(value, len))) return E_INVALIDARG;
-        std::string key = tt::U8(name).c_str();
-        std::vector<BYTE> data(value ? value : (const BYTE *)"", (value ? value : (const BYTE *)"") + len);
+        std::string key;
+        HRESULT khr = peek_guest_u8(name, key, true, E_INVALIDARG);
+        if (khr < 0) return khr;
+        std::vector<BYTE> data;
+        HRESULT dhr = copy_guest_bytes(value, len, data);
+        if (dhr < 0) return dhr;
         tt::ScopedLock l(c_->lock);
         if (!open_ok()) return NS_E_INVALID_REQUEST;
         if (Attr *a = c_->find_attr_mut(key.c_str(), stream)) {
             a->type = type;
             a->value = std::move(data);
-        } else {
-            c_->attrs.push_back({ stream, 0, std::move(key), type, std::move(data) });
+        } else if (!c_->push_attr({ stream, 0, std::move(key), type, std::move(data) })) {
+            return E_OUTOFMEMORY;
         }
         return S_OK;
     }
@@ -2781,9 +2841,8 @@ public:
         if (indices && icap && !tt_mem_writable(indices, (size_t)icap * sizeof(WORD))) return E_POINTER;
         std::string n;
         if (name) {
-            size_t nlen = 0;
-            if (!tt_safe_cwcsnlen(name, 4096, &nlen)) return E_POINTER;
-            n = tt::U8(name).c_str();
+            HRESULT nhr = peek_guest_u8(name, n, false, E_POINTER);
+            if (nhr < 0) return nhr;
         }
         std::vector<WORD> found;
         {
@@ -2831,9 +2890,10 @@ public:
     }
     HRESULT WINAPI ModifyAttribute(WORD stream, WORD index, int type, WORD lang, const BYTE *value, DWORD len) override
     {
-        if (type < T_DWORD || type > T_GUID || len > 16u * 1024u * 1024u) return E_INVALIDARG;
-        if (len && (!value || !tt_mem_readable(value, len))) return E_INVALIDARG;
-        std::vector<BYTE> data(value ? value : (const BYTE *)"", (value ? value : (const BYTE *)"") + len);
+        if (type < T_DWORD || type > T_GUID) return E_INVALIDARG;
+        std::vector<BYTE> data;
+        HRESULT dhr = copy_guest_bytes(value, len, data);
+        if (dhr < 0) return dhr;
         tt::ScopedLock l(c_->lock);
         if (!open_ok()) return NS_E_INVALID_REQUEST;
         Attr *a = nth_stream_attr(stream, index);
@@ -2845,19 +2905,20 @@ public:
     }
     HRESULT WINAPI AddAttribute(WORD stream, const WCHAR *name, WORD *index, int type, WORD lang, const BYTE *value, DWORD len) override
     {
-        if (!name || type < T_DWORD || type > T_GUID || len > 16u * 1024u * 1024u) return E_INVALIDARG;
+        if (!name || type < T_DWORD || type > T_GUID) return E_INVALIDARG;
         if (index && !tt_mem_writable(index, sizeof(*index))) return E_POINTER;
-        size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(name, 4096, &nlen) || nlen == 0) return E_INVALIDARG;
-        if (len && (!value || !tt_mem_readable(value, len))) return E_INVALIDARG;
-        std::string key = tt::U8(name).c_str();
-        std::vector<BYTE> data(value ? value : (const BYTE *)"", (value ? value : (const BYTE *)"") + len);
+        std::string key;
+        HRESULT khr = peek_guest_u8(name, key, true, E_INVALIDARG);
+        if (khr < 0) return khr;
+        std::vector<BYTE> data;
+        HRESULT dhr = copy_guest_bytes(value, len, data);
+        if (dhr < 0) return dhr;
         WORD idx = 0;
         {
             tt::ScopedLock l(c_->lock);
             if (!open_ok()) return NS_E_INVALID_REQUEST;
-            for (const auto &a : c_->attrs) if (a.stream == stream) idx++;
-            c_->attrs.push_back({ stream, lang, std::move(key), type, std::move(data) });
+            idx = (WORD)c_->stream_attr_count(stream);
+            if (!c_->push_attr({ stream, lang, std::move(key), type, std::move(data) })) return E_OUTOFMEMORY;
         }
         if (index) *index = idx;
         return S_OK;
@@ -2868,19 +2929,23 @@ public:
         if (!open_ok()) return NS_E_INVALID_REQUEST;
         size_t raw = 0;
         if (!nth_stream_attr(stream, index, &raw)) return E_INVALIDARG;
-        c_->attrs.erase(c_->attrs.begin() + (ptrdiff_t)raw);
+        c_->erase_attr(raw);
         return S_OK;
     }
     HRESULT WINAPI AddCodecInfo(const WCHAR *name, const WCHAR *desc, int type, WORD info_len, BYTE *info) override
     {
         if (!name || !desc) return E_INVALIDARG;
-        size_t nl = 0, dl = 0;
-        if (!tt_safe_cwcsnlen(name, 4096, &nl) || !tt_safe_cwcsnlen(desc, 4096, &dl)) return E_POINTER;
-        if (info_len && (!info || !tt_mem_readable(info, info_len))) return E_INVALIDARG;
-        std::string ns = tt::U8(name).c_str(), ds = tt::U8(desc).c_str();
-        std::vector<BYTE> idata(info ? info : (const BYTE *)"", (info ? info : (const BYTE *)"") + info_len);
+        std::string ns, ds;
+        HRESULT nhr = peek_guest_u8(name, ns, false, E_POINTER);
+        if (nhr < 0) return nhr;
+        HRESULT dhr = peek_guest_u8(desc, ds, false, E_POINTER);
+        if (dhr < 0) return dhr;
+        std::vector<BYTE> idata;
+        HRESULT ihr = copy_guest_bytes(info, info_len, idata);
+        if (ihr < 0) return ihr;
         tt::ScopedLock l(c_->lock);
         if (!open_ok()) return NS_E_INVALID_REQUEST;
+        if (!tt::try_vec_grow(c_->extra_codecs, c_->extra_codecs.size() + 1)) return E_OUTOFMEMORY;
         c_->extra_codecs.push_back({ std::move(ns), std::move(ds), type, std::move(idata) });
         return S_OK;
     }
@@ -5246,7 +5311,7 @@ static void asf_upsert_attr(WmCore &core, WORD stream, WORD lang, const std::str
             return;
         }
     }
-    core.attrs.push_back({ stream, lang, name, type, std::move(data) });
+    core.push_attr({ stream, lang, name, type, std::move(data) });
 }
 
 static int asf_ext_to_wm_type(uint16_t t)

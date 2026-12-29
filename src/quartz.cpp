@@ -613,33 +613,44 @@ static void release_com_safe_undo(void *p) { tt::com_release_safe(static_cast<tt
 static void unpin_filter_box_undo(void *p) { static_cast<FilterBox *>(p)->unpin(); }
 static void unpin_com_box_q_undo(void *p) { static_cast<ComBoxQ *>(p)->unpin(); }
 
-std::vector<IPin_ *> filter_pins(IBaseFilter_ *f, int dir /* -1: all */)
+void filter_pins(IBaseFilter_ *f, int dir /* -1: all */, std::vector<IPin_ *> &out, tt::CallRefs &refs)
 {
-    std::vector<IPin_ *> v;
-    if (!f || !tt_probe_com_slots(f, { 10 })) return v;
+    if (!f || !tt_probe_com_slots(f, { 10 })) return;
     IEnumPins_ *e = nullptr;
     HRESULT ehr;
     { tt::AppCall app; ehr = f->EnumPins(&e); }
-    if (ehr < 0 || !e) return v;
-    tt::CallRefs refs;
-    refs.hold(e, release_com_safe_undo);
-    if (!tt_probe_com_slots(e, { 3 })) return v;
+    if (ehr < 0 || !e) return;
+    tt::CallRefs erefs;
+    erefs.hold(e, release_com_safe_undo);
+    if (!tt_probe_com_slots(e, { 3 })) return;
     IPin_ *p = nullptr; ULONG got = 0;
     for (;;) {
         HRESULT nhr;
         { tt::AppCall app; nhr = e->Next(1, &p, &got); }
         if (nhr != S_OK || got != 1) break;
         if (!p) continue;
-        refs.hold(p, release_com_safe_undo);
+        erefs.hold(p, release_com_safe_undo);
         PIN_DIRECTION d;
         HRESULT qhr = E_FAIL;
         if (dir >= 0 && tt_probe_com_slots(p, { 9 })) { tt::AppCall app; qhr = p->QueryDirection(&d); }
-        if (dir < 0 || (qhr >= 0 && (int)d == dir)) v.push_back(p);
-        else refs.undo(p);
+        if ((dir < 0 || (qhr >= 0 && (int)d == dir)) && tt::try_vec_grow(out, out.size() + 1)) {
+            refs.hold(p, release_com_safe_undo);
+            erefs.give(p);
+            out.push_back(p);
+        } else {
+            erefs.undo(p);
+        }
         p = nullptr;
     }
-    for (auto *kp : v) refs.give(kp);
-    return v;
+}
+std::vector<IPin_ *> filter_pins(IBaseFilter_ *f, int dir /* -1: all */)
+{
+    tt::BoxVec<IPin_ *> bv;
+    if (!bv.v) return {};
+    tt::CallRefs refs;
+    filter_pins(f, dir, *bv.v, refs);
+    for (auto *kp : *bv.v) refs.give(kp);
+    return std::move(*bv.v);
 }
 void release_all(std::vector<IPin_ *> &v) { for (auto *p : v) tt::com_release_safe(p); v.clear(); }
 IBaseFilter_ *pin_filter(IPin_ *p)
@@ -3205,16 +3216,28 @@ HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
 }
 HRESULT GraphMediaFilter::GetSyncSource(IReferenceClock_ **clock)
 {
-    if (!clock) return E_POINTER;
+    if (!tt_probe_out_ptr((void **)clock)) return E_POINTER;
     ComBoxQ *c = nullptr;
     {
         tt::CallLock l(&g->lock_);
         c = g->clock_;
         if (c) c->pin();
     }
-    if (!c) { *clock = nullptr; return S_FALSE; }
-    *clock = static_cast<IReferenceClock_ *>(c->p);
-    (*clock)->AddRef();
+    if (!c) return S_FALSE;
+    tt::UnwindUndo cu(c, unpin_com_box_q_undo);
+    IReferenceClock_ *out = static_cast<IReferenceClock_ *>(c->p);
+    if (!tt::com_addref_safe(out)) {
+        cu.end();
+        c->unpin();
+        return E_FAIL;
+    }
+    if (!tt_probe_poke_copy(clock, &out, sizeof(out))) {
+        tt::com_release_safe(out);
+        cu.end();
+        c->unpin();
+        return E_POINTER;
+    }
+    cu.end();
     c->unpin();
     return S_OK;
 }
