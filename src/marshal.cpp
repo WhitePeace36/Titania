@@ -70,6 +70,20 @@ void safe_release(tt::IUnknown *u)
     DWORD code = 0;
     tt_seh_guard(marshal_release_thunk, u, tt::memory_fault, nullptr, &code);
 }
+template <typename T>
+void marshal_disconnect_thunk(void *arg)
+{
+    if (!tt_probe_com_slots(arg, { 4 }, false)) return;
+    tt::AppCall app;
+    static_cast<T *>(arg)->Disconnect();
+}
+template <typename T>
+void safe_disconnect(T *p)
+{
+    if (!p) return;
+    DWORD code = 0;
+    tt_seh_guard(marshal_disconnect_thunk<T>, p, tt::memory_fault, nullptr, &code);
+}
 void marshal_release_on_apt(tt::IUnknown *u, long apt)
 {
     if (!u) return;
@@ -328,37 +342,65 @@ public:
         if (pdp && !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return E_POINTER;
         if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
         if (pei && !tt_mem_writable(pei, sizeof(EXCEPINFO))) return E_POINTER;
-        tt::DispResult result(pvarRes);
-        if (pei) memset(pei, 0, sizeof(*pei));
+        tt::SelfPin<DispatchExProxy> self_pin(this);
+        if (pei) {
+            EXCEPINFO zero_ei{};
+            if (!tt_probe_poke_copy(pei, &zero_ei, sizeof(zero_ei))) return E_POINTER;
+        }
 
-        DISPPARAMS local_dp = {};
+        DISPPARAMS snap_dp{};
+        if (pdp && !tt_probe_peek_copy(&snap_dp, pdp, sizeof(snap_dp))) return E_POINTER;
         struct ArgsCopyState {
-            std::unique_ptr<VARIANT[]> args;
+            DISPPARAMS *guest_dp = nullptr;   /* tt_heap_alloc (< 2 GiB on i386) */
+            VARIANT *guest_args = nullptr;    /* tt_heap_alloc (< 2 GiB on i386) */
+            VARIANT *guest_res = nullptr;     /* tt_heap_alloc (< 2 GiB on i386) */
+            bool res_owned = false;
             std::unique_ptr<VARTYPE[]> orig_vts;
             std::unique_ptr<uint8_t[]> owned;
             size_t count = 0;
-            void clear()
+            void clear_args()
             {
                 for (size_t i = 0; i < count; i++) {
-                    if (owned[i]) { owned[i] = 0; (void)tt_VariantClear(&args[i]); }
+                    if (owned[i]) { owned[i] = 0; (void)tt_VariantClear(&guest_args[i]); }
                 }
+                if (guest_args) { tt_heap_free(guest_args); guest_args = nullptr; }
+                if (guest_dp) { tt_heap_free(guest_dp); guest_dp = nullptr; }
+            }
+            void clear()
+            {
+                clear_args();
+                if (res_owned && guest_res) {
+                    res_owned = false;
+                    (void)tt_VariantClear(guest_res);
+                }
+                if (guest_res) { tt_heap_free(guest_res); guest_res = nullptr; }
             }
         };
         ArgsCopyState *ac = nullptr;
-        if (pdp) {
-            local_dp = *pdp;
-            if (local_dp.cArgs > 0) {
-                size_t args_bytes = 0;
-                if (!local_dp.rgvarg || !tt::checked_mul((size_t)local_dp.cArgs, sizeof(VARIANT), &args_bytes) ||
-                    !tt_mem_readable(local_dp.rgvarg, args_bytes))
+        if (pdp || pvarRes) {
+            size_t args_bytes = 0;
+            if (pdp && snap_dp.cArgs > 0) {
+                if (!snap_dp.rgvarg || !tt::checked_mul((size_t)snap_dp.cArgs, sizeof(VARIANT), &args_bytes) ||
+                    !tt_mem_readable(snap_dp.rgvarg, args_bytes))
                     return E_INVALIDARG;
-                ac = new (std::nothrow) ArgsCopyState;
-                if (!ac) return E_OUTOFMEMORY;
-                ac->args.reset(new (std::nothrow) VARIANT[local_dp.cArgs]);
-                ac->orig_vts.reset(new (std::nothrow) VARTYPE[local_dp.cArgs]);
-                ac->owned.reset(new (std::nothrow) uint8_t[local_dp.cArgs]());
-                if (!ac->args || !ac->orig_vts || !ac->owned) { delete ac; return E_OUTOFMEMORY; }
-                ac->count = local_dp.cArgs;
+            }
+            ac = new (std::nothrow) ArgsCopyState;
+            if (!ac) return E_OUTOFMEMORY;
+            if (pdp) {
+                ac->guest_dp = (DISPPARAMS *)tt_heap_alloc(sizeof(DISPPARAMS), true);
+                if (!ac->guest_dp) { ac->clear(); delete ac; return E_OUTOFMEMORY; }
+                if (snap_dp.cArgs > 0) {
+                    ac->guest_args = (VARIANT *)tt_heap_alloc(args_bytes, true);
+                    ac->orig_vts.reset(new (std::nothrow) VARTYPE[snap_dp.cArgs]);
+                    ac->owned.reset(new (std::nothrow) uint8_t[snap_dp.cArgs]());
+                    if (!ac->guest_args || !ac->orig_vts || !ac->owned) { ac->clear(); delete ac; return E_OUTOFMEMORY; }
+                    ac->count = snap_dp.cArgs;
+                }
+            }
+            if (pvarRes) {
+                ac->guest_res = (VARIANT *)tt_heap_alloc(sizeof(VARIANT), true);
+                if (!ac->guest_res) { ac->clear(); delete ac; return E_OUTOFMEMORY; }
+                tt_VariantInit(ac->guest_res);
             }
         }
         tt::UnwindUndo ac_undo(ac, [](void *p) {
@@ -367,14 +409,21 @@ public:
             s->clear();
             delete s;
         });
-        if (ac) {
-            for (UINT i = 0; i < local_dp.cArgs; i++) {
-                tt_VariantInit(&ac->args[i]);
-                ac->orig_vts[i] = local_dp.rgvarg[i].vt;
-                if (ac->orig_vts[i] & 0x4000u /* VT_BYREF */) {
-                    ac->args[i] = local_dp.rgvarg[i];
+        if (ac && ac->guest_dp) {
+            for (UINT i = 0; i < snap_dp.cArgs; i++) {
+                VARIANT src_v{};
+                if (!tt_probe_peek_copy(&src_v, snap_dp.rgvarg + i, sizeof(VARIANT))) {
+                    ac->clear();
+                    ac_undo.end();
+                    delete ac;
+                    return E_INVALIDARG;
+                }
+                tt_VariantInit(&ac->guest_args[i]);
+                ac->orig_vts[i] = src_v.vt;
+                if (src_v.vt & 0x4000u /* VT_BYREF */) {
+                    ac->guest_args[i] = src_v;
                 } else {
-                    HRESULT chr = tt_VariantCopy(&ac->args[i], &local_dp.rgvarg[i]);
+                    HRESULT chr = tt_VariantCopy(&ac->guest_args[i], &src_v);
                     if (chr < 0) {
                         ac->clear();
                         ac_undo.end();
@@ -384,34 +433,63 @@ public:
                     ac->owned[i] = 1;
                 }
             }
-            local_dp.rgvarg = ac->args.get();
+            *ac->guest_dp = snap_dp;
+            if (ac->guest_args) ac->guest_dp->rgvarg = ac->guest_args;
         }
+        if (ac && ac->guest_res) ac->res_owned = true;
         HRESULT hr = marshal_apt_invoke(src_apt_, [&]() {
             return target_->InvokeEx(id, lcid, (WORD)(wFlags & 0x0Fu),
-                                     pdp ? &local_dp : nullptr, pvarRes, pei, pspCaller);
+                                     (ac && ac->guest_dp) ? ac->guest_dp : nullptr,
+                                     (ac && ac->guest_res) ? ac->guest_res : nullptr,
+                                     pei, pspCaller);
         });
         bool bad_callee = false;
-        if (ac) {
+        if (ac && ac->guest_args) {
             for (size_t i = 0; i < ac->count; i++) {
-                if (ac->args[i].vt != ac->orig_vts[i]) {
+                VARTYPE cur_vt = 0;
+                if (!tt_probe_peek_copy(&cur_vt, &ac->guest_args[i].vt, sizeof(cur_vt)) ||
+                    cur_vt != ac->orig_vts[i]) {
                     bad_callee = true;
                     break;
+                }
+            }
+        }
+        if (bad_callee) {
+            ac->clear();
+            ac_undo.end();
+            delete ac;
+            if (pvarRes) {
+                VARIANT zv{};
+                tt_VariantInit(&zv);
+                (void)tt_probe_poke_copy(pvarRes, &zv, sizeof(zv));
+            }
+            return (HRESULT)0x80020010; /* DISP_E_BADCALLEE */
+        }
+        if (ac) ac->clear_args();
+        if (hr == (HRESULT)0x80020009 /* DISP_E_EXCEPTION */ && pei) {
+            HRESULT (WINAPI *fill)(EXCEPINFO *) = nullptr;
+            if (tt_probe_peek_copy(&fill, &pei->pfnDeferredFillIn, sizeof(fill)) &&
+                fill && tt_code_callable((const void *)fill)) {
+                { tt::AppCall app; fill(pei); }
+                HRESULT (WINAPI *null_fill)(EXCEPINFO *) = nullptr;
+                (void)tt_probe_poke_copy(&pei->pfnDeferredFillIn, &null_fill, sizeof(null_fill));
+            }
+        }
+        if (ac) {
+            if (pvarRes && ac->guest_res) {
+                VARIANT res_snap{};
+                tt_VariantInit(&res_snap);
+                if (tt_probe_peek_copy(&res_snap, ac->guest_res, sizeof(res_snap)) &&
+                    tt_mem_writable(pvarRes, sizeof(*pvarRes)) &&
+                    tt_probe_poke_copy(pvarRes, &res_snap, sizeof(res_snap))) {
+                    ac->res_owned = false;
+                } else if (hr >= 0) {
+                    hr = E_POINTER;
                 }
             }
             ac->clear();
             ac_undo.end();
             delete ac;
-        }
-        if (bad_callee) {
-            if (hr >= 0 && pvarRes) (void)tt_VariantClear(pvarRes);
-            return (HRESULT)0x80020010; /* DISP_E_BADCALLEE */
-        }
-        if (hr == (HRESULT)0x80020009 /* DISP_E_EXCEPTION */ && pei) {
-            auto fill = pei->pfnDeferredFillIn;
-            if (fill && tt_code_callable((const void *)fill)) {
-                { tt::AppCall app; fill(pei); }
-                pei->pfnDeferredFillIn = nullptr;
-            }
         }
         return hr;
     }
@@ -881,24 +959,6 @@ static StubMgr *stub_get_or_create(tt::IUnknown *id, long apt)
     return winner;
 }
 
-static bool stub_add_strong(StubMgr *sm)
-{
-    if (!sm) return false;
-    bool call_ec = false;
-    tt::IUnknown *id = nullptr;
-    void *vtbl = nullptr;
-    {
-        tt::ScopedLock l(table_lock);
-        if (sm->disconnected) return false;
-        sm->ext_strong_refs++;
-        call_ec = sm->has_ec;
-        id = sm->identity;
-        vtbl = sm->orig_vtbl;
-    }
-    if (call_ec) invoke_extconn(id, vtbl, true, false);
-    return true;
-}
-
 /* Running (non-suspended, non-terminated) pinners on other threads; tt_thread_tid_stopped arms look_epoch
  * so SuspendThread/TerminateThread wakes tt_cond_wait_look(&table_cv, &table_lock). */
 static bool stub_has_other_running_pinner_locked(StubMgr *sm)
@@ -990,6 +1050,56 @@ static void stub_unpin_undo_cb(void *p)
     sm->release_cpp_deferred();
 }
 
+static bool stub_add_strong(StubMgr *sm)
+{
+    if (!sm) return false;
+    if (sm->has_ec) {
+        marshal_drain_retired();
+        marshal_drain_teardowns();
+    }
+    StubPinUndo *pu = sm->has_ec ? new (std::nothrow) StubPinUndo{ sm, tt_current()->tid } : nullptr;
+    bool call_ec = false;
+    bool pinned = false;
+    tt::IUnknown *id = nullptr;
+    void *vtbl = nullptr;
+    tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
+    tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
+    {
+        tt::ScopedLock l(table_lock);
+        if (sm->disconnected) { delete pu; return false; }
+        if (sm->has_ec && (!pu || !tt::try_vec_grow(sm->pinners.tids, sm->pinners.tids.size() + 1))) {
+            delete pu;
+            return false;
+        }
+        sm->ext_strong_refs++;
+        call_ec = sm->has_ec;
+        id = sm->identity;
+        vtbl = sm->orig_vtbl;
+        if (call_ec) {
+            sm->addref_cpp();
+            sm->pinners.enter();
+            td_drain_u.held((void *)1);
+            pin_u.held(pu);
+            pinned = true;
+        }
+    }
+    if (!pinned) delete pu;
+    if (call_ec) invoke_extconn(id, vtbl, true, false);
+    if (pinned) {
+        StubTeardown deferred_td;
+        {
+            tt::ScopedLock l(table_lock);
+            pin_u.end();
+            td_drain_u.end();
+            deferred_td = stub_unpin_locked(sm);
+        }
+        delete pu;
+        stub_finish_teardown(deferred_td, true);
+        sm->release_cpp();
+    }
+    return true;
+}
+
 static void stub_release_strong(StubMgr *sm, bool last_release_closes, bool async_teardown = false)
 {
     if (!sm) return;
@@ -1014,12 +1124,14 @@ static void stub_release_strong(StubMgr *sm, bool last_release_closes, bool asyn
             vtbl = sm->orig_vtbl;
             destroyed = !sm->disconnecting && (sm->ext_strong_refs == 0) &&
                         (sm->weak_refs == 0 || (last_release_closes && !sm->has_ec));
-            if (call_ec && pu) {
+            if (call_ec && pu && tt::try_vec_grow(sm->pinners.tids, sm->pinners.tids.size() + 1)) {
                 sm->addref_cpp();
                 sm->pinners.enter();
                 td_drain_u.held((void *)1);
                 pin_u.held(pu);
                 pinned = true;
+            } else if (call_ec) {
+                call_ec = false; /* OOM: never invoke guest extconn without pinning identity */
             }
             if (destroyed) td = stub_detach_or_defer_locked(sm);
         }
@@ -1528,46 +1640,6 @@ public:
         if (!sm) return E_OUTOFMEMORY;
         bool strong = !(flags & MSHLFLAGS_TABLEWEAK);
         bool add_weak = !strong && !from_proxy_; /* Marshaling a client proxy TABLEWEAK does not add a server weak ref (marshal.c:1170) */
-        uint64_t cookie = 0;
-        bool disc = false;
-        bool reused = false;
-        bool call_ec = false;
-        tt::IUnknown *ec_id = nullptr;
-        void *ec_vtbl = nullptr;
-        {
-            tt::ScopedLock l(table_lock);
-            if (sm->disconnected) {
-                disc = true;
-            } else {
-                if (ps_found) {
-                    bool has_ps = false;
-                    for (const GUID &g : sm->ps_created_iids) if (g == iid) { has_ps = true; break; }
-                    if (!has_ps) sm->ps_created_iids.push_back(iid);
-                }
-                if (add_weak) sm->weak_refs++;
-                if (flags == MSHLFLAGS_NORMAL) {
-                    for (Entry *e : sm->entries[0]) {
-                        if (e->iid == iid && e->apt == apt) {
-                            cookie = e->cookie;
-                            e->marshals++;
-                            reused = true;
-                            break;
-                        }
-                    }
-                }
-                if (!reused) {
-                    cookie = next_cookie++;
-                    table_push({ cookie, sm, iid, flags, apt, 1 });
-                    if (strong) {
-                        sm->ext_strong_refs++;
-                        call_ec = sm->has_ec;
-                        ec_id = sm->identity;
-                        ec_vtbl = sm->orig_vtbl;
-                    }
-                }
-            }
-        }
-        if (disc) { sm->release_cpp(); return CO_E_OBJNOTCONNECTED; }
         struct EntryGuard {
             StubMgr *sm;
             uint64_t cookie;
@@ -1587,6 +1659,89 @@ public:
                 else if (add_weak) stub_release_weak(sm);
             }
         };
+        bool need_ec_pin = strong && sm->has_ec;
+        if (need_ec_pin) {
+            marshal_drain_retired();
+            marshal_drain_teardowns();
+        }
+        StubPinUndo *pu = need_ec_pin ? new (std::nothrow) StubPinUndo{ sm, tt_current()->tid } : nullptr;
+        if (need_ec_pin && !pu) { sm->release_cpp(); return E_OUTOFMEMORY; }
+        EntryGuard *eg = (!trusted_mem_st || need_ec_pin) ? new (std::nothrow) EntryGuard{ sm, 0, strong, add_weak } : nullptr;
+        if ((!trusted_mem_st || need_ec_pin) && !eg) { delete pu; sm->release_cpp(); return E_OUTOFMEMORY; }
+        uint64_t cookie = 0;
+        bool disc = false;
+        bool oom = false;
+        bool reused = false;
+        bool call_ec = false;
+        bool pinned = false;
+        tt::IUnknown *ec_id = nullptr;
+        void *ec_vtbl = nullptr;
+        tt::UnwindUndo sm_undo(sm, [](void *p) { static_cast<StubMgr *>(p)->release_cpp(); });
+        tt::UnwindUndo entry_undo(nullptr, [](void *p) {
+            if (!p) return;
+            auto *g = static_cast<EntryGuard *>(p);
+            g->rollback();
+            delete g;
+        });
+        tt::UnwindUndo td_drain_u(nullptr, [](void *p) { if (p) marshal_drain_teardowns(); });
+        tt::UnwindUndo pin_u(nullptr, stub_unpin_undo_cb, true);
+        {
+            tt::ScopedLock l(table_lock);
+            if (sm->disconnected) {
+                disc = true;
+            } else {
+                if (flags == MSHLFLAGS_NORMAL) {
+                    for (Entry *e : sm->entries[0]) {
+                        if (e->iid == iid && e->apt == apt) {
+                            cookie = e->cookie;
+                            reused = true;
+                            break;
+                        }
+                    }
+                }
+                if (!reused && need_ec_pin && !tt::try_vec_grow(sm->pinners.tids, sm->pinners.tids.size() + 1)) {
+                    oom = true;
+                } else {
+                    if (ps_found) {
+                        bool has_ps = false;
+                        for (const GUID &g : sm->ps_created_iids) if (g == iid) { has_ps = true; break; }
+                        if (!has_ps) sm->ps_created_iids.push_back(iid);
+                    }
+                    if (add_weak) sm->weak_refs++;
+                    if (reused) {
+                        if (Entry *e = table_find(cookie)) e->marshals++;
+                    } else {
+                        cookie = next_cookie++;
+                        table_push({ cookie, sm, iid, flags, apt, 1 });
+                        if (strong) {
+                            sm->ext_strong_refs++;
+                            call_ec = sm->has_ec;
+                            ec_id = sm->identity;
+                            ec_vtbl = sm->orig_vtbl;
+                            if (call_ec) {
+                                sm->addref_cpp();
+                                sm->pinners.enter();
+                                td_drain_u.held((void *)1);
+                                pin_u.held(pu);
+                                pinned = true;
+                            }
+                        }
+                    }
+                    if (eg) {
+                        eg->cookie = cookie;
+                        entry_undo.held(eg);
+                    }
+                }
+            }
+        }
+        if (!pinned) { delete pu; pu = nullptr; }
+        if (disc || oom) {
+            entry_undo.end();
+            delete eg;
+            sm_undo.end();
+            sm->release_cpp();
+            return disc ? CO_E_OBJNOTCONNECTED : E_OUTOFMEMORY;
+        }
         StdObjRefWire std_ref{};
         std_ref.flags = 0;
         std_ref.cPublicRefs = (flags & (MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK)) ? 0u : 5u;
@@ -1610,34 +1765,27 @@ public:
             sw.std = std_ref;
             return write_all(st, &sw, sizeof sw, trusted_mem_st);
         };
-        if (!call_ec && trusted_mem_st) {
-            /* Freshly created builtin memory stream (unseen by guest) cannot invoke guest code or unwind via SEH. */
-            hr = write_objref();
-            if (hr < 0) {
-                tt::UnwindUndo sm_undo(sm, [](void *p) { static_cast<StubMgr *>(p)->release_cpp(); });
-                EntryGuard{ sm, cookie, strong, add_weak }.rollback();
-                sm_undo.end();
+        if (call_ec) {
+            invoke_extconn(ec_id, ec_vtbl, true, false);
+            if (pinned) {
+                StubTeardown deferred_td;
+                {
+                    tt::ScopedLock l(table_lock);
+                    pin_u.end();
+                    td_drain_u.end();
+                    deferred_td = stub_unpin_locked(sm);
+                }
+                delete pu;
+                stub_finish_teardown(deferred_td, true);
+                sm->release_cpp();
             }
-            sm->release_cpp();
-            return hr;
         }
-        tt::UnwindUndo sm_undo(sm, [](void *p) { static_cast<StubMgr *>(p)->release_cpp(); });
-        EntryGuard *eg = new (std::nothrow) EntryGuard{ sm, cookie, strong, add_weak };
-        if (!eg) {
-            EntryGuard{ sm, cookie, strong, add_weak }.rollback();
-            sm_undo.end();
-            sm->release_cpp();
-            return E_OUTOFMEMORY;
-        }
-        tt::UnwindUndo entry_undo(eg, [](void *p) {
-            auto *g = static_cast<EntryGuard *>(p);
-            g->rollback();
-            delete g;
-        });
-        if (call_ec) invoke_extconn(ec_id, ec_vtbl, true, false);
         hr = write_objref();
         entry_undo.end();
-        if (hr < 0) eg->rollback();
+        if (hr < 0) {
+            if (eg) eg->rollback();
+            else EntryGuard{ sm, cookie, strong, add_weak }.rollback();
+        }
         delete eg;
         sm_undo.end();
         sm->release_cpp();
@@ -2045,6 +2193,22 @@ struct InprocProxyManager {
             return hr;
         }
     } cf;
+    struct ProxySelfPin {
+        InprocProxyManager *m_;
+        tt::UnwindUndo u_;
+        static void drop(void *p) { if (p && !tt_unwind_ending) static_cast<InprocProxyManager *>(p)->release(); }
+        __attribute__((always_inline)) explicit ProxySelfPin(InprocProxyManager *m) : m_(m), u_(nullptr, drop)
+        {
+            if (m_) { m_->addref(); u_.held(m_); }
+        }
+        __attribute__((always_inline)) ~ProxySelfPin()
+        {
+            u_.end();
+            if (m_) m_->release();
+        }
+        ProxySelfPin(const ProxySelfPin &) = delete;
+        ProxySelfPin &operator=(const ProxySelfPin &) = delete;
+    };
     struct Marshal final : IMarshal_ {
         InprocProxyManager *m;
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return m->qi(iid, out); }
@@ -2052,7 +2216,9 @@ struct InprocProxyManager {
         ULONG WINAPI Release() override { return m->release(); }
         HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *clsid) override
         {
-            if (!clsid || !tt_poke_copy(clsid, &CLSID_StdMarshal_, sizeof(*clsid))) return E_POINTER;
+            if (!clsid || !tt_mem_writable(clsid, sizeof(*clsid)) ||
+                !tt_poke_copy(clsid, &CLSID_StdMarshal_, sizeof(*clsid)))
+                return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
@@ -2064,6 +2230,7 @@ struct InprocProxyManager {
         {
             if (m->rpc_disconnected || __atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE))
                 return CO_E_OBJNOTCONNECTED;
+            ProxySelfPin pin(m);
             tt::IUnknown *id = m->stub_identity_ref();
             if (!id && m->stub) return CO_E_OBJNOTCONNECTED;
             tt::UnwindUndo id_undo(id, [](void *p) { if (p) safe_release(static_cast<tt::IUnknown *>(p)); });
@@ -2087,9 +2254,12 @@ struct InprocProxyManager {
         }
         HRESULT WINAPI DisconnectObject(DWORD r) override
         {
+            ProxySelfPin pin(m);
             tt::IUnknown *id = m->stub_identity_ref();
+            tt::UnwindUndo id_undo(id, [](void *p) { if (p) safe_release(static_cast<tt::IUnknown *>(p)); });
             StdMarshal sm(id, m->src_apt);
             HRESULT hr = sm.DisconnectObject(r);
+            id_undo.end();
             if (id) safe_release(id);
             return hr;
         }
@@ -2175,12 +2345,14 @@ struct InprocProxyManager {
             if (!pProxy) return E_INVALIDARG;
             if (m->is_local(pProxy)) return E_NOINTERFACE;
             if (!m->is_proxy_iface(pProxy)) return E_INVALIDARG;
+            ProxySelfPin pin(m);
             if (!m->stub || !stub_add_strong(m->stub)) return CO_E_OBJNOTCONNECTED;
             auto *copy = new (std::nothrow) InprocProxyManager(m->stub, m->src_apt, tt_com_apartment(), true, false);
             if (!copy) {
                 stub_release_strong(m->stub, true);
                 return E_OUTOFMEMORY;
             }
+            tt::UnwindUndo copy_u(copy, [](void *p) { if (p) static_cast<InprocProxyManager *>(p)->release(); });
             pthread_mutex_lock(&m->lock);
             copy->authn_svc = m->authn_svc;
             copy->authz_svc = m->authz_svc;
@@ -2190,8 +2362,17 @@ struct InprocProxyManager {
             std::u16string princ_copy = m->princ;
             pthread_mutex_unlock(&m->lock);
             copy->princ.swap(princ_copy);
-            HRESULT hr = copy->qi(pProxy == &m->cf ? IID_IClassFactory_m : IID_IUnknown, (void **)ppCopy);
+            void *out_ptr = nullptr;
+            HRESULT hr = copy->qi(pProxy == &m->cf ? IID_IClassFactory_m : IID_IUnknown, &out_ptr);
+            copy_u.end();
             copy->release();
+            if (hr >= 0 && out_ptr) {
+                if (!tt_mem_writable(ppCopy, sizeof(*ppCopy)) ||
+                    !tt_poke(ppCopy, static_cast<tt::IUnknown *>(out_ptr))) {
+                    safe_release(static_cast<tt::IUnknown *>(out_ptr));
+                    return E_POINTER;
+                }
+            }
             return hr;
         }
     } clisec;
@@ -2206,16 +2387,55 @@ struct InprocProxyManager {
             size_t bytes = 0;
             if (!tt::checked_mul((size_t)cMQIs, sizeof(MULTI_QI_m), &bytes) || !tt_mem_writable(pMQIs, bytes))
                 return E_INVALIDARG;
+            ProxySelfPin pin(m);
+            struct MqiStage {
+                std::vector<MULTI_QI_m> items;
+                std::vector<GUID> iids;
+                std::vector<uint8_t> valid;
+                bool committed = false;
+                static void drop(MqiStage *s)
+                {
+                    if (!s || s->committed) return;
+                    for (auto &it : s->items) {
+                        if (tt::IUnknown *u = it.pItf) {
+                            it.pItf = nullptr;
+                            safe_release(u);
+                        }
+                    }
+                }
+            };
+            tt::Box<MqiStage, MqiStage::drop> st;
+            if (!st || !tt::try_vec_grow(st->items, (size_t)cMQIs) ||
+                !tt::try_vec_grow(st->iids, (size_t)cMQIs) ||
+                !tt::try_vec_grow(st->valid, (size_t)cMQIs))
+                return E_OUTOFMEMORY;
+            st->items.resize(cMQIs);
+            st->iids.resize(cMQIs);
+            st->valid.assign(cMQIs, 0);
+            if (!tt_peek_copy(st->items.data(), pMQIs, bytes)) return E_INVALIDARG;
+            for (ULONG i = 0; i < cMQIs; i++) {
+                st->items[i].pItf = nullptr;
+                st->items[i].hr = E_NOINTERFACE;
+                if (st->items[i].pIID && tt_peek_copy(&st->iids[i], st->items[i].pIID, sizeof(GUID)))
+                    st->valid[i] = 1;
+            }
             ULONG ok = 0;
             for (ULONG i = 0; i < cMQIs; i++) {
-                pMQIs[i].pItf = nullptr;
-                if (!pMQIs[i].pIID || !tt_mem_readable(pMQIs[i].pIID, sizeof(GUID))) {
-                    pMQIs[i].hr = E_INVALIDARG;
+                if (!st->valid[i]) {
+                    st->items[i].hr = E_INVALIDARG;
                     continue;
                 }
-                pMQIs[i].hr = m->qi(*pMQIs[i].pIID, (void **)&pMQIs[i].pItf);
-                if (pMQIs[i].hr >= 0) ok++;
+                void *itf = nullptr;
+                HRESULT ihr = m->qi(st->iids[i], &itf);
+                st->items[i].hr = ihr;
+                if (ihr >= 0) {
+                    st->items[i].pItf = static_cast<tt::IUnknown *>(itf);
+                    ok++;
+                }
             }
+            if (!tt_mem_writable(pMQIs, bytes) || !tt_poke_copy(pMQIs, st->items.data(), bytes))
+                return E_POINTER;
+            st->committed = true;
             return ok == cMQIs ? S_OK : (ok ? S_FALSE : E_NOINTERFACE);
         }
     } mqi;
@@ -2232,7 +2452,93 @@ struct InprocProxyManager {
     DWORD authn_svc = 10 /* RPC_C_AUTHN_WINNT */, authz_svc = 0, authn_level = 2 /* CONNECT */, imp_level = 3 /* IMPERSONATE */, caps = 0;
     std::u16string princ;
     std::vector<PsBinding> ps_bindings;
+    bool detached_ = false;
     size_t at_active = 0, at_stub = 0;   /* places in active_proxies and stub->proxies */
+
+    struct ProxyTeardown {
+        std::vector<PsBinding> bindings;
+        tt::IUnknown *pending_rel = nullptr;
+        tt::IUnknown *handler_inner = nullptr;
+        StubMgr *stub = nullptr;
+        bool drop_strong = false;
+        void finish()
+        {
+            if (tt::IUnknown *pr = pending_rel) {
+                pending_rel = nullptr;
+                safe_release(pr);
+            }
+            while (!bindings.empty()) {
+                PsBinding &b = bindings.back();
+                if (b.chan) b.chan->mark_disconnected();
+                if (auto *pb = b.proxy_buf) {
+                    b.proxy_buf = nullptr;
+                    pending_rel = pb;
+                    safe_disconnect(pb);
+                    pending_rel = nullptr;
+                    safe_release(pb);
+                }
+                if (auto *sb = b.stub_buf) {
+                    b.stub_buf = nullptr;
+                    pending_rel = sb;
+                    safe_disconnect(sb);
+                    pending_rel = nullptr;
+                    safe_release(sb);
+                }
+                if (auto *ch = b.chan) {
+                    b.chan = nullptr;
+                    ch->Release();
+                }
+                bindings.pop_back();
+            }
+            if (tt::IUnknown *hi = handler_inner) {
+                handler_inner = nullptr;
+                safe_release(hi);
+            }
+            if (drop_strong && stub) {
+                drop_strong = false;
+                stub_release_strong(stub, true);
+            }
+            if (StubMgr *sm = stub) {
+                stub = nullptr;
+                sm->release_cpp();
+            }
+        }
+    };
+    ProxyTeardown *detach_for_teardown()
+    {
+        auto *td = new (std::nothrow) ProxyTeardown();
+        if (!td) return nullptr;
+        bool drop_strong = false;
+        {
+            tt::ScopedLock l(table_lock);
+            list_del(active_proxies, this, &InprocProxyManager::at_active);
+            if (stub) list_del(stub->proxies, this, &InprocProxyManager::at_stub);
+            drop_strong = stub_strong_held;
+            stub_strong_held = false;
+        }
+        pthread_mutex_lock(&lock);
+        td->bindings.swap(ps_bindings);
+        pthread_mutex_unlock(&lock);
+        td->handler_inner = handler_inner;
+        handler_inner = nullptr;
+        td->stub = stub;
+        stub = nullptr;
+        td->drop_strong = drop_strong;
+        detached_ = true;
+        return td;
+    }
+    static void finish_proxy_teardown(ProxyTeardown *td)
+    {
+        if (!td) return;
+        tt::UnwindUndo u(td, [](void *p) {
+            auto *t = static_cast<ProxyTeardown *>(p);
+            t->finish();
+            delete t;
+        });
+        td->finish();
+        u.end();
+        delete td;
+    }
 
     InprocProxyManager(StubMgr *sm, long src, long dst, bool holds_strong, bool rpc_disc)
         : stub(sm), src_apt(src), dst_apt(dst), rpc_disconnected(rpc_disc), stub_strong_held(holds_strong)
@@ -2251,29 +2557,37 @@ struct InprocProxyManager {
     }
     ~InprocProxyManager()
     {
-        bool drop_strong = false;
-        {
-            tt::ScopedLock l(table_lock);
-            list_del(active_proxies, this, &InprocProxyManager::at_active);
-            if (stub) list_del(stub->proxies, this, &InprocProxyManager::at_stub);
-            drop_strong = stub_strong_held;
-            stub_strong_held = false;
+        if (!detached_) {
+            if (ProxyTeardown *td = detach_for_teardown()) {
+                pthread_mutex_destroy(&lock);
+                finish_proxy_teardown(td);
+                return;
+            }
+            /* OOM fallback: detach and tear down safely without bare guest calls. */
+            bool drop_strong = false;
+            {
+                tt::ScopedLock l(table_lock);
+                list_del(active_proxies, this, &InprocProxyManager::at_active);
+                if (stub) list_del(stub->proxies, this, &InprocProxyManager::at_stub);
+                drop_strong = stub_strong_held;
+                stub_strong_held = false;
+            }
+            while (!ps_bindings.empty()) {
+                PsBinding b = ps_bindings.back();
+                ps_bindings.pop_back();
+                if (b.chan) b.chan->mark_disconnected();
+                if (b.proxy_buf) { safe_disconnect(b.proxy_buf); safe_release(b.proxy_buf); }
+                if (b.stub_buf) { safe_disconnect(b.stub_buf); safe_release(b.stub_buf); }
+                if (b.chan) b.chan->Release();
+            }
+            if (handler_inner) {
+                tt::IUnknown *hi = handler_inner;
+                handler_inner = nullptr;
+                safe_release(hi);
+            }
+            if (drop_strong && stub) stub_release_strong(stub, true);
+            if (stub) { StubMgr *sm = stub; stub = nullptr; sm->release_cpp(); }
         }
-        std::vector<PsBinding> bindings;
-        pthread_mutex_lock(&lock);
-        bindings.swap(ps_bindings);
-        pthread_mutex_unlock(&lock);
-        for (auto &b : bindings) {
-            if (b.proxy_buf) { b.proxy_buf->Disconnect(); b.proxy_buf->Release(); }
-            if (b.stub_buf) { b.stub_buf->Disconnect(); b.stub_buf->Release(); }
-            if (b.chan) b.chan->Release();
-        }
-        if (handler_inner) {
-            safe_release(handler_inner);
-            handler_inner = nullptr;
-        }
-        if (drop_strong && stub) stub_release_strong(stub, true);
-        if (stub) stub->release_cpp();
         pthread_mutex_destroy(&lock);
     }
     tt::IUnknown *stub_identity_ref() const
@@ -2303,23 +2617,43 @@ struct InprocProxyManager {
     ULONG release()
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (!r) {
+            ProxyTeardown *td = detach_for_teardown();
+            delete this;
+            if (td) finish_proxy_teardown(td);
+        }
         return (ULONG)r;
     }
     HRESULT qi(const GUID &iid, void **out)
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        GUID local_iid = *p;
-        if (local_iid == IID_IUnknown || local_iid == orpc::IID_TitaniaInprocProxy) { *out = &unk; addref(); return S_OK; }
+        GUID local_iid{};
+        if (!p || !tt_peek_copy(&local_iid, p, sizeof(GUID))) return E_INVALIDARG;
+        if (local_iid == IID_IUnknown || local_iid == orpc::IID_TitaniaInprocProxy) {
+            addref();
+            if (!tt_poke(out, static_cast<void *>(&unk))) { release(); return E_POINTER; }
+            return S_OK;
+        }
         long cur = tt_com_apartment();
         if (dst_apt >= 0 && cur != dst_apt) return RPC_E_WRONG_THREAD_M;
         if (local_iid == IID_IRemUnknown_m || local_iid == IID_IRemUnknown2_m) return E_NOINTERFACE;
-        if (local_iid == IID_IMarshal_ || local_iid == IID_IMarshal2_m) { *out = &marshal; addref(); return S_OK; }
-        if (local_iid == IID_IClientSecurity_m) { *out = &clisec; addref(); return S_OK; }
-        if (local_iid == IID_IMultiQI_m) { *out = &mqi; addref(); return S_OK; }
+        if (local_iid == IID_IMarshal_ || local_iid == IID_IMarshal2_m) {
+            addref();
+            if (!tt_poke(out, static_cast<void *>(&marshal))) { release(); return E_POINTER; }
+            return S_OK;
+        }
+        if (local_iid == IID_IClientSecurity_m) {
+            addref();
+            if (!tt_poke(out, static_cast<void *>(&clisec))) { release(); return E_POINTER; }
+            return S_OK;
+        }
+        if (local_iid == IID_IMultiQI_m) {
+            addref();
+            if (!tt_poke(out, static_cast<void *>(&mqi))) { release(); return E_POINTER; }
+            return S_OK;
+        }
         addref();
         tt::CallRefs self_pin;
         self_pin.hold(this, [](void *x) { static_cast<InprocProxyManager *>(x)->release(); });
@@ -2689,12 +3023,14 @@ void tt_marshal_revoke_apartment(long apt)
                 has_ec = target->has_ec;
                 id = target->identity;
                 vtbl = target->orig_vtbl;
-                if (has_ec && rem_strong > 0 && pu) {
+                if (has_ec && rem_strong > 0 && pu && tt::try_vec_grow(target->pinners.tids, target->pinners.tids.size() + 1)) {
                     target->addref_cpp();
                     target->pinners.enter();
                     td_drain_u.held((void *)1);
                     pin_u.held(pu);
                     pinned = true;
+                } else if (has_ec && rem_strong > 0) {
+                    has_ec = false;
                 }
                 td = stub_detach_or_defer_locked(target); /* removes target from stubs_by_oid */
             }
@@ -3046,20 +3382,31 @@ struct Ftm {
 HRESULT WINAPI FtmInner::QueryInterface(const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_poke(out, (void *)nullptr)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-    if (*piid == IID_IUnknown) { *out = this; AddRef(); return S_OK; }
-    if (*piid == IID_IMarshal_ || *piid == IID_IMarshal2_m) {
-        if (ftm->is_agg() && !tt::com_outer_slot_ok(ftm->outer, 1)) return E_FAIL;
-        ftm->outer_addref();
-        *out = &ftm->marshal;
+    GUID local_iid{};
+    if (!piid || !tt_peek_copy(&local_iid, piid, sizeof(GUID))) return E_POINTER;
+    if (local_iid == IID_IUnknown) {
+        AddRef();
+        if (!tt_poke(out, static_cast<void *>(this))) { Release(); return E_POINTER; }
         return S_OK;
     }
-    if (*piid == IID_IAgileObject_m) {
-        if (ftm->is_agg() && !tt::com_outer_slot_ok(ftm->outer, 1)) return E_FAIL;
-        ftm->outer_addref();
-        *out = &ftm->agile;
+    if (local_iid == IID_IMarshal_ || local_iid == IID_IMarshal2_m || local_iid == IID_IAgileObject_m) {
+        void *iface = (local_iid == IID_IAgileObject_m)
+            ? static_cast<void *>(&ftm->agile)
+            : static_cast<void *>(&ftm->marshal);
+        if (ftm->is_agg()) {
+            if (!tt::com_outer_slot_ok(ftm->outer, 1)) return E_FAIL;
+            tt::SelfPin<FtmInner> pin(this);
+            ftm->outer_addref();
+            if (!tt_mem_writable(out, sizeof(void *)) || !tt_poke(out, iface)) {
+                ftm->outer_release();
+                return E_POINTER;
+            }
+            return S_OK;
+        }
+        AddRef();
+        if (!tt_poke(out, iface)) { Release(); return E_POINTER; }
         return S_OK;
     }
     return E_NOINTERFACE;
@@ -3092,17 +3439,19 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IMarshal_ || *piid == IID_IMarshal2_m) {
+        GUID local_iid{};
+        if (!piid || !tt_peek_copy(&local_iid, piid, sizeof(GUID))) return E_POINTER;
+        if (local_iid == IID_IMarshal_ || local_iid == IID_IMarshal2_m) {
             AddRef();
-            *out = static_cast<IMarshal_ *>(this);
+            if (!tt_poke(out, static_cast<void *>(static_cast<IMarshal_ *>(this)))) { Release(); return E_POINTER; }
             return S_OK;
         }
         if (!tt::com_outer_slot_ok(outer_, 0)) return E_FAIL;
+        tt::SelfPin<FtmTearOff> pin(this);
         tt::AppCall app;
-        return outer_->QueryInterface(*piid, out);
+        return outer_->QueryInterface(local_iid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override

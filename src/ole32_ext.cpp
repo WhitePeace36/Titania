@@ -1375,8 +1375,12 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         case 2: /* TYMED_FILE */
             dst.tymed = 2;
             if (src.u.lpszFileName) {
-                dst.u.lpszFileName = co_dup_w(src.u.lpszFileName);
+                std::u16string tmp_fn;
+                if (!tt_read_guest_wstr(src.u.lpszFileName, tmp_fn)) { dst.tymed = 0; return false; }
+                size_t bytes = (tmp_fn.size() + 1) * sizeof(WCHAR);
+                dst.u.lpszFileName = (WCHAR *)co_alloc(bytes);
                 if (!dst.u.lpszFileName) { dst.tymed = 0; return false; }
+                memcpy(dst.u.lpszFileName, tmp_fn.c_str(), bytes);
             }
             return true;
         case 4: /* TYMED_ISTREAM */
@@ -1966,6 +1970,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         }
         if (cached) { if (ext_out) *ext_out = got_ext; return cached; }
         if (!stg_box) return nullptr;
+        InnerSelfPin pin(this);
         tt::CallRefs refs;
         refs.hold(stg_box, [](void *p) { static_cast<UnkBox *>(p)->release(); });
         IStorage *stg_ref = static_cast<IStorage *>(stg_box->ptr);
@@ -2266,10 +2271,15 @@ public:
     HRESULT WINAPI SetData(FORMATETC_ *fmt, STGMEDIUM_ *med, BOOL release) override
     {
         if (!fmt || !med) return E_INVALIDARG;
-        FORMATETC_ flocal = *fmt;
+        FORMATETC_ flocal{};
+        STGMEDIUM_ mlocal{};
+        if (!tt_probe_peek_copy(&flocal, fmt, sizeof flocal) ||
+            !tt_probe_peek_copy(&mlocal, med, sizeof mlocal))
+            return E_INVALIDARG;
+        InnerSelfPin pin(this);
         MedBox *drop = nullptr;
         bool matched = false;
-        SIZE_ ext = extent_of_med(*med);
+        SIZE_ ext = extent_of_med(mlocal);
         {
             tt::ScopedLock l(lock_);
             for (auto &s : slots_) {
@@ -2282,8 +2292,8 @@ public:
         if (!matched) return OLE_E_BLANK_;
         STGMEDIUM_ stored{};
         bool converted_dib = false;
-        if (flocal.cfFormat == 2 /* CF_BITMAP */ && med->tymed == 16 /* TYMED_GDI */ && med->u.hBitmap) {
-            HANDLE dib = dib_from_bitmap(med->u.hBitmap);
+        if (flocal.cfFormat == 2 /* CF_BITMAP */ && mlocal.tymed == 16 /* TYMED_GDI */ && mlocal.u.hBitmap) {
+            HANDLE dib = dib_from_bitmap(mlocal.u.hBitmap);
             if (dib) {
                 stored.tymed = 1 /* TYMED_HGLOBAL */;
                 stored.u.hGlobal = dib;
@@ -2292,14 +2302,14 @@ public:
         }
         if (!stored.tymed) {
             if (!release) {
-                if (!copy_med(*med, stored)) return E_OUTOFMEMORY;
+                if (!copy_med(mlocal, stored)) return E_OUTOFMEMORY;
             } else {
-                stored = *med;
+                stored = mlocal;
             }
         }
         MedBox *nb = new (std::nothrow) MedBox{ 1, stored };
         if (!nb) {
-            if (!release || converted_dib) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&stored);
+            if (!release || converted_dib) release_med_full(stored);
             return E_OUTOFMEMORY;
         }
         matched = false;
@@ -2324,9 +2334,21 @@ public:
             }
         }
         if (!matched) { if (release && !converted_dib) delete nb; else nb->release(); return OLE_E_BLANK_; }
-        if (drop) drop->release();
-        if (release && converted_dib) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(med);
-        notify_view(fmt->dwAspect);
+        if (drop) {
+            tt::UnwindUndo drop_u(drop, [](void *p) { static_cast<MedBox *>(p)->release(); });
+            if (release && converted_dib) {
+                release_med_full(mlocal);
+                STGMEDIUM_ zm{};
+                (void)tt_probe_poke_copy(med, &zm, sizeof zm);
+            }
+            drop_u.end();
+            drop->release();
+        } else if (release && converted_dib) {
+            release_med_full(mlocal);
+            STGMEDIUM_ zm{};
+            (void)tt_probe_poke_copy(med, &zm, sizeof zm);
+        }
+        notify_view(flocal.dwAspect);
         return S_OK;
     }
     HRESULT WINAPI UpdateCache(IDataObject_ *d, DWORD grfUpdf, void *) override
@@ -2486,8 +2508,9 @@ public:
     {
         if (!fmt || !med || !tt_mem_readable(fmt, sizeof *fmt) || !tt_mem_writable(med, sizeof *med)) return E_INVALIDARG;
         FORMATETC_ f{};
-        memcpy(&f, fmt, sizeof f);
-        memset(med, 0, sizeof *med);
+        if (!tt_probe_peek_copy(&f, fmt, sizeof f)) return E_INVALIDARG;
+        STGMEDIUM_ zm{};
+        if (!tt_probe_poke_copy(med, &zm, sizeof zm)) return E_INVALIDARG;
         if (f.cfFormat == 0) {
             tt::ScopedLock l(lock_);
             for (const auto &s : slots_) {
@@ -2498,26 +2521,45 @@ public:
         }
         MedBox *found = ensure_slot_box(f.dwAspect, f.cfFormat, nullptr);
         if (!found) return OLE_E_BLANK_;
+        tt::UnwindUndo found_u(found, [](void *p) { static_cast<MedBox *>(p)->release(); });
+        STGMEDIUM_ out_med{};
         bool ok = false;
         if (f.cfFormat == 2 /* CF_BITMAP */ && found->med.tymed == 1 /* TYMED_HGLOBAL */) {
             HANDLE hbm = bitmap_from_dib(found->med.u.hGlobal);
-            if (hbm) { med->tymed = 16 /* TYMED_GDI */; med->u.hBitmap = hbm; ok = true; }
+            if (hbm) { out_med.tymed = 16 /* TYMED_GDI */; out_med.u.hBitmap = hbm; ok = true; }
         } else if (f.cfFormat == 8 /* CF_DIB */ && found->med.tymed == 16 /* TYMED_GDI */) {
             HANDLE hg = dib_from_bitmap(found->med.u.hBitmap);
-            if (hg) { med->tymed = 1 /* TYMED_HGLOBAL */; med->u.hGlobal = hg; ok = true; }
+            if (hg) { out_med.tymed = 1 /* TYMED_HGLOBAL */; out_med.u.hGlobal = hg; ok = true; }
         } else {
-            ok = copy_med(found->med, *med);
+            ok = copy_med(found->med, out_med);
         }
+        if (!ok) {
+            found_u.end();
+            found->release();
+            return E_OUTOFMEMORY;
+        }
+        if (!tt_mem_writable(med, sizeof *med) || !tt_probe_poke_copy(med, &out_med, sizeof out_med)) {
+            release_med_full(out_med);
+            found_u.end();
+            found->release();
+            return E_POINTER;
+        }
+        found_u.end();
         found->release();
-        return ok ? S_OK : E_OUTOFMEMORY;
+        return S_OK;
     }
     HRESULT WINAPI GetDataHere(FORMATETC_ *fmt, STGMEDIUM_ *med) override
     {
         if (!fmt || !med || !tt_mem_readable(fmt, sizeof *fmt) || !tt_mem_writable(med, sizeof *med)) return E_INVALIDARG;
-        if (med->tymed != 1 /* TYMED_HGLOBAL */) return DV_E_TYMED_;
-        if (!med->u.hGlobal) return E_INVALIDARG;
+        FORMATETC_ flocal{};
+        STGMEDIUM_ mlocal{};
+        if (!tt_probe_peek_copy(&flocal, fmt, sizeof flocal) ||
+            !tt_probe_peek_copy(&mlocal, med, sizeof mlocal))
+            return E_INVALIDARG;
+        if (mlocal.tymed != 1 /* TYMED_HGLOBAL */) return DV_E_TYMED_;
+        if (!mlocal.u.hGlobal) return E_INVALIDARG;
         STGMEDIUM_ tmp = {};
-        HRESULT hr = GetData(fmt, &tmp);
+        HRESULT hr = GetData(&flocal, &tmp);
         if (hr < 0) return hr;
         if (tmp.tymed != 1 /* TYMED_HGLOBAL */ || !tmp.u.hGlobal) {
             release_med_full(tmp);
@@ -2526,23 +2568,34 @@ public:
         SIZE_T src_sz = tt_GlobalSize(tmp.u.hGlobal);
         void *src_p = tt_GlobalLock(tmp.u.hGlobal);
         if (!src_p) { release_med_full(tmp); return E_OUTOFMEMORY; }
-        SIZE_T dst_sz = tt_GlobalSize(med->u.hGlobal);
+        HANDLE dst_h = mlocal.u.hGlobal;
+        SIZE_T dst_sz = tt_GlobalSize(dst_h);
         if (dst_sz < src_sz) {
+            if (!tt_mem_writable(&med->u.hGlobal, sizeof(HANDLE))) {
+                tt_GlobalUnlock(tmp.u.hGlobal);
+                release_med_full(tmp);
+                return E_POINTER;
+            }
             auto grealloc = api<HANDLE (WINAPI *)(HANDLE, SIZE_T, UINT)>("kernel32", "GlobalReAlloc");
-            HANDLE nh = grealloc ? grealloc(med->u.hGlobal, src_sz, 0x0002 /* GMEM_MOVEABLE */) : nullptr;
+            HANDLE nh = grealloc ? grealloc(dst_h, src_sz, 0x0002 /* GMEM_MOVEABLE */) : nullptr;
             if (!nh) { tt_GlobalUnlock(tmp.u.hGlobal); release_med_full(tmp); return (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */; }
-            med->u.hGlobal = nh;
-            dst_sz = tt_GlobalSize(med->u.hGlobal);
+            if (!probe_poke_val(&med->u.hGlobal, nh)) {
+                tt_GlobalUnlock(tmp.u.hGlobal);
+                release_med_full(tmp);
+                return E_POINTER;
+            }
+            dst_h = nh;
+            dst_sz = tt_GlobalSize(dst_h);
         }
-        void *dst_p = tt_GlobalLock(med->u.hGlobal);
+        void *dst_p = tt_GlobalLock(dst_h);
         if (!dst_p || dst_sz < src_sz) {
-            if (dst_p) tt_GlobalUnlock(med->u.hGlobal);
+            if (dst_p) tt_GlobalUnlock(dst_h);
             tt_GlobalUnlock(tmp.u.hGlobal);
             release_med_full(tmp);
             return (HRESULT)0x80030070;
         }
         if (src_sz) memcpy(dst_p, src_p, src_sz);
-        tt_GlobalUnlock(med->u.hGlobal);
+        tt_GlobalUnlock(dst_h);
         tt_GlobalUnlock(tmp.u.hGlobal);
         release_med_full(tmp);
         return S_OK;
@@ -2588,7 +2641,9 @@ public:
     {
         if (!hdc || !bounds || !tt_mem_readable(bounds, sizeof(*bounds))) return E_INVALIDARG;
         if (pfnContinue && !tt_code_callable((const void *)pfnContinue)) return E_INVALIDARG;
-        RECT_ b_copy = *bounds;
+        RECT_ b_copy{};
+        if (!tt_probe_peek_copy(&b_copy, bounds, sizeof b_copy)) return E_INVALIDARG;
+        InnerSelfPin pin(this);
         /* only a picture format draws: a cached CF_TEXT or other data leaves the view blank (Windows) */
         static const WORD drawable[] = { 3 /* CF_METAFILEPICT */, 14 /* CF_ENHMETAFILE */, 8 /* CF_DIB, CF_BITMAP */ };
         MedBox *found = nullptr;
@@ -2605,11 +2660,11 @@ public:
     HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HDC, void **out) override { if (out) *out = nullptr; return S_FALSE; }
     HRESULT WINAPI Freeze(DWORD aspect, LONG, void *, DWORD *out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !probe_poke_val(out, (DWORD)0)) return E_POINTER;
         MedBox *found = ensure_slot_box(aspect, 0, nullptr);
-        if (!found) { *out = 0; return OLE_E_BLANK_; }
+        if (!found) { (void)probe_poke_val(out, (DWORD)0); return OLE_E_BLANK_; }
         found->release();
-        *out = 1;
+        if (!tt_mem_writable(out, sizeof(*out)) || !probe_poke_val(out, (DWORD)1)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Unfreeze(DWORD) override { return S_OK; }
@@ -2676,13 +2731,13 @@ public:
     }
     HRESULT WINAPI GetExtent(DWORD aspect, LONG, void *, SIZE_ *sz) override
     {
-        if (!sz) return E_POINTER;
-        sz->cx = 0; sz->cy = 0;
+        SIZE_ zsz = { 0, 0 };
+        if (!sz || !tt_mem_writable(sz, sizeof(*sz)) || !tt_probe_poke_copy(sz, &zsz, sizeof zsz)) return E_POINTER;
         SIZE_ ext = { 0, 0 };
         MedBox *found = ensure_slot_box(aspect, 0, &ext);
         if (!found) return OLE_E_BLANK_;
         found->release();
-        *sz = ext;
+        if (!tt_mem_writable(sz, sizeof(*sz)) || !tt_probe_poke_copy(sz, &ext, sizeof ext)) return E_POINTER;
         return S_OK;
     }
 
