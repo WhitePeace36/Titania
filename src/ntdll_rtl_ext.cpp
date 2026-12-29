@@ -26,6 +26,7 @@
 #include "util/win_id.h"
 #include "util/unwind_undo.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "nt_internal.h"
 #include "stack_room.h"
 #include "nls.h"
@@ -36,8 +37,8 @@
 #include <cpuid.h>
 #include <new>
 
-/* Out-of-line fault-safe copy & write-probe entry points (avoids COMDAT tt_peek_table refs and WINAPI XMM6-15 spills). */
-WINAPI bool tt_mem_writable_ms(void *p, size_t n)
+/* Out-of-line fault-safe write-probe entry point for src/util/guest_copy.h (avoids COMDAT tt_peek_table refs and WINAPI XMM6-15 spills). */
+WINAPI __attribute__((no_stack_protector)) bool tt_mem_writable_ms(void *p, size_t n)
 {
     if (!n) return true;
     if (!p) return false;
@@ -49,8 +50,67 @@ WINAPI bool tt_mem_writable_ms(void *p, size_t n)
         a = (a | 4095u) + 1;
     }
 }
-bool tt_probe_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy(dst, src, n); }
-bool tt_probe_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
+/* Out-of-line WINAPI fault-safe probe entry points for src/util/guest_probe.h
+ * (keeps tt_peek_table entries in non-COMDAT .text and avoids BB0 XMM6-15 spills & stack canaries in WINAPI callers). */
+WINAPI __attribute__((no_stack_protector)) bool tt_probe_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy(dst, src, n); }
+WINAPI __attribute__((no_stack_protector)) bool tt_probe_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
+WINAPI __attribute__((no_stack_protector)) bool tt_probe_mem_readable_ms(const void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (last < a) return false;
+    for (;;) {
+        uint8_t b;
+        if (!tt_peek_u8((const void *)a, &b)) return false;
+        if ((a | 4095u) >= last) return true;
+        a = (a | 4095u) + 1;
+    }
+}
+WINAPI __attribute__((no_stack_protector)) bool tt_probe_mem_writable_ms(void *p, size_t n)
+{
+    return tt_mem_writable_ms(p, n);
+}
+WINAPI __attribute__((no_stack_protector)) bool tt_probe_out_ptr_ms(void **ppv)
+{
+    uintptr_t a = (uintptr_t)ppv;
+    if (!a || a + sizeof(void *) - 1 < a) return false;
+    return tt_poke<false>(ppv, (void *)nullptr);
+}
+WINAPI __attribute__((no_stack_protector)) bool tt_probe_read_guid_ms(const void *p, void *out)
+{
+    uintptr_t a = (uintptr_t)p;
+    if (!a || a + 15u < a) return false;
+    int64_t lo = 0, hi = 0;
+    if (!tt_peek_i64((const void *)a, &lo) || !tt_peek_i64((const void *)(a + 8u), &hi)) return false;
+    if (out) {
+        memcpy(out, &lo, 8);
+        memcpy((char *)out + 8, &hi, 8);
+    }
+    return true;
+}
+static __attribute__((noinline, no_stack_protector)) WINAPI bool tt_probe_com_iface_slots_ms(const void *vtbl, size_t min_slots)
+{
+    const uint8_t *base = static_cast<const uint8_t *>(vtbl);
+    for (size_t i = 0; i < min_slots; i++) {
+        void *fn = nullptr;
+        if (!tt_peek_ptr(base + i * sizeof(void *), &fn)) return false;
+        if (!tt_code_callable(fn)) return false;
+    }
+    return true;
+}
+WINAPI __attribute__((no_stack_protector)) bool tt_probe_com_iface_ms(const void *obj, size_t min_slots, bool check_slots_nonnull)
+{
+    uintptr_t oa = (uintptr_t)obj;
+    if (!oa || oa + sizeof(void *) - 1 < oa) return false;
+    void *vtbl = nullptr;
+    if (!tt_peek_ptr(obj, &vtbl) || !vtbl) return false;
+    size_t vbytes = 0;
+    if (!tt::checked_mul(min_slots, sizeof(void *), &vbytes)) return false;
+    if (!tt_probe_mem_readable_ms(vtbl, vbytes)) return false;
+    if (check_slots_nonnull) return tt_probe_com_iface_slots_ms(vtbl, min_slots);
+    return true;
+}
 #include <atomic>
 #include <memory>
 #include <map>

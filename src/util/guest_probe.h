@@ -87,10 +87,15 @@ static inline tt_probe_str_status tt_probe_user_strnlen(const void *p, size_t un
     return scan < max_units ? TT_PROBE_STR_FAULT : TT_PROBE_STR_TOO_LONG;
 }
 
-/* Out-of-line helpers (defined in src/ntdll_rtl_ext.cpp) so tt_peek_table entries stay in a single
- * non-COMDAT .text section even when guest_probe.h helpers are called from template/COMDAT callers. */
-extern bool tt_probe_peek_copy(void *dst, const void *src, size_t n);
-extern bool tt_probe_poke_copy(void *dst, const void *src, size_t n);
+/* Out-of-line WINAPI helpers (defined in src/ntdll_rtl_ext.cpp) so tt_peek_table entries stay in a single
+ * non-COMDAT .text section and WINAPI callers avoid BB0 XMM6-15 spills & stack canaries. */
+extern WINAPI bool tt_probe_peek_copy(void *dst, const void *src, size_t n);
+extern WINAPI bool tt_probe_poke_copy(void *dst, const void *src, size_t n);
+extern WINAPI bool tt_probe_mem_readable_ms(const void *p, size_t n);
+extern WINAPI bool tt_probe_mem_writable_ms(void *p, size_t n);
+extern WINAPI bool tt_probe_out_ptr_ms(void **ppv);
+extern WINAPI bool tt_probe_read_guid_ms(const void *p, void *out);
+extern WINAPI bool tt_probe_com_iface_ms(const void *obj, size_t min_slots, bool check_slots_nonnull);
 
 template <typename S>
 static inline bool tt_probe_try_resize_str(S &out, size_t n)
@@ -208,7 +213,7 @@ static inline bool tt_read_guest_wstr_n(const WCHAR *p, size_t n, std::u16string
     if (n > max_chars) return false;
     if (!n) return true;
     size_t bytes = 0;
-    if (!p || !tt::checked_mul(n, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
+    if (!p || !tt::checked_mul(n, sizeof(WCHAR), &bytes) || !tt_probe_mem_readable_ms(p, bytes)) return false;
     if (!tt_probe_try_resize_str(out, n)) return false;
     if (!tt_probe_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
     return true;
@@ -254,7 +259,7 @@ static inline bool tt_peek_guest_wstr_n(const WCHAR *p, size_t n, std::u16string
     out.clear();
     if (!n) return true;
     size_t bytes = 0;
-    if (!p || !tt::checked_mul(n, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
+    if (!p || !tt::checked_mul(n, sizeof(WCHAR), &bytes) || !tt_probe_mem_readable_ms(p, bytes)) return false;
     if (!tt_probe_try_resize_str(out, n)) {
         if (oom) *oom = true;
         return false;
@@ -268,7 +273,7 @@ static inline bool tt_probe_read_array(const void *p, size_t count, size_t elem)
     if (!count) return true;
     size_t bytes = 0;
     if (!p || !tt::checked_mul(count, elem, &bytes)) return false;
-    return tt_mem_readable(p, bytes);
+    return tt_probe_mem_readable_ms(p, bytes);
 }
 
 static inline bool tt_probe_write_array(void *p, size_t count, size_t elem)
@@ -276,34 +281,33 @@ static inline bool tt_probe_write_array(void *p, size_t count, size_t elem)
     if (!count) return true;
     size_t bytes = 0;
     if (!p || !tt::checked_mul(count, elem, &bytes)) return false;
-    return tt_mem_writable(p, bytes);
+    return tt_probe_mem_writable_ms(p, bytes);
 }
 
 /* ---- COM / pointer / GUID probes ---- */
 
 static inline bool tt_probe_out_ptr(void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return false;
-    void *z = nullptr;
-    return tt_probe_poke_copy(ppv, &z, sizeof(void *));
+    return tt_probe_out_ptr_ms(ppv);
 }
 
 template <typename T>
 static inline bool tt_probe_read_obj(const T *p)
 {
-    return p && tt_mem_readable(p, sizeof(T));
+    return p && tt_probe_mem_readable_ms(p, sizeof(T));
 }
 
 template <typename T>
 static inline bool tt_probe_write_obj(T *p)
 {
-    return p && tt_mem_writable(p, sizeof(T));
+    return p && tt_probe_mem_writable_ms(p, sizeof(T));
 }
 
 template <typename G>
 static inline bool tt_probe_read_guid(const G *p, G *out = nullptr)
 {
-    if (!p || !tt_mem_readable(p, sizeof(G))) return false;
+    if constexpr (sizeof(G) == 16) return tt_probe_read_guid_ms(p, out);
+    if (!p || !tt_probe_mem_readable_ms(p, sizeof(G))) return false;
     if (out && !tt_probe_peek_copy(out, p, sizeof(G))) return false;
     return true;
 }
@@ -313,28 +317,15 @@ static inline bool tt_probe_guid_ref(const G &riid, G *out = nullptr)
 {
     const void *p = &riid;
     __asm__("" : "+r"(p));
-    if (!p || !tt_mem_readable(p, sizeof(G))) return false;
+    if constexpr (sizeof(G) == 16) return tt_probe_read_guid_ms(p, out);
+    if (!p || !tt_probe_mem_readable_ms(p, sizeof(G))) return false;
     if (out && !tt_probe_peek_copy(out, p, sizeof(G))) return false;
     return true;
 }
 
 static inline bool tt_probe_com_iface(const void *obj, size_t min_slots = 3, bool check_slots_nonnull = false)
 {
-    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
-    const void *vtbl = nullptr;
-    if (!tt_probe_peek_copy(&vtbl, obj, sizeof(void *))) return false;
-    size_t vbytes = 0;
-    if (!vtbl || !tt::checked_mul(min_slots, sizeof(void *), &vbytes)) return false;
-    if (!tt_mem_readable(vtbl, vbytes)) return false;
-    if (check_slots_nonnull) {
-        const uint8_t *base = static_cast<const uint8_t *>(vtbl);
-        for (size_t i = 0; i < min_slots; i++) {
-            const void *fn = nullptr;
-            if (!tt_probe_peek_copy(&fn, base + i * sizeof(void *), sizeof(void *))) return false;
-            if (!tt_code_callable(fn)) return false;
-        }
-    }
-    return true;
+    return tt_probe_com_iface_ms(obj, min_slots, check_slots_nonnull);
 }
 
 #endif
