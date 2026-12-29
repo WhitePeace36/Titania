@@ -1087,16 +1087,17 @@ public:
         if (!type) return E_POINTER;
         return init(initial, max, attrs, type);
     }
-    /* the sample is the application's until its last Release: then it returns to the free list */
-    HRESULT track_and_issue_locked(IMFSample_ *s)
+    /* Attach the tracking async result off lock_: SetAllocator enters tt::AppCall (via
+     * tt_rtwq_create_async_result), which drops tt_nosuspend and would let SuspendThread or
+     * TerminateThread park/kill the caller while holding Allocator::lock_. */
+    HRESULT attach_tracker(IMFSample_ *s)
     {
         IMFTrackedSample_ *t = nullptr;
-        s->QueryInterface(IID_IMFTrackedSample, (void **)&t);
-        HRESULT hr = t->SetAllocator(&tracking_, nullptr);
+        HRESULT hr = s->QueryInterface(IID_IMFTrackedSample, (void **)&t);
+        if (hr < 0 || !t) return hr < 0 ? hr : E_NOINTERFACE;
+        hr = t->SetAllocator(&tracking_, nullptr);
         t->Release();
-        if (hr < 0) { free_.push_front(s); return hr; }
-        used_.push_back(s);
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI AllocateSample(IMFSample_ **out) override
     {
@@ -1116,38 +1117,45 @@ public:
             void *dev = ah->dev;
             if (!type_) { pthread_mutex_unlock(&lock_); return MF_E_NOT_INITIALIZED; }
             IMFSample_ *s = nullptr;
+            bool from_free = false;
+            uint64_t gen = init_gen_;
             if (!free_.empty()) {
                 s = free_.front();
                 free_.pop_front();
-                hr = track_and_issue_locked(s);
+                from_free = true;
                 pthread_mutex_unlock(&lock_);
-                refs.undo(ah);
-                if (hr >= 0 && !tt_poke(out, s)) { s->Release(); return E_POINTER; }
-                return hr;
+                refs.hold(s);
+                hr = attach_tracker(s);
+            } else {
+                if (!cold_) { pthread_mutex_unlock(&lock_); return MF_E_SAMPLEALLOCATOR_EMPTY; }
+                /* Reserve a cold slot, snapshot config+generation, and drop lock_ during guest COM calls. */
+                cold_--;
+                Config cfg = cfg_;
+                ah->gen = gen;
+                ah->has_cold = true;
+                pthread_mutex_unlock(&lock_);
+                hr = make_sample(ex_, cfg, dev, m9 != nullptr, &s);
+                if (hr >= 0 && s) {
+                    refs.hold(s);
+                    hr = attach_tracker(s);
+                }
             }
-            if (!cold_) { pthread_mutex_unlock(&lock_); return MF_E_SAMPLEALLOCATOR_EMPTY; }
-            /* Reserve a cold slot, snapshot config+generation, and drop lock_ during guest COM calls. */
-            cold_--;
-            Config cfg = cfg_;
-            uint64_t gen = init_gen_;
-            ah->gen = gen;
-            ah->has_cold = true;
-            pthread_mutex_unlock(&lock_);
-            hr = make_sample(ex_, cfg, dev, m9 != nullptr, &s);
-            if (hr >= 0 && s) refs.hold(s);
             bool retry = false;
             bool stale = false;
             {
                 tt::ScopedLock l(lock_);
                 ah->has_cold = false;
                 if (hr < 0) {
-                    if (init_gen_ == gen) cold_++;
+                    if (init_gen_ == gen && type_) {
+                        if (from_free) { free_.push_front(s); refs.give(s); }
+                        else cold_++;
+                    }
                 } else if (init_gen_ != gen || !type_) {
                     stale = true;
                     retry = (init_gen_ != gen);
                 } else {
-                    hr = track_and_issue_locked(s);
-                    if (hr >= 0) refs.give(s);
+                    used_.push_back(s);
+                    refs.give(s);
                 }
             }
             refs.undo(ah);
