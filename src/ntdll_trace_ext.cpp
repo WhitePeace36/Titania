@@ -13,10 +13,13 @@
  */
 #include "titania.h"
 #include "nt_internal.h"
+#include "ntdll_alpc_internal.h"
 #include "etw_int.h"
 #include "util/code_ptr.h"
 #include "util/unwind_undo.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/handle_rights.h"
 #include <deque>
 #include <memory>
 #include <new>
@@ -42,16 +45,16 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005,
 
 void safe_copy_cstr(const void *src, char *dst, size_t cap, const char *fallback)
 {
+    if (!cap) return;
     if (!src) {
         snprintf(dst, cap, "%s", fallback);
         return;
     }
     size_t n = 0;
-    if (!tt_safe_strnlen(src, 1, cap - 1, &n)) {
+    if (!tt_safe_strnlen(src, 1, cap - 1, &n) || (n && !tt_probe_peek_copy(dst, src, n))) {
         snprintf(dst, cap, "<bad-ptr>");
         return;
     }
-    memcpy(dst, src, n);
     dst[n] = '\0';
 }
 
@@ -967,10 +970,23 @@ static WINAPI NTSTATUS tt_EtwNotificationRegister(const void *guid, ULONG type, 
     if (!reg_h) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(reg_h, sizeof *reg_h, &pst)) return pst;
     pthread_mutex_lock(&g_etw_mu);
+    size_t next_sz = 0, bc = g_etw_notifs.bucket_count(), b_bytes = 0, need = 0;
+    bool ok_sz = tt::checked_add(g_etw_notifs.size(), (size_t)1u, &next_sz);
+    size_t base = (ok_sz && next_sz >= bc) ? (bc > 16u ? bc : 16u) : 0u;
+    if (!ok_sz || !tt::checked_mul(base, sizeof(void *) * 3u, &b_bytes) ||
+        !tt::checked_add(b_bytes, sizeof(EtwNotifReg) + 64u, &need) || !tt::try_alloc_probe(need)) {
+        pthread_mutex_unlock(&g_etw_mu);
+        return ST_NO_MEMORY;
+    }
     ULONG64 h = g_etw_next_handle++;
     g_etw_notifs[h] = { cb, ctx, type };
     pthread_mutex_unlock(&g_etw_mu);
-    *reg_h = h;
+    if (!tt_probe_poke_copy(reg_h, &h, sizeof h)) {
+        pthread_mutex_lock(&g_etw_mu);
+        g_etw_notifs.erase(h);
+        pthread_mutex_unlock(&g_etw_mu);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 
@@ -978,7 +994,8 @@ static WINAPI NTSTATUS tt_EtwNotificationUnregister(ULONG64 reg_h, void **ctx_ou
 {
     NTSTATUS pst = 0;
     if (ctx_out && !tt_probe_write_range(ctx_out, sizeof *ctx_out, &pst)) return pst;
-    if (ctx_out) *ctx_out = nullptr;
+    void *z = nullptr;
+    if (ctx_out && !tt_probe_poke_copy(ctx_out, &z, sizeof z)) return ST_ACCESS_VIOLATION;
     pthread_mutex_lock(&g_etw_mu);
     auto it = g_etw_notifs.find(reg_h);
     if (it == g_etw_notifs.end()) {
@@ -988,7 +1005,7 @@ static WINAPI NTSTATUS tt_EtwNotificationUnregister(ULONG64 reg_h, void **ctx_ou
     void *ctx = it->second.context;
     g_etw_notifs.erase(it);
     pthread_mutex_unlock(&g_etw_mu);
-    if (ctx_out) *ctx_out = ctx;
+    if (ctx_out && !tt_probe_poke_copy(ctx_out, &ctx, sizeof ctx)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1146,12 +1163,17 @@ bool alpc_cl_range_overlaps(const AlpcCompletionListObj *cl, ULONG off, ULONG le
     return false;
 }
 
-} // namespace
+NTSTATUS get_alpc_cl_port(HANDLE port_h, std::shared_ptr<tt_alpc::PortChannel> &ch)
+{
+    if (!port_h) return ST_INVALID_HANDLE_;
+    DWORD granted = 0;
+    NTSTATUS st = tt_alpc::get_port_chan(port_h, true, true, ch, &granted);
+    if (st != ST_SUCCESS || !ch) return st ? st : ST_INVALID_HANDLE_;
+    if (!tt_rights_all(granted, tt_alpc::PORT_CONNECT)) return (NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */;
+    return ST_SUCCESS;
+}
 
-extern NTSTATUS tt_alpc_cl_register_port(HANDLE port, void *buf, ULONG size, ULONG concurrency, ULONG attr_flags);
-extern NTSTATUS tt_alpc_cl_unregister_port(HANDLE port);
-extern NTSTATUS tt_alpc_cl_rundown_port(HANDLE port);
-extern NTSTATUS tt_alpc_cl_adjust_concurrency_port(HANDLE port, ULONG count);
+} // namespace
 
 NTSTATUS tt_alpc_cl_register_channel(void *chan, void *buf, ULONG size,
                                      ULONG concurrency, ULONG attr_flags)
@@ -1316,26 +1338,41 @@ static WINAPI NTSTATUS tt_AlpcRegisterCompletionList(HANDLE port, void *buf, ULO
     NTSTATUS pst = 0;
     if (!buf || size < 64u) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(buf, size, &pst)) return pst;
-    if (!port) return ST_INVALID_HANDLE_;
-    return tt_alpc_cl_register_port(port, buf, size, concurrency, attr_flags);
+    std::shared_ptr<tt_alpc::PortChannel> ch;
+    if (NTSTATUS st = get_alpc_cl_port(port, ch)) return st;
+    tt::ScopedLock l(ch->mu);
+    NTSTATUS st = tt_alpc_cl_register_channel(ch.get(), buf, size, concurrency, attr_flags);
+    if (st == ST_SUCCESS) {
+        ch->has_completion_list = true;
+        ch->concurrency_count = concurrency;
+    }
+    return st;
 }
 
 static WINAPI NTSTATUS tt_AlpcUnregisterCompletionList(HANDLE port)
 {
-    if (!port) return ST_INVALID_HANDLE_;
-    return tt_alpc_cl_unregister_port(port);
+    std::shared_ptr<tt_alpc::PortChannel> ch;
+    if (NTSTATUS st = get_alpc_cl_port(port, ch)) return st;
+    tt::ScopedLock l(ch->mu);
+    ch->has_completion_list = false;
+    return tt_alpc_cl_unregister_channel(ch.get());
 }
 
 static WINAPI NTSTATUS tt_AlpcRundownCompletionList(HANDLE port)
 {
-    if (!port) return ST_INVALID_HANDLE_;
-    return tt_alpc_cl_rundown_port(port);
+    std::shared_ptr<tt_alpc::PortChannel> ch;
+    if (NTSTATUS st = get_alpc_cl_port(port, ch)) return st;
+    return tt_alpc_cl_rundown_channel(ch.get());
 }
 
 static WINAPI NTSTATUS tt_AlpcAdjustCompletionListConcurrencyCount(HANDLE port, ULONG count)
 {
-    if (!port) return ST_INVALID_HANDLE_;
-    return tt_alpc_cl_adjust_concurrency_port(port, count);
+    std::shared_ptr<tt_alpc::PortChannel> ch;
+    if (NTSTATUS st = get_alpc_cl_port(port, ch)) return st;
+    tt::ScopedLock l(ch->mu);
+    NTSTATUS st = tt_alpc_cl_adjust_concurrency_channel(ch.get(), count);
+    if (st == ST_SUCCESS) ch->concurrency_count = count;
+    return st;
 }
 
 static WINAPI NTSTATUS tt_AlpcRegisterCompletionListWorkerThread(void *cl_buf)

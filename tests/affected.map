@@ -22455,3 +22455,6 @@ src/p4_satellites.cpp                 ^test_h36_p1_p4_sat_w4_1440\b
 src/p4_tail_w4.cpp                    ^test_h36_p1_p4_sat_w4_1440\b
 src/p3_nobuiltin_b.cpp                ^test_h36_p1_p4_sat_w4_1440\b
 tests/test_h36_p1_p4_sat_w4_1440.c    ^test_h36_p1_p4_sat_w4_1440\b
+src/spawn.cpp                         ^test_h36_p1_spawn_trace_1440\b
+src/ntdll_trace_ext.cpp               ^test_h36_p1_spawn_trace_1440\b
+tests/test_h36_p1_spawn_trace_1440.c  ^test_h36_p1_spawn_trace_1440\b
