@@ -40,6 +40,7 @@ import glob
 import mmap
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -1473,7 +1474,7 @@ def _resolve_spec_forwarder(entry: SpecEntry, by_dll: dict, depth: int = 0):
         return entry
     if entry.kind == 'stdcall' and not entry.args:
         if '.' in entry.target:
-            tdll, tname = entry.target.split('.', 1)
+            tdll, tname = entry.target.rsplit('.', 1)
             tdll = re.sub(r'\.dll$', '', tdll.lower())
             tgt = by_dll.get(tdll, {}).get(tname)
             if tgt and tgt.kind != 'stub':
@@ -1961,41 +1962,52 @@ def audit_asm_alignment(src_dir: str, inc_dir: str):
 
 def audit_packed_warnings(root: str, arch: str = 'i386', jobs: int = 2):
     """Run g++ -fsyntax-only -Waddress-of-packed-member -Wpacked-not-aligned across src/*.cpp."""
-    # Extract the exact CXXFLAGS by asking make (-B: even if .o exists) to print a dry-run compile line
+    # Extract exact per-TU CXXFLAGS (including target-specific overrides like builtin_programs.o)
+    # by asking make (-B: even if .o exists) to print dry-run compile lines for all src/*.cpp.
+    bdir = 'build32' if arch == 'i386' else 'build'
+    src_files = sorted(glob.glob(os.path.join(root, 'src', '*.cpp')))
+    obj_targets = [os.path.join(bdir, os.path.basename(p)[:-4] + '.o') for p in src_files]
     p = subprocess.run(
-        ['make', '-Bn', f'ARCH={arch}', os.path.join('build32' if arch == 'i386' else 'build', 'kernel32.o')],
+        ['make', '-Bn', f'ARCH={arch}'] + obj_targets,
         cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8', errors='replace',
     )
-    base_cmd = None
+    per_file_cmds = {}
     for line in p.stdout.splitlines():
-        if 'g++' in line and 'kernel32.cpp' in line:
-            cmd_part = line.split('&&', 1)[0]
-            toks = cmd_part.split()
-            # Drop -c, -o ..., -MMD, -MP, -MF ..., -O2, -g, and src/kernel32.cpp
-            cleaned = []
-            skip = 0
-            for t in toks:
-                if skip:
-                    skip -= 1
-                    continue
-                if t in ('-o', '-MF'):
-                    skip = 1
-                    continue
-                if t in ('-c', '-MMD', '-MP', '-O2', '-g') or t.endswith('kernel32.cpp'):
-                    continue
-                cleaned.append(t)
-            base_cmd = cleaned + ['-fsyntax-only', '-Waddress-of-packed-member', '-Wpacked-not-aligned']
-            break
+        if 'g++' not in line:
+            continue
+        cmd_part = line.split('&&', 1)[0]
+        try:
+            toks = shlex.split(cmd_part)
+        except ValueError:
+            continue
+        src_tok = next((t for t in toks if t.startswith('src/') and t.endswith('.cpp')), None)
+        if not src_tok:
+            continue
+        # Drop -c, -o ..., -MMD, -MP, -MF ..., -O2, -g, and the source path
+        cleaned = []
+        skip = 0
+        for t in toks:
+            if skip:
+                skip -= 1
+                continue
+            if t in ('-o', '-MF'):
+                skip = 1
+                continue
+            if t in ('-c', '-MMD', '-MP', '-O2', '-g') or t == src_tok:
+                continue
+            cleaned.append(t)
+        per_file_cmds[src_tok] = cleaned + ['-fsyntax-only', '-Waddress-of-packed-member', '-Wpacked-not-aligned']
+    base_cmd = per_file_cmds.get('src/kernel32.cpp') or next(iter(per_file_cmds.values()), None)
     if not base_cmd:
         return [f'PACKED_WARN_ERROR: could not derive compile flags for ARCH={arch}'], 0
 
-    src_files = sorted(glob.glob(os.path.join(root, 'src', '*.cpp')))
     warnings = []
     checked = 0
 
     def check_one(path):
         rel = os.path.relpath(path, root)
-        res = subprocess.run(base_cmd + [rel], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cmd = per_file_cmds.get(rel, base_cmd)
+        res = subprocess.run(cmd + [rel], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              encoding='utf-8', errors='replace')
         out = []
         for l in res.stderr.splitlines():

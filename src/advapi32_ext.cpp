@@ -2724,6 +2724,11 @@ static WINAPI LONG tt_LsaStorePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *dat
     return ST_SUCCESS_;
 }
 
+struct LsaVecWipe {
+    std::vector<BYTE> &v;
+    ~LsaVecWipe() { if (!v.empty()) explicit_bzero(v.data(), v.size()); }
+};
+
 static WINAPI LONG tt_LsaRetrievePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ **data_out)
 {
     if (!pol) return ST_INVALID_HANDLE_;
@@ -2737,6 +2742,7 @@ static WINAPI LONG tt_LsaRetrievePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *
     std::u16string kl = to_lower_u16(k);
 
     std::vector<BYTE> data;
+    LsaVecWipe data_wipe{data};
     bool found = false;
     {
         tt::ScopedLock lk(lsa_ext_lock);
@@ -2745,6 +2751,7 @@ static WINAPI LONG tt_LsaRetrievePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *
                 /* Windows opens the secret first: a missing one is OBJECT_NAME_NOT_FOUND whatever the policy access */
                 if (!(granted & LSA_POL_GET_PRIVATE_INFO_)) return ST_ACCESS_DENIED_;
                 if (ep->data.size() > 0xFFFDu) return ST_INVALID_PARAMETER_;
+                if (!tt::try_vec_grow(data, ep->data.size())) return ST_NO_MEMORY_;
                 data = ep->data;
                 found = true;
                 break;
@@ -2925,6 +2932,7 @@ LONG tt_lsa_query_secret_impl(HANDLE secret_h, void **curr_val, int64_t *curr_ti
 
     bool has_cur = false, has_old = false;
     std::vector<BYTE> cur_v, old_v;
+    LsaVecWipe cur_wipe{cur_v}, old_wipe{old_v};
     LONGLONG ct = 0, ot = 0;
     {
         tt::ScopedLock lk(lsa_ext_lock);
@@ -2933,8 +2941,14 @@ LONG tt_lsa_query_secret_impl(HANDLE secret_h, void **curr_val, int64_t *curr_ti
         if (!(so->access & 0x00000002u /* SECRET_QUERY_VALUE */)) return ST_ACCESS_DENIED_;
         has_cur = curr_val && so->rec->has_cur;
         has_old = old_val && so->rec->has_old;
-        if (has_cur) cur_v = so->rec->cur_val;
-        if (has_old) old_v = so->rec->old_val;
+        if (has_cur) {
+            if (!tt::try_vec_grow(cur_v, so->rec->cur_val.size())) return ST_NO_MEMORY_;
+            cur_v = so->rec->cur_val;
+        }
+        if (has_old) {
+            if (!tt::try_vec_grow(old_v, so->rec->old_val.size())) return ST_NO_MEMORY_;
+            old_v = so->rec->old_val;
+        }
         ct = so->rec->cur_time;
         ot = so->rec->old_time;
     }
@@ -2946,7 +2960,10 @@ LONG tt_lsa_query_secret_impl(HANDLE secret_h, void **curr_val, int64_t *curr_ti
     if (has_old) {
         o_out = alloc_us(old_v);
         if (!o_out) {
-            if (c_out) tt_heap_free(c_out);
+            if (c_out) {
+                explicit_bzero(c_out, sizeof(LSA_US_) + cur_v.size() + 2);
+                tt_heap_free(c_out);
+            }
             return ST_NO_MEMORY_;
         }
     }
@@ -4075,9 +4092,14 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
     constexpr size_t kEfsBufSz = 65536;
     BYTE *buf = (BYTE *)tt_heap_alloc(kEfsBufSz, true);
     if (!buf) { close(fd); return ERR_NOT_ENOUGH_MEMORY_; }
-    tt::UnwindUndo fd_undo((void *)(intptr_t)fd, [](void *p) { close((int)(intptr_t)p); }, true);
-    tt::UnwindUndo buf_free_undo(buf, [](void *p) { tt_heap_free(p); });
-    tt::UnwindUndo buf_wipe_undo(buf, [](void *p) { size_t w = 0; tt_poke_zero(p, kEfsBufSz, &w); }, true);
+    tt::UnwindUndo fd_undo((void *)(intptr_t)(fd + 1), [](void *p) { if (!p) return; close((int)(intptr_t)p - 1); }, true);
+    /* Guest-heap wipe/free must stay at_end=false: at_end runs under tt_nosuspend on the terminating thread. */
+    tt::UnwindUndo buf_undo(buf, [](void *p) {
+        if (!p) return;
+        size_t w = 0;
+        tt_poke_zero(p, kEfsBufSz, &w);
+        tt_heap_free(p);
+    });
     DWORD res = ERR_SUCCESS_;
     for (;;) {
         ssize_t n = read(fd, buf, kEfsBufSz);
@@ -4088,8 +4110,7 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
         if (rc != ERR_SUCCESS_) { res = rc; break; }
         if (n == 0) break;
     }
-    buf_wipe_undo.end();
-    buf_free_undo.end();
+    buf_undo.end();
     { size_t w = 0; tt_poke_zero(buf, kEfsBufSz, &w); }
     tt_heap_free(buf);
     fd_undo.end();
@@ -4117,9 +4138,13 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
     constexpr size_t kEfsBufSz = 65536;
     BYTE *buf = (BYTE *)tt_heap_alloc(kEfsBufSz, true);
     if (!buf) { close(fd); return ERR_NOT_ENOUGH_MEMORY_; }
-    tt::UnwindUndo fd_undo((void *)(intptr_t)fd, [](void *p) { close((int)(intptr_t)p); }, true);
-    tt::UnwindUndo buf_free_undo(buf, [](void *p) { tt_heap_free(p); });
-    tt::UnwindUndo buf_wipe_undo(buf, [](void *p) { size_t w = 0; tt_poke_zero(p, kEfsBufSz, &w); }, true);
+    tt::UnwindUndo fd_undo((void *)(intptr_t)(fd + 1), [](void *p) { if (!p) return; close((int)(intptr_t)p - 1); }, true);
+    tt::UnwindUndo buf_undo(buf, [](void *p) {
+        if (!p) return;
+        size_t w = 0;
+        tt_poke_zero(p, kEfsBufSz, &w);
+        tt_heap_free(p);
+    });
     DWORD res = ERR_SUCCESS_;
     for (;;) {
         ULONG len = (ULONG)kEfsBufSz;
@@ -4137,8 +4162,7 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
         }
         if (res != ERR_SUCCESS_) break;
     }
-    buf_wipe_undo.end();
-    buf_free_undo.end();
+    buf_undo.end();
     { size_t w = 0; tt_poke_zero(buf, kEfsBufSz, &w); }
     tt_heap_free(buf);
     fd_undo.end();

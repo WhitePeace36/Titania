@@ -218,12 +218,23 @@ do_link() {
     [ -n "$dst" ] && [ "$dst" != / ] || die "invalid DESTDIR_TOOLDIR '$dst'"
     case $libdir in /*) ;; *) die "$libdir: LIBDIR_TITANIA must be absolute" ;; esac
     case $ver in *[!A-Za-z0-9._+-]*|"") die "VERSION '$ver': only letters, digits and . _ + -" ;; esac
+    # Flatpak mounts its own /usr runtime, so host /usr symlinks dangle inside the sandbox: copy dereferenced instead
+    flatpak_copy=0
+    case $dst in */.var/app/*|/var/app/*) flatpak_copy=1 ;; esac
+    if [ "$flatpak_copy" = 1 ]; then
+        [ -d "$libdir" ] || die "$libdir: cannot symlink host path into Flatpak ($dst); pass an installed LIBDIR_TITANIA or use 'build.sh install'"
+    fi
     rm -rf "$dst"
     mkdir -p "$dst"
     # stable name/display ("Titania") so per-game Steam settings survive package upgrades
     write_tool_meta "$dst" Titania Titania "$ver"
-    ln -s "$libdir" "$dst/titania"
-    ln -s "$libdir/VERSIONS" "$dst/VERSIONS"
+    if [ "$flatpak_copy" = 1 ]; then
+        command cp -rL -- "$libdir" "$dst/titania"
+        if [ -f "$libdir/VERSIONS" ]; then cpf "$libdir/VERSIONS" "$dst/VERSIONS" 644; fi
+    else
+        ln -s "$libdir" "$dst/titania"
+        ln -s "$libdir/VERSIONS" "$dst/VERSIONS"
+    fi
 }
 
 cmd=${1:-}

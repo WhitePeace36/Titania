@@ -8957,6 +8957,51 @@ run "test_h34_p0_dxva_mfattr_1440 (Bug Hunt 34 P0+P1: dxva2 DXVA-HD SelfPin, mf_
 run "test_h40_p0_dxva_dcomp_1440 (Bug Hunt 40 P0+P1: dxva2 SelfPin/OOM/poke, dcomp AppCall/poke, gdiplus_region handle/probe/HRgn safety)" "TEST_H40_P0_DXVA_DCOMP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h40_p0_dxva_dcomp_1440.exe
 run "test_h40_p0_sec_cmsg_1440 (Bug Hunt 40 P0+P1: H40-SEC-01 assign_sd ClientToken owner check, H40-SEC-02 CMSG_CTRL_ADD_SIGNER_UNAUTH_ATTR empty at[0] & lock-held OOMs, H40-SEC-03 CryptVerifyDetachedMessageHash CMSG_HASHED check & crypt_message probes/TOCTOU/RW->RO)" "TEST_H40_P0_SEC_CMSG_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h40_p0_sec_cmsg_1440.exe
 run "test_h40_p1_crt_eh_1440 (Bug Hunt 40 P1: H40-CAP-03 i386/x64 crt_o cold errno SSE2/x87 preservation, H40-CAP-05 call_se_translator & EH callback tt_code_callable guards)" "TEST_H40_P1_CRT_EH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h40_p1_crt_eh_1440.exe
+run "test_h40_p1_adv_vk32_1440 (Bug Hunt 40 P1: EFS at_end=false guest wipe, LSA secret explicit_bzero, vulkan32 vkAllocateMemory SPECIAL_SELF_NS, audit_abi rsplit+per-TU flags, Flatpak Steam copy)" "TEST_H40_P1_ADV_VK32_1440 FULL OK" sh -c '
+    set -eu
+    env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h40_p1_adv_vk32_1440.exe
+    R=$(cd ../.. && pwd)
+    sh -n "$R/packaging/steam/build.sh"
+    sh -n "$R/packaging/arch/titania.install"
+    ! grep -q "ln -s /usr/share/steam/compatibilitytools.d/Titania" "$R/packaging/arch/titania.install"
+    python3 -I -c "
+import os, re, shutil, subprocess, sys, tempfile
+root = sys.argv[1]
+sys.path.insert(0, os.path.join(root, \"tools\"))
+import audit_abi
+# H40-BLD-04: gen_vulkan32.py SPECIAL_SELF_NS includes vkAllocateMemory
+vk32 = open(os.path.join(root, \"gen/gen_vulkan32.py\"), encoding=\"utf-8\").read()
+m = re.search(r\"SPECIAL_SELF_NS\s*=\s*\{([^}]*)\}\", vk32)
+assert m and \"vkAllocateMemory\" in m.group(1), \"vkAllocateMemory missing from gen_vulkan32.py SPECIAL_SELF_NS\"
+# H40-BLD-09: _resolve_spec_forwarder uses rsplit for dotted DLL names
+tgt = audit_abi.SpecEntry(\"winspool.drv\", \"@\", \"stdcall\", [], \"Foo\", [\"ptr\", \"long\"], \"\", 8, 8, \"winspool.drv.spec\", 1)
+fwd = audit_abi.SpecEntry(\"spoolss\", \"@\", \"stdcall\", [], \"Foo\", [], \"winspool.drv.Foo\", 0, 0, \"spoolss.spec\", 1)
+res = audit_abi._resolve_spec_forwarder(fwd, {\"winspool.drv\": {\"Foo\": tgt}})
+assert res.expected_pop == 8 and res.dll == \"winspool.drv\", f\"dotted forwarder failed: {res}\"
+tgt2 = audit_abi.SpecEntry(\"kernel32\", \"@\", \"stdcall\", [], \"Bar\", [\"ptr\"], \"\", 4, 4, \"kernel32.spec\", 1)
+fwd2 = audit_abi.SpecEntry(\"api\", \"@\", \"stdcall\", [], \"Bar\", [], \"kernel32.dll.Bar\", 0, 0, \"api.spec\", 1)
+res2 = audit_abi._resolve_spec_forwarder(fwd2, {\"kernel32\": {\"Bar\": tgt2}})
+assert res2.expected_pop == 4 and res2.dll == \"kernel32\", f\".dll forwarder failed: {res2}\"
+# H40-BLD-01: packaging/steam/build.sh link copies dereferenced for Flatpak paths and symlinks for system paths
+tmp = tempfile.mkdtemp(prefix=\"h40_bld01_\")
+try:
+    lib = os.path.join(tmp, \"libdir\")
+    os.makedirs(os.path.join(lib, \"x86_64\"), exist_ok=True)
+    open(os.path.join(lib, \"x86_64/titania\"), \"w\").write(\"bin\")
+    open(os.path.join(lib, \"VERSIONS\"), \"w\").write(\"v1\\n\")
+    fp_dst = os.path.join(tmp, \".var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d/Titania\")
+    subprocess.check_call([\"sh\", os.path.join(root, \"packaging/steam/build.sh\"), \"link\", fp_dst, lib, \"1.0\"])
+    assert os.path.isdir(os.path.join(fp_dst, \"titania\")) and not os.path.islink(os.path.join(fp_dst, \"titania\"))
+    assert os.path.isfile(os.path.join(fp_dst, \"VERSIONS\")) and not os.path.islink(os.path.join(fp_dst, \"VERSIONS\"))
+    assert open(os.path.join(fp_dst, \"titania/x86_64/titania\")).read() == \"bin\"
+    sys_dst = os.path.join(tmp, \"pkgdir/usr/share/steam/compatibilitytools.d/Titania\")
+    subprocess.check_call([\"sh\", os.path.join(root, \"packaging/steam/build.sh\"), \"link\", sys_dst, \"/usr/lib/titania\", \"1.0\"])
+    assert os.path.islink(os.path.join(sys_dst, \"titania\")) and os.readlink(os.path.join(sys_dst, \"titania\")) == \"/usr/lib/titania\"
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+" "$R"
+    echo "TEST_H40_P1_ADV_VK32_1440 FULL OK"
+'
 run "test_p0_bodycam_eac_p2_1440 (BODYCAM-EAC-X64WIN Part 2 early eac_wine_pid + proclist on TID==PID pre-PRCTL3 & failed-load cleanup + H37-AC-05 i386/x64 SUD dtor + H37-AC-08 BE launcher PROTON_ORIG_LAUNCHER_NAME --no-z-drive)" "TEST_P0_BODYCAM_EAC_P2_1440 FULL OK" python3 -I -c '
 import glob, os, re, shutil, struct, subprocess, sys, tempfile, time
 

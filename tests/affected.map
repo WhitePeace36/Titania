@@ -21454,3 +21454,11 @@ src/file.cpp                          ^test_h40_p1_file_dns_proc_1440\b
 src/ws2_32_dns.cpp                    ^test_h40_p1_file_dns_proc_1440\b
 src/process.cpp                       ^test_h40_p1_file_dns_proc_1440\b
 tests/test_h40_p1_file_dns_proc_1440.c ^test_h40_p1_file_dns_proc_1440\b
+
+# test_h40_p1_adv_vk32_1440: Bug Hunt 40 P1 (H40-UNW-04, H40-SEC-07, H40-BLD-04, H40-BLD-09, H40-BLD-01)
+src/advapi32_ext.cpp                  ^test_h40_p1_adv_vk32_1440\b
+gen/gen_vulkan32.py                   ^test_h40_p1_adv_vk32_1440\b
+tools/audit_abi.py                    ^test_h40_p1_adv_vk32_1440\b
+packaging/arch/titania.install        ^test_h40_p1_adv_vk32_1440\b
+packaging/steam/build.sh              ^test_h40_p1_adv_vk32_1440\b
+tests/test_h40_p1_adv_vk32_1440.c     ^test_h40_p1_adv_vk32_1440\b
