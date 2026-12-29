@@ -18,7 +18,6 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
-#include <deque>
 #include <vector>
 #include <algorithm>
 #include <new>
@@ -593,7 +592,7 @@ public:
     };
     Config cfg_;
     uint64_t init_gen_ = 0;
-    std::deque<IMFSample_ *> free_;             /* free_ holds a reference, used_ does not */
+    std::vector<IMFSample_ *> free_;            /* free_ holds a reference, used_ does not */
     std::vector<IMFSample_ *> used_;
     DWORD cold_ = 0;                            /* samples still to create on demand */
 
@@ -920,7 +919,8 @@ public:
             }
             /* Drop lock_ (keeping the DXGI/D3D9 device lock guarded by refs) while invoking guest Create* COM calls. */
             pthread_mutex_unlock(&lock_);
-            std::deque<IMFSample_ *> built;
+            std::vector<IMFSample_ *> built;
+            if (!tt::try_vec_grow(built, initial)) return E_OUTOFMEMORY;
             hr = S_OK;
             for (DWORD i = 0; i < initial && hr >= 0; i++) {
                 IMFSample_ *s = nullptr;
@@ -937,7 +937,7 @@ public:
                 tt::com_addref_safe(attrs);
                 refs.hold(attrs, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
             }
-            std::deque<IMFSample_ *> old_free;
+            std::vector<IMFSample_ *> old_free;
             IMFAttributes_ *drop_attrs = nullptr;
             IMFMediaType_ *drop_type = nullptr;
             bool committed = false;
@@ -1009,7 +1009,7 @@ public:
         if (m9 && !next_d3d9) return E_OUTOFMEMORY;
         tt::ComBox<IMFDXGIDeviceManager_> old_dxgi;
         tt::ComBox<IDirect3DDeviceManager9_buf> old_d3d9;
-        std::deque<IMFSample_ *> old_free;
+        std::vector<IMFSample_ *> old_free;
         {
             tt::ScopedLock l(lock_);
             if (m != dxgi_.get() || m9 != d3d9_.get()) {
@@ -1030,13 +1030,13 @@ public:
     }
     HRESULT WINAPI UninitializeSampleAllocator() override
     {
-        auto *pruned = new (std::nothrow) std::deque<IMFSample_ *>();
+        auto *pruned = new (std::nothrow) std::vector<IMFSample_ *>();
         auto *nr = new (std::nothrow) tt::ComBox<IMFVideoSampleAllocatorNotify_>();
         if (!pruned) { delete nr; return E_OUTOFMEMORY; }
         IMFMediaType_ *old_type = nullptr;
         IMFAttributes_ *old_attrs = nullptr;
         tt::CallRefs refs;
-        refs.hold(pruned, [](void *p) { delete static_cast<std::deque<IMFSample_ *> *>(p); });
+        refs.hold(pruned, [](void *p) { delete static_cast<std::vector<IMFSample_ *> *>(p); });
         if (nr) refs.hold(nr, [](void *p) { delete static_cast<tt::ComBox<IMFVideoSampleAllocatorNotify_> *>(p); });
         {
             tt::ScopedLock l(lock_);
@@ -1120,8 +1120,8 @@ public:
             bool from_free = false;
             uint64_t gen = init_gen_;
             if (!free_.empty()) {
-                s = free_.front();
-                free_.pop_front();
+                s = free_.back();
+                free_.pop_back();
                 from_free = true;
                 pthread_mutex_unlock(&lock_);
                 refs.hold(s);
@@ -1147,12 +1147,19 @@ public:
                 ah->has_cold = false;
                 if (hr < 0) {
                     if (init_gen_ == gen && type_) {
-                        if (from_free) { free_.push_front(s); refs.give(s); }
-                        else cold_++;
+                        if (from_free && tt::try_vec_grow(free_, free_.size() + 1)) {
+                            free_.push_back(s);
+                            refs.give(s);
+                        } else {
+                            cold_++;
+                        }
                     }
                 } else if (init_gen_ != gen || !type_) {
                     stale = true;
                     retry = (init_gen_ != gen);
+                } else if (!tt::try_vec_grow(used_, used_.size() + 1)) {
+                    hr = E_OUTOFMEMORY;
+                    cold_++;
                 } else {
                     used_.push_back(s);
                     refs.give(s);
@@ -1231,8 +1238,12 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
             if (a->used_[i] == s) {   /* move s's QI ref directly back to the free list */
                 a->used_[i] = a->used_.back();
                 a->used_.pop_back();
-                a->free_.push_back(s);
-                recycled = true;
+                if (tt::try_vec_grow(a->free_, a->free_.size() + 1)) {
+                    a->free_.push_back(s);
+                    recycled = true;
+                } else {
+                    a->cold_++;
+                }
                 if (nr) *nr = a->notify_;
                 break;
             }

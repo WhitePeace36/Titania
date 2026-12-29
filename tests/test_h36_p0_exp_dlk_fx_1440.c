@@ -282,6 +282,11 @@ static void test_mfbuffer_lock_suspend(void)
                           "mfbuffer: GetFreeSampleCount while suspended fhr=0x%08lx cnt=%ld", (unsigned long)fhr, (long)free_cnt);
                     IMFSample *s = NULL;
                     HRESULT ahr = IMFVideoSampleAllocatorEx_AllocateSample(alloc, &s);
+                    /* Worker holds at most 1 of 4 samples; other 3 may be mid-recycle on rtworkq. */
+                    for (int t = 0; t < 100 && ahr == (HRESULT)0xC00D4A3E; t++) {
+                        Sleep(1);
+                        ahr = IMFVideoSampleAllocatorEx_AllocateSample(alloc, &s);
+                    }
                     CHECK(ahr == S_OK && s != NULL, "mfbuffer: AllocateSample while suspended ahr=0x%08lx", (unsigned long)ahr);
                     if (s) IMFSample_Release(s);
                     ResumeThread(th);
