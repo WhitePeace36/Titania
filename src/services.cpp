@@ -23,6 +23,7 @@
 #include "fingerprint.h"
 #include "proclist.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/runtime_exe.h"
 #include "util/flock_ns.h"
 #include "util/poll_eintr.h"
@@ -586,15 +587,28 @@ std::string state_path(const std::string &n) { return valid_svc_filename(n) ? di
 std::string args_path(const std::string &n) { return valid_svc_filename(n) ? dir() + "/" + lower(n) + ".args" : std::string(); }
 /* a standard service's stored descriptor (SetServiceObjectSecurity; it has no .conf), as the SCM's scm.sd */
 std::string sd_path(const std::string &n) { return valid_svc_filename(n) ? dir() + "/" + lower(n) + ".sd" : std::string(); }
+void sync_parent_dir(const std::string &path)
+{
+    size_t slash = path.rfind('/');
+    std::string d = (slash == std::string::npos) ? std::string(".") : (slash == 0 ? std::string("/") : path.substr(0, slash));
+    int dfd = open_eintr(d.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dfd >= 0) {
+        (void)tt_fd_sync(dfd, false);
+        close(dfd);
+    }
+}
 /* 0, or the Windows error (a full disk: ERROR_DISK_FULL), the old file untouched */
-DWORD write_atomic(const std::string &path, const void *data, size_t len)
+DWORD write_atomic(const std::string &path, const void *data, size_t len, bool do_fsync = true)
 {
     if (path.empty()) return ERROR_INVALID_NAME_;
-    return in_dir([&] { return tt_write_file_atomic(path.c_str(), data, len, 0644, false) ? 0 : -1; }) ? tt_errno_to_win(errno) : 0;
+    if (in_dir([&] { return tt_write_file_atomic(path.c_str(), data, len, 0644, do_fsync) ? 0 : -1; }))
+        return tt_errno_to_win(errno);
+    if (do_fsync) sync_parent_dir(path);
+    return 0;
 }
-DWORD write_atomic(const std::string &path, const std::string &data)
+DWORD write_atomic(const std::string &path, const std::string &data, bool do_fsync = true)
 {
-    return write_atomic(path, data.data(), data.size());
+    return write_atomic(path, data.data(), data.size(), do_fsync);
 }
 /* test hooks from the Windows environment: TITANIA_TEST_SCM_TAG, the tag ControlService sends (tests/services.c peer), and
  * TITANIA_TEST_SCM_TIMEOUT, the ms for 30 s in answer_ms */
@@ -772,7 +786,7 @@ DWORD write_status(const std::string &name, const status &s)
     memset(b + n, ' ', (size_t)(SIZE - 1 - n));
     b[SIZE - 1] = '\n';
     std::string p = state_path(name);
-    DWORD err = write_atomic(p, std::string(b, SIZE));
+    DWORD err = write_atomic(p, std::string(b, SIZE), false);
     if (!err || p.empty()) return err;
     int fd = open_reg_eintr(p.c_str(), O_WRONLY);
     if (fd < 0) return err;
@@ -1112,11 +1126,11 @@ std::string system_expand(const std::string &in, bool nested = false)
 DWORD store_config(const config &c, const config *old, DWORD level, bool write_start = true)
 {
     std::string p = conf_path(c.name), tmp = p + ".new";
-    if (DWORD e = write_atomic(tmp, config_text(c))) return e;
+    if (DWORD e = write_atomic(tmp, config_text(c), true)) return e;
     bool made = false;
     DWORD e = registry_write(c, level, &made, write_start);
     if (!e && rename(tmp.c_str(), p.c_str())) e = tt_errno_to_win(errno);
-    if (!e) return 0;
+    if (!e) { sync_parent_dir(p); return 0; }
     unlink(tmp.c_str());
     if (old) registry_write(*old, level, nullptr, write_start);
     else if (made) registry_delete(c.name);
@@ -2293,7 +2307,7 @@ static bool demand_start_raw(const char *name, const char *args_data, size_t arg
     status st; st.type = builtins[b].type; st.state = SVC_START_PENDING; st.wait = 30000; st.pid = (DWORD)getpid(); st.connected = STARTING;
     /* before the process runs: from then on the file is the service's (bug: written afterwards, over its "running") */
     if (!args_len) unlink(args_path(name).c_str());
-    else if (write_atomic(args_path(name), args_data, args_len)) return false;
+    else if (write_atomic(args_path(name), args_data, args_len, false)) return false;
     (void)write_status(builtins[b].name, st);   /* (a full disk: it starts all the same) */
     dir_watch w;
     pid_t pid;
@@ -2751,7 +2765,7 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         }
         fclose(sf);
         if (keep.empty()) unlink(started_path().c_str());
-        else (void)write_atomic(started_path(), keep);
+        else (void)write_atomic(started_path(), keep, false);
     };
     {
         tt::ScopedLock lk(g_fail_lock);
@@ -3424,7 +3438,7 @@ static BOOL start_service(HANDLE h, const char *args_data, size_t args_len)
         remove_socket(v.name, raw_status(v.name));   /* a crashed instance's */
         DWORD err = 0;
         if (!args_len) unlink(args_path(v.name).c_str());
-        else err = write_atomic(args_path(v.name), args_data, args_len);
+        else err = write_atomic(args_path(v.name), args_data, args_len, false);
         /* SCM-6 (Win11 RUN24 HC 1): SERVICE_WIN32_SHARE_PROCESS joins an already-running dispatcher with identical ImagePath */
         if (!err && (v.type & 0x20u) && !(v.type & 0x10u) && !v.binary.empty()) {
             std::string want_cmd = system_expand(v.binary);

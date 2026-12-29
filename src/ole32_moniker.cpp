@@ -1141,7 +1141,6 @@ public:
         DWORD n;
         HRESULT hr = get32((IStream *)stm, &n);
         if (hr < 0) return hr;
-        if (n > 0xFFFFF) return E_INVALIDARG;
         count = n;
         return S_OK;
     }
@@ -2010,11 +2009,13 @@ HRESULT make_composite(IMoniker *a, IMoniker *b, IMoniker **out)
     if (fhr < 0) return fhr;
     fhr = flatten(b, r);
     if (fhr < 0) return fhr;
+    /* r is reversed so its logical front is r.back() — O(1) pop_back / push_back */
+    std::reverse(r.begin(), r.end());
     /* pairwise: the last of l with the first of r while they combine to something not generic */
     while (!l.empty() && !r.empty()) {
         IMoniker *c = nullptr;
         HRESULT hr = E_INVALIDARG;
-        if (tt_probe_com_iface(l.back(), 12, true)) { tt::AppCall app; hr = l.back()->ComposeWith(r.front(), TRUE, &c); }
+        if (tt_probe_com_iface(l.back(), 12, true)) { tt::AppCall app; hr = l.back()->ComposeWith(r.back(), TRUE, &c); }
         if (hr == MK_E_NEEDGENERIC) break;
         if (hr < 0) {   /* Windows fails the whole composition (file + absolute file: MK_E_SYNTAX) */
             tt_poke(out, (IMoniker *)nullptr);
@@ -2022,21 +2023,22 @@ HRESULT make_composite(IMoniker *a, IMoniker *b, IMoniker **out)
         }
         if (c) refs.hold(c, rel_moniker_safe);
         IMoniker *lb = l.back(); l.pop_back();
-        IMoniker *rf = r.front(); r.erase(r.begin());
+        IMoniker *rf = r.back(); r.pop_back();
         refs.undo(lb);
         refs.undo(rf);
         if (c) {
             if (sys_of(c) == MKSYS_ANTIMONIKER) {
                 if (!tt::try_vec_grow(r, r.size() + 1)) return E_OUTOFMEMORY;
-                r.insert(r.begin(), c);
+                r.push_back(c);
             } else {
                 if (!tt::try_vec_grow(l, l.size() + 1)) return E_OUTOFMEMORY;
                 l.push_back(c);
             }
         }
     }
-    if (!tt::try_vec_grow(l, l.size() + r.size())) return E_OUTOFMEMORY;
-    l.insert(l.end(), r.begin(), r.end());
+    size_t total = 0;
+    if (!tt::checked_add(l.size(), r.size(), &total) || !tt::try_vec_grow(l, total)) return E_OUTOFMEMORY;
+    l.insert(l.end(), r.rbegin(), r.rend());
     if (l.empty()) return tt_poke(out, (IMoniker *)nullptr) ? S_OK : E_POINTER;
     if (l.size() == 1) {
         if (!tt_poke(out, l[0])) return E_POINTER;
@@ -2130,7 +2132,12 @@ static WINAPI HRESULT tt_CreateFileMoniker(const WCHAR *path, IMoniker **out)
     FileMoniker *m = new (std::nothrow) FileMoniker();
     if (!m) return E_OUTOFMEMORY;
     /* leading "..\" become the anti count */
-    while (p.size() >= 3 && p[0] == u'.' && p[1] == u'.' && (p[2] == u'\\' || p[2] == u'/')) { m->anti++; p.erase(0, 3); }
+    size_t off = 0;
+    while (p.size() - off >= 3 && p[off] == u'.' && p[off + 1] == u'.' && (p[off + 2] == u'\\' || p[off + 2] == u'/')) {
+        m->anti++;
+        off += 3;
+    }
+    if (off) p.erase(0, off);
     m->path = collapse_dotdot(p);
     m->publish();
     *out = m;

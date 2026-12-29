@@ -30,6 +30,7 @@ template <typename T>
 static inline bool wr_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool wr_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
+static inline bool zero_out(void *dst, size_t n) { return wr_poke_zero(dst, n); }
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/plain_lock.h"
@@ -3426,28 +3427,9 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
             HRESULT hr = read_ibuffer_bytes(buffer, data);
             if (hr < 0) return hr;
             if (!data.size()) return S_OK;
-            size_t groups = (data.size() + 2u) / 3u;
-            size_t nchars = 0, bytes = 0;
-            if (!tt::checked_mul(groups, (size_t)4, &nchars) ||
-                !tt::checked_mul(nchars, sizeof(char16_t), &bytes)) return E_OUTOFMEMORY;
-            auto *raw = (char16_t *)malloc(bytes);
-            if (!raw) return E_OUTOFMEMORY;
-            static const char16_t b64[] = u"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            const auto *dp = reinterpret_cast<const uint8_t *>(data.data());
-            size_t o = 0;
-            for (size_t i = 0; i < data.size(); i += 3) {
-                uint32_t b0 = dp[i];
-                uint32_t b1 = (i + 1 < data.size()) ? dp[i + 1] : 0u;
-                uint32_t b2 = (i + 2 < data.size()) ? dp[i + 2] : 0u;
-                uint32_t tr = (b0 << 16) | (b1 << 8) | b2;
-                raw[o++] = b64[(tr >> 18) & 0x3Fu];
-                raw[o++] = b64[(tr >> 12) & 0x3Fu];
-                raw[o++] = (i + 1 < data.size()) ? b64[(tr >> 6) & 0x3Fu] : u'=';
-                raw[o++] = (i + 2 < data.size()) ? b64[tr & 0x3Fu] : u'=';
-            }
-            hr = make_hstring_u16_buf_out(raw, o, value);
-            free(raw);
-            return hr;
+            std::u16string b64 = tt_base64_encode_u16(data.data(), data.size());
+            if (b64.empty()) return E_OUTOFMEMORY;
+            return make_hstring_u16_buf_out(b64.data(), b64.size(), value);
         }
         HRESULT WINAPI ConvertStringToBinary(HSTRING value, int32_t encoding, IBuffer_ **buffer) override
         {
@@ -7396,8 +7378,12 @@ public:
     HRESULT WINAPI get_Value(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        *v = item_.val;
-        if (*v) (*v)->AddRef();
+        tt::IInspectable *p = item_.val;
+        if (p) p->AddRef();
+        if (!wr_poke(v, p)) {
+            if (p) p->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -7442,14 +7428,32 @@ public:
     {
         if (!tt_probe_write_obj(actual)) return E_POINTER;
         *actual = 0;
-        if (cap && !tt_probe_write_array(out, cap, sizeof(void *))) return E_POINTER;
-        uint32_t n = 0;
-        while (n < cap && idx_ < items_.size()) {
-            out[n] = new (std::nothrow) DevKvpImpl(items_[idx_]);
-            if (!out[n]) { for (uint32_t j = 0; j < n; j++) out[j]->Release(); return E_OUTOFMEMORY; }
-            ++idx_; ++n;
+        if (cap && (!tt_probe_write_array(out, cap, sizeof(void *)) || !zero_out(out, (size_t)cap * sizeof(void *))))
+            return E_POINTER;
+        size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0u;
+        size_t want = (size_t)cap < avail ? (size_t)cap : avail;
+        if (!want) return S_OK;
+        std::vector<IDevKVP_ *> tmp;
+        if (!tt::try_vec_grow(tmp, want)) return E_OUTOFMEMORY;
+        for (size_t n = 0; n < want; ++n) {
+            auto *kv = new (std::nothrow) DevKvpImpl(items_[idx_ + n]);
+            if (!kv) {
+                for (auto *p : tmp) p->Release();
+                return E_OUTOFMEMORY;
+            }
+            tmp.push_back(kv);
         }
-        *actual = n;
+        if (!tt_probe_poke_copy(out, tmp.data(), want * sizeof(IDevKVP_ *))) {
+            for (auto *p : tmp) p->Release();
+            return E_POINTER;
+        }
+        uint32_t got = (uint32_t)want;
+        if (!wr_poke(actual, got)) {
+            wr_poke_zero(out, want * sizeof(IDevKVP_ *));
+            for (auto *p : tmp) p->Release();
+            return E_POINTER;
+        }
+        idx_ += want;
         return S_OK;
     }
 };
@@ -7499,8 +7503,12 @@ public:
         if (!read_hstring_u16(key, k)) return E_INVALIDARG;
         for (const auto &it : items_) {
             if (it.name == k) {
-                *val = it.val;
-                if (*val) (*val)->AddRef();
+                tt::IInspectable *p = it.val;
+                if (p) p->AddRef();
+                if (!wr_poke(val, p)) {
+                    if (p) p->Release();
+                    return E_POINTER;
+                }
                 return S_OK;
             }
         }
@@ -10251,7 +10259,25 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     HANDLE dispatch_thread_ = nullptr;
     DWORD dispatch_tid_ = 0;
     std::vector<Direct3D11CaptureFrameImpl *> queue_;
+    size_t queue_head_ = 0;
     std::vector<std::pair<int64_t, WinrtDelegateBox<tt::IUnknown> *>> arrived_handlers_;
+
+    size_t queue_count_locked() const { return queue_.size() - queue_head_; }
+    Direct3D11CaptureFrameImpl *queue_pop_locked()
+    {
+        Direct3D11CaptureFrameImpl *f = queue_[queue_head_];
+        queue_[queue_head_++] = nullptr;
+        if (queue_head_ == queue_.size()) {
+            queue_.clear();
+            queue_head_ = 0;
+        } else if (queue_head_ >= 64u && queue_head_ * 2u >= queue_.size()) {
+            size_t rem = queue_.size() - queue_head_;
+            memmove(queue_.data(), queue_.data() + queue_head_, rem * sizeof(Direct3D11CaptureFrameImpl *));
+            queue_.resize(rem);
+            queue_head_ = 0;
+        }
+        return f;
+    }
 
     void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
     void drop_life_ref()
@@ -10327,6 +10353,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             dispatch_tid_ = 0;
             drop_dev = dev_; dev_ = nullptr;
             drop_q.swap(queue_);
+            queue_head_ = 0;
             drop_h.swap(arrived_handlers_);
         }
         stop_dispatcher_off_lock(th, tid);
@@ -10380,12 +10407,24 @@ public:
     }
     void ensure_win_dispatcher()
     {
+        tt::UnwindUndo life_undo(nullptr, [](void *p) {
+            if (p) static_cast<Direct3D11CaptureFramePoolImpl *>(p)->drop_life_ref();
+        });
+        tt::UnwindUndo start_undo(nullptr, [](void *p) {
+            if (!p) return;
+            auto *self = static_cast<Direct3D11CaptureFramePoolImpl *>(p);
+            tt::PlainLock l(self->mu_);
+            self->dispatch_starting_ = false;
+            pthread_cond_broadcast(&self->dispatch_cv_);
+        }, /*at_end=*/true);
         {
             tt::ScopedLock l(mu_);
             if (closed_ || dispatch_stop_ || dispatch_thread_ || dispatch_starting_) return;
             dispatch_starting_ = true;
             add_life_ref(); /* owned by dispatch_worker_proc */
             add_life_ref(); /* owned by this ensure_win_dispatcher() call */
+            life_undo.held(this);
+            start_undo.held(this);
         }
         DWORD err = 0;
         HANDLE th = tt_thread_create_native((void *)dispatch_worker_proc, this, &err);
@@ -10402,16 +10441,21 @@ public:
                     stop_th = th;
                     stop_tid = tid;
                     defer_clear = !tt_process_only_exiter();
-                    if (!defer_clear) dispatch_starting_ = false;
+                    if (!defer_clear) {
+                        dispatch_starting_ = false;
+                        start_undo.end();
+                    }
                     pthread_cond_broadcast(&dispatch_cv_);
                 } else {
                     dispatch_thread_ = th;
                     dispatch_tid_ = tid;
                     dispatch_starting_ = false;
+                    start_undo.end();
                     pthread_cond_broadcast(&dispatch_cv_);
                 }
             } else {
                 dispatch_starting_ = false;
+                start_undo.end();
                 pthread_cond_broadcast(&dispatch_cv_);
             }
         }
@@ -10420,9 +10464,11 @@ public:
             if (defer_clear) {
                 tt::ScopedLock l(mu_);
                 dispatch_starting_ = false;
+                start_undo.end();
                 pthread_cond_broadcast(&dispatch_cv_);
             }
         }
+        life_undo.end();
         drop_life_ref(); /* drop spawner's ref */
     }
     bool enqueue_frame_only(int32_t w, int32_t h, int64_t ts_100ns, std::vector<uint8_t> bgra, bool signal_async)
@@ -10447,14 +10493,22 @@ public:
             if (closed_) {
                 drop_closed = frame;
             } else {
-                if ((int32_t)queue_.size() >= max_bufs_ && !queue_.empty()) {
-                    evicted = queue_.front();
-                    queue_.erase(queue_.begin());
+                if ((int32_t)queue_count_locked() >= max_bufs_ && queue_count_locked() > 0)
+                    evicted = queue_pop_locked();
+                if (queue_.size() == queue_.capacity() && queue_head_ > 0) {
+                    size_t rem = queue_.size() - queue_head_;
+                    if (rem) memmove(queue_.data(), queue_.data() + queue_head_, rem * sizeof(Direct3D11CaptureFrameImpl *));
+                    queue_.resize(rem);
+                    queue_head_ = 0;
                 }
-                queue_.push_back(frame);
-                if (signal_async) {
-                    dispatch_pending_ = true;
-                    pthread_cond_signal(&dispatch_cv_);
+                if (!tt::try_vec_grow(queue_, queue_.size() + 1u)) {
+                    drop_closed = frame;
+                } else {
+                    queue_.push_back(frame);
+                    if (signal_async) {
+                        dispatch_pending_ = true;
+                        pthread_cond_signal(&dispatch_cv_);
+                    }
                 }
             }
         }
@@ -10536,6 +10590,7 @@ public:
                     max_bufs_ = num_buffers > 16 ? 16 : num_buffers;
                     size_ = size;
                     drop_q.swap(queue_);
+                    queue_head_ = 0;
                 }
             }
             if (!was_closed) dev_undo.end();
@@ -10556,9 +10611,8 @@ public:
         {
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
-            if (queue_.empty()) return S_OK;
-            f = queue_.front();
-            queue_.erase(queue_.begin());
+            if (queue_count_locked() == 0) return S_OK;
+            f = queue_pop_locked();
         }
         if (f && !wr_poke(result, f)) { f->Release(); return E_POINTER; }
         return S_OK;
@@ -13192,12 +13246,23 @@ public:
         std::map<std::u16string, int32_t> a, b;
         size_t mid = map_.size() / 2, i = 0;
         for (const auto &kv : map_) { (i++ < mid ? a : b)[kv.first] = kv.second; }
-        *first = new (std::nothrow) AppCapMapViewImpl(std::move(a));
-        *second = new (std::nothrow) AppCapMapViewImpl(std::move(b));
-        if (!*first || !*second) {
-            if (*first) { (*first)->Release(); *first = nullptr; }
-            if (*second) { (*second)->Release(); *second = nullptr; }
+        auto *fa = new (std::nothrow) AppCapMapViewImpl(std::move(a));
+        auto *fb = new (std::nothrow) AppCapMapViewImpl(std::move(b));
+        if (!fa || !fb) {
+            if (fa) fa->Release();
+            if (fb) fb->Release();
             return E_OUTOFMEMORY;
+        }
+        if (!wr_poke(first, static_cast<IMapView_AppCap_ *>(fa))) {
+            fa->Release();
+            fb->Release();
+            return E_POINTER;
+        }
+        if (!wr_poke(second, static_cast<IMapView_AppCap_ *>(fb))) {
+            wr_poke(first, static_cast<IMapView_AppCap_ *>(nullptr));
+            fa->Release();
+            fb->Release();
+            return E_POINTER;
         }
         return S_OK;
     }
@@ -19964,7 +20029,10 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             for (auto *p : to_rel) p->Release();
             if (rc) rc->Release();
             nc->Release();
-            if (hr >= 0) *o = out_node;
+            if (hr >= 0 && !wr_poke(o, out_node)) {
+                if (out_node) out_node->Release();
+                return E_POINTER;
+            }
             return hr;
         }
         HRESULT WINAPI ReplaceChild(IXmlNode_dom_ *newChild, IXmlNode_dom_ *oldChild, IXmlNode_dom_ **o) override
@@ -19984,7 +20052,10 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             for (auto *p : to_rel) p->Release();
             oc->Release();
             nc->Release();
-            if (hr >= 0) *o = out_node;
+            if (hr >= 0 && !wr_poke(o, out_node)) {
+                if (out_node) out_node->Release();
+                return E_POINTER;
+            }
             return hr;
         }
         HRESULT WINAPI RemoveChild(IXmlNode_dom_ *oldChild, IXmlNode_dom_ **o) override
@@ -20000,7 +20071,10 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 hr = outer->remove_child_locked(oc, &out_node);
             }
             oc->Release();
-            if (hr >= 0) *o = out_node;
+            if (hr >= 0 && !wr_poke(o, out_node)) {
+                if (out_node) out_node->Release();
+                return E_POINTER;
+            }
             return hr;
         }
         HRESULT WINAPI AppendChild(IXmlNode_dom_ *newChild, IXmlNode_dom_ **o) override
@@ -20371,15 +20445,26 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (nc == rc) { nc->retain(); *o = &nc->node_; return S_OK; }
         }
         if (nc->type_ == XMLNT_DocumentFragment) {
-            std::vector<XmlDomNodeImpl *> moved;
-            moved.swap(nc->children_);
-            for (auto *c : moved) {
-                c->parent_ = this;
-                pos = children_.insert(pos, c) + 1;
+            if (!nc->children_.empty()) {
+                size_t idx = (size_t)(pos - children_.begin());
+                size_t need = 0;
+                if (!tt::checked_add(children_.size(), nc->children_.size(), &need) ||
+                    !tt::try_vec_grow(children_, need))
+                    return E_OUTOFMEMORY;
+                std::vector<XmlDomNodeImpl *> moved;
+                moved.swap(nc->children_);
+                for (auto *c : moved) c->parent_ = this;
+                children_.insert(children_.begin() + (ptrdiff_t)idx, moved.begin(), moved.end());
             }
             nc->retain();
             *o = &nc->node_;
             return S_OK;
+        }
+        if (nc->parent_ != this) {
+            size_t need = 0;
+            if (!tt::checked_add(children_.size(), (size_t)1u, &need) ||
+                !tt::try_vec_grow(children_, need))
+                return E_OUTOFMEMORY;
         }
         if (auto *dropped = nc->detach_from_parent_locked()) to_rel.push_back(dropped);
         if (rc) pos = std::find(children_.begin(), children_.end(), rc);
@@ -20400,14 +20485,27 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         auto pos = std::find(children_.begin(), children_.end(), oc);
         if (pos == children_.end()) return E_INVALIDARG;
         if (nc == oc) { oc->retain(); *o = &oc->node_; return S_OK; }
+        if (nc->type_ == XMLNT_DocumentFragment && nc->children_.size() > 1u) {
+            size_t need = 0;
+            if (!tt::checked_add(children_.size(), nc->children_.size() - 1u, &need) ||
+                !tt::try_vec_grow(children_, need))
+                return E_OUTOFMEMORY;
+        }
         if (auto *dropped = nc->detach_from_parent_locked()) to_rel.push_back(dropped);
         pos = std::find(children_.begin(), children_.end(), oc);
         oc->parent_ = nullptr; /* transfer container ref to *o */
         if (nc->type_ == XMLNT_DocumentFragment) {
-            pos = children_.erase(pos);
+            size_t idx = (size_t)(pos - children_.begin());
             std::vector<XmlDomNodeImpl *> moved;
             moved.swap(nc->children_);
-            for (auto *c : moved) { c->parent_ = this; pos = children_.insert(pos, c) + 1; }
+            for (auto *c : moved) c->parent_ = this;
+            if (moved.empty()) {
+                children_.erase(children_.begin() + (ptrdiff_t)idx);
+            } else {
+                children_[idx] = moved[0];
+                if (moved.size() > 1u)
+                    children_.insert(children_.begin() + (ptrdiff_t)(idx + 1u), moved.begin() + 1, moved.end());
+            }
         } else {
             nc->retain();
             nc->parent_ = this;

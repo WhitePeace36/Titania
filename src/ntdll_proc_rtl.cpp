@@ -47,6 +47,7 @@
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 extern bool tt_privilege_enabled(DWORD luid);
+extern bool tt_process_only_exiter(void);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 struct tt_heap_debug_info_ {
@@ -404,10 +405,10 @@ template <typename Map>
 bool map_insert_oom_ok(const Map &m)
 {
     size_t need = sizeof(typename Map::value_type) + 64u;
-    if (m.size() + 1u > m.bucket_count()) {
-        size_t nb = m.bucket_count() ? m.bucket_count() * 2u : 16u;
+    if (m.size() + 1u >= m.bucket_count()) {
+        size_t nb = std::max<size_t>(m.bucket_count(), 16u);
         size_t bbytes = 0;
-        if (!tt::checked_mul(nb, sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
+        if (!tt::checked_mul(nb, 3u * sizeof(void *), &bbytes) || !tt::checked_add(need, bbytes, &need))
             return false;
     }
     return tt::try_alloc_probe(need);
@@ -504,7 +505,9 @@ static WINAPI void tt_RtlProtectHeap(HANDLE heap, BOOLEAN make_readonly)
 {
     if (!is_valid_heap_handle(heap)) return;
     tt::ScopedLock l(g_heap_extra_lock);
-    g_heap_protected[heap] = (make_readonly != 0);
+    auto it = g_heap_protected.find(heap);
+    if (it != g_heap_protected.end()) it->second = (make_readonly != 0);
+    else if (map_insert_oom_ok(g_heap_protected)) g_heap_protected[heap] = (make_readonly != 0);
 }
 
 static WINAPI BOOLEAN tt_RtlZeroHeap(HANDLE heap, ULONG flags)
@@ -1303,14 +1306,19 @@ static constexpr size_t RCU_CACHE_SLOTS = 64u;
 struct alignas(64) RcuStripe {
     uint32_t readers[2] = { 0, 0 };
 };
+struct alignas(64) RcuLookupStripe {
+    uint32_t active = 0;
+};
 struct alignas(64) RcuDomain {
     alignas(64) uint64_t epoch = 0;
+    alignas(64) uint32_t refs = 1; /* 1 for map ownership, +1 per active ReadLock/ReadUnlock/Synchronize */
     alignas(64) uint32_t waiting[2] = { 0, 0 };
     uint32_t drain_seq[2] = { 0, 0 };
     alignas(64) uint32_t sync_lock = 0; /* 0 = free, 1 = held, 2 = held with waiters */
     RcuStripe stripes[RCU_STRIPES];
 };
 struct RcuCacheSlot {
+    uint32_t seq = 0; /* odd while writer updates key/dom */
     void *key = nullptr;
     RcuDomain *dom = nullptr;
 };
@@ -1319,6 +1327,7 @@ static pthread_rwlock_t g_rtl_rcu_dom_rw = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_set<void *> g_rtl_rcu_allocs;
 static std::unordered_map<void *, RcuDomain *> g_rtl_rcu_domains;
 alignas(64) static RcuCacheSlot g_rtl_rcu_cache[RCU_CACHE_SLOTS];
+alignas(64) static RcuLookupStripe g_rcu_lookup[RCU_STRIPES];
 
 static inline uint32_t rcu_stripe_idx(void)
 {
@@ -1338,35 +1347,129 @@ static inline size_t rcu_cache_slot(void *domain)
     return (size_t)(((v >> 4) * 2654435761u) & (RCU_CACHE_SLOTS - 1u));
 }
 
-static RcuDomain *rcu_domain_get_slow(void *domain, bool create)
+static bool rcu_domain_is_idle(const RcuDomain *d)
+{
+    if (__atomic_load_n(&d->sync_lock, __ATOMIC_ACQUIRE) != 0u) return false;
+    if (__atomic_load_n(&d->waiting[0], __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&d->waiting[1], __ATOMIC_ACQUIRE) != 0u)
+        return false;
+    for (uint32_t s = 0; s < RCU_STRIPES; s++) {
+        if (__atomic_load_n(&d->stripes[s].readers[0], __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&d->stripes[s].readers[1], __ATOMIC_ACQUIRE) != 0u)
+            return false;
+    }
+    return true;
+}
+
+static inline bool rcu_domain_try_addref(RcuDomain *d)
+{
+    uint32_t cur = __atomic_load_n(&d->refs, __ATOMIC_RELAXED);
+    while (cur > 0u) {
+        if (__atomic_compare_exchange_n(&d->refs, &cur, cur + 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return true;
+    }
+    return false;
+}
+
+static inline void rcu_domain_addref(RcuDomain *d)
+{
+    __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);
+}
+
+static bool rcu_wait_lookups_quiesce(void)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (uint32_t s = 0; s < RCU_STRIPES; s++) {
+        uint32_t spins = 0;
+        while (__atomic_load_n(&g_rcu_lookup[s].active, __ATOMIC_ACQUIRE) != 0u) {
+            if (tt_process_only_exiter()) return false;
+            if (++spins < 64u) __builtin_ia32_pause();
+            else sched_yield();
+        }
+    }
+    return true;
+}
+
+static void rcu_domain_finish_free(RcuDomain *d)
+{
+    if (rcu_wait_lookups_quiesce() && rcu_domain_is_idle(d))
+        delete d;
+}
+
+static inline void rcu_domain_release(RcuDomain *d)
+{
+    if (!d) return;
+    if (__atomic_sub_fetch(&d->refs, 1u, __ATOMIC_ACQ_REL) == 0u)
+        rcu_domain_finish_free(d);
+}
+
+static void rcu_domain_release_cb(void *p)
+{
+    rcu_domain_release(static_cast<RcuDomain *>(p));
+}
+
+static RcuDomain *rcu_domain_get_slow(void *domain, bool create, tt::UnwindUndo *ref_undo = nullptr)
 {
     {
         tt::ScopedRdLock l(g_rtl_rcu_dom_rw);
         auto it = g_rtl_rcu_domains.find(domain);
-        if (it != g_rtl_rcu_domains.end()) return it->second;
+        if (it != g_rtl_rcu_domains.end()) {
+            rcu_domain_addref(it->second);
+            if (ref_undo) ref_undo->held(it->second);
+            return it->second;
+        }
     }
     if (!create) return nullptr;
     tt::ScopedWrLock l(g_rtl_rcu_dom_rw);
     auto it = g_rtl_rcu_domains.find(domain);
-    if (it != g_rtl_rcu_domains.end()) return it->second;
+    if (it != g_rtl_rcu_domains.end()) {
+        rcu_domain_addref(it->second);
+        if (ref_undo) ref_undo->held(it->second);
+        return it->second;
+    }
+    if (!map_insert_oom_ok(g_rtl_rcu_domains)) return nullptr;
     RcuDomain *d = new (std::nothrow) RcuDomain();
     if (!d) return nullptr;
+    d->refs = 2u; /* 1 for map ownership + 1 for caller */
     g_rtl_rcu_domains[domain] = d;
-    size_t slot = rcu_cache_slot(domain);
-    if (__atomic_load_n(&g_rtl_rcu_cache[slot].dom, __ATOMIC_RELAXED) == nullptr) {
-        g_rtl_rcu_cache[slot].key = domain;
-        __atomic_store_n(&g_rtl_rcu_cache[slot].dom, d, __ATOMIC_RELEASE);
+    RcuCacheSlot &s = g_rtl_rcu_cache[rcu_cache_slot(domain)];
+    if (__atomic_load_n(&s.dom, __ATOMIC_RELAXED) == nullptr) {
+        uint32_t seq = __atomic_load_n(&s.seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.seq, seq + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&s.key, domain, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.dom, d, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.seq, seq + 2u, __ATOMIC_RELEASE);
     }
+    if (ref_undo) ref_undo->held(d);
     return d;
 }
 
-static inline RcuDomain *rcu_domain_get(void *domain, bool create)
+static inline RcuDomain *rcu_domain_get(void *domain, bool create, tt::UnwindUndo *ref_undo = nullptr)
 {
-    size_t slot = rcu_cache_slot(domain);
-    RcuDomain *d = __atomic_load_n(&g_rtl_rcu_cache[slot].dom, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(d != nullptr && g_rtl_rcu_cache[slot].key == domain, 1))
-        return d;
-    return rcu_domain_get_slow(domain, create);
+    uint32_t lstripe = rcu_stripe_idx();
+    RcuDomain *hit = nullptr;
+    tt_nosuspend_enter();
+    __atomic_add_fetch(&g_rcu_lookup[lstripe].active, 1u, __ATOMIC_SEQ_CST);
+    RcuCacheSlot &s = g_rtl_rcu_cache[rcu_cache_slot(domain)];
+    uint32_t seq1 = __atomic_load_n(&s.seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((seq1 & 1u) == 0u, 1)) {
+        void *k = __atomic_load_n(&s.key, __ATOMIC_RELAXED);
+        RcuDomain *d = __atomic_load_n(&s.dom, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t seq2 = __atomic_load_n(&s.seq, __ATOMIC_RELAXED);
+        if (__builtin_expect(seq1 == seq2 && d != nullptr && k == domain, 1)) {
+            if (rcu_domain_try_addref(d)) {
+                hit = d;
+                if (ref_undo) ref_undo->held(d);
+            }
+        }
+    }
+    __atomic_sub_fetch(&g_rcu_lookup[lstripe].active, 1u, __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
+    if (__builtin_expect(hit != nullptr, 1))
+        return hit;
+    return rcu_domain_get_slow(domain, create, ref_undo);
 }
 
 static void rcu_sync_unlock(void *p)
@@ -1382,7 +1485,17 @@ static void rcu_sync_unlock(void *p)
 static WINAPI void *tt_RtlRcuAllocate(SIZE_T size)
 {
     void *p = tt_heap_alloc(size ? size : 1, true);
-    if (p) { tt::ScopedLock l(g_rtl_rcu_alloc_mu); g_rtl_rcu_allocs.insert(p); }
+    if (!p) return nullptr;
+    bool ok = false;
+    {
+        tt::ScopedLock l(g_rtl_rcu_alloc_mu);
+        ok = map_insert_oom_ok(g_rtl_rcu_allocs);
+        if (ok) g_rtl_rcu_allocs.insert(p);
+    }
+    if (!ok) {
+        tt_heap_free(p);
+        return nullptr;
+    }
     return p;
 }
 static WINAPI void tt_RtlRcuFree(void *p)
@@ -1390,7 +1503,27 @@ static WINAPI void tt_RtlRcuFree(void *p)
     if (!p) return;
     bool owned = false;
     { tt::ScopedLock l(g_rtl_rcu_alloc_mu); owned = (g_rtl_rcu_allocs.erase(p) != 0); }
-    if (owned) tt_heap_free(p);
+    if (!owned) return;
+    RcuDomain *d = nullptr;
+    {
+        tt::ScopedWrLock l(g_rtl_rcu_dom_rw);
+        auto it = g_rtl_rcu_domains.find(p);
+        if (it != g_rtl_rcu_domains.end()) {
+            d = it->second;
+            g_rtl_rcu_domains.erase(it);
+            RcuCacheSlot &s = g_rtl_rcu_cache[rcu_cache_slot(p)];
+            if (__atomic_load_n(&s.key, __ATOMIC_RELAXED) == p) {
+                uint32_t seq = __atomic_load_n(&s.seq, __ATOMIC_RELAXED);
+                __atomic_store_n(&s.seq, seq + 1u, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                __atomic_store_n(&s.key, nullptr, __ATOMIC_RELAXED);
+                __atomic_store_n(&s.dom, nullptr, __ATOMIC_RELAXED);
+                __atomic_store_n(&s.seq, seq + 2u, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    if (d) rcu_domain_release(d);
+    tt_heap_free(p);
 }
 static WINAPI void *tt_RtlRcuReadLock(void *domain)
 {
@@ -1402,8 +1535,10 @@ static WINAPI void *tt_RtlRcuReadLock(void *domain)
         e = __atomic_load_n(&d->epoch, __ATOMIC_ACQUIRE);
         uint32_t idx = (uint32_t)(e & 1u);
         __atomic_add_fetch(&d->stripes[stripe].readers[idx], 1u, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&d->epoch, __ATOMIC_SEQ_CST) == e)
+        if (__atomic_load_n(&d->epoch, __ATOMIC_SEQ_CST) == e) {
+            rcu_domain_release(d);
             return (void *)(uintptr_t)(((stripe << 1) | idx) + 1u);
+        }
         if (__atomic_sub_fetch(&d->stripes[stripe].readers[idx], 1u, __ATOMIC_SEQ_CST) == 0u &&
             __atomic_load_n(&d->waiting[idx], __ATOMIC_SEQ_CST)) {
             __atomic_add_fetch(&d->drain_seq[idx], 1u, __ATOMIC_SEQ_CST);
@@ -1423,24 +1558,23 @@ static WINAPI void tt_RtlRcuReadUnlock(void *domain, void *token)
     uint32_t *cnt = &d->stripes[stripe].readers[idx];
     uint32_t cur = __atomic_load_n(cnt, __ATOMIC_RELAXED);
     for (;;) {
-        if (cur == 0u) return;
+        if (cur == 0u) {
+            rcu_domain_release(d);
+            return;
+        }
         if (__atomic_compare_exchange_n(cnt, &cur, cur - 1u, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
             if (cur == 1u && __atomic_load_n(&d->waiting[idx], __ATOMIC_SEQ_CST)) {
                 __atomic_add_fetch(&d->drain_seq[idx], 1u, __ATOMIC_SEQ_CST);
                 tt_wake_syscall(SYS_futex, &d->drain_seq[idx], FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
             }
+            rcu_domain_release(d);
             return;
         }
     }
 }
 static WINAPI void tt_RtlRcuSynchronize(void *domain)
 {
-    RcuDomain *d = rcu_domain_get(domain, false);
-    if (!d) {
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        return;
-    }
-    auto do_sync = [&](tt::UnwindUndo *u) {
+    auto do_sync = [&](RcuDomain *d, tt::UnwindUndo *u) {
         uint32_t c = 0;
         tt_nosuspend_enter();
         bool locked = __atomic_compare_exchange_n(&d->sync_lock, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
@@ -1489,10 +1623,27 @@ static WINAPI void tt_RtlRcuSynchronize(void *domain)
     };
     if (tt_thread_has_teb()) {
         tt_undo_left();
-        tt::UnwindUndo undo(nullptr, rcu_sync_unlock, /*at_end=*/true);
-        do_sync(&undo);
+        tt::UnwindUndo ref_undo(nullptr, rcu_domain_release_cb, /*at_end=*/true);
+        RcuDomain *d = rcu_domain_get(domain, false, &ref_undo);
+        if (!d) {
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            return;
+        }
+        tt::UnwindUndo sync_undo(nullptr, rcu_sync_unlock, /*at_end=*/true);
+        do_sync(d, &sync_undo);
+        tt_nosuspend_enter();
+        ref_undo.end();
+        bool last = (__atomic_sub_fetch(&d->refs, 1u, __ATOMIC_ACQ_REL) == 0u);
+        tt_nosuspend_leave();
+        if (last) rcu_domain_finish_free(d);
     } else {
-        do_sync(nullptr);
+        RcuDomain *d = rcu_domain_get(domain, false);
+        if (!d) {
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            return;
+        }
+        do_sync(d, nullptr);
+        rcu_domain_release(d);
     }
 }
 
@@ -1720,10 +1871,22 @@ static WINAPI NTSTATUS tt_RtlCreateUmsCompletionList(void **out)
         if (ce) o->ev = ce(nullptr, TRUE, FALSE, nullptr);
     }
     uintptr_t id = 0;
+    bool ins_ok = false;
     {
         tt::ScopedLock l(g_ums_mu);
-        id = (g_ums_next += 4u) | 2u;
-        g_ums_lists[id] = std::move(o);
+        if (map_insert_oom_ok(g_ums_lists)) {
+            id = (g_ums_next += 4u) | 2u;
+            g_ums_lists[id] = std::move(o);
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) {
+        if (o && o->ev) {
+            KeepLastError keep;
+            PAPI(ch, "kernel32", CloseHandle, WINAPI BOOL (*CloseHandle_t)(HANDLE));
+            if (ch) ch(o->ev);
+        }
+        return ST_NO_MEMORY;
     }
     void *val = (void *)id;
     if (!tt_poke_copy(out, &val, sizeof val)) {
@@ -1800,11 +1963,16 @@ static WINAPI NTSTATUS tt_RtlCreateUmsThreadContext(void **out)
     std::unique_ptr<UmsCtxObj> o(new (std::nothrow) UmsCtxObj());
     if (!o) return ST_NO_MEMORY;
     uintptr_t id = 0;
+    bool ins_ok = false;
     {
         tt::ScopedLock l(g_ums_mu);
-        id = (g_ums_next += 4u) | 2u;
-        g_ums_ctxs[id] = std::move(o);
+        if (map_insert_oom_ok(g_ums_ctxs)) {
+            id = (g_ums_next += 4u) | 2u;
+            g_ums_ctxs[id] = std::move(o);
+            ins_ok = true;
+        }
     }
+    if (!ins_ok) return ST_NO_MEMORY;
     void *val = (void *)id;
     if (!tt_poke_copy(out, &val, sizeof val)) {
         tt::ScopedLock l(g_ums_mu);
@@ -2735,7 +2903,17 @@ static WINAPI void *tt_RtlCommitDebugInfo(void *buf, SIZE_T size)
 {
     (void)buf;
     void *p = tt_heap_alloc(size ? size : 1, true);
-    if (p) { tt::ScopedLock l(g_rtl_dbg_mu); g_rtl_dbg_allocs.insert(p); }
+    if (!p) return nullptr;
+    bool ok = false;
+    {
+        tt::ScopedLock l(g_rtl_dbg_mu);
+        ok = map_insert_oom_ok(g_rtl_dbg_allocs);
+        if (ok) g_rtl_dbg_allocs.insert(p);
+    }
+    if (!ok) {
+        tt_heap_free(p);
+        return nullptr;
+    }
     return p;
 }
 static WINAPI void tt_RtlDeCommitDebugInfo(void *buf, void *p, SIZE_T size)
