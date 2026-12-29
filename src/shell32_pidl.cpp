@@ -1108,8 +1108,11 @@ public:
     HRESULT WINAPI CreateItem(const WCHAR *pszName, DWORD dwAttributes, uint64_t ullSize, DWORD flags,
                               const GUID &riidItem, void **p1, const GUID &riidResources, void **p2) override
     {
-        if (p1 && !probe_out_ptr(p1)) return E_POINTER;
-        if (p2 && !probe_out_ptr(p2)) return E_POINTER;
+        if ((p1 && !tt_mem_writable(p1, sizeof(*p1))) ||
+            (p2 && !tt_mem_writable(p2, sizeof(*p2))))
+            return E_POINTER;
+        if ((p1 && !probe_out_ptr(p1)) || (p2 && !probe_out_ptr(p2)))
+            return E_POINTER;
         GUID gi{}, gr{};
         if (p1 && !tt_probe_guid_ref(riidItem, &gi)) return E_INVALIDARG;
         if (p2 && !tt_probe_guid_ref(riidResources, &gr)) return E_INVALIDARG;
@@ -1169,13 +1172,18 @@ public:
                 return hr;
             }
         }
-        if ((want_res && !tt_mem_writable(p2, sizeof(*p2))) ||
-            (p1 && !tt_probe_poke_copy(p1, &out1, sizeof(out1)))) {
+        if ((p1 && !tt_mem_writable(p1, sizeof(*p1))) ||
+            (p2 && !tt_mem_writable(p2, sizeof(*p2)))) {
             if (out1) static_cast<tt::IUnknown *>(out1)->Release();
             if (out2) static_cast<tt::IUnknown *>(out2)->Release();
             return E_POINTER;
         }
-        if (want_res && !tt_probe_poke_copy(p2, &out2, sizeof(out2))) {
+        if (p1 && !tt_probe_poke_copy(p1, &out1, sizeof(out1))) {
+            if (out1) static_cast<tt::IUnknown *>(out1)->Release();
+            if (out2) static_cast<tt::IUnknown *>(out2)->Release();
+            return E_POINTER;
+        }
+        if (p2 && !tt_probe_poke_copy(p2, &out2, sizeof(out2))) {
             if (p1) { void *z = nullptr; (void)tt_probe_poke_copy(p1, &z, sizeof(z)); }
             if (out1) static_cast<tt::IUnknown *>(out1)->Release();
             if (out2) static_cast<tt::IUnknown *>(out2)->Release();
@@ -1506,7 +1514,8 @@ public:
 
     HRESULT WINAPI Compare(IShellItem_s32 *other, DWORD hint, int *order) override
     {
-        if (!tt_probe_com_iface(other, 6, true) || !order || !tt_shell::can_write(order, sizeof(*order))) return E_INVALIDARG;
+        if (!tt_probe_com_iface(other, 6, true) || !order || !tt_mem_writable(order, sizeof(*order))) return E_INVALIDARG;
+        ItemSelfPin pin(this);
         WCHAR *bp = nullptr;
         HRESULT ghr = E_FAIL;
         { tt::AppCall app; ghr = other->GetDisplayName(0x80028000 /* SIGDN_DESKTOPABSOLUTEPARSING */, &bp); }
@@ -1526,7 +1535,7 @@ public:
         bool od = tt_SHGetIDListFromObject(other, &op) >= 0 && tt_shell::pidl_size(op, 2) == 2, me = abs().size() == 2;
         sh_free_mem(op);
         if (me != od && (r || !(hint & 0x20000000))) r = me ? 1 : -1;
-        if (!tt_shell::can_write(order, sizeof(*order)) || !tt_poke_copy(order, &r, sizeof(r))) return E_INVALIDARG;
+        if (!tt_mem_writable(order, sizeof(*order)) || !tt_poke(order, r)) return E_INVALIDARG;
         return r ? S_FALSE : S_OK;
     }
 
@@ -3663,8 +3672,9 @@ static HRESULT items_from_data_object(IDataObject_s32 *pdo, std::vector<IShellIt
     }
     UINT cidl = 0;
     memcpy(&cidl, base, sizeof(UINT));
-    size_t need_hdr = 0;
-    if (cidl == 0 || !tt::checked_mul((size_t)cidl + 1, sizeof(UINT), &need_hdr) ||
+    size_t n_offs = 0, need_hdr = 0;
+    if (cidl == 0 || !tt::checked_add((size_t)cidl, (size_t)1u, &n_offs) ||
+        !tt::checked_mul(n_offs, sizeof(UINT), &need_hdr) ||
         !tt::checked_add(sizeof(UINT), need_hdr, &need_hdr) || need_hdr > gbytes) {
         tt_GlobalUnlock(med.hGlobal);
         if (rel_med) rel_med(&med);

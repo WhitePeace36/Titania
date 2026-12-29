@@ -1485,7 +1485,11 @@ public:
                 if (res >= 0) res = changed();
             }
         }
-        to_clear.clear();
+        while (!to_clear.empty()) {
+            auto cur = std::move(to_clear.back());
+            to_clear.pop_back();
+            cur.reset();
+        }
         return res;
     }
     HRESULT WINAPI ReadPropertyNames(ULONG n, const ULONG *ids, WCHAR **out) override
@@ -1644,7 +1648,11 @@ public:
             ctime = atime = mtime = {};
             hr = load(to_clear_b.v);
         }
-        to_clear_b.v->clear();
+        while (!to_clear_b.v->empty()) {
+            auto cur = std::move(to_clear_b.v->back());
+            to_clear_b.v->pop_back();
+            cur.reset();
+        }
         return hr == cfb::STG_E_FILENOTFOUND ? S_OK : hr;
     }
     HRESULT WINAPI Enum(IEnumSTATPROPSTG_ **out) override

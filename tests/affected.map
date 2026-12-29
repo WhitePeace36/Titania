@@ -21615,3 +21615,9 @@ tests/test_h42_p1_iwa_nt_csr_1440.c   ^test_h42_p1_iwa_nt_csr_1440\b
 src/marshal.cpp                       ^test_h38_p0_mar_ole_ext_1440\b
 src/ole32_ext.cpp                     ^test_h38_p0_mar_ole_ext_1440\b
 tests/test_h38_p0_mar_ole_ext_1440.c  ^test_h38_p0_mar_ole_ext_1440\b
+
+# test_h39_p0_ole_shl_cry_1440: Bug Hunt 38/39/40 P0/P1 (ole32_propset, shell32_pidl, crypt32_ext)
+src/ole32_propset.cpp                 ^test_h39_p0_ole_shl_cry_1440\b
+src/shell32_pidl.cpp                  ^test_h39_p0_ole_shl_cry_1440\b
+src/crypt32_ext.cpp                   ^test_h39_p0_ole_shl_cry_1440\b
+tests/test_h39_p0_ole_shl_cry_1440.c  ^test_h39_p0_ole_shl_cry_1440\b

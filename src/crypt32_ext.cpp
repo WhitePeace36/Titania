@@ -2423,6 +2423,22 @@ struct DefCtxObj {
     DWORD type = 0;
     DWORD flags = 0;
 };
+template <typename M>
+bool try_umap_insert_probe(const M &m) noexcept
+{
+    size_t need = sizeof(typename M::value_type) + 32u;
+    if (need < 64u) need = 64u;
+    size_t next_sz = 0;
+    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= m.bucket_count()) {
+        size_t bc = m.bucket_count() < 16u ? 16u : m.bucket_count();
+        size_t rb = 0;
+        if (!tt::checked_mul(bc, 3u * sizeof(void *), &rb) || !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 pthread_mutex_t g_cr26_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uintptr_t, ObjLocator *> g_locators;
 std::unordered_map<uintptr_t, ServerOcspObj *> g_ocsp_objs;
@@ -2460,55 +2476,83 @@ bool is_weak_hash_name_or_oid(const WCHAR *w)
 static WINAPI BOOL tt_CryptObjectLocatorInitialize(const void *params, void *cb_ctx, void *cbs, void **out_h, void **out_ctx)
 {
     (void)params; (void)cb_ctx; (void)cbs;
-    if (out_h) { if (!tt_mem_writable(out_h, sizeof *out_h)) return fail(ERROR_INVALID_PARAMETER); *out_h = nullptr; }
-    if (out_ctx) { if (!tt_mem_writable(out_ctx, sizeof *out_ctx)) return fail(ERROR_INVALID_PARAMETER); *out_ctx = nullptr; }
-    if (!out_h) return fail(ERROR_INVALID_PARAMETER);
+    if (!out_h || !tt_mem_writable(out_h, sizeof *out_h) ||
+        (out_ctx && !tt_mem_writable(out_ctx, sizeof *out_ctx)))
+        return fail(ERROR_INVALID_PARAMETER);
     auto *obj = new (std::nothrow) ObjLocator;
     if (!obj) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    pthread_mutex_lock(&g_cr26_mu);
-    uintptr_t id = g_cr26_next++;
-    g_locators[id] = obj;
-    pthread_mutex_unlock(&g_cr26_mu);
-    *out_h = (void *)id;
+    uintptr_t id = 0;
+    bool inserted = false;
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        if (try_umap_insert_probe(g_locators)) {
+            id = g_cr26_next++;
+            g_locators.emplace(id, obj);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        delete obj;
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    if (!tt_mem_writable(out_h, sizeof *out_h) ||
+        (out_ctx && !tt_mem_writable(out_ctx, sizeof *out_ctx)) ||
+        !tt_poke(out_h, (void *)id) ||
+        (out_ctx && !tt_poke(out_ctx, (void *)nullptr))) {
+        (void)tt_poke(out_h, (void *)nullptr);
+        {
+            tt::ScopedLock lk(g_cr26_mu);
+            g_locators.erase(id);
+        }
+        delete obj;
+        return fail(ERROR_INVALID_PARAMETER);
+    }
     return TRUE;
 }
 static WINAPI void tt_CryptObjectLocatorRelease(void *h, void *ctx)
 {
     (void)ctx;
     ObjLocator *obj = nullptr;
-    pthread_mutex_lock(&g_cr26_mu);
-    auto it = g_locators.find((uintptr_t)h);
-    if (it != g_locators.end()) {
-        if (--it->second->refs <= 0) { obj = it->second; g_locators.erase(it); }
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        auto it = g_locators.find((uintptr_t)h);
+        if (it != g_locators.end()) {
+            if (--it->second->refs <= 0) { obj = it->second; g_locators.erase(it); }
+        }
     }
-    pthread_mutex_unlock(&g_cr26_mu);
     if (obj) { obj->magic = 0; delete obj; }
 }
 static WINAPI void tt_CryptObjectLocatorFree(void *data) { cr_local_free(data); }
 static WINAPI BOOL tt_CryptObjectLocatorGet(void *h, const BLOB *name, void **data)
 {
     (void)name;
-    if (data && tt_mem_writable(data, sizeof *data)) *data = nullptr;
-    pthread_mutex_lock(&g_cr26_mu);
-    bool ok = g_locators.count((uintptr_t)h) > 0;
-    pthread_mutex_unlock(&g_cr26_mu);
+    if (data && tt_mem_writable(data, sizeof *data)) (void)tt_poke(data, (void *)nullptr);
+    bool ok = false;
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        ok = g_locators.count((uintptr_t)h) > 0;
+    }
     return ok ? fail(E_NOT_FOUND) : fail(ERROR_INVALID_HANDLE);
 }
 static WINAPI void *tt_CryptObjectLocatorGetContent(void *h)
 {
-    pthread_mutex_lock(&g_cr26_mu);
-    bool ok = g_locators.count((uintptr_t)h) > 0;
-    pthread_mutex_unlock(&g_cr26_mu);
+    bool ok = false;
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        ok = g_locators.count((uintptr_t)h) > 0;
+    }
     tt_set_last_error(ok ? E_NOT_FOUND : ERROR_INVALID_HANDLE);
     return nullptr;
 }
 static WINAPI void *tt_CryptObjectLocatorGetUpdated(void *h) { return tt_CryptObjectLocatorGetContent(h); }
 static WINAPI BOOL tt_CryptObjectLocatorIsChanged(void *h)
 {
-    pthread_mutex_lock(&g_cr26_mu);
-    auto it = g_locators.find((uintptr_t)h);
-    bool ch = (it != g_locators.end()) && it->second->changed;
-    pthread_mutex_unlock(&g_cr26_mu);
+    bool ch = false;
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        auto it = g_locators.find((uintptr_t)h);
+        ch = (it != g_locators.end()) && it->second->changed;
+    }
     return ch ? TRUE : FALSE;
 }
 
@@ -2547,7 +2591,9 @@ static bool cr26_http_post(const std::string &url, const char *ctype, const char
     if (!tt_http_start(r)) { finish(); return false; }
     if (!tt_http_write(r, req, req_len) || !tt_http_wait_headers(r)) { finish(); return false; }
     if (tt_http_status(r) != 200) { finish(); return false; }
-    std::vector<BYTE> chunk(16384u);
+    std::vector<BYTE> chunk;
+    if (!tt::try_vec_grow(chunk, 16384u)) { finish(); return false; }
+    chunk.resize(16384u);
     for (;;) {
         ssize_t got = tt_http_read(r, chunk.data(), chunk.size(), false);
         if (got < 0) { finish(); return false; }
@@ -2563,15 +2609,16 @@ static void ocsp_ctx_release_by_key(uintptr_t key)
 {
     if (!key) return;
     OcspRespCtxObj *del_obj = nullptr;
-    pthread_mutex_lock(&g_cr26_mu);
-    auto it = g_ocsp_ctxs.find(key);
-    if (it != g_ocsp_ctxs.end()) {
-        if (it->second->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            del_obj = it->second;
-            g_ocsp_ctxs.erase(it);
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        auto it = g_ocsp_ctxs.find(key);
+        if (it != g_ocsp_ctxs.end()) {
+            if (it->second->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                del_obj = it->second;
+                g_ocsp_ctxs.erase(it);
+            }
         }
     }
-    pthread_mutex_unlock(&g_cr26_mu);
     delete del_obj;
 }
 
@@ -2608,29 +2655,42 @@ static WINAPI void *tt_CertOpenServerOcspResponse(const void *chain_ctx, DWORD f
             }
         }
     }
-    pthread_mutex_lock(&g_cr26_mu);
-    uintptr_t id = g_cr26_next++;
-    g_ocsp_objs[id] = obj;
-    pthread_mutex_unlock(&g_cr26_mu);
+    uintptr_t id = 0;
+    bool inserted = false;
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        if (try_umap_insert_probe(g_ocsp_objs)) {
+            id = g_cr26_next++;
+            g_ocsp_objs.emplace(id, obj);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        if (obj->leaf) cert_free(obj->leaf);
+        if (obj->issuer) cert_free(obj->issuer);
+        delete obj;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     return (void *)id;
 }
 static WINAPI void tt_CertAddRefServerOcspResponse(void *h)
 {
-    pthread_mutex_lock(&g_cr26_mu);
+    tt::ScopedLock lk(g_cr26_mu);
     auto it = g_ocsp_objs.find((uintptr_t)h);
     if (it != g_ocsp_objs.end()) it->second->refs++;
-    pthread_mutex_unlock(&g_cr26_mu);
 }
 static WINAPI void tt_CertCloseServerOcspResponse(void *h, DWORD flags)
 {
     (void)flags;
     ServerOcspObj *obj = nullptr;
-    pthread_mutex_lock(&g_cr26_mu);
-    auto it = g_ocsp_objs.find((uintptr_t)h);
-    if (it != g_ocsp_objs.end()) {
-        if (--it->second->refs <= 0) { obj = it->second; g_ocsp_objs.erase(it); }
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        auto it = g_ocsp_objs.find((uintptr_t)h);
+        if (it != g_ocsp_objs.end()) {
+            if (--it->second->refs <= 0) { obj = it->second; g_ocsp_objs.erase(it); }
+        }
     }
-    pthread_mutex_unlock(&g_cr26_mu);
     if (obj) {
         if (obj->cached) ocsp_ctx_release_by_key((uintptr_t)&obj->cached->pub);
         if (obj->leaf) cert_free(obj->leaf);
@@ -2646,20 +2706,27 @@ static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD fla
     const CERT_CONTEXT *leaf = nullptr;
     const CERT_CONTEXT *issuer = nullptr;
     OcspRespCtxObj *cached = nullptr;
+    ServerOcspObj *pinned = nullptr;
     bool found = false;
-    pthread_mutex_lock(&g_cr26_mu);
-    auto it = g_ocsp_objs.find((uintptr_t)h);
-    if (it != g_ocsp_objs.end()) {
-        found = true;
-        if (it->second->cached) {
-            cached = it->second->cached;
-            cached->refs.fetch_add(1, std::memory_order_relaxed);
-        } else if (dup_fn && it->second->leaf) {
-            leaf = dup_fn(it->second->leaf);
-            if (it->second->issuer) issuer = dup_fn(it->second->issuer);
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        auto it = g_ocsp_objs.find((uintptr_t)h);
+        if (it != g_ocsp_objs.end()) {
+            found = true;
+            if (it->second->cached) {
+                cached = it->second->cached;
+                cached->refs.fetch_add(1, std::memory_order_relaxed);
+            } else if (dup_fn && it->second->leaf) {
+                pinned = it->second;
+                pinned->refs++;
+            }
         }
     }
-    pthread_mutex_unlock(&g_cr26_mu);
+    if (pinned) {
+        leaf = dup_fn(pinned->leaf);
+        if (pinned->issuer) issuer = dup_fn(pinned->issuer);
+        tt_CertCloseServerOcspResponse(h, 0);
+    }
     if (!found) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     if (cached) return &cached->pub;
     if (!leaf) { tt_set_last_error(E_NOT_FOUND); return nullptr; }
@@ -2677,7 +2744,18 @@ static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD fla
                     ad->location && ad->location->type == GEN_URI && ad->location->d.uniformResourceIdentifier) {
                     const char *s = (const char *)ASN1_STRING_get0_data(ad->location->d.uniformResourceIdentifier);
                     int slen = ASN1_STRING_get_length(ad->location->d.uniformResourceIdentifier);
-                    if (s && slen > 0) urls.emplace_back(s, (size_t)slen);
+                    if (s && slen > 0) {
+                        std::string u;
+                        if (!tt::try_str_reserve(u, (size_t)slen) || !tt::try_vec_grow(urls, urls.size() + 1)) {
+                            AUTHORITY_INFO_ACCESS_free(aia);
+                            cert_free(leaf);
+                            if (issuer) cert_free(issuer);
+                            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                            return nullptr;
+                        }
+                        u.assign(s, (size_t)slen);
+                        urls.push_back(std::move(u));
+                    }
                 }
             }
             AUTHORITY_INFO_ACCESS_free(aia);
@@ -2691,7 +2769,7 @@ static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD fla
         if (req && OCSP_request_add0_id(req, cid)) {
             cid = nullptr;
             int len = i2d_OCSP_REQUEST(req, nullptr);
-            if (len > 0 && tt::try_alloc_probe((size_t)len)) {
+            if (len > 0 && tt::try_vec_grow(req_der, (size_t)len)) {
                 req_der.resize((size_t)len);
                 unsigned char *p = req_der.data();
                 if (i2d_OCSP_REQUEST(req, &p) != len) req_der.clear();
@@ -2725,7 +2803,7 @@ static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD fla
         return nullptr;
     }
     auto *ctx = new (std::nothrow) OcspRespCtxObj();
-    if (!ctx || !tt::try_alloc_probe(resp_der.size())) {
+    if (!ctx || !tt::try_vec_grow(ctx->der, resp_der.size())) {
         delete ctx;
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -2737,32 +2815,38 @@ static WINAPI const void *tt_CertGetServerOcspResponseContext(void *h, DWORD fla
 
     OcspRespCtxObj *ret = ctx;
     bool discard_new = false;
-    pthread_mutex_lock(&g_cr26_mu);
-    auto it2 = g_ocsp_objs.find((uintptr_t)h);
-    if (it2 != g_ocsp_objs.end()) {
-        if (it2->second->cached) {
+    bool oom = false;
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        auto it2 = g_ocsp_objs.find((uintptr_t)h);
+        if (it2 != g_ocsp_objs.end() && it2->second->cached) {
             ret = it2->second->cached;
             ret->refs.fetch_add(1, std::memory_order_relaxed);
             discard_new = true;
+        } else if (!try_umap_insert_probe(g_ocsp_ctxs)) {
+            oom = true;
         } else {
-            g_ocsp_ctxs[(uintptr_t)&ctx->pub] = ctx;
-            ctx->refs.fetch_add(1, std::memory_order_relaxed); /* one for cache, one for caller */
-            it2->second->cached = ctx;
+            g_ocsp_ctxs.emplace((uintptr_t)&ctx->pub, ctx);
+            if (it2 != g_ocsp_objs.end()) {
+                ctx->refs.fetch_add(1, std::memory_order_relaxed); /* one for cache, one for caller */
+                it2->second->cached = ctx;
+            }
         }
-    } else {
-        g_ocsp_ctxs[(uintptr_t)&ctx->pub] = ctx; /* caller owns the sole ref */
     }
-    pthread_mutex_unlock(&g_cr26_mu);
+    if (oom) {
+        delete ctx;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     if (discard_new) delete ctx;
     return &ret->pub;
 }
 static WINAPI void tt_CertAddRefServerOcspResponseContext(const void *ctx)
 {
     if (!ctx) return;
-    pthread_mutex_lock(&g_cr26_mu);
+    tt::ScopedLock lk(g_cr26_mu);
     auto it = g_ocsp_ctxs.find((uintptr_t)ctx);
     if (it != g_ocsp_ctxs.end()) it->second->refs.fetch_add(1, std::memory_order_relaxed);
-    pthread_mutex_unlock(&g_cr26_mu);
 }
 static WINAPI void tt_CertFreeServerOcspResponseContext(const void *ctx)
 {
@@ -3275,25 +3359,43 @@ static WINAPI BOOL tt_CryptExportPublicKeyInfoFromBCryptKeyHandle(HANDLE key, DW
 static WINAPI BOOL tt_CryptInstallDefaultContext(ULONG_PTR prov, DWORD type, const void *param, DWORD flags, void *res, void **out)
 {
     (void)param; (void)res;
-    if (out) { if (!tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER); *out = nullptr; }
+    if (out && !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
     if (!prov) return fail(ERROR_INVALID_PARAMETER);
     auto *obj = new (std::nothrow) DefCtxObj{ 0x58544344u, prov, type, flags };
     if (!obj) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    pthread_mutex_lock(&g_cr26_mu);
-    uintptr_t id = g_cr26_next++;
-    g_def_ctxs[id] = obj;
-    pthread_mutex_unlock(&g_cr26_mu);
-    if (out) *out = (void *)id;
+    uintptr_t id = 0;
+    bool inserted = false;
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        if (try_umap_insert_probe(g_def_ctxs)) {
+            id = g_cr26_next++;
+            g_def_ctxs.emplace(id, obj);
+            inserted = true;
+        }
+    }
+    if (!inserted) {
+        delete obj;
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    if (out && (!tt_mem_writable(out, sizeof *out) || !tt_poke(out, (void *)id))) {
+        {
+            tt::ScopedLock lk(g_cr26_mu);
+            g_def_ctxs.erase(id);
+        }
+        delete obj;
+        return fail(ERROR_INVALID_PARAMETER);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_CryptUninstallDefaultContext(void *ctx, DWORD flags, void *res)
 {
     (void)flags; (void)res;
     DefCtxObj *obj = nullptr;
-    pthread_mutex_lock(&g_cr26_mu);
-    auto it = g_def_ctxs.find((uintptr_t)ctx);
-    if (it != g_def_ctxs.end()) { obj = it->second; g_def_ctxs.erase(it); }
-    pthread_mutex_unlock(&g_cr26_mu);
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        auto it = g_def_ctxs.find((uintptr_t)ctx);
+        if (it != g_def_ctxs.end()) { obj = it->second; g_def_ctxs.erase(it); }
+    }
     if (!obj) return fail(ERROR_INVALID_HANDLE);
     obj->magic = 0; delete obj;
     return TRUE;
@@ -3561,15 +3663,46 @@ static BOOL parse_tst_token_into_ctx(const BYTE *tok_der, size_t tok_len,
     }
     return TRUE;
 }
+static bool publish_tst_outs(void **ctx, void *local_ctx,
+                             const CERT_CONTEXT **tsa, const CERT_CONTEXT *local_tsa,
+                             void **store, void *local_store)
+{
+    auto drop = [&]() {
+        if (local_ctx) tt_LocalFree(local_ctx);
+        if (local_tsa) cert_free(local_tsa);
+        if (local_store) store_close(local_store);
+    };
+    if ((ctx && !tt_mem_writable(ctx, sizeof *ctx)) ||
+        (tsa && !tt_mem_writable(tsa, sizeof *tsa)) ||
+        (store && !tt_mem_writable(store, sizeof *store))) {
+        drop();
+        return false;
+    }
+    if (ctx && !tt_poke(ctx, local_ctx)) { drop(); return false; }
+    if (tsa && !tt_poke(tsa, local_tsa)) {
+        if (ctx) (void)tt_poke(ctx, (void *)nullptr);
+        drop();
+        return false;
+    }
+    if (store && !tt_poke(store, local_store)) {
+        if (ctx) (void)tt_poke(ctx, (void *)nullptr);
+        if (tsa) (void)tt_poke(tsa, (const CERT_CONTEXT *)nullptr);
+        drop();
+        return false;
+    }
+    if (!ctx && local_ctx) tt_LocalFree(local_ctx);
+    return true;
+}
 } // namespace
 
 static WINAPI BOOL tt_CryptRetrieveTimeStamp(const WCHAR *url, DWORD flags, DWORD timeout, const char *hash_oid,
                                              const void *para, const BYTE *data, DWORD data_len,
                                              void **ctx, const CERT_CONTEXT **tsa, void **store)
 {
-    if (ctx) { if (!tt_mem_writable(ctx, sizeof *ctx)) return fail(ERROR_INVALID_PARAMETER); *ctx = nullptr; }
-    if (tsa) { if (!tt_mem_writable(tsa, sizeof *tsa)) return fail(ERROR_INVALID_PARAMETER); *tsa = nullptr; }
-    if (store) { if (!tt_mem_writable(store, sizeof *store)) return fail(ERROR_INVALID_PARAMETER); *store = nullptr; }
+    if ((ctx && !tt_mem_writable(ctx, sizeof *ctx)) ||
+        (tsa && !tt_mem_writable(tsa, sizeof *tsa)) ||
+        (store && !tt_mem_writable(store, sizeof *store)))
+        return fail(ERROR_INVALID_PARAMETER);
     size_t ulen = 0;
     if (!url || !tt_peek_len(url, &ulen) || !ulen) return fail(ERROR_INVALID_PARAMETER);
     if (data_len && (!data || !tt_mem_readable(data, data_len))) return fail(ERROR_INVALID_PARAMETER);
@@ -3661,39 +3794,55 @@ static WINAPI BOOL tt_CryptRetrieveTimeStamp(const WCHAR *url, DWORD flags, DWOR
         if (!verify_cms_timestamp_sig(t_tok.start, t_tok.total, nullptr, tsa ? &verified_signer : nullptr))
             return FALSE;
     }
+    void *local_ctx = nullptr;
+    const CERT_CONTEXT *local_tsa = nullptr;
+    void *local_store = nullptr;
     BOOL ok = parse_tst_token_into_ctx(t_tok.start, t_tok.total,
                                        digest.data(), digest.size(),
                                        req_nonce.empty() ? nullptr : req_nonce.data(), req_nonce.size(),
-                                       ctx, verified_signer ? nullptr : tsa, store);
+                                       ctx ? &local_ctx : nullptr,
+                                       (tsa && !verified_signer) ? &local_tsa : nullptr,
+                                       store ? &local_store : nullptr);
     if (!ok) {
+        if (local_ctx) tt_LocalFree(local_ctx);
+        if (local_tsa) cert_free(local_tsa);
         if (verified_signer) cert_free(verified_signer);
+        if (local_store) store_close(local_store);
         return FALSE;
     }
-    if (verified_signer && tsa) *tsa = verified_signer;
-    return TRUE;
+    const CERT_CONTEXT *pub_tsa = verified_signer ? verified_signer : local_tsa;
+    return publish_tst_outs(ctx, local_ctx, tsa, pub_tsa, store, local_store)
+        ? TRUE : fail(ERROR_INVALID_PARAMETER);
 }
 static WINAPI BOOL tt_CryptVerifyTimeStampSignature(const BYTE *ts_enc, DWORD ts_len, const BYTE *data, DWORD data_len,
                                                     void *add_store, void **ctx, const CERT_CONTEXT **tsa, void **store)
 {
-    if (ctx) { if (!tt_mem_writable(ctx, sizeof *ctx)) return fail(ERROR_INVALID_PARAMETER); *ctx = nullptr; }
-    if (tsa) { if (!tt_mem_writable(tsa, sizeof *tsa)) return fail(ERROR_INVALID_PARAMETER); *tsa = nullptr; }
-    if (store) { if (!tt_mem_writable(store, sizeof *store)) return fail(ERROR_INVALID_PARAMETER); *store = nullptr; }
+    if ((ctx && !tt_mem_writable(ctx, sizeof *ctx)) ||
+        (tsa && !tt_mem_writable(tsa, sizeof *tsa)) ||
+        (store && !tt_mem_writable(store, sizeof *store)))
+        return fail(ERROR_INVALID_PARAMETER);
     if (!ts_enc || !ts_len || !tt_mem_readable(ts_enc, ts_len)) return fail(ERROR_INVALID_PARAMETER);
     if (data_len && (!data || !tt_mem_readable(data, data_len))) return fail(ERROR_INVALID_PARAMETER);
-    if (!tt::try_alloc_probe(ts_len)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    std::vector<BYTE> snap(ts_enc, ts_enc + ts_len);
+    std::vector<BYTE> snap;
+    if (!tt::try_vec_grow(snap, ts_len)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    snap.resize(ts_len);
+    if (!tt_peek_copy(snap.data(), ts_enc, ts_len)) return fail(ERROR_INVALID_PARAMETER);
 
-    const CERT_CONTEXT *signer = nullptr;
-    if (!verify_cms_timestamp_sig(snap.data(), snap.size(), add_store, tsa ? &signer : nullptr))
+    const CERT_CONTEXT *local_tsa = nullptr;
+    if (!verify_cms_timestamp_sig(snap.data(), snap.size(), add_store, tsa ? &local_tsa : nullptr))
         return FALSE;
 
-    void *parsed = nullptr;
-    if (!parse_tst_token_into_ctx(snap.data(), snap.size(), nullptr, 0, nullptr, 0, &parsed, nullptr, store)) {
-        if (signer) cert_free(signer);
+    void *local_ctx = nullptr;
+    void *local_store = nullptr;
+    if (!parse_tst_token_into_ctx(snap.data(), snap.size(), nullptr, 0, nullptr, 0,
+                                  &local_ctx, nullptr, store ? &local_store : nullptr)) {
+        if (local_ctx) tt_LocalFree(local_ctx);
+        if (local_tsa) cert_free(local_tsa);
+        if (local_store) store_close(local_store);
         return FALSE;
     }
-    if (data && parsed) {
-        auto *tc = (CRYPT_TIMESTAMP_CONTEXT_ *)parsed;
+    if (data && local_ctx) {
+        auto *tc = (CRYPT_TIMESTAMP_CONTEXT_ *)local_ctx;
         if (tc->pTimeStamp && tc->pTimeStamp->HashAlgorithm.pszObjId) {
             const EVP_MD *md = md_of_oid(tc->pTimeStamp->HashAlgorithm.pszObjId);
             BYTE dbuf[64];
@@ -3702,17 +3851,15 @@ static WINAPI BOOL tt_CryptVerifyTimeStampSignature(const BYTE *ts_enc, DWORD ts
             if (!md || !EVP_Digest(data_len ? data : &empty_b, data_len, dbuf, &dlen, md, nullptr) ||
                 dlen != tc->pTimeStamp->HashedMessage.cbData ||
                 memcmp(dbuf, tc->pTimeStamp->HashedMessage.pbData, dlen) != 0) {
-                tt_LocalFree(parsed);
-                if (signer) cert_free(signer);
-                if (store && *store) { store_close(*store); *store = nullptr; }
+                tt_LocalFree(local_ctx);
+                if (local_tsa) cert_free(local_tsa);
+                if (local_store) store_close(local_store);
                 return fail(E_NO_MATCH);
             }
         }
     }
-    if (tsa) *tsa = signer;
-    if (ctx) *ctx = parsed;
-    else if (parsed) tt_LocalFree(parsed);
-    return TRUE;
+    return publish_tst_outs(ctx, local_ctx, tsa, local_tsa, store, local_store)
+        ? TRUE : fail(ERROR_INVALID_PARAMETER);
 }
 static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *info, const BYTE *sig, DWORD sig_len, BYTE *digest, DWORD *digest_len)
 {
@@ -3847,16 +3994,20 @@ static WINAPI BOOL tt_I_CryptRegisterSmartCardStore(void *store, void *a2, void 
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
     if (!store) return fail(ERROR_INVALID_PARAMETER);
-    pthread_mutex_lock(&g_cr26_mu);
-    g_scard_stores[(uintptr_t)store];
-    pthread_mutex_unlock(&g_cr26_mu);
+    tt::ScopedLock lk(g_cr26_mu);
+    if (g_scard_stores.find((uintptr_t)store) == g_scard_stores.end()) {
+        if (!try_umap_insert_probe(g_scard_stores)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        g_scard_stores.emplace((uintptr_t)store, std::vector<const CERT_CONTEXT *>{});
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_I_CryptUnregisterSmartCardStore(void *store)
 {
-    pthread_mutex_lock(&g_cr26_mu);
-    bool ok = g_scard_stores.erase((uintptr_t)store) > 0;
-    pthread_mutex_unlock(&g_cr26_mu);
+    bool ok = false;
+    {
+        tt::ScopedLock lk(g_cr26_mu);
+        ok = g_scard_stores.erase((uintptr_t)store) > 0;
+    }
     return ok ? TRUE : fail(ERROR_INVALID_HANDLE);
 }
 static WINAPI BOOL tt_I_CryptAddSmartCardCertToStore(void *store, const BLOB *cert, const WCHAR *cont,
