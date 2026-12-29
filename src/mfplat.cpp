@@ -341,16 +341,26 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaBuffer }); }
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
     {
-        if (!data) return E_POINTER;
-        *data = data_;
-        if (max) *max = max_;
-        if (cur) *cur = cur_;
+        if (!data || !tt_mem_writable(data, sizeof(*data))) return E_POINTER;
+        if (max && !tt_mem_writable(max, sizeof(*max))) return E_POINTER;
+        if (cur && !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
+        if (!tt_poke(data, data_)) return E_POINTER;
+        if (max && !tt_poke(max, max_)) return E_POINTER;
+        if (cur && !tt_poke(cur, cur_)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Unlock() override { return S_OK; }
-    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_POINTER; *len = cur_; return S_OK; }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override
+    {
+        if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+        return tt_poke(len, cur_) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI SetCurrentLength(DWORD len) override { if (len > max_) return E_INVALIDARG; cur_ = len; return S_OK; }
-    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_POINTER; *len = max_; return S_OK; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override
+    {
+        if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+        return tt_poke(len, max_) ? S_OK : E_POINTER;
+    }
 };
 
 } // namespace
@@ -367,6 +377,19 @@ namespace {
 using tt_mfplat_com::IMFDesiredSample_;
 TT_GUID(IID_IMFDesiredSample_, 0x56c294d0, 0x753e, 0x4260, 0x8d, 0x61, 0xa3, 0xd8, 0x82, 0x0b, 0x1d, 0x54);
 
+static void drain_unkbox_vec(void *p)
+{
+    auto *v = static_cast<std::vector<tt_mfattr::UnkBox *> *>(p);
+    if (!v || tt_unwind_ending) return;
+    tt::UnwindUndo rearm(v, drain_unkbox_vec);
+    while (!v->empty()) {
+        tt_mfattr::UnkBox *b = v->back();
+        v->pop_back();
+        if (b) b->unpin();
+    }
+    rearm.end();
+    delete v;
+}
 class Sample;
 /* IMFTrackedSample (MFCreateTrackedSample): a tear-off of the sample */
 class TrackedIface final : public IMFTrackedSample_ {
@@ -454,11 +477,28 @@ public:
         has_duration_ = false;
         flags_ = 0;
     }
-    HRESULT WINAPI GetSampleFlags(DWORD *flags) override { if (!flags) return E_INVALIDARG; *flags = flags_; return S_OK; }
+    HRESULT WINAPI GetSampleFlags(DWORD *flags) override
+    {
+        if (!flags) return E_INVALIDARG;
+        if (!tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
+        return tt_poke(flags, flags_) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI SetSampleFlags(DWORD flags) override { flags_ = flags; return S_OK; }
-    HRESULT WINAPI GetSampleTime(LONGLONG *t) override { if (!t) return E_INVALIDARG; if (!has_time_) return MF_E_NO_SAMPLE_TIMESTAMP; *t = time_; return S_OK; }
+    HRESULT WINAPI GetSampleTime(LONGLONG *t) override
+    {
+        if (!t) return E_INVALIDARG;
+        if (!tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+        if (!has_time_) return MF_E_NO_SAMPLE_TIMESTAMP;
+        return tt_poke_copy(t, &time_, sizeof(time_)) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI SetSampleTime(LONGLONG t) override { time_ = t; has_time_ = true; return S_OK; }
-    HRESULT WINAPI GetSampleDuration(LONGLONG *d) override { if (!d) return E_INVALIDARG; if (!has_duration_) return MF_E_NO_SAMPLE_DURATION; *d = duration_; return S_OK; }
+    HRESULT WINAPI GetSampleDuration(LONGLONG *d) override
+    {
+        if (!d) return E_INVALIDARG;
+        if (!tt_mem_writable(d, sizeof(*d))) return E_POINTER;
+        if (!has_duration_) return MF_E_NO_SAMPLE_DURATION;
+        return tt_poke_copy(d, &duration_, sizeof(duration_)) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI SetSampleDuration(LONGLONG d) override { duration_ = d; has_duration_ = true; return S_OK; }
     HRESULT WINAPI GetBufferCount(DWORD *n) override
     {
@@ -472,7 +512,7 @@ public:
     HRESULT WINAPI GetBufferByIndex(DWORD i, IMFMediaBuffer_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFMediaBuffer_ *)nullptr)) return E_POINTER;
         tt_mfattr::UnkBox *b = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -481,17 +521,20 @@ public:
             if (b) b->pin();
         }
         if (!b || !b->p) { if (b) b->unpin(); return E_UNEXPECTED_; }
+        tt::CallRefs refs;
+        refs.hold(b, tt_mfattr::unkbox_drop);
         auto *mb = static_cast<IMFMediaBuffer_ *>(b->p);
-        tt::com_addref_safe(mb);
-        *out = mb;
-        b->unpin();
+        if (!tt::com_addref_safe(mb)) return E_UNEXPECTED_;
+        if (!tt_poke(out, mb)) {
+            tt::com_release_safe(mb);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI ConvertToContiguousBuffer(IMFMediaBuffer_ **out) override
     {
         if (out) {
-            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-            *out = nullptr;
+            if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFMediaBuffer_ *)nullptr)) return E_POINTER;
         }
         if (surface_sample_) return E_NOTIMPL;
         tt::CallRefs self_pin;
@@ -501,29 +544,28 @@ public:
             tt::CallRefs refs;
             auto *snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
             if (!snap) return E_OUTOFMEMORY;
-            refs.hold(snap, [](void *p) {
-                auto *v = static_cast<std::vector<tt_mfattr::UnkBox *> *>(p);
-                for (auto *b : *v) if (b) b->unpin();
-                delete v;
-            });
+            refs.hold(snap, drain_unkbox_vec);
             uint64_t gen = 0;
             {
                 tt::ScopedLock l(lock_);
                 if (buffers_.empty()) return E_UNEXPECTED_;
+                if (!tt::try_vec_grow(*snap, buffers_.size())) return E_OUTOFMEMORY;
                 if (buffers_.size() == 1) {
                     tt_mfattr::UnkBox *b = buffers_[0];
                     if (b) b->pin();
                     snap->push_back(b);
                 } else {
                     gen = buf_gen_;
-                    snap->reserve(buffers_.size());
                     for (auto *b : buffers_) { if (b) b->pin(); snap->push_back(b); }
                 }
             }
             if (snap->size() == 1) {
                 if (out && (*snap)[0] && (*snap)[0]->p) {
                     auto *mb = static_cast<IMFMediaBuffer_ *>((*snap)[0]->p);
-                    if (tt::com_addref_safe(mb)) *out = mb;
+                    if (tt::com_addref_safe(mb) && !tt_poke(out, mb)) {
+                        tt::com_release_safe(mb);
+                        return E_POINTER;
+                    }
                 }
                 return S_OK;
             }
@@ -574,15 +616,7 @@ public:
             if (!nbox) return E_OUTOFMEMORY;
             auto *drop = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
             if (!drop || !tt::try_vec_grow(*drop, 1)) { delete drop; nbox->unpin(); return E_OUTOFMEMORY; }
-            refs.hold(drop, [](void *p) {
-                auto *v = static_cast<std::vector<tt_mfattr::UnkBox *> *>(p);
-                while (!v->empty()) {
-                    tt_mfattr::UnkBox *b = v->back();
-                    v->pop_back();
-                    if (b) b->unpin();
-                }
-                delete v;
-            });
+            refs.hold(drop, drain_unkbox_vec);
             tt_mfattr::UnkBox *ret_box = nullptr;
             bool retry = false;
             {
@@ -605,7 +639,7 @@ public:
                     }
                 }
             }
-            if (out && ret_box) refs.hold(ret_box, [](void *x) { static_cast<tt_mfattr::UnkBox *>(x)->unpin(); });
+            if (out && ret_box) refs.hold(ret_box, tt_mfattr::unkbox_drop);
             while (!drop->empty()) {
                 tt_mfattr::UnkBox *x = drop->back();
                 drop->pop_back();
@@ -615,7 +649,10 @@ public:
             if (retry) continue;
             if (hr >= 0 && out && ret_box && ret_box->p) {
                 auto *mb = static_cast<IMFMediaBuffer_ *>(ret_box->p);
-                if (tt::com_addref_safe(mb)) *out = mb;
+                if (tt::com_addref_safe(mb) && !tt_poke(out, mb)) {
+                    tt::com_release_safe(mb);
+                    return E_POINTER;
+                }
             }
             return hr;
         }
@@ -631,9 +668,20 @@ public:
         tt_mfattr::UnkBox *box = tt_mfattr::UnkBox::adopt(b);
         if (!box) return E_OUTOFMEMORY;
         refs.give(b);
-        tt::ScopedLock l(lock_);
-        buffers_.push_back(box);
-        buf_gen_++;
+        bool ok = false;
+        {
+            tt::ScopedLock l(lock_);
+            size_t need = 0;
+            if (tt::checked_add(buffers_.size(), (size_t)1, &need) && tt::try_vec_grow(buffers_, need)) {
+                buffers_.push_back(box);
+                buf_gen_++;
+                ok = true;
+            }
+        }
+        if (!ok) {
+            box->unpin();
+            return E_OUTOFMEMORY;
+        }
         return S_OK;
     }
     HRESULT WINAPI RemoveBufferByIndex(DWORD i) override
@@ -651,13 +699,35 @@ public:
     }
     HRESULT WINAPI RemoveAllBuffers() override
     {
-        std::vector<tt_mfattr::UnkBox *> drop;
-        {
-            tt::ScopedLock l(lock_);
-            drop.swap(buffers_);
-            buf_gen_++;
+        tt::SelfPin<Sample> self(this);
+        auto *drop = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
+        if (drop) {
+            tt::UnwindUndo u(drop, drain_unkbox_vec);
+            {
+                tt::ScopedLock l(lock_);
+                drop->swap(buffers_);
+                buf_gen_++;
+            }
+            while (!drop->empty()) {
+                tt_mfattr::UnkBox *b = drop->back();
+                drop->pop_back();
+                if (b) b->unpin();
+            }
+            u.end();
+            delete drop;
+            return S_OK;
         }
-        for (auto *b : drop) if (b) b->unpin();
+        for (;;) {
+            tt_mfattr::UnkBox *b = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (buffers_.empty()) { buf_gen_++; break; }
+                b = buffers_.back();
+                buffers_.pop_back();
+                buf_gen_++;
+            }
+            if (b) b->unpin();
+        }
         return S_OK;
     }
     HRESULT WINAPI GetTotalLength(DWORD *len) override
@@ -666,14 +736,10 @@ public:
         tt::CallRefs refs;
         auto *snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
         if (!snap) return E_OUTOFMEMORY;
-        refs.hold(snap, [](void *p) {
-            auto *v = static_cast<std::vector<tt_mfattr::UnkBox *> *>(p);
-            for (auto *b : *v) if (b) b->unpin();
-            delete v;
-        });
+        refs.hold(snap, drain_unkbox_vec);
         {
             tt::ScopedLock l(lock_);
-            snap->reserve(buffers_.size());
+            if (!tt::try_vec_grow(*snap, buffers_.size())) return E_OUTOFMEMORY;
             for (auto *b : buffers_) { if (b) b->pin(); snap->push_back(b); }
         }
         uint64_t t = 0;
@@ -695,14 +761,10 @@ public:
         tt::CallRefs refs;
         auto *snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
         if (!snap) return E_OUTOFMEMORY;
-        refs.hold(snap, [](void *p) {
-            auto *v = static_cast<std::vector<tt_mfattr::UnkBox *> *>(p);
-            for (auto *b : *v) if (b) b->unpin();
-            delete v;
-        });
+        refs.hold(snap, drain_unkbox_vec);
         {
             tt::ScopedLock l(lock_);
-            snap->reserve(buffers_.size());
+            if (!tt::try_vec_grow(*snap, buffers_.size())) return E_OUTOFMEMORY;
             for (auto *b : buffers_) { if (b) b->pin(); snap->push_back(b); }
         }
         uint64_t total64 = 0;
@@ -946,15 +1008,40 @@ static WINAPI HRESULT tt_MFCreatePathFromURL(const WCHAR *url, WCHAR **ret_path)
 /* ================================================================== events */
 
 namespace {
+static void drain_event_vec(void *p)
+{
+    auto *v = static_cast<std::vector<IMFMediaEvent_ *> *>(p);
+    if (!v || tt_unwind_ending) return;
+    tt::UnwindUndo rearm(v, drain_event_vec);
+    while (!v->empty()) {
+        IMFMediaEvent_ *e = v->back();
+        v->pop_back();
+        tt::com_release_safe(e);
+    }
+    rearm.end();
+    delete v;
+}
+template <typename D>
+static bool try_deque_push_ok(const D &d) noexcept
+{
+    constexpr size_t elem_sz = sizeof(typename D::value_type);
+    constexpr size_t node_bytes = elem_sz > 512u ? elem_sz : 512u;
+    constexpr size_t per_node = elem_sz > 512u ? 1u : (512u / elem_sz);
+    size_t nodes = d.size() / per_node + 8u;
+    size_t map_bytes = 0, total = 0;
+    return tt::checked_mul(nodes, 2u * sizeof(void *), &map_bytes) &&
+           tt::checked_add(map_bytes, node_bytes, &total) &&
+           tt::try_alloc_probe(total);
+}
 class MediaEvent final : public Attributes<MediaEvent, IMFMediaEvent_> {
 public:
     MediaEventType type; GUID ext; HRESULT status;
     PROPVARIANT value = {};   /* any variant type (VT_I8 start positions, VT_R4 rates, VT_UNKNOWN objects...) */
     ~MediaEvent() { prop_clear(&value); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFMediaEvent }); }
-    HRESULT WINAPI GetType(MediaEventType *t) override { if (!t) return E_POINTER; *t = type; return S_OK; }
-    HRESULT WINAPI GetExtendedType(GUID *e) override { if (!e) return E_POINTER; *e = ext; return S_OK; }
-    HRESULT WINAPI GetStatus(HRESULT *s) override { if (!s) return E_POINTER; *s = status; return S_OK; }
+    HRESULT WINAPI GetType(MediaEventType *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; return tt_poke(t, type) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetExtendedType(GUID *e) override { if (!e || !tt_mem_writable(e, sizeof(*e))) return E_POINTER; return tt_poke_copy(e, &ext, sizeof(ext)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetStatus(HRESULT *s) override { if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER; return tt_poke(s, status) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetValue(PROPVARIANT *v) override { if (!v) return E_POINTER; return prop_copy(v, &value); }
 };
 
@@ -964,7 +1051,7 @@ class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
     pthread_mutex_t m_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t c_ = PTHREAD_COND_INITIALIZER;
     std::deque<IMFMediaEvent_ *> events_;
-    std::deque<std::pair<IMFAsyncResult_ *, IMFMediaEvent_ *>> completed_;
+    std::vector<std::pair<IMFAsyncResult_ *, IMFMediaEvent_ *>> completed_;
     IMFAsyncResult_ *waiting_ = nullptr;   /* a BeginGetEvent that has no event yet */
     IMFAsyncCallback_ *waiting_cb_ = nullptr;
     tt::IUnknown *waiting_state_ = nullptr;
@@ -1067,12 +1154,17 @@ public:
                 if (cur_cb == cb) ret = cur_st == state ? MF_S_MULTIPLE_BEGIN_ : MF_E_MULTIPLE_BEGIN;
                 else ret = MF_E_MULTIPLE_SUBSCRIBERS_;
             } else {
-                waiting_ = ar;
-                refs.give(ar);
-                ar = nullptr;
-                waiting_cb_ = cb;
-                waiting_state_ = state;
-                r = complete_locked(&ov);
+                size_t cneed = 0;
+                if (!events_.empty() && (!tt::checked_add(completed_.size(), (size_t)1, &cneed) || !tt::try_vec_grow(completed_, cneed))) {
+                    ret = E_OUTOFMEMORY;
+                } else {
+                    waiting_ = ar;
+                    refs.give(ar);
+                    ar = nullptr;
+                    waiting_cb_ = cb;
+                    waiting_state_ = state;
+                    r = complete_locked(&ov);
+                }
             }
         }
         if (ov) refs.hold(ov, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
@@ -1148,20 +1240,27 @@ public:
         }
         IMFAsyncResult_ *r = nullptr;
         IMFMediaEvent_ *ov = nullptr;
-        bool shut = false;
+        HRESULT ret = S_OK;
         {
             tt::ScopedLock l(m_);
-            if (shutdown_) { shut = true; }
-            else {
-                events_.push_back(ev);
-                if (ev) refs.give(ev);
-                pthread_cond_broadcast(&c_);
-                r = complete_locked(&ov);
+            if (shutdown_) {
+                ret = MF_E_SHUTDOWN;
+            } else {
+                size_t cneed = 0;
+                if (!try_deque_push_ok(events_) ||
+                    (waiting_ && (!tt::checked_add(completed_.size(), (size_t)1, &cneed) || !tt::try_vec_grow(completed_, cneed)))) {
+                    ret = E_OUTOFMEMORY;
+                } else {
+                    events_.push_back(ev);
+                    if (ev) refs.give(ev);
+                    pthread_cond_broadcast(&c_);
+                    r = complete_locked(&ov);
+                }
             }
         }
         if (ov) refs.hold(ov, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
         if (ov) refs.undo(ov);
-        if (shut) return MF_E_SHUTDOWN;
+        if (ret < 0) return ret;
         if (r) tt_rtwq_invoke_callback_take(r);
         return S_OK;
     }
@@ -1183,22 +1282,74 @@ public:
     }
     HRESULT WINAPI Shutdown() override
     {
+        tt::SelfPin<EventQueue> self(this);
+        tt::CallRefs refs;
+        auto *drop = new (std::nothrow) std::vector<IMFMediaEvent_ *>();
+        tt::UnwindUndo drop_u(drop, drain_event_vec);
         IMFAsyncResult_ *r = nullptr;
-        std::deque<IMFMediaEvent_ *> drop;
+        bool already = false;
+        bool oom_fallback = false;
         {
             tt::ScopedLock l(m_);
-            if (shutdown_) return S_OK;
-            shutdown_ = true;
-            drop.swap(events_);
-            for (auto &p : completed_) drop.push_back(p.second);
-            completed_.clear();
-            r = waiting_; waiting_ = nullptr;
-            waiting_cb_ = nullptr; waiting_state_ = nullptr;
-            in_flight_ = nullptr; in_flight_cb_ = nullptr; in_flight_state_ = nullptr;
-            pthread_cond_broadcast(&c_);
+            if (shutdown_) {
+                already = true;
+            } else {
+                shutdown_ = true;
+                r = waiting_; waiting_ = nullptr;
+                waiting_cb_ = nullptr; waiting_state_ = nullptr;
+                in_flight_ = nullptr; in_flight_cb_ = nullptr; in_flight_state_ = nullptr;
+                pthread_cond_broadcast(&c_);
+                size_t total = 0;
+                if (drop && tt::checked_add(events_.size(), completed_.size(), &total) &&
+                    tt::try_vec_grow(*drop, total)) {
+                    while (!events_.empty()) {
+                        drop->push_back(events_.front());
+                        events_.pop_front();
+                    }
+                    for (auto &p : completed_) drop->push_back(p.second);
+                    completed_.clear();
+                } else {
+                    oom_fallback = true;
+                }
+            }
         }
-        for (auto *e : drop) tt::com_release_safe(e);
-        tt::com_release_safe(r);
+        if (r) refs.hold(r, [](void *p) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(p)); });
+        if (already) {
+            drop_u.end();
+            delete drop;
+            return S_OK;
+        }
+        if (drop) {
+            while (!drop->empty()) {
+                IMFMediaEvent_ *e = drop->back();
+                drop->pop_back();
+                tt::com_release_safe(e);
+            }
+            drop_u.end();
+            delete drop;
+        } else {
+            drop_u.end();
+        }
+        if (oom_fallback) {
+            for (;;) {
+                IMFMediaEvent_ *e = nullptr;
+                bool have = false;
+                {
+                    tt::ScopedLock l(m_);
+                    if (!events_.empty()) {
+                        e = events_.back();
+                        events_.pop_back();
+                        have = true;
+                    } else if (!completed_.empty()) {
+                        e = completed_.back().second;
+                        completed_.pop_back();
+                        have = true;
+                    }
+                }
+                if (!have) break;
+                tt::com_release_safe(e);
+            }
+        }
         return S_OK;
     }
 };

@@ -20,6 +20,7 @@
  */
 #include "mf_attr.h"
 #include "com_server.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/endian.h"
@@ -49,6 +50,7 @@ struct StackGuid {
 };
 }
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 
 /* ---- MFPlay GUIDs (mfplay.h) ---- */
 TT_GUID(IID_IMFPMediaPlayer, 0xa714590a, 0x58af, 0x430a, 0x85, 0xbf, 0x44, 0xf5, 0xec, 0x83, 0x8d, 0x85);
@@ -1311,18 +1313,151 @@ public:
         p->call_back(q);
     }
 
+    struct PlayerPin {
+        MediaPlayer *self;
+        tt::UnwindUndo undo;
+        static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<MediaPlayer *>(p)->unref(); }
+        __attribute__((always_inline)) explicit PlayerPin(MediaPlayer *p) : self(p), undo(nullptr, rel)
+        {
+            self->ref();
+            undo.held(self);
+        }
+        __attribute__((always_inline)) ~PlayerPin()
+        {
+            undo.back();
+            undo.end();
+            self->unref();
+        }
+        PlayerPin(const PlayerPin &) = delete;
+        PlayerPin &operator=(const PlayerPin &) = delete;
+    };
+
+    struct WcbDrop {
+        ComBox<IMFPMediaPlayerCallback_> *box = nullptr;
+        unsigned n = 0;
+    };
+
+    template <typename D>
+    static bool try_deque_push_ok(const D &d) noexcept
+    {
+        constexpr size_t elem_sz = sizeof(typename D::value_type);
+        constexpr size_t node_bytes = elem_sz > 512u ? elem_sz : 512u;
+        constexpr size_t per_node = elem_sz > 512u ? 1u : (512u / elem_sz);
+        size_t nodes = d.size() / per_node + 8u;
+        size_t map_bytes = 0, total = 0;
+        return tt::checked_mul(nodes, 2u * sizeof(void *), &map_bytes) &&
+               tt::checked_add(map_bytes, node_bytes, &total) &&
+               tt::try_alloc_probe(total);
+    }
+
+    static void drain_cmd_deque(void *p)
+    {
+        auto *d = static_cast<std::deque<Cmd> *>(p);
+        if (!d || tt_unwind_ending) return;
+        tt::UnwindUndo rearm(d, drain_cmd_deque);
+        while (!d->empty()) {
+            Cmd &c = d->back();
+            if (auto *o = c.obj) { c.obj = nullptr; tt::com_release_safe(o); }
+            if (auto *i = c.item) { c.item = nullptr; i->Release(); }
+            if (auto *e = c.ev) { c.ev = nullptr; e->Release(); }
+            d->pop_back();
+        }
+        rearm.end();
+        delete d;
+    }
+
+    static void drain_events_deque(void *p)
+    {
+        auto *d = static_cast<std::deque<QueuedEvent> *>(p);
+        if (!d || tt_unwind_ending) return;
+        tt::UnwindUndo rearm(d, drain_events_deque);
+        while (!d->empty()) {
+            IMFPMediaItem_ *it = d->back().item;
+            d->pop_back();
+            if (it) it->Release();
+        }
+        rearm.end();
+        delete d;
+    }
+
+    static void drain_effects_vec(void *p)
+    {
+        auto *v = static_cast<std::vector<EffectEntry> *>(p);
+        if (!v || tt_unwind_ending) return;
+        tt::UnwindUndo rearm(v, drain_effects_vec);
+        while (!v->empty()) {
+            tt::IUnknown *e = v->back().effect;
+            v->pop_back();
+            if (e) tt::com_release_safe(e);
+        }
+        rearm.end();
+        delete v;
+    }
+
+    static void drain_wcb_drop(void *p)
+    {
+        auto *w = static_cast<WcbDrop *>(p);
+        if (!w || tt_unwind_ending) return;
+        tt::UnwindUndo rearm(w, drain_wcb_drop);
+        while (w->n && w->box) {
+            w->n--;
+            w->box->release();
+        }
+        rearm.end();
+        delete w;
+    }
+
+    void drain_cmds()
+    {
+        auto *drop = new (std::nothrow) std::deque<Cmd>();
+        if (drop) {
+            tt::UnwindUndo u(drop, drain_cmd_deque);
+            {
+                tt::ScopedLock l(lock_);
+                drop->swap(cmds_);
+            }
+            while (!drop->empty()) {
+                Cmd &c = drop->back();
+                if (auto *o = c.obj) { c.obj = nullptr; tt::com_release_safe(o); }
+                if (auto *i = c.item) { c.item = nullptr; i->Release(); }
+                if (auto *e = c.ev) { c.ev = nullptr; e->Release(); }
+                drop->pop_back();
+            }
+            u.end();
+            delete drop;
+            return;
+        }
+        for (;;) {
+            tt::IUnknown *o = nullptr;
+            MediaItem *i = nullptr;
+            IMFMediaEvent_ *e = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (cmds_.empty()) break;
+                Cmd &c = cmds_.back();
+                o = c.obj; c.obj = nullptr;
+                i = c.item; c.item = nullptr;
+                e = c.ev; c.ev = nullptr;
+                cmds_.pop_back();
+            }
+            tt::CallRefs crefs;
+            if (i) crefs.hold(i);
+            if (e) crefs.hold(e);
+            if (o) tt::com_release_safe(o);
+        }
+    }
+
     static void unwind_worker_cleanup(void *p)
     {
-        if (!p) return;
+        if (!p || tt_unwind_ending) return;
         auto *mp = (MediaPlayer *)p;
         __atomic_store_n(&mp->worker_unwound_, true, __ATOMIC_RELEASE);
-        mp->teardown_session(true);
-        std::deque<Cmd> drop_cmds;
-        {
-            tt::ScopedLock l(mp->lock_);
-            drop_cmds.swap(mp->cmds_);
-        }
-        for (auto &c : drop_cmds) release_cmd(c);
+        tt::UnwindUndo cmds_u(mp, [](void *x) {
+            if (x && !tt_unwind_ending) static_cast<MediaPlayer *>(x)->drain_cmds();
+        });
+        if (!tt_process_only_exiter()) mp->teardown_session(true);
+        cmds_u.end();
+        mp->drain_cmds();
     }
     static void unwind_worker_done(void *p)
     {
@@ -1353,7 +1488,7 @@ public:
     }
     static void unwind_worker_ref(void *p)
     {
-        if (p) ((MediaPlayer *)p)->unref();
+        if (p && !tt_unwind_ending) ((MediaPlayer *)p)->unref();
     }
     static void worker_main(void *p)
     {
@@ -1370,39 +1505,50 @@ public:
     [[gnu::noinline]] void worker(tt::UnwindUndo &done_undo, tt::UnwindUndo &ref_undo)
     {
         tt::UnwindUndo cl_undo((void *)this, unwind_worker_cleanup);
-        pthread_mutex_lock(&lock_);
+        tt::Box<Cmd> cbox;
         for (;;) {
-            while (cmds_.empty()) {
-                pthread_cond_wait(&cond_, &lock_);
+            bool stale = false;
+            bool exiting = false;
+            Cmd stack_c;
+            Cmd *cp = cbox ? cbox.p : &stack_c;
+            {
+                tt::ScopedLock l(lock_);
+                while (cmds_.empty() && !shutdown_ && !tt_process_only_exiter() && !tt_process_is_terminating()) {
+                    tt_cond_wait_look(&cond_, &lock_);
+                }
+                if (shutdown_ || tt_process_only_exiter() || tt_process_is_terminating()) {
+                    worker_started_ = false;
+                    break;
+                }
+                if (cmds_.empty()) continue;
+                *cp = std::move(cmds_.front());
+                cmds_.pop_front();
+                stale = (cp->kind == C_SESSION_EVENT && cp->gen != gen_);
+                exiting = (cp->kind == C_SHUTDOWN);
             }
-            Cmd c = std::move(cmds_.front());
-            cmds_.pop_front();
-            bool stale = (c.kind == C_SESSION_EVENT && c.gen != gen_);
-            bool exiting = (c.kind == C_SHUTDOWN);
-            pthread_mutex_unlock(&lock_);
 
             {
                 tt::CallRefs crefs;
-                if (c.obj) crefs.hold(c.obj, [](void *o) { tt::com_release_safe((tt::IUnknown *)o); });
-                if (c.item) crefs.hold(c.item);
-                if (c.ev) crefs.hold(c.ev);
-                if (!stale) handle_cmd(c, crefs);
+                if (cp->obj) crefs.hold(cp->obj, [](void *o) { tt::com_release_safe((tt::IUnknown *)o); });
+                if (cp->item) crefs.hold(cp->item);
+                if (cp->ev) crefs.hold(cp->ev);
+                if (!stale) handle_cmd(*cp, crefs);
             }
+            if (cbox) *cbox = Cmd{};
 
-            pthread_mutex_lock(&lock_);
-            if (exiting || shutdown_) break;
+            {
+                tt::ScopedLock l(lock_);
+                if (exiting || shutdown_ || tt_process_only_exiter() || tt_process_is_terminating()) {
+                    worker_started_ = false;
+                    break;
+                }
+            }
         }
-        worker_started_ = false;
+        /* Keep cl_undo armed across teardown_session and drain_cmds (H45-DSE-06 / H43-UCS-02). */
+        if (!tt_process_only_exiter()) teardown_session(true);
+        drain_cmds();
         cl_undo.end();
-        pthread_mutex_unlock(&lock_);
-        teardown_session(true);
-        std::deque<Cmd> drop_cmds;
-        {
-            tt::ScopedLock l(lock_);
-            drop_cmds.swap(cmds_);
-        }
-        for (auto &c : drop_cmds) release_cmd(c);
-        /* Keep done_undo armed across teardown_session/release_cmd (which call guest Release);
+        /* Keep done_undo armed across teardown_session/drain_cmds (which call guest Release);
          * disarm and drop worker's ref atomically under lock_ so TerminateThread cannot race. */
         bool last;
         {
@@ -1538,32 +1684,37 @@ public:
 
     void teardown_session(bool clear_item_and_effects)
     {
-        ComRef<IMFMediaSession_> s;
-        ComRef<IMFPresentationClock_> clk;
-        ComRef<IMFSimpleAudioVolume_> v;
-        ComRef<IMFAudioStreamVolume_> sv;
-        ComRef<IMFRateControl_> rc;
-        ComRef<IMFRateSupport_> rs;
-        ComRef<IMFVideoDisplayControl_> vdc;
+        auto *old_effects = clear_item_and_effects ? new (std::nothrow) std::vector<EffectEntry>() : nullptr;
+        tt::UnwindUndo fx_u(old_effects, drain_effects_vec);
+        tt::UnwindUndo item_u(nullptr, [](void *p) { if (p && !tt_unwind_ending) static_cast<MediaItem *>(p)->Release(); });
+        tt::ComBoxPin<IMFMediaSession_> s;
+        tt::ComBoxPin<IMFPresentationClock_> clk;
+        tt::ComBoxPin<IMFVideoDisplayControl_> vdc;
+        tt::ComBoxPin<IMFRateSupport_> rs;
+        tt::ComBoxPin<IMFRateControl_> rc;
+        tt::ComBoxPin<IMFAudioStreamVolume_> sv;
+        tt::ComBoxPin<IMFSimpleAudioVolume_> v;
         MediaItem *old_item = nullptr;
-        std::vector<EffectEntry> old_effects;
+        bool fx_oom = false;
         {
             tt::ScopedLock l(lock_);
             gen_++;
-            s.swap(session_);
-            clk.swap(clock_);
-            v.swap(vol_);
-            sv.swap(stream_vol_);
-            rc.swap(ratectl_);
-            rs.swap(ratesup_);
-            vdc.swap(vdc_);
+            s.set(session_.take_box());
+            clk.set(clock_.take_box());
+            v.set(vol_.take_box());
+            sv.set(stream_vol_.take_box());
+            rc.set(ratectl_.take_box());
+            rs.set(ratesup_.take_box());
+            vdc.set(vdc_.take_box());
             topo_ready_ = false;
             session_started_ = false;
             session_paused_ = false;
             if (clear_item_and_effects) {
                 old_item = current_item_;
                 current_item_ = nullptr;
-                old_effects.swap(effects_);
+                if (old_item) item_u.held(old_item);
+                if (old_effects) old_effects->swap(effects_);
+                else fx_oom = !effects_.empty();
             }
         }
         v.reset();
@@ -1573,8 +1724,33 @@ public:
         vdc.reset();
         clk.reset();
         if (s) { s.get()->Shutdown(); s.reset(); }
-        if (old_item) old_item->Release();
-        for (auto &e : old_effects) if (e.effect) tt::com_release_safe(e.effect);
+        if (old_item) {
+            item_u.end();
+            old_item->Release();
+        }
+        if (old_effects) {
+            while (!old_effects->empty()) {
+                tt::IUnknown *e = old_effects->back().effect;
+                old_effects->pop_back();
+                if (e) tt::com_release_safe(e);
+            }
+            fx_u.end();
+            delete old_effects;
+        } else {
+            fx_u.end();
+            if (fx_oom) {
+                for (;;) {
+                    tt::IUnknown *e = nullptr;
+                    {
+                        tt::ScopedLock l(lock_);
+                        if (effects_.empty()) break;
+                        e = effects_.back().effect;
+                        effects_.pop_back();
+                    }
+                    if (e) tt::com_release_safe(e);
+                }
+            }
+        }
     }
 
     void apply_audio_controls()
@@ -2298,7 +2474,9 @@ public:
     {
         ULONG r = (ULONG)__atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
+            tt::UnwindUndo u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<MediaPlayer *>(p)->unref(); });
             Shutdown();
+            u.end();
             unref();
         }
         return r;
@@ -2827,16 +3005,21 @@ public:
         refs.hold(this, [](void *p) { static_cast<MediaPlayer *>(p)->unref(); });
         { tt::AppCall app; pEffect->AddRef(); }   /* outside lock_ (L1) */
         refs.hold(pEffect, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-        bool ok = false;
+        HRESULT res = MF_E_SHUTDOWN;
         {
             tt::ScopedLock l(lock_);
             if (!shutdown_) {
-                effects_.push_back({ pEffect, fOptional ? TRUE : FALSE });
-                refs.give(pEffect);
-                ok = true;
+                size_t need = 0;
+                if (tt::checked_add(effects_.size(), (size_t)1, &need) && tt::try_vec_grow(effects_, need)) {
+                    effects_.push_back({ pEffect, fOptional ? TRUE : FALSE });
+                    refs.give(pEffect);
+                    res = S_OK;
+                } else {
+                    res = E_OUTOFMEMORY;
+                }
             }
         }
-        return ok ? S_OK : MF_E_SHUTDOWN;
+        return res;
     }
     HRESULT WINAPI RemoveEffect(tt::IUnknown *pEffect) override
     {
@@ -2859,52 +3042,152 @@ public:
     }
     HRESULT WINAPI RemoveAllEffects() override
     {
-        std::vector<EffectEntry> drop;
+        PlayerPin self(this);
+        auto *drop = new (std::nothrow) std::vector<EffectEntry>();
+        tt::UnwindUndo u(drop, drain_effects_vec);
+        bool shut = false;
+        bool oom = false;
         {
             tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            drop.swap(effects_);
+            if (shutdown_) shut = true;
+            else if (drop) drop->swap(effects_);
+            else oom = !effects_.empty();
         }
-        for (auto &e : drop) if (e.effect) tt::com_release_safe(e.effect);
+        if (shut) {
+            u.end();
+            delete drop;
+            return MF_E_SHUTDOWN;
+        }
+        if (drop) {
+            while (!drop->empty()) {
+                tt::IUnknown *e = drop->back().effect;
+                drop->pop_back();
+                if (e) tt::com_release_safe(e);
+            }
+            u.end();
+            delete drop;
+            return S_OK;
+        }
+        u.end();
+        if (oom) {
+            for (;;) {
+                tt::IUnknown *e = nullptr;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (effects_.empty()) break;
+                    e = effects_.back().effect;
+                    effects_.pop_back();
+                }
+                if (e) tt::com_release_safe(e);
+            }
+        }
         return S_OK;
     }
     HRESULT WINAPI Shutdown() override
     {
-        std::deque<Cmd> drop_cmds;
-        std::deque<QueuedEvent> drop_events;
-        ComRef<IMFPMediaPlayerCallback_> drop_cb;
+        PlayerPin self(this);
+        auto *drop_cmds = new (std::nothrow) std::deque<Cmd>();
+        tt::UnwindUndo cmds_u(drop_cmds, drain_cmd_deque);
+        auto *drop_events = new (std::nothrow) std::deque<QueuedEvent>();
+        tt::UnwindUndo evs_u(drop_events, drain_events_deque);
+        auto *wcb_drop = new (std::nothrow) WcbDrop();
+        tt::UnwindUndo wcb_u(wcb_drop, drain_wcb_drop);
+        tt::ComBoxPin<IMFPMediaPlayerCallback_> drop_cb;
         {
             tt::ScopedLock l(live_players_lock);
             live_players.erase(this);
         }
-        ComBox<IMFPMediaPlayerCallback_> *drop_wcb = nullptr;
-        unsigned drop_wcb_n = 0;
+        bool cmd_oom = false, ev_oom = false, wcb_oom = false;
         {
             tt::ScopedLock l(lock_);
             if (!shutdown_) {
                 shutdown_ = true;
                 state_ = MFP_MEDIAPLAYER_STATE_SHUTDOWN_;
-                drop_events.swap(events_);
-                drop_cb.swap(callback_);   /* released on this thread; a call that runs holds its own reference */
+                if (drop_events) drop_events->swap(events_);
+                else ev_oom = !events_.empty();
+                drop_cb.set(callback_.take_box());   /* released on this thread; a call that runs holds its own reference */
                 if (worker_started_) {
-                    Cmd c; c.kind = C_SHUTDOWN;
-                    cmds_.push_back(std::move(c));
+                    if (try_deque_push_ok(cmds_)) {
+                        Cmd c; c.kind = C_SHUTDOWN;
+                        cmds_.push_back(std::move(c));
+                    }
                     pthread_cond_broadcast(&cond_);
                 }
             }
             if (!worker_started_) {
-                drop_cmds.swap(cmds_);
-                drop_wcb = worker_cb_;
-                drop_wcb_n = worker_cb_n_;
-                worker_cb_ = nullptr;
-                worker_cb_n_ = 0;
+                if (drop_cmds) drop_cmds->swap(cmds_);
+                else cmd_oom = !cmds_.empty();
+                if (wcb_drop) {
+                    wcb_drop->box = worker_cb_;
+                    wcb_drop->n = worker_cb_n_;
+                    worker_cb_ = nullptr;
+                    worker_cb_n_ = 0;
+                } else {
+                    wcb_oom = (worker_cb_ != nullptr && worker_cb_n_ != 0);
+                }
             }
         }
         /* here, so that the file is closed when it returns; the worker may be in a callback. Not in DLL_PROCESS_DETACH: the threads are gone */
         if (!tt_process_only_exiter()) teardown_session(true);
-        for (auto &c : drop_cmds) release_cmd(c);
-        for (auto &q : drop_events) if (q.item) q.item->Release();
-        while (drop_wcb_n-- && drop_wcb) drop_wcb->release();
+        if (drop_cmds) {
+            while (!drop_cmds->empty()) {
+                Cmd &c = drop_cmds->back();
+                if (auto *o = c.obj) { c.obj = nullptr; tt::com_release_safe(o); }
+                if (auto *i = c.item) { c.item = nullptr; i->Release(); }
+                if (auto *e = c.ev) { c.ev = nullptr; e->Release(); }
+                drop_cmds->pop_back();
+            }
+            cmds_u.end();
+            delete drop_cmds;
+        } else {
+            cmds_u.end();
+            if (cmd_oom) drain_cmds();
+        }
+        if (drop_events) {
+            while (!drop_events->empty()) {
+                IMFPMediaItem_ *it = drop_events->back().item;
+                drop_events->pop_back();
+                if (it) it->Release();
+            }
+            evs_u.end();
+            delete drop_events;
+        } else {
+            evs_u.end();
+            if (ev_oom) {
+                for (;;) {
+                    IMFPMediaItem_ *it = nullptr;
+                    {
+                        tt::ScopedLock l(lock_);
+                        if (events_.empty()) break;
+                        it = events_.back().item;
+                        events_.pop_back();
+                    }
+                    if (it) it->Release();
+                }
+            }
+        }
+        if (wcb_drop) {
+            while (wcb_drop->n && wcb_drop->box) {
+                wcb_drop->n--;
+                wcb_drop->box->release();
+            }
+            wcb_u.end();
+            delete wcb_drop;
+        } else {
+            wcb_u.end();
+            if (wcb_oom) {
+                for (;;) {
+                    ComBox<IMFPMediaPlayerCallback_> *box = nullptr;
+                    {
+                        tt::ScopedLock l(lock_);
+                        if (worker_started_ || !worker_cb_n_ || !worker_cb_) break;
+                        box = worker_cb_;
+                        if (--worker_cb_n_ == 0) worker_cb_ = nullptr;
+                    }
+                    if (box) box->release();
+                }
+            }
+        }
         drop_cb.reset();
         return S_OK;
     }

@@ -5892,21 +5892,44 @@ public:
         if ((uint64_t)wf->nSamplesPerSec * wf->nBlockAlign > 0x0FFFFFFFull) return S_FALSE;
         return S_OK;
     }
+    static void reclaim_list(const WinMM &mm, HANDLE wo, std::deque<WAVEHDR_ *> &hdrs, bool all, LONGLONG *queued = nullptr)
+    {
+        while (!hdrs.empty() && (all || (hdrs.front()->dwFlags & 1 /* WHDR_DONE */))) {
+            WAVEHDR_ *h = hdrs.front();
+            hdrs.pop_front();
+            mm.waveOutUnprepareHeader(wo, h, sizeof *h);
+            if (queued) *queued -= h->dwBufferLength;
+            tt_heap_free(h);
+        }
+    }
     void close()
     {
         IDirectSoundBuffer_ *old_buf = nullptr;
         IDirectSound_ *old_ds = nullptr;
+        HANDLE old_wo = nullptr;
+        WinMM old_mm = {};
+        std::deque<WAVEHDR_ *> old_hdrs;
         bool drained = true;
         {
             tt::ScopedLock l(dev_lock_);
             if (buf_) { buf_->Stop(); old_buf = buf_; buf_ = nullptr; }
             old_ds = ds_; ds_ = nullptr;
-            if (wo_) { mm_.waveOutReset(wo_); reclaim(true); mm_.waveOutClose(wo_); wo_ = nullptr; }
+            if (wo_) {
+                old_wo = wo_; wo_ = nullptr;
+                old_mm = mm_;
+                old_hdrs.swap(hdrs_);
+                queued_ = 0;
+            }
             if (old_buf || old_ds) {
                 while (ds_inflight_ > 0 && !tt_process_only_exiter())
                     tt_cond_wait_look(&ds_inflight_cv_, &dev_lock_);
                 drained = (ds_inflight_ == 0);
             }
+        }
+        if (old_wo) {
+            old_mm.waveOutReset(old_wo);
+            reclaim_list(old_mm, old_wo, old_hdrs, true);
+            old_mm.waveOutClose(old_wo);
         }
         if (drained) {
             if (old_buf) old_buf->Release();
@@ -5915,62 +5938,116 @@ public:
     }
     HRESULT connected(const AM_MEDIA_TYPE *mt) override
     {
-        memcpy(&wf_, mt->pbFormat, 16);
-        wf_.cbSize = 0;
-        uint64_t bps = (uint64_t)wf_.nSamplesPerSec * wf_.nBlockAlign;
+        WAVEFORMATEX_DS local_wf{};
+        memcpy(&local_wf, mt->pbFormat, 16);
+        local_wf.cbSize = 0;
+        uint64_t bps = (uint64_t)local_wf.nSamplesPerSec * local_wf.nBlockAlign;
         if (!bps || bps > 0x0FFFFFFFull) return VFW_E_TYPE_NOT_ACCEPTED;
         /* normalize nAvgBytesPerSec from nSamplesPerSec * nBlockAlign so 0 or undersized values never cause SIGFPE */
-        wf_.nAvgBytesPerSec = (DWORD)bps;
+        local_wf.nAvgBytesPerSec = (DWORD)bps;
         WAVEFORMATEXTENSIBLE_DS wfex{};
-        bool use_ext = (wf_.wFormatTag == 0xFFFEu || wf_.nChannels > 2);
+        bool use_ext = (local_wf.wFormatTag == 0xFFFEu || local_wf.nChannels > 2);
         if (use_ext) {
-            if (wf_.wFormatTag == 0xFFFEu && mt->cbFormat >= sizeof(WAVEFORMATEXTENSIBLE_DS)) {
+            if (local_wf.wFormatTag == 0xFFFEu && mt->cbFormat >= sizeof(WAVEFORMATEXTENSIBLE_DS)) {
                 memcpy(&wfex, mt->pbFormat, sizeof(wfex));
                 wfex.Format.cbSize = 22;
                 wfex.Format.nAvgBytesPerSec = (DWORD)bps;
                 if (!wfex.wValidBitsPerSample) wfex.wValidBitsPerSample = wfex.Format.wBitsPerSample;
             } else {
-                wfex.Format = wf_;
+                wfex.Format = local_wf;
                 wfex.Format.wFormatTag = 0xFFFEu;
                 wfex.Format.cbSize = 22;
-                wfex.wValidBitsPerSample = wf_.wBitsPerSample;
-                wfex.dwChannelMask = default_channel_mask(wf_.nChannels);
-                wfex.SubFormat = (wf_.wFormatTag == 3) ? MEDIASUBTYPE_IEEE_FLOAT : MEDIASUBTYPE_PCM;
+                wfex.wValidBitsPerSample = local_wf.wBitsPerSample;
+                wfex.dwChannelMask = default_channel_mask(local_wf.nChannels);
+                wfex.SubFormat = (local_wf.wFormatTag == 3) ? MEDIASUBTYPE_IEEE_FLOAT : MEDIASUBTYPE_PCM;
             }
         }
-        WAVEFORMATEX_DS *open_wf = use_ext ? &wfex.Format : &wf_;
-        IDirectSound_ *failed_ds = nullptr;
-        HRESULT res = S_OK;
+        WAVEFORMATEX_DS *open_wf = use_ext ? &wfex.Format : &local_wf;
+        GUID ds_guid{};
+        UINT wave_id = WAVE_MAPPER_;
         {
             tt::ScopedLock l(dev_lock_);
-            if (dsound_) {
-                typedef HRESULT (WINAPI *create_t)(const GUID *, IDirectSound_ **, tt::IUnknown *);
-                create_t create = (create_t)tt_builtin_lookup("dsound", "DirectSoundCreate");
-                if (!create || create(&ds_guid_, &ds_, nullptr) < 0) { ds_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
-                typedef HWND (WINAPI *desk_t)(void);
-                desk_t desk = (desk_t)tt_builtin_lookup("user32", "GetDesktopWindow");
-                ds_->SetCooperativeLevel(desk ? desk() : nullptr, 1 /* DSSCL_NORMAL */);
-                uint64_t min_buf = (uint64_t)wf_.nBlockAlign * 16;
-                size_ = (DWORD)(bps < min_buf ? min_buf : bps);   /* >= 16 frames and exact multiple of nBlockAlign */
-                DSBUFFERDESC_ d = {};
-                d.dwSize = sizeof d;
-                d.dwFlags = 0x10000 /* GETCURRENTPOSITION2 */ | 0x80 /* CTRLVOLUME */ | 0x40 /* CTRLPAN */ | 0x8000 /* GLOBALFOCUS */;
-                d.dwBufferBytes = size_;
-                d.lpwfxFormat = open_wf;
-                if (ds_->CreateSoundBuffer(&d, &buf_, nullptr) < 0) { buf_ = nullptr; failed_ds = ds_; ds_ = nullptr; res = VFW_E_NO_AUDIO_HARDWARE; }
-                else reset_buffer();
-            } else {
-#define L(fn) mm_.fn = (decltype(mm_.fn))tt_builtin_lookup("winmm", #fn)
-                L(waveOutOpen); L(waveOutClose); L(waveOutPrepareHeader); L(waveOutUnprepareHeader); L(waveOutWrite); L(waveOutPause);
-                L(waveOutRestart); L(waveOutReset); L(waveOutSetVolume);
-#undef L
-                if (!mm_.waveOutOpen || mm_.waveOutOpen(&wo_, wave_id_, open_wf, 0, 0, 0 /* CALLBACK_NULL */)) { wo_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
-                mm_.waveOutPause(wo_);
-            }
-            if (res >= 0) apply_volume();
+            ds_guid = ds_guid_;
+            wave_id = wave_id_;
         }
-        if (failed_ds) failed_ds->Release();
-        return res;
+        IDirectSound_ *new_ds = nullptr;
+        IDirectSoundBuffer_ *new_buf = nullptr;
+        DWORD new_size = 0;
+        WinMM new_mm = {};
+        HANDLE new_wo = nullptr;
+        if (dsound_) {
+            typedef HRESULT (WINAPI *create_t)(const GUID *, IDirectSound_ **, tt::IUnknown *);
+            create_t create = (create_t)tt_builtin_lookup("dsound", "DirectSoundCreate");
+            if (!create || create(&ds_guid, &new_ds, nullptr) < 0 || !new_ds) return VFW_E_NO_AUDIO_HARDWARE;
+            typedef HWND (WINAPI *desk_t)(void);
+            desk_t desk = (desk_t)tt_builtin_lookup("user32", "GetDesktopWindow");
+            new_ds->SetCooperativeLevel(desk ? desk() : nullptr, 1 /* DSSCL_NORMAL */);
+            uint64_t min_buf = (uint64_t)local_wf.nBlockAlign * 16;
+            new_size = (DWORD)(bps < min_buf ? min_buf : bps);   /* >= 16 frames and exact multiple of nBlockAlign */
+            DSBUFFERDESC_ d = {};
+            d.dwSize = sizeof d;
+            d.dwFlags = 0x10000 /* GETCURRENTPOSITION2 */ | 0x80 /* CTRLVOLUME */ | 0x40 /* CTRLPAN */ | 0x8000 /* GLOBALFOCUS */;
+            d.dwBufferBytes = new_size;
+            d.lpwfxFormat = open_wf;
+            if (new_ds->CreateSoundBuffer(&d, &new_buf, nullptr) < 0 || !new_buf) {
+                new_ds->Release();
+                return VFW_E_NO_AUDIO_HARDWARE;
+            }
+            void *p1, *p2; DWORD n1, n2;
+            if (new_buf->Lock(0, new_size, &p1, &n1, &p2, &n2, 0) >= 0) {
+                memset(p1, local_wf.wBitsPerSample == 8 ? 0x80 : 0, n1);
+                new_buf->Unlock(p1, n1, p2, n2);
+            }
+            new_buf->SetCurrentPosition(0);
+        } else {
+#define L(fn) new_mm.fn = (decltype(new_mm.fn))tt_builtin_lookup("winmm", #fn)
+            L(waveOutOpen); L(waveOutClose); L(waveOutPrepareHeader); L(waveOutUnprepareHeader); L(waveOutWrite); L(waveOutPause);
+            L(waveOutRestart); L(waveOutReset); L(waveOutSetVolume);
+#undef L
+            if (!new_mm.waveOutOpen || new_mm.waveOutOpen(&new_wo, wave_id, open_wf, 0, 0, 0 /* CALLBACK_NULL */) || !new_wo)
+                return VFW_E_NO_AUDIO_HARDWARE;
+            new_mm.waveOutPause(new_wo);
+        }
+        IDirectSoundBuffer_ *old_buf = nullptr;
+        IDirectSound_ *old_ds = nullptr;
+        HANDLE old_wo = nullptr;
+        WinMM old_mm = {};
+        std::deque<WAVEHDR_ *> old_hdrs;
+        bool drained = true;
+        {
+            tt::ScopedLock l(dev_lock_);
+            wf_ = local_wf;
+            if (buf_) { buf_->Stop(); old_buf = buf_; }
+            old_ds = ds_;
+            if (wo_) {
+                old_wo = wo_;
+                old_mm = mm_;
+                old_hdrs.swap(hdrs_);
+                queued_ = 0;
+            }
+            ds_ = new_ds;
+            buf_ = new_buf;
+            size_ = new_size;
+            write_ = 0; last_play_ = 0; written_ = played_ = 0;
+            mm_ = new_mm;
+            wo_ = new_wo;
+            apply_volume();
+            if (old_buf || old_ds) {
+                while (ds_inflight_ > 0 && !tt_process_only_exiter())
+                    tt_cond_wait_look(&ds_inflight_cv_, &dev_lock_);
+                drained = (ds_inflight_ == 0);
+            }
+        }
+        if (old_wo) {
+            old_mm.waveOutReset(old_wo);
+            reclaim_list(old_mm, old_wo, old_hdrs, true);
+            old_mm.waveOutClose(old_wo);
+        }
+        if (drained) {
+            if (old_buf) old_buf->Release();
+            if (old_ds) old_ds->Release();
+        }
+        return S_OK;
     }
     void disconnected() override { close(); }
     void reset_buffer()
@@ -5983,16 +6060,7 @@ public:
         buf_->SetCurrentPosition(0);
         write_ = 0; last_play_ = 0; written_ = played_ = 0;
     }
-    void reclaim(bool all)
-    {
-        while (!hdrs_.empty() && (all || (hdrs_.front()->dwFlags & 1 /* WHDR_DONE */))) {
-            WAVEHDR_ *h = hdrs_.front();
-            hdrs_.pop_front();
-            mm_.waveOutUnprepareHeader(wo_, h, sizeof *h);
-            queued_ -= h->dwBufferLength;
-            free(h);
-        }
-    }
+    void reclaim(bool all) { reclaim_list(mm_, wo_, hdrs_, all, &queued_); }
     REFERENCE_TIME lead() override { return 2000000; }   /* 200 ms */
     void write_ds(const BYTE *p, DWORD n, tt::UnwindLock &dev_l)
     {
@@ -6043,7 +6111,7 @@ public:
             if (!max_k) return;
             DWORD k = n < space ? n : space;
             if (k > max_k) k = max_k;
-            { tt::AppCall app; memcpy(tmp, p, k); }   /* copy guest sample before buf_->Lock so faults never leak the lock */
+            if (!tt_peek_copy(tmp, p, k)) return;   /* fault-safe copy without dropping tt_nosuspend under dev_lock_ */
             void *p1, *p2; DWORD n1, n2;
             if (buf_->Lock(write_, k, &p1, &n1, &p2, &n2, 0) < 0) return;
             DWORD c1 = n1 < k ? n1 : k;
@@ -6063,25 +6131,26 @@ public:
             }
         }
     }
-    void write_wo(const BYTE *p, DWORD n)
+    template <typename D>
+    static bool try_deque_push_ok(const D &d) noexcept
+    {
+        constexpr size_t elem_sz = sizeof(typename D::value_type);
+        constexpr size_t node_bytes = elem_sz > 512u ? elem_sz : 512u;
+        constexpr size_t per_node = elem_sz > 512u ? 1u : (512u / elem_sz);
+        size_t nodes = d.size() / per_node + 8u;
+        size_t map_bytes = 0, total = 0;
+        return tt::checked_mul(nodes, 2u * sizeof(void *), &map_bytes) &&
+               tt::checked_add(map_bytes, node_bytes, &total) &&
+               tt::try_alloc_probe(total);
+    }
+    void write_wo_staged(WAVEHDR_ *h, DWORD n)
     {
         reclaim(false);
-        size_t total = 0;
-        if (!tt::checked_add(sizeof(WAVEHDR_), (size_t)n, &total)) return;
-        WAVEHDR_ *h = (WAVEHDR_ *)malloc(total);
-        if (!h) return;
-        memset(h, 0, sizeof *h);
-        h->lpData = (char *)(h + 1);
-        {
-            tt_unwind_entry u(h, free);
-            tt::AppCall app;
-            memcpy(h->lpData, p, n);   /* the program's sample: may raise */
-        }
-        h->dwBufferLength = n;
-        if (mm_.waveOutPrepareHeader(wo_, h, sizeof *h)) { free(h); return; }
+        if (!try_deque_push_ok(hdrs_)) { tt_heap_free(h); return; }
+        if (mm_.waveOutPrepareHeader(wo_, h, sizeof *h)) { tt_heap_free(h); return; }
         if (mm_.waveOutWrite(wo_, h, sizeof *h)) {
             mm_.waveOutUnprepareHeader(wo_, h, sizeof *h);
-            free(h);
+            tt_heap_free(h);
             return;
         }
         hdrs_.push_back(h);
@@ -6090,9 +6159,23 @@ public:
     void render(const SampleSnap &snap) override
     {
         if (!snap.have_ptr || !snap.ptr || snap.actual <= 0) return;
+        DWORD n = (DWORD)snap.actual;
+        if (!dsound_) {
+            size_t total = 0;
+            if (!tt::checked_add(sizeof(WAVEHDR_), (size_t)n, &total)) return;
+            WAVEHDR_ *h = (WAVEHDR_ *)tt_heap_alloc(total, false);
+            if (!h) return;
+            memset(h, 0, sizeof *h);
+            h->lpData = (char *)(h + 1);
+            if (!tt_peek_copy(h->lpData, snap.ptr, n)) { tt_heap_free(h); return; }
+            h->dwBufferLength = n;
+            tt::ScopedLock l(dev_lock_);
+            if (wo_) write_wo_staged(h, n);
+            else tt_heap_free(h);
+            return;
+        }
         tt::UnwindLock l(dev_lock_);
-        if (buf_) write_ds(snap.ptr, (DWORD)snap.actual, l);
-        else if (wo_) write_wo(snap.ptr, (DWORD)snap.actual);
+        if (buf_) write_ds(snap.ptr, n, l);
     }
     void prepare(const SampleSnap &snap) override
     {
