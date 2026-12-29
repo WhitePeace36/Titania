@@ -33,6 +33,7 @@
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
 #include "util/try_alloc.h"
+#include "util/wire_buf.h"
 #include "util/unwind_undo.h"
 #include <limits.h>
 #include <new>
@@ -3838,74 +3839,17 @@ struct GuidHash {
 std::unordered_map<GUID, tt::IUnknown *, GuidHash> g_channel_hooks;
 bool g_debug_orpc_hook = false;
 
-/* ---- User-marshal alignment & bounds-checked wire helpers (mirroring usrmarshal.cpp) ---- */
-inline unsigned char *um_align(unsigned char *p, ULONG mask) { return (unsigned char *)(((uintptr_t)p + mask) & ~(uintptr_t)mask); }
+/* ---- User-marshal alignment & bounds-checked wire helpers (shared in util/wire_buf.h) ---- */
+using tt::um_align;
+using tt::align_len_checked;
+using tt::add_len_checked;
+using tt::um_put;
+using tt::Wire;
+using tt::buffer_end_of;
+using tt::make_wire;
+using tt::um_check_write;
 inline DWORD um_ctx(const ULONG *flags) { return (flags && tt_mem_readable(flags, sizeof(ULONG))) ? (*flags & 0xFFFFu) : 0u; }
 inline ULONG um_real_flags(const ULONG *flags) { return (flags && tt_mem_readable(flags, sizeof(ULONG))) ? *flags : 0u; }
-inline ULONG align_len_checked(ULONG n, ULONG a, DWORD *err)
-{
-    if (*err) return n;
-    if (n > 0xFFFFFFFFu - a) { *err = ndr::RPC_S_INVALID_BOUND; return n; }
-    return (n + a) & ~a;
-}
-inline ULONG add_len_checked(ULONG n, uint64_t add, DWORD *err)
-{
-    if (*err) return n;
-    if (add > 0xFFFFFFFFull - n) { *err = ndr::RPC_S_INVALID_BOUND; return n; }
-    return n + (ULONG)add;
-}
-template <class T> void um_put(unsigned char *&p, T v) { memcpy(p, &v, sizeof v); p += sizeof v; }
-
-struct Wire {
-    unsigned char *p;
-    unsigned char *end;
-    DWORD err = 0;
-    bool fail(DWORD code) { if (!err) err = code; return false; }
-    bool align(ULONG a)
-    {
-        if (!p) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        uintptr_t cur = (uintptr_t)p;
-        uintptr_t next = (cur + a) & ~(uintptr_t)a;
-        if (next < cur || (end && (unsigned char *)next > end)) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        p = (unsigned char *)next;
-        return true;
-    }
-    bool need(size_t n)
-    {
-        if (!p) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        if (end) {
-            if (p > end || (size_t)(end - p) < n) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        } else if (n > (~(uintptr_t)0) - (uintptr_t)p) {
-            return fail(ndr::RPC_X_BAD_STUB_DATA);
-        }
-        return true;
-    }
-    template <class T> bool get(T &v)
-    {
-        if (!need(sizeof v)) return false;
-        memcpy(&v, p, sizeof v);
-        p += sizeof v;
-        return true;
-    }
-};
-unsigned char *buffer_end_of(const ULONG *flags, unsigned char *buf)
-{
-    if (!flags || !buf) return nullptr;
-    if (!tt_mem_readable(flags, sizeof(USER_MARSHAL_CB_))) return nullptr;
-    USER_MARSHAL_CB_ cb;
-    memcpy(&cb, flags, sizeof cb);
-    if (cb.Signature != 0x55535243u || !cb.pStubMsg || !tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_))) return nullptr;
-    unsigned char *bs = cb.pStubMsg->BufferStart, *be = cb.pStubMsg->BufferEnd;
-    if (!be || (bs && (be < bs || buf < bs))) return nullptr;
-    return be;
-}
-Wire make_wire(const ULONG *flags, unsigned char *buf) { return Wire{ buf, buffer_end_of(flags, buf), 0 }; }
-bool um_check_write(const ULONG *flags, unsigned char *raw_buf, unsigned char *aligned_buf, size_t need)
-{
-    unsigned char *end = buffer_end_of(flags, raw_buf);
-    if (end && (aligned_buf > end || (size_t)(end - aligned_buf) < need)) return false;
-    return tt_mem_writable(aligned_buf, need);
-}
 
 /* ---- Property conversion helpers (matching ole32_propset.cpp PV layout) ---- */
 struct PV_ {
@@ -6172,14 +6116,24 @@ static void snb_unmarshal_w(const ULONG *flags, Wire &w, WCHAR ***psnb)
     }
     if (!w.need(str_bytes)) return;
     /* Verify NUL termination of the last string so arr[i] pointers can never read OOB */
-    if (cnt_str > 0 && (cnt_char == 0 || ((const WCHAR *)w.p)[cnt_char - 1] != 0)) {
-        w.fail(ndr::RPC_X_BAD_STUB_DATA);
-        return;
+    if (cnt_str > 0) {
+        WCHAR last = 1;
+        if (cnt_char == 0 || !tt_probe_peek_copy(&last, w.p + str_bytes - sizeof(WCHAR), sizeof(WCHAR)) || last != 0) {
+            w.fail(ndr::RPC_X_BAD_STUB_DATA);
+            return;
+        }
     }
     WCHAR **arr = (WCHAR **)um_alloc(flags, total_alloc);
     if (!arr) { w.fail(ndr::RPC_S_OUT_OF_MEMORY); return; }
     WCHAR *dst = (WCHAR *)((char *)arr + ptrs_bytes);
-    if (str_bytes) memcpy(dst, w.p, str_bytes);
+    if (str_bytes) {
+        if (!tt_probe_peek_copy(dst, w.p, str_bytes)) {
+            um_free(flags, arr);
+            w.fail(ndr::RPC_X_BAD_STUB_DATA);
+            return;
+        }
+        if (cnt_str > 0) dst[cnt_char - 1] = 0;
+    }
     w.p += str_bytes;
     WCHAR *cur = dst, *end = dst + cnt_char;
     DWORD i = 0;

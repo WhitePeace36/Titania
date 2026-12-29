@@ -20878,3 +20878,16 @@ src/windows_storage.cpp               ^test_h32_comdat_b5_1440\b
 src/dwrite_fontset.cpp                ^test_h32_comdat_b5_1440\b
 src/oleaut32_typelib.cpp              ^test_h32_comdat_b5_1440\b
 tests/test_h32_comdat_b5_1440.c       ^test_h32_comdat_b5_1440\b
+
+# test_h33_p1_wire_str_tdh_1440: Bug Hunt 33 P1 Wave 2 (wire_buf.h, ole32/combase/usrmarshal, tapi32/credui/apphelp/comctl32/toolbar/tdh)
+src/util/wire_buf.h                   ^test_h33_p1_wire_str_tdh_1440\b
+src/ole32_ext.cpp                     ^test_h33_p1_wire_str_tdh_1440\b
+src/combase_ext.cpp                   ^test_h33_p1_wire_str_tdh_1440\b
+src/usrmarshal.cpp                    ^test_h33_p1_wire_str_tdh_1440\b
+src/tapi32.cpp                        ^test_h33_p1_wire_str_tdh_1440\b
+src/credui.cpp                        ^test_h33_p1_wire_str_tdh_1440\b
+src/apphelp.cpp                       ^test_h33_p1_wire_str_tdh_1440\b
+src/comctl32.cpp                      ^test_h33_p1_wire_str_tdh_1440\b
+src/toolbar.cpp                       ^test_h33_p1_wire_str_tdh_1440\b
+src/tdh.cpp                           ^test_h33_p1_wire_str_tdh_1440\b
+tests/test_h33_p1_wire_str_tdh_1440.c ^test_h33_p1_wire_str_tdh_1440\b

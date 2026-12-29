@@ -5,6 +5,7 @@
 #include "util/filetime.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -395,11 +396,20 @@ static bool wevt_read_reg_path(HANDLE hkey, const char16_t *val_name, std::u16st
     if (pQuery(hkey, (const WCHAR *)val_name, nullptr, &type, nullptr, &cb) != 0 ||
         (type != 1u /* REG_SZ */ && type != 2u /* REG_EXPAND_SZ */) || cb < sizeof(WCHAR))
         return false;
-    std::vector<BYTE> buf(cb + sizeof(WCHAR), 0);
+    size_t buf_sz = 0;
+    if (!tt::checked_add((size_t)cb, sizeof(WCHAR), &buf_sz))
+        return false;
+    std::vector<BYTE> buf;
+    if (!tt::try_vec_grow(buf, buf_sz)) return false;
+    buf.assign(buf_sz, 0);
     DWORD cb2 = cb;
     if (pQuery(hkey, (const WCHAR *)val_name, nullptr, &type, buf.data(), &cb2) != 0)
         return false;
-    std::u16string raw((const char16_t *)buf.data(), cb2 / sizeof(WCHAR));
+    if (cb2 > cb) cb2 = cb;
+    size_t nchars = cb2 / sizeof(WCHAR);
+    std::u16string raw;
+    if (!tt::try_str_reset_resize(raw, nchars)) return false;
+    if (nchars) memcpy(&raw[0], buf.data(), nchars * sizeof(WCHAR));
     while (!raw.empty() && raw.back() == 0) raw.pop_back();
     if (raw.empty()) return false;
     if (type == 2u /* REG_EXPAND_SZ */) {
@@ -407,13 +417,15 @@ static bool wevt_read_reg_path(HANDLE hkey, const char16_t *val_name, std::u16st
         if (auto pExp = (exp_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW")) {
             DWORD need = pExp((const WCHAR *)raw.c_str(), nullptr, 0);
             if (need > 0) {
-                std::u16string exp(need, 0);
-                DWORD got = pExp((const WCHAR *)raw.c_str(), (WCHAR *)exp.data(), need);
-                if (got > 0 && got <= need) {
-                    exp.resize(got);
-                    while (!exp.empty() && exp.back() == 0) exp.pop_back();
-                    out = std::move(exp);
-                    return !out.empty();
+                std::u16string exp;
+                if (tt::try_str_reset_resize(exp, need)) {
+                    DWORD got = pExp((const WCHAR *)raw.c_str(), (WCHAR *)exp.data(), need);
+                    if (got > 0 && got <= need) {
+                        exp.resize(got);
+                        while (!exp.empty() && exp.back() == 0) exp.pop_back();
+                        out = std::move(exp);
+                        return !out.empty();
+                    }
                 }
             }
         }
@@ -1203,13 +1215,20 @@ extern DWORD tt_path_error(const char *unix_path, int e);   /* file.cpp */
 
 static WINAPI ULONG tt_TdhLoadManifest(WCHAR *manifest)
 {
-    size_t mlen = 0;
-    if (!manifest || !tt_safe_wcsnlen(manifest, 32768, &mlen) || !mlen) return ERROR_INVALID_PARAMETER;
-    char *w8 = tt_w2u(manifest, (int)mlen);
+    std::u16string mstr;
+    bool oom = false;
+    if (!manifest || !tt_peek_guest_wstr(manifest, mstr, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    if (mstr.empty() || mstr.size() > 0x7FFFFFFFu) return ERROR_INVALID_PARAMETER;
+    char *w8 = tt_w2u((const WCHAR *)mstr.data(), (int)mstr.size());
     if (!w8) return ERROR_INVALID_PARAMETER;
     char *up = tt_win_to_unix(w8);
-    std::string key(w8);
+    std::string key;
+    size_t klen = strlen(w8);
+    bool key_ok = tt::try_str_reset_resize(key, klen);
+    if (key_ok && klen) memcpy(&key[0], w8, klen);
     free(w8);
+    if (!key_ok) { free(up); return ERROR_NOT_ENOUGH_MEMORY; }
     if (!up) return ERROR_PATH_NOT_FOUND;
     struct stat st;
     if (stat(up, &st) != 0) {
@@ -1223,18 +1242,26 @@ static WINAPI ULONG tt_TdhLoadManifest(WCHAR *manifest)
     for (const std::string &existing : loaded_manifests) {
         if (!strcasecmp(existing.c_str(), key.c_str())) return ERROR_SUCCESS;
     }
+    if (!tt::try_vec_grow(loaded_manifests, loaded_manifests.size() + 1)) return ERROR_NOT_ENOUGH_MEMORY;
     loaded_manifests.push_back(std::move(key));
     return ERROR_SUCCESS;
 }
 
 static WINAPI ULONG tt_TdhUnloadManifest(WCHAR *manifest)
 {
-    size_t mlen = 0;
-    if (!manifest || !tt_safe_wcsnlen(manifest, 32768, &mlen) || !mlen) return ERROR_INVALID_PARAMETER;
-    char *w8 = tt_w2u(manifest, (int)mlen);
+    std::u16string mstr;
+    bool oom = false;
+    if (!manifest || !tt_peek_guest_wstr(manifest, mstr, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    if (mstr.empty() || mstr.size() > 0x7FFFFFFFu) return ERROR_INVALID_PARAMETER;
+    char *w8 = tt_w2u((const WCHAR *)mstr.data(), (int)mstr.size());
     if (!w8) return ERROR_INVALID_PARAMETER;
-    std::string key(w8);
+    std::string key;
+    size_t klen = strlen(w8);
+    bool key_ok = tt::try_str_reset_resize(key, klen);
+    if (key_ok && klen) memcpy(&key[0], w8, klen);
     free(w8);
+    if (!key_ok) return ERROR_NOT_ENOUGH_MEMORY;
     tt::ScopedLock lock(tdh_lock);
     for (auto it = loaded_manifests.begin(); it != loaded_manifests.end(); ++it) {
         if (!strcasecmp(it->c_str(), key.c_str())) {
@@ -1348,15 +1375,29 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
     for (ULONG i = 0; i < count; i++) {
         tdh_payload_filter_predicate pred;
         memcpy(&pred, &preds[i], sizeof pred);
-        size_t fn_len = 0, vl_len = 0;
-        if (!pred.FieldName || !tt_safe_wcsnlen(pred.FieldName, 32768, &fn_len) || !fn_len ||
-            !pred.Value || !tt_safe_wcsnlen(pred.Value, 32768, &vl_len))
-            return ERROR_INVALID_PARAMETER;
-        char *fn = tt_w2u(pred.FieldName, (int)fn_len);
-        char *vl = tt_w2u(pred.Value, (int)vl_len);
-        SavedPredicate sp = { fn ? fn : "", pred.CompareOp, vl ? vl : "" };
+        std::u16string fn_w, vl_w;
+        bool fn_oom = false, vl_oom = false;
+        if (!pred.FieldName || !tt_peek_guest_wstr(pred.FieldName, fn_w, false, &fn_oom) || fn_w.empty() || fn_w.size() > 0x7FFFFFFFu)
+            return fn_oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+        if (!pred.Value || !tt_peek_guest_wstr(pred.Value, vl_w, false, &vl_oom) || vl_w.size() > 0x7FFFFFFFu)
+            return vl_oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+        char *fn = tt_w2u((const WCHAR *)fn_w.data(), (int)fn_w.size());
+        char *vl = vl_w.empty() ? nullptr : tt_w2u((const WCHAR *)vl_w.data(), (int)vl_w.size());
+        SavedPredicate sp = { {}, pred.CompareOp, {} };
+        bool ok = true;
+        if (fn) {
+            size_t n = strlen(fn);
+            ok = tt::try_str_reset_resize(sp.field, n);
+            if (ok && n) memcpy(&sp.field[0], fn, n);
+        }
+        if (ok && vl) {
+            size_t n = strlen(vl);
+            ok = tt::try_str_reset_resize(sp.value, n);
+            if (ok && n) memcpy(&sp.value[0], vl, n);
+        }
         free(fn);
         free(vl);
+        if (!ok) return ERROR_NOT_ENOUGH_MEMORY;
         saved.push_back(std::move(sp));
     }
     TdhPayloadFilter *f = new (std::nothrow) TdhPayloadFilter();

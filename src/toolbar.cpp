@@ -567,16 +567,19 @@ void invalidate_button(toolbar *t, int i) { if (i >= 0 && i < (int)t->buttons.si
 std::u16string tb_text_in(const void *p, bool ansi)
 {
     if (!p || p == LPSTR_TEXTCALLBACK_) return u"";
+    std::u16string out;
     if (!ansi) {
-        size_t n = 0;
-        if (!tt_safe_cwcsnlen((const WCHAR *)p, 65536, &n)) return u"";
-        return std::u16string((const char16_t *)p, n);
+        if (!tt_peek_guest_wstr((const WCHAR *)p, out)) return u"";
+        return out;
     }
-    size_t n = 0;
-    if (!tt_safe_cstrnlen((const char *)p, 65536, &n)) return u"";
-    std::string tmp((const char *)p, n);
+    std::string tmp;
+    if (!tt_peek_guest_astr((const char *)p, tmp)) return u"";
     tt::A16 w(tmp.c_str());
-    return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : std::u16string();
+    if (!w.c_str()) return u"";
+    size_t wn = tt_wcslen(w.c_str());
+    if (!tt::try_str_reset_resize(out, wn)) return u"";
+    if (wn) memcpy(&out[0], w.c_str(), wn * sizeof(WCHAR));
+    return out;
 }
 int tb_text_out(const std::u16string &s, void *buf, int n, bool ansi)
 {
@@ -842,24 +845,26 @@ int add_strings(toolbar *t, HINSTANCE inst, LPARAM lp, bool ansi)
         }
     } else if (ansi) {
         const char *p = (const char *)lp;
-        if (!tt_mem_readable(p, 1)) return -1;
-        size_t total = 0, cnt = 0;
-        while (cnt < 4096 && total < 65536 && tt_mem_readable(p, 1) && *p) {
-            size_t sl = 0;
-            if (!tt_safe_cstrnlen(p, 65536 - total, &sl)) break;
-            std::string tmp(p, sl);
+        char c0 = 0;
+        if (!p || !tt_probe_peek_copy(&c0, p, 1)) return -1;
+        while (c0) {
+            std::string tmp;
+            if (!tt_peek_guest_astr(p, tmp) || !tt::try_vec_grow(t->strings, t->strings.size() + 1)) break;
             t->strings.push_back(tb_text_in(tmp.c_str(), true));
-            p += sl + 1; total += sl + 1; cnt++;
+            p += tmp.size() + 1;
+            if (!tt_probe_peek_copy(&c0, p, 1)) break;
         }
     } else {
         const WCHAR *p = (const WCHAR *)lp;
-        if (!tt_mem_readable(p, sizeof(WCHAR))) return -1;
-        size_t total = 0, cnt = 0;
-        while (cnt < 4096 && total < 65536 && tt_mem_readable(p, sizeof(WCHAR)) && *p) {
-            size_t sl = 0;
-            if (!tt_safe_cwcsnlen(p, 65536 - total, &sl)) break;
-            t->strings.emplace_back((const char16_t *)p, sl);
-            p += sl + 1; total += sl + 1; cnt++;
+        WCHAR c0 = 0;
+        if (!p || !tt_probe_peek_copy(&c0, p, sizeof(WCHAR))) return -1;
+        while (c0) {
+            std::u16string tmp;
+            if (!tt_peek_guest_wstr(p, tmp) || !tt::try_vec_grow(t->strings, t->strings.size() + 1)) break;
+            size_t adv = tmp.size() + 1;
+            t->strings.push_back(std::move(tmp));
+            p += adv;
+            if (!tt_probe_peek_copy(&c0, p, sizeof(WCHAR))) break;
         }
     }
     if ((int)t->strings.size() > first || was_empty) {

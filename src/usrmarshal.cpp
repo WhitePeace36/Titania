@@ -24,6 +24,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/wire_buf.h"
 #include <pthread.h>
 #include <unordered_set>
 #include <vector>
@@ -44,18 +45,13 @@ static __attribute__((noinline)) void raise_av(const void *addr) { tt_raise_av(f
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 ULONG flags_val(const ULONG *flags) { return (flags && tt_mem_readable(flags, sizeof(ULONG))) ? *flags : 0u; }
 DWORD ctx_of(const ULONG *flags) { return flags_val(flags) & 0xFFFFu; }
-ULONG align_len_checked(ULONG n, ULONG a, DWORD *err)
-{
-    if (*err) return n;
-    if (n > 0xFFFFFFFFu - a) { *err = RPC_S_INVALID_BOUND; return n; }
-    return (n + a) & ~a;
-}
-ULONG add_len_checked(ULONG n, uint64_t add, DWORD *err)
-{
-    if (*err) return n;
-    if (add > 0xFFFFFFFFull - n) { *err = RPC_S_INVALID_BOUND; return n; }
-    return n + (ULONG)add;
-}
+using tt::align_len_checked;
+using tt::add_len_checked;
+using tt::Wire;
+using tt::WireWrite;
+using tt::buffer_end_of;
+using tt::make_wire;
+using tt::make_wire_write;
 /* deterministic non-zero 32-bit NDR referent ID for any non-NULL pointer (never leaks raw host heap address bits) */
 DWORD ref_id(const void *p) { return p ? 0x72657355u : 0u; }
 
@@ -82,101 +78,7 @@ bool byref_take(void *p)
     return owned;
 }
 
-/* bounds-checked wire read cursor enforcing BufferEnd from USER_MARSHAL_CB when available;
- * records error status without raising inside C++ frames so exported boundaries raise cleanly */
-struct Wire {
-    unsigned char *p;
-    unsigned char *end;
-    int depth = 0;
-    bool failed = false;
-    DWORD err = 0;
-    bool fail(DWORD code) { if (!err) err = code; failed = true; return false; }
-    bool align(ULONG a)
-    {
-        if (!p) return fail(RPC_X_BAD_STUB_DATA);
-        uintptr_t cur = (uintptr_t)p;
-        uintptr_t next = (cur + a) & ~(uintptr_t)a;
-        if (next < cur || (end && (unsigned char *)next > end)) return fail(RPC_X_BAD_STUB_DATA);
-        p = (unsigned char *)next;
-        return true;
-    }
-    bool need(size_t n)
-    {
-        if (!p) return fail(RPC_X_BAD_STUB_DATA);
-        if (end) {
-            if (p > end || (size_t)(end - p) < n) return fail(RPC_X_BAD_STUB_DATA);
-        } else if (n > (~(uintptr_t)0) - (uintptr_t)p) {
-            return fail(RPC_X_BAD_STUB_DATA);
-        }
-        if (n && !tt_mem_readable(p, n)) return fail(RPC_X_BAD_STUB_DATA);
-        return true;
-    }
-    template <class T> bool get(T &v)
-    {
-        if (!need(sizeof v)) return false;
-        memcpy(&v, p, sizeof v);
-        p += sizeof v;
-        return true;
-    }
-};
-/* bounds-checked wire write cursor enforcing BufferEnd (zero-fills alignment padding, matching Win11 26100) */
-struct WireWrite {
-    unsigned char *p;
-    unsigned char *end;
-    int depth = 0;
-    bool failed = false;
-    DWORD err = 0;
-    bool fail(DWORD code) { if (!err) err = code; failed = true; return false; }
-    bool align(ULONG a)
-    {
-        if (!p) return fail(RPC_X_BAD_STUB_DATA);
-        uintptr_t cur = (uintptr_t)p;
-        uintptr_t next = (cur + a) & ~(uintptr_t)a;
-        if (next < cur || (end && (unsigned char *)next > end)) return fail(RPC_X_BAD_STUB_DATA);
-        if (next > cur && !tt_mem_writable(p, next - cur)) return fail(RPC_X_BAD_STUB_DATA);
-        if (next > cur) memset(p, 0, next - cur);
-        p = (unsigned char *)next;
-        return true;
-    }
-    bool need(size_t n)
-    {
-        if (!p) return fail(RPC_X_BAD_STUB_DATA);
-        if (end) {
-            if (p > end || (size_t)(end - p) < n) return fail(RPC_X_BAD_STUB_DATA);
-        } else if (n > (~(uintptr_t)0) - (uintptr_t)p) {
-            return fail(RPC_X_BAD_STUB_DATA);
-        }
-        if (n && !tt_mem_writable(p, n)) return fail(RPC_X_BAD_STUB_DATA);
-        return true;
-    }
-    template <class T> bool put(T v)
-    {
-        if (!need(sizeof v)) return false;
-        memcpy(p, &v, sizeof v);
-        p += sizeof v;
-        return true;
-    }
-    bool write(const void *src, size_t n)
-    {
-        if (!need(n)) return false;
-        if (n) memcpy(p, src, n);
-        p += n;
-        return true;
-    }
-};
-unsigned char *buffer_end_of(const ULONG *flags, unsigned char *buf)
-{
-    if (!flags || !buf) return nullptr;
-    if (!tt_mem_readable(flags, sizeof(USER_MARSHAL_CB_))) return nullptr;
-    USER_MARSHAL_CB_ cb;
-    memcpy(&cb, flags, sizeof cb);
-    if (cb.Signature != 0x55535243u || !cb.pStubMsg || !tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_))) return nullptr;
-    unsigned char *bs = cb.pStubMsg->BufferStart, *be = cb.pStubMsg->BufferEnd;
-    if (!be || (bs && (be < bs || buf < bs))) return nullptr;
-    return be;
-}
-Wire make_wire(const ULONG *flags, unsigned char *buf) { return Wire{ buf, buffer_end_of(flags, buf), 0, false, 0 }; }
-WireWrite make_wire_write(const ULONG *flags, unsigned char *buf) { return WireWrite{ buf, buffer_end_of(flags, buf), 0, false, 0 }; }
+/* bounds-checked wire cursors live in util/wire_buf.h */
 }   /* namespace */
 
 /* ================================================================== interface pointers */
@@ -1934,12 +1836,15 @@ static void clipformat_unmarshal_w(Wire &w, WORD *cf)
     size_t nbytes = (size_t)len * 2;
     if (!w.need(nbytes)) return;
     WCHAR last = 0;
-    memcpy(&last, w.p + nbytes - 2, 2);
+    if (!tt_probe_peek_copy(&last, w.p + nbytes - 2, 2)) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (last != 0) { w.fail(RPC_S_INVALID_BOUND); return; }
     UINT f = 0;
     {
-        std::vector<WCHAR> name(len);
-        memcpy(name.data(), w.p, nbytes);
+        std::vector<WCHAR> name;
+        if (!tt::try_vec_grow(name, len)) { w.fail(RPC_X_NO_MEMORY); return; }
+        name.resize(len);
+        if (!tt_probe_peek_copy(name.data(), w.p, nbytes)) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+        name[len - 1] = 0;
         w.p += nbytes;
         f = api<cfreg_t>("user32", "RegisterClipboardFormatW")(name.data());
     }

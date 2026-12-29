@@ -22,6 +22,7 @@
 #include "util/lru_map.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 
 namespace {
@@ -47,14 +48,10 @@ bool probe_wstr(const WCHAR *s, bool *out_empty = nullptr)
     return true;
 }
 
-bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 16384)
+bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 0)
 {
-    out.clear();
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, max_chars, &len) || len >= max_chars) return false;
-    out.resize(len);
-    if (len) memcpy(out.data(), s, len * sizeof(WCHAR));
-    return true;
+    (void)max_chars;
+    return tt_peek_guest_wstr(s, out);
 }
 
 bool is_valid_file_handle(HANDLE h)
@@ -2643,13 +2640,12 @@ static WINAPI LPWSTR tt_SdbStringDuplicate(LPCWSTR src)
 static WINAPI BOOL tt_SdbStringReplace(LPCWSTR szSource, LPCWSTR szOld, LPCWSTR szNew, LPWSTR szDest, DWORD cchDest)
 {
     if (!szSource || !szOld || !szNew || !szDest || cchDest == 0) return FALSE;
-    constexpr size_t MAX_REPLACE_CHARS = 1048576u;
-    size_t max_chars = std::min<size_t>((size_t)cchDest - 1u, MAX_REPLACE_CHARS);
+    size_t max_chars = (size_t)cchDest - 1u;
     std::u16string src, old_s, new_s;
     if (!read_wstr(szSource, src) || !read_wstr(szOld, old_s) || !read_wstr(szNew, new_s)) return FALSE;
     std::u16string out;
     if (old_s.empty()) {
-        if (src.size() > max_chars) return FALSE;
+        if (src.size() > max_chars || !tt::try_str_reserve(out, src.size())) return FALSE;
         out = src;
     } else {
         size_t pos = 0;
@@ -2657,23 +2653,26 @@ static WINAPI BOOL tt_SdbStringReplace(LPCWSTR szSource, LPCWSTR szOld, LPCWSTR 
             size_t hit = src.find(old_s, pos);
             if (hit == std::u16string::npos) {
                 size_t rem = src.size() - pos;
-                if (rem > max_chars - out.size()) return FALSE;
+                if (rem > max_chars - out.size() || !tt::try_str_reserve(out, out.size() + rem)) return FALSE;
                 out.append(src, pos, rem);
                 break;
             }
             size_t prefix = hit - pos;
-            if (prefix > max_chars - out.size()) return FALSE;
+            if (prefix > max_chars - out.size() || !tt::try_str_reserve(out, out.size() + prefix)) return FALSE;
             out.append(src, pos, prefix);
-            if (new_s.size() > max_chars - out.size()) return FALSE;
+            if (new_s.size() > max_chars - out.size() || !tt::try_str_reserve(out, out.size() + new_s.size())) return FALSE;
             out.append(new_s);
             pos = hit + old_s.size();
         }
     }
-    if (out.size() + 1 > (size_t)cchDest) return FALSE;
-    if (!tt_mem_writable(szDest, (out.size() + 1) * sizeof(WCHAR))) return FALSE;
-    if (!out.empty()) memcpy(szDest, out.data(), out.size() * sizeof(WCHAR));
+    size_t dst_bytes = 0;
+    if (out.size() + 1 > (size_t)cchDest ||
+        !tt::checked_mul(out.size() + 1, sizeof(WCHAR), &dst_bytes) ||
+        !tt_mem_writable(szDest, dst_bytes))
+        return FALSE;
+    if (!out.empty() && !tt_probe_poke_copy(szDest, out.data(), out.size() * sizeof(WCHAR))) return FALSE;
     WCHAR nul = 0;
-    memcpy(szDest + out.size(), &nul, sizeof(WCHAR));
+    if (!tt_probe_poke_copy(szDest + out.size(), &nul, sizeof(WCHAR))) return FALSE;
     return TRUE;
 }
 
@@ -4341,8 +4340,8 @@ static CDECL BOOL tt_ShimDbgPrint(DWORD level, LPCSTR fn, LPCSTR fmt, ...)
     char fn_buf[257] = {};
     if (fn) {
         size_t fn_len = 0;
-        if (!tt_safe_strnlen(fn, 1, 256, &fn_len) || fn_len >= 256) return FALSE;
-        memcpy(fn_buf, fn, fn_len);
+        if (!tt_safe_cstrnlen(fn, 256, &fn_len)) return FALSE;
+        if (fn_len && !tt_probe_peek_copy(fn_buf, fn, fn_len)) return FALSE;
         fn_buf[fn_len] = '\0';
     }
     char msg[512] = {};

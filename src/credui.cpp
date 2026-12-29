@@ -5,6 +5,7 @@
 #include "titania.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/wipe.h"
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -158,31 +159,28 @@ struct CredUiState {
 
 CredUiState &credui_state() { static CredUiState s; return s; }
 
-static bool read_guest_wstr(const WCHAR *p, std::u16string &out, size_t max_chars) { return tt_read_guest_wstr(p, out, max_chars, true); }
+static bool read_guest_wstr(const WCHAR *p, std::u16string &out, size_t max_chars)
+{
+    (void)max_chars;
+    return tt_peek_guest_wstr(p, out, true);
+}
 
 static bool read_guest_astr_u16(const char *p, std::u16string &out, size_t max_chars)
 {
+    (void)max_chars;
     out.clear();
     if (!p) return true;
-    size_t n = 0;
-    if (!tt_safe_strnlen(p, 1, max_chars, &n) || n >= max_chars) return false;
-    if (n == 0) return true;
-    std::string s(p, n);
-    WCHAR stack_buf[256] = {};
-    std::vector<WCHAR> heap_buf;
+    std::string s;
+    tt_wipe_on_exit<std::string> wipe_s{s};
+    if (!tt_peek_guest_astr(p, s, true) || s.size() > 0x7FFFFFFFu) return false;
+    if (s.empty()) return true;
     int need = tt_acp_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
     if (need > 0) {
-        WCHAR *dst = stack_buf;
-        if ((size_t)need > 256) {
-            heap_buf.resize((size_t)need);
-            dst = heap_buf.data();
-        }
-        int got = tt_acp_to_utf16(s.c_str(), (int)s.size(), dst, need);
-        if (got > 0) out.assign((const char16_t *)dst, (size_t)got);
+        if (!tt::try_str_reset_resize(out, (size_t)need)) return false;
+        int got = tt_acp_to_utf16(s.c_str(), (int)s.size(), (WCHAR *)out.data(), need);
+        if (got > 0 && (size_t)got <= out.size()) out.resize((size_t)got);
+        else { tt_wipe(out); out.clear(); return false; }
     }
-    explicit_bzero(&s[0], s.size());
-    explicit_bzero(stack_buf, sizeof(stack_buf));
-    if (!heap_buf.empty()) explicit_bzero(heap_buf.data(), heap_buf.size() * sizeof(WCHAR));
     return true;
 }
 

@@ -143,27 +143,35 @@ struct PNMHDR_ { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
 struct PNMCALCSIZE_ { PNMHDR_ hdr; DWORD dwFlag; int iWidth, iHeight; };
 constexpr uint32_t PNF_CONV_SEND = 1u, PNF_CONV_RECV = 2u, PNF_ZERO_SEND = 4u, PNF_EMPTY_IF_NULL = 8u, PNF_NULL_NO_MASK = 16u;
 
-std::string pager_w2a(const WCHAR *ws, size_t max_chars = 65535)
+std::string pager_w2a(const WCHAR *ws, size_t max_chars = 0)
 {
     if (!ws || ((uintptr_t)ws >> 16) == 0) return {};
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(ws, max_chars, &n)) return {};
-    std::vector<WCHAR> tmp(n + 1, 0);
-    if (n) memcpy(tmp.data(), ws, n * sizeof(WCHAR));
-    tt::A8 a(tmp.data());
-    return a.c_str() ? std::string(a.c_str()) : std::string();
+    std::u16string tmp;
+    if (max_chars) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(ws, max_chars, &n) || !tt_peek_guest_wstr_n(ws, n, tmp)) return {};
+    } else if (!tt_peek_guest_wstr(ws, tmp)) {
+        return {};
+    }
+    tt::A8 a((const WCHAR *)tmp.c_str());
+    if (!a.c_str()) return {};
+    std::string out;
+    size_t alen = strlen(a.c_str());
+    if (!tt::try_str_reset_resize(out, alen)) return {};
+    if (alen) memcpy(&out[0], a.c_str(), alen);
+    return out;
 }
 std::vector<WCHAR> pager_a2w(const char *s)
 {
     std::vector<WCHAR> out;
     if (!s || ((uintptr_t)s >> 16) == 0) { out.push_back(0); return out; }
-    size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, 65535, &n)) { out.push_back(0); return out; }
-    std::string tmp(s, n);
+    std::string tmp;
+    if (!tt_peek_guest_astr(s, tmp)) { out.push_back(0); return out; }
     WCHAR *w = tt_acp2w(tmp.c_str(), -1);
     if (w) {
         size_t wn = tt_wcslen(w);
-        out.assign(w, w + wn + 1);
+        if (tt::try_vec_grow(out, wn + 1)) out.assign(w, w + wn + 1);
+        else out.push_back(0);
         free(w);
     } else {
         out.push_back(0);
@@ -293,7 +301,8 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
                     size_t wn = 0;
                     if (tt_safe_wcsnlen(u->orig_w, (size_t)std::max(cap, 256), &wn)) {
                         size_t nb = std::min((wn + 1) * sizeof(WCHAR), u->abuf.size() - 1);
-                        memcpy(u->abuf.data(), u->orig_w, nb);
+                        if (!tt_probe_peek_copy(u->abuf.data(), u->orig_w, nb))
+                            memset(u->abuf.data(), 0, nb);
                     }
                 }
                 wr_ptr(ptxt_raw, u->abuf.data());
@@ -2138,14 +2147,19 @@ static std::u16string cbe_text_in(const void *p, bool ansi, bool *is_cb, bool *h
     if (p == (const void *)(LONG_PTR)-1) { *is_cb = true; *has = true; return {}; }
     *has = true;
     if (!ansi) {
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen((const WCHAR *)p, 65536, &len)) { *has = false; return {}; }
-        return std::u16string((const char16_t *)p, len);
+        std::u16string out;
+        if (!tt_peek_guest_wstr((const WCHAR *)p, out)) { *has = false; return {}; }
+        return out;
     }
-    size_t len = 0;
-    if (!tt_safe_cstrnlen((const char *)p, 65536, &len)) { *has = false; return {}; }
-    tt::A16 w((const char *)p);
-    return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : std::u16string();
+    std::string tmp;
+    if (!tt_peek_guest_astr((const char *)p, tmp)) { *has = false; return {}; }
+    tt::A16 w(tmp.c_str());
+    if (!w.c_str()) return {};
+    std::u16string out;
+    size_t wn = tt_wcslen(w.c_str());
+    if (!tt::try_str_reset_resize(out, wn)) { *has = false; return {}; }
+    if (wn) memcpy(&out[0], w.c_str(), wn * sizeof(WCHAR));
+    return out;
 }
 static void cbe_text_out(const std::u16string &s, void *buf, int cap, bool ansi)
 {
@@ -4175,9 +4189,8 @@ static WINAPI void *tt_ImageList_LoadImageA(HINSTANCE inst, const char *name, in
 {
     if (type > 2) return NULL;
     if ((ULONG_PTR)name < 0x10000) return tt_ImageList_LoadImageW(inst, (const WCHAR *)name, cx, grow, mask, type, flags);
-    size_t nlen = 0;
-    if (!tt_safe_cstrnlen(name, 65536, &nlen)) return NULL;
-    std::string tmp(name, nlen);
+    std::string tmp;
+    if (!tt_peek_guest_astr(name, tmp)) return NULL;
     tt::A16 w(tmp.c_str());
     if (!w.c_str()) return NULL;
     return tt_ImageList_LoadImageW(inst, w.c_str(), cx, grow, mask, type, flags);
@@ -4523,9 +4536,9 @@ static std::u16string td_load_str(HINSTANCE inst, const WCHAR *s)
         int n = pLs(inst, (UINT)(uintptr_t)s, buf, 1024);
         return n > 0 ? std::u16string((const char16_t *)buf, (size_t)n) : std::u16string();
     }
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(s, 32767, &n)) return {};
-    return std::u16string((const char16_t *)s, n);
+    std::u16string out;
+    if (!tt_peek_guest_wstr(s, out)) return {};
+    return out;
 }
 
 static LRESULT td_send(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -7163,19 +7176,18 @@ HANDLE mru_create_impl(const void *lpmi_ptr, bool unicode)
     if (unicode) {
         const MRUINFOW_ *mi = (const MRUINFOW_ *)lpmi_ptr;
         if (!tt_mem_readable(mi, sizeof *mi) || !mi->hKey || !mi->lpszSubKey) { tt_set_last_error(saved_err); return NULL; }
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(mi->lpszSubKey, 32768, &len)) { tt_set_last_error(saved_err); return NULL; }
-        subkey.assign((const char16_t *)mi->lpszSubKey, len);
+        if (!tt_peek_guest_wstr(mi->lpszSubKey, subkey)) { tt_set_last_error(saved_err); return NULL; }
         hKey = mi->hKey; uMax = mi->uMax; fFlags = mi->fFlags; cmp = mi->lpfnCompare;
     } else {
         const MRUINFOA_ *mi = (const MRUINFOA_ *)lpmi_ptr;
         if (!tt_mem_readable(mi, sizeof *mi) || !mi->hKey || !mi->lpszSubKey) { tt_set_last_error(saved_err); return NULL; }
-        size_t len = 0;
-        if (!tt_safe_cstrnlen(mi->lpszSubKey, 32768, &len)) { tt_set_last_error(saved_err); return NULL; }
-        std::string sa(mi->lpszSubKey, len);
+        std::string sa;
+        if (!tt_peek_guest_astr(mi->lpszSubKey, sa)) { tt_set_last_error(saved_err); return NULL; }
         WCHAR *w = tt_acp2w(sa.c_str(), -1);
         if (!w) { tt_set_last_error(saved_err); return NULL; }
-        subkey = (const char16_t *)w;
+        size_t wn = tt_wcslen(w);
+        if (!tt::try_str_reset_resize(subkey, wn)) { free(w); tt_set_last_error(saved_err); return NULL; }
+        if (wn) memcpy(&subkey[0], w, wn * sizeof(WCHAR));
         free(w);
         hKey = mi->hKey; uMax = mi->uMax; fFlags = mi->fFlags; cmp = mi->lpfnCompare;
     }
@@ -7320,19 +7332,19 @@ int mru_add_string_impl(HANDLE hMRU, const void *str_ptr, bool unicode)
     MruUnwindOwned<MruStrState> st(new (std::nothrow) MruStrState());
     if (!st) { tt_set_last_error(saved_err); return -1; }
     if (unicode) {
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen((const WCHAR *)str_ptr, 65536, &len)) { tt_set_last_error(saved_err); return -1; }
-        st->sw.assign((const char16_t *)str_ptr, len);
+        if (!tt_peek_guest_wstr((const WCHAR *)str_ptr, st->sw)) { tt_set_last_error(saved_err); return -1; }
         tt::A8 tmp((const WCHAR *)st->sw.c_str());
         if (!tmp.c_str()) { tt_set_last_error(saved_err); return -1; }
-        st->sa = tmp.c_str();
+        size_t alen = strlen(tmp.c_str());
+        if (!tt::try_str_reset_resize(st->sa, alen)) { tt_set_last_error(saved_err); return -1; }
+        if (alen) memcpy(&st->sa[0], tmp.c_str(), alen);
     } else {
-        size_t len = 0;
-        if (!tt_safe_cstrnlen((const char *)str_ptr, 65536, &len)) { tt_set_last_error(saved_err); return -1; }
-        st->sa.assign((const char *)str_ptr, len);
+        if (!tt_peek_guest_astr((const char *)str_ptr, st->sa)) { tt_set_last_error(saved_err); return -1; }
         WCHAR *w = tt_acp2w(st->sa.c_str(), -1);
         if (!w) { tt_set_last_error(saved_err); return -1; }
-        st->sw = (const char16_t *)w;
+        size_t wn = tt_wcslen(w);
+        if (!tt::try_str_reset_resize(st->sw, wn)) { free(w); tt_set_last_error(saved_err); return -1; }
+        if (wn) memcpy(&st->sw[0], w, wn * sizeof(WCHAR));
         free(w);
     }
 
@@ -7459,19 +7471,19 @@ int mru_find_string_impl(HANDLE hMRU, const void *str_ptr, int *lpRegNum, bool u
     MruUnwindOwned<MruStrState> st(new (std::nothrow) MruStrState());
     if (!st) return -1;
     if (unicode) {
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen((const WCHAR *)str_ptr, 65536, &len)) return -1;
-        st->sw.assign((const char16_t *)str_ptr, len);
+        if (!tt_peek_guest_wstr((const WCHAR *)str_ptr, st->sw)) return -1;
         tt::A8 tmp((const WCHAR *)st->sw.c_str());
         if (!tmp.c_str()) return -1;
-        st->sa = tmp.c_str();
+        size_t alen = strlen(tmp.c_str());
+        if (!tt::try_str_reset_resize(st->sa, alen)) return -1;
+        if (alen) memcpy(&st->sa[0], tmp.c_str(), alen);
     } else {
-        size_t len = 0;
-        if (!tt_safe_cstrnlen((const char *)str_ptr, 65536, &len)) return -1;
-        st->sa.assign((const char *)str_ptr, len);
+        if (!tt_peek_guest_astr((const char *)str_ptr, st->sa)) return -1;
         WCHAR *w = tt_acp2w(st->sa.c_str(), -1);
         if (!w) return -1;
-        st->sw = (const char16_t *)w;
+        size_t wn = tt_wcslen(w);
+        if (!tt::try_str_reset_resize(st->sw, wn)) { free(w); return -1; }
+        if (wn) memcpy(&st->sw[0], w, wn * sizeof(WCHAR));
         free(w);
     }
     void *cmp_fn = nullptr;

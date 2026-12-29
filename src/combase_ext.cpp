@@ -20,6 +20,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
+#include "util/wire_buf.h"
 #include "winrt.h"
 #include "com.h"
 #include "com_server.h"
@@ -119,71 +120,14 @@ void raise_rpc(DWORD st)
     api<void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *)>("kernel32", "RaiseException")(st, 0, 0, nullptr);
 }
 
-inline unsigned char *um_align(unsigned char *p, ULONG mask) { return (unsigned char *)(((uintptr_t)p + mask) & ~(uintptr_t)mask); }
-inline ULONG align_len_checked(ULONG n, ULONG a, DWORD *err)
-{
-    if (*err) return n;
-    if (n > 0xFFFFFFFFu - a) { *err = ndr::RPC_S_INVALID_BOUND; return n; }
-    return (n + a) & ~a;
-}
-inline ULONG add_len_checked(ULONG n, uint64_t add, DWORD *err)
-{
-    if (*err) return n;
-    if (add > 0xFFFFFFFFull - n) { *err = ndr::RPC_S_INVALID_BOUND; return n; }
-    return n + (ULONG)add;
-}
-template <class T> void um_put(unsigned char *&p, T v) { memcpy(p, &v, sizeof v); p += sizeof v; }
-
-struct Wire {
-    unsigned char *p;
-    unsigned char *end;
-    DWORD err = 0;
-    bool fail(DWORD code) { if (!err) err = code; return false; }
-    bool align(ULONG a)
-    {
-        if (!p) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        uintptr_t cur = (uintptr_t)p;
-        uintptr_t next = (cur + a) & ~(uintptr_t)a;
-        if (next < cur || (end && (unsigned char *)next > end)) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        p = (unsigned char *)next;
-        return true;
-    }
-    bool need(size_t n)
-    {
-        if (!p) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        if (end) {
-            if (p > end || (size_t)(end - p) < n) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        } else if (n > (~(uintptr_t)0) - (uintptr_t)p) {
-            return fail(ndr::RPC_X_BAD_STUB_DATA);
-        }
-        NTSTATUS st = 0;
-        if (n && !tt_probe_read_range(p, n, &st)) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        return true;
-    }
-    template <class T> bool get(T &v)
-    {
-        if (!need(sizeof v)) return false;
-        memcpy(&v, p, sizeof v);
-        p += sizeof v;
-        return true;
-    }
-};
-bool read_user_marshal_cb(const ULONG *flags, USER_MARSHAL_CB_ *out)
-{
-    if (!flags || !tt_mem_readable(flags, sizeof(USER_MARSHAL_CB_))) return false;
-    memcpy(out, flags, sizeof(*out));
-    return out->Signature == 0x55535243u && out->pStubMsg &&
-           tt_mem_readable(out->pStubMsg, sizeof(MIDL_STUB_MESSAGE_));
-}
-unsigned char *buffer_end_of(const ULONG *flags, unsigned char *buf)
-{
-    USER_MARSHAL_CB_ cb;
-    if (!buf || !read_user_marshal_cb(flags, &cb)) return nullptr;
-    unsigned char *bs = cb.pStubMsg->BufferStart, *be = cb.pStubMsg->BufferEnd;
-    if (!be || (bs && (be < bs || buf < bs))) return nullptr;
-    return be;
-}
-Wire make_wire(const ULONG *flags, unsigned char *buf) { return Wire{ buf, buffer_end_of(flags, buf), 0 }; }
+using tt::um_align;
+using tt::align_len_checked;
+using tt::add_len_checked;
+using tt::um_put;
+using tt::Wire;
+using tt::read_user_marshal_cb;
+using tt::buffer_end_of;
+using tt::make_wire;
 
 bool in_charset(WCHAR c, const WCHAR *set, uint32_t len)
 {

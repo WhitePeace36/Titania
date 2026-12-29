@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "rpc_server_flag.h"
+#include "util/guest_probe.h"
 #include <atomic>
 #include <ctype.h>
 #include <pthread.h>
@@ -344,25 +345,21 @@ void tapi_close_handle(HANDLE h)
     if (cf) cf(h);
 }
 
-bool tapi_read_a(const char *s, std::string &out, size_t max_len = 512)
+bool tapi_read_a(const char *s, std::string &out)
 {
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, max_len, &n) || n >= max_len) return false;
-    out.assign(s, n);
-    return true;
+    return tt_peek_guest_astr(s, out);
 }
-bool tapi_read_w(const WCHAR *s, std::string &out, size_t max_len = 512)
+bool tapi_read_w(const WCHAR *s, std::string &out)
 {
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(s, max_len, &n) || n >= max_len) return false;
-    std::vector<WCHAR> tmp(n + 1);
-    memcpy(tmp.data(), s, n * sizeof(WCHAR));
-    tmp[n] = 0;
-    char *u = tt_w2u(tmp.data(), (int)n);
+    out.clear();
+    std::u16string ws;
+    if (!tt_peek_guest_wstr(s, ws) || ws.size() > 0x7FFFFFFFu) return false;
+    if (ws.empty()) return true;
+    char *u = tt_w2u((const WCHAR *)ws.data(), (int)ws.size());
     if (!u) return false;
-    out.assign(u);
+    size_t ulen = strlen(u);
+    if (!tt::try_str_reset_resize(out, ulen)) { free(u); return false; }
+    if (ulen) memcpy(&out[0], u, ulen);
     free(u);
     return true;
 }
