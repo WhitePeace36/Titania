@@ -3418,6 +3418,122 @@ struct DispMethodCopy {
 
 static HRESULT make_ti_typecomp(ITypeInfo *ti, ITypeComp **out);
 
+/* Guest-heap (< 2 GiB on non-LAA i386) backing for DispCallFunc args/byref/retval slabs, drained under UnwindUndo. */
+struct InvokeSlab {
+    UINT n;
+    UINT clear_coerced;
+    VARIANT retval_store;
+    VARIANT call_ret;
+    VARIANT *coerced;
+    VARIANT *pass;
+    VARIANT **argp;
+    int *slot_to_varg;
+    VARTYPE *vts;
+
+    static InvokeSlab *alloc(UINT count, bool need_slots)
+    {
+        size_t sz = sizeof(InvokeSlab);
+        size_t b_coerced = 0, b_pass = 0, b_argp = 0, b_slot = 0, b_vts = 0;
+        size_t off_coerced = sz, off_pass = 0, off_argp = 0, off_slot = 0, off_vts = 0, total = 0;
+        if (!tt::checked_mul((size_t)count, sizeof(VARIANT), &b_coerced) ||
+            !tt::checked_mul((size_t)count, sizeof(VARIANT), &b_pass) ||
+            !tt::checked_mul((size_t)count, sizeof(VARIANT *), &b_argp) ||
+            !tt::checked_mul(need_slots ? (size_t)count : (size_t)0, sizeof(int), &b_slot) ||
+            !tt::checked_mul((size_t)count, sizeof(VARTYPE), &b_vts) ||
+            !tt::checked_add(off_coerced, b_coerced, &off_pass) ||
+            !tt::checked_add(off_pass, b_pass, &off_argp) ||
+            !tt::checked_add(off_argp, b_argp, &off_slot) ||
+            !tt::checked_add(off_slot, b_slot, &off_vts) ||
+            !tt::checked_add(off_vts, b_vts, &total))
+            return nullptr;
+        auto *st = static_cast<InvokeSlab *>(tt_heap_alloc(total, true));
+        if (!st) return nullptr;
+        st->n = count;
+        st->clear_coerced = count;
+        tt_VariantInit(&st->retval_store);
+        tt_VariantInit(&st->call_ret);
+        uint8_t *base = reinterpret_cast<uint8_t *>(st);
+        st->coerced = count ? reinterpret_cast<VARIANT *>(base + off_coerced) : nullptr;
+        st->pass = count ? reinterpret_cast<VARIANT *>(base + off_pass) : nullptr;
+        st->argp = count ? reinterpret_cast<VARIANT **>(base + off_argp) : nullptr;
+        st->slot_to_varg = (count && need_slots) ? reinterpret_cast<int *>(base + off_slot) : nullptr;
+        st->vts = count ? reinterpret_cast<VARTYPE *>(base + off_vts) : nullptr;
+        for (UINT i = 0; i < count; i++) {
+            tt_VariantInit(&st->coerced[i]);
+            tt_VariantInit(&st->pass[i]);
+            if (need_slots) st->slot_to_varg[i] = -1;
+        }
+        return st;
+    }
+
+    static void drain(InvokeSlab *st)
+    {
+        if (!st) return;
+        while (st->clear_coerced > 0) {
+            UINT idx = --st->clear_coerced;
+            VARIANT tmp = st->coerced[idx];
+            tt_VariantInit(&st->coerced[idx]);
+            if (tmp.vt != VT_EMPTY) tt_VariantClear(&tmp);
+        }
+        if (st->retval_store.vt != VT_EMPTY) {
+            VARIANT tmp = st->retval_store;
+            tt_VariantInit(&st->retval_store);
+            tt_VariantClear(&tmp);
+        }
+        if (st->call_ret.vt != VT_EMPTY) {
+            VARIANT tmp = st->call_ret;
+            tt_VariantInit(&st->call_ret);
+            tt_VariantClear(&tmp);
+        }
+    }
+
+    static void unwind_drop(void *p)
+    {
+        auto *st = static_cast<InvokeSlab *>(p);
+        if (!st) return;
+        tt::UnwindUndo rearm(st, unwind_drop);
+        drain(st);
+        rearm.end();
+        tt_heap_free(st);
+    }
+};
+static_assert(sizeof(InvokeSlab) % alignof(VARIANT) == 0, "InvokeSlab alignment");
+
+struct InvokeSlabGuard {
+    InvokeSlab *st = nullptr;
+    tt::UnwindUndo u;
+    [[gnu::always_inline]] explicit InvokeSlabGuard(InvokeSlab *s = nullptr)
+        : st(s), u(s, InvokeSlab::unwind_drop) {}
+    void set(InvokeSlab *s) { st = s; u.held(s); }
+    [[gnu::always_inline]] ~InvokeSlabGuard()
+    {
+        if (st) {
+            InvokeSlab::drain(st);
+            u.end();
+            tt_heap_free(st);
+            st = nullptr;
+        } else {
+            u.end();
+        }
+    }
+    InvokeSlabGuard(const InvokeSlabGuard &) = delete;
+    InvokeSlabGuard &operator=(const InvokeSlabGuard &) = delete;
+};
+
+struct GuestHeapGuard {
+    void *p = nullptr;
+    tt::UnwindUndo u;
+    static void drop(void *q) { if (q) tt_heap_free(q); }
+    [[gnu::always_inline]] explicit GuestHeapGuard(void *ptr = nullptr) : p(ptr), u(ptr, drop) {}
+    [[gnu::always_inline]] ~GuestHeapGuard()
+    {
+        u.end();
+        if (p) { tt_heap_free(p); p = nullptr; }
+    }
+    GuestHeapGuard(const GuestHeapGuard &) = delete;
+    GuestHeapGuard &operator=(const GuestHeapGuard &) = delete;
+};
+
 /* CreateDispTypeInfo gives a coclass whose only interface (HREFTYPE 0) has the methods; names and calls go through to it */
 struct DispTypeInfoImpl final : ITypeInfo {
     LONG refs = 1;
@@ -3577,38 +3693,14 @@ struct DispTypeInfoImpl final : ITypeInfo {
             if (m.dispid == memid && (m.wFlags & wFlags)) {
                 UINT n = (UINT)m.params.size();
                 if (dpl.cArgs != n) return (HRESULT)0x8002000E; /* DISP_E_BADPARAMCOUNT */
-                struct DispInvokeState {
-                    std::vector<VARIANT> coerced;
-                    std::vector<VARIANT> pass;
-                    std::vector<VARIANT *> argp;
-                    std::vector<VARTYPE> vts;
-                    explicit DispInvokeState(UINT n) : coerced(n), pass(n), argp(n), vts(n)
-                    {
-                        for (UINT i = 0; i < n; i++) {
-                            tt_VariantInit(&coerced[i]);
-                            tt_VariantInit(&pass[i]);
-                        }
-                    }
-                };
-                auto cleanup_disp = [](void *p) {
-                    auto *st = (DispInvokeState *)p;
-                    if (!st) return;
-                    for (VARIANT &v : st->coerced) tt_VariantClear(&v);
-                    delete st;
-                };
-                DispInvokeState *dst = new (std::nothrow) DispInvokeState(n);
+                tt::SelfPin<ITypeInfo> self_pin(this);
+                InvokeSlab *dst = InvokeSlab::alloc(n, false);
                 if (!dst) return E_OUTOFMEMORY;
-                tt::UnwindUndo dst_undo(dst, cleanup_disp);
-                struct DispClean {
-                    DispInvokeState *st;
-                    tt::UnwindUndo *u;
-                    void (*fn)(void *);
-                    ~DispClean() { if (st) { u->end(); fn(st); } }
-                } clean{ dst, &dst_undo, cleanup_disp };
-                std::vector<VARIANT> &coerced = dst->coerced;
-                std::vector<VARIANT> &pass = dst->pass;
-                std::vector<VARIANT *> &argp = dst->argp;
-                std::vector<VARTYPE> &vts = dst->vts;
+                InvokeSlabGuard dst_guard(dst);
+                VARIANT *coerced = dst->coerced;
+                VARIANT *pass = dst->pass;
+                VARIANT **argp = dst->argp;
+                VARTYPE *vts = dst->vts;
                 for (UINT i = 0; i < n; i++) {
                     /* DISPPARAMS::rgvarg is in reverse order */
                     VARIANT *src_ptr = &dpl.rgvarg[n - 1 - i];
@@ -3687,18 +3779,14 @@ struct DispTypeInfoImpl final : ITypeInfo {
                         return hr;
                     }
                 }
-                VARIANT ret; tt_VariantInit(&ret);
                 auto dcf = ext_api<HRESULT (WINAPI *)(void *, ULONG_PTR, int, VARTYPE, UINT, VARTYPE *, VARIANT **, VARIANT *)>("oleaut32", "DispCallFunc");
                 HRESULT hr = dcf ? dcf(pvInstance, (ULONG_PTR)(m.iMeth * sizeof(void *)), m.cc, m.vtReturn, n,
-                                       n ? vts.data() : nullptr, n ? argp.data() : nullptr, &ret) : E_FAIL;
+                                       n ? vts : nullptr, n ? argp : nullptr, &dst->call_ret) : E_FAIL;
                 if (hr >= 0 && pVarResult) {
                     /* pVarResult is [out]: assign directly without calling VariantClear on uninitialized caller memory */
-                    if (!tt_poke_copy(pVarResult, &ret, sizeof ret)) {
-                        tt_VariantClear(&ret);
+                    if (!tt_poke_copy(pVarResult, &dst->call_ret, sizeof(VARIANT)))
                         return E_POINTER;
-                    }
-                } else {
-                    tt_VariantClear(&ret);
+                    tt_VariantInit(&dst->call_ret);
                 }
                 return hr;
             }
@@ -3960,16 +4048,20 @@ struct CtlFunc {
     std::vector<CtlParam> params;
     CtlCustVec custdata;
 };
-static bool ctl_ieq_wstr(const std::basic_string<WCHAR> &a, const WCHAR *b)
+static bool ctl_ieq_wstr_n(const WCHAR *a, size_t alen, const WCHAR *b)
 {
     if (!b) return false;
     size_t i = 0;
-    for (; i < a.size() && b[i]; ++i) {
+    for (; i < alen && b[i]; ++i) {
         WCHAR ca = (a[i] >= 'A' && a[i] <= 'Z') ? (WCHAR)(a[i] + 32) : a[i];
         WCHAR cb = (b[i] >= 'A' && b[i] <= 'Z') ? (WCHAR)(b[i] + 32) : b[i];
         if (ca != cb) return false;
     }
-    return i == a.size() && !b[i];
+    return i == alen && !b[i];
+}
+static bool ctl_ieq_wstr(const std::basic_string<WCHAR> &a, const WCHAR *b)
+{
+    return ctl_ieq_wstr_n(a.data(), a.size(), b);
 }
 static bool ctl_build_td(const CtlTypeDesc &src, TYPEDESC *dst, int depth = 0)
 {
@@ -4210,31 +4302,92 @@ static HRESULT ctl_stage_cust(const GUID &g, VARIANT *v, GUID &key_out, std::sha
     entry_out = tt::try_wrap_shared<CtlCustVar>(raw);
     return entry_out ? S_OK : E_OUTOFMEMORY;
 }
-static void ctl_put_cust_locked(CtlCustVec &vec, const GUID &key, std::shared_ptr<CtlCustVar> entry, std::shared_ptr<CtlCustVar> &old_out)
+static bool ctl_put_cust_locked(CtlCustVec &vec, const GUID &key, std::shared_ptr<CtlCustVar> entry, std::shared_ptr<CtlCustVar> &old_out)
 {
     for (auto &cd : vec) {
-        if (cd.first == key) { old_out = std::move(cd.second); cd.second = std::move(entry); return; }
+        if (cd.first == key) { old_out = std::move(cd.second); cd.second = std::move(entry); return true; }
     }
+    if (!tt::try_vec_grow(vec, vec.size() + 1)) return false;
     vec.push_back({ key, std::move(entry) });
+    return true;
 }
 static std::shared_ptr<CtlCustVar> ctl_find_cust_locked(const CtlCustVec &vec, const GUID &key)
 {
     for (const auto &cd : vec) if (cd.first == key) return cd.second;
     return {};
 }
-static HRESULT ctl_deliver_cust(std::shared_ptr<CtlCustVar> snap, VARIANT *v)
+static bool ctl_copy_cust_locked(CtlCustVec &dst, const CtlCustVec &src)
+{
+    if (!tt::try_vec_grow(dst, src.size())) return false;
+    for (const auto &cd : src) dst.push_back(cd);
+    return true;
+}
+struct CustSnapGuard {
+    CtlCustVec *v;
+    tt::UnwindUndo u;
+    static void drain(CtlCustVec *vec)
+    {
+        if (!vec) return;
+        while (!vec->empty()) {
+            auto entry = std::move(vec->back());
+            vec->pop_back();
+            (void)entry;
+        }
+    }
+    static void unwind_drop(void *p)
+    {
+        auto *vec = static_cast<CtlCustVec *>(p);
+        if (!vec) return;
+        tt::UnwindUndo rearm(vec, unwind_drop);
+        drain(vec);
+        rearm.end();
+        delete vec;
+    }
+    [[gnu::always_inline]] CustSnapGuard() : v(new (std::nothrow) CtlCustVec()), u(v, unwind_drop) {}
+    [[gnu::always_inline]] ~CustSnapGuard()
+    {
+        if (v) {
+            drain(v);
+            u.end();
+            delete v;
+            v = nullptr;
+        } else {
+            u.end();
+        }
+    }
+    CustSnapGuard(const CustSnapGuard &) = delete;
+    CustSnapGuard &operator=(const CustSnapGuard &) = delete;
+};
+static HRESULT ctl_deliver_cust(std::shared_ptr<CtlCustVar> &&snap, VARIANT *v)
 {
     if (!snap) return S_OK;
+    auto *box = new (std::nothrow) std::shared_ptr<CtlCustVar>(std::move(snap));
+    if (!box) return E_OUTOFMEMORY;
+    auto drop_sp = [](void *q) {
+        auto *bp = static_cast<std::shared_ptr<CtlCustVar> *>(q);
+        if (!bp) return;
+        std::shared_ptr<CtlCustVar> sp = std::move(*bp);
+        delete bp;
+        (void)sp;
+    };
+    tt::UnwindUndo box_u(box, drop_sp);
     VARIANT tmp;
     tt_VariantInit(&tmp);
-    HRESULT hr = tt_VariantCopy(&tmp, &snap->v);
-    snap.reset();
-    if (hr < 0) return hr;
+    HRESULT hr = tt_VariantCopy(&tmp, &(*box)->v);
+    if (hr < 0) {
+        box_u.end();
+        drop_sp(box);
+        return hr;
+    }
     if (!tt_poke_copy(v, &tmp, sizeof(VARIANT))) {
         tt_VariantClear(&tmp);
         tt_raise_av(true, v);
+        box_u.end();
+        drop_sp(box);
         return E_POINTER;
     }
+    box_u.end();
+    drop_sp(box);
     return S_OK;
 }
 static HRESULT ctl_deliver_all_cust(const CtlCustVec &snap, CUSTDATA *p)
@@ -4249,37 +4402,55 @@ static HRESULT ctl_deliver_all_cust(const CtlCustVec &snap, CUSTDATA *p)
     CUSTDATAITEM *items = (CUSTDATAITEM *)tt_CoTaskMemAlloc((ULONG)bytes);
     if (!items) return E_OUTOFMEMORY;
     memset(items, 0, bytes);
-    struct CustAllStage { CUSTDATAITEM *items; size_t done; };
+    struct CustAllStage {
+        CUSTDATAITEM *items;
+        size_t done;
+        static void drain(CustAllStage *s)
+        {
+            while (s->done > 0) {
+                size_t j = --s->done;
+                VARIANT tmp = s->items[j].varValue;
+                tt_VariantInit(&s->items[j].varValue);
+                if (tmp.vt != VT_EMPTY) tt_VariantClear(&tmp);
+            }
+        }
+        static void unwind_drop(void *q)
+        {
+            auto *s = static_cast<CustAllStage *>(q);
+            if (!s) return;
+            tt::UnwindUndo rearm(s, unwind_drop);
+            drain(s);
+            rearm.end();
+            tt_CoTaskMemFree(s->items);
+            delete s;
+        }
+    };
     auto *stage = new (std::nothrow) CustAllStage{ items, 0 };
     if (!stage) { tt_CoTaskMemFree(items); return E_OUTOFMEMORY; }
-    tt::UnwindUndo stage_u(stage, [](void *q) {
-        auto *s = static_cast<CustAllStage *>(q);
-        for (size_t j = 0; j < s->done; j++) tt_VariantClear(&s->items[j].varValue);
-        tt_CoTaskMemFree(s->items);
-        delete s;
-    });
+    tt::UnwindUndo stage_u(stage, CustAllStage::unwind_drop);
     for (size_t i = 0; i < snap.size(); i++) {
         items[i].guid = snap[i].first;
         tt_VariantInit(&items[i].varValue);
         HRESULT hr = snap[i].second ? tt_VariantCopy(&items[i].varValue, &snap[i].second->v) : S_OK;
         if (hr < 0) {
+            CustAllStage::drain(stage);
             stage_u.end();
-            for (size_t j = 0; j < stage->done; j++) tt_VariantClear(&items[j].varValue);
             tt_CoTaskMemFree(items);
             delete stage;
             return hr;
         }
         stage->done = i + 1;
     }
-    stage_u.end();
-    size_t done = stage->done;
-    delete stage;
     CUSTDATA out = { (DWORD)snap.size(), items };
     if (!tt_poke_copy(p, &out, sizeof(out))) {
-        for (size_t j = 0; j < done; j++) tt_VariantClear(&items[j].varValue);
+        CustAllStage::drain(stage);
+        stage_u.end();
         tt_CoTaskMemFree(items);
+        delete stage;
         return E_POINTER;
     }
+    stage_u.end();
+    delete stage;
     return S_OK;
 }
 
@@ -4478,7 +4649,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         {
             tt::ScopedLock l(lock);
             if (index > funcs.size()) res = (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
-            else if (funcs.size() >= 0xFFFFu) res = E_OUTOFMEMORY;
+            else if (funcs.size() >= 0xFFFFu || !tt::try_vec_grow(funcs, funcs.size() + 1)) res = E_OUTOFMEMORY;
             else {
                 if (index == funcs.size()) funcs.push_back(std::move(f));
                 else funcs.insert(funcs.begin() + index, std::move(f));
@@ -4538,7 +4709,10 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         }
         tt::ScopedLock l(lock);
         if (index != impls.size()) return (HRESULT)0x8002802B;
-        if (impls.size() >= 0xFFFFu) return E_OUTOFMEMORY;
+        if (impls.size() >= 0xFFFFu ||
+            !tt::try_vec_grow(impls, impls.size() + 1) ||
+            !tt::try_vec_grow(impl_custdata, impl_custdata.size() + 1))
+            return E_OUTOFMEMORY;
         HREFTYPE stored = (tkind == 3 /* TKIND_INTERFACE */) ? (href | 2u) : href;
         impls.push_back({ stored, 0 });
         impl_custdata.emplace_back();
@@ -4600,7 +4774,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         }
         {
             tt::ScopedLock l(lock);
-            if (vars.size() >= 0xFFFFu) return E_OUTOFMEMORY;
+            if (vars.size() >= 0xFFFFu || !tt::try_vec_grow(vars, vars.size() + 1)) return E_OUTOFMEMORY;
             if (v.memid == -1) v.memid = 0x40000000 + next_auto_var_memid++;
             if (index >= vars.size()) vars.push_back(std::move(v));
             else vars.insert(vars.begin() + index, std::move(v));
@@ -4809,8 +4983,9 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
-        { tt::ScopedLock l(lock); ctl_put_cust_locked(custdata, key, std::move(entry), old); }
-        return S_OK;
+        bool ok = false;
+        { tt::ScopedLock l(lock); ok = ctl_put_cust_locked(custdata, key, std::move(entry), old); }
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI SetFuncCustData(UINT index, const GUID &g, VARIANT *v) override
     {
@@ -4818,12 +4993,13 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
+        HRESULT res = S_OK;
         {
             tt::ScopedLock l(lock);
-            if (index >= funcs.size()) return (HRESULT)0x8002802B;
-            ctl_put_cust_locked(funcs[index].custdata, key, std::move(entry), old);
+            if (index >= funcs.size()) res = (HRESULT)0x8002802B;
+            else if (!ctl_put_cust_locked(funcs[index].custdata, key, std::move(entry), old)) res = E_OUTOFMEMORY;
         }
-        return S_OK;
+        return res;
     }
     HRESULT WINAPI SetParamCustData(UINT indexFunc, UINT indexParam, const GUID &g, VARIANT *v) override
     {
@@ -4831,12 +5007,13 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
+        HRESULT res = S_OK;
         {
             tt::ScopedLock l(lock);
-            if (indexFunc >= funcs.size() || indexParam >= funcs[indexFunc].params.size()) return (HRESULT)0x8002802B;
-            ctl_put_cust_locked(funcs[indexFunc].params[indexParam].custdata, key, std::move(entry), old);
+            if (indexFunc >= funcs.size() || indexParam >= funcs[indexFunc].params.size()) res = (HRESULT)0x8002802B;
+            else if (!ctl_put_cust_locked(funcs[indexFunc].params[indexParam].custdata, key, std::move(entry), old)) res = E_OUTOFMEMORY;
         }
-        return S_OK;
+        return res;
     }
     HRESULT WINAPI SetVarCustData(UINT index, const GUID &g, VARIANT *v) override
     {
@@ -4844,12 +5021,13 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
+        HRESULT res = S_OK;
         {
             tt::ScopedLock l(lock);
-            if (index >= vars.size()) return (HRESULT)0x8002802B;
-            ctl_put_cust_locked(vars[index].custdata, key, std::move(entry), old);
+            if (index >= vars.size()) res = (HRESULT)0x8002802B;
+            else if (!ctl_put_cust_locked(vars[index].custdata, key, std::move(entry), old)) res = E_OUTOFMEMORY;
         }
-        return S_OK;
+        return res;
     }
     HRESULT WINAPI SetImplTypeCustData(UINT index, const GUID &g, VARIANT *v) override
     {
@@ -4857,13 +5035,17 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
+        HRESULT res = S_OK;
         {
             tt::ScopedLock l(lock);
-            if (index >= impls.size()) return (HRESULT)0x8002802B;
-            if (impl_custdata.size() < impls.size()) impl_custdata.resize(impls.size());
-            ctl_put_cust_locked(impl_custdata[index], key, std::move(entry), old);
+            if (index >= impls.size()) res = (HRESULT)0x8002802B;
+            else if (impl_custdata.size() < impls.size() && !tt::try_vec_grow(impl_custdata, impls.size())) res = E_OUTOFMEMORY;
+            else {
+                if (impl_custdata.size() < impls.size()) impl_custdata.resize(impls.size());
+                if (!ctl_put_cust_locked(impl_custdata[index], key, std::move(entry), old)) res = E_OUTOFMEMORY;
+            }
         }
-        return S_OK;
+        return res;
     }
     HRESULT WINAPI SetHelpStringContext(ULONG h) override { tt::ScopedLock l(lock); helpstrctx = h; return S_OK; }
     HRESULT WINAPI SetFuncHelpStringContext(UINT i, ULONG h) override
@@ -5450,58 +5632,75 @@ HRESULT WINAPI CreateTypeInfoView::GetAllCustData(CUSTDATA *p)
 {
     if (!p) return E_INVALIDARG;
     if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-    CtlCustVec snap;
-    { tt::ScopedLock l(parent->lock); snap = parent->custdata; }
-    return ctl_deliver_all_cust(snap, p);
+    CustSnapGuard snap;
+    if (!snap.v) return E_OUTOFMEMORY;
+    bool ok = false;
+    { tt::ScopedLock l(parent->lock); ok = ctl_copy_cust_locked(*snap.v, parent->custdata); }
+    if (!ok) return E_OUTOFMEMORY;
+    return ctl_deliver_all_cust(*snap.v, p);
 }
 HRESULT WINAPI CreateTypeInfoView::GetAllFuncCustData(UINT index, CUSTDATA *p)
 {
     if (!p) return E_INVALIDARG;
     if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-    CtlCustVec snap;
+    CustSnapGuard snap;
+    if (!snap.v) return E_OUTOFMEMORY;
+    HRESULT err = S_OK;
     {
         tt::ScopedLock l(parent->lock);
-        if (index >= parent->funcs.size()) return (HRESULT)0x8002802B;
-        snap = parent->funcs[index].custdata;
+        if (index >= parent->funcs.size()) err = (HRESULT)0x8002802B;
+        else if (!ctl_copy_cust_locked(*snap.v, parent->funcs[index].custdata)) err = E_OUTOFMEMORY;
     }
-    return ctl_deliver_all_cust(snap, p);
+    if (err < 0) return err;
+    return ctl_deliver_all_cust(*snap.v, p);
 }
 HRESULT WINAPI CreateTypeInfoView::GetAllParamCustData(UINT indexFunc, UINT indexParam, CUSTDATA *p)
 {
     if (!p) return E_INVALIDARG;
     if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-    CtlCustVec snap;
+    CustSnapGuard snap;
+    if (!snap.v) return E_OUTOFMEMORY;
+    HRESULT err = S_OK;
     {
         tt::ScopedLock l(parent->lock);
         if (indexFunc >= parent->funcs.size() || indexParam >= parent->funcs[indexFunc].params.size())
-            return (HRESULT)0x8002802B;
-        snap = parent->funcs[indexFunc].params[indexParam].custdata;
+            err = (HRESULT)0x8002802B;
+        else if (!ctl_copy_cust_locked(*snap.v, parent->funcs[indexFunc].params[indexParam].custdata))
+            err = E_OUTOFMEMORY;
     }
-    return ctl_deliver_all_cust(snap, p);
+    if (err < 0) return err;
+    return ctl_deliver_all_cust(*snap.v, p);
 }
 HRESULT WINAPI CreateTypeInfoView::GetAllVarCustData(UINT index, CUSTDATA *p)
 {
     if (!p) return E_INVALIDARG;
     if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-    CtlCustVec snap;
+    CustSnapGuard snap;
+    if (!snap.v) return E_OUTOFMEMORY;
+    HRESULT err = S_OK;
     {
         tt::ScopedLock l(parent->lock);
-        if (index >= parent->vars.size()) return (HRESULT)0x8002802B;
-        snap = parent->vars[index].custdata;
+        if (index >= parent->vars.size()) err = (HRESULT)0x8002802B;
+        else if (!ctl_copy_cust_locked(*snap.v, parent->vars[index].custdata)) err = E_OUTOFMEMORY;
     }
-    return ctl_deliver_all_cust(snap, p);
+    if (err < 0) return err;
+    return ctl_deliver_all_cust(*snap.v, p);
 }
 HRESULT WINAPI CreateTypeInfoView::GetAllImplTypeCustData(UINT index, CUSTDATA *p)
 {
     if (!p) return E_INVALIDARG;
     if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-    CtlCustVec snap;
+    CustSnapGuard snap;
+    if (!snap.v) return E_OUTOFMEMORY;
+    HRESULT err = S_OK;
     {
         tt::ScopedLock l(parent->lock);
-        if (index >= parent->impls.size()) return (HRESULT)0x8002802B;
-        if (index < parent->impl_custdata.size()) snap = parent->impl_custdata[index];
+        if (index >= parent->impls.size()) err = (HRESULT)0x8002802B;
+        else if (index < parent->impl_custdata.size() && !ctl_copy_cust_locked(*snap.v, parent->impl_custdata[index]))
+            err = E_OUTOFMEMORY;
     }
-    return ctl_deliver_all_cust(snap, p);
+    if (err < 0) return err;
+    return ctl_deliver_all_cust(*snap.v, p);
 }
 HRESULT WINAPI CreateTypeInfoView::GetNames(MEMBERID memid, BSTR *rgBstrNames, UINT cMaxNames, UINT *pcNames)
 {
@@ -5646,26 +5845,6 @@ HRESULT WINAPI CreateTypeInfoView::Invoke(void *pvInstance, MEMBERID memid, WORD
     CtlSelfPin<CreateTypeInfo2Impl> self_pin(parent);
     parent->ensure_layout();
 
-    struct CtlInvokeState {
-        std::vector<VARIANT> coerced, pass;
-        std::vector<VARIANT *> argp;
-        std::vector<VARTYPE> vts;
-        std::vector<int> slot_to_varg;
-        VARIANT retval_store;
-        explicit CtlInvokeState(UINT n) : coerced(n), pass(n), argp(n), vts(n), slot_to_varg(n, -1)
-        {
-            for (UINT i = 0; i < n; i++) { tt_VariantInit(&coerced[i]); tt_VariantInit(&pass[i]); }
-            tt_VariantInit(&retval_store);
-        }
-    };
-    auto cleanup = [](void *p) {
-        auto *st = (CtlInvokeState *)p;
-        if (!st) return;
-        for (VARIANT &v : st->coerced) tt_VariantClear(&v);
-        tt_VariantClear(&st->retval_store);
-        delete st;
-    };
-
     USHORT fn_oVft = 0;
     int fn_callconv = 4;
     VARTYPE fn_ret_vt = VT_VOID;
@@ -5673,39 +5852,56 @@ HRESULT WINAPI CreateTypeInfoView::Invoke(void *pvInstance, MEMBERID memid, WORD
     bool has_retval = false;
     VARTYPE rv_vt = VT_EMPTY;
     UINT n_total = 0;
-    CtlInvokeState *st = nullptr;
-    tt::UnwindUndo st_undo(nullptr, cleanup);
-    struct CleanGuard { CtlInvokeState **ps; tt::UnwindUndo *u; void (*fn)(void *); ~CleanGuard() { if (*ps) { u->end(); fn(*ps); *ps = nullptr; } } } cg{ &st, &st_undo, cleanup };
+    InvokeSlabGuard st_guard;
 
     {
-        /* Heap-box CtlFunc under UnwindUndo across VariantCopy/VariantChangeTypeEx and release before DispCallFunc. */
-        tt::Box<CtlFunc> fn_b;
-        if (!fn_b) return E_OUTOFMEMORY;
-        CtlFunc &fn = *fn_b;
-        bool found = false;
+        struct InvokeParamMeta {
+            VARTYPE vt;
+            VARTYPE inner_vt;
+            bool has_inner;
+            USHORT flags;
+        };
+        tt::BoxVec<InvokeParamMeta> pmeta;
+        if (!pmeta.v) return E_OUTOFMEMORY;
+        bool found = false, oom = false;
+        int fn_funckind = 0;
         {
             tt::ScopedLock l(parent->lock);
             for (const auto &f : parent->funcs) {
-                if (f.memid == memid && (f.invkind & wFlags)) { fn = f; found = true; break; }
+                if (f.memid == memid && (f.invkind & wFlags)) {
+                    found = true;
+                    fn_funckind = f.funckind;
+                    fn_oVft = (USHORT)f.oVft;
+                    fn_callconv = f.callconv;
+                    fn_ret_hresult = (f.ret_td.vt == VT_HRESULT);
+                    fn_ret_vt = fn_ret_hresult ? (VARTYPE)VT_ERROR : f.ret_td.vt;
+                    if (!tt::try_vec_grow(*pmeta.v, f.params.size())) { oom = true; break; }
+                    for (const auto &p : f.params) {
+                        pmeta.v->push_back({
+                            p.td.vt,
+                            p.td.inner.empty() ? (VARTYPE)VT_EMPTY : p.td.inner[0].vt,
+                            !p.td.inner.empty(),
+                            p.flags
+                        });
+                    }
+                    break;
+                }
             }
         }
+        if (oom) return E_OUTOFMEMORY;
         if (!found) return DISP_E_MEMBERNOTFOUND;
-        if (fn.funckind == 4 /* FUNC_DISPATCH */) return E_NOTIMPL;
+        if (fn_funckind == 4 /* FUNC_DISPATCH */) return E_NOTIMPL;
 
-        has_retval = !fn.params.empty() && (fn.params.back().flags & 0x08 /* PARAMFLAG_FRETVAL */) &&
-                     fn.params.back().td.vt == VT_PTR && !fn.params.back().td.inner.empty();
-        UINT n_in = (UINT)(has_retval ? fn.params.size() - 1 : fn.params.size());
-        n_total = (UINT)fn.params.size();
-        fn_oVft = (USHORT)fn.oVft;
-        fn_callconv = fn.callconv;
-        fn_ret_hresult = (fn.ret_td.vt == VT_HRESULT);
-        fn_ret_vt = fn_ret_hresult ? (VARTYPE)VT_ERROR : fn.ret_td.vt;
-        if (has_retval) rv_vt = fn.params.back().td.inner[0].vt;
+        has_retval = !pmeta.v->empty() && (pmeta.v->back().flags & 0x08 /* PARAMFLAG_FRETVAL */) &&
+                     pmeta.v->back().vt == VT_PTR && pmeta.v->back().has_inner;
+        UINT n_in = (UINT)(has_retval ? pmeta.v->size() - 1 : pmeta.v->size());
+        n_total = (UINT)pmeta.v->size();
+        if (has_retval) rv_vt = pmeta.v->back().inner_vt;
         if (dpl.cArgs != n_in) return (HRESULT)0x8002000E; /* DISP_E_BADPARAMCOUNT */
 
-        st = new (std::nothrow) CtlInvokeState(n_total);
+        InvokeSlab *st = InvokeSlab::alloc(n_total, true);
         if (!st) return E_OUTOFMEMORY;
-        st_undo.held(st);
+        st_guard.set(st);
 
         bool need_propput = (wFlags & (4 /* INVOKE_PROPERTYPUT */ | 8 /* INVOKE_PROPERTYPUTREF */)) != 0;
         bool saw_propput = false;
@@ -5742,9 +5938,10 @@ HRESULT WINAPI CreateTypeInfoView::Invoke(void *pvInstance, MEMBERID memid, WORD
                 if (puArgErr) tt_poke(puArgErr, (UINT)vi);
                 return E_INVALIDARG;
             }
-            VARTYPE target = fn.params[i].td.vt;
-            if (target == VT_PTR && !fn.params[i].td.inner.empty())
-                target = (VARTYPE)(VT_BYREF | fn.params[i].td.inner[0].vt);
+            const InvokeParamMeta &pm = (*pmeta.v)[i];
+            VARTYPE target = pm.vt;
+            if (target == VT_PTR && pm.has_inner)
+                target = (VARTYPE)(VT_BYREF | pm.inner_vt);
             HRESULT hr = S_OK;
             if (target == VT_VARIANT) {
                 hr = tt_VariantCopy(&st->coerced[i], &src);
@@ -5784,34 +5981,29 @@ HRESULT WINAPI CreateTypeInfoView::Invoke(void *pvInstance, MEMBERID memid, WORD
         }
     }
 
-    VARIANT call_ret; tt_VariantInit(&call_ret);
+    InvokeSlab *st = st_guard.st;
     auto dcf = ext_api<HRESULT (WINAPI *)(void *, ULONG_PTR, int, VARTYPE, UINT, VARTYPE *, VARIANT **, VARIANT *)>("oleaut32", "DispCallFunc");
     HRESULT hr = dcf ? dcf(pvInstance, (ULONG_PTR)fn_oVft, fn_callconv, fn_ret_vt, n_total,
-                           n_total ? st->vts.data() : nullptr, n_total ? st->argp.data() : nullptr, &call_ret) : E_FAIL;
-    if (hr < 0) { tt_VariantClear(&call_ret); return hr; }
+                           n_total ? st->vts : nullptr, n_total ? st->argp : nullptr, &st->call_ret) : E_FAIL;
+    if (hr < 0) return hr;
     if (fn_ret_hresult) {
-        if (call_ret.vt == VT_ERROR && call_ret.scode < 0) {
-            HRESULT sc = call_ret.scode;
-            tt_VariantClear(&call_ret);
+        if (st->call_ret.vt == VT_ERROR && st->call_ret.scode < 0) {
+            HRESULT sc = st->call_ret.scode;
             ctl_fill_excepinfo(ei, sc);
             return (HRESULT)0x80020009; /* DISP_E_EXCEPTION */
         }
-        tt_VariantClear(&call_ret);
         if (has_retval) {
             if (rv_vt != VT_VARIANT) st->retval_store.vt = rv_vt;
             if (pVarResult) {
-                VARIANT out_v; tt_VariantInit(&out_v);
-                hr = tt_VariantCopy(&out_v, &st->retval_store);
-                if (hr < 0) return hr;
-                if (!tt_poke_copy(pVarResult, &out_v, sizeof out_v)) { tt_VariantClear(&out_v); return E_POINTER; }
+                if (!tt_poke_copy(pVarResult, &st->retval_store, sizeof(VARIANT))) return E_POINTER;
+                tt_VariantInit(&st->retval_store);
             }
         }
         return S_OK;
     }
     if (pVarResult && fn_ret_vt != VT_VOID && fn_ret_vt != VT_EMPTY) {
-        if (!tt_poke_copy(pVarResult, &call_ret, sizeof call_ret)) { tt_VariantClear(&call_ret); return E_POINTER; }
-    } else {
-        tt_VariantClear(&call_ret);
+        if (!tt_poke_copy(pVarResult, &st->call_ret, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(&st->call_ret);
     }
     return S_OK;
 }
@@ -6021,8 +6213,9 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
-        { tt::ScopedLock l(lock); ctl_put_cust_locked(custdata, key, std::move(entry), old); }
-        return S_OK;
+        bool ok = false;
+        { tt::ScopedLock l(lock); ok = ctl_put_cust_locked(custdata, key, std::move(entry), old); }
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI SetHelpStringContext(ULONG h) override { tt::ScopedLock l(lock); helpstrctx = h; return S_OK; }
     HRESULT WINAPI SetHelpStringDll(WCHAR *s) override
@@ -7094,9 +7287,12 @@ HRESULT WINAPI CreateTypeLibView::GetAllCustData(CUSTDATA *p)
 {
     if (!p) return E_INVALIDARG;
     if (!tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-    CtlCustVec snap;
-    { tt::ScopedLock l(parent->lock); snap = parent->custdata; }
-    return ctl_deliver_all_cust(snap, p);
+    CustSnapGuard snap;
+    if (!snap.v) return E_OUTOFMEMORY;
+    bool ok = false;
+    { tt::ScopedLock l(parent->lock); ok = ctl_copy_cust_locked(*snap.v, parent->custdata); }
+    if (!ok) return E_OUTOFMEMORY;
+    return ctl_deliver_all_cust(*snap.v, p);
 }
 
 static constexpr GUID IID_ITypeComp_ext = { 0x00020403, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
@@ -7128,25 +7324,39 @@ struct LiveTypeComp final : ITypeComp {
         *ppTInfo = nullptr;
         *pDescKind = 0; /* DESCKIND_NONE */
         pBindPtr->lpfuncdesc = nullptr;
-        std::basic_string<WCHAR> want;
-        if (!ctl_read_wstr(szName, want)) return E_INVALIDARG;
+        size_t want_len = 0, want_chars = 0, want_bytes = 0;
+        if (!tt_peek_len(szName, &want_len)) return E_INVALIDARG;
+        if (!tt::checked_add(want_len, (size_t)1, &want_chars) ||
+            !tt::checked_mul(want_chars, sizeof(WCHAR), &want_bytes))
+            return E_OUTOFMEMORY;
+        WCHAR *want_buf = (WCHAR *)tt_heap_alloc(want_bytes, false);
+        if (!want_buf) return E_OUTOFMEMORY;
+        GuestHeapGuard want_guard(want_buf);
+        if (want_len && !tt_peek_copy(want_buf, szName, want_len * sizeof(WCHAR))) return E_INVALIDARG;
+        want_buf[want_len] = 0;
         if (lib) {
             std::vector<CreateTypeInfo2Impl *> mods;
+            bool oom = false;
             {
                 tt::ScopedLock l(lib->lock);
-                for (CreateTypeInfo2Impl *t : lib->types) {
-                    tt::ScopedLock tl(t->lock);
-                    if (t->tkind == 0 /* TKIND_ENUM */ || t->tkind == 2 /* TKIND_MODULE */) {
-                        t->pin_ref_locked();
-                        mods.push_back(t);
+                if (!tt::try_vec_grow(mods, lib->types.size())) {
+                    oom = true;
+                } else {
+                    for (CreateTypeInfo2Impl *t : lib->types) {
+                        tt::ScopedLock tl(t->lock);
+                        if (t->tkind == 0 /* TKIND_ENUM */ || t->tkind == 2 /* TKIND_MODULE */) {
+                            t->pin_ref_locked();
+                            mods.push_back(t);
+                        }
                     }
                 }
             }
+            if (oom) return E_OUTOFMEMORY;
             HRESULT res = S_OK;
             for (CreateTypeInfo2Impl *t : mods) {
                 ITypeComp *tc = nullptr;
                 if (t->ti_view.GetTypeComp(&tc) >= 0 && tc) {
-                    res = tc->Bind(const_cast<WCHAR *>(want.c_str()), lHashVal, wFlags, ppTInfo, pDescKind, pBindPtr);
+                    res = tc->Bind(want_buf, lHashVal, wFlags, ppTInfo, pDescKind, pBindPtr);
                     tc->Release();
                     if (res < 0 || *pDescKind != 0) break;
                 }
@@ -7154,7 +7364,7 @@ struct LiveTypeComp final : ITypeComp {
             if (res >= 0 && *pDescKind == 0) {
                 for (CreateTypeInfo2Impl *t : mods) {
                     bool match = false;
-                    { tt::ScopedLock tl(t->lock); match = !t->name.empty() && ctl_ieq_wstr(t->name, want.c_str()); }
+                    { tt::ScopedLock tl(t->lock); match = !t->name.empty() && ctl_ieq_wstr(t->name, want_buf); }
                     if (match) {
                         ITypeComp *tc = nullptr;
                         if (t->ti_view.GetTypeComp(&tc) >= 0 && tc) {
@@ -7180,7 +7390,7 @@ struct LiveTypeComp final : ITypeComp {
             if (ti->GetFuncDesc(i, &fd) < 0 || !fd) continue;
             BSTR nm = nullptr;
             ti->GetDocumentation(fd->memid, &nm, nullptr, nullptr, nullptr);
-            bool eq = nm && ctl_ieq_wstr(want, nm);
+            bool eq = nm && ctl_ieq_wstr_n(want_buf, want_len, nm);
             if (nm) tt_SysFreeString(nm);
             if (eq) {
                 name_seen = true;
@@ -7199,7 +7409,7 @@ struct LiveTypeComp final : ITypeComp {
             if (ti->GetVarDesc(i, &vd) < 0 || !vd) continue;
             BSTR nm = nullptr;
             ti->GetDocumentation(vd->memid, &nm, nullptr, nullptr, nullptr);
-            bool eq = nm && ctl_ieq_wstr(want, nm);
+            bool eq = nm && ctl_ieq_wstr_n(want_buf, want_len, nm);
             if (nm) tt_SysFreeString(nm);
             if (eq) {
                 *pDescKind = 2; /* DESCKIND_VARDESC */
@@ -7213,7 +7423,7 @@ struct LiveTypeComp final : ITypeComp {
         if (name_seen) return (HRESULT)0x80028CA0; /* TYPE_E_TYPEMISMATCH */
         if (tk == 3 /* TKIND_INTERFACE */ && nimpl > 0) {
             static __thread int bind_depth = 0;
-            tt_undo_left();
+            tt_undo_left_below();
             if (bind_depth < 16) {
                 int saved_depth = 0;
                 tt::UnwindUndo depth_undo(
@@ -7244,7 +7454,7 @@ struct LiveTypeComp final : ITypeComp {
                         if (bhr >= 0 && base_tc) {
                             if (tt_probe_com_slots(base_tc, { 3 })) {
                                 tt::AppCall app;
-                                bhr = base_tc->Bind(const_cast<WCHAR *>(want.c_str()), lHashVal, wFlags, ppTInfo, pDescKind, pBindPtr);
+                                bhr = base_tc->Bind(want_buf, lHashVal, wFlags, ppTInfo, pDescKind, pBindPtr);
                             } else {
                                 bhr = E_FAIL;
                             }
@@ -7362,7 +7572,7 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
             { tt::AppCall app; pTInfo->ReleaseTypeAttr(ta); }
         }
         { tt::AppCall app; pTInfo->AddRef(); }
-        bool added = false;
+        bool added = false, oom = false;
         {
             tt::ScopedLock ll(lib->lock);
             for (size_t i = 0; i < lib->imp_entries.size(); i++) {
@@ -7381,7 +7591,13 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
                         break;
                     }
                 }
-                if (fidx == lib->imp_files.size()) lib->imp_files.push_back({ libid, lcid, maj, min });
+                bool need_file = (fidx == lib->imp_files.size());
+                if ((need_file && !tt::try_vec_grow(lib->imp_files, lib->imp_files.size() + 1)) ||
+                    !tt::try_vec_grow(lib->imp_entries, lib->imp_entries.size() + 1)) {
+                    oom = true;
+                    goto done_imp;
+                }
+                if (need_file) lib->imp_files.push_back({ libid, lcid, maj, min });
                 size_t eidx = lib->imp_entries.size();
                 lib->imp_entries.push_back({ fidx, type_guid, pTInfo });
                 out_href = (HREFTYPE)((eidx * 12u) | 1u);
@@ -7390,6 +7606,11 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
         done_imp:;
         }
         if (!added) { tt::AppCall app; pTInfo->Release(); }
+        if (oom) {
+            lib_u.end();
+            lib->Release();
+            return E_OUTOFMEMORY;
+        }
     }
     lib_u.end();
     lib->Release();

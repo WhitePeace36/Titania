@@ -21921,3 +21921,6 @@ tests/test_h42_p0_rpc_ldap_1440.c     ^test_h42_p0_rpc_ldap_1440\b
 src/ole32_ext.cpp                     ^test_h41_p0_ole32_mshtml_1440\b
 src/mshtml_dom.cpp                    ^test_h41_p0_ole32_mshtml_1440\b
 tests/test_h41_p0_ole32_mshtml_1440.c ^test_h41_p0_ole32_mshtml_1440\b
+# test_h44_p0_csi_oleaut_1440: Hunt 44 P0 H44-CSI-04 & P1 H44-CSI-05 (oleaut32_ext)
+src/oleaut32_ext.cpp                  ^test_h44_p0_csi_oleaut_1440\b
+tests/test_h44_p0_csi_oleaut_1440.c   ^test_h44_p0_csi_oleaut_1440\b
