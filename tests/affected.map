@@ -21369,3 +21369,8 @@ src/mfplay.cpp                       ^test_h33_p2_iph_wt_mf_d3d_1440\b
 src/d3drm.cpp                        ^test_h33_p2_iph_wt_mf_d3d_1440\b
 src/shfileinfo.cpp                   ^test_h33_p2_iph_wt_mf_d3d_1440\b
 tests/test_h33_p2_iph_wt_mf_d3d_1440.c ^test_h33_p2_iph_wt_mf_d3d_1440\b
+
+# test_h34_p1_perf_str_prn_1440: Bug Hunt 34 P1 (H34-PERF-03 msvcrt_str, H34-PERF-05 msvcrt_printf)
+src/msvcrt_str.cpp                     ^test_h34_p1_perf_str_prn_1440\b
+src/msvcrt_printf.cpp                  ^test_h34_p1_perf_str_prn_1440\b
+tests/test_h34_p1_perf_str_prn_1440.c  ^test_h34_p1_perf_str_prn_1440\b

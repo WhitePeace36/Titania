@@ -1446,109 +1446,325 @@ static CDECL TT_NOSP int tt__atoi_l(const char *s, void *l) { (void)l; return uc
  * the "C" locale's bytes; bug: always UTF-8 while argv, fopen and the A functions use the ANSI code page).
  * A character the encoding has not: EILSEQ, -1. With a destination at most n units, whole characters.
  * In the "C" locale with d == NULL, msvcrt.dll returns wcslen(s) without EILSEQ, whereas UCRT validates. */
-template <crt_dll D> static size_t wcs_to_mbs(char *d, const WCHAR *s, size_t n, void *loc, bool ucrt, bool strict_c_null)
+static CDECL __attribute__((noinline, cold)) unsigned ctype_cp_loc_ms(void *loc, bool ucrt) { return crt_ctype_cp(loc, ucrt); }
+static inline unsigned ctype_cp_ms(void *loc, bool ucrt)
 {
-    if (!s) { crt_refuse<D>(EINVAL); return (size_t)-1; }
-    unsigned cp = crt_ctype_cp(loc, ucrt);
-    if (!d && !cp && !strict_c_null) return tt_wcslen_impl(s);
+    if (__builtin_expect(loc != nullptr, 0)) return ctype_cp_loc_ms(loc, ucrt);
+    static void *slots[2];
+    return tt::builtin_fn<unsigned (CDECL *)(void)>(slots[ucrt ? 1 : 0], ucrt ? "ucrtbase" : "msvcrt", "___lc_codepage_func")();
+}
+static inline int get_errno_ms(void)
+{
+    int *e = tls_errno;
+    return __builtin_expect(e != nullptr, 1) ? *e : *tt__errno();
+}
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) size_t mb_refuse_ms(int e = EINVAL) { crt_refuse<D>(e); return (size_t)-1; }
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) size_t mbs_null_ms(WCHAR *d, size_t n)
+{
+    if (D != CRT_SHARED && d && n) wr16(d, 0);
+    crt_refuse<D>();
+    return (size_t)-1;
+}
+static CDECL __attribute__((noinline, cold)) size_t mb_invalid_ms(crt_dll d) { crt_invalid(d); *tt__errno() = EINVAL; return (size_t)-1; }
+static CDECL __attribute__((noinline, cold)) int mb_einval_ret_ms(int e) { tt_crt_invalid_parameter(); *tt__errno() = e; return e; }
+static CDECL __attribute__((noinline, cold)) int wctomb_s_eilseq_ms(char *dst, size_t size, bool zero_dst)
+{
+    if (zero_dst && dst) memset(dst, 0, size);
+    *tt__errno() = 42 /* EILSEQ */;
+    return 42;
+}
+
+/* 8 nonzero ASCII/Latin-1/byte steps (caller checks page boundary and destination room); xmm0-3 only */
+TT_SCAN_INLINE bool ascii8_widen_nz(const char *s, WCHAR *d)
+{
+    __m128i z = _mm_setzero_si128();
+    __m128i v = _mm_loadl_epi64((const __m128i *)s);
+    if (_mm_movemask_epi8(_mm_or_si128(v, _mm_cmpeq_epi8(v, z))) & 0xFF) return false;
+    if (d) _mm_storeu_si128((__m128i *)d, _mm_unpacklo_epi8(v, z));
+    return true;
+}
+TT_SCAN_INLINE bool bytes8_widen_nz(const char *s, WCHAR *d)
+{
+    __m128i z = _mm_setzero_si128();
+    __m128i v = _mm_loadl_epi64((const __m128i *)s);
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, z)) & 0xFF) return false;
+    if (d) _mm_storeu_si128((__m128i *)d, _mm_unpacklo_epi8(v, z));
+    return true;
+}
+TT_SCAN_INLINE bool narrow8_nz(const WCHAR *s, char *d, uint16_t hi_mask)
+{
+    __m128i z = _mm_setzero_si128();
+    __m128i v = _mm_loadu_si128((const __m128i *)s);
+    __m128i hi = _mm_and_si128(v, _mm_set1_epi16((short)hi_mask));
+    __m128i ok = _mm_andnot_si128(_mm_cmpeq_epi16(v, z), _mm_cmpeq_epi16(hi, z));
+    if (_mm_movemask_epi8(ok) != 0xFFFF) return false;
+    if (d) _mm_storel_epi64((__m128i *)d, _mm_packus_epi16(v, v));
+    return true;
+}
+
+/* decode one valid UTF-8 sequence at s (at most n bytes; a NUL ends it), -1: invalid (stray or missing
+ * continuation byte, overlong, surrogate, beyond U+10FFFF), which the UCRT's UTF-8 conversions reject (EILSEQ) */
+static inline int utf8_decode_n(const char *s, size_t n, uint32_t &u)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    unsigned char c0 = p[0];
+    if (c0 < 0x80) { u = c0; return 1; }
+    int more = c0 < 0xC2 ? -1 : c0 < 0xE0 ? 1 : c0 < 0xF0 ? 2 : c0 < 0xF5 ? 3 : -1;
+    if (more < 0 || (size_t)more >= n) return -1;
+    uint32_t v = c0 & (0x3Fu >> more);
+    for (int i = 1; i <= more; i++) {
+        if ((p[i] & 0xC0) != 0x80) return -1;
+        v = (v << 6) | (p[i] & 0x3F);
+    }
+    if ((more == 2 && v < 0x800) || (more == 3 && v < 0x10000) || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) return -1;
+    u = v;
+    return more + 1;
+}
+
+/* copy 1..4 bytes without emitting a SysV memcpy call */
+static inline void copy_small_4(char *d, const char *s, size_t l)
+{
+    d[0] = s[0];
+    if (l > 1) { d[1] = s[1]; if (l > 2) { d[2] = s[2]; if (l > 3) d[3] = s[3]; } }
+}
+static CDECL TT_SCAN_FN __attribute__((noinline)) size_t narrow8_ascii_run(const WCHAR *p, char *d, size_t max_n)
+{
+    size_t k = 0;
+    while ((!d || max_n - k >= 8) && ((uintptr_t)(p + k) & 4095) <= 4080 && narrow8_nz(p + k, d ? d + k : nullptr, 0xFF80))
+        k += 8;
+    return k;
+}
+static CDECL __attribute__((noinline, cold)) int cp_wc_one_ms(const cp_table *t, WCHAR c, char *b)
+{
+    BOOL used = FALSE;
+    int l = tt_cp_wcstombs(t, 0, &c, 1, b, 4, nullptr, &used);
+    return (l <= 0 || used) ? -1 : l;
+}
+static CDECL TT_SCAN_FN __attribute__((noinline)) size_t wcs_to_mbs_table(char *d, const WCHAR *s, size_t n, const cp_table *t, const WCHAR **end_out)
+{
+    size_t k = 0;
+    const WCHAR *p = s;
+    bool ascii = t->ascii != 0;
+    for (;;) {
+        if (d && k >= n) { if (end_out) *end_out = p; return k; }
+        if (ascii && (!d || n - k >= 8) && ((uintptr_t)p & 4095) <= 4080) {
+            size_t adv = narrow8_ascii_run(p, d ? d + k : nullptr, d ? n - k : 0);
+            p += adv; k += adv;
+            if (d && k >= n) { if (end_out) *end_out = p; return k; }
+        }
+        WCHAR c = rd16(p);
+        if (!c) { if (d) d[k] = 0; if (end_out) *end_out = nullptr; return k; }
+        if (ascii && c < 0x80) { if (d) d[k] = (char)c; k++; p++; continue; }
+        char b[4];
+        int l = cp_wc_one_ms(t, c, b);
+        if (l < 0) { if (end_out) *end_out = p; set_errno_ms(42); return (size_t)-1; }
+        if (d) {
+            if (k + (size_t)l > n) { if (end_out) *end_out = p; return k; }
+            copy_small_4(d + k, b, (size_t)l);
+        }
+        k += (size_t)l; p++;
+    }
+}
+
+/* shared wide -> narrow core for wcstombs(_l) and wcsrtombs (end_out != nullptr updates *end_out) */
+static CDECL TT_SCAN_FN size_t wcs_to_mbs_core(char *d, const WCHAR *s, size_t n, unsigned cp, bool strict_c_null, const WCHAR **end_out)
+{
+    if (!d && !cp && !strict_c_null) return scan_len(s, SIZE_MAX);
+    size_t k = 0;
+    const WCHAR *p = s;
     if (cp == 65001) {
-        size_t k = 0;
-        for (const WCHAR *p = s;;) {
-            if (d && k >= n) return k;
+        for (;;) {
+            if (d && k >= n) { if (end_out) *end_out = p; return k; }
+            while ((!d || n - k >= 8) && ((uintptr_t)p & 4095) <= 4080 && narrow8_nz(p, d ? d + k : nullptr, 0xFF80)) {
+                p += 8; k += 8;
+            }
+            if (d && k >= n) { if (end_out) *end_out = p; return k; }
             WCHAR c0 = rd16(p);
-            if (!c0) { if (d) d[k] = 0; return k; }
+            if (!c0) { if (d) d[k] = 0; if (end_out) *end_out = nullptr; return k; }
+            if (c0 < 0x80) { if (d) d[k] = (char)c0; k++; p++; continue; }
             uint32_t u = c0;
             size_t step = 1;
             if (c0 >= 0xD800 && c0 <= 0xDBFF) {
                 WCHAR c1 = rd16(p + 1);
-                if (c1 < 0xDC00 || c1 > 0xDFFF) { errno = 42 /* EILSEQ */; return (size_t)-1; }
+                if (c1 < 0xDC00 || c1 > 0xDFFF) { if (end_out) *end_out = p; set_errno_ms(42); return (size_t)-1; }
                 u = 0x10000u + (((uint32_t)(c0 - 0xD800u)) << 10) + (uint32_t)(c1 - 0xDC00u);
                 step = 2;
             } else if (c0 >= 0xDC00 && c0 <= 0xDFFF) {
-                errno = 42 /* EILSEQ */;
+                if (end_out) *end_out = p;
+                set_errno_ms(42);
                 return (size_t)-1;
             }
             char b[4];
             size_t l;
-            if (u < 0x80u) { b[0] = (char)u; l = 1; }
-            else if (u < 0x800u) { b[0] = (char)(0xC0u | (u >> 6)); b[1] = (char)(0x80u | (u & 0x3Fu)); l = 2; }
+            if (u < 0x800u) { b[0] = (char)(0xC0u | (u >> 6)); b[1] = (char)(0x80u | (u & 0x3Fu)); l = 2; }
             else if (u < 0x10000u) { b[0] = (char)(0xE0u | (u >> 12)); b[1] = (char)(0x80u | ((u >> 6) & 0x3Fu)); b[2] = (char)(0x80u | (u & 0x3Fu)); l = 3; }
             else { b[0] = (char)(0xF0u | (u >> 18)); b[1] = (char)(0x80u | ((u >> 12) & 0x3Fu)); b[2] = (char)(0x80u | ((u >> 6) & 0x3Fu)); b[3] = (char)(0x80u | (u & 0x3Fu)); l = 4; }
-            if (d) { if (k + l > n) return k; memcpy(d + k, b, l); }
+            if (d) {
+                if (k + l > n) { if (end_out) *end_out = p; return k; }
+                copy_small_4(d + k, b, l);
+            }
             k += l;
             p += step;
         }
     }
-    size_t k = 0;
-    for (const WCHAR *p = s;; p++) {
-        if (d && k >= n) return k;   /* full: like UCRT, read no further */
+    const cp_table *t = cp ? tt_cp_find(cp) : nullptr;
+    if (t) return wcs_to_mbs_table(d, s, n, t, end_out);
+    for (;;) {
+        if (d && k >= n) { if (end_out) *end_out = p; return k; }
+        while ((!d || n - k >= 8) && ((uintptr_t)p & 4095) <= 4080 && narrow8_nz(p, d ? d + k : nullptr, 0xFF00)) {
+            p += 8; k += 8;
+        }
+        if (d && k >= n) { if (end_out) *end_out = p; return k; }
         WCHAR c = rd16(p);
-        if (!c) { if (d && k < n) d[k] = 0; return k; }
-        char b[4]; int l = crt_wc_char(cp, c, b);
-        if (l < 0) { errno = 42 /* EILSEQ */; return (size_t)-1; }
-        if (d) { if (k + (size_t)l > n) return k; memcpy(d + k, b, (size_t)l); }
-        k += (size_t)l;
+        if (!c) { if (d) d[k] = 0; if (end_out) *end_out = nullptr; return k; }
+        if (c > 0xFF) { if (end_out) *end_out = p; set_errno_ms(42); return (size_t)-1; }
+        if (d) d[k] = (char)c;
+        k++; p++;
     }
 }
-/* the length of the valid UTF-8 sequence at s (at most n bytes; a NUL ends it), -1: none (stray or missing
- * continuation byte, overlong, surrogate, beyond U+10FFFF), which the UCRT's UTF-8 conversions reject (EILSEQ) */
-static int utf8_seq(const char *s, size_t n)
+template <crt_dll D> static CDECL TT_NOSP size_t wcs_to_mbs(char *d, const WCHAR *s, size_t n, void *loc, bool ucrt, bool strict_c_null)
 {
-    const unsigned char *p = (const unsigned char *)s;
-    if (p[0] < 0x80) return 1;
-    int more = p[0] < 0xC2 ? -1 : p[0] < 0xE0 ? 1 : p[0] < 0xF0 ? 2 : p[0] < 0xF5 ? 3 : -1;
-    if (more < 0 || (size_t)more >= n) return -1;
-    uint32_t v = p[0] & (0x3Fu >> more);
-    for (int i = 1; i <= more; i++) { if ((p[i] & 0xC0) != 0x80) return -1; v = v << 6 | (p[i] & 0x3F); }
-    return (more == 2 && v < 0x800) || (more == 3 && v < 0x10000) || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) ? -1 : more + 1;
+    if (__builtin_expect(!s, 0)) return mb_refuse_ms<D>(EINVAL);
+    unsigned cp = ctype_cp_ms(loc, ucrt);
+    return wcs_to_mbs_core(d, s, n, cp, strict_c_null, nullptr);
 }
-template <crt_dll D, bool U = (D == CRT_UCRT)> static size_t mbs_to_wcs(WCHAR *d, const char *s, size_t n, void *loc)
+
+static CDECL TT_NOSP size_t table_mbr(const cp_table *t, WCHAR *d, const char *s, size_t n, uint32_t *st, bool ucrt);
+
+/* shared narrow -> wide core for mbstowcs(_l) and mbsrtowcs (end_out != nullptr updates *end_out) */
+static CDECL TT_SCAN_FN size_t mbs_to_wcs_core(WCHAR *d, const char *s, size_t n, unsigned cp, const char **end_out, bool ucrt, uint32_t *stp)
 {
-    if (!s) { if (D != CRT_SHARED && d && n) wr16(d, 0); crt_refuse<D>(); return (size_t)-1; }
-    unsigned cp = crt_ctype_cp(loc, U);
     size_t k = 0;
+    const char *p = s;
     if (cp == 65001) {   /* the first invalid sequence before the end (or a full destination) fails it all (bug: U+FFFD) */
-        for (const char *p = s;;) {
-            if (d && k >= n) return k;
-            if (!*p) { if (d) wr16(d + k, 0); return k; }
-            int l = utf8_seq(p, 4);
-            if (l < 0) { errno = 42 /* EILSEQ */; return (size_t)-1; }
-            WCHAR w[2]; int u = tt_utf8_to_utf16(p, l, w, 2);
-            if (d) { if (k + (size_t)u > n) return k; wr16(d + k, w[0]); if (u == 2) wr16(d + k + 1, w[1]); }
-            k += (size_t)u; p += l;
+        for (;;) {
+            if (d && k >= n) { if (end_out) *end_out = p; return k; }
+            while ((!d || n - k >= 8) && ((uintptr_t)p & 4095) <= 4088 && ascii8_widen_nz(p, d ? d + k : nullptr)) {
+                p += 8; k += 8;
+            }
+            if (d && k >= n) { if (end_out) *end_out = p; return k; }
+            unsigned char c0 = (unsigned char)*p;
+            if (!c0) { if (d) wr16(d + k, 0); if (end_out) *end_out = nullptr; return k; }
+            if (c0 < 0x80) { if (d) wr16(d + k, c0); k++; p++; continue; }
+            uint32_t u = 0;
+            int l = utf8_decode_n(p, 4, u);
+            if (l < 0) { if (end_out) *end_out = p; set_errno_ms(42); return (size_t)-1; }
+            size_t uw = u > 0xFFFFu ? 2u : 1u;
+            if (d) {
+                if (k + uw > n) { if (end_out) *end_out = p; return k; }
+                if (uw == 1u) wr16(d + k, (WCHAR)u);
+                else {
+                    uint32_t v = u - 0x10000u;
+                    wr16(d + k, (WCHAR)(0xD800u + (v >> 10)));
+                    wr16(d + k + 1, (WCHAR)(0xDC00u + (v & 0x3FFu)));
+                }
+            }
+            k += uw; p += l;
         }
     }
-    for (const char *p = s;;) {
-        if (d && k >= n) return k;   /* full: like UCRT, read no further */
-        WCHAR w; int l = crt_mb_char(cp, p, *p ? 2 : 1, &w);   /* a lead byte's partner is there or the NUL */
-        if (l < 0) { errno = 42 /* EILSEQ */; return (size_t)-1; }
-        if (!l) { if (d && k < n) wr16(d + k, 0); return k; }
+    const cp_table *t = cp ? tt_cp_find(cp) : nullptr;
+    if (__builtin_expect(d && k < n && stp && *stp, 0)) {
+        /* Win11 reads *p before rejecting a nonzero state (AV on invalid *s before EILSEQ) */
+        unsigned char c0 = *(volatile const unsigned char *)p;
+        if (!t) {
+            *stp = 0;
+            if (end_out) *end_out = p;
+            set_errno_ms(42);
+            return (size_t)-1;
+        }
+        WCHAR w = 0;
+        size_t r = table_mbr(t, &w, p, c0 ? 2 : 1, stp, ucrt);
+        if (r >= (size_t)-2) { if (end_out) *end_out = p; set_errno_ms(42); return (size_t)-1; }
+        if (!r) { wr16(d + k, 0); if (end_out) *end_out = nullptr; return k; }
+        wr16(d + k++, w);
+        /* msvcrt returns 2 when completing a split DBCS char; clamp to 1 if p[1] is NUL to avoid OOB */
+        p += (!ucrt && r == 2 && !p[1]) ? 1 : r;
+    }
+    if (!t) {
+        for (;;) {
+            if (d && k >= n) { if (end_out) *end_out = p; return k; }
+            while ((!d || n - k >= 8) && ((uintptr_t)p & 4095) <= 4088 && bytes8_widen_nz(p, d ? d + k : nullptr)) {
+                p += 8; k += 8;
+            }
+            if (d && k >= n) { if (end_out) *end_out = p; return k; }
+            unsigned char c0 = (unsigned char)*p;
+            if (!c0) { if (d) wr16(d + k, 0); if (end_out) *end_out = nullptr; return k; }
+            if (d) wr16(d + k, c0);
+            k++; p++;
+        }
+    }
+    bool ascii = t->ascii != 0;
+    DWORD dbcs_flags = (end_out && !ucrt) ? 0u : 8u /* MB_ERR_INVALID_CHARS */;
+    for (;;) {
+        if (d && k >= n) { if (end_out) *end_out = p; return k; }
+        if (ascii) {
+            while ((!d || n - k >= 8) && ((uintptr_t)p & 4095) <= 4088 && ascii8_widen_nz(p, d ? d + k : nullptr)) {
+                p += 8; k += 8;
+            }
+            if (d && k >= n) { if (end_out) *end_out = p; return k; }
+        }
+        unsigned char c0 = (unsigned char)*p;
+        if (!c0) { if (d) wr16(d + k, 0); if (end_out) *end_out = nullptr; return k; }
+        if (ascii && c0 < 0x80) { if (d) wr16(d + k, c0); k++; p++; continue; }
+        int len = (t->maxchar == 2 && tt_cp_lead(t, c0)) ? 2 : 1;
+        if (len == 2 && !p[1]) { if (end_out) *end_out = p; set_errno_ms(42); return (size_t)-1; }
+        WCHAR w = 0;
+        DWORD flags = len == 2 ? dbcs_flags : 8u;
+        if (tt_cp_mbstowcs(t, flags, p, len, &w, 1) != 1) { if (end_out) *end_out = p; set_errno_ms(42); return (size_t)-1; }
         if (d) wr16(d + k, w);
-        k++; p += l;
+        k++; p += len;
     }
 }
-CDECL size_t tt_crt::tt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs<CRT_SHARED>(d, s, n, nullptr, false, false); }
-template <crt_dll D> static CDECL size_t ucrt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs<D>(d, s, n, nullptr, true, true); }
-template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL size_t mbstowcs_(WCHAR *d, const char *s, size_t n) { return mbs_to_wcs<D, U>(d, s, n, nullptr); }
-static CDECL size_t msvcrt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs<CRT_MSVCRT>(d, s, n, nullptr, false, false); }
-CDECL size_t tt_crt::tt_mbstowcs(WCHAR *d, const char *s, size_t n) { return mbs_to_wcs<CRT_SHARED, false>(d, s, n, nullptr); }
-static int utf8_mbtowc(WCHAR *d, const char *s, size_t n);
-static const cp_table *mb_table(void *loc, bool ucrt = false);
-static size_t table_mbr(const cp_table *t, WCHAR *d, const char *s, size_t n, uint32_t *st, bool ucrt);
-template <bool U> static CDECL int mbtowc_l_(WCHAR *d, const char *s, size_t n, void *loc);
-CDECL int tt_crt::tt_mbtowc(WCHAR *d, const char *s, size_t n) { return mbtowc_l_<false>(d, s, n, nullptr); }
-static CDECL int ucrt_mbtowc(WCHAR *d, const char *s, size_t n) { return mbtowc_l_<true>(d, s, n, nullptr); }
-static int utf8_mbtowc(WCHAR *d, const char *s, size_t n) { if (!s) return 0; if (!*s) { if (d) wr16(d, 0); return 0; } WCHAR w[2]; int k = utf8_seq(s, n); if (k < 0) { errno = 42 /* EILSEQ */; return -1; } int u = tt_utf8_to_utf16(s, k, w, 2); if (d) wr16(d, u == 1 ? w[0] : (WCHAR)0xFFFD); return k; }
-static int wctomb_l(char *d, WCHAR c, void *loc, bool ucrt)
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP size_t mbs_to_wcs(WCHAR *d, const char *s, size_t n, void *loc)
+{
+    if (__builtin_expect(!s, 0)) return mbs_null_ms<D>(d, n);
+    unsigned cp = ctype_cp_ms(loc, U);
+    return mbs_to_wcs_core(d, s, n, cp, nullptr, U, nullptr);
+}
+CDECL TT_NOSP size_t tt_crt::tt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs<CRT_SHARED>(d, s, n, nullptr, false, false); }
+template <crt_dll D> static CDECL TT_NOSP size_t ucrt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs<D>(d, s, n, nullptr, true, true); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP size_t mbstowcs_(WCHAR *d, const char *s, size_t n) { return mbs_to_wcs<D, U>(d, s, n, nullptr); }
+static CDECL TT_NOSP size_t msvcrt_wcstombs(char *d, const WCHAR *s, size_t n) { return wcs_to_mbs<CRT_MSVCRT>(d, s, n, nullptr, false, false); }
+CDECL TT_NOSP size_t tt_crt::tt_mbstowcs(WCHAR *d, const char *s, size_t n) { return mbs_to_wcs<CRT_SHARED, false>(d, s, n, nullptr); }
+template <bool U> static CDECL TT_NOSP int mbtowc_l_(WCHAR *d, const char *s, size_t n, void *loc);
+CDECL TT_NOSP int tt_crt::tt_mbtowc(WCHAR *d, const char *s, size_t n) { return mbtowc_l_<false>(d, s, n, nullptr); }
+static CDECL TT_NOSP int ucrt_mbtowc(WCHAR *d, const char *s, size_t n) { return mbtowc_l_<true>(d, s, n, nullptr); }
+static CDECL TT_NOSP int utf8_mbtowc(WCHAR *d, const char *s, size_t n)
+{
+    if (!s) return 0;
+    if (!*s) { if (d) wr16(d, 0); return 0; }
+    uint32_t u = 0;
+    int k = utf8_decode_n(s, n, u);
+    if (k < 0) { set_errno_ms(42); return -1; }
+    if (d) wr16(d, u <= 0xFFFFu ? (WCHAR)u : (WCHAR)0xFFFD);
+    return k;
+}
+static CDECL TT_NOSP int wc_encode_ms(unsigned cp, WCHAR c, char *out)
+{
+    if (cp == 65001) {
+        if (c < 0x80) { out[0] = (char)c; return 1; }
+        if (c >= 0xD800 && c <= 0xDFFF) return -1;
+        if (c < 0x800) { out[0] = (char)(0xC0u | (c >> 6)); out[1] = (char)(0x80u | (c & 0x3Fu)); return 2; }
+        out[0] = (char)(0xE0u | (c >> 12)); out[1] = (char)(0x80u | ((c >> 6) & 0x3Fu)); out[2] = (char)(0x80u | (c & 0x3Fu)); return 3;
+    }
+    const cp_table *t = cp ? tt_cp_find(cp) : nullptr;
+    if (!t) { if (c > 0xFF) return -1; out[0] = (char)c; return 1; }
+    if (t->ascii && c < 0x80) { out[0] = (char)c; return 1; }
+    BOOL used = FALSE;
+    int k = tt_cp_wcstombs(t, 0, &c, 1, out, 4, nullptr, &used);
+    return k <= 0 || used ? -1 : k;
+}
+static CDECL TT_NOSP int wctomb_l(char *d, WCHAR c, void *loc, bool ucrt)
 {
     if (!d) return 0;
-    char b[4]; int l = crt_wc_char(crt_ctype_cp(loc, ucrt), c, b);
-    if (l < 0) { errno = 42 /* EILSEQ */; return -1; }
-    memcpy(d, b, (size_t)l);
+    char b[4];
+    int l = wc_encode_ms(ctype_cp_ms(loc, ucrt), c, b);
+    if (l < 0) { set_errno_ms(42); return -1; }
+    copy_small_4(d, b, (size_t)l);
     return l;
 }
-CDECL int tt_crt::tt_wctomb(char *d, WCHAR c) { return wctomb_l(d, c, nullptr, false); }
-static CDECL int ucrt_wctomb(char *d, WCHAR c) { return wctomb_l(d, c, nullptr, true); }
+CDECL TT_NOSP int tt_crt::tt_wctomb(char *d, WCHAR c) { return wctomb_l(d, c, nullptr, false); }
+static CDECL TT_NOSP int ucrt_wctomb(char *d, WCHAR c) { return wctomb_l(d, c, nullptr, true); }
 /* mbrtowc/mbrlen with their state: a character split over calls continues where the last call stopped (the
  * first 4 bytes of mbstate_t, msvcrt.dll's int, hold it: UTF-8 bytes pending as count << 24 | bytes, a
  * double-byte lead byte as 0x80000000 | lead). UTF-8 is Titania's multibyte encoding; in a locale with a
@@ -1561,9 +1777,9 @@ static CDECL int ucrt_wctomb(char *d, WCHAR c) { return wctomb_l(d, c, nullptr, 
  * mbrtoc16's job); msvcrt.dll has no UTF-8 at all, so it gets the same. */
 static __thread uint32_t mbr_internal_state[2];
 constexpr int CRT_EILSEQ = 42;                         /* Windows' value (the host's is 84) */
-static int utf8_seq_len(unsigned char c) { return c < 0x80 ? 1 : c < 0xC2 ? 0 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF5 ? 4 : 0; }
-static size_t mbr_fail(uint32_t *st, WCHAR *d = nullptr, bool ucrt = false) { if (ucrt && d) wr16(d, 0); *st = 0; errno = CRT_EILSEQ; return (size_t)-1; }
-static size_t utf8_mbr(WCHAR *d, const char *s, size_t n, uint32_t *st, bool ucrt)
+static inline int utf8_seq_len(unsigned char c) { return c < 0x80 ? 1 : c < 0xC2 ? 0 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF5 ? 4 : 0; }
+static CDECL __attribute__((noinline, cold)) size_t mbr_fail(uint32_t *st, WCHAR *d = nullptr, bool ucrt = false) { if (ucrt && d) wr16(d, 0); *st = 0; set_errno_ms(CRT_EILSEQ); return (size_t)-1; }
+static CDECL TT_NOSP size_t utf8_mbr(WCHAR *d, const char *s, size_t n, uint32_t *st, bool ucrt)
 {
     if (!s) { *st = 0; return 0; }                       /* mbrtowc(d, NULL, n, st): mbrtowc(NULL, "", 1, st) */
     if (!n) { if (ucrt && d) wr16(d, 0); return ucrt ? 0 : (size_t)-2; }
@@ -1598,12 +1814,7 @@ static size_t utf8_mbr(WCHAR *d, const char *s, size_t n, uint32_t *st, bool ucr
     if (d) wr16(d, (WCHAR)(cp > 0xFFFF ? 0xFFFD : cp));
     return used;
 }
-static const cp_table *mb_table(void *loc, bool ucrt)
-{
-    unsigned cp = crt_ctype_cp(loc, ucrt);
-    return cp == 65001 || !cp ? nullptr : tt_cp_find(cp);
-}
-static size_t table_mbr(const cp_table *t, WCHAR *d, const char *s, size_t n, uint32_t *st, bool ucrt)
+static CDECL TT_NOSP size_t table_mbr(const cp_table *t, WCHAR *d, const char *s, size_t n, uint32_t *st, bool ucrt)
 {
     if (!s) { *st = 0; return 0; }
     if (!n) { if (ucrt && d) wr16(d, 0); return ucrt ? 0 : (size_t)-2; }
@@ -1616,9 +1827,11 @@ static size_t table_mbr(const cp_table *t, WCHAR *d, const char *s, size_t n, ui
         *st = 0;
         if (!b[1]) return mbr_fail(st, d, ucrt);
     } else {
-        b[0] = s[0];
-        if (t->maxchar == 2 && tt_cp_lead(t, (unsigned char)s[0])) {
-            if (n == 1) { *st = (unsigned char)s[0]; if (d) wr16(d, 0); return (size_t)-2; }
+        unsigned char c0 = (unsigned char)s[0];
+        if (t->ascii && c0 < 0x80) { if (d) wr16(d, c0); return c0 ? 1 : 0; }
+        b[0] = (char)c0;
+        if (t->maxchar == 2 && tt_cp_lead(t, c0)) {
+            if (n == 1) { *st = c0; if (d) wr16(d, 0); return (size_t)-2; }
             if (!s[1]) return mbr_fail(st, d, ucrt);
             b[1] = s[1]; len = 2; used = 2;
         } else if (!b[0]) { if (d) wr16(d, 0); return 0; }
@@ -1629,15 +1842,16 @@ static size_t table_mbr(const cp_table *t, WCHAR *d, const char *s, size_t n, ui
     if (d) wr16(d, w);
     return used;
 }
-static size_t mbr(WCHAR *d, const char *s, size_t n, void *stp, bool ucrt)
+static CDECL TT_NOSP size_t mbr(WCHAR *d, const char *s, size_t n, void *stp, bool ucrt)
 {
-    const cp_table *t = mb_table(nullptr, ucrt);
+    unsigned cp = ctype_cp_ms(nullptr, ucrt);
+    const cp_table *t = (cp == 65001 || !cp) ? nullptr : tt_cp_find(cp);
     /* msvcrt.dll uses a zero-initialized local state when st == NULL in DBCS/SBCS; UCRT/UTF-8 uses internal state */
     uint32_t local_st = 0;
     uint32_t *st = stp ? (uint32_t *)stp : ((!ucrt && t) ? &local_st : &mbr_internal_state[ucrt ? 1 : 0]);
     if (t) return table_mbr(t, d, s, n, st, ucrt);
     if (*st & 0x80000000u) return mbr_fail(st, d, ucrt); /* a double-byte state outside such a locale */
-    if (!crt_ctype_cp(nullptr, ucrt)) {                  /* the "C" locale: one byte, one character */
+    if (!cp) {                                           /* the "C" locale: one byte, one character */
         if (*st) return mbr_fail(st, d, ucrt);
         if (!s) return 0;
         if (!n) { if (ucrt && d) wr16(d, 0); return ucrt ? 0 : (size_t)-2; }
@@ -1646,11 +1860,11 @@ static size_t mbr(WCHAR *d, const char *s, size_t n, void *stp, bool ucrt)
     }
     return utf8_mbr(d, s, n, st, ucrt);
 }
-static CDECL size_t tt_mbrtowc(WCHAR *d, const char *s, size_t n, void *st) { return mbr(d, s, n, st, false); }
-static CDECL size_t tt_mbrlen(const char *s, size_t n, void *st) { return mbr(nullptr, s, n, st, false); }
-static CDECL size_t ucrt_mbrtowc(WCHAR *d, const char *s, size_t n, void *st) { return mbr(d, s, n, st, true); }
-static CDECL size_t ucrt_mbrlen(const char *s, size_t n, void *st) { return mbr(nullptr, s, n, st, true); }
-static CDECL size_t tt_wcrtomb(char *d, WCHAR c, void *st)
+static CDECL TT_NOSP size_t tt_mbrtowc(WCHAR *d, const char *s, size_t n, void *st) { return mbr(d, s, n, st, false); }
+static CDECL TT_NOSP size_t tt_mbrlen(const char *s, size_t n, void *st) { return mbr(nullptr, s, n, st, false); }
+static CDECL TT_NOSP size_t ucrt_mbrtowc(WCHAR *d, const char *s, size_t n, void *st) { return mbr(d, s, n, st, true); }
+static CDECL TT_NOSP size_t ucrt_mbrlen(const char *s, size_t n, void *st) { return mbr(nullptr, s, n, st, true); }
+static CDECL TT_NOSP size_t tt_wcrtomb(char *d, WCHAR c, void *st)
 {
     if (st) *(uint32_t *)st = 0;
     char tmp[4];
@@ -1658,142 +1872,96 @@ static CDECL size_t tt_wcrtomb(char *d, WCHAR c, void *st)
     if (r < 0) { if (d) d[0] = '?'; return (size_t)-1; }
     return (size_t)r;
 }
-static CDECL size_t ucrt_wcrtomb(char *d, WCHAR c, void *st) { if (st) *(uint32_t *)st = 0; if (!d) return 1; return (size_t)wctomb_l(d, c, nullptr, true); }
-template <bool U> static CDECL int mblen_(const char *s, size_t n) { return mbtowc_l_<U>(NULL, s, n, nullptr); }
+static CDECL TT_NOSP size_t ucrt_wcrtomb(char *d, WCHAR c, void *st) { if (st) *(uint32_t *)st = 0; if (!d) return 1; return (size_t)wctomb_l(d, c, nullptr, true); }
+template <bool U> static CDECL TT_NOSP int mblen_(const char *s, size_t n) { return mbtowc_l_<U>(NULL, s, n, nullptr); }
 /* the _l variants take the locale's encoding. mbtowc: count 0 is 0, as the UCRT (bug: -1) */
-template <bool U> static CDECL int mbtowc_l_(WCHAR *d, const char *s, size_t n, void *loc)
+template <bool U> static CDECL TT_NOSP int mbtowc_l_(WCHAR *d, const char *s, size_t n, void *loc)
 {
     if (!s || !n) return 0;
-    if (const cp_table *t = mb_table(loc, U)) { uint32_t p = 0; size_t r = table_mbr(t, d, s, n, &p, true); if (r >= (size_t)-2) { errno = 42; return -1; } return (int)r; }
-    if (!crt_ctype_cp(loc, U)) { if (d) wr16(d, (unsigned char)*s); return *s ? 1 : 0; }   /* the "C" locale */
-    return utf8_mbtowc(d, s, n);
+    unsigned cp = ctype_cp_ms(loc, U);
+    if (cp == 65001) return utf8_mbtowc(d, s, n);
+    if (!cp) { if (d) wr16(d, (unsigned char)*s); return *s ? 1 : 0; }   /* the "C" locale */
+    if (const cp_table *t = tt_cp_find(cp)) {
+        uint32_t p = 0;
+        size_t r = table_mbr(t, d, s, n, &p, true);
+        if (r >= (size_t)-2) { set_errno_ms(42); return -1; }
+        return (int)r;
+    }
+    if (d) wr16(d, (unsigned char)*s);
+    return *s ? 1 : 0;
 }
-template <bool U> static CDECL int mblen_l_(const char *s, size_t n, void *loc) { return mbtowc_l_<U>(NULL, s, n, loc); }
-template <bool U> static CDECL size_t mbstowcs_l_(WCHAR *d, const char *s, size_t n, void *loc) { return mbs_to_wcs<CRT_SHARED, U>(d, s, n, loc); }
-static CDECL size_t tt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { return wcs_to_mbs<CRT_SHARED>(d, s, n, loc, false, false); }
-static CDECL size_t ucrt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { return wcs_to_mbs<CRT_SHARED>(d, s, n, loc, true, true); }
-template <bool U> static CDECL int wctomb_l_(char *d, WCHAR c, void *loc) { return wctomb_l(d, c, loc, U); }
+template <bool U> static CDECL TT_NOSP int mblen_l_(const char *s, size_t n, void *loc) { return mbtowc_l_<U>(NULL, s, n, loc); }
+template <bool U> static CDECL TT_NOSP size_t mbstowcs_l_(WCHAR *d, const char *s, size_t n, void *loc) { return mbs_to_wcs<CRT_SHARED, U>(d, s, n, loc); }
+static CDECL TT_NOSP size_t tt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { return wcs_to_mbs<CRT_SHARED>(d, s, n, loc, false, false); }
+static CDECL TT_NOSP size_t ucrt__wcstombs_l(char *d, const WCHAR *s, size_t n, void *loc) { return wcs_to_mbs<CRT_SHARED>(d, s, n, loc, true, true); }
+template <bool U> static CDECL TT_NOSP int wctomb_l_(char *d, WCHAR c, void *loc) { return wctomb_l(d, c, loc, U); }
 /* mbsrtowcs/wcsrtombs (UTF-8): with a destination, as many whole characters as fit; *s then points
  * at the first one not converted, or is NULL once the terminator was stored. No source is an invalid
  * parameter (EINVAL, -1). (bug: *s was always set to NULL, and a NULL s was dereferenced) */
-static size_t mbsrtowcs_impl(WCHAR *d, const char **s, size_t n, void *st, bool ucrt, crt_dll dll = CRT_SHARED)
+static CDECL TT_NOSP size_t mbsrtowcs_impl(WCHAR *d, const char **s, size_t n, void *st, bool ucrt, crt_dll dll = CRT_SHARED)
 {
-    if (!s || !*s) { crt_invalid(s ? CRT_SHARED : dll); errno = EINVAL; return (size_t)-1; }   /* (no recording of a NULL *s) */
-    if (!d) return ucrt ? mbs_to_wcs<CRT_SHARED, true>(nullptr, *s, 0, nullptr) : mbs_to_wcs<CRT_SHARED, false>(nullptr, *s, 0, nullptr);
-    const char *p = *s;
-    size_t k = 0;
-    if (unsigned cp = crt_ctype_cp(nullptr, ucrt); cp != 65001) {   /* a code page or the "C" locale */
-        uint32_t local_st = 0;
-        uint32_t *stp = st ? (uint32_t *)st : &local_st;
-        while (k < n) {
-            WCHAR w = 0;
-            bool had_state = *stp != 0;
-            size_t r = mbr(&w, p, *p ? 2 : 1, stp, ucrt);
-            if (r >= (size_t)-2) { *s = p; errno = 42; return (size_t)-1; }
-            if (!r) { wr16(d + k, 0); *s = nullptr; return k; }
-            wr16(d + k++, w);
-            /* msvcrt returns 2 when completing a split DBCS char; clamp to 1 if p[1] is NUL to avoid OOB */
-            p += (!ucrt && had_state && r == 2 && !p[1]) ? 1 : r;
-        }
-        *s = p;
-        return k;
-    }
-    while (k < n) {
-        if (!*p) { wr16(d + k, 0); *s = nullptr; return k; }
-        int l = utf8_seq(p, 4);   /* strict, as mbstowcs (its size query) */
-        if (l < 0) { *s = p; errno = 42 /* EILSEQ */; return (size_t)-1; }
-        WCHAR w[2];
-        int m = tt_utf8_to_utf16(p, l, w, 2);
-        if (k + (size_t)m > n) break;
-        for (int i = 0; i < m; i++) wr16(d + k++, w[i]);
-        p += l;
-    }
-    *s = p;
-    return k;
+    if (__builtin_expect(!s || !*s, 0)) return mb_invalid_ms(s ? CRT_SHARED : dll);   /* (no recording of a NULL *s) */
+    unsigned cp = ctype_cp_ms(nullptr, ucrt);
+    if (!d) return mbs_to_wcs_core(nullptr, *s, 0, cp, nullptr, ucrt, nullptr);
+    uint32_t local_st = 0;
+    uint32_t *stp = st ? (uint32_t *)st : &local_st;
+    return mbs_to_wcs_core(d, *s, n, cp, s, ucrt, stp);
 }
-static CDECL size_t tt_mbsrtowcs(WCHAR *d, const char **s, size_t n, void *st) { return mbsrtowcs_impl(d, s, n, st, false, CRT_MSVCRT); }
-template <crt_dll D> static CDECL size_t ucrt_mbsrtowcs(WCHAR *d, const char **s, size_t n, void *st) { return mbsrtowcs_impl(d, s, n, st, true, D); }
-template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL size_t tt_wcsrtombs(char *d, const WCHAR **s, size_t n, void *st)
+static CDECL TT_NOSP size_t tt_mbsrtowcs(WCHAR *d, const char **s, size_t n, void *st) { return mbsrtowcs_impl(d, s, n, st, false, CRT_MSVCRT); }
+template <crt_dll D> static CDECL TT_NOSP size_t ucrt_mbsrtowcs(WCHAR *d, const char **s, size_t n, void *st) { return mbsrtowcs_impl(d, s, n, st, true, D); }
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP size_t tt_wcsrtombs(char *d, const WCHAR **s, size_t n, void *st)
 {
-    if (!s) { crt_refuse<D>(); return (size_t)-1; }
-    if (!*s) { crt_refuse<CRT_SHARED>(); return (size_t)-1; }   /* no recording */
+    if (__builtin_expect(!s, 0)) return mb_refuse_ms<D>();
+    if (__builtin_expect(!*s, 0)) return mb_refuse_ms<CRT_SHARED>();   /* no recording */
     if (st) *(uint32_t *)st = 0;
-    if (!d) return wcs_to_mbs<CRT_SHARED>(nullptr, *s, 0, nullptr, U, true);
-    const WCHAR *p = *s;
-    size_t k = 0;
-    if (unsigned cp = crt_ctype_cp(nullptr, U); cp != 65001) {
-        while (k < n) {
-            WCHAR c = rd16(p);
-            if (!c) { d[k] = 0; *s = nullptr; return k; }
-            char b[4]; int l = crt_wc_char(cp, c, b);
-            if (l < 0) { *s = p; errno = 42; return (size_t)-1; }
-            if (k + (size_t)l > n) break;
-            memcpy(d + k, b, (size_t)l); k += (size_t)l; p++;
-        }
-        *s = p;
-        return k;
-    }
-    while (k < n) {
-        WCHAR c0 = rd16(p);
-        if (!c0) { d[k] = 0; *s = nullptr; return k; }
-        WCHAR c1 = (c0 >= 0xD800 && c0 < 0xDC00) ? rd16(p + 1) : 0;
-        int l = (c1 >= 0xDC00 && c1 < 0xE000) ? 2 : 1;
-        if ((c0 >= 0xDC00 && c0 < 0xE000) || (c0 >= 0xD800 && c0 < 0xDC00 && l != 2)) {
-            *s = p;
-            errno = 42 /* EILSEQ */;
-            return (size_t)-1;
-        }
-        WCHAR pair[2] = { c0, c1 };
-        char b[8];
-        int m = tt_utf16_to_utf8(pair, l, b, sizeof b);
-        if (m <= 0) { *s = p; errno = 42 /* EILSEQ */; return (size_t)-1; }
-        if (k + (size_t)m > n) break;
-        memcpy(d + k, b, (size_t)m);
-        k += (size_t)m;
-        p += l;
-    }
-    *s = p;
-    return k;
+    unsigned cp = ctype_cp_ms(nullptr, U);
+    return wcs_to_mbs_core(d, *s, d ? n : 0, cp, true, d ? s : nullptr);
 }
 /* btowc/wctob: a single-byte character of the locale's encoding (MSVC btowc masks to low byte except EOF; msvcrt wctob sign-extends) */
-template <bool U> static CDECL WCHAR btowc_(int c)
+template <bool U> static CDECL TT_NOSP WCHAR btowc_(int c)
 {
     if (c == -1) return 0xFFFF;
-    char b[2] = { (char)(unsigned char)c, 0 }; WCHAR w;
-    return crt_mb_char(crt_ctype_cp(nullptr, U), b, b[0] ? 1 : 2, &w) == (b[0] ? 1 : 0) ? w : 0xFFFF;
+    unsigned char b = (unsigned char)c;
+    if (!b) return 0;
+    unsigned cp = ctype_cp_ms(nullptr, U);
+    if (cp == 65001) return b < 0x80 ? (WCHAR)b : 0xFFFF;
+    const cp_table *t = cp ? tt_cp_find(cp) : nullptr;
+    if (!t) return (WCHAR)b;
+    if (t->ascii && b < 0x80) return (WCHAR)b;
+    if (t->maxchar == 2 && tt_cp_lead(t, b)) return 0xFFFF;
+    char ch = (char)b;
+    WCHAR w = 0;
+    return tt_cp_mbstowcs(t, 8 /* MB_ERR_INVALID_CHARS */, &ch, 1, &w, 1) == 1 ? w : 0xFFFF;
 }
-static CDECL int tt_wctob(WCHAR c) { char b[4]; return crt_wc_char(crt_ctype_cp(nullptr, false), c, b) == 1 ? (int)(signed char)b[0] : -1; }
-static CDECL int ucrt_wctob(WCHAR c) { char b[4]; return crt_wc_char(crt_ctype_cp(nullptr, true), c, b) == 1 ? (unsigned char)b[0] : -1; }
+static CDECL TT_NOSP int tt_wctob(WCHAR c) { char b[4]; return wc_encode_ms(ctype_cp_ms(nullptr, false), c, b) == 1 ? (int)(signed char)b[0] : -1; }
+static CDECL TT_NOSP int ucrt_wctob(WCHAR c) { char b[4]; return wc_encode_ms(ctype_cp_ms(nullptr, true), c, b) == 1 ? (unsigned char)b[0] : -1; }
 
-template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__wctomb_s_l(int *ret, char *dst, size_t size, WCHAR wc, void *loc)
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP int tt__wctomb_s_l(int *ret, char *dst, size_t size, WCHAR wc, void *loc)
 {
     if (ret) *ret = -1;
     if (!dst && D != CRT_SHARED) { if (ret) *ret = !size; return 0; }   /* (sweep324 p3.wctomb_s NULL5, NULL0; _wctomb_s_l was not asked about) */
-    if (!dst && size) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!dst && size) return mb_einval_ret_ms(EINVAL);
     if (!dst) { if (ret) *ret = 0; return 0; }
-    if (size > INT_MAX) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    unsigned cp = crt_ctype_cp(loc, U);
+    if (size > INT_MAX) return mb_einval_ret_ms(EINVAL);
     char b[4];
-    int k = crt_wc_char(cp, wc, b);
-    if (k < 0) { if (D != CRT_SHARED && dst) memset(dst, 0, size); errno = 42 /* EILSEQ */; return 42; }
-    if (dst && (size_t)k > size) return crt_refuse<D>(ERANGE);
-    if (dst) memcpy(dst, b, (size_t)k);
+    int k = wc_encode_ms(ctype_cp_ms(loc, U), wc, b);
+    if (k < 0) return wctomb_s_eilseq_ms(dst, size, D != CRT_SHARED);
+    if ((size_t)k > size) return (int)sec_einval_ms<D>(ERANGE);
+    copy_small_4(dst, b, (size_t)k);
     if (ret) *ret = k;
     return 0;
 }
-template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt_wctomb_s(int *ret, char *dst, size_t size, WCHAR wc) { return tt__wctomb_s_l<D, U>(ret, dst, size, wc, nullptr); }
-static int mbsrtowcs_s_impl(size_t *ret, WCHAR *dst, size_t size, const char **src, size_t count, void *st, bool ucrt)
+template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL TT_NOSP int tt_wctomb_s(int *ret, char *dst, size_t size, WCHAR wc) { return tt__wctomb_s_l<D, U>(ret, dst, size, wc, nullptr); }
+static CDECL TT_NOSP int mbsrtowcs_s_impl(size_t *ret, WCHAR *dst, size_t size, const char **src, size_t count, void *st, bool ucrt)
 {
     if (ret) *ret = (size_t)-1;
     if ((!dst && size) || (dst && !size) || !src || !*src) {
         if (dst && size) wr16(dst, 0);
-        tt_crt_invalid_parameter();
-        errno = EINVAL;
-        return EINVAL;
+        return mb_einval_ret_ms(EINVAL);
     }
     if (!dst) {
         size_t need = mbsrtowcs_impl(nullptr, src, 0, st, ucrt);
-        if (need == (size_t)-1) return errno;
+        if (need == (size_t)-1) return get_errno_ms();
         if (ret) *ret = need + 1;
         return 0;
     }
@@ -1801,7 +1969,7 @@ static int mbsrtowcs_s_impl(size_t *ret, WCHAR *dst, size_t size, const char **s
     size_t max_chars = trunc ? (size_t)(size - 1) : (count < size ? count : size);
     const char *orig = *src;
     size_t n = mbsrtowcs_impl(dst, src, max_chars, st, ucrt);
-    if (n == (size_t)-1) { wr16(dst, 0); return errno; }
+    if (n == (size_t)-1) { wr16(dst, 0); return get_errno_ms(); }
     if (*src == nullptr) {
         /* NUL already written at dst[n] */
         if (ret) *ret = n + 1;
@@ -1833,24 +2001,20 @@ static int mbsrtowcs_s_impl(size_t *ret, WCHAR *dst, size_t size, const char **s
     *src = orig;
     wr16(dst, 0);
     if (ret) *ret = 0;
-    tt_crt_invalid_parameter();
-    errno = ERANGE;
-    return ERANGE;
+    return mb_einval_ret_ms(ERANGE);
 }
-static CDECL int tt_mbsrtowcs_s(size_t *ret, WCHAR *dst, size_t size, const char **src, size_t count, void *st) { return mbsrtowcs_s_impl(ret, dst, size, src, count, st, false); }
-static CDECL int ucrt_mbsrtowcs_s(size_t *ret, WCHAR *dst, size_t size, const char **src, size_t count, void *st) { return mbsrtowcs_s_impl(ret, dst, size, src, count, st, true); }
-template <bool U> static CDECL int wcsrtombs_s_(size_t *ret, char *dst, size_t size, const WCHAR **src, size_t count, void *st)
+static CDECL TT_NOSP int tt_mbsrtowcs_s(size_t *ret, WCHAR *dst, size_t size, const char **src, size_t count, void *st) { return mbsrtowcs_s_impl(ret, dst, size, src, count, st, false); }
+static CDECL TT_NOSP int ucrt_mbsrtowcs_s(size_t *ret, WCHAR *dst, size_t size, const char **src, size_t count, void *st) { return mbsrtowcs_s_impl(ret, dst, size, src, count, st, true); }
+template <bool U> static CDECL TT_NOSP int wcsrtombs_s_(size_t *ret, char *dst, size_t size, const WCHAR **src, size_t count, void *st)
 {
     if (ret) *ret = (size_t)-1;
     if ((!dst && size) || (dst && !size) || !src || !*src) {
         if (dst && size) dst[0] = 0;
-        tt_crt_invalid_parameter();
-        errno = EINVAL;
-        return EINVAL;
+        return mb_einval_ret_ms(EINVAL);
     }
     if (!dst) {
         size_t need = tt_wcsrtombs<CRT_SHARED, U>(nullptr, src, 0, st);
-        if (need == (size_t)-1) return errno;
+        if (need == (size_t)-1) return get_errno_ms();
         if (ret) *ret = need + 1;
         return 0;
     }
@@ -1858,7 +2022,7 @@ template <bool U> static CDECL int wcsrtombs_s_(size_t *ret, char *dst, size_t s
     size_t max_bytes = trunc ? (size - 1) : (count < size ? count : size);
     const WCHAR *orig = *src;
     size_t n = tt_wcsrtombs<CRT_SHARED, U>(dst, src, max_bytes, st);
-    if (n == (size_t)-1) { dst[0] = 0; return errno; }
+    if (n == (size_t)-1) { dst[0] = 0; return get_errno_ms(); }
     if (*src == nullptr) {
         if (ret) *ret = n + 1;
         return 0;
@@ -1882,9 +2046,7 @@ template <bool U> static CDECL int wcsrtombs_s_(size_t *ret, char *dst, size_t s
     *src = orig;
     dst[0] = 0;
     if (ret) *ret = 0;
-    tt_crt_invalid_parameter();
-    errno = ERANGE;
-    return ERANGE;
+    return mb_einval_ret_ms(ERANGE);
 }
 
 TT_EXPORTS("msvcrt", crt_str, TT_MSVCRT(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwctype), TT_X(__pwctype_func),
