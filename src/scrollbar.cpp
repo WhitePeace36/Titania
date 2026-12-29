@@ -18,7 +18,9 @@
  */
 #include "ui.h"
 #include "xwindow.h"
+#include "util/box_vec.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <mutex>
 #include <unordered_map>
@@ -925,23 +927,27 @@ static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *scroll, 
         if (d.dc) gdi(d.dc).blit(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top, d.dc, dst.left - dx, dst.top - dy);
     }
     if (flags & 0x1 /* SW_SCROLLCHILDREN */) {
-        std::vector<HWND> children;
-        for (HWND c = GetWindow_(h, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */))
-            children.push_back(c);
-        for (HWND c : children) {
-            tt_window *cw = tt_window_get(c);
-            if (!cw || cw->destroyed) continue;
-            RECT x;
-            RECT cr = tt_rect_load(&cw->rect);
-            if (scroll && !IntersectRect_(&x, &cr, &src)) continue;
-            cr.left += dx; cr.right += dx;
-            cr.top += dy; cr.bottom += dy;
-            tt_rect_store(&cw->rect, cr);
-            if (!scroll) {
-                RECT cc = tt_rect_load(&cw->client);
-                LPARAM mv = (LPARAM)(((uint32_t)(uint16_t)(cr.top + cc.top) << 16) |
-                                     (uint32_t)(uint16_t)(cr.left + cc.left));
-                SendMessageW_(c, 0x0003 /* WM_MOVE */, 0, mv);
+        tt::BoxVec<HWND> children;
+        if (children.v) {
+            for (HWND c = GetWindow_(h, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) {
+                if (!tt::try_vec_grow(*children.v, children.v->size() + 1)) break;
+                children.v->push_back(c);
+            }
+            for (HWND c : *children.v) {
+                tt_window *cw = tt_window_get(c);
+                if (!cw || cw->destroyed) continue;
+                RECT x;
+                RECT cr = tt_rect_load(&cw->rect);
+                if (scroll && !IntersectRect_(&x, &cr, &src)) continue;
+                cr.left += dx; cr.right += dx;
+                cr.top += dy; cr.bottom += dy;
+                tt_rect_store(&cw->rect, cr);
+                if (!scroll) {
+                    RECT cc = tt_rect_load(&cw->client);
+                    LPARAM mv = (LPARAM)(((uint32_t)(uint16_t)(cr.top + cc.top) << 16) |
+                                         (uint32_t)(uint16_t)(cr.left + cc.left));
+                    SendMessageW_(c, 0x0003 /* WM_MOVE */, 0, mv);
+                }
             }
         }
         if (!tt_window_get(h)) return 0;
@@ -976,6 +982,8 @@ static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *scroll, 
                 CombineRgn_(vis, vis, crgn, 4 /* RGN_DIFF */);
                 DeleteObject_(crgn);
             }
+            kids.clear();
+            kids.shrink_to_fit();
             HANDLE src_r = CreateRectRgn_(moved.left, moved.top, moved.right, moved.bottom);
             HANDLE all = CreateRectRgn_(0, 0, 0, 0);
             CombineRgn_(all, src_r, vis, 1 /* RGN_AND */);

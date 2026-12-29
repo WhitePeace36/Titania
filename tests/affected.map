@@ -20407,3 +20407,18 @@ src/crt_c99.cpp                       ^test_h31_quartz_mfe_crt_1440\b
 src/msvcrt_io.cpp                     ^test_h31_quartz_mfe_crt_1440\b
 src/msvcrt_extra.cpp                  ^test_h31_quartz_mfe_crt_1440\b
 tests/test_h31_quartz_mfe_crt_1440.c  ^test_h31_quartz_mfe_crt_1440\b
+# test_h31_gdi_ui_free_1440: Bug Hunt 31 GDI+/OPM/MsgBox/IMM/PrintDlg/Toolbar/Tooltips/Scrollbar/DDE/AltTab/Clipboard fixes
+src/gdiplus.cpp                       ^test_h31_gdi_ui_free_1440\b
+src/gdiplus_brush.cpp                 ^test_h31_gdi_ui_free_1440\b
+src/gdiplus_metafile.cpp              ^test_h31_gdi_ui_free_1440\b
+src/gdi_opm_icm_dpi.cpp               ^test_h31_gdi_ui_free_1440\b
+src/msgbox.cpp                        ^test_h31_gdi_ui_free_1440\b
+src/imm.cpp                           ^test_h31_gdi_ui_free_1440\b
+src/comdlg_print.cpp                  ^test_h31_gdi_ui_free_1440\b
+src/toolbar.cpp                       ^test_h31_gdi_ui_free_1440\b
+src/tooltips.cpp                      ^test_h31_gdi_ui_free_1440\b
+src/scrollbar.cpp                     ^test_h31_gdi_ui_free_1440\b
+src/dde.cpp                           ^test_h31_gdi_ui_free_1440\b
+src/user32_ui_ext.cpp                 ^test_h31_gdi_ui_free_1440\b
+src/clipboard.cpp                     ^test_h31_gdi_ui_free_1440\b
+tests/test_h31_gdi_ui_free_1440.c     ^test_h31_gdi_ui_free_1440\b

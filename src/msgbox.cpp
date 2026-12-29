@@ -22,8 +22,11 @@
  * shows the dialog even without a compositor (tests drive it). Every box is logged either way.
  */
 #include "ui.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
 #include <unordered_set>
@@ -90,7 +93,7 @@ struct box {
     MSGBOXPARAMSW_ snap = {};
     const MSGBOXPARAMSW_ *p = &snap;
     HWND hwnd = nullptr;
-    std::u16string text, caption;
+    std::u16string text, caption, icon_name;
     button b[5]; int nb = 0;
     DWORD timeout = 0;
     std::vector<HWND> disabled;   /* MB_TASKMODAL: the thread's windows disabled while the box is up */
@@ -101,14 +104,47 @@ std::unordered_set<box *> g_pending_boxes;
 void unpending_box(void *p) { tt::ScopedLock l(g_pending_boxes_lock); g_pending_boxes.erase((box *)p); }
 bool claim_pending_box(box *m) { tt::ScopedLock l(g_pending_boxes_lock); return g_pending_boxes.erase(m) != 0; }
 
-std::u16string res_string(HINSTANCE inst, LPCWSTR s)
+DWORD res_string_w(HINSTANCE inst, LPCWSTR s, std::u16string &out)
 {
-    if (!s) return std::u16string();
-    if ((uintptr_t)s >> 16) return std::u16string((const char16_t *)s);
+    out.clear();
+    if (!s) return 0;
+    if ((uintptr_t)s >> 16) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(s, SIZE_MAX / sizeof(WCHAR), &len)) return ERROR_NOACCESS;
+        if (!tt::try_str_reset_resize(out, len)) return ERROR_NOT_ENOUGH_MEMORY;
+        if (len && !tt_peek_copy(&out[0], s, len * sizeof(WCHAR))) { out.clear(); return ERROR_NOACCESS; }
+        return 0;
+    }
     UI("user32", LoadStringW, int (WINAPI *)(HINSTANCE, UINT, LPWSTR, int));
     WCHAR buf[1024] = {};
     LoadStringW_(inst, (UINT)(uintptr_t)s, buf, 1024);
-    return std::u16string((const char16_t *)buf);
+    out.assign((const char16_t *)buf);
+    return 0;
+}
+DWORD res_string_a(HINSTANCE inst, LPCSTR s, std::u16string &out)
+{
+    out.clear();
+    if (!s) return 0;
+    if ((uintptr_t)s >> 16) {
+        size_t len = 0;
+        if (!tt_safe_strnlen(s, 1, SIZE_MAX, &len)) return ERROR_NOACCESS;
+        std::string tmp;
+        if (!tt::try_str_reset_resize(tmp, len)) return ERROR_NOT_ENOUGH_MEMORY;
+        if (len && !tt_peek_copy(&tmp[0], s, len)) return ERROR_NOACCESS;
+        if (!len) return 0;
+        UI("kernel32", MultiByteToWideChar, int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
+        int n = MultiByteToWideChar_(0 /* CP_ACP */, 0, tmp.c_str(), -1, nullptr, 0);
+        if (n <= 0) return 0;
+        if (!tt::try_str_reset_resize(out, (size_t)n)) return ERROR_NOT_ENOUGH_MEMORY;
+        MultiByteToWideChar_(0, 0, tmp.c_str(), -1, (WCHAR *)out.data(), n);
+        out.resize(tt_wcslen((const WCHAR *)out.c_str()));
+        return 0;
+    }
+    UI("user32", LoadStringW, int (WINAPI *)(HINSTANCE, UINT, LPWSTR, int));
+    WCHAR buf[1024] = {};
+    LoadStringW_(inst, (UINT)(uintptr_t)s, buf, 1024);
+    out.assign((const char16_t *)buf);
+    return 0;
 }
 
 static const WCHAR *const BOX_PROP = (const WCHAR *)u"MsgBoxData", *OLDPROC_PROP = (const WCHAR *)u"MsgBoxOldProc";
@@ -362,7 +398,7 @@ BOOL WINAPI collect_enabled(HWND h, LPARAM l)
     if (w && w->enabled) ((std::vector<HWND> *)l)->push_back(h);
     return TRUE;
 }
-int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
+int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout, bool ansi = false)
 {
     if (!p || !tt_mem_readable(p, sizeof(*p))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     box *m = new (std::nothrow) box();
@@ -379,10 +415,22 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
         UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
         if (!IsWindow_(p->hwndOwner)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     }
-    m->text = res_string(p->hInstance, p->lpszText);
-    m->caption = (uintptr_t)p->lpszCaption >> 16 || !p->lpszCaption ? std::u16string(p->lpszCaption ? (const char16_t *)p->lpszCaption : u"Error")
-                                                                  : res_string(p->hInstance, p->lpszCaption);
-    if (m->caption.empty() && p->lpszCaption && !((uintptr_t)p->lpszCaption >> 16)) m->caption = u"Error";
+    DWORD err = ansi ? res_string_a(p->hInstance, (LPCSTR)p->lpszText, m->text)
+                     : res_string_w(p->hInstance, p->lpszText, m->text);
+    if (err) { tt_set_last_error(err); return 0; }
+    if (!p->lpszCaption) {
+        m->caption = u"Error";
+    } else {
+        err = ansi ? res_string_a(p->hInstance, (LPCSTR)p->lpszCaption, m->caption)
+                   : res_string_w(p->hInstance, p->lpszCaption, m->caption);
+        if (err) { tt_set_last_error(err); return 0; }
+        if (m->caption.empty() && !((uintptr_t)p->lpszCaption >> 16)) m->caption = u"Error";
+    }
+    if (ansi && p->lpszIcon && ((uintptr_t)p->lpszIcon >> 16)) {
+        err = res_string_a(p->hInstance, (LPCSTR)p->lpszIcon, m->icon_name);
+        if (err) { tt_set_last_error(err); return 0; }
+        m->snap.lpszIcon = (LPCWSTR)m->icon_name.c_str();
+    }
     {
         std::u16string a = m->caption, b = m->text;
         char *c = tt_w2u((const WCHAR *)a.c_str(), -1), *t = tt_w2u((const WCHAR *)b.c_str(), -1);
@@ -417,7 +465,9 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
     bool sysmodal = (type & MB_MODEMASK_) == MB_SYSTEMMODAL_;
     UINT ic = (type & MB_ICONMASK_) >> 4;
     bool icon = (ic >= 1 && ic <= 4) || (ic == 8 && p->lpszIcon);
-    std::vector<WORD> t;
+    tt::BoxVec<WORD> tb;
+    if (!tb.v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    std::vector<WORD> &t = *tb.v;
     DWORD style = 0x80000000 | 0x00C00000 | 0x00080000 | 0x40 | 0x100;   /* WS_POPUP WS_CAPTION WS_SYSMENU DS_SETFONT DS_NOIDLEMSG */
     if (!sysmodal) style |= 0x80;   /* DS_MODALFRAME: WS_EX_DLGMODALFRAME, which a system modal box lacks */
     DWORD ex = 0x10000 /* WS_EX_CONTROLPARENT */ | 0x100 /* WS_EX_WINDOWEDGE */;
@@ -446,45 +496,19 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
     return r < 0 ? 0 : (int)r;   /* not created (a CBT hook refused it): 0 */
 }
 
-std::u16string wide(const char *s)   /* the ANSI code page, as every A function */
-{
-    if (!s) return std::u16string();
-    UI("kernel32", MultiByteToWideChar, int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
-    int n = MultiByteToWideChar_(0 /* CP_ACP */, 0, s, -1, nullptr, 0);
-    std::u16string w(n > 0 ? (size_t)n : 1, u'\0');
-    if (n > 0) MultiByteToWideChar_(0, 0, s, -1, (WCHAR *)w.data(), n);
-    w.resize(tt_wcslen((const WCHAR *)w.c_str()));
-    return w;
-}
-LPCWSTR wide_or_id(const char *s, std::u16string &buf)
-{
-    if (!s || !((uintptr_t)s >> 16)) return (LPCWSTR)s;
-    buf = wide(s);
-    return (LPCWSTR)buf.c_str();
-}
-
 } // namespace
 
-static WINAPI int tt_MessageBoxIndirectW(const MSGBOXPARAMSW_ *p) { return show_box(p, 0); }
-static WINAPI int tt_MessageBoxIndirectA(const MSGBOXPARAMSW_ *p)
-{
-    if (!p || !tt_mem_readable(p, sizeof(*p))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    MSGBOXPARAMSW_ w = *p;
-    std::u16string t, c, i;
-    w.lpszText = wide_or_id((const char *)w.lpszText, t);
-    w.lpszCaption = wide_or_id((const char *)w.lpszCaption, c);
-    w.lpszIcon = wide_or_id((const char *)w.lpszIcon, i);
-    return show_box(&w, 0);
-}
+static WINAPI int tt_MessageBoxIndirectW(const MSGBOXPARAMSW_ *p) { return show_box(p, 0, false); }
+static WINAPI int tt_MessageBoxIndirectA(const MSGBOXPARAMSW_ *p) { return show_box(p, 0, true); }
 static int box_w(HWND h, LPCWSTR text, LPCWSTR caption, UINT type, WORD lang, DWORD timeout)
 {
     MSGBOXPARAMSW_ p = { sizeof p, h, nullptr, text, caption, type, nullptr, 0, nullptr, lang };
-    return show_box(&p, timeout);
+    return show_box(&p, timeout, false);
 }
 static int box_a(HWND h, LPCSTR text, LPCSTR caption, UINT type, WORD lang, DWORD timeout)
 {
-    std::u16string t = wide(text), c = wide(caption);
-    return box_w(h, text ? (LPCWSTR)t.c_str() : nullptr, caption ? (LPCWSTR)c.c_str() : nullptr, type, lang, timeout);
+    MSGBOXPARAMSW_ p = { sizeof p, h, nullptr, (LPCWSTR)text, (LPCWSTR)caption, type, nullptr, 0, nullptr, lang };
+    return show_box(&p, timeout, true);
 }
 static WINAPI int tt_MessageBoxW(HWND h, LPCWSTR t, LPCWSTR c, UINT type) { return box_w(h, t, c, type, 0, 0); }
 static WINAPI int tt_MessageBoxA(HWND h, LPCSTR t, LPCSTR c, UINT type) { return box_a(h, t, c, type, 0, 0); }

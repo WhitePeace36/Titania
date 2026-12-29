@@ -22,6 +22,8 @@
  */
 #include "ui.h"
 #include "controls_ref.h"
+#include "util/unwind_undo.h"
+#include <new>
 #include <vector>
 
 using namespace tt_ui;
@@ -124,31 +126,32 @@ std::u16string text_of(tooltip *t, int i)
     UINT flags = t->tools[(size_t)i].flags;
     LPARAM lparam = t->tools[(size_t)i].lparam;
     bool uni = t->tools[(size_t)i].unicode_notify;
-    std::u16string s;
     if (uni) {
         NMTTDISPINFOW_ di = {};
         di.hdr.hwndFrom = t->hwnd; di.hdr.idFrom = tid; di.hdr.code = (UINT)TTN_GETDISPINFOW;
         di.lpszText = di.szText; di.hinst = hinst; di.uFlags = flags; di.lParam = lparam;
         send(th, 0x004E, tid, (LPARAM)&di);
         if (t->dead) return {};
+        std::u16string s;
         if (is_res(di.lpszText)) s = load_res(di.hinst, (UINT)(ULONG_PTR)di.lpszText);
         else if (di.lpszText && di.lpszText != LPSTR_TEXTCALLBACK_) s = text_in(di.lpszText, false);
         if (di.uFlags & TTF_DI_SETITEM) {
             int idx = find_tool(t, th, tid);
             if (idx >= 0) { t->tools[(size_t)idx].res = nullptr; t->tools[(size_t)idx].text = s; }
         }
-    } else {
-        NMTTDISPINFOA_ di = {};
-        di.hdr.hwndFrom = t->hwnd; di.hdr.idFrom = tid; di.hdr.code = (UINT)TTN_GETDISPINFOA;
-        di.lpszText = di.szText; di.hinst = hinst; di.uFlags = flags; di.lParam = lparam;
-        send(th, 0x004E, tid, (LPARAM)&di);
-        if (t->dead) return {};
-        if (is_res(di.lpszText)) s = load_res(di.hinst, (UINT)(ULONG_PTR)di.lpszText);
-        else if (di.lpszText && di.lpszText != LPSTR_TEXTCALLBACK_) s = text_in(di.lpszText, true);
-        if (di.uFlags & TTF_DI_SETITEM) {
-            int idx = find_tool(t, th, tid);
-            if (idx >= 0) { t->tools[(size_t)idx].res = nullptr; t->tools[(size_t)idx].text = s; }
-        }
+        return s;
+    }
+    NMTTDISPINFOA_ di = {};
+    di.hdr.hwndFrom = t->hwnd; di.hdr.idFrom = tid; di.hdr.code = (UINT)TTN_GETDISPINFOA;
+    di.lpszText = di.szText; di.hinst = hinst; di.uFlags = flags; di.lParam = lparam;
+    send(th, 0x004E, tid, (LPARAM)&di);
+    if (t->dead) return {};
+    std::u16string s;
+    if (is_res(di.lpszText)) s = load_res(di.hinst, (UINT)(ULONG_PTR)di.lpszText);
+    else if (di.lpszText && di.lpszText != LPSTR_TEXTCALLBACK_) s = text_in(di.lpszText, true);
+    if (di.uFlags & TTF_DI_SETITEM) {
+        int idx = find_tool(t, th, tid);
+        if (idx >= 0) { t->tools[(size_t)idx].res = nullptr; t->tools[(size_t)idx].text = s; }
     }
     return s;
 }
@@ -221,13 +224,25 @@ void hide(tooltip *t)
     set_window_pos(t->hwnd, nullptr, 0, 0, 0, 0, 0x0080 | 0x0001 | 0x0002 | 0x0004 | 0x0010 /* SWP_HIDEWINDOW | NOSIZE | NOMOVE | NOZORDER | NOACTIVATE */);
 }
 
+struct BoxU16 {
+    std::u16string *s;
+    tt::UnwindUndo u;
+    __attribute__((always_inline)) explicit BoxU16(std::u16string &&v)
+        : s(new (std::nothrow) std::u16string(std::move(v))),
+          u(s, [](void *p) { delete static_cast<std::u16string *>(p); }) {}
+    __attribute__((always_inline)) ~BoxU16() { reset(); }
+    __attribute__((always_inline)) void reset() { if (s) { u.end(); delete s; s = nullptr; } }
+    BoxU16(const BoxU16 &) = delete;
+    BoxU16 &operator=(const BoxU16 &) = delete;
+};
+
 void show(tooltip *t, int i, bool track)
 {
     if (i < 0 || i >= (int)t->tools.size()) return;
     HWND th = t->tools[(size_t)i].hwnd;
     UINT_PTR tid = t->tools[(size_t)i].id;
-    std::u16string s = text_of(t, i);
-    if (t->dead || s.empty()) return;
+    BoxU16 sp(text_of(t, i));
+    if (t->dead || !sp.s || sp.s->empty()) return;
     i = find_tool(t, th, tid);
     if (i < 0) return;
     if (t->shown && t->current != i) {
@@ -237,15 +252,16 @@ void show(tooltip *t, int i, bool track)
         if (i < 0) return;
     }
     bool was_shown = t->shown && (style_of(t->hwnd) & 0x10000000u /* WS_VISIBLE */) != 0;
-    bool text_changed = !was_shown || t->tip != s;
-    t->tip = s;
+    bool text_changed = !was_shown || t->tip != *sp.s;
+    t->tip = *sp.s;
     t->current = i;
     UINT xflags = t->tools[(size_t)i].flags;
     HWND xhwnd = t->tools[(size_t)i].hwnd;
     UINT_PTR xid = t->tools[(size_t)i].id;
     HWND bind_hwnd = xhwnd ? xhwnd : ((xflags & TTF_IDISHWND) ? (HWND)xid : nullptr);
     tt_user_bind_popup_parent(t->hwnd, bind_hwnd);
-    SIZE sz = bubble_size(t, s);
+    SIZE sz = bubble_size(t, *sp.s);
+    sp.reset();
     UINT show_flag = was_shown ? 0u : 0x0040u /* SWP_SHOWWINDOW */;
     NMHDR_ nm = {}; nm.hwndFrom = t->hwnd; nm.idFrom = xid; nm.code = (UINT)TTN_SHOW;
     LRESULT placed = send(xhwnd, 0x004E, xid, (LPARAM)&nm);

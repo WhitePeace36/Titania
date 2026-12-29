@@ -901,7 +901,7 @@ GpStatus new_metafile(HANDLE emf, const MetafileHeader_ &hdr, UINT mtype, GpBitm
     if (!b->meta) { delete b; return OutOfMemory; }
     b->meta->emf = emf; b->meta->hdr = hdr; b->meta->mtype = mtype;
     b->meta->hdr.Type = mtype;
-    *out = b;
+    if (!tt_poke(out, b)) { b->meta->emf = nullptr; delete b; return InvalidParameter; }
     return Ok;
 }
 GpStatus from_emf(HANDLE emf, GpBitmap **out)
@@ -925,20 +925,23 @@ GpStatus from_wmf_bits(const BYTE *bits, UINT n, const WmfPlaceable_ *pl, GpBitm
     METAHEADER_ mh; memcpy(&mh, bits, sizeof mh);
     h.Size = mh.mtSize * 2; h.Version = mh.mtVersion;
     memset(&h.u, 0, sizeof h.u); h.u.Wmf = mh;
+    GpBitmap *b = nullptr;
     if (pl && pl->Inch > 0) {
         h.DpiX = h.DpiY = pl->Inch;
         h.X = pl->Left; h.Y = pl->Top; h.Width = pl->Right - pl->Left; h.Height = pl->Bottom - pl->Top;
         MetafileHeader_ px = h;
         px.Width = round_i(h.Width * 96.0 / pl->Inch); px.Height = round_i(h.Height * 96.0 / pl->Inch);
-        GpStatus st = new_metafile(emf, px, MetafileTypeWmfPlaceable, out);
+        GpStatus st = new_metafile(emf, px, MetafileTypeWmfPlaceable, &b);
         if (st != Ok) { gdi().DeleteEnhMetaFile(emf); return st; }
-        (*out)->meta->hdr = h; (*out)->meta->hdr.Type = MetafileTypeWmfPlaceable;
+        b->meta->hdr = h; b->meta->hdr.Type = MetafileTypeWmfPlaceable;
+        if (!tt_poke(out, b)) { delete b; return InvalidParameter; }
         return Ok;
     }
-    GpStatus st = new_metafile(emf, h, MetafileTypeWmf, out);
-    if (st != Ok) gdi().DeleteEnhMetaFile(emf);
-    else (*out)->raw = ImageFormatEMF;
-    return st;
+    GpStatus st = new_metafile(emf, h, MetafileTypeWmf, &b);
+    if (st != Ok) { gdi().DeleteEnhMetaFile(emf); return st; }
+    b->raw = ImageFormatEMF;
+    if (!tt_poke(out, b)) { delete b; return InvalidParameter; }
+    return Ok;
 }
 GpStatus from_bytes(const BYTE *p, size_t n, GpBitmap **out)
 {
@@ -1875,8 +1878,7 @@ bool gp_meta_bounds(const GpImage *img, GpRectF *r)
 static WINAPI GpStatus tt_GdipCreateMetafileFromEmf(HANDLE emf, BOOL del, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (GpBitmap *)nullptr)) return InvalidParameter;
     if (!emf) return InvalidParameter;
     HANDLE own = del ? emf : gdi().CopyEnhMetaFileW(emf, nullptr);
     if (!own) return GenericError;
@@ -1887,23 +1889,33 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromEmf(HANDLE emf, BOOL del, GpBitm
 static WINAPI GpStatus tt_GdipCreateMetafileFromWmf(HANDLE wmf, BOOL del, const WmfPlaceable_ *pl, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (GpBitmap *)nullptr)) return InvalidParameter;
+    WmfPlaceable_ pl_snap;
+    const WmfPlaceable_ *pl_use = nullptr;
+    if (pl) {
+        if (!tt_peek_copy(&pl_snap, pl, sizeof(pl_snap))) return InvalidParameter;
+        pl_use = &pl_snap;
+    }
     if (!wmf) return InvalidParameter;
     UINT n = gdi().GetMetaFileBitsEx(wmf, 0, nullptr);
     if (!n) return GenericError;
     HeapBytes v(n);
     if (!v.p) return OutOfMemory;
     gdi().GetMetaFileBitsEx(wmf, n, v.p);
-    GpStatus st = from_wmf_bits(v.p, n, pl, out);
+    GpStatus st = from_wmf_bits(v.p, n, pl_use, out);
     if (st == Ok && del) gdi().DeleteMetaFile(wmf);
     return st;
 }
 static WINAPI GpStatus tt_GdipCreateMetafileFromWmfFile(const WCHAR *file, const WmfPlaceable_ *pl, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (GpBitmap *)nullptr)) return InvalidParameter;
+    WmfPlaceable_ pl_snap;
+    const WmfPlaceable_ *pl_use = nullptr;
+    if (pl) {
+        if (!tt_peek_copy(&pl_snap, pl, sizeof(pl_snap))) return InvalidParameter;
+        pl_use = &pl_snap;
+    }
     if (!file) return InvalidParameter;
     wic_buf v;
     if (GpStatus st = read_file(file, v)) return st;
@@ -1911,9 +1923,9 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromWmfFile(const WCHAR *file, const
         return from_bytes(v.p, v.n, out);
     if (v.n >= 22 && v.p[0] == 0xd7 && v.p[1] == 0xcd && v.p[2] == 0xc6 && v.p[3] == 0x9a) {
         WmfPlaceable_ fpl; memcpy(&fpl, v.p, sizeof fpl);
-        return from_wmf_bits(v.p + 22, (UINT)(v.n - 22), pl ? pl : &fpl, out);
+        return from_wmf_bits(v.p + 22, (UINT)(v.n - 22), pl_use ? pl_use : &fpl, out);
     }
-    return from_wmf_bits(v.p, (UINT)v.n, pl, out);
+    return from_wmf_bits(v.p, (UINT)v.n, pl_use, out);
 }
 static WINAPI GpStatus tt_GdipCreateMetafileFromFile(const WCHAR *file, GpBitmap **out)
 {
@@ -2171,7 +2183,9 @@ static WINAPI UINT tt_GdipEmfToWmfBits(HANDLE emf, UINT size, BYTE *out, INT map
 static GpStatus convert(GpImage *img, INT *failed, INT type, const WCHAR *desc, GpBitmap **out)
 {
     GpMeta *m = meta_of(img);
-    if (!m || !out || type < EmfTypeEmfOnly || type > EmfTypeEmfPlusDual) return InvalidParameter;
+    if (!m || !out || !tt_mem_writable(out, sizeof(*out)) ||
+        (failed && !tt_mem_writable(failed, sizeof(*failed))) ||
+        type < EmfTypeEmfOnly || type > EmfTypeEmfPlusDual) return InvalidParameter;
     if (m->hdr.Type == MetafileTypeEmfPlusOnly || m->hdr.Type == MetafileTypeEmfPlusDual) return InvalidParameter;
     const Gdi &gd = gdi();
     if (!m->emf) {
@@ -2185,15 +2199,17 @@ static GpStatus convert(GpImage *img, INT *failed, INT type, const WCHAR *desc, 
         gd.DeleteDC(ref);
         if (st != Ok) return st;
         gp_meta_end_recording(nb);
-        if (failed) *failed = FALSE;
-        *out = nb;
+        if (failed && !tt_poke(failed, (INT)FALSE)) { delete nb; return InvalidParameter; }
+        if (!tt_poke(out, nb)) { delete nb; return InvalidParameter; }
         return Ok;
     }
     HANDLE c = gd.CopyEnhMetaFileW(m->emf, nullptr);
     if (!c) return OutOfMemory;
-    GpStatus st = from_emf(c, out);
+    GpBitmap *nb = nullptr;
+    GpStatus st = from_emf(c, &nb);
     if (st != Ok) { gd.DeleteEnhMetaFile(c); return st; }
-    if (failed) *failed = (type != EmfTypeEmfOnly);
+    if (failed && !tt_poke(failed, (INT)(type != EmfTypeEmfOnly))) { delete nb; return InvalidParameter; }
+    if (!tt_poke(out, nb)) { delete nb; return InvalidParameter; }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipConvertToEmfPlus(const GpGraphics *g, GpImage *img, INT *failed, INT type, const WCHAR *desc, GpBitmap **out)
@@ -2203,12 +2219,14 @@ static WINAPI GpStatus tt_GdipConvertToEmfPlus(const GpGraphics *g, GpImage *img
 }
 static WINAPI GpStatus tt_GdipConvertToEmfPlusToFile(const GpGraphics *g, GpImage *img, INT *failed, const WCHAR *file, INT type, const WCHAR *desc, GpBitmap **out)
 {
-    if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE) || !file || !out) return InvalidParameter;
-    GpStatus st = convert(img, failed, type, desc, out);
+    if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE) || !file || !out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    GpBitmap *res = nullptr;
+    GpStatus st = convert(img, failed, type, desc, &res);
     if (st != Ok) return st;
-    HANDLE f = gdi().CopyEnhMetaFileW((*out)->meta->emf, file);
-    if (!f) { delete *out; *out = nullptr; return Win32Error; }
+    HANDLE f = gdi().CopyEnhMetaFileW(res->meta->emf, file);
+    if (!f) { delete res; return Win32Error; }
     gdi().DeleteEnhMetaFile(f);
+    if (!tt_poke(out, res)) { delete res; return InvalidParameter; }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipConvertToEmfPlusToStream(const GpGraphics *g, GpImage *img, INT *failed, IStream_ *s, INT type, const WCHAR *desc, GpBitmap **out)

@@ -1155,13 +1155,28 @@ static WINAPI BOOL tt_GetAltTabInfoW(HWND hwnd, int iItem, ALTTABINFO_ *pati, LP
 
 static WINAPI BOOL tt_GetAltTabInfoA(HWND hwnd, int iItem, ALTTABINFO_ *pati, LPSTR pszItemText, UINT cchItemText)
 {
-    WCHAR wbuf[260] = {};
-    BOOL ok = tt_GetAltTabInfoW(hwnd, iItem, pati, pszItemText ? wbuf : nullptr, pszItemText ? 260u : 0u);
-    if (ok && pszItemText && cchItemText > 0) {
-        int cch = cchItemText > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)cchItemText;
-        copy_astr_trunc(pszItemText, cch, u16_to_acp(std::u16string((const char16_t *)wbuf)));
+    if (!pszItemText || cchItemText == 0)
+        return tt_GetAltTabInfoW(hwnd, iItem, pati, nullptr, 0);
+    size_t want = cchItemText > 0x7FFFFFFFu ? 0x7FFFFFFFu : (size_t)cchItemText;
+    WCHAR sbuf[260] = {};
+    size_t cap = std::min<size_t>(want, 260u);
+    BOOL ok = tt_GetAltTabInfoW(hwnd, iItem, pati, sbuf, (UINT)cap);
+    if (!ok) return FALSE;
+    const WCHAR *wsrc = sbuf;
+    std::vector<WCHAR> wbuf;
+    while (cap < want && cap >= 2 && wsrc[cap - 2] != 0) {
+        size_t next_cap = cap <= want / 2 ? cap * 2 : want;
+        if (!tt::try_vec_grow(wbuf, next_cap)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        wbuf.assign(next_cap, 0);
+        cap = next_cap;
+        if (!tt_GetAltTabInfoW(hwnd, iItem, pati, wbuf.data(), (UINT)cap)) return FALSE;
+        wsrc = wbuf.data();
     }
-    return ok;
+    copy_astr_trunc(pszItemText, (int)want, u16_to_acp(std::u16string((const char16_t *)wsrc)));
+    return TRUE;
 }
 
 static WINAPI UINT tt_GetKBCodePage(void)

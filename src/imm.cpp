@@ -225,8 +225,7 @@ std::unordered_set<DWORD> registered_ime_hkls;  /* explicitly registered IME HKL
 std::unordered_map<DWORD, installed_ime> installed_imes;
 std::vector<reg_word> registered_words;
 std::unordered_map<DWORD, ime_wnd_state> ime_windows;   /* ImmGetDefaultIMEWnd + UI child per thread */
-std::list<DWORD> active_ime_layouts_lru;
-std::unordered_map<DWORD, std::pair<void *, std::list<DWORD>::iterator>> active_ime_layouts; /* ImmActivateLayout per thread */
+std::unordered_map<DWORD, void *> active_ime_layouts; /* ImmActivateLayout per thread */
 DWORD g_ctf_toolbar_state = 0;
 HWND ti_wanted_top = nullptr;   /* toplevel HWND currently requesting Wayland text-input-v3 (under imm_lock) */
 HWND xembed_ime_hwnd = nullptr; /* last foreign xembed child that sent enable state (under imm_lock) */
@@ -249,26 +248,11 @@ static inline void imm_sync_hwnd_state_locked()
 }
 static inline void active_ime_layout_put_locked(DWORD tid, void *hkl)
 {
-    auto it = active_ime_layouts.find(tid);
-    if (it != active_ime_layouts.end()) {
-        it->second.first = hkl;
-        active_ime_layouts_lru.splice(active_ime_layouts_lru.end(), active_ime_layouts_lru, it->second.second);
-        return;
-    }
-    if (active_ime_layouts.size() >= 4096 && !active_ime_layouts_lru.empty()) {
-        active_ime_layouts.erase(active_ime_layouts_lru.front());
-        active_ime_layouts_lru.pop_front();
-    }
-    active_ime_layouts_lru.push_back(tid);
-    active_ime_layouts.emplace(tid, std::make_pair(hkl, std::prev(active_ime_layouts_lru.end())));
+    active_ime_layouts[tid] = hkl;
 }
 static inline void active_ime_layout_erase_locked(DWORD tid)
 {
-    auto it = active_ime_layouts.find(tid);
-    if (it != active_ime_layouts.end()) {
-        active_ime_layouts_lru.erase(it->second.second);
-        active_ime_layouts.erase(it);
-    }
+    active_ime_layouts.erase(tid);
 }
 static inline void console_ime_erase_locked(HWND h)
 {
@@ -1270,9 +1254,16 @@ LRESULT tt_imm_def_window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, bool unic
         if (himc) {
             auto gcs = api<LONG (WINAPI *)(void *, DWORD, void *, DWORD)>("imm32", "ImmGetCompositionStringW");
             LONG n = gcs(himc, GCS_RESULTSTR, nullptr, 0);
-            std::vector<WCHAR> buf((size_t)(n > 0 ? n / 2 : 0) + 1);
-            if (n > 0) gcs(himc, GCS_RESULTSTR, buf.data(), (DWORD)n);
-            for (LONG i = 0; i < n / 2; i++) send(h, WM_IME_CHAR, buf[(size_t)i], 1);
+            if (n > 0) {
+                size_t cnt = (size_t)(n / 2);
+                tt::BoxVec<WCHAR> bv;
+                if (bv.v && tt::try_vec_grow(*bv.v, cnt + 1)) {
+                    bv.v->resize(cnt + 1);
+                    LONG got = gcs(himc, GCS_RESULTSTR, bv.v->data(), (DWORD)n);
+                    LONG chars = got > 0 ? std::min<LONG>(got / 2, (LONG)cnt) : 0;
+                    for (LONG i = 0; i < chars; i++) send(h, WM_IME_CHAR, (*bv.v)[(size_t)i], 1);
+                }
+            }
         }
     }
     switch (msg) {
@@ -2290,22 +2281,25 @@ struct ime_mod_guard {
 
     static void detach_ui_windows_for_hkl(DWORD kl_target)
     {
-        std::vector<std::pair<DWORD, HWND>> stale_uis;
+        tt::BoxVec<std::pair<DWORD, HWND>> stale_uis;
+        if (!stale_uis.v) return;
         {
             tt::ScopedLock l(imm_lock);
             for (auto &kv : ime_windows) {
                 if (kv.second.ui_hkl == kl_target && kv.second.ui_wnd) {
-                    stale_uis.push_back({ kv.first, kv.second.ui_wnd });
-                    kv.second.ui_wnd = nullptr;
-                    kv.second.ui_hkl = 0;
+                    if (tt::try_vec_grow(*stale_uis.v, stale_uis.v->size() + 1)) {
+                        stale_uis.v->push_back({ kv.first, kv.second.ui_wnd });
+                        kv.second.ui_wnd = nullptr;
+                        kv.second.ui_hkl = 0;
+                    }
                 }
             }
         }
-        if (stale_uis.empty()) return;
+        if (stale_uis.v->empty()) return;
         DWORD cur_tid = current_tid();
         auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow");
         auto pm = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW");
-        for (auto &[wtid, ui] : stale_uis) {
+        for (auto &[wtid, ui] : *stale_uis.v) {
             if (!tt_window_get(ui)) continue;
             if (wtid == cur_tid) { if (dw) dw(ui); }
             else if (pm) pm(ui, 0x0010 /* WM_CLOSE */, 0, 0);
@@ -2338,32 +2332,37 @@ struct ime_mod_guard {
     {
         drain_deferred_imm();
         kl = (DWORD)(uintptr_t)hkl;
-        std::u16string path;
-        {
-            tt::ScopedLock l(imm_lock);
-            auto it = installed_imes.find(kl);
-            if (it == installed_imes.end() || it->second.erase_on_unload) return false;
-            if (it->second.mod) {
-                mod = it->second.mod;
-                info = it->second.info;
-                if (pin) it->second.pinned = true;
-                it->second.unload_pending = false;
-                it->second.deferred_cleanup = false;
-                it->second.in_use++;
-                active = true;
-                undo.held((void *)(uintptr_t)kl);
-                return true;
-            }
-            path = it->second.path;
-        }
         auto llw = api<HINSTANCE (WINAPI *)(LPCWSTR)>("kernel32", "LoadLibraryW");
         auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
         auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
-        if (!llw || !gpa) return false;
-        tt::UnwindUndo mod_undo(nullptr, free_mod_unwind, /*at_end=*/false);
-        HINSTANCE m = llw((LPCWSTR)path.c_str());
+        HINSTANCE m = nullptr;
+        {
+            tt::BoxVec<WCHAR> path_buf;
+            if (!path_buf.v) return false;
+            {
+                tt::ScopedLock l(imm_lock);
+                auto it = installed_imes.find(kl);
+                if (it == installed_imes.end() || it->second.erase_on_unload) return false;
+                if (it->second.mod) {
+                    mod = it->second.mod;
+                    info = it->second.info;
+                    if (pin) it->second.pinned = true;
+                    it->second.unload_pending = false;
+                    it->second.deferred_cleanup = false;
+                    it->second.in_use++;
+                    active = true;
+                    undo.held((void *)(uintptr_t)kl);
+                    return true;
+                }
+                if (!llw || !gpa) return false;
+                if (!tt::try_vec_grow(*path_buf.v, it->second.path.size() + 1)) return false;
+                path_buf.v->assign(it->second.path.begin(), it->second.path.end());
+                path_buf.v->push_back(0);
+            }
+            m = llw(path_buf.v->data());
+        }
         if (!m) return false;
-        mod_undo.held(m);
+        tt::UnwindUndo mod_undo(m, free_mod_unwind, /*at_end=*/false);
         IMEINFO_ ii = {};
         WCHAR uic[64] = {};
         auto inquire = (BOOL (WINAPI *)(IMEINFO_ *, WCHAR *, DWORD))gpa(m, "ImeInquire");
@@ -2787,10 +2786,15 @@ static UINT copy_u16_to_acp_buf(const WCHAR *w, size_t wlen, char *buf, UINT n)
 
 static WINAPI UINT tt_ImmGetIMEFileNameA(void *hkl, char *buf, UINT n)
 {
-    WCHAR wbuf[260];
-    UINT wlen = tt_ImmGetIMEFileNameW(hkl, wbuf, 260);
-    if (!wlen) { if (buf && n && tt_mem_writable(buf, 1)) buf[0] = 0; return 0; }
-    return copy_u16_to_acp_buf(wbuf, wlen, buf, n);
+    DWORD kl = (DWORD)(uintptr_t)hkl;
+    std::u16string name;
+    {
+        tt::ScopedLock l(imm_lock);
+        auto it = installed_imes.find(kl);
+        if (it != installed_imes.end()) name = it->second.filename;
+    }
+    if (name.empty()) { if (buf && n && tt_mem_writable(buf, 1)) buf[0] = 0; return 0; }
+    return copy_u16_to_acp_buf((const WCHAR *)name.data(), name.size(), buf, n);
 }
 static WINAPI DWORD tt_ImmGetProperty(void *hkl, DWORD index)
 {
@@ -3743,7 +3747,7 @@ static DWORD get_ime_menu_items_impl(void *himc, DWORD dwFlags, DWORD dwType, vo
         if (c->selected_hkl) hkl = (void *)(intptr_t)(int32_t)c->selected_hkl;
         else {
             auto it = active_ime_layouts.find(c->tid);
-            if (it != active_ime_layouts.end()) hkl = it->second.first;
+            if (it != active_ime_layouts.end()) hkl = it->second;
         }
     }
     if (hkl && real_ime(hkl)) {
@@ -5420,7 +5424,7 @@ static WINAPI BOOL tt_ImmCallImeConsoleIME(HWND hWnd, UINT msg, WPARAM wParam, L
             {
                 tt::ScopedLock l(imm_lock);
                 auto it = active_ime_layouts.find(current_tid());
-                if (it != active_ime_layouts.end()) hkl = it->second.first;
+                if (it != active_ime_layouts.end()) hkl = it->second;
             }
             if (hkl && tt_ImmProcessKey(hWnd, hkl, vk, (DWORD)lParam, 0)) {
                 if (puVKey) *puVKey = 0xE5u /* VK_PROCESSKEY */;

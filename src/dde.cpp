@@ -1458,14 +1458,18 @@ static void raw_init_unwind(void *p)
 {
     auto *u = (RawInitUndo *)p;
     if (!u) return;
-    if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW"))
-        swl(u->cli, -21 /* GWLP_USERDATA */, 0);
+    if (u->cli) {
+        if (auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW"))
+            swl(u->cli, -21 /* GWLP_USERDATA */, 0);
+    }
     if (auto gda = (WORD (WINAPI *)(WORD))tt_builtin_lookup("kernel32", "GlobalDeleteAtom")) {
         if (u->aSvc) gda(u->aSvc);
         if (u->aTop) gda(u->aTop);
     }
-    if (auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow"))
-        dw(u->cli);
+    if (u->cli) {
+        if (auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow"))
+            dw(u->cli);
+    }
     delete u;
 }
 
@@ -1492,14 +1496,6 @@ static void raw_tx_unwind(void *p)
 
 static HANDLE establish_raw_conv(DWORD client_inst_id, HANDLE hszService, HANDLE hszTopic, const CONVCONTEXT_ &cc)
 {
-    std::u16string svc, top;
-    bool cli_unicode = (cc.iCodePage == (int)CP_WINUNICODE_);
-    pthread_mutex_lock(&dde_lock);
-    if (DdeInstance *in = find_inst_locked(client_inst_id)) cli_unicode = in->unicode;
-    if (DdeString *s = find_hsz_locked(hszService)) svc = s->text;
-    if (DdeString *t = find_hsz_locked(hszTopic)) top = t->text;
-    pthread_mutex_unlock(&dde_lock);
-
     typedef WORD (WINAPI *gaa_t)(const WCHAR *);
     typedef WORD (WINAPI *gda_t)(WORD);
     typedef HWND (WINAPI *cww_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
@@ -1516,25 +1512,40 @@ static HANDLE establish_raw_conv(DWORD client_inst_id, HANDLE hszService, HANDLE
     auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
     if (!gaa || !gda || !cww || !cwa || !swl || !sm || !dw) return nullptr;
 
-    pthread_once(&raw_dde_cls_once, register_raw_dde_cls);
-    HWND cli = cli_unicode
-        ? cww(0, (const WCHAR *)u"TitaniaDdeClientW", (const WCHAR *)u"", 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr)
-        : cwa(0, "TitaniaDdeClientA", "", 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
-    if (!cli) return nullptr;
+    WORD aSvc = 0, aTop = 0;
+    bool cli_unicode = (cc.iCodePage == (int)CP_WINUNICODE_);
+    {
+        std::u16string svc, top;
+        pthread_mutex_lock(&dde_lock);
+        if (DdeInstance *in = find_inst_locked(client_inst_id)) cli_unicode = in->unicode;
+        if (DdeString *s = find_hsz_locked(hszService)) svc = s->text;
+        if (DdeString *t = find_hsz_locked(hszTopic)) top = t->text;
+        pthread_mutex_unlock(&dde_lock);
+        if (!svc.empty()) aSvc = gaa(reinterpret_cast<const WCHAR *>(svc.c_str()));
+        if (!top.empty()) aTop = gaa(reinterpret_cast<const WCHAR *>(top.c_str()));
+    }
 
-    WORD aSvc = svc.empty() ? 0 : gaa(reinterpret_cast<const WCHAR *>(svc.c_str()));
-    WORD aTop = top.empty() ? 0 : gaa(reinterpret_cast<const WCHAR *>(top.c_str()));
-
-    RawInitUndo *iu = new (std::nothrow) RawInitUndo{ cli, aSvc, aTop, {} };
+    RawInitUndo *iu = new (std::nothrow) RawInitUndo{ nullptr, aSvc, aTop, {} };
     if (!iu) {
         if (aSvc) gda(aSvc);
         if (aTop) gda(aTop);
-        dw(cli);
         return nullptr;
     }
-    iu->st.initiating = true;
+
+    pthread_once(&raw_dde_cls_once, register_raw_dde_cls);
+    HWND cli = nullptr;
     {
         tt::UnwindUndo init_undo(iu, raw_init_unwind);
+        cli = cli_unicode
+            ? cww(0, (const WCHAR *)u"TitaniaDdeClientW", (const WCHAR *)u"", 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr)
+            : cwa(0, "TitaniaDdeClientA", "", 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+        if (!cli) {
+            init_undo.end();
+            raw_init_unwind(iu);
+            return nullptr;
+        }
+        iu->cli = cli;
+        iu->st.initiating = true;
         swl(cli, -21 /* GWLP_USERDATA */, (LONG_PTR)&iu->st);
         LPARAM lp = (LPARAM)(DWORD)(((DWORD)aTop << 16) | (WORD)aSvc);
         sm((HWND)(LONG_PTR)0xFFFF /* HWND_BROADCAST */, 0x03E0 /* WM_DDE_INITIATE */, (WPARAM)cli, lp);

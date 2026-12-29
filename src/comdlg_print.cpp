@@ -318,9 +318,14 @@ INT_PTR run_dialog_raw(HWND owner, const void *tmpl, INT_PTR (WINAPI *proc)(HWND
     UI("user32", DialogBoxIndirectParamA, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
     return DialogBoxIndirectParamA_(nullptr, tmpl, owner, (void *)proc, (LPARAM)state);
 }
-INT_PTR run_dialog(HWND owner, const tpl &t, INT_PTR (WINAPI *proc)(HWND, UINT, WPARAM, LPARAM), void *state, bool wide = true)
+INT_PTR run_dialog_owned(HWND owner, tpl *t, INT_PTR (WINAPI *proc)(HWND, UINT, WPARAM, LPARAM), void *state, bool wide = true)
 {
-    return run_dialog_raw(owner, t.t.data(), proc, state, wide);
+    if (!t) return -1;
+    tt::UnwindUndo t_undo(t, [](void *p) { delete static_cast<tpl *>(p); });
+    INT_PTR r = run_dialog_raw(owner, t->t.data(), proc, state, wide);
+    t_undo.end();
+    delete t;
+    return r;
 }
 struct GlbUnlock {
     HANDLE h;
@@ -447,24 +452,28 @@ TT_IMAGE_PROCS("comdlg32", dlgproc_props, (void *)props_proc)
 
 int tt_printer_properties_dialog(HWND owner, tt_devmodew *dm)
 {
-    tt_wstr title = tt_wstr(dm->dmDeviceName) + wstr_of(u" Document Properties");
-    std::u16string t16((const char16_t *)title.c_str());
-    tpl t(t16.c_str(), 230, 96);
-    t.item(GROUPBOX, 6, 4, 140, 34, 0xFFFF, C_BUTTON, u"Paper");
-    t.item(0, 12, 20, 24, 8, 0xFFFF, C_STATIC, u"Si&ze:");
-    t.item(DROPLIST | TAB, 38, 18, 102, 120, cmb2, C_COMBO, u"");
-    t.item(GROUPBOX, 152, 4, 72, 34, 0xFFFF, C_BUTTON, u"Orientation");
-    t.item(RADIO | TAB | GROUP, 158, 14, 62, 10, rad1, C_BUTTON, u"P&ortrait");
-    t.item(RADIO, 158, 25, 62, 10, rad2, C_BUTTON, u"L&andscape");
-    t.item(CHECK | TAB | GROUP, 8, 46, 100, 10, chx1, C_BUTTON, u"&Color");
-    t.item(DEFPUSH | TAB | GROUP, 116, 76, 50, 14, IDOK_, C_BUTTON, u"OK");
-    t.item(TAB, 174, 76, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
+    tpl *t = nullptr;
+    {
+        tt_wstr title = tt_wstr(dm->dmDeviceName) + wstr_of(u" Document Properties");
+        std::u16string t16((const char16_t *)title.c_str());
+        t = new (std::nothrow) tpl(t16.c_str(), 230, 96);
+    }
+    if (!t) return IDCANCEL_;
+    t->item(GROUPBOX, 6, 4, 140, 34, 0xFFFF, C_BUTTON, u"Paper");
+    t->item(0, 12, 20, 24, 8, 0xFFFF, C_STATIC, u"Si&ze:");
+    t->item(DROPLIST | TAB, 38, 18, 102, 120, cmb2, C_COMBO, u"");
+    t->item(GROUPBOX, 152, 4, 72, 34, 0xFFFF, C_BUTTON, u"Orientation");
+    t->item(RADIO | TAB | GROUP, 158, 14, 62, 10, rad1, C_BUTTON, u"P&ortrait");
+    t->item(RADIO, 158, 25, 62, 10, rad2, C_BUTTON, u"L&andscape");
+    t->item(CHECK | TAB | GROUP, 8, 46, 100, 10, chx1, C_BUTTON, u"&Color");
+    t->item(DEFPUSH | TAB | GROUP, 116, 76, 50, 14, IDOK_, C_BUTTON, u"OK");
+    t->item(TAB, 174, 76, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
     props_state *s = new (std::nothrow) props_state();
-    if (!s) return IDCANCEL_;
+    if (!s) { delete t; return IDCANCEL_; }
     tt::UnwindUndo s_undo(s, ctl_drop_user<props_state>);
     UserPin<props_state> own{ s, &s_undo };
     s->dm = *dm;
-    INT_PTR r = run_dialog(owner, t, props_proc, s);
+    INT_PTR r = run_dialog_owned(owner, t, props_proc, s);
     if (r == IDOK_) *dm = s->dm;
     return r == IDOK_ ? IDOK_ : IDCANCEL_;
 }
@@ -665,35 +674,36 @@ INT_PTR WINAPI print_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
 }
 /* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
 TT_IMAGE_PROCS("comdlg32", dlgproc_print, (void *)print_proc)
-tpl print_template(bool ex)
+tpl *print_template(bool ex)
 {
-    tpl t(u"Print", 280, 186);
-    t.item(GROUPBOX, 8, 4, 264, 88, 0xFFFF, C_BUTTON, u"Printer");
-    t.item(0, 16, 20, 36, 8, 0xFFFF, C_STATIC, u"&Name:");
-    t.item(DROPLIST | TAB | GROUP, 52, 18, 152, 152, cmb4, C_COMBO, u"");
-    t.item(TAB, 212, 17, 56, 14, psh2, C_BUTTON, u"P&roperties...");
-    t.item(0, 16, 38, 36, 8, 0xFFFF, C_STATIC, u"Status:"); t.item(0x80, 60, 38, 140, 8, stc12, C_STATIC, u"");
-    t.item(0, 16, 50, 36, 8, 0xFFFF, C_STATIC, u"Type:"); t.item(0x80, 60, 50, 140, 8, stc11, C_STATIC, u"");
-    t.item(0, 16, 62, 36, 8, 0xFFFF, C_STATIC, u"Where:"); t.item(0x80, 60, 62, 140, 8, stc14, C_STATIC, u"");
-    t.item(0, 16, 74, 36, 8, 0xFFFF, C_STATIC, u"Comment:"); t.item(0x80, 60, 74, 140, 8, stc13, C_STATIC, u"");
-    t.item(CHECK | TAB, 208, 74, 60, 10, chx1, C_BUTTON, u"Print to fi&le");
-    t.item(GROUPBOX, 8, 96, 152, 66, 0xFFFF, C_BUTTON, u"Page range");
-    t.item(RADIO | TAB | GROUP, 16, 108, 60, 10, rad1, C_BUTTON, u"&All");
-    t.item(RADIO, 16, 120, 60, 10, rad4, C_BUTTON, u"Curr&ent page");
-    t.item(RADIO, 16, 132, 38, 10, rad3, C_BUTTON, u"Pa&ges:");
-    if (ex) t.item(EDIT | TAB, 56, 131, 96, 12, edt1, C_EDIT, u"");
+    tpl *t = new (std::nothrow) tpl(u"Print", 280, 186);
+    if (!t) return nullptr;
+    t->item(GROUPBOX, 8, 4, 264, 88, 0xFFFF, C_BUTTON, u"Printer");
+    t->item(0, 16, 20, 36, 8, 0xFFFF, C_STATIC, u"&Name:");
+    t->item(DROPLIST | TAB | GROUP, 52, 18, 152, 152, cmb4, C_COMBO, u"");
+    t->item(TAB, 212, 17, 56, 14, psh2, C_BUTTON, u"P&roperties...");
+    t->item(0, 16, 38, 36, 8, 0xFFFF, C_STATIC, u"Status:"); t->item(0x80, 60, 38, 140, 8, stc12, C_STATIC, u"");
+    t->item(0, 16, 50, 36, 8, 0xFFFF, C_STATIC, u"Type:"); t->item(0x80, 60, 50, 140, 8, stc11, C_STATIC, u"");
+    t->item(0, 16, 62, 36, 8, 0xFFFF, C_STATIC, u"Where:"); t->item(0x80, 60, 62, 140, 8, stc14, C_STATIC, u"");
+    t->item(0, 16, 74, 36, 8, 0xFFFF, C_STATIC, u"Comment:"); t->item(0x80, 60, 74, 140, 8, stc13, C_STATIC, u"");
+    t->item(CHECK | TAB, 208, 74, 60, 10, chx1, C_BUTTON, u"Print to fi&le");
+    t->item(GROUPBOX, 8, 96, 152, 66, 0xFFFF, C_BUTTON, u"Page range");
+    t->item(RADIO | TAB | GROUP, 16, 108, 60, 10, rad1, C_BUTTON, u"&All");
+    t->item(RADIO, 16, 120, 60, 10, rad4, C_BUTTON, u"Curr&ent page");
+    t->item(RADIO, 16, 132, 38, 10, rad3, C_BUTTON, u"Pa&ges:");
+    if (ex) t->item(EDIT | TAB, 56, 131, 96, 12, edt1, C_EDIT, u"");
     else {
-        t.item(EDIT | TAB, 56, 131, 30, 12, edt1, C_EDIT, u"");
-        t.item(0, 90, 133, 12, 8, 0xFFFF, C_STATIC, u"to");
-        t.item(EDIT | TAB, 104, 131, 30, 12, edt2, C_EDIT, u"");
+        t->item(EDIT | TAB, 56, 131, 30, 12, edt1, C_EDIT, u"");
+        t->item(0, 90, 133, 12, 8, 0xFFFF, C_STATIC, u"to");
+        t->item(EDIT | TAB, 104, 131, 30, 12, edt2, C_EDIT, u"");
     }
-    t.item(RADIO, 16, 146, 60, 10, rad2, C_BUTTON, u"&Selection");
-    t.item(GROUPBOX, 166, 96, 106, 66, 0xFFFF, C_BUTTON, u"Copies");
-    t.item(0, 174, 110, 60, 8, 0xFFFF, C_STATIC, u"Number of &copies:");
-    t.item(EDIT | TAB | GROUP | 0x2000 /* ES_NUMBER */, 236, 108, 28, 12, edt3, C_EDIT, u"");
-    t.item(CHECK | TAB, 174, 130, 60, 10, chx2, C_BUTTON, u"C&ollate");
-    t.item(DEFPUSH | TAB | GROUP, 164, 168, 50, 14, IDOK_, C_BUTTON, ex ? u"&Print" : u"OK");
-    t.item(TAB, 222, 168, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
+    t->item(RADIO, 16, 146, 60, 10, rad2, C_BUTTON, u"&Selection");
+    t->item(GROUPBOX, 166, 96, 106, 66, 0xFFFF, C_BUTTON, u"Copies");
+    t->item(0, 174, 110, 60, 8, 0xFFFF, C_STATIC, u"Number of &copies:");
+    t->item(EDIT | TAB | GROUP | 0x2000 /* ES_NUMBER */, 236, 108, 28, 12, edt3, C_EDIT, u"");
+    t->item(CHECK | TAB, 174, 130, 60, 10, chx2, C_BUTTON, u"C&ollate");
+    t->item(DEFPUSH | TAB | GROUP, 164, 168, 50, 14, IDOK_, C_BUTTON, ex ? u"&Print" : u"OK");
+    t->item(TAB, 222, 168, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
     return t;
 }
 
@@ -811,108 +821,40 @@ INT_PTR WINAPI setup_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
 }
 /* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
 TT_IMAGE_PROCS("comdlg32", dlgproc_setup, (void *)setup_proc)
-tpl setup_template(bool page, bool metric)
+tpl *setup_template(bool page, bool metric)
 {
-    tpl t(page ? u"Page Setup" : u"Print Setup", 280, page ? 170 : 118);
+    tpl *t = new (std::nothrow) tpl(page ? u"Page Setup" : u"Print Setup", 280, page ? 170 : 118);
+    if (!t) return nullptr;
     short y = 4;
-    t.item(GROUPBOX, 8, y, 264, 34, 0xFFFF, C_BUTTON, u"Printer");
-    t.item(0, 16, y + 16, 30, 8, 0xFFFF, C_STATIC, u"&Name:");
-    t.item(DROPLIST | TAB | GROUP, 48, y + 14, 156, 152, cmb1, C_COMBO, u"");
-    t.item(TAB, 212, y + 13, 54, 14, psh2, C_BUTTON, u"P&roperties...");
+    t->item(GROUPBOX, 8, y, 264, 34, 0xFFFF, C_BUTTON, u"Printer");
+    t->item(0, 16, y + 16, 30, 8, 0xFFFF, C_STATIC, u"&Name:");
+    t->item(DROPLIST | TAB | GROUP, 48, y + 14, 156, 152, cmb1, C_COMBO, u"");
+    t->item(TAB, 212, y + 13, 54, 14, psh2, C_BUTTON, u"P&roperties...");
     y += 40;
-    t.item(GROUPBOX, 8, y, 180, 36, 0xFFFF, C_BUTTON, u"Paper");
-    t.item(0, 16, y + 16, 24, 8, 0xFFFF, C_STATIC, u"Si&ze:");
-    t.item(DROPLIST | TAB | GROUP, 42, y + 14, 140, 120, cmb2, C_COMBO, u"");
-    t.item(GROUPBOX, 196, y, 76, 36, 0xFFFF, C_BUTTON, u"Orientation");
-    t.item(RADIO | TAB | GROUP, 204, y + 11, 64, 10, rad1, C_BUTTON, u"P&ortrait");
-    t.item(RADIO, 204, y + 23, 64, 10, rad2, C_BUTTON, u"L&andscape");
+    t->item(GROUPBOX, 8, y, 180, 36, 0xFFFF, C_BUTTON, u"Paper");
+    t->item(0, 16, y + 16, 24, 8, 0xFFFF, C_STATIC, u"Si&ze:");
+    t->item(DROPLIST | TAB | GROUP, 42, y + 14, 140, 120, cmb2, C_COMBO, u"");
+    t->item(GROUPBOX, 196, y, 76, 36, 0xFFFF, C_BUTTON, u"Orientation");
+    t->item(RADIO | TAB | GROUP, 204, y + 11, 64, 10, rad1, C_BUTTON, u"P&ortrait");
+    t->item(RADIO, 204, y + 23, 64, 10, rad2, C_BUTTON, u"L&andscape");
     y += 42;
     if (page) {
-        t.item(GROUPBOX, 8, y, 264, 46, 0xFFFF, C_BUTTON, metric ? u"Margins (millimetres)" : u"Margins (inches)");
-        t.item(0, 16, y + 14, 30, 8, 0xFFFF, C_STATIC, u"&Left:"); t.item(EDIT | TAB | GROUP, 50, y + 12, 40, 12, edt4, C_EDIT, u"");
-        t.item(0, 140, y + 14, 30, 8, 0xFFFF, C_STATIC, u"&Right:"); t.item(EDIT | TAB, 174, y + 12, 40, 12, edt6, C_EDIT, u"");
-        t.item(0, 16, y + 30, 30, 8, 0xFFFF, C_STATIC, u"&Top:"); t.item(EDIT | TAB, 50, y + 28, 40, 12, edt5, C_EDIT, u"");
-        t.item(0, 140, y + 30, 30, 8, 0xFFFF, C_STATIC, u"&Bottom:"); t.item(EDIT | TAB, 174, y + 28, 40, 12, edt7, C_EDIT, u"");
+        t->item(GROUPBOX, 8, y, 264, 46, 0xFFFF, C_BUTTON, metric ? u"Margins (millimetres)" : u"Margins (inches)");
+        t->item(0, 16, y + 14, 30, 8, 0xFFFF, C_STATIC, u"&Left:"); t->item(EDIT | TAB | GROUP, 50, y + 12, 40, 12, edt4, C_EDIT, u"");
+        t->item(0, 140, y + 14, 30, 8, 0xFFFF, C_STATIC, u"&Right:"); t->item(EDIT | TAB, 174, y + 12, 40, 12, edt6, C_EDIT, u"");
+        t->item(0, 16, y + 30, 30, 8, 0xFFFF, C_STATIC, u"&Top:"); t->item(EDIT | TAB, 50, y + 28, 40, 12, edt5, C_EDIT, u"");
+        t->item(0, 140, y + 30, 30, 8, 0xFFFF, C_STATIC, u"&Bottom:"); t->item(EDIT | TAB, 174, y + 28, 40, 12, edt7, C_EDIT, u"");
         y += 52;
     }
-    t.item(DEFPUSH | TAB | GROUP, 164, y + 4, 50, 14, IDOK_, C_BUTTON, u"OK");
-    t.item(TAB, 222, y + 4, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
+    t->item(DEFPUSH | TAB | GROUP, 164, y + 4, 50, 14, IDOK_, C_BUTTON, u"OK");
+    t->item(TAB, 222, y + 4, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
     return t;
 }
 
 /* ================================================================== PrintDlg */
 
-BOOL print_dlg(PRINTDLG_ *pd, bool wide)
+BOOL finish_print_dlg(PRINTDLG_ *pd, bool wide, DWORD f, bool had_devmode, bool used_hook, choice &c)
 {
-    tt_comdlg_set_error(0);
-    if (!pd || !tt_mem_readable(pd, sizeof(DWORD))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
-    if (pd->lStructSize != sizeof(PRINTDLG_)) { tt_comdlg_set_error(CDERR_STRUCTSIZE); return FALSE; }
-    if (!tt_mem_writable(pd, sizeof(PRINTDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
-    DWORD f = pd->Flags;
-    if ((f & PD_ENABLEPRINTHOOK && !pd->lpfnPrintHook) || (f & PD_ENABLESETUPHOOK && !pd->lpfnSetupHook)) { tt_comdlg_set_error(CDERR_NOHOOK); return FALSE; }
-    if (f & PD_RETURNDEFAULT) {
-        if (pd->hDevMode || pd->hDevNames) { tt_comdlg_set_error(PDERR_RETDEFFAILURE); return FALSE; }
-        choice c;
-        if (!choice_from_handles(&c, nullptr, nullptr, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
-        if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
-        if (f & (PD_RETURNDC | PD_RETURNIC)) {
-            pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
-            if (!pd->hDC) { tt_comdlg_set_error(PDERR_CREATEICFAILURE); return FALSE; }
-        }
-        return TRUE;
-    }
-    HANDLE unlock_tmpl = nullptr;
-    const void *custom_tmpl = nullptr;
-    if (f & PD_PRINTSETUP) {
-        custom_tmpl = load_custom_template(pd->hInstance, pd->lpSetupTemplateName, pd->hSetupTemplate,
-                                           (f & PD_ENABLESETUPTEMPLATE) != 0, (f & PD_ENABLESETUPTEMPLATEHANDLE) != 0, wide, &unlock_tmpl);
-    } else {
-        custom_tmpl = load_custom_template(pd->hInstance, pd->lpPrintTemplateName, pd->hPrintTemplate,
-                                           (f & PD_ENABLEPRINTTEMPLATE) != 0, (f & PD_ENABLEPRINTTEMPLATEHANDLE) != 0, wide, &unlock_tmpl);
-    }
-    tt::UnwindUndo tmpl_undo(unlock_tmpl, [](void *p) { if (p) gunlock((HANDLE)p); });
-    GlbUnlock tmpl_guard{ unlock_tmpl, &tmpl_undo };
-    choice c;
-    if (!choice_from_handles(&c, pd->hDevMode, pd->hDevNames, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
-    bool had_devmode = pd->hDevMode != nullptr;
-    bool used_hook = false;
-    INT_PTR r;
-    if (f & PD_PRINTSETUP) {
-        setup_state *s = new (std::nothrow) setup_state();
-        if (!s) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
-        tt::UnwindUndo s_undo(s, ctl_drop_user<setup_state>);
-        UserPin<setup_state> own{ s, &s_undo };
-        s->c = c;
-        if (f & PD_ENABLESETUPHOOK) { s->hook = (comdlg_hook_t)pd->lpfnSetupHook; s->hook_lparam = pd; used_hook = true; }
-        r = custom_tmpl ? run_dialog_raw(pd->hwndOwner, custom_tmpl, setup_proc, s, wide)
-                        : run_dialog(pd->hwndOwner, setup_template(false, true), setup_proc, s, wide);
-        if (r == IDOK_) {
-            if (!tt_mem_writable(pd, sizeof(PRINTDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
-            c = s->c;
-        }
-    } else {
-        print_state *s = new (std::nothrow) print_state();
-        if (!s) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
-        tt::UnwindUndo s_undo(s, ctl_drop_user<print_state>);
-        UserPin<print_state> own{ s, &s_undo };
-        s->c = c; s->flags = f;
-        s->min_page = pd->nMinPage; s->max_page = pd->nMaxPage < pd->nMinPage ? pd->nMinPage : pd->nMaxPage;
-        s->from = pd->nFromPage; s->to = pd->nToPage;
-        s->copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
-        s->collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
-        if (f & PD_ENABLEPRINTHOOK) { s->hook = (comdlg_hook_t)pd->lpfnPrintHook; s->hook_lparam = pd; used_hook = true; }
-        r = custom_tmpl ? run_dialog_raw(pd->hwndOwner, custom_tmpl, print_proc, s, wide)
-                        : run_dialog(pd->hwndOwner, print_template(false), print_proc, s, wide);
-        if (r == IDOK_) {
-            if (!tt_mem_writable(pd, sizeof(PRINTDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
-            c = s->c;
-            pd->Flags = s->flags;
-            pd->nFromPage = s->from; pd->nToPage = s->to;
-            if (f & PD_USEDEVMODECOPIESANDCOLLATE) { c.dm.dmCopies = (short)s->copies; c.dm.dmCollate = s->collate ? 1 : 0; pd->nCopies = 1; }
-            else { c.dm.dmCopies = 1; pd->nCopies = (WORD)s->copies; if (s->collate) pd->Flags |= PD_COLLATE; }
-        }
-    }
-    if (r != IDOK_) return FALSE;   /* cancelled: CommDlgExtendedError 0 */
     if (used_hook && had_devmode && pd->hDevMode) {
         /* Preserve caller/hook-modified DEVMODE fields (e.g. dmDuplex) while writing back dialog edits in place. */
         void *m = glock(pd->hDevMode);
@@ -964,6 +906,73 @@ BOOL print_dlg(PRINTDLG_ *pd, bool wide)
         if (!pd->hDC) { tt_comdlg_set_error(PDERR_CREATEICFAILURE); return FALSE; }
     }
     return TRUE;
+}
+
+BOOL print_dlg(PRINTDLG_ *pd, bool wide)
+{
+    tt_comdlg_set_error(0);
+    if (!pd || !tt_mem_readable(pd, sizeof(DWORD))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
+    if (pd->lStructSize != sizeof(PRINTDLG_)) { tt_comdlg_set_error(CDERR_STRUCTSIZE); return FALSE; }
+    if (!tt_mem_writable(pd, sizeof(PRINTDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
+    DWORD f = pd->Flags;
+    if ((f & PD_ENABLEPRINTHOOK && !pd->lpfnPrintHook) || (f & PD_ENABLESETUPHOOK && !pd->lpfnSetupHook)) { tt_comdlg_set_error(CDERR_NOHOOK); return FALSE; }
+    if (f & PD_RETURNDEFAULT) {
+        if (pd->hDevMode || pd->hDevNames) { tt_comdlg_set_error(PDERR_RETDEFFAILURE); return FALSE; }
+        choice c;
+        if (!choice_from_handles(&c, nullptr, nullptr, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
+        if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+        if (f & (PD_RETURNDC | PD_RETURNIC)) {
+            pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
+            if (!pd->hDC) { tt_comdlg_set_error(PDERR_CREATEICFAILURE); return FALSE; }
+        }
+        return TRUE;
+    }
+    HANDLE unlock_tmpl = nullptr;
+    const void *custom_tmpl = nullptr;
+    if (f & PD_PRINTSETUP) {
+        custom_tmpl = load_custom_template(pd->hInstance, pd->lpSetupTemplateName, pd->hSetupTemplate,
+                                           (f & PD_ENABLESETUPTEMPLATE) != 0, (f & PD_ENABLESETUPTEMPLATEHANDLE) != 0, wide, &unlock_tmpl);
+    } else {
+        custom_tmpl = load_custom_template(pd->hInstance, pd->lpPrintTemplateName, pd->hPrintTemplate,
+                                           (f & PD_ENABLEPRINTTEMPLATE) != 0, (f & PD_ENABLEPRINTTEMPLATEHANDLE) != 0, wide, &unlock_tmpl);
+    }
+    tt::UnwindUndo tmpl_undo(unlock_tmpl, [](void *p) { if (p) gunlock((HANDLE)p); });
+    GlbUnlock tmpl_guard{ unlock_tmpl, &tmpl_undo };
+    bool had_devmode = pd->hDevMode != nullptr;
+    bool used_hook = false;
+    if (f & PD_PRINTSETUP) {
+        setup_state *s = new (std::nothrow) setup_state();
+        if (!s) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+        tt::UnwindUndo s_undo(s, ctl_drop_user<setup_state>);
+        UserPin<setup_state> own{ s, &s_undo };
+        if (!choice_from_handles(&s->c, pd->hDevMode, pd->hDevNames, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
+        if (f & PD_ENABLESETUPHOOK) { s->hook = (comdlg_hook_t)pd->lpfnSetupHook; s->hook_lparam = pd; used_hook = true; }
+        INT_PTR r = custom_tmpl ? run_dialog_raw(pd->hwndOwner, custom_tmpl, setup_proc, s, wide)
+                                : run_dialog_owned(pd->hwndOwner, setup_template(false, true), setup_proc, s, wide);
+        if (r != IDOK_) return FALSE;
+        if (!tt_mem_writable(pd, sizeof(PRINTDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
+        return finish_print_dlg(pd, wide, f, had_devmode, used_hook, s->c);
+    }
+    print_state *s = new (std::nothrow) print_state();
+    if (!s) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+    tt::UnwindUndo s_undo(s, ctl_drop_user<print_state>);
+    UserPin<print_state> own{ s, &s_undo };
+    if (!choice_from_handles(&s->c, pd->hDevMode, pd->hDevNames, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
+    s->flags = f;
+    s->min_page = pd->nMinPage; s->max_page = pd->nMaxPage < pd->nMinPage ? pd->nMinPage : pd->nMaxPage;
+    s->from = pd->nFromPage; s->to = pd->nToPage;
+    s->copies = pd->hDevMode && s->c.dm.dmCopies > 0 ? s->c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
+    s->collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && s->c.dm.dmCollate == 1);
+    if (f & PD_ENABLEPRINTHOOK) { s->hook = (comdlg_hook_t)pd->lpfnPrintHook; s->hook_lparam = pd; used_hook = true; }
+    INT_PTR r = custom_tmpl ? run_dialog_raw(pd->hwndOwner, custom_tmpl, print_proc, s, wide)
+                            : run_dialog_owned(pd->hwndOwner, print_template(false), print_proc, s, wide);
+    if (r != IDOK_) return FALSE;   /* cancelled: CommDlgExtendedError 0 */
+    if (!tt_mem_writable(pd, sizeof(PRINTDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
+    pd->Flags = s->flags;
+    pd->nFromPage = s->from; pd->nToPage = s->to;
+    if (f & PD_USEDEVMODECOPIESANDCOLLATE) { s->c.dm.dmCopies = (short)s->copies; s->c.dm.dmCollate = s->collate ? 1 : 0; pd->nCopies = 1; }
+    else { s->c.dm.dmCopies = 1; pd->nCopies = (WORD)s->copies; if (s->collate) pd->Flags |= PD_COLLATE; }
+    return finish_print_dlg(pd, wide, f, had_devmode, used_hook, s->c);
 }
 
 /* ================================================================== PrintDlgEx */
@@ -1027,13 +1036,12 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
                                                    (f & PD_ENABLEPRINTTEMPLATEHANDLE) != 0, wide, &unlock_tmpl);
     tt::UnwindUndo tmpl_undo(unlock_tmpl, [](void *p) { if (p) gunlock((HANDLE)p); });
     GlbUnlock tmpl_guard{ unlock_tmpl, &tmpl_undo };
-    choice c;
-    if (!choice_from_handles(&c, pd->hDevMode, pd->hDevNames, wide)) return E_INVALIDARG_;
     print_state *s = new (std::nothrow) print_state();
     if (!s) return E_OUTOFMEMORY_;
     tt::UnwindUndo s_undo(s, ctl_drop_user<print_state>);
     UserPin<print_state> own{ s, &s_undo };
-    s->c = c; s->flags = f; s->ex = true; s->callback = cb_iface; s->hook_lparam = pd;
+    if (!choice_from_handles(&s->c, pd->hDevMode, pd->hDevNames, wide)) return E_INVALIDARG_;
+    s->flags = f; s->ex = true; s->callback = cb_iface; s->hook_lparam = pd;
     s->min_page = pd->nMinPage; s->max_page = pd->nMaxPage < pd->nMinPage ? pd->nMinPage : pd->nMaxPage;
     s->max_ranges = max_ranges;
     if (!(f & PD_NOPAGENUMS) && n_ranges) {
@@ -1044,27 +1052,26 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
         if (!tt_peek_copy(s->ranges.data(), ranges_ptr, rbytes))
             return E_INVALIDARG_;
     }
-    s->copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
-    s->collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
+    s->copies = pd->hDevMode && s->c.dm.dmCopies > 0 ? s->c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
+    s->collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && s->c.dm.dmCollate == 1);
     INT_PTR r = custom_tmpl ? run_dialog_raw(pd->hwndOwner, custom_tmpl, print_proc, s, wide)
-                            : run_dialog(pd->hwndOwner, print_template(true), print_proc, s, wide);
+                            : run_dialog_owned(pd->hwndOwner, print_template(true), print_proc, s, wide);
     s->callback = nullptr;
     if (!tt_mem_writable(pd, sizeof(PRINTDLGEX_))) return E_INVALIDARG_;
     if (r != IDOK_) { pd->dwResultAction = 0 /* PD_RESULT_CANCEL */; return S_OK; }
-    c = s->c;
     DWORD new_flags = s->flags;
     DWORD new_copies;
     if (f & PD_USEDEVMODECOPIESANDCOLLATE) {
-        c.dm.dmCopies = (short)s->copies;
-        c.dm.dmCollate = s->collate ? 1 : 0;
+        s->c.dm.dmCopies = (short)s->copies;
+        s->c.dm.dmCollate = s->collate ? 1 : 0;
         new_copies = 1;
     } else {
-        c.dm.dmCopies = 1;
+        s->c.dm.dmCopies = 1;
         new_copies = (DWORD)s->copies;
         if (s->collate) new_flags |= PD_COLLATE;
     }
     HANDLE new_dm = nullptr, new_dn = nullptr;
-    if (!choice_to_handles(c, &new_dm, &new_dn)) return E_OUTOFMEMORY_;
+    if (!choice_to_handles(s->c, &new_dm, &new_dn)) return E_OUTOFMEMORY_;
     HANDLE old_dm = pd->hDevMode, old_dn = pd->hDevNames;
     pd->Flags = new_flags;
     if ((s->flags & PD_PAGENUMS) && !(f & PD_NOPAGENUMS) && pd->lpPageRanges &&
@@ -1077,7 +1084,7 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     pd->hDevNames = new_dn;
     if (old_dm && old_dm != new_dm) gfree(old_dm);
     if (old_dn && old_dn != new_dn) gfree(old_dn);
-    if (f & (PD_RETURNDC | PD_RETURNIC)) pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
+    if (f & (PD_RETURNDC | PD_RETURNIC)) pd->hDC = choice_dc(s->c, !(f & PD_RETURNDC));
     pd->dwResultAction = 1 /* PD_RESULT_PRINT */;
     return S_OK;
 }
@@ -1139,7 +1146,7 @@ BOOL page_setup_dlg(PAGESETUPDLG_ *ps, bool wide)
     if (f & PSD_ENABLEPAGESETUPHOOK) s->hook = (comdlg_hook_t)ps->lpfnPageSetupHook;
     if (f & PSD_ENABLEPAGEPAINTHOOK) s->paint_hook = (comdlg_hook_t)ps->lpfnPagePaintHook;
     INT_PTR dr = custom_tmpl ? run_dialog_raw(ps->hwndOwner, custom_tmpl, setup_proc, s, wide)
-                             : run_dialog(ps->hwndOwner, setup_template(true, metric), setup_proc, s, wide);
+                             : run_dialog_owned(ps->hwndOwner, setup_template(true, metric), setup_proc, s, wide);
     if (dr != IDOK_) return FALSE;
     if (!tt_mem_writable(ps, sizeof(PAGESETUPDLG_))) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
     if (!choice_to_handles(s->c, &ps->hDevMode, &ps->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }

@@ -3240,10 +3240,20 @@ static WINAPI BOOL tt_GetUpdatedClipboardFormats(UINT *out, UINT n, UINT *count)
         apply_foreign();
         f = format_list();
     }
-    *count = (UINT)f.size();
-    if (f.size() > n) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
-    if (!f.empty() && !tt_probe_write_range(out, f.size() * sizeof(UINT), &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    for (size_t k = 0; k < f.size(); k++) out[k] = f[k];
+    UINT cnt = (UINT)f.size();
+    if (f.size() > n) {
+        if (!tt_poke_copy(count, &cnt, sizeof cnt)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */);
+        return FALSE;
+    }
+    if (!f.empty()) {
+        size_t bytes = f.size() * sizeof(UINT);
+        if (!out || !tt_probe_write_range(out, bytes, &pst) || !tt_poke_copy(out, f.data(), bytes)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+    }
+    if (!tt_poke_copy(count, &cnt, sizeof cnt)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 static WINAPI UINT tt_RegisterClipboardFormatW(LPCWSTR name)

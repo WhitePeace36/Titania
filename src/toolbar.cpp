@@ -935,29 +935,38 @@ LRESULT tip_text(toolbar *t, NMHDR_ *nm, bool ansi_tip)
     int i = index_of(t, (int)nm->idFrom, false);
     if (i < 0) return 0;
     button &b = t->buttons[(size_t)i];
-    std::u16string s;
-    if (t->unicode) {
-        WCHAR buf[1025] = {};
-        NMTBGETINFOTIP_ g = {}; g.pszText = buf; g.cchTextMax = 1024; g.iItem = b.id; g.lParam = (LPARAM)b.data;
-        tb_notify(t, &g.hdr, TBN_GETINFOTIPW);
-        if (g.pszText && tt_mem_readable(g.pszText, sizeof(WCHAR)) && *(WCHAR *)g.pszText) s = tb_text_in(g.pszText, false);
-    } else {
-        char buf[1025] = {};
-        NMTBGETINFOTIP_ g = {}; g.pszText = buf; g.cchTextMax = 1024; g.iItem = b.id; g.lParam = (LPARAM)b.data;
-        tb_notify(t, &g.hdr, TBN_GETINFOTIPA);
-        if (g.pszText && tt_mem_readable(g.pszText, 1) && *(char *)g.pszText) s = tb_text_in(g.pszText, true);
-    }
-    if (t->dead) return 0;
-    if (s.empty() && (t->ex & TBSTYLE_EX_MIXEDBUTTONS) && (i = index_of(t, (int)nm->idFrom, false)) >= 0 && !(t->buttons[(size_t)i].style & BTNS_SHOWTEXT)) {
-        const std::u16string *bt = text_of(t, t->buttons[(size_t)i]);
-        if (bt) s = *bt;
-    }
     static thread_local std::u16string keep;   /* longer than the 80-character buffer */
-    if (!s.empty()) {
-        if (ansi_tip) { NMTTDISPINFOA_ *di = (NMTTDISPINFOA_ *)nm; tb_text_out(s, di->szText, 80, true); di->lpszText = di->szText; }
-        else { NMTTDISPINFOW_ *di = (NMTTDISPINFOW_ *)nm; keep = s; di->lpszText = (void *)keep.c_str(); }
-        return 0;
+    bool handled = false;
+    {
+        WCHAR wbuf[1025] = {};
+        char abuf[1025] = {};
+        NMTBGETINFOTIP_ g = {};
+        g.cchTextMax = 1024; g.iItem = b.id; g.lParam = (LPARAM)b.data;
+        if (t->unicode) {
+            g.pszText = wbuf;
+            tb_notify(t, &g.hdr, TBN_GETINFOTIPW);
+        } else {
+            g.pszText = abuf;
+            tb_notify(t, &g.hdr, TBN_GETINFOTIPA);
+        }
+        if (t->dead) return 0;
+        std::u16string s;
+        if (t->unicode) {
+            if (g.pszText && tt_mem_readable(g.pszText, sizeof(WCHAR)) && *(WCHAR *)g.pszText) s = tb_text_in(g.pszText, false);
+        } else {
+            if (g.pszText && tt_mem_readable(g.pszText, 1) && *(char *)g.pszText) s = tb_text_in(g.pszText, true);
+        }
+        if (s.empty() && (t->ex & TBSTYLE_EX_MIXEDBUTTONS) && (i = index_of(t, (int)nm->idFrom, false)) >= 0 && !(t->buttons[(size_t)i].style & BTNS_SHOWTEXT)) {
+            const std::u16string *bt = text_of(t, t->buttons[(size_t)i]);
+            if (bt) s = *bt;
+        }
+        if (!s.empty()) {
+            if (ansi_tip) { NMTTDISPINFOA_ *di = (NMTTDISPINFOA_ *)nm; tb_text_out(s, di->szText, 80, true); di->lpszText = di->szText; }
+            else { NMTTDISPINFOW_ *di = (NMTTDISPINFOW_ *)nm; keep = s; di->lpszText = (void *)keep.c_str(); }
+            handled = true;
+        }
     }
+    if (handled) return 0;
     /* forward: Unicode parents get TTN_GETDISPINFOW (then A if that gave nothing), ANSI ones A */
     if (!ansi_tip) {
         NMTTDISPINFOW_ *di = (NMTTDISPINFOW_ *)nm;

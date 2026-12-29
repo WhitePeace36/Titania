@@ -16,6 +16,7 @@
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/rwlock.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <limits.h>
 #include <math.h>
@@ -1298,8 +1299,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, G
 static WINAPI GpStatus tt_GdipCreateHICONFromBitmap(GpBitmap *b, HICON *out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof *out) || !tt_poke(out, (HICON)nullptr)) return InvalidParameter;
     if (!b) return InvalidParameter;
     GpPxSnap snap = b->source_pbgra();
     if (!snap.p) return OutOfMemory;
@@ -1309,8 +1309,13 @@ static WINAPI GpStatus tt_GdipCreateHICONFromBitmap(GpBitmap *b, HICON *out)
     auto del = api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
     bitmap_bgra(snap, 0, (BYTE *)bits);
     /* 1 bpp mask: set where the pixel is fully transparent (dib32 is bottom-up) */
-    UINT ms = ((snap.w + 15) / 16) * 2;   /* CreateBitmap rows are WORD-aligned */
-    std::vector<BYTE> mask((size_t)ms * snap.h);
+    size_t ms = (((size_t)snap.w + 15) / 16) * 2;   /* CreateBitmap rows are WORD-aligned */
+    size_t mbytes = 0;
+    if (!tt::checked_mul(ms, (size_t)snap.h, &mbytes) || !tt::try_alloc_probe(mbytes)) {
+        del(color);
+        return OutOfMemory;
+    }
+    std::vector<BYTE> mask(mbytes);
     for (UINT y = 0; y < snap.h; y++)
         for (UINT x = 0; x < snap.w; x++)
             if (!((BYTE *)bits)[((size_t)(snap.h - 1 - y) * snap.w + x) * 4 + 3]) mask[(size_t)y * ms + x / 8] |= (BYTE)(0x80 >> (x % 8));
@@ -1319,14 +1324,16 @@ static WINAPI GpStatus tt_GdipCreateHICONFromBitmap(GpBitmap *b, HICON *out)
     HICON ic = api<HICON (WINAPI *)(ICONINFO_ *)>("user32", "CreateIconIndirect")(&ii);
     del(color); if (hm) del(hm);
     if (!ic) return GenericError;
-    *out = ic;
+    if (!tt_poke(out, ic)) {
+        api<BOOL (WINAPI *)(HICON)>("user32", "DestroyIcon")(ic);
+        return InvalidParameter;
+    }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromHICON(HICON icon, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out || !tt_mem_writable(out, sizeof *out)) return InvalidParameter;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof *out) || !tt_poke(out, (GpBitmap *)nullptr)) return InvalidParameter;
     if (!icon) return InvalidParameter;
     ICONINFO_ ii = {};
     if (!api<BOOL (WINAPI *)(HICON, ICONINFO_ *)>("user32", "GetIconInfo")(icon, &ii)) return InvalidParameter;
@@ -1347,33 +1354,41 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromHICON(HICON icon, GpBitmap **out)
     GpStatus st = gp_bitmap_new(w, h, PF_32bppARGB, &b);
     if (st == Ok) {
         HDC dc = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(nullptr);
-        auto get_di = api<int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT)>("gdi32", "GetDIBits");
-        BIH bi = { sizeof bi, (LONG)w, -(LONG)h, 1, 32, 0, 0, 0, 0, 0, 0 };
-        if (get_di(dc, ii.hbmColor, 0, h, b->bits, &bi, 0) != (int)h) {
-            delete b; b = nullptr; st = GenericError;
-        } else if (ii.hbmMask) {
-            uint64_t mstride64 = 0, mbytes64 = 0;
-            if (tt_dib_size(w, h, 1, &mstride64, &mbytes64, 0x7fffffff)) {
-                UINT mstride = (UINT)mstride64;
-                std::vector<BYTE> mbits((size_t)mbytes64);
-                struct { BIH h; DWORD colors[2]; } mbi = { { sizeof(BIH), (LONG)w, -(LONG)h, 1, 1, 0, 0, 0, 0, 0, 0 }, { 0, 0x00ffffffu } };
-                if (get_di(dc, ii.hbmMask, 0, h, mbits.data(), &mbi, 0) == (int)h) {
-                    for (UINT y = 0; y < h; y++) {
-                        ARGB *row = (ARGB *)(b->bits + (size_t)y * b->stride);
-                        const BYTE *mr = mbits.data() + (size_t)y * mstride;
-                        for (UINT x = 0; x < w; x++) {
-                            bool masked = (mr[x >> 3] & (0x80 >> (x & 7))) != 0;
-                            row[x] = masked ? 0u : (row[x] | 0xff000000u);
+        if (!dc) {
+            delete b; b = nullptr; st = OutOfMemory;
+        } else {
+            auto get_di = api<int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT)>("gdi32", "GetDIBits");
+            BIH bi = { sizeof bi, (LONG)w, -(LONG)h, 1, 32, 0, 0, 0, 0, 0, 0 };
+            if (get_di(dc, ii.hbmColor, 0, h, b->bits, &bi, 0) != (int)h) {
+                delete b; b = nullptr; st = GenericError;
+            } else if (ii.hbmMask) {
+                uint64_t mstride64 = 0, mbytes64 = 0;
+                if (tt_dib_size(w, h, 1, &mstride64, &mbytes64, 0x7fffffff)) {
+                    if (!tt::try_alloc_probe((size_t)mbytes64)) {
+                        delete b; b = nullptr; st = OutOfMemory;
+                    } else {
+                        UINT mstride = (UINT)mstride64;
+                        std::vector<BYTE> mbits((size_t)mbytes64);
+                        struct { BIH h; DWORD colors[2]; } mbi = { { sizeof(BIH), (LONG)w, -(LONG)h, 1, 1, 0, 0, 0, 0, 0, 0 }, { 0, 0x00ffffffu } };
+                        if (get_di(dc, ii.hbmMask, 0, h, mbits.data(), &mbi, 0) == (int)h) {
+                            for (UINT y = 0; y < h; y++) {
+                                ARGB *row = (ARGB *)(b->bits + (size_t)y * b->stride);
+                                const BYTE *mr = mbits.data() + (size_t)y * mstride;
+                                for (UINT x = 0; x < w; x++) {
+                                    bool masked = (mr[x >> 3] & (0x80 >> (x & 7))) != 0;
+                                    row[x] = masked ? 0u : (row[x] | 0xff000000u);
+                                }
+                            }
                         }
                     }
                 }
             }
+            api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(dc);
         }
-        api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(dc);
     }
     del(ii.hbmColor);
     if (ii.hbmMask) del(ii.hbmMask);
-    if (st == Ok) *out = b;
+    if (st == Ok && !tt_poke(out, b)) { delete b; return InvalidParameter; }
     return st;
 }
 

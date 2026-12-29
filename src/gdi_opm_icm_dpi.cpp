@@ -1145,7 +1145,7 @@ static WINAPI NTSTATUS tt_GetPhysicalMonitors(const UNICODE_STRING *pstrDeviceNa
     NTSTATUS pst = ST_SUCCESS_;
     if (!tt_probe_write_range(pdwNumPhysicalMonitorHandlesInArray, sizeof(DWORD), &pst)) return pst;
     DWORD zero = 0;
-    memcpy(pdwNumPhysicalMonitorHandlesInArray, &zero, sizeof zero);
+    if (!tt_poke_copy(pdwNumPhysicalMonitorHandlesInArray, &zero, sizeof zero)) return ST_ACCESS_VIOLATION_;
 
     int mon = 0;
     if (!resolve_display_device(pstrDeviceName, &mon, &pst)) return pst;
@@ -1161,9 +1161,12 @@ static WINAPI NTSTATUS tt_GetPhysicalMonitors(const UNICODE_STRING *pstrDeviceNa
     HANDLE h = alloc_phys_mon_handle(mon);
     if (!h) return ST_NO_MEMORY_;
 
-    memcpy(phPhysicalMonitorArray, &h, sizeof h);
     DWORD one = 1;
-    memcpy(pdwNumPhysicalMonitorHandlesInArray, &one, sizeof one);
+    if (!tt_poke_copy(phPhysicalMonitorArray, &h, sizeof h) ||
+        !tt_poke_copy(pdwNumPhysicalMonitorHandlesInArray, &one, sizeof one)) {
+        tt_handle_close(h);
+        return ST_ACCESS_VIOLATION_;
+    }
     return ST_SUCCESS_;
 }
 
@@ -1225,7 +1228,7 @@ static WINAPI NTSTATUS tt_GetPhysicalMonitorFromTargetInternal(const LUID_GDI_ *
     if (!tt_probe_read_val(pAdapterLuid, &luid, &pst)) return pst;
     if (!tt_probe_write_range(phPhysicalMonitor, sizeof(HANDLE), &pst)) return pst;
     HANDLE nil = nullptr;
-    memcpy(phPhysicalMonitor, &nil, sizeof nil);
+    if (!tt_poke_copy(phPhysicalMonitor, &nil, sizeof nil)) return ST_ACCESS_VIOLATION_;
 
     tt_display_adapter a = {};
     tt_display_adapter_info(&a);
@@ -1238,7 +1241,10 @@ static WINAPI NTSTATUS tt_GetPhysicalMonitorFromTargetInternal(const LUID_GDI_ *
     }
     HANDLE h = alloc_phys_mon_handle((int)dwTargetId);
     if (!h) return ST_NO_MEMORY_;
-    memcpy(phPhysicalMonitor, &h, sizeof h);
+    if (!tt_poke_copy(phPhysicalMonitor, &h, sizeof h)) {
+        tt_handle_close(h);
+        return ST_ACCESS_VIOLATION_;
+    }
     return ST_SUCCESS_;
 }
 
@@ -1649,7 +1655,10 @@ static WINAPI HGDIOBJ tt_CreateDPIScaledDIBSection(HDC hdc, const BIH *pbmi, UIN
             return nullptr;
         }
         void *nil = nullptr;
-        memcpy(ppvBits, &nil, sizeof nil);
+        if (!tt_poke_copy(ppvBits, &nil, sizeof nil)) {
+            tt_set_last_error(ERR_NOACCESS_);
+            return nullptr;
+        }
     }
     if (!pbmi || usage > 1u || dpiScale > 16u) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1704,7 +1713,14 @@ static WINAPI HGDIOBJ tt_CreateDPIScaledDIBSection(HDC hdc, const BIH *pbmi, UIN
     void *bits_out = nullptr;
     HGDIOBJ hbm = pCds(hdc, snap.data(), usage, &bits_out, hSection, offset);
     if (!hbm) return nullptr;
-    if (ppvBits) memcpy(ppvBits, &bits_out, sizeof bits_out);
+    if (ppvBits && !tt_poke_copy(ppvBits, &bits_out, sizeof bits_out)) {
+        typedef BOOL (WINAPI *del_t)(HGDIOBJ);
+        static void *del_slot;
+        if (auto pDel = cached_fn<del_t>(&del_slot, "gdi32", "DeleteObject"))
+            pDel(hbm);
+        tt_set_last_error(ERR_NOACCESS_);
+        return nullptr;
+    }
     const gdi_obj *bm_obj = nullptr;
     {
         gdi_guard g;
