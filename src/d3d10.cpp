@@ -1348,6 +1348,17 @@ struct EffectPoolView final : ID3D10EffectPool_ {
     ID3D10Effect_ *WINAPI AsEffect() override;
 };
 
+template <class Map>
+static inline bool d3d10_map_insert_ok(const Map &m, size_t node_bytes = 64u) noexcept
+{
+    size_t bc = m.bucket_count();
+    size_t next_b = (m.size() + 1u >= bc) ? std::max<size_t>(bc, 16u) : 0u;
+    size_t rehash_b = 0, need = 0;
+    return tt::checked_mul(next_b, 3u * sizeof(void *), &rehash_b) &&
+           tt::checked_add(rehash_b, node_bytes, &need) &&
+           tt::try_alloc_probe(need);
+}
+
 struct EffectPoolLiveMap {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<const void *, EffectImpl *> map;
@@ -1386,11 +1397,14 @@ struct EffectImpl final : ID3D10Effect_ {
     std::vector<std::vector<FxDynAssign>> sampler_dyn;
     std::vector<void *> d3d_sampler_states;
 
-    void reg_pool()
+    bool reg_pool()
     {
-        if (!is_pool) return;
+        if (!is_pool) return true;
         tt::ScopedLock l(live_effect_pools().lock);
-        live_effect_pools().map[static_cast<const void *>(static_cast<ID3D10EffectPool_ *>(&pool_v))] = this;
+        auto &m = live_effect_pools().map;
+        if (!d3d10_map_insert_ok(m)) return false;
+        m[static_cast<const void *>(static_cast<ID3D10EffectPool_ *>(&pool_v))] = this;
+        return true;
     }
     void unreg_pool()
     {
@@ -1924,21 +1938,23 @@ static void build_shader_sig_cache(FxShaderEntry &se)
     if (se.blob.empty()) return;
     const BYTE *ic = nullptr, *oc = nullptr, *rc = nullptr;
     UINT icsz = 0, ocsz = 0, rsz = 0;
-    if (find_dxbc_chunk(se.blob.data(), se.blob.size(), "ISGN", &ic, &icsz) && icsz >= 8 && icsz <= 0x1000000u) {
+    if (find_dxbc_chunk(se.blob.data(), se.blob.size(), "ISGN", &ic, &icsz) && icsz >= 8 && icsz <= UINT32_MAX - 44u) {
         memcpy(&se.num_isgn, ic, 4);
         /* Build minimal 1-chunk DXBC container holding only ISGN (matches Win11 IAInputSignatureSize == 88 for 1 entry). */
         UINT total_sz = 36u + 8u + icsz;
-        se.input_sig_blob.assign(total_sz, 0);
-        BYTE *p = se.input_sig_blob.data();
-        memcpy(p + 0, "DXBC", 4);
-        UINT ver = 1u, nchunks = 1u, off0 = 36u;
-        memcpy(p + 20, &ver, 4);
-        memcpy(p + 24, &total_sz, 4);
-        memcpy(p + 28, &nchunks, 4);
-        memcpy(p + 32, &off0, 4);
-        memcpy(p + 36, "ISGN", 4);
-        memcpy(p + 40, &icsz, 4);
-        memcpy(p + 44, ic, icsz);
+        if (tt::try_vec_grow(se.input_sig_blob, total_sz)) {
+            se.input_sig_blob.assign(total_sz, 0);
+            BYTE *p = se.input_sig_blob.data();
+            memcpy(p + 0, "DXBC", 4);
+            UINT ver = 1u, nchunks = 1u, off0 = 36u;
+            memcpy(p + 20, &ver, 4);
+            memcpy(p + 24, &total_sz, 4);
+            memcpy(p + 28, &nchunks, 4);
+            memcpy(p + 32, &off0, 4);
+            memcpy(p + 36, "ISGN", 4);
+            memcpy(p + 40, &icsz, 4);
+            memcpy(p + 44, ic, icsz);
+        }
     }
     if (find_dxbc_chunk(se.blob.data(), se.blob.size(), "OSGN", &oc, &ocsz) && ocsz >= 8) {
         memcpy(&se.num_osgn, oc, 4);
@@ -1947,10 +1963,12 @@ static void build_shader_sig_cache(FxShaderEntry &se)
         UINT rb_cnt = 0, rb_off = 0;
         memcpy(&rb_cnt, rc + 8, 4);
         memcpy(&rb_off, rc + 12, 4);
-        if (rb_cnt > 512u) rb_cnt = 512u;
-        for (UINT i = 0; i < rb_cnt && rb_off <= rsz; i++) {
+        UINT max_rb = rb_off <= rsz ? (rsz - rb_off) / 32u : 0u;
+        if (rb_cnt > max_rb) rb_cnt = max_rb;
+        for (UINT i = 0; i < rb_cnt; i++) {
             uint64_t eoff = (uint64_t)rb_off + (uint64_t)i * 32u;
             if (eoff > rsz || rsz - eoff < 32u) break;
+            if (!tt::try_vec_grow(se.rdef_binds, se.rdef_binds.size() + 1u)) break;
             UINT noff = 0, rtype = 0, bpt = 0, bcnt = 0;
             memcpy(&noff, rc + eoff + 0, 4);
             memcpy(&rtype, rc + eoff + 4, 4);
@@ -2227,12 +2245,7 @@ static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs
                 if (it != r_regs_hi.end()) {
                     it->second = v;
                 } else {
-                    size_t next_b = r_regs_hi.size() + 1 > r_regs_hi.bucket_count()
-                                    ? std::max<size_t>(16, r_regs_hi.bucket_count() * 2) : 0;
-                    size_t rehash_b = 0, need = 0;
-                    if (!tt::checked_mul(next_b, sizeof(void *), &rehash_b) ||
-                        !tt::checked_add(rehash_b, (size_t)64, &need) ||
-                        !tt::try_alloc_probe(need))
+                    if (!d3d10_map_insert_ok(r_regs_hi))
                         return false;
                     r_regs_hi.emplace(idx, v);
                 }
@@ -3127,9 +3140,7 @@ ID3D10EffectVariable_ *WINAPI EffectVarImpl::GetElement(UINT i)
         owner->all_types.push_back(et);
         elem_type = et;
     }
-    size_t rehash_bytes = 0;
-    if (!tt::checked_mul(std::max<size_t>(elements.bucket_count() * 2u, 16u), sizeof(void *) * 2u, &rehash_bytes) ||
-        !tt::try_alloc_probe(rehash_bytes + 64u))
+    if (!d3d10_map_insert_ok(elements))
         return invalid_var();
     auto *ev = new (std::nothrow) EffectVarImpl();
     if (!ev) return invalid_var();
@@ -3641,7 +3652,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
 
     if (is_pool) {
         for (auto *v : fx->all_vars) if (!v->is_inline) v->flags |= 1u /* D3D10_EFFECT_VARIABLE_POOLED */;
-        fx->reg_pool();
+        if (!fx->reg_pool()) { fx->Release(); return E_OUTOFMEMORY; }
     }
     *out_fx = fx;
     return S_OK;
@@ -3792,12 +3803,15 @@ static void restore_empty_fx10_cbuffers(const char *src, SIZE_T src_len, UINT fx
     const BYTE *unstruct = fx + 76u;
     const BYTE *struct_base = unstruct + unstruct_sz;
     size_t struct_len = fx_sz - 76u - unstruct_sz;
-    if (buf_count > struct_len / 4u) return;
+    if (buf_count > struct_len / 24u) return;
 
     /* Scan HLSL source (top-level brace depth 0, skipping comments/strings) for declared cbuffers/tbuffers. */
     struct DeclCb { std::string name; bool is_tb; UINT bind_pt; };
     std::vector<DeclCb> decls;
-    if (!(fx_flags & 1u /* CHILD_EFFECT */)) decls.push_back({ "$Globals", false, 0xffffffffu });
+    if (!(fx_flags & 1u /* CHILD_EFFECT */)) {
+        if (!tt::try_vec_grow(decls, 1u)) return;
+        decls.push_back({ "$Globals", false, 0xffffffffu });
+    }
     auto is_id0 = [](unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
     auto is_id = [&](unsigned char c) { return is_id0(c) || (c >= '0' && c <= '9'); };
     int depth = 0;
@@ -3848,7 +3862,10 @@ static void restore_empty_fx10_cbuffers(const char *src, SIZE_T src_len, UINT fx
                     if (j < src_len && src[j] == '{') {
                         bool dup = false;
                         for (const auto &d : decls) if (d.name == nm) { dup = true; break; }
-                        if (!dup) decls.push_back({ std::move(nm), kw == "tbuffer", bpt });
+                        if (!dup) {
+                            if (!tt::try_vec_grow(decls, decls.size() + 1u)) return;
+                            decls.push_back({ std::move(nm), kw == "tbuffer", bpt });
+                        }
                     }
                 }
             }
@@ -3893,6 +3910,7 @@ static void restore_empty_fx10_cbuffers(const char *src, SIZE_T src_len, UINT fx
             size_t nl = 0; while (nl < unstruct_sz - no && unstruct[no + nl]) nl++;
             nm.assign((const char *)(unstruct + no), nl);
         }
+        if (!tt::try_vec_grow(exist, exist.size() + 1u)) return;
         exist.push_back({ std::move(nm), cstart, sp });
     }
     size_t cbs_end = sp;
@@ -3907,37 +3925,54 @@ static void restore_empty_fx10_cbuffers(const char *src, SIZE_T src_len, UINT fx
     if (!need_patch) return;
 
     /* Build new unstructured tail (appended at end so all existing offsets stay valid) + merged cbuffer table. */
-    std::vector<BYTE> new_unstruct(unstruct, unstruct + unstruct_sz);
-    if (new_unstruct.empty()) new_unstruct.resize(4, 0); /* reserve offset 0 (str_u treats 0 as empty) */
+    std::vector<BYTE> new_unstruct;
+    size_t init_unstruct = unstruct_sz ? (size_t)unstruct_sz : 4u;
+    if (!tt::try_vec_grow(new_unstruct, init_unstruct)) return;
+    if (unstruct_sz) new_unstruct.assign(unstruct, unstruct + unstruct_sz);
+    else new_unstruct.resize(4, 0); /* reserve offset 0 (str_u treats 0 as empty) */
     std::vector<BYTE> new_cbs;
-    std::vector<bool> emitted(exist.size(), false);
+    std::vector<uint8_t> emitted;
+    if (!tt::try_vec_grow(emitted, exist.size())) return;
+    emitted.assign(exist.size(), 0);
     UINT new_buf_count = 0;
-    auto push_empty_cb = [&](const DeclCb &d) {
-        UINT noff = (UINT)new_unstruct.size();
+    auto push_empty_cb = [&](const DeclCb &d) -> bool {
+        size_t pad_name = 0, next_u = 0, next_c = 0;
+        if (!tt::checked_add(d.name.size(), (size_t)4u, &pad_name) ||
+            !tt::checked_add(new_unstruct.size(), pad_name, &next_u) ||
+            !tt::try_vec_grow(new_unstruct, next_u))
+            return false;
+        UINT rec[6] = { (UINT)new_unstruct.size(), 0u, d.is_tb ? 1u : 0u, 0u, d.bind_pt, 0u };
+        if (!tt::checked_add(new_cbs.size(), sizeof(rec), &next_c) ||
+            !tt::try_vec_grow(new_cbs, next_c))
+            return false;
         new_unstruct.insert(new_unstruct.end(), d.name.begin(), d.name.end());
         new_unstruct.push_back(0);
         while (new_unstruct.size() & 3u) new_unstruct.push_back(0);
-        UINT rec[6] = { noff, 0u, d.is_tb ? 1u : 0u, 0u, d.bind_pt, 0u };
         size_t old = new_cbs.size();
         new_cbs.resize(old + sizeof(rec));
         memcpy(new_cbs.data() + old, rec, sizeof(rec));
         new_buf_count++;
+        return true;
     };
     for (const auto &d : decls) {
         bool found = false;
         for (size_t idx = 0; idx < exist.size(); idx++) {
             if (!emitted[idx] && exist[idx].name == d.name) {
+                size_t cbytes = exist[idx].end - exist[idx].start, next_c = 0;
+                if (!tt::checked_add(new_cbs.size(), cbytes, &next_c) || !tt::try_vec_grow(new_cbs, next_c)) return;
                 new_cbs.insert(new_cbs.end(), struct_base + exist[idx].start, struct_base + exist[idx].end);
-                emitted[idx] = true;
+                emitted[idx] = 1;
                 new_buf_count++;
                 found = true;
                 break;
             }
         }
-        if (!found) push_empty_cb(d);
+        if (!found && !push_empty_cb(d)) return;
     }
     for (size_t idx = 0; idx < exist.size(); idx++) {
         if (!emitted[idx]) {
+            size_t cbytes = exist[idx].end - exist[idx].start, next_c = 0;
+            if (!tt::checked_add(new_cbs.size(), cbytes, &next_c) || !tt::try_vec_grow(new_cbs, next_c)) return;
             new_cbs.insert(new_cbs.end(), struct_base + exist[idx].start, struct_base + exist[idx].end);
             new_buf_count++;
         }
@@ -4069,10 +4104,13 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
         tt::ScopedLock lk(lock);
         auto it = wrappers.find((void *)i);
         W *w = (it != wrappers.end()) ? (W *)it->second : nullptr;
-        if (!w && (w = new (std::nothrow) W())) {
-            w->owner = this;
-            w->in = i;
-            wrappers.emplace((void *)i, (void *)w);
+        if (!w) {
+            if (!d3d10_fx::d3d10_map_insert_ok(wrappers)) return nullptr;
+            if ((w = new (std::nothrow) W())) {
+                w->owner = this;
+                w->in = i;
+                wrappers.emplace((void *)i, (void *)w);
+            }
         }
         return w;
     }

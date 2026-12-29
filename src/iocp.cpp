@@ -2032,25 +2032,44 @@ struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; 
                  bool busy = false;
                  bool untried = false; /* worker(): an attempt before the first poll (tt_uring_poll) */
                  pending *ahead = nullptr, *behind = nullptr; /* URR-5: per-(o, write) FIFO chain */
-                 size_t pend_idx = SIZE_MAX; };
-pthread_mutex_t pend_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<pending *> pend;
-uint32_t pend_active;      /* atomic: non-zero while worker() requests are listed */
-uint32_t pend_finishing;   /* atomic: the finishing ones (written under pend_lock) */
-inline void pend_push_locked(pending *p)
+                 pending *shard_prev = nullptr, *shard_next = nullptr;
+                 bool in_shard = false;
+                 bool counted_queued = false; };
+enum { PEND_SHARDS = 64 };
+struct alignas(64) PendShard {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pending *head = nullptr;
+    uint32_t active = 0;           /* atomic: worker() requests currently listed in this shard */
+    uint32_t finishing = 0;        /* atomic: finishing worker() requests in this shard */
+    uint32_t queued[2] = { 0, 0 }; /* atomic: non-listen, non-cancelled requests per direction */
+};
+static_assert(alignof(PendShard) >= 64 && (sizeof(PendShard) % 64) == 0);
+PendShard pend_shards[PEND_SHARDS];
+inline size_t pend_shard_idx(const tt_object *o)
+{
+    uintptr_t p = (uintptr_t)o;
+    return (size_t)(((p >> 5) ^ (p >> 11) ^ (p >> 17)) & (PEND_SHARDS - 1u));
+}
+inline PendShard &pend_shard_for(const tt_object *o) { return pend_shards[pend_shard_idx(o)]; }
+inline void pend_push_locked(PendShard &S, pending *p)
 {
     if (p->listen_fd < 0) {
-        for (pending *q : pend) {
+        for (pending *q = S.head; q; q = q->shard_next) {
             if (q->o == p->o && q->write == p->write && q->listen_fd < 0 && !q->cancelled && !q->behind) {
                 p->ahead = q;
                 q->behind = p;
                 break;
             }
         }
+        p->counted_queued = true;
+        __atomic_add_fetch(&S.queued[p->write ? 1 : 0], 1u, __ATOMIC_RELEASE);
     }
-    p->pend_idx = pend.size();
-    pend.push_back(p);
-    __atomic_add_fetch(&pend_active, 1u, __ATOMIC_RELEASE);
+    p->shard_prev = nullptr;
+    p->shard_next = S.head;
+    if (S.head) S.head->shard_prev = p;
+    S.head = p;
+    p->in_shard = true;
+    __atomic_add_fetch(&S.active, 1u, __ATOMIC_SEQ_CST);
 }
 inline void pend_unlink_chain_locked(pending *p)
 {
@@ -2065,23 +2084,28 @@ inline void pend_unlink_chain_locked(pending *p)
         }
     }
 }
-inline void pend_erase_locked(pending *p)
+inline void pend_erase_locked(PendShard &S, pending *p)
 {
     pend_unlink_chain_locked(p);
-    size_t i = p->pend_idx;
-    if (i >= pend.size() || pend[i] != p) return;
-    pending *last = pend.back();
-    pend[i] = last;
-    last->pend_idx = i;
-    pend.pop_back();
-    p->pend_idx = SIZE_MAX;
-    __atomic_sub_fetch(&pend_active, 1u, __ATOMIC_RELEASE);
+    if (!p->in_shard) return;
+    p->in_shard = false;
+    if (p->counted_queued) {
+        p->counted_queued = false;
+        __atomic_sub_fetch(&S.queued[p->write ? 1 : 0], 1u, __ATOMIC_RELEASE);
+    }
+    if (p->shard_prev) p->shard_prev->shard_next = p->shard_next;
+    else S.head = p->shard_next;
+    if (p->shard_next) p->shard_next->shard_prev = p->shard_prev;
+    p->shard_prev = p->shard_next = nullptr;
+    __atomic_sub_fetch(&S.active, 1u, __ATOMIC_SEQ_CST);
 }
 inline bool pend_queued(const tt_object *o, bool write)
 {
-    if (__builtin_expect(__atomic_load_n(&pend_active, __ATOMIC_ACQUIRE) == 0, 1)) return false;
-    tt::ScopedLock l(pend_lock);
-    for (const pending *p : pend)
+    if (__builtin_expect(__atomic_load_n(&o->async_io_inflight, __ATOMIC_ACQUIRE) == 0, 1)) return false;
+    PendShard &S = pend_shard_for(o);
+    if (__builtin_expect(__atomic_load_n(&S.queued[write ? 1 : 0], __ATOMIC_ACQUIRE) == 0, 1)) return false;
+    tt::ScopedLock l(S.lock);
+    for (const pending *p = S.head; p; p = p->shard_next)
         if (p->o == o && p->write == write && p->listen_fd < 0 && !p->cancelled) return true;
     return false;
 }
@@ -2361,6 +2385,7 @@ void uring_done(void *ctx)
 void *worker(void *arg)
 {
     pending *p = (pending *)arg;
+    PendShard &S = pend_shard_for(p->o);
     int fd = p->fd;
     DWORD status = ST_CANCELLED, bytes = 0;
     if (p->listen_fd >= 0) status = accept_client(p);
@@ -2369,7 +2394,7 @@ void *worker(void *arg)
         bool pre_cancelled = false;
         for (;;) {
             {
-                tt::ScopedLock l(pend_lock);
+                tt::ScopedLock l(S.lock);
                 if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); pre_cancelled = true; break; }
                 if (!p->ahead) break;
             }
@@ -2384,7 +2409,7 @@ void *worker(void *arg)
             uint64_t evv = 0;
             while (read(p->cancel, &evv, sizeof evv) == (ssize_t)sizeof evv) {}
             {
-                tt::ScopedLock l(pend_lock);
+                tt::ScopedLock l(S.lock);
                 if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); pre_cancelled = true; }
             }
         }
@@ -2410,7 +2435,7 @@ void *worker(void *arg)
                 if (tt_pipe_xpw_wait(p->o, p->cancel)) {
                     uint64_t evv = 0;
                     while (read(p->cancel, &evv, sizeof evv) == (ssize_t)sizeof evv) {}
-                    tt::ScopedLock l(pend_lock);
+                    tt::ScopedLock l(S.lock);
                     if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
                 }
                 continue;
@@ -2425,7 +2450,7 @@ void *worker(void *arg)
                     uint64_t evv = 0;
                     while (read(p->cancel, &evv, sizeof evv) == (ssize_t)sizeof evv) {}
                     {
-                        tt::ScopedLock l(pend_lock);
+                        tt::ScopedLock l(S.lock);
                         if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
                     }
                     p->untried = true;
@@ -2438,7 +2463,7 @@ void *worker(void *arg)
             if (pf[1].revents) {
                 uint64_t evv = 0;
                 while (read(p->cancel, &evv, sizeof evv) == (ssize_t)sizeof evv) {}
-                tt::ScopedLock l(pend_lock);
+                tt::ScopedLock l(S.lock);
                 if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
                 continue;
             }
@@ -2459,9 +2484,9 @@ void *worker(void *arg)
     if (p->pipe_qw_bytes) { tt_pipe_qw_sub(p->o, p->pipe_qw_bytes, p->pipe_qw_gen); p->pipe_qw_bytes = 0; }
     if (status == ST_PIPE_CLOSING) status = ST_PIPE_BROKEN;   /* it pended (q1440.broken.write.*.overlapped.other_end_closed: C000014B) */
     {
-        tt::ScopedLock l(pend_lock);
+        tt::ScopedLock l(S.lock);
         p->finishing = true;
-        __atomic_add_fetch(&pend_finishing, 1u, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&S.finishing, 1u, __ATOMIC_SEQ_CST);
     }
     tt_test_io_pause(0);
     complete_pending(p, status, bytes);
@@ -2479,9 +2504,9 @@ void *worker(void *arg)
     tt_test_io_pause(1);
     tt_object_release(p->o);
     {
-        tt::ScopedLock l(pend_lock);
-        pend_erase_locked(p);
-        __atomic_sub_fetch(&pend_finishing, 1u, __ATOMIC_SEQ_CST);
+        tt::ScopedLock l(S.lock);
+        pend_erase_locked(S, p);
+        __atomic_sub_fetch(&S.finishing, 1u, __ATOMIC_SEQ_CST);
     }
     tt_cancel_wake();
     delete p;
@@ -2692,9 +2717,10 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         __atomic_add_fetch(&o->nt_busy, 1u, __ATOMIC_ACQ_REL);
         p->busy = true;
     }
+    PendShard &S = pend_shard_for(o);
     bool closed;
     {
-        tt::ScopedLock l(pend_lock);
+        tt::ScopedLock l(S.lock);
         inflight_begin(p);
         closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
                  __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
@@ -2704,7 +2730,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                 p->pipe_qw_gen = tt_pipe_qw_add(o, p->pipe_qw_bytes);
                 p->untried = true;
             }
-            pend_push_locked(p);
+            pend_push_locked(S, p);
         }
         else tt_cancel_finishing(true);
     }
@@ -2730,7 +2756,8 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("iocp async io: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
         pthread_attr_destroy(&a);
-        { tt::ScopedLock l(pend_lock); pend_erase_locked(p); }
+        { tt::ScopedLock l(S.lock); pend_erase_locked(S, p); }
+        tt_cancel_wake();
         tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
         ov_wake_if_needed(ov);
         clear_busy(p);
@@ -2793,13 +2820,14 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
      * left CancelIoEx without effect, a terminated one left the request pending for good) */
     tt_nosuspend_enter();
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    PendShard &S = pend_shard_for(o);
     bool closed;
     {
-        tt::ScopedLock l(pend_lock);
+        tt::ScopedLock l(S.lock);
         inflight_begin(p);
         closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
                  __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
-        if (!closed) pend_push_locked(p);
+        if (!closed) pend_push_locked(S, p);
         else tt_cancel_finishing(true);
     }
     if (closed) {
@@ -2822,7 +2850,8 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     if (!ok) {
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("iocp connect_pipe: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
-        { tt::ScopedLock l(pend_lock); pend_erase_locked(p); }
+        { tt::ScopedLock l(S.lock); pend_erase_locked(S, p); }
+        tt_cancel_wake();
         transfer_done(o, skip_pipe_done);
         close(p->cancel); inflight_end(p); tt_object_release(o); delete p;
         tt_ov_store(ov, 0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, 0);
@@ -2847,37 +2876,65 @@ extern void tt_mailslot_last_close(tt_object *o);
 extern bool tt_mailslot_cancel_sync(uint64_t serial);
 /* the object's pending operations: all, the one with this OVERLAPPED, or those a thread issued. ST_PIPE_BROKEN is the last close of a pipe
  * end: its writes wait on (tt_pipe_last_close) */
-static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWORD status = ST_CANCELLED)
+static bool cancel_shard(PendShard &S, tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWORD status)
 {
     bool any = false;
-    tt::ScopedLock l(pend_lock);
-    for (pending *p : pend)
+    tt::ScopedLock l(S.lock);
+    for (pending *p = S.head; p; p = p->shard_next)
         if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && !p->cancelled && !p->finishing && !(status == ST_PIPE_BROKEN && p->write)) {
             p->cancelled = true;
+            if (p->counted_queued) {
+                p->counted_queued = false;
+                __atomic_sub_fetch(&S.queued[p->write ? 1 : 0], 1u, __ATOMIC_RELEASE);
+            }
             __atomic_store_n(&p->cancel_status, status, __ATOMIC_RELEASE);
             if (p->ahead) pend_unlink_chain_locked(p);
             uint64_t one = 1; if (write(p->cancel, &one, 8) == 8) any = true;
         }
     return any;
 }
+static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only, DWORD status = ST_CANCELLED)
+{
+    if (o) return cancel_shard(pend_shard_for(o), o, ov, only, status);
+    bool any = false;
+    for (size_t i = 0; i < PEND_SHARDS; i++)
+        if (__atomic_load_n(&pend_shards[i].active, __ATOMIC_SEQ_CST) != 0 && cancel_shard(pend_shards[i], nullptr, ov, only, status))
+            any = true;
+    return any;
+}
 /* a write of the object waits in a thread of its own (no io_uring), which tt_async_behind does not know */
 bool tt_async_write_thread(const tt_object *o)
 {
     if (__atomic_load_n(&o->async_io_inflight, __ATOMIC_SEQ_CST) == 0) return false;
-    tt::ScopedLock l(pend_lock);
-    for (const pending *p : pend) if (p->o == o && p->write) return true;
+    PendShard &S = pend_shard_for(o);
+    tt::ScopedLock l(S.lock);
+    for (const pending *p = S.head; p; p = p->shard_next) if (p->o == o && p->write) return true;
     return false;
 }
 extern bool tt_uring_cancel_busy(tt_object *o, void *ov, tt_thread *only, bool files = false);
 extern bool tt_uring_finishing(const tt_object *o);
 extern "C" volatile int tt_process_exiting;
-/* a request of the object (worker(): of any) is completing right now */
-static bool any_finishing(const tt_object *o) { return __atomic_load_n(&pend_finishing, __ATOMIC_SEQ_CST) || tt_uring_finishing(o); }
+/* a request of the object (worker(): in its shard) is completing right now */
+static bool any_finishing(const tt_object *o)
+{
+    if (o) return __atomic_load_n(&pend_shard_for(o).finishing, __ATOMIC_SEQ_CST) != 0 || tt_uring_finishing(o);
+    for (size_t i = 0; i < PEND_SHARDS; i++)
+        if (__atomic_load_n(&pend_shards[i].finishing, __ATOMIC_SEQ_CST) != 0) return true;
+    return tt_uring_finishing(o);
+}
+static bool shard_cancel_busy(PendShard &S, tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
+{
+    tt::ScopedLock l(S.lock);
+    for (pending *p = S.head; p; p = p->shard_next)
+        if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && (p->cancelled || p->finishing)) return true;
+    return false;
+}
 static bool pend_cancel_busy(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 {
-    tt::ScopedLock l(pend_lock);
-    for (pending *p : pend)
-        if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && (p->cancelled || p->finishing)) return true;
+    if (o) return shard_cancel_busy(pend_shard_for(o), o, ov, only);
+    for (size_t i = 0; i < PEND_SHARDS; i++)
+        if (__atomic_load_n(&pend_shards[i].active, __ATOMIC_SEQ_CST) != 0 && shard_cancel_busy(pend_shards[i], nullptr, ov, only))
+            return true;
     return false;
 }
 /* the lists first: an operation leaves them and enters cancel_left in one critical section */

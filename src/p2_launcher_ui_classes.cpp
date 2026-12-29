@@ -14151,10 +14151,12 @@ public:
     HRESULT WINAPI get_Count(LONG *plCount) override
     {
         if (!tt_probe_write_obj(plCount)) return E_POINTER;
-        if (!dir_still_exists()) { *plCount = 0; return S_OK; }
-        tt::ScopedLock lk(mu_);
-        *plCount = (LONG)entries_.size();
-        return S_OK;
+        LONG cnt = 0;
+        if (dir_still_exists()) {
+            tt::ScopedLock lk(mu_);
+            cnt = (LONG)entries_.size();
+        }
+        return p2_poke(plCount, cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_Application(IDispatch **ppid) override
     {

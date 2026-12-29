@@ -21111,3 +21111,8 @@ src/fusion.cpp                        ^test_h33_p1_dwt_dcp_rpc_1440\b
 src/spawn.cpp                         ^test_h33_p1_dwt_dcp_rpc_1440\b
 src/shobj.cpp                         ^test_h33_p1_dwt_dcp_rpc_1440\b
 tests/test_h33_p1_dwt_dcp_rpc_1440.c  ^test_h33_p1_dwt_dcp_rpc_1440\b
+# test_h33_p1_iocp_d3d10_p2l_1440: Bug Hunt 33 P1/P2 (iocp H33-CONT-04, d3d10 H33-AV-01/H33-SC-09, p2_launcher_ui_classes H33-AV-03)
+src/iocp.cpp                              ^test_h33_p1_iocp_d3d10_p2l_1440\b
+src/d3d10.cpp                             ^test_h33_p1_iocp_d3d10_p2l_1440\b
+src/p2_launcher_ui_classes.cpp            ^test_h33_p1_iocp_d3d10_p2l_1440\b
+tests/test_h33_p1_iocp_d3d10_p2l_1440.c   ^test_h33_p1_iocp_d3d10_p2l_1440\b
