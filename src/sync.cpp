@@ -6643,7 +6643,7 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintpt
         bool win_shared = (v & SRW_EXCL) && (v & SRW_SHARED_MASK) && !(v & (SRW_SWAIT | SRW_WBARRIER | SRW_WWAIT_MASK));
         if ((!(v & SRW_EXCL) && (!(v & (SRW_WBARRIER | SRW_WWAIT_MASK)) || (slept && (v & SRW_RTURN)))) || win_shared) {
             if ((v & SRW_SHARED_MASK) == SRW_SHARED_MASK) { __builtin_ia32_pause(); continue; }
-            if (__atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+            if (__atomic_compare_exchange_n(s, &v, (v & ~SRW_EXCL) + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
             continue;
         }
         if (spin < spin_lim && !(v & (SRW_SWAIT | SRW_WWAIT_MASK))) { __builtin_ia32_pause(); continue; }
@@ -6708,13 +6708,27 @@ static WINAPI TT_NOSP void tt_ReleaseSRWLockExclusive(SRWLOCK *l)
         }
     }
 }
+TT_COLD_FN static uintptr_t cold_srw_release_shared_excl(uintptr_t a, uintptr_t)
+{
+    uint32_t *s = (uint32_t *)a;
+    if (__atomic_load_n(s, __ATOMIC_RELAXED) & SRW_RTURN)
+        __atomic_and_fetch(s, ~SRW_RTURN, __ATOMIC_RELEASE);
+    tt_ReleaseSRWLockExclusive((SRWLOCK *)s);
+    return 0;
+}
 static WINAPI TT_NOSP void tt_ReleaseSRWLockShared(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l;
     uint32_t v = __atomic_sub_fetch(s, SRW_SHARED_ONE, __ATOMIC_RELEASE);
-    if ((v & SRW_SHARED_MASK) == 0 && (v & SRW_RTURN)) v = __atomic_and_fetch(s, ~SRW_RTURN, __ATOMIC_RELEASE);   /* the readers' turn ends */
-    if ((v & SRW_SHARED_MASK) == 0 && (v & SRW_WWAIT_MASK))
-        TT_COLD_CALL(cold_srw_wake_excl, s, 0);
+    if (__builtin_expect((v & SRW_SHARED_MASK) == 0, 0)) {
+        if (__builtin_expect((v & SRW_EXCL) != 0, 0)) {
+            TT_COLD_CALL(cold_srw_release_shared_excl, s, 0);
+            return;
+        }
+        if (v & SRW_RTURN) v = __atomic_and_fetch(s, ~SRW_RTURN, __ATOMIC_RELEASE);   /* the readers' turn ends */
+        if (v & SRW_WWAIT_MASK)
+            TT_COLD_CALL(cold_srw_wake_excl, s, 0);
+    }
 }
 static WINAPI BOOLEAN tt_TryAcquireSRWLockExclusive(SRWLOCK *l)
 {
@@ -6734,7 +6748,7 @@ static WINAPI TT_NOSP BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
     uint32_t *s = (uint32_t *)l, v = __atomic_load_n(s, __ATOMIC_RELAXED);
     bool win_shared = (v & SRW_EXCL) && (v & SRW_SHARED_MASK) && !(v & (SRW_SWAIT | SRW_WBARRIER | SRW_WWAIT_MASK));
     if (__builtin_expect((!(v & (SRW_EXCL | SRW_WBARRIER | SRW_WWAIT_MASK)) || win_shared) && (v & SRW_SHARED_MASK) != SRW_SHARED_MASK, 1))
-        return __atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+        return __atomic_compare_exchange_n(s, &v, (v & ~SRW_EXCL) + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
     return v & (SRW_EXCL | SRW_SHARED_MASK | SRW_SWAIT) ? FALSE : (BOOLEAN)TT_COLD_CALL(cold_srw_try_shared_stopped, s, v);
 }
 void tt_srw_convert_excl_to_shared(void *lp)
@@ -7389,8 +7403,24 @@ static WINAPI BOOL init_once_begin_impl(INIT_ONCE *once, DWORD flags, BOOL *pend
         uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
         switch (v & 3) {
         case 0:
-            if (__atomic_compare_exchange_n(p, &v, (flags & 2) ? 3 : 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-                return init_once_store_pending(pending, TRUE, probe_pending);
+            if (probe_pending) {
+                NTSTATUS st = 0;
+                if (__builtin_expect(!pending || !tt_probe_write_range(pending, sizeof(BOOL), &st), 0))
+                    return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)st);
+            }
+            if (__atomic_compare_exchange_n(p, &v, (flags & 2) ? 3 : 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                if (probe_pending) {
+                    if (__builtin_expect(!tt_poke(pending, (BOOL)TRUE), 0)) {
+                        uintptr_t exp = (flags & 2) ? 3 : 1;
+                        if (__atomic_compare_exchange_n(p, &exp, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                            tt_WakeByAddressAll(p);
+                        return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)(tt_peek_fault_vm == 1 ? 0x80000001u : 0xC0000005u));
+                    }
+                    return TRUE;
+                }
+                *pending = TRUE;
+                return TRUE;
+            }
             continue;
         case 1:   /* a synchronous initialisation in progress: wait for it */
             if (flags & 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

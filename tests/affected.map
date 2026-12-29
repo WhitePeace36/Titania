@@ -21385,3 +21385,9 @@ src/process_thread.cpp                ^test_h38_p1_proc_fib_sip_1440\b
 src/fiber.cpp                         ^test_h38_p1_proc_fib_sip_1440\b
 src/crypt_sip.cpp                     ^test_h38_p1_proc_fib_sip_1440\b
 tests/test_h38_p1_proc_fib_sip_1440.c ^test_h38_p1_proc_fib_sip_1440\b
+# test_h39_p0_iocp_ws2_ac_1440: H39-UNW-02, H39-AIO-01, H39-AIO-07, H37-CONT-08, H38-KERN-03, H38-KERN-09, H39-AIO-04, H39-GAME-03
+src/iocp.cpp                          ^test_h39_p0_iocp_ws2_ac_1440\b
+src/sync.cpp                          ^test_h39_p0_iocp_ws2_ac_1440\b
+src/ws2_32_afd.cpp                    ^test_h39_p0_iocp_ws2_ac_1440\b
+src/anticheat.cpp                     ^test_h39_p0_iocp_ws2_ac_1440\b
+tests/test_h39_p0_iocp_ws2_ac_1440.c  ^test_h39_p0_iocp_ws2_ac_1440\b

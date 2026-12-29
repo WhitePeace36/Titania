@@ -208,7 +208,7 @@ extern int wait_spin;   /* sync.cpp */
 extern WINAPI void tt_count_lock_acquire_slow(uint32_t *l, int max_spin);   /* sync.cpp */
 extern void tt_test_io_pause(int when);
 namespace {
-struct packet { ULONG_PTR key; void *ov; DWORD status; ULONG_PTR bytes; uint64_t wcp_tag; void *deferred_iosb; };
+struct packet { ULONG_PTR key; void *ov; DWORD status; uint32_t wcp_pid; ULONG_PTR bytes; uint64_t wcp_tag; void *deferred_iosb; };
 /* A thread blocked on a port: an entry on the port's waiter stack (on its own stack). A post hands
  * the packet to the most recent waiter (Windows releases port waiters LIFO) and bumps that thread's
  * wake word, the one alertable waits sleep on, so an APC queued to it (tt_queue_apc bumps the same
@@ -476,11 +476,11 @@ static bool has_runnable_waiter(const port *p)
         if (!waiter_suspended(w)) return true;
     return false;
 }
-/* lock held (after leaving was unlinked): if leaving was looking on a limited port with packets waiting
- * and no other non-suspended waiter is looking, hand the looking role to an idle waiter. */
+/* lock held (after leaving was unlinked, or leaving == nullptr to ensure a looker exists): if packets wait
+ * on a limited port and no other non-suspended waiter is looking, hand the looking role to an idle waiter. */
 static tt_thread *lim_handoff_looker_locked(port *p, const waiter *leaving)
 {
-    if (!leaving->looking || p->count == 0 || !(p->fast_flags & PF_LIMITED) || (p->closed & PORT_SHARED))
+    if ((leaving && !leaving->looking) || p->count == 0 || !p->waiters || !(p->fast_flags & PF_LIMITED) || (p->closed & PORT_SHARED))
         return nullptr;
     for (waiter *w = p->waiters; w; w = w->next)
         if (w->looking && !waiter_suspended(w)) return nullptr;
@@ -670,25 +670,25 @@ static WINAPI __attribute__((noinline, cold)) void iocp_drain_retired(void)
         while (rem--) tt_object_release(d.o);
     }
 }
-struct wire { uint64_t key, ov, bytes; uint32_t status, pad; };
-static_assert(sizeof(wire) == 32 && PIPE_BUF % sizeof(wire) == 0, "one layout for 32- and 64-bit processes, written whole");
+struct wire { uint64_t key, ov, bytes, wcp_tag; uint32_t status, wcp_pid, pad[6]; };
+static_assert(sizeof(wire) == 64 && PIPE_BUF % sizeof(wire) == 0, "one layout for 32- and 64-bit processes, written whole");
 bool pipe_put(const port *p, const packet &pk)
 {
-    const wire w = { pk.key, (uintptr_t)pk.ov, pk.bytes, pk.status, 0 };
+    const wire w = { pk.key, (uintptr_t)pk.ov, pk.bytes, pk.wcp_tag, pk.status, pk.wcp_pid, {} };
     ssize_t r;
     do { r = write(p->sh->pipe, &w, sizeof w); } while (r < 0 && errno == EINTR);
     return r == (ssize_t)sizeof w;
 }
 size_t pipe_take(const port *p, packet *out, size_t max)
 {
-    wire w[64];
+    wire w[32];
     size_t n = 0;
     while (n < max) {
         ssize_t r;
         do { r = read(p->sh->pipe, w, std::min(max - n, std::size(w)) * sizeof *w); } while (r < 0 && errno == EINTR);
         if (r <= 0) break;
         for (size_t i = 0; i < (size_t)r / sizeof *w; i++)
-            out[n++] = { (ULONG_PTR)w[i].key, (void *)(uintptr_t)w[i].ov, w[i].status, (ULONG_PTR)w[i].bytes, 0, nullptr };
+            out[n++] = { (ULONG_PTR)w[i].key, (void *)(uintptr_t)w[i].ov, w[i].status, w[i].wcp_pid, (ULONG_PTR)w[i].bytes, w[i].wcp_tag, nullptr };
     }
     return n;
 }
@@ -781,11 +781,11 @@ WINAPI __attribute__((noinline, cold)) size_t ms_shared_take(port *p, packet *ou
     return n;
 }
 /* a post to a port with a sink: a thread pool's, or a shared one */
-WINAPI __attribute__((noinline, cold)) int ms_call_sink(port *p, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, void *deferred_iosb, bool announced)
+WINAPI __attribute__((noinline, cold)) int ms_call_sink(port *p, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, uint64_t wcp_tag, void *deferred_iosb, bool announced)
 {
     if (!__atomic_load_n(&p->sh, __ATOMIC_ACQUIRE)) { p->sink(key, ov, status, bytes); return 0; }
     if (deferred_iosb) ms_write_deferred_iosb(deferred_iosb, status, bytes);   /* (nobody else can) */
-    const packet pk = { key, ov, status, bytes, 0, nullptr };
+    const packet pk = { key, ov, status, wcp_tag ? (uint32_t)tt_self_pid() : 0u, bytes, wcp_tag, nullptr };
     tt_object *wake = nullptr;
     port_lock(p);
     bool ok = !p->sh->more.count && pipe_put(p, pk);
@@ -1041,7 +1041,15 @@ WINAPI __attribute__((noinline, cold)) int port_remove_limited(port *p, tt_threa
             p->take_seq++;
         }
         tls_iocp_id = p->id;
-        port_unlock(p);
+        tt_thread *handoff = (p->count != 0 && p->waiters) ? lim_handoff_looker_locked(p, nullptr) : nullptr;
+        if (handoff) {
+            port_release(p);
+            wake_thread(handoff);
+            iocp_thread_unref(handoff);
+            port_region_leave();
+        } else {
+            port_unlock(p);
+        }
         for (size_t i = 0; i < *got; i++)
             if (__builtin_expect(out[i].deferred_iosb != nullptr, 0))
                 ms_write_deferred_iosb(out[i].deferred_iosb, out[i].status, out[i].bytes);
@@ -1281,8 +1289,8 @@ WINAPI __attribute__((noinline, cold)) void run_apcs_now(void) { tt_run_apcs(); 
 WINAPI __attribute__((noinline, cold)) int ms_post_special(tt_object *o, port *p, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, uint64_t wcp_tag, void *deferred_iosb, bool announced, bool front)
 {
     if (__atomic_load_n(&p->sink, __ATOMIC_ACQUIRE) != NULL)
-        return ms_call_sink(p, key, ov, status, bytes, deferred_iosb, announced);
-    packet pk = { key, ov, status, bytes, wcp_tag, deferred_iosb };
+        return ms_call_sink(p, key, ov, status, bytes, wcp_tag, deferred_iosb, announced);
+    packet pk = { key, ov, status, wcp_tag ? (uint32_t)tt_self_pid() : 0u, bytes, wcp_tag, deferred_iosb };
     port_lock(p);
     if (announced) __atomic_sub_fetch(&p->announced, 1u, __ATOMIC_RELEASE);
     bool ok = front ? ring_push<true>(p, pk) : ring_push<false>(p, pk);
@@ -1305,7 +1313,7 @@ WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD
     if (__builtin_expect(!p, 0)) return 0;
     if (__builtin_expect(__atomic_load_n(&p->fast_flags, __ATOMIC_ACQUIRE) != 0, 0))
         return ms_post_special(o, p, key, ov, status, bytes, wcp_tag, deferred_iosb, announced, front);
-    packet pk = { key, ov, status, bytes, wcp_tag, deferred_iosb };
+    packet pk = { key, ov, status, wcp_tag ? (uint32_t)tt_self_pid() : 0u, bytes, wcp_tag, deferred_iosb };
     port_lock(p);
     if constexpr (announced) __atomic_sub_fetch(&p->announced, 1u, __ATOMIC_RELEASE);
     tt_thread *t = p->waiters ? hand_over_first(p, pk) : nullptr;
@@ -1424,8 +1432,10 @@ void tt_iocp_wait_cancel(void *block, void **outer)
     } else {
         port_unlock(p);
     }
-    if (st == W_PACKET)
-        iocp_post_wcp_ms<false, true>(obj, w->pk.key, w->pk.ov, w->pk.status, w->pk.bytes, w->pk.wcp_tag, w->pk.deferred_iosb);
+    if (st == W_PACKET) {
+        uint64_t tag = w->pk.wcp_pid == (uint32_t)tt_self_pid() ? w->pk.wcp_tag : 0;
+        iocp_post_wcp_ms<false, true>(obj, w->pk.key, w->pk.ov, w->pk.status, w->pk.bytes, tag, w->pk.deferred_iosb);
+    }
     __atomic_sub_fetch(&p->wait_q_pins, 1u, __ATOMIC_RELEASE);
     tt_nosuspend_leave();
 }
@@ -1459,6 +1469,25 @@ void tt_iocp_post_deferred(tt_object *o, ULONG_PTR key, void *ov, DWORD status, 
 {
     iocp_post_wcp_ms(o, key, ov, status, bytes, 0, deferred_iosb);
 }
+/* lock held: inspect or remove a matching wcp_tag entry in ring r (0: absent, 1: removed, 2: present) */
+static int ring_wcp_op(port *r, uint64_t wcp_tag, uint32_t wcp_pid, bool remove)
+{
+    for (uint32_t i = 0; i < r->count; i++) {
+        uint32_t pos = (r->head + i) & (r->cap - 1);
+        if (r->ring[pos].wcp_tag == wcp_tag && r->ring[pos].wcp_pid == wcp_pid) {
+            if (!remove) return 2;
+            if (i == 0) {
+                r->head = (r->head + 1) & (r->cap - 1);
+            } else {
+                for (uint32_t j = i; j + 1 < r->count; j++)
+                    r->ring[(r->head + j) & (r->cap - 1)] = r->ring[(r->head + j + 1) & (r->cap - 1)];
+            }
+            __atomic_store_n(&r->count, r->count - 1, __ATOMIC_RELEASE);
+            return 1;
+        }
+    }
+    return 0;
+}
 /* WaitCompletionPacket queue inspection/removal: returns 0 (not in ring / already dequeued),
  * 1 (removed from ring when remove==true), 2 (still in ring when remove==false). */
 int tt_iocp_wcp_queue_op(tt_object *o, uint64_t wcp_tag, bool remove)
@@ -1466,22 +1495,65 @@ int tt_iocp_wcp_queue_op(tt_object *o, uint64_t wcp_tag, bool remove)
     if (!o || !wcp_tag) return 0;
     port *p = port_of(o);
     if (!p) return 0;
+    const uint32_t self_pid = (uint32_t)tt_self_pid();
     port_lock(p);
-    for (uint32_t i = 0; i < p->count; i++) {
-        uint32_t pos = (p->head + i) & (p->cap - 1);
-        if (p->ring[pos].wcp_tag == wcp_tag) {
-            if (!remove) { port_unlock(p); return 2; }
-            if (i == 0) {
-                p->head = (p->head + 1) & (p->cap - 1);
+    if (int r = ring_wcp_op(p, wcp_tag, self_pid, remove)) {
+        if (r == 1) {
+            if (p->sh) {
+                if (!shared_publish(p) && p->sh->parked) port_kick(p);
             } else {
-                for (uint32_t j = i; j + 1 < p->count; j++) {
-                    p->ring[(p->head + j) & (p->cap - 1)] = p->ring[(p->head + j + 1) & (p->cap - 1)];
+                publish_count(p);
+            }
+        }
+        port_unlock(p);
+        return r;
+    }
+    if (p->sh) {
+        if (int r = ring_wcp_op(&p->sh->more, wcp_tag, self_pid, remove)) {
+            if (r == 1 && !shared_publish(p) && p->sh->parked) port_kick(p);
+            port_unlock(p);
+            return r;
+        }
+        if (pipe_some(p)) {
+            packet sbo[16];
+            size_t sn = pipe_take(p, sbo, std::size(sbo));
+            std::vector<packet> extra;
+            if (sn == std::size(sbo)) {
+                for (;;) {
+                    packet tmp[16];
+                    size_t got = pipe_take(p, tmp, std::size(tmp));
+                    if (!got) break;
+                    if (!tt::try_vec_grow(extra, extra.size() + got)) {
+                        /* OOM: push this unread-into-vector batch back to front of more after rewrite */
+                        for (size_t i = got; i > 0; i--) ring_push<true>(&p->sh->more, tmp[i - 1]);
+                        port_kick(p);
+                        break;
+                    }
+                    extra.insert(extra.end(), tmp, tmp + got);
+                    if (got < std::size(tmp)) break;
                 }
             }
-            __atomic_store_n(&p->count, p->count - 1, __ATOMIC_RELEASE);
-            publish_count(p);
+            const size_t total = sn + extra.size();
+            auto at = [&](size_t i) -> const packet & { return i < sn ? sbo[i] : extra[i - sn]; };
+            size_t hit = SIZE_MAX;
+            for (size_t i = 0; i < total; i++) {
+                if (at(i).wcp_tag == wcp_tag && at(i).wcp_pid == self_pid) { hit = i; break; }
+            }
+            size_t spill = total;
+            for (size_t i = 0; i < total; i++) {
+                if (remove && i == hit) continue;
+                if (!pipe_put(p, at(i))) { spill = i; break; }
+            }
+            if (spill < total) {
+                for (size_t i = total; i > spill; i--) {
+                    if (remove && i - 1 == hit) continue;
+                    ring_push<true>(&p->sh->more, at(i - 1));
+                }
+                port_kick(p);
+            }
+            if (hit != SIZE_MAX && remove && !shared_publish(p) && p->sh->parked) port_kick(p);
             port_unlock(p);
-            return 1;
+            return hit != SIZE_MAX ? (remove ? 1 : 2) : 0;
         }
     }
     port_unlock(p);
@@ -2040,11 +2112,11 @@ enum { PEND_SHARDS = 64 };
 struct alignas(64) PendShard {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pending *head = nullptr;
-    uint32_t active = 0;           /* atomic: worker() requests currently listed in this shard */
-    uint32_t finishing = 0;        /* atomic: finishing worker() requests in this shard */
-    uint32_t queued[2] = { 0, 0 }; /* atomic: non-listen, non-cancelled requests per direction */
+    alignas(64) uint32_t active = 0; /* atomic: worker() requests currently listed in this shard */
+    uint32_t finishing = 0;          /* atomic: finishing worker() requests in this shard */
+    uint32_t queued[2] = { 0, 0 };   /* atomic: non-listen, non-cancelled requests per direction */
 };
-static_assert(alignof(PendShard) >= 64 && (sizeof(PendShard) % 64) == 0);
+static_assert(alignof(PendShard) >= 64 && (sizeof(PendShard) % 64) == 0 && offsetof(PendShard, active) >= 64);
 PendShard pend_shards[PEND_SHARDS];
 inline size_t pend_shard_idx(const tt_object *o)
 {
@@ -3052,17 +3124,20 @@ void tt_io_last_close(tt_object *o)
 struct UnwindRef : tt_unwind_entry {
     tt_object *p = nullptr;
     static void drop(void *o) { if (o) tt_object_release((tt_object *)o); }
-    explicit UnwindRef(HANDLE h, int type = 0, DWORD *rights_out = nullptr) : tt_unwind_entry(nullptr, drop) {
+    [[gnu::always_inline]] explicit UnwindRef(HANDLE h, int type = 0, DWORD *rights_out = nullptr) : tt_unwind_entry(nullptr, drop) {
         if (rights_out) *rights_out = 0;
         tt_nosuspend_enter();
         p = rights_out ? tt_handle_get_ms(h, type, rights_out) : tt::handle(h, type).release();
-        if (p && at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e)
+        if (p && at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
             tt_unwind_locks.e[at].obj = p;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        }
         tt_nosuspend_leave();
     }
-    ~UnwindRef() {
+    [[gnu::always_inline]] ~UnwindRef() {
         tt_nosuspend_enter();
         if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (p) tt_object_release(p);
         tt_nosuspend_leave();
     }
@@ -3073,34 +3148,58 @@ struct UnwindRef : tt_unwind_entry {
     explicit operator bool() const { return p != nullptr; }
 };
 struct UnwindNtPins : tt_unwind_entry {
-    tt_nt_req *pins[32];
-    size_t idx = 0, count = 0;
+    struct Box {
+        size_t idx, count;
+        tt_nt_req *pins[32];
+    };
+    Box *box = nullptr;
+    size_t count = 0;
     static void drop(void *v) {
-        auto *s = (UnwindNtPins *)v;
-        if (!s) return;
-        for (size_t i = s->idx; i < s->count; i++)
-            if (s->pins[i]) { tt_nt_req *q = s->pins[i]; s->pins[i] = nullptr; tt_nt_req_unpin(q); }
+        auto *b = (Box *)v;
+        if (!b) return;
+        for (size_t i = b->idx; i < b->count; i++)
+            if (b->pins[i]) { tt_nt_req *q = b->pins[i]; b->pins[i] = nullptr; tt_nt_req_unpin(q); }
+        free(b);
     }
-    explicit UnwindNtPins(void *key) : tt_unwind_entry(nullptr, drop) {
+    [[gnu::always_inline]] explicit UnwindNtPins(void *key) : tt_unwind_entry(nullptr, drop) {
+        tt_nt_req *tmp[32];
         tt_nosuspend_enter();
-        count = tt_nt_req_find_pin_all(key, pins, 32);
-        if (count && at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e)
-            tt_unwind_locks.e[at].obj = this;
+        size_t n = tt_nt_req_find_pin_all(key, tmp, 32);
+        if (n) {
+            box = (Box *)malloc(sizeof(Box));
+            if (box) {
+                box->idx = 0;
+                box->count = n;
+                memcpy(box->pins, tmp, n * sizeof(tt_nt_req *));
+                count = n;
+                if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
+                    tt_unwind_locks.e[at].obj = box;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                }
+            } else {
+                for (size_t i = 0; i < n; i++) tt_nt_req_unpin(tmp[i]);
+            }
+        }
         tt_nosuspend_leave();
     }
+    tt_nt_req *pin_at(size_t i) const { return box ? box->pins[i] : nullptr; }
     void unpin_next() {
+        if (!box) return;
         tt_nosuspend_enter();
-        if (idx < count) {
-            tt_nt_req *q = pins[idx];
-            pins[idx++] = nullptr;
+        if (box->idx < box->count) {
+            tt_nt_req *q = box->pins[box->idx];
+            box->pins[box->idx++] = nullptr;
             if (q) tt_nt_req_unpin(q);
         }
         tt_nosuspend_leave();
     }
-    ~UnwindNtPins() {
+    [[gnu::always_inline]] ~UnwindNtPins() {
         tt_nosuspend_enter();
         if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
-        drop(this);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        Box *b = box;
+        box = nullptr;
+        if (b) drop(b);
         tt_nosuspend_leave();
     }
     UnwindNtPins(const UnwindNtPins &) = delete;
@@ -3168,7 +3267,7 @@ static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
         UnwindNtPins up(ov);
         if (up.count) {
             for (size_t i = 0; i < up.count; i++) {
-                if (cancel_all_kinds(o.get(), (OVERLAPPED_ *)up.pins[i], NULL)) any = true;
+                if (cancel_all_kinds(o.get(), (OVERLAPPED_ *)up.pin_at(i), NULL)) any = true;
                 up.unpin_next();
             }
         } else {
@@ -3993,7 +4092,7 @@ static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
         UnwindNtPins up(req);
         if (up.count) {
             for (size_t i = 0; i < up.count; i++) {
-                if (cancel_all_kinds(o.get(), (OVERLAPPED_ *)up.pins[i], NULL)) any = true;
+                if (cancel_all_kinds(o.get(), (OVERLAPPED_ *)up.pin_at(i), NULL)) any = true;
                 up.unpin_next();
             }
         } else {

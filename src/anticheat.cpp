@@ -387,13 +387,16 @@ int tt_anticheat_launcher(const char *unix_exe)
     /* a directory beside the program: SBO on stack (< 4 KiB frame) with heap fallback for long paths */
     char p_sbo[512];
     size_t dl = (size_t)(base - unix_exe);
-    size_t need = (dl ? dl : 2) + 16;
+    size_t base_dl = dl ? dl : 2;
+    if (base_dl > SIZE_MAX - 24) return 0;
+    size_t need = base_dl + 24;
     tt::Malloc<char> p_heap(need > sizeof p_sbo ? (char *)malloc(need) : nullptr);
     if (need > sizeof p_sbo && !p_heap) return 0;
     char *p = p_heap ? p_heap.get() : p_sbo;
     if (!dl) { p[0] = '.'; p[1] = '/'; dl = 2; } else memcpy(p, unix_exe, dl);
     auto beside = [&](const char *name) { struct stat st; strcpy(p + dl, name); return !stat(p, &st) && S_ISDIR(st.st_mode); };
-    bool eac_dir = eac && beside("EasyAntiCheat");
+    bool eac_dir = eac && (beside("EasyAntiCheat") || beside("easyanticheat")
+                           || beside("EasyAntiCheat_EOS") || beside("easyanticheat_eos"));
     bool be_dir = false;
     if (be) {
         /* the spellings games ship (Windows does not care about case; belauncher's lookup of BattlEye\BELauncher.ini
@@ -402,6 +405,26 @@ int tt_anticheat_launcher(const char *unix_exe)
         size_t bl = strlen(base);
         be_dir = strcasestr(base, "battleye") || (bl > 7 && !strcasecmp(base + bl - 7, "_be.exe")) || beside("BattlEye")
                  || beside("Battleye") || beside("battleye");
+    }
+    if ((eac && !eac_dir) || (be && !be_dir)) {
+        p[dl] = '\0';
+        if (DIR *d = opendir(p)) {
+            int dfd = dirfd(d);
+            auto entry_is_dir = [&](const dirent *e) {
+                if (e->d_type == DT_DIR) return true;
+                if (e->d_type != DT_UNKNOWN && e->d_type != DT_LNK) return false;
+                struct stat st;
+                return dfd >= 0 && !fstatat(dfd, e->d_name, &st, 0) && S_ISDIR(st.st_mode);
+            };
+            while (dirent *e = readdir(d)) {
+                if (eac && !eac_dir && (!strcasecmp(e->d_name, "easyanticheat") || !strcasecmp(e->d_name, "easyanticheat_eos")) && entry_is_dir(e))
+                    eac_dir = true;
+                else if (be && !be_dir && !strcasecmp(e->d_name, "battleye") && entry_is_dir(e))
+                    be_dir = true;
+                if ((!eac || eac_dir) && (!be || be_dir)) break;
+            }
+            closedir(d);
+        }
     }
     if (!eac_dir && !be_dir) return 0;
     std::string name;

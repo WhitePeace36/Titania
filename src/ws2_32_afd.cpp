@@ -17,6 +17,7 @@
  */
 #include "ws2_32_internal.h"
 #include "util/filetime.h"
+#include "util/nosuspend.h"
 #include "util/open_eintr.h"
 #include "nt_due.h"
 #include "nt_io.h"
@@ -57,20 +58,21 @@ constexpr size_t AFD_SHARDS = 64;
 constexpr size_t OWNER_BUCKETS = 64;
 constexpr size_t ISSUER_BUCKETS = 16;
 struct alignas(64) afd_owner_shard {
-    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
-    uint32_t count = 0;                    /* atomic: active polls in this shard */
+    alignas(64) uint32_t count = 0;        /* atomic: active polls in this shard */
+    alignas(64) pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     afd_poll *buckets[OWNER_BUCKETS] = {};
 };
 struct alignas(64) afd_issuer_shard {
-    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
-    uint32_t count = 0;                    /* atomic: active cancel_on_exit polls in this shard */
+    alignas(64) uint32_t count = 0;        /* atomic: active cancel_on_exit polls in this shard */
+    alignas(64) pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     afd_poll *buckets[ISSUER_BUCKETS] = {};
 };
+static_assert(offsetof(afd_owner_shard, m) >= 64 && offsetof(afd_issuer_shard, m) >= 64);
 afd_owner_shard owner_shards[AFD_SHARDS];
 afd_issuer_shard issuer_shards[AFD_SHARDS];
 alignas(64) pthread_mutex_t timer_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<afd_poll *> timed_heap;        /* min-heap of live timed polls by deadline (timer_lock) */
-uint32_t afd_exit_watch;                   /* atomic count of active polls with cancel_on_exit */
+alignas(64) uint32_t afd_exit_watch;       /* atomic count of active polls with cancel_on_exit */
 
 static inline size_t owner_hash(const tt_object *o)
 {
@@ -583,6 +585,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         return 0;
     }
     if (!reactor_ensure()) return (NTSTATUS)0xC000009A;   /* (its timeout needs the reactor too) */
+    tt::NoSuspend ns;   /* keep registration, afd_exit_watch, claim_poll/finishing, poll_release & afd_finish atomic vs TerminateThread/SuspendThread */
     bool keep_on_exit = (o->port != nullptr && r->ctx != nullptr && r->ev == nullptr);
     uint64_t issuer = tt_issuer();
     bool cancel_on_exit = !keep_on_exit && issuer != 0;
