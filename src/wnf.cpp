@@ -39,6 +39,7 @@
 
 extern bool tt_process_is_shutting_down(void);   /* process_thread.cpp */
 extern bool tt_process_is_terminating(void);
+extern bool tt_caller_is_system_service(void);   /* security_objects.cpp */
 extern "C" bool tt_tp_queue_work_internal(DWORD (WINAPI *fn)(void *), void *ctx);   /* threadpool.cpp */
 
 namespace {
@@ -49,9 +50,14 @@ const NTSTATUS_ ST_SUCCESS = 0, ST_UNSUCCESSFUL = (NTSTATUS_)0xC0000001,
                 ST_INVALID_PARAMETER = (NTSTATUS_)0xC000000D, ST_NO_MEMORY = (NTSTATUS_)0xC0000017,
                 ST_ACCESS_DENIED_ = (NTSTATUS_)0xC0000022, ST_BUFFER_TOO_SMALL = (NTSTATUS_)0xC0000023,
                 ST_OBJECT_TYPE_MISMATCH = (NTSTATUS_)0xC0000024, ST_OBJECT_NAME_NOT_FOUND_ = (NTSTATUS_)0xC0000034,
-                ST_UNKNOWN_REVISION = (NTSTATUS_)0xC0000058, ST_INVALID_ACL = (NTSTATUS_)0xC0000077,
+                ST_UNKNOWN_REVISION = (NTSTATUS_)0xC0000058, ST_PRIVILEGE_NOT_HELD = (NTSTATUS_)0xC0000061,
+                ST_INVALID_ACL = (NTSTATUS_)0xC0000077,
                 ST_INVALID_SID = (NTSTATUS_)0xC0000078, ST_INVALID_SECURITY_DESCR = (NTSTATUS_)0xC0000079,
                 ST_DATATYPE_MISALIGNMENT = (NTSTATUS_)0x80000002, ST_NO_MORE_ENTRIES = (NTSTATUS_)0x8000001A;
+const DWORD WNF_ACCESS_READ_   = 0x00000001u;
+const DWORD WNF_ACCESS_WRITE_  = 0x00000002u;
+const DWORD WNF_ACCESS_DELETE_ = 0x00010000u;
+const GENERIC_MAPPING_ kWnfMap = { 0x00020001u, 0x00020002u, 0x00020000u, 0x001F0003u };
 const uint64_t WNF_SHEL_FOREGROUND = 0x0D83063EA3BC7875ull;   /* WNF_SHEL, sequence 15: the foreground process id */
 const uint64_t WNF_NAME_XOR_KEY = 0x41C64E6DA3BC0074ull;
 
@@ -79,6 +85,7 @@ struct wnf_state_entry {
     uint8_t type_id[16] = {};
     uint32_t stamp = 0;
     std::vector<uint8_t> data;
+    std::vector<BYTE> sd;
 };
 struct wnf_ksub {
     uint64_t id = 0;
@@ -437,6 +444,55 @@ static bool wnf_state_name_valid(uint64_t state)
     return true;
 }
 
+static DWORD wnf_token_il(token *t, bool *ac_out = nullptr)
+{
+    bool sys = (t == process_token() && tt_caller_is_system_service());
+    tt::ScopedLock l(t->lock);
+    if (ac_out) *ac_out = t->appcontainer;
+    if (t->kind & IMP_ANONYMOUS) return 0u;
+    if (sys || (t->acct == TOK_ACCT_SYSTEM && t->il < 0)) return 16384u;
+    return token_il(t);
+}
+
+/* Enforce stored self-relative SD + MIC on a WNF state entry (H46-ABI-05). */
+static bool wnf_check_access(const std::vector<BYTE> &sd, DWORD desired)
+{
+    if (sd.size() < 20u) return true;
+    TokRef eff((HANDLE)(LONG_PTR)-6);
+    if (!eff) return false;
+    if (token_type_imp(eff.t) && ((eff.t->kind & 0xFFu) < 2u || (eff.t->kind & IMP_ANONYMOUS)))
+        return false;
+    sd_view v;
+    if (!view_sd((const SD_ *)sd.data(), sd.size(), v)) return false;
+    DWORD granted = 0;
+    if (object_access_tok(v, desired, &kWnfMap, &granted, -6) != 0)
+        return false;
+    /* Enforce MIC NO_WRITE_UP for DELETE (0x10000), which is outside kWnfMap.GenericWrite. */
+    if (desired & WNF_ACCESS_DELETE_) {
+        DWORD label = 8192u, policy = 1u;
+        if (const ACL_ *s = (const ACL_ *)v.part[2]; s && s->AclSize >= sizeof(ACL_)) {
+            const BYTE *p = (const BYTE *)(s + 1), *lim = (const BYTE *)s + s->AclSize;
+            for (WORD i = 0; i < s->AceCount; i++) {
+                if ((size_t)(lim - p) < 4u) break;
+                WORD sz = tt_rd16_le(p + 2);
+                if (sz < 4u || (size_t)sz > (size_t)(lim - p)) break;
+                if (p[0] == 0x11 && !(p[1] & 0x08) && sz >= 20u && p[9] >= 1 && (size_t)sz >= 16u + 4u * (size_t)p[9]) {
+                    policy = tt_rd32_le(p + 4);
+                    label = tt_rd32_le(p + 8 + 8 + 4 * (p[9] - 1));
+                    break;
+                }
+                p += sz;
+            }
+        }
+        bool ac = false;
+        DWORD level = wnf_token_il(eff.t, &ac);
+        if (ac && level < 8192u && label <= 8192u) level = 8192u;
+        if (label > level && (policy & 1u /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */))
+            return false;
+    }
+    return true;
+}
+
 static WINAPI NTSTATUS_ tt_NtQueryWnfStateData(const uint64_t *state, const void *type, const void *scope, ULONG *stamp, void *buf, ULONG *size)
 {
     (void)type; (void)scope;
@@ -460,6 +516,8 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateData(const uint64_t *state, const void
             if (it == stmap.end())
                 return ST_OBJECT_NAME_NOT_FOUND_;
             const wnf_state_entry &e = it->second;
+            if (!wnf_check_access(e.sd, WNF_ACCESS_READ_))
+                return ST_ACCESS_DENIED_;
             st = e.stamp;
             need = (ULONG)e.data.size();
             if (need > 0 && buf && have >= need) {
@@ -493,6 +551,13 @@ static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, ui
     if (!out || !callback || !tt_code_callable(callback)) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (NTSTATUS_)pst;
+    if (state != WNF_SHEL_FOREGROUND) {
+        tt::ScopedLock lk(wnf_store_lock);
+        auto &stmap = wnf_states();
+        auto it = stmap.find(state);
+        if (it != stmap.end() && !wnf_check_access(it->second.sd, WNF_ACCESS_READ_))
+            return ST_ACCESS_DENIED_;
+    }
     if (state == WNF_SHEL_FOREGROUND) ensure_handover_helper();
     sub *s = new (std::nothrow) sub{ state, (wnf_callback)callback, context, stamp, false };
     if (!s) return ST_NO_MEMORY;
@@ -571,10 +636,6 @@ bool has_subscriber(uint64_t state)
     for (const wnf_ksub &ks : wnf_ksubs()) if (ks.state == state) return true;
     return false;
 }
-bool state_exists_locked(uint64_t state)
-{
-    return state == WNF_SHEL_FOREGROUND || wnf_states().count(state) != 0;
-}
 } // namespace
 
 /* NtQueryWnfStateNameInformation: WnfInfoStateNameExist (0), WnfInfoSubscribersPresent (1), WnfInfoIsQuiescent (2),
@@ -592,7 +653,17 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateNameInformation(const uint64_t *state,
     bool known = false;
     {
         tt::ScopedLock lk(wnf_store_lock);
-        known = state_exists_locked((uint64_t)state_val);
+        if ((uint64_t)state_val == WNF_SHEL_FOREGROUND) {
+            known = true;
+        } else {
+            auto &stmap = wnf_states();
+            auto it = stmap.find((uint64_t)state_val);
+            if (it != stmap.end()) {
+                if (!wnf_check_access(it->second.sd, WNF_ACCESS_READ_))
+                    return ST_ACCESS_DENIED;
+                known = true;
+            }
+        }
     }
     ULONG v = 0;
     if (cls == 0) v = known ? 1u : 0u;
@@ -632,6 +703,7 @@ static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const voi
         auto it = stmap.find((uint64_t)state_val);
         if (it == stmap.end()) return ST_OBJECT_NAME_NOT_FOUND;
         wnf_state_entry &e = it->second;
+        if (!wnf_check_access(e.sd, WNF_ACCESS_WRITE_)) return ST_ACCESS_DENIED;
         if (len > e.max_size) return ST_INVALID_PARAMETER;
         if (e.has_type && type && memcmp(e.type_id, staged_type, 16) != 0) return ST_INVALID_PARAMETER;
         if (check_stamp && e.stamp != match_stamp) return ST_UNSUCCESSFUL;
@@ -660,10 +732,11 @@ static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const voi
     return ST_SUCCESS;
 }
 
-/* Validate guest SECURITY_DESCRIPTOR following Win11 SeCaptureSecurityDescriptor two-phase order
- * (probe DACL -> SACL -> Owner -> Group, then validate contents). */
-static NTSTATUS_ wnf_validate_sd(const void *sd)
+/* Validate & capture guest SECURITY_DESCRIPTOR following Win11 SeCaptureSecurityDescriptor two-phase order
+ * (probe DACL -> SACL -> Owner -> Group, validate contents, then build self-relative SD with token defaults). */
+static NTSTATUS_ wnf_capture_sd(const void *sd, std::vector<BYTE> &sd_out)
 {
+    sd_out.clear();
     if (!sd) return ST_INVALID_PARAMETER;
     if ((uintptr_t)sd & 3u) return ST_DATATYPE_MISALIGNMENT;
     NTSTATUS pst = 0;
@@ -718,7 +791,8 @@ static NTSTATUS_ wnf_validate_sd(const void *sd)
         if (!tt_peek_copy(acl_snap[k].data(), p, acl_hdr[k].AclSize)) return ST_ACCESS_VIOLATION;
         memcpy(acl_snap[k].data(), &acl_hdr[k], sizeof(ACL_));
     }
-    BYTE sid_hdr[2][2] = {}; /* 0=Owner, 1=Group */
+    sid_buf sid_snap[2] = {}; /* 0=Owner, 1=Group */
+    BYTE sid_hdr[2][2] = {};
     for (int i = 0; i < 2; i++) {
         const BYTE *p = parts[i];
         if (!p && !part_oob[i]) continue;
@@ -727,7 +801,10 @@ static NTSTATUS_ wnf_validate_sd(const void *sd)
         if (!tt_probe_read_range(p, 8, &pst)) return (NTSTATUS_)pst;
         if (!tt_peek_copy(sid_hdr[i], p, sizeof sid_hdr[i])) return ST_ACCESS_VIOLATION;
         if (sid_hdr[i][1] <= 15u) {
-            if (!tt_probe_read_range(p, 8u + 4u * (size_t)sid_hdr[i][1], &pst)) return (NTSTATUS_)pst;
+            size_t slen = 8u + 4u * (size_t)sid_hdr[i][1];
+            if (!tt_probe_read_range(p, slen, &pst)) return (NTSTATUS_)pst;
+            if (!tt_peek_copy(sid_snap[i].b, p, slen)) return ST_ACCESS_VIOLATION;
+            memcpy(sid_snap[i].b, sid_hdr[i], sizeof sid_hdr[i]);
         }
     }
 
@@ -740,6 +817,77 @@ static NTSTATUS_ wnf_validate_sd(const void *sd)
         if (!parts[i]) continue;
         if (sid_hdr[i][0] != 1u || sid_hdr[i][1] > 15u) return ST_INVALID_SID;
     }
+
+    /* Enforce SeRelabelPrivilege if caller stamps a SACL mandatory label above caller IL. */
+    if ((ctrl & 0x0010u) && !acl_snap[1].empty()) {
+        const ACL_ *s = (const ACL_ *)acl_snap[1].data();
+        const BYTE *p = (const BYTE *)(s + 1), *lim = (const BYTE *)s + s->AclSize;
+        DWORD max_lbl = 0;
+        bool has_lbl = false;
+        for (WORD i = 0; i < s->AceCount; i++) {
+            if ((size_t)(lim - p) < 4u) break;
+            WORD sz = tt_rd16_le(p + 2);
+            if (sz < 4u || (size_t)sz > (size_t)(lim - p)) break;
+            if (p[0] == 0x11 && !(p[1] & 0x08) && sz >= 20u && p[9] >= 1 && (size_t)sz >= 16u + 4u * (size_t)p[9]) {
+                DWORD lbl = tt_rd32_le(p + 8 + 8 + 4 * (p[9] - 1));
+                if (!has_lbl || lbl > max_lbl) { max_lbl = lbl; has_lbl = true; }
+            }
+            p += sz;
+        }
+        if (has_lbl) {
+            TokRef eff((HANDLE)(LONG_PTR)-6);
+            DWORD caller_il = 0;
+            bool relabel = false;
+            if (eff) {
+                if (!(token_type_imp(eff.t) && ((eff.t->kind & 0xFFu) < 2u || (eff.t->kind & IMP_ANONYMOUS)))) {
+                    relabel = token_priv_enabled(eff.t, 32 /* SeRelabelPrivilege */);
+                }
+                caller_il = wnf_token_il(eff.t);
+            }
+            if (max_lbl > caller_il && !relabel)
+                return ST_PRIVILEGE_NOT_HELD;
+        }
+    }
+
+    sd_view v = {};
+    v.ctrl = (WORD)(ctrl & (0x0004u | 0x0010u | 0x0400u | 0x0800u | 0x1000u | 0x2000u));
+    sid_buf def_owner = {}, def_group = {};
+    if (!parts[0] || !parts[1]) {
+        TokRef t((HANDLE)(LONG_PTR)-6);
+        if (t) {
+            tt::ScopedLock l(t->lock);
+            if (!parts[0]) def_owner = token_owner_sid(t.t);
+            if (!parts[1]) def_group = t->group;
+        } else {
+            if (!parts[0]) def_owner = user_sid();
+            if (!parts[1]) def_group = none_group_sid();
+        }
+    }
+    v.part[0] = parts[0] ? sid_snap[0].b : def_owner.b;
+    v.part[1] = parts[1] ? sid_snap[1].b : def_group.b;
+    if (ctrl & 0x0010u) {
+        v.part[2] = acl_snap[1].empty() ? nullptr : acl_snap[1].data();
+        v.ctrl |= 0x0010u;
+    }
+    std::vector<BYTE> mapped_dacl;
+    eff_dacl def_dacl;
+    if (ctrl & 0x0004u) {
+        if (!acl_snap[0].empty()) {
+            tt_sec::acl_overflow = false;
+            mapped_dacl = tt_sec::mapped_acl((const ACL_ *)acl_snap[0].data(), &kWnfMap);
+            if (tt_sec::acl_overflow) return ST_INVALID_ACL;
+            v.part[3] = mapped_dacl.data();
+        } else {
+            v.part[3] = nullptr;
+        }
+        v.ctrl |= 0x0004u;
+    } else {
+        def_dacl = tt_sec::default_dacl(&kWnfMap);
+        v.part[3] = def_dacl.null ? nullptr : def_dacl.acl.data();
+        v.ctrl |= 0x0004u;
+    }
+    sd_out = tt_sec::build_sd(v, 0xFu);
+    if (sd_out.size() < 20u) return ST_NO_MEMORY;
     return ST_SUCCESS;
 }
 
@@ -752,7 +900,8 @@ static WINAPI NTSTATUS_ tt_NtCreateWnfStateName(uint64_t *state_out, ULONG name_
     uint8_t staged_type[16];
     if (type_id && (!tt_probe_read_range(type_id, 16, &pst) || !tt_peek_copy(staged_type, type_id, 16)))
         return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
-    if (NTSTATUS_ sdst = wnf_validate_sd(security_descriptor)) return sdst;
+    std::vector<BYTE> sd_buf;
+    if (NTSTATUS_ sdst = wnf_capture_sd(security_descriptor, sd_buf)) return sdst;
     /* WnfWellKnownStateName (0) cannot be created from user mode; valid are 1=Permanent, 2=Persistent, 3=Temporary.
      * Win11 rejects WnfTemporaryStateName (3) combined with WnfDataScopeProcess (3) with STATUS_INVALID_PARAMETER. */
     if (name_lifetime_arg < 1 || name_lifetime_arg > 3) return ST_INVALID_PARAMETER;
@@ -767,7 +916,8 @@ static WINAPI NTSTATUS_ tt_NtCreateWnfStateName(uint64_t *state_out, ULONG name_
         tt::ScopedLock lk(wnf_store_lock);
         auto &stmap = wnf_states();
         size_t need = sizeof(std::pair<const uint64_t, wnf_state_entry>) + 64u, next_sz = 0;
-        if (!tt::checked_add(stmap.size(), (size_t)1u, &next_sz)) return ST_NO_MEMORY;
+        if (!tt::checked_add(need, sd_buf.size(), &need) || !tt::checked_add(stmap.size(), (size_t)1u, &next_sz))
+            return ST_NO_MEMORY;
         if (next_sz >= stmap.bucket_count()) {
             size_t base = stmap.bucket_count() > (size_t)16u ? stmap.bucket_count() : (size_t)16u;
             size_t rehash_bytes = 0;
@@ -788,6 +938,7 @@ static WINAPI NTSTATUS_ tt_NtCreateWnfStateName(uint64_t *state_out, ULONG name_
         e.lifetime = name_lifetime_arg;
         e.scope = data_scope;
         e.max_size = max_state_size ? max_state_size : 4096u;
+        e.sd = std::move(sd_buf);
         if (type_id) {
             e.has_type = true;
             memcpy(e.type_id, staged_type, 16);
@@ -811,6 +962,7 @@ static WINAPI NTSTATUS_ tt_NtDeleteWnfStateData(const uint64_t *state, const voi
         auto &stmap = wnf_states();
         auto it = stmap.find((uint64_t)state_val);
         if (it == stmap.end()) return ST_OBJECT_NAME_NOT_FOUND;
+        if (!wnf_check_access(it->second.sd, WNF_ACCESS_WRITE_)) return ST_ACCESS_DENIED;
         if (!it->second.data.empty()) {
             it->second.data.clear();
             it->second.stamp++;
@@ -843,6 +995,7 @@ static WINAPI NTSTATUS_ tt_NtDeleteWnfStateName(const uint64_t *state)
     auto &stmap = wnf_states();
     auto it = stmap.find((uint64_t)state_val);
     if (it == stmap.end()) return ST_OBJECT_NAME_NOT_FOUND;
+    if (!wnf_check_access(it->second.sd, WNF_ACCESS_DELETE_)) return ST_ACCESS_DENIED;
     stmap.erase(it);
     auto &ks = wnf_ksubs();
     for (size_t i = 0; i < ks.size(); ) {
@@ -865,13 +1018,16 @@ static WINAPI NTSTATUS_ tt_NtSubscribeWnfStateChange(const uint64_t *state, ULON
     tt_object *ev_to_signal = nullptr;
     {
         tt::ScopedLock lk(wnf_store_lock);
-        if (!state_exists_locked(sname)) return ST_OBJECT_NAME_NOT_FOUND;
         uint32_t cur_stamp = 0;
         if (sname == WNF_SHEL_FOREGROUND) {
             uint32_t pid = 0;
             foreground(&cur_stamp, &pid);
         } else {
-            cur_stamp = wnf_states()[sname].stamp;
+            auto &stmap = wnf_states();
+            auto it = stmap.find(sname);
+            if (it == stmap.end()) return ST_OBJECT_NAME_NOT_FOUND;
+            if (!wnf_check_access(it->second.sd, WNF_ACCESS_READ_)) return ST_ACCESS_DENIED;
+            cur_stamp = it->second.stamp;
         }
         auto &ks = wnf_ksubs();
         bool found = false;
@@ -1046,11 +1202,8 @@ NTSTATUS tt_wnf_rtl_publish(uint64_t state_name, const void *type_id, const void
         tt::ScopedLock lk(wnf_store_lock);
         auto &stmap = wnf_states();
         auto it = stmap.find(state_name);
-        if (check_stamp) {
-            ULONG cur_stamp = (it != stmap.end()) ? it->second.stamp : 0u;
-            if (cur_stamp != match_stamp) return (NTSTATUS)ST_UNSUCCESSFUL;
-        }
         if (it == stmap.end()) {
+            if (check_stamp && 0u != match_stamp) return (NTSTATUS)ST_UNSUCCESSFUL;
             size_t need = sizeof(std::pair<const uint64_t, wnf_state_entry>) + 64u, next_sz = 0;
             if (!tt::checked_add(need, (size_t)len, &need) || !tt::checked_add(stmap.size(), (size_t)1u, &next_sz))
                 return (NTSTATUS)ST_NO_MEMORY;
@@ -1069,6 +1222,8 @@ NTSTATUS tt_wnf_rtl_publish(uint64_t state_name, const void *type_id, const void
             it = stmap.emplace(state_name, std::move(e)).first;
             if (len) it->second.data.reserve(len);
         } else {
+            if (!wnf_check_access(it->second.sd, WNF_ACCESS_WRITE_)) return (NTSTATUS)ST_ACCESS_DENIED;
+            if (check_stamp && it->second.stamp != match_stamp) return (NTSTATUS)ST_UNSUCCESSFUL;
             if (len > it->second.max_size) return (NTSTATUS)ST_INVALID_PARAMETER;
             if (it->second.has_type && type_id && memcmp(it->second.type_id, staged_type, 16) != 0)
                 return (NTSTATUS)ST_INVALID_PARAMETER;
@@ -1119,6 +1274,7 @@ NTSTATUS tt_wnf_rtl_query(ULONG *stamp_out, uint64_t state_name, void *cb, void 
         auto &stmap = wnf_states();
         auto it = stmap.find(state_name);
         if (it != stmap.end()) {
+            if (!wnf_check_access(it->second.sd, WNF_ACCESS_READ_)) return (NTSTATUS)ST_ACCESS_DENIED;
             st_val = it->second.stamp;
             if (cb && !it->second.data.empty()) {
                 if (!tt::try_alloc_probe(it->second.data.size())) return (NTSTATUS)ST_NO_MEMORY;

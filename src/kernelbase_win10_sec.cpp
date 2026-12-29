@@ -50,6 +50,9 @@ extern WINAPI void *tt_builtin_export_hookable(void **slot, const char *dll, con
 
 extern "C" void *tt_encode_pointer(void *);
 extern "C" void *tt_decode_pointer(void *);
+extern NTSTATUS tt_create_lowbox_token_internal(HANDLE base_token, const BYTE *pkg_bytes, size_t pkg_len,
+                                                const std::vector<std::pair<std::vector<BYTE>, DWORD>> &cap_in,
+                                                HANDLE *out);
 
 namespace {
 
@@ -2319,18 +2322,73 @@ static WINAPI BOOL tt_QueryPartitionInformation(HANDLE hPartition, int infoClass
 
 static WINAPI BOOL tt_CreateAppSiloToken(HANDLE hBaseToken, const void *appSiloSid, HANDLE *phNewToken)
 {
-    (void)appSiloSid;
-    if (!phNewToken || !tt_mem_writable(phNewToken, sizeof(HANDLE))) {
+    if (!phNewToken) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *phNewToken = nullptr;
-    if (!hBaseToken) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    static void *s_;
-    auto fn = (BOOL (WINAPI *)(HANDLE, DWORD, void *, int, int, HANDLE *))
-        tt_cached_builtin(&s_, "advapi32", "DuplicateTokenEx");
-    if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    return fn(hBaseToken, 0x02000000u /* MAXIMUM_ALLOWED */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, phNewToken);
+    if (!tt_probe_write(phNewToken, sizeof(HANDLE))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    HANDLE zero_h = nullptr;
+    if (!tt_poke_copy(phNewToken, &zero_h, sizeof(HANDLE))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    DWORD err = 0;
+    std::vector<BYTE> sid_bytes;
+    if (!tt_sid_probe_copy(appSiloSid, sid_bytes, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    /* AppSilo SIDs must be S-1-15-2-* package/app-silo SIDs (excluding S-1-15-2-1/2 well-known built-in SIDs). */
+    static const BYTE kAppAuth[6] = { 0, 0, 0, 0, 0, 15 };
+    DWORD sub0 = 0, sub1 = 0;
+    if (sid_bytes.size() >= 16) {
+        memcpy(&sub0, sid_bytes.data() + 8, 4);
+        memcpy(&sub1, sid_bytes.data() + 12, 4);
+    }
+    if (sid_bytes.size() < 16 || sid_bytes[0] != 1 || sid_bytes[1] < 2 ||
+        memcmp(sid_bytes.data() + 2, kAppAuth, 6) != 0 || sub0 != 2u ||
+        (sid_bytes[1] == 2 && (sub1 == 1u || sub1 == 2u))) {
+        tt_set_last_error(ERROR_INVALID_SID_KB1);
+        return FALSE;
+    }
+    if (!hBaseToken) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    static void *s_dte = nullptr;
+    auto pDTE = (BOOL (WINAPI *)(HANDLE, DWORD, void *, int, int, HANDLE *))
+        tt_cached_builtin(&s_dte, "advapi32", "DuplicateTokenEx");
+    if (!pDTE) {
+        tt_set_last_error(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    tt::GuestScratch<HANDLE> gs;
+    if (!gs) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (!pDTE(hBaseToken, 0xF01FFu /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */,
+              1 /* TokenPrimary */, gs.ptr)) {
+        return FALSE;
+    }
+    HANDLE dup_tok = *gs.ptr;
+    HANDLE new_tok = nullptr;
+    std::vector<std::pair<std::vector<BYTE>, DWORD>> empty_caps;
+    NTSTATUS st = tt_create_lowbox_token_internal(dup_tok, sid_bytes.data(), sid_bytes.size(), empty_caps, &new_tok);
+    tt_handle_close(dup_tok);
+    if (st != 0) {
+        tt_set_last_nt_error(st);
+        return FALSE;
+    }
+    if (!tt_poke_copy(phNewToken, &new_tok, sizeof(HANDLE))) {
+        tt_handle_close(new_tok);
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static WINAPI BOOL tt_GetRuntimeAttestationReport(const BYTE *nonce, USHORT packageVersion, ULONG64 reportTypesBitmap,

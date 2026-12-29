@@ -22177,3 +22177,8 @@ src/dwrite_fallback.cpp               ^test_h46_p1_dwrite_perf_1440\b
 src/dwrite_layout.cpp                 ^test_h46_p1_dwrite_perf_1440\b
 src/dwrite_text.cpp                   ^test_h46_p1_dwrite_perf_1440\b
 tests/test_h46_p1_dwrite_perf_1440.c  ^test_h46_p1_dwrite_perf_1440\b
+# test_h46_p1_sec_silo_wnf_1440: Bug Hunt 46 P0/P1 H46-ABI-02/04/05 (SaferiReplaceProcessThreadTokens, CreateAppSiloToken, WNF SD/MIC)
+src/advapi32_lsa_efs_safer.cpp        ^test_h46_p1_sec_silo_wnf_1440\b
+src/kernelbase_win10_sec.cpp          ^test_h46_p1_sec_silo_wnf_1440\b
+src/wnf.cpp                           ^test_h46_p1_sec_silo_wnf_1440\b
+tests/test_h46_p1_sec_silo_wnf_1440.c ^test_h46_p1_sec_silo_wnf_1440\b

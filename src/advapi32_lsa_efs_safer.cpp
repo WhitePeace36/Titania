@@ -2460,6 +2460,104 @@ static bool serialize_token_blob(token *tk, std::vector<uint8_t> &blob)
     }
 }
 
+static bool safer_token_has_priv(token *t, DWORD luid)
+{
+    if (!t) return false;
+    if (token_type_imp(t) && ((t->kind & 0xFFu) < 2u || (t->kind & IMP_ANONYMOUS)))
+        return false;
+    return token_priv_enabled(t, luid);
+}
+
+static bool safer_token_is_subset(token *cand, token *base)
+{
+    if (!cand || !base) return false;
+    if (cand == base) return true;
+    token *lo = cand < base ? cand : base;
+    token *hi = cand < base ? base : cand;
+    tt::ScopedLock l1(lo->lock), l2(hi->lock);
+    if ((base->kind & IMP_ANONYMOUS) && !(cand->kind & IMP_ANONYMOUS)) return false;
+    if (cand->acct != base->acct) return false;
+    if (!sid_eq(token_user_sid(cand).b, token_user_sid(base).b)) return false;
+    if (cand->other_session != base->other_session) return false;
+    if (token_il(cand) > token_il(base)) return false;
+    if (!base->elevated && cand->elevated) return false;
+    if (base->appcontainer) {
+        if (!cand->appcontainer) return false;
+        if (!sid_eq(base->pkg_sid.b, cand->pkg_sid.b)) {
+            static const BYTE kAppAuth[6] = { 0, 0, 0, 0, 0, 15 };
+            const BYTE *pb = base->pkg_sid.b, *nb = cand->pkg_sid.b;
+            if (pb[0] != 1 || pb[1] != 8 || memcmp(pb + 2, kAppAuth, 6) != 0 || tt_rd32_le(pb + 8) != 2u)
+                return false;
+            if (nb[0] != 1 || nb[1] != 12 || memcmp(nb + 2, pb + 2, 6 + 8 * 4) != 0)
+                return false;
+        }
+        for (const auto &want : cand->caps) {
+            bool have = false;
+            for (const auto &bc : base->caps) {
+                if (sid_eq(bc.sid.b, want.sid.b)) { have = true; break; }
+            }
+            if (!have) return false;
+        }
+    }
+    if ((base->deny_only & ~cand->deny_only) != 0) return false;
+    if (base->filtered && !cand->filtered) return false;
+    if (base->write_restricted && !cand->write_restricted && cand->nrestrict <= 0) return false;
+    if (base->nrestrict > 0) {
+        if (cand->nrestrict <= 0 || (!base->write_restricted && cand->write_restricted))
+            return false;
+        for (const sid_buf &cs : cand->restrict_sids) {
+            bool in_base = false;
+            for (const sid_buf &bs : base->restrict_sids) {
+                if (sid_eq(bs.b, cs.b)) { in_base = true; break; }
+            }
+            if (!in_base) return false;
+        }
+    }
+    for (int i = 0; i < cand->nprivs; i++) {
+        int bi = priv_index(base, cand->p[i].luid);
+        if (bi < 0) return false;
+        if ((cand->p[i].attrs & 2u) && !(base->p[bi].attrs & 2u)) return false;
+    }
+    return true;
+}
+
+static bool safer_imp_needs_downgrade(token *caller, token *target)
+{
+    if (!caller || !target || caller == target) return false;
+    if (target->kind & IMP_ANONYMOUS) return false;
+    token *lo = caller < target ? caller : target;
+    token *hi = caller < target ? target : caller;
+    tt::ScopedLock l1(lo->lock), l2(hi->lock);
+    if (token_il(target) > token_il(caller)) return true;
+    if (!caller->elevated && target->elevated) return true;
+    if (caller->appcontainer) {
+        if (!target->appcontainer || !sid_eq(caller->pkg_sid.b, target->pkg_sid.b))
+            return true;
+        for (const auto &want : target->caps) {
+            bool have = false;
+            for (const auto &cc : caller->caps) {
+                if (sid_eq(cc.sid.b, want.sid.b)) { have = true; break; }
+            }
+            if (!have) return true;
+        }
+    }
+    if ((caller->deny_only & ~target->deny_only) != 0) return true;
+    if (caller->write_restricted && !target->write_restricted && target->nrestrict <= 0) return true;
+    if (caller->nrestrict > 0) {
+        if (target->nrestrict <= 0 || (!caller->write_restricted && target->write_restricted))
+            return true;
+        for (const sid_buf &ts : target->restrict_sids) {
+            bool in_caller = false;
+            for (const sid_buf &cs : caller->restrict_sids) {
+                if (sid_eq(cs.b, ts.b)) { in_caller = true; break; }
+            }
+            if (!in_caller) return true;
+        }
+    }
+    if (caller->filtered && !target->filtered) return true;
+    return !sid_eq(token_user_sid(caller).b, token_user_sid(target).b);
+}
+
 static WINAPI BOOL tt_SaferiReplaceProcessThreadTokens(HANDLE token_h, HANDLE proc_h, HANDLE thread_h)
 {
     TokRef tok(token_h, 0x0001u /* TOKEN_ASSIGN_PRIMARY */);
@@ -2502,19 +2600,46 @@ static WINAPI BOOL tt_SaferiReplaceProcessThreadTokens(HANDLE token_h, HANDLE pr
         }
     }
 
+    /* H46-ABI-02: require SeAssignPrimaryTokenPrivilege (LUID 3) unless tok is a restricted/equal subset of caller's token. */
+    TokRef caller_proc((HANDLE)(LONG_PTR)-4);
+    TokRef caller_eff((HANDLE)(LONG_PTR)-6);
+    if (!caller_proc || !caller_eff) { tt_set_last_error(ERR_ACCESS_DENIED_); return FALSE; }
+    if (!safer_token_has_priv(caller_eff.t, 3 /* SeAssignPrimaryTokenPrivilege */)) {
+        if (token_type_imp(caller_eff.t) &&
+            ((caller_eff.t->kind & 0xFFu) < 2u || (caller_eff.t->kind & IMP_ANONYMOUS))) {
+            tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD);
+            return FALSE;
+        }
+        if (!safer_token_is_subset(tok.t, caller_proc.t) ||
+            (caller_eff.t != caller_proc.t && !safer_token_is_subset(tok.t, caller_eff.t))) {
+            tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD);
+            return FALSE;
+        }
+    }
+
+    /* Compute impersonation downgrade against pre-adopt caller token (SeTokenCanImpersonate). */
+    const bool imp_downgrade = !safer_token_has_priv(caller_eff.t, 29 /* SeImpersonatePrivilege */) &&
+        (safer_imp_needs_downgrade(caller_proc.t, tok.t) ||
+         (caller_eff.t != caller_proc.t && safer_imp_needs_downgrade(caller_eff.t, tok.t)));
+    const DWORD imp_k = imp_kind(imp_downgrade ? 1 /* SecurityIdentification */ : 2 /* SecurityImpersonation */)
+                      | (tok.t->kind & IMP_ANONYMOUS);
+
     if (self_proc) {
         std::vector<uint8_t> blob;
         if (!serialize_token_blob(tok.t, blob)) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+        /* Pre-allocate replacement impersonation token before mutating process_token() so OOM cannot leave half-mutated state. */
+        token *imp = thr ? token_copy(tok.t, imp_k) : nullptr;
+        if (thr && !imp) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
         tt_token_adopt(blob.data(), (uint32_t)blob.size(), false);
         /* If target local thread already has an impersonation token, replace it so stale higher-privilege impersonation cannot bypass SAFER. */
         if (thr) {
             if (token *cur = thread_token(thr)) {
                 token_unref(cur);
-                token *imp = token_copy(tok.t, imp_kind(2 /* SecurityImpersonation */));
-                if (!imp) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
                 set_thread_token(thr, imp);
+                imp = nullptr;
             }
         }
+        if (imp) token_unref(imp);
         return TRUE;
     }
 
@@ -2528,6 +2653,7 @@ static WINAPI BOOL tt_SaferiReplaceProcessThreadTokens(HANDLE token_h, HANDLE pr
     tt_handle_close(ph);
     if (st != 0) {
         DWORD we = (st == (NTSTATUS)0xC0000022u) ? ERR_ACCESS_DENIED_ :
+                   (st == (NTSTATUS)0xC0000061u) ? ERROR_PRIVILEGE_NOT_HELD :
                    (st == (NTSTATUS)0xC0000008u) ? ERR_INVALID_HANDLE_ :
                    (st == (NTSTATUS)0xC0000017u) ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
         tt_set_last_error(we);
@@ -2536,7 +2662,7 @@ static WINAPI BOOL tt_SaferiReplaceProcessThreadTokens(HANDLE token_h, HANDLE pr
 
     /* Also push impersonation token to a suspended child's primary thread so ResumeThread executes under the SAFER token. */
     {
-        token *imp = token_copy(tok.t, imp_kind(2 /* SecurityImpersonation */));
+        token *imp = token_copy(tok.t, imp_k);
         if (!imp) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
         std::vector<uint8_t> imp_blob;
         if (!serialize_token_blob(imp, imp_blob)) {
