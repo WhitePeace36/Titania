@@ -1,8 +1,25 @@
 {
-  "_comment": "Tracked pre-existing burn-down baseline on 1ade537b for guardrails checks 11-18 plus verified Win11/Wine parity overrides. Remove entries as findings are fixed; `tools/audit_guardrails.py --no-obj --strict` reports stale entries.",
+  "_comment": "Tracked pre-existing burn-down baseline for guardrails checks plus verified Win11/Wine parity overrides. Remove entries as findings are fixed; `tools/audit_guardrails.py --no-obj --strict` reports stale entries.",
   "com-outparam-stale-on-fail": {},
   "com-release-under-lock": {},
   "fake-ok-null-out": {},
   "refguid-null-ub": {},
-  "unchecked-winapi-deref": {}
+  "try-vec-grow-const": {
+    "src/user32_misc.cpp": [
+      "attached_queue_tids_sbo:*overflow"
+    ]
+  },
+  "unchecked-winapi-deref": {},
+  "unwind-peek-always-inline": {
+    "src/d3dkmt.cpp": [
+      "ShmWaiterGuard:ctor",
+      "WaitEnterGuard:ctor"
+    ],
+    "src/util/guest_array.h": [
+      "tt_copy_short:peek_table"
+    ],
+    "src/util/guest_copy.h": [
+      "tt_poke_copy_raw:peek_table"
+    ]
+  }
 }

@@ -226,6 +226,18 @@ recurring across new code:
        0 relocations from `tt_peek_table` into COMDAT (`GRP_COMDAT`) sections. Relocations from
        non-COMDAT `tt_peek_table` into discarded COMDAT sections fail linking or resolve to 0;
        move `tt_peek*`/`tt_poke*` to a non-COMDAT helper or use `tt_probe_peek_copy`/`tt_probe_poke_copy`.
+ 50. raw-syscall-insn:
+       Scans compiled ELF `.o` executable sections in `--obj` / `<obj>32` for raw `syscall`,
+       `sysenter`, or `int $0x80` instructions outside the explicit SUD/test/fatal-crash allowlist
+       (`syscall.o`, `tt_TitaniaStackCallTest`, `tt_TitaniaRegionTest`, `build32/seh32.o:tt_sig_last_words`).
+ 51. unwind-peek-always-inline:
+       Enforces `always_inline` on constructors/destructors inheriting `tt_unwind_entry`,
+       `UnwindUndo`-style RAII helpers calling `__builtin_frame_address(0)`, and header inline
+       functions emitting `.pushsection tt_peek_table`.
+ 52. try-vec-grow-const:
+       Flags `tt::try_vec_grow(v, <small integer literal>)` where `v` is not provably empty,
+       freshly cleared, overwritten by `.assign()`, or size-capped (`try_vec_grow` takes total
+       desired capacity, not a delta).
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -234,6 +246,7 @@ Usage:
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import glob
 import hashlib
@@ -1497,6 +1510,33 @@ def _is_elf64_x86_64(path: str) -> bool:
         return False
 
 
+def _is_elf32_i386(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(20)
+        if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+            return False
+        ei_class = hdr[4]
+        e_machine = struct.unpack_from("<H", hdr, 18)[0]
+        return ei_class == 1 and e_machine == 3  # ELFCLASS32, EM_386
+    except OSError:
+        return False
+
+
+def _obj_dirs(obj_dir: str) -> Tuple[List[str], Optional[str]]:
+    """Return existing build dirs to scan ([norm] or [norm, norm+'32']) and optional missing 32-bit dir."""
+    norm = os.path.normpath(obj_dir)
+    dirs = [norm]
+    missing_32: Optional[str] = None
+    if not os.path.basename(norm).endswith("32"):
+        d32 = norm + "32"
+        if os.path.isdir(d32):
+            dirs.append(d32)
+        else:
+            missing_32 = d32
+    return dirs, missing_32
+
+
 def _canonical_sym_name(demangled: str) -> str:
     # Strip leading `(anonymous namespace)::` and ignore `(...)` inside `<...>` template args
     # (e.g. `int tt__controlfp_s<(crt_dll)0>(...)`) so we cut at the parameter list `(`.
@@ -1543,6 +1583,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
     all_objs = sorted(set(XMM_ENFORCED.keys()) | {o for o, _ in XMM_PENDING_BASELINE.keys()})
     env = dict(os.environ, LC_ALL="C")
     disassembled_objs = 0
+    skipped_i386 = 0
 
     for obj_name in all_objs:
         obj_path = os.path.join(obj_dir, obj_name)
@@ -1551,6 +1592,8 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 notes.append(f"xmm-spills-and-canary: skipped missing {obj_path}")
             continue
         if not _is_elf64_x86_64(obj_path):
+            if _is_elf32_i386(obj_path):
+                skipped_i386 += 1
             notes.append(f"xmm-spills-and-canary: skipped non-x86_64 object {obj_path}")
             continue
 
@@ -1721,13 +1764,16 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 notes.append(f"xmm-spills-and-canary: `{obj_name}:{sym}` now has 0 spills & 0 canary (ready to promote from baseline to XMM_ENFORCED!)")
 
     if explicit_obj and disassembled_objs == 0 and not any(f.key.endswith(":objdump-failed") for f in findings):
-        findings.append(Finding(
-            check="xmm-spills-and-canary",
-            path=obj_dir,
-            line=0,
-            key="no-x86_64-objs",
-            message=f"--obj `{obj_dir}` contained 0 valid x86_64 .o files to inspect",
-        ))
+        if skipped_i386 > 0:
+            notes.append(f"xmm-spills-and-canary: skipped i386-only object dir `{obj_dir}` ({skipped_i386} ELF32 objects)")
+        else:
+            findings.append(Finding(
+                check="xmm-spills-and-canary",
+                path=obj_dir,
+                line=0,
+                key="no-x86_64-objs",
+                message=f"--obj `{obj_dir}` contained 0 valid x86_64 .o files to inspect",
+            ))
     return findings, notes
 
 
@@ -1742,7 +1788,12 @@ _REP_RE = re.compile(r"\brep[nz]* (?:movs|stos)")
 
 def check_vk32_rep(obj_dir: str) -> Tuple[List[Finding], List[str]]:
     check = "vk32-rep-string-op"
-    path = os.path.join(os.path.normpath(obj_dir) + "32", "vulkan.o")
+    norm = os.path.normpath(obj_dir)
+    direct = os.path.join(norm, "vulkan.o")
+    if os.path.isfile(direct) and _is_elf32_i386(direct):
+        path = direct
+    else:
+        path = os.path.join(norm + "32", "vulkan.o")
     objdump = shutil.which("objdump")
     if not os.path.isfile(path) or not objdump:
         return [], [f"{check}: skipped, no {path if objdump else 'objdump'}"]
@@ -1899,13 +1950,9 @@ def check_comdat_peek_table(obj_dir: str) -> Tuple[List[Finding], List[str]]:
     check = "comdat-peek-table"
     findings: List[Finding] = []
     notes: List[str] = []
-    norm = os.path.normpath(obj_dir)
-    dirs = [norm]
-    d32 = norm + "32"
-    if os.path.isdir(d32):
-        dirs.append(d32)
-    else:
-        notes.append(f"{check}: skipped missing {d32}")
+    dirs, missing_32 = _obj_dirs(obj_dir)
+    if missing_32:
+        notes.append(f"{check}: skipped missing {missing_32}")
     for d in dirs:
         if not os.path.isdir(d):
             continue
@@ -1929,15 +1976,213 @@ def check_comdat_peek_table(obj_dir: str) -> Tuple[List[Finding], List[str]]:
 
 
 # ---------------------------------------------------------------------------
+# Check 50: Raw syscall / sysenter / int $0x80 instruction ban in .o files
+# ---------------------------------------------------------------------------
+
+_RAW_SYSCALL_INSN_RE = re.compile(
+    r"^\s*[0-9a-f]+:\s+(?:(?:rep[a-z]*|lock|cs|ds|es|fs|gs|ss|notrack|bnd|"
+    r"data16|data32|addr16|addr32|xacquire|xrelease|rex\S*)\s+)*"
+    r"(syscall|sysenter|int\s+\$0x80)\b"
+)
+
+
+def _scan_raw_syscall_sections(path: str) -> Tuple[int, List[str]]:
+    """Return (ei_class, exec_section_names) containing raw syscall/sysenter/int80 byte opcodes."""
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(64)
+            if len(hdr) < 52 or hdr[:4] != b"\x7fELF":
+                return 0, []
+            ei_class = hdr[4]
+            if ei_class == 2:
+                if len(hdr) < 64:
+                    return 0, []
+                e_shoff = struct.unpack_from("<Q", hdr, 40)[0]
+                e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", hdr, 58)
+            elif ei_class == 1:
+                e_shoff = struct.unpack_from("<I", hdr, 32)[0]
+                e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", hdr, 46)
+            else:
+                return 0, []
+            if not e_shoff or not e_shentsize:
+                return ei_class, []
+            if e_shnum == 0:
+                f.seek(e_shoff)
+                sh0 = f.read(e_shentsize)
+                if len(sh0) < e_shentsize:
+                    return ei_class, []
+                e_shnum = struct.unpack_from("<Q", sh0, 32)[0] if ei_class == 2 else struct.unpack_from("<I", sh0, 20)[0]
+                if not e_shnum:
+                    return ei_class, []
+            f.seek(e_shoff)
+            sh_raw = f.read(e_shnum * e_shentsize)
+            if len(sh_raw) < e_shnum * e_shentsize:
+                return ei_class, []
+            parsed = []
+            for i in range(e_shnum):
+                if ei_class == 2:
+                    sh_name, sh_type, sh_flags, _, sh_off, sh_sz, sh_link = struct.unpack_from(
+                        "<IIQQQQI", sh_raw, i * e_shentsize
+                    )
+                else:
+                    sh_name, sh_type, sh_flags, _, sh_off, sh_sz, sh_link = struct.unpack_from(
+                        "<IIIIIII", sh_raw, i * e_shentsize
+                    )
+                parsed.append((sh_name, sh_type, sh_flags, sh_off, sh_sz, sh_link))
+            if e_shstrndx == 0xFFFF:
+                e_shstrndx = parsed[0][5]
+            if e_shstrndx >= len(parsed):
+                return ei_class, []
+            _, _, _, soff, ssz, _ = parsed[e_shstrndx]
+            f.seek(soff)
+            shstr = f.read(ssz)
+            secs: List[str] = []
+            for sh_name, sh_type, sh_flags, sh_off, sh_sz, _ in parsed:
+                if sh_type == 1 and (sh_flags & 4) and sh_sz > 0:  # SHT_PROGBITS & SHF_EXECINSTR
+                    f.seek(sh_off)
+                    data = f.read(sh_sz)
+                    if b"\x0f\x05" in data or b"\x0f\x34" in data or b"\xcd\x80" in data:
+                        end = shstr.find(b"\x00", sh_name)
+                        if end > sh_name:
+                            secs.append(shstr[sh_name:end].decode("ascii", "replace"))
+            return ei_class, list(dict.fromkeys(secs))
+    except OSError:
+        return 0, []
+
+
+def _is_raw_syscall_allowed(obj_base: str, ei_class: int, demangled: str) -> bool:
+    if obj_base == "syscall.o":
+        return True
+    canon = _canonical_sym_name(demangled)
+    if obj_base == "process.o" and canon == "tt_TitaniaStackCallTest":
+        return True
+    if obj_base == "process_suspend.o" and canon == "tt_TitaniaRegionTest":
+        return True
+    if obj_base == "seh32.o" and ei_class == 1 and canon == "tt_sig_last_words":
+        return True
+    return False
+
+
+def check_raw_syscall_insn(obj_dir: str) -> Tuple[List[Finding], List[str]]:
+    check = "raw-syscall-insn"
+    findings: List[Finding] = []
+    notes: List[str] = []
+    objdump = shutil.which("objdump")
+    if not objdump:
+        return findings, [f"{check}: skipped, no objdump"]
+    dirs, missing_32 = _obj_dirs(obj_dir)
+    if missing_32:
+        notes.append(f"{check}: skipped missing {missing_32}")
+
+    env = dict(os.environ, LC_ALL="C")
+    cands: List[Tuple[str, str, str, int, List[str]]] = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        dlabel = os.path.basename(d)
+        for obj_path in sorted(glob.glob(os.path.join(d, "*.o"))):
+            obj_base = os.path.basename(obj_path)
+            if obj_base == "syscall.o":
+                continue
+            ei_class, secs = _scan_raw_syscall_sections(obj_path)
+            if secs:
+                cands.append((dlabel, obj_base, obj_path, ei_class, secs))
+
+    if not cands:
+        return findings, notes
+
+    def _scan_one(item: Tuple[str, str, str, int, List[str]]) -> List[Tuple[str, str, int, str, str]]:
+        dlabel, obj_base, obj_path, ei_class, secs = item
+        cmd = [objdump, "-d", "--no-show-raw-insn"]
+        for s in dict.fromkeys(secs):
+            cmd.extend(["-j", s])
+        cmd.append(obj_path)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", env=env, check=False)
+        if proc.returncode != 0:
+            return [(dlabel, obj_base, ei_class, "__objdump_failed__", proc.stderr.strip())]
+        cur_fn = ""
+        hits: List[Tuple[str, str, int, str, str]] = []
+        for line in proc.stdout.splitlines():
+            if line.startswith("Disassembly of section "):
+                cur_fn = ""
+            elif line and line[0] != " ":
+                m = _OBJ_HDR_RE.match(line)
+                if m and not m.group(1).startswith(".L"):
+                    cur_fn = m.group(1)
+            elif "syscall" in line or "sysenter" in line or "0x80" in line:
+                im = _RAW_SYSCALL_INSN_RE.match(line)
+                if im:
+                    hits.append((dlabel, obj_base, ei_class, cur_fn, " ".join(im.group(1).split())))
+        return hits
+
+    raw_hits: List[Tuple[str, str, int, str, str]] = []
+    workers = min(8, os.cpu_count() or 4, len(cands))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for r in ex.map(_scan_one, cands):
+                raw_hits.extend(r)
+    else:
+        for item in cands:
+            raw_hits.extend(_scan_one(item))
+
+    if not raw_hits:
+        return findings, notes
+
+    mangled = sorted({h[3] for h in raw_hits if h[3].startswith("_Z")})
+    dem_map: Dict[str, str] = {}
+    cppfilt = shutil.which("c++filt")
+    if mangled and cppfilt:
+        out = subprocess.run(
+            [cppfilt], input="\n".join(mangled) + "\n",
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", check=False,
+        ).stdout.splitlines()
+        for src_s, dem_s in zip(mangled, out):
+            dem_map[src_s] = dem_s
+
+    seen_keys: Set[Tuple[str, str, str]] = set()
+    for dlabel, obj_base, ei_class, fn_sym, insn in raw_hits:
+        rel = os.path.join(dlabel, obj_base)
+        if fn_sym == "__objdump_failed__":
+            findings.append(Finding(
+                check=check,
+                path=rel,
+                line=0,
+                key=f"{rel}:objdump-failed",
+                message=f"objdump failed on `{rel}`: {insn}",
+            ))
+            continue
+        dem = dem_map.get(fn_sym, fn_sym)
+        if _is_raw_syscall_allowed(obj_base, ei_class, dem):
+            continue
+        canon = _canonical_sym_name(dem) or "<unknown>"
+        k = (rel, canon, insn)
+        if k in seen_keys:
+            continue
+        seen_keys.add(k)
+        findings.append(Finding(
+            check=check,
+            path=rel,
+            line=0,
+            key=f"{rel}:{canon}:{insn}",
+            message=(
+                f"raw `{insn}` instruction in `{canon}` bypasses SUD / libc wrapper "
+                "(route through libc or SUD-exempt `syscall.o`)"
+            ),
+        ))
+    return findings, notes
+
+
+# ---------------------------------------------------------------------------
 # Check 47: a function that asks for its caller is not split, both arches
 # ---------------------------------------------------------------------------
 
 _RA_FIRST_RE = re.compile(r"[^;]*\b(?:__builtin_return_address|TT_REG_CALL)\b[^;]*;")
 _RA_MACRO_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)((?:.*\\\n)*.*)", re.M)
 _PART_SYM_RE = re.compile(r"(\w+)(?:\(.*\)(?: const)?)? \[clone \.part\.\d+\]$", re.M)
+_ALWAYS_INLINE_HDR_RE = re.compile(r"\b(?:always_inline|TT_AI)\b")
 
 
-def check_split_return_address(obj_dir: str, files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+def check_split_return_address(obj_dir: Optional[str], files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     asks = {"__builtin_return_address"}
     seen = 0
     while seen != len(asks):   # (a macro of a macro)
@@ -1946,15 +2191,68 @@ def check_split_return_address(obj_dir: str, files: Sequence[Tuple[str, str]], c
         for rel, _ in files:
             if any(a in cache.raw(rel) for a in asks):   # (plain text first: the regex over all files took 4.6 s)
                 asks |= {m.group(1) for m in _RA_MACRO_RE.finditer(cache.stripped_no_strings(rel)) if word.search(m.group(2))}
-    nm = shutil.which("nm")
+    nm = shutil.which("nm") if obj_dir is not None else None
+    obj_dirs = _obj_dirs(obj_dir)[0] if obj_dir is not None else []
     findings: List[Finding] = []
-    for rel, _ in files if nm else []:
-        if not rel.endswith(".cpp") or not any(a in cache.raw(rel) for a in asks):
+    for rel, _ in files:
+        if not any(a in cache.raw(rel) for a in asks):
             continue
         code = cache.stripped_no_strings(rel)
+        if not rel.endswith(".cpp"):
+            # Header / .inc helpers using __builtin_return_address must be always_inline (else an out-of-line copy reports Titania as caller)
+            seen_hdr_lines: Set[int] = set()
+            for f in cache.functions(rel):
+                if not word.search(code, f.body_start, f.body_end):
+                    continue
+                if _ALWAYS_INLINE_HDR_RE.search(f.hdr):
+                    continue
+                if "noipa" in f.hdr and _RA_FIRST_RE.match(code, f.body_start + 1):
+                    continue
+                qual = _qualify_func_name(code, f)
+                seen_hdr_lines.add(f.start_line)
+                findings.append(Finding(
+                    "split-return-address", rel, f.start_line, f"hdr:{qual}",
+                    f"header helper `{qual}` asks for its caller without `always_inline` (may emit out-of-line and return Titania's frame)",
+                ))
+            # Also inspect bare return-type-less constructors/dtors in headers (incl. member initializer lists, e.g. KernelCallback())
+            for cm in _ANON_CLASS_RE.finditer(code):
+                cname = cm.group(1)
+                bopen = cm.end() - 1
+                bclose = _extract_balanced_braces(code, bopen)
+                cbody = code[bopen:bclose]
+                if not word.search(cbody):
+                    continue
+                flat = _flatten_class_top_level(cbody)
+                for km in re.finditer(rf"(~?)\b{re.escape(cname)}\s*\(", flat):
+                    p_end = _extract_balanced_parens(flat, km.end() - 1)
+                    bm = re.search(r"\{", cbody[p_end:])
+                    if not bm or ";" in cbody[p_end:p_end + bm.start()]:
+                        continue
+                    kopen = p_end + bm.start()
+                    kclose = _extract_balanced_braces(cbody, kopen)
+                    # Check both member-initializer list (p_end..kopen) and ctor body (kopen..kclose)
+                    if not word.search(cbody, p_end, kclose):
+                        continue
+                    pre_k = flat[flat.rfind(";", 0, km.start()) + 1:km.start()]
+                    if _ALWAYS_INLINE_HDR_RE.search(pre_k):
+                        continue
+                    if "noipa" in pre_k and _RA_FIRST_RE.match(cbody, kopen + 1):
+                        continue
+                    ln = _line_no(code, bopen + km.start())
+                    if ln in seen_hdr_lines:
+                        continue
+                    seen_hdr_lines.add(ln)
+                    mname = f"~{cname}" if km.group(1) else cname
+                    findings.append(Finding(
+                        "split-return-address", rel, ln, f"hdr:{cname}::{mname}",
+                        f"header ctor/dtor `{cname}::{mname}` asks for its caller without `always_inline` (may emit out-of-line and return Titania's frame)",
+                    ))
+            continue
+        if not nm:
+            continue
         fns = [f for f in cache.functions(rel) if word.search(code, f.body_start, f.body_end)
                and not _RA_FIRST_RE.match(code, f.body_start + 1)]
-        for d in (os.path.normpath(obj_dir), os.path.normpath(obj_dir) + "32"):
+        for d in obj_dirs:
             path = os.path.join(d, os.path.basename(rel)[:-4] + ".o")
             if not fns or not os.path.isfile(path):
                 continue
@@ -1964,6 +2262,356 @@ def check_split_return_address(obj_dir: str, files: Sequence[Tuple[str, str]], c
                 if f.name.split("::")[-1] in split:
                     findings.append(Finding("split-return-address", rel, f.start_line, f"{os.path.basename(d)}:{f.name}",
                                             f"`{f.name}` asks for its caller and is split in `{path}`: mark it noipa"))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 51: always_inline on tt_unwind_entry RAII wrappers & header tt_peek_table helpers
+# ---------------------------------------------------------------------------
+
+_C51_UNWIND_BASE_RE = re.compile(
+    r"\b(?:struct|class)\s+([A-Za-z_]\w*)(?:\s+final)?\s*:\s*[^{;]*\b(?:tt_unwind_entry|(?:tt::)?CallEntry|EngineEntry)\b[^{;]*\{"
+)
+_C51_FRAME_UNWIND_RE = re.compile(r"\b(?:tt_unwind_locks|tt_undos|rec_)\b")
+
+
+def check_unwind_peek_always_inline(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        raw = cache.raw(rel)
+        has_unwind = ("tt_unwind_entry" in raw or "CallEntry" in raw or "EngineEntry" in raw)
+        has_frame = "__builtin_frame_address" in raw
+        has_peek = (rel.endswith((".h", ".inc")) and "tt_peek_table" in raw)
+        if not (has_unwind or has_frame or has_peek):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+
+        # (a) Subclasses of tt_unwind_entry must mark user-defined ctors/dtors always_inline
+        if has_unwind:
+            for cm in _C51_UNWIND_BASE_RE.finditer(no_str):
+                cname = cm.group(1)
+                bopen = cm.end() - 1
+                bclose = _extract_balanced_braces(no_str, bopen)
+                cbody = no_str[bopen:bclose]
+                flat = _flatten_class_top_level(cbody)
+                ctor_dtor_re = re.compile(rf"(~?)\b{re.escape(cname)}\s*\(")
+                for mm in ctor_dtor_re.finditer(flat):
+                    p_end = _extract_balanced_parens(flat, mm.end() - 1)
+                    params = flat[mm.end():p_end - 1]
+                    # Skip copy/move ctors (e.g., = delete) and defaulted/deleted declarations
+                    tail = flat[p_end:flat.find(";", p_end) if ";" in flat[p_end:] else len(flat)]
+                    if re.search(r"=\s*(?:default|delete)\b", tail):
+                        continue
+                    if not mm.group(1) and re.search(rf"\b{re.escape(cname)}\s*&", params):
+                        continue
+                    # Must actually be a ctor/dtor (not a type in a member decl)
+                    pre = flat[flat.rfind(";", 0, mm.start()) + 1:mm.start()]
+                    if re.search(r"\b(?:using|typedef|return|sizeof|alignof|decltype|friend)\b", pre):
+                        continue
+                    # Check declaration prefix bounded by prior `;` / depth-2 `{` (never bleed from prior sibling member)
+                    if _ALWAYS_INLINE_HDR_RE.search(pre):
+                        continue
+                    kind = "dtor" if mm.group(1) else "ctor"
+                    findings.append(Finding(
+                        check="unwind-peek-always-inline",
+                        path=rel,
+                        line=_line_no(no_str, bopen + mm.start()),
+                        key=f"{cname}:{kind}",
+                        message=(
+                            f"`{cname}` inherits `tt_unwind_entry` but its {kind} lacks `always_inline` "
+                            "(an out-of-line ctor records its own dead frame address in `tt_unwind_locks`)"
+                        ),
+                    ))
+                    break
+
+        # (b) UnwindUndo-style helpers calling __builtin_frame_address(0) into unwind tables must be always_inline
+        if has_frame:
+            is_hdr = rel.endswith((".h", ".inc"))
+            seen_b_lines: Set[int] = set()
+            for fn in cache.functions(rel):
+                body = no_str[fn.body_start:fn.body_end]
+                if "__builtin_frame_address" not in body:
+                    continue
+                if not _C51_FRAME_UNWIND_RE.search(body):
+                    continue
+                if _ALWAYS_INLINE_HDR_RE.search(fn.hdr) or "noinline" in fn.hdr:
+                    continue
+                qual = _qualify_func_name(no_str, fn)
+                if not is_hdr and "::" not in qual:
+                    continue
+                seen_b_lines.add(fn.start_line)
+                findings.append(Finding(
+                    check="unwind-peek-always-inline",
+                    path=rel,
+                    line=fn.start_line,
+                    key=f"{qual}:frame_addr",
+                    message=(
+                        f"`{qual}` records `__builtin_frame_address(0)` in unwind state without `always_inline` "
+                        "(an out-of-line call records its own dead stack frame)"
+                    ),
+                ))
+            # Also catch bare return-type-less constructors in headers AND .cpp structs (e.g. `Foo() { ... __builtin_frame_address(0) ... }`)
+            for cm in _ANON_CLASS_RE.finditer(no_str):
+                cname = cm.group(1)
+                bopen = cm.end() - 1
+                bclose = _extract_balanced_braces(no_str, bopen)
+                cbody = no_str[bopen:bclose]
+                if "__builtin_frame_address" not in cbody or not _C51_FRAME_UNWIND_RE.search(cbody):
+                    continue
+                flat = _flatten_class_top_level(cbody)
+                for km in re.finditer(rf"(~?)\b{re.escape(cname)}\s*\(", flat):
+                    p_end = _extract_balanced_parens(flat, km.end() - 1)
+                    bm = re.search(r"\{", cbody[p_end:])
+                    if not bm or ";" in cbody[p_end:p_end + bm.start()]:
+                        continue
+                    kopen = p_end + bm.start()
+                    kclose = _extract_balanced_braces(cbody, kopen)
+                    kspan = cbody[p_end:kclose]
+                    if "__builtin_frame_address" not in kspan or not _C51_FRAME_UNWIND_RE.search(kspan):
+                        continue
+                    pre_k = flat[flat.rfind(";", 0, km.start()) + 1:km.start()]
+                    if _ALWAYS_INLINE_HDR_RE.search(pre_k) or "noinline" in pre_k:
+                        continue
+                    ln = _line_no(no_str, bopen + km.start())
+                    if ln in seen_b_lines:
+                        continue
+                    seen_b_lines.add(ln)
+                    mname = f"~{cname}" if km.group(1) else cname
+                    findings.append(Finding(
+                        check="unwind-peek-always-inline",
+                        path=rel,
+                        line=ln,
+                        key=f"{cname}::{mname}:frame_addr",
+                        message=(
+                            f"`{cname}::{mname}` records `__builtin_frame_address(0)` in unwind state without `always_inline` "
+                            "(an out-of-line ctor records its own dead stack frame)"
+                        ),
+                    ))
+
+        # (c) Header inline functions emitting .pushsection tt_peek_table must be always_inline (unless noinline)
+        if has_peek:
+            stripped = cache.stripped(rel)
+            for fn in cache.functions(rel):
+                body = stripped[fn.body_start:fn.body_end]
+                if ".pushsection tt_peek_table" not in body:
+                    continue
+                if _ALWAYS_INLINE_HDR_RE.search(fn.hdr) or "noinline" in fn.hdr:
+                    continue
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="unwind-peek-always-inline",
+                    path=rel,
+                    line=fn.start_line,
+                    key=f"{qual}:peek_table",
+                    message=(
+                        f"header helper `{qual}` emits `.pushsection tt_peek_table` without `always_inline` "
+                        "(add `__attribute__((always_inline))` or move out-of-line into a `.cpp`)"
+                    ),
+                ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 52: try_vec_grow(v, <const>) delta-vs-total capacity bug
+# ---------------------------------------------------------------------------
+
+_C52_GROW_CONST_RE = re.compile(r"\btry_vec_grow\s*\(\s*([^,]+?)\s*,\s*(\d+)[uUlL]*\s*\)")
+
+
+def _c52_vec_access_re(vec: str) -> re.Pattern:
+    """Match member access on `vec` (`v.` or `p->` when vec is `*p`)."""
+    v = vec.strip()
+    if v.startswith("*"):
+        inner = v[1:].strip()
+        if inner.startswith("(") and inner.endswith(")"):
+            inner = inner[1:-1].strip()
+        return re.compile(rf"(?:{re.escape(v)}\s*\.|{re.escape(inner)}\s*->)")
+    return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(v)}\s*\.")
+
+
+def _c52_in_enclosing_loop(body: str, decl_pos: int, call_pos: int, include_lambda: bool = False) -> bool:
+    """True if a `for`/`while`/`do` loop (or lambda when include_lambda) starts between decl_pos and call_pos and encloses call_pos."""
+    # Walk braces backward from call_pos to find opening braces enclosing call_pos
+    depth = 0
+    i = call_pos - 1
+    while i > decl_pos:
+        ch = body[i]
+        if ch == "}":
+            depth += 1
+        elif ch == "{":
+            if depth == 0:
+                pre = body[max(decl_pos, i - 200):i]
+                if re.search(r"\b(?:for|while)\s*\([^{}]*\)\s*$|\bdo\s*$", pre):
+                    return True
+                if include_lambda and re.search(
+                    r"(?<!\[)\[(?!\[)[^;{}]*\]\s*(?:<[^;{}]*>\s*)?(?:\([^;{}]*\)\s*)?"
+                    r"(?:(?:mutable|constexpr|consteval|noexcept(?:\s*\([^)]*\))?)\s*)*"
+                    r"(?:->\s*[A-Za-z_][\w:*&<>,\s]*)?\s*$",
+                    pre,
+                ):
+                    return True
+                # Keep walking outward to outer enclosing blocks
+            else:
+                depth -= 1
+        i -= 1
+    return False
+
+
+def _c52_dominates_block(body: str, start: int, end: int, call_pos: int) -> bool:
+    """True if statement at [start, end) is in the same/enclosing block of call_pos (not a closed branch/lambda/paren or braceless if/for/while)."""
+    depth = 0
+    f_pdepth = 0
+    for ch in body[start:call_pos]:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+        elif ch == "(":
+            f_pdepth += 1
+        elif ch == ")":
+            f_pdepth -= 1
+            if f_pdepth < 0:
+                return False
+    pdepth = 0
+    i = start - 1
+    while i >= 0:
+        ch = body[i]
+        if ch == ")":
+            pdepth += 1
+        elif ch == "(":
+            if pdepth == 0:
+                return False
+            pdepth -= 1
+        elif pdepth == 0 and ch in ";{}":
+            break
+        i -= 1
+    stmt_pre = re.sub(r"^(?:\s*(?:case\b[^:;{}]*|default|[A-Za-z_]\w*)\s*:(?!:))+", "", body[i + 1:start])
+    if re.search(r"&&|\|\||\?", stmt_pre):
+        return False
+    if re.match(r"^\s*(?:else\b|(?:if|for|while)\s*\()", stmt_pre) and ";" in body[end:call_pos]:
+        return False
+    return True
+
+
+def check_try_vec_grow_const(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        raw = cache.raw(rel)
+        if "try_vec_grow" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            if "try_vec_grow" not in body:
+                continue
+            for m in _C52_GROW_CONST_RE.finditer(body):
+                vec = m.group(1).strip()
+                val = int(m.group(2))
+                if val == 0:
+                    continue
+                pos = m.start()
+                acc = _c52_vec_access_re(vec)
+                pre = body[:pos]
+                after = body[m.end():m.end() + 360]
+
+                # 1. Immediately preceded by .clear() or followed by .clear() BEFORE any push_back/emplace_back/insert
+                if re.search(acc.pattern + r"\s*clear\s*\(\s*\)", pre[-260:]):
+                    continue
+                clr_m = re.search(acc.pattern + r"\s*clear\s*\(\s*\)", after)
+                if clr_m:
+                    mut_m = re.search(acc.pattern + r"\s*(?:push_back|emplace_back|insert)\s*\(", after)
+                    if mut_m is None or clr_m.start() < mut_m.start():
+                        continue
+                # 2. Indexed element `arr[i]` of a freshly cleared+resized outer vector
+                idx_m = re.match(r"^([A-Za-z_][\w.>-]*)\s*\[[^\]]+\]$", vec)
+                if idx_m:
+                    base_acc = _c52_vec_access_re(idx_m.group(1))
+                    if re.search(base_acc.pattern + r"\s*clear\s*\(\s*\)", pre[-320:]):
+                        continue
+                # 3. Immediately followed by .assign(N, ...) or .resize(N, ...) replacing all contents
+                if re.search(acc.pattern + rf"\s*(?:assign|resize)\s*\(\s*{val}[uUlL]*\b", after[:160]):
+                    continue
+                if re.search(acc.pattern + r"\s*assign\s*\(", after[:140]):
+                    continue
+                # 4. Guarded by positive .empty() check (never `!v.empty()`) right before try_vec_grow
+                emp_m = re.search(r"(!\s*|\bnot\s+)?" + acc.pattern + r"\s*empty\s*\(\s*\)", pre[-180:])
+                if emp_m and not emp_m.group(1):
+                    continue
+                # 5. Guarded by upper-bound size cap (e.g. `if (v.size() >= 10u) return;` before `try_vec_grow(v, 10u)`)
+                cap_m = re.search(acc.pattern + r"\s*size\s*\(\s*\)\s*(>=|<=|<)\s*(\d+)[uUlL]*", pre)
+                if cap_m:
+                    cap_op, cap_n = cap_m.group(1), int(cap_m.group(2))
+                    if (cap_op in (">=", "<") and cap_n <= val) or (cap_op == "<=" and cap_n < val):
+                        continue
+
+                # 6. Freshly declared local vector / BoxVec / new std::vector / local value struct with no prior mutation & not across a loop
+                v_clean = vec.lstrip("*").strip()
+                base_ident = v_clean.split(".")[0].split("->")[0].split("[")[0]
+                decl_re = re.compile(
+                    rf"(?:\bstd::vector\s*<[^;{{}}]+>\s*(?:[A-Za-z_]\w*\s*,\s*)*\b{re.escape(base_ident)}\b|"
+                    rf"\b(?:tt::)?BoxVec\s*<[^;{{}}]+>\s+\b{re.escape(base_ident)}\b|"
+                    rf"\b{re.escape(base_ident)}\s*=\s*new\s*(?:\(\s*std::nothrow\s*\)\s*)?std::vector\b|"
+                    rf"\bauto\s*&\s*{re.escape(base_ident)}\s*=\s*\*\s*([A-Za-z_]\w*))"
+                )
+                dm = None
+                for cand in decl_re.finditer(pre):
+                    ref_ptr = cand.group(1)
+                    if ref_ptr:
+                        # Only accept `auto &v = *p` when `p` was freshly allocated via `new ... std::vector`
+                        if not re.search(rf"\b{re.escape(ref_ptr)}\s*=\s*new\s*(?:\(\s*std::nothrow\s*\)\s*)?std::vector\b", pre[:cand.start()]):
+                            continue
+                    dm = cand
+                if dm is None and "." in v_clean and "->" not in v_clean:
+                    # Freshly default-constructed local struct owning a vector member (e.g. `LoadedFace lf; try_vec_grow(lf.vidx, 3)`)
+                    struct_decl_re = re.compile(
+                        rf"(?:^|[;{{}}])\s*(?:struct\s+)?(?!(?:return|else|delete|goto|case|using|typedef|throw|new|if|for|while|switch|do|static|extern|break|continue|const)\b)"
+                        rf"[A-Z][A-Za-z0-9_:<>]*\s+{re.escape(base_ident)}\s*(?:=\s*\{{\s*\}}|\{{\s*\}})?;"
+                    )
+                    for cand in struct_decl_re.finditer(pre):
+                        dm = cand
+                owner_prefixes: List[str] = []
+                if dm is None and "->" in v_clean:
+                    # Freshly allocated pointer/smart-pointer owner (e.g. `res.expr.reset(new ...)`, `p = std::make_unique<T>()`, `p = new T()`)
+                    owner = v_clean.rsplit("->", 1)[0].strip()
+                    if owner:
+                        owner_esc = re.escape(owner)
+                        owner_prefixes = [p for p in ([owner[:ms.start()].strip() for ms in re.finditer(r"\.|->", owner)] + [owner]) if p]
+                        owner_alloc_re = re.compile(
+                            rf"(?:(?<![A-Za-z0-9_>.]){owner_esc}\s*"
+                            rf"(?:\.\s*reset\s*\(\s*new\b|=\s*(?:new\b|std::make_(?:unique|shared)\s*<))|"
+                            rf"\bstd::(?:unique|shared)_ptr\s*<[^;{{}}]+>\s*{owner_esc}\s*\(\s*new\b)"
+                        )
+                        for cand in owner_alloc_re.finditer(pre):
+                            if _c52_dominates_block(body, cand.start(), cand.end(), pos):
+                                dm = cand
+                if dm is not None:
+                    between = body[dm.end():pos]
+                    prior_mut = bool(re.search(acc.pattern + r"\s*(?:push_back|emplace_back|insert|resize|assign|swap)\s*\(", between))
+                    if not prior_mut and owner_prefixes:
+                        pfx_alt = "|".join(re.escape(p) for p in owner_prefixes)
+                        prior_mut = bool(re.search(
+                            rf"(?<![A-Za-z0-9_>.])(?:(?:{pfx_alt})\s*(?:(?:\.|->)\s*(?:reset|swap)\s*\(|=(?!=))|{re.escape(v_clean)}\s*=(?!=))"
+                            rf"|\bswap\s*\([^;{{}}]*?(?<![A-Za-z0-9_>.])(?:{pfx_alt}|{re.escape(v_clean)})(?=\s*[,)])"
+                            rf"|\b(?:case\b[^:;{{}}]*:|default\s*:)",
+                            between,
+                        ))
+                    if not prior_mut and not _c52_in_enclosing_loop(body, dm.start(), pos, include_lambda=True):
+                        continue
+
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="try-vec-grow-const",
+                    path=rel,
+                    line=_line_no(no_str, fn.body_start + 1 + pos),
+                    key=f"{qual}:{vec}",
+                    message=(
+                        f"in `{qual}`: `try_vec_grow({vec}, {val})` passes a constant capacity on a potentially non-empty vector "
+                        f"(`try_vec_grow` takes total capacity, not a delta — pass `{vec}.size() + {val}` or clear first)"
+                    ),
+                ))
+                break
     return findings
 
 
@@ -1993,7 +2641,7 @@ def check_hot_clock_path(obj_dir: str, allow_missing: bool = False) -> List[Find
         return subprocess.run(["objdump", "-C", *opts, path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                               errors="replace", env=dict(os.environ, LC_ALL="C"), check=False).stdout.splitlines()
 
-    for d in (obj_dir, os.path.normpath(obj_dir) + "32"):
+    for d in _obj_dirs(obj_dir)[0]:
         def bad(obj: str, key: str, message: str) -> None:
             rel = os.path.join(os.path.basename(os.path.normpath(d)), obj)
             findings.append(Finding(check="hot-clock-path", path=rel, line=0, key=f"{rel}:{key}", message=message))
@@ -2777,7 +3425,10 @@ WIN_SCHED_FILES = {
     "src/ntdll.cpp",
     "src/kernel32.cpp",
 }
-_LINUX_SCHED_SYM_RE = re.compile(r"\b(setpriority|sched_setscheduler|SYS_ioprio_set)\b")
+_LINUX_SCHED_SYM_RE = re.compile(
+    r"\b(setpriority|sched_setscheduler|sched_setparam|pthread_setschedparam|SYS_ioprio_set|SYS_sched_setattr)\b|"
+    r"(?<!\.)(?<!->)\b(nice)\s*\("
+)
 _RTKIT_METHOD_RE = re.compile(r'"(MakeThreadRealtime(?:WithPID)?|MakeThreadHighPriority(?:WithPID)?)"')
 
 
@@ -2790,7 +3441,11 @@ def check_no_win_linux_sched(files: Sequence[Tuple[str, str]], cache: "CodeCache
         if not (
             "setpriority" in raw
             or "sched_setscheduler" in raw
+            or "sched_setparam" in raw
+            or "pthread_setschedparam" in raw
             or "SYS_ioprio_set" in raw
+            or "SYS_sched_setattr" in raw
+            or "nice(" in raw
             or "MakeThreadRealtime" in raw
             or "MakeThreadHighPriority" in raw
         ):
@@ -2798,7 +3453,7 @@ def check_no_win_linux_sched(files: Sequence[Tuple[str, str]], cache: "CodeCache
         code = cache.stripped(rel)
         nostr = cache.stripped_no_strings(rel)
         for m in _LINUX_SCHED_SYM_RE.finditer(nostr):
-            sym = m.group(1)
+            sym = m.group(1) or m.group(2)
             line = _line_no(code, m.start())
             enclosing, _ = find_enclosing_function(code, m.start())
             findings.append(Finding(
@@ -3168,7 +3823,7 @@ def check_refguid_null_ub(files: Sequence[Tuple[str, str]], cache: "CodeCache") 
     exp_syms = cache.exported_symbols()
 
     for rel, _ in files:
-        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
         raw = cache.raw(rel)
         if "GUID" not in raw and "IID" not in raw and "CLSID" not in raw:
@@ -3574,23 +4229,58 @@ def check_globallock_bounds(files: Sequence[Tuple[str, str]], cache: "CodeCache"
 # Check 15: COM ->Release() / ->AddRef() called while holding a lock
 # ---------------------------------------------------------------------------
 
-_LOCK_FAST_RE = re.compile(r'\b(?:(?:tt::)?ScopedLock\b|pthread_mutex_lock\s*\()')
+_LOCK_FAST_RE = re.compile(
+    r'\b(?:(?:tt::)?Scoped(?:Lock|RdLock|WrLock)\b|'
+    r'pthread_mutex_lock\s*\(|pthread_rwlock_(?:rd|wr)lock\s*\(|'
+    r'(?:tt::)?tt_rwlock_(?:rd|wr)lock_ns\s*\()'
+)
+_LOCK_SUBCLASS_RE = re.compile(
+    r'\b(?:struct|class)\s+([A-Za-z_]\w*)(?:\s+final)?\s*:\s*[^{;]*\b(?:tt::)?Scoped(?:Lock|RdLock|WrLock)\b'
+)
 _COM_REF_FAST_RE = re.compile(r'->\s*(?:Release|AddRef)\s*\(\s*\)')
-_LOCK_REF_TOK_RE = re.compile(
+_LOCK_BASE_PREFIX = (
     r'\{|\}|'
-    r'\b(?:tt::)?ScopedLock\s+([A-Za-z_]\w*)\s*(?=[({])|'
+    r'\b(?:tt::)?Scoped(?:Lock|RdLock|WrLock)\s+([A-Za-z_]\w*)\s*(?=[({])|'
     r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
-    r'\bpthread_mutex_(lock|unlock)\s*\(|'
-    r'([A-Za-z_]\w*(?:\s*\[[^\]]*\])?)\s*->\s*(Release|AddRef)\s*\(\s*\)'
+    r'\b(?:pthread_mutex_|pthread_rwlock_|(?:tt::)?tt_rwlock_)(lock|rdlock|wrlock|unlock)(?:_ns)?\s*\(|'
 )
 
 
+def _lock_tok_re(payload_pat: str, extra_lock_classes: Tuple[str, ...] = ()) -> re.Pattern:
+    if not extra_lock_classes:
+        return re.compile(_LOCK_BASE_PREFIX + payload_pat)
+    cls_pat = r'(?:(?:tt::)?Scoped(?:Lock|RdLock|WrLock)|' + "|".join(re.escape(c) for c in extra_lock_classes) + r')'
+    return re.compile(
+        r'\{|\}|'
+        rf'\b{cls_pat}\s+([A-Za-z_]\w*)\s*(?=[({{;])|'
+        r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
+        r'\b(?:pthread_mutex_|pthread_rwlock_|(?:tt::)?tt_rwlock_)(lock|rdlock|wrlock|unlock)(?:_ns)?\s*\(|'
+        + payload_pat
+    )
+
+
+def _file_lock_subclasses(no_str: str) -> Tuple[str, ...]:
+    if "ScopedLock" not in no_str and "ScopedRdLock" not in no_str and "ScopedWrLock" not in no_str:
+        return ()
+    return tuple(sorted({m.group(1) for m in _LOCK_SUBCLASS_RE.finditer(no_str)}))
+
+
+def _has_any_lock_fast(body: str, extra_lock_classes: Tuple[str, ...] = ()) -> bool:
+    if _LOCK_FAST_RE.search(body):
+        return True
+    return any(re.search(rf'\b{re.escape(c)}\s+[A-Za-z_]\w*\s*[({{;]', body) for c in extra_lock_classes)
+
+
+_LOCK_REF_PAYLOAD = r'([A-Za-z_]\w*(?:\s*\[[^\]]*\])?)\s*->\s*(Release|AddRef)\s*\(\s*\)'
+_LOCK_REF_TOK_RE = _lock_tok_re(_LOCK_REF_PAYLOAD)
+
+
 def _iter_under_lock(body: str, tok_re: re.Pattern):
-    """Yield token matches where group(5) fires while holding a ScopedLock or pthread_mutex_lock."""
+    """Yield token matches where group(5) fires while holding a ScopedLock/rwlock or mutex."""
     depth = 0
     # Each entry: [decl_depth, var_name, unlocked_at_depth_or_None]
     scoped: List[List[object]] = []
-    # Stack of [lock_depth, mutex_arg, unlocked_at_depth_or_None] for nested pthread_mutex_lock/unlock
+    # Stack of [lock_depth, mutex_arg, unlocked_at_depth_or_None] for nested mutex/rwlock lock/unlock
     mutex_locks: List[List[object]] = []
     for tm in tok_re.finditer(body):
         tok = tm.group(0)
@@ -3625,7 +4315,7 @@ def _iter_under_lock(body: str, tok_re: re.Pattern):
         elif tm.group(4):
             rp = body.find(")", tm.end())
             marg = re.sub(r"\s+", "", body[tm.end():rp]) if rp >= tm.end() else ""
-            if tm.group(4) == "lock":
+            if tm.group(4) in ("lock", "rdlock", "wrlock"):
                 found = False
                 for ml in reversed(mutex_locks):
                     if ml[1] == marg:
@@ -3659,17 +4349,23 @@ def _iter_under_lock(body: str, tok_re: re.Pattern):
 def check_com_release_under_lock(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
-        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
         raw = cache.raw(rel)
-        if not (("ScopedLock" in raw or "pthread_mutex_lock" in raw) and ("Release" in raw or "AddRef" in raw)):
+        if not (
+            ("ScopedLock" in raw or "ScopedRdLock" in raw or "ScopedWrLock" in raw
+             or "pthread_mutex_lock" in raw or "pthread_rwlock_" in raw or "tt_rwlock_" in raw)
+            and ("Release" in raw or "AddRef" in raw)
+        ):
             continue
         no_str = cache.stripped_no_strings(rel)
+        subs = _file_lock_subclasses(no_str)
+        tok_re = _LOCK_REF_TOK_RE if not subs else _lock_tok_re(_LOCK_REF_PAYLOAD, subs)
         for fn in cache.functions(rel):
             body = no_str[fn.body_start:fn.body_end]
-            if not (_LOCK_FAST_RE.search(body) and _COM_REF_FAST_RE.search(body)):
+            if not (_has_any_lock_fast(body, subs) and _COM_REF_FAST_RE.search(body)):
                 continue
-            for tm in _iter_under_lock(body, _LOCK_REF_TOK_RE):
+            for tm in _iter_under_lock(body, tok_re):
                 obj, meth = tm.group(5), tm.group(6)
                 if obj == "this" and meth == "AddRef":
                     continue
@@ -3748,7 +4444,7 @@ _FD_FILL_RE = re.compile(r'\b(?:tt_fd_fill|posix_fallocate)\s*\(')
 def check_ftruncate_mmap_sigbus(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
-        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
         raw = cache.raw(rel)
         if ("memfd_create" not in raw and "shm_open" not in raw) or "ftruncate" not in raw:
@@ -3874,13 +4570,8 @@ _C19_OWNER_GUARD_RE = re.compile(
     r'->\s*thread\s*[!=]=|[!=]=\s*\w+->\s*thread\b|\btt_ensure_thread\s*\(|'
     r'\bsame_input_queue\s*\(|->\s*tid\s*[!=]=|\bcurrent_tid\s*\(|\btt_thread_id\s*\('
 )
-_C19_LOCK_CALL_TOK_RE = re.compile(
-    r'\{|\}|'
-    r'\b(?:tt::)?ScopedLock\s+([A-Za-z_]\w*)\s*(?=[({])|'
-    r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
-    r'\bpthread_mutex_(lock|unlock)\s*\(|'
-    r'\b(send_message|tt_SendMessageW|tt_SendMessageA|call_wndproc)\s*\('
-)
+_C19_LOCK_CALL_PAYLOAD = r'\b(send_message|tt_SendMessageW|tt_SendMessageA|call_wndproc)\s*\('
+_C19_LOCK_CALL_TOK_RE = _lock_tok_re(_C19_LOCK_CALL_PAYLOAD)
 _C19_INT_LIT_RE = re.compile(r'^(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*$')
 
 
@@ -3911,10 +4602,15 @@ def check_xthread_wndproc_deadlock(files: Sequence[Tuple[str, str]], cache: "Cod
         if not (has_send or has_cw):
             continue
         is_ui = _c19_is_ui_file(rel)
-        has_lock = ("ScopedLock" in raw or "pthread_mutex_lock" in raw)
+        has_lock = (
+            "ScopedLock" in raw or "ScopedRdLock" in raw or "ScopedWrLock" in raw
+            or "pthread_mutex_lock" in raw or "pthread_rwlock_" in raw or "tt_rwlock_" in raw
+        )
         if not is_ui and not has_lock:
             continue
         no_str = cache.stripped_no_strings(rel)
+        subs = _file_lock_subclasses(no_str) if has_lock else ()
+        c19_tok_re = _C19_LOCK_CALL_TOK_RE if not subs else _lock_tok_re(_C19_LOCK_CALL_PAYLOAD, subs)
         for fn in cache.functions(rel):
             body = no_str[fn.body_start:fn.body_end]
             bare = fn.name.split("::")[-1]
@@ -3959,8 +4655,8 @@ def check_xthread_wndproc_deadlock(files: Sequence[Tuple[str, str]], cache: "Cod
                     ))
 
             # (c) Blocking send_message / tt_SendMessage* / call_wndproc while holding a lock
-            if has_lock and _LOCK_FAST_RE.search(body) and (_C19_SEND_CALL_RE.search(body) or _C19_CALL_WNDPROC_RE.search(body)):
-                for tm in _iter_under_lock(body, _C19_LOCK_CALL_TOK_RE):
+            if has_lock and _has_any_lock_fast(body, subs) and (_C19_SEND_CALL_RE.search(body) or _C19_CALL_WNDPROC_RE.search(body)):
+                for tm in _iter_under_lock(body, c19_tok_re):
                     findings.append(Finding(
                         check="xthread-wndproc-deadlock",
                         path=rel,
@@ -4165,12 +4861,12 @@ _C21_OUT_PTR_PARAM_RE = re.compile(
     r'\s*(?:const\s+|restrict\s+|__restrict\s+)*([A-Za-z_]\w*)\s*(?:,|$)'
 )
 _C21_PROBE_CALL_RE = re.compile(
-    r'\b(?:tt_mem_writable|tt_poke_\w+|tt_seh_guard|tt_copy_to_user\w*|'
+    r'\b(?:tt_mem_writable|tt_poke_(?!copy(?:_raw)?\b)\w+|tt_poke|tt_seh_guard|tt_copy_to_user\w*|'
     r'[A-Za-z0-9_]*probe_(?:w|wr|write\w*|out\w*|opt_retlen))\s*\('
 )
 _C21_LOCAL_WR_DEF_RE = re.compile(r'\bbool\s+wr\s*\([^{;]*\)\s*\{[^}]*tt_probe_write')
 _C21_LOCAL_WR_CALL_RE = re.compile(r'(?<!\.)(?<!->)\bwr\s*\(')
-_C21_MEMWRITE_RE = re.compile(r'\b(memcpy|memmove|memset)\s*\(')
+_C21_MEMWRITE_RE = re.compile(r'\b(memcpy|memmove|memset|tt_poke_copy_raw)\s*\(')
 _C21_DIRECT_W_RE = re.compile(
     r'(?<![A-Za-z0-9_)\]])\*\s*(?:\([^;{}()]+\*\s*\)\s*)?([A-Za-z_]\w*)\s*=(?!=)|'
     r'(?<!\.)(?<!->)\b([A-Za-z_]\w*)\s*->\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*=(?!=)|'
@@ -4461,11 +5157,15 @@ _C24_WINAPI_COM_HDR_RE = re.compile(
 )
 
 
+_C24_STATIC_LAMBDA_RE = re.compile(r'\bstatic\s+[^{};]*=\s*\[[^\]]*\]')
+_C24_LAZY_GLOBAL_RE = re.compile(r'^if\s*\(\s*!\s*g_\w+\s*\)\s*g_\w+\s*=\s*new\b')
+
+
 def check_bare_new_oom_abort(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     exp_syms = cache.exported_symbols()
     for rel, _ in files:
-        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
         raw = cache.raw(rel)
         if "new " not in raw and "new\t" not in raw and "new\n" not in raw:
@@ -4478,8 +5178,6 @@ def check_bare_new_oom_abort(files: Sequence[Tuple[str, str]], cache: "CodeCache
                 or bare in exp_syms
                 or bool(_C24_WINAPI_COM_HDR_RE.search(fn.hdr))
             )
-            if not is_winapi_com:
-                continue
             body = no_str[fn.body_start + 1:fn.body_end - 1]
             if "new" not in body:
                 continue
@@ -4487,6 +5185,15 @@ def check_bare_new_oom_abort(files: Sequence[Tuple[str, str]], cache: "CodeCache
                 pre = body[max(0, nm.start() - 16):nm.start()].rstrip()
                 if pre.endswith("operator"):
                     continue
+                if not is_winapi_com:
+                    ls = body.rfind("\n", 0, nm.start()) + 1
+                    le = body.find("\n", nm.end())
+                    line_txt = body[ls:len(body) if le < 0 else le].strip()
+                    # Exempt one-time leaked-at-exit singleton factories (recommended by Check 38)
+                    if line_txt.startswith("static ") or _C24_LAZY_GLOBAL_RE.match(line_txt):
+                        continue
+                    if _C24_STATIC_LAMBDA_RE.search(body[max(0, nm.start() - 200):nm.start()]):
+                        continue
                 qual = _qualify_func_name(no_str, fn)
                 findings.append(Finding(
                     check="bare-new-oom-abort",
@@ -4494,8 +5201,8 @@ def check_bare_new_oom_abort(files: Sequence[Tuple[str, str]], cache: "CodeCache
                     line=_line_no(no_str, fn.body_start + 1 + nm.start()),
                     key=qual,
                     message=(
-                        f"in `{qual}`: throwing `{nm.group(0).strip()}` in WINAPI/COM method "
-                        "(Titania compiles with `-fno-exceptions`; use `new (std::nothrow)` and return `E_OUTOFMEMORY`)"
+                        f"in `{qual}`: throwing `{nm.group(0).strip()}` "
+                        "(Titania compiles with `-fno-exceptions`; use `new (std::nothrow)` and handle OOM)"
                     ),
                 ))
                 break
@@ -4575,14 +5282,11 @@ def check_guest_peb_trust(files: Sequence[Tuple[str, str]], cache: "CodeCache") 
 _C26_COMPTR_DECL_RE = re.compile(
     r'\b(?:tt::)?ComPtr\s*<[^;{}<>]+>\s+([A-Za-z_]\w*)\b'
 )
-_C26_LOCK_COMPTR_TOK_RE = re.compile(
-    r'\{|\}|'
-    r'\b(?:tt::)?ScopedLock\s+([A-Za-z_]\w*)\s*(?=[({])|'
-    r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
-    r'\bpthread_mutex_(lock|unlock)\s*\(|'
+_C26_LOCK_COMPTR_PAYLOAD = (
     r'(\b(?:tt::)?ComPtr\s*<[^;{}<>]+>\s+([A-Za-z_]\w*)\b|'
     r'\b(?:(?:this|owner_)\s*->\s*)?([A-Za-z_]\w*)\s*(?:\.\s*(reset|attach)\s*\(|=(?!=)\s*([^;{}]+)))'
 )
+_C26_LOCK_COMPTR_TOK_RE = _lock_tok_re(_C26_LOCK_COMPTR_PAYLOAD)
 _C26_LOCAL_RAW_DECL_RE = re.compile(
     r'(?:^|[;{}])\s*(?:const\s+)?[A-Za-z_][\w:]*\s*\*+\s*([A-Za-z_]\w*)\b'
 )
@@ -4592,12 +5296,18 @@ _C26_STD_MOVE_RE = re.compile(r'^\s*std::move\s*\(')
 def check_comptr_assign_under_lock(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
-        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
         raw = cache.raw(rel)
-        if not (("ScopedLock" in raw or "pthread_mutex_lock" in raw) and "ComPtr" in raw):
+        if not (
+            ("ScopedLock" in raw or "ScopedRdLock" in raw or "ScopedWrLock" in raw
+             or "pthread_mutex_lock" in raw or "pthread_rwlock_" in raw or "tt_rwlock_" in raw)
+            and "ComPtr" in raw
+        ):
             continue
         no_str = cache.stripped_no_strings(rel)
+        subs = _file_lock_subclasses(no_str)
+        c26_tok_re = _C26_LOCK_COMPTR_TOK_RE if not subs else _lock_tok_re(_C26_LOCK_COMPTR_PAYLOAD, subs)
         # Collect member-like ComPtr field names declared in this file
         file_comptr_members: Set[str] = set()
         for dm in _C26_COMPTR_DECL_RE.finditer(no_str):
@@ -4607,7 +5317,7 @@ def check_comptr_assign_under_lock(files: Sequence[Tuple[str, str]], cache: "Cod
                 file_comptr_members.add(nm)
         for fn in cache.functions(rel):
             body = no_str[fn.body_start:fn.body_end]
-            if not _LOCK_FAST_RE.search(body):
+            if not _has_any_lock_fast(body, subs):
                 continue
             local_comptrs = {m.group(1) for m in _C26_COMPTR_DECL_RE.finditer(body)}
             if not local_comptrs and not file_comptr_members:
@@ -4625,7 +5335,7 @@ def check_comptr_assign_under_lock(files: Sequence[Tuple[str, str]], cache: "Cod
                 after = body[dm.end():dm.end() + 4].lstrip()
                 if after.startswith(";"):
                     empty_defer_locals.add(v)
-            for tm in _iter_under_lock(body, _C26_LOCK_COMPTR_TOK_RE):
+            for tm in _iter_under_lock(body, c26_tok_re):
                 decl_var = tm.group(6)
                 if decl_var:
                     qual = _qualify_func_name(no_str, fn)
@@ -4672,23 +5382,68 @@ def check_comptr_assign_under_lock(files: Sequence[Tuple[str, str]], cache: "Cod
 # ---------------------------------------------------------------------------
 
 _C27_CALL_RE = re.compile(
-    r'\b(open|openat|socket|socketpair|pipe|accept|dup|epoll_create|epoll_create1|eventfd|timerfd_create|memfd_create)\s*\('
+    r'\b(open|openat|tt_open_eintr|tt_openat_eintr|socket|socketpair|pipe|pipe2|accept|accept4|'
+    r'dup|dup3|epoll_create|epoll_create1|eventfd|timerfd_create|memfd_create|'
+    r'inotify_init|inotify_init1|signalfd|fcntl|syscall)\s*\('
 )
 _C27_REQ_FLAG = {
     "open": (1, "O_CLOEXEC"),
     "openat": (2, "O_CLOEXEC"),
+    "tt_open_eintr": (1, "O_CLOEXEC"),
+    "tt_openat_eintr": (2, "O_CLOEXEC"),
     "socket": (1, "SOCK_CLOEXEC"),
     "socketpair": (1, "SOCK_CLOEXEC"),
+    "pipe2": (1, "O_CLOEXEC"),
+    "accept4": (3, "SOCK_CLOEXEC"),
+    "dup3": (2, "O_CLOEXEC"),
     "epoll_create1": (0, "EPOLL_CLOEXEC"),
     "eventfd": (1, "EFD_CLOEXEC"),
     "timerfd_create": (1, "TFD_CLOEXEC"),
     "memfd_create": (1, "MFD_CLOEXEC"),
+    "inotify_init1": (0, "IN_CLOEXEC"),
+    "signalfd": (2, "SFD_CLOEXEC"),
 }
 _C27_NO_FLAG_ALTERNATIVE = {
     "pipe": "pipe2(..., O_CLOEXEC)",
     "accept": "accept4(..., SOCK_CLOEXEC)",
     "dup": "fcntl(fd, F_DUPFD_CLOEXEC, 0)",
     "epoll_create": "epoll_create1(EPOLL_CLOEXEC)",
+    "inotify_init": "inotify_init1(IN_CLOEXEC)",
+}
+# Raw syscall(SYS_...) FD creators -> (arg_idx_after_sysno_or_None, req_flag_or_alt)
+# Note: SYS_pidfd_open unconditionally sets O_CLOEXEC in the Linux kernel.
+_C27_RAW_SYS_REQ = {
+    "SYS_open": (2, "O_CLOEXEC"),
+    "SYS_openat": (3, "O_CLOEXEC"),
+    "SYS_openat2": (3, "O_CLOEXEC"),
+    "SYS_memfd_create": (2, "MFD_CLOEXEC"),
+    "SYS_userfaultfd": (1, "O_CLOEXEC"),
+    "SYS_perf_event_open": (5, "PERF_FLAG_FD_CLOEXEC"),
+    "SYS_socket": (2, "SOCK_CLOEXEC"),
+    "SYS_socketpair": (2, "SOCK_CLOEXEC"),
+    "SYS_pipe2": (2, "O_CLOEXEC"),
+    "SYS_accept4": (4, "SOCK_CLOEXEC"),
+    "SYS_dup3": (3, "O_CLOEXEC"),
+    "SYS_epoll_create1": (1, "EPOLL_CLOEXEC"),
+    "SYS_eventfd2": (2, "EFD_CLOEXEC"),
+    "SYS_timerfd_create": (2, "TFD_CLOEXEC"),
+    "SYS_inotify_init1": (1, "IN_CLOEXEC"),
+    "SYS_signalfd4": (4, "SFD_CLOEXEC"),
+}
+_C27_RAW_SYS_NO_FLAG = {
+    "SYS_pipe": "pipe2(..., O_CLOEXEC)",
+    "SYS_accept": "accept4(..., SOCK_CLOEXEC)",
+    "SYS_dup": "fcntl(fd, F_DUPFD_CLOEXEC, 0)",
+    "SYS_epoll_create": "epoll_create1(EPOLL_CLOEXEC)",
+    "SYS_eventfd": "eventfd(..., EFD_CLOEXEC)",
+    "SYS_inotify_init": "inotify_init1(IN_CLOEXEC)",
+    "SYS_signalfd": "signalfd(..., SFD_CLOEXEC)",
+}
+_C27_NUMERIC_CLOEXEC = {
+    "O_CLOEXEC": re.compile(r'\b(?:0x0*80000|02000000)[uUlL]*\b'),
+    "SOCK_CLOEXEC": re.compile(r'\b(?:0x0*80000|02000000)[uUlL]*\b'),
+    "MFD_CLOEXEC": re.compile(r'\b(?:1|0x0*1)[uUlL]*\b'),
+    "PERF_FLAG_FD_CLOEXEC": re.compile(r'\b(?:8|0x0*8)[uUlL]*\b'),
 }
 _C27_FCNTL_CLOEXEC_RE = re.compile(r'\bfcntl\s*\([^;]*F_SETFD[^;]*FD_CLOEXEC')
 _C27_POST_FORK_EXEC_RE = re.compile(r'\b(?:execve|execv|execvp|execl)\s*\(')
@@ -4696,15 +5451,34 @@ _C27_CLASS_QUAL_RE = re.compile(r'[A-Za-z0-9_]\s*::\s*$')
 
 
 _C27_FAST_WORDS = (
-    "open(", "openat(", "socket(", "socketpair(", "pipe(", "accept(",
-    "dup(", "epoll_create(", "epoll_create1(", "eventfd(", "timerfd_create(", "memfd_create(",
+    "open(", "openat(", "tt_open_eintr(", "tt_openat_eintr(", "socket(", "socketpair(",
+    "pipe(", "pipe2(", "accept(", "accept4(", "dup(", "dup3(",
+    "epoll_create(", "epoll_create1(", "eventfd(", "timerfd_create(", "memfd_create(",
+    "inotify_init(", "inotify_init1(", "signalfd(", "F_DUPFD", "syscall(",
 )
+
+
+def _c27_flag_has_cloexec(flag_arg: str, req_flag: str, body: str, call_start: int) -> bool:
+    if req_flag in flag_arg:
+        return True
+    num_re = _C27_NUMERIC_CLOEXEC.get(req_flag)
+    if num_re and num_re.search(flag_arg):
+        return True
+    if req_flag == "O_CLOEXEC" and "UFFD_CLOEXEC" in flag_arg:
+        return True
+    flag_ids = [im.group(1) for im in _BARE_IDENT_RE.finditer(flag_arg) if not im.group(1).isupper()]
+    if flag_ids and req_flag in body:
+        if any(re.search(rf'\b{re.escape(vid)}\b[^{{}};]*\b{req_flag}\b', body[:call_start]) for vid in flag_ids):
+            return True
+        if any(re.search(rf'\[[^\]]*\]\s*\([^)]*\b{re.escape(vid)}\b', body[:call_start]) for vid in flag_ids):
+            return True
+    return False
 
 
 def check_fd_cloexec_leak(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
-        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
         raw = cache.raw(rel)
         if not any(w in raw for w in _C27_FAST_WORDS):
@@ -4744,26 +5518,80 @@ def check_fd_cloexec_leak(files: Sequence[Tuple[str, str]], cache: "CodeCache") 
                 end_p = _extract_balanced_parens(body, cm.end() - 1)
                 inner = body[cm.end():end_p - 1] if end_p > cm.end() else ""
                 args = _split_top_level_args(inner)
-                if cname == "open" and len(args) not in (2, 3):
-                    continue
-                if cname == "openat" and len(args) not in (3, 4):
-                    continue
-                if cname == "socket" and len(args) != 3:
-                    continue
-                if cname == "socketpair" and len(args) != 4:
-                    continue
-                if cname == "pipe" and len(args) != 1:
-                    continue
-                if cname == "accept" and len(args) != 3:
-                    continue
-                if cname == "dup" and len(args) != 1:
-                    continue
-                if cname in ("eventfd", "timerfd_create", "memfd_create") and len(args) != 2:
-                    continue
-                if cname in ("epoll_create", "epoll_create1") and len(args) != 1:
+                after = body[end_p:end_p + 240]
+
+                if cname == "fcntl":
+                    if len(args) >= 2 and re.search(r'\bF_DUPFD\b', args[1]) and not _C27_FCNTL_CLOEXEC_RE.search(after):
+                        qual = _qualify_func_name(no_str, fn)
+                        findings.append(Finding(
+                            check="fd-cloexec-leak",
+                            path=rel,
+                            line=_line_no(no_str, fn.body_start + 1 + cm.start()),
+                            key=f"{qual}:F_DUPFD",
+                            message=(
+                                f"in `{qual}`: `fcntl(..., F_DUPFD, ...)` leaks fd across exec without CLOEXEC "
+                                "(use `F_DUPFD_CLOEXEC`)"
+                            ),
+                        ))
+                        break
                     continue
 
-                after = body[end_p:end_p + 240]
+                if cname == "syscall":
+                    if not args:
+                        continue
+                    sysno = args[0].strip()
+                    if sysno in _C27_RAW_SYS_NO_FLAG:
+                        if _C27_FCNTL_CLOEXEC_RE.search(after):
+                            continue
+                        qual = _qualify_func_name(no_str, fn)
+                        findings.append(Finding(
+                            check="fd-cloexec-leak",
+                            path=rel,
+                            line=_line_no(no_str, fn.body_start + 1 + cm.start()),
+                            key=f"{qual}:{sysno}",
+                            message=(
+                                f"in `{qual}`: `syscall({sysno}, ...)` leaks fd across exec without CLOEXEC "
+                                f"(use `{_C27_RAW_SYS_NO_FLAG[sysno]}`)"
+                            ),
+                        ))
+                        break
+                    if sysno not in _C27_RAW_SYS_REQ:
+                        continue
+                    arg_idx, req_flag = _C27_RAW_SYS_REQ[sysno]
+                    if len(args) <= arg_idx or _C27_FCNTL_CLOEXEC_RE.search(after):
+                        continue
+                    flag_arg = args[arg_idx]
+                    if flag_arg.strip() in param_names:
+                        continue
+                    if _c27_flag_has_cloexec(flag_arg, req_flag, body, cm.start()):
+                        continue
+                    qual = _qualify_func_name(no_str, fn)
+                    findings.append(Finding(
+                        check="fd-cloexec-leak",
+                        path=rel,
+                        line=_line_no(no_str, fn.body_start + 1 + cm.start()),
+                        key=f"{qual}:{sysno}",
+                        message=(
+                            f"in `{qual}`: `syscall({sysno}, ...)` missing `{req_flag}` (fd leaks across child exec)"
+                        ),
+                    ))
+                    break
+
+                if cname in ("open", "tt_open_eintr") and len(args) not in (2, 3):
+                    continue
+                if cname in ("openat", "tt_openat_eintr") and len(args) not in (3, 4):
+                    continue
+                if cname in ("socket", "accept", "dup3", "signalfd") and len(args) != 3:
+                    continue
+                if cname in ("socketpair", "accept4") and len(args) != 4:
+                    continue
+                if cname in ("pipe", "dup", "epoll_create", "epoll_create1", "inotify_init1") and len(args) != 1:
+                    continue
+                if cname == "inotify_init" and not (len(args) == 0 or (len(args) == 1 and args[0] == "")):
+                    continue
+                if cname in ("pipe2", "eventfd", "timerfd_create", "memfd_create") and len(args) != 2:
+                    continue
+
                 if _C27_FCNTL_CLOEXEC_RE.search(after):
                     continue
 
@@ -4783,14 +5611,11 @@ def check_fd_cloexec_leak(files: Sequence[Tuple[str, str]], cache: "CodeCache") 
 
                 arg_idx, req_flag = _C27_REQ_FLAG[cname]
                 flag_arg = args[arg_idx]
-                if req_flag in flag_arg:
+                # Forwarding wrappers (e.g. tt_open_eintr(path, flags, mode)) pass caller's flags through
+                if flag_arg.strip() in param_names:
                     continue
-                flag_ids = [im.group(1) for im in _BARE_IDENT_RE.finditer(flag_arg) if not im.group(1).isupper()]
-                if flag_ids and req_flag in body:
-                    if any(re.search(rf'\b{re.escape(vid)}\b[^{{}};]*\b{req_flag}\b', body[:cm.start()]) for vid in flag_ids):
-                        continue
-                    if any(re.search(rf'\[[^\]]*\]\s*\([^)]*\b{re.escape(vid)}\b', body[:cm.start()]) for vid in flag_ids):
-                        continue
+                if _c27_flag_has_cloexec(flag_arg, req_flag, body, cm.start()):
+                    continue
                 qual = _qualify_func_name(no_str, fn)
                 findings.append(Finding(
                     check="fd-cloexec-leak",
@@ -5094,7 +5919,7 @@ _C31_INT_OPTS = frozenset((
 def check_cmsg_or_setsockopt_mismatch(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
-        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
         raw = cache.raw(rel)
         has_cmsg = "CMSG_DATA" in raw
@@ -5356,7 +6181,7 @@ def check_missing_winapi_on_export(files: Sequence[Tuple[str, str]], cache: "Cod
                 file_sym_dlls.setdefault((exp_rel, bare), set()).add(dll)
 
     for rel, _ in files:
-        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
         raw = cache.raw(rel)
         no_str = cache.stripped_no_strings(rel)
@@ -5470,7 +6295,7 @@ def _c34_win32_lines(raw: str) -> Set[int]:
 def check_wchar_t_on_linux(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
-        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
         raw = cache.raw(rel)
         if not any(w in raw for w in _C34_FAST_WORDS):
@@ -5610,24 +6435,44 @@ def check_long_in_win32_struct(files: Sequence[Tuple[str, str]], cache: "CodeCac
 # ---------------------------------------------------------------------------
 
 _C36_SYSCALL_RE = re.compile(
-    r'\b(read|write|pread|pwrite|poll|ppoll|epoll_wait|accept4|recvmsg|sendmsg|waitpid|flock|sem_wait)\s*\('
+    r'\b(read|write|pread|pwrite|poll|ppoll|epoll_wait|epoll_pwait|epoll_pwait2|'
+    r'accept|accept4|recv|recvfrom|recvmsg|send|sendto|sendmsg|connect|select|pselect|'
+    r'readv|writev|preadv|pwritev|waitpid|wait4|waitid|flock|sem_wait|sem_timedwait|'
+    r'nanosleep|clock_nanosleep|syscall)\s*\('
 )
 _C36_FAST_WORDS = (
     "read(", "write(", "pread(", "pwrite(", "poll(", "ppoll(",
-    "epoll_wait(", "accept4(", "recvmsg(", "sendmsg(", "waitpid(", "flock(", "sem_wait(",
+    "epoll_wait(", "epoll_pwait(", "epoll_pwait2(", "accept(", "accept4(",
+    "recv(", "recvfrom(", "recvmsg(", "send(", "sendto(", "sendmsg(",
+    "connect(", "select(", "pselect(", "readv(", "writev(", "preadv(", "pwritev(",
+    "waitpid(", "wait4(", "waitid(", "flock(", "sem_wait(", "sem_timedwait(",
+    "nanosleep(", "clock_nanosleep(", "syscall(",
 )
-_C36_DEBUG_FN_RE = re.compile(r'(?:log|dump|trace|crash|handler|abort|panic|print|relay|dbg)', re.IGNORECASE)
+_C36_RAW_SYS_BLOCKING = frozenset((
+    "SYS_read", "SYS_write", "SYS_pread64", "SYS_pwrite64", "SYS_poll", "SYS_ppoll",
+    "SYS_epoll_wait", "SYS_epoll_pwait", "SYS_epoll_pwait2", "SYS_accept", "SYS_accept4",
+    "SYS_recvfrom", "SYS_recvmsg", "SYS_sendto", "SYS_sendmsg", "SYS_connect",
+    "SYS_select", "SYS_pselect6", "SYS_readv", "SYS_writev", "SYS_preadv", "SYS_pwritev",
+    "SYS_wait4", "SYS_waitid", "SYS_flock", "SYS_nanosleep", "SYS_clock_nanosleep",
+    "SYS_openat", "SYS_openat2",
+))
+_C36_DEBUG_FN_RE = re.compile(r'(?:log|dump|trace|crash|handler|abort|panic|print|relay|dbg|test)', re.IGNORECASE)
+_C36_WIN_MSG_RE = re.compile(
+    r'\b(?:WM_|HDM_|LVM_|TBM_|TVM_|TCM_|TTM_|TB_|SB_|SBM_|UDM_|EM_|PSM_|MCM_|CB_|LB_|BM_|DTM_|PBM_|CBEM_|RB_|PGM_|IPM_|HKM_|ACM_|BCM_|ECM_|CCM_|NM_|MM_)'
+)
+_C36_EVFD_U64_RE = re.compile(r'\buint64_t\s+\w+\s*(?:=\s*1)?\s*;')
 
 
 def check_unhandled_eintr_syscall(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
-        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
         raw = cache.raw(rel)
         if not any(w in raw for w in _C36_FAST_WORDS):
             continue
         no_str = cache.stripped_no_strings(rel)
+        has_ui_send = ('"ui.h"' in raw or rel == "src/ui.h")
         local_fn_names = {f.name.split("::")[-1] for f in cache.functions(rel)}
         for fn in cache.functions(rel):
             bare = fn.name.split("::")[-1]
@@ -5635,9 +6480,6 @@ def check_unhandled_eintr_syscall(files: Sequence[Tuple[str, str]], cache: "Code
                 continue
             body = no_str[fn.body_start + 1:fn.body_end - 1]
             if not any(w in body for w in _C36_FAST_WORDS):
-                continue
-            # If the function explicitly handles EINTR anywhere, skip (retry loop or EINTR check present)
-            if "EINTR" in body:
                 continue
             param_names: Set[str] = set()
             for seg in _split_top_level_args(fn.params):
@@ -5652,35 +6494,92 @@ def check_unhandled_eintr_syscall(files: Sequence[Tuple[str, str]], cache: "Code
                     continue
                 cname = cm.group(1)
                 pre_tok = body[max(0, cm.start() - 4):cm.start()].rstrip()
-                if not pre_tok.endswith("::") and (cname in local_fn_names or cname in param_names):
-                    continue
+                if not pre_tok.endswith("::"):
+                    if cname in local_fn_names or cname in param_names:
+                        continue
+                    if re.search(
+                        rf'(?:^|[;{{}}])\s*(?:const\s+|static\s+)?(?:auto\b|[A-Za-z_][\w:<>]*\s*\*?\s*(?:\([^)]*\*\s*)?)\s*\b{cname}\b\s*(?:\)|=(?!=))',
+                        body[:cm.start()],
+                    ):
+                        continue
                 end_p = _extract_balanced_parens(body, cm.end() - 1)
                 inner = body[cm.end():end_p - 1] if end_p > cm.end() else ""
                 args = _split_top_level_args(inner)
-                # Verify POSIX arity to avoid C++ helper collisions
-                arity_ok = (
-                    (cname in ("read", "write", "poll", "recvmsg", "sendmsg", "waitpid") and len(args) == 3)
-                    or (cname in ("pread", "pwrite", "ppoll", "epoll_wait", "accept4") and len(args) == 4)
-                    or (cname == "flock" and len(args) == 2)
-                    or (cname == "sem_wait" and len(args) == 1)
-                )
-                if not arity_ok:
+
+                label = cname
+                if cname == "syscall":
+                    if not args or args[0].strip() not in _C36_RAW_SYS_BLOCKING:
+                        continue
+                    label = args[0].strip()
+                else:
+                    # Verify POSIX arity to avoid C++ helper collisions
+                    arity_ok = (
+                        (cname in ("read", "write", "poll", "recvmsg", "sendmsg", "waitpid", "accept", "connect", "readv", "writev") and len(args) == 3)
+                        or (cname in ("pread", "pwrite", "ppoll", "epoll_wait", "accept4", "recv", "send", "preadv", "pwritev", "wait4", "waitid", "clock_nanosleep") and len(args) == 4)
+                        or (cname in ("epoll_pwait", "select") and len(args) == 5)
+                        or (cname in ("recvfrom", "sendto", "pselect", "epoll_pwait2") and len(args) == 6)
+                        or (cname in ("flock", "nanosleep", "sem_timedwait") and len(args) == 2)
+                        or (cname == "sem_wait" and len(args) == 1)
+                    )
+                    if not arity_ok:
+                        continue
+                    # Skip Win32 UI helper `send(hwnd, WM_..., wp, lp)` only when ui.h is included or Win32 msg constant is passed
+                    if cname == "send" and (has_ui_send or _C36_WIN_MSG_RE.search(args[1])):
+                        continue
+                    # Exempt non-blocking calls & stdio debug writes
+                    if cname == "write" and args[0].strip() in ("1", "2", "STDOUT_FILENO", "STDERR_FILENO"):
+                        continue
+                    if cname in ("recvmsg", "sendmsg") and "MSG_DONTWAIT" in args[2]:
+                        continue
+                    if cname in ("recv", "recvfrom", "send", "sendto") and "MSG_DONTWAIT" in args[3]:
+                        continue
+                    if cname in ("waitpid", "wait4") and "WNOHANG" in args[2]:
+                        continue
+                    if cname == "waitid" and "WNOHANG" in args[3]:
+                        continue
+                    if cname == "flock" and ("LOCK_NB" in args[1] or "LOCK_UN" in args[1]):
+                        continue
+                    if cname in ("read", "write"):
+                        if re.search(r'\b\w*(?:wake|evfd|efd|notify_fd|sig_fd)\w*\b', args[0], re.IGNORECASE):
+                            continue
+                        pre_win = body[max(0, cm.start() - 260):cm.start()]
+                        if "wake_fd" in pre_win or (_C36_EVFD_U64_RE.search(pre_win) and ("POLLIN" in pre_win or "sizeof" in args[2] or args[2].strip() == "8")):
+                            continue
+                    if cname == "poll" and (args[-1].strip() == "0" or args[0].strip() in ("NULL", "nullptr", "0")):
+                        continue
+                    if cname == "epoll_wait" and args[-1].strip() == "0":
+                        continue
+                    if cname in ("epoll_pwait", "epoll_pwait2") and args[3].strip() == "0":
+                        continue
+                    if cname == "connect" and "SOCK_DGRAM" in body[:cm.start()]:
+                        continue
+                    if cname in ("accept", "accept4") and "POLLIN" in body[max(0, cm.start() - 160):cm.start()] and "continue" in body[end_p:end_p + 180]:
+                        continue
+                    # Short spin-backoff nanosleep(&ts, nullptr) inside a retry loop wakes early harmlessly;
+                    # flag nanosleep with non-NULL rem OR standalone non-loop nanosleep / clock_nanosleep
+                    if cname == "nanosleep":
+                        rem_arg = args[1].strip()
+                        if rem_arg in ("NULL", "nullptr", "0") and _c52_in_enclosing_loop(body, 0, cm.start()):
+                            continue
+                        if rem_arg in ("NULL", "nullptr", "0") and (
+                            re.search(r'(?:backoff|spin|sleep|pause|late)', bare, re.IGNORECASE)
+                            or re.search(r'\bnap\b', args[0])
+                        ):
+                            continue
+                    if cname == "clock_nanosleep":
+                        rem_arg = args[3].strip()
+                        if rem_arg in ("NULL", "nullptr", "0") and "TIMER_ABSTIME" not in args[1] and _c52_in_enclosing_loop(body, 0, cm.start()):
+                            continue
+
+                # Per-call EINTR check (after this call, never from an unrelated earlier EINTR loop)
+                local_win = body[cm.start():min(len(body), end_p + 600)]
+                if "EINTR" in local_win:
                     continue
-                # Exempt non-blocking calls & stdio debug writes
-                if cname == "write" and args[0].strip() in ("1", "2", "STDOUT_FILENO", "STDERR_FILENO"):
-                    continue
-                if cname in ("recvmsg", "sendmsg") and "MSG_DONTWAIT" in args[2]:
-                    continue
-                if cname == "waitpid" and "WNOHANG" in args[2]:
-                    continue
-                if cname == "flock" and ("LOCK_NB" in args[1] or "LOCK_UN" in args[1]):
-                    continue
-                if cname in ("read", "write") and re.search(r'\b\w*(?:wake|evfd|efd|notify_fd|sig_fd)\w*\b', args[0], re.IGNORECASE):
-                    continue
-                if cname in ("poll", "epoll_wait") and args[-1].strip() == "0":
-                    continue
-                if cname in ("read", "write", "recvmsg", "sendmsg", "accept4") and ("SOCK_NONBLOCK" in body or "O_NONBLOCK" in body or "EFD_NONBLOCK" in body):
-                    continue
+                # Prior-context NONBLOCK check (only for fd/socket I/O calls, not poll/wait/flock/sem/sleep)
+                if cname in ("read", "write", "recv", "recvfrom", "recvmsg", "send", "sendto", "sendmsg", "accept", "accept4", "connect"):
+                    pre_nb = body[:end_p]
+                    if "SOCK_NONBLOCK" in pre_nb or "O_NONBLOCK" in pre_nb or "EFD_NONBLOCK" in pre_nb:
+                        continue
                 # Exempt tiny passthrough wrappers that return the raw syscall result directly to caller
                 if re.match(r'^\s*return\s*$', body[:cm.start()]):
                     continue
@@ -5689,9 +6588,9 @@ def check_unhandled_eintr_syscall(files: Sequence[Tuple[str, str]], cache: "Code
                     check="unhandled-eintr-syscall",
                     path=rel,
                     line=_line_no(no_str, fn.body_start + 1 + cm.start()),
-                    key=f"{qual}:{cname}",
+                    key=f"{qual}:{label}",
                     message=(
-                        f"in `{qual}`: blocking `{cname}()` has no `EINTR` retry/handling "
+                        f"in `{qual}`: blocking `{label}()` has no `EINTR` retry/handling "
                         "(Titania's SIG_SUSPEND/SIG_IOWAKE signals can interrupt syscalls)"
                     ),
                 ))
@@ -5704,6 +6603,7 @@ def check_unhandled_eintr_syscall(files: Sequence[Tuple[str, str]], cache: "Code
 # ---------------------------------------------------------------------------
 
 _C37_REG_RE = re.compile(r'\.\s*sa_(?:handler|sigaction)\s*=\s*(?:(?:\([^)]*\)\s*)?&?\s*([A-Za-z_]\w*)|(\[[^\]]*\]\s*\([^)]*\)\s*\{))')
+_C37_SIGNAL_CALL_RE = re.compile(r'(?<!\.)(?<!->)\bsignal\s*\(')
 _C37_SKIP_HANDLERS = frozenset(("SIG_DFL", "SIG_IGN", "SIG_ERR", "NULL", "nullptr", "h", "prev", "old", "fn", "cb"))
 _C37_UNSAFE_RE = re.compile(
     r'\b(malloc|calloc|realloc|free|pthread_mutex_lock|fprintf|printf)\s*\(|'
@@ -5731,14 +6631,15 @@ def _c37_scan_handler_body(body: str, rel: str, no_str: str, base_off: int, hnam
 
 def check_signal_handler_unsafe_call(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
+    # Pass 1: collect all registered signal handlers across all TUs (sa_handler, sa_sigaction, signal())
+    named_handlers: Set[str] = set()
     for rel, _ in files:
-        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
         raw = cache.raw(rel)
-        if "sa_handler" not in raw and "sa_sigaction" not in raw:
+        if "sa_handler" not in raw and "sa_sigaction" not in raw and "signal(" not in raw:
             continue
         no_str = cache.stripped_no_strings(rel)
-        named_handlers: Set[str] = set()
         for rm in _C37_REG_RE.finditer(no_str):
             if rm.group(1):
                 hname = rm.group(1)
@@ -5752,8 +6653,30 @@ def check_signal_handler_unsafe_call(files: Sequence[Tuple[str, str]], cache: "C
                 f = _c37_scan_handler_body(lbody, rel, no_str, brace + 1, f"{enclosing}:<lambda>")
                 if f:
                     findings.append(f)
-        if not named_handlers:
+        if "signal(" in raw:
+            for sm in _C37_SIGNAL_CALL_RE.finditer(no_str):
+                if _C27_CLASS_QUAL_RE.search(no_str[max(0, sm.start() - 32):sm.start()]):
+                    continue
+                end_p = _extract_balanced_parens(no_str, sm.end() - 1)
+                inner = no_str[sm.end():end_p - 1] if end_p > sm.end() else ""
+                args = _split_top_level_args(inner)
+                if len(args) != 2:
+                    continue
+                hm = re.match(r'^(?:\([^)]*\)\s*)?&?\s*([A-Za-z_]\w*)$', args[1].strip())
+                if hm and hm.group(1) not in _C37_SKIP_HANDLERS:
+                    named_handlers.add(hm.group(1))
+
+    if not named_handlers:
+        return findings
+
+    # Pass 2: resolve registered handlers across ALL files (supports cross-TU registrations)
+    for rel, _ in files:
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
+        raw = cache.raw(rel)
+        if not any(h in raw for h in named_handlers):
+            continue
+        no_str = cache.stripped_no_strings(rel)
         for fn in cache.functions(rel):
             bare = fn.name.split("::")[-1]
             if bare not in named_handlers:
@@ -5788,7 +6711,7 @@ _C38_CLS_HDR_RE = re.compile(
 def check_static_com_global_dtor(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
-        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+        if not rel.endswith((".cpp", ".h", ".inc")):
             continue
         raw = cache.raw(rel)
         if "ComPtr" not in raw:
@@ -5842,8 +6765,8 @@ def check_static_com_global_dtor(files: Sequence[Tuple[str, str]], cache: "CodeC
 # ---------------------------------------------------------------------------
 
 _C39_LOADER_LOCK_FAST_RE = re.compile(
-    r'\b(?:(?:tt::)?ScopedLock\s+[A-Za-z_]\w*\s*[({]\s*(?:tt_)?loader_lock\b|'
-    r'pthread_mutex_lock\s*\(\s*&\s*(?:tt_)?loader_lock\b)'
+    r'\b(?:(?:tt::)?Scoped(?:Lock|RdLock|WrLock)\s+[A-Za-z_]\w*\s*[({]\s*(?:tt_)?loader_lock\b|'
+    r'(?:pthread_mutex_lock|pthread_rwlock_(?:rd|wr)lock|(?:tt::)?tt_rwlock_(?:rd|wr)lock_ns)\s*\(\s*&\s*(?:tt_)?loader_lock\b)'
 )
 _C39_HAZARD_FAST_RE = re.compile(
     r'\b(?:(?:tt_)?WaitForSingleObject(?:Ex)?|(?:tt_)?WaitForMultipleObjects(?:Ex)?|'
@@ -5851,9 +6774,9 @@ _C39_HAZARD_FAST_RE = re.compile(
 )
 _C39_LOADER_LOCK_TOK_RE = re.compile(
     r'\{|\}|'
-    r'\b(?:tt::)?ScopedLock\s+([A-Za-z_]\w*)\s*(?=[({]\s*(?:tt_)?loader_lock\b)|'
+    r'\b(?:tt::)?Scoped(?:Lock|RdLock|WrLock)\s+([A-Za-z_]\w*)\s*(?=[({]\s*(?:tt_)?loader_lock\b)|'
     r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
-    r'\bpthread_mutex_(lock|unlock)\s*\(\s*&\s*(?:tt_)?loader_lock\b|'
+    r'\b(?:pthread_mutex_|pthread_rwlock_|(?:tt::)?tt_rwlock_)(lock|rdlock|wrlock|unlock)(?:_ns)?\s*\(\s*&\s*(?:tt_)?loader_lock\b|'
     r'\b((?:tt_)?WaitForSingleObject(?:Ex)?|(?:tt_)?WaitForMultipleObjects(?:Ex)?|'
     r'pthread_join|tt_futex_wait|(?:tt_)?LoadLibrary(?:Ex)?[AW]?|tt_load_library)\s*\('
 )
@@ -6406,10 +7329,16 @@ def run_audit(
         all_findings.extend(rep_findings)
         notes.extend(rep_notes)
         all_findings.extend(check_hot_clock_path(obj_dir))
-        all_findings.extend(check_split_return_address(obj_dir, files, cache))
         comdat_findings, comdat_notes = check_comdat_peek_table(obj_dir)
         all_findings.extend(comdat_findings)
         notes.extend(comdat_notes)
+        rawsys_findings, rawsys_notes = check_raw_syscall_insn(obj_dir)
+        all_findings.extend(rawsys_findings)
+        notes.extend(rawsys_notes)
+
+    all_findings.extend(check_split_return_address(obj_dir, files, cache))
+    all_findings.extend(check_unwind_peek_always_inline(files, cache))
+    all_findings.extend(check_try_vec_grow_const(files, cache))
 
     all_findings.extend(check_cond_monotonic(files, cache))
     all_findings.extend(check_hot_process_vm_probe(files, cache))
@@ -7544,8 +8473,8 @@ def run_self_test() -> int:
         c24 = by_check.get("bare-new-oom-abort", [])
         c24_keys = {f.key for f in c24}
         expect(
-            c24_keys == {"BadOutObj::CreateItem"},
-            f"check 24 catches bare throwing new in WINAPI/COM method (got {sorted(c24_keys)})",
+            c24_keys == {"BadOutObj::CreateItem", "Engine::process_pass"},
+            f"check 24 catches bare throwing new in WINAPI/COM methods and helpers (got {sorted(c24_keys)})",
         )
         c25 = by_check.get("guest-peb-trust", [])
         c25_keys = {f.key for f in c25}
@@ -8018,6 +8947,357 @@ def run_self_test() -> int:
             any(f.key == "no-x86_64-objs" for f in r_c1_empty),
             f"regression #11: explicit --obj with 0 x86_64 .o emits Finding (got: {[f.key for f in r_c1_empty]})",
         )
+
+        # 5. Regression tests for H40-BLD-06, H40-BLD-07, H40-BLD-08, H38-BLD-08
+        h40_root = os.path.join(tmp, "h40")
+        # H40-BLD-06: Check 47 header __builtin_return_address + Check 51 unwind/peek always_inline
+        _write(h40_root, "src/util/h40_bad.h",
+               'static inline const void *bad_hdr_ra(void) { return __builtin_return_address(0); }\n'
+               'static inline __attribute__((always_inline)) const void *good_hdr_ra(void) { return __builtin_return_address(0); }\n'
+               'static inline bool bad_peek_hdr(const void *p) {\n'
+               '    int v;\n'
+               '    __asm__ goto("1: mov (%1), %0\\n.pushsection tt_peek_table,\\"aR\\"\\n.popsection\\n" : "=r"(v) : "r"(p) :: fault);\n'
+               '    return v != 0;\n'
+               'fault: return false;\n'
+               '}\n'
+               'static inline __attribute__((always_inline)) bool good_peek_hdr(const void *p) {\n'
+               '    int v;\n'
+               '    __asm__ goto("1: mov (%1), %0\\n.pushsection tt_peek_table,\\"aR\\"\\n.popsection\\n" : "=r"(v) : "r"(p) :: fault);\n'
+               '    return v != 0;\n'
+               'fault: return false;\n'
+               '}\n'
+               'struct BadUnwindGuard : tt_unwind_entry {\n'
+               '    explicit BadUnwindGuard(void *p) : tt_unwind_entry(p, nullptr) {}\n'
+               '};\n'
+               'struct BadUnwindDtor : tt_unwind_entry {\n'
+               '    __attribute__((always_inline)) explicit BadUnwindDtor(void *p) : tt_unwind_entry(p, nullptr) {}\n'
+               '    ~BadUnwindDtor() { tt_unwind_locks.n = at; }\n'
+               '};\n'
+               'struct GoodUnwindGuard : tt_unwind_entry {\n'
+               '    __attribute__((always_inline)) explicit GoodUnwindGuard(void *p) : tt_unwind_entry(p, nullptr) {}\n'
+               '    __attribute__((always_inline)) ~GoodUnwindGuard() = default;\n'
+               '};\n'
+               'struct BadFrameUndo {\n'
+               '    BadFrameUndo() { tt_undos.top->frame = (uintptr_t)__builtin_frame_address(0); }\n'
+               '};\n'
+               'struct BadBareRaCtor {\n'
+               '    BadBareRaCtor() : r(__builtin_return_address(0)) {}\n'
+               '    const void *r;\n'
+               '};\n'
+               'struct GoodBareRaCtor {\n'
+               '    __attribute__((always_inline)) GoodBareRaCtor() : r(__builtin_return_address(0)) {}\n'
+               '    const void *r;\n'
+               '};\n')
+        # H40-BLD-07: Check 52 try_vec_grow(v, const), Check 21 tt_poke_copy*, Check 24 helper/header bare new
+        _write(h40_root, "src/h40_vec_nt.cpp",
+               'struct BadCppFrameUndo {\n'
+               '    BadCppFrameUndo() { tt_undos.top->frame = (uintptr_t)__builtin_frame_address(0); }\n'
+               '};\n'
+               'static void bad_grow_param(std::vector<int> &v, int x) {\n'
+               '    if (tt::try_vec_grow(v, 1)) v.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_loop(int n) {\n'
+               '    std::vector<int> v;\n'
+               '    for (int i = 0; i < n; i++) { if (tt::try_vec_grow(v, 1)) v.push_back(i); }\n'
+               '}\n'
+               'static void bad_grow_ref_alias(std::vector<int> *p, int x) {\n'
+               '    auto &v = *p;\n'
+               '    if (tt::try_vec_grow(v, 1)) v.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_not_empty(std::vector<int> &v, int x) {\n'
+               '    if (!v.empty() && tt::try_vec_grow(v, 1)) v.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_gt(std::vector<int> &v, int x) {\n'
+               '    if (v.size() > 1 && tt::try_vec_grow(v, 2)) v.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_clear_after_push(std::vector<int> &v, int x) {\n'
+               '    if (tt::try_vec_grow(v, 1)) { v.push_back(x); v.clear(); }\n'
+               '}\n'
+               'static void good_grow_fresh_struct(int n) {\n'
+               '    for (int i = 0; i < n; i++) {\n'
+               '        LoadedFace lf;\n'
+               '        if (tt::try_vec_grow(lf.vidx, 3)) lf.vidx.push_back(i);\n'
+               '    }\n'
+               '}\n'
+               'static void good_grow_fresh(int x) {\n'
+               '    std::vector<int> v;\n'
+               '    if (tt::try_vec_grow(v, 1)) v.push_back(x);\n'
+               '}\n'
+               'static void good_grow_cleared(std::vector<int> &v, int x) {\n'
+               '    v.clear();\n'
+               '    if (tt::try_vec_grow(v, 1)) v.push_back(x);\n'
+               '}\n'
+               'static void good_grow_size(std::vector<int> &v, int x) {\n'
+               '    if (tt::try_vec_grow(v, v.size() + 1)) v.push_back(x);\n'
+               '}\n'
+               'static void good_grow_reset_new(AqsWrap &res, int x) {\n'
+               '    res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '    res.hr = 0;\n'
+               '    if (!res.expr || !tt::try_vec_grow(res.expr->nodes, 1)) return;\n'
+               '    res.expr->nodes.push_back(x);\n'
+               '}\n'
+               'static void good_grow_make_unique(int x) {\n'
+               '    auto p = std::make_unique<AqsObj>();\n'
+               '    if (tt::try_vec_grow(p->nodes, 1)) p->nodes.push_back(x);\n'
+               '}\n'
+               'static void good_grow_assign_new(AqsObj *p, int x) {\n'
+               '    p = new (std::nothrow) AqsObj();\n'
+               '    if (p && tt::try_vec_grow(p->nodes, 1)) p->nodes.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_reset_then_mut(AqsWrap &res, int x) {\n'
+               '    res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '    if (!res.expr) return;\n'
+               '    res.expr->nodes.push_back(x);\n'
+               '    if (tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_reset_in_branch(AqsWrap &res, bool c, int x) {\n'
+               '    if (c) { res.expr.reset(new (std::nothrow) AqsObj()); }\n'
+               '    if (res.expr && tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_reset_braceless_if(AqsWrap &res, bool c, int x) {\n'
+               '    if (c) res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '    if (res.expr && tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_reset_braceless_for(AqsWrap &res, int n, int x) {\n'
+               '    for (int i = 0; i < n; i++) res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '    if (res.expr && tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_reset_if_init(AqsWrap &res, int x) {\n'
+               '    if (bool c = x > 0; c) res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '    if (res.expr && tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_reset_if_lambda_cond(AqsWrap &res, int x) {\n'
+               '    if ([&]{ return x > 0; }()) res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '    if (res.expr && tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_reset_for_inc(AqsObj *p, int n, int x) {\n'
+               '    for (int i = 0; i < n; p = new (std::nothrow) AqsObj(), i++) {}\n'
+               '    if (p && tt::try_vec_grow(p->nodes, 1)) p->nodes.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_reset_case_braceless_if(AqsWrap &res, int k, bool c, int x) {\n'
+               '    switch (k) {\n'
+               '    case 1: if (c) res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '        if (res.expr && tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(x);\n'
+               '        break;\n'
+               '    }\n'
+               '}\n'
+               'static void bad_grow_reset_reassigned(AqsWrap &res, AqsObj *old_p, int x) {\n'
+               '    res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '    res.expr.reset(old_p);\n'
+               '    if (res.expr && tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_reset_parent_reassign(AqsWrap &res, AqsWrap &other, int x) {\n'
+               '    res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '    res = other;\n'
+               '    if (res.expr && tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_reset_owner_swap(AqsWrap &res, std::unique_ptr<AqsObj> &other, int x) {\n'
+               '    res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '    res.expr.swap(other);\n'
+               '    if (res.expr && tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_reset_vec_swap(AqsWrap &res, std::vector<int> &other, int x) {\n'
+               '    res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '    if (!res.expr) return;\n'
+               '    res.expr->nodes.swap(other);\n'
+               '    if (tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(x);\n'
+               '}\n'
+               'static void bad_grow_reset_outer_lambda(AqsWrap &res, int x) {\n'
+               '    res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '    auto push = [&]() { if (res.expr && tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(x); };\n'
+               '    push(); push();\n'
+               '}\n'
+               'static void bad_grow_reset_loop(AqsWrap &res, int n) {\n'
+               '    res.expr.reset(new (std::nothrow) AqsObj());\n'
+               '    if (!res.expr) return;\n'
+               '    for (int i = 0; i < n; i++) { if (tt::try_vec_grow(res.expr->nodes, 1)) res.expr->nodes.push_back(i); }\n'
+               '}\n'
+               'static WINAPI NTSTATUS tt_NtBadPokeCopyProbe(ULONG *out, ULONG *raw_dst) {\n'
+               '    ULONG z = 0;\n'
+               '    tt_poke_copy(out, &z, sizeof z);\n'
+               '    *out = 1;\n'
+               '    return 0;\n'
+               '}\n'
+               'static WINAPI NTSTATUS tt_NtBadPokeRaw(void *dst) {\n'
+               '    ULONG z = 0;\n'
+               '    tt_poke_copy_raw(dst, &z, sizeof z);\n'
+               '    return 0;\n'
+               '}\n'
+               'static void *bad_helper_new(void) { return new int(7); }\n'
+               'static int &good_singleton_new(void) { static int *s = new int(1); return *s; }\n')
+        # H40-BLD-08 & H38-BLD-08: Check 9, 11, 15 (rwlock+subclass), 27, 33, 36, 37
+        _write(h40_root, "src/process_thread.cpp",
+               'static void bad_sched_more(void) {\n'
+               '    syscall(SYS_sched_setattr, 0, nullptr, 0);\n'
+               '    sched_setparam(0, nullptr);\n'
+               '    pthread_setschedparam(0, 0, nullptr);\n'
+               '    nice(5);\n'
+               '}\n')
+        _write(h40_root, "include/h40_com.h",
+               'struct IBadHdrAbi : tt::IUnknown {\n'
+               '    virtual HRESULT BadHdrMethod(int x) = 0;\n'
+               '};\n'
+               'struct BadHdrQi {\n'
+               '    HRESULT WINAPI QueryInterface(const GUID &riid, void **out) {\n'
+               '        if (riid == IID_IUnknown) { *out = this; return S_OK; }\n'
+               '        return E_NOINTERFACE;\n'
+               '    }\n'
+               '};\n'
+               'static int bad_hdr_open(const char *p) { return tt_open_eintr(p, O_RDONLY); }\n'
+               'static ssize_t bad_hdr_read(int fd, void *b, size_t n) { ssize_t r = read(fd, b, n); return r; }\n')
+        _write(h40_root, "src/h40_locks_fds_eintr.cpp",
+               'struct CustomLock : tt::ScopedLock { CustomLock() : tt::ScopedLock(g_mu) {} };\n'
+               'static void bad_rwlock_rel(pthread_rwlock_t *rw, tt::IUnknown *u) {\n'
+               '    pthread_rwlock_rdlock(rw);\n'
+               '    u->Release();\n'
+               '    pthread_rwlock_unlock(rw);\n'
+               '}\n'
+               'static void bad_sublock_rel(tt::IUnknown *u) {\n'
+               '    CustomLock l;\n'
+               '    u->Release();\n'
+               '}\n'
+               'static int bad_c27_raw_openat(int d, const char *p) { return (int)syscall(SYS_openat, d, p, O_RDONLY); }\n'
+               'static int bad_c27_signalfd4(void *m) { return (int)syscall(SYS_signalfd4, -1, m, 8, 0); }\n'
+               'static int good_c27_signalfd4(void *m) { return (int)syscall(SYS_signalfd4, -1, m, 8, SFD_CLOEXEC); }\n'
+               'static int bad_c27_dupfd(int fd) { return fcntl(fd, F_DUPFD, 0); }\n'
+               'static int bad_c27_pipe2(int fds[2]) { return pipe2(fds, 0); }\n'
+               'static int bad_c36_per_call(int fd1, int fd2, char *b) {\n'
+               '    ssize_t r; do { r = read(fd1, b, 4); } while (r < 0 && errno == EINTR);\n'
+               '    struct timespec ts = {1, 0}, rem = {};\n'
+               '    (void)nanosleep(&ts, &rem);\n'
+               '    return (int)r + (int)fd2;\n'
+               '}\n'
+               'static int bad_c36_posix_send(int fd, const void *b, size_t n) {\n'
+               '    ssize_t r = send(fd, b, n, 0);\n'
+               '    return (int)r;\n'
+               '}\n'
+               'static int bad_c36_raw_sys(int fd, char *b) {\n'
+               '    return (int)syscall(SYS_read, fd, b, 4);\n'
+               '}\n'
+               'static void bad_c36_lambda_wait(void) {\n'
+               '    auto fn = [&]() { struct timespec ts = {1, 0}; (void)nanosleep(&ts, nullptr); };\n'
+               '    fn();\n'
+               '}\n'
+               'static void bad_xtu_sig_install(void) { signal(SIGINT, bad_xtu_handler); }\n')
+        _write(h40_root, "src/h40_sig_def.cpp",
+               'void bad_xtu_handler(int sig) { void *p = malloc(8); (void)sig; (void)p; }\n')
+        h40_files = collect_source_files(h40_root)
+        h40_cache = CodeCache(h40_files)
+
+        r47 = {f.key for f in check_split_return_address(None, h40_files, h40_cache)}
+        expect(
+            r47 == {"hdr:bad_hdr_ra", "hdr:BadBareRaCtor::BadBareRaCtor"},
+            f"H40-BLD-06 Check 47 catches header fn & bare ctor __builtin_return_address without always_inline (got {sorted(r47)})",
+        )
+
+        r51 = {f.key for f in check_unwind_peek_always_inline(h40_files, h40_cache)}
+        expect(
+            r51 == {
+                "BadUnwindGuard:ctor", "BadUnwindDtor:dtor",
+                "BadFrameUndo::BadFrameUndo:frame_addr", "BadCppFrameUndo::BadCppFrameUndo:frame_addr",
+                "bad_peek_hdr:peek_table",
+            },
+            f"H40-BLD-06 Check 51 catches unwind ctor/dtor (no lookback bleed), hdr/cpp frame_address ctor, and header tt_peek_table (got {sorted(r51)})",
+        )
+
+        r52 = {f.key for f in check_try_vec_grow_const(h40_files, h40_cache)}
+        expect(
+            r52 == {
+                "bad_grow_param:v", "bad_grow_loop:v", "bad_grow_ref_alias:v",
+                "bad_grow_not_empty:v", "bad_grow_gt:v", "bad_grow_clear_after_push:v",
+                "bad_grow_reset_then_mut:res.expr->nodes",
+                "bad_grow_reset_in_branch:res.expr->nodes",
+                "bad_grow_reset_braceless_if:res.expr->nodes",
+                "bad_grow_reset_braceless_for:res.expr->nodes",
+                "bad_grow_reset_if_init:res.expr->nodes",
+                "bad_grow_reset_if_lambda_cond:res.expr->nodes",
+                "bad_grow_reset_for_inc:p->nodes",
+                "bad_grow_reset_case_braceless_if:res.expr->nodes",
+                "bad_grow_reset_reassigned:res.expr->nodes",
+                "bad_grow_reset_parent_reassign:res.expr->nodes",
+                "bad_grow_reset_owner_swap:res.expr->nodes",
+                "bad_grow_reset_vec_swap:res.expr->nodes",
+                "bad_grow_reset_outer_lambda:res.expr->nodes",
+                "bad_grow_reset_loop:res.expr->nodes",
+            },
+            f"H40-BLD-07 Check 52 catches non-empty/loop/alias/!empty/>/late-clear/reset+mut/branch/for/if-init/case/reassign/swap/lambda while passing fresh owner/struct/local/cleared/size+1 (got {sorted(r52)})",
+        )
+
+        r21 = {f.key for f in check_unprobed_nt_outparam(h40_files, h40_cache)}
+        expect(
+            r21 == {"tt_NtBadPokeCopyProbe:out", "tt_NtBadPokeRaw:dst"},
+            f"H40-BLD-07 Check 21 rejects tt_poke_copy as probe and flags unprobed tt_poke_copy_raw (got {sorted(r21)})",
+        )
+
+        r24 = {f.key for f in check_bare_new_oom_abort(h40_files, h40_cache)}
+        expect(
+            r24 == {"bad_helper_new"},
+            f"H40-BLD-07 Check 24 catches bare new in static helper while passing static singleton (got {sorted(r24)})",
+        )
+
+        r9 = {f.key for f in check_no_win_linux_sched(h40_files, h40_cache)}
+        expect(
+            r9 == {"bad_sched_more:SYS_sched_setattr", "bad_sched_more:sched_setparam", "bad_sched_more:pthread_setschedparam", "bad_sched_more:nice"},
+            f"H40-BLD-08 Check 9 catches SYS_sched_setattr, sched_setparam, pthread_setschedparam, nice (got {sorted(r9)})",
+        )
+
+        r11 = {f.key for f in check_refguid_null_ub(h40_files, h40_cache)}
+        expect(r11 == {"qi:BadHdrQi::QueryInterface"}, f"H38-BLD-08 Check 11 covers include/*.h (got {sorted(r11)})")
+
+        r33 = {f.key for f in check_missing_winapi_on_export(h40_files, h40_cache)}
+        expect(r33 == {"IBadHdrAbi::BadHdrMethod:com_virtual"}, f"H38-BLD-08 Check 33 covers include/*.h (got {sorted(r33)})")
+
+        r15 = {f.key for f in check_com_release_under_lock(h40_files, h40_cache)}
+        expect(
+            r15 == {"bad_rwlock_rel", "bad_sublock_rel"},
+            f"H40-BLD-08 Check 15 tracks pthread_rwlock_rdlock and zero-arg ScopedLock subclasses (got {sorted(r15)})",
+        )
+
+        r27 = {f.key for f in check_fd_cloexec_leak(h40_files, h40_cache)}
+        expect(
+            r27 == {"bad_hdr_open:tt_open_eintr", "bad_c27_raw_openat:SYS_openat", "bad_c27_signalfd4:SYS_signalfd4", "bad_c27_dupfd:F_DUPFD", "bad_c27_pipe2:pipe2"},
+            f"H38/H40-BLD-08 Check 27 catches header tt_open_eintr, raw SYS_openat, SYS_signalfd4 arg4, F_DUPFD, and pipe2 (got {sorted(r27)})",
+        )
+
+        r36 = {f.key for f in check_unhandled_eintr_syscall(h40_files, h40_cache)}
+        expect(
+            {"bad_hdr_read:read", "bad_c36_per_call:nanosleep", "bad_c36_posix_send:send", "bad_c36_raw_sys:SYS_read", "bad_c36_lambda_wait:nanosleep"}.issubset(r36),
+            f"H40-BLD-08 Check 36 catches header read, per-call/lambda nanosleep, POSIX send(), and raw SYS_read (got {sorted(r36)})",
+        )
+
+        r37 = {f.key for f in check_signal_handler_unsafe_call(h40_files, h40_cache)}
+        expect(
+            r37 == {"bad_xtu_handler:malloc"},
+            f"H38-BLD-08 Check 37 catches cross-TU signal() handler calling malloc (got {sorted(r37)})",
+        )
+
+        # H40-BLD-06: Check 50 raw syscall / int $0x80 .o ban (passes exact allowlist, catches addr32 prefix & sibling name)
+        if as32 and shutil.which("objdump"):
+            rs_dir = os.path.join(tmp, "rawsys")
+            os.makedirs(rs_dir, exist_ok=True)
+            _write(tmp, "rs_bad.s", ".globl bad_raw_fn\nbad_raw_fn:\n .byte 0x67, 0x0f, 0x05\n ret\n")
+            _write(tmp, "rs_ok_sys.s", ".globl tt_sud_host_syscall\ntt_sud_host_syscall:\n syscall\n ret\n")
+            _write(tmp, "rs_ok_proc.s", ".globl tt_TitaniaStackCallTest\ntt_TitaniaStackCallTest:\n syscall\n ret\n"
+                                        ".globl tt_TitaniaStackCallTestHelper\ntt_TitaniaStackCallTestHelper:\n syscall\n ret\n")
+            _write(tmp, "rs_ok_seh32.s", ".globl tt_sig_last_words\ntt_sig_last_words:\n int $0x80\n ret\n")
+            _write(tmp, "rs_bad32.s", ".globl bad_raw32_fn\nbad_raw32_fn:\n .byte 0x67, 0xcd, 0x80\n ret\n")
+            subprocess.run([as32, "--64", os.path.join(tmp, "rs_bad.s"), "-o", os.path.join(rs_dir, "rogue.o")], check=False)
+            subprocess.run([as32, "--64", os.path.join(tmp, "rs_ok_sys.s"), "-o", os.path.join(rs_dir, "syscall.o")], check=False)
+            subprocess.run([as32, "--64", os.path.join(tmp, "rs_ok_proc.s"), "-o", os.path.join(rs_dir, "process.o")], check=False)
+            rs32_dir = rs_dir + "32"
+            os.makedirs(rs32_dir, exist_ok=True)
+            subprocess.run([as32, "--32", os.path.join(tmp, "rs_ok_seh32.s"), "-o", os.path.join(rs32_dir, "seh32.o")], check=False)
+            subprocess.run([as32, "--32", os.path.join(tmp, "rs_bad32.s"), "-o", os.path.join(rs32_dir, "rogue32.o")], check=False)
+            r50_f, _ = check_raw_syscall_insn(rs_dir)
+            r50_keys = {f.key for f in r50_f}
+            expect(
+                r50_keys == {
+                    "rawsys/rogue.o:bad_raw_fn:syscall",
+                    "rawsys/process.o:tt_TitaniaStackCallTestHelper:syscall",
+                    "rawsys32/rogue32.o:bad_raw32_fn:int $0x80",
+                },
+                f"H40-BLD-06 Check 50 catches addr32-prefixed syscall/int80 & sibling name while passing exact allowlist (got {sorted(r50_keys)})",
+            )
 
     if failures:
         print(f"SELF-TEST FAILED ({len(failures)} failure(s))")
