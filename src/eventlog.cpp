@@ -534,17 +534,29 @@ HANDLE open_handle(const char16_t *server, const char16_t *name)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
+    std::u16string name_snap;
+    if (!tt::try_str_reset_resize(name_snap, nlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!tt_peek_copy(&name_snap[0], name, nlen * sizeof(char16_t))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     if (server) {
         size_t slen = 0;
         if (!tt_safe_cwcsnlen((const WCHAR *)server, 260, &slen)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return NULL;
         }
-        if (!local_server(server)) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
+        char16_t sbuf[261] = {};
+        if (slen && !tt_peek_copy(sbuf, server, slen * sizeof(char16_t))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return NULL;
+        }
+        sbuf[slen] = 0;
+        if (!local_server(sbuf)) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
     }
     EvHandle *e = new (std::nothrow) EvHandle();
     if (!e) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    e->source.assign(name, nlen);
+    e->source = std::move(name_snap);
     e->log = log_of(e->source);
     log_limits(e->log, &e->max, &e->retention);
     int fd;
@@ -570,8 +582,15 @@ HANDLE open_handle(const char16_t *server, const char16_t *name)
             }
         }
     }
-    tt::ScopedLock l(lock);
-    handles.push_back(e);
+    bool added = false;
+    {
+        tt::ScopedLock l(lock);
+        if (tt::try_vec_grow(handles, handles.size() + 1)) {
+            handles.push_back(e);
+            added = true;
+        }
+    }
+    if (!added) { delete e; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     return (HANDLE)e;
 }
 BOOL close_handle(HANDLE h)
@@ -594,15 +613,17 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
     EvHandle *e = u.e;
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     DWORD sidlen = 0;
+    uint8_t sid_snap[8 + 4 * 15] = {};
     if (sid) {
-        if (!tt_mem_readable(sid, 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        uint8_t shdr[2] = {};
-        memcpy(shdr, sid, sizeof(shdr));
-        if (shdr[0] != 1 || shdr[1] > 15) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
-        sidlen = 8 + 4u * shdr[1];
-        if (!tt_mem_readable(sid, sidlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_peek_copy(sid_snap, sid, 8u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (sid_snap[0] != 1 || sid_snap[1] > 15) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
+        sidlen = 8 + 4u * sid_snap[1];
+        if (sidlen > 8u && !tt_peek_copy(sid_snap + 8, (const uint8_t *)sid + 8, sidlen - 8u)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
     }
-    if (dlen > 0 && (!data || !tt_mem_readable(data, dlen))) {
+    if (dlen > 0 && !data) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -611,6 +632,11 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
     uint64_t total = sizeof(EVREC) + sidlen + (uint64_t)dlen + (e->source.size() + 1) * 2;
     for (auto &s : strs) { if (s.size() > 31839) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } total += (s.size() + 1) * 2; }
     if (dlen > MAX_RECORD || total > MAX_RECORD) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::TryBuf data_snap;
+    if (dlen > 0) {
+        if (!data_snap.resize(dlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!tt_peek_copy(data_snap.data(), data, dlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
     switch (type) {   /* any other type is recorded as EVENTLOG_SUCCESS (Vista and later) */
     case 0: case 1: case 2: case 4: case 8: case 0x10: break;
     default: type = 0;
@@ -621,7 +647,7 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
     EVREC r = {};
     r.TimeGenerated = r.TimeWritten = (DWORD)(uint64_t)tt_host_clock(CLOCK_REALTIME).sec;
     r.EventID = id; r.EventType = type; r.EventCategory = cat;
-    std::vector<uint8_t> rec = build(false, r, e->source.c_str(), (const char16_t *)comp, (const uint8_t *)sid, sidlen, strs, (const uint8_t *)data, dlen);
+    std::vector<uint8_t> rec = build(false, r, e->source.c_str(), (const char16_t *)comp, sidlen ? sid_snap : nullptr, sidlen, strs, dlen ? data_snap.bytes() : nullptr, dlen);
     if (rec.size() > MAX_RECORD) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (e->is_backup) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     LogFile f;
@@ -638,6 +664,7 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
         tt::ScopedLock l(lock);
         for (EvHandle *x : handles) {
             if (!x->is_backup && x->log == e->log && x->notify_evt) {
+                if (!tt::try_vec_grow(to_signal, to_signal.size() + 1)) break;
                 __atomic_add_fetch(&x->notify_evt->refs, 1, __ATOMIC_ACQ_REL);
                 to_signal.push_back(x->notify_evt);
             }
@@ -706,6 +733,10 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
                 }
                 break;
             }
+            if (!tt::try_vec_grow(local_buf, local_buf.size() + out.size())) {
+                err = ERROR_NOT_ENOUGH_MEMORY;
+                break;
+            }
             local_buf.insert(local_buf.end(), out.begin(), out.end());
             done += (DWORD)out.size();
             if (fwd) { off += (DWORD)v.size(); if (++r >= end) break; }
@@ -714,7 +745,12 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
         if (!err) { new_next = r; new_next_off = off; update_cursor = true; }
     }
     if (err == ERROR_INSUFFICIENT_BUFFER) {
-        *read = 0; *needed = out_needed;
+        DWORD z = 0;
+        if (!tt_mem_writable(read, sizeof *read) || !tt_mem_writable(needed, sizeof *needed) ||
+            !tt_poke_copy(read, &z, sizeof z) || !tt_poke_copy(needed, &out_needed, sizeof out_needed)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         if (update_cursor) {
             tt::ScopedLock pl(e->m);
             e->started = true; e->last_fwd = fwd; e->next = new_next; e->next_off = new_next_off;
@@ -723,18 +759,18 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
         return FALSE;
     }
     if (err) { tt_set_last_error(err); return FALSE; }
-    if (!local_buf.empty()) {
-        if (!tt_mem_writable(buf, local_buf.size())) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        memcpy(buf, local_buf.data(), local_buf.size());
+    DWORD got = (DWORD)local_buf.size(), z = 0;
+    if (!tt_mem_writable(read, sizeof *read) || !tt_mem_writable(needed, sizeof *needed) ||
+        (!local_buf.empty() && !tt_mem_writable(buf, local_buf.size())) ||
+        (!local_buf.empty() && !tt_poke_copy(buf, local_buf.data(), local_buf.size())) ||
+        !tt_poke_copy(read, &got, sizeof got) || !tt_poke_copy(needed, &z, sizeof z)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
     if (update_cursor) {
         tt::ScopedLock pl(e->m);
         e->started = true; e->last_fwd = fwd; e->next = new_next; e->next_off = new_next_off;
     }
-    *read = (DWORD)local_buf.size(); *needed = 0;
     return TRUE;
 }
 }
@@ -746,14 +782,20 @@ static HANDLE open_handle_a(const char *server, const char *name)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
+    std::string nsnap;
+    if (!tt::try_str_reset_resize(nsnap, nlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!tt_peek_copy(&nsnap[0], name, nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    char sbuf[261] = {};
     if (server) {
         size_t slen = 0;
         if (!tt_safe_cstrnlen(server, 260, &slen)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return NULL;
         }
+        if (slen && !tt_peek_copy(sbuf, server, slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        sbuf[slen] = 0;
     }
-    tt::A16 s(server), n(name);
+    tt::A16 s(server ? sbuf : nullptr), n(nsnap.c_str());
     return open_handle(server ? (const char16_t *)s.c_str() : nullptr, (const char16_t *)n.c_str());
 }
 static WINAPI HANDLE tt_RegisterEventSourceW(const WCHAR *server, const WCHAR *source) { return open_handle((const char16_t *)server, (const char16_t *)source); }
@@ -767,10 +809,10 @@ static WINAPI BOOL tt_ReportEventW(HANDLE h, WORD type, WORD cat, DWORD id, void
     if ((n && !strs) || (dlen && !data)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n && !tt_mem_readable(strs, (size_t)n * sizeof(const WCHAR *))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<std::u16string> v;
-    v.reserve(n);
+    if (n && !tt::try_vec_grow(v, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (WORD i = 0; i < n; i++) {
         const WCHAR *sp = nullptr;
-        memcpy(&sp, strs + i, sizeof(sp));
+        if (!tt_peek_copy(&sp, strs + i, sizeof sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (sp) {
             size_t slen = 0;
             if (!tt_safe_cwcsnlen(sp, 32768, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -789,10 +831,10 @@ static WINAPI BOOL tt_ReportEventA(HANDLE h, WORD type, WORD cat, DWORD id, void
     if ((n && !strs) || (dlen && !data)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n && !tt_mem_readable(strs, (size_t)n * sizeof(const char *))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<std::u16string> v;
-    v.reserve(n);
+    if (n && !tt::try_vec_grow(v, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (WORD i = 0; i < n; i++) {
         const char *sp = nullptr;
-        memcpy(&sp, strs + i, sizeof(sp));
+        if (!tt_peek_copy(&sp, strs + i, sizeof sp)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (sp) {
             size_t slen = 0;
             if (!tt_safe_cstrnlen(sp, 32768, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -819,7 +861,8 @@ static BOOL counts(HANDLE h, DWORD *out, bool oldest)
     LogFile f;
     if (!open_handle_log(u.e, f, false, false)) { tt_set_last_error(f.err); return FALSE; }
     DWORD n = f.h.CurrentRecordNumber - f.h.OldestRecordNumber;
-    *out = !oldest ? n : n ? f.h.OldestRecordNumber : 0;   /* an empty log has no oldest record */
+    DWORD val = !oldest ? n : n ? f.h.OldestRecordNumber : 0;   /* an empty log has no oldest record */
+    if (!tt_poke_copy(out, &val, sizeof val)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumberOfEventLogRecords(HANDLE h, DWORD *count) { return counts(h, count, false); }
@@ -872,7 +915,11 @@ static BOOL clear_log(HANDLE h, const char16_t *backup)
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        bcopy.assign(backup, blen);
+        if (!tt::try_str_reset_resize(bcopy, blen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (blen && !tt_peek_copy(&bcopy[0], backup, blen * sizeof(char16_t))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
     }
     LogFile f;
     if (!f.open(e->log, true, true)) { tt_set_last_error(f.err); return FALSE; }
@@ -893,7 +940,14 @@ static WINAPI BOOL tt_ClearEventLogA(HANDLE h, const char *backup)
         tt_set_last_error((u.e && !u.e->is_backup) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    tt::A16 b(backup);
+    std::string bsnap;
+    if (!tt::try_str_reset_resize(bsnap, slen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (slen && !tt_peek_copy(&bsnap[0], backup, slen)) {
+        Use u(h);
+        tt_set_last_error((u.e && !u.e->is_backup) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    tt::A16 b(bsnap.c_str());
     return clear_log(h, (const char16_t *)b.c_str());
 }
 
@@ -908,9 +962,15 @@ static BOOL backup_log(HANDLE h, const char16_t *backup)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    std::u16string bcopy;
+    if (!tt::try_str_reset_resize(bcopy, blen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!tt_peek_copy(&bcopy[0], backup, blen * sizeof(char16_t))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     LogFile f;
     if (!open_handle_log(e, f, false, false)) { tt_set_last_error(f.err); return FALSE; }
-    return write_backup_file(f, backup);
+    return write_backup_file(f, bcopy.c_str());
 }
 static WINAPI BOOL tt_BackupEventLogW(HANDLE h, const WCHAR *backup) { return backup_log(h, (const char16_t *)backup); }
 static WINAPI BOOL tt_BackupEventLogA(HANDLE h, const char *backup)
@@ -922,7 +982,14 @@ static WINAPI BOOL tt_BackupEventLogA(HANDLE h, const char *backup)
         tt_set_last_error(u.e ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    tt::A16 b(backup);
+    std::string bsnap;
+    if (!tt::try_str_reset_resize(bsnap, slen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!tt_peek_copy(&bsnap[0], backup, slen)) {
+        Use u(h);
+        tt_set_last_error(u.e ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    tt::A16 b(bsnap.c_str());
     return backup_log(h, (const char16_t *)b.c_str());
 }
 
@@ -938,12 +1005,21 @@ static HANDLE open_backup_handle(const char16_t *server, const char16_t *file)
         tt_set_last_error(123u /* ERROR_INVALID_NAME */);
         return NULL;
     }
+    std::u16string fsnap;
+    if (!tt::try_str_reset_resize(fsnap, flen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!tt_peek_copy(&fsnap[0], file, flen * sizeof(char16_t))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     if (server) {
         size_t slen = 0;
         if (!tt_safe_cwcsnlen((const WCHAR *)server, 260, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        if (!local_server(server)) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
+        char16_t sbuf[261] = {};
+        if (slen && !tt_peek_copy(sbuf, server, slen * sizeof(char16_t))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        sbuf[slen] = 0;
+        if (!local_server(sbuf)) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
     }
-    tt::U8 u8((const WCHAR *)file);
+    tt::U8 u8((const WCHAR *)fsnap.c_str());
     char *upath = tt_win_to_unix(u8.c_str());
     if (!upath) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
     std::string path = upath;
@@ -954,11 +1030,18 @@ static HANDLE open_backup_handle(const char16_t *server, const char16_t *file)
     if (!e) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     e->is_backup = true;
     e->backup_path = std::move(path);
-    e->source = file;
+    e->source = std::move(fsnap);
     e->max = f.h.MaxSize ? f.h.MaxSize : (20u << 20);
     e->retention = f.h.Retention;
-    tt::ScopedLock l(lock);
-    handles.push_back(e);
+    bool added = false;
+    {
+        tt::ScopedLock l(lock);
+        if (tt::try_vec_grow(handles, handles.size() + 1)) {
+            handles.push_back(e);
+            added = true;
+        }
+    }
+    if (!added) { delete e; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     return (HANDLE)e;
 }
 static WINAPI HANDLE tt_OpenBackupEventLogW(const WCHAR *server, const WCHAR *file)
@@ -972,12 +1055,20 @@ static WINAPI HANDLE tt_OpenBackupEventLogA(const char *server, const char *file
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
-    size_t slen = 0;
-    if (server && !tt_safe_cstrnlen(server, 260, &slen)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return NULL;
+    std::string fsnap;
+    if (!tt::try_str_reset_resize(fsnap, flen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!tt_peek_copy(&fsnap[0], file, flen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    char sbuf[261] = {};
+    if (server) {
+        size_t slen = 0;
+        if (!tt_safe_cstrnlen(server, 260, &slen)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return NULL;
+        }
+        if (slen && !tt_peek_copy(sbuf, server, slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        sbuf[slen] = 0;
     }
-    tt::A16 s(server), f(file);
+    tt::A16 s(server ? sbuf : nullptr), f(fsnap.c_str());
     return open_backup_handle(server ? (const char16_t *)s.c_str() : nullptr, (const char16_t *)f.c_str());
 }
 
@@ -990,14 +1081,22 @@ static WINAPI BOOL tt_GetEventLogInformation(HANDLE h, DWORD level, void *buf, D
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (level != 0 /* EVENTLOG_FULL_INFO */) { tt_set_last_error(124 /* ERROR_INVALID_LEVEL */); return FALSE; }
     if (!buf || !needed || !tt_mem_writable(needed, sizeof(DWORD))) { tt_set_last_error(1780 /* RPC_X_NULL_REF_POINTER */); return FALSE; }
-    *needed = sizeof(DWORD);
-    if (size < sizeof(DWORD)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    DWORD req = sizeof(DWORD);
+    if (size < sizeof(DWORD)) {
+        if (!tt_poke_copy(needed, &req, sizeof req)) { tt_set_last_error(1780 /* RPC_X_NULL_REF_POINTER */); return FALSE; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
     if (!tt_mem_writable(buf, sizeof(DWORD))) { tt_set_last_error(1780 /* RPC_X_NULL_REF_POINTER */); return FALSE; }
     LogFile f;
     if (!open_handle_log(e, f, false, false)) { tt_set_last_error(f.err); return FALSE; }
     DWORD live = f.h.EndOffset >= f.h.StartOffset ? (f.h.EndOffset - f.h.StartOffset) : 0;
     DWORD full = (e->retention == 0xFFFFFFFFu && (uint64_t)live + sizeof(ELFHDR) + sizeof(ELFEOF) >= e->max) ? 1u : 0u;
-    memcpy(buf, &full, sizeof(DWORD));
+    if (!tt_mem_writable(needed, sizeof(DWORD)) || !tt_mem_writable(buf, sizeof(DWORD)) ||
+        !tt_poke_copy(needed, &req, sizeof req) || !tt_poke_copy(buf, &full, sizeof full)) {
+        tt_set_last_error(1780 /* RPC_X_NULL_REF_POINTER */);
+        return FALSE;
+    }
     return TRUE;
 }
 

@@ -58,6 +58,7 @@
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/file_stamp.h"
+#include "util/win_id.h"
 #include "util/open_eintr.h"
 #include "nt_due.h"
 #include "util/muldiv64.h"
@@ -777,6 +778,7 @@ void tt_kuser_init(void)
     { extern void tt_xstate_config_to(uint8_t *); tt_xstate_config_to(rw + 0x3D8); }   /* XState (824 bytes, to 0x710) */
     put<int64_t>(0x300, 10000000);                  /* QpcFrequency */
     put<uint32_t>(0x330, tt_system_cookie());       /* Cookie */
+    put<int64_t>(0x338, (int64_t)tt_win_id(tt_self_pid()));   /* ConsoleSessionForegroundProcessId */
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     put<uint16_t>(0x36A, (uint16_t)cpus);           /* UnparkedProcessorCount */
     put<uint32_t>(0x3C0, (uint32_t)cpus);           /* ActiveProcessorCount */

@@ -21681,3 +21681,9 @@ src/p3_nobuiltin_a.cpp                ^test_h41_p1_file_p3a_drs_1440\b
 src/process.cpp                       ^test_h41_p1_file_p3a_drs_1440\b
 src/ws2_32_dns.cpp                    ^test_h41_p1_file_p3a_drs_1440\b
 tests/test_h41_p1_file_p3a_drs_1440.c ^test_h41_p1_file_p3a_drs_1440\b
+# test_h41_p1_u32x_sysinfo_1440: Hunt 40/41 P1/P2 (kuser 0x338, kernel32_sysinfo, user32_xproc, eventlog)
+src/kuser.cpp                         ^test_h41_p1_u32x_sysinfo_1440\b
+src/kernel32_sysinfo.cpp              ^test_h41_p1_u32x_sysinfo_1440\b
+src/user32_xproc.cpp                  ^test_h41_p1_u32x_sysinfo_1440\b
+src/eventlog.cpp                      ^test_h41_p1_u32x_sysinfo_1440\b
+tests/test_h41_p1_u32x_sysinfo_1440.c ^test_h41_p1_u32x_sysinfo_1440\b

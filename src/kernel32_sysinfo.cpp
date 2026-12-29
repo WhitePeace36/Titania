@@ -9,6 +9,7 @@
 #include "util/proc_numbers.h"
 #include "util/secureboot.h"
 #include "util/told_version.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include "nt_hook_call.h"
 #include "thread_times.h"
@@ -16,6 +17,13 @@
 #include <memory>
 #include <new>
 #include <sys/auxv.h>
+
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+static WINAPI __attribute__((noinline, cold)) void raise_write_av(const void *p)
+{
+    ULONG_PTR info[2] = { 1, (ULONG_PTR)p };
+    tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
+}
 
 /* ------------------------------------------------------------------ system information */
 
@@ -66,13 +74,13 @@ static WINAPI __attribute__((noinline, cold)) void system_info_init_ms(SYSTEM_IN
         }
         tmp = cached_sysinfo[idx];
     }
-    *si = tmp;
+    if (!tt_poke_copy(si, &tmp, sizeof tmp)) raise_write_av(si);
 }
 static WINAPI __attribute__((no_stack_protector)) void tt_GetSystemInfo(SYSTEM_INFO *si)
 {
     if (__builtin_expect(!si, 0)) return;
     if (__builtin_expect(__atomic_load_n(&cached_sysinfo_ready[0], __ATOMIC_ACQUIRE) != 0, 1)) {
-        *si = cached_sysinfo[0];
+        if (__builtin_expect(!tt_poke_copy(si, &cached_sysinfo[0], sizeof *si), 0)) raise_write_av(si);
         return;
     }
     system_info_init_ms(si, false);
@@ -81,7 +89,7 @@ static WINAPI __attribute__((no_stack_protector)) void tt_GetNativeSystemInfo(SY
 {
     if (__builtin_expect(!si, 0)) return;
     if (__builtin_expect(__atomic_load_n(&cached_sysinfo_ready[1], __ATOMIC_ACQUIRE) != 0, 1)) {
-        *si = cached_sysinfo[1];
+        if (__builtin_expect(!tt_poke_copy(si, &cached_sysinfo[1], sizeof *si), 0)) raise_write_av(si);
         return;
     }
     system_info_init_ms(si, true);
@@ -90,12 +98,22 @@ static WINAPI __attribute__((no_stack_protector)) void tt_GetNativeSystemInfo(SY
 static WINAPI BOOL tt_GetSystemTimeAdjustment(DWORD *adj, DWORD *incr, BOOL *disabled)
 {
     extern void tt_get_system_time_adjustment_state(DWORD *adj, BOOL *disabled);
+    if ((adj && !tt_mem_writable(adj, sizeof *adj)) ||
+        (incr && !tt_mem_writable(incr, sizeof *incr)) ||
+        (disabled && !tt_mem_writable(disabled, sizeof *disabled))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     DWORD cur_adj = 156250;
+    DWORD cur_incr = 156250;
     BOOL cur_dis = TRUE;
     tt_get_system_time_adjustment_state(&cur_adj, &cur_dis);
-    if (adj) *adj = cur_adj;
-    if (incr) *incr = 156250;
-    if (disabled) *disabled = cur_dis;
+    if ((adj && !tt_poke_copy(adj, &cur_adj, sizeof cur_adj)) ||
+        (incr && !tt_poke_copy(incr, &cur_incr, sizeof cur_incr)) ||
+        (disabled && !tt_poke_copy(disabled, &cur_dis, sizeof cur_dis))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -182,10 +200,35 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_IsProcessorFeaturePres
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; char szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXA;
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; WCHAR szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXW;
 extern uint8_t *tt_current_peb(void);
-static uint8_t *live_peb(void)
+static bool read_peb_version(DWORD *maj, DWORD *min, DWORD *bld, DWORD *plat, USHORT *csd)
 {
     uint8_t *peb = tt_current_peb();
-    return (peb && tt_mem_readable(peb + PEB_OSMajorVersion, 16)) ? peb : nullptr;
+    uint32_t pm = 0, pn = 0, pp = 2;
+    uint16_t pb = 0, pc = 0;
+    if (peb &&
+        tt_peek_u32(peb + PEB_OSMajorVersion, &pm) &&
+        tt_peek_u32(peb + PEB_OSMinorVersion, &pn) &&
+        tt_peek_u16(peb + PEB_OSBuildNumber, &pb) &&
+        tt_peek_u16(peb + PEB_OSBuildNumber + 2 /* PEB.OSCSDVersion */, &pc) &&
+        tt_peek_u32(peb + PEB_OSPlatformId, &pp)) {
+        *maj = pm; *min = pn; *bld = pb; *plat = pp;
+        if (csd) *csd = pc;
+        return true;
+    }
+    *maj = TT_WIN_MAJOR; *min = TT_WIN_MINOR; *bld = TT_WIN_BUILD; *plat = 2u;
+    if (csd) *csd = 0;
+    return false;
+}
+static void read_kuser_version(DWORD *maj, DWORD *min, DWORD *bld)
+{
+    extern bool tt_kuser_page(void);
+    *maj = TT_WIN_MAJOR; *min = TT_WIN_MINOR; *bld = TT_WIN_BUILD;
+    if (tt_kuser_page()) {
+        uint32_t km = 0, kn = 0, kb = 0;
+        if (tt_peek_u32((const void *)(uintptr_t)0x7FFE026Cu, &km)) *maj = km;
+        if (tt_peek_u32((const void *)(uintptr_t)0x7FFE0270u, &kn)) *min = kn;
+        if (tt_peek_u32((const void *)(uintptr_t)0x7FFE0260u, &kb)) *bld = kb;
+    }
 }
 static WORD live_suite_mask(void)
 {
@@ -204,28 +247,24 @@ static BYTE live_product_type(void)
         return (BYTE)pt;
     return 1; /* VER_NT_WORKSTATION */
 }
-/* the version into the OSVERSIONINFO(EX) of `sz` bytes (base: the non-Ex size): the Ex part only when there is room
- * for it, nothing past the structure (bug: memset of dwOSVersionInfoSize bytes, whatever the caller put there).
- * From the live PEB; told: these three numbers in place of the PEB's (recorded: wave_1372, no manifest and a changed PEB). */
+/* the version into a host-local OSVERSIONINFO(EX) of `sz` bytes (base: the non-Ex size): the Ex part only when there
+ * is room for it, nothing past the structure. From the live PEB; told overrides major/minor/build. */
 template <class V> static void fill_version(V *v, DWORD sz, DWORD base, const tt_version3 *told)
 {
     memset(v, 0, sz >= sizeof *v ? sizeof *v : base);
     v->dwOSVersionInfoSize = sz;
-    if (uint8_t *peb = live_peb()) {
-        v->dwMajorVersion = *(volatile ULONG *)(peb + PEB_OSMajorVersion);
-        v->dwMinorVersion = *(volatile ULONG *)(peb + PEB_OSMinorVersion);
-        v->dwBuildNumber  = *(volatile USHORT *)(peb + PEB_OSBuildNumber);
-        v->dwPlatformId   = *(volatile ULONG *)(peb + PEB_OSPlatformId);
-        if (sz >= sizeof *v) {
-            USHORT csd = *(volatile USHORT *)(peb + PEB_OSBuildNumber + 2 /* PEB.OSCSDVersion */);
-            v->wSP[0] = (WORD)(csd >> 8);
-            v->wSP[1] = (WORD)(csd & 0xFFu);
-            v->wSuiteMask = live_suite_mask();
-            v->wProductType = live_product_type();
-        }
-    } else {
-        v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
-        if (sz >= sizeof *v) { v->wSuiteMask = live_suite_mask(); v->wProductType = live_product_type(); }
+    DWORD maj = 0, min = 0, bld = 0, plat = 2;
+    USHORT csd = 0;
+    read_peb_version(&maj, &min, &bld, &plat, &csd);
+    v->dwMajorVersion = maj;
+    v->dwMinorVersion = min;
+    v->dwBuildNumber  = bld;
+    v->dwPlatformId   = plat;
+    if (sz >= sizeof *v) {
+        v->wSP[0] = (WORD)(csd >> 8);
+        v->wSP[1] = (WORD)(csd & 0xFFu);
+        v->wSuiteMask = live_suite_mask();
+        v->wProductType = live_product_type();
     }
     if (told) { v->dwMajorVersion = told->major; v->dwMinorVersion = told->minor; v->dwBuildNumber = told->build; }
 }
@@ -238,7 +277,9 @@ static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
     DWORD base = offsetof(OSVERSIONINFOEXA, wSP);
     if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!tt_mem_writable(v, sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    fill_version(v, sz, base, tt_version_told_to(__builtin_return_address(0)));
+    OSVERSIONINFOEXA local;
+    fill_version(&local, sz, base, tt_version_told_to(__builtin_return_address(0)));
+    if (!tt_poke_copy(v, &local, sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
@@ -249,7 +290,9 @@ static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
     DWORD base = offsetof(OSVERSIONINFOEXW, wSP);
     if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!tt_mem_writable(v, sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    fill_version(v, sz, base, tt_version_told_to(__builtin_return_address(0)));
+    OSVERSIONINFOEXW local;
+    fill_version(&local, sz, base, tt_version_told_to(__builtin_return_address(0)));
+    if (!tt_poke_copy(v, &local, sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 /* RtlGetVersion: always succeeds and fills the base structure, whatever the size says (as Wine; programs pass a zeroed
@@ -263,17 +306,16 @@ static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v)
     DWORD base = offsetof(OSVERSIONINFOEXW, wSP);
     DWORD fill_sz = sz == sizeof *v ? sz : base;
     if (!tt_mem_writable(v, fill_sz)) return (NTSTATUS)0xC0000005;
-    fill_version(v, fill_sz, base, nullptr);
-    v->dwOSVersionInfoSize = sz;
+    OSVERSIONINFOEXW local;
+    fill_version(&local, fill_sz, base, nullptr);
+    local.dwOSVersionInfoSize = sz;
+    if (!tt_poke_copy(v, &local, fill_sz)) return (NTSTATUS)0xC0000005;
     return 0;
 }
 static WINAPI __attribute__((noinline, cold)) DWORD get_version_slow_ms(const void *ra)
 {
-    uint8_t *peb = live_peb();
-    DWORD maj = peb ? *(volatile ULONG *)(peb + PEB_OSMajorVersion) : (DWORD)TT_WIN_MAJOR;
-    DWORD min = peb ? *(volatile ULONG *)(peb + PEB_OSMinorVersion) : (DWORD)TT_WIN_MINOR;
-    DWORD bld = peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber) : (DWORD)TT_WIN_BUILD;
-    DWORD plat = peb ? *(volatile ULONG *)(peb + PEB_OSPlatformId) : 2u;
+    DWORD maj = 0, min = 0, bld = 0, plat = 2;
+    read_peb_version(&maj, &min, &bld, &plat, nullptr);
     if (const tt_version3 *told = tt_version_told_to(ra)) { maj = told->major; min = told->minor; bld = told->build; }
     DWORD r = (bld << 16) | ((min & 0xFFu) << 8) | (maj & 0xFFu);
     if (plat != 2u) r |= 0x80000000u;
@@ -320,16 +362,16 @@ static bool ver_cmp(uint64_t have, uint64_t want, int cond)
 static WINAPI NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask, const tt_version3 *told)
 {
     if (!v || !types || !mask) return (NTSTATUS)0xC000000D;
-    if (!tt_mem_readable(v, sizeof *v)) return (NTSTATUS)0xC0000005;
     OSVERSIONINFOEXW_ lv = {};
-    memcpy(&lv, v, sizeof lv);
+    if (!tt_peek_copy(&lv, v, sizeof lv)) return (NTSTATUS)0xC0000005;
     auto cond = [&](int bit) { return (int)(mask >> (3 * bit) & 7); };
-    uint8_t *peb = live_peb();
-    const uint64_t have_major = told ? told->major : peb ? *(volatile ULONG *)(peb + PEB_OSMajorVersion) : (uint64_t)TT_WIN_MAJOR;
-    const uint64_t have_minor = told ? told->minor : peb ? *(volatile ULONG *)(peb + PEB_OSMinorVersion) : (uint64_t)TT_WIN_MINOR;
-    const uint64_t have_build = told ? told->build : peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber) : (uint64_t)TT_WIN_BUILD;
-    const uint64_t have_platform = peb ? *(volatile ULONG *)(peb + PEB_OSPlatformId) : 2u;
-    const USHORT have_csd = peb ? *(volatile USHORT *)(peb + PEB_OSBuildNumber + 2 /* PEB.OSCSDVersion */) : 0u;
+    DWORD pmaj = 0, pmin = 0, pbld = 0, pplat = 2;
+    USHORT have_csd = 0;
+    read_peb_version(&pmaj, &pmin, &pbld, &pplat, &have_csd);
+    const uint64_t have_major = told ? told->major : pmaj;
+    const uint64_t have_minor = told ? told->minor : pmin;
+    const uint64_t have_build = told ? told->build : pbld;
+    const uint64_t have_platform = pplat;
     const uint64_t have_sp_major = (have_csd >> 8) & 0xFFu;
     const uint64_t have_sp_minor = have_csd & 0xFFu;
     const uint64_t have_product = live_product_type();
@@ -386,16 +428,36 @@ static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULON
 /* RtlVerifyVersionInfo: the same comparison as an NTSTATUS (the .NET Framework's clr.dll and WPF ask it; the missing
  * export returned 0 = success for every version, so a check for a newer Windows passed) */
 static WINAPI NTSTATUS tt_RtlVerifyVersionInfo(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask) { return verify_version(v, types, mask, nullptr); }
-static WINAPI void tt_RtlGetNtVersionNumbers(DWORD *maj, DWORD *min, DWORD *build) { if (maj) *maj = TT_WIN_MAJOR; if (min) *min = TT_WIN_MINOR; if (build) *build = 0xF0000000 | TT_WIN_BUILD; }
-/* RtlGetDeviceFamilyInfoEnum: the version as four 16-bit parts (10.0.19045.3803: the build and UBR of the registry's
- * CurrentVersion key), the family DEVICEFAMILYINFOENUM_DESKTOP and the device form DEVICEFAMILYDEVICEFORM_UNKNOWN (a PC
+static WINAPI void tt_RtlGetNtVersionNumbers(DWORD *maj, DWORD *min, DWORD *build)
+{
+    DWORD v_maj = 0, v_min = 0, v_bld = 0;
+    read_kuser_version(&v_maj, &v_min, &v_bld);
+    v_bld |= 0xF0000000u;
+    if (maj && !tt_mem_writable(maj, sizeof *maj)) { raise_write_av(maj); return; }
+    if (min && !tt_mem_writable(min, sizeof *min)) { raise_write_av(min); return; }
+    if (build && !tt_mem_writable(build, sizeof *build)) { raise_write_av(build); return; }
+    if (maj && !tt_poke_copy(maj, &v_maj, sizeof v_maj)) { raise_write_av(maj); return; }
+    if (min && !tt_poke_copy(min, &v_min, sizeof v_min)) { raise_write_av(min); return; }
+    if (build && !tt_poke_copy(build, &v_bld, sizeof v_bld)) { raise_write_av(build); return; }
+}
+/* RtlGetDeviceFamilyInfoEnum: the version as four 16-bit parts (10.0.26100.xxxx: major/minor/build from live
+ * KUSER_SHARED_DATA + UBR), the family DEVICEFAMILYINFOENUM_DESKTOP and the device form DEVICEFAMILYDEVICEFORM_UNKNOWN (a PC
  * whose firmware names no form). NULL outputs are skipped, as on Windows. Chromium's setup and base::win::OSInfo
  * check the family and crash on a missing export. */
 static WINAPI void tt_RtlGetDeviceFamilyInfoEnum(ULONGLONG *uap, DWORD *family, DWORD *form)
 {
-    if (uap) *uap = (ULONGLONG)TT_WIN_MAJOR << 48 | (ULONGLONG)TT_WIN_MINOR << 32 | (ULONGLONG)TT_WIN_BUILD << 16 | TT_WIN_UBR;
-    if (family) *family = 3;   /* DEVICEFAMILYINFOENUM_DESKTOP */
-    if (form) *form = 0;       /* DEVICEFAMILYDEVICEFORM_UNKNOWN */
+    DWORD v_maj = 0, v_min = 0, v_bld = 0;
+    read_kuser_version(&v_maj, &v_min, &v_bld);
+    ULONGLONG v_uap = ((ULONGLONG)(v_maj & 0xFFFFu) << 48) | ((ULONGLONG)(v_min & 0xFFFFu) << 32) |
+                      ((ULONGLONG)(v_bld & 0xFFFFu) << 16) | (ULONGLONG)TT_WIN_UBR;
+    DWORD v_family = 3;   /* DEVICEFAMILYINFOENUM_DESKTOP */
+    DWORD v_form = 0;     /* DEVICEFAMILYDEVICEFORM_UNKNOWN */
+    if (uap && !tt_mem_writable(uap, sizeof *uap)) { raise_write_av(uap); return; }
+    if (family && !tt_mem_writable(family, sizeof *family)) { raise_write_av(family); return; }
+    if (form && !tt_mem_writable(form, sizeof *form)) { raise_write_av(form); return; }
+    if (uap && !tt_poke_copy(uap, &v_uap, sizeof v_uap)) { raise_write_av(uap); return; }
+    if (family && !tt_poke_copy(family, &v_family, sizeof v_family)) { raise_write_av(family); return; }
+    if (form && !tt_poke_copy(form, &v_form, sizeof v_form)) { raise_write_av(form); return; }
 }
 
 /* The computer name: the prefix's (HKLM\System\CurrentControlSet\Control\ComputerName\ComputerName, seeded once from
@@ -405,23 +467,47 @@ static WINAPI void tt_RtlGetDeviceFamilyInfoEnum(ULONGLONG *uap, DWORD *family, 
 static WINAPI BOOL computer_name_ex(int type, LPWSTR b, DWORD *n)
 {
     if (type < 0 || type > 7 /* ComputerNamePhysicalDnsFullyQualified */ || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cap = 0;
+    if (!tt_peek_u32(n, &cap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     /* NetBIOS forms (0, 4): the computer name; DNS host name and fully qualified forms (1, 3, 5, 7): the DNS host
      * name (Tcpip\Parameters Hostname, seeded once; was the NetBIOS name); DNS domain forms (2, 6): none */
     std::string name = (type == 2 || type == 6) ? std::string() : (type == 0 || type == 4) ? tt_fp::computer_name() : tt_fp::dns_host_name();
     DWORD len = (DWORD)name.size();
-    if (!b || *n < len + 1) { *n = len + 1; tt_set_last_error(234 /* ERROR_MORE_DATA */); return FALSE; }
-    for (DWORD i = 0; i < len; i++) b[i] = (WCHAR)(unsigned char)name[i];
-    b[len] = 0; *n = len;
+    if (!b || cap < len + 1) {
+        DWORD need = len + 1;
+        if (!tt_poke_copy(n, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        tt_set_last_error(234 /* ERROR_MORE_DATA */);
+        return FALSE;
+    }
+    size_t wbytes = ((size_t)len + 1u) * sizeof(WCHAR);
+    if (!tt_mem_writable(b, wbytes) || !tt_mem_writable(n, sizeof *n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    WCHAR sbuf[256];
+    tt::TryBuf hbuf;
+    WCHAR *dst = sbuf;
+    if ((size_t)len + 1u > 256u) {
+        if (!hbuf.resize(wbytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        dst = (WCHAR *)hbuf.data();
+    }
+    for (DWORD i = 0; i < len; i++) dst[i] = (WCHAR)(unsigned char)name[i];
+    dst[len] = 0;
+    if (!tt_poke_copy(b, dst, wbytes) || !tt_poke_copy(n, &len, sizeof len)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI __attribute__((noinline)) BOOL computer_name_a(LPSTR b, DWORD *n)
 {
-    WCHAR w[64]; DWORD wn = 64;
-    if (!computer_name_ex(0, w, &wn)) return FALSE;   /* the name is ASCII */
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!b || *n < wn + 1) { *n = wn + 1; tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */); return FALSE; }
-    for (DWORD i = 0; i <= wn; i++) b[i] = (char)w[i];
-    *n = wn;
+    DWORD cap = 0;
+    if (!tt_peek_u32(n, &cap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    std::string name = tt_fp::computer_name();
+    DWORD wn = (DWORD)name.size();
+    if (!b || cap < wn + 1) {
+        DWORD need = wn + 1;
+        if (!tt_poke_copy(n, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */);
+        return FALSE;
+    }
+    if (!tt_mem_writable(b, (size_t)wn + 1u) || !tt_mem_writable(n, sizeof *n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_poke_copy(b, name.c_str(), (size_t)wn + 1u) || !tt_poke_copy(n, &wn, sizeof wn)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetComputerNameA(LPSTR b, DWORD *n) { return computer_name_a(b, n); }
@@ -433,32 +519,55 @@ static WINAPI BOOL tt_GetComputerNameW(LPWSTR b, DWORD *n)
 }
 static WINAPI BOOL tt_GetComputerNameExW(int t, LPWSTR b, DWORD *n)
 {
-    DWORD cap = (n && tt_mem_readable(n, sizeof(DWORD))) ? *n : 0;
+    DWORD cap = 0;
+    if (n) (void)tt_peek_u32(n, &cap);
     if (computer_name_ex(t, b, n)) return TRUE;
-    if (b && cap >= 1 && tt_get_last_error() == 234 && tt_mem_writable(b, sizeof(WCHAR))) b[0] = 0;
+    WCHAR nul = 0;
+    if (b && cap >= 1 && tt_get_last_error() == 234) (void)tt_poke_copy(b, &nul, sizeof nul);
     return FALSE;
 }
 extern std::string tt_effective_user_name(void);
 static WINAPI BOOL tt_GetUserNameA(LPSTR b, DWORD *n)
 {
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cap = 0;
+    if (!tt_peek_u32(n, &cap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::string eff = tt_effective_user_name();
     tt::UA u(eff.c_str());   /* the ANSI code page */
+    if (!u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD l = (DWORD)strlen(u) + 1;
-    if (*n < l) { *n = l; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (cap < l) {
+        if (!tt_poke_copy(n, &l, sizeof l)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
     if (!b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memcpy(b, u.c_str(), l); *n = l; return TRUE;
+    if (!tt_mem_writable(b, l) || !tt_mem_writable(n, sizeof *n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_poke_copy(b, u.c_str(), l) || !tt_poke_copy(n, &l, sizeof l)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return TRUE;
 }
 static WINAPI BOOL tt_GetUserNameW(LPWSTR b, DWORD *n)
 {
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cap = 0;
+    if (!tt_peek_u32(n, &cap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::string eff = tt_effective_user_name();
     WCHAR *w = tt_u2w(eff.c_str(), -1);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD l = (DWORD)tt_wcslen(w) + 1;
-    if (*n < l) { *n = l; free(w); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (cap < l) {
+        free(w);
+        if (!tt_poke_copy(n, &l, sizeof l)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
     if (!b) { free(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memcpy(b, w, l * 2); *n = l; free(w); return TRUE;
+    size_t wbytes = (size_t)l * sizeof(WCHAR);
+    if (!tt_mem_writable(b, wbytes) || !tt_mem_writable(n, sizeof *n)) { free(w); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    bool ok = tt_poke_copy(b, w, wbytes) && tt_poke_copy(n, &l, sizeof l);
+    free(w);
+    if (!ok) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return TRUE;
 }
 /* ------------------------------------------------------------------ processor topology
  * From /sys/devices/system/cpu (cores, packages, caches) and /sys/devices/system/node (NUMA).
@@ -587,16 +696,21 @@ static topo *topo_build(void)
 /* SYSTEM_LOGICAL_PROCESSOR_INFORMATION: { ULONG_PTR mask; DWORD relationship; union (16 bytes, 8-aligned) } */
 static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
 {
-    if (!len || !tt_mem_writable(len, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cur_len = 0;
+    if (!len || !tt_mem_writable(len, sizeof(DWORD)) || !tt_peek_u32(len, &cur_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const tt_cpu_topo &t = get_topo_full();
     const DWORD esz = TT_64 ? 32 : 24, uoff = 8 + (TT_64 ? 8 : 0);
     size_t count = t.cores.size() + t.packages.size() + t.nodes.size() + t.caches.size();
     DWORD need = (DWORD)(count * esz);
-    DWORD cur_len = tt_rd32_le(len);
-    if (!buf || cur_len < need) { tt_wr32_le(len, need); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(buf, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    memset(buf, 0, need);
-    uint8_t *e = (uint8_t *)buf;
+    if (!buf || cur_len < need) {
+        if (!tt_poke_copy(len, &need, sizeof need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(buf, need) || !tt_mem_writable(len, sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    tt::TryBuf local;
+    if (need && !local.resize(need)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    uint8_t *e = local.bytes();
     auto rec = [&](uint64_t mask, DWORD rel) {
         ULONG_PTR m = (ULONG_PTR)mask;
         memcpy(e, &m, sizeof m);
@@ -612,18 +726,22 @@ static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
     }
     for (auto m : t.packages) rec(m, 3);                                                                     /* RelationProcessorPackage */
     for (size_t i = 0; i < t.nodes.size(); i++) { uint8_t *u = rec(t.nodes[i], 1); tt_wr32_le(u, (DWORD)i); } /* RelationNumaNode */
-    tt_wr32_le(len, need);
+    if ((need && !tt_poke_copy(buf, local.data(), need)) || !tt_poke_copy(len, &need, sizeof need)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 /* SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX records; GROUP_AFFINITY is { KAFFINITY Mask; WORD Group; WORD Reserved[3]; } */
 static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD *len)
 {
-    if (!len || !tt_mem_writable(len, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD in_len = tt_rd32_le(len);
+    DWORD in_len = 0;
+    if (!len || !tt_mem_writable(len, sizeof(DWORD)) || !tt_peek_u32(len, &in_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* Win11 26100 x64 probes (buf, *len) before checking rel, leaving *len untouched on ERROR_NOACCESS. */
     if (TT_64 && in_len > 0 && (!buf || !tt_mem_writable(buf, in_len))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if ((unsigned)rel > 7 && rel != 0xFFFF) {   /* past RelationProcessorModule: ERROR_GEN_FAILURE, an empty length (32-bit: kept) */
-        if (TT_64) tt_wr32_le(len, 0);
+        DWORD z = 0;
+        if (TT_64) (void)tt_poke_copy(len, &z, sizeof z);
         tt_set_last_error(31 /* ERROR_GEN_FAILURE */);
         return FALSE;
     }
@@ -631,51 +749,69 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
     const DWORD ga = TT_64 ? 16 : 12;                          /* sizeof(GROUP_AFFINITY) */
     const DWORD proc_sz = 32 + ga, cache_sz = 40 + ga, group_sz = 32 + (TT_64 ? 48 : 44);
     bool all = rel == 0xFFFF;
-    std::vector<uint8_t> out;
-    auto add = [&](DWORD r, DWORD size) { size_t o = out.size(); out.resize(o + size); tt_wr32_le(&out[o], r); tt_wr32_le(&out[o + 4], size); return o; };
-    auto put_group_affinity = [&](size_t at, uint64_t mask) { ULONG_PTR m = (ULONG_PTR)mask; memcpy(&out[at], &m, sizeof m); tt_wr16_le(&out[at + sizeof(ULONG_PTR)], 0); };
-    if (all || rel == 0) for (size_t i = 0; i < t.cores.size(); i++) {             /* RelationProcessorCore: PROCESSOR_RELATIONSHIP */
-        size_t o = add(0, proc_sz);
-        out[o + 8] = t.smt[i] ? 1 : 0;                                                /* Flags: LTP_PC_SMT */
-        out[o + 9] = t.eff[i];                                                        /* EfficiencyClass */
-        tt_wr16_le(&out[o + 30], 1);                                                  /* GroupCount */
+    tt::TryBuf out;
+    bool oom = false;
+    auto add = [&](DWORD r, DWORD size) -> size_t {
+        size_t o = out.size();
+        if (!out.resize(o + size)) { oom = true; return 0; }
+        tt_wr32_le(out.bytes() + o, r); tt_wr32_le(out.bytes() + o + 4, size);
+        return o;
+    };
+    auto put_group_affinity = [&](size_t at, uint64_t mask) { ULONG_PTR m = (ULONG_PTR)mask; memcpy(out.bytes() + at, &m, sizeof m); tt_wr16_le(out.bytes() + at + sizeof(ULONG_PTR), 0); };
+    if (all || rel == 0) for (size_t i = 0; !oom && i < t.cores.size(); i++) {             /* RelationProcessorCore: PROCESSOR_RELATIONSHIP */
+        size_t o = add(0, proc_sz); if (oom) break;
+        out.bytes()[o + 8] = t.smt[i] ? 1 : 0;                                                /* Flags: LTP_PC_SMT */
+        out.bytes()[o + 9] = t.eff[i];                                                        /* EfficiencyClass */
+        tt_wr16_le(out.bytes() + o + 30, 1);                                                  /* GroupCount */
         put_group_affinity(o + 32, t.cores[i]);
     }
     if (all || rel == 7) for (auto m : t.modules) {                                 /* RelationProcessorModule (Win11: included in RelationAll) */
-        size_t o = add(7, proc_sz);
-        tt_wr16_le(&out[o + 30], 1);
+        if (oom) break;
+        size_t o = add(7, proc_sz); if (oom) break;
+        tt_wr16_le(out.bytes() + o + 30, 1);
         put_group_affinity(o + 32, m);
     }
-    if (all || rel == 1 || rel == 6) for (size_t i = 0; i < t.nodes.size(); i++) {  /* RelationNumaNode(Ex): NUMA_NODE_RELATIONSHIP */
-        size_t o = add((DWORD)(rel == 6 ? 6 : 1), proc_sz);
-        tt_wr32_le(&out[o + 8], (DWORD)i);
-        tt_wr16_le(&out[o + 30], 1);
+    if (all || rel == 1 || rel == 6) for (size_t i = 0; !oom && i < t.nodes.size(); i++) {  /* RelationNumaNode(Ex): NUMA_NODE_RELATIONSHIP */
+        size_t o = add((DWORD)(rel == 6 ? 6 : 1), proc_sz); if (oom) break;
+        tt_wr32_le(out.bytes() + o + 8, (DWORD)i);
+        tt_wr16_le(out.bytes() + o + 30, 1);
         put_group_affinity(o + 32, t.nodes[i]);
     }
     if (all || rel == 2) for (auto &c : t.caches) {                                  /* RelationCache: CACHE_RELATIONSHIP */
-        size_t o = add(2, cache_sz);
-        out[o + 8] = (BYTE)c.level; out[o + 9] = (BYTE)(c.ways > 255 ? 255 : c.ways);
-        tt_wr16_le(&out[o + 10], (WORD)c.line); tt_wr32_le(&out[o + 12], c.size); tt_wr32_le(&out[o + 16], (DWORD)c.type);
-        tt_wr16_le(&out[o + 38], 1);
+        if (oom) break;
+        size_t o = add(2, cache_sz); if (oom) break;
+        out.bytes()[o + 8] = (BYTE)c.level; out.bytes()[o + 9] = (BYTE)(c.ways > 255 ? 255 : c.ways);
+        tt_wr16_le(out.bytes() + o + 10, (WORD)c.line); tt_wr32_le(out.bytes() + o + 12, c.size); tt_wr32_le(out.bytes() + o + 16, (DWORD)c.type);
+        tt_wr16_le(out.bytes() + o + 38, 1);
         put_group_affinity(o + 40, c.mask);
     }
     if (all || rel == 3 || rel == 5) for (auto m : t.packages) {                     /* RelationProcessorPackage / -Die */
-        size_t o = add((DWORD)(rel == 5 ? 5 : 3), proc_sz);
-        tt_wr16_le(&out[o + 30], 1);
+        if (oom) break;
+        size_t o = add((DWORD)(rel == 5 ? 5 : 3), proc_sz); if (oom) break;
+        tt_wr16_le(out.bytes() + o + 30, 1);
         put_group_affinity(o + 32, m);
     }
-    if (all || rel == 4) {                                                           /* RelationGroup: GROUP_RELATIONSHIP */
+    if (!oom && (all || rel == 4)) {                                                 /* RelationGroup: GROUP_RELATIONSHIP */
         size_t o = add(4, group_sz);
-        tt_wr16_le(&out[o + 8], 1); tt_wr16_le(&out[o + 10], 1);                      /* Maximum/ActiveGroupCount */
-        out[o + 32] = (BYTE)t.n; out[o + 33] = (BYTE)t.n;                             /* Maximum/ActiveProcessorCount */
-        ULONG_PTR m = (ULONG_PTR)(t.n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << t.n) - 1);
-        memcpy(&out[o + 32 + 40], &m, sizeof m);
+        if (!oom) {
+            tt_wr16_le(out.bytes() + o + 8, 1); tt_wr16_le(out.bytes() + o + 10, 1);          /* Maximum/ActiveGroupCount */
+            out.bytes()[o + 32] = (BYTE)t.n; out.bytes()[o + 33] = (BYTE)t.n;                 /* Maximum/ActiveProcessorCount */
+            ULONG_PTR m = (ULONG_PTR)(t.n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << t.n) - 1);
+            memcpy(out.bytes() + o + 32 + 40, &m, sizeof m);
+        }
     }
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD need = (DWORD)out.size();
-    if (!buf || in_len < need) { tt_wr32_le(len, need); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(buf, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    memcpy(buf, out.data(), need);
-    tt_wr32_le(len, need);
+    if (!buf || in_len < need) {
+        if (!tt_poke_copy(len, &need, sizeof need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(buf, need) || !tt_mem_writable(len, sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if ((need && !tt_poke_copy(buf, out.data(), need)) || !tt_poke_copy(len, &need, sizeof need)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 /* the Linux CPU behind a logical processor index (-1: none) */
@@ -722,28 +858,54 @@ void tt_cpu_times_with_ctxt(tt_cpu_time *out, int n, unsigned long long *ctxt_ou
     fclose(f);
 }
 void tt_cpu_times(tt_cpu_time *out, int n) { tt_cpu_times_with_ctxt(out, n, nullptr); }
+/* GetProcessTimes/GetThreadTimes/GetSystemTimes: single 8-byte tt_poke_copy avoids RW->RO half-FILETIME clobber. */
+static inline __attribute__((no_stack_protector)) bool put_ft(FILETIME *f, uint64_t v)
+{
+    FILETIME ft = { (DWORD)v, (DWORD)(v >> 32) };
+    return tt_poke_copy(f, &ft, sizeof ft);
+}
+static bool put_ft4(FILETIME *c, uint64_t vc, FILETIME *e, uint64_t ve, FILETIME *k, uint64_t vk, FILETIME *u, uint64_t vu)
+{
+    if (!tt_mem_writable(c, sizeof *c) || !tt_mem_writable(e, sizeof *e) ||
+        !tt_mem_writable(k, sizeof *k) || !tt_mem_writable(u, sizeof *u))
+        return false;
+    return put_ft(c, vc) && put_ft(e, ve) && put_ft(k, vk) && put_ft(u, vu);
+}
 /* the sum over the process' logical processors, counted as SystemProcessorPerformanceInformation counts
    them (bug: idle left out iowait and kernel irq/softirq/steal, so idle + kernel + user fell short of
    the elapsed CPU time and disagreed with NtQuerySystemInformation) */
 static WINAPI BOOL tt_GetSystemTimes(FILETIME *idle, FILETIME *kern, FILETIME *user)
 {
+    if ((idle && !tt_mem_writable(idle, sizeof *idle)) ||
+        (kern && !tt_mem_writable(kern, sizeof *kern)) ||
+        (user && !tt_mem_writable(user, sizeof *user))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     int n = tt_ncpus();
-    std::vector<tt_cpu_time> c((size_t)(n > 0 ? n : 1));
-    tt_cpu_times(c.data(), n);
+    size_t cnt = (size_t)(n > 0 ? n : 1);
+    tt_cpu_time stack_c[64];
+    std::vector<tt_cpu_time> heap_c;
+    tt_cpu_time *buf_c = stack_c;
+    if (cnt > 64) {
+        if (!tt::try_vec_grow(heap_c, cnt)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        heap_c.resize(cnt);
+        buf_c = heap_c.data();
+    }
+    tt_cpu_times(buf_c, n);
     uint64_t I = 0, K = 0, U = 0;
-    for (int i = 0; i < n; i++) { I += c[(size_t)i].idle; K += c[(size_t)i].kernel; U += c[(size_t)i].user; }
-    if (idle) { idle->dwLowDateTime = (DWORD)I; idle->dwHighDateTime = (DWORD)(I >> 32); }
-    if (kern) { kern->dwLowDateTime = (DWORD)K; kern->dwHighDateTime = (DWORD)(K >> 32); }
-    if (user) { user->dwLowDateTime = (DWORD)U; user->dwHighDateTime = (DWORD)(U >> 32); }
+    for (int i = 0; i < n; i++) { I += buf_c[i].idle; K += buf_c[i].kernel; U += buf_c[i].user; }
+    if ((idle && !tt_mem_writable(idle, sizeof *idle)) ||
+        (kern && !tt_mem_writable(kern, sizeof *kern)) ||
+        (user && !tt_mem_writable(user, sizeof *user))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if ((idle && !put_ft(idle, I)) || (kern && !put_ft(kern, K)) || (user && !put_ft(user, U))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
-}
-/* GetProcessTimes/GetThreadTimes: creation time (FILETIME, UTC) from the task's start in /proc, kernel and
- * user time in 100 ns units (getrusage for the calling process/thread, /proc ticks for others). They
- * reported creation time 0 (1601) and all CPU time as user time: 4Classic logs "login screen up
- * 13440522713044 ms after process start". */
-static inline __attribute__((no_stack_protector)) bool put_ft(FILETIME *f, uint64_t v)
-{
-    return tt_poke(&f->dwLowDateTime, (DWORD)v) && tt_poke(&f->dwHighDateTime, (DWORD)(v >> 32));
 }
 static uint64_t tv_100ns(const struct timeval &t) { return (uint64_t)t.tv_sec * 10000000ull + (uint64_t)t.tv_usec * 10; }
 /* fields 14 (utime), 15 (stime), 22 (starttime) of a /proc stat file; false when the task is gone */
@@ -807,7 +969,7 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
         extern bool tt_spawn_get_times(tt_object *o, uint64_t *create_ft, uint64_t *exit_ft, uint64_t *kernel_100ns, uint64_t *user_100ns);
         extern void tt_spawn_note_times(const tt_object *o, uint64_t create_ft, uint64_t kernel_100ns, uint64_t user_100ns);
         if (tt_spawn_get_times(proc_ref.get(), &cft, &eft, &kt, &ut)) {
-            if (!put_ft(c, cft) || !put_ft(e, eft) || !put_ft(k, kt) || !put_ft(u, ut)) {
+            if (!put_ft4(c, cft, e, eft, k, kt, u, ut)) {
                 tt_set_last_error(ERROR_NOACCESS);
                 return FALSE;
             }
@@ -822,7 +984,7 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
             cft = live_cft;
             tt_spawn_note_times(proc_ref.get(), cft, kt, ut);
         }
-        if (!put_ft(c, cft) || !put_ft(e, 0) || !put_ft(k, kt) || !put_ft(u, ut)) {
+        if (!put_ft4(c, cft, e, 0, k, kt, u, ut)) {
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
@@ -830,7 +992,7 @@ static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETI
     }
     struct rusage r; if (!getrusage(RUSAGE_SELF, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); }
     extern uint64_t tt_proclist_create_time_ft(DWORD pid);
-    if (!put_ft(c, tt_proclist_create_time_ft(pid)) || !put_ft(e, 0) || !put_ft(k, kt) || !put_ft(u, ut)) {
+    if (!put_ft4(c, tt_proclist_create_time_ft(pid), e, 0, k, kt, u, ut)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -843,7 +1005,7 @@ static int ended_thread_times(tt_thread *t, FILETIME *c, FILETIME *e, FILETIME *
     const tt_thread_end *end = tt_thread_end_of(t);
     uint64_t ut = end->user, kt = end->kernel, start;
     if (!end->cpu) { char path[80]; snprintf(path, sizeof path, "/proc/self/task/%d/stat", (int)t->tid); proc_stat_times(path, &ut, &kt, &start); }
-    if (!put_ft(c, t->create_time) || !put_ft(e, end->exit_ft) || !put_ft(k, kt) || !put_ft(u, ut)) {
+    if (!put_ft4(c, t->create_time, e, end->exit_ft, k, kt, u, ut)) {
         tt_set_last_error(ERROR_NOACCESS);
         return -1;
     }
@@ -869,7 +1031,7 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
             extern void tt_rthread_times(tt_object *t, uint64_t ft[4]);   /* spawn.cpp */
             uint64_t ft[4];
             tt_rthread_times(o.get(), ft);
-            if (!put_ft(c, ft[0]) || !put_ft(e, ft[1]) || !put_ft(k, ft[2]) || !put_ft(u, ft[3])) {
+            if (!put_ft4(c, ft[0], e, ft[1], k, ft[2], u, ft[3])) {
                 tt_set_last_error(ERROR_NOACCESS);
                 return FALSE;
             }
@@ -890,7 +1052,7 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
     }
     if (self) { struct rusage r; if (!getrusage(RUSAGE_THREAD, &r)) { ut = tv_100ns(r.ru_utime); kt = tv_100ns(r.ru_stime); } }
     uint64_t cft = (thr && thr->create_time) ? thr->create_time : (alive ? boot_to_filetime(start) : 0);
-    if (!put_ft(c, cft) || !put_ft(e, 0) || !put_ft(k, kt) || !put_ft(u, ut)) {
+    if (!put_ft4(c, cft, e, 0, k, kt, u, ut)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -956,7 +1118,8 @@ static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
 static WINAPI BOOL tt_GetFirmwareType(DWORD *type)
 {
     if (!type) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *type = tt_efi_is_uefi() ? 2u : 1u;
+    DWORD v = tt_efi_is_uefi() ? 2u : 1u;
+    if (!tt_poke_copy(type, &v, sizeof v)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 /* QueryIdleProcessorCycleTime(Ex): each logical processor's idle time (/proc/stat idle + iowait, as
@@ -972,25 +1135,32 @@ static BOOL idle_cycles(ULONG *len, ULONG64 *times)
     int n = tt_ncpus();
     ULONG need = (ULONG)n * 8;
     if (!cur_len) {
-        if (!tt_poke(len, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!tt_poke_copy(len, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
     if (!times) return TRUE;
     if (cur_len < need) {
-        if (!tt_poke(len, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!tt_poke_copy(len, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
     if (!tt_mem_writable(times, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    std::vector<tt_cpu_time> c((size_t)n);
+    std::vector<tt_cpu_time> c;
+    std::vector<uint64_t> out;
+    if (!tt::try_vec_grow(c, (size_t)n) || !tt::try_vec_grow(out, (size_t)n)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    c.resize((size_t)n);
+    out.resize((size_t)n);
     tt_cpu_times(c.data(), n);
     uint64_t mhz = tt_fp::cpu_mhz(); if (!mhz) mhz = 1000;
-    std::vector<uint64_t> out((size_t)n);
     for (int i = 0; i < n; i++) {
         uint64_t idle = c[(size_t)i].idle;   /* 100 ns units: cycles = idle * MHz / 10 */
         out[(size_t)i] = idle / 10 * mhz + idle % 10 * mhz / 10;
     }
-    if (!tt_poke_copy(times, out.data(), need) || !tt_poke(len, need)) {
+    if (!tt_mem_writable(times, need) || !tt_mem_writable(len, sizeof *len) ||
+        !tt_poke_copy(times, out.data(), need) || !tt_poke_copy(len, &need, sizeof need)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }

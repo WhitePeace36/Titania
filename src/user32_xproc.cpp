@@ -91,15 +91,38 @@ static bool put_wstr_probed(std::vector<uint8_t> &v, const void *str, bool ansi)
     size_t len = 0;
     if (ansi) {
         if (!tt_safe_cstrnlen((const char *)str, XM_MAX_CHARS, &len)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-        WCHAR *t = tt_acp2w((const char *)str, (int)len);
+        tt::TryBuf abuf;
+        if (!abuf.resize(len + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        if (len && !tt_peek_copy(abuf.data(), str, len)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        abuf.data()[len] = 0;
+        WCHAR *t = tt_acp2w(abuf.data(), (int)len);
         if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-        put(v, t, (tt_wcslen(t) + 1) * 2);
+        size_t bytes = (tt_wcslen(t) + 1u) * sizeof(WCHAR);
+        size_t total = 0;
+        if (!tt::checked_add(v.size(), bytes, &total) || !tt::try_vec_grow(v, total)) {
+            free(t);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
+        put(v, t, bytes);
         free(t);
     } else {
         if (!tt_safe_cwcsnlen((const WCHAR *)str, XM_MAX_CHARS, &len)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-        if (len) put(v, str, len * 2);
+        size_t units = 0, bytes = 0, total = 0;
+        if (!tt::checked_add(len, (size_t)1u, &units) || !tt::checked_mul(units, sizeof(WCHAR), &bytes) ||
+            !tt::checked_add(v.size(), bytes, &total) || !tt::try_vec_grow(v, total)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
+        size_t base = v.size();
+        v.resize(total);
+        if (len && !tt_peek_copy(v.data() + base, str, len * sizeof(WCHAR))) {
+            v.resize(base);
+            tt_set_last_error(ERROR_NOACCESS_);
+            return false;
+        }
         WCHAR nul = 0;
-        put(v, &nul, sizeof nul);
+        memcpy(v.data() + base + len * sizeof(WCHAR), &nul, sizeof nul);
     }
     return true;
 }
@@ -116,8 +139,11 @@ int tt_user32::text_back(const WCHAR *src, int n, void *buf, int cap, bool ansi,
         size_t wbytes = 0;
         if (!tt::checked_mul(units, sizeof(WCHAR), &wbytes) || wbytes > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
         if (wbytes && !tt_mem_writable(buf, wbytes)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
-        if (n > 0) memcpy(buf, src, (size_t)n * sizeof(WCHAR));
-        if (term) ((WCHAR *)buf)[n] = 0;
+        if (n > 0 && !tt_poke_copy(buf, src, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
+        if (term) {
+            WCHAR nul = 0;
+            if (!tt_poke_copy((WCHAR *)buf + n, &nul, sizeof nul)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
+        }
         return n;
     }
     int k = n < room ? n : room;   /* every unit takes a byte at least */
@@ -126,10 +152,9 @@ int tt_user32::text_back(const WCHAR *src, int n, void *buf, int cap, bool ansi,
     if (!a) return 0;
     int l = (int)strlen(a);
     if (l > room) l = room;
-    size_t abytes = (size_t)(l + (term ? 1 : 0));
-    if (abytes && !tt_mem_writable(buf, abytes)) { free(a); tt_set_last_error(ERROR_NOACCESS_); return 0; }
-    if (l > 0) memcpy(buf, a, (size_t)l);
-    if (term) ((char *)buf)[l] = 0;
+    if (term) a[l] = 0;
+    size_t abytes = (size_t)l + (term ? 1u : 0u);
+    if (abytes && !tt_poke_copy(buf, a, abytes)) { free(a); tt_set_last_error(ERROR_NOACCESS_); return 0; }
     free(a);
     return l;
 }
@@ -357,16 +382,14 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
     case MK_TEXT_OUT: if ((int)wp <= 0) { *res = 0; return true; } req.arg[0] = (uint32_t)wp; break;
     case MK_LBTEXT_OUT: break;   /* the receiver asks the length itself, on the window's thread (H2) */
     case MK_EMLINE: {
-        if (!tt_mem_readable((const void *)lp, sizeof(uint16_t))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         uint16_t em_cap = 0;
-        memcpy(&em_cap, (const void *)lp, sizeof em_cap);
+        if (!tt_peek_copy(&em_cap, (const void *)lp, sizeof em_cap)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         req.arg[0] = em_cap;
         break;   /* the buffer's size, in its first word */
     }
     case MK_COPYDATA: {
-        if (!tt_mem_readable((const void *)lp, sizeof(COPYDATASTRUCT_))) { tt_set_last_error(ERROR_NOACCESS); return false; }
         COPYDATASTRUCT_ cds;
-        memcpy(&cds, (const void *)lp, sizeof cds);
+        if (!tt_peek_copy(&cds, (const void *)lp, sizeof cds)) { tt_set_last_error(ERROR_NOACCESS); return false; }
         uint32_t cb = cds.lpData ? cds.cbData : 0;
         if (cb && !tt_mem_readable(cds.lpData, cb)) { tt_set_last_error(ERROR_NOACCESS); return false; }
         req.arg[0] = (uint64_t)cds.dwData;
@@ -377,35 +400,41 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
         break;
     }
     case MK_WINDOWPOS: {
-        if (!tt_mem_readable((const void *)lp, sizeof(WINDOWPOS))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         WINDOWPOS wp_local;
-        memcpy(&wp_local, (const void *)lp, sizeof wp_local);
-        xm_wpos o; wpos_out(&wp_local, &o); put(data, &o, sizeof o);
+        if (!tt_peek_copy(&wp_local, (const void *)lp, sizeof wp_local)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        xm_wpos o; wpos_out(&wp_local, &o);
+        if (!tt::try_vec_grow(data, data.size() + sizeof o)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+        put(data, &o, sizeof o);
         break;
     }
     case MK_FIXED: {
         size_t fsz = fixed & 0xFFFFu;
-        if (fsz && !tt_mem_readable((const void *)lp, fsz)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-        if (fsz) put(data, (const void *)lp, fsz);
+        if (fsz) {
+            if (!tt::try_vec_grow(data, data.size() + fsz)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+            size_t base = data.size();
+            data.resize(base + fsz);
+            if (!tt_peek_copy(data.data() + base, (const void *)lp, fsz)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        }
         break;
     }
     case MK_NCCALC:
         if (wp) {
-            if (!tt_mem_readable((const void *)lp, sizeof(NCCALCSIZE_PARAMS_))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
             NCCALCSIZE_PARAMS_ ncp;
-            memcpy(&ncp, (const void *)lp, sizeof ncp);
-            put(data, ncp.rgrc, 48);
+            if (!tt_peek_copy(&ncp, (const void *)lp, sizeof ncp)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
             xm_wpos o = {};
             if (ncp.lppos_) {
-                if (!tt_mem_readable((const void *)ncp.lppos_, sizeof(WINDOWPOS))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
                 WINDOWPOS wp_local;
-                memcpy(&wp_local, (const void *)ncp.lppos_, sizeof wp_local);
+                if (!tt_peek_copy(&wp_local, (const void *)ncp.lppos_, sizeof wp_local)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
                 wpos_out(&wp_local, &o);
             }
+            if (!tt::try_vec_grow(data, data.size() + 48u + sizeof o)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+            put(data, ncp.rgrc, 48);
             put(data, &o, sizeof o);
         } else {
-            if (!tt_mem_readable((const void *)lp, 16)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-            put(data, (const void *)lp, 16);
+            uint8_t rc[16];
+            if (!tt_peek_copy(rc, (const void *)lp, sizeof rc)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            if (!tt::try_vec_grow(data, data.size() + sizeof rc)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+            put(data, rc, sizeof rc);
         }
         break;
     case MK_ARRAY_IN: {
@@ -419,10 +448,10 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
     }
     case MK_ARRAY_OUT: break;
     case MK_MSG_IN: {
-        if (!tt_mem_readable((const void *)lp, sizeof(MSG))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         MSG g;
-        memcpy(&g, (const void *)lp, sizeof g);
+        if (!tt_peek_copy(&g, (const void *)lp, sizeof g)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         xm_msgw x = { (uint32_t)(uintptr_t)g.hwnd, g.message, (uint64_t)g.wParam, (uint64_t)(int64_t)g.lParam, g.time, g.pt.x, g.pt.y, 0 };
+        if (!tt::try_vec_grow(data, data.size() + sizeof x)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
         put(data, &x, sizeof x);
         break;
     }
@@ -438,8 +467,8 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
         break;
     }
     case MK_MDICREATE: {
-        if (!tt_mem_readable((const void *)lp, sizeof(MDICREATESTRUCTW_))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-        MDICREATESTRUCTW_ mc; memcpy(&mc, (const void *)lp, sizeof mc);
+        MDICREATESTRUCTW_ mc;
+        if (!tt_peek_copy(&mc, (const void *)lp, sizeof mc)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         std::vector<uint8_t> cls_buf, title_buf;
         xm_mdicreate hdr = { (uint64_t)(uintptr_t)mc.hOwner, (uint64_t)(int64_t)mc.lParam, mc.x, mc.y, mc.cx, mc.cy, mc.style, 0, 0, 0 };
         if (mc.szClass) {
@@ -454,6 +483,14 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
         if (mc.szTitle) {
             if (!put_wstr_probed(title_buf, mc.szTitle, ansi)) return false;
             hdr.title_bytes = (uint32_t)title_buf.size();
+        }
+        size_t total = 0;
+        if (!tt::checked_add(sizeof hdr, cls_buf.size(), &total) ||
+            !tt::checked_add(total, title_buf.size(), &total) ||
+            !tt::checked_add(data.size(), total, &total) ||
+            !tt::try_vec_grow(data, total)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
         }
         put(data, &hdr, sizeof hdr);
         if (!cls_buf.empty()) put(data, cls_buf.data(), cls_buf.size());
@@ -474,10 +511,10 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
         if (r < 0) break;
         if (rep.flags & XMF_ITEMDATA) {   /* a box without strings: its item data, as wide as our pointers */
             if (out.size() != 8) { r = -1; break; }
-            if (!tt_mem_writable((void *)lp, sizeof(ULONG_PTR))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
             uint64_t v; memcpy(&v, out.data(), 8);
             ULONG_PTR pv = (ULONG_PTR)v;
-            memcpy((void *)lp, &pv, sizeof pv); r = (LRESULT)sizeof(ULONG_PTR);
+            if (!tt_poke_copy((void *)lp, &pv, sizeof pv)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            r = (LRESULT)sizeof(ULONG_PTR);
             break;
         }
         /* never more than the receiver said it wrote: the buffer holds the item (GETTEXTLEN + 1, the caller's
@@ -491,42 +528,45 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
     case MK_EMLINE: r = text_back(txt, nt, (void *)lp, (int)req.arg[0], ansi, false); break;
     case MK_WINDOWPOS:
         if (out.size() == sizeof(xm_wpos)) {
-            if (!tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
             WINDOWPOS wp_out;
             wpos_in((const xm_wpos *)out.data(), &wp_out);
-            memcpy((void *)lp, &wp_out, sizeof wp_out);
+            if (!tt_poke_copy((void *)lp, &wp_out, sizeof wp_out)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         }
         break;
     case MK_FIXED:
         if ((fixed & XF_OUT) && out.size() == (fixed & 0xFFFF)) {
             size_t fsz = fixed & 0xFFFFu;
-            if (fsz && !tt_mem_writable((void *)lp, fsz)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-            if (fsz) memcpy((void *)lp, out.data(), fsz);
+            if (fsz && !tt_poke_copy((void *)lp, out.data(), fsz)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         }
         break;
     case MK_NCCALC:
         if (wp && out.size() == 48 + sizeof(xm_wpos)) {
-            if (!tt_mem_writable((void *)lp, sizeof(NCCALCSIZE_PARAMS_))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
             NCCALCSIZE_PARAMS_ ncp;
-            memcpy(&ncp, (const void *)lp, sizeof ncp);
-            memcpy((void *)lp, out.data(), 48);
+            if (!tt_peek_copy(&ncp, (const void *)lp, sizeof ncp)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            /* Probe both rgrc and lppos_ before writing either so an unwritable lppos_ never clobbers rgrc. */
+            if (!tt_mem_writable((void *)lp, 48u) ||
+                (ncp.lppos_ && !tt_mem_writable((void *)ncp.lppos_, sizeof(WINDOWPOS)))) {
+                tt_set_last_error(ERROR_NOACCESS_);
+                return false;
+            }
+            if (!tt_poke_copy((void *)lp, out.data(), 48u)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
             if (ncp.lppos_) {
-                if (!tt_mem_writable((void *)ncp.lppos_, sizeof(WINDOWPOS))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
                 WINDOWPOS wp_out;
                 wpos_in((const xm_wpos *)(out.data() + 48), &wp_out);
-                memcpy((void *)ncp.lppos_, &wp_out, sizeof wp_out);
+                if (!tt_poke_copy((void *)ncp.lppos_, &wp_out, sizeof wp_out)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
             }
         } else if (!wp && out.size() == 16) {
-            if (!tt_mem_writable((void *)lp, 16)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-            memcpy((void *)lp, out.data(), 16);
+            if (!tt_poke_copy((void *)lp, out.data(), 16u)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         }
         break;
     case MK_GETSEL:
         if (out.size() == 8) {
-            if (wp && !tt_mem_writable((void *)wp, 4)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-            if (lp && !tt_mem_writable((void *)lp, 4)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-            if (wp) memcpy((void *)wp, out.data(), 4);
-            if (lp) memcpy((void *)lp, out.data() + 4, 4);
+            if ((wp && !tt_mem_writable((void *)wp, 4u)) || (lp && !tt_mem_writable((void *)lp, 4u))) {
+                tt_set_last_error(ERROR_NOACCESS_);
+                return false;
+            }
+            if (wp && !tt_poke_copy((void *)wp, out.data(), 4u)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+            if (lp && !tt_poke_copy((void *)lp, out.data() + 4, 4u)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         }
         break;
     case MK_ARRAY_OUT:
@@ -534,8 +574,7 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
             size_t k = out.size() / 4;
             if (k > (size_t)(UINT)wp) k = (UINT)wp;
             if (k > (size_t)r) k = (size_t)r;
-            if (k && !tt_mem_writable((void *)lp, k * 4)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-            if (k) memcpy((void *)lp, out.data(), k * 4);
+            if (k && !tt_poke_copy((void *)lp, out.data(), k * 4)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         }
         break;
     }
@@ -1779,7 +1818,10 @@ static void xparents_check(void)
     pthread_mutex_lock(&win_lock);
     for (tt_window *w = win_first; w; w = w->lnext) {
         if (w->destroyed || !w->parent || w->parent == HWND_MESSAGE || tt_window_get(w->parent)) continue;
-        if (!tt_xwin_owner(w->parent, NULL)) orphans.push_back({ w->thread, w->hwnd });
+        if (!tt_xwin_owner(w->parent, NULL)) {
+            if (!tt::try_vec_grow(orphans, orphans.size() + 1)) break;
+            orphans.push_back({ w->thread, w->hwnd });
+        }
     }
     pthread_mutex_unlock(&win_lock);
     for (auto &o : orphans) destroy_on_thread(o.first, o.second);
@@ -1790,9 +1832,17 @@ static void *xwatch_thread(void *)
     std::vector<xwatch> snap;
     std::vector<pollfd> p;
     for (;;) {
-        pthread_mutex_lock(&xwatch_lock); snap = *xwatches; pthread_mutex_unlock(&xwatch_lock);
+        snap.clear();
+        pthread_mutex_lock(&xwatch_lock);
+        if (xwatches && tt::try_vec_grow(snap, xwatches->size()))
+            snap.assign(xwatches->begin(), xwatches->end());
+        pthread_mutex_unlock(&xwatch_lock);
         p.clear();
-        p.reserve(snap.size() + 1);
+        if (!tt::try_vec_grow(p, snap.size() + 1)) {
+            struct timespec ts = { 0, 10000000 };
+            nanosleep(&ts, NULL);
+            continue;
+        }
         p.push_back(pollfd{ xwatch_efd, POLLIN, 0 });
         for (const xwatch &x : snap) p.push_back(pollfd{ x.fd, POLLIN, 0 });
         int k = poll(p.data(), (nfds_t)p.size(), -1);
@@ -1864,10 +1914,16 @@ static bool xwatch_add(int fd, tt_sent *reply, pid_t pid)
             return false;
         }
     }
-    if (reply && reply->cb) tt_thread_pin(reply->sender);   /* pin only after watcher exists and a callback will queue back */
     bool dup = false;
     if (!reply) for (const xwatch &x : *xwatches) if (!x.reply && x.pid == pid) dup = true;
-    if (!dup) xwatches->push_back({ fd, reply, pid });
+    if (!dup) {
+        if (!tt::try_vec_grow(*xwatches, xwatches->size() + 1)) {
+            pthread_mutex_unlock(&xwatch_lock);
+            return false;
+        }
+        if (reply && reply->cb) tt_thread_pin(reply->sender);   /* pin only after watcher exists and slot is reserved */
+        xwatches->push_back({ fd, reply, pid });
+    }
     pthread_mutex_unlock(&xwatch_lock);
     if (dup) close(fd);
     uint64_t one = 1; ssize_t r;
@@ -1938,6 +1994,9 @@ static void xm_list(HWND parent, uint32_t qflags, std::vector<uint8_t> *out)
         const WCHAR *t = w->title ? w->title : none;
         xm_entry e = { (uint32_t)(uintptr_t)h, (uint32_t)w->thread->tid, w->style, (uint32_t)(uintptr_t)w->parent, (uint16_t)tt_wcslen(w->cls->name), 0 };
         size_t tl = tt_wcslen(t); e.ntext = tl > 0xFFFF ? 0xFFFF : (uint16_t)tl;
+        size_t need = sizeof e + (size_t)e.ncls * 2u + (size_t)e.ntext * 2u;
+        size_t total = 0;
+        if (!tt::checked_add(out->size(), need, &total) || !tt::try_vec_grow(*out, total)) break;
         put(*out, &e, sizeof e); put(*out, w->cls->name, e.ncls * 2u); put(*out, t, e.ntext * 2u);
     }
     pthread_mutex_unlock(&win_lock);
@@ -2024,15 +2083,17 @@ bool tt_user32::foreign_match(const xm_win &w, const void *cls, const void *titl
         } else if (unicode) {
             size_t clen = 0;
             if (!tt_safe_cwcsnlen((const WCHAR *)cls, 4096, &clen) || clen > 256) return false;
-            if (clen) memcpy(n, cls, clen * sizeof(WCHAR));
+            if (clen && !tt_peek_copy(n, cls, clen * sizeof(WCHAR))) return false;
             n[clen] = 0;
         } else {
             size_t clen = 0;
             if (!tt_safe_cstrnlen((const char *)cls, 4096, &clen) || clen > 1024) return false;
-            std::string ca((const char *)cls, clen);
-            int wn = ca.empty() ? 0 : tt_acp_to_utf16(ca.c_str(), (int)ca.size(), nullptr, 0);
+            char ca[1025];
+            if (clen && !tt_peek_copy(ca, cls, clen)) return false;
+            ca[clen] = 0;
+            int wn = !clen ? 0 : tt_acp_to_utf16(ca, (int)clen, nullptr, 0);
             if (wn < 0 || wn > 256) return false;
-            if (wn > 0) tt_acp_to_utf16(ca.c_str(), (int)ca.size(), n, wn);
+            if (wn > 0) tt_acp_to_utf16(ca, (int)clen, n, wn);
             n[wn] = 0;
         }
         if (wcscmp_ci(n, w.cls.data())) return false;
@@ -2041,14 +2102,18 @@ bool tt_user32::foreign_match(const xm_win &w, const void *cls, const void *titl
         if (unicode) {
             size_t tlen = 0;
             if (!tt_safe_cwcsnlen((const WCHAR *)title, 0x100000, &tlen)) return false;
-            std::vector<WCHAR> tw(tlen + 1);
-            if (tlen) memcpy(tw.data(), title, tlen * sizeof(WCHAR));
+            std::vector<WCHAR> tw;
+            if (!tt::try_vec_grow(tw, tlen + 1u)) return false;
+            tw.resize(tlen + 1u);
+            if (tlen && !tt_peek_copy(tw.data(), title, tlen * sizeof(WCHAR))) return false;
             tw[tlen] = 0;
             if (wcscmp_ci(w.text.data(), tw.data())) return false;
         } else {
             size_t alen = 0;
             if (!tt_safe_cstrnlen((const char *)title, 0x100000, &alen)) return false;
-            std::string at((const char *)title, alen);
+            std::string at;
+            if (!tt::try_str_reset_resize(at, alen)) return false;
+            if (alen && !tt_peek_copy(&at[0], title, alen)) return false;
             WCHAR *t = tt_acp2w(at.c_str(), -1);
             if (!t) return false;
             bool eq = !wcscmp_ci(w.text.data(), t);
@@ -2070,7 +2135,7 @@ void tt_user32::xchild_note(HWND parent, HWND child, bool add)
         if (!xchildren) { pthread_mutex_unlock(&win_lock); return; }
     }
     for (size_t i = 0; i < xchildren->size(); i++) if ((*xchildren)[i].child == child) { xchildren->erase(xchildren->begin() + (long)i); break; }
-    if (add && tt_window_get(parent)) xchildren->push_back({ parent, child });
+    if (add && tt_window_get(parent) && tt::try_vec_grow(*xchildren, xchildren->size() + 1)) xchildren->push_back({ parent, child });
     __atomic_store_n(&xchildren_count, xchildren->size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&win_lock);
 }
@@ -2080,9 +2145,21 @@ void tt_user32::xchildren_of(HWND parent, std::vector<HWND> &out)
     if (!__atomic_load_n(&xchildren_count, __ATOMIC_ACQUIRE)) return;
     std::vector<HWND> v;
     pthread_mutex_lock(&win_lock);
-    if (xchildren) for (const xchild &c : *xchildren) if (c.parent == parent) v.push_back(c.child);
+    if (xchildren) {
+        for (const xchild &c : *xchildren) {
+            if (c.parent == parent) {
+                if (!tt::try_vec_grow(v, v.size() + 1)) break;
+                v.push_back(c.child);
+            }
+        }
+    }
     pthread_mutex_unlock(&win_lock);
-    for (HWND c : v) if (tt_xwin_owner(c, NULL)) out.push_back(c);
+    for (HWND c : v) {
+        if (tt_xwin_owner(c, NULL)) {
+            if (!tt::try_vec_grow(out, out.size() + 1)) break;
+            out.push_back(c);
+        }
+    }
 }
 /* GetWindowText / GetClassName of another process's window: the stored strings, as Windows reads them
  * without asking the window */
