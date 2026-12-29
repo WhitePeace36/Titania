@@ -21215,3 +21215,8 @@ src/ws2_32_sock.cpp                   ^test_p3_sm_logcap_env_1440\b
 src/process_env.cpp                   ^test_p3_sm_logcap_env_1440\b
 src/rtl_env.cpp                       ^test_p3_sm_logcap_env_1440\b
 tests/test_p3_sm_logcap_env_1440.c    ^test_p3_sm_logcap_env_1440\b
+
+# test_p3_cont16_dd_mfs_1440: H33-CONT-16 ddraw & mfsource live-object rwlocks + OOM pre-probes
+src/ddraw.cpp                         ^test_p3_cont16_dd_mfs_1440\b
+src/mfsource.cpp                      ^test_p3_cont16_dd_mfs_1440\b
+tests/test_p3_cont16_dd_mfs_1440.c    ^test_p3_cont16_dd_mfs_1440\b

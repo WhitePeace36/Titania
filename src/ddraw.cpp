@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "util/unwind_lock.h"
+#include "util/rwlock.h"
 #include "util/unwind_undo.h"
 #include "util/dib.h"
 #include "util/guest_probe.h"
@@ -1002,7 +1003,7 @@ struct Surface {
 };
 
 /* Direct live-instance registries + CAS try_addref() owning pins (no raw vptr checks). */
-static pthread_mutex_t g_dd_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t g_dd_live_lock = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_map<const void *, Surface *> &live_surfs()
 {
     static auto *m = new std::unordered_map<const void *, Surface *>();
@@ -1022,6 +1023,27 @@ static std::unordered_set<const void *> &live_clips()
 {
     static auto *s = new std::unordered_set<const void *>();
     return *s;
+}
+template <class C>
+static bool live_insert_bytes(const C &c, size_t add, size_t *out)
+{
+    size_t need = 0, next_sz = 0;
+    if (!tt::checked_mul(add, (size_t)64u, &need) || !tt::checked_add(c.size(), add, &next_sz))
+        return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t nb = std::max<size_t>(std::max<size_t>(c.bucket_count(), (size_t)16u), next_sz);
+        size_t rb = 0;
+        if (!tt::checked_mul(nb, 3u * sizeof(void *), &rb) || !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    *out = need;
+    return true;
+}
+template <class C>
+static bool live_can_insert(const C &c, size_t add = 1)
+{
+    size_t need = 0;
+    return live_insert_bytes(c, add, &need) && tt::try_alloc_probe(need);
 }
 static inline ULONG surf_release(Surface *s);
 static bool surf_try_addref(Surface *s)
@@ -1048,20 +1070,25 @@ struct SurfPin {
     Surface *operator->() const { return p; }
     explicit operator bool() const { return p != nullptr; }
 };
-static void surface_reg(Surface *s)
+static bool surface_reg(Surface *s)
 {
-    tt::ScopedLock l(g_dd_live_lock);
+    tt::ScopedWrLock l(g_dd_live_lock);
     auto &sm = live_surfs();
+    auto &tm = live_texs();
+    size_t sn = 0, tn = 0, total = 0;
+    if (!live_insert_bytes(sm, 7, &sn) || !live_insert_bytes(tm, 2, &tn) ||
+        !tt::checked_add(sn, tn, &total) || !tt::try_alloc_probe(total))
+        return false;
     for (int i = 0; i < 5; i++) sm[static_cast<const ISurf *>(&s->ifs[i])] = s;
     sm[static_cast<const ISurf *>(&s->ex_inner_ifs[0])] = s;
     sm[static_cast<const ISurf *>(&s->ex_inner_ifs[1])] = s;
-    auto &tm = live_texs();
     tm[static_cast<const ITex1 *>(&s->tex1)] = s;
     tm[static_cast<const ITex2 *>(&s->tex2)] = s;
+    return true;
 }
 static void surface_unreg(Surface *s)
 {
-    tt::ScopedLock l(g_dd_live_lock);
+    tt::ScopedWrLock l(g_dd_live_lock);
     auto &sm = live_surfs();
     for (int i = 0; i < 5; i++) sm.erase(static_cast<const ISurf *>(&s->ifs[i]));
     sm.erase(static_cast<const ISurf *>(&s->ex_inner_ifs[0]));
@@ -1076,7 +1103,7 @@ Surface::~Surface()
 }
 static Surface * WINAPI __attribute__((noinline)) to_surface_raw(void *p)
 {
-    tt::ScopedLock l(g_dd_live_lock);
+    tt::ScopedRdLock l(g_dd_live_lock);
     auto &m = live_surfs();
     auto it = m.find(p);
     if (it == m.end() || !surf_try_addref(it->second)) return nullptr;
@@ -1106,8 +1133,15 @@ struct Palette final : public IPal {
     PALETTEENTRY e[256] = {};
     unsigned version = next_pal_version();
     Palette() = default;
-    void publish() { tt::ScopedLock l(g_dd_live_lock); live_pals().insert(static_cast<const IPal *>(this)); }
-    void unpublish() { tt::ScopedLock l(g_dd_live_lock); live_pals().erase(static_cast<const IPal *>(this)); }
+    bool publish()
+    {
+        tt::ScopedWrLock l(g_dd_live_lock);
+        auto &s = live_pals();
+        if (!live_can_insert(s)) return false;
+        s.insert(static_cast<const IPal *>(this));
+        return true;
+    }
+    void unpublish() { tt::ScopedWrLock l(g_dd_live_lock); live_pals().erase(static_cast<const IPal *>(this)); }
     ~Palette() { unpublish(); }
     bool try_addref()
     {
@@ -1144,7 +1178,7 @@ struct PalPin {
 PalPin to_palette(void *p)
 {
     if (!p) return {};
-    tt::ScopedLock l(g_dd_live_lock);
+    tt::ScopedRdLock l(g_dd_live_lock);
     if (!live_pals().count(p)) return {};
     Palette *pal = static_cast<Palette *>(static_cast<IPal *>(p));
     return pal->try_addref() ? PalPin(pal) : PalPin{};
@@ -1158,8 +1192,15 @@ struct Clipper final : public IClip {
     std::vector<RECT> rects;
     bool has_list = false;
     Clipper() = default;
-    void publish() { tt::ScopedLock l(g_dd_live_lock); live_clips().insert(static_cast<const IClip *>(this)); }
-    void unpublish() { tt::ScopedLock l(g_dd_live_lock); live_clips().erase(static_cast<const IClip *>(this)); }
+    bool publish()
+    {
+        tt::ScopedWrLock l(g_dd_live_lock);
+        auto &s = live_clips();
+        if (!live_can_insert(s)) return false;
+        s.insert(static_cast<const IClip *>(this));
+        return true;
+    }
+    void unpublish() { tt::ScopedWrLock l(g_dd_live_lock); live_clips().erase(static_cast<const IClip *>(this)); }
     ~Clipper() { unpublish(); }
     bool try_addref()
     {
@@ -1200,13 +1241,13 @@ struct ClipPin {
 bool clipper_valid(const Clipper *c)
 {
     if (!c) return false;
-    tt::ScopedLock l(g_dd_live_lock);
+    tt::ScopedRdLock l(g_dd_live_lock);
     return live_clips().count(static_cast<const IClip *>(c)) != 0;
 }
 ClipPin to_clipper(void *p)
 {
     if (!p) return {};
-    tt::ScopedLock l(g_dd_live_lock);
+    tt::ScopedRdLock l(g_dd_live_lock);
     if (!live_clips().count(p)) return {};
     Clipper *cl = static_cast<Clipper *>(static_cast<IClip *>(p));
     return cl->try_addref() ? ClipPin(cl) : ClipPin{};
@@ -2925,9 +2966,14 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
             made[i]->attached_ver.push_back(0);
         }
     }
+    for (Surface *m : made) {
+        if (!surface_reg(m)) {
+            for (Surface *x : made) { x->attached.clear(); x->attached_ver.clear(); surface_free_one(x); }
+            return DDERR_OUTOFMEMORY;
+        }
+    }
     if (primary) { d->primary = root; d->gdi_surface = root; }
     if (ver == 4 || ver == 7) { root->dd_ref_ver = ver; dd_iface_addref(d, ver); }
-    for (Surface *m : made) surface_reg(m);
     *out = surf_iface(root, ver < 4 ? 1 : ver);
     return DD_OK;
 }
@@ -4463,7 +4509,7 @@ HRESULT texture_load(Surface *dst, Surface *src)
 SurfPin tex_surface(void *p)
 {
     if (!p) return {};
-    tt::ScopedLock l(g_dd_live_lock);
+    tt::ScopedRdLock l(g_dd_live_lock);
     auto &m = live_texs();
     auto it = m.find(p);
     if (it == m.end() || !surf_try_addref(it->second)) return {};
@@ -5844,7 +5890,7 @@ HRESULT Clipper::QueryInterface(const GUID &iid, void **out)
 }
 ULONG Clipper::AddRef()
 {
-    tt::ScopedLock l(g_dd_live_lock);
+    tt::ScopedRdLock l(g_dd_live_lock);
     if (!live_clips().count(static_cast<const IClip *>(this))) return 0;
     LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
     while (r > 0) {
@@ -5855,10 +5901,22 @@ ULONG Clipper::AddRef()
 }
 ULONG Clipper::Release()
 {
+    {
+        tt::ScopedRdLock l(g_dd_live_lock);
+        auto &clips = live_clips();
+        void *cur_vptr = nullptr;
+        if (!clips.count(static_cast<const IClip *>(this)) || !tt_peek_ptr(this, &cur_vptr) || cur_vptr != orig_vptr) return 0;
+        LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (r > 1) {
+            if (__atomic_compare_exchange_n(&refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return (ULONG)(r - 1);
+        }
+        if (r <= 0) return 0;
+    }
     LONG r = 0;
     bool should_delete = false;
     {
-        tt::ScopedLock l(g_dd_live_lock);
+        tt::ScopedWrLock l(g_dd_live_lock);
         auto &clips = live_clips();
         void *cur_vptr = nullptr;
         if (!clips.count(static_cast<const IClip *>(this)) || !tt_peek_ptr(this, &cur_vptr) || cur_vptr != orig_vptr) return 0;
@@ -6050,7 +6108,7 @@ template <class B> HRESULT DDImpl<B>::CreateClipper(DWORD flags, void **out, voi
     if (flags) return DDERR_INVALIDPARAMS;
     Clipper *c = clipper_new();
     if (!c) return DDERR_OUTOFMEMORY;
-    c->publish();
+    if (!c->publish()) { delete c; return DDERR_OUTOFMEMORY; }
     if (!tt_poke(out, (void *)static_cast<IClip *>(c))) {
         c->Release();
         return DDERR_INVALIDPARAMS;
@@ -6099,7 +6157,12 @@ template <class B> HRESULT DDImpl<B>::CreatePalette(DWORD flags, PALETTEENTRY *e
         p->flags = flags;
         p->count = count;
         memcpy(p->e, tmp, (size_t)count * sizeof tmp[0]);
-        p->publish();
+        if (!p->publish()) {
+            if (p->dd_ref_ver) dd_iface_release(d, p->dd_ref_ver);
+            dd_internal_release(d);
+            delete p;
+            return DDERR_OUTOFMEMORY;
+        }
     }
     if (!tt_poke(out, (void *)static_cast<IPal *>(p))) {
         palette_release(p);
@@ -6152,10 +6215,13 @@ template <class B> HRESULT DDImpl<B>::DuplicateSurface(void *sp, void **out)
         if ((s->desc.caps.dwCaps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX)) || s->client_mem) return DDERR_CANTDUPLICATE;
         n = surface_new(d, ver);
         if (!n) return DDERR_OUTOFMEMORY;
-        if (ver == 4 || ver == 7) { n->dd_ref_ver = ver; dd_iface_addref(d, ver); }
         n->desc = s->desc; n->fmt = s->fmt; n->st = s->st; s->st->refs++;
         n->desc.dwFlags &= ~(DDSD_CKSRCBLT | DDSD_CKDESTBLT);
-        surface_reg(n);
+        if (!surface_reg(n)) {
+            surface_free_one(n);
+            return DDERR_OUTOFMEMORY;
+        }
+        if (ver == 4 || ver == 7) { n->dd_ref_ver = ver; dd_iface_addref(d, ver); }
     }
     if (!tt_poke(out, surf_iface(n, sv))) {
         surf_iface_release(n, sv);
@@ -6875,7 +6941,7 @@ HRESULT WINAPI tt_DirectDrawCreateClipper(DWORD flags, void **out, void *outer)
     w32_load();
     Clipper *c = clipper_new();
     if (!c) return DDERR_OUTOFMEMORY;
-    c->publish();
+    if (!c->publish()) { delete c; return DDERR_OUTOFMEMORY; }
     *out = static_cast<IClip *>(c);
     return DD_OK;
 }
@@ -6966,7 +7032,7 @@ public:
             Clipper *c = clipper_new();
             if (!c) return E_OUTOFMEMORY;
             c->initialized = false;
-            c->publish();
+            if (!c->publish()) { delete c; return E_OUTOFMEMORY; }
             HRESULT hr = c->QueryInterface(*piid, out);
             c->Release();
             return hr;

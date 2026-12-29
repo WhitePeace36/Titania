@@ -30,6 +30,7 @@
 #include "util/unwind_undo.h"
 #include "util/stream_copy.h"
 #include "util/try_alloc.h"
+#include "util/rwlock.h"
 #include <algorithm>
 #include <deque>
 #include <new>
@@ -404,17 +405,32 @@ static WINAPI HRESULT tt_MFCreatePresentationDescriptor(DWORD n, IMFStreamDescri
 
 namespace {
 /* the result object of BeginRead/BeginWrite: the byte count */
-static pthread_mutex_t g_mfsrc_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t g_mfsrc_live_lock = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_set<void *> g_live_byte_counts;
 static std::unordered_set<void *> g_live_resolver_results;
-static pthread_mutex_t g_sbs_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t g_sbs_live_lock = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_set<const void *> g_live_stream_bs;
-static pthread_mutex_t g_bsi_live_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t g_bsi_live_lock = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_set<const void *> g_live_bs_istream;
+
+template <class C>
+static bool live_can_insert(const C &c)
+{
+    size_t need = 64u, next_sz = 0;
+    if (!tt::checked_add(c.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= c.bucket_count()) {
+        size_t nb = std::max<size_t>(c.bucket_count(), (size_t)16u);
+        size_t rb = 0;
+        if (!tt::checked_mul(nb, 3u * sizeof(void *), &rb) || !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 
 struct IByteCount : tt::IUnknown { ULONG n; };
 class ByteCount final : public tt::Com<ByteCount, IByteCount> {
     LONG live_refs_ = 1;
+    explicit ByteCount(ULONG c) { n = c; }
 public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -435,20 +451,29 @@ public:
     static ByteCount *try_acquire(tt::IUnknown *unk)
     {
         if (!unk) return nullptr;
-        tt::ScopedLock l(g_mfsrc_live_lock);
+        tt::ScopedRdLock l(g_mfsrc_live_lock);
         if (g_live_byte_counts.find(static_cast<void *>(unk)) == g_live_byte_counts.end()) return nullptr;
         auto *bc = static_cast<ByteCount *>(static_cast<IByteCount *>(unk));
         return bc->try_addref() ? bc : nullptr;
     }
-    explicit ByteCount(ULONG c)
+    static ByteCount *create(ULONG c)
     {
-        n = c;
-        tt::ScopedLock l(g_mfsrc_live_lock);
-        g_live_byte_counts.insert(static_cast<void *>(static_cast<IByteCount *>(this)));
+        ByteCount *bc = new (std::nothrow) ByteCount(c);
+        if (!bc) return nullptr;
+        bool ok = false;
+        {
+            tt::ScopedWrLock l(g_mfsrc_live_lock);
+            if (live_can_insert(g_live_byte_counts)) {
+                g_live_byte_counts.insert(static_cast<void *>(static_cast<IByteCount *>(bc)));
+                ok = true;
+            }
+        }
+        if (!ok) { delete bc; return nullptr; }
+        return bc;
     }
     ~ByteCount()
     {
-        tt::ScopedLock l(g_mfsrc_live_lock);
+        tt::ScopedWrLock l(g_mfsrc_live_lock);
         g_live_byte_counts.erase(static_cast<void *>(static_cast<IByteCount *>(this)));
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_TtByteCount }); }
@@ -527,7 +552,7 @@ class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
     tt_mf_ifaces::ByteStreamExtState *ext_ = nullptr;
     HRESULT complete(HRESULT hr, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state)
     {
-        ByteCount *c = new (std::nothrow) ByteCount(n);
+        ByteCount *c = ByteCount::create(n);
         if (!c) return E_OUTOFMEMORY;
         IMFAsyncResult_ *r = nullptr;
         HRESULT cr = tt_mf_create_async_result(c, cb, state, &r);
@@ -770,7 +795,7 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
     tt_mf_ifaces::ByteStreamExtState *ext_ = nullptr;
     HRESULT complete(HRESULT hr, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state)
     {
-        ByteCount *c = new (std::nothrow) ByteCount(n);
+        ByteCount *c = ByteCount::create(n);
         if (!c) return E_OUTOFMEMORY;
         IMFAsyncResult_ *r = nullptr;
         HRESULT cr = tt_mf_create_async_result(c, cb, state, &r);
@@ -804,12 +829,8 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
         j->self->Release();
         delete j;
     }
+    explicit StreamByteStream(IStream_ *s) : s_(s) {}
 public:
-    explicit StreamByteStream(IStream_ *s) : s_(s)
-    {
-        tt::ScopedLock l(g_sbs_live_lock);
-        g_live_stream_bs.insert(static_cast<const IMFByteStream_ *>(this));
-    }
     static StreamByteStream *create(IStream_ *s)
     {
         tt::CallRefs refs;
@@ -818,6 +839,19 @@ public:
         { tt::AppCall app; s->Seek(0, 0, nullptr); }
         StreamByteStream *obj = new (std::nothrow) StreamByteStream(s);
         if (!obj) return nullptr;
+        bool ok = false;
+        {
+            tt::ScopedWrLock l(g_sbs_live_lock);
+            if (live_can_insert(g_live_stream_bs)) {
+                g_live_stream_bs.insert(static_cast<const IMFByteStream_ *>(obj));
+                ok = true;
+            }
+        }
+        if (!ok) {
+            refs.give(s);
+            delete obj;
+            return nullptr;
+        }
         refs.give(s);
         return obj;
     }
@@ -825,12 +859,12 @@ public:
     static void *data_of(IMFByteStream_ *bs)
     {
         if (!bs) return nullptr;
-        tt::ScopedLock l(g_sbs_live_lock);
+        tt::ScopedRdLock l(g_sbs_live_lock);
         return g_live_stream_bs.count(bs) ? (void *)static_cast<StreamByteStream *>(bs)->s_ : (void *)bs;
     }
     ~StreamByteStream()
     {
-        { tt::ScopedLock l(g_sbs_live_lock); g_live_stream_bs.erase(static_cast<const IMFByteStream_ *>(this)); }
+        { tt::ScopedWrLock l(g_sbs_live_lock); g_live_stream_bs.erase(static_cast<const IMFByteStream_ *>(this)); }
         { tt::AppCall app; s_->Release(); }
         tt_mf_ifaces::delete_bytestream_ext_state(ext_);
         pthread_mutex_destroy(&io_);
@@ -1124,12 +1158,8 @@ constexpr HRESULT STG_E_INVALIDFUNCTION_ = (HRESULT)0x80030001, STG_E_INVALIDPOI
  * on success, the byte stream's errors come back as they are */
 class ByteStreamIStream final : public tt::Com<ByteStreamIStream, IStream_> {
     IMFByteStream_ *bs_;
+    explicit ByteStreamIStream(IMFByteStream_ *bs) : bs_(bs) {}
 public:
-    explicit ByteStreamIStream(IMFByteStream_ *bs) : bs_(bs)
-    {
-        tt::ScopedLock l(g_bsi_live_lock);
-        g_live_bs_istream.insert(static_cast<const IStream_ *>(this));
-    }
     static ByteStreamIStream *create(IMFByteStream_ *bs)
     {
         tt::CallRefs refs;
@@ -1137,12 +1167,25 @@ public:
         refs.hold(bs, [](void *p) { tt::com_release_safe(static_cast<IMFByteStream_ *>(p)); });
         ByteStreamIStream *s = new (std::nothrow) ByteStreamIStream(bs);
         if (!s) return nullptr;
+        bool ok = false;
+        {
+            tt::ScopedWrLock l(g_bsi_live_lock);
+            if (live_can_insert(g_live_bs_istream)) {
+                g_live_bs_istream.insert(static_cast<const IStream_ *>(s));
+                ok = true;
+            }
+        }
+        if (!ok) {
+            refs.give(bs);
+            delete s;
+            return nullptr;
+        }
         refs.give(bs);
         return s;
     }
     ~ByteStreamIStream()
     {
-        { tt::ScopedLock l(g_bsi_live_lock); g_live_bs_istream.erase(static_cast<const IStream_ *>(this)); }
+        { tt::ScopedWrLock l(g_bsi_live_lock); g_live_bs_istream.erase(static_cast<const IStream_ *>(this)); }
         tt::AppCall app;
         bs_->Release();
     }
@@ -1217,7 +1260,7 @@ public:
         void *to_data = (void *)dst;
         bool is_live_bsi = false;
         {
-            tt::ScopedLock l(g_bsi_live_lock);
+            tt::ScopedRdLock l(g_bsi_live_lock);
             if (g_live_bs_istream.count(dst)) {
                 is_live_bsi = true;
                 IMFByteStream_ *to_bs = static_cast<ByteStreamIStream *>(dst)->bs_;
@@ -3206,7 +3249,7 @@ public:
     static ResolverResult *try_acquire(tt::IUnknown *unk)
     {
         if (!unk) return nullptr;
-        tt::ScopedLock l(g_mfsrc_live_lock);
+        tt::ScopedRdLock l(g_mfsrc_live_lock);
         if (g_live_resolver_results.find(static_cast<void *>(unk)) == g_live_resolver_results.end()) return nullptr;
         auto *rr = static_cast<ResolverResult *>(static_cast<IResolverResult *>(unk));
         return rr->try_addref() ? rr : nullptr;
@@ -3234,16 +3277,31 @@ public:
         cancelled = true;
         if (active_http_) tt_http_cancel(active_http_);
     }
+private:
     ResolverResult()
     {
         type = OBJ_INVALID; object = nullptr; cancelled = false;
-        tt::ScopedLock l(g_mfsrc_live_lock);
-        g_live_resolver_results.insert(static_cast<void *>(static_cast<IResolverResult *>(this)));
+    }
+public:
+    static ResolverResult *create()
+    {
+        ResolverResult *rr = new (std::nothrow) ResolverResult();
+        if (!rr) return nullptr;
+        bool ok = false;
+        {
+            tt::ScopedWrLock l(g_mfsrc_live_lock);
+            if (live_can_insert(g_live_resolver_results)) {
+                g_live_resolver_results.insert(static_cast<void *>(static_cast<IResolverResult *>(rr)));
+                ok = true;
+            }
+        }
+        if (!ok) { delete rr; return nullptr; }
+        return rr;
     }
     ~ResolverResult()
     {
         {
-            tt::ScopedLock l(g_mfsrc_live_lock);
+            tt::ScopedWrLock l(g_mfsrc_live_lock);
             g_live_resolver_results.erase(static_cast<void *>(static_cast<IResolverResult *>(this)));
         }
         if (object) { tt::AppCall app; object->Release(); }
@@ -3612,7 +3670,7 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
         if (props && !tt_probe_com_iface(props, 3, true)) return E_INVALIDARG;
         if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
         tt::CallRefs refs;
-        ResolverResult *res = new (std::nothrow) ResolverResult;
+        ResolverResult *res = ResolverResult::create();
         if (!res) return E_OUTOFMEMORY;
         refs.hold(res);
         WCHAR *copy = nullptr;
