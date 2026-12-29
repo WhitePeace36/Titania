@@ -12,6 +12,7 @@
 #include "titania.h"
 #include "istream.h"
 #include "util/try_alloc.h"
+#include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
 #include "util/dir_rm.h"
@@ -19,9 +20,12 @@
 #include "util/fd_sync.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/keep_errno.h"
+#include "util/live_com.h"
 #include "util/pe_view.h"
 #include "util/reg_list.h"
 #include "util/str_conv.h"
+#include "util/stream_copy.h"
 #include "util/unwind_undo.h"
 #include "com.h"
 #include <openssl/evp.h>
@@ -2670,7 +2674,8 @@ static bool read_heap_str(const uint8_t *buf, size_t sz, uint32_t heap_off, uint
     const char *p = (const char *)(buf + heap_off + idx);
     size_t len = strnlen(p, max_len);
     if (len == max_len) return false;
-    out.assign(p, len);
+    if (!tt::try_str_reset_resize(out, len)) return false;
+    if (len) memcpy(&out[0], p, len);
     return true;
 }
 
@@ -2687,10 +2692,10 @@ static bool rva_to_file_off64(const uint8_t *secs, uint16_t nsec, uint32_t size_
         uint32_t va = rd_u32(s + 12);
         uint32_t raw_sz = rd_u32(s + 16);
         uint32_t raw_off = rd_u32(s + 20);
-        uint32_t span = vsz ? std::min(vsz, raw_sz) : raw_sz;
+        uint32_t span = vsz > raw_sz ? vsz : raw_sz;
         if (rva < va || rva - va >= span) continue;
         uint32_t delta = rva - va;
-        if (delta > raw_sz || need > raw_sz - delta) return false;
+        if (delta >= raw_sz || need > raw_sz - delta) return false;
         uint64_t off = (uint64_t)raw_off + delta;
         if (off > fsz || need > fsz - off) return false;
         out_off = off;
@@ -2929,10 +2934,9 @@ static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
 
 static HRESULT parse_clr_assembly_file(const std::string &unix_path, ParsedAssemblyMeta &meta)
 {
-    int fd = open_eintr(unix_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    tt::KeepErrno ke;
+    int fd = tt_open_regular_ro(unix_path.c_str());
     if (fd < 0) return HR_FILE_NOT_FOUND;
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return HR_FILE_NOT_FOUND; }
     HRESULT hr = parse_clr_assembly_fd(fd, meta);
     close(fd);
     return hr;
@@ -3300,7 +3304,7 @@ static WINAPI HRESULT tt_CreateAssemblyEnum(IAssemblyEnum_ **pEnum, tt::IUnknown
 
 /* ------------------------------------------------------------------ IAssemblyCacheItem & IAssemblyCache */
 
-class FusionStagingStream final : public tt::Com<FusionStagingStream, IStream_> {
+class FusionStagingStream final : public tt::LiveCom<FusionStagingStream, IStream_> {
     struct FdBox {
         std::atomic<LONG> refs{1};
         int fd = -1;
@@ -3336,8 +3340,9 @@ public:
     }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
-        if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
-        if (pcbRead) *pcbRead = 0;
+        tt::KeepErrno ke;
+        ULONG zero = 0;
+        if (pcbRead && !tt_probe_poke_copy(pcbRead, &zero, sizeof zero)) return E_POINTER;
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
         if (!cb) return S_OK;
         size_t cap = cb < 65536u ? (size_t)cb : 65536u;
@@ -3357,19 +3362,20 @@ public:
                 pos_ += (uint64_t)r;
             }
             if (r == 0) break;
-            if (!tt_poke_copy((uint8_t *)pv + total, chunk, (size_t)r)) { hr = E_POINTER; break; }
+            if (!tt_probe_poke_copy((uint8_t *)pv + total, chunk, (size_t)r)) { hr = E_POINTER; break; }
             total += (ULONG)r;
             if ((size_t)r < want) break;
         }
         free(chunk);
         if (hr_failed(hr)) return hr;
-        if (pcbRead) *pcbRead = total;
+        if (pcbRead && !tt_probe_poke_copy(pcbRead, &total, sizeof total)) return E_POINTER;
         return total < cb ? S_FALSE : S_OK;
     }
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
     {
-        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof *pcbWritten)) return E_POINTER;
-        if (pcbWritten) *pcbWritten = 0;
+        tt::KeepErrno ke;
+        ULONG zero = 0;
+        if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &zero, sizeof zero)) return E_POINTER;
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
         if (!cb) return S_OK;
         size_t cap = cb < 65536u ? (size_t)cb : 65536u;
@@ -3379,7 +3385,7 @@ public:
         HRESULT hr = S_OK;
         while (total < cb) {
             size_t want = (size_t)(cb - total) < cap ? (size_t)(cb - total) : cap;
-            if (!tt_peek_copy(chunk, (const uint8_t *)pv + total, want)) { hr = E_POINTER; break; }
+            if (!tt_probe_peek_copy(chunk, (const uint8_t *)pv + total, want)) { hr = E_POINTER; break; }
             {
                 tt::ScopedLock l(lock_);
                 if (!box_ || box_->fd < 0) { hr = E_FAIL; break; }
@@ -3398,11 +3404,12 @@ public:
         }
         free(chunk);
         if (hr_failed(hr)) return hr;
-        if (pcbWritten) *pcbWritten = total;
+        if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &total, sizeof total)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newpos) override
     {
+        tt::KeepErrno ke;
         if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) return E_POINTER;
         if (origin > 2) return (HRESULT)0x80030001; /* STG_E_INVALIDFUNCTION */
         uint64_t np = 0;
@@ -3421,11 +3428,12 @@ public:
             pos_ = (uint64_t)res;
             np = pos_;
         }
-        if (newpos) memcpy(newpos, &np, sizeof np);
+        if (newpos && !tt_probe_poke_copy(newpos, &np, sizeof np)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetSize(uint64_t sz) override
     {
+        tt::KeepErrno ke;
         if (sz > (uint64_t)INT64_MAX) return E_INVALIDARG;
         tt::ScopedLock l(lock_);
         if (!box_ || box_->fd < 0) return E_FAIL;
@@ -3438,29 +3446,47 @@ public:
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof *pcbWritten)) return E_POINTER;
         if (!dst || !tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         uint64_t tr = 0, tw = 0;
         HRESULT hr = S_OK;
         if (cb > 0) {
-            size_t cap = cb < 65536u ? (size_t)cb : 65536u;
-            uint8_t *buf = (uint8_t *)tt_heap_alloc(cap, false);
-            if (!buf) return E_OUTOFMEMORY;
-            tt::UnwindUndo buf_u(buf, tt_heap_free, false);
-            while (tr < cb) {
-                ULONG want = (ULONG)((cb - tr) < cap ? (cb - tr) : cap);
-                ULONG got = 0;
-                hr = Read(buf, want, &got);
-                if (hr_failed(hr) || !got) break;
-                tr += got;
-                ULONG wr = 0;
-                { tt::AppCall app; hr = dst->Write(buf, got, &wr); }
-                tw += wr;
-                if (hr_failed(hr)) break;
+            tt::ComPtr<FusionStagingStream> peer;
+            bool same = (dst == static_cast<IStream_ *>(this));
+            if (!same) {
+                peer = FusionStagingStream::acquire(dst);
+                if (peer) {
+                    tt::ScopedLock l(lock_);
+                    same = (peer->box_ && peer->box_ == box_);
+                }
             }
-            buf_u.end();
-            tt_heap_free(buf);
+            if (same) {
+                size_t cap = cb < 65536u ? (size_t)cb : 65536u;
+                if (!tt::try_alloc_probe(cap)) return E_OUTOFMEMORY;
+                hr = tt_copy_in_stream<IStream_>(this, dst, cb, &tr, &tw);
+            } else {
+                size_t cap = cb < 65536u ? (size_t)cb : 65536u;
+                uint8_t *buf = (uint8_t *)tt_heap_alloc(cap, false);
+                if (!buf) return E_OUTOFMEMORY;
+                tt::UnwindUndo buf_u(buf, tt_heap_free, false);
+                while (tr < cb) {
+                    ULONG want = (ULONG)((cb - tr) < cap ? (cb - tr) : cap);
+                    ULONG got = 0;
+                    hr = Read(buf, want, &got);
+                    if (hr_failed(hr) || !got) break;
+                    tr += got;
+                    ULONG wr = 0;
+                    { tt::AppCall app; hr = dst->Write(buf, got, &wr); }
+                    tw += wr;
+                    if (hr_failed(hr)) break;
+                }
+                buf_u.end();
+                tt_heap_free(buf);
+            }
         }
-        if (pcbRead) memcpy(pcbRead, &tr, sizeof tr);
-        if (pcbWritten) memcpy(pcbWritten, &tw, sizeof tw);
+        if (pcbRead && !tt_probe_poke_copy(pcbRead, &tr, sizeof tr)) return E_POINTER;
+        if (pcbWritten && !tt_probe_poke_copy(pcbWritten, &tw, sizeof tw)) return E_POINTER;
         return hr_failed(hr) ? hr : S_OK;
     }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
@@ -3469,6 +3495,7 @@ public:
     HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return (HRESULT)0x80030001; }
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override
     {
+        tt::KeepErrno ke;
         if (!st || !tt_mem_writable(st, sizeof *st)) return E_POINTER;
         STATSTG_ tmp = {};
         tmp.type = 2; /* STGTY_STREAM */
@@ -3479,13 +3506,12 @@ public:
             if (fstat(box_->fd, &sb) != 0) return E_FAIL;
             tmp.cbSize = (uint64_t)sb.st_size;
         }
-        memcpy(st, &tmp, sizeof tmp);
-        return S_OK;
+        return tt_probe_poke_copy(st, &tmp, sizeof tmp) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Clone(IStream_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        IStream_ *z = nullptr;
+        if (!out || !tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
         FdBox *b = nullptr;
         uint64_t p = 0;
         {
@@ -3497,7 +3523,9 @@ public:
         if (!b) return E_FAIL;
         auto *c = new (std::nothrow) FusionStagingStream(b, p);
         if (!c) { b->drop(); return E_OUTOFMEMORY; }
-        *out = c;
+        c->publish();
+        IStream_ *res = static_cast<IStream_ *>(c);
+        if (!tt_probe_poke_copy(out, &res, sizeof res)) { c->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -3604,8 +3632,9 @@ public:
             else close(fd);
             return E_OUTOFMEMORY;
         }
+        stm->publish();
         IStream_ *out_s = static_cast<IStream_ *>(stm);
-        if (!tt_poke_copy(ppIStream, &out_s, sizeof out_s)) {
+        if (!tt_probe_poke_copy(ppIStream, &out_s, sizeof out_s)) {
             stm->Release();
             return E_POINTER;
         }
@@ -4001,10 +4030,13 @@ public:
         char *unix_src = tt_win_to_unix(win_src.c_str());
         if (!unix_src) return HR_FILE_NOT_FOUND;
 
-        int main_src_fd = open_eintr(unix_src, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        int main_src_fd;
         struct stat main_src_st{};
-        if (main_src_fd < 0 || fstat(main_src_fd, &main_src_st) != 0 || !S_ISREG(main_src_st.st_mode)) {
-            if (main_src_fd >= 0) close(main_src_fd);
+        {
+            tt::KeepErrno ke;
+            main_src_fd = tt_open_regular_ro(unix_src, &main_src_st);
+        }
+        if (main_src_fd < 0) {
             free(unix_src);
             return HR_FILE_NOT_FOUND;
         }

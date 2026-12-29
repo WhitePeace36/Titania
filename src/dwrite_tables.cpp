@@ -954,10 +954,42 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
     {
         int attrs = DWRITE_PAINT_ATTRIBUTES_NONE_;
         constexpr int ALL_ATTRS = (int)DWRITE_PAINT_ATTRIBUTES_USES_PALETTE_ | (int)DWRITE_PAINT_ATTRIBUTES_USES_TEXT_COLOR_;
-        std::vector<uint32_t> work, visited;
-        if (!tt::try_vec_grow(work, 1) || !tt::try_vec_grow(visited, 1)) return attrs;
+        constexpr uint32_t kEmpty = UINT32_MAX;
+        if (root_off == kEmpty) return attrs;
+        std::vector<uint32_t> work, vis_tbl;
+        if (!tt::try_vec_grow(work, 1) || !tt::try_vec_grow(vis_tbl, 16u)) return attrs;
+        vis_tbl.assign(16u, kEmpty);
+        size_t vis_used = 0;
+        auto vis_add = [&](uint32_t key) -> int {
+            size_t mask = vis_tbl.size() - 1u;
+            size_t idx = (size_t)((key * 0x9E3779B1u) ^ (key >> 16)) & mask;
+            while (vis_tbl[idx] != kEmpty) {
+                if (vis_tbl[idx] == key) return 0;
+                idx = (idx + 1u) & mask;
+            }
+            if (vis_used >= vis_tbl.size() - (vis_tbl.size() >> 2)) {
+                size_t ncap = vis_tbl.size() * 2u;
+                if (ncap <= vis_tbl.size()) return -1;
+                std::vector<uint32_t> next;
+                if (!tt::try_vec_grow(next, ncap)) return -1;
+                next.assign(ncap, kEmpty);
+                mask = ncap - 1u;
+                for (uint32_t k : vis_tbl) {
+                    if (k == kEmpty) continue;
+                    size_t ni = (size_t)((k * 0x9E3779B1u) ^ (k >> 16)) & mask;
+                    while (next[ni] != kEmpty) ni = (ni + 1u) & mask;
+                    next[ni] = k;
+                }
+                vis_tbl.swap(next);
+                idx = (size_t)((key * 0x9E3779B1u) ^ (key >> 16)) & mask;
+                while (vis_tbl[idx] != kEmpty) idx = (idx + 1u) & mask;
+            }
+            vis_tbl[idx] = key;
+            vis_used++;
+            return 1;
+        };
+        vis_add(root_off);
         work.push_back(root_off);
-        visited.push_back(root_off);
         while (!work.empty() && attrs != ALL_ATTRS) {
             uint32_t off = work.back();
             work.pop_back();
@@ -966,12 +998,11 @@ struct PaintReader final : tt::Com<PaintReader, IDWritePaintReader> {
             if (!decode_v1_paint(off, fr, &tmp, &attrs)) continue;
             for (uint32_t i = 0; i < fr.child_count; i++) {
                 uint32_t coff = 0;
-                if (!child_offset_of(fr, i, &coff)) continue;
-                auto it = std::lower_bound(visited.begin(), visited.end(), coff);
-                if (it != visited.end() && *it == coff) continue;
-                size_t pos = (size_t)(it - visited.begin());
-                if (!tt::try_vec_grow(visited, visited.size() + 1) || !tt::try_vec_grow(work, work.size() + 1)) return attrs;
-                visited.insert(visited.begin() + pos, coff);
+                if (!child_offset_of(fr, i, &coff) || coff == kEmpty) continue;
+                int ins = vis_add(coff);
+                if (ins < 0) return attrs;
+                if (ins == 0) continue;
+                if (!tt::try_vec_grow(work, work.size() + 1)) return attrs;
                 work.push_back(coff);
             }
         }

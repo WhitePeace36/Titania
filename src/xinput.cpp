@@ -40,6 +40,7 @@
 #include "util/steam_input_filter.h"
 #include "util/try_shared.h"
 #include "util/io_threads.h"
+#include "util/keep_errno.h"
 extern bool tt_process_only_exiter(void);
 #include <linux/input.h>
 #include <sys/inotify.h>
@@ -624,6 +625,14 @@ void send_rumble_locked(Pad &p, WORD strong, WORD weak, RumbleJobs &jobs)
     jobs.push_back({ &p, p.fd, p.ff_id, strong, weak, (strong || weak) && take_full_gain(p) });
 }
 /* execute staged rumble ioctl/write outside xi.lock so slow Bluetooth/HID drivers never stall input */
+void wake_signal(int fd)
+{
+    if (fd < 0) return;
+    tt::KeepErrno ke;
+    uint64_t one = 1;
+    ssize_t w;
+    do { w = write(fd, &one, sizeof one); } while (w < 0 && errno == EINTR);
+}
 void run_one_rumble_job(const RumbleJob &j)
 {
     int new_id = j.ff_id;
@@ -667,7 +676,7 @@ void run_one_rumble_job(const RumbleJob &j)
     Pad *dead = (!--p->ff_pins && p->closed) ? p : nullptr;
     pthread_mutex_unlock(&xi.lock);
     if (dead) free_pad(dead);
-    if (wake_fd >= 0) { uint64_t one = 1; (void)!write(wake_fd, &one, 8); }
+    wake_signal(wake_fd);
 }
 void run_rumble_jobs(const RumbleJobs &jobs)
 {
@@ -718,15 +727,13 @@ void rumble_locked(Pad &p, RumbleJobs &jobs)
     WORD strong = on ? p.vib.wLeftMotorSpeed : 0, weak = on ? p.vib.wRightMotorSpeed : 0;
     if (xi.overlay_unwatched && (p.vib.wLeftMotorSpeed || p.vib.wRightMotorSpeed)) {
         xi.overlay_unwatched = false;
-        uint64_t one = 1;
-        (void)!write(xi.wake, &one, 8);
+        wake_signal(xi.wake);
     }
     if (!p.ff_busy && p.ff_sent && strong == p.ff_s && weak == p.ff_w) { p.ff_pend = false; return; }
     if (p.ff_busy || (p.ff_sent && now_ms() - p.ff_sent_at < RUMBLE_MIN_MS) || (p.ff && !p.synthetic && xi.wake >= 0)) {
         bool kick = !p.ff_pend && !p.ff_busy;
         p.ff_pend = true; p.ff_ps = strong; p.ff_pw = weak;
-        uint64_t one = 1;
-        if (kick && xi.wake >= 0) (void)!write(xi.wake, &one, 8);
+        if (kick) wake_signal(xi.wake);
         return;
     }
     send_rumble_locked(p, strong, weak, jobs);
@@ -943,7 +950,7 @@ void publish_filter_meta_locked()   /* xi.lock held */
     if (f != xi.filter_watch_file) {
         xi.filter_watch_file = std::move(f);
         xi.filter_watch_gen++;
-        if (xi.wake >= 0) { uint64_t one = 1; (void)!write(xi.wake, &one, 8); }
+        wake_signal(xi.wake);
     }
 }
 void apply_filter_locked(const tt_si_policy &pol, std::shared_ptr<const tt_si_source> src, RumbleJobs &rjobs)   /* xi.lock held */
@@ -1777,7 +1784,7 @@ bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out)
         if (!p->bat_dir.empty() && !p->bat_req) { p->bat_req = true; pre_kick = true; }
         if (pre_kick || wake_fd >= 0) {
             pthread_mutex_unlock(&xi.lock);
-            if (wake_fd >= 0) { uint64_t one = 1; (void)!write(wake_fd, &one, 8); }
+            wake_signal(wake_fd);
             if (pre_kick) bat_kick();
             pthread_mutex_lock(&xi.lock);
             p = by_id_locked(id);

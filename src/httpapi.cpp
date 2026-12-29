@@ -22,6 +22,7 @@
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/keep_errno.h"
 #include "util/named_object.h"
 #include "util/nosuspend.h"
 #include "util/peek_len.h"
@@ -1385,6 +1386,7 @@ void destroy_conn_locked(HttpConn *conn, std::vector<AsyncDone> &done);
 
 void drain_eventfd(int fd)
 {
+    tt::KeepErrno ke;
     uint64_t tmp;
     for (;;) {
         ssize_t r = read(fd, &tmp, sizeof tmp);
@@ -1634,8 +1636,10 @@ void complete_op_locked(PendingOp *op, ULONG win_err, DWORD nt_status, ULONG byt
             op->sync_bytes = bytes;
             op->sync_done = true;
             if (op->sync_efd >= 0) {
+                tt::KeepErrno ke;
                 uint64_t one = 1;
-                (void)!write(op->sync_efd, &one, sizeof one);
+                ssize_t w;
+                do { w = write(op->sync_efd, &one, sizeof one); } while (w < 0 && errno == EINTR);
             }
             if (op->sync_use_cv) pthread_cond_signal(&op->sync_cv);
         }
@@ -1684,8 +1688,7 @@ ULONG wait_sync_op_unlock(PendingOp *op, tt::UnwindUndo &undo, tt::ScopedLock &l
                 int pr = sio.poll(&pf, 1, -1);
                 int se = errno;
                 if (pr > 0 && (pf.revents & POLLIN)) {
-                    uint64_t sink = 0;
-                    (void)!read(efd, &sink, sizeof sink);
+                    drain_eventfd(efd);
                 }
                 rlk.emplace(g_mu);
                 if (!op->sync_done && pr < 0 && se == ECANCELED) {

@@ -21411,3 +21411,8 @@ src/dshow_render.cpp                  ^test_h37_p1_dshow_dmus_1440\b
 src/dmusic.cpp                        ^test_h37_p1_dshow_dmus_1440\b
 src/wayland_surface.cpp               ^test_h37_p1_dshow_dmus_1440\b
 tests/test_h37_p1_dshow_dmus_1440.c   ^test_h37_p1_dshow_dmus_1440\b
+src/fusion.cpp                        ^test_h35_p1_fusion_http_1440\b
+src/httpapi.cpp                       ^test_h35_p1_fusion_http_1440\b
+src/xinput.cpp                        ^test_h35_p1_fusion_http_1440\b
+src/dwrite_tables.cpp                 ^test_h35_p1_fusion_http_1440\b
+tests/test_h35_p1_fusion_http_1440.c  ^test_h35_p1_fusion_http_1440\b
