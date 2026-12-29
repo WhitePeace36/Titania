@@ -422,6 +422,12 @@ struct MedBox {
     }
 };
 
+template <typename T>
+static inline bool probe_poke_val(T *dst, T val)
+{
+    return tt_probe_poke_copy(dst, &val, sizeof(val));
+}
+
 /* ================================================================== ClassMoniker */
 
 static HRESULT moniker_parse_display_name(IMoniker *self, IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out)
@@ -465,12 +471,21 @@ class ClassMoniker final : public IMoniker, public IROTData {
         HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD, void *, DWORD) override { return owner_->Save(pstm, FALSE); }
         HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-            *out = nullptr;
+            if (!out || !probe_poke_val(out, (void *)nullptr)) return E_POINTER;
             const GUID *piid = tt_refiid_ptr(iid);
-            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+            GUID local_iid{};
+            if (!piid || !tt_probe_peek_copy(&local_iid, piid, sizeof local_iid)) return E_POINTER;
+            ComSelfPin pin(static_cast<IMoniker *>(owner_));
             HRESULT hr = owner_->Load(pstm);
-            return hr < 0 ? hr : owner_->QueryInterface(*piid, out);
+            if (hr < 0) return hr;
+            void *res = nullptr;
+            hr = owner_->QueryInterface(local_iid, &res);
+            if (hr < 0) return hr;
+            if (!probe_poke_val(out, res)) {
+                if (res) static_cast<tt::IUnknown *>(res)->Release();
+                return E_POINTER;
+            }
+            return S_OK;
         }
         HRESULT WINAPI ReleaseMarshalData(void *) override { return S_OK; }
         HRESULT WINAPI DisconnectObject(DWORD) override { return S_OK; }
@@ -771,12 +786,6 @@ public:
     }
 };
 
-template <typename T>
-static inline bool probe_poke_val(T *dst, T val)
-{
-    return tt_probe_poke_copy(dst, &val, sizeof(val));
-}
-
 /* ================================================================== ObjrefMoniker */
 
 class ObjrefMoniker final : public IMoniker {
@@ -798,28 +807,49 @@ class ObjrefMoniker final : public IMoniker {
         {
             if (!size) return E_INVALIDARG;
             if (!tt_mem_writable(size, sizeof *size)) return E_POINTER;
-            if (!owner_->obj_) return E_INVALIDARG;
+            ComSelfPin pin(owner_);
+            tt::IUnknown *u = owner_->obj_;
+            if (!u || !tt::com_addref_safe(u)) return E_INVALIDARG;
+            tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             ULONG s = 256;
             HRESULT hr = api<HRESULT (WINAPI *)(ULONG *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoGetMarshalSizeMax")(
-                &s, &IID_IUnknown_e, owner_->obj_, dest, nullptr, flags);
+                &s, &IID_IUnknown_e, u, dest, nullptr, flags);
+            u_undo.end();
+            tt::com_release_safe(u);
             if (hr < 0) return hr;
-            *size = s;
-            return S_OK;
+            return probe_poke_val(size, (DWORD)s) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD dest, void *, DWORD flags) override
         {
-            if (!pstm || !owner_->obj_) return E_INVALIDARG;
-            return api<HRESULT (WINAPI *)(IStream *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoMarshalInterface")(
-                (IStream *)pstm, &IID_IUnknown_e, owner_->obj_, dest, nullptr, flags);
+            if (!pstm || !tt_probe_com_iface(pstm, 5, true)) return E_INVALIDARG;
+            ComSelfPin pin(owner_);
+            tt::IUnknown *u = owner_->obj_;
+            if (!u || !tt::com_addref_safe(u)) return E_INVALIDARG;
+            tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            HRESULT hr = api<HRESULT (WINAPI *)(IStream *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoMarshalInterface")(
+                (IStream *)pstm, &IID_IUnknown_e, u, dest, nullptr, flags);
+            u_undo.end();
+            tt::com_release_safe(u);
+            return hr;
         }
         HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
         {
             if (!out) return E_INVALIDARG;
-            if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
-            *out = nullptr;
+            if (!probe_poke_val(out, (void *)nullptr)) return E_POINTER;
+            const GUID *piid = tt_refiid_ptr(iid);
+            GUID local_iid{};
+            if (!piid || !tt_probe_peek_copy(&local_iid, piid, sizeof local_iid)) return E_POINTER;
+            ComSelfPin pin(owner_);
             HRESULT hr = owner_->Load(pstm);
             if (hr < 0) return hr;
-            return owner_->QueryInterface(iid, out);
+            void *res = nullptr;
+            hr = owner_->QueryInterface(local_iid, &res);
+            if (hr < 0) return hr;
+            if (!probe_poke_val(out, res)) {
+                if (res) static_cast<tt::IUnknown *>(res)->Release();
+                return E_POINTER;
+            }
+            return S_OK;
         }
         HRESULT WINAPI ReleaseMarshalData(void *pstm) override
         {
@@ -938,12 +968,18 @@ public:
     HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override
     {
         if (!sz || !tt_mem_writable(sz, sizeof(*sz))) return E_POINTER;
+        ComSelfPin pin(this);
         ULONG s = 256;
-        if (obj_ && tt_probe_com_iface(obj_, 3, true))
+        tt::IUnknown *u = obj_;
+        if (u && tt::com_addref_safe(u)) {
+            tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             api<HRESULT (WINAPI *)(ULONG *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoGetMarshalSizeMax")(
-                &s, &IID_IUnknown_e, obj_, 0, nullptr, 0);
-        *sz = s;
-        return S_OK;
+                &s, &IID_IUnknown_e, u, 0, nullptr, 0);
+            u_undo.end();
+            tt::com_release_safe(u);
+        }
+        ULONGLONG out_sz = s;
+        return probe_poke_val(sz, out_sz) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI BindToObject(IBindCtx *, IMoniker *, const GUID &iid, void **out) override
     {
@@ -1189,10 +1225,14 @@ public:
 
 class FormatEtcEnum final : public IEnumFORMATETC_ {
     LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<FORMATETC_> items_;
     size_t pos_ = 0;
 public:
-    explicit FormatEtcEnum(std::vector<FORMATETC_> items, size_t pos = 0) : items_(std::move(items)), pos_(pos) {}
+    explicit FormatEtcEnum(std::vector<FORMATETC_> items, size_t pos = 0) : items_(std::move(items)), pos_(pos)
+    {
+        for (auto &it : items_) it.ptd = nullptr;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -1207,31 +1247,50 @@ public:
     {
         if (!rgelt && celt) return E_INVALIDARG;
         if (celt > 1 && !fetched) return E_INVALIDARG;
-        ULONG n = 0;
-        while (n < celt && pos_ < items_.size()) {
-            rgelt[n++] = items_[pos_++];
-            rgelt[n - 1].ptd = nullptr;
+        if (fetched && !tt_mem_writable(fetched, sizeof *fetched)) return E_POINTER;
+        if (celt && !tt_mem_writable(rgelt, sizeof(FORMATETC_))) return E_POINTER;
+        tt::ScopedLock l(mu_);
+        size_t rem = items_.size() - pos_;
+        ULONG n = (ULONG)((size_t)celt < rem ? (size_t)celt : rem);
+        if (n > 0) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(FORMATETC_), &bytes) ||
+                !tt_mem_writable(rgelt, bytes) ||
+                !tt_probe_poke_copy(rgelt, items_.data() + pos_, bytes))
+                return E_POINTER;
         }
-        if (fetched) *fetched = n;
+        if (fetched && !probe_poke_val(fetched, n)) return E_POINTER;
+        pos_ += n;
         return n == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
+        tt::ScopedLock l(mu_);
         if ((size_t)celt > items_.size() - pos_) { pos_ = items_.size(); return S_FALSE; }
         pos_ += celt;
         return S_OK;
     }
-    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Reset() override { tt::ScopedLock l(mu_); pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override
     {
-        if (!out) return E_POINTER;
-        *out = new (std::nothrow) FormatEtcEnum(items_, pos_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        size_t p;
+        { tt::ScopedLock l(mu_); p = pos_; }
+        std::vector<FORMATETC_> copy;
+        if (!items_.empty()) {
+            if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
+            copy.assign(items_.begin(), items_.end());
+        }
+        auto *c = new (std::nothrow) FormatEtcEnum(std::move(copy), p);
+        if (!c) return E_OUTOFMEMORY;
+        if (!probe_poke_val(out, static_cast<IEnumFORMATETC_ *>(c))) { c->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
 class EnumStatData final : public IEnumSTATDATA_ {
     LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<STATDATA_> items_;
     size_t pos_ = 0;
 public:
@@ -1250,23 +1309,44 @@ public:
     {
         if (!rgelt && celt) return E_INVALIDARG;
         if (celt > 1 && !fetched) return E_INVALIDARG;
-        ULONG n = 0;
-        while (n < celt && pos_ < items_.size()) rgelt[n++] = items_[pos_++];
-        if (fetched) *fetched = n;
+        if (fetched && !tt_mem_writable(fetched, sizeof *fetched)) return E_POINTER;
+        if (celt && !tt_mem_writable(rgelt, sizeof(STATDATA_))) return E_POINTER;
+        tt::ScopedLock l(mu_);
+        size_t rem = items_.size() - pos_;
+        ULONG n = (ULONG)((size_t)celt < rem ? (size_t)celt : rem);
+        if (n > 0) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(STATDATA_), &bytes) ||
+                !tt_mem_writable(rgelt, bytes) ||
+                !tt_probe_poke_copy(rgelt, items_.data() + pos_, bytes))
+                return E_POINTER;
+        }
+        if (fetched && !probe_poke_val(fetched, n)) return E_POINTER;
+        pos_ += n;
         return n == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
+        tt::ScopedLock l(mu_);
         if ((size_t)celt > items_.size() - pos_) { pos_ = items_.size(); return S_FALSE; }
         pos_ += celt;
         return S_OK;
     }
-    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Reset() override { tt::ScopedLock l(mu_); pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumSTATDATA_ **out) override
     {
-        if (!out) return E_POINTER;
-        *out = new (std::nothrow) EnumStatData(items_, pos_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        size_t p;
+        { tt::ScopedLock l(mu_); p = pos_; }
+        std::vector<STATDATA_> copy;
+        if (!items_.empty()) {
+            if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
+            copy.assign(items_.begin(), items_.end());
+        }
+        auto *c = new (std::nothrow) EnumStatData(std::move(copy), p);
+        if (!c) return E_OUTOFMEMORY;
+        if (!probe_poke_val(out, static_cast<IEnumSTATDATA_ *>(c))) { c->Release(); return E_POINTER; }
+        return S_OK;
     }
 };
 
@@ -2038,7 +2118,9 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             }
         }
         if (sb) {
+            tt::UnwindUndo sb_u(sb, [](void *p) { static_cast<UnkBox *>(p)->release(); });
             if (tt_probe_com_iface(sb->ptr, 5, true)) { tt::AppCall app; static_cast<IAdviseSink_ *>(sb->ptr)->OnViewChange(aspect, -1); }
+            sb_u.end();
             sb->release();
         }
     }

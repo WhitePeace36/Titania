@@ -1480,6 +1480,35 @@ static HRESULT variant_set_bstr(const std::u16string &s, VARIANT *out)
     return variant_set_bstr_opt(s, true, out);
 }
 
+static HRESULT dom_copy_variant_box(std::shared_ptr<VariantBox> box, VARIANT *dst)
+{
+    struct BoxCopy {
+        std::shared_ptr<VariantBox> src;
+        VARIANT out;
+        explicit BoxCopy(std::shared_ptr<VariantBox> b) : src(std::move(b)) { tt_VariantInit(&out); }
+        ~BoxCopy() { tt_VariantClear(&out); }
+    };
+    auto *bc = new (std::nothrow) BoxCopy(std::move(box));
+    if (!bc) return E_OUTOFMEMORY;
+    tt::UnwindUndo bc_u(bc, [](void *x) { delete static_cast<BoxCopy *>(x); });
+    HRESULT hr = tt_VariantCopy(&bc->out, &bc->src->v);
+    bc->src.reset();
+    if (hr >= 0) {
+        if (tt_probe_poke_copy(dst, &bc->out, sizeof(VARIANT)))
+            tt_VariantInit(&bc->out);
+        else
+            hr = E_POINTER;
+    }
+    if (bc->out.vt != VT_EMPTY) {
+        VARIANT tmp = bc->out;
+        tt_VariantInit(&bc->out);
+        tt_VariantClear(&tmp);
+    }
+    bc_u.end();
+    delete bc;
+    return hr;
+}
+
 static bool is_void_tag_upper(const std::u16string &t)
 {
     return t == u"AREA" || t == u"BASE" || t == u"BASEFONT" || t == u"BGSOUND" ||
@@ -2116,8 +2145,9 @@ public:
     }
     HRESULT WINAPI get_nodeValue(VARIANT *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(p);
+        VARIANT zv{};
+        tt_VariantInit(&zv);
+        if (!p || !tt_probe_poke_copy(p, &zv, sizeof(zv))) return E_POINTER;
         std::shared_ptr<VariantBox> box;
         bool empty_unspec = false;
         std::u16string s;
@@ -2130,19 +2160,8 @@ public:
             s = value_;
         }
         _tlk.unlock();
-        if (box) {
-            auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
-            if (!bh) return E_OUTOFMEMORY;
-            tt::UnwindUndo bh_u(bh, [](void *x) { delete static_cast<std::shared_ptr<VariantBox> *>(x); });
-            HRESULT hr = tt_VariantCopy(p, &(*bh)->v);
-            bh_u.end();
-            delete bh;
-            return hr;
-        }
-        if (empty_unspec) {
-            p->vt = VT_EMPTY;
-            return S_OK;
-        }
+        if (box) return dom_copy_variant_box(std::move(box), p);
+        if (empty_unspec) return S_OK;
         return variant_set_bstr(s, p);
     }
     HRESULT WINAPI get_specified(VARIANT_BOOL *p) override
@@ -2619,15 +2638,28 @@ public:
         }
         HRESULT WINAPI put_textContent(VARIANT v) override
         {
+            DomSelfPin<DomNode> self_pin(n_);
             std::u16string s;
             if (!variant_to_u16(v, s)) return E_INVALIDARG;
-            std::vector<DomNode *> drop;
+            auto *drop = new (std::nothrow) std::vector<DomNode *>();
+            if (!drop) return E_OUTOFMEMORY;
+            tt::UnwindUndo drop_u(drop, [](void *p) {
+                auto *vec = static_cast<std::vector<DomNode *> *>(p);
+                while (!vec->empty()) { DomNode *ch = vec->back(); vec->pop_back(); ch->Release(); }
+                delete vec;
+            });
             DomTreeLock _tlk(n_);
             if (n_->type_ == DOM_NODE_TEXT || n_->type_ == DOM_NODE_COMMENT || n_->type_ == DOM_NODE_CDATA_SECTION) {
                 n_->data_ = std::move(s);
                 _tlk->dom_gen_++;
             } else if (n_->type_ == DOM_NODE_ELEMENT || n_->type_ == DOM_NODE_DOCUMENT_FRAGMENT) {
-                for (DomNode *ch : n_->children_) { ch->parent_ = nullptr; drop.push_back(ch); }
+                if (!n_->children_.empty() && !tt::try_vec_grow(*drop, n_->children_.size())) {
+                    _tlk.unlock();
+                    drop_u.end();
+                    delete drop;
+                    return E_OUTOFMEMORY;
+                }
+                for (DomNode *ch : n_->children_) { ch->parent_ = nullptr; drop->push_back(ch); }
                 n_->children_.clear();
                 if (!s.empty()) {
                     DomNode *tn = create_node_locked(_tlk.ptr(), DOM_NODE_TEXT, u"#text", s);
@@ -2636,7 +2668,10 @@ public:
                 _tlk->dom_gen_++;
             }
             _tlk.unlock();
-            for (DomNode *ch : drop) ch->Release();
+            std::u16string().swap(s);
+            while (!drop->empty()) { DomNode *ch = drop->back(); drop->pop_back(); ch->Release(); }
+            drop_u.end();
+            delete drop;
             return S_OK;
         }
         HRESULT WINAPI get_textContent(VARIANT *p) override
@@ -4211,17 +4246,21 @@ public:
         *p = has ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
-    HRESULT set_var_attr(const std::u16string &name, VARIANT v)
+    HRESULT set_var_attr(const char16_t *name, VARIANT v)
     {
+        DomSelfPin<DomNode> self_pin(this);
         std::u16string s;
         bool is_null = false;
         if (!variant_to_u16(v, s, &is_null)) return E_INVALIDARG;
+        std::u16string nm(name);
         DomAttr *drop = nullptr;
         std::shared_ptr<VariantBox> old_box;
         DomTreeLock _tlk(this);
-        if (is_null) drop = remove_attr_locked(name);
-        else set_attr_locked(name, s, false, &old_box);
+        if (is_null) drop = remove_attr_locked(nm);
+        else set_attr_locked(nm, s, false, &old_box);
         _tlk.unlock();
+        std::u16string().swap(s);
+        std::u16string().swap(nm);
         if (drop) drop->Release();
         return S_OK;
     }
@@ -4372,14 +4411,10 @@ public:
         }
         _tlk.unlock();
         if (found) {
+            std::u16string().swap(nm);
             if (box) {
-                auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
-                if (!bh) return E_OUTOFMEMORY;
-                tt::UnwindUndo bh_u(bh, [](void *x) { delete static_cast<std::shared_ptr<VariantBox> *>(x); });
-                HRESULT hr = tt_VariantCopy(out, &(*bh)->v);
-                bh_u.end();
-                delete bh;
-                if (hr >= 0) return S_OK;
+                HRESULT hr = dom_copy_variant_box(std::move(box), out);
+                if (hr >= 0 || hr == E_POINTER || hr == E_OUTOFMEMORY) return hr;
                 VARIANT empty{};
                 tt_VariantInit(&empty);
                 if (!tt_probe_poke_copy(out, &empty, sizeof(empty))) return E_POINTER;
@@ -5645,6 +5680,7 @@ public:
         if (type_ != DOM_NODE_TEXT && type_ != DOM_NODE_COMMENT && type_ != DOM_NODE_CDATA_SECTION &&
             type_ != DOM_NODE_PROCESSING_INSTRUCTION)
             return S_OK;
+        DomSelfPin<DomNode> self_pin(this);
         std::u16string s;
         if (!variant_to_u16(v, s)) return E_INVALIDARG;
         DomTreeLock _tlk(this);
@@ -6005,14 +6041,12 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                 }
             }
             if (!found) return kDispEMember;
-            if (!box) { tt_VariantInit(res); return S_OK; }
-            auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
-            if (!bh) return E_OUTOFMEMORY;
-            tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
-            HRESULT hr = tt_VariantCopy(res, &(*bh)->v);
-            bh_u.end();
-            delete bh;
-            return hr;
+            if (!box) {
+                VARIANT zv{};
+                tt_VariantInit(&zv);
+                return tt_probe_poke_copy(res, &zv, sizeof(zv)) ? S_OK : E_POINTER;
+            }
+            return dom_copy_variant_box(std::move(box), res);
         }
         if (is_put && dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1 &&
             dp->rgvarg && tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) {
@@ -7549,8 +7583,17 @@ public:
             if (ldp.cArgs >= 2) memcpy(&vidx, &ldp.rgvarg[ldp.cArgs - 2], sizeof(VARIANT));
             IDispatch *it = nullptr;
             HRESULT hr = item(vname, vidx, &it);
-            if (hr >= 0 && res) { if (it) { res->vt = VT_DISPATCH; res->pdispVal = it; } else res->vt = VT_NULL; }
-            else if (it) it->Release();
+            if (hr >= 0 && res) {
+                VARIANT out_v{};
+                tt_VariantInit(&out_v);
+                if (it) { out_v.vt = VT_DISPATCH; out_v.pdispVal = it; } else out_v.vt = VT_NULL;
+                if (!tt_probe_poke_copy(res, &out_v, sizeof(out_v))) {
+                    if (it) it->Release();
+                    return E_POINTER;
+                }
+            } else if (it) {
+                it->Release();
+            }
             return hr;
         }
         return kDispEMember;
@@ -7588,8 +7631,8 @@ public:
     }
     HRESULT WINAPI item(VARIANT name, VARIANT index, IDispatch **pdisp) override
     {
-        if (!pdisp || !tt_mem_writable(pdisp, sizeof(void *))) return E_POINTER;
-        *pdisp = nullptr;
+        if (!pdisp || !dom_poke(pdisp, (IDispatch *)nullptr)) return E_POINTER;
+        DomSelfPin<DomElemCollection> self_pin(this);
         LONG num_idx = -1;
         if (variant_to_long(name, num_idx)) {
             if (num_idx < 0) return E_INVALIDARG;
@@ -7664,8 +7707,8 @@ public:
     }
     HRESULT WINAPI tags(VARIANT tagName, IDispatch **pdisp) override
     {
-        if (!pdisp || !tt_mem_writable(pdisp, sizeof(void *))) return E_POINTER;
-        *pdisp = nullptr;
+        if (!pdisp || !dom_poke(pdisp, (IDispatch *)nullptr)) return E_POINTER;
+        DomSelfPin<DomElemCollection> self_pin(this);
         std::u16string t;
         if (!variant_to_u16(tagName, t)) return E_INVALIDARG;
         return create_elem_collection(tree_, scope_, 102, to_upper_u16(t), reinterpret_cast<void **>(pdisp));
@@ -7675,12 +7718,11 @@ public:
 static HRESULT create_elem_collection(const std::shared_ptr<DomTree> &tree, DomNode *scope,
                                       int filter_kind, const std::u16string &filter_str, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!ppv || !dom_poke(ppv, (void *)nullptr)) return E_POINTER;
     auto *c = new (std::nothrow) DomElemCollection(tree, scope, filter_kind, filter_str);
     if (!c) return E_OUTOFMEMORY;
     if (!c->init_filter()) { c->Release(); return E_OUTOFMEMORY; }
-    *ppv = c;
+    if (!dom_poke(ppv, static_cast<void *>(c))) { c->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -8006,8 +8048,17 @@ public:
             memcpy(&arg, &ldp.rgvarg[0], sizeof(VARIANT));
             IDispatch *d = nullptr;
             HRESULT hr = item(&arg, &d);
-            if (hr >= 0 && res) { if (d) { res->vt = VT_DISPATCH; res->pdispVal = d; } else res->vt = VT_NULL; }
-            else if (d) d->Release();
+            if (hr >= 0 && res) {
+                VARIANT out_v{};
+                tt_VariantInit(&out_v);
+                if (d) { out_v.vt = VT_DISPATCH; out_v.pdispVal = d; } else out_v.vt = VT_NULL;
+                if (!tt_probe_poke_copy(res, &out_v, sizeof(out_v))) {
+                    if (d) d->Release();
+                    return E_POINTER;
+                }
+            } else if (d) {
+                d->Release();
+            }
             return hr;
         }
         return kDispEMember;
@@ -8068,10 +8119,10 @@ public:
     }
     HRESULT WINAPI item(VARIANT *name, IDispatch **pdisp) override
     {
-        if (!pdisp || !tt_mem_writable(pdisp, sizeof(void *))) return E_POINTER;
-        *pdisp = nullptr;
-        if (!name || !tt_mem_readable(name, sizeof(VARIANT))) return E_INVALIDARG;
-        VARIANT v{}; memcpy(&v, name, sizeof(v));
+        if (!pdisp || !dom_poke(pdisp, (IDispatch *)nullptr)) return E_POINTER;
+        VARIANT v{};
+        if (!name || !tt_probe_peek_copy(&v, name, sizeof(v))) return E_INVALIDARG;
+        DomSelfPin<DomAttrCollection> self_pin(this);
         LONG idx = -1;
         if (variant_to_long(v, idx)) {
             if (idx < 0) return E_INVALIDARG;
@@ -8104,7 +8155,10 @@ public:
             IHTMLDOMAttribute_d *a = nullptr;
             HRESULT hr = owner_->get_attr_node(bnm, &a);
             if (bnm) tt_SysFreeString(bnm);
-            if (hr >= 0 && a) { *pdisp = a; return S_OK; }
+            if (hr >= 0 && a) {
+                if (!dom_poke(pdisp, static_cast<IDispatch *>(a))) { a->Release(); return E_POINTER; }
+                return S_OK;
+            }
             return E_INVALIDARG;
         }
         return E_INVALIDARG;
@@ -8253,20 +8307,38 @@ class DomImplementationObj final : public IHTMLDOMImplementation_d {
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, vr, ei, ae); }
         HRESULT WINAPI createDocumentType(BSTR qname, VARIANT *pub, VARIANT *sys, void **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
-            std::u16string qn, pid, sid;
-            if (!read_bstr_d(qname, qn) || qn.empty()) return E_INVALIDARG;
-            if (pub && tt_mem_readable(pub, sizeof(VARIANT))) variant_to_u16(*pub, pid);
-            if (sys && tt_mem_readable(sys, sizeof(VARIANT))) variant_to_u16(*sys, sid);
+            if (!out || !dom_poke(out, (void *)nullptr)) return E_POINTER;
+            DomSelfPin<DomImplementationObj> self_pin(o_);
+            VARIANT vpub{}, vsys{};
+            bool has_pub = pub && tt_probe_peek_copy(&vpub, pub, sizeof(VARIANT));
+            bool has_sys = sys && tt_probe_peek_copy(&vsys, sys, sizeof(VARIANT));
+            struct DtStrings { std::u16string qn, pid, sid; };
+            auto *ds = new (std::nothrow) DtStrings();
+            if (!ds) return E_OUTOFMEMORY;
+            tt::UnwindUndo ds_u(ds, [](void *p) { delete static_cast<DtStrings *>(p); });
+            if (!read_bstr_d(qname, ds->qn) || ds->qn.empty()) {
+                ds_u.end();
+                delete ds;
+                return E_INVALIDARG;
+            }
+            if (has_pub) variant_to_u16(vpub, ds->pid);
+            if (has_sys) variant_to_u16(vsys, ds->sid);
             pthread_mutex_lock(&o_->tree_->mu_);
-            DomNode *dt = create_node_locked(o_->tree_, DOM_NODE_DOCUMENT_TYPE, qn);
-            if (dt) { dt->public_id_ = pid; dt->system_id_ = sid; }
+            DomNode *dt = create_node_locked(o_->tree_, DOM_NODE_DOCUMENT_TYPE, ds->qn);
+            if (dt) { dt->public_id_ = std::move(ds->pid); dt->system_id_ = std::move(ds->sid); }
             pthread_mutex_unlock(&o_->tree_->mu_);
+            ds_u.end();
+            delete ds;
             if (!dt) return E_OUTOFMEMORY;
-            HRESULT hr = dt->QueryInterface(IID_IDOMDocumentType_d, out);
+            void *res = nullptr;
+            HRESULT hr = dt->QueryInterface(IID_IDOMDocumentType_d, &res);
             dt->Release();
-            return hr;
+            if (hr < 0) return hr;
+            if (!dom_poke(out, res)) {
+                if (res) static_cast<tt::IUnknown *>(res)->Release();
+                return E_POINTER;
+            }
+            return S_OK;
         }
         HRESULT WINAPI createDocument(VARIANT *, VARIANT *, void *, void **out) override
         {
@@ -8334,14 +8406,18 @@ public:
     }
     HRESULT WINAPI hasFeature(BSTR feat, VARIANT version, VARIANT_BOOL *pf) override
     {
-        if (!pf || !tt_mem_writable(pf, sizeof(VARIANT_BOOL))) return E_POINTER;
-        *pf = VARIANT_FALSE;
-        std::u16string f, v;
-        if (!read_bstr_d(feat, f) || f.empty()) return S_OK;
+        if (!pf || !dom_poke(pf, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER;
+        struct HfStrings { std::u16string f, v; };
+        auto *hs = new (std::nothrow) HfStrings();
+        if (!hs) return E_OUTOFMEMORY;
+        tt::UnwindUndo hs_u(hs, [](void *p) { delete static_cast<HfStrings *>(p); });
+        if (!read_bstr_d(feat, hs->f) || hs->f.empty()) { hs_u.end(); delete hs; return S_OK; }
         bool is_null = false;
-        if (variant_to_u16(version, v, &is_null) && is_null) v.clear();
-        *pf = supports_feature(f, v) ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        if (variant_to_u16(version, hs->v, &is_null) && is_null) hs->v.clear();
+        VARIANT_BOOL ok = supports_feature(hs->f, hs->v) ? VARIANT_TRUE : VARIANT_FALSE;
+        hs_u.end();
+        delete hs;
+        return dom_poke(pf, ok) ? S_OK : E_POINTER;
     }
 };
 

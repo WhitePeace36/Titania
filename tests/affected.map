@@ -21917,3 +21917,7 @@ tests/test_h43_p0_iwa02_ldr_sec_1440.c ^test_h43_p0_iwa02_ldr_sec_1440\b
 src/rpcrt4_ext.cpp                    ^test_h42_p0_rpc_ldap_1440\b
 src/wldap32.cpp                       ^test_h42_p0_rpc_ldap_1440\b
 tests/test_h42_p0_rpc_ldap_1440.c     ^test_h42_p0_rpc_ldap_1440\b
+# test_h41_p0_ole32_mshtml_1440: H41-COR-02, H41-MEM-06, H44-CSI-09 (ole32_ext, mshtml_dom)
+src/ole32_ext.cpp                     ^test_h41_p0_ole32_mshtml_1440\b
+src/mshtml_dom.cpp                    ^test_h41_p0_ole32_mshtml_1440\b
+tests/test_h41_p0_ole32_mshtml_1440.c ^test_h41_p0_ole32_mshtml_1440\b
