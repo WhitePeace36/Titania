@@ -357,9 +357,11 @@ class SWbemTypeInfo final : public tt::Com<SWbemTypeInfo, ITypeInfo> {
     static BSTR bstr_ascii(const char *s)
     {
         if (!s) return tt_SysAllocString((const WCHAR *)u"");
-        std::u16string u;
-        for (const char *p = s; *p; ++p) u.push_back((unsigned char)*p);
-        return tt_SysAllocStringLen((const WCHAR *)u.c_str(), (UINT)u.size());
+        size_t len = strlen(s);
+        BSTR b = tt_SysAllocStringLen(nullptr, (UINT)len);
+        if (!b) return nullptr;
+        for (size_t i = 0; i < len; i++) b[i] = (WCHAR)(unsigned char)s[i];
+        return b;
     }
 public:
     SWbemTypeInfo(const GUID &iid, const char *iface_name, const disp_entry *tab, size_t n)
@@ -367,9 +369,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ITypeInfo_ }); }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **ppTypeAttr) override
     {
-        if (!ppTypeAttr || !tt_mem_writable(ppTypeAttr, sizeof(void *))) return E_POINTER;
+        if (!wb_poke(ppTypeAttr, (TYPEATTR *)nullptr)) return E_POINTER;
         auto *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
-        if (!ta) { *ppTypeAttr = nullptr; return E_OUTOFMEMORY; }
+        if (!ta) return E_OUTOFMEMORY;
         ta->guid = iid_;
         ta->typekind = 4; /* TKIND_DISPATCH */
         ta->cFuncs = (WORD)count_;
@@ -378,19 +380,17 @@ public:
         ta->cbSizeVft = (WORD)(7 * sizeof(void *));
         ta->cbAlignment = (WORD)sizeof(void *);
         ta->wTypeFlags = 0x0040 | 0x1000; /* TYPEFLAG_FDUAL | TYPEFLAG_FDISPATCHABLE */
-        *ppTypeAttr = ta;
+        if (!wb_poke(ppTypeAttr, ta)) { tt_heap_free(ta); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(ITypeComp **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!wb_poke(p, (ITypeComp *)nullptr)) return E_POINTER;
         return TYPE_E_ELEMENTNOTFOUND_;
     }
     HRESULT WINAPI GetFuncDesc(UINT idx, FUNCDESC **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!wb_poke(p, (FUNCDESC *)nullptr)) return E_POINTER;
         if (idx >= count_) return TYPE_E_ELEMENTNOTFOUND_;
         auto *fd = (FUNCDESC *)tt_heap_alloc(sizeof(FUNCDESC), true);
         if (!fd) return E_OUTOFMEMORY;
@@ -399,26 +399,29 @@ public:
         fd->invkind = 1;  /* INVOKE_FUNC */
         fd->callconv = 4; /* CC_STDCALL */
         fd->elemdescFunc.tdesc.vt = VT_VARIANT;
-        *p = fd;
+        if (!wb_poke(p, fd)) { tt_heap_free(fd); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetVarDesc(UINT, VARDESC **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!wb_poke(p, (VARDESC *)nullptr)) return E_POINTER;
         return TYPE_E_ELEMENTNOTFOUND_;
     }
     HRESULT WINAPI GetNames(MEMBERID memid, BSTR *rgBstrNames, UINT cMaxNames, UINT *pcNames) override
     {
-        if (!pcNames || !tt_mem_writable(pcNames, sizeof(UINT))) return E_POINTER;
-        *pcNames = 0;
+        if (!wb_poke(pcNames, (UINT)0)) return E_POINTER;
         if (cMaxNames && (!rgBstrNames || !tt_probe_write_array(rgBstrNames, cMaxNames, sizeof(BSTR)))) return E_POINTER;
         for (size_t i = 0; i < count_; i++) {
             if (tab_[i].id == memid) {
                 if (cMaxNames > 0) {
-                    rgBstrNames[0] = bstr_ascii(tab_[i].name);
-                    if (!rgBstrNames[0]) return E_OUTOFMEMORY;
-                    *pcNames = 1;
+                    BSTR b = bstr_ascii(tab_[i].name);
+                    HRESULT hr = wb_poke_bstr(&rgBstrNames[0], b);
+                    if (hr < 0) return hr;
+                    if (!wb_poke(pcNames, (UINT)1)) {
+                        wb_poke(&rgBstrNames[0], (BSTR)nullptr);
+                        tt_SysFreeString(b);
+                        return E_POINTER;
+                    }
                 }
                 return S_OK;
             }
@@ -427,14 +430,12 @@ public:
     }
     HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(HREFTYPE))) return E_POINTER;
-        *p = 0;
+        if (!wb_poke(p, (HREFTYPE)0)) return E_POINTER;
         return TYPE_E_ELEMENTNOTFOUND_;
     }
     HRESULT WINAPI GetImplTypeFlags(UINT, INT *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(INT))) return E_POINTER;
-        *p = 0;
+        if (!wb_poke(p, (INT)0)) return E_POINTER;
         return TYPE_E_ELEMENTNOTFOUND_;
     }
     HRESULT WINAPI GetIDsOfNames(WCHAR **names, UINT count, MEMBERID *ids) override
@@ -453,21 +454,17 @@ public:
     }
     HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pName, BSTR *pDoc, DWORD *pHelpCtx, BSTR *pHelpFile) override
     {
-        if (pName && !tt_mem_writable(pName, sizeof(BSTR))) return E_POINTER;
-        if (pDoc && !tt_mem_writable(pDoc, sizeof(BSTR))) return E_POINTER;
-        if (pHelpCtx && !tt_mem_writable(pHelpCtx, sizeof(DWORD))) return E_POINTER;
-        if (pHelpFile && !tt_mem_writable(pHelpFile, sizeof(BSTR))) return E_POINTER;
-        if (pName) *pName = nullptr;
-        if (pDoc) *pDoc = nullptr;
-        if (pHelpCtx) *pHelpCtx = 0;
-        if (pHelpFile) *pHelpFile = nullptr;
+        if (pName && !wb_poke(pName, (BSTR)nullptr)) return E_POINTER;
+        if (pDoc && !wb_poke(pDoc, (BSTR)nullptr)) return E_POINTER;
+        if (pHelpCtx && !wb_poke(pHelpCtx, (DWORD)0)) return E_POINTER;
+        if (pHelpFile && !wb_poke(pHelpFile, (BSTR)nullptr)) return E_POINTER;
         if (memid == -1 /* MEMBERID_NIL */) {
-            if (pName) { *pName = bstr_ascii(iface_name_); if (!*pName) return E_OUTOFMEMORY; }
+            if (pName) return wb_poke_bstr(pName, bstr_ascii(iface_name_));
             return S_OK;
         }
         for (size_t i = 0; i < count_; i++) {
             if (tab_[i].id == memid) {
-                if (pName) { *pName = bstr_ascii(tab_[i].name); if (!*pName) return E_OUTOFMEMORY; }
+                if (pName) return wb_poke_bstr(pName, bstr_ascii(tab_[i].name));
                 return S_OK;
             }
         }
@@ -475,33 +472,29 @@ public:
     }
     HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *a, BSTR *b, WORD *c) override
     {
-        if (a && tt_mem_writable(a, sizeof(BSTR))) *a = nullptr;
-        if (b && tt_mem_writable(b, sizeof(BSTR))) *b = nullptr;
-        if (c && tt_mem_writable(c, sizeof(WORD))) *c = 0;
+        if (a && !wb_poke(a, (BSTR)nullptr)) return E_POINTER;
+        if (b && !wb_poke(b, (BSTR)nullptr)) return E_POINTER;
+        if (c && !wb_poke(c, (WORD)0)) return E_POINTER;
         return TYPE_E_BADMODULEKIND_;
     }
     HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!wb_poke(p, (ITypeInfo *)nullptr)) return E_POINTER;
         return TYPE_E_ELEMENTNOTFOUND_;
     }
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!wb_poke(p, (void *)nullptr)) return E_POINTER;
         return TYPE_E_BADMODULEKIND_;
     }
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = nullptr;
+        if (!wb_poke(p, (void *)nullptr)) return E_POINTER;
         return TYPE_E_BADMODULEKIND_;
     }
     HRESULT WINAPI GetMops(MEMBERID memid, BSTR *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
-        *p = nullptr;
+        if (!wb_poke(p, (BSTR)nullptr)) return E_POINTER;
         if (memid == -1) return S_OK;
         for (size_t i = 0; i < count_; i++) {
             if (tab_[i].id == memid) return S_OK;
@@ -510,8 +503,8 @@ public:
     }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **p, UINT *idx) override
     {
-        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
-        if (idx && tt_mem_writable(idx, sizeof(UINT))) *idx = 0;
+        if (p && !wb_poke(p, (ITypeLib *)nullptr)) return E_POINTER;
+        if (idx && !wb_poke(idx, (UINT)0)) return E_POINTER;
         return TYPE_E_LIBNOTREGISTERED_;
     }
     void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) tt_heap_free(p); }
@@ -521,13 +514,10 @@ public:
 
 static HRESULT make_wbem_typeinfo(UINT iTInfo, const GUID &iid, const char *name, const disp_entry *tab, size_t n, ITypeInfo **ti)
 {
-    if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
-    *ti = nullptr;
+    if (!wb_poke(ti, (ITypeInfo *)nullptr)) return E_POINTER;
     if (iTInfo != 0) return DISP_E_BADINDEX_;
     auto *t = new (std::nothrow) SWbemTypeInfo(iid, name, tab, n);
-    if (!t) return E_OUTOFMEMORY;
-    *ti = t;
-    return S_OK;
+    return wb_poke_com(ti, static_cast<ITypeInfo *>(t));
 }
 
 struct DispSnap {

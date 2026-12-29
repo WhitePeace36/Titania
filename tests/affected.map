@@ -21930,3 +21930,7 @@ src/util/winrt_storage.h              ^test_h44_p0_csi_wmi_winrt_1440\b
 src/winrt_classes_ext.cpp             ^test_h44_p0_csi_wmi_winrt_1440\b
 src/windows_storage.cpp               ^test_h44_p0_csi_wmi_winrt_1440\b
 tests/test_h44_p0_csi_wmi_winrt_1440.c ^test_h44_p0_csi_wmi_winrt_1440\b
+src/p2_web_ifaces.cpp                 ^test_h36_p1_p2_web_inst_1440\b
+src/p2_inst_ext.cpp                   ^test_h36_p1_p2_web_inst_1440\b
+src/wbemdisp.cpp                      ^test_h36_p1_p2_web_inst_1440\b
+tests/test_h36_p1_p2_web_inst_1440.c  ^test_h36_p1_p2_web_inst_1440\b

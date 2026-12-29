@@ -31,9 +31,11 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
-/* Non-COMDAT wrapper so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
+/* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
 template <typename T>
-static inline bool p2w_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
+static inline bool p2w_poke(T *dst, T val) { return dst && tt_probe_poke_copy(dst, &val, sizeof(val)); }
+template <typename T>
+static inline bool p2w_peek(T *dst, const T *src) { return dst && src && tt_probe_peek_copy(dst, src, sizeof(T)); }
 #include "util/stack_room.h"
 #include "util/com_slots.h"
 #include <locale.h>
@@ -62,6 +64,7 @@ static inline bool p2w_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -2955,15 +2958,14 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT idx, ::ITypeInfo **ppTInfo) override;
     HRESULT WINAPI GetTypeInfoType(UINT idx, int *pTKind) override
     {
-        if (!pTKind || !tt_mem_writable(pTKind, sizeof(int))) return E_POINTER_;
+        if (!p2w_poke(pTKind, (int)0)) return E_POINTER_;
         if (idx != 0) return TYPE_E_ELEMENTNOTFOUND_;
-        *pTKind = 4 /* TKIND_DISPATCH */;
+        if (!p2w_poke(pTKind, 4 /* TKIND_DISPATCH */)) return E_POINTER_;
         return S_OK;
     }
     HRESULT WINAPI GetTypeInfoOfGuid(const GUID &guid, ::ITypeInfo **ppTInfo) override
     {
-        if (!ppTInfo || !tt_mem_writable(ppTInfo, sizeof(void *))) return E_POINTER_;
-        *ppTInfo = nullptr;
+        if (!p2w_poke(ppTInfo, (::ITypeInfo *)nullptr)) return E_POINTER_;
         GUID g{};
         if (!tt_probe_guid_ref(guid, &g)) return E_POINTER_;
         if (g != iid_) return TYPE_E_ELEMENTNOTFOUND_;
@@ -2972,47 +2974,49 @@ public:
     HRESULT WINAPI GetLibAttr(TLIBATTR **ppTLibAttr) override
     {
         static const GUID kLIBID_MSXML2 = { 0xF5078F18, 0xC551, 0x11D3, { 0x89,0xB9,0x00,0x00,0xF8,0x1F,0xE2,0x21 } };
-        if (!ppTLibAttr || !tt_mem_writable(ppTLibAttr, sizeof(void *))) return E_POINTER_;
+        if (!p2w_poke(ppTLibAttr, (TLIBATTR *)nullptr)) return E_POINTER_;
         auto *la = (TLIBATTR *)tt_heap_alloc(sizeof(TLIBATTR), true);
-        if (!la) { *ppTLibAttr = nullptr; return E_OUTOFMEMORY_; }
+        if (!la) return E_OUTOFMEMORY_;
         la->guid = kLIBID_MSXML2;
         la->syskind = TT_64 ? 3 /* SYS_WIN64 */ : 1 /* SYS_WIN32 */;
         la->wMajorVerNum = 6;
         la->wMinorVerNum = 0;
-        *ppTLibAttr = la;
+        if (!p2w_poke(ppTLibAttr, la)) { tt_heap_free(la); return E_POINTER_; }
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(::ITypeComp **ppTComp) override;
     HRESULT WINAPI GetDocumentation(INT index, BSTR *pBstrName, BSTR *pBstrDoc, DWORD *pdwHelp, BSTR *pBstrHelp) override
     {
-        if (pBstrName && !tt_mem_writable(pBstrName, sizeof(BSTR))) return E_POINTER_;
-        if (pBstrDoc && !tt_mem_writable(pBstrDoc, sizeof(BSTR))) return E_POINTER_;
-        if (pdwHelp && !tt_mem_writable(pdwHelp, sizeof(DWORD))) return E_POINTER_;
-        if (pBstrHelp && !tt_mem_writable(pBstrHelp, sizeof(BSTR))) return E_POINTER_;
+        if (pBstrName && !p2w_poke(pBstrName, (BSTR)nullptr)) return E_POINTER_;
+        if (pBstrDoc && !p2w_poke(pBstrDoc, (BSTR)nullptr)) return E_POINTER_;
+        if (pdwHelp && !p2w_poke(pdwHelp, (DWORD)0)) return E_POINTER_;
+        if (pBstrHelp && !p2w_poke(pBstrHelp, (BSTR)nullptr)) return E_POINTER_;
         if (index != -1 && index != 0) return TYPE_E_ELEMENTNOTFOUND_;
-        if (pBstrName) *pBstrName = tt_SysAllocString(reinterpret_cast<const WCHAR *>(index == -1 ? u"MSXML2" : u"IVBSAXXMLReader"));
-        if (pBstrDoc) *pBstrDoc = nullptr;
-        if (pdwHelp) *pdwHelp = 0;
-        if (pBstrHelp) *pBstrHelp = nullptr;
+        if (pBstrName) {
+            BSTR b = tt_SysAllocString(reinterpret_cast<const WCHAR *>(index == -1 ? u"MSXML2" : u"IVBSAXXMLReader"));
+            if (!b) return E_OUTOFMEMORY_;
+            if (!p2w_poke(pBstrName, b)) { tt_SysFreeString(b); return E_POINTER_; }
+        }
         return S_OK;
     }
     HRESULT WINAPI IsName(WCHAR *szNameBuf, ULONG, BOOL *pfName) override
     {
-        if (!pfName || !tt_mem_writable(pfName, sizeof(BOOL))) return E_POINTER_;
-        *pfName = FALSE;
+        if (!p2w_poke(pfName, (BOOL)FALSE)) return E_POINTER_;
         std::u16string nm;
         if (!safe_read_wstr(szNameBuf, &nm, false) || nm.empty()) return E_INVALIDARG_;
-        if (sax_ieq_u16(nm.c_str(), u"IVBSAXXMLReader") || sax_ieq_u16(nm.c_str(), u"MSXML2")) { *pfName = TRUE; return S_OK; }
+        if (sax_ieq_u16(nm.c_str(), u"IVBSAXXMLReader") || sax_ieq_u16(nm.c_str(), u"MSXML2")) {
+            return p2w_poke(pfName, (BOOL)TRUE) ? S_OK : E_POINTER_;
+        }
         for (UINT i = 0; i < kVbSaxReaderMemberCount; i++) {
-            if (sax_ieq_u16(nm.c_str(), kVbSaxReaderMembers[i].name)) { *pfName = TRUE; return S_OK; }
+            if (sax_ieq_u16(nm.c_str(), kVbSaxReaderMembers[i].name))
+                return p2w_poke(pfName, (BOOL)TRUE) ? S_OK : E_POINTER_;
         }
         return S_OK;
     }
     HRESULT WINAPI FindName(WCHAR *szNameBuf, ULONG, ::ITypeInfo **ppTInfo, MEMBERID *rgMemId, USHORT *pcFound) override
     {
-        if (!pcFound || !tt_mem_writable(pcFound, sizeof(USHORT))) return E_POINTER_;
-        USHORT cap = *pcFound;
-        *pcFound = 0;
+        USHORT cap = 0;
+        if (!p2w_peek(&cap, pcFound) || !p2w_poke(pcFound, (USHORT)0)) return E_POINTER_;
         std::u16string nm;
         if (!safe_read_wstr(szNameBuf, &nm, false) || nm.empty()) return E_INVALIDARG_;
         if (!cap) return S_OK;
@@ -3027,10 +3031,15 @@ public:
             }
         }
         if (!matched) return S_OK;
-        HRESULT hr = GetTypeInfo(0, &ppTInfo[0]);
+        ::ITypeInfo *ti = nullptr;
+        HRESULT hr = GetTypeInfo(0, &ti);
         if (hr < 0) return hr;
-        rgMemId[0] = found;
-        *pcFound = 1;
+        if (!p2w_poke(&ppTInfo[0], ti)) { ti->Release(); return E_POINTER_; }
+        if (!p2w_poke(&rgMemId[0], found) || !p2w_poke(pcFound, (USHORT)1)) {
+            p2w_poke(&ppTInfo[0], (::ITypeInfo *)nullptr);
+            ti->Release();
+            return E_POINTER_;
+        }
         return S_OK;
     }
     void WINAPI ReleaseTLibAttr(TLIBATTR *p) override { if (p) tt_heap_free(p); }
@@ -3055,9 +3064,9 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER_;
+        if (!p2w_poke(pp, (TYPEATTR *)nullptr)) return E_POINTER_;
         auto *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
-        if (!ta) { *pp = nullptr; return E_OUTOFMEMORY_; }
+        if (!ta) return E_OUTOFMEMORY_;
         ta->guid = iid_;
         ta->typekind = 4; /* TKIND_DISPATCH */
         ta->cFuncs = (WORD)kVbSaxReaderMemberCount;
@@ -3068,19 +3077,20 @@ public:
         ta->wTypeFlags = 0x1040u; /* TYPEFLAG_FDUAL | TYPEFLAG_FDISPATCHABLE */
         ta->memidConstructor = -1;
         ta->memidDestructor = -1;
-        *pp = ta;
+        if (!p2w_poke(pp, ta)) { tt_heap_free(ta); return E_POINTER_; }
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(ITypeComp **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER_;
-        *p = new (std::nothrow) SimpleSaxTypeComp(this);
-        return *p ? S_OK : E_OUTOFMEMORY_;
+        if (!p2w_poke(p, (ITypeComp *)nullptr)) return E_POINTER_;
+        auto *tc = new (std::nothrow) SimpleSaxTypeComp(this);
+        if (!tc) return E_OUTOFMEMORY_;
+        if (!p2w_poke(p, static_cast<ITypeComp *>(tc))) { tc->Release(); return E_POINTER_; }
+        return S_OK;
     }
     HRESULT WINAPI GetFuncDesc(UINT index, FUNCDESC **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER_;
-        *p = nullptr;
+        if (!p2w_poke(p, (FUNCDESC *)nullptr)) return E_POINTER_;
         if (index >= kVbSaxReaderMemberCount) return TYPE_E_ELEMENTNOTFOUND_;
         const SaxDispMember &m = kVbSaxReaderMembers[index];
         size_t off = (sizeof(FUNCDESC) + 15u) & ~(size_t)15u;
@@ -3103,27 +3113,25 @@ public:
                 fd->lprgelemdescParam[i].paramdesc.wParamFlags = 1 /* PARAMFLAG_FIN */;
             }
         }
-        *p = fd;
+        if (!p2w_poke(p, fd)) { tt_heap_free(fd); return E_POINTER_; }
         return S_OK;
     }
     HRESULT WINAPI GetVarDesc(UINT, VARDESC **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER_;
-        *p = nullptr;
+        if (!p2w_poke(p, (VARDESC *)nullptr)) return E_POINTER_;
         return TYPE_E_ELEMENTNOTFOUND_;
     }
     HRESULT WINAPI GetNames(MEMBERID memid, BSTR *rgBstrNames, UINT cMaxNames, UINT *pcNames) override
     {
-        if (!pcNames || !tt_mem_writable(pcNames, sizeof(UINT))) return E_POINTER_;
-        *pcNames = 0;
-        if (cMaxNames && !tt_probe_write_array(rgBstrNames, cMaxNames, sizeof(BSTR))) return E_POINTER_;
+        if (!p2w_poke(pcNames, (UINT)0)) return E_POINTER_;
+        if (cMaxNames && (!rgBstrNames || !tt_probe_write_array(rgBstrNames, cMaxNames, sizeof(BSTR)))) return E_POINTER_;
         for (UINT i = 0; i < kVbSaxReaderMemberCount; i++) {
             if (kVbSaxReaderMembers[i].id == memid) {
                 if (cMaxNames > 0) {
                     BSTR b = tt_SysAllocString(reinterpret_cast<const WCHAR *>(kVbSaxReaderMembers[i].name));
                     if (!b) return E_OUTOFMEMORY_;
-                    rgBstrNames[0] = b;
-                    *pcNames = 1;
+                    if (!p2w_poke(&rgBstrNames[0], b)) { tt_SysFreeString(b); return E_POINTER_; }
+                    if (!p2w_poke(pcNames, (UINT)1)) { p2w_poke(&rgBstrNames[0], (BSTR)nullptr); tt_SysFreeString(b); return E_POINTER_; }
                 }
                 return S_OK;
             }
@@ -3132,14 +3140,12 @@ public:
     }
     HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *pRef) override
     {
-        if (!pRef || !tt_mem_writable(pRef, sizeof(HREFTYPE))) return E_POINTER_;
-        *pRef = 0;
+        if (!p2w_poke(pRef, (HREFTYPE)0)) return E_POINTER_;
         return TYPE_E_ELEMENTNOTFOUND_;
     }
     HRESULT WINAPI GetImplTypeFlags(UINT, INT *pFlags) override
     {
-        if (!pFlags || !tt_mem_writable(pFlags, sizeof(INT))) return E_POINTER_;
-        *pFlags = 0;
+        if (!p2w_poke(pFlags, (INT)0)) return E_POINTER_;
         return TYPE_E_ELEMENTNOTFOUND_;
     }
     HRESULT WINAPI GetIDsOfNames(WCHAR **rgszNames, UINT cNames, MEMBERID *pMemId) override
@@ -3150,12 +3156,14 @@ public:
             !tt::checked_mul((size_t)cNames, sizeof(MEMBERID), &ib))
             return E_INVALIDARG_;
         if (!rgszNames || !tt_mem_readable(rgszNames, nb) || !pMemId || !tt_mem_writable(pMemId, ib)) return E_POINTER_;
-        for (UINT i = 0; i < cNames; i++) pMemId[i] = -1;
+        for (UINT i = 0; i < cNames; i++) if (!p2w_poke(&pMemId[i], (MEMBERID)-1)) return E_POINTER_;
+        WCHAR *n0 = nullptr;
+        if (!p2w_peek(&n0, &rgszNames[0])) return E_POINTER_;
         std::u16string nm;
-        if (!safe_read_wstr(rgszNames[0], &nm, false) || nm.empty()) return DISP_E_UNKNOWN_;
+        if (!safe_read_wstr(n0, &nm, false) || nm.empty()) return DISP_E_UNKNOWN_;
         for (UINT i = 0; i < kVbSaxReaderMemberCount; i++) {
             if (sax_ieq_u16(nm.c_str(), kVbSaxReaderMembers[i].name)) {
-                pMemId[0] = kVbSaxReaderMembers[i].id;
+                if (!p2w_poke(&pMemId[0], kVbSaxReaderMembers[i].id)) return E_POINTER_;
                 return cNames == 1 ? S_OK : DISP_E_UNKNOWN_;
             }
         }
@@ -3171,10 +3179,10 @@ public:
     }
     HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pBstrName, BSTR *pBstrDoc, DWORD *pdwHelp, BSTR *pBstrHelp) override
     {
-        if (pBstrName && !tt_mem_writable(pBstrName, sizeof(BSTR))) return E_POINTER_;
-        if (pBstrDoc && !tt_mem_writable(pBstrDoc, sizeof(BSTR))) return E_POINTER_;
-        if (pdwHelp && !tt_mem_writable(pdwHelp, sizeof(DWORD))) return E_POINTER_;
-        if (pBstrHelp && !tt_mem_writable(pBstrHelp, sizeof(BSTR))) return E_POINTER_;
+        if (pBstrName && !p2w_poke(pBstrName, (BSTR)nullptr)) return E_POINTER_;
+        if (pBstrDoc && !p2w_poke(pBstrDoc, (BSTR)nullptr)) return E_POINTER_;
+        if (pdwHelp && !p2w_poke(pdwHelp, (DWORD)0)) return E_POINTER_;
+        if (pBstrHelp && !p2w_poke(pBstrHelp, (BSTR)nullptr)) return E_POINTER_;
         const char16_t *found = nullptr;
         if (memid == -1) found = u"IVBSAXXMLReader";
         else {
@@ -3183,41 +3191,38 @@ public:
             }
         }
         if (!found) return TYPE_E_ELEMENTNOTFOUND_;
-        if (pBstrName) *pBstrName = tt_SysAllocString(reinterpret_cast<const WCHAR *>(found));
-        if (pBstrDoc) *pBstrDoc = nullptr;
-        if (pdwHelp) *pdwHelp = 0;
-        if (pBstrHelp) *pBstrHelp = nullptr;
+        if (pBstrName) {
+            BSTR b = tt_SysAllocString(reinterpret_cast<const WCHAR *>(found));
+            if (!b) return E_OUTOFMEMORY_;
+            if (!p2w_poke(pBstrName, b)) { tt_SysFreeString(b); return E_POINTER_; }
+        }
         return S_OK;
     }
     HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *pDll, BSTR *pName, WORD *pOrd) override
     {
-        if (pDll && tt_mem_writable(pDll, sizeof(BSTR))) *pDll = nullptr;
-        if (pName && tt_mem_writable(pName, sizeof(BSTR))) *pName = nullptr;
-        if (pOrd && tt_mem_writable(pOrd, sizeof(WORD))) *pOrd = 0;
+        if (pDll && !p2w_poke(pDll, (BSTR)nullptr)) return E_POINTER_;
+        if (pName && !p2w_poke(pName, (BSTR)nullptr)) return E_POINTER_;
+        if (pOrd && !p2w_poke(pOrd, (WORD)0)) return E_POINTER_;
         return TYPE_E_BADMODULEKIND_;
     }
     HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ::ITypeInfo **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER_;
-        *p = nullptr;
+        if (!p2w_poke(p, (::ITypeInfo *)nullptr)) return E_POINTER_;
         return TYPE_E_ELEMENTNOTFOUND_;
     }
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER_;
-        *p = nullptr;
+        if (!p2w_poke(p, (void *)nullptr)) return E_POINTER_;
         return TYPE_E_BADMODULEKIND_;
     }
     HRESULT WINAPI CreateInstance(IUnknown *, const GUID &, void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER_;
-        *p = nullptr;
+        if (!p2w_poke(p, (void *)nullptr)) return E_POINTER_;
         return TYPE_E_BADMODULEKIND_;
     }
     HRESULT WINAPI GetMops(MEMBERID memid, BSTR *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER_;
-        *p = nullptr;
+        if (!p2w_poke(p, (BSTR)nullptr)) return E_POINTER_;
         if (memid != -1) {
             bool found = false;
             for (UINT i = 0; i < kVbSaxReaderMemberCount; i++) {
@@ -3229,14 +3234,11 @@ public:
     }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **p, UINT *i) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER_;
-        *p = nullptr;
-        if (i) {
-            if (!tt_mem_writable(i, sizeof(UINT))) return E_POINTER_;
-            *i = 0;
-        }
-        *p = new (std::nothrow) SimpleSaxTypeLib(iid_);
-        if (!*p) return E_OUTOFMEMORY_;
+        if (!p2w_poke(p, (ITypeLib *)nullptr)) return E_POINTER_;
+        if (i && !p2w_poke(i, (UINT)0)) return E_POINTER_;
+        auto *tl = new (std::nothrow) SimpleSaxTypeLib(iid_);
+        if (!tl) return E_OUTOFMEMORY_;
+        if (!p2w_poke(p, static_cast<ITypeLib *>(tl))) { tl->Release(); return E_POINTER_; }
         return S_OK;
     }
     void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) tt_heap_free(p); }
@@ -3248,13 +3250,11 @@ SimpleSaxTypeComp::SimpleSaxTypeComp(SimpleSaxTypeInfo *ti) : ti_(ti) { if (ti_)
 SimpleSaxTypeComp::~SimpleSaxTypeComp() { if (ti_) ti_->Release(); }
 HRESULT WINAPI SimpleSaxTypeComp::Bind(WCHAR *szName, ULONG, WORD wFlags, ::ITypeInfo **ppTInfo, int *pDescKind, BINDPTR *pBindPtr)
 {
-    if (!ppTInfo || !tt_mem_writable(ppTInfo, sizeof(void *)) ||
-        !pDescKind || !tt_mem_writable(pDescKind, sizeof(int)) ||
-        !pBindPtr || !tt_mem_writable(pBindPtr, sizeof(BINDPTR)))
+    BINDPTR zbp{};
+    if (!p2w_poke(ppTInfo, (::ITypeInfo *)nullptr) ||
+        !p2w_poke(pDescKind, 0 /* DESCKIND_NONE */) ||
+        !p2w_poke(pBindPtr, zbp))
         return E_POINTER_;
-    *ppTInfo = nullptr;
-    *pDescKind = 0 /* DESCKIND_NONE */;
-    memset(pBindPtr, 0, sizeof(BINDPTR));
     std::u16string nm;
     if (!safe_read_wstr(szName, &nm, false) || nm.empty()) return E_INVALIDARG_;
     for (UINT i = 0; i < kVbSaxReaderMemberCount; i++) {
@@ -3263,10 +3263,19 @@ HRESULT WINAPI SimpleSaxTypeComp::Bind(WCHAR *szName, ULONG, WORD wFlags, ::ITyp
             FUNCDESC *fd = nullptr;
             HRESULT hr = ti_->GetFuncDesc(i, &fd);
             if (hr < 0) return hr;
+            BINDPTR bp{};
+            bp.lpfuncdesc = fd;
             ti_->AddRef();
-            *ppTInfo = ti_;
-            *pDescKind = 1 /* DESCKIND_FUNCDESC */;
-            pBindPtr->lpfuncdesc = fd;
+            if (!p2w_poke(ppTInfo, static_cast<::ITypeInfo *>(ti_)) ||
+                !p2w_poke(pDescKind, 1 /* DESCKIND_FUNCDESC */) ||
+                !p2w_poke(pBindPtr, bp)) {
+                p2w_poke(ppTInfo, (::ITypeInfo *)nullptr);
+                p2w_poke(pDescKind, 0);
+                p2w_poke(pBindPtr, zbp);
+                ti_->ReleaseFuncDesc(fd);
+                ti_->Release();
+                return E_POINTER_;
+            }
             return S_OK;
         }
     }
@@ -3274,32 +3283,36 @@ HRESULT WINAPI SimpleSaxTypeComp::Bind(WCHAR *szName, ULONG, WORD wFlags, ::ITyp
 }
 HRESULT WINAPI SimpleSaxTypeComp::BindType(WCHAR *szName, ULONG, ::ITypeInfo **ppTInfo, ::ITypeComp **ppTComp)
 {
-    if (!ppTInfo || !tt_mem_writable(ppTInfo, sizeof(void *)) || !ppTComp || !tt_mem_writable(ppTComp, sizeof(void *)))
+    if (!p2w_poke(ppTInfo, (::ITypeInfo *)nullptr) || !p2w_poke(ppTComp, (::ITypeComp *)nullptr))
         return E_POINTER_;
-    *ppTInfo = nullptr;
-    *ppTComp = nullptr;
     std::u16string nm;
     if (!safe_read_wstr(szName, &nm, false) || nm.empty()) return E_INVALIDARG_;
     if (sax_ieq_u16(nm.c_str(), u"IVBSAXXMLReader")) {
         ti_->AddRef();
-        *ppTInfo = ti_;
         AddRef();
-        *ppTComp = this;
+        if (!p2w_poke(ppTInfo, static_cast<::ITypeInfo *>(ti_)) ||
+            !p2w_poke(ppTComp, static_cast<::ITypeComp *>(this))) {
+            p2w_poke(ppTInfo, (::ITypeInfo *)nullptr);
+            p2w_poke(ppTComp, (::ITypeComp *)nullptr);
+            ti_->Release();
+            Release();
+            return E_POINTER_;
+        }
     }
     return S_OK;
 }
 HRESULT WINAPI SimpleSaxTypeLib::GetTypeInfo(UINT idx, ::ITypeInfo **ppTInfo)
 {
-    if (!ppTInfo || !tt_mem_writable(ppTInfo, sizeof(void *))) return E_POINTER_;
-    *ppTInfo = nullptr;
+    if (!p2w_poke(ppTInfo, (::ITypeInfo *)nullptr)) return E_POINTER_;
     if (idx != 0) return TYPE_E_ELEMENTNOTFOUND_;
-    *ppTInfo = new (std::nothrow) SimpleSaxTypeInfo(iid_);
-    return *ppTInfo ? S_OK : E_OUTOFMEMORY_;
+    auto *ti = new (std::nothrow) SimpleSaxTypeInfo(iid_);
+    if (!ti) return E_OUTOFMEMORY_;
+    if (!p2w_poke(ppTInfo, static_cast<::ITypeInfo *>(ti))) { ti->Release(); return E_POINTER_; }
+    return S_OK;
 }
 HRESULT WINAPI SimpleSaxTypeLib::GetTypeComp(::ITypeComp **ppTComp)
 {
-    if (!ppTComp || !tt_mem_writable(ppTComp, sizeof(void *))) return E_POINTER_;
-    *ppTComp = nullptr;
+    if (!p2w_poke(ppTComp, (::ITypeComp *)nullptr)) return E_POINTER_;
     auto *ti = new (std::nothrow) SimpleSaxTypeInfo(iid_);
     if (!ti) return E_OUTOFMEMORY_;
     HRESULT hr = ti->GetTypeComp(ppTComp);
@@ -4140,6 +4153,7 @@ struct SomModel {
     std::string id;
     std::string annotation_xml;
     std::vector<std::shared_ptr<SomTypeData>> types;
+    std::unordered_map<std::string, std::shared_ptr<SomTypeData>> types_by_name;
     std::vector<std::shared_ptr<SomElementData>> elements;
     std::vector<std::shared_ptr<SomAttrData>> attributes;
     std::vector<std::shared_ptr<SomAttrGroupData>> attr_groups;
@@ -4938,13 +4952,30 @@ static std::shared_ptr<SomTypeData> get_or_make_builtin_type(SomModel &m, const 
     return t;
 }
 
+template <class Map>
+static bool som_map_oom_ok(const Map &m, size_t extra_bytes = 0)
+{
+    size_t next_sz = 0, need = sizeof(typename Map::value_type) + 64u;
+    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz) ||
+        !tt::checked_add(need, extra_bytes, &need))
+        return false;
+    const size_t bc = m.bucket_count();
+    if (next_sz >= bc) {
+        const size_t next_b = std::max<size_t>(bc, (size_t)16u);
+        size_t bbytes = 0;
+        if (!tt::checked_mul(next_b, (size_t)3u * sizeof(void *), &bbytes) ||
+            !tt::checked_add(need, bbytes, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 static std::shared_ptr<SomTypeData> resolve_type_ref(SomModel &m, const std::string &qname)
 {
     if (qname.empty()) return get_or_make_builtin_type(m, "anyType");
     std::string local = strip_prefix(qname);
-    for (auto &t : m.types) {
-        if (t && t->name == local) return t;
-    }
+    auto it = m.types_by_name.find(local);
+    if (it != m.types_by_name.end()) return it->second;
     return get_or_make_builtin_type(m, local);
 }
 
@@ -5182,14 +5213,23 @@ static std::shared_ptr<SomElementData> parse_xsd_element(SomModel &m, xmlNodePtr
             }
         }
     }
-    /* Resolve keyref -> key (weak_ptr prevents cyclic refcount leaks) */
+    /* Resolve keyref -> key in O(K) via name index (weak_ptr prevents cyclic refcount leaks) */
+    bool has_keyref = false;
     for (auto &ic : e->id_constraints) {
-        if (ic && ic->item_type == kSomKeyref && !ic->refer_name.empty()) {
-            for (auto &k : e->id_constraints) {
-                if (k && k != ic && k->item_type != kSomKeyref && k->name == ic->refer_name) {
-                    ic->ref_key = k;
-                    break;
-                }
+        if (ic && ic->item_type == kSomKeyref && !ic->refer_name.empty()) { has_keyref = true; break; }
+    }
+    if (has_keyref) {
+        std::unordered_map<std::string, std::shared_ptr<SomIdConstraintData>> keys_by_name;
+        for (auto &k : e->id_constraints) {
+            if (k && k->item_type != kSomKeyref && keys_by_name.find(k->name) == keys_by_name.end()) {
+                if (!som_map_oom_ok(keys_by_name, k->name.size())) return nullptr;
+                keys_by_name.emplace(k->name, k);
+            }
+        }
+        for (auto &ic : e->id_constraints) {
+            if (ic && ic->item_type == kSomKeyref && !ic->refer_name.empty()) {
+                auto it = keys_by_name.find(ic->refer_name);
+                if (it != keys_by_name.end()) ic->ref_key = it->second;
             }
         }
     }
@@ -5208,10 +5248,17 @@ static std::shared_ptr<SomModel> build_som_model(xmlDocPtr doc, const char *targ
     m->version = xsd_attr(root, "version");
     m->id = xsd_attr(root, "id");
 
-    /* First pass: collect named types so element/attr refs resolve cleanly */
+    /* First pass: collect named types so element/attr refs resolve cleanly in O(1) */
     for (xmlNodePtr c = root->children; c; c = c->next) {
         if (is_xsd_elem(c, "simpleType") || is_xsd_elem(c, "complexType")) {
-            if (auto t = parse_xsd_type(*m, c, m->target_ns, 0)) m->types.push_back(std::move(t));
+            if (auto t = parse_xsd_type(*m, c, m->target_ns, 0)) {
+                if (!tt::try_vec_grow(m->types, m->types.size() + 1)) return nullptr;
+                if (m->types_by_name.find(t->name) == m->types_by_name.end()) {
+                    if (!som_map_oom_ok(m->types_by_name, t->name.size())) return nullptr;
+                    m->types_by_name.emplace(t->name, t);
+                }
+                m->types.push_back(std::move(t));
+            }
         }
     }
     /* Second pass: elements, attributes, attributeGroups, groups, notations, imports/includes */
@@ -5265,13 +5312,30 @@ static std::shared_ptr<SomModel> build_som_model(xmlDocPtr doc, const char *targ
             if (!loc.empty()) m->schema_locations.push_back(loc);
         }
     }
-    /* Resolve element substitution groups (weak_ptr prevents cyclic refcount leaks) */
+    /* Resolve element substitution groups in O(E) (weak_ptr prevents cyclic refcount leaks) */
+    bool has_subst = false;
     for (auto &e : m->elements) {
-        if (!e->subst_group_name.empty()) {
-            for (auto &other : m->elements) {
-                if (other != e && other->name == e->subst_group_name) {
-                    e->subst_group = other;
-                    break;
+        if (e && !e->subst_group_name.empty()) { has_subst = true; break; }
+    }
+    if (has_subst) {
+        struct ElemSlot { std::shared_ptr<SomElementData> first, second; };
+        std::unordered_map<std::string, ElemSlot> elems_by_name;
+        for (auto &e : m->elements) {
+            if (!e) continue;
+            auto it = elems_by_name.find(e->name);
+            if (it == elems_by_name.end()) {
+                if (!som_map_oom_ok(elems_by_name, e->name.size())) return nullptr;
+                elems_by_name.emplace(e->name, ElemSlot{ e, {} });
+            } else if (!it->second.second) {
+                it->second.second = e;
+            }
+        }
+        for (auto &e : m->elements) {
+            if (e && !e->subst_group_name.empty()) {
+                auto it = elems_by_name.find(e->subst_group_name);
+                if (it != elems_by_name.end()) {
+                    const auto &cand = (it->second.first != e) ? it->second.first : it->second.second;
+                    if (cand) e->subst_group = cand;
                 }
             }
         }
@@ -6013,10 +6077,13 @@ HRESULT tt_p2_web_xhr_notify_callback(tt::IUnknown *guest_cb, tt::IUnknown *xhr,
         { tt::AppCall app; hr = cb2->OnError(xhr, err_hr); }
         return hr;
     }
-    std::u16string st_u16 = u"OK";
-    if (status_text) safe_read_wstr(status_text, &st_u16, true);
     tt::CallRefs cb_refs;
-    WCHAR *gst = stage_guest_wstr_i(cb_refs, st_u16);
+    WCHAR *gst = nullptr;
+    {
+        std::u16string st_u16 = u"OK";
+        if (status_text) safe_read_wstr(status_text, &st_u16, true);
+        gst = stage_guest_wstr_i(cb_refs, st_u16);
+    }
     if (!gst) return E_OUTOFMEMORY_;
     HRESULT hr;
     { tt::AppCall app; hr = cb2->OnHeadersAvailable(xhr, status, gst); }

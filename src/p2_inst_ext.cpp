@@ -38,9 +38,12 @@
 #include "util/readdir.h"
 #include "util/com_slots.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "com.h"
 #include "util/k32_alloc.h"
+
+extern int tt_sync_folder(const char *path); /* process_env.cpp */
 
 #include <openssl/evp.h>
 #include <dirent.h>
@@ -1513,15 +1516,15 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
     int fl = fcntl(fd, F_GETFL);
     if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
 
-    std::shared_ptr<WimArchive> arch(new (std::nothrow) WimArchive());
+    auto arch = tt::try_make_shared<WimArchive>();
     std::unique_ptr<WimHandleObj> obj(new (std::nothrow) WimHandleObj());
-    if (!arch || !obj) {
+    if (!arch || !obj || !tt::try_str_reserve(arch->unix_path, upath.size())) {
         close(fd);
         if (newly_created) unlink(upath.c_str());
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    arch->path = pw;
+    arch->path = std::move(pw);
     arch->unix_path = upath;
     arch->fd = fd;
     arch->access = desired_access;
@@ -1582,11 +1585,23 @@ static WINAPI HANDLE tt_WIMCreateFile(const WCHAR *path, DWORD desired_access, D
     obj->kind = WimHandleObj::FILE_H;
     obj->arch = std::move(arch);
 
-    if (creation_result) *creation_result = created ? WIM_CREATED_NEW_ : WIM_OPENED_EXISTING_;
+    DWORD res_val = created ? WIM_CREATED_NEW_ : WIM_OPENED_EXISTING_;
     tt::ScopedLock l(wim_lock);
+    if (!tt::try_alloc_probe(128)) {
+        obj.reset();
+        if (newly_created) unlink(upath.c_str());
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     uintptr_t hval = wim_next_handle++;
     while (!hval || wim_handles.count(hval)) hval = wim_next_handle++;
     wim_handles[hval] = std::move(obj);
+    if (creation_result && !tt_probe_poke_copy(creation_result, &res_val, sizeof(res_val))) {
+        wim_handles.erase(hval);
+        if (newly_created) unlink(upath.c_str());
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     tt_set_last_error(0);
     return (HANDLE)hval;
 }
@@ -2038,6 +2053,7 @@ struct WimApplyState {
     std::vector<WimEntry> entries;
     std::vector<WimCallbackEntry> cbs;
     u16str win_dst;
+    std::unordered_set<std::string> dirty_dirs;
 };
 
 static WINAPI BOOL tt_WIMApplyImage(HANDLE image, const WCHAR *path, DWORD flags)
@@ -2134,6 +2150,7 @@ static WINAPI BOOL tt_WIMApplyImage(HANDLE image, const WCHAR *path, DWORD flags
                     struct timespec ts[2] = { tt_ft100_to_unix_timespec(e.atime ? e.atime : e.mtime), tt_ft100_to_unix_timespec(e.mtime) };
                     (void)futimens(out_fd, ts);
                 }
+                if (wok && tt_fd_sync(out_fd, false) != 0) wok = false;
                 if (close(out_fd) != 0) wok = false;
                 if (!wok || rename(tmp_path.c_str(), upath.c_str()) != 0) {
                     unlink(tmp_path.c_str());
@@ -2141,12 +2158,30 @@ static WINAPI BOOL tt_WIMApplyImage(HANDLE image, const WCHAR *path, DWORD flags
                     ok = false;
                     break;
                 }
+                size_t dsl = upath.rfind('/');
+                std::string dkey = (dsl != std::string::npos) ? upath.substr(0, dsl + 1) : std::string("./");
+                if (st->dirty_dirs.find(dkey) == st->dirty_dirs.end()) {
+                    size_t next_sz = 0, need = sizeof(std::string) + 64u, bbytes = 0;
+                    const size_t bc = st->dirty_dirs.bucket_count();
+                    bool can_ins = tt::checked_add(st->dirty_dirs.size(), (size_t)1u, &next_sz) &&
+                                   tt::checked_add(need, dkey.size(), &need);
+                    if (can_ins && next_sz >= bc) {
+                        const size_t next_b = std::max<size_t>(bc, (size_t)16u);
+                        can_ins = tt::checked_mul(next_b, (size_t)3u * sizeof(void *), &bbytes) &&
+                                  tt::checked_add(need, bbytes, &need);
+                    }
+                    if (can_ins && tt::try_alloc_probe(need)) st->dirty_dirs.insert(std::move(dkey));
+                    else if (tt_sync_folder(upath.c_str()) != 0) { err = ERROR_WRITE_FAULT_; ok = false; break; }
+                }
             }
         }
         if (!st->cbs.empty() && total > 0) {
             DWORD pct = (DWORD)(((i + 1) * 100u) / total);
             wim_dispatch_callbacks(st->cbs, WIM_MSG_PROGRESS_, pct, 0);
         }
+    }
+    for (const auto &d : st->dirty_dirs) {
+        if (tt_sync_folder(d.c_str()) != 0 && ok) { err = ERROR_WRITE_FAULT_; ok = false; }
     }
     apply_undo.end();
     delete st;
@@ -2533,12 +2568,19 @@ static WINAPI BOOL tt_WIMCopyFile(const WCHAR *existing, const WCHAR *dest, void
     if (ok) {
         int dfd = raw->dfd;
         raw->dfd = -1;
-        if (close(dfd) != 0 || rename(raw->tmp_path.c_str(), raw->ud.c_str()) != 0) {
+        bool wok = (tt_fd_sync(dfd, false) == 0);
+        if (close(dfd) != 0) wok = false;
+        if (!wok || rename(raw->tmp_path.c_str(), raw->ud.c_str()) != 0) {
             ok = false;
             tt_set_last_error(ERROR_WRITE_FAULT_);
         } else {
             raw->tmp_path.clear();
-            tt_set_last_error(0);
+            if (tt_sync_folder(raw->ud.c_str()) != 0) {
+                ok = false;
+                tt_set_last_error(ERROR_WRITE_FAULT_);
+            } else {
+                tt_set_last_error(0);
+            }
         }
     }
     delete raw;
@@ -2842,9 +2884,14 @@ static WINAPI BOOL tt_WIMExtractImagePath(HANDLE image, const WCHAR *image_path,
     int out_fd = wim_open_unique_tmp(udst, tmp_path, 0644);
     if (out_fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     bool wok = !fdata.size() || tt_write_all_fd(out_fd, fdata.data(), fdata.size());
+    if (wok && tt_fd_sync(out_fd, false) != 0) wok = false;
     if (close(out_fd) != 0) wok = false;
     if (!wok || rename(tmp_path.c_str(), udst.c_str()) != 0) {
         unlink(tmp_path.c_str());
+        tt_set_last_error(ERROR_WRITE_FAULT_);
+        return FALSE;
+    }
+    if (tt_sync_folder(udst.c_str()) != 0) {
         tt_set_last_error(ERROR_WRITE_FAULT_);
         return FALSE;
     }
@@ -3269,6 +3316,10 @@ static WINAPI BOOL tt_WIMSplitFile(HANDLE wim, const WCHAR *part_path, int64_t *
             tt_set_last_error(ERROR_WRITE_FAULT_);
             return FALSE;
         }
+    }
+    if (!staged.empty() && tt_sync_folder(staged[0].second.c_str()) != 0) {
+        tt_set_last_error(ERROR_WRITE_FAULT_);
+        return FALSE;
     }
     tt_set_last_error(0);
     return TRUE;
@@ -5154,9 +5205,29 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         if (!w.empty()) {
             auto pSp = lookup_api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW");
             if (pSp) {
-                WCHAR buf[1024] = {};
-                DWORD n = pSp(nullptr, (const WCHAR *)w.c_str(), (const WCHAR *)u".exe", 1024, buf, nullptr);
-                if (n > 0 && n < 1024) w.assign((const char16_t *)buf, n);
+                WCHAR sbo[1024];
+                DWORD n = pSp(nullptr, (const WCHAR *)w.c_str(), (const WCHAR *)u".exe", 1024, sbo, nullptr);
+                if (n > 0 && n < 1024) {
+                    if (!tt::try_str_reset_resize(w, n)) return E_OUTOFMEMORY;
+                    memcpy(&w[0], sbo, (size_t)n * sizeof(WCHAR));
+                } else if (n >= 1024) {
+                    DWORD cap = n;
+                    for (int tries = 0; tries < 4; tries++) {
+                        size_t bytes = 0;
+                        if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &bytes) || !tt::can_alloc_hw(bytes))
+                            return E_OUTOFMEMORY;
+                        std::unique_ptr<WCHAR[]> dyn(new (std::nothrow) WCHAR[cap]);
+                        if (!dyn) return E_OUTOFMEMORY;
+                        DWORD got = pSp(nullptr, (const WCHAR *)w.c_str(), (const WCHAR *)u".exe", cap, dyn.get(), nullptr);
+                        if (got == 0) break;
+                        if (got < cap) {
+                            if (!tt::try_str_reset_resize(w, got)) return E_OUTOFMEMORY;
+                            memcpy(&w[0], dyn.get(), (size_t)got * sizeof(WCHAR));
+                            break;
+                        }
+                        cap = got;
+                    }
+                }
             }
         }
         tt::ScopedLock l(mstask_lock);
