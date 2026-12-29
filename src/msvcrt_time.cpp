@@ -348,14 +348,16 @@ template <crt_dll D> static int64_t crt_mktime(ms_tm *t, int64_t max, bool local
         r = f + s.timezone;
         if (t->tm_isdst > 0 || (t->tm_isdst < 0 && s.daylight && tz_us_isindst(&n, s.dstbias))) r += s.dstbias;
     } else if (local) {
-        int dst, off = host_offset(f, &dst);
-        r = f - off;
-        int dst2, off2 = host_offset(r, &dst2);   /* the offset at the result decides (DST edges) */
-        r = f - off2;
-        /* the caller's flag wins: summer-time fields in winter are an hour earlier, and the other way round */
-        if (t->tm_isdst == 0 && dst2) r += 3600;
-        else if (t->tm_isdst > 0 && !dst2) r -= 3600;
-        (void)dst;
+        /* Evaluate at standard-time UTC (f + _timezone) so the repeated autumn hour picks standard time and
+         * the missing spring hour picks daylight time regardless of zone sign, and shift by _dstbias (TIME-18). */
+        int dst = 0, off = host_offset(f + s.timezone, &dst);
+        int64_t r_std = dst ? f - off - s.dstbias : f - off;
+        if (r_std != f + s.timezone) {
+            off = host_offset(r_std, &dst);
+            r_std = dst ? f - off - s.dstbias : f - off;
+        }
+        r = r_std;
+        if (t->tm_isdst > 0 || (t->tm_isdst < 0 && dst)) r += s.dstbias;
     }
     if (r < 0 || r > max) return -1;
     ms_tm n;

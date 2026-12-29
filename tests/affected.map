@@ -21001,3 +21001,10 @@ src/avrt.cpp                          ^test_p3_stack_bytes_w1_1440\b
 src/dbghelp.cpp                       ^test_p3_stack_bytes_w1_1440\b
 src/powrprof.cpp                      ^test_p3_stack_bytes_w1_1440\b
 tests/test_p3_stack_bytes_w1_1440.c   ^test_p3_stack_bytes_w1_1440\b
+
+# test_p3_gdi_time_acm_1440: TIME-18 mktime _dstbias & DST transition parity + GD-10/11, GD-13/13b, ACM-1
+src/msvcrt_time.cpp                   ^test_p3_gdi_time_acm_1440\b
+src/gdi_blit.cpp                      ^test_p3_gdi_time_acm_1440\b
+src/gdi_dc.cpp                        ^test_p3_gdi_time_acm_1440\b
+src/msacm.cpp                         ^test_p3_gdi_time_acm_1440\b
+tests/test_p3_gdi_time_acm_1440.c     ^test_p3_gdi_time_acm_1440\b
