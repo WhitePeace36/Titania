@@ -705,35 +705,15 @@ HRESULT remove_handler(Handlers &h, EventRegistrationToken t)
 
 /* ------------------------------------------------------------------ controller objects */
 
-template <class T>
-struct SelfPin {
-    T *self;
-    tt::UnwindUndo undo;
-    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<T *>(p)->Release(); }
-    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel)
-    {
-        self->AddRef();
-        undo.held(self);
-    }
-    __attribute__((always_inline)) ~SelfPin()
-    {
-        undo.back();
-        undo.end();
-        self->Release();
-    }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-
 template <class O> struct ControllerPart final : Part<IGameController, O> {
     Handlers headset_on, headset_off, user;
     using Part<IGameController, O>::Part;
     ~ControllerPart() { for (Handlers *h : { &headset_on, &headset_off, &user }) for (auto &e : h->list) e.second->release(); }
-    HRESULT WINAPI add_HeadsetConnected(tt::IUnknown *h, EventRegistrationToken *t) override { SelfPin<O> pin(this->o_); return add_handler(headset_on, h, t); }
+    HRESULT WINAPI add_HeadsetConnected(tt::IUnknown *h, EventRegistrationToken *t) override { tt::SelfPin<O> pin(this->o_); return add_handler(headset_on, h, t); }
     HRESULT WINAPI remove_HeadsetConnected(EventRegistrationToken t) override { return remove_handler(headset_on, t); }
-    HRESULT WINAPI add_HeadsetDisconnected(tt::IUnknown *h, EventRegistrationToken *t) override { SelfPin<O> pin(this->o_); return add_handler(headset_off, h, t); }
+    HRESULT WINAPI add_HeadsetDisconnected(tt::IUnknown *h, EventRegistrationToken *t) override { tt::SelfPin<O> pin(this->o_); return add_handler(headset_off, h, t); }
     HRESULT WINAPI remove_HeadsetDisconnected(EventRegistrationToken t) override { return remove_handler(headset_off, t); }
-    HRESULT WINAPI add_UserChanged(tt::IUnknown *h, EventRegistrationToken *t) override { SelfPin<O> pin(this->o_); return add_handler(user, h, t); }
+    HRESULT WINAPI add_UserChanged(tt::IUnknown *h, EventRegistrationToken *t) override { tt::SelfPin<O> pin(this->o_); return add_handler(user, h, t); }
     HRESULT WINAPI remove_UserChanged(EventRegistrationToken t) override { return remove_handler(user, t); }
     HRESULT WINAPI get_Headset(IHeadset **v) override
     {

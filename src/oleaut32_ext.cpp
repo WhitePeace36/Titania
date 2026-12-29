@@ -54,17 +54,6 @@ WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lci
 
 namespace {
 
-struct SelfPin {
-    tt::IUnknown *u;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
-        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
-    { if (u) u->AddRef(); }
-    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-
 template <class F> F ext_api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
 struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
@@ -1430,34 +1419,8 @@ TT_GUID(IID_IFontEventsDisp_,    0x4EF6100A, 0xAF88, 0x11D0, 0x98, 0x46, 0x00, 0
 TT_GUID(IID_IPropertyNotifySink_, 0x9BFBBC02, 0xEFF1, 0x101A, 0x84, 0xED, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
 /* one connection point of a font (its container's lifetime); sinks are called without the lock held */
 struct FontPoint final : IConnectionPoint_ {
-    struct SinkBox {
-        LONG refs = 1;
-        tt::IUnknown *p;
-        explicit SinkBox(tt::IUnknown *u) : p(u) {}
-        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-        void unpin()
-        {
-            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                tt::IUnknown *u = p;
-                delete this;
-                tt::com_release_safe(u);
-            }
-        }
-    };
-    class SinkRef {
-        SinkBox *b_ = nullptr;
-    public:
-        SinkRef() = default;
-        explicit SinkRef(SinkBox *b) : b_(b) {}
-        SinkRef(const SinkRef &o) : b_(o.b_) { if (b_) b_->pin(); }
-        SinkRef(SinkRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
-        SinkRef &operator=(const SinkRef &o) { if (this != &o) { if (o.b_) o.b_->pin(); reset(); b_ = o.b_; } return *this; }
-        SinkRef &operator=(SinkRef &&o) noexcept { if (this != &o) { reset(); b_ = o.b_; o.b_ = nullptr; } return *this; }
-        ~SinkRef() { reset(); }
-        void reset() { SinkBox *old = b_; b_ = nullptr; if (old) old->unpin(); }
-        SinkBox *detach() { SinkBox *old = b_; b_ = nullptr; return old; }
-        SinkBox *operator->() const { return b_; }
-    };
+    using SinkBox = tt::ComBoxNode<tt::IUnknown>;
+    using SinkRef = tt::ComBox<tt::IUnknown>;
     OleFontImpl *o = nullptr;
     const GUID *iid = nullptr;
     std::map<DWORD, SinkRef> sinks;
@@ -1713,7 +1676,7 @@ struct OleFontImpl final : IFont_ {
     {
         if (!other) return E_POINTER;
         if (!tt_probe_com_iface(other, 18, true)) return E_INVALIDARG;
-        SelfPin self_pin(static_cast<IFont_ *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<IFont_ *>(this));
         BSTR oname = nullptr; CY_ osz = {}; SHORT ow = 0, oc = 0; BOOL oi = 0, ou = 0, os = 0;
         HRESULT hr;
         { tt::AppCall app; hr = other->get_Name(&oname); }
@@ -1790,7 +1753,7 @@ std::vector<tt::IUnknown *> FontPoint::snapshot()
         tt::ScopedLock l(o->lock);
         boxes.reserve(sinks.size());
         for (const auto &s : sinks) {
-            SinkBox *b = s.second.operator->();
+            SinkBox *b = s.second.node();
             b->pin();
             boxes.push_back(b);
         }
@@ -1799,9 +1762,9 @@ std::vector<tt::IUnknown *> FontPoint::snapshot()
     std::vector<tt::IUnknown *> v;
     v.reserve(boxes.size());
     for (SinkBox *b : boxes) {
-        if (tt::com_addref_safe(b->p)) {
-            v.push_back(b->p);
-            refs.hold(b->p, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        if (tt::com_addref_safe(b->ptr)) {
+            v.push_back(b->ptr);
+            refs.hold(b->ptr, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         }
     }
     for (SinkBox *b : boxes) refs.undo(b);
@@ -1830,7 +1793,7 @@ HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
 {
     if (!sink || !cookie || !tt_mem_writable(cookie, sizeof(DWORD))) return E_POINTER;
     if (!tt_probe_com_iface(sink, 3, true)) return E_POINTER;
-    SelfPin self_pin(static_cast<IFont_ *>(o));
+    tt::SelfPin<tt::IUnknown> self_pin(static_cast<IFont_ *>(o));
     *cookie = 0;
     tt::IUnknown *s = nullptr;
     HRESULT qhr;
@@ -1839,9 +1802,8 @@ HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
     if (qhr < 0 || !s) return (HRESULT)0x80040202;   /* CONNECT_E_CANNOTCONNECT */
     const size_t need = (*iid == IID_IPropertyNotifySink_) ? 4 : 7;
     if (!tt_probe_com_iface(s, need, true)) { tt::com_release_safe(s); return (HRESULT)0x80040202; }
-    SinkBox *raw = new (std::nothrow) SinkBox(s);
-    if (!raw) { tt::com_release_safe(s); return E_OUTOFMEMORY; }
-    SinkRef box(raw);
+    SinkRef box = SinkRef::adopt(s);
+    if (!box) return E_OUTOFMEMORY;
     DWORD ck = 0;
     {
         tt::ScopedLock l(o->lock);
@@ -1916,12 +1878,12 @@ struct FontConnEnum final : tt_snap::IEnumBase<tt_snap::CONNECTDATA_> {
         ULONG done = 0;
         for (ULONG k = 0; k < todo; k++) {
             const auto &e = items[base + k];
-            if (!tt::com_addref_safe(e.second->p)) {
+            if (!tt::com_addref_safe(e.second.get())) {
                 if (got) { ULONG zero = 0; (void)tt_poke_copy(got, &zero, sizeof zero); }
                 return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
             }
-            refs.hold(e.second->p, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-            tt_snap::CONNECTDATA_ cd{ e.second->p, e.first };
+            refs.hold(e.second.get(), [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            tt_snap::CONNECTDATA_ cd{ e.second.get(), e.first };
             if (!tt_poke_copy(out + k, &cd, sizeof(cd))) {
                 if (got) { ULONG zero = 0; (void)tt_poke_copy(got, &zero, sizeof zero); }
                 return E_POINTER;
@@ -1929,7 +1891,7 @@ struct FontConnEnum final : tt_snap::IEnumBase<tt_snap::CONNECTDATA_> {
             done++;
         }
         if (got && !tt_poke_copy(got, &done, sizeof done)) return E_POINTER;
-        for (ULONG k = 0; k < done; k++) refs.give(items[base + k].second->p);
+        for (ULONG k = 0; k < done; k++) refs.give(items[base + k].second.get());
         const ULONG next_at = base + done;
         at = next_at <= (ULONG)items.size() ? next_at : (ULONG)items.size();
         return done == n ? S_OK : S_FALSE;
@@ -2872,7 +2834,7 @@ static const struct { const char16_t *name; VARTYPE vt; } font_props[7] = {
 HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown *pErrorLog)
 {
     if (!pPropBag || !tt_probe_com_iface(pPropBag, 4, true)) return E_POINTER;
-    SelfPin self_pin(static_cast<IFont_ *>(o));
+    tt::SelfPin<tt::IUnknown> self_pin(static_cast<IFont_ *>(o));
     struct VarPair { VARIANT v, t; bool v_owned; };
     VarPair *vp = static_cast<VarPair *>(tt_heap_alloc(sizeof(VarPair), true));
     if (!vp) return E_OUTOFMEMORY;
@@ -3030,7 +2992,7 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
 HRESULT WINAPI OlePicPersistTearOff::Load(IStream_ *pStm)
 {
     if (!pStm || !tt_probe_com_iface(pStm, 4, true)) return E_POINTER;
-    SelfPin self_pin(static_cast<IPicture_ *>(o));
+    tt::SelfPin<tt::IUnknown> self_pin(static_cast<IPicture_ *>(o));
     uint8_t *buf;
     size_t total;
     HRESULT hr = read_picture_stream(pStm, 0, &buf, &total);
@@ -3049,7 +3011,7 @@ HRESULT WINAPI OlePicPersistTearOff::Load(IStream_ *pStm)
 HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
 {
     if (!pStm || !tt_probe_com_iface(pStm, 5, true)) return E_POINTER;
-    SelfPin self_pin(static_cast<IPicture_ *>(o));
+    tt::SelfPin<tt::IUnknown> self_pin(static_cast<IPicture_ *>(o));
     auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
     if (!csohg) return E_FAIL;
     IStream_ *mem = nullptr;
@@ -4436,7 +4398,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         int sk = ctl_lib_syskind(this);
         uint32_t ptr_sz = (sk == 3 /* SYS_WIN64 */) ? 8u : 4u;
         if (flocal.oVft && (((uint16_t)flocal.oVft) % ptr_sz) != 0) return E_INVALIDARG;
-        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ICreateTypeInfo2_ *>(this));
         struct FuncStage {
             CtlFunc f = {};
             std::vector<ELEMDESC> elems;
@@ -4502,7 +4464,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     }
     HRESULT WINAPI AddImplType(UINT index, HREFTYPE href) override
     {
-        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ICreateTypeInfo2_ *>(this));
         bool mark_disp = false;
         int my_kind = 0;
         {
@@ -4584,7 +4546,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
             else if (tkind == 4 /* TKIND_DISPATCH */) ok = (vk == 3 /* VAR_DISPATCH */);
             if (!ok) return (HRESULT)0x800288BD; /* TYPE_E_BADMODULEKIND */
         }
-        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ICreateTypeInfo2_ *>(this));
         CtlOwnedVar *ov_raw = nullptr;
         if (vlocal.varkind == 2 /* VAR_CONST */) {
             ov_raw = new (std::nothrow) CtlOwnedVar();
@@ -4814,7 +4776,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     }
     HRESULT WINAPI SetCustData(const GUID &g, VARIANT *v) override
     {
-        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ICreateTypeInfo2_ *>(this));
         GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
@@ -4823,7 +4785,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     }
     HRESULT WINAPI SetFuncCustData(UINT index, const GUID &g, VARIANT *v) override
     {
-        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ICreateTypeInfo2_ *>(this));
         GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
@@ -4836,7 +4798,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     }
     HRESULT WINAPI SetParamCustData(UINT indexFunc, UINT indexParam, const GUID &g, VARIANT *v) override
     {
-        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ICreateTypeInfo2_ *>(this));
         GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
@@ -4849,7 +4811,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     }
     HRESULT WINAPI SetVarCustData(UINT index, const GUID &g, VARIANT *v) override
     {
-        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ICreateTypeInfo2_ *>(this));
         GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
@@ -4862,7 +4824,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     }
     HRESULT WINAPI SetImplTypeCustData(UINT index, const GUID &g, VARIANT *v) override
     {
-        SelfPin self_pin(static_cast<ICreateTypeInfo2_ *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ICreateTypeInfo2_ *>(this));
         GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
@@ -5968,7 +5930,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
     }
     HRESULT WINAPI SetCustData(const GUID &g, VARIANT *v) override
     {
-        SelfPin self_pin(static_cast<ICreateTypeLib2_ *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ICreateTypeLib2_ *>(this));
         GUID key{}; std::shared_ptr<CtlCustVar> entry, old;
         HRESULT hr = ctl_stage_cust(g, v, key, entry);
         if (hr < 0) return hr;
@@ -6692,7 +6654,7 @@ struct CtlScaledTypeInfo final : ITypeInfo {
     {
         if (!out) return E_INVALIDARG;
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        SelfPin self_pin(static_cast<ITypeInfo *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ITypeInfo *>(this));
         if (!tt_probe_com_slots(inner, { 3 }, false)) { *out = nullptr; return E_FAIL; }
         HRESULT hr;
         { tt::AppCall app; hr = inner->GetTypeAttr(out); }
@@ -6713,7 +6675,7 @@ struct CtlScaledTypeInfo final : ITypeInfo {
     {
         if (!out) return E_INVALIDARG;
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        SelfPin self_pin(static_cast<ITypeInfo *>(this));
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ITypeInfo *>(this));
         if (!tt_probe_com_slots(inner, { 5 }, false)) { *out = nullptr; return E_FAIL; }
         HRESULT hr;
         { tt::AppCall app; hr = inner->GetFuncDesc(i, out); }

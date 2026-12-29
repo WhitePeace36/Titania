@@ -276,26 +276,6 @@ public:
     }
 };
 
-template <class T>
-struct SelfPin {
-    T *self;
-    tt::UnwindUndo undo;
-    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<T *>(p)->Release(); }
-    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel)
-    {
-        self->AddRef();
-        undo.held(self);
-    }
-    __attribute__((always_inline)) ~SelfPin()
-    {
-        undo.back();
-        undo.end();
-        self->Release();
-    }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-
 struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMFMediaType_ *in_ = nullptr, *out_ = nullptr;
@@ -367,7 +347,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (flags & ~1u) return E_INVALIDARG;
-        SelfPin<SinkEncoderMft> self_pin(this);
+        tt::SelfPin<SinkEncoderMft> self_pin(this);
         IMFMediaType_ *clone = nullptr;
         if (t) {
             if (!tt_probe_com_iface(t, 33, true)) return E_INVALIDARG;
@@ -390,7 +370,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (flags & ~1u) return E_INVALIDARG;
-        SelfPin<SinkEncoderMft> self_pin(this);
+        tt::SelfPin<SinkEncoderMft> self_pin(this);
         IMFMediaType_ *clone = nullptr;
         if (t) {
             if (!tt_probe_com_iface(t, 33, true)) return E_INVALIDARG;
@@ -485,7 +465,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         if (!sample) return E_POINTER;
         if (!tt_probe_com_iface(sample, 45, true)) return E_INVALIDARG;
         if (flags) return E_INVALIDARG;
-        SelfPin<SinkEncoderMft> self_pin(this);
+        tt::SelfPin<SinkEncoderMft> self_pin(this);
         if (!tt::com_addref_safe(sample)) return E_INVALIDARG;
         HRESULT hr = S_OK;
         {

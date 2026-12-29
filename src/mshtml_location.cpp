@@ -2664,28 +2664,9 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         return DISP_E_UNKNOWNNAME;
     }
 
-    public:
-    struct WinSelfPin {
-        HtmlWindowObj *o_;
-        tt::UnwindUndo undo_;
-        __attribute__((always_inline)) explicit WinSelfPin(HtmlWindowObj *o)
-            : o_(o), undo_(o, [](void *p) { static_cast<HtmlWindowObj *>(p)->Release(); })
-        {
-            o_->AddRef();
-        }
-        __attribute__((always_inline)) ~WinSelfPin()
-        {
-            undo_.end();
-            o_->Release();
-        }
-        WinSelfPin(const WinSelfPin &) = delete;
-        WinSelfPin &operator=(const WinSelfPin &) = delete;
-    };
-    private:
-
     HRESULT window_invoke_ex(DISPID id, LCID lcid, WORD flags, DISPPARAMS *pdp, VARIANT *res, EXCEPINFO *pei, void *pspCaller)
     {
-        WinSelfPin self_pin(this);
+        tt::SelfPin<HtmlWindowObj> self_pin(this);
         if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
         const bool is_get = (flags & 2 /* DISPATCH_PROPERTYGET */) != 0;
         const bool is_put = (flags & 4 /* DISPATCH_PROPERTYPUT */) != 0 || (flags & 8 /* DISPATCH_PROPERTYPUTREF */) != 0;
@@ -3428,7 +3409,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         HRESULT WINAPI get_styleMedia(void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI put_performance(VARIANT v) override
         {
-            WinSelfPin self_pin(o_);
+            tt::SelfPin<HtmlWindowObj> self_pin(o_);
             HRESULT hr = S_OK;
             auto box = VariantBox::copy_from(v, &hr);
             if (!box) return hr;
@@ -3500,7 +3481,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         }
         HRESULT WINAPI dispatchEvent(void *evt, VARIANT_BOOL *pfResult) override
         {
-            WinSelfPin self_pin(o_);
+            tt::SelfPin<HtmlWindowObj> self_pin(o_);
             auto *h = o_->lock_host();
             if (!h) {
                 if (pfResult && tt_mem_writable(pfResult, sizeof(VARIANT_BOOL))) *pfResult = VARIANT_TRUE;
@@ -3627,7 +3608,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         HRESULT WINAPI IsEqualObject(tt::IUnknown *punk) override
         {
             if (!punk || !tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
-            WinSelfPin self_pin(o_);
+            tt::SelfPin<HtmlWindowObj> self_pin(o_);
             tt::IUnknown *other_sp = nullptr;
             GUID g_sp = IID_IServiceProvider_loc;
             HRESULT hr = E_NOINTERFACE;
@@ -4229,7 +4210,7 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
-        WinSelfPin self_pin(this);
+        tt::SelfPin<HtmlWindowObj> self_pin(this);
         auto *h = lock_host();
         if (!h) return S_OK;
         tt::UnwindUndo h_u(h, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
@@ -4296,7 +4277,7 @@ void tt_mshtml_window_deliver_message(void *win, const std::u16string &data,
 {
     if (!win) return;
     auto *obj = static_cast<HtmlWindowObj *>(static_cast<IHTMLWindow2_m *>(win));
-    HtmlWindowObj::WinSelfPin pin(obj);
+    tt::SelfPin<HtmlWindowObj> pin(obj);
     obj->deliver_message(data, origin, source_win);
 }
 

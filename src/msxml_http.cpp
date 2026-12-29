@@ -20,6 +20,7 @@
 #include "util/try_alloc.h"
 #include "util/wipe.h"
 #include "util/unwind_undo.h"
+#include "util/com_box.h"
 #include "util/call_refs.h"
 #include "util/plain_lock.h"
 #include "util/nosuspend.h"
@@ -331,15 +332,6 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
     };
     SiteBox *site = NULL;
-    struct SelfPin {
-        HttpRequest *p;
-        tt::UnwindUndo u;
-        static void drop(void *x) { if (x) static_cast<HttpRequest *>(x)->Release(); }
-        __attribute__((always_inline)) explicit SelfPin(HttpRequest *x) : p(x), u(nullptr, drop) { p->AddRef(); u.held(x); }
-        __attribute__((always_inline)) ~SelfPin() { u.end(); p->Release(); }
-        SelfPin(const SelfPin &) = delete;
-        SelfPin &operator=(const SelfPin &) = delete;
-    };
 
     struct SafetyTearOff final : IObjectSafety_ {
         HttpRequest *owner;
@@ -390,7 +382,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         HRESULT WINAPI SetSite(IUnknown *s) override
         {
             if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
-            SelfPin pin(owner);
+            tt::SelfPin<HttpRequest> pin(owner);
             tt::CallRefs refs;
             auto safe_rel = [](void *p) {
                 if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IUnknown *>(p)->Release(); }
@@ -693,7 +685,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     /* a new readyState; the sink is AddRef'd and called without the lock (it may call back into us) */
     void set_state(LONG s)
     {
-        SelfPin pin(this);
+        tt::SelfPin<HttpRequest> pin(this);
         drain_retired_sink_pins();
         IDispatch *d = NULL;
         SinkPinRec *rec = NULL;
@@ -732,7 +724,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
 
     HRESULT WINAPI open(BSTR m, BSTR u, VARIANT async, VARIANT usr, VARIANT pwd) override
     {
-        SelfPin pin(this);
+        tt::SelfPin<HttpRequest> pin(this);
         size_t mlen = 0, ulen = 0;
         if (!m || !u || !tt_safe_cwcsnlen(m, 256, &mlen) || !tt_safe_cwcsnlen(u, 65536, &ulen)) return E_INVALIDARG;
         std::string mm = utf8(m), uu = utf8(u);
@@ -1171,7 +1163,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI send(VARIANT b) override
     {
-        SelfPin pin(this);
+        tt::SelfPin<HttpRequest> pin(this);
         bool as = false;
         {
             tt::ScopedLock l(mu);
@@ -1427,7 +1419,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     /* the queued changes, in order, each with its callback; on the sending thread */
     void deliver()
     {
-        SelfPin pin(this);
+        tt::SelfPin<HttpRequest> pin(this);
         drain_retired_sink_pins();
         for (;;) {
             IDispatch *d = NULL;
@@ -1672,7 +1664,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HRESULT WINAPI get_readyState(LONG *s) override
     {
         if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER;
-        SelfPin pin(this);
+        tt::SelfPin<HttpRequest> pin(this);
         deliver_if_polled();
         LONG st = 0;
         {
@@ -1684,7 +1676,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI put_onreadystatechange(IDispatch *d) override
     {
-        SelfPin pin(this);
+        tt::SelfPin<HttpRequest> pin(this);
         if (d) {
             if (!tt_probe_com_iface(d, 7, true)) return E_INVALIDARG;
             tt::AppCall app;
@@ -1730,7 +1722,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (!tt_mem_writable(ok, sizeof *ok)) return E_POINTER;
             *ok = VARIANT_FALSE;
         }
-        SelfPin pin(this);
+        tt::SelfPin<HttpRequest> pin(this);
         LONG secs = -1;
         VARIANT c; tt_VariantInit(&c);
         if (timeout.vt != VT_ERROR && timeout.vt != VT_EMPTY && timeout.vt != VT_NULL) {
@@ -1793,7 +1785,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI setOption(int opt, VARIANT v) override
     {
-        SelfPin pin(this);
+        tt::SelfPin<HttpRequest> pin(this);
         VARIANT c; tt_VariantInit(&c);
         switch (opt) {
         case 0: {
@@ -1820,7 +1812,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI setProxy(int setting, VARIANT server_v, VARIANT bypass) override
     {
-        SelfPin pin(this);
+        tt::SelfPin<HttpRequest> pin(this);
         switch (setting) {
         case 0: { tt::ScopedLock l(mu); proxy = ""; return S_OK; }    /* SXH_PROXY_SET_PRECONFIG: the system's */
         case 1: { tt::ScopedLock l(mu); proxy = "-"; return S_OK; }   /* SXH_PROXY_SET_DIRECT */

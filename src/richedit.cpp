@@ -36,6 +36,7 @@
  */
 #include "ui.h"
 #include "util/unwind_undo.h"
+#include "util/com_box.h"
 #include "nls.h"
 #include "com.h"
 #include "richedit.h"
@@ -6562,21 +6563,11 @@ struct TomPara final : tt::Com<TomPara, tt_tom::ITextPara_>, TomChild {
         *p = dup;
         return S_OK;
     }
-    struct SelfPin {
-        TomPara *self;
-        tt::UnwindUndo guard;
-        __attribute__((always_inline)) explicit SelfPin(TomPara *p)
-            : self(p), guard(nullptr, [](void *x) { static_cast<TomPara *>(x)->Release(); })
-        { self->AddRef(); guard.held(self); }
-        __attribute__((always_inline)) ~SelfPin() { guard.end(); self->Release(); }
-        SelfPin(const SelfPin &) = delete;
-        SelfPin &operator=(const SelfPin &) = delete;
-    };
     HRESULT WINAPI SetDuplicate(tt_tom::ITextPara_ *p) override
     {
         if (!p) return E_INVALIDARG;
         if (!live()) return E_CO_RELEASED;
-        SelfPin self_pin(this);
+        tt::SelfPin<TomPara> self_pin(this);
         tt::CtlRef<re> pin = ed ? tom_pin(ed) : tt::CtlRef<re>();
         PF src; DWORD mask = 0;
         if (HRESULT hr = tom_read_para_iface(p, src, mask); hr < 0) return hr;
@@ -6757,16 +6748,6 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         *bstr = re_alloc_bstr(s.data(), s.size());
         return *bstr ? S_OK : E_OUTOFMEMORY;
     }
-    struct SelfPin {
-        TomRange *self;
-        tt::UnwindUndo guard;
-        __attribute__((always_inline)) explicit SelfPin(TomRange *r)
-            : self(r), guard(nullptr, [](void *p) { static_cast<TomRange *>(p)->Release(); })
-        { self->AddRef(); guard.held(self); }
-        __attribute__((always_inline)) ~SelfPin() { guard.end(); self->Release(); }
-        SelfPin(const SelfPin &) = delete;
-        SelfPin &operator=(const SelfPin &) = delete;
-    };
     HRESULT WINAPI SetText(WCHAR *bstr) override
     {
         if (!ed) return E_CO_RELEASED;
@@ -6832,7 +6813,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     {
         if (!r || !tt_probe_com_slots(r, { 7 })) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
-        SelfPin self_pin(this);
+        tt::SelfPin<TomRange> self_pin(this);
         WCHAR *txt = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = r->GetText(&txt); }
@@ -6880,7 +6861,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (!ed) return E_CO_RELEASED;
         void *vt0 = nullptr;
         if (!tt_peek_ptr(f, &vt0) || !vt0 || !tt_probe_com_iface(f, 3, true)) return E_INVALIDARG;
-        SelfPin self_pin(this);
+        tt::SelfPin<TomRange> self_pin(this);
         tt_tom::ITextFont_ *tf = nullptr;
         HRESULT qhr = re_qi_guest(f, tt_tom::IID_ITextFont, &tf);
         if (qhr < 0 || !tf) return E_INVALIDARG;
@@ -6996,7 +6977,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     {
         if (!p) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
-        SelfPin self_pin(this);
+        tt::SelfPin<TomRange> self_pin(this);
         tt::CtlRef<re> pin = tom_pin(ed);
         PF src; DWORD mask = 0;
         if (HRESULT hr = tom_read_para_iface(p, src, mask); hr < 0) return hr;
@@ -7150,7 +7131,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         }
         if (!ed) return E_CO_RELEASED;
         if (!r || !tt_probe_com_slots(r, { 14, 16 })) return S_FALSE;
-        SelfPin self_pin(this);
+        tt::SelfPin<TomRange> self_pin(this);
         if (is_sel) {
             void *sp = nullptr;
             HRESULT qhr = re_qi_guest(r, tt_tom::IID_ITextSelection, &sp);
@@ -7198,7 +7179,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         }
         if (!ed) return E_CO_RELEASED;
         if (!r || !tt_probe_com_slots(r, { 14, 16 })) return S_FALSE;
-        SelfPin self_pin(this);
+        tt::SelfPin<TomRange> self_pin(this);
         if (is_sel) {
             void *sp = nullptr;
             HRESULT qhr = re_qi_guest(r, tt_tom::IID_ITextSelection, &sp);

@@ -209,26 +209,6 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern HRESULT tt_mf_open_media_url(const WCHAR *url, IMFByteStream_ **out);   /* mfsource.cpp */
 enum : DWORD { RF_ERROR = 1, RF_ENDOFSTREAM = 2, RF_CURRENTMEDIATYPECHANGED = 0x20 };
 namespace {
-template <class T>
-struct SelfPin {
-    T *self;
-    tt::UnwindUndo undo;
-    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<T *>(p)->Release(); }
-    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel)
-    {
-        self->AddRef();
-        undo.held(self);
-    }
-    __attribute__((always_inline)) ~SelfPin()
-    {
-        undo.back();
-        undo.end();
-        self->Release();
-    }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-
 struct ReadRequest { DWORD stream, flags; bool flush; };   /* flush: an asynchronous Flush, run in order */
 /* Asynchronous mode (MF_SOURCE_READER_ASYNC_CALLBACK) of both readers: their queued reads and flushes run in order on
  * one MF work item at a time and answer through OnReadSample / OnFlush. R has lock_, callback_, requests_, worker_,
@@ -513,7 +493,7 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
                  : o.pix == AV_PIX_FMT_RGBA ? (UINT)DXGI_R8G8B8A8_UNORM_
                  : o.pix == AV_PIX_FMT_YUYV422 ? (UINT)DXGI_YUY2_ : 0;
         if (!fmt || (fmt == DXGI_NV12_ && ((o.w | o.h) & 1)) || (fmt == DXGI_YUY2_ && (o.w & 1))) return;
-        SelfPin<SourceReader> self_pin(this);
+        tt::SelfPin<SourceReader> self_pin(this);
         tt::CallRefs refs;
         UINT bind_ov = o.bind, misc_ov = o.misc;
         if (o.dec_mft && o.dec_mft->ptr && tt_probe_com_slots(o.dec_mft->ptr, { 10 }, false)) {
@@ -818,7 +798,7 @@ public:
             if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
         }
         if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
-        SelfPin<SourceReader> self_pin(this);
+        tt::SelfPin<SourceReader> self_pin(this);
         tt::CallRefs refs;
         IMFMediaType_ *drop = nullptr;
         IMFMediaType_ *native_ref = nullptr, *cur_ref = nullptr, *expected_cur = nullptr;
@@ -970,7 +950,7 @@ public:
         memcpy(&pos_snap, ppos, sizeof(pos_snap));
         asm volatile("" : "+m"(pos_snap));
         if (pos_snap.vt != VT_I8) return MF_E_INVALIDTYPE;
-        SelfPin<SourceReader> self_pin(this);
+        tt::SelfPin<SourceReader> self_pin(this);
         UnwindLock l(lock_);   /* seeks in the program's byte stream */
         clear_abandoned_requests_locked();
         if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
@@ -1007,7 +987,7 @@ public:
         if (actual) *actual = 0;
         if (ts) *ts = 0;
         if (sample) *sample = nullptr;
-        SelfPin<SourceReader> self_pin(this);
+        tt::SelfPin<SourceReader> self_pin(this);
         DWORD a = 0, sf = 0; LONGLONG t = 0; IMFSample_ *sp = nullptr;
         HRESULT hr = read_one(index, flags, &a, &sf, &t, &sp, sample != nullptr);
         if (!tt_poke(sflags, sf) ||
@@ -1206,7 +1186,7 @@ public:
                 }
             }
             if (ref) {
-                SelfPin<SourceReader> self_pin(this);
+                tt::SelfPin<SourceReader> self_pin(this);
                 tt::CallRefs refs;
                 refs.hold(ref, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFTransform_> *>(p)->drop(); });
                 if (!tt_probe_com_slots(ref->ptr, { 0 }, false)) return E_INVALIDARG;
@@ -1279,7 +1259,7 @@ public:
         }
         if (!media_type) return E_POINTER;
         if (!tt_probe_com_iface(media_type, 33, true)) return E_INVALIDARG;
-        SelfPin<SourceReader> self_pin(this);
+        tt::SelfPin<SourceReader> self_pin(this);
         GUID major = {}, k_maj = MF_MT_MAJOR_TYPE;
         HRESULT ghr;
         { tt::AppCall app; ghr = media_type->GetGUID(k_maj, &major); }
@@ -1332,7 +1312,7 @@ public:
     {
         if (!transform) return E_POINTER;
         if (!tt_probe_com_iface(transform, 3, true)) return E_INVALIDARG;
-        SelfPin<SourceReader> self_pin(this);
+        tt::SelfPin<SourceReader> self_pin(this);
         IMFTransform_ *mft = nullptr;
         GUID iid_mft = IID_IMFTransform;
         HRESULT hr;
@@ -1381,7 +1361,7 @@ public:
     }
     HRESULT WINAPI RemoveAllTransformsForStream(DWORD stream_index) override
     {
-        SelfPin<SourceReader> self_pin(this);
+        tt::SelfPin<SourceReader> self_pin(this);
         tt_mf_ifaces::IMFSourceReaderCallback2_ *cb2 = nullptr;
         {
             tt::CallRefs old_refs;
@@ -1648,7 +1628,7 @@ public:
         if (!type) return E_POINTER;
         if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
         if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
-        SelfPin<WavSourceReader> self_pin(this);
+        tt::SelfPin<WavSourceReader> self_pin(this);
         GUID maj = {}, sub = {};
         GUID k_maj = MF_MT_MAJOR_TYPE, k_sub = MF_MT_SUBTYPE;
         HRESULT mhr, shr = E_FAIL;
@@ -2116,35 +2096,8 @@ static void prepare_vp_out_type(IMFMediaType_ *dst, IMFMediaType_ *req, IMFMedia
     }
 }
 
-struct MtBox {
-    IMFMediaType_ *p;
-    LONG refs = 1;
-    explicit MtBox(IMFMediaType_ *t) : p(t) {}
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void unpin()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            IMFMediaType_ *t = p;
-            delete this;
-            tt::com_release_safe(t);
-        }
-    }
-};
-
-struct StreamBox {
-    IMFMediaStream_ *p;
-    LONG refs = 1;
-    explicit StreamBox(IMFMediaStream_ *s) : p(s) {}
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void unpin()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            IMFMediaStream_ *s = p;
-            delete this;
-            tt::com_release_safe(s);
-        }
-    }
-};
+using MtBox = tt::ComBoxNode<IMFMediaType_>;
+using StreamBox = tt::ComBoxNode<IMFMediaStream_>;
 
 class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifaces::IMFSourceReaderEx_> {
     struct StreamInfo {
@@ -2635,7 +2588,7 @@ public:
             if (s->current) { box = s->current; box->pin(); }
             else nat = s->native;
         }
-        IMFMediaType_ *cur = box ? box->p : nat;
+        IMFMediaType_ *cur = box ? box->ptr : nat;
         if (!cur) { if (box) box->unpin(); return MF_E_INVALIDMEDIATYPE; }
         tt::CallRefs crefs;
         if (box) crefs.hold(box, [](void *p) { static_cast<MtBox *>(p)->unpin(); });
@@ -2656,7 +2609,7 @@ public:
     {
         if (reserved) return E_INVALIDARG;
         if (!type) return E_POINTER;
-        SelfPin<GenericSourceReader> self_pin(this);
+        tt::SelfPin<GenericSourceReader> self_pin(this);
         IMFMediaType_ *nat = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -3014,7 +2967,7 @@ public:
         PROPVARIANT pos_snap = {};
         memcpy(&pos_snap, ppos, sizeof(pos_snap));
         asm volatile("" : "+m"(pos_snap));
-        SelfPin<GenericSourceReader> self_pin(this);
+        tt::SelfPin<GenericSourceReader> self_pin(this);
         {
             tt::ScopedLock l(lock_);
             clear_abandoned_requests_locked();
@@ -3050,7 +3003,7 @@ public:
             (ts && !tt_probe_write_obj(ts)) ||
             (sample && !tt_probe_out_ptr((void **)sample)))
             return E_POINTER;
-        SelfPin<GenericSourceReader> self_pin(this);
+        tt::SelfPin<GenericSourceReader> self_pin(this);
         DWORD a = 0, sf = 0; LONGLONG t = 0; IMFSample_ *sp = nullptr;
         HRESULT hr = read_one(index, flags, &a, &sf, &t, sample ? &sp : nullptr);
         if ((actual && !tt_poke(actual, a)) ||
@@ -3107,7 +3060,7 @@ public:
             if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
             return S_OK;
         }
-        SelfPin<GenericSourceReader> self_pin(this);
+        tt::SelfPin<GenericSourceReader> self_pin(this);
         hr = ensure_started();
         if (hr < 0) {
             if (stream_flags) *stream_flags = RF_ERROR;
@@ -3210,7 +3163,7 @@ public:
             if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
             return S_OK;
         }
-        { tt::AppCall app; hr = sb->p->RequestSample(nullptr); }
+        { tt::AppCall app; hr = sb->ptr->RequestSample(nullptr); }
         if (hr < 0) {
             if (hr == (HRESULT)0xC00D3E84 /* MF_E_END_OF_STREAM */) {
                 if (try_drain_mft()) return S_OK;
@@ -3223,7 +3176,7 @@ public:
         }
         for (int iter = 0; iter < 64; iter++) {
             IMFMediaEvent_ *ev = nullptr;
-            { tt::AppCall app; hr = sb->p->GetEvent(0, &ev); }
+            { tt::AppCall app; hr = sb->ptr->GetEvent(0, &ev); }
             if (hr < 0 || !ev) break;
             if (!tt_probe_com_iface(ev, 37, true)) {
                 tt::com_release_safe(ev);
@@ -3666,7 +3619,7 @@ public:
                         if (vp_ref) refs.undo(vp_ref);
                         if (mft_ref) refs.undo(mft_ref);
                         HRESULT rhr;
-                        { tt::AppCall app; rhr = sb->p->RequestSample(nullptr); }
+                        { tt::AppCall app; rhr = sb->ptr->RequestSample(nullptr); }
                         if (rhr < 0) {
                             if (rhr == (HRESULT)0xC00D3E84 /* MF_E_END_OF_STREAM */) {
                                 if (try_drain_mft()) return S_OK;
@@ -3715,7 +3668,7 @@ public:
     HRESULT WINAPI Flush(DWORD index) override
     {
         bool kick = false, do_sync_flush = false;
-        SelfPin<GenericSourceReader> self_pin(this);
+        tt::SelfPin<GenericSourceReader> self_pin(this);
         {
             tt::ScopedLock l(lock_);
             clear_abandoned_requests_locked();
@@ -3752,7 +3705,7 @@ public:
         memcpy(&svc_g, psvc, sizeof svc_g);
         memcpy(&iid_g, piid, sizeof iid_g);
         if (index == MEDIASOURCE) {
-            SelfPin<GenericSourceReader> self_pin(this);
+            tt::SelfPin<GenericSourceReader> self_pin(this);
             if (!tt_probe_com_slots(source_, { 0 }, false)) return E_INVALIDARG;
             void *res = nullptr;
             if (svc_g == GUID_NULL_) {
@@ -3793,7 +3746,7 @@ public:
             }
         }
         if (ref) {
-            SelfPin<GenericSourceReader> self_pin(this);
+            tt::SelfPin<GenericSourceReader> self_pin(this);
             tt::CallRefs refs;
             refs.hold(ref, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFTransform_> *>(p)->drop(); });
             if (!tt_probe_com_slots(ref->ptr, { 0 }, false)) return E_INVALIDARG;

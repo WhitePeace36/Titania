@@ -392,25 +392,6 @@ struct GuestRef {
     }
 };
 
-/* Pin this/owner_ across guest COM callbacks so re-entrant Release or SEH unwind cannot cause UAF or ref leak */
-template <class T>
-struct SelfPin {
-    T *obj_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit SelfPin(T *o)
-        : obj_(o), undo_(static_cast<void *>(o), [](void *p) { static_cast<T *>(p)->Release(); })
-    {
-        obj_->AddRef();
-    }
-    __attribute__((always_inline)) ~SelfPin()
-    {
-        undo_.end();
-        obj_->Release();
-    }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-
 template <class T>
 struct UnwindBox {
     T *p_;
@@ -1178,7 +1159,7 @@ public:
             if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !rgVar || !tt_mem_writable(rgVar, bytes))
                 return E_POINTER;
         }
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         size_t start = 0, take = 0;
         {
             tt::ScopedLock lk(mu_);
@@ -1244,7 +1225,7 @@ public:
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
         *ppEnum = nullptr;
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         auto *c = new (std::nothrow) VariantEnumObj();
         if (!c) return E_OUTOFMEMORY;
         size_t pos_snap = 0;
@@ -1973,7 +1954,7 @@ public:
 
     HRESULT WINAPI Send(VARIANT body) override
     {
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         /* Extract and validate optional request body BEFORE transitioning state_ = ST_SENT */
         std::vector<uint8_t> req_body;
         {
@@ -3248,7 +3229,7 @@ class XmlElemObj final : public IXMLElement_ {
         HRESULT WINAPI addChild(IXMLElement2_ *c, LONG idx, LONG res) override
         {
             if (!tt_probe_com_iface(c, 3, true)) return E_INVALIDARG;
-            SelfPin pin(o_);
+            tt::SelfPin pin(o_);
             IXMLElement_ *c1 = nullptr;
             HRESULT qhr = p123_qi_guest(c, IID_IXMLElement_, &c1);
             if (qhr < 0 || !c1 || !tt_probe_com_iface(c1, 3, true)) return E_INVALIDARG;
@@ -3259,7 +3240,7 @@ class XmlElemObj final : public IXMLElement_ {
         HRESULT WINAPI removeChild(IXMLElement2_ *c) override
         {
             if (!tt_probe_com_iface(c, 3, true)) return E_INVALIDARG;
-            SelfPin pin(o_);
+            tt::SelfPin pin(o_);
             IXMLElement_ *c1 = nullptr;
             HRESULT qhr = p123_qi_guest(c, IID_IXMLElement_, &c1);
             if (qhr < 0 || !c1 || !tt_probe_com_iface(c1, 3, true)) return E_INVALIDARG;
@@ -3889,7 +3870,7 @@ class XmlDocumentObj final : public IXMLDocument_ {
         {
             if (!pimkName || !tt_probe_com_iface(pimkName, 3, true)) return E_INVALIDARG;
             if (pibc && !tt_probe_com_iface(pibc, 3, true)) return E_INVALIDARG;
-            SelfPin pin(o_);
+            tt::SelfPin pin(o_);
             IMonikerBind_p123_ *mk = nullptr;
             HRESULT hr = p123_qi_guest(pimkName, IID_IMoniker_, &mk);
             if (hr < 0 || !mk) return hr < 0 ? hr : E_NOINTERFACE;
@@ -3925,7 +3906,7 @@ class XmlDocumentObj final : public IXMLDocument_ {
         HRESULT WINAPI Save(IUnknown *pimkName, IUnknown *pbc, BOOL fRemember) override
         {
             if (pbc && !tt_probe_com_iface(pbc, 3, true)) return E_INVALIDARG;
-            SelfPin pin(o_);
+            tt::SelfPin pin(o_);
             IMonikerBind_p123_ *mk = nullptr;
             HRESULT hr = E_NOINTERFACE;
             if (pimkName) {
@@ -4112,7 +4093,7 @@ public:
 
     void set_cur_moniker(IUnknown *mk)
     {
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         GuestRef<IUnknown> *nb = nullptr;
         if (mk) {
             if (!tt_probe_com_iface(mk, 3, true)) return;
@@ -4217,7 +4198,7 @@ public:
     HRESULT load_from_stream(IUnknown *pStm)
     {
         if (!tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         UnwindBox<tt::TryBuf> xml_buf(new (std::nothrow) tt::TryBuf());
         if (!xml_buf) return E_OUTOFMEMORY;
         HRESULT hr = read_stream_all(pStm, &*xml_buf);
@@ -4230,7 +4211,7 @@ public:
     HRESULT save_to_stream(IUnknown *pStm)
     {
         if (!pStm || !tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         ISequentialStream_ *ss = nullptr;
         HRESULT hr = p123_qi_guest(pStm, IID_ISequentialStream_, &ss);
         if (hr < 0 || !ss) hr = p123_qi_guest(pStm, IID_IStream_, &ss);
@@ -7029,7 +7010,7 @@ class ADsNamespaceObj final : public IADsOpenDSObject_ {
 
     HRESULT prop_put(const std::string &key, VARIANT v)
     {
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         auto *nb = new (std::nothrow) AdsVarBox();
         if (!nb) return E_OUTOFMEMORY;
         tt::UnwindUndo nb_undo(nb, [](void *p) { static_cast<AdsVarBox *>(p)->drop(); });
@@ -7503,7 +7484,7 @@ public:
     HRESULT WINAPI Load(IUnknown *pStm) override
     {
         if (!pStm || !tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         ISequentialStream_ *ss = nullptr;
         HRESULT hr = p123_qi_guest(pStm, IID_ISequentialStream_, &ss);
         if (hr < 0 || !ss) hr = p123_qi_guest(pStm, IID_IStream_, &ss);
@@ -7595,7 +7576,7 @@ public:
     HRESULT WINAPI Save(IUnknown *pStm, BOOL fClearDirty) override
     {
         if (!pStm || !tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         ISequentialStream_ *ss = nullptr;
         HRESULT hr = p123_qi_guest(pStm, IID_ISequentialStream_, &ss);
         if (hr < 0 || !ss) hr = p123_qi_guest(pStm, IID_IStream_, &ss);
@@ -7813,7 +7794,7 @@ class StdOleLinkObj final : public IOleObject_ {
             if (pmk && !tt_probe_com_iface(pmk, 3, true)) return E_INVALIDARG;
             const GUID *pclsid = tt_refiid_ptr(rclsid);
             if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
-            SelfPin pin(owner_);
+            tt::SelfPin pin(owner_);
             GUID clsid = {};
             memcpy(&clsid, pclsid, sizeof(GUID));
             GuestRef<IUnknown> *nb = nullptr;
@@ -7868,7 +7849,7 @@ class StdOleLinkObj final : public IOleObject_ {
         {
             if (!ppszDisplayName || !tt_mem_writable(ppszDisplayName, sizeof(WCHAR *))) return E_POINTER;
             *ppszDisplayName = nullptr;
-            SelfPin pin(owner_);
+            tt::SelfPin pin(owner_);
             GuestRef<IUnknown> *mk_ref = nullptr;
             std::u16string s;
             {
@@ -7919,7 +7900,7 @@ class StdOleLinkObj final : public IOleObject_ {
         {
             (void)bindflags;
             if (pbc && !tt_probe_com_iface(pbc, 3, true)) return E_INVALIDARG;
-            SelfPin pin(owner_);
+            tt::SelfPin pin(owner_);
             GuestRef<IUnknown> *mk_ref = nullptr;
             {
                 tt::ScopedLock lk(owner_->mu_);
@@ -7997,7 +7978,7 @@ class StdOleLinkObj final : public IOleObject_ {
         }
         HRESULT WINAPI BindIfRunning() override
         {
-            SelfPin pin(owner_);
+            tt::SelfPin pin(owner_);
             GuestRef<IUnknown> *mk_ref = nullptr;
             {
                 tt::ScopedLock lk(owner_->mu_);
@@ -8043,7 +8024,7 @@ class StdOleLinkObj final : public IOleObject_ {
         }
         HRESULT WINAPI UnbindSource() override
         {
-            SelfPin pin(owner_);
+            tt::SelfPin pin(owner_);
             GuestRef<IUnknown> *old = nullptr;
             {
                 tt::ScopedLock lk(owner_->mu_);
@@ -8056,7 +8037,7 @@ class StdOleLinkObj final : public IOleObject_ {
         HRESULT WINAPI Update(IUnknown *pbc) override
         {
             if (pbc && !tt_probe_com_iface(pbc, 3, true)) return E_INVALIDARG;
-            SelfPin pin(owner_);
+            tt::SelfPin pin(owner_);
             bool has_mk = false, has_bound = false;
             {
                 tt::ScopedLock lk(owner_->mu_);
@@ -8112,7 +8093,7 @@ class StdOleLinkObj final : public IOleObject_ {
         HRESULT WINAPI InitNew(IUnknown *pStg) override
         {
             if (pStg && !tt_probe_com_iface(pStg, 3, true)) return E_INVALIDARG;
-            SelfPin pin(owner_);
+            tt::SelfPin pin(owner_);
             GuestRef<IUnknown> *old_mk = nullptr, *old_bound = nullptr;
             {
                 tt::ScopedLock lk(owner_->mu_);
@@ -8133,7 +8114,7 @@ class StdOleLinkObj final : public IOleObject_ {
         HRESULT WINAPI Load(IUnknown *pStg) override
         {
             if (!pStg || !tt_probe_com_iface(pStg, 3, true)) return E_INVALIDARG;
-            SelfPin pin(owner_);
+            tt::SelfPin pin(owner_);
             IStorage_Pkg_ *stg = nullptr;
             HRESULT hr = p123_qi_guest(pStg, IID_IStorage_, &stg);
             if (hr < 0 || !stg) return hr < 0 ? hr : E_NOINTERFACE;
@@ -8231,7 +8212,7 @@ class StdOleLinkObj final : public IOleObject_ {
         {
             (void)fSameAsLoad;
             if (!pStgSave || !tt_probe_com_iface(pStgSave, 3, true)) return E_INVALIDARG;
-            SelfPin pin(owner_);
+            tt::SelfPin pin(owner_);
             IStorage_Pkg_ *stg = nullptr;
             HRESULT hr = p123_qi_guest(pStgSave, IID_IStorage_, &stg);
             if (hr < 0 || !stg) return hr < 0 ? hr : E_NOINTERFACE;
@@ -8387,7 +8368,7 @@ public:
     HRESULT WINAPI SetClientSite(IUnknown *s) override
     {
         if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         GuestRef<IUnknown> *nb = nullptr;
         if (s) {
             { tt::AppCall app; s->AddRef(); }
@@ -8663,7 +8644,7 @@ public:
     {
         if (!resid || !tt_mem_writable(resid, sizeof(DWORD_PTR))) return E_POINTER;
         *resid = 0;
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         GuestRef<IDispenserDriver_> *drv = nullptr;
         UnwindBox<std::vector<DWORD_PTR>> cands(new (std::nothrow) std::vector<DWORD_PTR>());
         if (!cands) return E_OUTOFMEMORY;
@@ -8748,7 +8729,7 @@ public:
     }
     HRESULT WINAPI FreeResource(DWORD_PTR resid) override
     {
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         GuestRef<IDispenserDriver_> *drv = nullptr;
         {
             tt::ScopedLock lk(mu_);
@@ -9051,7 +9032,7 @@ public:
     HRESULT WINAPI Load(IUnknown *pStm) override
     {
         if (!tt_probe_com_slots(pStm, {3})) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         auto *ss = reinterpret_cast<ISequentialStream_ *>(pStm);
         GUID g = CLSID_NULL_;
         ULONG got = 0;
@@ -9169,7 +9150,7 @@ public:
     {
         if (!pmkOther) return S_FALSE;
         if (!tt_probe_com_iface(pmkOther, 4, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         GUID g = {};
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = pmkOther->GetClassID(&g); }
@@ -9454,7 +9435,7 @@ public:
     }
     HRESULT WINAPI put_Value(VARIANT value) override
     {
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         auto *nb = new (std::nothrow) SharedVarBox();
         if (!nb) return E_OUTOFMEMORY;
         tt::UnwindUndo nb_undo(nb, [](void *p) { static_cast<SharedVarBox *>(p)->drop(); });
@@ -9875,7 +9856,7 @@ class PackageObj final : public IOleObject_ {
         {
             if (!pStg) return E_INVALIDARG;
             if (!tt_probe_com_iface(pStg, 5, true)) return E_INVALIDARG;
-            SelfPin pin(owner_);
+            tt::SelfPin pin(owner_);
             auto *stg = reinterpret_cast<IStorage_Pkg_ *>(pStg);
             static const WCHAR kStreamName[] = { 1, 'O','l','e','1','0','N','a','t','i','v','e', 0 };
             struct PkgOpenStage {
@@ -10153,7 +10134,7 @@ public:
     HRESULT WINAPI SetClientSite(IUnknown *s) override
     {
         if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
-        SelfPin pin(this);
+        tt::SelfPin pin(this);
         GuestRef<IUnknown> *nb = nullptr;
         if (s) {
             { tt::AppCall app; s->AddRef(); }

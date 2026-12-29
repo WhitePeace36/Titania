@@ -1379,24 +1379,6 @@ static bool is_valid_http_method(const char *s, size_t n)
     return true;
 }
 
-template <class Obj>
-struct SelfPin {
-    Obj *p_;
-    tt::UnwindUndo undo_;
-    __attribute__((always_inline)) explicit SelfPin(Obj *p)
-        : p_(p), undo_(p, [](void *x) { static_cast<Obj *>(x)->Release(); })
-    {
-        p_->AddRef();
-    }
-    __attribute__((always_inline)) ~SelfPin()
-    {
-        undo_.end();
-        p_->Release();
-    }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
-
 struct HttpHeaderSnap {
     LONG status = 0;
     std::string status_text;
@@ -1478,7 +1460,7 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
             *p = tt::locked_copy(o_->mu_, o_->timeout_ms_);
             return S_OK;
         }
-        HRESULT WINAPI put_ontimeout(VARIANT v) override { SelfPin<HtmlXhrObj> pin(o_); return set_handler_var(o_->mu_, o_->ontimeout_, v); }
+        HRESULT WINAPI put_ontimeout(VARIANT v) override { tt::SelfPin<HtmlXhrObj> pin(o_); return set_handler_var(o_->mu_, o_->ontimeout_, v); }
         HRESULT WINAPI get_ontimeout(VARIANT *p) override { return get_handler_var(o_->mu_, o_->ontimeout_, p); }
     };
 
@@ -2013,12 +1995,12 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI put_onreadystatechange(VARIANT v) override { SelfPin<HtmlXhrObj> pin(this); return set_handler_var(mu_, onreadystatechange_, v); }
+    HRESULT WINAPI put_onreadystatechange(VARIANT v) override { tt::SelfPin<HtmlXhrObj> pin(this); return set_handler_var(mu_, onreadystatechange_, v); }
     HRESULT WINAPI get_onreadystatechange(VARIANT *p) override { return get_handler_var(mu_, onreadystatechange_, p); }
 
     HRESULT WINAPI abort() override
     {
-        SelfPin<HtmlXhrObj> pin(this);
+        tt::SelfPin<HtmlXhrObj> pin(this);
         bool fire_done = false;
         {
             tt::ScopedLock l(mu_);
@@ -2052,7 +2034,7 @@ public:
 
     HRESULT WINAPI open(BSTR bstrMethod, BSTR bstrUrl, VARIANT varAsync, VARIANT varUser, VARIANT varPassword) override
     {
-        SelfPin<HtmlXhrObj> pin(this);
+        tt::SelfPin<HtmlXhrObj> pin(this);
         if (!bstrMethod || !bstrUrl) return E_INVALIDARG;
         tt::TryBuf m8, u16_buf;
         HRESULT mhr = append_bstr_utf8_x(bstrMethod, m8);
@@ -2143,7 +2125,7 @@ public:
 
     HRESULT WINAPI send(VARIANT varBody) override
     {
-        SelfPin<HtmlXhrObj> pin(this);
+        tt::SelfPin<HtmlXhrObj> pin(this);
         bool as = false;
         {
             tt::ScopedLock l(mu_);
@@ -2838,13 +2820,13 @@ public:
         *p = b;
         return S_OK;
     }
-    HRESULT WINAPI put_onprogress(VARIANT v) override { SelfPin<HtmlXdrObj> pin(this); return set_handler_var(mu_, onprogress_, v); }
+    HRESULT WINAPI put_onprogress(VARIANT v) override { tt::SelfPin<HtmlXdrObj> pin(this); return set_handler_var(mu_, onprogress_, v); }
     HRESULT WINAPI get_onprogress(VARIANT *p) override { return get_handler_var(mu_, onprogress_, p); }
-    HRESULT WINAPI put_onerror(VARIANT v) override { SelfPin<HtmlXdrObj> pin(this); return set_handler_var(mu_, onerror_, v); }
+    HRESULT WINAPI put_onerror(VARIANT v) override { tt::SelfPin<HtmlXdrObj> pin(this); return set_handler_var(mu_, onerror_, v); }
     HRESULT WINAPI get_onerror(VARIANT *p) override { return get_handler_var(mu_, onerror_, p); }
-    HRESULT WINAPI put_ontimeout(VARIANT v) override { SelfPin<HtmlXdrObj> pin(this); return set_handler_var(mu_, ontimeout_, v); }
+    HRESULT WINAPI put_ontimeout(VARIANT v) override { tt::SelfPin<HtmlXdrObj> pin(this); return set_handler_var(mu_, ontimeout_, v); }
     HRESULT WINAPI get_ontimeout(VARIANT *p) override { return get_handler_var(mu_, ontimeout_, p); }
-    HRESULT WINAPI put_onload(VARIANT v) override { SelfPin<HtmlXdrObj> pin(this); return set_handler_var(mu_, onload_, v); }
+    HRESULT WINAPI put_onload(VARIANT v) override { tt::SelfPin<HtmlXdrObj> pin(this); return set_handler_var(mu_, onload_, v); }
     HRESULT WINAPI get_onload(VARIANT *p) override { return get_handler_var(mu_, onload_, p); }
 
     HRESULT WINAPI abort() override
@@ -2897,7 +2879,7 @@ public:
 
     HRESULT WINAPI send(VARIANT varBody) override
     {
-        SelfPin<HtmlXdrObj> pin(this);
+        tt::SelfPin<HtmlXdrObj> pin(this);
         auto *body_data = new (std::nothrow) tt::TryBuf();
         if (!body_data) return E_OUTOFMEMORY;
         tt::UnwindUndo body_u(body_data, [](void *p) { delete static_cast<tt::TryBuf *>(p); });

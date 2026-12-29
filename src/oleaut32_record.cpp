@@ -81,22 +81,6 @@ static void free_var_undo(void *p)
 
 class RecordInfo final : public IRecordInfo {
 public:
-    struct SelfPin {
-        RecordInfo *self_;
-        tt::UnwindUndo undo_;
-        __attribute__((always_inline)) explicit SelfPin(RecordInfo *s)
-            : self_(s), undo_(s, [](void *p) { if (p) static_cast<RecordInfo *>(p)->Release(); })
-        {
-            if (self_) self_->AddRef();
-        }
-        __attribute__((always_inline)) ~SelfPin()
-        {
-            undo_.end();
-            if (self_) self_->Release();
-        }
-        SelfPin(const SelfPin &) = delete;
-        SelfPin &operator=(const SelfPin &) = delete;
-    };
     struct RecHold { IRecordInfo *sub; void *r; };
     static void free_rec_hold(void *p)
     {
@@ -171,7 +155,7 @@ public:
     {
         if (!p) return E_INVALIDARG;
         if (size && !tt_mem_writable(p, size)) return E_POINTER;
-        SelfPin pin(this);
+        tt::SelfPin<RecordInfo> pin(this);
         for (const Field &f : fields) clear_field(f, (uint8_t *)p + f.off);
         return S_OK;
     }
@@ -239,7 +223,7 @@ public:
         if (!src || !dst) return E_INVALIDARG;
         if (src == dst) return S_OK;
         if (size && (!tt_mem_readable(src, size) || !tt_mem_writable(dst, size))) return E_POINTER;
-        SelfPin pin(this);
+        tt::SelfPin<RecordInfo> pin(this);
         RecordClear(dst);
         if (size && !copy_guest_bytes(dst, src, size)) return E_POINTER;
         /* Zero every owned pointer/subrecord before any AppCall so SEH unwind never leaves dst aliasing src */
@@ -275,7 +259,7 @@ public:
         if (!out) return E_INVALIDARG;
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        SelfPin pin(this);
+        tt::SelfPin<RecordInfo> pin(this);
         ITypeInfo *t = ti;
         if (!tt::com_addref_safe(t)) return E_FAIL;
         if (!tt_poke(out, t)) { tt::com_release_safe(t); return E_POINTER; }
@@ -299,7 +283,7 @@ public:
             f = find_u16(wn);
         }
         if (!f) return DISP_E_UNKNOWNNAME;
-        SelfPin pin(this);
+        tt::SelfPin<RecordInfo> pin(this);
         HRESULT hr = tt_VariantClear(v);
         if (hr < 0) return hr;
         const uint8_t *p = (const uint8_t *)data + f->off;
@@ -356,7 +340,7 @@ public:
             f = find_u16(wn);
         }
         if (!f) return DISP_E_UNKNOWNNAME;
-        SelfPin pin(this);
+        tt::SelfPin<RecordInfo> pin(this);
         HRESULT hr = tt_VariantClear(v);
         if (hr < 0) return hr;
         uint8_t *p = (uint8_t *)data + f->off;
@@ -389,7 +373,7 @@ public:
             f = find_u16(wn);
         }
         if (!f) return DISP_E_UNKNOWNNAME;
-        SelfPin pin(this);
+        tt::SelfPin<RecordInfo> pin(this);
         uint8_t *p = (uint8_t *)data + f->off;
         VARIANT byref_snap;
         const VARIANT *src = &v_snap;
@@ -482,7 +466,7 @@ public:
     BOOL WINAPI IsMatchingType(IRecordInfo *o) override
     {
         if (!o || !tt_probe_com_slots(o, { 6 }, false)) return FALSE;
-        SelfPin pin(this);
+        tt::SelfPin<RecordInfo> pin(this);
         GUID g{};
         HRESULT hr;
         { tt::AppCall app; hr = o->GetGuid(&g); }
@@ -498,7 +482,7 @@ public:
     {
         if (!src || !out) return E_INVALIDARG;
         if (!tt_mem_writable(out, sizeof *out) || (size && !tt_mem_readable(src, size))) return E_POINTER;
-        SelfPin pin(this);
+        tt::SelfPin<RecordInfo> pin(this);
         void *dst = RecordCreate();
         if (!dst) return E_OUTOFMEMORY;
         auto *rh = static_cast<RecHold *>(tt_heap_alloc(sizeof(RecHold), true));
@@ -519,7 +503,7 @@ public:
     HRESULT WINAPI RecordDestroy(void *p) override
     {
         if (!p) return S_OK;
-        SelfPin pin(this);
+        tt::SelfPin<RecordInfo> pin(this);
         HRESULT hr = RecordClear(p);
         task_free(p);
         return hr;
