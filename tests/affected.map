@@ -22162,3 +22162,9 @@ src/mftransform.cpp                   ^test_h41_p0_mft_mfr_dw_1440\b
 src/mfreader.cpp                      ^test_h41_p0_mft_mfr_dw_1440\b
 src/dirwatch.cpp                      ^test_h41_p0_mft_mfr_dw_1440\b
 tests/test_h41_p0_mft_mfr_dw_1440.c   ^test_h41_p0_mft_mfr_dw_1440\b
+# test_h45_p0_aud_xa2_fx_1440: Bug Hunt 45 P0 H45-MA-05/H45-MA-01/H45-MA-06 (audio, dsound_fx, xaudio2)
+src/audio.cpp                        ^test_h45_p0_aud_xa2_fx_1440\b
+src/dsound_fx.cpp                    ^test_h45_p0_aud_xa2_fx_1440\b
+src/xaudio2_internal.h               ^test_h45_p0_aud_xa2_fx_1440\b
+src/xaudio2_voice.cpp                ^test_h45_p0_aud_xa2_fx_1440\b
+tests/test_h45_p0_aud_xa2_fx_1440.c  ^test_h45_p0_aud_xa2_fx_1440\b

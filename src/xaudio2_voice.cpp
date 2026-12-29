@@ -88,6 +88,7 @@ static HRESULT build_and_lock_fx(const XAUDIO2_EFFECT_CHAIN *chain, UINT32 in_ch
         Fx f = {};
         if (!d.pEffect || !tt_probe_com_slots(d.pEffect, { 0 }, false) ||
             !d.OutputChannels || d.OutputChannels > XAUDIO2_MAX_AUDIO_CHANNELS) { hr = XAUDIO2_E_INVALID_CALL; break; }
+        if (!tt::try_vec_grow(nfx, nfx.size() + 1)) { hr = E_OUTOFMEMORY; break; }
         HRESULT qhr;
         GUID iid_xapo = IID_IXAPO;
         asm volatile("" : "+m"(iid_xapo));
@@ -180,6 +181,7 @@ HRESULT set_sends(Engine *e, Voice *v, const SendSnapIn &sends, std::vector<Send
     if (!sends.has) {   /* default: the mastering voice */
         if (v->kind == MASTER) return S_OK;
         if (!e->master || e->master->dead) return XAUDIO2_E_INVALID_CALL;
+        if (!tt::try_vec_grow(ns, ns.size() + 1)) return E_OUTOFMEMORY;
         ns.push_back({ e->master, 0, {} });
     } else {
         if (v->kind == MASTER && sends.count) return XAUDIO2_E_INVALID_CALL;
@@ -193,6 +195,7 @@ HRESULT set_sends(Engine *e, Voice *v, const SendSnapIn &sends, std::vector<Send
                 return XAUDIO2_E_INVALID_CALL;
             for (Send &s : ns) if (s.dst == d) return XAUDIO2_E_INVALID_CALL;
             if (!ns.empty() && ns[0].dst->in_rate != d->in_rate) return XAUDIO2_E_INVALID_CALL;   /* one output rate */
+            if (!tt::try_vec_grow(ns, ns.size() + 1)) return E_OUTOFMEMORY;
             ns.push_back({ d, sd.Flags, {} });   /* (a {} for the filter made it one that lets nothing through) */
         }
     }
@@ -200,9 +203,20 @@ HRESULT set_sends(Engine *e, Voice *v, const SendSnapIn &sends, std::vector<Send
     UINT32 och = v->out_ch ? v->out_ch : v->in_ch;
     DWORD smask = och == v->in_ch && v->in_mask ? v->in_mask : default_mask(och);
     for (Send &s : ns) {   /* matrices of kept outputs stay */
+        size_t msz = (size_t)och * s.dst->in_ch;
         bool kept = false;
-        for (Send &o : v->sends) if (o.dst == s.dst && o.m.size() == (size_t)och * s.dst->in_ch) { s.m = o.m; s.filt = o.filt; kept = true; }
-        if (!kept) { s.m.resize((size_t)och * s.dst->in_ch); default_matrix(och, smask, s.dst->in_ch, s.dst->in_mask, s.m.data()); }
+        for (Send &o : v->sends) if (o.dst == s.dst && o.m.size() == msz) {
+            if (!tt::try_vec_grow(s.m, msz)) return E_OUTOFMEMORY;
+            s.m.assign(o.m.begin(), o.m.end());
+            s.filt = o.filt;
+            kept = true;
+            break;
+        }
+        if (!kept) {
+            if (!tt::try_vec_grow(s.m, msz)) return E_OUTOFMEMORY;
+            s.m.resize(msz);
+            default_matrix(och, smask, s.dst->in_ch, s.dst->in_mask, s.m.data());
+        }
     }
     v->sends.swap(ns);
     if (old_sends) old_sends->swap(ns);
@@ -346,18 +360,25 @@ static WINAPI __attribute__((noinline, cold)) HRESULT voice_set_output_voices(Vo
             if (!en->alive(v)) break;
             if (hr != S_OK) {
                 std::vector<Send> restored;
-                for (Send &s : old_sends.vec()) if (en->alive(s.dst)) restored.push_back(std::move(s));
+                for (Send &s : old_sends.vec()) if (en->alive(s.dst) && tt::try_vec_grow(restored, restored.size() + 1)) restored.push_back(std::move(s));
                 UINT32 target_rate = restored.empty() ? v->in_rate : restored[0].dst->in_rate;
                 bool keep_fx = restored_ok && v->fx.empty() && target_rate == old_rate;
                 if (!keep_fx && v->fx.empty()) v->out_ch = v->in_ch;
                 UINT32 och = v->out_ch ? v->out_ch : v->in_ch;
                 DWORD smask = och == v->in_ch && v->in_mask ? v->in_mask : default_mask(och);
-                for (Send &s : restored) {
-                    if (s.m.size() != (size_t)och * s.dst->in_ch) {
-                        s.m.resize((size_t)och * s.dst->in_ch);
+                size_t keep = 0;
+                for (size_t si = 0; si < restored.size(); si++) {
+                    Send &s = restored[si];
+                    size_t msz = (size_t)och * s.dst->in_ch;
+                    if (s.m.size() != msz) {
+                        if (!tt::try_vec_grow(s.m, msz)) continue;
+                        s.m.resize(msz);
                         default_matrix(och, smask, s.dst->in_ch, s.dst->in_mask, s.m.data());
                     }
+                    if (keep != si) restored[keep] = std::move(s);
+                    keep++;
                 }
+                restored.resize(keep);
                 v->sends.swap(restored);
                 if (keep_fx) {
                     v->fx.swap(relock_fx.vec());
@@ -405,6 +426,12 @@ static WINAPI __attribute__((noinline, cold)) HRESULT voice_set_effect_chain(Voi
             if (!nfx.vec().empty() && cur_rate != rate) {
                 relock_rate = cur_rate;
             } else {
+                bool mats_ok = true;
+                for (Send &s : v->sends) {
+                    size_t msz = (size_t)out_ch * s.dst->in_ch;
+                    if (s.m.size() != msz && !tt::try_vec_grow(s.m, msz)) { mats_ok = false; break; }
+                }
+                if (!mats_ok) { hr = E_OUTOFMEMORY; break; }
                 old_fx.vec().swap(v->fx);
                 v->fx.swap(nfx.vec());
                 v->fx_rate = rate;
@@ -880,6 +907,8 @@ public:
         e()->wait_idle(v_, false, false, true);   /* do not mutate q/rs while unlocked decode/resample runs */
         size_t keep = v_->started && !v_->q.empty() && v_->q.front().started ? 1 : 0;   /* a running voice keeps the buffer it plays */
         size_t old = v_->flushed.size();   /* entries already reported (a flush from OnBufferEnd) keep their place */
+        size_t add = v_->q.size() > keep ? v_->q.size() - keep : 0;
+        if (add && !tt::try_vec_grow(v_->flushed, old + add)) return E_OUTOFMEMORY;
         while (v_->q.size() > keep) { void *ctx = v_->q.back().b.pContext; v_->flushed.push_back(ctx); v_->q.pop_back(); }
         v_->publish_state();
         std::reverse(v_->flushed.begin() + (ptrdiff_t)old, v_->flushed.end());   /* in queue order */
@@ -1024,6 +1053,7 @@ public:
         if (!cb || !tt_probe_com_slots(cb, { 0, 1, 2 }, false)) return XAUDIO2_E_INVALID_CALL;
         EngineHold l(e->lock);
         for (auto *c : e->cbs) if (c == cb) return S_OK;
+        if (!tt::try_vec_grow(e->cbs, e->cbs.size() + 1)) return E_OUTOFMEMORY;
         e->cbs.push_back(cb);
         return S_OK;
     }

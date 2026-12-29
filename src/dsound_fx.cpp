@@ -8,6 +8,7 @@
 #include "util/guest_probe.h"
 #include "util/read_once.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <atomic>
 #include <new>
 
@@ -1549,6 +1550,13 @@ HRESULT create_fx_com_dispatch(const GUID &clsid, tt::IUnknown *outer, const GUI
     return REGDB_E_CLASSNOTREG;
 }
 
+struct StackGuid {
+    GUID g;
+    [[gnu::always_inline]] StackGuid(const GUID &src) : g(src) { __asm__ volatile("" : "+m"(g)); }
+    operator const GUID &() const { return g; }
+    const GUID *ptr() const { return &g; }
+};
+
 /* An application's own effect (Windows): the DMO registered under its CLSID, with the buffer's format as input
  * and output type; DirectSound needs it to process in place (IMediaObjectInPlace) */
 HRESULT app_dmo_create(const GUID &clsid, const BYTE *wfx, size_t n, tt::IUnknown **mo_out, tt::IUnknown **ip_out)
@@ -1557,34 +1565,40 @@ HRESULT app_dmo_create(const GUID &clsid, const BYTE *wfx, size_t n, tt::IUnknow
     typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
     static void *cci_slot;
     auto cci = (cci_t)tt_cached_builtin(&cci_slot, "ole32", "CoCreateInstance");
-    if (!cci || n < sizeof(WAVEFORMATEX)) return REGDB_E_CLASSNOTREG;
+    if (!cci || n < sizeof(WAVEFORMATEX) || n > UINT32_MAX) return REGDB_E_CLASSNOTREG;
     IMediaObject *mo = nullptr;
-    HRESULT hr = cci(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IMediaObject_, (void **)&mo);
+    StackGuid s_clsid(clsid), s_iid_mo(IID_IMediaObject_);
+    HRESULT hr = cci(s_clsid.ptr(), nullptr, 1 /* CLSCTX_INPROC_SERVER */, s_iid_mo.ptr(), (void **)&mo);
     if (hr < 0 || !mo) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_slots(mo, { 0, 2, 8, 9 }, false)) return E_NOINTERFACE;
     tt::CallRefs refs;
     refs.hold(mo, [](void *p) {
         if (tt_probe_com_slots(p, { 2 }, false)) { tt::AppCall a; ((tt::IUnknown *)p)->Release(); }
     });
+    BYTE *fmt_buf = (BYTE *)tt_heap_alloc(n, false);
+    if (!fmt_buf) return E_OUTOFMEMORY;
+    memcpy(fmt_buf, wfx, n);
+    tt::UnwindUndo fmt_undo(fmt_buf, [](void *p) { if (p) tt_heap_free(p); });
     WAVEFORMATEX f;
-    memcpy(&f, wfx, sizeof f);
+    memcpy(&f, fmt_buf, sizeof f);
     GUID sub = MEDIASUBTYPE_PCM_;
-    if (f.wFormatTag == 0xFFFE /* WAVE_FORMAT_EXTENSIBLE */ && n >= 40) memcpy(&sub, wfx + 24, sizeof sub);
+    if (f.wFormatTag == 0xFFFE /* WAVE_FORMAT_EXTENSIBLE */ && n >= 40) memcpy(&sub, fmt_buf + 24, sizeof sub);
     else sub.d1 = f.wFormatTag;
     DMO_MEDIA_TYPE mt = { MEDIATYPE_Audio_, sub, TRUE, FALSE, f.nBlockAlign, FORMAT_WaveFormatEx_, nullptr,
-                          (ULONG)n, const_cast<BYTE *>(wfx) };
+                          (ULONG)n, fmt_buf };
     { tt::AppCall a; hr = mo->SetInputType(0, &mt, 0); }
     if (hr >= 0) {
         mt.lSampleSize = 1;   /* Windows gives the output type a sample size of 1 (Wine's dsound8.c) */
         tt::AppCall a;
         hr = mo->SetOutputType(0, &mt, 0);
     }
+    fmt_undo.end();
+    tt_heap_free(fmt_buf);
     IMediaObjectInPlace *ip = nullptr;
     if (hr >= 0) {
-        GUID iid = IID_IMediaObjectInPlace_;
-        asm volatile("" : "+m"(iid));
+        StackGuid s_iid_ip(IID_IMediaObjectInPlace_);
         tt::AppCall a;
-        hr = mo->QueryInterface(iid, (void **)&ip);
+        hr = mo->QueryInterface(s_iid_ip, (void **)&ip);
     }
     if (hr < 0 || !ip || !tt_probe_com_slots(ip, { 2, 3 }, false)) return hr < 0 ? hr : E_NOINTERFACE;
     refs.give(mo);

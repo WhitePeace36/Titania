@@ -646,7 +646,7 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
         if (!cbs) return;
         tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<IMMNotificationClient *> *>(p); });
         pthread_mutex_lock(&be.lock);
-        *cbs = be.dev_cbs;
+        if (tt::try_vec_grow(*cbs, be.dev_cbs.size())) *cbs = be.dev_cbs;
         pthread_mutex_unlock(&be.lock);
         if (cbs->empty()) { cbs_undo.end(); delete cbs; return; }
         auto still_registered = [](IMMNotificationClient *c) {
@@ -1708,8 +1708,9 @@ template <class F> void session_notify(Session *s, F f)
         tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioSessionEvents>, false);
         {
             tt::ScopedLock l(sess_lock);
-            cbs->reserve(s->events.size());
-            for (auto *b : s->events) { b->pin(); cbs->push_back(b); }
+            if (tt::try_vec_grow(*cbs, s->events.size())) {
+                for (auto *b : s->events) { b->pin(); cbs->push_back(b); }
+            }
         }
         for (auto *b : *cbs) { tt::AppCall app; f(b->p); }
         cbs_undo.end();
@@ -3905,7 +3906,11 @@ public:
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         SessionRef cs(cur_session());
         std::u16string s;
-        { tt::ScopedLock l(sess_lock); s = cs->display; }
+        {
+            tt::ScopedLock l(sess_lock);
+            if (!tt::try_str_reserve(s, cs->display.size())) return E_OUTOFMEMORY;
+            s = cs->display;
+        }
         LPWSTR dup = co_u16dup(s);
         if (!dup) return E_OUTOFMEMORY;
         if (!tt_poke(n, dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
@@ -3922,7 +3927,11 @@ public:
         GUID g = GUID_NULL_;
         if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
         SessionRef s(cur_session());
-        { tt::ScopedLock l(sess_lock); s->display = v; }
+        {
+            tt::ScopedLock l(sess_lock);
+            if (!tt::try_str_reserve(s->display, v.size())) return E_OUTOFMEMORY;
+            s->display = v;
+        }
         session_notify(s, [v, g](IAudioSessionEvents *c) {
             WCHAR *gw = audio_stage_u16(v);
             if (!gw) return;
@@ -3939,7 +3948,11 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
         SessionRef cs(cur_session());
         std::u16string s;
-        { tt::ScopedLock l(sess_lock); s = cs->icon; }
+        {
+            tt::ScopedLock l(sess_lock);
+            if (!tt::try_str_reserve(s, cs->icon.size())) return E_OUTOFMEMORY;
+            s = cs->icon;
+        }
         LPWSTR dup = co_u16dup(s);
         if (!dup) return E_OUTOFMEMORY;
         if (!tt_poke(p, dup)) { tt_CoTaskMemFree(dup); return E_POINTER; }
@@ -3956,7 +3969,11 @@ public:
         GUID g = GUID_NULL_;
         if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
         SessionRef s(cur_session());
-        { tt::ScopedLock l(sess_lock); s->icon = v; }
+        {
+            tt::ScopedLock l(sess_lock);
+            if (!tt::try_str_reserve(s->icon, v.size())) return E_OUTOFMEMORY;
+            s->icon = v;
+        }
         session_notify(s, [v, g](IAudioSessionEvents *c) {
             WCHAR *gw = audio_stage_u16(v);
             if (!gw) return;
@@ -3995,8 +4012,15 @@ public:
         auto *box = new (std::nothrow) AudioComBox<IAudioSessionEvents>(cb);
         if (!box) { tt::com_release_safe(cb); return E_OUTOFMEMORY; }
         SessionRef s(cur_session());
-        tt::ScopedLock l(sess_lock);
-        s->events.push_back(box);
+        bool pushed = false;
+        {
+            tt::ScopedLock l(sess_lock);
+            if (tt::try_vec_grow(s->events, s->events.size() + 1)) {
+                s->events.push_back(box);
+                pushed = true;
+            }
+        }
+        if (!pushed) { box->unpin(); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI UnregisterAudioSessionNotification(IAudioSessionEvents *cb) override
@@ -4086,7 +4110,11 @@ void notify_session_created(Device *d, Session *s)
         tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioSessionNotification>, false);
         {
             tt::ScopedLock l(sess_lock);
-            for (const auto &p : sess_cbs) if (p.first == d) { p.second->pin(); cbs->push_back(p.second); }
+            size_t want = 0;
+            for (const auto &p : sess_cbs) if (p.first == d) want++;
+            if (want && tt::try_vec_grow(*cbs, want)) {
+                for (const auto &p : sess_cbs) if (p.first == d) { p.second->pin(); cbs->push_back(p.second); }
+            }
         }
         if (!cbs->empty()) {
             SessionControl *ctl = new (std::nothrow) SessionControl(s);
@@ -4250,7 +4278,11 @@ void post_volume_event(Device *d, const GUID &ctx)
         tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioEndpointVolumeCallback>);
         tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioEndpointVolumeCallback>, false);
         pthread_mutex_lock(&be.lock);
-        for (auto &p : be.vol_cbs) if (p.first == d) { p.second->pin(); cbs->push_back(p.second); }
+        size_t want = 0;
+        for (auto &p : be.vol_cbs) if (p.first == d) want++;
+        if (want && tt::try_vec_grow(*cbs, want)) {
+            for (auto &p : be.vol_cbs) if (p.first == d) { p.second->pin(); cbs->push_back(p.second); }
+        }
         pthread_mutex_unlock(&be.lock);
         unsigned char buf[sizeof(AUDIO_VOLUME_NOTIFICATION_DATA) + 32 * sizeof(float)];
         auto *n = (AUDIO_VOLUME_NOTIFICATION_DATA *)buf;
@@ -4476,8 +4508,15 @@ public:
         if (!tt::com_addref_safe(cb)) return E_POINTER;
         auto *box = new (std::nothrow) AudioComBox<IAudioEndpointVolumeCallback>(cb);
         if (!box) { tt::com_release_safe(cb); return E_OUTOFMEMORY; }
-        tt::ScopedLock l(be.lock);
-        be.vol_cbs.emplace_back(d_, box);
+        bool pushed = false;
+        {
+            tt::ScopedLock l(be.lock);
+            if (tt::try_vec_grow(be.vol_cbs, be.vol_cbs.size() + 1)) {
+                be.vol_cbs.emplace_back(d_, box);
+                pushed = true;
+            }
+        }
+        if (!pushed) { box->unpin(); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI UnregisterControlChangeNotify(IAudioEndpointVolumeCallback *cb) override
@@ -4681,6 +4720,9 @@ public:
         std::vector<Session *> l;
         {
             tt::ScopedLock sl(sess_lock);
+            size_t want = 0;
+            for (Session *s : sessions) if (s->dev == d_) want++;
+            if (want && !tt::try_vec_grow(l, want)) return E_OUTOFMEMORY;
             for (Session *s : sessions) if (s->dev == d_) { session_addref(s); l.push_back(s); }
         }
         *out = new (std::nothrow) SessionEnumerator(std::move(l));
@@ -4695,8 +4737,15 @@ public:
         if (!tt::com_addref_safe(cb)) return E_POINTER;
         auto *box = new (std::nothrow) AudioComBox<IAudioSessionNotification>(cb);
         if (!box) { tt::com_release_safe(cb); return E_OUTOFMEMORY; }
-        tt::ScopedLock sl(sess_lock);
-        sess_cbs.emplace_back(d_, box);
+        bool pushed = false;
+        {
+            tt::ScopedLock sl(sess_lock);
+            if (tt::try_vec_grow(sess_cbs, sess_cbs.size() + 1)) {
+                sess_cbs.emplace_back(d_, box);
+                pushed = true;
+            }
+        }
+        if (!pushed) { box->unpin(); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI UnregisterSessionNotification(IAudioSessionNotification *cb) override
@@ -4749,7 +4798,14 @@ public:
         const PROPERTYKEY k = *pk;
         memset(v, 0, sizeof *v);
         Device d;
-        { tt::ScopedLock l(be.lock); d.desc = d_->desc; d.id = d_->id; d.guid = d_->guid; d.container_guid = d_->container_guid; d.rate = d_->rate; d.channels = d_->channels; d.mask = d_->mask; d.flow = d_->flow; }
+        {
+            tt::ScopedLock l(be.lock);
+            if (!tt::try_str_reserve(d.desc, d_->desc.size()) ||
+                !tt::try_str_reserve(d.id, d_->id.size()) ||
+                !tt::try_str_reserve(d.guid, d_->guid.size()))
+                return E_OUTOFMEMORY;
+            d.desc = d_->desc; d.id = d_->id; d.guid = d_->guid; d.container_guid = d_->container_guid; d.rate = d_->rate; d.channels = d_->channels; d.mask = d_->mask; d.flow = d_->flow;
+        }
         if (k == PKEY_Device_FriendlyName || k == PKEY_Device_DeviceDesc || k == PKEY_DeviceInterface_FriendlyName) {
             std::string dev_desc, iface_name, friendly;
             endpoint_names(d.desc, &dev_desc, &iface_name, &friendly);
@@ -5400,6 +5456,7 @@ public:
                 if (st_->active_static_mask & type)
                     return SPTLAUDCLNT_E_OBJECT_ALREADY_ACTIVE;
             }
+            if (!tt::try_vec_grow(st_->objects, st_->objects.size() + 1)) return E_OUTOFMEMORY;
             obj = new (std::nothrow) SpatialAudioObject(st_, type);
             if (!obj) return E_OUTOFMEMORY;
             if (type == AudioObjectType_Dynamic) st_->active_dyn++;
@@ -6080,6 +6137,11 @@ public:
         std::vector<Device *> l;
         {
             tt::ScopedLock lk(be.lock);
+            size_t want = 0;
+            for (int f = 0; f < 2; f++)
+                if (flow == eAll || flow == f)
+                    for (Device *d : be.devs[f]) if (d->state & mask) want++;
+            if (want && !tt::try_vec_grow(l, want)) return E_OUTOFMEMORY;
             for (int f = 0; f < 2; f++)
                 if (flow == eAll || flow == f)
                     for (Device *d : be.devs[f]) if (d->state & mask) l.push_back(d);
@@ -6139,6 +6201,7 @@ public:
         if (!notify_start()) return E_OUTOFMEMORY;
         /* Windows/MSDN: IMMDeviceEnumerator does NOT AddRef/Release IMMNotificationClient. */
         tt::ScopedLock lk(be.lock);
+        if (!tt::try_vec_grow(be.dev_cbs, be.dev_cbs.size() + 1)) return E_OUTOFMEMORY;
         be.dev_cbs.push_back(cb);
         return S_OK;
     }

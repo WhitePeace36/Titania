@@ -485,12 +485,33 @@ struct FxHold {
     {
         auto *box = static_cast<std::vector<Fx> *>(p);
         if (!box) return;
-        if (!tt_unwind_ending) release_fx_list(*box);
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(box, drop);
+            while (!box->empty()) {
+                Fx &f = box->back();
+                if (f.locked) {
+                    f.locked = false;
+                    if (f.xapo) { tt_program_call prog; tt::AppCall app; f.xapo->UnlockForProcess(); }
+                }
+                if (FxParamsBox *pb = f.params) {
+                    f.params = nullptr;
+                    pb->unpin();
+                }
+                if (IXAPO *x = f.xapo) {
+                    f.xapo = nullptr;
+                    tt_program_call prog;
+                    tt::AppCall app;
+                    x->Release();
+                }
+                box->pop_back();
+            }
+            rearm.end();
+        }
         delete box;
     }
-    __attribute__((always_inline)) FxHold()
+    [[gnu::always_inline]] FxHold()
         : v(new (std::nothrow) std::vector<Fx>()), undo(v, drop) {}
-    ~FxHold()
+    [[gnu::always_inline]] ~FxHold()
     {
         if (!v) return;
         if (!v->empty()) release_fx_list(*v);
