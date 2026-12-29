@@ -31,6 +31,8 @@
 #include <openssl/rand.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 
 using namespace cr;
 
@@ -3817,6 +3819,14 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
     auto &members = st->members;
     auto &pending_member_attrs = st->pending_member_attrs;
     auto &pending_alt_sips = st->pending_alt_sips;
+    auto ascii_lower = [](const std::string &s) {
+        std::string r;
+        r.reserve(s.size());
+        for (unsigned char c : s) r.push_back((char)tt_ascii_tolower(c));
+        return r;
+    };
+    std::unordered_set<std::string> seen_cat_attr_keys;
+    std::unordered_map<std::string, size_t> member_by_tag;
 
     for (const auto &entry : cdf_lines) {
         DWORD line_off = entry.first;
@@ -3883,15 +3893,7 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
                 else
                     hash_alg = val;
             } else if (!strncasecmp(key.c_str(), "CATATTR", 7) && key.size() > 7) {
-                bool dup_key = false;
-                for (const auto &prev : raw_cat_attrs) {
-                    size_t peq = prev.full_line.find('=');
-                    if (peq != std::string::npos && !strcasecmp(cdf_trim(prev.full_line.substr(0, peq)).c_str(), key.c_str())) {
-                        dup_key = true;
-                        break;
-                    }
-                }
-                if (!dup_key)
+                if (seen_cat_attr_keys.insert(ascii_lower(key)).second)
                     raw_cat_attrs.push_back(CdfRawAttr{ val, line });
             }
         } else if (sec == SEC_FILES) {
@@ -3928,29 +3930,27 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
             me.full_line = line;
             me.tag_w = u2w(tag);
             me.offset = line_off;
-            bool dup = false;
-            for (auto &ex : members) {
-                if (!strcasecmp(ex.tag.c_str(), me.tag.c_str())) { ex = std::move(me); dup = true; break; }
+            std::string tag_low = ascii_lower(me.tag);
+            auto mit = member_by_tag.find(tag_low);
+            if (mit != member_by_tag.end()) {
+                members[mit->second] = std::move(me);
+            } else {
+                member_by_tag.emplace(std::move(tag_low), members.size());
+                members.push_back(std::move(me));
             }
-            if (!dup) members.push_back(std::move(me));
         }
     }
 
     for (auto &pa : pending_member_attrs) {
-        for (auto &m : members) {
-            if (!strcasecmp(m.tag.c_str(), pa.member_tag.c_str())) {
-                m.raw_attrs.push_back(std::move(pa.raw));
-                break;
-            }
-        }
+        auto mit = member_by_tag.find(ascii_lower(pa.member_tag));
+        if (mit != member_by_tag.end())
+            members[mit->second].raw_attrs.push_back(std::move(pa.raw));
     }
     for (auto &ps : pending_alt_sips) {
-        for (auto &m : members) {
-            if (!strcasecmp(m.tag.c_str(), ps.member_tag.c_str())) {
-                m.has_alt_sip = true;
-                m.alt_sip = ps.guid;
-                break;
-            }
+        auto mit = member_by_tag.find(ascii_lower(ps.member_tag));
+        if (mit != member_by_tag.end()) {
+            members[mit->second].has_alt_sip = true;
+            members[mit->second].alt_sip = ps.guid;
         }
     }
 

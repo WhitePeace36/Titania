@@ -27,6 +27,7 @@
  *     - quartz.dll    (+1  -> 5/5)
  */
 #include "titania.h"
+#include "security_internal.h"
 #include "com.h"
 #include "fingerprint.h"
 #include "util/base64.h"
@@ -34,6 +35,7 @@
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/guest_probe.h"
+#include "util/sd_probe.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
@@ -3753,126 +3755,35 @@ pthread_mutex_t g_idp_enum_mu = PTHREAD_MUTEX_INITIALIZER;
 std::map<uintptr_t, IdpEnumCtx> g_idp_enum_ctxs;
 uintptr_t g_idp_enum_next_id = 0x49440001u;
 
-bool sechost_probe_sid_or_acl(const uint8_t *p, bool is_sid, size_t *out_len)
-{
-    if (!tt_mem_readable(p, 8)) return false;
-    if (is_sid) {
-        uint8_t sub_cnt = p[1];
-        if (sub_cnt > 15) return false;
-        size_t len = 8u + 4u * (size_t)sub_cnt;
-        if (!tt_mem_readable(p, len)) return false;
-        *out_len = len;
-        return true;
-    }
-    WORD acl_sz = 0;
-    memcpy(&acl_sz, p + 2, 2);
-    if (acl_sz < 8) return false;
-    if (!tt_mem_readable(p, acl_sz)) return false;
-    *out_len = acl_sz;
-    return true;
-}
-
 bool sechost_validate_and_copy_sd(const void *sd, std::vector<uint8_t> &out)
 {
-    struct SaveLastError {
-        DWORD saved;
-        SaveLastError() : saved(tt_get_last_error()) {}
-        ~SaveLastError() { tt_set_last_error(saved); }
-    } save_err;
     out.clear();
-    if (!sd || !tt_mem_readable(sd, 4)) return false;
-    uint8_t rev = 0;
-    WORD ctrl = 0;
-    memcpy(&rev, sd, 1);
-    memcpy(&ctrl, (const uint8_t *)sd + 2, 2);
-    if (rev != 1) return false;
-    auto fn_valid = SAT_API("advapi32", IsValidSecurityDescriptor, BOOL, const void *);
-    if (!fn_valid) return false;
-    if (ctrl & 0x8000u) { /* SE_SELF_RELATIVE */
-        if (!tt_mem_readable(sd, 20)) return false;
-        const uint8_t *base = (const uint8_t *)sd;
-        uint8_t hdr[20];
-        memcpy(hdr, base, sizeof(hdr));
-        size_t max_end = 20;
-        for (int i = 0; i < 4; i++) {
-            DWORD off = 0;
-            memcpy(&off, hdr + 4 + 4 * i, 4);
-            if (!off) continue;
-            if (off < 20 || (off & 3u) != 0) return false;
-            size_t plen = 0, pend = 0;
-            if (!sechost_probe_sid_or_acl(base + off, i < 2, &plen)) return false;
-            if (!tt::checked_add((size_t)off, plen, &pend)) return false;
+    if (!sd) return false;
+    NTSTATUS pst = 0;
+    if (!tt_probe_sd_read(sd, &pst)) return false;
+    sd_snap snap;
+    if (!tt_sec::sd_copy(snap, (const SD_ *)sd, &pst)) return false;
+    size_t total = 20, max_end = 20;
+    DWORD off[4] = {};
+    const bool rel = (snap.ctrl & 0x8000u) != 0; /* SE_SELF_RELATIVE */
+    if (rel) tt_read_once(off, (const uint8_t *)sd + 4);
+    for (int i = 0; i < 4; i++) {
+        if (!snap.part[i]) continue;
+        size_t plen = (i < 2) ? (size_t)tt_sec::sid_len(snap.part[i])
+                              : (size_t)((const ACL_ *)snap.part[i])->AclSize;
+        total += plen;
+        if (rel) {
+            if (off[i] < 20u || (off[i] & 3u)) return false;
+            size_t pend = 0;
+            if (!tt::checked_add((size_t)off[i], plen, &pend)) return false;
             if (pend > max_end) max_end = pend;
         }
-        /* Copy guest SD into private buffer first, re-verify offsets inside copy, then validate. */
-        if (!tt_mem_readable(base, max_end)) return false;
-        out.assign(base, base + max_end);
-        WORD copy_ctrl = 0;
-        memcpy(&copy_ctrl, out.data() + 2, 2);
-        if (out[0] != 1 || !(copy_ctrl & 0x8000u)) { out.clear(); return false; }
-        for (int i = 0; i < 4; i++) {
-            DWORD off = 0;
-            memcpy(&off, out.data() + 4 + 4 * i, 4);
-            if (!off) continue;
-            if (off < 20 || (off & 3u) != 0 || (size_t)off >= out.size()) { out.clear(); return false; }
-            size_t avail = out.size() - (size_t)off;
-            if (i < 2) {
-                if (avail < 8 || out[off] != 1 || out[off + 1] > 15 ||
-                    8u + 4u * (size_t)out[off + 1] > avail) { out.clear(); return false; }
-            } else {
-                WORD acl_sz = 0;
-                if (avail < 8) { out.clear(); return false; }
-                memcpy(&acl_sz, out.data() + off + 2, 2);
-                if (acl_sz < 8 || (size_t)acl_sz > avail) { out.clear(); return false; }
-            }
-        }
-        if (!fn_valid(out.data())) { out.clear(); return false; }
-        return true;
     }
-    /* Absolute SECURITY_DESCRIPTOR: 4-byte header (+ 4-byte pad on x64) + 4 pointers.
-     * Snapshot header and referenced SID/ACL parts locally so validation and conversion never see guest TOCTOU. */
-    constexpr size_t ptr_off = sizeof(void *);
-    constexpr size_t abs_sz = 5 * sizeof(void *);
-    if (!tt_mem_readable(sd, abs_sz)) return false;
-    uint8_t abs_copy[abs_sz];
-    memcpy(abs_copy, sd, abs_sz);
-    WORD abs_ctrl = 0;
-    memcpy(&abs_ctrl, abs_copy + 2, 2);
-    if (abs_copy[0] != 1 || (abs_ctrl & 0x8000u)) return false;
-    if (!(abs_ctrl & 0x10u)) memset(abs_copy + ptr_off + 2 * sizeof(void *), 0, sizeof(void *)); /* SE_SACL_PRESENT */
-    if (!(abs_ctrl & 0x04u)) memset(abs_copy + ptr_off + 3 * sizeof(void *), 0, sizeof(void *)); /* SE_DACL_PRESENT */
-    std::vector<uint8_t> part_bufs[4];
-    for (int i = 0; i < 4; i++) {
-        const uint8_t *part = nullptr;
-        memcpy(&part, abs_copy + ptr_off + (size_t)i * sizeof(void *), sizeof(part));
-        if (!part) continue;
-        size_t plen = 0;
-        if (!sechost_probe_sid_or_acl(part, i < 2, &plen)) return false;
-        part_bufs[i].assign(part, part + plen);
-        if (i < 2) {
-            if (part_bufs[i][0] != 1 || part_bufs[i][1] > 15 ||
-                8u + 4u * (size_t)part_bufs[i][1] > part_bufs[i].size()) return false;
-        } else {
-            WORD acl_sz = 0;
-            memcpy(&acl_sz, part_bufs[i].data() + 2, 2);
-            if (acl_sz < 8 || (size_t)acl_sz > part_bufs[i].size()) return false;
-        }
-        uint8_t *local_p = part_bufs[i].data();
-        memcpy(abs_copy + ptr_off + (size_t)i * sizeof(void *), &local_p, sizeof(local_p));
-    }
-    if (!fn_valid(abs_copy)) return false;
-    auto fn_make_rel = SAT_API("advapi32", MakeSelfRelativeSD, BOOL, void *, void *, DWORD *);
-    if (!fn_make_rel) return false;
-    DWORD need = 0;
-    fn_make_rel(abs_copy, nullptr, &need);
-    if (need < 20) return false;
-    out.resize(need);
-    if (!fn_make_rel(abs_copy, out.data(), &need)) {
-        out.clear();
-        return false;
-    }
-    out.resize(need);
-    return true;
+    /* Reject self-relative SDs with unmapped/PAGE_NOACCESS interior pages between header and parts. */
+    if (rel && !tt_probe_read_range(sd, max_end, &pst)) return false;
+    if (!tt::try_alloc_probe(total)) return false;
+    out = tt_sec::build_sd(snap, 0xFu);
+    return !out.empty();
 }
 
 bool sechost_known_rpc_protseq(const std::string &s)

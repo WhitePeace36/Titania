@@ -18,11 +18,14 @@
 #include "orpc.h"
 #include "fingerprint.h"
 #include "util/code_ptr.h"
+#include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/fd_io.h"
+#include "util/file_url.h"
+#include "util/reg_list.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -132,27 +135,24 @@ static std::u16string encode_url(const std::u16string &u)
     }
     return r;
 }
-/* file:///C:/dir/x -> C:\dir\x or \\server\share\x; empty when it is no local/UNC file URL */
+/* file:///C:/dir/x -> C:\dir\x or \\server\share\x (including \\?\); empty when it is no local/UNC file URL */
 static std::u16string file_url_path(const std::u16string &url)
 {
-    auto pcfu = TT_BUILTIN_FN("shlwapi", PathCreateFromUrlW, HRESULT, const WCHAR *, WCHAR *, DWORD *, DWORD);
-    if (!pcfu) return u"";
-    std::u16string p(url.size() + 16, u'\0');
-    DWORD len = (DWORD)p.size();
-    HRESULT hr = pcfu((const WCHAR *)url.c_str(), (WCHAR *)p.data(), &len, 0);
-    if (hr == (HRESULT)0x80004003 /* E_POINTER */ && len > 0 && len < 65536) {
-        p.resize((size_t)len + 1);
-        DWORD len2 = (DWORD)p.size();
-        hr = pcfu((const WCHAR *)url.c_str(), (WCHAR *)p.data(), &len2, 0);
-        len = len2;
-    }
-    if (hr < 0 || len == 0 || len > p.size()) return u"";
-    p.resize(len);
+    std::u16string p;
+    bool is_file = false;
+    if (!tt_file_url_to_win_path(url, &p, nullptr, &is_file) || !is_file || p.empty())
+        return u"";
     bool drive = p.size() >= 3 && ((p[0] >= u'A' && p[0] <= u'Z') || (p[0] >= u'a' && p[0] <= u'z')) &&
                  p[1] == u':' && p[2] == u'\\';
+    bool ext_drive = p.size() >= 7 && p.compare(0, 4, u"\\\\?\\") == 0 &&
+                     ((p[4] >= u'A' && p[4] <= u'Z') || (p[4] >= u'a' && p[4] <= u'z')) &&
+                     p[5] == u':' && p[6] == u'\\';
     bool unc = p.size() >= 5 && p[0] == u'\\' && p[1] == u'\\' && p[2] != u'\\' && p[2] != u'?' && p[2] != u'.' &&
                p.find(u'\\', 3) != std::u16string::npos;
-    return (drive || unc) ? p : u"";   /* drive or UNC path; never bare host namespace */
+    bool ext_unc = p.size() >= 11 && p.compare(0, 4, u"\\\\?\\") == 0 &&
+                   (p[4] == u'U' || p[4] == u'u') && (p[5] == u'N' || p[5] == u'n') && (p[6] == u'C' || p[6] == u'c') &&
+                   p[7] == u'\\' && p[8] != u'\\' && p.find(u'\\', 9) != std::u16string::npos;
+    return (drive || ext_drive || unc || ext_unc) ? p : u"";   /* drive or UNC path; never bare host namespace */
 }
 
 /* ---- HKCR verbs: what a document or URL opens with (registry.cpp seeds Windows' handlers, with the
@@ -205,14 +205,15 @@ static bool class_verb(HANDLE root, const std::u16string &base, const std::u16st
     if (try_v(u"open")) return true;
     HANDLE k;
     if (adv<rok_t>("RegOpenKeyExW")(root, (LPCWSTR)shell.c_str(), 0, 0x20019, &k)) return false;
-    bool found = false;
-    for (DWORD i = 0; !found; i++) {
-        WCHAR name[256]; DWORD n = 256;
-        if (adv<rek_t>("RegEnumKeyExW")(k, i, name, &n, nullptr, nullptr, nullptr, nullptr)) break;
-        found = try_v(std::u16string((const char16_t *)name));
-    }
+    std::vector<std::u16string> names;
+    LONG err = tt_reg_list_keys(k, names);
     adv<rck_t>("RegCloseKey")(k);
-    return found;
+    if (err != 0) return false;
+    for (auto &nm : names) {
+        if (nm.find(u'\0') != std::u16string::npos) continue;
+        if (try_v(nm)) return true;
+    }
+    return false;
 }
 
 /* ShellExecute's parameter string split as Windows splits it for %2..%9 (Windows-observed, see
@@ -1032,26 +1033,29 @@ TT_GUID(IID_IShellExecuteHookW, 0x000214fb, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x
 static HRESULT try_shellexecute_hooks(void *pei, bool wide)
 {
     auto open_k = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *);
-    auto enum_v = TT_BUILTIN_FN("advapi32", RegEnumValueW, LONG, HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
     auto close_k = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HANDLE);
-    if (!open_k || !enum_v || !close_k) return S_FALSE;
+    auto clsid_from_str = TT_BUILTIN_FN("ole32", CLSIDFromString, HRESULT, LPCWSTR, GUID *);
+    auto cci = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+    if (!open_k || !close_k || !clsid_from_str || !cci) return S_FALSE;
     HANDLE hk = nullptr;
     static const char16_t kPath[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellExecuteHooks";
     if (open_k((HANDLE)(uintptr_t)0x80000002u /* HKEY_LOCAL_MACHINE */, (LPCWSTR)kPath, 0, 0x20019u /* KEY_READ */, &hk) != 0 || !hk)
         return S_FALSE;
-    auto clsid_from_str = TT_BUILTIN_FN("ole32", CLSIDFromString, HRESULT, LPCWSTR, GUID *);
-    auto cci = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
-    tt::UnwindUndo hk_undo(hk, [](void *p) {
-        auto ck = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HANDLE);
-        if (ck) ck(p);
-    });
+    tt::BoxVec<GUID> clsids;
+    {
+        std::vector<tt_reg_item> items;
+        LONG err = tt_reg_list_values(hk, items);
+        close_k(hk);
+        if (err != 0 || !clsids.v) return S_FALSE;
+        for (const auto &it : items) {
+            if (it.name.find(u'\0') != std::u16string::npos) continue;
+            GUID clsid = {};
+            if (clsid_from_str((LPCWSTR)it.name.c_str(), &clsid) >= 0)
+                clsids.v->push_back(clsid);
+        }
+    }
     HRESULT final_hr = S_FALSE;
-    for (DWORD idx = 0; clsid_from_str && cci; idx++) {
-        WCHAR name[64] = {};
-        DWORD cch = 64;
-        if (enum_v(hk, idx, name, &cch, nullptr, nullptr, nullptr, nullptr) != 0) break;
-        GUID clsid = {};
-        if (clsid_from_str(name, &clsid) < 0) continue;
+    for (const GUID &clsid : *clsids.v) {
         if (wide) {
             tt_shell_ext_com::IShellExecuteHookW *hw = nullptr;
             if (cci(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &tt_shell_ext_com::IID_IShellExecuteHookW, (void **)&hw) == S_OK && hw) {
@@ -1076,8 +1080,6 @@ static HRESULT try_shellexecute_hooks(void *pei, bool wide)
             }
         }
     }
-    hk_undo.end();
-    close_k(hk);
     return final_hr;
 }
 

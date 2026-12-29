@@ -2987,9 +2987,26 @@ static DWORD owner_module(DWORD pid, int cls, void *buf, DWORD *size)
     if (!size || cls != 0 /* TCPIP_OWNER_MODULE_INFO_BASIC */) return ERR_INVALID_PARAMETER;
     std::string path;
     if (pid == (DWORD)getpid()) {
-        WCHAR w[1024];
-        DWORD n = ((DWORD (WINAPI *)(void *, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(nullptr, w, 1024);
-        if (n) { tt::U8 u(w); path = u.c_str(); }
+        auto gmfn = (DWORD (WINAPI *)(void *, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+        if (gmfn) {
+            WCHAR w[1024];
+            DWORD n = gmfn(nullptr, w, 1024);
+            if (n > 0 && n < 1024) {
+                tt::U8 u(w);
+                path = u.c_str();
+            } else if (n >= 1024) {
+                std::vector<WCHAR> big;
+                for (size_t cap = 2048; cap <= (size_t)UINT32_MAX; ) {
+                    if (!tt::try_vec_grow(big, cap)) break;
+                    big.resize(cap);
+                    DWORD n2 = gmfn(nullptr, big.data(), (DWORD)cap);
+                    if (!n2) break;
+                    if (n2 < cap) { big[n2] = 0; tt::U8 u(big.data()); path = u.c_str(); break; }
+                    if (cap > (size_t)UINT32_MAX / 2u) break;
+                    cap *= 2u;
+                }
+            }
+        }
     } else {   /* (bug, topic 581: /proc/<pid>/exe of any host pid, as a Linux path) */
         if (WCHAR *w = tt_process_image_path(pid)) { tt::U8 u(w); path = u.c_str(); free(w); }
     }

@@ -21,6 +21,7 @@
 #include "util/reg_list.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 
 static inline bool rpc_probe_slot(const void *obj, size_t slot)
@@ -1201,12 +1202,28 @@ static bool dll_clsid_of(const ProxyFileInfo_ **list, const GUID *clsid, GUID *o
     if (!f.TableSize || !tt_probe_read_array(f.pStubVtblList, f.TableSize, sizeof(void *))) return false;
     return probe_stub_hdr(f, 0, nullptr, out);   /* GET_DLL_CLSID */
 }
+static bool get_module_path_w(HMODULE dll, std::vector<WCHAR> &out)
+{
+    auto gmfn = (DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+    if (!gmfn) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return false; }
+    for (size_t cap = 1024; ; ) {
+        if (cap > (size_t)UINT32_MAX || !tt::try_vec_grow(out, cap)) {
+            tt_set_last_error(14 /* ERROR_OUTOFMEMORY */);
+            return false;
+        }
+        out.resize(cap);
+        DWORD n = gmfn(dll, out.data(), (DWORD)cap);
+        if (!n) return false;
+        if (n < cap) { out[n] = 0; return true; }
+        if (cap > (size_t)UINT32_MAX / 2u) { tt_set_last_error(14); return false; }
+        cap *= 2u;
+    }
+}
 static WINAPI HRESULT tt_NdrDllRegisterProxy(HMODULE dll, const ProxyFileInfo_ **list, const GUID *clsid)
 {
     if (!dll) return E_HANDLE_;
-    WCHAR module[1024];
-    DWORD n = ((DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(dll, module, 1024);
-    if (!n || n >= 1024) {
+    std::vector<WCHAR> module;
+    if (!get_module_path_w(dll, module)) {
         DWORD e = tt_get_last_error();
         return e ? (HRESULT)(0x80070000u | (e & 0xFFFFu)) : E_HANDLE_;
     }
@@ -1259,16 +1276,15 @@ static WINAPI HRESULT tt_NdrDllRegisterProxy(HMODULE dll, const ProxyFileInfo_ *
     if (!k) return (HRESULT)0x80070005;
     set_sz(k, nullptr, (const WCHAR *)u"PSFactoryBuffer");
     HANDLE ip = create_key(k, (const WCHAR *)u"InProcServer32");
-    if (ip) { set_sz(ip, nullptr, module); set_sz(ip, "ThreadingModel", (const WCHAR *)u"Both"); closek(ip); }
+    if (ip) { set_sz(ip, nullptr, module.data()); set_sz(ip, "ThreadingModel", (const WCHAR *)u"Both"); closek(ip); }
     closek(k);
     return S_OK;
 }
 static WINAPI HRESULT tt_NdrDllUnregisterProxy(HMODULE dll, const ProxyFileInfo_ **list, const GUID *clsid)
 {
     if (!dll) return E_HANDLE_;
-    WCHAR module[1024];
-    DWORD n = ((DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(dll, module, 1024);
-    if (!n || n >= 1024) {
+    std::vector<WCHAR> module;
+    if (!get_module_path_w(dll, module)) {
         DWORD e = tt_get_last_error();
         return e ? (HRESULT)(0x80070000u | (e & 0xFFFFu)) : E_HANDLE_;
     }

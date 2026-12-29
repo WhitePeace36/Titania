@@ -26,6 +26,7 @@
 #include "util/nosuspend.h"
 #include "util/peek_len.h"
 #include "util/plain_lock.h"
+#include "util/reg_list.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
 #include "util/tls_certs.h"
@@ -1068,6 +1069,8 @@ struct PendingOp {
     void *ov = nullptr;                /* nullptr => synchronous */
     /* Synchronous completion fields (heap-allocated refcounted node when ov == nullptr) */
     bool sync_use_cv = false;
+    bool sync_cv_init = false;
+    pthread_cond_t sync_cv = PTHREAD_COND_INITIALIZER;
     bool sync_listed = false;
     int sync_refs = 0;                 /* g_mu: 0 for async; 1 (waiter/undo) + 1 while sync_listed */
     std::deque<PendingOp *> *sync_list = nullptr;
@@ -1077,6 +1080,7 @@ struct PendingOp {
     ULONG sync_err = NO_ERROR;
     ULONG sync_bytes = 0;
     PendingOp *next_retired = nullptr;
+    ~PendingOp() { if (sync_cv_init) pthread_cond_destroy(&sync_cv); }
 };
 
 struct AsyncDone {
@@ -1135,6 +1139,8 @@ struct HttpConn {
     uint16_t local_port = 0;
     sockaddr_storage local_addr = {};
     sockaddr_storage remote_addr = {};
+    int refs = 1;
+    bool io_busy = false;
     bool closing = false;
     bool peer_eof = false;
     bool is_https = false;
@@ -1358,14 +1364,13 @@ int64_t mono_ms()
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 struct DrainingFd {
-    int fd;
     int64_t deadline_ms;
     size_t drained;
 };
 constexpr size_t MAX_DRAIN_BYTES = 65536;
 constexpr int MAX_DRAIN_ITERS_PER_TICK = 16;
 std::vector<int> g_fds_to_close;
-std::vector<DrainingFd> g_draining_fds;
+std::unordered_map<int, DrainingFd> g_draining_fds;
 
 enum class FlushRes { Pending, Drained, DestroyedOk, DestroyedErr };
 
@@ -1499,8 +1504,6 @@ bool init_pending_ov_locked(void *ov)
     return true;
 }
 
-static pthread_cond_t g_sync_cv = PTHREAD_COND_INITIALIZER;
-
 void sync_op_drop_locked(PendingOp *op)
 {
     if (--op->sync_refs == 0) {
@@ -1586,7 +1589,7 @@ void complete_op_locked(PendingOp *op, ULONG win_err, DWORD nt_status, ULONG byt
                 uint64_t one = 1;
                 (void)!write(op->sync_efd, &one, sizeof one);
             }
-            if (op->sync_use_cv) pthread_cond_broadcast(&g_sync_cv);
+            if (op->sync_use_cv) pthread_cond_signal(&op->sync_cv);
         }
         sync_op_drop_locked(op);
     }
@@ -1603,9 +1606,13 @@ ULONG wait_sync_op_unlock(PendingOp *op, tt::UnwindUndo &undo, tt::ScopedLock &l
     if (!op->sync_done) {
         int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (efd < 0) {
+            if (!op->sync_cv_init) {
+                pthread_cond_init(&op->sync_cv, nullptr);
+                op->sync_cv_init = true;
+            }
             op->sync_use_cv = true;
             while (!op->sync_done && !tt_process_only_exiter() && !tt_process_is_terminating())
-                tt_cond_wait_look(&g_sync_cv, &g_mu);
+                tt_cond_wait_look(&op->sync_cv, &g_mu);
             op->sync_use_cv = false;
             if (!op->sync_done) {
                 op->sync_err = ERR_OPERATION_ABORTED;
@@ -1919,16 +1926,12 @@ void ssl_reg_list_all(std::vector<SslCertBinding> &out)
     HKEY parent = nullptr;
     if (adv<open_t>("RegOpenKeyExW")(HKLM, (const WCHAR *)SSL_KEY, 0, KEY_READ_, &parent) != 0)
         return;
-    auto pEnumK = adv<enumk_t>("RegEnumKeyExW");
-    if (pEnumK) {
-        for (DWORD idx = 0; ; ++idx) {
-            WCHAR nbuf[256] = {};
-            DWORD nlen = 256;
-            LONG e = pEnumK(parent, idx, nbuf, &nlen, nullptr, nullptr, nullptr, nullptr);
-            if (e == ERR_NO_MORE_ITEMS) break;
-            if (e != 0) break;
+    std::vector<std::u16string> names;
+    if (tt_reg_list_keys(parent, names) == 0) {
+        for (auto &nm : names) {
+            if (nm.find(u'\0') != std::u16string::npos) continue;
             SslCertBinding b;
-            if (ssl_reg_load_subkey(parent, std::u16string((const char16_t *)nbuf, nlen), b))
+            if (ssl_reg_load_subkey(parent, nm, b))
                 out.push_back(std::move(b));
         }
     }
@@ -2549,11 +2552,40 @@ ULONG pack_http_request_locked(HttpConn *conn, ULONG flags, void *out_buf, ULONG
 
 /* ================================================================== HTTP/1.1 protocol engine */
 
+/* Finalize TX completions/teardown after a flush loop under g_mu. */
+FlushRes finish_flush_tx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
+{
+    if (conn->tx_error) {
+        while (!conn->tx_ops.empty()) {
+            PendingOp *op = conn->tx_ops.front();
+            conn->tx_ops.pop_front();
+            complete_op_locked(op, ERR_NETNAME_DELETED, ST_CONNECTION_DISCONNECTED, 0, done);
+        }
+        destroy_conn_locked(conn, done);
+        return FlushRes::DestroyedErr;
+    }
+
+    while (!conn->tx_ops.empty() && conn->tx_flushed >= conn->tx_ops.front()->tx_end_seq) {
+        PendingOp *op = conn->tx_ops.front();
+        conn->tx_ops.pop_front();
+        complete_op_locked(op, NO_ERROR, 0, (ULONG)op->tx_target_bytes, done);
+    }
+
+    if (!conn->tx_has_pending()) {
+        if (conn->req_state == ReqState::Finishing) {
+            bool dead = finish_response_locked(conn, done);
+            return dead ? FlushRes::DestroyedOk : FlushRes::Drained;
+        }
+        return FlushRes::Drained;
+    }
+    return FlushRes::Pending;
+}
+
 /* Flush pending tx_segs bytes via non-blocking send(); file segments pause when their 64 KiB buffer empties
  * so io_thread_main refills the next 64 KiB chunk outside g_mu. */
 FlushRes flush_tx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
 {
-    while (!conn->tx_segs.empty() && !conn->closing && !conn->tx_error) {
+    while (!conn->tx_segs.empty() && !conn->closing && !conn->tx_error && !conn->io_busy) {
         if (conn->ssl && conn->tls_handshaking) break;
         TxSegment &seg = conn->tx_segs.front();
         size_t avail = seg.mem_avail();
@@ -2610,30 +2642,7 @@ FlushRes flush_tx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
         }
     }
 
-    if (conn->tx_error) {
-        while (!conn->tx_ops.empty()) {
-            PendingOp *op = conn->tx_ops.front();
-            conn->tx_ops.pop_front();
-            complete_op_locked(op, ERR_NETNAME_DELETED, ST_CONNECTION_DISCONNECTED, 0, done);
-        }
-        destroy_conn_locked(conn, done);
-        return FlushRes::DestroyedErr;
-    }
-
-    while (!conn->tx_ops.empty() && conn->tx_flushed >= conn->tx_ops.front()->tx_end_seq) {
-        PendingOp *op = conn->tx_ops.front();
-        conn->tx_ops.pop_front();
-        complete_op_locked(op, NO_ERROR, 0, (ULONG)op->tx_target_bytes, done);
-    }
-
-    if (!conn->tx_has_pending()) {
-        if (conn->req_state == ReqState::Finishing) {
-            bool dead = finish_response_locked(conn, done);
-            return dead ? FlushRes::DestroyedOk : FlushRes::Drained;
-        }
-        return FlushRes::Drained;
-    }
-    return FlushRes::Pending;
+    return finish_flush_tx_locked(conn, done);
 }
 
 void send_simple_error_and_close_locked(HttpConn *conn, int code, const char *reason, std::vector<AsyncDone> &done)
@@ -3337,9 +3346,6 @@ bool finish_response_locked(HttpConn *conn, std::vector<AsyncDone> &done)
                           !conn->peer_eof && !conn->body_error && conn->body_eof;
     if (!can_keep_alive) {
         if (conn->ssl) {
-            ERR_clear_error();
-            SSL_shutdown(conn->ssl);
-            ERR_clear_error();
             destroy_conn_locked(conn, done);
             return true;
         }
@@ -3347,7 +3353,7 @@ bool finish_response_locked(HttpConn *conn, std::vector<AsyncDone> &done)
             shutdown(conn->fd, SHUT_WR);
             if (!conn->peer_eof && g_io_running && !g_io_stopping && g_draining_fds.size() < 256) {
                 /* Drain peer bytes after FIN until peer closes (or 2s) so Linux won't RST on late writes. */
-                g_draining_fds.push_back({ conn->fd, mono_ms() + 2000, 0 });
+                g_draining_fds[conn->fd] = { mono_ms() + 2000, 0 };
                 conn->fd = -1;
                 wake_io_locked();
             }
@@ -3363,6 +3369,25 @@ bool finish_response_locked(HttpConn *conn, std::vector<AsyncDone> &done)
     bool still_alive = (g_conns.find(cid) != g_conns.end());
     if (still_alive) wake_io_locked();
     return !still_alive;
+}
+
+void finish_conn_teardown_locked(HttpConn *conn)
+{
+    if (conn->ssl) {
+        ERR_clear_error();
+        SSL_shutdown(conn->ssl);
+        ERR_clear_error();
+        SSL_free(conn->ssl);
+        conn->ssl = nullptr;
+    }
+    int fd = conn->fd;
+    conn->fd = -1;
+    schedule_fd_close_locked(fd, false);
+}
+
+void conn_unref_locked(HttpConn *conn)
+{
+    if (--conn->refs == 0) delete conn;
 }
 
 void destroy_conn_locked(HttpConn *conn, std::vector<AsyncDone> &done)
@@ -3398,18 +3423,88 @@ void destroy_conn_locked(HttpConn *conn, std::vector<AsyncDone> &done)
             seg.fd = -1;
         }
     }
-    if (conn->ssl) {
-        ERR_clear_error();
-        SSL_shutdown(conn->ssl);
-        ERR_clear_error();
-        SSL_free(conn->ssl);
-        conn->ssl = nullptr;
-    }
-    int fd = conn->fd;
-    conn->fd = -1;
     g_conns.erase(conn->conn_id);
-    delete conn;
-    schedule_fd_close_locked(fd, false);
+    if (!conn->io_busy) finish_conn_teardown_locked(conn);
+    conn_unref_locked(conn);
+}
+
+/* Flush pending TX on the I/O thread, executing TLS SSL_write off g_mu so crypto never stalls workers. */
+FlushRes flush_tx_io(HttpConn *conn, std::optional<tt::ScopedLock> &lk, char *io_buf, size_t io_buf_sz, std::vector<AsyncDone> &done)
+{
+    if (!conn->ssl) return flush_tx_locked(conn, done);
+    conn->refs++;
+    while (!conn->tx_segs.empty() && !conn->closing && !conn->tx_error && !conn->tls_handshaking && !g_io_stop) {
+        TxSegment &seg = conn->tx_segs.front();
+        size_t avail = seg.mem_avail();
+        if (avail > 0) {
+            if (!done.empty()) {
+                unlock_and_flush_done(*lk, done);
+                lk.emplace(g_mu);
+                if (conn->closing || conn->tx_error || conn->tx_segs.empty() || g_io_stop) break;
+            }
+            TxSegment &seg_cur = conn->tx_segs.front();
+            size_t avail_cur = seg_cur.mem_avail();
+            if (avail_cur > 0) {
+                size_t chunk = std::min<size_t>(avail_cur, std::min<size_t>(io_buf_sz, (size_t)INT_MAX));
+                memcpy(io_buf, seg_cur.mem.data() + seg_cur.mem_off, chunk);
+                SSL *ssl = conn->ssl;
+                conn->io_busy = true;
+                lk.reset();
+                int w;
+                int se = SSL_ERROR_NONE;
+                int saved_errno = 0;
+                for (;;) {
+                    ERR_clear_error();
+                    errno = 0;
+                    w = SSL_write(ssl, io_buf, (int)chunk);
+                    saved_errno = errno;
+                    if (w > 0) break;
+                    se = SSL_get_error(ssl, w);
+                    if (se == SSL_ERROR_SYSCALL && w < 0 && saved_errno == EINTR) continue;
+                    break;
+                }
+                lk.emplace(g_mu);
+                conn->io_busy = false;
+                if (conn->closing) {
+                    finish_conn_teardown_locked(conn);
+                    conn_unref_locked(conn);
+                    return FlushRes::DestroyedErr;
+                }
+                if (w > 0) {
+                    conn->tls_wr_want_rd = false;
+                    TxSegment &seg_after = conn->tx_segs.front();
+                    seg_after.mem_off += (size_t)w;
+                    conn->tx_flushed += (uint64_t)w;
+                    if (seg_after.mem_avail() == 0) {
+                        seg_after.mem = tt::TryBuf();
+                        seg_after.mem_off = 0;
+                    }
+                } else {
+                    if (se == SSL_ERROR_WANT_WRITE) { conn->tls_wr_want_rd = false; break; }
+                    if (se == SSL_ERROR_WANT_READ) { conn->tls_wr_want_rd = true; break; }
+                    conn->tx_error = true;
+                    break;
+                }
+            }
+        }
+        if (!conn->tx_segs.empty() && conn->tx_segs.front().mem_avail() == 0) {
+            TxSegment &seg_done = conn->tx_segs.front();
+            if (seg_done.file_rem > 0) break;   /* needs 64 KiB pread refill outside g_mu */
+            if (seg_done.fd >= 0) {
+                schedule_fd_close_locked(seg_done.fd, false);
+                seg_done.fd = -1;
+            }
+            conn->tx_segs.pop_front();
+        }
+    }
+    if (conn->closing) {
+        finish_conn_teardown_locked(conn);
+        conn_unref_locked(conn);
+        return FlushRes::DestroyedErr;
+    }
+    FlushRes fr = finish_flush_tx_locked(conn, done);
+    conn_unref_locked(conn);
+    return fr;
 }
 
 void accept_on_listener_locked(HttpListener *l)
@@ -3525,7 +3620,7 @@ void *io_thread_main(void *)
             }
             if (!refills.empty()) {
                 bool flushed_done = false;
-                for (int burst = 0; burst < 8 && !refills.empty(); burst++) {
+                for (int burst = 0; burst < 8 && !refills.empty() && !g_io_stop; burst++) {
                     lk.reset();
                     struct RefillRes { uint64_t cid; int cfd, ffd; uint64_t off; ssize_t got; tt::TryBuf data; };
                     std::vector<RefillRes> results;
@@ -3552,7 +3647,8 @@ void *io_thread_main(void *)
                             seg.file_off += (uint64_t)res.got;
                             seg.file_rem -= (uint64_t)res.got;
                         }
-                        FlushRes fr = flush_tx_locked(c, done);
+                        FlushRes fr = flush_tx_io(c, lk, io_buf, io_buf_sz, done);
+                        if (g_io_stop) break;
                         if (fr == FlushRes::Pending && c->tx_needs_file_refill()) {
                             const TxSegment &ns = c->tx_segs.front();
                             size_t want = (size_t)std::min<uint64_t>(ns.file_rem, io_buf_sz);
@@ -3586,18 +3682,18 @@ void *io_thread_main(void *)
         }
         if (!g_draining_fds.empty()) {
             int64_t now = mono_ms();
-            for (size_t di = 0; di < g_draining_fds.size(); ) {
-                int64_t left = g_draining_fds[di].deadline_ms - now;
+            for (auto it = g_draining_fds.begin(); it != g_draining_fds.end(); ) {
+                int64_t left = it->second.deadline_ms - now;
                 if (left <= 0) {
-                    close(g_draining_fds[di].fd);
-                    g_draining_fds.erase(g_draining_fds.begin() + (ptrdiff_t)di);
+                    close(it->first);
+                    it = g_draining_fds.erase(it);
                 } else {
                     int lim = left > INT_MAX ? INT_MAX : (int)left;
                     if (poll_ms < 0 || lim < poll_ms) poll_ms = lim;
-                    pfds.push_back({ g_draining_fds[di].fd, POLLIN, 0 });
+                    pfds.push_back({ it->first, POLLIN, 0 });
                     pfd_kind.push_back(3);
-                    pfd_id.push_back((uint64_t)(uint32_t)g_draining_fds[di].fd);
-                    di++;
+                    pfd_id.push_back((uint64_t)(uint32_t)it->first);
+                    ++it;
                 }
             }
         }
@@ -3662,7 +3758,7 @@ void *io_thread_main(void *)
             tt::ScopedLock elk(g_mu);
             for (int fd : g_fds_to_close) close(fd);
             g_fds_to_close.clear();
-            for (const auto &d : g_draining_fds) close(d.fd);
+            for (const auto &kv : g_draining_fds) close(kv.first);
             g_draining_fds.clear();
             if (!g_io_stopping) g_io_running = false;
             pthread_cond_broadcast(&g_io_cv);
@@ -3677,7 +3773,7 @@ void *io_thread_main(void *)
         }
         if (g_io_stop) break;
 
-        for (size_t i = 0; i < pfds.size(); i++) {
+        for (size_t i = 0; i < pfds.size() && !g_io_stop; i++) {
             short rev = pfds[i].revents;
             if (!rev && pfd_kind[i] != 2) continue;
             if (pfd_kind[i] == 0) {
@@ -3701,36 +3797,67 @@ void *io_thread_main(void *)
                 }
 
                 if (c->ssl && c->tls_handshaking) {
+                    if (!done.empty()) {
+                        c->refs++;
+                        unlock_and_flush_done(*lk, done);
+                        lk.emplace(g_mu);
+                        bool gone = c->closing || g_io_stop;
+                        conn_unref_locked(c);
+                        if (gone) continue;
+                    }
+                    SSL *ssl = c->ssl;
+                    c->refs++;
+                    c->io_busy = true;
+                    lk.reset();
                     int hr;
                     int se = SSL_ERROR_NONE;
                     int saved_errno = 0;
                     for (;;) {
                         ERR_clear_error();
                         errno = 0;
-                        hr = SSL_accept(c->ssl);
+                        hr = SSL_accept(ssl);
                         saved_errno = errno;
                         if (hr == 1) break;
-                        se = SSL_get_error(c->ssl, hr);
+                        se = SSL_get_error(ssl, hr);
                         if (se == SSL_ERROR_SYSCALL && hr < 0 && saved_errno == EINTR) continue;
                         break;
                     }
+                    std::vector<uint8_t> cert_der;
+                    bool has_cert = false;
+                    ULONG cert_flags = 0;
+                    if (hr == 1) {
+                        if (X509 *peer_x = SSL_get1_peer_certificate(ssl)) {
+                            unsigned char *der = nullptr;
+                            int n = i2d_X509(peer_x, &der);
+                            if (n > 0 && der) {
+                                cert_der.assign(der, der + n);
+                                has_cert = true;
+                                long vr = SSL_get_verify_result(ssl);
+                                cert_flags = (vr == X509_V_OK) ? 0u : 0x800B0109u /* CERT_E_UNTRUSTEDROOT */;
+                            }
+                            OPENSSL_free(der);
+                            X509_free(peer_x);
+                        }
+                    }
+                    lk.emplace(g_mu);
+                    c->io_busy = false;
+                    if (c->closing) {
+                        finish_conn_teardown_locked(c);
+                        conn_unref_locked(c);
+                        continue;
+                    }
+                    conn_unref_locked(c);
+                    if (g_io_stop) break;
                     if (hr == 1) {
                         c->tls_handshaking = false;
                         c->tls_hs_want_read = false;
                         c->tls_hs_want_write = false;
                         c->tls_rd_want_wr = false;
                         c->tls_wr_want_rd = false;
-                        if (X509 *peer_x = SSL_get1_peer_certificate(c->ssl)) {
-                            unsigned char *der = nullptr;
-                            int n = i2d_X509(peer_x, &der);
-                            if (n > 0 && der) {
-                                c->client_cert_der.assign(der, der + n);
-                                c->has_client_cert = true;
-                                long vr = SSL_get_verify_result(c->ssl);
-                                c->client_cert_flags = (vr == X509_V_OK) ? 0u : 0x800B0109u /* CERT_E_UNTRUSTEDROOT */;
-                            }
-                            OPENSSL_free(der);
-                            X509_free(peer_x);
+                        if (has_cert) {
+                            c->client_cert_der = std::move(cert_der);
+                            c->has_client_cert = true;
+                            c->client_cert_flags = cert_flags;
                         }
                         rev |= POLLIN;
                     } else {
@@ -3742,8 +3869,9 @@ void *io_thread_main(void *)
                 }
 
                 if ((rev & POLLOUT) || ((rev & POLLIN) && c->ssl && c->tls_wr_want_rd)) {
-                    FlushRes fr = flush_tx_locked(c, done);
+                    FlushRes fr = flush_tx_io(c, lk, io_buf, io_buf_sz, done);
                     if (fr == FlushRes::DestroyedOk || fr == FlushRes::DestroyedErr) continue;
+                    if (g_io_stop) break;
                 }
 
                 bool can_read_more = (c->req_state == ReqState::ReadingHeaders) ||
@@ -3758,21 +3886,47 @@ void *io_thread_main(void *)
                     const size_t recv_cap = std::min<size_t>(io_buf_sz, 16384);
                     size_t burst_rx = 0;
                     for (;;) {
-                        ssize_t r;
-                        if (c->ssl) {
-                            int sr;
-                            int se = SSL_ERROR_NONE;
-                            int saved_errno = 0;
+                        if (!done.empty()) {
+                            c->refs++;
+                            unlock_and_flush_done(*lk, done);
+                            lk.emplace(g_mu);
+                            bool gone = c->closing || g_io_stop;
+                            conn_unref_locked(c);
+                            if (gone) break;
+                        }
+                        SSL *ssl = c->ssl;
+                        int rfd = c->fd;
+                        c->refs++;
+                        c->io_busy = true;
+                        lk.reset();
+                        ssize_t r = -1;
+                        int sr = 0;
+                        int se = SSL_ERROR_NONE;
+                        int saved_errno = 0;
+                        if (ssl) {
                             for (;;) {
                                 ERR_clear_error();
                                 errno = 0;
-                                sr = SSL_read(c->ssl, io_buf, (int)recv_cap);
+                                sr = SSL_read(ssl, io_buf, (int)recv_cap);
                                 saved_errno = errno;
                                 if (sr > 0) break;
-                                se = SSL_get_error(c->ssl, sr);
+                                se = SSL_get_error(ssl, sr);
                                 if (se == SSL_ERROR_SYSCALL && sr < 0 && saved_errno == EINTR) continue;
                                 break;
                             }
+                        } else {
+                            do r = recv(rfd, io_buf, recv_cap, 0); while (r < 0 && errno == EINTR);
+                            saved_errno = errno;
+                        }
+                        lk.emplace(g_mu);
+                        c->io_busy = false;
+                        if (c->closing) {
+                            finish_conn_teardown_locked(c);
+                            conn_unref_locked(c);
+                            break;
+                        }
+                        conn_unref_locked(c);
+                        if (ssl) {
                             if (sr > 0) {
                                 c->tls_rd_want_wr = false;
                                 r = sr;
@@ -3787,8 +3941,6 @@ void *io_thread_main(void *)
                                     break;
                                 }
                             }
-                        } else {
-                            do r = recv(c->fd, io_buf, recv_cap, 0); while (r < 0 && errno == EINTR);
                         }
                         if (r > 0) {
                             if (!tt::try_str_reserve(c->rx_buf, c->rx_buf.size() + (size_t)r)) {
@@ -3799,7 +3951,7 @@ void *io_thread_main(void *)
                             c->rx_buf.append(io_buf, (size_t)r);
                             burst_rx += (size_t)r;
                             process_conn_rx_locked(c, done);
-                            if (!find_conn_by_id_fd_locked(cid, cfd)) break;
+                            if (g_io_stop || !find_conn_by_id_fd_locked(cid, cfd)) break;
                             bool reading_line = (c->req_state == ReqState::ReadingHeaders) ||
                                 (c->body_mode == BodyMode::Chunked && !c->body_eof && !c->body_error &&
                                  (c->chunk_state == ChunkState::SizeLine || c->chunk_state == ChunkState::Trailers));
@@ -3818,7 +3970,7 @@ void *io_thread_main(void *)
                             }
                             break;
                         } else {
-                            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                            if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) break;
                             c->body_error = true;
                             destroy_conn_locked(c, done);
                             break;
@@ -3827,20 +3979,17 @@ void *io_thread_main(void *)
                 }
             } else if (pfd_kind[i] == 3) {
                 int dfd = pfds[i].fd;
-                size_t idx = g_draining_fds.size();
-                for (size_t di = 0; di < g_draining_fds.size(); di++) {
-                    if (g_draining_fds[di].fd == dfd) { idx = di; break; }
-                }
-                if (idx >= g_draining_fds.size()) continue;
+                auto it = g_draining_fds.find(dfd);
+                if (it == g_draining_fds.end()) continue;
                 bool done_drain = (rev & (POLLNVAL | POLLERR)) != 0;
                 if (!done_drain && (rev & (POLLIN | POLLHUP))) {
                     const size_t drain_cap = std::min<size_t>(io_buf_sz, 4096);
-                    for (int it = 0; it < MAX_DRAIN_ITERS_PER_TICK; it++) {
+                    for (int iter = 0; iter < MAX_DRAIN_ITERS_PER_TICK; iter++) {
                         ssize_t r;
                         do r = recv(dfd, io_buf, drain_cap, 0); while (r < 0 && errno == EINTR);
                         if (r > 0) {
-                            g_draining_fds[idx].drained += (size_t)r;
-                            if (g_draining_fds[idx].drained >= MAX_DRAIN_BYTES) {
+                            it->second.drained += (size_t)r;
+                            if (it->second.drained >= MAX_DRAIN_BYTES) {
                                 done_drain = true;
                                 break;
                             }
@@ -3852,7 +4001,7 @@ void *io_thread_main(void *)
                 }
                 if (done_drain) {
                     close(dfd);
-                    g_draining_fds.erase(g_draining_fds.begin() + (ptrdiff_t)idx);
+                    g_draining_fds.erase(it);
                 }
             }
         }
@@ -3866,7 +4015,7 @@ void *io_thread_main(void *)
         g_fds_to_close.clear();
         pthread_cond_broadcast(&g_io_cv);
     }
-    for (const auto &d : g_draining_fds) close(d.fd);
+    for (const auto &kv : g_draining_fds) close(kv.first);
     g_draining_fds.clear();
     unlock_and_flush_done(flk, done);
     return nullptr;
@@ -4264,7 +4413,7 @@ void maybe_stop_io_thread_locked(std::optional<tt::ScopedLock> &lk)
         g_fds_to_close.clear();
     }
     if (!g_draining_fds.empty()) {
-        for (const auto &d : g_draining_fds) close(d.fd);
+        for (const auto &kv : g_draining_fds) close(kv.first);
         g_draining_fds.clear();
     }
     pthread_cond_broadcast(&g_io_cv);

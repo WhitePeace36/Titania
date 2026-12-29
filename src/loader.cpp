@@ -28,6 +28,8 @@
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
+#include <unordered_map>
+#include <unordered_set>
 #include "util/unwind_undo.h"
 #include <memory>
 #include <new>
@@ -682,19 +684,37 @@ void tt_loader::builtin_listed(tt_module *m, bool on)
 }
 
 /* v (modules unloaded together) in reverse InInitializationOrderModuleList order, dependents first; those not on
- * the list after them. The list is the program's to change: read with probes, bounded. */
+ * the list after them. The list is the program's to change: read with probes and Floyd cycle detection. */
 void tt_loader::reverse_init_order(std::vector<tt_module *> &v)
 {
+    if (v.size() <= 1) return;
+    std::unordered_map<const void *, tt_module *> by_link;
+    by_link.reserve(v.size());
+    for (tt_module *m : v)
+        if (m->ldr) by_link.emplace(&m->ldr->InInitializationOrderLinks, m);
     std::vector<tt_module *> out;
+    out.reserve(v.size());
+    std::unordered_set<tt_module *> added;
+    added.reserve(v.size());
     LIST_ENTRY *head = ldr_data ? &ldr_data->InInitializationOrderModuleList : NULL;
     void *cur = NULL;
     bool ok = head && tt_peek_ptr(&head->Blink, &cur);
-    for (int steps = 0; ok && cur && cur != head && out.size() < v.size() && steps < 4096; steps++) {
-        for (tt_module *m : v)
-            if (m->ldr && cur == &m->ldr->InInitializationOrderLinks && std::find(out.begin(), out.end(), m) == out.end()) out.push_back(m);
+    void *slow = cur;
+    bool step_slow = false;
+    while (ok && cur && cur != head && out.size() < v.size()) {
+        auto it = by_link.find(cur);
+        if (it != by_link.end() && added.insert(it->second).second)
+            out.push_back(it->second);
         ok = tt_peek_ptr(&((LIST_ENTRY *)cur)->Blink, &cur);
+        if (!ok || !cur || cur == head) break;
+        if (step_slow) {
+            if (!tt_peek_ptr(&((LIST_ENTRY *)slow)->Blink, &slow)) break;
+        }
+        step_slow = !step_slow;
+        if (cur == slow) break;
     }
-    for (tt_module *m : v) if (std::find(out.begin(), out.end(), m) == out.end()) out.push_back(m);
+    for (tt_module *m : v)
+        if (added.insert(m).second) out.push_back(m);
     v.swap(out);
 }
 
@@ -7463,11 +7483,23 @@ void tt_dotnet_missing(const char *exe, const void *image, std::vector<std::stri
 extern "C" bool tt_sxs_find_dll_xml(const char *xml, size_t len, const char *unix_path, const char *name, char *out, size_t outsz);
 static bool import_dir_ok(const tt_module *m, const IMAGE_DATA_DIRECTORY *id);
 namespace {
-struct scan_hit { std::string importer, name, path; bool cached; };   /* name: lowercase as imported; path "": not found */
+struct scan_hit_key {
+    std::string importer, name;   /* name: lowercase as imported */
+    bool operator==(const scan_hit_key &o) const { return name == o.name && importer == o.importer; }
+};
+struct scan_hit_key_hash {
+    size_t operator()(const scan_hit_key &k) const {
+        size_t h1 = std::hash<std::string>{}(k.importer);
+        size_t h2 = std::hash<std::string>{}(k.name);
+        return h1 ^ (h2 + 0x9e3779b9u + (h1 << 6) + (h1 >> 2));
+    }
+};
+struct scan_hit { std::string path; bool cached; };                  /* path "": not found */
+using scan_hit_map = std::unordered_map<scan_hit_key, scan_hit, scan_hit_key_hash>;
 struct scan_file { std::string path, manifest; };                    /* path: its realpath (the module's unix_path) */
 }
 /* this thread's scan while its load runs (loaded and read under the loader lock); null: none */
-static __thread std::vector<scan_hit> *scan_hits;
+static __thread scan_hit_map *scan_hits;
 static void scan_clear(void) { delete scan_hits; scan_hits = nullptr; }
 /* how often this thread holds the loader lock (glibc's recursive mutex: the owner's TID and the count) */
 static int loader_lock_depth(void)
@@ -7555,8 +7587,12 @@ static void image_imports(tt_module *m, std::vector<std::string> &out)
 static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>> &todo, std::vector<scan_file> &files,
                          std::vector<std::string> &missing)
 {
-    if (!scan_hits) scan_hits = new (std::nothrow) std::vector<scan_hit>;
+    if (!scan_hits) scan_hits = new (std::nothrow) scan_hit_map;
     if (!scan_hits) return;
+    std::unordered_set<std::string> seen_files;
+    seen_files.reserve(files.size() + 16);
+    for (const scan_file &f : files) seen_files.insert(f.path);
+    std::unordered_set<std::string> missing_set(missing.begin(), missing.end());
     struct FreeChar { char *p; ~FreeChar() { free(p); } } fb{(char *)malloc(4096)};
     if (!fb.p) return;
     char (&found)[4096] = *(char (*)[4096])fb.p;
@@ -7576,9 +7612,8 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
         snprintf(low, sizeof low, "%s", name.c_str());
         for (char *c = low; *c; c++) *c = (char)tt_ascii_tolower((unsigned char)*c);
         std::string imp = from < 0 ? (exe->unix_path ? exe->unix_path : "") : files[from].path;
-        bool dup = false;
-        for (const scan_hit &h : *scan_hits) if (h.name == low && h.importer == imp) { dup = true; break; }
-        if (dup) continue;
+        scan_hit_key hkey{ imp, low };
+        if (scan_hits->find(hkey) != scan_hits->end()) continue;
         /* found through the DLL's own manifest: not served from here, the load's own search records the binding for
          * FindActCtxSectionString (msvcr90's initialisation asks) */
         bool there = from >= 0 && !files[from].manifest.empty() &&
@@ -7592,14 +7627,12 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
             if (there && builtin_group(lname) && ovr != OVR_NATIVE_ONLY && other_arch_image(found)) there = false;   /* the load takes the builtin (LSR-1) */
         }
         if (there && in_system_dir(found) && tt_builtin_stub_file(found)) there = false;
-        scan_hits->push_back({ imp, low, there ? found : "", cached });
+        scan_hits->emplace(std::move(hkey), scan_hit{ there ? found : "", cached });
         if (there) {
             char *rp = realpath(found, nullptr);
             std::string key = rp ? rp : found;
             free(rp);
-            bool seen = false;
-            for (const scan_file &f : files) if (f.path == key) { seen = true; break; }
-            if (seen) continue;
+            if (!seen_files.insert(key).second) continue;
             std::vector<std::string> imps;
             std::string man;
             file_scan(found, imps, man);
@@ -7608,7 +7641,7 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
             continue;
         }
         if (builtin_group(lname) && ovr != OVR_NATIVE_ONLY) continue;
-        if (tt_redist_is_trigger(lname) && std::find(missing.begin(), missing.end(), lname) == missing.end()) missing.push_back(lname);
+        if (tt_redist_is_trigger(lname) && missing_set.insert(lname).second) missing.push_back(lname);
     }
 }
 
@@ -7620,12 +7653,12 @@ static int scan_cached(const char *name, char *path, size_t n)
     char low[tt::module_name_max];
     snprintf(low, sizeof low, "%s", name);
     for (char *c = low; *c; c++) *c = (char)tt_ascii_tolower((unsigned char)*c);
-    for (const scan_hit &h : *scan_hits)
-        if (h.cached && h.name == low && h.importer == sxs_importer->unix_path) {
-            if (h.path.empty()) return 0;
-            snprintf(path, n, "%s", h.path.c_str());
-            return 1;
-        }
+    auto it = scan_hits->find(scan_hit_key{ sxs_importer->unix_path, low });
+    if (it != scan_hits->end() && it->second.cached) {
+        if (it->second.path.empty()) return 0;
+        snprintf(path, n, "%s", it->second.path.c_str());
+        return 1;
+    }
     return -1;
 }
 
@@ -8045,7 +8078,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             std::vector<std::string> missing;
             std::vector<scan_file> files;
             std::vector<std::pair<std::string, int>> todo;
-            scan_hits = new (std::nothrow) std::vector<scan_hit>;
+            scan_hits = new (std::nothrow) scan_hit_map;
             if (scan_hits) {
                 scan_owner.on = true;
                 if (have_file) {

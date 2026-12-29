@@ -1559,9 +1559,24 @@ static WINAPI HRESULT tt_SHEvaluateSystemCommandTemplate(const WCHAR *pszCmdTemp
     /* Resolve via SearchPathW if not already an absolute existing path */
     if (!file_exists_w(app)) {
         auto sp = TT_BUILTIN_FN("kernel32", SearchPathW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
-        WCHAR resolved[1024] = { 0 };
-        DWORD got = sp ? sp(nullptr, app.c_str(), (const WCHAR *)u".exe", 1024, resolved, nullptr) : 0;
-        if (got > 0 && got < 1024) app.assign(resolved, got);
+        if (sp) {
+            WCHAR resolved[1024] = { 0 };
+            DWORD got = sp(nullptr, app.c_str(), (const WCHAR *)u".exe", 1024, resolved, nullptr);
+            if (got > 0 && got < 1024) {
+                app.assign(resolved, got);
+            } else if (got >= 1024) {
+                std::vector<WCHAR> big;
+                for (int tries = 0; tries < 4 && got > 0; tries++) {
+                    size_t need = (size_t)got + 1u;
+                    if (need > (size_t)UINT32_MAX || !tt::try_vec_grow(big, need)) break;
+                    big.resize(need);
+                    DWORD got2 = sp(nullptr, app.c_str(), (const WCHAR *)u".exe", (DWORD)big.size(), big.data(), nullptr);
+                    if (got2 > 0 && got2 < big.size()) { app.assign(big.data(), got2); break; }
+                    if (got2 < big.size()) break;
+                    got = got2;
+                }
+            }
+        }
     }
 
     wstr cmdline = wstr(W(u"\"")) + app + W(u"\"");

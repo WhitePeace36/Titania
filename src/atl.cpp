@@ -21,6 +21,7 @@
  *    AtlAxDialogBoxA/W.
  */
 #include "titania.h"
+#include "util/open_eintr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -815,7 +816,7 @@ public:
         tt::U8 u(fileName);
         char *up = tt_win_to_unix(u.c_str());
         if (!up) return (HRESULT)0x80070002u;
-        int fd = ::open(up, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        int fd = tt_open_eintr(up, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         free(up);
         if (fd < 0) return (HRESULT)0x80070002u;
         struct stat st{};

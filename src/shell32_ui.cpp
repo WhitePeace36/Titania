@@ -8,6 +8,7 @@
 #include "nls.h"
 #include "titania.h"
 #include "user.h"
+#include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -16,8 +17,10 @@
 #include "util/peek_len.h"
 #include "util/code_ptr.h"
 #include "util/locked_copy.h"
+#include "util/reg_list.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/win_dir_rm.h"
 #include "util/win_path.h"
 #include "util/file_save.h"
 
@@ -3236,12 +3239,11 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArrayEx(HKEY hKey, const WCHAR *pszS
     if (!hKey || !pszSubKey || !max_iface) return nullptr;
     if (pdtobj && !tt_mem_readable(pdtobj, sizeof(void *))) return nullptr;
     auto reg_open  = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *);
-    auto reg_enum  = TT_BUILTIN_FN("advapi32", RegEnumKeyExW, LONG, HKEY, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
     auto reg_qval  = TT_BUILTIN_FN("advapi32", RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     auto reg_close = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HKEY);
     auto clsid_str = TT_BUILTIN_FN("ole32", CLSIDFromString, HRESULT, const WCHAR *, GUID *);
     auto co_create = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
-    if (!reg_open || !reg_enum || !reg_qval || !reg_close) return nullptr;
+    if (!reg_open || !reg_qval || !reg_close) return nullptr;
     HKEY hk = nullptr;
     HKEY progid = nullptr;
     {
@@ -3270,26 +3272,36 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArrayEx(HKEY hKey, const WCHAR *pszS
     };
     if (!hk) return register_arr(arr);
     {
-        tt::UnwindUndo undo_arr(arr, [](void *x) { static_cast<PropSheetExtArrayImpl *>(x)->unpin(); });
-        tt::UnwindUndo undo_hk(hk, close_hkey_undo);
-        tt::UnwindUndo undo_progid(progid, close_hkey_undo);
-        for (DWORD i = 0; arr->handlers.size() < max_iface; i++) {
-            WCHAR name[256] = { 0 };
-            DWORD nlen = 256;
-            if (reg_enum(hk, i, name, &nlen, nullptr, nullptr, nullptr, nullptr) != 0) break;
-            GUID clsid = {};
-            bool got_guid = (clsid_str(name, &clsid) == S_OK);
-            if (!got_guid) {
-                HKEY subk = nullptr;
-                if (reg_open(hk, name, 0, 0x20019, &subk) == 0 && subk) {
-                    WCHAR val[128] = { 0 };
-                    DWORD vbytes = sizeof(val) - sizeof(WCHAR), type = 0;
-                    if (reg_qval(subk, nullptr, nullptr, &type, (BYTE *)val, &vbytes) == 0 && (type == 1 || type == 2))
-                        got_guid = (clsid_str(val, &clsid) == S_OK);
-                    reg_close(subk);
+        tt::BoxVec<GUID> clsids;
+        {
+            std::vector<std::u16string> names;
+            LONG lerr = tt_reg_list_keys(hk, names);
+            if (lerr == 0 && clsids.v) {
+                for (auto &nm : names) {
+                    if (nm.find(u'\0') != std::u16string::npos) continue;
+                    GUID clsid = {};
+                    bool got_guid = (clsid_str((const WCHAR *)nm.c_str(), &clsid) == S_OK);
+                    if (!got_guid) {
+                        HKEY subk = nullptr;
+                        if (reg_open(hk, (const WCHAR *)nm.c_str(), 0, 0x20019, &subk) == 0 && subk) {
+                            WCHAR val[128] = { 0 };
+                            DWORD vbytes = sizeof(val) - sizeof(WCHAR), type = 0;
+                            if (reg_qval(subk, nullptr, nullptr, &type, (BYTE *)val, &vbytes) == 0 && (type == 1 || type == 2))
+                                got_guid = (clsid_str(val, &clsid) == S_OK);
+                            reg_close(subk);
+                        }
+                    }
+                    if (got_guid) clsids.v->push_back(clsid);
                 }
             }
-            if (got_guid) {
+            reg_close(hk);
+            hk = nullptr;
+        }
+        tt::UnwindUndo undo_arr(arr, [](void *x) { static_cast<PropSheetExtArrayImpl *>(x)->unpin(); });
+        tt::UnwindUndo undo_progid(progid, close_hkey_undo);
+        if (clsids.v) {
+            for (const GUID &clsid : *clsids.v) {
+                if (arr->handlers.size() >= max_iface) break;
                 IShellPropSheetExt_u32 *ext = nullptr;
                 GUID iid_pse = IID_IShellPropSheetExt_u32;
                 if (co_create(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &iid_pse, (void **)&ext) == S_OK && ext) {
@@ -3305,11 +3317,9 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArrayEx(HKEY hKey, const WCHAR *pszS
             }
         }
         undo_progid.end();
-        undo_hk.end();
         undo_arr.end();
     }
     if (progid) reg_close(progid);
-    reg_close(hk);
     return register_arr(arr);
 }
 
@@ -5396,46 +5406,13 @@ static bool progman_is_file(const std::string &path)
     return a != 0xFFFFFFFFu && !(a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */);
 }
 
-static bool progman_delete_tree(const std::string &dir, int depth = 0)
+static bool progman_delete_tree(const std::string &dir)
 {
-    if (depth > 64) return false;
-    typedef DWORD (WINAPI *gfa_t)(const char *);
-    typedef HANDLE (WINAPI *fff_t)(const char *, ProgmanFindDataA *);
-    typedef BOOL (WINAPI *fnf_t)(HANDLE, ProgmanFindDataA *);
-    typedef BOOL (WINAPI *fc_t)(HANDLE);
-    typedef BOOL (WINAPI *df_t)(const char *);
-    typedef BOOL (WINAPI *rd_t)(const char *);
-    auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesA");
-    auto fff = (fff_t)tt_builtin_lookup("kernel32", "FindFirstFileA");
-    auto fnf = (fnf_t)tt_builtin_lookup("kernel32", "FindNextFileA");
-    auto fc = (fc_t)tt_builtin_lookup("kernel32", "FindClose");
-    auto df = (df_t)tt_builtin_lookup("kernel32", "DeleteFileA");
-    auto rd = (rd_t)tt_builtin_lookup("kernel32", "RemoveDirectoryA");
-    if (!gfa || !fff || !fnf || !fc || !df || !rd || dir.empty()) return false;
-    DWORD attr = gfa(dir.c_str());
-    if (attr == 0xFFFFFFFFu || !(attr & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */)) return false;
-    /* Never recurse into symlinks/junctions (FILE_ATTRIBUTE_REPARSE_POINT) */
-    if (attr & 0x400u) return rd(dir.c_str()) != FALSE;
-
-    ProgmanFindDataA fd{};
-    std::string pat = dir + "\\*";
-    HANDLE h = fff(pat.c_str(), &fd);
-    if (h != (HANDLE)(intptr_t)-1) {
-        do {
-            fd.cFileName[259] = 0;
-            size_t clen = strlen(fd.cFileName);
-            if (!tt_is_safe_win_child_name(fd.cFileName, clen)) continue;
-            std::string child = dir + "\\" + fd.cFileName;
-            if (fd.dwFileAttributes & 0x10u) {
-                if (fd.dwFileAttributes & 0x400u) rd(child.c_str());
-                else if (depth < 64) progman_delete_tree(child, depth + 1);
-            } else {
-                df(child.c_str());
-            }
-        } while (fnf(h, &fd));
-        fc(h);
-    }
-    return rd(dir.c_str()) != FALSE;
+    if (dir.empty()) return false;
+    wstr w = acp_to_w(dir.c_str());
+    if (w.empty()) return false;
+    std::u16string u((const char16_t *)w.data(), w.size());
+    return tt_win_delete_dir_tree(u);
 }
 
 static bool progman_resolve_exe(const std::string &cand, std::string &resolved)

@@ -40,6 +40,7 @@
  */
 #include "security_internal.h"
 #include "util/ascii.h"
+#include "util/sd_probe.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -647,17 +648,12 @@ DWORD g_lsa_autologon_flags = 0;
 
 static bool probe_sid_bytes(const void *sid, std::vector<BYTE> &out, LONG *st_out)
 {
-    if (!sid) { *st_out = ST_INVALID_PARAMETER_; return false; }
-    NTSTATUS pst = 0;
-    BYTE hdr[8]{};
-    if (!tt_probe_read_range(sid, 8, &pst)) { *st_out = (LONG)pst; return false; }
-    memcpy(hdr, sid, 8);
-    if (hdr[0] != 1u || hdr[1] > 15u) { *st_out = (LONG)0xC0000078u /* STATUS_INVALID_SID */; return false; }
-    size_t len = 8u + (size_t)hdr[1] * 4u;
-    if (!tt_probe_read_range(sid, len, &pst)) { *st_out = (LONG)pst; return false; }
-    out.resize(len);
-    memcpy(out.data(), sid, len);
-    return true;
+    DWORD err = 0;
+    if (tt_sid_probe_copy(sid, out, &err)) return true;
+    if (err == 87u) *st_out = ST_INVALID_PARAMETER_;
+    else if (err == 998u) *st_out = ST_ACCESS_VIOLATION_;
+    else *st_out = (LONG)0xC0000078u /* STATUS_INVALID_SID */;
+    return false;
 }
 
 /* Safer registry scope override state */

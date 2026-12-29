@@ -1939,12 +1939,16 @@ static std::u16string gameux_build_stats_path(const std::u16string &gdf_path)
 {
     std::u16string guid = gameux_extract_gdf_guid(gdf_path);
     if (guid.empty()) return {};
-    using fn_shgfp = HRESULT (WINAPI *)(HWND, int, HANDLE, DWORD, WCHAR *);
-    auto pShgfp = lookup_fn<fn_shgfp>("shell32", "SHGetFolderPathW");
-    WCHAR base[MAX_PATH] = {};
-    if (!pShgfp || pShgfp(nullptr, 0x001C /* CSIDL_LOCAL_APPDATA */, nullptr, 0, base) != S_OK || !base[0])
+    static const GUID kFolderIdLocalAppData = { 0xF1B32785, 0x6FBA, 0x4FCF, { 0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91 } };
+    using fn_shgkfp = HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **);
+    auto pShgkfp = lookup_fn<fn_shgkfp>("shell32", "SHGetKnownFolderPath");
+    WCHAR *base = nullptr;
+    if (!pShgkfp || pShgkfp(&kFolderIdLocalAppData, 0, nullptr, &base) != S_OK || !base || !base[0]) {
+        if (base) tt_CoTaskMemFree(base);
         return {};
+    }
     std::u16string p((const char16_t *)base);
+    tt_CoTaskMemFree(base);
     if (!p.empty() && p.back() != u'\\') p.push_back(u'\\');
     p += u"Microsoft\\Windows\\GameExplorer\\GameStatistics\\";
     p += guid;
@@ -17041,11 +17045,22 @@ public:
         HANDLE hk = nullptr; bool ro = false; SharedBox<SpDataKeyNode> nd;
         if (!get_backing(&hk, &ro, &nd)) return E_HANDLE_;
         if (hk) {
-            WCHAR buf[512];
-            DWORD cch = 512;
-            LONG err = sp_reg_enum_key(hk, idx, buf, &cch);
+            std::vector<WCHAR> buf;
+            if (!tt::try_vec_grow(buf, 512)) return E_OUTOFMEMORY;
+            buf.resize(512);
+            DWORD cch = 0;
+            LONG err = 0;
+            for (;;) {
+                cch = (DWORD)buf.size();
+                err = sp_reg_enum_key(hk, idx, buf.data(), &cch);
+                if (err != 234 /* ERROR_MORE_DATA */) break;
+                size_t next = (cch >= buf.size()) ? (size_t)cch + 1u : buf.size() * 2u;
+                if (next <= buf.size() || next > (size_t)UINT32_MAX || !tt::try_vec_grow(buf, next))
+                    return E_OUTOFMEMORY;
+                buf.resize(next);
+            }
             if (err != 0) return sp_reg_err_to_hr(err);
-            std::u16string nm(reinterpret_cast<const char16_t *>(buf), cch);
+            std::u16string nm(reinterpret_cast<const char16_t *>(buf.data()), cch);
             WCHAR *p = alloc_cotask_wstr(nm);
             if (!p) return E_OUTOFMEMORY;
             *out = p;
@@ -17066,11 +17081,22 @@ public:
         HANDLE hk = nullptr; bool ro = false; SharedBox<SpDataKeyNode> nd;
         if (!get_backing(&hk, &ro, &nd)) return E_HANDLE_;
         if (hk) {
-            WCHAR buf[512];
-            DWORD cch = 512;
-            LONG err = sp_reg_enum_val(hk, idx, buf, &cch);
+            std::vector<WCHAR> buf;
+            if (!tt::try_vec_grow(buf, 512)) return E_OUTOFMEMORY;
+            buf.resize(512);
+            DWORD cch = 0;
+            LONG err = 0;
+            for (;;) {
+                cch = (DWORD)buf.size();
+                err = sp_reg_enum_val(hk, idx, buf.data(), &cch);
+                if (err != 234 /* ERROR_MORE_DATA */) break;
+                size_t next = (cch >= buf.size()) ? (size_t)cch + 1u : buf.size() * 2u;
+                if (next <= buf.size() || next > (size_t)UINT32_MAX || !tt::try_vec_grow(buf, next))
+                    return E_OUTOFMEMORY;
+                buf.resize(next);
+            }
             if (err != 0) return sp_reg_err_to_hr(err);
-            std::u16string nm(reinterpret_cast<const char16_t *>(buf), cch);
+            std::u16string nm(reinterpret_cast<const char16_t *>(buf.data()), cch);
             WCHAR *p = alloc_cotask_wstr(nm);
             if (!p) return E_OUTOFMEMORY;
             *out = p;

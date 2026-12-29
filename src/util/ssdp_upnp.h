@@ -332,7 +332,8 @@ static inline void tt_ssdp_msearch(const std::vector<std::string> &targets, int 
             "MAN: \"ssdp:discover\"\r\n"
             "MX: 1\r\n"
             "ST: " + st + "\r\n\r\n";
-        ssize_t n = sendto(fd, req.data(), req.size(), MSG_DONTWAIT, (const sockaddr *)&dst, sizeof dst);
+        ssize_t n;
+        do { n = sendto(fd, req.data(), req.size(), MSG_DONTWAIT, (const sockaddr *)&dst, sizeof dst); } while (n < 0 && errno == EINTR);
         if (n > 0) any_sent = true;
     }
     if (!any_sent) {
@@ -350,7 +351,8 @@ static inline void tt_ssdp_msearch(const std::vector<std::string> &targets, int 
         int pr = tt_poll_eintr(&pfd, 1, (int)rem);
         if (pr <= 0 || !(pfd.revents & POLLIN)) break;
         for (int iter = 0; iter < 16 && hits.size() < 64; iter++) {
-            ssize_t n = recvfrom(fd, buf, sizeof buf, MSG_DONTWAIT, nullptr, nullptr);
+            ssize_t n;
+            do { n = recvfrom(fd, buf, sizeof buf, MSG_DONTWAIT, nullptr, nullptr); } while (n < 0 && errno == EINTR);
             if (n <= 0) break;
             tt_ssdp_hit hit;
             if (!tt_ssdp_parse_response(std::string_view(buf, (size_t)n), hit)) continue;

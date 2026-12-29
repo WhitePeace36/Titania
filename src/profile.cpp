@@ -23,6 +23,7 @@
  */
 #include "file_internal.h"
 #include "nls.h"
+#include "util/reg_list.h"
 #include "codepage.h"
 #include "timezones.h"
 #include "util/fd_io.h"
@@ -251,9 +252,25 @@ static std::string cache_key(const ws &full)
 {
     typedef DWORD (WINAPI *gfpn_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
     static gfpn_t gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
-    WCHAR buf[1024];
-    DWORD n = gfpn ? gfpn((LPCWSTR)full.c_str(), 1024, buf, nullptr) : 0;
-    ws abs = n && n < 1024 ? ws((const char16_t *)buf, n) : full;
+    ws abs = full;
+    if (gfpn) {
+        WCHAR buf[1024];
+        DWORD n = gfpn((LPCWSTR)full.c_str(), 1024, buf, nullptr);
+        if (n > 0 && n < 1024) {
+            abs.assign((const char16_t *)buf, n);
+        } else if (n >= 1024) {
+            std::vector<WCHAR> big;
+            for (int tries = 0; tries < 4 && n > 0; tries++) {
+                size_t need = (size_t)n + 1u;
+                if (need > (size_t)UINT32_MAX || !tt::try_vec_grow(big, need)) break;
+                big.resize(need);
+                DWORD n2 = gfpn((LPCWSTR)full.c_str(), (DWORD)big.size(), big.data(), nullptr);
+                if (n2 > 0 && n2 < big.size()) { abs.assign((const char16_t *)big.data(), n2); break; }
+                if (n2 < big.size()) break;
+                n = n2;
+            }
+        }
+    }
     tt::U8 u((const WCHAR *)abs.c_str());
     char *p = tt_win_to_unix(u.c_str());
     std::string r = p ? p : "";
@@ -778,45 +795,32 @@ void reg_del_val(HKEY k, const ws &name)
 }
 void reg_enum_values(HKEY k, std::vector<std::pair<ws, ws>> &out, bool sz_only)
 {
-    static void *slot; auto fn = (reg_enumval_t)tt_cached_builtin(&slot, "advapi32", "RegEnumValueW");
-    if (!fn) return;
-    std::vector<WCHAR> nbuf;
-    if (!tt::try_vec_grow(nbuf, 512)) return;
-    nbuf.resize(512);
-    for (DWORD idx = 0; ; idx++) {
-        DWORD type = 0, nlen = 0;
-        LONG r = 0;
-        for (;;) {
-            nlen = (DWORD)nbuf.size();
-            r = fn(k, idx, nbuf.data(), &nlen, nullptr, &type, nullptr, nullptr);
-            if (r != 234 /* ERROR_MORE_DATA */) break;
-            size_t next = (nlen >= nbuf.size()) ? (size_t)nlen + 1u : nbuf.size() * 2u;
-            if (next <= nbuf.size() || next > (size_t)UINT32_MAX || !tt::try_vec_grow(nbuf, next)) {
-                r = 14 /* ERROR_OUTOFMEMORY */;
-                break;
-            }
-            nbuf.resize(next);
-        }
-        if (r != 0) break;
-        ws nm((const char16_t *)nbuf.data(), nlen);
-        if (nm.find(u'\0') != ws::npos) continue;   /* (NtSetValueKey makes them) no name for a Win32 call: up to its NUL it is another value */
+    std::vector<tt_reg_item> items;
+    if (tt_reg_list_values(k, items) != 0) return;
+    for (auto &it : items) {
+        if (it.name.find(u'\0') != ws::npos) continue;   /* (NtSetValueKey makes them) no name for a Win32 call: up to its NUL it is another value */
         if (sz_only) {
-            if (type != REG_SZ_) continue;
+            if (it.type != REG_SZ_) continue;
+            size_t n = it.data.size() / 2u;
             ws v;
-            if (reg_get_sz(k, &nm, v)) out.push_back({ nm, v });
+            if (n) {
+                if (!tt::try_str_reset_resize(v, n)) continue;
+                memcpy(&v[0], it.data.data(), n * 2u);
+                while (!v.empty() && v.back() == 0) v.pop_back();
+            }
+            out.push_back({ std::move(it.name), std::move(v) });
         } else {
-            out.push_back({ nm, {} });
+            out.push_back({ std::move(it.name), {} });
         }
     }
 }
 void reg_enum_subkeys(HKEY k, std::vector<ws> &out)
 {
-    static void *slot; auto fn = (reg_enumkey_t)tt_cached_builtin(&slot, "advapi32", "RegEnumKeyExW");
-    if (!fn) return;
-    for (DWORD idx = 0; ; idx++) {
-        WCHAR nbuf[512]; DWORD nlen = 512;
-        if (fn(k, idx, nbuf, &nlen, nullptr, nullptr, nullptr, nullptr) != 0) break;
-        out.emplace_back((const char16_t *)nbuf, nlen);
+    std::vector<std::u16string> names;
+    if (tt_reg_list_keys(k, names) != 0) return;
+    for (auto &nm : names) {
+        if (nm.find(u'\0') != ws::npos) continue;
+        out.push_back(std::move(nm));
     }
 }
 struct IniMapTarget { HKEY root = nullptr; ws subkey; };

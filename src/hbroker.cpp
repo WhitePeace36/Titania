@@ -373,8 +373,11 @@ uint64_t start_waits_until;   /* (now_ms) */
 bool put_off_reason(int c)
 {
     const bool starting = !__atomic_load_n(&start_ready, __ATOMIC_SEQ_CST), busy = __atomic_load_n(&jobs, __ATOMIC_SEQ_CST) >= THREAD_JOBS;
+    if (!starting && !busy) return false;
     uint32_t h[2];   /* op, handle */
-    if ((!starting && !busy) || recv(c, h, sizeof h, MSG_PEEK | MSG_DONTWAIT) != (ssize_t)sizeof h) return false;
+    ssize_t pn;
+    do { pn = recv(c, h, sizeof h, MSG_PEEK | MSG_DONTWAIT); } while (pn < 0 && errno == EINTR);
+    if (pn != (ssize_t)sizeof h) return false;
     if (starting && ((h[0] == HB_VM && h[1] == TT_VM_CREATE_THREAD) || (h[0] == HB_DEBUG && (h[1] == HD_ATTACH || h[1] == HD_BREAK)))) return true;
     if (starting && now_ms() < start_waits_until &&
         ((h[0] == HB_VM && (h[1] == TT_VM_ALLOC || h[1] == TT_VM_FREE || h[1] == TT_VM_PROTECT || h[1] == TT_VM_MAP_VIEW || h[1] == TT_VM_UNMAP_VIEW || h[1] == VM_NOTE_WRITE)) ||
@@ -1177,8 +1180,13 @@ void *listener(void *arg)
             if (!here && cl[i].deadline > now) { cl[kept++] = cl[i]; continue; }
             if (busy) { usleep((useconds_t)busy * 1000); busy = 0; }
             if (here && !(p[i + 1].revents & (POLLHUP | POLLERR)) && not_yet(cl[i].fd)) { cl[i].later = true; cl[kept++] = cl[i]; continue; }
-            if (uint32_t op; __builtin_expect(accept_delay, 0) && here && cl[i].idle && recv(cl[i].fd, &op, 4, MSG_PEEK | MSG_DONTWAIT) == 4 && (op == HB_THREAD || op == HB_TTHREAD))
-                usleep((useconds_t)accept_delay * 1000);   /* (the hook: thread calls are slow on a connection that was kept, too) */
+            if (__builtin_expect(accept_delay, 0) && here && cl[i].idle) {
+                uint32_t op = 0;
+                ssize_t pn;
+                do { pn = recv(cl[i].fd, &op, 4, MSG_PEEK | MSG_DONTWAIT); } while (pn < 0 && errno == EINTR);
+                if (pn == 4 && (op == HB_THREAD || op == HB_TTHREAD))
+                    usleep((useconds_t)accept_delay * 1000);   /* (the hook: thread calls are slow on a connection that was kept, too) */
+            }
             const int sv = here ? serve(cl[i].fd, listen_pidfd) : SV_CLOSE;
             if (sv == SV_KEEP) cl[kept++] = { cl[i].fd, now + KEEP_MS, true, false };
             else if (sv == SV_CLOSE) close(cl[i].fd);

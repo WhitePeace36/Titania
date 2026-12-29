@@ -6163,11 +6163,12 @@ bool tt_file_url_to_win_path(const std::u16string &url, std::u16string *decoded_
         for (char16_t &c : raw) if (c == u'/') c = u'\\';
     } else {
         std::u16string r = url.substr(5);
-        size_t qf = r.find_first_of(u"#?");
-        if (qf != std::u16string::npos) r.resize(qf);
-
         size_t n = 0;
         while (n < r.size() && (r[n] == u'/' || r[n] == u'\\')) n++;
+        size_t q_start = (n >= 4 && r.size() > n + 1 && r[n] == u'?' && (r[n + 1] == u'/' || r[n + 1] == u'\\')) ? (n + 2) : 0;
+        size_t qf = r.find_first_of(u"#?", q_start);
+        if (qf != std::u16string::npos) r.resize(qf);
+        if (n > r.size()) n = r.size();
         std::u16string prefix, body;
         bool fix_pipe = false;
         if (n == 0) {
