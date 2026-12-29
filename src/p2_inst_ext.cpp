@@ -5824,27 +5824,32 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
     auto write_out_buf = [&](const uint8_t *src_data, size_t src_sz) -> DWORD {
         uint8_t *dst_buf = nullptr;
         if (!tt_peek_copy(&dst_buf, new_buf_ptr, sizeof(dst_buf))) return ERROR_INVALID_PARAMETER;
+        bool alloced = false;
         if (!dst_buf) {
             typedef void *(WINAPI *valloc_t)(void *, SIZE_T, DWORD, DWORD);
             auto pVAlloc = lookup_api<valloc_t>("kernel32", "VirtualAlloc");
             dst_buf = pVAlloc ? (uint8_t *)pVAlloc(nullptr, src_sz ? src_sz : 1, 0x3000, 0x04) : nullptr;
             if (!dst_buf) return ERROR_NOT_ENOUGH_MEMORY;
-            if (!tt_poke(new_buf_ptr, dst_buf)) {
-                if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
-                    pVf(dst_buf, 0, 0x8000);
-                return ERROR_INVALID_PARAMETER;
-            }
+            alloced = true;
         } else {
             if (new_buf_size < src_sz) return ERROR_INSUFFICIENT_BUFFER;
             if (src_sz > 0 && !tt_mem_writable(dst_buf, src_sz)) return ERROR_INVALID_PARAMETER;
         }
-        if (src_sz > 0 && !tt_poke_copy(dst_buf, src_data, src_sz)) return ERROR_INVALID_PARAMETER;
-        if (new_size_out) (void)tt_poke(new_size_out, (ULONG)src_sz);
+        auto fail_out = [&](DWORD err) -> DWORD {
+            if (alloced) {
+                if (auto pVf = lookup_api<BOOL (WINAPI *)(void *, SIZE_T, DWORD)>("kernel32", "VirtualFree"))
+                    pVf(dst_buf, 0, 0x8000);
+            }
+            return err;
+        };
+        if (src_sz > 0 && !tt_poke_copy(dst_buf, src_data, src_sz)) return fail_out(ERROR_INVALID_PARAMETER);
+        if (new_size_out && !tt_poke(new_size_out, (ULONG)src_sz)) return fail_out(ERROR_INVALID_PARAMETER);
         if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_)) {
             FILETIME_ ft{};
             tt_ft100_store(tt_unix_sec_to_ft100(timestamp), &ft);
-            (void)tt_poke_copy(new_time_out, &ft, sizeof(ft));
+            if (!tt_poke_copy(new_time_out, &ft, sizeof(ft))) return fail_out(ERROR_INVALID_PARAMETER);
         }
+        if (alloced && !tt_poke(new_buf_ptr, dst_buf)) return fail_out(ERROR_INVALID_PARAMETER);
         return ERROR_SUCCESS;
     };
 
@@ -5914,11 +5919,11 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
 
         /* Check if old file is already identical to patched target */
         if (old_size == patched_size && tt_crc32(old_buf, old_size) == patched_crc) {
-            if (new_size_out) (void)tt_poke(new_size_out, (ULONG)patched_size);
+            if (new_size_out && !tt_poke(new_size_out, (ULONG)patched_size)) return ERROR_INVALID_PARAMETER;
             if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_)) {
                 FILETIME_ ft{};
                 tt_ft100_store(tt_unix_sec_to_ft100(timestamp), &ft);
-                (void)tt_poke_copy(new_time_out, &ft, sizeof(ft));
+                if (!tt_poke_copy(new_time_out, &ft, sizeof(ft))) return ERROR_INVALID_PARAMETER;
             }
             if (apply_flags & APPLY_OPT_FAIL_IF_EXACT_) return ERR_PATCH_NOT_NECESSARY_;
             if (test_only) return ERROR_SUCCESS;
@@ -5936,11 +5941,11 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
         }
         if (matched < 0) return ERR_PATCH_WRONG_FILE_;
 
-        if (new_size_out) (void)tt_poke(new_size_out, (ULONG)patched_size);
+        if (new_size_out && !tt_poke(new_size_out, (ULONG)patched_size)) return ERROR_INVALID_PARAMETER;
         if (new_time_out && (options & PATCH_OPT_NO_TIMESTAMP_)) {
             FILETIME_ ft{};
             tt_ft100_store(tt_unix_sec_to_ft100(timestamp), &ft);
-            (void)tt_poke_copy(new_time_out, &ft, sizeof(ft));
+            if (!tt_poke_copy(new_time_out, &ft, sizeof(ft))) return ERROR_INVALID_PARAMETER;
         }
         if (test_only) return ERROR_SUCCESS;
 

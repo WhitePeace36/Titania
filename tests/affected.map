@@ -22461,3 +22461,13 @@ tests/test_h36_p1_spawn_trace_1440.c  ^test_h36_p1_spawn_trace_1440\b
 src/crypto.cpp                        ^test_h36_p2_crypto_xmm_1440\b
 src/crypto_capi_rsa.inc               ^test_h36_p2_crypto_xmm_1440\b
 tests/test_h36_p2_crypto_xmm_1440.c   ^test_h36_p2_crypto_xmm_1440\b
+src/util/disp_table.h                 ^test_h46_p0_pko04_rodata_1440\b
+src/hlink.cpp                         ^test_h46_p0_pko04_rodata_1440\b
+src/mlang.cpp                         ^test_h46_p0_pko04_rodata_1440\b
+src/wgi.cpp                           ^test_h46_p0_pko04_rodata_1440\b
+src/wic_meta.cpp                      ^test_h46_p0_pko04_rodata_1440\b
+src/p2_web_ext.cpp                    ^test_h46_p0_pko04_rodata_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h46_p0_pko04_rodata_1440\b
+src/crypt_asn1.cpp                    ^test_h46_p0_pko04_rodata_1440\b
+src/p2_inst_ext.cpp                   ^test_h46_p0_pko04_rodata_1440\b
+tests/test_h46_p0_pko04_rodata_1440.c ^test_h46_p0_pko04_rodata_1440\b

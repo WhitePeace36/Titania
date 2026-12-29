@@ -1812,7 +1812,7 @@ class StdHlinkBrowseContext final : public tt::Com<StdHlinkBrowseContext, IHlink
                 ULONG hlid = entry.hlid;
                 if (FAILED(hr = write_exact(&hlid, sizeof hlid))) return hr;
                 IPersistStream_hl *ps = nullptr;
-                { tt::AppCall app; hr = entry.link->QueryInterface(IID_IPersistStream_hl, (void **)&ps); }
+                { tt::AppCall app; hr = entry.link->QueryInterface(StackGuid(IID_IPersistStream_hl), (void **)&ps); }
                 if (FAILED(hr) || !ps) return FAILED(hr) ? hr : E_FAIL_;
                 tt::UnwindUndo ps_u(ps, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
                 if (!tt_probe_com_slots(ps, { 6 })) { ps_u.end(); tt::com_release_safe(ps); return E_FAIL_; }

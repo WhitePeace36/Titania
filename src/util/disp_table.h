@@ -29,6 +29,11 @@
 namespace tt {
 
 inline constexpr GUID kDispIidDispatch = { 0x00020400, 0x0000, 0x0000, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+struct DispStackGuid {
+    GUID g;
+    __attribute__((always_inline)) DispStackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
 /* The IID of an interface that a method takes as an argument: specialise it next to the table. */
 template <typename I> inline constexpr const GUID *disp_iid = nullptr;
 template <> inline constexpr const GUID *disp_iid<IUnknown> = &IID_IUnknown;
@@ -131,7 +136,7 @@ template <typename T> struct DispArg {
                     if (!v->punkVal) return S_OK;   /* Nothing */
                     if (!tt_probe_com_iface(v->punkVal, 3, true)) return E_POINTER;
                     void *p = nullptr;
-                    { AppCall app; hr = v->punkVal->QueryInterface(*disp_iid<I>, &p); }
+                    { AppCall app; hr = v->punkVal->QueryInterface(DispStackGuid(*disp_iid<I>), &p); }
                     if (hr < 0 || !p) return DISP_E_TYPEMISMATCH;
                     VARIANT old = *v;
                     val = static_cast<T>(p);
@@ -170,7 +175,7 @@ template <typename T> struct DispRet {
                 if (val && id != DISPID_NEWENUM_ && tt_probe_com_iface(val, 3, true)) {
                     UnwindUndo val_u(val, [](void *p) { com_release_safe(static_cast<IUnknown *>(p)); });
                     HRESULT qhr;
-                    { AppCall app; qhr = val->QueryInterface(kDispIidDispatch, (void **)&d); }
+                    { AppCall app; qhr = val->QueryInterface(DispStackGuid(kDispIidDispatch), (void **)&d); }
                     val_u.end();
                     if (qhr >= 0 && d) {
                         UnwindUndo d_u(d, [](void *p) { com_release_safe(static_cast<IDispatch *>(p)); });
@@ -330,7 +335,7 @@ inline HRESULT disp_invoke(const DispTable &t, void *self, DISPID id, LCID lcid,
             r.vt = VT_EMPTY;
             r.pdispVal = nullptr;
             UnwindUndo d_undo(d, [](void *p) { com_release_safe(static_cast<IDispatch *>(p)); });
-            { AppCall app; hr = d->Invoke(0, GUID{}, lcid, flags, params, res, ei, argerr); }
+            { AppCall app; hr = d->Invoke(0, DispStackGuid(GUID{}), lcid, flags, params, res, ei, argerr); }
             d_undo.end();
             com_release_safe(d);
         } else if (hr >= 0) hr = DISP_E_NOTACOLLECTION_;

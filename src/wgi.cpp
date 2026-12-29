@@ -1798,7 +1798,7 @@ void *safe_com_identity(tt::IUnknown *p)
     if (!p || !tt_probe_com_slots(p, { 0 }, false)) return p;
     tt::IUnknown *id = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = p->QueryInterface(IID_IUnknown, (void **)&id); }
+    { GUID giid = IID_IUnknown; asm volatile("" : "+m"(giid)); tt::AppCall app; hr = p->QueryInterface(giid, (void **)&id); }
     if (hr < 0 || !id) return p;
     tt::com_release_safe(id);
     return id;
@@ -1918,7 +1918,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
 
     IGameController *gc = nullptr;
     HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = raw_obj->QueryInterface(IID_IGameController, (void **)&gc); }
+    { GUID giid = IID_IGameController; asm volatile("" : "+m"(giid)); tt::AppCall app; qhr = raw_obj->QueryInterface(giid, (void **)&gc); }
     if (qhr != S_OK || !gc || !tt_probe_com_slots(gc, { 0, 1, 2 }, false)) {
         if (qhr >= 0 && gc) tt::com_release_safe(gc);
         gc = nullptr;
@@ -1947,7 +1947,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
 
     IGameControllerInputSink *sink = nullptr;
     HRESULT shr = E_NOINTERFACE;
-    { tt::AppCall app; shr = raw_obj->QueryInterface(IID_IGameControllerInputSink, (void **)&sink); }
+    { GUID giid = IID_IGameControllerInputSink; asm volatile("" : "+m"(giid)); tt::AppCall app; shr = raw_obj->QueryInterface(giid, (void **)&sink); }
     if (shr != S_OK || !sink || !tt_probe_com_slots(sink, { 2 }, false)) {
         if (shr >= 0 && sink) tt::com_release_safe(sink);
         sink = nullptr;

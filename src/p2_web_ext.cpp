@@ -1554,9 +1554,11 @@ static void mshtml_dispex_set_prop(tt::IUnknown *win_unk, const char16_t *name, 
 {
     if (!win_unk || !val || !tt_probe_com_slots(win_unk, { 0 })) return;
     static constexpr GUID kIID_DispEx = { 0xA6EF9860, 0xC720, 0x11D0, { 0x93,0x37,0x00,0xA0,0xC9,0x0D,0xCA,0xA9 } };
+    GUID giid = kIID_DispEx;
+    asm volatile("" : "+m"(giid));
     tt::IUnknown *dex = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = win_unk->QueryInterface(kIID_DispEx, reinterpret_cast<void **>(&dex)); }
+    { tt::AppCall app; qhr = win_unk->QueryInterface(giid, reinterpret_cast<void **>(&dex)); }
     if (qhr < 0 || !dex) return;
     tt::CallRefs refs;
     refs.hold(dex, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -1599,9 +1601,11 @@ static void mshtml_dispex_get_prop(tt::IUnknown *win_unk, const char16_t *name, 
 {
     if (!win_unk || !out || !tt_probe_com_slots(win_unk, { 0 })) return;
     static constexpr GUID kIID_DispEx = { 0xA6EF9860, 0xC720, 0x11D0, { 0x93,0x37,0x00,0xA0,0xC9,0x0D,0xCA,0xA9 } };
+    GUID giid = kIID_DispEx;
+    asm volatile("" : "+m"(giid));
     tt::IUnknown *dex = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = win_unk->QueryInterface(kIID_DispEx, reinterpret_cast<void **>(&dex)); }
+    { tt::AppCall app; qhr = win_unk->QueryInterface(giid, reinterpret_cast<void **>(&dex)); }
     if (qhr < 0 || !dex) return;
     tt::CallRefs refs;
     refs.hold(dex, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });

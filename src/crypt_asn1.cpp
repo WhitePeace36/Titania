@@ -2419,12 +2419,11 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
                 if (len) tt_poke(len, got);
                 return fail(err);
             }
-            if (!tt_poke_copy(out, &b, sizeof b)) {
+            if ((len && !tt_poke(len, got)) || !tt_poke_copy(out, &b, sizeof b)) {
                 if (!alloc_fn) tt_heap_free(b);
                 else if (free_fn) { tt::AppCall app; free_fn(b); }
                 return fail(E_ACCESS_VIOLATION);
             }
-            if (len) tt_poke(len, got);
             return TRUE;
         }
         if (tt_debug) TT_TRACE("CryptEncodeObjectEx: no encoder for %s\n", (uintptr_t)type >> 16 ? type : "(id)");
@@ -2460,12 +2459,11 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
         if (!o.empty()) memcpy(b, o.data(), o.size());
         size_t osz = o.size();
         std::vector<BYTE>().swap(o);
-        if (!tt_poke_copy(out, &b, sizeof b)) {
+        if ((len && !tt_poke(len, (DWORD)osz)) || !tt_poke_copy(out, &b, sizeof b)) {
             if (!alloc_fn) tt_heap_free(b);
             else if (free_fn) { tt::AppCall app; free_fn(b); }
             return fail(E_ACCESS_VIOLATION);
         }
-        if (len) tt_poke(len, (DWORD)osz);
         return TRUE;
     }
     DWORD cap = 0;
@@ -2548,12 +2546,11 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
                 else if (free_fn) { tt::AppCall app; free_fn(b); }
                 return fail(err);
             }
-            if (!tt_poke_copy(out, &b, sizeof b)) {
+            if ((len && !tt_poke(len, got)) || !tt_poke_copy(out, &b, sizeof b)) {
                 if (!alloc_fn) tt_heap_free(b);
                 else if (free_fn) { tt::AppCall app; free_fn(b); }
                 return fail(E_ACCESS_VIOLATION);
             }
-            if (len) tt_poke(len, got);
             tt_set_last_error(0);
             return TRUE;
         }
@@ -2616,11 +2613,10 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
             return fail(err);
         }
         heap_snap.reset();
-        if (!tt_poke_copy(out, &b, sizeof b)) {
+        if ((len && !tt_poke(len, (DWORD)out_need)) || !tt_poke_copy(out, &b, sizeof b)) {
             if (!alloc_fn) tt_global_free(b); else if (free_fn) { tt::AppCall app; free_fn(b); }
             return fail(E_ACCESS_VIOLATION);
         }
-        if (len) tt_poke(len, (DWORD)out_need);
         tt_set_last_error(0);
         return TRUE;
     }

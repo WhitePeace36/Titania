@@ -2014,7 +2014,7 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
             tt::UnwindUndo self_u(o, [](void *p) { static_cast<MultiLanguageObj *>(p)->Release(); }, false);
             IMLangStringWStr *sw = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = pSrcMLStr->QueryInterface(IID_IMLangStringWStr, (void **)&sw); }
+            { GUID giid = IID_IMLangStringWStr; asm volatile("" : "+m"(giid)); tt::AppCall app; hr = pSrcMLStr->QueryInterface(giid, (void **)&sw); }
             if (hr < 0 || !sw) { self_u.end(); o->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
             tt::UnwindUndo sw_u(sw, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }, false);
             if (!tt_probe_com_slots(sw, { 9 })) { sw_u.end(); tt::com_release_safe(sw); self_u.end(); o->Release(); return E_INVALIDARG; }

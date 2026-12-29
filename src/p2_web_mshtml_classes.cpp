@@ -2719,7 +2719,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             static constexpr GUID kIID_Elem = { 0x3050F1FF, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             tt::IUnknown *dn = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = pElem->QueryInterface(kIID_DOMNode, reinterpret_cast<void **>(&dn)); }
+            { tt::AppCall app; hr = pElem->QueryInterface(StackGuid(kIID_DOMNode), reinterpret_cast<void **>(&dn)); }
             if (err_hr(hr) || !dn) return err_hr(hr) ? hr : E_INVALIDARG;
             tt::CallRefs refs;
             refs.hold(dn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -2732,7 +2732,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             refs.hold(cloned, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (!tt_probe_com_slots(cloned, {0})) return E_INVALIDARG;
             IHTMLElement_m *el = nullptr;
-            { tt::AppCall app; hr = cloned->QueryInterface(kIID_Elem, reinterpret_cast<void **>(&el)); }
+            { tt::AppCall app; hr = cloned->QueryInterface(StackGuid(kIID_Elem), reinterpret_cast<void **>(&el)); }
             if (err_hr(hr) || !el) return err_hr(hr) ? hr : E_NOINTERFACE;
             if (!p2m_poke(pp, el)) { tt::com_release_safe(el); return E_POINTER; }
             return S_OK;
@@ -2743,7 +2743,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             static constexpr GUID kIID_MP = { 0x3050F49F, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             tt::IUnknown *mp = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = static_cast<tt::IUnknown *>(p)->QueryInterface(kIID_MP, reinterpret_cast<void **>(&mp)); }
+            { tt::AppCall app; hr = static_cast<tt::IUnknown *>(p)->QueryInterface(StackGuid(kIID_MP), reinterpret_cast<void **>(&mp)); }
             if (err_hr(hr) || !mp) return false;
             tt::CallRefs refs;
             refs.hold(mp, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
@@ -2763,7 +2763,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             static constexpr GUID kIID_DOMNode = { 0x3050F5DA, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             tt::IUnknown *child_dn = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = pElem->QueryInterface(kIID_DOMNode, reinterpret_cast<void **>(&child_dn)); }
+            { tt::AppCall app; hr = pElem->QueryInterface(StackGuid(kIID_DOMNode), reinterpret_cast<void **>(&child_dn)); }
             if (err_hr(hr) || !child_dn) return err_hr(hr) ? hr : E_INVALIDARG;
             tt::CallRefs refs;
             refs.hold(child_dn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -2774,7 +2774,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (err_hr(hr) || !body) return S_OK;
             refs.hold(body, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             tt::IUnknown *body_dn = nullptr;
-            { tt::AppCall app; hr = body->QueryInterface(kIID_DOMNode, reinterpret_cast<void **>(&body_dn)); }
+            { tt::AppCall app; hr = body->QueryInterface(StackGuid(kIID_DOMNode), reinterpret_cast<void **>(&body_dn)); }
             if (err_hr(hr) || !body_dn) return S_OK;
             refs.hold(body_dn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (!tt_probe_com_slots(body_dn, {19})) return S_OK;
@@ -2792,7 +2792,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             static constexpr GUID kIID_DOMNode = { 0x3050F5DA, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             tt::IUnknown *dn = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = pElem->QueryInterface(kIID_DOMNode, reinterpret_cast<void **>(&dn)); }
+            { tt::AppCall app; hr = pElem->QueryInterface(StackGuid(kIID_DOMNode), reinterpret_cast<void **>(&dn)); }
             if (err_hr(hr) || !dn) return err_hr(hr) ? hr : E_INVALIDARG;
             tt::CallRefs refs;
             refs.hold(dn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -2866,7 +2866,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             refs.hold(body, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             static constexpr GUID kIID_DOMNode = { 0x3050F5DA, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             tt::IUnknown *body_dn = nullptr;
-            { tt::AppCall app; hr = body->QueryInterface(kIID_DOMNode, reinterpret_cast<void **>(&body_dn)); }
+            { tt::AppCall app; hr = body->QueryInterface(StackGuid(kIID_DOMNode), reinterpret_cast<void **>(&body_dn)); }
             if (err_hr(hr) || !body_dn) return S_OK;
             refs.hold(body_dn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (!tt_probe_com_slots(body_dn, {19})) return S_OK;
@@ -2890,7 +2890,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             o_->ingest_html(html, false);
             if (ppContainerResult) {
                 static constexpr GUID IID_IMarkupContainer_l = { 0x3050F5F9, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
-                o_->QueryInterface(IID_IMarkupContainer_l, ppContainerResult);
+                o_->QueryInterface(StackGuid(IID_IMarkupContainer_l), ppContainerResult);
             }
             return S_OK;
         }
