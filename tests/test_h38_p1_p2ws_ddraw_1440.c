@@ -56,6 +56,7 @@ static LONG CALLBACK veh_handler(EXCEPTION_POINTERS *ep)
 #define CATCH_EXC(call) __extension__({ int caught_ = 0; if (!setjmp(g_jb)) { g_armed = 1; (void)(call); } else caught_ = 1; g_armed = 0; caught_; })
 
 static const GUID CLSID_JScript_       = { 0xF414C260, 0x6AC0, 0x11CF, { 0xB6, 0xD1, 0x00, 0xAA, 0x00, 0xBB, 0xBB, 0x58 } };
+static const GUID CLSID_VBScript_      = { 0xB54F3741, 0x5B07, 0x11CF, { 0xA4, 0xB0, 0x00, 0xAA, 0x00, 0x4A, 0x55, 0xE8 } };
 static const GUID IID_IActiveScript_   = { 0xBB1A2AE1, 0xA4F9, 0x11CF, { 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64 } };
 #ifdef _WIN64
 static const GUID IID_IActiveScriptParse_ = { 0xC7EF7658, 0xE1EE, 0x480E, { 0x97, 0xEA, 0xD5, 0x2C, 0xB4, 0xD7, 0x6D, 0x17 } };
@@ -156,8 +157,12 @@ typedef struct {
     LONG refs;
     int throw_on_invoke;
     int throw_on_enum;
+    int throw_on_release;
+    LONG release_calls;
+    int return_throw_arr;
     int last_arg_sum;
     UINT last_arg_cnt;
+    void *arr_elem;
 } GuestDispObj;
 
 static HRESULT WINAPI gd_qi(IDispatchEx_c *iface, REFIID riid, void **out)
@@ -179,14 +184,36 @@ static ULONG WINAPI gd_addref(IDispatchEx_c *iface)
 static ULONG WINAPI gd_release(IDispatchEx_c *iface)
 {
     GuestDispObj *o = (GuestDispObj *)iface;
-    return (ULONG)InterlockedDecrement(&o->refs);
+    LONG r = InterlockedDecrement(&o->refs);
+    InterlockedIncrement(&o->release_calls);
+    if (o->throw_on_release && r == 1) RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    return (ULONG)r;
 }
 static HRESULT WINAPI gd_gtic(IDispatchEx_c *iface, UINT *n) { (void)iface; if (n) *n = 0; return S_OK; }
 static HRESULT WINAPI gd_gti(IDispatchEx_c *iface, UINT i, LCID l, ITypeInfo **t) { (void)iface; (void)i; (void)l; (void)t; return E_NOTIMPL; }
-static HRESULT WINAPI gd_gion(IDispatchEx_c *iface, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *id) { (void)iface; (void)r; (void)n; (void)c; (void)l; (void)id; return DISP_E_UNKNOWNNAME; }
-static HRESULT WINAPI gd_invoke_common(GuestDispObj *o, DISPPARAMS *pdp, VARIANT *res)
+static HRESULT WINAPI gd_gion(IDispatchEx_c *iface, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *id)
 {
-    if (o->throw_on_invoke) RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    (void)iface; (void)r; (void)l;
+    if (c >= 1 && n && n[0] && id) {
+        if (lstrcmpiW(n[0], L"getThrowArr") == 0) { id[0] = 701; return S_OK; }
+        if (lstrcmpiW(n[0], L"longMethodNameExceedingSso") == 0) { id[0] = 702; return S_OK; }
+    }
+    return DISP_E_UNKNOWNNAME;
+}
+static HRESULT WINAPI gd_invoke_common(GuestDispObj *o, DISPID id, DISPPARAMS *pdp, VARIANT *res)
+{
+    if (id == 701 && o->return_throw_arr && o->arr_elem && res) {
+        SAFEARRAYBOUND b = { 1, 0 };
+        SAFEARRAY *sa = SafeArrayCreate(VT_DISPATCH, 1, &b);
+        if (!sa) return E_OUTOFMEMORY;
+        LONG idx = 0;
+        SafeArrayPutElement(sa, &idx, o->arr_elem);
+        VariantInit(res);
+        res->vt = VT_ARRAY | VT_DISPATCH;
+        res->parray = sa;
+        return S_OK;
+    }
+    if (id == 702 || o->throw_on_invoke) RaiseException(TEST_EXC_CODE, 0, 0, NULL);
     int sum = 0;
     UINT cnt = 0;
     if (pdp && pdp->rgvarg) {
@@ -205,14 +232,22 @@ static HRESULT WINAPI gd_invoke_common(GuestDispObj *o, DISPPARAMS *pdp, VARIANT
 }
 static HRESULT WINAPI gd_invoke(IDispatchEx_c *iface, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *pdp, VARIANT *res, EXCEPINFO *ei, UINT *ae)
 {
-    (void)id; (void)r; (void)l; (void)f; (void)ei; (void)ae;
-    return gd_invoke_common((GuestDispObj *)iface, pdp, res);
+    (void)r; (void)l; (void)f; (void)ei; (void)ae;
+    return gd_invoke_common((GuestDispObj *)iface, id, pdp, res);
 }
-static HRESULT WINAPI gd_getdispid(IDispatchEx_c *iface, BSTR name, DWORD f, DISPID *pid) { (void)iface; (void)name; (void)f; (void)pid; return DISP_E_UNKNOWNNAME; }
+static HRESULT WINAPI gd_getdispid(IDispatchEx_c *iface, BSTR name, DWORD f, DISPID *pid)
+{
+    (void)iface; (void)f;
+    if (name && pid) {
+        if (lstrcmpiW(name, L"getThrowArr") == 0) { *pid = 701; return S_OK; }
+        if (lstrcmpiW(name, L"longMethodNameExceedingSso") == 0) { *pid = 702; return S_OK; }
+    }
+    return DISP_E_UNKNOWNNAME;
+}
 static HRESULT WINAPI gd_invokeex(IDispatchEx_c *iface, DISPID id, LCID l, WORD f, DISPPARAMS *pdp, VARIANT *res, EXCEPINFO *ei, IServiceProvider *sp)
 {
-    (void)id; (void)l; (void)f; (void)ei; (void)sp;
-    return gd_invoke_common((GuestDispObj *)iface, pdp, res);
+    (void)l; (void)f; (void)ei; (void)sp;
+    return gd_invoke_common((GuestDispObj *)iface, id, pdp, res);
 }
 static HRESULT WINAPI gd_delname(IDispatchEx_c *iface, BSTR n, DWORD f) { (void)iface; (void)n; (void)f; return S_OK; }
 static HRESULT WINAPI gd_delid(IDispatchEx_c *iface, DISPID id) { (void)iface; (void)id; return S_OK; }
@@ -297,7 +332,9 @@ static const TestSiteVtbl g_ts_vtbl = {
 
 static void test_script_unwind_and_forin(void)
 {
-    GuestDispObj gdo = { &g_gd_vtbl, 1, 0, 0, 0, 0 };
+    GuestDispObj gdo = { &g_gd_vtbl, 1, 0, 0, 0, 0, 0, 0, 0, NULL };
+    GuestDispObj arr_elem = { &g_gd_vtbl, 1, 0, 0, 1, 0, 0, 0, 0, NULL };
+    gdo.arr_elem = &arr_elem;
     TestSite site = { &g_ts_vtbl, 1, &gdo };
     IActiveScript_c *eng = NULL;
     IActiveScriptParse_c *prs = NULL;
@@ -391,9 +428,94 @@ static void test_script_unwind_and_forin(void)
           (long)gdo.refs, (long)refs_enum_before);
     gdo.throw_on_enum = 0;
 
+    /* Review #1: for-in over VT_ARRAY|VT_DISPATCH whose element Release() raises SEH during VariantClear
+     * must detach fis->obj first so ForInState::drop never double-clears/UAFs the SAFEARRAY. */
+    gdo.return_throw_arr = 1;
+    arr_elem.throw_on_release = 1;
+    arr_elem.release_calls = 0;
+    LONG elem_refs_before = arr_elem.refs;
+    int arr_caught = CATCH_EXC(prs->lpVtbl->ParseScriptText(prs,
+        L"for (var k in hostObj.getThrowArr()) {}",
+        NULL, NULL, NULL, 0, 0, 0, NULL, NULL));
+    CHECK(arr_caught == 1, "for-in VT_ARRAY VariantClear SEH unwind caught");
+    CHECK(arr_elem.refs == elem_refs_before && arr_elem.release_calls == 1,
+          "for-in VT_ARRAY single release only (refs=%ld want=%ld rel_calls=%ld)",
+          (long)arr_elem.refs, (long)elem_refs_before, (long)arr_elem.release_calls);
+    gdo.return_throw_arr = 0;
+    arr_elem.throw_on_release = 0;
+
+    /* Review #2: for-in with >SSO RHS string raising SEH during script_eval_expr (rhs boxed in ForInState) */
+    int rhs_caught_all = 1;
+    for (int it = 0; it < 20; it++) {
+        if (!CATCH_EXC(prs->lpVtbl->ParseScriptText(prs,
+            L"for (var k in hostObj.longMethodNameExceedingSso()) {}",
+            NULL, NULL, NULL, 0, 0, 0, NULL, NULL))) { rhs_caught_all = 0; break; }
+    }
+    CHECK(rhs_caught_all, "for-in >SSO RHS SEH unwind caught 20/20");
+
     eng->lpVtbl->Close(eng);
     prs->lpVtbl->Release(prs);
     eng->lpVtbl->Release(eng);
+
+    /* Review #3: VBScript class SAFEARRAY indexed get/put with throwing index object (tt::BoxVec<LONG> idxs) */
+    IActiveScript_c *veng = NULL;
+    IActiveScriptParse_c *vprs = NULL;
+    hr = CoCreateInstance(&CLSID_VBScript_, NULL, CLSCTX_INPROC_SERVER, &IID_IActiveScript_, (void **)&veng);
+    CHECK(SUCCEEDED(hr) && veng != NULL, "CoCreateInstance VBScript hr=0x%lx", (unsigned long)hr);
+    if (SUCCEEDED(hr) && veng) {
+        hr = veng->lpVtbl->QueryInterface(veng, &IID_IActiveScriptParse_, (void **)&vprs);
+        CHECK(SUCCEEDED(hr) && vprs != NULL, "VBScript QI Parse hr=0x%lx", (unsigned long)hr);
+        if (SUCCEEDED(hr) && vprs) {
+            CHECK(SUCCEEDED(veng->lpVtbl->SetScriptSite(veng, &site)), "VBScript SetScriptSite");
+            CHECK(SUCCEEDED(vprs->lpVtbl->InitNew(vprs)), "VBScript InitNew");
+            CHECK(SUCCEEDED(veng->lpVtbl->SetScriptState(veng, 1)), "VBScript SetScriptState");
+            hr = vprs->lpVtbl->ParseScriptText(vprs,
+                L"Class BoxArr\r\nPublic a\r\nPrivate Sub Class_Initialize()\r\nDim t(2)\r\nt(0) = 11\r\na = t\r\nEnd Sub\r\nEnd Class\r\nDim inst\r\nSet inst = New BoxArr\r\n",
+                NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
+            CHECK(SUCCEEDED(hr), "VBScript Class BoxArr hr=0x%lx", (unsigned long)hr);
+            VARIANT iv; VariantInit(&iv);
+            hr = vprs->lpVtbl->ParseScriptText(vprs, L"inst", NULL, NULL, NULL, 0, 0, 0x20u, &iv, NULL);
+            CHECK(SUCCEEDED(hr) && iv.vt == VT_DISPATCH && iv.pdispVal != NULL, "VBScript get inst hr=0x%lx vt=%u", (unsigned long)hr, (unsigned)iv.vt);
+            if (SUCCEEDED(hr) && iv.vt == VT_DISPATCH && iv.pdispVal) {
+                IDispatchEx_c *cdex = NULL;
+                hr = iv.pdispVal->lpVtbl->QueryInterface(iv.pdispVal, &IID_IDispatchEx_, (void **)&cdex);
+                CHECK(SUCCEEDED(hr) && cdex != NULL, "VBScript inst QI IDispatchEx hr=0x%lx", (unsigned long)hr);
+                if (SUCCEEDED(hr) && cdex) {
+                    BSTR ba = SysAllocString(L"a");
+                    DISPID aid = -1;
+                    hr = cdex->lpVtbl->GetDispID(cdex, ba, 0, &aid);
+                    SysFreeString(ba);
+                    CHECK(SUCCEEDED(hr), "VBScript GetDispID a hr=0x%lx", (unsigned long)hr);
+                    GuestDispObj bad_idx = { &g_gd_vtbl, 1, 1, 0, 0, 0, 0, 0, 0, NULL };
+                    VARIANT get_args[1]; VariantInit(&get_args[0]);
+                    get_args[0].vt = VT_DISPATCH; get_args[0].pdispVal = (IDispatch *)&bad_idx;
+                    DISPPARAMS gdp = { get_args, NULL, 1, 0 };
+                    VARIANT gres; VariantInit(&gres);
+                    int get_caught = 1;
+                    for (int it = 0; it < 20; it++) {
+                        if (!CATCH_EXC(cdex->lpVtbl->InvokeEx(cdex, aid, 0, DISPATCH_PROPERTYGET, &gdp, &gres, NULL, NULL))) { get_caught = 0; break; }
+                    }
+                    CHECK(get_caught, "VBS SAFEARRAY get BoxVec<LONG> SEH unwind caught 20/20");
+
+                    VARIANT put_args[2];
+                    VariantInit(&put_args[0]); put_args[0].vt = VT_I4; put_args[0].lVal = 99;
+                    VariantInit(&put_args[1]); put_args[1].vt = VT_DISPATCH; put_args[1].pdispVal = (IDispatch *)&bad_idx;
+                    DISPID put_named = DISPID_PROPERTYPUT;
+                    DISPPARAMS pdp = { put_args, &put_named, 2, 1 };
+                    int put_caught = 1;
+                    for (int it = 0; it < 20; it++) {
+                        if (!CATCH_EXC(cdex->lpVtbl->InvokeEx(cdex, aid, 0, DISPATCH_PROPERTYPUT, &pdp, NULL, NULL, NULL))) { put_caught = 0; break; }
+                    }
+                    CHECK(put_caught, "VBS SAFEARRAY put BoxVec<LONG> SEH unwind caught 20/20");
+                    cdex->lpVtbl->Release(cdex);
+                }
+            }
+            VariantClear(&iv);
+            veng->lpVtbl->Close(veng);
+            vprs->lpVtbl->Release(vprs);
+        }
+        veng->lpVtbl->Release(veng);
+    }
 }
 
 /* =========================================================================

@@ -11168,22 +11168,22 @@ public:
                         size_t abytes = 0;
                         if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) && tt_mem_readable(pdp->rgvarg, abytes)) {
                             auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
-                            std::vector<LONG> idxs;
-                            if (!tt::try_vec_grow(idxs, pdp->cArgs - 1)) return E_OUTOFMEMORY;
-                            idxs.resize(pdp->cArgs - 1);
+                            tt::BoxVec<LONG> idxs;
+                            if (!idxs.v || !tt::try_vec_grow(*idxs.v, pdp->cArgs - 1)) return E_OUTOFMEMORY;
+                            idxs.v->resize(pdp->cArgs - 1);
                             for (UINT k = 0; k < pdp->cArgs - 1; k++) {
                                 VARIANT iv;
                                 HRESULT uhr = unwrap_byref_readonly(&pdp->rgvarg[pdp->cArgs - 1 - k], &iv);
                                 if (FAILED(uhr)) return uhr;
                                 double d = 0.0;
                                 script_to_number(iv, &d, true);
-                                idxs[k] = script_double_to_long(d);
+                                (*idxs.v)[k] = script_double_to_long(d);
                             }
                             if (sape) {
                                 VARIANT c; tt_VariantInit(&c);
                                 HRESULT chr = tt_VariantCopyInd(&c, &arg0_snap);
                                 if (chr < 0) return chr;
-                                HRESULT shr = sape(cur_vb->v.parray, idxs.data(), &c);
+                                HRESULT shr = sape(cur_vb->v.parray, idxs.v->data(), &c);
                                 tt_VariantClear(&c);
                                 return shr;
                             }
@@ -11319,20 +11319,20 @@ public:
                 if (use_dp->rgvarg && tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) &&
                     tt_mem_readable(use_dp->rgvarg, abytes)) {
                     auto sage = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayGetElement");
-                    std::vector<LONG> idxs;
-                    if (!tt::try_vec_grow(idxs, use_dp->cArgs)) return E_OUTOFMEMORY;
-                    idxs.resize(use_dp->cArgs);
+                    tt::BoxVec<LONG> idxs;
+                    if (!idxs.v || !tt::try_vec_grow(*idxs.v, use_dp->cArgs)) return E_OUTOFMEMORY;
+                    idxs.v->resize(use_dp->cArgs);
                     for (UINT k = 0; k < use_dp->cArgs; k++) {
                         VARIANT iv;
                         HRESULT uhr = unwrap_byref_readonly(&use_dp->rgvarg[use_dp->cArgs - 1 - k], &iv);
                         if (FAILED(uhr)) return uhr;
                         double d = 0.0;
                         script_to_number(iv, &d, true);
-                        idxs[k] = script_double_to_long(d);
+                        (*idxs.v)[k] = script_double_to_long(d);
                     }
                     if (sage && pvarRes) {
                         VARIANT el; tt_VariantInit(&el);
-                        HRESULT shr = sage(vb->v.parray, idxs.data(), &el);
+                        HRESULT shr = sage(vb->v.parray, idxs.v->data(), &el);
                         if (SUCCEEDED(shr)) *pvarRes = el;
                         else tt_VariantClear(&el);
                         return shr;
@@ -24898,11 +24898,17 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                     if (in_p != std::u16string::npos) {
                         struct ForInState {
                             std::u16string lhs;
+                            std::u16string rhs;
                             std::u16string body_s;
                             std::vector<std::u16string> keys;
                             VARIANT obj;
                             ForInState() { tt_VariantInit(&obj); }
-                            static void drop(ForInState *s) { tt_VariantClear(&s->obj); }
+                            static void drop(ForInState *s)
+                            {
+                                VARIANT tmp = s->obj;
+                                tt_VariantInit(&s->obj);
+                                tt_VariantClear(&tmp);
+                            }
                         };
                         tt::Box<ForInState, ForInState::drop> fis;
                         if (!fis) return E_OUTOFMEMORY;
@@ -24910,10 +24916,10 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                         if (fis->lhs.size() > 4 && fis->lhs.compare(0, 4, u"var ") == 0)
                             fis->lhs = script_trim(fis->lhs.substr(4));
                         fis->body_s = std::move(body_s);
-                        std::u16string rhs = hdr.substr(in_p + 2);
+                        fis->rhs = hdr.substr(in_p + 2);
                         std::u16string().swap(hdr);
-                        HRESULT ohr = script_eval_expr(scope, st, rhs, &fis->obj, depth + 1);
-                        std::u16string().swap(rhs);
+                        HRESULT ohr = script_eval_expr(scope, st, fis->rhs, &fis->obj, depth + 1);
+                        std::u16string().swap(fis->rhs);
                         if (FAILED(ohr)) return ohr;
                         if (fis->obj.vt == VT_DISPATCH && fis->obj.pdispVal) {
                             void *raw = nullptr;
@@ -24960,7 +24966,11 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                                 }
                             }
                         }
-                        tt_VariantClear(&fis->obj);
+                        {
+                            VARIANT tmp_obj = fis->obj;
+                            tt_VariantInit(&fis->obj);
+                            tt_VariantClear(&tmp_obj);
+                        }
                         for (const auto &k : fis->keys) {
                             if (HRESULT ihr; script_stopped(st, SCRIPT_NO_LINES, &ihr)) return ihr;
                             VARIANT kv; tt_VariantInit(&kv); kv.vt = VT_BSTR; kv.bstrVal = alloc_bstr(k);
