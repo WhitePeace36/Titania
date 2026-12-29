@@ -6,11 +6,13 @@
  */
 #include "mshtml_internal.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/locked_copy.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 
 #include <pthread.h>
@@ -391,10 +393,29 @@ static pthread_mutex_t g_ev_reg_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<const void *> g_html_ev_objs;
 static std::unordered_set<const void *> g_dom_ev_objs;
 
-static void reg_html_ev(const void *p) { pthread_mutex_lock(&g_ev_reg_mu); g_html_ev_objs.insert(p); pthread_mutex_unlock(&g_ev_reg_mu); }
-static void unreg_html_ev(const void *p) { pthread_mutex_lock(&g_ev_reg_mu); g_html_ev_objs.erase(p); pthread_mutex_unlock(&g_ev_reg_mu); }
-static void reg_dom_ev(const void *p) { pthread_mutex_lock(&g_ev_reg_mu); g_dom_ev_objs.insert(p); pthread_mutex_unlock(&g_ev_reg_mu); }
-static void unreg_dom_ev(const void *p) { pthread_mutex_lock(&g_ev_reg_mu); g_dom_ev_objs.erase(p); pthread_mutex_unlock(&g_ev_reg_mu); }
+template <class C>
+static inline bool try_hash_grow_ev(const C &c, size_t add = 1u, size_t extra_bytes = 0)
+{
+    size_t node_bytes = 0, need = 0, next_sz = 0;
+    if (!tt::checked_mul(add, sizeof(typename C::value_type) + 64u, &node_bytes) ||
+        !tt::checked_add(node_bytes, extra_bytes, &need) ||
+        !tt::checked_add(c.size(), add, &next_sz))
+        return false;
+    size_t bc = c.bucket_count();
+    if (next_sz >= bc) {
+        size_t base = bc > (size_t)16u ? bc : (size_t)16u;
+        size_t rb = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rb) ||
+            !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
+static void reg_html_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); if (try_hash_grow_ev(g_html_ev_objs)) g_html_ev_objs.insert(p); }
+static void unreg_html_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); g_html_ev_objs.erase(p); }
+static void reg_dom_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); if (try_hash_grow_ev(g_dom_ev_objs)) g_dom_ev_objs.insert(p); }
+static void unreg_dom_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); g_dom_ev_objs.erase(p); }
 
 static pthread_once_t g_ev_depth_once = PTHREAD_ONCE_INIT;
 static pthread_key_t g_ev_depth_key;
@@ -530,28 +551,42 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI setAttribute(BSTR name, VARIANT val, LONG) override
         {
             EvSelfPin<HtmlEventObj> self_pin(o_);
-            std::u16string nm;
-            if (!read_bstr_ev(name, nm) || nm.empty()) return E_INVALIDARG;
+            tt::Box<std::u16string> key;
+            if (!key) return E_OUTOFMEMORY;
+            {
+                std::u16string nm;
+                if (!read_bstr_ev(name, nm) || nm.empty()) return E_INVALIDARG;
+                *key = tt_u16_ascii_lower(nm);
+            }
             auto box = VariantBox::copy_from(val);
             if (!box) return E_OUTOFMEMORY;
             std::shared_ptr<VariantBox> old;
-            pthread_mutex_lock(&o_->d_->mu_);
-            auto &slot = o_->d_->expandos[tt_u16_ascii_lower(nm)];
-            old = std::move(slot); slot = std::move(box);
-            pthread_mutex_unlock(&o_->d_->mu_);
+            {
+                tt::ScopedLock l(o_->d_->mu_);
+                auto it = o_->d_->expandos.find(*key);
+                if (it != o_->d_->expandos.end()) {
+                    old = std::move(it->second);
+                    it->second = std::move(box);
+                } else {
+                    if (!try_hash_grow_ev(o_->d_->expandos)) return E_OUTOFMEMORY;
+                    o_->d_->expandos.emplace(std::move(*key), std::move(box));
+                }
+            }
             return S_OK;
         }
         HRESULT WINAPI getAttribute(BSTR name, LONG, VARIANT *val) override
         {
             if (!val || !tt_mem_writable(val, sizeof(VARIANT))) return E_POINTER;
             tt_VariantInit(val);
-            std::u16string nm;
-            if (!read_bstr_ev(name, nm) || nm.empty()) return E_INVALIDARG;
             std::shared_ptr<VariantBox> found;
-            pthread_mutex_lock(&o_->d_->mu_);
-            auto it = o_->d_->expandos.find(tt_u16_ascii_lower(nm));
-            if (it != o_->d_->expandos.end()) found = it->second;
-            pthread_mutex_unlock(&o_->d_->mu_);
+            {
+                std::u16string nm;
+                if (!read_bstr_ev(name, nm) || nm.empty()) return E_INVALIDARG;
+                std::u16string key = tt_u16_ascii_lower(nm);
+                tt::ScopedLock l(o_->d_->mu_);
+                auto it = o_->d_->expandos.find(key);
+                if (it != o_->d_->expandos.end()) found = it->second;
+            }
             if (found) return copy_variant_box_ev(std::move(found), val);
             val->vt = VT_NULL;
             return S_OK;
@@ -559,14 +594,19 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         HRESULT WINAPI removeAttribute(BSTR name, LONG, VARIANT_BOOL *ok) override
         {
             if (ok) { if (!tt_mem_writable(ok, sizeof(VARIANT_BOOL))) return E_POINTER; *ok = VARIANT_FALSE; }
-            std::u16string nm;
-            if (!read_bstr_ev(name, nm) || nm.empty()) return E_INVALIDARG;
             std::shared_ptr<VariantBox> dropped;
-            pthread_mutex_lock(&o_->d_->mu_);
-            auto it = o_->d_->expandos.find(tt_u16_ascii_lower(nm));
-            if (it != o_->d_->expandos.end()) { dropped = std::move(it->second); o_->d_->expandos.erase(it); }
-            pthread_mutex_unlock(&o_->d_->mu_);
-            if (ok) *ok = dropped ? VARIANT_TRUE : VARIANT_FALSE;
+            {
+                std::u16string nm;
+                if (!read_bstr_ev(name, nm) || nm.empty()) return E_INVALIDARG;
+                std::u16string key = tt_u16_ascii_lower(nm);
+                tt::ScopedLock l(o_->d_->mu_);
+                auto it = o_->d_->expandos.find(key);
+                if (it != o_->d_->expandos.end()) { dropped = std::move(it->second); o_->d_->expandos.erase(it); }
+            }
+            if (ok) {
+                VARIANT_BOOL v = dropped ? VARIANT_TRUE : VARIANT_FALSE;
+                if (!tt_probe_poke_copy(ok, &v, sizeof v)) return E_POINTER;
+            }
             return S_OK;
         }
         HRESULT WINAPI put_propertyName(BSTR v) override { std::u16string s; if (!read_bstr_ev(v, s)) return E_INVALIDARG; pthread_mutex_lock(&o_->d_->mu_); o_->d_->property_name = std::move(s); pthread_mutex_unlock(&o_->d_->mu_); return S_OK; }
@@ -1419,116 +1459,160 @@ std::shared_ptr<EventTargetStore> tt_mshtml_create_event_store()
 void tt_mshtml_ev_drop_script_handlers(const std::shared_ptr<EventTargetStore> &st)
 {
     if (!st) return;
-    std::vector<std::shared_ptr<VariantBox>> snap_on;
-    std::vector<tt::ComBox<IDispatch>> snap_disp;
-    {
-        pthread_mutex_lock(&st->mu_);
-        snap_on.reserve(st->on_handlers_.size());
+    tt::BoxVec<std::shared_ptr<VariantBox>> snap_on;
+    tt::BoxVec<tt::ComBox<IDispatch>> snap_disp;
+    tt::Box<std::unordered_set<void *>> script_ptrs;
+    tt::BoxVec<std::shared_ptr<VariantBox>> drop_on;
+    tt::BoxVec<tt::ComBox<IDispatch>> drop_disp;
+    if (!snap_on.v || !snap_disp.v || !script_ptrs || !drop_on.v || !drop_disp.v) return;
+
+    size_t want_on = 0, want_disp = 0;
+    for (;;) {
+        if (want_on && !tt::try_vec_grow(*snap_on.v, want_on)) return;
+        if (want_disp && !tt::try_vec_grow(*snap_disp.v, want_disp)) return;
+        tt::ScopedLock l(st->mu_);
+        size_t need_on = st->on_handlers_.size();
+        size_t need_disp = 0;
+        if (!tt::checked_add(st->attached_.size(), st->listeners_.size(), &need_disp)) return;
+        if (need_on > snap_on.v->capacity() || need_disp > snap_disp.v->capacity()) {
+            want_on = need_on;
+            want_disp = need_disp;
+            continue;
+        }
         for (const auto &kv : st->on_handlers_)
             if (kv.second && kv.second->v.vt == VT_DISPATCH && kv.second->v.pdispVal)
-                snap_on.push_back(kv.second);
-        snap_disp.reserve(st->attached_.size() + st->listeners_.size());
+                snap_on.v->push_back(kv.second);
         for (const auto &a : st->attached_)
-            if (a.disp) snap_disp.push_back(a.disp);
-        for (const auto &l : st->listeners_)
-            if (l.disp) snap_disp.push_back(l.disp);
-        pthread_mutex_unlock(&st->mu_);
+            if (a.disp) snap_disp.v->push_back(a.disp);
+        for (const auto &li : st->listeners_)
+            if (li.disp) snap_disp.v->push_back(li.disp);
+        break;
     }
-    std::unordered_set<void *> script_ptrs;
-    for (const auto &b : snap_on) {
-        IDispatch *d = b->v.pdispVal;
-        if (d && !script_ptrs.count(d) && ::tt_is_script_dispatch(d)) script_ptrs.insert(d);
-    }
-    for (const auto &c : snap_disp) {
-        IDispatch *d = c.get();
-        if (d && !script_ptrs.count(d) && ::tt_is_script_dispatch(d)) script_ptrs.insert(d);
-    }
-    snap_on.clear();
-    snap_disp.clear();
-    if (script_ptrs.empty()) return;
 
-    std::vector<std::shared_ptr<VariantBox>> drop_on;
-    std::vector<tt::ComBox<IDispatch>> drop_disp;
-    pthread_mutex_lock(&st->mu_);
-    for (auto it = st->on_handlers_.begin(); it != st->on_handlers_.end(); ) {
-        if (it->second && it->second->v.vt == VT_DISPATCH && script_ptrs.count(it->second->v.pdispVal)) {
-            drop_on.push_back(std::move(it->second));
-            it = st->on_handlers_.erase(it);
-        } else {
-            ++it;
+    auto note_script = [&](IDispatch *d) {
+        if (d && !script_ptrs->count(d) && ::tt_is_script_dispatch(d) && try_hash_grow_ev(*script_ptrs))
+            script_ptrs->insert(d);
+    };
+    for (const auto &b : *snap_on.v) note_script(b->v.pdispVal);
+    for (const auto &c : *snap_disp.v) note_script(c.get());
+    snap_on.v->clear();
+    snap_disp.v->clear();
+    if (script_ptrs->empty()) return;
+
+    want_on = 0; want_disp = 0;
+    for (;;) {
+        if (want_on && !tt::try_vec_grow(*drop_on.v, want_on)) return;
+        if (want_disp && !tt::try_vec_grow(*drop_disp.v, want_disp)) return;
+        tt::ScopedLock l(st->mu_);
+        size_t need_on = st->on_handlers_.size();
+        size_t need_disp = 0;
+        if (!tt::checked_add(st->attached_.size(), st->listeners_.size(), &need_disp)) return;
+        if (need_on > drop_on.v->capacity() || need_disp > drop_disp.v->capacity()) {
+            want_on = need_on;
+            want_disp = need_disp;
+            continue;
         }
-    }
-    for (auto it = st->attached_.begin(); it != st->attached_.end(); ) {
-        if (it->disp && script_ptrs.count(it->disp.get())) {
-            if (it->removed) it->removed->store(true, std::memory_order_release);
-            drop_disp.push_back(std::move(it->disp));
-            it = st->attached_.erase(it);
-        } else {
-            ++it;
+        for (auto it = st->on_handlers_.begin(); it != st->on_handlers_.end(); ) {
+            if (it->second && it->second->v.vt == VT_DISPATCH && script_ptrs->count(it->second->v.pdispVal)) {
+                drop_on.v->push_back(std::move(it->second));
+                it = st->on_handlers_.erase(it);
+            } else {
+                ++it;
+            }
         }
-    }
-    for (auto it = st->listeners_.begin(); it != st->listeners_.end(); ) {
-        if (it->disp && script_ptrs.count(it->disp.get())) {
-            if (it->removed) it->removed->store(true, std::memory_order_release);
-            drop_disp.push_back(std::move(it->disp));
-            it = st->listeners_.erase(it);
-        } else {
-            ++it;
+        size_t w = 0;
+        for (size_t i = 0; i < st->attached_.size(); i++) {
+            auto &a = st->attached_[i];
+            if (a.disp && script_ptrs->count(a.disp.get())) {
+                if (a.removed) a.removed->store(true, std::memory_order_release);
+                drop_disp.v->push_back(std::move(a.disp));
+            } else {
+                if (w != i) st->attached_[w] = std::move(a);
+                w++;
+            }
         }
+        st->attached_.resize(w);
+        w = 0;
+        for (size_t i = 0; i < st->listeners_.size(); i++) {
+            auto &li = st->listeners_[i];
+            if (li.disp && script_ptrs->count(li.disp.get())) {
+                if (li.removed) li.removed->store(true, std::memory_order_release);
+                drop_disp.v->push_back(std::move(li.disp));
+            } else {
+                if (w != i) st->listeners_[w] = std::move(li);
+                w++;
+            }
+        }
+        st->listeners_.resize(w);
+        break;
     }
-    pthread_mutex_unlock(&st->mu_);
 }
+
+struct EvStorePin {
+    std::shared_ptr<EventTargetStore> st;
+    std::u16string key;
+};
 
 HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const std::u16string &ev_name,
                             const VARIANT &v, bool ie9)
 {
     if (!st) return E_INVALIDARG;
-    std::u16string key = normalize_ev_name(ev_name, true);
     if (v.vt == VT_EMPTY) {
         if (!ie9) return E_NOTIMPL;
         std::shared_ptr<VariantBox> old;
-        pthread_mutex_lock(&st->mu_);
-        auto it = st->on_handlers_.find(key);
-        if (it != st->on_handlers_.end()) { old = std::move(it->second); st->on_handlers_.erase(it); }
-        pthread_mutex_unlock(&st->mu_);
+        {
+            std::u16string key = normalize_ev_name(ev_name, true);
+            tt::ScopedLock l(st->mu_);
+            auto it = st->on_handlers_.find(key);
+            if (it != st->on_handlers_.end()) { old = std::move(it->second); st->on_handlers_.erase(it); }
+        }
         return S_OK;
     }
     if (v.vt == VT_NULL || (v.vt == VT_DISPATCH && v.pdispVal == nullptr)) {
         std::shared_ptr<VariantBox> old;
-        pthread_mutex_lock(&st->mu_);
-        auto it = st->on_handlers_.find(key);
-        if (it != st->on_handlers_.end()) { old = std::move(it->second); st->on_handlers_.erase(it); }
-        pthread_mutex_unlock(&st->mu_);
+        {
+            std::u16string key = normalize_ev_name(ev_name, true);
+            tt::ScopedLock l(st->mu_);
+            auto it = st->on_handlers_.find(key);
+            if (it != st->on_handlers_.end()) { old = std::move(it->second); st->on_handlers_.erase(it); }
+        }
         return S_OK;
     }
     if (v.vt == VT_BSTR) {
         if (ie9) {
             /* IE9+ ignores non-dispatch string assignment to on* property */
             std::shared_ptr<VariantBox> old;
-            pthread_mutex_lock(&st->mu_);
-            auto it = st->on_handlers_.find(key);
-            if (it != st->on_handlers_.end()) { old = std::move(it->second); st->on_handlers_.erase(it); }
-            pthread_mutex_unlock(&st->mu_);
+            {
+                std::u16string key = normalize_ev_name(ev_name, true);
+                tt::ScopedLock l(st->mu_);
+                auto it = st->on_handlers_.find(key);
+                if (it != st->on_handlers_.end()) { old = std::move(it->second); st->on_handlers_.erase(it); }
+            }
             return S_OK;
         }
     } else if (v.vt != VT_DISPATCH) {
         return ie9 ? S_OK : E_INVALIDARG;
     }
-    auto *st_pin = new (std::nothrow) std::shared_ptr<EventTargetStore>(st);
-    if (!st_pin) return E_OUTOFMEMORY;
-    tt::UnwindUndo st_u(st_pin, [](void *p) { delete static_cast<std::shared_ptr<EventTargetStore> *>(p); });
-    EventTargetStore *stp = st_pin->get();
+    tt::Box<EvStorePin> pin;
+    if (!pin) return E_OUTOFMEMORY;
+    pin->st = st;
+    pin->key = normalize_ev_name(ev_name, true);
+    EventTargetStore *stp = pin->st.get();
     auto box = VariantBox::copy_from(v);
-    if (!box) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
+    if (!box) return E_OUTOFMEMORY;
     std::shared_ptr<VariantBox> old;
-    pthread_mutex_lock(&stp->mu_);
-    auto &slot = stp->on_handlers_[key];
-    old = std::move(slot);
-    slot = std::move(box);
-    pthread_mutex_unlock(&stp->mu_);
+    {
+        tt::ScopedLock l(stp->mu_);
+        auto it = stp->on_handlers_.find(pin->key);
+        if (it != stp->on_handlers_.end()) {
+            old = std::move(it->second);
+            it->second = std::move(box);
+        } else {
+            if (!try_hash_grow_ev(stp->on_handlers_)) return E_OUTOFMEMORY;
+            stp->on_handlers_.emplace(std::move(pin->key), std::move(box));
+        }
+    }
     old.reset();
-    st_u.end();
-    delete st_pin;
     return S_OK;
 }
 
@@ -1538,12 +1622,13 @@ HRESULT tt_mshtml_ev_get_on(const std::shared_ptr<EventTargetStore> &st, const s
     if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER;
     tt_VariantInit(out);
     if (!st) { out->vt = VT_NULL; return S_OK; }
-    std::u16string key = normalize_ev_name(ev_name, true);
     std::shared_ptr<VariantBox> snap;
-    pthread_mutex_lock(&st->mu_);
-    auto it = st->on_handlers_.find(key);
-    if (it != st->on_handlers_.end()) snap = it->second;
-    pthread_mutex_unlock(&st->mu_);
+    {
+        std::u16string key = normalize_ev_name(ev_name, true);
+        tt::ScopedLock l(st->mu_);
+        auto it = st->on_handlers_.find(key);
+        if (it != st->on_handlers_.end()) snap = it->second;
+    }
     if (!snap) { out->vt = VT_NULL; return S_OK; }
     return copy_variant_box_ev(std::move(snap), out);
 }
@@ -1555,48 +1640,50 @@ HRESULT tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev
         if (!tt_mem_writable(pfResult, sizeof(VARIANT_BOOL))) return E_POINTER;
         *pfResult = VARIANT_FALSE;
     }
-    if (!st) return E_INVALIDARG;
-    std::u16string nm;
-    if (!read_bstr_ev(ev_name, nm)) return E_INVALIDARG;
-    if (!disp || !tt_probe_com_iface(disp, 7)) return E_INVALIDARG;
-    std::u16string key = normalize_ev_name(nm, true);
-    auto *st_pin = new (std::nothrow) std::shared_ptr<EventTargetStore>(st);
-    if (!st_pin) return E_OUTOFMEMORY;
-    tt::UnwindUndo st_u(st_pin, [](void *p) { delete static_cast<std::shared_ptr<EventTargetStore> *>(p); });
-    EventTargetStore *stp = st_pin->get();
+    if (!st || !disp || !tt_probe_com_iface(disp, 7)) return E_INVALIDARG;
+    tt::Box<EvStorePin> pin;
+    if (!pin) return E_OUTOFMEMORY;
+    {
+        std::u16string nm;
+        if (!read_bstr_ev(ev_name, nm)) return E_INVALIDARG;
+        pin->key = normalize_ev_name(nm, true);
+    }
+    pin->st = st;
+    EventTargetStore *stp = pin->st.get();
     auto box = tt::ComBox<IDispatch>::retain(disp);
-    if (!box) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
+    if (!box) return E_OUTOFMEMORY;
     auto rem = EvRemovedPtr::create();
-    if (!rem) { box.reset(); st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
-    VARIANT_BOOL vt = VARIANT_TRUE;
-    if (pfResult && !tt_poke_copy(pfResult, &vt, sizeof(vt))) { box.reset(); st_u.end(); delete st_pin; return E_POINTER; }
-    pthread_mutex_lock(&stp->mu_);
-    stp->attached_.push_back(AttachedHandler{ key, std::move(box), std::move(rem) });
-    pthread_mutex_unlock(&stp->mu_);
-    st_u.end();
-    delete st_pin;
+    if (!rem) return E_OUTOFMEMORY;
+    {
+        tt::ScopedLock l(stp->mu_);
+        if (!tt::try_vec_grow(stp->attached_, stp->attached_.size() + 1u)) return E_OUTOFMEMORY;
+        VARIANT_BOOL vt = VARIANT_TRUE;
+        if (pfResult && !tt_poke_copy(pfResult, &vt, sizeof(vt))) return E_POINTER;
+        stp->attached_.push_back(AttachedHandler{ std::move(pin->key), std::move(box), std::move(rem) });
+    }
     return S_OK;
 }
 
 HRESULT tt_mshtml_ev_detach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name, IDispatch *disp)
 {
     if (!st) return S_OK;
-    std::u16string nm;
-    if (!read_bstr_ev(ev_name, nm)) return E_INVALIDARG;
-    if (!disp) return S_OK;
-    std::u16string key = normalize_ev_name(nm, true);
     tt::ComBox<IDispatch> dropped;
-    pthread_mutex_lock(&st->mu_);
-    for (size_t i = st->attached_.size(); i > 0; i--) {
-        if (st->attached_[i - 1].type == key && st->attached_[i - 1].disp.get() == disp) {
-            if (st->attached_[i - 1].removed)
-                st->attached_[i - 1].removed->store(true, std::memory_order_release);
-            dropped = std::move(st->attached_[i - 1].disp);
-            st->attached_.erase(st->attached_.begin() + (ptrdiff_t)(i - 1));
-            break;
+    {
+        std::u16string nm;
+        if (!read_bstr_ev(ev_name, nm)) return E_INVALIDARG;
+        if (!disp) return S_OK;
+        std::u16string key = normalize_ev_name(nm, true);
+        tt::ScopedLock l(st->mu_);
+        for (size_t i = st->attached_.size(); i > 0; i--) {
+            if (st->attached_[i - 1].type == key && st->attached_[i - 1].disp.get() == disp) {
+                if (st->attached_[i - 1].removed)
+                    st->attached_[i - 1].removed->store(true, std::memory_order_release);
+                dropped = std::move(st->attached_[i - 1].disp);
+                st->attached_.erase(st->attached_.begin() + (ptrdiff_t)(i - 1));
+                break;
+            }
         }
     }
-    pthread_mutex_unlock(&st->mu_);
     return S_OK;
 }
 
@@ -1604,30 +1691,34 @@ HRESULT tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore> &st, B
                                   IDispatch *listener, VARIANT_BOOL useCapture)
 {
     if (!st) return E_INVALIDARG;
-    std::u16string nm;
-    if (!read_bstr_ev(type, nm) || nm.empty()) return E_INVALIDARG;
-    if (!listener) return S_OK; /* DOM/IE9+: addEventListener(type, NULL, ...) is a S_OK no-op */
-    if (!tt_probe_com_iface(listener, 7)) return E_INVALIDARG;
-    std::u16string key = normalize_ev_name(nm, false);
-    bool cap = (useCapture != VARIANT_FALSE);
-    auto *st_pin = new (std::nothrow) std::shared_ptr<EventTargetStore>(st);
-    if (!st_pin) return E_OUTOFMEMORY;
-    tt::UnwindUndo st_u(st_pin, [](void *p) { delete static_cast<std::shared_ptr<EventTargetStore> *>(p); });
-    EventTargetStore *stp = st_pin->get();
-    auto box = tt::ComBox<IDispatch>::retain(listener);
-    if (!box) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
-    auto rem = EvRemovedPtr::create();
-    if (!rem) { box.reset(); st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
-    pthread_mutex_lock(&stp->mu_);
-    bool dup = false;
-    for (const auto &e : stp->listeners_) {
-        if (e.type == key && e.disp.get() == listener && e.capture == cap) { dup = true; break; }
+    tt::Box<EvStorePin> pin;
+    if (!pin) return E_OUTOFMEMORY;
+    {
+        std::u16string nm;
+        if (!read_bstr_ev(type, nm) || nm.empty()) return E_INVALIDARG;
+        if (!listener) return S_OK; /* DOM/IE9+: addEventListener(type, NULL, ...) is a S_OK no-op */
+        if (!tt_probe_com_iface(listener, 7)) return E_INVALIDARG;
+        pin->key = normalize_ev_name(nm, false);
     }
-    if (!dup) stp->listeners_.push_back(DomListenerEntry{ key, std::move(box), cap, std::move(rem) });
-    pthread_mutex_unlock(&stp->mu_);
+    bool cap = (useCapture != VARIANT_FALSE);
+    pin->st = st;
+    EventTargetStore *stp = pin->st.get();
+    auto box = tt::ComBox<IDispatch>::retain(listener);
+    if (!box) return E_OUTOFMEMORY;
+    auto rem = EvRemovedPtr::create();
+    if (!rem) return E_OUTOFMEMORY;
+    {
+        tt::ScopedLock l(stp->mu_);
+        bool dup = false;
+        for (const auto &e : stp->listeners_) {
+            if (e.type == pin->key && e.disp.get() == listener && e.capture == cap) { dup = true; break; }
+        }
+        if (!dup) {
+            if (!tt::try_vec_grow(stp->listeners_, stp->listeners_.size() + 1u)) return E_OUTOFMEMORY;
+            stp->listeners_.push_back(DomListenerEntry{ std::move(pin->key), std::move(box), cap, std::move(rem) });
+        }
+    }
     box.reset();
-    st_u.end();
-    delete st_pin;
     return S_OK;
 }
 
@@ -1635,22 +1726,23 @@ HRESULT tt_mshtml_ev_remove_listener(const std::shared_ptr<EventTargetStore> &st
                                      IDispatch *listener, VARIANT_BOOL useCapture)
 {
     if (!st) return S_OK;
-    std::u16string nm;
-    if (!read_bstr_ev(type, nm) || nm.empty()) return E_INVALIDARG;
-    if (!listener) return S_OK;
-    std::u16string key = normalize_ev_name(nm, false);
-    bool cap = (useCapture != VARIANT_FALSE);
     tt::ComBox<IDispatch> dropped;
-    pthread_mutex_lock(&st->mu_);
-    for (auto it = st->listeners_.begin(); it != st->listeners_.end(); ++it) {
-        if (it->type == key && it->disp.get() == listener && it->capture == cap) {
-            if (it->removed) it->removed->store(true, std::memory_order_release);
-            dropped = std::move(it->disp);
-            st->listeners_.erase(it);
-            break;
+    {
+        std::u16string nm;
+        if (!read_bstr_ev(type, nm) || nm.empty()) return E_INVALIDARG;
+        if (!listener) return S_OK;
+        std::u16string key = normalize_ev_name(nm, false);
+        bool cap = (useCapture != VARIANT_FALSE);
+        tt::ScopedLock l(st->mu_);
+        for (auto it = st->listeners_.begin(); it != st->listeners_.end(); ++it) {
+            if (it->type == key && it->disp.get() == listener && it->capture == cap) {
+                if (it->removed) it->removed->store(true, std::memory_order_release);
+                dropped = std::move(it->disp);
+                st->listeners_.erase(it);
+                break;
+            }
         }
     }
-    pthread_mutex_unlock(&st->mu_);
     return S_OK;
 }
 
@@ -1659,35 +1751,32 @@ HRESULT tt_mshtml_ev_cp_advise(const std::shared_ptr<EventTargetStore> &st, cons
 {
     if (cookie && !tt_mem_writable(cookie, sizeof(DWORD))) return E_POINTER;
     if (!st || !sink || !tt_probe_com_iface(sink)) return E_POINTER;
-    auto *st_pin = new (std::nothrow) std::shared_ptr<EventTargetStore>(st);
-    if (!st_pin) return E_OUTOFMEMORY;
-    tt::UnwindUndo st_u(st_pin, [](void *p) { delete static_cast<std::shared_ptr<EventTargetStore> *>(p); });
-    EventTargetStore *stp = st_pin->get();
+    tt::Box<EvStorePin> pin;
+    if (!pin) return E_OUTOFMEMORY;
+    pin->st = st;
+    EventTargetStore *stp = pin->st.get();
     void *disp = nullptr;
     GUID g_disp = IID_IDispatch_ev;
     HRESULT qhr;
     { tt::AppCall app; qhr = sink->QueryInterface(g_disp, &disp); }
-    if (qhr < 0 || !disp) { st_u.end(); delete st_pin; return (HRESULT)0x80040202u /* CONNECT_E_CANNOTCONNECT */; }
+    if (qhr < 0 || !disp) return (HRESULT)0x80040202u /* CONNECT_E_CANNOTCONNECT */;
     if (!tt_probe_com_iface(disp, 7)) {
         tt::com_release_safe(static_cast<tt::IUnknown *>(disp));
-        st_u.end();
-        delete st_pin;
         return (HRESULT)0x80040202u;
     }
     auto box = tt::ComBox<IDispatch>::adopt(static_cast<IDispatch *>(disp));
-    if (!box) { st_u.end(); delete st_pin; return E_OUTOFMEMORY; }
-    pthread_mutex_lock(&stp->mu_);
-    DWORD ck = ++stp->next_cookie_;
-    stp->cp_sinks_.push_back(CpSinkEntry{ ck, diid, takes_event_arg, std::move(box) });
-    pthread_mutex_unlock(&stp->mu_);
+    if (!box) return E_OUTOFMEMORY;
+    DWORD ck = 0;
+    {
+        tt::ScopedLock l(stp->mu_);
+        if (!tt::try_vec_grow(stp->cp_sinks_, stp->cp_sinks_.size() + 1u)) return E_OUTOFMEMORY;
+        ck = ++stp->next_cookie_;
+        stp->cp_sinks_.push_back(CpSinkEntry{ ck, diid, takes_event_arg, std::move(box) });
+    }
     if (cookie && !tt_poke_copy(cookie, &ck, sizeof(ck))) {
-        tt_mshtml_ev_cp_unadvise(*st_pin, ck);
-        st_u.end();
-        delete st_pin;
+        tt_mshtml_ev_cp_unadvise(pin->st, ck);
         return E_POINTER;
     }
-    st_u.end();
-    delete st_pin;
     return S_OK;
 }
 
@@ -2022,6 +2111,23 @@ DISPID tt_mshtml_event_dispid(const std::u16string &ev)
 }
 
 /* ---- Guest listener invocation helpers (ALWAYS called off-lock under tt::AppCall) ---- */
+struct InvokeOut {
+    VARIANT res;
+    EXCEPINFO ei;
+};
+static void drop_invoke_out(void *p)
+{
+    auto *o = static_cast<InvokeOut *>(p);
+    if (!o) return;
+    BSTR s = o->ei.bstrSource, d = o->ei.bstrDescription, h = o->ei.bstrHelpFile;
+    VARIANT v = o->res;
+    tt_heap_free(o);
+    if (s) tt_SysFreeString(s);
+    if (d) tt_SysFreeString(d);
+    if (h) tt_SysFreeString(h);
+    tt_VariantClear(&v);
+}
+
 static void invoke_event_handler(IDispatch *fn, IDispatch *this_disp, IDispatch *arg_ev,
                                  bool attached_style, bool ie9, const std::shared_ptr<EventData> &ev)
 {
@@ -2050,9 +2156,11 @@ static void invoke_event_handler(IDispatch *fn, IDispatch *this_disp, IDispatch 
             dp.cArgs = 1;
         }
     }
-    VARIANT res{};
-    tt_VariantInit(&res);
-    EXCEPINFO ei{};
+    /* Guest-low (<2 GiB on i386) + non-stack UnwindUndo so res/ei are freed on SEH unwind across Invoke/Release. */
+    auto *out = static_cast<InvokeOut *>(tt_heap_alloc(sizeof(InvokeOut), true));
+    if (!out) return;
+    tt_VariantInit(&out->res);
+    tt::UnwindUndo out_undo(out, drop_invoke_out);
 
     void *dex = nullptr;
     GUID g_dex = IID_IDispatchEx_ev;
@@ -2060,28 +2168,27 @@ static void invoke_event_handler(IDispatch *fn, IDispatch *this_disp, IDispatch 
     { tt::AppCall app; qhr = fn->QueryInterface(g_dex, &dex); }
     if (qhr >= 0 && dex && tt_probe_com_iface(dex, 9)) {
         tt::UnwindUndo dex_undo(dex, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-        { tt::AppCall app; static_cast<IDispatchEx_ev *>(dex)->InvokeEx(0, 0, 1 /* DISPATCH_METHOD */, &dp, &res, &ei, nullptr); }
+        { tt::AppCall app; static_cast<IDispatchEx_ev *>(dex)->InvokeEx(0, 0, 1 /* DISPATCH_METHOD */, &dp, &out->res, &out->ei, nullptr); }
         dex_undo.end();
         tt::com_release_safe(static_cast<tt::IUnknown *>(dex));
     } else {
         if (dex) tt::com_release_safe(static_cast<tt::IUnknown *>(dex));
         GUID iid_null{};
-        { tt::AppCall app; fn->Invoke(0, iid_null, 0, 1 /* DISPATCH_METHOD */, &dp, &res, &ei, nullptr); }
+        { tt::AppCall app; fn->Invoke(0, iid_null, 0, 1 /* DISPATCH_METHOD */, &dp, &out->res, &out->ei, nullptr); }
     }
-    if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
-    if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
-    if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
 
-    if (res.vt == VT_BOOL && res.boolVal == VARIANT_FALSE && ev) {
-        auto box = VariantBox::copy_from(res);
+    if (out->res.vt == VT_BOOL && out->res.boolVal == VARIANT_FALSE && ev) {
+        auto box = VariantBox::copy_from(out->res);
         std::shared_ptr<VariantBox> old;
-        pthread_mutex_lock(&ev->mu_);
-        old = std::move(ev->return_val);
-        ev->return_val = std::move(box);
-        if (ev->cancelable) ev->default_prevented = true;
-        pthread_mutex_unlock(&ev->mu_);
+        {
+            tt::ScopedLock l(ev->mu_);
+            old = std::move(ev->return_val);
+            ev->return_val = std::move(box);
+            if (ev->cancelable) ev->default_prevented = true;
+        }
     }
-    tt_VariantClear(&res);
+    out_undo.end();
+    drop_invoke_out(out);
 }
 
 static void invoke_cp_sinks(const std::vector<CpSinkEntry> &sinks, DISPID dispid, IDispatch *html_ev,
@@ -2100,20 +2207,18 @@ static void invoke_cp_sinks(const std::vector<CpSinkEntry> &sinks, DISPID dispid
             dp.rgvarg = &arg;
             dp.cArgs = 1;
         }
-        VARIANT res{};
-        tt_VariantInit(&res);
-        EXCEPINFO ei{};
+        auto *out = static_cast<InvokeOut *>(tt_heap_alloc(sizeof(InvokeOut), true));
+        if (!out) continue;
+        tt_VariantInit(&out->res);
+        tt::UnwindUndo out_undo(out, drop_invoke_out);
         UINT arg_err = 0;
-        { tt::AppCall app; d->Invoke(dispid, iid_null, 0, 1 /* DISPATCH_METHOD */, &dp, &res, &ei, &arg_err); }
-        if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
-        if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
-        if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
-        if (res.vt == VT_BOOL && res.boolVal == VARIANT_FALSE && ev) {
-            pthread_mutex_lock(&ev->mu_);
+        { tt::AppCall app; d->Invoke(dispid, iid_null, 0, 1 /* DISPATCH_METHOD */, &dp, &out->res, &out->ei, &arg_err); }
+        if (out->res.vt == VT_BOOL && out->res.boolVal == VARIANT_FALSE && ev) {
+            tt::ScopedLock l(ev->mu_);
             if (ev->cancelable) ev->default_prevented = true;
-            pthread_mutex_unlock(&ev->mu_);
         }
-        tt_VariantClear(&res);
+        out_undo.end();
+        drop_invoke_out(out);
     }
 }
 
@@ -2292,11 +2397,13 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
             if (!node.store) continue;
             auto &cap_list = dguard.st->cap_list;
             cap_list.clear();
-            pthread_mutex_lock(&node.store->mu_);
-            for (const auto &l : node.store->listeners_) {
-                if (l.capture && l.type == ev_type) cap_list.push_back(SnapHandler{ l.disp, l.removed });
+            {
+                tt::ScopedLock l(node.store->mu_);
+                for (const auto &li : node.store->listeners_) {
+                    if (li.capture && li.type == ev_type && tt::try_vec_grow(cap_list, cap_list.size() + 1u))
+                        cap_list.push_back(SnapHandler{ li.disp, li.removed });
+                }
             }
-            pthread_mutex_unlock(&node.store->mu_);
             if (cap_list.empty()) continue;
             set_cur_phase(node.this_disp, 1 /* CAPTURING_PHASE */);
             for (const auto &cb : cap_list) {
@@ -2325,22 +2432,24 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
         cp_list.clear();
 
         if (node.store) {
-            pthread_mutex_lock(&node.store->mu_);
+            tt::ScopedLock l(node.store->mu_);
             auto it = node.store->on_handlers_.find(ev_type);
             if (it != node.store->on_handlers_.end()) on_h = it->second;
             /* Trident fires attached handlers in LIFO order */
             for (size_t j = node.store->attached_.size(); j > 0; j--) {
-                if (node.store->attached_[j - 1].type == ev_type)
+                if (node.store->attached_[j - 1].type == ev_type && tt::try_vec_grow(att_list, att_list.size() + 1u))
                     att_list.push_back(SnapHandler{ node.store->attached_[j - 1].disp, node.store->attached_[j - 1].removed });
             }
             if (!is_fire_event) {
-                for (const auto &l : node.store->listeners_) {
-                    if (l.type != ev_type) continue;
-                    if (idx == 0 || !l.capture) dom_list.push_back(SnapHandler{ l.disp, l.removed });
+                for (const auto &li : node.store->listeners_) {
+                    if (li.type != ev_type) continue;
+                    if ((idx == 0 || !li.capture) && tt::try_vec_grow(dom_list, dom_list.size() + 1u))
+                        dom_list.push_back(SnapHandler{ li.disp, li.removed });
                 }
             }
-            cp_list = node.store->cp_sinks_;
-            pthread_mutex_unlock(&node.store->mu_);
+            if (tt::try_vec_grow(cp_list, node.store->cp_sinks_.size())) {
+                for (const auto &s : node.store->cp_sinks_) cp_list.push_back(s);
+            }
         }
 
         if (on_h && on_h->v.vt == VT_DISPATCH && on_h->v.pdispVal && !imm_stopped()) {

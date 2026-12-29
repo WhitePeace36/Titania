@@ -19,6 +19,7 @@
 #include "util/filetime.h"
 #include "util/clock_sync.h"
 #include "util/leaf.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "nt_due.h"
 #include <errno.h>
@@ -50,7 +51,8 @@ WINAPI BOOL tt_sync_release_sem(HANDLE h, LONG n, LONG *prev);
 namespace {
 
 constexpr NTSTATUS ST_SUCCESS = 0, ST_TIMEOUT = 0x102, ST_PENDING = 0x103, ST_UNSUCCESSFUL = (NTSTATUS)0xC0000001,
-    ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_NOT_OWNER = (NTSTATUS)0xC0000046;
+    ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D,
+    ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_NOT_OWNER = (NTSTATUS)0xC0000046;
 
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
@@ -72,19 +74,27 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS rtl_run_once_begin_slow(v
     tt::GuestScratch<BOOL> pending;
     if (!pending) return ST_NO_MEMORY;
     *pending.get() = FALSE;
+    void *out_ctx = nullptr;
     tt::UnwindUndo pending_undo(pending.heap ? (void *)pending.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-    BOOL ok = tt_sync_init_once_begin(once, flags, pending.get(), ctx);
+    BOOL ok = tt_sync_init_once_begin(once, flags, pending.get(), ctx ? &out_ctx : nullptr);
     pending_undo.end();
     if (!ok)
         return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER_2 : ST_UNSUCCESSFUL;
+    if (!*pending.get() && ctx && !tt_poke(ctx, out_ctx))
+        return ST_ACCESS_VIOLATION;
     return *pending.get() ? ST_PENDING : ST_SUCCESS;
 }
 static WINAPI TT_NOSP NTSTATUS tt_RtlRunOnceBeginInitialize(void *once, ULONG flags, void **ctx)
 {
     if (__builtin_expect(!(flags & ~3u) && (flags & 3u) != 3u && once != nullptr, 1)) {
-        uintptr_t v = __atomic_load_n((uintptr_t *)once, __ATOMIC_ACQUIRE);
+        void *raw_v = nullptr;
+        if (__builtin_expect(!tt_peek_ptr(once, &raw_v), 0))
+            return ST_ACCESS_VIOLATION;
+        uintptr_t v = (uintptr_t)raw_v;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__builtin_expect((v & 3) == 2, 1)) {
-            if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
+            if (ctx && __builtin_expect(!tt_poke(ctx, (void *)(v & ~(uintptr_t)3)), 0))
+                return ST_ACCESS_VIOLATION;
             return ST_SUCCESS;
         }
     }
@@ -121,9 +131,13 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlFlsAlloc(void *callback, ULONG *index)
 {
     KeepLastError keep;
     if (!index) return ST_INVALID_PARAMETER;
+    if (!tt_mem_writable_ms(index, sizeof(*index))) return ST_ACCESS_VIOLATION;
     DWORD i = tt_sync_fls_alloc(callback);
     if (i == 0xFFFFFFFF) return ST_NO_MEMORY;
-    *index = i;
+    if (!tt_poke(index, (ULONG)i)) {
+        tt_sync_fls_free(i);
+        return ST_ACCESS_VIOLATION;
+    }
     return ST_SUCCESS;
 }
 static WINAPI TT_NOSP NTSTATUS tt_RtlFlsFree(ULONG index)
@@ -138,7 +152,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlFlsGetValue(ULONG index, void **value)
     tt_set_last_error(0);
     void *v = tt_sync_fls_get(index);
     if (!v && tt_get_last_error()) return ST_INVALID_PARAMETER;
-    *value = v;
+    if (!tt_poke(value, v)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI TT_NOSP NTSTATUS tt_RtlFlsSetValue(ULONG index, void *value)
@@ -299,35 +313,62 @@ static WINAPI __attribute__((noinline, cold)) void ms_futex_wake_all(uint32_t *w
 {
     syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
 }
+#if !TT_64
 /* i386: Windows aligns a barrier to 4 only, so state may straddle a cache line, where lock cmpxchg8b is a split
  * lock (SIGBUS under split_lock_detect=fatal) and a 64-bit load tears. Such a barrier claims its slot under a lock;
  * the phase stays a 32-bit futex word, updated atomically, in both layouts. */
 static uint32_t unaligned_barrier_lock;
+static inline __attribute__((always_inline)) int barrier_cas_u32(uint32_t *p, uint32_t *exp, uint32_t des)
+{
+    unsigned char eq;
+    __asm__ goto(
+        "1: lock cmpxchgl %3, (%2)\n\t"
+        "sete %1\n"
+        ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+        : "+a"(*exp), "=qm"(eq) : "r"(p), "r"(des) : "memory", "cc" : fault);
+    return eq ? 1 : 0;
+fault:
+    return -1;
+}
 static WINAPI __attribute__((noinline, cold)) BOOL barrier_claim_locked(BARRIER *b, uint32_t total, uint32_t *mine)
 {
     uint32_t *phase = (uint32_t *)&b->state, *left = phase + 1;
-    /* Probe first and last bytes of b->state writable (atomic no-op OR) outside tt_nosuspend + unaligned_barrier_lock
-     * so RO/NOACCESS/PAGE_GUARD raises the exact guest SEH fault (incl. STATUS_GUARD_PAGE_VIOLATION) without wedging. */
-    __atomic_fetch_or((uint8_t *)&b->state, 0, __ATOMIC_RELAXED);
-    __atomic_fetch_or((uint8_t *)&b->state + sizeof(b->state) - 1, 0, __ATOMIC_RELAXED);
-    tt_nosuspend_enter();
-    while (__atomic_exchange_n(&unaligned_barrier_lock, 1u, __ATOMIC_ACQUIRE))
-        while (__atomic_load_n(&unaligned_barrier_lock, __ATOMIC_RELAXED)) __builtin_ia32_pause();
-    uint32_t l = __atomic_load_n(left, __ATOMIC_RELAXED), p = __atomic_load_n(phase, __ATOMIC_RELAXED);
-    BOOL last = l == 1;
-    if (last) {
-        __atomic_store_n(left, total, __ATOMIC_RELAXED);
-        /* (waiters only set PHASE_SLEEPER meanwhile) */
-        while (!__atomic_compare_exchange_n(phase, &p, (p & ~PHASE_SLEEPER) + PHASE_STEP, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
-    } else {
-        __atomic_store_n(left, l - 1, __ATOMIC_RELAXED);
-        *mine = p & ~PHASE_SLEEPER;
+    for (;;) {
+        /* Probe first and last bytes of b->state writable (atomic no-op OR) outside tt_nosuspend + unaligned_barrier_lock
+         * so RO/NOACCESS/PAGE_GUARD raises the exact guest SEH fault (incl. STATUS_GUARD_PAGE_VIOLATION) without wedging. */
+        __atomic_fetch_or((uint8_t *)&b->state, 0, __ATOMIC_RELAXED);
+        __atomic_fetch_or((uint8_t *)&b->state + sizeof(b->state) - 1, 0, __ATOMIC_RELAXED);
+        tt_nosuspend_enter();
+        while (__atomic_exchange_n(&unaligned_barrier_lock, 1u, __ATOMIC_ACQUIRE))
+            while (__atomic_load_n(&unaligned_barrier_lock, __ATOMIC_RELAXED)) __builtin_ia32_pause();
+        uint32_t l = 0, p = 0;
+        bool ok = tt_peek_u32(left, &l) && tt_peek_u32(phase, &p);
+        BOOL last = FALSE;
+        if (ok) {
+            last = l == 1;
+            if (last) {
+                ok = tt_poke(left, total);
+                if (ok) {
+                    /* (waiters only set PHASE_SLEEPER meanwhile) */
+                    for (;;) {
+                        int r = barrier_cas_u32(phase, &p, (p & ~PHASE_SLEEPER) + PHASE_STEP);
+                        if (r == 1) break;
+                        if (r < 0) { (void)tt_poke(left, 1u); ok = false; break; }
+                    }
+                }
+            } else {
+                ok = tt_poke(left, l - 1);
+                if (ok) *mine = p & ~PHASE_SLEEPER;
+            }
+        }
+        __atomic_store_n(&unaligned_barrier_lock, 0u, __ATOMIC_RELEASE);
+        tt_nosuspend_leave();
+        if (!ok) continue;
+        if (last && (p & PHASE_SLEEPER)) ms_futex_wake_all(phase);
+        return last;
     }
-    __atomic_store_n(&unaligned_barrier_lock, 0u, __ATOMIC_RELEASE);
-    tt_nosuspend_leave();
-    if (last && (p & PHASE_SLEEPER)) ms_futex_wake_all(phase);
-    return last;
 }
+#endif
 /* Probe a page-straddling BARRIER before incrementing b->inside so a PAGE_GUARD / RO / NOACCESS fault
  * unwound via VEH never leaks b->inside and deadlocks RtlDeleteBarrier. */
 static WINAPI __attribute__((noinline, cold)) void barrier_probe_straddle(BARRIER *b)
@@ -348,8 +389,11 @@ static WINAPI TT_AI BOOL barrier_enter(BARRIER *b, DWORD flags)
     uint32_t total = (uint32_t)b->total;
     uint32_t mine = 0;
     BOOL last = FALSE;
-    if (sizeof(void *) == 4 && __builtin_expect((uintptr_t)b & 7, 0)) last = barrier_claim_locked(b, total, &mine);
-    else {
+#if !TT_64
+    if (__builtin_expect((uintptr_t)b & 7, 0)) last = barrier_claim_locked(b, total, &mine);
+    else
+#endif
+    {
         uint64_t cur = __atomic_load_n(&b->state, __ATOMIC_ACQUIRE);
         /* Atomically claim a slot in the current phase, or advance that exact phase and reload left = total. */
         for (;;) {

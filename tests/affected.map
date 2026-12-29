@@ -21598,3 +21598,8 @@ src/p4_com_classes.cpp                ^test_h35_p0_p4com_mfs_1440\b
 src/wic_codecs.cpp                    ^test_h35_p0_p4com_mfs_1440\b
 src/mfsinks.cpp                       ^test_h35_p0_p4com_mfs_1440\b
 tests/test_h35_p0_p4com_mfs_1440.c    ^test_h35_p0_p4com_mfs_1440\b
+# test_h41_p1_rtl_xml_mshe_1440: Bug Hunt 41 P1 (H41-SYS-03 rtl_sync, H41-UIC-02 xmllite, H41-UIC-05 mshtml_events)
+src/rtl_sync.cpp                      ^test_h41_p1_rtl_xml_mshe_1440\b
+src/xmllite.cpp                       ^test_h41_p1_rtl_xml_mshe_1440\b
+src/mshtml_events.cpp                 ^test_h41_p1_rtl_xml_mshe_1440\b
+tests/test_h41_p1_rtl_xml_mshe_1440.c ^test_h41_p1_rtl_xml_mshe_1440\b

@@ -24,6 +24,7 @@
 #include "util/try_shared.h"
 #include "util/com_slots.h"
 #include "util/unwind_undo.h"
+#include "util/box_vec.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
 
@@ -565,6 +566,24 @@ static inline void release_xl(tt::IUnknown *p)
     if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); }
 }
 
+template <class C>
+static inline bool try_hash_grow_xl(const C &c, size_t add = 1u)
+{
+    size_t need = 0, next_sz = 0;
+    if (!tt::checked_mul(add, sizeof(typename C::value_type) + 64u, &need) ||
+        !tt::checked_add(c.size(), add, &next_sz))
+        return false;
+    size_t bc = c.bucket_count();
+    if (next_sz >= bc) {
+        size_t base = bc > (size_t)16u ? bc : (size_t)16u;
+        size_t rb = 0;
+        if (!tt::checked_mul(base, (size_t)3u * sizeof(void *), &rb) ||
+            !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 class XmlReaderInputObj final : public tt::Com<XmlReaderInputObj, tt::IUnknown> {
     static pthread_mutex_t &live_lock()
     {
@@ -586,8 +605,8 @@ class XmlReaderInputObj final : public tt::Com<XmlReaderInputObj, tt::IUnknown> 
     std::u16string enc_name_;
     std::u16string base_uri_;
 public:
-    XmlReaderInputObj(UINT cp, const std::u16string &enc, BOOL hint, const std::u16string &base)
-        : codepage_(cp), hint_(hint), enc_name_(enc), base_uri_(base) {}
+    XmlReaderInputObj(UINT cp, std::u16string enc, BOOL hint, std::u16string base)
+        : codepage_(cp), hint_(hint), enc_name_(std::move(enc)), base_uri_(std::move(base)) {}
     void init(tt::IUnknown *input, IMalloc_xl *m)
     {
         addref_xl(input);
@@ -602,10 +621,13 @@ public:
         release_xl(malloc_);
     }
 
-    void publish()
+    bool publish()
     {
         tt::ScopedLock l(live_lock());
-        live_set().insert(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)));
+        auto &s = live_set();
+        if (!try_hash_grow_xl(s, 1u)) return false;
+        s.insert(static_cast<const void *>(static_cast<const tt::IUnknown *>(this)));
+        return true;
     }
     void unpublish()
     {
@@ -700,8 +722,8 @@ class XmlWriterOutputObj final : public tt::Com<XmlWriterOutputObj, tt::IUnknown
     std::u16string enc_name_;
     OutputIface output_iface_{ this };
 public:
-    XmlWriterOutputObj(UINT cp, const std::u16string &enc)
-        : codepage_(cp), enc_name_(enc) {}
+    XmlWriterOutputObj(UINT cp, std::u16string enc)
+        : codepage_(cp), enc_name_(std::move(enc)) {}
     void init(tt::IUnknown *output, IMalloc_xl *m)
     {
         addref_xl(output);
@@ -716,12 +738,14 @@ public:
         release_xl(malloc_);
     }
 
-    void publish()
+    bool publish()
     {
         tt::ScopedLock l(live_lock());
         auto &m = live_map();
+        if (!try_hash_grow_xl(m, 2u)) return false;
         m[static_cast<const void *>(static_cast<const tt::IUnknown *>(this))] = this;
         m[static_cast<const void *>(static_cast<const tt::IUnknown *>(&output_iface_))] = this;
+        return true;
     }
     void unpublish()
     {
@@ -1178,8 +1202,10 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
 
     HRESULT decode_entity(std::u16string &out)
     {
-        /* Assumes '&' already consumed */
-        std::u16string ent;
+        /* Assumes '&' already consumed; box entity name across streaming Read AppCalls. */
+        tt::Box<std::u16string> ent_box;
+        if (!ent_box) return E_OUTOFMEMORY_;
+        std::u16string &ent = *ent_box;
         bool found_semi = false;
         while (has_more()) {
             char16_t c = peek();
@@ -1899,6 +1925,11 @@ public:
         node_line_ = line_;
         node_col_ = col_;
 
+        /* Box parse scratch strings/Attr across streaming ISequentialStream::Read AppCalls. */
+        struct ReadScratch { std::u16string s1; Attr attr; };
+        tt::Box<ReadScratch> sc;
+        if (!sc) return fail_with(E_OUTOFMEMORY_);
+
         if (peek() == '<') {
             if (match_lit(u"<!--")) {
                 advance_n(4);
@@ -1913,14 +1944,14 @@ public:
                     set_nt(node_type_);
                     return S_OK;
                 }
-                std::u16string text(bdata() + pos_, end - pos_);
-                if (text.find(u"--") != std::u16string::npos || (!text.empty() && text.back() == '-')) {
+                sc->s1.assign(bdata() + pos_, end - pos_);
+                if (sc->s1.find(u"--") != std::u16string::npos || (!sc->s1.empty() && sc->s1.back() == '-')) {
                     set_nt(XMLNODE_None);
                     return fail_with(WC_E_COMMENT_);
                 }
                 advance_n(end - pos_ + 3);
                 node_type_ = XMLNODE_Comment;
-                cur_value_ = std::move(text);
+                cur_value_ = std::move(sc->s1);
                 set_nt(node_type_);
                 return S_OK;
             }
@@ -1953,34 +1984,37 @@ public:
                 skip_ws();
                 node_line_ = line_;
                 node_col_ = col_;
-                std::u16string name;
+                std::u16string &name = sc->s1;
                 HRESULT hr = read_name(name);
                 if (FAILED(hr)) return fail_or_pending(hr);
                 skip_ws();
                 /* Parse optional PUBLIC "pub" "sys" or SYSTEM "sys" as DTD attributes */
                 if (match_lit(u"PUBLIC") && is_xml_ws(peek(6))) {
-                    Attr pub_a; pub_a.line = line_; pub_a.col = col_;
-                    pub_a.qname = u"PUBLIC"; pub_a.local = u"PUBLIC";
+                    sc->attr = Attr();
+                    sc->attr.line = line_; sc->attr.col = col_;
+                    sc->attr.qname = u"PUBLIC"; sc->attr.local = u"PUBLIC";
                     advance_n(6);
                     skip_ws();
-                    hr = read_quoted_literal(pub_a.value);
+                    hr = read_quoted_literal(sc->attr.value);
                     if (FAILED(hr)) return fail_or_pending(hr);
-                    attrs_.push_back(std::move(pub_a));
+                    attrs_.push_back(std::move(sc->attr));
                     skip_ws();
-                    Attr sys_a; sys_a.line = line_; sys_a.col = col_;
-                    sys_a.qname = u"SYSTEM"; sys_a.local = u"SYSTEM";
-                    hr = read_quoted_literal(sys_a.value);
+                    sc->attr = Attr();
+                    sc->attr.line = line_; sc->attr.col = col_;
+                    sc->attr.qname = u"SYSTEM"; sc->attr.local = u"SYSTEM";
+                    hr = read_quoted_literal(sc->attr.value);
                     if (FAILED(hr)) return fail_or_pending(hr);
-                    attrs_.push_back(std::move(sys_a));
+                    attrs_.push_back(std::move(sc->attr));
                     skip_ws();
                 } else if (match_lit(u"SYSTEM") && is_xml_ws(peek(6))) {
-                    Attr sys_a; sys_a.line = line_; sys_a.col = col_;
-                    sys_a.qname = u"SYSTEM"; sys_a.local = u"SYSTEM";
+                    sc->attr = Attr();
+                    sc->attr.line = line_; sc->attr.col = col_;
+                    sc->attr.qname = u"SYSTEM"; sc->attr.local = u"SYSTEM";
                     advance_n(6);
                     skip_ws();
-                    hr = read_quoted_literal(sys_a.value);
+                    hr = read_quoted_literal(sc->attr.value);
                     if (FAILED(hr)) return fail_or_pending(hr);
-                    attrs_.push_back(std::move(sys_a));
+                    attrs_.push_back(std::move(sc->attr));
                     skip_ws();
                 }
                 /* Scan optional internal subset [...] until closing '>' */
@@ -2013,12 +2047,12 @@ public:
                 node_col_ = col_;
                 if (has_more() && bdata()[pos_] == u':') { set_nt(XMLNODE_None); return fail_with(WC_E_PI_); }
                 if (FAILED(stream_err_)) return fail_or_pending(stream_err_);
-                std::u16string target;
+                std::u16string &target = sc->s1;
                 HRESULT hr = read_name(target);
                 if (FAILED(hr)) return fail_or_pending(FAILED(stream_err_) ? stream_err_ : WC_E_PI_);
                 if (target.find(u':') != std::u16string::npos) { set_nt(XMLNODE_None); return fail_with(NC_E_NAMECOLON_); }
-                std::string low = u16_to_ascii_lower(target);
-                if (low == "xml") {
+                bool is_xml = (u16_to_ascii_lower(target) == "xml");
+                if (is_xml) {
                     if (target != u"xml") { set_nt(XMLNODE_None); return fail_with(WC_E_PI_); }
                     /* Parse pseudo-attributes of XML declaration */
                     bool closed_decl = false;
@@ -2028,18 +2062,18 @@ public:
                         if (match_lit(u"?>")) { advance_n(2); closed_decl = true; break; }
                         if (FAILED(stream_err_)) return fail_or_pending(stream_err_);
                         if (!had_ws) { set_nt(XMLNODE_None); return fail_with(WC_E_XMLDECL_); }
-                        Attr a;
-                        a.line = line_; a.col = col_;
-                        hr = read_name(a.qname);
+                        sc->attr = Attr();
+                        sc->attr.line = line_; sc->attr.col = col_;
+                        hr = read_name(sc->attr.qname);
                         if (FAILED(hr)) return fail_or_pending(hr);
-                        a.local = a.qname;
+                        sc->attr.local = sc->attr.qname;
                         skip_ws();
                         if (peek() != '=') return fail_or_pending(FAILED(stream_err_) ? stream_err_ : WC_E_EQUAL_);
                         next_ch();
                         skip_ws();
-                        hr = read_attr_value(a.value);
+                        hr = read_attr_value(sc->attr.value);
                         if (FAILED(hr)) return fail_or_pending(hr);
-                        attrs_.push_back(std::move(a));
+                        attrs_.push_back(std::move(sc->attr));
                     }
                     if (!closed_decl) return fail_or_pending(FAILED(stream_err_) ? stream_err_ : MX_E_INPUTEND_);
                     if (attrs_.empty() || attrs_[0].qname != u"version" || attrs_[0].value != u"1.0") {
@@ -2074,7 +2108,7 @@ public:
                 advance_n(2);
                 node_line_ = line_;
                 node_col_ = col_;
-                std::u16string qname;
+                std::u16string &qname = sc->s1;
                 HRESULT hr = read_qname(qname);
                 if (FAILED(hr)) return fail_or_pending(hr);
                 skip_ws();
@@ -2118,7 +2152,7 @@ public:
                 return fail_with(SC_E_MAXELEMENTDEPTH_);
             }
 
-            std::u16string qname;
+            std::u16string &qname = sc->s1;
             HRESULT hr = read_qname(qname);
             if (FAILED(hr)) return fail_or_pending(hr);
 
@@ -2133,24 +2167,24 @@ public:
                 if (!has_more()) return fail_or_pending(FAILED(stream_err_) ? stream_err_ : MX_E_INPUTEND_);
                 if (!had_ws) { set_nt(XMLNODE_None); return fail_with(WC_E_WHITESPACE_); }
 
-                Attr a;
-                a.line = line_; a.col = col_;
-                hr = read_qname(a.qname);
+                sc->attr = Attr();
+                sc->attr.line = line_; sc->attr.col = col_;
+                hr = read_qname(sc->attr.qname);
                 if (FAILED(hr)) return fail_or_pending(hr);
-                split_qname(a.qname, a.prefix, a.local);
+                split_qname(sc->attr.qname, sc->attr.prefix, sc->attr.local);
                 skip_ws();
                 if (peek() != '=') return fail_or_pending(FAILED(stream_err_) ? stream_err_ : WC_E_EQUAL_);
                 next_ch();
                 skip_ws();
-                hr = read_attr_value(a.value);
+                hr = read_attr_value(sc->attr.value);
                 if (FAILED(hr)) return fail_or_pending(hr);
 
-                if (a.qname == u"xmlns") {
-                    ns_stack_.push_back({ std::u16string(), a.value });
-                } else if (a.prefix == u"xmlns") {
-                    ns_stack_.push_back({ a.local, a.value });
+                if (sc->attr.qname == u"xmlns") {
+                    ns_stack_.push_back({ std::u16string(), sc->attr.value });
+                } else if (sc->attr.prefix == u"xmlns") {
+                    ns_stack_.push_back({ sc->attr.local, sc->attr.value });
                 }
-                attrs_.push_back(std::move(a));
+                attrs_.push_back(std::move(sc->attr));
             }
 
             /* Resolve namespaces on element and attributes, check duplicate attributes */
@@ -2206,7 +2240,7 @@ public:
         }
 
         /* Text or Whitespace node up to next '<' */
-        std::u16string text;
+        std::u16string &text = sc->s1;
         bool all_ws = true;
         while (has_more()) {
             const char16_t *d = bdata();
@@ -2267,15 +2301,13 @@ public:
 
     HRESULT WINAPI GetNodeType(UINT *node_type) override
     {
-        if (!node_type || !tt_mem_writable(node_type, sizeof(UINT))) return E_INVALIDARG_;
+        if (!node_type) return E_INVALIDARG_;
         if (read_state_ == XMLREADSTATE_Closed || read_state_ == XMLREADSTATE_EndOfFile || read_state_ == XMLREADSTATE_Error) {
             UINT nt = XMLNODE_None;
-            memcpy(node_type, &nt, sizeof nt);
-            return S_FALSE;
+            return tt_poke_copy(node_type, &nt, sizeof nt) ? S_FALSE : E_INVALIDARG_;
         }
         UINT nt = (attr_idx_ >= 0) ? XMLNODE_Attribute : node_type_;
-        memcpy(node_type, &nt, sizeof nt);
-        return S_OK;
+        return tt_poke_copy(node_type, &nt, sizeof nt) ? S_OK : E_INVALIDARG_;
     }
 
     HRESULT WINAPI MoveToFirstAttribute() override
@@ -2435,47 +2467,44 @@ public:
 
     HRESULT WINAPI GetLineNumber(UINT *lineNumber) override
     {
-        if (!lineNumber || !tt_mem_writable(lineNumber, sizeof(UINT))) return E_INVALIDARG_;
+        if (!lineNumber) return E_INVALIDARG_;
         if (read_state_ == XMLREADSTATE_Closed) {
-            UINT z = 0; memcpy(lineNumber, &z, sizeof z);
-            return S_FALSE;
+            UINT z = 0;
+            return tt_poke_copy(lineNumber, &z, sizeof z) ? S_FALSE : E_INVALIDARG_;
         }
         if (read_state_ == XMLREADSTATE_Initial) {
-            UINT z = 0; memcpy(lineNumber, &z, sizeof z);
-            return S_OK;
+            UINT z = 0;
+            return tt_poke_copy(lineNumber, &z, sizeof z) ? S_OK : E_INVALIDARG_;
         }
         UINT ln = (attr_idx_ >= 0) ? attrs_[(size_t)attr_idx_].line : node_line_;
-        memcpy(lineNumber, &ln, sizeof ln);
-        return S_OK;
+        return tt_poke_copy(lineNumber, &ln, sizeof ln) ? S_OK : E_INVALIDARG_;
     }
 
     HRESULT WINAPI GetLinePosition(UINT *linePosition) override
     {
-        if (!linePosition || !tt_mem_writable(linePosition, sizeof(UINT))) return E_INVALIDARG_;
+        if (!linePosition) return E_INVALIDARG_;
         if (read_state_ == XMLREADSTATE_Closed) {
-            UINT z = 0; memcpy(linePosition, &z, sizeof z);
-            return S_FALSE;
+            UINT z = 0;
+            return tt_poke_copy(linePosition, &z, sizeof z) ? S_FALSE : E_INVALIDARG_;
         }
         if (read_state_ == XMLREADSTATE_Initial) {
-            UINT z = 0; memcpy(linePosition, &z, sizeof z);
-            return S_OK;
+            UINT z = 0;
+            return tt_poke_copy(linePosition, &z, sizeof z) ? S_OK : E_INVALIDARG_;
         }
         UINT lp = (attr_idx_ >= 0) ? attrs_[(size_t)attr_idx_].col : node_col_;
-        memcpy(linePosition, &lp, sizeof lp);
-        return S_OK;
+        return tt_poke_copy(linePosition, &lp, sizeof lp) ? S_OK : E_INVALIDARG_;
     }
 
     HRESULT WINAPI GetAttributeCount(UINT *attributeCount) override
     {
-        if (!attributeCount || !tt_mem_writable(attributeCount, sizeof(UINT))) return E_INVALIDARG_;
+        if (!attributeCount) return E_INVALIDARG_;
         UINT cnt = (UINT)attrs_.size();
-        memcpy(attributeCount, &cnt, sizeof cnt);
-        return S_OK;
+        return tt_poke_copy(attributeCount, &cnt, sizeof cnt) ? S_OK : E_INVALIDARG_;
     }
 
     HRESULT WINAPI GetDepth(UINT *depth) override
     {
-        if (!depth || !tt_mem_writable(depth, sizeof(UINT))) return E_INVALIDARG_;
+        if (!depth) return E_INVALIDARG_;
         UINT d = 0;
         if (read_state_ == XMLREADSTATE_Interactive && node_type_ != XMLNODE_None) {
             d = (UINT)elem_stack_.size();
@@ -2483,8 +2512,7 @@ public:
             else if (node_type_ == XMLNODE_EndElement) d++;
             if (attr_idx_ >= 0) d++;
         }
-        memcpy(depth, &d, sizeof d);
-        return S_OK;
+        return tt_poke_copy(depth, &d, sizeof d) ? S_OK : E_INVALIDARG_;
     }
 
     BOOL WINAPI IsEOF() override { return read_state_ == XMLREADSTATE_EndOfFile ? TRUE : FALSE; }
@@ -3989,11 +4017,9 @@ public:
 
 static WINAPI HRESULT tt_CreateXmlReader(const GUID *riid, void **ppvObject, IMalloc_xl *pMalloc)
 {
-    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
-    *ppvObject = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (!tt_probe_out_ptr(ppvObject)) return E_INVALIDARG_;
     GUID iid;
-    memcpy(&iid, riid, sizeof iid);
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG_;
     if (!guid_eq_xl(iid, IID_IXmlReader_) && !guid_eq_xl(iid, IID_IUnknown_xl))
         return E_NOINTERFACE;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;   /* after the interface */
@@ -4009,18 +4035,20 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingCodePage(tt::IUnknown *
                                                                   UINT nEncodingCodePage, BOOL fEncodingHint,
                                                                   const WCHAR *pwszBaseUri, tt::IUnknown **ppInput)
 {
-    if (!ppInput || !tt_mem_writable(ppInput, sizeof(tt::IUnknown *))) return E_INVALIDARG_;
-    *ppInput = nullptr;
+    if (!tt_probe_out_ptr(reinterpret_cast<void **>(ppInput))) return E_INVALIDARG_;
     if (!tt_probe_com_iface(pInputStream, 3, true)) return E_INVALIDARG_;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;
-    std::u16string base;
-    if (pwszBaseUri && !read_guest_wstr_xl(pwszBaseUri, base)) return E_INVALIDARG_;
-    XmlReaderInputObj *obj = new (std::nothrow) XmlReaderInputObj(nEncodingCodePage, std::u16string(), fEncodingHint, base);
+    XmlReaderInputObj *obj = nullptr;
+    {
+        std::u16string base;
+        if (pwszBaseUri && !read_guest_wstr_xl(pwszBaseUri, base)) return E_INVALIDARG_;
+        obj = new (std::nothrow) XmlReaderInputObj(nEncodingCodePage, std::u16string(), fEncodingHint, std::move(base));
+    }
     if (!obj) return E_OUTOFMEMORY_;
     tt::CallRefs refs;
     refs.hold(obj);
     obj->init(pInputStream, pMalloc);
-    obj->publish();
+    if (!obj->publish()) return E_OUTOFMEMORY_;
     tt::IUnknown *out_val = obj;
     if (!tt_poke_copy(ppInput, &out_val, sizeof out_val)) return E_INVALIDARG_;
     refs.give(obj);
@@ -4031,20 +4059,22 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingName(tt::IUnknown *pInp
                                                               const WCHAR *pwszEncodingName, BOOL fEncodingHint,
                                                               const WCHAR *pwszBaseUri, tt::IUnknown **ppInput)
 {
-    if (!ppInput || !tt_mem_writable(ppInput, sizeof(tt::IUnknown *))) return E_INVALIDARG_;
-    *ppInput = nullptr;
+    if (!tt_probe_out_ptr(reinterpret_cast<void **>(ppInput))) return E_INVALIDARG_;
     if (!tt_probe_com_iface(pInputStream, 3, true)) return E_INVALIDARG_;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;
-    std::u16string enc, base;
-    if (pwszEncodingName && !read_guest_wstr_xl(pwszEncodingName, enc)) return E_INVALIDARG_;
-    if (pwszBaseUri && !read_guest_wstr_xl(pwszBaseUri, base)) return E_INVALIDARG_;
-    UINT cp = enc.empty() ? 0 : encoding_name_to_codepage(enc);
-    XmlReaderInputObj *obj = new (std::nothrow) XmlReaderInputObj(cp, enc, fEncodingHint, base);
+    XmlReaderInputObj *obj = nullptr;
+    {
+        std::u16string enc, base;
+        if (pwszEncodingName && !read_guest_wstr_xl(pwszEncodingName, enc)) return E_INVALIDARG_;
+        if (pwszBaseUri && !read_guest_wstr_xl(pwszBaseUri, base)) return E_INVALIDARG_;
+        UINT cp = enc.empty() ? 0 : encoding_name_to_codepage(enc);
+        obj = new (std::nothrow) XmlReaderInputObj(cp, std::move(enc), fEncodingHint, std::move(base));
+    }
     if (!obj) return E_OUTOFMEMORY_;
     tt::CallRefs refs;
     refs.hold(obj);
     obj->init(pInputStream, pMalloc);
-    obj->publish();
+    if (!obj->publish()) return E_OUTOFMEMORY_;
     tt::IUnknown *out_val = obj;
     if (!tt_poke_copy(ppInput, &out_val, sizeof out_val)) return E_INVALIDARG_;
     refs.give(obj);
@@ -4053,11 +4083,9 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingName(tt::IUnknown *pInp
 
 static WINAPI HRESULT tt_CreateXmlWriter(const GUID *riid, void **ppvObject, IMalloc_xl *pMalloc)
 {
-    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
-    *ppvObject = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (!tt_probe_out_ptr(ppvObject)) return E_INVALIDARG_;
     GUID iid;
-    memcpy(&iid, riid, sizeof iid);
+    if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG_;
     if (!guid_eq_xl(iid, IID_IXmlWriter_) && !guid_eq_xl(iid, IID_IXmlWriterLite_) && !guid_eq_xl(iid, IID_IUnknown_xl))
         return E_NOINTERFACE;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;   /* after the interface */
@@ -4072,8 +4100,7 @@ static WINAPI HRESULT tt_CreateXmlWriter(const GUID *riid, void **ppvObject, IMa
 static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingCodePage(tt::IUnknown *pOutputStream, IMalloc_xl *pMalloc,
                                                                    UINT nEncodingCodePage, tt::IUnknown **ppOutput)
 {
-    if (!ppOutput || !tt_mem_writable(ppOutput, sizeof(tt::IUnknown *))) return E_INVALIDARG_;
-    *ppOutput = nullptr;
+    if (!tt_probe_out_ptr(reinterpret_cast<void **>(ppOutput))) return E_INVALIDARG_;
     if (!tt_probe_com_iface(pOutputStream, 3, true)) return E_INVALIDARG_;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;
     UINT cp = nEncodingCodePage ? nEncodingCodePage : 65001;
@@ -4082,7 +4109,7 @@ static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingCodePage(tt::IUnknown 
     tt::CallRefs refs;
     refs.hold(obj);
     obj->init(pOutputStream, pMalloc);
-    obj->publish();
+    if (!obj->publish()) return E_OUTOFMEMORY_;
     tt::IUnknown *out_val = obj;
     if (!tt_poke_copy(ppOutput, &out_val, sizeof out_val)) return E_INVALIDARG_;
     refs.give(obj);
@@ -4092,19 +4119,21 @@ static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingCodePage(tt::IUnknown 
 static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingName(tt::IUnknown *pOutputStream, IMalloc_xl *pMalloc,
                                                                const WCHAR *pwszEncodingName, tt::IUnknown **ppOutput)
 {
-    if (!ppOutput || !tt_mem_writable(ppOutput, sizeof(tt::IUnknown *))) return E_INVALIDARG_;
-    *ppOutput = nullptr;
+    if (!tt_probe_out_ptr(reinterpret_cast<void **>(ppOutput))) return E_INVALIDARG_;
     if (!tt_probe_com_iface(pOutputStream, 3, true)) return E_INVALIDARG_;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;
-    std::u16string enc;
-    if (pwszEncodingName && !read_guest_wstr_xl(pwszEncodingName, enc)) return E_INVALIDARG_;
-    UINT cp = enc.empty() ? 65001 : encoding_name_to_codepage(enc);
-    XmlWriterOutputObj *obj = new (std::nothrow) XmlWriterOutputObj(cp, enc.empty() ? u"UTF-8" : enc);
+    XmlWriterOutputObj *obj = nullptr;
+    {
+        std::u16string enc;
+        if (pwszEncodingName && !read_guest_wstr_xl(pwszEncodingName, enc)) return E_INVALIDARG_;
+        UINT cp = enc.empty() ? 65001 : encoding_name_to_codepage(enc);
+        obj = new (std::nothrow) XmlWriterOutputObj(cp, enc.empty() ? std::u16string(u"UTF-8") : std::move(enc));
+    }
     if (!obj) return E_OUTOFMEMORY_;
     tt::CallRefs refs;
     refs.hold(obj);
     obj->init(pOutputStream, pMalloc);
-    obj->publish();
+    if (!obj->publish()) return E_OUTOFMEMORY_;
     tt::IUnknown *out_val = obj;
     if (!tt_poke_copy(ppOutput, &out_val, sizeof out_val)) return E_INVALIDARG_;
     refs.give(obj);
