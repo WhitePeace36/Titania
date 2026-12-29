@@ -289,38 +289,107 @@ void tt_mf_xy(gdi_dc *dc, int o, int x, int y)
     end(m, s);
     if (o == O_LINETO || o == O_MOVETO) grow(dc, x, y);
 }
+/* EMF shape boxes (Rectangle, Ellipse, RoundRect, Arc, Chord, Pie, ArcTo):
+ * In GM_COMPATIBLE (1), Win11 skips empty boxes (l == r || t == b), sorts corners into
+ * device-order (left <= right, top <= bottom), and stores inclusive lower-right corners by
+ * stepping inward one device pixel in logical units (Q66 / sweep121). */
+static bool emf_box_prep(gdi_dc *dc, int *l, int *t, int *r, int *b, RECT *dev_bounds)
+{
+    G32(LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
+    if (dc->s.graphics == 1) {
+        if (*l == *r || *t == *b) return false;
+        POINT dp[2] = { { *l, *t }, { *r, *b } };
+        LPtoDP_((HDC)dc->handle, dp, 2);
+        G32(DPtoLP, BOOL (WINAPI *)(HDC, POINT *, int));
+        POINT u[2] = { { 0, 0 }, { 1, 1 } };
+        DPtoLP_((HDC)dc->handle, u, 2);
+        uint32_t dx = (uint32_t)u[1].x - (uint32_t)u[0].x;
+        uint32_t dy = (uint32_t)u[1].y - (uint32_t)u[0].y;
+        if (dp[0].x > dp[1].x || (dp[0].x == dp[1].x && ((int)dx < 0 ? *l < *r : *l > *r))) {
+            std::swap(*l, *r);
+            std::swap(dp[0].x, dp[1].x);
+        }
+        if (dp[0].y > dp[1].y || (dp[0].y == dp[1].y && ((int)dy < 0 ? *t < *b : *t > *b))) {
+            std::swap(*t, *b);
+            std::swap(dp[0].y, dp[1].y);
+        }
+        *r = (int)((uint32_t)*r - dx);
+        *b = (int)((uint32_t)*b - dy);
+        *dev_bounds = { dp[0].x, dp[0].y,
+                        dp[1].x > dp[0].x ? dp[1].x - 1 : dp[0].x,
+                        dp[1].y > dp[0].y ? dp[1].y - 1 : dp[0].y };
+        return true;
+    }
+    POINT dp[4] = { { *l, *t }, { *r, *t }, { *r, *b }, { *l, *b } };
+    LPtoDP_((HDC)dc->handle, dp, 4);
+    LONG x0 = dp[0].x, x1 = dp[0].x, y0 = dp[0].y, y1 = dp[0].y;
+    for (int i = 1; i < 4; i++) {
+        if (dp[i].x < x0) x0 = dp[i].x;
+        if (dp[i].x > x1) x1 = dp[i].x;
+        if (dp[i].y < y0) y0 = dp[i].y;
+        if (dp[i].y > y1) y1 = dp[i].y;
+    }
+    *dev_bounds = { x0, y0, x1, y1 };
+    return true;
+}
+static void grow_dev_rect(gdi_dc *dc, const RECT &rc)
+{
+    if (dc->path.open || rc.right < rc.left || rc.bottom < rc.top) return;
+    RECT &b = dc->mf->bounds;
+    if (rc.left < b.left) b.left = rc.left;
+    if (rc.top < b.top) b.top = rc.top;
+    if (rc.right > b.right) b.right = rc.right;
+    if (rc.bottom > b.bottom) b.bottom = rc.bottom;
+}
 void tt_mf_rect(gdi_dc *dc, int o, int l, int t, int r, int b)
 {
     gdi_mf *m = dc->mf; size_t s;
+    if (m->emf && (o == O_RECTANGLE || o == O_ELLIPSE)) {
+        RECT db;
+        if (!emf_box_prep(dc, &l, &t, &r, &b, &db)) return;
+        begin(m, emr_type[o], 0, &s);
+        put32(m->d, (uint32_t)l); put32(m->d, (uint32_t)t); put32(m->d, (uint32_t)r); put32(m->d, (uint32_t)b);
+        end(m, s);
+        grow_dev_rect(dc, db);
+        return;
+    }
     begin(m, emr_type[o], wmf_fn[o], &s);
     if (m->emf) {
-        int adj = (dc->s.graphics == 1 && (o == O_RECTANGLE || o == O_ELLIPSE)) ? 1 : 0;
-        put32(m->d, (uint32_t)l); put32(m->d, (uint32_t)t); put32(m->d, (uint32_t)(r - adj)); put32(m->d, (uint32_t)(b - adj));
+        put32(m->d, (uint32_t)l); put32(m->d, (uint32_t)t); put32(m->d, (uint32_t)r); put32(m->d, (uint32_t)b);
     } else { put16(m->d, b); put16(m->d, r); put16(m->d, t); put16(m->d, l); }
     end(m, s);
-    if (o == O_RECTANGLE || o == O_ELLIPSE) { grow(dc, l, t); grow(dc, r - 1, b - 1); }
 }
 void tt_mf_roundrect(gdi_dc *dc, int l, int t, int r, int b, int w, int h)
 {
     gdi_mf *m = dc->mf; size_t s;
     if (m->emf) {
-        int adj = dc->s.graphics == 1 ? 1 : 0;
+        RECT db;
+        if (!emf_box_prep(dc, &l, &t, &r, &b, &db)) return;
         begin(m, 44, 0, &s);
-        for (int v : { l, t, r - adj, b - adj, w, h }) put32(m->d, (uint32_t)v);
-    } else { begin(m, 0, 0x061C, &s); for (int v : { h, w, b, r, t, l }) put16(m->d, v); }
+        for (int v : { l, t, r, b, w, h }) put32(m->d, (uint32_t)v);
+        end(m, s);
+        grow_dev_rect(dc, db);
+        return;
+    }
+    begin(m, 0, 0x061C, &s);
+    for (int v : { h, w, b, r, t, l }) put16(m->d, v);
     end(m, s);
-    grow(dc, l, t); grow(dc, r - 1, b - 1);
 }
 void tt_mf_arc(gdi_dc *dc, int o, int l, int t, int r, int b, int xs, int ys, int xe, int ye)
 {
     gdi_mf *m = dc->mf; size_t s;
-    begin(m, emr_type[o], wmf_fn[o], &s);
     if (m->emf) {
-        int adj = dc->s.graphics == 1 ? 1 : 0;
-        for (int v : { l, t, r - adj, b - adj, xs, ys, xe, ye }) put32(m->d, (uint32_t)v);
-    } else for (int v : { ye, xe, ys, xs, b, r, t, l }) put16(m->d, v);
+        RECT db;
+        if (!emf_box_prep(dc, &l, &t, &r, &b, &db)) return;
+        begin(m, emr_type[o], 0, &s);
+        for (int v : { l, t, r, b, xs, ys, xe, ye }) put32(m->d, (uint32_t)v);
+        end(m, s);
+        grow_dev_rect(dc, db);
+        return;
+    }
+    begin(m, 0, wmf_fn[o], &s);
+    for (int v : { ye, xe, ys, xs, b, r, t, l }) put16(m->d, v);
     end(m, s);
-    grow(dc, l, t); grow(dc, r - 1, b - 1);
 }
 static bool fits16(const POINT *p, int n)
 {
@@ -439,11 +508,12 @@ void tt_mf_arcto(gdi_dc *dc, int l, int t, int r, int b, int xs, int ys, int xe,
 {
     gdi_mf *m = dc->mf; size_t s;
     if (!m || !m->emf) return;
-    int adj = dc->s.graphics == 1 ? 1 : 0;
+    RECT db;
+    if (!emf_box_prep(dc, &l, &t, &r, &b, &db)) return;
     begin(m, 55 /* EMR_ARCTO */, 0, &s);
-    for (int v : { l, t, r - adj, b - adj, xs, ys, xe, ye }) put32(m->d, (uint32_t)v);
+    for (int v : { l, t, r, b, xs, ys, xe, ye }) put32(m->d, (uint32_t)v);
     end(m, s);
-    grow(dc, l, t); grow(dc, r - 1, b - 1);
+    grow_dev_rect(dc, db);
 }
 void tt_mf_floodfill(gdi_dc *dc, int x, int y, COLORREF c, UINT type)
 {
@@ -563,28 +633,30 @@ void tt_mf_patblt(gdi_dc *dc, int x, int y, int w, int h, DWORD rop)
 {
     gdi_mf *m = dc->mf; size_t s;
     if (m->emf) {   /* EMR_BITBLT without a source */
+        G32(LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
+        POINT pts[2] = { { x, y }, { (LONG)((uint32_t)x + (uint32_t)w), (LONG)((uint32_t)y + (uint32_t)h) } };
+        LPtoDP_((HDC)dc->handle, pts, 2);
+        LONG x0 = std::min(pts[0].x, pts[1].x), xhi = std::max(pts[0].x, pts[1].x);
+        LONG y0 = std::min(pts[0].y, pts[1].y), yhi = std::max(pts[0].y, pts[1].y);
+        bool nonempty = (xhi > x0 && yhi > y0);
         begin(m, 76, 0, &s);
-        for (int v : { x, y, x + w - 1, y + h - 1 }) put32(m->d, (uint32_t)v);
+        if (nonempty) {
+            put32(m->d, (uint32_t)x0); put32(m->d, (uint32_t)y0);
+            put32(m->d, (uint32_t)(xhi - 1)); put32(m->d, (uint32_t)(yhi - 1));
+        } else {
+            put32(m->d, 0); put32(m->d, 0); put32(m->d, (uint32_t)-1); put32(m->d, (uint32_t)-1);
+        }
         for (int v : { x, y, w, h }) put32(m->d, (uint32_t)v);
         put32(m->d, rop);
         for (int i = 0; i < 2; i++) put32(m->d, 0);   /* xSrc, ySrc */
         float xf[6] = { 1, 0, 0, 1, 0, 0 }; const uint8_t *q = (const uint8_t *)xf; m->d.insert(m->d.end(), q, q + 24);
         for (int i = 0; i < 6; i++) put32(m->d, 0);   /* crBkColorSrc, iUsageSrc, offBmiSrc, cbBmiSrc, offBitsSrc, cbBitsSrc */
-    } else { begin(m, 0, 0x061D, &s); put32(m->d, rop); put16(m->d, h); put16(m->d, w); put16(m->d, y); put16(m->d, x); }
-    end(m, s);
-    if (m->emf && !dc->path.open) {
-        G32(LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
-        POINT pts[2] = { { x, y }, { x + w, y + h } };
-        LPtoDP_((HDC)dc->handle, pts, 2);
-        LONG x0 = std::min(pts[0].x, pts[1].x), x1 = std::max(pts[0].x, pts[1].x) - 1;
-        LONG y0 = std::min(pts[0].y, pts[1].y), y1 = std::max(pts[0].y, pts[1].y) - 1;
-        if (x1 >= x0 && y1 >= y0) {
-            RECT &b = m->bounds;
-            if (x0 < b.left) b.left = x0;
-            if (y0 < b.top) b.top = y0;
-            if (x1 > b.right) b.right = x1;
-            if (y1 > b.bottom) b.bottom = y1;
-        }
+        end(m, s);
+        if (nonempty) grow_dev_rect(dc, { x0, y0, xhi - 1, yhi - 1 });
+    } else {
+        begin(m, 0, 0x061D, &s);
+        put32(m->d, rop); put16(m->d, h); put16(m->d, w); put16(m->d, y); put16(m->d, x);
+        end(m, s);
     }
 }
 /* a DIB drawn into the rectangle: META_STRETCHDIB / EMR_STRETCHDIBITS */
@@ -1808,6 +1880,7 @@ struct gdi_fns {
     F(SetArcDirection, int (WINAPI *)(HDC, int)); F(GetDeviceCaps, int (WINAPI *)(HDC, int));
     F(ExtCreateRegion, HGDIOBJ (WINAPI *)(const XFORM_ *, DWORD, const void *)); F(ExtSelectClipRgn, int (WINAPI *)(HDC, HGDIOBJ, int));
     F(CreateDIBPatternBrushPt, HGDIOBJ (WINAPI *)(const void *, UINT)); F(GetGraphicsMode, int (WINAPI *)(HDC));
+    F(DPtoLP, BOOL (WINAPI *)(HDC, POINT *, int));
 #undef F
 };
 const gdi_fns &fns() { static const gdi_fns f; return f; }
@@ -2256,8 +2329,26 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
     case 13: g.SetBrushOrgEx(h, L(0), L(1), nullptr); break;
     case 27: g.MoveToEx(h, L(0), L(1), nullptr); break;
     case 54: g.LineTo(h, L(0), L(1)); break;
-    case 43: { int a = g.GetGraphicsMode(h) == 1 ? 1 : 0; g.Rectangle(h, L(0), L(1), L(2) + a, L(3) + a); break; }
-    case 42: { int a = g.GetGraphicsMode(h) == 1 ? 1 : 0; g.Ellipse(h, L(0), L(1), L(2) + a, L(3) + a); break; }
+    case 42: case 43: case 44: case 45: case 46: case 47: {
+        uint32_t ax = 0, ay = 0;
+        if (g.GetGraphicsMode(h) == 1) {
+            POINT u[2] = { { 0, 0 }, { 1, 1 } };
+            if (g.DPtoLP(h, u, 2)) {
+                ax = (uint32_t)u[1].x - (uint32_t)u[0].x;
+                ay = (uint32_t)u[1].y - (uint32_t)u[0].y;
+            } else {
+                ax = ay = 1;
+            }
+        }
+        int r = (int)((uint32_t)L(2) + ax), b = (int)((uint32_t)L(3) + ay);
+        if (type == 43) g.Rectangle(h, L(0), L(1), r, b);
+        else if (type == 42) g.Ellipse(h, L(0), L(1), r, b);
+        else if (type == 44) g.RoundRect(h, L(0), L(1), r, b, L(4), L(5));
+        else if (type == 45) g.Arc(h, L(0), L(1), r, b, L(4), L(5), L(6), L(7));
+        else if (type == 46) g.Chord(h, L(0), L(1), r, b, L(4), L(5), L(6), L(7));
+        else g.Pie(h, L(0), L(1), r, b, L(4), L(5), L(6), L(7));
+        break;
+    }
     case 30: g.IntersectClipRect(h, L(0), L(1), L(2), L(3)); break;
     case 29: g.ExcludeClipRect(h, L(0), L(1), L(2), L(3)); break;
     case 75: {   /* EMR_EXTSELECTCLIPRGN: cbRgnData, iMode, RGNDATA */
@@ -2270,10 +2361,6 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         if (rgn) { g.ExtSelectClipRgn(h, rgn, mode); g.DeleteObject(rgn); }
         break;
     }
-    case 44: { int a = g.GetGraphicsMode(h) == 1 ? 1 : 0; g.RoundRect(h, L(0), L(1), L(2) + a, L(3) + a, L(4), L(5)); break; }
-    case 45: { int a = g.GetGraphicsMode(h) == 1 ? 1 : 0; g.Arc(h, L(0), L(1), L(2) + a, L(3) + a, L(4), L(5), L(6), L(7)); break; }
-    case 46: { int a = g.GetGraphicsMode(h) == 1 ? 1 : 0; g.Chord(h, L(0), L(1), L(2) + a, L(3) + a, L(4), L(5), L(6), L(7)); break; }
-    case 47: { int a = g.GetGraphicsMode(h) == 1 ? 1 : 0; g.Pie(h, L(0), L(1), L(2) + a, L(3) + a, L(4), L(5), L(6), L(7)); break; }
     case 15: g.SetPixel(h, L(0), L(1), (COLORREF)L(2)); break;
     case 118: {   /* EMR_GRADIENTFILL: rclBounds, nVer, nTri, ulMode, the vertices, the indexes */
         uint32_t nv = (uint32_t)L(4), nt = (uint32_t)L(5), mode = (uint32_t)L(6);

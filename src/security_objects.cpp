@@ -1172,12 +1172,18 @@ static std::vector<BYTE> key_sd_of(const std::vector<std::vector<BYTE>> &chain, 
 static std::vector<BYTE> key_sd_handle(HANDLE k, DWORD what, DWORD *err, bool sacl_by_priv)
 {
     *err = 0;
+    DWORD need = tt_sec_info_rights(sacl_by_priv ? (what & ~8u) : what, false);
     std::vector<std::vector<BYTE>> chain; std::vector<char> dyn; int kind = 0;
-    if (!tt_key_sd_chain(k, &chain, &dyn, &kind)) { *err = ERROR_INVALID_HANDLE; return {}; }
+    if (!tt_key_sd_chain(k, &chain, &dyn, &kind)) {
+        DWORD e = tt_key_need(k, need);
+        if (e == 1018 /* ERROR_KEY_DELETED */ && sacl_by_priv && (what & 8) && !priv_enabled(8 /* SeSecurityPrivilege */))
+            e = ERROR_PRIVILEGE_NOT_HELD;
+        *err = e ? e : ERROR_INVALID_HANDLE;
+        return {};
+    }
     if (sacl_by_priv && (what & 8) && !priv_enabled(8 /* SeSecurityPrivilege */)) {
         *err = ERROR_PRIVILEGE_NOT_HELD; return {};
     }
-    DWORD need = tt_sec_info_rights(sacl_by_priv ? (what & ~8u) : what, false);
     if (DWORD e = tt_key_need(k, need)) { *err = e; return {}; }
     return key_sd_of(chain, dyn, kind, what, err);
 }
@@ -1201,7 +1207,13 @@ static DWORD key_store_handle(HANDLE k, DWORD what, const void *sdp, bool autoin
     what &= 0x1F;
     if (DWORD e = check_set_sd(sd, what, in, false)) return e;
     std::vector<std::vector<BYTE>> chain; std::vector<char> dyn; int kind = 0;
-    if (!tt_key_sd_chain(k, &chain, &dyn, &kind)) return ERROR_INVALID_HANDLE;
+    if (!tt_key_sd_chain(k, &chain, &dyn, &kind)) {
+        DWORD need = tt_sec_info_rights(sacl_by_priv ? (what & ~8u) : what, true);
+        DWORD e = tt_key_need(k, need);
+        if (e == 1018 /* ERROR_KEY_DELETED */ && sacl_by_priv && (what & 8) && !priv_enabled(8 /* SeSecurityPrivilege */))
+            return ERROR_PRIVILEGE_NOT_HELD;
+        return e ? e : ERROR_INVALID_HANDLE;
+    }
     if (!what) return 0;
     if (sacl_by_priv && (what & 8) && !priv_enabled(8 /* SeSecurityPrivilege */)) return ERROR_PRIVILEGE_NOT_HELD;
     if (DWORD e = tt_key_need(k, tt_sec_info_rights(sacl_by_priv ? (what & ~8u) : what, true))) return e;
@@ -1616,6 +1628,7 @@ static NTSTATUS_S win_to_nt(DWORD e)
     case 112 /* ERROR_DISK_FULL */: return (NTSTATUS_S)0xC000007F;
     case 19 /* ERROR_WRITE_PROTECT */: return (NTSTATUS_S)0xC00000A2;
     case 1450 /* ERROR_NO_SYSTEM_RESOURCES */: return (NTSTATUS_S)0xC000009A;
+    case 1018 /* ERROR_KEY_DELETED */: return (NTSTATUS_S)0xC000017C;
     case 1350 /* ERROR_NO_SECURITY_ON_OBJECT */: return (NTSTATUS_S)0xC00000D7;
     default: return (NTSTATUS_S)tt_sa_status(e, (NTSTATUS)0xC000000D);
     }
