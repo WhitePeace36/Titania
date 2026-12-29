@@ -254,7 +254,7 @@ struct cm_out_state {
     bool has_primaries, has_target_primaries, has_lum, has_target_lum;
     uint32_t primaries_named, tf_named;
     uint32_t ref_lum, max_lum, max_fall;
-    float min_lum_f, max_lum_f, max_fall_f;
+    float min_lum_f, target_min_lum_f, target_max_lum_f, target_cll_f, max_fall_f;
     float red[2], green[2], blue[2], white[2];
     float tred[2], tgreen[2], tblue[2], twhite[2];
 };
@@ -276,8 +276,7 @@ static void cm_info_done(void *d, struct wp_image_description_info_v1 *info)
                             st->primaries_named == WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3 ||
                             st->primaries_named == WP_COLOR_MANAGER_V1_PRIMARIES_DCI_P3);
         uint32_t ref = st->ref_lum ? st->ref_lum : 80u;
-        float maxl = st->max_lum_f > 0.0f ? st->max_lum_f : (float)st->max_lum;
-        bool is_hdr_lum = (maxl > (float)ref * 1.25f && maxl > 120.0f);
+        bool is_hdr_lum = (st->has_lum && (float)st->max_lum > (float)ref * 1.25f && st->max_lum > 120u);
         bool hdr = is_hdr_tf || is_hdr_lum;
         m->cm_hdr_supported = hdr;
         m->cm_hdr_enabled = hdr;
@@ -301,10 +300,13 @@ static void cm_info_done(void *d, struct wp_image_description_info_v1 *info)
             memset(m->cm_blue, 0, sizeof m->cm_blue);
             memset(m->cm_white, 0, sizeof m->cm_white);
         }
-        if (maxl > 0.0f) {
-            m->cm_min_lum = st->min_lum_f;
-            m->cm_max_lum = maxl;
-            m->cm_max_fall = st->max_fall_f > 0.0f ? st->max_fall_f : maxl;
+        float meta_max = st->target_max_lum_f > 0.0f ? st->target_max_lum_f
+                       : (st->target_cll_f > 0.0f ? st->target_cll_f : (float)st->max_lum);
+        float meta_min = st->has_target_lum ? st->target_min_lum_f : st->min_lum_f;
+        if (meta_max > 0.0f) {
+            m->cm_min_lum = meta_min;
+            m->cm_max_lum = meta_max;
+            m->cm_max_fall = st->max_fall_f > 0.0f ? st->max_fall_f : meta_max;
         } else {
             m->cm_min_lum = 0.0f;
             m->cm_max_lum = 0.0f;
@@ -338,10 +340,7 @@ static void cm_info_luminances(void *d, struct wp_image_description_info_v1 *, u
     st->has_lum = true;
     st->ref_lum = ref_l;
     st->max_lum = max_l;
-    if (!st->has_target_lum) {
-        st->min_lum_f = (float)min_l / 10000.0f;
-        st->max_lum_f = (float)max_l;
-    }
+    st->min_lum_f = (float)min_l / 10000.0f;
 }
 static void cm_info_target_primaries(void *d, struct wp_image_description_info_v1 *, int32_t rx, int32_t ry, int32_t gx, int32_t gy, int32_t bx, int32_t by, int32_t wx, int32_t wy)
 {
@@ -356,13 +355,13 @@ static void cm_info_target_lum(void *d, struct wp_image_description_info_v1 *, u
 {
     cm_out_state *st = (cm_out_state *)d;
     st->has_target_lum = true;
-    st->min_lum_f = (float)min_l / 10000.0f;
-    st->max_lum_f = (float)max_l;
+    st->target_min_lum_f = (float)min_l / 10000.0f;
+    st->target_max_lum_f = (float)max_l;
 }
 static void cm_info_target_cll(void *d, struct wp_image_description_info_v1 *, uint32_t cll)
 {
     cm_out_state *st = (cm_out_state *)d;
-    if (cll > 0 && st->max_lum_f <= 0.0f) st->max_lum_f = (float)cll;
+    if (cll > 0) st->target_cll_f = (float)cll;
 }
 static void cm_info_target_fall(void *d, struct wp_image_description_info_v1 *, uint32_t fall)
 {
@@ -398,7 +397,7 @@ static void cm_desc_ready_common(cm_out_state *st, struct wp_image_description_v
     if (st->info) { wp_image_description_info_v1_destroy(st->info); st->info = NULL; }
     st->has_primaries = st->has_target_primaries = st->has_lum = st->has_target_lum = false;
     st->primaries_named = st->tf_named = st->ref_lum = st->max_lum = st->max_fall = 0;
-    st->min_lum_f = st->max_lum_f = st->max_fall_f = 0.0f;
+    st->min_lum_f = st->target_min_lum_f = st->target_max_lum_f = st->target_cll_f = st->max_fall_f = 0.0f;
     st->info = wp_image_description_v1_get_information(desc);
     if (!st->info) {
         st->img_desc = NULL;

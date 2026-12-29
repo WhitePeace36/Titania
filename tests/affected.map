@@ -21642,3 +21642,8 @@ tests/test_h42_p0_uia_rtwq_p2ws_1440.c ^test_h42_p0_uia_rtwq_p2ws_1440\b
 src/syscall.cpp                       ^test_p0_bodycam_eac_p3_1440\b
 src/anticheat.cpp                     ^test_p0_bodycam_eac_p3_1440\b
 tests/test_p0_bodycam_eac_p3_1440.c   ^test_p0_bodycam_eac_p3_1440\b
+# test_h40_p0_ldr_tls_wl_1440: Bug Hunt 40/41 P0/P1 (H40-DLK-01, H40-LDR-01, H41-W11-03, H41-W11-01, H40-LDR-09, H40-WSI-01)
+src/loader.cpp                        ^test_h40_p0_ldr_tls_wl_1440\b
+src/ntdll_ldr.cpp                     ^test_h40_p0_ldr_tls_wl_1440\b
+src/wayland.cpp                       ^test_h40_p0_ldr_tls_wl_1440\b
+tests/test_h40_p0_ldr_tls_wl_1440.c   ^test_h40_p0_ldr_tls_wl_1440\b

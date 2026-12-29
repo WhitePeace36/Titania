@@ -9262,6 +9262,7 @@ run "test_p0_bodycam_eac_p3_1440 (BODYCAM-EAC-SUD: disable x64+i386 SUD for EOS 
   $base EAC_LAUNCHERDIR=/nowhere TITANIA_EAC=0 ../titania test_p0_bodycam_eac_p3_1440.exe --eos-eac-off &&
   echo "TEST_P0_BODYCAM_EAC_P3_1440 OK"
 '
+run "test_h40_p0_ldr_tls_wl_1440 (Bug Hunt 40/41 P0/P1: H40-DLK-01 tls_lock ScopedWrLock/ScopedRdLock, H40-LDR-01 LdrLockLoaderLock fault-safe rollback, H41-W11-03 file_back_builtin 64-bit st_size, H41-W11-01 RtlComputePrivatizedDllName_U staged rollback, H40-LDR-09 open_regular_pe_fd/is_self_process_handle rights, H40-WSI-01 wayland SDR vs HDR target_luminance)" "TEST_H40_P0_LDR_TLS_WL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h40_p0_ldr_tls_wl_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

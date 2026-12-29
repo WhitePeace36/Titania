@@ -22,6 +22,7 @@
 #include "util/fd_io.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/handle_rights.h"
 #include "util/peek_len.h"
 #include "util/host_name.h"
 #include "util/pe_view.h"
@@ -794,11 +795,10 @@ struct FdPeHdr {
  * preserves fd seek offset, supports full 4 GiB PE files on both x64 and i386). */
 NTSTATUS open_regular_pe_fd(HANDLE file, RegularPeFd *out)
 {
-    LONG_PTR v = (LONG_PTR)file;
-    if (v == -1 || v == -2 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref obj = tt::handle(file, 0);
-    if (!obj) return ST_INVALID_HANDLE;
-    if (obj->type != TT_OBJ_FILE) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref obj;
+    DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(file, TT_OBJ_FILE, obj, &rights)) return st;
+    if (!tt_rights_all(rights, 0x1u /* FILE_READ_DATA */)) return ST_ACCESS_DENIED;
     if (obj->u.file.fd < 0 || obj->u.file.pipe || obj->u.file.sock || obj->u.file.hid || obj->u.file.comm)
         return ST_INVALID_HANDLE;
     struct stat st = {};
@@ -1399,11 +1399,10 @@ static WINAPI NTSTATUS tt_LdrEnumResources(HMODULE h, const ULONG_PTR *path, ULO
 static bool is_self_process_handle(HANDLE h, NTSTATUS *err_out)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return true;
-    LONG_PTR v = (LONG_PTR)h;
-    if (v == -2 || v == -4 || v == -5 || v == -6) { *err_out = ST_OBJECT_TYPE_MISMATCH; return false; }
-    tt::Ref r = tt::handle(h, 0);
-    if (!r) { *err_out = ST_INVALID_HANDLE; return false; }
-    if (r->type != TT_OBJ_PROCESS) { *err_out = ST_OBJECT_TYPE_MISMATCH; return false; }
+    tt::Ref r;
+    DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, r, &rights)) { *err_out = st; return false; }
+    if (!tt_rights_all(rights, 0x0010u /* PROCESS_VM_READ */)) { *err_out = ST_ACCESS_DENIED; return false; }
     if (!tt_process_is_self(r.get())) { *err_out = ST_ACCESS_DENIED; return false; }
     return true;
 }
@@ -1873,21 +1872,31 @@ void *g_manifest_prober = nullptr;
 void *g_manifest_create_lang = nullptr;
 void *g_manifest_release_actctx = nullptr;
 
-NTSTATUS write_or_alloc_ustr(const std::u16string &src, UNICODE_STRING *dst)
+void free_guest_ustr_buf(WCHAR *buf)
 {
+    if (!buf) return;
+    KeepLastError keep;
+    API(gph, "kernel32", GetProcessHeap, HANDLE (WINAPI *GetProcessHeap_t)(void));
+    API(hfree, "ntdll", RtlFreeHeap, BOOLEAN (WINAPI *RtlFreeHeap_t)(HANDLE, ULONG, void *));
+    if (gph && hfree) hfree(gph(), 0, buf);
+}
+
+NTSTATUS prepare_ustr(const std::u16string &src, UNICODE_STRING &hdr, WCHAR *&alloc_out)
+{
+    alloc_out = nullptr;
     if (src.size() > 0x7FFEu) return ST_BUFFER_OVERFLOW;
     USHORT need_bytes = (USHORT)(src.size() * 2);
     USHORT need_total = (USHORT)((src.size() + 1) * 2);
-    if (dst->Buffer) {
+    if (hdr.Buffer) {
         NTSTATUS pst = 0;
-        if (dst->MaximumLength < need_total) {
-            dst->Length = need_bytes;
+        if (hdr.MaximumLength < need_total) {
+            hdr.Length = need_bytes;
             return ST_BUFFER_TOO_SMALL;
         }
-        if (!tt_probe_write_range(dst->Buffer, need_total, &pst)) return pst;
-        if (need_bytes) memcpy(dst->Buffer, src.data(), need_bytes);
-        dst->Buffer[src.size()] = 0;
-        dst->Length = need_bytes;
+        if (!tt_probe_write_range(hdr.Buffer, need_total, &pst)) return pst;
+        if (!tt_poke_copy(hdr.Buffer, src.c_str(), need_total))
+            return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACCESS_VIOLATION;
+        hdr.Length = need_bytes;
         return ST_SUCCESS;
     }
     KeepLastError keep;
@@ -1896,11 +1905,20 @@ NTSTATUS write_or_alloc_ustr(const std::u16string &src, UNICODE_STRING *dst)
     if (!gph || !halloc) return ST_NO_MEMORY;
     WCHAR *buf = (WCHAR *)halloc(gph(), 0, need_total);
     if (!buf) return ST_NO_MEMORY;
-    if (need_bytes) memcpy(buf, src.data(), need_bytes);
-    buf[src.size()] = 0;
-    dst->Buffer = buf;
-    dst->Length = need_bytes;
-    dst->MaximumLength = need_total;
+    memcpy(buf, src.c_str(), need_total);
+    alloc_out = buf;
+    hdr.Buffer = buf;
+    hdr.Length = need_bytes;
+    hdr.MaximumLength = need_total;
+    return ST_SUCCESS;
+}
+
+NTSTATUS publish_ustr(UNICODE_STRING *dst, const UNICODE_STRING &hdr)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(dst, sizeof *dst, &pst)) return pst;
+    if (!tt_poke_copy(dst, &hdr, sizeof hdr))
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1958,6 +1976,11 @@ static WINAPI NTSTATUS tt_RtlComputePrivatizedDllName_U(const UNICODE_STRING *dl
     if (!tt_probe_unicode_string(dll_name, in_name, &pst)) return pst;
     if (!tt_probe_write_range(real_name, sizeof(*real_name), &pst)) return pst;
     if (!tt_probe_write_range(local_name, sizeof(*local_name), &pst)) return pst;
+    UNICODE_STRING orig_real = {}, orig_local = {};
+    if (!tt_peek_copy(&orig_real, real_name, sizeof orig_real))
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACCESS_VIOLATION;
+    if (!tt_peek_copy(&orig_local, local_name, sizeof orig_local))
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACCESS_VIOLATION;
 
     /* Extract base DLL name */
     size_t slash = in_name.find_last_of(u"\\/");
@@ -1975,22 +1998,43 @@ static WINAPI NTSTATUS tt_RtlComputePrivatizedDllName_U(const UNICODE_STRING *dl
     std::u16string real_str = exe_dir.empty() ? base_dll : (exe_dir.back() == u'\\' ? exe_dir + base_dll : exe_dir + u"\\" + base_dll);
     std::u16string local_str = exe_path.empty() ? (u".Local\\" + base_dll) : (exe_path + u".Local\\" + base_dll);
 
-    bool allocated_real = (real_name->Buffer == nullptr);
-    NTSTATUS st = write_or_alloc_ustr(real_str, real_name);
-    if (st) return st;
-    st = write_or_alloc_ustr(local_str, local_name);
+    UNICODE_STRING real_hdr = orig_real, local_hdr = orig_local;
+    WCHAR *alloc_real = nullptr, *alloc_local = nullptr;
+    NTSTATUS st = prepare_ustr(real_str, real_hdr, alloc_real);
     if (st) {
-        if (allocated_real && real_name->Buffer) {
-            KeepLastError keep;
-            API(gph, "kernel32", GetProcessHeap, HANDLE (WINAPI *GetProcessHeap_t)(void));
-            API(hfree, "ntdll", RtlFreeHeap, BOOLEAN (WINAPI *RtlFreeHeap_t)(HANDLE, ULONG, void *));
-            if (gph && hfree) hfree(gph(), 0, real_name->Buffer);
-            real_name->Buffer = nullptr;
-            real_name->Length = 0;
-            real_name->MaximumLength = 0;
+        if (st == ST_BUFFER_TOO_SMALL) {
+            if (NTSTATUS wst = publish_ustr(real_name, real_hdr)) return wst;
         }
         return st;
     }
+    st = prepare_ustr(local_str, local_hdr, alloc_local);
+    if (st) {
+        free_guest_ustr_buf(alloc_real);
+        if (st == ST_BUFFER_TOO_SMALL) {
+            if (NTSTATUS wst = publish_ustr(local_name, local_hdr)) return wst;
+        }
+        return st;
+    }
+    if (!tt_probe_write_range(real_name, sizeof *real_name, &pst) ||
+        !tt_probe_write_range(local_name, sizeof *local_name, &pst)) {
+        free_guest_ustr_buf(alloc_real);
+        free_guest_ustr_buf(alloc_local);
+        return pst;
+    }
+    if (!tt_poke_copy(real_name, &real_hdr, sizeof real_hdr)) {
+        NTSTATUS fst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACCESS_VIOLATION;
+        free_guest_ustr_buf(alloc_real);
+        free_guest_ustr_buf(alloc_local);
+        return fst;
+    }
+    if (!tt_poke_copy(local_name, &local_hdr, sizeof local_hdr)) {
+        NTSTATUS fst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : ST_ACCESS_VIOLATION;
+        (void)tt_poke_copy(real_name, &orig_real, sizeof orig_real);
+        free_guest_ustr_buf(alloc_real);
+        free_guest_ustr_buf(alloc_local);
+        return fst;
+    }
+    if (real_name == local_name) free_guest_ustr_buf(alloc_real);
     return ST_SUCCESS;
 }
 
@@ -2113,11 +2157,15 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
         static_str->Length = (USHORT)(redirected.size() * 2);
         chosen = static_str;
     } else if (dynamic_str) {
-        dynamic_str->Buffer = nullptr;
-        dynamic_str->Length = 0;
-        dynamic_str->MaximumLength = 0;
-        NTSTATUS st = write_or_alloc_ustr(redirected, dynamic_str);
+        UNICODE_STRING dyn_hdr = {};
+        WCHAR *alloc_dyn = nullptr;
+        NTSTATUS st = prepare_ustr(redirected, dyn_hdr, alloc_dyn);
         if (st) return st;
+        st = publish_ustr(dynamic_str, dyn_hdr);
+        if (st) {
+            free_guest_ustr_buf(alloc_dyn);
+            return st;
+        }
         chosen = dynamic_str;
     } else {
         return ST_BUFFER_TOO_SMALL;

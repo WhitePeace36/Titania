@@ -5753,7 +5753,7 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
             snprintf(path, sizeof path, "%s", cand);
             /* the file holds the whole image (.data's sentinels last, Topic 525); only [0, map_len) is compared and mapped,
              * .data stays this module's filled table */
-            if ((size_t)cst.st_size != L.size) {
+            if (cst.st_size < 0 || (uint64_t)cst.st_size != (uint64_t)L.size) {
                 log_file_back_skip(n, path, "size mismatch");
                 close(cfd);
                 return true;
@@ -10910,7 +10910,7 @@ bool tt_loader::tls_register(tt_module *m)
     m->tls_raw_end = (uintptr_t)tdir.EndAddressOfRawData;
     m->tls_zero_fill = tdir.SizeOfZeroFill;
     bool exe = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */);
-    pthread_rwlock_wrlock(&tls_lock);
+    tt::ScopedWrLock tlk(tls_lock);
     if (!tls_module_count) tls_module_count = 1;   /* slot 0 is the executable's */
     int slot = -1;
     if (exe && m == tt_main_module && (!dyn_tls_cap || !dyn_tls_modules[0])) slot = 0;   /* slot 0 only for the program itself (review 76 F2) */
@@ -10920,7 +10920,7 @@ bool tt_loader::tls_register(tt_module *m)
         if (slot < 0) slot = tls_module_count;
     }
     if (slot >= 0xFFFE || !tls_grow_modules_locked(slot + 1)) {
-        pthread_rwlock_unlock(&tls_lock);
+        tlk.unlock();
         tt_log("%s: too many TLS modules\n", m->name);
         return false;
     }
@@ -11040,10 +11040,8 @@ bool tt_loader::tls_register(tt_module *m)
             for (size_t i = 0; i < nb; i++) tls_free_block(batch[i]);
             if (nb < 64) break;
         }
-        pthread_rwlock_unlock(&tls_lock);
         return false;
     }
-    pthread_rwlock_unlock(&tls_lock);
     return true;
 }
 
@@ -11076,9 +11074,8 @@ static void tls_alloc_for_thread_locked(tt_thread *t)
 
 void tt_tls_alloc_for_thread(tt_thread *t)
 {
-    pthread_rwlock_rdlock(&tls_lock);
+    tt::ScopedRdLock tlk(tls_lock);
     tls_alloc_for_thread_locked(t);
-    pthread_rwlock_unlock(&tls_lock);
 }
 
 /* Free a module's static TLS slot across all live threads before unmapping its .tls section. */
@@ -11088,27 +11085,28 @@ void tt_tls_unregister_module(tt_module *m)
     if (!m || m->tls_index <= 0) return;
     int idx = m->tls_index;
     std::vector<void *> freed_tls;
-    pthread_rwlock_wrlock(&tls_lock);
-    if (idx < tls_module_count && dyn_tls_modules && dyn_tls_modules[idx] == m) {
-        dyn_tls_modules[idx] = NULL;
-        for (;;) {
-            void *batch[64];
-            size_t nb = 0;
-            {
-                tt::ScopedRdLock rlk(tt_threads_lock);
-                for (tt_thread *t = tt_threads; t && nb < 64; t = t->next) {
-                    if (t->tls_blocks && idx < t->tls_count && t->tls_blocks[idx]) {
-                        batch[nb++] = t->tls_blocks[idx];
-                        t->tls_blocks[idx] = NULL;
+    {
+        tt::ScopedWrLock tlk(tls_lock);
+        if (idx < tls_module_count && dyn_tls_modules && dyn_tls_modules[idx] == m) {
+            dyn_tls_modules[idx] = NULL;
+            for (;;) {
+                void *batch[64];
+                size_t nb = 0;
+                {
+                    tt::ScopedRdLock rlk(tt_threads_lock);
+                    for (tt_thread *t = tt_threads; t && nb < 64; t = t->next) {
+                        if (t->tls_blocks && idx < t->tls_count && t->tls_blocks[idx]) {
+                            batch[nb++] = t->tls_blocks[idx];
+                            t->tls_blocks[idx] = NULL;
+                        }
                     }
                 }
+                if (!nb) break;
+                freed_tls.insert(freed_tls.end(), batch, batch + nb);
+                if (nb < 64) break;
             }
-            if (!nb) break;
-            freed_tls.insert(freed_tls.end(), batch, batch + nb);
-            if (nb < 64) break;
         }
     }
-    pthread_rwlock_unlock(&tls_lock);
     for (void *blk : freed_tls) tls_free_block(blk);
 }
 
@@ -11119,12 +11117,13 @@ void tt_tls_free_thread(tt_thread *t)
     void **blocks = NULL;
     int count = 0;
     std::vector<void **> retired;
-    pthread_rwlock_rdlock(&tls_lock);
-    blocks = t->tls_blocks;
-    count = t->tls_count;
-    t->tls_blocks = NULL;
-    t->tls_count = 0;
-    pthread_rwlock_unlock(&tls_lock);
+    {
+        tt::ScopedRdLock tlk(tls_lock);
+        blocks = t->tls_blocks;
+        count = t->tls_count;
+        t->tls_blocks = NULL;
+        t->tls_count = 0;
+    }
     if (__builtin_expect(__atomic_load_n(&tls_retired_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         pthread_mutex_lock(&tls_retired_lock);
         auto &rm = tls_retired_map();
@@ -11468,27 +11467,51 @@ static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR 
     NTSTATUS pst = 0;
     if (disp) {
         if (!tt_probe_write_range(disp, sizeof *disp, &pst)) return ldr_lock_fail(flags, pst);
-        *disp = 0;
+        if (!tt_poke(disp, (ULONG)0))
+            return ldr_lock_fail(flags, tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : (NTSTATUS)0xC0000005);
     }
     if (cookie) {
         if (!tt_probe_write_range(cookie, sizeof *cookie, &pst)) return ldr_lock_fail(flags, pst);
-        *cookie = 0;
+        if (!tt_poke(cookie, (ULONG_PTR)0))
+            return ldr_lock_fail(flags, tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : (NTSTATUS)0xC0000005);
     }
     if (flags & ~3u) return ldr_lock_fail(flags, (NTSTATUS)0xC00000EF);              /* STATUS_INVALID_PARAMETER_1 */
     if (!disp && (flags & 2)) return ldr_lock_fail(flags, (NTSTATUS)0xC00000F0);     /* _2 */
     if (!cookie) return ldr_lock_fail(flags, (NTSTATUS)0xC00000F1);                  /* _3 */
     if (flags & 2) {
-        if (tt_mutex_trylock_plain(&tt_loader_lock)) { *disp = 2; return 0; }   /* plain: the program holds it from here, no no-suspend region */
-        *disp = 1;
+        if (tt_mutex_trylock_plain(&tt_loader_lock)) {
+            if (!tt_mem_writable_ms(disp, sizeof *disp) || !tt_poke(disp, (ULONG)2))
+                return ldr_lock_fail(flags, tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : (NTSTATUS)0xC0000005);
+            return 0;
+        }   /* plain: the program holds it from here, no no-suspend region */
     } else {
         tt_mutex_lock_plain(&tt_loader_lock);
-        if (disp) *disp = 1;
     }
     loader_mirror_inc();
     ULONG_PTR k = __atomic_add_fetch(&ldr_cookie_seq, 1, __ATOMIC_RELAXED);
     if (!k) k = __atomic_add_fetch(&ldr_cookie_seq, 1, __ATOMIC_RELAXED);
-    ldr_lock_cookies().push_back(k);
-    *cookie = k;
+    auto &ck = ldr_lock_cookies();
+    if (!tt::try_vec_grow(ck, ck.size() + 1)) {
+        loader_mirror_dec();
+        tt_mutex_unlock_plain(&tt_loader_lock);
+        return ldr_lock_fail(flags, (NTSTATUS)0xC0000017);
+    }
+    ck.push_back(k);
+    bool ok = (!disp || tt_mem_writable_ms(disp, sizeof *disp)) && tt_mem_writable_ms(cookie, sizeof *cookie);
+    bool wrote_disp = false;
+    if (ok && disp) {
+        ok = tt_poke(disp, (ULONG)1);
+        wrote_disp = ok;
+    }
+    if (ok) ok = tt_poke(cookie, k);
+    if (!ok) {
+        NTSTATUS fault_st = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : (NTSTATUS)0xC0000005;
+        if (wrote_disp) (void)tt_poke(disp, (ULONG)0);
+        ck.pop_back();
+        loader_mirror_dec();
+        tt_mutex_unlock_plain(&tt_loader_lock);
+        return ldr_lock_fail(flags, fault_st);
+    }
     return 0;
 }
 static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
