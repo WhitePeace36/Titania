@@ -8325,7 +8325,9 @@ void ensure_cache_init_locked(std::optional<tt::ScopedLock> &lk)
     g_cache_loaded = true;
 
     g_cache_dir_win = resolve_cache_dir_win();
-    if (g_cache_containers->empty()) {
+    if (g_cache_containers->empty() &&
+        tt::try_alloc_probe(g_cache_dir_win.size() + 64u) &&
+        map_insert_oom_ok(*g_cache_containers, 64u)) {
         CacheContainer def;
         def.name = "Content";
         def.prefix = "";
@@ -11143,12 +11145,27 @@ void uc2_handle_release(UrlCacheEntryHandleObj *obj)
     }
 }
 
+void uc2_local_free(void *p)
+{
+    if (p) tt_LocalFree(p);
+}
+void uc2_free_entry_info_local(const UrlCacheEntryInfo_ &local)
+{
+    uc2_local_free(local.source_url);
+    uc2_local_free(local.local_file);
+    uc2_local_free(local.hdr_info);
+    uc2_local_free(local.extra_data);
+}
 DWORD uc2_build_entry_info(const CacheEntry &e, UrlCacheEntryInfo_ *out)
 {
     memset(out, 0, sizeof *out);
     out->struct_size = sizeof *out;
     out->source_url = inet_local_wdup(e.url);
-    if (!e.local_file_win.empty()) out->local_file = inet_local_wdup(e.local_file_win);
+    if (!out->source_url) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!e.local_file_win.empty()) {
+        out->local_file = inet_local_wdup(e.local_file_win);
+        if (!out->local_file) { uc2_free_entry_info_local(*out); memset(out, 0, sizeof *out); return ERROR_NOT_ENOUGH_MEMORY; }
+    }
     out->entry_type = e.entry_type;
     out->hit_rate = e.hit_rate;
     out->exempt_delta = e.exempt_delta;
@@ -11162,28 +11179,27 @@ DWORD uc2_build_entry_info(const CacheEntry &e, UrlCacheEntryInfo_ *out)
         std::vector<WCHAR> wh = utf8_to_w(e.headers);
         size_t cb = (wh.size() + 1) * sizeof(WCHAR);
         BYTE *p = (BYTE *)tt_local_alloc(cb, false);
-        if (p) {
-            memcpy(p, wh.data(), wh.size() * sizeof(WCHAR));
-            memset(p + wh.size() * sizeof(WCHAR), 0, sizeof(WCHAR));
-            out->hdr_info = p;
-            out->hdr_size = (DWORD)cb;
-        }
+        if (!p) { uc2_free_entry_info_local(*out); memset(out, 0, sizeof *out); return ERROR_NOT_ENOUGH_MEMORY; }
+        memcpy(p, wh.data(), wh.size() * sizeof(WCHAR));
+        memset(p + wh.size() * sizeof(WCHAR), 0, sizeof(WCHAR));
+        out->hdr_info = p;
+        out->hdr_size = (DWORD)cb;
     }
     Uc2Blob *extra = uc2_blob_get(e.url);
     if (extra && extra->size) {
         BYTE *p = (BYTE *)tt_local_alloc(extra->size, false);
-        if (p) {
-            memcpy(p, extra->bytes(), extra->size);
-            out->extra_data = p;
-            out->extra_size = (DWORD)extra->size;
+        if (!p) {
+            uc2_blob_release(extra);
+            uc2_free_entry_info_local(*out);
+            memset(out, 0, sizeof *out);
+            return ERROR_NOT_ENOUGH_MEMORY;
         }
+        memcpy(p, extra->bytes(), extra->size);
+        out->extra_data = p;
+        out->extra_size = (DWORD)extra->size;
     }
     uc2_blob_release(extra);
     return 0;
-}
-void uc2_local_free(void *p)
-{
-    if (p) tt_LocalFree(p);
 }
 
 /* ---- Cookies2, ProxyList, Dependency, Push, WebSocket ---- */
@@ -11565,36 +11581,46 @@ static WINAPI BOOL tt_GetUrlCacheEntryBinaryBlob(const WCHAR *url, DWORD *type, 
         emod = u64_to_ft(it->second.last_modified);
         eacc = u64_to_ft(it->second.last_access);
     }
-    if (type && tt_mem_writable(type, sizeof *type)) *type = etype;
-    if (expire && tt_mem_writable(expire, sizeof *expire)) *expire = eexp;
-    if (mod && tt_mem_writable(mod, sizeof *mod)) *mod = emod;
-    if (access && tt_mem_writable(access, sizeof *access)) *access = eacc;
+    if (type && tt_mem_writable(type, sizeof *type)) tt_poke(type, etype);
+    if (expire && tt_mem_writable(expire, sizeof *expire)) tt_poke_copy(expire, &eexp, sizeof eexp);
+    if (mod && tt_mem_writable(mod, sizeof *mod)) tt_poke_copy(mod, &emod, sizeof emod);
+    if (access && tt_mem_writable(access, sizeof *access)) tt_poke_copy(access, &eacc, sizeof eacc);
     Uc2Blob *data = uc2_blob_get(u);
     size_t dsz = data ? data->size : 0;
-    if (!blob || *blob_len < dsz) {
-        *blob_len = (DWORD)dsz;
+    DWORD cur_len = 0;
+    if (!tt_peek_copy(&cur_len, blob_len, sizeof cur_len)) {
         uc2_blob_release(data);
-        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!blob || cur_len < dsz) {
+        bool ok = tt_poke(blob_len, (DWORD)dsz);
+        uc2_blob_release(data);
+        tt_set_last_error(ok ? ERROR_INSUFFICIENT_BUFFER : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (dsz) {
-        if (!tt_mem_writable(blob, dsz) || !tt_poke_copy(blob, data->bytes(), dsz)) {
+        if (!tt_mem_writable(blob, dsz) || !tt_mem_writable(blob_len, sizeof *blob_len) || !tt_poke_copy(blob, data->bytes(), dsz)) {
             uc2_blob_release(data);
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
     }
     uc2_blob_release(data);
-    *blob_len = (DWORD)dsz;
+    if (!tt_poke(blob_len, (DWORD)dsz)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_ReadUrlCacheEntryStreamEx(HANDLE h, ULONGLONG loc, void *buf, DWORD *len)
 {
     tt::KeepErrno ke;
-    if (!len || !tt_mem_writable(len, sizeof *len) || (*len > 0 && (!buf || !tt_mem_writable(buf, *len)))) {
+    DWORD want = 0;
+    if (!len || !tt_peek_copy(&want, len, sizeof want) || !tt_mem_writable(len, sizeof *len) ||
+        (want > 0 && (!buf || !tt_mem_writable(buf, want)))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    DWORD want = *len;
     int fd = -1;
     {
         std::optional<tt::ScopedLock> lk(std::in_place, g_cache_mu);
@@ -11607,7 +11633,7 @@ static WINAPI BOOL tt_ReadUrlCacheEntryStreamEx(HANDLE h, ULONGLONG loc, void *b
     ssize_t got = want ? tt_pread_some(fd, buf, want, loc) : 0;
     close(fd);
     if (got < 0) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
-    *len = (DWORD)got;
+    if (!tt_poke(len, (DWORD)got)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 static WINAPI DWORD tt_UrlCacheCheckEntriesExist(const WCHAR **urls, DWORD count, BOOL *exist)
@@ -11656,10 +11682,10 @@ static WINAPI void tt_UrlCacheCloseEntryHandle(HANDLE h)
 }
 static WINAPI DWORD tt_UrlCacheFreeEntryInfo(UrlCacheEntryInfo_ *info)
 {
-    if (!info || !tt_mem_writable(info, sizeof *info)) return ERROR_INVALID_PARAMETER;
-    uc2_local_free(info->source_url); uc2_local_free(info->local_file);
-    uc2_local_free(info->hdr_info); uc2_local_free(info->extra_data);
-    memset(info, 0, sizeof *info);
+    UrlCacheEntryInfo_ snap{}, zero{};
+    if (!info || !tt_peek_copy(&snap, info, sizeof snap) || !tt_poke_copy(info, &zero, sizeof zero))
+        return ERROR_INVALID_PARAMETER;
+    uc2_free_entry_info_local(snap);
     return 0;
 }
 static WINAPI DWORD tt_UrlCacheGetEntryInfo(void *h_appcache, const WCHAR *url, UrlCacheEntryInfo_ *info)
@@ -11676,7 +11702,14 @@ static WINAPI DWORD tt_UrlCacheGetEntryInfo(void *h_appcache, const WCHAR *url, 
         if (it == g_cache_entries->end()) return ERROR_FILE_NOT_FOUND;
         copy = it->second;
     }
-    if (info) uc2_build_entry_info(copy, info);
+    if (info) {
+        UrlCacheEntryInfo_ local{};
+        if (DWORD e = uc2_build_entry_info(copy, &local)) return e;
+        if (!tt_poke_copy(info, &local, sizeof local)) {
+            uc2_free_entry_info_local(local);
+            return ERROR_INVALID_PARAMETER;
+        }
+    }
     return 0;
 }
 static WINAPI DWORD tt_UrlCacheRetrieveEntryFile(void *h_appcache, const WCHAR *url, UrlCacheEntryInfo_ *info, HANDLE *out_h)
@@ -11697,11 +11730,15 @@ static WINAPI DWORD tt_UrlCacheRetrieveEntryFile(void *h_appcache, const WCHAR *
         if (out_h) { it->second.lock_count++; entry_id = it->second.id; }
         copy = it->second;
     }
-    uc2_build_entry_info(copy, info);
+    UrlCacheEntryInfo_ local{};
+    if (DWORD e = uc2_build_entry_info(copy, &local)) {
+        if (out_h) cache_unpin_entry(u, entry_id);
+        return e;
+    }
+    uintptr_t id = 0;
     if (out_h) {
         auto *obj = new (std::nothrow) UrlCacheEntryHandleObj{ u, -1, 1, entry_id };
-        if (!obj) { cache_unpin_entry(u, entry_id); tt_UrlCacheFreeEntryInfo(info); return ERROR_NOT_ENOUGH_MEMORY; }
-        uintptr_t id = 0;
+        if (!obj) { cache_unpin_entry(u, entry_id); uc2_free_entry_info_local(local); return ERROR_NOT_ENOUGH_MEMORY; }
         {
             tt::ScopedLock lk(g_uc2_mu);
             if (!g_uc2_handles) g_uc2_handles = new (std::nothrow) std::map<uintptr_t, UrlCacheEntryHandleObj *>;
@@ -11709,13 +11746,25 @@ static WINAPI DWORD tt_UrlCacheRetrieveEntryFile(void *h_appcache, const WCHAR *
                 lk.unlock();
                 delete obj;
                 cache_unpin_entry(u, entry_id);
-                tt_UrlCacheFreeEntryInfo(info);
+                uc2_free_entry_info_local(local);
                 return ERROR_NOT_ENOUGH_MEMORY;
             }
             id = g_uc2_next++;
             (*g_uc2_handles)[id] = obj;
         }
-        *out_h = (HANDLE)id;
+    }
+    if (!tt_mem_writable(info, sizeof *info) || (out_h && !tt_mem_writable(out_h, sizeof *out_h)) ||
+        !tt_poke_copy(info, &local, sizeof local)) {
+        if (id) tt_UrlCacheCloseEntryHandle((HANDLE)id);
+        uc2_free_entry_info_local(local);
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (out_h && !tt_poke(out_h, (HANDLE)id)) {
+        UrlCacheEntryInfo_ zero{};
+        tt_poke_copy(info, &zero, sizeof zero);
+        tt_UrlCacheCloseEntryHandle((HANDLE)id);
+        uc2_free_entry_info_local(local);
+        return ERROR_INVALID_PARAMETER;
     }
     return 0;
 }
@@ -11755,8 +11804,14 @@ static WINAPI DWORD tt_UrlCacheRetrieveEntryStream(void *h_appcache, const WCHAR
     }
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    UrlCacheEntryInfo_ local{};
+    if (DWORD e = uc2_build_entry_info(copy, &local)) {
+        close(fd);
+        cache_unpin_entry(u, entry_id);
+        return e;
+    }
     auto *obj = new (std::nothrow) UrlCacheEntryHandleObj{ u, fd, 1, entry_id };
-    if (!obj) { close(fd); cache_unpin_entry(u, entry_id); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (!obj) { close(fd); cache_unpin_entry(u, entry_id); uc2_free_entry_info_local(local); return ERROR_NOT_ENOUGH_MEMORY; }
     uintptr_t id = 0;
     {
         tt::ScopedLock lk(g_uc2_mu);
@@ -11766,13 +11821,25 @@ static WINAPI DWORD tt_UrlCacheRetrieveEntryStream(void *h_appcache, const WCHAR
             close(fd);
             delete obj;
             cache_unpin_entry(u, entry_id);
+            uc2_free_entry_info_local(local);
             return ERROR_NOT_ENOUGH_MEMORY;
         }
         id = g_uc2_next++;
         (*g_uc2_handles)[id] = obj;
     }
-    uc2_build_entry_info(copy, info);
-    *out_h = (HANDLE)id;
+    if (!tt_mem_writable(info, sizeof *info) || !tt_mem_writable(out_h, sizeof *out_h) ||
+        !tt_poke_copy(info, &local, sizeof local)) {
+        tt_UrlCacheCloseEntryHandle((HANDLE)id);
+        uc2_free_entry_info_local(local);
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (!tt_poke(out_h, (HANDLE)id)) {
+        UrlCacheEntryInfo_ zero{};
+        tt_poke_copy(info, &zero, sizeof zero);
+        tt_UrlCacheCloseEntryHandle((HANDLE)id);
+        uc2_free_entry_info_local(local);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 static WINAPI DWORD tt_UrlCacheReadEntryStream(HANDLE h, ULONGLONG loc, void *buf, DWORD len, DWORD *got_out)
@@ -11780,7 +11847,7 @@ static WINAPI DWORD tt_UrlCacheReadEntryStream(HANDLE h, ULONGLONG loc, void *bu
     tt::KeepErrno ke;
     if (!got_out || !tt_mem_writable(got_out, sizeof *got_out) || (len && (!buf || !tt_mem_writable(buf, len))))
         return ERROR_INVALID_PARAMETER;
-    *got_out = 0;
+    if (!tt_poke(got_out, (DWORD)0)) return ERROR_INVALID_PARAMETER;
     UrlCacheEntryHandleObj *obj = nullptr;
     {
         tt::ScopedLock lk(g_uc2_mu);
@@ -11796,7 +11863,7 @@ static WINAPI DWORD tt_UrlCacheReadEntryStream(HANDLE h, ULONGLONG loc, void *bu
     ssize_t got = len ? tt_pread_some(obj->fd, buf, len, loc) : 0;
     uc2_handle_release(obj);
     if (got < 0) return ERROR_INVALID_DATA;
-    *got_out = (DWORD)got;
+    if (!tt_poke(got_out, (DWORD)got)) return ERROR_INVALID_PARAMETER;
     return 0;
 }
 static WINAPI DWORD tt_UrlCacheFindFirstEntry(const WCHAR *prefix, DWORD flags, DWORD filter, CacheGroupId gid,
@@ -11805,7 +11872,7 @@ static WINAPI DWORD tt_UrlCacheFindFirstEntry(const WCHAR *prefix, DWORD flags, 
     (void)flags; (void)filter; (void)gid;
     if (!info || !tt_mem_writable(info, sizeof *info) || !find_h || !tt_mem_writable(find_h, sizeof *find_h))
         return ERROR_INVALID_PARAMETER;
-    *find_h = nullptr;
+    if (!tt_poke(find_h, (HANDLE)nullptr)) return ERROR_INVALID_PARAMETER;
     std::string pfx;
     if (prefix && !inet_safe_wstr(prefix, pfx, 4096)) return ERROR_INVALID_PARAMETER;
     CacheEntry first;
@@ -11832,8 +11899,24 @@ static WINAPI DWORD tt_UrlCacheFindFirstEntry(const WCHAR *prefix, DWORD flags, 
         id = ++g_cache_enum_next;
         (*g_cache_enums)[id] = en;
     }
-    uc2_build_entry_info(first, info);
-    *find_h = (HANDLE)id;
+    UrlCacheEntryInfo_ local{};
+    if (DWORD e = uc2_build_entry_info(first, &local)) {
+        tt_UrlCacheCloseEntryHandle((HANDLE)id);
+        return e;
+    }
+    if (!tt_mem_writable(info, sizeof *info) || !tt_mem_writable(find_h, sizeof *find_h) ||
+        !tt_poke_copy(info, &local, sizeof local)) {
+        tt_UrlCacheCloseEntryHandle((HANDLE)id);
+        uc2_free_entry_info_local(local);
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (!tt_poke(find_h, (HANDLE)id)) {
+        UrlCacheEntryInfo_ zero{};
+        tt_poke_copy(info, &zero, sizeof zero);
+        tt_UrlCacheCloseEntryHandle((HANDLE)id);
+        uc2_free_entry_info_local(local);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 static WINAPI DWORD tt_UrlCacheFindNextEntry(HANDLE find_h, UrlCacheEntryInfo_ *info)
@@ -11857,7 +11940,12 @@ static WINAPI DWORD tt_UrlCacheFindNextEntry(HANDLE find_h, UrlCacheEntryInfo_ *
         }
     }
     if (!found) return ERROR_NO_MORE_ITEMS;
-    uc2_build_entry_info(copy, info);
+    UrlCacheEntryInfo_ local{};
+    if (DWORD e = uc2_build_entry_info(copy, &local)) return e;
+    if (!tt_poke_copy(info, &local, sizeof local)) {
+        uc2_free_entry_info_local(local);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 static WINAPI DWORD tt_UrlCacheCreateContainer(const WCHAR *name, const WCHAR *prefix, const WCHAR *dir, ULONGLONG limit, DWORD options)
@@ -11967,7 +12055,7 @@ static WINAPI DWORD tt_UrlCacheGetContentPaths(WCHAR ***paths, DWORD *count)
 {
     if (!paths || !tt_mem_writable(paths, sizeof *paths) || !count || !tt_mem_writable(count, sizeof *count))
         return ERROR_INVALID_PARAMETER;
-    *paths = nullptr; *count = 0;
+    if (!tt_poke(paths, (WCHAR **)nullptr) || !tt_poke(count, (DWORD)0)) return ERROR_INVALID_PARAMETER;
     std::string dir;
     {
         std::optional<tt::ScopedLock> lk(std::in_place, g_cache_mu);
@@ -11978,7 +12066,18 @@ static WINAPI DWORD tt_UrlCacheGetContentPaths(WCHAR ***paths, DWORD *count)
     if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
     arr[0] = inet_local_wdup(dir);
     if (!arr[0]) { uc2_local_free(arr); return ERROR_NOT_ENOUGH_MEMORY; }
-    *paths = arr; *count = 1;
+    if (!tt_mem_writable(paths, sizeof *paths) || !tt_mem_writable(count, sizeof *count) ||
+        !tt_poke(paths, arr)) {
+        uc2_local_free(arr[0]);
+        uc2_local_free(arr);
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (!tt_poke(count, (DWORD)1)) {
+        tt_poke(paths, (WCHAR **)nullptr);
+        uc2_local_free(arr[0]);
+        uc2_local_free(arr);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 static WINAPI DWORD tt_UrlCacheReloadSettings(void) { return 0; }
@@ -12090,18 +12189,23 @@ static WINAPI DWORD tt_HttpWebSocketQueryCloseStatus(void *h, USHORT *status, vo
     DWORD e = tt_ws_query_close(ws->conn, &st, r);
     ws_release(ws);
     if (e) return e;
-    if (r.size() <= len && !r.empty() && !tt_mem_writable(reason, r.size())) return ERROR_INVALID_PARAMETER;
-    if (!tt_poke_copy(status, &st, sizeof st) || !tt_poke(got, (DWORD)r.size())) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(status, sizeof *status) || !tt_mem_writable(got, sizeof *got) ||
+        (r.size() <= len && !r.empty() && !tt_mem_writable(reason, r.size())))
+        return ERROR_INVALID_PARAMETER;
+    if (r.size() <= len && !r.empty() && !tt_poke_copy(reason, r.data(), r.size()))
+        return ERROR_INVALID_PARAMETER;
+    if (!tt_poke_copy(status, &st, sizeof st) || !tt_poke(got, (DWORD)r.size()))
+        return ERROR_INVALID_PARAMETER;
     if (r.size() > len) return ERROR_INSUFFICIENT_BUFFER;
-    if (!r.empty() && !tt_poke_copy(reason, r.data(), r.size())) return ERROR_INVALID_PARAMETER;
     return 0;
 }
 
+static WINAPI void tt_HttpCloseDependencyHandle(void *h);
 static WINAPI DWORD tt_HttpOpenDependencyHandle(void *req, BOOL background, void **out_h)
 {
     (void)background;
-    if (!out_h || !tt_mem_writable(out_h, sizeof *out_h)) return ERROR_INVALID_PARAMETER;
-    *out_h = nullptr;
+    if (!out_h || !tt_mem_writable(out_h, sizeof *out_h) || !tt_poke(out_h, (void *)nullptr))
+        return ERROR_INVALID_PARAMETER;
     if (!get(req)) return ERROR_INVALID_HANDLE;
     auto *obj = new (std::nothrow) HttpDepObj;
     if (!obj) return ERROR_NOT_ENOUGH_MEMORY;
@@ -12117,10 +12221,12 @@ static WINAPI DWORD tt_HttpOpenDependencyHandle(void *req, BOOL background, void
         id = g_inet_ext_next++;
         (*g_dep_handles)[id] = obj;
     }
-    *out_h = (void *)id;
+    if (!tt_poke(out_h, (void *)id)) {
+        tt_HttpCloseDependencyHandle((void *)id);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
-static WINAPI void tt_HttpCloseDependencyHandle(void *h);
 static WINAPI DWORD tt_HttpDuplicateDependencyHandle(void *in_h, void **out_h)
 {
     if (!out_h || !tt_mem_writable(out_h, sizeof *out_h) || !tt_poke(out_h, (void *)nullptr))
@@ -12163,11 +12269,12 @@ static WINAPI BOOL tt_HttpIndicatePageLoadComplete(void *dep_h)
     if (!ok) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
+static WINAPI void tt_HttpPushClose(void *push_h);
 static WINAPI DWORD tt_HttpPushEnable(void *req, const void *transport, void **push_h)
 {
     (void)transport;
-    if (!push_h || !tt_mem_writable(push_h, sizeof *push_h)) return ERROR_INVALID_PARAMETER;
-    *push_h = nullptr;
+    if (!push_h || !tt_mem_writable(push_h, sizeof *push_h) || !tt_poke(push_h, (void *)nullptr))
+        return ERROR_INVALID_PARAMETER;
     if (!get(req)) return ERROR_INVALID_HANDLE;
     auto *obj = new (std::nothrow) HttpPushObj;
     if (!obj) return ERROR_NOT_ENOUGH_MEMORY;
@@ -12183,7 +12290,10 @@ static WINAPI DWORD tt_HttpPushEnable(void *req, const void *transport, void **p
         id = g_inet_ext_next++;
         (*g_push_handles)[id] = obj;
     }
-    *push_h = (void *)id;
+    if (!tt_poke(push_h, (void *)id)) {
+        tt_HttpPushClose((void *)id);
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 static WINAPI DWORD tt_HttpPushWait(void *push_h, DWORD type, void *notif)
@@ -12207,34 +12317,40 @@ static WINAPI void tt_HttpPushClose(void *push_h)
 }
 static WINAPI DWORD tt_HttpIsHostHstsEnabled(const WCHAR *host, BOOL *enabled)
 {
-    if (!enabled || !tt_mem_writable(enabled, sizeof *enabled)) return ERROR_INVALID_PARAMETER;
-    *enabled = FALSE;
+    if (!enabled || !tt_mem_writable(enabled, sizeof *enabled) || !tt_poke(enabled, (BOOL)FALSE))
+        return ERROR_INVALID_PARAMETER;
     std::string h;
     if (!host || !inet_safe_wstr(host, h, 1024) || h.empty()) return ERROR_INVALID_PARAMETER;
     return 0;
 }
 static WINAPI DWORD tt_HttpGetServerCredentials(const WCHAR *url, WCHAR **user, WCHAR **pass)
 {
-    if (user) { if (!tt_mem_writable(user, sizeof *user)) return ERROR_INVALID_PARAMETER; *user = nullptr; }
-    if (pass) { if (!tt_mem_writable(pass, sizeof *pass)) return ERROR_INVALID_PARAMETER; *pass = nullptr; }
+    if ((user && !tt_mem_writable(user, sizeof *user)) || (pass && !tt_mem_writable(pass, sizeof *pass)))
+        return ERROR_INVALID_PARAMETER;
+    if (user && !tt_poke(user, (WCHAR *)nullptr)) return ERROR_INVALID_PARAMETER;
+    if (pass && !tt_poke(pass, (WCHAR *)nullptr)) return ERROR_INVALID_PARAMETER;
     std::string u;
     if (!url || !inet_safe_wstr(url, u, 4096) || u.empty()) return ERROR_INVALID_PARAMETER;
     return 1168u /* ERROR_NOT_FOUND */;
 }
 static WINAPI DWORD tt_HttpGetTunnelSocket(void *req, uintptr_t *sock, BYTE **buf, DWORD *len)
 {
-    if (sock) { if (!tt_mem_writable(sock, sizeof *sock)) return ERROR_INVALID_PARAMETER; *sock = ~(uintptr_t)0; }
-    if (buf) { if (!tt_mem_writable(buf, sizeof *buf)) return ERROR_INVALID_PARAMETER; *buf = nullptr; }
-    if (len) { if (!tt_mem_writable(len, sizeof *len)) return ERROR_INVALID_PARAMETER; *len = 0; }
+    if ((sock && !tt_mem_writable(sock, sizeof *sock)) || (buf && !tt_mem_writable(buf, sizeof *buf)) ||
+        (len && !tt_mem_writable(len, sizeof *len)))
+        return ERROR_INVALID_PARAMETER;
+    if (sock && !tt_poke(sock, ~(uintptr_t)0)) return ERROR_INVALID_PARAMETER;
+    if (buf && !tt_poke(buf, (BYTE *)nullptr)) return ERROR_INVALID_PARAMETER;
+    if (len && !tt_poke(len, (DWORD)0)) return ERROR_INVALID_PARAMETER;
     return get(req) ? 4317u /* ERROR_INVALID_OPERATION */ : ERROR_INVALID_HANDLE;
 }
 
 /* ---- Internet Cookies2, ProxyList, WireUrl, AppCompat, COM/DLL (15) ---- */
+static WINAPI void tt_InternetFreeCookies(InetCookie2_ *cookies, DWORD count);
 static WINAPI DWORD tt_InternetGetCookieEx2(const WCHAR *url, const WCHAR *name, DWORD flags, InetCookie2_ **cookies, DWORD *count)
 {
     if (!cookies || !tt_mem_writable(cookies, sizeof *cookies) || !count || !tt_mem_writable(count, sizeof *count))
         return ERROR_INVALID_PARAMETER;
-    *cookies = nullptr; *count = 0;
+    if (!tt_poke(cookies, (InetCookie2_ *)nullptr) || !tt_poke(count, (DWORD)0)) return ERROR_INVALID_PARAMETER;
     std::string u, n;
     if (!url || !inet_safe_wstr(url, u, 8192) || u.empty()) return ERROR_INVALID_PARAMETER;
     if (name && !inet_safe_wstr(name, n, 1024)) return ERROR_INVALID_PARAMETER;
@@ -12244,36 +12360,63 @@ static WINAPI DWORD tt_InternetGetCookieEx2(const WCHAR *url, const WCHAR *name,
     size_t a = 0;
     while (a < all.size()) {
         size_t e = all.find("; ", a);
-        std::string kv = all.substr(a, e == std::string::npos ? std::string::npos : e - a);
-        size_t eq = kv.find('=');
-        std::string k = eq == std::string::npos ? kv : kv.substr(0, eq);
-        std::string v = eq == std::string::npos ? "" : kv.substr(eq + 1);
-        if (n.empty() || k == n) pairs.emplace_back(k, v);
+        size_t kv_len = e == std::string::npos ? all.size() - a : e - a;
+        size_t eq = all.find('=', a);
+        bool has_eq = (eq != std::string::npos && eq < a + kv_len);
+        size_t k_len = has_eq ? eq - a : kv_len;
+        size_t v_len = has_eq ? (a + kv_len) - (eq + 1) : 0;
+        if (n.empty() || (k_len == n.size() && memcmp(all.data() + a, n.data(), k_len) == 0)) {
+            if (!tt::try_vec_grow(pairs, pairs.size() + 1) ||
+                !tt::try_alloc_probe(k_len + v_len + 64u))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            pairs.emplace_back(std::string(all.data() + a, k_len),
+                               has_eq ? std::string(all.data() + eq + 1, v_len) : std::string());
+        }
         if (e == std::string::npos) break;
         a = e + 2;
     }
     if (pairs.empty()) return 0;
-    auto *arr = (InetCookie2_ *)tt_heap_alloc(pairs.size() * sizeof(InetCookie2_), true);
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(pairs.size(), sizeof(InetCookie2_), &arr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    auto *arr = (InetCookie2_ *)tt_heap_alloc(arr_bytes, true);
     if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
     for (size_t i = 0; i < pairs.size(); i++) {
         arr[i].name = inet_wdup(pairs[i].first);
         arr[i].value = inet_wdup(pairs[i].second);
+        if (!arr[i].name || !arr[i].value) {
+            tt_InternetFreeCookies(arr, (DWORD)(i + 1));
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
     }
-    *cookies = arr; *count = (DWORD)pairs.size();
+    if (!tt_mem_writable(cookies, sizeof *cookies) || !tt_mem_writable(count, sizeof *count) ||
+        !tt_poke(cookies, arr)) {
+        tt_InternetFreeCookies(arr, (DWORD)pairs.size());
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (!tt_poke(count, (DWORD)pairs.size())) {
+        tt_poke(cookies, (InetCookie2_ *)nullptr);
+        tt_InternetFreeCookies(arr, (DWORD)pairs.size());
+        return ERROR_INVALID_PARAMETER;
+    }
     return 0;
 }
 static WINAPI DWORD tt_InternetSetCookieEx2(const WCHAR *url, const InetCookie2_ *cookie, const WCHAR *p3p, DWORD flags, DWORD *state)
 {
     (void)p3p;
-    if (state) { if (!tt_mem_writable(state, sizeof *state)) return ERROR_INVALID_PARAMETER; *state = 0; }
-    std::string u, n, v;
-    if (!url || !inet_safe_wstr(url, u, 8192) || u.empty() || !cookie || !tt_mem_readable(cookie, sizeof *cookie))
+    if (state && (!tt_mem_writable(state, sizeof *state) || !tt_poke(state, (DWORD)0)))
         return ERROR_INVALID_PARAMETER;
-    if (cookie->name && !inet_safe_wstr(cookie->name, n, 1024)) return ERROR_INVALID_PARAMETER;
-    if (cookie->value && !inet_safe_wstr(cookie->value, v, 8192)) return ERROR_INVALID_PARAMETER;
+    std::string u, n, v;
+    InetCookie2_ ck{};
+    if (!url || !inet_safe_wstr(url, u, 8192) || u.empty() || !cookie || !tt_peek_copy(&ck, cookie, sizeof ck))
+        return ERROR_INVALID_PARAMETER;
+    if (ck.name && !inet_safe_wstr(ck.name, n, 1024)) return ERROR_INVALID_PARAMETER;
+    if (ck.value && !inet_safe_wstr(ck.value, v, 8192)) return ERROR_INVALID_PARAMETER;
     if (n.empty() && v.empty()) return ERROR_INVALID_PARAMETER;
-    if (DWORD e = set_cookie(false, u, n, &v, v, flags)) { if (state) *state = 5 /* COOKIE_STATE_REJECT */; return e; }
-    if (state) *state = 1 /* COOKIE_STATE_ACCEPT */;
+    if (DWORD e = set_cookie(false, u, n, &v, v, flags)) {
+        if (state) tt_poke(state, (DWORD)5 /* COOKIE_STATE_REJECT */);
+        return e;
+    }
+    if (state && !tt_poke(state, (DWORD)1 /* COOKIE_STATE_ACCEPT */)) return ERROR_INVALID_PARAMETER;
     return 0;
 }
 static WINAPI void tt_InternetFreeCookies(InetCookie2_ *cookies, DWORD count)
@@ -12282,8 +12425,10 @@ static WINAPI void tt_InternetFreeCookies(InetCookie2_ *cookies, DWORD count)
     size_t bytes = 0;
     if (count && !__builtin_mul_overflow((size_t)count, sizeof(InetCookie2_), &bytes) && tt_mem_readable(cookies, bytes)) {
         for (DWORD i = 0; i < count; i++) {
-            inet_heap_free(cookies[i].name); inet_heap_free(cookies[i].value);
-            inet_heap_free(cookies[i].domain); inet_heap_free(cookies[i].path);
+            InetCookie2_ ck{};
+            if (!tt_peek_copy(&ck, &cookies[i], sizeof ck)) break;
+            inet_heap_free(ck.name); inet_heap_free(ck.value);
+            inet_heap_free(ck.domain); inet_heap_free(ck.path);
         }
     }
     inet_heap_free(cookies);
@@ -12291,33 +12436,39 @@ static WINAPI void tt_InternetFreeCookies(InetCookie2_ *cookies, DWORD count)
 static WINAPI DWORD tt_InternetGetProxyForUrl(void *h, const WCHAR *url, InetProxyList_ *list)
 {
     (void)h;
-    if (!list || !tt_mem_writable(list, sizeof *list)) return ERROR_INVALID_PARAMETER;
-    list->count = 0; list->entries = nullptr;
+    InetProxyList_ zero{};
+    if (!list || !tt_poke_copy(list, &zero, sizeof zero)) return ERROR_INVALID_PARAMETER;
     std::string u;
     if (!url || !inet_safe_wstr(url, u, 8192) || u.empty()) return ERROR_INVALID_PARAMETER;
     auto *e = (InetProxyEntry_ *)tt_heap_alloc(sizeof(InetProxyEntry_), true);
     if (!e) return ERROR_NOT_ENOUGH_MEMORY;
     e->access_type = 1 /* INTERNET_OPEN_TYPE_DIRECT */;
-    list->count = 1; list->entries = e;
+    InetProxyList_ res{ 1, e };
+    if (!tt_poke_copy(list, &res, sizeof res)) { inet_heap_free(e); return ERROR_INVALID_PARAMETER; }
     return 0;
 }
 static WINAPI void tt_InternetFreeProxyInfoList(InetProxyList_ *list)
 {
-    if (!list || !tt_mem_writable(list, sizeof *list)) return;
-    if (list->entries) {
+    InetProxyList_ snap{}, zero{};
+    if (!list || !tt_peek_copy(&snap, list, sizeof snap) || !tt_poke_copy(list, &zero, sizeof zero)) return;
+    if (snap.entries) {
         size_t bytes = 0;
-        if (list->count && !__builtin_mul_overflow((size_t)list->count, sizeof(InetProxyEntry_), &bytes) && tt_mem_readable(list->entries, bytes))
-            for (DWORD i = 0; i < list->count; i++) { inet_heap_free(list->entries[i].proxy); inet_heap_free(list->entries[i].bypass); }
-        inet_heap_free(list->entries);
+        if (snap.count && !__builtin_mul_overflow((size_t)snap.count, sizeof(InetProxyEntry_), &bytes) && tt_mem_readable(snap.entries, bytes)) {
+            for (DWORD i = 0; i < snap.count; i++) {
+                InetProxyEntry_ ent{};
+                if (!tt_peek_copy(&ent, &snap.entries[i], sizeof ent)) break;
+                inet_heap_free(ent.proxy); inet_heap_free(ent.bypass);
+            }
+        }
+        inet_heap_free(snap.entries);
     }
-    list->count = 0; list->entries = nullptr;
 }
 static WINAPI DWORD tt_InternetConvertUrlFromWireToWideChar(const char *wire, DWORD wire_len, const WCHAR *base,
                                                            DWORD cp_host, DWORD cp_path, BOOL enc_extra, DWORD cp_extra, WCHAR **out)
 {
     (void)base; (void)cp_host; (void)cp_path; (void)enc_extra; (void)cp_extra;
-    if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof *out) || !tt_poke(out, (WCHAR *)nullptr))
+        return ERROR_INVALID_PARAMETER;
     if (!wire) return ERROR_INVALID_PARAMETER;
     size_t n = wire_len;
     if (!n) { if (!tt_peek_len(wire, &n)) return ERROR_INVALID_PARAMETER; }
@@ -12334,15 +12485,14 @@ static WINAPI DWORD tt_InternetConvertUrlFromWireToWideChar(const char *wire, DW
     if (!p) return ERROR_NOT_ENOUGH_MEMORY;
     if (!w.empty()) memcpy(p, w.data(), w.size() * sizeof(WCHAR));
     p[w.size()] = 0;
-    *out = p;
+    if (!tt_poke(out, p)) { inet_heap_free(p); return ERROR_INVALID_PARAMETER; }
     return 0;
 }
 static WINAPI DWORD tt_InternetSetSecureLegacyServersAppCompat(DWORD flags) { (void)flags; return 0; }
 static WINAPI LONG tt_DllCanUnloadNow(void) { return 1 /* S_FALSE */; }
 static WINAPI LONG tt_DllGetClassObject(const void *clsid, const void *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return (LONG)0x80004003u /* E_POINTER */;
-    *out = nullptr;
+    if (!out || !tt_poke(out, (void *)nullptr)) return (LONG)0x80004003u /* E_POINTER */;
     if (!clsid || !iid || !tt_mem_readable(clsid, 16) || !tt_mem_readable(iid, 16)) return (LONG)0x80070057u;
     return (LONG)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
 }
@@ -12351,8 +12501,8 @@ static WINAPI LONG tt_DllUnregisterServer(void) { return 0; }
 static WINAPI LONG tt_DllInstall(BOOL install, const WCHAR *cmdline) { (void)install; (void)cmdline; return 0; }
 static WINAPI void tt_GetProxyDllInfo(const void ***info, const void **clsid)
 {
-    if (info && tt_mem_writable(info, sizeof *info)) *info = nullptr;
-    if (clsid && tt_mem_writable(clsid, sizeof *clsid)) *clsid = nullptr;
+    if (info) tt_poke(info, (const void **)nullptr);
+    if (clsid) tt_poke(clsid, (const void *)nullptr);
 }
 static WINAPI DWORD tt_DispatchAPICall(DWORD id, void *p2, void *p3, void *p4)
 {
@@ -12361,7 +12511,9 @@ static WINAPI DWORD tt_DispatchAPICall(DWORD id, void *p2, void *p3, void *p4)
 }
 static WINAPI const char *tt__GetFileExtensionFromUrl(const char *url, DWORD url_len, char *ext, DWORD *ext_len)
 {
-    if (!url || !ext_len || !tt_mem_writable(ext_len, sizeof *ext_len)) return nullptr;
+    DWORD cap = 0;
+    if (!url || !ext_len || !tt_peek_copy(&cap, ext_len, sizeof cap) || !tt_mem_writable(ext_len, sizeof *ext_len))
+        return nullptr;
     size_t n = url_len;
     if (!n) { if (!tt_peek_len(url, &n)) return nullptr; }
     else if (!tt_mem_readable(url, n)) return nullptr;
@@ -12374,11 +12526,13 @@ static WINAPI const char *tt__GetFileExtensionFromUrl(const char *url, DWORD url
     while (slash > base && slash[-1] != '/') slash--;
     const char *dot = nullptr;
     for (const char *p = end; p > slash; p--) if (p[-1] == '.') { dot = p; break; }
-    if (!dot || dot >= end) { *ext_len = 0; return nullptr; }
+    if (!dot || dot >= end) { tt_poke(ext_len, (DWORD)0); return nullptr; }
     size_t el = (size_t)(end - dot);
-    if (!ext || *ext_len < el + 1 || !tt_mem_writable(ext, el + 1)) { *ext_len = (DWORD)(el + 1); return nullptr; }
-    memcpy(ext, dot, el); ext[el] = 0;
-    *ext_len = (DWORD)el;
+    if (!ext || cap < el + 1 || !tt_mem_writable(ext, el + 1)) { tt_poke(ext_len, (DWORD)(el + 1)); return nullptr; }
+    const char nul = 0;
+    if (!tt_mem_writable(ext_len, sizeof *ext_len) || !tt_poke_copy(ext, dot, el) ||
+        !tt_poke_copy(ext + el, &nul, 1) || !tt_poke(ext_len, (DWORD)el))
+        return nullptr;
     return ext;
 }
 
@@ -12391,7 +12545,8 @@ static BOOL cookie_domain_legal(const WCHAR *domain, size_t dl, const WCHAR *ful
     if (!dl || domain[0] == u'.' || !fl || full[0] == u'.') { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
     if (dl > fl || !std::count(domain, domain + dl, u'.') || !std::count(full, full + fl, u'.')) return FALSE;
     /* a public suffix ("co.uk") is no cookie domain, like a dotless one (Win11 26100) */
-    std::u16string low(dl, u'\0');
+    std::u16string low;
+    if (!tt::try_str_reset_resize(low, dl)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (size_t i = 0; i < dl; i++) low[i] = (char16_t)tt_downcase16_hot(domain[i]);
     if (tt_http_public_suffix(u8((const WCHAR *)low.c_str()), true)) return FALSE;
     const WCHAR *tail = full + fl - dl;
@@ -12407,7 +12562,19 @@ static WINAPI BOOL tt_IsDomainLegalCookieDomainW(const WCHAR *domain, const WCHA
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    return cookie_domain_legal(domain, dl, full, fl);
+    std::vector<WCHAR> wd, wf;
+    if (!tt::try_vec_grow(wd, dl + 1) || !tt::try_vec_grow(wf, fl + 1)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    wd.resize(dl + 1, 0);
+    wf.resize(fl + 1, 0);
+    if ((dl && !tt_peek_copy(wd.data(), domain, dl * sizeof(WCHAR))) ||
+        (fl && !tt_peek_copy(wf.data(), full, fl * sizeof(WCHAR)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return cookie_domain_legal(wd.data(), dl, wf.data(), fl);
 }
 /* #116 (noname; older wininet spelt it "IsDomainlegalCookieDomainA"): the ANSI form */
 static WINAPI BOOL tt_IsDomainlegalCookieDomainA(const char *domain, const char *full)
@@ -12417,10 +12584,25 @@ static WINAPI BOOL tt_IsDomainlegalCookieDomainA(const char *domain, const char 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    std::string sd, sf;
+    if (!tt::try_str_reset_resize(sd, dl) || !tt::try_str_reset_resize(sf, fl)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if ((dl && !tt_peek_copy(&sd[0], domain, dl)) || (fl && !tt_peek_copy(&sf[0], full, fl))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     auto m2w = TT_BUILTIN_FN("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int);
-    std::vector<WCHAR> wd(dl + 1), wf(fl + 1);
-    int nd = dl && m2w ? m2w(0 /* CP_ACP */, 0, domain, (int)dl, wd.data(), (int)dl) : 0;
-    int nf = fl && m2w ? m2w(0 /* CP_ACP */, 0, full, (int)fl, wf.data(), (int)fl) : 0;
+    std::vector<WCHAR> wd, wf;
+    if (!tt::try_vec_grow(wd, dl + 1) || !tt::try_vec_grow(wf, fl + 1)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    wd.resize(dl + 1, 0);
+    wf.resize(fl + 1, 0);
+    int nd = dl && m2w ? m2w(0 /* CP_ACP */, 0, sd.data(), (int)dl, wd.data(), (int)dl) : 0;
+    int nf = fl && m2w ? m2w(0 /* CP_ACP */, 0, sf.data(), (int)fl, wf.data(), (int)fl) : 0;
     return cookie_domain_legal(wd.data(), (size_t)nd, wf.data(), (size_t)nf);
 }
 
@@ -12453,29 +12635,50 @@ static BOOL import_cookie_file(const WCHAR *path)
     HANDLE h = cf(path, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
     constexpr size_t CHUNK = 64u << 10;
-    std::unique_ptr<char[]> buf(new (std::nothrow) char[CHUNK]);
+    char *buf = (char *)tt_heap_alloc(CHUNK, false);   /* < 2 GiB guest heap for non-LAA i386 clamped ReadFile probe */
     if (!buf) { ch(h); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::UnwindUndo free_buf(buf, [](void *p) { if (p) tt_heap_free(p); });
     std::string line;
     DWORD got = 0, err = 0;
     BOOL ok;
+    bool oom = false;
     auto flush_line = [&]() {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         err = line.find('\0') != std::string::npos || tt_http_cookie_import_line(tt_http_share_global(), line.c_str()) ? 0 : 123 /* ERROR_INVALID_NAME */;
         line.clear();
     };
-    while ((ok = rf(h, buf.get(), (DWORD)CHUNK, &got, nullptr)) && got) {
+    auto append_line = [&](const char *src, size_t n) -> bool {
+        if (!n) return true;
+        size_t want = 0;
+        if (!tt::checked_add(line.size(), n, &want)) return false;
+        if (want > line.capacity()) {
+            size_t grow = std::max(line.capacity() <= line.max_size() / 2 ? line.capacity() * 2 : want, want);
+            size_t bytes = 0;
+            if (grow > line.max_size() || !tt::checked_add(grow, (size_t)1, &bytes) || !tt::try_alloc_probe(bytes))
+                return false;
+        }
+        line.append(src, n);
+        return true;
+    };
+    while ((ok = rf(h, buf, (DWORD)CHUNK, &got, nullptr)) && got) {
         size_t a = 0;
         while (a < got) {
-            const char *nl = (const char *)memchr(buf.get() + a, '\n', got - a);
-            if (!nl) { line.append(buf.get() + a, got - a); break; }
-            size_t e = (size_t)(nl - buf.get());
-            line.append(buf.get() + a, e - a);
+            const char *nl = (const char *)memchr(buf + a, '\n', got - a);
+            if (!nl) {
+                if (!append_line(buf + a, got - a)) { oom = true; ok = FALSE; break; }
+                break;
+            }
+            size_t e = (size_t)(nl - buf);
+            if (!append_line(buf + a, e - a)) { oom = true; ok = FALSE; break; }
             flush_line();
             a = e + 1;
         }
+        if (oom) break;
     }
-    DWORD rerr = ok ? 0 : tt_get_last_error();
+    DWORD rerr = oom ? ERROR_NOT_ENOUGH_MEMORY : (ok ? 0 : tt_get_last_error());
     ch(h);
+    free_buf.end();
+    tt_heap_free(buf);
     if (!ok) { tt_set_last_error(rerr); return FALSE; }
     if (!line.empty()) flush_line();
     tt_set_last_error(err);
@@ -12486,10 +12689,49 @@ static BOOL export_cookie_file(const WCHAR *path, BOOL append)
     auto cf = TT_BUILTIN_FN("kernel32", CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     auto wf = TT_BUILTIN_FN("kernel32", WriteFile, BOOL, HANDLE, const void *, DWORD, DWORD *, void *);
     auto ch = TT_BUILTIN_FN("kernel32", CloseHandle, BOOL, HANDLE);
-    if (!cf || !wf || !ch) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    auto gft = TT_BUILTIN_FN("kernel32", GetFileType, DWORD, HANDLE);
+    auto sfpe = TT_BUILTIN_FN("kernel32", SetFilePointerEx, BOOL, HANDLE, LONGLONG, LONGLONG *, DWORD);
+    auto seof = TT_BUILTIN_FN("kernel32", SetEndOfFile, BOOL, HANDLE);
+    if (!cf || !wf || !ch || !gft || !sfpe || !seof) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    auto write_staged = [&](HANDLE h, const std::string &data) -> DWORD {
+        if (data.empty()) return 0;
+        const size_t chunk_sz = std::min<size_t>(data.size(), 64u << 10);
+        char *stage = (char *)tt_heap_alloc(chunk_sz, false);   /* < 2 GiB guest heap for non-LAA i386 clamped WriteFile probe */
+        if (!stage) return ERROR_NOT_ENOUGH_MEMORY;
+        tt::UnwindUndo free_stage(stage, [](void *p) { if (p) tt_heap_free(p); });
+        DWORD err = 0;
+        for (size_t off = 0; off < data.size();) {
+            DWORD n = (DWORD)std::min<size_t>(data.size() - off, chunk_sz);
+            memcpy(stage, data.data() + off, n);
+            DWORD put = 0;
+            if (!wf(h, stage, n, &put, nullptr) || !put) {
+                err = tt_get_last_error();
+                if (!err) err = ERROR_WRITE_FAULT;
+                break;
+            }
+            off += put;
+        }
+        free_stage.end();
+        tt_heap_free(stage);
+        return err;
+    };
     if (!append) {
         const std::string all = "# Netscape HTTP Cookie File\n" + tt_http_cookies_netscape(tt_http_share_global());
-        const DWORD e = tt_save_file(path, all.data(), all.size(), 1, true);
+        HANDLE h = cf(path, 0x40000000u /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 4 /* OPEN_ALWAYS */, 0x80, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return FALSE;
+        DWORD attrs = 0, e = tt_file_anew(h, &attrs);
+        const bool is_disk = gft(h) == 1 /* FILE_TYPE_DISK */;
+        tt_save_lock lk;
+        if (!e && is_disk) e = lk.lock(h);
+        if (!e && is_disk && !sfpe(h, 0, nullptr, 0 /* FILE_BEGIN */)) e = tt_get_last_error();
+        if (!e) e = write_staged(h, all);
+        if (!e && is_disk) {
+            e = tt_handle_close_error(h);
+            if (!e && !seof(h)) e = tt_get_last_error();
+        }
+        lk.unlock();
+        if (!e && attrs) tt_file_anew(h, &attrs);
+        ch(h);
         tt_set_last_error(e);
         return !e;
     }
@@ -12498,9 +12740,7 @@ static BOOL export_cookie_file(const WCHAR *path, BOOL append)
     if (h == INVALID_HANDLE_VALUE) return FALSE;
     bool existed = tt_get_last_error() == 183 /* ERROR_ALREADY_EXISTS */;
     std::string out = (existed ? "" : "# Netscape HTTP Cookie File\n") + tt_http_cookies_netscape(tt_http_share_global());
-    DWORD put = 0, err = 0;
-    for (size_t off = 0; off < out.size(); off += put)
-        if (!wf(h, out.data() + off, (DWORD)std::min<size_t>(out.size() - off, 1u << 20), &put, nullptr) || !put) { err = tt_get_last_error(); if (!err) err = ERROR_WRITE_FAULT; break; }   /* never a silent short file */
+    DWORD err = write_staged(h, out);
     ch(h);
     if (err) { tt_set_last_error(err); return FALSE; }
     tt_set_last_error(0);
@@ -12512,7 +12752,8 @@ static bool cookie_path_w(const WCHAR *p, std::u16string &out)
     size_t n = 0;
     if (!tt_safe_cwcsnlen(p, 32767, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (!n) { tt_set_last_error(3u /* ERROR_PATH_NOT_FOUND */); return false; }
-    out.assign((const char16_t *)p, n);
+    if (!tt::try_str_reset_resize(out, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (!tt_peek_copy(&out[0], p, n * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     return true;
 }
 static bool cookie_path_a(const char *p, std::u16string &out)
@@ -12521,9 +12762,14 @@ static bool cookie_path_a(const char *p, std::u16string &out)
     size_t n = 0;
     if (!tt_safe_cstrnlen(p, 32767, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (!n) { tt_set_last_error(3u /* ERROR_PATH_NOT_FOUND */); return false; }
-    tt::A16 w(p, (int)n);
+    std::string snap;
+    if (!tt::try_str_reset_resize(snap, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (!tt_peek_copy(&snap[0], p, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    tt::A16 w(snap.c_str(), (int)n);
     if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-    out = (const char16_t *)w.c_str();
+    std::u16string_view sv((const char16_t *)w.c_str());
+    if (!tt::try_str_reset_resize(out, sv.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (!sv.empty()) memcpy(&out[0], sv.data(), sv.size() * sizeof(char16_t));
     return true;
 }
 static WINAPI BOOL tt_ImportCookieFileW(const WCHAR *path) { std::u16string p; return cookie_path_w(path, p) && import_cookie_file((const WCHAR *)p.c_str()); }

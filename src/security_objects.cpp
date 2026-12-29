@@ -204,16 +204,28 @@ static bool owner_allowed(const void *sid, token *tok = nullptr)
 /* a SACL of only mandatory labels needs no SeSecurityPrivilege; an empty or a NULL one does (bug: they did not) */
 static bool sacl_needs_privilege(const ACL_ *sacl)
 {
-    if (!sacl || !sacl->AceCount) return true;
-    const BYTE *p = (const BYTE *)(sacl + 1);
-    for (WORD i = 0; i < sacl->AceCount; i++, p += tt_rd16_le(p + 2)) if (p[0] != 0x11) return true;
+    if (!sacl || !sacl->AceCount || sacl->AclSize < sizeof(ACL_)) return true;
+    const BYTE *p = (const BYTE *)(sacl + 1), *lim = (const BYTE *)sacl + sacl->AclSize;
+    for (WORD i = 0; i < sacl->AceCount; i++) {
+        if ((size_t)(lim - p) < 4u) return true;
+        WORD ace_sz = tt_rd16_le(p + 2);
+        if (ace_sz < 4u || (size_t)ace_sz > (size_t)(lim - p)) return true;
+        if (p[0] != 0x11) return true;
+        p += ace_sz;
+    }
     return false;
 }
 static bool sacl_has_label(const ACL_ *sacl)
 {
-    if (!sacl) return false;
-    const BYTE *p = (const BYTE *)(sacl + 1);
-    for (WORD i = 0; i < sacl->AceCount; i++, p += tt_rd16_le(p + 2)) if (p[0] == 0x11) return true;
+    if (!sacl || sacl->AclSize < sizeof(ACL_)) return false;
+    const BYTE *p = (const BYTE *)(sacl + 1), *lim = (const BYTE *)sacl + sacl->AclSize;
+    for (WORD i = 0; i < sacl->AceCount; i++) {
+        if ((size_t)(lim - p) < 4u) break;
+        WORD ace_sz = tt_rd16_le(p + 2);
+        if (ace_sz < 4u || (size_t)ace_sz > (size_t)(lim - p)) break;
+        if (p[0] == 0x11) return true;
+        p += ace_sz;
+    }
     return false;
 }
 static DWORD caller_il_rid(void)
@@ -227,13 +239,18 @@ static DWORD caller_il_rid(void)
 /* Win11 26100 (sweep190 q1440.labels.*): mandatory labels above the caller's IL (e.g. SYSTEM 0x4000) need SeRelabelPrivilege (32) */
 static bool sacl_label_needs_relabel(const ACL_ *sacl, DWORD limit_il)
 {
-    if (!sacl) return false;
-    const BYTE *p = (const BYTE *)(sacl + 1);
-    for (WORD i = 0; i < sacl->AceCount; i++, p += tt_rd16_le(p + 2)) {
-        if (p[0] != 0x11) continue;
-        const BYTE *sid = p + 8;
-        if (sid[0] == 1 && sid[1] == 1 && memcmp(sid + 2, "\0\0\0\0\0\x10", 6) == 0 && tt_rd32_le(sid + 8) > limit_il)
-            return true;
+    if (!sacl || sacl->AclSize < sizeof(ACL_)) return false;
+    const BYTE *p = (const BYTE *)(sacl + 1), *lim = (const BYTE *)sacl + sacl->AclSize;
+    for (WORD i = 0; i < sacl->AceCount; i++) {
+        if ((size_t)(lim - p) < 4u) break;
+        WORD ace_sz = tt_rd16_le(p + 2);
+        if (ace_sz < 4u || (size_t)ace_sz > (size_t)(lim - p)) break;
+        if (p[0] == 0x11 && ace_sz >= 20u) {
+            const BYTE *sid = p + 8;
+            if (sid[0] == 1 && sid[1] == 1 && memcmp(sid + 2, "\0\0\0\0\0\x10", 6) == 0 && tt_rd32_le(sid + 8) > limit_il)
+                return true;
+        }
+        p += ace_sz;
     }
     return false;
 }
@@ -275,10 +292,15 @@ std::vector<BYTE> tt_sec::merge_labels(const ACL_ *stored, const ACL_ *given)
     std::vector<BYTE> aces; WORD n = 0;
     for (int pass = 0; pass < 2; pass++) {
         const ACL_ *a = pass ? stored : given;
-        if (!a) continue;
-        const BYTE *p = (const BYTE *)(a + 1);
-        for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2))
+        if (!a || a->AclSize < sizeof(ACL_)) continue;
+        const BYTE *p = (const BYTE *)(a + 1), *lim = (const BYTE *)a + a->AclSize;
+        for (WORD i = 0; i < a->AceCount; i++) {
+            if ((size_t)(lim - p) < 4u) break;
+            WORD ace_sz = tt_rd16_le(p + 2);
+            if (ace_sz < 8u || (size_t)ace_sz > (size_t)(lim - p)) break;
             if ((p[0] == 0x11) == !pass) ace_put(aces, n, p, p[1], tt_rd32_le(p + 4), nullptr);
+            p += ace_sz;
+        }
     }
     return make_acl(aces, n, given ? acl_rev(given) : stored ? acl_rev(stored) : 2);
 }
@@ -802,20 +824,35 @@ static bool creation_parts(const sd_view &in, const GENERIC_MAPPING_ *map, bool 
      * (AI), and processes/threads automatically add SYSTEM_MANDATORY_LABEL_NO_READ_UP (NR) to the label mask. */
     if ((what & 8) && v.part[2] && sacl_has_label((const ACL_ *)v.part[2])) {
         v.ctrl |= 0x0800u;
-        if (proc_or_thr && !out.sacl.empty()) {
+        if (proc_or_thr && out.sacl.size() >= sizeof(ACL_)) {
             ACL_ *a = (ACL_ *)out.sacl.data();
-            BYTE *p = (BYTE *)(a + 1);
-            for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2))
-                if (p[0] == 0x11) tt_wr32_le(p + 4, tt_rd32_le(p + 4) | 2u /* SYSTEM_MANDATORY_LABEL_NO_READ_UP */);
+            if (a->AclSize >= sizeof(ACL_) && a->AclSize <= out.sacl.size()) {
+                BYTE *p = (BYTE *)(a + 1), *lim = (BYTE *)a + a->AclSize;
+                for (WORD i = 0; i < a->AceCount; i++) {
+                    if ((size_t)(lim - p) < 4u) break;
+                    WORD ace_sz = tt_rd16_le(p + 2);
+                    if (ace_sz < 8u || (size_t)ace_sz > (size_t)(lim - p)) break;
+                    if (p[0] == 0x11) tt_wr32_le(p + 4, tt_rd32_le(p + 4) | 2u /* SYSTEM_MANDATORY_LABEL_NO_READ_UP */);
+                    p += ace_sz;
+                }
+            }
         }
     }
     return what != 0;
 }
 static bool inherits_any(const eff_dacl &d, bool container)
 {
-    if (d.null || d.acl.empty()) return false;
-    const ACL_ *a = (const ACL_ *)d.acl.data(); const BYTE *p = (const BYTE *)(a + 1);
-    for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2)) if (p[1] & (container ? 0x03 : 0x01)) return true;
+    if (d.null || d.acl.size() < sizeof(ACL_)) return false;
+    const ACL_ *a = (const ACL_ *)d.acl.data();
+    if (a->AclSize < sizeof(ACL_) || a->AclSize > d.acl.size()) return false;
+    const BYTE *p = (const BYTE *)(a + 1), *lim = (const BYTE *)a + a->AclSize;
+    for (WORD i = 0; i < a->AceCount; i++) {
+        if ((size_t)(lim - p) < 4u) break;
+        WORD ace_sz = tt_rd16_le(p + 2);
+        if (ace_sz < 4u || (size_t)ace_sz > (size_t)(lim - p)) break;
+        if (p[1] & (container ? 0x03 : 0x01)) return true;
+        p += ace_sz;
+    }
     return false;
 }
 static DWORD file_created(int fd, const std::string &path, bool dir, const void *sa)
@@ -1072,9 +1109,17 @@ DWORD tt_file_own_dacl_denies(const char *upath, DWORD desired)
     stored_t st = stored_sd(-1, upath);
     sd_view v;
     if (st.sd.empty() || !view_sd((const SD_ *)st.sd.data(), st.sd.size(), v) || !(v.ctrl & 4) || !v.part[3]) return 0;
-    const ACL_ *a = (const ACL_ *)v.part[3]; const BYTE *p = (const BYTE *)(a + 1);
+    const ACL_ *a = (const ACL_ *)v.part[3];
+    if (a->AclSize < sizeof(ACL_)) return 0;
+    const BYTE *p = (const BYTE *)(a + 1), *lim = (const BYTE *)a + a->AclSize;
     if (!a->AceCount && !st.dyn) return e;   /* set, and nobody is in it */
-    for (WORD i = 0; i < a->AceCount; i++, p += tt_rd16_le(p + 2)) if (!(p[1] & 0x10 /* INHERITED_ACE */)) return e;
+    for (WORD i = 0; i < a->AceCount; i++) {
+        if ((size_t)(lim - p) < 4u) break;
+        WORD ace_sz = tt_rd16_le(p + 2);
+        if (ace_sz < 4u || (size_t)ace_sz > (size_t)(lim - p)) break;
+        if (!(p[1] & 0x10 /* INHERITED_ACE */)) return e;
+        p += ace_sz;
+    }
     return 0;
 }
 /* Resolve a Windows file path via tt_ads_resolve_unix (enforcing verbatim '..' checks) and open a pinned
@@ -1147,11 +1192,13 @@ static DWORD file_sec_access_check(int fd, const char *upath, const stored_t &st
      * (tt_mic_denied only masks file_mapping.GenericWrite = 0x116). */
     if (need & 0x010C0000u) {
         DWORD label = 8192u /* Medium */, policy = 1u /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */;
-        if (const ACL_ *s = (const ACL_ *)v.part[2]) {
-            const BYTE *p = (const BYTE *)(s + 1);
+        if (const ACL_ *s = (const ACL_ *)v.part[2]; s && s->AclSize >= sizeof(ACL_)) {
+            const BYTE *p = (const BYTE *)(s + 1), *lim = (const BYTE *)s + s->AclSize;
             for (WORD i = 0; i < s->AceCount; i++) {
+                if ((size_t)(lim - p) < 4u) break;
                 WORD sz = tt_rd16_le(p + 2);
-                if (p[0] == 0x11 && !(p[1] & 0x08) && p[9] >= 1) {
+                if (sz < 4u || (size_t)sz > (size_t)(lim - p)) break;
+                if (p[0] == 0x11 && !(p[1] & 0x08) && sz >= 20u && p[9] >= 1 && (size_t)sz >= 16u + 4u * (size_t)p[9]) {
                     policy = tt_rd32_le(p + 4);
                     label = tt_rd32_le(p + 8 + 8 + 4 * (p[9] - 1));
                     break;
@@ -1215,9 +1262,15 @@ static std::vector<BYTE> key_sd_of(const std::vector<std::vector<BYTE>> &chain, 
             sd_view s = {};
             if (chain[i].empty() || !view_sd((const SD_ *)chain[i].data(), chain[i].size(), s) || !(s.ctrl & 0x10) || !s.part[2]) continue;
             const ACL_ *sacl = (const ACL_ *)s.part[2];
-            const BYTE *p = (const BYTE *)(sacl + 1);
-            for (WORD j = 0; j < sacl->AceCount; j++, p += tt_rd16_le(p + 2))
+            if (sacl->AclSize < sizeof(ACL_)) continue;
+            const BYTE *p = (const BYTE *)(sacl + 1), *lim = (const BYTE *)sacl + sacl->AclSize;
+            for (WORD j = 0; j < sacl->AceCount; j++) {
+                if ((size_t)(lim - p) < 4u) break;
+                WORD ace_sz = tt_rd16_le(p + 2);
+                if (ace_sz < 4u || (size_t)ace_sz > (size_t)(lim - p)) break;
                 if (p[0] == 0x11 && (p[1] & 2 /* CONTAINER_INHERIT_ACE */)) { ace = p; break; }
+                p += ace_sz;
+            }
         }
         sid_buf low = make_sid(16, { 4096 });
         BYTE mine[8 + 12];

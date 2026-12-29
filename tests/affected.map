@@ -21998,3 +21998,8 @@ src/ole32_propset.cpp                     ^test_h45_p0_com_stor_1440\b
 src/ole32_storage.cpp                     ^test_h45_p0_com_stor_1440\b
 src/ole32_ole.cpp                         ^test_h45_p0_com_stor_1440\b
 tests/test_h45_p0_com_stor_1440.c         ^test_h45_p0_com_stor_1440\b
+# test_h45_p0_sec_sd_inet_1440: Hunt 45 P0/P1 (H45-SIB-01, H43-SNI-01, H45-CS-03, H45-CS-06)
+src/security_objects.cpp                  ^test_h45_p0_sec_sd_inet_1440\b
+src/security_sd.cpp                       ^test_h45_p0_sec_sd_inet_1440\b
+src/wininet.cpp                           ^test_h45_p0_sec_sd_inet_1440\b
+tests/test_h45_p0_sec_sd_inet_1440.c      ^test_h45_p0_sec_sd_inet_1440\b
