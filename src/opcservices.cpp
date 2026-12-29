@@ -317,7 +317,7 @@ static bool get_uri_raw_u16(IUri *uri, std::u16string &out)
     if ((uintptr_t)b < 4 || !tt_mem_readable((const uint8_t *)b - 4, 4))
         return false;
     UINT byte_len = 0;
-    if (!tt_peek_copy(&byte_len, (const uint8_t *)b - 4, sizeof(byte_len)))
+    if (!tt_probe_peek_copy(&byte_len, (const uint8_t *)b - 4, sizeof(byte_len)))
         return false;
     size_t len = (size_t)(byte_len / sizeof(WCHAR));
     size_t payload = 0;
@@ -337,7 +337,7 @@ static bool get_uri_raw_u16(IUri *uri, std::u16string &out)
         }
     }
     out.resize(len);
-    if (payload && !tt_peek_copy(out.data(), b, payload)) {
+    if (payload && !tt_probe_peek_copy(out.data(), b, payload)) {
         out.clear();
         tt_SysFreeString(b);
         return false;

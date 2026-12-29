@@ -8573,7 +8573,11 @@ xslt = "deps/lib/%s/libxslt.so.1" % arch
 if os.path.isfile(os.path.join(root, xslt)):
     if "src/msxml.cpp" not in run_mk("-W", xslt, "%s/msxml.o" % bdir):
         fail("A5 libxslt did not invalidate msxml.o")
-    if "src/version.cpp" in run_mk("-W", xslt, "%s/version.o" % bdir):
+    base_v = run_mk("%s/version.o" % bdir)
+    if "src/version.cpp" not in base_v:
+        if "src/version.cpp" in run_mk("-W", xslt, "%s/version.o" % bdir):
+            fail("A5 libxslt spuriously invalidated version.o")
+    elif ("'%s'" % xslt) in run_mk("-d", "-W", xslt, "%s/version.o" % bdir):
         fail("A5 libxslt spuriously invalidated version.o")
 # A7: fuzz_stubs.o and safe_util_test emit -MMD -MP and track header deps via .d
 td = tempfile.mkdtemp(prefix="tt-bld-sibs-")
@@ -8778,6 +8782,7 @@ run "test_h32_comdat_b1_1440 (Hunt 32 P1 COMDAT tt_peek_table elimination across
 run "test_h32_sib_proc_ui_1440 (Hunt 32 proc/ui/orpc: WoW64 TEB64 SameTebFlags mirror, 32-bit TEB zero-page reuse, win32u >4MiB SFNT name table & >4M PolyPolyDraw, orpc rwlock+map STA calls)" "TEST_H32_SIB_PROC_UI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h32_sib_proc_ui_1440.exe
 run "test_h32_p281_unblk_1440 (Bug Hunt 32 P1/P2 unblocked: oleaut32/quartz *out TOCTOU, qwave/ws2_32_ext completion fences & handle rollbacks, cfgmgr32 rollbacks, devenum/gdiplus caps, msi costing & long paths, typelib long paths, pipe TPN8 & EINTR, clipboard EINTR)" "TEST_H32_P281_UNBLK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h32_p281_unblk_1440.exe
 run "test_h32_comdat_b3_1440 (Bug Hunt 32 H32-AV-05 COMDAT tt_peek_table wave b3: ole32_moniker, msxml_http, coremessaging, propsys, mfplat, mf_video_classes, urlmon, xinput, qedit, wscript, activeds, gamebar, shdocvw, mshtml_xhr, dxcore, dsound_fx)" "TEST_H32_COMDAT_B3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h32_comdat_b3_1440.exe
+run "test_h32_p0_mfsess_ptr_1440 (Bug Hunt 32 P0/P1/P2: mfsession LinkVec always_inline & custom-clock idle poll_proc, user32_pointer completed frame & contact reclamation, MSXML/MF COMDAT tt_peek_table elimination)" "TEST_H32_P0_MFSESS_PTR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h32_p0_mfsess_ptr_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

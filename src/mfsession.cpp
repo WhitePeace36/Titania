@@ -23,6 +23,7 @@
 #include "mf_dxva_ifaces.h"
 #include "rtworkq.h"
 #include "wasapi_com.h"
+#include "util/box_vec.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
 #include "util/com_slots.h"
@@ -244,8 +245,8 @@ public:
             for (auto &l : *vec) if (l.node) l.node->Release();
             delete vec;
         }
-        LinkVec() : v(new (std::nothrow) std::vector<Link>()), undo(v, drop, /*at_end=*/false) {}
-        ~LinkVec() { undo.end(); drop(v); }
+        __attribute__((always_inline)) LinkVec() : v(new (std::nothrow) std::vector<Link>()), undo(v, drop, /*at_end=*/false) {}
+        __attribute__((always_inline)) ~LinkVec() { undo.end(); drop(v); }
         LinkVec(const LinkVec &) = delete;
         LinkVec &operator=(const LinkVec &) = delete;
     };
@@ -831,13 +832,15 @@ public:
     }
     HRESULT WINAPI Clear() override
     {
-        std::vector<Node *> drop;
+        tt::CallRefs refs;
+        tt::BoxVec<Node *> drop_b;
+        if (!drop_b.v) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
-            drop.swap(nodes_);
+            drop_b.v->swap(nodes_);
         }
-        for (auto *n : drop) n->disconnect_all();
-        for (auto *n : drop) n->Release();
+        for (auto *n : *drop_b.v) refs.hold(n);
+        for (auto *n : *drop_b.v) n->disconnect_all();
         return S_OK;
     }
     HRESULT WINAPI CloneFrom(IMFTopology_ *topo) override
@@ -6101,7 +6104,8 @@ public:
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
         }
-        if (!tt_poke(caps, (DWORD)0x1u /* MFMEDIASOURCE_IS_LIVE */)) return E_POINTER;
+        DWORD v = 0x1u /* MFMEDIASOURCE_IS_LIVE */;
+        if (!tt_probe_poke_copy(caps, &v, sizeof v)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override
@@ -6115,7 +6119,7 @@ public:
         if (!pd_) return E_UNEXPECTED_;
         IMFPresentationDescriptor_ *clone = nullptr;
         HRESULT hr = pd_->Clone(&clone);
-        if (hr >= 0 && !tt_poke(out, clone)) { if (clone) clone->Release(); return E_POINTER; }
+        if (hr >= 0 && !tt_probe_poke_copy(out, &clone, sizeof clone)) { if (clone) clone->Release(); return E_POINTER; }
         return hr;
     }
     HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *fmt, const PROPVARIANT *pos) override;

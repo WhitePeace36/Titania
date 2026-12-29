@@ -1166,7 +1166,7 @@ struct IXpsOMObjectFactory1_ : IXpsOMObjectFactory_ {
     virtual HRESULT WINAPI CreateRemoteDictionaryResourceFromStream1(IStream_ *stream, void *partUri, void *resources, void **out) = 0;
 };
 
-static HRESULT copy_guest_filename(const WCHAR *filename, std::basic_string<WCHAR> &path)
+[[gnu::noinline, gnu::noipa]] static HRESULT copy_guest_filename(const WCHAR *filename, std::basic_string<WCHAR> &path)
 {
     size_t flen = 0;
     if (!tt_peek_len(filename, &flen)) return E_POINTER;
