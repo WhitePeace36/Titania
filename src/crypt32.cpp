@@ -2234,16 +2234,22 @@ static WINAPI BOOL tt_CertSetStoreProperty(void *h, DWORD id, DWORD flags, const
         BLOB b{}; memcpy(&b, data, sizeof b);
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
         if (b.cbData) {
-            void *probe = malloc(b.cbData);
-            __asm__ volatile("" : "+r"(probe) :: "memory");
-            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            free(probe);
+            if (!tt::try_vec_grow(payload, b.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
             payload.assign(b.pbData, b.pbData + b.cbData);
         }
     }
     tt::ScopedLock l(s->lock);
-    for (auto it = s->props.begin(); it != s->props.end(); ++it) if (it->id == id) { s->props.erase(it); break; }
-    if (data) s->props.push_back({ id, std::move(payload) });
+    for (auto it = s->props.begin(); it != s->props.end(); ++it) {
+        if (it->id == id) {
+            if (data) it->v = std::move(payload);
+            else s->props.erase(it);
+            return TRUE;
+        }
+    }
+    if (data) {
+        if (!tt::try_vec_grow(s->props, s->props.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        s->props.push_back({ id, std::move(payload) });
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_CertGetStoreProperty(void *h, DWORD id, void *out, DWORD *len)
@@ -2487,6 +2493,7 @@ bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
     if (kv.cProvParam && !tt_mem_readable(kv.rgProvParam, rpp_bytes)) return false;
     KEY_PROV_PARAM *params = nullptr;
     if (kv.cProvParam) {
+        if (!tt::can_alloc_hw(rpp_bytes)) return false;
         params = (KEY_PROV_PARAM *)malloc(rpp_bytes);
         if (!params) return false;
         memcpy(params, kv.rgProvParam, rpp_bytes);
@@ -2498,10 +2505,7 @@ bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
             return false;
         }
     }
-    void *probe = malloc(size ? size : 1);
-    __asm__ volatile("" : "+r"(probe) :: "memory");
-    if (!probe) { free(params); return false; }
-    free(probe);
+    if (!tt::try_vec_grow(o, size)) { free(params); return false; }
     o.assign(size, 0);
     store_kpi *h = (store_kpi *)o.data();
     store_kpp *pp = (store_kpp *)(h + 1);
@@ -2832,30 +2836,34 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
         BLOB b{}; memcpy(&b, data, sizeof b);
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
         if (b.cbData) {
-            void *probe = malloc(b.cbData);
-            __asm__ volatile("" : "+r"(probe) :: "memory");
-            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            free(probe);
+            if (!tt::try_vec_grow(v, b.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
             v.assign(b.pbData, b.pbData + b.cbData);
         }
     }
     auto apply_copy = [&](std::vector<prop> &list) -> bool {
         if (data) {
+            std::vector<BYTE> copy;
             if (!v.empty()) {
-                void *probe = malloc(v.size());
-                __asm__ volatile("" : "+r"(probe) :: "memory");
-                if (!probe) return false;
-                free(probe);
+                if (!tt::try_vec_grow(copy, v.size())) return false;
+                copy.assign(v.begin(), v.end());
             }
-            prop_set(list, id, v.data(), v.size());
+            for (auto &x : list) if (x.id == id) { x.v = std::move(copy); return true; }
+            if (!tt::try_vec_grow(list, list.size() + 1)) return false;
+            list.push_back({ id, std::move(copy) });
             return true;
         }
         for (auto it = list.begin(); it != list.end(); ++it) if (it->id == id) { list.erase(it); break; }
         return true;
     };
-    auto apply_move = [&](std::vector<prop> &list) {
-        if (data) return prop_set_move(list, id, std::move(v));
+    auto apply_move = [&](std::vector<prop> &list) -> bool {
+        if (data) {
+            for (auto &x : list) if (x.id == id) { x.v = std::move(v); return true; }
+            if (!tt::try_vec_grow(list, list.size() + 1)) return false;
+            list.push_back({ id, std::move(v) });
+            return true;
+        }
         for (auto it = list.begin(); it != list.end(); ++it) if (it->id == id) { list.erase(it); break; }
+        return true;
     };
     context *t = ctx_target(c);
     /* bug: 0x80000000 (IGNORE_PERSIST_ERROR) was taken for INHIBIT_PERSIST (0x40000000) */
@@ -2871,10 +2879,26 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
             if (err && !(flags & 0x80000000)) return fail(err);
             saved = !err;
         }
+        std::vector<BYTE> sha;
+        if (saved) {
+            if (!tt::try_vec_grow(sha, 20)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            sha.assign(data_sha1(t->d), data_sha1(t->d) + 20);
+        }
         tt::ScopedLock l(p->lock);
-        apply_move(p->list);
+        if (saved) {
+            bool has3 = false;
+            for (auto &x : p->list) if (x.id == 3) { has3 = true; break; }
+            size_t add = (data ? 1u : 0u) + (has3 ? 0u : 1u);
+            if (add && !tt::try_vec_grow(p->list, p->list.size() + add)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        if (!apply_move(p->list)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         for (auto &x : p->list) if (saved) x.local = false; else if (x.id == id) x.local = t->st && t->st->kind == SK_REG;
-        if (saved) { prop_set(p->list, 3, data_sha1(t->d), 20); rehash = true; }   /* as reg_write saved it */
+        if (saved) {
+            bool has3 = false;
+            for (auto &x : p->list) if (x.id == 3) { x.v = std::move(sha); has3 = true; break; }
+            if (!has3) p->list.push_back({ 3, std::move(sha) });
+            rehash = true;   /* as reg_write saved it */
+        }
         if (id == 6 && data && p->has_key_ctx) p->key_spec = spec;
         if (s) store_changed(s);
     }

@@ -105,13 +105,9 @@ bool read_guest_wstr_unbounded(const WCHAR *p, ws &out, bool allow_null = false)
     if (!tt_peek_len(p, &len)) return false;
     if (!len) return true;
     size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(char16_t), &bytes)) return false;
-    std::unique_ptr<char16_t[]> tmp(new (std::nothrow) char16_t[len]);
-    if (!tmp) return false;
-    if (!tt_peek_copy(tmp.get(), p, bytes)) return false;
-    size_t probe = 0;
-    if (!tt::checked_add(bytes, sizeof(char16_t), &probe) || !tt::try_alloc_probe(probe)) return false;
-    out.assign(tmp.get(), len);
+    if (!tt::checked_mul(len, sizeof(char16_t), &bytes) || !tt::try_str_reserve(out, len)) return false;
+    out.resize(len);
+    if (!tt_probe_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
     return true;
 }
 
@@ -119,6 +115,18 @@ template <class T> bool vec_ready(std::vector<T> &v, size_t add = 1)
 {
     size_t need = 0;
     return tt::checked_add(v.size(), add, &need) && tt::try_vec_grow(v, need);
+}
+
+template <class S> bool set_ready(const S &s, size_t node_bytes)
+{
+    size_t probe = node_bytes;
+    if (s.bucket_count() == 0 || s.size() >= s.bucket_count() - 1u) {
+        size_t rehash = 0;
+        if (!tt::checked_mul(std::max<size_t>(s.bucket_count(), (size_t)16u), 3u * sizeof(void *), &rehash) ||
+            !tt::checked_add(probe, rehash, &probe))
+            return false;
+    }
+    return tt::try_alloc_probe(probe);
 }
 
 /* the program's properties, each read once (its threads, and its objects that the callers ask, may change them): false for
@@ -751,11 +759,15 @@ void read_localized_strings(IDWriteLocalizedStrings *ls, std::vector<std::pair<w
         if (llen) { tt::AppCall app; lhr = ls->GetLocaleName(i, glb, (UINT32)lcap); }
         { tt::AppCall app; shr = ls->GetString(i, gsb, (UINT32)scap); }
         gbuf_undo.end();
-        if (!FAILED(shr) && slen && vec_ready(out) && tt::try_alloc_probe(tot_bytes)) {
+        if (!FAILED(shr) && slen && vec_ready(out)) {
             ws loc, val;
-            if (llen && !FAILED(lhr)) loc.assign((const char16_t *)glb, llen);
-            val.assign((const char16_t *)gsb, slen);
-            if (!val.empty()) out.push_back({ std::move(loc), std::move(val) });
+            bool ok_loc = !llen || FAILED(lhr) || tt::try_str_reserve(loc, llen);
+            bool ok_val = ok_loc && tt::try_str_reserve(val, slen);
+            if (ok_val) {
+                if (llen && !FAILED(lhr)) loc.assign((const char16_t *)glb, llen);
+                val.assign((const char16_t *)gsb, slen);
+                if (!val.empty()) out.push_back({ std::move(loc), std::move(val) });
+            }
         }
         tt_heap_free(gbuf);
     }
@@ -1016,6 +1028,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         std::unordered_set<ws> seen;
         for (const auto &e : entries) {
             for (const auto &kv : e->props[(size_t)id]) {
+                if (!set_ready(seen, sizeof(ws) + 32u) || !vec_ready(sl->items)) { sl->Release(); return E_OUTOFMEMORY; }
                 ws key = lower_ascii(kv.first) + ws(1, u'\0') + lower_ascii(kv.second);
                 if (seen.insert(std::move(key)).second) sl->items.push_back(kv);
             }
@@ -1039,6 +1052,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
             const auto &v = e->props[(size_t)id];
             if (v.empty()) continue;
             const auto &chosen = pick_preferred_value(v, prefs);
+            if (!set_ready(seen, sizeof(ws) + 32u) || !vec_ready(sl->items)) { sl->Release(); return E_OUTOFMEMORY; }
             if (seen.insert(lower_ascii(chosen.second)).second) sl->items.push_back(chosen);
         }
         *values = sl;
@@ -1137,6 +1151,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         std::vector<FontProp> own;
         if ((num_values && (!axis_values || !tt::checked_mul((size_t)num_values, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))) ||
             (property && !read_props(property, 1, own))) return E_INVALIDARG;
+        if (num_values && !tt::can_alloc_hw(cb)) return E_OUTOFMEMORY;
         std::unique_ptr<DWRITE_FONT_AXIS_VALUE_[]> av(num_values ? new (std::nothrow) DWRITE_FONT_AXIS_VALUE_[num_values] : nullptr);
         if (num_values) {
             if (!av) return E_OUTOFMEMORY;
@@ -1196,10 +1211,18 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         auto *st = new (std::nothrow) FirstResState();
         if (!st) return E_OUTOFMEMORY;
         refs.hold(st, [](void *p) { delete static_cast<FirstResState *>(p); });
-        st->seen_paths.reserve(entries.size());
+        if (!entries.empty()) {
+            size_t bbytes = 0;
+            if (!tt::checked_mul(std::max<size_t>(entries.size(), (size_t)16u), 3u * sizeof(void *), &bbytes) ||
+                !tt::try_alloc_probe(bbytes))
+                return E_OUTOFMEMORY;
+            st->seen_paths.reserve(entries.size());
+        }
         for (const auto &e : entries) {
             if (!e->unix_path.empty()) {
+                if (!set_ready(st->seen_paths, sizeof(PathKey) + 32u)) return E_OUTOFMEMORY;
                 if (!st->seen_paths.insert(PathKey{ &e->unix_path, e->index }).second) continue;
+                if (!vec_ready(st->picked)) return E_OUTOFMEMORY;
                 st->picked.push_back(e);
             } else {
                 bool handled = false;
@@ -1216,11 +1239,21 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                         if (ldr_ok) refs.undo(ldr);
                         bool ok_rk = !FAILED(hr2) && (rs == 0 || (rk != NULL && tt_mem_readable(rk, rs)));
                         if (ok_rk) {
-                            std::unique_ptr<char[]> rk_copy(rs ? new (std::nothrow) char[rs] : nullptr);
-                            if (rs == 0 || (rk_copy && tt_probe_peek_copy(rk_copy.get(), rk, rs))) {
+                            std::string key_str;
+                            bool key_ok = true;
+                            if (rs) {
+                                if (!tt::try_str_reserve(key_str, rs)) return E_OUTOFMEMORY;
+                                key_str.resize(rs);
+                                key_ok = tt_probe_peek_copy(&key_str[0], rk, rs);
+                            }
+                            if (key_ok) {
                                 handled = true;
-                                MemKey mk{ (void *)ldr, e->index, rs ? std::string(rk_copy.get(), rs) : std::string() };
-                                if (st->mem_seen_set.insert(std::move(mk)).second) st->picked.push_back(e);
+                                if (!set_ready(st->mem_seen_set, sizeof(MemKey) + 32u)) return E_OUTOFMEMORY;
+                                MemKey mk{ (void *)ldr, e->index, std::move(key_str) };
+                                if (st->mem_seen_set.insert(std::move(mk)).second) {
+                                    if (!vec_ready(st->picked)) return E_OUTOFMEMORY;
+                                    st->picked.push_back(e);
+                                }
                             }
                         }
                     }
@@ -1234,7 +1267,11 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                         }
                     }
                     if (!dup) {
-                        if (e->file) st->mem_seen_fallback.push_back(e.get());
+                        if (e->file) {
+                            if (!vec_ready(st->mem_seen_fallback)) return E_OUTOFMEMORY;
+                            st->mem_seen_fallback.push_back(e.get());
+                        }
+                        if (!vec_ready(st->picked)) return E_OUTOFMEMORY;
                         st->picked.push_back(e);
                     }
                 }
@@ -1259,6 +1296,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         size_t cb = 0;
         if (num_indices && (!indices || !tt::checked_mul((size_t)num_indices, sizeof(UINT32), &cb) || !tt_mem_readable(indices, cb)))
             return E_INVALIDARG;
+        if (num_indices && !tt::can_alloc_hw(cb)) return E_OUTOFMEMORY;
         std::unique_ptr<UINT32[]> snap(num_indices ? new (std::nothrow) UINT32[num_indices] : nullptr);
         if (num_indices) {
             if (!snap) return E_OUTOFMEMORY;
@@ -1269,13 +1307,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         auto *fs = new (std::nothrow) FontSet();
         if (!fs) return E_OUTOFMEMORY;
         if (num_indices) {
-            size_t vec_cb = 0;
-            if (!tt::checked_mul((size_t)num_indices, sizeof(std::shared_ptr<FontSetEntry>), &vec_cb)) {
-                fs->Release();
-                return E_OUTOFMEMORY;
-            }
-            if (!tt::try_alloc_probe(vec_cb)) { fs->Release(); return E_OUTOFMEMORY; }
-            fs->entries.reserve(num_indices);
+            if (!tt::try_vec_grow(fs->entries, num_indices)) { fs->Release(); return E_OUTOFMEMORY; }
             for (UINT32 i = 0; i < num_indices; i++)
                 fs->entries.push_back(entries[snap[i]]);
         }
@@ -1295,6 +1327,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         size_t cb = 0;
         if (num_ranges && (!axis_ranges || !tt::checked_mul((size_t)num_ranges, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_readable(axis_ranges, cb)))
             return E_INVALIDARG;
+        if (num_ranges && !tt::can_alloc_hw(cb)) return E_OUTOFMEMORY;
         std::unique_ptr<DWRITE_FONT_AXIS_RANGE_[]> ar(num_ranges ? new (std::nothrow) DWRITE_FONT_AXIS_RANGE_[num_ranges] : nullptr);
         if (num_ranges) {
             if (!ar) return E_OUTOFMEMORY;
@@ -1354,6 +1387,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if ((num_ranges && (!ranges || !tt::checked_mul((size_t)num_ranges, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_readable(ranges, cb))) ||
             (num_indices && !indices))
             return E_INVALIDARG;
+        if (num_ranges && !tt::can_alloc_hw(cb)) return E_OUTOFMEMORY;
         std::unique_ptr<DWRITE_FONT_AXIS_RANGE_[]> ar(num_ranges ? new (std::nothrow) DWRITE_FONT_AXIS_RANGE_[num_ranges] : nullptr);
         if (num_ranges) {
             if (!ar) return E_OUTOFMEMORY;
@@ -1561,6 +1595,7 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!family_name || !read_guest_wstr_unbounded(family_name, fam, false) || (allowed_simulations & ~3) != 0 ||
             (axis_value_count && (!axis_values || !tt::checked_mul((size_t)axis_value_count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))))
             return E_INVALIDARG;
+        if (axis_value_count && !tt::can_alloc_hw(cb)) return E_OUTOFMEMORY;
         std::unique_ptr<DWRITE_FONT_AXIS_VALUE_[]> ax_copy(axis_value_count ? new (std::nothrow) DWRITE_FONT_AXIS_VALUE_[axis_value_count] : nullptr);
         if (axis_value_count) {
             if (!ax_copy) return E_OUTOFMEMORY;
@@ -1876,8 +1911,6 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
             (num_ranges && (!axis_ranges || !tt::checked_mul((size_t)num_ranges, sizeof(DWRITE_FONT_AXIS_RANGE_), &rng_cb) || !tt_mem_readable(axis_ranges, rng_cb))) ||
             (num_properties && (!props || !tt::checked_mul((size_t)num_properties, sizeof(DWRITE_FONT_PROPERTY_), &prop_cb) || !tt_mem_readable(props, prop_cb))))
             return E_INVALIDARG;
-        size_t ax_tot = 0;
-        if (!tt::checked_add(val_cb, rng_cb, &ax_tot)) return E_OUTOFMEMORY;
         struct Work {
             std::vector<FontProp> own;
             std::shared_ptr<FontSetEntry> e;
@@ -1891,13 +1924,14 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         tt::UnwindUndo wk_undo(wk, [](void *p) { delete static_cast<Work *>(p); });
         wk->e = tt::try_make_shared<FontSetEntry>();
         if (!wk->e) return E_OUTOFMEMORY;
-        if (ax_tot && !tt::try_alloc_probe(ax_tot)) return E_OUTOFMEMORY;
         auto &e = wk->e;
         if (num_values) {
+            if (!tt::try_vec_grow(e->axis_values, num_values)) return E_OUTOFMEMORY;
             e->axis_values.resize(num_values);
             if (!tt_probe_peek_copy(e->axis_values.data(), axis_values, val_cb)) return E_INVALIDARG;
         }
         if (num_ranges) {
+            if (!tt::try_vec_grow(e->axis_ranges, num_ranges)) return E_OUTOFMEMORY;
             e->axis_ranges.resize(num_ranges);
             if (!tt_probe_peek_copy(e->axis_ranges.data(), axis_ranges, rng_cb)) return E_INVALIDARG;
         }
@@ -1960,7 +1994,7 @@ void build_system_fontset(void)
     auto *fs = new (std::nothrow) FontSet();
     if (!fs) return;
     fs->is_system = true;
-    fs->entries.reserve(descs.size());
+    if (!tt::try_vec_grow(fs->entries, descs.size())) { delete fs; return; }
     for (const DWriteFontDesc &d : descs) {
         auto e = entry_from_desc(d);
         if (!e) { delete fs; return; }
@@ -1990,7 +2024,7 @@ HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &u
     }
     std::vector<DWRITE_FONT_AXIS_VALUE_> own_axes;
     if (num_axes) {
-        if (!tt::try_alloc_probe(cb)) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(own_axes, num_axes)) return E_OUTOFMEMORY;
         own_axes.resize(num_axes);
         if (!tt_peek_copy(own_axes.data(), axes, cb)) return E_INVALIDARG;
     }
@@ -2030,7 +2064,7 @@ HRESULT dwrite_create_font_set1_from_descs(const std::vector<DWriteFontDesc> &de
     *out = NULL;
     auto *fs = new (std::nothrow) tt_dwrite_fontset::FontSet();
     if (!fs) return E_OUTOFMEMORY;
-    fs->entries.reserve(descs.size());
+    if (!tt::try_vec_grow(fs->entries, descs.size())) { delete fs; return E_OUTOFMEMORY; }
     for (const DWriteFontDesc &d : descs) {
         auto e = tt_dwrite_fontset::entry_from_desc(d);
         if (!e) { delete fs; return E_OUTOFMEMORY; }
@@ -2066,6 +2100,10 @@ HRESULT dwrite_create_system_font_set_instance(IDWriteFontSet2 **out, tt::IUnkno
     auto *fs = new (std::nothrow) tt_dwrite_fontset::FontSet();
     if (!fs) return E_OUTOFMEMORY;
     fs->is_system = true;
+    if (!tt::try_vec_grow(fs->entries, tt_dwrite_fontset::system_fontset->entries.size())) {
+        delete fs;
+        return E_OUTOFMEMORY;
+    }
     fs->entries = tt_dwrite_fontset::system_fontset->entries;
     if (owner) { owner->AddRef(); fs->owner = owner; }
     fs->detach_fn = detach;
@@ -2161,7 +2199,7 @@ HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteF
     if (!fontset) return E_INVALIDARG;
     std::vector<DWriteFontDesc> descs;
     if (auto fs = as_font_set(fontset)) {
-        descs.reserve(fs->entries.size());
+        if (!tt::try_vec_grow(descs, fs->entries.size())) return E_OUTOFMEMORY;
         for (const auto &e : fs->entries) {
             DWriteFontDesc d;
             d.unix_path = e->unix_path;

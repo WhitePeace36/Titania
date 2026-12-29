@@ -1915,11 +1915,14 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
             if (!puiRanges || !tt_mem_writable(puiRanges, sizeof *puiRanges)) return E_INVALIDARG;
             auto gfur = gdi<DWORD (WINAPI *)(HDC, GLYPHSET_ *)>("GetFontUnicodeRanges");
             DWORD bytes = gfur(hdc, nullptr);
-            if (!bytes) return E_FAIL;
-            std::vector<uint8_t> buf(bytes);
+            if (bytes < offsetof(GLYPHSET_, ranges)) return E_FAIL;
+            std::vector<uint8_t> buf;
+            if (!tt::try_vec_grow(buf, bytes)) return E_OUTOFMEMORY;
+            buf.resize(bytes);
             auto *gs = (GLYPHSET_ *)buf.data();
             if (!gfur(hdc, gs)) return E_FAIL;
-            UINT total = gs->cRanges;
+            size_t max_ranges = (bytes - offsetof(GLYPHSET_, ranges)) / sizeof(gs->ranges[0]);
+            UINT total = gs->cRanges <= max_ranges ? gs->cRanges : (UINT)max_ranges;
             if (!pUranges) {
                 *puiRanges = total;
                 return S_OK;
@@ -2474,23 +2477,24 @@ public:
         }
 
         std::vector<UINT> results;
-        auto push_unique = [&](UINT cp) {
-            if (results.size() >= cap) return;
-            for (UINT x : results) if (x == cp) return;
+        auto push_unique = [&](UINT cp) -> bool {
+            if (results.size() >= cap) return true;
+            for (UINT x : results) if (x == cp) return true;
+            if (!tt::try_vec_grow(results, results.size() + 1)) return false;
             results.push_back(cp);
+            return true;
         };
 
         if (puiPreferredCodePages && nPreferredCodePages > 0) {
             for (UINT i = 0; i < nPreferredCodePages && results.size() < cap; i++) {
                 UINT cp = puiPreferredCodePages[i];
-                if (text_fits_codepage(cp, lpWideCharStr, wlen))
-                    push_unique(cp);
+                if (text_fits_codepage(cp, lpWideCharStr, wlen) && !push_unique(cp))
+                    return E_OUTOFMEMORY;
             }
         }
         /* Always append universal Unicode encodings as fallbacks (Win11 order: UTF-8, UTF-7, UTF-16LE). */
-        push_unique(65001);
-        push_unique(65000);
-        push_unique(1200);
+        if (!push_unique(65001) || !push_unique(65000) || !push_unique(1200))
+            return E_OUTOFMEMORY;
 
         for (size_t i = 0; i < results.size(); i++) puiDetectedCodePages[i] = results[i];
         *pnDetectedCodePages = (UINT)results.size();
@@ -2534,11 +2538,18 @@ public:
         }
         if (hr == S_OK) {
             size_t nw = raw->size() / 2;
-            std::vector<WCHAR> wide(nw);
-            if (nw) memcpy(wide.data(), raw->data(), nw * 2);
-            hr = DetectOutboundCodePage(dwFlags, wide.data(), (UINT)nw,
-                                        puiPreferredCodePages, nPreferredCodePages,
-                                        puiDetectedCodePages, pnDetectedCodePages, lpSpecialChar);
+            std::vector<WCHAR> wide;
+            if (nw) {
+                if (!tt::try_vec_grow(wide, nw)) hr = E_OUTOFMEMORY;
+                else {
+                    wide.resize(nw);
+                    memcpy(wide.data(), raw->data(), nw * 2);
+                }
+            }
+            if (hr == S_OK)
+                hr = DetectOutboundCodePage(dwFlags, wide.data(), (UINT)nw,
+                                            puiPreferredCodePages, nPreferredCodePages,
+                                            puiDetectedCodePages, pnDetectedCodePages, lpSpecialChar);
         }
         raw_undo.end();
         delete raw;
@@ -2587,6 +2598,7 @@ bool tt_mlang_decode(UINT cp, const char *src, size_t n, std::u16string &out)
 {
     tt_mlang::mlang_buf<WCHAR> w;
     if (tt_mlang::mb_to_u16_vec(cp, src, n, w) < 0) return false;
+    if (!tt::try_str_reserve(out, w.size())) return false;
     out.assign((const char16_t *)w.data(), w.size());
     return true;
 }
