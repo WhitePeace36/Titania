@@ -137,23 +137,48 @@ ws env(const ws &n, bool *found = nullptr)
     if (found) *found = l != 0;
     if (!l) return ws();
     if (l < 512) return ws((const char16_t *)b, l);
-    ws v(l, u'\0');
-    l = GetEnvironmentVariableW_()(W(n), (WCHAR *)&v[0], l);
-    v.resize(l);
-    return v;
+    ws v;
+    for (int tries = 0; tries < 4; tries++) {
+        if (!tt::try_str_reset_resize(v, l)) return ws();
+        DWORD l2 = GetEnvironmentVariableW_()(W(n), (WCHAR *)&v[0], l);
+        if (!l2) return ws();
+        if (l2 < l) { v.resize(l2); return v; }
+        l = l2;
+    }
+    return ws();
 }
 void setenv_w(const ws &n, const ws *v) { SetEnvironmentVariableW_()(W(n), v ? W(*v) : nullptr); }
 ws cwd()
 {
     WCHAR b[1024];
     DWORD l = GetCurrentDirectoryW_()(1024, b);
-    return ws((const char16_t *)b, l < 1024 ? l : 0);
+    if (!l) return ws();
+    if (l < 1024) return ws((const char16_t *)b, l);
+    ws v;
+    for (int tries = 0; tries < 4; tries++) {
+        if (!tt::try_str_reset_resize(v, l)) return ws();
+        DWORD l2 = GetCurrentDirectoryW_()(l, (WCHAR *)&v[0]);
+        if (!l2) return ws();
+        if (l2 < l) { v.resize(l2); return v; }
+        l = l2;
+    }
+    return ws();
 }
 ws full_path(const ws &p)
 {
     WCHAR b[1024];
     DWORD l = GetFullPathNameW_()(W(p), 1024, b, nullptr);
-    return l && l < 1024 ? ws((const char16_t *)b, l) : p;
+    if (!l) return p;
+    if (l < 1024) return ws((const char16_t *)b, l);
+    ws v;
+    for (int tries = 0; tries < 4; tries++) {
+        if (!tt::try_str_reset_resize(v, l)) return p;
+        DWORD l2 = GetFullPathNameW_()(W(p), l, (WCHAR *)&v[0], nullptr);
+        if (!l2) return p;
+        if (l2 < l) { v.resize(l2); return v; }
+        l = l2;
+    }
+    return p;
 }
 DWORD attrs(const ws &p) { return GetFileAttributesW_()(W(p)); }
 bool exists(const ws &p) { return attrs(p) != 0xFFFFFFFF; }

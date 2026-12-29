@@ -20964,3 +20964,13 @@ src/msi_product.cpp                   ^test_h33_p3_sc12_cfg_assoc_1440\b
 src/samlib.cpp                        ^test_h33_p3_sc12_cfg_assoc_1440\b
 src/shlwapi_assoc.cpp                 ^test_h33_p3_sc12_cfg_assoc_1440\b
 tests/test_h33_p3_sc12_cfg_assoc_1440.c ^test_h33_p3_sc12_cfg_assoc_1440\b
+
+# test_h33_p2_cli_vm_dplay_1440: Bug Hunt 33 P2/P3 (GetLargePageMinimum 0-XMM, uncapped dplay, wer WerRef, >1024-WCHAR cli paths)
+src/dplay.cpp                         ^test_h33_p2_cli_vm_dplay_1440\b
+src/cmd_exe.cpp                       ^test_h33_p2_cli_vm_dplay_1440\b
+src/attrib_exe.cpp                    ^test_h33_p2_cli_vm_dplay_1440\b
+src/cli_text_exe.cpp                  ^test_h33_p2_cli_vm_dplay_1440\b
+src/cli_wscript_exe.cpp               ^test_h33_p2_cli_vm_dplay_1440\b
+src/kernel32_vm.cpp                   ^test_h33_p2_cli_vm_dplay_1440\b
+src/wer.cpp                           ^test_h33_p2_cli_vm_dplay_1440\b
+tests/test_h33_p2_cli_vm_dplay_1440.c ^test_h33_p2_cli_vm_dplay_1440\b

@@ -775,11 +775,31 @@ static int wsh_main(bool is_cscript)
 
     if (is_cscript && show_logo) print_cscript_banner();
 
-    WCHAR path_buf[1024] = {};
-    WCHAR *file_part = nullptr;
-    DWORD fl = cli::GetFullPathNameW_()(W(script_arg), 1024, path_buf, &file_part);
-    ws script_full = (fl && fl < 1024) ? ws((const char16_t *)path_buf, fl) : script_arg;
-    ws script_name = file_part ? ws((const char16_t *)file_part) : script_arg;
+    ws script_full = script_arg, script_name = script_arg;
+    {
+        WCHAR path_buf[1024] = {};
+        WCHAR *file_part = nullptr;
+        DWORD fl = cli::GetFullPathNameW_()(W(script_arg), 1024, path_buf, &file_part);
+        if (fl && fl < 1024) {
+            script_full.assign((const char16_t *)path_buf, fl);
+            if (file_part) script_name.assign((const char16_t *)file_part);
+        } else if (fl >= 1024) {
+            ws dyn;
+            for (int tries = 0; tries < 4; tries++) {
+                if (!tt::try_str_reset_resize(dyn, fl)) break;
+                file_part = nullptr;
+                DWORD fl2 = cli::GetFullPathNameW_()(W(script_arg), fl, (WCHAR *)&dyn[0], &file_part);
+                if (!fl2) break;
+                if (fl2 < fl) {
+                    if (file_part) script_name.assign((const char16_t *)file_part);
+                    dyn.resize(fl2);
+                    script_full = std::move(dyn);
+                    break;
+                }
+                fl = fl2;
+            }
+        }
+    }
 
     ws code;
     if (!read_script_file(script_full, code)) {

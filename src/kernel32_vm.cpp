@@ -9224,12 +9224,20 @@ static WINAPI TT_NOSP void tt_FlushProcessWriteBuffers(void)
     }
     fpwb_slow();
 }
-static WINAPI SIZE_T tt_GetLargePageMinimum(void)
+static WINAPI __attribute__((noinline, cold)) SIZE_T large_page_min_slow_ms(void)
 {
     extern bool tt_kuser_page(void);
     uint32_t v = 2u << 20;
     if (tt_kuser_page() && tt_peek_u32((const void *)(uintptr_t)0x7FFE0244u, &v)) return (SIZE_T)v;
     return 2u << 20;
+}
+static WINAPI TT_NOSP SIZE_T tt_GetLargePageMinimum(void)
+{
+    uint32_t v;
+    if (__builtin_expect(__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE), 1) &&
+        tt_peek_u32((const void *)(uintptr_t)0x7FFE0244u, &v))
+        return (SIZE_T)v;
+    return large_page_min_slow_ms();
 }
 
 /* Highest user address: x64 0x7FFFFFFEFFFF; x86 as under WOW64: 0xFFFEFFFF for large-address-aware

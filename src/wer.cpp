@@ -188,22 +188,27 @@ public:
     ~WerRef() { reset(); }
     WerRef &operator=(const WerRef &o)
     {
-        if (this != &o) {
-            if (o.p_) __atomic_add_fetch(&o.p_->refs, 1, __ATOMIC_RELAXED);
-            reset();
-            p_ = o.p_;
+        T *np = o.p_;
+        if (np != p_) {
+            if (np) __atomic_add_fetch(&np->refs, 1, __ATOMIC_RELAXED);
+            reset(np);
         }
         return *this;
     }
     WerRef &operator=(WerRef &&o) noexcept
     {
-        if (this != &o) { reset(); p_ = o.p_; o.p_ = nullptr; }
+        if (this != &o) {
+            T *np = o.p_;
+            o.p_ = nullptr;
+            reset(np);
+        }
         return *this;
     }
-    void reset()
+    void reset(T *raw = nullptr)
     {
-        if (p_ && __atomic_sub_fetch(&p_->refs, 1, __ATOMIC_ACQ_REL) == 0) delete p_;
-        p_ = nullptr;
+        T *old = p_;
+        p_ = raw;
+        if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) delete old;
     }
     T *operator->() const { return p_; }
     explicit operator bool() const { return p_ != nullptr; }

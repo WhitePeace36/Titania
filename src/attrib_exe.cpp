@@ -8,6 +8,7 @@
  * Exit code 0; 1 for a bad switch, a name that matches nothing or a change that failed.
  */
 #include "cli_internal.h"
+#include "util/try_alloc.h"
 #include "util/win_path.h"
 #include <sys/stat.h>
 
@@ -115,9 +116,20 @@ int attrib_main()
     if (op.set & op.clear) { out(u"Parameter format not correct - \n"); return 1; }
     bool failed = false;
     for (const ws &s : specs) {
+        ws full = s;
         WCHAR b[1024];
         DWORD l = GetFullPathNameW_()(W(s), 1024, b, nullptr);
-        ws full = l && l < 1024 ? ws((const char16_t *)b, l) : s;
+        if (l && l < 1024) full.assign((const char16_t *)b, l);
+        else if (l >= 1024) {
+            ws dyn;
+            for (int tries = 0; tries < 4; tries++) {
+                if (!tt::try_str_reset_resize(dyn, l)) break;
+                DWORD l2 = GetFullPathNameW_()(W(s), l, (WCHAR *)&dyn[0], nullptr);
+                if (!l2) break;
+                if (l2 < l) { dyn.resize(l2); full = std::move(dyn); break; }
+                l = l2;
+            }
+        }
         size_t cut = full.find_last_of(u"\\/");
         if (cut == ws::npos || cut + 1 == full.size()) { out(u"File not found - " + full + u"\n"); failed = true; continue; }
         ws pat = full.substr(cut + 1);

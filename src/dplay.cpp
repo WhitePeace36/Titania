@@ -321,46 +321,67 @@ static int dp8addr_find_locked(const DP8AddressObj *o, const std::string &name)
     return -1;
 }
 
-static HRESULT dp8addr_add_comp_locked(DP8AddressObj *o, const std::string &name, const void *data, DWORD sz, DWORD type)
+static HRESULT dp8addr_prep_comp(std::vector<BYTE> &buf, DWORD &type)
 {
-    if (name.empty() || !data || sz == 0) return E_INVALIDARG;
-    std::vector<BYTE> buf;
+    size_t sz = buf.size();
+    if (sz == 0 || sz > (size_t)UINT32_MAX) return E_INVALIDARG;
     if (type == DPNA_DATATYPE_STRING_) {
         /* exactly one NUL-terminated string (Windows: DPNERR_INVALIDPARAM otherwise, nothing changes) */
         if ((sz & 1u) != 0 || sz < 2) return E_INVALIDARG;
-        const WCHAR *w = (const WCHAR *)data;
+        const WCHAR *w = (const WCHAR *)buf.data();
         size_t n = 0;
         while (n < sz / 2 && w[n]) n++;
         if ((n + 1) * 2 != sz) return E_INVALIDARG;
-        buf.assign((const BYTE *)data, (const BYTE *)data + sz);
     } else if (type == DPNA_DATATYPE_STRING_ANSI_) {
-        size_t n = strnlen((const char *)data, sz);
+        size_t n = strnlen((const char *)buf.data(), sz);
         if (n + 1 != sz) return E_INVALIDARG;
-        std::u16string u16 = tt_acp_to_u16((const char *)data, n);
-        buf.resize((u16.size() + 1) * sizeof(WCHAR));
+        std::u16string u16;
+        if (!tt_acp_to_u16((const char *)buf.data(), n, u16)) return E_OUTOFMEMORY;
+        size_t bytes = 0;
+        if (u16.size() == SIZE_MAX || !tt::checked_mul(u16.size() + 1u, sizeof(WCHAR), &bytes) || bytes > (size_t)UINT32_MAX)
+            return E_OUTOFMEMORY;
+        buf.clear();
+        buf.shrink_to_fit();
+        if (!tt::try_vec_grow(buf, bytes)) return E_OUTOFMEMORY;
+        buf.resize(bytes);
         if (!u16.empty()) memcpy(buf.data(), u16.data(), u16.size() * sizeof(WCHAR));
         memset(buf.data() + u16.size() * sizeof(WCHAR), 0, sizeof(WCHAR));
         type = DPNA_DATATYPE_STRING_;
     } else if (type == DPNA_DATATYPE_DWORD_) {
         if (sz != sizeof(DWORD)) return E_INVALIDARG;
-        buf.assign((const BYTE *)data, (const BYTE *)data + 4);
     } else if (type == DPNA_DATATYPE_GUID_) {
         if (sz != sizeof(GUID)) return E_INVALIDARG;
-        buf.assign((const BYTE *)data, (const BYTE *)data + sizeof(GUID));
     } else if (type == DPNA_DATATYPE_BINARY_) {
-        buf.assign((const BYTE *)data, (const BYTE *)data + sz);
+        /* raw bytes moved directly */
     } else {
         return E_INVALIDARG;
     }
+    return DPN_OK_;
+}
 
+static HRESULT dp8addr_store_comp_locked(DP8AddressObj *o, const std::string &name, std::vector<BYTE> &&buf, DWORD type)
+{
     int idx = dp8addr_find_locked(o, name);
     if (idx >= 0) {
         o->comps[(size_t)idx].type = type;
         o->comps[(size_t)idx].data = std::move(buf);
     } else {
+        if (!tt::try_vec_grow(o->comps, o->comps.size() + 1)) return E_OUTOFMEMORY;
         o->comps.push_back({ name, type, std::move(buf) });
     }
     return DPN_OK_;
+}
+
+static HRESULT dp8addr_add_comp_locked(DP8AddressObj *o, const std::string &name, const void *data, DWORD sz, DWORD type)
+{
+    if (name.empty() || !data || sz == 0) return E_INVALIDARG;
+    std::vector<BYTE> buf;
+    if (!tt::try_vec_grow(buf, sz)) return E_OUTOFMEMORY;
+    buf.resize(sz);
+    memcpy(buf.data(), data, sz);
+    HRESULT hr = dp8addr_prep_comp(buf, type);
+    if (hr < 0) return hr;
+    return dp8addr_store_comp_locked(o, name, std::move(buf), type);
 }
 
 static std::string dp8addr_build_url_locked(const DP8AddressObj *o)
@@ -616,12 +637,22 @@ static HRESULT WINAPI dp8addr_SetSP(DP8AddressObj *self, const GUID *pguid)
     tt::ScopedLock l(self->mtx);
     return dp8addr_add_comp_locked(self, "provider", &g, sizeof(GUID), DPNA_DATATYPE_GUID_);
 }
+/* Copy guest bytes without arbitrary caps, guarding OOM and concurrent unmap */
+static HRESULT dp_copy_guest_bytes(const void *src, size_t sz, std::vector<BYTE> &dst, HRESULT bad_ptr_hr = E_POINTER)
+{
+    dst.clear();
+    if (sz == 0) return S_OK;
+    if (!src || !tt_mem_readable(src, sz)) return bad_ptr_hr;
+    if (!tt::try_vec_grow(dst, sz)) return E_OUTOFMEMORY;
+    dst.resize(sz);
+    if (!tt_peek_copy(dst.data(), src, sz)) { dst.clear(); return bad_ptr_hr; }
+    return S_OK;
+}
 static HRESULT WINAPI dp8addr_SetUserData(DP8AddressObj *self, const void *data, DWORD sz)
 {
-    if (sz > 0x100000u) return E_INVALIDARG;
-    if (sz > 0 && (!data || !tt_mem_readable(data, sz))) return E_POINTER;
     std::vector<BYTE> copy;
-    if (sz > 0) copy.assign((const BYTE *)data, (const BYTE *)data + sz);
+    HRESULT hr = dp_copy_guest_bytes(data, sz, copy, E_POINTER);
+    if (hr < 0) return hr;
     tt::ScopedLock l(self->mtx);
     self->user_data = std::move(copy);
     return DPN_OK_;
@@ -690,10 +721,14 @@ static HRESULT WINAPI dp8addr_AddComponent(DP8AddressObj *self, const WCHAR *wna
 {
     std::string name;
     if (!read_safe_wstr(wname, 256, name)) return E_POINTER;
-    if (!data || sz == 0 || sz > 0x100000u || !tt_mem_readable(data, sz)) return E_INVALIDARG;
-    std::vector<BYTE> copy((const BYTE *)data, (const BYTE *)data + sz);
+    if (name.empty() || !data || sz == 0) return E_INVALIDARG;
+    std::vector<BYTE> copy;
+    HRESULT hr = dp_copy_guest_bytes(data, sz, copy, E_INVALIDARG);
+    if (hr < 0) return hr;
+    hr = dp8addr_prep_comp(copy, type);
+    if (hr < 0) return hr;
     tt::ScopedLock l(self->mtx);
-    return dp8addr_add_comp_locked(self, name, copy.data(), sz, type);
+    return dp8addr_store_comp_locked(self, name, std::move(copy), type);
 }
 static HRESULT WINAPI dp8addr_GetDevice(DP8AddressObj *self, GUID *pguid)
 {
@@ -993,9 +1028,8 @@ struct DP8AppDescCopy {
         };
         auto copy_blob = [](const void *src, DWORD n, std::vector<BYTE> &dst, DWORD &out_n) {
             out_n = 0;
-            if (!src || n == 0 || n > 65536u || !tt_mem_readable(src, n)) return;
-            dst.assign((const BYTE *)src, (const BYTE *)src + n);
-            out_n = n;
+            if (!src || n == 0) return;
+            if (dp_copy_guest_bytes(src, n, dst, E_POINTER) >= 0) out_n = n;
         };
         copy_wstr(out.desc.pwszSessionName, out.session_name);
         copy_wstr(out.desc.pwszPassword, out.password);
@@ -2532,12 +2566,11 @@ static HRESULT dp4_create_group_impl(DP4Obj *s, DWORD *pid, void *name_ptr, void
         if (!s->session_open) return DPERR_INVALIDPARAMS_;
     }
     if (!pid || !tt_mem_writable(pid, 4)) return DPERR_INVALIDPARAMS_;
-    if (sz > 0x100000u) return E_INVALIDARG;
-    if (sz > 0 && (!data || !tt_mem_readable(data, sz))) return E_POINTER;
     DPPlayer g;
     g.flags = flags | 0x8u /* DPPLAYER_LOCAL */;
     dp_read_name(name_ptr, ansi, g);
-    if (sz > 0) g.data.assign((const BYTE *)data, (const BYTE *)data + sz);
+    HRESULT hr = dp_copy_guest_bytes(data, sz, g.data, E_POINTER);
+    if (hr < 0) return hr;
     DWORD id = 0;
     {
         tt::ScopedLock l(s->mtx);
@@ -2564,15 +2597,14 @@ static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HAN
         has_host = s->has_host_conn.load(std::memory_order_acquire);
     }
     if (!pid || !tt_mem_writable(pid, 4)) return DPERR_INVALIDPARAMS_;
-    if (sz > 0x100000u) return E_INVALIDARG;
-    if (sz > 0 && (!data || !tt_mem_readable(data, sz))) return E_POINTER;
     DPPlayer p;
     p.flags = flags | 0x8u /* DPPLAYER_LOCAL */;
     p.is_local = true;
     p.is_sysplayer = false;
     p.event = hEvent;
     dp_read_name(name_ptr, ansi, p);
-    if (sz > 0) p.data.assign((const BYTE *)data, (const BYTE *)data + sz);
+    HRESULT hr = dp_copy_guest_bytes(data, sz, p.data, E_POINTER);
+    if (hr < 0) return hr;
 
     DWORD new_id = 0;
     if (has_host) {
@@ -4631,10 +4663,9 @@ static HRESULT WINAPI dp4_Send(DP4Obj *s, DWORD from, DWORD to, DWORD flags, voi
 }
 static HRESULT WINAPI dp4_SetGroupData(DP4Obj *s, DWORD id, void *buf, DWORD sz, DWORD)
 {
-    if (sz > 0x100000u) return E_INVALIDARG;
-    if (sz > 0 && (!buf || !tt_mem_readable(buf, sz))) return E_POINTER;
     std::vector<BYTE> copy;
-    if (sz > 0) copy.assign((const BYTE *)buf, (const BYTE *)buf + sz);
+    HRESULT hr = dp_copy_guest_bytes(buf, sz, copy, E_POINTER);
+    if (hr < 0) return hr;
     tt::ScopedLock l(s->mtx);
     auto it = s->groups.find(id);
     if (it == s->groups.end()) return DPERR_INVALIDGROUP_;
@@ -4644,10 +4675,9 @@ static HRESULT WINAPI dp4_SetGroupData(DP4Obj *s, DWORD id, void *buf, DWORD sz,
 static HRESULT WINAPI dp4_SetGroupName(DP4Obj *s, DWORD id, void *, DWORD) { tt::ScopedLock l(s->mtx); return s->groups.count(id) ? DP_OK_ : DPERR_INVALIDGROUP_; }
 static HRESULT WINAPI dp4_SetPlayerData(DP4Obj *s, DWORD id, void *buf, DWORD sz, DWORD)
 {
-    if (sz > 0x100000u) return E_INVALIDARG;
-    if (sz > 0 && (!buf || !tt_mem_readable(buf, sz))) return E_POINTER;
     std::vector<BYTE> copy;
-    if (sz > 0) copy.assign((const BYTE *)buf, (const BYTE *)buf + sz);
+    HRESULT hr = dp_copy_guest_bytes(buf, sz, copy, E_POINTER);
+    if (hr < 0) return hr;
     tt::ScopedLock l(s->mtx);
     auto it = s->players.find(id);
     if (it == s->players.end()) return DPERR_INVALIDPLAYER_;
@@ -4738,9 +4768,8 @@ static HRESULT WINAPI dp4_InitConnection(DP4Obj *s, void *conn, DWORD flags)
     if (tt_guid_eq(hdr_type, DPAID_TotalSize_) && hdr_sz == 4 && tt_mem_readable(conn, 24)) {
         DWORD total_sz = 0;
         memcpy(&total_sz, (const BYTE *)conn + 20, 4);
-        if (total_sz >= 24 && total_sz <= 0x100000u && tt_mem_readable(conn, total_sz)) {
-            std::vector<BYTE> snap(total_sz);
-            memcpy(snap.data(), conn, total_sz);
+        std::vector<BYTE> snap;
+        if (total_sz >= 24 && dp_copy_guest_bytes(conn, total_sz, snap, E_INVALIDARG) >= 0) {
             size_t off = 24;
             while (off + 20 <= snap.size()) {
                 GUID ctype{};
@@ -4988,30 +5017,33 @@ static HRESULT WINAPI dpl_CreateAddress(DPLobbyObj *, const GUID *sp, const GUID
 {
     if (!sp || !dt || !psz || !tt_mem_readable(sp, sizeof(GUID)) || !tt_mem_readable(dt, sizeof(GUID)) || !tt_mem_writable(psz, 4))
         return E_POINTER;
-    if (dsz > 0x100000u) return E_INVALIDARG;
-    if (dsz > 0 && (!data || !tt_mem_readable(data, dsz))) return E_POINTER;
-    /* Two DPADDRESS chunks: SP GUID (20 + 16) + data (20 + dsz) */
+    /* Two DPADDRESS chunks: SP GUID (20 + 16) + data (20 + dsz); DWORD size is wire limit */
     uint64_t need = 20ull + 16ull + 20ull + (uint64_t)dsz;
-    if (need > 0x100000ull) return E_INVALIDARG;
+    if (need > (uint64_t)UINT32_MAX || need > (uint64_t)SIZE_MAX) return E_INVALIDARG;
+    if (dsz > 0 && (!data || !tt_mem_readable(data, dsz))) return E_POINTER;
     DWORD have = *psz;
     *psz = (DWORD)need;
-    if (!addr || have < need) return DPERR_BUFFERTOOSMALL_;
+    if (!addr || have < (DWORD)need) return DPERR_BUFFERTOOSMALL_;
     if (!tt_mem_writable(addr, (size_t)need)) return E_POINTER;
+    GUID sp_g, dt_g;
+    memcpy(&sp_g, sp, 16);
+    memcpy(&dt_g, dt, 16);
     BYTE *p = (BYTE *)addr;
+    if (dsz > 0) memmove(p + 56, data, dsz);
     static const GUID DPAID_ServiceProvider = { 0x07d916c0, 0xe0af, 0x11cf, { 0x9c,0x4e,0x00,0xa0,0xc9,0x05,0x42,0x5e } };
     DWORD s1 = 16;
-    memcpy(p, &DPAID_ServiceProvider, 16); p += 16;
-    memcpy(p, &s1, 4); p += 4;
-    memcpy(p, sp, 16); p += 16;
-    memcpy(p, dt, 16); p += 16;
-    memcpy(p, &dsz, 4); p += 4;
-    if (dsz > 0) memcpy(p, data, dsz);
+    memcpy(p,      &DPAID_ServiceProvider, 16);
+    memcpy(p + 16, &s1, 4);
+    memcpy(p + 20, &sp_g, 16);
+    memcpy(p + 36, &dt_g, 16);
+    memcpy(p + 52, &dsz, 4);
     return DP_OK_;
 }
 static HRESULT WINAPI dpl_EnumAddress(DPLobbyObj *, void *cb, const void *addr, DWORD sz, void *ctx)
 {
-    if (!cb || !tt_code_callable(cb) || !addr || sz > 0x1000000u) return E_INVALIDARG;
+    if (!cb || !tt_code_callable(cb) || !addr) return E_INVALIDARG;
     if (sz == 0) return DP_OK_;
+    if (!tt_mem_readable(addr, sz)) return E_INVALIDARG;
     BYTE *snap = (BYTE *)tt_heap_alloc(sz, false);
     if (!snap) return E_OUTOFMEMORY;
     tt::UnwindUndo snap_undo(snap, [](void *p) { tt_heap_free(p); });
@@ -5215,9 +5247,11 @@ static HRESULT WINAPI dpnh_RegisterPorts(NATHelpObj *s, const void *sa, DWORD sa
     if (!sa || !pHandle || sa_sz == 0 || num_addr == 0 || !tt_mem_writable(pHandle, sizeof(DWORD_PTR)))
         return E_INVALIDARG;
     uint64_t total = 0;
-    if (!tt::checked_mul((uint64_t)sa_sz, (uint64_t)num_addr, &total) || total > 65536ull || !tt_mem_readable(sa, (size_t)total))
+    if (!tt::checked_mul((uint64_t)sa_sz, (uint64_t)num_addr, &total) || total > (uint64_t)UINT32_MAX || total > (uint64_t)SIZE_MAX)
         return E_INVALIDARG;
-    std::vector<BYTE> addrs((const BYTE *)sa, (const BYTE *)sa + (size_t)total);
+    std::vector<BYTE> addrs;
+    HRESULT hr = dp_copy_guest_bytes(sa, (size_t)total, addrs, E_INVALIDARG);
+    if (hr < 0) return hr;
     DWORD_PTR h = 0;
     {
         tt::ScopedLock l(s->mtx);

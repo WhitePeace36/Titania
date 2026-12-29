@@ -5,6 +5,7 @@
 #include "cli_internal.h"
 #include "util/copy_over.h"
 #include "util/find_end.h"
+#include "util/try_alloc.h"
 #include "util/win_path.h"
 #include <algorithm>
 #include <stdio.h>
@@ -47,7 +48,17 @@ static ws full_path(const ws &p)
 {
     WCHAR buf[1024];
     DWORD n = GetFullPathNameW_()(W(p), 1024, buf, nullptr);
-    return (n && n < 1024) ? ws((const char16_t *)buf, n) : p;
+    if (!n) return p;
+    if (n < 1024) return ws((const char16_t *)buf, n);
+    ws dyn;
+    for (int tries = 0; tries < 4; tries++) {
+        if (!tt::try_str_reset_resize(dyn, n)) return p;
+        DWORD n2 = GetFullPathNameW_()(W(p), n, (WCHAR *)&dyn[0], nullptr);
+        if (!n2) return p;
+        if (n2 < n) { dyn.resize(n2); return dyn; }
+        n = n2;
+    }
+    return p;
 }
 
 static bool write_bytes_raw(HANDLE h, const char *data, size_t len)
