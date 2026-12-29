@@ -642,6 +642,8 @@ bool date_to_ft(double d, FILETIME_ps *out)
 
 bool try_read_pv(const PROPVARIANT *p, PV *out) { return p && tt_probe_peek_copy(out, p, sizeof(*out)); }
 bool try_write_pv(PROPVARIANT *dst, const PV &v) { return dst && tt_probe_poke_copy(dst, &v, sizeof(v)); }
+template <typename T>
+static inline bool tt_poke_ptr(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
 bool try_read_var(const void *p, VAR *out) { return p && tt_probe_peek_copy(out, p, sizeof(*out)); }
 bool try_read_guid(const GUID *p, GUID *out) { return p && tt_probe_peek_copy(out, p, sizeof(*out)); }
 bool try_read_pkey(const PROPERTYKEY *p, PROPERTYKEY *out) { return p && tt_probe_peek_copy(out, p, sizeof(*out)); }
@@ -4087,31 +4089,50 @@ public:
     }
     HRESULT WINAPI GetComparisonInfo(WCHAR **ppszPropertyName, int *pcop, PROPVARIANT *ppropvar) override
     {
-        if (ppszPropertyName) {
-            if (!tt_mem_writable(ppszPropertyName, sizeof(*ppszPropertyName))) return E_POINTER_;
-            *ppszPropertyName = nullptr;
-        }
-        if (pcop) {
-            if (!tt_mem_writable(pcop, sizeof(*pcop))) return E_POINTER_;
-            *pcop = 0;
-        }
-        if (ppropvar) {
-            if (!tt_mem_writable(ppropvar, sizeof(*ppropvar))) return E_POINTER_;
-            PV empty = {}; write_pv(ppropvar, empty);
-        }
+        if ((ppszPropertyName && !tt_mem_writable(ppszPropertyName, sizeof(*ppszPropertyName))) ||
+            (pcop && !tt_mem_writable(pcop, sizeof(*pcop))) ||
+            (ppropvar && !tt_mem_writable(ppropvar, sizeof(*ppropvar))))
+            return E_POINTER_;
+        int zop = 0;
+        PV empty = {};
+        if ((ppszPropertyName && !tt_poke_ptr(ppszPropertyName, (WCHAR *)nullptr)) ||
+            (pcop && !tt_probe_poke_copy(pcop, &zop, sizeof(zop))) ||
+            (ppropvar && !try_write_pv(ppropvar, empty)))
+            return E_POINTER_;
+        int op = op_;
         WCHAR *nm = nullptr;
         if (ppszPropertyName) {
             nm = tt_co_wcsdup((const WCHAR *)prop_name_.c_str());
             if (!nm) return E_OUTOFMEMORY_;
         }
+        tt::UnwindUndo nm_undo(static_cast<void *>(nm), [](void *p) { if (p) co_free(p); });
         PROPVARIANT pv = {};
         if (ppropvar) {
             HRESULT hr = pv_copy(&pv, &val_);
-            if (hr < 0) { if (nm) co_free(nm); return hr; }
+            if (hr < 0) {
+                nm_undo.end();
+                if (nm) co_free(nm);
+                return hr;
+            }
         }
-        if (ppszPropertyName) *ppszPropertyName = nm;
-        if (pcop) *pcop = op_;
-        if (ppropvar) memcpy(ppropvar, &pv, sizeof(pv));
+        auto fail_out = [&]() -> HRESULT {
+            if (ppszPropertyName) tt_poke_ptr(ppszPropertyName, (WCHAR *)nullptr);
+            if (pcop) tt_probe_poke_copy(pcop, &zop, sizeof(zop));
+            if (ppropvar) try_write_pv(ppropvar, empty);
+            nm_undo.end();
+            if (nm) co_free(nm);
+            if (ppropvar) pv_clear(&pv);
+            return E_POINTER_;
+        };
+        if ((ppszPropertyName && !tt_mem_writable(ppszPropertyName, sizeof(*ppszPropertyName))) ||
+            (pcop && !tt_mem_writable(pcop, sizeof(*pcop))) ||
+            (ppropvar && !tt_mem_writable(ppropvar, sizeof(*ppropvar))))
+            return fail_out();
+        if ((pcop && !tt_probe_poke_copy(pcop, &op, sizeof(op))) ||
+            (ppszPropertyName && !tt_poke_ptr(ppszPropertyName, nm)) ||
+            (ppropvar && !tt_probe_poke_copy(ppropvar, &pv, sizeof(pv))))
+            return fail_out();
+        nm_undo.end();
         return S_OK;
     }
     HRESULT WINAPI GetValueType(WCHAR **ppszValueTypeName) override
@@ -4133,18 +4154,14 @@ public:
     }
     HRESULT WINAPI GetInputTerms(void **ppPropertyTerm, void **ppOperationTerm, void **ppValueTerm) override
     {
-        if (ppPropertyTerm) {
-            if (!tt_mem_writable(ppPropertyTerm, sizeof(*ppPropertyTerm))) return E_POINTER_;
-            *ppPropertyTerm = nullptr;
-        }
-        if (ppOperationTerm) {
-            if (!tt_mem_writable(ppOperationTerm, sizeof(*ppOperationTerm))) return E_POINTER_;
-            *ppOperationTerm = nullptr;
-        }
-        if (ppValueTerm) {
-            if (!tt_mem_writable(ppValueTerm, sizeof(*ppValueTerm))) return E_POINTER_;
-            *ppValueTerm = nullptr;
-        }
+        if ((ppPropertyTerm && !tt_mem_writable(ppPropertyTerm, sizeof(*ppPropertyTerm))) ||
+            (ppOperationTerm && !tt_mem_writable(ppOperationTerm, sizeof(*ppOperationTerm))) ||
+            (ppValueTerm && !tt_mem_writable(ppValueTerm, sizeof(*ppValueTerm))))
+            return E_POINTER_;
+        if ((ppPropertyTerm && !tt_poke_ptr(ppPropertyTerm, (void *)nullptr)) ||
+            (ppOperationTerm && !tt_poke_ptr(ppOperationTerm, (void *)nullptr)) ||
+            (ppValueTerm && !tt_poke_ptr(ppValueTerm, (void *)nullptr)))
+            return E_POINTER_;
         return S_OK;
     }
     HRESULT WINAPI Clone(ICondition_ **ppc) override
@@ -4167,17 +4184,29 @@ public:
     }
     HRESULT WINAPI GetLeafConditionInfo(PROPERTYKEY *ppropkey, int *pcop, PROPVARIANT *ppropvar) override
     {
-        if (ppropkey && !tt_mem_writable(ppropkey, sizeof(*ppropkey))) return E_POINTER_;
-        if (pcop && !tt_mem_writable(pcop, sizeof(*pcop))) return E_POINTER_;
-        if (ppropvar && !tt_mem_writable(ppropvar, sizeof(*ppropvar))) return E_POINTER_;
+        if ((ppropkey && !tt_mem_writable(ppropkey, sizeof(*ppropkey))) ||
+            (pcop && !tt_mem_writable(pcop, sizeof(*pcop))) ||
+            (ppropvar && !tt_mem_writable(ppropvar, sizeof(*ppropvar))))
+            return E_POINTER_;
+        PROPERTYKEY key = key_;
+        int op = op_;
         PROPVARIANT pv = {};
         if (ppropvar) {
             HRESULT hr = pv_copy(&pv, &val_);
             if (hr < 0) return hr;
         }
-        if (ppropkey) *ppropkey = key_;
-        if (pcop) *pcop = op_;
-        if (ppropvar) memcpy(ppropvar, &pv, sizeof(pv));
+        auto fail_out = [&]() -> HRESULT {
+            if (ppropvar) pv_clear(&pv);
+            return E_POINTER_;
+        };
+        if ((ppropkey && !tt_mem_writable(ppropkey, sizeof(*ppropkey))) ||
+            (pcop && !tt_mem_writable(pcop, sizeof(*pcop))) ||
+            (ppropvar && !tt_mem_writable(ppropvar, sizeof(*ppropvar))))
+            return fail_out();
+        if ((pcop && !tt_probe_poke_copy(pcop, &op, sizeof(op))) ||
+            (ppropkey && !tt_probe_poke_copy(ppropkey, &key, sizeof(key))) ||
+            (ppropvar && !tt_probe_poke_copy(ppropvar, &pv, sizeof(pv))))
+            return fail_out();
         return S_OK;
     }
 };

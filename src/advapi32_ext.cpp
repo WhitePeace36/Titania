@@ -10,6 +10,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/keep_errno.h"
 #include "util/peek_len.h"
 #include "util/reg_list.h"
 #include "util/str_conv.h"
@@ -1821,6 +1822,7 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
             for (const auto &n : names) o.in.push_back(o.name + (o.name.back() == u'\\' ? u"" : u"\\") + n);
             if (hk) rclose(hk);
         } else if (obj_type == 1) {
+            tt::KeepErrno keep_errno;
             tt::U8 u8((const WCHAR *)o.name.c_str());
             char *upath = tt_win_to_unix(u8.c_str());
             struct stat st{};
@@ -2067,7 +2069,13 @@ void tt_audit_sys_policy_set(const void *sub_guid16, ULONG info)
     GUID_EXT_ g = {};
     memcpy(&g, sub_guid16, sizeof(g));
     tt::ScopedLock lk(g_audit_sys_lock);
-    g_audit_sys_map[g] = info;
+    auto it = g_audit_sys_map.find(g);
+    if (it != g_audit_sys_map.end()) {
+        it->second = info;
+        return;
+    }
+    if (!tt::try_alloc_probe(sizeof(std::pair<const GUID_EXT_, ULONG>) + 64)) return;
+    g_audit_sys_map.emplace(g, info);
 }
 
 ULONG tt_audit_sys_policy_get(const void *sub_guid16)
@@ -2698,6 +2706,7 @@ static WINAPI LONG tt_LsaStorePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *dat
     if (d.Length > 0) {
         if (!d.Buffer) return ST_INVALID_PARAMETER_;
         if (!tt_probe_read_range(d.Buffer, d.Length, &pst)) return (LONG)pst;
+        if (!tt::try_vec_grow(snap, d.Length)) return ST_NO_MEMORY_;
         snap.resize(d.Length);
         if (!tt_peek_copy(snap.data(), d.Buffer, d.Length)) {
             explicit_bzero(snap.data(), snap.size());
@@ -2714,7 +2723,7 @@ static WINAPI LONG tt_LsaStorePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *dat
         }
     }
     std::unique_ptr<lsa_private_entry> e(new (std::nothrow) lsa_private_entry());
-    if (!e) {
+    if (!e || !tt::try_vec_grow(g_lsa_priv_data, g_lsa_priv_data.size() + 1)) {
         if (!snap.empty()) explicit_bzero(snap.data(), snap.size());
         return ST_NO_MEMORY_;
     }
@@ -2733,7 +2742,7 @@ static WINAPI LONG tt_LsaRetrievePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *
 {
     if (!pol) return ST_INVALID_HANDLE_;
     if (!data_out || !tt_mem_writable(data_out, sizeof(void *))) return ST_INVALID_PARAMETER_;
-    *data_out = nullptr;
+    if (!tt_poke(data_out, (LSA_US_ *)nullptr)) return (LONG)0xC0000005u;
     DWORD granted = 0;
     LONG st = lsa_check_policy_ext(pol, 0, &granted);
     if (st) return st;
@@ -2767,7 +2776,11 @@ static WINAPI LONG tt_LsaRetrievePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *
     us->Buffer = (WCHAR *)bp;
     us->Length = (WORD)n;
     us->MaximumLength = (WORD)(n + 2);
-    *data_out = us;
+    if (!tt_poke(data_out, us)) {
+        explicit_bzero(us, sizeof(LSA_US_) + n + 2);
+        tt_heap_free(us);
+        return (LONG)0xC0000005u;
+    }
     return ST_SUCCESS_;
 }
 
@@ -2787,6 +2800,7 @@ static WINAPI LONG tt_LsaSetSecret(HANDLE secret_h, LSA_US_ *cur_val, LSA_US_ *o
         if (v.Length > v.MaximumLength || v.Length > 0xFFFDu) return ST_INVALID_PARAMETER_;
         if (v.Length > 0 && (!v.Buffer || !tt_probe_read_range(v.Buffer, v.Length, &pst)))
             return v.Buffer ? (LONG)pst : ST_INVALID_PARAMETER_;
+        if (v.Length > 0 && !tt::try_vec_grow(dst, v.Length)) return ST_NO_MEMORY_;
         dst.resize(v.Length);
         if (v.Length > 0 && !tt_peek_copy(dst.data(), v.Buffer, v.Length)) {
             explicit_bzero(dst.data(), dst.size());
@@ -2836,7 +2850,7 @@ static WINAPI LONG tt_LsaSetSecret(HANDLE secret_h, LSA_US_ *cur_val, LSA_US_ *o
 LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE *secret_out)
 {
     if (!secret_out || !tt_mem_writable(secret_out, sizeof(*secret_out))) return ST_INVALID_PARAMETER_;
-    *secret_out = nullptr;
+    if (!tt_poke(secret_out, (HANDLE)nullptr)) return (LONG)0xC0000005u;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_CREATE_SECRET_);
     if (st) return st;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
@@ -2852,7 +2866,7 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
             if (r->name_lower == nl) return (LONG)0xC0000035u; /* STATUS_OBJECT_NAME_COLLISION */
         }
         rec.reset(new (std::nothrow) lsa_secret_record());
-        if (!rec) return ST_NO_MEMORY_;
+        if (!rec || !tt::try_vec_grow(g_lsa_secret_records, g_lsa_secret_records.size() + 1)) return ST_NO_MEMORY_;
         rec->name_lower = std::move(nl);
         g_lsa_secret_records.push_back(rec);
     }
@@ -2871,14 +2885,20 @@ LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD access, HAND
         delete hobj;
         return ST_NO_MEMORY_;
     }
-    *secret_out = h;
+    if (!tt_poke(secret_out, h)) {
+        tt_handle_close(h);
+        tt::ScopedLock lk(lsa_ext_lock);
+        for (size_t i = 0; i < g_lsa_secret_records.size(); i++)
+            if (g_lsa_secret_records[i] == rec) { g_lsa_secret_records.erase(g_lsa_secret_records.begin() + (long)i); break; }
+        return (LONG)0xC0000005u;
+    }
     return ST_SUCCESS_;
 }
 
 LONG tt_lsa_open_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE *secret_out)
 {
     if (!secret_out || !tt_mem_writable(secret_out, sizeof(*secret_out))) return ST_INVALID_PARAMETER_;
-    *secret_out = nullptr;
+    if (!tt_poke(secret_out, (HANDLE)nullptr)) return (LONG)0xC0000005u;
     LONG st = lsa_check_policy_ext(pol, 0);
     if (st) return st;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
@@ -2899,20 +2919,26 @@ LONG tt_lsa_open_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE
     if (!hobj) return ST_NO_MEMORY_;
     HANDLE h = lsa_alloc_custom_handle(LSA_KIND_SECRET, (intptr_t)hobj, lsa_secret_destroy);
     if (!h) { delete hobj; return ST_NO_MEMORY_; }
-    *secret_out = h;
+    if (!tt_poke(secret_out, h)) {
+        tt_handle_close(h);
+        return (LONG)0xC0000005u;
+    }
     return ST_SUCCESS_;
 }
 
 LONG tt_lsa_query_secret_impl(HANDLE secret_h, void **curr_val, int64_t *curr_time, void **old_val, int64_t *old_time)
 {
-    if (curr_val && !tt_mem_writable(curr_val, sizeof(*curr_val))) return ST_INVALID_PARAMETER_;
-    if (old_val && !tt_mem_writable(old_val, sizeof(*old_val))) return ST_INVALID_PARAMETER_;
-    if (curr_time && !tt_mem_writable(curr_time, sizeof(*curr_time))) return ST_INVALID_PARAMETER_;
-    if (old_time && !tt_mem_writable(old_time, sizeof(*old_time))) return ST_INVALID_PARAMETER_;
-    if (curr_val) *curr_val = nullptr;
-    if (old_val) *old_val = nullptr;
-    if (curr_time) *curr_time = 0;
-    if (old_time) *old_time = 0;
+    if ((curr_val && !tt_mem_writable(curr_val, sizeof(*curr_val))) ||
+        (old_val && !tt_mem_writable(old_val, sizeof(*old_val))) ||
+        (curr_time && !tt_mem_writable(curr_time, sizeof(*curr_time))) ||
+        (old_time && !tt_mem_writable(old_time, sizeof(*old_time))))
+        return ST_INVALID_PARAMETER_;
+    int64_t z64 = 0;
+    if ((curr_val && !tt_poke(curr_val, (void *)nullptr)) ||
+        (old_val && !tt_poke(old_val, (void *)nullptr)) ||
+        (curr_time && !tt_poke_copy(curr_time, &z64, sizeof(z64))) ||
+        (old_time && !tt_poke_copy(old_time, &z64, sizeof(z64))))
+        return (LONG)0xC0000005u;
     if (!secret_h) return ST_INVALID_HANDLE_;
     tt::Ref o = tt::handle(secret_h, TT_OBJ_CUSTOM);
     if (!o || o->u.custom.kind != LSA_KIND_SECRET || !o->u.custom.data) return ST_INVALID_HANDLE_;
@@ -2967,10 +2993,28 @@ LONG tt_lsa_query_secret_impl(HANDLE secret_h, void **curr_val, int64_t *curr_ti
             return ST_NO_MEMORY_;
         }
     }
-    if (curr_val) *curr_val = c_out;
-    if (old_val) *old_val = o_out;
-    if (curr_time) *curr_time = ct;
-    if (old_time) *old_time = ot;
+    auto free_secret_bufs = [&]() {
+        if (c_out) { explicit_bzero(c_out, sizeof(LSA_US_) + cur_v.size() + 2); tt_heap_free(c_out); }
+        if (o_out) { explicit_bzero(o_out, sizeof(LSA_US_) + old_v.size() + 2); tt_heap_free(o_out); }
+    };
+    if ((curr_val && !tt_mem_writable(curr_val, sizeof(*curr_val))) ||
+        (old_val && !tt_mem_writable(old_val, sizeof(*old_val))) ||
+        (curr_time && !tt_mem_writable(curr_time, sizeof(*curr_time))) ||
+        (old_time && !tt_mem_writable(old_time, sizeof(*old_time)))) {
+        free_secret_bufs();
+        return (LONG)0xC0000005u;
+    }
+    if ((curr_time && !tt_poke_copy(curr_time, &ct, sizeof(ct))) ||
+        (old_time && !tt_poke_copy(old_time, &ot, sizeof(ot))) ||
+        (curr_val && !tt_poke(curr_val, (void *)c_out)) ||
+        (old_val && !tt_poke(old_val, (void *)o_out))) {
+        if (curr_val) tt_poke(curr_val, (void *)nullptr);
+        if (old_val) tt_poke(old_val, (void *)nullptr);
+        if (curr_time) tt_poke_copy(curr_time, &z64, sizeof(z64));
+        if (old_time) tt_poke_copy(old_time, &z64, sizeof(z64));
+        free_secret_bufs();
+        return (LONG)0xC0000005u;
+    }
     return ST_SUCCESS_;
 }
 
@@ -3014,12 +3058,12 @@ LONG tt_lsa_delete_impl(HANDLE obj_h)
             }
         }
     } else if (kind == LSA_KIND_TRUSTED_DOMAIN) {
-        std::u16string erase_name;
+        LsaRefPtr<lsa_trusted_domain> rec;
         {
             tt::ScopedLock lk(lsa_ext_lock);
             auto *tdo = (lsa_td_handle_obj *)data;
             if (tdo->rec) {
-                erase_name = tdo->rec->name_lower;
+                rec = tdo->rec;
                 for (size_t i = 0; i < g_trusted_domains.size(); i++) {
                     if (g_trusted_domains[i] == tdo->rec.get()) {
                         g_trusted_domains.erase_at(i);
@@ -3028,7 +3072,7 @@ LONG tt_lsa_delete_impl(HANDLE obj_h)
                 }
             }
         }
-        if (!erase_name.empty()) tt_sec::lsa_td_forest_trust_erase(erase_name);
+        if (rec && !rec->name_lower.empty()) tt_sec::lsa_td_forest_trust_erase(rec->name_lower);
     } else if (kind == LSA_KIND_ACCOUNT) {
         tt_sec::lsa_account_delete_hook(data);
     }
@@ -3160,13 +3204,13 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
     if (!pol) return ST_INVALID_HANDLE_;
     if (!info || !dom_out || !tt_mem_readable(info, sizeof(*info)) || !tt_mem_writable(dom_out, sizeof(HANDLE)))
         return ST_INVALID_PARAMETER_;
-    *dom_out = nullptr;
+    if (!tt_poke(dom_out, (HANDLE)nullptr)) return (LONG)0xC0000005u;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_TRUST_ADMIN_);
     if (st) return st;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
         return (LONG)0xC0000061u /* STATUS_PRIVILEGE_NOT_HELD */;
     TRUSTED_DOMAIN_INFO_EX_ ti{};
-    memcpy(&ti, info, sizeof ti);
+    if (!tt_peek_copy(&ti, info, sizeof ti)) return (LONG)0xC0000005u;
     std::u16string name, flat;
     if (!read_lsa_us_val(ti.Name, name, false, &st)) return st;
     if (!read_lsa_us_val(ti.FlatName, flat, true, &st)) return st;
@@ -3177,6 +3221,10 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
 
     std::u16string nl = to_lower_u16(name);
     std::u16string fl = flat.empty() ? nl : to_lower_u16(flat);
+    if (flat.empty()) {
+        if (!tt::try_str_reserve(flat, name.size())) return ST_NO_MEMORY_;
+        flat = name;
+    }
     tt::ScopedLock lk(lsa_ext_lock);
     for (const auto &tdp : g_trusted_domains) {
         if (tdp->name_lower == nl || sid_eq(tdp->sid.b, sb.b))
@@ -3186,7 +3234,7 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
     if (!td) return ST_NO_MEMORY_;
     td->name = std::move(name);
     td->name_lower = std::move(nl);
-    td->flat_name = flat.empty() ? td->name : std::move(flat);
+    td->flat_name = std::move(flat);
     td->flat_lower = std::move(fl);
     td->sid_size = sid_len(sb.b);
     td->sid = sb;
@@ -3203,7 +3251,17 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
         return ST_NO_MEMORY_;
     }
     lk.unlock();
-    *dom_out = h;
+    if (!tt_poke(dom_out, h)) {
+        tt_handle_close(h);
+        tt::ScopedLock lk2(lsa_ext_lock);
+        for (size_t i = 0; i < g_trusted_domains.size(); i++) {
+            if (g_trusted_domains[i] == td.get()) {
+                g_trusted_domains.erase_at(i);
+                break;
+            }
+        }
+        return (LONG)0xC0000005u;
+    }
     return ST_SUCCESS_;
 }
 
@@ -3214,19 +3272,19 @@ static WINAPI LONG tt_LsaDeleteTrustedDomain(HANDLE pol, void *sid)
     NTSTATUS pst = 0;
     sid_buf sb;
     if (!sid_copy(sb, sid, &pst)) return ST_INVALID_PARAMETER_;
-    std::u16string erase_name;
+    LsaRefPtr<lsa_trusted_domain> rec;
     {
         tt::ScopedLock lk(lsa_ext_lock);
         for (size_t i = 0; i < g_trusted_domains.size(); i++) {
             if (sid_eq(g_trusted_domains[i]->sid.b, sb.b)) {
-                erase_name = g_trusted_domains[i]->name_lower;
+                rec = g_trusted_domains.ref_at(i);
                 g_trusted_domains.erase_at(i);
                 break;
             }
         }
     }
-    if (!erase_name.empty()) {
-        tt_sec::lsa_td_forest_trust_erase(erase_name);
+    if (rec) {
+        if (!rec->name_lower.empty()) tt_sec::lsa_td_forest_trust_erase(rec->name_lower);
         return ST_SUCCESS_;
     }
     return ST_OBJECT_NAME_NOT_FOUND_;
@@ -3235,7 +3293,7 @@ static WINAPI LONG tt_LsaDeleteTrustedDomain(HANDLE pol, void *sid)
 static WINAPI LONG tt_LsaOpenTrustedDomainByName(HANDLE pol, LSA_US_ *name, DWORD access, HANDLE *dom_out)
 {
     if (!dom_out || !tt_mem_writable(dom_out, sizeof(HANDLE))) return ST_INVALID_PARAMETER_;
-    *dom_out = nullptr;
+    if (!tt_poke(dom_out, (HANDLE)nullptr)) return (LONG)0xC0000005u;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
@@ -3252,7 +3310,10 @@ static WINAPI LONG tt_LsaOpenTrustedDomainByName(HANDLE pol, LSA_US_ *name, DWOR
             HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
             if (!h) { delete hobj; return ST_NO_MEMORY_; }
             lk.unlock();
-            *dom_out = h;
+            if (!tt_poke(dom_out, h)) {
+                tt_handle_close(h);
+                return (LONG)0xC0000005u;
+            }
             return ST_SUCCESS_;
         }
     }
@@ -3300,12 +3361,15 @@ static WINAPI LONG tt_LsaEnumerateTrustedDomains(HANDLE pol, ULONG *ctx, void **
         !tt_mem_writable(ctx, sizeof(ULONG)) || !tt_mem_writable(buf_out, sizeof(void *)) ||
         !tt_mem_writable(count_out, sizeof(ULONG)))
         return ST_INVALID_PARAMETER_;
-    *buf_out = nullptr;
-    *count_out = 0;
+    ULONG start_u = 0;
+    if (!tt_peek_copy(&start_u, ctx, sizeof(start_u)) ||
+        !tt_poke(buf_out, (void *)nullptr) ||
+        !tt_poke(count_out, (ULONG)0))
+        return (LONG)0xC0000005u;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
 
-    size_t start = *ctx;
+    size_t start = start_u;
     TdSnapBuf snap;
     size_t sz = 0;
     ULONG next_ctx = 0;
@@ -3355,9 +3419,18 @@ static WINAPI LONG tt_LsaEnumerateTrustedDomains(HANDLE pol, ULONG *ctx, void **
         arr[i].Name.MaximumLength = (WORD)((td.name.size() + 1) * sizeof(WCHAR));
         p += ((td.name.size() + 1) * sizeof(WCHAR) + 7u) & ~7u;
     }
-    *ctx = next_ctx;
-    *buf_out = blk;
-    *count_out = (ULONG)n;
+    if (!tt_mem_writable(ctx, sizeof(ULONG)) ||
+        !tt_mem_writable(buf_out, sizeof(void *)) ||
+        !tt_mem_writable(count_out, sizeof(ULONG)) ||
+        !tt_poke(ctx, next_ctx) ||
+        !tt_poke(count_out, (ULONG)n) ||
+        !tt_poke(buf_out, (void *)blk)) {
+        tt_poke(ctx, start_u);
+        tt_poke(count_out, (ULONG)0);
+        tt_poke(buf_out, (void *)nullptr);
+        tt_heap_free(blk);
+        return (LONG)0xC0000005u;
+    }
     return more ? 0x00000105L /* STATUS_MORE_ENTRIES */ : ST_SUCCESS_;
 }
 
@@ -3368,12 +3441,15 @@ static WINAPI LONG tt_LsaEnumerateTrustedDomainsEx(HANDLE pol, ULONG *ctx, void 
         !tt_mem_writable(ctx, sizeof(ULONG)) || !tt_mem_writable(buf_out, sizeof(void *)) ||
         !tt_mem_writable(count_out, sizeof(ULONG)))
         return ST_INVALID_PARAMETER_;
-    *buf_out = nullptr;
-    *count_out = 0;
+    ULONG start_u = 0;
+    if (!tt_peek_copy(&start_u, ctx, sizeof(start_u)) ||
+        !tt_poke(buf_out, (void *)nullptr) ||
+        !tt_poke(count_out, (ULONG)0))
+        return (LONG)0xC0000005u;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
 
-    size_t start = *ctx;
+    size_t start = start_u;
     TdSnapBuf snap;
     size_t sz = 0;
     ULONG next_ctx = 0;
@@ -3438,15 +3514,48 @@ static WINAPI LONG tt_LsaEnumerateTrustedDomainsEx(HANDLE pol, ULONG *ctx, void 
         arr[i].TrustType = item.type;
         arr[i].TrustAttributes = item.attrs;
     }
-    *ctx = next_ctx;
-    *buf_out = blk;
-    *count_out = (ULONG)n;
+    if (!tt_mem_writable(ctx, sizeof(ULONG)) ||
+        !tt_mem_writable(buf_out, sizeof(void *)) ||
+        !tt_mem_writable(count_out, sizeof(ULONG)) ||
+        !tt_poke(ctx, next_ctx) ||
+        !tt_poke(count_out, (ULONG)n) ||
+        !tt_poke(buf_out, (void *)blk)) {
+        tt_poke(ctx, start_u);
+        tt_poke(count_out, (ULONG)0);
+        tt_poke(buf_out, (void *)nullptr);
+        tt_heap_free(blk);
+        return (LONG)0xC0000005u;
+    }
     return more ? 0x00000105L /* STATUS_MORE_ENTRIES */ : ST_SUCCESS_;
+}
+
+static bool copy_td_query_snap(lsa_trusted_domain &dst, const lsa_trusted_domain &src)
+{
+    if (!tt::try_str_reserve(dst.name, src.name.size()) ||
+        !tt::try_str_reserve(dst.flat_name, src.flat_name.size()))
+        return false;
+    dst.name = src.name;
+    dst.flat_name = src.flat_name;
+    dst.sid = src.sid;
+    dst.sid_size = src.sid_size;
+    dst.trust_direction = src.trust_direction;
+    dst.trust_type = src.trust_type;
+    dst.trust_attributes = src.trust_attributes;
+    dst.posix_offset = src.posix_offset;
+    dst.supported_enc_types = src.supported_enc_types;
+    return true;
 }
 
 static LONG query_td_info(const lsa_trusted_domain &td, int info_class, void **buf_out)
 {
     if (td.name.size() > 32766 || td.flat_name.size() > 32766) return ST_INVALID_PARAMETER_;
+    auto commit = [buf_out](void *p) -> LONG {
+        if (!tt_poke(buf_out, p)) {
+            tt_heap_free(p);
+            return (LONG)0xC0000005u;
+        }
+        return ST_SUCCESS_;
+    };
     switch (info_class) {
     case 1: { /* TrustedDomainNameInformation */
         size_t sz = sizeof(LSA_US_) + (td.name.size() + 1) * sizeof(WCHAR);
@@ -3458,8 +3567,7 @@ static LONG query_td_info(const lsa_trusted_domain &td, int info_class, void **b
         us->Buffer = wp;
         us->Length = (WORD)(td.name.size() * sizeof(WCHAR));
         us->MaximumLength = (WORD)((td.name.size() + 1) * sizeof(WCHAR));
-        *buf_out = us;
-        return ST_SUCCESS_;
+        return commit(us);
     }
     case 2: { /* TrustedControllersInformation */
         struct TRUSTED_CTRL_INFO_ { ULONG Entries; LSA_US_ *Names; };
@@ -3467,15 +3575,13 @@ static LONG query_td_info(const lsa_trusted_domain &td, int info_class, void **b
         if (!ci) return ST_NO_MEMORY_;
         ci->Entries = 0;
         ci->Names = nullptr;
-        *buf_out = ci;
-        return ST_SUCCESS_;
+        return commit(ci);
     }
     case 3: { /* TrustedPosixOffsetInformation */
         auto *po = (ULONG *)tt_heap_alloc(sizeof(ULONG), true);
         if (!po) return ST_NO_MEMORY_;
         *po = td.posix_offset;
-        *buf_out = po;
-        return ST_SUCCESS_;
+        return commit(po);
     }
     case 5: { /* TrustedDomainInformationBasic */
         size_t sz = sizeof(LSA_TRUST_INFO_) + ((td.sid_size + 7u) & ~7u) +
@@ -3492,8 +3598,7 @@ static LONG query_td_info(const lsa_trusted_domain &td, int info_class, void **b
         bi->Name.Buffer = wp;
         bi->Name.Length = (WORD)(td.name.size() * sizeof(WCHAR));
         bi->Name.MaximumLength = (WORD)((td.name.size() + 1) * sizeof(WCHAR));
-        *buf_out = bi;
-        return ST_SUCCESS_;
+        return commit(bi);
     }
     case 6: { /* TrustedDomainInformationEx */
         size_t sz = sizeof(TRUSTED_DOMAIN_INFO_EX_) + ((td.sid_size + 7u) & ~7u) +
@@ -3522,15 +3627,13 @@ static LONG query_td_info(const lsa_trusted_domain &td, int info_class, void **b
         ex->TrustDirection = td.trust_direction;
         ex->TrustType = td.trust_type;
         ex->TrustAttributes = td.trust_attributes;
-        *buf_out = ex;
-        return ST_SUCCESS_;
+        return commit(ex);
     }
     case 13: { /* TrustedDomainSupportedEncryptionTypes */
         auto *et = (ULONG *)tt_heap_alloc(sizeof(ULONG), true);
         if (!et) return ST_NO_MEMORY_;
         *et = td.supported_enc_types;
-        *buf_out = et;
-        return ST_SUCCESS_;
+        return commit(et);
     }
     default:
         return ST_INVALID_INFO_CLASS_;
@@ -3570,7 +3673,7 @@ static WINAPI LONG tt_LsaQueryTrustedDomainInfo(HANDLE pol, void *sid, int info_
 {
     if (!pol) return ST_INVALID_HANDLE_;
     if (!buf_out || !tt_mem_writable(buf_out, sizeof(void *))) return ST_INVALID_PARAMETER_;
-    *buf_out = nullptr;
+    if (!tt_poke(buf_out, (void *)nullptr)) return (LONG)0xC0000005u;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
     NTSTATUS pst = 0;
@@ -3581,7 +3684,11 @@ static WINAPI LONG tt_LsaQueryTrustedDomainInfo(HANDLE pol, void *sid, int info_
     {
         tt::ScopedLock lk(lsa_ext_lock);
         for (const auto &tdp : g_trusted_domains) {
-            if (sid_eq(tdp->sid.b, sb.b)) { snap = *tdp; found = true; break; }
+            if (sid_eq(tdp->sid.b, sb.b)) {
+                if (!copy_td_query_snap(snap, *tdp)) return ST_NO_MEMORY_;
+                found = true;
+                break;
+            }
         }
     }
     return found ? query_td_info(snap, info_class, buf_out) : ST_OBJECT_NAME_NOT_FOUND_;
@@ -3591,7 +3698,7 @@ static WINAPI LONG tt_LsaQueryTrustedDomainInfoByName(HANDLE pol, LSA_US_ *name,
 {
     if (!pol) return ST_INVALID_HANDLE_;
     if (!buf_out || !tt_mem_writable(buf_out, sizeof(void *))) return ST_INVALID_PARAMETER_;
-    *buf_out = nullptr;
+    if (!tt_poke(buf_out, (void *)nullptr)) return (LONG)0xC0000005u;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
     std::u16string nm;
@@ -3603,7 +3710,7 @@ static WINAPI LONG tt_LsaQueryTrustedDomainInfoByName(HANDLE pol, LSA_US_ *name,
         tt::ScopedLock lk(lsa_ext_lock);
         for (const auto *tdp : g_trusted_domains) {
             if (tdp->name_lower == nl || tdp->flat_lower == nl) {
-                snap = *tdp;
+                if (!copy_td_query_snap(snap, *tdp)) return ST_NO_MEMORY_;
                 found = true;
                 break;
             }
@@ -3665,10 +3772,35 @@ static WINAPI BOOL tt_SaferCreateLevel(DWORD scope, DWORD level, DWORD open_flag
     if (!obj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     obj->scope = scope;
     obj->level = level;
-    tt::ScopedLock lk(safer_lock);
-    g_safer_levels.push_back(obj);
-    lk.unlock();
-    *handle_out = obj;
+    {
+        tt::ScopedLock lk(safer_lock);
+        if (!tt::try_vec_grow(g_safer_levels, g_safer_levels.size() + 1)) {
+            lk.unlock();
+            delete obj;
+            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+            return FALSE;
+        }
+        g_safer_levels.push_back(obj);
+    }
+    if (!tt_poke(handle_out, (void *)obj)) {
+        bool removed = false;
+        {
+            tt::ScopedLock lk(safer_lock);
+            for (size_t i = 0; i < g_safer_levels.size(); i++) {
+                if (g_safer_levels[i] == obj) {
+                    g_safer_levels.erase(g_safer_levels.begin() + (long)i);
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        if (removed) {
+            obj->magic = 0;
+            delete obj;
+        }
+        tt_set_last_error(ERR_NOACCESS_);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -3737,7 +3869,12 @@ static WINAPI BOOL tt_SaferComputeTokenFromLevel(void *handle, HANDLE in_tok, HA
         /* H42-SEC-09: CONSTRAINED (0x10000) -> Low IL (0x1000) + RESTRICTED (S-1-5-12);
          * UNTRUSTED (0x01000) -> Untrusted IL (0x0000) + RESTRICTED (S-1-5-12). */
         if (level <= 0x10000u) {
-            std::vector<sid_buf> rsids = { make_sid(5, { 12 }) };
+            std::vector<sid_buf> rsids;
+            if (!tt::try_vec_grow(rsids, rsids.size() + 1)) {
+                tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+                return FALSE;
+            }
+            rsids.push_back(make_sid(5, { 12 }));
             if (!token_restrict(n, 0, rsids)) {
                 tt_set_last_error(ERR_INVALID_PARAMETER_);
                 return FALSE;
@@ -3765,16 +3902,14 @@ static WINAPI BOOL tt_SaferGetPolicyInformation(DWORD scope, DWORD info_class, D
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    if (info_class == 1 /* SaferPolicyLevelList */) {
-        static const DWORD levels[5] = { 0x00000, 0x01000, 0x10000, 0x20000, 0x40000 };
-        *req = sizeof(levels);
-        if (!buf || bufsz < sizeof(levels)) { tt_set_last_error(ERR_INSUFFICIENT_BUFFER_); return FALSE; }
-        if (!tt_mem_writable(buf, sizeof(levels))) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-        memcpy(buf, levels, sizeof(levels));
-        return TRUE;
-    }
+    static const DWORD levels[5] = { 0x00000, 0x01000, 0x10000, 0x20000, 0x40000 };
     DWORD val = 0;
-    {
+    const void *src = nullptr;
+    DWORD need = 0;
+    if (info_class == 1 /* SaferPolicyLevelList */) {
+        src = levels;
+        need = sizeof(levels);
+    } else {
         tt::ScopedLock lk(safer_lock);
         const safer_policy_state &ps = g_safer_policy[scope == 1 ? 0 : 1];
         if (info_class == 2 /* SaferPolicyEnableTransparentEnforcement */) val = ps.transparent_enforcement;
@@ -3782,11 +3917,22 @@ static WINAPI BOOL tt_SaferGetPolicyInformation(DWORD scope, DWORD info_class, D
         else if (info_class == 4 /* SaferPolicyEvaluateUserScope */) val = ps.evaluate_user_scope;
         else if (info_class == 5 /* SaferPolicyScopeFlags */) val = ps.scope_flags;
         else { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+        src = &val;
+        need = sizeof(DWORD);
     }
-    *req = sizeof(DWORD);
-    if (!buf || bufsz < sizeof(DWORD)) { tt_set_last_error(ERR_INSUFFICIENT_BUFFER_); return FALSE; }
-    if (!tt_mem_writable(buf, sizeof(DWORD))) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-    memcpy(buf, &val, sizeof(DWORD));
+    if (!buf || bufsz < need) {
+        if (!tt_poke(req, need)) { tt_set_last_error(ERR_NOACCESS_); return FALSE; }
+        tt_set_last_error(ERR_INSUFFICIENT_BUFFER_);
+        return FALSE;
+    }
+    if (!tt_mem_writable(buf, need) || !tt_mem_writable(req, sizeof(DWORD))) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    if (!tt_poke_copy(buf, src, need) || !tt_poke(req, need)) {
+        tt_set_last_error(ERR_NOACCESS_);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -3938,6 +4084,7 @@ static WINAPI BOOL tt_SaferiIsExecutableFileType(const WCHAR *path, BOOLEAN from
 
 static BOOL encrypt_file_utf8(const char *f)
 {
+    tt::KeepErrno keep_errno;
     if (!f || !*f) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     char *u = tt_win_to_unix(f);
     if (!u) { tt_set_last_error(ERR_PATH_NOT_FOUND_); return FALSE; }
@@ -3998,11 +4145,15 @@ static WINAPI BOOL tt_EncryptFileA(const char *f)
 
 static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
 {
+    tt::KeepErrno keep_errno;
     if (!path || !*path || !ctx_out || !tt_mem_writable(ctx_out, sizeof(void *))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return ERR_INVALID_PARAMETER_;
     }
-    *ctx_out = nullptr;
+    if (!tt_poke(ctx_out, (void *)nullptr)) {
+        tt_set_last_error(ERR_NOACCESS_);
+        return ERR_NOACCESS_;
+    }
     if (flags & ~0x07u /* CREATE_FOR_IMPORT | CREATE_FOR_DIR | OVERWRITE_HIDDEN */) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return ERR_INVALID_PARAMETER_;
@@ -4050,9 +4201,35 @@ static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
     c->flags = flags;
     {
         tt::ScopedLock lk(efs_raw_lock);
+        if (!tt::try_vec_grow(g_efs_ctxs, g_efs_ctxs.size() + 1)) {
+            lk.unlock();
+            close(fd);
+            delete c;
+            tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+            return ERR_NOT_ENOUGH_MEMORY_;
+        }
         g_efs_ctxs.push_back(c);
     }
-    *ctx_out = c;
+    if (!tt_poke(ctx_out, (void *)c)) {
+        bool removed = false;
+        {
+            tt::ScopedLock lk(efs_raw_lock);
+            for (size_t i = 0; i < g_efs_ctxs.size(); i++) {
+                if (g_efs_ctxs[i] == c) {
+                    g_efs_ctxs.erase(g_efs_ctxs.begin() + (long)i);
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        if (removed) {
+            close(c->fd);
+            c->magic = 0;
+            delete c;
+        }
+        tt_set_last_error(ERR_NOACCESS_);
+        return ERR_NOACCESS_;
+    }
     return ERR_SUCCESS_;
 }
 
@@ -4093,12 +4270,15 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
     if (!tt_code_callable((const void *)cb) || !ctx) return ERR_INVALID_PARAMETER_;
     int fd = -1;
     bool wrong_mode = false;
+    tt::UnwindUndo fd_undo((void *)nullptr, [](void *p) { if (!p) return; tt::KeepErrno ke; close((int)(intptr_t)p - 1); }, true);
     {
+        tt::KeepErrno ke;
         tt::ScopedLock lk(efs_raw_lock);
         for (auto *c : g_efs_ctxs) {
             if (c == ctx && c->fd >= 0) {
                 if (c->flags & 1u /* CREATE_FOR_IMPORT */) { wrong_mode = true; break; }
                 fd = fcntl(c->fd, F_DUPFD_CLOEXEC, 0);
+                if (fd >= 0) fd_undo.held((void *)(intptr_t)(fd + 1));
                 break;
             }
         }
@@ -4107,8 +4287,14 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
     if (fd < 0) return ERR_INVALID_HANDLE_;
     constexpr size_t kEfsBufSz = 65536;
     BYTE *buf = (BYTE *)tt_heap_alloc(kEfsBufSz, true);
-    if (!buf) { close(fd); return ERR_NOT_ENOUGH_MEMORY_; }
-    tt::UnwindUndo fd_undo((void *)(intptr_t)(fd + 1), [](void *p) { if (!p) return; close((int)(intptr_t)p - 1); }, true);
+    if (!buf) {
+        tt::KeepErrno ke;
+        tt_nosuspend_enter();
+        fd_undo.end();
+        close(fd);
+        tt_nosuspend_leave();
+        return ERR_NOT_ENOUGH_MEMORY_;
+    }
     /* Guest-heap wipe/free must stay at_end=false: at_end runs under tt_nosuspend on the terminating thread. */
     tt::UnwindUndo buf_undo(buf, [](void *p) {
         if (!p) return;
@@ -4118,19 +4304,29 @@ static WINAPI DWORD tt_ReadEncryptedFileRaw(fe_export_cb cb, void *cb_ctx, void 
     });
     DWORD res = ERR_SUCCESS_;
     for (;;) {
-        ssize_t n = read(fd, buf, kEfsBufSz);
-        if (n < 0 && errno == EINTR) continue;
+        ssize_t n;
+        {
+            tt::KeepErrno ke;
+            do { n = read(fd, buf, kEfsBufSz); } while (n < 0 && errno == EINTR);
+        }
         if (n < 0) { res = 30 /* ERROR_READ_FAULT */; break; }
         DWORD rc = ERR_SUCCESS_;
         { tt::AppCall app; rc = cb(buf, cb_ctx, (ULONG)n); }
         if (rc != ERR_SUCCESS_) { res = rc; break; }
         if (n == 0) break;
     }
-    buf_undo.end();
     { size_t w = 0; tt_poke_zero(buf, kEfsBufSz, &w); }
+    tt_nosuspend_enter();
+    buf_undo.end();
     tt_heap_free(buf);
-    fd_undo.end();
-    close(fd);
+    tt_nosuspend_leave();
+    {
+        tt::KeepErrno ke;
+        tt_nosuspend_enter();
+        fd_undo.end();
+        close(fd);
+        tt_nosuspend_leave();
+    }
     return res;
 }
 
@@ -4139,12 +4335,15 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
     if (!tt_code_callable((const void *)cb) || !ctx) return ERR_INVALID_PARAMETER_;
     int fd = -1;
     bool wrong_mode = false;
+    tt::UnwindUndo fd_undo((void *)nullptr, [](void *p) { if (!p) return; tt::KeepErrno ke; close((int)(intptr_t)p - 1); }, true);
     {
+        tt::KeepErrno ke;
         tt::ScopedLock lk(efs_raw_lock);
         for (auto *c : g_efs_ctxs) {
             if (c == ctx && c->fd >= 0) {
                 if ((c->flags & 1u /* CREATE_FOR_IMPORT */) == 0) { wrong_mode = true; break; }
                 fd = fcntl(c->fd, F_DUPFD_CLOEXEC, 0);
+                if (fd >= 0) fd_undo.held((void *)(intptr_t)(fd + 1));
                 break;
             }
         }
@@ -4153,8 +4352,14 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
     if (fd < 0) return ERR_INVALID_HANDLE_;
     constexpr size_t kEfsBufSz = 65536;
     BYTE *buf = (BYTE *)tt_heap_alloc(kEfsBufSz, true);
-    if (!buf) { close(fd); return ERR_NOT_ENOUGH_MEMORY_; }
-    tt::UnwindUndo fd_undo((void *)(intptr_t)(fd + 1), [](void *p) { if (!p) return; close((int)(intptr_t)p - 1); }, true);
+    if (!buf) {
+        tt::KeepErrno ke;
+        tt_nosuspend_enter();
+        fd_undo.end();
+        close(fd);
+        tt_nosuspend_leave();
+        return ERR_NOT_ENOUGH_MEMORY_;
+    }
     tt::UnwindUndo buf_undo(buf, [](void *p) {
         if (!p) return;
         size_t w = 0;
@@ -4170,19 +4375,29 @@ static WINAPI DWORD tt_WriteEncryptedFileRaw(fe_import_cb cb, void *cb_ctx, void
         if (len == 0) break;
         if (len > kEfsBufSz) len = (ULONG)kEfsBufSz;
         size_t off = 0;
-        while (off < len) {
-            ssize_t w = write(fd, buf + off, len - off);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) { res = 29 /* ERROR_WRITE_FAULT */; break; }
-            off += (size_t)w;
+        {
+            tt::KeepErrno ke;
+            while (off < len) {
+                ssize_t w = write(fd, buf + off, len - off);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) { res = 29 /* ERROR_WRITE_FAULT */; break; }
+                off += (size_t)w;
+            }
         }
         if (res != ERR_SUCCESS_) break;
     }
-    buf_undo.end();
     { size_t w = 0; tt_poke_zero(buf, kEfsBufSz, &w); }
+    tt_nosuspend_enter();
+    buf_undo.end();
     tt_heap_free(buf);
-    fd_undo.end();
-    close(fd);
+    tt_nosuspend_leave();
+    {
+        tt::KeepErrno ke;
+        tt_nosuspend_enter();
+        fd_undo.end();
+        close(fd);
+        tt_nosuspend_leave();
+    }
     return res;
 }
 
@@ -4201,7 +4416,7 @@ static WINAPI void tt_CloseEncryptedFileRaw(void *ctx)
         }
     }
     if (!gone) return;
-    if (gone->fd >= 0) close(gone->fd);
+    if (gone->fd >= 0) { tt::KeepErrno ke; close(gone->fd); }
     gone->magic = 0;
     delete gone;
 }
@@ -4483,7 +4698,7 @@ namespace tt_sec {
 LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid, DWORD access, HANDLE *dom_out)
 {
     if (!dom_out || !tt_mem_writable(dom_out, sizeof(HANDLE))) return ST_INVALID_PARAMETER_;
-    *dom_out = nullptr;
+    if (!tt_poke(dom_out, (HANDLE)nullptr)) return (LONG)0xC0000005u;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_TRUST_ADMIN_);
     if (st) return st;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
@@ -4500,7 +4715,11 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
             return ST_OBJECT_NAME_COLLISION_;
     }
     LsaRefPtr<lsa_trusted_domain> td(new (std::nothrow) lsa_trusted_domain());
-    if (!td) return ST_NO_MEMORY_;
+    if (!td ||
+        !tt::try_str_reserve(td->name, name.size()) ||
+        !tt::try_str_reserve(td->name_lower, nl.size()) ||
+        !tt::try_str_reserve(td->flat_name, name.size()))
+        return ST_NO_MEMORY_;
     td->name = name;
     td->name_lower = nl;
     td->flat_name = name;
@@ -4519,14 +4738,24 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
         return ST_NO_MEMORY_;
     }
     lk.unlock();
-    *dom_out = h;
+    if (!tt_poke(dom_out, h)) {
+        tt_handle_close(h);
+        tt::ScopedLock lk2(lsa_ext_lock);
+        for (size_t i = 0; i < g_trusted_domains.size(); i++) {
+            if (g_trusted_domains[i] == td.get()) {
+                g_trusted_domains.erase_at(i);
+                break;
+            }
+        }
+        return (LONG)0xC0000005u;
+    }
     return ST_SUCCESS_;
 }
 
 LONG lsa_td_open_by_sid(HANDLE pol, const void *sid, DWORD access, HANDLE *dom_out)
 {
     if (!dom_out || !tt_mem_writable(dom_out, sizeof(HANDLE))) return ST_INVALID_PARAMETER_;
-    *dom_out = nullptr;
+    if (!tt_poke(dom_out, (HANDLE)nullptr)) return (LONG)0xC0000005u;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
@@ -4544,7 +4773,10 @@ LONG lsa_td_open_by_sid(HANDLE pol, const void *sid, DWORD access, HANDLE *dom_o
             HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
             if (!h) { delete hobj; return ST_NO_MEMORY_; }
             lk.unlock();
-            *dom_out = h;
+            if (!tt_poke(dom_out, h)) {
+                tt_handle_close(h);
+                return (LONG)0xC0000005u;
+            }
             return ST_SUCCESS_;
         }
     }
@@ -4554,7 +4786,7 @@ LONG lsa_td_open_by_sid(HANDLE pol, const void *sid, DWORD access, HANDLE *dom_o
 LONG lsa_td_query_by_handle(HANDLE td_h, int info_class, void **buf_out)
 {
     if (!buf_out || !tt_mem_writable(buf_out, sizeof(void *))) return ST_INVALID_PARAMETER_;
-    *buf_out = nullptr;
+    if (!tt_poke(buf_out, (void *)nullptr)) return (LONG)0xC0000005u;
     if (!td_h) return ST_INVALID_HANDLE_;
     tt::Ref o = tt::handle(td_h, TT_OBJ_CUSTOM);
     if (!o || o->u.custom.kind != LSA_KIND_TRUSTED_DOMAIN || !o->u.custom.data)
@@ -4572,7 +4804,7 @@ LONG lsa_td_query_by_handle(HANDLE td_h, int info_class, void **buf_out)
         default: break;
         }
         if (need && (hobj->access & need) != need) return ST_ACCESS_DENIED_;
-        snap = *hobj->rec;
+        if (!copy_td_query_snap(snap, *hobj->rec)) return ST_NO_MEMORY_;
     }
     return query_td_info(snap, info_class, buf_out);
 }
@@ -4601,7 +4833,10 @@ bool lsa_td_exists_by_name(const std::u16string &name, std::u16string *canonical
     tt::ScopedLock lk(lsa_ext_lock);
     for (const auto *tdp : g_trusted_domains) {
         if (tdp->name_lower == nl || tdp->flat_lower == nl) {
-            if (canonical_lower_out) *canonical_lower_out = tdp->name_lower;
+            if (canonical_lower_out) {
+                if (!tt::try_str_reserve(*canonical_lower_out, tdp->name_lower.size())) return false;
+                *canonical_lower_out = tdp->name_lower;
+            }
             return true;
         }
     }
@@ -4617,6 +4852,7 @@ bool lsa_handle_sd_get(HANDLE h, std::vector<BYTE> &out, DWORD *granted_out)
     if (o->u.custom.kind == 'L') {
         if (granted_out) *granted_out = (DWORD)(uintptr_t)o->u.custom.data;
         tt::ScopedLock lk(lsa_ext_lock);
+        if (!tt::try_vec_grow(out, g_lsa_policy.sd_blob.size())) return false;
         out = g_lsa_policy.sd_blob;
         return true;
     }
@@ -4625,6 +4861,7 @@ bool lsa_handle_sd_get(HANDLE h, std::vector<BYTE> &out, DWORD *granted_out)
         auto *hobj = (lsa_td_handle_obj *)o->u.custom.data;
         if (!hobj->rec) return false;
         if (granted_out) *granted_out = hobj->access;
+        if (!tt::try_vec_grow(out, hobj->rec->sd_blob.size())) return false;
         out = hobj->rec->sd_blob;
         return true;
     }
@@ -4633,6 +4870,7 @@ bool lsa_handle_sd_get(HANDLE h, std::vector<BYTE> &out, DWORD *granted_out)
         auto *so = (lsa_secret_obj *)o->u.custom.data;
         if (!so->rec) return false;
         if (granted_out) *granted_out = so->access;
+        if (!tt::try_vec_grow(out, so->rec->sd_blob.size())) return false;
         out = so->rec->sd_blob;
         return true;
     }
@@ -4644,29 +4882,33 @@ bool lsa_handle_sd_set(HANDLE h, const std::vector<BYTE> &sd, DWORD *granted_out
     if (!h) return false;
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
     if (!o) return false;
-    if (o->u.custom.kind == 'L') {
+    int kind = o->u.custom.kind;
+    if (kind != 'L' &&
+        !((kind == LSA_KIND_TRUSTED_DOMAIN || kind == LSA_KIND_SECRET) && o->u.custom.data))
+        return false;
+    std::vector<BYTE> staged;
+    if (!tt::try_vec_grow(staged, sd.size())) return false;
+    staged = sd;
+    if (kind == 'L') {
         if (granted_out) *granted_out = (DWORD)(uintptr_t)o->u.custom.data;
         tt::ScopedLock lk(lsa_ext_lock);
-        g_lsa_policy.sd_blob = sd;
+        g_lsa_policy.sd_blob = std::move(staged);
         return true;
     }
-    if (o->u.custom.kind == LSA_KIND_TRUSTED_DOMAIN && o->u.custom.data) {
+    if (kind == LSA_KIND_TRUSTED_DOMAIN) {
         tt::ScopedLock lk(lsa_ext_lock);
         auto *hobj = (lsa_td_handle_obj *)o->u.custom.data;
         if (!hobj->rec) return false;
         if (granted_out) *granted_out = hobj->access;
-        hobj->rec->sd_blob = sd;
+        hobj->rec->sd_blob = std::move(staged);
         return true;
     }
-    if (o->u.custom.kind == LSA_KIND_SECRET && o->u.custom.data) {
-        tt::ScopedLock lk(lsa_ext_lock);
-        auto *so = (lsa_secret_obj *)o->u.custom.data;
-        if (!so->rec) return false;
-        if (granted_out) *granted_out = so->access;
-        so->rec->sd_blob = sd;
-        return true;
-    }
-    return false;
+    tt::ScopedLock lk(lsa_ext_lock);
+    auto *so = (lsa_secret_obj *)o->u.custom.data;
+    if (!so->rec) return false;
+    if (granted_out) *granted_out = so->access;
+    so->rec->sd_blob = std::move(staged);
+    return true;
 }
 
 BOOL safer_level_handle_valid(void *handle, DWORD *level_out, DWORD *scope_out)
@@ -4709,13 +4951,13 @@ static const char16_t *safer_default_description(DWORD level)
 
 BOOL safer_get_level_info_impl(void *handle, DWORD info_class, void *buf, DWORD bufsz, DWORD *out_size)
 {
-    if (!out_size || !tt_mem_writable(out_size, sizeof(DWORD))) {
+    if (!out_size || !tt_mem_writable(out_size, sizeof(DWORD)) ||
+        (buf && bufsz > 0 && !tt_mem_writable(buf, bufsz))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    *out_size = 0;
-    if (buf && bufsz > 0 && !tt_mem_writable(buf, bufsz)) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_);
+    if (!tt_poke(out_size, (DWORD)0)) {
+        tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
     if (!handle) {
@@ -4733,9 +4975,9 @@ BOOL safer_get_level_info_impl(void *handle, DWORD info_class, void *buf, DWORD 
     }
 
     auto write_dword = [&](DWORD v) -> BOOL {
-        *out_size = sizeof(DWORD);
+        if (!tt_poke(out_size, (DWORD)sizeof(DWORD))) { tt_set_last_error(ERR_NOACCESS_); return FALSE; }
         if (!buf || bufsz < sizeof(DWORD)) { tt_set_last_error(ERR_INSUFFICIENT_BUFFER_); return FALSE; }
-        memcpy(buf, &v, sizeof(DWORD));
+        if (!tt_poke_copy(buf, &v, sizeof(DWORD))) { tt_set_last_error(ERR_NOACCESS_); return FALSE; }
         return TRUE;
     };
     auto write_u16_span = [&](const char16_t *p, size_t nchars) -> BOOL {
@@ -4747,11 +4989,14 @@ BOOL safer_get_level_info_impl(void *handle, DWORD info_class, void *buf, DWORD 
             tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
             return FALSE;
         }
-        *out_size = (DWORD)need;
+        if (!tt_poke(out_size, (DWORD)need)) { tt_set_last_error(ERR_NOACCESS_); return FALSE; }
         if (!buf || bufsz < need) { tt_set_last_error(ERR_INSUFFICIENT_BUFFER_); return FALSE; }
-        if (nchars) memcpy(buf, p, nchars * sizeof(WCHAR));
         WCHAR nul = 0;
-        memcpy((BYTE *)buf + nchars * sizeof(WCHAR), &nul, sizeof(WCHAR));
+        if ((nchars && !tt_poke_copy(buf, p, nchars * sizeof(WCHAR))) ||
+            !tt_poke_copy((BYTE *)buf + nchars * sizeof(WCHAR), &nul, sizeof(WCHAR))) {
+            tt_set_last_error(ERR_NOACCESS_);
+            return FALSE;
+        }
         return TRUE;
     };
 
@@ -4788,20 +5033,20 @@ BOOL safer_get_level_info_impl(void *handle, DWORD info_class, void *buf, DWORD 
         return write_dword(0);
     case 10: { /* SaferObjectDefaultOwner */
         if (!obj->has_default_owner) {
-            *out_size = 0;
+            if (!tt_poke(out_size, (DWORD)0)) { tt_set_last_error(ERR_NOACCESS_); return FALSE; }
             return TRUE;
         }
         DWORD sl = sid_len(obj->default_owner.b);
-        *out_size = sl;
+        if (!tt_poke(out_size, sl)) { tt_set_last_error(ERR_NOACCESS_); return FALSE; }
         if (!buf || bufsz < sl) { tt_set_last_error(ERR_INSUFFICIENT_BUFFER_); return FALSE; }
-        memcpy(buf, obj->default_owner.b, sl);
+        if (!tt_poke_copy(buf, obj->default_owner.b, sl)) { tt_set_last_error(ERR_NOACCESS_); return FALSE; }
         return TRUE;
     }
     case 9:  /* SaferObjectDeletedPrivileges */
     case 11: /* SaferObjectSidsToDisable */
     case 13: /* SaferObjectRestrictedSidsAdded */
     case 14: /* SaferObjectAllIdentificationGuids */
-        *out_size = 0;
+        if (!tt_poke(out_size, (DWORD)0)) { tt_set_last_error(ERR_NOACCESS_); return FALSE; }
         return TRUE;
     default:
         tt_set_last_error(ERR_INVALID_PARAMETER_);
@@ -4816,7 +5061,10 @@ BOOL safer_set_policy_info_impl(DWORD scope, DWORD info_class, DWORD bufsz, void
         return FALSE;
     }
     DWORD val = 0;
-    memcpy(&val, buf, sizeof(DWORD));
+    if (!tt_peek_copy(&val, buf, sizeof(DWORD))) {
+        tt_set_last_error(ERR_NOACCESS_);
+        return FALSE;
+    }
     tt::ScopedLock lk(safer_lock);
     safer_policy_state &ps = g_safer_policy[scope == 1 ? 0 : 1];
     switch (info_class) {

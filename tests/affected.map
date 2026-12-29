@@ -21960,3 +21960,9 @@ src/ws2_32_sock.cpp                   ^test_h44_p1_scw_sock_sec_1440\b
 src/ntdll_sec_syscalls.cpp            ^test_h44_p1_scw_sock_sec_1440\b
 src/advapi32_lsa_efs_safer.cpp        ^test_h44_p1_scw_sock_sec_1440\b
 tests/test_h44_p1_scw_sock_sec_1440.c ^test_h44_p1_scw_sock_sec_1440\b
+
+# test_h44_p1_adv_script_ps_1440: Bug Hunt 44 P1/P2 (advapi32_ext, p2_web_script_classes, propsys)
+src/advapi32_ext.cpp                  ^test_h44_p1_adv_script_ps_1440\b
+src/p2_web_script_classes.cpp         ^test_h44_p1_adv_script_ps_1440\b
+src/propsys.cpp                       ^test_h44_p1_adv_script_ps_1440\b
+tests/test_h44_p1_adv_script_ps_1440.c ^test_h44_p1_adv_script_ps_1440\b

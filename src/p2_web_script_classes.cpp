@@ -30181,24 +30181,32 @@ public:
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
     {
         if (!rgVar) return E_POINTER;
-        if (pCeltFetched) {
-            if (!tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
-            *pCeltFetched = 0;
-        }
-        if (celt == 0) return S_OK;
+        if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
         size_t bytes = 0;
-        if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes))
+        if (celt > 0 && (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes)))
             return E_POINTER;
+        if (pCeltFetched && !p2s_poke(pCeltFetched, (ULONG)0)) return E_POINTER;
+        if (celt == 0) return S_OK;
         SelfPinS<ScriptProcEnum> self_pin(this);
         tt::CallRefs refs;
         tt::BoxVec<VARIANT> out_b;
         if (!out_b.v) return E_OUTOFMEMORY;
         auto &out = *out_b.v;
+        UINT start_pos = 0, last_pos = 0, advanced = 0;
+        auto rollback_pos = [&]() {
+            if (!advanced) return;
+            pthread_mutex_lock(&mu_);
+            if (pos_ == last_pos) pos_ = start_pos;
+            pthread_mutex_unlock(&mu_);
+        };
         for (ULONG i = 0; i < celt; ++i) {
             UINT idx = 0;
             pthread_mutex_lock(&mu_);
             if (pos_ >= count_) { pthread_mutex_unlock(&mu_); break; }
             idx = pos_++;
+            if (!advanced) start_pos = idx;
+            last_pos = pos_;
+            advanced++;
             pthread_mutex_unlock(&mu_);
             FUNCDESC *fd = nullptr;
             HRESULT ghr = E_FAIL;
@@ -30209,14 +30217,18 @@ public:
             if (FAILED(ghr) || !fd) break;
             struct FdGuard { ITypeInfo *t; FUNCDESC *f; };
             auto *fg = new (std::nothrow) FdGuard{ ti_, fd };
-            if (fg) refs.hold(fg, [](void *x) { auto *g = static_cast<FdGuard *>(x); ITypeInfo *t = g->t; FUNCDESC *f = g->f; delete g; tt::AppCall app; t->ReleaseFuncDesc(f); });
-            if (!tt_mem_readable(fd, sizeof(FUNCDESC))) {
-                if (fg) refs.undo(fg);
-                else { tt::AppCall app; ti_->ReleaseFuncDesc(fd); }
+            if (!fg) {
+                { tt::AppCall app; ti_->ReleaseFuncDesc(fd); }
+                rollback_pos();
+                return E_OUTOFMEMORY;
+            }
+            refs.hold(fg, [](void *x) { auto *g = static_cast<FdGuard *>(x); ITypeInfo *t = g->t; FUNCDESC *f = g->f; delete g; tt::AppCall app; t->ReleaseFuncDesc(f); });
+            FUNCDESC fd_snap = {};
+            if (!tt_probe_peek_copy(&fd_snap, fd, sizeof(fd_snap))) {
+                refs.undo(fg);
+                rollback_pos();
                 return E_POINTER;
             }
-            FUNCDESC fd_snap = {};
-            memcpy(&fd_snap, fd, sizeof(fd_snap));
             BSTR fn_bstr = nullptr;
             UINT got = 0;
             HRESULT nhr = E_FAIL;
@@ -30224,25 +30236,33 @@ public:
             if (fn_bstr) refs.hold(fn_bstr, [](void *x) { tt_SysFreeString((BSTR)x); });
             LONG nargs = (LONG)fd_snap.cParams + (LONG)fd_snap.cParamsOpt;
             bool hret = fd_snap.elemdescFunc.tdesc.vt != 24 /* VT_VOID */;
-            if (fg) refs.undo(fg);
-            else { tt::AppCall app; ti_->ReleaseFuncDesc(fd); }
+            refs.undo(fg);
             std::u16string fn_nm;
             if (SUCCEEDED(nhr) && got > 0 && fn_bstr) safe_read_wstr(fn_bstr, &fn_nm, true);
             if (fn_bstr) refs.undo(fn_bstr);
             auto *po = col_->get_or_create_proc(fn_nm, nargs, hret);
-            if (!po) return E_OUTOFMEMORY; /* refs releases all previously created po */
+            if (!po) { rollback_pos(); return E_OUTOFMEMORY; } /* refs releases all previously created po */
             refs.hold(po, release_com_safe);
-            if (!tt::try_vec_grow(out, out.size() + 1)) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(out, out.size() + 1)) { rollback_pos(); return E_OUTOFMEMORY; }
             VARIANT v; tt_VariantInit(&v);
             v.vt = VT_DISPATCH;
             v.pdispVal = po;
             out.push_back(v);
         }
         ULONG fetched = (ULONG)out.size();
-        if (fetched > 0 && !tt_probe_poke_copy(rgVar, out.data(), fetched * sizeof(VARIANT)))
+        size_t out_bytes = (size_t)fetched * sizeof(VARIANT);
+        if ((fetched > 0 && !tt_mem_writable(rgVar, out_bytes)) ||
+            (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG)))) {
+            rollback_pos();
             return E_POINTER;
+        }
         if (pCeltFetched && !p2s_poke(pCeltFetched, fetched)) {
-            if (fetched > 0) p2s_poke_zero(rgVar, fetched * sizeof(VARIANT));
+            rollback_pos();
+            return E_POINTER;
+        }
+        if (fetched > 0 && !tt_probe_poke_copy(rgVar, out.data(), out_bytes)) {
+            if (pCeltFetched) p2s_poke(pCeltFetched, (ULONG)0);
+            rollback_pos();
             return E_POINTER;
         }
         for (const auto &v : out) refs.give(v.pdispVal);
