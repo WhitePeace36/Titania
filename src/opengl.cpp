@@ -639,90 +639,139 @@ static bool gl_get_win32_mem_param(GLenum pname, bool indexed, GLuint index, T *
 static void wrap_glGetIntegerv(GLenum pname, GLint *p)
 {
     GLint ov = 0;
-    if (p && gl_override_state_int(pname, &ov)) { *p = ov; return; }
+    if (p && gl_override_state_int(pname, &ov)) {
+        if (!tt_mem_writable(p, sizeof ov) || !tt_poke_copy(p, &ov, sizeof ov)) gl_set_pending_error(GL_INVALID_VALUE);
+        return;
+    }
     if (gl_get_win32_mem_param<GLint>(pname, false, 0, p)) return;
+    if (p && !tt_mem_writable(p, sizeof *p)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) ? 0 : pname, p);
-    if (p && pname == 0x821D /* GL_NUM_EXTENSIONS */ && cur_ctx)
-        *p += gl_extra_ext_count();
-    if (p && (pname == 0x821B /* GL_MAJOR_VERSION */ || pname == 0x821C /* GL_MINOR_VERSION */))
-        gl_ctx_clamp_version(pname, p);
+    if (p && pname == 0x821D /* GL_NUM_EXTENSIONS */ && cur_ctx) {
+        GLint v = 0;
+        if (tt_peek_copy(&v, p, sizeof v)) {
+            v += gl_extra_ext_count();
+            (void)tt_poke_copy(p, &v, sizeof v);
+        }
+    }
+    if (p && (pname == 0x821B /* GL_MAJOR_VERSION */ || pname == 0x821C /* GL_MINOR_VERSION */)) {
+        GLint v = 0;
+        if (tt_peek_copy(&v, p, sizeof v) && gl_ctx_clamp_version(pname, &v))
+            (void)tt_poke_copy(p, &v, sizeof v);
+    }
 }
 static void wrap_glGetInteger64v(GLenum pname, int64_t *p)
 {
     GLint ov = 0;
-    if (p && gl_override_state_int(pname, &ov)) { *p = ov; return; }
+    if (p && gl_override_state_int(pname, &ov)) {
+        int64_t v = ov;
+        if (!tt_mem_writable(p, sizeof v) || !tt_poke_copy(p, &v, sizeof v)) gl_set_pending_error(GL_INVALID_VALUE);
+        return;
+    }
     if (gl_get_win32_mem_param<int64_t>(pname, false, 0, p)) return;
+    if (p && !tt_mem_writable(p, sizeof *p)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetInteger64v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) ? 0 : pname, p);
 }
 static void wrap_glGetBooleanv(GLenum pname, GLboolean *p)
 {
     GLint ov = 0;
-    if (p && gl_override_state_int(pname, &ov)) { *p = ov ? GL_TRUE : GL_FALSE; return; }
+    if (p && gl_override_state_int(pname, &ov)) {
+        GLboolean v = ov ? GL_TRUE : GL_FALSE;
+        if (!tt_mem_writable(p, sizeof v) || !tt_poke_copy(p, &v, sizeof v)) gl_set_pending_error(GL_INVALID_VALUE);
+        return;
+    }
     if (gl_get_win32_mem_param<GLboolean, true>(pname, false, 0, p)) return;
+    if (p && !tt_mem_writable(p, sizeof *p)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetBooleanv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) ? 0 : pname, p);
 }
 static void wrap_glGetFloatv(GLenum pname, GLfloat *p)
 {
     GLint ov = 0;
-    if (p && gl_override_state_int(pname, &ov)) { *p = (GLfloat)ov; return; }
+    if (p && gl_override_state_int(pname, &ov)) {
+        GLfloat v = (GLfloat)ov;
+        if (!tt_mem_writable(p, sizeof v) || !tt_poke_copy(p, &v, sizeof v)) gl_set_pending_error(GL_INVALID_VALUE);
+        return;
+    }
     if (gl_get_win32_mem_param<GLfloat>(pname, false, 0, p)) return;
+    if (p && !tt_mem_writable(p, sizeof *p)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetFloatv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) ? 0 : pname, p);
 }
 static void wrap_glGetDoublev(GLenum pname, GLdouble *p)
 {
     GLint ov = 0;
-    if (p && gl_override_state_int(pname, &ov)) { *p = (GLdouble)ov; return; }
+    if (p && gl_override_state_int(pname, &ov)) {
+        GLdouble v = (GLdouble)ov;
+        if (!tt_mem_writable(p, sizeof v) || !tt_poke_copy(p, &v, sizeof v)) gl_set_pending_error(GL_INVALID_VALUE);
+        return;
+    }
     if (gl_get_win32_mem_param<GLdouble>(pname, false, 0, p)) return;
+    if (p && !tt_mem_writable(p, sizeof *p)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetDoublev, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) ? 0 : pname, p);
 }
 static void wrap_glGetFramebufferParameteriv(GLenum target, GLenum pname, GLint *params)
 {
+    if (params && !tt_mem_writable(params, sizeof *params)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetFramebufferParameteriv, __ATOMIC_ACQUIRE)(target, pname, params);
-    if (params && *params == GL_TRUE && pname == 0x0C32 /* GL_DOUBLEBUFFER */ &&
+    if (params && pname == 0x0C32 /* GL_DOUBLEBUFFER */ &&
         (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER)) {
-        bool is_read = (target == GL_READ_FRAMEBUFFER);
-        if (gl_is_wl_single_buf(is_read) && gl_fbo_binding(is_read) == 0) *params = GL_FALSE;
+        GLint v = 0;
+        if (tt_peek_copy(&v, params, sizeof v) && v == GL_TRUE) {
+            bool is_read = (target == GL_READ_FRAMEBUFFER);
+            if (gl_is_wl_single_buf(is_read) && gl_fbo_binding(is_read) == 0) {
+                v = GL_FALSE;
+                (void)tt_poke_copy(params, &v, sizeof v);
+            }
+        }
     }
 }
 static void wrap_glGetNamedFramebufferParameteriv(GLuint fb, GLenum pname, GLint *params)
 {
+    if (params && !tt_mem_writable(params, sizeof *params)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetNamedFramebufferParameteriv, __ATOMIC_ACQUIRE)(fb, pname, params);
-    if (params && fb == 0 && pname == 0x0C32 /* GL_DOUBLEBUFFER */ && gl_is_wl_single_buf(false))
-        *params = GL_FALSE;
+    if (params && fb == 0 && pname == 0x0C32 /* GL_DOUBLEBUFFER */ && gl_is_wl_single_buf(false)) {
+        GLint v = GL_FALSE;
+        (void)tt_poke_copy(params, &v, sizeof v);
+    }
 }
 static void wrap_glGetUnsignedBytevEXT(GLenum pname, GLubyte *p)
 {
     if (gl_get_win32_mem_param<GLubyte>(pname, false, 0, p)) return;
+    if (p && !tt_mem_writable(p, sizeof *p)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetUnsignedBytevEXT, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) ? 0 : pname, p);
 }
 static void wrap_glGetIntegeri_v(GLenum target, GLuint index, GLint *p)
 {
     if (gl_get_win32_mem_param<GLint>(target, true, index, p)) return;
+    if (p && !tt_mem_writable(p, sizeof *p)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetIntegeri_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) ? 0 : target, index, p);
 }
 static void wrap_glGetInteger64i_v(GLenum target, GLuint index, int64_t *p)
 {
     if (gl_get_win32_mem_param<int64_t>(target, true, index, p)) return;
+    if (p && !tt_mem_writable(p, sizeof *p)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetInteger64i_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) ? 0 : target, index, p);
 }
 static void wrap_glGetBooleani_v(GLenum target, GLuint index, GLboolean *p)
 {
     if (gl_get_win32_mem_param<GLboolean, true>(target, true, index, p)) return;
+    if (p && !tt_mem_writable(p, sizeof *p)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetBooleani_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) ? 0 : target, index, p);
 }
 static void wrap_glGetFloati_v(GLenum target, GLuint index, GLfloat *p)
 {
     if (gl_get_win32_mem_param<GLfloat>(target, true, index, p)) return;
+    if (p && !tt_mem_writable(p, sizeof *p)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetFloati_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) ? 0 : target, index, p);
 }
 static void wrap_glGetDoublei_v(GLenum target, GLuint index, GLdouble *p)
 {
     if (gl_get_win32_mem_param<GLdouble>(target, true, index, p)) return;
+    if (p && !tt_mem_writable(p, sizeof *p)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetDoublei_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) ? 0 : target, index, p);
 }
 static void wrap_glGetUnsignedBytei_vEXT(GLenum target, GLuint index, GLubyte *p)
 {
     if (gl_get_win32_mem_param<GLubyte>(target, true, index, p)) return;
+    if (p && !tt_mem_writable(p, sizeof *p)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     __atomic_load_n(&real_glGetUnsignedBytei_vEXT, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) ? 0 : target, index, p);
 }
 
@@ -798,17 +847,21 @@ static void wrap_glDrawBuffers(GLsizei n, const GLenum *bufs)
         auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
         GLint max_db = 8;
         if (get_iv) get_iv(GL_MAX_DRAW_BUFFERS, &max_db);
-        GLenum mapped[32];   /* (OpenGL names 32 colour buffers) */
+        GLenum snap[32], mapped[32];   /* (OpenGL names 32 colour buffers) */
         if (n > std::min(max_db, 32)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
         if (n == 0) {
             gl_sb_set_draw(GL_NONE);
             __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(0, bufs);
             return;
         }
-        if (!bufs) { gl_set_pending_error(GL_INVALID_VALUE); return; }
+        size_t bytes = (size_t)n * sizeof(GLenum);
+        if (!bufs || !tt_mem_readable(bufs, bytes) || !tt_peek_copy(snap, bufs, bytes)) {
+            gl_set_pending_error(GL_INVALID_VALUE);
+            return;
+        }
         int front_cnt = 0;
         for (GLsizei i = 0; i < n; i++) {
-            GLenum b = bufs[i];
+            GLenum b = snap[i];
             if (b == GL_NONE) continue;
             if (b == GL_FRONT_LEFT) { front_cnt++; continue; }
             if (b == GL_BACK_LEFT || b == GL_FRONT_RIGHT || b == GL_BACK_RIGHT) {
@@ -819,10 +872,17 @@ static void wrap_glDrawBuffers(GLsizei n, const GLenum *bufs)
             return;
         }
         if (front_cnt > 1) { gl_set_pending_error(GL_INVALID_OPERATION); return; }
-        gl_sb_set_draw(bufs[0] == GL_FRONT_LEFT ? GL_FRONT_LEFT : GL_NONE);
-        for (GLsizei i = 0; i < n; i++) mapped[i] = (bufs[i] == GL_FRONT_LEFT) ? GL_BACK_LEFT : bufs[i];
+        gl_sb_set_draw(snap[0] == GL_FRONT_LEFT ? GL_FRONT_LEFT : GL_NONE);
+        for (GLsizei i = 0; i < n; i++) mapped[i] = (snap[i] == GL_FRONT_LEFT) ? GL_BACK_LEFT : snap[i];
         __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(n, mapped);
         return;
+    }
+    if (n > 0 && bufs) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(GLenum), &bytes) || !tt_mem_readable(bufs, bytes)) {
+            gl_set_pending_error(GL_INVALID_VALUE);
+            return;
+        }
     }
     __atomic_load_n(&real_glDrawBuffers, __ATOMIC_ACQUIRE)(n, bufs);
 }
@@ -1267,14 +1327,16 @@ struct glctx {
     int8_t win32_mem_ext = -1;   /* cached host GL_EXT_memory_object_win32 check (-1 unchecked, 0 absent, 1 present) */
     int8_t extra_exts_ready = 0;
     int8_t sw_gl_sem = 0;
-    std::vector<const char *> extra_exts;
-    std::string ext_str_cache;
+    const char *extra_exts[4] = {};
+    uint8_t extra_exts_n = 0;
+    char *ext_str_cache = nullptr;
     uintptr_t dbg_id = 0;
     GLenum pending_gl_error = GL_NO_ERROR;
     GLenum sb_draw_buf = GL_FRONT;
     GLenum sb_read_buf = GL_FRONT;
     std::unordered_set<GLuint> gen_fbos;   /* Core Profile FBOs are per-context container objects (not shared across wglShareLists) */
     std::unordered_map<GLuint, GLuint> ext_fbo_map;   /* implicit Core Profile glBindFramebufferEXT guest ID -> host FBO */
+    ~glctx() { if (ext_str_cache) tt_heap_free(ext_str_cache); }
 };
 static const uint32_t CTX_MAGIC = 0x4c474c57;
 static std::unordered_map<void *, glctx *> contexts;   /* live HGLRCs (a stale handle never touches freed memory) */
@@ -1471,25 +1533,40 @@ static bool gl_ctx_has_host_ext(const char *tok)
     }
     return has;
 }
+/* Back guest-visible static extension strings in < 2 GiB tt_heap_alloc memory (non-LAA i386 safe). */
+static const char *gl_guest_static_str(char **slot, const char *lit, size_t len)
+{
+    char *p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (p) return p;
+    char *copy = (char *)tt_heap_alloc(len + 1, false);
+    if (!copy) return lit;
+    memcpy(copy, lit, len + 1);
+    if (!__atomic_compare_exchange_n(slot, &p, copy, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        tt_heap_free(copy);
+        return p;
+    }
+    return copy;
+}
 static void gl_ensure_extra_exts()
 {
     if (!cur_ctx || cur_ctx->extra_exts_ready) return;
     cur_ctx->extra_exts_ready = 1;
+    static char *s_mem_w32, *s_sem_w32, *s_sem;
     bool has_mem_fd = gl_ctx_has_host_ext("GL_EXT_memory_object_fd");
     bool has_sem_fd = gl_ctx_has_host_ext("GL_EXT_semaphore_fd");
     if (has_mem_fd && !gl_ctx_has_host_ext("GL_EXT_memory_object_win32"))
-        cur_ctx->extra_exts.push_back("GL_EXT_memory_object_win32");
+        cur_ctx->extra_exts[cur_ctx->extra_exts_n++] = gl_guest_static_str(&s_mem_w32, "GL_EXT_memory_object_win32", 26);
     if (has_sem_fd) {
         if (!gl_ctx_has_host_ext("GL_EXT_semaphore_win32"))
-            cur_ctx->extra_exts.push_back("GL_EXT_semaphore_win32");
+            cur_ctx->extra_exts[cur_ctx->extra_exts_n++] = gl_guest_static_str(&s_sem_w32, "GL_EXT_semaphore_win32", 22);
     } else if (has_mem_fd) {
         /* Software renderers (e.g. llvmpipe) expose GL_EXT_memory_object_fd without GL_EXT_semaphore_fd;
          * emulate GL_EXT_semaphore + GL_EXT_semaphore_win32 via Titania KMT sync handles. */
         cur_ctx->sw_gl_sem = 1;
         if (!gl_ctx_has_host_ext("GL_EXT_semaphore"))
-            cur_ctx->extra_exts.push_back("GL_EXT_semaphore");
+            cur_ctx->extra_exts[cur_ctx->extra_exts_n++] = gl_guest_static_str(&s_sem, "GL_EXT_semaphore", 16);
         if (!gl_ctx_has_host_ext("GL_EXT_semaphore_win32"))
-            cur_ctx->extra_exts.push_back("GL_EXT_semaphore_win32");
+            cur_ctx->extra_exts[cur_ctx->extra_exts_n++] = gl_guest_static_str(&s_sem_w32, "GL_EXT_semaphore_win32", 22);
     }
 }
 static bool gl_ctx_sw_sem()
@@ -1593,30 +1670,46 @@ static GLboolean gl_sw_sem_is(GLuint id)
 static int gl_extra_ext_count()
 {
     gl_ensure_extra_exts();
-    return cur_ctx ? (int)cur_ctx->extra_exts.size() : 0;
+    return cur_ctx ? (int)cur_ctx->extra_exts_n : 0;
 }
 static const GLubyte *gl_extra_ext_str(const GLubyte *base)
 {
     gl_ensure_extra_exts();
-    if (!cur_ctx || cur_ctx->extra_exts.empty()) return base;
-    if (cur_ctx->ext_str_cache.empty()) {
-        cur_ctx->ext_str_cache = (const char *)base;
-        for (const char *e : cur_ctx->extra_exts) {
-            if (!cur_ctx->ext_str_cache.empty() && cur_ctx->ext_str_cache.back() != ' ')
-                cur_ctx->ext_str_cache.push_back(' ');
-            cur_ctx->ext_str_cache += e;
+    if (!cur_ctx || !cur_ctx->extra_exts_n) return base;
+    if (!cur_ctx->ext_str_cache) {
+        size_t blen = strlen((const char *)base);
+        size_t total = blen;
+        bool need_sp = blen > 0 && ((const char *)base)[blen - 1] != ' ';
+        for (uint8_t i = 0; i < cur_ctx->extra_exts_n; i++) {
+            size_t elen = strlen(cur_ctx->extra_exts[i]);
+            if (need_sp) total++;
+            total += elen;
+            need_sp = true;
         }
+        char *buf = (char *)tt_heap_alloc(total + 1, false);
+        if (!buf) return base;
+        char *q = buf;
+        memcpy(q, base, blen); q += blen;
+        need_sp = blen > 0 && ((const char *)base)[blen - 1] != ' ';
+        for (uint8_t i = 0; i < cur_ctx->extra_exts_n; i++) {
+            size_t elen = strlen(cur_ctx->extra_exts[i]);
+            if (need_sp) *q++ = ' ';
+            memcpy(q, cur_ctx->extra_exts[i], elen); q += elen;
+            need_sp = true;
+        }
+        *q = '\0';
+        cur_ctx->ext_str_cache = buf;
     }
-    return (const GLubyte *)cur_ctx->ext_str_cache.c_str();
+    return (const GLubyte *)cur_ctx->ext_str_cache;
 }
 static const GLubyte *gl_extra_ext_at(GLuint index)
 {
     gl_ensure_extra_exts();
-    if (!cur_ctx || cur_ctx->extra_exts.empty()) return nullptr;
+    if (!cur_ctx || !cur_ctx->extra_exts_n) return nullptr;
     auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
     GLint num_ext = 0;
     if (get_iv) get_iv(0x821D /* GL_NUM_EXTENSIONS */, &num_ext);
-    if (num_ext >= 0 && index >= (GLuint)num_ext && index - (GLuint)num_ext < cur_ctx->extra_exts.size())
+    if (num_ext >= 0 && index >= (GLuint)num_ext && index - (GLuint)num_ext < cur_ctx->extra_exts_n)
         return (const GLubyte *)cur_ctx->extra_exts[index - (GLuint)num_ext];
     return nullptr;
 }
@@ -1624,7 +1717,7 @@ static bool gl_ctx_has_ext(const char *tok)
 {
     if (!cur_ctx || !tok) return false;
     gl_ensure_extra_exts();
-    for (const char *e : cur_ctx->extra_exts) if (!strcmp(e, tok)) return true;
+    for (uint8_t i = 0; i < cur_ctx->extra_exts_n; i++) if (!strcmp(cur_ctx->extra_exts[i], tok)) return true;
     return gl_ctx_has_host_ext(tok);
 }
 static bool gl_ctx_has_win32_mem_ext()
@@ -4478,8 +4571,13 @@ static const char wgl_extensions[] =
     "WGL_ARB_create_context_robustness WGL_ARB_create_context_no_error WGL_EXT_create_context_es2_profile "
     "WGL_EXT_create_context_es_profile WGL_ARB_pixel_format WGL_ARB_multisample WGL_ARB_framebuffer_sRGB "
     "WGL_EXT_framebuffer_sRGB WGL_EXT_colorspace WGL_EXT_swap_control WGL_EXT_swap_control_tear WGL_ARB_make_current_read";
-static WINAPI const char *tt_wglGetExtensionsStringARB(HDC dc) { (void)dc; return wgl_extensions; }
-static WINAPI const char *tt_wglGetExtensionsStringEXT(void) { return wgl_extensions; }
+static const char *wgl_extensions_guest()
+{
+    static char *slot;
+    return gl_guest_static_str(&slot, wgl_extensions, sizeof(wgl_extensions) - 1);
+}
+static WINAPI const char *tt_wglGetExtensionsStringARB(HDC dc) { (void)dc; return wgl_extensions_guest(); }
+static WINAPI const char *tt_wglGetExtensionsStringEXT(void) { return wgl_extensions_guest(); }
 
 /* ------------------------------------------------------------------ debug callbacks */
 

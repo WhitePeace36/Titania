@@ -5,6 +5,7 @@
 #include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/keep_errno.h"
+#include "util/poll_eintr.h"
 #include "util/apc_hold.h"
 #include "util/completing.h"
 #include "util/io_closed.h"
@@ -873,7 +874,7 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
         if (s->type == SOCK_STREAM) {
             if (s->state == ST_CONNECTED) {
                 pollfd pf = { r.fd, (short)(POLLIN | POLLRDHUP | POLLHUP | POLLERR), 0 };
-                if (poll(&pf, 1, 0) > 0 && !(pf.revents & POLLERR)) {
+                if (tt_poll_eintr(&pf, 1, 0) > 0 && !(pf.revents & POLLERR)) {
                     char c;
                     ssize_t k;
                     do { k = recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT); } while (k < 0 && errno == EINTR);
@@ -894,7 +895,7 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
             }
         } else if (s->state != ST_LISTENING && s->state != ST_CONNECTING) {
             pollfd pf = { r.fd, POLLIN, 0 };
-            if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN)) {
+            if (tt_poll_eintr(&pf, 1, 0) > 0 && (pf.revents & POLLIN)) {
                 fire |= WS_FD_READ;
                 s->errs[0] = 0;
             }
@@ -905,7 +906,7 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
         if (s->state == ST_CONNECTED ||
             (s->type != SOCK_STREAM && s->state != ST_LISTENING && s->state != ST_CONNECTING && __atomic_load_n(&s->bound_fd, __ATOMIC_ACQUIRE) >= 0)) {
             pollfd pf = { r.fd, POLLOUT, 0 };
-            if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLOUT) && !(pf.revents & POLLERR)) {
+            if (tt_poll_eintr(&pf, 1, 0) > 0 && (pf.revents & POLLOUT) && !(pf.revents & POLLERR)) {
                 s->errs[1] = 0;
                 post_events(s, WS_FD_WRITE);
             }
@@ -1153,7 +1154,7 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
 
 /* ------------------------------------------------------------------ ProcessSocketNotifications (Windows 11 / Server 2025) */
 
-uint32_t tt_ws2_psn_level_active = 0;
+extern void tt_iocp_set_psn_counts(tt_object *o, uint32_t dirty, uint32_t queued);
 struct tt_psn_deq_entry { ULONG_PTR key; void *ov; DWORD bytes; };
 
 namespace {
@@ -1180,27 +1181,159 @@ struct sock_notify_ext : sock_notify {
     bool edge_hup_sent = false;
     bool err_sent = false;
     bool level_queued = false;
+    bool level_dirty = false;
     uint32_t queued_ev = 0;
+    ULONG_PTR queued_key = 0;
 };
 inline sock_notify_ext *psn_ext(sock_notify *n) { return static_cast<sock_notify_ext *>(n); }
 
-pthread_mutex_t g_psn_mu = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<tt_object *, std::vector<tt_sock *>> g_psn_level;
+struct PsnQueuedEntry {
+    tt_sock *s;
+    uint32_t ev;
+};
+struct PsnPortState {
+    std::unordered_map<ULONG_PTR, std::vector<PsnQueuedEntry>> queued_by_key;
+    size_t queued_total = 0;
+    std::vector<tt_sock *> dirty;
+};
 
-void psn_level_add(tt_object *port, tt_sock *s)
+/* Lock order: strictly s->m -> g_psn_mu (never acquire s->m while holding g_psn_mu).
+ * Every mutation to PsnPortState happens under BOTH s->m and g_psn_mu, keeping
+ * ex->level_queued / ex->level_dirty in exact 1-to-1 sync with queued_by_key / dirty. */
+pthread_mutex_t g_psn_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<tt_object *, PsnPortState> g_psn_ports;
+
+void psn_sync_port_locked(tt_object *port, std::unordered_map<tt_object *, PsnPortState>::iterator it)
 {
-    auto &v = g_psn_level[port];
-    if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
-    __atomic_store_n(&tt_ws2_psn_level_active, (uint32_t)g_psn_level.size(), __ATOMIC_RELEASE);
+    if (it == g_psn_ports.end()) {
+        tt_iocp_set_psn_counts(port, 0, 0);
+        return;
+    }
+    uint32_t d = (uint32_t)it->second.dirty.size();
+    uint32_t q = (uint32_t)it->second.queued_total;
+    if (!d && !q) g_psn_ports.erase(it);
+    tt_iocp_set_psn_counts(port, d, q);
 }
-void psn_level_del(tt_object *port, tt_sock *s)
+void psn_erase_dirty_locked(PsnPortState &ps, tt_sock *s)
 {
-    auto it = g_psn_level.find(port);
-    if (it == g_psn_level.end()) return;
+    for (size_t i = 0; i < ps.dirty.size(); i++) {
+        if (ps.dirty[i] == s) {
+            ps.dirty[i] = ps.dirty.back();
+            ps.dirty.pop_back();
+            return;
+        }
+    }
+}
+void psn_erase_queued_locked(PsnPortState &ps, ULONG_PTR key, tt_sock *s)
+{
+    auto it = ps.queued_by_key.find(key);
+    if (it == ps.queued_by_key.end()) return;
     auto &v = it->second;
-    v.erase(std::remove(v.begin(), v.end(), s), v.end());
-    if (v.empty()) g_psn_level.erase(it);
-    __atomic_store_n(&tt_ws2_psn_level_active, (uint32_t)g_psn_level.size(), __ATOMIC_RELEASE);
+    for (size_t i = 0; i < v.size(); i++) {
+        if (v[i].s == s) {
+            v[i] = v.back();
+            v.pop_back();
+            if (ps.queued_total) ps.queued_total--;
+            if (v.empty()) ps.queued_by_key.erase(it);
+            return;
+        }
+    }
+}
+bool psn_insert_queued_locked(PsnPortState &ps, ULONG_PTR key, tt_sock *s, uint32_t ev)
+{
+    auto it = ps.queued_by_key.find(key);
+    if (it == ps.queued_by_key.end()) {
+        size_t probe = (ps.queued_by_key.size() + 1 >= ps.queued_by_key.bucket_count())
+                           ? (ps.queued_by_key.bucket_count() * 2u + 16u) * sizeof(void *) + 128u
+                           : 128u;
+        if (!tt::try_alloc_probe(probe)) return false;
+        it = ps.queued_by_key.emplace(key, std::vector<PsnQueuedEntry>{}).first;
+    }
+    auto &v = it->second;
+    if (!tt::try_vec_grow(v, v.size() + 1)) {
+        if (v.empty()) ps.queued_by_key.erase(it);
+        return false;
+    }
+    v.push_back({ s, ev });
+    ps.queued_total++;
+    return true;
+}
+std::unordered_map<tt_object *, PsnPortState>::iterator psn_ensure_port_locked(tt_object *port)
+{
+    auto it = g_psn_ports.find(port);
+    if (it != g_psn_ports.end()) return it;
+    size_t probe = (g_psn_ports.size() + 1 >= g_psn_ports.bucket_count())
+                       ? (g_psn_ports.bucket_count() * 2u + 16u) * sizeof(void *) + sizeof(PsnPortState) + 128u
+                       : sizeof(PsnPortState) + 128u;
+    if (!tt::try_alloc_probe(probe)) return g_psn_ports.end();
+    return g_psn_ports.emplace(port, PsnPortState{}).first;
+}
+/* s->m held */
+void psn_level_del_locked(tt_object *port, tt_sock *s, sock_notify_ext *ex)
+{
+    if (!port || (!ex->level_queued && !ex->level_dirty)) return;
+    tt::ScopedLock pl(g_psn_mu);
+    auto it = g_psn_ports.find(port);
+    if (it != g_psn_ports.end()) {
+        if (ex->level_queued) psn_erase_queued_locked(it->second, ex->queued_key, s);
+        if (ex->level_dirty) psn_erase_dirty_locked(it->second, s);
+        psn_sync_port_locked(port, it);
+    }
+    ex->level_queued = false;
+    ex->level_dirty = false;
+    ex->queued_ev = 0;
+    ex->queued_key = 0;
+}
+/* s->m held */
+void psn_mark_queued_locked(tt_object *port, tt_sock *s, sock_notify_ext *ex, ULONG_PTR key, uint32_t ev)
+{
+    tt::ScopedLock pl(g_psn_mu);
+    auto it = psn_ensure_port_locked(port);
+    if (it == g_psn_ports.end()) return;
+    if (ex->level_dirty) { psn_erase_dirty_locked(it->second, s); ex->level_dirty = false; }
+    if (ex->level_queued) { psn_erase_queued_locked(it->second, ex->queued_key, s); ex->level_queued = false; ex->queued_ev = 0; }
+    if (psn_insert_queued_locked(it->second, key, s, ev)) {
+        ex->level_queued = true;
+        ex->queued_ev = ev;
+        ex->queued_key = key;
+    }
+    psn_sync_port_locked(port, it);
+}
+/* s->m held */
+void psn_move_queued_to_dirty_locked(tt_object *port, tt_sock *s, sock_notify_ext *ex)
+{
+    tt::ScopedLock pl(g_psn_mu);
+    auto it = g_psn_ports.find(port);
+    if (it != g_psn_ports.end()) {
+        if (ex->level_queued) psn_erase_queued_locked(it->second, ex->queued_key, s);
+        if (!ex->level_dirty && tt::try_vec_grow(it->second.dirty, it->second.dirty.size() + 1)) {
+            it->second.dirty.push_back(s);
+            ex->level_dirty = true;
+        }
+        psn_sync_port_locked(port, it);
+    }
+    ex->level_queued = false;
+    ex->queued_ev = 0;
+    ex->queued_key = 0;
+}
+/* s->m held */
+void psn_clear_dirty_and_maybe_queue_locked(tt_object *port, tt_sock *s, sock_notify_ext *ex, ULONG_PTR key, uint32_t ev)
+{
+    tt::ScopedLock pl(g_psn_mu);
+    auto it = g_psn_ports.find(port);
+    if (it == g_psn_ports.end()) {
+        ex->level_dirty = false;
+        if (!ev) return;
+        it = psn_ensure_port_locked(port);
+        if (it == g_psn_ports.end()) return;
+    }
+    if (ex->level_dirty) { psn_erase_dirty_locked(it->second, s); ex->level_dirty = false; }
+    if (ev && !ex->level_queued && psn_insert_queued_locked(it->second, key, s, ev)) {
+        ex->level_queued = true;
+        ex->queued_ev = ev;
+        ex->queued_key = key;
+    }
+    psn_sync_port_locked(port, it);
 }
 void psn_disarm_locked(sock_notify *n, int fd)
 {
@@ -1240,7 +1373,7 @@ static uint32_t notify_eval_locked(tt_sock *s, int fd, sock_notify *n, uint32_t 
         if (ep_ev & EPOLLERR) pe |= POLLERR;
     }
     pollfd pf = { fd, (short)(POLLIN | POLLOUT | POLLRDHUP), 0 };
-    if (poll(&pf, 1, 0) > 0) pe |= pf.revents;
+    if (tt_poll_eintr(&pf, 1, 0) > 0) pe |= pf.revents;
 
     sock_notify_ext *ex = psn_ext(n);
     bool is_err = (pe & POLLERR) != 0 || __atomic_load_n(&s->reset_err, __ATOMIC_ACQUIRE) != 0;
@@ -1301,7 +1434,7 @@ void tt_ws2_notify_on_accept(tt_sock *s, int fd)
     tt::KeepErrno keep_errno;
     if (fd < 0 || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0) return;
     pollfd pf = { fd, POLLIN, 0 };
-    if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN)) return;
+    if (tt_poll_eintr(&pf, 1, 0) > 0 && (pf.revents & POLLIN)) return;
     pthread_mutex_lock(&s->m);
     sock_notify *n = s->notify;
     if (n && (n->trigger & SN_EDGE) && __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) < 0)
@@ -1339,7 +1472,7 @@ sock_notify *tt_ws2::notify_take_locked(tt_sock *s, int fd)
     sock_notify *n = s->notify;
     if (!n) return nullptr;
     psn_disarm_locked(n, fd);
-    if (n->port) { tt::ScopedLock pl(g_psn_mu); psn_level_del(n->port, s); }
+    if (n->port) psn_level_del_locked(n->port, s, psn_ext(n));
     s->notify = nullptr;
     return n;
 }
@@ -1379,8 +1512,7 @@ void tt_ws2::notify_drain()
                         n->enabled = false;
                         psn_disarm_locked(n, fd);
                     } else if (n->trigger & SN_LEVEL) {
-                        ex->level_queued = true;
-                        ex->queued_ev = ev;
+                        psn_mark_queued_locked(port, s, ex, key, ev);
                     }
                 }
             }
@@ -1420,20 +1552,20 @@ static DWORD notify_register(tt_object *port, const SockNotifyReg_ &r)
         if (!n && (n = new (std::nothrow) sock_notify_ext{}) != nullptr) { __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL); s->notify = n; }
         if (!n) res = ERROR_NOT_ENOUGH_MEMORY;
         else {
+            sock_notify_ext *ex = psn_ext(n);
+            if (n->port) psn_level_del_locked(n->port, s, ex);
             if (n->port != port) {
                 old_port = n->port;
-                if (old_port) { tt::ScopedLock pl(g_psn_mu); psn_level_del(old_port, s); }
                 n->port = port;
                 __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
             }
             n->key = (ULONG_PTR)r.completion_key; n->filter = r.event_filter; n->trigger = r.trigger_flags; n->enabled = true;
-            sock_notify_ext *ex = psn_ext(n);
-            ex->edge_in_high = ex->edge_out_high = ex->edge_hup_sent = ex->err_sent = ex->level_queued = false;
-            ex->queued_ev = 0;
+            ex->edge_in_high = ex->edge_out_high = ex->edge_hup_sent = ex->err_sent = ex->level_queued = ex->level_dirty = false;
+            ex->queued_ev = 0; ex->queued_key = 0;
             if (n->trigger & SN_EDGE) {
                 /* Edge never reports state that is already present at ENABLE time (sweep373/382) */
                 pollfd pf = { fd, (short)(POLLIN | POLLOUT | POLLRDHUP), 0 };
-                short pe = (poll(&pf, 1, 0) > 0) ? pf.revents : 0;
+                short pe = (tt_poll_eintr(&pf, 1, 0) > 0) ? pf.revents : 0;
                 int st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
                 if (s->type == SOCK_STREAM && st == ST_LISTENING) {
                     ex->edge_in_high = (pe & POLLIN) != 0 || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0;
@@ -1444,11 +1576,6 @@ static DWORD notify_register(tt_object *port, const SockNotifyReg_ &r)
                 ex->edge_out_high = (pe & POLLOUT) != 0 && !__atomic_load_n(&s->wr_shut, __ATOMIC_ACQUIRE);
                 ex->edge_hup_sent = (pe & (POLLRDHUP | POLLHUP)) != 0;
             }
-            {
-                tt::ScopedLock pl(g_psn_mu);
-                if ((n->trigger & SN_LEVEL) && (n->trigger & SN_PERSISTENT)) psn_level_add(port, s);
-                else psn_level_del(port, s);
-            }
             if (n->trigger & SN_LEVEL) {
                 imm_ev = notify_eval_locked(s, fd, n, 0, false);
                 if (imm_ev) {
@@ -1458,13 +1585,11 @@ static DWORD notify_register(tt_object *port, const SockNotifyReg_ &r)
                         n->enabled = false;
                         psn_disarm_locked(n, fd);
                     } else {
-                        ex->level_queued = true;
-                        ex->queued_ev = imm_ev;
+                        psn_mark_queued_locked(port, s, ex, imm_key, imm_ev);
                         notify_arm_locked(s, fd);   /* keep armed in nt_fd so concurrent waiters / GQCS wake on future edges */
                     }
                 } else if (int err = notify_arm_locked(s, fd)) {
                     n->enabled = false;
-                    { tt::ScopedLock pl(g_psn_mu); psn_level_del(port, s); }
                     res = (DWORD)errno_to_wsa(err);
                 }
             } else if (int err = notify_arm_locked(s, fd)) {
@@ -1481,8 +1606,7 @@ static DWORD notify_register(tt_object *port, const SockNotifyReg_ &r)
     } else if (n && n->port == port) {
         if (n->enabled) {
             n->enabled = false;
-            psn_ext(n)->level_queued = false;
-            { tt::ScopedLock pl(g_psn_mu); psn_level_del(port, s); }
+            psn_level_del_locked(port, s, psn_ext(n));
             psn_disarm_locked(n, fd);
         }
     }
@@ -1494,27 +1618,44 @@ static DWORD notify_register(tt_object *port, const SockNotifyReg_ &r)
 }
 static void psn_level_pump(tt_object *port)
 {
-    std::vector<tt_sock *> socks;
+    tt_sock *stk[64];
+    std::vector<tt_sock *> heap;
+    tt_sock **socks = stk;
+    size_t n_socks = 0;
     {
         tt::ScopedLock pl(g_psn_mu);
-        auto it = g_psn_level.find(port);
-        if (it == g_psn_level.end()) return;
-        socks = it->second;
-        for (tt_sock *s : socks) __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL);
+        auto it = g_psn_ports.find(port);
+        if (it == g_psn_ports.end() || it->second.dirty.empty()) return;
+        const auto &dirty = it->second.dirty;
+        n_socks = dirty.size();
+        if (n_socks > 64) {
+            if (tt::try_vec_grow(heap, n_socks)) {
+                heap.resize(n_socks);
+                socks = heap.data();
+            } else {
+                n_socks = 64;
+            }
+        }
+        for (size_t i = 0; i < n_socks; i++) {
+            socks[i] = dirty[i];
+            __atomic_add_fetch(&socks[i]->o->refs, 1, __ATOMIC_ACQ_REL);
+        }
     }
-    for (tt_sock *s : socks) {
+    for (size_t i = 0; i < n_socks; i++) {
+        tt_sock *s = socks[i];
         uint32_t ev = 0; ULONG_PTR key = 0;
         pthread_mutex_lock(&s->m);
         sock_notify *n = s->notify;
-        if (n && n->enabled && n->port == port && !s->closed && (n->trigger & SN_LEVEL) && (n->trigger & SN_PERSISTENT)) {
+        if (n && n->port == port) {
             sock_notify_ext *ex = psn_ext(n);
-            if (!ex->level_queued) {
-                int fd = s->o->u.file.fd;
-                ev = notify_eval_locked(s, fd, n, 0, false);
-                if (ev) {
+            if (ex->level_dirty) {
+                if (n->enabled && !s->closed && (n->trigger & SN_LEVEL) && (n->trigger & SN_PERSISTENT) && !ex->level_queued) {
+                    int fd = s->o->u.file.fd;
+                    ev = notify_eval_locked(s, fd, n, 0, false);
                     key = n->key;
-                    ex->level_queued = true;
-                    ex->queued_ev = ev;
+                    psn_clear_dirty_and_maybe_queue_locked(port, s, ex, key, ev);
+                } else {
+                    psn_clear_dirty_and_maybe_queue_locked(port, s, ex, 0, 0);
                 }
             }
         }
@@ -1528,14 +1669,83 @@ void tt_ws2_psn_pre_dequeue(tt_object *port) { psn_level_pump(port); }
 void tt_ws2_psn_on_dequeue(tt_object *port, const tt_psn_deq_entry *entries, size_t removed)
 {
     if (!removed || !entries) return;
-    std::vector<tt_sock *> socks;
+    struct Cand { tt_sock *s; size_t hint; };
+    Cand stk[64];
+    std::vector<Cand> heap;
+    Cand *cands = stk;
+    size_t n_cands = 0;
+    auto push_cand = [&](tt_sock *s, size_t hint) -> bool {
+        if (cands == stk) {
+            if (n_cands < 64) {
+                stk[n_cands++] = { s, hint };
+                return true;
+            }
+            if (!tt::try_vec_grow(heap, 128)) return false;
+            heap.assign(stk, stk + n_cands);
+            cands = heap.data();
+        }
+        if (!tt::try_vec_grow(heap, n_cands + 1)) return false;
+        heap.push_back({ s, hint });
+        cands = heap.data();
+        n_cands = heap.size();
+        return true;
+    };
+    /* For large batches (> 64), pre-sort entry indices by key off-lock so duplicate keys are visited once in O(R log R). */
+    std::vector<size_t> order;
+    if (removed > 64 && tt::try_vec_grow(order, removed)) {
+        order.resize(removed);
+        for (size_t i = 0; i < removed; i++) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return entries[a].key < entries[b].key; });
+    }
     {
         tt::ScopedLock pl(g_psn_mu);
-        auto it = g_psn_level.find(port);
-        if (it == g_psn_level.end() || it->second.empty()) return;
-        socks = it->second;
-        for (tt_sock *s : socks) __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL);
+        auto it = g_psn_ports.find(port);
+        if (it == g_psn_ports.end() || !it->second.queued_total) return;
+        const auto &qmap = it->second.queued_by_key;
+        if (!order.empty()) {
+            for (size_t oi = 0; oi < removed;) {
+                ULONG_PTR key = entries[order[oi]].key;
+                size_t oj = oi + 1;
+                while (oj < removed && entries[order[oj]].key == key) oj++;
+                auto it_k = qmap.find(key);
+                if (it_k != qmap.end()) {
+                    for (const PsnQueuedEntry &qe : it_k->second) {
+                        for (size_t p = oi; p < oj; p++) {
+                            size_t idx = order[p];
+                            if (entries[idx].ov == nullptr && entries[idx].bytes == qe.ev) {
+                                if (push_cand(qe.s, idx))
+                                    __atomic_add_fetch(&qe.s->o->refs, 1, __ATOMIC_ACQ_REL);
+                                break;
+                            }
+                        }
+                    }
+                }
+                oi = oj;
+            }
+        } else {
+            for (size_t i = 0; i < removed; i++) {
+                if (entries[i].ov != nullptr) continue;
+                ULONG_PTR key = entries[i].key;
+                bool dup = false;
+                for (size_t p = 0; p < i; p++) {
+                    if (entries[p].ov == nullptr && entries[p].key == key) { dup = true; break; }
+                }
+                if (dup) continue;
+                auto it_k = qmap.find(key);
+                if (it_k == qmap.end()) continue;
+                for (const PsnQueuedEntry &qe : it_k->second) {
+                    for (size_t j = i; j < removed; j++) {
+                        if (entries[j].ov == nullptr && entries[j].key == key && entries[j].bytes == qe.ev) {
+                            if (push_cand(qe.s, j))
+                                __atomic_add_fetch(&qe.s->o->refs, 1, __ATOMIC_ACQ_REL);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
+    if (!n_cands) return;
     uint8_t used_stk[256] = {};
     std::unique_ptr<uint8_t[]> used_heap;
     uint8_t *used = used_stk;
@@ -1543,21 +1753,31 @@ void tt_ws2_psn_on_dequeue(tt_object *port, const tt_psn_deq_entry *entries, siz
         used_heap.reset(new (std::nothrow) uint8_t[removed]());
         used = used_heap.get();
     }
-    for (tt_sock *s : socks) {
+    for (size_t ci = 0; ci < n_cands; ci++) {
+        tt_sock *s = cands[ci].s;
+        size_t hint = cands[ci].hint;
         pthread_mutex_lock(&s->m);
         sock_notify *n = s->notify;
         if (n && n->enabled && n->port == port && !s->closed) {
             sock_notify_ext *ex = psn_ext(n);
             if (ex->level_queued) {
-                for (size_t i = 0; i < removed; i++) {
-                    if (used && used[i]) continue;
-                    if (entries[i].ov == nullptr && entries[i].key == n->key &&
-                        entries[i].bytes == ex->queued_ev) {
-                        if (used) used[i] = 1;
-                        ex->level_queued = false;
-                        ex->queued_ev = 0;
-                        break;
+                size_t match = removed;
+                if ((!used || !used[hint]) && entries[hint].ov == nullptr &&
+                    entries[hint].key == ex->queued_key && entries[hint].bytes == ex->queued_ev) {
+                    match = hint;
+                } else {
+                    for (size_t i = 0; i < removed; i++) {
+                        if (used && used[i]) continue;
+                        if (entries[i].ov == nullptr && entries[i].key == ex->queued_key &&
+                            entries[i].bytes == ex->queued_ev) {
+                            match = i;
+                            break;
+                        }
                     }
+                }
+                if (match < removed) {
+                    if (used) used[match] = 1;
+                    psn_move_queued_to_dirty_locked(port, s, ex);
                 }
             }
         }

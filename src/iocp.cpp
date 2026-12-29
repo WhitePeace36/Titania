@@ -264,6 +264,8 @@ struct alignas(64) port {
     tt_object *retired_obj = nullptr;    /* g_iocp_retire_lock: owning tt_object* (avoids p->sh/p->obj race with port_share) */
     uint32_t retired_refs = 0;           /* g_iocp_retire_lock: deferred tt_object refs to drop off-tt_nosuspend */
     uint32_t wait_q_pins = 0;            /* atomic count of live waiter nodes on thread wait_q pointing at this port */
+    uint32_t psn_dirty = 0;              /* H45-PRF-01: atomic count of SN_LEVEL|SN_PERSISTENT sockets pending pre-dequeue re-eval */
+    uint32_t psn_queued = 0;             /* H45-PRF-01: atomic count of SN_LEVEL|SN_PERSISTENT sockets currently queued on this port */
     ~port() { free(ring); }
 };
 static pthread_mutex_t g_iocp_retire_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1867,31 +1869,44 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
     pthread_mutex_unlock(&bind_lock);
     return ret;
 }
-/* H16F-1: ws2_32_ext.cpp ProcessSocketNotifications SN_LEVEL|SN_PERSISTENT hooks (zero overhead when inactive). */
+/* H16F-1 / H45-PRF-01: ws2_32_ext.cpp ProcessSocketNotifications SN_LEVEL|SN_PERSISTENT hooks (zero overhead per port when inactive). */
 struct tt_psn_deq_entry { ULONG_PTR key; void *ov; DWORD bytes; };
-extern uint32_t tt_ws2_psn_level_active;
 extern void tt_ws2_psn_pre_dequeue(tt_object *port);
 extern void tt_ws2_psn_on_dequeue(tt_object *port, const tt_psn_deq_entry *entries, size_t n);
+void tt_iocp_set_psn_counts(tt_object *o, uint32_t dirty, uint32_t queued)
+{
+    if (port *p = port_of(o)) {
+        __atomic_store_n(&p->psn_dirty, dirty, __ATOMIC_RELEASE);
+        __atomic_store_n(&p->psn_queued, queued, __ATOMIC_RELEASE);
+    }
+}
 static WINAPI __attribute__((noinline, cold)) void ms_psn_pre_dequeue(tt_object *o) { tt_ws2_psn_pre_dequeue(o); }
 static WINAPI __attribute__((noinline, cold)) void ms_psn_on_dequeue(tt_object *o, const packet *pk, size_t n)
 {
+    size_t null_n = 0;
+    for (size_t i = 0; i < n; i++) if (pk[i].ov == nullptr) null_n++;
+    if (!null_n) return;
     tt_psn_deq_entry stk[64];
     std::unique_ptr<tt_psn_deq_entry[]> heap;
     tt_psn_deq_entry *e = stk;
-    if (n > 64) {
-        heap.reset(new (std::nothrow) tt_psn_deq_entry[n]);
+    if (null_n > 64) {
+        heap.reset(new (std::nothrow) tt_psn_deq_entry[null_n]);
         if (heap) e = heap.get();
         else {
-            for (size_t off = 0; off < n; off += 64) {
-                size_t k = (n - off) > 64 ? 64 : (n - off);
-                for (size_t i = 0; i < k; i++) stk[i] = { pk[off + i].key, pk[off + i].ov, (DWORD)pk[off + i].bytes };
-                tt_ws2_psn_on_dequeue(o, stk, k);
+            size_t k = 0;
+            for (size_t i = 0; i < n; i++) {
+                if (pk[i].ov != nullptr) continue;
+                stk[k++] = { pk[i].key, nullptr, (DWORD)pk[i].bytes };
+                if (k == 64) { tt_ws2_psn_on_dequeue(o, stk, k); k = 0; }
             }
+            if (k) tt_ws2_psn_on_dequeue(o, stk, k);
             return;
         }
     }
-    for (size_t i = 0; i < n; i++) e[i] = { pk[i].key, pk[i].ov, (DWORD)pk[i].bytes };
-    tt_ws2_psn_on_dequeue(o, e, n);
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++)
+        if (pk[i].ov == nullptr) e[k++] = { pk[i].key, nullptr, (DWORD)pk[i].bytes };
+    tt_ws2_psn_on_dequeue(o, e, k);
 }
 
 static void iocp_undo_noop(void *) {}
@@ -1943,11 +1958,12 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, 
         return FALSE;
     }
     tt::UnwindUndo o_undo(o, iocp_retire_obj, /*at_end=*/true);
-    if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+    port *p = port_of(o);
+    if (__builtin_expect(p && __atomic_load_n(&p->psn_dirty, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_pre_dequeue(o);
     packet pk; size_t n;
-    int r = port_remove(port_of(o), &pk, 1, &n, ms, false);
-    if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+    int r = port_remove(p, &pk, 1, &n, ms, false);
+    if (__builtin_expect(r == PR_OK && n > 0 && p && __atomic_load_n(&p->psn_queued, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_on_dequeue(o, &pk, n);
     iocp_oref_drop_unguard(o, o_undo);
     if (__builtin_expect(r != PR_OK, 0)) {
@@ -2014,7 +2030,8 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
         return FALSE;
     }
     tt::UnwindUndo o_undo(o, iocp_retire_obj, /*at_end=*/true);
-    if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+    port *p = port_of(o);
+    if (__builtin_expect(p && __atomic_load_n(&p->psn_dirty, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_pre_dequeue(o);
     packet pk_buf[64];
     packet *pk = pk_buf;
@@ -2031,8 +2048,8 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
         port_region_leave();
     }
     size_t n = 0;
-    int r = port_remove(port_of(o), pk, count, &n, ms, alertable);
-    if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+    int r = port_remove(p, pk, count, &n, ms, alertable);
+    if (__builtin_expect(r == PR_OK && n > 0 && p && __atomic_load_n(&p->psn_queued, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
     iocp_oref_drop_unguard(o, o_undo);
     if (__builtin_expect(r != PR_OK, 0)) {
@@ -4573,11 +4590,12 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, voi
         ms = ms_nt_timeout_val_ms(tv);
     }
     tt::UnwindUndo o_undo(o, iocp_retire_obj, /*at_end=*/true);
-    if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+    port *p = port_of(o);
+    if (__builtin_expect(p && __atomic_load_n(&p->psn_dirty, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_pre_dequeue(o);
     packet pk; size_t n;
-    int r = port_remove(port_of(o), &pk, 1, &n, ms, false);
-    if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+    int r = port_remove(p, &pk, 1, &n, ms, false);
+    if (__builtin_expect(r == PR_OK && n > 0 && p && __atomic_load_n(&p->psn_queued, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_on_dequeue(o, &pk, n);
     iocp_oref_drop_unguard(o, o_undo);
     if (__builtin_expect(r != PR_OK, 0)) {
@@ -4618,7 +4636,8 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
         ms = ms_nt_timeout_val_ms(tv);
     }
     tt::UnwindUndo o_undo(o, iocp_retire_obj, /*at_end=*/true);
-    if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+    port *p = port_of(o);
+    if (__builtin_expect(p && __atomic_load_n(&p->psn_dirty, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_pre_dequeue(o);
     packet pk_buf[64];
     packet *pk = pk_buf;
@@ -4634,8 +4653,8 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
         port_region_leave();
     }
     size_t n = 0;
-    int r = port_remove(port_of(o), pk, count, &n, ms, alertable);
-    if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+    int r = port_remove(p, pk, count, &n, ms, alertable);
+    if (__builtin_expect(r == PR_OK && n > 0 && p && __atomic_load_n(&p->psn_queued, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
     iocp_oref_drop_unguard(o, o_undo);
     if (__builtin_expect(r == PR_OK &&
@@ -4680,7 +4699,7 @@ LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *go
     if (got) *got = 0;
     port *p = port_of(o);
     if (!p || !max) return (LONG)0xC000000D;
-    if (__builtin_expect(__atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+    if (__builtin_expect(__atomic_load_n(&p->psn_dirty, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_pre_dequeue(o);
     packet pk_buf[64];
     packet *pk = pk_buf;
@@ -4694,7 +4713,7 @@ LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *go
     }
     size_t n = 0;
     int r = port_remove(p, pk, max, &n, ms, alertable, cancel_flag);
-    if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&tt_ws2_psn_level_active, __ATOMIC_RELAXED) != 0, 0))
+    if (__builtin_expect(r == PR_OK && n > 0 && __atomic_load_n(&p->psn_queued, __ATOMIC_ACQUIRE) != 0, 0))
         ms_psn_on_dequeue(o, pk, n);
     if (got) *got = n;
     if (r == PR_ALERTED) { iocp_free_packets_unguard(pk, pk_buf, pk_undo); run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
