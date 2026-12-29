@@ -580,13 +580,6 @@ struct FontSetEntry {
     std::vector<DWRITE_FONT_AXIS_RANGE_> axis_ranges;
     std::array<std::vector<std::pair<ws, ws>>, DWRITE_FONT_PROPERTY_ID_TOTAL_RS3_> props;
 
-    HRESULT get_ref(IDWriteFontFaceReference **out) const
-    {
-        IDWriteFontFaceReference1 *r1 = NULL;
-        HRESULT hr = get_ref1(&r1);
-        *out = r1;
-        return hr;
-    }
     HRESULT get_ref1(IDWriteFontFaceReference1 **out) const
     {
         if (!axis_values.empty())
@@ -916,10 +909,18 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     UINT32 WINAPI GetFontCount() override { return (UINT32)entries.size(); }
     HRESULT WINAPI GetFontFaceReference(UINT32 index, IDWriteFontFaceReference **reference) override
     {
-        if (!reference) return E_INVALIDARG;
+        if (!reference || !tt_mem_writable(reference, sizeof(*reference))) return E_INVALIDARG;
         *reference = NULL;
         if (index >= entries.size()) return E_INVALIDARG;
-        return entries[index]->get_ref(reference);
+        SelfPin<FontSet> self_pin(this);
+        IDWriteFontFaceReference1 *ref = NULL;
+        HRESULT hr = entries[index]->get_ref1(&ref);
+        if (FAILED(hr)) return hr;
+        if (!tt_poke(reference, static_cast<IDWriteFontFaceReference *>(ref))) {
+            if (ref) ref->Release();
+            return E_INVALIDARG;
+        }
+        return hr;
     }
     HRESULT WINAPI FindFontFaceReference(IDWriteFontFaceReference *reference, UINT32 *index, BOOL *exists) override
     {
@@ -1394,22 +1395,21 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     /* Slot 7 of IDWriteFontSet1: GetFontAxisRanges(font_index, ...) */
     HRESULT WINAPI GetFontAxisRanges(UINT32 font_index, DWRITE_FONT_AXIS_RANGE_ *axis_ranges, UINT32 num_ranges, UINT32 *actual_num_ranges) override
     {
-        if (!actual_num_ranges) return E_INVALIDARG;
+        if (!actual_num_ranges || !tt_mem_writable(actual_num_ranges, sizeof(*actual_num_ranges))) return E_INVALIDARG;
         *actual_num_ranges = 0;
         if (font_index >= entries.size() || (num_ranges && !axis_ranges)) return E_INVALIDARG;
         auto rs = entries[font_index]->effective_ranges();
+        size_t cb = 0, copy_n = std::min<size_t>(num_ranges, rs.size());
+        if (copy_n && (!tt::checked_mul(copy_n, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_writable(axis_ranges, cb)))
+            return E_INVALIDARG;
         *actual_num_ranges = (UINT32)rs.size();
-        if (num_ranges < rs.size()) {
-            if (num_ranges && axis_ranges) memcpy(axis_ranges, rs.data(), (size_t)num_ranges * sizeof(DWRITE_FONT_AXIS_RANGE_));
-            return E_NOT_SUFFICIENT_BUFFER_;
-        }
-        if (!rs.empty() && axis_ranges) memcpy(axis_ranges, rs.data(), rs.size() * sizeof(DWRITE_FONT_AXIS_RANGE_));
-        return S_OK;
+        if (copy_n) memcpy(axis_ranges, rs.data(), cb);
+        return num_ranges < rs.size() ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
     }
     /* Slot 8 of IDWriteFontSet1: GetFontAxisRanges(axis_ranges, ...) */
     HRESULT WINAPI GetFontAxisRanges(DWRITE_FONT_AXIS_RANGE_ *axis_ranges, UINT32 num_ranges, UINT32 *actual_num_ranges) override
     {
-        if (!actual_num_ranges) return E_INVALIDARG;
+        if (!actual_num_ranges || !tt_mem_writable(actual_num_ranges, sizeof(*actual_num_ranges))) return E_INVALIDARG;
         *actual_num_ranges = 0;
         if (num_ranges && !axis_ranges) return E_INVALIDARG;
         std::vector<DWRITE_FONT_AXIS_RANGE_> all;
@@ -1428,37 +1428,60 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
                 if (!merged) all.push_back(r);
             }
         }
+        size_t cb = 0, copy_n = std::min<size_t>(num_ranges, all.size());
+        if (copy_n && (!tt::checked_mul(copy_n, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_writable(axis_ranges, cb)))
+            return E_INVALIDARG;
         *actual_num_ranges = (UINT32)all.size();
-        if (num_ranges < all.size()) {
-            if (num_ranges && axis_ranges) memcpy(axis_ranges, all.data(), (size_t)num_ranges * sizeof(DWRITE_FONT_AXIS_RANGE_));
-            return E_NOT_SUFFICIENT_BUFFER_;
-        }
-        if (!all.empty() && axis_ranges) memcpy(axis_ranges, all.data(), all.size() * sizeof(DWRITE_FONT_AXIS_RANGE_));
-        return S_OK;
+        if (copy_n) memcpy(axis_ranges, all.data(), cb);
+        return num_ranges < all.size() ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
     }
     HRESULT WINAPI GetFontFaceReference(UINT32 index, IDWriteFontFaceReference1 **reference) override
     {
-        if (!reference) return E_INVALIDARG;
+        if (!reference || !tt_mem_writable(reference, sizeof(*reference))) return E_INVALIDARG;
         *reference = NULL;
         if (index >= entries.size()) return E_INVALIDARG;
-        return entries[index]->get_ref1(reference);
+        SelfPin<FontSet> self_pin(this);
+        IDWriteFontFaceReference1 *ref = NULL;
+        HRESULT hr = entries[index]->get_ref1(&ref);
+        if (FAILED(hr)) return hr;
+        if (!tt_poke(reference, ref)) {
+            if (ref) ref->Release();
+            return E_INVALIDARG;
+        }
+        return hr;
     }
     HRESULT WINAPI CreateFontResource(UINT32 index, IDWriteFontResource **resource) override
     {
-        if (!resource) return E_INVALIDARG;
+        if (!resource || !tt_mem_writable(resource, sizeof(*resource))) return E_INVALIDARG;
         *resource = NULL;
         if (index >= entries.size()) return E_INVALIDARG;
+        SelfPin<FontSet> self_pin(this);
         const auto &e = entries[index];
-        return dwrite_create_font_resource(e->file.get(), e->unix_path, e->index, resource);
+        IDWriteFontResource *res = NULL;
+        HRESULT hr = dwrite_create_font_resource(e->file.get(), e->unix_path, e->index, &res);
+        if (FAILED(hr)) return hr;
+        if (!tt_poke(resource, res)) {
+            if (res) res->Release();
+            return E_INVALIDARG;
+        }
+        return hr;
     }
     HRESULT WINAPI CreateFontFace(UINT32 index, IDWriteFontFace5 **fontface) override
     {
-        if (!fontface) return E_INVALIDARG;
+        if (!fontface || !tt_mem_writable(fontface, sizeof(*fontface))) return E_INVALIDARG;
         *fontface = NULL;
         if (index >= entries.size()) return E_INVALIDARG;
+        SelfPin<FontSet> self_pin(this);
         const auto &e = entries[index];
-        return dwrite_create_face_from_file_axes(e->file.get(), e->unix_path, e->index, e->sims,
-            e->axis_values.empty() ? nullptr : e->axis_values.data(), (UINT32)e->axis_values.size(), fontface);
+        IDWriteFontFace5 *ff = NULL;
+        HRESULT hr = dwrite_create_face_from_file_axes(e->file.get(), e->unix_path, e->index, e->sims,
+            e->axis_values.empty() ? nullptr : e->axis_values.data(), (UINT32)e->axis_values.size(), &ff);
+        if (FAILED(hr)) return hr;
+        if (!tt_poke(fontface, ff)) {
+            if (ff) ff->Release();
+            return E_INVALIDARG;
+        }
+        return hr;
     }
     int WINAPI GetFontLocality(UINT32 index) override
     {

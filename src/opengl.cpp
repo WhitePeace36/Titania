@@ -228,8 +228,18 @@ static EGLConfig find_egl_config_on(EGLDisplay edpy, EGLint surf_type, int want_
                    EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, want_al,
                    EGL_DEPTH_SIZE, dp, EGL_STENCIL_SIZE, st, EGL_SAMPLE_BUFFERS, sm ? 1 : 0, EGL_SAMPLES, sm,
                    EGL_NONE };
-    EGLConfig cfgs[64]; EGLint n = 0;
-    if (!h_eglChooseConfig(edpy, a, cfgs, 64, &n)) return nullptr;
+    EGLint total = 0;
+    if (!h_eglChooseConfig(edpy, a, nullptr, 0, &total) || total <= 0) return nullptr;
+    EGLConfig stack_cfgs[64];
+    std::vector<EGLConfig> heap_cfgs;
+    EGLConfig *cfgs = stack_cfgs;
+    if (total > 64) {
+        if (!tt::try_vec_grow(heap_cfgs, (size_t)total)) return nullptr;
+        heap_cfgs.resize((size_t)total);
+        cfgs = heap_cfgs.data();
+    }
+    EGLint n = 0;
+    if (!h_eglChooseConfig(edpy, a, cfgs, total, &n)) return nullptr;
     for (int i = 0; i < n; i++) {
         EGLint r, al, d, s, sa;
         h_eglGetConfigAttrib(edpy, cfgs[i], EGL_RED_SIZE, &r);

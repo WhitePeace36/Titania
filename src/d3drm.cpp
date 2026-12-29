@@ -6897,6 +6897,9 @@ public:
     HRESULT render_impl(tt::IUnknown *frame_u)
     {
         if (!frame_u) return D3DRMERR_BADVALUE_;
+        tt::CallRefs refs;
+        addref();
+        refs.hold(this, [](void *p) { static_cast<D3DRMViewport *>(p)->release(); });
         D3DRMFrame *root = D3DRMFrame::from_unknown(frame_u);
         if (!root) return D3DRM_OK_;
         VpParams vp{};
@@ -6911,7 +6914,6 @@ public:
 
         D3DRMDevice *dev = nullptr;
         tt::IUnknown *rt = grab_target_surface(&dev);
-        tt::CallRefs refs;
         if (dev) refs.hold(dev, [](void *p) { static_cast<D3DRMDevice *>(p)->release(); });
         if (rt) refs.hold(rt, d3drm_rel_unk);
 
@@ -6995,6 +6997,7 @@ public:
             tt::ScopedLock l(st_.mu);
             if (zbuf_.empty()) zbuf_.swap(local_z);
         }
+        std::vector<float>().swap(local_z);
         if (locked && pUnlock) { tt::AppCall app; pUnlock(rt, nullptr); }
         if (dev && drawn) dev->triangles_drawn_.fetch_add(drawn, std::memory_order_relaxed);
         tris_undo.end();

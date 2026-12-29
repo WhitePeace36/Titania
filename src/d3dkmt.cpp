@@ -8934,28 +8934,35 @@ static WINAPI NTSTATUS tt_D3DKMTGetProcessList(void *p)
     NTSTATUS pst = 0;
     if (!kmt_probe_write(p, sizeof(KMT_GETPROCESSLIST), &pst)) return pst;
     KMT_GETPROCESSLIST d;
-    memcpy(&d, p, sizeof d);
+    if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
     tt_display_adapter ad = {};
     if (kmt_find_adapter_by_luid(d.AdapterLuid.LowPart, d.AdapterLuid.HighPart, &ad) < 0)
         return KMT_STATUS_INVALID_PARAMETER;
     if (!d.pProcessList) {
         d.ProcessCount = 1u;
-        memcpy(p, &d, sizeof d);
-        return KMT_STATUS_SUCCESS;
+        return tt_poke_copy(p, &d, sizeof d) ? KMT_STATUS_SUCCESS : KMT_STATUS_ACCESS_VIOLATION;
     }
     if (d.ProcessCount < 1u) {
         d.ProcessCount = 1u;
-        memcpy(p, &d, sizeof d);
-        return KMT_STATUS_BUFFER_TOO_SMALL;
+        return tt_poke_copy(p, &d, sizeof d) ? KMT_STATUS_BUFFER_TOO_SMALL : KMT_STATUS_ACCESS_VIOLATION;
     }
     if (!kmt_probe_write(d.pProcessList, sizeof(HANDLE), &pst)) return pst;
     typedef HANDLE (WINAPI *open_proc_t)(DWORD, BOOL, DWORD);
     auto fn = (open_proc_t)tt_builtin_lookup("kernel32", "OpenProcess");
     HANDLE hp = fn ? fn(0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, FALSE, tt_win_id(tt_self_pid())) : nullptr;
     if (!hp) return KMT_STATUS_UNSUCCESSFUL;
-    memcpy(d.pProcessList, &hp, sizeof hp);
     d.ProcessCount = 1u;
-    memcpy(p, &d, sizeof d);
+    bool wrote_list = tt_poke_copy(d.pProcessList, &hp, sizeof hp);
+    if (!wrote_list || !tt_poke_copy(p, &d, sizeof d)) {
+        if (wrote_list) {
+            HANDLE z = nullptr;
+            tt_poke_copy(d.pProcessList, &z, sizeof z);
+        }
+        typedef BOOL (WINAPI *close_h_t)(HANDLE);
+        auto ch = (close_h_t)tt_builtin_lookup("kernel32", "CloseHandle");
+        if (ch) ch(hp);
+        return KMT_STATUS_ACCESS_VIOLATION;
+    }
     return KMT_STATUS_SUCCESS;
 }
 KMT_UNSUP_1(D3DKMTGetSetSwapChainMetadata)

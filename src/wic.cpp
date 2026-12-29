@@ -60,12 +60,13 @@ public:
 protected:
     HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        bool match = *piid == IID_IUnknown;
-        for (const GUID *g : iids) match = match || *piid == *g;
+        GUID g{};
+        if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+        bool match = g == IID_IUnknown;
+        for (const GUID *x : iids) match = match || g == *x;
         if (!match) return E_NOINTERFACE;
         AddRef();
         *out = static_cast<I *>(this);
@@ -77,12 +78,15 @@ protected:
 HRESULT wic_copy_string(const WCHAR *s, UINT cch, WCHAR *out, UINT *actual)
 {
     UINT len = (UINT)tt_wcslen(s) + 1;
-    if (!actual) return E_INVALIDARG;
+    if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
     *actual = len;
     if (cch && !out) return E_INVALIDARG;
     if (!out) return S_OK;
     if (cch < len) return WINCODEC_ERR_INSUFFICIENTBUFFER;
-    memcpy(out, s, len * sizeof(WCHAR));
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes))
+        return E_INVALIDARG;
+    if (!tt_poke_copy(out, s, bytes)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -176,10 +180,7 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        return qi(*piid, out, { &IID_IWICStream, &IID_IStream_, &IID_ISequentialStream_ });
+        return qi(iid, out, { &IID_IWICStream, &IID_IStream_, &IID_ISequentialStream_ });
     }
     HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
     {
@@ -719,7 +720,7 @@ std::vector<WICColor> wic_predefined_palette(DWORD type, bool transparent, bool 
 }
 
 namespace {
-class Palette final : public tt::Com<Palette, IWICPalette_> {
+class Palette final : public PinCom<Palette, IWICPalette_> {
 public:
     WICColor *colors = nullptr;
     size_t ncolors = 0;
@@ -1026,11 +1027,13 @@ public:
     ~BitmapLock();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (*piid == IID_IMILBitmapLock) { AddRef(); *out = static_cast<IMILBitmapLock_ *>(&mil); return S_OK; }
-        return qi(iid, out, { &IID_IWICBitmapLock });
+        GUID g{};
+        if (!tt_probe_read_guid(piid, &g)) return E_INVALIDARG;
+        if (g == IID_IMILBitmapLock) { AddRef(); *out = static_cast<IMILBitmapLock_ *>(&mil); return S_OK; }
+        return qi(g, out, { &IID_IWICBitmapLock });
     }
     HRESULT WINAPI GetSize(UINT *w, UINT *h) override;
     HRESULT WINAPI GetStride(UINT *s) override;
@@ -1094,13 +1097,15 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (*piid == IID_IMILBitmap || *piid == IID_IMILBitmapSource) {
+        GUID g{};
+        if (!tt_probe_read_guid(piid, &g)) return E_INVALIDARG;
+        if (g == IID_IMILBitmap || g == IID_IMILBitmapSource) {
             AddRef(); *out = static_cast<IMILBitmap_ *>(&mil); return S_OK;
         }
-        return qi(iid, out, { &IID_IWICBitmap, &IID_IWICBitmapSource });
+        return qi(g, out, { &IID_IWICBitmap, &IID_IWICBitmapSource });
     }
     HRESULT WINAPI GetSize(UINT *pw, UINT *ph) override { if (!pw || !ph) return E_INVALIDARG; *pw = w; *ph = h; return S_OK; }
     HRESULT WINAPI GetPixelFormat(GUID *f) override { if (!f) return E_INVALIDARG; *f = fmt; return S_OK; }
@@ -1226,7 +1231,7 @@ HRESULT wic_create_bitmap_mem(UINT w, UINT h, const GUID &fmt, UINT stride, cons
 
 /* ===================================================================== converter */
 namespace {
-class Converter final : public tt::Com<Converter, IWICFormatConverter_> {
+class Converter final : public PinCom<Converter, IWICFormatConverter_> {
 public:
     bool default_only = false;
     bool init_attempted = false;
@@ -1561,13 +1566,15 @@ public:
     ~Scaler() { if (src) { tt::AppCall app; src->Release(); } pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o) return E_POINTER;
+        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+        *o = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *o = nullptr; return E_INVALIDARG; }
-        if (*piid == IID_IMILBitmapScaler || *piid == IID_IMILBitmapSource) {
+        GUID g{};
+        if (!tt_probe_read_guid(piid, &g)) return E_INVALIDARG;
+        if (g == IID_IMILBitmapScaler || g == IID_IMILBitmapSource) {
             AddRef(); *o = static_cast<IMILBitmapScaler_ *>(&mil); return S_OK;
         }
-        return qi(iid, o, { &IID_IWICBitmapScaler, &IID_IWICBitmapSource });
+        return qi(g, o, { &IID_IWICBitmapScaler, &IID_IWICBitmapSource });
     }
     HRESULT WINAPI GetSize(UINT *pw, UINT *ph) override { if (!__atomic_load_n(&src, __ATOMIC_ACQUIRE)) return WINCODEC_ERR_NOTINITIALIZED; if (!pw || !ph) return E_INVALIDARG; *pw = w; *ph = h; return S_OK; }
     HRESULT WINAPI GetPixelFormat(GUID *f) override
@@ -1739,7 +1746,7 @@ public:
 };
 
 /* ===================================================================== clipper */
-class Clipper final : public tt::Com<Clipper, IWICBitmapClipper_> {
+class Clipper final : public PinCom<Clipper, IWICBitmapClipper_> {
 public:
     IWICBitmapSource_ *src = nullptr; WICRect clip = {};
     bool initializing = false;
@@ -1796,7 +1803,7 @@ public:
 /* ===================================================================== flip/rotator */
 enum { WICBitmapTransformRotate90 = 1, WICBitmapTransformRotate180 = 2, WICBitmapTransformRotate270 = 3,
        WICBitmapTransformFlipHorizontal = 8, WICBitmapTransformFlipVertical = 0x10 };
-class FlipRotator final : public tt::Com<FlipRotator, IWICBitmapFlipRotator_> {
+class FlipRotator final : public PinCom<FlipRotator, IWICBitmapFlipRotator_> {
 public:
     IWICBitmapSource_ *src = nullptr; DWORD opt = 0;
     const wic_pf *pf = nullptr; SourceCache cache;
@@ -1906,7 +1913,7 @@ public:
 };
 
 /* ===================================================================== colour context / transform */
-class ColorContext final : public tt::Com<ColorContext, IWICColorContext_> {
+class ColorContext final : public PinCom<ColorContext, IWICColorContext_> {
 public:
     DWORD type = 0; wic_buf profile; UINT exif = 0;
     HRESULT set_profile_fallible(const BYTE *src, size_t n)
@@ -1970,7 +1977,7 @@ public:
     HRESULT WINAPI GetExifColorSpace(UINT *v) override { if (!v) return E_INVALIDARG; *v = type == 2 ? exif : 0xffffffffu; return S_OK; }
 };
 
-class ColorTransform final : public tt::Com<ColorTransform, IWICColorTransform_> {
+class ColorTransform final : public PinCom<ColorTransform, IWICColorTransform_> {
 public:
     IWICFormatConverter_ *conv = nullptr;
     bool initializing = false;
@@ -2018,7 +2025,7 @@ public:
     }
 };
 
-class EnumUnknown final : public tt::Com<EnumUnknown, IEnumUnknown_> {
+class EnumUnknown final : public PinCom<EnumUnknown, IEnumUnknown_> {
 public:
     std::vector<tt::IUnknown *> items; size_t pos = 0;
     ~EnumUnknown() { for (auto *u : items) u->Release(); }
@@ -2621,7 +2628,12 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
-        return qi(iid, o, { &IID_IWICFastMetadataEncoder });
+        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+        *o = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        GUID g{};
+        if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+        return qi(g, o, { &IID_IWICFastMetadataEncoder });
     }
     HRESULT WINAPI Commit() override
     {
@@ -2740,13 +2752,15 @@ public:
     Factory2Sub fac2{this};
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o) return E_POINTER;
+        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+        *o = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *o = nullptr; return E_INVALIDARG; }
-        if (*piid == IID_IWICImagingFactory2) {
+        GUID g{};
+        if (!tt_probe_read_guid(piid, &g)) return E_INVALIDARG;
+        if (g == IID_IWICImagingFactory2) {
             AddRef(); *o = static_cast<IWICImagingFactory2_ *>(&fac2); return S_OK;
         }
-        return qi(iid, o, { &IID_IWICImagingFactory, &IID_IWICComponentFactory });
+        return qi(g, o, { &IID_IWICImagingFactory, &IID_IWICComponentFactory });
     }
     HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *name, const GUID *vendor, DWORD access, DWORD opt, IWICBitmapDecoder_ **d) override
     {

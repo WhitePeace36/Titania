@@ -70,6 +70,41 @@ struct SelfPin {
     SelfPin(const SelfPin &) = delete;
     SelfPin &operator=(const SelfPin &) = delete;
 };
+template <class Derived, class I> class PinCom : public I {
+    LONG refs_ = 1;
+public:
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete static_cast<Derived *>(this);
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+protected:
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        GUID g{};
+        if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+        bool match = g == IID_IUnknown;
+        for (const GUID *x : iids) match = match || g == *x;
+        if (!match) return E_NOINTERFACE;
+        AddRef();
+        *out = static_cast<I *>(this);
+        return S_OK;
+    }
+};
 static bool wic_codecs_count_fits_ram(UINT cnt, size_t elem_sz)
 {
     size_t est = 0;
@@ -134,7 +169,7 @@ struct FalliblePtrList {
     }
 };
 
-class PropBag final : public tt::Com<PropBag, IPropertyBag2_> {
+class PropBag final : public PinCom<PropBag, IPropertyBag2_> {
 public:
     struct Prop {
         std::unique_ptr<char16_t[]> name;
@@ -427,7 +462,7 @@ static std::unordered_set<const void *> &wic_live_frames()
 
 class Decoder;
 
-class Frame final : public tt::Com<Frame, IWICBitmapFrameDecode_> {
+class Frame final : public PinCom<Frame, IWICBitmapFrameDecode_> {
 public:
     Decoder *dec; UINT index;
     BYTE *cache = nullptr; UINT cstride = 0; bool cached = false;   /* malloc'd: a failed allocation is E_OUTOFMEMORY, not an abort */
@@ -468,41 +503,6 @@ public:
 
 class FrameBlocks;
 class DdsFrame;
-
-template <class Derived, class I> class PinCom : public I {
-    LONG refs_ = 1;
-public:
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete static_cast<Derived *>(this);
-        return (ULONG)r;
-    }
-    bool try_addref()
-    {
-        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
-        while (r > 0) {
-            if (__atomic_compare_exchange_n(&refs_, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return true;
-        }
-        return false;
-    }
-protected:
-    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
-    {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        bool match = *piid == IID_IUnknown;
-        for (const GUID *g : iids) match = match || *piid == *g;
-        if (!match) return E_NOINTERFACE;
-        AddRef();
-        *out = static_cast<I *>(this);
-        return S_OK;
-    }
-};
 
 static pthread_mutex_t g_wic_decoder_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<const void *> &wic_live_decoders()
@@ -859,11 +859,13 @@ public:
     ~DdsDecoderTearoff() { dec->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o) return E_POINTER;
+        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+        *o = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *o = nullptr; return E_POINTER; }
-        if (*piid == IID_IWICDdsDecoder) { AddRef(); *o = this; return S_OK; }
-        return dec->QueryInterface(*piid, o);
+        GUID g{};
+        if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+        if (g == IID_IWICDdsDecoder) { AddRef(); *o = this; return S_OK; }
+        return dec->QueryInterface(g, o);
     }
     HRESULT WINAPI GetParameters(WICDdsParameters *p) override
     {
@@ -894,11 +896,13 @@ public:
     ~DdsFrame() { fr->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o) return E_POINTER;
+        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+        *o = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *o = nullptr; return E_POINTER; }
-        if (*piid == IID_IWICDdsFrameDecode) { AddRef(); *o = this; return S_OK; }
-        return fr->QueryInterface(*piid, o);
+        GUID g{};
+        if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+        if (g == IID_IWICDdsFrameDecode) { AddRef(); *o = this; return S_OK; }
+        return fr->QueryInterface(g, o);
     }
     HRESULT WINAPI GetSizeInBlocks(UINT *w, UINT *h) override
     {
@@ -920,10 +924,12 @@ public:
 
 HRESULT WINAPI Decoder::QueryInterface(const GUID &iid, void **o)
 {
-    if (!o) return E_POINTER;
+    if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+    *o = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *o = nullptr; return E_POINTER; }
-    if (*piid == IID_IWICMetadataBlockReader) {
+    GUID g{};
+    if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+    if (g == IID_IWICMetadataBlockReader) {
         std::vector<IWICMetadataReader_ *> blocks;
         bool ok = false;
         {
@@ -932,20 +938,22 @@ HRESULT WINAPI Decoder::QueryInterface(const GUID &iid, void **o)
         }
         if (ok) { *o = wic_block_reader(this, *codec->container, std::move(blocks)); return *o ? S_OK : E_OUTOFMEMORY; }
     }
-    if (*piid == IID_IWICDdsDecoder && be->is_dds()) { *o = new (std::nothrow) DdsDecoderTearoff(this); return *o ? S_OK : E_OUTOFMEMORY; }
-    return qi(*piid, o, { &IID_IWICBitmapDecoder });
+    if (g == IID_IWICDdsDecoder && be->is_dds()) { *o = new (std::nothrow) DdsDecoderTearoff(this); return *o ? S_OK : E_OUTOFMEMORY; }
+    return qi(g, o, { &IID_IWICBitmapDecoder });
 }
 HRESULT WINAPI Frame::QueryInterface(const GUID &iid, void **o)
 {
-    if (!o) return E_POINTER;
+    if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+    *o = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *o = nullptr; return E_POINTER; }
-    if (*piid == IID_IWICMetadataBlockReader) {
+    GUID g{};
+    if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+    if (g == IID_IWICMetadataBlockReader) {
         std::vector<IWICMetadataReader_ *> blocks;
         if (dec->be->frame_meta(index, blocks)) { *o = wic_block_reader(this, *dec->codec->container, std::move(blocks)); return *o ? S_OK : E_OUTOFMEMORY; }
     }
-    if (*piid == IID_IWICDdsFrameDecode && dec->be->is_dds()) { *o = new (std::nothrow) DdsFrame(this); return *o ? S_OK : E_OUTOFMEMORY; }
-    return qi(*piid, o, { &IID_IWICBitmapFrameDecode, &IID_IWICBitmapSource });
+    if (g == IID_IWICDdsFrameDecode && dec->be->is_dds()) { *o = new (std::nothrow) DdsFrame(this); return *o ? S_OK : E_OUTOFMEMORY; }
+    return qi(g, o, { &IID_IWICBitmapFrameDecode, &IID_IWICBitmapSource });
 }
 }
 
@@ -1175,7 +1183,10 @@ public:
                         }
                         inflateEnd(&zs);
                         if (!overflow && dec.size() && ret == Z_STREAM_END) {
-                            out.assign((const BYTE *)dec.data(), (const BYTE *)dec.data() + dec.size());
+                            out.clear();
+                            if (!tt::try_vec_grow(out, dec.size())) return false;
+                            out.resize(dec.size());
+                            memcpy(out.data(), dec.data(), dec.size());
                             return true;
                         }
                     }
@@ -1568,11 +1579,17 @@ public:
             if (m == 0xe2 && len >= 16 && !memcmp(p + o + 4, "ICC_PROFILE\0", 12)) {
                 BYTE seq = p[o + 16], cnt = p[o + 17];
                 if (seq >= 1 && cnt >= 1 && seq <= cnt) {
-                    if (!expected) { expected = cnt; chunks.resize(cnt); }
+                    if (!expected) {
+                        if (!tt::try_vec_grow(chunks, cnt)) return false;
+                        expected = cnt;
+                        chunks.resize(cnt);
+                    }
                     if (cnt == expected && chunks[seq - 1].empty()) {
                         const BYTE *d = p + o + 18;
                         size_t dlen = len - 16;
-                        chunks[seq - 1].assign(d, d + dlen);
+                        if (!tt::try_vec_grow(chunks[seq - 1], dlen)) return false;
+                        chunks[seq - 1].resize(dlen);
+                        if (dlen) memcpy(chunks[seq - 1].data(), d, dlen);
                     }
                 }
             }
@@ -1656,10 +1673,19 @@ static bool wic_tiff_extract_icc(const BYTE *p, size_t n, UINT frame_idx, std::v
         if (r16(e) == 34675u /* ICCProfile */) {
             uint32_t sz = r32(e + 4);
             if (!sz) return false;
-            if (sz <= 4) { out.assign(p + e + 8, p + e + 8 + sz); return true; }
+            if (sz <= 4) {
+                out.clear();
+                if (!tt::try_vec_grow(out, sz)) return false;
+                out.resize(sz);
+                memcpy(out.data(), p + e + 8, sz);
+                return true;
+            }
             uint32_t doff = r32(e + 8);
             if (doff > n || sz > n - doff) return false;
-            out.assign(p + doff, p + doff + sz);
+            out.clear();
+            if (!tt::try_vec_grow(out, sz)) return false;
+            out.resize(sz);
+            memcpy(out.data(), p + doff, sz);
             return true;
         }
     }
@@ -1851,7 +1877,7 @@ struct EncKind {
     bool meta_before_init = false;
 };
 
-class BlockWriterEnum final : public tt::Com<BlockWriterEnum, IEnumUnknown_> {
+class BlockWriterEnum final : public PinCom<BlockWriterEnum, IEnumUnknown_> {
 public:
     FalliblePtrList<tt::IUnknown> items;
     size_t pos = 0;
@@ -1966,15 +1992,17 @@ public:
     const EncKind *kind() const;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o) return E_POINTER;
+        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+        *o = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *o = nullptr; return E_POINTER; }
-        if ((*piid == IID_IWICMetadataBlockWriter || *piid == IID_IWICMetadataBlockReader) && kind()->has_meta) {
+        GUID g{};
+        if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+        if ((g == IID_IWICMetadataBlockWriter || g == IID_IWICMetadataBlockReader) && kind()->has_meta) {
             AddRef();
             *o = static_cast<IWICMetadataBlockWriter_ *>(&bw);
             return S_OK;
         }
-        return qi(*piid, o, { &IID_IWICBitmapFrameEncode });
+        return qi(g, o, { &IID_IWICBitmapFrameEncode });
     }
     HRESULT WINAPI Initialize(IPropertyBag2_ *opts) override;
     HRESULT WINAPI SetSize(UINT w, UINT h) override
@@ -3639,7 +3667,7 @@ TT_COM_CLASS(wic_dds_enc, CLSID_WICDdsEncoder, codec_class<13>)
 
 /* ===================================================================== component infos */
 namespace {
-template <class D, class I> class InfoBase : public tt::Com<D, I> {
+template <class D, class I> class InfoBase : public PinCom<D, I> {
 public:
     virtual const GUID &clsid() const = 0;
     virtual DWORD type() const = 0;

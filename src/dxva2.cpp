@@ -24,6 +24,7 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/read_once.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "mf_d3d.h"
 #include "video_device_handles.h"
@@ -1462,6 +1463,7 @@ class DxvahdVideoProcessor final : public tt::Com<DxvahdVideoProcessor, IDXVAHD_
     DXVAHD_BLT_STATE_OUTPUT_COLOR_SPACE_DATA_ out_cs_ = { 0 };
     DXVAHD_BLT_STATE_ALPHA_FILL_DATA_ alpha_fill_ = { 0 /* OPAQUE */, 0 };
     DXVAHD_BLT_STATE_CONSTRICTION_DATA_ constriction_ = { FALSE, { 1, 1 } };
+    UINT max_streams_;
     std::vector<StreamState> streams_;
 
 public:
@@ -1596,7 +1598,7 @@ public:
             HRESULT chr;
             { tt::AppCall app; chr = cbs_.GetVideoProcessorDeviceCaps(sw_dev_, &desc_, usage_, &caps); }
             if (chr >= 0 && caps.MaxStreamStates) {
-                max_streams = caps.MaxStreamStates > 64 ? 64 : caps.MaxStreamStates;
+                max_streams = caps.MaxStreamStates;
             }
             HRESULT hr;
             { tt::AppCall app; hr = cbs_.CreateVideoProcessor(sw_dev_, vp_guid, &sw_vp); }
@@ -1616,7 +1618,7 @@ public:
 };
 
 DxvahdVideoProcessor::DxvahdVideoProcessor(DxvahdDevice *dev, HANDLE sw_vp, UINT max_streams)
-    : dev_(dev), sw_vp_(sw_vp), streams_(max_streams ? max_streams : 1)
+    : dev_(dev), sw_vp_(sw_vp), max_streams_(max_streams ? max_streams : 1)
 {
     dev_->AddRef();
 }
@@ -1669,7 +1671,7 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessBltState(UINT state, UINT si
         if (size != sizeof(alpha_fill)) return E_INVALIDARG;
         if (!tt_mem_readable(data, size)) return E_POINTER;
         memcpy(&alpha_fill, data, sizeof(alpha_fill));
-        if (alpha_fill.Mode > 3 || (alpha_fill.Mode == 3 && alpha_fill.StreamNumber >= streams_.size())) return E_INVALIDARG;
+        if (alpha_fill.Mode > 3 || (alpha_fill.Mode == 3 && alpha_fill.StreamNumber >= max_streams_)) return E_INVALIDARG;
         local_data = &alpha_fill;
         break;
     case 4 /* CONSTRICTION */:
@@ -1743,7 +1745,7 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessBltState(UINT state, UINT si
 HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UINT state, UINT size, const void *data)
 {
     if (!data) return E_POINTER;
-    if (stream >= streams_.size()) return E_INVALIDARG;
+    if (stream >= max_streams_) return E_INVALIDARG;
     tt::CallRefs self; AddRef(); self.hold(this);
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_STREAM_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
@@ -1860,6 +1862,10 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
         if (hr < 0) return hr;
     }
     tt::ScopedLock l(lock_);
+    if (stream >= streams_.size()) {
+        if (!tt::try_vec_grow(streams_, (size_t)stream + 1)) return E_OUTOFMEMORY;
+        streams_.resize((size_t)stream + 1);
+    }
     StreamState &s = streams_[stream];
     switch (state) {
     case 0: s.fmt = fmt; break;
@@ -1870,6 +1876,7 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
     case 5: s.dst_rect = dst_rect; break;
     case 6: s.alpha = alpha; break;
     case 7:
+        if (!tt::try_vec_grow(s.palette, palette.Count)) return E_OUTOFMEMORY;
         s.palette.assign(pal_buf, pal_buf + palette.Count);
         break;
     case 8: s.luma_key = luma_key; break;
@@ -1883,7 +1890,7 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
 HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UINT state, UINT size, void *data)
 {
     if (!data) return E_POINTER;
-    if (stream >= streams_.size()) return E_INVALIDARG;
+    if (stream >= max_streams_) return E_INVALIDARG;
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_STREAM_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
         if (!tt_mem_writable(data, size)) return E_POINTER;
@@ -1905,7 +1912,7 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UIN
         std::vector<DWORD> pal;
         {
             tt::ScopedLock l(lock_);
-            pal = streams_[stream].palette;
+            if (stream < streams_.size()) pal = streams_[stream].palette;
         }
         UINT copy = d.Count < (UINT)pal.size() ? d.Count : (UINT)pal.size();
         if (copy) memcpy(d.pEntries, pal.data(), (size_t)copy * sizeof(DWORD));
@@ -1946,8 +1953,9 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UIN
         DXVAHD_STREAM_STATE_FILTER_DATA_ filter;
     } snap = {};
     {
+        static const StreamState def_stream{};
         tt::ScopedLock l(lock_);
-        const StreamState &s = streams_[stream];
+        const StreamState &s = stream < streams_.size() ? streams_[stream] : def_stream;
         switch (state) {
         case 0: snap.fmt = s.fmt; break;
         case 1: snap.frame_fmt = s.frame_fmt; break;
@@ -1967,9 +1975,9 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UIN
 HRESULT WINAPI DxvahdVideoProcessor::VideoProcessBltHD(void *out_surface, UINT out_frame, UINT stream_count, const DXVAHD_STREAM_DATA_ *streams)
 {
     if (!out_surface || !streams) return E_POINTER;
-    if (!stream_count || stream_count > streams_.size()) return E_INVALIDARG;
-    size_t sbytes = (size_t)stream_count * sizeof(*streams);
-    if (!tt_mem_readable(streams, sbytes)) return E_POINTER;
+    if (!stream_count || stream_count > max_streams_) return E_INVALIDARG;
+    size_t sbytes = 0;
+    if (!tt::checked_mul((size_t)stream_count, sizeof(*streams), &sbytes) || !tt_mem_readable(streams, sbytes)) return E_POINTER;
     /* this pinned across the plugin / StretchRect (they may release it), and one heap snapshot freed before it if they unwind */
     tt::CallRefs refs;
     AddRef(); refs.hold(this);
@@ -1978,6 +1986,8 @@ HRESULT WINAPI DxvahdVideoProcessor::VideoProcessBltHD(void *out_surface, UINT o
         DXVAHD_STREAM_STATE_SOURCE_RECT_DATA_ src;
         DXVAHD_STREAM_STATE_DESTINATION_RECT_DATA_ dst;
     };
+    size_t snap_bytes = 0;
+    if (!tt::checked_mul((size_t)stream_count, sizeof(Snap), &snap_bytes) || !tt::can_alloc_hw(snap_bytes)) return E_OUTOFMEMORY;
     auto *snap = new (std::nothrow) Snap[stream_count];
     if (!snap) return E_OUTOFMEMORY;
     refs.hold(snap, [](void *p) { delete[] static_cast<Snap *>(p); });
@@ -1999,8 +2009,13 @@ HRESULT WINAPI DxvahdVideoProcessor::VideoProcessBltHD(void *out_surface, UINT o
         tt::ScopedLock l(lock_);
         target_rect = target_rect_;
         for (UINT i = 0; i < stream_count; i++) {
-            snap[i].src = streams_[i].src_rect;
-            snap[i].dst = streams_[i].dst_rect;
+            if (i < streams_.size()) {
+                snap[i].src = streams_[i].src_rect;
+                snap[i].dst = streams_[i].dst_rect;
+            } else {
+                snap[i].src = { FALSE, {} };
+                snap[i].dst = { FALSE, {} };
+            }
         }
     }
     if (tt_probe_com_slots(dev_->d3d_dev_, { 34 }, false)) {

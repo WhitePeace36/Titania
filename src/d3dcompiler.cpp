@@ -2790,7 +2790,7 @@ static WINAPI HRESULT tt_D3DDisassemble11Trace(const void *src, SIZE_T src_size,
     if (!parse_shdr_insts(ts->snap.data(), ts->snap.size(), ts->insts, &end_b)) return finish(E_INVALIDARG_);
 
     /* D3D11_TRACE_STEP::ID is a 0-based index into executable instructions (matching D3DGetTraceInstructionOffsets) */
-    ts->exec_to_all.reserve(ts->insts.size());
+    if (!tt::try_vec_grow(ts->exec_to_all, ts->insts.size())) return finish(E_OUTOFMEMORY_);
     for (size_t i = 0; i < ts->insts.size(); i++) {
         if (ts->insts[i].exec) ts->exec_to_all.push_back(i);
     }

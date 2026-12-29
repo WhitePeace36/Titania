@@ -20348,3 +20348,13 @@ src/rpcrt4_ext.cpp                    ^test_h31_net_winhttp_1440\b
 src/security_sd.cpp                   ^test_h31_net_winhttp_1440\b
 src/p2_security_ext.cpp               ^test_h31_net_winhttp_1440\b
 tests/test_h31_net_winhttp_1440.c     ^test_h31_net_winhttp_1440\b
+src/d3d10.cpp                         ^test_h31_d3d10_wic_1440\b
+src/dwrite_fontset.cpp                ^test_h31_d3d10_wic_1440\b
+src/d3drm.cpp                         ^test_h31_d3d10_wic_1440\b
+src/wic.cpp                           ^test_h31_d3d10_wic_1440\b
+src/wic_codecs.cpp                    ^test_h31_d3d10_wic_1440\b
+src/d3dcompiler.cpp                   ^test_h31_d3d10_wic_1440\b
+src/d3dkmt.cpp                        ^test_h31_d3d10_wic_1440\b
+src/dxva2.cpp                         ^test_h31_d3d10_wic_1440\b
+src/opengl.cpp                        ^test_h31_d3d10_wic_1440\b
+tests/test_h31_d3d10_wic_1440.c       ^test_h31_d3d10_wic_1440\b
