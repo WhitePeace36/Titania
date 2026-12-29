@@ -279,7 +279,22 @@ struct LiveComMap {
         static LiveComMap *m = new (buf) LiveComMap();
         return *m;
     }
-    void add(const void *k, T *o) { tt::ScopedLock l(mu); map[k] = o; }
+    void add(const void *k, T *o)
+    {
+        tt::ScopedLock l(mu);
+        auto it = map.find(k);
+        if (it != map.end()) { it->second = o; return; }
+        size_t need = 64u, next_sz = 0;
+        if (!tt::checked_add(map.size(), (size_t)1u, &next_sz)) return;
+        if (next_sz >= map.bucket_count()) {
+            size_t rb = 0;
+            if (!tt::checked_mul(std::max<size_t>(map.bucket_count(), 16u), 3u * sizeof(void *), &rb) ||
+                !tt::checked_add(need, rb, &need))
+                return;
+        }
+        if (!tt::try_alloc_probe(need)) return;
+        map.emplace(k, o);
+    }
     void remove(const void *k) { tt::ScopedLock l(mu); map.erase(k); }
     T *acquire(const void *k)
     {
@@ -2207,10 +2222,14 @@ public:
         DWORD st_bytes = 0;
         wh_qhdr(hrq, WH_QUERY_STATUS_TEXT, nullptr, nullptr, &st_bytes, nullptr);
         if (st_bytes > 0 && st_bytes <= 4096) {
-            std::vector<WCHAR> buf(st_bytes / sizeof(WCHAR) + 2, 0);
+            size_t wcap = (size_t)(st_bytes / sizeof(WCHAR)) + 2u;
+            std::vector<WCHAR> buf;
+            if (!tt::try_vec_grow(buf, wcap)) return E_OUTOFMEMORY;
+            buf.assign(wcap, 0);
             if (wh_qhdr(hrq, WH_QUERY_STATUS_TEXT, nullptr, buf.data(), &st_bytes, nullptr)) {
                 size_t wl = 0;
                 while (wl < buf.size() && buf[wl]) wl++;
+                if (!tt::try_str_reserve(st_text, wl)) return E_OUTOFMEMORY;
                 st_text.assign((const char16_t *)buf.data(), wl);
             }
         }
@@ -2220,10 +2239,14 @@ public:
         DWORD rh_bytes = 0;
         wh_qhdr(hrq, WH_QUERY_RAW_HEADERS_CRLF, nullptr, nullptr, &rh_bytes, nullptr);
         if (rh_bytes > 0 && rh_bytes <= (1u << 20)) {
-            std::vector<WCHAR> buf(rh_bytes / sizeof(WCHAR) + 2, 0);
+            size_t wcap = (size_t)(rh_bytes / sizeof(WCHAR)) + 2u;
+            std::vector<WCHAR> buf;
+            if (!tt::try_vec_grow(buf, wcap)) return E_OUTOFMEMORY;
+            buf.assign(wcap, 0);
             if (wh_qhdr(hrq, WH_QUERY_RAW_HEADERS_CRLF, nullptr, buf.data(), &rh_bytes, nullptr)) {
                 size_t wl = 0;
                 while (wl < buf.size() && buf[wl]) wl++;
+                if (!tt::try_str_reserve(raw_hdrs_full, wl)) return E_OUTOFMEMORY;
                 raw_hdrs_full.assign((const char16_t *)buf.data(), wl);
             }
         }
@@ -4203,8 +4226,11 @@ public:
         if (!xml_buf) return E_OUTOFMEMORY;
         HRESULT hr = read_stream_all(pStm, &*xml_buf);
         if (hr < 0) return hr;
-        if (xml_buf->size() && !tt::try_alloc_probe(xml_buf->size() + 1)) return E_OUTOFMEMORY;
-        std::string xml = xml_buf->size() ? std::string(xml_buf->data(), xml_buf->size()) : std::string();
+        std::string xml;
+        if (xml_buf->size()) {
+            if (!tt::try_str_reserve(xml, xml_buf->size())) return E_OUTOFMEMORY;
+            xml.assign(xml_buf->data(), xml_buf->size());
+        }
         return parse_xml_bytes(xml);
     }
 
@@ -4432,8 +4458,11 @@ public:
             if (!xml_buf.append(chunk.get(), got)) { close_h(hf); return E_OUTOFMEMORY; }
         }
         close_h(hf);
-        if (xml_buf.size() && !tt::try_alloc_probe(xml_buf.size() + 1)) return E_OUTOFMEMORY;
-        std::string xml = xml_buf.size() ? std::string(xml_buf.data(), xml_buf.size()) : std::string();
+        std::string xml;
+        if (xml_buf.size()) {
+            if (!tt::try_str_reserve(xml, xml_buf.size())) return E_OUTOFMEMORY;
+            xml.assign(xml_buf.data(), xml_buf.size());
+        }
         return parse_xml_bytes(xml);
     }
     HRESULT WINAPI get_mimeType(BSTR *p) override
@@ -4793,15 +4822,28 @@ public:
             DWORD sz = 0;
             UINT r = gsw(h_, (UINT)fld, nullptr, &sz);
             if (r == 234 /* ERROR_MORE_DATA */ || r == 0) {
-                std::vector<WCHAR> buf(sz + 1, 0);
-                DWORD sz2 = sz + 1;
+                DWORD sz2 = 0;
+                if (!tt::checked_add(sz, (DWORD)1, &sz2)) return E_OUTOFMEMORY;
+                std::vector<WCHAR> buf;
+                if (!tt::try_vec_grow(buf, (size_t)sz2)) return E_OUTOFMEMORY;
+                buf.assign((size_t)sz2, 0);
                 r = gsw(h_, (UINT)fld, buf.data(), &sz2);
                 if (r == 0) {
-                    if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocStringLen(buf.data(), sz2); }
+                    if (res) {
+                        BSTR b = tt_SysAllocStringLen(buf.data(), sz2);
+                        if (!b) return E_OUTOFMEMORY;
+                        res->vt = VT_BSTR;
+                        res->bstrVal = b;
+                    }
                     return S_OK;
                 }
             }
-            if (res) { res->vt = VT_BSTR; res->bstrVal = alloc_bstr_u16(u""); }
+            if (res) {
+                BSTR b = alloc_bstr_u16(u"");
+                if (!b) return E_OUTOFMEMORY;
+                res->vt = VT_BSTR;
+                res->bstrVal = b;
+            }
             return S_OK;
         }
         case 2: { /* IntegerData */
@@ -4968,12 +5010,16 @@ public:
         UINT dt = 0;
         INT ival = 0;
         FILETIME_ ft = {};
-        std::vector<WCHAR> buf(1024, 0);
+        std::vector<WCHAR> buf;
+        if (!tt::try_vec_grow(buf, 1024)) return E_OUTOFMEMORY;
+        buf.assign(1024, 0);
         DWORD sz = (DWORD)buf.size();
         UINT r = gp(h_, (UINT)pid, &dt, &ival, &ft, buf.data(), &sz);
         if (r == 234 /* ERROR_MORE_DATA */) {
-            buf.assign(sz + 1, 0);
-            DWORD sz2 = sz + 1;
+            DWORD sz2 = 0;
+            if (!tt::checked_add(sz, (DWORD)1, &sz2) || !tt::try_vec_grow(buf, (size_t)sz2))
+                return E_OUTOFMEMORY;
+            buf.assign((size_t)sz2, 0);
             r = gp(h_, (UINT)pid, &dt, &ival, &ft, buf.data(), &sz2);
             if (r == 0) sz = sz2;
         }
@@ -4982,8 +5028,10 @@ public:
         if (dt == VT_I2 || dt == VT_I4) {
             res->vt = VT_I4; res->lVal = (LONG)ival;
         } else if (dt == 30 /* VT_LPSTR */) {
+            BSTR b = tt_SysAllocStringLen(buf.data(), sz);
+            if (!b) return E_OUTOFMEMORY;
             res->vt = VT_BSTR;
-            res->bstrVal = tt_SysAllocStringLen(buf.data(), sz);
+            res->bstrVal = b;
         } else if (dt == 64 /* VT_FILETIME */) {
             auto ft2lft = api_fn<BOOL (WINAPI *)(const FILETIME_ *, FILETIME_ *)>("kernel32", "FileTimeToLocalFileTime");
             auto ft2st = api_fn<BOOL (WINAPI *)(const FILETIME_ *, SYSTEMTIME_ *)>("kernel32", "FileTimeToSystemTime");
@@ -5264,14 +5312,27 @@ public:
             DWORD sz = 0;
             UINT r = gp ? gp(h_, reinterpret_cast<const WCHAR *>(nm.c_str()), nullptr, &sz) : 1;
             if (r == 234 || r == 0) {
-                std::vector<WCHAR> buf(sz + 1, 0);
-                DWORD sz2 = sz + 1;
+                DWORD sz2 = 0;
+                if (!tt::checked_add(sz, (DWORD)1, &sz2)) return E_OUTOFMEMORY;
+                std::vector<WCHAR> buf;
+                if (!tt::try_vec_grow(buf, (size_t)sz2)) return E_OUTOFMEMORY;
+                buf.assign((size_t)sz2, 0);
                 if (gp && gp(h_, reinterpret_cast<const WCHAR *>(nm.c_str()), buf.data(), &sz2) == 0) {
-                    if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocStringLen(buf.data(), sz2); }
+                    if (res) {
+                        BSTR b = tt_SysAllocStringLen(buf.data(), sz2);
+                        if (!b) return E_OUTOFMEMORY;
+                        res->vt = VT_BSTR;
+                        res->bstrVal = b;
+                    }
                     return S_OK;
                 }
             }
-            if (res) { res->vt = VT_BSTR; res->bstrVal = alloc_bstr_u16(u""); }
+            if (res) {
+                BSTR b = alloc_bstr_u16(u"");
+                if (!b) return E_OUTOFMEMORY;
+                res->vt = VT_BSTR;
+                res->bstrVal = b;
+            }
             return S_OK;
         }
         case 3: { /* Language */
@@ -9919,8 +9980,7 @@ class PackageObj final : public IOleObject_ {
                 if (pos >= bsize) return false;
                 if (out_s) {
                     size_t slen = pos - start;
-                    size_t need = 0;
-                    if (slen && (!tt::checked_add(slen, (size_t)1, &need) || !tt::try_alloc_probe(need))) {
+                    if (!tt::try_str_reserve(*out_s, slen)) {
                         skip_oom = true;
                         return false;
                     }
@@ -9940,10 +10000,10 @@ class PackageObj final : public IOleObject_ {
             uint32_t ascii_len = 0;
             memcpy(&ascii_len, bdata + pos, 4); pos += 4;
             if (ascii_len > bsize - pos) return S_OK;
-            size_t ascii_alloc = 0;
-            if (ascii_len && (!tt::checked_add((size_t)ascii_len, (size_t)1, &ascii_alloc) || !tt::try_alloc_probe(ascii_alloc)))
+            std::string ascii_path;
+            if (!tt::try_str_reserve(ascii_path, (size_t)ascii_len))
                 return E_OUTOFMEMORY;
-            std::string ascii_path((const char *)bdata + pos, ascii_len);
+            ascii_path.assign((const char *)bdata + pos, ascii_len);
             ascii_path.resize(strnlen(ascii_path.data(), ascii_path.size())); /* stop at the first NUL */
             pos += ascii_len;
             if (pos + 4 > bsize) return S_OK;
@@ -9958,9 +10018,9 @@ class PackageObj final : public IOleObject_ {
             if (pos + 4 <= bsize) {
                 uint32_t wchars = 0;
                 memcpy(&wchars, bdata + pos, 4); pos += 4;
-                size_t wbytes = 0, walloc = 0;
+                size_t wbytes = 0;
                 if (tt::checked_mul((size_t)wchars, (size_t)2, &wbytes) && wbytes <= bsize - pos) {
-                    if (wchars && (!tt::checked_add(wbytes, sizeof(char16_t), &walloc) || !tt::try_alloc_probe(walloc)))
+                    if (!tt::try_str_reserve(wpath, (size_t)wchars))
                         return E_OUTOFMEMORY;
                     wpath.resize(wchars);
                     if (wbytes) memcpy(&wpath[0], bdata + pos, wbytes);

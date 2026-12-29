@@ -21530,3 +21530,8 @@ src/ordinals_win26100.cpp             ^test_p3_stack_bytes_w8_1440\b
 tests/test_p3_stack_bytes_w8_1440.c   ^test_p3_stack_bytes_w8_1440\b
 src/marshal.cpp                       ^test_p3_lock6_10_crtloc_1440\b
 tests/test_p3_lock6_10_crtloc_1440.c  ^test_p3_lock6_10_crtloc_1440\b
+
+# test_h34_p1_av04_b_1440: Bug Hunt 34 P1 H34-AV-04 wave b (oleaut32_ext, p123_com_classes)
+src/oleaut32_ext.cpp                  ^test_h34_p1_av04_b_1440\b
+src/p123_com_classes.cpp              ^test_h34_p1_av04_b_1440\b
+tests/test_h34_p1_av04_b_1440.c       ^test_h34_p1_av04_b_1440\b

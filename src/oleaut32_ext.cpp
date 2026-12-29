@@ -879,9 +879,9 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
     const WCHAR *fmt = pstrFormat;
     std::basic_string<WCHAR> fmt_copy;
     if (fmt) {
-        size_t flen = 0, fbytes = 0;
+        size_t flen = 0;
         if (!tt_peek_len(fmt, &flen)) return E_INVALIDARG;
-        if (!tt::checked_mul(flen + 1, sizeof(WCHAR), &fbytes) || !tt::try_alloc_probe(fbytes)) return E_OUTOFMEMORY;
+        if (!tt::try_str_reserve(fmt_copy, flen)) return E_OUTOFMEMORY;
         fmt_copy.assign(fmt, flen);
         fmt = fmt_copy.c_str();
     }
@@ -1029,8 +1029,13 @@ static WINAPI HRESULT tt_VarFormat(VARIANT *pvarIn, WCHAR *pstrFormat, int iFirs
 {
     if (!pvarIn || !pbstrOut) return E_INVALIDARG;
     if (iFirstDay < 0 || iFirstDay > 7 || iFirstWeek < 0 || iFirstWeek > 3) return E_INVALIDARG;
-    size_t flen = pstrFormat ? tt_wcslen(pstrFormat) : 0;
-    std::vector<BYTE> tok(sizeof(FormatTokHeader) + (flen + 1) * sizeof(WCHAR));
+    size_t flen = 0;
+    if (pstrFormat && !tt_peek_len(pstrFormat, &flen)) return E_INVALIDARG;
+    size_t tok_flen = flen < 32768 ? flen : 32768;
+    size_t tok_sz = sizeof(FormatTokHeader) + (tok_flen + 1) * sizeof(WCHAR);
+    std::vector<BYTE> tok;
+    if (!tt::try_vec_grow(tok, tok_sz)) return E_OUTOFMEMORY;
+    tok.resize(tok_sz);
     HRESULT hr = tt_VarTokenizeFormatString(pstrFormat, tok.data(), (int)tok.size(), iFirstDay, iFirstWeek, 0x0400, nullptr);
     if (hr < 0) return hr;
     return tt_VarFormatFromTokens(pvarIn, pstrFormat, tok.data(), dwFlags, pbstrOut, 0x0400);
@@ -2226,6 +2231,7 @@ struct OlePictureImpl final : IPicture_ {
     HRESULT load_bytes_locked(const uint8_t *data, size_t sz)
     {
         if (!data || sz < 4) return E_FAIL;
+        if (!tt::try_vec_grow(raw_data, sz)) return E_OUTOFMEMORY;
         destroy_handle_locked();
         raw_data.assign(data, data + sz);
 
@@ -3219,10 +3225,9 @@ static WINAPI HRESULT tt_OleLoadPicturePath(WCHAR *szURLorPath, IUnknown *punkCa
     if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
     GUID iid = {};
     memcpy(&iid, riid, sizeof(iid));
-    size_t u16_bytes = 0;
-    if (!tt::checked_mul(slen + 1, sizeof(char16_t), &u16_bytes) || !tt::try_alloc_probe(u16_bytes))
-        return E_OUTOFMEMORY;
-    std::u16string url_snap(reinterpret_cast<const char16_t *>(szURLorPath), slen);
+    std::u16string url_snap;
+    if (!tt::try_str_reserve(url_snap, slen)) return E_OUTOFMEMORY;
+    url_snap.assign(reinterpret_cast<const char16_t *>(szURLorPath), slen);
     std::u16string dec, raw;
     bool is_file = false;
     if (!tt_file_url_to_win_path(url_snap, &dec, &raw, &is_file))
@@ -4417,12 +4422,13 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         f.flags = flocal.wFuncFlags;
         if (!CtlTypeDesc::from_td(&flocal.elemdescFunc.tdesc, f.ret_td)) { fs_u.end(); delete fs; return E_POINTER; }
         if (flocal.cParams > 0) {
+            if (!tt::try_vec_grow(fs->elems, (size_t)flocal.cParams)) { fs_u.end(); delete fs; return E_OUTOFMEMORY; }
             fs->elems.resize((size_t)flocal.cParams);
             if (!tt_peek_copy(fs->elems.data(), flocal.lprgelemdescParam, (size_t)flocal.cParams * sizeof(ELEMDESC))) {
                 fs_u.end(); delete fs; return E_POINTER;
             }
         }
-        f.params.reserve((size_t)flocal.cParams);
+        if (!tt::try_vec_grow(f.params, (size_t)flocal.cParams)) { fs_u.end(); delete fs; return E_OUTOFMEMORY; }
         for (int i = 0; i < flocal.cParams; i++) {
             CtlParam &p = f.params.emplace_back();
             if (!CtlTypeDesc::from_td(&fs->elems[(size_t)i].tdesc, p.td)) { fs_u.end(); delete fs; return E_POINTER; }
@@ -4587,7 +4593,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (!cNames || cNames > 1025u) return (HRESULT)0x8002802B;
         if (!tt_probe_read_array(rgszNames, cNames, sizeof(WCHAR *))) return E_POINTER;
         std::vector<std::pair<bool, std::basic_string<WCHAR>>> names_in;
-        names_in.reserve(cNames);
+        if (!tt::try_vec_grow(names_in, cNames)) return E_OUTOFMEMORY;
         for (UINT i = 0; i < cNames; i++) {
             const WCHAR *nm = nullptr;
             memcpy(&nm, &rgszNames[i], sizeof(nm));
@@ -4931,6 +4937,21 @@ ULONG WINAPI CreateTypeInfoView::Release() { return parent->Release(); }
     default: break;
     }
 }
+static bool ctl_try_set_insert(std::unordered_set<void *> &s, void *p)
+{
+    size_t need = 64u, next_sz = 0;
+    if (!tt::checked_add(s.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= s.bucket_count()) {
+        size_t rb = 0;
+        if (!tt::checked_mul(std::max<size_t>(s.bucket_count(), 16u), 3u * sizeof(void *), &rb) ||
+            !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    if (!tt::try_alloc_probe(need)) return false;
+    s.insert(p);
+    return true;
+}
+
 HRESULT WINAPI CreateTypeInfoView::GetTypeAttr(TYPEATTR **out)
 {
     if (!out) return E_INVALIDARG;
@@ -4995,10 +5016,12 @@ HRESULT WINAPI CreateTypeInfoView::GetTypeAttr(TYPEATTR **out)
         ta->tdescAlias.vt = alias_copy.vt;
     }
     ta_undo.end();
+    bool tracked = false;
     {
         tt::ScopedLock l(parent->lock);
-        parent->live_typeattrs.insert(ta);
+        tracked = ctl_try_set_insert(parent->live_typeattrs, ta);
     }
+    if (!tracked) { ctl_free_td(&ta->tdescAlias); tt_heap_free(ta); return E_OUTOFMEMORY; }
     if (!tt_poke(out, ta)) { ReleaseTypeAttr(ta); return E_POINTER; }
     return S_OK;
 }
@@ -5088,10 +5111,12 @@ HRESULT WINAPI CreateTypeInfoView::GetFuncDesc(UINT index, FUNCDESC **out)
             }
         }
     }
+    bool tracked = false;
     {
         tt::ScopedLock l(parent->lock);
-        parent->live_funcdescs.insert(fd);
+        tracked = ctl_try_set_insert(parent->live_funcdescs, fd);
     }
+    if (!tracked) { ctl_free_funcdesc(fd); return E_OUTOFMEMORY; }
     if (!tt_poke(out, fd)) { ReleaseFuncDesc(fd); return E_POINTER; }
     return S_OK;
 }
@@ -5172,10 +5197,12 @@ HRESULT WINAPI CreateTypeInfoView::GetVarDesc(UINT index, VARDESC **out)
     } else {
         vd->oInst = oInst;
     }
+    bool tracked = false;
     {
         tt::ScopedLock l(parent->lock);
-        parent->live_vardescs.insert(vd);
+        tracked = ctl_try_set_insert(parent->live_vardescs, vd);
     }
+    if (!tracked) { ctl_free_vardesc(vd); return E_OUTOFMEMORY; }
     if (!tt_poke(out, vd)) { ReleaseVarDesc(vd); return E_POINTER; }
     return S_OK;
 }
@@ -5461,7 +5488,7 @@ HRESULT WINAPI CreateTypeInfoView::GetNames(MEMBERID memid, BSTR *rgBstrNames, U
     if (!found) return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
     UINT limit = (UINT)std::min<size_t>(names.size(), cMaxNames);
     std::vector<BSTR> out;
-    out.reserve(limit);
+    if (!tt::try_vec_grow(out, limit)) return E_OUTOFMEMORY;
     for (UINT i = 0; i < limit; i++) {
         BSTR b = tt_SysAllocStringLen(names[i].c_str(), (UINT)names[i].size());
         if (!b) {
