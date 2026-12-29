@@ -73,6 +73,18 @@ int tt_host_pixel_geometry(void);   /* 0=FLAT, 1=RGB, 2=BGR from host Fontconfig
  * GetDesignGlyphMetrics / GetGlyphCount scale without serializing on FreeType's exclusive FaceData::lock.
  * Lock order: never nest FaceReadCache::rw and FaceData::lock. */
 namespace {
+template <class M>
+bool rcache_can_insert(const M &m, size_t node_bytes)
+{
+    size_t need = node_bytes;
+    if (m.size() + 1 >= m.bucket_count()) {
+        size_t rb = 0;
+        if (!tt::checked_mul(std::max<size_t>(16u, m.bucket_count()), 3u * sizeof(void *), &rb) ||
+            !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
 struct FaceReadCache {
     pthread_rwlock_t rw = PTHREAD_RWLOCK_INITIALIZER;
     std::unordered_map<UINT32, std::pair<const void *, UINT32>> tables;
@@ -102,6 +114,7 @@ std::shared_ptr<FaceReadCache> face_read_cache_get(const FaceData *d)
     auto &m = face_rcache_map();
     auto it = m.find(d);
     if (it != m.end()) return it->second;
+    if (!rcache_can_insert(m, 64)) return nullptr;
     m.emplace(d, created);
     return created;
 }
@@ -1597,7 +1610,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                     for (UINT32 i = 0; i < k; i++) {
                         if (hit[i]) continue;
                         if (rcache->dmetrics.find(gin[i]) == rcache->dmetrics.end()) {
-                            if (!tt::try_alloc_probe(128)) break;
+                            if (!rcache_can_insert(rcache->dmetrics, 128)) break;
                             rcache->dmetrics.emplace(gin[i], mout[i]);
                         }
                     }
@@ -1661,7 +1674,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
                     for (UINT32 i = 0; i < k; i++) {
                         if (hit[i]) continue;
                         if (rcache->cmap.find(cpin[i]) == rcache->cmap.end()) {
-                            if (!tt::try_alloc_probe(64)) break;
+                            if (!rcache_can_insert(rcache->cmap, 64)) break;
                             rcache->cmap.emplace(cpin[i], gout[i]);
                         }
                     }
@@ -1721,7 +1734,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             if (oom) return E_OUTOFMEMORY;
             if (rcache) {
                 tt::ScopedWrLock wl(rcache->rw);
-                if (rcache->tables.find(tag) == rcache->tables.end() && tt::try_alloc_probe(64))
+                if (rcache->tables.find(tag) == rcache->tables.end() && rcache_can_insert(rcache->tables, 64))
                     rcache->tables.emplace(tag, std::make_pair(found ? tbl_data : (const void *)NULL, found ? tbl_size : 0u));
             }
         }

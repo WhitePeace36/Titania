@@ -20794,3 +20794,8 @@ src/user32_window.cpp                 ^test_h32_unify_trybuf_1440\b
 src/mapi32.cpp                        ^test_h32_unify_trybuf_1440\b
 src/gdi_text.cpp                      ^test_h32_unify_trybuf_1440\b
 tests/test_h32_unify_trybuf_1440.c    ^test_h32_unify_trybuf_1440\b
+src/dcomp.cpp                         ^test_h32_cont_p3_tail_1440\b
+src/dwrite.cpp                        ^test_h32_cont_p3_tail_1440\b
+src/winrt_net.cpp                     ^test_h32_cont_p3_tail_1440\b
+src/ole32_ole.cpp                     ^test_h32_cont_p3_tail_1440\b
+tests/test_h32_cont_p3_tail_1440.c    ^test_h32_cont_p3_tail_1440\b

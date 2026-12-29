@@ -55,6 +55,7 @@
 #include "util/guid.h"
 #include "util/io_threads.h"
 #include "util/peek_len.h"
+#include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -664,7 +665,7 @@ struct DCompLiveEntry {
     DCompKind kind;
 };
 struct DCompLiveMap {
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
     std::unordered_map<const void *, DCompLiveEntry> map;
 };
 DCompLiveMap &dcomp_live()
@@ -674,12 +675,23 @@ DCompLiveMap &dcomp_live()
 }
 void dcomp_live_reg(const void *iface, void *obj, LONG *refs, DCompKind kind)
 {
-    tt::ScopedLock l(dcomp_live().lock);
-    dcomp_live().map[iface] = { obj, refs, kind };
+    tt::ScopedWrLock l(dcomp_live().lock);
+    auto &m = dcomp_live().map;
+    auto it = m.find(iface);
+    if (it != m.end()) { it->second = { obj, refs, kind }; return; }
+    size_t need = 64u;
+    if (m.size() + 1 >= m.bucket_count()) {
+        size_t rb = 0;
+        if (!tt::checked_mul(std::max<size_t>(16u, m.bucket_count()), 3u * sizeof(void *), &rb) ||
+            !tt::checked_add(need, rb, &need))
+            return;
+    }
+    if (!tt::try_alloc_probe(need)) return;
+    m.emplace(iface, DCompLiveEntry{ obj, refs, kind });
 }
 void dcomp_live_unreg(const void *iface, const LONG *refs)
 {
-    tt::ScopedLock l(dcomp_live().lock);
+    tt::ScopedWrLock l(dcomp_live().lock);
     auto &m = dcomp_live().map;
     auto it = m.find(iface);
     if (it != m.end() && it->second.refs == refs) m.erase(it);
@@ -687,7 +699,7 @@ void dcomp_live_unreg(const void *iface, const LONG *refs)
 template <class T> T *dcomp_live_ref(const void *iface, DCompKind kind)
 {
     if (!iface) return NULL;
-    tt::ScopedLock l(dcomp_live().lock);
+    tt::ScopedRdLock l(dcomp_live().lock);
     auto &m = dcomp_live().map;
     auto it = m.find(iface);
     if (it == m.end() || it->second.kind != kind) return NULL;
@@ -716,6 +728,7 @@ int clock_monitor();
 struct D12 {
     pthread_cond_t busy_cv = PTHREAD_COND_INITIALIZER;   /* guarded by dcomp::lock; serializes d12_present/d12_resize off-lock */
     pthread_t busy_owner = 0;
+    uint32_t busy_waiters = 0;
     bool busy = false;
     void *queue = NULL, *dev = NULL, *alloc[3] = {}, *list = NULL, *fence = NULL, *rtv_heap = NULL;   /* referenced */
     tt::ComBoxNode<tt::IUnknown> *bufs[16] = {};
@@ -733,18 +746,32 @@ void d12_drop_busy(void *p)
     if (d->busy) {
         d->busy = false;
         d->busy_owner = 0;
-        pthread_cond_broadcast(&d->busy_cv);
+        if (d->busy_waiters > 0) pthread_cond_broadcast(&d->busy_cv);
     }
 }
-bool d12_busy_enter_locked(D12 *d, bool trylock, tt::UnwindUndo &undo)
+void d12_drop_waiter(void *p)
+{
+    if (!p) return;
+    D12 *d = static_cast<D12 *>(p);
+    tt::PlainLock l(lock);
+    if (d->busy_waiters > 0) d->busy_waiters--;
+}
+bool d12_busy_enter_locked(D12 *d, bool trylock, tt::UnwindUndo &undo, tt::UnwindUndo &wait_undo)
 {
     pthread_t me = pthread_self();
     if (d->busy && pthread_equal(d->busy_owner, me)) return false;   /* refuse same-thread re-entry (avoid clobbering cmdlist/TLS/bufs) */
     if (trylock) {
         if (d->busy) return false;
     } else {
-        while (d->busy && !tt_process_only_exiter())
-            tt_cond_wait_look(&d->busy_cv, &lock);
+        if (d->busy && !tt_process_only_exiter()) {
+            d->busy_waiters++;
+            wait_undo.held(d);
+            do {
+                tt_cond_wait_look(&d->busy_cv, &lock);
+            } while (d->busy && !tt_process_only_exiter());
+            d->busy_waiters--;
+            wait_undo.end();
+        }
         if (d->busy) return false;
     }
     d->busy_owner = me;
@@ -762,7 +789,7 @@ struct D12BusyExit {
         if (d->busy) {
             d->busy = false;
             d->busy_owner = 0;
-            pthread_cond_broadcast(&d->busy_cv);
+            if (d->busy_waiters > 0) pthread_cond_broadcast(&d->busy_cv);
         }
         undo.end();
     }
@@ -1543,10 +1570,11 @@ HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT fla
 {
     D12 *d = sc->d12;
     tt::UnwindUndo busy_undo((void *)nullptr, d12_drop_busy, true);
+    tt::UnwindUndo wait_undo((void *)nullptr, d12_drop_waiter, true);
     uint64_t fv = 0;
     {
         Lock l;
-        if (!d12_busy_enter_locked(d, false, busy_undo)) return DXGI_ERROR_WAS_STILL_DRAWING_;
+        if (!d12_busy_enter_locked(d, false, busy_undo, wait_undo)) return DXGI_ERROR_WAS_STILL_DRAWING_;
         fv = d->fv;
     }
     D12BusyExit busy_exit(d, busy_undo);
@@ -4702,6 +4730,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
 {
     D12 *d = sc->d12;
     tt::UnwindUndo busy_undo((void *)nullptr, d12_drop_busy, true);
+    tt::UnwindUndo wait_undo((void *)nullptr, d12_drop_waiter, true);
     tt::UnwindUndo src_undo((void *)nullptr, d12_unpin_node);
     tt::UnwindUndo win_undo((void *)nullptr, d12_unpin_node);
     tt::ComBoxNode<tt::IUnknown> *src = NULL, *win = NULL;
@@ -4713,7 +4742,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
     uint64_t slot_fv = 0, cur_fv = 0;
     {
         Lock l;
-        if (!d12_busy_enter_locked(d, (flags & 8 /* DXGI_PRESENT_DO_NOT_WAIT */) != 0, busy_undo))
+        if (!d12_busy_enter_locked(d, (flags & 8 /* DXGI_PRESENT_DO_NOT_WAIT */) != 0, busy_undo, wait_undo))
             return DXGI_ERROR_WAS_STILL_DRAWING_;
     }
     D12BusyExit busy_exit(d, busy_undo);

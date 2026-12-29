@@ -425,100 +425,21 @@ static HRESULT probe_qi_iid(const GUID *p, void **out, GUID *gid)
 }
 
 template <typename T>
-struct ComHolder {
-    LONG refs = 1;
-    T *ptr;
-    explicit ComHolder(T *p) : ptr(p) {}
-    ComHolder(const ComHolder &) = delete;
-    ComHolder &operator=(const ComHolder &) = delete;
-};
-template <typename T>
-class ComBox {
-    ComHolder<T> *h_ = nullptr;
-public:
-    ComBox() = default;
-    explicit ComBox(ComHolder<T> *h) : h_(h) {}
-    ComBox(const ComBox &o) : h_(o.h_) { if (h_) __atomic_add_fetch(&h_->refs, 1, __ATOMIC_RELAXED); }
-    ComBox(ComBox &&o) noexcept : h_(o.h_) { o.h_ = nullptr; }
-    ComBox &operator=(const ComBox &o)
-    {
-        if (h_ != o.h_) {
-            ComHolder<T> *old = h_;
-            h_ = o.h_;
-            if (h_) __atomic_add_fetch(&h_->refs, 1, __ATOMIC_RELAXED);
-            if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                T *p = old->ptr;
-                delete old;
-                tt::com_release_safe(p);
-            }
-        }
-        return *this;
-    }
-    ComBox &operator=(ComBox &&o) noexcept
-    {
-        if (this != &o) {
-            ComHolder<T> *old = h_;
-            h_ = o.h_;
-            o.h_ = nullptr;
-            if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                T *p = old->ptr;
-                delete old;
-                tt::com_release_safe(p);
-            }
-        }
-        return *this;
-    }
-    ~ComBox() { reset(); }
-    void reset()
-    {
-        ComHolder<T> *old = h_;
-        h_ = nullptr;
-        if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            T *p = old->ptr;
-            delete old;
-            tt::com_release_safe(p);
-        }
-    }
-    void swap(ComBox &o) noexcept { ComHolder<T> *t = h_; h_ = o.h_; o.h_ = t; }
-    ComHolder<T> *detach() noexcept { ComHolder<T> *t = h_; h_ = nullptr; return t; }
-    static void release_holder(void *p)
-    {
-        auto *old = static_cast<ComHolder<T> *>(p);
-        if (old && __atomic_sub_fetch(&old->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            T *q = old->ptr;
-            delete old;
-            tt::com_release_safe(q);
-        }
-    }
-    explicit operator bool() const { return h_ != nullptr; }
-    ComHolder<T> *operator->() const { return h_; }
-};
-template <typename T> static ComBox<T> adopt_com(T *p)
+static void release_com_node(void *p)
 {
-    if (!p) return {};
-    auto *h = new (std::nothrow) ComHolder<T>(p);
-    if (!h) {
-        tt::com_release_safe(p);
-        return {};
-    }
-    return ComBox<T>(h);
-}
-template <typename T> static ComBox<T> retain_com(T *p)
-{
-    if (!tt::com_addref_safe(p)) return {};
-    return adopt_com(p);
+    if (p) static_cast<tt::ComBoxNode<T> *>(p)->release();
 }
 
 /* ------------------------------------------------------------------ Completed IAsyncOperation<Obj*> */
 
 class CompletedAsyncObj final : public tt::Com<CompletedAsyncObj, IAsyncOp_Obj> {
-    ComBox<IInspectable> result_; /* referenced, may be nullptr */
+    tt::ComBoxNode<IInspectable> *result_ = nullptr; /* referenced, may be nullptr */
     const GUID *iid_;
     const char16_t *name_;
     UINT32 id_;
     bool closed_ = false;
     bool handler_set_ = false;
-    ComBox<IAsyncOpHandler> handler_;
+    tt::ComBoxNode<IAsyncOpHandler> *handler_ = nullptr;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     struct Info final : Part<IAsyncInfo, CompletedAsyncObj> {
         using Part::Part;
@@ -531,28 +452,28 @@ class CompletedAsyncObj final : public tt::Com<CompletedAsyncObj, IAsyncOp_Obj> 
     bool closed() const { return __atomic_load_n(&closed_, __ATOMIC_ACQUIRE); }
     void close()
     {
-        ComBox<IAsyncOpHandler> drop_h;
-        ComBox<IInspectable> drop_r;
+        tt::ComBox<IAsyncOpHandler> drop_h;
+        tt::ComBox<IInspectable> drop_r;
         {
             tt::ScopedLock l(lock_);
             __atomic_store_n(&closed_, true, __ATOMIC_RELEASE);
-            drop_h.swap(handler_);
-            drop_r.swap(result_);
+            drop_h = tt::ComBox<IAsyncOpHandler>(handler_); handler_ = nullptr;
+            drop_r = tt::ComBox<IInspectable>(result_); result_ = nullptr;
         }
         drop_h.reset();
         drop_r.reset();
     }
 public:
     CompletedAsyncObj(IInspectable *res, const GUID *iid, const char16_t *name)
-        : result_(retain_com(res)), iid_(iid), name_(name)
+        : result_(tt::ComBoxNode<IInspectable>::retain(res)), iid_(iid), name_(name)
     {
         static UINT32 next_id;
         id_ = __atomic_add_fetch(&next_id, 1, __ATOMIC_RELAXED);
     }
     ~CompletedAsyncObj()
     {
-        handler_.reset();
-        result_.reset();
+        if (handler_) { handler_->release(); handler_ = nullptr; }
+        if (result_) { result_->release(); result_ = nullptr; }
         pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -572,10 +493,9 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
-        ComBox<IAsyncOpHandler> box = retain_com(h);
-        if (h && !box) return E_OUTOFMEMORY;
-        ComHolder<IAsyncOpHandler> *hnode = box.detach();
-        if (hnode) refs.hold(hnode, ComBox<IAsyncOpHandler>::release_holder);
+        auto *hnode = tt::ComBoxNode<IAsyncOpHandler>::retain(h);
+        if (h && !hnode) return E_OUTOFMEMORY;
+        if (hnode) refs.hold(hnode, release_com_node<IAsyncOpHandler>);
         HRESULT err = S_OK;
         {
             tt::ScopedLock l(lock_);
@@ -584,8 +504,8 @@ public:
             else {
                 handler_set_ = true;
                 if (hnode) {
-                    __atomic_add_fetch(&hnode->refs, 1, __ATOMIC_RELAXED);
-                    handler_ = ComBox<IAsyncOpHandler>(hnode);
+                    hnode->pin();
+                    handler_ = hnode;
                 }
             }
         }
@@ -600,25 +520,25 @@ public:
     {
         if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
         *h = nullptr;
-        ComBox<IAsyncOpHandler> cur;
+        tt::ComBoxNode<IAsyncOpHandler> *hnode = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (closed()) return E_ILLEGAL_METHOD_CALL_;
-            cur = handler_;
+            hnode = handler_;
+            if (hnode) hnode->pin();
         }
-        if (cur) {
-            ComHolder<IAsyncOpHandler> *hnode = cur.detach();
-            tt::UnwindUndo h_undo(hnode, ComBox<IAsyncOpHandler>::release_holder);
+        if (hnode) {
+            tt::UnwindUndo h_undo(hnode, release_com_node<IAsyncOpHandler>);
             IAsyncOpHandler *out_h = hnode->ptr;
             { tt::AppCall app; out_h->AddRef(); }
             if (!tt_poke(h, out_h)) {
                 tt::com_release_safe(out_h);
                 h_undo.end();
-                ComBox<IAsyncOpHandler>::release_holder(hnode);
+                hnode->release();
                 return E_POINTER;
             }
             h_undo.end();
-            ComBox<IAsyncOpHandler>::release_holder(hnode);
+            hnode->release();
         }
         return S_OK;
     }
@@ -626,25 +546,25 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        ComBox<IInspectable> res;
+        tt::ComBoxNode<IInspectable> *rnode = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (closed()) return E_ILLEGAL_METHOD_CALL_;
-            res = result_;
+            rnode = result_;
+            if (rnode) rnode->pin();
         }
-        if (res) {
-            ComHolder<IInspectable> *rnode = res.detach();
-            tt::UnwindUndo r_undo(rnode, ComBox<IInspectable>::release_holder);
+        if (rnode) {
+            tt::UnwindUndo r_undo(rnode, release_com_node<IInspectable>);
             IInspectable *out_r = rnode->ptr;
             { tt::AppCall app; out_r->AddRef(); }
             if (!tt_poke(out, out_r)) {
                 tt::com_release_safe(out_r);
                 r_undo.end();
-                ComBox<IInspectable>::release_holder(rnode);
+                rnode->release();
                 return E_POINTER;
             }
             r_undo.end();
-            ComBox<IInspectable>::release_holder(rnode);
+            rnode->release();
         }
         return S_OK;
     }
@@ -1373,7 +1293,7 @@ public:
 static const GUID IID_IReference_DateTime_ = { 0x5541d8a7, 0x497c, 0x5aa4, { 0x86,0xfc,0x77,0x13,0xad,0xbf,0x2a,0x2c } };
 
 class DataPlanStatusObj final : public tt::Com<DataPlanStatusObj, IDataPlanStatus> {
-    ComBox<IInspectable> usage_;
+    tt::ComBox<IInspectable> usage_;
     bool has_limit_ = false;
     UINT32 limit_mb_ = 0;
     bool has_in_bps_ = false;
@@ -1399,7 +1319,7 @@ public:
         if (!usage_) return S_OK;
         tt::UnwindUndo self_undo(static_cast<IDataPlanStatus *>(this), [](void *p) { static_cast<IDataPlanStatus *>(p)->Release(); });
         AddRef();
-        IInspectable *u = usage_->ptr;
+        IInspectable *u = usage_.get();
         { tt::AppCall app; u->AddRef(); }
         HRESULT hr = S_OK;
         if (!tt_poke(v, u)) {
@@ -1797,17 +1717,17 @@ public:
 } hostname_factory;
 
 class EndpointPairObj final : public tt::Com<EndpointPairObj, IEndpointPair> {
-    ComBox<IHostName> local_host_, remote_host_;
+    tt::ComBoxNode<IHostName> *local_host_ = nullptr, *remote_host_ = nullptr;
     std::u16string local_svc_, remote_svc_;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
 public:
-    EndpointPairObj(ComBox<IHostName> lh, HSTRING ls, ComBox<IHostName> rh, HSTRING rs)
-        : local_host_(std::move(lh)), remote_host_(std::move(rh)), local_svc_(hstr_to_u16(ls)), remote_svc_(hstr_to_u16(rs))
+    EndpointPairObj(tt::ComBoxNode<IHostName> *lh, HSTRING ls, tt::ComBoxNode<IHostName> *rh, HSTRING rs)
+        : local_host_(lh), remote_host_(rh), local_svc_(hstr_to_u16(ls)), remote_svc_(hstr_to_u16(rs))
     {}
     ~EndpointPairObj()
     {
-        local_host_.reset();
-        remote_host_.reset();
+        if (local_host_) { local_host_->release(); local_host_ = nullptr; }
+        if (remote_host_) { remote_host_->release(); remote_host_ = nullptr; }
         pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1821,21 +1741,20 @@ public:
     {
         if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
-        ComBox<IHostName> cur;
-        { tt::ScopedLock l(lock_); cur = local_host_; }
-        if (cur) {
-            ComHolder<IHostName> *hnode = cur.detach();
-            tt::UnwindUndo h_undo(hnode, ComBox<IHostName>::release_holder);
+        tt::ComBoxNode<IHostName> *hnode = nullptr;
+        { tt::ScopedLock l(lock_); hnode = local_host_; if (hnode) hnode->pin(); }
+        if (hnode) {
+            tt::UnwindUndo h_undo(hnode, release_com_node<IHostName>);
             IHostName *out_h = hnode->ptr;
             { tt::AppCall app; out_h->AddRef(); }
             if (!tt_poke(v, out_h)) {
                 tt::com_release_safe(out_h);
                 h_undo.end();
-                ComBox<IHostName>::release_holder(hnode);
+                hnode->release();
                 return E_POINTER;
             }
             h_undo.end();
-            ComBox<IHostName>::release_holder(hnode);
+            hnode->release();
         }
         return S_OK;
     }
@@ -1845,9 +1764,11 @@ public:
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(this);
-        ComBox<IHostName> next = retain_com(v), old;
+        auto *next = tt::ComBoxNode<IHostName>::retain(v);
         if (v && !next) return E_OUTOFMEMORY;
-        { tt::ScopedLock l(lock_); old = std::move(local_host_); local_host_ = std::move(next); }
+        tt::ComBoxNode<IHostName> *old = nullptr;
+        { tt::ScopedLock l(lock_); old = local_host_; local_host_ = next; }
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI get_LocalServiceName(HSTRING *v) override { if (!out_ok(v)) return E_POINTER; std::u16string s; { tt::ScopedLock l(lock_); s = local_svc_; } return u16_to_hstr(s, v); }
@@ -1856,21 +1777,20 @@ public:
     {
         if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
-        ComBox<IHostName> cur;
-        { tt::ScopedLock l(lock_); cur = remote_host_; }
-        if (cur) {
-            ComHolder<IHostName> *hnode = cur.detach();
-            tt::UnwindUndo h_undo(hnode, ComBox<IHostName>::release_holder);
+        tt::ComBoxNode<IHostName> *hnode = nullptr;
+        { tt::ScopedLock l(lock_); hnode = remote_host_; if (hnode) hnode->pin(); }
+        if (hnode) {
+            tt::UnwindUndo h_undo(hnode, release_com_node<IHostName>);
             IHostName *out_h = hnode->ptr;
             { tt::AppCall app; out_h->AddRef(); }
             if (!tt_poke(v, out_h)) {
                 tt::com_release_safe(out_h);
                 h_undo.end();
-                ComBox<IHostName>::release_holder(hnode);
+                hnode->release();
                 return E_POINTER;
             }
             h_undo.end();
-            ComBox<IHostName>::release_holder(hnode);
+            hnode->release();
         }
         return S_OK;
     }
@@ -1880,9 +1800,11 @@ public:
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(this);
-        ComBox<IHostName> next = retain_com(v), old;
+        auto *next = tt::ComBoxNode<IHostName>::retain(v);
         if (v && !next) return E_OUTOFMEMORY;
-        { tt::ScopedLock l(lock_); old = std::move(remote_host_); remote_host_ = std::move(next); }
+        tt::ComBoxNode<IHostName> *old = nullptr;
+        { tt::ScopedLock l(lock_); old = remote_host_; remote_host_ = next; }
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI get_RemoteServiceName(HSTRING *v) override { if (!out_ok(v)) return E_POINTER; std::u16string s; { tt::ScopedLock l(lock_); s = remote_svc_; } return u16_to_hstr(s, v); }
@@ -1897,16 +1819,14 @@ class EndpointPairFactory final : public tt::IActivationFactory {
             if (!out_ok(out)) return E_POINTER;
             *out = nullptr;
             if ((lh && !tt_probe_com_iface(lh, 3, true)) || (rh && !tt_probe_com_iface(rh, 3, true))) return E_INVALIDARG;
-            ComBox<IHostName> lbox = retain_com(lh);
-            if (lh && !lbox) return E_OUTOFMEMORY;
-            ComHolder<IHostName> *lnode = lbox.detach();
-            tt::UnwindUndo l_undo(lnode, ComBox<IHostName>::release_holder);
-            ComBox<IHostName> rbox = retain_com(rh);
-            if (rh && !rbox) { l_undo.end(); ComBox<IHostName>::release_holder(lnode); return E_OUTOFMEMORY; }
+            auto *lnode = tt::ComBoxNode<IHostName>::retain(lh);
+            if (lh && !lnode) return E_OUTOFMEMORY;
+            tt::UnwindUndo l_undo(lnode, release_com_node<IHostName>);
+            auto *rnode = tt::ComBoxNode<IHostName>::retain(rh);
+            if (rh && !rnode) { l_undo.end(); if (lnode) lnode->release(); return E_OUTOFMEMORY; }
             l_undo.end();
-            ComBox<IHostName> lbox_owned(lnode);
-            auto *obj = new (std::nothrow) EndpointPairObj(std::move(lbox_owned), ls, std::move(rbox), rs);
-            if (!obj) return E_OUTOFMEMORY;
+            auto *obj = new (std::nothrow) EndpointPairObj(lnode, ls, rnode, rs);
+            if (!obj) { if (lnode) lnode->release(); if (rnode) rnode->release(); return E_OUTOFMEMORY; }
             if (!tt_poke(out, static_cast<IEndpointPair *>(obj))) { obj->Release(); return E_POINTER; }
             return S_OK;
         }
@@ -1935,7 +1855,7 @@ public:
 
 struct status_sink {
     int64_t token;
-    ComBox<INetworkStatusChangedEventHandler> handler;
+    tt::ComBox<INetworkStatusChangedEventHandler> handler;
     long apt;
 };
 
@@ -1958,7 +1878,7 @@ bool status_registered(int64_t token)
 
 void drop_ended_sink(int64_t token)
 {
-    ComBox<INetworkStatusChangedEventHandler> gone;
+    tt::ComBox<INetworkStatusChangedEventHandler> gone;
     {
         tt::ScopedLock l(status_lock);
         auto &v = status_sinks();
@@ -1968,7 +1888,7 @@ void drop_ended_sink(int64_t token)
 }
 
 struct status_delivery {
-    ComBox<INetworkStatusChangedEventHandler> handler;
+    tt::ComBox<INetworkStatusChangedEventHandler> handler;
     int64_t token;
     long apt;
 };
@@ -1981,7 +1901,7 @@ void deliver_status(void *arg)
     if (!live) drop_ended_sink(d->token);
     else if (status_registered(d->token) && d->handler) {
         tt::AppCall app;
-        d->handler->ptr->Invoke(nullptr);
+        d->handler->Invoke(nullptr);
     }
     d_undo.end();
     delete d;
@@ -2204,7 +2124,7 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
             if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
             long apt = tt_com_apartment();
             if (apt > 0) orpc::prepare_apartment();
-            ComBox<INetworkStatusChangedEventHandler> box = retain_com(handler);
+            tt::ComBox<INetworkStatusChangedEventHandler> box = tt::ComBox<INetworkStatusChangedEventHandler>::retain(handler);
             if (!box) return E_OUTOFMEMORY;
             decltype(cookie->value) tok = 0;
             {
@@ -2213,7 +2133,7 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
                 status_sinks().push_back({ tok, std::move(box), apt });
             }
             if (!tt_poke_copy(&cookie->value, &tok, sizeof(tok))) {
-                ComBox<INetworkStatusChangedEventHandler> gone;
+                tt::ComBox<INetworkStatusChangedEventHandler> gone;
                 {
                     tt::ScopedLock l(status_lock);
                     auto &v = status_sinks();
@@ -2228,7 +2148,7 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
         }
         HRESULT WINAPI remove_NetworkStatusChanged(EventRegistrationToken cookie) override
         {
-            ComBox<INetworkStatusChangedEventHandler> gone;
+            tt::ComBox<INetworkStatusChangedEventHandler> gone;
             {
                 tt::ScopedLock l(status_lock);
                 auto &v = status_sinks();
@@ -2413,13 +2333,15 @@ static WINAPI HRESULT tt_CreateEndpointPairFromSockAddrs(const void *local_sa, c
     HSTRING lhs = nullptr, rhs = nullptr;
     if (!ls_u16.empty()) u16_to_hstr(ls_u16, &lhs);
     if (!rs_u16.empty()) u16_to_hstr(rs_u16, &rhs);
-    ComBox<IHostName> lbox = adopt_com(lh), rbox = adopt_com(rh);
+    auto *lnode = tt::ComBoxNode<IHostName>::adopt(lh), *rnode = tt::ComBoxNode<IHostName>::adopt(rh);
     HRESULT hr = S_OK;
-    if ((lh && !lbox) || (rh && !rbox)) {
+    if ((lh && !lnode) || (rh && !rnode)) {
+        if (lnode) lnode->release();
+        if (rnode) rnode->release();
         hr = E_OUTOFMEMORY;
     } else {
-        *out = new (std::nothrow) EndpointPairObj(std::move(lbox), lhs, std::move(rbox), rhs);
-        if (!*out) hr = E_OUTOFMEMORY;
+        *out = new (std::nothrow) EndpointPairObj(lnode, lhs, rnode, rhs);
+        if (!*out) { if (lnode) lnode->release(); if (rnode) rnode->release(); hr = E_OUTOFMEMORY; }
     }
     if (lhs) { auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString"); if (del) del(lhs); }
     if (rhs) { auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString"); if (del) del(rhs); }

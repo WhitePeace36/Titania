@@ -24,6 +24,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/reg_list.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
@@ -192,14 +193,48 @@ LONG open_clsid_key(const GUID &clsid, const char *sub, DWORD access, HKEY *out)
     FN("advapi32", RegOpenKeyExW, LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, HKEY *));
     return RegOpenKeyExW_((HKEY)(ULONG_PTR)0x80000000, (const WCHAR *)k.c_str(), 0, access, out);
 }
-bool key_default(HKEY k, const char *sub, std::u16string *out)
+bool key_default_w(HKEY k, const char16_t *sub, std::u16string *out)
 {
     FN("advapi32", RegGetValueW, LONG (WINAPI *)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
-    WCHAR buf[512]; DWORD n = sizeof buf;
+    const DWORD fl = 0x2 | 0x4 /* RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ */;
+    WCHAR buf[512]; buf[0] = 0; DWORD n = sizeof buf;
+    LONG rc = RegGetValueW_(k, sub ? (const WCHAR *)sub : nullptr, nullptr, fl, nullptr, buf, &n);
+    if (rc == 0) { *out = (const char16_t *)buf; return true; }
+    if (rc != 234 /* ERROR_MORE_DATA */) return false;
+    for (;;) {
+        if (n > (DWORD)(UINT32_MAX - 4u)) return false;
+        size_t chars = (size_t)n / sizeof(WCHAR) + 2u;
+        std::u16string tmp;
+        if (!tt::try_str_reset_resize(tmp, chars)) return false;
+        DWORD cap = (DWORD)(tmp.size() * sizeof(WCHAR));
+        rc = RegGetValueW_(k, sub ? (const WCHAR *)sub : nullptr, nullptr, fl, nullptr, (WCHAR *)tmp.data(), &cap);
+        if (rc == 0) {
+            tmp.resize(tt_wcslen((const WCHAR *)tmp.data()));
+            *out = std::move(tmp);
+            return true;
+        }
+        if (rc != 234 /* ERROR_MORE_DATA */ || cap <= n) return false;
+        n = cap;
+    }
+}
+bool key_default(HKEY k, const char *sub, std::u16string *out)
+{
     std::u16string s = sub ? u16(sub) : std::u16string();
-    if (RegGetValueW_(k, sub ? (const WCHAR *)s.c_str() : nullptr, nullptr, 0x2 | 0x4 /* RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ */, nullptr, buf, &n)) return false;
-    *out = (const char16_t *)buf;
-    return true;
+    return key_default_w(k, sub ? s.c_str() : nullptr, out);
+}
+LONG parse_verb_id(const std::u16string &s)
+{
+    size_t i = 0;
+    while (i < s.size() && (s[i] == u' ' || s[i] == u'\t' || s[i] == u'\r' || s[i] == u'\n' || s[i] == u'\v' || s[i] == u'\f')) i++;
+    bool neg = false;
+    if (i < s.size() && (s[i] == u'-' || s[i] == u'+')) { neg = (s[i] == u'-'); i++; }
+    uint64_t v = 0;
+    while (i < s.size() && s[i] >= u'0' && s[i] <= u'9') {
+        uint64_t d = (uint64_t)(s[i] - u'0');
+        v = v < (uint64_t)INT64_MAX / 10 ? v * 10 + d : (uint64_t)INT64_MAX;
+        i++;
+    }
+    return (LONG)(neg ? -(int64_t)v : (int64_t)v);
 }
 void close_key(HKEY k) { FN("advapi32", RegCloseKey, LONG (WINAPI *)(HKEY)); RegCloseKey_(k); }
 /* oleaut32's StdFont and StdPicture: registered on Windows (without MiscStatus, Verb, TreatAs or AutoConvertTo), built in here */
@@ -261,22 +296,23 @@ public:
     explicit VerbEnum(std::vector<verb> v) : v_(std::move(v)) {}
     static VerbEnum *from_key(HKEY k)
     {
-        FN("advapi32", RegEnumKeyExW, LONG (WINAPI *)(HKEY, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, FILETIME_ *));
+        std::vector<std::u16string> names;
+        if (tt_reg_list_keys(k, names) != 0) names.clear();
         std::vector<verb> v;
-        for (DWORD i = 0; ; i++) {
-            WCHAR name[64]; DWORD nl = 64;
-            if (RegEnumKeyExW_(k, i, name, &nl, nullptr, nullptr, nullptr, nullptr)) break;
-            char an[64]; tt_utf16_to_utf8(name, -1, an, sizeof an);
+        for (std::u16string &name : names) {
+            tt_reg_counted_name(&name);
             std::u16string val;
-            if (!key_default(k, an, &val)) continue;
+            if (!key_default_w(k, name.c_str(), &val)) continue;
             /* "&Edit,0,2": name, menu flags, attributes */
-            verb e = { (LONG)atol(an), u"", 0, 0 };
+            verb e = { parse_verb_id(name), u"", 0, 0 };
             size_t c1 = val.find(u','), c2 = c1 == std::u16string::npos ? c1 : val.find(u',', c1 + 1);
-            e.name = val.substr(0, c1);
             auto num = [&](size_t from) { DWORD n = 0; for (size_t j = from; j < val.size() && val[j] >= '0' && val[j] <= '9'; j++) n = n * 10 + (val[j] - '0'); return n; };
             if (c1 != std::u16string::npos) e.flags = num(c1 + 1);
             if (c2 != std::u16string::npos) e.attribs = num(c2 + 1);
-            v.push_back(e);
+            if (c1 != std::u16string::npos) val.resize(c1);
+            e.name = std::move(val);
+            if (!tt::try_vec_grow(v, v.size() + 1)) return nullptr;
+            v.push_back(std::move(e));
         }
         for (size_t i = 1; i < v.size(); i++) for (size_t j = i; j && v[j].id < v[j - 1].id; j--) std::swap(v[j], v[j - 1]);   /* by verb number */
         return new (std::nothrow) VerbEnum(std::move(v));
