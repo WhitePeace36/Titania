@@ -14,6 +14,7 @@
 #include "util/ascii.h"
 #include "util/code_ptr.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/guid.h"
 #include "util/readdir.h"
 #include "util/str_conv.h"
@@ -123,16 +124,40 @@ std::unordered_map<std::u16string, std::u16string> g_gm_policy_str;
 std::unordered_map<std::u16string, uint64_t> g_gm_policy_u64;
 std::unordered_map<std::u16string, std::u16string> g_gm_gcs_games;
 
+template <typename M>
+static bool gm_map_insert_oom_ok(const M &m)
+{
+    size_t node_sz = sizeof(typename M::value_type) + 2u * sizeof(void *);
+    if (!tt::try_alloc_probe(node_sz)) return false;
+    if (m.size() + 1u >= m.bucket_count()) {
+        size_t bc = m.bucket_count() < 16u ? 16u : m.bucket_count();
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(bc, 3u * sizeof(void *), &rehash_bytes) ||
+            !tt::try_alloc_probe(rehash_bytes))
+            return false;
+    }
+    return true;
+}
+
 WINAPI HRESULT tt_gm_RegisterGamingFullScreenExperienceChangeNotification(void *cb, void *ctx, void **reg)
 {
     if (!reg || !tt_probe_out_ptr(reg)) return E_POINTER;
     if (!cb || !tt_code_callable(cb)) return E_INVALIDARG;
-    tt::ScopedLock lk(g_gm_lock);
-    uintptr_t id = g_gm_next_notif;
-    g_gm_next_notif += 4;
-    if (g_gm_next_notif < 0x474D0001u) g_gm_next_notif = 0x474D0001u;
-    g_gm_notifs[id] = { cb, ctx };
-    *reg = (void *)id;
+    uintptr_t id = 0;
+    {
+        tt::ScopedLock lk(g_gm_lock);
+        if (!gm_map_insert_oom_ok(g_gm_notifs)) return E_OUTOFMEMORY;
+        id = g_gm_next_notif;
+        g_gm_next_notif += 4;
+        if (g_gm_next_notif < 0x474D0001u) g_gm_next_notif = 0x474D0001u;
+        g_gm_notifs[id] = { cb, ctx };
+    }
+    void *out_val = (void *)id;
+    if (!tt_probe_poke_copy(reg, &out_val, sizeof(out_val))) {
+        tt::ScopedLock lk(g_gm_lock);
+        g_gm_notifs.erase(id);
+        return E_POINTER;
+    }
     return S_OK;
 }
 WINAPI HRESULT tt_gm_UnregisterGamingFullScreenExperienceChangeNotification(void *reg)

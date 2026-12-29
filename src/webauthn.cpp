@@ -316,27 +316,72 @@ constexpr size_t assert_opts_size(DWORD v)
 
 /* ---- Helpers: cancellation registry, live allocation tracker, string probing ---- */
 
+struct WaGuidKey {
+    uint64_t lo, hi;
+    bool operator==(const WaGuidKey &o) const { return lo == o.lo && hi == o.hi; }
+};
+struct WaGuidKeyHash {
+    size_t operator()(const WaGuidKey &k) const noexcept
+    {
+        uint64_t h = k.lo ^ (k.hi * 0x9E3779B97F4A7C15ULL + 0x9E3779B9u + (k.lo << 6) + (k.lo >> 2));
+        return (size_t)(h ^ (h >> 32));
+    }
+};
+WaGuidKey make_guid_key(const GUID &g)
+{
+    WaGuidKey k;
+    memcpy(&k.lo, (const BYTE *)&g, 8);
+    memcpy(&k.hi, (const BYTE *)&g + 8, 8);
+    return k;
+}
+
 pthread_mutex_t g_wa_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<GUID> g_cancelled_ids;
+std::unordered_set<WaGuidKey, WaGuidKeyHash> g_cancelled_ids;
 std::unordered_set<void *> g_live_attest;
 std::unordered_set<void *> g_live_assert;
 std::unordered_set<void *> g_live_credlist;
 
+template <typename S>
+bool set_insert_oom_ok(const S &s)
+{
+    if (!tt::try_alloc_probe(sizeof(typename S::value_type) + 2u * sizeof(void *))) return false;
+    if (s.size() + 1u >= s.bucket_count()) {
+        size_t bc = s.bucket_count() < 16u ? 16u : s.bucket_count();
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(bc, 3u * sizeof(void *), &rehash_bytes) || !tt::try_alloc_probe(rehash_bytes))
+            return false;
+    }
+    return true;
+}
+
 bool is_cancelled(const GUID &id)
 {
+    WaGuidKey k = make_guid_key(id);
     tt::ScopedLock l(g_wa_lock);
-    for (const GUID &g : g_cancelled_ids)
-        if (tt_guid_eq(g, id)) return true;
-    return false;
+    return g_cancelled_ids.find(k) != g_cancelled_ids.end();
 }
 
 bool record_cancelled(const GUID &id)
 {
+    WaGuidKey k = make_guid_key(id);
     tt::ScopedLock l(g_wa_lock);
-    for (const GUID &g : g_cancelled_ids)
-        if (tt_guid_eq(g, id)) return true;
-    if (!tt::try_vec_grow(g_cancelled_ids, g_cancelled_ids.size() + 1u)) return false;
-    g_cancelled_ids.push_back(id);
+    if (g_cancelled_ids.find(k) != g_cancelled_ids.end()) return true;
+    if (!set_insert_oom_ok(g_cancelled_ids)) return false;
+    g_cancelled_ids.insert(k);
+    return true;
+}
+
+bool copy_guest_bytes(const BYTE *src, size_t n, std::vector<BYTE> &out, HRESULT *err_out)
+{
+    out.clear();
+    if (!n) return true;
+    if (!tt::try_vec_grow(out, n)) { *err_out = HR_E_OUTOFMEMORY_; return false; }
+    out.resize(n);
+    if (!tt_probe_peek_copy(out.data(), src, n)) {
+        out.clear();
+        *err_out = HR_NOACCESS_;
+        return false;
+    }
     return true;
 }
 
@@ -389,7 +434,10 @@ bool probe_cred_ids(const WA_CREDENTIALS &creds, const WA_CREDENTIAL_LIST *ext_l
             if (!tt_mem_readable(c.pbId, c.cbId)) { *err_out = HR_NOACCESS_; return false; }
             std::u16string ctype;
             if (!probe_wstr(c.pwszCredentialType, 64, ctype, true, err_out, inv_hr)) return false;
-            out_ids.emplace_back(c.pbId, c.pbId + c.cbId);
+            std::vector<BYTE> cid;
+            if (!copy_guest_bytes(c.pbId, c.cbId, cid, err_out)) return false;
+            if (!tt::try_vec_grow(out_ids, out_ids.size() + 1u)) { *err_out = HR_E_OUTOFMEMORY_; return false; }
+            out_ids.push_back(std::move(cid));
         }
     }
     if (ext_list) {
@@ -421,7 +469,10 @@ bool probe_cred_ids(const WA_CREDENTIALS &creds, const WA_CREDENTIAL_LIST *ext_l
                 if (!tt_mem_readable(ex.pbId, ex.cbId)) { *err_out = HR_NOACCESS_; return false; }
                 std::u16string ctype;
                 if (!probe_wstr(ex.pwszCredentialType, 64, ctype, true, err_out, inv_hr)) return false;
-                out_ids.emplace_back(ex.pbId, ex.pbId + ex.cbId);
+                std::vector<BYTE> cid;
+                if (!copy_guest_bytes(ex.pbId, ex.cbId, cid, err_out)) return false;
+                if (!tt::try_vec_grow(out_ids, out_ids.size() + 1u)) { *err_out = HR_E_OUTOFMEMORY_; return false; }
+                out_ids.push_back(std::move(cid));
             }
         }
     }
@@ -1104,12 +1155,14 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
     if (user.cbId == 0 || user.cbId > WA_MAX_USER_ID_LEN || !user.pbId)
         return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_readable(user.pbId, user.cbId)) return HR_NOACCESS_;
-    std::vector<BYTE> user_id(user.pbId, user.pbId + user.cbId);
+    std::vector<BYTE> user_id;
+    if (!copy_guest_bytes(user.pbId, user.cbId, user_id, &err)) return err;
 
     if (cd.cbClientDataJSON == 0 || cd.cbClientDataJSON > WA_MAX_CLIENT_DATA_LEN || !cd.pbClientDataJSON)
         return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_readable(cd.pbClientDataJSON, cd.cbClientDataJSON)) return HR_NOACCESS_;
-    std::vector<BYTE> client_json(cd.pbClientDataJSON, cd.pbClientDataJSON + cd.cbClientDataJSON);
+    std::vector<BYTE> client_json;
+    if (!copy_guest_bytes(cd.pbClientDataJSON, cd.cbClientDataJSON, client_json, &err)) return err;
 
     std::vector<BYTE> client_hash;
     if (!compute_client_hash(client_json, hash_alg, client_hash))
@@ -1306,7 +1359,8 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorGetAssertion(
     if (!tt_mem_readable(cd.pbClientDataJSON, cd.cbClientDataJSON)) return HR_NOACCESS_;
     std::u16string hash_alg;
     if (!probe_wstr(cd.pwszHashAlgId, 32, hash_alg, true, &err, HR_NTE_INVALID_PARAMETER_)) return err;
-    std::vector<BYTE> client_json(cd.pbClientDataJSON, cd.pbClientDataJSON + cd.cbClientDataJSON);
+    std::vector<BYTE> client_json;
+    if (!copy_guest_bytes(cd.pbClientDataJSON, cd.cbClientDataJSON, client_json, &err)) return err;
     std::vector<BYTE> client_hash;
     if (!compute_client_hash(client_json, hash_alg, client_hash)) return HR_NTE_INVALID_PARAMETER_;
 
@@ -1647,7 +1701,9 @@ static WINAPI HRESULT tt_WebAuthNDeletePlatformCredential(DWORD cbCredentialId, 
     if (cbCredentialId == 0 || cbCredentialId > WA_MAX_CRED_ID_LEN || !pbCredentialId)
         return HR_E_INVALIDARG_;
     if (!tt_mem_readable(pbCredentialId, cbCredentialId)) return HR_NOACCESS_;
-    std::vector<BYTE> target(pbCredentialId, pbCredentialId + cbCredentialId);
+    HRESULT err = HR_OK_;
+    std::vector<BYTE> target;
+    if (!copy_guest_bytes(pbCredentialId, cbCredentialId, target, &err)) return err;
 
     if (!platform_auth_enabled()) return HR_NTE_NOT_FOUND_;
 

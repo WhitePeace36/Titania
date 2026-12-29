@@ -1311,15 +1311,24 @@ public:
         if (!id) return E_POINTER;
         std::u16string sid;
         if (!tt_read_guest_wstr(id, sid)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        for (auto *r : rels_) {
-            if (r->id() == sid) {
-                r->retain();
-                *relationship = r;
-                return S_OK;
+        OpcRelationshipObj *found = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (auto *r : rels_) {
+                if (r->id() == sid) {
+                    r->retain();
+                    found = r;
+                    break;
+                }
             }
         }
-        return OPC_E_NO_SUCH_RELATIONSHIP_;
+        if (!found) return OPC_E_NO_SUCH_RELATIONSHIP_;
+        IOpcRelationship *out_ptr = found;
+        if (!tt_probe_poke_copy(relationship, &out_ptr, sizeof(out_ptr))) {
+            found->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI CreateRelationship(const WCHAR *id, const WCHAR *type, IUri *target_uri,
@@ -1716,15 +1725,24 @@ public:
         if (!name) return E_POINTER;
         std::u16string key;
         if (!uri_lower(name, key)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        for (auto *p : parts_) {
-            if (p->name_lower() == key) {
-                p->retain();
-                *part = p;
-                return S_OK;
+        OpcPartObj *found = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (auto *p : parts_) {
+                if (p->name_lower() == key) {
+                    p->retain();
+                    found = p;
+                    break;
+                }
             }
         }
-        return OPC_E_NO_SUCH_PART_;
+        if (!found) return OPC_E_NO_SUCH_PART_;
+        IOpcPart *out_ptr = found;
+        if (!tt_probe_poke_copy(part, &out_ptr, sizeof(out_ptr))) {
+            found->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI CreatePart(IOpcPartUri *name, const WCHAR *content_type, int32_t compression_options,
@@ -3029,11 +3047,16 @@ class OpcSigningOptionsObj final : public tt::Com<OpcSigningOptionsObj, IOpcSign
 
     static HRESULT dup_u16_out(const std::u16string &s, WCHAR **out)
     {
-        WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc((s.size() + 1) * sizeof(WCHAR));
+        size_t bytes = 0;
+        if (!tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &bytes)) return E_OUTOFMEMORY;
+        WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);
         if (!p) return E_OUTOFMEMORY;
         if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
         p[s.size()] = 0;
-        *out = p;
+        if (!tt_probe_poke_copy(out, &p, sizeof(p))) {
+            tt_CoTaskMemFree(p);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -3049,8 +3072,13 @@ public:
     HRESULT WINAPI GetSignatureId(WCHAR **out) override
     {
         if (!probe_out(out)) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        return dup_u16_out(sig_id_, out);
+        std::u16string copy;
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_str_reserve(copy, sig_id_.size())) return E_OUTOFMEMORY;
+            copy.assign(sig_id_);
+        }
+        return dup_u16_out(copy, out);
     }
     HRESULT WINAPI SetSignatureId(const WCHAR *s) override
     {
@@ -3063,8 +3091,13 @@ public:
     HRESULT WINAPI GetSignatureMethod(WCHAR **out) override
     {
         if (!probe_out(out)) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        return dup_u16_out(sig_method_, out);
+        std::u16string copy;
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_str_reserve(copy, sig_method_.size())) return E_OUTOFMEMORY;
+            copy.assign(sig_method_);
+        }
+        return dup_u16_out(copy, out);
     }
     HRESULT WINAPI SetSignatureMethod(const WCHAR *s) override
     {
@@ -3077,8 +3110,13 @@ public:
     HRESULT WINAPI GetDefaultDigestMethod(WCHAR **out) override
     {
         if (!probe_out(out)) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        return dup_u16_out(digest_method_, out);
+        std::u16string copy;
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_str_reserve(copy, digest_method_.size())) return E_OUTOFMEMORY;
+            copy.assign(digest_method_);
+        }
+        return dup_u16_out(copy, out);
     }
     HRESULT WINAPI SetDefaultDigestMethod(const WCHAR *s) override
     {
@@ -3091,9 +3129,12 @@ public:
     HRESULT WINAPI GetCertificateEmbeddingOption(DWORD *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *out = cert_embed_;
-        return S_OK;
+        DWORD v;
+        {
+            tt::ScopedLock l(lock_);
+            v = cert_embed_;
+        }
+        return tt_probe_poke_copy(out, &v, sizeof v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetCertificateEmbeddingOption(DWORD v) override
     {
@@ -3104,9 +3145,12 @@ public:
     HRESULT WINAPI GetTimeFormat(DWORD *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *out = time_fmt_;
-        return S_OK;
+        DWORD v;
+        {
+            tt::ScopedLock l(lock_);
+            v = time_fmt_;
+        }
+        return tt_probe_poke_copy(out, &v, sizeof v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetTimeFormat(DWORD v) override
     {

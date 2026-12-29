@@ -20903,3 +20903,15 @@ src/crypto_cng.inc                       ^test_h33_p1_io_crypto_pw_1440\b
 src/crypto_cng_sym.inc                   ^test_h33_p1_io_crypto_pw_1440\b
 src/crypto_cng_props.inc                 ^test_h33_p1_io_crypto_pw_1440\b
 tests/test_h33_p1_io_crypto_pw_1440.c    ^test_h33_p1_io_crypto_pw_1440\b
+
+# test_h33_p1_av_lock_aba_1440: Bug Hunt 33 P1 Wave 5 (AV/TOCTOU/ScopedLock/ABA/OOM/Scaling)
+src/d3dcompiler_link.cpp              ^test_h33_p1_av_lock_aba_1440\b
+src/gdiplus_draw.cpp                  ^test_h33_p1_av_lock_aba_1440\b
+src/opcservices.cpp                   ^test_h33_p1_av_lock_aba_1440\b
+src/media_mv2_dlls.cpp                ^test_h33_p1_av_lock_aba_1440\b
+src/mlang.cpp                         ^test_h33_p1_av_lock_aba_1440\b
+src/snmp_net_ext.cpp                  ^test_h33_p1_av_lock_aba_1440\b
+src/wpcap.cpp                         ^test_h33_p1_av_lock_aba_1440\b
+src/gdi_opm_icm_dpi.cpp               ^test_h33_p1_av_lock_aba_1440\b
+src/webauthn.cpp                      ^test_h33_p1_av_lock_aba_1440\b
+tests/test_h33_p1_av_lock_aba_1440.c  ^test_h33_p1_av_lock_aba_1440\b

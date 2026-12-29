@@ -2862,23 +2862,35 @@ public:
     HRESULT WINAPI Write(const BYTE *pBuffer, DWORD dwBytesToWrite, DWORD *pdwNumberOfBytesWritten) override
     {
         if (!pdwNumberOfBytesWritten || !tt_mem_writable(pdwNumberOfBytesWritten, sizeof(DWORD))) return HR_E_POINTER_;
-        *pdwNumberOfBytesWritten = 0;
+        DWORD zero = 0;
+        if (!tt_probe_poke_copy(pdwNumberOfBytesWritten, &zero, sizeof(zero))) return HR_E_POINTER_;
         if (dwBytesToWrite && (!pBuffer || !tt_mem_readable(pBuffer, dwBytesToWrite))) return HR_E_INVALIDARG_;
         std::vector<BYTE> copy;
         if (dwBytesToWrite) {
             if (!tt::try_vec_grow(copy, dwBytesToWrite)) return HR_E_OUTOFMEM_;
             copy.resize(dwBytesToWrite);
-            memcpy(copy.data(), pBuffer, dwBytesToWrite);
+            if (!tt_probe_peek_copy(copy.data(), pBuffer, dwBytesToWrite)) return HR_E_INVALIDARG_;
         }
-        tt::ScopedLock lk(mu_);
-        if (closed_ || aborted_) return HR_E_FAIL_;
-        if (!copy.empty()) {
-            size_t new_sz = 0;
-            if (!tt::checked_add(data_.size(), copy.size(), &new_sz) || !tt::try_vec_grow(data_, new_sz))
-                return HR_E_OUTOFMEM_;
-            data_.insert(data_.end(), copy.begin(), copy.end());
+        size_t old_sz = 0;
+        {
+            tt::ScopedLock lk(mu_);
+            if (closed_ || aborted_) return HR_E_FAIL_;
+            old_sz = data_.size();
+            if (!copy.empty()) {
+                size_t new_sz = 0;
+                if (!tt::checked_add(data_.size(), copy.size(), &new_sz) || !tt::try_vec_grow(data_, new_sz))
+                    return HR_E_OUTOFMEM_;
+                data_.insert(data_.end(), copy.begin(), copy.end());
+            }
         }
-        *pdwNumberOfBytesWritten = dwBytesToWrite;
+        if (!tt_probe_poke_copy(pdwNumberOfBytesWritten, &dwBytesToWrite, sizeof(dwBytesToWrite))) {
+            if (!copy.empty()) {
+                tt::ScopedLock lk(mu_);
+                if (!aborted_ && data_.size() == old_sz + copy.size())
+                    data_.resize(old_sz);
+            }
+            return HR_E_POINTER_;
+        }
         return HR_OK_;
     }
     HRESULT WINAPI Close() override { tt::ScopedLock lk(mu_); closed_ = true; return HR_OK_; }

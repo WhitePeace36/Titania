@@ -1609,9 +1609,12 @@ public:
     HRESULT WINAPI GetLength(LONG *plLen) override
     {
         if (!plLen || !tt_mem_writable(plLen, sizeof *plLen)) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        *plLen = (LONG)str_.size();
-        return S_OK;
+        LONG len = 0;
+        {
+            tt::ScopedLock l(lock_);
+            len = (LONG)str_.size();
+        }
+        return tt_probe_poke_copy(plLen, &len, sizeof len) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetWStr(LONG, LONG, const WCHAR *, LONG, LONG *pcchActual, LONG *plActualLen) override
     {

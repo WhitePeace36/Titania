@@ -832,15 +832,16 @@ static void *create_guest_fp_from_dupfd(int dupfd, const char *mode, bool write_
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) { ::close(dupfd); return nullptr; }
     o->u.file.fd = dupfd;
+    tt::Ref hold(tt_object_try_ref(o) ? o : nullptr);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return nullptr; }
     static void *s_open_osf = nullptr, *s_fdopen = nullptr, *s_close = nullptr;
     auto fn_osf = (int (CDECL *)(intptr_t, int))tt_cached_builtin(&s_open_osf, "msvcrt", "_open_osfhandle");
     auto fn_fdo = (void *(CDECL *)(int, const char *))tt_cached_builtin(&s_fdopen, "msvcrt", "_fdopen");
     auto fn_cls = (int (CDECL *)(int))tt_cached_builtin(&s_close, "msvcrt", "_close");
-    if (!fn_osf || !fn_fdo) { tt_handle_close(h); return nullptr; }
+    if (!fn_osf || !fn_fdo) { tt_handle_close_if(h, hold.get()); return nullptr; }
     int crt_fd = fn_osf((intptr_t)h, (write_mode ? 1 : 0) | 0x8000 /* O_BINARY */);
-    if (crt_fd < 0) { tt_handle_close(h); return nullptr; }
+    if (crt_fd < 0) { tt_handle_close_if(h, hold.get()); return nullptr; }
     void *gfp = fn_fdo(crt_fd, mode);
     if (!gfp) { if (fn_cls) fn_cls(crt_fd); return nullptr; }
     return gfp;

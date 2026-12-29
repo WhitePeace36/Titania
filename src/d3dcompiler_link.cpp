@@ -2625,12 +2625,12 @@ void patch_rdef_bindings(std::vector<unsigned char> &rdef_buf, const SlotBinding
     }
 }
 
-HRESULT patch_dxbc_bindings(const void *src_bytes, size_t src_len, const SlotBindings &mi, ID3DBlob_ **shader, ID3DBlob_ **messages)
+HRESULT patch_dxbc_bindings(const void *src_bytes, size_t src_len, const SlotBindings &mi, ID3DBlob_ **shader, ID3DBlob_ **host_messages)
 {
     auto set_msg = [&](const char *s, size_t n) {
-        if (!messages) return;
-        if (*messages) { (*messages)->Release(); *messages = nullptr; }
-        new_blob(s, n, messages);
+        if (!host_messages) return;
+        if (*host_messages) { (*host_messages)->Release(); *host_messages = nullptr; }
+        new_blob(s, n, host_messages);
     };
     std::vector<dxbc_chunk> cs;
     if (!parse_dxbc(src_bytes, src_len, cs)) {
@@ -2711,12 +2711,12 @@ static bool sm4_skip_operand(const uint32_t *dw, uint32_t &p, uint32_t end, int 
 }
 
 static bool patch_dxbc_clip_planes(const std::vector<dxbc_chunk> &cs, const std::vector<LinkClipPlane> &cps,
-                                   ID3DBlob_ **out_blob, ID3DBlob_ **messages)
+                                   ID3DBlob_ **out_blob, ID3DBlob_ **host_messages)
 {
     auto fail_msg = [&](const char *s) -> bool {
-        if (messages) {
-            if (*messages) { (*messages)->Release(); *messages = nullptr; }
-            new_blob(s, strlen(s) + 1, messages);
+        if (host_messages) {
+            if (*host_messages) { (*host_messages)->Release(); *host_messages = nullptr; }
+            new_blob(s, strlen(s) + 1, host_messages);
         }
         return false;
     };
@@ -3366,14 +3366,8 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
     HRESULT WINAPI Link(ID3D11ModuleInstance_ *entry_inst, const char *entry_name, const char *target_name,
                         UINT flags, ID3DBlob_ **shader, ID3DBlob_ **messages) override
     {
-        if (shader) {
-            if (!tt_mem_writable(shader, sizeof(*shader))) return E_INVALIDARG;
-            *shader = nullptr;
-        }
-        if (messages) {
-            if (!tt_mem_writable(messages, sizeof(*messages))) return E_INVALIDARG;
-            *messages = nullptr;
-        }
+        if (shader && !tt_probe_out_ptr((void **)shader)) return E_INVALIDARG;
+        if (messages && !tt_probe_out_ptr((void **)messages)) return E_INVALIDARG;
         GuestCStr entry_copy, target_copy;
         if (!entry_inst || !shader ||
             !entry_name || !read_guest_cstr_buf(entry_name, entry_copy) || entry_copy.empty() ||
@@ -3382,17 +3376,44 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
         entry_name = entry_copy.c_str();
         target_name = target_copy.c_str();
 
+        ID3DBlob_ *loc_shader = nullptr;
+        ID3DBlob_ *loc_msg = nullptr;
+        auto set_msg = [&](const char *s, size_t n) {
+            if (!messages) return;
+            if (loc_msg) { loc_msg->Release(); loc_msg = nullptr; }
+            new_blob(s, n, &loc_msg);
+        };
+        auto finish = [&](HRESULT hr) -> HRESULT {
+            if (hr != S_OK && loc_shader) { loc_shader->Release(); loc_shader = nullptr; }
+            if (loc_shader && !tt_probe_poke_copy(shader, &loc_shader, sizeof(loc_shader))) {
+                loc_shader->Release();
+                if (loc_msg) loc_msg->Release();
+                return E_INVALIDARG;
+            }
+            if (messages && loc_msg && !tt_probe_poke_copy(messages, &loc_msg, sizeof(loc_msg))) {
+                loc_msg->Release();
+                if (loc_shader) {
+                    ID3DBlob_ *z = nullptr;
+                    tt_probe_poke_copy(shader, &z, sizeof(z));
+                    loc_shader->Release();
+                }
+                return E_INVALIDARG;
+            }
+            return hr;
+        };
+
         int want_stage = target_shader_stage(target_name);
         if (want_stage < 0) {
             std::string err = std::string("error: unsupported target profile '") + target_name + "'\n";
-            if (messages) new_blob(err.c_str(), err.size() + 1, messages);
-            return E_INVALIDARG;
+            set_msg(err.c_str(), err.size() + 1);
+            return finish(E_INVALIDARG);
         }
 
         auto mi = ModuleInstance::acquire(entry_inst);
         if (!mi) {
-            if (messages) { const char *e = "error: unrecognized ID3D11ModuleInstance\n"; new_blob(e, strlen(e) + 1, messages); }
-            return E_INVALIDARG;
+            const char *e = "error: unrecognized ID3D11ModuleInstance\n";
+            set_msg(e, strlen(e) + 1);
+            return finish(E_INVALIDARG);
         }
 
         std::vector<LinkClipPlane> cps;
@@ -3427,25 +3448,23 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
                     }
                     if (!matched_fn || !matched_lib) {
                         std::string err = "error: unresolved external function '" + mangled + "' (not registered via UseLibrary)\n";
-                        if (messages) new_blob(err.c_str(), err.size() + 1, messages);
-                        return E_FAIL;
+                        set_msg(err.c_str(), err.size() + 1);
+                        return finish(E_FAIL);
                     }
                     std::string terr;
                     SlotBindings lbinds = matched_lib->snapshot_bindings();
                     if (!translate_shex_to_hlsl_func(mangled, call, matched_fn, lbinds, slot_max_entry, ext_funcs_hlsl, terr)) {
-                        if (messages && !terr.empty()) new_blob(terr.c_str(), terr.size() + 1, messages);
-                        return E_FAIL;
+                        if (!terr.empty()) set_msg(terr.c_str(), terr.size() + 1);
+                        return finish(E_FAIL);
                     }
                 }
             }
             std::string clip_cbs, clip_fields, clip_stmts;
             if (!cps.empty()) {
                 if (want_stage != 1 /* VS */ || !mi->flg_has_out || mi->flg_pos_field.empty()) {
-                    if (messages) {
-                        const char *e = "error: AddClipPlaneFromCBuffer requires a vertex shader with an SV_Position output\n";
-                        new_blob(e, strlen(e) + 1, messages);
-                    }
-                    return E_FAIL;
+                    const char *e = "error: AddClipPlaneFromCBuffer requires a vertex shader with an SV_Position output\n";
+                    set_msg(e, strlen(e) + 1);
+                    return finish(E_FAIL);
                 }
                 for (const auto &cp : cps) {
                     auto it = slot_max_entry.find(cp.slot);
@@ -3481,49 +3500,74 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
                 clip_cbs += cb_line;
             }
 
-            /* Substitute placeholders and compile via vkd3d HLSL compiler */
-            std::string hlsl = mi->flg_hlsl_body;
-            auto replace_all = [&](const std::string &ph, const std::string &val) {
+            /* Substitute placeholders in single O(N) passes and compile via vkd3d HLSL compiler */
+            std::string hlsl;
+            if (!tt::try_str_reserve(hlsl, mi->flg_hlsl_body.size())) return finish(E_OUTOFMEMORY);
+            hlsl.assign(mi->flg_hlsl_body);
+            auto replace_all = [&](const std::string &ph, const std::string &val) -> bool {
+                if (ph.empty()) return true;
                 size_t p = hlsl.find(ph);
+                if (p == std::string::npos) return true;
+                std::string out;
+                if (!tt::try_str_reserve(out, hlsl.size())) return false;
+                size_t cur = 0;
                 while (p != std::string::npos) {
-                    hlsl.replace(p, ph.size(), val);
-                    p = hlsl.find(ph, p + val.size());
+                    size_t seg = p - cur, need = 0;
+                    if (!tt::checked_add(out.size(), seg, &need) ||
+                        !tt::checked_add(need, val.size(), &need) ||
+                        !tt::try_str_reserve(out, need))
+                        return false;
+                    out.append(hlsl, cur, seg);
+                    out.append(val);
+                    cur = p + ph.size();
+                    p = hlsl.find(ph, cur);
                 }
+                size_t tail = hlsl.size() - cur, need = 0;
+                if (!tt::checked_add(out.size(), tail, &need) || !tt::try_str_reserve(out, need))
+                    return false;
+                out.append(hlsl, cur, tail);
+                hlsl.swap(out);
+                return true;
             };
-            replace_all("%ENTRY%", entry_name);
-            replace_all("/*%CLIP_CBUFFERS%*/\n", clip_cbs);
-            replace_all("/*%EXT_FUNCS%*/\n", ext_funcs_hlsl);
-            replace_all("/*%CLIP_OUT_FIELDS%*/\n", clip_fields);
-            replace_all("/*%CLIP_STMTS%*/\n", clip_stmts);
+            if (!replace_all("%ENTRY%", entry_name) ||
+                !replace_all("/*%CLIP_CBUFFERS%*/\n", clip_cbs) ||
+                !replace_all("/*%EXT_FUNCS%*/\n", ext_funcs_hlsl) ||
+                !replace_all("/*%CLIP_OUT_FIELDS%*/\n", clip_fields) ||
+                !replace_all("/*%CLIP_STMTS%*/\n", clip_stmts))
+                return finish(E_OUTOFMEMORY);
 
             ID3DBlob_ *compiled = nullptr;
             HRESULT hr = compile_hlsl47(hlsl.data(), hlsl.size(), "flg.hlsl", nullptr, nullptr, entry_name, target_name,
-                                        flags, has_rebinds ? &compiled : shader, messages);
-            if (hr == (HRESULT)0x8007007E && messages && !*messages) {
+                                        flags, has_rebinds ? &compiled : &loc_shader, messages ? &loc_msg : nullptr);
+            if (hr == (HRESULT)0x8007007E && messages && !loc_msg) {
                 const char *e = "error: vkd3d shader compiler unavailable for linking FLG module\n";
-                new_blob(e, strlen(e) + 1, messages);
+                set_msg(e, strlen(e) + 1);
             }
-            if (hr != S_OK || !has_rebinds) return hr;
-            hr = patch_dxbc_bindings(compiled->GetBufferPointer(), compiled->GetBufferSize(), binds, shader, messages);
+            if (hr != S_OK || !has_rebinds) {
+                if (compiled) compiled->Release();
+                return finish(hr);
+            }
+            hr = patch_dxbc_bindings(compiled->GetBufferPointer(), compiled->GetBufferSize(), binds, &loc_shader,
+                                     messages ? &loc_msg : nullptr);
             compiled->Release();
-            return hr;
+            return finish(hr);
         }
 
         if (!cps.empty() && want_stage != 1 /* VS */) {
-            if (messages) {
-                const char *e = "error: AddClipPlaneFromCBuffer is only supported for vertex shaders\n";
-                new_blob(e, strlen(e) + 1, messages);
-            }
-            return E_NOTIMPL;
+            const char *e = "error: AddClipPlaneFromCBuffer is only supported for vertex shaders\n";
+            set_msg(e, strlen(e) + 1);
+            return finish(E_NOTIMPL);
         }
 
         if (!mi->mod || mi->mod->dxbc.size() == 0) {
-            if (messages) { const char *e = "error: empty module\n"; new_blob(e, strlen(e) + 1, messages); }
-            return E_FAIL;
+            const char *e = "error: empty module\n";
+            set_msg(e, strlen(e) + 1);
+            return finish(E_FAIL);
         }
         if (!mi->mod->is_library) {
-            if (messages) { const char *e = "error: entry module must be a shader library\n"; new_blob(e, strlen(e) + 1, messages); }
-            return E_FAIL;
+            const char *e = "error: entry module must be a shader library\n";
+            set_msg(e, strlen(e) + 1);
+            return finish(E_FAIL);
         }
 
         /* Select the matching LIBF function from the library module */
@@ -3533,16 +3577,17 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
         }
         if (!found || found->dxbc_bytes.size() == 0) {
             std::string err = std::string("error: entry point '") + entry_name + "' not found in library module\n";
-            if (messages) new_blob(err.c_str(), err.size() + 1, messages);
-            return E_FAIL;
+            set_msg(err.c_str(), err.size() + 1);
+            return finish(E_FAIL);
         }
         const unsigned char *src_bytes = (const unsigned char *)found->dxbc_bytes.data();
         size_t src_len = found->dxbc_bytes.size();
 
         std::vector<dxbc_chunk> cs;
         if (!parse_dxbc(src_bytes, src_len, cs)) {
-            if (messages) { const char *e = "error: invalid DXBC in module\n"; new_blob(e, strlen(e) + 1, messages); }
-            return E_FAIL;
+            const char *e = "error: invalid DXBC in module\n";
+            set_msg(e, strlen(e) + 1);
+            return finish(E_FAIL);
         }
 
         /* Verify shader stage compatibility when SHDR/SHEX is present */
@@ -3551,8 +3596,8 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
                 int sh_stage = (int)((rd32(c.data) >> 16) & 0xFFFFu);
                 if (sh_stage <= 5 && sh_stage != want_stage) {
                     std::string err = std::string("error: module shader stage does not match target '") + target_name + "'\n";
-                    if (messages) new_blob(err.c_str(), err.size() + 1, messages);
-                    return E_FAIL;
+                    set_msg(err.c_str(), err.size() + 1);
+                    return finish(E_FAIL);
                 }
             }
         }
@@ -3560,21 +3605,24 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
         if (!cps.empty()) {
             if (has_rebinds) {
                 ID3DBlob_ *rebound = nullptr;
-                HRESULT hr = patch_dxbc_bindings(src_bytes, src_len, binds, &rebound, messages);
-                if (hr != S_OK || !rebound) return hr;
+                HRESULT hr = patch_dxbc_bindings(src_bytes, src_len, binds, &rebound, messages ? &loc_msg : nullptr);
+                if (hr != S_OK || !rebound) {
+                    if (rebound) rebound->Release();
+                    return finish(hr);
+                }
                 std::vector<dxbc_chunk> cs2;
                 bool ok = parse_dxbc((const unsigned char *)rebound->GetBufferPointer(), rebound->GetBufferSize(), cs2) &&
-                          patch_dxbc_clip_planes(cs2, cps, shader, messages);
+                          patch_dxbc_clip_planes(cs2, cps, &loc_shader, messages ? &loc_msg : nullptr);
                 rebound->Release();
-                return ok ? S_OK : E_FAIL;
+                return finish(ok ? S_OK : E_FAIL);
             }
-            return patch_dxbc_clip_planes(cs, cps, shader, messages) ? S_OK : E_FAIL;
+            return finish(patch_dxbc_clip_planes(cs, cps, &loc_shader, messages ? &loc_msg : nullptr) ? S_OK : E_FAIL);
         }
 
-        if (!has_rebinds) return new_blob(src_bytes, src_len, shader);
+        if (!has_rebinds) return finish(new_blob(src_bytes, src_len, &loc_shader));
 
         /* Rebuild DXBC with patched RDEF and SHDR/SHEX chunks and freshly computed MD5 checksum */
-        return patch_dxbc_bindings(src_bytes, src_len, binds, shader, messages);
+        return finish(patch_dxbc_bindings(src_bytes, src_len, binds, &loc_shader, messages ? &loc_msg : nullptr));
     }
 };
 

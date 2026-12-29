@@ -1478,11 +1478,25 @@ static WINAPI GpStatus tt_GdipGetImageGraphicsContext(GpImage *img, GpGraphics *
 static WINAPI GpStatus tt_GdipCreateBitmapFromGraphics(INT w, INT h, GpGraphics *g, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!g || !out || w <= 0 || h <= 0) return InvalidParameter; GP_LOCK(g);
-    *out = nullptr;
-    GpStatus st = gp_bitmap_new((UINT)w, (UINT)h, PF_32bppPARGB, out);
-    if (st == Ok) { (*out)->dpix = g->dpix; (*out)->dpiy = g->dpiy; }
-    return st;
+    if (!g || !out || w <= 0 || h <= 0 || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    REAL dpix = 96, dpiy = 96;
+    {
+        GP_LOCK(g);
+        dpix = g->dpix;
+        dpiy = g->dpiy;
+    }
+    GpBitmap *z = nullptr;
+    if (!tt_probe_poke_copy(out, &z, sizeof(z))) return InvalidParameter;
+    GpBitmap *b = nullptr;
+    GpStatus st = gp_bitmap_new((UINT)w, (UINT)h, PF_32bppPARGB, &b);
+    if (st != Ok) return st;
+    b->dpix = dpix;
+    b->dpiy = dpiy;
+    if (!tt_probe_poke_copy(out, &b, sizeof(b))) {
+        delete b;
+        return InvalidParameter;
+    }
+    return Ok;
 }
 static WINAPI GpStatus tt_GdipDeleteGraphics(GpGraphics *g)
 {

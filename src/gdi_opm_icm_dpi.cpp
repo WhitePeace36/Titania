@@ -309,7 +309,7 @@ std::u16string monitor_description_u16(int mon_idx)
 }
 
 /* ---- Helper: allocate a TT_PHYS_MON_KIND handle for monitor index ---- */
-HANDLE alloc_phys_mon_handle(int mon_idx)
+HANDLE alloc_phys_mon_handle(int mon_idx, tt::Ref *hold_out = nullptr)
 {
     auto *d = new (std::nothrow) phys_mon_data();
     if (!d) return nullptr;
@@ -320,8 +320,10 @@ HANDLE alloc_phys_mon_handle(int mon_idx)
     o->u.custom.kind = TT_PHYS_MON_KIND_;
     o->u.custom.data = d;
     o->u.custom.destroy = destroy_phys_mon;
+    tt::Ref hold(hold_out && tt_object_try_ref(o) ? o : nullptr);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return nullptr; }
+    if (hold_out) *hold_out = std::move(hold);
     return h;
 }
 
@@ -1158,13 +1160,14 @@ static WINAPI NTSTATUS tt_GetPhysicalMonitors(const UNICODE_STRING *pstrDeviceNa
     }
     if (!tt_probe_write_range(phPhysicalMonitorArray, arr_bytes, &pst)) return pst;
 
-    HANDLE h = alloc_phys_mon_handle(mon);
+    tt::Ref hold;
+    HANDLE h = alloc_phys_mon_handle(mon, &hold);
     if (!h) return ST_NO_MEMORY_;
 
     DWORD one = 1;
     if (!tt_poke_copy(phPhysicalMonitorArray, &h, sizeof h) ||
         !tt_poke_copy(pdwNumPhysicalMonitorHandlesInArray, &one, sizeof one)) {
-        tt_handle_close(h);
+        tt_handle_close_if(h, hold.get());
         return ST_ACCESS_VIOLATION_;
     }
     return ST_SUCCESS_;
@@ -1239,10 +1242,11 @@ static WINAPI NTSTATUS tt_GetPhysicalMonitorFromTargetInternal(const LUID_GDI_ *
     if (mon_cnt <= 0 || dwTargetId >= (DWORD)mon_cnt) {
         return ST_GRAPHICS_MONITOR_NOT_CONNECTED_;
     }
-    HANDLE h = alloc_phys_mon_handle((int)dwTargetId);
+    tt::Ref hold;
+    HANDLE h = alloc_phys_mon_handle((int)dwTargetId, &hold);
     if (!h) return ST_NO_MEMORY_;
     if (!tt_poke_copy(phPhysicalMonitor, &h, sizeof h)) {
-        tt_handle_close(h);
+        tt_handle_close_if(h, hold.get());
         return ST_ACCESS_VIOLATION_;
     }
     return ST_SUCCESS_;
