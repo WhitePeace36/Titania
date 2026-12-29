@@ -6,7 +6,7 @@ test_pads_1440.exe creates DIR/goN, N = 1, 2, ..., for each step below; DIR/go0 
 import fcntl, os, select, struct, sys, time
 
 EV_FMT = "iiHHi" if os.environ.get("FAKE_PAD_32") else "llHHi"
-WORD = 32 if os.environ.get("FAKE_PAD_32") else 64   # sysfs prints capabilities in words of the reading program's long
+WORD = 64 if ("64" in os.uname().machine or os.uname().machine == "s390x") else 32   # sysfs prints capabilities in words of the kernel's BITS_PER_LONG
 root = sys.argv[1]
 d = os.path.join(root, "input")
 SYN, KEY, ABS = 0, 1, 3

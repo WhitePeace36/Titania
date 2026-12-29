@@ -990,8 +990,33 @@ static void fake_global(void *d, struct wl_registry *r, uint32_t name, const cha
 }
 static void fake_global_remove(void *d, struct wl_registry *r, uint32_t name) { (void)d; (void)r; (void)name; }
 static const struct wl_registry_listener fake_registry_listener = { fake_global, fake_global_remove };
+static void compute_placement(struct tt_wl_window *ww);
 bool tt_wl_test_fake_pointer(int op, double x, double y)
 {
+    if (op >= 40000 && op < 50000) {
+        /* Headless test hook (TITANIA_TEST_HOOKS=1): H40-WSI-03 compute_placement() verification. */
+        int mode = (op - 40000) >> 10;
+        uint32_t s120 = (uint32_t)((op - 40000) & 0x3FF);
+        int ix = (int)x, iy = (int)y;
+        struct tt_wl_window tmp = {};
+        tmp.app_w = (ix >> 16) & 0x7FFF;
+        tmp.app_h = ix & 0xFFFF;
+        tmp.surf_w = (iy >> 16) & 0x7FFF;
+        tmp.surf_h = iy & 0xFFFF;
+        tmp.scale120 = s120;
+        tmp.scale = s120 / 120.0;
+        tmp.cfg_fullscreen = (mode != 2);
+        if (mode == 2) tmp.content_y = 24;
+        tt_wl_lock();
+        compute_placement(&tmp);
+        bool bars = fullscreen_bars(&tmp);
+        tt_wl_unlock();
+        if (mode == 0) return tmp.vk_x == 0 && tmp.vk_y == 0 && tmp.vk_w == tmp.surf_w && tmp.vk_h == tmp.surf_h && !bars;
+        if (mode == 1) return (tmp.vk_w < tmp.surf_w || tmp.vk_h < tmp.surf_h) && bars &&
+                              tmp.vk_x == (tmp.surf_w - tmp.vk_w) / 2 && tmp.vk_y == (tmp.surf_h - tmp.vk_h) / 2;
+        if (mode == 2) return tmp.vk_x == 0 && tmp.vk_y > 0 && tmp.vk_w == tmp.surf_w && tmp.vk_y + tmp.vk_h == tmp.surf_h;
+        return false;
+    }
     if (!tt_wl_available()) return false;
     tt_wl_lock();
     if (!fake.tried) {
@@ -1525,7 +1550,14 @@ static void compute_placement(struct tt_wl_window *ww)
         __atomic_store_n(&scaling_mode, sm, __ATOMIC_RELEASE);
     }
     int fit_x = 0, fit_y = 0, fit_w = ww->surf_w, fit_h = ww->surf_h;
-    if (sm != 2) {
+    double ds = dpi_scale_locked(ww);
+    /* Native physical resolution on a fractional-scaled output: logical axes can round
+     * in opposite directions (+/-1 px), so map 1:1 to surf_w x surf_h to keep crisp pixels
+     * and Wayland direct scanout instead of shrinking by 1-2 logical px. */
+    bool native_scaled = ds > 1.0 &&
+        abs(std::max(1, (int)lround(ww->app_w / ds)) - ww->surf_w) <= 1 &&
+        abs(std::max(1, (int)lround(ww->app_h / ds)) - ww->surf_h) <= 1;
+    if (sm != 2 && !native_scaled) {
         /* aspect-preserving fit (the default GPU-scaling mode on Windows drivers) */
         double sx = (double)ww->surf_w / ww->app_w, sy = (double)ww->surf_h / ww->app_h, s = sx < sy ? sx : sy;
         if (sm == 3 && s >= 1.0) s = floor(s);
@@ -2564,7 +2596,7 @@ static void fscale_out_set_locked(struct tt_wl_window *ww, struct wl_output *out
         }
         fscale_outs.resize(w);
     }
-    if (tt::try_vec_grow(fscale_outs, 1))
+    if (tt::try_vec_grow(fscale_outs, fscale_outs.size() + 1))
         fscale_outs.push_back({ ww, ww->surf_serial, out });
 }
 
@@ -2784,7 +2816,19 @@ static void dispatch_cfg_note(void *p)
 }
 static bool resize_for_scale_impl(struct tt_wl_window *ww, double ds, bool allow_unlock, pending_cfg_note *cfg_out)
 {
-    if (ww->cfg_fullscreen) return false;
+    if (ww->cfg_fullscreen) {
+        if (!ww->configured || !ww->shown || !ww->surface) return false;
+        int ox = ww->vk_x, oy = ww->vk_y, ow = ww->vk_w, oh = ww->vk_h;
+        compute_placement(ww);
+        if (ww->vk_x == ox && ww->vk_y == oy && ww->vk_w == ow && ww->vk_h == oh) return false;
+        if (allow_unlock) prepare_background_locked(ww);
+        if (!ww->win || !ww->configured || !ww->shown || !ww->surface) return false;
+        update_vk_viewport(ww);
+        attach_background(ww);
+        update_constraint(ww);
+        wl_surface_commit(ww->surface);
+        return true;
+    }
     if (ww->cfg_maximized) {
         if (!ww->configured || !ww->shown || !ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return false;
         int rw = ds > 1.0 ? std::max(1, (int)lround(ww->surf_w * ds)) : ww->surf_w;
@@ -2858,7 +2902,7 @@ void tt_wl::dpi_cb_after(void)
         pending_cfg_note cfg = {};
         if (resize_for_scale_impl(ww, ds, true, &cfg)) {
             need_flush = true;
-            if (cfg.hwnd && tt::try_vec_grow(cfgs, 1)) cfgs.push_back(cfg);
+            if (cfg.hwnd && tt::try_vec_grow(cfgs, cfgs.size() + 1)) cfgs.push_back(cfg);
         }
     }
     tt_wl_unlock();

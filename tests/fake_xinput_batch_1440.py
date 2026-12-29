@@ -5,7 +5,7 @@ Usage: fake_xinput_batch_1440.py DIR   (DIR/input: TITANIA_INPUT_DIR, DIR: TITAN
 import os, struct, sys, time
 
 EV_FMT = "iiHHi" if os.environ.get("FAKE_PAD_32") else "llHHi"
-WORD = 32 if os.environ.get("FAKE_PAD_32") else 64
+WORD = 64 if ("64" in os.uname().machine or os.uname().machine == "s390x") else 32
 root = sys.argv[1]
 d = os.path.join(root, "input")
 SYN, KEY, ABS = 0, 1, 3

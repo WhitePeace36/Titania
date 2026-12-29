@@ -9182,6 +9182,61 @@ run "test_h34_p1_dom_winrt_inet_1440 (Bug Hunt 34+35 P1/P2: mshtml_dom <style> r
 run "test_p3_stack_bytes_w8_1440 (Wave 8 i386 stdcall stack-pop parity across shell32_menu, crypt32_ext, dwmapi_ext, ole32_ext, shlwapi_ui, shreg, ordinals_win26100)" "TEST_P3_STACK_BYTES_W8_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_stack_bytes_w8_1440.exe
 run "test_p3_lock6_10_crtloc_1440 (P3 LOCK-6 deferred stub teardown on suspended inproc proxy QI/AddRef + CRTN-7/CRTN-9 locale decimal point parity)" "TEST_P3_LOCK6_10_CRTLOC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_lock6_10_crtloc_1440.exe
 run "test_h34_p1_av04_b_1440 (Bug Hunt 34 P1 H34-AV-04 wave b: oleaut32_ext & p123_com_classes OOM/overflow-safe try_vec_grow/try_str_reserve & unordered_set/map prime rehash probes)" "TEST_H34_P1_AV04_B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h34_p1_av04_b_1440.exe
+run "test_h40_p0_xinp_wsi_1440 (Hunt 40 P0/P1: H40-GCA-01 i386 64-bit sysfs capabilities/{key,abs} & >12-word bitmaps; H40-WSI-03 fractional-scale native 1:1 placement & letterbox preservation)" "TEST_H40_P0_XINP_WSI_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$P 2>/dev/null; wait \$P 2>/dev/null; rm -rf \"\$D\"" EXIT; mkdir -p "$D/input"; FAKE_PAD_32=$1 python3 -I - "$D" <<'\''PY'\'' &
+import errno, os, struct, sys, time
+root = sys.argv[1]
+inp = os.path.join(root, "input")
+EV_FMT = "iiHHi" if os.environ.get("FAKE_PAD_32") else "llHHi"
+def bm64(bits):
+    n = sum(1 << b for b in set(bits))
+    w = []
+    while n:
+        w.insert(0, f"{n & ((1 << 64) - 1):x}")
+        n >>= 64
+    return " ".join(w or ["0"]) + "\n"
+def caps(node, keys, axes):
+    c = os.path.join(root, "sys/class/input", node, "device/capabilities")
+    os.makedirs(c, exist_ok=True)
+    open(os.path.join(c, "key"), "w").write(bm64(keys))
+    open(os.path.join(c, "abs"), "w").write(bm64(axes))
+XBOX = [0x130, 0x131, 0x133, 0x134, 0x136, 0x137, 0x13a, 0x13b, 0x13c, 0x13d, 0x13e]
+caps("event0", XBOX, [0, 1, 2, 3, 4, 5, 16, 17])
+caps("event1", [0x120, 0x121], [0, 1, 47])
+caps("event2", [0x130, 0x220, 0x221, 0x222, 0x223, 19 * 64], [])
+caps("event3", [1, 2, 0x110], [0, 1])
+specs = {
+    "event0": ("TITANIA-PAD 1\nname H40 Xbox\nid 045e 028e\nkey " + " ".join(map(hex, XBOX)) + "\nabs 0 -32768 32767\nabs 1 -32768 32767\nend\n", [(1, 0x130, 1), (0, 0, 0)]),
+    "event1": ("TITANIA-PAD 1\nname H40 Stick\nid 1209 0011\nkey 0x120 0x121\nabs 0 0 1023\nabs 1 0 1023\nend\n", []),
+    "event2": ("TITANIA-PAD 1\nname H40 DanceMat\nid 1209 0501\nkey 0x130 0x220 0x221 0x222 0x223\nend\n", []),
+}
+for n in ("event0", "event1", "event2", "event3"):
+    os.mkfifo(os.path.join(inp, n))
+open(os.path.join(root, "ready"), "w").write("1")
+fds = {}
+deadline = time.time() + 15.0
+while time.time() < deadline and not os.path.exists(os.path.join(root, "done")):
+    for n, (hdr, evs) in specs.items():
+        if n in fds: continue
+        try:
+            fd = os.open(os.path.join(inp, n), os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        os.set_blocking(fd, True)
+        os.write(fd, hdr.encode())
+        if evs:
+            os.write(fd, b"".join(struct.pack(EV_FMT, 0, 0, *e) for e in evs))
+        fds[n] = fd
+    try:
+        bad = os.open(os.path.join(inp, "event3"), os.O_WRONLY | os.O_NONBLOCK)
+        os.close(bad)
+        sys.exit("FAIL: event3 touchpad was opened")
+    except OSError as e:
+        if e.errno != errno.ENXIO: raise
+    time.sleep(0.01)
+for fd in fds.values():
+    os.close(fd)
+PY
+P=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.01; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR="$D/input" TITANIA_SYSFS="$D" prlimit --core=1 ../titania test_h40_p0_xinp_wsi_1440.exe "$D"; R=$?; wait $P; PR=$?; [ $R -eq 0 ] && [ $PR -eq 0 ]' sh "$PAD32"
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -21535,3 +21535,7 @@ tests/test_p3_lock6_10_crtloc_1440.c  ^test_p3_lock6_10_crtloc_1440\b
 src/oleaut32_ext.cpp                  ^test_h34_p1_av04_b_1440\b
 src/p123_com_classes.cpp              ^test_h34_p1_av04_b_1440\b
 tests/test_h34_p1_av04_b_1440.c       ^test_h34_p1_av04_b_1440\b
+# test_h40_p0_xinp_wsi_1440: Bug Hunt 40 P0+P1 (H40-GCA-01 xinput 64-bit sysfs caps on i386, H40-WSI-03 wayland_surface fractional-scale native 1:1 placement)
+src/xinput.cpp                        ^test_h40_p0_xinp_wsi_1440\b
+src/wayland_surface.cpp               ^test_h40_p0_xinp_wsi_1440\b
+tests/test_h40_p0_xinp_wsi_1440.c     ^test_h40_p0_xinp_wsi_1440\b

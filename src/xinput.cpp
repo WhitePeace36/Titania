@@ -39,6 +39,7 @@
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include "util/try_shared.h"
+#include "util/try_alloc.h"
 #include "util/io_threads.h"
 #include "util/keep_errno.h"
 extern bool tt_process_only_exiter(void);
@@ -52,6 +53,7 @@ extern bool tt_process_only_exiter(void);
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/utsname.h>
 #include <sys/syscall.h>
 #include <poll.h>
 #include <dirent.h>
@@ -870,31 +872,68 @@ bool probe_synthetic(Pad &p)
 }
 
 std::string sysfs(const std::string &p);
-/* capability bits (key, abs) of an input device as sysfs lists them: hexadecimal words of this process' long, highest first */
-bool read_caps(const std::string &dev, const char *what, unsigned long *w, unsigned maxw, unsigned *n)
+/* Linux sysfs input capabilities/{key,abs} always format hex words using the kernel's
+ * BITS_PER_LONG (64-bit on x86_64/aarch64 even for a 32-bit i386 process), highest word first. */
+unsigned kernel_cap_bits()
 {
-    *n = 0;
+    if (sizeof(long) >= 8) return 64u;
+    static unsigned bits = 0;
+    unsigned b = __atomic_load_n(&bits, __ATOMIC_RELAXED);
+    if (b) return b;
+    struct utsname u = {};
+    b = (uname(&u) == 0 && (strstr(u.machine, "64") || !strcmp(u.machine, "s390x"))) ? 64u : (unsigned)LONG_BIT;
+    __atomic_store_n(&bits, b, __ATOMIC_RELAXED);
+    return b;
+}
+bool read_caps(const std::string &dev, const char *what, std::vector<uint64_t> &w, unsigned *word_bits)
+{
+    w.clear();
+    unsigned bits = kernel_cap_bits();
     FILE *f = fopen(sysfs("/sys/" + dev + "/device/capabilities/" + what).c_str(), "re");
     if (!f) return false;
-    while (*n < maxw && fscanf(f, "%lx", &w[*n]) == 1) (*n)++;
+    char tok[32];
+    for (;;) {
+        int c;
+        while ((c = fgetc(f)) != EOF && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) {}
+        if (c == EOF) break;
+        size_t len = 0;
+        bool bad = false;
+        while (c != EOF && c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex || len + 1 >= sizeof(tok)) bad = true;
+            else tok[len++] = (char)c;
+            c = fgetc(f);
+        }
+        if (bad || len == 0) { w.clear(); break; }
+        tok[len] = '\0';
+        errno = 0;
+        char *end = nullptr;
+        unsigned long long v = strtoull(tok, &end, 16);
+        if (errno == ERANGE || end != tok + len) { w.clear(); break; }
+        if (v > 0xffffffffULL) bits = 64u;
+        if (!tt::try_vec_grow(w, w.size() + 1)) { w.clear(); break; }
+        w.push_back((uint64_t)v);
+    }
     fclose(f);
-    return *n > 0;
+    *word_bits = bits;
+    return !w.empty();
 }
-bool cap_bit(const unsigned long *w, unsigned n, unsigned b)
+bool cap_bit(const std::vector<uint64_t> &w, unsigned word_bits, unsigned b)
 {
-    return b / LONG_BIT < n && ((w[n - 1 - b / LONG_BIT] >> (b % LONG_BIT)) & 1);
+    size_t idx = b / word_bits;
+    return idx < w.size() && ((w[w.size() - 1 - idx] >> (b % word_bits)) & 1ULL) != 0;
 }
 bool may_be_controller(const std::string &dev)
 {
-    unsigned long kw[KEY_CNT / LONG_BIT] = {}, aw[ABS_CNT / LONG_BIT + 1] = {};
-    unsigned kn = 0, an = 0;
-    bool has_k = read_caps(dev, "key", kw, KEY_CNT / LONG_BIT, &kn);
-    bool south = !has_k || cap_bit(kw, kn, BTN_SOUTH);
-    bool joy = !has_k || cap_bit(kw, kn, BTN_JOYSTICK);
+    std::vector<uint64_t> kw, aw;
+    unsigned kbits = 64u, abits = 64u;
+    bool has_k = read_caps(dev, "key", kw, &kbits);
+    bool south = !has_k || cap_bit(kw, kbits, BTN_SOUTH);
+    bool joy = !has_k || cap_bit(kw, kbits, BTN_JOYSTICK);
     if (!south && !joy) return false;
-    bool has_a = read_caps(dev, "abs", aw, ABS_CNT / LONG_BIT + 1, &an);
-    if (!has_a || cap_bit(aw, an, ABS_X)) return true;
-    return south && (cap_bit(aw, an, ABS_RX) || cap_bit(aw, an, ABS_HAT0X) || !has_k || cap_bit(kw, kn, BTN_DPAD_UP));
+    bool has_a = read_caps(dev, "abs", aw, &abits);
+    if (!has_a || cap_bit(aw, abits, ABS_X)) return true;
+    return south && (cap_bit(aw, abits, ABS_RX) || cap_bit(aw, abits, ABS_HAT0X) || !has_k || cap_bit(kw, kbits, BTN_DPAD_UP));
 }
 
 int pad_prio(const Pad &p, const tt_si_policy &pol)
