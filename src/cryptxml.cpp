@@ -26,6 +26,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_undo.h"
+#include "util/xml_esc.h"
 #include "util/code_ptr.h"
 
 #include <libxml/c14n.h>
@@ -1858,22 +1859,6 @@ std::string encode_base64(const BYTE *data, size_t len)
     return tt_base64_encode(data, len);
 }
 
-std::string xml_escape_attr(const std::string &s)
-{
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        switch (c) {
-        case '&': out += "&amp;"; break;
-        case '<': out += "&lt;"; break;
-        case '>': out += "&gt;"; break;
-        case '"': out += "&quot;"; break;
-        default:  out.push_back(c); break;
-        }
-    }
-    return out;
-}
-
 bool wieq_u16(const WCHAR *a, const WCHAR *b)
 {
     if (!a || !b) return false;
@@ -3245,7 +3230,7 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
         if (kp.wszKeyName) {
             std::string kn;
             if (!read_wstr_u8(kp.wszKeyName, kn)) return HR_E_INVALIDARG;
-            inner += "<KeyName>" + xml_escape_attr(kn) + "</KeyName>";
+            inner += "<KeyName>" + tt_xml_escape_u8(kn, TT_XML_ESC_ATTR) + "</KeyName>";
         }
         if (kp.cCertificate > 0) {
             size_t certs_bytes = 0;
@@ -3370,34 +3355,34 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
 
     /* Build <SignedInfo> XML inside <Signature xmlns="..."> and canonicalize it */
     std::string si_xml = "<SignedInfo>";
-    si_xml += "<CanonicalizationMethod Algorithm=\"" + xml_escape_attr(c14n_uri) + "\"/>";
-    si_xml += "<SignatureMethod Algorithm=\"" + xml_escape_attr(sig_uri) + "\"/>";
+    si_xml += "<CanonicalizationMethod Algorithm=\"" + tt_xml_escape_u8(c14n_uri, TT_XML_ESC_ATTR) + "\"/>";
+    si_xml += "<SignatureMethod Algorithm=\"" + tt_xml_escape_u8(sig_uri, TT_XML_ESC_ATTR) + "\"/>";
     for (const auto &rp : ss.refs) {
         si_xml += "<Reference";
         if (rp->pub.wszId) {
             std::string id8;
-            if (read_wstr_u8(rp->pub.wszId, id8)) si_xml += " Id=\"" + xml_escape_attr(id8) + "\"";
+            if (read_wstr_u8(rp->pub.wszId, id8)) si_xml += " Id=\"" + tt_xml_escape_u8(id8, TT_XML_ESC_ATTR) + "\"";
         }
-        if (rp->has_uri) si_xml += " URI=\"" + xml_escape_attr(rp->uri) + "\"";
+        if (rp->has_uri) si_xml += " URI=\"" + tt_xml_escape_u8(rp->uri, TT_XML_ESC_ATTR) + "\"";
         if (rp->pub.wszType) {
             std::string ty8;
-            if (read_wstr_u8(rp->pub.wszType, ty8)) si_xml += " Type=\"" + xml_escape_attr(ty8) + "\"";
+            if (read_wstr_u8(rp->pub.wszType, ty8)) si_xml += " Type=\"" + tt_xml_escape_u8(ty8, TT_XML_ESC_ATTR) + "\"";
         }
         si_xml += ">";
         if (!rp->transforms.empty()) {
             si_xml += "<Transforms>";
             for (const auto &tf : rp->transforms)
-                si_xml += "<Transform Algorithm=\"" + xml_escape_attr(tf.uri) + "\"/>";
+                si_xml += "<Transform Algorithm=\"" + tt_xml_escape_u8(tf.uri, TT_XML_ESC_ATTR) + "\"/>";
             si_xml += "</Transforms>";
         }
-        si_xml += "<DigestMethod Algorithm=\"" + xml_escape_attr(rp->digest_uri) + "\"/>";
+        si_xml += "<DigestMethod Algorithm=\"" + tt_xml_escape_u8(rp->digest_uri, TT_XML_ESC_ATTR) + "\"/>";
         si_xml += "<DigestValue>" + encode_base64(rp->digest_value.data(), rp->digest_value.size()) + "</DigestValue>";
         si_xml += "</Reference>";
     }
     si_xml += "</SignedInfo>";
 
     std::string sig_open = "<Signature xmlns=\"" + std::string(NS_XMLDSIG) + "\"";
-    if (!ss.sig_id_utf8.empty()) sig_open += " Id=\"" + xml_escape_attr(ss.sig_id_utf8) + "\"";
+    if (!ss.sig_id_utf8.empty()) sig_open += " Id=\"" + tt_xml_escape_u8(ss.sig_id_utf8, TT_XML_ESC_ATTR) + "\"";
     sig_open += ">";
 
     std::string pre_xml = sig_open + si_xml + "</Signature>";
@@ -3499,31 +3484,31 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
                 } else if (e.doc->opened_to_encode) {
                     /* Win11 CryptXmlEncode serializes an unsigned OpenToEncode signature handle cleanly. */
                     xml_utf8 = "<Signature xmlns=\"" + std::string(NS_XMLDSIG) + "\"";
-                    if (!ss.sig_id_utf8.empty()) xml_utf8 += " Id=\"" + xml_escape_attr(ss.sig_id_utf8) + "\"";
+                    if (!ss.sig_id_utf8.empty()) xml_utf8 += " Id=\"" + tt_xml_escape_u8(ss.sig_id_utf8, TT_XML_ESC_ATTR) + "\"";
                     xml_utf8 += "><SignedInfo>";
                     if (!ss.c14n_uri.empty())
-                        xml_utf8 += "<CanonicalizationMethod Algorithm=\"" + xml_escape_attr(ss.c14n_uri) + "\"/>";
+                        xml_utf8 += "<CanonicalizationMethod Algorithm=\"" + tt_xml_escape_u8(ss.c14n_uri, TT_XML_ESC_ATTR) + "\"/>";
                     if (!ss.sig_alg_uri.empty())
-                        xml_utf8 += "<SignatureMethod Algorithm=\"" + xml_escape_attr(ss.sig_alg_uri) + "\"/>";
+                        xml_utf8 += "<SignatureMethod Algorithm=\"" + tt_xml_escape_u8(ss.sig_alg_uri, TT_XML_ESC_ATTR) + "\"/>";
                     for (const auto &rp : ss.refs) {
                         xml_utf8 += "<Reference";
                         if (rp->pub.wszId) {
                             std::string id8;
-                            if (read_wstr_u8(rp->pub.wszId, id8)) xml_utf8 += " Id=\"" + xml_escape_attr(id8) + "\"";
+                            if (read_wstr_u8(rp->pub.wszId, id8)) xml_utf8 += " Id=\"" + tt_xml_escape_u8(id8, TT_XML_ESC_ATTR) + "\"";
                         }
-                        if (rp->has_uri) xml_utf8 += " URI=\"" + xml_escape_attr(rp->uri) + "\"";
+                        if (rp->has_uri) xml_utf8 += " URI=\"" + tt_xml_escape_u8(rp->uri, TT_XML_ESC_ATTR) + "\"";
                         if (rp->pub.wszType) {
                             std::string ty8;
-                            if (read_wstr_u8(rp->pub.wszType, ty8)) xml_utf8 += " Type=\"" + xml_escape_attr(ty8) + "\"";
+                            if (read_wstr_u8(rp->pub.wszType, ty8)) xml_utf8 += " Type=\"" + tt_xml_escape_u8(ty8, TT_XML_ESC_ATTR) + "\"";
                         }
                         xml_utf8 += ">";
                         if (!rp->transforms.empty()) {
                             xml_utf8 += "<Transforms>";
                             for (const auto &tf : rp->transforms)
-                                xml_utf8 += "<Transform Algorithm=\"" + xml_escape_attr(tf.uri) + "\"/>";
+                                xml_utf8 += "<Transform Algorithm=\"" + tt_xml_escape_u8(tf.uri, TT_XML_ESC_ATTR) + "\"/>";
                             xml_utf8 += "</Transforms>";
                         }
-                        xml_utf8 += "<DigestMethod Algorithm=\"" + xml_escape_attr(rp->digest_uri) + "\"/>";
+                        xml_utf8 += "<DigestMethod Algorithm=\"" + tt_xml_escape_u8(rp->digest_uri, TT_XML_ESC_ATTR) + "\"/>";
                         if (!rp->digest_value.empty())
                             xml_utf8 += "<DigestValue>" + encode_base64(rp->digest_value.data(), rp->digest_value.size()) + "</DigestValue>";
                         xml_utf8 += "</Reference>";

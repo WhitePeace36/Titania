@@ -21008,3 +21008,10 @@ src/gdi_blit.cpp                      ^test_p3_gdi_time_acm_1440\b
 src/gdi_dc.cpp                        ^test_p3_gdi_time_acm_1440\b
 src/msacm.cpp                         ^test_p3_gdi_time_acm_1440\b
 tests/test_p3_gdi_time_acm_1440.c     ^test_p3_gdi_time_acm_1440\b
+
+# test_h33_p2_pidl_vfw_xml_1440: Bug Hunt 33 P2/P3 Wave 12 (shell32_pidl temp_props reclamation & try_vec_grow, msvfw32 MCIWnd MCI integration, cryptxml + xml_esc.h)
+src/shell32_pidl.cpp                  ^test_h33_p2_pidl_vfw_xml_1440\b
+src/msvfw32.cpp                       ^test_h33_p2_pidl_vfw_xml_1440\b
+src/cryptxml.cpp                      ^test_h33_p2_pidl_vfw_xml_1440\b
+src/util/xml_esc.h                    ^test_h33_p2_pidl_vfw_xml_1440\b
+tests/test_h33_p2_pidl_vfw_xml_1440.c ^test_h33_p2_pidl_vfw_xml_1440\b

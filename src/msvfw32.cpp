@@ -26,6 +26,7 @@
 #include "util/k32_alloc.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -2360,49 +2361,132 @@ constexpr UINT WM_DESTROY_ = 0x0002;
 constexpr UINT WM_PAINT_   = 0x000F;
 constexpr UINT WM_USER__   = 0x0400;
 
-constexpr UINT MCIWNDM_GETDEVICEID_   = WM_USER__ + 100;
-constexpr UINT MCIWNDM_SENDSTRINGA_   = WM_USER__ + 101;
-constexpr UINT MCIWNDM_GETPOSITIONA_  = WM_USER__ + 102;
-constexpr UINT MCIWNDM_GETSTART_      = WM_USER__ + 103;
-constexpr UINT MCIWNDM_GETLENGTH_     = WM_USER__ + 104;
-constexpr UINT MCIWNDM_GETEND_        = WM_USER__ + 105;
-constexpr UINT MCIWNDM_GETMODEA_      = WM_USER__ + 106;
-constexpr UINT MCIWNDM_SETZOOM_       = WM_USER__ + 108;
-constexpr UINT MCIWNDM_GETZOOM_       = WM_USER__ + 109;
-constexpr UINT MCIWNDM_SETVOLUME_     = WM_USER__ + 110;
-constexpr UINT MCIWNDM_GETVOLUME_     = WM_USER__ + 111;
-constexpr UINT MCIWNDM_SETSPEED_      = WM_USER__ + 112;
-constexpr UINT MCIWNDM_GETSPEED_      = WM_USER__ + 113;
-constexpr UINT MCIWNDM_SETREPEAT_     = WM_USER__ + 114;
-constexpr UINT MCIWNDM_GETREPEAT_     = WM_USER__ + 115;
-constexpr UINT MCIWNDM_CHANGESTYLES_  = WM_USER__ + 135;
-constexpr UINT MCIWNDM_GETSTYLES_     = WM_USER__ + 136;
-constexpr UINT MCIWNDM_SETOWNER_      = WM_USER__ + 152;
-constexpr UINT MCIWNDM_OPENA_         = WM_USER__ + 153;
-constexpr UINT MCIWNDM_SENDSTRINGW_   = WM_USER__ + 201;
-constexpr UINT MCIWNDM_GETPOSITIONW_  = WM_USER__ + 202;
-constexpr UINT MCIWNDM_GETMODEW_      = WM_USER__ + 206;
-constexpr UINT MCIWNDM_OPENW_         = WM_USER__ + 252;
+constexpr UINT MCI_OPEN_     = 0x0803;
+constexpr UINT MCI_CLOSE_    = 0x0804;
+constexpr UINT MCI_PLAY_     = 0x0806;
+constexpr UINT MCI_SEEK_     = 0x0807;
+constexpr UINT MCI_STOP_     = 0x0808;
+constexpr UINT MCI_PAUSE_    = 0x0809;
+constexpr UINT MCI_GETDEVCAPS_ = 0x080B;
+constexpr UINT MCI_STEP_     = 0x080E;
+constexpr UINT MCI_STATUS_   = 0x0814;
+constexpr UINT MCI_RESUME_   = 0x0855;
+constexpr UINT MCI_SETAUDIO_ = 0x0873;
+
+constexpr DWORD MCI_NOTIFY_           = 0x00000001u;
+constexpr DWORD MCI_WAIT_             = 0x00000002u;
+constexpr DWORD MCI_TO_               = 0x00000008u;
+constexpr DWORD MCI_OPEN_ELEMENT_     = 0x00000200u;
+constexpr DWORD MCI_OPEN_ALIAS_       = 0x00000400u;
+constexpr DWORD MCI_OPEN_TYPE_        = 0x00002000u;
+constexpr DWORD MCI_SEEK_TO_START_    = 0x00000100u;
+constexpr DWORD MCI_SEEK_TO_END_      = 0x00000200u;
+constexpr DWORD MCI_STATUS_ITEM_      = 0x00000100u;
+constexpr DWORD MCI_STATUS_START_     = 0x00000200u;
+constexpr DWORD MCI_GETDEVCAPS_ITEM_  = 0x00000100u;
+constexpr DWORD MCI_DGV_PLAY_REPEAT_  = 0x00010000u;
+constexpr DWORD MCI_DGV_STEP_REVERSE_ = 0x00010000u;
+constexpr DWORD MCI_DGV_STEP_FRAMES_  = 0x00020000u;
+constexpr DWORD MCI_DGV_SETAUDIO_ITEM_   = 0x00800000u;
+constexpr DWORD MCI_DGV_SETAUDIO_VALUE_  = 0x01000000u;
+constexpr DWORD MCI_DGV_SETAUDIO_VOLUME_ = 0x00004002u;
+
+constexpr DWORD MCI_STATUS_LENGTH_      = 1u;
+constexpr DWORD MCI_STATUS_POSITION_    = 2u;
+constexpr DWORD MCI_STATUS_MODE_        = 4u;
+constexpr DWORD MCI_STATUS_TIME_FORMAT_ = 6u;
+constexpr DWORD MCI_GETDEVCAPS_CAN_PLAY_ = 8u;
+
+constexpr DWORD MCI_MODE_NOT_READY_ = 524u;
+constexpr DWORD MCI_MODE_STOP_      = 525u;
+constexpr DWORD MCI_MODE_PLAY_      = 526u;
+constexpr DWORD MCI_MODE_RECORD_    = 527u;
+constexpr DWORD MCI_MODE_SEEK_      = 528u;
+constexpr DWORD MCI_MODE_PAUSE_     = 529u;
+constexpr DWORD MCI_MODE_OPEN_      = 530u;
+
+constexpr DWORD MCIERR_INVALID_DEVICE_ID_      = 257u;
+constexpr DWORD MCIERR_MISSING_COMMAND_STRING_ = 267u;
+constexpr DWORD MCIERR_DRIVER_                 = 278u;
+constexpr DWORD MCIERR_FILENAME_REQUIRED_      = 304u;
+
+constexpr UINT MCIWNDM_GETDEVICEID_     = WM_USER__ + 100;
+constexpr UINT MCIWNDM_SENDSTRINGA_     = WM_USER__ + 101;
+constexpr UINT MCIWNDM_GETPOSITIONA_    = WM_USER__ + 102;
+constexpr UINT MCIWNDM_GETSTART_        = WM_USER__ + 103;
+constexpr UINT MCIWNDM_GETLENGTH_       = WM_USER__ + 104;
+constexpr UINT MCIWNDM_GETEND_          = WM_USER__ + 105;
+constexpr UINT MCIWNDM_GETMODEA_        = WM_USER__ + 106;
+constexpr UINT MCIWNDM_SETZOOM_         = WM_USER__ + 108;
+constexpr UINT MCIWNDM_GETZOOM_         = WM_USER__ + 109;
+constexpr UINT MCIWNDM_SETVOLUME_       = WM_USER__ + 110;
+constexpr UINT MCIWNDM_GETVOLUME_       = WM_USER__ + 111;
+constexpr UINT MCIWNDM_SETSPEED_        = WM_USER__ + 112;
+constexpr UINT MCIWNDM_GETSPEED_        = WM_USER__ + 113;
+constexpr UINT MCIWNDM_SETREPEAT_       = WM_USER__ + 114;
+constexpr UINT MCIWNDM_GETREPEAT_       = WM_USER__ + 115;
+constexpr UINT MCIWNDM_SETTIMEFORMATA_  = WM_USER__ + 119;
+constexpr UINT MCIWNDM_GETTIMEFORMATA_  = WM_USER__ + 120;
+constexpr UINT MCIWNDM_GETFILENAMEA_    = WM_USER__ + 124;
+constexpr UINT MCIWNDM_GETERRORA_       = WM_USER__ + 128;
+constexpr UINT MCIWNDM_CHANGESTYLES_    = WM_USER__ + 135;
+constexpr UINT MCIWNDM_GETSTYLES_       = WM_USER__ + 136;
+constexpr UINT MCIWNDM_RETURNSTRINGA_   = WM_USER__ + 138;
+constexpr UINT MCIWNDM_CAN_PLAY_        = WM_USER__ + 144;
+constexpr UINT MCIWNDM_SETOWNER_        = WM_USER__ + 152;
+constexpr UINT MCIWNDM_OPENA_           = WM_USER__ + 153;
+constexpr UINT MCIWNDM_SENDSTRINGW_     = WM_USER__ + 201;
+constexpr UINT MCIWNDM_GETPOSITIONW_    = WM_USER__ + 202;
+constexpr UINT MCIWNDM_GETMODEW_        = WM_USER__ + 206;
+constexpr UINT MCIWNDM_SETTIMEFORMATW_  = WM_USER__ + 219;
+constexpr UINT MCIWNDM_GETTIMEFORMATW_  = WM_USER__ + 220;
+constexpr UINT MCIWNDM_GETFILENAMEW_    = WM_USER__ + 224;
+constexpr UINT MCIWNDM_GETERRORW_       = WM_USER__ + 228;
+constexpr UINT MCIWNDM_RETURNSTRINGW_   = WM_USER__ + 238;
+constexpr UINT MCIWNDM_OPENW_           = WM_USER__ + 252;
+
+#pragma pack(push, 1)
+struct MCI_OPEN_PARMS_W_ {
+    DWORD_PTR    dwCallback;
+    UINT         wDeviceID;
+    const WCHAR *lpstrDeviceType;
+    const WCHAR *lpstrElementName;
+    const WCHAR *lpstrAlias;
+};
+struct MCI_PLAY_PARMS_ { DWORD_PTR dwCallback; DWORD dwFrom, dwTo; };
+struct MCI_SEEK_PARMS_ { DWORD_PTR dwCallback; DWORD dwTo; };
+struct MCI_STEP_PARMS_ { DWORD_PTR dwCallback; DWORD dwFrames; };
+struct MCI_STATUS_PARMS_ { DWORD_PTR dwCallback, dwReturn; DWORD dwItem, dwTrack; };
+struct MCI_GETDEVCAPS_PARMS_ { DWORD_PTR dwCallback; DWORD dwReturn, dwItem; };
+struct MCI_SETAUDIO_PARMS_ { DWORD_PTR dwCallback; DWORD dwItem, dwValue, dwOver; const void *lpstrAlgorithm, *lpstrQuality; };
+#pragma pack(pop)
 
 struct MciWndCreateParam {
     DWORD          styles;
     std::u16string file;
 };
 
+static thread_local const MciWndCreateParam *t_mciwnd_create_param = nullptr;
+
 struct MciWndState {
-    HWND   hwnd = nullptr;
-    HWND   owner = nullptr;
-    DWORD  styles = 0;
-    UINT   zoom = 100;
-    LONG   volume = 1000;
-    LONG   speed = 1000;
-    BOOL   repeat = FALSE;
-    UINT   device_id = 0;
+    HWND           hwnd = nullptr;
+    HWND           owner = nullptr;
+    DWORD          styles = 0;
+    UINT           zoom = 100;
+    LONG           volume = 1000;
+    LONG           speed = 1000;
+    BOOL           repeat = FALSE;
+    UINT           device_id = 0;
+    DWORD          last_error = 0;
+    std::u16string alias;
+    std::u16string filename;
+    std::u16string last_return;
 };
 
 static pthread_mutex_t g_mciwnd_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_mciwnd_registered = false;
 static std::vector<MciWndState *> g_mciwnds;
+static uint64_t g_mciwnd_alias_seq = 0;
 
 static MciWndState *find_mciwnd_locked(HWND h)
 {
@@ -2410,33 +2494,319 @@ static MciWndState *find_mciwnd_locked(HWND h)
     return nullptr;
 }
 
+static DWORD mci_send_cmd_w(UINT id, UINT msg, DWORD_PTR flags, DWORD_PTR param)
+{
+    auto fn = lookup_api<DWORD (WINAPI *)(UINT, UINT, DWORD_PTR, DWORD_PTR)>("winmm", "mciSendCommandW");
+    return fn ? fn(id, msg, flags, param) : MCIERR_DRIVER_;
+}
+
+static DWORD mci_send_str_w(const WCHAR *cmd, WCHAR *ret, UINT ret_len, HWND cb)
+{
+    auto fn = lookup_api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, UINT, HWND)>("winmm", "mciSendStringW");
+    return fn ? fn(cmd, ret, ret_len, cb) : MCIERR_DRIVER_;
+}
+
+static UINT mci_get_dev_id_w(const WCHAR *name)
+{
+    auto fn = lookup_api<UINT (WINAPI *)(const WCHAR *)>("winmm", "mciGetDeviceIDW");
+    return fn ? fn(name) : 0;
+}
+
+static std::u16string mciwnd_next_alias()
+{
+    uint64_t seq = __atomic_add_fetch(&g_mciwnd_alias_seq, 1u, __ATOMIC_RELAXED);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "mciwnd_%llu", (unsigned long long)seq);
+    return tt_ascii_to_u16(buf);
+}
+
+static const char *mciwnd_mode_name(DWORD mode)
+{
+    switch (mode) {
+    case MCI_MODE_STOP_:   return "stopped";
+    case MCI_MODE_PLAY_:   return "playing";
+    case MCI_MODE_PAUSE_:  return "paused";
+    case MCI_MODE_RECORD_: return "recording";
+    case MCI_MODE_SEEK_:   return "seeking";
+    case MCI_MODE_OPEN_:   return "open";
+    default:               return "not ready";
+    }
+}
+
+static void mciwnd_write_out_str(LPARAM lp, WPARAM wp, const std::u16string &s, bool wide)
+{
+    if (!lp || wp == 0) return;
+    size_t cap = (size_t)wp;
+    if (wide) {
+        size_t n = std::min<size_t>(s.size(), cap - 1);
+        size_t bytes = 0;
+        if (tt::checked_mul(n + 1, sizeof(WCHAR), &bytes) && tt_mem_writable((void *)lp, bytes)) {
+            if (n) memcpy((WCHAR *)lp, s.data(), n * sizeof(WCHAR));
+            ((WCHAR *)lp)[n] = 0;
+        }
+        return;
+    }
+    std::string a = tt_u16_to_utf8(s);
+    size_t n = std::min<size_t>(a.size(), cap - 1);
+    if (tt_mem_writable((void *)lp, n + 1)) {
+        if (n) memcpy((char *)lp, a.data(), n);
+        ((char *)lp)[n] = 0;
+    }
+}
+
+static void mciwnd_write_out_ascii(LPARAM lp, WPARAM wp, const char *s, bool wide)
+{
+    if (!lp || wp == 0 || !s) return;
+    size_t cap = (size_t)wp;
+    size_t slen = strlen(s);
+    size_t n = std::min<size_t>(slen, cap - 1);
+    if (wide) {
+        size_t bytes = 0;
+        if (tt::checked_mul(n + 1, sizeof(WCHAR), &bytes) && tt_mem_writable((void *)lp, bytes))
+            copy_wstr_n((WCHAR *)lp, n + 1, s);
+    } else if (tt_mem_writable((void *)lp, n + 1)) {
+        if (n) memcpy((char *)lp, s, n);
+        ((char *)lp)[n] = 0;
+    }
+}
+
+static DWORD mciwnd_close_current(HWND hwnd)
+{
+    UINT old_id = 0;
+    {
+        tt::ScopedLock l(g_mciwnd_lock);
+        if (MciWndState *st = find_mciwnd_locked(hwnd)) {
+            old_id = st->device_id;
+            st->device_id = 0;
+            st->alias.clear();
+            st->filename.clear();
+        }
+    }
+    return old_id ? mci_send_cmd_w(old_id, MCI_CLOSE_, MCI_WAIT_, 0) : 0;
+}
+
+static DWORD mciwnd_open_file(HWND hwnd, const std::u16string &file, DWORD open_flags)
+{
+    mciwnd_close_current(hwnd);
+    if (file.empty()) {
+        tt::ScopedLock l(g_mciwnd_lock);
+        if (MciWndState *st = find_mciwnd_locked(hwnd)) st->last_error = MCIERR_FILENAME_REQUIRED_;
+        return MCIERR_FILENAME_REQUIRED_;
+    }
+    std::u16string alias = mciwnd_next_alias();
+    MCI_OPEN_PARMS_W_ op{};
+    op.lpstrAlias = (const WCHAR *)alias.c_str();
+    DWORD flags = MCI_OPEN_ALIAS_ | MCI_WAIT_;
+    if (open_flags & 1u /* MCIWNDOPENF_NEW */) {
+        op.lpstrDeviceType = (const WCHAR *)file.c_str();
+        op.lpstrElementName = (const WCHAR *)u"new";
+        flags |= MCI_OPEN_TYPE_ | MCI_OPEN_ELEMENT_;
+    } else {
+        op.lpstrElementName = (const WCHAR *)file.c_str();
+        flags |= MCI_OPEN_ELEMENT_;
+    }
+    DWORD err = mci_send_cmd_w(0, MCI_OPEN_, flags, (DWORD_PTR)&op);
+    if (err != 0) {
+        tt::ScopedLock l(g_mciwnd_lock);
+        if (MciWndState *st = find_mciwnd_locked(hwnd)) st->last_error = err;
+        return err;
+    }
+    UINT prev_id = 0;
+    bool alive = false;
+    {
+        tt::ScopedLock l(g_mciwnd_lock);
+        if (MciWndState *st = find_mciwnd_locked(hwnd)) {
+            prev_id = st->device_id;
+            st->device_id = op.wDeviceID;
+            st->alias = std::move(alias);
+            st->filename = file;
+            st->last_error = 0;
+            alive = true;
+        }
+    }
+    if (!alive) {
+        mci_send_cmd_w(op.wDeviceID, MCI_CLOSE_, MCI_WAIT_, 0);
+        return MCIERR_INVALID_DEVICE_ID_;
+    }
+    if (prev_id) mci_send_cmd_w(prev_id, MCI_CLOSE_, MCI_WAIT_, 0);
+    return 0;
+}
+
+static bool mciwnd_status_dw(UINT dev_id, DWORD item, DWORD extra_flags, DWORD_PTR *out)
+{
+    if (!dev_id) return false;
+    MCI_STATUS_PARMS_ sp{};
+    sp.dwItem = item;
+    if (mci_send_cmd_w(dev_id, MCI_STATUS_, MCI_STATUS_ITEM_ | MCI_WAIT_ | extra_flags, (DWORD_PTR)&sp) != 0)
+        return false;
+    if (out) *out = sp.dwReturn;
+    return true;
+}
+
+static DWORD mciwnd_send_string(HWND hwnd, const std::u16string &cmd_in)
+{
+    size_t i = 0, n = cmd_in.size();
+    while (i < n && (cmd_in[i] == u' ' || cmd_in[i] == u'\t' || cmd_in[i] == u'\r' || cmd_in[i] == u'\n')) i++;
+    if (i >= n) {
+        tt::ScopedLock l(g_mciwnd_lock);
+        if (MciWndState *st = find_mciwnd_locked(hwnd)) st->last_error = MCIERR_MISSING_COMMAND_STRING_;
+        return MCIERR_MISSING_COMMAND_STRING_;
+    }
+    size_t v0 = i;
+    while (i < n && cmd_in[i] != u' ' && cmd_in[i] != u'\t' && cmd_in[i] != u'\r' && cmd_in[i] != u'\n') i++;
+    std::u16string verb_w = cmd_in.substr(v0, i - v0);
+    std::string verb_l;
+    verb_l.reserve(verb_w.size());
+    for (char16_t c : verb_w) verb_l.push_back((c >= u'A' && c <= u'Z') ? (char)(c + 32) : (c < 128 ? (char)c : '?'));
+    while (i < n && (cmd_in[i] == u' ' || cmd_in[i] == u'\t' || cmd_in[i] == u'\r' || cmd_in[i] == u'\n')) i++;
+    std::u16string rest = cmd_in.substr(i);
+
+    WCHAR ret_buf[256] = {};
+    if (verb_l == "open") {
+        mciwnd_close_current(hwnd);
+        /* Check if caller supplied an explicit alias token; otherwise bind a unique window alias. */
+        std::u16string use_alias;
+        bool has_alias = false;
+        {
+            bool in_q = false;
+            size_t j = 0, rn = rest.size();
+            while (j < rn) {
+                while (j < rn && (rest[j] == u' ' || rest[j] == u'\t')) j++;
+                if (j >= rn) break;
+                size_t ts = j;
+                if (rest[j] == u'"') {
+                    in_q = true; j++;
+                    while (j < rn && rest[j] != u'"') j++;
+                    if (j < rn) j++;
+                    in_q = false;
+                } else {
+                    while (j < rn && rest[j] != u' ' && rest[j] != u'\t') j++;
+                }
+                if (!in_q && j - ts == 5) {
+                    char tmp[6];
+                    for (size_t k = 0; k < 5; k++) {
+                        char16_t c = rest[ts + k];
+                        tmp[k] = (c >= u'A' && c <= u'Z') ? (char)(c + 32) : (c < 128 ? (char)c : 0);
+                    }
+                    tmp[5] = 0;
+                    if (strcmp(tmp, "alias") == 0) {
+                        while (j < rn && (rest[j] == u' ' || rest[j] == u'\t')) j++;
+                        size_t as = j;
+                        if (j < rn && rest[j] == u'"') {
+                            as = ++j;
+                            while (j < rn && rest[j] != u'"') j++;
+                            use_alias = rest.substr(as, j - as);
+                        } else {
+                            while (j < rn && rest[j] != u' ' && rest[j] != u'\t') j++;
+                            use_alias = rest.substr(as, j - as);
+                        }
+                        has_alias = true;
+                        break;
+                    }
+                }
+            }
+        }
+        std::u16string full = cmd_in;
+        if (!has_alias) {
+            use_alias = mciwnd_next_alias();
+            full += u" alias ";
+            full += use_alias;
+        }
+        DWORD err = mci_send_str_w((const WCHAR *)full.c_str(), ret_buf, 256, hwnd);
+        UINT new_id = (err == 0 && !use_alias.empty()) ? mci_get_dev_id_w((const WCHAR *)use_alias.c_str()) : 0;
+        UINT prev_id = 0;
+        bool alive = false;
+        {
+            tt::ScopedLock l(g_mciwnd_lock);
+            if (MciWndState *st = find_mciwnd_locked(hwnd)) {
+                st->last_error = err;
+                st->last_return = (const char16_t *)ret_buf;
+                if (err == 0 && new_id != 0) {
+                    prev_id = st->device_id;
+                    st->device_id = new_id;
+                    st->alias = std::move(use_alias);
+                }
+                alive = true;
+            }
+        }
+        if (!alive && new_id) mci_send_cmd_w(new_id, MCI_CLOSE_, MCI_WAIT_, 0);
+        if (prev_id) mci_send_cmd_w(prev_id, MCI_CLOSE_, MCI_WAIT_, 0);
+        return err;
+    }
+
+    UINT dev_id = 0;
+    std::u16string alias;
+    {
+        tt::ScopedLock l(g_mciwnd_lock);
+        if (MciWndState *st = find_mciwnd_locked(hwnd)) {
+            dev_id = st->device_id;
+            alias = st->alias;
+        }
+    }
+    if (!dev_id || alias.empty()) {
+        tt::ScopedLock l(g_mciwnd_lock);
+        if (MciWndState *st = find_mciwnd_locked(hwnd)) st->last_error = MCIERR_INVALID_DEVICE_ID_;
+        return MCIERR_INVALID_DEVICE_ID_;
+    }
+    std::u16string full = verb_w + u" " + alias;
+    if (!rest.empty()) { full += u" "; full += rest; }
+    DWORD err = mci_send_str_w((const WCHAR *)full.c_str(), ret_buf, 256, hwnd);
+    {
+        tt::ScopedLock l(g_mciwnd_lock);
+        if (MciWndState *st = find_mciwnd_locked(hwnd)) {
+            st->last_error = err;
+            st->last_return = (const char16_t *)ret_buf;
+            if (err == 0 && verb_l == "close" && st->device_id == dev_id) {
+                st->device_id = 0;
+                st->alias.clear();
+                st->filename.clear();
+            }
+        }
+    }
+    return err;
+}
+
 static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_CREATE_) {
         struct CreateStructHead { void *lpCreateParams; HINSTANCE hInstance; HANDLE hMenu; HWND hwndParent; };
-        const auto *cs = (const CreateStructHead *)lp;
+        CreateStructHead cs_snap{};
+        bool has_cs = lp && tt_probe_peek_copy(&cs_snap, (const void *)lp, sizeof(cs_snap));
+        if (lp && !has_cs) return -1;
         auto *st = new (std::nothrow) MciWndState();
         if (!st) return -1;
         st->hwnd = hwnd;
-        st->owner = cs ? cs->hwndParent : nullptr;
-        if (cs && cs->lpCreateParams) {
-            auto *cp = (const MciWndCreateParam *)cs->lpCreateParams;
-            st->styles = cp->styles;
+        st->owner = has_cs ? cs_snap.hwndParent : nullptr;
+        std::u16string init_file;
+        if (has_cs && cs_snap.lpCreateParams && cs_snap.lpCreateParams == t_mciwnd_create_param) {
+            st->styles = t_mciwnd_create_param->styles;
+            init_file = t_mciwnd_create_param->file;
         }
+        bool inserted = false;
         {
             tt::ScopedLock l(g_mciwnd_lock);
-            g_mciwnds.push_back(st);
+            if (!find_mciwnd_locked(hwnd) && tt::try_vec_grow(g_mciwnds, g_mciwnds.size() + 1)) {
+                g_mciwnds.push_back(st);
+                inserted = true;
+            }
         }
+        if (!inserted) {
+            delete st;
+            return -1;
+        }
+        if (!init_file.empty()) mciwnd_open_file(hwnd, init_file, 0);
         return 0;
     }
     if (msg == WM_DESTROY_) {
         MciWndState *st = nullptr;
+        UINT close_id = 0;
         {
             tt::ScopedLock l(g_mciwnd_lock);
             for (auto it = g_mciwnds.begin(); it != g_mciwnds.end(); ++it) {
-                if ((*it)->hwnd == hwnd) { st = *it; g_mciwnds.erase(it); break; }
+                if ((*it)->hwnd == hwnd) { st = *it; close_id = st->device_id; g_mciwnds.erase(it); break; }
             }
         }
+        if (close_id) mci_send_cmd_w(close_id, MCI_CLOSE_, MCI_WAIT_, 0);
         delete st;
         return 0;
     }
@@ -2452,6 +2822,64 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
     }
 
+    if (msg == MCI_CLOSE_ || msg == MCI_PLAY_ || msg == MCI_STOP_ || msg == MCI_PAUSE_ ||
+        msg == MCI_RESUME_ || msg == MCI_SEEK_ || msg == MCI_STEP_) {
+        UINT dev_id = 0;
+        BOOL repeat = FALSE;
+        bool found = false;
+        {
+            tt::ScopedLock l(g_mciwnd_lock);
+            if (MciWndState *st = find_mciwnd_locked(hwnd)) {
+                dev_id = st->device_id;
+                repeat = st->repeat;
+                found = true;
+            }
+        }
+        if (!found) return 0;
+        if (msg == MCI_CLOSE_) return (LRESULT)mciwnd_close_current(hwnd);
+        if (!dev_id) {
+            tt::ScopedLock l(g_mciwnd_lock);
+            if (MciWndState *st = find_mciwnd_locked(hwnd)) st->last_error = MCIERR_INVALID_DEVICE_ID_;
+            return (LRESULT)MCIERR_INVALID_DEVICE_ID_;
+        }
+        DWORD err = 0;
+        if (msg == MCI_PLAY_) {
+            MCI_PLAY_PARMS_ pp{};
+            pp.dwCallback = (DWORD_PTR)hwnd;
+            DWORD flags = MCI_NOTIFY_ | (repeat ? MCI_DGV_PLAY_REPEAT_ : 0u);
+            err = mci_send_cmd_w(dev_id, MCI_PLAY_, flags, (DWORD_PTR)&pp);
+        } else if (msg == MCI_STOP_) {
+            err = mci_send_cmd_w(dev_id, MCI_STOP_, MCI_WAIT_, 0);
+        } else if (msg == MCI_PAUSE_) {
+            err = mci_send_cmd_w(dev_id, MCI_PAUSE_, MCI_WAIT_, 0);
+        } else if (msg == MCI_RESUME_) {
+            err = mci_send_cmd_w(dev_id, MCI_RESUME_, MCI_WAIT_, 0);
+        } else if (msg == MCI_SEEK_) {
+            LONG pos = (LONG)lp;
+            if (pos == -1 /* MCIWND_START */) {
+                err = mci_send_cmd_w(dev_id, MCI_SEEK_, MCI_SEEK_TO_START_ | MCI_WAIT_, 0);
+            } else if (pos == -2 /* MCIWND_END */) {
+                err = mci_send_cmd_w(dev_id, MCI_SEEK_, MCI_SEEK_TO_END_ | MCI_WAIT_, 0);
+            } else {
+                MCI_SEEK_PARMS_ sk{};
+                sk.dwTo = (DWORD)pos;
+                err = mci_send_cmd_w(dev_id, MCI_SEEK_, MCI_TO_ | MCI_WAIT_, (DWORD_PTR)&sk);
+            }
+        } else if (msg == MCI_STEP_) {
+            LONG n = (LONG)lp;
+            MCI_STEP_PARMS_ sp{};
+            DWORD flags = MCI_WAIT_ | MCI_DGV_STEP_FRAMES_;
+            if (n < 0) { flags |= MCI_DGV_STEP_REVERSE_; sp.dwFrames = (DWORD)(-(int64_t)n); }
+            else { sp.dwFrames = (DWORD)n; }
+            err = mci_send_cmd_w(dev_id, MCI_STEP_, flags, (DWORD_PTR)&sp);
+        }
+        {
+            tt::ScopedLock l(g_mciwnd_lock);
+            if (MciWndState *st = find_mciwnd_locked(hwnd)) st->last_error = err;
+        }
+        return (LRESULT)err;
+    }
+
     if (msg >= WM_USER__ && msg <= WM_USER__ + 300) {
         tt::ScopedLock l(g_mciwnd_lock);
         MciWndState *st = find_mciwnd_locked(hwnd);
@@ -2464,38 +2892,178 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         case MCIWNDM_SETZOOM_:     st->zoom = (UINT)lp; return 0;
         case MCIWNDM_GETZOOM_:     return st->zoom;
-        case MCIWNDM_SETVOLUME_:   st->volume = (LONG)lp; return 0;
+        case MCIWNDM_SETVOLUME_: {
+            st->volume = (LONG)lp;
+            UINT dev_id = st->device_id;
+            l.unlock();
+            if (dev_id) {
+                MCI_SETAUDIO_PARMS_ sa{};
+                sa.dwItem = MCI_DGV_SETAUDIO_VOLUME_;
+                sa.dwValue = (DWORD)lp;
+                mci_send_cmd_w(dev_id, MCI_SETAUDIO_, MCI_DGV_SETAUDIO_ITEM_ | MCI_DGV_SETAUDIO_VALUE_ | MCI_WAIT_, (DWORD_PTR)&sa);
+            }
+            return 0;
+        }
         case MCIWNDM_GETVOLUME_:   return st->volume;
         case MCIWNDM_SETSPEED_:    st->speed = (LONG)lp; return 0;
         case MCIWNDM_GETSPEED_:    return st->speed;
         case MCIWNDM_SETREPEAT_:   st->repeat = (BOOL)lp; return 0;
         case MCIWNDM_GETREPEAT_:   return st->repeat;
         case MCIWNDM_SETOWNER_:    st->owner = (HWND)wp; return 0;
-        case MCIWNDM_GETSTART_:
-        case MCIWNDM_GETLENGTH_:
-        case MCIWNDM_GETEND_:
+        case MCIWNDM_GETSTART_: {
+            UINT dev_id = st->device_id;
+            l.unlock();
+            DWORD_PTR val = 0;
+            return mciwnd_status_dw(dev_id, MCI_STATUS_POSITION_, MCI_STATUS_START_, &val) ? (LRESULT)val : 0;
+        }
+        case MCIWNDM_GETLENGTH_: {
+            UINT dev_id = st->device_id;
+            l.unlock();
+            DWORD_PTR val = 0;
+            return mciwnd_status_dw(dev_id, MCI_STATUS_LENGTH_, 0, &val) ? (LRESULT)val : 0;
+        }
+        case MCIWNDM_GETEND_: {
+            UINT dev_id = st->device_id;
+            l.unlock();
+            DWORD_PTR start = 0, len = 0;
+            mciwnd_status_dw(dev_id, MCI_STATUS_POSITION_, MCI_STATUS_START_, &start);
+            mciwnd_status_dw(dev_id, MCI_STATUS_LENGTH_, 0, &len);
+            return (LRESULT)(start + len);
+        }
         case MCIWNDM_GETPOSITIONA_:
-        case MCIWNDM_GETPOSITIONW_:
-            return 0;
+        case MCIWNDM_GETPOSITIONW_: {
+            UINT dev_id = st->device_id;
+            l.unlock();
+            DWORD_PTR val = 0;
+            if (!mciwnd_status_dw(dev_id, MCI_STATUS_POSITION_, 0, &val)) val = 0;
+            if (lp && wp > 0) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%lu", (unsigned long)val);
+                mciwnd_write_out_ascii(lp, wp, buf, msg == MCIWNDM_GETPOSITIONW_);
+            }
+            return (LRESULT)val;
+        }
         case MCIWNDM_GETMODEA_:
+        case MCIWNDM_GETMODEW_: {
+            UINT dev_id = st->device_id;
+            l.unlock();
+            DWORD_PTR mode = MCI_MODE_NOT_READY_;
+            if (dev_id) mciwnd_status_dw(dev_id, MCI_STATUS_MODE_, 0, &mode);
+            mciwnd_write_out_ascii(lp, wp, mciwnd_mode_name((DWORD)mode), msg == MCIWNDM_GETMODEW_);
+            return (LRESULT)mode;
+        }
+        case MCIWNDM_GETERRORA_:
+        case MCIWNDM_GETERRORW_: {
+            DWORD err = st->last_error;
             l.unlock();
             if (lp && wp > 0) {
-                size_t nb = std::min<size_t>((size_t)wp, sizeof("not ready"));
-                if (tt_mem_writable((void *)lp, nb)) snprintf((char *)lp, nb, "not ready");
+                if (msg == MCIWNDM_GETERRORW_) {
+                    auto fn = lookup_api<BOOL (WINAPI *)(DWORD, WCHAR *, UINT)>("winmm", "mciGetErrorStringW");
+                    WCHAR tmp[256] = {};
+                    if (fn && fn(err, tmp, 256))
+                        mciwnd_write_out_str(lp, wp, std::u16string((const char16_t *)tmp), true);
+                    else if (tt_mem_writable((void *)lp, sizeof(WCHAR)))
+                        *(WCHAR *)lp = 0;
+                } else {
+                    auto fn = lookup_api<BOOL (WINAPI *)(DWORD, char *, UINT)>("winmm", "mciGetErrorStringA");
+                    char tmp[256] = {};
+                    if (fn && fn(err, tmp, 256))
+                        mciwnd_write_out_ascii(lp, wp, tmp, false);
+                    else if (tt_mem_writable((void *)lp, 1))
+                        *(char *)lp = 0;
+                }
             }
-            return 524; /* MCI_MODE_NOT_READY */
-        case MCIWNDM_GETMODEW_:
+            return (LRESULT)err;
+        }
+        case MCIWNDM_RETURNSTRINGA_:
+        case MCIWNDM_RETURNSTRINGW_: {
+            std::u16string ret = st->last_return;
+            DWORD err = st->last_error;
             l.unlock();
-            if (lp && wp > 0) {
-                size_t nw = std::min<size_t>((size_t)wp, sizeof("not ready"));
-                if (tt_mem_writable((void *)lp, nw * sizeof(WCHAR))) copy_wstr_n((WCHAR *)lp, nw, "not ready");
-            }
-            return 524;
-        case MCIWNDM_OPENA_:
-        case MCIWNDM_OPENW_:
-        case MCIWNDM_SENDSTRINGA_:
-        case MCIWNDM_SENDSTRINGW_:
+            mciwnd_write_out_str(lp, wp, ret, msg == MCIWNDM_RETURNSTRINGW_);
+            return (LRESULT)err;
+        }
+        case MCIWNDM_GETFILENAMEA_:
+        case MCIWNDM_GETFILENAMEW_: {
+            std::u16string fn = st->filename;
+            UINT dev_id = st->device_id;
+            l.unlock();
+            if (!dev_id) return -1;
+            mciwnd_write_out_str(lp, wp, fn, msg == MCIWNDM_GETFILENAMEW_);
             return 0;
+        }
+        case MCIWNDM_CAN_PLAY_: {
+            UINT dev_id = st->device_id;
+            l.unlock();
+            if (!dev_id) return FALSE;
+            MCI_GETDEVCAPS_PARMS_ dc{};
+            dc.dwItem = MCI_GETDEVCAPS_CAN_PLAY_;
+            return mci_send_cmd_w(dev_id, MCI_GETDEVCAPS_, MCI_GETDEVCAPS_ITEM_ | MCI_WAIT_, (DWORD_PTR)&dc) == 0
+                ? (LRESULT)(dc.dwReturn ? TRUE : FALSE) : FALSE;
+        }
+        case MCIWNDM_SETTIMEFORMATA_:
+        case MCIWNDM_SETTIMEFORMATW_: {
+            l.unlock();
+            std::u16string fmt;
+            if (msg == MCIWNDM_SETTIMEFORMATW_) {
+                if (!lp || !tt_peek_guest_wstr((const WCHAR *)lp, fmt) || fmt.empty()) return (LRESULT)MCIERR_MISSING_COMMAND_STRING_;
+            } else {
+                std::string fmta;
+                if (!lp || !tt_peek_guest_astr((const char *)lp, fmta) || fmta.empty()) return (LRESULT)MCIERR_MISSING_COMMAND_STRING_;
+                fmt = mb_to_u16(fmta.c_str());
+            }
+            return (LRESULT)mciwnd_send_string(hwnd, u"set time format " + fmt);
+        }
+        case MCIWNDM_GETTIMEFORMATA_:
+        case MCIWNDM_GETTIMEFORMATW_: {
+            UINT dev_id = st->device_id;
+            l.unlock();
+            DWORD_PTR tf = 0;
+            if (!mciwnd_status_dw(dev_id, MCI_STATUS_TIME_FORMAT_, 0, &tf)) return 0;
+            const char *name = (tf == 3u) ? "frames" : (tf == 8u) ? "bytes" : (tf == 9u) ? "samples" : "milliseconds";
+            mciwnd_write_out_ascii(lp, wp, name, msg == MCIWNDM_GETTIMEFORMATW_);
+            return (LRESULT)tf;
+        }
+        case MCIWNDM_OPENA_: {
+            l.unlock();
+            std::string fa;
+            if (!lp || !tt_peek_guest_astr((const char *)lp, fa) || fa.empty()) {
+                tt::ScopedLock l2(g_mciwnd_lock);
+                if (MciWndState *s2 = find_mciwnd_locked(hwnd)) s2->last_error = MCIERR_FILENAME_REQUIRED_;
+                return (LRESULT)MCIERR_FILENAME_REQUIRED_;
+            }
+            return (LRESULT)mciwnd_open_file(hwnd, mb_to_u16(fa.c_str()), (DWORD)wp);
+        }
+        case MCIWNDM_OPENW_: {
+            l.unlock();
+            std::u16string fw;
+            if (!lp || !tt_peek_guest_wstr((const WCHAR *)lp, fw) || fw.empty()) {
+                tt::ScopedLock l2(g_mciwnd_lock);
+                if (MciWndState *s2 = find_mciwnd_locked(hwnd)) s2->last_error = MCIERR_FILENAME_REQUIRED_;
+                return (LRESULT)MCIERR_FILENAME_REQUIRED_;
+            }
+            return (LRESULT)mciwnd_open_file(hwnd, fw, (DWORD)wp);
+        }
+        case MCIWNDM_SENDSTRINGA_: {
+            l.unlock();
+            std::string ca;
+            if (!lp || !tt_peek_guest_astr((const char *)lp, ca) || ca.empty()) {
+                tt::ScopedLock l2(g_mciwnd_lock);
+                if (MciWndState *s2 = find_mciwnd_locked(hwnd)) s2->last_error = MCIERR_MISSING_COMMAND_STRING_;
+                return (LRESULT)MCIERR_MISSING_COMMAND_STRING_;
+            }
+            return (LRESULT)mciwnd_send_string(hwnd, mb_to_u16(ca.c_str()));
+        }
+        case MCIWNDM_SENDSTRINGW_: {
+            l.unlock();
+            std::u16string cw;
+            if (!lp || !tt_peek_guest_wstr((const WCHAR *)lp, cw) || cw.empty()) {
+                tt::ScopedLock l2(g_mciwnd_lock);
+                if (MciWndState *s2 = find_mciwnd_locked(hwnd)) s2->last_error = MCIERR_MISSING_COMMAND_STRING_;
+                return (LRESULT)MCIERR_MISSING_COMMAND_STRING_;
+            }
+            return (LRESULT)mciwnd_send_string(hwnd, cw);
+        }
         default:
             break;
         }
@@ -4095,25 +4663,33 @@ static CDECL HWND tt_MCIWndCreateW(HWND hwndParent, HINSTANCE hInstance, DWORD d
     MciWndCreateParam param{};
     param.styles = dwStyle & 0x0000FFFFu;
     if (szFile) {
-        size_t flen = 0;
-        if (tt_safe_cwcsnlen(szFile, 4096, &flen) && flen > 0)
-            param.file.assign((const char16_t *)szFile, flen);
+        std::u16string tmp;
+        if (tt_peek_guest_wstr(szFile, tmp) && !tmp.empty())
+            param.file = std::move(tmp);
     }
     if (!hInstance) {
         auto get_mod = lookup_api<HINSTANCE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW");
         if (get_mod) hInstance = get_mod(nullptr);
     }
-    return create_wnd(0, (LPCWSTR)u"MCIWndClass", (LPCWSTR)u"", win_style,
-                      0, 0, 300, 40, hwndParent, nullptr, hInstance, &param);
+    tt::UnwindUndo undo_param(
+        []() -> void * { return const_cast<MciWndCreateParam *>(t_mciwnd_create_param); },
+        [](void *p) { t_mciwnd_create_param = static_cast<const MciWndCreateParam *>(p); });
+    const MciWndCreateParam *prev_param = t_mciwnd_create_param;
+    t_mciwnd_create_param = &param;
+    HWND hw = create_wnd(0, (LPCWSTR)u"MCIWndClass", (LPCWSTR)u"", win_style,
+                         0, 0, 300, 40, hwndParent, nullptr, hInstance, &param);
+    undo_param.back();
+    t_mciwnd_create_param = prev_param;
+    undo_param.end();
+    return hw;
 }
 
 static CDECL HWND tt_MCIWndCreateA(HWND hwndParent, HINSTANCE hInstance, DWORD dwStyle, const char *szFile)
 {
     std::u16string wfile;
     if (szFile) {
-        size_t len = 0;
-        if (!tt_safe_cstrnlen(szFile, 4096, &len)) return nullptr;
-        std::string s(szFile, len);
+        std::string s;
+        if (!tt_peek_guest_astr(szFile, s)) return nullptr;
         wfile = mb_to_u16(s.c_str());
     }
     return tt_MCIWndCreateW(hwndParent, hInstance, dwStyle, szFile ? (const WCHAR *)wfile.c_str() : nullptr);

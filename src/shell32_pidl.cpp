@@ -25,7 +25,6 @@
 #include <string.h>
 #include <wctype.h>
 #include <algorithm>
-#include <list>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -67,12 +66,6 @@ namespace {
 void *sh_alloc_mem(size_t n) { return tt_CoTaskMemAlloc(n); }
 void sh_free_mem(void *p) { if (p) tt_CoTaskMemFree(p); }
 void rel_com_safe(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
-template <class T>
-bool sh_vec_grow(std::vector<T> &v, size_t add)
-{
-    size_t need = 0;
-    return tt::checked_add(v.size(), add, &need) && tt::try_vec_grow(v, need);
-}
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool sh_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
 WCHAR *co_dup_wstr(const wstr &s)
@@ -227,6 +220,7 @@ int wcsicmp_s32(const wstr &a, const wstr &b)
 /* Temporary property store table keyed by normalized item path (for SHSetTemporaryPropertyForItem / GetPropertyStore) */
 struct TempPropBox {
     LONG refs = 1;
+    uint64_t write_gen = 0; /* guarded by temp_props_lock */
     IPropertyStore_s32 *p;
     explicit TempPropBox(IPropertyStore_s32 *u) : p(u) {}
     void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
@@ -258,7 +252,7 @@ std::string temp_prop_key(const wstr &path)
     return std::string(u.c_str());
 }
 
-IPropertyStore_s32 *get_or_create_temp_prop_store(const wstr &path, bool create)
+TempPropBox *acquire_temp_prop_box(const wstr &path, bool create, std::string *out_key = nullptr)
 {
     std::string key = temp_prop_key(path);
     TempPropBox *hit = nullptr;
@@ -268,22 +262,20 @@ IPropertyStore_s32 *get_or_create_temp_prop_store(const wstr &path, bool create)
         if (it != temp_props_by_path.end()) {
             hit = it->second;
             hit->pin();
+            if (create) hit->write_gen++;
         }
     }
     if (hit) {
-        TempPropRef ref(hit);
-        IPropertyStore_s32 *res = hit->p;
-        res->AddRef();
-        return res;
+        if (out_key) *out_key = std::move(key);
+        return hit;
     }
     if (!create) return nullptr;
     auto fn = TT_BUILTIN_FN("propsys", PSCreateMemoryPropertyStore, HRESULT, const GUID *, void **);
     if (!fn) return nullptr;
     IPropertyStore_s32 *ps = nullptr;
     if (fn(&IID_IPropertyStore_s32, (void **)&ps) != S_OK || !ps) return nullptr;
-    ps->AddRef();   /* map owns one ref inside box, caller keeps ps */
     TempPropBox *nb = new (std::nothrow) TempPropBox(ps);
-    if (!nb) { ps->Release(); ps->Release(); return nullptr; }
+    if (!nb) { ps->Release(); return nullptr; }
     TempPropBox *win = nullptr;
     {
         tt::ScopedLock l(temp_props_lock);
@@ -291,18 +283,74 @@ IPropertyStore_s32 *get_or_create_temp_prop_store(const wstr &path, bool create)
         if (it != temp_props_by_path.end()) {
             win = it->second;
             win->pin();
+            win->write_gen++;
         } else {
-            temp_props_by_path.emplace(std::move(key), nb);
-            nb = nullptr;
+            size_t probe_bytes = sizeof(std::pair<const std::string, TempPropBox *>) + 4 * sizeof(void *);
+            size_t key_extra = key.size() > 15 ? key.size() + 1 : 0;
+            size_t rehash_bytes = 0;
+            if (temp_props_by_path.size() + 1 >= temp_props_by_path.bucket_count()) {
+                size_t next_b = temp_props_by_path.bucket_count() ? temp_props_by_path.bucket_count() : 16u;
+                if (!tt::checked_mul(next_b, (size_t)(3u * sizeof(void *)), &rehash_bytes)) rehash_bytes = SIZE_MAX;
+            }
+            size_t total_probe = 0;
+            if (rehash_bytes != SIZE_MAX &&
+                tt::checked_add(probe_bytes, key_extra, &total_probe) &&
+                tt::checked_add(total_probe, rehash_bytes, &total_probe) &&
+                tt::try_alloc_probe(total_probe)) {
+                nb->pin(); /* map owns 1 ref, caller owns 1 ref */
+                nb->write_gen = 1;
+                temp_props_by_path.emplace(key, nb);
+                win = nb;
+                nb = nullptr;
+            }
         }
     }
-    if (!win) return ps;
     if (nb) nb->unpin();
-    ps->Release();
-    TempPropRef ref(win);
-    IPropertyStore_s32 *res = win->p;
-    res->AddRef();
-    return res;
+    if (out_key) *out_key = std::move(key);
+    return win;
+}
+
+bool temp_prop_store_is_empty(IPropertyStore_s32 *ps)
+{
+    DWORD cnt = 0;
+    if (!ps || ps->GetCount(&cnt) != S_OK) return false;
+    for (DWORD i = 0; i < cnt; i++) {
+        PROPERTYKEY k = {};
+        PROPVARIANT pv = {};
+        if (ps->GetAt(i, &k) != S_OK) return false;
+        if (ps->GetValue(&k, &pv) != S_OK) return false;
+        bool nonempty = (pv.vt != VT_EMPTY);
+        clear_propvar(&pv);
+        if (nonempty) return false;
+    }
+    return true;
+}
+
+/* Reclaim map entry once all properties are VT_EMPTY and no other caller holds or wrote to it. */
+void prune_temp_prop_box_if_empty(const std::string &key, TempPropBox *box)
+{
+    if (!box) return;
+    uint64_t gen = 0;
+    {
+        tt::ScopedLock l(temp_props_lock);
+        auto it = temp_props_by_path.find(key);
+        if (it == temp_props_by_path.end() || it->second != box ||
+            __atomic_load_n(&box->refs, __ATOMIC_ACQUIRE) != 2)
+            return;
+        gen = box->write_gen;
+    }
+    if (!temp_prop_store_is_empty(box->p)) return;
+    TempPropBox *evicted = nullptr;
+    {
+        tt::ScopedLock l(temp_props_lock);
+        auto it = temp_props_by_path.find(key);
+        if (it != temp_props_by_path.end() && it->second == box &&
+            box->write_gen == gen && __atomic_load_n(&box->refs, __ATOMIC_ACQUIRE) == 2) {
+            evicted = it->second;
+            temp_props_by_path.erase(it);
+        }
+    }
+    if (evicted) evicted->unpin();
 }
 
 /* Standard Windows Shell filesystem PROPERTYKEYs (exact propkey.h GUIDs + PIDs) */
@@ -464,14 +512,10 @@ namespace tt_shell32_pidl_com {
 
 class FsPropertyStoreImpl final : public tt::Com<FsPropertyStoreImpl, IPropertyStore_s32> {
     wstr path_;
-    IPropertyStore_s32 *overlay_ = nullptr;
+    wstr store_path_;
 public:
-    FsPropertyStoreImpl(wstr eff_path, IPropertyStore_s32 *overlay)
-        : path_(std::move(eff_path)), overlay_(overlay) {}
-    ~FsPropertyStoreImpl()
-    {
-        if (overlay_) overlay_->Release();
-    }
+    FsPropertyStoreImpl(wstr eff_path, wstr store_path)
+        : path_(std::move(eff_path)), store_path_(std::move(store_path)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IPropertyStore_s32 });
@@ -479,14 +523,18 @@ public:
     HRESULT WINAPI GetCount(DWORD *cProps) override
     {
         if (!cProps || !tt_mem_writable(cProps, sizeof(*cProps))) return E_POINTER;
-        auto keys = collect_fs_keys(path_, overlay_);
+        TempPropBox *box = acquire_temp_prop_box(store_path_, false);
+        TempPropRef ref(box);
+        auto keys = collect_fs_keys(path_, box ? box->p : nullptr);
         *cProps = (DWORD)keys.size();
         return S_OK;
     }
     HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
     {
         if (!pkey || !tt_mem_writable(pkey, sizeof(*pkey))) return E_POINTER;
-        auto keys = collect_fs_keys(path_, overlay_);
+        TempPropBox *box = acquire_temp_prop_box(store_path_, false);
+        TempPropRef ref(box);
+        auto keys = collect_fs_keys(path_, box ? box->p : nullptr);
         if (iProp >= keys.size()) return E_INVALIDARG;
         *pkey = keys[iProp];
         return S_OK;
@@ -498,8 +546,9 @@ public:
         if (!key || !tt_mem_readable(key, sizeof(*key))) return E_INVALIDARG;
         PROPERTYKEY k = {};
         memcpy(&k, key, sizeof(k));
-        if (overlay_) {
-            HRESULT hr = overlay_->GetValue(&k, pv);
+        if (TempPropBox *box = acquire_temp_prop_box(store_path_, false)) {
+            TempPropRef ref(box);
+            HRESULT hr = box->p->GetValue(&k, pv);
             if (hr == S_OK && pv->vt != VT_EMPTY) return S_OK;
             clear_propvar(pv);
         }
@@ -508,14 +557,26 @@ public:
     }
     HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) override
     {
-        if (!key || !pv || !tt_mem_readable(key, sizeof(*key)) || !tt_mem_readable(pv, sizeof(*pv)))
+        if (!key || !pv) return E_INVALIDARG;
+        PROPERTYKEY k_snap = {};
+        PROPVARIANT pv_snap = {};
+        if (!tt_probe_peek_copy(&k_snap, key, sizeof(k_snap)) ||
+            !tt_probe_peek_copy(&pv_snap, pv, sizeof(pv_snap)))
             return E_INVALIDARG;
-        if (!overlay_) return (HRESULT)0x80070005u /* E_ACCESSDENIED */;
-        return overlay_->SetValue(key, pv);
+        bool clearing = (pv_snap.vt == VT_EMPTY);
+        std::string map_key;
+        TempPropBox *box = acquire_temp_prop_box(store_path_, !clearing, &map_key);
+        if (!box) return clearing ? S_OK : E_OUTOFMEMORY;
+        TempPropRef ref(box);
+        HRESULT hr = box->p->SetValue(&k_snap, &pv_snap);
+        if (clearing || hr < 0) prune_temp_prop_box_if_empty(map_key, box);
+        return hr;
     }
     HRESULT WINAPI Commit() override
     {
-        return overlay_ ? overlay_->Commit() : S_OK;
+        TempPropBox *box = acquire_temp_prop_box(store_path_, false);
+        TempPropRef ref(box);
+        return box ? box->p->Commit() : S_OK;
     }
 };
 
@@ -1471,9 +1532,8 @@ public:
     {
         if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_POINTER;
         *ppv = nullptr;
-        IPropertyStore_s32 *overlay = get_or_create_temp_prop_store(path(), true);
-        auto *fs_ps = new (std::nothrow) tt_shell32_pidl_com::FsPropertyStoreImpl(eff_path(), overlay);
-        if (!fs_ps) { if (overlay) overlay->Release(); return E_OUTOFMEMORY; }
+        auto *fs_ps = new (std::nothrow) tt_shell32_pidl_com::FsPropertyStoreImpl(eff_path(), path());
+        if (!fs_ps) return E_OUTOFMEMORY;
         HRESULT hr = fs_ps->QueryInterface(riid, ppv);
         fs_ps->Release();
         return hr;
@@ -1506,10 +1566,9 @@ public:
         if (!key || !tt_shell::can_read(key, sizeof(*key))) return E_INVALIDARG;
         PROPERTYKEY k = {};
         memcpy(&k, key, sizeof(k));
-        IPropertyStore_s32 *ps = get_or_create_temp_prop_store(path(), false);
-        if (ps) {
-            HRESULT hr = ps->GetValue(&k, ppropvar);
-            ps->Release();
+        if (TempPropBox *box = acquire_temp_prop_box(path(), false)) {
+            TempPropRef ref(box);
+            HRESULT hr = box->p->GetValue(&k, ppropvar);
             if (hr == S_OK && ppropvar->vt != VT_EMPTY) return S_OK;
             clear_propvar(ppropvar);
         }
@@ -1674,7 +1733,7 @@ public:
 static IEnumShellItems_s32 *new_enum_shell_items(const std::vector<IShellItem_s32 *> &items)
 {
     std::vector<IShellItem_s32 *> copy;
-    if (!sh_vec_grow(copy, items.size())) return nullptr;
+    if (!tt::try_vec_grow(copy, items.size())) return nullptr;
     copy.assign(items.begin(), items.end());
     return new (std::nothrow) EnumShellItemsImpl(std::move(copy));
 }
@@ -1720,7 +1779,7 @@ public:
             for (auto *it : items_) {
                 void *pidl = nullptr;
                 if (it && tt_SHGetIDListFromObject(it, &pidl) >= 0 && pidl) {
-                    if (!sh_vec_grow(*raw_pidls, 1)) { sh_free_mem(pidl); return E_OUTOFMEMORY; }
+                    if (!tt::try_vec_grow(*raw_pidls, raw_pidls->size() + 1)) { sh_free_mem(pidl); return E_OUTOFMEMORY; }
                     raw_pidls->push_back(pidl);
                 }
             }
@@ -1863,7 +1922,7 @@ public:
     {
         if (!ppenum || !tt_shell::can_write(ppenum, sizeof(*ppenum))) return E_POINTER;
         std::vector<FORMATETC_s32> copy;
-        if (!sh_vec_grow(copy, fmts_.size())) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(copy, fmts_.size())) return E_OUTOFMEMORY;
         copy.assign(fmts_.begin(), fmts_.end());
         *ppenum = new (std::nothrow) StdEnumFormatEtc(std::move(copy));   /* from the start, as on Windows */
         return *ppenum ? S_OK : E_OUTOFMEMORY;
@@ -1997,7 +2056,7 @@ public:
                         snap.cf = e.cf;
                         snap.tymed = e.tymed;
                         if (e.tymed == 1u /* TYMED_HGLOBAL */) {
-                            if (!sh_vec_grow(snap.data, e.data.size())) { oom = true; break; }
+                            if (!tt::try_vec_grow(snap.data, e.data.size())) { oom = true; break; }
                             snap.data.assign(e.data.begin(), e.data.end());
                         } else if (e.tymed == 4u /* TYMED_ISTREAM */ || e.tymed == 8u /* TYMED_ISTORAGE */) {
                             snap.unk = e.unk;
@@ -2078,7 +2137,7 @@ public:
         {
             tt::ScopedLock g(lock_);
             for (const Extra &e : extra_) if (e.cf == fcopy.cfFormat && e.tymed == 1u) {
-                if (!sh_vec_grow(out, e.data.size())) { oom = true; break; }
+                if (!tt::try_vec_grow(out, e.data.size())) { oom = true; break; }
                 out.assign(e.data.begin(), e.data.end());
                 found = true;
                 break;
@@ -2149,7 +2208,7 @@ public:
             if (!src) return E_INVALIDARG;
             SIZE_T gsz = tt_GlobalSize(mcopy.hGlobal);
             if (gsz > 0) {
-                if (!sh_vec_grow(entry.data, gsz)) { tt_GlobalUnlock(mcopy.hGlobal); return E_OUTOFMEMORY; }
+                if (!tt::try_vec_grow(entry.data, gsz)) { tt_GlobalUnlock(mcopy.hGlobal); return E_OUTOFMEMORY; }
                 entry.data.resize(gsz);
                 if (!tt_peek_copy(entry.data.data(), src, gsz)) { tt_GlobalUnlock(mcopy.hGlobal); return E_INVALIDARG; }
             }
@@ -2193,7 +2252,7 @@ public:
                 old_slot = std::move(*slot);
                 has_old = true;
                 *slot = std::move(entry);
-            } else if (!sh_vec_grow(extra_, 1)) {
+            } else if (!tt::try_vec_grow(extra_, extra_.size() + 1)) {
                 old_slot = std::move(entry);
                 has_old = true;
                 oom = true;
@@ -2216,14 +2275,14 @@ public:
         std::vector<WORD> own{ cf_ida_ };
         if (!paths().empty()) own.insert(own.end(), { CF_HDROP_, cf_name_, cf_namew_ });
         for (WORD cf : own) {
-            if (!sh_vec_grow(all, 1)) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(all, all.size() + 1)) return E_OUTOFMEMORY;
             f.cfFormat = cf; all.push_back(f);
         }
         {
             tt::ScopedLock g(lock_);
             for (const Extra &e : extra_)
                 if (std::find(own.begin(), own.end(), e.cf) == own.end()) {
-                    if (!sh_vec_grow(all, 1)) return E_OUTOFMEMORY;
+                    if (!tt::try_vec_grow(all, all.size() + 1)) return E_OUTOFMEMORY;
                     f.cfFormat = e.cf; f.tymed = e.tymed; all.push_back(f);
                 }
         }
@@ -2244,7 +2303,7 @@ private:
         for (const auto &it : item_pidls_) {
             tt_shell::Loc l = tt_shell::walk(at, it.data());
             if (l.kind != tt_shell::Ns::Fs) return {};
-            if (!sh_vec_grow(all, 1)) return {};
+            if (!tt::try_vec_grow(all, all.size() + 1)) return {};
             all.push_back(std::move(l.path));
         }
         return all;
@@ -2273,12 +2332,12 @@ private:
             size_t cap = 0;
             if (!tt::checked_mul(text.size(), (size_t)4, &cap) || text.size() > (size_t)INT_MAX || cap > (size_t)INT_MAX) return false;
             std::vector<char> a;
-            if (cap && !sh_vec_grow(a, cap)) return false;
+            if (cap && !tt::try_vec_grow(a, cap)) return false;
             a.resize(cap);
             auto conv = TT_BUILTIN_FN("kernel32", WideCharToMultiByte, int, UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
             int n = conv && !text.empty() ? conv(0, 0, text.data(), (int)text.size(), a.data(), (int)a.size(), nullptr, nullptr) : 0;
             out.clear();
-            if (n <= 0 || !sh_vec_grow(out, (size_t)n)) return false;
+            if (n <= 0 || !tt::try_vec_grow(out, (size_t)n)) return false;
             out.assign(a.begin(), a.begin() + n);
             return true;
         }
@@ -2289,7 +2348,7 @@ private:
         size_t text_bytes = 0, total_bytes = 0;
         if (!tt::checked_mul(text.size(), sizeof(WCHAR), &text_bytes) ||
             !tt::checked_add(cf == CF_HDROP_ ? sizeof drop : (size_t)0, text_bytes, &total_bytes) ||
-            !sh_vec_grow(out, total_bytes))
+            !tt::try_vec_grow(out, total_bytes))
             return false;
         if (cf == CF_HDROP_) out.assign((uint8_t *)&drop, (uint8_t *)(&drop + 1));
         out.insert(out.end(), (const uint8_t *)text.data(), (const uint8_t *)(text.data() + text.size()));
@@ -2305,7 +2364,7 @@ private:
             return false;
         size_t off_cur = total;
         std::vector<UINT> offsets;
-        if (!sh_vec_grow(offsets, count_plus1)) return false;
+        if (!tt::try_vec_grow(offsets, count_plus1)) return false;
         if (off_cur > UINT32_MAX) return false;
         offsets.push_back((UINT)off_cur);
         if (!tt::checked_add(off_cur, folder_pidl_.size(), &off_cur) || off_cur > UINT32_MAX) return false;
@@ -2314,7 +2373,7 @@ private:
             if (!tt::checked_add(off_cur, it.size(), &off_cur) || off_cur > UINT32_MAX) return false;
         }
         out.clear();
-        if (!sh_vec_grow(out, off_cur)) return false;
+        if (!tt::try_vec_grow(out, off_cur)) return false;
         out.resize(off_cur);
         uint8_t *dst = out.data();
         UINT cidl = (UINT)item_pidls_.size();
@@ -2388,7 +2447,7 @@ void *tt_shell32_array_for_paths(const std::vector<wstr> &paths)
     for (const wstr &p : paths) {
         void *it = nullptr;
         if (tt_shell32_create_item_for_path(p.c_str(), IID_IShellItem_s32, &it) >= 0 && it) {
-            if (!sh_vec_grow(items, 1)) {
+            if (!tt::try_vec_grow(items, items.size() + 1)) {
                 static_cast<IShellItem_s32 *>(it)->Release();
                 for (auto *i : items) i->Release();
                 return nullptr;
@@ -3442,7 +3501,7 @@ static WINAPI HRESULT tt_SHCreateShellItemArray(const void *pidlParent, IShellFo
     if (!tt::checked_mul((size_t)cidl, sizeof(void *), &arr_bytes) || !tt_shell::can_read(ppidl, arr_bytes)) return E_INVALIDARG;
 
     std::vector<IShellItem_s32 *> items;
-    if (!sh_vec_grow(items, std::min<size_t>((size_t)cidl, 64u))) return E_OUTOFMEMORY;
+    if (!tt::try_vec_grow(items, std::min<size_t>((size_t)cidl, 64u))) return E_OUTOFMEMORY;
     HRESULT hr = S_OK;
     for (UINT i = 0; i < cidl; i++) {
         void *el = nullptr;
@@ -3450,7 +3509,7 @@ static WINAPI HRESULT tt_SHCreateShellItemArray(const void *pidlParent, IShellFo
         IShellItem_s32 *it = nullptr;
         hr = tt_SHCreateShellItem(pidlParent, psf, el, &it);
         if (hr < 0 || !it) break;
-        if (!sh_vec_grow(items, 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
+        if (!tt::try_vec_grow(items, items.size() + 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
         items.push_back(it);
     }
     if (hr >= 0) {
@@ -3474,7 +3533,7 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromShellItem(IShellItem_s32 *psi
     sh_free_mem(pidl);
     if (hr < 0) return hr;
     std::vector<IShellItem_s32 *> one;
-    if (!sh_vec_grow(one, 1)) { item->Release(); return E_OUTOFMEMORY; }
+    if (!tt::try_vec_grow(one, 1)) { item->Release(); return E_OUTOFMEMORY; }
     one.push_back(item);
     auto *arr = new (std::nothrow) ShellItemArrayImpl(std::move(one));
     for (auto *it : one) it->Release();
@@ -3495,7 +3554,7 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromIDLists(UINT cidl, const void
     if (!tt_peek_ptr(rgpidl, &first)) return E_INVALIDARG;
     if (!first) return E_OUTOFMEMORY;
     std::vector<IShellItem_s32 *> items;
-    if (!sh_vec_grow(items, std::min<size_t>((size_t)cidl, 64u))) return E_OUTOFMEMORY;
+    if (!tt::try_vec_grow(items, std::min<size_t>((size_t)cidl, 64u))) return E_OUTOFMEMORY;
     HRESULT hr = S_OK;
     const tt_shell::Pidl desktop = tt_shell::pidl_desktop();
     for (UINT i = 0; i < cidl; i++) {
@@ -3504,7 +3563,7 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromIDLists(UINT cidl, const void
         IShellItem_s32 *it = nullptr;
         hr = create_item_from_abs_pidl(el ? el : desktop.data(), IID_IShellItem_s32, (void **)&it);
         if (hr < 0 || !it) break;
-        if (!sh_vec_grow(items, 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
+        if (!tt::try_vec_grow(items, items.size() + 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
         items.push_back(it);
     }
     if (hr >= 0) {
@@ -3536,7 +3595,7 @@ static HRESULT items_from_hdrop(IDataObject_s32 *pdo, std::vector<IShellItem_s32
         IShellItem_s32 *it = nullptr;
         hr = tt_SHCreateItemFromParsingName(path.c_str(), nullptr, &IID_IShellItem_s32, (void **)&it);
         if (hr < 0 || !it) { if (hr >= 0) hr = E_FAIL; break; }
-        if (!sh_vec_grow(items, 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
+        if (!tt::try_vec_grow(items, items.size() + 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
         items.push_back(it);
     }
     if (rel_med) rel_med(&med);
@@ -3592,7 +3651,7 @@ static HRESULT items_from_data_object(IDataObject_s32 *pdo, std::vector<IShellIt
         IShellItem_s32 *it = nullptr;
         hr = tt_SHCreateShellItem(parent_pidl, nullptr, base + off, &it);
         if (hr < 0 || !it) break;
-        if (!sh_vec_grow(items, 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
+        if (!tt::try_vec_grow(items, items.size() + 1)) { it->Release(); hr = E_OUTOFMEMORY; break; }
         items.push_back(it);
     }
     tt_GlobalUnlock(med.hGlobal);
@@ -3664,10 +3723,18 @@ static WINAPI HRESULT tt_SHSetTemporaryPropertyForItem(IShellItem_s32 *psi, cons
     bool path_ok = safe_read_wstr(p, path);
     sh_free_mem(p);
     if (!path_ok) return E_FAIL;
-    IPropertyStore_s32 *ps = get_or_create_temp_prop_store(path, true);
-    if (!ps) return E_OUTOFMEMORY;
-    hr = ps->SetValue(propkey, propvar);
-    ps->Release();
+    PROPERTYKEY k_snap = {};
+    PROPVARIANT pv_snap = {};
+    if (!tt_probe_peek_copy(&k_snap, propkey, sizeof(k_snap)) ||
+        !tt_probe_peek_copy(&pv_snap, propvar, sizeof(pv_snap)))
+        return E_INVALIDARG;
+    bool clearing = (pv_snap.vt == VT_EMPTY);
+    std::string map_key;
+    TempPropBox *box = acquire_temp_prop_box(path, !clearing, &map_key);
+    if (!box) return clearing ? S_OK : E_OUTOFMEMORY;
+    TempPropRef ref(box);
+    hr = box->p->SetValue(&k_snap, &pv_snap);
+    if (clearing || hr < 0) prune_temp_prop_box_if_empty(map_key, box);
     return hr;
 }
 
@@ -3682,7 +3749,7 @@ static WINAPI HRESULT tt_SHCreateStdEnumFmtEtc(DWORD cfmt, const FORMATETC_s32 *
     }
     std::vector<FORMATETC_s32> fmts;
     if (cfmt > 0) {
-        if (!sh_vec_grow(fmts, (size_t)cfmt)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return E_OUTOFMEMORY; }
+        if (!tt::try_vec_grow(fmts, (size_t)cfmt)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return E_OUTOFMEMORY; }
         fmts.resize((size_t)cfmt);
         if (!tt_peek_copy(fmts.data(), afmt, bytes)) return E_INVALIDARG;
     }
@@ -3705,27 +3772,27 @@ static WINAPI HRESULT tt_CIDLData_CreateFromIDArray(const void *pidlFolder, UINT
     if (pidlFolder) {
         size_t sz = safe_pidl_size(pidlFolder);
         if (!sz) return E_INVALIDARG;
-        if (!sh_vec_grow(folder, sz)) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(folder, sz)) return E_OUTOFMEMORY;
         folder.resize(sz);
         if (!tt_peek_copy(folder.data(), pidlFolder, sz) || safe_pidl_size_bounded(folder.data(), sz) != sz)
             return E_INVALIDARG;
     } else {
-        if (!sh_vec_grow(folder, 2)) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(folder, 2)) return E_OUTOFMEMORY;
         folder.resize(2, 0);
     }
     std::vector<std::vector<uint8_t>> items;
-    if (cidl > 0 && !sh_vec_grow(items, std::min<size_t>((size_t)cidl, 64u))) return E_OUTOFMEMORY;
+    if (cidl > 0 && !tt::try_vec_grow(items, std::min<size_t>((size_t)cidl, 64u))) return E_OUTOFMEMORY;
     for (UINT i = 0; i < cidl; i++) {
         void *el = nullptr;
         if (!tt_peek_ptr(apidl + i, &el)) return E_INVALIDARG;
         size_t sz = safe_pidl_size(el);
         if (!sz) return E_INVALIDARG;
         std::vector<uint8_t> buf;
-        if (!sh_vec_grow(buf, sz)) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(buf, sz)) return E_OUTOFMEMORY;
         buf.resize(sz);
         if (!tt_peek_copy(buf.data(), el, sz) || safe_pidl_size_bounded(buf.data(), sz) != sz)
             return E_INVALIDARG;
-        if (!sh_vec_grow(items, 1)) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(items, items.size() + 1)) return E_OUTOFMEMORY;
         items.push_back(std::move(buf));
     }
     *ppdtobj = new (std::nothrow) CIDLDataObject(std::move(folder), std::move(items));
@@ -3811,11 +3878,10 @@ static WINAPI HRESULT tt_SHGetTemporaryPropertyForItem(IShellItem_s32 *psi, cons
     bool path_ok = safe_read_wstr(p, path);
     sh_free_mem(p);
     if (!path_ok) return E_FAIL;
-    IPropertyStore_s32 *ps = get_or_create_temp_prop_store(path, false);
-    if (!ps) return S_OK;
-    hr = ps->GetValue(propkey, ppropvar);
-    ps->Release();
-    return hr;
+    TempPropBox *box = acquire_temp_prop_box(path, false);
+    if (!box) return S_OK;
+    TempPropRef ref(box);
+    return box->p->GetValue(propkey, ppropvar);
 }
 
 static WINAPI HRESULT tt_SHGetAttributesFromDataObject(IDataObject_s32 *pdo, DWORD dwAttributeMask,
@@ -4063,7 +4129,8 @@ static WINAPI HRESULT tt_SHResolveLibrary(IShellItem_s32 *psiLibrary)
             first = false;
             if (!looks_like_xml_start(chunk, got)) break;
         }
-        if (!sh_vec_grow(raw, got)) { oom = true; break; }
+        size_t raw_need = 0;
+        if (!tt::checked_add(raw.size(), (size_t)got, &raw_need) || !tt::try_vec_grow(raw, raw_need)) { oom = true; break; }
         raw.insert(raw.end(), chunk, chunk + got);
         xml_end = scan.feed(raw);
         if (xml_end > 0) break;
