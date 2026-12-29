@@ -22064,3 +22064,7 @@ src/ntdll_rtl_ext.cpp                 ^test_h38_p1_probe_winapi_1440\b
 src/util/guest_copy.h                 ^test_h38_p1_probe_winapi_1440\b
 src/util/guest_probe.h                ^test_h38_p1_probe_winapi_1440\b
 tests/test_h38_p1_probe_winapi_1440.c ^test_h38_p1_probe_winapi_1440\b
+# test_h44_p1_scw_cxml_cat_1440: Hunt 44 P1/P2 (H44-SCW-02/03/04/07/08 cryptxml & wintrust_cat)
+src/cryptxml.cpp                      ^test_h44_p1_scw_cxml_cat_1440\b
+src/wintrust_cat.cpp                  ^test_h44_p1_scw_cxml_cat_1440\b
+tests/test_h44_p1_scw_cxml_cat_1440.c ^test_h44_p1_scw_cxml_cat_1440\b

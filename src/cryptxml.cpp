@@ -390,35 +390,128 @@ const char NS_XMLDSIG[]   = "http://www.w3.org/2000/09/xmldsig#";
 const char NS_XMLDSIG11[] = "http://www.w3.org/2009/xmldsig11#";
 const char NS_EXC_C14N[]  = "http://www.w3.org/2001/10/xml-exc-c14n#";
 
-/* ---- Stable arena owned by DocState so returned pointers remain valid until CryptXmlClose ---- */
+/* ---- Guest-heap (<2 GiB on non-LAA i386) helpers for public CRYPT_XML_* object graphs ---- */
+
+struct GuestDeleter {
+    void operator()(void *p) const noexcept { if (p) tt_heap_free(p); }
+};
+template <typename T>
+using GuestPtr = std::unique_ptr<T, GuestDeleter>;
+
+template <typename T>
+GuestPtr<T> guest_new_zero() noexcept
+{
+    return GuestPtr<T>((T *)tt_heap_alloc(sizeof(T), true));
+}
+
+template <typename T>
+struct GuestArray {
+    T *p_ = nullptr;
+    size_t n_ = 0;
+    size_t cap_ = 0;
+
+    GuestArray() = default;
+    GuestArray(const GuestArray &) = delete;
+    GuestArray &operator=(const GuestArray &) = delete;
+    GuestArray(GuestArray &&o) noexcept : p_(o.p_), n_(o.n_), cap_(o.cap_) { o.p_ = nullptr; o.n_ = o.cap_ = 0; }
+    GuestArray &operator=(GuestArray &&o) noexcept {
+        if (this != &o) { reset(); p_ = o.p_; n_ = o.n_; cap_ = o.cap_; o.p_ = nullptr; o.n_ = o.cap_ = 0; }
+        return *this;
+    }
+    ~GuestArray() { reset(); }
+
+    void reset() noexcept { if (p_) { tt_heap_free(p_); p_ = nullptr; } n_ = cap_ = 0; }
+    T *data() const noexcept { return p_; }
+    size_t size() const noexcept { return n_; }
+    bool empty() const noexcept { return n_ == 0; }
+    T *begin() noexcept { return p_; }
+    T *end() noexcept { return p_ + n_; }
+    const T *begin() const noexcept { return p_; }
+    const T *end() const noexcept { return p_ + n_; }
+
+    bool reserve(size_t want) noexcept {
+        if (want <= cap_) return true;
+        size_t grow = want;
+        if (cap_ && cap_ <= SIZE_MAX / 2u && cap_ * 2u > grow) grow = cap_ * 2u;
+        size_t bytes = 0;
+        if (!tt::checked_mul(grow, sizeof(T), &bytes)) {
+            grow = want;
+            if (!tt::checked_mul(grow, sizeof(T), &bytes)) return false;
+        }
+        void *nb = p_ ? tt_heap_realloc(p_, bytes, false) : tt_heap_alloc(bytes ? bytes : 1u, false);
+        if (!nb && grow > want) {
+            grow = want;
+            if (!tt::checked_mul(grow, sizeof(T), &bytes)) return false;
+            nb = p_ ? tt_heap_realloc(p_, bytes, false) : tt_heap_alloc(bytes ? bytes : 1u, false);
+        }
+        if (!nb) return false;
+        p_ = (T *)nb;
+        cap_ = grow;
+        return true;
+    }
+
+    bool push_back(const T &v) noexcept {
+        size_t next = 0;
+        if (!tt::checked_add(n_, (size_t)1u, &next) || !reserve(next)) return false;
+        p_[n_++] = v;
+        return true;
+    }
+
+    void pop_back() noexcept { if (n_) n_--; }
+
+    void erase_at(size_t idx) noexcept {
+        if (idx >= n_) return;
+        if (idx + 1u < n_) memmove(p_ + idx, p_ + idx + 1u, (n_ - idx - 1u) * sizeof(T));
+        n_--;
+    }
+};
+
+/* ---- Stable guest-heap arena owned by DocState so returned pointers remain valid until CryptXmlClose ---- */
 
 struct Arena {
-    std::vector<std::unique_ptr<WCHAR[]>> wstrings;
-    std::vector<std::unique_ptr<BYTE[]>>  blobs;
+    std::vector<void *> blocks;
     bool oom = false;
+
+    Arena() = default;
+    Arena(const Arena &) = delete;
+    Arena &operator=(const Arena &) = delete;
+    ~Arena() { for (void *p : blocks) tt_heap_free(p); }
 
     const WCHAR *dup_u8(const char *s)
     {
         if (!s) return nullptr;
-        std::u16string u16 = tt_utf8_to_u16(s);
-        auto buf = tt::try_make_unique<WCHAR[]>(u16.size() + 1);
+        size_t slen = strlen(s);
+        if (slen > (size_t)INT_MAX) { oom = true; return nullptr; }
+        int need = slen ? tt_utf8_to_utf16(s, (int)slen, nullptr, 0) : 0;
+        if (need < 0) { oom = true; return nullptr; }
+        size_t chars = 0, bytes = 0;
+        if (!tt::checked_add((size_t)need, (size_t)1u, &chars) ||
+            !tt::checked_mul(chars, sizeof(WCHAR), &bytes) ||
+            !tt::try_vec_grow(blocks, blocks.size() + 1u)) {
+            oom = true;
+            return nullptr;
+        }
+        WCHAR *buf = (WCHAR *)tt_heap_alloc(bytes, false);
         if (!buf) { oom = true; return nullptr; }
-        if (!u16.empty()) memcpy(buf.get(), u16.data(), u16.size() * sizeof(WCHAR));
-        buf[u16.size()] = 0;
-        const WCHAR *res = buf.get();
-        wstrings.push_back(std::move(buf));
-        return res;
+        int got = 0;
+        if (need > 0) {
+            got = tt_utf8_to_utf16(s, (int)slen, buf, need);
+            if (got < 0 || got > need) { tt_heap_free(buf); oom = true; return nullptr; }
+        }
+        buf[got] = 0;
+        blocks.push_back(buf);
+        return buf;
     }
 
     BYTE *dup_bytes(const void *src, size_t len)
     {
         if (!len || !src) return nullptr;
-        auto buf = tt::try_make_unique<BYTE[]>(len);
+        if (!tt::try_vec_grow(blocks, blocks.size() + 1u)) { oom = true; return nullptr; }
+        BYTE *buf = (BYTE *)tt_heap_alloc(len, false);
         if (!buf) { oom = true; return nullptr; }
-        memcpy(buf.get(), src, len);
-        BYTE *res = buf.get();
-        blobs.push_back(std::move(buf));
-        return res;
+        memcpy(buf, src, len);
+        blocks.push_back(buf);
+        return buf;
     }
 };
 
@@ -1098,39 +1191,39 @@ struct TransformState {
 };
 
 struct RefState {
-    HCRYPTXML_                  handle = nullptr;
-    CRYPT_XML_REFERENCE_        pub{};
-    CRYPT_XML_STATUS_           status{ sizeof(CRYPT_XML_STATUS_), STATUS_ERROR_NOT_RESOLVED, 0 };
-    bool                        has_uri = false;
-    std::string                 uri;
-    std::string                 digest_uri;
-    std::vector<BYTE>           digest_value;
-    std::vector<TransformState> transforms;
-    std::vector<CRYPT_XML_ALGORITHM_> pub_transforms;
+    HCRYPTXML_                       handle = nullptr;
+    GuestPtr<CRYPT_XML_REFERENCE_>   pub;
+    CRYPT_XML_STATUS_                status{ sizeof(CRYPT_XML_STATUS_), STATUS_ERROR_NOT_RESOLVED, 0 };
+    bool                             has_uri = false;
+    std::string                      uri;
+    std::string                      digest_uri;
+    std::vector<BYTE>                digest_value;
+    std::vector<TransformState>      transforms;
+    GuestArray<CRYPT_XML_ALGORITHM_> pub_transforms;
 };
 
 struct SigState {
-    HCRYPTXML_            handle = nullptr;
-    CRYPT_XML_SIGNATURE_  pub{};
-    CRYPT_XML_STATUS_     status{ sizeof(CRYPT_XML_STATUS_), STATUS_ERROR_NOT_RESOLVED, 0 };
-    xmlNodePtr            sig_node = nullptr;
-    xmlNodePtr            signed_info_node = nullptr;
-    std::string           c14n_uri;
-    std::vector<std::string> c14n_inc_ns;
-    std::string           sig_alg_uri;
-    std::vector<BYTE>     sig_value;
+    HCRYPTXML_                     handle = nullptr;
+    GuestPtr<CRYPT_XML_SIGNATURE_> pub;
+    CRYPT_XML_STATUS_              status{ sizeof(CRYPT_XML_STATUS_), STATUS_ERROR_NOT_RESOLVED, 0 };
+    xmlNodePtr                     sig_node = nullptr;
+    xmlNodePtr                     signed_info_node = nullptr;
+    std::string                    c14n_uri;
+    std::vector<std::string>       c14n_inc_ns;
+    std::string                    sig_alg_uri;
+    std::vector<BYTE>              sig_value;
 
     std::vector<std::unique_ptr<RefState>> refs;
-    std::vector<CRYPT_XML_REFERENCE_ *>    pub_ref_ptrs;
+    GuestArray<CRYPT_XML_REFERENCE_ *>     pub_ref_ptrs;
 
-    bool                                   has_key_info = false;
-    CRYPT_XML_KEY_INFO_                    pub_key_info{};
-    std::vector<CRYPT_XML_KEY_INFO_ITEM_>  pub_key_items;
-    std::vector<std::vector<CRYPT_XML_X509DATA_ITEM_>> pub_x509_lists;
+    bool                                            has_key_info = false;
+    GuestPtr<CRYPT_XML_KEY_INFO_>                   pub_key_info;
+    GuestArray<CRYPT_XML_KEY_INFO_ITEM_>            pub_key_items;
+    std::vector<GuestArray<CRYPT_XML_X509DATA_ITEM_>> pub_x509_lists;
 
-    std::vector<std::unique_ptr<CRYPT_XML_OBJECT_>> pub_objects;
-    std::vector<CRYPT_XML_OBJECT_ *>                pub_obj_ptrs;
-    std::vector<std::string>                        obj_xml_utf8;
+    std::vector<GuestPtr<CRYPT_XML_OBJECT_>> pub_objects;
+    GuestArray<CRYPT_XML_OBJECT_ *>          pub_obj_ptrs;
+    std::vector<std::string>                 obj_xml_utf8;
 
     /* Fixed-size single-allocation secret buffer (never realloc-relocates unwiped key bytes). */
     struct SecretBuf {
@@ -1169,18 +1262,18 @@ struct SigState {
 };
 
 struct DocState {
-    pthread_mutex_t       mtx = PTHREAD_MUTEX_INITIALIZER;
-    HCRYPTXML_            handle = nullptr;
-    xmlDocPtr             doc = nullptr;
-    Arena                 arena;
-    CRYPT_XML_DOC_CTXT_   pub{};
-    CRYPT_XML_STATUS_     status{ sizeof(CRYPT_XML_STATUS_), STATUS_ERROR_NOT_RESOLVED, 0 };
+    pthread_mutex_t                    mtx = PTHREAD_MUTEX_INITIALIZER;
+    HCRYPTXML_                         handle = nullptr;
+    xmlDocPtr                          doc = nullptr;
+    Arena                              arena;
+    GuestPtr<CRYPT_XML_DOC_CTXT_>      pub;
+    CRYPT_XML_STATUS_                  status{ sizeof(CRYPT_XML_STATUS_), STATUS_ERROR_NOT_RESOLVED, 0 };
     std::vector<std::unique_ptr<SigState>> sigs;
-    std::vector<CRYPT_XML_SIGNATURE_ *>    pub_sig_ptrs;
-    bool                  opened_to_encode = false;
-    bool                  emit_doc_decl = false;
-    bool                  closed = false;
-    CRYPT_XML_CHARSET_    output_charset = CHARSET_UTF8;
+    GuestArray<CRYPT_XML_SIGNATURE_ *> pub_sig_ptrs;
+    bool                               opened_to_encode = false;
+    bool                               emit_doc_decl = false;
+    bool                               closed = false;
+    CRYPT_XML_CHARSET_                 output_charset = CHARSET_UTF8;
 
     ~DocState()
     {
@@ -1281,11 +1374,12 @@ void find_id_nodes(xmlNodePtr cur, const std::string &id, std::vector<xmlNodePtr
 
 void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
 {
+    ss.pub_key_info = guest_new_zero<CRYPT_XML_KEY_INFO_>();
+    if (!ss.pub_key_info) { arena.oom = true; return; }
     ss.has_key_info = true;
-    ss.pub_key_info = {};
-    ss.pub_key_info.cbSize = sizeof(CRYPT_XML_KEY_INFO_);
+    ss.pub_key_info->cbSize = sizeof(CRYPT_XML_KEY_INFO_);
     std::string ki_id = get_prop_str(ki_node, "Id");
-    if (!ki_id.empty()) ss.pub_key_info.wszId = arena.dup_u8(ki_id.c_str());
+    if (!ki_id.empty()) ss.pub_key_info->wszId = arena.dup_u8(ki_id.c_str());
 
     for (xmlNodePtr child = ki_node->children; child; child = child->next) {
         if (child->type != XML_ELEMENT_NODE) continue;
@@ -1295,9 +1389,9 @@ void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
             item.dwType = KEYINFO_TYPE_KEYNAME;
             std::string kn = trim_ascii(node_text(child));
             item.wszKeyName = arena.dup_u8(kn.c_str());
-            ss.pub_key_items.push_back(item);
+            if (!ss.pub_key_items.push_back(item)) { arena.oom = true; return; }
         } else if (is_elem(child, NS_XMLDSIG, "X509Data")) {
-            std::vector<CRYPT_XML_X509DATA_ITEM_> xitems;
+            GuestArray<CRYPT_XML_X509DATA_ITEM_> xitems;
             for (xmlNodePtr xc = child->children; xc; xc = xc->next) {
                 if (xc->type != XML_ELEMENT_NODE) continue;
                 if (is_elem(xc, NS_XMLDSIG, "X509Certificate")) {
@@ -1307,7 +1401,7 @@ void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
                         xi.dwType = X509DATA_TYPE_CERTIFICATE;
                         xi.Certificate.cbData = (ULONG)der.size();
                         xi.Certificate.pbData = arena.dup_bytes(der.data(), der.size());
-                        xitems.push_back(xi);
+                        if (!xitems.push_back(xi)) { arena.oom = true; return; }
                         if (!ss.embedded_pkey) {
                             const unsigned char *p = der.data();
                             X509 *x = d2i_X509(nullptr, &p, (long)der.size());
@@ -1323,7 +1417,7 @@ void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
                     xi.dwType = X509DATA_TYPE_SUBJECT_NAME;
                     std::string sn = trim_ascii(node_text(xc));
                     xi.wszSubjectName = arena.dup_u8(sn.c_str());
-                    xitems.push_back(xi);
+                    if (!xitems.push_back(xi)) { arena.oom = true; return; }
                 } else if (is_elem(xc, NS_XMLDSIG, "X509SKI")) {
                     std::vector<BYTE> ski;
                     if (decode_base64(node_text(xc), ski) && !ski.empty()) {
@@ -1331,7 +1425,7 @@ void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
                         xi.dwType = X509DATA_TYPE_SKI;
                         xi.SKI.cbData = (ULONG)ski.size();
                         xi.SKI.pbData = arena.dup_bytes(ski.data(), ski.size());
-                        xitems.push_back(xi);
+                        if (!xitems.push_back(xi)) { arena.oom = true; return; }
                     }
                 } else if (is_elem(xc, NS_XMLDSIG, "X509IssuerSerial")) {
                     xmlNodePtr in = first_child_elem(xc, NS_XMLDSIG, "X509IssuerName");
@@ -1341,7 +1435,7 @@ void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
                         xi.dwType = X509DATA_TYPE_ISSUER_SERIAL;
                         xi.IssuerSerial.wszIssuer = arena.dup_u8(trim_ascii(node_text(in)).c_str());
                         xi.IssuerSerial.wszSerial = arena.dup_u8(trim_ascii(node_text(sn)).c_str());
-                        xitems.push_back(xi);
+                        if (!xitems.push_back(xi)) { arena.oom = true; return; }
                     }
                 } else if (is_elem(xc, NS_XMLDSIG, "X509CRL")) {
                     std::vector<BYTE> crl;
@@ -1350,17 +1444,18 @@ void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
                         xi.dwType = X509DATA_TYPE_CRL;
                         xi.CRL.cbData = (ULONG)crl.size();
                         xi.CRL.pbData = arena.dup_bytes(crl.data(), crl.size());
-                        xitems.push_back(xi);
+                        if (!xitems.push_back(xi)) { arena.oom = true; return; }
                     }
                 }
             }
             if (!xitems.empty()) {
+                if (!tt::try_vec_grow(ss.pub_x509_lists, ss.pub_x509_lists.size() + 1u)) { arena.oom = true; return; }
                 ss.pub_x509_lists.push_back(std::move(xitems));
                 CRYPT_XML_KEY_INFO_ITEM_ item{};
                 item.dwType = KEYINFO_TYPE_X509DATA;
                 /* rgX509Data pointers fixed up after loop so vector growth cannot invalidate them */
                 item.X509Data.cX509Data = (UINT)ss.pub_x509_lists.size() - 1u; /* temp index */
-                ss.pub_key_items.push_back(item);
+                if (!ss.pub_key_items.push_back(item)) { arena.oom = true; return; }
             }
         } else if (is_elem(child, NS_XMLDSIG, "KeyValue")) {
             xmlNodePtr rsa_n = first_child_elem(child, NS_XMLDSIG, "RSAKeyValue");
@@ -1381,7 +1476,7 @@ void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
                     item.KeyValue.RSAKeyValue.Modulus.pbData  = arena.dup_bytes(mod.data(), mod.size());
                     item.KeyValue.RSAKeyValue.Exponent.cbData = (ULONG)exp.size();
                     item.KeyValue.RSAKeyValue.Exponent.pbData = arena.dup_bytes(exp.data(), exp.size());
-                    ss.pub_key_items.push_back(item);
+                    if (!ss.pub_key_items.push_back(item)) { arena.oom = true; return; }
                     if (!ss.embedded_pkey)
                         ss.embedded_pkey = make_rsa_pubkey(mod.data(), mod.size(), exp.data(), exp.size());
                 }
@@ -1405,7 +1500,7 @@ void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
                     if (get_b64("J", j)) fill(item.KeyValue.DSAKeyValue.J, j);
                     if (get_b64("Seed", seed)) fill(item.KeyValue.DSAKeyValue.Seed, seed);
                     if (get_b64("PgenCounter", cnt)) fill(item.KeyValue.DSAKeyValue.Counter, cnt);
-                    ss.pub_key_items.push_back(item);
+                    if (!ss.pub_key_items.push_back(item)) { arena.oom = true; return; }
                     if (!ss.embedded_pkey)
                         ss.embedded_pkey = make_dsa_pubkey(p.data(), p.size(), q.data(), q.size(),
                                                            g.data(), g.size(), y.data(), y.size());
@@ -1431,7 +1526,7 @@ void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
                     item.KeyValue.ECDSAKeyValue.X.pbData = arena.dup_bytes(x, cm->coord_bytes);
                     item.KeyValue.ECDSAKeyValue.Y.cbData = (ULONG)cm->coord_bytes;
                     item.KeyValue.ECDSAKeyValue.Y.pbData = arena.dup_bytes(y, cm->coord_bytes);
-                    ss.pub_key_items.push_back(item);
+                    if (!ss.pub_key_items.push_back(item)) { arena.oom = true; return; }
                     if (!ss.embedded_pkey)
                         ss.embedded_pkey = make_ec_pubkey(cm->ossl, x, cm->coord_bytes, y, cm->coord_bytes, cm->coord_bytes);
                 }
@@ -1448,12 +1543,12 @@ void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
         }
     }
 
-    ss.pub_key_info.cKeyInfo  = (UINT)ss.pub_key_items.size();
-    ss.pub_key_info.rgKeyInfo = ss.pub_key_items.empty() ? nullptr : ss.pub_key_items.data();
+    ss.pub_key_info->cKeyInfo  = (UINT)ss.pub_key_items.size();
+    ss.pub_key_info->rgKeyInfo = ss.pub_key_items.empty() ? nullptr : ss.pub_key_items.data();
 
     if (ss.embedded_pkey) {
         if (pkey_to_bcrypt_handle(ss.embedded_pkey, ss.bcrypt_alg, ss.bcrypt_key))
-            ss.pub_key_info.hVerifyKey = ss.bcrypt_key;
+            ss.pub_key_info->hVerifyKey = ss.bcrypt_key;
     }
 }
 
@@ -1462,11 +1557,12 @@ void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
 HRESULT parse_signature_node(xmlNodePtr sig_node, SigState &ss, Arena &arena)
 {
     ss.sig_node = sig_node;
-    ss.pub = {};
-    ss.pub.cbSize = sizeof(CRYPT_XML_SIGNATURE_);
+    ss.pub = guest_new_zero<CRYPT_XML_SIGNATURE_>();
+    if (!ss.pub) return HR_E_OUTOFMEMORY;
+    ss.pub->cbSize = sizeof(CRYPT_XML_SIGNATURE_);
 
     std::string sig_id = get_prop_str(sig_node, "Id");
-    if (!sig_id.empty()) ss.pub.wszId = arena.dup_u8(sig_id.c_str());
+    if (!sig_id.empty()) ss.pub->wszId = arena.dup_u8(sig_id.c_str());
 
     /* Single-pass strict validation of <Signature> children:
      * SignedInfo (1), SignatureValue (1), KeyInfo (0..1), Object (0..N); reject duplicates & unexpected elements. */
@@ -1484,6 +1580,7 @@ HRESULT parse_signature_node(xmlNodePtr sig_node, SigState &ss, Arena &arena)
             if (ki_node) return HR_CRYPT_XML_E_UNEXPECTED_XML;
             ki_node = c;
         } else if (is_elem(c, NS_XMLDSIG, "Object")) {
+            if (!tt::try_vec_grow(obj_nodes, obj_nodes.size() + 1u)) return HR_E_OUTOFMEMORY;
             obj_nodes.push_back(c);
         } else {
             return HR_CRYPT_XML_E_UNEXPECTED_XML;
@@ -1492,9 +1589,9 @@ HRESULT parse_signature_node(xmlNodePtr sig_node, SigState &ss, Arena &arena)
     if (!si_node || !sv_node) return HR_CRYPT_XML_E_UNEXPECTED_XML;
 
     ss.signed_info_node = si_node;
-    ss.pub.SignedInfo.cbSize = sizeof(CRYPT_XML_SIGNED_INFO_);
+    ss.pub->SignedInfo.cbSize = sizeof(CRYPT_XML_SIGNED_INFO_);
     std::string si_id = get_prop_str(si_node, "Id");
-    if (!si_id.empty()) ss.pub.SignedInfo.wszId = arena.dup_u8(si_id.c_str());
+    if (!si_id.empty()) ss.pub->SignedInfo.wszId = arena.dup_u8(si_id.c_str());
 
     /* Single-pass strict validation of <SignedInfo> children:
      * CanonicalizationMethod (1), SignatureMethod (1), Reference (1..N). */
@@ -1509,6 +1606,7 @@ HRESULT parse_signature_node(xmlNodePtr sig_node, SigState &ss, Arena &arena)
             if (sm_node) return HR_CRYPT_XML_E_UNEXPECTED_XML;
             sm_node = c;
         } else if (is_elem(c, NS_XMLDSIG, "Reference")) {
+            if (!tt::try_vec_grow(ref_nodes, ref_nodes.size() + 1u)) return HR_E_OUTOFMEMORY;
             ref_nodes.push_back(c);
         } else {
             return HR_CRYPT_XML_E_UNEXPECTED_XML;
@@ -1521,28 +1619,29 @@ HRESULT parse_signature_node(xmlNodePtr sig_node, SigState &ss, Arena &arena)
     if (ss.c14n_uri.empty() || ss.sig_alg_uri.empty()) return HR_CRYPT_XML_E_UNEXPECTED_XML;
     ss.c14n_inc_ns = parse_inclusive_prefixes(c14n_node);
 
-    ss.pub.SignedInfo.Canonicalization.cbSize       = sizeof(CRYPT_XML_ALGORITHM_);
-    ss.pub.SignedInfo.Canonicalization.wszAlgorithm = arena.dup_u8(ss.c14n_uri.c_str());
-    ss.pub.SignedInfo.SignatureMethod.cbSize        = sizeof(CRYPT_XML_ALGORITHM_);
-    ss.pub.SignedInfo.SignatureMethod.wszAlgorithm  = arena.dup_u8(ss.sig_alg_uri.c_str());
+    ss.pub->SignedInfo.Canonicalization.cbSize       = sizeof(CRYPT_XML_ALGORITHM_);
+    ss.pub->SignedInfo.Canonicalization.wszAlgorithm = arena.dup_u8(ss.c14n_uri.c_str());
+    ss.pub->SignedInfo.SignatureMethod.cbSize        = sizeof(CRYPT_XML_ALGORITHM_);
+    ss.pub->SignedInfo.SignatureMethod.wszAlgorithm  = arena.dup_u8(ss.sig_alg_uri.c_str());
 
     /* Parse all <Reference> children of <SignedInfo> with strict child validation */
+    if (!ss.pub_ref_ptrs.reserve(ref_nodes.size()) || !tt::try_vec_grow(ss.refs, ref_nodes.size()))
+        return HR_E_OUTOFMEMORY;
     for (xmlNodePtr rc : ref_nodes) {
         auto rs = tt::try_make_unique<RefState>();
-        if (!rs) return HR_E_OUTOFMEMORY;
-        rs->pub = {};
-        rs->pub.cbSize = sizeof(CRYPT_XML_REFERENCE_);
+        if (!rs || !(rs->pub = guest_new_zero<CRYPT_XML_REFERENCE_>())) return HR_E_OUTOFMEMORY;
+        rs->pub->cbSize = sizeof(CRYPT_XML_REFERENCE_);
 
         std::string rid = get_prop_str(rc, "Id");
-        if (!rid.empty()) rs->pub.wszId = arena.dup_u8(rid.c_str());
+        if (!rid.empty()) rs->pub->wszId = arena.dup_u8(rid.c_str());
         std::string ruri;
         if (has_prop(rc, "URI", ruri)) {
             rs->has_uri = true;
             rs->uri = ruri;
-            rs->pub.wszUri = arena.dup_u8(ruri.c_str());
+            rs->pub->wszUri = arena.dup_u8(ruri.c_str());
         }
         std::string rtype = get_prop_str(rc, "Type");
-        if (!rtype.empty()) rs->pub.wszType = arena.dup_u8(rtype.c_str());
+        if (!rtype.empty()) rs->pub->wszType = arena.dup_u8(rtype.c_str());
 
         xmlNodePtr tfs_node = nullptr, dm_node = nullptr, dv_node = nullptr;
         for (xmlNodePtr c = rc->children; c; c = c->next) {
@@ -1569,49 +1668,55 @@ HRESULT parse_signature_node(xmlNodePtr sig_node, SigState &ss, Arena &arena)
                     return HR_CRYPT_XML_E_UNEXPECTED_XML;
                 std::string turi = get_prop_str(tf, "Algorithm");
                 if (turi.empty()) return HR_CRYPT_XML_E_UNEXPECTED_XML;
-                rs->transforms.push_back({ turi, parse_inclusive_prefixes(tf) });
                 CRYPT_XML_ALGORITHM_ alg{};
                 alg.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
                 alg.wszAlgorithm = arena.dup_u8(turi.c_str());
-                rs->pub_transforms.push_back(alg);
+                if (!alg.wszAlgorithm || !rs->pub_transforms.push_back(alg) ||
+                    !tt::try_vec_grow(rs->transforms, rs->transforms.size() + 1u))
+                    return HR_E_OUTOFMEMORY;
+                rs->transforms.push_back({ std::move(turi), parse_inclusive_prefixes(tf) });
             }
             if (rs->transforms.empty()) return HR_CRYPT_XML_E_UNEXPECTED_XML;
         }
-        rs->pub.cTransform  = (ULONG)rs->pub_transforms.size();
-        rs->pub.rgTransform = rs->pub_transforms.empty() ? nullptr : rs->pub_transforms.data();
+        rs->pub->cTransform  = (ULONG)rs->pub_transforms.size();
+        rs->pub->rgTransform = rs->pub_transforms.empty() ? nullptr : rs->pub_transforms.data();
 
         rs->digest_uri = get_prop_str(dm_node, "Algorithm");
         if (rs->digest_uri.empty()) return HR_CRYPT_XML_E_UNEXPECTED_XML;
-        rs->pub.DigestMethod.cbSize       = sizeof(CRYPT_XML_ALGORITHM_);
-        rs->pub.DigestMethod.wszAlgorithm = arena.dup_u8(rs->digest_uri.c_str());
+        rs->pub->DigestMethod.cbSize       = sizeof(CRYPT_XML_ALGORITHM_);
+        rs->pub->DigestMethod.wszAlgorithm = arena.dup_u8(rs->digest_uri.c_str());
 
         if (!decode_base64(node_text(dv_node), rs->digest_value) || rs->digest_value.empty())
             return HR_CRYPT_XML_E_UNEXPECTED_XML;
-        rs->pub.DigestValue.cbData = (ULONG)rs->digest_value.size();
-        rs->pub.DigestValue.pbData = arena.dup_bytes(rs->digest_value.data(), rs->digest_value.size());
+        rs->pub->DigestValue.cbData = (ULONG)rs->digest_value.size();
+        rs->pub->DigestValue.pbData = arena.dup_bytes(rs->digest_value.data(), rs->digest_value.size());
 
-        ss.pub_ref_ptrs.push_back(&rs->pub);
+        ss.pub_ref_ptrs.push_back(rs->pub.get());
         ss.refs.push_back(std::move(rs));
     }
 
-    ss.pub.SignedInfo.cReference   = (ULONG)ss.pub_ref_ptrs.size();
-    ss.pub.SignedInfo.rgpReference = ss.pub_ref_ptrs.data();
+    ss.pub->SignedInfo.cReference   = (ULONG)ss.pub_ref_ptrs.size();
+    ss.pub->SignedInfo.rgpReference = ss.pub_ref_ptrs.data();
 
     /* SignatureValue */
     if (!decode_base64(node_text(sv_node), ss.sig_value) || ss.sig_value.empty())
         return HR_CRYPT_XML_E_UNEXPECTED_XML;
-    ss.pub.SignatureValue.cbData = (ULONG)ss.sig_value.size();
-    ss.pub.SignatureValue.pbData = arena.dup_bytes(ss.sig_value.data(), ss.sig_value.size());
+    ss.pub->SignatureValue.cbData = (ULONG)ss.sig_value.size();
+    ss.pub->SignatureValue.pbData = arena.dup_bytes(ss.sig_value.data(), ss.sig_value.size());
 
     /* Optional KeyInfo */
     if (ki_node) {
         parse_key_info(ki_node, ss, arena);
-        ss.pub.pKeyInfo = &ss.pub_key_info;
+        if (arena.oom) return HR_E_OUTOFMEMORY;
+        ss.pub->pKeyInfo = ss.pub_key_info.get();
     }
 
     /* Optional Object elements */
+    if (!obj_nodes.empty() &&
+        (!ss.pub_obj_ptrs.reserve(obj_nodes.size()) || !tt::try_vec_grow(ss.pub_objects, obj_nodes.size())))
+        return HR_E_OUTOFMEMORY;
     for (xmlNodePtr oc : obj_nodes) {
-        auto ob = tt::try_make_unique<CRYPT_XML_OBJECT_>();
+        auto ob = guest_new_zero<CRYPT_XML_OBJECT_>();
         if (!ob) return HR_E_OUTOFMEMORY;
         ob->cbSize = sizeof(CRYPT_XML_OBJECT_);
         std::string oid = get_prop_str(oc, "Id");
@@ -1623,8 +1728,8 @@ HRESULT parse_signature_node(xmlNodePtr sig_node, SigState &ss, Arena &arena)
         ss.pub_obj_ptrs.push_back(ob.get());
         ss.pub_objects.push_back(std::move(ob));
     }
-    ss.pub.cObject   = (ULONG)ss.pub_obj_ptrs.size();
-    ss.pub.rgpObject = ss.pub_obj_ptrs.empty() ? nullptr : ss.pub_obj_ptrs.data();
+    ss.pub->cObject   = (ULONG)ss.pub_obj_ptrs.size();
+    ss.pub->rgpObject = ss.pub_obj_ptrs.empty() ? nullptr : ss.pub_obj_ptrs.data();
 
     return arena.oom ? HR_E_OUTOFMEMORY : HR_S_OK;
 }
@@ -2256,14 +2361,19 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
     }
 
     auto state = tt::try_make_shared<DocState>();
-    if (!state) {
+    if (!state || !(state->pub = guest_new_zero<CRYPT_XML_DOC_CTXT_>())) {
         xmlFreeDoc(doc);
         tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
         return HR_E_OUTOFMEMORY;
     }
     state->doc = doc;
-    state->pub.cbSize = sizeof(CRYPT_XML_DOC_CTXT_);
+    state->pub->cbSize = sizeof(CRYPT_XML_DOC_CTXT_);
 
+    if (!sig_nodes.empty() &&
+        (!state->pub_sig_ptrs.reserve(sig_nodes.size()) || !tt::try_vec_grow(state->sigs, sig_nodes.size()))) {
+        tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
+        return HR_E_OUTOFMEMORY;
+    }
     for (xmlNodePtr sn : sig_nodes) {
         auto ss = tt::try_make_unique<SigState>();
         if (!ss) {
@@ -2275,23 +2385,23 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
             tt_poke(phCryptXml, (HCRYPTXML_)nullptr);
             return hr;
         }
-        state->pub_sig_ptrs.push_back(&ss->pub);
+        state->pub_sig_ptrs.push_back(ss->pub.get());
         state->sigs.push_back(std::move(ss));
     }
 
-    state->pub.cSignature   = (ULONG)state->pub_sig_ptrs.size();
-    state->pub.rgpSignature = state->pub_sig_ptrs.empty() ? nullptr : state->pub_sig_ptrs.data();
+    state->pub->cSignature   = (ULONG)state->pub_sig_ptrs.size();
+    state->pub->rgpSignature = state->pub_sig_ptrs.empty() ? nullptr : state->pub_sig_ptrs.data();
 
     /* Register document handle and child signature/reference handles atomically */
     bool reg_ok = true;
     {
         tt::ScopedLock lk(g_handle_lock);
         auto rollback_handles = [&]() {
-            if (state->handle) { g_handles.erase((uintptr_t)state->handle); state->handle = nullptr; state->pub.hDocCtxt = nullptr; }
+            if (state->handle) { g_handles.erase((uintptr_t)state->handle); state->handle = nullptr; state->pub->hDocCtxt = nullptr; }
             for (auto &sp : state->sigs) {
-                if (sp->handle) { g_handles.erase((uintptr_t)sp->handle); sp->handle = nullptr; sp->pub.hSignature = nullptr; }
+                if (sp->handle) { g_handles.erase((uintptr_t)sp->handle); sp->handle = nullptr; sp->pub->hSignature = nullptr; }
                 for (auto &rp : sp->refs) {
-                    if (rp->handle) { g_handles.erase((uintptr_t)rp->handle); rp->handle = nullptr; rp->pub.hReference = nullptr; }
+                    if (rp->handle) { g_handles.erase((uintptr_t)rp->handle); rp->handle = nullptr; rp->pub->hReference = nullptr; }
                 }
             }
         };
@@ -2299,17 +2409,17 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
         if (!state->handle) {
             reg_ok = false;
         } else {
-            state->pub.hDocCtxt = state->handle;
+            state->pub->hDocCtxt = state->handle;
             for (size_t si = 0; reg_ok && si < state->sigs.size(); si++) {
                 SigState &ss = *state->sigs[si];
                 ss.handle = alloc_handle_locked({ HandleKind::Sig, state, si, 0 });
                 if (!ss.handle) { reg_ok = false; break; }
-                ss.pub.hSignature = ss.handle;
+                ss.pub->hSignature = ss.handle;
                 for (size_t ri = 0; ri < ss.refs.size(); ri++) {
                     RefState &rs = *ss.refs[ri];
                     rs.handle = alloc_handle_locked({ HandleKind::Ref, state, si, ri });
                     if (!rs.handle) { reg_ok = false; break; }
-                    rs.pub.hReference = rs.handle;
+                    rs.pub->hReference = rs.handle;
                 }
             }
             if (!reg_ok) rollback_handles();
@@ -2339,7 +2449,7 @@ static WINAPI HRESULT tt_CryptXmlGetDocContext(HCRYPTXML_ hCryptXml, const CRYPT
         return HR_CRYPT_XML_E_HANDLE;
     }
 
-    return tt_poke(ppStruct, (const CRYPT_XML_DOC_CTXT_ *)&e.doc->pub) ? HR_S_OK : HR_E_INVALIDARG;
+    return tt_poke(ppStruct, (const CRYPT_XML_DOC_CTXT_ *)e.doc->pub.get()) ? HR_S_OK : HR_E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_CryptXmlGetSignature(HCRYPTXML_ hCryptXml, const CRYPT_XML_SIGNATURE_ **ppStruct)
@@ -2357,7 +2467,7 @@ static WINAPI HRESULT tt_CryptXmlGetSignature(HCRYPTXML_ hCryptXml, const CRYPT_
     {
         tt::ScopedLock dlk(e.doc->mtx);
         if (e.sig_idx < e.doc->sigs.size())
-            pub = &e.doc->sigs[e.sig_idx]->pub;
+            pub = e.doc->sigs[e.sig_idx]->pub.get();
     }
     if (!tt_poke(ppStruct, pub)) return HR_E_INVALIDARG;
     return pub ? HR_S_OK : HR_CRYPT_XML_E_HANDLE;
@@ -2553,22 +2663,17 @@ static WINAPI HRESULT tt_CryptXmlClose(HCRYPTXML_ hCryptXml)
         g_handles.erase(it);
     }
     if (to_free) {
-        /* Preserve lock order doc->mtx -> g_handle_lock: mark closed and erase child handles while holding to_free->mtx
-         * so concurrent CryptXmlCreateReference cannot publish orphan child handles after close. */
+        /* Preserve lock order doc->mtx -> g_handle_lock: mark closed and erase child handles directly with zero allocations. */
         tt::ScopedLock dlk(to_free->mtx);
         if (to_free->closed) return HR_CRYPT_XML_E_HANDLE;
         to_free->closed = true;
-        std::vector<uintptr_t> child_handles;
-        if (to_free->handle) child_handles.push_back((uintptr_t)to_free->handle);
+        tt::ScopedLock lk(g_handle_lock);
+        if (to_free->handle) g_handles.erase((uintptr_t)to_free->handle);
         for (const auto &sp : to_free->sigs) {
-            if (sp->handle) child_handles.push_back((uintptr_t)sp->handle);
+            if (sp->handle) g_handles.erase((uintptr_t)sp->handle);
             for (const auto &rp : sp->refs) {
-                if (rp->handle) child_handles.push_back((uintptr_t)rp->handle);
+                if (rp->handle) g_handles.erase((uintptr_t)rp->handle);
             }
-        }
-        if (!child_handles.empty()) {
-            tt::ScopedLock lk(g_handle_lock);
-            for (uintptr_t ch : child_handles) g_handles.erase(ch);
         }
     }
     return HR_S_OK;
@@ -2589,7 +2694,7 @@ static WINAPI HRESULT tt_CryptXmlGetReference(HCRYPTXML_ hCryptXml, const CRYPT_
     {
         tt::ScopedLock dlk(e.doc->mtx);
         if (e.sig_idx < e.doc->sigs.size() && e.ref_idx < e.doc->sigs[e.sig_idx]->refs.size())
-            pub = &e.doc->sigs[e.sig_idx]->refs[e.ref_idx]->pub;
+            pub = e.doc->sigs[e.sig_idx]->refs[e.ref_idx]->pub.get();
     }
     if (!tt_poke(ppStruct, pub)) return HR_E_INVALIDARG;
     return pub ? HR_S_OK : HR_CRYPT_XML_E_HANDLE;
@@ -2780,9 +2885,9 @@ static WINAPI HRESULT tt_CryptXmlOpenToEncode(const CRYPT_XML_TRANSFORM_CHAIN_CO
     if (wszId && !read_wstr_u8(wszId, sig_id)) return HR_E_INVALIDARG;
 
     auto state = tt::try_make_shared<DocState>();
-    if (!state) return HR_E_OUTOFMEMORY;
+    if (!state || !(state->pub = guest_new_zero<CRYPT_XML_DOC_CTXT_>())) return HR_E_OUTOFMEMORY;
     state->opened_to_encode = true;
-    state->pub.cbSize = sizeof(CRYPT_XML_DOC_CTXT_);
+    state->pub->cbSize = sizeof(CRYPT_XML_DOC_CTXT_);
     state->status = { sizeof(CRYPT_XML_STATUS_), STATUS_NO_ERROR, STATUS_OPENED_TO_ENCODE };
 
     if (cProperty > 0) {
@@ -2809,34 +2914,37 @@ static WINAPI HRESULT tt_CryptXmlOpenToEncode(const CRYPT_XML_TRANSFORM_CHAIN_CO
     }
 
     auto ss = tt::try_make_unique<SigState>();
-    if (!ss) return HR_E_OUTOFMEMORY;
-    ss->pub.cbSize = sizeof(CRYPT_XML_SIGNATURE_);
-    ss->pub.SignedInfo.cbSize = sizeof(CRYPT_XML_SIGNED_INFO_);
+    if (!ss || !(ss->pub = guest_new_zero<CRYPT_XML_SIGNATURE_>())) return HR_E_OUTOFMEMORY;
+    ss->pub->cbSize = sizeof(CRYPT_XML_SIGNATURE_);
+    ss->pub->SignedInfo.cbSize = sizeof(CRYPT_XML_SIGNED_INFO_);
     ss->status = { sizeof(CRYPT_XML_STATUS_), STATUS_NO_ERROR, STATUS_OPENED_TO_ENCODE };
     if (!sig_id.empty()) {
-        ss->sig_id_utf8 = sig_id;
-        ss->pub.wszId = state->arena.dup_u8(sig_id.c_str());
-        if (!ss->pub.wszId) return HR_E_OUTOFMEMORY;
+        ss->pub->wszId = state->arena.dup_u8(sig_id.c_str());
+        if (!ss->pub->wszId) return HR_E_OUTOFMEMORY;
+        ss->sig_id_utf8 = std::move(sig_id);
     }
-    state->pub_sig_ptrs.push_back(&ss->pub);
+    if (!state->pub_sig_ptrs.reserve(state->pub_sig_ptrs.size() + 1u) ||
+        !tt::try_vec_grow(state->sigs, state->sigs.size() + 1u))
+        return HR_E_OUTOFMEMORY;
+    state->pub_sig_ptrs.push_back(ss->pub.get());
     state->sigs.push_back(std::move(ss));
-    state->pub.cSignature = 1;
-    state->pub.rgpSignature = state->pub_sig_ptrs.data();
+    state->pub->cSignature = 1;
+    state->pub->rgpSignature = state->pub_sig_ptrs.data();
 
     HCRYPTXML_ hsig = nullptr;
     {
         tt::ScopedLock lk(g_handle_lock);
         state->handle = alloc_handle_locked({ HandleKind::Doc, state, 0, 0 });
         if (state->handle) {
-            state->pub.hDocCtxt = state->handle;
+            state->pub->hDocCtxt = state->handle;
             hsig = alloc_handle_locked({ HandleKind::Sig, state, 0, 0 });
             if (!hsig) {
                 g_handles.erase((uintptr_t)state->handle);
                 state->handle = nullptr;
-                state->pub.hDocCtxt = nullptr;
+                state->pub->hDocCtxt = nullptr;
             } else {
                 state->sigs[0]->handle = hsig;
-                state->sigs[0]->pub.hSignature = hsig;
+                state->sigs[0]->pub->hSignature = hsig;
             }
         }
     }
@@ -2916,7 +3024,7 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
         tt::ScopedLock dlk(e.doc->mtx);
         if (e.doc->closed || e.sig_idx >= e.doc->sigs.size()) return HR_CRYPT_XML_E_HANDLE;
         SigState &ss = *e.doc->sigs[e.sig_idx];
-        auto ob = tt::try_make_unique<CRYPT_XML_OBJECT_>();
+        auto ob = guest_new_zero<CRYPT_XML_OBJECT_>();
         if (!ob) return HR_E_OUTOFMEMORY;
         ob->cbSize = sizeof(CRYPT_XML_OBJECT_);
         if (!oid.empty() && !(ob->wszId       = e.doc->arena.dup_u8(oid.c_str()))) return HR_E_OUTOFMEMORY;
@@ -2926,14 +3034,34 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
         ob->Encoded.cbData = (ULONG)obj_utf8.size();
         ob->Encoded.pbData = e.doc->arena.dup_bytes(obj_utf8.data(), obj_utf8.size());
         if (!ob->Encoded.pbData) return HR_E_OUTOFMEMORY;
+        if (!ss.pub_obj_ptrs.reserve(ss.pub_obj_ptrs.size() + 1u) ||
+            !tt::try_vec_grow(ss.pub_objects, ss.pub_objects.size() + 1u) ||
+            !tt::try_vec_grow(ss.obj_xml_utf8, ss.obj_xml_utf8.size() + 1u))
+            return HR_E_OUTOFMEMORY;
         ret_ptr = ob.get();
         ss.pub_obj_ptrs.push_back(ob.get());
         ss.pub_objects.push_back(std::move(ob));
         ss.obj_xml_utf8.push_back(std::move(obj_utf8));
-        ss.pub.cObject = (ULONG)ss.pub_obj_ptrs.size();
-        ss.pub.rgpObject = ss.pub_obj_ptrs.data();
+        ss.pub->cObject = (ULONG)ss.pub_obj_ptrs.size();
+        ss.pub->rgpObject = ss.pub_obj_ptrs.data();
     }
-    if (ppObject && !tt_poke(ppObject, ret_ptr)) return HR_E_INVALIDARG;
+    if (ppObject && !tt_poke(ppObject, ret_ptr)) {
+        tt::ScopedLock dlk(e.doc->mtx);
+        if (!e.doc->closed && e.sig_idx < e.doc->sigs.size()) {
+            SigState &ss = *e.doc->sigs[e.sig_idx];
+            for (size_t i = ss.pub_objects.size(); i > 0; i--) {
+                if (ss.pub_objects[i - 1u].get() == ret_ptr) {
+                    ss.pub_objects.erase(ss.pub_objects.begin() + (ptrdiff_t)(i - 1u));
+                    ss.pub_obj_ptrs.erase_at(i - 1u);
+                    ss.obj_xml_utf8.erase(ss.obj_xml_utf8.begin() + (ptrdiff_t)(i - 1u));
+                    ss.pub->cObject = (ULONG)ss.pub_obj_ptrs.size();
+                    ss.pub->rgpObject = ss.pub_obj_ptrs.empty() ? nullptr : ss.pub_obj_ptrs.data();
+                    break;
+                }
+            }
+        }
+        return HR_E_INVALIDARG;
+    }
     return HR_S_OK;
 }
 
@@ -2975,6 +3103,7 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
             std::string tu;
             if (!ta.wszAlgorithm || !read_wstr_u8(ta.wszAlgorithm, tu) || tu.empty())
                 return HR_CRYPT_XML_E_TRANSFORM;
+            if (!tt::try_vec_grow(tf_uris, tf_uris.size() + 1u)) return HR_E_OUTOFMEMORY;
             tf_uris.push_back(std::move(tu));
         }
     }
@@ -2990,34 +3119,37 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
             return HR_CRYPT_XML_E_HANDLE;
         SigState &ss = *e.doc->sigs[e.sig_idx];
         auto rs = tt::try_make_unique<RefState>();
-        if (!rs) return HR_E_OUTOFMEMORY;
-        rs->pub.cbSize = sizeof(CRYPT_XML_REFERENCE_);
-        if (!sid.empty() && !(rs->pub.wszId = e.doc->arena.dup_u8(sid.c_str()))) return HR_E_OUTOFMEMORY;
+        if (!rs || !(rs->pub = guest_new_zero<CRYPT_XML_REFERENCE_>())) return HR_E_OUTOFMEMORY;
+        rs->pub->cbSize = sizeof(CRYPT_XML_REFERENCE_);
+        if (!sid.empty() && !(rs->pub->wszId = e.doc->arena.dup_u8(sid.c_str()))) return HR_E_OUTOFMEMORY;
         if (wszURI) {
             rs->has_uri = true;
-            rs->uri = suri;
-            rs->pub.wszUri = e.doc->arena.dup_u8(suri.c_str());
-            if (!rs->pub.wszUri) return HR_E_OUTOFMEMORY;
+            rs->pub->wszUri = e.doc->arena.dup_u8(suri.c_str());
+            if (!rs->pub->wszUri) return HR_E_OUTOFMEMORY;
+            rs->uri = std::move(suri);
         }
-        if (!stype.empty() && !(rs->pub.wszType = e.doc->arena.dup_u8(stype.c_str()))) return HR_E_OUTOFMEMORY;
-        rs->digest_uri = digest_uri;
-        rs->pub.DigestMethod.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
-        rs->pub.DigestMethod.wszAlgorithm = e.doc->arena.dup_u8(digest_uri.c_str());
-        if (!rs->pub.DigestMethod.wszAlgorithm) return HR_E_OUTOFMEMORY;
-        for (const auto &tu : tf_uris) {
-            rs->transforms.push_back({ tu, {} });
+        if (!stype.empty() && !(rs->pub->wszType = e.doc->arena.dup_u8(stype.c_str()))) return HR_E_OUTOFMEMORY;
+        rs->pub->DigestMethod.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
+        rs->pub->DigestMethod.wszAlgorithm = e.doc->arena.dup_u8(digest_uri.c_str());
+        if (!rs->pub->DigestMethod.wszAlgorithm) return HR_E_OUTOFMEMORY;
+        rs->digest_uri = std::move(digest_uri);
+        if (!tf_uris.empty() &&
+            (!tt::try_vec_grow(rs->transforms, tf_uris.size()) || !rs->pub_transforms.reserve(tf_uris.size())))
+            return HR_E_OUTOFMEMORY;
+        for (auto &tu : tf_uris) {
             CRYPT_XML_ALGORITHM_ pa{};
             pa.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
             pa.wszAlgorithm = e.doc->arena.dup_u8(tu.c_str());
             if (!pa.wszAlgorithm) return HR_E_OUTOFMEMORY;
             rs->pub_transforms.push_back(pa);
+            rs->transforms.push_back({ std::move(tu), {} });
         }
-        rs->pub.cTransform = (ULONG)rs->pub_transforms.size();
-        rs->pub.rgTransform = rs->pub_transforms.empty() ? nullptr : rs->pub_transforms.data();
+        rs->pub->cTransform = (ULONG)rs->pub_transforms.size();
+        rs->pub->rgTransform = rs->pub_transforms.empty() ? nullptr : rs->pub_transforms.data();
         rs->status = { sizeof(CRYPT_XML_STATUS_), STATUS_NO_ERROR, STATUS_OPENED_TO_ENCODE };
 
-        if (!tt::try_vec_grow(ss.pub_ref_ptrs, ss.pub_ref_ptrs.size() + 1) ||
-            !tt::try_vec_grow(ss.refs, ss.refs.size() + 1))
+        if (!ss.pub_ref_ptrs.reserve(ss.pub_ref_ptrs.size() + 1u) ||
+            !tt::try_vec_grow(ss.refs, ss.refs.size() + 1u))
             return HR_E_OUTOFMEMORY;
         size_t ref_idx = ss.refs.size();
         {
@@ -3026,11 +3158,11 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
         }
         if (!href) return HR_E_OUTOFMEMORY;
         rs->handle = href;
-        rs->pub.hReference = href;
-        ss.pub_ref_ptrs.push_back(&rs->pub);
+        rs->pub->hReference = href;
+        ss.pub_ref_ptrs.push_back(rs->pub.get());
         ss.refs.push_back(std::move(rs));
-        ss.pub.SignedInfo.cReference = (ULONG)ss.pub_ref_ptrs.size();
-        ss.pub.SignedInfo.rgpReference = ss.pub_ref_ptrs.data();
+        ss.pub->SignedInfo.cReference = (ULONG)ss.pub_ref_ptrs.size();
+        ss.pub->SignedInfo.rgpReference = ss.pub_ref_ptrs.data();
     }
 
     if (!tt_poke(phReference, href)) {
@@ -3044,8 +3176,8 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
             if (!ss.refs.empty() && ss.refs.back()->handle == href) {
                 ss.refs.pop_back();
                 ss.pub_ref_ptrs.pop_back();
-                ss.pub.SignedInfo.cReference = (ULONG)ss.pub_ref_ptrs.size();
-                ss.pub.SignedInfo.rgpReference = ss.pub_ref_ptrs.empty() ? nullptr : ss.pub_ref_ptrs.data();
+                ss.pub->SignedInfo.cReference = (ULONG)ss.pub_ref_ptrs.size();
+                ss.pub->SignedInfo.rgpReference = ss.pub_ref_ptrs.empty() ? nullptr : ss.pub_ref_ptrs.data();
             }
         }
         return HR_E_INVALIDARG;
@@ -3078,6 +3210,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
             if (e.doc->closed || e.sig_idx >= e.doc->sigs.size() || e.ref_idx >= e.doc->sigs[e.sig_idx]->refs.size())
                 return HR_CRYPT_XML_E_HANDLE;
             const RefState &rs = *e.doc->sigs[e.sig_idx]->refs[e.ref_idx];
+            if (!tt::try_str_reserve(digest_uri, rs.digest_uri.size())) return HR_E_OUTOFMEMORY;
             digest_uri = rs.digest_uri;
             /* Same-document XML references (#... or "") or XML transforms expect XML input unless DATA_TRANSFORMED */
             need_xml = !(dwFlags & CRYPT_XML_DIGEST_REFERENCE_DATA_TRANSFORMED_) &&
@@ -3206,7 +3339,30 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
                 EVP_MD_CTX_free(ctx);
                 return HR_CRYPT_XML_E_HANDLE;
             }
-            tfs = e2.doc->sigs[e2.sig_idx]->refs[e2.ref_idx]->transforms;
+            const auto &src_tfs = e2.doc->sigs[e2.sig_idx]->refs[e2.ref_idx]->transforms;
+            bool copy_ok = tt::try_vec_grow(tfs, src_tfs.size());
+            for (size_t i = 0; copy_ok && i < src_tfs.size(); i++) {
+                TransformState ts;
+                if (!tt::try_str_reserve(ts.uri, src_tfs[i].uri.size()) ||
+                    !tt::try_vec_grow(ts.inc_ns, src_tfs[i].inc_ns.size())) {
+                    copy_ok = false;
+                    break;
+                }
+                ts.uri = src_tfs[i].uri;
+                for (const auto &ns : src_tfs[i].inc_ns) {
+                    std::string ns_copy;
+                    if (!tt::try_str_reserve(ns_copy, ns.size())) { copy_ok = false; break; }
+                    ns_copy = ns;
+                    ts.inc_ns.push_back(std::move(ns_copy));
+                }
+                if (copy_ok) tfs.push_back(std::move(ts));
+            }
+            if (!copy_ok) {
+                xmlFreeDoc(xdoc);
+                ctx_undo.end();
+                EVP_MD_CTX_free(ctx);
+                return HR_E_OUTOFMEMORY;
+            }
         }
         std::vector<BYTE> octets;
         DWORD tf_err = STATUS_NO_ERROR;
@@ -3245,11 +3401,12 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
         return HR_CRYPT_XML_E_HANDLE;
     RefState &rs = *e.doc->sigs[e.sig_idx]->refs[e.ref_idx];
     if (e.doc->opened_to_encode) {
+        if (!tt::try_vec_grow(rs.digest_value, dlen)) return HR_E_OUTOFMEMORY;
         BYTE *dp = e.doc->arena.dup_bytes(digest, dlen);
         if (!dp) return HR_E_OUTOFMEMORY;
         rs.digest_value.assign(digest, digest + dlen);
-        rs.pub.DigestValue.cbData = dlen;
-        rs.pub.DigestValue.pbData = dp;
+        rs.pub->DigestValue.cbData = dlen;
+        rs.pub->DigestValue.pbData = dp;
         rs.status.dwErrorStatus = STATUS_NO_ERROR;
         rs.status.dwInfoStatus |= STATUS_DIGEST_VALID;
         return HR_S_OK;
@@ -3477,8 +3634,8 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
                             xmlFreeDoc(tdoc);
                             return HR_E_OUTOFMEMORY;
                         }
-                        rp->pub.DigestValue.cbData = (ULONG)rp->digest_value.size();
-                        rp->pub.DigestValue.pbData = dp;
+                        rp->pub->DigestValue.cbData = (ULONG)rp->digest_value.size();
+                        rp->pub->DigestValue.pbData = dp;
                     }
                 }
                 xmlFreeDoc(tdoc);
@@ -3493,14 +3650,14 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
     si_xml += "<SignatureMethod Algorithm=\"" + tt_xml_escape_u8(sig_uri, TT_XML_ESC_ATTR) + "\"/>";
     for (const auto &rp : ss.refs) {
         si_xml += "<Reference";
-        if (rp->pub.wszId) {
+        if (rp->pub->wszId) {
             std::string id8;
-            if (read_wstr_u8(rp->pub.wszId, id8)) si_xml += " Id=\"" + tt_xml_escape_u8(id8, TT_XML_ESC_ATTR) + "\"";
+            if (read_wstr_u8(rp->pub->wszId, id8)) si_xml += " Id=\"" + tt_xml_escape_u8(id8, TT_XML_ESC_ATTR) + "\"";
         }
         if (rp->has_uri) si_xml += " URI=\"" + tt_xml_escape_u8(rp->uri, TT_XML_ESC_ATTR) + "\"";
-        if (rp->pub.wszType) {
+        if (rp->pub->wszType) {
             std::string ty8;
-            if (read_wstr_u8(rp->pub.wszType, ty8)) si_xml += " Type=\"" + tt_xml_escape_u8(ty8, TT_XML_ESC_ATTR) + "\"";
+            if (read_wstr_u8(rp->pub->wszType, ty8)) si_xml += " Type=\"" + tt_xml_escape_u8(ty8, TT_XML_ESC_ATTR) + "\"";
         }
         si_xml += ">";
         if (!rp->transforms.empty()) {
@@ -3563,16 +3720,16 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
     BYTE *sig_pb = sig_bytes.empty() ? nullptr : e.doc->arena.dup_bytes(sig_bytes.data(), sig_bytes.size());
     if (!c14n_w || !sig_w || (!sig_bytes.empty() && !sig_pb)) return HR_E_OUTOFMEMORY;
 
-    ss.c14n_uri = c14n_uri;
-    ss.sig_alg_uri = sig_uri;
-    ss.sig_value = sig_bytes;
+    ss.c14n_uri = std::move(c14n_uri);
+    ss.sig_alg_uri = std::move(sig_uri);
+    ss.sig_value = std::move(sig_bytes);
     ss.encoded_xml_utf8 = std::move(full_xml);
-    ss.pub.SignedInfo.Canonicalization.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
-    ss.pub.SignedInfo.Canonicalization.wszAlgorithm = c14n_w;
-    ss.pub.SignedInfo.SignatureMethod.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
-    ss.pub.SignedInfo.SignatureMethod.wszAlgorithm = sig_w;
-    ss.pub.SignatureValue.cbData = (ULONG)sig_bytes.size();
-    ss.pub.SignatureValue.pbData = sig_pb;
+    ss.pub->SignedInfo.Canonicalization.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
+    ss.pub->SignedInfo.Canonicalization.wszAlgorithm = c14n_w;
+    ss.pub->SignedInfo.SignatureMethod.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
+    ss.pub->SignedInfo.SignatureMethod.wszAlgorithm = sig_w;
+    ss.pub->SignatureValue.cbData = (ULONG)ss.sig_value.size();
+    ss.pub->SignatureValue.pbData = sig_pb;
     ss.status.dwErrorStatus = STATUS_NO_ERROR;
     ss.status.dwInfoStatus |= STATUS_SIGNATURE_VALID | STATUS_DIGEST_VALID;
     return HR_S_OK;
@@ -3626,14 +3783,14 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
                         xml_utf8 += "<SignatureMethod Algorithm=\"" + tt_xml_escape_u8(ss.sig_alg_uri, TT_XML_ESC_ATTR) + "\"/>";
                     for (const auto &rp : ss.refs) {
                         xml_utf8 += "<Reference";
-                        if (rp->pub.wszId) {
+                        if (rp->pub->wszId) {
                             std::string id8;
-                            if (read_wstr_u8(rp->pub.wszId, id8)) xml_utf8 += " Id=\"" + tt_xml_escape_u8(id8, TT_XML_ESC_ATTR) + "\"";
+                            if (read_wstr_u8(rp->pub->wszId, id8)) xml_utf8 += " Id=\"" + tt_xml_escape_u8(id8, TT_XML_ESC_ATTR) + "\"";
                         }
                         if (rp->has_uri) xml_utf8 += " URI=\"" + tt_xml_escape_u8(rp->uri, TT_XML_ESC_ATTR) + "\"";
-                        if (rp->pub.wszType) {
+                        if (rp->pub->wszType) {
                             std::string ty8;
-                            if (read_wstr_u8(rp->pub.wszType, ty8)) xml_utf8 += " Type=\"" + tt_xml_escape_u8(ty8, TT_XML_ESC_ATTR) + "\"";
+                            if (read_wstr_u8(rp->pub->wszType, ty8)) xml_utf8 += " Type=\"" + tt_xml_escape_u8(ty8, TT_XML_ESC_ATTR) + "\"";
                         }
                         xml_utf8 += ">";
                         if (!rp->transforms.empty()) {
