@@ -21687,3 +21687,10 @@ src/kernel32_sysinfo.cpp              ^test_h41_p1_u32x_sysinfo_1440\b
 src/user32_xproc.cpp                  ^test_h41_p1_u32x_sysinfo_1440\b
 src/eventlog.cpp                      ^test_h41_p1_u32x_sysinfo_1440\b
 tests/test_h41_p1_u32x_sysinfo_1440.c ^test_h41_p1_u32x_sysinfo_1440\b
+
+# test_h43_p1_gfx_xinp_1440: Bug Hunt 43 P1 GFX/XInput/MSHTML
+src/d2d1.cpp                          ^test_h43_p1_gfx_xinp_1440\b
+src/d3dcompiler.cpp                   ^test_h43_p1_gfx_xinp_1440\b
+src/ddraw.cpp                         ^test_h43_p1_gfx_xinp_1440\b
+src/xinput.cpp                        ^test_h43_p1_gfx_xinp_1440\b
+tests/test_h43_p1_gfx_xinp_1440.c     ^test_h43_p1_gfx_xinp_1440\b

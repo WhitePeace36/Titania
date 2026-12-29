@@ -1065,10 +1065,13 @@ static bool xinput_si_source_same(const tt_si_source &s)
 
 void refresh_filter(bool force = false)   /* no lock held */
 {
-    pthread_mutex_lock(&xi.lock);
-    bool empty = xi.pads.empty();
-    std::shared_ptr<const tt_si_source> src = xi.filter;
-    pthread_mutex_unlock(&xi.lock);
+    bool empty = false;
+    std::shared_ptr<const tt_si_source> src;
+    {
+        tt::ScopedLock lk(xi.lock);
+        empty = xi.pads.empty();
+        src = xi.filter;
+    }
     if (empty) return;
     if (!force && src && xinput_si_source_same(*src)) return;
     src = tt::try_make_shared<const tt_si_source>(xinput_si_source_now());
@@ -1076,9 +1079,10 @@ void refresh_filter(bool force = false)   /* no lock held */
     tt_si_policy pol;
     tt_si_load_policy(pol);
     RumbleJobs rjobs;
-    pthread_mutex_lock(&xi.lock);
-    apply_filter_locked(pol, std::move(src), rjobs);
-    pthread_mutex_unlock(&xi.lock);
+    {
+        tt::ScopedLock lk(xi.lock);
+        apply_filter_locked(pol, std::move(src), rjobs);
+    }
     if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); }
 }
 
@@ -1438,11 +1442,13 @@ inline __attribute__((always_inline)) bool filter_env_stale()
 }
 WINAPI __attribute__((noinline, cold)) void refresh_filter_slow() { refresh_filter(false); }
 
-Pad *pad_locked(DWORD i)
+void prepare_xinput()
 {
     pthread_once(&xi.once, start);
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
-    pthread_mutex_lock(&xi.lock);
+}
+Pad *slot_locked(DWORD i)
+{
     return i < 4 && !xi.xinput_off ? xi.slot[i] : nullptr;
 }
 Pad *by_id_locked(uint32_t id, bool allow_hidden = false)
@@ -1489,9 +1495,11 @@ WINAPI __attribute__((noinline, cold)) void start_slow()
 WINAPI __attribute__((noinline, cold)) DWORD no_pad() { tt_set_last_error(0); return ERROR_DEVICE_NOT_CONNECTED; }
 WINAPI __attribute__((noinline, cold)) DWORD state_locked(DWORD i, XINPUT_STATE *s, bool ex)
 {
-    pthread_mutex_lock(&xi.lock);                            /* publish() runs under it: never half-written here */
-    Snap c = snap[i];
-    pthread_mutex_unlock(&xi.lock);
+    Snap c;
+    {
+        tt::ScopedLock lk(xi.lock);                            /* publish() runs under it: never half-written here */
+        c = snap[i];
+    }
     if (!c.connected) return no_pad();
     /* the overlay's opens and closes count as packets: a game that skips unchanged packets sees the neutral pad */
     uint32_t ov = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
@@ -1549,15 +1557,16 @@ static __attribute__((noinline)) void run_rumble_jobs_slow(const RumbleJobs &job
 static WINAPI __attribute__((noinline)) DWORD set_state_slow(DWORD i, XINPUT_VIBRATION vib)
 {
     RumbleJobs rjobs;
-    pthread_mutex_lock(&xi.lock);
-    Pad *p = !xi.xinput_off ? xi.slot[i] : nullptr;
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
-    if (p) {
-        p->vib = vib; p->vib_from_xinput = true;
-        rumble_locked(*p, rjobs);
-        r = 0;
+    {
+        tt::ScopedLock lk(xi.lock);
+        Pad *p = !xi.xinput_off ? xi.slot[i] : nullptr;
+        if (p) {
+            p->vib = vib; p->vib_from_xinput = true;
+            rumble_locked(*p, rjobs);
+            r = 0;
+        }
     }
-    pthread_mutex_unlock(&xi.lock);
     if (__builtin_expect(!rjobs.empty(), 0)) run_rumble_jobs_slow(rjobs);
     return r;
 }
@@ -1588,9 +1597,11 @@ static void fill_caps(const Pad *p, XINPUT_CAPABILITIES *c) { fill_caps_inline(p
 
 static WINAPI __attribute__((noinline, cold)) DWORD caps_locked(DWORD i, XINPUT_CAPABILITIES *c)
 {
-    pthread_mutex_lock(&xi.lock);
-    Snap s = snap[i];
-    pthread_mutex_unlock(&xi.lock);
+    Snap s;
+    {
+        tt::ScopedLock lk(xi.lock);
+        s = snap[i];
+    }
     if (!s.connected) return ERROR_DEVICE_NOT_CONNECTED;
     fill_caps_inline(s.ff, c);
     return 0;
@@ -1625,15 +1636,18 @@ static WINAPI DWORD tt_XInputGetCapabilitiesEx(DWORD unk, DWORD i, DWORD flags, 
     (void)unk;
     if (i >= 4 || !c || (flags & ~1u) || !tt_mem_writable(c, sizeof(*c))) return ERROR_BAD_ARGUMENTS;
     XINPUT_CAPABILITIES_EX caps;
-    Pad *p = pad_locked(i);
+    prepare_xinput();
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
-    if (p) {
-        memset(&caps, 0, sizeof caps);
-        fill_caps(p, &caps.Capabilities);
-        caps.VendorId = p->vendor; caps.ProductId = p->product; caps.VersionNumber = p->version;
-        r = 0;
+    {
+        tt::ScopedLock lk(xi.lock);
+        Pad *p = slot_locked(i);
+        if (p) {
+            memset(&caps, 0, sizeof caps);
+            fill_caps(p, &caps.Capabilities);
+            caps.VendorId = p->vendor; caps.ProductId = p->product; caps.VersionNumber = p->version;
+            r = 0;
+        }
     }
-    pthread_mutex_unlock(&xi.lock);
     if (r == 0 && !tt_poke_copy(c, &caps, sizeof caps)) return ERROR_BAD_ARGUMENTS;
     return r;
 }
@@ -1788,11 +1802,15 @@ static bool battery_locked(Pad &p, BYTE *type, BYTE *level)
 static WINAPI DWORD tt_XInputGetBatteryInformation(DWORD i, BYTE type, XINPUT_BATTERY_INFORMATION *b)
 {
     if (i >= 4 || !b || !tt_mem_writable(b, sizeof(*b))) return ERROR_BAD_ARGUMENTS;
-    Pad *p = pad_locked(i);
-    if (!p) { pthread_mutex_unlock(&xi.lock); return ERROR_DEVICE_NOT_CONNECTED; }
+    prepare_xinput();
     BYTE bt = 0, bl = 0;                                     /* a headset: BATTERY_TYPE_DISCONNECTED */
-    bool kick = type == 0 && battery_locked(*p, &bt, &bl);
-    pthread_mutex_unlock(&xi.lock);
+    bool kick = false;
+    {
+        tt::ScopedLock lk(xi.lock);
+        Pad *p = slot_locked(i);
+        if (!p) return ERROR_DEVICE_NOT_CONNECTED;
+        kick = type == 0 && battery_locked(*p, &bt, &bl);
+    }
     if (kick) bat_kick();
     XINPUT_BATTERY_INFORMATION info = { bt, bl };
     if (!tt_poke_copy(b, &info, sizeof info)) return ERROR_BAD_ARGUMENTS;
@@ -1801,12 +1819,36 @@ static WINAPI DWORD tt_XInputGetBatteryInformation(DWORD i, BYTE type, XINPUT_BA
 bool tt_joy_xinput_battery(uint32_t id, uint8_t *type, uint8_t *level)
 {
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
-    pthread_mutex_lock(&xi.lock);
-    Pad *p = by_id_locked(id);
-    bool kick = p && battery_locked(*p, type, level);
-    pthread_mutex_unlock(&xi.lock);
+    bool found = false, kick = false;
+    {
+        tt::ScopedLock lk(xi.lock);
+        Pad *p = by_id_locked(id);
+        found = p != nullptr;
+        kick = p && battery_locked(*p, type, level);
+    }
     if (kick) bat_kick();
-    return p != nullptr;
+    return found;
+}
+static bool wait_bat_snapshot_locked(uint32_t id, tt_joy_battery_info *out, bool *kick, bool wait_first)
+{
+    Pad *p = by_id_locked(id);
+    if (wait_first && p && p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + 100000000LL;
+        while (p && p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty()) &&
+               !tt_process_only_exiter()) {
+            bool waited = tt_cond_wait_look(&xi.bat_cond, &xi.lock, deadline_ns);
+            p = by_id_locked(id);
+            if (!waited) break;
+        }
+    }
+    bool ok = false;
+    if (p) {
+        if (p->bat_ms != 0 && p->bat_has_info) { *out = p->bat_info; ok = true; }
+        if (!p->bat_dir.empty() && !p->bat_req && now_ms() - p->bat_ms >= 1000) { p->bat_req = true; *kick = true; }
+    }
+    return ok;
 }
 /* Cached battery snapshot for WGI TryGetBatteryReport: never performs synchronous sysfs or
  * HID GET_REPORT on the game thread; triggers an async refresh on battery_thread when stale. */
@@ -1814,38 +1856,28 @@ bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out)
 {
     if (!out) return false;
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
-    pthread_mutex_lock(&xi.lock);
-    Pad *p = by_id_locked(id);
-    if (!p) { pthread_mutex_unlock(&xi.lock); return false; }
-    if (p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
-        /* Initial async resolve/read just after hotplug: wake input_thread / battery_thread and
-         * wait briefly (<= 100 ms on CLOCK_MONOTONIC) for the first snapshot. */
-        int wake_fd = (p->bat_resolve_at == 1) ? xi.wake : -1;
-        bool pre_kick = false;
-        if (!p->bat_dir.empty() && !p->bat_req) { p->bat_req = true; pre_kick = true; }
-        if (pre_kick || wake_fd >= 0) {
-            pthread_mutex_unlock(&xi.lock);
-            wake_signal(wake_fd);
-            if (pre_kick) bat_kick();
-            pthread_mutex_lock(&xi.lock);
-            p = by_id_locked(id);
+    int wake_fd = -1;
+    bool pre_kick = false, ok = false, kick = false, need_wake = false;
+    {
+        tt::ScopedLock lk(xi.lock);
+        Pad *p = by_id_locked(id);
+        if (!p) return false;
+        if (p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
+            /* Initial async resolve/read just after hotplug: wake input_thread / battery_thread and
+             * wait briefly (<= 100 ms on CLOCK_MONOTONIC) for the first snapshot. */
+            wake_fd = (p->bat_resolve_at == 1) ? xi.wake : -1;
+            if (!p->bat_dir.empty() && !p->bat_req) { p->bat_req = true; pre_kick = true; }
+            need_wake = pre_kick || wake_fd >= 0;
         }
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        ts.tv_nsec += 100000000L;
-        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-        while (p && p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
-            int rc = pthread_cond_clockwait(&xi.bat_cond, &xi.lock, CLOCK_MONOTONIC, &ts);
-            p = by_id_locked(id);
-            if (rc != 0) break;
-        }
+        if (!need_wake)
+            ok = wait_bat_snapshot_locked(id, out, &kick, true);
     }
-    bool ok = false, kick = false;
-    if (p) {
-        if (p->bat_ms != 0 && p->bat_has_info) { *out = p->bat_info; ok = true; }
-        if (!p->bat_dir.empty() && !p->bat_req && now_ms() - p->bat_ms >= 1000) { p->bat_req = true; kick = true; }
+    if (need_wake) {
+        wake_signal(wake_fd);
+        if (pre_kick) bat_kick();
+        tt::ScopedLock lk(xi.lock);
+        ok = wait_bat_snapshot_locked(id, out, &kick, true);
     }
-    pthread_mutex_unlock(&xi.lock);
     if (kick) bat_kick();
     return ok;
 }
@@ -1855,37 +1887,39 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_keystroke_slow(DWORD i, 
     XINPUT_KEYSTROKE ks = {};
     DWORD r;
     for (bool pop = false;; pop = true) {
-        pad_locked(0);
-        r = (i == 0xFF) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
-        bool overlay = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1;
-        for (DWORD s = (i == 0xFF ? 0 : i); s < (i == 0xFF ? 4 : i + 1); s++) {
-            if (xi.xinput_off || !xi.slot[s]) continue;   /* TITANIA_XINPUT=0: no pad here, as for XInputGetState */
-            if (r == ERROR_DEVICE_NOT_CONNECTED) r = ERROR_EMPTY;
-            if (!xi.enabled) continue;
-            if (!xi.keyq[s].empty()) {
-                ks = xi.keyq[s].front();
-                if (pop) {
-                    xi.keyq[s].pop_front();
-                    publish_key_masks();
-                }
-                r = 0;
-                break;
-            }
-            Pad *p = xi.slot[s];
-            if (!overlay && p->ks_rep_bit >= 0) {
-                UINT64 now = tt_qpc_fast_100ns();
-                if (now >= p->ks_rep_at) {
-                    ks = { vk_for_bit[p->ks_rep_bit], 0, 5 /* KEYDOWN | REPEAT */, (BYTE)s, 0 };
+        prepare_xinput();
+        {
+            tt::ScopedLock lk(xi.lock);
+            r = (i == 0xFF) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
+            bool overlay = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1;
+            for (DWORD s = (i == 0xFF ? 0 : i); s < (i == 0xFF ? 4 : i + 1); s++) {
+                if (xi.xinput_off || !xi.slot[s]) continue;   /* TITANIA_XINPUT=0: no pad here, as for XInputGetState */
+                if (r == ERROR_DEVICE_NOT_CONNECTED) r = ERROR_EMPTY;
+                if (!xi.enabled) continue;
+                if (!xi.keyq[s].empty()) {
+                    ks = xi.keyq[s].front();
                     if (pop) {
-                        p->ks_rep_at = now + KS_REPEAT_PERIOD_100NS;
+                        xi.keyq[s].pop_front();
                         publish_key_masks();
                     }
                     r = 0;
                     break;
                 }
+                Pad *p = xi.slot[s];
+                if (!overlay && p->ks_rep_bit >= 0) {
+                    UINT64 now = tt_qpc_fast_100ns();
+                    if (now >= p->ks_rep_at) {
+                        ks = { vk_for_bit[p->ks_rep_bit], 0, 5 /* KEYDOWN | REPEAT */, (BYTE)s, 0 };
+                        if (pop) {
+                            p->ks_rep_at = now + KS_REPEAT_PERIOD_100NS;
+                            publish_key_masks();
+                        }
+                        r = 0;
+                        break;
+                    }
+                }
             }
         }
-        pthread_mutex_unlock(&xi.lock);
         if (r || pop) break;
         /* a keystroke is there: touch k first (no-op ORs, off the lock), so that a fault, PAGE_GUARD's too, reaches the
          * program with the keystroke still queued; then take it (ERROR_EMPTY if another thread was quicker) */
@@ -1930,26 +1964,28 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_XInputGetKeystroke(DW
 static WINAPI void tt_XInputEnable(BOOL e)
 {
     RumbleJobs rjobs;
-    pad_locked(0);
-    bool prev = xi.enabled;
-    xi.enabled = e != 0;
-    if (!xi.enabled) {
-        for (int i = 0; i < 4; i++) {
-            xi.keyq[i].clear();
-            if (xi.slot[i]) xi.slot[i]->ks_rep_bit = -1;
-        }
-    } else if (!prev) {
-        for (int i = 0; i < 4; i++) {
-            xi.keyq[i].clear();
-            if (xi.slot[i]) {
-                xi.slot[i]->ks_down = pad_ks_bits(xi.slot[i]->cur);
-                xi.slot[i]->ks_rep_bit = -1;
+    prepare_xinput();
+    {
+        tt::ScopedLock lk(xi.lock);
+        bool prev = xi.enabled;
+        xi.enabled = e != 0;
+        if (!xi.enabled) {
+            for (int i = 0; i < 4; i++) {
+                xi.keyq[i].clear();
+                if (xi.slot[i]) xi.slot[i]->ks_rep_bit = -1;
+            }
+        } else if (!prev) {
+            for (int i = 0; i < 4; i++) {
+                xi.keyq[i].clear();
+                if (xi.slot[i]) {
+                    xi.slot[i]->ks_down = pad_ks_bits(xi.slot[i]->cur);
+                    xi.slot[i]->ks_rep_bit = -1;
+                }
             }
         }
+        for (int i = 0; i < 4; i++) publish(i);
+        for (Pad *p : xi.pads) if (!p->hidden) rumble_locked(*p, rjobs);   /* disabling stops motors; enabling restores the last vibration */
     }
-    for (int i = 0; i < 4; i++) publish(i);
-    for (Pad *p : xi.pads) if (!p->hidden) rumble_locked(*p, rjobs);   /* disabling stops motors; enabling restores the last vibration */
-    pthread_mutex_unlock(&xi.lock);
     run_rumble_jobs(rjobs);
 }
 
@@ -1958,9 +1994,13 @@ static WINAPI DWORD tt_XInputGetDSoundAudioDeviceGuids(DWORD i, GUID_ *render, G
 {
     if (i >= 4 || !render || !capture || !tt_mem_writable(render, sizeof(*render)) || !tt_mem_writable(capture, sizeof(*capture)))
         return ERROR_BAD_ARGUMENTS;
-    Pad *p = pad_locked(i);
-    pthread_mutex_unlock(&xi.lock);
-    if (!p) return ERROR_DEVICE_NOT_CONNECTED;
+    prepare_xinput();
+    bool connected;
+    {
+        tt::ScopedLock lk(xi.lock);
+        connected = slot_locked(i) != nullptr;
+    }
+    if (!connected) return ERROR_DEVICE_NOT_CONNECTED;
     GUID_ zero = {};
     if (!tt_poke_copy(render, &zero, sizeof zero) || !tt_poke_copy(capture, &zero, sizeof zero)) return ERROR_BAD_ARGUMENTS;   /* no headset */
     return 0;
@@ -1970,9 +2010,13 @@ static WINAPI DWORD tt_XInputGetAudioDeviceIds(DWORD i, LPWSTR render, UINT *rn,
     (void)render; (void)capture;
     if (i >= 4) return ERROR_BAD_ARGUMENTS;
     if ((rn && !tt_mem_writable(rn, sizeof(*rn))) || (cn && !tt_mem_writable(cn, sizeof(*cn)))) return ERROR_BAD_ARGUMENTS;
-    Pad *p = pad_locked(i);
-    pthread_mutex_unlock(&xi.lock);
-    if (!p) return ERROR_DEVICE_NOT_CONNECTED;
+    prepare_xinput();
+    bool connected;
+    {
+        tt::ScopedLock lk(xi.lock);
+        connected = slot_locked(i) != nullptr;
+    }
+    if (!connected) return ERROR_DEVICE_NOT_CONNECTED;
     UINT zero = 0;
     if ((rn && !tt_poke_copy(rn, &zero, sizeof zero)) || (cn && !tt_poke_copy(cn, &zero, sizeof zero))) return ERROR_BAD_ARGUMENTS;
     return 0;
@@ -1981,15 +2025,11 @@ static WINAPI DWORD tt_XInputWaitForGuideButton(DWORD i, DWORD flags, void *ev)
 {
     if (i >= 4 || (flags & ~1u)) return ERROR_BAD_ARGUMENTS;
     if ((flags & 1u) && !ev) return ERROR_BAD_ARGUMENTS;
-    Pad *p = pad_locked(i);
-    if (!p) {
-        pthread_mutex_unlock(&xi.lock);
-        return ERROR_DEVICE_NOT_CONNECTED;
-    }
-    if (flags & 1u) {
-        pthread_mutex_unlock(&xi.lock);
-        return ERROR_SUCCESS;
-    }
+    prepare_xinput();
+    tt::ScopedLock lk(xi.lock);
+    Pad *p = slot_locked(i);
+    if (!p) return ERROR_DEVICE_NOT_CONNECTED;
+    if (flags & 1u) return ERROR_SUCCESS;
     uint64_t start_gen = xi.guide_gen[i];
     uint64_t start_cancel = xi.guide_cancel[i];
     Pad *orig = p;
@@ -1998,46 +2038,34 @@ static WINAPI DWORD tt_XInputWaitForGuideButton(DWORD i, DWORD flags, void *ev)
            !tt_process_only_exiter()) {
         tt_cond_wait_look(&xi.guide_cond, &xi.lock);
     }
-    DWORD res;
     if (xi.xinput_off || xi.slot[i] != orig)
-        res = ERROR_DEVICE_NOT_CONNECTED;
-    else if (xi.guide_cancel[i] != start_cancel || tt_process_only_exiter())
-        res = 1223 /* ERROR_CANCELLED */;
-    else
-        res = ERROR_SUCCESS;
-    pthread_mutex_unlock(&xi.lock);
-    return res;
+        return ERROR_DEVICE_NOT_CONNECTED;
+    if (xi.guide_cancel[i] != start_cancel || tt_process_only_exiter())
+        return 1223 /* ERROR_CANCELLED */;
+    return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_XInputCancelGuideButtonWait(DWORD i)
 {
     if (i >= 4) return ERROR_BAD_ARGUMENTS;
-    Pad *p = pad_locked(i);
-    if (!p) {
-        pthread_mutex_unlock(&xi.lock);
-        return ERROR_DEVICE_NOT_CONNECTED;
-    }
+    prepare_xinput();
+    tt::ScopedLock lk(xi.lock);
+    if (!slot_locked(i)) return ERROR_DEVICE_NOT_CONNECTED;
     xi.guide_cancel[i]++;
     pthread_cond_broadcast(&xi.guide_cond);
-    pthread_mutex_unlock(&xi.lock);
     return ERROR_SUCCESS;
 }
 /* (audit 5.5: returned ERROR_SUCCESS for any index; a pad cannot be switched off from here, a connected one succeeds) */
 static WINAPI DWORD tt_XInputPowerOffController(DWORD i)
 {
     if (i >= 4) return ERROR_BAD_ARGUMENTS;
-    Pad *p = pad_locked(i);
-    pthread_mutex_unlock(&xi.lock);
-    return p ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
+    prepare_xinput();
+    tt::ScopedLock lk(xi.lock);
+    return slot_locked(i) ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
 }
 static WINAPI DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info)
 {
     if (!info || !tt_mem_writable(info, 16)) return ERROR_BAD_ARGUMENTS;
     if (i >= 4) return ERROR_DEVICE_NOT_CONNECTED;
-    Pad *p = pad_locked(i);
-    if (!p) {
-        pthread_mutex_unlock(&xi.lock);
-        return ERROR_DEVICE_NOT_CONNECTED;
-    }
     struct {
         uint16_t vendor;
         uint16_t product;
@@ -2047,97 +2075,103 @@ static WINAPI DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info)
         uint8_t  field_c[4];
     } out = {};
     static_assert(sizeof(out) == 16);
-    out.vendor = p->vendor;
-    out.product = p->product;
-    out.input_id = (uint16_t)p->id;
-    out.field6 = p->bus;
-    pthread_mutex_unlock(&xi.lock);
+    prepare_xinput();
+    {
+        tt::ScopedLock lk(xi.lock);
+        Pad *p = slot_locked(i);
+        if (!p) return ERROR_DEVICE_NOT_CONNECTED;
+        out.vendor = p->vendor;
+        out.product = p->product;
+        out.input_id = (uint16_t)p->id;
+        out.field6 = p->bus;
+    }
     if (!tt_poke_copy(info, &out, sizeof out)) return ERROR_BAD_ARGUMENTS;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_xinput14_ord109(DWORD i, void *out)
 {
     if (!out || i >= 4) return ERROR_BAD_ARGUMENTS;
-    Pad *p = pad_locked(i);
-    pthread_mutex_unlock(&xi.lock);
-    return p ? 50 /* ERROR_NOT_SUPPORTED */ : ERROR_DEVICE_NOT_CONNECTED;
+    prepare_xinput();
+    tt::ScopedLock lk(xi.lock);
+    return slot_locked(i) ? 50 /* ERROR_NOT_SUPPORTED */ : ERROR_DEVICE_NOT_CONNECTED;
 }
 
 /* ------------------------------------------------------------------ joystick API (src/joystick.h) */
 
-/* Locks xi.lock, with Pad::hidden as the environment and Steam's file say now: decided again only when one of them changed or
- * a pad came. Files and environment are read without the lock, which the input thread needs. */
-static void lock_filtered()
+/* Runs fn() under xi.lock, with Pad::hidden as the environment and Steam's file say now: decided again only when one of them
+ * changed or a pad came. Files and environment are read without the lock, which the input thread needs. */
+template <class F> static auto with_filtered_lock(F &&fn)
 {
     pthread_once(&xi.once, start);
     for (std::shared_ptr<const tt_si_source> checked;;) {
-        pthread_mutex_lock(&xi.lock);
-        if (xi.pads.empty()) return;
-        std::shared_ptr<const tt_si_source> src = xi.filter;
-        if (src && src == checked) return;
-        pthread_mutex_unlock(&xi.lock);
+        std::shared_ptr<const tt_si_source> src;
+        {
+            tt::ScopedLock lk(xi.lock);
+            if (xi.pads.empty() || (xi.filter && xi.filter == checked)) return fn();
+            src = xi.filter;
+        }
         if (src && xinput_si_source_same(*src)) { checked = std::move(src); continue; }
         src = tt::try_make_shared<const tt_si_source>(xinput_si_source_now());
         if (!src) {
-            pthread_mutex_lock(&xi.lock);
-            return;
+            tt::ScopedLock lk(xi.lock);
+            return fn();
         }
         tt_si_policy pol;
         tt_si_load_policy(pol);
         RumbleJobs rjobs;
-        pthread_mutex_lock(&xi.lock);
-        apply_filter_locked(pol, std::move(src), rjobs);
-        if (rjobs.empty()) return;
-        pthread_mutex_unlock(&xi.lock);
+        {
+            tt::ScopedLock lk(xi.lock);
+            apply_filter_locked(pol, std::move(src), rjobs);
+            if (rjobs.empty()) return fn();
+        }
         if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs);
     }
 }
 const char *tt_joy_dev_dir(void) { const char *d = getenv("TITANIA_INPUT_DIR"); return d && *d ? d : "/dev/input"; }
 int tt_joy_list(tt_joy_info *out, int max)
 {
-    lock_filtered();
-    int n = 0;
-    for (Pad *p : xi.pads) {
-        if (p->hidden) continue;
-        if (n < max && out) fill_info(*p, &out[n]);
-        n++;
-    }
-    pthread_mutex_unlock(&xi.lock);
-    return n;
+    return with_filtered_lock([&] {
+        int n = 0;
+        for (Pad *p : xi.pads) {
+            if (p->hidden) continue;
+            if (n < max && out) fill_info(*p, &out[n]);
+            n++;
+        }
+        return n;
+    });
 }
 bool tt_joy_info_of(uint32_t id, tt_joy_info *out)
 {
-    lock_filtered();
-    Pad *p = by_id_locked(id);
-    if (p && out) fill_info(*p, out);
-    pthread_mutex_unlock(&xi.lock);
-    return p != nullptr;
+    return with_filtered_lock([&] {
+        Pad *p = by_id_locked(id);
+        if (p && out) fill_info(*p, out);
+        return p != nullptr;
+    });
 }
 bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys)
 {
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
-    pthread_mutex_lock(&xi.lock);
+    tt::ScopedLock lk(xi.lock);
     Pad *p = by_id_locked(id);
     if (p) {
         if (abs) memcpy(abs, p->absval, sizeof p->absval);
         if (keys) { memset(keys, 0, KEY_CNT / 8 + 1); for (int k = 0; k < KEY_CNT; k++) if (p->down.test((size_t)k)) keys[k / 8] |= (uint8_t)(1 << (k % 8)); }
     }
-    pthread_mutex_unlock(&xi.lock);
     return p != nullptr;
 }
 void tt_joy_listen(tt_joy_listener fn, void *ctx)
 {
     pthread_once(&xi.once, start);
-    pthread_mutex_lock(&xi.lock);
-    xi.listeners.push_back({ fn, ctx });
-    pthread_mutex_unlock(&xi.lock);
+    tt::ScopedLock lk(xi.lock);
+    if (tt::try_vec_grow(xi.listeners, xi.listeners.size() + 1))
+        xi.listeners.push_back({ fn, ctx });
 }
 void tt_joy_listen_batch(tt_joy_batch_listener fn, void *ctx)
 {
     pthread_once(&xi.once, start);
-    pthread_mutex_lock(&xi.lock);
-    xi.batch_listeners.push_back({ fn, ctx });
-    pthread_mutex_unlock(&xi.lock);
+    tt::ScopedLock lk(xi.lock);
+    if (tt::try_vec_grow(xi.batch_listeners, xi.batch_listeners.size() + 1))
+        xi.batch_listeners.push_back({ fn, ctx });
 }
 /* one force feedback call on pad id. locked(pad) runs under xi.lock and returns the result, or FF_OUTSIDE: then
  * io(fd) runs on the pinned pad without xi.lock, so a slow driver (a wheel's USB round trip) never stalls the input
@@ -2146,19 +2180,23 @@ constexpr int FF_OUTSIDE = INT_MIN;
 template <class L, class IO> int ff_call(uint32_t id, L locked, IO io)
 {
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
-    pthread_mutex_lock(&xi.lock);
-    Pad *p = by_id_locked(id);
-    int r = p ? locked(*p) : -ENODEV;
-    Pad *dead = nullptr;
-    if (r == FF_OUTSIDE) {
-        p->ff_pins++;
-        pthread_mutex_unlock(&xi.lock);
-        r = io(p->fd);
-        pthread_mutex_lock(&xi.lock);
-        if (!--p->ff_pins && p->closed) dead = p;
+    Pad *p = nullptr;
+    int r;
+    {
+        tt::ScopedLock lk(xi.lock);
+        p = by_id_locked(id);
+        r = p ? locked(*p) : -ENODEV;
+        if (r == FF_OUTSIDE) p->ff_pins++;
     }
-    pthread_mutex_unlock(&xi.lock);
-    if (dead) free_pad(dead);
+    if (r == FF_OUTSIDE) {
+        r = io(p->fd);
+        Pad *dead = nullptr;
+        {
+            tt::ScopedLock lk(xi.lock);
+            if (!--p->ff_pins && p->closed) dead = p;
+        }
+        if (dead) free_pad(dead);
+    }
     return r;
 }
 int tt_joy_ff_upload(uint32_t id, struct ff_effect *e)
@@ -2221,26 +2259,31 @@ bool tt_joy_is_gamepad(const tt_joy_info *j)
 bool tt_joy_gamepad(uint32_t id, tt_joy_pad *out)
 {
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
-    pthread_mutex_lock(&xi.lock);
+    tt::ScopedLock lk(xi.lock);
     Pad *p = by_id_locked(id);
     if (p) {
         out->buttons = p->cur.wButtons; out->lt = p->cur.bLeftTrigger; out->rt = p->cur.bRightTrigger;
         out->lx = p->cur.sThumbLX; out->ly = p->cur.sThumbLY; out->rx = p->cur.sThumbRX; out->ry = p->cur.sThumbRY;
         out->guide = p->guide; out->packet = p->packet;
     }
-    pthread_mutex_unlock(&xi.lock);
     return p != nullptr;
 }
 int tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak)
 {
     RumbleJobs rjobs;
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
-    pthread_mutex_lock(&xi.lock);
-    Pad *p = by_id_locked(id);
-    if (p) { p->vib.wLeftMotorSpeed = strong; p->vib.wRightMotorSpeed = weak; p->vib_from_xinput = false; rumble_locked(*p, rjobs); }
-    pthread_mutex_unlock(&xi.lock);
+    bool found = false;
+    {
+        tt::ScopedLock lk(xi.lock);
+        Pad *p = by_id_locked(id);
+        if (p) {
+            found = true;
+            p->vib.wLeftMotorSpeed = strong; p->vib.wRightMotorSpeed = weak; p->vib_from_xinput = false;
+            rumble_locked(*p, rjobs);
+        }
+    }
     run_rumble_jobs(rjobs);
-    return p ? 0 : -ENODEV;
+    return found ? 0 : -ENODEV;
 }
 void tt_joy_layout_of(const tt_joy_info *j, tt_joy_layout *l)
 {

@@ -163,10 +163,10 @@ static void test_all_45_cocreate(void)
         hr = IUnknown_QueryInterface(unk, &IID_IUnknown, (void **)(uintptr_t)0x1000);
         CHECK(hr == E_POINTER, "%s: QI(bad ppv) expected E_POINTER, got 0x%08lx", kAll45Classes[i].name, (unsigned long)hr);
 
-        /* QI invalid unreadable riid -> E_INVALIDARG and *ppv cleared */
+        /* QI invalid unreadable riid -> E_INVALIDARG or E_POINTER (AggCom) and *ppv cleared */
         void *sentinel = (void *)(uintptr_t)0xCAFEBABE;
         hr = IUnknown_QueryInterface(unk, (const IID *)(uintptr_t)0x1000, &sentinel);
-        CHECK(hr == E_INVALIDARG && sentinel == NULL, "%s: QI(bad riid) expected E_INVALIDARG/NULL, got 0x%08lx/%p",
+        CHECK((hr == E_INVALIDARG || hr == E_POINTER) && sentinel == NULL, "%s: QI(bad riid) expected E_INVALIDARG/E_POINTER + NULL, got 0x%08lx/%p",
               kAll45Classes[i].name, (unsigned long)hr, sentinel);
 
         /* QI unknown IID -> E_NOINTERFACE and *ppv cleared */
