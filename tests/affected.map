@@ -22252,3 +22252,8 @@ src/gdi_draw.cpp                      ^test_h38_p1_gdirgn_ief_env_1440\b
 src/ieframe_webbrowser.cpp            ^test_h38_p1_gdirgn_ief_env_1440\b
 src/process_env.cpp                   ^test_h38_p1_gdirgn_ief_env_1440\b
 tests/test_h38_p1_gdirgn_ief_env_1440.c ^test_h38_p1_gdirgn_ief_env_1440\b
+# test_h45_p0_gdip_gditext_1440: Hunt 45 P0/P1 (H45-GGU-01/02/04/08)
+src/gdi_text.cpp                      ^test_h45_p0_gdip_gditext_1440\b
+src/gdiplus_draw.cpp                  ^test_h45_p0_gdip_gditext_1440\b
+src/gdiplus_image.cpp                 ^test_h45_p0_gdip_gditext_1440\b
+tests/test_h45_p0_gdip_gditext_1440.c ^test_h45_p0_gdip_gditext_1440\b

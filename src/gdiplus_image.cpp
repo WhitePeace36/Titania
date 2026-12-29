@@ -54,6 +54,21 @@ bool add_prop(std::vector<GpProp> &out, UINT id, WORD type, const void *p, size_
     return true;
 }
 
+bool add_prop_guest(std::vector<GpProp> &out, UINT id, WORD type, const void *p, size_t n)
+{
+    if (n && (!p || !tt_mem_readable(p, n))) return false;
+    GpProp g{ id, type, {} };
+    if (n) {
+        if (!tt::try_vec_grow(g.v, n)) return false;
+        g.v.resize(n);
+        if (!tt_peek_copy(g.v.data(), p, n)) return false;
+    }
+    size_t need = 0;
+    if (!tt::checked_add(out.size(), (size_t)1, &need) || !tt::try_vec_grow(out, need)) return false;
+    out.push_back(std::move(g));
+    return true;
+}
+
 /* a metadata value as a property item: the PROPVARIANT types of Titania's IFD readers */
 bool pv_to_prop(const PROPVARIANT &v, UINT id, std::vector<GpProp> &out)
 {
@@ -75,35 +90,68 @@ bool pv_to_prop(const PROPVARIANT &v, UINT id, std::vector<GpProp> &out)
     case VT_LPSTR: {
         if (vec || !v.pwszVal) return false;
         const char *s = (const char *)v.pwszVal;
-        add_prop(out, id, PropertyTagTypeASCII, s, strlen(s) + 1);
-        return true;
+        size_t len = 0, total = 0;
+        if (!tt_safe_cstrnlen(s, SIZE_MAX, &len) || !tt::checked_add(len, (size_t)1, &total)) return false;
+        return add_prop_guest(out, id, PropertyTagTypeASCII, s, total);
     }
     case VT_BLOB:
         if (vec) return false;
-        add_prop(out, id, PropertyTagTypeUndefined, v.blob.pBlobData, v.blob.cbSize);
-        return true;
+        return add_prop_guest(out, id, PropertyTagTypeUndefined, v.blob.pBlobData, v.blob.cbSize);
     default: return false;
     }
-    if (vec) add_prop(out, id, type, v.blob.pBlobData, (size_t)v.blob.cbSize * es);
-    else add_prop(out, id, type, &v.uhVal, es);
-    return true;
+    if (vec) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)v.blob.cbSize, (size_t)es, &bytes)) return false;
+        return add_prop_guest(out, id, type, v.blob.pBlobData, bytes);
+    }
+    return add_prop(out, id, type, &v.uhVal, es);
 }
 
-void com_release_cb(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+void com_release_cb(void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+void heap_free_cb(void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); }
+void pv_detach_clear(PROPVARIANT *v)
+{
+    if (!v || v->vt == VT_EMPTY) return;
+    PROPVARIANT tmp = *v;
+    memset(v, 0, sizeof(*v));
+    if (!tt_unwind_ending) wic_pv_clear(&tmp);
+}
+void pv_heap_free_cb(void *x)
+{
+    if (!x || tt_unwind_ending) return;
+    PROPVARIANT tmp = *(PROPVARIANT *)x;
+    memset(x, 0, sizeof(PROPVARIANT));
+    tt_heap_free(x);
+    wic_pv_clear(&tmp);
+}
 void release_all(std::vector<IWICMetadataReader_ *> &v)
 {
     while (!v.empty()) {
         IWICMetadataReader_ *m = v.back();
         v.pop_back();
-        if (m) tt::com_release_safe(m);
+        if (m && !tt_unwind_ending) tt::com_release_safe(m);
     }
 }
 template <class T> struct GpUnwindBox {
     T *p;
     tt::UnwindUndo u;
-    static void drop(void *x) { delete static_cast<T *>(x); }
+    static void drop(void *x)
+    {
+        auto *obj = static_cast<T *>(x);
+        if (!obj || tt_unwind_ending) return;
+        tt::UnwindUndo rearm(obj, drop, false);
+        obj->drain();
+        rearm.end();
+        delete obj;
+    }
     __attribute__((always_inline)) GpUnwindBox() : p(new (std::nothrow) T()), u(p, drop, false) {}
-    __attribute__((always_inline)) ~GpUnwindBox() { u.end(); delete p; }
+    __attribute__((always_inline)) ~GpUnwindBox()
+    {
+        if (p) p->drain();
+        u.end();
+        delete p;
+        p = nullptr;
+    }
     T *operator->() const { return p; }
     explicit operator bool() const { return p != nullptr; }
     GpUnwindBox(const GpUnwindBox &) = delete;
@@ -112,15 +160,24 @@ template <class T> struct GpUnwindBox {
 struct GuardedMetaReaders {
     std::vector<IWICMetadataReader_ *> *v;
     tt::UnwindUndo u;
-    static void drop(void *x) {
+    static void drop(void *x)
+    {
         auto *vec = static_cast<std::vector<IWICMetadataReader_ *> *>(x);
-        if (!vec) return;
+        if (!vec || tt_unwind_ending) return;
+        tt::UnwindUndo rearm(vec, drop, false);
         release_all(*vec);
+        rearm.end();
         delete vec;
     }
     __attribute__((always_inline)) GuardedMetaReaders()
         : v(new (std::nothrow) std::vector<IWICMetadataReader_ *>()), u(v, drop, false) {}
-    __attribute__((always_inline)) ~GuardedMetaReaders() { u.end(); drop(v); }
+    __attribute__((always_inline)) ~GuardedMetaReaders()
+    {
+        if (v) release_all(*v);
+        u.end();
+        delete v;
+        v = nullptr;
+    }
     void release_now() { if (v) release_all(*v); }
     GuardedMetaReaders(const GuardedMetaReaders &) = delete;
     GuardedMetaReaders &operator=(const GuardedMetaReaders &) = delete;
@@ -131,13 +188,15 @@ void blocks_of(tt::IUnknown *u, std::vector<IWICMetadataReader_ *> &r)
 {
     release_all(r);
     IWICMetadataBlockReader_ *br = nullptr;
-    if (!u) return;
+    if (!u || !tt_probe_com_slots(u, { 0 })) return;
     HRESULT qhr;
     GUID iid_br = IID_IWICMetadataBlockReader;
+    asm volatile("" : "+m"(iid_br));
     { tt::AppCall app; qhr = u->QueryInterface(iid_br, (void **)&br); }
     if (qhr != S_OK || !br) return;
     tt::CallRefs refs;
     refs.hold(br, com_release_cb);
+    if (!tt_probe_com_slots(br, { 4, 5 })) return;
     UINT n = 0;
     { tt::AppCall app; br->GetCount(&n); }
     for (UINT i = 0; i < n; i++) {
@@ -153,56 +212,103 @@ void blocks_of(tt::IUnknown *u, std::vector<IWICMetadataReader_ *> &r)
         }
     }
 }
-GUID format_of(IWICMetadataReader_ *m) { GUID g{}; { tt::AppCall app; m->GetMetadataFormat(&g); } return g; }
-/* the value of a named item ("Delay") */
+GUID format_of(IWICMetadataReader_ *m)
+{
+    GUID g{};
+    if (!m || !tt_probe_com_slots(m, { 3 })) return g;
+    { tt::AppCall app; m->GetMetadataFormat(&g); }
+    return g;
+}
+/* the value of a named item ("Delay"): stage id/name/out in <2 GiB guest heap under UnwindUndo */
 bool named_value(IWICMetadataReader_ *m, const char16_t *name, PROPVARIANT *v)
 {
-    PROPVARIANT id{};
-    id.vt = VT_LPWSTR; id.pwszVal = (WCHAR *)name;
-    memset(v, 0, sizeof *v);
+    if (v) memset(v, 0, sizeof *v);
+    if (!m || !name || !v || !tt_probe_com_slots(m, { 7 })) return false;
+    size_t len = 0;
+    while (name[len]) len++;
+    size_t str_bytes = 0, id_bytes = 0;
+    if (!tt::checked_mul(len + 1, sizeof(WCHAR), &str_bytes) ||
+        !tt::checked_add(sizeof(PROPVARIANT), str_bytes, &id_bytes))
+        return false;
+    void *id_buf = tt_heap_alloc(id_bytes, true);
+    if (!id_buf) return false;
+    tt::UnwindUndo u_id(id_buf, heap_free_cb, false);
+    auto *pv_out = (PROPVARIANT *)tt_heap_alloc(sizeof(PROPVARIANT), true);
+    if (!pv_out) { u_id.end(); tt_heap_free(id_buf); return false; }
+    tt::UnwindUndo u_pv(pv_out, pv_heap_free_cb, false);
+    auto *id = (PROPVARIANT *)id_buf;
+    auto *wname = (WCHAR *)((BYTE *)id_buf + sizeof(PROPVARIANT));
+    memcpy(wname, name, str_bytes);
+    id->vt = VT_LPWSTR;
+    id->pwszVal = wname;
     HRESULT hr;
-    { tt::AppCall app; hr = m->GetValue(nullptr, &id, v); }
+    { tt::AppCall app; hr = m->GetValue(nullptr, id, pv_out); }
+    if (hr == S_OK) {
+        *v = *pv_out;
+        memset(pv_out, 0, sizeof(*pv_out));
+    } else {
+        pv_detach_clear(pv_out);
+    }
+    u_pv.end();
+    tt_heap_free(pv_out);
+    u_id.end();
+    tt_heap_free(id_buf);
     return hr == S_OK;
 }
 
 /* an IFD reader's items, nested IFDs (EXIF, GPS, interoperability) flattened after it */
 void ifd_props(IWICMetadataReader_ *m, std::vector<GpProp> &out, int depth)
 {
+    if (!m || !tt_probe_com_slots(m, { 5, 6 })) return;
     struct IfdState {
         std::vector<IWICMetadataReader_ *> subs;
-        PROPVARIANT id{}, v{};
-        ~IfdState() {
-            wic_pv_clear(&id);
-            wic_pv_clear(&v);
+        PROPVARIANT *gpv = nullptr;   /* [0]=id, [1]=v (< 2 GiB guest heap) */
+        void drain()
+        {
+            if (gpv) {
+                pv_detach_clear(&gpv[1]);
+                pv_detach_clear(&gpv[0]);
+            }
             release_all(subs);
+        }
+        ~IfdState()
+        {
+            drain();
+            if (gpv && !tt_unwind_ending) { tt_heap_free(gpv); gpv = nullptr; }
         }
     };
     GpUnwindBox<IfdState> st;
     if (!st) return;
+    st->gpv = (PROPVARIANT *)tt_heap_alloc(2 * sizeof(PROPVARIANT), true);
+    if (!st->gpv) return;
     UINT n = 0;
     { tt::AppCall app; m->GetCount(&n); }
     for (UINT i = 0; i < n; i++) {
-        wic_pv_clear(&st->id);
-        wic_pv_clear(&st->v);
+        pv_detach_clear(&st->gpv[1]);
+        pv_detach_clear(&st->gpv[0]);
         HRESULT ghr;
-        { tt::AppCall app; ghr = m->GetValueByIndex(i, nullptr, &st->id, &st->v); }
+        { tt::AppCall app; ghr = m->GetValueByIndex(i, nullptr, &st->gpv[0], &st->gpv[1]); }
         if (ghr != S_OK) continue;
-        if (st->id.vt == VT_UI2) {
-            if (st->v.vt == VT_UNKNOWN && st->v.punkVal && depth < 3) {
-                IWICMetadataReader_ *sub = nullptr;
-                HRESULT qhr;
-                GUID iid_unk = IID_IUnknown;
-                { tt::AppCall app; qhr = ((tt::IUnknown *)st->v.punkVal)->QueryInterface(iid_unk, (void **)&sub); }
-                if (qhr == S_OK && sub) {
-                    size_t need = 0;
-                    if (tt::checked_add(st->subs.size(), (size_t)1, &need) && tt::try_vec_grow(st->subs, need))
-                        st->subs.push_back(sub);
-                    else
-                        tt::com_release_safe(sub);
+        if (st->gpv[0].vt == VT_UI2) {
+            if (st->gpv[1].vt == VT_UNKNOWN && st->gpv[1].punkVal && depth < 3) {
+                if (tt_probe_com_slots(st->gpv[1].punkVal, { 0 })) {
+                    IWICMetadataReader_ *sub = nullptr;
+                    HRESULT qhr;
+                    GUID iid_unk = IID_IUnknown;
+                    asm volatile("" : "+m"(iid_unk));
+                    { tt::AppCall app; qhr = ((tt::IUnknown *)st->gpv[1].punkVal)->QueryInterface(iid_unk, (void **)&sub); }
+                    if (qhr == S_OK && sub) {
+                        size_t need = 0;
+                        if (tt::checked_add(st->subs.size(), (size_t)1, &need) && tt::try_vec_grow(st->subs, need))
+                            st->subs.push_back(sub);
+                        else
+                            tt::com_release_safe(sub);
+                    }
                 }
-            } else pv_to_prop(st->v, (USHORT)st->id.uhVal, out);
+            } else pv_to_prop(st->gpv[1], (USHORT)st->gpv[0].uhVal, out);
         }
-        wic_pv_clear(&st->id); wic_pv_clear(&st->v);
+        pv_detach_clear(&st->gpv[1]);
+        pv_detach_clear(&st->gpv[0]);
     }
     for (size_t i = 0; i < st->subs.size(); i++) {
         IWICMetadataReader_ *s = st->subs[i];
@@ -349,20 +455,24 @@ void gif_props(IWICBitmapDecoder_ *dec, std::vector<GpProp> &out)
     SHORT loops = 1;
     for (auto *m : *bl.v) {
         GUID g = format_of(m);
-        PROPVARIANT v;
+        PROPVARIANT v{};
         if (g == GUID_MetadataFormatGifComment && !comment && named_value(m, u"TextEntry", &v)) {
             comment = pv_to_prop(v, PropertyTagExifUserComment, out);
-            wic_pv_clear(&v);
+            pv_detach_clear(&v);
         } else if (g == GUID_MetadataFormatAPE && !loop && named_value(m, u"Application", &v)) {
-            bool netscape = v.vt == (VT_VECTOR | VT_UI1) && v.blob.cbSize == 11 &&
-                (!memcmp(v.blob.pBlobData, "NETSCAPE2.0", 11) || !memcmp(v.blob.pBlobData, "ANIMEXTS1.0", 11));
-            wic_pv_clear(&v);
+            BYTE app_id[11] = {};
+            bool netscape = v.vt == (VT_VECTOR | VT_UI1) && v.blob.cbSize == 11 && v.blob.pBlobData &&
+                tt_peek_copy(app_id, v.blob.pBlobData, 11) &&
+                (!memcmp(app_id, "NETSCAPE2.0", 11) || !memcmp(app_id, "ANIMEXTS1.0", 11));
+            pv_detach_clear(&v);
             if (netscape && named_value(m, u"Data", &v)) {
-                if (v.vt == (VT_VECTOR | VT_UI1) && v.blob.cbSize >= 4 && v.blob.pBlobData[0] == 3 && v.blob.pBlobData[1] == 1) {
-                    loops = (SHORT)(v.blob.pBlobData[2] | v.blob.pBlobData[3] << 8);
+                BYTE d4[4] = {};
+                if (v.vt == (VT_VECTOR | VT_UI1) && v.blob.cbSize >= 4 && v.blob.pBlobData &&
+                    tt_peek_copy(d4, v.blob.pBlobData, 4) && d4[0] == 3 && d4[1] == 1) {
+                    loops = (SHORT)(d4[2] | d4[3] << 8);
                     loop = true;
                 }
-                wic_pv_clear(&v);
+                pv_detach_clear(&v);
             }
         } else if (g == GUID_MetadataFormatLSD) {
             LONG flag = 0;
@@ -399,10 +509,18 @@ void gp_read_props(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
     struct ReadPropsState {
         std::vector<GpProp> out;
         std::shared_ptr<wic_bytes> raw;
-        PROPVARIANT id{}, v{};
-        ~ReadPropsState() {
-            wic_pv_clear(&id);
-            wic_pv_clear(&v);
+        PROPVARIANT *gpv = nullptr;   /* [0]=id, [1]=v (< 2 GiB guest heap) */
+        void drain()
+        {
+            if (gpv) {
+                pv_detach_clear(&gpv[1]);
+                pv_detach_clear(&gpv[0]);
+            }
+        }
+        ~ReadPropsState()
+        {
+            drain();
+            if (gpv && !tt_unwind_ending) { tt_heap_free(gpv); gpv = nullptr; }
         }
     };
     GpUnwindBox<ReadPropsState> st;
@@ -411,6 +529,8 @@ void gp_read_props(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
     if (b->raw == ImageFormatGIF) gif_props(dec, st->out);
     else if (b->raw == ImageFormatPNG) { if (st->raw) png_props(st->raw->p, st->raw->n, st->out); }
     else if (b->raw == ImageFormatTIFF || b->raw == ImageFormatJPEG) {
+        st->gpv = (PROPVARIANT *)tt_heap_alloc(2 * sizeof(PROPVARIANT), true);
+        if (!st->gpv) return;
         tt::CallRefs refs;
         IWICBitmapFrameDecode_ *f = nullptr;
         if (dec->GetFrame(index, &f) == S_OK && f) {
@@ -421,24 +541,27 @@ void gp_read_props(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
                 for (auto *m : *bl.v) {
                     GUID g = format_of(m);
                     if (g == GUID_MetadataFormatIfd) ifd_props(m, st->out, 0);
-                    else if (g == GUID_MetadataFormatApp1) {
+                    else if (g == GUID_MetadataFormatApp1 && tt_probe_com_slots(m, { 6 })) {
                         /* APP1: one item whose value is the IFD0 reader */
-                        wic_pv_clear(&st->id);
-                        wic_pv_clear(&st->v);
+                        pv_detach_clear(&st->gpv[1]);
+                        pv_detach_clear(&st->gpv[0]);
                         HRESULT ghr;
-                        { tt::AppCall app; ghr = m->GetValueByIndex(0, nullptr, &st->id, &st->v); }
-                        if (ghr == S_OK && st->v.vt == VT_UNKNOWN && st->v.punkVal) {
+                        { tt::AppCall app; ghr = m->GetValueByIndex(0, nullptr, &st->gpv[0], &st->gpv[1]); }
+                        if (ghr == S_OK && st->gpv[1].vt == VT_UNKNOWN && st->gpv[1].punkVal &&
+                            tt_probe_com_slots(st->gpv[1].punkVal, { 0 })) {
                             IWICMetadataReader_ *ifd = nullptr;
                             HRESULT qhr;
                             GUID iid_unk = IID_IUnknown;
-                            { tt::AppCall app; qhr = ((tt::IUnknown *)st->v.punkVal)->QueryInterface(iid_unk, (void **)&ifd); }
+                            asm volatile("" : "+m"(iid_unk));
+                            { tt::AppCall app; qhr = ((tt::IUnknown *)st->gpv[1].punkVal)->QueryInterface(iid_unk, (void **)&ifd); }
                             if (qhr == S_OK && ifd) {
                                 refs.hold(ifd, com_release_cb);
                                 ifd_props(ifd, st->out, 0);
                                 refs.undo(ifd);
                             }
                         }
-                        wic_pv_clear(&st->id); wic_pv_clear(&st->v);
+                        pv_detach_clear(&st->gpv[1]);
+                        pv_detach_clear(&st->gpv[0]);
                     }
                 }
                 bl.release_now();
@@ -885,19 +1008,20 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *su
     GpIDDS7_ *s = nullptr;
     HRESULT hr;
     GUID iid_dds7 = IID_IDirectDrawSurface7_;
+    asm volatile("" : "+m"(iid_dds7));
     { tt::AppCall app; hr = surf->QueryInterface(iid_dds7, (void **)&s); }
     if (hr != S_OK || !s) return InvalidParameter;
     if (!tt_probe_com_slots(s, { 25, 32 }, true)) {
         if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
         return InvalidParameter;
     }
-    refs.hold(s, [](void *p) { tt::AppCall app; ((GpIDDS7_ *)p)->Release(); });
+    refs.hold(s, [](void *p) { if (p && !tt_unwind_ending) { tt::AppCall app; ((GpIDDS7_ *)p)->Release(); } });
     GpDDSD2_ d{};
     d.dwSize = sizeof d;
     GpStatus st = InvalidParameter;
     { tt::AppCall app; hr = s->Lock(nullptr, &d, 1 /* DDLOCK_WAIT */ | 0x800 /* DDLOCK_READONLY */, nullptr); }
     if (hr == S_OK) {
-        refs.hold(s, [](void *p) { tt::AppCall app; ((GpIDDS7_ *)p)->Unlock(nullptr); });
+        refs.hold(s, [](void *p) { if (p && !tt_unwind_ending) { tt::AppCall app; ((GpIDDS7_ *)p)->Unlock(nullptr); } });
         GpBitmap *b = nullptr;
         const GpDDPF_ &p = d.ddpf;
         PixelFormat fmt = 0;

@@ -64,6 +64,26 @@ inline bool gp_valid(const void *p, uint8_t kind) { return p && gp_obj_valid(p, 
 inline bool gp_unreg(const void *p, uint8_t kind) { return p && gp_obj_unreg(p, kind); }
 inline bool gp_has_meta(const GpGraphics *g) { return __builtin_expect(g->bmp != nullptr && g->bmp->meta != nullptr, 0); }
 
+/* Stage buffers passed into guest-clamped GDI exports: stack for <= N, <2 GiB guest heap otherwise. */
+template <class T, size_t N>
+struct GuestStage {
+    T sbuf[N];
+    T *heap = nullptr;
+    T *p = nullptr;
+    bool alloc(size_t n) {
+        if (n <= N) { p = sbuf; return true; }
+        size_t bytes = 0;
+        if (!tt::checked_mul(n, sizeof(T), &bytes)) return false;
+        heap = static_cast<T *>(tt_heap_alloc(bytes, false));
+        p = heap;
+        return heap != nullptr;
+    }
+    ~GuestStage() { if (heap) tt_heap_free(heap); }
+    GuestStage() = default;
+    GuestStage(const GuestStage &) = delete;
+    GuestStage &operator=(const GuestStage &) = delete;
+};
+
 struct RECT_ { LONG left, top, right, bottom; };
 struct POINT_ { LONG x, y; };
 struct SIZE_ { LONG cx, cy; };
@@ -745,21 +765,29 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
         const Gdi &f = gdi();
         if (f.GetObjectType && f.GetObjectType(g->hdc) == 12 /* OBJ_ENHMETADC */ &&
             f.BeginPath && f.EndPath && f.FillPath && f.PolyPolygon && f.CreateSolidBrush) {
-            std::vector<POINT_> pts;
-            std::vector<INT> counts;
+            size_t total_pts = 0, total_cnts = 0;
             for (const Poly &p : polys) {
                 if (p.size() < 3) continue;
-                counts.push_back((INT)p.size());
-                for (const GpPointF &pt : p)
-                    pts.push_back({ (LONG)clampi(pt.X + 0.5f), (LONG)clampi(pt.Y + 0.5f) });
+                total_cnts++;
+                if (!tt::checked_add(total_pts, p.size(), &total_pts)) return OutOfMemory;
             }
-            if (!counts.empty()) {
+            if (total_cnts) {
+                GuestStage<POINT_, 256> pts;
+                GuestStage<INT, 64> counts;
+                if (!pts.alloc(total_pts) || !counts.alloc(total_cnts)) return OutOfMemory;
+                size_t pi = 0, ci = 0;
+                for (const Poly &p : polys) {
+                    if (p.size() < 3) continue;
+                    counts.p[ci++] = (INT)p.size();
+                    for (const GpPointF &pt : p)
+                        pts.p[pi++] = { (LONG)clampi(pt.X + 0.5f), (LONG)clampi(pt.Y + 0.5f) };
+                }
                 DWORD rgb = ((brush->color >> 16) & 0xffu) | (brush->color & 0xff00u) | ((brush->color & 0xffu) << 16);
                 HANDLE hb = f.CreateSolidBrush(rgb);
                 HANDLE ob = hb ? f.SelectObject(g->hdc, hb) : nullptr;
                 int old_pfm = f.SetPolyFillMode ? f.SetPolyFillMode(g->hdc, winding ? 2 : 1) : 0;
                 f.BeginPath(g->hdc);
-                f.PolyPolygon(g->hdc, pts.data(), counts.data(), (int)counts.size());
+                f.PolyPolygon(g->hdc, pts.p, counts.p, (int)ci);
                 f.EndPath(g->hdc);
                 f.FillPath(g->hdc);
                 if (old_pfm && f.SetPolyFillMode) f.SetPolyFillMode(g->hdc, old_pfm);
@@ -3138,14 +3166,15 @@ bool append_glyph_outline(HDC dc, UINT ch, bool glyph_idx, REAL ox, REAL oy, REA
 {
     const Gdi &f = gdi();
     if (!f.GetGlyphOutlineW) return true;
-    static const DWORD id[4] = { 0x10000, 0, 0, 0x10000 };
+    DWORD id[4] = { 0x10000, 0, 0, 0x10000 };
+    asm volatile("" : "+m"(id));
     struct { UINT bx, by; LONG gx, gy; short cx, cy; } gm{};
     UINT flags = 2u /* GGO_NATIVE */ | 0x100u /* GGO_UNHINTED */ | (glyph_idx ? 0x80u /* GGO_GLYPH_INDEX */ : 0u);
     DWORD sz = f.GetGlyphOutlineW(dc, ch, flags, &gm, 0, nullptr, id);
     if (sz == 0xffffffffu || !sz) return true;
-    std::unique_ptr<BYTE[], decltype(&free)> buf((BYTE *)malloc(sz), &free);
-    if (!buf) return false;
-    if (f.GetGlyphOutlineW(dc, ch, flags, &gm, sz, buf.get(), id) == 0xffffffffu) return true;
+    GuestStage<BYTE, 2048> buf;
+    if (!buf.alloc(sz)) return false;
+    if (f.GetGlyphOutlineW(dc, ch, flags, &gm, sz, buf.p, id) == 0xffffffffu) return true;
     auto fx = [](const BYTE *q) { int32_t v; memcpy(&v, q, 4); return v / 65536.f; };
     auto pt = [&](const BYTE *q) { return GpPointF{ ox + fx(q) * k, oy - fx(q + 4) * k }; };
     size_t max_pts = (size_t)(sz / 8u + 2u) * 3u;
@@ -3158,27 +3187,28 @@ bool append_glyph_outline(HDC dc, UINT ch, bool glyph_idx, REAL ox, REAL oy, REA
     p.types.reserve(need_t);
     size_t o = 0;
     while (o + 16 <= sz) {
-        DWORD cb; memcpy(&cb, buf.get() + o, 4);
-        if (cb < 16 || o + cb > sz) break;
-        GpPointF start = pt(buf.get() + o + 8);
+        DWORD cb; memcpy(&cb, buf.p + o, 4);
+        if (cb < 16 || cb > sz - o) break;
+        size_t end = o + cb;
+        GpPointF start = pt(buf.p + o + 8);
         p.pts.push_back(start); p.types.push_back(PathPointTypeStart);
         GpPointF cur = start;
         size_t c = o + 16;
-        while (c + 4 <= o + cb) {
-            WORD type, cpfx; memcpy(&type, buf.get() + c, 2); memcpy(&cpfx, buf.get() + c + 2, 2);
-            const BYTE *q = buf.get() + c + 4;
-            if (c + 4 + 8 * (size_t)cpfx > o + cb) break;
+        while (c + 4 <= end) {
+            WORD type, cpfx; memcpy(&type, buf.p + c, 2); memcpy(&cpfx, buf.p + c + 2, 2);
+            const BYTE *q = buf.p + c + 4;
+            if ((size_t)cpfx > (end - c - 4) / 8u) break;
             if (type == 1 /* TT_PRIM_LINE */) {
                 for (WORD i = 0; i < cpfx; i++) { cur = pt(q + 8 * i); p.pts.push_back(cur); p.types.push_back(PathPointTypeLine); }
             } else if (type == 2 /* TT_PRIM_QSPLINE */) {
                 for (WORD i = 0; i + 1 < cpfx; i++) {
                     GpPointF ctl = pt(q + 8 * i), nxt = pt(q + 8 * (i + 1));
-                    GpPointF end = i + 2 < cpfx ? GpPointF{ (ctl.X + nxt.X) / 2, (ctl.Y + nxt.Y) / 2 } : nxt;
+                    GpPointF end_pt = i + 2 < cpfx ? GpPointF{ (ctl.X + nxt.X) / 2, (ctl.Y + nxt.Y) / 2 } : nxt;
                     p.pts.push_back(GpPointF{ cur.X + 2.f / 3 * (ctl.X - cur.X), cur.Y + 2.f / 3 * (ctl.Y - cur.Y) });
-                    p.pts.push_back(GpPointF{ end.X + 2.f / 3 * (ctl.X - end.X), end.Y + 2.f / 3 * (ctl.Y - end.Y) });
-                    p.pts.push_back(end);
+                    p.pts.push_back(GpPointF{ end_pt.X + 2.f / 3 * (ctl.X - end_pt.X), end_pt.Y + 2.f / 3 * (ctl.Y - end_pt.Y) });
+                    p.pts.push_back(end_pt);
                     for (int k3 = 0; k3 < 3; k3++) p.types.push_back(PathPointTypeBezier);
-                    cur = end;
+                    cur = end_pt;
                 }
             } else if (type == 3 /* TT_PRIM_CSPLINE */) {
                 for (WORD i = 0; i + 2 < cpfx; i += 3) {
@@ -3197,7 +3227,10 @@ bool append_glyph_outline(HDC dc, UINT ch, bool glyph_idx, REAL ox, REAL oy, REA
 
 static WINAPI TT_NOSP GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, INT n, const GpFont *font, const GpRectF *rect, const GpStringFormat *fmt, const GpBrush *brush)
 {
-    if (!g || !s || !font || !rect || !brush || !gp_mem_readable(rect, sizeof(*rect)) || !rect_finite(rect)) return InvalidParameter;
+    if (!g || !s || !font || !rect || !brush || !gp_valid(g, GP_KIND_GRAPHICS) || !gp_mem_readable(rect, sizeof(*rect))) return InvalidParameter;
+    GpRectF rc_in{};
+    memcpy(&rc_in, rect, sizeof(rc_in));
+    if (!rect_finite(&rc_in)) return InvalidParameter;
     if (n == -1) {
         size_t slen = 0;
         if (!tt_safe_wcsnlen(s, (size_t)INT_MAX, &slen)) return InvalidParameter;
@@ -3211,22 +3244,27 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, 
         return InvalidParameter;
     if (!n) return Ok;
     bool noclip = fmt && (fmt->flags & 0x4000);
-    if (!noclip && ((rect->Width < 0 && rect->Height != 0) || (rect->Height < 0 && rect->Width > 0))) return Ok;
+    if (!noclip && ((rc_in.Width < 0 && rc_in.Height != 0) || (rc_in.Height < 0 && rc_in.Width > 0))) return Ok;
     GpMatrix dm = device_matrix(g);
     if (dm.m[1] != 0 || dm.m[2] != 0) {
         /* rotated/sheared text: outline path flattened through full device affine transform */
         auto add_str = (GpStatus (WINAPI *)(GpPath *, const WCHAR *, INT, const GpFontFamily *, INT, REAL, const GpRectF *, const GpStringFormat *))gp_api("gdiplus", "GdipAddPathString");
         if (!add_str) return GenericError;
+        GpFontFamily *fam = gp_collection_family(font->family.coll, font->family.name);
+        if (!fam) return OutOfMemory;
         GpPath path;
-        GpStatus pst = add_str(&path, s, n, &font->family, font->style, font_em_world(g, font), rect, fmt);
+        gp_obj_reg(&path, GP_KIND_PATH);
+        GpStatus pst = add_str(&path, s, n, fam, font->style, font_em_world(g, font), &rc_in, fmt);
+        gp_obj_unreg(&path, GP_KIND_PATH);
+        gp_family_release(fam);
         if (pst != Ok || path.pts.empty()) return pst;
         std::vector<Poly> figs;
         flatten(path, dm, FlatnessDefault, figs, nullptr);
         if (figs.empty()) return Ok;
         RTree saved_clip;
-        bool pushed_clip = !noclip && rect->Width > 0 && rect->Height > 0;
+        bool pushed_clip = !noclip && rc_in.Width > 0 && rc_in.Height > 0;
         if (pushed_clip) {
-            RTree rc_base = rn_rect(rect->X, rect->Y, rect->Width, rect->Height);
+            RTree rc_base = rn_rect(rc_in.X, rc_in.Y, rc_in.Width, rc_in.Height);
             RTree rc_node = rc_base ? rn_transform(rc_base, dm) : RTree{};
             if (!rc_node) return OutOfMemory;
             RTree combined = g->st.clip ? rn_combine(g->st.clip, rc_node, CombineModeIntersect) : rc_node;
@@ -3245,8 +3283,8 @@ static WINAPI TT_NOSP GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, 
     bool aa = g->st.text_hint != 1 && g->st.text_hint != 2;   /* SingleBitPerPixel(GridFit) are aliased */
     HANDLE hf = make_font(font, em, aa ? 4 /* ANTIALIASED_QUALITY */ : 3 /* NONANTIALIASED_QUALITY */);
     HANDLE oldf = f.SelectObject(dc, hf);
-    GpPointF o = xf(dm, rect->X, rect->Y);
-    REAL lw = rect->Width * fabsf(dm.m[0]), lh = rect->Height * fabsf(dm.m[3]);
+    GpPointF o = xf(dm, rc_in.X, rc_in.Y);
+    REAL lw = rc_in.Width * fabsf(dm.m[0]), lh = rc_in.Height * fabsf(dm.m[3]);
     UINT dtf;
     TextLayout tl;
     UINT dm_m[4];
@@ -3475,8 +3513,8 @@ static WINAPI TT_NOSP GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *
             if (nowrap && lw > 0 && f.GetTextExtentExPointW) {
                 REAL pad = fmt && fmt->typographic ? 0 : em / 6;
                 REAL inner = lw - 2 * pad;
-                tt::guest_array<int, 256> adv((size_t)n);
-                if (!adv.p) { f.SelectObject(dc, oldf); if (hf) f.DeleteObject(hf); f.DeleteDC(dc); return OutOfMemory; }
+                GuestStage<int, 256> adv;
+                if (!adv.alloc((size_t)n)) { f.SelectObject(dc, oldf); if (hf) f.DeleteObject(hf); f.DeleteDC(dc); return OutOfMemory; }
                 SIZE_ sz = {}; int gf = 0;
                 f.GetTextExtentExPointW(dc, s, n, 0, &gf, adv.p, &sz);
                 INT k = 0;
