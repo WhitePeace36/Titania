@@ -22263,3 +22263,10 @@ src/richedit.cpp                      ^test_h46_p1_av09_com06_1440\b
 src/p2_web_ext.cpp                    ^test_h46_p1_av09_com06_1440\b
 src/usrmarshal.cpp                    ^test_h46_p1_av09_com06_1440\b
 tests/test_h46_p1_av09_com06_1440.c   ^test_h46_p1_av09_com06_1440\b
+# test_h46_p1_uni01_reg_apc_1440: Bug Hunt 46 P1 H46-UNI-01/H45-SIB-13/H45-SIB-08/H46-AV-03/H46-RMW-12 (registry, mfwriter, nt_io, file, pipe)
+src/registry.cpp                     ^test_h46_p1_uni01_reg_apc_1440\b
+src/mfwriter.cpp                     ^test_h46_p1_uni01_reg_apc_1440\b
+src/nt_io.cpp                        ^test_h46_p1_uni01_reg_apc_1440\b
+src/file.cpp                         ^test_h46_p1_uni01_reg_apc_1440\b
+src/pipe.cpp                         ^test_h46_p1_uni01_reg_apc_1440\b
+tests/test_h46_p1_uni01_reg_apc_1440.c ^test_h46_p1_uni01_reg_apc_1440\b

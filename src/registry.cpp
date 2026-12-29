@@ -2194,7 +2194,9 @@ static uint64_t lock_limit()
  * so there is none to wait for or to respect, and the hive is saved without it */
 static int try_flock(Registry::Hive &h, int fd, int op)
 {
-    if (!flock(fd, op | LOCK_NB)) { h.flock_works = true; return 0; }
+    int r;
+    do r = flock(fd, op | LOCK_NB); while (r < 0 && errno == EINTR);
+    if (!r) { h.flock_works = true; return 0; }
     if (errno == EWOULDBLOCK) h.flock_works = true;
     if (h.flock_works) return errno;   /* (bug: ENOLCK while waiting for a held lock was "no flock here") */
     return errno == ENOLCK || errno == EOPNOTSUPP || errno == ENOSYS || errno == EINVAL ? 0 : errno;
@@ -2359,7 +2361,7 @@ void hive_unlock(int hive, bool exclusive)
         tt_nosuspend_leave();
         return;
     }
-    if (h.lock_fd >= 0) flock(h.lock_fd, LOCK_UN);
+    if (h.lock_fd >= 0) while (flock(h.lock_fd, LOCK_UN) < 0 && errno == EINTR) {}
     tt_nosuspend_leave();
 }
 /* [0] the futex word bumped with every change, [1] how many watcher threads wait on it */
@@ -4660,6 +4662,10 @@ void mount_handle_acquire(tt_object *o, Key *k)
             o->u.key.notify |= 0x20u;
             return;
         }
+    }
+    if (!tt::try_vec_grow(mount_hrefs, mount_hrefs.size() + 1u)) {
+        if (lfd >= 0) close(lfd);
+        return;
     }
     key_ref(top);
     mount_hrefs.push_back({ top, 1, lfd });
@@ -7587,8 +7593,9 @@ Mount *mount_of(Key *k)
             it = mounts.erase(it);
         } else ++it;
     }
+    if (!tt::try_vec_grow(mounts, mounts.size() + 1u)) return nullptr;
     key_ref(r);
-    mounts.push_back({ r, file });
+    mounts.push_back({ r, std::move(file) });
     return &mounts.back();
 }
 void mark_dirty(Key *k) { if (k->mounted || !mounts.empty()) if (Mount *m = mount_of(k)) m->dirty = true; }
@@ -7971,10 +7978,13 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file, bool nt = fal
     if (parent->depth + 1 + tree_depth(&tree) > REG_MAX_DEPTH) { destroy_children(&tree); return ERROR_FILENAME_EXCED_RANGE; }
     Key *mf = mount_files(true);
     if (!mf) { destroy_children(&tree); return ERROR_NOT_ENOUGH_MEMORY; }
+    std::string mpath;
+    if (!tt::try_str_reserve(mpath, path.size()) || !tt::try_vec_grow(mounts, mounts.size() + 1u)) { destroy_children(&tree); return ERROR_NOT_ENOUGH_MEMORY; }
+    mpath.assign(path.data(), path.size());
     Key *root = walk(parent, sub, true, nullptr, true, true, true);
     if (!root) { destroy_children(&tree); return ERROR_NOT_ENOUGH_MEMORY; }
     key_ref(root);
-    mounts.push_back({ root, path, false, false, id, 0, true });
+    mounts.push_back({ root, std::move(mpath), false, false, id, 0, true });
     copy_into(root, &tree, false, true);
     if (saw_sd) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     if (saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
@@ -9056,7 +9066,7 @@ void tt_registry_save(void)
     bool last_proc = true;
     if (reg.gen && reg.gen_fd >= 0) {
         /* Dekker order: store deferred flag above, release LOCK_SH, then load deferred flag & try LOCK_EX|LOCK_NB. */
-        flock(reg.gen_fd, LOCK_UN);
+        while (flock(reg.gen_fd, LOCK_UN) < 0 && errno == EINTR) {}
         bool any_deferred = need_compact[0] || __atomic_load_n(&reg.gen[11], __ATOMIC_SEQ_CST) != 0;
         if (any_deferred) {
             int err = tt_flock_eintr_blocked(reg.gen_fd, LOCK_EX | LOCK_NB) != 0 ? errno : 0;
@@ -9064,7 +9074,7 @@ void tt_registry_save(void)
                 last_proc = false;
             } else {
                 if (__atomic_exchange_n(&reg.gen[11], 0, __ATOMIC_SEQ_CST)) need_compact[0] = true;
-                if (!err) flock(reg.gen_fd, LOCK_UN);
+                if (!err) while (flock(reg.gen_fd, LOCK_UN) < 0 && errno == EINTR) {}
             }
         }
         close(reg.gen_fd);
@@ -9948,7 +9958,7 @@ void tt_reg_key_closed(tt_object *o)
             for (size_t i = 0; i < mount_hrefs.size(); i++) {
                 if (mount_hrefs[i].root == top) {
                     if (mount_hrefs[i].refs > 0 && --mount_hrefs[i].refs == 0) {
-                        if (mount_hrefs[i].lock_fd >= 0) { flock(mount_hrefs[i].lock_fd, LOCK_UN); close(mount_hrefs[i].lock_fd); }
+                        if (mount_hrefs[i].lock_fd >= 0) { while (flock(mount_hrefs[i].lock_fd, LOCK_UN) < 0 && errno == EINTR) {} close(mount_hrefs[i].lock_fd); }
                         Key *mr = mount_hrefs[i].root;
                         mount_hrefs.erase(mount_hrefs.begin() + (long)i);
                         key_unref_wl_held(mr);

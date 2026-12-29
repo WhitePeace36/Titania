@@ -41,6 +41,7 @@
 #include "util/apc_due.h"
 #include "util/sleep_flag.h"
 #include "util/apc_hold.h"
+#include "util/code_ptr.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
@@ -221,7 +222,7 @@ static WINAPI void pipe_ex_apc_thunk(ULONG_PTR a)
     pipe_ex_apc *x = (pipe_ex_apc *)a;
     pipe_ex_apc c = *x;
     free(x);
-    c.fn(c.err, c.bytes, c.ov);
+    if (c.fn && tt_code_callable((const void *)c.fn)) c.fn(c.err, c.bytes, c.ov);
 }
 struct pipe_issuer_entry { uint64_t serial; uint32_t count; };
 struct alignas(64) pipe_issuer_shard {
@@ -501,7 +502,7 @@ static pipe_pw *pipe_pw_alloc(pipe_dir_q &dq, tt_object *wo, OVERLAPPED_ *ov, ui
     if (rem > 0) {
         buf = (char *)malloc(rem);
         if (!buf) { *st_out = (NTSTATUS)0xC000009A; return nullptr; }
-        if (!tt_poke_copy(buf, src, rem)) { free(buf); *st_out = (NTSTATUS)0xC0000005; return nullptr; }
+        if (!tt_peek_copy(buf, src, rem)) { free(buf); *st_out = (NTSTATUS)0xC0000005; return nullptr; }
     }
     pipe_pw *pw = new (std::nothrow) pipe_pw{ wo, ov, issuer, buf, rem, 0, orig_n, is_msg, apc, apc_thread };
     if (!pw) { free(buf); *st_out = (NTSTATUS)0xC000009A; return nullptr; }
@@ -536,7 +537,7 @@ static NTSTATUS pipe_pw_append_bytes(pipe_dir_q &dq, pipe_pw *w, const char *src
             w->cap = ncap;
         }
     }
-    if (!tt_poke_copy(w->data + w->len, src, rem)) return (NTSTATUS)0xC0000005;
+    if (!tt_peek_copy(w->data + w->len, src, rem)) return (NTSTATUS)0xC0000005;
     w->len += rem;
     dq.write_bytes += rem;
     return 0;
@@ -910,7 +911,7 @@ void tt_pipe_conn_fd_release(PipeConnFd *cf)
 }
 
 /* one end of a named pipe (o->u.file.pipe); o->u.file.fd mirrors conn_fd->fd while connected */
-struct tt_pipe {
+struct alignas(64) tt_pipe {
     ns *n = nullptr;
     ns_slab *slab = nullptr;         /* cached slab pointer for slot >= NSLOTS (valid for lifetime of n) */
     int slot = -1;
@@ -963,11 +964,12 @@ struct tt_pipe {
     uint32_t slot_accepts = 0;       /* atomic, server: what this end added to its slot's `accepting` */
     uint64_t read_gen = 0;           /* atomic, server: slot gen on which a read succeeded (ImpersonateNamedPipeClient) */
     uint64_t cap_tok_serial = 0, cap_tok_gen = 0;   /* client: cached effective token serial for dynamic SQOS */
-    pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
+    /* Isolate hot atomic fd_inflight / fd_nretired onto their own 64B cache line away from fd_lock and rl (H46-RMW-12). */
+    alignas(64) uint32_t fd_inflight = 0;        /* threads using a borrowed connected fd (atomic, SEQ_CST) */
+    uint32_t fd_nretired = 0;                    /* non-zero while fd_retired is non-empty (atomic, SEQ_CST) */
+    alignas(64) pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
     PipeConnFd *conn_fd = nullptr;   /* refcounted connected socket (written under fd_lock, read under fd_inflight or fd_lock) */
-    uint32_t fd_inflight = 0;        /* threads using a borrowed connected fd (atomic, SEQ_CST) */
     std::vector<PipeConnFd *> fd_retired; /* disconnected conn_fds deferred until fd_inflight == 0 (under fd_lock) */
-    uint32_t fd_nretired = 0;        /* non-zero while fd_retired is non-empty (atomic, SEQ_CST) */
     std::map<std::pair<DWORD, std::string>, tt::TryBuf> attrs; /* Set/GetNamedPipeAttribute, guarded by rl */
     pipe_conn *conn = nullptr;                       /* in-process NPFS pending-write/read coordinator (guarded by fd_lock) */
     xpw_op *xpw = nullptr;                           /* active cross-process pending write / drainer op (guarded by fd_lock) */
@@ -983,6 +985,13 @@ struct tt_pipe {
     uint32_t msg_wq_n = 0;                           /* atomic: non-zero while msg_wq is non-empty */
     ~tt_pipe() { left_drop(); delete[] over; if (rest_fd >= 0) close(rest_fd); pthread_cond_destroy(&xpw_cv); pthread_mutex_destroy(&rl); pthread_mutex_destroy(&fd_lock); }
 };
+static_assert(alignof(tt_pipe) >= 64, "tt_pipe must be 64B-aligned for cache-line isolation");
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+static_assert(__builtin_offsetof(tt_pipe, fd_inflight) % 64 == 0, "tt_pipe::fd_inflight must start a 64B cache line");
+static_assert(__builtin_offsetof(tt_pipe, fd_lock) - __builtin_offsetof(tt_pipe, fd_inflight) >= 64, "tt_pipe::fd_inflight must not share a cache line with fd_lock");
+static_assert(__builtin_offsetof(tt_pipe, fd_inflight) - __builtin_offsetof(tt_pipe, rl) >= 64, "tt_pipe::fd_inflight must not share a cache line with rl");
+#pragma GCC diagnostic pop
 
 namespace {
 tt_pipe *pipe_of(HANDLE h, tt::Ref &ref, DWORD *rights = nullptr)
@@ -4542,7 +4551,7 @@ static int xpw_defer_write_impl(tt_object *o, tt_pipe *p, const void *buf, DWORD
     if (n > 0) {
         copy = (char *)malloc(n);
         if (!copy) { set_err(ERROR_NOT_ENOUGH_MEMORY); return -1; }
-        if (!tt_poke_copy(copy, buf, n)) { free(copy); set_err(ERROR_NOACCESS); return -1; }
+        if (!tt_peek_copy(copy, buf, n)) { free(copy); set_err(ERROR_NOACCESS); return -1; }
     }
     xpw_deferred *d = new (std::nothrow) xpw_deferred();
     if (!d) { free(copy); set_err(ERROR_NOT_ENOUGH_MEMORY); return -1; }
@@ -4630,7 +4639,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     tt_fd_fill(fd, n);   /* (writes alone may take a huge page; no room: they say so) */
     while (wtot < n) {
         size_t take = n - wtot > sizeof chunk ? sizeof chunk : (size_t)(n - wtot);
-        if (!tt_poke_copy(chunk, src + wtot, take)) {
+        if (!tt_peek_copy(chunk, src + wtot, take)) {
             close(fd); unlink(sp.c_str());
             tt_set_last_error(ERROR_NOACCESS);
             return -1;

@@ -2,6 +2,7 @@
 #include "nt_io.h"
 #include "iocp_post.h"
 #include "util/apc_hold.h"
+#include "util/code_ptr.h"
 
 extern void tt_iocp_post_deferred(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes, void *deferred_iosb);
 extern void tt_ov_wake_if_needed(void *ovp);
@@ -130,7 +131,12 @@ NTSTATUS tt_nt_req_end(tt_nt_req *r, bool ok, DWORD error, NTSTATUS failed)
     return st;
 }
 struct nt_apc { void (WINAPI *fn)(void *, void *, ULONG); void *ctx, *iosb; };
-static WINAPI void nt_apc_thunk(ULONG_PTR p) { nt_apc a = *(nt_apc *)p; free((void *)p); a.fn(a.ctx, a.iosb, 0); }
+static WINAPI void nt_apc_thunk(ULONG_PTR p)
+{
+    nt_apc a = *(nt_apc *)p;
+    free((void *)p);
+    if (a.fn && tt_code_callable((const void *)a.fn)) a.fn(a.ctx, a.iosb, 0);
+}
 void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb)
 {
     if (!t || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return;

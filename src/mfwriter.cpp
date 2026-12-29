@@ -2073,28 +2073,37 @@ public:
     /* drops the samples still queued, then (on the worker) what the encoders and sinks hold */
     HRESULT WINAPI Flush(DWORD index) override
     {
-        std::vector<IMFSample_ *> drop;
+        auto *drop = new (std::nothrow) std::vector<IMFSample_ *>();
+        tt::UnwindUndo drop_undo((void *)drop, unwind_drop_samples);
+        HRESULT hr = S_OK;
         {
             tt::ScopedLock l(lock_);
-            if (state_ != WRITING) return MF_E_INVALIDREQUEST;
-            if (index != ALL_STREAMS && !stream(index)) return MF_E_INVALIDSTREAMNUMBER;
-            for (auto it = ops_.begin(); it != ops_.end();) {
-                if (it->kind == OP_SAMPLE && (index == ALL_STREAMS || it->stream == index)) {
-                    Stream *s = stream(it->stream);
-                    s->queued--;
-                    s->stats.dwByteCountQueued -= it->len < s->stats.dwByteCountQueued ? it->len : s->stats.dwByteCountQueued;
-                    drop.push_back(it->sample);
-                    it = ops_.erase(it);
-                } else ++it;
+            if (state_ != WRITING) hr = MF_E_INVALIDREQUEST;
+            else if (index != ALL_STREAMS && !stream(index)) hr = MF_E_INVALIDSTREAMNUMBER;
+            else {
+                size_t n_smp = 0;
+                for (const auto &op : ops_)
+                    if (op.kind == OP_SAMPLE && (index == ALL_STREAMS || op.stream == index)) n_smp++;
+                if (n_smp && (!drop || !tt::try_vec_grow(*drop, drop->size() + n_smp))) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    for (auto it = ops_.begin(); it != ops_.end();) {
+                        if (it->kind == OP_SAMPLE && (index == ALL_STREAMS || it->stream == index)) {
+                            Stream *s = stream(it->stream);
+                            s->queued--;
+                            s->stats.dwByteCountQueued -= it->len < s->stats.dwByteCountQueued ? it->len : s->stats.dwByteCountQueued;
+                            drop->push_back(it->sample);
+                            it = ops_.erase(it);
+                        } else ++it;
+                    }
+                    if (drop && !drop->empty()) wake_throttled_all_locked();
+                    enqueue(Op{ OP_FLUSH, index, nullptr, 0, nullptr });   /* after the sample the worker may be on */
+                }
             }
-            if (!drop.empty()) wake_throttled_all_locked();
-            enqueue(Op{ OP_FLUSH, index, nullptr, 0, nullptr });   /* after the sample the worker may be on */
         }
-        if (!drop.empty()) {
-            tt::CallRefs refs;
-            for (auto *sp : drop) refs.hold(sp, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
-        }
-        return S_OK;
+        drop_undo.end();
+        unwind_drop_samples(drop);
+        return hr;
     }
     HRESULT WINAPI DoFinalize() override
     {
