@@ -33,6 +33,9 @@ extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD ac
 #include "util/time64.h"
 #include "util/proc_numbers.h"
 #include "util/str_conv.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/win_path.h"
 #include "util/endian.h"
 #include "util/open_eintr.h"
@@ -2082,7 +2085,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf,
 {
     return TT_TRACED(nt_query_info_file_impl, trace_query_info_file, h, io, buf, len, cls, true);
 }
-static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULONG len, int cls, bool probe_guest)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULONG len, int cls, bool probe_guest)
 {
     NTSTATUS pst = 0;
     if (probe_guest) {
@@ -2412,7 +2415,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
     }
     return io->Status = ST_SUCCESS;
 }
-static WINAPI NTSTATUS_ tt_NtSetInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtSetInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
 {
     return nt_set_info_file_impl(h, io, buf, len, cls, true);
 }
@@ -2607,7 +2610,7 @@ static std::string make_short_name(const std::string &name)
 }
 /* entries of the classes callers use: Directory(1), FullDirectory(2), BothDirectory(3), Names(12),
  * IdBothDirectory(37), IdFullDirectory(38); 8-byte aligned, linked by NextEntryOffset */
-static NTSTATUS_ nt_query_dir_file_impl(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, void *buf, ULONG len, int cls, BOOLEAN single, UNICODE_STRING *mask, BOOLEAN restart, bool no_cursor_update)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_dir_file_impl(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, void *buf, ULONG len, int cls, BOOLEAN single, UNICODE_STRING *mask, BOOLEAN restart, bool no_cursor_update)
 {
     (void)apc; (void)ctx;
     tt::Ref o; DWORD rights;
@@ -2913,11 +2916,11 @@ static NTSTATUS_ nt_query_dir_file_impl(HANDLE h, HANDLE ev, void *apc, void *ct
     }
     return res_st;
 }
-static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, void *buf, ULONG len, int cls, BOOLEAN single, UNICODE_STRING *mask, BOOLEAN restart)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, void *buf, ULONG len, int cls, BOOLEAN single, UNICODE_STRING *mask, BOOLEAN restart)
 {
     return nt_query_dir_file_impl(h, ev, apc, ctx, io, buf, len, cls, single, mask, restart, false);
 }
-static WINAPI NTSTATUS_ tt_NtQueryDirectoryFileEx(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io,
+static WINAPI TT_NOSP NTSTATUS_ tt_NtQueryDirectoryFileEx(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io,
                                                   void *buf, ULONG len, int cls, ULONG flags, UNICODE_STRING *mask)
 {
     BOOLEAN restart = (flags & 0x01u /* SL_RESTART_SCAN */) ? 1 : 0;
@@ -8183,7 +8186,7 @@ static NTSTATUS_ tx_ref_opt(HANDLE tx)
 {
     return (NTSTATUS_)tt_ktm::validate_active_tx_or_regtx(tx);
 }
-static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG title, const UNICODE_STRING *cls, ULONG opts, ULONG *disp, bool probe_out, bool probe_oa, bool parents, HANDLE tx = NULL, bool has_tx = false)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG title, const UNICODE_STRING *cls, ULONG opts, ULONG *disp, bool probe_out, bool probe_oa, bool parents, HANDLE tx = NULL, bool has_tx = false)
 {
     TT_REG_CALL;   /* the program's open, checked (registry.cpp) */
     (void)title;
@@ -8231,7 +8234,7 @@ static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTR
     }
     return reg_status(e);
 }
-static WINAPI NTSTATUS_ tt_NtCreateKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, ULONG *disp)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtCreateKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, ULONG *disp)
 {
     return nt_create_key_impl(out, access, oa, title, cls, opts, disp, true, true, false);
 }
@@ -8255,7 +8258,7 @@ static __attribute__((noinline, cold)) void trace_open_key(NTSTATUS_ st, const v
     tt_log("NtOpenKey(root=%p, path=%s, access=0x%x) -> 0x%x from %s\n", root, s.c_str(), (unsigned)access, (unsigned)st, c);
     tt_set_last_error(saved_err);
 }
-static NTSTATUS_ nt_open_key_ex_core(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa, HANDLE tx, bool has_tx)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_open_key_ex_core(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa, HANDLE tx, bool has_tx)
 {
     TT_REG_CALL;
     NTSTATUS pst = 0;
@@ -8293,17 +8296,16 @@ static NTSTATUS_ nt_open_key_ex_core(HANDLE *out, DWORD access, const OBJECT_ATT
     }
     return reg_status(e);
 }
-static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa)
 {
     return nt_open_key_ex_core(out, access, oa, opts, probe_out, probe_oa, NULL, false);
 }
-static WINAPI NTSTATUS_ tt_NtOpenKeyEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtOpenKeyEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts)
 {
     return TT_TRACED(nt_open_key_ex_impl, trace_open_key, out, access, oa, opts, true, true);
 }
-static WINAPI NTSTATUS_ tt_NtOpenKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtOpenKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa)
 {
-    TT_REG_CALL;
     return TT_TRACED(nt_open_key_ex_impl, trace_open_key, out, access, oa, 0, true, true);
 }
 static WINAPI NTSTATUS_ tt_NtDeleteKey(HANDLE k)
@@ -8320,7 +8322,7 @@ static WINAPI NTSTATUS_ tt_NtFlushKey(HANDLE k)
     FN(rfk, "advapi32", RegFlushKey, LONG (WINAPI *RegFlushKey_t)(HANDLE));
     return reg_status(rfk(k));
 }
-static NTSTATUS_ nt_set_value_key_impl(HANDLE k, const UNICODE_STRING *name, ULONG title, ULONG type, const void *data, ULONG size, bool probe_name, bool probe_data)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_set_value_key_impl(HANDLE k, const UNICODE_STRING *name, ULONG title, ULONG type, const void *data, ULONG size, bool probe_name, bool probe_data)
 {
     (void)title;
     NTSTATUS pst = 0;
@@ -8338,11 +8340,11 @@ static NTSTATUS_ nt_set_value_key_impl(HANDLE k, const UNICODE_STRING *name, ULO
     extern LONG tt_reg_set_value_raw(HANDLE k, const WCHAR *name, DWORD type, const void *data, DWORD len);   /* registry.cpp */
     return reg_status(tt_reg_set_value_raw(k, (const WCHAR *)n.c_str(), type, data, size));
 }
-static WINAPI NTSTATUS_ tt_NtSetValueKey(HANDLE k, UNICODE_STRING *name, ULONG title, ULONG type, const void *data, ULONG size)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtSetValueKey(HANDLE k, UNICODE_STRING *name, ULONG title, ULONG type, const void *data, ULONG size)
 {
     return nt_set_value_key_impl(k, name, title, type, data, size, true, true);
 }
-static NTSTATUS_ nt_delete_value_key_impl(HANDLE k, const UNICODE_STRING *name, bool probe_name)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_delete_value_key_impl(HANDLE k, const UNICODE_STRING *name, bool probe_name)
 {
     NTSTATUS pst = 0;
     std::u16string n;
@@ -8358,7 +8360,7 @@ static NTSTATUS_ nt_delete_value_key_impl(HANDLE k, const UNICODE_STRING *name, 
     FN(rdv, "advapi32", RegDeleteValueW, LONG (WINAPI *RegDeleteValueW_t)(HANDLE, const WCHAR *));
     return reg_status(rdv(k, (const WCHAR *)n.c_str()));
 }
-static WINAPI NTSTATUS_ tt_NtDeleteValueKey(HANDLE k, UNICODE_STRING *name)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtDeleteValueKey(HANDLE k, UNICODE_STRING *name)
 {
     return nt_delete_value_key_impl(k, name, true);
 }
@@ -8390,7 +8392,7 @@ static NTSTATUS_ value_info(int cls, const std::u16string &name, DWORD type, con
     if (cls >= 1) put(cls == 1 ? h[2] : fixed, data.data(), dl);
     return len < total ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
 }
-static NTSTATUS_ nt_query_value_key_impl(HANDLE k, const UNICODE_STRING *name, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_value_key_impl(HANDLE k, const UNICODE_STRING *name, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
 {
     NTSTATUS pst = 0;
     std::u16string n;
@@ -8442,7 +8444,7 @@ static __attribute__((noinline, cold)) void trace_query_value(NTSTATUS_ st, cons
     tt_log("NtQueryValueKey(%p %s%s, name=%s, class=%d) -> 0x%x from %s\n", k, roots[(unsigned)hive < 5 ? hive : 3], ks.c_str(), vs.c_str(), cls, (unsigned)st, c);
     tt_set_last_error(saved_err);
 }
-static WINAPI NTSTATUS_ tt_NtQueryValueKey(HANDLE k, UNICODE_STRING *name, int cls, void *buf, ULONG len, ULONG *ret)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtQueryValueKey(HANDLE k, UNICODE_STRING *name, int cls, void *buf, ULONG len, ULONG *ret)
 {
     return TT_TRACED(nt_query_value_key_impl, trace_query_value, k, name, cls, buf, len, ret, true);
 }
@@ -8535,7 +8537,7 @@ static WINAPI NTSTATUS_ tt_RtlDisownModuleHeapAllocation(HANDLE heap, void *p)
     if (!heap || !p) return ST_INVALID_PARAMETER;
     return ST_SUCCESS;
 }
-static NTSTATUS_ nt_enumerate_value_key_impl(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_enumerate_value_key_impl(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
 {
     if (probe_guest) {
         NTSTATUS pst = 0;
@@ -8568,7 +8570,7 @@ static NTSTATUS_ nt_enumerate_value_key_impl(HANDLE k, ULONG index, int cls, voi
     data.resize(size);
     return value_info(cls, std::u16string((const char16_t *)name.get(), nl), type, data, buf, len, ret);
 }
-static WINAPI NTSTATUS_ tt_NtEnumerateValueKey(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtEnumerateValueKey(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret)
 {
     return nt_enumerate_value_key_impl(k, index, cls, buf, len, ret, true);
 }
@@ -8615,7 +8617,7 @@ static NTSTATUS_ key_info(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret)
     if (cls == 1 || cls == 2) put(coff, kclass.data(), cl);
     return len < total ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
 }
-static NTSTATUS_ nt_enumerate_key_impl(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_enumerate_key_impl(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
 {
     if (probe_guest) {
         NTSTATUS pst = 0;
@@ -8633,11 +8635,11 @@ static NTSTATUS_ nt_enumerate_key_impl(HANDLE k, ULONG index, int cls, void *buf
     if (sub && sub_obj) tt_handle_close_if(sub, sub_obj.get());
     return st;
 }
-static WINAPI NTSTATUS_ tt_NtEnumerateKey(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtEnumerateKey(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret)
 {
     return nt_enumerate_key_impl(k, index, cls, buf, len, ret, true);
 }
-static NTSTATUS_ nt_query_key_impl(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_key_impl(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
 {
     if (probe_guest) {
         NTSTATUS pst = 0;
@@ -8649,7 +8651,7 @@ static NTSTATUS_ nt_query_key_impl(HANDLE k, int cls, void *buf, ULONG len, ULON
     if (NTSTATUS_ st = key_ref(k)) return st;
     return key_info(k, cls, buf, len, ret);
 }
-static WINAPI NTSTATUS_ tt_NtQueryKey(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtQueryKey(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret)
 {
     return nt_query_key_impl(k, cls, buf, len, ret, true);
 }
@@ -8676,12 +8678,12 @@ static WINAPI NTSTATUS_ tt_NtSetInformationKey(HANDLE k, ULONG cls, const void *
     extern LONG tt_reg_set_info(HANDLE h, int cls, const void *info, ULONG len);
     return reg_status(tt_reg_set_info(k, (int)cls, local, need_len));
 }
-static WINAPI NTSTATUS_ tt_NtCreateKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, HANDLE tx, ULONG *disp)
-{ TT_REG_CALL; return nt_create_key_impl(out, access, oa, title, cls, opts, disp, true, true, false, tx, true); }
-static WINAPI NTSTATUS_ tt_NtOpenKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, HANDLE tx)
-{ TT_REG_CALL; return nt_open_key_ex_core(out, access, oa, 0, true, true, tx, true); }
-static WINAPI NTSTATUS_ tt_NtOpenKeyTransactedEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts, HANDLE tx)
-{ TT_REG_CALL; return nt_open_key_ex_core(out, access, oa, opts, true, true, tx, true); }
+static WINAPI TT_NOSP NTSTATUS_ tt_NtCreateKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, HANDLE tx, ULONG *disp)
+{ return nt_create_key_impl(out, access, oa, title, cls, opts, disp, true, true, false, tx, true); }
+static WINAPI TT_NOSP NTSTATUS_ tt_NtOpenKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, HANDLE tx)
+{ return nt_open_key_ex_core(out, access, oa, 0, true, true, tx, true); }
+static WINAPI TT_NOSP NTSTATUS_ tt_NtOpenKeyTransactedEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts, HANDLE tx)
+{ return nt_open_key_ex_core(out, access, oa, opts, true, true, tx, true); }
 static WINAPI NTSTATUS_ tt_NtRenameKey(HANDLE k, UNICODE_STRING *name)
 {
     NTSTATUS pst = 0;
@@ -8986,9 +8988,6 @@ static WINAPI NTSTATUS_ tt_RtlOpenCurrentUser(DWORD access, HANDLE *out)
 
 /* ================================================================== Rtl strings and paths */
 
-#ifndef TT_NOSP
-#define TT_NOSP __attribute__((no_stack_protector))
-#endif
 extern WINAPI void tt_heap_free_ms(void *p);
 struct ANSI_STRING_ { USHORT Length, MaximumLength; TT_PAD64(pad) char *Buffer; };
 static WINAPI TT_NOSP void tt_RtlFreeUnicodeString(UNICODE_STRING *s) { if (s && s->Buffer) { tt_heap_free_ms(s->Buffer); s->Buffer = NULL; s->Length = s->MaximumLength = 0; } }
@@ -9423,7 +9422,7 @@ static inline bool vm_range_in_user(const void *p, SIZE_T n)
     if (n && (a + n - 1 < a || a + n - 1 > umax)) return false;
     return true;
 }
-static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done, bool probe_buf, bool probe_done)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done, bool probe_buf, bool probe_done)
 {
     extern bool tt_vm_hidden_overlaps(const void *p, size_t n);   /* kernel32_vm.cpp */
     NTSTATUS pst = 0;
@@ -9458,13 +9457,13 @@ static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *b
     }
     return e == ERROR_INVALID_HANDLE ? ST_INVALID_HANDLE : ST_ACCESS_DENIED;
 }
-static WINAPI NTSTATUS_ tt_NtReadVirtualMemory(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtReadVirtualMemory(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
 {
     return nt_read_virtual_memory_impl(h, addr, buf, n, done, true, true);
 }
 /* no protection changes (WriteProcessMemory's are its own): a page it cannot write is STATUS_PARTIAL_COPY with what was
  * written (topic 179: it was WriteProcessMemory, which writes PAGE_EXECUTE_READ pages and ACCESS_DENIED for everything else) */
-static NTSTATUS_ nt_write_virtual_memory_impl(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done, bool probe_buf, bool probe_done)
+static WINAPI __attribute__((noinline)) NTSTATUS_ nt_write_virtual_memory_impl(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done, bool probe_buf, bool probe_done)
 {
     extern bool tt_vm_hidden_overlaps(const void *p, size_t n);   /* kernel32_vm.cpp */
     NTSTATUS pst = 0;
@@ -9494,7 +9493,7 @@ static NTSTATUS_ nt_write_virtual_memory_impl(HANDLE h, void *addr, const void *
     default: return ST_ACCESS_DENIED;
     }
 }
-static WINAPI NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
+static WINAPI TT_NOSP NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
     return nt_write_virtual_memory_impl(h, addr, buf, n, done, true, true);
 }

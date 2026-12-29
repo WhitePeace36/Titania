@@ -58,27 +58,44 @@ void tt_user32::set_title(tt_window *w, const WCHAR *t)
     free(u);
     window_event(EVENT_OBJECT_NAMECHANGE_, w);
 }
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+/* Inline 2-page write probe (matches tt_mem_writable without user-max clamp so host-stack callers on
+ * non-LAA i386 succeed, and emits zero external SysV calls / XMM spills). */
+static inline __attribute__((always_inline)) bool geom_writable_fast(void *p, size_t n)
+{
+    if (__builtin_expect(!p, 0)) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (__builtin_expect(last < a, 0)) return false;
+    if (__builtin_expect(!tt_touch_write_byte((void *)a), 0)) return false;
+    uintptr_t next = (a | 4095u) + 1u;
+    if (__builtin_expect(next <= last && next > a, 0))
+        if (!tt_touch_write_byte((void *)next)) return false;
+    return true;
+}
 /* SetWindowText sends WM_SETTEXT, as on Windows: controls repaint and subclasses see the change.
  * SendMessageA/W's translation puts the string in the procedure's kind. */
-static __attribute__((noinline, cold)) void trace_set_text(HWND h, LPCWSTR t)
+static TT_COLD_FN void trace_set_text(HWND h, LPCWSTR t)
 {
     static uint32_t swt_n;
     if ((tt_debug < 2 && !tt_trace_syscalls) || !t || !*t || __atomic_fetch_add(&swt_n, 1, __ATOMIC_RELAXED) >= 500) return;
     tt::U8 u(t);
     tt_log("SetWindowTextW(%p): \"%.240s\"\n", h, u.c_str());
 }
-static WINAPI BOOL tt_SetWindowTextW(HWND h, LPCWSTR t)
+static TT_COLD_FN bool xwin_owner_cold(HWND h) { return tt_xwin_owner(h, NULL); }
+static WINAPI TT_NOSP BOOL tt_SetWindowTextW(HWND h, LPCWSTR t)
 {
     static const WCHAR empty[1] = { 0 };
-    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* another process's: sent there */
+    if (__builtin_expect(!tt_window_get(h), 0) && !xwin_owner_cold(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* another process's: sent there */
     size_t slen = 0;
     if (t && !tt_peek_len(t, &slen)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (__builtin_expect(tt_syscall_record, 0)) trace_set_text(h, t);
     return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : empty), 2) != 0;
 }
-static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
+static WINAPI TT_NOSP BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
 {
-    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (__builtin_expect(!tt_window_get(h), 0) && !xwin_owner_cold(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     size_t slen = 0;
     if (t && !tt_peek_len(t, &slen)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : ""), 1) != 0;
@@ -167,7 +184,7 @@ static int foreign_text(HWND h, void *buf, int n, bool ansi, bool length)
     return text_back(t.data(), (int)t.size() - 1, buf, cap, ansi, true);
 }
 /* Win11 26100 (sweep143 cb2): GetWindowText swallows exceptions out of WM_GETTEXT and returns 0 / ERROR_INVALID_WINDOW_HANDLE */
-static int send_wm_gettext_guarded(HWND h, WPARAM n, LPARAM buf, uint8_t from)
+static WINAPI __attribute__((noinline)) int send_wm_gettext_guarded(HWND h, WPARAM n, LPARAM buf, uint8_t from)
 {
     struct Arg { HWND h; WPARAM n; LPARAM buf; uint8_t from; int r; } a = { h, n, buf, from, 0 };
     DWORD code = 0;
@@ -180,70 +197,67 @@ static int send_wm_gettext_guarded(HWND h, WPARAM n, LPARAM buf, uint8_t from)
     }
     return a.r;
 }
-static WINAPI int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
+void tt_trace_text_a(const char *what, HWND h, const char *buf, int r, const void *ra);   /* user32.cpp */
+static TT_COLD_FN void trace_get_text_a_cold(HWND h, const char *buf, int r, const void *ra)
 {
-    tt_window *w = tt_window_get(h);
-    if (!w) {
-        if (h == tt_GetDesktopWindow() || h == HWND_FROM_INDEX(MESSAGE_INDEX)) {   /* no title */
-            if (n != 0 && buf && tt_mem_writable(buf, sizeof(WCHAR))) buf[0] = 0;
-            return 0;
+    tt_trace_text_a("GetWindowTextA", h, buf, r, ra);
+}
+static TT_COLD_FN int get_window_text_nonlocal(HWND h, void *buf, int n, bool ansi, bool length, const void *ra)
+{
+    if (h == tt_GetDesktopWindow() || h == HWND_FROM_INDEX(MESSAGE_INDEX)) {   /* no title */
+        if (!length && n != 0 && buf) {
+            if (ansi) {
+                if (geom_writable_fast(buf, 1)) ((char *)buf)[0] = 0;
+            } else {
+                if (geom_writable_fast(buf, sizeof(WCHAR))) ((WCHAR *)buf)[0] = 0;
+            }
         }
-        if (tt_xwin_owner(h, NULL)) return foreign_text(h, buf, n, false, false);
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }
+    if (tt_xwin_owner(h, NULL)) {
+        int r = foreign_text(h, buf, n, ansi, length);
+        if (ansi && !length && __builtin_expect(tt_debug >= 2, 0))
+            tt_trace_text_a("GetWindowTextA", h, (const char *)buf, r, ra);
+        return r;
+    }
+    tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    return 0;
+}
+static WINAPI TT_NOSP int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
+{
+    if (__builtin_expect(!tt_window_get(h), 0))
+        return get_window_text_nonlocal(h, buf, n, false, false, nullptr);
     if (n == 0 || !buf) return 0;
-    if (!tt_mem_writable(buf, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
+    if (__builtin_expect(!geom_writable_fast(buf, sizeof(WCHAR)), 0)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     buf[0] = 0;
     return send_wm_gettext_guarded(h, (WPARAM)(UINT)n, (LPARAM)buf, 2);
 }
-void tt_trace_text_a(const char *what, HWND h, const char *buf, int r, const void *ra);   /* user32.cpp */
-static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
+static WINAPI TT_NOSP int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
 {
-    tt_window *w = tt_window_get(h);
-    if (!w) {
-        if (h == tt_GetDesktopWindow() || h == HWND_FROM_INDEX(MESSAGE_INDEX)) {   /* no title */
-            if (n != 0 && buf && tt_mem_writable(buf, 1)) buf[0] = 0;
-            return 0;
-        }
-        if (tt_xwin_owner(h, NULL)) {
-            int r = foreign_text(h, buf, n, true, false);
-            if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetWindowTextA", h, buf, r, __builtin_return_address(0));
-            return r;
-        }
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return 0;
-    }
+    if (__builtin_expect(!tt_window_get(h), 0))
+        return get_window_text_nonlocal(h, buf, n, true, false, __builtin_return_address(0));
     if (n == 0 || !buf) return 0;
-    if (!tt_mem_writable(buf, 1)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
+    if (__builtin_expect(!geom_writable_fast(buf, 1), 0)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     buf[0] = 0;
     int r = send_wm_gettext_guarded(h, (WPARAM)(UINT)n, (LPARAM)buf, 1);
-    if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetWindowTextA", h, buf, r, __builtin_return_address(0));
+    if (__builtin_expect(tt_debug >= 2, 0)) trace_get_text_a_cold(h, buf, r, __builtin_return_address(0));
     return r;
 }
 /* the A length counts bytes in the ANSI code page (bug: UTF-16 units: a Shift-JIS title was cut in half) */
-static WINAPI int tt_GetWindowTextLengthW(HWND h) { tt_window *w = tt_window_get(h); if (!w && tt_xwin_owner(h, NULL)) return foreign_text(h, NULL, 0, false, true); if (!w) { if (h != tt_GetDesktopWindow() && h != HWND_FROM_INDEX(MESSAGE_INDEX)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 2); }
-static WINAPI int tt_GetWindowTextLengthA(HWND h) { tt_window *w = tt_window_get(h); if (!w && tt_xwin_owner(h, NULL)) return foreign_text(h, NULL, 0, true, true); if (!w) { if (h != tt_GetDesktopWindow() && h != HWND_FROM_INDEX(MESSAGE_INDEX)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 1); }
+static WINAPI TT_NOSP int tt_GetWindowTextLengthW(HWND h)
+{
+    if (__builtin_expect(!tt_window_get(h), 0)) return get_window_text_nonlocal(h, NULL, 0, false, true, nullptr);
+    return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 2);
+}
+static WINAPI TT_NOSP int tt_GetWindowTextLengthA(HWND h)
+{
+    if (__builtin_expect(!tt_window_get(h), 0)) return get_window_text_nonlocal(h, NULL, 0, true, true, nullptr);
+    return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 1);
+}
 
 /* ------------------------------------------------------------------ geometry APIs */
 
 void tt_user32::OffsetRect_(RECT *r, int dx, int dy) { r->left += dx; r->right += dx; r->top += dy; r->bottom += dy; }
-#ifndef TT_NOSP
-#define TT_NOSP __attribute__((no_stack_protector))
-#endif
-/* Inline 2-page write probe (matches tt_mem_writable without user-max clamp so host-stack callers on
- * non-LAA i386 succeed, and emits zero external SysV calls / XMM spills). */
-static inline __attribute__((always_inline)) bool geom_writable_fast(void *p, size_t n)
-{
-    if (__builtin_expect(!p, 0)) return false;
-    uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (__builtin_expect(last < a, 0)) return false;
-    if (__builtin_expect(!tt_touch_write_byte((void *)a), 0)) return false;
-    uintptr_t next = (a | 4095u) + 1u;
-    if (__builtin_expect(next <= last && next > a, 0))
-        if (!tt_touch_write_byte((void *)next)) return false;
-    return true;
-}
 static inline __attribute__((always_inline)) bool geom_rect_out(RECT *r)
 {
     if (__builtin_expect(geom_writable_fast(r, sizeof *r), 1)) return true;
@@ -661,7 +675,7 @@ static void set_paint_flags(tt_window *w, bool nc, bool ncd, bool erase, bool no
     if (notify) upd_changed(w);
     pthread_mutex_unlock(&upd_lock);
 }
-static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move, bool check_unlinked,
+static WINAPI __attribute__((noinline)) BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move, bool check_unlinked,
                                 bool skip_changing, bool pre_z_done, bool pre_z_changed, UINT pre_orig_flags)
 {
     tt_window *w = tt_window_get(h);
@@ -1068,7 +1082,7 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
     if (!(flags & SWP_NOSIZE)) tt_set_last_error(0);
     return TRUE;
 }
-WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move, bool check_unlinked)
+WINAPI TT_NOSP BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move, bool check_unlinked)
 {
     return set_window_pos_core(h, after, x, y, cx, cy, flags, force_move, check_unlinked, false, false, false, 0);
 }
@@ -1236,6 +1250,10 @@ BOOL tt_user32::end_defer_window_pos_batch(dwp_entry *entries, size_t count)
     }
     return ok;
 }
+static TT_COLD_FN void window_dpi_swp_in_cold(const tt_window *w, int *x, int *y, int *cx, int *cy, UINT flags)
+{
+    window_dpi_swp_in(w, x, y, cx, cy, flags);
+}
 WINAPI TT_NOSP BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
     if (__builtin_expect((flags & 0x1800u /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */) != 0, 0)) {
@@ -1244,7 +1262,7 @@ WINAPI TT_NOSP BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y,
     }
     if (tt_window *w = tt_window_get(h)) {
         if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
-            window_dpi_swp_in(w, &x, &y, &cx, &cy, flags);
+            window_dpi_swp_in_cold(w, &x, &y, &cx, &cy, flags);
     }
     return set_window_pos_internal(h, after, x, y, cx, cy, flags, false, true);
 }
@@ -1297,7 +1315,7 @@ static WINAPI TT_NOSP BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, B
 {
     if (tt_window *w = tt_window_get(h)) {
         if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
-            window_dpi_swp_in(w, &x, &y, &cx, &cy, 0);
+            window_dpi_swp_in_cold(w, &x, &y, &cx, &cy, 0);
     }
     return set_window_pos_internal(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE | (repaint ? 0u : (UINT)SWP_NOREDRAW), false, false);
 }
@@ -2629,7 +2647,7 @@ static HWND release_own_capture(void)
         }
     }
 }
-static WINAPI HWND tt_SetCapture(HWND h)
+static WINAPI __attribute__((noinline)) HWND set_capture_impl(HWND h)
 {
     extern bool tt_menu_in_mode(void);
     if (tt_menu_in_mode()) return NULL;
@@ -2641,7 +2659,11 @@ static WINAPI HWND tt_SetCapture(HWND h)
     embed_capture_note(r);
     return own_input_queue(tt_window_get(r)) ? r : NULL;
 }
-static WINAPI BOOL tt_ReleaseCapture(void)
+static WINAPI TT_NOSP HWND tt_SetCapture(HWND h)
+{
+    return set_capture_impl(h);
+}
+static WINAPI __attribute__((noinline)) BOOL release_capture_impl(void)
 {
     extern bool tt_menu_in_mode(void);
     if (tt_menu_in_mode()) return FALSE;
@@ -2657,6 +2679,10 @@ static WINAPI BOOL tt_ReleaseCapture(void)
         }
     }
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_ReleaseCapture(void)
+{
+    return release_capture_impl();
 }
 static WINAPI __attribute__((noinline, cold)) HWND get_capture_slow(HWND h, tt_window *w)
 {

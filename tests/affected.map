@@ -22231,3 +22231,8 @@ src/qwave.cpp                         ^test_h34_p2_sc07_av07_1440\b
 src/ws2_32_ws1.cpp                    ^test_h34_p2_sc07_av07_1440\b
 src/xusb.cpp                          ^test_h34_p2_sc07_av07_1440\b
 tests/test_h34_p2_sc07_av07_1440.c    ^test_h34_p2_sc07_av07_1440\b
+# test_h34_p1_perf06_13_1440: Bug Hunt 34 P1 H34-PERF-06 (ntdll) + P2 H34-PERF-13 (ntdll, user32_geom, user32_input)
+src/ntdll.cpp                         ^test_h34_p1_perf06_13_1440\b
+src/user32_geom.cpp                   ^test_h34_p1_perf06_13_1440\b
+src/user32_input.cpp                  ^test_h34_p1_perf06_13_1440\b
+tests/test_h34_p1_perf06_13_1440.c    ^test_h34_p1_perf06_13_1440\b

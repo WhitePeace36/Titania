@@ -353,7 +353,7 @@ static __attribute__((noinline, cold)) void log_key_name_text(LONG lp, HANDLE hk
            (unsigned long)(uint32_t)lp, (unsigned)((lp >> 16) & 0xFF), (int)((lp >> 24) & 1), (int)((lp >> 25) & 1),
            hkl, copy, u8, last ? " (no more logged)" : "");
 }
-static __attribute__((noinline, cold)) void log_get_kbd_layout(const char *fn, DWORD arg, HANDLE hkl, int count)
+static TT_COLD_FN void log_get_kbd_layout(const char *fn, DWORD arg, HANDLE hkl, int count)
 {
     static unsigned n; bool last = false;
     if (!kbd_log_take(&n, &last)) return;
@@ -362,12 +362,14 @@ static __attribute__((noinline, cold)) void log_get_kbd_layout(const char *fn, D
     else
         tt_log("user32: %s(tid=%u) -> %p%s\n", fn, (unsigned)arg, hkl, last ? " (no more logged)" : "");
 }
-static __attribute__((noinline, cold)) void log_to_unicode(UINT vk, UINT scan, UINT flags, HANDLE hkl, WCHAR ch0, int ret)
+static TT_COLD_FN void log_to_unicode(UINT vk, UINT scan, UINT flags, HANDLE hkl, LPWSTR buf, int ret)
 {
     static unsigned n; bool last = false;
     if (!kbd_log_take(&n, &last)) return;
+    HANDLE eff = hkl ? hkl : tt_user_thread_hkl();
+    WCHAR ch0 = (ret != 0 && buf) ? buf[0] : 0;
     tt_log("user32: ToUnicode(vk=0x%02X scan=0x%X flags=0x%X hkl=%p) -> %d ch0=0x%04X%s\n",
-           vk, scan, flags, hkl, ret, (unsigned)ch0, last ? " (no more logged)" : "");
+           vk, scan, flags, eff, ret, (unsigned)ch0, last ? " (no more logged)" : "");
 }
 static UINT map_vk_ex_w(UINT c, UINT t, HANDLE l)
 {
@@ -474,9 +476,13 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
     if (__builtin_expect(tt_debug >= 1, 0)) log_key_name_text(lp, hkl, out, copy);
     return copy;
 }
-static WINAPI SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), c); }
-static WINAPI SHORT tt_VkKeyScanW(WCHAR c) { return tt_kbd_vk_scan(tt_user_thread_hkl(), c); }
-static SHORT vk_scan_a(char c, HANDLE l)
+static WINAPI __attribute__((noinline)) SHORT vk_scan_w(WCHAR c, HANDLE l)
+{
+    return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), c);
+}
+static WINAPI TT_NOSP SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return vk_scan_w(c, l); }
+static WINAPI TT_NOSP SHORT tt_VkKeyScanW(WCHAR c) { return vk_scan_w(c, NULL); }
+static WINAPI __attribute__((noinline)) SHORT vk_scan_a(char c, HANDLE l)
 {
     WCHAR w = 0;
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
@@ -484,8 +490,8 @@ static SHORT vk_scan_a(char c, HANDLE l)
     if (((m2w_t)tt_cached_builtin(&m2w_s, "kernel32", "MultiByteToWideChar"))(0 /* CP_ACP */, 0, &c, 1, &w, 1) != 1) return -1;
     return tt_kbd_vk_scan(l ? l : tt_user_thread_hkl(), w);
 }
-static WINAPI SHORT tt_VkKeyScanA(char c) { return vk_scan_a(c, tt_user_thread_hkl()); }
-static WINAPI SHORT tt_VkKeyScanExA(char c, HANDLE l) { return vk_scan_a(c, l); }
+static WINAPI TT_NOSP SHORT tt_VkKeyScanA(char c) { return vk_scan_a(c, NULL); }
+static WINAPI TT_NOSP SHORT tt_VkKeyScanExA(char c, HANDLE l) { return vk_scan_a(c, l); }
 static pthread_mutex_t thread_hkl_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<uint64_t, HANDLE>> thread_hkls;
 static size_t thread_hkls_n;   /* thread_hkls.size(), read without the lock: no thread has its own layout (the common case) */
@@ -548,12 +554,16 @@ static void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process)
     thread_hkls.push_back({ ser, hkl });
     __atomic_store_n(&thread_hkls_n, thread_hkls.size(), __ATOMIC_RELEASE);
 }
-static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t)
+static WINAPI __attribute__((noinline)) HANDLE get_keyboard_layout_impl(DWORD t)
 {
     uint64_t ser = find_live_thread_serial_kbd(t);
     HANDLE r = ser ? thread_hkl_get(ser) : NULL;   /* no such thread: NULL, the last error as it was (Windows) */
     if (__builtin_expect(tt_debug >= 1, 0)) log_get_kbd_layout("GetKeyboardLayout", t, r, -1);
     return r;
+}
+static WINAPI TT_NOSP HANDLE tt_GetKeyboardLayout(DWORD t)
+{
+    return get_keyboard_layout_impl(t);
 }
 static std::vector<std::pair<HANDLE, HANDLE>> kbd_replaced;   /* LoadKeyboardLayoutEx in-place slot replacements (under thread_hkl_lock) */
 
@@ -631,7 +641,7 @@ static int kbd_list_raw_all(HANDLE *sbo, size_t sbo_cap, std::vector<HANDLE> &ov
         cap = latest;
     }
 }
-static int kbd_list_effective(int n, HANDLE *out, bool probe_guest = true)
+static WINAPI __attribute__((noinline)) int kbd_list_effective(int n, HANDLE *out, bool probe_guest = true)
 {
     HANDLE raw_sbo[32];
     std::vector<HANDLE> raw_ov;
@@ -668,7 +678,7 @@ static int kbd_list_effective(int n, HANDLE *out, bool probe_guest = true)
     }
     return copy_n;
 }
-static WINAPI int tt_GetKeyboardLayoutList(int n, HANDLE *l)
+static WINAPI TT_NOSP int tt_GetKeyboardLayoutList(int n, HANDLE *l)
 {
     int r = kbd_list_effective(n, l);
     if (__builtin_expect(tt_debug >= 1, 0)) log_get_kbd_layout("GetKeyboardLayoutList", (DWORD)n, (r > 0 && n > 0 && l) ? l[0] : NULL, r);
@@ -809,7 +819,7 @@ static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
  * so a program calling ToUnicode on WM_KEYDOWN sees the dead key exactly once; TranslateMessage uses
  * this state only for key messages a program made itself). flags & 4: do not change that state. */
 static __thread WCHAR tu_dead;
-static int to_unicode_ex_core(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l, bool probe_guest)
+static WINAPI __attribute__((noinline)) int to_unicode_ex_core(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l, bool probe_guest)
 {
     if (n <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* no room at all (Windows) */
     if (!st || !buf) return 0;
@@ -856,13 +866,13 @@ int tt_user32::to_unicode_ex_impl(UINT vk, UINT scan, const BYTE *st, LPWSTR buf
 {
     return to_unicode_ex_core(vk, scan, st, buf, n, flags, l, false);
 }
-WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l)
+WINAPI TT_NOSP int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l)
 {
     int r = to_unicode_ex_core(vk, scan, st, buf, n, flags, l, true);
-    if (__builtin_expect(tt_debug >= 1, 0)) log_to_unicode(vk, scan, flags, l ? l : tt_user_thread_hkl(), (r != 0 && buf) ? buf[0] : 0, r);
+    if (__builtin_expect(tt_debug >= 1, 0)) log_to_unicode(vk, scan, flags, l, buf, r);
     return r;
 }
-static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f) { return tt_ToUnicodeEx(vk, scan, st, buf, n, f, NULL); }
+static WINAPI TT_NOSP int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f) { return tt_ToUnicodeEx(vk, scan, st, buf, n, f, NULL); }
 
 /* Session-wide ClipCursor & cursor position shared across processes in the same prefix/PID namespace.
  * Cursor uses a single atomic 64-bit packed word + monotonic cur_seq (wait-free, SIGKILL-proof).
