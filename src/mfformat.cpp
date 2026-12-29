@@ -2160,20 +2160,7 @@ public:
     ULONG WINAPI Release() override;
 };
 
-template <class T> struct EvrComBox {
-    LONG refs = 1;
-    T *p;
-    explicit EvrComBox(T *u) : p(u) {}
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-    void unpin()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            T *obj = p;
-            delete this;
-            if (obj && tt_probe_com_iface(obj, 3, true)) { tt::AppCall app; obj->Release(); }
-        }
-    }
-};
+template <class T> using EvrComBox = tt::ComBoxNode<T>;
 
 class EvrVideoMixer final : public tt::AggCom<EvrVideoMixer, IMFTransform_> {
 public:
@@ -2364,7 +2351,7 @@ public:
             if (ab) ab->pin();
         }
         if (!ab) return E_OUTOFMEMORY;
-        IMFAttributes_ *a = ab->p;
+        IMFAttributes_ *a = ab->ptr;
         a->AddRef();
         ab->unpin();
         *out = a;
@@ -2505,9 +2492,9 @@ public:
         if (type && dm_box) {
             IDirect3DDeviceManager9_evr *dm9 = nullptr;
             HRESULT qhr = E_NOINTERFACE;
-            if (dm_box->p && tt_probe_com_iface(dm_box->p, 3, true)) {
+            if (dm_box->ptr && tt_probe_com_iface(dm_box->ptr, 3, true)) {
                 tt::AppCall app;
-                qhr = dm_box->p->QueryInterface(StackGuid(IID_IDirect3DDeviceManager9_evr), (void **)&dm9);
+                qhr = dm_box->ptr->QueryInterface(StackGuid(IID_IDirect3DDeviceManager9_evr), (void **)&dm9);
             }
             if (qhr >= 0 && dm9) {
                 refs.hold(dm9, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
@@ -2643,7 +2630,7 @@ public:
             tb->pin();
         }
         refs.hold(tb, [](void *q) { static_cast<EvrComBox<IMFMediaType_> *>(q)->unpin(); });
-        IMFMediaType_ *t = tb->p;
+        IMFMediaType_ *t = tb->ptr;
         if (t && tt_probe_com_iface(t, 3, true)) { tt::AppCall app; t->AddRef(); }
         refs.undo(tb);
         *type = t;
@@ -2663,7 +2650,7 @@ public:
             tb->pin();
         }
         refs.hold(tb, [](void *q) { static_cast<EvrComBox<IMFMediaType_> *>(q)->unpin(); });
-        IMFMediaType_ *t = tb->p;
+        IMFMediaType_ *t = tb->ptr;
         if (t && tt_probe_com_iface(t, 3, true)) { tt::AppCall app; t->AddRef(); }
         refs.undo(tb);
         *type = t;
@@ -3761,7 +3748,7 @@ public:
             { tt::ScopedLock l(lock_); mb = mixer_; if (mb) mb->pin(); }
             if (!mb) return MF_E_INVALIDREQUEST;
             refs.hold(mb, [](void *q) { static_cast<EvrComBox<IMFTransform_> *>(q)->unpin(); });
-            apply_dst_to_mixer_type(mb->p);
+            apply_dst_to_mixer_type(mb->ptr);
         }
         if (msg == 2 /* MFVP_MESSAGE_PROCESSINPUTNOTIFY */) {
             tt::CallRefs refs;
@@ -3779,7 +3766,7 @@ public:
             }
             if (mb) {
                 refs.hold(mb, [](void *q) { static_cast<EvrComBox<IMFTransform_> *>(q)->unpin(); });
-                IMFTransform_ *m = mb->p;
+                IMFTransform_ *m = mb->ptr;
                 UINT in_w = w, in_h = h;
                 UINT aw = 0, ah = 0;
                 if (m && tt_probe_com_iface(m, 26, true)) {
@@ -3917,7 +3904,7 @@ public:
         }
         if (!mt) return MF_E_NOT_INITIALIZED;
         tt::UnwindUndo mt_undo(mt, [](void *p) { if (p && !tt_unwind_ending) ((EvrComBox<IMFFormatMediaType_> *)p)->unpin(); });
-        IMFFormatMediaType_ *v = mt->p;
+        IMFFormatMediaType_ *v = mt->ptr;
         if (!v || !tt_probe_com_iface(v, 3, true)) {
             mt_undo.end();
             mt->unpin();
@@ -4012,10 +3999,10 @@ HRESULT WINAPI PresenterDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *
         p_->inner_addref();
         tt::UnwindUndo self_undo(p_, [](void *x) { static_cast<EvrVideoPresenter *>(x)->inner_release(); });
         tt::UnwindUndo mb_undo(mb, [](void *p) { if (p && !tt_unwind_ending) ((EvrComBox<IMFTransform_> *)p)->unpin(); });
-        if (src && mb->p && tt_probe_com_iface(mb->p, 9, true)) {
+        if (src && mb->ptr && tt_probe_com_iface(mb->ptr, 9, true)) {
             IMFAttributes_ *ma = nullptr;
             HRESULT ahr;
-            { tt::AppCall app; ahr = mb->p->GetAttributes(&ma); }
+            { tt::AppCall app; ahr = mb->ptr->GetAttributes(&ma); }
             if (ahr >= 0 && ma) {
                 tt::UnwindUndo ma_undo(ma, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe((IMFAttributes_ *)p); });
                 if (tt_probe_com_iface(ma, 27, true)) {
@@ -4027,7 +4014,7 @@ HRESULT WINAPI PresenterDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *
                 tt::com_release_safe(ma);
             }
         }
-        if (update_dst_type) p_->apply_dst_to_mixer_type(mb->p);
+        if (update_dst_type) p_->apply_dst_to_mixer_type(mb->ptr);
         mb_undo.end();
         mb->unpin();
         self_undo.end();
@@ -4312,7 +4299,7 @@ HRESULT WINAPI PresenterD3DManager::ResetDevice(tt::IUnknown *device, UINT token
 {
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
-    HRESULT hr = b->p->ResetDevice(device, token);
+    HRESULT hr = b->ptr->ResetDevice(device, token);
     b->unpin();
     return hr;
 }
@@ -4322,7 +4309,7 @@ HRESULT WINAPI PresenterD3DManager::OpenDeviceHandle(HANDLE *handle)
     *handle = nullptr;
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
-    HRESULT hr = b->p->OpenDeviceHandle(handle);
+    HRESULT hr = b->ptr->OpenDeviceHandle(handle);
     b->unpin();
     return hr;
 }
@@ -4330,7 +4317,7 @@ HRESULT WINAPI PresenterD3DManager::CloseDeviceHandle(HANDLE handle)
 {
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
-    HRESULT hr = b->p->CloseDeviceHandle(handle);
+    HRESULT hr = b->ptr->CloseDeviceHandle(handle);
     b->unpin();
     return hr;
 }
@@ -4338,7 +4325,7 @@ HRESULT WINAPI PresenterD3DManager::TestDevice(HANDLE handle)
 {
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
-    HRESULT hr = b->p->TestDevice(handle);
+    HRESULT hr = b->ptr->TestDevice(handle);
     b->unpin();
     return hr;
 }
@@ -4347,7 +4334,7 @@ HRESULT WINAPI PresenterD3DManager::LockDevice(HANDLE handle, void **device, BOO
     if (device) *device = nullptr;
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
-    HRESULT hr = b->p->LockDevice(handle, device, block);
+    HRESULT hr = b->ptr->LockDevice(handle, device, block);
     b->unpin();
     return hr;
 }
@@ -4355,7 +4342,7 @@ HRESULT WINAPI PresenterD3DManager::UnlockDevice(HANDLE handle, BOOL save_state)
 {
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
-    HRESULT hr = b->p->UnlockDevice(handle, save_state);
+    HRESULT hr = b->ptr->UnlockDevice(handle, save_state);
     b->unpin();
     return hr;
 }
@@ -4364,7 +4351,7 @@ HRESULT WINAPI PresenterD3DManager::GetVideoService(HANDLE handle, const GUID &r
     if (service) *service = nullptr;
     auto *b = p_->ensure_dm();
     if (!b) return E_NOTIMPL;
-    HRESULT hr = b->p->GetVideoService(handle, riid, service);
+    HRESULT hr = b->ptr->GetVideoService(handle, riid, service);
     b->unpin();
     return hr;
 }

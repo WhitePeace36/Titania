@@ -36,6 +36,7 @@
 #include "util/win_path.h"
 #include "util/dos_wild.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/service_profile.h"
@@ -87,6 +88,14 @@ int tt_file_operation_skip(void *op);        /* shell_fileop.cpp */
 LRESULT tt_call_proc_raw(LRESULT (WINAPI *p)(HWND, UINT, WPARAM, LPARAM), HWND h, UINT m, WPARAM wp, LPARAM lp);
 
 namespace tt_p2_ui {
+
+template <typename T> static inline bool p2_poke(T *dst, T v) { return tt_probe_poke_copy(dst, &v, sizeof(v)); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool p2_poke_copy_done(void *dst, const void *src, size_t n, size_t *done) { return tt_poke_copy(dst, src, n, done); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool p2_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool p2_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
 
 /* ============================================================================
  * Common helpers, constants, and safe guest probing
@@ -224,20 +233,7 @@ static inline HRESULT guest_qi(tt::IUnknown *p, const GUID &iid, void **out)
 
 /* Atomic refcounted holder for guest COM pointers so mutexes are NEVER held across
  * guest AddRef/Release/QueryInterface and concurrent updates cannot UAF a snapshot. */
-struct ComBox {
-    LONG refs = 1;
-    tt::IUnknown *ptr = nullptr;
-    explicit ComBox(tt::IUnknown *p) : ptr(p) {} /* adopts caller's AddRef'd ref */
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void unpin()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            tt::IUnknown *p = ptr;
-            delete this;
-            if (p) guest_release(p);
-        }
-    }
-};
+using ComBox = tt::ComBoxNode<tt::IUnknown>;
 
 static void com_release_cb(void *p) { if (p) static_cast<tt::IUnknown *>(p)->Release(); }
 
@@ -584,7 +580,7 @@ struct P2OleObjectTearOff final : public IOleObject_ {
             ComBoxPin pin(b);
             if (b->ptr && guest_com_ok(b->ptr, 3)) {
                 guest_addref(b->ptr);
-                if (!tt_poke(pp, b->ptr)) { guest_release(b->ptr); return E_POINTER; }
+                if (!p2_poke(pp, b->ptr)) { guest_release(b->ptr); return E_POINTER; }
             }
         }
         return S_OK;
@@ -609,7 +605,7 @@ struct P2OleObjectTearOff final : public IOleObject_ {
                 tt::IUnknown *ptr = b->ptr;
                 if (ptr && guest_com_ok(ptr, 3)) {
                     guest_addref(ptr);
-                    if (!tt_poke(pp, ptr)) { guest_release(ptr); return E_POINTER; }
+                    if (!p2_poke(pp, ptr)) { guest_release(ptr); return E_POINTER; }
                     wrote = true;
                 }
             }
@@ -1585,12 +1581,12 @@ public:
             ComBoxPin pin(b);
             if (b && b->ptr && guest_com_ok(b->ptr, 3)) {
                 guest_addref(b->ptr);
-                if (id && !tt_poke(id, tid)) { guest_release(b->ptr); return E_POINTER; }
-                if (!tt_poke(object, b->ptr)) { guest_release(b->ptr); return E_POINTER; }
+                if (id && !p2_poke(id, tid)) { guest_release(b->ptr); return E_POINTER; }
+                if (!p2_poke(object, b->ptr)) { guest_release(b->ptr); return E_POINTER; }
                 return S_OK;
             }
         }
-        if (id && !tt_poke(id, tid)) return E_POINTER;
+        if (id && !p2_poke(id, tid)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetVariableChangeHandler(tt::IUnknown *handler) override
@@ -1703,7 +1699,7 @@ class UIAnimationStoryboardImpl final : public IUIAnimationStoryboard_ {
             owner_->keyframe_offsets_.push_back(dur);
             UI_ANIMATION_KEYFRAME_ kf = (UI_ANIMATION_KEYFRAME_)(intptr_t)owner_->keyframe_offsets_.size();
             pthread_mutex_unlock(&owner_->mu_);
-            return tt_poke(keyframe, kf) ? S_OK : E_POINTER;
+            return p2_poke(keyframe, kf) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI AddTransitionAtKeyframe(IUIAnimationVariable2_ *variable, IUIAnimationTransition2_ *transition, UI_ANIMATION_KEYFRAME_ startKeyframe) override
         {
@@ -1878,7 +1874,7 @@ public:
         keyframe_offsets_.push_back(dur);
         UI_ANIMATION_KEYFRAME_ kf = (UI_ANIMATION_KEYFRAME_)(intptr_t)keyframe_offsets_.size();
         pthread_mutex_unlock(&mu_);
-        return tt_poke(keyframe, kf) ? S_OK : E_POINTER;
+        return p2_poke(keyframe, kf) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI AddTransitionAtKeyframe(IUIAnimationVariable_ *variable, IUIAnimationTransition_ *transition, UI_ANIMATION_KEYFRAME_ startKeyframe) override
     {
@@ -2007,12 +2003,12 @@ public:
             ComBoxPin pin(b);
             if (b && b->ptr && guest_com_ok(b->ptr, 3)) {
                 guest_addref(b->ptr);
-                if (id && !tt_poke(id, tid)) { guest_release(b->ptr); return E_POINTER; }
-                if (!tt_poke(object, b->ptr)) { guest_release(b->ptr); return E_POINTER; }
+                if (id && !p2_poke(id, tid)) { guest_release(b->ptr); return E_POINTER; }
+                if (!p2_poke(object, b->ptr)) { guest_release(b->ptr); return E_POINTER; }
                 return S_OK;
             }
         }
-        if (id && !tt_poke(id, tid)) return E_POINTER;
+        if (id && !p2_poke(id, tid)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetStatus(int32_t *status) override
@@ -2665,7 +2661,7 @@ public:
         SelfRef t_g(t);
         t->set_custom(interpolator);
         t->publish();
-        if (!tt_poke(transition, static_cast<IUIAnimationTransition_ *>(t))) return E_POINTER;
+        if (!p2_poke(transition, static_cast<IUIAnimationTransition_ *>(t))) return E_POINTER;
         t_g.release();
         return S_OK;
     }
@@ -3150,7 +3146,7 @@ public:
         DWORD c = next_cookie_++;
         handlers_[c] = eventHandler;
         pthread_mutex_unlock(&mu_);
-        if (!tt_poke(cookie, c)) { RemoveEventHandler(c); return E_POINTER; }
+        if (!p2_poke(cookie, c)) { RemoveEventHandler(c); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI RemoveEventHandler(DWORD cookie) override
@@ -3239,7 +3235,7 @@ public:
         DWORD c = next_cookie_++;
         cbs_[c] = handler;
         pthread_mutex_unlock(&mu_);
-        if (!tt_poke(cookie, c)) { UnregisterWaitHandleCallback(c); return E_POINTER; }
+        if (!p2_poke(cookie, c)) { UnregisterWaitHandleCallback(c); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI UnregisterWaitHandleCallback(DWORD cookie) override
@@ -3599,14 +3595,14 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
             }
             if (!out.empty()) {
                 size_t done = 0;
-                if (!tt_poke_copy(rg, out.data(), out.size() * sizeof(REGISTERWORDA_), &done)) {
-                    if (done) tt_poke_zero(rg, done);
+                if (!p2_poke_copy_done(rg, out.data(), out.size() * sizeof(REGISTERWORDA_), &done)) {
+                    if (done) p2_poke_zero(rg, done);
                     for (auto &x : out) { tt_CoTaskMemFree(x.lpReading); tt_CoTaskMemFree(x.lpWord); }
                     return E_POINTER;
                 }
             }
             ULONG got = (ULONG)out.size();
-            if (pcFetched) tt_poke(pcFetched, got);
+            if (pcFetched) p2_poke(pcFetched, got);
             return got == ulCount ? S_OK : S_FALSE;
         }
         virtual HRESULT WINAPI Reset() { pthread_mutex_lock(&mu_); pos_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -3688,14 +3684,14 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
             }
             if (!out.empty()) {
                 size_t done = 0;
-                if (!tt_poke_copy(rg, out.data(), out.size() * sizeof(REGISTERWORDW_), &done)) {
-                    if (done) tt_poke_zero(rg, done);
+                if (!p2_poke_copy_done(rg, out.data(), out.size() * sizeof(REGISTERWORDW_), &done)) {
+                    if (done) p2_poke_zero(rg, done);
                     for (auto &x : out) { tt_CoTaskMemFree(x.lpReading); tt_CoTaskMemFree(x.lpWord); }
                     return E_POINTER;
                 }
             }
             ULONG got = (ULONG)out.size();
-            if (pcFetched) tt_poke(pcFetched, got);
+            if (pcFetched) p2_poke(pcFetched, got);
             return got == ulCount ? S_OK : S_FALSE;
         }
         virtual HRESULT WINAPI Reset() { pthread_mutex_lock(&mu_); pos_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -3750,9 +3746,9 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
             take = (size_t)ulCount < avail ? (size_t)ulCount : avail;
             pos_ += take;
             pthread_mutex_unlock(&mu_);
-            if (take && !tt_poke_copy(rg, handles_.data() + start, take * sizeof(HIMC_))) return E_POINTER;
+            if (take && !tt_probe_poke_copy(rg, handles_.data() + start, take * sizeof(HIMC_))) return E_POINTER;
             ULONG got = (ULONG)take;
-            if (pcFetched) tt_poke(pcFetched, got);
+            if (pcFetched) p2_poke(pcFetched, got);
             return got == ulCount ? S_OK : S_FALSE;
         }
         virtual HRESULT WINAPI Reset() { pthread_mutex_lock(&mu_); pos_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -4944,9 +4940,9 @@ class ACLMultiImpl final : public IACList_ {
                 }
                 if (shr >= 0 && sub_got >= 1) {
                     WCHAR *res = static_cast<WCHAR *>(item_g.ptr);
-                    if (!tt_poke(rgelt, res)) return E_POINTER;
+                    if (!p2_poke(rgelt, res)) return E_POINTER;
                     item_g.release();
-                    if (pceltFetched) tt_poke(pceltFetched, (ULONG)1);
+                    if (pceltFetched) p2_poke(pceltFetched, (ULONG)1);
                     return S_OK;
                 }
 
@@ -5056,7 +5052,7 @@ public:
     {
         if (pszExpand) {
             size_t elen = 0;
-            if (!tt_peek_len(pszExpand, &elen)) return E_INVALIDARG;
+            if (!p2_peek_wlen(pszExpand, &elen)) return E_INVALIDARG;
         }
         SelfPin self_pin(this);
         tt::CallRefs refs;
@@ -5672,10 +5668,10 @@ public:
             ULONG n = (ULONG)out->size();
             bool ok = true;
             size_t done = 0;
-            if (n > 0) ok = tt_poke_copy(rgelt, out->data(), (size_t)n * sizeof(IShellItem_ *), &done);
-            if (ok && pceltFetched && !tt_poke(pceltFetched, n)) ok = false;
+            if (n > 0) ok = p2_poke_copy_done(rgelt, out->data(), (size_t)n * sizeof(IShellItem_ *), &done);
+            if (ok && pceltFetched && !p2_poke(pceltFetched, n)) ok = false;
             if (!ok) {
-                if (done) tt_poke_zero(rgelt, done);
+                if (done) p2_poke_zero(rgelt, done);
                 out_undo.end();
                 delete out;
                 return E_POINTER;
@@ -5703,7 +5699,7 @@ public:
             pthread_mutex_unlock(&mu_);
             auto *en = create(items_, p);
             if (!en) return E_OUTOFMEMORY;
-            if (!tt_poke(ppenum, static_cast<void *>(en))) { en->Release(); return E_POINTER; }
+            if (!p2_poke(ppenum, static_cast<void *>(en))) { en->Release(); return E_POINTER; }
             return S_OK;
         }
     };
@@ -5756,7 +5752,7 @@ public:
         if (!guest_com_ok(it, 3)) return E_POINTER;
         SelfPin self_pin(this);
         guest_addref(it);
-        if (!tt_poke(out, it)) {
+        if (!p2_poke(out, it)) {
             guest_release(it);
             return E_POINTER;
         }
@@ -5768,7 +5764,7 @@ public:
         SelfPin self_pin(this);
         auto *en = EnumShellItemsImpl::create(items_);
         if (!en) return E_OUTOFMEMORY;
-        if (!tt_poke(out, static_cast<void *>(en))) {
+        if (!p2_poke(out, static_cast<void *>(en))) {
             en->Release();
             return E_POINTER;
         }
@@ -5810,7 +5806,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
                 tt::AppCall app;
                 hr = dh->OnDragEnter(nullptr, nullptr, TRUE, grfKeyState, pdwEffect);
             } else {
-                if (!tt_poke(pdwEffect, (DWORD)0)) return E_POINTER;
+                if (!p2_poke(pdwEffect, (DWORD)0)) return E_POINTER;
             }
             return hr;
         }
@@ -5824,7 +5820,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
                 tt::AppCall app;
                 hr = dh->OnDragOver(nullptr, nullptr, grfKeyState, pdwEffect);
             } else {
-                if (!tt_poke(pdwEffect, (DWORD)0)) return E_POINTER;
+                if (!p2_poke(pdwEffect, (DWORD)0)) return E_POINTER;
             }
             return hr;
         }
@@ -5849,7 +5845,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
                 tt::AppCall app;
                 hr = dh->OnDrop(nullptr, nullptr, 0, grfKeyState, pdwEffect);
             } else {
-                if (!tt_poke(pdwEffect, (DWORD)0)) return E_POINTER;
+                if (!p2_poke(pdwEffect, (DWORD)0)) return E_POINTER;
             }
             return hr;
         }
@@ -6561,7 +6557,7 @@ public:
         events_box_ = box_g.release();
         drop_handler_box_ = dhbox_g.release();
         pthread_mutex_unlock(&mu_);
-        if (!tt_poke(pdwCookie, (DWORD)1)) { TreeUnadvise(1); return E_POINTER; }
+        if (!p2_poke(pdwCookie, (DWORD)1)) { TreeUnadvise(1); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI TreeUnadvise(DWORD) override
@@ -6783,7 +6779,7 @@ public:
         auto *arr = new (std::nothrow) NstcItemArrayImpl(roots);
         if (!arr) return E_OUTOFMEMORY;
         for (auto *it : roots) refs.give(it);
-        if (!tt_poke(ppsiaRootItems, static_cast<IShellItemArray_ *>(arr))) { arr->Release(); return E_POINTER; }
+        if (!p2_poke(ppsiaRootItems, static_cast<IShellItemArray_ *>(arr))) { arr->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetItemState(IShellItem_ *psi, DWORD mask, DWORD flags) override
@@ -6921,7 +6917,7 @@ public:
         if (idx >= (int)nodes_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         DWORD f = nodes_[idx].state & mask;
         pthread_mutex_unlock(&mu_);
-        return tt_poke(pFlags, f) ? S_OK : E_POINTER;
+        return p2_poke(pFlags, f) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetSelectedItems(IShellItemArray_ **psiaItems) override
     {
@@ -6948,7 +6944,7 @@ public:
         auto *arr = new (std::nothrow) NstcItemArrayImpl(sel);
         if (!arr) return E_OUTOFMEMORY;
         for (auto *it : sel) refs.give(it);
-        if (!tt_poke(psiaItems, static_cast<IShellItemArray_ *>(arr))) { arr->Release(); return E_POINTER; }
+        if (!p2_poke(psiaItems, static_cast<IShellItemArray_ *>(arr))) { arr->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetItemCustomState(IShellItem_ *psi, int32_t *piState) override
@@ -7014,7 +7010,7 @@ public:
         if (it && guest_com_ok(it, 3)) guest_addref(it);
         else it = nullptr;
         if (!it) return E_FAIL;
-        if (!tt_poke(ppsiNext, it)) { guest_release(it); return E_POINTER; }
+        if (!p2_poke(ppsiNext, it)) { guest_release(it); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI HitTest(POINT_ *ppt, IShellItem_ **ppsiOut) override
@@ -7047,7 +7043,7 @@ public:
         if (it && guest_com_ok(it, 3)) guest_addref(it);
         else it = nullptr;
         if (!it) return S_FALSE;
-        if (!tt_poke(ppsiOut, it)) { guest_release(it); return E_POINTER; }
+        if (!p2_poke(ppsiOut, it)) { guest_release(it); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetItemRect(IShellItem_ *psi, RECT_ *prect) override
@@ -7079,7 +7075,7 @@ public:
             if (auto mwp = (int (WINAPI *)(HWND, HWND, POINT_ *, UINT))tt_builtin_lookup("user32", "MapWindowPoints"))
                 mwp(tv, nullptr, (POINT_ *)&rc, 2);
         }
-        return tt_poke_copy(prect, &rc, sizeof(rc)) ? S_OK : E_POINTER;
+        return tt_probe_poke_copy(prect, &rc, sizeof(rc)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI CollapseAll() override
     {
@@ -7357,14 +7353,14 @@ public:
         cache_[std::string((const char *)tid.rgbKey, 16)] = dim;
         pthread_mutex_unlock(&mu_);
 
-        if (pThumbnailID && !tt_poke_copy(pThumbnailID, &tid, sizeof(tid))) return E_POINTER;
-        if (pOutFlags && !tt_poke(pOutFlags, (DWORD)0)) return E_POINTER;
+        if (pThumbnailID && !tt_probe_poke_copy(pThumbnailID, &tid, sizeof(tid))) return E_POINTER;
+        if (pOutFlags && !p2_poke(pOutFlags, (DWORD)0)) return E_POINTER;
         if (ppvThumb) {
             auto *sb = new (std::nothrow) SharedBitmapImpl();
             if (!sb) return E_OUTOFMEMORY;
             HANDLE hbm = create_dib(dim);
             if (hbm) sb->InitializeBitmap(hbm, 2 /* WTSAT_ARGB */);
-            if (!tt_poke(ppvThumb, static_cast<ISharedBitmap_ *>(sb))) { sb->Release(); return E_POINTER; }
+            if (!p2_poke(ppvThumb, static_cast<ISharedBitmap_ *>(sb))) { sb->Release(); return E_POINTER; }
         }
         return S_OK;
     }
@@ -10637,7 +10633,7 @@ public:
         DWORD c = next_cookie_++;
         sinks_[c] = box;
         pthread_mutex_unlock(&mu_);
-        if (!tt_poke(pdwCookie, c)) { Unadvise(c); return E_POINTER; }
+        if (!p2_poke(pdwCookie, c)) { Unadvise(c); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD dwCookie) override
@@ -11275,7 +11271,7 @@ public:
         DWORD c = next_cookie_++;
         sinks_[c] = box;
         pthread_mutex_unlock(&mu_);
-        if (!tt_poke(pdwCookie, c)) { Unadvise(c); return E_POINTER; }
+        if (!p2_poke(pdwCookie, c)) { Unadvise(c); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD dwCookie) override
@@ -11830,7 +11826,7 @@ class ApplicationActivationManagerImpl final : public IApplicationActivationMana
             return e ? hresult_from_win32_err(e) : E_FAIL;
         }
         if (ch) { ch(pi.hThread); ch(pi.hProc); }
-        return tt_poke(pid_out, pi.pid) ? S_OK : E_POINTER;
+        return p2_poke(pid_out, pi.pid) ? S_OK : E_POINTER;
     }
 
 public:
@@ -13801,14 +13797,14 @@ public:
             }
             if (!out.empty()) {
                 size_t done = 0;
-                if (!tt_poke_copy(rgvar, out.data(), out.size() * sizeof(VARIANT), &done)) {
-                    if (done) tt_poke_zero(rgvar, done);
+                if (!p2_poke_copy_done(rgvar, out.data(), out.size() * sizeof(VARIANT), &done)) {
+                    if (done) p2_poke_zero(rgvar, done);
                     for (auto &v : out) if (v.pdispVal) v.pdispVal->Release();
                     return E_POINTER;
                 }
             }
             ULONG n = (ULONG)out.size();
-            if (fetched) tt_poke(fetched, n);
+            if (fetched) p2_poke(fetched, n);
             return n == celt ? S_OK : S_FALSE;
         }
         virtual HRESULT WINAPI Skip(ULONG celt)
@@ -14048,14 +14044,14 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
             }
             if (!out.empty()) {
                 size_t done = 0;
-                if (!tt_poke_copy(rgVar, out.data(), out.size() * sizeof(VARIANT), &done)) {
-                    if (done) tt_poke_zero(rgVar, done);
+                if (!p2_poke_copy_done(rgVar, out.data(), out.size() * sizeof(VARIANT), &done)) {
+                    if (done) p2_poke_zero(rgVar, done);
                     for (auto &v : out) if (v.pdispVal) v.pdispVal->Release();
                     return E_POINTER;
                 }
             }
             ULONG got = (ULONG)out.size();
-            if (pFetched) tt_poke(pFetched, got);
+            if (pFetched) p2_poke(pFetched, got);
             return got == celt ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG celt) override
@@ -15443,7 +15439,7 @@ public:
             return tsf->GetAttributesOf(n, apidl, rgf);
         }
         if (!tt_probe_write_obj(rgf)) return E_POINTER;
-        if (!tt_poke(rgf, (ULONG)0)) return E_POINTER;
+        if (!p2_poke(rgf, (ULONG)0)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetUIObjectOf(HWND hwnd, UINT n, const void **apidl, const GUID &riid, UINT *res, void **ppv) override
@@ -15750,9 +15746,9 @@ public:
         if (uint8_t *peb = tt_current_peb()) {
             uint32_t p_maj = 0, p_min = 0;
             uint16_t p_build = 0;
-            if (tt_peek_u32(peb + PEB_OSMajorVersion, &p_maj)) maj = p_maj;
-            if (tt_peek_u32(peb + PEB_OSMinorVersion, &p_min)) min = p_min;
-            if (tt_peek_u16(peb + PEB_OSBuildNumber, &p_build)) build = p_build;
+            if (tt_probe_peek_copy(&p_maj, peb + PEB_OSMajorVersion, sizeof(p_maj))) maj = p_maj;
+            if (tt_probe_peek_copy(&p_min, peb + PEB_OSMinorVersion, sizeof(p_min))) min = p_min;
+            if (tt_probe_peek_copy(&p_build, peb + PEB_OSBuildNumber, sizeof(p_build))) build = p_build;
         }
         auto reg_gv = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
         if (reg_gv) {
@@ -15996,7 +15992,7 @@ public:
         int64_t t = next_tok_++;
         handlers_[t] = h;
         pthread_mutex_unlock(&mu_);
-        if (!tt_poke_copy(&tok->value, &t, sizeof(t))) { remove_Activated({ t }); return E_POINTER; }
+        if (!tt_probe_poke_copy(&tok->value, &t, sizeof(t))) { remove_Activated({ t }); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI remove_Activated(EventRegistrationToken tok) override
@@ -16149,7 +16145,7 @@ class CoreApplicationFactory final : public tt::IActivationFactory {
         int64_t t = next_tok_++;
         handlers_[t] = h;
         pthread_mutex_unlock(&mu_);
-        if (!tt_poke_copy(&tok->value, &t, sizeof(t))) { remove_token({ t }); return E_POINTER; }
+        if (!tt_probe_poke_copy(&tok->value, &t, sizeof(t))) { remove_token({ t }); return E_POINTER; }
         return S_OK;
     }
     HRESULT remove_token(EventRegistrationToken tok)
@@ -16228,7 +16224,7 @@ class DataTransferManagerImpl final : public IDataTransferManager_ {
         int64_t t = next_tok_++;
         handlers_[t] = h;
         pthread_mutex_unlock(&mu_);
-        if (!tt_poke_copy(&tok->value, &t, sizeof(t))) { remove_token({ t }); return E_POINTER; }
+        if (!tt_probe_poke_copy(&tok->value, &t, sizeof(t))) { remove_token({ t }); return E_POINTER; }
         return S_OK;
     }
     HRESULT remove_token(EventRegistrationToken tok)

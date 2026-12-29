@@ -42,23 +42,7 @@ template <typename T> static inline bool d3drm_poke(T *dst, T v) { return tt_pro
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool d3drm_peek_len(const char *s, size_t *len) { return tt_peek_len(s, len); }
 
-template <typename T>
-struct ComHolder {
-    LONG refs = 1;
-    T *ptr;
-    explicit ComHolder(T *p) : ptr(p) {}
-    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
-    void drop()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            T *p = ptr;
-            delete this;
-            tt::com_release_safe(p);
-        }
-    }
-    ComHolder(const ComHolder &) = delete;
-    ComHolder &operator=(const ComHolder &) = delete;
-};
+template <typename T> using ComHolder = tt::ComBoxNode<T>;
 template <typename T>
 class ComBox {
     ComHolder<T> *h_ = nullptr;
@@ -73,7 +57,7 @@ public:
             ComHolder<T> *old = h_;
             h_ = o.h_;
             if (h_) h_->pin();
-            if (old) old->drop();
+            if (old) old->release();
         }
         return *this;
     }
@@ -83,7 +67,7 @@ public:
             ComHolder<T> *old = h_;
             h_ = o.h_;
             o.h_ = nullptr;
-            if (old) old->drop();
+            if (old) old->release();
         }
         return *this;
     }
@@ -92,7 +76,7 @@ public:
     {
         ComHolder<T> *old = h_;
         h_ = nullptr;
-        if (old) old->drop();
+        if (old) old->release();
     }
     void swap(ComBox &o) noexcept { ComHolder<T> *t = h_; h_ = o.h_; o.h_ = t; }
     ComHolder<T> *take() noexcept { ComHolder<T> *h = h_; h_ = nullptr; return h; }
@@ -106,14 +90,14 @@ struct ComBoxPin {
     ComHolder<T> *h_;
     tt::UnwindUndo undo_;
     __attribute__((always_inline)) explicit ComBoxPin(ComHolder<T> *h = nullptr)
-        : h_(h), undo_(h, [](void *p) { if (p) static_cast<ComHolder<T> *>(p)->drop(); }) {}
+        : h_(h), undo_(h, [](void *p) { if (p) static_cast<ComHolder<T> *>(p)->release(); }) {}
     __attribute__((always_inline)) ~ComBoxPin()
     {
         undo_.end();
-        if (h_) { ComHolder<T> *h = h_; h_ = nullptr; h->drop(); }
+        if (h_) { ComHolder<T> *h = h_; h_ = nullptr; h->release(); }
     }
-    void set(ComHolder<T> *h) { ComHolder<T> *old = h_; h_ = h; undo_.held(h); if (old) old->drop(); }
-    void reset() { if (h_) { ComHolder<T> *h = h_; h_ = nullptr; undo_.held(nullptr); h->drop(); } }
+    void set(ComHolder<T> *h) { ComHolder<T> *old = h_; h_ = h; undo_.held(h); if (old) old->release(); }
+    void reset() { if (h_) { ComHolder<T> *h = h_; h_ = nullptr; undo_.held(nullptr); h->release(); } }
     ComBox<T> detach_box() { ComHolder<T> *h = h_; h_ = nullptr; undo_.held(nullptr); return ComBox<T>(h); }
     explicit operator bool() const { return h_ != nullptr; }
     ComHolder<T> *operator->() const { return h_; }
@@ -158,18 +142,8 @@ struct D3drmSelfPin {
     D3drmSelfPin(const D3drmSelfPin &) = delete;
     D3drmSelfPin &operator=(const D3drmSelfPin &) = delete;
 };
-template <typename T> static ComBox<T> adopt_com(T *p)
-{
-    if (!p) return {};
-    auto *h = new (std::nothrow) ComHolder<T>(p);
-    if (!h) { tt::com_release_safe(p); return {}; }
-    return ComBox<T>(h);
-}
-template <typename T> static ComBox<T> retain_com(T *p)
-{
-    if (!tt::com_addref_safe(p)) return {};
-    return adopt_com(p);
-}
+template <typename T> static ComBox<T> adopt_com(T *p) { return ComBox<T>(ComHolder<T>::adopt(p)); }
+template <typename T> static ComBox<T> retain_com(T *p) { return ComBox<T>(ComHolder<T>::retain(p)); }
 
 static HRESULT d3drm_qi_safe(tt::IUnknown *p, const GUID &iid, void **out)
 {

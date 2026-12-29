@@ -287,20 +287,7 @@ static LONGLONG frames_to_100ns(uint64_t frames, DWORD rate)
 
 /* ================================================================== Pure RIFF/WAVE fallback IMFMediaSource */
 
-template <class T> struct ComBox {
-    LONG refs = 1;
-    T *ptr;
-    explicit ComBox(T *p) : ptr(p) {}
-    void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    void drop()
-    {
-        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            T *p = ptr;
-            delete this;
-            tt::com_release_safe(p);
-        }
-    }
-};
+template <class T> using ComBox = tt::ComBoxNode<T>;
 
 template <class T> class ComRef {
     ComBox<T> *b_ = nullptr;
@@ -309,24 +296,26 @@ public:
     ComBox<T> *take_box() { ComBox<T> *t = b_; b_ = nullptr; return t; }
     static ComRef from_box(ComBox<T> *b) noexcept { ComRef r; r.b_ = b; return r; }
     ComRef() = default;
-    ComRef(const ComRef &o) : b_(o.b_) { if (b_) b_->grab(); }
+    ComRef(const ComRef &o) : b_(o.b_) { if (b_) b_->pin(); }
     ComRef(ComRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
-    ~ComRef() { if (b_) b_->drop(); }
+    ~ComRef() { reset(); }
     ComRef &operator=(const ComRef &o)
     {
-        if (this != &o) {
-            if (o.b_) o.b_->grab();
-            if (b_) b_->drop();
+        if (b_ != o.b_) {
+            ComBox<T> *old = b_;
             b_ = o.b_;
+            if (b_) b_->pin();
+            if (old) old->release();
         }
         return *this;
     }
     ComRef &operator=(ComRef &&o) noexcept
     {
         if (this != &o) {
-            if (b_) b_->drop();
+            ComBox<T> *old = b_;
             b_ = o.b_;
             o.b_ = nullptr;
+            if (old) old->release();
         }
         return *this;
     }
@@ -334,26 +323,21 @@ public:
     {
         out.reset();
         if (!p) return true;
-        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
-        if (!b) { tt::com_release_safe(p); return false; }
-        out.b_ = b;
-        return true;
+        out.b_ = ComBox<T>::adopt(p);
+        return out.b_ != nullptr;
     }
     static bool retain(T *p, ComRef &out)
     {
         out.reset();
         if (!p) return true;
-        { tt::AppCall app; p->AddRef(); }
-        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
-        if (!b) { tt::com_release_safe(p); return false; }
-        out.b_ = b;
-        return true;
+        out.b_ = ComBox<T>::retain(p);
+        return out.b_ != nullptr;
     }
     void swap(ComRef &o) noexcept { ComBox<T> *t = b_; b_ = o.b_; o.b_ = t; }
     T *get() const { return b_ ? b_->ptr : nullptr; }
     explicit operator bool() const { return b_ && b_->ptr; }
-    void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
-    T *export_ref() const { T *p = get(); if (p) { tt::AppCall app; p->AddRef(); } return p; }
+    void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->release(); } }
+    T *export_ref() const { T *p = get(); return (p && tt::com_addref_safe(p)) ? p : nullptr; }
 };
 
 template <class T>
@@ -380,7 +364,7 @@ template <class T>
 struct ComBoxPin {
     ComBox<T> *b = nullptr;
     tt::UnwindUndo undo;
-    static void drop_fn(void *p) { if (p && !tt_unwind_ending) static_cast<ComBox<T> *>(p)->drop(); }
+    static void drop_fn(void *p) { if (p && !tt_unwind_ending) static_cast<ComBox<T> *>(p)->release(); }
     __attribute__((always_inline)) explicit ComBoxPin(ComRef<T> &&r) : b(r.take_box()), undo(b, drop_fn) {}
     __attribute__((always_inline)) ~ComBoxPin() { reset(); }
     ComBox<T> *give_box()
@@ -397,7 +381,7 @@ struct ComBoxPin {
             b = nullptr;
             undo.back();
             undo.end();
-            old->drop();
+            old->release();
         }
     }
     T *get() const { return b ? b->ptr : nullptr; }
@@ -1225,7 +1209,7 @@ public:
             worker_cb_ = nullptr;
             worker_cb_n_ = 0;
         }
-        while (cnt-- && box) box->drop();
+        while (cnt-- && box) box->release();
     }
     static void unwind_worker_cb(void *p)
     {
@@ -1241,10 +1225,10 @@ public:
                 if (--mp->worker_cb_n_ == 0) mp->worker_cb_ = nullptr;
             }
         }
-        /* Keep mp->Release() guarded even if guest callback Release() inside box->drop() unwinds. */
+        /* Keep mp->Release() guarded even if guest callback Release() inside box->release() unwinds. */
         tt::CallRefs refs;
         if (release_app) refs.hold(mp);
-        if (box) box->drop();
+        if (box) box->release();
     }
     /* Unlocked; pins app_refs_ (C1) and the callback across the call, which can raise. */
     void call_back(QueuedEvent &q, bool on_worker = false)
@@ -1256,7 +1240,7 @@ public:
                 if (shutdown_ || !callback_) return;
                 if (!try_add_app_ref()) return;
                 cb_box = callback_.raw_box();
-                if (cb_box) cb_box->grab();
+                if (cb_box) cb_box->pin();
                 worker_cb_ = cb_box;
                 worker_cb_n_++;
             }
@@ -1910,7 +1894,7 @@ public:
         }
         refs.hold(item);
         auto *sbox = s.take_box();
-        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->drop(); });
+        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->release(); });
         HRESULT hr = S_OK;
         if (sbox) {
             hr = sbox->ptr->Start(&GUID_NULL_, &pv);
@@ -1941,9 +1925,9 @@ public:
         }
         refs.hold(item);
         auto *sbox = s.take_box();
-        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->drop(); });
+        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->release(); });
         auto *cbox = clk.take_box();
-        if (cbox) refs.hold(cbox, [](void *p) { static_cast<ComBox<IMFPresentationClock_> *>(p)->drop(); });
+        if (cbox) refs.hold(cbox, [](void *p) { static_cast<ComBox<IMFPresentationClock_> *>(p)->release(); });
         LONGLONG cur = 0;
         if (cbox) {
             if (cbox->ptr->GetTime(&cur) >= 0) {
@@ -1979,7 +1963,7 @@ public:
         }
         refs.hold(item);
         auto *sbox = s.take_box();
-        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->drop(); });
+        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->release(); });
         {
             tt::ScopedLock l(item->lock_);
             if (item->has_start_) start_pos = item->start_pos_;
@@ -2023,7 +2007,7 @@ public:
         }
         refs.hold(item);
         auto *sbox = s.take_box();
-        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->drop(); });
+        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->release(); });
         HRESULT hr = S_OK;
         if (sbox && playing) {
             PROPVARIANT pv = {};
@@ -2080,7 +2064,7 @@ public:
         }
         refs.hold(item);
         auto *sbox = s.take_box();
-        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->drop(); });
+        if (sbox) refs.hold(sbox, [](void *p) { static_cast<ComBox<IMFMediaSession_> *>(p)->release(); });
         if (sbox && was_playing) sbox->ptr->Pause();
         if (sbox) refs.undo(sbox);
         MFP_FRAME_STEP_EVENT_ ev = {};
@@ -2890,7 +2874,7 @@ public:
         if (!tt_process_only_exiter()) teardown_session(true);
         for (auto &c : drop_cmds) release_cmd(c);
         for (auto &q : drop_events) if (q.item) q.item->Release();
-        while (drop_wcb_n-- && drop_wcb) drop_wcb->drop();
+        while (drop_wcb_n-- && drop_wcb) drop_wcb->release();
         drop_cb.reset();
         return S_OK;
     }

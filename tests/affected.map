@@ -20856,3 +20856,10 @@ src/dwrite_layout.cpp                 ^test_h31_gfx_p2_tail_1440\b
 src/dwrite_tables.cpp                 ^test_h31_gfx_p2_tail_1440\b
 src/wayland_surface.cpp               ^test_h31_gfx_p2_tail_1440\b
 tests/test_h31_gfx_p2_tail_1440.c     ^test_h31_gfx_p2_tail_1440\b
+# test_h32_p285_comdat_1440: Hunt 31-32 COMDAT tt_peek_table + ComBox unification + d3d10
+src/p2_launcher_ui_classes.cpp        ^test_h32_p285_comdat_1440\b
+src/d3d10.cpp                         ^test_h32_p285_comdat_1440\b
+src/mfformat.cpp                      ^test_h32_p285_comdat_1440\b
+src/mfplay.cpp                        ^test_h32_p285_comdat_1440\b
+src/d3drm.cpp                         ^test_h32_p285_comdat_1440\b
+tests/test_h32_p285_comdat_1440.c     ^test_h32_p285_comdat_1440\b

@@ -3788,10 +3788,11 @@ static void restore_empty_fx10_cbuffers(const char *src, SIZE_T src_len, UINT fx
     memcpy(hdr, fx, sizeof hdr);
     if (hdr[0] != 0xfeff1001u && hdr[0] != 0xfeff1011u) return;
     UINT buf_count = hdr[1], unstruct_sz = hdr[8];
-    if (unstruct_sz > fx_sz - 76u || buf_count > 4096u) return;
+    if (unstruct_sz > fx_sz - 76u) return;
     const BYTE *unstruct = fx + 76u;
     const BYTE *struct_base = unstruct + unstruct_sz;
     size_t struct_len = fx_sz - 76u - unstruct_sz;
+    if (buf_count > struct_len / 4u) return;
 
     /* Scan HLSL source (top-level brace depth 0, skipping comments/strings) for declared cbuffers/tbuffers. */
     struct DeclCb { std::string name; bool is_tb; UINT bind_pt; };
@@ -3862,7 +3863,7 @@ static void restore_empty_fx10_cbuffers(const char *src, SIZE_T src_len, UINT fx
     size_t sp = 0;
     auto rd_s = [&](UINT &v) -> bool { if (sp > struct_len || struct_len - sp < 4) return false; memcpy(&v, struct_base + sp, 4); sp += 4; return true; };
     auto skip_anns = [&](UINT cnt) -> bool {
-        if (cnt > 4096u) return false;
+        if (cnt > (struct_len - sp) / 8u) return false;
         for (UINT k = 0; k < cnt; k++) {
             UINT no = 0, to = 0;
             if (!rd_s(no) || !rd_s(to)) return false;
@@ -4083,7 +4084,7 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
     {
         std::string nc;
         if (n) {
-            if (!tt_read_guest_astr(n, nc, 4096)) return wrap<CB10>(in->GetConstantBufferByName(""));
+            if (!tt_read_guest_astr(n, nc, SIZE_MAX)) return wrap<CB10>(in->GetConstantBufferByName(""));
             n = nc.c_str();
         }
         return wrap<CB10>(in->GetConstantBufferByName(n));
@@ -4130,7 +4131,7 @@ Var10 *WINAPI CB10::GetVariableByName(const char *n)
 {
     std::string nc;
     if (n) {
-        if (!tt_read_guest_astr(n, nc, 4096)) return owner->wrap<Var10>(in->GetVariableByName(""));
+        if (!tt_read_guest_astr(n, nc, SIZE_MAX)) return owner->wrap<Var10>(in->GetVariableByName(""));
         n = nc.c_str();
     }
     return owner->wrap<Var10>(in->GetVariableByName(n));
@@ -4145,7 +4146,7 @@ Type10 *WINAPI Type10::GetMemberTypeByName(const char *n)
 {
     std::string nc;
     if (n) {
-        if (!tt_read_guest_astr(n, nc, 4096)) return owner->wrap<Type10>(in->GetMemberTypeByName(""));
+        if (!tt_read_guest_astr(n, nc, SIZE_MAX)) return owner->wrap<Type10>(in->GetMemberTypeByName(""));
         n = nc.c_str();
     }
     return owner->wrap<Type10>(in->GetMemberTypeByName(n));
