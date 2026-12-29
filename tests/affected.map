@@ -22186,3 +22186,10 @@ tests/test_h46_p1_sec_silo_wnf_1440.c ^test_h46_p1_sec_silo_wnf_1440\b
 src/dshow_classes.cpp                      ^test_h46_p0_dshcls_memstr_1440\b
 src/ntdll_memstream.cpp                    ^test_h46_p0_dshcls_memstr_1440\b
 tests/test_h46_p0_dshcls_memstr_1440.c     ^test_h46_p0_dshcls_memstr_1440\b
+# test_h45_p1_shl_mshtml_dhcp_1440: Bug Hunt 45 P1 H45-GGU-06 (shell32_pidl, shell32_ui, shlwapi_ext), mshtml_dom insertBefore refChild, dhcpcsvc Dhcpv6QueryLeaseInfoArray race
+src/shell32_pidl.cpp                      ^test_h45_p1_shl_mshtml_dhcp_1440\b
+src/shell32_ui.cpp                        ^test_h45_p1_shl_mshtml_dhcp_1440\b
+src/shlwapi_ext.cpp                       ^test_h45_p1_shl_mshtml_dhcp_1440\b
+src/mshtml_dom.cpp                        ^test_h45_p1_shl_mshtml_dhcp_1440\b
+src/dhcpcsvc.cpp                          ^test_h45_p1_shl_mshtml_dhcp_1440\b
+tests/test_h45_p1_shl_mshtml_dhcp_1440.c  ^test_h45_p1_shl_mshtml_dhcp_1440\b

@@ -51,6 +51,12 @@ using HGDIOBJ = HANDLE;
 /* COM interfaces at non-anonymous scope so GCC never devirtualizes calls onto guest objects. */
 namespace shl_ext {
 
+struct StackGuid {
+    GUID g;
+    [[gnu::always_inline]] StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
+    [[gnu::always_inline]] operator const GUID &() const { return g; }
+};
+
 TT_GUID(IID_IPropertyBag, 0x55272a00, 0x42cb, 0x11ce, 0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51);
 TT_GUID(IID_IPersistPropertyBag, 0x37d84f60, 0x42cb, 0x11ce, 0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51);
 TT_GUID(IID_IPropertyBag2, 0x22f55882, 0x280b, 0x11d0, 0xa8, 0xa9, 0x00, 0xa0, 0xc9, 0x0c, 0x20, 0x04);
@@ -1200,15 +1206,11 @@ static WINAPI HRESULT tt_SHCreatePropertyBagOnMemory(DWORD grfMode, const GUID *
     return hr;
 }
 
-static WINAPI HRESULT tt_SHCreatePropertyBagOnRegKey(HKEY hKey, const WCHAR *subkey, DWORD grfMode,
-                                                     const GUID *riid, void **ppv)
+static HRESULT create_property_bag_on_reg_key_host(HKEY hKey, const wstr &sub, DWORD grfMode,
+                                                   const GUID &riid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!hKey || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (!(*riid == IID_IUnknown || *riid == shl_ext::IID_IPropertyBag)) return E_NOINTERFACE;
-    wstr sub;
-    if (subkey && !read_guest_wstr(subkey, 2048, sub)) return E_INVALIDARG;
+    if (!(riid == IID_IUnknown || riid == shl_ext::IID_IPropertyBag)) return E_NOINTERFACE;
 
     DWORD access = 0;
     DWORD rw = grfMode & 3u;
@@ -1233,18 +1235,37 @@ static WINAPI HRESULT tt_SHCreatePropertyBagOnRegKey(HKEY hKey, const WCHAR *sub
         ADV(RegCloseKey, LONG, HKEY)(opened);
         return E_OUTOFMEMORY;
     }
-    HRESULT hr = bag->QueryInterface(*riid, ppv);
+    GUID g = riid;
+    void *obj = nullptr;
+    HRESULT hr = bag->QueryInterface(g, &obj);
     bag->Release();
+    if (hr < 0) return hr;
+    if (!tt_poke(ppv, obj)) {
+        if (obj) static_cast<tt::IUnknown *>(obj)->Release();
+        return E_POINTER;
+    }
     return hr;
+}
+
+static WINAPI HRESULT tt_SHCreatePropertyBagOnRegKey(HKEY hKey, const WCHAR *subkey, DWORD grfMode,
+                                                     const GUID *riid, void **ppv)
+{
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+    GUID g{};
+    if (!hKey || !riid || !tt_mem_readable(riid, sizeof(GUID)) || !tt_peek_copy(&g, riid, sizeof(g))) return E_INVALIDARG;
+    if (!(g == IID_IUnknown || g == shl_ext::IID_IPropertyBag)) return E_NOINTERFACE;
+    wstr sub;
+    if (subkey && !read_guest_wstr(subkey, 2048, sub)) return E_INVALIDARG;
+    return create_property_bag_on_reg_key_host(hKey, sub, grfMode, g, ppv);
 }
 
 static WINAPI HRESULT tt_SHGetViewStatePropertyBag(const void *pidl, const WCHAR *bag_name, DWORD flags,
                                                    const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (!(*riid == IID_IUnknown || *riid == shl_ext::IID_IPropertyBag)) return E_NOINTERFACE;
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+    GUID g{};
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID)) || !tt_peek_copy(&g, riid, sizeof(g))) return E_INVALIDARG;
+    if (!(g == IID_IUnknown || g == shl_ext::IID_IPropertyBag)) return E_NOINTERFACE;
     wstr wbag;
     if (bag_name) {
         if (!read_guest_wstr(bag_name, 512, wbag)) return E_INVALIDARG;
@@ -1252,10 +1273,10 @@ static WINAPI HRESULT tt_SHGetViewStatePropertyBag(const void *pidl, const WCHAR
     if (wbag.empty()) wbag = W_("Shell");
     wstr path = wstr(W_("Software\\Microsoft\\Windows\\Shell\\Bags\\")) + hash_pidl_subkey(pidl) + W_("\\") + wbag;
     HKEY root = (HKEY)(uintptr_t)((flags & SHGVSPB_ALLUSERS_) ? HKEY_LOCAL_MACHINE_ : HKEY_CURRENT_USER_);
-    HRESULT hr = tt_SHCreatePropertyBagOnRegKey(root, path.c_str(), STGM_READWRITE_ | STGM_CREATE_, riid, ppv);
+    HRESULT hr = create_property_bag_on_reg_key_host(root, path, STGM_READWRITE_ | STGM_CREATE_, g, ppv);
     if (hr >= 0) return hr;
     if (hr == E_ACCESSDENIED_)
-        return tt_SHCreatePropertyBagOnMemory(STGM_READWRITE_, riid, ppv);
+        return tt_SHCreatePropertyBagOnMemory(STGM_READWRITE_, &g, ppv);
     return hr;
 }
 
@@ -1264,8 +1285,9 @@ static WINAPI HRESULT tt_SHLoadFromPropertyBag(tt::IUnknown *punk, IPropertyBag_
     if (!punk || !pbag) return E_INVALIDARG;
     if (!tt_probe_com_slots(punk, {0}, false) || !tt_probe_com_slots(pbag, {3}, false)) return E_INVALIDARG;
     void *ppb = nullptr;
+    shl_ext::StackGuid iid_ppb(shl_ext::IID_IPersistPropertyBag);
     HRESULT hr;
-    { tt::AppCall app; hr = punk->QueryInterface(shl_ext::IID_IPersistPropertyBag, &ppb); }
+    { tt::AppCall app; hr = punk->QueryInterface(iid_ppb, &ppb); }
     if (hr < 0 || !ppb) return hr < 0 ? hr : E_NOINTERFACE;
     tt::CallRefs refs;
     refs.hold(ppb, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -1278,11 +1300,11 @@ static WINAPI HRESULT tt_SHCoCreateInstanceAC(const GUID *rclsid, tt::IUnknown *
                                               const GUID *riid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
-    return OLE(CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)(
-        rclsid, outer, ctx, riid, ppv);
+    auto fn = OLE(CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+    if (!fn) return E_FAIL;
+    return fn(rclsid, outer, ctx, riid, ppv);
 }
 
 static WINAPI HMODULE tt_SHPinDllOfCLSID(const GUID *clsid)
@@ -1860,64 +1882,79 @@ static WINAPI HRESULT tt_IStream_WritePidl(IStream_ *pstm, const void *pidl)
 static WINAPI HRESULT tt_SHPropertyBag_ReadStrAlloc(IPropertyBag_ *ppb, const WCHAR *pszPropName, WCHAR **ppszValue)
 {
     if (!ppszValue || !tt_mem_writable(ppszValue, sizeof(void *))) return E_POINTER;
-    *ppszValue = nullptr;
-    if (!tt_probe_com_slots(ppb, {3}, false) || !pszPropName) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ppb, {3}, false) || !pszPropName) {
+        (void)tt_poke(ppszValue, (WCHAR *)nullptr);
+        return E_INVALIDARG;
+    }
     size_t nlen = 0;
-    if (!tt_safe_wcsnlen(pszPropName, 4096, &nlen)) return E_INVALIDARG;
-    VARIANT v{};
-    v.vt = VT_BSTR;
-    HRESULT hr;
-    { tt::AppCall app; hr = ppb->Read(pszPropName, &v, nullptr); }
-    if (hr < 0) return hr;
-    VARIANT *var = new (std::nothrow) VARIANT;
+    if (!tt_safe_wcsnlen(pszPropName, 0x3ffffffeu, &nlen) || nlen == 0x3ffffffeu) {
+        (void)tt_poke(ppszValue, (WCHAR *)nullptr);
+        return E_INVALIDARG;
+    }
+    VARIANT *var = static_cast<VARIANT *>(tt_heap_alloc(sizeof(VARIANT), true));
     if (!var) {
-        tt_VariantClear(&v);
+        (void)tt_poke(ppszValue, (WCHAR *)nullptr);
         return E_OUTOFMEMORY;
     }
-    *var = v;
+    var->vt = VT_BSTR;
     auto drop_fn = [](void *p) {
+        if (tt_unwind_ending) return;
         VARIANT *vp = static_cast<VARIANT *>(p);
-        tt_VariantClear(vp);
-        delete vp;
+        tt::UnwindUndo free_guard(vp, [](void *q) { if (!tt_unwind_ending) tt_heap_free(q); });
+        VARIANT snap = *vp;
+        vp->vt = VT_EMPTY;
+        tt_VariantClear(&snap);
+        free_guard.end();
+        tt_heap_free(vp);
     };
     tt::UnwindUndo drop_var(var, drop_fn);
-    static void *s_vct;
-    auto pVct = (HRESULT (WINAPI *)(VARIANT *, VARIANT *, USHORT, VARTYPE))tt_cached_builtin(&s_vct, "oleaut32", "VariantChangeType");
-    if (var->vt != VT_BSTR) {
-        if (!pVct || (hr = pVct(var, var, 0, VT_BSTR)) < 0) {
-            drop_var.end();
-            drop_fn(var);
-            return hr < 0 ? hr : E_FAIL;
+    HRESULT hr;
+    { tt::AppCall app; hr = ppb->Read(pszPropName, var, nullptr); }
+    bool wrote_out = false;
+    if (hr >= 0) {
+        static void *s_vct;
+        auto pVct = (HRESULT (WINAPI *)(VARIANT *, VARIANT *, USHORT, VARTYPE))tt_cached_builtin(&s_vct, "oleaut32", "VariantChangeType");
+        if (var->vt != VT_BSTR) {
+            if (!pVct) hr = E_FAIL;
+            else hr = pVct(var, var, 0, VT_BSTR);
         }
     }
-    size_t cch = 0;
-    if (var->bstrVal && (!tt_safe_wcsnlen(var->bstrVal, 0x3ffffffeu, &cch) || cch == 0x3ffffffeu)) {
-        drop_var.end();
-        drop_fn(var);
-        return E_FAIL;
-    }
-    const WCHAR *src = var->bstrVal ? var->bstrVal : W_("");
-    size_t bytes = 0;
-    if (!tt::checked_mul(cch + 1u, sizeof(WCHAR), &bytes)) {
-        drop_var.end();
-        drop_fn(var);
-        return E_OUTOFMEMORY;
-    }
-    WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(bytes);
-    if (out) {
-        if (cch) memcpy(out, src, cch * sizeof(WCHAR));
-        out[cch] = 0;
-        if (tt_poke(ppszValue, out)) {
-            hr = S_OK;
+    if (hr >= 0) {
+        BSTR bstr = var->bstrVal;
+        size_t cch = 0;
+        if (bstr && (!tt_safe_wcsnlen(bstr, 0x3ffffffeu, &cch) || cch == 0x3ffffffeu)) {
+            hr = E_FAIL;
         } else {
-            tt_CoTaskMemFree(out);
-            hr = E_POINTER;
+            size_t bytes = 0;
+            if (!tt::checked_mul(cch + 1u, sizeof(WCHAR), &bytes)) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(bytes);
+                if (!out) {
+                    hr = E_OUTOFMEMORY;
+                } else if (cch && !tt_peek_copy(out, bstr, cch * sizeof(WCHAR))) {
+                    tt_CoTaskMemFree(out);
+                    hr = E_FAIL;
+                } else {
+                    out[cch] = 0;
+                    if (tt_poke(ppszValue, out)) {
+                        wrote_out = true;
+                        hr = S_OK;
+                    } else {
+                        tt_CoTaskMemFree(out);
+                        hr = E_POINTER;
+                    }
+                }
+            }
         }
-    } else {
-        hr = E_OUTOFMEMORY;
     }
+    /* Keep drop_var armed across tt_VariantClear so SEH inside guest Release() still frees var without double-clear. */
+    VARIANT snap = *var;
+    var->vt = VT_EMPTY;
+    tt_VariantClear(&snap);
     drop_var.end();
-    drop_fn(var);
+    tt_heap_free(var);
+    if (!wrote_out && hr != E_POINTER) (void)tt_poke(ppszValue, (WCHAR *)nullptr);
     return hr;
 }
 
@@ -1981,27 +2018,93 @@ static WINAPI BOOL tt_SHRegGetBoolValueFromHKCUHKLM(const WCHAR *pszKey, const W
     return fDefault;
 }
 
+static bool reg_get_hkcu_hklm_str(const std::u16string &subkey, DWORD srrf_flags, std::u16string &out)
+{
+    out.clear();
+    size_t kbytes = 0;
+    if (!tt::checked_mul(subkey.size() + 1u, sizeof(WCHAR), &kbytes)) return false;
+    WCHAR *kbuf = static_cast<WCHAR *>(tt_heap_alloc(kbytes, false));
+    if (!kbuf) return false;
+    memcpy(kbuf, subkey.c_str(), kbytes);
+    DWORD cb = 0;
+    LONG rc = tt_SHRegGetValueFromHKCUHKLM(kbuf, nullptr, srrf_flags, nullptr, nullptr, &cb);
+    if (rc != 0 || cb < sizeof(WCHAR)) { tt_heap_free(kbuf); return false; }
+    size_t alloc_bytes = (size_t)cb + sizeof(WCHAR);
+    if (alloc_bytes < (size_t)cb) { tt_heap_free(kbuf); return false; }
+    WCHAR *vbuf = static_cast<WCHAR *>(tt_heap_alloc(alloc_bytes, true));
+    if (!vbuf) { tt_heap_free(kbuf); return false; }
+    DWORD got = cb;
+    rc = tt_SHRegGetValueFromHKCUHKLM(kbuf, nullptr, srrf_flags, nullptr, vbuf, &got);
+    tt_heap_free(kbuf);
+    if (rc != 0) { tt_heap_free(vbuf); return false; }
+    size_t max_w = (size_t)got / sizeof(WCHAR);
+    size_t len = 0;
+    while (len < max_w && vbuf[len] != 0) len++;
+    if (!len || !tt::try_str_reset_resize(out, len)) { tt_heap_free(vbuf); return false; }
+    memcpy(&out[0], vbuf, len * sizeof(WCHAR));
+    tt_heap_free(vbuf);
+    return true;
+}
+
 static WINAPI HRESULT tt_SHRunIndirectRegClientCommand(HWND hwnd, const WCHAR *pszClientType)
 {
     if (!pszClientType) return E_INVALIDARG;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(pszClientType, 256, &len) || !len) return E_INVALIDARG;
-    std::u16string base = u"Software\\Clients\\";
-    base.append((const char16_t *)pszClientType, len);
-    WCHAR client[256] = {};
-    DWORD cb = sizeof client;
-    if (tt_SHRegGetValueFromHKCUHKLM((const WCHAR *)base.c_str(), nullptr, 0x00000002u /* SRRF_RT_REG_SZ */, nullptr, client, &cb) != 0 || !client[0])
-        return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
-    std::u16string cmd_key = base + u"\\" + (const char16_t *)client + u"\\shell\\open\\command";
-    WCHAR cmd[1024] = {};
-    cb = sizeof cmd;
-    if (tt_SHRegGetValueFromHKCUHKLM((const WCHAR *)cmd_key.c_str(), nullptr, 0x00000006u /* SRRF_RT_REG_SZ|EXPAND_SZ */, nullptr, cmd, &cb) != 0 || !cmd[0])
-        return (HRESULT)0x80070002u;
     static void *s_se;
     typedef HINSTANCE (WINAPI *se_t)(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, int);
     auto pSe = (se_t)tt_cached_builtin(&s_se, "shell32", "ShellExecuteW");
     if (!pSe) return E_FAIL;
-    HINSTANCE h = pSe(hwnd, nullptr, cmd, nullptr, nullptr, 1 /* SW_SHOWNORMAL */);
+
+    WCHAR *cmd_buf = nullptr;
+    {
+        size_t len = 0, bytes = 0;
+        if (!tt_safe_wcsnlen(pszClientType, 0x3ffffffeu, &len) || !len || len == 0x3ffffffeu || !tt::checked_mul(len, sizeof(WCHAR), &bytes))
+            return E_INVALIDARG;
+        std::u16string client_type;
+        if (!tt::try_str_reset_resize(client_type, len)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(&client_type[0], pszClientType, bytes)) return E_INVALIDARG;
+
+        static constexpr char16_t kPrefix[] = u"Software\\Clients\\";
+        static constexpr size_t kPrefixLen = sizeof(kPrefix) / sizeof(char16_t) - 1;
+        size_t base_len = 0;
+        std::u16string base;
+        if (!tt::checked_add(kPrefixLen, client_type.size(), &base_len) || !tt::try_str_reserve(base, base_len))
+            return E_OUTOFMEMORY;
+        base.assign(kPrefix, kPrefixLen);
+        base.append(client_type);
+
+        std::u16string client;
+        if (!reg_get_hkcu_hklm_str(base, 0x00000002u /* SRRF_RT_REG_SZ */, client))
+            return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
+
+        static constexpr char16_t kSuffix[] = u"\\shell\\open\\command";
+        static constexpr size_t kSuffixLen = sizeof(kSuffix) / sizeof(char16_t) - 1;
+        size_t key_len = 0;
+        std::u16string cmd_key;
+        if (!tt::checked_add(base.size(), (size_t)1u, &key_len) ||
+            !tt::checked_add(key_len, client.size(), &key_len) ||
+            !tt::checked_add(key_len, kSuffixLen, &key_len) ||
+            !tt::try_str_reserve(cmd_key, key_len))
+            return E_OUTOFMEMORY;
+        cmd_key.assign(base);
+        cmd_key.push_back(u'\\');
+        cmd_key.append(client);
+        cmd_key.append(kSuffix, kSuffixLen);
+
+        std::u16string cmd;
+        if (!reg_get_hkcu_hklm_str(cmd_key, 0x00000006u /* SRRF_RT_REG_SZ|EXPAND_SZ */, cmd))
+            return (HRESULT)0x80070002u;
+
+        size_t cmd_bytes = 0;
+        if (!tt::checked_mul(cmd.size() + 1u, sizeof(WCHAR), &cmd_bytes)) return E_OUTOFMEMORY;
+        cmd_buf = static_cast<WCHAR *>(tt_heap_alloc(cmd_bytes, false));
+        if (!cmd_buf) return E_OUTOFMEMORY;
+        memcpy(cmd_buf, cmd.c_str(), cmd_bytes);
+    }
+
+    tt::UnwindUndo cmd_u(cmd_buf, [](void *p) { if (!tt_unwind_ending) tt_heap_free(p); });
+    HINSTANCE h = pSe(hwnd, nullptr, cmd_buf, nullptr, nullptr, 1 /* SW_SHOWNORMAL */);
+    cmd_u.end();
+    tt_heap_free(cmd_buf);
     return (uintptr_t)h > 32u ? S_OK : E_FAIL;
 }
 

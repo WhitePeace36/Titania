@@ -1689,20 +1689,57 @@ public:
             std::vector<std::vector<uint8_t>> pidls;
             {
                 tt::ScopedLock l(view_mtx_);
+                size_t want = 0;
                 for (const auto &it : items_) {
-                    if (kind == 2 || it.selected) pidls.push_back(it.pidl);
+                    if (kind == 2 || it.selected) want++;
+                }
+                if (want) {
+                    if (!tt::try_vec_grow(pidls, want)) return E_OUTOFMEMORY;
+                    for (const auto &it : items_) {
+                        if (kind == 2 || it.selected) {
+                            std::vector<uint8_t> copy;
+                            if (!it.pidl.empty()) {
+                                if (!tt::try_vec_grow(copy, it.pidl.size())) return E_OUTOFMEMORY;
+                                copy.assign(it.pidl.begin(), it.pidl.end());
+                            }
+                            pidls.push_back(std::move(copy));
+                        }
+                    }
                 }
             }
             if (pidls.empty()) return E_FAIL;
-            std::vector<const void *> ptrs;
-            ptrs.reserve(pidls.size());
-            for (const auto &v : pidls) ptrs.push_back(v.data());
-            if (giid == IID_IDataObject_u32) {
-                auto scdo = TT_BUILTIN_FN("shell32", SHCreateDataObject, HRESULT, const void *, UINT, const void *const *, void *, const GUID *, void **);
-                static const uint16_t empty_pidl = 0;
-                return scdo ? scdo(&empty_pidl, (UINT)ptrs.size(), ptrs.data(), nullptr, &giid, ppv) : E_FAIL;
+            if (giid != IID_IDataObject_u32) return E_NOINTERFACE;
+            auto scdo = TT_BUILTIN_FN("shell32", SHCreateDataObject, HRESULT, const void *, UINT, const void *const *, void *, const GUID *, void **);
+            if (!scdo) return E_FAIL;
+            struct ScdoStage {
+                GUID iid;
+                uint16_t empty_pidl;
+            };
+            size_t ptrs_off = (sizeof(ScdoStage) + alignof(const void *) - 1) & ~(alignof(const void *) - 1);
+            size_t ptrs_bytes = 0, data_off = 0;
+            if (!tt::checked_mul(pidls.size(), sizeof(const void *), &ptrs_bytes) ||
+                !tt::checked_add(ptrs_off, ptrs_bytes, &data_off))
+                return E_OUTOFMEMORY;
+            size_t total = data_off;
+            for (const auto &v : pidls) {
+                size_t plen = v.size() >= 2 ? v.size() : 2u;
+                if (!tt::checked_add(total, plen, &total)) return E_OUTOFMEMORY;
             }
-            return E_NOINTERFACE;
+            uint8_t *slab = static_cast<uint8_t *>(tt_heap_alloc(total, true));
+            if (!slab) return E_OUTOFMEMORY;
+            auto *hdr = reinterpret_cast<ScdoStage *>(slab);
+            hdr->iid = giid;
+            hdr->empty_pidl = 0;
+            const void **apidl = reinterpret_cast<const void **>(slab + ptrs_off);
+            size_t cur = data_off;
+            for (size_t i = 0; i < pidls.size(); i++) {
+                apidl[i] = slab + cur;
+                if (!pidls[i].empty()) memcpy(slab + cur, pidls[i].data(), pidls[i].size());
+                cur += pidls[i].size() >= 2 ? pidls[i].size() : 2u;
+            }
+            HRESULT hr = scdo(&hdr->empty_pidl, (UINT)pidls.size(), apidl, nullptr, &hdr->iid, ppv);
+            tt_heap_free(slab);
+            return hr;
         }
         return E_INVALIDARG;
     }

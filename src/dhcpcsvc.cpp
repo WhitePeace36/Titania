@@ -1155,12 +1155,14 @@ DWORD do_v6_request_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *cl
 
     int64_t now = (int64_t)time(nullptr);
     DWORD iaid = snap.iaid ? snap.iaid : (0x1000u + ifc->index);
-    lease_info->iaid = iaid;
-    lease_info->T1 = now + 1800;
-    lease_info->T2 = now + 2880;
-    lease_info->MaxLeaseExpirationTime = now + 7200;
-    lease_info->LastRenewalTime = now;
-    lease_info->status = DHCPV6_STATUS_NO_ERROR;
+    snap.iaid = iaid;
+    snap.T1 = now + 1800;
+    snap.T2 = now + 2880;
+    snap.MaxLeaseExpirationTime = now + 7200;
+    snap.LastRenewalTime = now;
+    snap.status = DHCPV6_STATUS_NO_ERROR;
+    if (!tt_poke_copy(lease_info, &snap, sizeof snap))
+        return DHCP_ERR_INVALID_PARAMETER;
 
     std::vector<DHCPV6Prefix_> stored;
     for (DWORD k = 0; k < n_prefixes; k++) {
@@ -1254,15 +1256,18 @@ DWORD do_v6_renew_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *clas
         }
     }
     if (!found) {
-        lease_info->status = DHCPV6_STATUS_NO_BINDING;
+        if (!tt_poke(&lease_info->status, (DWORD)DHCPV6_STATUS_NO_BINDING))
+            return DHCP_ERR_INVALID_PARAMETER;
         return DHCP_ERR_NOT_FOUND;
     }
 
-    lease_info->T1 = now + 1800;
-    lease_info->T2 = now + 2880;
-    lease_info->MaxLeaseExpirationTime = now + 7200;
-    lease_info->LastRenewalTime = now;
-    lease_info->status = DHCPV6_STATUS_NO_ERROR;
+    snap.T1 = now + 1800;
+    snap.T2 = now + 2880;
+    snap.MaxLeaseExpirationTime = now + 7200;
+    snap.LastRenewalTime = now;
+    snap.status = DHCPV6_STATUS_NO_ERROR;
+    if (!tt_poke_copy(lease_info, &snap, sizeof snap))
+        return DHCP_ERR_INVALID_PARAMETER;
     DWORD n_prefixes = snap.nPrefixes;
     DHCPV6Prefix_ *prefix_arr = snap.prefixArray;
     if (n_prefixes > 0 && n_prefixes <= 64 && prefix_arr) {
@@ -1270,13 +1275,17 @@ DWORD do_v6_renew_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *clas
         if (tt::checked_mul((size_t)n_prefixes, sizeof(DHCPV6Prefix_), &pbytes) &&
             tt_mem_writable(prefix_arr, pbytes)) {
             for (DWORD k = 0; k < n_prefixes; k++) {
-                prefix_arr[k].preferredLifeTime = 3600;
-                prefix_arr[k].validLifeTime = 7200;
-                prefix_arr[k].status = DHCPV6_STATUS_NO_ERROR;
+                DHCPV6Prefix_ p{};
+                if (!tt_peek_copy(&p, &prefix_arr[k], sizeof p)) return DHCP_ERR_INVALID_PARAMETER;
+                p.preferredLifeTime = 3600;
+                p.validLifeTime = 7200;
+                p.status = DHCPV6_STATUS_NO_ERROR;
+                if (!tt_poke_copy(&prefix_arr[k], &p, sizeof p)) return DHCP_ERR_INVALID_PARAMETER;
             }
         }
     }
-    *time_to_wait = 1800;
+    if (!tt_poke(time_to_wait, (DWORD)1800))
+        return DHCP_ERR_INVALID_PARAMETER;
     return DHCP_ERR_SUCCESS;
 }
 
@@ -1298,7 +1307,9 @@ DWORD do_v6_release_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *cl
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
     std::string akey = ascii_lower(ifc->name);
-    DWORD iaid = lease_info->iaid;
+    DWORD iaid = 0;
+    if (!tt_peek_copy(&iaid, &lease_info->iaid, sizeof iaid))
+        return DHCP_ERR_INVALID_PARAMETER;
     bool found = false;
     {
         tt::ScopedLock l(g_state_lock);
@@ -1310,7 +1321,8 @@ DWORD do_v6_release_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *cl
             }
         }
     }
-    lease_info->status = found ? DHCPV6_STATUS_NO_ERROR : DHCPV6_STATUS_NO_BINDING;
+    if (!tt_poke(&lease_info->status, (DWORD)(found ? DHCPV6_STATUS_NO_ERROR : DHCPV6_STATUS_NO_BINDING)))
+        return DHCP_ERR_INVALID_PARAMETER;
     return found ? DHCP_ERR_SUCCESS : DHCP_ERR_NOT_FOUND;
 }
 
@@ -2485,7 +2497,7 @@ static WINAPI DWORD tt_McastReleaseAddress(
 static WINAPI void tt_Dhcpv6CApiInitialize(DWORD *Version)
 {
     if (Version && tt_mem_writable(Version, sizeof(DWORD)))
-        *Version = 2;
+        (void)tt_poke(Version, (DWORD)2);
     tt::ScopedLock l(g_state_lock);
     g_dhcp6_init_ref++;
 }
@@ -2502,9 +2514,10 @@ static WINAPI DWORD tt_Dhcpv6RequestParams(
     DHCPV6CAPI_CLASSID_ *classId, const DHCPV6CAPI_PARAMS_ARRAY_ *recdParamsPtr,
     BYTE *buffer, DWORD *pSize)
 {
-    if (!recdParamsPtr || !tt_mem_readable(recdParamsPtr, sizeof(*recdParamsPtr)))
+    DHCPV6CAPI_PARAMS_ARRAY_ recdParams{};
+    if (!recdParamsPtr || !tt_mem_readable(recdParamsPtr, sizeof(*recdParamsPtr)) ||
+        !tt_peek_copy(&recdParams, recdParamsPtr, sizeof recdParams))
         return DHCP_ERR_INVALID_PARAMETER;
-    DHCPV6CAPI_PARAMS_ARRAY_ recdParams = *recdParamsPtr;
 #else
 static WINAPI DWORD tt_Dhcpv6RequestParams(
     BOOL forceNewInform, void *reserved, WCHAR *adapterName,
@@ -2517,9 +2530,11 @@ static WINAPI DWORD tt_Dhcpv6RequestParams(
         !tt_mem_writable(pSize, sizeof(DWORD)))
         return DHCP_ERR_INVALID_PARAMETER;
     if (classId) {
-        if (!tt_mem_readable(classId, sizeof *classId)) return DHCP_ERR_INVALID_PARAMETER;
-        if (classId->nBytesData > 0 &&
-            (!classId->Data || !tt_mem_readable(classId->Data, classId->nBytesData)))
+        DHCPV6CAPI_CLASSID_ cid{};
+        if (!tt_mem_readable(classId, sizeof *classId) || !tt_peek_copy(&cid, classId, sizeof cid))
+            return DHCP_ERR_INVALID_PARAMETER;
+        if (cid.nBytesData > 0 &&
+            (!cid.Data || !tt_mem_readable(cid.Data, cid.nBytesData)))
             return DHCP_ERR_INVALID_PARAMETER;
     }
     if (recdParams.nParams > 0) {
@@ -2533,7 +2548,8 @@ static WINAPI DWORD tt_Dhcpv6RequestParams(
     if (!safe_read_wstr(adapterName, a_utf8) || a_utf8.empty())
         return DHCP_ERR_INVALID_PARAMETER;
 
-    DWORD cap = *pSize;
+    DWORD cap = 0;
+    if (!tt_peek_copy(&cap, pSize, sizeof cap)) return DHCP_ERR_INVALID_PARAMETER;
     if (cap > 0 && !buffer) return DHCP_ERR_INVALID_PARAMETER;
     if (recdParams.nParams == 0) return DHCP_ERR_INVALID_PARAMETER;
 
@@ -2542,19 +2558,24 @@ static WINAPI DWORD tt_Dhcpv6RequestParams(
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
     resolv_info res = parse_resolv_conf();
+    std::vector<DHCPV6CAPI_PARAMS_> param_snaps;
+    if (!tt::try_vec_grow(param_snaps, recdParams.nParams)) return DHCP_ERR_OUTOFMEMORY;
+    param_snaps.resize(recdParams.nParams);
     std::vector<std::vector<BYTE>> payloads;
     if (!tt::try_vec_grow(payloads, recdParams.nParams)) return DHCP_ERR_OUTOFMEMORY;
     payloads.resize(recdParams.nParams);
     size_t total = 0;
     for (ULONG k = 0; k < recdParams.nParams; k++) {
-        if (!resolve_dhcp6_option(*ifc, res, recdParams.Params[k].OptionId, payloads[k]))
+        if (!tt_peek_copy(&param_snaps[k], &recdParams.Params[k], sizeof(DHCPV6CAPI_PARAMS_)))
+            return DHCP_ERR_INVALID_PARAMETER;
+        if (!resolve_dhcp6_option(*ifc, res, param_snaps[k].OptionId, payloads[k]))
             return DHCP_ERR_OUTOFMEMORY;
         if (!tt::checked_add(total, payloads[k].size(), &total) || total > 0x7FFFFFFFu)
             return DHCP_ERR_OUTOFMEMORY;
     }
 
     if (total > 0 && (!buffer || cap < (DWORD)total)) {
-        *pSize = (DWORD)total;
+        if (!tt_poke(pSize, (DWORD)total)) return DHCP_ERR_INVALID_PARAMETER;
         return DHCP_ERR_MORE_DATA;
     }
     if (total > 0 && !tt_mem_writable(buffer, total))
@@ -2563,16 +2584,19 @@ static WINAPI DWORD tt_Dhcpv6RequestParams(
     size_t off = 0;
     for (ULONG k = 0; k < recdParams.nParams; k++) {
         if (!payloads[k].empty()) {
-            memcpy(buffer + off, payloads[k].data(), payloads[k].size());
-            recdParams.Params[k].Data = buffer + off;
-            recdParams.Params[k].nBytesData = (DWORD)payloads[k].size();
+            if (!tt_poke_copy(buffer + off, payloads[k].data(), payloads[k].size()))
+                return DHCP_ERR_INVALID_PARAMETER;
+            param_snaps[k].Data = buffer + off;
+            param_snaps[k].nBytesData = (DWORD)payloads[k].size();
             off += payloads[k].size();
         } else {
-            recdParams.Params[k].Data = nullptr;
-            recdParams.Params[k].nBytesData = 0;
+            param_snaps[k].Data = nullptr;
+            param_snaps[k].nBytesData = 0;
         }
+        if (!tt_poke_copy(&recdParams.Params[k], &param_snaps[k], sizeof(DHCPV6CAPI_PARAMS_)))
+            return DHCP_ERR_INVALID_PARAMETER;
     }
-    *pSize = (DWORD)off;
+    if (!tt_poke(pSize, (DWORD)off)) return DHCP_ERR_INVALID_PARAMETER;
     return DHCP_ERR_SUCCESS;
 }
 
@@ -2682,7 +2706,7 @@ static WINAPI DWORD tt_Dhcpv6IsEnabled(WCHAR *adapterName, BOOL *enabled)
         if (it != g_v6_enabled.end())
             en = it->second ? TRUE : FALSE;
     }
-    *enabled = en;
+    if (!tt_poke(enabled, en)) return DHCP_ERR_INVALID_PARAMETER;
     return DHCP_ERR_SUCCESS;
 }
 
@@ -2732,8 +2756,8 @@ static WINAPI DWORD tt_Dhcpv6QueryLeaseInfoArray(
         !tt_mem_writable(leaseInfoArray, sizeof *leaseInfoArray))
         return DHCP_ERR_INVALID_PARAMETER;
 
-    *count = 0;
-    *leaseInfoArray = nullptr;
+    if (!tt_poke(count, (DWORD)0) || !tt_poke(leaseInfoArray, (DHCPV6_LEASE_INFO_ *)nullptr))
+        return DHCP_ERR_INVALID_PARAMETER;
 
     std::vector<tt_net::ifc> list = tt_net::interfaces();
     std::vector<const tt_net::ifc *> v6_ifs;
@@ -2813,8 +2837,8 @@ static WINAPI DWORD tt_Dhcpv6GetTraceArray(DHCPV6_TRACE_ARRAY_ *traceArray)
 {
     if (!traceArray || !tt_mem_writable(traceArray, sizeof *traceArray))
         return DHCP_ERR_INVALID_PARAMETER;
-    traceArray->Count = 0;
-    traceArray->Traces = nullptr;
+    DHCPV6_TRACE_ARRAY_ z = {};
+    if (!tt_poke_copy(traceArray, &z, sizeof z)) return DHCP_ERR_INVALID_PARAMETER;
     return DHCP_ERR_SUCCESS;
 }
 
@@ -2832,7 +2856,8 @@ static WINAPI DWORD tt_Dhcpv6GetUserClasses(
     const tt_net::ifc *ifc = find_adapter_by_name(list, a_utf8);
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
-    DWORD cap = *BufferSize;
+    DWORD cap = 0;
+    if (!tt_peek_copy(&cap, BufferSize, sizeof cap)) return DHCP_ERR_INVALID_PARAMETER;
     size_t need = 0;
     std::vector<BYTE> data;
     {
@@ -2849,14 +2874,15 @@ static WINAPI DWORD tt_Dhcpv6GetUserClasses(
     }
 
     if (need > 0 && (!Buffer || cap < need)) {
-        *BufferSize = need > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)need;
+        DWORD out_need = need > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)need;
+        if (!tt_poke(BufferSize, out_need)) return DHCP_ERR_INVALID_PARAMETER;
         return DHCP_ERR_MORE_DATA;
     }
     if (!data.empty()) {
-        if (!tt_mem_writable(Buffer, data.size())) return DHCP_ERR_INVALID_PARAMETER;
-        memcpy(Buffer, data.data(), data.size());
+        if (!tt_mem_writable(Buffer, data.size()) || !tt_poke_copy(Buffer, data.data(), data.size()))
+            return DHCP_ERR_INVALID_PARAMETER;
     }
-    *BufferSize = (DWORD)need;
+    if (!tt_poke(BufferSize, (DWORD)need)) return DHCP_ERR_INVALID_PARAMETER;
     return DHCP_ERR_SUCCESS;
 }
 

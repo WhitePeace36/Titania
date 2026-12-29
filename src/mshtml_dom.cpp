@@ -5222,17 +5222,43 @@ public:
         DomNode *ref = nullptr;
         VARIANT rv;
         if (!dom_unwrap_byref(refChild, &rv)) { nc_u.end(); nc->Release(); return E_INVALIDARG; }
-        if (rv.vt == VT_DISPATCH && rv.pdispVal) {
-            ref = downcast_node(rv.pdispVal);
-            if (!ref) { nc_u.end(); nc->Release(); return E_INVALIDARG; }
-        } else if (rv.vt == VT_UNKNOWN && rv.punkVal) {
-            ref = downcast_node(rv.punkVal);
-            if (!ref) { nc_u.end(); nc->Release(); return E_INVALIDARG; }
-        } else if (rv.vt != VT_EMPTY && rv.vt != VT_NULL && rv.vt != VT_ERROR &&
-                   !(rv.vt == VT_DISPATCH && !rv.pdispVal) && !(rv.vt == VT_UNKNOWN && !rv.punkVal)) {
+        tt::IUnknown *ref_unk = nullptr;
+        if (rv.vt == VT_DISPATCH && rv.pdispVal) ref_unk = rv.pdispVal;
+        else if (rv.vt == VT_UNKNOWN && rv.punkVal) ref_unk = rv.punkVal;
+        else if (rv.vt != VT_EMPTY && rv.vt != VT_NULL && rv.vt != VT_ERROR &&
+                 !(rv.vt == VT_DISPATCH && !rv.pdispVal) && !(rv.vt == VT_UNKNOWN && !rv.punkVal)) {
             nc_u.end();
             nc->Release();
             return E_INVALIDARG;
+        }
+        if (ref_unk) {
+            ref = downcast_node(ref_unk);
+            if (!ref && tt_probe_com_slots(ref_unk, {})) {
+                /* Standard COM unwrap of VARIANT(VT_UNKNOWN|VT_DISPATCH) -> IHTMLDOMNode,
+                 * followed by strict downcast_node() verification of the returned interface. */
+                struct QiScratch { GUID g; void *out; };
+                auto *sc = static_cast<QiScratch *>(tt_heap_alloc(sizeof(QiScratch), true));
+                if (!sc) { nc_u.end(); nc->Release(); return E_OUTOFMEMORY; }
+                tt::UnwindUndo sc_u(sc, [](void *p) { if (!tt_unwind_ending) tt_heap_free(p); });
+                sc->g = IID_IHTMLDOMNode_d;
+                sc->out = nullptr;
+                HRESULT qhr = E_NOINTERFACE;
+                { tt::AppCall app; qhr = ref_unk->QueryInterface(sc->g, &sc->out); }
+                void *qi_out = (qhr >= 0) ? sc->out : nullptr;
+                sc_u.end();
+                tt_heap_free(sc);
+                if (qi_out) {
+                    auto rel_qi = [](void *p) {
+                        if (!tt_unwind_ending && tt_probe_com_slots(p, {2}))
+                            tt::com_release_safe(static_cast<tt::IUnknown *>(p));
+                    };
+                    tt::UnwindUndo qi_u(qi_out, rel_qi);
+                    ref = downcast_node(static_cast<tt::IUnknown *>(qi_out));
+                    qi_u.end();
+                    rel_qi(qi_out);
+                }
+            }
+            if (!ref) { nc_u.end(); nc->Release(); return E_INVALIDARG; }
         }
         tt::UnwindUndo ref_u(ref, [](void *p) { if (p) static_cast<DomNode *>(p)->Release(); });
 
