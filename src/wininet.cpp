@@ -1198,9 +1198,13 @@ DWORD finish_send(inet *h)
                 if (!g_resolved_hosts) g_resolved_hosts = new (std::nothrow) std::unordered_set<std::string>();
                 if (g_resolved_hosts && g_resolved_hosts->find(host) == g_resolved_hosts->end()) {
                     size_t bkt = g_resolved_hosts->bucket_count();
-                    size_t rehash_est = (g_resolved_hosts->size() + 1 >= bkt) ? (bkt * 2 + 16) * sizeof(void *) : 0;
-                    size_t need = 0;
-                    if (!tt::checked_add(host.size() + 64, rehash_est, &need) || !try_alloc_probe(need)) {
+                    size_t rehash_est = 0, node_est = 0, need = 0;
+                    bool ok = tt::checked_add(host.size(), (size_t)64, &node_est);
+                    if (ok && g_resolved_hosts->size() + 1u >= bkt) {
+                        size_t bkt_base = bkt > 16u ? bkt : 16u;
+                        ok = tt::checked_mul(bkt_base, (size_t)3u * sizeof(void *), &rehash_est);
+                    }
+                    if (!ok || !tt::checked_add(node_est, rehash_est, &need) || !try_alloc_probe(need)) {
                         /* OOM: skip caching without aborting */
                     } else {
                         g_resolved_hosts->insert(host);
@@ -7741,14 +7745,19 @@ bool append_cache_index(const std::string &dir, const std::vector<BYTE> &buf, Ca
     bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode);
     bool fresh = false;
     if (ok && out_st) { out_st->have_pre = true; out_st->pre = st; }
+    auto ftruncate_eintr = [](int f, off_t sz) {
+        int r;
+        do { r = ftruncate(f, sz); } while (r < 0 && errno == EINTR);
+        return r;
+    };
     if (ok && !(st.st_size >= 12 && tt_pread_all(fd, h, 12, 0) && cache_header_ok(h))) {   /* new, or no index */
         static const BYTE empty[12] = { 'T', 'T', 'I', 'C', 1 };
-        ok = !ftruncate(fd, 0) && tt_write_all_fd(fd, empty, sizeof empty);
+        ok = !ftruncate_eintr(fd, 0) && tt_write_all_fd(fd, empty, sizeof empty);
         st.st_size = ok ? 12 : 0;
         fresh = ok;
     }
     /* a full disk: no half record */
-    if (ok && !tt_write_all_fd(fd, buf.data(), buf.size())) { ok = false; if (ftruncate(fd, st.st_size) != 0) {} }
+    if (ok && !tt_write_all_fd(fd, buf.data(), buf.size())) { ok = false; if (ftruncate_eintr(fd, st.st_size) != 0) {} }
     if (ok && out_st) {
         out_st->created_fresh = fresh;
         out_st->have_post = (fstat(fd, &out_st->post) == 0 && S_ISREG(out_st->post.st_mode));

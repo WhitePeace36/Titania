@@ -140,12 +140,13 @@ HRESULT stm_contents(IStream_ *s, tt::TryBuf &out)
 /* a memory stream holding `cb` bytes of `data`, positioned at 0 */
 HRESULT stm_from_bytes(const void *data, size_t cb, IStream_ **out)
 {
-    *out = tt_create_memory_stream();
-    if (!*out) return E_OUTOFMEMORY;
-    HRESULT hr = cb ? stm_write(*out, data, cb) : S_OK;
-    if (hr >= 0) hr = (*out)->Seek(0, 0, nullptr);
-    if (hr < 0) { (*out)->Release(); *out = nullptr; }
-    return hr;
+    IStream_ *s = tt_create_memory_stream();
+    if (!s) return E_OUTOFMEMORY;
+    HRESULT hr = cb ? stm_write(s, data, cb) : S_OK;
+    if (hr >= 0) hr = s->Seek(0, 0, nullptr);
+    if (hr < 0) { s->Release(); return hr; }
+    if (!tt_poke(out, s)) { s->Release(); return E_POINTER; }
+    return S_OK;
 }
 /* CoTaskMemAlloc'd copy of `v` for a (DWORD *cb, BYTE **data) out pair */
 HRESULT hand_out(const tt::TryBuf &v, DWORD *cb, BYTE **data)
@@ -4779,6 +4780,8 @@ public:
     }
 };
 
+static __attribute__((noinline)) bool mfx_poke_bool(BOOL *p, BOOL v) { return tt_poke(p, v); }
+
 class SocketByteStream final : public tt::Com<SocketByteStream, IMFByteStream_> {
     struct IoRes final : tt::LiveCom<IoRes, tt::IUnknown> {
         ULONG transferred = 0;
@@ -4845,9 +4848,12 @@ public:
     HRESULT WINAPI IsEndOfStream(BOOL *eos) override
     {
         if (!eos || !tt_mem_writable(eos, sizeof *eos)) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *eos = (closed_ || eof_) ? TRUE : FALSE;
-        return S_OK;
+        BOOL v;
+        {
+            tt::ScopedLock l(lock_);
+            v = (closed_ || eof_) ? TRUE : FALSE;
+        }
+        return mfx_poke_bool(eos, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
     {

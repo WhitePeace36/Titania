@@ -3048,14 +3048,16 @@ static void purge_auto_cm_keys_for_cat(const GUID &cat)
 {
     std::vector<std::u16string> to_del;
     pthread_mutex_lock(&g_cm_reg_lock);
-    for (size_t i = 0; i < g_cm_reg_keys.size(); ) {
+    size_t w = 0;
+    for (size_t i = 0; i < g_cm_reg_keys.size(); i++) {
         if (g_cm_reg_keys[i].first == cat) {
             to_del.push_back(std::move(g_cm_reg_keys[i].second));
-            g_cm_reg_keys.erase(g_cm_reg_keys.begin() + (ptrdiff_t)i);
         } else {
-            i++;
+            if (w != i) g_cm_reg_keys[w] = std::move(g_cm_reg_keys[i]);
+            w++;
         }
     }
+    g_cm_reg_keys.resize(w);
     pthread_mutex_unlock(&g_cm_reg_lock);
     typedef LONG (WINAPI *del_t)(HANDLE, const WCHAR *);
     auto fn_del = (del_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
@@ -8300,14 +8302,16 @@ public:
         pthread_mutex_lock(&g_reg_lock);
         seed_builtin_filters_locked();
         bool found = false;
-        for (auto it = g_reg_filters.begin(); it != g_reg_filters.end(); ) {
-            if (it->clsid == f && it->category == cat) {
-                it = g_reg_filters.erase(it);
+        size_t w = 0;
+        for (size_t i = 0; i < g_reg_filters.size(); i++) {
+            if (g_reg_filters[i].clsid == f && g_reg_filters[i].category == cat) {
                 found = true;
             } else {
-                ++it;
+                if (w != i) g_reg_filters[w] = std::move(g_reg_filters[i]);
+                w++;
             }
         }
+        g_reg_filters.resize(w);
         pthread_mutex_unlock(&g_reg_lock);
         return found ? S_OK : HRESULT(0x80070002);
     }

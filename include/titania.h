@@ -2388,7 +2388,7 @@ WINAPI __attribute__((cold)) uint64_t tt_kuser_interrupt_time_fallback(void);
 WINAPI __attribute__((cold)) uint64_t tt_kuser_system_time_fallback(void);
 WINAPI __attribute__((cold)) uint64_t tt_kuser_unbiased_time_fallback(void);
 
-static inline uint64_t tt_ksystem_time(const volatile uint32_t *k)   /* KSYSTEM_TIME { LowPart, High1Time, High2Time } */
+static inline __attribute__((always_inline)) uint64_t tt_ksystem_time(const volatile uint32_t *k)   /* KSYSTEM_TIME { LowPart, High1Time, High2Time } */
 {
     if (__builtin_expect(!k, 0)) return 0;
     uint32_t hi1, lo, hi2;
@@ -2432,7 +2432,7 @@ extern tt_qpc_tsc tt_qpc_tsc_state;
  * between the two (tt_kuser_bias_seq is odd) gets the time of the tick before, not one earlier by the whole suspend. */
 extern uint32_t tt_kuser_bias_seq;
 extern uint64_t tt_kuser_resume_unbiased;
-static inline uint64_t tt_kuser_unbiased_time(void)
+static inline __attribute__((always_inline)) uint64_t tt_kuser_unbiased_time(void)
 {
     if (__builtin_expect(!__atomic_load_n(&tt_kuser_mapped, __ATOMIC_ACQUIRE), 0))
         return tt_kuser_unbiased_time_fallback();

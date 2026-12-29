@@ -7,6 +7,7 @@
  * RmRemoveFilter / RmGetFilterList), and safe shutdown/restart/cancel lifecycle.
  */
 #include "titania.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
@@ -953,52 +954,56 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
     if (fnStatus && !tt_code_callable((const void *)fnStatus))
         return RM_ERR_NOACCESS;
 
-    std::shared_ptr<RmSession> sess;
-    SessionSnapshot snap;
+    struct ShutdownState {
+        std::shared_ptr<RmSession> sess;
+        SessionSnapshot snap;
+        std::vector<DiscoveredApp> apps;
+        std::vector<StoppedProcInfo> newly_stopped;
+    };
+    tt::Box<ShutdownState> st;
+    if (!st) return RM_ERR_NOT_ENOUGH_MEMORY;
     {
         tt::ScopedLock lock(rm_lock);
-        sess = lookup_session_locked(dwSessionHandle);
-        if (!sess) return RM_ERR_INVALID_HANDLE;
-        sess->cancelled.store(false, std::memory_order_release);
-        snap.files = sess->files;
-        snap.processes = sess->processes;
-        snap.services = sess->services;
-        snap.filters = sess->filters;
-        snap.stopped_procs = sess->stopped_procs;
+        st->sess = lookup_session_locked(dwSessionHandle);
+        if (!st->sess) return RM_ERR_INVALID_HANDLE;
+        st->sess->cancelled.store(false, std::memory_order_release);
+        st->snap.files = st->sess->files;
+        st->snap.processes = st->sess->processes;
+        st->snap.services = st->sess->services;
+        st->snap.filters = st->sess->filters;
+        st->snap.stopped_procs = st->sess->stopped_procs;
     }
 
     if (fnStatus) { tt::AppCall app; fnStatus(0); }
-    if (sess->cancelled.load(std::memory_order_acquire)) return RM_ERR_CANCELLED;
+    if (st->sess->cancelled.load(std::memory_order_acquire)) return RM_ERR_CANCELLED;
 
-    std::vector<DiscoveredApp> apps;
     DWORD reboot_reasons = RM_REBOOT_NONE;
-    discover_affected_apps(snap, apps, reboot_reasons);
+    discover_affected_apps(st->snap, st->apps, reboot_reasons);
 
     if ((lActionFlags & RM_SHUTDOWN_ONLY_REGISTERED) && !(lActionFlags & RM_FORCE_SHUTDOWN)) {
-        for (const auto &da : apps) {
+        for (const auto &da : st->apps) {
             if (!da.no_shutdown && !da.is_self && (da.info.AppStatus & RM_STATUS_RUNNING) && !da.info.bRestartable)
                 return RM_ERR_FAIL_NOACTION_REBOOT;
         }
     }
 
-    std::vector<StoppedProcInfo> newly_stopped;
     auto commit_stopped = [&]() {
-        if (newly_stopped.empty()) return;
+        if (st->newly_stopped.empty()) return;
         tt::ScopedLock lock(rm_lock);
-        if (!sess->ended) {
-            for (auto &sp : newly_stopped)
-                sess->stopped_procs[sp.proc.dwProcessId] = std::move(sp);
+        if (!st->sess->ended) {
+            for (auto &sp : st->newly_stopped)
+                st->sess->stopped_procs[sp.proc.dwProcessId] = std::move(sp);
         }
-        newly_stopped.clear();
+        st->newly_stopped.clear();
     };
 
-    size_t total = apps.size();
+    size_t total = st->apps.size();
     for (size_t i = 0; i < total; i++) {
-        if (sess->cancelled.load(std::memory_order_acquire)) {
+        if (st->sess->cancelled.load(std::memory_order_acquire)) {
             commit_stopped();
             return RM_ERR_CANCELLED;
         }
-        const auto &da = apps[i];
+        const auto &da = st->apps[i];
         DWORD pid = da.info.Process.dwProcessId;
         if (!da.no_shutdown && !da.is_self && (da.info.AppStatus & RM_STATUS_RUNNING) &&
             pid > 1 && pid <= (DWORD)INT_MAX) {
@@ -1017,7 +1022,7 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
                     stopped = !proc_still_same((pid_t)pid, da.info.Process.ProcessStartTime);
                 }
             }
-            if (stopped) newly_stopped.push_back({ da.info.Process, da.app_name, da.exe_unix });
+            if (stopped) st->newly_stopped.push_back({ da.info.Process, da.app_name, da.exe_unix });
         }
         if (fnStatus && total > 0) {
             UINT pct = (UINT)(((i + 1) * 90) / total);
@@ -1028,7 +1033,7 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
 
     commit_stopped();
 
-    if (sess->cancelled.load(std::memory_order_acquire)) return RM_ERR_CANCELLED;
+    if (st->sess->cancelled.load(std::memory_order_acquire)) return RM_ERR_CANCELLED;
     if (fnStatus) { tt::AppCall app; fnStatus(100); }
     return RM_ERR_SUCCESS;
 }
@@ -1039,16 +1044,17 @@ static WINAPI DWORD tt_RmRestart(DWORD dwSessionHandle, DWORD dwRestartFlags, RM
     if (fnStatus && !tt_code_callable((const void *)fnStatus))
         return RM_ERR_NOACCESS;
 
-    std::shared_ptr<RmSession> sess;
+    tt::Box<std::shared_ptr<RmSession>> sess_box;
+    if (!sess_box) return RM_ERR_NOT_ENOUGH_MEMORY;
     {
         tt::ScopedLock lock(rm_lock);
-        sess = lookup_session_locked(dwSessionHandle);
-        if (!sess) return RM_ERR_INVALID_HANDLE;
-        sess->cancelled.store(false, std::memory_order_release);
+        *sess_box = lookup_session_locked(dwSessionHandle);
+        if (!*sess_box) return RM_ERR_INVALID_HANDLE;
+        (*sess_box)->cancelled.store(false, std::memory_order_release);
     }
 
     if (fnStatus) { tt::AppCall app; fnStatus(0); }
-    if (sess->cancelled.load(std::memory_order_acquire)) return RM_ERR_CANCELLED;
+    if ((*sess_box)->cancelled.load(std::memory_order_acquire)) return RM_ERR_CANCELLED;
     if (fnStatus) { tt::AppCall app; fnStatus(100); }
     return RM_ERR_SUCCESS;
 }

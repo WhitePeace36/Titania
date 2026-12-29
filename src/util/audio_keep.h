@@ -22,6 +22,7 @@
 #include <new>
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: skips DLL_THREAD_ATTACH/DETACH */
+extern bool tt_stop_due(void);                                               /* process_suspend.cpp */
 
 namespace tt {
 
@@ -79,8 +80,57 @@ class AudioStandIn final : public tt_wasapi::IAudioClient, public tt_wasapi::IAu
             delete this;
         }
     };
+    struct StandInLock {
+        uint32_t w = 0;   /* 0=free, 1=held, 2=contended */
+        static TT_COLD_FN void lock_slow(uint32_t *lk)
+        {
+            for (int spin = 0; spin < 40; spin++) {
+                uint32_t v = __atomic_load_n(lk, __ATOMIC_RELAXED);
+                if (v == 0u && __atomic_compare_exchange_n(lk, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                    return;
+                __builtin_ia32_pause();
+            }
+            for (;;) {
+                if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
+                tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                while (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                    tt_ns_blocked--;
+                    tt_nosuspend_leave(); tt_nosuspend_enter();
+                    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                }
+                if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
+                    tt_futex_wait(lk, 2u, NULL);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+            }
+        }
+        static TT_COLD_FN void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 0x7fffffff); }
+        static TT_COLD_FN void nosuspend_leave_slow() { tt_nosuspend_leave_slow(); }
+        __attribute__((always_inline)) void lock()
+        {
+            tt_nosuspend_enter();
+            uint32_t z = 0;
+            if (__builtin_expect(!__atomic_compare_exchange_n(&w, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+                lock_slow(&w);
+        }
+        __attribute__((always_inline)) void unlock()
+        {
+            if (__builtin_expect(__atomic_exchange_n(&w, 0u, __ATOMIC_RELEASE) != 1u, 0))
+                unlock_wake(&w);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
+                nosuspend_leave_slow();
+        }
+    };
+    struct StandInGuard {
+        StandInLock &l;
+        __attribute__((always_inline)) explicit StandInGuard(StandInLock &m) : l(m) { l.lock(); }
+        __attribute__((always_inline)) ~StandInGuard() { l.unlock(); }
+        StandInGuard(const StandInGuard &) = delete;
+        StandInGuard &operator=(const StandInGuard &) = delete;
+    };
+    static TT_COLD_FN void destroy(AudioStandIn *a) { delete a; }
     LONG refs_ = 1;
-    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    StandInLock lock_;
     const UINT32 rate_, size_;
     const bool capture_;
     bool running_ = false;
@@ -94,14 +144,15 @@ class AudioStandIn final : public tt_wasapi::IAudioClient, public tt_wasapi::IAu
     ~AudioStandIn()
     {
         if (opener_) { __atomic_store_n(&opener_->quit, 1, __ATOMIC_RELEASE); opener_->unref(); }
-        pthread_mutex_destroy(&lock_);
         free(mem_);
     }
-    void advance()   /* lock_ held */
+    __attribute__((always_inline)) void advance()   /* lock_ held */
     {
         if (!running_) return;
-        uint64_t all = (tt_monotonic_100ns() - base_) * rate_ / 10000000, n = all - done_;
-        done_ = all;
+        uint64_t now = tt_kuser_unbiased_time();
+        uint64_t dt = now > base_ ? now - base_ : 0;
+        uint64_t all = dt * rate_ / 10000000, n = all > done_ ? all - done_ : 0;
+        done_ += n;
         held_ = capture_ ? std::min<uint64_t>(held_ + n, size_) : held_ > n ? held_ - n : 0;
     }
     static DWORD WINAPI open_again(void *p)
@@ -167,53 +218,53 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &, void **out) override { *out = nullptr; return E_NOINTERFACE; }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) destroy(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetBufferSize(UINT32 *frames) override { *frames = size_; return S_OK; }
-    HRESULT WINAPI GetCurrentPadding(UINT32 *frames) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetCurrentPadding(UINT32 *frames) override
     {
-        ScopedLock l(lock_);
+        StandInGuard l(lock_);
         advance();
         *frames = (UINT32)held_;
         return S_OK;
     }
-    HRESULT WINAPI Start() override
+    HRESULT WINAPI __attribute__((no_stack_protector)) Start() override
     {
-        ScopedLock l(lock_);
-        if (!running_) { running_ = true; base_ = tt_monotonic_100ns(); done_ = 0; }
+        StandInGuard l(lock_);
+        if (!running_) { running_ = true; base_ = tt_kuser_unbiased_time(); done_ = 0; }
         return S_OK;
     }
-    HRESULT WINAPI Stop() override { ScopedLock l(lock_); advance(); running_ = false; return S_OK; }
-    HRESULT WINAPI Reset() override { ScopedLock l(lock_); held_ = 0; return S_OK; }
-    HRESULT WINAPI GetBuffer(UINT32 frames, BYTE **data) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) Stop() override { StandInGuard l(lock_); advance(); running_ = false; return S_OK; }
+    HRESULT WINAPI __attribute__((no_stack_protector)) Reset() override { StandInGuard l(lock_); held_ = 0; return S_OK; }
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetBuffer(UINT32 frames, BYTE **data) override
     {
-        ScopedLock l(lock_);
+        StandInGuard l(lock_);
         advance();
         bool fits = frames <= size_ - held_;
         *data = fits ? mem_ : nullptr;
         return fits ? S_OK : (HRESULT)0x88890006 /* AUDCLNT_E_BUFFER_TOO_LARGE */;
     }
-    HRESULT WINAPI ReleaseBuffer(UINT32 frames, DWORD) override { ScopedLock l(lock_); held_ += frames; return S_OK; }
-    HRESULT WINAPI GetNextPacketSize(UINT32 *frames) override   /* 10 ms each, as the engine */
+    HRESULT WINAPI __attribute__((no_stack_protector)) ReleaseBuffer(UINT32 frames, DWORD) override { StandInGuard l(lock_); held_ += frames; return S_OK; }
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetNextPacketSize(UINT32 *frames) override   /* 10 ms each, as the engine */
     {
-        ScopedLock l(lock_);
+        StandInGuard l(lock_);
         advance();
         UINT32 packet = std::min(rate_ / 100, size_);
         *frames = held_ >= packet ? packet : 0;
         return S_OK;
     }
-    HRESULT WINAPI GetBuffer(BYTE **data, UINT32 *frames, DWORD *flags, UINT64 *, UINT64 *) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetBuffer(BYTE **data, UINT32 *frames, DWORD *flags, UINT64 *, UINT64 *) override
     {
         GetNextPacketSize(frames);
         *data = mem_;
         *flags = 2 /* AUDCLNT_BUFFERFLAGS_SILENT */;
         return *frames ? S_OK : (HRESULT)0x08890001 /* AUDCLNT_S_BUFFER_EMPTY */;
     }
-    HRESULT WINAPI ReleaseBuffer(UINT32 frames) override { ScopedLock l(lock_); held_ -= frames; return S_OK; }
+    HRESULT WINAPI __attribute__((no_stack_protector)) ReleaseBuffer(UINT32 frames) override { StandInGuard l(lock_); held_ -= frames; return S_OK; }
     /* not used by the owners of a stream once it is open */
     HRESULT WINAPI Initialize(int, DWORD, REFERENCE_TIME, REFERENCE_TIME, const tt_wasapi::WAVEFORMATEX *, const GUID *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetStreamLatency(REFERENCE_TIME *) override { return E_NOTIMPL; }

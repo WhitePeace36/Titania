@@ -21056,3 +21056,13 @@ src/kernel32_heap.cpp                 ^test_p3_heap_crt_sec_w3u_1440\b
 src/msvcrt.cpp                        ^test_p3_heap_crt_sec_w3u_1440\b
 src/win32u_ext.cpp                    ^test_p3_heap_crt_sec_w3u_1440\b
 tests/test_p3_heap_crt_sec_w3u_1440.c ^test_p3_heap_crt_sec_w3u_1440\b
+
+# test_h33_p1_dom_inet_dsh_1440: Bug Hunt 33 P1 Wave C (mshtml_dom, wininet, dshow_classes, rstrtmgr, mf_ext, dsound_ds, audio_keep)
+src/mshtml_dom.cpp                    ^test_h33_p1_dom_inet_dsh_1440\b
+src/wininet.cpp                       ^test_h33_p1_dom_inet_dsh_1440\b
+src/dshow_classes.cpp                 ^test_h33_p1_dom_inet_dsh_1440\b
+src/rstrtmgr.cpp                      ^test_h33_p1_dom_inet_dsh_1440\b
+src/mf_ext.cpp                        ^test_h33_p1_dom_inet_dsh_1440\b
+src/dsound_ds.cpp                     ^test_h33_p1_dom_inet_dsh_1440\b
+src/util/audio_keep.h                 ^test_h33_p1_dom_inet_dsh_1440\b
+tests/test_h33_p1_dom_inet_dsh_1440.c ^test_h33_p1_dom_inet_dsh_1440\b

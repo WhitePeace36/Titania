@@ -2,6 +2,7 @@
 #include "dsound_internal.h"
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <new>
@@ -48,32 +49,80 @@ template <class F> HRESULT Buffer3D::set(DWORD apply, F f)
     else b->dirty3d = true;
     return DS_OK_;
 }
-HRESULT WINAPI Buffer3D::GetAllParameters(DS3DBUFFER *p)
+static inline __attribute__((always_inline)) bool poke_f32(float *p, float v)
 {
-    if (!p || !tt_mem_writable(p, sizeof(*p)) || p->dwSize != sizeof(DS3DBUFFER)) return DSERR_INVALIDPARAM;
+    uint32_t u;
+    memcpy(&u, &v, sizeof u);
+    return tt_poke((uint32_t *)p, u);
+}
+HRESULT WINAPI TT_NOSP Buffer3D::GetAllParameters(DS3DBUFFER *p)
+{
+    uint32_t sz = 0;
+    if (!p || !tt_peek_u32(&p->dwSize, &sz) || sz != sizeof(DS3DBUFFER)) return DSERR_INVALIDPARAM;
     DS3DBUFFER v;
     { DsGuard l(o_->dev->lock); v = o_->pend3d; }
     v.dwSize = sizeof v;
-    *p = v;
-    return DS_OK_;
+    return tt_poke_copy(p, &v, sizeof v) ? DS_OK_ : DSERR_INVALIDPARAM;
 }
-/* the outputs are the program's memory: written without the lock */
-#define GET3D(expr) do { DS3DBUFFER B; { DsGuard l(o_->dev->lock); B = o_->pend3d; } expr; } while (0)
-HRESULT WINAPI Buffer3D::GetConeAngles(DWORD *in, DWORD *out)
+/* the outputs are the program's memory: written without the lock via inline tt_poke/tt_poke_copy (0 XMM spills) */
+HRESULT WINAPI TT_NOSP Buffer3D::GetConeAngles(DWORD *in, DWORD *out)
 {
     if (!in && !out) return DSERR_INVALIDPARAM;
-    if ((in && !tt_mem_writable(in, sizeof(*in))) || (out && !tt_mem_writable(out, sizeof(*out)))) return DSERR_INVALIDPARAM;
-    GET3D(if (in) *in = B.dwInsideConeAngle; if (out) *out = B.dwOutsideConeAngle);
+    DWORD a, b;
+    { DsGuard l(o_->dev->lock); a = o_->pend3d.dwInsideConeAngle; b = o_->pend3d.dwOutsideConeAngle; }
+    if (in && !tt_poke(in, a)) return DSERR_INVALIDPARAM;
+    if (out && !tt_poke(out, b)) return DSERR_INVALIDPARAM;
     return DS_OK_;
 }
-HRESULT WINAPI Buffer3D::GetConeOrientation(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GET3D(*v = B.vConeOrientation); return DS_OK_; }
-HRESULT WINAPI Buffer3D::GetConeOutsideVolume(LONG *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GET3D(*v = B.lConeOutsideVolume); return DS_OK_; }
-HRESULT WINAPI Buffer3D::GetMaxDistance(float *d) { if (!d || !tt_mem_writable(d, sizeof(*d))) return DSERR_INVALIDPARAM; GET3D(*d = B.flMaxDistance); return DS_OK_; }
-HRESULT WINAPI Buffer3D::GetMinDistance(float *d) { if (!d || !tt_mem_writable(d, sizeof(*d))) return DSERR_INVALIDPARAM; GET3D(*d = B.flMinDistance); return DS_OK_; }
-HRESULT WINAPI Buffer3D::GetMode(DWORD *m) { if (!m || !tt_mem_writable(m, sizeof(*m))) return DSERR_INVALIDPARAM; GET3D(*m = B.dwMode); return DS_OK_; }
-HRESULT WINAPI Buffer3D::GetPosition(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GET3D(*v = B.vPosition); return DS_OK_; }
-HRESULT WINAPI Buffer3D::GetVelocity(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GET3D(*v = B.vVelocity); return DS_OK_; }
-#undef GET3D
+HRESULT WINAPI TT_NOSP Buffer3D::GetConeOrientation(D3DVECTOR *v)
+{
+    if (!v) return DSERR_INVALIDPARAM;
+    D3DVECTOR r;
+    { DsGuard l(o_->dev->lock); r = o_->pend3d.vConeOrientation; }
+    return tt_poke_copy(v, &r, sizeof r) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
+HRESULT WINAPI TT_NOSP Buffer3D::GetConeOutsideVolume(LONG *v)
+{
+    if (!v) return DSERR_INVALIDPARAM;
+    LONG r;
+    { DsGuard l(o_->dev->lock); r = o_->pend3d.lConeOutsideVolume; }
+    return tt_poke(v, r) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
+HRESULT WINAPI TT_NOSP Buffer3D::GetMaxDistance(float *d)
+{
+    if (!d) return DSERR_INVALIDPARAM;
+    float r;
+    { DsGuard l(o_->dev->lock); r = o_->pend3d.flMaxDistance; }
+    return poke_f32(d, r) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
+HRESULT WINAPI TT_NOSP Buffer3D::GetMinDistance(float *d)
+{
+    if (!d) return DSERR_INVALIDPARAM;
+    float r;
+    { DsGuard l(o_->dev->lock); r = o_->pend3d.flMinDistance; }
+    return poke_f32(d, r) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
+HRESULT WINAPI TT_NOSP Buffer3D::GetMode(DWORD *m)
+{
+    if (!m) return DSERR_INVALIDPARAM;
+    DWORD r;
+    { DsGuard l(o_->dev->lock); r = o_->pend3d.dwMode; }
+    return tt_poke(m, r) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
+HRESULT WINAPI TT_NOSP Buffer3D::GetPosition(D3DVECTOR *v)
+{
+    if (!v) return DSERR_INVALIDPARAM;
+    D3DVECTOR r;
+    { DsGuard l(o_->dev->lock); r = o_->pend3d.vPosition; }
+    return tt_poke_copy(v, &r, sizeof r) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
+HRESULT WINAPI TT_NOSP Buffer3D::GetVelocity(D3DVECTOR *v)
+{
+    if (!v) return DSERR_INVALIDPARAM;
+    D3DVECTOR r;
+    { DsGuard l(o_->dev->lock); r = o_->pend3d.vVelocity; }
+    return tt_poke_copy(v, &r, sizeof r) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
 static inline bool params3d_ok(const DS3DBUFFER &p)
 {
     return p.dwInsideConeAngle <= 360 && p.dwOutsideConeAngle <= 360 && p.dwInsideConeAngle <= p.dwOutsideConeAngle &&
@@ -144,25 +193,57 @@ template <class F> HRESULT Listener3D::set(DWORD apply, F f)
     } else d->lis.dirty = true;
     return DS_OK_;
 }
-#define GETL(expr) do { DS3DLISTENER L; { DsGuard l(o_->dev->lock); L = o_->dev->lis.pend; } expr; } while (0)
-HRESULT WINAPI Listener3D::GetAllParameters(DS3DLISTENER *p)
+HRESULT WINAPI TT_NOSP Listener3D::GetAllParameters(DS3DLISTENER *p)
 {
-    if (!p || !tt_mem_writable(p, sizeof(*p)) || p->dwSize != sizeof(DS3DLISTENER)) return DSERR_INVALIDPARAM;
-    GETL(L.dwSize = sizeof L; *p = L);
-    return DS_OK_;
+    uint32_t sz = 0;
+    if (!p || !tt_peek_u32(&p->dwSize, &sz) || sz != sizeof(DS3DLISTENER)) return DSERR_INVALIDPARAM;
+    DS3DLISTENER L;
+    { DsGuard l(o_->dev->lock); L = o_->dev->lis.pend; }
+    L.dwSize = sizeof L;
+    return tt_poke_copy(p, &L, sizeof L) ? DS_OK_ : DSERR_INVALIDPARAM;
 }
-HRESULT WINAPI Listener3D::GetDistanceFactor(float *f) { if (!f || !tt_mem_writable(f, sizeof(*f))) return DSERR_INVALIDPARAM; GETL(*f = L.flDistanceFactor); return DS_OK_; }
-HRESULT WINAPI Listener3D::GetDopplerFactor(float *f) { if (!f || !tt_mem_writable(f, sizeof(*f))) return DSERR_INVALIDPARAM; GETL(*f = L.flDopplerFactor); return DS_OK_; }
-HRESULT WINAPI Listener3D::GetOrientation(D3DVECTOR *front, D3DVECTOR *top)
+HRESULT WINAPI TT_NOSP Listener3D::GetDistanceFactor(float *f)
 {
-    if (!front || !top || !tt_mem_writable(front, sizeof(*front)) || !tt_mem_writable(top, sizeof(*top))) return DSERR_INVALIDPARAM;
-    GETL(*front = L.vOrientFront; *top = L.vOrientTop);
-    return DS_OK_;
+    if (!f) return DSERR_INVALIDPARAM;
+    float r;
+    { DsGuard l(o_->dev->lock); r = o_->dev->lis.pend.flDistanceFactor; }
+    return poke_f32(f, r) ? DS_OK_ : DSERR_INVALIDPARAM;
 }
-HRESULT WINAPI Listener3D::GetPosition(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GETL(*v = L.vPosition); return DS_OK_; }
-HRESULT WINAPI Listener3D::GetRolloffFactor(float *f) { if (!f || !tt_mem_writable(f, sizeof(*f))) return DSERR_INVALIDPARAM; GETL(*f = L.flRolloffFactor); return DS_OK_; }
-HRESULT WINAPI Listener3D::GetVelocity(D3DVECTOR *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return DSERR_INVALIDPARAM; GETL(*v = L.vVelocity); return DS_OK_; }
-#undef GETL
+HRESULT WINAPI TT_NOSP Listener3D::GetDopplerFactor(float *f)
+{
+    if (!f) return DSERR_INVALIDPARAM;
+    float r;
+    { DsGuard l(o_->dev->lock); r = o_->dev->lis.pend.flDopplerFactor; }
+    return poke_f32(f, r) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
+HRESULT WINAPI TT_NOSP Listener3D::GetOrientation(D3DVECTOR *front, D3DVECTOR *top)
+{
+    if (!front || !top) return DSERR_INVALIDPARAM;
+    D3DVECTOR f, t;
+    { DsGuard l(o_->dev->lock); f = o_->dev->lis.pend.vOrientFront; t = o_->dev->lis.pend.vOrientTop; }
+    return (tt_poke_copy(front, &f, sizeof f) && tt_poke_copy(top, &t, sizeof t)) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
+HRESULT WINAPI TT_NOSP Listener3D::GetPosition(D3DVECTOR *v)
+{
+    if (!v) return DSERR_INVALIDPARAM;
+    D3DVECTOR r;
+    { DsGuard l(o_->dev->lock); r = o_->dev->lis.pend.vPosition; }
+    return tt_poke_copy(v, &r, sizeof r) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
+HRESULT WINAPI TT_NOSP Listener3D::GetRolloffFactor(float *f)
+{
+    if (!f) return DSERR_INVALIDPARAM;
+    float r;
+    { DsGuard l(o_->dev->lock); r = o_->dev->lis.pend.flRolloffFactor; }
+    return poke_f32(f, r) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
+HRESULT WINAPI TT_NOSP Listener3D::GetVelocity(D3DVECTOR *v)
+{
+    if (!v) return DSERR_INVALIDPARAM;
+    D3DVECTOR r;
+    { DsGuard l(o_->dev->lock); r = o_->dev->lis.pend.vVelocity; }
+    return tt_poke_copy(v, &r, sizeof r) ? DS_OK_ : DSERR_INVALIDPARAM;
+}
 static inline bool orient_ok(const D3DVECTOR &f, const D3DVECTOR &t)
 {
     if (!vec_ok(f.x, f.y, f.z) || !vec_ok(t.x, t.y, t.z)) return false;
