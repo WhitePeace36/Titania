@@ -132,7 +132,7 @@ static inline bool mf_deque_can_push(const D &d) noexcept
     const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
     const size_t chunks = d.size() / per_chunk + 2u;
     size_t map_bytes = 0, need = 0;
-    if (!tt::checked_mul(chunks + 8u, 2u * sizeof(void *), &map_bytes) ||
+    if (!tt::checked_mul(chunks + 8u, 4u * sizeof(void *), &map_bytes) ||
         !tt::checked_add(chunk_bytes, map_bytes, &need))
         return false;
     return tt::try_alloc_probe(need);
@@ -1853,7 +1853,7 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
     if (st_obj) refs.hold(st_obj);
     ComRef<tt::IUnknown> old_key;
     IMFSample_ *smp = nullptr;
-    bool stale = false;
+    bool stale = false, resched = false;
     {
         tt::UnwindLock l(sink->lock_);
         if (st_obj && st_obj->gen != sink->timer_gen_) {
@@ -1869,12 +1869,16 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
                     sink->items_.pop_front();
                     sink->marker_done(m, S_OK);
                 }
-                if (!sink->items_.empty() && tt::try_vec_grow(sink->render_tids_, sink->render_tids_.size() + 1)) {
-                    smp = sink->items_.front().sample;
-                    sink->items_.pop_front();
-                    tt::NoStop ns;
-                    sink->render_tids_.push_back(pthread_self());
-                    render_u.held(sink);
+                if (!sink->items_.empty()) {
+                    if (tt::try_vec_grow(sink->render_tids_, sink->render_tids_.size() + 1)) {
+                        smp = sink->items_.front().sample;
+                        sink->items_.pop_front();
+                        tt::NoStop ns;
+                        sink->render_tids_.push_back(pthread_self());
+                        render_u.held(sink);
+                    } else {
+                        resched = true;
+                    }
                 }
             }
         }
@@ -1905,6 +1909,8 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
             }
         }
         render_u.pop();
+        sink->schedule_timer();
+    } else if (resched) {
         sink->schedule_timer();
     }
     return S_OK;

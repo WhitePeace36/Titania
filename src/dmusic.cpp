@@ -93,7 +93,7 @@ static inline bool dm_deque_can_push(const D &d) noexcept
     const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
     const size_t chunks = d.size() / per_chunk + 2u;
     size_t map_bytes = 0, need = 0;
-    if (!tt::checked_mul(chunks + 8u, 2u * sizeof(void *), &map_bytes) ||
+    if (!tt::checked_mul(chunks + 8u, 4u * sizeof(void *), &map_bytes) ||
         !tt::checked_add(chunk_bytes, map_bytes, &need))
         return false;
     return tt::try_alloc_probe(need);
@@ -3234,11 +3234,10 @@ public:
                 it->second.count++;
                 ret = it->second.obj;
             } else {
-                if (!dm_map_can_insert(downloaded_insts_)) return E_OUTOFMEMORY;
                 auto *di = new (std::nothrow) DirectMusicDownloadedInstObj();
                 if (!di) return E_OUTOFMEMORY;
                 ret = ComRef<DirectMusicDownloadedInstObj>::adopt(di);
-                if (!ret) return E_OUTOFMEMORY;
+                if (!ret || !dm_map_can_insert(downloaded_insts_)) return E_OUTOFMEMORY;
                 downloaded_insts_[pInst] = { ret, 1 };
             }
         }
@@ -8348,10 +8347,10 @@ class DirectMusicLoaderObj final : public DMComBase<DirectMusicLoaderObj, IDirec
             {
                 tt::ScopedLock l(mtx_);
                 auto it = search_dirs_.find(cls);
-                if (it != search_dirs_.end()) dir = it->second;
-                else {
-                    auto all = search_dirs_.find(GUID_DirectMusicAllTypes_);
-                    if (all != search_dirs_.end()) dir = all->second;
+                if (it == search_dirs_.end()) it = search_dirs_.find(GUID_DirectMusicAllTypes_);
+                if (it != search_dirs_.end()) {
+                    if (!tt::try_str_reserve(dir, it->second.size())) return E_OUTOFMEMORY;
+                    dir.assign(it->second);
                 }
             }
             if (!dir.empty()) {

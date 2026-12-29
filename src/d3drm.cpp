@@ -3717,8 +3717,13 @@ public:
             bool oom = false;
             {
                 tt::ScopedLock l(b->st_.mu);
-                if (!vs.try_copy_from(b->verts_)) oom = true;
-                else { lfs = b->loaded_faces_; mname = b->st_.name; }
+                if (!vs.try_copy_from(b->verts_) ||
+                    !try_copy_loaded_faces(lfs, b->loaded_faces_) ||
+                    !tt::try_str_reserve(mname, b->st_.name.size())) {
+                    oom = true;
+                } else {
+                    mname.assign(b->st_.name);
+                }
             }
             if (oom) return E_OUTOFMEMORY;
             std::string x = "xof 0302txt 0064\r\nMesh ";
@@ -7308,13 +7313,15 @@ public:
                 { tt::ScopedLock dl(d->st_.mu); dw = d->width_; dh = d->height_; }
                 if (dw > 0 && dh > 0 && ((uint64_t)x + w > dw || (uint64_t)y + h > dh)) return D3DRMERR_BADVALUE_;
             }
+            if (st_.ref.load(std::memory_order_acquire) > 0 && d && d != dev_obj_ &&
+                !tt::try_vec_grow(d->viewports_, d->viewports_.size() + 1))
+                return E_OUTOFMEMORY;
             if (dev_obj_) {
                 auto &v = dev_obj_->viewports_;
                 v.erase(std::remove(v.begin(), v.end(), this), v.end());
                 dev_obj_ = nullptr;
             }
             if (st_.ref.load(std::memory_order_acquire) > 0 && d) {
-                if (!tt::try_vec_grow(d->viewports_, d->viewports_.size() + 1)) return E_OUTOFMEMORY;
                 dev_obj_ = d;
                 d->viewports_.push_back(this);
                 attached_dev = true;
@@ -9109,12 +9116,18 @@ public:
                 for (auto *f : *v) if (f) f->release();
                 delete v;
             });
+            bool oom = false;
             {
                 tt::ScopedLock l(g_d3drm_lock);
-                for (auto *f : g_live_frames) {
-                    if (!f->parent_ && f->st_.try_addref()) roots->push_back(f);
+                if (!tt::try_vec_grow(*roots, g_live_frames.size())) {
+                    oom = true;
+                } else {
+                    for (auto *f : g_live_frames) {
+                        if (!f->parent_ && f->st_.try_addref()) roots->push_back(f);
+                    }
                 }
             }
+            if (oom) { roots_undo.end(); delete roots; return E_OUTOFMEMORY; }
             for (size_t i = 0; i < roots->size(); i++) {
                 D3DRMFrame *f = (*roots)[i];
                 f->move_impl(delta);
