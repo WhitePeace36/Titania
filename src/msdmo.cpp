@@ -20,6 +20,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/guid.h"
 #include "util/reg_list.h"
 #include "util/unwind_lock.h"
@@ -50,10 +51,9 @@ constexpr DWORD KEY_WRITE_ = 0x20006;
 constexpr DWORD KEY_DELETE_ = 0x10000;
 constexpr DWORD KEY_ENUMERATE_SUB_KEYS_ = 0x0008;
 constexpr LONG ERROR_SUCCESS_ = 0;
+constexpr LONG ERROR_NOT_ENOUGH_MEMORY_ = 8;
 constexpr LONG ERROR_MORE_DATA_ = 234;
 
-constexpr size_t MAX_BLOB_BYTES = 16u * 1024u * 1024u;
-constexpr size_t MAX_NAME_CHARS = 65536u;
 constexpr size_t DMO_GETNAME_CAP = 80u;
 
 struct DMO_MEDIA_TYPE_ {
@@ -78,8 +78,6 @@ struct DMO_PARTIAL_MEDIATYPE_ {
     GUID subtype;
 };
 static_assert(sizeof(DMO_PARTIAL_MEDIATYPE_) == 32, "DMO_PARTIAL_MEDIATYPE size mismatch");
-
-constexpr size_t MAX_DMO_TYPES = MAX_BLOB_BYTES / sizeof(DMO_PARTIAL_MEDIATYPE_);
 
 } // namespace
 
@@ -176,11 +174,14 @@ static LONG read_reg_blob(HANDLE key, LPCWSTR value_name, DWORD *out_type, std::
     if (err != ERROR_SUCCESS_ && err != ERROR_MORE_DATA_) return err;
 
     for (int attempt = 0; attempt < 4; attempt++) {
-        if (sz > MAX_BLOB_BYTES) return ERROR_MORE_DATA_;
         if (sz == 0) {
             out.clear();
             if (out_type) *out_type = type;
             return ERROR_SUCCESS_;
+        }
+        if (!tt::try_vec_grow(out, sz)) {
+            out.clear();
+            return ERROR_NOT_ENOUGH_MEMORY_;
         }
         out.resize(sz);
         DWORD cap = sz;
@@ -211,7 +212,7 @@ static bool read_reg_default_string(HANDLE key, std::u16string &out_str)
 
     size_t nchars = buf.size() / sizeof(WCHAR);
     if (nchars == 0) return false;
-    out_str.resize(nchars);
+    if (!tt::try_str_reset_resize(out_str, nchars)) return false;
     memcpy(out_str.data(), buf.data(), nchars * sizeof(WCHAR));
     while (!out_str.empty() && out_str.back() == 0) out_str.pop_back();
     return true;
@@ -226,6 +227,7 @@ static bool read_reg_types(HANDLE key, LPCWSTR value_name, std::vector<DMO_PARTI
     if (err != ERROR_SUCCESS_ || type != REG_BINARY_) return false;
     size_t count = buf.size() / sizeof(DMO_PARTIAL_MEDIATYPE_);
     if (count > 0) {
+        if (!tt::try_vec_grow(out, count)) return false;
         out.resize(count);
         memcpy(out.data(), buf.data(), count * sizeof(DMO_PARTIAL_MEDIATYPE_));
     }
@@ -513,15 +515,22 @@ static WINAPI HRESULT tt_DMORegister(
     /* Win11 26100: GUID_NULL checked first -> E_INVALIDARG (S140-RP-08); NULL szName with valid GUIDs -> E_FAIL (S147-RP-23). */
     if (!szName) return E_FAIL;
     if ((cInTypes > 0 && !pInTypes) || (cOutTypes > 0 && !pOutTypes)) return E_INVALIDARG;
-    if (cInTypes > MAX_DMO_TYPES || cOutTypes > MAX_DMO_TYPES) return E_INVALIDARG;
-    if (cInTypes > 0 && !tt_probe_read_array(pInTypes, cInTypes, sizeof(DMO_PARTIAL_MEDIATYPE_))) return E_POINTER;
-    if (cOutTypes > 0 && !tt_probe_read_array(pOutTypes, cOutTypes, sizeof(DMO_PARTIAL_MEDIATYPE_))) return E_POINTER;
+    size_t in_cb = 0, out_cb = 0;
+    if (!tt::checked_mul((size_t)cInTypes, sizeof(DMO_PARTIAL_MEDIATYPE_), &in_cb) || in_cb > UINT32_MAX ||
+        !tt::checked_mul((size_t)cOutTypes, sizeof(DMO_PARTIAL_MEDIATYPE_), &out_cb) || out_cb > UINT32_MAX)
+        return E_INVALIDARG;
+    if (cInTypes > 0 && !tt_mem_readable(pInTypes, in_cb)) return E_POINTER;
+    if (cOutTypes > 0 && !tt_mem_readable(pOutTypes, out_cb)) return E_POINTER;
 
-    size_t name_len = 0;
-    if (!tt_safe_strnlen(szName, sizeof(WCHAR), MAX_NAME_CHARS, &name_len)) return E_POINTER;
-    if (name_len >= MAX_NAME_CHARS) return E_INVALIDARG;
-    std::u16string name_snap(reinterpret_cast<const char16_t *>(szName), name_len);
-    DWORD name_bytes = (DWORD)((name_len + 1) * sizeof(WCHAR));
+    std::u16string name_snap;
+    bool name_oom = false;
+    if (!tt_peek_guest_wstr(szName, name_snap, false, &name_oom))
+        return name_oom ? E_OUTOFMEMORY : E_POINTER;
+    size_t name_chars_nul = 0, name_cb = 0;
+    if (!tt::checked_add(name_snap.size(), (size_t)1, &name_chars_nul) ||
+        !tt::checked_mul(name_chars_nul, sizeof(WCHAR), &name_cb) || name_cb > UINT32_MAX)
+        return E_OUTOFMEMORY;
+    DWORD name_bytes = (DWORD)name_cb;
 
     if (!ensure_reg_api()) return E_FAIL;
 

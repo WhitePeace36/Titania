@@ -20,7 +20,9 @@
  *    LsPointXYFromPointUV, LsPointUV2FromPointUV1)
  */
 #include "titania.h"
+#include "util/guest_probe.h"
 #include "util/muldiv64.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <limits>
 #include <new>
@@ -1702,11 +1704,14 @@ static WINAPI LSERR tt_LsdnSubmitSublines(void *plsc, void *plsdn, DWORD cSublin
     (void)fUseForJustification; (void)fUseForCompression; (void)fUseForDisplay;
     (void)fUseForDecimalTab; (void)fUseForTrailingArea;
     size_t cb = 0;
-    if (cSublines > 4096u) return lserrInvalidParameter;
     if (cSublines && (!rgplssubl || !tt::checked_mul((size_t)cSublines, sizeof(void *), &cb) || !tt_mem_readable(rgplssubl, cb)))
         return lserrInvalidParameter;
     std::vector<void *> tmp;
-    if (cSublines) tmp.assign(rgplssubl, rgplssubl + cSublines);
+    if (cSublines) {
+        if (!tt::try_vec_grow(tmp, cSublines)) return lserrOutOfMemory;
+        tmp.resize(cSublines);
+        if (!tt_probe_peek_copy(tmp.data(), rgplssubl, cb)) return lserrInvalidParameter;
+    }
 
     tt::ScopedLock lk(g_msls_lock);
     LsContext *ctx = valid_ctx_locked(plsc);
@@ -1717,8 +1722,12 @@ static WINAPI LSERR tt_LsdnSubmitSublines(void *plsc, void *plsdn, DWORD cSublin
         LsSubline *s = valid_subline_locked(sp);
         if (!s) return lserrInvalidSubline;
         if (s->ctx != ctx) return lserrInvalidSublineContext;
-        d->child_sublines.push_back(s);
     }
+    size_t want = 0;
+    if (!tt::checked_add(d->child_sublines.size(), tmp.size(), &want) || !tt::try_vec_grow(d->child_sublines, want))
+        return lserrOutOfMemory;
+    for (void *sp : tmp)
+        d->child_sublines.push_back(valid_subline_locked(sp));
     return lserrNone;
 }
 

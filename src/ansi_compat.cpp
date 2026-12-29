@@ -13,7 +13,9 @@
 #include "util/k32_alloc.h"
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
+#include "util/fd_io.h"
 #include "util/open_eintr.h"
+#include "util/str_conv.h"
 #include "util/unwind_undo.h"
 #include "user.h"
 #include "lnk.h"
@@ -259,18 +261,30 @@ static BOOL gray_string(HDC dc, HBRUSH br, graystr_cb fn, LPARAM data, int n, in
     if (wide) {
         const WCHAR *s = (const WCHAR *)data;
         size_t len = 0;
-        if (n > 0) { if (!tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) return unreadable(); len = (size_t)n; }
-        else if (!tt_safe_wcsnlen(s, 0x100000u, &len)) return unreadable();
-        else if (len >= 0x100000u) return FALSE;
-        w.assign((const char16_t *)s, len);
+        if (n > 0) {
+            size_t cb = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &cb) || !tt_mem_readable(s, cb)) return unreadable();
+            len = (size_t)n;
+        } else if (!tt_safe_wcsnlen(s, (size_t)INT_MAX, &len)) return unreadable();
+        else if (len >= (size_t)INT_MAX) return FALSE;
+        if (len) {
+            if (!tt::try_str_reset_resize(w, len)) return FALSE;
+            if (!tt_probe_peek_copy(&w[0], s, len * sizeof(WCHAR))) return unreadable();
+        }
     } else {
         const char *s = (const char *)data;
         size_t len = 0;
         if (n > 0) { if (!tt_mem_readable(s, (size_t)n)) return unreadable(); len = (size_t)n; }
-        else if (!tt_safe_strnlen(s, 1, 0x100000u, &len)) return n ? unreadable() : FALSE;   /* length 0 is lstrlenA's: 0 for a bad pointer (own-tests run5, wave_890) */
-        else if (len >= 0x100000u) return FALSE;
-        tt::A16 u(s, (int)len); w = (const char16_t *)u.c_str();
+        else if (!tt_safe_strnlen(s, 1, (size_t)INT_MAX, &len)) return n ? unreadable() : FALSE;   /* length 0 is lstrlenA's: 0 for a bad pointer (own-tests run5, wave_890) */
+        else if (len >= (size_t)INT_MAX) return FALSE;
+        if (len) {
+            std::string a;
+            if (!tt::try_str_reset_resize(a, len)) return FALSE;
+            if (!tt_probe_peek_copy(&a[0], s, len)) return unreadable();
+            if (!tt_acp_to_u16(a, w)) return FALSE;
+        }
     }
+    if (w.size() > (size_t)INT_MAX) return FALSE;
     color_text(dc, x, y, (LPCWSTR)w.c_str(), (int)w.size(), syscolor(COLOR_GRAYTEXT_), false, cx, cy);
     return TRUE;
 }
@@ -687,17 +701,7 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
                  (int)getpid(), (unsigned long long)__atomic_fetch_add(&tmp_seq, 1, __ATOMIC_RELAXED));
         int fd = tt_openat_eintr(dfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) {
-            size_t off = 0;
-            bool ok = true;
-            while (off < blob.size()) {
-                ssize_t wr = write(fd, blob.data() + off, blob.size() - off);
-                if (wr < 0) {
-                    if (errno == EINTR) continue;
-                    ok = false;
-                    break;
-                }
-                off += (size_t)wr;
-            }
+            bool ok = tt_write_all_fd(fd, blob.data(), blob.size());
             if (close(fd) != 0) ok = false;
             if (ok) {
                 pthread_mutex_lock(&recent_docs_lock);

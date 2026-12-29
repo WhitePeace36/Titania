@@ -13,6 +13,7 @@
 #include "util/guest_probe.h"
 #include "util/file_url.h"
 #include "util/read_once.h"
+#include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/url_pct.h"
@@ -934,18 +935,45 @@ struct DbHooks {
     std::vector<std::unique_ptr<RtreeGeomCtx>> rtree_geoms;
 };
 
-pthread_mutex_t g_hooks_mutex = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<sqlite3 *, SqRef<DbHooks>> g_db_hooks;
+struct alignas(64) HookShard {
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    std::unordered_map<sqlite3 *, SqRef<DbHooks>> map;
+};
+constexpr size_t kHookShards = 64;
+HookShard g_hook_shards[kHookShards];
+std::atomic<size_t> g_hooks_count{0};
+
+static inline HookShard &hook_shard(sqlite3 *db)
+{
+    uintptr_t x = (uintptr_t)db;
+    return g_hook_shards[((x >> 4) ^ (x >> 11)) & (kHookShards - 1)];
+}
+
+template <class Cb>
+static inline void load_db_hook(sqlite3 *db, Cb DbHooks::*cb_m, void *DbHooks::*arg_m, Cb &cb, void *&arg)
+{
+    if (g_hooks_count.load(std::memory_order_acquire) == 0) return;
+    HookShard &sh = hook_shard(db);
+    tt::ScopedRdLock lk(sh.lock);
+    auto it = sh.map.find(db);
+    if (it != sh.map.end()) {
+        cb = it->second.get()->*cb_m;
+        arg = it->second.get()->*arg_m;
+    }
+}
 
 static void erase_db_hooks(sqlite3 *db)
 {
+    if (g_hooks_count.load(std::memory_order_acquire) == 0) return;
+    HookShard &sh = hook_shard(db);
     SqRef<DbHooks> doomed;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
+        tt::ScopedWrLock lk(sh.lock);
+        auto it = sh.map.find(db);
+        if (it != sh.map.end()) {
             doomed = std::move(it->second);
-            g_db_hooks.erase(it);
+            sh.map.erase(it);
+            g_hooks_count.fetch_sub(1, std::memory_order_release);
         }
     }
 }
@@ -962,12 +990,19 @@ static int sysv_zombie_dummy_coll(void *, int, const void *, int, const void *)
 
 static SqRef<DbHooks> get_or_create_db_hooks(sqlite3 *db)
 {
-    tt::ScopedLock lk(g_hooks_mutex);
-    auto it = g_db_hooks.find(db);
-    if (it != g_db_hooks.end()) return it->second;
+    HookShard &sh = hook_shard(db);
+    {
+        tt::ScopedRdLock lk(sh.lock);
+        auto it = sh.map.find(db);
+        if (it != sh.map.end()) return it->second;
+    }
+    tt::ScopedWrLock lk(sh.lock);
+    auto it = sh.map.find(db);
+    if (it != sh.map.end()) return it->second;
     SqRef<DbHooks> h(new (std::nothrow) DbHooks());
     if (!h) return nullptr;
-    g_db_hooks[db] = h;
+    sh.map[db] = h;
+    g_hooks_count.fetch_add(1, std::memory_order_release);
     return h;
 }
 
@@ -976,14 +1011,7 @@ static int sysv_busy_tramp(void *p, int count)
     sqlite3 *db = static_cast<sqlite3 *>(p);
     GuestBusyCb cb = nullptr;
     void *arg = nullptr;
-    {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
-            cb = it->second->busy_cb;
-            arg = it->second->busy_arg;
-        }
-    }
+    load_db_hook(db, &DbHooks::busy_cb, &DbHooks::busy_arg, cb, arg);
     if (!cb) return 0;
     tt::AppCall app;
     return cb(arg, count);
@@ -994,14 +1022,7 @@ static int sysv_auth_tramp(void *p, int action, const char *a, const char *b, co
     sqlite3 *db = static_cast<sqlite3 *>(p);
     GuestAuthCb cb = nullptr;
     void *arg = nullptr;
-    {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
-            cb = it->second->auth_cb;
-            arg = it->second->auth_arg;
-        }
-    }
+    load_db_hook(db, &DbHooks::auth_cb, &DbHooks::auth_arg, cb, arg);
     if (!cb) return 0;
     tt::AppCall app;
     return cb(arg, action, a, b, c, d);
@@ -1012,14 +1033,7 @@ static void sysv_trace_tramp(void *p, const char *sql)
     sqlite3 *db = static_cast<sqlite3 *>(p);
     GuestTraceCb cb = nullptr;
     void *arg = nullptr;
-    {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
-            cb = it->second->trace_cb;
-            arg = it->second->trace_arg;
-        }
-    }
+    load_db_hook(db, &DbHooks::trace_cb, &DbHooks::trace_arg, cb, arg);
     if (cb) { tt::AppCall app; cb(arg, sql); }
 }
 
@@ -1028,14 +1042,7 @@ static int sysv_trace_v2_tramp(unsigned mask, void *p, void *x, void *y)
     sqlite3 *db = static_cast<sqlite3 *>(p);
     GuestTraceV2Cb cb = nullptr;
     void *arg = nullptr;
-    {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
-            cb = it->second->trace_v2_cb;
-            arg = it->second->trace_v2_arg;
-        }
-    }
+    load_db_hook(db, &DbHooks::trace_v2_cb, &DbHooks::trace_v2_arg, cb, arg);
     if (!cb) return 0;
     tt::AppCall app;
     return cb(mask, arg, x, y);
@@ -1046,14 +1053,7 @@ static void sysv_profile_tramp(void *p, const char *sql, sqlite3_uint64 ns)
     sqlite3 *db = static_cast<sqlite3 *>(p);
     GuestProfileCb cb = nullptr;
     void *arg = nullptr;
-    {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
-            cb = it->second->profile_cb;
-            arg = it->second->profile_arg;
-        }
-    }
+    load_db_hook(db, &DbHooks::profile_cb, &DbHooks::profile_arg, cb, arg);
     if (cb) { tt::AppCall app; cb(arg, sql, ns); }
 }
 
@@ -1062,14 +1062,7 @@ static int sysv_commit_tramp(void *p)
     sqlite3 *db = static_cast<sqlite3 *>(p);
     GuestCommitCb cb = nullptr;
     void *arg = nullptr;
-    {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
-            cb = it->second->commit_cb;
-            arg = it->second->commit_arg;
-        }
-    }
+    load_db_hook(db, &DbHooks::commit_cb, &DbHooks::commit_arg, cb, arg);
     if (!cb) return 0;
     tt::AppCall app;
     return cb(arg);
@@ -1080,14 +1073,7 @@ static void sysv_rollback_tramp(void *p)
     sqlite3 *db = static_cast<sqlite3 *>(p);
     GuestRollbackCb cb = nullptr;
     void *arg = nullptr;
-    {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
-            cb = it->second->rollback_cb;
-            arg = it->second->rollback_arg;
-        }
-    }
+    load_db_hook(db, &DbHooks::rollback_cb, &DbHooks::rollback_arg, cb, arg);
     if (cb) { tt::AppCall app; cb(arg); }
 }
 
@@ -1096,14 +1082,7 @@ static void sysv_update_tramp(void *p, int op, const char *dbname, const char *t
     sqlite3 *db = static_cast<sqlite3 *>(p);
     GuestUpdateCb cb = nullptr;
     void *arg = nullptr;
-    {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
-            cb = it->second->update_cb;
-            arg = it->second->update_arg;
-        }
-    }
+    load_db_hook(db, &DbHooks::update_cb, &DbHooks::update_arg, cb, arg);
     if (cb) { tt::AppCall app; cb(arg, op, dbname, tbl, rowid); }
 }
 
@@ -1112,14 +1091,7 @@ static int sysv_progress_tramp(void *p)
     sqlite3 *db = static_cast<sqlite3 *>(p);
     GuestProgressCb cb = nullptr;
     void *arg = nullptr;
-    {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
-            cb = it->second->progress_cb;
-            arg = it->second->progress_arg;
-        }
-    }
+    load_db_hook(db, &DbHooks::progress_cb, &DbHooks::progress_arg, cb, arg);
     if (!cb) return 0;
     tt::AppCall app;
     return cb(arg);
@@ -1130,14 +1102,7 @@ static int sysv_wal_tramp(void *p, sqlite3 *db, const char *dbname, int pages)
     (void)p;
     GuestWalCb cb = nullptr;
     void *arg = nullptr;
-    {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
-            cb = it->second->wal_cb;
-            arg = it->second->wal_arg;
-        }
-    }
+    load_db_hook(db, &DbHooks::wal_cb, &DbHooks::wal_arg, cb, arg);
     if (!cb) return SQLITE_OK_;
     tt::AppCall app;
     return cb(arg, db, dbname, pages);
@@ -1148,14 +1113,7 @@ static void sysv_coll_needed_tramp(void *p, sqlite3 *db, int enc, const char *na
     (void)p;
     GuestCollNeededCb cb = nullptr;
     void *arg = nullptr;
-    {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
-            cb = it->second->coll_needed_cb;
-            arg = it->second->coll_needed_arg;
-        }
-    }
+    load_db_hook(db, &DbHooks::coll_needed_cb, &DbHooks::coll_needed_arg, cb, arg);
     if (cb) { tt::AppCall app; cb(arg, db, enc, name); }
 }
 
@@ -1164,14 +1122,7 @@ static void sysv_coll_needed16_tramp(void *p, sqlite3 *db, int enc, const void *
     (void)p;
     GuestCollNeeded16Cb cb = nullptr;
     void *arg = nullptr;
-    {
-        tt::ScopedLock lk(g_hooks_mutex);
-        auto it = g_db_hooks.find(db);
-        if (it != g_db_hooks.end()) {
-            cb = it->second->coll_needed16_cb;
-            arg = it->second->coll_needed16_arg;
-        }
-    }
+    load_db_hook(db, &DbHooks::coll_needed16_cb, &DbHooks::coll_needed16_arg, cb, arg);
     if (cb) { tt::AppCall app; cb(arg, db, enc, name); }
 }
 
@@ -2357,7 +2308,7 @@ static WINAPI int tt_sqlite3_busy_handler(sqlite3 *db, GuestBusyCb cb, void *arg
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         hk->busy_cb = cb;
         hk->busy_arg = arg;
     }
@@ -2439,13 +2390,14 @@ static WINAPI int tt_sqlite3_close_v2(sqlite3 *db)
      * deferred until the final zombie statement/blob/backup is finalized/closed). */
     bool sentinel_ok = false;
     bool has_hooks = false;
-    if (db) {
+    if (db && g_hooks_count.load(std::memory_order_acquire) != 0) {
+        HookShard &sh = hook_shard(db);
         SqRef<DbHooks> hk;
         bool need_attach = false;
         {
-            tt::ScopedLock lk(g_hooks_mutex);
-            auto it = g_db_hooks.find(db);
-            if (it != g_db_hooks.end()) {
+            tt::ScopedWrLock lk(sh.lock);
+            auto it = sh.map.find(db);
+            if (it != sh.map.end()) {
                 has_hooks = true;
                 hk = it->second;
                 if (!hk->zombie_sentinel_attached) {
@@ -2461,7 +2413,7 @@ static WINAPI int tt_sqlite3_close_v2(sqlite3 *db)
                                        sysv_zombie_dummy_coll, sysv_db_hooks_cleanup) == SQLITE_OK_) {
                 sentinel_ok = true;
             } else {
-                tt::ScopedLock lk(g_hooks_mutex);
+                tt::ScopedWrLock lk(sh.lock);
                 hk->zombie_sentinel_attached = false;
             }
         }
@@ -2486,7 +2438,7 @@ static WINAPI int tt_sqlite3_collation_needed(sqlite3 *db, void *arg, GuestCollN
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         hk->coll_needed_cb = cb;
         hk->coll_needed_arg = arg;
     }
@@ -2500,7 +2452,7 @@ static WINAPI int tt_sqlite3_collation_needed16(sqlite3 *db, void *arg, GuestCol
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         hk->coll_needed16_cb = cb;
         hk->coll_needed16_arg = arg;
     }
@@ -2537,7 +2489,7 @@ static WINAPI void *tt_sqlite3_commit_hook(sqlite3 *db, GuestCommitCb cb, void *
     if (!hk) return nullptr;
     void *prev = nullptr;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         prev = hk->commit_arg;
         hk->commit_cb = cb;
         hk->commit_arg = arg;
@@ -3323,7 +3275,7 @@ static WINAPI void *tt_sqlite3_profile(sqlite3 *db, GuestProfileCb cb, void *arg
     if (!hk) return nullptr;
     void *prev = nullptr;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         prev = hk->profile_arg;
         hk->profile_cb = cb;
         hk->profile_arg = arg;
@@ -3339,7 +3291,7 @@ static WINAPI void tt_sqlite3_progress_handler(sqlite3 *db, int nOps, GuestProgr
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         hk->progress_cb = cb;
         hk->progress_arg = arg;
     }
@@ -3548,7 +3500,7 @@ static WINAPI void *tt_sqlite3_rollback_hook(sqlite3 *db, GuestRollbackCb cb, vo
     if (!hk) return nullptr;
     void *prev = nullptr;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         prev = hk->rollback_arg;
         hk->rollback_cb = cb;
         hk->rollback_arg = arg;
@@ -3569,7 +3521,7 @@ static WINAPI int tt_sqlite3_rtree_geometry_callback(sqlite3 *db, const char *zG
     RtreeGeomCtx *raw = rc.get();
     int r = h->rtree_geometry_callback(db, zGeom, sysv_rtree_geom_tramp, raw);
     if (r == SQLITE_OK_) {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         hk->rtree_geoms.push_back(std::move(rc));
     }
     return r;
@@ -3605,7 +3557,7 @@ static WINAPI int tt_sqlite3_set_authorizer(sqlite3 *db, GuestAuthCb cb, void *a
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         hk->auth_cb = cb;
         hk->auth_arg = arg;
     }
@@ -3887,7 +3839,7 @@ static WINAPI void *tt_sqlite3_trace(sqlite3 *db, GuestTraceCb cb, void *arg)
     if (!hk) return nullptr;
     void *prev = nullptr;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         prev = hk->trace_arg;
         hk->trace_cb = cb;
         hk->trace_arg = arg;
@@ -3903,7 +3855,7 @@ static WINAPI int tt_sqlite3_trace_v2(sqlite3 *db, unsigned uMask, GuestTraceV2C
     auto hk = get_or_create_db_hooks(db);
     if (!hk) return SQLITE_NOMEM_;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         hk->trace_v2_cb = cb;
         hk->trace_v2_arg = pCtx;
     }
@@ -3930,7 +3882,7 @@ static WINAPI void *tt_sqlite3_update_hook(sqlite3 *db, GuestUpdateCb cb, void *
     if (!hk) return nullptr;
     void *prev = nullptr;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         prev = hk->update_arg;
         hk->update_cb = cb;
         hk->update_arg = arg;
@@ -4137,7 +4089,7 @@ static WINAPI void *tt_sqlite3_wal_hook(sqlite3 *db, GuestWalCb cb, void *arg)
     if (!hk) return nullptr;
     void *prev = nullptr;
     {
-        tt::ScopedLock lk(g_hooks_mutex);
+        tt::ScopedWrLock lk(hook_shard(db).lock);
         prev = hk->wal_arg;
         hk->wal_cb = cb;
         hk->wal_arg = arg;

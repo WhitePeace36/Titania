@@ -51,9 +51,6 @@ constexpr DWORD PVK_NO_ENCRYPT_           = 0u;
 constexpr DWORD PVK_RC4_PASSWORD_ENCRYPT_ = 1u;
 constexpr DWORD PVK_SALT_LEN_             = 16u;
 constexpr size_t PVK_HDR_SIZE_            = 24u;
-constexpr size_t MAX_PVK_BYTES_           = 2u * 1024u * 1024u;
-constexpr size_t MAX_PVK_SALT_            = 1024u;
-constexpr size_t MAX_STR_PROBE_           = 4096u;
 
 constexpr DWORD PRIVATEKEYBLOB_           = 7u;
 constexpr DWORD CUR_BLOB_VERSION_         = 2u;
@@ -236,7 +233,9 @@ bool read_safe_wstr(const WCHAR *ws, std::vector<WCHAR> &out)
     out.clear();
     if (!ws) return true;
     std::u16string tmp;
-    if (!tt_read_guest_wstr(ws, tmp, MAX_STR_PROBE_)) return false;
+    if (!tt_peek_guest_wstr(ws, tmp, false)) return false;
+    size_t want = 0;
+    if (!tt::checked_add(tmp.size(), (size_t)1, &want) || !tt::try_vec_grow(out, want)) return false;
     out.assign(reinterpret_cast<const WCHAR *>(tmp.data()),
                reinterpret_cast<const WCHAR *>(tmp.data()) + tmp.size());
     out.push_back(0);
@@ -245,7 +244,7 @@ bool read_safe_wstr(const WCHAR *ws, std::vector<WCHAR> &out)
 
 bool read_safe_astr(const char *s, std::string &out)
 {
-    return tt_read_guest_astr(s, out, MAX_STR_PROBE_, true);
+    return tt_peek_guest_astr(s, out, true);
 }
 
 HRESULT hresult_from_err(DWORD err)
@@ -256,7 +255,7 @@ HRESULT hresult_from_err(DWORD err)
 }
 
 /* Safe file open + read via tt_win_to_unix + O_NOFOLLOW + EINTR */
-bool read_win_file_nofollow(const WCHAR *win_path, std::vector<uint8_t> &out, size_t max_bytes)
+bool read_win_file_nofollow(const WCHAR *win_path, std::vector<uint8_t> &out)
 {
     out.clear();
     if (!win_path) return false;
@@ -265,13 +264,13 @@ bool read_win_file_nofollow(const WCHAR *win_path, std::vector<uint8_t> &out, si
     std::string u8 = w2u(wcopy.data());
     char *unix_path = tt_win_to_unix(u8.c_str());
     if (!unix_path) return false;
-    bool ok = tt_read_regular_file(unix_path, out, max_bytes, true);
+    bool ok = tt_read_regular_file(unix_path, out, UINT32_MAX, true);
     free(unix_path);
     return ok;
 }
 
 /* Read bytes from a Windows HANDLE using ReadFile, wiping temporary stack chunks */
-bool read_win_handle(HANDLE hFile, std::vector<uint8_t> &out, size_t max_bytes)
+bool read_win_handle(HANDLE hFile, std::vector<uint8_t> &out)
 {
     out.clear();
     if (!hFile || hFile == (HANDLE)(intptr_t)-1) return false;
@@ -289,7 +288,8 @@ bool read_win_handle(HANDLE hFile, std::vector<uint8_t> &out, size_t max_bytes)
         }
         if (got == 0) break;
         size_t next_sz = 0;
-        if (!tt::checked_add(out.size(), (size_t)got, &next_sz) || next_sz > max_bytes) {
+        if (!tt::checked_add(out.size(), (size_t)got, &next_sz) || next_sz > UINT32_MAX ||
+            !tt::try_vec_grow(out, next_sz)) {
             explicit_bzero(chunk, sizeof chunk);
             if (!out.empty()) explicit_bzero(out.data(), out.size());
             out.clear();
@@ -352,13 +352,25 @@ bool pvk_rc4_crypt(const uint8_t key[16], const uint8_t *in, size_t len, uint8_t
     EVP_CIPHER *rc4 = cipher_fetch("RC4");
     if (!rc4) return false;
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    int outl1 = 0, outl2 = 0;
     bool ok = ctx &&
               EVP_EncryptInit_ex(ctx, rc4, nullptr, nullptr, nullptr) == 1 &&
               EVP_CIPHER_CTX_set_key_length(ctx, 16) == 1 &&
-              EVP_EncryptInit_ex(ctx, nullptr, nullptr, key, nullptr) == 1 &&
-              EVP_EncryptUpdate(ctx, out, &outl1, in, (int)len) == 1 &&
-              EVP_EncryptFinal_ex(ctx, out + outl1, &outl2) == 1;
+              EVP_EncryptInit_ex(ctx, nullptr, nullptr, key, nullptr) == 1;
+    size_t in_off = 0, out_off = 0;
+    while (ok && in_off < len) {
+        constexpr size_t kChunk = 0x40000000u; /* 1 GiB <= INT_MAX */
+        int step = (int)((len - in_off) > kChunk ? kChunk : (len - in_off));
+        int outl = 0;
+        ok = EVP_EncryptUpdate(ctx, out + out_off, &outl, in + in_off, step) == 1 && outl >= 0;
+        if (ok) {
+            in_off += (size_t)step;
+            out_off += (size_t)outl;
+        }
+    }
+    if (ok) {
+        int outl2 = 0;
+        ok = EVP_EncryptFinal_ex(ctx, out + out_off, &outl2) == 1;
+    }
     EVP_CIPHER_CTX_free(ctx);
     EVP_CIPHER_free(rc4);
     return ok;
@@ -392,12 +404,17 @@ bool pvk_build_memory(ULONG_PTR hCryptProv, DWORD dwKeySpec, const std::string &
     if (!getkey(hCryptProv, spec, &hKey)) return false;
 
     DWORD blob_len = 0;
-    if (!expkey(hKey, 0, PRIVATEKEYBLOB_, 0, nullptr, &blob_len) || blob_len < 20u || blob_len > MAX_PVK_BYTES_) {
+    if (!expkey(hKey, 0, PRIVATEKEYBLOB_, 0, nullptr, &blob_len) || blob_len < 20u) {
         dstkey(hKey);
         if (!tt_get_last_error()) tt_set_last_error(NTE_BAD_KEY_);
         return false;
     }
-    std::vector<uint8_t> blob(blob_len);
+    std::vector<uint8_t> blob;
+    if (!tt::try_vec_grow(blob, blob_len)) {
+        dstkey(hKey);
+        return fail(ERROR_OUTOFMEMORY_), false;
+    }
+    blob.resize(blob_len);
     if (!expkey(hKey, 0, PRIVATEKEYBLOB_, 0, blob.data(), &blob_len) || blob_len < 20u || blob_len > blob.size()) {
         explicit_bzero(blob.data(), blob.size());
         dstkey(hKey);
@@ -410,7 +427,12 @@ bool pvk_build_memory(ULONG_PTR hCryptProv, DWORD dwKeySpec, const std::string &
     uint8_t salt[PVK_SALT_LEN_] = {};
     DWORD enc_type = PVK_NO_ENCRYPT_;
     DWORD cb_salt = 0;
-    std::vector<uint8_t> body_out(blob.begin() + 8, blob.end());
+    std::vector<uint8_t> body_out;
+    if (!tt::try_vec_grow(body_out, blob.size() - 8u)) {
+        explicit_bzero(blob.data(), blob.size());
+        return fail(ERROR_OUTOFMEMORY_), false;
+    }
+    body_out.assign(blob.begin() + 8, blob.end());
 
     if (encrypt && !password.empty()) {
         if (RAND_bytes(salt, (int)PVK_SALT_LEN_) != 1) {
@@ -431,7 +453,14 @@ bool pvk_build_memory(ULONG_PTR hCryptProv, DWORD dwKeySpec, const std::string &
         cb_salt = PVK_SALT_LEN_;
     }
 
-    size_t total = PVK_HDR_SIZE_ + cb_salt + blob.size();
+    size_t total = 0;
+    if (!tt::checked_add<size_t>(PVK_HDR_SIZE_, cb_salt, &total) ||
+        !tt::checked_add(total, blob.size(), &total) ||
+        !tt::try_vec_grow(out, total)) {
+        explicit_bzero(blob.data(), blob.size());
+        explicit_bzero(body_out.data(), body_out.size());
+        return fail(ERROR_OUTOFMEMORY_), false;
+    }
     out.resize(total, 0);
     wr32_le(out.data() + 0,  PVK_MAGIC_);
     wr32_le(out.data() + 4,  0u);
@@ -452,7 +481,7 @@ bool pvk_load_memory(ULONG_PTR hCryptProv, const uint8_t *data, size_t len,
                      const std::string &password, DWORD *pdwKeySpec)
 {
     if (!hCryptProv || !capi_is_prov(hCryptProv)) return fail(NTE_BAD_UID_), false;
-    if (!data || len < PVK_HDR_SIZE_ || len > MAX_PVK_BYTES_) return fail(ERROR_INVALID_DATA), false;
+    if (!data || len < PVK_HDR_SIZE_) return fail(ERROR_INVALID_DATA), false;
 
     uint32_t magic    = rd32_le(data + 0);
     uint32_t reserved = rd32_le(data + 4);
@@ -461,8 +490,7 @@ bool pvk_load_memory(ULONG_PTR hCryptProv, const uint8_t *data, size_t len,
     uint32_t cbsalt   = rd32_le(data + 16);
     uint32_t cbpvk    = rd32_le(data + 20);
 
-    if (magic != PVK_MAGIC_ || reserved != 0 || cbsalt > MAX_PVK_SALT_ ||
-        cbpvk < 20u || cbpvk > MAX_PVK_BYTES_)
+    if (magic != PVK_MAGIC_ || reserved != 0 || cbpvk < 20u)
         return fail(ERROR_INVALID_DATA), false;
     if (enctype != PVK_NO_ENCRYPT_ && enctype != PVK_RC4_PASSWORD_ENCRYPT_)
         return fail(NTE_BAD_ALGID_), false;
@@ -479,7 +507,9 @@ bool pvk_load_memory(ULONG_PTR hCryptProv, const uint8_t *data, size_t len,
     if (raw_blob[0] != PRIVATEKEYBLOB_ || raw_blob[1] != CUR_BLOB_VERSION_)
         return fail(NTE_BAD_DATA__), false;
 
-    std::vector<uint8_t> plain(raw_blob, raw_blob + cbpvk);
+    std::vector<uint8_t> plain;
+    if (!tt::try_vec_grow(plain, cbpvk)) return fail(ERROR_OUTOFMEMORY_), false;
+    plain.assign(raw_blob, raw_blob + cbpvk);
     if (enctype == PVK_RC4_PASSWORD_ENCRYPT_) {
         uint8_t digest[20] = {};
         if (!pvk_derive_sha1(salt, cbsalt, password.data(), password.size(), digest)) {
@@ -713,25 +743,22 @@ bool finalize_safe_attrs(SafeAttrSet &s)
 bool probe_cert_context(const CERT_CONTEXT *c)
 {
     if (!c || !tt_mem_readable(c, sizeof *c)) return false;
-    if (c->cbCertEncoded == 0 || c->cbCertEncoded > MAX_PVK_BYTES_ ||
+    if (c->cbCertEncoded == 0 ||
         !c->pbCertEncoded || !tt_mem_readable(c->pbCertEncoded, c->cbCertEncoded))
         return false;
     if (!c->pCertInfo || !tt_mem_readable(c->pCertInfo, sizeof(CERT_INFO))) return false;
     const CERT_INFO *ci = c->pCertInfo;
-    if (ci->Issuer.cbData > MAX_PVK_BYTES_ ||
-        (ci->Issuer.cbData && (!ci->Issuer.pbData || !tt_mem_readable(ci->Issuer.pbData, ci->Issuer.cbData))))
+    if (ci->Issuer.cbData && (!ci->Issuer.pbData || !tt_mem_readable(ci->Issuer.pbData, ci->Issuer.cbData)))
         return false;
-    if (ci->SerialNumber.cbData > MAX_PVK_BYTES_ ||
-        (ci->SerialNumber.cbData && (!ci->SerialNumber.pbData || !tt_mem_readable(ci->SerialNumber.pbData, ci->SerialNumber.cbData))))
+    if (ci->SerialNumber.cbData && (!ci->SerialNumber.pbData || !tt_mem_readable(ci->SerialNumber.pbData, ci->SerialNumber.cbData)))
         return false;
     const ALGID &spki_alg = ci->SubjectPublicKeyInfo.Algorithm;
     if (spki_alg.pszObjId) {
         size_t oid_len = 0;
-        if (!tt_safe_cstrnlen(spki_alg.pszObjId, MAX_STR_PROBE_, &oid_len))
+        if (!tt_safe_cstrnlen(spki_alg.pszObjId, SIZE_MAX, &oid_len))
             return false;
     }
-    if (spki_alg.Parameters.cbData > MAX_PVK_BYTES_ ||
-        (spki_alg.Parameters.cbData && (!spki_alg.Parameters.pbData || !tt_mem_readable(spki_alg.Parameters.pbData, spki_alg.Parameters.cbData))))
+    if (spki_alg.Parameters.cbData && (!spki_alg.Parameters.pbData || !tt_mem_readable(spki_alg.Parameters.pbData, spki_alg.Parameters.cbData)))
         return false;
     return true;
 }
@@ -1087,7 +1114,7 @@ static WINAPI BOOL tt_PvkPrivateKeyLoadFromMemory(
 {
     (void)hwndOwner;
     (void)dwFlags;
-    if (!pbData || cbData < PVK_HDR_SIZE_ || cbData > MAX_PVK_BYTES_ || !tt_mem_readable(pbData, cbData))
+    if (!pbData || cbData < PVK_HDR_SIZE_ || !tt_mem_readable(pbData, cbData))
         return fail(ERROR_INVALID_PARAMETER);
     if (pdwKeySpec && !tt_mem_writable(pdwKeySpec, sizeof *pdwKeySpec))
         return fail(ERROR_INVALID_PARAMETER);
@@ -1125,7 +1152,7 @@ static WINAPI BOOL tt_PvkPrivateKeyLoad(
 {
     if (!hFile || hFile == (HANDLE)(intptr_t)-1) return fail(ERROR_INVALID_HANDLE);
     std::vector<uint8_t> data;
-    if (!read_win_handle(hFile, data, MAX_PVK_BYTES_) || data.size() < PVK_HDR_SIZE_) {
+    if (!read_win_handle(hFile, data) || data.size() < PVK_HDR_SIZE_) {
         if (!data.empty()) explicit_bzero(data.data(), data.size());
         return fail(ERROR_INVALID_DATA);
     }
@@ -1156,7 +1183,7 @@ static WINAPI BOOL tt_PvkPrivateKeyAcquireContextFromMemory(
     ULONG_PTR *phCryptProv, WCHAR **ppwszTmpContainer)
 {
     (void)hwndOwner;
-    if (!pbData || cbData < PVK_HDR_SIZE_ || cbData > MAX_PVK_BYTES_ || !tt_mem_readable(pbData, cbData))
+    if (!pbData || cbData < PVK_HDR_SIZE_ || !tt_mem_readable(pbData, cbData))
         return fail(ERROR_INVALID_PARAMETER);
     if (!phCryptProv || !tt_mem_writable(phCryptProv, sizeof *phCryptProv))
         return fail(ERROR_INVALID_PARAMETER);
@@ -1240,7 +1267,7 @@ static WINAPI BOOL tt_PvkPrivateKeyAcquireContext(
 {
     if (!hFile || hFile == (HANDLE)(intptr_t)-1) return fail(ERROR_INVALID_HANDLE);
     std::vector<uint8_t> data;
-    if (!read_win_handle(hFile, data, MAX_PVK_BYTES_) || data.size() < PVK_HDR_SIZE_) {
+    if (!read_win_handle(hFile, data) || data.size() < PVK_HDR_SIZE_) {
         if (!data.empty()) explicit_bzero(data.data(), data.size());
         return fail(ERROR_INVALID_DATA);
     }
@@ -1257,7 +1284,7 @@ static WINAPI BOOL tt_PvkPrivateKeyAcquireContextA(
 {
     if (!hFile || hFile == (HANDLE)(intptr_t)-1) return fail(ERROR_INVALID_HANDLE);
     std::vector<uint8_t> data;
-    if (!read_win_handle(hFile, data, MAX_PVK_BYTES_) || data.size() < PVK_HDR_SIZE_) {
+    if (!read_win_handle(hFile, data) || data.size() < PVK_HDR_SIZE_) {
         if (!data.empty()) explicit_bzero(data.data(), data.size());
         return fail(ERROR_INVALID_DATA);
     }
@@ -1311,7 +1338,7 @@ static WINAPI HRESULT tt_PvkGetCryptProv(
 
     if (pwszPvkFile) {
         std::vector<uint8_t> data;
-        if (!read_win_file_nofollow(pwszPvkFile, data, MAX_PVK_BYTES_) || data.size() < PVK_HDR_SIZE_) {
+        if (!read_win_file_nofollow(pwszPvkFile, data) || data.size() < PVK_HDR_SIZE_) {
             if (!data.empty()) explicit_bzero(data.data(), data.size());
             return hresult_from_err(ERROR_FILE_NOT_FOUND_);
         }
@@ -1551,7 +1578,7 @@ static WINAPI HRESULT tt_SignerSignEx(
             : (pSignerCert->pSpcChainInfo && tt_mem_readable(pSignerCert->pSpcChainInfo, sizeof(SIGNER_SPC_CHAIN_INFO_))
                    ? pSignerCert->pSpcChainInfo->pwszSpcFile : nullptr);
         std::vector<uint8_t> spc_bytes;
-        if (!spc_path || !read_win_file_nofollow(spc_path, spc_bytes, MAX_PVK_BYTES_)) {
+        if (!spc_path || !read_win_file_nofollow(spc_path, spc_bytes)) {
             cleanup_prov();
             cleanup_certs();
             return hresult_from_err(ERROR_FILE_NOT_FOUND_);
@@ -1935,9 +1962,12 @@ static WINAPI HRESULT tt_SignerAddTimeStampResponseEx(
     (void)dwFlags;
     (void)pSipData;
     if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
-        !pbTimeStampResponse || !cbTimeStampResponse || cbTimeStampResponse > MAX_PVK_BYTES_ ||
+        !pbTimeStampResponse || !cbTimeStampResponse ||
         !tt_mem_readable(pbTimeStampResponse, cbTimeStampResponse))
         return (HRESULT)E_INVALIDARG_;
+    if constexpr (sizeof(long) == 4) {
+        if (cbTimeStampResponse > 0x7FFFFFFFu) return (HRESULT)E_INVALIDARG_;
+    }
     if (ppSignerContext) {
         if (!tt_mem_writable(ppSignerContext, sizeof *ppSignerContext)) return (HRESULT)E_INVALIDARG_;
         *ppSignerContext = nullptr;

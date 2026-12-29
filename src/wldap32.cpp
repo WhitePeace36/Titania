@@ -4002,16 +4002,16 @@ static CDECL char *tt_ldap_err2stringA(ULONG err) { return (char *)ldap_err_text
 static CDECL WCHAR *tt_ldap_err2stringW(ULONG err)
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static std::unordered_map<ULONG, WCHAR *> cache;
-    tt::ScopedLock l(lock);
-    auto it = cache.find(err);
-    if (it != cache.end()) return it->second;
+    static std::unordered_map<const char *, WCHAR *> cache;
     const char *s = ldap_err_text_a(err);
+    tt::ScopedLock l(lock);
+    auto it = cache.find(s);
+    if (it != cache.end()) return it->second;
     size_t n = strlen(s);
     WCHAR *w = (WCHAR *)tt_heap_alloc((n + 1) * sizeof(WCHAR), false);
     if (!w) return nullptr;
     for (size_t i = 0; i <= n; i++) w[i] = (WCHAR)(unsigned char)s[i];
-    cache.emplace(err, w);
+    cache.emplace(s, w);
     return w;
 }
 

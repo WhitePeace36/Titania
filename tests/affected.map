@@ -20984,3 +20984,14 @@ src/quartz.cpp                        ^test_h33_p1_pipe_ldr_av05_1440\b
 src/msctf.cpp                         ^test_h33_p1_pipe_ldr_av05_1440\b
 src/msxml.cpp                         ^test_h33_p1_pipe_ldr_av05_1440\b
 tests/test_h33_p1_pipe_ldr_av05_1440.c ^test_h33_p1_pipe_ldr_av05_1440\b
+
+# test_h33_p1_dwt_ese_caps_1440: Bug Hunt 33 P1/P2 Wave 6 (dwrite_text, esent, wldap32, winsqlite3, msdmo, mssign32, msls31, ansi_compat)
+src/dwrite_text.cpp                   ^test_h33_p1_dwt_ese_caps_1440\b
+src/esent.cpp                         ^test_h33_p1_dwt_ese_caps_1440\b
+src/wldap32.cpp                       ^test_h33_p1_dwt_ese_caps_1440\b
+src/winsqlite3.cpp                    ^test_h33_p1_dwt_ese_caps_1440\b
+src/msdmo.cpp                         ^test_h33_p1_dwt_ese_caps_1440\b
+src/mssign32.cpp                      ^test_h33_p1_dwt_ese_caps_1440\b
+src/msls31.cpp                        ^test_h33_p1_dwt_ese_caps_1440\b
+src/ansi_compat.cpp                   ^test_h33_p1_dwt_ese_caps_1440\b
+tests/test_h33_p1_dwt_ese_caps_1440.c ^test_h33_p1_dwt_ese_caps_1440\b
