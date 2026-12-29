@@ -1079,15 +1079,7 @@ static int try_peek_wstr_c(const WCHAR *p, wstr &dst, bool allow_null, size_t *o
     size_t len = 0, bytes = 0;
     if (!tt_peek_len(p, &len)) return 0;
     if (!len) return 1;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || len > dst.max_size()) return -1;
-    if (len > dst.capacity()) {
-        wstr().swap(dst);
-        size_t cap = len < 14 ? 14 : len, ac = 0, ab = 0;
-        if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(WCHAR), &ab)) return -1;
-        void *volatile pr = malloc(ab);
-        if (!pr) return -1;
-        free(pr);
-    }
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt::try_str_reserve(dst, len)) return -1;
     dst.resize(len);
     if (!tt_peek_copy(&dst[0], p, bytes)) { dst.clear(); return 0; }
     if (out_len) *out_len = len;
@@ -1101,15 +1093,7 @@ static int try_peek_astr_c(const char *p, std::string &dst, size_t *out_len = nu
     size_t len = 0;
     if (!tt_peek_len(p, &len)) return 0;
     if (!len) return 1;
-    if (len > dst.max_size()) return -1;
-    if (len > dst.capacity()) {
-        std::string().swap(dst);
-        size_t cap = len < 30 ? 30 : len, ab = 0;
-        if (!tt::checked_add(cap, (size_t)1, &ab)) return -1;
-        void *volatile pr = malloc(ab);
-        if (!pr) return -1;
-        free(pr);
-    }
+    if (!tt::try_str_reserve(dst, len)) return -1;
     dst.resize(len);
     if (!tt_peek_copy(&dst[0], p, len)) { dst.clear(); return 0; }
     if (out_len) *out_len = len;
@@ -1132,6 +1116,7 @@ std::vector<std::pair<wstr, wstr>> filter_pairs(const void *p, bool wide)
             if (!tt_peek_copy(&ch, s, sizeof(ch)) || !ch) break;
             if (try_peek_wstr_c(s, sp, false, &n2) <= 0) break;
             s += n2 + 1;
+            if (!tt::try_vec_grow(out, out.size() + 1)) break;
             out.push_back({ std::move(n), std::move(sp) });
         }
     } else {
@@ -1146,6 +1131,7 @@ std::vector<std::pair<wstr, wstr>> filter_pairs(const void *p, bool wide)
             if (!tt_peek_copy(&ch, s, 1) || !ch) break;
             if (try_peek_astr_c(s, sp, &n2) <= 0) break;
             s += n2 + 1;
+            if (!tt::try_vec_grow(out, out.size() + 1)) break;
             out.push_back({ to_wa(n), to_wa(sp) });
         }
     }
@@ -2827,14 +2813,9 @@ public:
         if (!n) return S_OK;
         if (!tt_probe_read_array(specs, n, sizeof(COMDLG_FILTERSPEC_)))
             return E_INVALIDARG;
-        size_t vec_bytes = 0;
-        if (!tt::checked_mul((size_t)n, sizeof(std::pair<wstr, wstr>), &vec_bytes))
-            return E_OUTOFMEMORY;
-        void *volatile probe = malloc(vec_bytes);
-        if (!probe) return E_OUTOFMEMORY;
-        free(probe);
         std::vector<std::pair<wstr, wstr>> tmp;
-        tmp.reserve(n);
+        if (!tt::try_vec_grow(tmp, (size_t)n))
+            return E_OUTOFMEMORY;
         for (UINT i = 0; i < n; i++) {
             COMDLG_FILTERSPEC_ sp{};
             memcpy(&sp, &specs[i], sizeof(sp));

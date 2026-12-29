@@ -5,8 +5,10 @@
  */
 #include "webservices_internal.h"
 #include "util/ascii.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/url_pct.h"
 #include <algorithm>
 #include <cctype>
@@ -608,6 +610,27 @@ static bool snap_xml_string(const WS_XML_STRING *s, WS_XML_STRING &out) {
     return probe_read(out.bytes, out.length);
 }
 
+static HRESULT try_copy_xml_bytes(const WS_XML_STRING &s, std::string &dst) {
+    dst.clear();
+    if (s.length == 0) return S_OK;
+    if (!tt::try_str_reserve(dst, s.length)) return E_OUTOFMEMORY;
+    dst.resize(s.length);
+    if (!tt_peek_copy(&dst[0], s.bytes, s.length)) { dst.clear(); return E_INVALIDARG; }
+    return S_OK;
+}
+
+static HRESULT try_copy_ws_chars(const WS_STRING &s, std::u16string &dst) {
+    dst.clear();
+    if (s.length == 0) return S_OK;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)s.length, sizeof(WCHAR), &bytes) ||
+        !tt::try_str_reserve(dst, s.length))
+        return E_OUTOFMEMORY;
+    dst.resize(s.length);
+    if (!tt_peek_copy(&dst[0], s.chars, bytes)) { dst.clear(); return E_INVALIDARG; }
+    return S_OK;
+}
+
 static HRESULT deep_copy_fault_code(WS_HEAP *heap, const WS_FAULT_CODE *src, WS_FAULT_CODE **dst, int depth = 0) {
     if (!src) { *dst = nullptr; return S_OK; }
     if (depth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
@@ -861,9 +884,13 @@ HRESULT WINAPI WsAddErrorString(WS_ERROR *error, const WS_STRING *string) {
     ErrorRef eref(error);
     if (!eref) return E_INVALIDARG;
     std::u16string copy;
-    if (snap.length > 0)
-        copy.assign((const char16_t *)snap.chars, snap.length);
+    HRESULT hr = try_copy_ws_chars(snap, copy);
+    if (FAILED(hr)) return hr;
     pthread_mutex_lock(&error->lock);
+    if (!tt::try_alloc_probe(512u + sizeof(std::u16string))) {
+        pthread_mutex_unlock(&error->lock);
+        return E_OUTOFMEMORY;
+    }
     error->strings.push_back(std::move(copy));
     pthread_mutex_unlock(&error->lock);
     return S_OK;
@@ -929,7 +956,8 @@ HRESULT WINAPI WsSetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_
         if (valueSize != sizeof(WS_XML_STRING)) return E_INVALIDARG;
         if (!snap_xml_string((const WS_XML_STRING *)value, actionSnap)) return E_INVALIDARG;
         if (actionSnap.length > 0) {
-            actionBytes.assign((const char *)actionSnap.bytes, actionSnap.length);
+            HRESULT chr = try_copy_xml_bytes(actionSnap, actionBytes);
+            if (FAILED(chr)) return chr;
             actionSnap.bytes = (BYTE *)actionBytes.data();
         }
     } else if (id == WS_FAULT_ERROR_PROPERTY_HEADER) {
@@ -953,10 +981,19 @@ HRESULT WINAPI WsSetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_
                 error->hasFault = true;
                 if (error->fault.reasonCount > 0 && error->fault.reasons &&
                     error->fault.reasons[0].text.chars && error->fault.reasons[0].text.length > 0) {
-                    std::u16string msg = u"The fault reason was: '";
-                    msg.append((const char16_t *)error->fault.reasons[0].text.chars, error->fault.reasons[0].text.length);
-                    msg += u"'.";
-                    error->strings.push_back(std::move(msg));
+                    static const char16_t kPre[] = u"The fault reason was: '";
+                    static const char16_t kSuf[] = u"'.";
+                    constexpr size_t kExtra = (sizeof(kPre) / sizeof(char16_t) - 1) + (sizeof(kSuf) / sizeof(char16_t) - 1);
+                    size_t need = 0;
+                    std::u16string msg;
+                    if (tt::checked_add((size_t)error->fault.reasons[0].text.length, kExtra, &need) &&
+                        tt::try_str_reserve(msg, need) &&
+                        tt::try_alloc_probe(512u + sizeof(std::u16string))) {
+                        msg.assign(kPre);
+                        msg.append((const char16_t *)error->fault.reasons[0].text.chars, error->fault.reasons[0].text.length);
+                        msg += kSuf;
+                        error->strings.push_back(std::move(msg));
+                    }
                 }
             }
             break;
@@ -993,47 +1030,46 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
     if (!ws_take(descSnap.detailElementDescription, &edSnap))
         return E_INVALIDARG;
     WS_XML_STRING elemNameSnap{}, elemNsSnap{};
-    std::string elemNameBytes, elemNsBytes;
+    struct DetailStrs { std::string elemName, elemNs; };
+    tt::Box<DetailStrs> dstrs;
+    if (!dstrs) return E_OUTOFMEMORY;
     if (edSnap.elementLocalName) {
         if (!snap_xml_string(edSnap.elementLocalName, elemNameSnap)) return E_INVALIDARG;
         if (elemNameSnap.length > 0) {
-            elemNameBytes.assign((const char *)elemNameSnap.bytes, elemNameSnap.length);
-            elemNameSnap.bytes = (BYTE *)elemNameBytes.data();
+            HRESULT chr = try_copy_xml_bytes(elemNameSnap, dstrs->elemName);
+            if (FAILED(chr)) return chr;
+            elemNameSnap.bytes = (BYTE *)dstrs->elemName.data();
         }
         edSnap.elementLocalName = &elemNameSnap;
     }
     if (edSnap.elementNs) {
         if (!snap_xml_string(edSnap.elementNs, elemNsSnap)) return E_INVALIDARG;
         if (elemNsSnap.length > 0) {
-            elemNsBytes.assign((const char *)elemNsSnap.bytes, elemNsSnap.length);
-            elemNsSnap.bytes = (BYTE *)elemNsBytes.data();
+            HRESULT chr = try_copy_xml_bytes(elemNsSnap, dstrs->elemNs);
+            if (FAILED(chr)) return chr;
+            elemNsSnap.bytes = (BYTE *)dstrs->elemNs.data();
         }
         edSnap.elementNs = &elemNsSnap;
     }
-    WS_XML_STRING actionSnap{};
-    std::string actionBytes;
-    bool haveAction = false;
-    if (descSnap.action && snap_xml_string(descSnap.action, actionSnap)) {
-        haveAction = true;
-        if (actionSnap.length > 0) {
-            actionBytes.assign((const char *)actionSnap.bytes, actionSnap.length);
-            actionSnap.bytes = (BYTE *)actionBytes.data();
+    /* Clone detail buffer under error->lock so concurrent reset/free cannot UAF during read */
+    WS_HEAP *snapHeap = nullptr;
+    WS_XML_BUFFER *detailClone = nullptr;
+    HRESULT hr = S_OK;
+    {
+        WS_XML_STRING actionSnap{};
+        std::string actionBytes;
+        bool haveAction = false;
+        if (descSnap.action && snap_xml_string(descSnap.action, actionSnap)) {
+            haveAction = true;
+            if (actionSnap.length > 0) {
+                HRESULT chr = try_copy_xml_bytes(actionSnap, actionBytes);
+                if (FAILED(chr)) return chr;
+                actionSnap.bytes = (BYTE *)actionBytes.data();
+            }
         }
-    }
 
-    pthread_mutex_lock(&error->lock);
-    if (!error->hasFault || !error->fault.detail) {
-        pthread_mutex_unlock(&error->lock);
-        if (readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER) {
-            if (valueSize < sizeof(void *)) return E_INVALIDARG;
-            void *nullp = nullptr;
-            return tt_poke_copy(value, &nullp, sizeof(void *)) ? S_OK : E_INVALIDARG;
-        }
-        return WS_E_INVALID_FORMAT;
-    }
-    /* Optional action check */
-    if (haveAction) {
-        if (error->faultAction.length > 0 && !xml_str_eq(&error->faultAction, &actionSnap)) {
+        pthread_mutex_lock(&error->lock);
+        if (!error->hasFault || !error->fault.detail) {
             pthread_mutex_unlock(&error->lock);
             if (readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER) {
                 if (valueSize < sizeof(void *)) return E_INVALIDARG;
@@ -1042,13 +1078,22 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
             }
             return WS_E_INVALID_FORMAT;
         }
+        /* Optional action check */
+        if (haveAction) {
+            if (error->faultAction.length > 0 && !xml_str_eq(&error->faultAction, &actionSnap)) {
+                pthread_mutex_unlock(&error->lock);
+                if (readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER) {
+                    if (valueSize < sizeof(void *)) return E_INVALIDARG;
+                    void *nullp = nullptr;
+                    return tt_poke_copy(value, &nullp, sizeof(void *)) ? S_OK : E_INVALIDARG;
+                }
+                return WS_E_INVALID_FORMAT;
+            }
+        }
+        hr = WsCreateHeap(SIZE_MAX, 0, nullptr, 0, &snapHeap, nullptr);
+        if (SUCCEEDED(hr)) hr = deep_copy_xml_buffer(snapHeap, error->fault.detail, &detailClone);
+        pthread_mutex_unlock(&error->lock);
     }
-    /* Clone detail buffer under error->lock so concurrent reset/free cannot UAF during read */
-    WS_HEAP *snapHeap = nullptr;
-    WS_XML_BUFFER *detailClone = nullptr;
-    HRESULT hr = WsCreateHeap(SIZE_MAX, 0, nullptr, 0, &snapHeap, nullptr);
-    if (SUCCEEDED(hr)) hr = deep_copy_xml_buffer(snapHeap, error->fault.detail, &detailClone);
-    pthread_mutex_unlock(&error->lock);
     if (FAILED(hr)) {
         if (snapHeap) WsFreeHeap(snapHeap);
         return hr;
@@ -1255,9 +1300,9 @@ static std::u16string url_percent_decode_u16(const WCHAR *s, size_t len) {
     return tt_pct_decode_utf8_u16(s, len);
 }
 
-static std::u16string url_percent_encode_u16(const WCHAR *s, size_t len) {
-    std::u16string out;
-    out.reserve(len);
+static bool url_percent_encode_u16(const WCHAR *s, size_t len, std::u16string &out) {
+    out.clear();
+    if (!tt::try_str_reserve(out, len)) return false;
     for (size_t i = 0; i < len; ++i) {
         WCHAR ch = s[i];
         if (ch <= 0x20 || ch >= 0x7F || ch == '<' || ch == '>' || ch == '"' || ch == '{' ||
@@ -1267,12 +1312,16 @@ static std::u16string url_percent_encode_u16(const WCHAR *s, size_t len) {
                 cp = 0x10000u + (((uint32_t)(ch - 0xD800) << 10) | (uint32_t)(s[i + 1] - 0xDC00));
                 ++i;
             }
+            size_t need = 0;
+            if (!tt::checked_add(out.size(), (size_t)12, &need) || !tt::try_str_reserve(out, need)) return false;
             tt_pct_append_utf8_cp(out, cp);
         } else {
+            size_t need = 0;
+            if (!tt::checked_add(out.size(), (size_t)1, &need) || !tt::try_str_reserve(out, need)) return false;
             out.push_back((char16_t)ch);
         }
     }
-    return out;
+    return true;
 }
 
 static const char *scheme_prefix_str(WS_URL_SCHEME_TYPE scheme) {
@@ -1519,8 +1568,16 @@ HRESULT WINAPI WsEncodeUrl(const WS_URL *url, ULONG flags, WS_HEAP *heap,
 
     std::u16string res = utf8_to_utf16(schemeName, strlen(schemeName));
     res += u"://";
-    if (host.length > 0)
-        res += url_percent_encode_u16(host.chars, host.length);
+    auto append_u16 = [](std::u16string &dst, const std::u16string &add) -> bool {
+        size_t need = 0;
+        if (!tt::checked_add(dst.size(), add.size(), &need) || !tt::try_str_reserve(dst, need)) return false;
+        dst += add;
+        return true;
+    };
+    if (host.length > 0) {
+        std::u16string hstr;
+        if (!url_percent_encode_u16(host.chars, host.length, hstr) || !append_u16(res, hstr)) return E_OUTOFMEMORY;
+    }
 
     USHORT defPort = default_port_for_scheme(usnap.url.scheme);
     if (portStr.length > 0) {
@@ -1544,19 +1601,34 @@ HRESULT WINAPI WsEncodeUrl(const WS_URL *url, ULONG flags, WS_HEAP *heap,
     }
 
     if (path.length > 0) {
-        std::u16string pstr = url_percent_encode_u16(path.chars, path.length);
-        if (pstr[0] != u'/') pstr.insert(pstr.begin(), u'/');
+        std::u16string pstr;
+        if (!url_percent_encode_u16(path.chars, path.length, pstr)) return E_OUTOFMEMORY;
+        if (pstr[0] != u'/') {
+            size_t need = 0;
+            if (!tt::checked_add(pstr.size(), (size_t)1, &need) || !tt::try_str_reserve(pstr, need)) return E_OUTOFMEMORY;
+            pstr.insert(pstr.begin(), u'/');
+        }
         if (!(flags & WS_URL_FLAGS_NO_PATH_COLLAPSE))
             pstr = collapse_path_u16(pstr);
-        res += pstr;
+        if (!append_u16(res, pstr)) return E_OUTOFMEMORY;
     }
     if (query.length > 0) {
+        std::u16string qstr;
+        size_t need = 0;
+        if (!url_percent_encode_u16(query.chars, query.length, qstr) ||
+            !tt::checked_add(res.size(), (size_t)1, &need) || !tt::try_str_reserve(res, need))
+            return E_OUTOFMEMORY;
         res.push_back(u'?');
-        res += url_percent_encode_u16(query.chars, query.length);
+        if (!append_u16(res, qstr)) return E_OUTOFMEMORY;
     }
     if (fragment.length > 0) {
+        std::u16string fstr;
+        size_t need = 0;
+        if (!url_percent_encode_u16(fragment.chars, fragment.length, fstr) ||
+            !tt::checked_add(res.size(), (size_t)1, &need) || !tt::try_str_reserve(res, need))
+            return E_OUTOFMEMORY;
         res.push_back(u'#');
-        res += url_percent_encode_u16(fragment.chars, fragment.length);
+        if (!append_u16(res, fstr)) return E_OUTOFMEMORY;
     }
 
     bool zterm = (flags & WS_URL_FLAGS_ZERO_TERMINATE) != 0;
@@ -1586,8 +1658,10 @@ HRESULT WINAPI WsCombineUrl(const WS_STRING *baseUrl, const WS_STRING *reference
 
     /* Check if referenceUrl is already absolute (contains "://") */
     std::u16string ref;
-    if (refSnap.chars && refSnap.length > 0)
-        ref.assign((const char16_t *)refSnap.chars, refSnap.length);
+    if (refSnap.chars && refSnap.length > 0) {
+        HRESULT chr = try_copy_ws_chars(refSnap, ref);
+        if (FAILED(chr)) return chr;
+    }
     SIZE_T tmpSz = url_temp_heap_size(baseSnap.length, refSnap.length);
     if (ref.find(u"://") != std::u16string::npos) {
         WS_URL *decoded = nullptr;
@@ -1642,23 +1716,33 @@ HRESULT WINAPI WsCombineUrl(const WS_STRING *baseUrl, const WS_STRING *reference
 
     std::u16string newPath;
     if (refPath.empty()) {
-        if (combined.path.chars && combined.path.length > 0)
+        if (combined.path.chars && combined.path.length > 0) {
+            if (!tt::try_str_reserve(newPath, combined.path.length)) { WsFreeHeap(tmp); return E_OUTOFMEMORY; }
             newPath.assign((const char16_t *)combined.path.chars, combined.path.length);
+        }
         if (hasQuery) {
             combined.query.length = (ULONG)refQuery.size();
             combined.query.chars = refQuery.empty() ? nullptr : (WCHAR *)refQuery.data();
         }
     } else if (refPath[0] == u'/') {
-        newPath = refPath;
+        newPath = std::move(refPath);
         combined.query.length = hasQuery ? (ULONG)refQuery.size() : 0;
         combined.query.chars = (hasQuery && !refQuery.empty()) ? (WCHAR *)refQuery.data() : nullptr;
     } else {
         std::u16string basePath;
-        if (combined.path.chars && combined.path.length > 0)
+        if (combined.path.chars && combined.path.length > 0) {
+            if (!tt::try_str_reserve(basePath, combined.path.length)) { WsFreeHeap(tmp); return E_OUTOFMEMORY; }
             basePath.assign((const char16_t *)combined.path.chars, combined.path.length);
+        }
         size_t lastSlash = basePath.rfind(u'/');
-        if (lastSlash == std::u16string::npos) newPath = u"/" + refPath;
-        else newPath = basePath.substr(0, lastSlash + 1) + refPath;
+        size_t prefixLen = (lastSlash == std::u16string::npos) ? 1u : lastSlash + 1u;
+        size_t need = 0;
+        if (!tt::checked_add(prefixLen, refPath.size(), &need) || !tt::try_str_reserve(newPath, need)) {
+            WsFreeHeap(tmp);
+            return E_OUTOFMEMORY;
+        }
+        if (lastSlash == std::u16string::npos) { newPath.push_back(u'/'); newPath += refPath; }
+        else { newPath.append(basePath, 0, lastSlash + 1); newPath += refPath; }
         combined.query.length = hasQuery ? (ULONG)refQuery.size() : 0;
         combined.query.chars = (hasQuery && !refQuery.empty()) ? (WCHAR *)refQuery.data() : nullptr;
     }

@@ -12,6 +12,7 @@
 #include "com.h"
 #include "com_server.h"
 #include "util/ascii.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
@@ -497,20 +498,25 @@ WINAPI BOOL tt_ds_FindW(HANDLE h, const WCHAR *inf, WORD, const WCHAR *, DWORD, 
 }
 WINAPI BOOL tt_ds_EnumW(HANDLE h, DWORD, void *cb_ptr, void *ctx)
 {
-    std::u16string sysroot;
-    if (!ds_get_sysroot(h, &sysroot)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!cb_ptr || !tt_code_callable(cb_ptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::BoxVec<std::u16string> infs;
+    {
+        std::u16string sysroot;
+        if (!ds_get_sysroot(h, &sysroot)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!cb_ptr || !tt_code_callable(cb_ptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!infs.v) { tt_set_last_error(14u /* ERROR_OUTOFMEMORY */); return FALSE; }
+        *infs.v = ds_scan_infs(sysroot);
+    }
     using enum_cb_t = BOOL (WINAPI *)(HANDLE, const WCHAR *, void *, void *);
     auto cb = reinterpret_cast<enum_cb_t>(cb_ptr);
-    std::vector<std::u16string> infs = ds_scan_infs(sysroot);
     struct DsPkgInfo_ { WORD arch; WCHAR locale[85]; WCHAR inf_name[260]; DWORD flags; } info{};
-    for (const auto &p : infs) {
+    for (const auto &p : *infs.v) {
         memset(&info, 0, sizeof info);
         info.arch = TT_64 ? 9u /* PROCESSOR_ARCHITECTURE_AMD64 */ : 0u;
         size_t sep = p.find_last_of(u"\\/");
-        std::u16string base = (sep == std::u16string::npos) ? p : p.substr(sep + 1);
-        size_t n = base.size() < 259 ? base.size() : 259;
-        memcpy(info.inf_name, base.data(), n * sizeof(WCHAR));
+        const char16_t *bptr = (sep == std::u16string::npos) ? p.data() : p.data() + sep + 1;
+        size_t blen = (sep == std::u16string::npos) ? p.size() : p.size() - sep - 1;
+        size_t n = blen < 259 ? blen : 259;
+        memcpy(info.inf_name, bptr, n * sizeof(WCHAR));
         info.inf_name[n] = 0;
         BOOL cont = FALSE;
         { tt::AppCall ac; cont = cb(h, (const WCHAR *)p.c_str(), &info, ctx); }
@@ -616,16 +622,20 @@ WINAPI DWORD tt_ds_OfflineFindA(const char *inf, DWORD f, const char *res, WORD 
 WINAPI DWORD tt_ds_OfflineEnumW(void *cb_ptr, void *ctx, const WCHAR *sysroot)
 {
     if (!cb_ptr || !tt_code_callable(cb_ptr)) return ERROR_INVALID_PARAMETER;
-    std::u16string sr;
-    if (sysroot && !tt_read_guest_wstr(sysroot, sr)) return ERROR_INVALID_PARAMETER;
+    tt::BoxVec<std::u16string> infs;
+    if (!infs.v) return 14u /* ERROR_OUTOFMEMORY */;
+    {
+        std::u16string sr;
+        if (sysroot && !tt_read_guest_wstr(sysroot, sr)) return ERROR_INVALID_PARAMETER;
+        *infs.v = ds_scan_infs(sr);
+    }
     using cb_t = BOOL (WINAPI *)(const WCHAR *, const WCHAR *, void *);
     auto cb = reinterpret_cast<cb_t>(cb_ptr);
-    std::vector<std::u16string> infs = ds_scan_infs(sr);
-    for (const auto &p : infs) {
+    for (const auto &p : *infs.v) {
         size_t sep = p.find_last_of(u"\\/");
-        std::u16string base = (sep == std::u16string::npos) ? p : p.substr(sep + 1);
+        const WCHAR *base = (const WCHAR *)(sep == std::u16string::npos ? p.c_str() : p.c_str() + sep + 1);
         BOOL cont = FALSE;
-        { tt::AppCall ac; cont = cb((const WCHAR *)base.c_str(), (const WCHAR *)p.c_str(), ctx); }
+        { tt::AppCall ac; cont = cb(base, (const WCHAR *)p.c_str(), ctx); }
         if (!cont) break;
     }
     return ERROR_SUCCESS;
@@ -633,17 +643,22 @@ WINAPI DWORD tt_ds_OfflineEnumW(void *cb_ptr, void *ctx, const WCHAR *sysroot)
 WINAPI DWORD tt_ds_OfflineEnumA(void *cb_ptr, void *ctx, const char *sysroot)
 {
     if (!cb_ptr || !tt_code_callable(cb_ptr)) return ERROR_INVALID_PARAMETER;
-    std::string sra;
-    if (sysroot && !tt_read_guest_astr(sysroot, sra)) return ERROR_INVALID_PARAMETER;
+    struct EnumAState { std::vector<std::u16string> infs; std::string base, full; };
+    tt::Box<EnumAState> st;
+    if (!st) return 14u /* ERROR_OUTOFMEMORY */;
+    {
+        std::string sra;
+        if (sysroot && !tt_read_guest_astr(sysroot, sra)) return ERROR_INVALID_PARAMETER;
+        st->infs = ds_scan_infs(tt_acp_to_u16(sra));
+    }
     using cb_t = BOOL (WINAPI *)(const char *, const char *, void *);
     auto cb = reinterpret_cast<cb_t>(cb_ptr);
-    std::vector<std::u16string> infs = ds_scan_infs(tt_acp_to_u16(sra));
-    for (const auto &p : infs) {
+    for (const auto &p : st->infs) {
         size_t sep = p.find_last_of(u"\\/");
-        std::string base = tt_u16_to_acp((sep == std::u16string::npos) ? p : p.substr(sep + 1));
-        std::string full = tt_u16_to_acp(p);
+        st->base = tt_u16_to_acp((sep == std::u16string::npos) ? p : p.substr(sep + 1));
+        st->full = tt_u16_to_acp(p);
         BOOL cont = FALSE;
-        { tt::AppCall ac; cont = cb(base.c_str(), full.c_str(), ctx); }
+        { tt::AppCall ac; cont = cb(st->base.c_str(), st->full.c_str(), ctx); }
         if (!cont) break;
     }
     return ERROR_SUCCESS;

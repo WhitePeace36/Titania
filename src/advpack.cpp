@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "msi.h"
 #include "com_server.h"
+#include "util/box_vec.h"
 #include "util/code_ptr.h"
 #include "util/copy_over.h"
 #include "util/fnv1a.h"
@@ -490,11 +491,14 @@ DWORD compute_reboot_token()
         static const char16_t val_names[2][32] = { u"PendingFileRenameOperations", u"PendingFileRenameOperations2" };
         for (int vi = 0; vi < 2; vi++) {
             DWORD type = 0, sz = 0;
-            if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, nullptr, &sz) == 0 && sz > 0 && sz <= (4u << 20)) {
-                std::vector<BYTE> buf(sz);
-                if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, buf.data(), &sz) == 0) {
-                    h ^= (uint32_t)vi + 0x9e3779b9u;
-                    h = tt_fnv1a_32_update(h, buf.data(), sz);
+            if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, nullptr, &sz) == 0 && sz > 0) {
+                std::vector<BYTE> buf;
+                if (tt::try_vec_grow(buf, sz)) {
+                    buf.resize(sz);
+                    if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, buf.data(), &sz) == 0) {
+                        h ^= (uint32_t)vi + 0x9e3779b9u;
+                        h = tt_fnv1a_32_update(h, buf.data(), sz);
+                    }
                 }
             }
         }
@@ -589,9 +593,13 @@ bool get_inf_field(INFCONTEXT_ *ctx, DWORD idx, ustr &out)
     auto get_str = sp<BOOL (WINAPI *)(INFCONTEXT_ *, DWORD, WCHAR *, DWORD, DWORD *)>("SetupGetStringFieldW");
     DWORD req = 0;
     if (!get_str(ctx, idx, nullptr, 0, &req) || !req) return false;
-    std::vector<WCHAR> buf(req);
+    std::vector<WCHAR> buf;
+    if (!tt::try_vec_grow(buf, req)) return false;
+    buf.resize(req);
     if (!get_str(ctx, idx, buf.data(), req, &req)) return false;
-    out.assign((const char16_t *)buf.data(), req ? req - 1 : 0);
+    size_t len = req ? req - 1 : 0;
+    if (!tt::try_str_reserve(out, len)) return false;
+    out.assign((const char16_t *)buf.data(), len);
     return true;
 }
 
@@ -600,9 +608,13 @@ bool get_inf_line_text(INFCONTEXT_ *ctx, void *hinf, const ustr *sec, const ustr
     auto get_lt = sp<BOOL (WINAPI *)(INFCONTEXT_ *, void *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, DWORD *)>("SetupGetLineTextW");
     DWORD req = 0;
     if (!get_lt(ctx, hinf, sec ? wc(*sec) : nullptr, key ? wc(*key) : nullptr, nullptr, 0, &req) || !req) return false;
-    std::vector<WCHAR> buf(req);
+    std::vector<WCHAR> buf;
+    if (!tt::try_vec_grow(buf, req)) return false;
+    buf.resize(req);
     if (!get_lt(ctx, hinf, sec ? wc(*sec) : nullptr, key ? wc(*key) : nullptr, buf.data(), req, &req)) return false;
-    out.assign((const char16_t *)buf.data(), req ? req - 1 : 0);
+    size_t len = req ? req - 1 : 0;
+    if (!tt::try_str_reserve(out, len)) return false;
+    out.assign((const char16_t *)buf.data(), len);
     return true;
 }
 
@@ -626,11 +638,14 @@ ustr get_custom_dest_dir(void *hinf, const ustr &sec_name)
         if (reg_open(root, wc(key), 0, 0x20019 /* KEY_READ */, &hk) == 0 && hk) {
             DWORD type = 0, sz = 0;
             if (reg_query(hk, wc(val), nullptr, &type, nullptr, &sz) == 0 && sz >= sizeof(WCHAR)) {
-                size_t nch = (size_t)sz / sizeof(WCHAR) + 2;
-                std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[nch]());
-                if (buf && reg_query(hk, wc(val), nullptr, &type, (BYTE *)buf.get(), &sz) == 0) {
-                    reg_close(hk);
-                    return wz(buf.get());
+                size_t nch = 0, nbytes = 0;
+                if (tt::checked_add((size_t)(sz / sizeof(WCHAR)), (size_t)2, &nch) &&
+                    tt::checked_mul(nch, sizeof(WCHAR), &nbytes) && tt::can_alloc_hw(nbytes)) {
+                    std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[nch]());
+                    if (buf && reg_query(hk, wc(val), nullptr, &type, (BYTE *)buf.get(), &sz) == 0) {
+                        reg_close(hk);
+                        return wz(buf.get());
+                    }
                 }
             }
             reg_close(hk);
@@ -815,7 +830,10 @@ WINAPI LONG tt_TranslateInfStringExA(void *hinf, const char *inf_file, const cha
     DWORD wlen = 0;
     LONG hr = tt_TranslateInfStringExW(hinf, wc(inf), wc(sec), wc(key), nullptr, 0, &wlen, reserved);
     if (hr != HR_S_OK) return hr;
-    std::vector<WCHAR> wbuf(wlen ? wlen : 1, 0);
+    size_t wn = wlen ? (size_t)wlen : 1u;
+    std::vector<WCHAR> wbuf;
+    if (!tt::try_vec_grow(wbuf, wn)) return HR_E_OUTOFMEMORY;
+    wbuf.assign(wn, 0);
     hr = tt_TranslateInfStringExW(hinf, wc(inf), wc(sec), wc(key), wbuf.data(), wlen, &wlen, reserved);
     if (hr != HR_S_OK) return hr;
     std::string a = u16_to_ansi(wz(wbuf.data()));
@@ -859,8 +877,14 @@ WINAPI LONG tt_TranslateInfStringA(const char *inf_file, const char *inst_sec, c
     DWORD wlen = 0;
     hr = tt_TranslateInfStringExW(hinf, wc(inf), wc(tsec), wc(tkey), nullptr, 0, &wlen, reserved);
     if (hr == HR_S_OK) {
-        std::vector<WCHAR> wbuf(wlen ? wlen : 1, 0);
-        hr = tt_TranslateInfStringExW(hinf, wc(inf), wc(tsec), wc(tkey), wbuf.data(), wlen, &wlen, reserved);
+        size_t wn = wlen ? (size_t)wlen : 1u;
+        std::vector<WCHAR> wbuf;
+        if (!tt::try_vec_grow(wbuf, wn)) {
+            hr = HR_E_OUTOFMEMORY;
+        } else {
+            wbuf.assign(wn, 0);
+            hr = tt_TranslateInfStringExW(hinf, wc(inf), wc(tsec), wc(tkey), wbuf.data(), wlen, &wlen, reserved);
+        }
         if (hr == HR_S_OK) {
             std::string a = u16_to_ansi(wz(wbuf.data()));
             DWORD need = (DWORD)a.size() + 1;
@@ -1022,9 +1046,7 @@ WINAPI LONG tt_DelNodeRunDLL32A(HANDLE hwnd, HANDLE hinst, char *cmdline, INT sh
 {
     ustr cmd;
     if (!cmdline || !probe_astr(cmdline, cmd) || cmd.empty()) return HR_E_FAIL;
-    std::vector<WCHAR> w(cmd.size() + 1);
-    memcpy(w.data(), cmd.c_str(), (cmd.size() + 1) * sizeof(WCHAR));
-    return tt_DelNodeRunDLL32W(hwnd, hinst, w.data(), show);
+    return tt_DelNodeRunDLL32W(hwnd, hinst, (WCHAR *)wc(cmd), show);
 }
 
 /* ------------------------------------------------------------------ AdvInstallFile */
@@ -1517,8 +1539,12 @@ LONG launch_exe_w(const ustr &cmd, const ustr *dir, HANDLE *ph_exe)
         if (attr == 0xFFFFFFFFu || !(attr & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */))
             return hr_from_w32(267 /* ERROR_DIRECTORY */);
     }
-    std::vector<WCHAR> cmd_buf(cmd.size() + 1);
-    memcpy(cmd_buf.data(), cmd.c_str(), (cmd.size() + 1) * sizeof(WCHAR));
+    size_t cmd_n = 0;
+    std::vector<WCHAR> cmd_buf;
+    if (!tt::checked_add(cmd.size(), (size_t)1, &cmd_n) || !tt::try_vec_grow(cmd_buf, cmd_n))
+        return HR_E_OUTOFMEMORY;
+    cmd_buf.resize(cmd_n);
+    memcpy(cmd_buf.data(), cmd.c_str(), cmd_n * sizeof(WCHAR));
     STARTUPINFOW_ si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION_ pi = {};
@@ -1542,9 +1568,12 @@ LONG do_ocx_reg(HANDLE hmod, bool do_reg, const ustr &flags, const ustr &param)
     auto get_proc = k32<void *(WINAPI *)(HANDLE, const char *)>("GetProcAddress");
     typedef LONG (WINAPI *reg_fn_t)(void);
     typedef LONG (WINAPI *inst_fn_t)(BOOL, const WCHAR *);
-    ustr fl = fold(trim_ws(flags));
-    bool call_reg = (fl.find(u'n') == ustr::npos);
-    bool call_inst = (fl.find(u'i') != ustr::npos || fl.find(u'n') != ustr::npos);
+    bool call_reg, call_inst;
+    {
+        ustr fl = fold(trim_ws(flags));
+        call_reg = (fl.find(u'n') == ustr::npos);
+        call_inst = (fl.find(u'i') != ustr::npos || fl.find(u'n') != ustr::npos);
+    }
 
     LONG hr = HR_S_OK;
     tt::UnwindUndo ole_undo(nullptr, [](void *p) {
@@ -1580,7 +1609,7 @@ LONG do_ocx_reg(HANDLE hmod, bool do_reg, const ustr &flags, const ustr &param)
     return hr;
 }
 
-LONG load_and_reg_ocx(const ustr &file, bool do_reg, const ustr &flags, const ustr &param)
+[[gnu::noinline]] LONG load_and_reg_ocx(const ustr &file, bool do_reg, const ustr &flags, const ustr &param)
 {
     HANDLE hm = k32<HANDLE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("LoadLibraryExW")(wc(file), nullptr, 8 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
     if (!hm) return HR_E_FAIL;
@@ -1596,17 +1625,21 @@ LONG load_and_reg_ocx(const ustr &file, bool do_reg, const ustr &flags, const us
 WINAPI LONG tt_RegisterOCX(HANDLE hwnd, HANDLE hinst, const char *cmdline, INT show)
 {
     (void)hwnd; (void)hinst; (void)show;
-    ustr cmd;
-    if (!cmdline || !probe_astr(cmdline, cmd) || cmd.empty()) return HR_E_FAIL;
-    size_t pos = 0;
-    ustr file, flags, param;
-    bool hf = false, hfl = false, hp = false;
-    next_param(cmd, pos, u',', true, file, hf);
-    next_param(cmd, pos, u',', true, flags, hfl);
-    next_param(cmd, pos, u',', true, param, hp);
-    if (!hf) return HR_E_FAIL;
+    struct RegArgs { ustr file, flags, param; };
+    tt::Box<RegArgs> args;
+    if (!args) return HR_E_OUTOFMEMORY;
+    {
+        ustr cmd;
+        if (!cmdline || !probe_astr(cmdline, cmd) || cmd.empty()) return HR_E_FAIL;
+        size_t pos = 0;
+        bool hf = false, hfl = false, hp = false;
+        next_param(cmd, pos, u',', true, args->file, hf);
+        next_param(cmd, pos, u',', true, args->flags, hfl);
+        next_param(cmd, pos, u',', true, args->param, hp);
+        if (!hf) return HR_E_FAIL;
+    }
 
-    return load_and_reg_ocx(file, true, flags, param);
+    return load_and_reg_ocx(args->file, true, args->flags, args->param);
 }
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -1642,10 +1675,15 @@ WINAPI LONG tt_SetPerUserSecValuesW(PERUSERSECTIONW_ *pu)
         DWORD tp = 0, cb = 0;
         if (reg_query(gkey, vname ? (const WCHAR *)vname : nullptr, nullptr, &tp, nullptr, &cb) != 0 ||
             (tp != 1 && tp != 2) || cb < sizeof(WCHAR)) return false;
-        std::vector<WCHAR> buf(cb / sizeof(WCHAR) + 1, 0);
+        size_t nch = 0;
+        if (!tt::checked_add((size_t)(cb / sizeof(WCHAR)), (size_t)1, &nch)) return false;
+        std::vector<WCHAR> buf;
+        if (!tt::try_vec_grow(buf, nch)) return false;
+        buf.assign(nch, 0);
         if (reg_query(gkey, vname ? (const WCHAR *)vname : nullptr, nullptr, &tp, (BYTE *)buf.data(), &cb) != 0) return false;
         size_t len = 0;
         while (len < buf.size() && buf[len]) len++;
+        if (!tt::try_str_reserve(out, len)) return false;
         out.assign((const char16_t *)buf.data(), len);
         return true;
     };
@@ -1774,9 +1812,7 @@ WINAPI LONG tt_advpack_user_inst_wrapper_a(HANDLE hwnd, HANDLE hinst, char *parm
 {
     ustr g;
     if (!parms || !probe_astr(parms, g)) return HR_E_INVALIDARG;
-    std::vector<WCHAR> w(g.size() + 1);
-    memcpy(w.data(), g.c_str(), (g.size() + 1) * sizeof(WCHAR));
-    return tt_advpack_user_inst_wrapper_w(hwnd, hinst, w.data(), show);
+    return tt_advpack_user_inst_wrapper_w(hwnd, hinst, (WCHAR *)wc(g), show);
 }
 
 WINAPI LONG tt_advpack_user_uninst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *parms, INT show)
@@ -1828,9 +1864,7 @@ WINAPI LONG tt_advpack_user_uninst_wrapper_a(HANDLE hwnd, HANDLE hinst, char *pa
 {
     ustr g;
     if (!parms || !probe_astr(parms, g)) return HR_E_INVALIDARG;
-    std::vector<WCHAR> w(g.size() + 1);
-    memcpy(w.data(), g.c_str(), (g.size() + 1) * sizeof(WCHAR));
-    return tt_advpack_user_uninst_wrapper_w(hwnd, hinst, w.data(), show);
+    return tt_advpack_user_uninst_wrapper_w(hwnd, hinst, (WCHAR *)wc(g), show);
 }
 
 /* ------------------------------------------------------------------ Advanced INF install engine */
@@ -2110,9 +2144,7 @@ WINAPI INT tt_LaunchINFSectionA(HANDLE hwnd, HANDLE hinst, char *cmdline, INT sh
 {
     ustr cmd;
     if (!cmdline || !probe_astr(cmdline, cmd) || cmd.empty()) return ADV_FAILURE;
-    std::vector<WCHAR> w(cmd.size() + 1);
-    memcpy(w.data(), cmd.c_str(), (cmd.size() + 1) * sizeof(WCHAR));
-    return tt_LaunchINFSectionW(hwnd, hinst, w.data(), show);
+    return tt_LaunchINFSectionW(hwnd, hinst, (WCHAR *)wc(cmd), show);
 }
 
 WINAPI LONG tt_LaunchINFSectionExW(HANDLE hwnd, HANDLE hinst, WCHAR *cmdline, INT show)
@@ -2153,9 +2185,7 @@ WINAPI LONG tt_LaunchINFSectionExA(HANDLE hwnd, HANDLE hinst, char *cmdline, INT
 {
     ustr cmd;
     if (!cmdline || !probe_astr(cmdline, cmd) || cmd.empty()) return ADV_FAILURE;
-    std::vector<WCHAR> w(cmd.size() + 1);
-    memcpy(w.data(), cmd.c_str(), (cmd.size() + 1) * sizeof(WCHAR));
-    return tt_LaunchINFSectionExW(hwnd, hinst, w.data(), show);
+    return tt_LaunchINFSectionExW(hwnd, hinst, (WCHAR *)wc(cmd), show);
 }
 
 WINAPI LONG tt_RunSetupCommandW(HANDLE hwnd, const WCHAR *cmd_name, const WCHAR *inf_sec, const WCHAR *dir,
@@ -2347,9 +2377,12 @@ WINAPI LONG tt_RegInstallA(HANDLE hmod, const char *section, const STRTABLEA_ *t
     std::unique_ptr<ustr[]> names, vals;
     std::unique_ptr<STRENTRYW_[]> entries;
     if (tbl.cEntries > 0) {
-        size_t bytes = 0;
+        size_t bytes = 0, ubytes = 0, ebytes = 0;
         if (!tbl.pse || !tt::checked_mul((size_t)tbl.cEntries, sizeof(STRENTRYA_), &bytes) || !tt_mem_readable(tbl.pse, bytes))
             return HR_E_INVALIDARG;
+        if (!tt::checked_mul((size_t)tbl.cEntries, sizeof(ustr), &ubytes) || !tt::can_alloc_hw(ubytes) ||
+            !tt::checked_mul((size_t)tbl.cEntries, sizeof(STRENTRYW_), &ebytes) || !tt::can_alloc_hw(ebytes))
+            return HR_E_OUTOFMEMORY;
         names.reset(new (std::nothrow) ustr[tbl.cEntries]);
         vals.reset(new (std::nothrow) ustr[tbl.cEntries]);
         entries.reset(new (std::nothrow) STRENTRYW_[tbl.cEntries]);

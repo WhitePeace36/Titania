@@ -544,8 +544,9 @@ HRESULT async_reader_load(IBaseFilter_ *f, const WCHAR *file)
     { tt::AppCall app; hr = f->QueryInterface(iid_fs, (void **)&fs); }
     if (hr < 0 || !fs) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_iface(fs, 4, true)) { tt::com_release_safe(fs); return E_INVALIDARG; }
+    tt::CallRefs refs;
+    refs.hold(fs, [](void *p) { tt::com_release_safe(static_cast<IFileSourceFilter_ *>(p)); });
     { tt::AppCall app; hr = fs->Load(file, nullptr); }
-    tt::com_release_safe(fs);
     return hr;
 }
 
@@ -962,11 +963,13 @@ public:
             }
         }
     }
-    /* starts delivering from start_ (state_lock_ held; lock_ dropped across downstream NewSegment) */
-    void start_streaming(uint32_t gen, bool set_paused = false)
+    /* starts delivering from start_ (state_lock_ held; lock_ dropped across downstream NewSegment; noinline: distinct i386 fs:0 frame) */
+    [[gnu::noinline]] void start_streaming(uint32_t gen, bool set_paused = false)
     {
         tt::CallRefs refs;
-        std::vector<SplitOut *> streams_snap, dead_snap;
+        tt::BoxVec<SplitOut *> streams_b, dead_b;
+        if (!streams_b.v || !dead_b.v) return;
+        auto &streams_snap = *streams_b.v, &dead_snap = *dead_b.v;
         LONGLONG seg_start = 0, seg_stop = 0;
         double seg_rate = 1.0;
         {

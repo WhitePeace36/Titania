@@ -22049,3 +22049,11 @@ tests/test_h41_p0_wbem_loc_siw06_1440.c   ^test_h41_p0_wbem_loc_siw06_1440\b
 src/xaudio2_voice.cpp                 ^test_h35_p1_xaudio_fx_1440\b
 src/xaudio2_fx.cpp                    ^test_h35_p1_xaudio_fx_1440\b
 tests/test_h35_p1_xaudio_fx_1440.c    ^test_h35_p1_xaudio_fx_1440\b
+# test_h35_p1_av05_06_free_1440: Bug Hunt 35 P1 H35-AV-05 & H35-AV-06 (webservices, comdlg, advpack, dshow_source, media_mv2_dlls, wlanapi)
+src/webservices.cpp                   ^test_h35_p1_av05_06_free_1440\b
+src/comdlg.cpp                        ^test_h35_p1_av05_06_free_1440\b
+src/advpack.cpp                       ^test_h35_p1_av05_06_free_1440\b
+src/dshow_source.cpp                  ^test_h35_p1_av05_06_free_1440\b
+src/media_mv2_dlls.cpp                ^test_h35_p1_av05_06_free_1440\b
+src/wlanapi.cpp                       ^test_h35_p1_av05_06_free_1440\b
+tests/test_h35_p1_av05_06_free_1440.c ^test_h35_p1_av05_06_free_1440\b

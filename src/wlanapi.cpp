@@ -12,6 +12,7 @@
 #include "com.h"
 #include "netlist.h"
 #include "iphlpapi_shared.h"
+#include "util/box_vec.h"
 #include "util/poll_eintr.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
@@ -1284,18 +1285,22 @@ void reap_retired_cbs(wlan_state &st)
     }
 }
 
-void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *data = nullptr, DWORD data_size = 0)
+[[gnu::noinline]] void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *data = nullptr, DWORD data_size = 0)
 {
     wlan_state &st = state();
     reap_retired_cbs(st);
     struct target { size_t idx; uint32_t gen; };
-    std::vector<target> targets;
+    tt::BoxVec<target> targets_b;
+    if (!targets_b.v) return;
+    auto &targets = *targets_b.v;
     {
         tt::ScopedLock l(st.lock);
         for (size_t i = 0; i < st.handles.size(); i++) {
             const wlan_handle &h = st.handles[i];
-            if (h.active && h.callback && (h.notif_src & src))
+            if (h.active && h.callback && (h.notif_src & src)) {
+                if (!tt::try_vec_grow(targets, targets.size() + 1)) break;
                 targets.push_back({ i, h.gen });
+            }
         }
     }
     WLAN_NOTIFICATION_DATA_ nd = {};
@@ -1332,7 +1337,11 @@ void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *da
                     if (h.ignore_dup && h.has_last && h.last_src == src && h.last_code == code && h.last_guid == guid)
                         continue;
                     rec = new (std::nothrow) active_cb_rec{ t.idx, t.gen, self, h.cb_epoch };
-                    if (!rec) continue;
+                    if (!rec || !tt::try_vec_grow(h.active_cbs, h.active_cbs.size() + 1)) {
+                        delete rec;
+                        rec = nullptr;
+                        continue;
+                    }
                     h.has_last = true;
                     h.last_src = src;
                     h.last_code = code;
@@ -1374,14 +1383,16 @@ bool tt_wlan_query_link_impl(const char *ifname, std::string *ssid_out, int *rss
 void on_net_change(void *)
 {
     wlan_state &st = state();
-    std::vector<wlan_if_snap> now = enum_wlan_ifs();
-    for (auto &cur : now) {
-        if (cur.state == WLAN_IF_STATE_CONNECTED)
-            tt_wlan_query_link_impl(cur.ifc.name.c_str(), &cur.ssid, nullptr, nullptr, &cur.secured);
-    }
     struct acm_ev { DWORD code; GUID guid; bool has_cnd; WLAN_CONNECTION_NOTIFICATION_DATA_ cnd; };
-    std::vector<acm_ev> events;
+    tt::BoxVec<acm_ev> events_b;
+    if (!events_b.v) return;
+    auto &events = *events_b.v;
     {
+        std::vector<wlan_if_snap> now = enum_wlan_ifs();
+        for (auto &cur : now) {
+            if (cur.state == WLAN_IF_STATE_CONNECTED)
+                tt_wlan_query_link_impl(cur.ifc.name.c_str(), &cur.ssid, nullptr, nullptr, &cur.secured);
+        }
         tt::ScopedLock l(st.lock);
         auto find_old = [&](const GUID &g) -> const wlan_if_snap * {
             for (const auto &x : st.last_ifs) if (x.guid == g) return &x;
@@ -1390,23 +1401,27 @@ void on_net_change(void *)
         for (const auto &cur : now) {
             const wlan_if_snap *old = find_old(cur.guid);
             if (!old) {
-                events.push_back({ WLAN_NOTIF_ACM_INTERFACE_ARRIVAL, cur.guid, false, {} });
+                if (tt::try_vec_grow(events, events.size() + 1))
+                    events.push_back({ WLAN_NOTIF_ACM_INTERFACE_ARRIVAL, cur.guid, false, {} });
             } else if (old->state != cur.state) {
                 if (cur.state == WLAN_IF_STATE_CONNECTED) {
                     acm_ev ev{ WLAN_NOTIF_ACM_CONNECTION_COMPLETE, cur.guid, true, {} };
                     fill_conn_notif(ev.cnd, cur.ssid, cur.ifc.name, cur.secured);
-                    events.push_back(ev);
+                    if (tt::try_vec_grow(events, events.size() + 1))
+                        events.push_back(ev);
                 } else if (old->state == WLAN_IF_STATE_CONNECTED) {
                     acm_ev ev{ WLAN_NOTIF_ACM_DISCONNECTED, cur.guid, true, {} };
                     fill_conn_notif(ev.cnd, old->ssid, old->ifc.name, old->secured);
-                    events.push_back(ev);
+                    if (tt::try_vec_grow(events, events.size() + 1))
+                        events.push_back(ev);
                 }
             }
         }
         for (const auto &old : st.last_ifs) {
             bool kept = false;
             for (const auto &cur : now) if (cur.guid == old.guid) { kept = true; break; }
-            if (!kept) events.push_back({ WLAN_NOTIF_ACM_INTERFACE_REMOVAL, old.guid, false, {} });
+            if (!kept && tt::try_vec_grow(events, events.size() + 1))
+                events.push_back({ WLAN_NOTIF_ACM_INTERFACE_REMOVAL, old.guid, false, {} });
         }
         st.last_ifs = std::move(now);
     }
