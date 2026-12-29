@@ -80,7 +80,7 @@ inline void release_fx_ref(FxRef &r)
             tt::IUnknown *ob = b->obj;
             delete b;
             tt_program_call prog;
-            tt::UnwindUndo ob_undo(ob, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            tt::UnwindUndo ob_undo(ob, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (ip) tt::com_release_safe(ip);
             ob_undo.end();
             if (ob) tt::com_release_safe(ob);
@@ -101,7 +101,7 @@ struct BufferPin {
 static void release_fx_vec_unwind(void *p)
 {
     auto *v = static_cast<std::vector<FxSlot> *>(p);
-    if (!v) return;
+    if (!v || tt_unwind_ending) return;
     tt::UnwindUndo undo(v, release_fx_vec_unwind);
     while (!v->empty()) {
         FxRef box = std::move(v->back().box);
@@ -675,6 +675,10 @@ void Buffer::iface_down()
         d->lock.lock();
         for (size_t i = 0; i < d->buffers.size(); i++) if (d->buffers[i] == this) { d->buffers.erase(d->buffers.begin() + i); break; }
         d->lock.unlock();
+    }
+    if (fxdata) {
+        tt_heap_free(fxdata);
+        fxdata = nullptr;
     }
     if (!fx.empty()) {
         {
@@ -1545,17 +1549,30 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     struct FxBuild {
         DSEFFECTDESC *descs = nullptr;
         DWORD *res_buf = nullptr;
+        BYTE *copy = nullptr;
         std::vector<FxSlot> slots;
-        ~FxBuild() { free(descs); free(res_buf); }
+        ~FxBuild() { free(descs); free(res_buf); tt_heap_free(copy); }
+        static void drop(void *p)
+        {
+            auto *b = static_cast<FxBuild *>(p);
+            if (!b || tt_unwind_ending) return;
+            tt::UnwindUndo again(b, drop);
+            while (!b->slots.empty()) {
+                FxRef box = std::move(b->slots.back().box);
+                b->slots.pop_back();
+                release_fx_ref(box);
+            }
+            again.end();
+            delete b;
+        }
     };
     auto *st = new (std::nothrow) FxBuild();
     if (!st) return DSERR_OUTOFMEMORY;
     if (count) {
         st->descs = (DSEFFECTDESC *)malloc(desc_bytes);
         st->res_buf = (DWORD *)calloc(count, sizeof(DWORD));
-        if (!st->descs || !st->res_buf) { delete st; return DSERR_OUTOFMEMORY; }
-        memcpy(st->descs, desc, desc_bytes);
-        asm volatile("" : : "r"(st->descs) : "memory");
+        if (!st->descs || !st->res_buf || !tt::try_vec_grow(st->slots, count)) { delete st; return DSERR_OUTOFMEMORY; }
+        if (!tt_probe_peek_copy(st->descs, desc, desc_bytes)) { delete st; return DSERR_INVALIDPARAM; }
         for (DWORD i = 0; i < count; i++)
             if (st->descs[i].dwSize != sizeof(DSEFFECTDESC)) { delete st; return DSERR_INVALIDPARAM; }
     }
@@ -1563,14 +1580,20 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         DsGuard l(dev->lock);
         if (playing || data->locked > 0) { delete st; return DSERR_INVALIDCALL; }
     }
-    auto drop_build = [](void *p) {
-        auto *b = (FxBuild *)p;
-        std::vector<FxSlot> local;
-        local.swap(b->slots);
-        delete b;
-        release_fx_slots(local);
+    tt::UnwindUndo undo(st, FxBuild::drop);
+    auto drain_slots = [&]() {
+        while (!st->slots.empty()) {
+            FxRef box = std::move(st->slots.back().box);
+            st->slots.pop_back();
+            release_fx_ref(box);
+        }
     };
-    tt::UnwindUndo undo(st, drop_build);
+    auto finish_build = [&](HRESULT ret) -> HRESULT {
+        drain_slots();
+        undo.end();
+        delete st;
+        return ret;
+    };
     HRESULT hr = DS_OK_;
     for (DWORD i = 0; i < count; i++) {
         tt::IUnknown *obj = nullptr, *inplace = nullptr;
@@ -1581,8 +1604,11 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         if (r == S_OK && !box) {
             if (core && core->dmo) dmo_detach(core->dmo);
             if (!core) {
-                if (inplace && tt_probe_com_slots(inplace, { 2 }, false)) { tt::AppCall a; inplace->Release(); }
-                if (obj && tt_probe_com_slots(obj, { 2 }, false)) { tt::AppCall a; obj->Release(); }
+                tt_program_call prog;
+                tt::UnwindUndo ob_undo(obj, [](void *p) { if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                if (inplace) tt::com_release_safe(inplace);
+                ob_undo.end();
+                if (obj) tt::com_release_safe(obj);
             } else {
                 if (inplace) inplace->Release();
                 if (obj) obj->Release();
@@ -1604,31 +1630,16 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
          * reason; the buffer is left without effects, its previous ones are gone too (Windows; bug: they stayed) */
         for (DWORD i = 0; i < count; i++) if (st->res_buf[i] == DSFXR_LOCSOFTWARE) st->res_buf[i] = DSFXR_PRESENT;
     }
-    if (results && count && !tt_poke_copy(results, st->res_buf, res_bytes)) {
-        undo.end();
-        std::vector<FxSlot> local;
-        local.swap(st->slots);
-        delete st;
-        release_fx_slots(local);
-        return DSERR_INVALIDPARAM;
-    }
-    undo.end();
-    std::vector<FxSlot> slots;
-    slots.swap(st->slots);
-    delete st;
-    if (hr != DS_OK_) release_fx_slots(slots);
-    std::vector<FxSlot> old;
-    BYTE *copy = nullptr;
-    for (FxSlot &s : slots) {
-        if (s.inplace() && !copy) {
-            copy = (BYTE *)calloc(1, data->len);
-            if (!copy) {
-                release_fx_slots(slots);
-                return DSERR_OUTOFMEMORY;
-            }
+    if (results && count && !tt_probe_poke_copy(results, st->res_buf, res_bytes))
+        return finish_build(DSERR_INVALIDPARAM);
+    if (hr != DS_OK_) drain_slots();
+    for (FxSlot &s : st->slots) {
+        if (s.inplace() && !st->copy) {
+            st->copy = (BYTE *)tt_heap_alloc(data->len ? data->len : 1u, true);
+            if (!st->copy) return finish_build(DSERR_OUTOFMEMORY);
         }
     }
-    for (FxSlot &s : slots)
+    for (FxSlot &s : st->slots)
         if (s.core() && s.core()->dmo) dmo_attach(s.core()->dmo, wfx.data(), wfx.size(), dev->rate);   /* outside the device lock (lock order) */
     /* fx, fxdata and fx_jobs change only while the mixer runs no effects unlocked. fx_lock keeps Play out until the
      * effects are set (it would start the buffer with them half set); not held while waiting: an effect's Process
@@ -1639,70 +1650,44 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         if (!__atomic_load_n(&dev->fx_inflight, __ATOMIC_ACQUIRE)) break;
         dev->lock.unlock();
         fx_lock.unlock();
-        if (t_mixer_dev == dev || tt_process_only_exiter()) {   /* from an effect's own code on the mixer thread, or process exiting */
-            free(copy);
-            release_fx_slots(slots);
-            return DSERR_INVALIDCALL;
-        }
+        if (t_mixer_dev == dev || tt_process_only_exiter())   /* from an effect's own code on the mixer thread, or process exiting */
+            return finish_build(DSERR_INVALIDCALL);
         uint32_t v = 1;   /* (a thread that is ended or stopped in this wait leaves only the mark, which the next wake takes away) */
         if (__atomic_compare_exchange_n(&dev->fx_inflight, &v, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || v == 2u) {
-            if (tt_process_only_exiter()) {
-                free(copy);
-                release_fx_slots(slots);
-                return DSERR_INVALIDCALL;
-            }
+            if (tt_process_only_exiter()) return finish_build(DSERR_INVALIDCALL);
             tt_futex_wait(&dev->fx_inflight, 2u, NULL);
         }
     }
     if (playing || data->locked > 0) {   /* played or locked since the check above */
         dev->lock.unlock();
         fx_lock.unlock();
-        free(copy);
-        release_fx_slots(slots);
-        return DSERR_INVALIDCALL;
+        return finish_build(DSERR_INVALIDCALL);
     }
     {
-        size_t k = (copy != nullptr && fxdata == nullptr) ? 1 : 0;   /* a job per buffer with application effects */
+        size_t k = (st->copy != nullptr && fxdata == nullptr) ? 1 : 0;   /* a job per buffer with application effects */
         for (Buffer *b : dev->buffers) k += (b->fxdata != nullptr);
-        if (dev->fx_jobs.capacity() < k) {
-            size_t cur = dev->fx_jobs.capacity();
-            size_t grow = (cur && cur <= SIZE_MAX / 2 && cur * 2 > k) ? cur * 2 : k;
-            size_t bytes = 0, exact_bytes = 0;
-            if (grow <= dev->fx_jobs.max_size() &&
-                tt::checked_mul(grow, sizeof(dev->fx_jobs[0]), &bytes) &&
-                tt::try_alloc_probe(bytes)) {
-                dev->fx_jobs.reserve(grow);
-            } else if (grow > k && k <= dev->fx_jobs.max_size() &&
-                       tt::checked_mul(k, sizeof(dev->fx_jobs[0]), &exact_bytes) &&
-                       tt::try_alloc_probe(exact_bytes)) {
-                dev->fx_jobs.reserve(k);
-            } else {
-                dev->lock.unlock();
-                fx_lock.unlock();
-                free(copy);
-                release_fx_slots(slots);
-                return DSERR_OUTOFMEMORY;
-            }
+        if (!tt::try_vec_grow(dev->fx_jobs, k)) {
+            dev->lock.unlock();
+            fx_lock.unlock();
+            return finish_build(DSERR_OUTOFMEMORY);
         }
-        for (FxSlot &s : slots) {
+        for (FxSlot &s : st->slots) {
             if (!s.core()) continue;
             if (!s.core()->pin) { dev->addref(); s.core()->pin = dev; }   /* the device outlives every lock read of the core */
             s.core()->set_lock(&dev->dsp_lock);
         }
-        old.swap(fx);
-        fx.swap(slots);
-        std::swap(fxdata, copy);
+        st->slots.swap(fx);
+        std::swap(fxdata, st->copy);
         fx_count = 0;
         {   /* a parameter change in progress on another thread ends first */
             tt::ScopedLock dl(dev->dsp_lock);
-            for (FxSlot &s : old) if (s.core()) s.core()->set_lock(nullptr);
+            for (FxSlot &s : st->slots) if (s.core()) s.core()->set_lock(nullptr);
         }
         dev->lock.unlock();
     }
     fx_lock.unlock();
-    free(copy);
-    release_fx_slots(old);   /* unpins outside all locks; concurrent GetObjectInPath/Play keep their own FxRef */
-    return hr;
+    /* unpins old slots and frees old fxdata outside all locks with undo armed across guest Release() */
+    return finish_build(hr);
 }
 
 HRESULT WINAPI Buffer::AcquireResources(DWORD aflags, DWORD count, DWORD *results)

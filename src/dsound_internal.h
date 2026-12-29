@@ -739,7 +739,7 @@ public:
             for (FxSlot &s : fx) if (s.core()) s.core()->set_lock(nullptr);
         }
         fx.clear();
-        free(fxdata);
+        tt_heap_free(fxdata);
         if (data && !__atomic_sub_fetch(&data->refs, 1, __ATOMIC_ACQ_REL)) delete data;
         dev->release();
     }

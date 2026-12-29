@@ -22215,3 +22215,8 @@ src/winspool.cpp                          ^test_h46_p1_winspool_c32ext_1440\b
 src/winspool_ext.cpp                      ^test_h46_p1_winspool_c32ext_1440\b
 src/crypt32_ext.cpp                       ^test_h46_p1_winspool_c32ext_1440\b
 tests/test_h46_p1_winspool_c32ext_1440.c  ^test_h46_p1_winspool_c32ext_1440\b
+# test_h45_p0_dsound_msacm_1440: Hunt 45 P0/P1 H45-MA-01, H45-MA-06, H45-MA-10 (dsound, dsound_capture, msacm)
+src/dsound.cpp                        ^test_h45_p0_dsound_msacm_1440\b
+src/dsound_capture.cpp                ^test_h45_p0_dsound_msacm_1440\b
+src/msacm.cpp                         ^test_h45_p0_dsound_msacm_1440\b
+tests/test_h45_p0_dsound_msacm_1440.c ^test_h45_p0_dsound_msacm_1440\b

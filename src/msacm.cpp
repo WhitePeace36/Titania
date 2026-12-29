@@ -17,6 +17,7 @@
 #include "acm.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #include "util/mpeg_audio.h"
@@ -819,7 +820,18 @@ struct FuncDrv {
     bool closing = false, gone = false, retired = false;   /* in the CLOSE that acmDriverRemove sends; removed */
     FuncDrv *next_retired = nullptr;
 };
-std::set<FuncDrv *> func_drvs;   /* acmDriverAdd(ACM_DRIVERADDF_FUNCTION), under `lock` */
+template <class T> static bool vec_has(const std::vector<T *> &v, T *p)
+{
+    for (T *x : v) if (x == p) return true;
+    return false;
+}
+template <class T> static bool vec_erase(std::vector<T *> &v, T *p)
+{
+    for (size_t i = 0; i < v.size(); i++)
+        if (v[i] == p) { v[i] = v.back(); v.pop_back(); return true; }
+    return false;
+}
+std::vector<FuncDrv *> func_drvs;   /* acmDriverAdd(ACM_DRIVERADDF_FUNCTION), under `lock` */
 FuncDrv *retired_func_drvs = nullptr;   /* under `lock` */
 
 void acm_drain_retired()
@@ -848,7 +860,7 @@ public:
     __attribute__((always_inline)) explicit FuncDrvUse(HANDLE h) : on_unwind_(nullptr, [](void *p) { if (p) { tt::PlainLock l(lock); left((FuncDrv *)p); } }, true)
     {
         tt::ScopedLock l(lock);
-        if (!func_drvs.count((FuncDrv *)h) || (((FuncDrv *)h)->remover && !tt_pin_count(h)) || !tt_pin_add(h)) return;   /* (in a call it waits for: yes) */
+        if (!vec_has(func_drvs, (FuncDrv *)h) || (((FuncDrv *)h)->remover && !tt_pin_count(h)) || !tt_pin_add(h)) return;   /* (in a call it waits for: yes) */
         fd_ = (FuncDrv *)h;
         fd_->users++;
         on_unwind_.held(fd_);
@@ -860,7 +872,7 @@ public:
 };
 
 struct Notify { uint32_t magic = 0x4E4F5446; HANDLE hwnd; UINT msg; };
-std::set<Notify *> notifies;     /* acmDriverAdd(ACM_DRIVERADDF_NOTIFYHWND), under `lock` */
+std::vector<Notify *> notifies;     /* acmDriverAdd(ACM_DRIVERADDF_NOTIFYHWND), under `lock` */
 
 Drv *drv_id(HANDLE h) { for (auto &d : drvs) if ((HANDLE)&d == h) return &d; return nullptr; }
 Drv *drv_open(HANDLE h) { tt::ScopedLock l(lock); return open_drv_live_locked((OpenDrv *)h) ? ((OpenDrv *)h)->drv : nullptr; }
@@ -1047,8 +1059,7 @@ static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWOR
     if (!st) return MMSYSERR_INVALHANDLE;
     if (!h || !tt_mem_writable(h, sizeof *h)) return MMSYSERR_INVALPARAM;
     ACMSTREAMHEADER_ hdr = {};
-    memcpy(&hdr, h, sizeof hdr);
-    asm volatile("" : "+m"(hdr));
+    if (!tt_probe_peek_copy(&hdr, h, sizeof hdr)) return MMSYSERR_INVALPARAM;
     if (hdr.cbStruct < sizeof hdr) return MMSYSERR_INVALPARAM;
     if (flags & ~(CONVERT_BLOCKALIGN | CONVERT_START | CONVERT_END)) return MMSYSERR_INVALFLAG;
     if (!(hdr.fdwStatus & STATUS_PREPARED)) return ACMERR_UNPREPARED;
@@ -1089,16 +1100,21 @@ static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWOR
 #if !TT_64
     if (hdr.cbDstLength > probe_dst) hdr.cbDstLength = probe_dst;
 #endif
-    h->fdwStatus &= ~STATUS_DONE;
+    DWORD st_val = hdr.fdwStatus & ~STATUS_DONE;
+    if (!tt_probe_poke_copy(&h->fdwStatus, &st_val, sizeof st_val)) return MMSYSERR_INVALPARAM;
     MMRESULT cr;
     {
         tt::UnwindLock cl(st->convert_lock);
         cr = convert(st, &hdr, flags);
     }
-    h->cbSrcLengthUsed = hdr.cbSrcLengthUsed;
-    h->cbDstLengthUsed = hdr.cbDstLengthUsed;
+    if (!tt_probe_poke_copy(&h->cbSrcLengthUsed, &hdr.cbSrcLengthUsed, sizeof hdr.cbSrcLengthUsed) ||
+        !tt_probe_poke_copy(&h->cbDstLengthUsed, &hdr.cbDstLengthUsed, sizeof hdr.cbDstLengthUsed))
+        return MMSYSERR_INVALPARAM;
     if (cr) return cr;
-    h->fdwStatus |= STATUS_DONE;
+    DWORD cur_st = st_val;
+    if (!tt_probe_peek_copy(&cur_st, &h->fdwStatus, sizeof cur_st)) return MMSYSERR_INVALPARAM;
+    cur_st |= STATUS_DONE;
+    if (!tt_probe_poke_copy(&h->fdwStatus, &cur_st, sizeof cur_st)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 
@@ -1112,8 +1128,8 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
     if (had && !(drv = drv_open(had))) return MMSYSERR_INVALHANDLE;
     if (cb < sizeof(WFX) - 2) return MMSYSERR_INVALPARAM;
     WFX s = {}, d = {};
-    memcpy(&s, wsrc, sizeof s - 2);
-    memcpy(&d, wdst, sizeof d - 2);
+    if (!tt_probe_peek_copy(&s, wsrc, sizeof s - 2) || !tt_probe_peek_copy(&d, wdst, sizeof d - 2))
+        return MMSYSERR_INVALPARAM;
     WORD tag = flags & F_TAG ? d.tag : s.tag == TAG_PCM || tag_info(s.tag) ? TAG_PCM : 0;
     /* a codec suggests its own format for PCM (Windows); a tag outside the driver is not possible */
     if (drv && !(flags & F_TAG) && s.tag == TAG_PCM && drv->support == SUPPORT_CODEC) tag = drv->tags[1];
@@ -1148,7 +1164,7 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
     } else if (!parse(out, &fd) || !pick(fs, fd, &k)) return drv ? ACMERR_NOTPOSSIBLE : MMSYSERR_NODRIVER;
     else if (drv && drv_for(k, fs.tag, fd.tag) != drv) return ACMERR_NOTPOSSIBLE;
     else if (Drv *by = drv_for(k, fs.tag, fd.tag); !drv && by && by->disabled) return ACMERR_NOTPOSSIBLE;
-    memcpy(wdst, out, copy_sz);
+    if (!tt_probe_poke_copy(wdst, out, copy_sz)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 
@@ -1183,8 +1199,12 @@ static WINAPI MMRESULT tt_acmMetrics(HANDLE hao, UINT metric, void *out)
     if (!out || !tt_mem_writable(out, sizeof(DWORD))) return MMSYSERR_INVALPARAM;
     if (hao && metric < 50) return MMSYSERR_NOTSUPPORTED;   /* the counts are global */
     if (hao && !drv) return MMSYSERR_NOTSUPPORTED;          /* a stream has no format sizes of its own */
-    if (metric == 51) { *(DWORD *)out = 0; return ACMERR_NOTPOSSIBLE; }
-    *(DWORD *)out = v;
+    if (metric == 51) {
+        DWORD z = 0;
+        if (!tt_probe_poke_copy(out, &z, sizeof z)) return MMSYSERR_INVALPARAM;
+        return ACMERR_NOTPOSSIBLE;
+    }
+    if (!tt_probe_poke_copy(out, &v, sizeof v)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 
@@ -1193,7 +1213,7 @@ static bool probe_acm_struct(T *p, DWORD min_cb = (DWORD)sizeof(T), DWORD *out_c
 {
     if (!p || !tt_mem_writable(p, min_cb)) return false;
     DWORD cb = 0;
-    memcpy(&cb, &p->cbStruct, sizeof cb);
+    if (!tt_probe_peek_copy(&cb, &p->cbStruct, sizeof cb)) return false;
     if (cb < min_cb || !tt_mem_writable(p, cb)) return false;
     if (out_cb) *out_cb = cb;
     return true;
@@ -1637,7 +1657,8 @@ static WINAPI MMRESULT tt_acmDriverID(HANDLE hao, HANDLE *phadid, DWORD flags)
     if (!d) return MMSYSERR_INVALHANDLE;
     if (!phadid || !tt_mem_writable(phadid, sizeof(*phadid))) return MMSYSERR_INVALPARAM;
     if (flags) return MMSYSERR_INVALFLAG;
-    *phadid = (HANDLE)d;
+    HANDLE h = (HANDLE)d;
+    if (!tt_probe_poke_copy(phadid, &h, sizeof h)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 /* what acmDriverAdd asks a driver that is open. Recorded on Windows 11 (run16 p5_sweep169, q1440.acm.steps.add): the details, each
@@ -1659,6 +1680,7 @@ static MMRESULT ask_driver(FuncDrv *fd)
     call_drv(fd->proc, fd->drv_id, (HANDLE)fd, 0x600B /* ACMDM_DRIVER_ABOUT */, -1, 0);
     return MMSYSERR_NOERROR;
 }
+static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags);
 /* installable drivers are not loaded (the built-in codecs cover what Windows ships); the
  * notification window of ACM_DRIVERADDF_NOTIFYHWND is accepted */
 static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags, bool wide)
@@ -1671,8 +1693,21 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
         Notify *n = new (std::nothrow) Notify;
         if (!n) return MMSYSERR_NOMEM;
         n->hwnd = (HANDLE)lp; n->msg = prio;
-        { tt::ScopedLock l(lock); notifies.insert(n); }
-        *phadid = (HANDLE)n;
+        {
+            tt::ScopedLock l(lock);
+            if (!tt::try_vec_grow(notifies, notifies.size() + 1)) {
+                l.unlock();
+                delete n;
+                return MMSYSERR_NOMEM;
+            }
+            notifies.push_back(n);
+        }
+        HANDLE h_out = (HANDLE)n;
+        if (!tt_probe_poke_copy(phadid, &h_out, sizeof h_out)) {
+            tt::ScopedLock l(lock);
+            if (vec_erase(notifies, n)) { tt::kill_magic(n->magic); l.unlock(); delete n; }
+            return MMSYSERR_INVALPARAM;
+        }
         return MMSYSERR_NOERROR;
     }
     case 3: {   /* ACM_DRIVERADDF_FUNCTION */
@@ -1705,16 +1740,30 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
             delete fd;
             return dr;
         }
-        HANDLE h_out = (HANDLE)fd;
-        if (!tt_poke_copy(phadid, &h_out, sizeof h_out)) {
+        bool added_ok = false;
+        {
+            tt::ScopedLock l(lock);
+            if (tt::try_vec_grow(func_drvs, func_drvs.size() + 1)) {
+                static unsigned added;
+                fd->nr = ++added;
+                func_drvs.push_back(fd);
+                fd_undo.end();
+                added_ok = true;
+            }
+        }
+        if (!added_ok) {
             call_drv(proc, did, (HANDLE)fd, 0x0004 /* DRV_CLOSE */, 0, 0);
             call_drv(proc, 0, (HANDLE)fd, 0x0005 /* DRV_DISABLE */, 0, 0);
             call_drv(proc, 0, (HANDLE)fd, 0x0006 /* DRV_FREE */, 0, 0);
             fd_undo.end();
             delete fd;
+            return MMSYSERR_NOMEM;
+        }
+        HANDLE h_out = (HANDLE)fd;
+        if (!tt_probe_poke_copy(phadid, &h_out, sizeof h_out)) {
+            tt_acmDriverRemove((HANDLE)fd, 0);
             return MMSYSERR_INVALPARAM;
         }
-        { tt::ScopedLock l(lock); static unsigned added; fd->nr = ++added; func_drvs.insert(fd); fd_undo.end(); }
         tt_set_last_error(0);   /* (recorded, as above) */
         return MMSYSERR_NOERROR;
     }
@@ -1762,11 +1811,11 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
     }, true);
     {
         tt::ScopedLock l(lock);
-        if (notifies.count((Notify *)hadid)) {
+        if (vec_has(notifies, (Notify *)hadid)) {
             if (flags) return MMSYSERR_INVALFLAG;
-            Notify *n = (Notify *)hadid; notifies.erase(n); tt::kill_magic(n->magic); delete n; return MMSYSERR_NOERROR;
+            Notify *n = (Notify *)hadid; vec_erase(notifies, n); tt::kill_magic(n->magic); delete n; return MMSYSERR_NOERROR;
         }
-        if (func_drvs.count((FuncDrv *)hadid)) {
+        if (vec_has(func_drvs, (FuncDrv *)hadid)) {
             if (flags) return MMSYSERR_INVALFLAG;
             fd = (FuncDrv *)hadid;
             void *me = tt_current();
@@ -1800,7 +1849,7 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
     {
         tt::ScopedLock l(lock);
         gone = fd->gone;
-        if (!gone) { func_drvs.erase(fd); fd->gone = true; }
+        if (!gone) { vec_erase(func_drvs, fd); fd->gone = true; }
         del = remove_done_locked(fd);
         on_unwind.end();
     }
@@ -1817,7 +1866,7 @@ static WINAPI MMRESULT tt_acmDriverPriority(HANDLE hadid, DWORD prio, DWORD flag
     Drv *d = drv_id(hadid);
     if (!d) {
         tt::ScopedLock l(lock);
-        return notifies.count((Notify *)hadid) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
+        return vec_has(notifies, (Notify *)hadid) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
     }
     if (prio > NDRV) return MMSYSERR_INVALPARAM;   /* 0 keeps the place, 1..n moves (the order is fixed here) */
     tt::ScopedLock l(lock);

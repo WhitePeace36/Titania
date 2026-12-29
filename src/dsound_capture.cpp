@@ -53,7 +53,7 @@ public:
         if (client) client->Release();
         if (event) k32().CloseHandle(event);
         if (quit) k32().CloseHandle(quit);
-        free(mem);
+        tt_heap_free(mem);
         pthread_mutex_destroy(&lock);
         pthread_mutex_destroy(&ctrl_lock);
     }
@@ -388,7 +388,7 @@ public:
         if (!b) return DSERR_OUTOFMEMORY;
         b->block = f.block;
         b->len = (d.dwBufferBytes + f.block - 1) / f.block * f.block;
-        b->mem = (BYTE *)calloc(1, b->len);
+        b->mem = (BYTE *)tt_heap_alloc(b->len, true);
         if (!b->mem) { delete b; return DSERR_OUTOFMEMORY; }
         b->silence = f.kind == K_U8 ? 0x80 : 0;
         if (b->silence) memset(b->mem, 0x80, b->len);
@@ -581,19 +581,41 @@ struct EnumData { void *Callback; void *Context; };
 enum { DSDEV_TYPE_WDM = 2 };
 
 class PrivateProps final : public tt::Com<PrivateProps, IKsPropertySet> {
+    template <class C> struct GuestStr {
+        C *ptr = nullptr;
+        size_t len = 0;
+        GuestStr() = default;
+        GuestStr(C *p, size_t n) : ptr(p), len(n) {}
+        GuestStr(GuestStr &&o) noexcept : ptr(o.ptr), len(o.len) { o.ptr = nullptr; o.len = 0; }
+        GuestStr &operator=(GuestStr &&o) noexcept
+        {
+            if (this != &o) { tt_heap_free(ptr); ptr = o.ptr; len = o.len; o.ptr = nullptr; o.len = 0; }
+            return *this;
+        }
+        ~GuestStr() { tt_heap_free(ptr); }
+        GuestStr(const GuestStr &) = delete;
+        GuestStr &operator=(const GuestStr &) = delete;
+    };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<std::vector<WCHAR>> wkeep_;
-    std::vector<std::vector<char>> akeep_;
+    std::vector<GuestStr<WCHAR>> wkeep_;
+    std::vector<GuestStr<char>> akeep_;
 public:
     ~PrivateProps() { pthread_mutex_destroy(&lock_); }
 private:
-    /* a string the property set keeps: the same text is handed out once, so a program that asks
+    /* a string the property set keeps in <2 GiB guest heap: the same text is handed out once, so a program that asks
      * again and again does not grow the set (lock_ held) */
-    template <class C> static C *keep(std::vector<std::vector<C>> &store, std::vector<C> &&v)
+    template <class C> static C *keep(std::vector<GuestStr<C>> &store, const C *src, size_t len)
     {
-        for (std::vector<C> &k : store) if (k == v) return k.data();
-        store.push_back(std::move(v));
-        return store.back().data();
+        size_t bytes = 0;
+        if (!tt::checked_mul(len, sizeof(C), &bytes)) return nullptr;
+        for (const GuestStr<C> &k : store)
+            if (k.len == len && (!bytes || !memcmp(k.ptr, src, bytes))) return k.ptr;
+        if (!tt::try_vec_grow(store, store.size() + 1)) return nullptr;
+        C *p = (C *)tt_heap_alloc(bytes ? bytes : sizeof(C), true);
+        if (!p) return nullptr;
+        if (bytes) memcpy(p, src, bytes);
+        store.emplace_back(p, len);
+        return p;
     }
     /* the device interface path Windows reports: \\?\SWD#MMDEVAPI#<endpoint id>#{render/capture interface class} */
     static std::vector<WCHAR> interface_path(const DsDevInfo &d)
@@ -624,7 +646,7 @@ private:
         for (DsDevInfo &e : ds_devices()) if (e.guid == g) { *out = e; return true; }
         return false;
     }
-    void fill_w(const DsDevInfo &d, DescW *w, bool store)
+    bool fill_w(const DsDevInfo &d, DescW *w, bool store)
     {
         std::vector<WCHAR> iface = interface_path(d);
         w->Type = DSDEV_TYPE_WDM; w->DataFlow = d.flow; w->DeviceId = d.guid; w->WaveDeviceId = d.wave_id;
@@ -632,25 +654,29 @@ private:
             WCHAR *desc, *mod, *ifc;
             {
                 tt::ScopedLock l(lock_);
-                desc = keep(wkeep_, std::vector<WCHAR>(d.name));
-                mod = keep(wkeep_, std::vector<WCHAR>(d.id));
-                ifc = keep(wkeep_, std::move(iface));
+                desc = keep(wkeep_, d.name.data(), d.name.size());
+                mod = keep(wkeep_, d.id.data(), d.id.size());
+                ifc = keep(wkeep_, iface.data(), iface.size());
             }
+            if (!desc || !mod || !ifc) return false;
             w->Description = desc; w->Module = mod; w->Interface = ifc;
         }
+        return true;
     }
-    void fill_a(const DsDevInfo &d, DescA *a)
+    bool fill_a(const DsDevInfo &d, DescA *a)
     {
         std::vector<char> dn = narrow(d.name), di = narrow(d.id), ifc_s = narrow(interface_path(d));
         a->Type = DSDEV_TYPE_WDM; a->DataFlow = d.flow; a->DeviceId = d.guid; a->WaveDeviceId = d.wave_id;
         char *desc, *mod, *ifc;
         {
             tt::ScopedLock l(lock_);
-            desc = keep(akeep_, std::move(dn));
-            mod = keep(akeep_, std::move(di));
-            ifc = keep(akeep_, std::move(ifc_s));
+            desc = keep(akeep_, dn.data(), dn.size());
+            mod = keep(akeep_, di.data(), di.size());
+            ifc = keep(akeep_, ifc_s.data(), ifc_s.size());
         }
+        if (!desc || !mod || !ifc) return false;
         a->Description = desc; a->Module = mod; a->Interface = ifc;
+        return true;
     }
     static void fill_1(const DsDevInfo &d, Desc1 *o)
     {
@@ -687,8 +713,7 @@ public:
         static const ULONG sizes[9] = { 0, sizeof(WaveMapA), sizeof(Desc1), sizeof(EnumData), sizeof(WaveMapW), sizeof(DescA), sizeof(DescW),
                                         sizeof(EnumData), sizeof(EnumData) };
         if (ret) {
-            if (!tt_mem_writable(ret, sizeof(*ret))) return E_POINTER;
-            *ret = sizes[id];
+            if (!tt_mem_writable(ret, sizeof(*ret)) || !tt_probe_poke_copy(ret, &sizes[id], sizeof(*ret))) return E_POINTER;
         }
         if (!data || ndata < sizes[id]) return E_INVALIDARG;
         bool writes_data = (id == 1 || id == 2 || id == 4 || id == 5 || id == 6);
@@ -699,7 +724,7 @@ public:
             std::vector<WCHAR> name;
             if (id == 1) {
                 WaveMapA wm;
-                memcpy(&wm, data, sizeof(wm));
+                if (!tt_probe_peek_copy(&wm, data, sizeof(wm))) return E_INVALIDARG;
                 flow = wm.DataFlow;
                 std::string a;
                 if (!wm.DeviceName || !tt_read_guest_astr(wm.DeviceName, a, 4096)) return DSERR_INVALIDPARAM;
@@ -708,7 +733,7 @@ public:
                 if (n > 0) k32().MultiByteToWideChar(0, 0, a.c_str(), -1, name.data(), n);
             } else {
                 WaveMapW wm;
-                memcpy(&wm, data, sizeof(wm));
+                if (!tt_probe_peek_copy(&wm, data, sizeof(wm))) return E_INVALIDARG;
                 flow = wm.DataFlow;
                 std::u16string w;
                 if (!wm.DeviceName || !tt_read_guest_wstr(wm.DeviceName, w, 4096)) return DSERR_INVALIDPARAM;
@@ -723,60 +748,102 @@ public:
                 bool same = (len == full || (len == 31 && full > 31)) && !memcmp(name.data(), e.name.data(), len * sizeof(WCHAR));
                 if (!same) continue;
                 size_t off = id == 1 ? offsetof(WaveMapA, DeviceId) : offsetof(WaveMapW, DeviceId);
-                memcpy((BYTE *)data + off, &e.guid, sizeof(GUID));
+                if (!tt_probe_poke_copy((BYTE *)data + off, &e.guid, sizeof(GUID))) return E_INVALIDARG;
                 return S_OK;
             }
             return DSERR_INVALIDPARAM;
         }
         case 2: case 5: case 6: {   /* DESCRIPTION_1/A/W */
             GUID want;
-            memcpy(&want, id == 2 ? (const BYTE *)data : (const BYTE *)data + offsetof(DescA, DeviceId), sizeof(want));
+            if (!tt_probe_peek_copy(&want, id == 2 ? (const BYTE *)data : (const BYTE *)data + offsetof(DescA, DeviceId), sizeof(want)))
+                return E_INVALIDARG;
             DsDevInfo d;
             if (!lookup(want, &d)) return E_PROP_ID_UNSUPPORTED_;
-            if (id == 2) { Desc1 o; fill_1(d, &o); memcpy(data, &o, sizeof(o)); }
-            else if (id == 5) { DescA o; fill_a(d, &o); memcpy(data, &o, sizeof(o)); }
-            else { DescW o; fill_w(d, &o, true); memcpy(data, &o, sizeof(o)); }
+            if (id == 2) {
+                Desc1 o = {}; fill_1(d, &o);
+                if (!tt_probe_poke_copy(data, &o, sizeof(o))) return E_INVALIDARG;
+            } else if (id == 5) {
+                DescA o = {};
+                if (!fill_a(d, &o)) return E_OUTOFMEMORY;
+                if (!tt_probe_poke_copy(data, &o, sizeof(o))) return E_INVALIDARG;
+            } else {
+                DescW o = {};
+                if (!fill_w(d, &o, true)) return E_OUTOFMEMORY;
+                if (!tt_probe_poke_copy(data, &o, sizeof(o))) return E_INVALIDARG;
+            }
             return S_OK;
         }
         default: {   /* ENUMERATE_1/A/W: render devices, then capture devices, until the callback says stop */
             EnumData e;
-            memcpy(&e, data, sizeof(e));
+            if (!tt_probe_peek_copy(&e, data, sizeof(e))) return E_INVALIDARG;
             if (!e.Callback || !tt_code_callable(e.Callback)) return E_INVALIDARG;
             struct EnumCtx {
                 std::vector<DsDevInfo> devs;
-                std::vector<char> nm, md, ifc_a;
-                std::vector<WCHAR> ifc_w;
+                void *stage = nullptr;
+                ~EnumCtx() { tt_heap_free(stage); }
             };
             EnumCtx *ec = new (std::nothrow) EnumCtx();
             if (!ec) return E_OUTOFMEMORY;
             ec->devs = ds_devices();
             tt::UnwindUndo undo(ec, [](void *p) { delete (EnumCtx *)p; });
+            HRESULT hr = S_OK;
             for (DsDevInfo &d : ec->devs) {
                 BOOL go;
                 if (id == 3) {
-                    Desc1 o; fill_1(d, &o);
-                    tt::AppCall app;
-                    go = ((BOOL (WINAPI *)(Desc1 *, void *))e.Callback)(&o, e.Context);
+                    auto *o = (Desc1 *)tt_heap_alloc(sizeof(Desc1), true);
+                    if (!o) { hr = E_OUTOFMEMORY; break; }
+                    ec->stage = o;
+                    fill_1(d, o);
+                    { tt::AppCall app; go = ((BOOL (WINAPI *)(Desc1 *, void *))e.Callback)(o, e.Context); }
                 } else if (id == 7) {
-                    DescA o;
-                    ec->nm = narrow(d.name); ec->md = narrow(d.id); ec->ifc_a = narrow(interface_path(d));
-                    o.Type = DSDEV_TYPE_WDM; o.DataFlow = d.flow; o.DeviceId = d.guid; o.WaveDeviceId = d.wave_id;
-                    o.Description = ec->nm.data(); o.Module = ec->md.data(); o.Interface = ec->ifc_a.data();
-                    tt::AppCall app;
-                    go = ((BOOL (WINAPI *)(DescA *, void *))e.Callback)(&o, e.Context);
+                    DescA *o = nullptr;
+                    {
+                        std::vector<char> nm = narrow(d.name), md = narrow(d.id), ifc_a = narrow(interface_path(d));
+                        size_t off_nm = sizeof(DescA), off_md = 0, off_ifc = 0, total = 0;
+                        if (!tt::checked_add(off_nm, nm.size(), &off_md) ||
+                            !tt::checked_add(off_md, md.size(), &off_ifc) ||
+                            !tt::checked_add(off_ifc, ifc_a.size(), &total)) { hr = E_OUTOFMEMORY; break; }
+                        BYTE *blk = (BYTE *)tt_heap_alloc(total, true);
+                        if (!blk) { hr = E_OUTOFMEMORY; break; }
+                        ec->stage = blk;
+                        o = (DescA *)blk;
+                        o->Type = DSDEV_TYPE_WDM; o->DataFlow = d.flow; o->DeviceId = d.guid; o->WaveDeviceId = d.wave_id;
+                        o->Description = (char *)(blk + off_nm); memcpy(o->Description, nm.data(), nm.size());
+                        o->Module = (char *)(blk + off_md); memcpy(o->Module, md.data(), md.size());
+                        o->Interface = (char *)(blk + off_ifc); memcpy(o->Interface, ifc_a.data(), ifc_a.size());
+                    }
+                    { tt::AppCall app; go = ((BOOL (WINAPI *)(DescA *, void *))e.Callback)(o, e.Context); }
                 } else {
-                    DescW o;
-                    ec->ifc_w = interface_path(d);
-                    fill_w(d, &o, false);
-                    o.Description = d.name.data(); o.Module = d.id.data(); o.Interface = ec->ifc_w.data();
-                    tt::AppCall app;
-                    go = ((BOOL (WINAPI *)(DescW *, void *))e.Callback)(&o, e.Context);
+                    DescW *o = nullptr;
+                    {
+                        std::vector<WCHAR> ifc_w = interface_path(d);
+                        size_t sz_nm = 0, sz_md = 0, sz_ifc = 0;
+                        size_t off_nm = (sizeof(DescW) + alignof(WCHAR) - 1) & ~(alignof(WCHAR) - 1);
+                        size_t off_md = 0, off_ifc = 0, total = 0;
+                        if (!tt::checked_mul(d.name.size(), sizeof(WCHAR), &sz_nm) ||
+                            !tt::checked_mul(d.id.size(), sizeof(WCHAR), &sz_md) ||
+                            !tt::checked_mul(ifc_w.size(), sizeof(WCHAR), &sz_ifc) ||
+                            !tt::checked_add(off_nm, sz_nm, &off_md) ||
+                            !tt::checked_add(off_md, sz_md, &off_ifc) ||
+                            !tt::checked_add(off_ifc, sz_ifc, &total)) { hr = E_OUTOFMEMORY; break; }
+                        BYTE *blk = (BYTE *)tt_heap_alloc(total, true);
+                        if (!blk) { hr = E_OUTOFMEMORY; break; }
+                        ec->stage = blk;
+                        o = (DescW *)blk;
+                        fill_w(d, o, false);
+                        o->Description = (WCHAR *)(blk + off_nm); memcpy(o->Description, d.name.data(), sz_nm);
+                        o->Module = (WCHAR *)(blk + off_md); memcpy(o->Module, d.id.data(), sz_md);
+                        o->Interface = (WCHAR *)(blk + off_ifc); memcpy(o->Interface, ifc_w.data(), sz_ifc);
+                    }
+                    { tt::AppCall app; go = ((BOOL (WINAPI *)(DescW *, void *))e.Callback)(o, e.Context); }
                 }
+                tt_heap_free(ec->stage);
+                ec->stage = nullptr;
                 if (!go) break;
             }
             undo.end();
             delete ec;
-            return S_OK;
+            return hr;
         }
         }
     }
