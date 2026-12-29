@@ -927,13 +927,18 @@ href create(int kind, inet *parent, DWORD_PTR ctx)
 }
 void *publish(inet *h)
 {
-    tt::ScopedWrLock l(hmap_mu);
-    if (!hmap) hmap = new (std::nothrow) std::unordered_map<uintptr_t, inet *>();
-    if (!hmap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    uintptr_t id = ++hnext;
-    h->self = (void *)id;
-    (*hmap)[id] = ref(h);
-    return h->self;
+    {
+        tt::ScopedWrLock l(hmap_mu);
+        if (!hmap) hmap = new (std::nothrow) std::unordered_map<uintptr_t, inet *>();
+        if (hmap && hash_insert_oom_ok(*hmap)) {
+            uintptr_t id = ++hnext;
+            h->self = (void *)id;
+            (*hmap)[id] = ref(h);
+            return h->self;
+        }
+    }
+    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return nullptr;
 }
 void created(inet *h)
 {
@@ -7744,7 +7749,9 @@ CacheIndexSnap snap_index_locked()
     }
     for (const auto &kv : *g_cache_entries) {
         auto it = g_cache_saved->find(kv.first);
-        if (it == g_cache_saved->end() || it->second != cache_entry_hash(kv.second)) s = snap_entry_locked(kv.second);
+        if (it == g_cache_saved->end() || it->second != cache_entry_hash(kv.second)) {
+            if (snap_entry_locked(kv.second).changed) s.changed = true;
+        }
     }
     return s;
 }
@@ -11323,11 +11330,14 @@ static WINAPI DWORD tt_AppCacheFinalize(void *h, const BYTE *data, DWORD len, DW
     if (state) { if (!tt_mem_writable(state, sizeof *state)) return ERROR_INVALID_PARAMETER; *state = 0; }
     AppCacheHandleObj *obj = ac_get(h);
     if (!obj) return ERROR_INVALID_HANDLE;
+    DWORD err = 0;
     AppCacheHandleObj *old = nullptr;
     {
         tt::ScopedLock lk(g_ac_mu);
         if (!g_ac_groups) g_ac_groups = new (std::nothrow) std::map<std::string, AppCacheHandleObj *>;
-        if (g_ac_groups) {
+        if (!g_ac_groups) {
+            err = ERROR_NOT_ENOUGH_MEMORY;
+        } else {
             auto it = g_ac_groups->find(obj->manifest_url);
             if (it != g_ac_groups->end()) {
                 old = it->second;
@@ -11336,12 +11346,14 @@ static WINAPI DWORD tt_AppCacheFinalize(void *h, const BYTE *data, DWORD len, DW
             } else if (map_insert_oom_ok(*g_ac_groups, obj->manifest_url.size() + 32u)) {
                 obj->refs.fetch_add(1, std::memory_order_relaxed);
                 (*g_ac_groups)[obj->manifest_url] = obj;
+            } else {
+                err = ERROR_NOT_ENOUGH_MEMORY;
             }
         }
     }
     ac_release(old);
     ac_release(obj);
-    return 0;
+    return err;
 }
 static WINAPI DWORD tt_AppCacheLookup(const WCHAR *url, DWORD flags, void **out_h)
 {
