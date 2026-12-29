@@ -4214,7 +4214,7 @@ static bool ber_parse_oid(const BYTE *val, size_t vlen, std::vector<uint32_t> &o
         if ((b & 0x80) == 0) { first_ended = true; break; }
     }
     if (!first_ended) return false;
-    if (!tt::try_vec_grow(out, 2)) return false;
+    if (!tt::try_vec_grow(out, out.size() + 2)) return false;
     if (first < 40) { out.push_back(0); out.push_back((uint32_t)first); }
     else if (first < 80) { out.push_back(1); out.push_back((uint32_t)(first - 40)); }
     else { out.push_back(2); out.push_back((uint32_t)(first - 80)); }
