@@ -1348,8 +1348,7 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
         tmp.resize(src.size());
         for (size_t i = 0; i < src.size(); i++) tmp[i] = clamp_idx_locked(src[i], i);
         pthread_mutex_unlock(&mu_);
-        memcpy(out, tmp.data(), bytes);
-        return S_OK;
+        return tt_probe_poke_copy(out, tmp.data(), bytes) ? S_OK : E_POINTER;
     }
 
     HRESULT get_vec_int(int which, int32_t *out, UINT cDimension)
@@ -1365,8 +1364,7 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
         tmp.resize(src.size());
         for (size_t i = 0; i < src.size(); i++) tmp[i] = round_idx_locked(src[i], i);
         pthread_mutex_unlock(&mu_);
-        memcpy(out, tmp.data(), bytes);
-        return S_OK;
+        return tt_probe_poke_copy(out, tmp.data(), bytes) ? S_OK : E_POINTER;
     }
 
     HRESULT set_bound_vec(bool is_lower, const double *bound, UINT cDimension)
@@ -1379,8 +1377,10 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
         size_t bytes = 0;
         if (!tt::checked_mul(dim, sizeof(double), &bytes) || !tt_mem_readable(bound, bytes))
             return E_INVALIDARG;
-        std::vector<double> copy(dim);
-        memcpy(copy.data(), bound, bytes);
+        std::vector<double> copy;
+        if (!tt::try_vec_grow(copy, dim)) return E_OUTOFMEMORY;
+        copy.resize(dim);
+        if (!tt_probe_peek_copy(copy.data(), bound, bytes)) return E_INVALIDARG;
         for (double d : copy) if (std::isnan(d)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         if (is_lower) { lower_bounds_ = std::move(copy); lower_bound_ = lower_bounds_[0]; }
@@ -2122,7 +2122,7 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
         {
             if (!tt_probe_out_ptr((void **)var)) return E_POINTER;
             size_t bytes = 0;
-            if (!dim || dim > 65536u || !init || !tt::checked_mul((size_t)dim, sizeof(double), &bytes) || !tt_mem_readable(init, bytes))
+            if (!dim || !init || !tt::checked_mul((size_t)dim, sizeof(double), &bytes) || !tt_mem_readable(init, bytes))
                 return E_INVALIDARG;
             std::vector<double> copy;
             if (!tt::try_vec_grow(copy, (size_t)dim)) return E_OUTOFMEMORY;
@@ -2232,26 +2232,34 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
         std::vector<UIAnimationStoryboardImpl *> sdrop;
         std::vector<UIAnimationVariableImpl *> vdrop;
         pthread_mutex_lock(&mu_);
-        size_t sw = 0;
-        for (size_t i = 0; i < storyboards_.size(); i++) {
-            auto *s = storyboards_[i];
-            if (s->ref_count() == 1 && s->is_terminal() && !s->has_tag()) {
-                sdrop.push_back(s);
-            } else {
-                storyboards_[sw++] = s;
+        if (storyboards_.size() >= next_sb_prune_) {
+            size_t sw = 0;
+            for (size_t i = 0; i < storyboards_.size(); i++) {
+                auto *s = storyboards_[i];
+                if (s->ref_count() == 1 && s->is_terminal() && !s->has_tag() &&
+                    tt::try_vec_grow(sdrop, sdrop.size() + 1u)) {
+                    sdrop.push_back(s);
+                } else {
+                    storyboards_[sw++] = s;
+                }
             }
+            storyboards_.resize(sw);
+            next_sb_prune_ = std::max<size_t>(64u, sw <= SIZE_MAX / 2u ? sw * 2u : SIZE_MAX);
         }
-        storyboards_.resize(sw);
-        size_t vw = 0;
-        for (size_t i = 0; i < vars_.size(); i++) {
-            auto *v = vars_[i];
-            if (v->ref_count() == 1 && !v->has_tag()) {
-                vdrop.push_back(v);
-            } else {
-                vars_[vw++] = v;
+        if (vars_.size() >= next_var_prune_) {
+            size_t vw = 0;
+            for (size_t i = 0; i < vars_.size(); i++) {
+                auto *v = vars_[i];
+                if (v->ref_count() == 1 && !v->has_tag() &&
+                    tt::try_vec_grow(vdrop, vdrop.size() + 1u)) {
+                    vdrop.push_back(v);
+                } else {
+                    vars_[vw++] = v;
+                }
             }
+            vars_.resize(vw);
+            next_var_prune_ = std::max<size_t>(64u, vw <= SIZE_MAX / 2u ? vw * 2u : SIZE_MAX);
         }
-        vars_.resize(vw);
         pthread_mutex_unlock(&mu_);
         for (auto *s : sdrop) s->Release();
         for (auto *v : vdrop) v->Release();
@@ -2262,6 +2270,8 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
     Mgr2TearOff mgr2_;
     std::vector<UIAnimationVariableImpl *> vars_;
     std::vector<UIAnimationStoryboardImpl *> storyboards_;
+    size_t next_var_prune_ = 64u;
+    size_t next_sb_prune_ = 64u;
     int32_t mode_ = 1; /* UI_ANIMATION_MODE_SYSTEM_DEFAULT */
     bool paused_ = false;
     bool shutdown_ = false;
@@ -2313,6 +2323,10 @@ public:
         prune_dead();
         pthread_mutex_lock(&mu_);
         if (shutdown_) { pthread_mutex_unlock(&mu_); return UI_E_SHUTDOWN_CALLED_; }
+        if (!tt::try_vec_grow(vars_, vars_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         UIAnimationVariableImpl *v = new (std::nothrow) UIAnimationVariableImpl(initialValue);
         if (!v) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         v->addref_internal(); /* internal table ref */
@@ -2341,6 +2355,10 @@ public:
         prune_dead();
         pthread_mutex_lock(&mu_);
         if (shutdown_) { pthread_mutex_unlock(&mu_); return UI_E_SHUTDOWN_CALLED_; }
+        if (!tt::try_vec_grow(storyboards_, storyboards_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         UIAnimationStoryboardImpl *sb = new (std::nothrow) UIAnimationStoryboardImpl();
         if (!sb) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         sb->addref_internal(); /* internal table ref */
@@ -2515,6 +2533,8 @@ public:
         shutdown_ = true;
         vdrop.swap(vars_);
         sdrop.swap(storyboards_);
+        next_var_prune_ = 64u;
+        next_sb_prune_ = 64u;
         d0 = handler_; handler_ = nullptr;
         d1 = prio_cancel_; prio_cancel_ = nullptr;
         d2 = prio_trim_; prio_trim_ = nullptr;
@@ -11174,11 +11194,15 @@ class FileOperationImpl final : public IFileOperation_ {
                     HRESULT hr;
                     { tt::AppCall app; hr = sia->GetCount(&cnt); }
                     if (hr == S_OK) {
-                        for (DWORD i = 0; i < cnt && i < 65536u; i++) {
+                        for (DWORD i = 0; i < cnt; i++) {
                             IShellItem_ *it = nullptr;
                             HRESULT ihr;
                             { tt::AppCall app; ihr = sia->GetItemAt(i, &it); }
                             if (ihr == S_OK && it) {
+                                if (!tt::try_vec_grow(out, out.size() + 1u)) {
+                                    guest_release(it);
+                                    return E_OUTOFMEMORY;
+                                }
                                 refs.hold(it, guest_release_cb);
                                 out.push_back(it);
                             }
@@ -11199,11 +11223,15 @@ class FileOperationImpl final : public IFileOperation_ {
                     HRESULT hr;
                     { tt::AppCall app; hr = oa->GetCount(&cnt); }
                     if (hr == S_OK) {
-                        for (UINT i = 0; i < cnt && i < 65536u; i++) {
+                        for (UINT i = 0; i < cnt; i++) {
                             IShellItem_ *it = nullptr;
                             HRESULT ihr;
                             { GUID g_si = IID_IShellItem_; tt::AppCall app; ihr = oa->GetAt(i, g_si, (void **)&it); }
                             if (ihr == S_OK && it) {
+                                if (!tt::try_vec_grow(out, out.size() + 1u)) {
+                                    guest_release(it);
+                                    return E_OUTOFMEMORY;
+                                }
                                 refs.hold(it, guest_release_cb);
                                 out.push_back(it);
                             }
@@ -13034,10 +13062,14 @@ class MinimalTypeInfoImpl final : public ITypeInfo_p2 {
     };
     LONG refs_ = 1;
     GUID guid_;
+    const char16_t *name_;
+    const tt::DispTable *table_;
     TypeCompTearOff tc_{ this };
     ~MinimalTypeInfoImpl() = default;
 public:
-    explicit MinimalTypeInfoImpl(const GUID &g) : guid_(g) {}
+    explicit MinimalTypeInfoImpl(const GUID &g, const char16_t *name = u"IShellDispatch",
+                                 const tt::DispTable *table = nullptr)
+        : guid_(g), name_(name ? name : u"IShellDispatch"), table_(table) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -13064,14 +13096,21 @@ public:
         ta->memidDestructor = -1 /* MEMBERID_NIL */;
         ta->typekind = 4 /* TKIND_DISPATCH */;
         ta->cbAlignment = (WORD)sizeof(void *);
-        *ppTypeAttr = ta;
+        if (!tt_probe_poke_copy(ppTypeAttr, &ta, sizeof(ta))) {
+            tt_heap_free(ta);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(void **p) override
     {
         if (!tt_probe_out_ptr(p)) return E_POINTER;
+        void *tc_ptr = &tc_;
         AddRef();
-        *p = &tc_;
+        if (!tt_probe_poke_copy(p, &tc_ptr, sizeof(tc_ptr))) {
+            Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetFuncDesc(UINT, void **p) override { if (!tt_probe_out_ptr(p)) return E_POINTER; return (HRESULT)0x8002802Bu; /* TYPE_E_ELEMENTNOTFOUND */ }
@@ -13094,9 +13133,9 @@ public:
     HRESULT WINAPI GetIDsOfNames(WCHAR **names, UINT cNames, LONG *rgMemId) override
     {
         if (!names || !rgMemId || cNames == 0) return E_INVALIDARG;
-        size_t nb = 0, ib = 0;
-        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &nb) || !tt_mem_readable(names, nb) ||
-            !tt::checked_mul((size_t)cNames, sizeof(LONG), &ib) || !tt_mem_writable(rgMemId, ib))
+        if (table_) return tt::disp_get_ids(*table_, names, cNames, rgMemId);
+        if (!tt_probe_read_array(names, cNames, sizeof(WCHAR *)) ||
+            !tt_probe_write_array(rgMemId, cNames, sizeof(LONG)))
             return E_POINTER;
         for (UINT i = 0; i < cNames; i++) rgMemId[i] = -1;
         return DISP_E_UNKNOWNNAME;
@@ -13125,7 +13164,14 @@ public:
         if (pHelp) { if (!tt_probe_write_obj(pHelp)) return E_POINTER; *pHelp = 0; }
         if (pHelpFile && !tt_probe_out_ptr((void **)pHelpFile)) return E_POINTER;
         if (memid != -1 /* MEMBERID_NIL */) return (HRESULT)0x8002802Bu;
-        if (pName) { *pName = tt_SysAllocString((const WCHAR *)u"IShellDispatch"); if (!*pName) return E_OUTOFMEMORY; }
+        if (pName) {
+            BSTR b = tt_SysAllocString((const WCHAR *)name_);
+            if (!b) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(pName, &b, sizeof(b))) {
+                tt_SysFreeString(b);
+                return E_POINTER;
+            }
+        }
         return S_OK;
     }
     HRESULT WINAPI GetDllEntry(LONG, int, BSTR *pDll, BSTR *pName, WORD *pOrd) override
@@ -14587,8 +14633,11 @@ public:
     {
         if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         if (i != 0) return (HRESULT)0x8002000B /* DISP_E_BADINDEX */;
-        *pp = (ITypeInfo *)new (std::nothrow) MinimalTypeInfoImpl(IID_IShellDispatch2_);
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        auto *ti = new (std::nothrow) MinimalTypeInfoImpl(IID_IShellDispatch2_, u"IShellDispatch", &kIShellDispatch2T);
+        if (!ti) return E_OUTOFMEMORY;
+        ITypeInfo *out = reinterpret_cast<ITypeInfo *>(ti);
+        if (!tt_probe_poke_copy(pp, &out, sizeof(out))) { ti->Release(); return E_POINTER; }
+        return S_OK;
     }
     TT_DISPATCH_BY_NAME(IShellDispatch2_, kIShellDispatch2T)
     HRESULT WINAPI get_Application(IDispatch **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
@@ -14598,43 +14647,58 @@ public:
         if (!tt_probe_out_ptr((void **)p)) return E_POINTER;
         const VARIANT *v = unwrap_var(&vDir);
         if (!v) return S_FALSE;
+        auto publish_folder = [&](const std::u16string &fp, const std::u16string &title) -> HRESULT {
+            IDispatch *obj = new (std::nothrow) ShellFolderDispImpl(fp, title);
+            if (!obj) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(p, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
+            return S_OK;
+        };
         LONG csidl = -1;
         if (var_to_long(v, &csidl)) {
-            if (csidl == 0x04 /* ssfPRINTERS */) {
-                *p = new (std::nothrow) ShellFolderDispImpl(u"::{2227A280-3AEA-1069-A2DE-08002B30309D}", u"Printers");
-                return *p ? S_OK : E_OUTOFMEMORY;
-            }
-            if (csidl == 0x0A /* ssfBITBUCKET */) {
-                *p = new (std::nothrow) ShellFolderDispImpl(u"::{645FF040-5081-101B-9F08-00AA002F954E}", u"Recycle Bin");
-                return *p ? S_OK : E_OUTOFMEMORY;
-            }
-            if (csidl == 0x11 /* ssfDRIVES */) {
-                *p = new (std::nothrow) ShellFolderDispImpl(u"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", u"This PC");
-                return *p ? S_OK : E_OUTOFMEMORY;
-            }
-            if (csidl == 0x12 /* ssfNETWORK */) {
-                *p = new (std::nothrow) ShellFolderDispImpl(u"::{208D2C60-3AEA-1069-A2D7-08002B30309D}", u"Network");
-                return *p ? S_OK : E_OUTOFMEMORY;
-            }
-            if (csidl == 0x03 /* ssfCONTROLS */) {
-                *p = new (std::nothrow) ShellFolderDispImpl(u"::{26EE0668-A00A-44D7-9371-BEB064C98683}", u"Control Panel");
-                return *p ? S_OK : E_OUTOFMEMORY;
-            }
-            auto sgfp = (HRESULT (WINAPI *)(HWND, int, HANDLE, DWORD, WCHAR *))tt_builtin_lookup("shell32", "SHGetFolderPathW");
-            WCHAR buf[1024] = {};
+            if (csidl == 0x04 /* ssfPRINTERS */) return publish_folder(u"::{2227A280-3AEA-1069-A2DE-08002B30309D}", u"Printers");
+            if (csidl == 0x0A /* ssfBITBUCKET */) return publish_folder(u"::{645FF040-5081-101B-9F08-00AA002F954E}", u"Recycle Bin");
+            if (csidl == 0x11 /* ssfDRIVES */) return publish_folder(u"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", u"This PC");
+            if (csidl == 0x12 /* ssfNETWORK */) return publish_folder(u"::{208D2C60-3AEA-1069-A2D7-08002B30309D}", u"Network");
+            if (csidl == 0x03 /* ssfCONTROLS */) return publish_folder(u"::{26EE0668-A00A-44D7-9371-BEB064C98683}", u"Control Panel");
+            std::u16string path;
             int qid = (int)csidl;
-            if (sgfp && sgfp(nullptr, qid, nullptr, 0, buf) != S_OK) {
-                if (qid == 0x1D /* CSIDL_ALTSTARTUP */) qid = 0x07 /* CSIDL_STARTUP */;
-                else if (qid == 0x1E /* CSIDL_COMMON_ALTSTARTUP */) qid = 0x18 /* CSIDL_COMMON_STARTUP */;
-                else if (qid == 0x1F /* CSIDL_COMMON_FAVORITES */) qid = 0x06 /* CSIDL_FAVORITES */;
-                buf[0] = 0;
-                if (qid != (int)csidl) sgfp(nullptr, qid, nullptr, 0, buf);
+            auto lookup_kf = [&](int cid) -> bool {
+                int norm = (cid == 0x10 /* CSIDL_DESKTOPDIRECTORY */) ? 0x00 : cid;
+                if (norm < 0) return false;
+                auto sgkp = lookup_api<HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **)>("shell32", "SHGetKnownFolderPath");
+                if (!sgkp) return false;
+                for (const auto &kf : kKnownFolders) {
+                    if (kf.csidl == norm) {
+                        WCHAR *kp = nullptr;
+                        if (sgkp(&kf.id, 0, nullptr, &kp) == S_OK && kp) {
+                            bool ok = tt_peek_guest_wstr(kp, path) && !path.empty();
+                            tt_CoTaskMemFree(kp);
+                            if (ok) return true;
+                            path.clear();
+                        }
+                        break;
+                    }
+                }
+                return false;
+            };
+            bool resolved = lookup_kf(qid);
+            if (!resolved) {
+                int alt = qid;
+                if (qid == 0x1D /* CSIDL_ALTSTARTUP */) alt = 0x07 /* CSIDL_STARTUP */;
+                else if (qid == 0x1E /* CSIDL_COMMON_ALTSTARTUP */) alt = 0x18 /* CSIDL_COMMON_STARTUP */;
+                else if (qid == 0x1F /* CSIDL_COMMON_FAVORITES */) alt = 0x06 /* CSIDL_FAVORITES */;
+                if (alt != qid) resolved = lookup_kf(alt);
+                if (!resolved) {
+                    auto sgfp = (HRESULT (WINAPI *)(HWND, int, HANDLE, DWORD, WCHAR *))tt_builtin_lookup("shell32", "SHGetFolderPathW");
+                    WCHAR buf[1024] = {};
+                    if (sgfp && sgfp(nullptr, qid, nullptr, 0, buf) != S_OK && alt != qid) {
+                        buf[0] = 0;
+                        sgfp(nullptr, alt, nullptr, 0, buf);
+                    }
+                    if (buf[0]) path.assign((const char16_t *)buf);
+                }
             }
-            if (buf[0]) {
-                std::u16string path((const char16_t *)buf);
-                *p = new (std::nothrow) ShellFolderDispImpl(path, title_from_path(path));
-                return *p ? S_OK : E_OUTOFMEMORY;
-            }
+            if (!path.empty()) return publish_folder(path, title_from_path(path));
             return S_FALSE;
         }
         if (v->vt == 8 /* VT_BSTR */ && v->bstrVal) {
@@ -14651,8 +14715,7 @@ public:
                 if (a == 0xFFFFFFFFu || !(a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */)) return S_FALSE;
                 while (s.size() > 3 && (s.back() == u'\\' || s.back() == u'/')) s.pop_back();
             }
-            *p = new (std::nothrow) ShellFolderDispImpl(s, title_from_path(s));
-            return *p ? S_OK : E_OUTOFMEMORY;
+            return publish_folder(s, title_from_path(s));
         }
         return S_FALSE;
     }
@@ -14831,8 +14894,11 @@ public:
     {
         if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
         if (i != 0) return (HRESULT)0x8002000B /* DISP_E_BADINDEX */;
-        *pp = (ITypeInfo *)new (std::nothrow) MinimalTypeInfoImpl(IID_IShellFolderViewDual3_);
-        return *pp ? S_OK : E_OUTOFMEMORY;
+        auto *ti = new (std::nothrow) MinimalTypeInfoImpl(IID_IShellFolderViewDual3_, u"IShellFolderViewDual3");
+        if (!ti) return E_OUTOFMEMORY;
+        ITypeInfo *out = reinterpret_cast<ITypeInfo *>(ti);
+        if (!tt_probe_poke_copy(pp, &out, sizeof(out))) { ti->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT cNames, LCID, DISPID *rg) override
     {
@@ -15664,6 +15730,18 @@ inline HRESULT winrt_iids_out(ULONG *count, GUID **iids, std::initializer_list<c
     return tt_winrt_iids(count, iids, list);
 }
 
+template <class Iface, class Owner>
+struct WinrtTearOffBase : public Iface {
+    Owner *owner_;
+    explicit WinrtTearOffBase(Owner *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+    ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+    ULONG WINAPI Release() override { return owner_->Release(); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
+};
+
 /* ---- 9.1 Windows.System.UserProfile.AdvertisingManager ---- */
 
 struct IAdvertisingManagerStatics_ : tt::IInspectable {
@@ -15671,15 +15749,8 @@ struct IAdvertisingManagerStatics_ : tt::IInspectable {
 };
 
 class AdvertisingManagerFactory final : public tt::IActivationFactory {
-    struct StaticsTearOff final : public IAdvertisingManagerStatics_ {
-        AdvertisingManagerFactory *owner_;
-        explicit StaticsTearOff(AdvertisingManagerFactory *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
-        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
+    struct StaticsTearOff final : public WinrtTearOffBase<IAdvertisingManagerStatics_, AdvertisingManagerFactory> {
+        using WinrtTearOffBase::WinrtTearOffBase;
         HRESULT WINAPI get_AdvertisingId(HSTRING *value) override { return winrt_make_hstring_out(u"", value); }
     };
 
@@ -15774,15 +15845,8 @@ public:
 };
 
 class AnalyticsInfoFactory final : public tt::IActivationFactory {
-    struct StaticsTearOff final : public IAnalyticsInfoStatics_ {
-        AnalyticsInfoFactory *owner_;
-        explicit StaticsTearOff(AnalyticsInfoFactory *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
-        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
+    struct StaticsTearOff final : public WinrtTearOffBase<IAnalyticsInfoStatics_, AnalyticsInfoFactory> {
+        using WinrtTearOffBase::WinrtTearOffBase;
         HRESULT WINAPI get_VersionInfo(IAnalyticsVersionInfo_ **value) override
         {
             if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
@@ -15843,27 +15907,13 @@ struct IApplicationViewStatics3_ : tt::IInspectable {
 };
 
 class ApplicationViewFactory final : public tt::IActivationFactory {
-    struct Stat1 final : public IApplicationViewStatics_ {
-        ApplicationViewFactory *owner_;
-        explicit Stat1(ApplicationViewFactory *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
-        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
+    struct Stat1 final : public WinrtTearOffBase<IApplicationViewStatics_, ApplicationViewFactory> {
+        using WinrtTearOffBase::WinrtTearOffBase;
         HRESULT WINAPI get_Value(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0 /* FullScreenLandscape */; return S_OK; }
         HRESULT WINAPI TryUnsnap(uint8_t *ok) override { if (!tt_probe_write_obj(ok)) return E_POINTER; *ok = 1; return S_OK; }
     };
-    struct Stat2 final : public IApplicationViewStatics2_ {
-        ApplicationViewFactory *owner_;
-        explicit Stat2(ApplicationViewFactory *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
-        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
+    struct Stat2 final : public WinrtTearOffBase<IApplicationViewStatics2_, ApplicationViewFactory> {
+        using WinrtTearOffBase::WinrtTearOffBase;
         HRESULT WINAPI GetForCurrentView(IApplicationView_ **cur) override
         {
             if (!tt_probe_out_ptr((void **)cur)) return E_POINTER;
@@ -15872,15 +15922,8 @@ class ApplicationViewFactory final : public tt::IActivationFactory {
         HRESULT WINAPI get_TerminateAppOnFinalViewClose(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); uint8_t val = owner_->term_on_close_; pthread_mutex_unlock(&owner_->mu_); *v = val; return S_OK; }
         HRESULT WINAPI put_TerminateAppOnFinalViewClose(uint8_t v) override { pthread_mutex_lock(&owner_->mu_); owner_->term_on_close_ = v ? 1 : 0; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
     };
-    struct Stat3 final : public IApplicationViewStatics3_ {
-        ApplicationViewFactory *owner_;
-        explicit Stat3(ApplicationViewFactory *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
-        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
+    struct Stat3 final : public WinrtTearOffBase<IApplicationViewStatics3_, ApplicationViewFactory> {
+        using WinrtTearOffBase::WinrtTearOffBase;
         HRESULT WINAPI get_PreferredLaunchWindowingMode(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); int32_t val = owner_->launch_mode_; pthread_mutex_unlock(&owner_->mu_); *v = val; return S_OK; }
         HRESULT WINAPI put_PreferredLaunchWindowingMode(int32_t v) override { pthread_mutex_lock(&owner_->mu_); owner_->launch_mode_ = v; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
         HRESULT WINAPI get_PreferredLaunchViewSize(WinRT_Size_ *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); WinRT_Size_ val = owner_->launch_size_; pthread_mutex_unlock(&owner_->mu_); *v = val; return S_OK; }
@@ -16012,15 +16055,8 @@ public:
 };
 
 class CoreApplicationFactory final : public tt::IActivationFactory {
-    struct CoreTearOff final : public ICoreApplication_ {
-        CoreApplicationFactory *owner_;
-        explicit CoreTearOff(CoreApplicationFactory *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
-        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
+    struct CoreTearOff final : public WinrtTearOffBase<ICoreApplication_, CoreApplicationFactory> {
+        using WinrtTearOffBase::WinrtTearOffBase;
         HRESULT WINAPI get_Id(HSTRING *v) override { return winrt_make_hstring_out(u"App", v); }
         HRESULT WINAPI add_Suspending(tt::IUnknown *h, EventRegistrationToken *tok) override { return owner_->add_token(h, tok); }
         HRESULT WINAPI remove_Suspending(EventRegistrationToken tok) override { return owner_->remove_token(tok); }
@@ -16099,29 +16135,15 @@ class CoreApplicationFactory final : public tt::IActivationFactory {
         }
     };
 
-    struct ExitTearOff final : public ICoreApplicationExit_ {
-        CoreApplicationFactory *owner_;
-        explicit ExitTearOff(CoreApplicationFactory *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
-        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
+    struct ExitTearOff final : public WinrtTearOffBase<ICoreApplicationExit_, CoreApplicationFactory> {
+        using WinrtTearOffBase::WinrtTearOffBase;
         HRESULT WINAPI Exit() override { return S_OK; }
         HRESULT WINAPI add_Exiting(tt::IUnknown *h, EventRegistrationToken *tok) override { return owner_->add_token(h, tok); }
         HRESULT WINAPI remove_Exiting(EventRegistrationToken tok) override { return owner_->remove_token(tok); }
     };
 
-    struct UseCountTearOff final : public ICoreApplicationUseCount_ {
-        CoreApplicationFactory *owner_;
-        explicit UseCountTearOff(CoreApplicationFactory *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
-        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
+    struct UseCountTearOff final : public WinrtTearOffBase<ICoreApplicationUseCount_, CoreApplicationFactory> {
+        using WinrtTearOffBase::WinrtTearOffBase;
         HRESULT WINAPI IncrementApplicationUseCount() override { __atomic_add_fetch(&owner_->use_count_, 1, __ATOMIC_ACQ_REL); return S_OK; }
         HRESULT WINAPI DecrementApplicationUseCount() override { __atomic_sub_fetch(&owner_->use_count_, 1, __ATOMIC_ACQ_REL); return S_OK; }
     };
@@ -16291,15 +16313,8 @@ class DataTransferManagerFactory final : public tt::IActivationFactory {
         }
         HRESULT WINAPI ShowShareUIForWindow(HWND) override { return S_OK; }
     };
-    struct Stat1 final : public IDataTransferManagerStatics_ {
-        DataTransferManagerFactory *owner_;
-        explicit Stat1(DataTransferManagerFactory *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
-        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
+    struct Stat1 final : public WinrtTearOffBase<IDataTransferManagerStatics_, DataTransferManagerFactory> {
+        using WinrtTearOffBase::WinrtTearOffBase;
         HRESULT WINAPI ShowShareUI() override { return S_OK; }
         HRESULT WINAPI GetForCurrentView(IDataTransferManager_ **res) override
         {
@@ -16310,15 +16325,8 @@ class DataTransferManagerFactory final : public tt::IActivationFactory {
             return S_OK;
         }
     };
-    struct Stat2 final : public IDataTransferManagerStatics2_ {
-        DataTransferManagerFactory *owner_;
-        explicit Stat2(DataTransferManagerFactory *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
-        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
+    struct Stat2 final : public WinrtTearOffBase<IDataTransferManagerStatics2_, DataTransferManagerFactory> {
+        using WinrtTearOffBase::WinrtTearOffBase;
         HRESULT WINAPI IsSupported(uint8_t *res) override { if (!tt_probe_write_obj(res)) return E_POINTER; *res = 1; return S_OK; }
     };
 

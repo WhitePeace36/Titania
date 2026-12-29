@@ -272,27 +272,14 @@ struct ADS_EXEC_SEARCH_PREFS_ {
 };
 
 /* ---- Safe string/memory helpers ---- */
-static bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 4096)
+static bool read_wstr(const WCHAR *s, std::u16string &out, size_t /*max_chars*/ = 0)
 {
-    out.clear();
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_safe_cwcsnlen(s, max_chars, &n)) return false;
-    out.assign((const char16_t *)s, n);
-    return true;
+    return tt_peek_guest_wstr(s, out);
 }
 
 static bool read_wstr_unbounded(const WCHAR *s, std::u16string &out)
 {
-    out.clear();
-    if (!s) return false;
-    size_t n = 0;
-    if (!tt_peek_len(s, &n)) return false;
-    size_t bytes = 0;
-    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-    if (!tt::try_str_reset_resize(out, n)) return false;
-    if (bytes && !tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
-    return true;
+    return tt_peek_guest_wstr(s, out);
 }
 
 static std::u16string u16_lower(const std::u16string &s) { return tt_u16_ascii_lower(s); }
@@ -882,16 +869,23 @@ static WINAPI HRESULT tt_Component(CLexerObj_ *pLexer, ADS_OBJECTINFO_ *pObjectI
             val.clear();
     }
     DWORD idx = pObjectInfo->NumComponents;
-    if (idx >= 4096u) return E_OUTOFMEMORY_;
-    DWORD new_max = idx + 1;
-    DWORD old_cb = idx * (DWORD)sizeof(ADS_OBJECT_COMPONENT_);
-    DWORD new_cb = new_max * (DWORD)sizeof(ADS_OBJECT_COMPONENT_);
-    auto *arr = (ADS_OBJECT_COMPONENT_ *)tt_ReallocADsMem(pObjectInfo->ComponentArray, old_cb, new_cb);
+    if (idx == UINT32_MAX) return E_OUTOFMEMORY_;
+    DWORD new_max = idx + 1u;
+    size_t old_cb = 0, new_cb = 0;
+    if (!tt::checked_mul((size_t)idx, sizeof(ADS_OBJECT_COMPONENT_), &old_cb) ||
+        !tt::checked_mul((size_t)new_max, sizeof(ADS_OBJECT_COMPONENT_), &new_cb) ||
+        new_cb > UINT32_MAX)
+        return E_OUTOFMEMORY_;
+    if (idx && (!pObjectInfo->ComponentArray || !tt_mem_readable(pObjectInfo->ComponentArray, old_cb)))
+        return E_INVALIDARG_;
+    if (idx && pObjectInfo->DisplayComponentArray && !tt_mem_readable(pObjectInfo->DisplayComponentArray, old_cb))
+        return E_INVALIDARG_;
+    auto *arr = (ADS_OBJECT_COMPONENT_ *)tt_ReallocADsMem(pObjectInfo->ComponentArray, (DWORD)old_cb, (DWORD)new_cb);
     if (!arr) return E_OUTOFMEMORY_;
     pObjectInfo->ComponentArray = arr;
     ADS_OBJECT_COMPONENT_ *darr = nullptr;
     if (pObjectInfo->DisplayComponentArray) {
-        darr = (ADS_OBJECT_COMPONENT_ *)tt_ReallocADsMem(pObjectInfo->DisplayComponentArray, old_cb, new_cb);
+        darr = (ADS_OBJECT_COMPONENT_ *)tt_ReallocADsMem(pObjectInfo->DisplayComponentArray, (DWORD)old_cb, (DWORD)new_cb);
         if (!darr) return E_OUTOFMEMORY_;
         pObjectInfo->DisplayComponentArray = darr;
     }
@@ -1067,15 +1061,16 @@ static WINAPI HRESULT tt_BuildADsParentPathFromObjectInfo2(ADS_OBJECTINFO_ *pObj
     if (ppszParent && tt_mem_writable(ppszParent, sizeof(*ppszParent))) *ppszParent = nullptr;
     if (ppszCommonName && tt_mem_writable(ppszCommonName, sizeof(*ppszCommonName))) *ppszCommonName = nullptr;
     ADS_OBJECTINFO_ oi{};
-    memcpy(&oi, pObjectInfo, sizeof(oi));
+    if (!tt_probe_peek_copy(&oi, pObjectInfo, sizeof(oi))) return E_POINTER_;
     if (oi.NumComponents == 0 || !oi.ComponentArray) return E_ADS_BAD_PATHNAME_;
     size_t comp_bytes = 0;
-    if (oi.NumComponents > 4096u ||
-        !tt::checked_mul((size_t)oi.NumComponents, sizeof(ADS_OBJECT_COMPONENT_), &comp_bytes) ||
+    if (!tt::checked_mul((size_t)oi.NumComponents, sizeof(ADS_OBJECT_COMPONENT_), &comp_bytes) ||
         !tt_mem_readable(oi.ComponentArray, comp_bytes))
         return E_INVALIDARG_;
-    std::vector<ADS_OBJECT_COMPONENT_> comps(oi.NumComponents);
-    memcpy(comps.data(), oi.ComponentArray, comp_bytes);
+    std::vector<ADS_OBJECT_COMPONENT_> comps;
+    if (!tt::try_vec_grow(comps, (size_t)oi.NumComponents)) return E_OUTOFMEMORY_;
+    comps.resize((size_t)oi.NumComponents);
+    if (!tt_probe_peek_copy(comps.data(), oi.ComponentArray, comp_bytes)) return E_INVALIDARG_;
 
     std::u16string prov = u"LDAP", srv, cn, parent_dn;
     if (oi.ProviderName) read_wstr(oi.ProviderName, prov, 128);
@@ -2025,47 +2020,49 @@ static WINAPI HRESULT tt_ConvertU2TrusteeToSid(const WCHAR *szServer, void *pCre
     return S_OK_;
 }
 
-static void ber_push_len(std::vector<BYTE> &out, size_t len)
+static bool ber_push_len(std::vector<BYTE> &out, size_t len)
 {
-    if (len < 0x80) {
+    if (len < 0x80u) {
+        if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
         out.push_back((BYTE)len);
-    } else if (len < 0x100) {
-        out.push_back(0x81);
-        out.push_back((BYTE)len);
-    } else if (len < 0x10000) {
-        out.push_back(0x82);
-        out.push_back((BYTE)(len >> 8));
-        out.push_back((BYTE)(len & 0xFF));
-    } else if (len < 0x1000000) {
-        out.push_back(0x83);
-        out.push_back((BYTE)(len >> 16));
-        out.push_back((BYTE)((len >> 8) & 0xFF));
-        out.push_back((BYTE)(len & 0xFF));
-    } else {
-        out.push_back(0x84);
-        out.push_back((BYTE)(len >> 24));
-        out.push_back((BYTE)((len >> 16) & 0xFF));
-        out.push_back((BYTE)((len >> 8) & 0xFF));
-        out.push_back((BYTE)(len & 0xFF));
+        return true;
     }
+    BYTE tmp[sizeof(uint64_t)];
+    size_t n = 0;
+    uint64_t v = (uint64_t)len;
+    while (v) {
+        tmp[n++] = (BYTE)(v & 0xFFu);
+        v >>= 8;
+    }
+    size_t total = 0;
+    if (!tt::checked_add(out.size(), 1u + n, &total) || !tt::try_vec_grow(out, total))
+        return false;
+    out.push_back((BYTE)(0x80u | n));
+    while (n--) out.push_back(tmp[n]);
+    return true;
 }
 
 static WINAPI HRESULT tt_BerEncodingQuotaControl(const BYTE *pSid, DWORD dwSidLen, BERVAL_ **ppBerVal)
 {
-    if (!ppBerVal || !tt_mem_writable(ppBerVal, sizeof(*ppBerVal))) return E_POINTER_;
-    *ppBerVal = nullptr;
+    if (!tt_probe_out_ptr((void **)ppBerVal)) return E_POINTER_;
     if (dwSidLen > 65530u) return E_INVALIDARG_;
     if (dwSidLen && (!pSid || !tt_mem_readable(pSid, dwSidLen))) return E_INVALIDARG_;
 
     /* ASN.1 BER SEQUENCE { OCTET STRING <sid> } */
     std::vector<BYTE> inner;
+    if (!tt::try_vec_grow(inner, (size_t)dwSidLen + 6u)) return E_OUTOFMEMORY_;
     inner.push_back(0x04); /* OCTET STRING */
-    ber_push_len(inner, dwSidLen);
-    if (dwSidLen) inner.insert(inner.end(), pSid, pSid + dwSidLen);
+    if (!ber_push_len(inner, dwSidLen)) return E_OUTOFMEMORY_;
+    if (dwSidLen) {
+        size_t off = inner.size();
+        inner.resize(off + dwSidLen);
+        if (!tt_probe_peek_copy(inner.data() + off, pSid, dwSidLen)) return E_INVALIDARG_;
+    }
 
     std::vector<BYTE> seq;
+    if (!tt::try_vec_grow(seq, inner.size() + 6u)) return E_OUTOFMEMORY_;
     seq.push_back(0x30); /* SEQUENCE */
-    ber_push_len(seq, inner.size());
+    if (!ber_push_len(seq, inner.size())) return E_OUTOFMEMORY_;
     seq.insert(seq.end(), inner.begin(), inner.end());
 
     auto *bv = (BERVAL_ *)tt_AllocADsMem(sizeof(BERVAL_));
@@ -2074,7 +2071,11 @@ static WINAPI HRESULT tt_BerEncodingQuotaControl(const BYTE *pSid, DWORD dwSidLe
     bv->bv_val = (char *)tt_AllocADsMem((DWORD)seq.size());
     if (!bv->bv_val) { tt_FreeADsMem(bv); return E_OUTOFMEMORY_; }
     memcpy(bv->bv_val, seq.data(), seq.size());
-    *ppBerVal = bv;
+    if (!tt_probe_poke_copy(ppBerVal, &bv, sizeof(bv))) {
+        tt_FreeADsMem(bv->bv_val);
+        tt_FreeADsMem(bv);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -2469,8 +2470,7 @@ static WINAPI HRESULT tt_LdapOpenObject2(const WCHAR *szDomainName, const WCHAR 
                                          void *pCredentials, DWORD dwPort)
 {
     (void)szDn; (void)pCredentials;
-    if (!ppLdapHandle || !tt_mem_writable(ppLdapHandle, sizeof(*ppLdapHandle))) return E_POINTER_;
-    *ppLdapHandle = nullptr;
+    if (!tt_probe_out_ptr(ppLdapHandle)) return E_POINTER_;
     auto sp = tt::try_make_shared<AdsLdpSession>();
     if (!sp) return E_OUTOFMEMORY_;
     if (szServerName) read_wstr(szServerName, sp->server, 512);
@@ -2485,7 +2485,12 @@ static WINAPI HRESULT tt_LdapOpenObject2(const WCHAR *szDomainName, const WCHAR 
     }
     g_sessions[key] = sp;
     pthread_mutex_unlock(&g_ldap_mu);
-    *ppLdapHandle = key;
+    if (!tt_probe_poke_copy(ppLdapHandle, &key, sizeof(key))) {
+        pthread_mutex_lock(&g_ldap_mu);
+        g_sessions.erase(key);
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -2792,8 +2797,7 @@ static WINAPI HRESULT tt_LdapSearchExtS(void *hLdap, const WCHAR *base, ULONG sc
                                         void *timeout, ULONG sizelimit, void **res)
 {
     (void)sctrls; (void)cctrls; (void)timeout;
-    if (!res || !tt_mem_writable(res, sizeof(*res))) return E_POINTER_;
-    *res = nullptr;
+    if (!tt_probe_out_ptr(res)) return E_POINTER_;
     auto sp = find_session(hLdap);
     if (!sp) return E_INVALIDARG_;
     std::u16string b, f;
@@ -2805,7 +2809,13 @@ static WINAPI HRESULT tt_LdapSearchExtS(void *hLdap, const WCHAR *base, ULONG sc
     if (sizelimit && m->results.size() > sizelimit) m->results.resize(sizelimit);
     AdsLdapMsg *stored = store_msg(std::move(m));
     if (!stored) return E_OUTOFMEMORY_;
-    *res = stored;
+    void *out_p = stored;
+    if (!tt_probe_poke_copy(res, &out_p, sizeof(out_p))) {
+        pthread_mutex_lock(&g_ldap_mu);
+        g_msgs.erase(stored);
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -2997,8 +3007,7 @@ static WINAPI HRESULT tt_LdapSearchInitPage(void *hLdap, const WCHAR *base, ULON
                                             void **pSearch)
 {
     (void)sctrls; (void)cctrls; (void)timelimit; (void)sortkeys;
-    if (!pSearch || !tt_mem_writable(pSearch, sizeof(*pSearch))) return E_POINTER_;
-    *pSearch = nullptr;
+    if (!tt_probe_out_ptr(pSearch)) return E_POINTER_;
     auto sp = find_session(hLdap);
     if (!sp) return E_INVALIDARG_;
     std::u16string b, f;
@@ -3017,7 +3026,12 @@ static WINAPI HRESULT tt_LdapSearchInitPage(void *hLdap, const WCHAR *base, ULON
     }
     g_pages[key] = std::move(ps);
     pthread_mutex_unlock(&g_ldap_mu);
-    *pSearch = key;
+    if (!tt_probe_poke_copy(pSearch, &key, sizeof(key))) {
+        pthread_mutex_lock(&g_ldap_mu);
+        g_pages.erase(key);
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -3025,9 +3039,9 @@ static WINAPI HRESULT tt_LdapGetNextPageS(void *hLdap, void *hSearch, void *time
                                           ULONG page_size, ULONG *total_count, void **res)
 {
     (void)hLdap; (void)timeout;
-    if (!res || !tt_mem_writable(res, sizeof(*res))) return E_POINTER_;
-    *res = nullptr;
+    if (!tt_probe_out_ptr(res)) return E_POINTER_;
     ULONG total = 0;
+    size_t took = 0;
     bool exhausted = false;
     AdsLdapMsg *raw_msg = nullptr;
     pthread_mutex_lock(&g_ldap_mu);
@@ -3053,13 +3067,21 @@ static WINAPI HRESULT tt_LdapGetNextPageS(void *hLdap, void *hSearch, void *time
         raw_msg = m.get();
         g_msgs.emplace(raw_msg, std::move(m));
         ps.offset += take;
+        took = take;
     }
     pthread_mutex_unlock(&g_ldap_mu);
-    if (total_count && tt_mem_writable(total_count, sizeof(ULONG)))
-        *total_count = total;
+    if (total_count) tt_probe_poke_copy(total_count, &total, sizeof(total));
     if (exhausted)
         return (HRESULT)(0x80072000u + LDAP_NO_RESULTS_RETURNED_);
-    *res = raw_msg;
+    void *out_p = raw_msg;
+    if (!tt_probe_poke_copy(res, &out_p, sizeof(out_p))) {
+        pthread_mutex_lock(&g_ldap_mu);
+        erase_msg_locked(raw_msg);
+        auto pit = g_pages.find(hSearch);
+        if (pit != g_pages.end() && pit->second->offset >= took) pit->second->offset -= took;
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -3075,8 +3097,7 @@ static WINAPI HRESULT tt_LdapSearchAbandonPage(void *hLdap, void *hSearch)
 static WINAPI HRESULT tt_LdapFirstEntry(void *hLdap, void *res, void **ppEntry)
 {
     (void)hLdap;
-    if (!ppEntry || !tt_mem_writable(ppEntry, sizeof(*ppEntry))) return E_POINTER_;
-    *ppEntry = nullptr;
+    if (!tt_probe_out_ptr(ppEntry)) return E_POINTER_;
     pthread_mutex_lock(&g_ldap_mu);
     auto it = g_msgs.find(res);
     if (it == g_msgs.end() || it->second->results.empty()) {
@@ -3094,15 +3115,19 @@ static WINAPI HRESULT tt_LdapFirstEntry(void *hLdap, void *res, void **ppEntry)
     }
     g_entry_cursors[key] = std::move(cur);
     pthread_mutex_unlock(&g_ldap_mu);
-    *ppEntry = key;
+    if (!tt_probe_poke_copy(ppEntry, &key, sizeof(key))) {
+        pthread_mutex_lock(&g_ldap_mu);
+        g_entry_cursors.erase(key);
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
 static WINAPI HRESULT tt_LdapNextEntry(void *hLdap, void *pEntry, void **ppNextEntry)
 {
     (void)hLdap;
-    if (!ppNextEntry || !tt_mem_writable(ppNextEntry, sizeof(*ppNextEntry))) return E_POINTER_;
-    *ppNextEntry = nullptr;
+    if (!tt_probe_out_ptr(ppNextEntry)) return E_POINTER_;
     pthread_mutex_lock(&g_ldap_mu);
     auto it = g_entry_cursors.find(pEntry);
     if (it == g_entry_cursors.end() || !it->second->msg ||
@@ -3121,7 +3146,12 @@ static WINAPI HRESULT tt_LdapNextEntry(void *hLdap, void *pEntry, void **ppNextE
     }
     g_entry_cursors[key] = std::move(cur);
     pthread_mutex_unlock(&g_ldap_mu);
-    *ppNextEntry = key;
+    if (!tt_probe_poke_copy(ppNextEntry, &key, sizeof(key))) {
+        pthread_mutex_lock(&g_ldap_mu);
+        g_entry_cursors.erase(key);
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -3165,10 +3195,8 @@ static WINAPI HRESULT tt_LdapGetDn(void *hLdap, void *pEntry, WCHAR **ppszDn)
 static WINAPI HRESULT tt_LdapFirstAttribute(void *hLdap, void *pEntry, void **ppIter, WCHAR **ppszAttr)
 {
     (void)hLdap;
-    bool want_iter = ppIter && tt_mem_writable(ppIter, sizeof(*ppIter));
-    if (want_iter) *ppIter = nullptr;
-    if (!ppszAttr || !tt_mem_writable(ppszAttr, sizeof(*ppszAttr))) return E_POINTER_;
-    *ppszAttr = nullptr;
+    bool want_iter = tt_probe_out_ptr(ppIter);
+    if (!tt_probe_out_ptr((void **)ppszAttr)) return E_POINTER_;
     pthread_mutex_lock(&g_ldap_mu);
     const DirEntry *e = lookup_entry_locked(pEntry);
     if (!e || e->attrs.empty()) {
@@ -3205,8 +3233,24 @@ static WINAPI HRESULT tt_LdapFirstAttribute(void *hLdap, void *pEntry, void **pp
         }
         return E_OUTOFMEMORY_;
     }
-    if (want_iter && tt_mem_writable(ppIter, sizeof(*ppIter))) *ppIter = key;
-    *ppszAttr = attr_str;
+    if (want_iter && !tt_probe_poke_copy(ppIter, &key, sizeof(key))) {
+        tt_FreeADsStr(attr_str);
+        pthread_mutex_lock(&g_ldap_mu);
+        g_attr_iters.erase(key);
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_POINTER_;
+    }
+    if (!tt_probe_poke_copy(ppszAttr, &attr_str, sizeof(attr_str))) {
+        tt_FreeADsStr(attr_str);
+        if (key) {
+            void *z = nullptr;
+            tt_probe_poke_copy(ppIter, &z, sizeof(z));
+            pthread_mutex_lock(&g_ldap_mu);
+            g_attr_iters.erase(key);
+            pthread_mutex_unlock(&g_ldap_mu);
+        }
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -3590,15 +3634,21 @@ static std::shared_ptr<SchemaCacheObj> get_or_create_schema(const std::u16string
     return sp;
 }
 
+static WINAPI HRESULT tt_SchemaClose(void *hSchema);
+
 static WINAPI HRESULT tt_SchemaOpen(const WCHAR *szServer, void **phSchema, void *pCreds, DWORD dwPort)
 {
     (void)pCreds; (void)dwPort;
-    if (!phSchema || !tt_mem_writable(phSchema, sizeof(*phSchema))) return E_POINTER_;
+    if (!tt_probe_out_ptr(phSchema)) return E_POINTER_;
     std::u16string srv;
     if (szServer) read_wstr(szServer, srv, 512);
     auto sp = get_or_create_schema(srv, true);
     if (!sp) return E_OUTOFMEMORY_;
-    *phSchema = sp.get();
+    void *h = sp.get();
+    if (!tt_probe_poke_copy(phSchema, &h, sizeof(h))) {
+        tt_SchemaClose(h);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -4226,8 +4276,7 @@ static WINAPI HRESULT tt_ADSIOpenDSObject(const WCHAR *pszDNName, const WCHAR *p
                                           const WCHAR *pszPassword, DWORD dwReserved, void **phDSObject)
 {
     (void)pszUserName; (void)pszPassword; (void)dwReserved;
-    if (!phDSObject || !tt_mem_writable(phDSObject, sizeof(*phDSObject))) return E_POINTER_;
-    *phDSObject = nullptr;
+    if (!tt_probe_out_ptr(phDSObject)) return E_POINTER_;
     std::u16string path;
     if (!pszDNName || !read_wstr(pszDNName, path, 32768) || path.empty()) return E_ADS_BAD_PATHNAME_;
 
@@ -4266,7 +4315,12 @@ static WINAPI HRESULT tt_ADSIOpenDSObject(const WCHAR *pszDNName, const WCHAR *p
     }
     g_adsi_objs.emplace(key, std::move(obj));
     pthread_mutex_unlock(&g_adsi_mu);
-    *phDSObject = key;
+    if (!tt_probe_poke_copy(phDSObject, &key, sizeof(key))) {
+        pthread_mutex_lock(&g_adsi_mu);
+        g_adsi_objs.erase(key);
+        pthread_mutex_unlock(&g_adsi_mu);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -4449,12 +4503,14 @@ static WINAPI HRESULT tt_ADSISetObjectAttributes(void *hDSObject, const ADS_ATTR
 static std::vector<ADS_SEARCHPREF_INFO_> snapshot_search_prefs(ADS_SEARCHPREF_INFO_ *pSearchPrefs, DWORD dwNumPrefs)
 {
     std::vector<ADS_SEARCHPREF_INFO_> out;
-    if (!pSearchPrefs || !dwNumPrefs || dwNumPrefs > 4096u) return out;
-    size_t bytes = (size_t)dwNumPrefs * sizeof(ADS_SEARCHPREF_INFO_);
-    if (!tt_mem_readable(pSearchPrefs, bytes) || !tt_mem_writable(pSearchPrefs, bytes))
+    if (!pSearchPrefs || !dwNumPrefs) return out;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)dwNumPrefs, sizeof(ADS_SEARCHPREF_INFO_), &bytes) ||
+        !tt_mem_readable(pSearchPrefs, bytes) || !tt_mem_writable(pSearchPrefs, bytes))
         return out;
-    out.resize(dwNumPrefs);
-    memcpy(out.data(), pSearchPrefs, bytes);
+    if (!tt::try_vec_grow(out, (size_t)dwNumPrefs)) return out;
+    out.resize((size_t)dwNumPrefs);
+    if (!tt_probe_peek_copy(out.data(), pSearchPrefs, bytes)) out.clear();
     return out;
 }
 
@@ -4504,8 +4560,7 @@ static WINAPI HRESULT tt_ADSIExecuteSearch(void *hDSObject, const WCHAR *pszSear
                                            void **phSearchResult)
 {
     if (!hDSObject) { tt_raise_av(0, nullptr); return E_INVALIDARG_; }
-    if (!phSearchResult || !tt_mem_writable(phSearchResult, sizeof(*phSearchResult))) return E_POINTER_;
-    *phSearchResult = nullptr;
+    if (!tt_probe_out_ptr(phSearchResult)) return E_POINTER_;
     pthread_mutex_lock(&g_adsi_mu);
     auto *o = find_adsi_obj_locked(hDSObject);
     auto sess = o ? o->sess : nullptr;
@@ -4551,7 +4606,12 @@ static WINAPI HRESULT tt_ADSIExecuteSearch(void *hDSObject, const WCHAR *pszSear
     }
     g_searches.emplace(key, std::move(sh));
     pthread_mutex_unlock(&g_ldap_mu);
-    *phSearchResult = key;
+    if (!tt_probe_poke_copy(phSearchResult, &key, sizeof(key))) {
+        pthread_mutex_lock(&g_ldap_mu);
+        g_searches.erase(key);
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -4714,8 +4774,8 @@ static WINAPI HRESULT tt_ADsFreeColumn(ADS_SEARCH_COLUMN_ *pColumn)
 
 static WINAPI HRESULT tt_ADsHelperGetCurrentRowMessage(void *hSearchHandle, void **ppLdapHandle, void **ppMessage)
 {
-    if (ppLdapHandle && tt_mem_writable(ppLdapHandle, sizeof(*ppLdapHandle))) *ppLdapHandle = nullptr;
-    if (ppMessage && tt_mem_writable(ppMessage, sizeof(*ppMessage))) *ppMessage = nullptr;
+    tt_probe_out_ptr(ppLdapHandle);
+    tt_probe_out_ptr(ppMessage);
     pthread_mutex_lock(&g_ldap_mu);
     auto it = g_searches.find(hSearchHandle);
     if (it == g_searches.end() || it->second->cur_row < 0 ||
@@ -4739,8 +4799,16 @@ static WINAPI HRESULT tt_ADsHelperGetCurrentRowMessage(void *hSearchHandle, void
         stored = store_msg(std::move(m));
         if (!stored) return E_OUTOFMEMORY_;
     }
-    if (ppLdapHandle && tt_mem_writable(ppLdapHandle, sizeof(*ppLdapHandle))) *ppLdapHandle = ld;
-    if (want_msg) *ppMessage = stored;
+    if (ppLdapHandle) tt_probe_poke_copy(ppLdapHandle, &ld, sizeof(ld));
+    if (want_msg) {
+        void *out_p = stored;
+        if (!tt_probe_poke_copy(ppMessage, &out_p, sizeof(out_p))) {
+            pthread_mutex_lock(&g_ldap_mu);
+            erase_msg_locked(stored);
+            pthread_mutex_unlock(&g_ldap_mu);
+            return E_POINTER_;
+        }
+    }
     return S_OK_;
 }
 
@@ -4929,8 +4997,7 @@ static WINAPI HRESULT tt_ADsExecuteSearch(void *hLdap, const WCHAR *szPath, cons
                                           void **phSearchHandle)
 {
     (void)szPath; (void)szServer; (void)prefs_raw;
-    if (!phSearchHandle || !tt_mem_writable(phSearchHandle, sizeof(*phSearchHandle))) return E_POINTER_;
-    *phSearchHandle = nullptr;
+    if (!tt_probe_out_ptr(phSearchHandle)) return E_POINTER_;
     auto sp = find_session(hLdap);
     if (!sp) return E_INVALIDARG_;
     std::u16string base, filt;
@@ -4967,7 +5034,12 @@ static WINAPI HRESULT tt_ADsExecuteSearch(void *hLdap, const WCHAR *szPath, cons
     }
     g_searches.emplace(key, std::move(sh));
     pthread_mutex_unlock(&g_ldap_mu);
-    *phSearchHandle = key;
+    if (!tt_probe_poke_copy(phSearchHandle, &key, sizeof(key))) {
+        pthread_mutex_lock(&g_ldap_mu);
+        g_searches.erase(key);
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -4978,31 +5050,32 @@ struct SearchTableEntry_ {
 
 static WINAPI HRESULT tt_FindSearchTableIndex(const WCHAR *szKey, const SearchTableEntry_ *pTable, DWORD *pdwIndex)
 {
-    if (!pdwIndex || !tt_mem_writable(pdwIndex, sizeof(DWORD))) return E_POINTER_;
-    *pdwIndex = (DWORD)-1;
+    DWORD invalid_idx = (DWORD)-1;
+    if (!pdwIndex || !tt_probe_poke_copy(pdwIndex, &invalid_idx, sizeof(invalid_idx))) return E_POINTER_;
     std::u16string key;
-    if (!szKey || !read_wstr(szKey, key, 1024) || !pTable) return E_INVALIDARG_;
-    for (DWORD i = 0; i < 4096; i++) {
-        if (!tt_mem_readable(pTable + i, sizeof(SearchTableEntry_))) break;
-        if (!pTable[i].pszKey) break;
+    if (!szKey || !read_wstr(szKey, key) || !pTable) return E_INVALIDARG_;
+    for (DWORD i = 0; ; i++) {
+        SearchTableEntry_ ent{};
+        if (!tt_probe_peek_copy(&ent, pTable + i, sizeof(ent))) break;
+        if (!ent.pszKey) break;
         std::u16string cur;
-        if (read_wstr(pTable[i].pszKey, cur, 1024) && u16_ieq(cur, key)) {
-            *pdwIndex = i;
-            return S_OK_;
+        if (read_wstr(ent.pszKey, cur) && u16_ieq(cur, key)) {
+            return tt_probe_poke_copy(pdwIndex, &i, sizeof(i)) ? S_OK_ : E_POINTER_;
         }
+        if (i == UINT32_MAX) break;
     }
     return E_ADS_NO_SUCH_OBJECT_;
 }
 
 static WINAPI HRESULT tt_FindEntryInSearchTable(const WCHAR *szKey, const SearchTableEntry_ *pTable, void **ppEntry)
 {
-    if (!ppEntry || !tt_mem_writable(ppEntry, sizeof(*ppEntry))) return E_POINTER_;
-    *ppEntry = nullptr;
+    if (!tt_probe_out_ptr(ppEntry)) return E_POINTER_;
     DWORD idx = (DWORD)-1;
     HRESULT hr = tt_FindSearchTableIndex(szKey, pTable, &idx);
     if (hr != S_OK_) return hr;
-    *ppEntry = pTable[idx].pValue;
-    return S_OK_;
+    SearchTableEntry_ ent{};
+    if (!tt_probe_peek_copy(&ent, pTable + idx, sizeof(ent))) return E_POINTER_;
+    return tt_probe_poke_copy(ppEntry, &ent.pValue, sizeof(ent.pValue)) ? S_OK_ : E_POINTER_;
 }
 
 } /* namespace tt_p3_adsldpc */
