@@ -21273,3 +21273,13 @@ src/iocp.cpp                          ^test_h34_p1_d2d_iocp_g_1440\b
 src/dcomp.cpp                         ^test_h34_p1_d2d_iocp_g_1440\b
 src/d3d10.cpp                         ^test_h34_p1_d2d_iocp_g_1440\b
 tests/test_h34_p1_d2d_iocp_g_1440.c   ^test_h34_p1_d2d_iocp_g_1440\b
+# test_p3_stack_bytes_w6_1440: Win11 26100 i386 __stdcall stack-pop arities (6 ntdll + 13 user32)
+src/ntdll_csr.cpp                     ^test_p3_stack_bytes_w6_1440\b
+src/ntdll_ldr.cpp                     ^test_p3_stack_bytes_w6_1440\b
+src/instrcb.cpp                       ^test_p3_stack_bytes_w6_1440\b
+src/user32_dwm_band_ext.cpp           ^test_p3_stack_bytes_w6_1440\b
+src/user32_rim_inject_ext.cpp         ^test_p3_stack_bytes_w6_1440\b
+src/user32_shell_legacy_ext.cpp       ^test_p3_stack_bytes_w6_1440\b
+src/user32_ui_ext.cpp                 ^test_p3_stack_bytes_w6_1440\b
+tools/stack_bytes_known.tsv           ^test_p3_stack_bytes_w6_1440\b
+tests/test_p3_stack_bytes_w6_1440.c   ^test_p3_stack_bytes_w6_1440\b

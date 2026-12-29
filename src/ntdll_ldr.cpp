@@ -1915,8 +1915,10 @@ static WINAPI NTSTATUS tt_LdrHotPatchRoutine(void *hotpatch_info)
     return ST_NOT_SUPPORTED;
 }
 
-static WINAPI BOOLEAN tt_LdrInitShimEngineDynamic(void *base_address)
+/* Win11 26100 ntdll!LdrInitShimEngineDynamic (@8 = 2 args). */
+static WINAPI BOOLEAN tt_LdrInitShimEngineDynamic(void *base_address, ULONG flags)
 {
+    (void)flags;
     if (!base_address) return FALSE;
     bool valid = tt::with_module_by_addr(base_address, [base_address](tt_module *m) {
         return m && m->base == (uint8_t *)base_address && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0);
@@ -2177,9 +2179,9 @@ bool pe_get_image_info(HMODULE h, SIZE_T *img_size, void **res_dir, ULONG *res_s
 
 } // namespace
 
-static WINAPI NTSTATUS tt_LdrAddLoadAsDataTable(void *module, const WCHAR *file_path, SIZE_T size, HANDLE handle)
+/* Win11 26100 ntdll!LdrAddLoadAsDataTable (@20 = 5 args). */
+static WINAPI NTSTATUS tt_LdrAddLoadAsDataTable(void *module, const WCHAR *file_path, SIZE_T size, HANDLE handle, ULONG flags)
 {
-    ULONG flags = 0;
     NTSTATUS pst = 0;
     if (!module || !file_path) return ST_INVALID_PARAMETER;
     std::u16string path;
@@ -2372,9 +2374,10 @@ static WINAPI NTSTATUS tt_LdrGetKnownDllSectionHandle(const WCHAR *dll_name, BOO
     return ST_OBJECT_NAME_NOT_FOUND_;
 }
 
-static WINAPI NTSTATUS tt_LdrHotPatchNotify(ULONG flags, void *info)
+/* Win11 26100 ntdll!LdrHotPatchNotify (@4 = 1 arg). */
+static WINAPI NTSTATUS tt_LdrHotPatchNotify(void *info)
 {
-    (void)flags; (void)info;
+    (void)info;
     return ST_SUCCESS;
 }
 

@@ -70,18 +70,18 @@ typedef BOOL (WINAPI *pAllowForegroundActivation_t)(void);
 typedef HWND (WINAPI *pGetShellChangeNotifyWindow_t)(void);
 typedef BOOL (WINAPI *pSetShellChangeNotifyWindow_t)(HWND);
 typedef BOOL (WINAPI *pSetForegroundRedirectionForActivationObject_t)(HANDLE, DWORD);
-typedef BOOL (WINAPI *pSetUserObjectCapability_t)(HANDLE, DWORD, BOOL);
-typedef BOOL (WINAPI *pSetWindowMessageCapability_t)(HWND, UINT, DWORD);
+typedef BOOL (WINAPI *pSetUserObjectCapability_t)(HANDLE, DWORD, BOOL, DWORD);
+typedef BOOL (WINAPI *pSetWindowMessageCapability_t)(HWND, UINT, DWORD, DWORD);
 typedef BOOL (WINAPI *pShellForegroundBoostProcess_t)(HANDLE, DWORD);
 typedef BOOL (WINAPI *pShellMigrateWindow_t)(HWND, HMONITOR, DWORD);
-typedef BOOL (WINAPI *pShellRegisterHotKey_t)(HWND, int, UINT, UINT, HWND, DWORD);
+typedef BOOL (WINAPI *pShellRegisterHotKey_t)(HWND, int, UINT, UINT, HWND);
 typedef BOOL (WINAPI *pShellSetWindowPos_t)(HWND, HWND, int, int, int, UINT);
 typedef BOOL (WINAPI *pRegisterNetworkCapabilities_t)(DWORD, void *);
 
 typedef BOOL (WINAPI *pCheckProcessForClipboardAccess_t)(DWORD, BOOL *);
 typedef BOOL (WINAPI *pFrostCrashedWindow_t)(HWND, HWND);
 typedef NTSTATUS (WINAPI *pGetClipboardAccessToken_t)(HANDLE *, DWORD);
-typedef BOOL (WINAPI *pGetClipboardMetadata_t)(UINT, void *, DWORD *);
+typedef BOOL (WINAPI *pGetClipboardMetadata_t)(UINT, void *);
 typedef HWND (WINAPI *pGhostWindowFromHungWindow_t)(HWND);
 typedef HWND (WINAPI *pHungWindowFromGhostWindow_t)(HWND);
 typedef HWND (WINAPI *pQueryBSDRWindow_t)(void);
@@ -93,7 +93,7 @@ typedef BOOL (WINAPI *pRegisterGhostWindow_t)(HWND, HWND);
 typedef BOOL (WINAPI *pClientThreadConnect_t)(void);
 typedef BOOL (WINAPI *pClientThreadSetup_t)(void);
 typedef NTSTATUS (WINAPI *pConsoleControl_t)(DWORD, void *, ULONG);
-typedef BOOL (WINAPI *pCreateSystemThreads_t)(DWORD, void *, DWORD, DWORD);
+typedef BOOL (WINAPI *pCreateSystemThreads_t)(void *);
 typedef LONG (WINAPI *pCsrBroadcastSystemMessageExW_t)(DWORD, DWORD *, UINT, WPARAM, LPARAM, PBSMINFO);
 typedef BOOL (WINAPI *pCtxInitUser32_t)(void);
 typedef HWND (WINAPI *pGetSendMessageReceiver_t)(DWORD);
@@ -354,16 +354,16 @@ int main(void)
     CHECK(pSetForegroundRedirectionForActivationObject((HANDLE)(INT_PTR)-2, GetCurrentProcessId()) == FALSE, "reject pseudo -2");
     CHECK(pSetForegroundRedirectionForActivationObject(NULL, GetCurrentProcessId()) == FALSE, "reject NULL");
 
-    CHECK(pSetUserObjectCapability(w1, 0x3, TRUE) == TRUE, "SetUserObjectCapability(w1, enable)");
-    CHECK(pSetUserObjectCapability(w1, 0x1, FALSE) == TRUE, "SetUserObjectCapability(w1, disable)");
+    CHECK(pSetUserObjectCapability(w1, 0x3, TRUE, 0) == TRUE, "SetUserObjectCapability(w1, enable)");
+    CHECK(pSetUserObjectCapability(w1, 0x1, FALSE, 0) == TRUE, "SetUserObjectCapability(w1, disable)");
     HDESK desk = GetThreadDesktop(GetCurrentThreadId());
-    CHECK(pSetUserObjectCapability(desk, 0x1, TRUE) == TRUE, "SetUserObjectCapability(desk)");
-    CHECK(pSetUserObjectCapability(ev, 0x1, TRUE) == TRUE, "SetUserObjectCapability(ev)");
-    CHECK(pSetUserObjectCapability((HANDLE)(INT_PTR)-2, 0x1, TRUE) == FALSE, "SetUserObjectCapability(-2) rejected");
+    CHECK(pSetUserObjectCapability(desk, 0x1, TRUE, 0) == TRUE, "SetUserObjectCapability(desk)");
+    CHECK(pSetUserObjectCapability(ev, 0x1, TRUE, 0) == TRUE, "SetUserObjectCapability(ev)");
+    CHECK(pSetUserObjectCapability((HANDLE)(INT_PTR)-2, 0x1, TRUE, 0) == FALSE, "SetUserObjectCapability(-2) rejected");
 
-    CHECK(pSetWindowMessageCapability(w1, WM_USER + 5, 1) == TRUE, "SetWindowMessageCapability");
-    CHECK(pSetWindowMessageCapability(w1, WM_USER + 5, 0) == TRUE, "SetWindowMessageCapability clear");
-    CHECK(pSetWindowMessageCapability(NULL, WM_USER + 5, 1) == FALSE, "SetWindowMessageCapability(NULL)");
+    CHECK(pSetWindowMessageCapability(w1, WM_USER + 5, 1, 0) == TRUE, "SetWindowMessageCapability");
+    CHECK(pSetWindowMessageCapability(w1, WM_USER + 5, 0, 0) == TRUE, "SetWindowMessageCapability clear");
+    CHECK(pSetWindowMessageCapability(NULL, WM_USER + 5, 1, 0) == FALSE, "SetWindowMessageCapability(NULL)");
 
     CHECK(pShellForegroundBoostProcess(GetCurrentProcess(), 1) == TRUE, "ShellForegroundBoostProcess(-1)");
     CHECK(pShellForegroundBoostProcess((HANDLE)(INT_PTR)-2, 1) == FALSE, "ShellForegroundBoostProcess(-2) rejected");
@@ -377,7 +377,7 @@ int main(void)
     CHECK(pShellMigrateWindow(w1, mon, 0) == TRUE, "ShellMigrateWindow(w1, primary)");
     CHECK(pShellMigrateWindow(w1, (HMONITOR)(uintptr_t)0xBAD0, 0) == FALSE, "ShellMigrateWindow(bad mon)");
 
-    CHECK(pShellRegisterHotKey(w1, 77, MOD_CONTROL | MOD_ALT, 'K', w2, 0) == TRUE, "ShellRegisterHotKey");
+    CHECK(pShellRegisterHotKey(w1, 77, MOD_CONTROL | MOD_ALT, 'K', w2) == TRUE, "ShellRegisterHotKey");
     CHECK(UnregisterHotKey(w1, 77) == TRUE, "UnregisterHotKey(77)");
 
     CHECK(pShellSetWindowPos(w1, NULL, 75, 85, 320, SWP_NOZORDER | SWP_NOACTIVATE) == TRUE, "ShellSetWindowPos");
@@ -418,13 +418,12 @@ int main(void)
         }
         CloseClipboard();
     }
-    DWORD md_cb = 0;
-    CHECK(pGetClipboardMetadata(CF_UNICODETEXT, NULL, &md_cb) == FALSE && GetLastError() == ERROR_INSUFFICIENT_BUFFER && md_cb == sizeof(CLIPBOARD_METADATA_T), "GetClipboardMetadata size query");
+    CHECK(pGetClipboardMetadata(CF_UNICODETEXT, NULL) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER, "GetClipboardMetadata NULL");
     CLIPBOARD_METADATA_T md;
     memset(&md, 0, sizeof(md));
-    CHECK(pGetClipboardMetadata(CF_UNICODETEXT, &md, &md_cb) == TRUE, "GetClipboardMetadata");
+    CHECK(pGetClipboardMetadata(CF_UNICODETEXT, &md) == TRUE, "GetClipboardMetadata");
     CHECK(md.cbSize == sizeof(CLIPBOARD_METADATA_T) && md.uFormat == CF_UNICODETEXT && md.dwFlags == 1, "GetClipboardMetadata fields");
-    CHECK(pGetClipboardMetadata(CF_UNICODETEXT, noacc, &md_cb) == FALSE && GetLastError() == ERROR_NOACCESS, "GetClipboardMetadata probe");
+    CHECK(pGetClipboardMetadata(CF_UNICODETEXT, noacc) == FALSE && GetLastError() == ERROR_NOACCESS, "GetClipboardMetadata probe");
 
     /* Ghost pairing + bijection + destruction pruning */
     CHECK(pGhostWindowFromHungWindow(w1) == NULL, "no ghost initially");
@@ -478,9 +477,9 @@ int main(void)
     CHECK(pConsoleControl(5, noacc, sizeof(cf)) == STATUS_ACCESS_VIOLATION_, "ConsoleControl probe");
     CHECK(GetLastError() == 0x2468, "ConsoleControl preserves LastError");
 
-    CHECK(pCreateSystemThreads(0, NULL, 0, 0) == TRUE, "CreateSystemThreads(0)");
-    CHECK(pCreateSystemThreads(0, noacc, 0, 0) == FALSE && GetLastError() == ERROR_NOACCESS, "CreateSystemThreads probe");
-    CHECK(pCreateSystemThreads(0, NULL, 1, 0) == FALSE && GetLastError() == ERROR_ACCESS_DENIED, "CreateSystemThreads(1) denied");
+    CHECK(pCreateSystemThreads(NULL) == TRUE, "CreateSystemThreads(NULL)");
+    CHECK(pCreateSystemThreads(noacc) == FALSE && GetLastError() == ERROR_NOACCESS, "CreateSystemThreads probe");
+    CHECK(pCreateSystemThreads((void *)(uintptr_t)1) == FALSE && GetLastError() == ERROR_ACCESS_DENIED, "CreateSystemThreads(1) denied");
 
     DWORD recips = BSM_APPLICATIONS;
     g_bcast_hits = 0;

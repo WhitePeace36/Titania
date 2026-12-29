@@ -367,7 +367,7 @@ static void test_h19b13_pointer(void)
 static void test_h19b13_rim_inject(void)
 {
     HMODULE u32 = GetModuleHandleA("user32.dll");
-    typedef LONG (WINAPI *rim_reg_t)(DWORD, const void *, DWORD, DWORD, HANDLE, void *, void *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *rim_reg_t)(DWORD, const void *, DWORD, DWORD, HANDLE, void *, void *, DWORD, HANDLE *);
     typedef LONG (WINAPI *rim_unreg_t)(HANDLE);
     typedef LONG (WINAPI *rim_read_t)(HANDLE, HANDLE, void *, DWORD, DWORD, DWORD *, void *);
     typedef LONG (WINAPI *rim_addobs_t)(void *, DWORD, HANDLE, DWORD, DWORD, DWORD, DWORD, HANDLE *);
@@ -433,7 +433,7 @@ static void test_h19b13_rim_inject(void)
     }
 
     HANDLE hRim = NULL;
-    st = pRimReg(0x0004u /* RIM_INPUT_HID */, NULL, 0xFF00u, 0x0001u, NULL, NULL, NULL, 0, 0, &hRim);
+    st = pRimReg(0x0004u /* RIM_INPUT_HID */, NULL, 0xFF00u, 0x0001u, NULL, NULL, NULL, 0, &hRim);
     CHECK(st == 0 && hRim != NULL, "RIMRegisterForInput st=%#lx", (long)st);
 
     if (hDev && hRim) {
@@ -531,8 +531,8 @@ static void test_h19b13_shell_legacy(void)
 {
     HMODULE u32 = GetModuleHandleA("user32.dll");
     typedef int  (WINAPI *smb_t)(void *);
-    typedef BOOL (WINAPI *swmc_t)(HWND, UINT, DWORD);
-    typedef BOOL (WINAPI *suoc_t)(HANDLE, DWORD, BOOL);
+    typedef BOOL (WINAPI *swmc_t)(HWND, UINT, DWORD, DWORD);
+    typedef BOOL (WINAPI *suoc_t)(HANDLE, DWORD, BOOL, DWORD);
 
     smb_t  pSmb = (smb_t)(void *)GetProcAddress(u32, "SoftModalMessageBox");
     swmc_t pSwmc = (swmc_t)(void *)GetProcAddress(u32, "SetWindowMessageCapability");
@@ -571,7 +571,7 @@ static void test_h19b13_shell_legacy(void)
     if (w) {
         int ok_m = 0;
         for (UINT m = WM_USER + 1; m <= WM_USER + 70; m++) {
-            if (pSwmc(w, m, 1u)) ok_m++;
+            if (pSwmc(w, m, 1u, 0u)) ok_m++;
         }
         CHECK(ok_m == 70, "SetWindowMessageCapability >64 ok=%d", ok_m);
         DestroyWindow(w);
@@ -580,7 +580,7 @@ static void test_h19b13_shell_legacy(void)
     int ok_o = 0;
     for (int i = 0; i < 260; i++) {
         evs[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
-        if (evs[i] && pSuoc(evs[i], 1u, TRUE)) ok_o++;
+        if (evs[i] && pSuoc(evs[i], 1u, TRUE, 0u)) ok_o++;
     }
     CHECK(ok_o == 260, "SetUserObjectCapability >256 ok=%d", ok_o);
     for (int i = 0; i < 260; i++) if (evs[i]) CloseHandle(evs[i]);

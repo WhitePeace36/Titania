@@ -995,8 +995,10 @@ static WINAPI BOOL tt_DwmValidateWindow(HWND hwnd, ULONG flags)
     return TRUE;
 }
 
-static WINAPI BOOL tt_DwmWindowNotificationsEnabled(void)
+/* Win11 26100 user32!DwmWindowNotificationsEnabled (@4 = 1 arg). */
+static WINAPI BOOL tt_DwmWindowNotificationsEnabled(HWND hwnd)
 {
+    (void)hwnd;
     return __atomic_load_n(&g_dwm_notifications_enabled, __ATOMIC_RELAXED) ? TRUE : FALSE;
 }
 
@@ -1352,7 +1354,8 @@ static WINAPI BOOL tt_RegisterCloakedNotification(HWND hwnd, BOOL bRegister)
     return TRUE;
 }
 
-static WINAPI BOOL tt_RegisterForCustomDockTargets(HWND hwnd, BOOL bRegister)
+/* Win11 26100 user32!RegisterForCustomDockTargets (@4 = 1 arg). */
+static WINAPI BOOL tt_RegisterForCustomDockTargets(HWND hwnd)
 {
     tt_window *w = tt_window_get(hwnd);
     if (!w) {
@@ -1360,12 +1363,8 @@ static WINAPI BOOL tt_RegisterForCustomDockTargets(HWND hwnd, BOOL bRegister)
         return FALSE;
     }
     tt::ScopedLock l(g_u32_ext_lock);
-    if (bRegister) {
-        prune_dead_windows_locked();
-        g_custom_dock_targets.insert(w);
-    } else {
-        g_custom_dock_targets.erase(w);
-    }
+    prune_dead_windows_locked();
+    g_custom_dock_targets.insert(w);
     return TRUE;
 }
 
@@ -1386,8 +1385,10 @@ static WINAPI BOOL tt_SetCoreWindow(HWND hwnd, BOOL bCoreWindow)
     return TRUE;
 }
 
-static WINAPI BOOL tt_SetCoveredWindowStates(const HWND *pHwnds, UINT cHwnds)
+/* Win11 26100 user32!SetCoveredWindowStates (@12 = 3 args). */
+static WINAPI BOOL tt_SetCoveredWindowStates(const HWND *pHwnds, UINT cHwnds, DWORD dwFlags)
 {
+    (void)dwFlags;
     if (cHwnds > 0u && !pHwnds) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;

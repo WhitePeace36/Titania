@@ -2298,8 +2298,16 @@ static WINAPI DWORD tt_UserSignalProc(UINT uCode, DWORD dwThreadOrProcessID, DWO
     return 0;
 }
 
+/* Win11 26100 i386 user32!ConvertToInterceptWindow (@4 = 1 arg); x64 keeps (HWND, BOOL) for win32u forwarder. */
+#if TT_64
 static WINAPI BOOL tt_ConvertToInterceptWindow(HWND hwnd, BOOL fConvert)
+#else
+static WINAPI BOOL tt_ConvertToInterceptWindow(HWND hwnd)
+#endif
 {
+#if !TT_64
+    BOOL fConvert = TRUE;
+#endif
     if (!hwnd || !tt_window_get(hwnd)) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;

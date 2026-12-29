@@ -209,7 +209,7 @@ RESOLVE(NTSTATUS, WINAPI, LdrLoadAlternateResourceModuleEx, (HMODULE, USHORT, vo
 RESOLVE(BOOLEAN,  WINAPI, LdrUnloadAlternateResourceModule, (HMODULE))
 RESOLVE(BOOLEAN,  WINAPI, LdrUnloadAlternateResourceModuleEx, (HMODULE, ULONG))
 RESOLVE(NTSTATUS, WINAPI, LdrHotPatchRoutine, (void *))
-RESOLVE(BOOLEAN,  WINAPI, LdrInitShimEngineDynamic, (void *))
+RESOLVE(BOOLEAN,  WINAPI, LdrInitShimEngineDynamic, (void *, ULONG))
 RESOLVE(NTSTATUS, WINAPI, LdrSetAppCompatDllRedirectionCallback, (ULONG, void *, void *))
 RESOLVE(void,     WINAPI, LdrSetDllManifestProber, (void *, void *, void *))
 RESOLVE(BOOLEAN,  WINAPI, RtlIsThreadWithinLoaderCallout, (void))
@@ -581,8 +581,8 @@ static void test_group1(void)
     CHECK(p_LdrHotPatchRoutine(&dummy_hp) == STATUS_NOT_SUPPORTED, "LdrHotPatchRoutine");
     CHECK(p_LdrHotPatchRoutine(NULL) == STATUS_INVALID_PARAMETER, "LdrHotPatchRoutine NULL");
     CHECK(p_LdrHotPatchRoutine((void *)0x10) == STATUS_ACCESS_VIOLATION, "LdrHotPatchRoutine bad ptr");
-    CHECK(p_LdrInitShimEngineDynamic(NULL) == FALSE, "LdrInitShimEngineDynamic NULL");
-    CHECK(p_LdrInitShimEngineDynamic(g_ntdll) == TRUE, "LdrInitShimEngineDynamic ntdll");
+    CHECK(p_LdrInitShimEngineDynamic(NULL, 0) == FALSE, "LdrInitShimEngineDynamic NULL");
+    CHECK(p_LdrInitShimEngineDynamic(g_ntdll, 0) == TRUE, "LdrInitShimEngineDynamic ntdll");
     CHECK(p_LdrSetAppCompatDllRedirectionCallback(0, NULL, NULL) == STATUS_SUCCESS, "LdrSetAppCompat ok");
     CHECK(p_LdrSetAppCompatDllRedirectionCallback(1, NULL, NULL) == STATUS_INVALID_PARAMETER, "LdrSetAppCompat bad flags");
     p_LdrSetDllManifestProber(NULL, NULL, NULL);

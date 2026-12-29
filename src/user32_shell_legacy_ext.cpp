@@ -598,8 +598,10 @@ static WINAPI BOOL tt_SetForegroundRedirectionForActivationObject(HANDLE hActiva
     return TRUE;
 }
 
-static WINAPI BOOL tt_SetUserObjectCapability(HANDLE hObject, DWORD dwCapability, BOOL bEnable)
+/* Win11 26100 user32!SetUserObjectCapability (@16 = 4 args). */
+static WINAPI BOOL tt_SetUserObjectCapability(HANDLE hObject, DWORD dwCapability, BOOL bEnable, DWORD dwFlags)
 {
+    (void)dwFlags;
     if (!hObject || (intptr_t)hObject < 0) {
         tt_set_last_error(U32_ERR_INVALID_HANDLE);
         return FALSE;
@@ -672,8 +674,10 @@ static WINAPI BOOL tt_SetUserObjectCapability(HANDLE hObject, DWORD dwCapability
     return FALSE;
 }
 
-static WINAPI BOOL tt_SetWindowMessageCapability(HWND hwnd, UINT message, DWORD dwCapability)
+/* Win11 26100 user32!SetWindowMessageCapability (@16 = 4 args). */
+static WINAPI BOOL tt_SetWindowMessageCapability(HWND hwnd, UINT message, DWORD dwCapability, DWORD dwFlags)
 {
+    (void)dwFlags;
     tt_window *w = nullptr;
     if (!valid_wnd_or_foreign(hwnd, &w, nullptr)) {
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
@@ -766,8 +770,9 @@ static WINAPI BOOL tt_ShellMigrateWindow(HWND hwnd, HMONITOR hMonitor, DWORD dwF
     return TRUE;
 }
 
+/* Win11 26100 user32!ShellRegisterHotKey (@20 = 5 args). */
 static WINAPI BOOL tt_ShellRegisterHotKey(HWND hWnd, int id, UINT fsModifiers, UINT vk,
-                                          HWND hWndTarget, DWORD dwFlags)
+                                          HWND hWndTarget)
 {
     tt_window *w = nullptr;
     if (hWnd) {
@@ -802,13 +807,13 @@ static WINAPI BOOL tt_ShellRegisterHotKey(HWND hWnd, int id, UINT fsModifiers, U
                 e.mods = fsModifiers;
                 e.vk = vk;
                 e.target = hWndTarget;
-                e.flags = dwFlags;
+                e.flags = 0u;
                 updated = true;
                 break;
             }
         }
         if (!updated) {
-            g_shell_hotkeys.push_back({ w, hWnd, tid, id, fsModifiers, vk, hWndTarget, dwFlags });
+            g_shell_hotkeys.push_back({ w, hWnd, tid, id, fsModifiers, vk, hWndTarget, 0u });
         }
     }
     pthread_mutex_unlock(&g_u32_sh_lock);
@@ -900,24 +905,14 @@ static WINAPI NTSTATUS tt_GetClipboardAccessToken(HANDLE *phToken, DWORD dwDesir
     return U32_STATUS_SUCCESS;
 }
 
-static WINAPI BOOL tt_GetClipboardMetadata(UINT uFormat, void *pMetadata, DWORD *pcbMetadata)
+/* Win11 26100 user32!GetClipboardMetadata (@8 = 2 args). */
+static WINAPI BOOL tt_GetClipboardMetadata(UINT uFormat, void *pMetadata)
 {
-    if (!pcbMetadata) {
+    if (!pMetadata) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_write(pcbMetadata, sizeof(DWORD))) {
-        tt_set_last_error(U32_ERR_NOACCESS);
-        return FALSE;
-    }
-    DWORD cap = 0;
-    memcpy(&cap, pcbMetadata, sizeof(cap));
     constexpr DWORD need = (DWORD)sizeof(CLIPBOARD_METADATA_U32_);
-    if (!pMetadata || cap < need) {
-        memcpy(pcbMetadata, &need, sizeof(need));
-        tt_set_last_error(U32_ERR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
     if (!tt_probe_write(pMetadata, need)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
@@ -949,7 +944,6 @@ static WINAPI BOOL tt_GetClipboardMetadata(UINT uFormat, void *pMetadata, DWORD 
         if (!md.dwOwnerPid) md.dwOwnerPid = current_pid();
     }
     memcpy(pMetadata, &md, need);
-    memcpy(pcbMetadata, &need, sizeof(need));
     return TRUE;
 }
 
@@ -1296,19 +1290,14 @@ static WINAPI NTSTATUS tt_ConsoleControl(DWORD Command, void *ConsoleInformation
     return status;
 }
 
-static WINAPI BOOL tt_CreateSystemThreads(DWORD dwFlags, void *pContext, DWORD dwCount, DWORD dwReserved)
+/* Win11 26100 user32!CreateSystemThreads (@4 = 1 arg). */
+static WINAPI BOOL tt_CreateSystemThreads(void *pParam)
 {
-    (void)dwFlags;
-    (void)dwReserved;
-    if (pContext && !tt_probe_read(pContext, 1)) {
+    if (pParam && (uintptr_t)pParam >= 0x10000u && !tt_probe_read(pParam, 1)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    if (dwCount > 64u) {
-        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (dwCount == 0) {
+    if (!pParam) {
         (void)my_queue();
         return TRUE;
     }

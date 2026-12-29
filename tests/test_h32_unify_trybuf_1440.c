@@ -561,7 +561,7 @@ typedef BOOL (WINAPI *pInitInputDevInj)(USHORT, USHORT, const void *, DWORD, HMO
 typedef BOOL (WINAPI *pInjectGenericHidInput)(HANDLE, const void *, DWORD);
 typedef BOOL (WINAPI *pSetFeatureReportResponse)(HANDLE, const void *, DWORD);
 typedef BOOL (WINAPI *pRemoveInjectionDevice)(HANDLE);
-typedef LONG (WINAPI *pRIMRegisterForInput)(DWORD, const void *, DWORD, DWORD, HANDLE, void *, void *, DWORD, DWORD, HANDLE *);
+typedef LONG (WINAPI *pRIMRegisterForInput)(DWORD, const void *, DWORD, DWORD, HANDLE, void *, void *, DWORD, HANDLE *);
 typedef LONG (WINAPI *pRIMUnregisterForInput)(HANDLE);
 typedef LONG (WINAPI *pRIMDeviceIoControl)(HANDLE, HANDLE, DWORD, const void *, DWORD, void *, DWORD, DWORD *, DWORD);
 
@@ -595,7 +595,7 @@ static void test_user32_rim_trybuf(void)
 
         /* Read back feature report & last input report through RIMDeviceIoControl (exercises TryBuf clone/peek) */
         HANDLE hrim = NULL;
-        LONG st = fnRimReg(0x0004u /* HID */, NULL, 0, 0, NULL, NULL, NULL, 0, 0, &hrim);
+        LONG st = fnRimReg(0x0004u /* HID */, NULL, 0, 0, NULL, NULL, NULL, 0, &hrim);
         CHECK(st == 0 && hrim != NULL, "RIMRegisterForInput st=0x%lx", (unsigned long)st);
         if (st == 0 && hrim) {
             BYTE out_buf[16] = { 0x07 };

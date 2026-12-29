@@ -383,7 +383,7 @@ static void test_user32_covered(void)
     CHECK(hu != NULL, "user32.dll");
     if (!hu) return;
 
-    BOOL (WINAPI *pSet)(const HWND *, UINT) = (void *)GetProcAddress(hu, "SetCoveredWindowStates");
+    BOOL (WINAPI *pSet)(const HWND *, UINT, DWORD) = (void *)GetProcAddress(hu, "SetCoveredWindowStates");
     CHECK(pSet != NULL, "SetCoveredWindowStates export");
     if (!pSet) return;
 
@@ -391,13 +391,13 @@ static void test_user32_covered(void)
     HWND *arr = (HWND *)calloc(n, sizeof(HWND));
     CHECK(arr != NULL, "alloc hwnds");
     if (arr) {
-        CHECK(pSet(arr, n), "SetCoveredWindowStates(4097) succeeds");
-        CHECK(pSet(NULL, 0), "SetCoveredWindowStates(0) clears");
+        CHECK(pSet(arr, n, 0), "SetCoveredWindowStates(4097) succeeds");
+        CHECK(pSet(NULL, 0, 0), "SetCoveredWindowStates(0) clears");
         SetLastError(0);
-        CHECK(!pSet(NULL, 0xFFFFFFFFu) && GetLastError() == ERROR_INVALID_PARAMETER,
+        CHECK(!pSet(NULL, 0xFFFFFFFFu, 0) && GetLastError() == ERROR_INVALID_PARAMETER,
               "SetCoveredWindowStates(NULL, 0xFFFFFFFF) -> INVALID_PARAMETER");
         SetLastError(0);
-        CHECK(!pSet(arr, 0xFFFFFFFFu), "SetCoveredWindowStates(arr, 0xFFFFFFFF) fails cleanly");
+        CHECK(!pSet(arr, 0xFFFFFFFFu, 0), "SetCoveredWindowStates(arr, 0xFFFFFFFF) fails cleanly");
         free(arr);
     }
 }

@@ -137,12 +137,6 @@ kernelbase	_OpenMuiStringCache	24	4	prototype not known, Windows by a walk
 kernelbase	__FC_Query_Config	12	16	prototype not known, Windows by a walk
 kernelbase	__FC_Report	24	16	prototype not known, Windows by a walk
 kernelbase	__FC_Subscribe	16	12	prototype not known, Windows by a walk
-ntdll	ApiSetGetImplementationHost	12	20	prototype not known, Windows by a walk
-ntdll	ApiSetQuerySchema	8	16	prototype not known, Windows by a walk
-ntdll	LdrAddLoadAsDataTable	20	16	import library: 16
-ntdll	LdrHotPatchNotify	4	8	prototype not known, Windows by a walk
-ntdll	LdrInitShimEngineDynamic	8	4	import library: 4
-ntdll	LdrInitializeThunk	8	16	import library: 16
 ntdll	RtlFirstGroupAffinityEx	8	4	prototype not known, Windows by a walk
 ntdll	RtlGetFeatureToggleConfiguration	16	8	prototype not known, Windows by a walk
 ntdll	RtlInitializeAffinityEx	4	12	prototype not known, Windows by a walk
@@ -201,19 +195,6 @@ shell32	UsersLibrariesFolderUI_CreateInstance	16	12	prototype not known, Windows
 shlwapi	#266	24	16	ordinal: Windows has another argument than Titania knows, or fewer
 shlwapi	#344	24	20	ordinal: Windows has another argument than Titania knows, or fewer
 ucrtbase	_NLG_Return	12	0	prototype not known, Windows by a walk
-user32	#2695	8	20	ordinal: Windows has another argument than Titania knows, or fewer
-user32	ConvertToInterceptWindow	4	8	prototype not known, Windows by a walk
-user32	CreateSystemThreads	4	16	import library: 16
-user32	DwmWindowNotificationsEnabled	4	0	prototype not known, Windows by a walk
-user32	GetClipboardMetadata	8	12	prototype not known, Windows by a walk
-user32	RIMOnTimerNotification	4	8	import library: 8
-user32	RIMRegisterForInput	36	40	import library: 40
-user32	RIMRegisterForInputEx	40	44	prototype not known, Windows by a walk
-user32	RegisterForCustomDockTargets	4	8	prototype not known, Windows by a walk
-user32	SetCoveredWindowStates	12	8	prototype not known, Windows by a walk
-user32	SetUserObjectCapability	16	12	prototype not known, Windows by a walk
-user32	SetWindowMessageCapability	16	12	prototype not known, Windows by a walk
-user32	ShellRegisterHotKey	20	24	prototype not known, Windows by a walk
 userenv	LoadProfileExtender	4	12	prototype not known, Windows by a walk
 winhttp	WinHttpConnectionOnlyReceive	24	16	prototype not known, Windows by a walk
 winhttp	WinHttpConnectionOnlySend	20	12	prototype not known, Windows by a walk

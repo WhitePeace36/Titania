@@ -613,7 +613,7 @@ static void test_user_obj_label_sd_and_protected_dup(void)
 static void test_shell_legacy_pseudo_reject(void)
 {
     typedef BOOL (WINAPI *pSetFgRedir_t)(HANDLE, DWORD);
-    typedef BOOL (WINAPI *pSetObjCap_t)(HANDLE, DWORD, BOOL);
+    typedef BOOL (WINAPI *pSetObjCap_t)(HANDLE, DWORD, BOOL, DWORD);
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     pSetFgRedir_t fn_fg = (pSetFgRedir_t)GetProcAddress(u32, "SetForegroundRedirectionForActivationObject");
     pSetObjCap_t fn_cap = (pSetObjCap_t)GetProcAddress(u32, "SetUserObjectCapability");
@@ -625,13 +625,13 @@ static void test_shell_legacy_pseudo_reject(void)
         HANDLE ph = (HANDLE)pseudos[i];
         CHECK(!fn_fg(ph, GetCurrentProcessId()) && GetLastError() == ERROR_INVALID_HANDLE,
               "SetForegroundRedirection rejects pseudo handle");
-        CHECK(!fn_cap(ph, 1, TRUE) && GetLastError() == ERROR_INVALID_HANDLE,
+        CHECK(!fn_cap(ph, 1, TRUE, 0) && GetLastError() == ERROR_INVALID_HANDLE,
               "SetUserObjectCapability rejects pseudo handle");
     }
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     CHECK(fn_fg(ev, GetCurrentProcessId()) == TRUE, "SetForegroundRedirection accepts real event");
     CHECK(fn_fg(ev, 0) == TRUE, "SetForegroundRedirection clears real event");
-    CHECK(fn_cap(ev, 1, TRUE) == TRUE, "SetUserObjectCapability accepts real event");
+    CHECK(fn_cap(ev, 1, TRUE, 0) == TRUE, "SetUserObjectCapability accepts real event");
     CloseHandle(ev);
 }
 

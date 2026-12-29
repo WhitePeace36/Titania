@@ -178,11 +178,11 @@ int main(void)
     LOAD(TEST_NTSTATUS, RIMObserveNextInput, (HANDLE));
     LOAD(TEST_NTSTATUS, RIMOnAsyncPnpWorkNotification, (HANDLE));
     LOAD(TEST_NTSTATUS, RIMOnPnpNotification, (HANDLE));
-    LOAD(TEST_NTSTATUS, RIMOnTimerNotification, (HANDLE, DWORD));
+    LOAD(TEST_NTSTATUS, RIMOnTimerNotification, (HANDLE));
     LOAD(TEST_NTSTATUS, RIMQueryDevicePath, (HANDLE, TEST_UNICODE_STRING *));
     LOAD(TEST_NTSTATUS, RIMReadInput, (HANDLE, HANDLE, void *, DWORD, DWORD, DWORD *, void *));
-    LOAD(TEST_NTSTATUS, RIMRegisterForInput, (DWORD, const TEST_UNICODE_STRING *, DWORD, DWORD, HANDLE, void *, void *, DWORD, DWORD, HANDLE *));
-    LOAD(TEST_NTSTATUS, RIMRegisterForInputEx, (DWORD, const TEST_UNICODE_STRING *, DWORD, DWORD, HANDLE, void *, void *, DWORD, DWORD, DWORD, HANDLE *));
+    LOAD(TEST_NTSTATUS, RIMRegisterForInput, (DWORD, const TEST_UNICODE_STRING *, DWORD, DWORD, HANDLE, void *, void *, DWORD, HANDLE *));
+    LOAD(TEST_NTSTATUS, RIMRegisterForInputEx, (DWORD, const TEST_UNICODE_STRING *, DWORD, DWORD, HANDLE, void *, void *, DWORD, DWORD, HANDLE *));
     LOAD(TEST_NTSTATUS, RIMRemoveInputObserver, (HANDLE));
     LOAD(TEST_NTSTATUS, RIMSetExtendedDeviceProperty, (HANDLE, const void *, DWORD));
     LOAD(TEST_NTSTATUS, RIMSetTestModeStatus, (BOOL));
@@ -212,7 +212,7 @@ int main(void)
     LOAD(BOOL, MITSetLastInputRecipient, (HWND));
     LOAD(BOOL, RegisterDManipHook, (void));
     LOAD(BOOL, ReportInertia, (HWND, UINT32, DWORD, const void *, DWORD));
-    LOAD(BOOL, ReportPointerDeviceInertia, (HANDLE, UINT32, DWORD, const void *, DWORD));
+    LOAD(BOOL, ReportPointerDeviceInertia, (HANDLE, UINT32));
     LOAD(BOOL, SetCursorContents, (HCURSOR, HCURSOR));
     LOAD(BOOL, SetPointerDeviceInputSpace, (HANDLE, DWORD, DWORD));
     LOAD(BOOL, SetThreadInputBlocked, (DWORD, BOOL));
@@ -268,10 +268,10 @@ int main(void)
     WCHAR filter_str[] = L"HID";
     TEST_UNICODE_STRING us_filter = { (USHORT)(3 * sizeof(WCHAR)), (USHORT)(4 * sizeof(WCHAR)), filter_str };
 
-    TEST_NTSTATUS st = fn_RIMRegisterForInput(0xFFu, &us_filter, 0, 0, pnp_ev, NULL, NULL, 0, 0, &hRim);
+    TEST_NTSTATUS st = fn_RIMRegisterForInput(0xFFu, &us_filter, 0, 0, pnp_ev, NULL, NULL, 0, &hRim);
     CHECK(st == 0 && hRim != NULL, "RIMRegisterForInput st=%#lx h=%p", (long)st, hRim);
 
-    st = fn_RIMRegisterForInputEx(0xFFu, NULL, 0, 0, pnp_ev, NULL, NULL, 0, 1u, 0, &hRimEx);
+    st = fn_RIMRegisterForInputEx(0xFFu, NULL, 0, 0, pnp_ev, NULL, NULL, 0, 1u, &hRimEx);
     CHECK(st == 0 && hRimEx != NULL && hRimEx != hRim, "RIMRegisterForInputEx st=%#lx h=%p", (long)st, hRimEx);
 
     /* PnP & timer notifications */
@@ -281,7 +281,7 @@ int main(void)
     ResetEvent(pnp_ev);
     st = fn_RIMOnAsyncPnpWorkNotification(hRimEx);
     CHECK(st == 0 && WaitForSingleObject(pnp_ev, 0) == WAIT_OBJECT_0, "RIMOnAsyncPnpWorkNotification");
-    st = fn_RIMOnTimerNotification(hRim, 42u);
+    st = fn_RIMOnTimerNotification(hRim);
     CHECK(st == 0, "RIMOnTimerNotification");
 
     /* Device queries on mouse (HANDLE)1 & keyboard (HANDLE)2 */
@@ -501,7 +501,7 @@ int main(void)
 
     DWORD inertia_blob[4] = { 1, 2, 3, 4 };
     CHECK(fn_ReportInertia(hwnd, 1u, 1u, inertia_blob, sizeof(inertia_blob)), "ReportInertia");
-    CHECK(fn_ReportPointerDeviceInertia(hPtrDev, 1u, 1u, inertia_blob, sizeof(inertia_blob)),
+    CHECK(fn_ReportPointerDeviceInertia(hPtrDev, 1u),
           "ReportPointerDeviceInertia");
 
     HCURSOR hArrow = LoadCursorA(NULL, IDC_ARROW);
@@ -560,7 +560,7 @@ int main(void)
 
     /* 7. PAGE_NOACCESS probe checks across all groups */
     if (noacc) {
-        CHECK(fn_RIMRegisterForInput(1u, NULL, 0, 0, NULL, NULL, NULL, 0, 0, (HANDLE *)noacc) == (TEST_NTSTATUS)0xC0000005u,
+        CHECK(fn_RIMRegisterForInput(1u, NULL, 0, 0, NULL, NULL, NULL, 0, (HANDLE *)noacc) == (TEST_NTSTATUS)0xC0000005u,
               "RIMRegisterForInput PAGE_NOACCESS");
         CHECK(fn_RIMAreSiblingDevices((HANDLE)(uintptr_t)1, (HANDLE)(uintptr_t)2, (BOOL *)noacc) == (TEST_NTSTATUS)0xC0000005u,
               "RIMAreSiblingDevices PAGE_NOACCESS");

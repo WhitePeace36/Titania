@@ -169,7 +169,7 @@ int main(void)
     LOAD(LONG, DwmKernelStartup, (void));
     LOAD(BOOL, DwmLockScreenUpdates, (BOOL));
     LOAD(BOOL, DwmValidateWindow, (HWND, ULONG));
-    LOAD(BOOL, DwmWindowNotificationsEnabled, (void));
+    LOAD(BOOL, DwmWindowNotificationsEnabled, (HWND));
     LOAD(BOOL, GetDCompositionHwndBitmap, (HWND, HANDLE *));
     LOAD(BOOL, IsServerSideWindow, (HWND));
     LOAD(BOOL, IsThreadDesktopComposited, (void));
@@ -190,9 +190,9 @@ int main(void)
     LOAD(BOOL, IsWindowDisplayChangeSuppressed, (HWND));
     LOAD(BOOL, RaiseLowerShellWindow, (HWND, BOOL));
     LOAD(BOOL, RegisterCloakedNotification, (HWND, BOOL));
-    LOAD(BOOL, RegisterForCustomDockTargets, (HWND, BOOL));
+    LOAD(BOOL, RegisterForCustomDockTargets, (HWND));
     LOAD(BOOL, SetCoreWindow, (HWND, BOOL));
-    LOAD(BOOL, SetCoveredWindowStates, (const HWND *, UINT));
+    LOAD(BOOL, SetCoveredWindowStates, (const HWND *, UINT, DWORD));
     LOAD(BOOL, SuppressWindowActions, (HWND, DWORD));
     LOAD(BOOL, SuppressWindowDisplayChange, (HWND, BOOL));
 #undef LOAD
@@ -446,7 +446,7 @@ int main(void)
     CHECK(fn_DwmKernelShutdown() == 0 && fn_DwmKernelStartup() == 0, "DwmKernelShutdown/Startup");
     CHECK(fn_DwmLockScreenUpdates(TRUE) && fn_DwmLockScreenUpdates(FALSE), "DwmLockScreenUpdates");
     CHECK(fn_DwmValidateWindow(hw1, 0), "DwmValidateWindow");
-    CHECK(fn_DwmWindowNotificationsEnabled() == TRUE, "DwmWindowNotificationsEnabled");
+    CHECK(fn_DwmWindowNotificationsEnabled(hw1) == TRUE, "DwmWindowNotificationsEnabled");
     CHECK(fn_IsServerSideWindow(GetDesktopWindow()) == TRUE && fn_IsServerSideWindow(hw1) == FALSE,
           "IsServerSideWindow");
     CHECK(fn_IsThreadDesktopComposited() == TRUE, "IsThreadDesktopComposited");
@@ -481,13 +481,13 @@ int main(void)
     CHECK(fn_RaiseLowerShellWindow(hw1, TRUE) && fn_RaiseLowerShellWindow(hw1, FALSE), "RaiseLowerShellWindow");
     CHECK(fn_RegisterCloakedNotification(hw1, TRUE) && fn_RegisterCloakedNotification(hw1, FALSE),
           "RegisterCloakedNotification");
-    CHECK(fn_RegisterForCustomDockTargets(hw1, TRUE) && fn_RegisterForCustomDockTargets(hw1, FALSE),
+    CHECK(fn_RegisterForCustomDockTargets(hw1) && !fn_RegisterForCustomDockTargets(NULL),
           "RegisterForCustomDockTargets");
     CHECK(fn_SetCoreWindow(hw1, TRUE) && fn_SetCoreWindow(hw1, FALSE), "SetCoreWindow");
     HWND covered[2] = { hw1, hw2 };
-    CHECK(fn_SetCoveredWindowStates(covered, 2), "SetCoveredWindowStates(2)");
-    CHECK(fn_SetCoveredWindowStates(NULL, 0), "SetCoveredWindowStates(0)");
-    CHECK(!fn_SetCoveredWindowStates((const HWND *)noacc, 1) && GetLastError() == ERROR_NOACCESS,
+    CHECK(fn_SetCoveredWindowStates(covered, 2, 0), "SetCoveredWindowStates(2)");
+    CHECK(fn_SetCoveredWindowStates(NULL, 0, 0), "SetCoveredWindowStates(0)");
+    CHECK(!fn_SetCoveredWindowStates((const HWND *)noacc, 1, 0) && GetLastError() == ERROR_NOACCESS,
           "SetCoveredWindowStates(noacc)");
 
 #ifdef __i386__

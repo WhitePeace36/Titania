@@ -73,8 +73,8 @@ typedef DWORD (WINAPI *fn_SetEntriesInAclW)(ULONG, EXPLICIT_ACCESS_W_T_ *, void 
 typedef DWORD (WINAPI *fn_GetEffectiveRightsFromAclW)(void *, TRUSTEE_W_T_ *, DWORD *);
 typedef DWORD (WINAPI *fn_BuildSecurityDescriptorW)(TRUSTEE_W_T_ *, TRUSTEE_W_T_ *, ULONG, EXPLICIT_ACCESS_W_T_ *, ULONG, EXPLICIT_ACCESS_W_T_ *, void *, ULONG *, void **);
 typedef DWORD (WINAPI *fn_SetSecurityInfo)(HANDLE, int, DWORD, void *, void *, void *, void *);
-typedef NTSTATUS_ (WINAPI *fn_ApiSetQuerySchema)(const void *, const US_ *, BOOLEAN *, US_ *);
-typedef NTSTATUS_ (WINAPI *fn_ApiSetGetImplHost)(const void *, const US_ *, const US_ *, BOOLEAN *, US_ *);
+typedef NTSTATUS_ (WINAPI *fn_ApiSetQuerySchema)(const US_ *, US_ *);
+typedef NTSTATUS_ (WINAPI *fn_ApiSetGetImplHost)(const US_ *, const US_ *, US_ *);
 typedef NTSTATUS_ (WINAPI *fn_LdrCreateOOP)(ULONG, HANDLE, ULONGLONG, LDR_OOP_IMG_ *);
 typedef void (WINAPI *fn_LdrDestroyOOP)(LDR_OOP_IMG_ *);
 typedef NTSTATUS_ (WINAPI *fn_NtGetNextThread)(HANDLE, HANDLE, DWORD, ULONG, ULONG, HANDLE *);
@@ -422,12 +422,11 @@ static void test_h10k4_apiset_nul_probe(void)
 
     WCHAR probe_out[128];
     US_ out_us = { 0, sizeof(probe_out), probe_out };
-    BOOLEAN present = FALSE;
-    NTSTATUS_ st = pQuery(NULL, &api_name, &present, &out_us);
-    CHECK(st == ST_SUCCESS_ && present == TRUE && out_us.Length > 0,
-          "H10K-4: baseline ApiSetQuerySchema st=0x%lx present=%d len=%u",
-          (unsigned long)st, (int)present, (unsigned)out_us.Length);
-    if (st != ST_SUCCESS_ || !present || out_us.Length == 0) return;
+    NTSTATUS_ st = pQuery(&api_name, &out_us);
+    CHECK(st == ST_SUCCESS_ && out_us.Length > 0,
+          "H10K-4: baseline ApiSetQuerySchema st=0x%lx len=%u",
+          (unsigned long)st, (unsigned)out_us.Length);
+    if (st != ST_SUCCESS_ || out_us.Length == 0) return;
 
     USHORT bytes = out_us.Length;
 
@@ -442,20 +441,19 @@ static void test_h10k4_apiset_nul_probe(void)
     edge.Length = 0;
     edge.MaximumLength = (USHORT)(bytes + 2);
     edge.Buffer = (WCHAR *)(pages + 0x1000 - bytes);
-    present = FALSE;
-    st = pQuery(NULL, &api_name, &present, &edge);
+    st = pQuery(&api_name, &edge);
     CHECK(st == ST_ACCESS_VIOLATION_,
           "H10K-4: ApiSetQuerySchema NUL into PAGE_NOACCESS st=0x%lx (expected 0xC0000005)", (unsigned long)st);
 
     edge.Length = 0;
-    st = pHost(NULL, &api_name, NULL, &present, &edge);
+    st = pHost(&api_name, NULL, &edge);
     CHECK(st == ST_ACCESS_VIOLATION_,
           "H10K-4: ApiSetGetImplementationHost NUL into PAGE_NOACCESS st=0x%lx", (unsigned long)st);
 
     /* Same test with PAGE_READONLY on page 1 */
     CHECK(VirtualProtect(pages + 0x1000, 0x1000, PAGE_READONLY, &oldp), "H10K-4: PAGE_READONLY page 1");
     edge.Length = 0;
-    st = pQuery(NULL, &api_name, &present, &edge);
+    st = pQuery(&api_name, &edge);
     CHECK(st == ST_ACCESS_VIOLATION_,
           "H10K-4: ApiSetQuerySchema NUL into PAGE_READONLY st=0x%lx", (unsigned long)st);
 
@@ -464,7 +462,7 @@ static void test_h10k4_apiset_nul_probe(void)
     edge.Length = 0;
     edge.MaximumLength = bytes;
     edge.Buffer = (WCHAR *)(pages + 0x1000 - bytes);
-    st = pQuery(NULL, &api_name, &present, &edge);
+    st = pQuery(&api_name, &edge);
     CHECK(st == ST_SUCCESS_ && edge.Length == bytes && memcmp(edge.Buffer, probe_out, bytes) == 0,
           "H10K-4: exact-fit without NUL st=0x%lx len=%u", (unsigned long)st, (unsigned)edge.Length);
 

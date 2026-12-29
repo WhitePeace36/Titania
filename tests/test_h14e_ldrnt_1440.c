@@ -89,7 +89,7 @@ typedef void     (WINAPI *RtlReleasePath_t)(PWSTR path);
 typedef NTSTATUS (WINAPI *LdrFindEntryForAddress_t)(const void *addr, TEST_LDR_ENTRY **out);
 typedef NTSTATUS (WINAPI *LdrGetDllHandleByMapping_t)(void *base_addr, HMODULE *dll_handle);
 typedef BOOLEAN  (WINAPI *LdrIsModuleSxsRedirected_t)(HMODULE dll_handle);
-typedef NTSTATUS (WINAPI *LdrAddLoadAsDataTable_t)(void *module, const WCHAR *file_path, SIZE_T size, HANDLE handle);
+typedef NTSTATUS (WINAPI *LdrAddLoadAsDataTable_t)(void *module, const WCHAR *file_path, SIZE_T size, HANDLE handle, ULONG flags);
 typedef NTSTATUS (WINAPI *LdrRemoveLoadAsDataTable_t)(void *init_module, void **base_module, SIZE_T *size, ULONG flags);
 typedef NTSTATUS (WINAPI *LdrGetFileNameFromLoadAsDataTable_t)(void *module, WCHAR **file_name);
 typedef NTSTATUS (WINAPI *LdrQueryOptionalDelayLoadedAPI_t)(HMODULE parent, const char *dll_name, const char *proc_name, ULONG flags);
@@ -336,7 +336,7 @@ static void test_h14e_9_keep_last_error(HMODULE ntdll, const char *tmp_dir, cons
     CHECK(pAddLadt && pRmLadt && pGetLadt, "H14E-9: missing Ldr*LoadAsDataTable");
     if (pAddLadt && pRmLadt && pGetLadt) {
         void *fake_mod = (void *)(uintptr_t)0x12340000;
-        NTSTATUS st = pAddLadt(fake_mod, L"C:\\h14e_ladt.dll", 4096, NULL);
+        NTSTATUS st = pAddLadt(fake_mod, L"C:\\h14e_ladt.dll", 4096, NULL, 0);
         CHECK(st == STATUS_SUCCESS, "H14E-9: LdrAddLoadAsDataTable st=0x%lx", (unsigned long)st);
         WCHAR *fname = NULL;
         SetLastError(kSent);

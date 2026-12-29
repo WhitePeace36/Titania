@@ -208,7 +208,6 @@ struct RimRegObj {
     uint32_t pnp_seq = 0;
     uint32_t async_pnp_seq = 0;
     uint32_t timer_seq = 0;
-    DWORD last_timer_id = 0;
     std::deque<RimPacket> queue;
     std::unordered_set<void *> tracked_buffers;
 };
@@ -732,10 +731,8 @@ static NTSTATUS rim_register_common(
     void *pContext,
     DWORD dwFlags,
     DWORD dwExFlags,
-    DWORD dwReserved,
     HANDLE *phRim)
 {
-    (void)dwReserved;
     if (!phRim) return RIM_STATUS_INVALID_PARAMETER;
     if (!tt_probe_write(phRim, sizeof(HANDLE))) return RIM_STATUS_ACCESS_VIOLATION;
     if (dwInputType == 0 || (dwInputType & ~RIM_INPUT_MASK_ALL_)) return RIM_STATUS_INVALID_PARAMETER;
@@ -797,6 +794,7 @@ static NTSTATUS rim_register_common(
     return RIM_STATUS_SUCCESS;
 }
 
+/* Win11 26100 user32!RIMRegisterForInput (@36 = 9 args). */
 static WINAPI NTSTATUS tt_RIMRegisterForInput(
     DWORD dwInputType,
     const UNICODE_STRING_ *pDeviceName,
@@ -806,14 +804,14 @@ static WINAPI NTSTATUS tt_RIMRegisterForInput(
     void *pfnPnpCallback,
     void *pContext,
     DWORD dwFlags,
-    DWORD dwReserved,
     HANDLE *phRim)
 {
     return rim_register_common(dwInputType, pDeviceName, dwUsagePage, dwUsage,
                                hPnpNotificationEvent, pfnPnpCallback, pContext,
-                               dwFlags, 0u, dwReserved, phRim);
+                               dwFlags, 0u, phRim);
 }
 
+/* Win11 26100 user32!RIMRegisterForInputEx (@40 = 10 args). */
 static WINAPI NTSTATUS tt_RIMRegisterForInputEx(
     DWORD dwInputType,
     const UNICODE_STRING_ *pDeviceName,
@@ -824,12 +822,11 @@ static WINAPI NTSTATUS tt_RIMRegisterForInputEx(
     void *pContext,
     DWORD dwFlags,
     DWORD dwExFlags,
-    DWORD dwReserved,
     HANDLE *phRim)
 {
     return rim_register_common(dwInputType, pDeviceName, dwUsagePage, dwUsage,
                                hPnpNotificationEvent, pfnPnpCallback, pContext,
-                               dwFlags, dwExFlags, dwReserved, phRim);
+                               dwFlags, dwExFlags, phRim);
 }
 
 static WINAPI NTSTATUS tt_RIMUnregisterForInput(HANDLE hRim)
@@ -1426,7 +1423,8 @@ static WINAPI NTSTATUS tt_RIMOnAsyncPnpWorkNotification(HANDLE hRim)
     return RIM_STATUS_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RIMOnTimerNotification(HANDLE hRim, DWORD dwTimerId)
+/* Win11 26100 user32!RIMOnTimerNotification (@4 = 1 arg). */
+static WINAPI NTSTATUS tt_RIMOnTimerNotification(HANDLE hRim)
 {
     tt_object *o = get_custom_obj(hRim, TT_RIM_REG_KIND_);
     if (!o) return RIM_STATUS_INVALID_HANDLE;
@@ -1434,7 +1432,6 @@ static WINAPI NTSTATUS tt_RIMOnTimerNotification(HANDLE hRim, DWORD dwTimerId)
 
     pthread_mutex_lock(&g_rim_lock);
     reg->timer_seq++;
-    reg->last_timer_id = dwTimerId;
     pthread_mutex_unlock(&g_rim_lock);
 
     tt_object_release(o);
@@ -2371,33 +2368,11 @@ static WINAPI BOOL tt_ReportInertia(
     return TRUE;
 }
 
+/* Win11 26100 user32!#2695 ReportPointerDeviceInertia (@8 = 2 args). */
 static WINAPI BOOL tt_ReportPointerDeviceInertia(
     HANDLE hDevice,
-    UINT32 pointerId,
-    DWORD dwFlags,
-    const void *pInertiaData,
-    DWORD cbInertiaData)
+    UINT32 pointerId)
 {
-    if (dwFlags & ~0xFFFFu) {
-        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    tt::TryBuf payload;
-    if (cbInertiaData > 0) {
-        if (!pInertiaData) {
-            tt_set_last_error(U32_ERR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        if (!tt_probe_read(pInertiaData, cbInertiaData)) {
-            tt_set_last_error(U32_ERR_NOACCESS);
-            return FALSE;
-        }
-        if (!rim_peek_buf(payload, pInertiaData, cbInertiaData)) {
-            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
-    }
-
     ResolvedDevInfo dev = resolve_device_info(hDevice);
     if (!dev.valid) {
         tt_set_last_error(U32_ERR_INVALID_HANDLE);
@@ -2406,9 +2381,8 @@ static WINAPI BOOL tt_ReportPointerDeviceInertia(
 
     InertiaState st;
     st.pointer_id = pointerId;
-    st.flags = dwFlags;
+    st.flags = 0u;
     st.timestamp_100ns = tt_qpc_fast_100ns();
-    st.payload = std::move(payload);
 
     pthread_mutex_lock(&g_rim_lock);
     g_dev_inertia[(uintptr_t)hDevice] = std::move(st);

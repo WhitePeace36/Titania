@@ -921,7 +921,7 @@ static void test_amortized_ext_pruning(void)
 {
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     typedef BOOL (WINAPI *notify_ov_t)(HWND, BOOL);
-    typedef BOOL (WINAPI *set_msg_cap_t)(HWND, UINT, DWORD);
+    typedef BOOL (WINAPI *set_msg_cap_t)(HWND, UINT, DWORD, DWORD);
     typedef BOOL (WINAPI *hw_del_t)(HWND, DWORD, DWORD);
     notify_ov_t pNotifyOverlay = (notify_ov_t)GetProcAddress(u32, "NotifyOverlayWindow");
     set_msg_cap_t pSetMsgCap = (set_msg_cap_t)GetProcAddress(u32, "SetWindowMessageCapability");
@@ -935,7 +935,7 @@ static void test_amortized_ext_pruning(void)
                                 0, 0, 20, 20, NULL, NULL, GetModuleHandleW(NULL), NULL);
         if (hs[i]) {
             if (pNotifyOverlay) pNotifyOverlay(hs[i], TRUE);
-            if (pSetMsgCap) pSetMsgCap(hs[i], WM_USER + 1, 1);
+            if (pSetMsgCap) pSetMsgCap(hs[i], WM_USER + 1, 1, 0);
             if (pHwDel) pHwDel(hs[i], tid, 0);
         }
     }
@@ -948,7 +948,7 @@ static void test_amortized_ext_pruning(void)
                                 0, 0, 20, 20, NULL, NULL, GetModuleHandleW(NULL), NULL);
         if (hs[i]) {
             if (pNotifyOverlay) pNotifyOverlay(hs[i], TRUE);
-            if (pSetMsgCap) pSetMsgCap(hs[i], WM_USER + 1, 1);
+            if (pSetMsgCap) pSetMsgCap(hs[i], WM_USER + 1, 1, 0);
             if (pHwDel) pHwDel(hs[i], tid, 0);
         }
     }

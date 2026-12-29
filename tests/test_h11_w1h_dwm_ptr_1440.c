@@ -264,7 +264,11 @@ static void test_h11u3_u4_u5_offlock_faults(HMODULE dwm, HMODULE u32)
     typedef BOOL    (WINAPI *fn_ruah)(const void *);
     typedef void    (WINAPI *fn_uruah)(void);
     typedef BOOL    (WINAPI *fn_wow)(const void *, void *);
+#ifdef _WIN64
     typedef BOOL    (WINAPI *fn_cvt)(HWND, BOOL);
+#else
+    typedef BOOL    (WINAPI *fn_cvt)(HWND);
+#endif
     typedef BOOL    (WINAPI *fn_isint)(HWND, BOOL *);
 
     fn_reg   pReg   = (fn_reg)GetProcAddress(dwm, "DwmRegisterThumbnail");
@@ -309,7 +313,11 @@ static void test_h11u3_u4_u5_offlock_faults(HMODULE dwm, HMODULE u32)
     CHECK(dst && src, "create race windows");
     HANDLE live_ht = NULL;
     CHECK(pReg && pReg(dst, src, &live_ht) == S_OK && live_ht != NULL, "register live_ht for race");
+#ifdef _WIN64
     CHECK(pCvt && pCvt(dst, TRUE) == TRUE, "ConvertToInterceptWindow(dst, TRUE)");
+#else
+    CHECK(pCvt && pCvt(dst) == TRUE, "ConvertToInterceptWindow(dst)");
+#endif
 
     BOOL touch_ready = FALSE;
     if (pIti && pInj) {

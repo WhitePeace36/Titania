@@ -412,7 +412,7 @@ static void test_user32_rim_lru(void)
     typedef BOOL (WINAPI *PFN_GetExtPtrProp)(HANDLE, void *);
     typedef BOOL (WINAPI *PFN_InitHid)(const T_GENERIC_HID_INFO *, HANDLE *);
     typedef BOOL (WINAPI *PFN_SetFeat)(HANDLE, const void *, DWORD);
-    typedef LONG (WINAPI *PFN_RIMOpen)(DWORD, const void *, DWORD, DWORD, HANDLE, void *, void *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *PFN_RIMOpen)(DWORD, const void *, DWORD, DWORD, HANDLE, void *, void *, DWORD, HANDLE *);
     typedef LONG (WINAPI *PFN_RIMClose)(HANDLE);
     typedef LONG (WINAPI *PFN_RIMIoCtl)(HANDLE, HANDLE, DWORD, void *, DWORD, void *, DWORD, DWORD *, DWORD);
     PFN_RIMSetExtProp pSetProp = (PFN_RIMSetExtProp)(void *)GetProcAddress(u32, "RIMSetExtendedDeviceProperty");
@@ -447,7 +447,7 @@ static void test_user32_rim_lru(void)
     if (pInitHid && pSetFeat && pRimOpen && pRimClose && pRimIoCtl) {
         HANDLE hRim = NULL;
         HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-        if (pRimOpen(0x04u, NULL, 0, 0, ev, NULL, NULL, 0, 0, &hRim) == 0 && hRim) {
+        if (pRimOpen(0x04u, NULL, 0, 0, ev, NULL, NULL, 0, &hRim) == 0 && hRim) {
             T_GENERIC_HID_INFO hi = { 0xFF00u, 1u, 0x1234u, 0x5678u, 0x0100u, 0, 0 };
             HANDLE hHid = NULL;
             if (pInitHid(&hi, &hHid) && hHid) {
@@ -483,8 +483,8 @@ static void test_shell_gdi_apphelp_lru(void)
 {
     HMODULE u32 = GetModuleHandleA("user32.dll");
     HMODULE gdi = GetModuleHandleA("gdi32.dll");
-    typedef BOOL (WINAPI *PFN_SetWndMsgCap)(HWND, UINT, DWORD);
-    typedef BOOL (WINAPI *PFN_SetUserObjCap)(HANDLE, DWORD, BOOL);
+    typedef BOOL (WINAPI *PFN_SetWndMsgCap)(HWND, UINT, DWORD, DWORD);
+    typedef BOOL (WINAPI *PFN_SetUserObjCap)(HANDLE, DWORD, BOOL, DWORD);
     typedef void (WINAPI *PFN_SetObjOwner)(HGDIOBJ, HANDLE);
     PFN_SetWndMsgCap pMsgCap = (PFN_SetWndMsgCap)(void *)GetProcAddress(u32, "SetWindowMessageCapability");
     PFN_SetUserObjCap pObjCap = (PFN_SetUserObjCap)(void *)GetProcAddress(u32, "SetUserObjectCapability");
@@ -493,9 +493,9 @@ static void test_shell_gdi_apphelp_lru(void)
     HWND hw = CreateWindowExW(0, L"STATIC", L"cap_lru", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
     if (hw && pMsgCap && pObjCap) {
         for (UINT m = 0x0400u; m < 0x0400u + 270u; m++)
-            CHECK(pMsgCap(hw, m, 1u), "SetWindowMessageCapability %u", m);
-        CHECK(pMsgCap(hw, 0x0400u + 269u, 0u), "SetWindowMessageCapability clear");
-        CHECK(pObjCap(hw, 1u, TRUE) && pObjCap(hw, 1u, FALSE), "SetUserObjectCapability");
+            CHECK(pMsgCap(hw, m, 1u, 0u), "SetWindowMessageCapability %u", m);
+        CHECK(pMsgCap(hw, 0x0400u + 269u, 0u, 0u), "SetWindowMessageCapability clear");
+        CHECK(pObjCap(hw, 1u, TRUE, 0u) && pObjCap(hw, 1u, FALSE, 0u), "SetUserObjectCapability");
     }
     if (hw) DestroyWindow(hw);
 

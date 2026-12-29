@@ -669,18 +669,15 @@ static INVERTED_FUNCTION_TABLE_DATA_ g_KiUserInvertedFunctionTable = { 0, 512, 0
 
 } // namespace
 
-static WINAPI NTSTATUS tt_ApiSetQuerySchema(const void *schema, const US_CSR_ *api_set_name,
-                                            BOOLEAN *is_present, US_CSR_ *host_name)
+/* Win11 26100 ntdll!ApiSetQuerySchema (@8 = 2 args). */
+static WINAPI NTSTATUS tt_ApiSetQuerySchema(const US_CSR_ *api_set_name, US_CSR_ *host_name)
 {
-    (void)schema;
     NTSTATUS pst = 0;
     if (!api_set_name) return ST_INVALID_PARAMETER;
-    if (is_present && !tt_probe_write_range(is_present, sizeof(BOOLEAN), &pst)) return pst;
     if (host_name && !tt_probe_write_range(host_name, sizeof(US_CSR_), &pst)) return pst;
     std::u16string host;
     bool found = apiset_lookup_host_u16(api_set_name, host, &pst);
     if (pst) return pst;
-    if (is_present) *is_present = found ? TRUE : FALSE;
     if (host_name) {
         US_CSR_ out{};
         memcpy(&out, host_name, sizeof out);
@@ -708,12 +705,13 @@ static WINAPI NTSTATUS tt_ApiSetQuerySchema(const void *schema, const US_CSR_ *a
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_ApiSetGetImplementationHost(const void *schema, const US_CSR_ *api_set_name,
-                                                      const US_CSR_ *parent_name, BOOLEAN *resolved,
+/* Win11 26100 ntdll!ApiSetGetImplementationHost (@12 = 3 args). */
+static WINAPI NTSTATUS tt_ApiSetGetImplementationHost(const US_CSR_ *api_set_name,
+                                                      const US_CSR_ *parent_name,
                                                       US_CSR_ *host_name)
 {
     (void)parent_name;
-    return tt_ApiSetQuerySchema(schema, api_set_name, resolved, host_name);
+    return tt_ApiSetQuerySchema(api_set_name, host_name);
 }
 
 static WINAPI void *tt_SbSelectProcedure(ULONG sb_id, ULONG flags, void *ctx, ULONG ctx_size)

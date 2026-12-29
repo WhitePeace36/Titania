@@ -705,9 +705,10 @@ bool tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
     if (prev_cur) tt_syscall_stack_restore(prev_cur, lowered_cur);
     return r;
 }
-static WINAPI void tt_LdrInitializeThunk_i386(void *ctx, void *base, ULONG_PTR a3, ULONG_PTR a4)
+/* Win11 26100 i386 ntdll!LdrInitializeThunk (@8 = 2 args). */
+static WINAPI void tt_LdrInitializeThunk_i386(void *ctx, void *base)
 {
-    (void)base; (void)a3; (void)a4;
+    (void)base;
     typedef LONG (WINAPI *nt_cont_t)(void *, uint8_t);
     static void *slot_;
     if (auto fn = (nt_cont_t)tt_cached_builtin(&slot_, "ntdll", "NtContinue")) fn(ctx, 0);
