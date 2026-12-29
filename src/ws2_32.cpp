@@ -1389,7 +1389,7 @@ static inline void qlen_store_wake(tt_sock *s, uint32_t *qlen, uint32_t *waiting
 void tt_ws2::arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, std::vector<afd_poll *> &pout)
 {
     DWORD st = errno_status(err);
-    for (std::deque<sock_op *> *q : { &s->rq, &s->wq }) {
+    for (LazyDeque<sock_op *> *q : { &s->rq, &s->wq }) {
         for (sock_op *op : *q) out.push_back({ op, st });
         q->clear();
     }
@@ -1986,6 +1986,10 @@ static bool udp_icmp_send(tt_sock *s, int fd, int err, bool locked)
     if (!known && udp_readable_pending(s)) udp_reset_wake(s, locked);
     return err == ECONNREFUSED || (u.icmp_match && !u.local_match);
 }
+WINAPI __attribute__((noinline, cold)) bool tt_ws2::udp_icmp_send_ms(tt_sock *s, int fd, int err)
+{
+    return udp_icmp_send(s, fd, err, false);
+}
 /* before a receive: true with errno ECONNRESET when a reset is to be reported now */
 static bool udp_icmp_recv_pending(tt_sock *s)
 {
@@ -2120,7 +2124,7 @@ bool tt_ws2::oob_drain_kernel_locked(tt_sock *s, int fd)
         s->oob_urg_pos = (av > (int)ng) ? (av - (int)ng) : 0;
         s->oob_urg_in_skb = true;
         __atomic_store_n(&s->oob_consumed, true, __ATOMIC_RELEASE);
-        s->oob_q.push_back((uint8_t)ob);
+        if (!s->oob_q.push_back((uint8_t)ob)) break;
         __atomic_store_n(&s->oob_q_len, (uint32_t)s->oob_q.size(), __ATOMIC_RELEASE);
         got_any = true;
     }
@@ -2491,7 +2495,12 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
         if (errno != EAGAIN) { int e = errno; update_interest(as); pthread_mutex_unlock(&as->m); *st = errno_status(e); return 1; }
         op->tracked = true;
         s->accepted_ops.push_back(op);
-        as->rq.push_back(op);
+        if (!as->rq.push_back(op)) {
+            s->accepted_ops.pop_back(); op->tracked = false;
+            pthread_mutex_unlock(&as->m);
+            *st = errno_status(ENOBUFS);
+            return 1;
+        }
         __atomic_store_n(&as->rq_len, (uint32_t)as->rq.size(), __ATOMIC_RELEASE);
         if (int err = update_interest(as)) {   /* nothing would wake the receive: complete with the error */
             as->rq.pop_back(); s->accepted_ops.pop_back(); op->tracked = false;
@@ -2506,7 +2515,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
     }
     return 0;
 }
-static void run_queue(tt_sock *s, std::deque<sock_op *> &q, uint32_t *qlen, uint32_t *waiters, std::vector<done_op> &out)
+static void run_queue(tt_sock *s, LazyDeque<sock_op *> &q, uint32_t *qlen, uint32_t *waiters, std::vector<done_op> &out)
 {
     while (!q.empty()) {
         sock_op *op = q.front(); DWORD st = 0;
@@ -2989,7 +2998,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (!ov_init_pending_locked(ov, cb != nullptr, false)) {
             pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
         }
-        s->wq.push_back(op);
+        if (!s->wq.push_back(op)) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
         op_mark_busy(op);
         __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
         if (__builtin_expect(s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(s, true);
@@ -3058,7 +3067,11 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (!afd_done.empty()) afd_finish(afd_done);
         set_wsa(WSAEFAULT); return SOCKET_ERROR;
     }
-    s->wq.push_back(op);
+    if (!s->wq.push_back(op)) {
+        pthread_mutex_unlock(&s->m); discard(op);
+        if (!afd_done.empty()) afd_finish(afd_done);
+        set_wsa(WSAENOBUFS); return SOCKET_ERROR;
+    }
     op_mark_busy(op);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
     if (__builtin_expect(s->notify != nullptr, 0)) tt_ws2_notify_on_eagain_send(s, true);
@@ -3178,7 +3191,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (!ov_init_pending_locked(ov, cb != nullptr, false)) {
             pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
         }
-        s->rq.push_back(op);
+        if (!s->rq.push_back(op)) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
         op_mark_busy(op);
         __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
         reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
@@ -3309,7 +3322,11 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                     if (!afd_done.empty()) afd_finish(afd_done);
                     set_wsa(WSAEFAULT); return SOCKET_ERROR;
                 }
-                s->rq.push_back(op);
+                if (!s->rq.push_back(op)) {
+                    pthread_mutex_unlock(&s->m); discard(op);
+                    if (!afd_done.empty()) afd_finish(afd_done);
+                    set_wsa(WSAENOBUFS); return SOCKET_ERROR;
+                }
                 op_mark_busy(op);
                 __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
                 reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
@@ -3403,7 +3420,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     if (!ov_init_pending_locked(ov, cb != nullptr, false)) {
         pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
     }
-    s->rq.push_back(op);
+    if (!s->rq.push_back(op)) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     op_mark_busy(op);
     __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
     reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
@@ -3436,7 +3453,7 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
         pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
     }
     op_mark_busy(op);
-    std::deque<sock_op *> &q = read_side ? s->rq : s->wq;
+    LazyDeque<sock_op *> &q = read_side ? s->rq : s->wq;
     std::vector<afd_poll *> afd_done;
     if (q.empty()) {
         DWORD st = 0;
@@ -3476,7 +3493,13 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
             return 0;
         }
     }
-    q.push_back(op);
+    if (!q.push_back(op)) {
+        pthread_mutex_unlock(&s->m);
+        if (!afd_done.empty()) afd_finish(afd_done);
+        discard(op);
+        set_wsa(WSAENOBUFS);
+        return SOCKET_ERROR;
+    }
     __atomic_store_n(read_side ? &s->rq_len : &s->wq_len, (uint32_t)q.size(), __ATOMIC_RELEASE);
     int qrc = queued_unlock(s);
     if (!afd_done.empty()) afd_finish(afd_done);
@@ -3515,7 +3538,7 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     std::vector<sock_op *> c;
     bool fin = false;
     pthread_mutex_lock(&s->m);
-    for (std::deque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
+    for (LazyDeque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
         for (auto it = q->begin(); it != q->end(); )
             if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only->serial)) { c.push_back(*it); it = q->erase(it); } else ++it;
     qlen_store_wake(s, &s->rq_len, &s->rq_waiting, (uint32_t)s->rq.size());
@@ -3721,6 +3744,7 @@ void tt_ws2::pin_drop(tt_sock *pin)   /* (in a no-suspend region: count and clos
     if (!__atomic_sub_fetch(&pin->inflight, 1, __ATOMIC_SEQ_CST) && __atomic_load_n(&pin->nretired, __ATOMIC_SEQ_CST))
         sref_close_retired(pin);
 }
+WINAPI __attribute__((noinline, cold)) void tt_ws2::sref_close_retired_ms(tt_sock *s) { sref_close_retired(s); }
 __attribute__((noinline)) uintptr_t tt_ws2::cur_sp() { return (uintptr_t)__builtin_frame_address(0); }
 /* (in a no-suspend region) -1: not recorded (no memory) */
 int tt_ws2::pins_add(tt_thread *t, tt_sock *s, tt_object *o, uintptr_t mark)

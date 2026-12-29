@@ -200,7 +200,7 @@ static int submit_pending(tt_sock *s, sock_op *op)
     if (!ov_init_pending_locked(ov, op->cb != nullptr, true)) {
         pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
     }
-    s->wq.push_back(op);
+    if (!s->wq.push_back(op)) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     op_mark_busy(op);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
     return queued_unlock(s);
@@ -360,11 +360,11 @@ static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reser
             if (!ov_init_pending_locked(ov, false, true)) {
                 pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAEFAULT); return FALSE;
             }
-            __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
-            qlen_wake(r.s, &r.s->wq_waiting);
             op->kind = OP_XMIT;
             op->xflags = TF_DISCONNECT | (flags & TF_REUSE_SOCKET);
-            r.s->wq.push_back(op);
+            if (!r.s->wq.push_back(op)) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOBUFS); return FALSE; }
+            __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
+            qlen_wake(r.s, &r.s->wq_waiting);
             op_mark_busy(op);
             __atomic_store_n(&r.s->wq_len, (uint32_t)r.s->wq.size(), __ATOMIC_RELEASE);
             return queued_unlock(r.s) == 0;
@@ -691,7 +691,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             if (!ov_init_pending_locked(ov, cb != nullptr, true)) {
                 pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
             }
-            r.s->notes.push_back(op);
+            if (!r.s->notes.push_back(op)) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             op_mark_busy(op);
             pthread_mutex_unlock(&r.s->m);
             set_wsa(WSA_IO_PENDING); return SOCKET_ERROR;
@@ -711,7 +711,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             if (!ov_init_pending_locked(ov, cb != nullptr, true)) {
                 pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR;
             }
-            r.s->notes.push_back(op);
+            if (!r.s->notes.push_back(op)) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             op_mark_busy(op);
             bool arm = !r.s->note_armed; r.s->note_armed = true;
             pthread_mutex_unlock(&r.s->m);

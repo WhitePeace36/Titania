@@ -5,6 +5,7 @@
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 #include "nt_io.h"
 #include "fingerprint.h"
+#include "util/try_alloc.h"
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
@@ -33,9 +34,14 @@ bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 #include <algorithm>
 #include <deque>
 #include <memory>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 typedef struct { uint32_t Data1; uint16_t Data2, Data3; uint8_t Data4[8]; } WS_GUID;
 typedef ULONG_PTR SOCKET;
@@ -110,6 +116,38 @@ typedef struct { void *name; INT namelen; WSABUF *lpBuffers; ULONG dwBufferCount
 extern void tt_handle_set_internal_flags(HANDLE h, uint8_t mask, uint8_t value);
 extern uint8_t tt_handle_get_internal_flags(HANDLE h);
 namespace tt_ws2 {
+template <class T>
+struct LazyDeque {
+    std::unique_ptr<std::deque<T>> p;
+    using iterator = typename std::deque<T>::iterator;
+    using const_iterator = typename std::deque<T>::const_iterator;
+    bool empty() const { return !p || p->empty(); }
+    size_t size() const { return p ? p->size() : 0; }
+    T &front() { return p->front(); }
+    const T &front() const { return p->front(); }
+    T &back() { return p->back(); }
+    const T &back() const { return p->back(); }
+    bool push_back(const T &v)
+    {
+        if (!p) {
+            if (!tt::try_alloc_probe(sizeof(std::deque<T>) + 1024u)) return false;
+            p.reset(new (std::nothrow) std::deque<T>());
+            if (!p) return false;
+        } else if (!tt::try_alloc_probe(512u)) {
+            return false;
+        }
+        p->push_back(v);
+        return true;
+    }
+    void pop_front() { p->pop_front(); }
+    void pop_back() { p->pop_back(); }
+    void clear() { if (p) p->clear(); }
+    iterator begin() { return p ? p->begin() : iterator{}; }
+    iterator end() { return p ? p->end() : iterator{}; }
+    const_iterator begin() const { return p ? p->begin() : const_iterator{}; }
+    const_iterator end() const { return p ? p->end() : const_iterator{}; }
+    iterator erase(iterator it) { return p->erase(it); }
+};
 enum op_kind { OP_RECV, OP_SEND, OP_ACCEPT, OP_CONNECT, OP_XMIT };
 /* TransmitFile/TransmitPackets: memory or a file range (fd owned by the operation) */
 struct xmit_seg { const char *buf = nullptr; int fd = -1; off_t off = 0; uint64_t len = 0; bool eop = false; };
@@ -212,9 +250,9 @@ struct alignas(64) tt_sock {
     bool oob_consumed = false;                 /* atomic: MSG_OOB read completed while !SO_OOBINLINE (drain Linux ghost byte on enable) */
     bool oob_urg_in_skb = false;               /* Linux still holds an already-drained MSG_OOB ghost byte in skb (m) */
     int oob_urg_pos = 0;                       /* unread normal bytes ahead of the latest drained urgent byte (m) */
-    std::deque<size_t> oob_ghost_offsets;      /* offsets of overwritten prior OOB ghost bytes in normal skb stream (m) */
+    LazyDeque<size_t> oob_ghost_offsets;       /* offsets of overwritten prior OOB ghost bytes in normal skb stream (m) */
     uint32_t oob_q_len = 0;                    /* atomic mirror of oob_q.size() */
-    std::deque<uint8_t> oob_q;                 /* FIFO OOB bytes drained from kernel urgent slot (m) */
+    LazyDeque<uint8_t> oob_q;                  /* FIFO OOB bytes drained from kernel urgent slot (m) */
     uint8_t *snd_buf = nullptr;                /* AFD non-blocking TCP send tail buffer (m, malloc-owned, capped) */
     size_t snd_len = 0, snd_off = 0;           /* length & read cursor in snd_buf (m) */
     size_t snd_buf_len = 0;                    /* atomic mirror of (snd_len - snd_off) for lock-free empty check */
@@ -262,9 +300,9 @@ struct alignas(64) tt_sock {
     HWND hwnd = nullptr; UINT wmsg = 0; ULONG_PTR wparam = 0;   /* WSAAsyncSelect: window, message, the SOCKET it names (then ev is null; mask/enabled/errs are shared) */
     int nretired = 0; std::vector<int> retired;   /* fds replaced or closed while srefs were in flight: closed by the last one (m) */
     std::vector<std::pair<uint32_t, int>> emu; /* options Windows has and the host does not: as set */
-    std::deque<sock_op *> rq, wq;
+    LazyDeque<sock_op *> rq, wq;
     std::vector<sock_op *> accepted_ops;       /* AcceptEx ops moved to as->rq: kept cancellable via CancelIo/closesocket(ls) */
-    std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
+    LazyDeque<sock_op *> notes; bool note_armed = false;    /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
     bool syn_limit = false;                    /* the host's TCP_USER_TIMEOUT is ours, for a connect under way (m; syn_limit_locked) */
     uint64_t connected_at_ms = 0;              /* atomic: 0 = not connected, else mono_ms() + 1 */
     struct tt_ws2::sock_notify *notify = nullptr;   /* ProcessSocketNotifications registration (m; holds a reference to o) */
@@ -447,6 +485,7 @@ bool not_started();
 bool post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* the async notifications: PostMessage or WSApSetPostRoutine's routine */
 void pins_drop_below(tt_thread *t, uintptr_t below, bool all);
 void pin_drop(tt_sock *pin)   /* (in a no-suspend region: count and close as one step for a TerminateThread) */;
+WINAPI void sref_close_retired_ms(tt_sock *s);
 int pins_add(tt_thread *t, tt_sock *s, tt_object *o, uintptr_t mark);
 void pins_trim(pin_table *pt);
 LONG post_events(tt_sock *s, LONG fire);
@@ -486,6 +525,7 @@ int submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, in
 int submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
                    void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes, DWORD *out_flags = nullptr, bool cb_ex = false);
 udp_errs udp_errq_take(int fd, int match);
+WINAPI bool udp_icmp_send_ms(tt_sock *s, int fd, int err);
 void udp_note(tt_sock *s, int cls);
 bool udp_poll_err(tt_sock *s, int fd);
 bool udp_readable_pending(const tt_sock *s);
