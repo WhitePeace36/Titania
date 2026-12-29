@@ -329,6 +329,7 @@ bool sd_copy(sd_snap &out, const SD_ *sd, NTSTATUS *st = nullptr, bool *bad_acl 
 /* the lengths of the owner, group, SACL and DACL from their headers only (expect_rel: 1 self-relative, 0 absolute, -1 either);
  * false: sd_copy decides */
 bool sd_measure_headers(const SD_ *sd, int expect_rel, unsigned any, DWORD need[4]);
+std::vector<BYTE> parse_wine_sd(const BYTE *b, size_t n, bool *dyn = nullptr);
 stored_t stored_sd(int fd, const char *upath);
 token *thread_token(tt_thread *t)   /* + a reference, or NULL */;
 token *token_copy(token *src, DWORD kind);

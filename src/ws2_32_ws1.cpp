@@ -974,7 +974,7 @@ TT_ASSERT64(sizeof(WS_QUERYSET) == 120, "WSAQUERYSET layout");
 struct WS_BLOB { ULONG cbSize; BYTE *pBlobData; };
 namespace {
 struct nsp_waiter {
-    int type = 0; /* 1=HWND, 3=PORT, 4=APC */
+    int type = 0; /* 1=HWND, 2=EVENT, 3=PORT, 4=APC */
     WSAOV *ov = nullptr;
     HWND hwnd = nullptr;
     UINT umsg = 0;
@@ -982,10 +982,12 @@ struct nsp_waiter {
     tt::Ref port;
     ULONG_PTR key = 0;
     tt_thread *issuer = nullptr;
+    uint64_t issuer_serial = 0;
     ws_cb apc = nullptr;
+    bool counted = false;
     std::atomic<int> done{ 0 };
     std::atomic<int> refs{ 1 };
-    ~nsp_waiter() { if (issuer) { tt_thread_unref(issuer); issuer = nullptr; } }
+    ~nsp_waiter();
 };
 struct rnr_result { std::string name; WS_GUID cls; DWORD ns; std::vector<sockaddr_storage> addrs; std::vector<char> blob; };
 struct rnr_lookup { uint32_t magic = 0x524e5221; DWORD flags = 0; std::vector<rnr_result> results; size_t next = 0; std::vector<nsp_waiter *> waiters; };
@@ -993,6 +995,12 @@ std::vector<rnr_lookup *> rnr_live;
 pthread_mutex_t rnr_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t rnr_cv = PTHREAD_COND_INITIALIZER;
 tt_completing g_nsp_completing;
+uint32_t g_nsp_waiters_active = 0;
+nsp_waiter::~nsp_waiter()
+{
+    if (counted) __atomic_sub_fetch(&g_nsp_waiters_active, 1u, __ATOMIC_RELEASE);
+    if (issuer) { tt_thread_unref(issuer); issuer = nullptr; }
+}
 
 void nsp_waiter_release(nsp_waiter *w)
 {
@@ -1008,6 +1016,8 @@ void nsp_waiter_complete(nsp_waiter *w, DWORD status, DWORD wsa_err)
     }
     if (w->type == 1 /* NSP_NOTIFY_HWND */) {
         if (status == 0 && w->hwnd) post_msg(w->hwnd, w->umsg, w->wctx, 0);
+    } else if (w->type == 2 /* NSP_NOTIFY_EVENT */) {
+        tt_overlapped_complete(nullptr, w->ov, status, 0, false);
     } else if (w->type == 3 /* NSP_NOTIFY_PORT */) {
         tt_poke(&w->ov->InternalHigh, (ULONG_PTR)0);
         tt_poke<true>(&w->ov->Internal, (ULONG_PTR)status);
@@ -1260,6 +1270,7 @@ static WINAPI int tt_WSALookupServiceEnd(HANDLE h)
     if (not_started()) return SOCKET_ERROR;
     rnr_lookup *victim = nullptr;
     std::vector<nsp_waiter *> waiters;
+    bool completing = false;
     {
         tt::ScopedLock lk(rnr_lock);
         for (size_t i = 0; i < rnr_live.size(); i++) {
@@ -1267,6 +1278,7 @@ static WINAPI int tt_WSALookupServiceEnd(HANDLE h)
                 victim = rnr_live[i];
                 waiters = std::move(victim->waiters);
                 rnr_live.erase(rnr_live.begin() + (long)i);
+                if (!waiters.empty()) { g_nsp_completing.begin(); completing = true; }
                 break;
             }
         }
@@ -1282,10 +1294,42 @@ static WINAPI int tt_WSALookupServiceEnd(HANDLE h)
     }
     {
         tt::ScopedLock lk(rnr_lock);
+        if (completing) g_nsp_completing.end(&rnr_cv);
         g_nsp_completing.wait(&rnr_cv, &rnr_lock);
     }
     delete victim;
     return 0;
+}
+/* H32-CIO-03: cancel and drain pending NSP_NOTIFY_EVENT / NSP_NOTIFY_PORT / NSP_NOTIFY_APC waiters issued by a dying
+ * thread before its stack/OVERLAPPED can be freed (called from iocp.cpp tt_io_thread_exit). */
+void tt_nsp_thread_gone(uint64_t serial)
+{
+    if (!serial || !__atomic_load_n(&g_nsp_waiters_active, __ATOMIC_SEQ_CST)) return;
+    std::vector<nsp_waiter *> cancel;
+    bool completing = false;
+    {
+        tt::ScopedLock lk(rnr_lock);
+        for (rnr_lookup *l : rnr_live) {
+            for (size_t i = l->waiters.size(); i-- > 0; ) {
+                nsp_waiter *w = l->waiters[i];
+                if ((w->type == 2 || w->type == 3 || w->type == 4) && w->issuer_serial == serial) {
+                    cancel.push_back(w);
+                    l->waiters.erase(l->waiters.begin() + (long)i);
+                }
+            }
+        }
+        if (!cancel.empty()) { g_nsp_completing.begin(); completing = true; }
+    }
+    for (nsp_waiter *w : cancel) {
+        if (tt_iphlp_off_addr_change(nsp_addr_changed, w)) nsp_waiter_release(w);
+        nsp_waiter_complete(w, S_CANCELLED, WSA_OPERATION_ABORTED);
+        nsp_waiter_release(w);
+    }
+    {
+        tt::ScopedLock lk(rnr_lock);
+        if (completing) g_nsp_completing.end(&rnr_cv);
+        g_nsp_completing.wait(&rnr_cv, &rnr_lock);
+    }
 }
 /* WSANSPIoctl(SIO_NSP_NOTIFY_CHANGE): the lookup's results changed -- for NLA, an address change.
  * Exact winsock2.h WSACOMPLETION layout (WindowMessage has NO lpOverlapped). */
@@ -1317,16 +1361,8 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
         if (r) { set_wsa((int)r); return SOCKET_ERROR; }
         return 0;
     }
-    if (comp.Type == 2 /* NSP_NOTIFY_EVENT */) {
-        if (!comp.Parameters.Event.lpOverlapped) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-        if (!user_writable(comp.Parameters.Event.lpOverlapped, sizeof(WSAOV))) return fault();
-        HANDLE hh = nullptr;
-        DWORD r = notify(&hh, comp.Parameters.Event.lpOverlapped);
-        if (r != WSA_IO_PENDING) { set_wsa((int)r); return SOCKET_ERROR; }
-        set_wsa(WSA_IO_PENDING);
-        return SOCKET_ERROR;
-    }
-    if (comp.Type != 1 /* NSP_NOTIFY_HWND */ && comp.Type != 3 /* NSP_NOTIFY_PORT */ && comp.Type != 4 /* NSP_NOTIFY_APC */) {
+    if (comp.Type != 1 /* NSP_NOTIFY_HWND */ && comp.Type != 2 /* NSP_NOTIFY_EVENT */ &&
+        comp.Type != 3 /* NSP_NOTIFY_PORT */ && comp.Type != 4 /* NSP_NOTIFY_APC */) {
         set_wsa(WSAEOPNOTSUPP);
         return SOCKET_ERROR;
     }
@@ -1337,6 +1373,14 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
         w->hwnd = comp.Parameters.WindowMessage.hWnd;
         w->umsg = comp.Parameters.WindowMessage.uMsg;
         w->wctx = comp.Parameters.WindowMessage.context;
+    } else if (comp.Type == 2 /* NSP_NOTIFY_EVENT */) {
+        WSAOV *ov = comp.Parameters.Event.lpOverlapped;
+        if (!ov) { delete w; set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (!user_writable(ov, sizeof(WSAOV))) { delete w; return fault(); }
+        tt_overlapped_start(ov);
+        tt_ov_store(ov, S_PENDING, 0);
+        w->ov = ov;
+        w->issuer_serial = tt_issuer();
     } else if (comp.Type == 3 /* NSP_NOTIFY_PORT */) {
         WSAOV *ov = comp.Parameters.Port.lpOverlapped;
         if (!ov) { delete w; set_wsa(WSAEINVAL); return SOCKET_ERROR; }
@@ -1348,6 +1392,7 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
         w->ov = ov;
         w->port = tt::Ref(po);
         w->key = comp.Parameters.Port.Key;
+        w->issuer_serial = tt_issuer();
     } else { /* NSP_NOTIFY_APC */
         WSAOV *ov = comp.Parameters.Apc.lpOverlapped;
         void *cb = comp.Parameters.Apc.lpfnCompletionProc;
@@ -1360,6 +1405,7 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
         tt_ov_store(ov, S_PENDING, 0);
         w->ov = ov;
         w->issuer = cur;
+        w->issuer_serial = tt_issuer();
         w->apc = (ws_cb)cb;
     }
     /* Refs: (1) rnr_lookup::waiters, (2) iphlpapi addr-change hook, (3) local registration scope */
@@ -1374,6 +1420,10 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
                     dead.push_back(l->waiters[i]);
                     l->waiters.erase(l->waiters.begin() + (long)i);
                 }
+            }
+            if (w->type == 2 || w->type == 3 || w->type == 4) {
+                w->counted = true;
+                __atomic_add_fetch(&g_nsp_waiters_active, 1u, __ATOMIC_SEQ_CST);
             }
             l->waiters.push_back(w);
             attached = true;

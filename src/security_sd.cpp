@@ -1015,7 +1015,7 @@ std::vector<BYTE> tt_sec::build_sd(const sd_view &v, DWORD what)
  * struct security_descriptor { DWORD control, owner_len, group_len, sacl_len, dacl_len }, then the
  * owner, group, SACL and DACL back to back. The attribute is untrusted input: every length and
  * every part is checked before use. Returns the descriptor self-relative, or empty. */
-static std::vector<BYTE> parse_wine_sd(const BYTE *b, size_t n, bool *dyn = nullptr)
+std::vector<BYTE> tt_sec::parse_wine_sd(const BYTE *b, size_t n, bool *dyn)
 {
     if (n < 22 || b[0] != 1 || b[1] != 0) return {};
     DWORD hdr[5]; memcpy(hdr, b + 2, sizeof hdr);

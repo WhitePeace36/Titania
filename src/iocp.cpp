@@ -1752,10 +1752,22 @@ static WINAPI __attribute__((noinline, cold)) void ms_psn_on_dequeue(tt_object *
     tt_ws2_psn_on_dequeue(o, e, n);
 }
 
+static void iocp_undo_noop(void *) {}
+static TT_AI void iocp_undo_end(tt::UnwindUndo &undo)
+{
+    for (auto *t = tt_undos.top; t-- != tt_undos.e;)
+        if (t->self == (uintptr_t)&undo) { t->undo = iocp_undo_noop; break; }
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+}
+static TT_AI void iocp_undo_held(tt::UnwindUndo &undo, void *obj)
+{
+    for (auto *t = tt_undos.top; t-- != tt_undos.e;)
+        if (t->self == (uintptr_t)&undo) { t->obj = obj; break; }
+}
 static TT_AI void iocp_oref_drop_unguard(tt_object *o, tt::UnwindUndo &undo)
 {
     tt_nosuspend_enter();
-    undo.end();
+    iocp_undo_end(undo);
     bool last = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0;
     port_region_leave();
     if (__builtin_expect(last, 0)) tt_object_destroy_ms(o);
@@ -1824,7 +1836,7 @@ static TT_AI void iocp_free_packets_unguard(packet *pk, packet *pk_buf, tt::Unwi
 {
     if (__builtin_expect(pk != pk_buf, 0)) {
         tt_nosuspend_enter();
-        undo.end();
+        iocp_undo_end(undo);
         port_region_leave();
         iocp_free_packets(pk);
     }
@@ -1870,7 +1882,7 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
             return FALSE;
         }
         tt_nosuspend_enter();
-        pk_undo.held(pk);
+        iocp_undo_held(pk_undo, pk);
         port_region_leave();
     }
     size_t n = 0;
@@ -1881,7 +1893,7 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
     if (__builtin_expect(r != PR_OK, 0)) {
         iocp_free_packets_unguard(pk, pk_buf, pk_undo);
         ULONG zero = 0;
-        if (__builtin_expect(!tt_poke_copy(removed, &zero, sizeof zero), 0)) {
+        if (__builtin_expect(!tt_poke(removed, zero), 0)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */);
             return FALSE;
         }
@@ -1891,12 +1903,12 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
     }
     bool copy_ok = true;
     for (size_t i = 0; i < n; i++) {
-        OVERLAPPED_ENTRY_ oe = {};
-        oe.lpCompletionKey = pk[i].key;
-        oe.lpOverlapped = (OVERLAPPED_ *)pk[i].ov;
-        oe.Internal = pk[i].status;
-        oe.dwNumberOfBytesTransferred = (DWORD)pk[i].bytes;
-        if (__builtin_expect(!tt_poke_copy(e + i, &oe, sizeof oe), 0)) { copy_ok = false; break; }
+        OVERLAPPED_ *o_ov = (OVERLAPPED_ *)pk[i].ov;
+        DWORD b = (DWORD)pk[i].bytes;
+        if (__builtin_expect(!tt_poke(&e[i].lpCompletionKey, pk[i].key) ||
+                             !tt_poke(&e[i].lpOverlapped, o_ov) ||
+                             !tt_poke(&e[i].Internal, (ULONG_PTR)pk[i].status) ||
+                             !tt_poke(&e[i].dwNumberOfBytesTransferred, b), 0)) { copy_ok = false; break; }
     }
     iocp_free_packets_unguard(pk, pk_buf, pk_undo);
     if (__builtin_expect(!copy_ok, 0)) {
@@ -1904,7 +1916,7 @@ static WINAPI TT_NOSP BOOL tt_GetQueuedCompletionStatusEx(HANDLE h, OVERLAPPED_E
         return FALSE;
     }
     ULONG rem_n = (ULONG)n;
-    if (__builtin_expect(!tt_poke_copy(removed, &rem_n, sizeof rem_n), 0)) {
+    if (__builtin_expect(!tt_poke(removed, rem_n), 0)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
@@ -2996,6 +3008,7 @@ void tt_io_thread_exit(tt_thread *t)
     if (!t || !t->serial) return;
     extern void tt_http_thread_gone(tt_thread *);
     extern void tt_iphlp_thread_gone(uint64_t);
+    extern void tt_nsp_thread_gone(uint64_t);
     extern void tt_hid_thread_gone(uint64_t);
     extern void tt_xusb_thread_gone(uint64_t);
     extern void tt_ktm_thread_gone(uint64_t);
@@ -3021,6 +3034,7 @@ void tt_io_thread_exit(tt_thread *t)
     tt_flocks_thread_gone(t);
     tt_http_thread_gone(t);
     tt_iphlp_thread_gone(t->serial);
+    tt_nsp_thread_gone(t->serial);
     tt_hid_thread_gone(t->serial);
     tt_xusb_thread_gone(t->serial);
     tt_ktm_thread_gone(t->serial);
@@ -3540,11 +3554,14 @@ static __attribute__((noinline, cold)) bool ov_wait_alerted(OVERLAPPED_ *ov, DWO
     tt_thread *me = tt_current();
     uint32_t *slot = ov_wait_slot(ov);
     tt::UnwindUndo slot_undo(nullptr, ov_wait_slot_undo, /*at_end=*/true);
-    uint64_t end = tt_monotonic_100ns() + (uint64_t)ms * 10000;
-    int64_t end_ts[2] = { (int64_t)(end / 10000000), (int64_t)(end % 10000000) * 100 };   /* __kernel_timespec, 32-bit processes too */
+    uint64_t end = 0;
+    int64_t end_ts[2] = { 0, 0 };   /* __kernel_timespec, 32-bit processes too */
     uint64_t qpc_target = 0;
     bool have_qpc = false;
     if (ms != 0xFFFFFFFF) {
+        end = tt_monotonic_100ns() + (uint64_t)ms * 10000;
+        end_ts[0] = (int64_t)(end / 10000000);
+        end_ts[1] = (int64_t)(end % 10000000) * 100;
         uint64_t q0 = tt_qpc_fast_100ns();
         qpc_target = q0 + (uint64_t)ms * 10000ull;
         have_qpc = qpc_target >= q0;
@@ -4116,6 +4133,7 @@ static LONG iocp_ref(HANDLE h, DWORD need_right, tt::Ref &o)
     return 0;
 }
 static WINAPI __attribute__((noinline, cold)) DWORD ms_nt_timeout_val_ms(int64_t tv) { return tt_nt_timeout_val_ms(tv); }
+static WINAPI __attribute__((noinline, cold)) void ms_kuser_reach(int64_t tv) { tt_kuser_reach(tv); }
 static TT_AI LONG iocp_ref_ms(HANDLE h, DWORD need_right, tt_object **out)
 {
     if (__builtin_expect(iocp_pseudo_handle(h, true), 0)) return (LONG)0xC0000024;       /* STATUS_OBJECT_TYPE_MISMATCH */
@@ -4212,15 +4230,14 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, voi
     iocp_oref_drop_unguard(o, o_undo);
     if (__builtin_expect(r != PR_OK, 0)) {
         if (r == PR_ABANDONED) return 0x80;   /* STATUS_ABANDONED_WAIT_0 */
-        if (tv > 0) tt_kuser_reach(tv);
+        if (tv > 0) ms_kuser_reach(tv);
         return 0x102;   /* STATUS_TIMEOUT */
     }
-    IOSB_ out = {};
-    out.Status = (LONG)pk.status;
-    out.Information = pk.bytes;
-    if (__builtin_expect(!tt_poke_copy(key, &pk.key, sizeof *key) ||
-                         !tt_poke_copy(ctx, &pk.ov, sizeof *ctx) ||
-                         !tt_poke_copy(io, &out, sizeof out), 0))
+    void *st_ptr = (void *)(uintptr_t)(uint32_t)pk.status;
+    if (__builtin_expect(!tt_poke(key, pk.key) ||
+                         !tt_poke(ctx, pk.ov) ||
+                         !tt_poke(&io->Pointer, st_ptr) ||
+                         !tt_poke(&io->Information, pk.bytes), 0))
         return (LONG)0xC0000005;
     return 0;
 }
@@ -4258,7 +4275,7 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
             return (LONG)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
         }
         tt_nosuspend_enter();
-        pk_undo.held(pk);
+        iocp_undo_held(pk_undo, pk);
         port_region_leave();
     }
     size_t n = 0;
@@ -4267,7 +4284,7 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
         ms_psn_on_dequeue(o, pk, n);
     iocp_oref_drop_unguard(o, o_undo);
     ULONG w = (ULONG)n;
-    if (__builtin_expect(!tt_poke_copy(written, &w, sizeof w), 0)) {
+    if (__builtin_expect(!tt_poke(written, w), 0)) {
         iocp_free_packets_unguard(pk, pk_buf, pk_undo);
         return (LONG)0xC0000005;
     }
@@ -4279,17 +4296,16 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
     if (__builtin_expect(r != PR_OK, 0)) {
         iocp_free_packets_unguard(pk, pk_buf, pk_undo);
         if (r == PR_ABANDONED) return 0x80;
-        if (tv > 0) tt_kuser_reach(tv);
+        if (tv > 0) ms_kuser_reach(tv);
         return 0x102;
     }
     bool copy_ok = true;
     for (size_t i = 0; i < n; i++) {
-        FIOCI_ fi = {};
-        fi.CompletionKey = pk[i].key;
-        fi.CompletionValue = (ULONG_PTR)pk[i].ov;
-        fi.IoStatusBlock.Status = (LONG)pk[i].status;
-        fi.IoStatusBlock.Information = pk[i].bytes;
-        if (__builtin_expect(!tt_poke_copy(info + i, &fi, sizeof fi), 0)) { copy_ok = false; break; }
+        void *st_ptr = (void *)(uintptr_t)(uint32_t)pk[i].status;
+        if (__builtin_expect(!tt_poke(&info[i].CompletionKey, pk[i].key) ||
+                             !tt_poke(&info[i].CompletionValue, (ULONG_PTR)pk[i].ov) ||
+                             !tt_poke(&info[i].IoStatusBlock.Pointer, st_ptr) ||
+                             !tt_poke(&info[i].IoStatusBlock.Information, pk[i].bytes), 0)) { copy_ok = false; break; }
     }
     iocp_free_packets_unguard(pk, pk_buf, pk_undo);
     return copy_ok ? 0 : (LONG)0xC0000005;
@@ -4312,7 +4328,7 @@ LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *go
         pk = iocp_alloc_packets(max);
         if (!pk) return (LONG)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
         tt_nosuspend_enter();
-        pk_undo.held(pk);
+        iocp_undo_held(pk_undo, pk);
         port_region_leave();
     }
     size_t n = 0;

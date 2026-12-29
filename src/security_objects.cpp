@@ -139,10 +139,9 @@ static std::string fd_path(int fd, const char *known)
 }
 /* a file's descriptor: what it stored over the defaults (the user owns it, the group is the user's
  * primary group), the DACL computed as described above, the parts in `what` */
-static std::vector<BYTE> file_sd(int fd, const char *upath, DWORD what, DWORD *err = nullptr, int is_dir = -1)
+static std::vector<BYTE> file_sd_from_stored(int fd, const char *upath, const stored_t &st, DWORD what, DWORD *err = nullptr, int is_dir = -1)
 {
     acl_overflow = false;
-    stored_t st = stored_sd(fd, upath);
     sid_buf owner = user_sid(), group = none_group_sid();
     sd_view v = { { owner.b, group.b, NULL, NULL }, 0x4 };
     sd_view s;
@@ -164,6 +163,10 @@ static std::vector<BYTE> file_sd(int fd, const char *upath, DWORD what, DWORD *e
         v.ctrl |= d.ctrl;
     }
     return finish_sd(v, what, nullptr);
+}
+static std::vector<BYTE> file_sd(int fd, const char *upath, DWORD what, DWORD *err = nullptr, int is_dir = -1)
+{
+    return file_sd_from_stored(fd, upath, stored_sd(fd, upath), what, err, is_dir);
 }
 /* LocalSystem: a service or its child (session 0; their tokens name the user), while the thread does not impersonate and unless
  * the process was started with a restricted, lowered or unelevated token or with one of LogonUser for another account.
@@ -998,22 +1001,56 @@ DWORD tt_rthread_open_check(HANDLE h, DWORD desired, DWORD *rights)
     }
     return 0;
 }
-/* SIB-SD-11 / NH-44: enforce user.wine.sd xattr DACL (with real owner defaults & TT_SD_DYNAMIC parent inheritance) on existing file/dir opens. */
-DWORD tt_file_fd_xattr_access_check(int fd, const char *upath, bool is_dir, DWORD desired, DWORD *granted_out)
+/* SIB-SD-11 / NH-44 / H32-PERF-02: enforce user.wine.sd xattr DACL (with real owner defaults & TT_SD_DYNAMIC parent inheritance)
+ * on existing file/dir opens. Skips FS_KIND_NO_XATTR devices, reads directly into a 512 B stack buffer in a single fgetxattr/getxattr
+ * call (avoiding size-0 probe + 2 re-reads), and never falls back to path getxattr when fgetxattr(fd) already returned ENODATA/ENOTSUP. */
+extern bool tt_dev_is_no_xattr(dev_t dev);
+extern void tt_dev_mark_no_xattr(dev_t dev);
+DWORD tt_file_dev_xattr_access_check(int fd, const char *upath, dev_t dev, bool is_dir, DWORD desired, DWORD *granted_out)
 {
     if (granted_out) *granted_out = 0;
     if ((fd < 0 && !upath) || !desired) return 0;
-    ssize_t r = fd >= 0 ? fgetxattr(fd, "user.wine.sd", nullptr, 0) : -1;
-    if (r < 0 && upath) r = getxattr(upath, "user.wine.sd", nullptr, 0);
-    if (r < 0) return 0;
+    if (dev && tt_dev_is_no_xattr(dev)) return 0;
+    BYTE small[512];
+    int use_fd = fd;
+    ssize_t r = -1;
+    if (use_fd >= 0) {
+        r = fgetxattr(use_fd, "user.wine.sd", small, sizeof small);
+        if (r < 0 && errno == EBADF && upath) {
+            use_fd = -1;   /* O_PATH fd: fall back to path for ERANGE / LONG_SD_REF too */
+            r = getxattr(upath, "user.wine.sd", small, sizeof small);
+        }
+    } else if (upath) {
+        r = getxattr(upath, "user.wine.sd", small, sizeof small);
+    }
+    stored_t st;
+    if (r < 0) {
+        if (errno == ERANGE) {
+            st = stored_sd(use_fd, upath);
+        } else {
+            if (dev && (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS))
+                tt_dev_mark_no_xattr(dev);
+            return 0;
+        }
+    } else if (r == 0) {
+        return 0;
+    } else if (r == 36 /* LONG_SD_REF */ && !memcmp(small, "TSD\x01", 4)) {
+        st = stored_sd(use_fd, upath);
+    } else {
+        st.sd = parse_wine_sd(small, (size_t)r, &st.dyn);
+    }
     DWORD err = 0;
-    std::vector<BYTE> sd = file_sd(fd, upath, 0x17 /* OWNER | GROUP | DACL | LABEL */, &err, is_dir ? 1 : 0);
+    std::vector<BYTE> sd = file_sd_from_stored(use_fd, upath, st, 0x17 /* OWNER | GROUP | DACL | LABEL */, &err, is_dir ? 1 : 0);
     if (err || sd.size() < 20) return 0;
     DWORD g = 0;
     const DWORD wr_only = is_dir ? 0 : 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */;
     DWORD e = object_access((const SD_ *)sd.data(), desired, &file_mapping, &g, wr_only);
     if (!e && granted_out) *granted_out = g;
     return e;
+}
+DWORD tt_file_fd_xattr_access_check(int fd, const char *upath, bool is_dir, DWORD desired, DWORD *granted_out)
+{
+    return tt_file_dev_xattr_access_check(fd, upath, 0, is_dir, desired, granted_out);
 }
 DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out)
 {

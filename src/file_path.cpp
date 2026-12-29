@@ -1118,16 +1118,27 @@ static BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA 
     if (!strcmp(p, "\\\\?\\") || !strcmp(p, "\\??\\")) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     char u_sbo[512];
     char *u = nullptr;
+    struct stat st;
     int res_state = 0;
-    if (DWORD err = tt_ads_resolve_unix_ex(p, u_sbo, sizeof u_sbo, &u, nullptr, nullptr, nullptr, &res_state)) { tt_set_last_error(err); return FALSE; }
+    if (DWORD err = tt_ads_resolve_unix_ex(p, u_sbo, sizeof u_sbo, &u, nullptr, nullptr, &st, &res_state)) { tt_set_last_error(err); return FALSE; }
     auto free_u = [&]() { if (u != u_sbo) free(u); };
     bool trailing = has_trailing_sep(p);
     if (res_state == -1 && !trailing) { free_u(); tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     if (trailing) {
         if (DWORD terr = check_trailing_dir(p, u, true)) { free_u(); tt_set_last_error(terr); return FALSE; }
     }
-    struct stat st; DWORD rp; tt_btime birth;
-    if (stat_win(u, &st, &rp, &birth) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free_u(); return FALSE; }
+    DWORD rp = 0;
+    tt_btime birth{};
+    extern bool tt_btime_cache_lookup(const struct stat *st, tt_btime *birth);
+    if (res_state == 1 && !S_ISLNK(st.st_mode) && tt_btime_cache_lookup(&st, &birth)) {
+        extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
+        if (tt_reparse_custom_get(st.st_dev, st.st_ino, nullptr)) rp = 0x400u;
+    } else if (stat_win(u, &st, &rp, &birth) != 0) {
+        TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno));
+        tt_set_last_error(tt_path_error(u, errno));
+        free_u();
+        return FALSE;
+    }
     if (tt_share_path_delete_pending(st.st_dev, st.st_ino, u)) { free_u(); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* STATUS_DELETE_PENDING */
     if (!d || !tt_mem_writable(d, sizeof(*d))) { free_u(); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     d->dwFileAttributes = attrs_from_stat(&st, u, nullptr, &birth) | rp; free_u();
@@ -3247,31 +3258,57 @@ static bool is_drive_root_dir(const char *dp)
     if (!strncmp(r, "dosdevices/", 11) && r[11] && r[12] == ':' && (!r[13] || (r[13] == '/' && !r[14]))) return true;
     return false;
 }
-/* A literal name pat in the folder ud: the entry itself by its case-insensitively resolved path, one stat instead of reading the whole
- * directory (a game probing files in a folder of thousands). false: links (a case alias is left out of listings), a redirected
- * path, a name whose case differs beyond ASCII take the scan. found: the name on disk, empty: there is none */
-static bool find_literal(const char *wpat, const char *ud, const std::string &pat, std::string &found)
+/* A literal name pat in the folder ud: probe ud + "/" + pat directly (one lstat, falling back to tt_resolve_comp_in_dir
+ * on ENOENT) instead of re-running tt_win_to_unix_ex. false: links (a case alias is left out of listings), trailing
+ * dot/space, or a name whose case differs beyond ASCII take the scan. found: the name on disk, empty: there is none. */
+static bool find_literal(const char *ud, const std::string &pat, std::string &found)
 {
-    struct stat st;
-    int state = 0;
-    char *full = tt_win_to_unix_ex(wpat, nullptr, 0, &st, &state);
-    const char *base = full ? strrchr(full, '/') : nullptr;
+    if (!ud || !*ud || pat.empty() || pat.size() > NAME_MAX) return false;
+    if (pat.back() == '.' || pat.back() == ' ') return false;
     size_t dl = strlen(ud);
     while (dl > 1 && ud[dl - 1] == '/') dl--;
-    bool ok = false;
-    if (base && (size_t)(base - full) == dl && !strncmp(full, ud, dl) && !strcasecmp(base + 1, pat.c_str())) {
-        if (!state) state = !lstat(full, &st) ? 1 : errno == ENOENT || errno == ENOTDIR ? -1 : 0;
-        ok = state == -1 || (state == 1 && !S_ISLNK(st.st_mode));
-        if (ok && state == 1) {
-            struct dirent de = {};
-            de.d_type = S_ISDIR(st.st_mode) ? DT_DIR : S_ISREG(st.st_mode) ? DT_REG : DT_UNKNOWN;
-            size_t bl = strlen(base + 1);
-            if (bl >= sizeof de.d_name || (memcpy(de.d_name, base + 1, bl + 1), !tt_dir_hides(ud, &de)))
-                found = base + 1;
-        }
+    auto join_lstat = [&](const char *name, size_t nl, struct stat *st) -> int {
+        const size_t sep = (dl == 1 && ud[0] == '/') ? 0u : 1u;
+        const size_t need = dl + sep + nl + 1;
+        char sbuf[512];
+        char *buf = need <= sizeof sbuf ? sbuf : (char *)malloc(need);
+        if (!buf) { errno = ENOMEM; return -1; }
+        memcpy(buf, ud, dl);
+        if (sep) buf[dl] = '/';
+        memcpy(buf + dl + sep, name, nl + 1);
+        int r = lstat(buf, st);
+        int e = errno;
+        if (buf != sbuf) free(buf);
+        errno = e;
+        return r;
+    };
+    struct stat st;
+    char matched[NAME_MAX + 1];
+    const char *disk_name = nullptr;
+    size_t disk_len = 0;
+    if (join_lstat(pat.c_str(), pat.size(), &st) == 0) {
+        disk_name = pat.c_str();
+        disk_len = pat.size();
+    } else if (errno == ENOTDIR) {
+        return true;
+    } else if (errno == ENOENT) {
+        if (!tt_resolve_comp_in_dir(ud, pat.c_str(), pat.size(), matched))
+            return true;   /* definitively absent */
+        if (strcasecmp(matched, pat.c_str()) != 0)
+            return false;  /* non-ASCII case mismatch: take the directory scan */
+        disk_len = strlen(matched);
+        if (join_lstat(matched, disk_len, &st) != 0)
+            return errno == ENOENT || errno == ENOTDIR;
+        disk_name = matched;
+    } else {
+        return false;
     }
-    free(full);
-    return ok;
+    if (S_ISLNK(st.st_mode)) return false;
+    struct dirent de = {};
+    de.d_type = S_ISDIR(st.st_mode) ? DT_DIR : S_ISREG(st.st_mode) ? DT_REG : DT_UNKNOWN;
+    if (disk_len >= sizeof de.d_name || (memcpy(de.d_name, disk_name, disk_len + 1), !tt_dir_hides(ud, &de)))
+        found.assign(disk_name, disk_len);
+    return true;
 }
 static tt_object *find_open(const char *wpat)
 {
@@ -3354,7 +3391,7 @@ static tt_object *find_open(const char *wpat)
     const bool literal = q == pat && pat_ok;
     const bool plain_dir = dstate == 1 && S_ISDIR(ds.st_mode), known = literal && plain_dir && exact_dir_known(exact_dir_key(ds));
     std::string found;
-    bool settled = known && find_literal(wpat, ud, pat, found);
+    bool settled = known && find_literal(ud, pat, found);
     DIR *d = ud && !settled ? opendir(ud) : nullptr;
     if (!d && !settled) {
         DWORD err = !ud ? (is_unc ? 53 /* ERROR_BAD_NETPATH */ : ERROR_PATH_NOT_FOUND)
@@ -3391,7 +3428,7 @@ static tt_object *find_open(const char *wpat)
         extern int tt_dir_spelling(const char *dir_path, int fd, const std::string &comp, char out[NAME_MAX + 1]);   /* process_env.cpp */
         /* where the file system ignores the case, the kept list knows how the name is written (bug: each search read the whole folder) */
         const int spelled = exact ? 1 : tt_dir_spelling(ud, dirfd(d), pat, is);
-        settled = spelled >= 0 && find_literal(wpat, ud, pat, found);
+        settled = spelled >= 0 && find_literal(ud, pat, found);
         if (!exact && settled && found.empty() == (spelled == 1)) settled = false;   /* it came or went just now */
         else if (!exact && settled && spelled == 1) found = is;
         if (settled) { closedir(d); l->dir = nullptr; }

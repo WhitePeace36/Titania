@@ -20660,3 +20660,13 @@ src/uring.cpp                         ^test_h32_long_reg_gdi_1440\b
 src/kernel32_more.cpp                 ^test_h32_long_reg_gdi_1440\b
 src/proclist.cpp                      ^test_h32_long_reg_gdi_1440\b
 tests/test_h32_long_reg_gdi_1440.c    ^test_h32_long_reg_gdi_1440\b
+# test_h32_core_perf_io_1440: Bug Hunt 32 P1 Core Hot-Path Perf & Async I/O (file, security_objects, security_sd, file_path, ntdll, iocp, ws2_32_ws1)
+src/file.cpp                          ^test_h32_core_perf_io_1440\b
+src/security_internal.h               ^test_h32_core_perf_io_1440\b
+src/security_sd.cpp                   ^test_h32_core_perf_io_1440\b
+src/security_objects.cpp              ^test_h32_core_perf_io_1440\b
+src/file_path.cpp                     ^test_h32_core_perf_io_1440\b
+src/ntdll.cpp                         ^test_h32_core_perf_io_1440\b
+src/iocp.cpp                          ^test_h32_core_perf_io_1440\b
+src/ws2_32_ws1.cpp                    ^test_h32_core_perf_io_1440\b
+tests/test_h32_core_perf_io_1440.c    ^test_h32_core_perf_io_1440\b

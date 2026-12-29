@@ -1374,8 +1374,12 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
             free_bufs();
             return ST_OBJECT_NAME_NOT_FOUND;
         }
-        tt_btime birth; DWORD rp;   /* the last component itself: a directory or dangling link is a reparse point, as GetFileAttributes */
-        if (tt_stat_win(up, &sb, &rp, birth)) {
+        tt_btime birth{}; DWORD rp = 0;   /* the last component itself: a directory or dangling link is a reparse point, as GetFileAttributes */
+        extern bool tt_btime_cache_lookup(const struct stat *st, tt_btime *birth);
+        if (res_state == 1 && !S_ISLNK(sb.st_mode) && tt_btime_cache_lookup(&sb, &birth)) {
+            extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
+            if (tt_reparse_custom_get(sb.st_dev, sb.st_ino, nullptr)) rp = 0x400u;
+        } else if (tt_stat_win(up, &sb, &rp, birth)) {
             int e = errno;
             st = win32_to_status(tt_path_error(up, e));
             if (__builtin_expect(tt_debug, 0))
@@ -1455,8 +1459,12 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
         auto free_bufs = [&]() { if (up != u_sbo) free(up); free(w8_heap); };
         bool trailing = !path.empty() && (path.back() == u'\\' || path.back() == u'/');
         if (res_state == -1 && !trailing) { free_bufs(); return ST_OBJECT_NAME_NOT_FOUND; }
-        tt_btime birth; DWORD rp;
-        if (tt_stat_win(up, &sb, &rp, birth)) {
+        tt_btime birth{}; DWORD rp = 0;
+        extern bool tt_btime_cache_lookup(const struct stat *st, tt_btime *birth);
+        if (res_state == 1 && !S_ISLNK(sb.st_mode) && (cls == 71 || tt_btime_cache_lookup(&sb, &birth))) {
+            extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
+            if (tt_reparse_custom_get(sb.st_dev, sb.st_ino, nullptr)) rp = 0x400u;
+        } else if (tt_stat_win(up, &sb, &rp, birth)) {
             int e = errno;
             st = win32_to_status(tt_path_error(up, e));
             free_bufs();
