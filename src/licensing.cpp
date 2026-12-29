@@ -13,6 +13,8 @@
 #include "fingerprint.h"
 #include "nt_internal.h"
 #include "com.h"
+#include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <pthread.h>
 #include <string>
 #include <unordered_map>
@@ -54,15 +56,10 @@ bool probe_wstr(const WCHAR *s, bool *out_empty = nullptr)
     return true;
 }
 
-/* Safe, alignment-agnostic UTF-16LE string reader (probing 1 byte per 4 KB page without faulting). */
-bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 16384)
+/* Safe, alignment-agnostic, unbounded UTF-16LE string reader (OOM-safe under -fno-exceptions). */
+bool read_wstr(const WCHAR *s, std::u16string &out)
 {
-    out.clear();
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, max_chars, &len) || len >= max_chars) return false;
-    out.resize(len);
-    if (len) memcpy(out.data(), s, len * sizeof(WCHAR));
-    return true;
+    return tt_peek_guest_wstr(s, out);
 }
 
 bool ascii_ieq(const std::u16string &a, const char16_t *b)
@@ -146,7 +143,6 @@ constexpr HRESULT SL_E_NOT_SUPPORTED              = (HRESULT)0xC004F016;
 constexpr HRESULT SL_E_DATATYPE_MISMATCHED        = (HRESULT)0xC004F01E;
 constexpr HRESULT SL_E_REARM_COUNT_EXCEEDED       = (HRESULT)0xC004D307;
 constexpr HRESULT SL_HRESULT_INVALID_HANDLE       = (HRESULT)0x80070006;
-constexpr UINT    SL_MAX_BLOB_BYTES               = 16u * 1024u * 1024u;
 
 typedef void *HSLP;
 
@@ -262,26 +258,84 @@ std::u16string ascii_lower(const std::u16string &s)
     return r;
 }
 
+struct SLGuidHasher {
+    uint64_t h1, h2;
+    size_t idx = 0;
+    explicit SLGuidHasher(uint64_t domain_seed) noexcept
+        : h1(0xCBF29CE484222325ULL ^ domain_seed),
+          h2(0x84222325CBF29CE4ULL ^ (domain_seed * 0x100000001B3ULL)) {}
+    void feed(const void *data, size_t len) noexcept
+    {
+        const uint8_t *p = (const uint8_t *)data;
+        for (size_t i = 0; i < len; i++, idx++) {
+            h1 ^= p[i];
+            h1 *= 0x100000001B3ULL;
+            h2 ^= (uint64_t)(p[i] ^ (uint8_t)(idx & 0xFF));
+            h2 *= 0x9E3779B185EBCA87ULL;
+            h2 ^= (h2 >> 29);
+        }
+    }
+    void feed_u16_lower(const std::u16string &s) noexcept
+    {
+        for (char16_t c : s) {
+            if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+            uint8_t b[2] = { (uint8_t)(c & 0xFFu), (uint8_t)((c >> 8) & 0xFFu) };
+            feed(b, 2);
+        }
+    }
+    bool feed_guest(const BYTE *src, size_t len) noexcept
+    {
+        BYTE chunk[4096];
+        size_t off = 0;
+        while (off < len) {
+            size_t take = len - off;
+            if (take > sizeof chunk) take = sizeof chunk;
+            if (!tt_probe_peek_copy(chunk, src + off, take)) return false;
+            feed(chunk, take);
+            off += take;
+        }
+        return true;
+    }
+    SLID finish() const noexcept
+    {
+        uint8_t raw[16] = {};
+        memcpy(raw, &h1, 8);
+        memcpy(raw + 8, &h2, 8);
+        raw[7] = (uint8_t)((raw[7] & 0x0Fu) | 0x50u);
+        raw[8] = (uint8_t)((raw[8] & 0x3Fu) | 0x80u);
+        SLID g = {};
+        memcpy(&g, raw, 16);
+        return g;
+    }
+};
+
 SLID sl_derive_guid(uint64_t domain_seed, const void *data, size_t len)
 {
-    uint64_t h1 = 0xCBF29CE484222325ULL ^ domain_seed;
-    uint64_t h2 = 0x84222325CBF29CE4ULL ^ (domain_seed * 0x100000001B3ULL);
-    const uint8_t *p = (const uint8_t *)data;
-    for (size_t i = 0; i < len; i++) {
-        h1 ^= p[i];
-        h1 *= 0x100000001B3ULL;
-        h2 ^= (uint64_t)(p[i] ^ (uint8_t)(i & 0xFF));
-        h2 *= 0x9E3779B185EBCA87ULL;
-        h2 ^= (h2 >> 29);
+    SLGuidHasher h(domain_seed);
+    h.feed(data, len);
+    return h.finish();
+}
+
+HRESULT sl_copy_guest_blob(const BYTE *src, UINT cb, std::vector<BYTE> &out)
+{
+    out.clear();
+    if (!cb) return S_OK;
+    if (!tt::try_vec_grow(out, cb)) return E_OUTOFMEMORY;
+    out.resize(cb);
+    if (!tt_probe_peek_copy(out.data(), src, cb)) {
+        out.clear();
+        return E_POINTER;
     }
-    uint8_t raw[16] = {};
-    memcpy(raw, &h1, 8);
-    memcpy(raw + 8, &h2, 8);
-    raw[7] = (uint8_t)((raw[7] & 0x0Fu) | 0x50u);
-    raw[8] = (uint8_t)((raw[8] & 0x3Fu) | 0x80u);
-    SLID g = {};
-    memcpy(&g, raw, 16);
-    return g;
+    return S_OK;
+}
+
+bool sl_copy_vec_oom(const std::vector<BYTE> &src, std::vector<BYTE> &dst)
+{
+    dst.clear();
+    if (src.empty()) return true;
+    if (!tt::try_vec_grow(dst, src.size())) return false;
+    dst.assign(src.begin(), src.end());
+    return true;
 }
 
 void sl_close_handles_unlocked(const std::vector<HANDLE> &handles)
@@ -329,38 +383,24 @@ bool sl_valid_handle(HSLC h)
     return ok;
 }
 
-SLPKeyEntry sl_make_default_pkey(void)
+bool sl_compute_pkey_id(const std::u16string &alg, const std::u16string &key,
+                        const BYTE *extra, UINT cb_extra, bool extra_is_guest, SLID *out)
 {
-    SLPKeyEntry e = {};
-    e.id          = WINDOWS_PRO_PKEY_ID;
-    e.app_id      = WINDOWS_APP_ID;
-    e.sku_id      = WINDOWS_PRO_SKU_ID;
-    e.algorithm   = u"msft:rm/algorithm/pkey/2009";
-    e.key_string  = u"VK7JG-NPHTM-C97JM-9MPGT-3V66T";
-    e.partial_key = u"3V66T";
-    e.channel     = u"Retail";
-    return e;
-}
-
-SLID sl_compute_pkey_id(const std::u16string &alg, const std::u16string &key, const BYTE *extra, UINT cb_extra)
-{
-    std::vector<uint8_t> buf;
-    std::u16string lalg = ascii_lower(alg);
-    std::u16string lkey = ascii_lower(key);
-    buf.reserve((lalg.size() + lkey.size() + 2) * 2 + cb_extra);
-    auto append = [&](const void *p, size_t n) {
-        if (!n) return;
-        size_t old = buf.size();
-        buf.resize(old + n);
-        memcpy(buf.data() + old, p, n);
-    };
-    append(lalg.data(), lalg.size() * 2);
+    SLGuidHasher h(0x504B455949443031ULL);
+    h.feed_u16_lower(alg);
     uint16_t sep = 0;
-    append(&sep, 2);
-    append(lkey.data(), lkey.size() * 2);
-    append(&sep, 2);
-    if (cb_extra && extra) append(extra, cb_extra);
-    return sl_derive_guid(0x504B455949443031ULL, buf.data(), buf.size());
+    h.feed(&sep, 2);
+    h.feed_u16_lower(key);
+    h.feed(&sep, 2);
+    if (cb_extra && extra) {
+        if (extra_is_guest) {
+            if (!h.feed_guest(extra, cb_extra)) return false;
+        } else {
+            h.feed(extra, cb_extra);
+        }
+    }
+    *out = h.finish();
+    return true;
 }
 
 std::u16string sl_extract_partial_key(const std::u16string &key)
@@ -388,6 +428,7 @@ std::u16string sl_format_offline_iid(const SLID &sku)
  * Callers must validate peDataType/pcbValue/ppbValue with tt_mem_writable upfront. */
 HRESULT sl_return_blob(SLDATATYPE type, const void *data, UINT size, SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
 {
+    if (size && !tt::can_alloc_hw(size)) return E_OUTOFMEMORY;
     BYTE *buf = (BYTE *)tt_local_alloc(size ? size : 1, false);
     if (!buf) return E_OUTOFMEMORY;
     if (size) memcpy(buf, data, size);
@@ -401,8 +442,11 @@ HRESULT sl_return_sz(const char16_t *s, SLDATATYPE *peDataType, UINT *pcbValue, 
 {
     size_t len = 0;
     while (s[len]) len++;
-    UINT bytes = (UINT)((len + 1) * sizeof(char16_t));
-    return sl_return_blob(SL_DATA_SZ, s, bytes, peDataType, pcbValue, ppbValue);
+    size_t chars = 0, bytes = 0;
+    if (!tt::checked_add(len, (size_t)1, &chars) ||
+        !tt::checked_mul(chars, sizeof(char16_t), &bytes) || bytes > UINT32_MAX)
+        return E_OUTOFMEMORY;
+    return sl_return_blob(SL_DATA_SZ, s, (UINT)bytes, peDataType, pcbValue, ppbValue);
 }
 
 HRESULT sl_return_dword(DWORD v, SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
@@ -776,12 +820,13 @@ static WINAPI HRESULT tt_SLPersistApplicationPolicies(const SLID *pApplicationId
 static WINAPI HRESULT tt_SLInstallLicense(HSLC hSLC, UINT cbLicenseBlob, const BYTE *pbLicenseBlob, SLID *pLicenseFileId)
 {
     if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
-    if (cbLicenseBlob == 0 || cbLicenseBlob > SL_MAX_BLOB_BYTES || !pbLicenseBlob) return E_INVALIDARG;
+    if (cbLicenseBlob == 0 || !pbLicenseBlob) return E_INVALIDARG;
     if (!tt_mem_readable(pbLicenseBlob, cbLicenseBlob)) return E_POINTER;
     if (pLicenseFileId && !tt_mem_writable(pLicenseFileId, sizeof(SLID))) return E_POINTER;
 
-    std::vector<BYTE> blob(cbLicenseBlob);
-    memcpy(blob.data(), pbLicenseBlob, cbLicenseBlob);
+    std::vector<BYTE> blob;
+    HRESULT cpy_hr = sl_copy_guest_blob(pbLicenseBlob, cbLicenseBlob, blob);
+    if (cpy_hr != S_OK) return cpy_hr;
     SLID id = sl_derive_guid(0x4C4943454E534531ULL, blob.data(), blob.size());
 
     SLLicenseEntry entry;
@@ -821,12 +866,16 @@ static WINAPI HRESULT tt_SLGetLicense(HSLC hSLC, const SLID *pLicenseFileId, UIN
     if (!read_guid(pLicenseFileId, &id)) return E_POINTER;
 
     std::vector<BYTE> copy;
+    bool found = false, oom = false;
     pthread_mutex_lock(&sl_lock);
     auto it = sl_licenses.find(id);
-    bool found = (it != sl_licenses.end());
-    if (found) copy = it->second.blob;
+    if (it != sl_licenses.end()) {
+        found = true;
+        if (!sl_copy_vec_oom(it->second.blob, copy)) oom = true;
+    }
     pthread_mutex_unlock(&sl_lock);
     if (!found) return SL_E_LICENSE_FILE_NOT_INSTALLED;
+    if (oom) return E_OUTOFMEMORY;
 
     return sl_return_blob(SL_DATA_BINARY, copy.empty() ? nullptr : copy.data(), (UINT)copy.size(),
                           nullptr, pcbLicenseFile, ppbLicenseFile);
@@ -835,14 +884,14 @@ static WINAPI HRESULT tt_SLGetLicense(HSLC hSLC, const SLID *pLicenseFileId, UIN
 static WINAPI HRESULT tt_SLGetLicenseFileId(HSLC hSLC, UINT cbLicenseBlob, const BYTE *pbLicenseBlob, SLID *pLicenseFileId)
 {
     if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
-    if (cbLicenseBlob == 0 || cbLicenseBlob > SL_MAX_BLOB_BYTES || !pbLicenseBlob || !pLicenseFileId)
+    if (cbLicenseBlob == 0 || !pbLicenseBlob || !pLicenseFileId)
         return E_INVALIDARG;
     if (!tt_mem_readable(pbLicenseBlob, cbLicenseBlob)) return E_POINTER;
     if (!tt_mem_writable(pLicenseFileId, sizeof(SLID))) return E_POINTER;
 
-    std::vector<BYTE> blob(cbLicenseBlob);
-    memcpy(blob.data(), pbLicenseBlob, cbLicenseBlob);
-    SLID id = sl_derive_guid(0x4C4943454E534531ULL, blob.data(), blob.size());
+    SLGuidHasher h(0x4C4943454E534531ULL);
+    if (!h.feed_guest(pbLicenseBlob, cbLicenseBlob)) return E_POINTER;
+    SLID id = h.finish();
 
     pthread_mutex_lock(&sl_lock);
     bool found = sl_licenses.find(id) != sl_licenses.end();
@@ -867,24 +916,31 @@ static WINAPI HRESULT tt_SLGetLicenseInformation(HSLC hSLC, const SLID *pSllId, 
     if (!read_wstr(pwszValueName, name)) return E_POINTER;
     if (name.empty()) return E_INVALIDARG;
 
-    SLLicenseEntry entry;
-    bool found = false;
+    std::u16string ename, edesc;
+    std::vector<BYTE> eblob;
+    DWORD esize = 0;
+    bool found = false, oom = false;
+    bool want_blob = ascii_ieq(name, u"LicenseData");
     pthread_mutex_lock(&sl_lock);
     auto it = sl_licenses.find(id);
     if (it != sl_licenses.end()) {
-        entry = it->second;
         found = true;
+        ename = it->second.name;
+        edesc = it->second.description;
+        esize = (DWORD)it->second.blob.size();
+        if (want_blob && !sl_copy_vec_oom(it->second.blob, eblob)) oom = true;
     }
     pthread_mutex_unlock(&sl_lock);
     if (!found) return SL_E_VALUE_NOT_FOUND;
+    if (oom) return E_OUTOFMEMORY;
 
-    if (ascii_ieq(name, u"Name"))        return sl_return_sz(entry.name.c_str(), peDataType, pcbValue, ppbValue);
-    if (ascii_ieq(name, u"Description")) return sl_return_sz(entry.description.c_str(), peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"Name"))        return sl_return_sz(ename.c_str(), peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"Description")) return sl_return_sz(edesc.c_str(), peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"Type"))        return sl_return_sz(u"msft:sl/EUL/STORE", peDataType, pcbValue, ppbValue);
-    if (ascii_ieq(name, u"Size"))        return sl_return_dword((DWORD)entry.blob.size(), peDataType, pcbValue, ppbValue);
-    if (ascii_ieq(name, u"LicenseData"))
-        return sl_return_blob(SL_DATA_BINARY, entry.blob.empty() ? nullptr : entry.blob.data(),
-                              (UINT)entry.blob.size(), peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"Size"))        return sl_return_dword(esize, peDataType, pcbValue, ppbValue);
+    if (want_blob)
+        return sl_return_blob(SL_DATA_BINARY, eblob.empty() ? nullptr : eblob.data(),
+                              (UINT)eblob.size(), peDataType, pcbValue, ppbValue);
     return SL_E_VALUE_NOT_FOUND;
 }
 
@@ -896,7 +952,7 @@ static HRESULT sl_install_pkey_impl(HSLC hSLC, const SLID *pApplicationId, const
 {
     if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
     if (!pwszPKeyAlgorithm || !pwszPKeyString || !pPkeyId) return E_INVALIDARG;
-    if (cbPKeySpecificData > SL_MAX_BLOB_BYTES || (cbPKeySpecificData > 0 && !pbPKeySpecificData))
+    if (cbPKeySpecificData > 0 && !pbPKeySpecificData)
         return E_INVALIDARG;
     if (!tt_mem_writable(pPkeyId, sizeof(SLID))) return E_POINTER;
     if (cbPKeySpecificData > 0 && !tt_mem_readable(pbPKeySpecificData, cbPKeySpecificData)) return E_POINTER;
@@ -916,19 +972,18 @@ static HRESULT sl_install_pkey_impl(HSLC hSLC, const SLID *pApplicationId, const
     if (alg.empty() || key.empty()) return E_INVALIDARG;
 
     std::vector<BYTE> extra;
-    if (cbPKeySpecificData > 0) {
-        extra.resize(cbPKeySpecificData);
-        memcpy(extra.data(), pbPKeySpecificData, cbPKeySpecificData);
-    }
+    HRESULT cpy_hr = sl_copy_guest_blob(pbPKeySpecificData, cbPKeySpecificData, extra);
+    if (cpy_hr != S_OK) return cpy_hr;
 
-    SLID pkid = sl_compute_pkey_id(alg, key, extra.empty() ? nullptr : extra.data(), (UINT)extra.size());
+    SLID pkid = {};
+    sl_compute_pkey_id(alg, key, extra.empty() ? nullptr : extra.data(), (UINT)extra.size(), false, &pkid);
     SLPKeyEntry entry;
     entry.id            = pkid;
     entry.app_id        = app_id;
     entry.sku_id        = sku_id;
     entry.algorithm     = std::move(alg);
-    entry.key_string    = key;
     entry.partial_key   = sl_extract_partial_key(key);
+    entry.key_string    = std::move(key);
     entry.channel       = u"Retail";
     entry.specific_data = std::move(extra);
 
@@ -986,7 +1041,7 @@ static WINAPI HRESULT tt_SLGetPKeyId(HSLC hSLC, LPCWSTR pwszPKeyAlgorithm, LPCWS
 {
     if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
     if (!pwszPKeyAlgorithm || !pwszPKeyString || !pPKeyId) return E_INVALIDARG;
-    if (cbPKeySpecificData > SL_MAX_BLOB_BYTES || (cbPKeySpecificData > 0 && !pbPKeySpecificData))
+    if (cbPKeySpecificData > 0 && !pbPKeySpecificData)
         return E_INVALIDARG;
     if (!tt_mem_writable(pPKeyId, sizeof(SLID))) return E_POINTER;
     if (cbPKeySpecificData > 0 && !tt_mem_readable(pbPKeySpecificData, cbPKeySpecificData)) return E_POINTER;
@@ -995,13 +1050,8 @@ static WINAPI HRESULT tt_SLGetPKeyId(HSLC hSLC, LPCWSTR pwszPKeyAlgorithm, LPCWS
     if (!read_wstr(pwszPKeyAlgorithm, alg) || !read_wstr(pwszPKeyString, key)) return E_POINTER;
     if (alg.empty() || key.empty()) return E_INVALIDARG;
 
-    std::vector<BYTE> extra;
-    if (cbPKeySpecificData > 0) {
-        extra.resize(cbPKeySpecificData);
-        memcpy(extra.data(), pbPKeySpecificData, cbPKeySpecificData);
-    }
-
-    SLID pkid = sl_compute_pkey_id(alg, key, extra.empty() ? nullptr : extra.data(), (UINT)extra.size());
+    SLID pkid = {};
+    if (!sl_compute_pkey_id(alg, key, pbPKeySpecificData, cbPKeySpecificData, true, &pkid)) return E_POINTER;
     pthread_mutex_lock(&sl_lock);
     bool found = sl_pkeys.find(pkid) != sl_pkeys.end();
     pthread_mutex_unlock(&sl_lock);
@@ -1032,30 +1082,43 @@ static WINAPI HRESULT tt_SLGetPKeyInformation(HSLC hSLC, const SLID *pPKeyId, LP
                       ascii_ieq(name, u"DigitalProductId4");
     if (!known_prop) return SL_E_NOT_SUPPORTED;
 
-    SLPKeyEntry entry;
-    bool found = false;
+    bool want_partial = ascii_ieq(name, u"PartialProductKey");
+    bool want_channel = ascii_ieq(name, u"Channel");
+    bool want_alg     = ascii_ieq(name, u"Algorithm");
+    SLID eid = {};
+    std::u16string prop_val;
+    bool found = false, oom = false;
+    auto copy_str = [&](const char16_t *p, size_t n) {
+        if (!tt::try_str_reserve(prop_val, n)) { oom = true; return; }
+        prop_val.assign(p, n);
+    };
     pthread_mutex_lock(&sl_lock);
     auto it = sl_pkeys.find(pkid);
     if (it != sl_pkeys.end()) {
-        entry = it->second;
+        eid = it->second.id;
+        if (want_partial) copy_str(it->second.partial_key.data(), it->second.partial_key.size());
+        else if (want_channel) copy_str(it->second.channel.data(), it->second.channel.size());
+        else if (want_alg) copy_str(it->second.algorithm.data(), it->second.algorithm.size());
         found = true;
     } else if (pkid == WINDOWS_PRO_PKEY_ID && !sl_default_pkey_uninstalled) {
-        entry = sl_make_default_pkey();
+        eid = WINDOWS_PRO_PKEY_ID;
+        if (want_partial) copy_str(u"3V66T", 5);
+        else if (want_channel) copy_str(u"Retail", 6);
+        else if (want_alg) copy_str(u"msft:rm/algorithm/pkey/2009", 27);
         found = true;
     }
     pthread_mutex_unlock(&sl_lock);
     if (!found) return SL_E_PKEY_NOT_INSTALLED;
+    if (oom) return E_OUTOFMEMORY;
 
-    if (ascii_ieq(name, u"PartialProductKey")) return sl_return_sz(entry.partial_key.c_str(), peDataType, pcbValue, ppbValue);
-    if (ascii_ieq(name, u"Channel"))           return sl_return_sz(entry.channel.c_str(), peDataType, pcbValue, ppbValue);
-    if (ascii_ieq(name, u"Algorithm"))         return sl_return_sz(entry.algorithm.c_str(), peDataType, pcbValue, ppbValue);
+    if (want_partial || want_channel || want_alg) return sl_return_sz(prop_val.c_str(), peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"Description"))       return sl_return_sz(u"Windows(R) Operating System, RETAIL channel", peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"ProductKeyType"))    return sl_return_sz(u"Retail", peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"DigitalProductId") || ascii_ieq(name, u"DigitalProductId4")) {
         BYTE dpid[164] = {};
         DWORD sz = sizeof(dpid);
         memcpy(dpid, &sz, sizeof(sz));
-        memcpy(dpid + 8, &entry.id, sizeof(SLID));
+        memcpy(dpid + 8, &eid, sizeof(SLID));
         return sl_return_blob(SL_DATA_BINARY, dpid, sizeof(dpid), peDataType, pcbValue, ppbValue);
     }
     return SL_E_VALUE_NOT_FOUND;
@@ -1260,7 +1323,7 @@ static HRESULT sl_probe_activation_info(const SL_ACTIVATION_INFO_HEADER *pActiva
     if (!tt_mem_readable(pActivationInfo, sizeof(SL_ACTIVATION_INFO_HEADER))) return E_POINTER;
     SL_ACTIVATION_INFO_HEADER hdr = {};
     memcpy(&hdr, pActivationInfo, sizeof(hdr));
-    if (hdr.cbSize < sizeof(SL_ACTIVATION_INFO_HEADER) || hdr.cbSize > SL_MAX_BLOB_BYTES) return E_INVALIDARG;
+    if (hdr.cbSize < sizeof(SL_ACTIVATION_INFO_HEADER)) return E_INVALIDARG;
     if (!tt_mem_readable(pActivationInfo, hdr.cbSize)) return E_POINTER;
     return S_OK;
 }
@@ -1394,12 +1457,17 @@ static WINAPI HRESULT tt_SLDepositMigrationBlob(HANDLE hFile)
 static WINAPI HRESULT tt_SLDepositStoreToken(HSLC hSLC, UINT cbValue, const BYTE *pbValue)
 {
     if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
-    if (cbValue == 0 || cbValue > SL_MAX_BLOB_BYTES || !pbValue) return E_INVALIDARG;
+    if (cbValue == 0 || !pbValue) return E_INVALIDARG;
     if (!tt_mem_readable(pbValue, cbValue)) return E_POINTER;
 
-    std::vector<BYTE> tok(cbValue);
-    memcpy(tok.data(), pbValue, cbValue);
+    std::vector<BYTE> tok;
+    HRESULT cpy_hr = sl_copy_guest_blob(pbValue, cbValue, tok);
+    if (cpy_hr != S_OK) return cpy_hr;
     pthread_mutex_lock(&sl_lock);
+    if (!tt::try_vec_grow(sl_store_tokens, sl_store_tokens.size() + 1)) {
+        pthread_mutex_unlock(&sl_lock);
+        return E_OUTOFMEMORY;
+    }
     sl_store_tokens.push_back(std::move(tok));
     pthread_mutex_unlock(&sl_lock);
     return S_OK;
@@ -1550,17 +1618,19 @@ static WINAPI HRESULT tt_SLGetGenuineInformation(const SLID *pAppId, LPCWSTR pws
 
     std::u16string key = ascii_lower(name);
     SLGenuineValue val = { SL_DATA_NONE, {} };
-    bool found = false;
+    bool found = false, oom = false;
     pthread_mutex_lock(&sl_lock);
     auto ait = sl_genuine_store.find(app_id);
     if (ait != sl_genuine_store.end()) {
         auto vit = ait->second.find(key);
         if (vit != ait->second.end()) {
-            val = vit->second;
+            val.type = vit->second.type;
+            if (!sl_copy_vec_oom(vit->second.data, val.data)) oom = true;
             found = true;
         }
     }
     pthread_mutex_unlock(&sl_lock);
+    if (oom) return E_OUTOFMEMORY;
 
     if (found) {
         return sl_return_blob(val.type, val.data.empty() ? nullptr : val.data.data(),
@@ -1580,7 +1650,7 @@ static WINAPI HRESULT tt_SLSetGenuineInformation(const SLID *pAppId, LPCWSTR pws
                                                  SLDATATYPE eDataType, UINT cbValue, const BYTE *pbValue)
 {
     if (!pAppId || !pwszValueName) return E_INVALIDARG;
-    if (cbValue > SL_MAX_BLOB_BYTES || (cbValue > 0 && !pbValue)) return E_INVALIDARG;
+    if (cbValue > 0 && !pbValue) return E_INVALIDARG;
     if (cbValue > 0 && !tt_mem_readable(pbValue, cbValue)) return E_POINTER;
 
     GUID app_id = {};
@@ -1589,8 +1659,9 @@ static WINAPI HRESULT tt_SLSetGenuineInformation(const SLID *pAppId, LPCWSTR pws
     if (!read_wstr(pwszValueName, name)) return E_POINTER;
     if (name.empty()) return E_INVALIDARG;
 
-    std::vector<BYTE> data(cbValue);
-    if (cbValue > 0) memcpy(data.data(), pbValue, cbValue);
+    std::vector<BYTE> data;
+    HRESULT cpy_hr = sl_copy_guest_blob(pbValue, cbValue, data);
+    if (cpy_hr != S_OK) return cpy_hr;
 
     std::u16string key = ascii_lower(name);
     pthread_mutex_lock(&sl_lock);
@@ -1624,11 +1695,12 @@ static WINAPI HRESULT tt_SLIsGenuineLocalEx(const SLID *pAppId, const SLID *pSku
 static WINAPI HRESULT tt_SLSetAuthenticationData(HSLC hSLC, UINT cbValue, const BYTE *pbValue)
 {
     if (!hSLC) return E_INVALIDARG;
-    if (cbValue > SL_MAX_BLOB_BYTES || (cbValue > 0 && !pbValue)) return E_INVALIDARG;
+    if (cbValue > 0 && !pbValue) return E_INVALIDARG;
     if (cbValue > 0 && !tt_mem_readable(pbValue, cbValue)) return E_POINTER;
 
-    std::vector<BYTE> data(cbValue);
-    if (cbValue > 0) memcpy(data.data(), pbValue, cbValue);
+    std::vector<BYTE> data;
+    HRESULT cpy_hr = sl_copy_guest_blob(pbValue, cbValue, data);
+    if (cpy_hr != S_OK) return cpy_hr;
 
     pthread_mutex_lock(&sl_lock);
     if (sl_handles.find((uintptr_t)hSLC) == sl_handles.end()) {
@@ -1647,14 +1719,15 @@ static WINAPI HRESULT tt_SLGetAuthenticationResult(HSLC hSLC, UINT *pcbValue, BY
     if (!tt_mem_writable(pcbValue, sizeof(UINT)) || !tt_mem_writable(ppbValue, sizeof(BYTE *))) return E_POINTER;
 
     std::vector<BYTE> copy;
-    bool found = false;
+    bool found = false, oom = false;
     pthread_mutex_lock(&sl_lock);
     auto it = sl_auth_data.find((uintptr_t)hSLC);
     if (it != sl_auth_data.end()) {
-        copy = it->second;
+        if (!sl_copy_vec_oom(it->second, copy)) oom = true;
         found = true;
     }
     pthread_mutex_unlock(&sl_lock);
+    if (oom) return E_OUTOFMEMORY;
 
     if (!found) {
         DWORD ok_val = 0;
@@ -1780,7 +1853,7 @@ static WINAPI HRESULT tt_SLCallServer(HSLC hSLC, DWORD dwRequestType, UINT cbReq
 {
     (void)dwRequestType;
     if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
-    if (cbRequest > SL_MAX_BLOB_BYTES || (cbRequest > 0 && !pbRequest)) return E_INVALIDARG;
+    if (cbRequest > 0 && !pbRequest) return E_INVALIDARG;
     if (cbRequest > 0 && !tt_mem_readable(pbRequest, cbRequest)) return E_POINTER;
     if (pcbResponse && !tt_mem_writable(pcbResponse, sizeof(UINT))) return E_POINTER;
     if (ppbResponse && !tt_mem_writable(ppbResponse, sizeof(BYTE *))) return E_POINTER;
@@ -1798,14 +1871,20 @@ static WINAPI HRESULT tt_SLGetInstalledSAMLicenseApplications(UINT *pnReturnedAp
     store_ptr(ppReturnedAppIds, nullptr);
 
     std::vector<SLID> ids;
+    bool oom = false;
     pthread_mutex_lock(&sl_lock);
-    ids.reserve(sl_sam_licenses.size());
-    for (const auto &kv : sl_sam_licenses) ids.push_back(kv.first);
+    if (!tt::try_vec_grow(ids, sl_sam_licenses.size())) {
+        oom = true;
+    } else {
+        for (const auto &kv : sl_sam_licenses) ids.push_back(kv.first);
+    }
     pthread_mutex_unlock(&sl_lock);
+    if (oom) return E_OUTOFMEMORY;
 
     if (ids.empty()) return S_OK;
-    if (ids.size() > (size_t)(SL_MAX_BLOB_BYTES / sizeof(SLID))) return E_OUTOFMEMORY;
-    UINT bytes = (UINT)(ids.size() * sizeof(SLID));
+    size_t bytes_sz = 0;
+    if (!tt::checked_mul(ids.size(), sizeof(SLID), &bytes_sz) || bytes_sz > UINT32_MAX) return E_OUTOFMEMORY;
+    UINT bytes = (UINT)bytes_sz;
     BYTE *buf = nullptr;
     UINT out_bytes = 0;
     HRESULT hr = sl_return_blob(SL_DATA_BINARY, ids.data(), bytes, nullptr, &out_bytes, &buf);
@@ -1817,15 +1896,16 @@ static WINAPI HRESULT tt_SLGetInstalledSAMLicenseApplications(UINT *pnReturnedAp
 
 static WINAPI HRESULT tt_SLInstallSAMLicense(const SLID *pApplicationId, UINT cbXmlLicenseData, const BYTE *pbXmlLicenseData)
 {
-    if (!pApplicationId || !cbXmlLicenseData || !pbXmlLicenseData || cbXmlLicenseData > SL_MAX_BLOB_BYTES)
+    if (!pApplicationId || !cbXmlLicenseData || !pbXmlLicenseData)
         return E_INVALIDARG;
     SLID app_id = {};
     if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
     if (is_null_guid(app_id)) return E_INVALIDARG;
     if (!tt_mem_readable(pbXmlLicenseData, cbXmlLicenseData)) return E_POINTER;
 
-    std::vector<BYTE> data(cbXmlLicenseData);
-    memcpy(data.data(), pbXmlLicenseData, cbXmlLicenseData);
+    std::vector<BYTE> data;
+    HRESULT cpy_hr = sl_copy_guest_blob(pbXmlLicenseData, cbXmlLicenseData, data);
+    if (cpy_hr != S_OK) return cpy_hr;
     pthread_mutex_lock(&sl_lock);
     sl_sam_licenses[app_id] = std::move(data);
     pthread_mutex_unlock(&sl_lock);
@@ -1842,14 +1922,15 @@ static WINAPI HRESULT tt_SLGetSAMLicense(const SLID *pApplicationId, UINT *pcbXm
     if (is_null_guid(app_id)) return E_INVALIDARG;
 
     std::vector<BYTE> copy;
-    bool found = false;
+    bool found = false, oom = false;
     pthread_mutex_lock(&sl_lock);
     auto it = sl_sam_licenses.find(app_id);
     if (it != sl_sam_licenses.end()) {
-        copy = it->second;
+        if (!sl_copy_vec_oom(it->second, copy)) oom = true;
         found = true;
     }
     pthread_mutex_unlock(&sl_lock);
+    if (oom) return E_OUTOFMEMORY;
     if (!found) {
         store_u32(pcbXmlLicenseData, 0);
         store_ptr(ppbXmlLicenseData, nullptr);
@@ -1905,7 +1986,7 @@ static WINAPI HRESULT tt_SLpGetGenuineBlob(const SLID *pAppId, DWORD dwFlags, co
     if (!tt_mem_writable(pcbBlob, sizeof(UINT)) || !tt_mem_writable(ppbBlob, sizeof(BYTE *))) return E_POINTER;
     SLID app_id = {};
     if (!read_guid(pAppId, &app_id)) return E_POINTER;
-    if (cbChallenge > SL_MAX_BLOB_BYTES || (cbChallenge > 0 && !pbChallenge)) return E_INVALIDARG;
+    if (cbChallenge > 0 && !pbChallenge) return E_INVALIDARG;
     if (cbChallenge > 0 && !tt_mem_readable(pbChallenge, cbChallenge)) return E_POINTER;
     if (!(app_id == WINDOWS_APP_ID)) {
         store_u32(pcbBlob, 0);
@@ -1934,7 +2015,7 @@ static WINAPI HRESULT tt_SLpBeginGenuineTicketTransaction(const SLID *pAppId, LP
     SLID app_id = {};
     if (!read_guid(pAppId, &app_id)) return E_POINTER;
     if (pwszServerUrl && !probe_wstr(pwszServerUrl)) return E_POINTER;
-    if (cbPreviousResponse > SL_MAX_BLOB_BYTES || (cbPreviousResponse > 0 && !pbPreviousResponse)) return E_INVALIDARG;
+    if (cbPreviousResponse > 0 && !pbPreviousResponse) return E_INVALIDARG;
     if (cbPreviousResponse > 0 && !tt_mem_readable(pbPreviousResponse, cbPreviousResponse)) return E_POINTER;
     return E_NOTIMPL;
 }
@@ -1943,9 +2024,9 @@ static WINAPI HRESULT tt_SLpAuthenticateGenuineTicketResponse(const BYTE *pbResp
                                                               const BYTE *pbPreviousResponse, UINT cbPreviousResponse,
                                                               LPCWSTR pwszServerUrl)
 {
-    if (!pbResponse || !cbResponse || cbResponse > SL_MAX_BLOB_BYTES) return E_INVALIDARG;
+    if (!pbResponse || !cbResponse) return E_INVALIDARG;
     if (!tt_mem_readable(pbResponse, cbResponse)) return E_POINTER;
-    if (cbPreviousResponse > SL_MAX_BLOB_BYTES || (cbPreviousResponse > 0 && !pbPreviousResponse)) return E_INVALIDARG;
+    if (cbPreviousResponse > 0 && !pbPreviousResponse) return E_INVALIDARG;
     if (cbPreviousResponse > 0 && !tt_mem_readable(pbPreviousResponse, cbPreviousResponse)) return E_POINTER;
     if (pwszServerUrl && !probe_wstr(pwszServerUrl)) return E_POINTER;
     return E_NOTIMPL;
@@ -1958,7 +2039,7 @@ static WINAPI HRESULT tt_SLpCheckProductKey(LPCWSTR pwszPKeyAlgorithm, LPCWSTR p
     std::u16string alg, key;
     if (!read_wstr(pwszPKeyAlgorithm, alg) || !read_wstr(pwszPKeyString, key)) return E_POINTER;
     if (alg.empty() || key.empty()) return E_INVALIDARG;
-    if (cbPKeySpecificData > SL_MAX_BLOB_BYTES || (cbPKeySpecificData > 0 && !pbPKeySpecificData)) return E_INVALIDARG;
+    if (cbPKeySpecificData > 0 && !pbPKeySpecificData) return E_INVALIDARG;
     if (cbPKeySpecificData > 0 && !tt_mem_readable(pbPKeySpecificData, cbPKeySpecificData)) return E_POINTER;
     if (pPKeyId) {
         if (!tt_mem_writable(pPKeyId, sizeof(SLID))) return E_POINTER;
@@ -1993,7 +2074,7 @@ static WINAPI HRESULT tt_SLpVLActivateProduct(HSLC hSLC, const SLID *pApplicatio
     SLID app_id = {}, sku_id = {};
     if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
     if (pProductSkuId && !read_guid(pProductSkuId, &sku_id)) return E_POINTER;
-    if (cbData > SL_MAX_BLOB_BYTES || (cbData > 0 && !pbData)) return E_INVALIDARG;
+    if (cbData > 0 && !pbData) return E_INVALIDARG;
     if (cbData > 0 && !tt_mem_readable(pbData, cbData)) return E_POINTER;
     return E_NOTIMPL;
 }
@@ -2030,7 +2111,7 @@ static WINAPI HRESULT tt_SLpClearActivationInProgress(HSLC hSLC, const SLID *pAp
 
 static WINAPI HRESULT tt_SLpDepositDownlevelGenuineTicket(const BYTE *pbTicket, UINT cbTicket)
 {
-    if (!pbTicket || !cbTicket || cbTicket > SL_MAX_BLOB_BYTES) return E_INVALIDARG;
+    if (!pbTicket || !cbTicket) return E_INVALIDARG;
     if (!tt_mem_readable(pbTicket, cbTicket)) return E_POINTER;
     return S_OK;
 }
@@ -2042,9 +2123,9 @@ static WINAPI HRESULT tt_SLpDepositTokenActivationResponse(HSLC hSLC, const SLID
     if (!sl_valid_handle(hSLC) || !pApplicationId) return E_INVALIDARG;
     SLID app_id = {};
     if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
-    if (cbChallenge > SL_MAX_BLOB_BYTES || (cbChallenge > 0 && !pbChallenge)) return E_INVALIDARG;
+    if (cbChallenge > 0 && !pbChallenge) return E_INVALIDARG;
     if (cbChallenge > 0 && !tt_mem_readable(pbChallenge, cbChallenge)) return E_POINTER;
-    if (!pbResponse || !cbResponse || cbResponse > SL_MAX_BLOB_BYTES) return E_INVALIDARG;
+    if (!pbResponse || !cbResponse) return E_INVALIDARG;
     if (!tt_mem_readable(pbResponse, cbResponse)) return E_POINTER;
     return E_NOTIMPL;
 }
@@ -2101,7 +2182,7 @@ static WINAPI HRESULT tt_SLpIsCurrentInstalledProductKeyDefaultKey(HSLC hSLC, co
 
 static WINAPI HRESULT tt_SLpProcessVMPipeMessage(const BYTE *pbRequest, UINT cbRequest, UINT *pcbResponse, BYTE **ppbResponse)
 {
-    if (!pbRequest || !cbRequest || cbRequest > SL_MAX_BLOB_BYTES || !pcbResponse || !ppbResponse) return E_INVALIDARG;
+    if (!pbRequest || !cbRequest || !pcbResponse || !ppbResponse) return E_INVALIDARG;
     if (!tt_mem_readable(pbRequest, cbRequest)) return E_POINTER;
     if (!tt_mem_writable(pcbResponse, sizeof(UINT)) || !tt_mem_writable(ppbResponse, sizeof(BYTE *))) return E_POINTER;
     store_u32(pcbResponse, 0);

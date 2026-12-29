@@ -22097,3 +22097,17 @@ src/gdiplus_brush.cpp                 ^test_h34_p2_perf08_gdip_1440\b
 src/gdiplus_draw.cpp                  ^test_h34_p2_perf08_gdip_1440\b
 src/gdiplus_path.cpp                  ^test_h34_p2_perf08_gdip_1440\b
 tests/test_h34_p2_perf08_gdip_1440.c  ^test_h34_p2_perf08_gdip_1440\b
+# test_h34_p2_sc08_caps_1440: Bug Hunt 34 P2 H34-SC-08 artificial cap removals
+src/credman.cpp                       ^test_h34_p2_sc08_caps_1440\b
+src/crypt_asn1.cpp                    ^test_h34_p2_sc08_caps_1440\b
+src/dx8vb.cpp                         ^test_h34_p2_sc08_caps_1440\b
+src/ktm.cpp                           ^test_h34_p2_sc08_caps_1440\b
+src/licensing.cpp                     ^test_h34_p2_sc08_caps_1440\b
+src/msdmo.cpp                         ^test_h34_p2_sc08_caps_1440\b
+src/msi_remote.cpp                    ^test_h34_p2_sc08_caps_1440\b
+src/msi_rollback.cpp                  ^test_h34_p2_sc08_caps_1440\b
+src/tapi32.cpp                        ^test_h34_p2_sc08_caps_1440\b
+src/toolbar.cpp                       ^test_h34_p2_sc08_caps_1440\b
+src/urlmon.cpp                        ^test_h34_p2_sc08_caps_1440\b
+src/webauthn.cpp                      ^test_h34_p2_sc08_caps_1440\b
+tests/test_h34_p2_sc08_caps_1440.c    ^test_h34_p2_sc08_caps_1440\b

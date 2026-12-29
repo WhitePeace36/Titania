@@ -587,15 +587,18 @@ static void meta_record(Journal *j, uint8_t tag, const std::vector<uint8_t> &pay
             }
         }
     }
-    if (fd < 0) return;
-    std::vector<uint8_t> frame(9 + payload.size() + 4);
-    tt_wr32_le(frame.data(), 0x444E554Du /* "MUND" */);
-    tt_wr32_le(frame.data() + 4, (uint32_t)payload.size());
-    frame[8] = tag;
-    if (!payload.empty()) memcpy(frame.data() + 9, payload.data(), payload.size());
-    tt_wr32_le(frame.data() + 9 + payload.size(), 0x52444E45u /* "ENDR" */);
+    if (fd < 0 || payload.size() > UINT32_MAX) return;
+    uint8_t hdr[9], trl[4];
+    tt_wr32_le(hdr, 0x444E554Du /* "MUND" */);
+    tt_wr32_le(hdr + 4, (uint32_t)payload.size());
+    hdr[8] = tag;
+    tt_wr32_le(trl, 0x52444E45u /* "ENDR" */);
     const off_t end = lseek(fd, 0, SEEK_END);
-    if (end >= 0 && !tt_write_all_fd(fd, frame.data(), frame.size())) ftruncate_eintr(fd, end);
+    if (end >= 0 &&
+        (!tt_write_all_fd(fd, hdr, sizeof hdr) ||
+         (!payload.empty() && !tt_write_all_fd(fd, payload.data(), payload.size())) ||
+         !tt_write_all_fd(fd, trl, sizeof trl)))
+        ftruncate_eintr(fd, end);
 }
 
 void rb_note_registered(Journal *j)
@@ -621,10 +624,17 @@ void rb_note_shortcut(const ustr &lnk)
         }
         return;
     }
-    if (!S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > (1 << 20)) return;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) return;
     std::vector<uint8_t> data;
-    if (!tt_read_regular_file(u.c_str(), data, 1u << 20)) return;
+    if (!tt_read_regular_file(u.c_str(), data, UINT32_MAX, true)) return;
+    size_t lnk_bytes = 0, pl_bytes = 0;
+    if (!tt::checked_mul(lnk.size(), (size_t)2, &lnk_bytes) || lnk_bytes > UINT32_MAX ||
+        !tt::checked_add((size_t)4, lnk_bytes, &pl_bytes) ||
+        !tt::checked_add(pl_bytes, (size_t)4, &pl_bytes) ||
+        !tt::checked_add(pl_bytes, data.size(), &pl_bytes) || pl_bytes > UINT32_MAX)
+        return;
     std::vector<uint8_t> pl;
+    if (!tt::try_vec_grow(pl, pl_bytes)) return;
     mu_ustr(pl, lnk);
     mu_bytes(pl, data.data(), data.size());
     meta_record(j, MU_SC_PUT, pl);
@@ -686,6 +696,8 @@ struct MuReader {
     bool bytes(std::vector<uint8_t> &out) {
         uint32_t sz = 0;
         if (!u32(sz) || sz > n - pos) return false;
+        out.clear();
+        if (!tt::try_vec_grow(out, sz)) return false;
         out.assign(p + pos, p + pos + sz);
         pos += sz;
         return true;
@@ -693,7 +705,7 @@ struct MuReader {
     bool u16s(ustr &out) {
         uint32_t sz = 0;
         if (!u32(sz) || (sz & 1u) || sz > n - pos) return false;
-        out.resize(sz / 2);
+        if (!tt::try_str_reset_resize(out, sz / 2)) return false;
         if (sz) memcpy(out.data(), p + pos, sz);
         pos += sz;
         return true;

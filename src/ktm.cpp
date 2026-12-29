@@ -11,6 +11,7 @@
 #include "util/io_threads.h"
 #include "util/sa_copy.h"
 #include "util/sd_probe.h"
+#include "util/try_alloc.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <atomic>
 #include <cerrno>
@@ -996,15 +997,22 @@ static WINAPI BOOL tt_GetEnlistmentId(HANDLE h, void *out_id)
 
 static WINAPI BOOL tt_SetEnlistmentRecoveryInformation(HANDLE h, ULONG buf_size, void *buf)
 {
-    constexpr ULONG KTM_MAX_RECOVERY_INFO = 16u * 1024u * 1024u;
     auto e = enlist_get(h);
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (buf_size > KTM_MAX_RECOVERY_INFO || (buf_size && !buf)) {
+    if (buf_size && !buf) {
         tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return FALSE;
     }
     BYTE *staged = nullptr;
     if (buf_size) {
+        if (!tt_mem_readable(buf, buf_size)) {
+            tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (!tt::can_alloc_hw(buf_size)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         staged = (BYTE *)malloc(buf_size);
         if (!staged) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

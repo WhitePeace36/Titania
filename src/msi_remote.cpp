@@ -14,6 +14,7 @@
 #include "msi.h"
 #include "com_server.h"
 #include "util/code_ptr.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include <algorithm>
 #include <new>
@@ -69,7 +70,8 @@ struct Wire {
         uint32_t n = gu();
         size_t bytes = 0;
         if (bad || !tt::checked_mul((size_t)n, (size_t)2, &bytes) || !need(bytes)) { bad = true; return ustr(); }
-        ustr v(n, u'\0');
+        ustr v;
+        if (!tt::try_str_reset_resize(v, n)) { bad = true; return ustr(); }
         if (n) memcpy(v.data(), b.data() + pos, bytes);
         pos += bytes;
         return v;
@@ -92,7 +94,7 @@ struct Wire {
                 if (!need(len)) return Ptr<Record>();
                 f.k = Field::STREAM;
                 f.blob = tt::try_make_shared<Blob>();
-                if (!f.blob) { bad = true; return Ptr<Record>(); }
+                if (!f.blob || !tt::try_vec_grow(f.blob->data, len)) { bad = true; return Ptr<Record>(); }
                 f.blob->data.assign(b.begin() + pos, b.begin() + pos + len);
                 f.rpos = rpos;
                 pos += len;
@@ -152,17 +154,27 @@ static bool pipe_read(void *h, void *p, size_t n, void *proc = nullptr)
 }
 static bool send_msg(void *h, const Wire &w)
 {
+    if (w.b.size() > UINT32_MAX) return false;
     uint32_t n = (uint32_t)w.b.size();
     return pipe_write(h, &n, 4) && pipe_write(h, w.b.data(), n);
 }
 static bool recv_msg(void *h, Wire &w, void *proc = nullptr)
 {
-    uint32_t n;
-    if (!pipe_read(h, &n, 4, proc) || n > (256u << 20)) return false;
-    w.b.resize(n);
+    uint32_t n = 0;
+    if (!pipe_read(h, &n, 4, proc)) return false;
+    w.b.clear();
     w.pos = 0;
     w.bad = false;
-    return pipe_read(h, w.b.data(), n, proc);
+    size_t rem = n;
+    while (rem) {
+        size_t chunk = std::min<size_t>(rem, 1u << 20);
+        size_t off = w.b.size();
+        if (!tt::try_vec_grow(w.b, off + chunk)) { w.b.clear(); return false; }
+        w.b.resize(off + chunk);
+        if (!pipe_read(h, w.b.data() + off, chunk, proc)) { w.b.clear(); return false; }
+        rem -= chunk;
+    }
+    return true;
 }
 
 /* ------------------------------------------------------------------ the server side */

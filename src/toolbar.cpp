@@ -28,6 +28,8 @@
 #include "ui.h"
 #include "nls.h"
 #include "controls_ref.h"
+#include "util/try_alloc.h"
+#include <limits.h>
 #include "util/endian.h"
 #include "util/guest_probe.h"
 #include "util/take_msg.h"
@@ -1156,9 +1158,10 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
         return c >= b && (size_t)(c - b) <= (size_t)cb - sizeof(DWORD);
     };
     if (save) {
-        int n = (int)t->buttons.size();
         size_t data_bytes = 0;
-        if (!tt::checked_mul((size_t)n, sizeof(DWORD), &data_bytes) || data_bytes > 0x40000000u) return FALSE;
+        if (t->buttons.size() > (size_t)INT_MAX ||
+            !tt::checked_mul(t->buttons.size(), sizeof(DWORD), &data_bytes) || data_bytes > UINT32_MAX) return FALSE;
+        int n = (int)t->buttons.size();
         NMTBSAVE_ ns = {};
         ns.cbData = (UINT)data_bytes;
         ns.iItem = -1;
@@ -1176,6 +1179,7 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
         UINT orig_cb = 0;
         if (!ns.pData) {
             orig_cb = ns.cbData ? ns.cbData : 4;
+            if (!tt::can_alloc_hw(orig_cb)) { buf_undo.end(); return FALSE; }
             orig_buf = (DWORD *)HeapAlloc_(heap, 8 /* HEAP_ZERO_MEMORY */, orig_cb);
             if (!orig_buf) { buf_undo.end(); return FALSE; }
             buf_undo.held(orig_buf);
@@ -1216,7 +1220,7 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
         HANDLE key = nullptr;
         if (RegOpenKeyExW_(hkr, (const WCHAR *)subkey.c_str(), 0, 0x20019 /* KEY_READ */, &key) != 0) return FALSE;
         DWORD type = 0, cb = 0;
-        if (RegQueryValueExW_(key, (const WCHAR *)valname.c_str(), nullptr, &type, nullptr, &cb) != 0 || type != 3 || cb < sizeof(DWORD) || cb > (16u << 20)) {
+        if (RegQueryValueExW_(key, (const WCHAR *)valname.c_str(), nullptr, &type, nullptr, &cb) != 0 || type != 3 || cb < sizeof(DWORD) || !tt::can_alloc_hw(cb)) {
             RegCloseKey_(key);
             return FALSE;
         }
@@ -1246,7 +1250,7 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
         nr.cbBytesPerRecord = sizeof(DWORD);
         if (tb_notify(t, &nr.hdr, TBN_RESTORE) || t->dead) { free_buf(); return FALSE; }
         if (nr.pData == buf && nr.cbData > cb) { free_buf(); return FALSE; }
-        int max_btns = (int)std::min<size_t>((size_t)nr.cbData / sizeof(DWORD), 65536u);
+        int max_btns = (int)std::min<size_t>((size_t)nr.cbData / sizeof(DWORD), (size_t)INT_MAX);
         int count = std::clamp(nr.cButtons, 0, max_btns);
         const DWORD *base_data = nr.pData;
         uintptr_t min_cur = (uintptr_t)nr.pData;
@@ -1278,6 +1282,7 @@ BOOL save_restore(toolbar *t, bool save, const TBSAVEPARAMS_ *sp, bool ansi)
             b.state = nr.tbButton.fsState; b.style = nr.tbButton.fsStyle;
             b.data = nr.tbButton.dwData;
             b.str = (nr.tbButton.iString >= 0 && (ULONG_PTR)nr.tbButton.iString < 0x10000) ? nr.tbButton.iString : 0;
+            if (!tt::try_vec_grow(t->buttons, t->buttons.size() + 1)) { free_buf(); return FALSE; }
             t->buttons.push_back(std::move(b));
             tooltip_add(t, t->buttons.back());
         }

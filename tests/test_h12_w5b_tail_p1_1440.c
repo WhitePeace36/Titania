@@ -853,18 +853,26 @@ static void test_h12t6_ktm(void)
         CHECK(pGetEnRec(hEn, sizeof(out), out, &used) && used == sizeof(rec) && memcmp(out, rec, sizeof(rec)) == 0,
               "H12T-6a: GetEnlistmentRecoveryInformation round-trip (used=%lu)", (unsigned long)used);
 
-        /* 3b: oversized buf_size (32 MiB > 16 MiB cap) -> must fail with ERROR_INVALID_PARAMETER, keep prior data */
-        ULONG huge_sz = 32u * 1024u * 1024u;
-        void *sparse = VirtualAlloc(NULL, huge_sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        CHECK(sparse != NULL, "H12T-6b: VirtualAlloc(32 MiB)");
-        if (sparse) {
-            SetLastError(0);
-            BOOL ok = pSetEnRec(hEn, huge_sz, sparse);
-            DWORD err = GetLastError();
-            CHECK(!ok && err == ERROR_INVALID_PARAMETER,
-                  "H12T-6b: 32 MiB recovery info must fail ERROR_INVALID_PARAMETER (ok=%d err=%lu)", ok, (unsigned long)err);
-            VirtualFree(sparse, 0, MEM_RELEASE);
+        /* 3b: >16 MiB recovery info (H34-SC-08: artificial 16 MiB cap removed) round-trips cleanly; NULL buf still fails */
+        CHECK(!pSetEnRec(hEn, 64, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "H12T-6b: NULL buf with nonzero size must fail ERROR_INVALID_PARAMETER");
+        ULONG big_sz = (16u << 20) + 4096u;
+        BYTE *big_in = (BYTE *)VirtualAlloc(NULL, big_sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        BYTE *big_out = (BYTE *)VirtualAlloc(NULL, big_sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(big_in != NULL && big_out != NULL, "H12T-6b: VirtualAlloc(>16 MiB)");
+        if (big_in && big_out) {
+            big_in[0] = 0xA5;
+            big_in[big_sz - 1] = 0x5A;
+            BOOL ok = pSetEnRec(hEn, big_sz, big_in);
+            CHECK(ok, "H12T-6b: >16 MiB SetEnlistmentRecoveryInformation must succeed (err=%lu)", (unsigned long)GetLastError());
+            used = 0;
+            CHECK(pGetEnRec(hEn, big_sz, big_out, &used) && used == big_sz &&
+                  big_out[0] == 0xA5 && big_out[big_sz - 1] == 0x5A,
+                  "H12T-6b: >16 MiB GetEnlistmentRecoveryInformation round-trip (used=%lu)", (unsigned long)used);
+            CHECK(pSetEnRec(hEn, sizeof(rec), (void *)rec), "H12T-6b: restore prior recovery info");
         }
+        if (big_in) VirtualFree(big_in, 0, MEM_RELEASE);
+        if (big_out) VirtualFree(big_out, 0, MEM_RELEASE);
 
         /* 3c: PAGE_NOACCESS buffer -> must fail cleanly */
         CHECK(!pSetEnRec(hEn, 64, g_noaccess_page), "H12T-6c: PAGE_NOACCESS buf must fail");

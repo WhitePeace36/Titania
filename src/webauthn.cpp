@@ -89,7 +89,6 @@ bool is_valid_hwnd(HWND h)
 
 constexpr DWORD WA_MAX_USER_ID_LEN = 64;
 constexpr DWORD WA_MAX_CRED_ID_LEN = 1024;
-constexpr DWORD WA_MAX_CLIENT_DATA_LEN = 1024u * 1024u;
 constexpr DWORD WA_MAX_LIST_ITEMS = 64;
 
 constexpr LONG WA_COSE_ES256 = -7;
@@ -479,18 +478,40 @@ bool probe_cred_ids(const WA_CREDENTIALS &creds, const WA_CREDENTIAL_LIST *ext_l
     return true;
 }
 
-bool compute_client_hash(const std::vector<BYTE> &json, const std::u16string &alg, std::vector<BYTE> &hash_out)
+bool compute_client_hash_guest(const BYTE *src, DWORD cb, const std::u16string &alg, std::vector<BYTE> &hash_out, HRESULT *err_out)
 {
     const EVP_MD *md = nullptr;
     if (tt_u16_ascii_ieq(alg, "SHA-256")) md = EVP_sha256();
     else if (tt_u16_ascii_ieq(alg, "SHA-384")) md = EVP_sha384();
     else if (tt_u16_ascii_ieq(alg, "SHA-512")) md = EVP_sha512();
-    else return false;
+    else { *err_out = HR_NTE_INVALID_PARAMETER_; return false; }
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) { *err_out = HR_E_OUTOFMEMORY_; return false; }
+    bool ok = (EVP_DigestInit_ex(ctx, md, nullptr) == 1);
+    BYTE chunk[4096];
+    DWORD off = 0;
+    while (ok && off < cb) {
+        DWORD take = cb - off;
+        if (take > sizeof chunk) take = sizeof chunk;
+        if (!tt_probe_peek_copy(chunk, src + off, take)) {
+            EVP_MD_CTX_free(ctx);
+            *err_out = HR_NOACCESS_;
+            return false;
+        }
+        if (EVP_DigestUpdate(ctx, chunk, take) != 1) ok = false;
+        off += take;
+    }
     unsigned int hlen = 0;
     hash_out.resize(EVP_MAX_MD_SIZE);
-    if (EVP_Digest(json.data(), json.size(), hash_out.data(), &hlen, md, nullptr) != 1) return false;
-    hash_out.resize(hlen);
-    return true;
+    if (ok && EVP_DigestFinal_ex(ctx, hash_out.data(), &hlen) == 1) {
+        hash_out.resize(hlen);
+        EVP_MD_CTX_free(ctx);
+        return true;
+    }
+    EVP_MD_CTX_free(ctx);
+    hash_out.clear();
+    *err_out = HR_NTE_INVALID_PARAMETER_;
+    return false;
 }
 
 /* ---- Minimal canonical CBOR encoder (RFC 8949 / CTAP2) ---- */
@@ -1158,15 +1179,13 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
     std::vector<BYTE> user_id;
     if (!copy_guest_bytes(user.pbId, user.cbId, user_id, &err)) return err;
 
-    if (cd.cbClientDataJSON == 0 || cd.cbClientDataJSON > WA_MAX_CLIENT_DATA_LEN || !cd.pbClientDataJSON)
+    if (cd.cbClientDataJSON == 0 || !cd.pbClientDataJSON)
         return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_readable(cd.pbClientDataJSON, cd.cbClientDataJSON)) return HR_NOACCESS_;
-    std::vector<BYTE> client_json;
-    if (!copy_guest_bytes(cd.pbClientDataJSON, cd.cbClientDataJSON, client_json, &err)) return err;
 
     std::vector<BYTE> client_hash;
-    if (!compute_client_hash(client_json, hash_alg, client_hash))
-        return HR_NTE_INVALID_PARAMETER_;
+    if (!compute_client_hash_guest(cd.pbClientDataJSON, cd.cbClientDataJSON, hash_alg, client_hash, &err))
+        return err;
 
     if (params.cCredentialParameters == 0 || params.cCredentialParameters > WA_MAX_LIST_ITEMS || !params.pCredentialParameters)
         return HR_NTE_INVALID_PARAMETER_;
@@ -1354,15 +1373,13 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorGetAssertion(
     WA_CLIENT_DATA cd = {};
     memcpy(&cd, pWebAuthNClientData, sizeof cd);
     asm volatile("" : "+m"(cd));
-    if (cd.dwVersion != 1 || cd.cbClientDataJSON == 0 || cd.cbClientDataJSON > WA_MAX_CLIENT_DATA_LEN || !cd.pbClientDataJSON)
+    if (cd.dwVersion != 1 || cd.cbClientDataJSON == 0 || !cd.pbClientDataJSON)
         return HR_NTE_INVALID_PARAMETER_;
     if (!tt_mem_readable(cd.pbClientDataJSON, cd.cbClientDataJSON)) return HR_NOACCESS_;
     std::u16string hash_alg;
     if (!probe_wstr(cd.pwszHashAlgId, 32, hash_alg, true, &err, HR_NTE_INVALID_PARAMETER_)) return err;
-    std::vector<BYTE> client_json;
-    if (!copy_guest_bytes(cd.pbClientDataJSON, cd.cbClientDataJSON, client_json, &err)) return err;
     std::vector<BYTE> client_hash;
-    if (!compute_client_hash(client_json, hash_alg, client_hash)) return HR_NTE_INVALID_PARAMETER_;
+    if (!compute_client_hash_guest(cd.pbClientDataJSON, cd.cbClientDataJSON, hash_alg, client_hash, &err)) return err;
 
     DWORD attachment = 0;
     std::vector<std::vector<BYTE>> allow_ids;

@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "rpc_server_flag.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <atomic>
 #include <ctype.h>
 #include <pthread.h>
@@ -1118,7 +1119,15 @@ static WINAPI LONG tt_lineGenerateDigitsA(HCALL_ c, DWORD m, const char *d, DWOR
     return (c && st.open_calls.count(c)) ? 0 : LINEERR_INVALCALLHANDLE_;
 }
 static WINAPI LONG tt_lineGenerateTone(HCALL_ c, DWORD m, DWORD dur, DWORD n, void *t)
-{ (void)c; (void)m; (void)dur; tt_set_last_error(0); if (n > 0x10000u) return LINEERR_OPERATIONFAILED_; (void)t; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
+{
+    (void)c; (void)m; (void)dur;
+    tt_set_last_error(0);
+    size_t bytes = 0;
+    if (n && (!tt::checked_mul((size_t)n, (size_t)16u, &bytes) || bytes > UINT32_MAX || !tt::can_alloc_hw(bytes)))
+        return LINEERR_OPERATIONFAILED_;
+    (void)t;
+    return line_dispatch_err(LINEERR_INVALCALLHANDLE_);
+}
 static WINAPI LONG tt_lineGetAddressCapsA(HLINEAPP_ a, DWORD d, DWORD addr, DWORD v, DWORD e, void *c)
 {
     (void)d; (void)addr; (void)e;
@@ -1235,7 +1244,14 @@ static WINAPI LONG tt_lineMonitorMedia(HCALL_ c, DWORD m)
     return 0;
 }
 static WINAPI LONG tt_lineMonitorTones(HCALL_ c, void *tl, DWORD n)
-{ (void)c; tt_set_last_error(0); if (n && (n > 0x10000u || !tl || !tt_mem_readable(tl, (size_t)n * 4u))) return LINEERR_INVALPOINTER_; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
+{
+    (void)c;
+    tt_set_last_error(0);
+    size_t bytes = 0;
+    if (n && (!tl || !tt::checked_mul((size_t)n, (size_t)4u, &bytes) || bytes > UINT32_MAX || !tt_mem_readable(tl, bytes)))
+        return LINEERR_INVALPOINTER_;
+    return line_dispatch_err(LINEERR_INVALCALLHANDLE_);
+}
 static WINAPI LONG tt_lineParkA(HCALL_ c, DWORD m, const char *da, void *na)
 { (void)c; (void)da; (void)na; if (m != 1u && m != 2u) return LINEERR_INVALPARKMODE_; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
 static WINAPI LONG tt_linePickupA(HLINE_ l, DWORD a, HCALL_ *c, const char *da, const char *gid)
@@ -1355,10 +1371,13 @@ static WINAPI LONG tt_lineSetDevConfigW(DWORD dev, const void *cfg, DWORD sz, co
 static WINAPI LONG tt_lineSetMediaControl(HLINE_ l, DWORD a, HCALL_ c, DWORD s, void *dl, DWORD nd, void *ml, DWORD nm, void *tl, DWORD nt, void *cl, DWORD nc)
 {
     (void)l; (void)a; (void)c; (void)s;
-    if ((nd > 0x10000u) || (nm > 0x10000u) || (nt > 0x10000u) || (nc > 0x10000u)) return LINEERR_INVALPOINTER_;
+    auto ok_arr = [](const void *p, DWORD cnt) -> bool {
+        if (!cnt) return true;
+        size_t bytes = 0;
+        return tt::checked_mul((size_t)cnt, (size_t)4u, &bytes) && bytes <= UINT32_MAX && tapi_in_buf_ok(p, bytes);
+    };
     tt_set_last_error(0);
-    if ((nd && !tapi_in_buf_ok(dl, nd * 4u)) || (nm && !tapi_in_buf_ok(ml, nm * 4u)) ||
-        (nt && !tapi_in_buf_ok(tl, nt * 4u)) || (nc && !tapi_in_buf_ok(cl, nc * 4u)))
+    if (!ok_arr(dl, nd) || !ok_arr(ml, nm) || !ok_arr(tl, nt) || !ok_arr(cl, nc))
         return LINEERR_INVALPOINTER_;
     return line_dispatch_err(LINEERR_INVALLINEHANDLE_);
 }

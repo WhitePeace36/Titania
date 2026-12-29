@@ -3648,13 +3648,29 @@ std::vector<std::u16string> read_default_dlls(DWORD enc, const char *func)
         if (rdelv) rc = rdelv(hk, (const WCHAR *)u"Dll");
         if (rc == ERROR_FILE_NOT_FOUND) rc = 0;
     } else {
+        size_t total_w = 1;
+        for (const auto &d : dlls) {
+            if (!tt::checked_add(total_w, d.size(), &total_w) || !tt::checked_add(total_w, (size_t)1, &total_w)) {
+                rclose(hk);
+                return ERROR_NOT_ENOUGH_MEMORY;
+            }
+        }
+        size_t total_bytes = 0;
+        if (!tt::checked_mul(total_w, sizeof(WCHAR), &total_bytes) || total_bytes > UINT32_MAX) {
+            rclose(hk);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         std::vector<WCHAR> msz;
+        if (!tt::try_vec_grow(msz, total_w)) {
+            rclose(hk);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
         for (const auto &d : dlls) {
             msz.insert(msz.end(), (const WCHAR *)d.data(), (const WCHAR *)(d.data() + d.size()));
             msz.push_back(0);
         }
         msz.push_back(0);
-        rc = rset(hk, (const WCHAR *)u"Dll", 0, 7 /* REG_MULTI_SZ */, (const BYTE *)msz.data(), (DWORD)(msz.size() * 2));
+        rc = rset(hk, (const WCHAR *)u"Dll", 0, 7 /* REG_MULTI_SZ */, (const BYTE *)msz.data(), (DWORD)total_bytes);
     }
     rclose(hk);
     return (DWORD)rc;
@@ -3777,22 +3793,38 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
         std::vector<WCHAR> wkey = u2w(oid_reg_key(enc, set_name.c_str(), oid));
         HANDLE hk = nullptr;
         if (ropen((HANDLE)(LONG_PTR)(int)0x80000002, wkey.data(), 0, 0x20019, &hk) == 0 && hk) {
-            WCHAR dll[512] = {};
-            DWORD type = 0, cb = sizeof(dll) - 2;
-            bool has_dll = rquery(hk, (const WCHAR *)u"Dll", nullptr, &type, (BYTE *)dll, &cb) == 0 && (type == 1 || type == 2) && dll[0];
-            char fn_override[256] = {};
-            DWORD fcb = sizeof(fn_override) - 1;
+            std::vector<WCHAR> dll_buf;
+            DWORD type = 0, cb = 0;
+            bool has_dll = false;
+            if (rquery(hk, (const WCHAR *)u"Dll", nullptr, &type, nullptr, &cb) == 0 && (type == 1 || type == 2) && cb >= 2) {
+                size_t wcnt = (size_t)(cb / 2) + 1;
+                if (tt::try_vec_grow(dll_buf, wcnt)) {
+                    dll_buf.assign(wcnt, 0);
+                    if (rquery(hk, (const WCHAR *)u"Dll", nullptr, &type, (BYTE *)dll_buf.data(), &cb) == 0 &&
+                        (type == 1 || type == 2) && dll_buf[0]) {
+                        dll_buf[cb / 2 < dll_buf.size() ? cb / 2 : dll_buf.size() - 1] = 0;
+                        has_dll = true;
+                    }
+                }
+            }
+            DWORD fcb = 0;
             std::string target_fn = set_name;
-            if (rquery(hk, (const WCHAR *)u"FuncName", nullptr, &type, (BYTE *)fn_override, &fcb) == 0 && type == 1 && fcb >= 2) {
-                std::vector<WCHAR> wfn(fcb / 2 + 1, 0);
-                memcpy(wfn.data(), fn_override, fcb);
-                target_fn = w2u(wfn.data());
+            if (rquery(hk, (const WCHAR *)u"FuncName", nullptr, &type, nullptr, &fcb) == 0 && type == 1 && fcb >= 2) {
+                size_t wcnt = (size_t)(fcb / 2) + 1;
+                std::vector<WCHAR> wfn;
+                if (tt::try_vec_grow(wfn, wcnt)) {
+                    wfn.assign(wcnt, 0);
+                    if (rquery(hk, (const WCHAR *)u"FuncName", nullptr, &type, (BYTE *)wfn.data(), &fcb) == 0 && type == 1 && fcb >= 2) {
+                        wfn[fcb / 2 < wfn.size() ? fcb / 2 : wfn.size() - 1] = 0;
+                        target_fn = w2u(wfn.data());
+                    }
+                }
             }
             rclose(hk);
             if (has_dll) {
                 HMODULE lib = nullptr;
                 void *addr = nullptr;
-                if (load_func_from_dll(dll, target_fn.c_str(), &lib, &addr)) {
+                if (load_func_from_dll(dll_buf.data(), target_fn.c_str(), &lib, &addr)) {
                     oid_func_addr *ha = alloc_func_addr(lib, true);
                     if (!ha) {
                         if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary")) fl(lib);
@@ -3852,11 +3884,17 @@ static WINAPI BOOL tt_CryptGetDefaultOIDDllList(void *set, DWORD enc, WCHAR *lis
     { tt::ScopedRdLock l(oid_lock); set_name = s->name; }
     std::vector<std::u16string> dlls;
     { tt::ScopedLock rl(oid_reg_lock); dlls = read_default_dlls(enc, set_name.c_str()); }
-    DWORD need = 1; /* terminating NUL */
-    for (const auto &d : dlls) need += (DWORD)d.size() + 1;
+    size_t need_sz = 1; /* terminating NUL */
+    for (const auto &d : dlls) {
+        if (!tt::checked_add(need_sz, d.size(), &need_sz) || !tt::checked_add(need_sz, (size_t)1, &need_sz))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    if (need_sz > UINT32_MAX) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    DWORD need = (DWORD)need_sz;
     if (!list) { *len = need; return TRUE; }
     if (*len < need) { *len = need; return fail(ERROR_MORE_DATA); }
-    if (!tt_mem_writable(list, need * sizeof(WCHAR))) return fail(E_INVALIDARG_);
+    size_t need_bytes = 0;
+    if (!tt::checked_mul(need_sz, sizeof(WCHAR), &need_bytes) || !tt_mem_writable(list, need_bytes)) return fail(E_INVALIDARG_);
     WCHAR *p = list;
     for (const auto &d : dlls) {
         memcpy(p, d.data(), d.size() * sizeof(WCHAR));
@@ -3879,12 +3917,15 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
     { tt::ScopedRdLock l(oid_lock); set_name = s->name; }
 
     if (dll) {
-        size_t dlen = 0;
-        if (!tt_safe_wcsnlen(dll, 1024, &dlen) || dlen == 0 || dlen >= 1024) return fail(E_INVALIDARG_);
+        std::u16string dll_copy;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(dll, dll_copy, false, &oom))
+            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
+        if (dll_copy.empty()) return fail(E_INVALIDARG_);
         *hfunc_inout = nullptr;
         HMODULE lib = nullptr;
         void *addr = nullptr;
-        if (!load_func_from_dll(dll, set_name.c_str(), &lib, &addr)) return fail(ERROR_FILE_NOT_FOUND);
+        if (!load_func_from_dll((const WCHAR *)dll_copy.c_str(), set_name.c_str(), &lib, &addr)) return fail(ERROR_FILE_NOT_FOUND);
         oid_func_addr *ha = alloc_func_addr(lib, true);
         if (!ha) {
             if (lib) if (auto fl = (BOOL (WINAPI *)(HMODULE))tt_builtin_lookup("kernel32", "FreeLibrary")) fl(lib);
@@ -3961,29 +4002,36 @@ static WINAPI BOOL tt_CryptGetDefaultOIDFunctionAddress(void *set, DWORD enc, co
 }
 static WINAPI BOOL tt_CryptRegisterDefaultOIDFunction(DWORD enc, const char *func, DWORD index, const WCHAR *dll)
 {
-    size_t flen = 0, dlen = 0;
-    if (!func || !tt_safe_strnlen(func, 1, 512, &flen) || flen == 0 || flen >= 512 ||
-        !dll || !tt_safe_wcsnlen(dll, 1024, &dlen) || dlen == 0 || dlen >= 1024)
+    size_t flen = 0;
+    if (!func || !tt_safe_strnlen(func, 1, 512, &flen) || flen == 0 || flen >= 512)
         return fail(E_INVALIDARG_);
-    std::u16string target((const char16_t *)dll, dlen);
+    std::u16string target;
+    bool oom = false;
+    if (!dll || !tt_peek_guest_wstr(dll, target, false, &oom))
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
+    if (target.empty()) return fail(E_INVALIDARG_);
     tt::ScopedLock rl(oid_reg_lock);
     std::vector<std::u16string> dlls = read_default_dlls(enc, func);
     for (const auto &d : dlls) {
         if (!cr::wicmp((const WCHAR *)d.c_str(), (const WCHAR *)target.c_str()))
             return fail(80 /* ERROR_FILE_EXISTS */);
     }
-    if (index >= dlls.size()) dlls.push_back(target);
-    else dlls.insert(dlls.begin() + (long)index, target);
+    if (!tt::try_vec_grow(dlls, dlls.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    if (index >= dlls.size()) dlls.push_back(std::move(target));
+    else dlls.insert(dlls.begin() + (long)index, std::move(target));
     if (DWORD err = write_default_dlls(enc, func, dlls)) return fail(err);
     return TRUE;
 }
 static WINAPI BOOL tt_CryptUnregisterDefaultOIDFunction(DWORD enc, const char *func, const WCHAR *dll)
 {
-    size_t flen = 0, dlen = 0;
-    if (!func || !tt_safe_strnlen(func, 1, 512, &flen) || flen == 0 || flen >= 512 ||
-        !dll || !tt_safe_wcsnlen(dll, 1024, &dlen) || dlen == 0 || dlen >= 1024)
+    size_t flen = 0;
+    if (!func || !tt_safe_strnlen(func, 1, 512, &flen) || flen == 0 || flen >= 512)
         return fail(E_INVALIDARG_);
-    std::u16string target((const char16_t *)dll, dlen);
+    std::u16string target;
+    bool oom = false;
+    if (!dll || !tt_peek_guest_wstr(dll, target, false, &oom))
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
+    if (target.empty()) return fail(E_INVALIDARG_);
     tt::ScopedLock rl(oid_reg_lock);
     std::vector<std::u16string> dlls = read_default_dlls(enc, func);
     bool found = false;
@@ -4002,20 +4050,29 @@ static WINAPI BOOL tt_CryptRegisterOIDFunction(DWORD enc, const char *name, cons
 {
     if (!name) return TRUE;
     if (!oid) return fail(E_INVALIDARG_);
-    size_t nlen = 0, dlen = 0, flen = 0;
+    size_t nlen = 0, flen = 0;
     if (!tt_safe_strnlen(name, 1, 512, &nlen) || nlen >= 512) return fail(E_INVALIDARG_);
     if (((uintptr_t)oid >> 16)) {
         size_t olen = 0;
         if (!tt_safe_strnlen(oid, 1, 512, &olen) || olen >= 512) return fail(E_INVALIDARG_);
     }
-    if (dll && (!tt_safe_wcsnlen(dll, 1024, &dlen) || dlen >= 1024)) return fail(E_INVALIDARG_);
+    std::u16string wdll;
+    if (dll) {
+        bool oom = false;
+        if (!tt_peek_guest_wstr(dll, wdll, false, &oom))
+            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
+    }
     if (fn && (!tt_safe_strnlen(fn, 1, 512, &flen) || flen >= 512)) return fail(E_INVALIDARG_);
     if (nlen == 0) return TRUE;
     tt::RegSet reg;
     LONG rc = reg.open((HANDLE)(LONG_PTR)(int)0x80000002, u2w(oid_reg_key(enc, name, oid)));
     if (dll && !rc) {
-        std::u16string wdll((const char16_t *)dll, dlen);
-        rc = reg.set(u"Dll", 1, wdll.c_str(), (wdll.size() + 1) * 2);
+        size_t wbytes = 0;
+        if (!tt::checked_add(wdll.size(), (size_t)1, &wbytes) ||
+            !tt::checked_mul(wbytes, sizeof(WCHAR), &wbytes) || wbytes > UINT32_MAX)
+            rc = ERROR_NOT_ENOUGH_MEMORY;
+        else
+            rc = reg.set(u"Dll", 1, wdll.c_str(), (DWORD)wbytes);
     }
     if (fn && !rc) {
         std::vector<WCHAR> wfn = u2w(std::string(fn, flen));

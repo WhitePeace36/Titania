@@ -9298,15 +9298,35 @@ public:
         { tt::AppCall app; hr = s->Read(gbuf.p, sizeof cb, &rd); }
         if (hr < 0 || rd != sizeof cb) return hr < 0 ? hr : STG_E_READFAULT_;
         memcpy(&cb, gbuf.p, sizeof cb);
-        if (cb < 2 || cb > 0x40000 || (cb & 1)) return E_FAIL_;
-        if (!gbuf.alloc(cb + sizeof(WCHAR))) return E_OUTOFMEMORY_;
-        { tt::AppCall app; hr = s->Read(gbuf.p, cb, &rd); }
-        if (hr < 0 || rd != cb) return hr < 0 ? hr : STG_E_READFAULT_;
+        if (cb < 2 || (cb & 1)) return E_FAIL_;
+        DWORD chunk_cap = cb < (64u << 10) ? cb : (64u << 10);
+        if (!gbuf.alloc(chunk_cap)) return E_OUTOFMEMORY_;
+        auto *tb = new (std::nothrow) tt::TryBuf();
+        if (!tb) return E_OUTOFMEMORY_;
+        tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        struct TbGuard {
+            tt::TryBuf *p; tt::UnwindUndo &u;
+            ~TbGuard() { u.end(); delete p; }
+        } tb_guard{ tb, tb_undo };
+        DWORD got = 0;
+        while (got < cb) {
+            DWORD want = cb - got;
+            if (want > chunk_cap) want = chunk_cap;
+            rd = 0;
+            { tt::AppCall app; hr = s->Read(gbuf.p, want, &rd); }
+            if (hr < 0) return hr;
+            if (rd == 0 || rd > want) return STG_E_READFAULT_;
+            if (!tb->append(gbuf.p, rd)) return E_OUTOFMEMORY_;
+            got += rd;
+        }
+        WCHAR nul = 0;
+        if (!tb->append(&nul, sizeof nul)) return E_OUTOFMEMORY_;
+        WCHAR *wp = reinterpret_cast<WCHAR *>(tb->data());
         size_t wn = cb / sizeof(WCHAR);
-        while (wn > 0 && gbuf.w()[wn - 1] == 0) wn--;
-        gbuf.w()[wn] = 0;
+        while (wn > 0 && wp[wn - 1] == 0) wn--;
+        wp[wn] = 0;
         IUri_ *new_uri = nullptr;
-        hr = tt_CreateUri(gbuf.w(), Uri_CREATE_CANONICALIZE_ | Uri_CREATE_ALLOW_RELATIVE_, 0, &new_uri);
+        hr = tt_CreateUri(wp, Uri_CREATE_CANONICALIZE_ | Uri_CREATE_ALLOW_RELATIVE_, 0, &new_uri);
         if (hr < 0) return hr;
         ComPin<IUri_> next(tt::ComBoxNode<IUri_>::adopt(new_uri));
         if (!next) return E_OUTOFMEMORY_;
@@ -9328,7 +9348,11 @@ public:
         DWORD cb = 0;
         {
             std::u16string u = get_url_string();
-            cb = (DWORD)((u.size() + 1) * sizeof(WCHAR));
+            size_t cb_sz = 0;
+            if (!tt::checked_add(u.size(), (size_t)1, &cb_sz) ||
+                !tt::checked_mul(cb_sz, sizeof(WCHAR), &cb_sz) || cb_sz > UINT32_MAX)
+                return E_OUTOFMEMORY_;
+            cb = (DWORD)cb_sz;
             if (!gu.set_w(u)) return E_OUTOFMEMORY_;
         }
         if (!gcb.copy(&cb, sizeof cb)) return E_OUTOFMEMORY_;

@@ -1553,11 +1553,19 @@ static WINAPI HRESULT tt_VB_GetStringFromBuffer(SAFEARRAY_ **ppsa, LONG *offset,
     ULONG chars = 0;
     HRESULT hr = tt_VB_GetDataFromBuffer(ppsa, &chars, (LONG)sizeof(ULONG), &tmp_off);
     if (FAILED(hr)) return hr;
-    if (chars > (1u << 22)) return E_INVALIDARG;
+    ULONG bytes = 0;
+    if (__builtin_mul_overflow(chars, (ULONG)sizeof(WCHAR), &bytes) || bytes > 0x7FFFFFFFu)
+        return E_INVALIDARG;
+    SAFEARRAY_ *sa = *ppsa;
+    ULONG end_off = 0;
+    if (!sa || !tt_mem_readable(sa, sizeof(SAFEARRAY_)) || sa->cDims != 1 || sa->cbElements != 1 ||
+        __builtin_add_overflow((ULONG)tmp_off, bytes, &end_off) || end_off > 0x7FFFFFFFu ||
+        end_off > sa->rgsabound[0].cElements)
+        return E_INVALIDARG;
     WCHAR *s = tt_SysAllocStringLen(nullptr, chars);
     if (!s) return E_OUTOFMEMORY;
-    if (chars > 0) {
-        hr = tt_VB_GetDataFromBuffer(ppsa, s, (LONG)(chars * sizeof(WCHAR)), &tmp_off);
+    if (bytes > 0) {
+        hr = tt_VB_GetDataFromBuffer(ppsa, s, (LONG)bytes, &tmp_off);
         if (FAILED(hr)) { tt_SysFreeString(s); return hr; }
     }
     *offset = tmp_off;
