@@ -22,6 +22,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/plain_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -92,16 +93,13 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(i);
-        if (!piid) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == tt_wasapi::IID_IAudioClient ||
-            *piid == tt_wasapi::IID_IAudioClient2 || *piid == tt_wasapi::IID_IAudioClient3 ||
-            *piid == IID_IAgileObject) {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(i), out, &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == tt_wasapi::IID_IAudioClient ||
+            g == tt_wasapi::IID_IAudioClient2 || g == tt_wasapi::IID_IAudioClient3 ||
+            g == IID_IAgileObject) {
             AddRef();
-            *out = this;
-            return S_OK;
+            return tt_com_qi_publish_ref(out, this, static_cast<tt::IUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -282,14 +280,11 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(i);
-        if (!piid) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IActivateAudioInterfaceAsyncOperation || *piid == IID_IAgileObject) {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(i), out, &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IActivateAudioInterfaceAsyncOperation || g == IID_IAgileObject) {
             AddRef();
-            *out = this;
-            return S_OK;
+            return tt_com_qi_publish_ref(out, this, static_cast<tt::IUnknown *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -505,8 +500,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
         if (outer) return CLASS_E_NOAGGREGATION;
         auto *a = new (std::nothrow) AudioSesActivator();
         if (!a) return E_OUTOFMEMORY;
@@ -526,12 +520,9 @@ bool audioses_clsid_ok(const GUID &g)
 } // namespace
 static WINAPI HRESULT tt_audioses_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(iid, sizeof(*iid))) return E_POINTER;
-    GUID cg, ig;
-    memcpy(&cg, clsid, sizeof(cg));
-    memcpy(&ig, iid, sizeof(ig));
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    GUID cg{}, ig{};
+    if (!tt_probe_read_guid(clsid, &cg) || !tt_probe_read_guid(iid, &ig)) return E_POINTER;
     if (!audioses_clsid_ok(cg)) return CLASS_E_CLASSNOTAVAILABLE;
     auto *f = new (std::nothrow) AudioSesFactory();
     if (!f) return E_OUTOFMEMORY;
@@ -937,11 +928,10 @@ class Listener final : public tt_wmm::IMMNotificationClient_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(i);
-        if (!piid) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IMMNotificationClient_) { *out = this; return S_OK; }
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(i), out, &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IMMNotificationClient_)
+            return tt_com_qi_publish(out, this) ? S_OK : E_POINTER;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 2; }   /* a static object of the process */
@@ -1069,21 +1059,20 @@ public:
     /* a static object of the process: references do not matter */
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(i);
-        if (!piid) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
-        else if (*piid == IID_IMediaDeviceStatics) *out = static_cast<IMediaDeviceStatics *>(&statics);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(i), out, &g)) return E_POINTER;
+        void *r = nullptr;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IActivationFactory) r = static_cast<tt::IActivationFactory *>(this);
+        else if (g == IID_IMediaDeviceStatics) r = static_cast<IMediaDeviceStatics *>(&statics);
         else return E_NOINTERFACE;
-        return S_OK;
+        return tt_com_qi_publish(out, r) ? S_OK : E_POINTER;
     }
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IMediaDeviceStatics }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_NOTIMPL; }   /* a static class */
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (out) tt_probe_out_ptr((void **)out); return E_NOTIMPL; }   /* a static class */
 } media_device;
 
 HRESULT get_media_device(const GUID &iid, void **out) { return media_device.QueryInterface(iid, out); }

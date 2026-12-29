@@ -51,6 +51,7 @@ bool tt_user_deactivation_waits(HWND h);
 void tt_user_dinput_exclusive_mouse(bool on);
 void tt_user_dinput_exclusive_mouse_lost(HWND h);
 extern "C" void tt_user_dinput_raw_input(USHORT usage, DWORD flags, HWND target);
+namespace tt_user32 { extern HWND active_hwnd; }
 
 namespace {
 /* ---- SDK constants (dinput.h) ---- */
@@ -663,11 +664,10 @@ struct Device {
     /* a key or button at ofs changes: in the background only the release of what the device has pressed counts, as long as it
      * is acquired (tt_dinput_foreground_lost). Lock held */
     bool takes(int ofs, bool down) const { return foreground_ok() || (!down && ofs >= 0 && (size_t)ofs < state_size && state[(size_t)ofs]); }
-    static WINAPI __attribute__((noinline)) HWND active_window_ms() { return tt_user_active_window(); }
     __attribute__((always_inline)) inline bool foreground_ok_atomic() const
     {
         DWORD c = __atomic_load_n(&coop, __ATOMIC_ACQUIRE);
-        return !(c & DISCL_FOREGROUND) || active_window_ms() == __atomic_load_n(&hwnd, __ATOMIC_ACQUIRE);
+        return !(c & DISCL_FOREGROUND) || __atomic_load_n(&tt_user32::active_hwnd, __ATOMIC_RELAXED) == __atomic_load_n(&hwnd, __ATOMIC_ACQUIRE);
     }
     void sync_state_locked();
     void fill_neutral_state(void *data, DWORD size) const;

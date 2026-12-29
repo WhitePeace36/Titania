@@ -978,8 +978,15 @@ static WINAPI MMRESULT tt_acmStreamReset(HANDLE has, DWORD flags)
     if (!st) return MMSYSERR_INVALHANDLE;
     if (flags) return MMSYSERR_INVALFLAG;
     {
-        tt::ScopedLock cl(st->convert_lock);
-        if (st->mp3) mp3_dec_reset(st->mp3);
+        /* convert_lock is recursive for UnwindLock in acmStreamConvert; mp3_dec_reset is pure host work,
+         * so enter NoStop + tt_mutex_lock_blocked so neither SuspendThread nor TerminateThread can park holding it. */
+        tt::NoStop ns;
+        int r = tt_mutex_trylock_plain(&st->convert_lock);
+        if (r == EBUSY) r = tt_mutex_lock_blocked(&st->convert_lock);
+        if (!r) {
+            if (st->mp3) mp3_dec_reset(st->mp3);
+            tt_mutex_unlock_plain(&st->convert_lock);
+        }
     }
     return MMSYSERR_NOERROR;   /* synchronous: nothing is pending */
 }

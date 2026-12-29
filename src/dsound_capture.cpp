@@ -168,16 +168,14 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_INVALIDARG;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_INVALIDARG;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_INVALIDARG;
         tt::IUnknown *r = nullptr;
-        if (*piid == IID_IUnknown || *piid == IID_IDirectSoundCaptureBuffer || *piid == IID_IDirectSoundCaptureBuffer8) r = this;
-        else if (*piid == IID_IDirectSoundNotify) r = &notify_if;
+        if (g == IID_IUnknown || g == IID_IDirectSoundCaptureBuffer || g == IID_IDirectSoundCaptureBuffer8) r = this;
+        else if (g == IID_IDirectSoundNotify) r = &notify_if;
         if (!r) return E_NOINTERFACE;
         r->AddRef();
-        *out = r;
+        if (!tt_com_qi_publish(out, r)) { r->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
@@ -331,13 +329,11 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IDirectSoundCapture) { AddRef(); *out = this; return S_OK; }
-        if (*piid == IID_IUnknown) { tt::IUnknown *u = owner ? duplex_unknown(owner) : &unk_; u->AddRef(); *out = u; return S_OK; }
-        if (owner) return duplex_qi(owner, *piid, out);
-        *out = nullptr;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IDirectSoundCapture) { AddRef(); return tt_com_qi_publish_ref(out, this, static_cast<tt::IUnknown *>(this)); }
+        if (g == IID_IUnknown) { tt::IUnknown *u = owner ? duplex_unknown(owner) : &unk_; u->AddRef(); return tt_com_qi_publish_ref(out, u, u); }
+        if (owner) return duplex_qi(owner, g, out);
         return E_NOINTERFACE;
     }
     HRESULT WINAPI Initialize(const GUID *g) override
@@ -447,14 +443,12 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_INVALIDARG;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_INVALIDARG; }
-        if (ds && (*piid == IID_IDirectSound || *piid == IID_IDirectSound8)) return ds->QueryInterface(*piid, out);
-        if (dsc && *piid == IID_IDirectSoundCapture) return dsc->QueryInterface(*piid, out);
-        if (*piid == IID_IUnknown) { unk_.AddRef(); *out = &unk_; return S_OK; }
-        if (*piid == IID_IDirectSoundFullDuplex) { AddRef(); *out = this; return S_OK; }
-        *out = nullptr;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_INVALIDARG;
+        if (ds && (g == IID_IDirectSound || g == IID_IDirectSound8)) return ds->QueryInterface(g, out);
+        if (dsc && g == IID_IDirectSoundCapture) return dsc->QueryInterface(g, out);
+        if (g == IID_IUnknown) { unk_.AddRef(); if (!tt_com_qi_publish(out, &unk_)) { unk_.Release(); return E_INVALIDARG; } return S_OK; }
+        if (g == IID_IDirectSoundFullDuplex) { AddRef(); if (!tt_com_qi_publish(out, this)) { Release(); return E_INVALIDARG; } return S_OK; }
         return E_NOINTERFACE;
     }
     HRESULT WINAPI Initialize(const GUID *cg, const GUID *rg, const DSCBUFFERDESC *cdesc, const DSBUFFERDESC *rdesc, HWND hwnd,
@@ -509,10 +503,15 @@ void duplex_iface_down(FullDuplex *f) { f->iface_down(); }
 tt::IUnknown *duplex_unknown(FullDuplex *f) { return &f->unk_; }
 HRESULT duplex_qi(FullDuplex *f, const GUID &iid, void **out)
 {
-    if (iid == IID_IDirectSoundFullDuplex) { f->AddRef(); *out = static_cast<IDirectSoundFullDuplex *>(f); return S_OK; }
-    if (iid == IID_IDirectSoundCapture && f->dsc) return f->dsc->QueryInterface(iid, out);
-    if ((iid == IID_IDirectSound || iid == IID_IDirectSound8) && f->ds) return f->ds->QueryInterface(iid, out);
-    *out = nullptr;
+    GUID g{};
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_INVALIDARG;
+    if (g == IID_IDirectSoundFullDuplex) {
+        f->AddRef();
+        if (!tt_com_qi_publish(out, static_cast<IDirectSoundFullDuplex *>(f))) { f->Release(); return E_INVALIDARG; }
+        return S_OK;
+    }
+    if (g == IID_IDirectSoundCapture && f->dsc) return f->dsc->QueryInterface(g, out);
+    if ((g == IID_IDirectSound || g == IID_IDirectSound8) && f->ds) return f->ds->QueryInterface(g, out);
     return E_NOINTERFACE;
 }
 
@@ -521,8 +520,8 @@ HRESULT duplex_qi(FullDuplex *f, const GUID &iid, void **out)
 /* dsound's class factories answer a NULL result pointer with DSERR_INVALIDPARAM (Wine's propset.c) */
 template <class T> HRESULT make(T *o, const GUID &iid, void **out)
 {
-    if (!out) { if (o) o->Release(); return E_INVALIDARG; }
-    if (!o) { *out = nullptr; return E_OUTOFMEMORY; }
+    if (!tt_probe_out_ptr(out)) { if (o) o->Release(); return E_INVALIDARG; }
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -667,10 +666,11 @@ public:
     HRESULT WINAPI QuerySupport(const GUID &set, ULONG id, ULONG *support) override
     {
         if (!support || !tt_mem_writable(support, sizeof(*support))) return E_POINTER;
-        const GUID *pset = tt_refiid_ptr(set);
-        if (!pset) return E_POINTER;
-        if (*pset != DSPROPSETID_DirectSoundDevice || id < 1 || id > 8) return E_PROP_ID_UNSUPPORTED_;
-        *support = 1;   /* KSPROPERTY_SUPPORT_GET: read only */
+        GUID ps{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(set), &ps)) return E_POINTER;
+        if (ps != DSPROPSETID_DirectSoundDevice || id < 1 || id > 8) return E_PROP_ID_UNSUPPORTED_;
+        ULONG sup = 1;   /* KSPROPERTY_SUPPORT_GET: read only */
+        if (!tt_probe_poke_copy(support, &sup, sizeof(sup))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Set(const GUID &set, ULONG id, void *, ULONG, void *, ULONG) override
@@ -681,9 +681,9 @@ public:
     HRESULT WINAPI Get(const GUID &set, ULONG id, void *inst, ULONG ninst, void *data, ULONG ndata, ULONG *ret) override
     {
         (void)inst; (void)ninst;
-        const GUID *pset = tt_refiid_ptr(set);
-        if (!pset) return E_POINTER;
-        if (*pset != DSPROPSETID_DirectSoundDevice || id < 1 || id > 8) return E_PROP_ID_UNSUPPORTED_;
+        GUID ps{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(set), &ps)) return E_POINTER;
+        if (ps != DSPROPSETID_DirectSoundDevice || id < 1 || id > 8) return E_PROP_ID_UNSUPPORTED_;
         static const ULONG sizes[9] = { 0, sizeof(WaveMapA), sizeof(Desc1), sizeof(EnumData), sizeof(WaveMapW), sizeof(DescA), sizeof(DescW),
                                         sizeof(EnumData), sizeof(EnumData) };
         if (ret) {
@@ -790,16 +790,17 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (!out) return E_INVALIDARG;
-        if (outer) { *out = nullptr; return CLASS_E_NOAGGREGATION; }
+        if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
+        if (outer) return CLASS_E_NOAGGREGATION;
         return create_priv(iid, out);
     }
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
 };
 HRESULT priv_class_object(const GUID &iid, void **out)
 {
+    if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
     PrivFactory *f = new (std::nothrow) PrivFactory();
-    if (!f) { if (out) *out = nullptr; return E_OUTOFMEMORY; }
+    if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
@@ -921,10 +922,11 @@ static WINAPI HRESULT tt_GetDeviceID(const GUID *src, GUID *dst)
 static WINAPI HRESULT tt_ds_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_ds_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out) return E_INVALIDARG;   /* DSERR_INVALIDPARAM (Wine's propset.c) */
-    *out = nullptr;
-    if (clsid && *clsid == CLSID_DirectSoundPrivate) return priv_class_object(iid ? *iid : GUID{}, out);
-    HRESULT hr = tt_dll_get_class_object(clsid, iid, out);
+    if (!tt_probe_out_ptr(out)) return E_INVALIDARG;   /* DSERR_INVALIDPARAM (Wine's propset.c) */
+    GUID c{}, i{};
+    if (!tt_probe_read_guid(clsid, &c) || !tt_probe_read_guid(iid, &i)) return E_INVALIDARG;
+    if (c == CLSID_DirectSoundPrivate) return priv_class_object(i, out);
+    HRESULT hr = tt_dll_get_class_object(&c, &i, out);
     /* a class dsound.dll does not serve: CLASS_E_CLASSNOTAVAILABLE, like every DllGetClassObject
      * (bug: REGDB_E_CLASSNOTREG from the registry lookup) */
     if (hr == (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */) hr = (HRESULT)0x80040111;
