@@ -21448,3 +21448,9 @@ src/crt_o.cpp                         ^test_h40_p1_crt_eh_1440\b
 src/msvcrt_eh32.cpp                   ^test_h40_p1_crt_eh_1440\b
 src/cxx_eh64.cpp                      ^test_h40_p1_crt_eh_1440\b
 tests/test_h40_p1_crt_eh_1440.c       ^test_h40_p1_crt_eh_1440\b
+
+# test_h40_p1_file_dns_proc_1440: Bug Hunt 40 P1 (H40-NFR-07, H40-NFR-08, H40-CORE-02)
+src/file.cpp                          ^test_h40_p1_file_dns_proc_1440\b
+src/ws2_32_dns.cpp                    ^test_h40_p1_file_dns_proc_1440\b
+src/process.cpp                       ^test_h40_p1_file_dns_proc_1440\b
+tests/test_h40_p1_file_dns_proc_1440.c ^test_h40_p1_file_dns_proc_1440\b

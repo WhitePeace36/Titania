@@ -30,6 +30,8 @@
 #include "util/guest_copy.h"
 #include "util/reg_list.h"
 #include "util/win_id.h"
+#include "util/plain_lock.h"
+#include "util/retire_obj.h"
 #include "util/unwind_undo.h"
 #include "proclist.h"
 #include "thread_times.h"
@@ -3328,12 +3330,78 @@ void tt_suspended_peb_restore(void)
 /* as pthread_create, but without start_mask: the thread sets its processors itself (apply_pending), and its creator, often a pinned
  * render or job thread, pays nothing for it (bug: two system calls more, twice the time) */
 static int start_trampoline(pthread_t *th, const pthread_attr_t *a, tt_thread *t) { touch_stack(1); Sud32AllowGuard sud_allow; return next_pthread_create(th, a, thread_trampoline, t); }
+/* Kill an unstarted child thread whose creator failed or unwound during sa!=NULL SD/handle setup.
+ * Safe under tt_nosuspend / at_end=true UnwindUndo (PlainLock + lock-free retire queue only). */
+static void thread_create_sd_kill_locked(tt_object *o)
+{
+    tt_thread *t = o->u.thread.t;
+    bool killed = false;
+    {
+        tt::PlainLock lk(suspend_lock);
+        if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+            uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
+            while (st != START_RUNNING &&
+                   !(killed = __atomic_compare_exchange_n(&t->resume_futex, &st, START_KILLED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) { }
+            if (killed) {
+                tt_apc_drain_free(t);
+                static const struct rusage none = {};
+                tt_thread_end_stamp(t, &none);
+                tt_obj_lock(o);
+                t->exit_code = 0;
+                __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
+                tt_obj_wake_locked(o);
+                tt_obj_unlock(o);
+                tt_look_wake();
+                DWORD ktid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+                if (ktid) {
+                    tt_proclist_thread_remove(ktid);
+                    tt_proclist_thread_ended(ktid, 0);
+                }
+                t->suspended = 0;
+                t->dbg_frozen = 0;
+                tt_futex_wake(&t->resume_futex, 1);
+                if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) susp_release(t);
+            }
+        }
+    }
+    if (killed && __atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL))
+        __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
+}
+static void thread_create_sd_unwind(void *p)
+{
+    if (!p) return;
+    auto *rn = (tt_retire_obj_node *)p;
+    if (rn->obj) thread_create_sd_kill_locked(rn->obj);
+    tt_retire_obj_at_end(rn);
+}
+struct ThreadCreateSdGuard {
+    tt_retire_obj_node *rn = nullptr;
+    tt::UnwindUndo undo;
+    [[gnu::always_inline]] explicit ThreadCreateSdGuard(tt_retire_obj_node *n)
+        : rn(n), undo((void *)nullptr, thread_create_sd_unwind, /*at_end=*/true) {}
+    [[gnu::always_inline]] void arm(tt_object *o)
+    {
+        if (rn) {
+            __atomic_store_n(&rn->obj, o, __ATOMIC_RELEASE);
+            undo.held(rn);
+        }
+    }
+    [[gnu::always_inline]] void disarm_under_nosuspend() { undo.end(); }
+    [[gnu::always_inline]] ~ThreadCreateSdGuard()
+    {
+        undo.end();
+        if (rn) { tt_retire_obj_free(rn); rn = nullptr; }
+    }
+    ThreadCreateSdGuard(const ThreadCreateSdGuard &) = delete;
+    ThreadCreateSdGuard &operator=(const ThreadCreateSdGuard &) = delete;
+};
 /* err: the error goes there, not to the TEB (a native thread: the debug port's, the handle broker's; review 157 L5).
  * sa/inherit/handle_access/hide_dbg/teb_bits: applied atomically before handle publication so no concurrent
  * observer can see a live thread handle with default SD, missing OBJ_INHERIT, or unrestricted rights. */
-HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg,
-                           DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err, const void *sa, bool inherit,
-                           DWORD handle_access, bool hide_dbg, uint16_t teb_bits, void **teb_out)
+static HANDLE thread_create_nt_body(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg,
+                                    DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err, const void *sa, bool inherit,
+                                    DWORD handle_access, bool hide_dbg, uint16_t teb_bits, void **teb_out,
+                                    ThreadCreateSdGuard *sd_guard)
 {
     auto fail = [err, nt_err](DWORD e, NTSTATUS nst = 0) {
         if (nt_err) *nt_err = nst;
@@ -3500,53 +3568,26 @@ HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     }
     if (cur && !inherited) thread_started(t, cur);
     if (!t->suspended) tt_suspended_peb_restore();
+    if (sd_guard) sd_guard->arm(o);
     tt_nosuspend_leave();
     if (sa) {
         /* Attach SD after tid is bound (own_thr_put waits on tt_thread_id) and BEFORE publishing h in the handle table. */
         tt_object_created(o, sa);
         DWORD bound_tid = tid ? tt_thread_id(t) : 0;
+        tt_nosuspend_enter();
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* pin o across publication + internal resume */
         h = tt_handle_alloc_flags_access(o, hflags, handle_access);
         if (!h) {
-            bool killed = false;
-            tt_nosuspend_enter();
-            pthread_mutex_lock(&suspend_lock);
-            if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
-                uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
-                while (st != START_RUNNING &&
-                       !(killed = __atomic_compare_exchange_n(&t->resume_futex, &st, START_KILLED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) { }
-                if (killed) {
-                    tt_apc_drain_free(t);
-                    static const struct rusage none = {};
-                    tt_thread_end_stamp(t, &none);
-                    tt_obj_lock(o);
-                    t->exit_code = 0;
-                    __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
-                    tt_obj_wake_locked(o);
-                    tt_obj_unlock(o);
-                    tt_look_wake();
-                    DWORD ktid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
-                    if (ktid) {
-                        tt_proclist_thread_remove(ktid);
-                        tt_proclist_thread_ended(ktid, 0);
-                    }
-                    t->suspended = 0;
-                    t->dbg_frozen = 0;
-                    tt_futex_wake(&t->resume_futex, 1);
-                    if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) susp_release(t);
-                }
-            }
-            pthread_mutex_unlock(&suspend_lock);
-            if (killed && __atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL))
-                __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
+            thread_create_sd_kill_locked(o);
+            __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* pin (creator's ref still >= 1) */
+            if (sd_guard) sd_guard->disarm_under_nosuspend();
             tt_nosuspend_leave();
-            tt_object_release(o);   /* pin */
             tt_object_release(o);   /* creator's ref */
             return fail(ERROR_NOT_ENOUGH_MEMORY);
         }
         if (hold_for_sd) {
             extern void tt_dr_ran(tt_thread *t);
-            pthread_mutex_lock(&suspend_lock);
+            tt::PlainLock lk(suspend_lock);
             if (t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
                 tt_suspended_peb_restore();
                 t->suspended = 0;
@@ -3555,8 +3596,9 @@ HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
                 __atomic_compare_exchange_n(&t->resume_futex, &st, START_GO, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
                 tt_futex_wake(&t->resume_futex, 1);
             }
-            pthread_mutex_unlock(&suspend_lock);
         }
+        if (sd_guard) sd_guard->disarm_under_nosuspend();
+        tt_nosuspend_leave();
         tt_object_release(o);   /* pin */
         if (tid) *tid = bound_tid;
     } else if (tid) {
@@ -3564,6 +3606,25 @@ HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     }
     if (teb_out) *teb_out = t_teb;
     return h;
+}
+HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg,
+                           DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err, const void *sa, bool inherit,
+                           DWORD handle_access, bool hide_dbg, uint16_t teb_bits, void **teb_out)
+{
+    if (sa) {
+        tt_retire_obj_drain();
+        tt_retire_obj_node *rn = tt_retire_obj_alloc(nullptr);
+        if (!rn) {
+            if (nt_err) *nt_err = 0;
+            if (err) *err = ERROR_NOT_ENOUGH_MEMORY; else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return (HANDLE)NULL;
+        }
+        ThreadCreateSdGuard sd_guard(rn);
+        return thread_create_nt_body(commit_req, reserve_req, zero_bits, start, arg, flags, tid, err, nt_err,
+                                     sa, inherit, handle_access, hide_dbg, teb_bits, teb_out, &sd_guard);
+    }
+    return thread_create_nt_body(commit_req, reserve_req, zero_bits, start, arg, flags, tid, err, nt_err,
+                                 sa, inherit, handle_access, hide_dbg, teb_bits, teb_out, nullptr);
 }
 HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bits, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err, NTSTATUS *nt_err)
 {

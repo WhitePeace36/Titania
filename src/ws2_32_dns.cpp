@@ -8,7 +8,9 @@
 #include "util/idn.h"
 #include "util/rwlock.h"
 #include "util/io_threads.h"
+#include "util/nosuspend.h"
 #include "util/plain_lock.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
@@ -1106,18 +1108,31 @@ static HANDLE async_start(async_req *q)
 {
     /* Prime cached host/computer names on the Windows thread before spawning a TEB-free native pthread. */
     if (q->kind == DB_HOST) { (void)tt_fp::dns_host_name(); (void)tt_fp::computer_name(); }
-    pthread_mutex_lock(&async_lock);
-    do q->handle = ++async_next & 0xFFFFFFFF; while (!q->handle);
-    async_pending.push_back(q);
-    pthread_mutex_unlock(&async_lock);
-    uintptr_t h = q->handle;
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
-    int r = pthread_create(&t, &at, async_worker, q);
-    pthread_attr_destroy(&at);
-    if (r) {
-        { tt::ScopedLock l(async_lock); async_unlist(q); }
-        delete q;
+    uintptr_t h = 0;
+    int r = ENOMEM;
+    {
+        tt::NoSuspend ns;
+        {
+            tt::PlainLock l(async_lock);
+            if (tt::try_vec_grow(async_pending, async_pending.size() + 1)) {
+                do q->handle = ++async_next & 0xFFFFFFFF; while (!q->handle);
+                async_pending.push_back(q);
+                h = q->handle;
+            }
+        }
+        if (h) {
+            r = pthread_create(&t, &at, async_worker, q);
+            if (r) {
+                tt::PlainLock l(async_lock);
+                async_unlist(q);
+            }
+        }
+        pthread_attr_destroy(&at);
+        if (!h || r) delete q;
+    }
+    if (!h || r) {
         set_wsa(WSAENOBUFS);
         return nullptr;
     }
@@ -1506,7 +1521,23 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     if (!cb) tt_overlapped_start(ov);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAEINPROGRESS, __ATOMIC_RELEASE);
     tt::UnwindUndo spawn_undo((void *)nullptr, gai_spawn_unwind, /*at_end=*/true);
-    { tt::ScopedLock l(gai_lock); q->id = gai_next++; gai_pending.push_back(q); spawn_undo.held(q); }
+    bool pushed = false;
+    {
+        tt::ScopedLock l(gai_lock);
+        if (tt::try_vec_grow(gai_pending, gai_pending.size() + 1)) {
+            q->id = gai_next++;
+            gai_pending.push_back(q);
+            spawn_undo.held(q);
+            pushed = true;
+        }
+    }
+    if (!pushed) {
+        tt_poke<true>(&ov->Internal, (ULONG_PTR)WSAENOBUFS);
+        tt_ov_wake_if_needed(ov);
+        delete q;
+        set_wsa(WSAENOBUFS);
+        return WSAENOBUFS;
+    }
     if (cancel) *cancel = (HANDLE)q->id;
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     tt_nosuspend_enter();
@@ -1540,14 +1571,18 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
         return WSAENOBUFS;
     }
     {
+        tt::NoSuspend ns;
         tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
-        tt::ScopedLock lk(q->m);
-        q->worker = std::move(tr);
-        pthread_cond_broadcast(&q->c);
-        spawn_undo.end();
+        tt_object *raw_tr = tr.get();
+        if (raw_tr) tt_handle_close_if(th, raw_tr);
+        {
+            tt::PlainLock lk(q->m);
+            q->worker = std::move(tr);
+            pthread_cond_broadcast(&q->c);
+            spawn_undo.end();
+        }
+        gai_unref(q);
     }
-    gai_unref(q);
-    tt_handle_close(th);
     set_wsa(WSA_IO_PENDING);
     return WSA_IO_PENDING;
 }

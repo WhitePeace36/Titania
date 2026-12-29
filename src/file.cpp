@@ -911,6 +911,7 @@ static NTSTATUS win32_to_file_ntstatus(DWORD err)
     case ERROR_FILE_EXISTS: return (NTSTATUS)0xC0000035;         /* STATUS_OBJECT_NAME_COLLISION */
     case ERROR_INVALID_PARAMETER: return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     case 109 /* ERROR_BROKEN_PIPE */: return (NTSTATUS)0xC000014B; /* STATUS_PIPE_BROKEN */
+    case 112 /* ERROR_DISK_FULL */: return (NTSTATUS)0xC000007F; /* STATUS_DISK_FULL */
     case 123 /* ERROR_INVALID_NAME */: return (NTSTATUS)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
     case 232 /* ERROR_NO_DATA */: return (NTSTATUS)0xC00000B1;   /* STATUS_PIPE_CLOSING */
     case 267 /* ERROR_DIRECTORY */: return (NTSTATUS)0xC0000103; /* STATUS_NOT_A_DIRECTORY */
@@ -2338,7 +2339,7 @@ static void file_ov_submit(tt_object *o, void *ov)
         if (!ov_kept(o)) {
             uint32_t off_hi = 0;
             if (err != ERROR_INVALID_PARAMETER || (tt_peek_u32(&ov->OffsetHigh, &off_hi) && (LONG)off_hi >= 0)) {
-                tt_poke<true>(&ov->Internal, (ULONG_PTR)(DWORD)st);
+                tt_ov_store(ov, (DWORD)st, 0);
                 tt_ov_wake_if_needed(ov);
             }
         }
@@ -2390,7 +2391,7 @@ static BOOL file_read_obj(HANDLE h, tt::Ref o, DWORD ha, void *buf, DWORD n, DWO
         DWORD got = 0;
         int64_t at = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : 0;
         if (ov) tt_overlapped_start(ov);
-        if (!tt_reparse_link_read(o.get(), buf, n, at, ov != nullptr, &got)) { set_file_win_err(ERROR_ACCESS_DENIED); if (nread) *nread = 0; return FALSE; }
+        if (!tt_reparse_link_read(o.get(), buf, n, at, ov != nullptr, &got)) return read_refused(o.get(), nread, ov, ERROR_ACCESS_DENIED, (NTSTATUS)0xC0000022, false);
         if (nread) *nread = got;
         bool eof = got == 0 && n;
         if (ov) tt_overlapped_complete(o.get(), ov, eof ? 0xC0000011 : 0, got, !eof);
@@ -2717,7 +2718,7 @@ static BOOL file_write_obj(HANDLE h, tt::Ref o, DWORD ha, const void *buf, DWORD
         DWORD got = 0;
         int64_t at = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : 0;
         if (ov) tt_overlapped_start(ov);
-        if (!tt_reparse_link_write(o.get(), buf, n, at, ov != nullptr, &got)) { set_file_win_err(ERROR_ACCESS_DENIED); if (written) *written = 0; return FALSE; }
+        if (!tt_reparse_link_write(o.get(), buf, n, at, ov != nullptr, &got)) return read_refused(o.get(), written, ov, ERROR_ACCESS_DENIED, (NTSTATUS)0xC0000022, false);
         if (written) *written = got;
         if (ov) tt_overlapped_complete(o.get(), ov, 0, got, true);
         return TRUE;
@@ -2771,16 +2772,13 @@ static BOOL file_write_obj(HANDLE h, tt::Ref o, DWORD ha, const void *buf, DWORD
     if (r < 0) {
         DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : errno == ECONNRESET ? 109 /* ERROR_BROKEN_PIPE: it has gone during the write */ : errno == EBADF ? ERROR_ACCESS_DENIED /* no write access */ : tt_errno_to_win(errno);
         TT_TRACE("WriteFile(%p, %u) failed: %s\n", h, n, strerror(errno));
-        set_file_win_err(e);
-        if (written) *written = 0;
-        return FALSE;
+        return read_refused(o.get(), written, ov, e, win32_to_file_ntstatus(e), false);
     }
     file_restore_frozen_times(o.get(), true);
     if (__builtin_expect(__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE) != 0, 0) && r > 0) {
         if (int se = file_dyn_wt_sync(o.get(), fd)) {
-            set_file_win_err(tt_errno_to_win(se));
-            if (written) *written = 0;
-            return FALSE;
+            DWORD e = tt_errno_to_win(se);
+            return read_refused(o.get(), written, ov, e, win32_to_file_ntstatus(e), false);
         }
     }
     if (written) *written = (DWORD)r;
@@ -3077,8 +3075,7 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
         else do k = write ? pwritev(fd, part, c, at + r) : preadv(fd, part, c, at + r); while (k < 0 && errno == EINTR);
         if (k < 0) {
             DWORD e = errno == EBADF ? ERROR_ACCESS_DENIED : tt_errno_to_win(errno);
-            if (!write) return read_refused(o.get(), nullptr, ov, e, win32_to_file_ntstatus(e), false);
-            tt_set_last_error(e); return FALSE;
+            return read_refused(o.get(), nullptr, ov, e, win32_to_file_ntstatus(e), false);
         }
         if (!k) break;   /* the end of the file (a write: no space) */
         r += k;
@@ -3086,10 +3083,14 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
         while (done_iov < pages && left >= iov[done_iov].iov_len) { left -= iov[done_iov].iov_len; done_iov++; }
         skip = left;
     }
-    if (write && (DWORD)r < n) { tt_set_last_error(112 /* ERROR_DISK_FULL */); return FALSE; }
+    if (write && (DWORD)r < n)
+        return read_refused(o.get(), nullptr, ov, 112 /* ERROR_DISK_FULL */, (NTSTATUS)0xC000007F /* STATUS_DISK_FULL */, false);
     file_restore_frozen_times(o.get(), write);
     if (write && __builtin_expect(__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE) != 0, 0) && r > 0) {
-        if (int se = file_dyn_wt_sync(o.get(), fd)) { tt_set_last_error(tt_errno_to_win(se)); return FALSE; }
+        if (int se = file_dyn_wt_sync(o.get(), fd)) {
+            DWORD e = tt_errno_to_win(se);
+            return read_refused(o.get(), nullptr, ov, e, win32_to_file_ntstatus(e), false);
+        }
     }
     bool eof = !write && !r && n;
     tt_overlapped_complete(o.get(), ov, eof ? 0xC0000011 /* STATUS_END_OF_FILE */ : 0, (DWORD)r, false);   /* (an overlapped handle: pending) */
