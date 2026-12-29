@@ -19,6 +19,8 @@ extern void tt_rt_throw(int what, const char *msg);   /* src/msvcrt_cxx.cpp */
 #include <stdlib.h>
 #include <string.h>
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/measured_copy.h"
 #include "util/unwind_undo.h"
 
@@ -1507,15 +1509,27 @@ static void ep_free_unconstructed(void *p)
     if (o->obj_copy) tt_heap_free(o->obj_copy);
     delete o;
 }
+#ifdef __x86_64__
+static void ep_copy_obj(void *dst, const void *src, size_t sz, void *copy_addr, bool copy_vb)
+{
+    if (copy_addr && tt_code_callable(copy_addr)) {
+        tt::AppCall app;
+        if (copy_vb) ((void (WINAPI *)(void *, const void *, int))copy_addr)(dst, src, 1);
+        else ((void (WINAPI *)(void *, const void *))copy_addr)(dst, src);
+    } else {
+        memcpy(dst, src, sz);
+    }
+}
+#endif
 static void ep_release(ExcPtrObj *o)
 {
     if (!o) return;
     if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0) {
         if (o->obj_copy) {
 #ifdef __x86_64__
-            if (o->dtor_addr) {
+            if (o->dtor_addr && tt_code_callable(o->dtor_addr)) {
                 tt::UnwindUndo undo(o, ep_free_unconstructed);
-                ((void (WINAPI *)(void *))o->dtor_addr)(o->obj_copy);
+                { tt::AppCall app; ((void (WINAPI *)(void *))o->dtor_addr)(o->obj_copy); }
                 undo.end();
             }
 #endif
@@ -1588,8 +1602,11 @@ static CDECL void tt___ExceptionPtrCurrentException(void *dst)
 static CDECL void tt___ExceptionPtrCopyException(void *dst, const void *obj, const void *ti)
 {
     if (!dst || !tt_mem_writable(dst, sizeof(ExcPtrSlot))) return;
-    ExcPtrSlot old_s{};
-    memcpy(&old_s, dst, sizeof old_s);
+    auto publish = [&](const ExcPtrSlot &ns, ExcPtrSlot *old_out) -> bool {
+        if (!tt_mem_writable(dst, sizeof ns)) return false;
+        if (!tt_peek_copy(old_out, dst, sizeof *old_out)) return false;
+        return tt_probe_poke_copy(dst, &ns, sizeof ns);
+    };
     auto *o = new (std::nothrow) ExcPtrObj();
     if (o) {
         tt::UnwindUndo undo(o, ep_free_unconstructed);
@@ -1607,9 +1624,9 @@ static CDECL void tt___ExceptionPtrCopyException(void *dst, const void *obj, con
         struct ep_ti_t { DWORD attr, dtor, fwd, cta; };
         struct ep_cta_t { DWORD count; DWORD info[1]; };
         struct ep_ct_t { DWORD prop, ptype; int mdisp, pdisp, vdisp, size; DWORD copy; };
-        if (obj && ti && tt_mem_readable(ti, sizeof(ep_ti_t))) {
-            ep_ti_t tinfo{};
-            memcpy(&tinfo, ti, sizeof tinfo);
+        bool copy_failed = false;
+        ep_ti_t tinfo{};
+        if (obj && ti && tt_peek_copy(&tinfo, ti, sizeof tinfo)) {
             auto resolve = [&](DWORD v) -> const void * {
                 if (!v) return nullptr;
 #ifdef __x86_64__
@@ -1619,49 +1636,63 @@ static CDECL void tt___ExceptionPtrCopyException(void *dst, const void *obj, con
 #endif
             };
             const void *cta_p = resolve(tinfo.cta);
-            if (cta_p && tt_mem_readable(cta_p, sizeof(ep_cta_t))) {
-                ep_cta_t cta{};
-                memcpy(&cta, cta_p, sizeof cta);
-                if (cta.count > 0) {
-                    const void *ct_p = resolve(cta.info[0]);
-                    if (ct_p && tt_mem_readable(ct_p, sizeof(ep_ct_t))) {
-                        ep_ct_t ct{};
-                        memcpy(&ct, ct_p, sizeof ct);
-                        if (ct.size > 0 && ct.size <= 65536 && tt_mem_readable(obj, (size_t)ct.size)) {
-                            o->obj_copy = tt_heap_alloc((size_t)ct.size, true);
-                            if (o->obj_copy) {
-                                o->obj_size = (size_t)ct.size;
-                                o->dtor_addr = (void *)resolve(tinfo.dtor);
+            ep_cta_t cta{};
+            if (cta_p && tt_peek_copy(&cta, cta_p, sizeof cta) && cta.count > 0) {
+                const void *ct_p = resolve(cta.info[0]);
+                ep_ct_t ct{};
+                if (ct_p && tt_peek_copy(&ct, ct_p, sizeof ct) && ct.size > 0) {
+                    const size_t sz = (size_t)ct.size;
+                    if (!tt_mem_readable(obj, sz)) {
+                        copy_failed = true;
+                    } else {
+                        o->obj_copy = tt_heap_alloc(sz, true);
+                        if (!o->obj_copy) {
+                            copy_failed = true;
+                        } else {
+                            o->obj_size = sz;
+                            const void *dtor_p = resolve(tinfo.dtor);
+                            o->dtor_addr = (dtor_p && tt_code_callable(dtor_p)) ? (void *)dtor_p : nullptr;
 #ifdef __x86_64__
-                                const void *copy_p = (!(ct.prop & 1u)) ? resolve(ct.copy) : nullptr;
-                                if (copy_p) {
-                                    o->copy_addr = (void *)copy_p;
-                                    o->copy_vb = (ct.prop & 4u) != 0;
-                                    if (o->copy_vb) ((void (WINAPI *)(void *, const void *, int))copy_p)(o->obj_copy, obj, 1);
-                                    else ((void (WINAPI *)(void *, const void *))copy_p)(o->obj_copy, obj);
-                                } else {
-                                    memcpy(o->obj_copy, obj, o->obj_size);
-                                }
-#else
-                                memcpy(o->obj_copy, obj, o->obj_size);
-#endif
+                            const void *copy_p = (!(ct.prop & 1u)) ? resolve(ct.copy) : nullptr;
+                            if (copy_p && tt_code_callable(copy_p)) {
+                                o->copy_addr = (void *)copy_p;
+                                o->copy_vb = (ct.prop & 4u) != 0;
+                                tt::AppCall app;
+                                if (o->copy_vb) ((void (WINAPI *)(void *, const void *, int))copy_p)(o->obj_copy, obj, 1);
+                                else ((void (WINAPI *)(void *, const void *))copy_p)(o->obj_copy, obj);
+                            } else if (!tt_peek_copy(o->obj_copy, obj, o->obj_size)) {
+                                copy_failed = true;
                             }
+#else
+                            if (!tt_peek_copy(o->obj_copy, obj, o->obj_size)) copy_failed = true;
+#endif
                         }
                     }
                 }
             }
         }
-        o->params[0] = 0x19930520u;
-        o->params[1] = (ULONG_PTR)(o->obj_copy ? o->obj_copy : obj);
-        o->params[2] = (ULONG_PTR)ti;
-        ExcPtrSlot ns{ o, o };
-        memcpy(dst, &ns, sizeof ns);
-        undo.end();
+        if (copy_failed) {
+            undo.end();
+            ep_free_unconstructed(o);
+            ExcPtrSlot old_s{}, ns{ nullptr, nullptr };
+            if (publish(ns, &old_s)) ep_release(old_s.ptr);
+        } else {
+            o->params[0] = 0x19930520u;
+            o->params[1] = (ULONG_PTR)(o->obj_copy ? o->obj_copy : obj);
+            o->params[2] = (ULONG_PTR)ti;
+            ExcPtrSlot old_s{}, ns{ o, o };
+            bool ok = publish(ns, &old_s);
+            undo.end();
+            if (!ok) {
+                ep_release(o);
+                return;
+            }
+            ep_release(old_s.ptr);
+        }
     } else {
-        ExcPtrSlot ns{ nullptr, nullptr };
-        memcpy(dst, &ns, sizeof ns);
+        ExcPtrSlot old_s{}, ns{ nullptr, nullptr };
+        if (publish(ns, &old_s)) ep_release(old_s.ptr);
     }
-    ep_release(old_s.ptr);
 }
 static void __attribute__((noinline, noclone)) ep_probe_stack(size_t need)
 {
@@ -1687,12 +1718,7 @@ ep_rethrow_large_stack(ExcPtrObj *obj, void (WINAPI *re)(DWORD, DWORD, DWORD, co
         memcpy(params, obj->params, sizeof params);
         memset(dst, 0, sz);
 #ifdef __x86_64__
-        if (obj->copy_addr) {
-            if (obj->copy_vb) ((void (WINAPI *)(void *, const void *, int))obj->copy_addr)(dst, obj->obj_copy, 1);
-            else ((void (WINAPI *)(void *, const void *))obj->copy_addr)(dst, obj->obj_copy);
-        } else {
-            memcpy(dst, obj->obj_copy, sz);
-        }
+        ep_copy_obj(dst, obj->obj_copy, sz, obj->copy_addr, obj->copy_vb);
 #else
         memcpy(dst, obj->obj_copy, sz);
 #endif
@@ -1740,12 +1766,7 @@ static CDECL void __attribute__((noreturn)) tt___ExceptionPtrRethrow(const void 
                 if (s.ptr->obj_size <= sizeof rethrow_buf) {
                     memset(rethrow_buf, 0, s.ptr->obj_size);
 #ifdef __x86_64__
-                    if (s.ptr->copy_addr) {
-                        if (s.ptr->copy_vb) ((void (WINAPI *)(void *, const void *, int))s.ptr->copy_addr)(rethrow_buf, s.ptr->obj_copy, 1);
-                        else ((void (WINAPI *)(void *, const void *))s.ptr->copy_addr)(rethrow_buf, s.ptr->obj_copy);
-                    } else {
-                        memcpy(rethrow_buf, s.ptr->obj_copy, s.ptr->obj_size);
-                    }
+                    ep_copy_obj(rethrow_buf, s.ptr->obj_copy, s.ptr->obj_size, s.ptr->copy_addr, s.ptr->copy_vb);
 #else
                     memcpy(rethrow_buf, s.ptr->obj_copy, s.ptr->obj_size);
 #endif

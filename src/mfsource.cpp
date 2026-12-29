@@ -1216,10 +1216,10 @@ public:
     HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newpos) override
     {
         if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) return STG_E_INVALIDPOINTER_;
+        tt::CallRefs refs;
         AddRef();
-        HRESULT hr = seek(move, origin, newpos);
-        Release();
-        return hr;
+        refs.hold(this);
+        return seek(move, origin, newpos);
     }
     /* Windows 11: the length first (a closed byte stream fails before anything is checked), then E_INVALIDARG for
      * an unknown origin, a position before the start or past the end from STREAM_SEEK_END */
@@ -1240,7 +1240,7 @@ public:
         QWORD pos = base + (QWORD)move;
         { tt::AppCall app; hr = bs_->SetCurrentPosition(pos); }
         if (hr < 0) return hr;
-        if (newpos && !tt_probe_poke_copy(newpos, &pos, sizeof(*newpos))) return STG_E_INVALIDPOINTER_;
+        if (newpos && (!tt_mem_writable(newpos, sizeof(*newpos)) || !tt_probe_poke_copy(newpos, &pos, sizeof(*newpos)))) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     HRESULT WINAPI SetSize(uint64_t size) override { tt::AppCall app; return bs_->SetLength(size); }
@@ -1308,20 +1308,21 @@ public:
         if (!st || !tt_mem_writable(st, sizeof *st)) return STG_E_INVALIDPOINTER_;
         DWORD caps = 0;
         QWORD len = 0;
-        AddRef();
         HRESULT hr;
         {
+            tt::CallRefs refs;
+            AddRef();
+            refs.hold(this);
             tt::AppCall app;
             hr = bs_->GetCapabilities(&caps);
             if (hr >= 0) hr = bs_->GetLength(&len);
         }
-        Release();
         if (hr < 0) return hr;
         STATSTG_ loc{};
         loc.type = 2 /* STGTY_STREAM */;
         loc.cbSize = len;
         loc.grfMode = (caps & 2 /* MFBYTESTREAM_IS_WRITABLE */) ? ((caps & 1) ? 2 /* STGM_READWRITE */ : 1 /* STGM_WRITE */) : 0 /* STGM_READ */;
-        return tt_poke_copy(st, &loc, sizeof loc) ? S_OK : STG_E_INVALIDPOINTER_;
+        return (tt_mem_writable(st, sizeof loc) && tt_probe_poke_copy(st, &loc, sizeof loc)) ? S_OK : STG_E_INVALIDPOINTER_;
     }
     HRESULT WINAPI Clone(IStream_ **out) override
     {
@@ -1873,6 +1874,32 @@ static void inspect_pcm_wav_hdr(const std::vector<uint8_t> &buf, bool &bad_pcm, 
     }
 }
 
+/* Suspend- and terminate-safe lock for short pure-host critical sections on an unregistered recursive mutex. */
+struct SafeHostLock {
+    pthread_mutex_t *m;
+    tt::CallEntry entry;
+    __attribute__((always_inline)) explicit SafeHostLock(pthread_mutex_t *x) : m(x), entry([](void *v) { tt::unlock_held((pthread_mutex_t *)v); })
+    {
+        tt_nosuspend_enter();
+        int r = tt_mutex_trylock_plain(x);
+        if (r == EBUSY) r = tt_mutex_lock_blocked(x);
+        if (r && r != EOWNERDEAD) { tt_nosuspend_leave(); m = nullptr; return; }
+        entry.held(x);
+        entry.mark();
+    }
+    ~SafeHostLock()
+    {
+        if (m) {
+            tt_mutex_unlock_plain(m);
+            entry.pop();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend_leave();
+        }
+    }
+    SafeHostLock(const SafeHostLock &) = delete;
+    SafeHostLock &operator=(const SafeHostLock &) = delete;
+};
+
 class MediaSource final : public EventGen<MediaSource, IOrigin> {
 public:
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -2232,7 +2259,7 @@ public:
         *attributes = nullptr;
         ComRef<IMFAttributes_> snap;
         {
-            tt::ScopedLock l(lock_);
+            SafeHostLock l(&lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
             snap = src_attrs_;
         }
@@ -2243,7 +2270,7 @@ public:
             ComRef<IMFAttributes_> made;
             if (!ComRef<IMFAttributes_>::adopt(raw, made)) return E_OUTOFMEMORY;
             {
-                tt::ScopedLock l(lock_);
+                SafeHostLock l(&lock_);
                 if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
                 if (!src_attrs_) src_attrs_.swap(made);
                 snap = src_attrs_;
@@ -2258,7 +2285,7 @@ public:
         *attributes = nullptr;
         IMFStreamDescriptor_ *sd = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            SafeHostLock l(&lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
             SourceStream *s = by_id(streamid);
             if (!s || !s->sd) return MF_E_INVALIDSTREAMNUMBER;
@@ -2280,7 +2307,7 @@ public:
         }
         tt::IUnknown *old = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            SafeHostLock l(&lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
             old = d3d_mgr_;
             d3d_mgr_ = manager;
@@ -2317,7 +2344,7 @@ public:
         ComRef<IMFByteStream_> drop_bs;
         ComRef<IMFByteStream_> drop_io_bs;
         {
-            tt::CallLock l(&lock_);
+            SafeHostLock l(&lock_);
             if (!pending_close_ || !io_tids_.empty()) return;
             pending_close_ = false;
             drop_fmt = fmt_; fmt_ = nullptr;
@@ -2377,11 +2404,12 @@ public:
             if (pos_snap.vt == VT_I8) { has_pos = true; start = pos_snap.hVal; }
         }
         {
-            tt::ScopedLock l(lock_);
+            SafeHostLock l(&lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
         }
         if (!tt_probe_com_iface(pd, 35, true)) return E_INVALIDARG;
         HRESULT start_hr = S_OK;
+        bool do_kick = false;
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMFMediaSource_ *>(this));
@@ -2431,10 +2459,11 @@ public:
                     event(seeked ? MESourceSeeked : MESourceStarted, S_OK, &v);
                     for (auto *s : streams_) if (s->active) s->event(seeked ? MEStreamSeeked : MEStreamStarted, S_OK, &v);
                 }
-                kick();
+                do_kick = claim_worker_locked();
             }
         }
         drain_pending_close();
+        if (do_kick) tt_mf_queue_work(worker, this);
         return start_hr;
     }
     /* (sample tokens and event callbacks are the program's: they can raise under lock_) */
@@ -2491,10 +2520,12 @@ public:
     }
 
     /* ---- sample delivery (a work queue item while there are requests) ---- */
-    void kick()
+    /* under lock_: claims the worker slot unless one runs; caller calls tt_mf_queue_work off lock_ */
+    bool claim_worker_locked()
     {
-        if (worker_ || state_ != STARTED) return;
-        for (auto *s : streams_) if (s->active && !s->requests.empty()) { worker_ = true; ref(); tt_mf_queue_work(worker, this); return; }
+        if (worker_ || state_ != STARTED) return false;
+        for (auto *s : streams_) if (s->active && !s->requests.empty()) { worker_ = true; ref(); return true; }
+        return false;
     }
     void demux()
     {
@@ -2706,7 +2737,7 @@ public:
         bool t = false;
         float r = 0.0f;
         {
-            tt::ScopedLock l(s->lock_);
+            SafeHostLock l(&s->lock_);
             if (s->state_ == MediaSource::SHUTDOWN) return MF_E_SHUTDOWN;
             t = s->thin_;
             r = s->rate_;
@@ -2776,7 +2807,7 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!psvc || !piid || !tt_mem_readable(psvc, sizeof(GUID)) || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         {
-            tt::ScopedLock l(s->lock_);
+            SafeHostLock l(&s->lock_);
             if (s->state_ == MediaSource::SHUTDOWN) return MF_E_SHUTDOWN;
         }
         if (*psvc == MF_RATE_CONTROL_SERVICE) {
@@ -2814,7 +2845,7 @@ HRESULT WINAPI MediaSource::QueryInterface(const GUID &iid, void **out)
         *piid == tt_mf_ifaces::IID_IMFMetadataProvider) {
         tt_mf_ifaces::SourceExtState *ext = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            SafeHostLock l(&lock_);
             if (!ext_) ext_ = tt_mf_ifaces::new_source_ext_state(this, this);
             ext = ext_;
         }
@@ -2835,17 +2866,19 @@ HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
         refs.hold(token, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     }
     HRESULT hr = S_OK;
+    bool do_kick = false;
     {
-        tt::ScopedLock l(src->lock_);
+        SafeHostLock l(&src->lock_);
         if (src->state_ == MediaSource::SHUTDOWN) hr = MF_E_SHUTDOWN;
         else if (!active || src->state_ == MediaSource::STOPPED) hr = MF_E_MEDIA_SOURCE_WRONGSTATE;
         else if (eos) hr = MF_E_END_OF_STREAM;
         else {
             requests.push_back({ token, src->thin_ });
             if (token) refs.give(token);
-            src->kick();
+            do_kick = src->claim_worker_locked();
         }
     }
+    if (do_kick) tt_mf_queue_work(MediaSource::worker, src);
     return hr;
 }
 }   /* namespace */
@@ -2878,7 +2911,7 @@ bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs)
     std::string snap_url;
     bool ok = false;
     {
-        tt::ScopedLock l(src->lock_);
+        SafeHostLock l(&src->lock_);
         if (src->state_ != MediaSource::SHUTDOWN) {
             ok = true;
             if (src->bytes_) snap_bs = src->bytes_;

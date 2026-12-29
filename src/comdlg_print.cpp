@@ -14,6 +14,7 @@
 #include "controls_ref.h"
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -500,30 +501,40 @@ struct print_state : tt::ctl_base {
     void *hook_lparam = nullptr;
     void *callback = nullptr;                     /* IPrintDialogCallback* (AddRef'd by print_dlg_ex) */
 };
+template <typename Fn>
+bool peek_com_slot(void *obj, size_t slot, Fn *fn_out)
+{
+    void *vt = nullptr, *fn = nullptr;
+    if (!obj || !tt_peek_ptr(obj, &vt) || !vt ||
+        !tt_peek_ptr((const uint8_t *)vt + slot * sizeof(void *), &fn) || !tt_code_callable(fn))
+        return false;
+    *fn_out = (Fn)fn;
+    return true;
+}
 void call_print_cb_initdone(void *cb)
 {
-    if (!cb || !tt_probe_com_slots(cb, { 3 }, true)) return;
     typedef HRESULT (WINAPI *fn_t)(void *);
-    void **vt = *(void ***)cb;
+    fn_t fn = nullptr;
+    if (!cb || !tt_probe_com_slots(cb, { 3 }, true) || !peek_com_slot(cb, 3, &fn)) return;
     tt::AppCall app;
-    ((fn_t)vt[3])(cb);
+    fn(cb);
 }
 void call_print_cb_selchange(void *cb)
 {
-    if (!cb || !tt_probe_com_slots(cb, { 4 }, true)) return;
     typedef HRESULT (WINAPI *fn_t)(void *);
-    void **vt = *(void ***)cb;
+    fn_t fn = nullptr;
+    if (!cb || !tt_probe_com_slots(cb, { 4 }, true) || !peek_com_slot(cb, 4, &fn)) return;
     tt::AppCall app;
-    ((fn_t)vt[4])(cb);
+    fn(cb);
 }
 bool call_print_cb_handlemsg(void *cb, HWND d, UINT msg, WPARAM wp, LPARAM lp, LRESULT *res)
 {
-    if (!cb || !tt_probe_com_slots(cb, { 5 }, true)) return false;
     typedef HRESULT (WINAPI *fn_t)(void *, HWND, UINT, WPARAM, LPARAM, LRESULT *);
-    void **vt = *(void ***)cb;
+    fn_t fn = nullptr;
+    if (!cb || !tt_probe_com_slots(cb, { 5 }, true) || !peek_com_slot(cb, 5, &fn)) return false;
     LRESULT r = 0;
     HRESULT hr = S_FALSE;
-    { tt::AppCall app; hr = ((fn_t)vt[5])(cb, d, msg, wp, lp, &r); }
+    { tt::AppCall app; hr = fn(cb, d, msg, wp, lp, &r); }
     if (res) *res = r;
     return hr == S_OK;
 }
@@ -983,27 +994,41 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     tt_comdlg_set_error(0);
     /* Win11 26100: NULL faults reading lStructSize; a wrong size is E_INVALIDARG with CDERR_STRUCTSIZE */
     if (!pd) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return E_INVALIDARG_; }
-    if (!tt_mem_readable(pd, sizeof(DWORD))) return E_INVALIDARG_;
-    if (pd->lStructSize != sizeof(PRINTDLGEX_)) { tt_comdlg_set_error(CDERR_STRUCTSIZE); return E_INVALIDARG_; }
+    DWORD sz = 0;
+    if (!tt_peek_copy(&sz, pd, sizeof(DWORD))) return E_INVALIDARG_;
+    if (sz != sizeof(PRINTDLGEX_)) { tt_comdlg_set_error(CDERR_STRUCTSIZE); return E_INVALIDARG_; }
     if (!tt_mem_writable(pd, sizeof(PRINTDLGEX_))) return E_INVALIDARG_;
-    DWORD f = pd->Flags;
+    PRINTDLGEX_ snap{};
+    if (!tt_peek_copy(&snap, pd, sizeof(snap))) return E_INVALIDARG_;
+    DWORD f = snap.Flags;
     UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
     UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
+    UI("gdi32", DeleteDC, BOOL (WINAPI *)(HDC));
     auto owner_valid = [&](HWND h) { return IsWindow_(h) || (GetDesktopWindow_ && h == GetDesktopWindow_()); };
     if (f & PD_RETURNDEFAULT) {
-        if (pd->hDevMode || pd->hDevNames) { tt_comdlg_set_error(PDERR_RETDEFFAILURE); return E_INVALIDARG_; }
-        if (!pd->hwndOwner || !owner_valid(pd->hwndOwner)) return E_HANDLE_;
+        if (snap.hDevMode || snap.hDevNames) { tt_comdlg_set_error(PDERR_RETDEFFAILURE); return E_INVALIDARG_; }
+        if (!snap.hwndOwner || !owner_valid(snap.hwndOwner)) return E_HANDLE_;
         choice c;
         if (!choice_from_handles(&c, nullptr, nullptr, wide)) return E_INVALIDARG_;
-        if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) return E_OUTOFMEMORY_;
-        if (f & (PD_RETURNDC | PD_RETURNIC)) pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
+        HANDLE new_dm = nullptr, new_dn = nullptr;
+        if (!choice_to_handles(c, &new_dm, &new_dn)) return E_OUTOFMEMORY_;
+        HDC new_dc = (f & (PD_RETURNDC | PD_RETURNIC)) ? choice_dc(c, !(f & PD_RETURNDC)) : nullptr;
+        PRINTDLGEX_ out = snap;
+        out.hDevMode = new_dm;
+        out.hDevNames = new_dn;
+        if (f & (PD_RETURNDC | PD_RETURNIC)) out.hDC = new_dc;
+        if (!tt_mem_writable(pd, sizeof(out)) || !tt_probe_poke_copy(pd, &out, sizeof(out))) {
+            if (new_dc && DeleteDC_) DeleteDC_(new_dc);
+            gfree(new_dm); gfree(new_dn);
+            return E_INVALIDARG_;
+        }
         return S_OK;
     }
-    if (!pd->hwndOwner || !owner_valid(pd->hwndOwner)) return E_HANDLE_;
-    if (pd->nStartPage != 0xFFFFFFFFu /* START_PAGE_GENERAL */ && pd->nStartPage >= pd->nPropertyPages) return E_INVALIDARG_;
-    DWORD n_ranges = pd->nPageRanges;
-    DWORD max_ranges = pd->nMaxPageRanges;
-    PRINTPAGERANGE_ *ranges_ptr = pd->lpPageRanges;
+    if (!snap.hwndOwner || !owner_valid(snap.hwndOwner)) return E_HANDLE_;
+    if (snap.nStartPage != 0xFFFFFFFFu /* START_PAGE_GENERAL */ && snap.nStartPage >= snap.nPropertyPages) return E_INVALIDARG_;
+    DWORD n_ranges = snap.nPageRanges;
+    DWORD max_ranges = snap.nMaxPageRanges;
+    PRINTPAGERANGE_ *ranges_ptr = snap.lpPageRanges;
     if (!(f & PD_NOPAGENUMS)) {
         if (n_ranges > max_ranges || !max_ranges || !ranges_ptr)
             return E_INVALIDARG_;
@@ -1012,26 +1037,23 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     }
     tt::CallRefs cb_refs;
     void *cb_iface = nullptr;
-    if (pd->lpCallback && tt_probe_com_slots(pd->lpCallback, { 0 }, true)) {
-        static const GUID IID_IPrintDialogCallback_ = { 0x5852A2C3, 0x6530, 0x11D1, { 0xB6,0xA3,0x00,0x00,0xF8,0x75,0x7B,0xF9 } };
+    if (snap.lpCallback && tt_probe_com_slots(snap.lpCallback, { 0 }, true)) {
         typedef HRESULT (WINAPI *qi_t)(void *, const GUID *, void **);
-        void **vt = *(void ***)pd->lpCallback;
-        HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = ((qi_t)vt[0])(pd->lpCallback, &IID_IPrintDialogCallback_, &cb_iface); }
-        if (qhr == S_OK && cb_iface) {
-            cb_refs.hold(cb_iface, [](void *p) {
-                if (tt_probe_com_slots(p, { 2 }, false)) {
-                    typedef ULONG (WINAPI *rel_t)(void *);
-                    tt::AppCall app;
-                    ((rel_t)(*(void ***)p)[2])(p);
-                }
-            });
-        } else {
-            cb_iface = nullptr;
+        qi_t qi_fn = nullptr;
+        if (peek_com_slot(snap.lpCallback, 0, &qi_fn)) {
+            GUID iid_cb = { 0x5852A2C3, 0x6530, 0x11D1, { 0xB6,0xA3,0x00,0x00,0xF8,0x75,0x7B,0xF9 } };
+            __asm__ volatile("" : "+m"(iid_cb));
+            HRESULT qhr = E_NOINTERFACE;
+            { tt::AppCall app; qhr = qi_fn(snap.lpCallback, &iid_cb, &cb_iface); }
+            if (qhr == S_OK && cb_iface) {
+                cb_refs.hold(cb_iface, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            } else {
+                cb_iface = nullptr;
+            }
         }
     }
     HANDLE unlock_tmpl = nullptr;
-    const void *custom_tmpl = load_custom_template(pd->hInstance, pd->lpPrintTemplateName, (HANDLE)pd->hInstance,
+    const void *custom_tmpl = load_custom_template(snap.hInstance, snap.lpPrintTemplateName, (HANDLE)snap.hInstance,
                                                    (f & PD_ENABLEPRINTTEMPLATE) != 0,
                                                    (f & PD_ENABLEPRINTTEMPLATEHANDLE) != 0, wide, &unlock_tmpl);
     tt::UnwindUndo tmpl_undo(unlock_tmpl, [](void *p) { if (p) gunlock((HANDLE)p); });
@@ -1040,9 +1062,9 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     if (!s) return E_OUTOFMEMORY_;
     tt::UnwindUndo s_undo(s, ctl_drop_user<print_state>);
     UserPin<print_state> own{ s, &s_undo };
-    if (!choice_from_handles(&s->c, pd->hDevMode, pd->hDevNames, wide)) return E_INVALIDARG_;
+    if (!choice_from_handles(&s->c, snap.hDevMode, snap.hDevNames, wide)) return E_INVALIDARG_;
     s->flags = f; s->ex = true; s->callback = cb_iface; s->hook_lparam = pd;
-    s->min_page = pd->nMinPage; s->max_page = pd->nMaxPage < pd->nMinPage ? pd->nMinPage : pd->nMaxPage;
+    s->min_page = snap.nMinPage; s->max_page = snap.nMaxPage < snap.nMinPage ? snap.nMinPage : snap.nMaxPage;
     s->max_ranges = max_ranges;
     if (!(f & PD_NOPAGENUMS) && n_ranges) {
         size_t rbytes = 0;
@@ -1052,13 +1074,18 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
         if (!tt_peek_copy(s->ranges.data(), ranges_ptr, rbytes))
             return E_INVALIDARG_;
     }
-    s->copies = pd->hDevMode && s->c.dm.dmCopies > 0 ? s->c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
-    s->collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && s->c.dm.dmCollate == 1);
-    INT_PTR r = custom_tmpl ? run_dialog_raw(pd->hwndOwner, custom_tmpl, print_proc, s, wide)
-                            : run_dialog_owned(pd->hwndOwner, print_template(true), print_proc, s, wide);
+    s->copies = snap.hDevMode && s->c.dm.dmCopies > 0 ? s->c.dm.dmCopies : snap.nCopies ? snap.nCopies : 1;
+    s->collate = (f & PD_COLLATE) || (snap.hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && s->c.dm.dmCollate == 1);
+    INT_PTR r = custom_tmpl ? run_dialog_raw(snap.hwndOwner, custom_tmpl, print_proc, s, wide)
+                            : run_dialog_owned(snap.hwndOwner, print_template(true), print_proc, s, wide);
     s->callback = nullptr;
     if (!tt_mem_writable(pd, sizeof(PRINTDLGEX_))) return E_INVALIDARG_;
-    if (r != IDOK_) { pd->dwResultAction = 0 /* PD_RESULT_CANCEL */; return S_OK; }
+    if (r != IDOK_) {
+        DWORD act = 0 /* PD_RESULT_CANCEL */;
+        return tt_probe_poke_copy(&pd->dwResultAction, &act, sizeof(act)) ? S_OK : E_INVALIDARG_;
+    }
+    PRINTDLGEX_ cur{};
+    if (!tt_peek_copy(&cur, pd, sizeof(cur))) return E_INVALIDARG_;
     DWORD new_flags = s->flags;
     DWORD new_copies;
     if (f & PD_USEDEVMODECOPIESANDCOLLATE) {
@@ -1072,20 +1099,28 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     }
     HANDLE new_dm = nullptr, new_dn = nullptr;
     if (!choice_to_handles(s->c, &new_dm, &new_dn)) return E_OUTOFMEMORY_;
-    HANDLE old_dm = pd->hDevMode, old_dn = pd->hDevNames;
-    pd->Flags = new_flags;
-    if ((s->flags & PD_PAGENUMS) && !(f & PD_NOPAGENUMS) && pd->lpPageRanges &&
-        tt_probe_write_array(pd->lpPageRanges, s->ranges.size(), sizeof(PRINTPAGERANGE_))) {
-        pd->nPageRanges = (DWORD)s->ranges.size();
-        for (size_t i = 0; i < s->ranges.size(); i++) pd->lpPageRanges[i] = s->ranges[i];
+    HANDLE old_dm = cur.hDevMode, old_dn = cur.hDevNames;
+    cur.Flags = new_flags;
+    if ((s->flags & PD_PAGENUMS) && !(f & PD_NOPAGENUMS) && cur.lpPageRanges) {
+        size_t wr_bytes = 0;
+        if (tt::checked_mul(s->ranges.size(), sizeof(PRINTPAGERANGE_), &wr_bytes) &&
+            (!wr_bytes || (tt_mem_writable(cur.lpPageRanges, wr_bytes) && tt_probe_poke_copy(cur.lpPageRanges, s->ranges.data(), wr_bytes)))) {
+            cur.nPageRanges = (DWORD)s->ranges.size();
+        }
     }
-    pd->nCopies = new_copies;
-    pd->hDevMode = new_dm;
-    pd->hDevNames = new_dn;
+    cur.nCopies = new_copies;
+    cur.hDevMode = new_dm;
+    cur.hDevNames = new_dn;
+    HDC new_dc = (f & (PD_RETURNDC | PD_RETURNIC)) ? choice_dc(s->c, !(f & PD_RETURNDC)) : nullptr;
+    if (f & (PD_RETURNDC | PD_RETURNIC)) cur.hDC = new_dc;
+    cur.dwResultAction = 1 /* PD_RESULT_PRINT */;
+    if (!tt_mem_writable(pd, sizeof(cur)) || !tt_probe_poke_copy(pd, &cur, sizeof(cur))) {
+        if (new_dc && DeleteDC_) DeleteDC_(new_dc);
+        gfree(new_dm); gfree(new_dn);
+        return E_INVALIDARG_;
+    }
     if (old_dm && old_dm != new_dm) gfree(old_dm);
     if (old_dn && old_dn != new_dn) gfree(old_dn);
-    if (f & (PD_RETURNDC | PD_RETURNIC)) pd->hDC = choice_dc(s->c, !(f & PD_RETURNDC));
-    pd->dwResultAction = 1 /* PD_RESULT_PRINT */;
     return S_OK;
 }
 

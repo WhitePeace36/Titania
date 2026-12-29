@@ -21,6 +21,7 @@
  */
 #include "titania.h"
 #include "orpc.h"
+#include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/fd_io.h"
@@ -139,7 +140,15 @@ static void put_iface(Wr &w, tt::IUnknown *u, const GUID &iid)
     ObjRef ref;
     HRESULT hr = export_itf(u, iid, w.peer, &ref);
     if (hr < 0) { if (w.err >= 0) w.err = hr; w.v<uint8_t>(0); return; }
-    if (w.exported && ((ref.pid == (DWORD)getpid() && !(ref.flags & REF_NOREF)) || (ref.flags & REF_SENDER))) w.exported->push_back(ref);
+    if (w.exported && ((ref.pid == (DWORD)getpid() && !(ref.flags & REF_NOREF)) || (ref.flags & REF_SENDER))) {
+        if (!tt::try_vec_grow(*w.exported, w.exported->size() + 1)) {
+            unexport_ref(ref, w.peer);
+            if (w.err >= 0) w.err = E_OUTOFMEMORY;
+            w.v<uint8_t>(0);
+            return;
+        }
+        w.exported->push_back(ref);
+    }
     w.v<uint8_t>(1); w.v(ref);
 }
 static tt::IUnknown *get_iface(Rd &r, const GUID &iid)
@@ -359,15 +368,27 @@ void orpc::put(Wr &w, const Type *t, const void *mem, const Ctx &c)
     case K_WSTR: {
         const WCHAR *s = *(const WCHAR *const *)mem;
         if (!s) { w.v<uint32_t>(~0u); break; }
-        uint32_t n = (uint32_t)tt_wcslen(s) + 1;
-        w.v(n); w.put(s, n * 2);
+        size_t len = 0, n = 0, bytes = 0;
+        const size_t max_chars = (size_t)(~0u - 1u) < SIZE_MAX / sizeof(WCHAR) ? (size_t)(~0u - 1u) : SIZE_MAX / sizeof(WCHAR);
+        if (!tt_safe_cwcsnlen(s, max_chars, &len) ||
+            __builtin_add_overflow(len, (size_t)1, &n) || n >= ~0u ||
+            !tt::checked_mul(n, sizeof(WCHAR), &bytes)) {
+            if (w.err >= 0) w.err = BAD_STUB_DATA;
+            break;
+        }
+        w.v<uint32_t>((uint32_t)n); w.put(s, bytes);
         break;
     }
     case K_CSTR: {
         const char *s = *(const char *const *)mem;
         if (!s) { w.v<uint32_t>(~0u); break; }
-        uint32_t n = (uint32_t)strlen(s) + 1;
-        w.v(n); w.put(s, n);
+        size_t len = 0, n = 0;
+        if (!tt_safe_cstrnlen(s, (size_t)(~0u - 1u), &len) ||
+            __builtin_add_overflow(len, (size_t)1, &n) || n >= ~0u) {
+            if (w.err >= 0) w.err = BAD_STUB_DATA;
+            break;
+        }
+        w.v<uint32_t>((uint32_t)n); w.put(s, n);
         break;
     }
     case K_VARIANT: put_variant(w, (const VAR *)mem, c); break;
@@ -380,30 +401,56 @@ void orpc::put(Wr &w, const Type *t, const void *mem, const Ctx &c)
     }
     case K_STRUCT: {
         Ctx cc = c; cc.parent = (const uint8_t *)mem;
-        for (uint32_t i = 0; i < t->count; i++) put(w, t->fields[i].t, (const uint8_t *)mem + t->fields[i].off, cc);
+        for (uint32_t i = 0; i < t->count && w.err >= 0; i++) put(w, t->fields[i].t, (const uint8_t *)mem + t->fields[i].off, cc);
         break;
     }
     case K_CARRAY: {
         const uint8_t *p = *(const uint8_t *const *)mem;
-        w.v<uint8_t>(p != nullptr);
-        if (!p) break;
+        if (!p) { w.v<uint8_t>(0); break; }
         uint32_t n = eval(t->size_is, c);
-        w.v(n);
         const Type *e = t->sub;
-        if (e->kind == K_FLAT || (e->kind >= K_I1 && e->kind <= K_R8)) w.put(p, (size_t)n * e->mem);
-        else for (uint32_t i = 0; i < n; i++) put(w, e, p + (size_t)i * e->mem, c);
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, (size_t)e->mem, &bytes) ||
+            (bytes && !tt_mem_readable(p, bytes))) {
+            if (w.err >= 0) w.err = BAD_STUB_DATA;
+            break;
+        }
+        w.v<uint8_t>(1);
+        w.v(n);
+        if (e->kind == K_FLAT || (e->kind >= K_I1 && e->kind <= K_R8)) {
+            w.put(p, bytes);
+        } else {
+            for (uint32_t i = 0; i < n && w.err >= 0; i++) put(w, e, p + (size_t)i * e->mem, c);
+        }
         break;
     }
     case K_FLAT: w.put(mem, t->mem); break;
     case K_SAFEARRAY: put_sa(w, *(SA *const *)mem, c); break;
     case K_DISPPARAMS: {
-        const DISPPARAMS_ *d = *(const DISPPARAMS_ *const *)mem;
-        w.v<uint8_t>(d != nullptr);
-        if (!d) break;
-        uint32_t na = d->rgvarg ? d->cArgs : 0, nn = d->rgdispidNamedArgs ? d->cNamedArgs : 0;
+        const DISPPARAMS_ *dp = *(const DISPPARAMS_ *const *)mem;
+        if (!dp) { w.v<uint8_t>(0); break; }
+        DISPPARAMS_ d{};
+        if (!tt_peek_copy(&d, dp, sizeof d)) { if (w.err >= 0) w.err = BAD_STUB_DATA; break; }
+        uint32_t na = d.rgvarg ? d.cArgs : 0, nn = d.rgdispidNamedArgs ? d.cNamedArgs : 0;
+        size_t vbytes = 0, nbytes = 0;
+        if (!tt::checked_mul((size_t)na, sizeof(VAR), &vbytes) ||
+            !tt::checked_mul((size_t)nn, sizeof(LONG), &nbytes) ||
+            (vbytes && !tt_mem_readable(d.rgvarg, vbytes)) ||
+            (nbytes && !tt_mem_readable(d.rgdispidNamedArgs, nbytes))) {
+            if (w.err >= 0) w.err = BAD_STUB_DATA;
+            break;
+        }
+        w.v<uint8_t>(1);
         w.v(na); w.v(nn);
-        for (uint32_t i = 0; i < na; i++) put_variant(w, &d->rgvarg[i], c);
-        w.put(d->rgdispidNamedArgs, nn * 4);
+        for (uint32_t i = 0; i < na && w.err >= 0; i++) {
+            VAR v{};
+            if (!tt_peek_copy(&v, &d.rgvarg[i], sizeof v)) { if (w.err >= 0) w.err = BAD_STUB_DATA; break; }
+            put_variant(w, &v, c);
+        }
+        if (nbytes && w.err >= 0) {
+            if (!tt_mem_readable(d.rgdispidNamedArgs, nbytes)) { w.err = BAD_STUB_DATA; break; }
+            w.put(d.rgdispidNamedArgs, nbytes);
+        }
         break;
     }
     case K_SKIP: break;
@@ -446,15 +493,20 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
     }
     case K_STRUCT: {
         Ctx cc = c; cc.parent = (const uint8_t *)mem;
-        std::vector<std::pair<uint32_t, uint32_t>> counts;   /* (field, count on the wire) of the conformant arrays */
-        for (uint32_t i = 0; i < t->count; i++) {
+        tt::BoxVec<std::pair<uint32_t, uint32_t>> counts;   /* (field, count on the wire) of the conformant arrays */
+        if (!counts.v) { r.err = E_OUTOFMEMORY; break; }
+        for (uint32_t i = 0; i < t->count && !r.err; i++) {
             const Type *ft = t->fields[i].t;
-            if (ft->kind == K_CARRAY && r.e - r.p >= 5 && r.p[0]) { uint32_t n; memcpy(&n, r.p + 1, 4); counts.push_back({ i, n }); }
+            if (ft->kind == K_CARRAY && r.e - r.p >= 5 && r.p[0]) {
+                if (!tt::try_vec_grow(*counts.v, counts.v->size() + 1)) { r.err = E_OUTOFMEMORY; break; }
+                uint32_t n; memcpy(&n, r.p + 1, 4);
+                counts.v->push_back({ i, n });
+            }
             get(r, ft, (uint8_t *)mem + t->fields[i].off, cc);
         }
         /* bug (review 103 F4): an array longer or shorter than its size_is field reached the callee, which
          * reads or writes as many elements as the field says */
-        for (auto &k : counts) if (r.err >= 0 && eval(t->fields[k.first].t->size_is, cc) != k.second) r.err = BAD_STUB_DATA;
+        for (auto &k : *counts.v) if (r.err >= 0 && eval(t->fields[k.first].t->size_is, cc) != k.second) r.err = BAD_STUB_DATA;
         break;
     }
     case K_CARRAY: {
@@ -1115,6 +1167,15 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
     case 1: {                                                          /* TKIND_RECORD: its fields */
         auto it = t.memo.find(href | 0x40000000);
         if (it != t.memo.end()) return it->second == &T_BUSY ? nullptr : it->second;   /* a cycle: not marshallable */
+        const size_t bc = t.memo.bucket_count(), next_sz = t.memo.size() + 1;
+        size_t probe_bytes = 64u;
+        if (next_sz >= bc) {
+            size_t buckets = bc > 16u ? bc : 16u;
+            if (!tt::checked_mul(buckets, (size_t)3 * sizeof(void *), &probe_bytes) ||
+                __builtin_add_overflow(probe_bytes, (size_t)64u, &probe_bytes))
+                return nullptr;
+        }
+        if (!tt::try_alloc_probe(probe_bytes)) return nullptr;
         t.memo[href | 0x40000000] = &T_BUSY;
         int nvars = (int)((uint32_t)t.i32(ti + 0x18) >> 16);
         int32_t rec_off = t.i32(ti + 4);
@@ -1374,7 +1435,8 @@ std::u16string full_win_path(const WCHAR *path)
     auto gfp = fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
     DWORD need = gfp ? gfp(path, 0, nullptr, nullptr) : 0;
     if (!need) return std::u16string();
-    std::u16string out(need, 0);
+    std::u16string out;
+    if (!tt::try_str_reset_resize(out, need)) return std::u16string();
     DWORD got = gfp(path, need, (WCHAR *)out.data(), nullptr);
     if (!got || got >= need) return std::u16string();
     out.resize(got);
@@ -1406,7 +1468,9 @@ bool read_file(const WCHAR *path, tt::TryBuf &out)
 bool tlb_load(const WCHAR *spec, Tlb &t)
 {
     size_t n = tt_wcslen(spec);
-    std::u16string path((const char16_t *)spec, n);
+    std::u16string path;
+    if (!tt::try_str_reserve(path, n)) return false;
+    path.assign((const char16_t *)spec, n);
     int res = 1;
     for (size_t i = n; i > 0; i--) if (path[i - 1] == u'\\') {
         bool digits = i < n;
@@ -1467,7 +1531,9 @@ bool reg_sz_str(const char *key, const WCHAR *value, std::u16string &out)
         buf[0] = 0; buf[cch] = 0;
         if (!rgv(hkcr, k, value, f, nullptr, buf, &n) && buf[0]) {
             buf[cch] = 0;
-            out.assign((const char16_t *)buf, tt_wcslen(buf));
+            size_t wlen = tt_wcslen(buf);
+            if (!tt::try_str_reserve(out, wlen)) { free(buf); continue; }
+            out.assign((const char16_t *)buf, wlen);
             free(buf);
             return true;
         }
@@ -1569,6 +1635,7 @@ const Iface *orpc::lookup(const GUID &iid)
     }
     tt::ScopedLock l(cache_lock);
     for (const CacheEntry &e : *cache) if (e.iid == iid) return e.f;   /* another thread was first */
+    if (!tt::try_vec_grow(*cache, cache->size() + 1)) return nullptr;
     cache->push_back({ iid, f });
     return f;
 }
