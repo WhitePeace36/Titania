@@ -452,7 +452,7 @@ std::unordered_map<tt_window *, BOOL> g_mirror_rendering;
 pthread_mutex_t g_u32_shutdown_lock = PTHREAD_MUTEX_INITIALIZER;
 bool g_shutdown_pending = false;
 DWORD g_last_exit_warning_flags = 0;
-std::vector<RecordedShutdownEntry> g_recorded_shutdowns;
+RecordedShutdownEntry g_last_shutdown_reason;
 std::unordered_map<void *, std::vector<void *>> g_reason_allocs;
 
 pthread_mutex_t g_u32_desk_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1058,10 +1058,12 @@ static WINAPI void tt_DestroyReasons(REASONDATA_U32_ *pData)
 static WINAPI BOOL tt_CancelShutdown(void)
 {
     bool was_pending = false;
+    RecordedShutdownEntry old;
     {
         tt::ScopedLock l(g_u32_shutdown_lock);
         if (g_shutdown_pending) {
             g_shutdown_pending = false;
+            old = std::move(g_last_shutdown_reason);
             was_pending = true;
         }
     }
@@ -1206,13 +1208,11 @@ static WINAPI BOOL tt_RecordShutdownReason(const void *pReason)
         rec.bug_id.assign((const char16_t *)full.szBugID);
     }
 
+    RecordedShutdownEntry old;
     {
         tt::ScopedLock l(g_u32_shutdown_lock);
-        if (!tt::try_vec_grow(g_recorded_shutdowns, g_recorded_shutdowns.size() + 1u)) {
-            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
-        g_recorded_shutdowns.push_back(std::move(rec));
+        old = std::move(g_last_shutdown_reason);
+        g_last_shutdown_reason = std::move(rec);
         g_shutdown_pending = true;
     }
     TT_TRACE("RecordShutdownReason(flags=%#x, code=%#x)\n", hdr.uFlags, hdr.dwReasonCode);

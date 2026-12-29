@@ -584,17 +584,27 @@ static pthread_mutex_t recent_docs_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static std::string recent_docs_dir_unix(bool create)
 {
-    WCHAR wdir[520] = {};
-    auto get_folder = api<LONG (WINAPI *)(HWND, int, HANDLE, DWORD, LPWSTR)>("shell32", "SHGetFolderPathW");
-    if (!get_folder) return {};
-    int csidl = 0x0008 /* CSIDL_RECENT */ | (create ? 0x8000 /* CSIDL_FLAG_CREATE */ : 0);
-    if (get_folder(nullptr, csidl, nullptr, 0, wdir) < 0 || !wdir[0]) return {};
-    tt::U8 u8(wdir);
-    if (!u8.c_str() || !u8.c_str()[0]) return {};
-    char *unix_p = tt_win_to_unix(u8.c_str());
-    if (!unix_p) return {};
-    std::string out(unix_p);
-    free(unix_p);
+    static const struct { DWORD d1; WORD d2, d3; BYTE d4[8]; } FOLDERID_Recent_ = {
+        0xAE50C081u, 0xEBD2u, 0x438Au, { 0x86, 0x55, 0x8A, 0x09, 0x2E, 0x34, 0x98, 0x7A }
+    };
+    auto get_kf = api<LONG (WINAPI *)(const void *, DWORD, HANDLE, LPWSTR *)>("shell32", "SHGetKnownFolderPath");
+    auto co_free = api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
+    if (!get_kf || !co_free) return {};
+    LPWSTR wdir = nullptr;
+    DWORD flags = create ? 0x8000u /* KF_FLAG_CREATE */ : 0x4000u /* KF_FLAG_DONT_VERIFY */;
+    if (get_kf(&FOLDERID_Recent_, flags, nullptr, &wdir) < 0 || !wdir) return {};
+    std::string out;
+    if (wdir[0]) {
+        tt::U8 u8(wdir);
+        if (u8.c_str() && u8.c_str()[0]) {
+            char *unix_p = tt_win_to_unix(u8.c_str());
+            if (unix_p) {
+                out.assign(unix_p);
+                free(unix_p);
+            }
+        }
+    }
+    co_free(wdir);
     return out;
 }
 
@@ -674,10 +684,13 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
             walked += cb;
         }
         if (!pidl_ok) return;
-        WCHAR buf[1024] = {};
-        auto from_pidl = api<BOOL (WINAPI *)(const void *, WCHAR *)>("shell32", "SHGetPathFromIDListW");
-        if (!from_pidl || !from_pidl(pv, buf) || !buf[0]) return;
-        target.assign(reinterpret_cast<const char16_t *>(buf));
+        auto get_name = api<LONG (WINAPI *)(const void *, DWORD, LPWSTR *)>("shell32", "SHGetNameFromIDList");
+        auto co_free = api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
+        LPWSTR wpath = nullptr;
+        if (!get_name || !co_free || get_name(pv, 0x80058000u /* SIGDN_FILESYSPATH */, &wpath) < 0 || !wpath) return;
+        if (wpath[0]) target.assign(reinterpret_cast<const char16_t *>(wpath));
+        co_free(wpath);
+        if (target.empty()) return;
     } else {
         return;
     }

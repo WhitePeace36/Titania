@@ -8,7 +8,6 @@
 #include <string.h>
 #include <list>
 #include <map>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -49,8 +48,8 @@ static_assert(offsetof(ASYNC_DEVICE_NAME_, ModemName) == 0x102);
 pthread_mutex_t g_util_lock = PTHREAD_MUTEX_INITIALIZER;
 std::list<std::string> g_sid_user_lru;
 std::unordered_map<std::string, std::pair<std::u16string, std::list<std::string>::iterator>> g_sid_user_cache;
-std::set<void *> g_anon_compare_lists;
-uintptr_t g_anon_next_id = 0x55540001u;
+constexpr uintptr_t kAnonListBase = 0x55540001u;
+uintptr_t g_anon_next_id = kAnonListBase;
 
 static const WCHAR kUnknown[] = { 'U','n','k','n','o','w','n',0 };
 
@@ -594,8 +593,11 @@ static WINAPI BOOL tt_InitializeAnonymousUserCompareList(void **ppList)
     void *tok = nullptr;
     {
         tt::ScopedLock lk(g_util_lock);
+        if (g_anon_next_id == UINTPTR_MAX) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         tok = (void *)(g_anon_next_id++);
-        g_anon_compare_lists.insert(tok);
     }
     *ppList = tok;
     return TRUE;
@@ -607,8 +609,13 @@ static WINAPI BOOL tt_HaveAnonymousUsersChanged(void *pList)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk(g_util_lock);
-    if (!g_anon_compare_lists.count(pList)) {
+    bool valid = false;
+    {
+        tt::ScopedLock lk(g_util_lock);
+        uintptr_t id = (uintptr_t)pList;
+        valid = (id >= kAnonListBase && id < g_anon_next_id);
+    }
+    if (!valid) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }

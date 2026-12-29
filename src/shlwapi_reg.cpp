@@ -11,6 +11,7 @@
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
 #include "util/reg_walk.h"
+#include "util/try_alloc.h"
 #include <vector>
 
 using namespace shl;
@@ -497,18 +498,35 @@ static WINAPI BOOL tt_UnregisterExtensionForMIMETypeA(const char *type)
     return tt_UnregisterExtensionForMIMETypeW(t.c_str());
 }
 /* MIME_GetExtension: the type's "Extension", with its leading '.' */
+static bool mime_get_extension_w(const WCHAR *type_w, wstr &out)
+{
+    out.clear();
+    wstr k = mime_key(type_w);
+    DWORD n = 0;
+    if (get_value(HKCR_, k.c_str(), (const WCHAR *)u"Extension", nullptr, nullptr, &n, false)) return false;
+    std::vector<WCHAR> buf;
+    if (tt_sized_read(n, ERROR_MORE_DATA_, [&](DWORD &size) -> LONG {
+            size_t chars = (size_t)(size / sizeof(WCHAR)) + 2u;
+            if (!tt::try_vec_grow(buf, chars)) return ERROR_OUTOFMEMORY_;
+            buf.assign(chars, 0);
+            return get_value(HKCR_, k.c_str(), (const WCHAR *)u"Extension", nullptr, buf.data(), &size, false);
+        })) return false;
+    size_t wlen = (size_t)(n / sizeof(WCHAR));
+    if (wlen >= buf.size()) wlen = buf.size() - 1u;
+    buf[wlen] = 0;
+    wstr v(buf.data());
+    out = (!v.empty() && v[0] == '.') ? std::move(v) : wstr((const WCHAR *)u".") + v;
+    return out.size() >= 2;
+}
 static WINAPI BOOL tt_MIME_GetExtensionW(const WCHAR *type, WCHAR *ext, int len)
 {
     std::u16string type_s;
     if (!type || !ext || len < 2 || !tt_mem_writable(ext, sizeof(WCHAR))) return FALSE;
     *ext = 0;
     if (!tt_read_guest_wstr(type, type_s, 32768)) return FALSE;
-    wstr k = mime_key((const WCHAR *)type_s.c_str());
-    WCHAR v[260]; DWORD n = sizeof v - 2;
-    if (get_value(HKCR_, k.c_str(), (const WCHAR *)u"Extension", nullptr, v, &n, false)) return FALSE;
-    v[n / 2] = 0;
-    wstr e = v[0] == '.' ? wstr(v) : wstr((const WCHAR *)u".") + v;
-    if (e.size() < 2 || e.size() >= (size_t)len) return FALSE;
+    wstr e;
+    if (!mime_get_extension_w((const WCHAR *)type_s.c_str(), e)) return FALSE;
+    if (e.size() >= (size_t)len) return FALSE;
     if (!tt_probe_write_array(ext, e.size() + 1, sizeof(WCHAR))) return FALSE;
     put(ext, e.c_str(), e.size(), (size_t)len);
     return TRUE;
@@ -519,9 +537,9 @@ static WINAPI BOOL tt_MIME_GetExtensionA(const char *type, char *ext, int len)
     if (!type || !ext || len < 2 || !tt_mem_writable(ext, 1)) return FALSE;
     *ext = 0;
     if (!safe_to_w(type, t)) return FALSE;
-    WCHAR w[260];
-    if (!tt_MIME_GetExtensionW(t.c_str(), w, 260)) return FALSE;
-    std::string a = to_a(w);
+    wstr w;
+    if (!mime_get_extension_w(t.c_str(), w)) return FALSE;
+    std::string a = to_a(w.c_str());
     if (a.size() >= (size_t)len || !tt_mem_writable(ext, a.size() + 1)) return FALSE;
     put(ext, a.c_str(), a.size(), (size_t)len);
     return TRUE;

@@ -336,16 +336,14 @@ static ustr folder(int csidl)
         if (k.csidl != base) continue;
         WCHAR *p = nullptr;
         auto gkf = api<LONG (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **)>("shell32", "SHGetKnownFolderPath");
-        if (gkf && gkf(&k.id, 0x8000u /* KF_FLAG_CREATE */, nullptr, &p) == 0 && p) {
+        if (gkf && gkf(&k.id, 0xC000u /* KF_FLAG_CREATE | KF_FLAG_DONT_VERIFY */, nullptr, &p) == 0 && p) {
             ustr r = with_bs(wz(p));
             api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(p);
             return r;
         }
         break;
     }
-    WCHAR b[MAX_PATH] = {};
-    api<LONG (WINAPI *)(void *, int, void *, DWORD, WCHAR *)>("shell32", "SHGetFolderPathW")(nullptr, csidl | 0x8000, nullptr, 0, b);
-    return with_bs(wz(b));
+    return ustr();
 }
 static ustr env(const ustr &n)
 {
@@ -5258,9 +5256,15 @@ static UINT act_odbc(Package *p, bool remove)
                 spec += u"Setup=" + setup_file; spec.push_back(u'\0');
                 spec.push_back(u'\0');
                 schedule(p, [spec, dir]() {
-                    WCHAR out[1024] = {}; WORD out_len = 0; DWORD usage = 0;
+                    size_t cap = dir.size() + 32u;
+                    if (cap < 1024u) cap = 1024u;
+                    if (cap > 65535u) cap = 65535u;
+                    std::vector<WCHAR> out;
+                    if (!tt::try_vec_grow(out, cap)) return 14u /* ERROR_OUTOFMEMORY */;
+                    out.assign(cap, 0);
+                    WORD out_len = 0; DWORD usage = 0;
                     if (auto fn = api<inst_drv_t>("odbccp32", "SQLInstallDriverExW"))
-                        fn((const WCHAR *)spec.data(), dir.empty() ? nullptr : wc(dir), out, 1024, &out_len, 2, &usage);
+                        fn((const WCHAR *)spec.data(), dir.empty() ? nullptr : wc(dir), out.data(), (WORD)cap, &out_len, 2, &usage);
                     return (UINT)ERROR_SUCCESS;
                 });
             }
@@ -5295,9 +5299,15 @@ static UINT act_odbc(Package *p, bool remove)
                 spec += u"Setup=" + setup_file; spec.push_back(u'\0');
                 spec.push_back(u'\0');
                 schedule(p, [spec, dir]() {
-                    WCHAR out[1024] = {}; WORD out_len = 0; DWORD usage = 0;
+                    size_t cap = dir.size() + 32u;
+                    if (cap < 1024u) cap = 1024u;
+                    if (cap > 65535u) cap = 65535u;
+                    std::vector<WCHAR> out;
+                    if (!tt::try_vec_grow(out, cap)) return 14u /* ERROR_OUTOFMEMORY */;
+                    out.assign(cap, 0);
+                    WORD out_len = 0; DWORD usage = 0;
                     if (auto fn = api<inst_tr_t>("odbccp32", "SQLInstallTranslatorExW"))
-                        fn((const WCHAR *)spec.data(), dir.empty() ? nullptr : wc(dir), out, 1024, &out_len, 2, &usage);
+                        fn((const WCHAR *)spec.data(), dir.empty() ? nullptr : wc(dir), out.data(), (WORD)cap, &out_len, 2, &usage);
                     return (UINT)ERROR_SUCCESS;
                 });
             }

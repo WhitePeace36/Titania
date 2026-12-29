@@ -2945,11 +2945,62 @@ static WINAPI BOOL tt_SdbResolveDatabase(HSDB hsdb, const GUID *pguidDB, DWORD *
     return ok ? TRUE : FALSE;
 }
 
+static bool sdb_resolve_db_path(const GUID &g, std::u16string &out)
+{
+    out.clear();
+    std::u16string subkey = std::u16string(APPCOMPAT_CUSTOM_KEY) + u"\\" + format_guid_u16(g);
+    auto ropen = (apphelp_reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto rquery = (apphelp_reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto rclose = (apphelp_reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!ropen || !rquery || !rclose) return false;
+    HANDLE hk = nullptr;
+    if (ropen((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)subkey.c_str(), 0, 0x20019, &hk) != 0)
+        return false;
+    static const char16_t val_path[] = u"DatabasePath";
+    DWORD rtype = 0, cb = 0;
+    LONG r = rquery(hk, (const WCHAR *)val_path, nullptr, &rtype, nullptr, &cb);
+    std::vector<WCHAR> buf;
+    bool ok = false;
+    if (r == 0 && (rtype == 1 || rtype == 2) && cb >= sizeof(WCHAR)) {
+        for (int tries = 0; tries < 8; tries++) {
+            size_t chars = (size_t)(cb / sizeof(WCHAR)) + 2u;
+            size_t buf_bytes = 0;
+            if (!tt::checked_mul(chars - 1u, sizeof(WCHAR), &buf_bytes) || buf_bytes > UINT32_MAX ||
+                !tt::try_vec_grow(buf, chars)) break;
+            buf.assign(chars, 0);
+            DWORD got = (DWORD)buf_bytes;
+            r = rquery(hk, (const WCHAR *)val_path, nullptr, &rtype, (BYTE *)buf.data(), &got);
+            if (r == 0) {
+                if ((rtype == 1 || rtype == 2) && got >= sizeof(WCHAR)) {
+                    size_t wlen = got / sizeof(WCHAR);
+                    if (wlen >= chars) wlen = chars - 1u;
+                    buf[wlen] = 0;
+                    size_t slen = 0;
+                    while (slen < wlen && buf[slen] != 0) slen++;
+                    if (tt::try_str_reserve(out, slen)) {
+                        out.assign((const char16_t *)buf.data(), slen);
+                        ok = true;
+                    }
+                }
+                break;
+            }
+            if (r != 234 /* ERROR_MORE_DATA */ || got < sizeof(WCHAR)) break;
+            cb = got;
+        }
+    }
+    rclose(hk);
+    return ok;
+}
+
 static WINAPI PDB tt_SdbOpenDbFromGuid(HSDB hsdb, const GUID *pguidDB)
 {
-    WCHAR path[1024] = {};
-    if (!tt_SdbResolveDatabase(hsdb, pguidDB, nullptr, path, 1024)) return nullptr;
-    return tt_SdbOpenDatabase(path, SDB_PATH_DOS_);
+    (void)hsdb;
+    if (!pguidDB) return nullptr;
+    GUID g{};
+    if (!read_guid(pguidDB, &g)) return nullptr;
+    std::u16string path;
+    if (!sdb_resolve_db_path(g, path) || path.empty()) return nullptr;
+    return tt_SdbOpenDatabase((LPCWSTR)path.c_str(), SDB_PATH_DOS_);
 }
 
 static WINAPI BOOL tt_SdbGetNthUserSdb(HSDB hsdb, LPCWSTR szItemName, DWORD *pdwFlags, DWORD dwIndex, GUID *pGuidDB)

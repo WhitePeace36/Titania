@@ -22313,3 +22313,15 @@ src/mshtml_style.cpp                  ^test_h34_p1_sc01_u04_1440\b
 src/p4_tail_w1.cpp                    ^test_h34_p1_sc01_u04_1440\b
 src/session.cpp                       ^test_h34_p1_sc01_u04_1440\b
 tests/test_h34_p1_sc01_u04_1440.c     ^test_h34_p1_sc01_u04_1440\b
+
+# test_h34_p2_sc09_paths_1440: Bug Hunt 34 P2 H34-SC-09 dynamic paths & H34-SC-05 O(1) containers
+src/ansi_compat.cpp                   ^test_h34_p2_sc09_paths_1440\b
+src/apphelp.cpp                       ^test_h34_p2_sc09_paths_1440\b
+src/msi_package.cpp                   ^test_h34_p2_sc09_paths_1440\b
+src/oleaut32_typelib.cpp              ^test_h34_p2_sc09_paths_1440\b
+src/shell32_folder.cpp                ^test_h34_p2_sc09_paths_1440\b
+src/shlwapi_reg.cpp                   ^test_h34_p2_sc09_paths_1440\b
+src/p2_security_ext.cpp               ^test_h34_p2_sc09_paths_1440\b
+src/user32_mag_desk_ime_ext.cpp       ^test_h34_p2_sc09_paths_1440\b
+src/utildll.cpp                       ^test_h34_p2_sc09_paths_1440\b
+tests/test_h34_p2_sc09_paths_1440.c   ^test_h34_p2_sc09_paths_1440\b

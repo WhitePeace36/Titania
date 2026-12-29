@@ -2694,6 +2694,48 @@ typedef LONG (WINAPI *delex_t)(HANDLE, const WCHAR *, DWORD, DWORD);
 typedef LONG (WINAPI *close_t)(HANDLE);
 const WCHAR empty[1] = { 0 }, version_w[] = { 'V', 'e', 'r', 's', 'i', 'o', 'n', 0 };
 const HANDLE HKCR = (HANDLE)(ULONG_PTR)0x80000000, HKCU = (HANDLE)(ULONG_PTR)0x80000001;
+static bool reg_get_sz(HANDLE root, const WCHAR *sub, DWORD flags, std::basic_string<WCHAR> &out, bool *oom = nullptr)
+{
+    out.clear();
+    if (oom) *oom = false;
+    auto getv = fn<getv_t>("advapi32", "RegGetValueW");
+    if (!getv) return false;
+    WCHAR sbuf[512];
+    DWORD n = sizeof sbuf;
+    LONG r = getv(root, sub, nullptr, flags, nullptr, sbuf, &n);
+    if (!r) {
+        size_t wlen = n / sizeof(WCHAR);
+        if (wlen > 512) wlen = 512;
+        size_t slen = 0;
+        while (slen < wlen && sbuf[slen]) slen++;
+        if (!tt::try_str_reserve(out, slen)) { if (oom) *oom = true; return false; }
+        out.assign(sbuf, slen);
+        return true;
+    }
+    if (r != 234 /* ERROR_MORE_DATA */) return false;
+    std::vector<WCHAR> buf;
+    for (int tries = 0; tries < 8; tries++) {
+        size_t chars = (size_t)(n / sizeof(WCHAR)) + 2u;
+        size_t buf_bytes = 0;
+        if (!tt::checked_mul(chars - 1u, sizeof(WCHAR), &buf_bytes) || buf_bytes > UINT32_MAX ||
+            !tt::try_vec_grow(buf, chars)) { if (oom) *oom = true; return false; }
+        buf.assign(chars, 0);
+        DWORD got = (DWORD)buf_bytes;
+        r = getv(root, sub, nullptr, flags, nullptr, buf.data(), &got);
+        if (!r) {
+            size_t wlen = got / sizeof(WCHAR);
+            if (wlen >= chars) wlen = chars - 1u;
+            size_t slen = 0;
+            while (slen < wlen && buf[slen]) slen++;
+            if (!tt::try_str_reserve(out, slen)) { if (oom) *oom = true; return false; }
+            out.assign(buf.data(), slen);
+            return true;
+        }
+        if (r != 234 /* ERROR_MORE_DATA */) return false;
+        n = got;
+    }
+    return false;
+}
 struct Reg {
     HANDLE root; const char *prefix;   /* HKCR, or HKCU\Software\Classes */
     DWORD view;                        /* 0, KEY_WOW64_32KEY or KEY_WOW64_64KEY */
@@ -2714,6 +2756,10 @@ struct Reg {
     {
         out[0] = 0;
         return !fn<getv_t>("advapi32", "RegGetValueW")(root, k(sub).c_str(), nullptr, 2 /* RRF_RT_REG_SZ */ | rrf_view(), nullptr, out, &bytes);
+    }
+    bool get(const char *sub, std::basic_string<WCHAR> &out) const
+    {
+        return reg_get_sz(root, k(sub).c_str(), 2u /* RRF_RT_REG_SZ */ | rrf_view(), out);
     }
     DWORD rrf_view() const { return view == 0x200 ? 0x20000 : view == 0x100 ? 0x10000 : 0; }   /* RRF_SUBKEY_WOW64xxKEY */
     int subkeys(const char *sub) const   /* -1: no such key */
@@ -2850,10 +2896,10 @@ static HRESULT unregister_typelib(const GUID *g, WORD ma, WORD mi, LCID lcid, in
     snprintf(vkey, sizeof vkey, "TypeLib\\%s\\%x.%x", lib, ma, mi);
     if (r.subkeys(vkey) < 0) return TYPE_E_REGISTRYACCESS;
     snprintf(key, sizeof key, "%s\\%lx\\%s", vkey, (unsigned long)lcid, plat);
-    WCHAR path[1024];
-    if (!r.get(key, path, sizeof path)) return TYPE_E_REGISTRYACCESS;
+    std::basic_string<WCHAR> path;
+    if (!r.get(key, path)) return TYPE_E_REGISTRYACCESS;
     ITypeLib *tl = nullptr;
-    if (tt_load_typelib(path, REGKIND_NONE, &tl) >= 0) {   /* its interfaces, where they still name this library */
+    if (tt_load_typelib(path.c_str(), REGKIND_NONE, &tl) >= 0) {   /* its interfaces, where they still name this library */
         for (DWORD view : { 0u, TT_64 ? 0x200u : 0x100u }) {   /* both views, as registered */
             Reg ri(user, view);
             each_oa_interface(tl, [&](const GUID &iid, BSTR, bool) {
@@ -2916,10 +2962,14 @@ static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const ch
         for (int t = 0; t < 3 && hr != S_OK; t++) {
             if (t && tries[t] == tries[t - 1]) continue;
             char sub[64]; snprintf(sub, sizeof sub, "%lx.%lx\\%lx\\%s", best_ma, best_mi, (unsigned long)tries[t], plat);
-            WCHAR val[1024]; DWORD n = sizeof val;
-            if (!fn<getv_t>("advapi32", "RegGetValueW")(hk, tt::U16(sub).c_str(), nullptr, 2 /* RRF_RT_REG_SZ */, nullptr, val, &n) && val[0]) {
-                *path = tt_SysAllocString(val);
+            std::basic_string<WCHAR> val;
+            bool oom = false;
+            if (reg_get_sz(hk, tt::U16(sub).c_str(), 2u /* RRF_RT_REG_SZ */, val, &oom) && !val.empty()) {
+                *path = tt_SysAllocString(val.c_str());
                 hr = *path ? S_OK : E_OUTOFMEMORY;
+            } else if (oom) {
+                hr = E_OUTOFMEMORY;
+                break;
             }
         }
     }

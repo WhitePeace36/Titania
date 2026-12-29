@@ -4236,8 +4236,6 @@ static WCHAR g_ntlm_comment_w[] = { 'N','T','L','M',' ','S','e','c','u','r','i',
 
 static std::atomic<int> g_ntlm_initialized{0};
 static std::atomic<ULONG_PTR> g_ntlm_pkg_id{0};
-static pthread_mutex_t g_ntlm_session_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<uint64_t> g_ntlm_terminated_logons;
 
 static WINAPI NTSTATUS ntlm_SpInitialize(ULONG_PTR pkg_id, void *params, void *lsa_fns)
 {
@@ -4421,8 +4419,7 @@ static WINAPI void tt_LsaApLogonTerminated(void *logon_id)
     uint64_t luid = 0;
     if (!tt_probe_read_range(logon_id, sizeof(luid), &pst)) return;
     memcpy(&luid, logon_id, sizeof(luid));
-    tt::ScopedLock lk(g_ntlm_session_mu);
-    g_ntlm_terminated_logons.insert(luid);
+    TT_TRACE("msv1_0: LsaApLogonTerminated(luid=%#llx)\n", (unsigned long long)luid);
 }
 
 static WINAPI NTSTATUS tt_LsaApLogonUserEx2(void *client_req, ULONG logon_type, void *auth_info, void *client_base,
