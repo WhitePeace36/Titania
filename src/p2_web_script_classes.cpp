@@ -33,6 +33,13 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+/* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
+template <typename T>
+static inline bool p2s_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool p2s_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool p2s_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
@@ -850,7 +857,7 @@ static bool safe_read_wstr(const WCHAR *s, std::u16string *out, bool allow_null 
     out->clear();
     if (!s) return allow_null;
     size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
+    if (!p2s_peek_wlen(s, &len)) return false;
     if (!len) return true;
     if (len > out->max_size()) return false;
     size_t bytes = 0;
@@ -862,7 +869,7 @@ static bool safe_read_wstr(const WCHAR *s, std::u16string *out, bool allow_null 
             return false;
     }
     out->resize(len);
-    if (!tt_peek_copy(out->data(), s, bytes)) { out->clear(); return false; }
+    if (!tt_probe_peek_copy(out->data(), s, bytes)) { out->clear(); return false; }
     return true;
 }
 
@@ -884,7 +891,7 @@ static bool safe_read_wstr_len(const WCHAR *s, int n, std::u16string *out)
             return false;
     }
     out->resize(len);
-    if (!tt_peek_copy(out->data(), s, bytes)) { out->clear(); return false; }
+    if (!tt_probe_peek_copy(out->data(), s, bytes)) { out->clear(); return false; }
     return true;
 }
 
@@ -995,11 +1002,11 @@ static HRESULT variant_to_i4(const VARIANT *v, LONG *out)
 static HRESULT deref_variant(const VARIANT *v, VARIANT *out)
 {
     VARIANT cur;
-    if (!v || !tt_peek_copy(&cur, v, sizeof(VARIANT))) return E_INVALIDARG;
+    if (!v || !tt_probe_peek_copy(&cur, v, sizeof(VARIANT))) return E_INVALIDARG;
     int depth = 0;
     while (cur.vt == (VT_BYREF | VT_VARIANT) && depth < 4) {
         VARIANT inner;
-        if (!cur.pvarVal || !tt_peek_copy(&inner, cur.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+        if (!cur.pvarVal || !tt_probe_peek_copy(&inner, cur.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
         cur = inner;
         depth++;
     }
@@ -1011,7 +1018,7 @@ static HRESULT deref_variant(const VARIANT *v, VARIANT *out)
 static HRESULT copy_disp_arg_ind(const VARIANT *src, VARIANT *dst)
 {
     VARIANT snap;
-    if (!src || !tt_peek_copy(&snap, src, sizeof(VARIANT))) return E_POINTER;
+    if (!src || !tt_probe_peek_copy(&snap, src, sizeof(VARIANT))) return E_POINTER;
     return tt_VariantCopyInd(dst, &snap);
 }
 
@@ -1029,33 +1036,33 @@ static HRESULT unwrap_byref_readonly(const VARIANT *src, VARIANT *out)
     VARTYPE base = (VARTYPE)(cur.vt & ~VT_BYREF);
     tt_VariantInit(out);
     if (base & VT_ARRAY) {
-        if (!tt_peek_copy(&out->parray, cur.byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
+        if (!tt_probe_peek_copy(&out->parray, cur.byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
         out->vt = base;
         return S_OK;
     }
     switch (base) {
     case VT_I1: case VT_UI1:
-        if (!tt_peek_copy(&out->bVal, cur.byref, 1)) return E_INVALIDARG;
+        if (!tt_probe_peek_copy(&out->bVal, cur.byref, 1)) return E_INVALIDARG;
         out->vt = base; return S_OK;
     case VT_I2: case VT_UI2: case VT_BOOL:
-        if (!tt_peek_copy(&out->iVal, cur.byref, 2)) return E_INVALIDARG;
+        if (!tt_probe_peek_copy(&out->iVal, cur.byref, 2)) return E_INVALIDARG;
         out->vt = base; return S_OK;
     case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR:
-        if (!tt_peek_copy(&out->lVal, cur.byref, 4)) return E_INVALIDARG;
+        if (!tt_probe_peek_copy(&out->lVal, cur.byref, 4)) return E_INVALIDARG;
         out->vt = base; return S_OK;
     case VT_I8: case VT_UI8: case VT_R8: case VT_DATE: case VT_CY:
-        if (!tt_peek_copy(&out->llVal, cur.byref, 8)) return E_INVALIDARG;
+        if (!tt_probe_peek_copy(&out->llVal, cur.byref, 8)) return E_INVALIDARG;
         out->vt = base; return S_OK;
     case VT_DECIMAL:
-        if (!tt_peek_copy(&out->decVal, cur.byref, sizeof(DECIMAL_))) return E_INVALIDARG;
+        if (!tt_probe_peek_copy(&out->decVal, cur.byref, sizeof(DECIMAL_))) return E_INVALIDARG;
         out->vt = VT_DECIMAL;
         return S_OK;
     case VT_BSTR:
-        if (!tt_peek_copy(&out->bstrVal, cur.byref, sizeof(BSTR))) return E_INVALIDARG;
+        if (!tt_probe_peek_copy(&out->bstrVal, cur.byref, sizeof(BSTR))) return E_INVALIDARG;
         out->vt = VT_BSTR;
         return S_OK;
     case VT_UNKNOWN: case VT_DISPATCH:
-        if (!tt_peek_copy(&out->punkVal, cur.byref, sizeof(void *))) return E_INVALIDARG;
+        if (!tt_probe_peek_copy(&out->punkVal, cur.byref, sizeof(void *))) return E_INVALIDARG;
         out->vt = base;
         return S_OK;
     default:
@@ -1521,7 +1528,7 @@ static HRESULT std_get_type_info(ITypeInfo **ppti)
  * checked, sizes a vector and is the bound of a loop). One that cannot be read stays p, for the method's own error. */
 static void disp_snapshot(DISPPARAMS *&p, DISPPARAMS &copy)
 {
-    if (p && tt_peek_copy(&copy, p, sizeof copy)) p = &copy;
+    if (p && tt_probe_peek_copy(&copy, p, sizeof copy)) p = &copy;
 }
 using tt::DispResult;
 /* Shared IDispatch::Invoke argument validation & result helpers */
@@ -10054,7 +10061,7 @@ public:
         SAFEARRAY *sa = ok ? p->val->v.parray : nullptr;
         for (size_t i = 0; ok && i < dims; i++) {
             SAFEARRAYBOUND had = {};
-            ok = tt_peek_copy(&had, &sa->rgsabound[dims - 1 - i], sizeof(had)) &&
+            ok = tt_probe_peek_copy(&had, &sa->rgsabound[dims - 1 - i], sizeof(had)) &&
                  had.lLbound == bounds[i].lLbound && (i + 1 < dims ? had.cElements == bounds[i].cElements : had.cElements <= bounds[i].cElements);
         }
         ok = ok && redim(sa, &bounds[dims - 1]) >= 0;
@@ -11086,7 +11093,7 @@ public:
         if (wFlags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
             VARIANT arg0_snap;
             if (!pdp || pdp != &one || pdp->cArgs < 1 || !pdp->rgvarg ||
-                !tt_peek_copy(&arg0_snap, pdp->rgvarg, sizeof(VARIANT)))
+                !tt_probe_peek_copy(&arg0_snap, pdp->rgvarg, sizeof(VARIANT)))
                 return DISP_E_BADPARAMCOUNT_;
             if (pdp->cNamedArgs > pdp->cArgs) return E_INVALIDARG;
             bool is_vbs_cls = is_vbs() && !custom_type_name().empty();
@@ -29793,7 +29800,7 @@ public:
             if (hr >= 0 && res) {
                 VARIANT outv; tt_VariantInit(&outv);
                 outv.vt = VT_DISPATCH; outv.pdispVal = proc;
-                if (!tt_poke_copy(res, &outv, sizeof(outv))) {
+                if (!tt_probe_poke_copy(res, &outv, sizeof(outv))) {
                     if (proc) proc->Release();
                     return E_POINTER;
                 }
@@ -29805,7 +29812,7 @@ public:
             if (hr >= 0 && res) {
                 VARIANT outv; tt_VariantInit(&outv);
                 outv.vt = VT_I4; outv.lVal = cnt;
-                if (!tt_poke_copy(res, &outv, sizeof(outv))) return E_POINTER;
+                if (!tt_probe_poke_copy(res, &outv, sizeof(outv))) return E_POINTER;
             }
             return hr;
         }
@@ -29814,7 +29821,7 @@ public:
             if (hr >= 0 && res) {
                 VARIANT outv; tt_VariantInit(&outv);
                 outv.vt = VT_UNKNOWN; outv.punkVal = en;
-                if (!tt_poke_copy(res, &outv, sizeof(outv))) {
+                if (!tt_probe_poke_copy(res, &outv, sizeof(outv))) {
                     if (en) en->Release();
                     return E_POINTER;
                 }
@@ -29913,7 +29920,7 @@ public:
                     refs.undo(ti);
                     auto *po = get_or_create_proc(fn_nm, nargs, hret);
                     if (!po) return E_OUTOFMEMORY;
-                    if (!tt_poke(pp, static_cast<IScriptProcedure_ *>(po))) {
+                    if (!p2s_poke(pp, static_cast<IScriptProcedure_ *>(po))) {
                         po->Release();
                         return E_POINTER;
                     }
@@ -29957,7 +29964,7 @@ public:
                     refs.undo(ti);
                     auto *po = get_or_create_proc(fn_nm, nargs, hret);
                     if (!po) return E_OUTOFMEMORY;
-                    if (!tt_poke(pp, static_cast<IScriptProcedure_ *>(po))) {
+                    if (!p2s_poke(pp, static_cast<IScriptProcedure_ *>(po))) {
                         po->Release();
                         return E_POINTER;
                     }
@@ -29982,7 +29989,7 @@ public:
         if (!found) return CTL_E_SUBSCRIPT_RANGE_;
         auto *po = get_or_create_proc(hit.name, hit.num_args, hit.has_ret);
         if (!po) return E_OUTOFMEMORY;
-        if (!tt_poke(pp, static_cast<IScriptProcedure_ *>(po))) {
+        if (!p2s_poke(pp, static_cast<IScriptProcedure_ *>(po))) {
             po->Release();
             return E_POINTER;
         }
@@ -30083,10 +30090,10 @@ public:
             out.push_back(v);
         }
         ULONG fetched = (ULONG)out.size();
-        if (fetched > 0 && !tt_poke_copy(rgVar, out.data(), fetched * sizeof(VARIANT)))
+        if (fetched > 0 && !tt_probe_poke_copy(rgVar, out.data(), fetched * sizeof(VARIANT)))
             return E_POINTER;
-        if (pCeltFetched && !tt_poke(pCeltFetched, fetched)) {
-            if (fetched > 0) tt_poke_zero(rgVar, fetched * sizeof(VARIANT));
+        if (pCeltFetched && !p2s_poke(pCeltFetched, fetched)) {
+            if (fetched > 0) p2s_poke_zero(rgVar, fetched * sizeof(VARIANT));
             return E_POINTER;
         }
         for (const auto &v : out) refs.give(v.pdispVal);
@@ -30623,7 +30630,7 @@ public:
             if (!out) return E_OUTOFMEMORY;
             hr = Eval(b, out);
             if (hr >= 0 && res) {
-                if (!tt_poke_copy(res, out, sizeof(*out))) return E_POINTER;
+                if (!tt_probe_poke_copy(res, out, sizeof(*out))) return E_POINTER;
                 tt_VariantInit(out);
             }
             return hr;
@@ -30661,7 +30668,7 @@ public:
             refs.undo(sa);
             refs.undo(b);
             if (hr >= 0 && res) {
-                if (!tt_poke_copy(res, out, sizeof(*out))) return E_POINTER;
+                if (!tt_probe_poke_copy(res, out, sizeof(*out))) return E_POINTER;
                 tt_VariantInit(out);
             }
             return hr;
@@ -31029,7 +31036,7 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get_Count(LONG *plCount)
                 have_count_ = true;
             }
             pthread_mutex_unlock(&ti_mu_);
-            if (!tt_poke(plCount, c)) return E_POINTER;
+            if (!p2s_poke(plCount, c)) return E_POINTER;
             return S_OK;
         }
     }
@@ -31039,7 +31046,7 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get_Count(LONG *plCount)
         cnt = (LONG)store_->procs.size();
         pthread_mutex_unlock(&store_->mu);
     }
-    if (!tt_poke(plCount, cnt)) return E_POINTER;
+    if (!p2s_poke(plCount, cnt)) return E_POINTER;
     return S_OK;
 }
 
@@ -31070,7 +31077,7 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get__NewEnum(IUnknown **pp)
             auto *en = new (std::nothrow) ScriptProcEnum(this, ti, cnt);
             if (!en) return E_OUTOFMEMORY;
             refs.give(ti);
-            if (!tt_poke(pp, static_cast<IUnknown *>(en))) {
+            if (!p2s_poke(pp, static_cast<IUnknown *>(en))) {
                 en->Release();
                 return E_POINTER;
             }
@@ -31089,7 +31096,7 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get__NewEnum(IUnknown **pp)
         auto *po = get_or_create_proc(p.name, p.num_args, p.has_ret);
         if (!po) {
             for (auto &v : items) tt_VariantClear(&v);
-            tt_poke(pp, (IUnknown *)nullptr);
+            p2s_poke(pp, (IUnknown *)nullptr);
             return E_OUTOFMEMORY;
         }
         VARIANT v; tt_VariantInit(&v);
@@ -31099,10 +31106,10 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get__NewEnum(IUnknown **pp)
     VariantEnum *en = new (std::nothrow) VariantEnum(std::move(items));
     if (!en) {
         for (auto &v : items) tt_VariantClear(&v);
-        tt_poke(pp, (IUnknown *)nullptr);
+        p2s_poke(pp, (IUnknown *)nullptr);
         return E_OUTOFMEMORY;
     }
-    if (!tt_poke(pp, static_cast<IUnknown *>(en))) {
+    if (!p2s_poke(pp, static_cast<IUnknown *>(en))) {
         en->Release();
         return E_POINTER;
     }
@@ -31296,7 +31303,7 @@ public:
                 refs.undo(eng);
             }
         }
-        if (!tt_poke(ppmod, static_cast<IScriptModule_ *>(m))) return E_POINTER;
+        if (!p2s_poke(ppmod, static_cast<IScriptModule_ *>(m))) return E_POINTER;
         refs.give(m);
         return S_OK;
     }
@@ -32912,10 +32919,10 @@ public:
         refs.undo(eng);
         if (FAILED(hr)) return hr;
         if (ss == 5 /* SCRIPTSTATE_INITIALIZED */ || ss == 1 /* SCRIPTSTATE_STARTED */) {
-            return tt_poke(v, (LONG)0) ? S_OK : E_POINTER;
+            return p2s_poke(v, (LONG)0) ? S_OK : E_POINTER;
         }
         if (ss == 2 /* SCRIPTSTATE_CONNECTED */) {
-            return tt_poke(v, (LONG)1) ? S_OK : E_POINTER;
+            return p2s_poke(v, (LONG)1) ? S_OK : E_POINTER;
         }
         return E_FAIL;
     }
@@ -35395,7 +35402,7 @@ public:
                 }
                 outv.punkVal = raw;
             }
-            if (!tt_poke_copy(pValue, &outv, sizeof(outv)))
+            if (!tt_probe_poke_copy(pValue, &outv, sizeof(outv)))
                 return E_POINTER;
             if (outv.punkVal) out_refs.give(outv.punkVal);
         }
@@ -35524,7 +35531,7 @@ public:
             guest_addref(raw);
             out_refs.hold(raw, release_com_safe);
         }
-        if (!tt_poke(pp, raw)) return E_POINTER;
+        if (!p2s_poke(pp, raw)) return E_POINTER;
         out_refs.give(raw);
         return S_OK;
     }
@@ -35845,7 +35852,7 @@ public:
                 if (!pr) return E_OUTOFMEMORY;
                 free(pr);
                 bytes.resize(n);
-                if (!tt_peek_copy(bytes.data(), sa->pvData, n)) return E_INVALIDARG;
+                if (!tt_probe_peek_copy(bytes.data(), sa->pvData, n)) return E_INVALIDARG;
             }
         } else {
             return E_INVALIDARG;
@@ -36105,7 +36112,7 @@ class MXWriterObj final : public IMXWriter_ {
             *out_len = (int32_t)len;
         } else {
             size_t l = 0;
-            if (!tt_peek_len(b, &l) || l > (size_t)INT32_MAX) return false;
+            if (!p2s_peek_wlen(b, &l) || l > (size_t)INT32_MAX) return false;
             *out_len = (int32_t)l;
         }
         return true;
@@ -37670,7 +37677,7 @@ public:
                 !tt::try_alloc_probe(probe))
                 return E_OUTOFMEMORY;
             chunk.resize((size_t)ulChars);
-            if (!tt_peek_copy(chunk.data(), pData, ulChars)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(chunk.data(), pData, ulChars)) return E_INVALIDARG;
             pthread_mutex_lock(&mu_);
             size_t new_sz = 0;
             if (!tt::checked_add(data_.size(), chunk.size(), &new_sz) ||
@@ -38916,7 +38923,7 @@ public:
             memcpy(chunk, data_.data() + pos_, step);
             pos_ += step;
             pthread_mutex_unlock(&mu_);
-            if (!tt_poke_copy((uint8_t *)pv + total, chunk, step)) return E_POINTER;
+            if (!tt_probe_poke_copy((uint8_t *)pv + total, chunk, step)) return E_POINTER;
             total += step;
         }
         if (cb == 0) {
@@ -40804,7 +40811,7 @@ public:
         ULONG max_tok = __atomic_load_n(&max_tok_, __ATOMIC_ACQUIRE);
         if (max_tok == 0) max_tok = 128;
         TEXT_SOURCE_ snap{};
-        if (!tt_peek_copy(&snap, ts, sizeof(snap))) return E_INVALIDARG;
+        if (!tt_probe_peek_copy(&snap, ts, sizeof(snap))) return E_INVALIDARG;
         for (;;) {
             while (snap.iCur < snap.iEnd) {
                 if (!snap.awcBuffer) return S_OK;
@@ -40822,30 +40829,30 @@ public:
                 ULONG cur = snap.iCur;
                 WCHAR ch = 0;
                 while (cur < limit) {
-                    if (!tt_peek_copy(&ch, snap.awcBuffer + cur, sizeof(ch))) return E_INVALIDARG;
+                    if (!tt_probe_peek_copy(&ch, snap.awcBuffer + cur, sizeof(ch))) return E_INVALIDARG;
                     if (ch > ' ' && ch != ',' && ch != '.') break;
                     cur++;
                 }
                 ULONG start = cur;
                 while (cur < limit && (cur - start) < max_tok) {
-                    if (!tt_peek_copy(&ch, snap.awcBuffer + cur, sizeof(ch))) return E_INVALIDARG;
+                    if (!tt_probe_peek_copy(&ch, snap.awcBuffer + cur, sizeof(ch))) return E_INVALIDARG;
                     if (ch <= ' ' || ch == ',' || ch == '.') break;
                     cur++;
                 }
-                if (!tt_poke(&ts->iCur, cur)) return E_INVALIDARG;
+                if (!p2s_poke(&ts->iCur, cur)) return E_INVALIDARG;
                 snap.iCur = cur;
                 if (cur > start) {
                     HRESULT hr;
                     { tt::AppCall app; hr = ws->PutWord(cur - start, snap.awcBuffer + start, cur - start, start); }
                     if (hr < 0) return hr;
-                    if (!tt_peek_copy(&snap, ts, sizeof(snap))) return E_INVALIDARG;
+                    if (!tt_probe_peek_copy(&snap, ts, sizeof(snap))) return E_INVALIDARG;
                 }
             }
             if (!snap.pfnFillTextBuffer || !tt_code_callable(reinterpret_cast<const void *>(snap.pfnFillTextBuffer)))
                 break;
             HRESULT fhr;
             { tt::AppCall app; fhr = snap.pfnFillTextBuffer(ts); }
-            if (!tt_peek_copy(&snap, ts, sizeof(snap))) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&snap, ts, sizeof(snap))) return E_INVALIDARG;
             if (fhr != S_OK || snap.iCur >= snap.iEnd) break;
         }
         return S_OK;

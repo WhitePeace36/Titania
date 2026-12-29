@@ -20722,3 +20722,11 @@ src/dwrite_fontset.cpp                ^test_h31_p0_comdlg_kmt_1440\b
 src/d3dcompiler.cpp                   ^test_h31_p0_comdlg_kmt_1440\b
 src/winhttp.cpp                       ^test_h31_p0_comdlg_kmt_1440\b
 tests/test_h31_p0_comdlg_kmt_1440.c   ^test_h31_p0_comdlg_kmt_1440\b
+src/dshow_classes.cpp                 ^test_h32_comdat_b4_1440\b
+src/winrt_classes_ext.cpp             ^test_h32_comdat_b4_1440\b
+src/mshtml_dom.cpp                    ^test_h32_comdat_b4_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h32_comdat_b4_1440\b
+src/p2_web_script_classes.cpp         ^test_h32_comdat_b4_1440\b
+src/dwrite.cpp                        ^test_h32_comdat_b4_1440\b
+src/taskschd.cpp                      ^test_h32_comdat_b4_1440\b
+tests/test_h32_comdat_b4_1440.c       ^test_h32_comdat_b4_1440\b

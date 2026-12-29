@@ -25,6 +25,11 @@
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/peek_len.h"
+/* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
+template <typename T>
+static inline bool ds_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool ds_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
 #include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/mpeg_audio.h"
@@ -63,7 +68,7 @@ static inline HRESULT locked_poke_field(pthread_mutex_t &mu, const T &field, T *
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     T v = tt::locked_copy(mu, field);
-    return tt_poke_copy(out, &v, sizeof(v)) ? S_OK : E_POINTER;
+    return tt_probe_poke_copy(out, &v, sizeof(v)) ? S_OK : E_POINTER;
 }
 
 /* ================================================================== Common HRESULTs & constants */
@@ -412,13 +417,13 @@ static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string *out
     out->clear();
     if (!s) return false;
     size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
+    if (!ds_peek_wlen(s, &len)) return false;
     if (!len) return true;
     size_t bytes = 0, u16_alloc = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || len > out->max_size() ||
         !tt::checked_mul(len + 1, sizeof(char16_t), &u16_alloc)) return false;
     std::unique_ptr<WCHAR, decltype(&free)> tmp((WCHAR *)malloc(bytes), free);
-    if (!tmp || !tt_peek_copy(tmp.get(), s, bytes)) return false;
+    if (!tmp || !tt_probe_peek_copy(tmp.get(), s, bytes)) return false;
     void *probe = malloc(u16_alloc);
     asm volatile("" : "+r"(probe) :: "memory");
     if (!probe) return false;
@@ -3341,7 +3346,7 @@ static bool vfw_format_copy(const AM_MEDIA_TYPE *mt, VfwBuf &out)
         return false;
     size_t avail = (size_t)snap.cbFormat - off;
     BITMAPINFOHEADER_ bi;
-    if (!tt_peek_copy(&bi, snap.pbFormat + off, sizeof(bi))) return false;
+    if (!tt_probe_peek_copy(&bi, snap.pbFormat + off, sizeof(bi))) return false;
     if (bi.biSize < sizeof(bi) || bi.biSize > avail) return false;
     size_t extra = 0;
     if (bi.biBitCount && bi.biBitCount <= 8)
@@ -3355,7 +3360,7 @@ static bool vfw_format_copy(const AM_MEDIA_TYPE *mt, VfwBuf &out)
     size_t take = need < avail ? need : avail;
     BYTE *buf = (BYTE *)calloc(1, need);
     if (!buf) return false;
-    if (!tt_peek_copy(buf, snap.pbFormat + off, take)) { free(buf); return false; }
+    if (!tt_probe_peek_copy(buf, snap.pbFormat + off, take)) { free(buf); return false; }
     memcpy(buf, &bi, sizeof(bi));   /* pin validated header against guest TOCTOU */
     out.p.reset(buf);
     out.n = need;
@@ -3742,7 +3747,7 @@ struct StreamCtrlState {
     HRESULT start_at(pthread_mutex_t &lk, const REFERENCE_TIME *ptStart, DWORD dwCookie)
     {
         REFERENCE_TIME start_val = 0;
-        if (ptStart && (!tt_mem_readable(ptStart, sizeof(*ptStart)) || !tt_peek_copy(&start_val, ptStart, sizeof(start_val))))
+        if (ptStart && (!tt_mem_readable(ptStart, sizeof(*ptStart)) || !tt_probe_peek_copy(&start_val, ptStart, sizeof(start_val))))
             return E_POINTER;
         tt::ScopedLock l(lk);
         if (!ptStart) {
@@ -3765,7 +3770,7 @@ struct StreamCtrlState {
     HRESULT stop_at(pthread_mutex_t &lk, const REFERENCE_TIME *ptStop, BOOL bSendExtra, DWORD dwCookie)
     {
         REFERENCE_TIME stop_val = 0;
-        if (ptStop && (!tt_mem_readable(ptStop, sizeof(*ptStop)) || !tt_peek_copy(&stop_val, ptStop, sizeof(stop_val))))
+        if (ptStop && (!tt_mem_readable(ptStop, sizeof(*ptStop)) || !tt_probe_peek_copy(&stop_val, ptStop, sizeof(stop_val))))
             return E_POINTER;
         tt::ScopedLock l(lk);
         if (!ptStop) {
@@ -3790,7 +3795,7 @@ struct StreamCtrlState {
     {
         if (!pInfo || !tt_mem_writable(pInfo, sizeof(AM_STREAM_INFO_DS))) return E_POINTER;
         AM_STREAM_INFO_DS snap = tt::locked_copy(lk, info_);
-        return tt_poke_copy(pInfo, &snap, sizeof(snap)) ? S_OK : E_POINTER;
+        return tt_probe_poke_copy(pInfo, &snap, sizeof(snap)) ? S_OK : E_POINTER;
     }
 };
 
@@ -4623,7 +4628,7 @@ ULONG WINAPI GenericOutBufNeg::Release() { return pin_->Release(); }
 HRESULT WINAPI GenericOutBufNeg::SuggestAllocatorProperties(const ALLOCATOR_PROPERTIES *pprop)
 {
     ALLOCATOR_PROPERTIES prop{};
-    if (!pprop || !tt_mem_readable(pprop, sizeof(*pprop)) || !tt_peek_copy(&prop, pprop, sizeof(prop))) return E_POINTER;
+    if (!pprop || !tt_mem_readable(pprop, sizeof(*pprop)) || !tt_probe_peek_copy(&prop, pprop, sizeof(prop))) return E_POINTER;
     tt::ScopedLock l(pin_->filter_->lock_);
     pin_->rec_alloc_ = prop;
     pin_->rec_alloc_set_ = true;
@@ -5976,7 +5981,7 @@ public:
             if (!tt::checked_add((size_t)src_len, (size_t)AV_INPUT_BUFFER_PADDING_SIZE, &in_alloc)) return E_OUTOFMEMORY;
             std::unique_ptr<uint8_t, decltype(&free)> in_buf((uint8_t *)malloc(in_alloc), &free);
             if (!in_buf) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(in_buf.get(), src_p, (size_t)src_len)) return E_POINTER;
+            if (!tt_probe_peek_copy(in_buf.get(), src_p, (size_t)src_len)) return E_POINTER;
             memset(in_buf.get() + (size_t)src_len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
             src_p = in_buf.get();
             std::unique_ptr<tt::TryBuf> pcm_out(new (std::nothrow) tt::TryBuf());
@@ -6125,7 +6130,7 @@ public:
             if (!tt::checked_add((size_t)src_len, (size_t)AV_INPUT_BUFFER_PADDING_SIZE, &in_alloc)) return E_OUTOFMEMORY;
             std::unique_ptr<uint8_t, decltype(&free)> in_buf((uint8_t *)malloc(in_alloc), &free);
             if (!in_buf) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(in_buf.get(), src_p, (size_t)src_len)) return E_POINTER;
+            if (!tt_probe_peek_copy(in_buf.get(), src_p, (size_t)src_len)) return E_POINTER;
             memset(in_buf.get() + (size_t)src_len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
             bool is_seq_end = (src_len == 4 && in_buf.get()[0] == 0x00 && in_buf.get()[1] == 0x00 && in_buf.get()[2] == 0x01 && in_buf.get()[3] == 0xb7);
             std::unique_ptr<std::vector<MpegBuf>> frames(new (std::nothrow) std::vector<MpegBuf>());
@@ -6709,7 +6714,7 @@ public:
             if (!streams || !tt_mem_writable(streams, sizeof(*streams))) return E_POINTER;
             DWORD n;
             { tt::ScopedLock l(owner_->lock_); n = (DWORD)owner_->outs_.size(); }
-            return tt_poke(streams, n) ? S_OK : E_POINTER;
+            return ds_poke(streams, n) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI Info(LONG index, AM_MEDIA_TYPE **media_type, DWORD *flags, LCID *lcid,
                             DWORD *group, WCHAR **name, tt::IUnknown **object, tt::IUnknown **unknown) override
@@ -8332,14 +8337,14 @@ public:
         e.legacy = legacy;
         if (prf2) {
             REGFILTER2_ rf2{};
-            if (!tt_peek_copy(&rf2, prf2, sizeof(rf2))) return E_POINTER;
+            if (!tt_probe_peek_copy(&rf2, prf2, sizeof(rf2))) return E_POINTER;
             e.merit = rf2.dwMerit;
             auto copy_pin_mt = [](const REGPINTYPES_ *lp, ULONG nmt, GUID &maj, GUID &sub) {
                 if (!nmt || !lp) return;
                 REGPINTYPES_ rpt{};
-                if (!tt_peek_copy(&rpt, lp, sizeof(rpt))) return;
-                if (rpt.clsMajorType) tt_peek_copy(&maj, rpt.clsMajorType, sizeof(GUID));
-                if (rpt.clsMinorType) tt_peek_copy(&sub, rpt.clsMinorType, sizeof(GUID));
+                if (!tt_probe_peek_copy(&rpt, lp, sizeof(rpt))) return;
+                if (rpt.clsMajorType) tt_probe_peek_copy(&maj, rpt.clsMajorType, sizeof(GUID));
+                if (rpt.clsMinorType) tt_probe_peek_copy(&sub, rpt.clsMinorType, sizeof(GUID));
             };
             if (rf2.dwVersion == 1 && rf2.cPins > 0) {
                 size_t pb = 0;
@@ -8349,7 +8354,7 @@ public:
                 REGFILTERPINS_ pins_snap[64];
                 for (size_t base = 0; base < (size_t)rf2.cPins; ) {
                     ULONG chunk = ((size_t)rf2.cPins - base > 64) ? 64 : (ULONG)((size_t)rf2.cPins - base);
-                    if (!tt_peek_copy(pins_snap, rf2.rgPins + base, (size_t)chunk * sizeof(REGFILTERPINS_)))
+                    if (!tt_probe_peek_copy(pins_snap, rf2.rgPins + base, (size_t)chunk * sizeof(REGFILTERPINS_)))
                         return E_POINTER;
                     for (ULONG i = 0; i < chunk; ++i) {
                         const auto &p = pins_snap[i];
@@ -8372,7 +8377,7 @@ public:
                 REGFILTERPINS2_ pins_snap[64];
                 for (size_t base = 0; base < (size_t)rf2.cPins2; ) {
                     ULONG chunk = ((size_t)rf2.cPins2 - base > 64) ? 64 : (ULONG)((size_t)rf2.cPins2 - base);
-                    if (!tt_peek_copy(pins_snap, rf2.rgPins2 + base, (size_t)chunk * sizeof(REGFILTERPINS2_)))
+                    if (!tt_probe_peek_copy(pins_snap, rf2.rgPins2 + base, (size_t)chunk * sizeof(REGFILTERPINS2_)))
                         return E_POINTER;
                     for (ULONG i = 0; i < chunk; ++i) {
                         const auto &p = pins_snap[i];
@@ -9099,9 +9104,9 @@ public:
             act = actual_;
         }
         if (ppbData) *ppbData = nullptr;
-        if ((pdwLength && !tt_poke(pdwLength, sz)) ||
-            (pcbActualData && !tt_poke(pcbActualData, act)) ||
-            (ppbData && !tt_poke(ppbData, d)))
+        if ((pdwLength && !ds_poke(pdwLength, sz)) ||
+            (pcbActualData && !ds_poke(pcbActualData, act)) ||
+            (ppbData && !ds_poke(ppbData, d)))
             return E_POINTER;
         return S_OK;
     }
@@ -9124,7 +9129,7 @@ public:
     {
         WAVEFORMATEX_DS wf{};
         if (!lpWaveFormat || !tt_mem_readable(lpWaveFormat, sizeof(WAVEFORMATEX_DS)) ||
-            !tt_peek_copy(&wf, lpWaveFormat, sizeof(wf)))
+            !tt_probe_peek_copy(&wf, lpWaveFormat, sizeof(wf)))
             return E_POINTER;
         if (wf.wFormatTag != 1) return E_INVALIDARG;
         tt::ScopedLock l(lock_);
@@ -9409,8 +9414,8 @@ public:
             DWORD done = 0;
             while (done < n) {
                 DWORD k = std::min<DWORD>(n - done, (DWORD)sizeof(bounce));
-                if (!tt_peek_copy(bounce, r.p + r.pos + done, k)) { src_ok = false; break; }
-                if (!tt_poke_copy(s->buf_ + s->pos_ + done, bounce, k)) { dst_ok = false; break; }
+                if (!tt_probe_peek_copy(bounce, r.p + r.pos + done, k)) { src_ok = false; break; }
+                if (!tt_probe_poke_copy(s->buf_ + s->pos_ + done, bounce, k)) { dst_ok = false; break; }
                 done += k;
             }
             if (!src_ok) {
@@ -9756,7 +9761,7 @@ public:
                 !tt_mem_readable(mt->pbFormat, sizeof(WAVEFORMATEX_DS)))
                 return VFW_E_TYPE_NOT_ACCEPTED;
             WAVEFORMATEX_DS wfx{};
-            if (!tt_peek_copy(&wfx, mt->pbFormat, sizeof(wfx))) return VFW_E_TYPE_NOT_ACCEPTED;
+            if (!tt_probe_peek_copy(&wfx, mt->pbFormat, sizeof(wfx))) return VFW_E_TYPE_NOT_ACCEPTED;
             if (wfx.wFormatTag != 1 || wfx.nChannels == 0 || wfx.nSamplesPerSec == 0 ||
                 (wfx.wBitsPerSample != 8 && wfx.wBitsPerSample != 16))
                 return E_INVALIDARG;
@@ -9863,7 +9868,7 @@ public:
         AM_MEDIA_TYPE tmp{};
         HRESULT hr = safe_mt_copy(&tmp, snap.get());
         if (hr < 0) return hr;
-        if (!tt_poke_copy(mt, &tmp, sizeof(tmp))) {
+        if (!tt_probe_poke_copy(mt, &tmp, sizeof(tmp))) {
             safe_mt_free(&tmp);
             return E_POINTER;
         }
@@ -10301,16 +10306,16 @@ AudioStreamSampleImpl::~AudioStreamSampleImpl()
         s_val = q->start_;
         e_val = q->end_;
     }
-    if ((st && !tt_poke_copy(st, &s_val, sizeof(s_val))) ||
-        (en && !tt_poke_copy(en, &e_val, sizeof(e_val))))
+    if ((st && !tt_probe_poke_copy(st, &s_val, sizeof(s_val))) ||
+        (en && !tt_probe_poke_copy(en, &e_val, sizeof(e_val))))
         return E_POINTER;
     return S_OK;
 }
 [[gnu::noinline]] static WINAPI HRESULT am_set_sample_times(AMQueuedSample *q, const STREAM_TIME_ *st, const STREAM_TIME_ *en)
 {
     STREAM_TIME_ s_val = 0, e_val = 0;
-    if (st && (!tt_mem_readable(st, sizeof(*st)) || !tt_peek_copy(&s_val, st, sizeof(s_val)))) return E_POINTER;
-    if (en && (!tt_mem_readable(en, sizeof(*en)) || !tt_peek_copy(&e_val, en, sizeof(e_val)))) return E_POINTER;
+    if (st && (!tt_mem_readable(st, sizeof(*st)) || !tt_probe_peek_copy(&s_val, st, sizeof(s_val)))) return E_POINTER;
+    if (en && (!tt_mem_readable(en, sizeof(*en)) || !tt_probe_peek_copy(&e_val, en, sizeof(e_val)))) return E_POINTER;
     tt::ScopedLock l(*q->qpin_->lock_);
     if (st) q->start_ = s_val;
     if (en) q->end_ = e_val;
@@ -10813,11 +10818,11 @@ public:
         if (ppSurf) *ppSurf = nullptr;
         if (pRect) {
             RECT r = tt::locked_copy(*qpin_->lock_, rect_);
-            if (!tt_poke_copy(pRect, &r, sizeof(r))) return E_POINTER;
+            if (!tt_probe_poke_copy(pRect, &r, sizeof(r))) return E_POINTER;
         }
         if (ppSurf) {
             if (surf_) surf_->AddRef();
-            if (!tt_poke(ppSurf, static_cast<tt::IUnknown *>(surf_))) {
+            if (!ds_poke(ppSurf, static_cast<tt::IUnknown *>(surf_))) {
                 if (surf_) surf_->Release();
                 return E_POINTER;
             }
@@ -10827,7 +10832,7 @@ public:
     HRESULT WINAPI SetRect(const RECT *pRect) override
     {
         RECT r{};
-        if (!pRect || !tt_mem_readable(pRect, sizeof(RECT)) || !tt_peek_copy(&r, pRect, sizeof(r))) return E_POINTER;
+        if (!pRect || !tt_mem_readable(pRect, sizeof(RECT)) || !tt_probe_peek_copy(&r, pRect, sizeof(r))) return E_POINTER;
         tt::ScopedLock l(*qpin_->lock_);
         rect_ = r;
         return S_OK;
@@ -10962,14 +10967,14 @@ public:
             s_val = ds_->start_;
             e_val = ds_->end_;
         }
-        if (!tt_poke_copy(st, &s_val, sizeof(s_val)) || !tt_poke_copy(en, &e_val, sizeof(e_val))) return E_POINTER;
+        if (!tt_probe_poke_copy(st, &s_val, sizeof(s_val)) || !tt_probe_poke_copy(en, &e_val, sizeof(e_val))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetTime(REFERENCE_TIME *st, REFERENCE_TIME *en) override
     {
         REFERENCE_TIME s_val = 0, e_val = 0;
-        if (st && (!tt_mem_readable(st, sizeof(*st)) || !tt_peek_copy(&s_val, st, sizeof(s_val)))) return E_POINTER;
-        if (en && (!tt_mem_readable(en, sizeof(*en)) || !tt_peek_copy(&e_val, en, sizeof(e_val)))) return E_POINTER;
+        if (st && (!tt_mem_readable(st, sizeof(*st)) || !tt_probe_peek_copy(&s_val, st, sizeof(s_val)))) return E_POINTER;
+        if (en && (!tt_mem_readable(en, sizeof(*en)) || !tt_probe_peek_copy(&e_val, en, sizeof(e_val)))) return E_POINTER;
         tt::ScopedLock l(*ds_->qpin_->lock_);
         if (st) ds_->start_ = s_val;
         if (en) ds_->end_ = e_val;
@@ -11134,7 +11139,7 @@ public:
         {
             ALLOCATOR_PROPERTIES r{};
             if (!req || !actual || !tt_mem_readable(req, sizeof(*req)) || !tt_mem_writable(actual, sizeof(*actual)) ||
-                !tt_peek_copy(&r, req, sizeof(r)))
+                !tt_probe_peek_copy(&r, req, sizeof(r)))
                 return E_POINTER;
             if (r.cbAlign <= 0) return (HRESULT)0x8004020Eu; /* VFW_E_BADALIGN */
             ALLOCATOR_PROPERTIES p{};
@@ -11147,7 +11152,7 @@ public:
                 props_.cbPrefix = 0;
                 p = props_;
             }
-            return tt_poke_copy(actual, &p, sizeof(p)) ? S_OK : E_POINTER;
+            return tt_probe_poke_copy(actual, &p, sizeof(p)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI GetProperties(ALLOCATOR_PROPERTIES *props) override
         {
@@ -11158,7 +11163,7 @@ public:
                 props_.cbBuffer = calc_buf_size_locked();
                 p = props_;
             }
-            return tt_poke_copy(props, &p, sizeof(p)) ? S_OK : E_POINTER;
+            return tt_probe_poke_copy(props, &p, sizeof(p)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI Commit() override
         {
@@ -11262,7 +11267,7 @@ public:
             auto *ms = new (std::nothrow) DDAllocatorSample(ds, (BYTE *)ddsd.lpSurface, sz, &mt, expose_mt);
             ds::mt_free(&mt);
             if (!ms) return abort_lock(E_OUTOFMEMORY);
-            if (!tt_poke(out, static_cast<IMediaSample_ *>(ms))) {
+            if (!ds_poke(out, static_cast<IMediaSample_ *>(ms))) {
                 ms->ds_ = nullptr;
                 ms->Release();
                 return abort_lock(E_POINTER);
@@ -13554,7 +13559,7 @@ HRESULT WINAPI FileWriterPersistStream::GetSizeMax(uint64_t *pcbSize)
     if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(*pcbSize))) return E_POINTER;
     uint64_t sz;
     { tt::ScopedLock l(owner_->lock_); sz = 3 * sizeof(DWORD) + (uint64_t)owner_->file_.size() * sizeof(char16_t); }
-    return tt_poke_copy(pcbSize, &sz, sizeof(sz)) ? S_OK : E_POINTER;
+    return tt_probe_poke_copy(pcbSize, &sz, sizeof(sz)) ? S_OK : E_POINTER;
 }
 
 HRESULT WINAPI FileWriterSink::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
@@ -14019,8 +14024,8 @@ HRESULT WINAPI AviMuxInterleavingTearOff::get_Mode(int *pMode)
 HRESULT WINAPI AviMuxInterleavingTearOff::put_Interleaving(const REFERENCE_TIME *prtInterleave, const REFERENCE_TIME *prtPreroll)
 {
     REFERENCE_TIME iv = 0, pr = 0;
-    if (prtInterleave && (!tt_mem_readable(prtInterleave, sizeof(*prtInterleave)) || !tt_peek_copy(&iv, prtInterleave, sizeof(iv)))) return E_POINTER;
-    if (prtPreroll && (!tt_mem_readable(prtPreroll, sizeof(*prtPreroll)) || !tt_peek_copy(&pr, prtPreroll, sizeof(pr)))) return E_POINTER;
+    if (prtInterleave && (!tt_mem_readable(prtInterleave, sizeof(*prtInterleave)) || !tt_probe_peek_copy(&iv, prtInterleave, sizeof(iv)))) return E_POINTER;
+    if (prtPreroll && (!tt_mem_readable(prtPreroll, sizeof(*prtPreroll)) || !tt_probe_peek_copy(&pr, prtPreroll, sizeof(pr)))) return E_POINTER;
     tt::ScopedLock l(owner_->lock_);
     if (prtInterleave) owner_->interleave_time_ = iv;
     if (prtPreroll) owner_->preroll_time_ = pr;
@@ -14036,8 +14041,8 @@ HRESULT WINAPI AviMuxInterleavingTearOff::get_Interleaving(REFERENCE_TIME *prtIn
         iv = owner_->interleave_time_;
         pr = owner_->preroll_time_;
     }
-    if ((prtInterleave && !tt_poke_copy(prtInterleave, &iv, sizeof(iv))) ||
-        (prtPreroll && !tt_poke_copy(prtPreroll, &pr, sizeof(pr))))
+    if ((prtInterleave && !tt_probe_poke_copy(prtInterleave, &iv, sizeof(iv))) ||
+        (prtPreroll && !tt_probe_poke_copy(prtPreroll, &pr, sizeof(pr))))
         return E_POINTER;
     return S_OK;
 }
@@ -14850,7 +14855,7 @@ public:
                     if (ok && pCategory && !pin_matches_category(p, want_cat)) ok = false;
                     if (ok && pType && !pin_matches_type(p, want_type)) ok = false;
                     if (ok && idx++ == num) {
-                        if (!tt_poke(ppPin, p)) return E_POINTER;
+                        if (!ds_poke(ppPin, p)) return E_POINTER;
                         refs.give(p);
                         return S_OK;
                     }
@@ -14993,7 +14998,7 @@ public:
         LONG sz;
         { tt::AppCall app; sz = sample_->GetSize(); }
         DWORD v = sz > 0 ? (DWORD)sz : 0;
-        return tt_poke(pcbMaxLength, v) ? S_OK : E_POINTER;
+        return ds_poke(pcbMaxLength, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetBufferAndLength(BYTE **ppBuffer, DWORD *pcbLength) override
     {
@@ -15010,9 +15015,9 @@ public:
             HRESULT hr;
             { tt::AppCall app; hr = sample_->GetPointer(&ptr); }
             if (hr < 0) return hr;
-            if (!tt_poke(ppBuffer, ptr)) return E_POINTER;
+            if (!ds_poke(ppBuffer, ptr)) return E_POINTER;
         }
-        if (pcbLength && !tt_poke(pcbLength, len)) return E_POINTER;
+        if (pcbLength && !ds_poke(pcbLength, len)) return E_POINTER;
         return S_OK;
     }
     DWORD length() const { return len_; }
@@ -16016,8 +16021,8 @@ public:
     HRESULT WINAPI SetPositions(LONGLONG *c, DWORD cf, LONGLONG *st, DWORD sf) override
     {
         LONGLONG cv = 0, sv = 0;
-        bool set_c = ((cf & 0x3u) == 1 && c && tt_mem_readable(c, sizeof(*c)) && tt_peek_copy(&cv, c, sizeof(cv)));
-        bool set_s = ((sf & 0x3u) == 1 && st && tt_mem_readable(st, sizeof(*st)) && tt_peek_copy(&sv, st, sizeof(sv)));
+        bool set_c = ((cf & 0x3u) == 1 && c && tt_mem_readable(c, sizeof(*c)) && tt_probe_peek_copy(&cv, c, sizeof(cv)));
+        bool set_s = ((sf & 0x3u) == 1 && st && tt_mem_readable(st, sizeof(*st)) && tt_probe_peek_copy(&sv, st, sizeof(sv)));
         tt::ScopedLock l(mu_);
         if (set_c) cur_ = cv;
         if (set_s) stop_ = sv;
@@ -16032,7 +16037,7 @@ public:
             cv = cur_;
             sv = stop_;
         }
-        if ((c && !tt_poke_copy(c, &cv, sizeof(cv))) || (st && !tt_poke_copy(st, &sv, sizeof(sv)))) return E_POINTER;
+        if ((c && !tt_probe_poke_copy(c, &cv, sizeof(cv))) || (st && !tt_probe_poke_copy(st, &sv, sizeof(sv)))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetAvailable(LONGLONG *e, LONGLONG *l) override
@@ -16040,7 +16045,7 @@ public:
         if ((e && !tt_mem_writable(e, sizeof(*e))) || (l && !tt_mem_writable(l, sizeof(*l)))) return E_POINTER;
         LONGLONG sv = tt::locked_copy(mu_, stop_);
         LONGLONG z = 0;
-        if ((e && !tt_poke_copy(e, &z, sizeof(z))) || (l && !tt_poke_copy(l, &sv, sizeof(sv)))) return E_POINTER;
+        if ((e && !tt_probe_poke_copy(e, &z, sizeof(z))) || (l && !tt_probe_poke_copy(l, &sv, sizeof(sv)))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetRate(double r) override { if (!(r > 0.0)) return E_INVALIDARG; /* L1: NaN too */ tt::ScopedLock l(mu_); rate_ = r; return S_OK; }
@@ -16874,7 +16879,7 @@ HRESULT WINAPI DvdControl2TearOff::SelectParentalLevel(ULONG level)
 HRESULT WINAPI DvdControl2TearOff::SelectParentalCountry(BYTE country[2])
 {
     BYTE cc[2]{};
-    if (!country || !tt_mem_readable(country, 2) || !tt_peek_copy(cc, country, 2)) return E_POINTER;
+    if (!country || !tt_mem_readable(country, 2) || !tt_probe_peek_copy(cc, country, 2)) return E_POINTER;
     tt::ScopedLock l(owner_->lock_);
     owner_->country_[0] = cc[0];
     owner_->country_[1] = cc[1];
@@ -16904,7 +16909,7 @@ HRESULT WINAPI DvdInfo2TearOff::GetPlayerParentalLevel(ULONG *level, BYTE countr
         cc[0] = owner_->country_[0];
         cc[1] = owner_->country_[1];
     }
-    if ((level && !tt_poke(level, lvl)) || (country_code && !tt_poke_copy(country_code, cc, 2))) return E_POINTER;
+    if ((level && !ds_poke(level, lvl)) || (country_code && !tt_probe_poke_copy(country_code, cc, 2))) return E_POINTER;
     return S_OK;
 }
 struct IDvdState_ds : tt::IUnknown {
@@ -16991,14 +16996,14 @@ HRESULT WINAPI DvdInfo2TearOff::GetDVDDirectory(WCHAR *path, ULONG size, ULONG *
     std::u16string dir;
     { tt::ScopedLock l(owner_->lock_); dir = owner_->dvd_dir_; }
     ULONG need = (ULONG)(dir.size() + 1);
-    if (!tt_poke(ret_size, need)) return E_POINTER;
+    if (!ds_poke(ret_size, need)) return E_POINTER;
     if (!path || size == 0) return S_OK;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)size, sizeof(WCHAR), &bytes) || !tt_mem_writable(path, bytes)) return E_POINTER;
     ULONG copy = std::min<ULONG>(size - 1, (ULONG)dir.size());
     WCHAR nul = 0;
-    if ((copy > 0 && !tt_poke_copy(path, dir.data(), copy * sizeof(WCHAR))) ||
-        !tt_poke_copy(path + copy, &nul, sizeof(WCHAR)))
+    if ((copy > 0 && !tt_probe_poke_copy(path, dir.data(), copy * sizeof(WCHAR))) ||
+        !tt_probe_poke_copy(path + copy, &nul, sizeof(WCHAR)))
         return E_POINTER;
     return size >= need ? S_OK : S_FALSE;
 }
@@ -17205,7 +17210,7 @@ public:
         if (!st || !sp || !tt_mem_writable(st, sizeof(*st)) || !tt_mem_writable(sp, sizeof(*sp))) return E_POINTER;
         REFERENCE_TIME a, b;
         { tt::ScopedLock l(lock_); a = start_; b = stop_; }
-        if (!tt_poke_copy(st, &a, sizeof(a)) || !tt_poke_copy(sp, &b, sizeof(b))) return E_POINTER;
+        if (!tt_probe_poke_copy(st, &a, sizeof(a)) || !tt_probe_poke_copy(sp, &b, sizeof(b))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetStartStop2(double *st, double *sp) override
@@ -17214,7 +17219,7 @@ public:
         REFERENCE_TIME a, b;
         { tt::ScopedLock l(lock_); a = start_; b = stop_; }
         double da = (double)a / 1e7, db = (double)b / 1e7;
-        if (!tt_poke_copy(st, &da, sizeof(da)) || !tt_poke_copy(sp, &db, sizeof(db))) return E_POINTER;
+        if (!tt_probe_poke_copy(st, &da, sizeof(da)) || !tt_probe_poke_copy(sp, &db, sizeof(db))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI FixTimes(REFERENCE_TIME *st, REFERENCE_TIME *sp) override
@@ -17536,14 +17541,14 @@ HRESULT WINAPI AMTimelineGroupTearOff::IsSmartRecompressFormatSet(BOOL *s)
     if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER;
     BOOL v;
     { tt::ScopedLock l(owner_->lock_); v = owner_->smart_recomp_mt_ ? TRUE : FALSE; }
-    return tt_poke(s, v) ? S_OK : E_POINTER;
+    return ds_poke(s, v) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI AMTimelineGroupTearOff::IsRecompressFormatDirty(BOOL *d)
 {
     if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER;
     BOOL v;
     { tt::ScopedLock l(owner_->lock_); v = owner_->smart_recomp_dirty_ ? TRUE : FALSE; }
-    return tt_poke(d, v) ? S_OK : E_POINTER;
+    return ds_poke(d, v) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI AMTimelineGroupTearOff::ClearRecompressFormatDirty()
 {
@@ -17655,7 +17660,7 @@ public:
         if (!count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
         LONG n;
         { tt::ScopedLock l(lock_); n = (LONG)groups_.size(); }
-        return tt_poke(count, n) ? S_OK : E_POINTER;
+        return ds_poke(count, n) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI ClearAllGroups() override
     {
@@ -17695,9 +17700,9 @@ public:
         return S_OK;
     }
     HRESULT WINAPI ValidateSourceNames(LONG, tt::IUnknown *, LONG_PTR) override { return S_OK; }
-    HRESULT WINAPI SetDefaultTransition(GUID *g) override { GUID v{}; if (!g || !tt_mem_readable(g, sizeof(GUID)) || !tt_peek_copy(&v, g, sizeof(v))) return E_POINTER; tt::ScopedLock l(lock_); def_trans_ = v; return S_OK; }
+    HRESULT WINAPI SetDefaultTransition(GUID *g) override { GUID v{}; if (!g || !tt_mem_readable(g, sizeof(GUID)) || !tt_probe_peek_copy(&v, g, sizeof(v))) return E_POINTER; tt::ScopedLock l(lock_); def_trans_ = v; return S_OK; }
     HRESULT WINAPI GetDefaultTransition(GUID *g) override { return locked_poke_field(lock_, def_trans_, g); }
-    HRESULT WINAPI SetDefaultEffect(GUID *g) override { GUID v{}; if (!g || !tt_mem_readable(g, sizeof(GUID)) || !tt_peek_copy(&v, g, sizeof(v))) return E_POINTER; tt::ScopedLock l(lock_); def_eff_ = v; return S_OK; }
+    HRESULT WINAPI SetDefaultEffect(GUID *g) override { GUID v{}; if (!g || !tt_mem_readable(g, sizeof(GUID)) || !tt_probe_peek_copy(&v, g, sizeof(v))) return E_POINTER; tt::ScopedLock l(lock_); def_eff_ = v; return S_OK; }
     HRESULT WINAPI GetDefaultEffect(GUID *g) override { return locked_poke_field(lock_, def_eff_, g); }
     HRESULT WINAPI SetDefaultTransitionB(BSTR) override { return S_OK; }
     HRESULT WINAPI GetDefaultTransitionB(BSTR *b) override { if (!b || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; pthread_mutex_lock(&lock_); GUID g = def_trans_; pthread_mutex_unlock(&lock_); *b = alloc_bstr_u16(guid_to_u16(g)); return *b ? S_OK : E_OUTOFMEMORY; }
@@ -18010,7 +18015,7 @@ public:
             if (!filter_) return E_INVALIDARG;
             n = (LONG)streams_.size();
         }
-        return tt_poke(pVal, n) ? S_OK : E_POINTER;
+        return ds_poke(pVal, n) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_CurrentStream(LONG *pVal) override
     {
@@ -18036,7 +18041,7 @@ public:
             if (cur_stream_ < 0 || (size_t)cur_stream_ >= streams_.size()) return E_INVALIDARG;
             g = streams_[(size_t)cur_stream_]->majortype;
         }
-        return tt_poke_copy(pVal, &g, sizeof(g)) ? S_OK : E_POINTER;
+        return tt_probe_poke_copy(pVal, &g, sizeof(g)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_StreamTypeB(BSTR *pVal) override
     {
@@ -18056,7 +18061,7 @@ public:
             if (streams_.empty()) return E_INVALIDARG;
             d = duration_;
         }
-        return tt_poke_copy(pVal, &d, sizeof(d)) ? S_OK : E_POINTER;
+        return tt_probe_poke_copy(pVal, &d, sizeof(d)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_Filename(BSTR *pVal) override
     {
@@ -18219,7 +18224,7 @@ public:
                 return (HRESULT)0x80040200 /* VFW_E_INVALIDMEDIATYPE */;
             fps = ((size_t)cur_stream_ < stream_fps_.size()) ? stream_fps_[(size_t)cur_stream_] : 0.0;
         }
-        return tt_poke_copy(pVal, &fps, sizeof(fps)) ? S_OK : E_POINTER;
+        return tt_probe_poke_copy(pVal, &fps, sizeof(fps)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI EnterBitmapGrabMode(double) override { return S_OK; }
 };
@@ -18520,8 +18525,8 @@ HRESULT WINAPI ResizerPropsTearOff::GetFullCropRegion(LONG *sx, LONG *sy, LONG *
         v[0] = owner_->src_x_; v[1] = owner_->src_y_; v[2] = owner_->src_w_; v[3] = owner_->src_h_;
         v[4] = owner_->dst_x_; v[5] = owner_->dst_y_; v[6] = owner_->dst_w_; v[7] = owner_->dst_h_;
     }
-    if (!tt_poke(sx, v[0]) || !tt_poke(sy, v[1]) || !tt_poke(sw, v[2]) || !tt_poke(sh, v[3]) ||
-        !tt_poke(dx, v[4]) || !tt_poke(dy, v[5]) || !tt_poke(dw, v[6]) || !tt_poke(dh, v[7]))
+    if (!ds_poke(sx, v[0]) || !ds_poke(sy, v[1]) || !ds_poke(sw, v[2]) || !ds_poke(sh, v[3]) ||
+        !ds_poke(dx, v[4]) || !ds_poke(dy, v[5]) || !ds_poke(dw, v[6]) || !ds_poke(dh, v[7]))
         return E_POINTER;
     return S_OK;
 }
@@ -18894,7 +18899,7 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
         LONG n;
         { tt::ScopedLock l(lock_); n = (LONG)attrs_.size(); }
-        return tt_poke(p, n) ? S_OK : E_POINTER;
+        return ds_poke(p, n) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI getAttributeName(LONG idx, BSTR *pb) override
     {
@@ -18969,7 +18974,7 @@ public:
         if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER;
         LONG n;
         { tt::ScopedLock l(lock_); n = (LONG)items_.size(); }
-        return tt_poke(pl, n) ? S_OK : E_POINTER;
+        return ds_poke(pl, n) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_name(BSTR *pb) override
     {
@@ -18994,7 +18999,7 @@ public:
         if (!pl || !tt_mem_writable(pl, sizeof(*pl))) return E_POINTER;
         LONG n;
         { tt::ScopedLock l(lock_); n = (LONG)attrs_.size(); }
-        return tt_poke(pl, n) ? S_OK : E_POINTER;
+        return ds_poke(pl, n) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_attributeName(LONG idx, BSTR *pb) override
     {
@@ -19288,8 +19293,8 @@ public:
             buf->push_back(cd);
             ++k;
         }
-        if (k > 0 && !tt_poke_copy(out, buf->data(), (size_t)k * sizeof(*out))) return E_POINTER;
-        if (got && !tt_poke(got, k)) return E_POINTER;
+        if (k > 0 && !tt_probe_poke_copy(out, buf->data(), (size_t)k * sizeof(*out))) return E_POINTER;
+        if (got && !ds_poke(got, k)) return E_POINTER;
         for (const auto &cd : *buf) if (cd.pUnk) out_refs.give(cd.pUnk);
         return k == n ? S_OK : S_FALSE;
     }
@@ -19413,7 +19418,7 @@ public:
         DWORD cookie = next_cookie_++;
         sinks_[cookie] = std::move(sp);
         pthread_mutex_unlock(&lock_);
-        if (!tt_poke(pdwCookie, cookie)) {
+        if (!ds_poke(pdwCookie, cookie)) {
             std::shared_ptr<tt::IUnknown> removed;
             pthread_mutex_lock(&lock_);
             auto it = sinks_.find(cookie);
@@ -21355,8 +21360,8 @@ public:
             }
             staged[got++] = sd;
         }
-        if (got && !tt_poke_copy(rgelt, staged, (size_t)got * sizeof(STATDATA_wmp))) return E_POINTER;
-        if (pceltFetched && !tt_poke_copy(pceltFetched, &got, sizeof(got))) return E_POINTER;
+        if (got && !tt_probe_poke_copy(rgelt, staged, (size_t)got * sizeof(STATDATA_wmp))) return E_POINTER;
+        if (pceltFetched && !tt_probe_poke_copy(pceltFetched, &got, sizeof(got))) return E_POINTER;
         for (ULONG i = 0; i < got; ++i) if (staged[i].pAdvSink) refs.give(staged[i].pAdvSink);
         idx_ += got;
         return got == celt ? S_OK : S_FALSE;
@@ -21409,7 +21414,7 @@ HRESULT WINAPI WmpOleObjectTearOff::GetMoniker(DWORD, DWORD, void **o)
     if (!held) return E_OUTOFMEMORY;
     refs.hold(held, [](void *x) { delete static_cast<std::shared_ptr<tt::IUnknown> *>(x); });
     if (!tt::com_addref_safe(raw)) return E_POINTER;
-    if (!tt_poke_copy(o, &raw, sizeof(raw))) { tt::com_release_safe(raw); return E_POINTER; }
+    if (!tt_probe_poke_copy(o, &raw, sizeof(raw))) { tt::com_release_safe(raw); return E_POINTER; }
     return S_OK;
 }
 HRESULT WINAPI WmpOleObjectTearOff::EnumVerbs(void **o)

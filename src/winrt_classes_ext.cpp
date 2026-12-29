@@ -25,6 +25,11 @@
 #include "util/bluez_dbus.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+/* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
+template <typename T>
+static inline bool wr_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool wr_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/plain_lock.h"
@@ -222,7 +227,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         T *p = get(owner);
-        if (!tt_poke(out, p)) {
+        if (!wr_poke(out, p)) {
             if (p) tt::com_release_safe(p);
             return E_POINTER;
         }
@@ -258,7 +263,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         T *p = detach(owner);
-        if (!tt_poke(out, p)) {
+        if (!wr_poke(out, p)) {
             if (p) tt::com_release_safe(p);
             return E_POINTER;
         }
@@ -1000,7 +1005,7 @@ public:
         refs.hold(node, WinrtDelegateBox<IAsyncActionCompletedHandler_>::release_cb);
         IAsyncActionCompletedHandler_ *h = node->ptr;
         { tt::AppCall app; h->AddRef(); }
-        if (!tt_poke(handler, h)) {
+        if (!wr_poke(handler, h)) {
             tt::com_release_safe(h);
             return E_POINTER;
         }
@@ -1540,7 +1545,7 @@ public:
         SelfPin self_pin(static_cast<IIterator_<tt::IInspectable *> *>(this));
         tt::IInspectable *el = items_[idx_];
         if (el) { tt::AppCall app; el->AddRef(); }
-        if (!tt_poke(cur, el)) { if (el) tt::com_release_safe(el); return E_POINTER; }
+        if (!wr_poke(cur, el)) { if (el) tt::com_release_safe(el); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_HasCurrent(uint8_t *has) override { if (!tt_probe_write_obj(has)) return E_POINTER; *has = idx_ < items_.size(); return S_OK; }
@@ -1573,9 +1578,9 @@ public:
             }
             staged->push_back(el);
         }
-        if (n && !tt_poke_copy(val, staged->data(), (size_t)n * sizeof(void *))) return E_POINTER;
-        if (!tt_poke(actual, n)) {
-            if (n) tt_poke_zero(val, (size_t)n * sizeof(void *));
+        if (n && !tt_probe_poke_copy(val, staged->data(), (size_t)n * sizeof(void *))) return E_POINTER;
+        if (!wr_poke(actual, n)) {
+            if (n) wr_poke_zero(val, (size_t)n * sizeof(void *));
             return E_POINTER;
         }
         idx_ += n;
@@ -2462,7 +2467,7 @@ public:
         refs.undo(stm);
         auto *op = new (std::nothrow) CompletedAsyncOp<uint32_t>(IID_IAsyncOp_UINT32, written, whr);
         if (!op) return E_OUTOFMEMORY;
-        if (!tt_poke(operation, static_cast<IAsyncOperation_<uint32_t> *>(op))) { op->Release(); return E_POINTER; }
+        if (!wr_poke(operation, static_cast<IAsyncOperation_<uint32_t> *>(op))) { op->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI FlushAsync(IAsyncOperation_<uint8_t> **operation) override
@@ -2521,7 +2526,7 @@ public:
         refs.undo(stm);
         auto *op = new (std::nothrow) CompletedAsyncOp<uint8_t>(IID_IAsyncOp_Boolean, fhr < 0 ? 0 : 1, fhr < 0 ? fhr : S_OK);
         if (!op) return E_OUTOFMEMORY;
-        if (!tt_poke(operation, static_cast<IAsyncOperation_<uint8_t> *>(op))) { op->Release(); return E_POINTER; }
+        if (!wr_poke(operation, static_cast<IAsyncOperation_<uint8_t> *>(op))) { op->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI DetachBuffer(IBuffer_ **buffer) override
@@ -2893,7 +2898,7 @@ public:
         if (!src || !tt_mem_readable(src, bytes)) return E_POINTER;
         auto **snap = (tt::IInspectable **)malloc(bytes);
         if (!snap) return E_OUTOFMEMORY;
-        if (!tt_peek_copy(snap, src, bytes)) { free(snap); return E_POINTER; }
+        if (!tt_probe_peek_copy(snap, src, bytes)) { free(snap); return E_POINTER; }
         for (uint32_t i = 0; i < count; ++i) {
             if (snap[i] && !tt_probe_com_iface(snap[i], 3, true)) { free(snap); return E_INVALIDARG; }
         }
@@ -3106,8 +3111,8 @@ public:
             }
             dst[i] = el;
         }
-        if (!tt_poke(sz, obj_count_) || !tt_poke(v, dst)) {
-            tt_poke(sz, 0u);
+        if (!wr_poke(sz, obj_count_) || !wr_poke(v, dst)) {
+            wr_poke(sz, 0u);
             return E_POINTER;
         }
         for (uint32_t i = 0; i < obj_count_; ++i) if (obj_arr_[i]) refs.give(obj_arr_[i]);
@@ -4717,7 +4722,7 @@ public:
             handlers_.push_back({ tok, handler });
         }
         EventRegistrationToken out_tok = { tok };
-        if (!tt_poke_copy(cookie, &out_tok, sizeof(out_tok))) {
+        if (!tt_probe_poke_copy(cookie, &out_tok, sizeof(out_tok))) {
             tt::IUnknown *drop = nullptr;
             {
                 tt::ScopedLock lk(mu_);
@@ -5049,7 +5054,7 @@ public:
         tt::IInspectable *c = content_;
         if (c) {
             { tt::AppCall app; c->AddRef(); }
-            if (!tt_poke(v, c)) { tt::com_release_safe(c); return E_POINTER; }
+            if (!wr_poke(v, c)) { tt::com_release_safe(c); return E_POINTER; }
         }
         return S_OK;
     }
@@ -5091,7 +5096,7 @@ class ToastNotificationFactory final : public tt::IActivationFactory {
             auto *obj = new (std::nothrow) ToastNotificationImpl(content);
             if (!obj) return E_OUTOFMEMORY;
             refs.give(content);
-            if (!tt_poke(value, static_cast<IToastNotification_ *>(obj))) { obj->Release(); return E_POINTER; }
+            if (!wr_poke(value, static_cast<IToastNotification_ *>(obj))) { obj->Release(); return E_POINTER; }
             return S_OK;
         }
     };
@@ -6875,13 +6880,13 @@ class CoreTextEditContextImpl final : public ICoreTextEditContext_ {
             }
             handlers_.push_back({ tok, h });
             l.unlock();
-            if (!tt_poke_copy(&t->value, &tok, sizeof tok)) {
+            if (!tt_probe_poke_copy(&t->value, &tok, sizeof tok)) {
                 remove_handler({ tok });
                 return E_POINTER;
             }
             return S_OK;
         }
-        return tt_poke_copy(&t->value, &tok, sizeof tok) ? S_OK : E_POINTER;
+        return tt_probe_poke_copy(&t->value, &tok, sizeof tok) ? S_OK : E_POINTER;
     }
     HRESULT remove_handler(EventRegistrationToken t)
     {
@@ -8262,7 +8267,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             c->release();
             return E_OUTOFMEMORY;
         }
-        if (!tt_poke_copy(&tok->value, &t, sizeof(t))) {
+        if (!tt_probe_poke_copy(&tok->value, &t, sizeof(t))) {
             HandlerBox *drop = nullptr;
             {
                 tt::ScopedLock l(c->mu);
@@ -9422,7 +9427,7 @@ public:
         slot_u.end();
         if (oom) { slot->drop(); return E_OUTOFMEMORY; }
         EventRegistrationToken out_tok = { tok };
-        if (!tt_poke_copy(t, &out_tok, sizeof(out_tok))) {
+        if (!tt_probe_poke_copy(t, &out_tok, sizeof(out_tok))) {
             StoppedSlot *old = nullptr;
             {
                 tt::ScopedLock l(mu_);
@@ -10010,7 +10015,7 @@ public:
             if (closed_) return RO_E_CLOSED_;
             if (surf_) { surf_->grab(); s = surf_; }
         }
-        if (s && !tt_poke(v, static_cast<IDirect3DSurface_wgc_ *>(s))) { s->Release(); return E_POINTER; }
+        if (s && !wr_poke(v, static_cast<IDirect3DSurface_wgc_ *>(s))) { s->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_SystemRelativeTime(WinRtTimeSpan *v) override
@@ -10088,7 +10093,7 @@ public:
         { tt::AppCall app; h->AddRef(); }
         { tt::ScopedLock l(mu_); closed_handlers_.push_back({ tok, h }); }
         EventRegistrationToken out_tok = { tok };
-        if (!tt_poke_copy(t, &out_tok, sizeof(out_tok))) {
+        if (!tt_probe_poke_copy(t, &out_tok, sizeof(out_tok))) {
             tt::IUnknown *drop = nullptr;
             {
                 tt::ScopedLock l(mu_);
@@ -10555,7 +10560,7 @@ public:
             f = queue_.front();
             queue_.erase(queue_.begin());
         }
-        if (f && !tt_poke(result, f)) { f->Release(); return E_POINTER; }
+        if (f && !wr_poke(result, f)) { f->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI add_FrameArrived(tt::IUnknown *h, EventRegistrationToken *t) override
@@ -10580,7 +10585,7 @@ public:
         box_u.end();
         if (oom) { box->release(); return E_OUTOFMEMORY; }
         if (was_closed) { box->release(); return RO_E_CLOSED_; }
-        if (!tt_poke_copy(&t->value, &tok, sizeof(tok))) {
+        if (!tt_probe_poke_copy(&t->value, &tok, sizeof(tok))) {
             WinrtDelegateBox<tt::IUnknown> *drop = nullptr;
             {
                 tt::ScopedLock l(mu_);
@@ -10617,7 +10622,7 @@ public:
         if (!tt::com_addref_safe(item)) return E_INVALIDARG;
         auto *sess = new (std::nothrow) GraphicsCaptureSessionImpl(this, item);
         if (!sess) { tt::com_release_safe(item); return E_OUTOFMEMORY; }
-        if (!tt_poke(result, static_cast<IGraphicsCaptureSession_ *>(sess))) { sess->Release(); return E_POINTER; }
+        if (!wr_poke(result, static_cast<IGraphicsCaptureSession_ *>(sess))) { sess->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_DispatcherQueue(tt::IInspectable **v) override
@@ -11288,7 +11293,7 @@ public:
             tt::UnwindUndo b_undo(b, [](void *p) { static_cast<CbBox<tt::IUnknown> *>(p)->release(); });
             tt::IUnknown *out_h = b->p;
             { tt::AppCall app; out_h->AddRef(); }
-            if (!tt_poke(h, out_h)) {
+            if (!wr_poke(h, out_h)) {
                 tt::com_release_safe(out_h);
                 b_undo.end();
                 b->release();
@@ -11345,7 +11350,7 @@ public:
             tt::UnwindUndo b_undo(b, [](void *p) { static_cast<CbBox<IAsyncOpProgCompleted_Deploy_> *>(p)->release(); });
             IAsyncOpProgCompleted_Deploy_ *out_h = b->p;
             { tt::AppCall app; out_h->AddRef(); }
-            if (!tt_poke(h, out_h)) {
+            if (!wr_poke(h, out_h)) {
                 tt::com_release_safe(out_h);
                 b_undo.end();
                 b->release();
@@ -11529,7 +11534,7 @@ public:
         if (i >= items_.size()) return E_BOUNDS;
         tt::IInspectable *el = items_[i];
         if (el) { tt::AppCall app; el->AddRef(); }
-        if (!tt_poke(v, el)) {
+        if (!wr_poke(v, el)) {
             if (el) tt::com_release_safe(el);
             return E_POINTER;
         }
@@ -11579,7 +11584,7 @@ class InspectableVectorViewImpl final : public IVectorView_<tt::IInspectable *> 
             SelfPin self_pin(static_cast<IVectorView_<tt::IInspectable *> *>(outer));
             auto *it = InspectableVectorIteratorImpl::make(outer->itor_iid_, outer->items_);
             if (!it) return E_OUTOFMEMORY;
-            if (!tt_poke(first, static_cast<IIterator_<tt::IInspectable *> *>(it))) { it->Release(); return E_POINTER; }
+            if (!wr_poke(first, static_cast<IIterator_<tt::IInspectable *> *>(it))) { it->Release(); return E_POINTER; }
             return S_OK;
         }
     } iter_;
@@ -11616,7 +11621,7 @@ public:
         SelfPin self_pin(static_cast<IVectorView_<tt::IInspectable *> *>(this));
         tt::IInspectable *el = items_[idx];
         if (el) { tt::AppCall app; el->AddRef(); }
-        if (!tt_poke(val, el)) {
+        if (!wr_poke(val, el)) {
             if (el) tt::com_release_safe(el);
             return E_POINTER;
         }
@@ -11875,7 +11880,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
             }
             auto *res = new (std::nothrow) CompletedAsyncAction(hr);
             if (!res) return E_OUTOFMEMORY;
-            if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+            if (!wr_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
             return S_OK;
         }
         auto cp = tt_copy_file_over;
@@ -11887,13 +11892,13 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
             auto *res = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_StorageFile_pm_, nf, S_OK, true);
             nf->Release();
             if (!res) return E_OUTOFMEMORY;
-            if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+            if (!wr_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
             return S_OK;
         }
         DWORD e = tt_get_last_error();
         auto *res = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_StorageFile_pm_, nullptr, pm_hr_from_win32(e ? e : 2), true);
         if (!res) return E_OUTOFMEMORY;
-        if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+        if (!wr_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
         return S_OK;
     }
 public:
@@ -11949,7 +11954,7 @@ public:
         auto *res = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_StorageStreamTx_pm_, tx, hr >= 0 ? S_OK : hr, true);
         if (tx) tx->Release();
         if (!res) return E_OUTOFMEMORY;
-        if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+        if (!wr_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI CopyOverloadDefaultNameAndOptions(IStorageFolder_pm_ *dst, tt::IInspectable **op) override { return copy_or_move(dst, nullptr, 2, false, op); }
@@ -11985,7 +11990,7 @@ public:
         hr = (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), FALSE)) ? S_OK : pm_hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
         auto *res = new (std::nothrow) CompletedAsyncAction(hr);
         if (!res) return E_OUTOFMEMORY;
-        if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+        if (!wr_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI MoveOverloadDefaultNameAndOptions(IStorageFolder_pm_ *dst, tt::IInspectable **op) override { return copy_or_move(dst, nullptr, 2, true, op); }
@@ -12028,7 +12033,7 @@ public:
         }
         auto *res = new (std::nothrow) CompletedAsyncAction(hr);
         if (!res) return E_OUTOFMEMORY;
-        if (!tt_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
+        if (!wr_poke(op, static_cast<tt::IInspectable *>(res))) { res->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -12920,7 +12925,7 @@ public:
         }
         DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(ext_hr);
         if (!o) return E_OUTOFMEMORY;
-        if (!tt_poke(op, static_cast<tt::IInspectable *>(o))) { o->Release(); return E_POINTER; }
+        if (!wr_poke(op, static_cast<tt::IInspectable *>(o))) { o->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI UpdatePackageAsync(tt::IInspectable *uri, tt::IInspectable *deps, uint32_t opts, tt::IInspectable **op) override
@@ -12996,7 +13001,7 @@ public:
         }
         DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(ext_hr);
         if (!o) return E_OUTOFMEMORY;
-        if (!tt_poke(op, static_cast<tt::IInspectable *>(o))) { o->Release(); return E_POINTER; }
+        if (!wr_poke(op, static_cast<tt::IInspectable *>(o))) { o->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI FindPackages(IIterable_<tt::IInspectable *> **pkgs) override { return make_default_pkgs(pkgs); }
@@ -13262,7 +13267,7 @@ class AppCapabilityFactory final : public tt::IActivationFactory {
             auto *res_op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_MapView_AppCapAccess_, mv, S_OK, true);
             mv->Release();
             if (!res_op) return E_OUTOFMEMORY;
-            if (!tt_poke(op, static_cast<tt::IInspectable *>(res_op))) { res_op->Release(); return E_POINTER; }
+            if (!wr_poke(op, static_cast<tt::IInspectable *>(res_op))) { res_op->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI RequestAccessForCapabilitiesForUserAsync(tt::IInspectable *, tt::IInspectable *caps, tt::IInspectable **op) override
@@ -14017,7 +14022,7 @@ class MediaPlayerImpl final : public IMediaPlayer_ {
             box_u.end();
             if (oom) { box->release(); return E_OUTOFMEMORY; }
         }
-        if (!tt_poke_copy(&t->value, &tok, sizeof(tok))) {
+        if (!tt_probe_poke_copy(&t->value, &tok, sizeof(tok))) {
             if (h) remove_mp_handler(vec, EventRegistrationToken{ tok });
             return E_POINTER;
         }
@@ -14749,7 +14754,7 @@ public:
         if (!tt_probe_out_ptr((void **)item)) return E_POINTER;
         std::vector<tt::IInspectable *> snap = snapshot(idx, 1);
         if (snap.empty()) return E_BOUNDS;
-        if (!tt_poke(item, snap[0])) { if (snap[0]) tt::com_release_safe(snap[0]); return E_POINTER; }
+        if (!wr_poke(item, snap[0])) { if (snap[0]) tt::com_release_safe(snap[0]); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Size(uint32_t *sz) override { if (!tt_probe_write_obj(sz)) return E_POINTER; uint32_t n = 0; { tt::ScopedLock l(mu_); n = (uint32_t)items_.size(); } *sz = n; return S_OK; }
@@ -14761,7 +14766,7 @@ public:
         auto *view = new (std::nothrow) InspectableVectorViewImpl(
             kVecViewConstraint, IID_IIterable_SpeechRecConstraint_, IID_IIterator_SpeechRecConstraint_, std::move(snap));
         if (!view) { for (auto *p : snap) if (p) { tt::AppCall app; p->Release(); } return E_OUTOFMEMORY; }
-        if (!tt_poke(v, static_cast<IVectorView_<tt::IInspectable *> *>(view))) { view->Release(); return E_POINTER; }
+        if (!wr_poke(v, static_cast<IVectorView_<tt::IInspectable *> *>(view))) { view->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI IndexOf(tt::IInspectable *val, uint32_t *idx, uint8_t *found) override
@@ -14878,7 +14883,7 @@ public:
             if (!tt::checked_mul((size_t)count, sizeof(void *), &bytes) || !items || !tt_mem_readable(items, bytes)) return E_POINTER;
             snap = (tt::IInspectable **)malloc(bytes);
             if (!snap) return E_OUTOFMEMORY;
-            if (!tt_peek_copy(snap, items, bytes)) { free(snap); return E_POINTER; }
+            if (!tt_probe_peek_copy(snap, items, bytes)) { free(snap); return E_POINTER; }
             for (uint32_t i = 0; i < count; ++i)
                 if (snap[i] && !tt_probe_com_iface(snap[i], 3, true)) { free(snap); return E_INVALIDARG; }
             refs.hold(snap, free);
@@ -17465,7 +17470,7 @@ public:
             if (ha) { read_hstring_u16(ha, oa); tt_hstring_delete(ha); }
             if (!abs_.empty() || !oa.empty()) {
                 uint8_t eq = (strip_frag(oa) == strip_frag(abs_)) ? 1 : 0;
-                return tt_poke_copy(v, &eq, sizeof(eq)) ? S_OK : E_POINTER;
+                return tt_probe_poke_copy(v, &eq, sizeof(eq)) ? S_OK : E_POINTER;
             } else {
                 HSTRING hd = nullptr;
                 std::u16string od;
@@ -17473,7 +17478,7 @@ public:
                 if (hr >= 0) {
                     if (hd) { read_hstring_u16(hd, od); tt_hstring_delete(hd); }
                     uint8_t eq = (strip_frag(od) == strip_frag(disp_)) ? 1 : 0;
-                    return tt_poke_copy(v, &eq, sizeof(eq)) ? S_OK : E_POINTER;
+                    return tt_probe_poke_copy(v, &eq, sizeof(eq)) ? S_OK : E_POINTER;
                 }
             }
         }
@@ -17796,7 +17801,7 @@ public:
             return S_OK;
         }
         EventRegistrationToken out_tok = { tok };
-        if (!tt_poke_copy(cookie, &out_tok, sizeof(out_tok))) {
+        if (!tt_probe_poke_copy(cookie, &out_tok, sizeof(out_tok))) {
             WinrtDelegateBox<tt::IUnknown> *drop = nullptr;
             {
                 tt::ScopedLock l(mu_);
@@ -18402,7 +18407,7 @@ class ObservableStringMapImpl final : public IMap_S_<typename Traits::Val> {
             box_u.end();
             if (oom) { box->drop(); return E_OUTOFMEMORY; }
             EventRegistrationToken out_tok = { tok };
-            if (!tt_poke_copy(token, &out_tok, sizeof(out_tok))) {
+            if (!tt_probe_poke_copy(token, &out_tok, sizeof(out_tok))) {
                 ComRefBox<IMapChangedEventHandler_Raw_> *drop = nullptr;
                 {
                     tt::ScopedLock l(outer->mu_);
@@ -19053,7 +19058,7 @@ public:
         refs.undo(tmp_buf);
         auto *op = new (std::nothrow) CompletedAsyncOp<uint32_t>(IID_IAsyncOp_UINT32, hr >= 0 ? nread : 0u, hr);
         if (!op) return E_OUTOFMEMORY;
-        if (!tt_poke(operation, static_cast<IAsyncOperation_<uint32_t> *>(op))) { op->Release(); return E_POINTER; }
+        if (!wr_poke(operation, static_cast<IAsyncOperation_<uint32_t> *>(op))) { op->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI DetachBuffer(IBuffer_ **buffer) override
@@ -19863,7 +19868,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             XmlDomNodeImpl *got = nullptr;
             { tt::ScopedLock l(g_xml_dom_mu); if (outer->parent_) { outer->parent_->retain(); got = outer->parent_; } }
-            if (got && !tt_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
+            if (got && !wr_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_ChildNodes(tt::IInspectable **v) override
@@ -19885,7 +19890,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             XmlDomNodeImpl *got = nullptr;
             { tt::ScopedLock l(g_xml_dom_mu); if (!outer->children_.empty()) { outer->children_.front()->retain(); got = outer->children_.front(); } }
-            if (got && !tt_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
+            if (got && !wr_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_LastChild(IXmlNode_dom_ **v) override
@@ -19893,7 +19898,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             XmlDomNodeImpl *got = nullptr;
             { tt::ScopedLock l(g_xml_dom_mu); if (!outer->children_.empty()) { outer->children_.back()->retain(); got = outer->children_.back(); } }
-            if (got && !tt_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
+            if (got && !wr_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_PreviousSibling(IXmlNode_dom_ **v) override
@@ -19909,7 +19914,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                     }
                 }
             }
-            if (got && !tt_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
+            if (got && !wr_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_NextSibling(IXmlNode_dom_ **v) override
@@ -19925,7 +19930,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                     }
                 }
             }
-            if (got && !tt_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
+            if (got && !wr_poke(v, static_cast<IXmlNode_dom_ *>(&got->node_))) { got->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_Attributes(tt::IInspectable **v) override;
@@ -20703,7 +20708,7 @@ public:
                 if (a->name_ == k) { a->retain(); got = a; break; }
             }
         }
-        if (got && !tt_poke(o, static_cast<tt::IInspectable *>(got->as_attr()))) { got->Release(); return E_POINTER; }
+        if (got && !wr_poke(o, static_cast<tt::IInspectable *>(got->as_attr()))) { got->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetAttributeNode(tt::IInspectable *node, tt::IInspectable **o) override
@@ -20804,7 +20809,7 @@ public:
                 if (a->ns_uri_ == ns_s && a->local_name() == k) { a->retain(); got = a; break; }
             }
         }
-        if (got && !tt_poke(o, static_cast<tt::IInspectable *>(got->as_attr()))) { got->Release(); return E_POINTER; }
+        if (got && !wr_poke(o, static_cast<tt::IInspectable *>(got->as_attr()))) { got->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -20846,7 +20851,7 @@ public:
             const auto &av = owner_->attr_vec();
             if (idx < av.size()) { av[idx]->retain(); got = av[idx]; }
         }
-        if (got && !tt_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
+        if (got && !wr_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetNamedItem(HSTRING name, IXmlNode_dom_ **v) override
@@ -20861,7 +20866,7 @@ public:
                 if (a->node_name() == k) { a->retain(); got = a; break; }
             }
         }
-        if (got && !tt_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
+        if (got && !wr_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetNamedItem(IXmlNode_dom_ *node, IXmlNode_dom_ **prev) override
@@ -20899,7 +20904,7 @@ public:
                 if (a->node_ns() == ns_s && a->local_name() == k) { a->retain(); got = a; break; }
             }
         }
-        if (got && !tt_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
+        if (got && !wr_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI RemoveNamedItemNS(tt::IInspectable *ns, HSTRING name, IXmlNode_dom_ **prev) override
@@ -21081,7 +21086,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             const HRESULT res_hr = err ? pm_hr_from_win32(err) : S_OK;
             auto *act = new (std::nothrow) CompletedAsyncAction(res_hr);
             if (!act) return E_OUTOFMEMORY;
-            if (!tt_poke(o, static_cast<tt::IInspectable *>(act))) { act->Release(); return E_POINTER; }
+            if (!wr_poke(o, static_cast<tt::IInspectable *>(act))) { act->Release(); return E_POINTER; }
             return S_OK;
         }
     } io_;
@@ -21135,7 +21140,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             XmlDomNodeImpl *got = nullptr;
             { tt::ScopedLock l(g_xml_dom_mu); if (outer->root_) { outer->root_->retain(); got = outer->root_; } }
-            if (got && !tt_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
+            if (got && !wr_poke(v, got->as_node())) { got->Release(); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI get_LastChild(IXmlNode_dom_ **v) override { return get_FirstChild(v); }

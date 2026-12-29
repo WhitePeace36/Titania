@@ -1640,7 +1640,8 @@ static void test_audit_fixes(void)
             HR(IRegisteredTask_SetSecurityDescriptor(t, good, 0), S_OK);
             HR(IRegisteredTask_GetSecurityDescriptor(t, 4, &cur), S_OK);
             CHECK(bstr_eq(cur, L"D:(A;;FA;;;BA)"));
-            /* H1: >8188-byte valid SDDL round-trips intact; >65536-byte SDDL is rejected */
+            /* H1 / H28-NCMS-09: >8188-byte and >65536-byte valid SDDL strings round-trip intact (no artificial
+             * SDDL string cap since aa70ea97e); an SDDL whose binary ACL exceeds Win11's 0xFFFF AclSize is rejected */
             WCHAR *long_sd = (WCHAR *)malloc(9000 * sizeof(WCHAR));
             WCHAR *huge_sd = (WCHAR *)malloc(66000 * sizeof(WCHAR));
             CHECK(long_sd != NULL && huge_sd != NULL);
@@ -1659,8 +1660,26 @@ static void test_audit_fixes(void)
                 for (int i = 0; i < 65540; i++) huge_sd[2 + i] = L' ';
                 wcscpy(huge_sd + 2 + 65540, L"(A;;FA;;;BA)");
                 BSTR bhuge = B(huge_sd);
-                HR(IRegisteredTask_SetSecurityDescriptor(t, bhuge, 0), E_INVALIDARG);
+                got_sd = NULL;
+                HR(IRegisteredTask_SetSecurityDescriptor(t, bhuge, 0), S_OK);
+                HR(IRegisteredTask_GetSecurityDescriptor(t, 4, &got_sd), S_OK);
+                CHECK(got_sd && !wcscmp(got_sd, huge_sd));
+                if (got_sd) SysFreeString(got_sd);
                 SysFreeString(bhuge);
+
+                /* Win11 binary ACL.AclSize wire-format limit (0xFFFF): 3400 BA ACEs = 8 + 3400*24 = 81608 > 65535 */
+                WCHAR *over_acl = (WCHAR *)malloc((2 + 3400 * 12 + 1) * sizeof(WCHAR));
+                CHECK(over_acl != NULL);
+                if (over_acl) {
+                    wcscpy(over_acl, L"D:");
+                    WCHAR *op = over_acl + 2;
+                    for (int i = 0; i < 3400; i++, op += 12) memcpy(op, L"(A;;FA;;;BA)", 12 * sizeof(WCHAR));
+                    *op = 0;
+                    BSTR bover = B(over_acl);
+                    HR(IRegisteredTask_SetSecurityDescriptor(t, bover, 0), E_INVALIDARG);
+                    SysFreeString(bover);
+                    free(over_acl);
+                }
             }
             free(long_sd); free(huge_sd);
             SysFreeString(bad); SysFreeString(good);

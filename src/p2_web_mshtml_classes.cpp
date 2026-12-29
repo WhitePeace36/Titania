@@ -33,6 +33,14 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+/* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
+template <typename T>
+static inline bool p2m_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
+static inline bool p2m_peek_ptr(const void *src, void **out) { return tt_probe_peek_copy(out, src, sizeof(void *)); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool p2m_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
+static bool p2m_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -594,7 +602,7 @@ inline bool read_wstr(const WCHAR *p, std::u16string &out, size_t max_chars = SI
     if (!p) return false;
     size_t len = 0;
     if (max_chars == SIZE_MAX) {
-        if (!tt_peek_len(p, &len)) return false;
+        if (!p2m_peek_wlen(p, &len)) return false;
     } else {
         if (!tt_safe_cwcsnlen(p, max_chars + 1, &len)) return false;
     }
@@ -603,7 +611,7 @@ inline bool read_wstr(const WCHAR *p, std::u16string &out, size_t max_chars = SI
     if (len) {
         auto tb = tt::try_make_unique<char16_t[]>(len);
         if (!tb) return false;
-        if (!tt_peek_copy(tb.get(), p, bytes)) return false;
+        if (!tt_probe_peek_copy(tb.get(), p, bytes)) return false;
         out.assign(tb.get(), len);
     } else {
         out.clear();
@@ -1554,7 +1562,7 @@ static bool read_written(BSTR b, std::u16string &out)
     out.clear();
     if (!b) return false;
     size_t len = 0;
-    if (!tt_peek_len((const WCHAR *)b, &len)) return false;
+    if (!p2m_peek_wlen((const WCHAR *)b, &len)) return false;
     if (!len) return true;
     size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
@@ -1563,7 +1571,7 @@ static bool read_written(BSTR b, std::u16string &out)
     WCHAR chunk[1024];
     while (off < len) {
         size_t take = std::min<size_t>(len - off, 1024u);
-        if (!tt_peek_copy(chunk, (const WCHAR *)b + off, take * sizeof(WCHAR))) return false;
+        if (!tt_probe_peek_copy(chunk, (const WCHAR *)b + off, take * sizeof(WCHAR))) return false;
         if (!tmp.append(chunk, take * sizeof(WCHAR))) return false;
         off += take;
     }
@@ -2410,7 +2418,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             auto *kp = pin_sp(refs, keep);
             if (!kp) return E_OUTOFMEMORY;
             { tt::AppCall app; kp->AddRef(); }
-            if (!tt_poke(ppimkName, kp)) {
+            if (!p2m_poke(ppimkName, kp)) {
                 tt::com_release_safe(kp);
                 return E_POINTER;
             }
@@ -2451,7 +2459,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 auto *kp = pin_sp(refs, keep);
                 if (!kp) return E_OUTOFMEMORY;
                 { tt::AppCall app; kp->AddRef(); }
-                if (!tt_poke(ppClientSite, kp)) {
+                if (!p2m_poke(ppClientSite, kp)) {
                     tt::com_release_safe(kp);
                     return E_POINTER;
                 }
@@ -2741,7 +2749,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             IHTMLElement_m *el = nullptr;
             { tt::AppCall app; hr = cloned->QueryInterface(kIID_Elem, reinterpret_cast<void **>(&el)); }
             if (err_hr(hr) || !el) return err_hr(hr) ? hr : E_NOINTERFACE;
-            if (!tt_poke(pp, el)) { tt::com_release_safe(el); return E_POINTER; }
+            if (!p2m_poke(pp, el)) { tt::com_release_safe(el); return E_POINTER; }
             return S_OK;
         }
         static bool is_positioned_markup_ptr(void *p)
@@ -2856,7 +2864,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     return E_INVALIDARG;
                 if (!tt::try_str_reserve(text, (size_t)cch)) return E_OUTOFMEMORY;
                 text.resize((size_t)cch);
-                if (!tt_peek_copy(text.data(), pchText, bytes)) return E_INVALIDARG;
+                if (!tt_probe_peek_copy(text.data(), pchText, bytes)) return E_INVALIDARG;
             }
             if (text.empty()) return S_OK;
             tt::IUnknown *tn = nullptr;
@@ -2959,7 +2967,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             DWORD tag_id = 0;
             hr = GetTagIDForName(tag, &tag_id);
             if (tag) tt_SysFreeString(tag);
-            if (!tt_poke(ptagId, tag_id)) return E_POINTER;
+            if (!p2m_poke(ptagId, tag_id)) return E_POINTER;
             return hr;
         }
         struct TagEntry { const char16_t *name; DWORD id; };
@@ -2978,15 +2986,15 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI GetTagIDForName(BSTR bstrName, DWORD *ptagId) override
         {
-            if (!ptagId || !tt_poke(ptagId, (DWORD)0 /* TAGID_NULL */)) return E_POINTER;
+            if (!ptagId || !p2m_poke(ptagId, (DWORD)0 /* TAGID_NULL */)) return E_POINTER;
             std::u16string nm;
             if (!bstrName || !read_wstr((const WCHAR *)bstrName, nm)) return E_INVALIDARG;
             size_t n = 0;
             const TagEntry *tags = tag_table(&n);
             for (size_t i = 0; i < n; i++) {
-                if (eq_ascii_ci(nm, tags[i].name)) return tt_poke(ptagId, tags[i].id) ? S_OK : E_POINTER;
+                if (eq_ascii_ci(nm, tags[i].name)) return p2m_poke(ptagId, tags[i].id) ? S_OK : E_POINTER;
             }
-            return tt_poke(ptagId, (DWORD)1 /* TAGID_UNKNOWN */) ? S_OK : E_POINTER;
+            return p2m_poke(ptagId, (DWORD)1 /* TAGID_UNKNOWN */) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI GetNameForTagID(DWORD tagId, BSTR *pbstrName) override
         {
@@ -3036,7 +3044,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!kp) return E_OUTOFMEMORY;
             void *res = nullptr;
             HRESULT hr = guest_qi_m(kp, giid, &res);
-            if (!tt_poke(ppvSite, res)) {
+            if (!p2m_poke(ppvSite, res)) {
                 if (ok_hr(hr) && res) com_rel_m(res);
                 return E_POINTER;
             }
@@ -3216,10 +3224,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             ULONG n = (ULONG)out.size();
             size_t bytes = 0;
             if (n > 0 && (!tt::checked_mul((size_t)n, sizeof(CONNECTDATA_m), &bytes) ||
-                          !tt_poke_copy(rgcd, out.data(), bytes)))
+                          !tt_probe_poke_copy(rgcd, out.data(), bytes)))
                 return E_POINTER;
-            if (pcFetched && !tt_poke(pcFetched, n)) {
-                if (n > 0) tt_poke_zero(rgcd, bytes);
+            if (pcFetched && !p2m_poke(pcFetched, n)) {
+                if (n > 0) p2m_poke_zero(rgcd, bytes);
                 return E_POINTER;
             }
             for (const auto &cd : out) if (cd.pUnk) refs.give(cd.pUnk);
@@ -3285,7 +3293,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             tt::ScopedLock lk2(o_->mu_);
             DWORD cookie = ++o_->next_sink_cookie_;
             lk2.unlock();
-            if (pdwCookie && !tt_poke(pdwCookie, cookie)) return E_POINTER;
+            if (pdwCookie && !p2m_poke(pdwCookie, cookie)) return E_POINTER;
             tt::ScopedLock lk3(o_->mu_);
             o_->event_sinks_.push_back(DocEventSink{ cookie, conn_iid_, takes_ev, std::move(sink) });
             lk3.unlock();
@@ -3390,7 +3398,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             tt::ScopedLock lk2(o_->mu_);
             DWORD cookie = ++o_->next_sink_cookie_;
             lk2.unlock();
-            if (pdwCookie && !tt_poke(pdwCookie, cookie)) return E_POINTER;
+            if (pdwCookie && !p2m_poke(pdwCookie, cookie)) return E_POINTER;
             tt::ScopedLock lk3(o_->mu_);
             o_->prop_sinks_.push_back({ cookie, std::move(sink) });
             lk3.unlock();
@@ -3702,7 +3710,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!kp) return E_OUTOFMEMORY;
             void *res = nullptr;
             HRESULT hr = guest_qi_m(kp, iid, &res);
-            if (!tt_poke(ppv, res)) {
+            if (!p2m_poke(ppv, res)) {
                 if (ok_hr(hr) && res) com_rel_m(res);
                 return E_POINTER;
             }
@@ -3719,7 +3727,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!kp) return E_OUTOFMEMORY;
             void *res = nullptr;
             HRESULT hr = guest_qi_m(kp, iid, &res);
-            if (!tt_poke(ppv, res)) {
+            if (!p2m_poke(ppv, res)) {
                 if (ok_hr(hr) && res) com_rel_m(res);
                 return E_POINTER;
             }
@@ -4191,7 +4199,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 void *res = nullptr;
                 HRESULT hr = guest_qi_m(cp, IID_IHTMLElement_m, &res);
                 if (ok_hr(hr) && res) {
-                    if (!tt_poke(ppv, res)) { com_rel_m(res); return E_POINTER; }
+                    if (!p2m_poke(ppv, res)) { com_rel_m(res); return E_POINTER; }
                     return S_OK;
                 }
                 *ppv = nullptr;
@@ -4677,7 +4685,7 @@ public:
             GUID giid{}; memcpy(&giid, piid, sizeof(GUID));
             void *res = nullptr;
             HRESULT hr = guest_qi_m(outer_, giid, &res);
-            if (hr >= 0 && !tt_poke(ppv, res)) {
+            if (hr >= 0 && !p2m_poke(ppv, res)) {
                 if (res) com_rel_m(res);
                 return E_POINTER;
             }
@@ -4727,7 +4735,7 @@ public:
             !tt_mem_writable(ids, ids_bytes)) return E_POINTER;
         void *raw_name0 = nullptr;
         std::u16string nm;
-        if (!tt_peek_ptr(&names[0], &raw_name0) || !read_wstr(static_cast<const WCHAR *>(raw_name0), nm)) {
+        if (!p2m_peek_ptr(&names[0], &raw_name0) || !read_wstr(static_cast<const WCHAR *>(raw_name0), nm)) {
             for (UINT i = 0; i < cNames; i++) ids[i] = -1;
             return DISP_E_UNKNOWNNAME;
         }
@@ -5471,7 +5479,7 @@ class HtmlPopupObj final : public IHTMLPopup_m {
             if (!kp) return E_OUTOFMEMORY;
             void *res = nullptr;
             HRESULT hr = guest_qi_m(kp, giid, &res);
-            if (!tt_poke(ppv, res)) {
+            if (!p2m_poke(ppv, res)) {
                 if (ok_hr(hr) && res) com_rel_m(res);
                 return E_POINTER;
             }
@@ -6012,7 +6020,7 @@ class CUriObj final : public IUri_m {
                 }
             }
             ULONGLONG sz = 34ULL;
-            if (!tt_poke_copy(pcbSize, &sz, sizeof(sz))) return E_POINTER;
+            if (!tt_probe_poke_copy(pcbSize, &sz, sizeof(sz))) return E_POINTER;
             return S_OK;
         }
     };
@@ -6058,7 +6066,7 @@ class CUriObj final : public IUri_m {
             if (err_hr(hr)) return hr;
             if (psize > 0x7fffffffu - 2 * sizeof(DWORD)) return E_OUTOFMEMORY;
             DWORD total = (DWORD)(psize + 2 * sizeof(DWORD));
-            if (!tt_poke(pSize, total)) return E_POINTER;
+            if (!p2m_poke(pSize, total)) return E_POINTER;
             return S_OK;
         }
         HRESULT WINAPI MarshalInterface(IStream_m *pStm, const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags) override
@@ -8862,7 +8870,7 @@ public:
             if (!tt::try_vec_grow(*next, cObjects)) return E_OUTOFMEMORY;
             for (ULONG i = 0; i < cObjects; i++) {
                 void *raw_u = nullptr;
-                if (!tt_peek_ptr(&ppUnk[i], &raw_u)) return E_POINTER;
+                if (!p2m_peek_ptr(&ppUnk[i], &raw_u)) return E_POINTER;
                 auto *u = static_cast<tt::IUnknown *>(raw_u);
                 if (u && !probe_com_obj(u)) return E_INVALIDARG;
                 auto ref = make_com_ref(u, true);
@@ -8942,7 +8950,7 @@ class DwnBindInfoObj final : public IInternetBindInfo_m {
             if (!kp) return E_OUTOFMEMORY;
             void *res = nullptr;
             HRESULT hr = guest_qi_m(kp, giid, &res);
-            if (!tt_poke(ppv, res)) {
+            if (!p2m_poke(ppv, res)) {
                 if (ok_hr(hr) && res) com_rel_m(res);
                 return E_POINTER;
             }
@@ -9051,7 +9059,7 @@ class GenericWebObj final : public IDispatch {
             if (!kp) return E_OUTOFMEMORY;
             void *res = nullptr;
             HRESULT hr = guest_qi_m(kp, giid, &res);
-            if (!tt_poke(ppv, res)) {
+            if (!p2m_poke(ppv, res)) {
                 if (ok_hr(hr) && res) com_rel_m(res);
                 return E_POINTER;
             }
