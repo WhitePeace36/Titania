@@ -5737,7 +5737,8 @@ public:
     }
 };
 
-class Writer final : public tt::Com<Writer, IWMWriter_> {
+class Writer final : public IWMWriter_ {
+    LONG refs_ = 1;
     struct InputSetting { DWORD input; std::string name; int type; std::vector<BYTE> val; };
     struct PreState { DWORD input; DWORD passes = 0; bool in_pass = false; };
     WmCore core_;
@@ -6059,6 +6060,37 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         return true;
     }
 
+    /* Pin Writer across guest COM calls: normal/SEH Release() when !tt_unwind_ending, host-only CAS unpin on TerminateThread. */
+    struct WriterPin {
+        Writer *w_;
+        tt::UnwindUndo rel_u_;
+        tt::UnwindUndo end_u_;
+        static void rel_undo(void *p) { if (p) static_cast<Writer *>(p)->Release(); }
+        static void end_undo(void *p) { if (p && tt_unwind_ending) static_cast<Writer *>(p)->unpin_if_shared(); }
+        __attribute__((always_inline)) explicit WriterPin(Writer *w)
+            : w_(w), rel_u_(nullptr, rel_undo, /*at_end=*/false), end_u_(nullptr, end_undo, /*at_end=*/true)
+        {
+            tt::NoStop s;
+            w_->AddRef();
+            rel_u_.held(w_);
+            end_u_.held(w_);
+        }
+        __attribute__((always_inline)) ~WriterPin()
+        {
+            end_u_.back();
+            bool need_rel = false;
+            {
+                tt::NoStop s;
+                end_u_.end();
+                rel_u_.end();
+                need_rel = !w_->unpin_if_shared();
+            }
+            if (need_rel) w_->Release();
+        }
+        WriterPin(const WriterPin &) = delete;
+        WriterPin &operator=(const WriterPin &) = delete;
+    };
+
     class Advanced final : public TearOff<IWMWriterAdvanced3_> {
         Writer *w_;
     public:
@@ -6097,9 +6129,7 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         {
             if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
             *pp = nullptr;
-            tt::CallRefs self_pin;
-            AddRef();
-            self_pin.hold(static_cast<IWMWriterAdvanced3_ *>(this));
+            WriterPin self_pin(w_);
             tt::IUnknown *s = nullptr;
             tt::UnwindUndo drain_guard((void *)nullptr, sink_retired_drain_undo, /*at_end=*/false);
             tt::UnwindUndo reader_guard((void *)nullptr, sink_reader_host_undo, /*at_end=*/true);
@@ -6130,9 +6160,8 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         HRESULT WINAPI AddSink(tt::IUnknown *s) override
         {
             if (!s || !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
+            WriterPin self_pin(w_);
             tt::CallRefs refs;
-            AddRef();
-            refs.hold(static_cast<IWMWriterAdvanced3_ *>(this));
             { tt::AppCall app; s->AddRef(); }
             refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             tt::ScopedLock l(w_->core_.lock);
@@ -6290,6 +6319,22 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
     } pre_{ this };
 
 public:
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    bool unpin_if_shared()
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 1) {
+            if (__atomic_compare_exchange_n(&refs_, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     ~Writer()
     {
 #ifdef TT_HAVE_FFMPEG
@@ -6591,9 +6636,8 @@ public:
     }
     HRESULT WINAPI EndWriting() override
     {
+        WriterPin self_pin(this);
         tt::CallRefs sink_refs;
-        AddRef();
-        sink_refs.hold(static_cast<IWMWriter_ *>(this));
         tt::BoxVec<tt::IUnknown *> sink_snap_b;
         tt::BoxVec<tt::IUnknown *> live_sinks_b;
         tt::BoxVec<tt::IUnknown *> drain_b;

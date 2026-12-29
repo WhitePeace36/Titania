@@ -15,6 +15,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <deque>
@@ -890,10 +891,32 @@ public:
             IMFDXGIDeviceManager_ *m = dh->m;
             IDirect3DDeviceManager9_buf *m9 = dh->m9;
             void *dev = dh->dev;
-            bool yuv;
-            if (dxgi_ ? !dxgi_format(sub.d1) : !tt_mf_video_stride(sub.d1, cfg.width, &yuv)) {
+            bool yuv = false;
+            UINT stride = tt_mf_video_stride(sub.d1, cfg.width, &yuv);
+            if (dxgi_ ? !dxgi_format(sub.d1) : !stride) {
                 pthread_mutex_unlock(&lock_);
                 return MF_E_INVALIDMEDIATYPE;
+            }
+            /* Reject pools whose real host/buffer footprint exceeds address-space or RAM+swap before looping. */
+            size_t per_buf = sizeof(Buffer2D) + sizeof(IMFMediaBuffer_ *) + 128u;
+            if (!dev && stride) {
+                size_t pitch = ((size_t)stride + 63u) & ~(size_t)63u;
+                size_t plane = 0;
+                if (__builtin_mul_overflow(pitch, (size_t)cfg.height, &plane) ||
+                    __builtin_add_overflow(per_buf, plane, &per_buf)) {
+                    pthread_mutex_unlock(&lock_);
+                    return E_OUTOFMEMORY;
+                }
+            }
+            size_t sample_bufs = 0, per_sample = 0, total_bytes = 0, refs_bytes = 0, ptrs_bytes = 0;
+            if (__builtin_mul_overflow((size_t)cfg.buffers, per_buf, &sample_bufs) ||
+                __builtin_add_overflow(sample_bufs, sizeof(IMFSample_ *) + 2u * sizeof(void *), &per_sample) ||
+                __builtin_mul_overflow((size_t)initial, per_sample, &total_bytes) ||
+                __builtin_mul_overflow((size_t)initial, 2u * sizeof(void *), &refs_bytes) ||
+                __builtin_mul_overflow((size_t)cfg.buffers, sizeof(IMFMediaBuffer_ *), &ptrs_bytes) ||
+                !tt::can_alloc_hw(total_bytes) || !tt::try_alloc_probe(refs_bytes) || !tt::try_alloc_probe(ptrs_bytes)) {
+                pthread_mutex_unlock(&lock_);
+                return E_OUTOFMEMORY;
             }
             /* Drop lock_ (keeping the DXGI/D3D9 device lock guarded by refs) while invoking guest Create* COM calls. */
             pthread_mutex_unlock(&lock_);

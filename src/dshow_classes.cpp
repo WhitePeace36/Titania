@@ -7853,7 +7853,7 @@ public:
 
         DDSD2_VMR desc{};
         desc.dwSize = sizeof(desc);
-        if (info.dwMaxBuffers == UINT32_MAX) return E_OUTOFMEMORY;
+        if (info.dwMaxBuffers == UINT32_MAX) return E_INVALIDARG;
         DWORD back = (info.dwMaxBuffers > 1) ? info.dwMaxBuffers : 0;
         desc.dwFlags = 0x1 /* DDSD_CAPS */ | 0x2 /* DDSD_HEIGHT */ | 0x4 /* DDSD_WIDTH */ | 0x1000 /* DDSD_PIXELFORMAT */;
         desc.caps.dwCaps = 0x40 /* DDSCAPS_OFFSCREENPLAIN */;

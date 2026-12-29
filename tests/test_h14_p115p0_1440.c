@@ -320,7 +320,9 @@ static HRESULT WINAPI mp_GetMediaType(MockProps *p, H14_WM_MEDIA_TYPE *mt, DWORD
 {
     p->calls++;
     if (!mt) {
-        *sz = (p->mode == 0) ? (2u << 20) : (DWORD)sizeof(H14_WM_MEDIA_TYPE);
+        if (p->mode == 0) *sz = 2u << 20;
+        else if (p->mode == 3) *sz = (DWORD)sizeof(H14_WM_MEDIA_TYPE) - 1u;
+        else *sz = (DWORD)sizeof(H14_WM_MEDIA_TYPE);
         return S_OK;
     }
     if (p->mode == 1) {
@@ -373,11 +375,17 @@ static void test_wmvcore_sibp6_12(void)
     hr = IUnknown_QueryInterface(rdr, &IID_IWMReaderTypeNegotiation_, (void **)&tn);
     CHECK(hr == S_OK && tn != NULL, "QI IWMReaderTypeNegotiation hr=%lx", (unsigned long)hr);
     if (hr == S_OK && tn) {
-        /* Mode 0: 2 MiB size (> 1 MiB cap) -> must reject on 1st call (calls == 1) */
+        /* Mode 0: 2 MiB size is not artificially capped -> proceeds to 2nd call and returns NS_E_INVALID_REQUEST */
         MockProps mp0 = { &g_mp_vtbl, 1, 0, 0 };
         hr = tn->lpVtbl->TryOutputProps(tn, 0, &mp0);
-        CHECK(hr == E_INVALIDARG && mp0.calls == 1,
+        CHECK(hr == (HRESULT)0xC00D002Bu && mp0.calls == 2,
               "TryOutputProps(2MiB) hr=%lx calls=%d", (unsigned long)hr, mp0.calls);
+
+        /* Mode 3: sub-header size (< sizeof(WM_MEDIA_TYPE)) -> rejects on 1st call (calls == 1) */
+        MockProps mp3 = { &g_mp_vtbl, 1, 3, 0 };
+        hr = tn->lpVtbl->TryOutputProps(tn, 0, &mp3);
+        CHECK(hr == E_INVALIDARG && mp3.calls == 1,
+              "TryOutputProps(sub-header) hr=%lx calls=%d", (unsigned long)hr, mp3.calls);
 
         /* Mode 1: 2nd GetMediaType returns S_OK with sz=0 -> must return E_INVALIDARG (not NS_E_INVALID_REQUEST) */
         MockProps mp1 = { &g_mp_vtbl, 1, 1, 0 };
