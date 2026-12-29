@@ -22182,3 +22182,7 @@ src/advapi32_lsa_efs_safer.cpp        ^test_h46_p1_sec_silo_wnf_1440\b
 src/kernelbase_win10_sec.cpp          ^test_h46_p1_sec_silo_wnf_1440\b
 src/wnf.cpp                           ^test_h46_p1_sec_silo_wnf_1440\b
 tests/test_h46_p1_sec_silo_wnf_1440.c ^test_h46_p1_sec_silo_wnf_1440\b
+# test_h46_p0_dshcls_memstr_1440: Hunt 46 P0/P1 H46-AV-01/H46-AV-04 & Hunt 45 P0 H45-MA-01/H45-MA-05
+src/dshow_classes.cpp                      ^test_h46_p0_dshcls_memstr_1440\b
+src/ntdll_memstream.cpp                    ^test_h46_p0_dshcls_memstr_1440\b
+tests/test_h46_p0_dshcls_memstr_1440.c     ^test_h46_p0_dshcls_memstr_1440\b

@@ -349,11 +349,12 @@ static void release_out_pin_conn(IMemAllocator_ *&alloc, IMemInputPin_ *&input)
 
 static HRESULT safe_mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
 {
-    if (!dst || !tt_mem_writable(dst, sizeof(*dst)) || !src || !tt_mem_readable(src, sizeof(*src)))
+    if (!dst || !src || !tt_mem_writable(dst, sizeof(*dst)))
         return E_POINTER;
     AM_MEDIA_TYPE tmp{};
-    memcpy(&tmp, src, sizeof(tmp));
+    if (!tt_probe_peek_copy(&tmp, src, sizeof(tmp))) return E_POINTER;
     BYTE *fmt_copy = nullptr;
+    tt::CallRefs refs;
     if (tmp.cbFormat > 0) {
         if (!tmp.pbFormat) {
             tmp.cbFormat = 0;
@@ -361,20 +362,21 @@ static HRESULT safe_mt_copy(AM_MEDIA_TYPE *dst, const AM_MEDIA_TYPE *src)
             if (!tt_mem_readable(tmp.pbFormat, tmp.cbFormat)) return E_POINTER;
             fmt_copy = (BYTE *)tt_CoTaskMemAlloc(tmp.cbFormat);
             if (!fmt_copy) return E_OUTOFMEMORY;
-            memcpy(fmt_copy, tmp.pbFormat, tmp.cbFormat);
+            refs.hold(fmt_copy, [](void *p) { tt_CoTaskMemFree(p); });
+            if (!tt_probe_peek_copy(fmt_copy, tmp.pbFormat, tmp.cbFormat)) return E_POINTER;
         }
     } else {
         tmp.pbFormat = nullptr;
     }
     if (tmp.pUnk) {
-        if (!tt_probe_com_iface(tmp.pUnk, 3, true)) {
-            if (fmt_copy) tt_CoTaskMemFree(fmt_copy);
-            return E_POINTER;
-        }
-        tt::com_addref_safe(tmp.pUnk);
+        if (!tt_probe_com_iface(tmp.pUnk, 3, true)) return E_POINTER;
+        if (!tt::com_addref_safe(tmp.pUnk)) return E_POINTER;
+        refs.hold(tmp.pUnk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     }
     tmp.pbFormat = fmt_copy;
-    memcpy(dst, &tmp, sizeof(tmp));
+    if (!tt_probe_poke_copy(dst, &tmp, sizeof(tmp))) return E_POINTER;
+    if (tmp.pUnk) refs.give(tmp.pUnk);
+    if (fmt_copy) refs.give(fmt_copy);
     return S_OK;
 }
 
@@ -408,6 +410,41 @@ struct StackGuid {
     GUID g;
     __attribute__((always_inline)) StackGuid(const GUID &src) : g(src) { asm volatile("" : "+m"(g)); }
     __attribute__((always_inline)) operator const GUID &() const { return g; }
+};
+
+/* Stage <2 GiB guest-heap buffers/strings across guest COM AppCalls on non-LAA i386. */
+static WCHAR *alloc_guest_wstr(const char16_t *s, size_t len)
+{
+    size_t bytes = 0;
+    if (!tt::checked_mul(len + 1, sizeof(WCHAR), &bytes)) return nullptr;
+    WCHAR *p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+    if (!p) return nullptr;
+    if (len) memcpy(p, s, len * sizeof(WCHAR));
+    p[len] = 0;
+    return p;
+}
+struct GuestHeapBuf {
+    void *p;
+    tt::UnwindUndo u;
+    [[gnu::always_inline]] explicit GuestHeapBuf(size_t n, bool zero = false)
+        : p(n ? tt_heap_alloc(n, zero) : nullptr), u(p, tt_heap_free) {}
+    [[gnu::always_inline]] ~GuestHeapBuf() { u.end(); if (p) tt_heap_free(p); }
+    GuestHeapBuf(const GuestHeapBuf &) = delete;
+    GuestHeapBuf &operator=(const GuestHeapBuf &) = delete;
+};
+struct GuestWStr {
+    WCHAR *p;
+    tt::UnwindUndo u;
+    [[gnu::always_inline]] GuestWStr(const char16_t *s, size_t len)
+        : p(alloc_guest_wstr(s, len)), u(p, tt_heap_free) {}
+    template <size_t N>
+    [[gnu::always_inline]] explicit GuestWStr(const char16_t (&lit)[N])
+        : p(alloc_guest_wstr(lit, N - 1)), u(p, tt_heap_free) {}
+    [[gnu::always_inline]] explicit GuestWStr(const std::u16string &s)
+        : p(alloc_guest_wstr(s.data(), s.size())), u(p, tt_heap_free) {}
+    [[gnu::always_inline]] ~GuestWStr() { u.end(); if (p) tt_heap_free(p); }
+    GuestWStr(const GuestWStr &) = delete;
+    GuestWStr &operator=(const GuestWStr &) = delete;
 };
 
 static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string *out)
@@ -469,7 +506,10 @@ static HRESULT co_create_helper(const GUID &clsid, const GUID &iid, void **out)
     if (hr == REGDB_E_CLASSNOTREG) {
         typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
         auto fn = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
-        if (fn) hr = fn(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &iid, out);
+        if (fn) {
+            StackGuid g_clsid(clsid), g_iid(iid);
+            hr = fn(&g_clsid.g, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &g_iid.g, out);
+        }
     }
     return hr;
 }
@@ -481,7 +521,8 @@ static HRESULT co_create_agg_via_ole32(const GUID &clsid, tt::IUnknown *outer, c
     typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
     auto fn = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
     if (fn) {
-        HRESULT hr = fn(&clsid, outer, 1 /* CLSCTX_INPROC_SERVER */, &iid, out);
+        StackGuid g_clsid(clsid), g_iid(iid);
+        HRESULT hr = fn(&g_clsid.g, outer, 1 /* CLSCTX_INPROC_SERVER */, &g_iid.g, out);
         if (hr != (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */) return hr;
     }
     if (outer) return CLASS_E_NOAGGREGATION;
@@ -2139,7 +2180,7 @@ public:
             HRESULT hr = co_create_helper(CLSID_DMOWrapperFilter, IID_IUnknown, (void **)&wrap);
             if (hr < 0 || !wrap) return hr < 0 ? hr : E_FAIL;
             IDMOWrapperFilter_ *init = nullptr;
-            if (wrap->QueryInterface(IID_IDMOWrapperFilter_, (void **)&init) >= 0 && init) {
+            if (wrap->QueryInterface(StackGuid(IID_IDMOWrapperFilter_), (void **)&init) >= 0 && init) {
                 hr = init->Init(target_clsid_, category_);
                 init->Release();
             }
@@ -2152,7 +2193,7 @@ public:
         HRESULT hr = co_create_helper(target_clsid_, IID_IUnknown, (void **)&obj);
         if (hr < 0 || !obj) return hr < 0 ? hr : E_FAIL;
         IPersistPropertyBag_ *ppb = nullptr;
-        if (obj->QueryInterface(IID_IPersistPropertyBag_, (void **)&ppb) >= 0 && ppb) {
+        if (obj->QueryInterface(StackGuid(IID_IPersistPropertyBag_), (void **)&ppb) >= 0 && ppb) {
             IPropertyBag_ *bag = nullptr;
             if (BindToStorage(nullptr, nullptr, IID_IPropertyBag_, (void **)&bag) >= 0 && bag) {
                 (void)ppb->Load(bag, nullptr);
@@ -2304,9 +2345,11 @@ public:
     }
     HRESULT WINAPI GetDisplayName(ttcom::IBindCtx *, ttcom::IMoniker *, WCHAR **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = co_dup_u16(display_name_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr_ms((void **)out)) return E_POINTER;
+        WCHAR *s = co_dup_u16(display_name_);
+        if (!s) return E_OUTOFMEMORY;
+        if (!ds_poke(out, s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI ParseDisplayName(ttcom::IBindCtx *, ttcom::IMoniker *, WCHAR *name, ULONG *eaten, ttcom::IMoniker **out) override
     {
@@ -7990,7 +8033,7 @@ public:
             static const GUID kIID_IDirectDraw1 = { 0x6C14DB80, 0xA733, 0x11CE, { 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60 } };
             static const GUID kIID_IDirectDrawSurface7 = { 0x06675a80, 0x3b9b, 0x11d2, { 0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b } };
             IDD7_VMR *dd1 = nullptr;
-            hr = dd->QueryInterface(kIID_IDirectDraw1, (void **)&dd1);
+            hr = dd->QueryInterface(StackGuid(kIID_IDirectDraw1), (void **)&dd1);
             if (hr >= 0 && dd1) {
                 desc.dwSize = TT_64 ? 120u : 108u; /* sizeof(DDSURFACEDESC) */
                 std::vector<IDDSurf1_VMR *> chain;
@@ -8008,7 +8051,7 @@ public:
                     }
                 }
                 if (hr >= 0 && !chain.empty())
-                    hr = chain[0]->QueryInterface(kIID_IDirectDrawSurface7, &raw_surf);
+                    hr = chain[0]->QueryInterface(StackGuid(kIID_IDirectDrawSurface7), &raw_surf);
                 for (size_t i = chain.size(); i > 0; --i) chain[i - 1]->Release();
                 dd1->Release();
             }
@@ -9804,9 +9847,8 @@ public:
         { tt::AppCall app; hr = recv->ReceiveConnection(this, mt_box); }
         if (hr < 0) return hr;
         IMemInputPin_ *mip = nullptr;
-        GUID iid_mip = IID_IMemInputPin;
         HRESULT mhr;
-        { tt::AppCall app; mhr = recv->QueryInterface(iid_mip, (void **)&mip); }
+        { tt::AppCall app; mhr = recv->QueryInterface(StackGuid(IID_IMemInputPin), (void **)&mip); }
         if (mhr >= 0 && mip) {
             refs.hold(mip, [](void *x) { tt::com_release_safe(static_cast<IMemInputPin_ *>(x)); });
             if (tt_probe_com_slots(mip, { 3, 4 })) {
@@ -12347,7 +12389,7 @@ public:
         std::vector<std::shared_ptr<IPin_>> pins;
         for (auto &s : snap) {
             IPin_ *p = nullptr;
-            if (s && s->QueryInterface(IID_IPin, (void **)&p) >= 0 && p)
+            if (s && s->QueryInterface(StackGuid(IID_IPin), (void **)&p) >= 0 && p)
                 pins.push_back(make_com_shared(p, false));
         }
         *out = new (std::nothrow) AMStreamEnumPins(std::move(pins));
@@ -12365,7 +12407,7 @@ public:
         pthread_mutex_unlock(&lock_);
         for (auto &s : snap) {
             IPin_ *p = nullptr;
-            if (s && s->QueryInterface(IID_IPin, (void **)&p) >= 0 && p) {
+            if (s && s->QueryInterface(StackGuid(IID_IPin), (void **)&p) >= 0 && p) {
                 WCHAR *pid = nullptr;
                 bool match = (p->QueryId(&pid) >= 0 && pid && ds::weq(pid, (const WCHAR *)want.c_str()));
                 if (pid) tt_CoTaskMemFree(pid);
@@ -12811,7 +12853,7 @@ public:
     {
         IMediaEventEx_ *me = nullptr;
         OAEVENT h = 0;
-        if (g->QueryInterface(IID_IMediaEventEx, (void **)&me) >= 0 && me) {
+        if (g->QueryInterface(StackGuid(IID_IMediaEventEx), (void **)&me) >= 0 && me) {
             if (me->GetEventHandle(&h) >= 0) me->SetNotifyFlags(1 /* AM_MEDIAEVENT_NONOTIFY */);
             me->Release();
         }
@@ -12821,10 +12863,10 @@ public:
                                  std::shared_ptr<IMediaEventEx_> *out_me)
     {
         IMediaControl_ *mc = nullptr;
-        if (g->QueryInterface(IID_IMediaControl, (void **)&mc) >= 0 && mc)
+        if (g->QueryInterface(StackGuid(IID_IMediaControl), (void **)&mc) >= 0 && mc)
             *out_mc = make_com_shared(mc, false);
         IMediaEventEx_ *me = nullptr;
-        if (g->QueryInterface(IID_IMediaEventEx, (void **)&me) >= 0 && me)
+        if (g->QueryInterface(StackGuid(IID_IMediaEventEx), (void **)&me) >= 0 && me)
             *out_me = make_com_shared(me, false);
     }
     HRESULT ensure_filter(std::shared_ptr<MediaStreamFilterImpl> *out_f)
@@ -12838,7 +12880,7 @@ public:
             if (!raw_flt) return E_OUTOFMEMORY;
             std::shared_ptr<MediaStreamFilterImpl> created = make_com_shared(raw_flt, false);
             IBaseFilter_ *bf = nullptr;
-            raw_flt->QueryInterface(IID_IBaseFilter, (void **)&bf);
+            raw_flt->QueryInterface(StackGuid(IID_IBaseFilter), (void **)&bf);
             std::shared_ptr<IBaseFilter_> created_bf = make_com_shared(bf, false);
             pthread_mutex_lock(&lock_);
             if (!filter_) {
@@ -12923,7 +12965,7 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         IMediaControl_ *mc = nullptr;
-        HRESULT hr = g->QueryInterface(IID_IMediaControl, (void **)&mc);
+        HRESULT hr = g->QueryInterface(StackGuid(IID_IMediaControl), (void **)&mc);
         if (hr < 0 || !mc) return hr < 0 ? hr : E_NOINTERFACE;
         if (NewState == STREAMSTATE_RUN_) {
             hr = mc->Run();
@@ -13049,7 +13091,9 @@ public:
         std::shared_ptr<IMediaControl_> mc;
         std::shared_ptr<IMediaEventEx_> me;
         qi_graph_helpers(g.get(), &mc, &me);
-        g->AddFilter(flt.get(), DSW("MediaStreamFilter"));
+        GuestWStr gname(u"MediaStreamFilter");
+        if (!gname.p) return E_OUTOFMEMORY;
+        g->AddFilter(flt.get(), gname.p);
         HANDLE ev = graph_eos_event(g.get());
 
         pthread_mutex_lock(&lock_);
@@ -13119,7 +13163,10 @@ public:
             FILTER_INFO fi{};
             if (f->QueryFilterInfo(&fi) >= 0) {
                 if (fi.pGraph) fi.pGraph->Release();
-                else g->AddFilter(f.get(), DSW("MediaStreamFilter"));
+                else {
+                    GuestWStr gname(u"MediaStreamFilter");
+                    if (gname.p) g->AddFilter(f.get(), gname.p);
+                }
             }
         }
         if (out_g) *out_g = std::move(g);
@@ -13172,13 +13219,13 @@ public:
         if (purpose == MSPID_PrimaryVideo) {
             auto *s = new (std::nothrow) AMDirectDrawStreamImpl();
             if (!s) return E_OUTOFMEMORY;
-            s->QueryInterface(IID_IAMMediaStream_, (void **)&raw_ams);
+            s->QueryInterface(StackGuid(IID_IAMMediaStream_), (void **)&raw_ams);
             s->Release();
             created_by_us = true;
         } else if (purpose == MSPID_PrimaryAudio) {
             auto *s = new (std::nothrow) AMAudioStreamImpl();
             if (!s) return E_OUTOFMEMORY;
-            s->QueryInterface(IID_IAMMediaStream_, (void **)&raw_ams);
+            s->QueryInterface(StackGuid(IID_IAMMediaStream_), (void **)&raw_ams);
             s->Release();
             created_by_us = true;
         } else if (pStreamObject) {
@@ -13209,7 +13256,7 @@ public:
         ams->JoinAMMultiMediaStream(this);
         if (flt) flt->AddMediaStream(ams.get());
         if (g) ams->JoinFilterGraph(g.get());
-        if (ppNewStream) return ams->QueryInterface(IID_IMediaStream_, (void **)ppNewStream);
+        if (ppNewStream) return ams->QueryInterface(StackGuid(IID_IMediaStream_), (void **)ppNewStream);
         return S_OK;
     }
     static bool graph_has_unconnected_input(IGraphBuilder_ *g)
@@ -13261,28 +13308,30 @@ public:
         if (!g) return E_FAIL;
         if (dwFlags & 4u /* AMMSF_NOCLOCK */) {
             IMediaFilter_ *mf = nullptr;
-            if (g->QueryInterface(IID_IMediaFilter, (void **)&mf) >= 0 && mf) {
+            if (g->QueryInterface(StackGuid(IID_IMediaFilter), (void **)&mf) >= 0 && mf) {
                 mf->SetSyncSource(nullptr);
                 mf->Release();
             }
         }
+        GuestWStr gpath(path);
+        if (!gpath.p) return E_OUTOFMEMORY;
         HRESULT hr = S_OK;
         DWORD mode = dwFlags & 3u;
         if (mode == 2u /* AMMSF_NORENDER */) {
             IBaseFilter_ *src = nullptr;
-            hr = g->AddSourceFilter((const WCHAR *)path.c_str(), (const WCHAR *)path.c_str(), &src);
+            hr = g->AddSourceFilter(gpath.p, gpath.p, &src);
             if (src) src->Release();
         } else if (mode == 0u /* AMMSF_RENDERTOEXISTING */) {
             if (!graph_has_unconnected_input(g.get())) {
                 IBaseFilter_ *src = nullptr;
-                hr = g->AddSourceFilter((const WCHAR *)path.c_str(), (const WCHAR *)path.c_str(), &src);
+                hr = g->AddSourceFilter(gpath.p, gpath.p, &src);
                 if (src) src->Release();
                 if (hr >= 0) hr = (HRESULT)0x80040217u; /* VFW_E_CANNOT_CONNECT */
             } else {
-                hr = g->RenderFile((const WCHAR *)path.c_str(), nullptr);
+                hr = g->RenderFile(gpath.p, nullptr);
             }
         } else {
-            hr = g->RenderFile((const WCHAR *)path.c_str(), nullptr);
+            hr = g->RenderFile(gpath.p, nullptr);
         }
         if (hr >= 0 && flt) flt->SupportSeeking(TRUE);
         if (hr >= 0 && (dwFlags & 8u /* AMMSF_RUN */)) SetState(STREAMSTATE_RUN_);
@@ -13306,13 +13355,13 @@ public:
         if (!g) return E_FAIL;
         if (dwFlags & 4u /* AMMSF_NOCLOCK */) {
             IMediaFilter_ *mf = nullptr;
-            if (g->QueryInterface(IID_IMediaFilter, (void **)&mf) >= 0 && mf) {
+            if (g->QueryInterface(StackGuid(IID_IMediaFilter), (void **)&mf) >= 0 && mf) {
                 mf->SetSyncSource(nullptr);
                 mf->Release();
             }
         }
         IFilterGraph2_ *fg2 = nullptr;
-        HRESULT hr = g->QueryInterface(IID_IFilterGraph2, (void **)&fg2);
+        HRESULT hr = g->QueryInterface(StackGuid(IID_IFilterGraph2), (void **)&fg2);
         if (hr < 0 || !fg2) return hr < 0 ? hr : E_NOINTERFACE;
         IBaseFilter_ *src = nullptr;
         hr = fg2->AddSourceFilterForMoniker(pMoniker, pCtx, nullptr, &src);
@@ -13820,30 +13869,38 @@ HRESULT WINAPI FileWriterSink::SetFileName(const WCHAR *pszFileName, const AM_ME
 }
 HRESULT WINAPI FileWriterSink::GetCurFile(WCHAR **ppszFileName, AM_MEDIA_TYPE *pmt)
 {
-    if (!ppszFileName || !tt_mem_writable(ppszFileName, sizeof(*ppszFileName))) return E_POINTER;
-    *ppszFileName = nullptr;
+    if (!tt_probe_out_ptr_ms((void **)ppszFileName)) return E_POINTER;
     if (pmt && !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
     std::u16string f;
     std::shared_ptr<AM_MEDIA_TYPE> cur_mt;
     {
         tt::ScopedLock l(owner_->lock_);
-        f = owner_->file_;
+        if (!tt::try_str_reserve(f, owner_->file_.size())) return E_OUTOFMEMORY;
+        f.assign(owner_->file_);
         cur_mt = owner_->mt_;
     }
+    tt::CallRefs refs;
+    WCHAR *fn = nullptr;
     if (!f.empty()) {
-        *ppszFileName = co_dup_u16(f);
-        if (!*ppszFileName) return E_OUTOFMEMORY;
+        fn = co_dup_u16(f);
+        if (!fn) return E_OUTOFMEMORY;
+        refs.hold(fn, [](void *p) { tt_CoTaskMemFree(p); });
     }
-    if (pmt) {
-        memset(pmt, 0, sizeof(*pmt));
-        if (cur_mt && cur_mt->majortype != GUID_NULL_) {
-            HRESULT hr = safe_mt_copy(pmt, cur_mt.get());
-            if (hr < 0) {
-                if (*ppszFileName) { tt_CoTaskMemFree(*ppszFileName); *ppszFileName = nullptr; }
-                return hr;
-            }
-        }
+    AM_MEDIA_TYPE staged_mt{};
+    if (pmt && cur_mt && cur_mt->majortype != GUID_NULL_) {
+        HRESULT hr = safe_mt_copy(&staged_mt, cur_mt.get());
+        if (hr < 0) return hr;
+        if (staged_mt.pbFormat) refs.hold(staged_mt.pbFormat, [](void *p) { tt_CoTaskMemFree(p); });
+        if (staged_mt.pUnk) refs.hold(staged_mt.pUnk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     }
+    if (pmt && !tt_probe_poke_copy(pmt, &staged_mt, sizeof(staged_mt))) return E_POINTER;
+    if (!ds_poke(ppszFileName, fn)) {
+        if (pmt) { AM_MEDIA_TYPE zero{}; (void)tt_probe_poke_copy(pmt, &zero, sizeof(zero)); }
+        return E_POINTER;
+    }
+    if (staged_mt.pUnk) refs.give(staged_mt.pUnk);
+    if (staged_mt.pbFormat) refs.give(staged_mt.pbFormat);
+    if (fn) refs.give(fn);
     return S_OK;
 }
 HRESULT WINAPI FileWriterSink::SetMode(DWORD dwFlags)
@@ -14513,14 +14570,18 @@ public:
         refs.hold(fw, rel_com);
 
         IFileSinkFilter_ *sink = nullptr;
-        hr = fw->QueryInterface(IID_IFileSinkFilter_, (void **)&sink);
+        hr = fw->QueryInterface(StackGuid(IID_IFileSinkFilter_), (void **)&sink);
         if (hr >= 0 && sink) {
             refs.hold(sink, rel_com);
-            hr = sink->SetFileName((const WCHAR *)path.c_str(), nullptr);
+            GuestWStr gpath(path);
+            if (!gpath.p) return E_OUTOFMEMORY;
+            hr = sink->SetFileName(gpath.p, nullptr);
         }
         if (hr >= 0) {
-            g->AddFilter(mux, DSW("Mux"));
-            g->AddFilter(fw, DSW("File Writer"));
+            GuestWStr gmux(u"Mux"), gfw(u"File Writer");
+            if (!gmux.p || !gfw.p) return E_OUTOFMEMORY;
+            g->AddFilter(mux, gmux.p);
+            g->AddFilter(fw, gfw.p);
             IPin_ *pout = nullptr, *pin = nullptr;
             if (FindPin(mux, PINDIR_OUTPUT, nullptr, nullptr, TRUE, 0, &pout) >= 0 && pout) {
                 refs.hold(pout, rel_com);
@@ -15368,6 +15429,9 @@ public:
         tt::CallEntry u(snap_over);
         {
             tt::UnwindLock l(lock_);
+            size_t out_n = 0;
+            for (ds::BasePin *p : pins_) if (p->dir_ == PINDIR_OUTPUT) out_n++;
+            if (out_n && !tt::try_vec_grow(res, out_n)) return false;
             {
                 tt::NoStop ns;
                 snap_inflight_++;
@@ -15543,18 +15607,20 @@ public:
         constexpr DWORD DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE_ = 0x01000000u;
         for (int iter = 0; iter < 64; ++iter) {
             if (HRESULT ghr = gate(gen, false); ghr != S_OK) return ghr;
+            size_t samples_bytes = 0, bufs_bytes = 0;
+            if (!tt::checked_mul((size_t)nout, sizeof(IMediaSample_ *), &samples_bytes) ||
+                !tt::checked_mul((size_t)nout, sizeof(DMO_OUTPUT_DATA_BUFFER_), &bufs_bytes))
+                return E_OUTOFMEMORY;
+            GuestHeapBuf samples_mem(samples_bytes, true);
+            GuestHeapBuf bufs_mem(bufs_bytes, true);
+            if (!samples_mem.p || !bufs_mem.p) return E_OUTOFMEMORY;
+            auto *samples = static_cast<IMediaSample_ **>(samples_mem.p);
+            auto *bufs = static_cast<DMO_OUTPUT_DATA_BUFFER_ *>(bufs_mem.p);
             tt::CallRefs refs;   /* the samples and their wrappers */
-            tt::BoxVec<IMediaSample_ *> samples_box;
             tt::BoxVec<DmoSampleBuffer *> wrappers_box;
-            tt::BoxVec<DMO_OUTPUT_DATA_BUFFER_> bufs_box;
-            if (!samples_box.v || !wrappers_box.v || !bufs_box.v) return E_OUTOFMEMORY;
-            auto &samples = *samples_box.v;
+            if (!wrappers_box.v || !tt::try_vec_grow(*wrappers_box.v, nout)) return E_OUTOFMEMORY;
             auto &wrappers = *wrappers_box.v;
-            auto &bufs = *bufs_box.v;
-            samples.assign(nout, nullptr);
             wrappers.assign(nout, nullptr);
-            bufs.resize(nout);
-            memset(bufs.data(), 0, nout * sizeof(DMO_OUTPUT_DATA_BUFFER_));
 
             auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
             HRESULT alloc_hr = S_OK;
@@ -15597,7 +15663,7 @@ public:
                 tt::UnwindLock stl(stream_lock_);
                 if ((po_hr = gate(gen, false)) != S_OK) return po_hr;
                 po_hr = with_dmo({ 22 }, [&](IMediaObject_ *mo) {
-                    return mo->ProcessOutput(DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER_, nout, bufs.data(), &status);
+                    return mo->ProcessOutput(DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER_, nout, bufs, &status);
                 });
             }
 
@@ -16788,26 +16854,31 @@ HRESULT WINAPI WMAsfFileSource::Load(const WCHAR *file, const AM_MEDIA_TYPE *mt)
 }
 HRESULT WINAPI WMAsfFileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
 {
-    if (!file || !tt_mem_writable(file, sizeof(*file))) return E_POINTER;
-    *file = nullptr;
+    if (!tt_probe_out_ptr_ms((void **)file)) return E_POINTER;
     if (mt && !tt_mem_writable(mt, sizeof(*mt))) return E_POINTER;
     std::u16string f;
     {
         tt::ScopedLock l(owner_->lock_);
-        f = owner_->file_;
+        if (!tt::try_str_reserve(f, owner_->file_.size())) return E_OUTOFMEMORY;
+        f.assign(owner_->file_);
     }
+    WCHAR *fn = nullptr;
     if (!f.empty()) {
-        *file = co_dup_u16(f);
-        if (!*file) return E_OUTOFMEMORY;
+        fn = co_dup_u16(f);
+        if (!fn) return E_OUTOFMEMORY;
     }
     if (mt) {
+        AM_MEDIA_TYPE snap{};
+        if (!tt_probe_peek_copy(&snap, mt, sizeof(snap))) { if (fn) tt_CoTaskMemFree(fn); return E_POINTER; }
         /* Windows WM ASF Reader only clears these 5 fields, leaving bFixedSizeSamples/bTemporalCompression/formattype/pbFormat untouched. */
-        mt->majortype = GUID_NULL_;
-        mt->subtype = GUID_NULL_;
-        mt->lSampleSize = 0;
-        mt->pUnk = nullptr;
-        mt->cbFormat = 0;
+        snap.majortype = GUID_NULL_;
+        snap.subtype = GUID_NULL_;
+        snap.lSampleSize = 0;
+        snap.pUnk = nullptr;
+        snap.cbFormat = 0;
+        if (!tt_probe_poke_copy(mt, &snap, sizeof(snap))) { if (fn) tt_CoTaskMemFree(fn); return E_POINTER; }
     }
+    if (!ds_poke(file, fn)) { if (fn) tt_CoTaskMemFree(fn); return E_POINTER; }
     return S_OK;
 }
 
@@ -17292,7 +17363,9 @@ public:
             hr = co_create_helper(CLSID_DVDNavigator, IID_IBaseFilter, (void **)&raw_n);
             if (hr < 0) return hr;
             std::shared_ptr<IBaseFilter_> n = make_com_shared(raw_n, false);
-            g->AddFilter(n.get(), DSW("DVD Navigator"));
+            GuestWStr gnav(u"DVD Navigator");
+            if (!gnav.p) return E_OUTOFMEMORY;
+            g->AddFilter(n.get(), gnav.p);
             pthread_mutex_lock(&lock_);
             if (!graph_) {
                 graph_ = g;
@@ -17356,8 +17429,9 @@ public:
             std::u16string p;
             if (!safe_read_wstr(path, 4096, &p)) return E_POINTER;
             IDvdControl2_ *ctrl = nullptr;
-            if (nav->QueryInterface(IID_IDvdControl2_, (void **)&ctrl) >= 0 && ctrl) {
-                ctrl->SetDVDDirectory((const WCHAR *)p.c_str());
+            if (nav->QueryInterface(StackGuid(IID_IDvdControl2_), (void **)&ctrl) >= 0 && ctrl) {
+                GuestWStr gp(p);
+                if (gp.p) ctrl->SetDVDDirectory(gp.p);
                 ctrl->Release();
             }
         }
@@ -18246,7 +18320,9 @@ public:
         hr = co_create_helper(CLSID_FilterGraph, IID_IGraphBuilder, (void **)&raw_g);
         if (hr < 0 || !raw_g) return hr < 0 ? hr : E_FAIL;
         refs.hold(raw_g, rel_com);
-        hr = raw_g->AddFilter(raw, DSW("Source"));
+        GuestWStr src_name(u"Source");
+        if (!src_name.p) return E_OUTOFMEMORY;
+        hr = raw_g->AddFilter(raw, src_name.p);
         if (hr < 0) return hr;
 
         struct ScanOut { std::vector<std::shared_ptr<AM_MEDIA_TYPE>> found; std::vector<double> fps_list; };
@@ -18317,9 +18393,11 @@ public:
         GUID g{};
         HRESULT hr = get_StreamType(&g);
         if (hr < 0) return hr;
-        if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
-        *pVal = alloc_bstr_u16(guid_to_u16(g));
-        return *pVal ? S_OK : E_OUTOFMEMORY;
+        if (!pVal || !ds_poke(pVal, (BSTR)nullptr)) return E_POINTER;
+        BSTR b = alloc_bstr_u16(guid_to_u16(g));
+        if (!b) return E_OUTOFMEMORY;
+        if (!ds_poke(pVal, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI get_StreamLength(double *pVal) override
     {
@@ -18334,13 +18412,18 @@ public:
     }
     HRESULT WINAPI get_Filename(BSTR *pVal) override
     {
-        if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
-        pthread_mutex_lock(&lock_);
-        std::u16string f = filename_;
-        pthread_mutex_unlock(&lock_);
-        if (f.empty()) { *pVal = nullptr; return S_OK; }
-        *pVal = alloc_bstr_u16(f);
-        return *pVal ? S_OK : E_OUTOFMEMORY;
+        if (!pVal || !ds_poke(pVal, (BSTR)nullptr)) return E_POINTER;
+        std::u16string f;
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_str_reserve(f, filename_.size())) return E_OUTOFMEMORY;
+            f.assign(filename_);
+        }
+        if (f.empty()) return S_OK;
+        BSTR b = alloc_bstr_u16(f);
+        if (!b) return E_OUTOFMEMORY;
+        if (!ds_poke(pVal, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI put_Filename(BSTR newVal) override
     {
@@ -18357,8 +18440,11 @@ public:
         HRESULT hr = co_create_helper(CLSID_FilterGraph, IID_IGraphBuilder, (void **)&raw_g);
         if (hr < 0 || !raw_g) return hr < 0 ? hr : E_FAIL;
         refs.hold(raw_g, rel_com);
+        GuestWStr gpath(*path);
+        GuestWStr gname(u"Source");
+        if (!gpath.p || !gname.p) return E_OUTOFMEMORY;
         IBaseFilter_ *raw_src = nullptr;
-        hr = raw_g->AddSourceFilter((const WCHAR *)path->c_str(), DSW("Source"), &raw_src);
+        hr = raw_g->AddSourceFilter(gpath.p, gname.p, &raw_src);
         if (hr < 0) return hr;
         if (raw_src) refs.hold(raw_src, rel_com);
 
@@ -18367,7 +18453,7 @@ public:
         if (!found.v || !fps_list.v) return E_OUTOFMEMORY;
         double dur = 0.0;
         IMediaSeeking_ *ms = nullptr;
-        if (raw_g->QueryInterface(IID_IMediaSeeking, (void **)&ms) >= 0 && ms) {
+        if (raw_g->QueryInterface(StackGuid(IID_IMediaSeeking), (void **)&ms) >= 0 && ms) {
             refs.hold(ms, rel_com);
             LONGLONG d = 0;
             if (ms->GetDuration(&d) >= 0 && d > 0) dur = (double)d / 1e7;
@@ -20061,9 +20147,11 @@ public:
     }
     HRESULT WINAPI GetUserType(DWORD, WCHAR **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-        *o = co_dup_u16(u"Windows Media Player");
-        return *o ? S_OK : E_OUTOFMEMORY;
+        if (!tt_probe_out_ptr_ms((void **)o)) return E_POINTER;
+        WCHAR *s = co_dup_u16(u"Windows Media Player");
+        if (!s) return E_OUTOFMEMORY;
+        if (!ds_poke(o, s)) { tt_CoTaskMemFree(s); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI SetExtent(DWORD dwDrawAspect, void *psizel) override;
     HRESULT WINAPI GetExtent(DWORD dwDrawAspect, void *psizel) override;
