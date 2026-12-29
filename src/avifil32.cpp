@@ -10,6 +10,7 @@
  */
 #include "titania.h"
 #include "util/dib.h"
+#include "util/try_alloc.h"
 #include "util/file_save.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
@@ -4584,45 +4585,43 @@ static bool decode_rle8(const uint8_t *src, size_t src_len, int32_t w, int32_t h
     dst.reset();
     dst_len = 0;
     size_t total = 0;
-    if (w <= 0 || h <= 0 || dst_stride < (uint32_t)w ||
-        !tt::checked_mul((size_t)dst_stride, (size_t)h, &total))
+    if ((src_len > 0 && !src) || w <= 0 || h <= 0 || dst_stride < (uint32_t)w ||
+        !tt::checked_mul((size_t)dst_stride, (size_t)h, &total) ||
+        !tt::can_alloc_hw(total))
         return false;
     dst.reset(new (std::nothrow) uint8_t[total]());
     if (!dst) return false;
     dst_len = total;
+    const uint32_t uw = (uint32_t)w, uh = (uint32_t)h;
     size_t p = 0;
-    int32_t x = 0, y = 0;
-    while (p + 2 <= src_len) {
+    uint32_t x = 0, y = 0;
+    while (src_len - p >= 2) {
         uint8_t b0 = src[p++];
         uint8_t b1 = src[p++];
         if (b0 > 0) {
-            if (y < 0 || y >= h) return true;
             uint8_t *row = dst.get() + (size_t)y * (size_t)dst_stride;
-            for (int i = 0; i < (int)b0 && x < w; i++, x++) row[x] = b1;
+            for (uint32_t i = 0; i < b0 && x < uw; i++, x++) row[x] = b1;
         } else {
             if (b1 == 0) { /* EOL */
                 x = 0;
                 y++;
-                if (y >= h) return true;
+                if (y >= uh) return true;
             } else if (b1 == 1) { /* EOB */
                 return true;
             } else if (b1 == 2) { /* Delta */
-                if (p + 2 > src_len) return false;
-                x += src[p++];
-                y += src[p++];
-                if (x > w) x = w;
-                if (y >= h) return true;
+                if (src_len - p < 2) return false;
+                uint32_t dx = src[p++];
+                uint32_t dy = src[p++];
+                x = (dx <= uw - x) ? (x + dx) : uw;
+                if (dy >= uh - y) return true;
+                y += dy;
             } else { /* Absolute mode: b1 literal bytes, padded to word boundary */
                 size_t count = b1;
-                if (p + count > src_len) return false;
-                if (y >= 0 && y < h) {
-                    uint8_t *row = dst.get() + (size_t)y * (size_t)dst_stride;
-                    for (size_t i = 0; i < count && x < w; i++, x++) row[x] = src[p + i];
-                }
+                if (count > src_len - p) return false;
+                uint8_t *row = dst.get() + (size_t)y * (size_t)dst_stride;
+                for (size_t i = 0; i < count && x < uw; i++, x++) row[x] = src[p + i];
                 p += count;
-                if (count & 1) {
-                    if (p < src_len) p++;
-                }
+                if ((count & 1) && p < src_len) p++;
             }
         }
     }
@@ -4636,50 +4635,48 @@ static bool decode_rle4(const uint8_t *src, size_t src_len, int32_t w, int32_t h
     dst_idx8.reset();
     dst_len = 0;
     size_t total = 0;
-    if (w <= 0 || h <= 0 || dst_stride < (uint32_t)w ||
-        !tt::checked_mul((size_t)dst_stride, (size_t)h, &total))
+    if ((src_len > 0 && !src) || w <= 0 || h <= 0 || dst_stride < (uint32_t)w ||
+        !tt::checked_mul((size_t)dst_stride, (size_t)h, &total) ||
+        !tt::can_alloc_hw(total))
         return false;
     dst_idx8.reset(new (std::nothrow) uint8_t[total]());
     if (!dst_idx8) return false;
     dst_len = total;
+    const uint32_t uw = (uint32_t)w, uh = (uint32_t)h;
     size_t p = 0;
-    int32_t x = 0, y = 0;
-    while (p + 2 <= src_len) {
+    uint32_t x = 0, y = 0;
+    while (src_len - p >= 2) {
         uint8_t b0 = src[p++];
         uint8_t b1 = src[p++];
         if (b0 > 0) {
-            if (y < 0 || y >= h) return true;
             uint8_t *row = dst_idx8.get() + (size_t)y * (size_t)dst_stride;
             uint8_t hi = (uint8_t)(b1 >> 4), lo = (uint8_t)(b1 & 0x0F);
-            for (int i = 0; i < (int)b0 && x < w; i++, x++) row[x] = (i & 1) ? lo : hi;
+            for (uint32_t i = 0; i < b0 && x < uw; i++, x++) row[x] = (i & 1) ? lo : hi;
         } else {
             if (b1 == 0) {
                 x = 0;
                 y++;
-                if (y >= h) return true;
+                if (y >= uh) return true;
             } else if (b1 == 1) {
                 return true;
             } else if (b1 == 2) {
-                if (p + 2 > src_len) return false;
-                x += src[p++];
-                y += src[p++];
-                if (x > w) x = w;
-                if (y >= h) return true;
+                if (src_len - p < 2) return false;
+                uint32_t dx = src[p++];
+                uint32_t dy = src[p++];
+                x = (dx <= uw - x) ? (x + dx) : uw;
+                if (dy >= uh - y) return true;
+                y += dy;
             } else {
                 size_t count = b1;
                 size_t bytes = (count + 1) / 2;
-                if (p + bytes > src_len) return false;
-                if (y >= 0 && y < h) {
-                    uint8_t *row = dst_idx8.get() + (size_t)y * (size_t)dst_stride;
-                    for (size_t i = 0; i < count && x < w; i++, x++) {
-                        uint8_t byte = src[p + (i / 2)];
-                        row[x] = (i & 1) ? (uint8_t)(byte & 0x0F) : (uint8_t)(byte >> 4);
-                    }
+                if (bytes > src_len - p) return false;
+                uint8_t *row = dst_idx8.get() + (size_t)y * (size_t)dst_stride;
+                for (size_t i = 0; i < count && x < uw; i++, x++) {
+                    uint8_t byte = src[p + (i / 2)];
+                    row[x] = (i & 1) ? (uint8_t)(byte & 0x0F) : (uint8_t)(byte >> 4);
                 }
                 p += bytes;
-                if (bytes & 1) {
-                    if (p < src_len) p++;
-                }
+                if ((bytes & 1) && p < src_len) p++;
             }
         }
     }

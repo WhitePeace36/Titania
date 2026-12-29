@@ -4106,29 +4106,26 @@ static WINAPI BOOL tt_SnmpSvcAddrToSocket(const char *addr, void *sockAddr)
 }
 
 /* Minimal ASN.1 BER helpers shared by snmpapi SnmpSvcEncode/Decode and wsnmp32 */
-static void ber_push_len(std::vector<BYTE> &out, size_t len)
+static bool ber_check_cap(std::vector<BYTE> &out, size_t add)
+{
+    size_t need = 0;
+    return tt::checked_add(out.size(), add, &need) && tt::try_vec_grow(out, need);
+}
+
+static bool ber_push_len(std::vector<BYTE> &out, size_t len)
 {
     if (len < 0x80) {
+        if (!ber_check_cap(out, 1)) return false;
         out.push_back((BYTE)len);
-    } else if (len <= 0xFF) {
-        out.push_back(0x81);
-        out.push_back((BYTE)len);
-    } else if (len <= 0xFFFF) {
-        out.push_back(0x82);
-        out.push_back((BYTE)((len >> 8) & 0xFF));
-        out.push_back((BYTE)(len & 0xFF));
-    } else if (len <= 0xFFFFFF) {
-        out.push_back(0x83);
-        out.push_back((BYTE)((len >> 16) & 0xFF));
-        out.push_back((BYTE)((len >> 8) & 0xFF));
-        out.push_back((BYTE)(len & 0xFF));
-    } else {
-        out.push_back(0x84);
-        out.push_back((BYTE)((len >> 24) & 0xFF));
-        out.push_back((BYTE)((len >> 16) & 0xFF));
-        out.push_back((BYTE)((len >> 8) & 0xFF));
-        out.push_back((BYTE)(len & 0xFF));
+        return true;
     }
+    BYTE tmp[sizeof(size_t)];
+    size_t n = 0;
+    for (size_t v = len; v > 0; v >>= 8) tmp[n++] = (BYTE)(v & 0xFF);
+    if (!ber_check_cap(out, 1 + n)) return false;
+    out.push_back((BYTE)(0x80u | n));
+    for (size_t i = n; i-- > 0;) out.push_back(tmp[i]);
+    return true;
 }
 
 static bool ber_read_tlv(const BYTE *buf, size_t len, size_t &pos, BYTE &tag, const BYTE *&val, size_t &vlen)
@@ -4140,7 +4137,7 @@ static bool ber_read_tlv(const BYTE *buf, size_t len, size_t &pos, BYTE &tag, co
         vlen = l0;
     } else {
         size_t nbytes = l0 & 0x7Fu;
-        if (nbytes == 0 || nbytes > 4 || len - pos < nbytes) return false;
+        if (nbytes == 0 || nbytes > sizeof(size_t) || len - pos < nbytes) return false;
         vlen = 0;
         for (size_t i = 0; i < nbytes; i++) vlen = (vlen << 8) | buf[pos++];
     }
@@ -4150,7 +4147,7 @@ static bool ber_read_tlv(const BYTE *buf, size_t len, size_t &pos, BYTE &tag, co
     return true;
 }
 
-static void ber_push_int(std::vector<BYTE> &out, BYTE tag, int64_t v)
+static bool ber_push_int(std::vector<BYTE> &out, BYTE tag, int64_t v)
 {
     BYTE tmp[9];
     int n = 0;
@@ -4161,21 +4158,23 @@ static void ber_push_int(std::vector<BYTE> &out, BYTE tag, int64_t v)
         uv >>= 8;
         if (neg) uv |= 0xFF00000000000000ull;
     } while ((neg ? (uv != ~0ull || (tmp[n - 1] & 0x80) == 0) : (uv != 0 || (tmp[n - 1] & 0x80) != 0)) && n < 8);
+    if (!ber_check_cap(out, 2u + (size_t)n)) return false;
     out.push_back(tag);
-    ber_push_len(out, (size_t)n);
+    out.push_back((BYTE)n);
     for (int i = n - 1; i >= 0; i--) out.push_back(tmp[i]);
+    return true;
 }
 
 static bool ber_parse_int(const BYTE *val, size_t vlen, int64_t &out)
 {
-    if (vlen == 0 || vlen > 8) return false;
-    int64_t v = (val[0] & 0x80) ? -1 : 0;
-    for (size_t i = 0; i < vlen; i++) v = (v << 8) | val[i];
-    out = v;
+    if (!val || vlen == 0 || vlen > 8) return false;
+    uint64_t uv = (val[0] & 0x80u) ? ~0ull : 0ull;
+    for (size_t i = 0; i < vlen; i++) uv = (uv << 8) | val[i];
+    out = (int64_t)uv;
     return true;
 }
 
-static void ber_push_oid(std::vector<BYTE> &out, const uint32_t *ids, size_t count)
+static bool ber_push_oid(std::vector<BYTE> &out, const uint32_t *ids, size_t count)
 {
     std::vector<BYTE> body;
     if (count >= 2) {
@@ -4183,18 +4182,22 @@ static void ber_push_oid(std::vector<BYTE> &out, const uint32_t *ids, size_t cou
         BYTE enc[10]; int k = 0;
         enc[k++] = (BYTE)(first & 0x7F); first >>= 7;
         while (first) { enc[k++] = (BYTE)((first & 0x7F) | 0x80); first >>= 7; }
+        if (!ber_check_cap(body, (size_t)k)) return false;
         for (int i = k - 1; i >= 0; i--) body.push_back(enc[i]);
         for (size_t j = 2; j < count; j++) {
             uint32_t sub = ids[j];
             k = 0;
             enc[k++] = (BYTE)(sub & 0x7F); sub >>= 7;
             while (sub) { enc[k++] = (BYTE)((sub & 0x7F) | 0x80); sub >>= 7; }
+            if (!ber_check_cap(body, (size_t)k)) return false;
             for (int i = k - 1; i >= 0; i--) body.push_back(enc[i]);
         }
     }
+    if (!ber_check_cap(out, 1)) return false;
     out.push_back(ASN_OBJECTIDENTIFIER_);
-    ber_push_len(out, body.size());
+    if (!ber_push_len(out, body.size()) || !ber_check_cap(out, body.size())) return false;
     out.insert(out.end(), body.begin(), body.end());
+    return true;
 }
 
 static bool ber_parse_oid(const BYTE *val, size_t vlen, std::vector<uint32_t> &out)
@@ -4211,6 +4214,7 @@ static bool ber_parse_oid(const BYTE *val, size_t vlen, std::vector<uint32_t> &o
         if ((b & 0x80) == 0) { first_ended = true; break; }
     }
     if (!first_ended) return false;
+    if (!tt::try_vec_grow(out, 2)) return false;
     if (first < 40) { out.push_back(0); out.push_back((uint32_t)first); }
     else if (first < 80) { out.push_back(1); out.push_back((uint32_t)(first - 40)); }
     else { out.push_back(2); out.push_back((uint32_t)(first - 80)); }
@@ -4224,17 +4228,19 @@ static bool ber_parse_oid(const BYTE *val, size_t vlen, std::vector<uint32_t> &o
             if (sub > 0xFFFFFFFFull) return false;
             if ((b & 0x80) == 0) { ended = true; break; }
         }
-        if (!ended) return false;
+        if (!ended || !tt::try_vec_grow(out, out.size() + 1)) return false;
         out.push_back((uint32_t)sub);
     }
     return true;
 }
 
-static void ber_wrap(std::vector<BYTE> &out, BYTE tag, const std::vector<BYTE> &inner)
+static bool ber_wrap(std::vector<BYTE> &out, BYTE tag, const std::vector<BYTE> &inner)
 {
+    if (!ber_check_cap(out, 1)) return false;
     out.push_back(tag);
-    ber_push_len(out, inner.size());
+    if (!ber_push_len(out, inner.size()) || !ber_check_cap(out, inner.size())) return false;
     out.insert(out.end(), inner.begin(), inner.end());
+    return true;
 }
 
 struct SnmpMgmtCom_ {
@@ -4271,19 +4277,19 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
                 if (e.name.idLength > 128u || !e.name.ids ||
                     !tt::checked_mul((size_t)e.name.idLength, sizeof(UINT), &nb) || !tt_mem_readable(e.name.ids, nb))
                     return 14u;
-                ber_push_oid(vb, e.name.ids, e.name.idLength);
+                if (!ber_push_oid(vb, e.name.ids, e.name.idLength)) return 1u /* SNMP_MEM_ALLOC_ERROR */;
             } else {
-                ber_push_oid(vb, nullptr, 0);
+                if (!ber_push_oid(vb, nullptr, 0)) return 1u /* SNMP_MEM_ALLOC_ERROR */;
             }
             switch (e.value.asnType) {
             case ASN_INTEGER_:
-                ber_push_int(vb, ASN_INTEGER_, e.value.asnValue.number);
+                if (!ber_push_int(vb, ASN_INTEGER_, e.value.asnValue.number)) return 1u;
                 break;
             case ASN_COUNTER32_:
             case ASN_GAUGE32_:
             case ASN_TIMETICKS_:
             case ASN_UINTEGER32_:
-                ber_push_int(vb, e.value.asnType, (int64_t)e.value.asnValue.unsigned32);
+                if (!ber_push_int(vb, e.value.asnType, (int64_t)e.value.asnValue.unsigned32)) return 1u;
                 break;
             case ASN_OCTETSTRING_:
             case ASN_BITS_:
@@ -4292,67 +4298,50 @@ static WINAPI DWORD tt_SnmpSvcEncodeMessage(DWORD snmpAuthType, void *pMgmtPdu, 
                 UINT sl = e.value.asnValue.string.length;
                 if (sl > 0 && (!e.value.asnValue.string.stream || !tt_mem_readable(e.value.asnValue.string.stream, sl)))
                     return 10u;
-                size_t need = 0;
-                if (!tt::checked_add(vb.size(), (size_t)sl + 8u, &need) || !tt::try_vec_grow(vb, need))
+                if (!ber_check_cap(vb, 1) || (vb.push_back(e.value.asnType), !ber_push_len(vb, sl)) || !ber_check_cap(vb, sl))
                     return 1u /* SNMP_MEM_ALLOC_ERROR */;
-                vb.push_back(e.value.asnType);
-                ber_push_len(vb, sl);
                 if (sl > 0)
                     vb.insert(vb.end(), e.value.asnValue.string.stream, e.value.asnValue.string.stream + sl);
                 break;
             }
             default:
+                if (!ber_check_cap(vb, 2)) return 1u;
                 vb.push_back(ASN_NULL_);
                 vb.push_back(0);
                 break;
             }
-            size_t need = 0;
-            if (!tt::checked_add(vbl_body.size(), vb.size() + 8u, &need) || !tt::try_vec_grow(vbl_body, need))
+            if (!ber_wrap(vbl_body, 0x30, vb))
                 return 1u /* SNMP_MEM_ALLOC_ERROR */;
-            ber_wrap(vbl_body, 0x30, vb);
         }
     }
     std::vector<BYTE> pdu_body;
-    ber_push_int(pdu_body, ASN_INTEGER_, msg->reqId);
-    ber_push_int(pdu_body, ASN_INTEGER_, msg->errStatus);
-    ber_push_int(pdu_body, ASN_INTEGER_, msg->errIndex);
-    {
-        size_t need = 0;
-        if (!tt::checked_add(pdu_body.size(), vbl_body.size() + 8u, &need) || !tt::try_vec_grow(pdu_body, need))
-            return 1u /* SNMP_MEM_ALLOC_ERROR */;
-    }
-    ber_wrap(pdu_body, 0x30, vbl_body);
+    if (!ber_push_int(pdu_body, ASN_INTEGER_, msg->reqId) ||
+        !ber_push_int(pdu_body, ASN_INTEGER_, msg->errStatus) ||
+        !ber_push_int(pdu_body, ASN_INTEGER_, msg->errIndex) ||
+        !ber_wrap(pdu_body, 0x30, vbl_body))
+        return 1u /* SNMP_MEM_ALLOC_ERROR */;
 
     std::vector<BYTE> top_body;
-    ber_push_int(top_body, ASN_INTEGER_, (int64_t)snmpAuthType);
+    if (!ber_push_int(top_body, ASN_INTEGER_, (int64_t)snmpAuthType) || !ber_check_cap(top_body, 1))
+        return 1u;
     top_body.push_back(ASN_OCTETSTRING_);
     UINT clen = msg->context.length;
     if (clen > 0) {
         if (!msg->context.stream || !tt_mem_readable(msg->context.stream, clen))
             return 10u /* SNMP_BERAPI_INVALID_LENGTH */;
-        size_t need = 0;
-        if (!tt::checked_add(top_body.size(), (size_t)clen + 8u, &need) || !tt::try_vec_grow(top_body, need))
+        if (!ber_push_len(top_body, clen) || !ber_check_cap(top_body, clen))
             return 1u /* SNMP_MEM_ALLOC_ERROR */;
-        ber_push_len(top_body, clen);
         top_body.insert(top_body.end(), msg->context.stream, msg->context.stream + clen);
     } else {
-        ber_push_len(top_body, 0);
+        if (!ber_push_len(top_body, 0)) return 1u;
     }
     BYTE ptag = msg->pduType ? msg->pduType : (BYTE)0xA0;
-    {
-        size_t need = 0;
-        if (!tt::checked_add(top_body.size(), pdu_body.size() + 8u, &need) || !tt::try_vec_grow(top_body, need))
-            return 1u /* SNMP_MEM_ALLOC_ERROR */;
-    }
-    ber_wrap(top_body, ptag, pdu_body);
+    if (!ber_wrap(top_body, ptag, pdu_body))
+        return 1u /* SNMP_MEM_ALLOC_ERROR */;
 
     std::vector<BYTE> pkt;
-    {
-        size_t need = 0;
-        if (!tt::checked_add(top_body.size(), (size_t)8u, &need) || need > UINT_MAX || !tt::try_vec_grow(pkt, need))
-            return 1u /* SNMP_MEM_ALLOC_ERROR */;
-    }
-    ber_wrap(pkt, 0x30, top_body);
+    if (!ber_wrap(pkt, 0x30, top_body) || pkt.size() > UINT_MAX)
+        return 1u /* SNMP_MEM_ALLOC_ERROR */;
     BYTE *out = (BYTE *)tt_SnmpUtilMemAlloc((UINT)pkt.size());
     if (!out) return 1u /* SNMP_MEM_ALLOC_ERROR */;
     memcpy(out, pkt.data(), pkt.size());
@@ -5555,40 +5544,52 @@ static WINAPI DWORD tt_SnmpEncodeMsg(HANDLE sess, HANDLE src, HANDLE dst, HANDLE
         community = cit->second.data;
         pcopy = pit->second;
     }
+    auto enc_oom = [&]() -> DWORD {
+        auto &st = wsnmp_state();
+        tt::ScopedLock lk(st.mu);
+        wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+        return SNMPAPI_FAILURE_;
+    };
     std::vector<BYTE> vbl_body;
     for (const auto &v : pcopy.vbs) {
         std::vector<BYTE> vb;
-        ber_push_oid(vb, v.oid.data(), v.oid.size());
+        if (!ber_push_oid(vb, v.oid.data(), v.oid.size())) return enc_oom();
         switch (v.syntax) {
-        case 0x02: ber_push_int(vb, 0x02, v.snum); break;
-        case 0x41: case 0x42: case 0x43: case 0x47: ber_push_int(vb, (BYTE)v.syntax, (int64_t)v.unum); break;
-        case 0x46: ber_push_int(vb, 0x46, (int64_t)(((uint64_t)v.c64.hipart << 32) | v.c64.lopart)); break;
+        case 0x02: if (!ber_push_int(vb, 0x02, v.snum)) return enc_oom(); break;
+        case 0x41: case 0x42: case 0x43: case 0x47: if (!ber_push_int(vb, (BYTE)v.syntax, (int64_t)v.unum)) return enc_oom(); break;
+        case 0x46: if (!ber_push_int(vb, 0x46, (int64_t)(((uint64_t)v.c64.hipart << 32) | v.c64.lopart))) return enc_oom(); break;
         case 0x03: case 0x04: case 0x40: case 0x44: case 0x45:
-            vb.push_back((BYTE)v.syntax);
-            ber_push_len(vb, v.octets.size());
+            if (!ber_check_cap(vb, 1) || (vb.push_back((BYTE)v.syntax), !ber_push_len(vb, v.octets.size())) || !ber_check_cap(vb, v.octets.size()))
+                return enc_oom();
             vb.insert(vb.end(), v.octets.begin(), v.octets.end());
             break;
-        case 0x06: ber_push_oid(vb, v.val_oid.data(), v.val_oid.size()); break;
-        default: vb.push_back(0x05); vb.push_back(0); break;
+        case 0x06: if (!ber_push_oid(vb, v.val_oid.data(), v.val_oid.size())) return enc_oom(); break;
+        default:
+            if (!ber_check_cap(vb, 2)) return enc_oom();
+            vb.push_back(0x05); vb.push_back(0);
+            break;
         }
-        ber_wrap(vbl_body, 0x30, vb);
+        if (!ber_wrap(vbl_body, 0x30, vb)) return enc_oom();
     }
     std::vector<BYTE> pdu_body;
-    ber_push_int(pdu_body, 0x02, pcopy.req_id);
-    ber_push_int(pdu_body, 0x02, pcopy.err_status);
-    ber_push_int(pdu_body, 0x02, pcopy.err_index);
-    ber_wrap(pdu_body, 0x30, vbl_body);
+    if (!ber_push_int(pdu_body, 0x02, pcopy.req_id) ||
+        !ber_push_int(pdu_body, 0x02, pcopy.err_status) ||
+        !ber_push_int(pdu_body, 0x02, pcopy.err_index) ||
+        !ber_wrap(pdu_body, 0x30, vbl_body))
+        return enc_oom();
     std::vector<BYTE> top_body;
-    ber_push_int(top_body, 0x02, 1); /* SNMPv2c */
-    top_body.push_back(0x04);
-    ber_push_len(top_body, community.size());
+    if (!ber_push_int(top_body, 0x02, 1) || /* SNMPv2c */
+        !ber_check_cap(top_body, 1) ||
+        (top_body.push_back(0x04), !ber_push_len(top_body, community.size())) ||
+        !ber_check_cap(top_body, community.size()))
+        return enc_oom();
     top_body.insert(top_body.end(), community.begin(), community.end());
-    ber_wrap(top_body, (BYTE)(pcopy.pdu_type & 0xFF), pdu_body);
+    if (!ber_wrap(top_body, (BYTE)(pcopy.pdu_type & 0xFF), pdu_body)) return enc_oom();
     std::vector<BYTE> pkt;
-    ber_wrap(pkt, 0x30, top_body);
+    if (!ber_wrap(pkt, 0x30, top_body) || pkt.size() > UINT_MAX) return enc_oom();
 
     BYTE *out = (BYTE *)tt_SnmpUtilMemAlloc((UINT)pkt.size());
-    if (!out) { auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_); return SNMPAPI_FAILURE_; }
+    if (!out) return enc_oom();
     memcpy(out, pkt.data(), pkt.size());
     buf->len = (uint32_t)pkt.size();
     buf->ptr = out;
@@ -5663,16 +5664,33 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
         if (vt == 0x02) { int64_t iv = 0; if (ber_parse_int(vv, vl, iv)) item.snum = (int32_t)iv; }
         else if (vt == 0x41 || vt == 0x42 || vt == 0x43 || vt == 0x47) { int64_t uv = 0; if (ber_parse_int(vv, vl, uv)) item.unum = (uint32_t)uv; }
         else if (vt == 0x46) { int64_t uv = 0; if (ber_parse_int(vv, vl, uv)) { item.c64.hipart = (uint32_t)((uint64_t)uv >> 32); item.c64.lopart = (uint32_t)uv; } }
-        else if (vt == 0x03 || vt == 0x04 || vt == 0x40 || vt == 0x44 || vt == 0x45) item.octets.assign(vv, vv + vl);
-        else if (vt == 0x06) {
+        else if (vt == 0x03 || vt == 0x04 || vt == 0x40 || vt == 0x44 || vt == 0x45) {
+            if (!tt::try_vec_grow(item.octets, vl)) {
+                auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+                return SNMPAPI_FAILURE_;
+            }
+            item.octets.assign(vv, vv + vl);
+        } else if (vt == 0x06) {
             if (!ber_parse_oid(vv, vl, item.val_oid)) {
                 auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
                 return SNMPAPI_FAILURE_;
             }
         }
+        if (!tt::try_vec_grow(pdu.vbs, pdu.vbs.size() + 1)) {
+            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+            return SNMPAPI_FAILURE_;
+        }
         pdu.vbs.push_back(std::move(item));
     }
 
+    std::vector<BYTE> ctx_copy;
+    if (pCtx && clen > 0) {
+        if (!tt::try_vec_grow(ctx_copy, clen)) {
+            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+            return SNMPAPI_FAILURE_;
+        }
+        ctx_copy.assign(cval, cval + clen);
+    }
     HANDLE osrc = nullptr, odst = nullptr, octx = nullptr, opdu = nullptr;
     {
         auto &st = wsnmp_state();
@@ -5680,7 +5698,7 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
         if (!st.sessions.count(sess)) { st.last_error = SNMPAPI_SESSION_INVALID_; return SNMPAPI_FAILURE_; }
         if (pSrc) { osrc = (HANDLE)(st.next_handle++); st.entities[osrc] = WinSnmpEntity{ sess, "127.0.0.1" }; }
         if (pDst) { odst = (HANDLE)(st.next_handle++); st.entities[odst] = WinSnmpEntity{ sess, "127.0.0.1" }; }
-        if (pCtx) { octx = (HANDLE)(st.next_handle++); st.contexts[octx] = WinSnmpContext{ sess, std::vector<BYTE>(cval, cval + clen) }; }
+        if (pCtx) { octx = (HANDLE)(st.next_handle++); st.contexts[octx] = WinSnmpContext{ sess, std::move(ctx_copy) }; }
         if (pPdu) { opdu = (HANDLE)(st.next_handle++); st.pdus[opdu] = std::move(pdu); }
     }
     if (pSrc) *pSrc = osrc;

@@ -22197,3 +22197,9 @@ tests/test_h45_p1_shl_mshtml_dhcp_1440.c  ^test_h45_p1_shl_mshtml_dhcp_1440\b
 src/ktm.cpp                           ^test_h45_p1_ktm_access_1440\b
 src/ntdll_ktm_syscalls.cpp            ^test_h45_p1_ktm_access_1440\b
 tests/test_h45_p1_ktm_access_1440.c   ^test_h45_p1_ktm_access_1440\b
+# test_h34_p2_abi_cont_rpc_1440: Bug Hunt 34 P2 (H34-ABI-03 ntdll_sysadmin_syscalls, H34-CONT-07 rpc_rt, H34-UNIFY-06 avifil32, H34-UNIFY-07 snmp_net_ext)
+src/ntdll_sysadmin_syscalls.cpp       ^test_h34_p2_abi_cont_rpc_1440\b
+src/rpc_rt.cpp                        ^test_h34_p2_abi_cont_rpc_1440\b
+src/avifil32.cpp                      ^test_h34_p2_abi_cont_rpc_1440\b
+src/snmp_net_ext.cpp                  ^test_h34_p2_abi_cont_rpc_1440\b
+tests/test_h34_p2_abi_cont_rpc_1440.c ^test_h34_p2_abi_cont_rpc_1440\b

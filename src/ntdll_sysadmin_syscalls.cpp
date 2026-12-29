@@ -23,6 +23,8 @@
  */
 #include "titania.h"
 extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+extern HANDLE tt_handle_alloc_counted(tt_object *o, DWORD access, bool inherit, bool counted);
+extern bool tt_object_is_permanent(tt_object *o);
 #include "nls.h"
 #include "nt_internal.h"
 #include "util/guest_copy.h"
@@ -1401,43 +1403,37 @@ void state_change_destroy(void *p) { delete (StateChangeObj *)p; }
 
 struct CpuPartitionObj {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    uint32_t refs = 1;
     ULONG id = 0;
     ULONG flags = 0;
     ULONG64 affinity = 0;
     std::u16string name;
-    std::vector<BYTE> sd;   /* the creator's (every open makes an object of its own) */
+    tt_object *owner = nullptr;
     ~CpuPartitionObj() { pthread_mutex_destroy(&mu); }
 };
 
 pthread_mutex_t g_cpu_part_mu = PTHREAD_MUTEX_INITIALIZER;
 ULONG g_cpu_part_next_id = 1;
-std::vector<CpuPartitionObj *> g_cpu_parts;
+std::vector<tt_object *> g_cpu_parts;
 
-void cpu_part_release(CpuPartitionObj *cp)
+void cpu_part_last_close(void *p)
 {
-    if (!cp) return;
+    auto *cp = (CpuPartitionObj *)p;
+    if (!cp || !cp->owner || cp->name.empty()) return;
+    tt_object *drop = nullptr;
     pthread_mutex_lock(&g_cpu_part_mu);
-    if (--cp->refs == 0) {
-        if (!cp->name.empty()) {
-            for (size_t i = 0; i < g_cpu_parts.size(); ++i) {
-                if (g_cpu_parts[i] == cp) {
-                    g_cpu_parts.erase(g_cpu_parts.begin() + (ptrdiff_t)i);
-                    break;
-                }
+    if (!tt_object_is_permanent(cp->owner) && __atomic_load_n(&cp->owner->handles, __ATOMIC_ACQUIRE) <= 0) {
+        for (size_t i = 0; i < g_cpu_parts.size(); ++i) {
+            if (g_cpu_parts[i] == cp->owner) {
+                drop = g_cpu_parts[i];
+                g_cpu_parts.erase(g_cpu_parts.begin() + (ptrdiff_t)i);
+                break;
             }
         }
-        pthread_mutex_unlock(&g_cpu_part_mu);
-        delete cp;
-        return;
     }
     pthread_mutex_unlock(&g_cpu_part_mu);
+    if (drop) tt_object_release(drop);
 }
-void cpu_part_destroy(void *p) { cpu_part_release((CpuPartitionObj *)p); }
-struct CpuPartRef {
-    CpuPartitionObj *p = nullptr;
-    ~CpuPartRef() { cpu_part_release(p); }
-};
+void cpu_part_destroy(void *p) { delete (CpuPartitionObj *)p; }
 
 struct IoRingObj {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1629,55 +1625,82 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
     auto *cp = new (std::nothrow) CpuPartitionObj();
     if (!cp) return ST_NO_MEMORY;
     cp->name = name;
-    cp->sd = sd;
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     int n = (ncpu > 0 && ncpu < 64) ? (int)ncpu : 64;
     cp->affinity = (n >= 64) ? ~0ULL : ((1ULL << n) - 1ULL);
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { delete cp; return ST_NO_MEMORY; }
+    cp->owner = o;
     o->u.custom.kind = KIND_CPU_PARTITION;
     o->u.custom.data = cp;
     o->u.custom.destroy = cpu_part_destroy;
+    o->u.custom.last_close = cpu_part_last_close;
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
 
-    pthread_mutex_lock(&g_cpu_part_mu);
-    if (!name.empty()) {
-        for (const CpuPartitionObj *e : g_cpu_parts) {
-            if (u16_eq(e->name, name, ci)) {
-                pthread_mutex_unlock(&g_cpu_part_mu);
-                tt_object_release(o);
-                return ST_OBJECT_NAME_COLLISION;
+    for (;;) {
+        tt_object *stale = nullptr;
+        tt_object *collided = nullptr;
+        bool perm_collided = false;
+        pthread_mutex_lock(&g_cpu_part_mu);
+        if (!name.empty()) {
+            for (size_t i = 0; i < g_cpu_parts.size(); ++i) {
+                tt_object *e = g_cpu_parts[i];
+                auto *ecp = (CpuPartitionObj *)e->u.custom.data;
+                if (!u16_eq(ecp->name, name, ci)) continue;
+                if (tt_object_handle_pin(e)) {
+                    collided = e;
+                    break;
+                }
+                if (tt_object_is_permanent(e)) {
+                    perm_collided = true;
+                    break;
+                }
+                stale = e;
+                g_cpu_parts.erase(g_cpu_parts.begin() + (ptrdiff_t)i);
+                break;
             }
         }
-    }
-    if (!name.empty() && g_cpu_parts.size() == g_cpu_parts.capacity()) {
-        size_t ncap = g_cpu_parts.capacity() ? g_cpu_parts.capacity() * 2u : 1u;
-        size_t bytes = 0;
-        if (ncap > g_cpu_parts.max_size() ||
-            !tt::checked_mul(ncap, sizeof(CpuPartitionObj *), &bytes) ||
-            !tt::try_alloc_probe(bytes)) {
+        if (stale) {
             pthread_mutex_unlock(&g_cpu_part_mu);
+            tt_object_release(stale);
+            continue;
+        }
+        if (collided || perm_collided) {
+            pthread_mutex_unlock(&g_cpu_part_mu);
+            if (collided) tt_object_handle_unpin(collided);
+            tt_object_release(o);
+            return ST_OBJECT_NAME_COLLISION;
+        }
+        if (!name.empty() && g_cpu_parts.size() == g_cpu_parts.capacity()) {
+            size_t ncap = g_cpu_parts.capacity() ? g_cpu_parts.capacity() * 2u : 1u;
+            size_t bytes = 0;
+            if (ncap > g_cpu_parts.max_size() ||
+                !tt::checked_mul(ncap, sizeof(tt_object *), &bytes) ||
+                !tt::try_alloc_probe(bytes)) {
+                pthread_mutex_unlock(&g_cpu_part_mu);
+                tt_object_release(o);
+                return ST_NO_MEMORY;
+            }
+            g_cpu_parts.reserve(ncap);
+        }
+        cp->id = g_cpu_part_next_id++;
+        __atomic_add_fetch(&o->refs, name.empty() ? 1 : 2, __ATOMIC_ACQ_REL);
+        HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, map_rw_access(access) | (access & 0x01000000u));
+        if (!h) {
+            pthread_mutex_unlock(&g_cpu_part_mu);
+            if (!name.empty()) tt_object_release(o);
+            tt_object_release(o);
             tt_object_release(o);
             return ST_NO_MEMORY;
         }
-        g_cpu_parts.reserve(ncap);
-    }
-    cp->id = g_cpu_part_next_id++;
-    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, map_rw_access(access) | (access & 0x01000000u));
-    if (!h) {
+        if (!name.empty()) g_cpu_parts.push_back(o);
         pthread_mutex_unlock(&g_cpu_part_mu);
+        bool poked = tt_poke_copy(out, &h, sizeof h);
+        if (!poked) tt_handle_close_if(h, o);
         tt_object_release(o);
-        tt_object_release(o);
-        return ST_NO_MEMORY;
+        return poked ? ST_OK : ST_ACCESS_VIOLATION;
     }
-    if (!name.empty()) g_cpu_parts.push_back(cp);
-    pthread_mutex_unlock(&g_cpu_part_mu);
-    bool poked = tt_poke_copy(out, &h, sizeof h);
-    if (!poked) tt_handle_close_if(h, o);
-    tt_object_release(o);
-    return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const void *oa)
@@ -1690,38 +1713,57 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     if (name.empty()) return ST_INVALID_PARAMETER;
     const bool ci = (attrs & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
 
-    CpuPartRef found;
-    pthread_mutex_lock(&g_cpu_part_mu);
-    for (CpuPartitionObj *e : g_cpu_parts) {
-        if (u16_eq(e->name, name, ci)) {
-            e->refs++;
-            found.p = e;
+    tt_object *found = nullptr;
+    for (;;) {
+        tt_object *stale = nullptr;
+        pthread_mutex_lock(&g_cpu_part_mu);
+        for (size_t i = 0; i < g_cpu_parts.size(); ++i) {
+            tt_object *e = g_cpu_parts[i];
+            auto *ecp = (CpuPartitionObj *)e->u.custom.data;
+            if (!u16_eq(ecp->name, name, ci)) continue;
+            if (tt_object_handle_pin(e)) {
+                found = e;
+                break;
+            }
+            if (tt_object_is_permanent(e)) {
+                __atomic_add_fetch(&e->refs, 1, __ATOMIC_ACQ_REL);
+                __atomic_add_fetch(&e->handles, 1, __ATOMIC_ACQ_REL);
+                found = e;
+                break;
+            }
+            stale = e;
+            g_cpu_parts.erase(g_cpu_parts.begin() + (ptrdiff_t)i);
             break;
         }
+        pthread_mutex_unlock(&g_cpu_part_mu);
+        if (stale) { tt_object_release(stale); continue; }
+        break;
     }
-    pthread_mutex_unlock(&g_cpu_part_mu);
-    if (!found.p) return ST_OBJECT_PATH_NOT_FOUND;
-    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+    if (!found) return ST_OBJECT_PATH_NOT_FOUND;
+    if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+        tt_object_handle_unpin(found);
         return (NTSTATUS)0xC0000061;
+    }
     DWORD mapped = map_rw_access(access) | (access & 0x01000000u);
-    if (mapped == 0x00800000u || (access & ~0xF31F0003u)) return ST_ACCESS_DENIED;
+    if (mapped == 0x00800000u || (access & ~0xF31F0003u)) {
+        tt_object_handle_unpin(found);
+        return ST_ACCESS_DENIED;
+    }
     DWORD rights = 0;
-    if (!found.p->sd.empty() && tt_sd_buf_access_check(found.p->sd, TT_OBJ_CUSTOM, KIND_CPU_PARTITION, access, &rights)) return ST_ACCESS_DENIED;
-    if ((access & 0x02000000u /* MAXIMUM_ALLOWED */) && rights) mapped = rights;
-    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) return ST_NO_MEMORY;
-    o->u.custom.kind = KIND_CPU_PARTITION;
-    o->u.custom.data = found.p;
-    o->u.custom.destroy = cpu_part_destroy;
-    found.p = nullptr;
-    if (!((CpuPartitionObj *)o->u.custom.data)->sd.empty())
-        tt_object_sd_set_raw(o, ((CpuPartitionObj *)o->u.custom.data)->sd.data(), ((CpuPartitionObj *)o->u.custom.data)->sd.size());
-    __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, mapped);
-    if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
+    if (__atomic_load_n(&found->sd, __ATOMIC_ACQUIRE)) {
+        DWORD se = tt_object_access_check(found, access, false, &rights);
+        if (se) {
+            tt_object_handle_unpin(found);
+            return se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061 : ST_ACCESS_DENIED;
+        }
+        if ((access & 0x02000000u /* MAXIMUM_ALLOWED */) && rights) mapped = rights;
+    }
+    __atomic_add_fetch(&found->refs, 1, __ATOMIC_ACQ_REL);
+    HANDLE h = tt_handle_alloc_counted(found, mapped, (attrs & 0x02u /* OBJ_INHERIT */) != 0, true);
+    if (!h) { tt_object_release(found); tt_object_release(found); return ST_NO_MEMORY; }
     bool poked = tt_poke_copy(out, &h, sizeof h);
-    if (!poked) tt_handle_close_if(h, o);
-    tt_object_release(o);
+    if (!poked) tt_handle_close_if(h, found);
+    tt_object_release(found);
     return poked ? ST_OK : ST_ACCESS_VIOLATION;
 }
 
