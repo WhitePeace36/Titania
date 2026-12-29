@@ -492,6 +492,18 @@ static void test_cryptxml(void)
                     check_guest_ptr(ds->rgpObject[0]->wszMimeType, "dec obj->wszMimeType");
                     check_guest_ptr(ds->rgpObject[0]->wszEncoding, "dec obj->wszEncoding");
                 }
+                /* Decoded sig with existing <Object>: CryptXmlAddObject(RO ppObject) rollback must not OOB-erase */
+                void *ro2 = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (ro2) {
+                    DWORD oldp2 = 0;
+                    VirtualProtect(ro2, 4096, PAGE_READONLY, &oldp2);
+                    const char *dec_add_xml = "<Object xmlns=\"http://www.w3.org/2000/09/xmldsig#\" Id=\"obj-dec-ro\">x</Object>";
+                    CRYPT_XML_BLOB_ dob = { 1, (ULONG)strlen(dec_add_xml), (BYTE *)dec_add_xml };
+                    HRESULT hr2 = fnAddObj(ds->hSignature, 0, NULL, 0, &dob, (const CRYPT_XML_OBJECT_ **)ro2);
+                    CHECK(FAILED(hr2), "CryptXmlAddObject(decoded, RO ppObject) unexpectedly succeeded");
+                    CHECK(ds->cObject == 1, "decoded sig cObject=%lu after RO rollback (want 1)", (unsigned long)ds->cObject);
+                    VirtualFree(ro2, 0, MEM_RELEASE);
+                }
             }
         }
         CHECK(fnClose(hdoc) == S_OK, "CryptXmlClose(decode) failed");

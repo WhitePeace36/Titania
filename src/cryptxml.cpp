@@ -1221,9 +1221,12 @@ struct SigState {
     GuestArray<CRYPT_XML_KEY_INFO_ITEM_>            pub_key_items;
     std::vector<GuestArray<CRYPT_XML_X509DATA_ITEM_>> pub_x509_lists;
 
-    std::vector<GuestPtr<CRYPT_XML_OBJECT_>> pub_objects;
-    GuestArray<CRYPT_XML_OBJECT_ *>          pub_obj_ptrs;
-    std::vector<std::string>                 obj_xml_utf8;
+    struct ObjectEntry {
+        GuestPtr<CRYPT_XML_OBJECT_> pub;
+        std::string                 xml_utf8;
+    };
+    std::vector<ObjectEntry>        pub_objects;
+    GuestArray<CRYPT_XML_OBJECT_ *> pub_obj_ptrs;
 
     /* Fixed-size single-allocation secret buffer (never realloc-relocates unwiped key bytes). */
     struct SecretBuf {
@@ -1726,7 +1729,7 @@ HRESULT parse_signature_node(xmlNodePtr sig_node, SigState &ss, Arena &arena)
         if (!omt.empty()) ob->wszMimeType = arena.dup_u8(omt.c_str());
         if (!oen.empty()) ob->wszEncoding = arena.dup_u8(oen.c_str());
         ss.pub_obj_ptrs.push_back(ob.get());
-        ss.pub_objects.push_back(std::move(ob));
+        ss.pub_objects.push_back({ std::move(ob), {} });
     }
     ss.pub->cObject   = (ULONG)ss.pub_obj_ptrs.size();
     ss.pub->rgpObject = ss.pub_obj_ptrs.empty() ? nullptr : ss.pub_obj_ptrs.data();
@@ -3034,14 +3037,13 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
         ob->Encoded.cbData = (ULONG)obj_utf8.size();
         ob->Encoded.pbData = e.doc->arena.dup_bytes(obj_utf8.data(), obj_utf8.size());
         if (!ob->Encoded.pbData) return HR_E_OUTOFMEMORY;
-        if (!ss.pub_obj_ptrs.reserve(ss.pub_obj_ptrs.size() + 1u) ||
-            !tt::try_vec_grow(ss.pub_objects, ss.pub_objects.size() + 1u) ||
-            !tt::try_vec_grow(ss.obj_xml_utf8, ss.obj_xml_utf8.size() + 1u))
+        if (!tt::try_vec_grow(ss.pub_objects, ss.pub_objects.size() + 1u) ||
+            !ss.pub_obj_ptrs.reserve(ss.pub_obj_ptrs.size() + 1u))
             return HR_E_OUTOFMEMORY;
+        if (!ss.pub_obj_ptrs.empty()) ss.pub->rgpObject = ss.pub_obj_ptrs.data();
         ret_ptr = ob.get();
         ss.pub_obj_ptrs.push_back(ob.get());
-        ss.pub_objects.push_back(std::move(ob));
-        ss.obj_xml_utf8.push_back(std::move(obj_utf8));
+        ss.pub_objects.push_back({ std::move(ob), std::move(obj_utf8) });
         ss.pub->cObject = (ULONG)ss.pub_obj_ptrs.size();
         ss.pub->rgpObject = ss.pub_obj_ptrs.data();
     }
@@ -3050,10 +3052,9 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
         if (!e.doc->closed && e.sig_idx < e.doc->sigs.size()) {
             SigState &ss = *e.doc->sigs[e.sig_idx];
             for (size_t i = ss.pub_objects.size(); i > 0; i--) {
-                if (ss.pub_objects[i - 1u].get() == ret_ptr) {
+                if (ss.pub_objects[i - 1u].pub.get() == ret_ptr) {
                     ss.pub_objects.erase(ss.pub_objects.begin() + (ptrdiff_t)(i - 1u));
                     ss.pub_obj_ptrs.erase_at(i - 1u);
-                    ss.obj_xml_utf8.erase(ss.obj_xml_utf8.begin() + (ptrdiff_t)(i - 1u));
                     ss.pub->cObject = (ULONG)ss.pub_obj_ptrs.size();
                     ss.pub->rgpObject = ss.pub_obj_ptrs.empty() ? nullptr : ss.pub_obj_ptrs.data();
                     break;
@@ -3148,9 +3149,10 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
         rs->pub->rgTransform = rs->pub_transforms.empty() ? nullptr : rs->pub_transforms.data();
         rs->status = { sizeof(CRYPT_XML_STATUS_), STATUS_NO_ERROR, STATUS_OPENED_TO_ENCODE };
 
-        if (!ss.pub_ref_ptrs.reserve(ss.pub_ref_ptrs.size() + 1u) ||
-            !tt::try_vec_grow(ss.refs, ss.refs.size() + 1u))
+        if (!tt::try_vec_grow(ss.refs, ss.refs.size() + 1u) ||
+            !ss.pub_ref_ptrs.reserve(ss.pub_ref_ptrs.size() + 1u))
             return HR_E_OUTOFMEMORY;
+        if (!ss.pub_ref_ptrs.empty()) ss.pub->SignedInfo.rgpReference = ss.pub_ref_ptrs.data();
         size_t ref_idx = ss.refs.size();
         {
             tt::ScopedLock hlk(g_handle_lock);
@@ -3569,7 +3571,7 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
      * also strip redundant default xmlns="http://www.w3.org/2000/09/xmldsig#" on <Object> children
      * since <Signature> already declares it (matching Windows cryptxml.dll output). */
     std::string obj_concat;
-    for (const auto &ox : ss.obj_xml_utf8) obj_concat += ox;
+    for (const auto &oe : ss.pub_objects) if (!oe.xml_utf8.empty()) obj_concat += oe.xml_utf8;
     std::string obj_embed = obj_concat;
     if (!obj_concat.empty()) {
         std::string tmp_xml = "<Signature xmlns=\"" + std::string(NS_XMLDSIG) + "\">" + obj_concat + "</Signature>";
@@ -3805,7 +3807,7 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
                         xml_utf8 += "</Reference>";
                     }
                     xml_utf8 += "</SignedInfo>";
-                    for (const auto &ox : ss.obj_xml_utf8) xml_utf8 += ox;
+                    for (const auto &oe : ss.pub_objects) if (!oe.xml_utf8.empty()) xml_utf8 += oe.xml_utf8;
                     xml_utf8 += "</Signature>";
                 } else if (e.doc->doc && ss.sig_node) {
                     xmlBufferPtr xbuf = xmlBufferCreate();

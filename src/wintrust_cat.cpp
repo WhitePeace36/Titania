@@ -3948,111 +3948,153 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATPutCatAttrInfo(HANDLE hCatalog, WCH
 static BOOL persist_cat_store(HANDLE hCatalog, uint64_t expected_id = 0)
 {
     tt::KeepErrno keep_errno;
+    struct AttrSnap {
+        std::vector<WCHAR> tag;
+        DWORD flags = 0;
+        std::vector<BYTE> val;
+    };
+    struct MemberSnap {
+        std::vector<WCHAR> tag;
+        std::vector<BYTE> enc_memberinfo;
+        std::vector<BYTE> enc_indirect;
+        std::vector<AttrSnap> attrs;
+    };
     std::string unix_path;
-    std::vector<BYTE> pkcs7_der;
+    DWORD version = 0x100;
+    std::vector<MemberSnap> msnaps;
+    std::vector<AttrSnap> csnaps;
     {
         tt::ScopedLock l(catstore_lock);
         CatStore *s = find_cat_store_locked(hCatalog);
         if (!s || (expected_id && s->id != expected_id)) return fail(ERROR_INVALID_PARAMETER);
         if (!tt::try_str_reserve(unix_path, s->unix_path.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
         unix_path = s->unix_path;
+        version = s->version;
 
-        /* Build CTL_INFO and DER-encode via cr::encode(PKCS_CTL) */
-        CTL_INFO ci{};
-        ci.dwVersion = 0; /* CTL_V1 */
-        char *usage_oid = (char *)OID_CAT_LIST;
-        ci.SubjectUsage.cUsageIdentifier = 1;
-        ci.SubjectUsage.rgpszUsageIdentifier = &usage_oid;
-        BYTE list_id[16] = {};
-        if (RAND_bytes(list_id, sizeof list_id) != 1) {
-            ERR_clear_error();
-            return fail(31 /* ERROR_GEN_FAILURE */);
-        }
-        ci.ListIdentifier = { sizeof list_id, list_id };
-        ci.ThisUpdate = ft_of(now_ft());
-        ci.SubjectAlgorithm.pszObjId = (char *)(s->version >= 0x200 ? OID_CAT_LIST_MEMBER2 : OID_CAT_LIST_MEMBER);
-
-        struct BuiltEntry {
-            std::vector<BYTE> subj_id;
-            std::vector<std::vector<BYTE>> attr_vals;
-            std::vector<BLOB> blobs;
-            std::vector<ATTR> attrs;
-        };
-        std::vector<BuiltEntry> built;
-        std::vector<CTL_ENTRY> entries;
-        if (!tt::try_vec_grow(built, s->members.size()) || !tt::try_vec_grow(entries, s->members.size()))
+        if (!tt::try_vec_grow(msnaps, s->members.size()) || !tt::try_vec_grow(csnaps, s->cat_attrs.size()))
             return fail(ERROR_NOT_ENOUGH_MEMORY);
-        built.resize(s->members.size());
-        entries.resize(s->members.size());
-
-        for (size_t i = 0; i < s->members.size(); i++) {
-            const CatMemberEntry &m = *s->members[i];
-            BuiltEntry &be = built[i];
-            /* UTF-16LE bytes of pwszReferenceTag including NUL */
-            size_t sid_bytes = 0;
-            if (!tt::checked_mul(m.tag.size(), (size_t)2u, &sid_bytes) ||
-                !tt::try_vec_grow(be.subj_id, sid_bytes))
+        for (const auto &mp : s->members) {
+            const CatMemberEntry &m = *mp;
+            MemberSnap ms;
+            if (!tt::try_vec_grow(ms.tag, m.tag.size()) ||
+                !tt::try_vec_grow(ms.enc_memberinfo, m.enc_memberinfo.size()) ||
+                !tt::try_vec_grow(ms.enc_indirect, m.enc_indirect.size()) ||
+                !tt::try_vec_grow(ms.attrs, m.attrs.size()))
                 return fail(ERROR_NOT_ENOUGH_MEMORY);
-            be.subj_id.resize(sid_bytes);
-            for (size_t k = 0; k < m.tag.size(); k++) {
-                be.subj_id[k * 2] = (BYTE)(m.tag[k] & 0xFF);
-                be.subj_id[k * 2 + 1] = (BYTE)(m.tag[k] >> 8);
+            if (!m.tag.empty()) ms.tag.assign(m.tag.data(), m.tag.data() + m.tag.size());
+            if (!m.enc_memberinfo.empty()) ms.enc_memberinfo.assign(m.enc_memberinfo.data(), m.enc_memberinfo.data() + m.enc_memberinfo.size());
+            if (!m.enc_indirect.empty()) ms.enc_indirect.assign(m.enc_indirect.data(), m.enc_indirect.data() + m.enc_indirect.size());
+            for (const auto &ap : m.attrs) {
+                AttrSnap as;
+                if (!tt::try_vec_grow(as.tag, ap->tag.size()) || !tt::try_vec_grow(as.val, ap->val.size()))
+                    return fail(ERROR_NOT_ENOUGH_MEMORY);
+                if (!ap->tag.empty()) as.tag.assign(ap->tag.data(), ap->tag.data() + ap->tag.size());
+                as.flags = ap->pub->dwAttrTypeAndAction;
+                if (!ap->val.empty()) as.val.assign(ap->val.data(), ap->val.data() + ap->val.size());
+                ms.attrs.push_back(std::move(as));
             }
-            size_t acnt = (!m.enc_memberinfo.empty() ? 1u : 0u) +
-                          (!m.enc_indirect.empty() ? 1u : 0u) + m.attrs.size();
-            std::vector<const char *> oids;
-            if (!tt::try_vec_grow(be.attr_vals, acnt) || !tt::try_vec_grow(oids, acnt) ||
-                !tt::try_vec_grow(be.blobs, acnt) || !tt::try_vec_grow(be.attrs, acnt))
+            msnaps.push_back(std::move(ms));
+        }
+        for (const auto &ap : s->cat_attrs) {
+            AttrSnap as;
+            if (!tt::try_vec_grow(as.tag, ap->tag.size()) || !tt::try_vec_grow(as.val, ap->val.size()))
                 return fail(ERROR_NOT_ENOUGH_MEMORY);
-            if (!m.enc_memberinfo.empty()) {
-                std::vector<BYTE> v;
-                if (!tt::try_vec_grow(v, m.enc_memberinfo.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
-                v.assign(m.enc_memberinfo.data(), m.enc_memberinfo.data() + m.enc_memberinfo.size());
-                be.attr_vals.push_back(std::move(v));
-                oids.push_back(OID_CAT_MEMBERINFO);
-            }
-            if (!m.enc_indirect.empty()) {
-                std::vector<BYTE> v;
-                if (!tt::try_vec_grow(v, m.enc_indirect.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
-                v.assign(m.enc_indirect.data(), m.enc_indirect.data() + m.enc_indirect.size());
-                be.attr_vals.push_back(std::move(v));
-                oids.push_back(OID_SPC_INDIRECT_DATA);
-            }
-            for (const auto &a : m.attrs) {
-                be.attr_vals.push_back(encode_cat_namevalue(a->tag.data(), a->tag.size(), a->pub->dwAttrTypeAndAction, a->val.data(), a->val.size()));
-                oids.push_back(OID_CAT_NAMEVALUE);
-            }
-            be.blobs.resize(be.attr_vals.size());
-            be.attrs.resize(be.attr_vals.size());
-            for (size_t k = 0; k < be.attr_vals.size(); k++) {
-                be.blobs[k] = { (DWORD)be.attr_vals[k].size(), be.attr_vals[k].data() };
-                be.attrs[k] = { (char *)oids[k], 1, &be.blobs[k] };
-            }
-            entries[i].SubjectIdentifier = { (DWORD)be.subj_id.size(), be.subj_id.data() };
-            entries[i].cAttribute = (DWORD)be.attrs.size();
-            entries[i].rgAttribute = be.attrs.empty() ? nullptr : be.attrs.data();
+            if (!ap->tag.empty()) as.tag.assign(ap->tag.data(), ap->tag.data() + ap->tag.size());
+            as.flags = ap->pub->dwAttrTypeAndAction;
+            if (!ap->val.empty()) as.val.assign(ap->val.data(), ap->val.data() + ap->val.size());
+            csnaps.push_back(std::move(as));
         }
-        ci.cCTLEntry = (DWORD)entries.size();
-        ci.rgCTLEntry = entries.empty() ? nullptr : entries.data();
-
-        std::vector<std::vector<BYTE>> ext_vals;
-        std::vector<EXT> exts;
-        if (!tt::try_vec_grow(ext_vals, s->cat_attrs.size()) || !tt::try_vec_grow(exts, s->cat_attrs.size()))
-            return fail(ERROR_NOT_ENOUGH_MEMORY);
-        for (const auto &a : s->cat_attrs) {
-            ext_vals.push_back(encode_cat_namevalue(a->tag.data(), a->tag.size(), a->pub->dwAttrTypeAndAction, a->val.data(), a->val.size()));
-        }
-        for (size_t i = 0; i < ext_vals.size(); i++) {
-            exts.push_back(EXT{ (char *)OID_CAT_NAMEVALUE, FALSE, { (DWORD)ext_vals[i].size(), ext_vals[i].data() } });
-        }
-        ci.cExtension = (DWORD)exts.size();
-        ci.rgExtension = exts.empty() ? nullptr : exts.data();
-
-        std::vector<BYTE> ctl_der;
-        DWORD err = 0;
-        if (!encode(x509_type(PKCS_CTL_ID), &ci, ctl_der, &err)) return fail(err ? err : E_BAD_ENCODE);
-        pkcs7_der = wrap_ctl_in_pkcs7(ctl_der);
     }
+
+    /* Build CTL_INFO and DER-encode via cr::encode(PKCS_CTL) off catstore_lock */
+    CTL_INFO ci{};
+    ci.dwVersion = 0; /* CTL_V1 */
+    char *usage_oid = (char *)OID_CAT_LIST;
+    ci.SubjectUsage.cUsageIdentifier = 1;
+    ci.SubjectUsage.rgpszUsageIdentifier = &usage_oid;
+    BYTE list_id[16] = {};
+    if (RAND_bytes(list_id, sizeof list_id) != 1) {
+        ERR_clear_error();
+        return fail(31 /* ERROR_GEN_FAILURE */);
+    }
+    ci.ListIdentifier = { sizeof list_id, list_id };
+    ci.ThisUpdate = ft_of(now_ft());
+    ci.SubjectAlgorithm.pszObjId = (char *)(version >= 0x200 ? OID_CAT_LIST_MEMBER2 : OID_CAT_LIST_MEMBER);
+
+    struct BuiltEntry {
+        std::vector<BYTE> subj_id;
+        std::vector<std::vector<BYTE>> attr_vals;
+        std::vector<BLOB> blobs;
+        std::vector<ATTR> attrs;
+    };
+    std::vector<BuiltEntry> built;
+    std::vector<CTL_ENTRY> entries;
+    if (!tt::try_vec_grow(built, msnaps.size()) || !tt::try_vec_grow(entries, msnaps.size()))
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    built.resize(msnaps.size());
+    entries.resize(msnaps.size());
+
+    for (size_t i = 0; i < msnaps.size(); i++) {
+        MemberSnap &m = msnaps[i];
+        BuiltEntry &be = built[i];
+        /* UTF-16LE bytes of pwszReferenceTag including NUL */
+        size_t sid_bytes = 0;
+        if (!tt::checked_mul(m.tag.size(), (size_t)2u, &sid_bytes) ||
+            !tt::try_vec_grow(be.subj_id, sid_bytes))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        be.subj_id.resize(sid_bytes);
+        for (size_t k = 0; k < m.tag.size(); k++) {
+            be.subj_id[k * 2] = (BYTE)(m.tag[k] & 0xFF);
+            be.subj_id[k * 2 + 1] = (BYTE)(m.tag[k] >> 8);
+        }
+        size_t acnt = (!m.enc_memberinfo.empty() ? 1u : 0u) +
+                      (!m.enc_indirect.empty() ? 1u : 0u) + m.attrs.size();
+        std::vector<const char *> oids;
+        if (!tt::try_vec_grow(be.attr_vals, acnt) || !tt::try_vec_grow(oids, acnt) ||
+            !tt::try_vec_grow(be.blobs, acnt) || !tt::try_vec_grow(be.attrs, acnt))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!m.enc_memberinfo.empty()) {
+            be.attr_vals.push_back(std::move(m.enc_memberinfo));
+            oids.push_back(OID_CAT_MEMBERINFO);
+        }
+        if (!m.enc_indirect.empty()) {
+            be.attr_vals.push_back(std::move(m.enc_indirect));
+            oids.push_back(OID_SPC_INDIRECT_DATA);
+        }
+        for (const auto &a : m.attrs) {
+            be.attr_vals.push_back(encode_cat_namevalue(a.tag.data(), a.tag.size(), a.flags, a.val.data(), a.val.size()));
+            oids.push_back(OID_CAT_NAMEVALUE);
+        }
+        be.blobs.resize(be.attr_vals.size());
+        be.attrs.resize(be.attr_vals.size());
+        for (size_t k = 0; k < be.attr_vals.size(); k++) {
+            be.blobs[k] = { (DWORD)be.attr_vals[k].size(), be.attr_vals[k].data() };
+            be.attrs[k] = { (char *)oids[k], 1, &be.blobs[k] };
+        }
+        entries[i].SubjectIdentifier = { (DWORD)be.subj_id.size(), be.subj_id.data() };
+        entries[i].cAttribute = (DWORD)be.attrs.size();
+        entries[i].rgAttribute = be.attrs.empty() ? nullptr : be.attrs.data();
+    }
+    ci.cCTLEntry = (DWORD)entries.size();
+    ci.rgCTLEntry = entries.empty() ? nullptr : entries.data();
+
+    std::vector<std::vector<BYTE>> ext_vals;
+    std::vector<EXT> exts;
+    if (!tt::try_vec_grow(ext_vals, csnaps.size()) || !tt::try_vec_grow(exts, csnaps.size()))
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    for (const auto &a : csnaps) {
+        ext_vals.push_back(encode_cat_namevalue(a.tag.data(), a.tag.size(), a.flags, a.val.data(), a.val.size()));
+    }
+    for (size_t i = 0; i < ext_vals.size(); i++) {
+        exts.push_back(EXT{ (char *)OID_CAT_NAMEVALUE, FALSE, { (DWORD)ext_vals[i].size(), ext_vals[i].data() } });
+    }
+    ci.cExtension = (DWORD)exts.size();
+    ci.rgExtension = exts.empty() ? nullptr : exts.data();
+
+    std::vector<BYTE> ctl_der;
+    DWORD err = 0;
+    if (!encode(x509_type(PKCS_CTL_ID), &ci, ctl_der, &err)) return fail(err ? err : E_BAD_ENCODE);
+    std::vector<BYTE> pkcs7_der = wrap_ctl_in_pkcs7(ctl_der);
 
     if (DWORD e = tt_save_replace(unix_path.c_str(), pkcs7_der.data(), pkcs7_der.size()))
         return fail(e);
@@ -4603,6 +4645,15 @@ static bool cdf_parse_attr_line(const CdfRawAttr &raw_entry, std::vector<WCHAR> 
     return true;
 }
 
+static bool try_copy_str(std::string &dst, const std::string &src) noexcept
+{
+    dst.clear();
+    if (src.empty()) return true;
+    if (!tt::try_str_reserve(dst, src.size())) return false;
+    dst.assign(src.data(), src.size());
+    return true;
+}
+
 struct CdfAttrEnumScratch {
     std::vector<WCHAR> mtag_copy;
     CdfRawAttr raw_entry;
@@ -4649,7 +4700,13 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATCDFEnumCatAttributes(CRYPTCATCDF_ *
                 if (!found) { tt_set_last_error(ERROR_INVALID_PARAMETER); return finish(nullptr); }
             }
             if (cdf->next_raw_attr >= cdf->raw_cat_attrs.size()) return finish(nullptr);
-            sc->raw_entry = cdf->raw_cat_attrs[cdf->next_raw_attr++];
+            const CdfRawAttr &ra = cdf->raw_cat_attrs[cdf->next_raw_attr];
+            if (!try_copy_str(sc->raw_entry.value, ra.value) ||
+                !try_copy_str(sc->raw_entry.full_line, ra.full_line)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return finish(nullptr);
+            }
+            cdf->next_raw_attr++;
             hcat = cdf->owned_hcat;
             hcat_id = cdf->owned_hcat_id;
         }
@@ -4865,13 +4922,16 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
                 return finish_sc(false);
             }
             const CdfMemberEntry &me = cdf->members[idx];
-            sc->tag = me.tag;
-            sc->file_path = me.file_path;
-            sc->full_line = me.full_line;
+            if (!try_copy_str(sc->tag, me.tag) ||
+                !try_copy_str(sc->file_path, me.file_path) ||
+                !try_copy_str(sc->full_line, me.full_line) ||
+                !try_copy_str(sc->cdf_dir, cdf->cdf_dir) ||
+                !try_copy_str(sc->hash_alg, cdf->hash_alg)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return finish_sc(false);
+            }
             has_alt_sip = me.has_alt_sip;
             alt_sip = me.alt_sip;
-            sc->cdf_dir = cdf->cdf_dir;
-            sc->hash_alg = cdf->hash_alg;
             pub_ver = cdf->pub_ver;
             hcat = cdf->owned_hcat;
             hcat_id = cdf->owned_hcat_id;
@@ -5114,7 +5174,13 @@ static CRYPTCATATTRIBUTE_ *cdf_enum_member_attrs_core(CRYPTCATCDF_ *pCDF, const 
                 if (!found) { tt_set_last_error(ERROR_INVALID_PARAMETER); return finish(nullptr); }
             }
             if (me.next_raw_attr >= me.raw_attrs.size()) return finish(nullptr);
-            sc->raw_entry = me.raw_attrs[me.next_raw_attr++];
+            const CdfRawAttr &ra = me.raw_attrs[me.next_raw_attr];
+            if (!try_copy_str(sc->raw_entry.value, ra.value) ||
+                !try_copy_str(sc->raw_entry.full_line, ra.full_line)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return finish(nullptr);
+            }
+            me.next_raw_attr++;
             hcat = cdf->owned_hcat;
             hcat_id = cdf->owned_hcat_id;
         }
