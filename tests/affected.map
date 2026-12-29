@@ -21015,3 +21015,10 @@ src/msvfw32.cpp                       ^test_h33_p2_pidl_vfw_xml_1440\b
 src/cryptxml.cpp                      ^test_h33_p2_pidl_vfw_xml_1440\b
 src/util/xml_esc.h                    ^test_h33_p2_pidl_vfw_xml_1440\b
 tests/test_h33_p2_pidl_vfw_xml_1440.c ^test_h33_p2_pidl_vfw_xml_1440\b
+
+# test_h33_p1_vk_kmt_etw_fib_1440: Bug Hunt 33 P1 Wave A (vulkan, d3dkmt, etw, fiber)
+src/vulkan.cpp                        ^test_h33_p1_vk_kmt_etw_fib_1440\b
+src/d3dkmt.cpp                        ^test_h33_p1_vk_kmt_etw_fib_1440\b
+src/etw.cpp                           ^test_h33_p1_vk_kmt_etw_fib_1440\b
+src/fiber.cpp                         ^test_h33_p1_vk_kmt_etw_fib_1440\b
+tests/test_h33_p1_vk_kmt_etw_fib_1440.c ^test_h33_p1_vk_kmt_etw_fib_1440\b

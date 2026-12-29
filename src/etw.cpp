@@ -3824,9 +3824,10 @@ static ULONG wmi_exec_method_impl(HANDLE h, std::u16string inst_w, ULONG method,
     tt::UnwindUndo slot_unwind(nullptr, [](void *vp) {
         auto *sp = (ProviderSlot *)vp;
         if (!sp) return;
-        tt::ScopedLock lk(etw_lock);
+        tt_mutex_lock_plain(&etw_lock);
         callback_done_locked(sp);
-    });
+        tt_mutex_unlock_plain(&etw_lock);
+    }, /*at_end=*/true);
     {
         tt::ScopedLock lock(etw_lock);
         for (ULONG i = 0; i < providers_hwm; i++) {

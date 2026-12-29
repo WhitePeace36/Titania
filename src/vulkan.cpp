@@ -272,7 +272,19 @@ struct multiplanar_image_key_hash {
         return (size_t)(h ^ (h >> 32));
     }
 };
-static uint32_t multiplanar_image_count;
+static inline uint64_t vk_handle_bloom_bits(uint64_t h)
+{
+    uint64_t x = h * 0x9e3779b97f4a7c15ull;
+    x ^= x >> 33;
+    return (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
+}
+static inline bool vk_handle_bloom_may_match(uint64_t bloom, uint64_t h)
+{
+    if (!bloom) return false;
+    uint64_t bits = vk_handle_bloom_bits(h);
+    return (bloom & bits) == bits;
+}
+static uint64_t multiplanar_image_bloom;
 static std::unordered_map<multiplanar_image_key, uint8_t, multiplanar_image_key_hash> *multiplanar_images(void)
 {
     using M = std::unordered_map<multiplanar_image_key, uint8_t, multiplanar_image_key_hash>;
@@ -322,13 +334,21 @@ static inline uint8_t vk_format_plane_count(VkFormat fmt)
         return 1;
     }
 }
+static void multiplanar_sync_bloom_locked(const std::unordered_map<multiplanar_image_key, uint8_t, multiplanar_image_key_hash> *m)
+{
+    uint64_t bloom = 0;
+    for (const auto &kv : *m) bloom |= vk_handle_bloom_bits(kv.first.img);
+    __atomic_store_n(&multiplanar_image_bloom, bloom, __ATOMIC_RELEASE);
+}
 [[gnu::noinline, gnu::cold]] static void multiplanar_image_add(VkDevice dev, VkImage img, uint8_t planes)
 {
     if (!dev) return;
+    uint64_t key = vk_image_key(img);
     tt::ScopedLock l(vk_lock);
     auto *m = multiplanar_images();
-    auto r = m->emplace(multiplanar_image_key{ vk_disp_key(dev), vk_image_key(img) }, planes);
-    if (r.second) __atomic_add_fetch(&multiplanar_image_count, 1, __ATOMIC_RELEASE);
+    auto r = m->emplace(multiplanar_image_key{ vk_disp_key(dev), key }, planes);
+    if (r.second)
+        __atomic_store_n(&multiplanar_image_bloom, multiplanar_image_bloom | vk_handle_bloom_bits(key), __ATOMIC_RELEASE);
     else r.first->second = planes;
 }
 [[gnu::noinline, gnu::cold]] static void multiplanar_image_erase(VkDevice dev, VkImage img)
@@ -337,11 +357,11 @@ static inline uint8_t vk_format_plane_count(VkFormat fmt)
     tt::ScopedLock l(vk_lock);
     auto *m = multiplanar_images();
     if (m->erase(multiplanar_image_key{ vk_disp_key(dev), vk_image_key(img) }))
-        __atomic_sub_fetch(&multiplanar_image_count, 1, __ATOMIC_RELEASE);
+        multiplanar_sync_bloom_locked(m);
 }
 [[gnu::noinline, gnu::cold]] static void multiplanar_device_destroyed(VkDevice dev)
 {
-    if (!dev || __atomic_load_n(&multiplanar_image_count, __ATOMIC_RELAXED) == 0) return;
+    if (!dev || __atomic_load_n(&multiplanar_image_bloom, __ATOMIC_ACQUIRE) == 0) return;
     void *dk = vk_disp_key(dev);
     tt::ScopedLock l(vk_lock);
     auto *m = multiplanar_images();
@@ -350,11 +370,12 @@ static inline uint8_t vk_format_plane_count(VkFormat fmt)
         if (it->first.dev_key == dk) { it = m->erase(it); removed++; }
         else ++it;
     }
-    if (removed) __atomic_sub_fetch(&multiplanar_image_count, removed, __ATOMIC_RELEASE);
+    if (removed) multiplanar_sync_bloom_locked(m);
 }
 [[gnu::noinline, gnu::cold]] static uint8_t multiplanar_image_planes(VkCommandBuffer cb, VkImage img)
 {
-    if (!cb || __atomic_load_n(&multiplanar_image_count, __ATOMIC_ACQUIRE) == 0) return 1;
+    if (!cb || !vk_handle_bloom_may_match(__atomic_load_n(&multiplanar_image_bloom, __ATOMIC_ACQUIRE), vk_image_key(img)))
+        return 1;
     tt::ScopedLock l(vk_lock);
     auto *m = multiplanar_images();
     auto it = m->find(multiplanar_image_key{ vk_disp_key(cb), vk_image_key(img) });
@@ -368,7 +389,8 @@ static inline uint8_t aspect_plane_index(VkImageAspectFlags aspect)
 }
 static void tt_wrap_vkDestroyImage(VkDevice dev, VkImage img, const VkAllocationCallbacks *a)
 {
-    if (__builtin_expect(img != VK_NULL_HANDLE && __atomic_load_n(&multiplanar_image_count, __ATOMIC_RELAXED) > 0, 0))
+    if (__builtin_expect(img != VK_NULL_HANDLE &&
+                         vk_handle_bloom_may_match(__atomic_load_n(&multiplanar_image_bloom, __ATOMIC_ACQUIRE), vk_image_key(img)), 0))
         multiplanar_image_erase(dev, img);
     PFN_vkDestroyImage fn = __atomic_load_n(&host_vkDestroyImage, __ATOMIC_ACQUIRE);
     if (fn) fn(dev, img, a);
@@ -3118,7 +3140,7 @@ struct ext_obj_key_hash {
 extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
 extern bool tt_kmt_export_vk_memory_sd(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
                                        const std::shared_ptr<kmt_mutex_obj> &km, const BYTE *sd_raw, size_t sd_len,
-                                       HANDLE *out_handle, UINT *out_global_kmt);
+                                       HANDLE *out_handle, UINT *out_global_kmt, tt_object **out_obj = nullptr);
 struct kmt_sync_obj;
 extern std::shared_ptr<kmt_sync_obj> tt_kmt_sync_create_sw(uint64_t initial_value, bool is_timeline = true);
 extern uint64_t tt_kmt_sync_get_value(const std::shared_ptr<kmt_sync_obj> &sync);
@@ -3133,9 +3155,10 @@ extern bool tt_kmt_export_vk_semaphore_sd(int fd, bool nt_handle, const WCHAR *n
                                           bool sw_sem = false, uint64_t initial_value = 0,
                                           std::shared_ptr<kmt_sync_obj> *out_sync = nullptr,
                                           const std::shared_ptr<kmt_sync_obj> &existing_sync = nullptr,
-                                          bool is_timeline = true);
+                                          bool is_timeline = true, tt_object **out_obj = nullptr);
 extern bool tt_kmt_export_vk_fence_sd(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
-                                      const BYTE *sd_raw, size_t sd_len, HANDLE *out_handle, UINT *out_global_kmt);
+                                      const BYTE *sd_raw, size_t sd_len, HANDLE *out_handle, UINT *out_global_kmt,
+                                      tt_object **out_obj = nullptr);
 
 struct ext_export_meta {
     std::u16string name;
@@ -3164,22 +3187,19 @@ struct ext_export_meta {
 };
 static uint32_t sw_sem_count = 0;
 static uint64_t sw_sem_bloom = 0;
-static inline uint64_t sw_sem_bloom_bits(uint64_t h)
+static inline uint64_t sw_sem_bloom_bits(uint64_t h) { return vk_handle_bloom_bits(h); }
+static inline bool sw_sem_bloom_may_match(uint64_t bloom, uint64_t h) { return vk_handle_bloom_may_match(bloom, h); }
+static HANDLE ext_alloc_dup_nt(tt_object *obj, DWORD access, bool inherit, tt_object **out_hold)
 {
-    uint64_t x = h * 0x9e3779b97f4a7c15ull;
-    x ^= x >> 33;
-    return (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
-}
-static inline bool sw_sem_bloom_may_match(uint64_t bloom, uint64_t h)
-{
-    if (!bloom) return false;
-    uint64_t bits = sw_sem_bloom_bits(h);
-    return (bloom & bits) == bits;
-}
-static HANDLE ext_alloc_dup_nt(tt_object *obj, DWORD access, bool inherit)
-{
+    if (out_hold) *out_hold = nullptr;
+    tt_object *hold = (out_hold && tt_object_try_ref(obj)) ? obj : nullptr;
     HANDLE h = tt_handle_alloc_counted(obj, access, inherit, /*counted=*/true);
-    if (!h) { tt_object_release(obj); return NULL; }
+    if (!h) {
+        if (hold) tt_object_release(hold);
+        tt_object_release(obj);
+        return NULL;
+    }
+    if (out_hold) *out_hold = hold;
     return h;
 }
 static std::vector<ext_win32_dev> *ext_win32_devs(void)
@@ -3209,7 +3229,17 @@ static std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash> *ext_f
     static auto *m = new (b) M();
     return m;
 }
-static uint32_t ext_mem_count, ext_sem_count, ext_fence_count;
+static uint64_t ext_mem_bloom, ext_sem_bloom, ext_fence_bloom;
+static inline void ext_bloom_add_locked(uint64_t *bloom, uint64_t h)
+{
+    __atomic_store_n(bloom, *bloom | vk_handle_bloom_bits(h), __ATOMIC_RELEASE);
+}
+static void ext_bloom_sync_locked(const std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash> *m, uint64_t *bloom)
+{
+    uint64_t b = 0;
+    for (const auto &kv : *m) b |= vk_handle_bloom_bits(kv.first.handle);
+    __atomic_store_n(bloom, b, __ATOMIC_RELEASE);
+}
 
 static inline bool ext_mem_wants_km(const ext_win32_dev &d, uint32_t ht, bool is_nv)
 {
@@ -3392,7 +3422,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
         for (UINT &h : mem_kmts) {
             if (h && ext_transfer_kmt_locked(mm, h)) h = 0;
         }
-        __atomic_store_n(&ext_mem_count, (uint32_t)mm->size(), __ATOMIC_RELEASE);
+        ext_bloom_sync_locked(mm, &ext_mem_bloom);
         auto *sm = ext_sem_exports();
         for (auto it = sm->begin(); it != sm->end(); ) {
             if (it->first.dev == dev) {
@@ -3407,7 +3437,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
         for (UINT &h : sem_kmts) {
             if (h && ext_transfer_kmt_locked(sm, h)) h = 0;
         }
-        __atomic_store_n(&ext_sem_count, (uint32_t)sm->size(), __ATOMIC_RELEASE);
+        ext_bloom_sync_locked(sm, &ext_sem_bloom);
         ext_sync_sw_sem_count_locked(sm);
         auto *fm = ext_fence_exports();
         for (auto it = fm->begin(); it != fm->end(); ) {
@@ -3422,7 +3452,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
         for (UINT &h : fence_kmts) {
             if (h && ext_transfer_kmt_locked(fm, h)) h = 0;
         }
-        __atomic_store_n(&ext_fence_count, (uint32_t)fm->size(), __ATOMIC_RELEASE);
+        ext_bloom_sync_locked(fm, &ext_fence_bloom);
     }
     for (int fd : drop_imp_fds) close(fd);
     for (const auto &p : drop_nt_objs) ext_drop_nt_obj(p.first, p.second);
@@ -4179,7 +4209,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
         tt::ScopedLock l(vk_lock);
         auto *m = ext_mem_exports();
         (*m)[{ dev, (uint64_t)mem_h }] = std::move(meta);
-        __atomic_store_n(&ext_mem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+        ext_bloom_add_locked(&ext_mem_bloom, (uint64_t)mem_h);
     } else {
         if (meta.imp_fd_keep >= 0) { close(meta.imp_fd_keep); meta.imp_fd_keep = -1; }
         if (meta.imp_nt_pin) { tt_object_handle_unpin(meta.imp_nt_pin); meta.imp_nt_pin = nullptr; }
@@ -4198,7 +4228,8 @@ static VKT_WINAPI void tt_vk_special_vkFreeMemory(VkDevice dev, VkDeviceMemory m
     bool drop_nt_km_pinned = false;
     tt_object *drop_imp_pin = nullptr;
     std::shared_ptr<kmt_mutex_obj> drop_km;
-    if (mem != VK_NULL_HANDLE && __builtin_expect(__atomic_load_n(&ext_mem_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+    if (mem != VK_NULL_HANDLE &&
+        __builtin_expect(vk_handle_bloom_may_match(__atomic_load_n(&ext_mem_bloom, __ATOMIC_ACQUIRE), (uint64_t)mem), 0)) {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_mem_exports();
         auto it = m->find({ dev, (uint64_t)mem });
@@ -4213,7 +4244,7 @@ static VKT_WINAPI void tt_vk_special_vkFreeMemory(VkDevice dev, VkDeviceMemory m
             drop_km = std::move(it->second.keyed_mutex);
             m->erase(it);
             if (kmt_h && ext_transfer_kmt_locked(m, kmt_h)) kmt_h = 0;
-            __atomic_store_n(&ext_mem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+            ext_bloom_sync_locked(m, &ext_mem_bloom);
         }
     }
     __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)(dev, mem, NULL);
@@ -4371,7 +4402,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
         tt::ScopedLock l(vk_lock);
         auto *m = ext_sem_exports();
         (*m)[{ dev, (uint64_t)sem_h }] = std::move(meta);
-        __atomic_store_n(&ext_sem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+        ext_bloom_add_locked(&ext_sem_bloom, (uint64_t)sem_h);
         ext_sync_sw_sem_count_locked(m);
     }
     return r;
@@ -4386,7 +4417,8 @@ static VKT_WINAPI void tt_vk_special_vkDestroySemaphore(VkDevice dev, VkSemaphor
     bool drop_nt_pinned = false;
     tt_object *drop_imp_pin = nullptr;
     std::shared_ptr<kmt_sync_obj> drop_sw_sync;
-    if (sem != VK_NULL_HANDLE && __builtin_expect(__atomic_load_n(&ext_sem_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+    if (sem != VK_NULL_HANDLE &&
+        __builtin_expect(vk_handle_bloom_may_match(__atomic_load_n(&ext_sem_bloom, __ATOMIC_ACQUIRE), (uint64_t)sem), 0)) {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_sem_exports();
         auto it = m->find({ dev, (uint64_t)sem });
@@ -4399,7 +4431,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroySemaphore(VkDevice dev, VkSemaphor
             drop_sw_sync = std::move(it->second.sw_sync);
             m->erase(it);
             if (kmt_h && ext_transfer_kmt_locked(m, kmt_h)) kmt_h = 0;
-            __atomic_store_n(&ext_sem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+            ext_bloom_sync_locked(m, &ext_sem_bloom);
             ext_sync_sw_sem_count_locked(m);
         }
     }
@@ -4504,7 +4536,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
         tt::ScopedLock l(vk_lock);
         auto *m = ext_fence_exports();
         (*m)[{ dev, (uint64_t)fence_h }] = std::move(meta);
-        __atomic_store_n(&ext_fence_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+        ext_bloom_add_locked(&ext_fence_bloom, (uint64_t)fence_h);
     }
     return r;
 }
@@ -4517,7 +4549,8 @@ static VKT_WINAPI void tt_vk_special_vkDestroyFence(VkDevice dev, VkFence fence,
     tt_object *drop_nt = nullptr;
     bool drop_nt_pinned = false;
     tt_object *drop_imp_pin = nullptr;
-    if (fence != VK_NULL_HANDLE && __builtin_expect(__atomic_load_n(&ext_fence_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+    if (fence != VK_NULL_HANDLE &&
+        __builtin_expect(vk_handle_bloom_may_match(__atomic_load_n(&ext_fence_bloom, __ATOMIC_ACQUIRE), (uint64_t)fence), 0)) {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_fence_exports();
         auto it = m->find({ dev, (uint64_t)fence });
@@ -4529,7 +4562,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyFence(VkDevice dev, VkFence fence,
             drop_imp_pin = it->second.imp_nt_pin;
             m->erase(it);
             if (kmt_h && ext_transfer_kmt_locked(m, kmt_h)) kmt_h = 0;
-            __atomic_store_n(&ext_fence_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+            ext_bloom_sync_locked(m, &ext_fence_bloom);
         }
     }
     __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)(dev, fence, NULL);
@@ -4545,35 +4578,60 @@ static bool ext_handle_fault_filter(const EXCEPTION_RECORD *rec, void *)
                    rec->ExceptionCode == 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */);
 }
 
-[[gnu::noinline, gnu::cold]] static VkResult ext_write_handle_out_slow(HANDLE *pHandle, HANDLE h, bool close_on_fail)
+[[gnu::noinline, gnu::cold]] static VkResult ext_write_handle_out_slow(HANDLE *pHandle, HANDLE h, tt_object *hold)
 {
     /* Off-lock guest write via tt_guest_write inside tt_seh_guard: lets a guest VEH unprotect PAGE_READONLY
-     * and continue execution (test_picture_1440 handle), while catching unhandled AVs without leaking h (H14A-10). */
+     * and continue execution (test_picture_1440 handle), while catching unhandled AVs without leaking h (H14A-10)
+     * or suffering handle-slot ABA via tt_handle_close_if (H33-AV-04). Consumes hold. */
     struct ctx { HANDLE *dst; HANDLE h; } c = { pHandle, h };
-    tt::UnwindUndo on_unwind(close_on_fail ? (void *)h : nullptr, [](void *p) { if (p) tt_handle_close((HANDLE)p); });
+    struct undo_ctx { HANDLE h; tt_object *o; };
+    auto *uc = hold ? new (std::nothrow) undo_ctx{ h, hold } : nullptr;
+    if (hold && !uc) {
+        if (h) tt_handle_close_if(h, hold);
+        tt_object_release(hold);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    tt::UnwindUndo on_unwind(uc, [](void *p) {
+        auto *u = (undo_ctx *)p;
+        if (!u) return;
+        if (u->o) {
+            if (u->h) tt_handle_close_if(u->h, u->o);
+            tt_object_release(u->o);
+        }
+        delete u;
+    });
     DWORD code = 0;
     bool ok = tt_seh_guard([](void *p) {
         ctx *x = (ctx *)p;
         tt_guest_write(x->dst, &x->h, sizeof x->h);
     }, &c, ext_handle_fault_filter, nullptr, &code);
     on_unwind.end();
-    if (ok) return VK_SUCCESS;
-    if (close_on_fail && h) tt_handle_close(h);
+    delete uc;
+    if (ok) {
+        if (hold) tt_object_release(hold);
+        return VK_SUCCESS;
+    }
+    if (hold) {
+        if (h) tt_handle_close_if(h, hold);
+        tt_object_release(hold);
+    }
     return VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
-static inline VkResult ext_write_handle_out(HANDLE *pHandle, HANDLE h, bool close_on_fail)
+static inline VkResult ext_write_handle_out(HANDLE *pHandle, HANDLE h, tt_object *hold)
 {
-    if (__builtin_expect(tt_poke_copy(pHandle, &h, sizeof h), 1))
+    if (__builtin_expect(tt_poke_copy(pHandle, &h, sizeof h), 1)) {
+        if (hold) tt_object_release(hold);
         return VK_SUCCESS;
-    return ext_write_handle_out_slow(pHandle, h, close_on_fail);
+    }
+    return ext_write_handle_out_slow(pHandle, h, hold);
 }
 
 static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_dev &d, VkDeviceMemory memory,
                                                  uint32_t ht, bool is_nv, bool is_nt, HANDLE *pHandle)
 {
     HANDLE out_h = NULL;
-    bool close_on_fail = false;
+    tt_object *out_hold = nullptr;
     VkResult res = [&]() -> VkResult {
         std::u16string name;
         DWORD access = 0;
@@ -4683,10 +4741,9 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
             return VK_SUCCESS;
         }
         if (dup_nt) {
-            HANDLE h = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
+            HANDLE h = ext_alloc_dup_nt(dup_nt, dup_acc, inherit, &out_hold);
             if (!h) return VK_ERROR_OUT_OF_HOST_MEMORY;
             out_h = h;
-            close_on_fail = true;
             return VK_SUCCESS;
         }
 
@@ -4699,7 +4756,7 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
         UINT kmt_h = 0;
         HANDLE h = NULL;
         if (!tt_kmt_export_vk_memory_sd(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, km,
-                                        sd_raw.empty() ? nullptr : sd_raw.data(), sd_raw.size(), &h, &kmt_h)) {
+                                        sd_raw.empty() ? nullptr : sd_raw.data(), sd_raw.size(), &h, &kmt_h, is_nt ? &out_hold : nullptr)) {
             if (is_nt && !name.empty()) {
                 tt_object *stale2 = nullptr;
                 bool stale2_pinned = false;
@@ -4729,10 +4786,9 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
                 ext_drop_nt_obj(stale2, stale2_pinned);
             }
             if (dup_nt) {
-                HANDLE dh = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
+                HANDLE dh = ext_alloc_dup_nt(dup_nt, dup_acc, inherit, &out_hold);
                 if (!dh) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 out_h = dh;
-                close_on_fail = true;
                 return VK_SUCCESS;
             }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -4763,11 +4819,13 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
             if (erased) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
         out_h = h;
-        close_on_fail = is_nt;
         return VK_SUCCESS;
     }();
-    if (res != VK_SUCCESS) return res;
-    return ext_write_handle_out(pHandle, out_h, close_on_fail);
+    if (res != VK_SUCCESS) {
+        if (out_hold) tt_object_release(out_hold);
+        return res;
+    }
+    return ext_write_handle_out(pHandle, out_h, out_hold);
 }
 
 static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandleKHR(VkDevice dev, const VkMemoryGetWin32HandleInfoKHR_ *info, HANDLE *pHandle)
@@ -4934,7 +4992,7 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
     if (!ext_win32_dev_lookup(dev, &d) || !d.ext_sem_win32 || !d.get_semaphore_fd) return VK_ERROR_EXTENSION_NOT_PRESENT;
 
     HANDLE out_h = NULL;
-    bool close_on_fail = false;
+    tt_object *out_hold = nullptr;
     VkResult res = [&]() -> VkResult {
         std::u16string name;
         DWORD access = 0;
@@ -5018,11 +5076,10 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
             UINT kmt_h = 0;
             HANDLE h = NULL;
             if (!tt_kmt_export_vk_semaphore_sd(fallback_fd, true, NULL, 0x10000000u, false, nullptr, 0, &h, &kmt_h,
-                                               sw_sem, init_val, nullptr, sw_sync, is_timeline))
+                                               sw_sem, init_val, nullptr, sw_sync, is_timeline, &out_hold))
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             ext_cache_nt_obj(ext_sem_exports(), dev, (uint64_t)sem, h, true);
             out_h = h;
-            close_on_fail = true;
             return VK_SUCCESS;
         }
         if (probe_imp_kmt) {
@@ -5064,10 +5121,9 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
             return VK_SUCCESS;
         }
         if (dup_nt) {
-            HANDLE h = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
+            HANDLE h = ext_alloc_dup_nt(dup_nt, dup_acc, inherit, &out_hold);
             if (!h) return VK_ERROR_OUT_OF_HOST_MEMORY;
             out_h = h;
-            close_on_fail = true;
             return VK_SUCCESS;
         }
 
@@ -5084,7 +5140,8 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
         std::shared_ptr<kmt_sync_obj> exported_sync;
         if (!tt_kmt_export_vk_semaphore_sd(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit,
                                            sd_raw.empty() ? nullptr : sd_raw.data(), sd_raw.size(), &h, &kmt_h,
-                                           sw_sem, init_val, sw_sem ? &exported_sync : nullptr, sw_sync, is_timeline)) {
+                                           sw_sem, init_val, sw_sem ? &exported_sync : nullptr, sw_sync, is_timeline,
+                                           is_nt ? &out_hold : nullptr)) {
             if (is_nt && !name.empty()) {
                 tt_object *stale2 = nullptr;
                 bool stale2_pinned = false;
@@ -5109,10 +5166,9 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
                 ext_drop_nt_obj(stale2, stale2_pinned);
             }
             if (dup_nt) {
-                HANDLE dh = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
+                HANDLE dh = ext_alloc_dup_nt(dup_nt, dup_acc, inherit, &out_hold);
                 if (!dh) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 out_h = dh;
-                close_on_fail = true;
                 return VK_SUCCESS;
             }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -5149,11 +5205,13 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
             if (erased) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
         out_h = h;
-        close_on_fail = is_nt;
         return VK_SUCCESS;
     }();
-    if (res != VK_SUCCESS) return res;
-    return ext_write_handle_out(pHandle, out_h, close_on_fail);
+    if (res != VK_SUCCESS) {
+        if (out_hold) tt_object_release(out_hold);
+        return res;
+    }
+    return ext_write_handle_out(pHandle, out_h, out_hold);
 }
 
 static VKT_WINAPI VkResult tt_vkImportSemaphoreWin32HandleKHR(VkDevice dev, const VkImportSemaphoreWin32HandleInfoKHR_ *info)
@@ -5234,7 +5292,7 @@ static VKT_WINAPI VkResult tt_vkImportSemaphoreWin32HandleKHR(VkDevice dev, cons
             meta.sw_sem = is_sw_sem;
             meta.sw_sync = std::move(imp_sync);
             meta.is_timeline = imp_is_timeline || (ht == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT);
-            __atomic_store_n(&ext_sem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+            ext_bloom_add_locked(&ext_sem_bloom, (uint64_t)info_snap.semaphore);
             ext_sync_sw_sem_count_locked(m);
         }
         if (old_imp_fd >= 0) close(old_imp_fd);
@@ -5464,7 +5522,7 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
     if (!ext_win32_dev_lookup(dev, &d) || !d.ext_fence_win32 || !d.get_fence_fd) return VK_ERROR_EXTENSION_NOT_PRESENT;
 
     HANDLE out_h = NULL;
-    bool close_on_fail = false;
+    tt_object *out_hold = nullptr;
     VkResult res = [&]() -> VkResult {
         std::u16string name;
         DWORD access = 0;
@@ -5535,11 +5593,10 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
             if (fallback_fd < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             UINT kmt_h = 0;
             HANDLE h = NULL;
-            if (!tt_kmt_export_vk_fence_sd(fallback_fd, true, NULL, 0x10000000u, false, nullptr, 0, &h, &kmt_h))
+            if (!tt_kmt_export_vk_fence_sd(fallback_fd, true, NULL, 0x10000000u, false, nullptr, 0, &h, &kmt_h, &out_hold))
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             ext_cache_nt_obj(ext_fence_exports(), dev, (uint64_t)fen, h, true);
             out_h = h;
-            close_on_fail = true;
             return VK_SUCCESS;
         }
         if (probe_imp_kmt) {
@@ -5579,10 +5636,9 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
             return VK_SUCCESS;
         }
         if (dup_nt) {
-            HANDLE h = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
+            HANDLE h = ext_alloc_dup_nt(dup_nt, dup_acc, inherit, &out_hold);
             if (!h) return VK_ERROR_OUT_OF_HOST_MEMORY;
             out_h = h;
-            close_on_fail = true;
             return VK_SUCCESS;
         }
 
@@ -5595,7 +5651,8 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
         UINT kmt_h = 0;
         HANDLE h = NULL;
         if (!tt_kmt_export_vk_fence_sd(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit,
-                                       sd_raw.empty() ? nullptr : sd_raw.data(), sd_raw.size(), &h, &kmt_h)) {
+                                       sd_raw.empty() ? nullptr : sd_raw.data(), sd_raw.size(), &h, &kmt_h,
+                                       is_nt ? &out_hold : nullptr)) {
             if (is_nt && !name.empty()) {
                 tt_object *stale2 = nullptr;
                 bool stale2_pinned = false;
@@ -5620,10 +5677,9 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
                 ext_drop_nt_obj(stale2, stale2_pinned);
             }
             if (dup_nt) {
-                HANDLE dh = ext_alloc_dup_nt(dup_nt, dup_acc, inherit);
+                HANDLE dh = ext_alloc_dup_nt(dup_nt, dup_acc, inherit, &out_hold);
                 if (!dh) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 out_h = dh;
-                close_on_fail = true;
                 return VK_SUCCESS;
             }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -5651,11 +5707,13 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
             if (erased) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
         out_h = h;
-        close_on_fail = is_nt;
         return VK_SUCCESS;
     }();
-    if (res != VK_SUCCESS) return res;
-    return ext_write_handle_out(pHandle, out_h, close_on_fail);
+    if (res != VK_SUCCESS) {
+        if (out_hold) tt_object_release(out_hold);
+        return res;
+    }
+    return ext_write_handle_out(pHandle, out_h, out_hold);
 }
 
 static VKT_WINAPI VkResult tt_vkImportFenceWin32HandleKHR(VkDevice dev, const VkImportFenceWin32HandleInfoKHR_ *info)
@@ -5721,7 +5779,7 @@ static VKT_WINAPI VkResult tt_vkImportFenceWin32HandleKHR(VkDevice dev, const Vk
             meta.imp_fd_keep = imp_fd_keep;
             meta.imp_nt_pin = imp_nt_pin;
             if (old_kmt && ext_transfer_kmt_locked(m, old_kmt)) old_kmt = 0;
-            __atomic_store_n(&ext_fence_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+            ext_bloom_add_locked(&ext_fence_bloom, (uint64_t)info_snap.fence);
         }
         if (old_imp_fd >= 0) close(old_imp_fd);
         ext_drop_nt_obj(old_nt, old_nt_pinned);
@@ -8786,18 +8844,31 @@ bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
 void sync_collect(rswap *r)
 {
     int drm = sync_drm();
+    std::vector<uint32_t> vh, vw;
+    std::vector<uint64_t> vp;
     for (;;) {
         uint32_t handles[64]; uint64_t points[64]; uint32_t which[64], n = 0;
+        uint32_t *hp = handles, *wp = which;
+        uint64_t *pp = points;
         {
             tt::ScopedLock l(r->mu);
-            for (uint32_t i = 0; i < r->images.size() && n < 64; i++)
-                if (!r->images[i].free_ && r->images[i].point) { handles[n] = r->images[i].release; points[n] = r->images[i].point; which[n++] = i; }
+            uint32_t busy = 0;
+            for (const rimage &img : r->images) if (!img.free_ && img.point) busy++;
+            if (busy > 64u && tt::try_vec_grow(vh, busy) && tt::try_vec_grow(vp, busy) && tt::try_vec_grow(vw, busy)) {
+                vh.resize(busy); vp.resize(busy); vw.resize(busy);
+                hp = vh.data(); pp = vp.data(); wp = vw.data();
+                for (uint32_t i = 0; i < r->images.size(); i++)
+                    if (!r->images[i].free_ && r->images[i].point) { hp[n] = r->images[i].release; pp[n] = r->images[i].point; wp[n++] = i; }
+            } else {
+                for (uint32_t i = 0; i < r->images.size() && n < 64u; i++)
+                    if (!r->images[i].free_ && r->images[i].point) { handles[n] = r->images[i].release; points[n] = r->images[i].point; which[n++] = i; }
+            }
         }
-        int k = so_wait(drm, handles, points, n, 0);
+        int k = so_wait(drm, hp, pp, n, 0);
         if (k < 0) return;
         tt::ScopedLock l(r->mu);
-        if (which[k] < r->images.size() && r->images[which[k]].point == points[k]) {
-            r->images[which[k]].free_ = true; r->images[which[k]].point = 0;
+        if (wp[k] < r->images.size() && r->images[wp[k]].point == pp[k]) {
+            r->images[wp[k]].free_ = true; r->images[wp[k]].point = 0;
         }
     }
 }
@@ -8810,13 +8881,24 @@ bool sync_wait(rswap *r, int timeout_ms)
     if (!drain_nonblock(r)) return false;
     int drm = sync_drm();
     uint32_t handles[64]; uint64_t points[64]; uint32_t n = 0;
+    std::vector<uint32_t> vh; std::vector<uint64_t> vp;
+    uint32_t *hp = handles; uint64_t *pp = points;
     int evfd = -1;
     {
         tt::ScopedLock l(r->mu);
-        for (rimage &i : r->images) if (i.free_) return true;
+        uint32_t busy = 0;
+        for (rimage &i : r->images) {
+            if (i.free_) return true;
+            if (i.point) busy++;
+        }
+        uint32_t cap = 64u;
+        if (busy > 64u && tt::try_vec_grow(vh, busy) && tt::try_vec_grow(vp, busy)) {
+            vh.resize(busy); vp.resize(busy);
+            hp = vh.data(); pp = vp.data(); cap = busy;
+        }
         for (rimage &i : r->images) {
             if (i.free_ || !i.point) continue;
-            if (n < 64) { handles[n] = i.release; points[n++] = i.point; }
+            if (n < cap) { hp[n] = i.release; pp[n++] = i.point; }
             if (r->evfd >= 0 && i.watched != i.point) {
                 if (so_eventfd(drm, i.release, i.point, r->evfd)) i.watched = i.point;
                 else { close(r->evfd); r->evfd = -1; }   /* before Linux 6.6 */
@@ -8830,7 +8912,7 @@ bool sync_wait(rswap *r, int timeout_ms)
         int k = tt_poll_eintr(p, 2, timeout_ms);
         uint64_t v;
         if (k > 0 && p[1].revents && read(evfd, &v, sizeof v) < 0) { /* drained by an earlier wake */ }
-    } else so_wait(drm, handles, points, n, timeout_ms < 0 || timeout_ms > 2 ? 2 : timeout_ms);   /* short, so the owner is heard too */
+    } else so_wait(drm, hp, pp, n, timeout_ms < 0 || timeout_ms > 2 ? 2 : timeout_ms);   /* short, so the owner is heard too */
     return drain_nonblock(r);
 }
 }
@@ -11559,9 +11641,9 @@ int tt_xp_test(HWND hwnd, int what)
             (*ext_mem_exports())[{ fdev, (uint64_t)m_nv }].nv_export_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_NV;
             (*ext_sem_exports())[{ fdev, (uint64_t)s_exp }].export_types = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
             (*ext_fence_exports())[{ fdev, (uint64_t)f_exp }].export_types = VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-            __atomic_store_n(&ext_mem_count, (uint32_t)ext_mem_exports()->size(), __ATOMIC_RELEASE);
-            __atomic_store_n(&ext_sem_count, (uint32_t)ext_sem_exports()->size(), __ATOMIC_RELEASE);
-            __atomic_store_n(&ext_fence_count, (uint32_t)ext_fence_exports()->size(), __ATOMIC_RELEASE);
+            ext_bloom_sync_locked(ext_mem_exports(), &ext_mem_bloom);
+            ext_bloom_sync_locked(ext_sem_exports(), &ext_sem_bloom);
+            ext_bloom_sync_locked(ext_fence_exports(), &ext_fence_bloom);
         }
         HANDLE hm = NULL, hnv = NULL, hs = NULL, hf = NULL;
         VkMemoryGetWin32HandleInfoKHR_ mgi = { VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR, NULL, m_khr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT };

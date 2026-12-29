@@ -622,6 +622,9 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_D3DKMTSignalSynchronizationObjectFromCpu",
         "tt_D3DKMTWaitForSynchronizationObjectFromCpu",
     ),
+    "fiber.o": (                    # H33-PERF-03
+        "tt_SwitchToFiber",
+    ),
     "vblank.o": (                   # H11G-7
         "tt_vblank_scanline_ms",
     ),
@@ -1168,6 +1171,7 @@ NO_REALIGN_ENFORCED: Dict[str, Tuple[str, ...]] = {
     "gdi_text.o": ("get_text_metrics_w", "realized_at"),
     "user32_rawinput.o": ("tt_GetRawInputBuffer",),
     "etw.o": ("tt_TraceEvent",),
+    "fiber.o": ("tt_SwitchToFiber",),
     "msvcrt.o": (
         "tt_memcmp", "tt_memchr",
         "tt_m_floor", "tt_m_floorf", "tt_m_ceil", "tt_m_ceilf", "tt_m_trunc", "tt_m_truncf",
