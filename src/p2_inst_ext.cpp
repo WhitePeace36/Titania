@@ -27,6 +27,7 @@
 #include "util/crc32.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/file_save.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
@@ -3110,11 +3111,12 @@ static WINAPI BOOL tt_WIMSplitFile(HANDLE wim, const WCHAR *part_path, int64_t *
 {
     (void)flags;
     u16str pp;
-    if (!probe_wstr(part_path, pp) || pp.empty() || !part_size || !tt_mem_writable(part_size, sizeof(int64_t))) {
+    int64_t limit = 0;
+    if (!probe_wstr(part_path, pp) || pp.empty() || !part_size ||
+        !tt_mem_writable(part_size, sizeof(int64_t)) || !tt_peek_copy(&limit, part_size, sizeof limit)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    int64_t limit = *part_size;
     std::shared_ptr<WimArchive> arch;
     WIM_HEADER_ shdr{};
     std::vector<WIM_RESHDR_DISK_LONG_> slook;
@@ -3135,7 +3137,11 @@ static WINAPI BOOL tt_WIMSplitFile(HANDLE wim, const WCHAR *part_path, int64_t *
     struct stat st{};
     if (fstat(arch->fd, &st) != 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (limit <= 0) {
-        *part_size = (int64_t)st.st_size;
+        int64_t total_sz = (int64_t)st.st_size;
+        if (!tt_poke_copy(part_size, &total_sz, sizeof total_sz)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
         tt_set_last_error(0);
         return TRUE;
     }
@@ -3172,11 +3178,20 @@ static WINAPI BOOL tt_WIMSplitFile(HANDLE wim, const WCHAR *part_path, int64_t *
     size_t xbytes = xml.size() * sizeof(char16_t);
     std::unique_ptr<uint8_t[]> sbuf(new (std::nothrow) uint8_t[65536]);
     if (!sbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    std::vector<std::pair<std::string, std::string>> staged;
+    if (!tt::try_vec_grow(staged, total_parts)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    auto cleanup_staged = [&]() {
+        for (const auto &sp : staged) unlink(sp.first.c_str());
+    };
     for (USHORT p = 0; p < total_parts; p++) {
         std::string ppath = (p == 0) ? base_unix : (stem + std::to_string(p + 1) + ext);
-        int pfd = -1;
-        do { pfd = open(ppath.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); } while (pfd < 0 && errno == EINTR);
-        if (pfd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        std::string tmp_path;
+        int pfd = wim_open_unique_tmp(ppath, tmp_path, 0644);
+        if (pfd < 0) {
+            cleanup_staged();
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
         WIM_HEADER_ phdr = shdr;
         phdr.usPartNumber = (USHORT)(p + 1);
         phdr.usTotalParts = total_parts;
@@ -3186,8 +3201,9 @@ static WINAPI BOOL tt_WIMSplitFile(HANDLE wim, const WCHAR *part_path, int64_t *
         if (p > 0) phdr.rhBootMetadata = {};
         uint64_t off = sizeof(WIM_HEADER_);
         std::vector<WIM_RESHDR_DISK_LONG_> plook;
-        bool wok = true;
+        bool wok = tt::try_vec_grow(plook, parts[p].size());
         for (size_t idx : parts[p]) {
+            if (!wok) break;
             WIM_RESHDR_DISK_LONG_ le = slook[idx];
             uint64_t rsz = wim_reshdr_size(le.rh);
             if (rsz > 0) {
@@ -3235,8 +3251,22 @@ static WINAPI BOOL tt_WIMSplitFile(HANDLE wim, const WCHAR *part_path, int64_t *
             }
         }
         if (wok) wok = tt_pwrite_all(pfd, &phdr, sizeof phdr, 0);
-        close(pfd);
-        if (!wok) { tt_set_last_error(ERROR_WRITE_FAULT_); return FALSE; }
+        if (wok && tt_fd_sync(pfd, false) != 0) wok = false;
+        if (close(pfd) != 0) wok = false;
+        if (!wok) {
+            unlink(tmp_path.c_str());
+            cleanup_staged();
+            tt_set_last_error(ERROR_WRITE_FAULT_);
+            return FALSE;
+        }
+        staged.emplace_back(std::move(tmp_path), std::move(ppath));
+    }
+    for (size_t i = 0; i < staged.size(); i++) {
+        if (rename(staged[i].first.c_str(), staged[i].second.c_str()) != 0) {
+            for (size_t j = i; j < staged.size(); j++) unlink(staged[j].first.c_str());
+            tt_set_last_error(ERROR_WRITE_FAULT_);
+            return FALSE;
+        }
     }
     tt_set_last_error(0);
     return TRUE;

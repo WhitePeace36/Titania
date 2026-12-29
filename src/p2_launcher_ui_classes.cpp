@@ -144,6 +144,27 @@ inline HRESULT hresult_from_win32_err(DWORD e)
     return e ? (HRESULT)((e & 0xFFFFu) | 0x80070000u) : S_OK;
 }
 
+static bool pidl_to_path_u16(const void *pidl, std::u16string &out)
+{
+    out.clear();
+    if (!pidl) return false;
+    auto fn = lookup_api<BOOL (WINAPI *)(const void *, WCHAR *, DWORD, int)>("shell32", "SHGetPathFromIDListEx");
+    if (!fn) return false;
+    std::vector<WCHAR> buf;
+    for (DWORD cap = 512;;) {
+        if (!tt::try_vec_grow(buf, cap)) return false;
+        buf.assign(cap, 0);
+        if (fn(pidl, buf.data(), cap, 0) && buf[0]) {
+            size_t len = tt_wcslen(buf.data());
+            if (!tt::try_str_reserve(out, len)) return false;
+            out.assign(reinterpret_cast<const char16_t *>(buf.data()), len);
+            return true;
+        }
+        if (!buf[0] || cap > 0x40000000u) return false;
+        cap *= 2u;
+    }
+}
+
 struct RECT_ { int32_t left, top, right, bottom; };
 static_assert(sizeof(RECT_) == 16);
 struct POINT_ { int32_t x, y; };
@@ -10978,12 +10999,11 @@ public:
     HRESULT WINAPI Initialize(const void *pidlFolder, tt::IUnknown *, HANDLE) override
     {
         if (!pidlFolder) return E_INVALIDARG;
-        WCHAR buf[1024] = {};
-        auto fn = (BOOL (WINAPI *)(const void *, WCHAR *))tt_builtin_lookup("shell32", "SHGetPathFromIDListW");
-        bool ok = fn && fn(pidlFolder, buf) && buf[0] != 0;
+        std::u16string path;
+        bool ok = pidl_to_path_u16(pidlFolder, path);
         pthread_mutex_lock(&mu_);
         is_fs_ = ok;
-        path_ = ok ? std::u16string((const char16_t *)buf) : std::u16string();
+        path_ = ok ? std::move(path) : std::u16string();
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -12911,9 +12931,8 @@ public:
     {
         if (!tt_probe_out_ptr((void **)ppkf)) return E_POINTER;
         if (!pidl) return E_INVALIDARG;
-        WCHAR buf[1024] = {};
-        auto fn = lookup_api<BOOL (WINAPI *)(const void *, WCHAR *)>("shell32", "SHGetPathFromIDListW");
-        if (fn && fn(pidl, buf) && buf[0]) return FindFolderFromPath(buf, 0, ppkf);
+        std::u16string path;
+        if (pidl_to_path_u16(pidl, path)) return FindFolderFromPath(reinterpret_cast<const WCHAR *>(path.c_str()), 0, ppkf);
         return HRESULT_ERROR_FILE_NOT_FOUND_;
     }
     HRESULT WINAPI Redirect(const GUID &rfid, HWND, DWORD flags, const WCHAR *pszTargetPath, UINT, const GUID *, WCHAR **ppszError) override
@@ -15020,15 +15039,18 @@ public:
     HRESULT WINAPI GetDisplayName(DWORD, WCHAR **ppszName) override
     {
         if (!tt_probe_out_ptr((void **)ppszName)) return E_POINTER;
-        WCHAR buf[1024] = {};
+        std::u16string path;
         pthread_mutex_lock(&mu_);
-        void *p = pidl_;
-        auto fn = lookup_api<BOOL (WINAPI *)(const void *, WCHAR *)>("shell32", "SHGetPathFromIDListW");
-        bool ok = (p && fn && fn(p, buf) && buf[0]);
+        bool ok = pidl_to_path_u16(pidl_, path);
         pthread_mutex_unlock(&mu_);
         if (!ok) return E_FAIL;
-        *ppszName = co_alloc_wstr(std::u16string((const char16_t *)buf));
-        return *ppszName ? S_OK : E_OUTOFMEMORY;
+        WCHAR *out = co_alloc_wstr(path);
+        if (!out) return E_OUTOFMEMORY;
+        if (!tt_probe_poke_copy(ppszName, &out, sizeof out)) {
+            tt_CoTaskMemFree(out);
+            return E_POINTER;
+        }
+        return S_OK;
     }
     HRESULT WINAPI GetAttributes(DWORD, DWORD *pAttribs) override
     {

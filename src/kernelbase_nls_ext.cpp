@@ -2963,7 +2963,8 @@ static WINAPI BOOL tt_IsIoRingOpSupported(HANDLE h, int op)
 static WINAPI HRESULT_W705 tt_CreateIoRing(DWORD version, IORING_CREATE_FLAGS_W flags, UINT32 sqSize, UINT32 cqSize, HANDLE *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return (HRESULT_W705)0x80070057;
-    *out = nullptr;
+    HANDLE zero = nullptr;
+    if (!tt_poke_copy(out, &zero, sizeof zero)) return (HRESULT_W705)0x80004003; /* E_POINTER */
     if (flags.Required != 0) return (HRESULT_W705)0x80460001; /* IORING_E_REQUIRED_FLAG_NOT_SUPPORTED */
     if (version != 1 && version != 2 && version != 3 && version != 4 && version != 300 && version != 400)
         return (HRESULT_W705)0x80460003; /* IORING_E_VERSION_NOT_SUPPORTED */
@@ -2975,10 +2976,34 @@ static WINAPI HRESULT_W705 tt_CreateIoRing(DWORD version, IORING_CREATE_FLAGS_W 
     o->sq_cap = sqSize ? std::min<UINT32>(sqSize, 65536u) : 64u;
     o->cq_cap = cqSize ? std::min<UINT32>(cqSize, 65536u) : std::max<UINT32>(o->sq_cap * 2u, 128u);
     pthread_mutex_lock(&g_ioring_lock);
+    size_t probe_bytes = sizeof(std::pair<const uintptr_t, IoRingRef>) + 64u;
+    if (g_ioring_map.size() + 1u >= g_ioring_map.bucket_count()) {
+        size_t rehash_bytes = 0;
+        if (!tt::checked_mul(std::max<size_t>(g_ioring_map.bucket_count(), 16u), 3u * sizeof(void *), &rehash_bytes) ||
+            !tt::checked_add(probe_bytes, rehash_bytes, &probe_bytes)) {
+            pthread_mutex_unlock(&g_ioring_lock);
+            return (HRESULT_W705)0x8007000E; /* E_OUTOFMEMORY */
+        }
+    }
+    if (!tt::try_alloc_probe(probe_bytes)) {
+        pthread_mutex_unlock(&g_ioring_lock);
+        return (HRESULT_W705)0x8007000E; /* E_OUTOFMEMORY */
+    }
     uintptr_t id = (g_ioring_next_id += 4u) | 2u;
-    g_ioring_map[id] = std::move(o);
+    g_ioring_map[id] = o;
     pthread_mutex_unlock(&g_ioring_lock);
-    *out = (HANDLE)id;
+    HANDLE h = (HANDLE)id;
+    if (!tt_poke_copy(out, &h, sizeof h)) {
+        IoRingRef drop;
+        pthread_mutex_lock(&g_ioring_lock);
+        auto it = g_ioring_map.find(id);
+        if (it != g_ioring_map.end() && it->second.get() == raw) {
+            drop = std::move(it->second);
+            g_ioring_map.erase(it);
+        }
+        pthread_mutex_unlock(&g_ioring_lock);
+        return (HRESULT_W705)0x80004003; /* E_POINTER */
+    }
     return 0;
 }
 
@@ -3136,8 +3161,11 @@ static WINAPI HRESULT_W705 tt_BuildIoRingWriteFileGather(HANDLE h, IORING_HANDLE
 static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTimeout, UINT32 *submitted)
 {
     (void)waitOps; (void)msTimeout;
-    if (submitted && !tt_mem_writable(submitted, sizeof(UINT32))) return (HRESULT_W705)0x80070057;
-    if (submitted) *submitted = 0;
+    if (submitted) {
+        UINT32 zero = 0;
+        if (!tt_mem_writable(submitted, sizeof(UINT32)) || !tt_poke_copy(submitted, &zero, sizeof zero))
+            return (HRESULT_W705)0x80070057;
+    }
     auto o = ioring_get(h);
     if (!o) return (HRESULT_W705)0x80070006;
 
@@ -3308,7 +3336,7 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
     }
     pthread_mutex_unlock(&o->mu);
     if (!done.empty() && ev) tt_event_set(ev.get());
-    if (submitted) *submitted = count;
+    if (submitted && !tt_poke_copy(submitted, &count, sizeof count)) return (HRESULT_W705)0x80070057;
     return 0;
 }
 
@@ -3665,9 +3693,12 @@ static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoCl
     if (h == (HANDLE)(uintptr_t)-1) return FALSE;
 
     if (infoClass == 2) {
-        DWORD flags = 0;
-        memcpy(buf, &flags, sizeof flags);
         pCH(h);
+        DWORD flags = 0;
+        if (!tt_poke_copy(buf, &flags, sizeof flags)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         return TRUE;
     }
     struct { int64_t ct, at, wt, ch; DWORD attr; DWORD pad; } basic{};
@@ -3704,12 +3735,13 @@ static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoCl
     st.ReparseTag = reparse_tag;
     st.NumberOfLinks = stdi.links ? stdi.links : 1;
     st.EffectiveAccess = 0x001F01FFu;
+    bool poked = false;
     if (infoClass == 0) {
-        memcpy(buf, &st, sizeof st);
+        poked = tt_poke_copy(buf, &st, sizeof st);
     } else if (infoClass == 1) {
         FILE_STAT_LX_INFO_W705 lx{};
         lx.Base = st;
-        memcpy(buf, &lx, sizeof lx);
+        poked = tt_poke_copy(buf, &lx, sizeof lx);
     } else {
         FILE_STAT_BASIC_INFO_W705 sb{};
         sb.FileId = st.FileId;
@@ -3725,7 +3757,11 @@ static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoCl
         sb.DeviceType = 7; /* FILE_DEVICE_DISK */
         sb.VolumeSerialNumber = (int64_t)byh.vol;
         memcpy(sb.FileId128, &sb.FileId, sizeof(sb.FileId));
-        memcpy(buf, &sb, sizeof sb);
+        poked = tt_poke_copy(buf, &sb, sizeof sb);
+    }
+    if (!poked) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
     }
     return TRUE;
 }

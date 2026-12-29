@@ -20845,3 +20845,7 @@ src/gdiplus_image.cpp                 ^test_h32_perf_d2d_gdi_1440\b
 src/dshow_source.cpp                  ^test_h32_perf_d2d_gdi_1440\b
 src/mfsinks.cpp                       ^test_h32_perf_d2d_gdi_1440\b
 tests/test_h32_perf_d2d_gdi_1440.c    ^test_h32_perf_d2d_gdi_1440\b
+src/p2_inst_ext.cpp                   ^test_h31_wim_ioring_sat_1440\b
+src/kernelbase_nls_ext.cpp            ^test_h31_wim_ioring_sat_1440\b
+src/p2_launcher_ui_classes.cpp        ^test_h31_wim_ioring_sat_1440\b
+tests/test_h31_wim_ioring_sat_1440.c  ^test_h31_wim_ioring_sat_1440\b
