@@ -24,6 +24,7 @@
 #include "util/host_clock.h"
 #include "util/random.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/poll_eintr.h"
 #include "util/unwind_lock.h"
 #include "fingerprint.h"
@@ -1841,17 +1842,20 @@ static WINAPI BOOL tt_ScheduleJob(HANDLE hp, DWORD id)
         do { in = openat(dfd, base.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (in < 0 && errno == EINTR);
         if (in < 0) { close(dfd); tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
         struct stat st;
-        if (fstat(in, &st) || !S_ISREG(st.st_mode) || st.st_size > ((off_t)1 << 31)) {
+        if (fstat(in, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) {
             close(in); unlinkat(dfd, base.c_str(), 0); close(dfd); tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE;
         }
         tt_print_job *j = tt_print_job_start(h->p.name.c_str(), &h->dm, nullptr, nullptr, true);
         bool ok = j != nullptr;
-        std::vector<char> b(65536);
-        for (off_t left = st.st_size; ok && left > 0;) {
-            ssize_t n = read(in, b.data(), (size_t)std::min<off_t>(left, (off_t)b.size()));
+        tt::TryBuf b;
+        if (ok && !b.resize(65536)) { ok = false; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); }
+        for (uint64_t left = (uint64_t)st.st_size; ok && left > 0;) {
+            size_t want = left < (uint64_t)b.size() ? (size_t)left : b.size();
+            ssize_t n = read(in, b.data(), want);
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            left -= n;
+            if (n < 0) { ok = false; tt_set_last_error(errno_error(errno)); break; }
+            if (n == 0) break;
+            left -= (uint64_t)n;
             ok = tt_print_job_write(j, b.data(), (size_t)n);
         }
         close(in); unlinkat(dfd, base.c_str(), 0); close(dfd);

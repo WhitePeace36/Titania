@@ -102,23 +102,35 @@ static tt_wstr lower_w(const tt_wstr &s)
 }
 static bool non_empty_wstr(const WCHAR *s)
 {
-    return s && tt_mem_readable(s, sizeof(WCHAR)) && *s != 0;
+    uint16_t ch = 0;
+    return s && tt_peek_u16(s, &ch) && ch != 0;
+}
+static bool read_wstr_opt(const WCHAR *p, tt_wstr &out)
+{
+    out.clear();
+    if (!p) return true;
+    size_t n = 0, bytes = 0;
+    if (!tt_peek_len(p, &n)) return false;
+    if (!n) return true;
+    if (!tt::checked_mul(n, sizeof(WCHAR), &bytes) || !tt::try_str_reset_resize(out, n)) return false;
+    if (!tt_probe_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
+    return true;
 }
 static bool is_local_server(const WCHAR *name)
 {
     if (!name) return true;
-    if (!tt_mem_readable(name, sizeof(WCHAR))) return false;
-    if (!*name) return true;
-    size_t n = 0;
-    if (!tt_peek_len(name, &n) || n < 3) return false;
-    if (name[0] == '\\' && name[1] == '\\' && name[2]) {
+    tt_wstr ws;
+    if (!read_wstr_opt(name, ws)) return false;
+    if (ws.empty()) return true;
+    if (ws.size() < 3) return false;
+    if (ws[0] == '\\' && ws[1] == '\\' && ws[2]) {
         /* Accept local machine name or localhost / 127.0.0.1 */
         UI("kernel32", GetComputerNameW, BOOL (WINAPI *)(WCHAR *, DWORD *));
         WCHAR comp[256] = {};
         DWORD cn = 256;
-        if (GetComputerNameW_ && GetComputerNameW_(comp, &cn) && tt_ws_same_name(comp, name + 2))
+        if (GetComputerNameW_ && GetComputerNameW_(comp, &cn) && tt_ws_same_name(comp, ws.c_str() + 2))
             return true;
-        if (tt_ws_same_name(w_of(u"localhost"), name + 2) || tt_ws_same_name(w_of(u"127.0.0.1"), name + 2))
+        if (tt_ws_same_name(w_of(u"localhost"), ws.c_str() + 2) || tt_ws_same_name(w_of(u"127.0.0.1"), ws.c_str() + 2))
             return true;
         return false;
     }
@@ -129,21 +141,14 @@ static tt_wstr read_str_arg(const void *p, bool wide)
     if (!p) return tt_wstr();
     size_t n = 0;
     if (wide) {
-        if (!tt_peek_len((const WCHAR *)p, &n)) return tt_wstr();
-        return tt_wstr((const WCHAR *)p, n);
+        tt_wstr out;
+        if (!read_wstr_opt((const WCHAR *)p, out)) return tt_wstr();
+        return out;
     }
-    if (!tt_peek_len((const char *)p, &n)) return tt_wstr();
-    std::string a((const char *)p, n);
+    if (!tt_peek_len((const char *)p, &n) || !n) return tt_wstr();
+    std::string a;
+    if (!tt::try_str_reset_resize(a, n) || !tt_probe_peek_copy(&a[0], p, n)) return tt_wstr();
     return tt_ws_from_acp(a.c_str());
-}
-static bool read_wstr_opt(const WCHAR *p, tt_wstr &out)
-{
-    out.clear();
-    if (!p) return true;
-    size_t n = 0;
-    if (!tt_peek_len(p, &n)) return false;
-    out.assign(p, n);
-    return true;
 }
 static bool read_wstr_nonempty(const WCHAR *p, tt_wstr &out)
 {
@@ -157,9 +162,10 @@ struct ext_packer {
     size_t need;
     bool wide;
     bool overflow = false;
+    bool fault = false;
     ext_packer(void *b, DWORD n, size_t structs, bool w)
         : buf((uint8_t *)b), cb(n), need(structs), wide(w), overflow(structs > (size_t)UINT32_MAX) {}
-    bool fits() const { return !overflow && buf && need <= cb; }
+    bool fits() const { return !overflow && !fault && buf && need <= cb; }
     bool align_add(size_t align_mask, size_t add, size_t *off_out)
     {
         size_t off = 0, next = 0;
@@ -180,8 +186,9 @@ struct ext_packer {
         size_t add = (a.size() + 1 > n) ? (a.size() + 1) : n;
         size_t off = 0;
         if (!align_add(1, add, &off) || !fits()) return nullptr;
-        if (wide) memcpy(buf + off, s.c_str(), n);
-        else memcpy(buf + off, a.c_str(), a.size() + 1);
+        bool ok = wide ? tt_probe_poke_copy(buf + off, s.c_str(), n)
+                       : tt_probe_poke_copy(buf + off, a.c_str(), a.size() + 1);
+        if (!ok) { fault = true; return nullptr; }
         return buf + off;
     }
     void *str_opt(const tt_wstr &s) { return s.empty() ? nullptr : str(s); }
@@ -189,7 +196,7 @@ struct ext_packer {
     {
         size_t off = 0;
         if (!align_add(sizeof(void *) - 1, len, &off) || !fits()) return nullptr;
-        if (len && data) memcpy(buf + off, data, len);
+        if (len && data && !tt_probe_poke_copy(buf + off, data, len)) { fault = true; return nullptr; }
         return buf + off;
     }
     void *devmode(const tt_devmodew *dm)
@@ -198,9 +205,16 @@ struct ext_packer {
         size_t off = 0;
         size_t n = wide ? sizeof(tt_devmodew) : sizeof(tt_devmodea);
         if (!align_add(sizeof(void *) - 1, sizeof(tt_devmodew), &off) || !fits()) return nullptr;
-        if (wide) memcpy(buf + off, dm, n);
-        else { tt_devmodea a; tt_devmode_w_to_a(dm, &a); memcpy(buf + off, &a, n); }
+        bool ok = false;
+        if (wide) ok = tt_probe_poke_copy(buf + off, dm, n);
+        else { tt_devmodea a; tt_devmode_w_to_a(dm, &a); ok = tt_probe_poke_copy(buf + off, &a, n); }
+        if (!ok) { fault = true; return nullptr; }
         return buf + off;
+    }
+    bool write_at(void *at, const void *src, size_t n)
+    {
+        if (!tt_probe_poke_copy(at, src, n)) { fault = true; return false; }
+        return true;
     }
 };
 
@@ -475,7 +489,7 @@ void pack_job(ext_packer &pk, uint8_t *at, DWORD level, const tt_job_record &j)
         i.Status = j.status; i.Priority = j.priority; i.Position = j.position;
         i.TotalPages = j.total_pages; i.PagesPrinted = j.pages_printed;
         i.Submitted = j.submitted;
-        if (w && pk.fits()) memcpy(at, &i, sizeof i);
+        if (w && pk.fits()) pk.write_at(at, &i, sizeof i);
         break;
     }
     case 2: {
@@ -494,12 +508,12 @@ void pack_job(ext_packer &pk, uint8_t *at, DWORD level, const tt_job_record &j)
         i.pStatus = pk.str_opt(j.status_str);
         i.Status = j.status; i.Priority = j.priority; i.Position = j.position;
         i.TotalPages = j.total_pages; i.Size = j.size; i.Submitted = j.submitted; i.PagesPrinted = j.pages_printed;
-        if (w && pk.fits()) memcpy(at, &i, sizeof i);
+        if (w && pk.fits()) pk.write_at(at, &i, sizeof i);
         break;
     }
     case 3: {
         job_info_3_ i = { j.id, 0, 0 };
-        if (w && pk.fits()) memcpy(at, &i, sizeof i);
+        if (w && pk.fits()) pk.write_at(at, &i, sizeof i);
         break;
     }
     case 4: {
@@ -518,7 +532,7 @@ void pack_job(ext_packer &pk, uint8_t *at, DWORD level, const tt_job_record &j)
         i.pStatus = pk.str_opt(j.status_str);
         i.Status = j.status; i.Priority = j.priority; i.Position = j.position;
         i.TotalPages = j.total_pages; i.Size = j.size; i.Submitted = j.submitted; i.PagesPrinted = j.pages_printed;
-        if (w && pk.fits()) memcpy(at, &i, sizeof i);
+        if (w && pk.fits()) pk.write_at(at, &i, sizeof i);
         break;
     }
     }
@@ -647,11 +661,10 @@ static BOOL add_form_impl(HANDLE hp, DWORD level, const void *pForm, bool wide)
     if (level != 1 && level != 2) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }   /* before the handle (Win11 26100) */
     if (!tt_ws_is_valid_handle(hp, nullptr, nullptr, nullptr)) return FALSE;
     NTSTATUS st = 0;
-    if (!pForm || !tt_probe_read_range(pForm, sizeof(form_info_1_), &st)) {
+    form_info_1_ f = {};
+    if (!pForm || !tt_probe_read_range(pForm, sizeof(form_info_1_), &st) || !tt_peek_copy(&f, pForm, sizeof f)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    form_info_1_ f = {};
-    memcpy(&f, pForm, sizeof f);
     tt_wstr name = read_str_arg(f.pName, wide);
     if (name.empty()) { tt_set_last_error(ERR_INVALID_FORM_NAME_); return FALSE; }
     if (f.Size.cx <= 0 || f.Size.cy <= 0) { tt_set_last_error(ERR_INVALID_FORM_SIZE_); return FALSE; }
@@ -681,12 +694,11 @@ static BOOL set_form_impl(HANDLE hp, const WCHAR *name, DWORD level, const void 
     tt_wstr fname = read_str_arg(name, true);
     if (fname.empty()) { tt_set_last_error(ERR_INVALID_FORM_NAME_); return FALSE; }
     NTSTATUS st = 0;
-    if (!pForm || !tt_probe_read_range(pForm, sizeof(form_info_1_), &st)) {
+    form_info_1_ f = {};
+    if (!pForm || !tt_probe_read_range(pForm, sizeof(form_info_1_), &st) || !tt_peek_copy(&f, pForm, sizeof f)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     if (tt_ws_is_builtin_form(fname.c_str())) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    form_info_1_ f = {};
-    memcpy(&f, pForm, sizeof f);
     if (f.Size.cx <= 0 || f.Size.cy <= 0) { tt_set_last_error(ERR_INVALID_FORM_SIZE_); return FALSE; }
     tt_wstr new_name = read_str_arg(f.pName, wide);
     spooler_state &s = S();
@@ -756,7 +768,7 @@ static BOOL enum_monitors_impl(const WCHAR *server, DWORD level, void *buf, DWOR
     if (level != 1 && level != 2) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
     if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &st))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    *returned = 0;
+    if (!tt_poke(returned, (DWORD)0)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     std::vector<monitor_entry> list;
     {
         spooler_state &s = S();
@@ -771,22 +783,22 @@ static BOOL enum_monitors_impl(const WCHAR *server, DWORD level, void *buf, DWOR
         if (level == 1) {
             monitor_info_1_ mi = {};
             mi.pName = pk.str(list[idx].name);
-            if (w && pk.fits()) memcpy(pk.buf + idx * sz, &mi, sz);
+            if (w && pk.fits()) pk.write_at(pk.buf + idx * sz, &mi, sz);
         } else {
             monitor_info_2_ mi = {};
             mi.pName = pk.str(list[idx].name);
             mi.pEnvironment = pk.str(list[idx].env);
             mi.pDLLName = pk.str(list[idx].dll);
-            if (w && pk.fits()) memcpy(pk.buf + idx * sz, &mi, sz);
+            if (w && pk.fits()) pk.write_at(pk.buf + idx * sz, &mi, sz);
         }
     }
-    *needed = (DWORD)pk.need;
+    if (pk.fault || !tt_poke(needed, (DWORD)pk.need)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!pk.fits() && pk.need) {
-        if (buf && cb >= sz * list.size()) memset(buf, 0, sz * list.size());
+        if (buf && cb >= sz * list.size()) (void)tt_poke_zero(buf, sz * list.size());
         tt_set_last_error(ERR_INSUFF_BUF_);
         return FALSE;
     }
-    *returned = (DWORD)list.size();
+    if (!tt_poke(returned, (DWORD)list.size())) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumMonitorsW(LPWSTR srv, DWORD lv, BYTE *buf, DWORD cb, DWORD *need, DWORD *ret)
@@ -816,11 +828,10 @@ static BOOL add_monitor_impl(const WCHAR *server, DWORD level, const void *pMon,
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     if (!pMon) return FALSE; /* Win11: NULL pMonitors on level 2 leaves LastError unchanged */
     NTSTATUS st = 0;
-    if (!tt_probe_read_range(pMon, sizeof(monitor_info_2_), &st)) {
+    monitor_info_2_ mi = {};
+    if (!tt_probe_read_range(pMon, sizeof(monitor_info_2_), &st) || !tt_peek_copy(&mi, pMon, sizeof mi)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    monitor_info_2_ mi = {};
-    memcpy(&mi, pMon, sizeof mi);
     tt_wstr name = read_str_arg(mi.pName, wide);
     tt_wstr env = read_str_arg(mi.pEnvironment, wide);
     tt_wstr dll = read_str_arg(mi.pDLLName, wide);
@@ -893,7 +904,7 @@ static BOOL enum_ports_impl(const WCHAR *server, DWORD level, void *buf, DWORD c
     if (level != 1 && level != 2) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
     if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &st))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    *returned = 0;
+    if (!tt_poke(returned, (DWORD)0)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     std::vector<port_entry> list;
     {
         spooler_state &s = S();
@@ -915,23 +926,23 @@ static BOOL enum_ports_impl(const WCHAR *server, DWORD level, void *buf, DWORD c
         if (level == 1) {
             port_info_1_ pi = {};
             pi.pName = pk.str(list[idx].name);
-            if (w && pk.fits()) memcpy(pk.buf + idx * sz, &pi, sz);
+            if (w && pk.fits()) pk.write_at(pk.buf + idx * sz, &pi, sz);
         } else {
             port_info_2_ pi = {};
             pi.pPortName = pk.str(list[idx].name);
             pi.pMonitorName = pk.str(list[idx].monitor);
             pi.pDescription = pk.str(list[idx].desc);
             pi.fPortType = list[idx].type;
-            if (w && pk.fits()) memcpy(pk.buf + idx * sz, &pi, sz);
+            if (w && pk.fits()) pk.write_at(pk.buf + idx * sz, &pi, sz);
         }
     }
-    *needed = (DWORD)pk.need;
+    if (pk.fault || !tt_poke(needed, (DWORD)pk.need)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!pk.fits() && pk.need) {
-        if (buf && cb >= sz * list.size()) memset(buf, 0, sz * list.size());
+        if (buf && cb >= sz * list.size()) (void)tt_poke_zero(buf, sz * list.size());
         tt_set_last_error(ERR_INSUFF_BUF_);
         return FALSE;
     }
-    *returned = (DWORD)list.size();
+    if (!tt_poke(returned, (DWORD)list.size())) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumPortsW(LPWSTR srv, DWORD lv, BYTE *buf, DWORD cb, DWORD *need, DWORD *ret)
@@ -949,13 +960,12 @@ static BOOL add_port_ex_impl(const WCHAR *server, DWORD level, const void *buf, 
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     if (level != 1) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
     NTSTATUS st = 0;
-    if (!buf || !tt_probe_read_range(buf, sizeof(port_info_1_), &st)) {
+    port_info_1_ pi = {};
+    if (!buf || !tt_probe_read_range(buf, sizeof(port_info_1_), &st) || !tt_peek_copy(&pi, buf, sizeof pi)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     tt_wstr wmon;
     if (!read_wstr_nonempty(monitor, wmon)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    port_info_1_ pi = {};
-    memcpy(&pi, buf, sizeof pi);
     tt_wstr pname = read_str_arg(pi.pName, wide);
     if (pname.empty()) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     spooler_state &s = S();
@@ -1062,7 +1072,7 @@ static BOOL enum_print_processors_impl(const WCHAR *server, const WCHAR *env, DW
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     const char16_t *valid_env = tt_ws_validate_env(env, true);
     if (!valid_env) return FALSE;
-    *returned = 0;
+    if (!tt_poke(returned, (DWORD)0)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     std::vector<proc_entry> list;
     {
         spooler_state &s = S();
@@ -1075,15 +1085,15 @@ static BOOL enum_print_processors_impl(const WCHAR *server, const WCHAR *env, DW
         bool w = pk.fits();
         proc_info_1_ pi = {};
         pi.pName = pk.str(list[i].name);
-        if (w && pk.fits()) memcpy(pk.buf + i * sizeof(proc_info_1_), &pi, sizeof pi);
+        if (w && pk.fits()) pk.write_at(pk.buf + i * sizeof(proc_info_1_), &pi, sizeof pi);
     }
-    *needed = (DWORD)pk.need;
+    if (pk.fault || !tt_poke(needed, (DWORD)pk.need)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!pk.fits() && pk.need) {
-        if (buf && cb >= sizeof(proc_info_1_) * list.size()) memset(buf, 0, sizeof(proc_info_1_) * list.size());
+        if (buf && cb >= sizeof(proc_info_1_) * list.size()) (void)tt_poke_zero(buf, sizeof(proc_info_1_) * list.size());
         tt_set_last_error(ERR_INSUFF_BUF_);
         return FALSE;
     }
-    *returned = (DWORD)list.size();
+    if (!tt_poke(returned, (DWORD)list.size())) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumPrintProcessorsW(LPWSTR srv, LPWSTR env, DWORD lv, BYTE *buf, DWORD cb, DWORD *need, DWORD *ret)
@@ -1156,7 +1166,7 @@ static BOOL enum_datatypes_impl(const WCHAR *server, const WCHAR *proc_name, DWO
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     tt_wstr wproc;
     if (!read_wstr_nonempty(proc_name, wproc)) { tt_set_last_error(ERR_UNKNOWN_PROC_); return FALSE; }
-    *returned = 0;
+    if (!tt_poke(returned, (DWORD)0)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
@@ -1172,15 +1182,15 @@ static BOOL enum_datatypes_impl(const WCHAR *server, const WCHAR *proc_name, DWO
         bool w = pk.fits();
         datatype_info_1_ di = {};
         di.pName = pk.str(w_of(types[i]));
-        if (w && pk.fits()) memcpy(pk.buf + i * sizeof(datatype_info_1_), &di, sizeof di);
+        if (w && pk.fits()) pk.write_at(pk.buf + i * sizeof(datatype_info_1_), &di, sizeof di);
     }
-    *needed = (DWORD)pk.need;
+    if (pk.fault || !tt_poke(needed, (DWORD)pk.need)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!pk.fits()) {
-        if (buf && cb >= sizeof(datatype_info_1_) * N) memset(buf, 0, sizeof(datatype_info_1_) * N);
+        if (buf && cb >= sizeof(datatype_info_1_) * N) (void)tt_poke_zero(buf, sizeof(datatype_info_1_) * N);
         tt_set_last_error(ERR_INSUFF_BUF_);
         return FALSE;
     }
-    *returned = (DWORD)N;
+    if (!tt_poke(returned, (DWORD)N)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumPrintProcessorDatatypesW(LPWSTR srv, LPWSTR proc, DWORD lv, BYTE *buf, DWORD cb, DWORD *need, DWORD *ret)
@@ -1213,8 +1223,9 @@ static BOOL get_spool_dir_impl(const WCHAR *server, const WCHAR *env, DWORD leve
     }
     if (!buf && cb) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!is_local_server(server)) {
-        bool bad_name = server && tt_mem_readable(server, 2 * sizeof(WCHAR)) &&
-                        server[0] && (server[0] != u'\\' || server[1] != u'\\');
+        WCHAR pfx[2] = {};
+        bool bad_name = server && tt_peek_copy(pfx, server, sizeof(pfx)) &&
+                        pfx[0] && (pfx[0] != u'\\' || pfx[1] != u'\\');
         tt_set_last_error(bad_name ? 123u /* ERROR_INVALID_NAME */ : 1722u /* RPC_S_SERVER_UNAVAILABLE */);
         return FALSE;
     }
@@ -1226,17 +1237,15 @@ static BOOL get_spool_dir_impl(const WCHAR *server, const WCHAR *env, DWORD leve
     tt_wstr dir = w_of(u"C:\\Windows\\system32\\spool\\") + w_of(sub) + w_of(u"\\") + env_arch_subdir(valid_env);
     if (wide) {
         DWORD need = (DWORD)((dir.size() + 1) * sizeof(WCHAR));
-        *needed = need;
+        if (probe_needed ? !tt_poke(needed, need) : ((*needed = need), false)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
         if (!buf || cb < need) { tt_set_last_error(ERR_INSUFF_BUF_); return FALSE; }
-        if (!tt_probe_write_range(buf, need, &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
-        memcpy(buf, dir.c_str(), need);
+        if (!tt_probe_write_range(buf, need, &st) || !tt_poke_copy(buf, dir.c_str(), need)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     } else {
         std::string a = tt_ws_to_acp(dir);
         DWORD need = (DWORD)(a.size() + 1);
-        *needed = need;
+        if (probe_needed ? !tt_poke(needed, need) : ((*needed = need), false)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
         if (!buf || cb < need) { tt_set_last_error(ERR_INSUFF_BUF_); return FALSE; }
-        if (!tt_probe_write_range(buf, need, &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
-        memcpy(buf, a.c_str(), need);
+        if (!tt_probe_write_range(buf, need, &st) || !tt_poke_copy(buf, a.c_str(), need)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     }
     return TRUE;
 }
@@ -1271,7 +1280,7 @@ static BOOL add_print_providor_impl(const WCHAR *server, DWORD level, const void
     }
     if (level == 2) return TRUE;
     prov_info_1_ pi = {};
-    memcpy(&pi, info, sizeof pi);
+    if (!tt_peek_copy(&pi, info, sizeof pi)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt_wstr name = read_str_arg(pi.pName, wide);
     tt_wstr env = read_str_arg(pi.pEnvironment, wide);
     tt_wstr dll = read_str_arg(pi.pDLLName, wide);
@@ -1335,7 +1344,7 @@ static BOOL enum_printer_drivers_impl(const WCHAR *server, const WCHAR *env, DWO
     const char16_t *valid_env = tt_ws_validate_env(env, true);
     if (!valid_env) return FALSE;
     bool all_envs = tt_ws_same_name(w_of(valid_env), (const WCHAR *)u"all");
-    *returned = 0;
+    if (!tt_poke(returned, (DWORD)0)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     std::vector<driver_entry> list;
     {
         spooler_state &s = S();
@@ -1345,17 +1354,22 @@ static BOOL enum_printer_drivers_impl(const WCHAR *server, const WCHAR *env, DWO
             if (all_envs || tt_ws_same_name(d.env, (const WCHAR *)valid_env)) list.push_back(d);
         }
     }
-    ext_packer pk(buf, cb, sz * list.size(), wide);
+    size_t hdr_bytes = sz * list.size();
+    tt::TryBuf hdrs;
+    bool have_hdrs = buf && cb >= hdr_bytes && hdr_bytes > 0;
+    if (have_hdrs && !hdrs.resize(hdr_bytes)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+    ext_packer pk(buf, cb, hdr_bytes, wide);
     for (size_t i = 0; i < list.size(); i++) {
-        tt_pack_driver_info(pk, pk.buf ? pk.buf + i * sz : nullptr, level, list[i], list[i].env);
+        tt_pack_driver_info(pk, have_hdrs ? hdrs.bytes() + i * sz : nullptr, level, list[i], list[i].env);
     }
-    *needed = (DWORD)pk.need;
+    if (have_hdrs && pk.fits() && !tt_poke_copy(buf, hdrs.bytes(), hdr_bytes)) pk.fault = true;
+    if (pk.fault || !tt_poke(needed, (DWORD)pk.need)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!pk.fits() && pk.need) {
-        if (buf && cb >= sz * list.size()) memset(buf, 0, sz * list.size());
+        if (buf && cb >= hdr_bytes) (void)tt_poke_zero(buf, hdr_bytes);
         tt_set_last_error(ERR_INSUFF_BUF_);
         return FALSE;
     }
-    *returned = (DWORD)list.size();
+    if (!tt_poke(returned, (DWORD)list.size())) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumPrinterDriversW(LPWSTR srv, LPWSTR env, DWORD lv, BYTE *buf, DWORD cb, DWORD *need, DWORD *ret)
@@ -1375,9 +1389,16 @@ static BOOL add_printer_driver_ex_impl(const WCHAR *server, DWORD level, const v
     if (level != 2 && level != 3 && level != 4 && level != 6 && level != 8) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
     NTSTATUS st = 0;
     size_t sz = tt_driver_info_size(level);
-    if (!info || !tt_probe_read_range(info, sz, &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    driver_info_2_ d2 = {};
-    memcpy(&d2, info, sizeof d2);
+    union {
+        driver_info_2_ d2;
+        driver_info_3_ d3;
+        driver_info_6_ d6;
+        driver_info_8_ d8;
+    } snap = {};
+    if (!info || !tt_probe_read_range(info, sz, &st) || !tt_peek_copy(&snap, info, sz)) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    const driver_info_2_ &d2 = snap.d2;
     tt_wstr name = read_str_arg(d2.pName, wide);
     tt_wstr env = read_str_arg(d2.pEnvironment, wide);
     tt_wstr drv_path = read_str_arg(d2.pDriverPath, wide);
@@ -1395,20 +1416,17 @@ static BOOL add_printer_driver_ex_impl(const WCHAR *server, DWORD level, const v
     de.default_datatype = w_of(u"RAW");
     de.print_processor = w_of(u"winprint");
     if (level >= 3) {
-        driver_info_3_ d3 = {}; memcpy(&d3, info, sizeof d3);
-        de.help_file = read_str_arg(d3.pHelpFile, wide);
-        de.monitor_name = read_str_arg(d3.pMonitorName, wide);
-        tt_wstr dt = read_str_arg(d3.pDefaultDataType, wide);
+        de.help_file = read_str_arg(snap.d3.pHelpFile, wide);
+        de.monitor_name = read_str_arg(snap.d3.pMonitorName, wide);
+        tt_wstr dt = read_str_arg(snap.d3.pDefaultDataType, wide);
         if (!dt.empty()) de.default_datatype = dt;
     }
     if (level >= 6) {
-        driver_info_6_ d6 = {}; memcpy(&d6, info, sizeof d6);
-        de.mfg = read_str_arg(d6.pszMfgName, wide);
-        de.provider = read_str_arg(d6.pszProvider, wide);
+        de.mfg = read_str_arg(snap.d6.pszMfgName, wide);
+        de.provider = read_str_arg(snap.d6.pszProvider, wide);
     }
     if (level == 8) {
-        driver_info_8_ d8 = {}; memcpy(&d8, info, sizeof d8);
-        tt_wstr pp = read_str_arg(d8.pszPrintProcessor, wide);
+        tt_wstr pp = read_str_arg(snap.d8.pszPrintProcessor, wide);
         if (!pp.empty()) de.print_processor = pp;
     }
     spooler_state &s = S();
@@ -1478,27 +1496,43 @@ static LONG upload_driver_pkg_impl(const WCHAR *server, const WCHAR *inf, const 
 {
     (void)flags; (void)hwnd;
     NTSTATUS st = 0;
-    if (!inf || (probe_inf && !tt_probe_read_range(inf, 2, &st)) || !*inf || !cch || !tt_probe_write_range(cch, sizeof(ULONG), &st))
+    uint32_t cap = 0;
+    tt_wstr out_w;
+    if (!inf || !cch || !tt_probe_write_range(cch, sizeof(ULONG), &st) || !tt_peek_u32(cch, &cap))
         return (LONG)0x80070057; /* E_INVALIDARG */
+    if (probe_inf) {
+        if (!tt_probe_read_range(inf, 2, &st) || !read_wstr_nonempty(inf, out_w))
+            return (LONG)0x80070057;
+    } else {
+        if (!*inf) return (LONG)0x80070057;
+        out_w = inf;
+    }
     if (!is_local_server(server)) return (LONG)(0x80070000u | ERR_INVALID_PRN_NAME_);
     if (!tt_ws_validate_env(env, false)) return (LONG)(0x80070000u | ERR_INVALID_ENV_);
     UI("kernel32", GetFileAttributesW, DWORD (WINAPI *)(const WCHAR *));
-    if (!GetFileAttributesW_ || GetFileAttributesW_(inf) == 0xFFFFFFFFu)
+    if (!GetFileAttributesW_ || GetFileAttributesW_(out_w.c_str()) == 0xFFFFFFFFu)
         return (LONG)(0x80070000u | ERR_FILE_NOT_FOUND_);
-    tt_wstr out_w(inf);
     if (wide) {
         ULONG need = (ULONG)out_w.size() + 1;
-        if (!dest || *cch < need) { *cch = need; return (LONG)(0x80070000u | ERR_INSUFF_BUF_); }
-        if (!tt_probe_write_range(dest, (size_t)need * sizeof(WCHAR), &st)) return (LONG)0x80070057;
-        memcpy(dest, out_w.c_str(), need * sizeof(WCHAR));
-        *cch = need;
+        if (!dest || cap < need) {
+            if (!tt_poke(cch, need)) return (LONG)0x80070057;
+            return (LONG)(0x80070000u | ERR_INSUFF_BUF_);
+        }
+        if (!tt_probe_write_range(dest, (size_t)need * sizeof(WCHAR), &st) ||
+            !tt_poke_copy(dest, out_w.c_str(), (size_t)need * sizeof(WCHAR)) ||
+            !tt_poke(cch, need))
+            return (LONG)0x80070057;
     } else {
         std::string a = tt_ws_to_acp(out_w);
         ULONG need = (ULONG)a.size() + 1;
-        if (!dest || *cch < need) { *cch = need; return (LONG)(0x80070000u | ERR_INSUFF_BUF_); }
-        if (!tt_probe_write_range(dest, need, &st)) return (LONG)0x80070057;
-        memcpy(dest, a.c_str(), need);
-        *cch = need;
+        if (!dest || cap < need) {
+            if (!tt_poke(cch, need)) return (LONG)0x80070057;
+            return (LONG)(0x80070000u | ERR_INSUFF_BUF_);
+        }
+        if (!tt_probe_write_range(dest, need, &st) ||
+            !tt_poke_copy(dest, a.c_str(), need) ||
+            !tt_poke(cch, need))
+            return (LONG)0x80070057;
     }
     return 0; /* S_OK */
 }
@@ -1509,8 +1543,10 @@ static WINAPI LONG tt_UploadPrinterDriverPackageW(LPCWSTR srv, LPCWSTR inf, LPCW
 static WINAPI LONG tt_UploadPrinterDriverPackageA(LPCSTR srv, LPCSTR inf, LPCSTR env, DWORD flags, HWND hwnd, LPSTR dest, ULONG *cch)
 {
     NTSTATUS st = 0;
-    if (!inf || !tt_probe_read_range(inf, 1, &st) || !*inf) return (LONG)0x80070057;
+    uint8_t ch = 0;
+    if (!inf || !tt_probe_read_range(inf, 1, &st) || !tt_peek_u8(inf, &ch) || !ch) return (LONG)0x80070057;
     tt_wstr ws = read_str_arg(srv, false), wi = read_str_arg(inf, false), we = read_str_arg(env, false);
+    if (wi.empty()) return (LONG)0x80070057;
     return upload_driver_pkg_impl(srv ? ws.c_str() : nullptr, wi.c_str(), env ? we.c_str() : nullptr, flags, hwnd, dest, cch, false, false);
 }
 
@@ -1522,27 +1558,33 @@ static bool read_devmode_safe(const void *p, bool wide, tt_devmodew *out)
     NTSTATUS st = 0;
     if (wide) {
         constexpr size_t min_sz = offsetof(tt_devmodew, dmFields) + 4;
-        if (!tt_probe_read_range(p, min_sz, &st)) return false;
-        WORD dmsz = 0;
-        memcpy(&dmsz, (const uint8_t *)p + offsetof(tt_devmodew, dmSize), sizeof(dmsz));
+        tt_devmodew tmp = {};
+        if (!tt_probe_read_range(p, min_sz, &st) || !tt_peek_copy(&tmp, p, min_sz)) return false;
+        WORD dmsz = tmp.dmSize;
         if (dmsz < min_sz) return false;
         size_t copy_sz = dmsz < sizeof(tt_devmodew) ? dmsz : sizeof(tt_devmodew);
-        if (!tt_probe_read_range(p, copy_sz, &st)) return false;
-        tt_devmodew tmp = {};
-        memcpy(&tmp, p, copy_sz);
+        if (copy_sz > min_sz) {
+            const uint8_t *tail = (const uint8_t *)p + min_sz;
+            size_t tail_sz = copy_sz - min_sz;
+            if (!tt_probe_read_range(tail, tail_sz, &st) || !tt_peek_copy((uint8_t *)&tmp + min_sz, tail, tail_sz))
+                return false;
+        }
         tmp.dmSize = (WORD)copy_sz;
         *out = tmp;
         return true;
     } else {
         constexpr size_t min_sz = offsetof(tt_devmodea, dmFields) + 4;
-        if (!tt_probe_read_range(p, min_sz, &st)) return false;
-        WORD dmsz = 0;
-        memcpy(&dmsz, (const uint8_t *)p + offsetof(tt_devmodea, dmSize), sizeof(dmsz));
+        tt_devmodea tmp = {};
+        if (!tt_probe_read_range(p, min_sz, &st) || !tt_peek_copy(&tmp, p, min_sz)) return false;
+        WORD dmsz = tmp.dmSize;
         if (dmsz < min_sz) return false;
         size_t copy_sz = dmsz < sizeof(tt_devmodea) ? dmsz : sizeof(tt_devmodea);
-        if (!tt_probe_read_range(p, copy_sz, &st)) return false;
-        tt_devmodea tmp = {};
-        memcpy(&tmp, p, copy_sz);
+        if (copy_sz > min_sz) {
+            const uint8_t *tail = (const uint8_t *)p + min_sz;
+            size_t tail_sz = copy_sz - min_sz;
+            if (!tt_probe_read_range(tail, tail_sz, &st) || !tt_peek_copy((uint8_t *)&tmp + min_sz, tail, tail_sz))
+                return false;
+        }
         tmp.dmSize = (WORD)copy_sz;
         tt_devmode_a_to_w(&tmp, out);
         return true;
@@ -1554,11 +1596,10 @@ static HANDLE add_printer_impl(const WCHAR *server, DWORD level, const void *inf
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return nullptr; }
     if (level != 2) { tt_set_last_error(ERR_INVALID_LEVEL_); return nullptr; }
     NTSTATUS st = 0;
-    if (!info || !tt_probe_read_range(info, sizeof(printer_info_2_), &st)) {
+    printer_info_2_ p2 = {};
+    if (!info || !tt_probe_read_range(info, sizeof(printer_info_2_), &st) || !tt_peek_copy(&p2, info, sizeof p2)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return nullptr;
     }
-    printer_info_2_ p2 = {};
-    memcpy(&p2, info, sizeof p2);
     tt_wstr pname = read_str_arg(p2.pPrinterName, wide);
     tt_wstr port = read_str_arg(p2.pPortName, wide);
     tt_wstr driver = read_str_arg(p2.pDriverName, wide);
@@ -1649,8 +1690,8 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
     if (level != 0 && !info) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     NTSTATUS st = 0;
     if (level == 2) {
-        if (!tt_probe_read_range(info, sizeof(printer_info_2_), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-        printer_info_2_ p2 = {}; memcpy(&p2, info, sizeof p2);
+        printer_info_2_ p2 = {};
+        if (!tt_probe_read_range(info, sizeof(printer_info_2_), &st) || !tt_peek_copy(&p2, info, sizeof p2)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
         tt_wstr port = read_str_arg(p2.pPortName, wide);
         tt_wstr drv = read_str_arg(p2.pDriverName, wide);
         if (!port.empty()) d.port = port;
@@ -1665,20 +1706,20 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
     } else if (level == 3) {
         if (!tt_probe_read_range(info, sizeof(void *), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     } else if (level == 4) {
-        if (!tt_probe_read_range(info, sizeof(printer_info_4_), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-        printer_info_4_ p4 = {}; memcpy(&p4, info, sizeof p4);
+        printer_info_4_ p4 = {};
+        if (!tt_probe_read_range(info, sizeof(printer_info_4_), &st) || !tt_peek_copy(&p4, info, sizeof p4)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
         d.attributes = p4.Attributes;
     } else if (level == 5) {
-        if (!tt_probe_read_range(info, sizeof(printer_info_5_), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-        printer_info_5_ p5 = {}; memcpy(&p5, info, sizeof p5);
+        printer_info_5_ p5 = {};
+        if (!tt_probe_read_range(info, sizeof(printer_info_5_), &st) || !tt_peek_copy(&p5, info, sizeof p5)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
         tt_wstr port = read_str_arg(p5.pPortName, wide);
         if (!port.empty()) d.port = port;
         d.attributes = p5.Attributes;
     } else if (level == 7) {
         if (!tt_probe_read_range(info, sizeof(void *) + sizeof(DWORD), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     } else if (level == 8 || level == 9) {
-        if (!tt_probe_read_range(info, sizeof(printer_info_8_), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-        printer_info_8_ p8 = {}; memcpy(&p8, info, sizeof p8);
+        printer_info_8_ p8 = {};
+        if (!tt_probe_read_range(info, sizeof(printer_info_8_), &st) || !tt_peek_copy(&p8, info, sizeof p8)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
         if (p8.pDevMode) {
             tt_devmodew parsed = {};
             if (read_devmode_safe(p8.pDevMode, wide, &parsed) && tt_printer_merge_devmode(d.name.c_str(), &parsed, &dm)) new_dm = true;
@@ -1721,8 +1762,10 @@ static BOOL reset_printer_impl(HANDLE hp, const void *def, bool wide)
     const void *dm = nullptr;
     if (def) {
         NTSTATUS st = 0;
-        if (!tt_probe_read_range(def, sizeof(printer_defaults_ext_), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-        printer_defaults_ext_ d = {}; memcpy(&d, def, sizeof d);
+        printer_defaults_ext_ d = {};
+        if (!tt_probe_read_range(def, sizeof(printer_defaults_ext_), &st) || !tt_peek_copy(&d, def, sizeof d)) {
+            tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+        }
         if (d.pDatatype && d.pDatatype != (void *)(LONG_PTR)-1) {
             tt_wstr dt = read_str_arg(d.pDatatype, wide);
             if (!dt.empty() && !tt_ws_same_name(w_of(u"RAW"), dt.c_str())) {
@@ -1790,7 +1833,7 @@ static BOOL enum_jobs_impl(HANDLE hp, DWORD first, DWORD count, DWORD level, voi
     size_t sz = job_info_sz(level);
     if (!sz) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
     if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &st))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
-    *returned = 0;
+    if (!tt_poke(returned, (DWORD)0)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     std::vector<tt_job_record> list;
     {
         spooler_state &s = S();
@@ -1801,13 +1844,13 @@ static BOOL enum_jobs_impl(HANDLE hp, DWORD first, DWORD count, DWORD level, voi
     }
     ext_packer pk(buf, cb, sz * list.size(), wide);
     for (size_t i = 0; i < list.size(); i++) pack_job(pk, pk.buf ? pk.buf + i * sz : nullptr, level, list[i]);
-    *needed = (DWORD)pk.need;
+    if (pk.fault || !tt_poke(needed, (DWORD)pk.need)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!pk.fits() && pk.need) {
-        if (buf && cb >= sz * list.size()) memset(buf, 0, sz * list.size());
+        if (buf && cb >= sz * list.size()) (void)tt_poke_zero(buf, sz * list.size());
         tt_set_last_error(ERR_INSUFF_BUF_);
         return FALSE;
     }
-    *returned = (DWORD)list.size();
+    if (!tt_poke(returned, (DWORD)list.size())) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumJobsW(HANDLE h, DWORD first, DWORD cnt, DWORD lv, BYTE *buf, DWORD cb, DWORD *need, DWORD *ret)
@@ -1843,7 +1886,7 @@ static BOOL get_job_impl(HANDLE hp, DWORD job_id, DWORD level, void *buf, DWORD 
     if (!found) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     ext_packer pk(buf, cb, sz, wide);
     pack_job(pk, (uint8_t *)buf, level, rec);
-    *needed = (DWORD)pk.need;
+    if (pk.fault || !tt_poke(needed, (DWORD)pk.need)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!pk.fits()) { tt_set_last_error(ERR_INSUFF_BUF_); return FALSE; }
     return TRUE;
 }
@@ -1866,13 +1909,13 @@ static BOOL set_job_impl(HANDLE hp, DWORD job_id, DWORD level, const void *buf, 
     DWORD priority = 0, position = 0;
     if (level == 1) {
         job_info_1_ j1 = {};
-        memcpy(&j1, buf, sizeof j1);
+        if (!tt_peek_copy(&j1, buf, sizeof j1)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
         doc = read_str_arg(j1.pDocument, wide);
         priority = j1.Priority;
         position = j1.Position;
     } else if (level == 2 || level == 4) {
         job_info_2_ j2 = {};
-        memcpy(&j2, buf, sizeof j2);
+        if (!tt_peek_copy(&j2, buf, sizeof j2)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
         doc = read_str_arg(j2.pDocument, wide);
         priority = j2.Priority;
         position = j2.Position;
@@ -1930,7 +1973,7 @@ static WINAPI BOOL tt_SeekPrinter(HANDLE hp, int64_t dist, int64_t *new_ptr, DWO
     }
     int64_t pos = 0;
     if (!tt_ws_seek_handle(hp, dist, &pos, method)) return FALSE;
-    if (new_ptr) *new_ptr = pos;
+    if (new_ptr && !tt_poke_copy(new_ptr, &pos, sizeof pos)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 
@@ -2055,11 +2098,8 @@ static bool probe_reg_wstr(const WCHAR *s, bool required, tt_wstr *out)
         out->clear();
         return true;
     }
-    size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
-    if (required && len == 0) return false;
-    out->assign(s, len);
-    return true;
+    if (!read_wstr_opt(s, *out)) return false;
+    return !required || !out->empty();
 }
 
 static bool probe_reg_astr(const char *s, bool required, tt_wstr *out)
@@ -2072,7 +2112,9 @@ static bool probe_reg_astr(const char *s, bool required, tt_wstr *out)
     size_t len = 0;
     if (!tt_peek_len(s, &len)) return false;
     if (required && len == 0) return false;
-    std::string a(s, len);
+    std::string a;
+    if (!tt::try_str_reset_resize(a, len)) return false;
+    if (len && !tt_probe_peek_copy(&a[0], s, len)) return false;
     *out = tt_ws_from_acp(a.c_str());
     return !required || !out->empty();
 }
@@ -2179,8 +2221,8 @@ static DWORD get_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *
             }
         }
     }
-    if (!found) { *needed = 0; return ERR_FILE_NOT_FOUND_; }
-    if (ptype) *ptype = rv.type;
+    if (!found) { (void)tt_poke(needed, (DWORD)0); return ERR_FILE_NOT_FOUND_; }
+    if (ptype && !tt_poke(ptype, rv.type)) return ERR_INVALID_PARAM_;
     if (!wide && (rv.type == 1 || rv.type == 2) && rv.size() >= 2) {
         size_t nw = rv.size() / 2;
         const WCHAR *ws = (const WCHAR *)rv.bytes();
@@ -2188,25 +2230,25 @@ static DWORD get_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *
         tt::TryBuf abuf;
         if (!w_append_acp(ws, nw, &abuf) || abuf.size() > (size_t)UINT32_MAX) return ERR_NOT_ENOUGH_MEM_;
         DWORD need = (DWORD)abuf.size();
-        *needed = need;
+        if (!tt_poke(needed, need)) return ERR_INVALID_PARAM_;
         if (!data || cb < need) return ERR_MORE_DATA_;
-        memcpy(data, abuf.data(), need);
+        if (!tt_poke_copy(data, abuf.data(), need)) return ERR_INVALID_USER_BUF_;
         return ERR_SUCCESS_;
     }
     if (!wide && rv.type == 7 /* REG_MULTI_SZ */ && rv.size() >= 2) {
         tt::TryBuf ma;
         if (!multisz_w_to_a(rv.bytes(), rv.size(), &ma) || ma.size() > (size_t)UINT32_MAX) return ERR_NOT_ENOUGH_MEM_;
         DWORD need = (DWORD)ma.size();
-        *needed = need;
+        if (!tt_poke(needed, need)) return ERR_INVALID_PARAM_;
         if (!data || cb < need) return ERR_MORE_DATA_;
-        memcpy(data, ma.data(), need);
+        if (!tt_poke_copy(data, ma.data(), need)) return ERR_INVALID_USER_BUF_;
         return ERR_SUCCESS_;
     }
     if (rv.size() > (size_t)UINT32_MAX) return ERR_NOT_ENOUGH_MEM_;
     DWORD need = (DWORD)rv.size();
-    *needed = need;
+    if (!tt_poke(needed, need)) return ERR_INVALID_PARAM_;
     if (!data || cb < need) return ERR_MORE_DATA_;
-    if (need) memcpy(data, rv.bytes(), need);
+    if (need && !tt_poke_copy(data, rv.bytes(), need)) return ERR_INVALID_USER_BUF_;
     return ERR_SUCCESS_;
 }
 static WINAPI DWORD tt_GetPrinterDataExW(HANDLE h, LPCWSTR key, LPCWSTR val, DWORD *ptype, BYTE *data, DWORD cb, DWORD *need)
@@ -2280,9 +2322,9 @@ static DWORD enum_printer_data_impl(HANDLE hp, DWORD idx, void *vname, DWORD cb_
     }
     if (idx >= items.size()) return ERR_NO_MORE_ITEMS_;
     const auto &it = items[idx];
-    if (ptype) *ptype = it.second.type;
+    if (ptype && !tt_poke(ptype, it.second.type)) return ERR_INVALID_PARAM_;
     DWORD name_need = wide ? (DWORD)((it.first.size() + 1) * 2) : (DWORD)(tt_ws_to_acp(it.first).size() + 1);
-    if (pcb_vname) *pcb_vname = name_need;
+    if (pcb_vname && !tt_poke(pcb_vname, name_need)) return ERR_INVALID_PARAM_;
     DWORD data_need = it.second.size() <= (size_t)UINT32_MAX ? (DWORD)it.second.size() : 0;
     tt::TryBuf conv_data;
     bool str_conv = !wide && (it.second.type == 1 || it.second.type == 2) && it.second.size() >= 2;
@@ -2300,16 +2342,23 @@ static DWORD enum_printer_data_impl(HANDLE hp, DWORD idx, void *vname, DWORD cb_
     } else if (it.second.size() > (size_t)UINT32_MAX) {
         return ERR_NOT_ENOUGH_MEM_;
     }
-    if (pcb_data) *pcb_data = data_need;
+    if (pcb_data && !tt_poke(pcb_data, data_need)) return ERR_INVALID_PARAM_;
     if (vname && cb_vname < name_need) return ERR_MORE_DATA_;
     if (data && cb_data < data_need) return ERR_MORE_DATA_;
     if (vname && cb_vname >= name_need) {
-        if (wide) memcpy(vname, it.first.c_str(), name_need);
-        else { std::string an = tt_ws_to_acp(it.first); memcpy(vname, an.c_str(), name_need); }
+        if (wide) {
+            if (!tt_poke_copy(vname, it.first.c_str(), name_need)) return ERR_INVALID_USER_BUF_;
+        } else {
+            std::string an = tt_ws_to_acp(it.first);
+            if (!tt_poke_copy(vname, an.c_str(), name_need)) return ERR_INVALID_USER_BUF_;
+        }
     }
     if (data && cb_data >= data_need && data_need) {
-        if (str_conv || msz_conv) memcpy(data, conv_data.data(), data_need);
-        else memcpy(data, it.second.bytes(), data_need);
+        if (str_conv || msz_conv) {
+            if (!tt_poke_copy(data, conv_data.data(), data_need)) return ERR_INVALID_USER_BUF_;
+        } else if (!tt_poke_copy(data, it.second.bytes(), data_need)) {
+            return ERR_INVALID_USER_BUF_;
+        }
     }
     return ERR_SUCCESS_;
 }
@@ -2332,11 +2381,10 @@ static DWORD enum_printer_data_ex_impl(HANDLE hp, const WCHAR *key, void *buf, D
             !tt_probe_write_range(needed, sizeof(DWORD), &st) ||
             !tt_probe_write_range(count, sizeof(DWORD), &st)) return ERR_INVALID_PARAM_;
         if (cb && (!buf || !tt_probe_write_range(buf, cb, &st))) return ERR_INVALID_USER_BUF_;
-        *count = 0; *needed = 0;
-        size_t klen = 0;
-        bool readable = !key || tt_peek_len(key, &klen);
+        if (!tt_poke(count, (DWORD)0) || !tt_poke(needed, (DWORD)0)) return ERR_INVALID_PARAM_;
+        tt_wstr wkey;
+        bool readable = !key || read_wstr_opt(key, wkey);
         if (readable) {
-            tt_wstr wkey = key ? tt_wstr(key, klen) : tt_wstr();
             std::vector<std::pair<tt_wstr, reg_value>> items;
             bool key_found = false;
             const tt_wstr sub = normalize_reg_subkey(root, key ? wkey.c_str() : nullptr);   /* reads the program's key: not under the lock */
@@ -2384,12 +2432,13 @@ static DWORD enum_printer_data_ex_impl(HANDLE hp, const WCHAR *key, void *buf, D
                     ev.cbData = (DWORD)items[i].second.size();
                     ev.pData = pk.blob(items[i].second.bytes(), ev.cbData);
                 }
-                if (w && pk.fits()) memcpy(pk.buf + i * sizeof(printer_enum_values_), &ev, sizeof ev);
+                if (w && pk.fits()) pk.write_at(pk.buf + i * sizeof(printer_enum_values_), &ev, sizeof ev);
             }
             if (pk.overflow) return ERR_NOT_ENOUGH_MEM_;
-            *needed = (DWORD)pk.need;
+            if (pk.fault) return ERR_INVALID_USER_BUF_;
+            if (!tt_poke(needed, (DWORD)pk.need)) return ERR_INVALID_PARAM_;
             if (!pk.fits()) return ERR_MORE_DATA_;
-            *count = (DWORD)items.size();
+            if (!tt_poke(count, (DWORD)items.size())) return ERR_INVALID_PARAM_;
             return ERR_SUCCESS_;
         }
     }
@@ -2446,18 +2495,18 @@ static DWORD enum_printer_key_impl(HANDLE hp, const WCHAR *key, void *subkey, DW
         out.push_back(0);
         if (found_names.empty()) out.push_back(0);
         DWORD need = (DWORD)(out.size() * sizeof(WCHAR));
-        *needed = need;
+        if (!tt_poke(needed, need)) return ERR_INVALID_PARAM_;
         if (!subkey || cb < need) return ERR_MORE_DATA_;
-        memcpy(subkey, out.data(), need);
+        if (!tt_poke_copy(subkey, out.data(), need)) return ERR_INVALID_USER_BUF_;
     } else {
         std::vector<char> out;
         for (const auto &n : found_names) { std::string a = tt_ws_to_acp(n); out.insert(out.end(), a.begin(), a.end()); out.push_back(0); }
         out.push_back(0);
         if (found_names.empty()) out.push_back(0);
         DWORD need = (DWORD)out.size();
-        *needed = need;
+        if (!tt_poke(needed, need)) return ERR_INVALID_PARAM_;
         if (!subkey || cb < need) return ERR_MORE_DATA_;
-        memcpy(subkey, out.data(), need);
+        if (!tt_poke_copy(subkey, out.data(), need)) return ERR_INVALID_USER_BUF_;
     }
     return ERR_SUCCESS_;
 }
@@ -2530,8 +2579,18 @@ static WINAPI BOOL tt_FindNextPrinterChangeNotification(HANDLE hChange, DWORD *p
         tt_set_last_error(ERR_INVALID_HANDLE_);
         return FALSE;
     }
-    if (pdwChange) *pdwChange = changes;
-    if (ppInfo) *ppInfo = info;
+    if ((pdwChange && !tt_poke(pdwChange, changes)) || (ppInfo && !tt_poke(ppInfo, (void *)info))) {
+        if (info) {
+            {
+                spooler_state &s = S();
+                tt::ScopedLock g(s.mu);
+                s.notify_info_caps.erase(info);
+            }
+            tt_heap_free(info);
+        }
+        tt_set_last_error(ERR_INVALID_USER_BUF_);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2636,8 +2695,8 @@ static WINAPI LPWSTR tt_StartDocDlgW(HANDLE hp, void *doc)
     tt_wstr title;
     if (doc) {
         NTSTATUS st = 0;
-        if (tt_probe_read_range(doc, sizeof(doc_info_dlg_), &st)) {
-            doc_info_dlg_ di = {}; memcpy(&di, doc, sizeof di);
+        doc_info_dlg_ di = {};
+        if (tt_probe_read_range(doc, sizeof(doc_info_dlg_), &st) && tt_peek_copy(&di, doc, sizeof di)) {
             title = read_str_arg(di.lpszDocName, true);
         }
     }
@@ -2655,8 +2714,8 @@ static WINAPI LPSTR tt_StartDocDlgA(HANDLE hp, void *doc)
     tt_wstr title;
     if (doc) {
         NTSTATUS st = 0;
-        if (tt_probe_read_range(doc, sizeof(doc_info_dlg_), &st)) {
-            doc_info_dlg_ di = {}; memcpy(&di, doc, sizeof di);
+        doc_info_dlg_ di = {};
+        if (tt_probe_read_range(doc, sizeof(doc_info_dlg_), &st) && tt_peek_copy(&di, doc, sizeof di)) {
             title = read_str_arg(di.lpszDocName, false);
         }
     }
@@ -2700,12 +2759,10 @@ static WINAPI DWORD tt_PerfCollect(LPWSTR lpValueName, void **lppData, DWORD *lp
     (void)lpValueName; (void)lppData;
     NTSTATUS st = 0;
     if (lpcbTotalBytes) {
-        if (!tt_probe_write_range(lpcbTotalBytes, sizeof(DWORD), &st)) return ERR_INVALID_PARAM_;
-        *lpcbTotalBytes = 0;
+        if (!tt_probe_write_range(lpcbTotalBytes, sizeof(DWORD), &st) || !tt_poke(lpcbTotalBytes, (DWORD)0)) return ERR_INVALID_PARAM_;
     }
     if (lpNumObjectTypes) {
-        if (!tt_probe_write_range(lpNumObjectTypes, sizeof(DWORD), &st)) return ERR_INVALID_PARAM_;
-        *lpNumObjectTypes = 0;
+        if (!tt_probe_write_range(lpNumObjectTypes, sizeof(DWORD), &st) || !tt_poke(lpNumObjectTypes, (DWORD)0)) return ERR_INVALID_PARAM_;
     }
     return ERR_SUCCESS_;
 }
@@ -2731,38 +2788,58 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
     if (!dataName || !pdwStatus || (cbOut && !outData)) {
         tt_set_last_error(ERR_RPC_NULL_PTR_); return FALSE;
     }
-    size_t dn_len = 0;
-    if (!tt_peek_len(dataName, &dn_len) ||
+    tt_wstr dname;
+    if (!read_wstr_opt(dataName, dname) ||
         (probe_status && !tt_probe_write_range(pdwStatus, sizeof(DWORD), &st))) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    bool is_port_valid = xcv_name_eq(dataName, u"PortIsValid");
-    /* PortIsValid ignores cbIn and bounds-probes inData via tt_peek_len below. */
+    auto set_status = [&](DWORD v) -> bool {
+        if (probe_status) return tt_poke(pdwStatus, v);
+        *pdwStatus = v;
+        return true;
+    };
+    bool is_port_valid = xcv_name_eq(dname.c_str(), u"PortIsValid");
+    /* PortIsValid ignores cbIn and bounds-probes inData via read_wstr_opt below. */
     if (!is_port_valid && cbIn && (!inData || !tt_probe_read_range(inData, cbIn, &st))) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     if (cbOut && !tt_probe_write_range(outData, cbOut, &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     /* Win11 localmon: "MonitorUI" is case-sensitive and ignores hXcv (NULL succeeds on XcvDataPort). */
-    if (xcv_name_eq(dataName, u"MonitorUI")) {
+    if (xcv_name_eq(dname.c_str(), u"MonitorUI")) {
         static const char16_t ui[] = u"localui.dll";
         DWORD need = sizeof(ui);
-        *pcbNeed = need;
-        if (!outData || cbOut < need) { *pdwStatus = ERR_INSUFF_BUF_; return TRUE; }
-        memcpy(outData, ui, need);
-        *pdwStatus = ERR_SUCCESS_;
+        if (!tt_poke(pcbNeed, need)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+        if (!outData || cbOut < need) {
+            if (!set_status(ERR_INSUFF_BUF_)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+            return TRUE;
+        }
+        if (!tt_poke_copy(outData, ui, need) || !set_status(ERR_SUCCESS_)) {
+            tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE;
+        }
         return TRUE;
     }
     if (!probe_status && !tt_ws_is_valid_handle(hXcv, nullptr, nullptr, nullptr)) return FALSE;
-    *pcbNeed = 0;
-    *pdwStatus = ERR_SUCCESS_;
-    if (!*dataName) { *pdwStatus = ERR_INVALID_PARAM_; return TRUE; }
-    if (xcv_name_eq(dataName, u"AddPort")) {
-        if (!inData || cbIn < 2) { *pdwStatus = ERR_INVALID_PARAM_; return TRUE; }
-        size_t maxc = cbIn / 2, len = 0;
-        const WCHAR *ws = (const WCHAR *)inData;
-        while (len < maxc && ws[len]) len++;
-        tt_wstr pname(ws, len);
-        if (pname.empty()) { *pdwStatus = ERR_INVALID_PARAM_; return TRUE; }
+    if (!tt_poke(pcbNeed, (DWORD)0) || !set_status(ERR_SUCCESS_)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+    if (dname.empty()) {
+        if (!set_status(ERR_INVALID_PARAM_)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+        return TRUE;
+    }
+    if (xcv_name_eq(dname.c_str(), u"AddPort")) {
+        if (!inData || cbIn < 2) {
+            if (!set_status(ERR_INVALID_PARAM_)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+            return TRUE;
+        }
+        size_t maxc = cbIn / 2;
+        tt_wstr raw;
+        if (!tt::try_str_reset_resize(raw, maxc)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+        if (!tt_peek_copy(&raw[0], inData, maxc * sizeof(WCHAR))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+        size_t len = 0;
+        while (len < maxc && raw[len]) len++;
+        tt_wstr pname(raw.c_str(), len);
+        if (pname.empty()) {
+            if (!set_status(ERR_INVALID_PARAM_)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+            return TRUE;
+        }
         DWORD st_out = ERR_SUCCESS_;
         {
             spooler_state &s = S();
@@ -2773,15 +2850,21 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
             if (exists) st_out = ERR_ALREADY_EXISTS_;
             else s.ports.push_back({ pname, w_of(u"Local Port"), w_of(u"Local Port"), 1, false });
         }
-        if (!tt_poke(pdwStatus, st_out)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+        if (!set_status(st_out)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
         return TRUE;
     }
-    if (xcv_name_eq(dataName, u"DeletePort")) {
-        if (!inData || cbIn < 2) { *pdwStatus = ERR_INVALID_PARAM_; return TRUE; }
-        size_t maxc = cbIn / 2, len = 0;
-        const WCHAR *ws = (const WCHAR *)inData;
-        while (len < maxc && ws[len]) len++;
-        tt_wstr pname(ws, len);
+    if (xcv_name_eq(dname.c_str(), u"DeletePort")) {
+        if (!inData || cbIn < 2) {
+            if (!set_status(ERR_INVALID_PARAM_)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+            return TRUE;
+        }
+        size_t maxc = cbIn / 2;
+        tt_wstr raw;
+        if (!tt::try_str_reset_resize(raw, maxc)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+        if (!tt_peek_copy(&raw[0], inData, maxc * sizeof(WCHAR))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+        size_t len = 0;
+        while (len < maxc && raw[len]) len++;
+        tt_wstr pname(raw.c_str(), len);
         DWORD st_out = ERR_FILE_NOT_FOUND_;
         {
             spooler_state &s = S();
@@ -2795,39 +2878,40 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
                 }
             }
         }
-        if (!tt_poke(pdwStatus, st_out)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+        if (!set_status(st_out)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
         return TRUE;
     }
-    if (xcv_name_eq(dataName, u"PortIsValid")) {
+    if (xcv_name_eq(dname.c_str(), u"PortIsValid")) {
         /* Win11 localmon ignores cbInputData for PortIsValid and reads pInputData as NUL-terminated WSTR. */
-        size_t len = 0;
-        if (!inData || !tt_peek_len((const WCHAR *)inData, &len)) {
-            *pdwStatus = ERR_FILE_NOT_FOUND_; return TRUE;
+        tt_wstr pname;
+        if (!inData || !read_wstr_opt((const WCHAR *)inData, pname) || pname.empty()) {
+            if (!set_status(ERR_FILE_NOT_FOUND_)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+            return TRUE;
         }
-        tt_wstr pname((const WCHAR *)inData, len);
-        if (pname.empty()) { *pdwStatus = ERR_FILE_NOT_FOUND_; return TRUE; }
         tt_wstr low = lower_w(pname);
         bool known = (low == w_of(u"file:") || low == w_of(u"nul:") || low == w_of(u"portprompt:") ||
                       (low.size() == 5 && low[4] == u':' && low[3] >= u'1' && low[3] <= u'9' &&
                        ((low[0] == u'l' && low[1] == u'p' && low[2] == u't') ||
                         (low[0] == u'c' && low[1] == u'o' && low[2] == u'm'))));
-        if (known) { *pdwStatus = ERR_SUCCESS_; return TRUE; }
+        if (known) {
+            if (!set_status(ERR_SUCCESS_)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+            return TRUE;
+        }
         UI("kernel32", GetFileAttributesW, DWORD (WINAPI *)(const WCHAR *));
         if (GetFileAttributesW_) {
             DWORD saved = tt_get_last_error();
             DWORD attr = GetFileAttributesW_(pname.c_str());
             tt_set_last_error(saved);
-            if (attr != 0xFFFFFFFFu) {
-                *pdwStatus = (attr & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) ? ERR_PATH_NOT_FOUND_ : ERR_SUCCESS_;
-                return TRUE;
-            }
-            *pdwStatus = ERR_FILE_NOT_FOUND_;
+            DWORD st_out = (attr != 0xFFFFFFFFu)
+                ? ((attr & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) ? ERR_PATH_NOT_FOUND_ : ERR_SUCCESS_)
+                : ERR_FILE_NOT_FOUND_;
+            if (!set_status(st_out)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
             return TRUE;
         }
-        *pdwStatus = ERR_SUCCESS_;
+        if (!set_status(ERR_SUCCESS_)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
         return TRUE;
     }
-    *pdwStatus = ERR_INVALID_PARAM_;
+    if (!set_status(ERR_INVALID_PARAM_)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_XcvDataW(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbIn, BYTE *outData, DWORD cbOut, DWORD *pcbNeed, DWORD *pdwStatus)
@@ -2886,7 +2970,9 @@ static WINAPI BOOL tt_BuildOtherNamesFromMachineName(WCHAR ***pNames, DWORD *pnN
     WCHAR comp[256] = {};
     DWORD cn = 256;
     if (!GetComputerNameW_ || !GetComputerNameW_(comp, &cn)) {
-        *pNames = nullptr; *pnNames = 0; return FALSE;
+        (void)tt_poke(pNames, (WCHAR **)nullptr);
+        (void)tt_poke(pnNames, (DWORD)0);
+        return FALSE;
     }
     /* Single contiguous block so callers release with one DllFreeSplMem(*pNames).
      * Windows returns [0]=L"", [1]=<computername>, [2]=L"127.0.0.1" (spoolss.c:168). */
@@ -2906,8 +2992,12 @@ static WINAPI BOOL tt_BuildOtherNamesFromMachineName(WCHAR ***pNames, DWORD *pnN
     arr[0] = str0;
     arr[1] = str1;
     arr[2] = str2;
-    *pNames = arr;
-    *pnNames = 3;
+    if (!tt_poke(pNames, arr) || !tt_poke(pnNames, (DWORD)3)) {
+        (void)tt_poke(pNames, (WCHAR **)nullptr);
+        tt_heap_free(block);
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
     return TRUE;
 }
 static constexpr ULONG_PTR SPL_SELF_TOKEN_SENTINEL = 0x53504C01u;
@@ -2989,9 +3079,14 @@ static WINAPI BOOL tt_SplInitializeWinSpoolDrv(void **table)
         (const char *)(uintptr_t)214,
         (const char *)(uintptr_t)215,
     };
+    void *ptrs[9] = {};
     for (int i = 0; i < 9; i++) {
-        table[i] = GetProcAddress_(hm, kNames[i]);
-        if (!table[i]) return FALSE;
+        ptrs[i] = GetProcAddress_(hm, kNames[i]);
+        if (!ptrs[i]) return FALSE;
+    }
+    if (!tt_poke_copy(table, ptrs, sizeof(ptrs))) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
     }
     return TRUE;
 }
@@ -3035,15 +3130,14 @@ WINAPI BOOL lmon_enum_ports(LPWSTR srv, DWORD lv, BYTE *buf, DWORD cb, DWORD *ne
 WINAPI BOOL lmon_open_port(LPWSTR name, HANDLE *ph)
 {
     NTSTATUS st = 0;
-    size_t nlen = 0;
     if (!name || !ph || !tt_probe_write_range(ph, sizeof(HANDLE), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    if (!tt_peek_len(name, &nlen)) {
+    tt_wstr pname;
+    if (!read_wstr_opt(name, pname)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    if (nlen == 0) return FALSE;
-    tt_wstr pname(name, nlen);
+    if (pname.empty()) return FALSE;
     bool known = false;
     {
         spooler_state &s = S();
@@ -3065,7 +3159,12 @@ WINAPI BOOL lmon_open_port(LPWSTR name, HANDLE *ph)
     h->name = std::move(pname);
     h->is_file_port = tt_ws_same_name(h->name, (const WCHAR *)u"FILE:");
     { tt::ScopedLock g(lmon_mu); h->gen = lmon_next_gen++; lmon_handles.insert(h); }
-    *ph = (HANDLE)h;
+    if (!tt_poke(ph, (HANDLE)h)) {
+        { tt::ScopedLock g(lmon_mu); lmon_handles.erase(h); }
+        delete h;
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
     return TRUE;
 }
 WINAPI BOOL lmon_open_port_ex(LPWSTR port, LPWSTR prn, HANDLE *ph, void *mon)
@@ -3089,16 +3188,14 @@ WINAPI BOOL lmon_start_doc_port(HANDLE hp, LPWSTR prn, DWORD job_id, DWORD level
     }
     struct doc_info_1w_ { const WCHAR *pDocName; const WCHAR *pOutputFile; const WCHAR *pDatatype; };
     NTSTATUS st = 0;
-    if (level != 1 || !di || !tt_probe_read_range(di, sizeof(doc_info_1w_), &st)) {
-        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
-    }
     doc_info_1w_ info = {};
-    memcpy(&info, di, sizeof(info));
-    size_t olen = 0;
-    if (!info.pOutputFile || !tt_peek_len(info.pOutputFile, &olen) || olen == 0) {
+    if (level != 1 || !di || !tt_probe_read_range(di, sizeof(doc_info_1w_), &st) || !tt_peek_copy(&info, di, sizeof(info))) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    tt_wstr out_path(info.pOutputFile, olen);
+    tt_wstr out_path;
+    if (!read_wstr_nonempty(info.pOutputFile, out_path)) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
     UI("kernel32", CreateFileW, HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     UI("kernel32", CloseHandle, BOOL (WINAPI *)(HANDLE));
     if (!CreateFileW_) { tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE; }
@@ -3161,10 +3258,10 @@ WINAPI BOOL lmon_write_port(HANDLE hp, BYTE *buf, DWORD cb, DWORD *written)
         DWORD err = ok ? 0 : tt_get_last_error();
         lmon_file_release(pf);
         if (!ok) tt_set_last_error(err);
-        if (written) *written = w;
+        if (written && !tt_poke(written, w)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
         return ok;
     }
-    if (written) *written = cb;
+    if (written && !tt_poke(written, cb)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 WINAPI BOOL lmon_read_port(HANDLE hp, BYTE *buf, DWORD cb, DWORD *read_out)
@@ -3214,7 +3311,7 @@ WINAPI BOOL lmon_get_prn_data(HANDLE hp, DWORD cid, LPWSTR vn, LPWSTR inb, DWORD
 {
     (void)hp; (void)cid; (void)vn; (void)inb; (void)cbin; (void)outb; (void)cbout;
     NTSTATUS st = 0;
-    if (ret && tt_probe_write_range(ret, sizeof(DWORD), &st)) *ret = 0;
+    if (ret && tt_probe_write_range(ret, sizeof(DWORD), &st)) (void)tt_poke(ret, (DWORD)0);
     tt_set_last_error(ERR_NOT_SUPPORTED_);
     return FALSE;
 }
@@ -3314,9 +3411,9 @@ static WINAPI BOOL tt_InitializePrintProvidor(void *pProv, DWORD cbProv, LPWSTR 
         (void *)tt_SeekPrinter, (void *)tt_DeletePrinterDriverExW, nullptr, nullptr, nullptr,
         (void *)tt_XcvDataW, (void *)tt_AddPrinterDriverExW,
     };
-    memset(pProv, 0, cbProv);
+    if (!tt_poke_zero(pProv, cbProv)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     size_t n = std::min<size_t>(cbProv, sizeof(slots));
-    memcpy(pProv, slots, n);
+    if (!tt_poke_copy(pProv, slots, n)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     return TRUE;
 }
 
@@ -3344,11 +3441,10 @@ static WINAPI HANDLE tt_OpenPrintProcessor(LPWSTR port, void *open_data)
 {
     if (!open_data) { tt_set_last_error(ERR_INVALID_PARAM_); return nullptr; }
     NTSTATUS st = 0;
-    if (!tt_probe_read_range(open_data, sizeof(print_proc_open_data_), &st)) {
+    print_proc_open_data_ od = {};
+    if (!tt_probe_read_range(open_data, sizeof(print_proc_open_data_), &st) || !tt_peek_copy(&od, open_data, sizeof od)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return nullptr;
     }
-    print_proc_open_data_ od = {};
-    memcpy(&od, open_data, sizeof od);
     tt_wstr dt = read_str_arg(od.pDatatype, true);
     tt_wstr dtl = lower_w(dt);
     if (!dtl.empty() && dtl != w_of(u"raw") && dtl != w_of(u"text") &&
@@ -3407,8 +3503,9 @@ WINAPI BOOL localui_add_port(LPCWSTR srv, HWND hwnd, LPCWSTR monitor, LPWSTR *ou
     (void)hwnd;
     if (out_name) {
         NTSTATUS st = 0;
-        if (!tt_probe_write_range(out_name, sizeof(LPWSTR), &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
-        *out_name = nullptr;
+        if (!tt_probe_write_range(out_name, sizeof(LPWSTR), &st) || !tt_poke(out_name, (LPWSTR)nullptr)) {
+            tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE;
+        }
     }
     if (!is_local_server(srv)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     tt_wstr wmon;
@@ -3459,9 +3556,8 @@ static WINAPI void *tt_InitializePrintMonitorUI(void)
 static WINAPI void tt_PrintUIEntryW(HWND hwnd, HINSTANCE hinst, LPCWSTR cmdline, DWORD nCmdShow)
 {
     (void)hinst; (void)nCmdShow;
-    size_t clen = 0;
-    if (!cmdline || !tt_peek_len(cmdline, &clen) || clen == 0) return;
-    tt_wstr cmd(cmdline, clen);
+    tt_wstr cmd;
+    if (!read_wstr_nonempty(cmdline, cmd)) return;
     /* Parse standard PrintUIEntryW flags: /y (set default), /n "name", /p (properties), /dl (delete local) */
     bool set_def = false, props = false, del_local = false;
     tt_wstr printer_name;
@@ -3542,13 +3638,15 @@ static WINAPI DWORD tt_GetPrintProcessorCapabilities(LPWSTR pValueName, DWORD dw
         dt.find(w_of(u"nt emf")) != 0 && dt.find(w_of(u"raw")) != 0)
         return ERR_INVALID_DATATYPE_;
     struct caps1_t { DWORD dwLevel, dwNupOptions, dwPageOrderFlags, dwNumberOfCopies; };
-    *pcbNeeded = sizeof(caps1_t);
+    if (!tt_poke(pcbNeeded, (DWORD)sizeof(caps1_t)))
+        return ERR_INVALID_PARAM_;
     if (!pData || nSize < sizeof(caps1_t))
         return ERR_INSUFF_BUF_;
     if (!tt_probe_write_range(pData, sizeof(caps1_t), &st))
         return ERR_INVALID_USER_BUF_;
     caps1_t c = { 1, 1, 0, 1 };
-    memcpy(pData, &c, sizeof(c));
+    if (!tt_poke_copy(pData, &c, sizeof(c)))
+        return ERR_INVALID_USER_BUF_;
     return ERR_SUCCESS_;
 }
 
@@ -3628,8 +3726,8 @@ static WINAPI BOOL spl_GetPrinterDriverExW(HANDLE h, LPWSTR env, DWORD lvl, LPBY
 {
     (void)client_major; (void)client_minor;
     NTSTATUS st = 0;
-    if (server_major && tt_probe_write_range(server_major, sizeof(DWORD), &st)) *server_major = 3;
-    if (server_minor && tt_probe_write_range(server_minor, sizeof(DWORD), &st)) *server_minor = 0;
+    if (server_major && tt_probe_write_range(server_major, sizeof(DWORD), &st)) (void)tt_poke(server_major, (DWORD)3);
+    if (server_minor && tt_probe_write_range(server_minor, sizeof(DWORD), &st)) (void)tt_poke(server_minor, (DWORD)0);
     return spl_GetPrinterDriverW(h, env, lvl, buf, cb, need);
 }
 static WINAPI BOOL spl_OpenPrinterW(LPWSTR name, HANDLE *ph, void *def)
@@ -3682,9 +3780,9 @@ static WINAPI DWORD spl_DeletePrinterKeyW(HANDLE h, LPCWSTR key_name)
     if (!handle_reg_root(h, &root)) return ERR_INVALID_HANDLE_;
     tt_wstr sub;
     if (key_name) {
-        size_t klen = 0;
-        if (!tt_peek_len(key_name, &klen)) return ERR_INVALID_PARAM_;
-        sub = lower_w(tt_wstr(key_name, klen));
+        tt_wstr wk;
+        if (!read_wstr_opt(key_name, wk)) return ERR_INVALID_PARAM_;
+        sub = lower_w(wk);
         while (!sub.empty() && sub.back() == '\\') sub.pop_back();
     }
     spooler_state &s = S();
@@ -3716,7 +3814,7 @@ static WINAPI BOOL spl_FlushPrinter(HANDLE h, void *buf, DWORD cb, LPDWORD writt
     if (cb && (!buf || !tt_probe_read_range(buf, cb, &st))) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    if (written) *written = cb;
+    if (written && !tt_poke(written, cb)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 static BOOL set_port_impl(LPWSTR name, LPWSTR port_name, DWORD lvl, LPBYTE port_info, bool probe_port_name)
@@ -3782,10 +3880,10 @@ static WINAPI BOOL spl_EnumPerMachineConnectionsW(LPCWSTR server, LPBYTE buf, DW
     (void)buf; (void)cb;
     NTSTATUS st = 0;
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!need || !ret || !tt_probe_write_range(need, sizeof(DWORD), &st) || !tt_probe_write_range(ret, sizeof(DWORD), &st)) {
+    if (!need || !ret || !tt_probe_write_range(need, sizeof(DWORD), &st) || !tt_probe_write_range(ret, sizeof(DWORD), &st) ||
+        !tt_poke(need, (DWORD)0) || !tt_poke(ret, (DWORD)0)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    *need = 0; *ret = 0;
     return TRUE;
 }
 static WINAPI void *spl_ReallocSplMem(void *old_mem, DWORD cb_old, DWORD cb_new)
@@ -3799,7 +3897,11 @@ static WINAPI void *spl_ReallocSplMem(void *old_mem, DWORD cb_old, DWORD cb_new)
     void *n = tt_DllAllocSplMem(cb_new);
     if (!n) return nullptr;
     if (old_mem) {
-        if (cp) memcpy(n, old_mem, cp);
+        if (cp && !tt_peek_copy(n, old_mem, cp)) {
+            tt_DllFreeSplMem(n);
+            tt_set_last_error(ERR_INVALID_PARAM_);
+            return nullptr;
+        }
         tt_DllFreeSplMem(old_mem);
     }
     return n;
@@ -3816,10 +3918,16 @@ static WINAPI BOOL spl_ReallocSplStr(LPWSTR *ppstr, LPCWSTR str)
             tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
         }
     }
+    LPWSTR old_str = nullptr;
+    if (!tt_peek_ptr(ppstr, (void **)&old_str)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     LPWSTR copy = str ? tt_AllocSplStr(str) : nullptr;
     if (str && !copy) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
-    if (*ppstr) tt_DllFreeSplStr(*ppstr);
-    *ppstr = copy;
+    if (!tt_poke(ppstr, copy)) {
+        if (copy) tt_DllFreeSplStr(copy);
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    if (old_str) tt_DllFreeSplStr(old_str);
     return TRUE;
 }
 static WINAPI void spl_FreeOtherNames(WCHAR **names, DWORD count)
@@ -3840,27 +3948,27 @@ static WINAPI LPBYTE spl_PackStrings(LPCWSTR *src, LPBYTE dst, const DWORD *offs
     NTSTATUS st = 0;
     if (!src || !dst || !offsets || !end || (uintptr_t)end < (uintptr_t)dst) return end;
     for (size_t i = 0; ; i++) {
-        if (!tt_probe_read_range(offsets + i, sizeof(DWORD), &st)) break;
-        DWORD off = offsets[i];
+        DWORD off = 0;
+        if (!tt_probe_read_range(offsets + i, sizeof(DWORD), &st) || !tt_peek_u32(offsets + i, &off)) break;
         if (off == 0xFFFFFFFFu) break;
         if ((uintptr_t)dst + off < (uintptr_t)dst) break;
-        if (!tt_probe_read_range(src + i, sizeof(LPCWSTR), &st)) break;
-        LPCWSTR s = src[i];
+        LPCWSTR s = nullptr;
+        if (!tt_probe_read_range(src + i, sizeof(LPCWSTR), &st) || !tt_peek_ptr(src + i, (void **)&s)) break;
         LPWSTR *slot = (LPWSTR *)(dst + off);
         if (!tt_probe_write_range(slot, sizeof(LPWSTR), &st)) break;
         if (!s) {
-            *slot = nullptr;
+            if (!tt_poke(slot, (LPWSTR)nullptr)) break;
         } else {
-            size_t slen = 0, bytes = 0;
-            if (!tt_peek_len(s, &slen) || slen == SIZE_MAX || !tt::checked_mul<size_t>(slen + 1, sizeof(WCHAR), &bytes)) break;
+            tt_wstr staged;
+            size_t bytes = 0;
+            if (!read_wstr_opt(s, staged) || staged.size() == SIZE_MAX ||
+                !tt::checked_mul<size_t>(staged.size() + 1, sizeof(WCHAR), &bytes)) break;
             if ((uintptr_t)end < bytes) break;
             LPBYTE new_end = end - bytes;
             if ((uintptr_t)new_end < (uintptr_t)dst || (uintptr_t)new_end < (uintptr_t)slot + sizeof(LPWSTR)) break;
-            if (!tt_probe_write_range(new_end, bytes, &st)) break;
+            if (!tt_probe_write_range(new_end, bytes, &st) || !tt_poke_copy(new_end, staged.c_str(), bytes)) break;
+            if (!tt_poke(slot, (LPWSTR)new_end)) break;
             end = new_end;
-            if (slen) memcpy(end, s, slen * sizeof(WCHAR));
-            ((WCHAR *)end)[slen] = 0;
-            *slot = (LPWSTR)end;
         }
     }
     return end;
@@ -3873,16 +3981,17 @@ static WINAPI BOOL spl_MarshallDownStructure(LPBYTE st_ptr, const DWORD *offsets
     uintptr_t base = (uintptr_t)st_ptr;
     if (base + cb_size < base) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     for (size_t i = 0; ; i++) {
-        if (!tt_probe_read_range(offsets + i, sizeof(DWORD), &st)) return FALSE;
-        DWORD off = offsets[i];
+        DWORD off = 0;
+        if (!tt_probe_read_range(offsets + i, sizeof(DWORD), &st) || !tt_peek_u32(offsets + i, &off)) return FALSE;
         if (off == 0xFFFFFFFFu) return TRUE;
         if (off > cb_size || cb_size - off < sizeof(uintptr_t)) {
             tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
         }
         uintptr_t *slot = (uintptr_t *)(st_ptr + off);
-        if (!tt_probe_write_range(slot, sizeof(uintptr_t), &st)) return FALSE;
-        uintptr_t v = *slot;
-        if (v > base && v - base < cb_size) *slot = v - base;
+        void *vp = nullptr;
+        if (!tt_probe_write_range(slot, sizeof(uintptr_t), &st) || !tt_peek_ptr(slot, &vp)) return FALSE;
+        uintptr_t v = (uintptr_t)vp;
+        if (v > base && v - base < cb_size && !tt_poke(slot, (uintptr_t)(v - base))) return FALSE;
     }
 }
 static WINAPI BOOL spl_MarshallUpStructure(DWORD cb_size, LPBYTE st_ptr, const DWORD *offsets, DWORD struct_size, DWORD flag)
@@ -3893,41 +4002,45 @@ static WINAPI BOOL spl_MarshallUpStructure(DWORD cb_size, LPBYTE st_ptr, const D
     uintptr_t base = (uintptr_t)st_ptr;
     if (base + cb_size < base) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     for (size_t i = 0; ; i++) {
-        if (!tt_probe_read_range(offsets + i, sizeof(DWORD), &st)) return FALSE;
-        DWORD off = offsets[i];
+        DWORD off = 0;
+        if (!tt_probe_read_range(offsets + i, sizeof(DWORD), &st) || !tt_peek_u32(offsets + i, &off)) return FALSE;
         if (off == 0xFFFFFFFFu) return TRUE;
         if (off > cb_size || cb_size - off < sizeof(uintptr_t)) {
             tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
         }
         uintptr_t *slot = (uintptr_t *)(st_ptr + off);
-        if (!tt_probe_write_range(slot, sizeof(uintptr_t), &st)) return FALSE;
-        if (*slot && *slot < cb_size) *slot += base;
+        void *vp = nullptr;
+        if (!tt_probe_write_range(slot, sizeof(uintptr_t), &st) || !tt_peek_ptr(slot, &vp)) return FALSE;
+        uintptr_t v = (uintptr_t)vp;
+        if (v && v < cb_size && !tt_poke(slot, (uintptr_t)(v + base))) return FALSE;
     }
 }
 static WINAPI DWORD spl_FormatPrinterForRegistryKey(LPCWSTR src, LPWSTR dst, DWORD cch)
 {
     NTSTATUS st = 0;
-    size_t len = 0, dst_bytes = 0;
-    if (!src || !dst || !cch || !tt_peek_len(src, &len) ||
+    size_t dst_bytes = 0;
+    tt_wstr staged;
+    if (!src || !dst || !cch || !read_wstr_opt(src, staged) ||
         !tt::checked_mul<size_t>(cch, sizeof(WCHAR), &dst_bytes) ||
         !tt_probe_write_range(dst, dst_bytes, &st))
         return ERR_INVALID_PARAM_;
-    if (len >= cch) return ERR_INSUFF_BUF_;
-    for (size_t i = 0; i < len; i++) dst[i] = (src[i] == '\\') ? (WCHAR)',' : src[i];
-    dst[len] = 0;
+    if (staged.size() >= cch) return ERR_INSUFF_BUF_;
+    for (WCHAR &ch : staged) if (ch == '\\') ch = (WCHAR)',';
+    if (!tt_poke_copy(dst, staged.c_str(), (staged.size() + 1) * sizeof(WCHAR))) return ERR_INVALID_USER_BUF_;
     return ERR_SUCCESS_;
 }
 static WINAPI DWORD spl_FormatRegistryKeyForPrinter(LPCWSTR src, LPWSTR dst, DWORD cch)
 {
     NTSTATUS st = 0;
-    size_t len = 0, dst_bytes = 0;
-    if (!src || !dst || !cch || !tt_peek_len(src, &len) ||
+    size_t dst_bytes = 0;
+    tt_wstr staged;
+    if (!src || !dst || !cch || !read_wstr_opt(src, staged) ||
         !tt::checked_mul<size_t>(cch, sizeof(WCHAR), &dst_bytes) ||
         !tt_probe_write_range(dst, dst_bytes, &st))
         return ERR_INVALID_PARAM_;
-    if (len >= cch) return ERR_INSUFF_BUF_;
-    for (size_t i = 0; i < len; i++) dst[i] = (src[i] == ',') ? (WCHAR)'\\' : src[i];
-    dst[len] = 0;
+    if (staged.size() >= cch) return ERR_INSUFF_BUF_;
+    for (WCHAR &ch : staged) if (ch == ',') ch = (WCHAR)'\\';
+    if (!tt_poke_copy(dst, staged.c_str(), (staged.size() + 1) * sizeof(WCHAR))) return ERR_INVALID_USER_BUF_;
     return ERR_SUCCESS_;
 }
 static WINAPI void *spl_RouterAllocPrinterNotifyInfo(DWORD count)
@@ -3963,8 +4076,10 @@ static WINAPI BOOL spl_AppendPrinterNotifyInfoData(void *pInfo, const void *pDat
 {
     (void)flags;
     NTSTATUS st = 0;
+    printer_notify_info_data_ tmp = {};
     if (!pInfo || !pData || !tt_probe_write_range(pInfo, sizeof(printer_notify_info_), &st) ||
-        !tt_probe_read_range(pData, sizeof(printer_notify_info_data_), &st)) {
+        !tt_probe_read_range(pData, sizeof(printer_notify_info_data_), &st) ||
+        !tt_peek_copy(&tmp, pData, sizeof(tmp))) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     DWORD cap = 0;
@@ -3979,18 +4094,23 @@ static WINAPI BOOL spl_AppendPrinterNotifyInfoData(void *pInfo, const void *pDat
         cap = it->second;
     }
     printer_notify_info_ *info = (printer_notify_info_ *)pInfo;
-    if (info->Count >= cap) {
+    DWORD cur_cnt = 0;
+    if (!tt_peek_u32(&info->Count, &cur_cnt)) {
+        tt_set_last_error(ERR_INVALID_USER_BUF_);
+        return FALSE;
+    }
+    if (cur_cnt >= cap) {
         tt_set_last_error(ERR_INSUFF_BUF_);
         return FALSE;
     }
     size_t off = 0;
-    if (!tt::checked_mul<size_t>(info->Count, sizeof(printer_notify_info_data_), &off) ||
-        !tt_probe_write_range((BYTE *)&info->aData[0] + off, sizeof(printer_notify_info_data_), &st)) {
+    if (!tt::checked_mul<size_t>(cur_cnt, sizeof(printer_notify_info_data_), &off) ||
+        !tt_probe_write_range((BYTE *)&info->aData[0] + off, sizeof(printer_notify_info_data_), &st) ||
+        !tt_poke_copy((BYTE *)&info->aData[0] + off, &tmp, sizeof(tmp)) ||
+        !tt_poke(&info->Count, cur_cnt + 1)) {
         tt_set_last_error(ERR_INVALID_USER_BUF_);
         return FALSE;
     }
-    memcpy((BYTE *)&info->aData[0] + off, pData, sizeof(printer_notify_info_data_));
-    info->Count++;
     return TRUE;
 }
 static WINAPI BOOL spl_IsNamedPipeRpcCall(void) { return FALSE; }
@@ -4000,12 +4120,12 @@ static WINAPI BOOL spl_UnloadDriver(HANDLE h) { return spl_refcnt_unload_driver(
 static WINAPI BOOL spl_UnloadDriverFile(HANDLE h) { return spl_refcnt_unload_driver((HMODULE)h, FALSE); }
 static WINAPI BOOL spl_SplDriverUnloadComplete(LPCWSTR driver_file)
 {
-    size_t len = 0;
-    if (!driver_file || !tt_peek_len(driver_file, &len) || len == 0) {
+    tt_wstr df;
+    if (!read_wstr_nonempty(driver_file, df)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    tt_wstr key = lower_w(tt_wstr(driver_file, len));
+    tt_wstr key = lower_w(df);
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
@@ -4084,12 +4204,11 @@ static WINAPI BOOL spl_CallDrvDevModeConversion(LPCWSTR driver, LPCWSTR printer,
     (void)driver; (void)req_ver; (void)flags;
     NTSTATUS st = 0;
     if (!out_dm || !out_sz || !tt_probe_write_range(out_dm, sizeof(void *), &st) ||
-        !tt_probe_write_range(out_sz, sizeof(DWORD), &st)) {
+        !tt_probe_write_range(out_sz, sizeof(DWORD), &st) ||
+        !tt_poke(out_dm, (void *)nullptr) || !tt_poke(out_sz, (DWORD)0)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *out_dm = nullptr;
-    *out_sz = 0;
     tt_wstr prn = read_str_arg(printer, true);
     tt_devmodew dm = {};
     if (!prn.empty() && tt_ext_default_devmode(prn, &dm)) {
@@ -4102,16 +4221,16 @@ static WINAPI BOOL spl_CallDrvDevModeConversion(LPCWSTR driver, LPCWSTR printer,
     if (in_dm) {
         bool is_wide = false;
         WORD spec_w = 0, size_w = 0, spec_a = 0, size_a = 0;
-        if (tt_probe_read_range(in_dm, offsetof(tt_devmodew, dmFields) + 4, &st)) {
-            memcpy(&spec_w, (const uint8_t *)in_dm + offsetof(tt_devmodew, dmSpecVersion), 2);
-            memcpy(&size_w, (const uint8_t *)in_dm + offsetof(tt_devmodew, dmSize), 2);
+        if (tt_probe_read_range(in_dm, offsetof(tt_devmodew, dmFields) + 4, &st) &&
+            tt_peek_u16((const uint8_t *)in_dm + offsetof(tt_devmodew, dmSpecVersion), &spec_w) &&
+            tt_peek_u16((const uint8_t *)in_dm + offsetof(tt_devmodew, dmSize), &size_w)) {
             if ((spec_w == 0x0401 || spec_w == 0x0400 || spec_w == 0x0320) && size_w >= 124 && size_w <= sizeof(tt_devmodew))
                 is_wide = true;
         }
         if (!is_wide && tt_probe_read_range(in_dm, offsetof(tt_devmodea, dmFields) + 4, &st)) {
-            memcpy(&spec_a, (const uint8_t *)in_dm + offsetof(tt_devmodea, dmSpecVersion), 2);
-            memcpy(&size_a, (const uint8_t *)in_dm + offsetof(tt_devmodea, dmSize), 2);
-            if (!(spec_a == 0x0401 || spec_a == 0x0400 || spec_a == 0x0320) || size_a < 40) {
+            if (!tt_peek_u16((const uint8_t *)in_dm + offsetof(tt_devmodea, dmSpecVersion), &spec_a) ||
+                !tt_peek_u16((const uint8_t *)in_dm + offsetof(tt_devmodea, dmSize), &size_a) ||
+                !(spec_a == 0x0401 || spec_a == 0x0400 || spec_a == 0x0320) || size_a < 40) {
                 tt_set_last_error(ERR_INVALID_PARAM_);
                 return FALSE;
             }
@@ -4144,8 +4263,12 @@ static WINAPI BOOL spl_CallDrvDevModeConversion(LPCWSTR driver, LPCWSTR printer,
     void *mem = tt_DllAllocSplMem(sizeof(tt_devmodew));
     if (!mem) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
     memcpy(mem, &dm, sizeof(tt_devmodew));
-    *out_dm = mem;
-    *out_sz = sizeof(tt_devmodew);
+    if (!tt_poke(out_dm, mem) || !tt_poke(out_sz, (DWORD)sizeof(tt_devmodew))) {
+        (void)tt_poke(out_dm, (void *)nullptr);
+        tt_DllFreeSplMem(mem);
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
     tt_set_last_error(ERR_SUCCESS_);
     return TRUE;
 }
@@ -4165,13 +4288,8 @@ static WINAPI DWORD spl_CallRouterFindFirstPrinterChangeNotification(HANDLE h, D
     }
     if (opts_ptr) {
         NTSTATUS st = 0;
-        if (!tt_probe_read_range(opts_ptr, sizeof(DWORD) * 3, &st)) {
-            tt_set_last_error(ERR_INVALID_PARAM_);
-            return ERR_INVALID_PARAM_;
-        }
         DWORD ver = 0;
-        memcpy(&ver, opts_ptr, sizeof(ver));
-        if (ver != 2) {
+        if (!tt_probe_read_range(opts_ptr, sizeof(DWORD) * 3, &st) || !tt_peek_u32(opts_ptr, &ver) || ver != 2) {
             tt_set_last_error(ERR_INVALID_PARAM_);
             return ERR_INVALID_PARAM_;
         }
@@ -4209,8 +4327,7 @@ static WINAPI BOOL spl_ClusterSplOpen(LPCWSTR srv, LPCWSTR res, HANDLE *ph, LPCW
 {
     (void)srv; (void)res; (void)name; (void)addr;
     NTSTATUS st = 0;
-    if (!ph || !tt_probe_write_range(ph, sizeof(HANDLE), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    *ph = nullptr;
+    if (!ph || !tt_probe_write_range(ph, sizeof(HANDLE), &st) || !tt_poke(ph, (HANDLE)nullptr)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
 }
 static WINAPI HANDLE spl_CreatePrinterIC(HANDLE h, void *dm)
@@ -4271,7 +4388,7 @@ static WINAPI BOOL spl_GetJobAttributes(LPWSTR prn, void *dm, void *attr)
         if (parsed.dmFields & 0x00002000u /* DM_YRESOLUTION */)
             info.dmYResolution = parsed.dmYResolution;
     }
-    memcpy(attr, &info, sizeof(info));
+    if (!tt_poke_copy(attr, &info, sizeof(info))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt_set_last_error(ERR_SUCCESS_);
     return TRUE;
 }
@@ -4279,8 +4396,10 @@ static WINAPI BOOL spl_GetNetworkId(HKEY key, LPWSTR out_id)
 {
     (void)key;
     NTSTATUS st = 0;
-    if (!out_id || !tt_probe_write_range(out_id, sizeof(WCHAR), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    *out_id = 0;
+    WCHAR nul = 0;
+    if (!out_id || !tt_probe_write_range(out_id, sizeof(WCHAR), &st) || !tt_poke_copy(out_id, &nul, sizeof(WCHAR))) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL spl_PartialReplyPrinterChangeNotification(HANDLE h, void *info)
@@ -4308,15 +4427,14 @@ static WINAPI BOOL spl_ReplyOpenPrinter(LPWSTR name, HANDLE *ph, DWORD type, DWO
 {
     (void)name; (void)type; (void)cb_buf; (void)buf;
     NTSTATUS st = 0;
-    if (!ph || !tt_probe_write_range(ph, sizeof(HANDLE), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    *ph = nullptr;
+    if (!ph || !tt_probe_write_range(ph, sizeof(HANDLE), &st) || !tt_poke(ph, (HANDLE)nullptr)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
 }
 static WINAPI BOOL spl_ReplyPrinterChangeNotification(HANDLE h, DWORD flags, LPDWORD res, void *info)
 {
     (void)flags; (void)info;
     NTSTATUS st = 0;
-    if (res && tt_probe_write_range(res, sizeof(DWORD), &st)) *res = 0;
+    if (res && tt_probe_write_range(res, sizeof(DWORD), &st)) (void)tt_poke(res, (DWORD)0);
     return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
 }
 static WINAPI BOOL spl_RouterFindFirstPrinterChangeNotification(HANDLE h, DWORD flags, DWORD opts, HANDLE notify, void *opts_ptr, void *pv)
@@ -4328,15 +4446,15 @@ static WINAPI BOOL spl_RouterFindNextPrinterChangeNotification(HANDLE h, DWORD f
 {
     (void)flags; (void)opts_ptr;
     NTSTATUS st = 0;
-    if (change && tt_probe_write_range(change, sizeof(DWORD), &st)) *change = 0;
-    if (info && tt_probe_write_range(info, sizeof(void *), &st)) *info = nullptr;
+    if (change && tt_probe_write_range(change, sizeof(DWORD), &st)) (void)tt_poke(change, (DWORD)0);
+    if (info && tt_probe_write_range(info, sizeof(void *), &st)) (void)tt_poke(info, (void *)nullptr);
     return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
 }
 static WINAPI BOOL spl_RouterRefreshPrinterChangeNotification(HANDLE h, DWORD color, void *opts_ptr, void **info)
 {
     (void)color; (void)opts_ptr;
     NTSTATUS st = 0;
-    if (info && tt_probe_write_range(info, sizeof(void *), &st)) *info = nullptr;
+    if (info && tt_probe_write_range(info, sizeof(void *), &st)) (void)tt_poke(info, (void *)nullptr);
     return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
 }
 static WINAPI BOOL spl_RouterReplyPrinter(HANDLE h, DWORD notify, DWORD cb_buf, LPBYTE buf, DWORD color, DWORD flags)
@@ -4360,7 +4478,7 @@ static WINAPI BOOL spl_SplGetSpoolFileInfo(HANDLE hp, HANDLE hproc, DWORD lvl, L
 {
     (void)hproc; (void)lvl; (void)info; (void)cb_info;
     NTSTATUS st = 0;
-    if (need && tt_probe_write_range(need, sizeof(DWORD), &st)) *need = 0;
+    if (need && tt_probe_write_range(need, sizeof(DWORD), &st)) (void)tt_poke(need, (DWORD)0);
     tt_set_last_error(hp ? ERR_NOT_SUPPORTED_ : ERR_INVALID_HANDLE_);
     return FALSE;
 }
@@ -4387,8 +4505,7 @@ static WINAPI BOOL spl_SplReadPrinter(HANDLE h, LPBYTE *buf, DWORD cb)
     (void)cb;
     NTSTATUS st = 0;
     if (!h) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
-    if (!buf || !tt_probe_write_range(buf, sizeof(LPBYTE), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    *buf = nullptr;
+    if (!buf || !tt_probe_write_range(buf, sizeof(LPBYTE), &st) || !tt_poke(buf, (LPBYTE)nullptr)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
 }
 static WINAPI HANDLE spl_SplRegisterForDeviceEvents(HANDLE h, void *guid, void *cb)
@@ -4409,7 +4526,7 @@ static WINAPI BOOL spl_SpoolerFindFirstPrinterChangeNotification(HANDLE h, DWORD
 {
     (void)flags; (void)opts; (void)notify; (void)opts_ptr; (void)pv; (void)cond;
     NTSTATUS st = 0;
-    if (color && tt_probe_write_range(color, sizeof(DWORD), &st)) *color = 0;
+    if (color && tt_probe_write_range(color, sizeof(DWORD), &st)) (void)tt_poke(color, (DWORD)0);
     return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
 }
 static WINAPI BOOL spl_SpoolerFindNextPrinterChangeNotification(HANDLE h, LPDWORD change, void *opts_ptr, void **info)
@@ -4420,11 +4537,18 @@ static WINAPI BOOL spl_UpdateBufferSize(HANDLE h, DWORD type, LPBYTE *buf, DWORD
 {
     (void)h; (void)type;
     NTSTATUS st = 0;
-    if (!buf || !tt_probe_write_range(buf, sizeof(LPBYTE), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    void *nb = spl_ReallocSplMem(*buf, cb_old, cb_new);
+    LPBYTE cur_buf = nullptr;
+    if (!buf || !tt_probe_write_range(buf, sizeof(LPBYTE), &st) || !tt_peek_ptr(buf, (void **)&cur_buf)) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    void *nb = spl_ReallocSplMem(cur_buf, cb_old, cb_new);
     if (!nb) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
-    *buf = (LPBYTE)nb;
-    if (cb_out && tt_probe_write_range(cb_out, sizeof(DWORD), &st)) *cb_out = cb_new;
+    if (!tt_poke(buf, (LPBYTE)nb)) {
+        tt_DllFreeSplMem(nb);
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    if (cb_out && tt_probe_write_range(cb_out, sizeof(DWORD), &st)) (void)tt_poke(cb_out, cb_new);
     return TRUE;
 }
 static WINAPI DWORD spl_UpdatePrinterRegAll(HANDLE h, LPCWSTR key, LPCWSTR val, BOOL b)
@@ -4435,26 +4559,21 @@ static WINAPI DWORD spl_UpdatePrinterRegAll(HANDLE h, LPCWSTR key, LPCWSTR val, 
 static WINAPI DWORD spl_UpdatePrinterRegUser(HKEY root, LPCWSTR subkey, LPCWSTR prn, LPCWSTR val, DWORD flags)
 {
     if (!root) return ERR_INVALID_HANDLE_;
-    size_t plen = 0;
-    if (!prn || !tt_peek_len(prn, &plen) || plen == 0)
+    tt_wstr pname;
+    if (!read_wstr_nonempty(prn, pname))
         return ERR_INVALID_PARAM_;
     tt_wstr sk;
     if (subkey) {
-        size_t slen = 0;
-        if (!tt_peek_len(subkey, &slen)) return ERR_INVALID_PARAM_;
-        sk.assign(subkey, slen);
+        if (!read_wstr_opt(subkey, sk)) return ERR_INVALID_PARAM_;
     } else {
         sk = w_of(u"User");
     }
     tt_wstr vn;
     if (val) {
-        size_t vlen = 0;
-        if (!tt_peek_len(val, &vlen)) return ERR_INVALID_PARAM_;
-        vn.assign(val, vlen);
+        if (!read_wstr_opt(val, vn)) return ERR_INVALID_PARAM_;
     } else {
         vn = w_of(u"Flags");
     }
-    tt_wstr pname(prn, plen);
     reg_value rv;
     rv.type = 4 /* REG_DWORD */;
     if (!rv.set_bytes(&flags, sizeof(DWORD))) return ERR_NOT_ENOUGH_MEM_;
@@ -4471,18 +4590,17 @@ static WINAPI DWORD spl_UpdatePrinterRegUser(HKEY root, LPCWSTR subkey, LPCWSTR 
 static WINAPI BOOL spl_bGetDevModePerUser(HKEY root, LPCWSTR prn, void **dm)
 {
     NTSTATUS st = 0;
-    if (!dm || !tt_probe_write_range(dm, sizeof(void *), &st)) {
+    if (!dm || !tt_probe_write_range(dm, sizeof(void *), &st) || !tt_poke(dm, (void *)nullptr)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    *dm = nullptr;
     if (!root) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
-    size_t plen = 0;
-    if (!prn || !tt_peek_len(prn, &plen) || plen == 0) {
+    tt_wstr pname;
+    if (!read_wstr_nonempty(prn, pname)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    tt_wstr key = lower_w(tt_wstr(prn, plen));
+    tt_wstr key = lower_w(pname);
     tt_devmodew copy = {};
     bool found = false;
     {
@@ -4495,18 +4613,21 @@ static WINAPI BOOL spl_bGetDevModePerUser(HKEY root, LPCWSTR prn, void **dm)
     void *out = tt_DllAllocSplMem(sizeof(tt_devmodew));
     if (!out) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
     memcpy(out, &copy, sizeof(copy));
-    *dm = out;
+    if (!tt_poke(dm, out)) {
+        tt_DllFreeSplMem(out);
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL spl_bSetDevModePerUser(HKEY root, LPCWSTR prn, void *dm)
 {
     if (!root) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
-    size_t plen = 0;
-    if (!prn || !tt_peek_len(prn, &plen) || plen == 0) {
+    tt_wstr pname;
+    if (!read_wstr_nonempty(prn, pname)) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    tt_wstr pname(prn, plen);
     tt_wstr key = lower_w(pname);
     if (!dm) {
         spooler_state &s = S();
@@ -4701,8 +4822,9 @@ static WINAPI BOOL lspl_SplGetPrinterExtra(HANDLE h, void **extra)
 {
     NTSTATUS st = 0;
     if (!h) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
-    if (!extra || !tt_probe_write_range(extra, sizeof(void *), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    *extra = nullptr;
+    if (!extra || !tt_probe_write_range(extra, sizeof(void *), &st) || !tt_poke(extra, (void *)nullptr)) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL lspl_SplSetPrinterExtra(HANDLE h, void *extra)
@@ -4756,14 +4878,14 @@ static WINAPI BOOL lspl_SplCopyNumberOfFiles(DWORD cnt, LPCWSTR *files, LPCWSTR 
     if (sdir.back() != '\\' && sdir.back() != '/') sdir.push_back('\\');
     if (ddir.back() != '\\' && ddir.back() != '/') ddir.push_back('\\');
     for (DWORD i = 0; i < cnt; i++) {
-        size_t flen = 0;
-        LPCWSTR fname = files[i];
-        if (!fname || !tt_peek_len(fname, &flen) || flen == 0) {
+        LPCWSTR fname = nullptr;
+        tt_wstr wfname;
+        if (!tt_peek_ptr(files + i, (void **)&fname) || !read_wstr_nonempty(fname, wfname)) {
             tt_set_last_error(ERR_INVALID_PARAM_);
             return FALSE;
         }
-        tt_wstr sp = sdir + tt_wstr(fname, flen);
-        tt_wstr dp = ddir + tt_wstr(fname, flen);
+        tt_wstr sp = sdir + wfname;
+        tt_wstr dp = ddir + wfname;
         if (!tt_copy_file_over(sp.c_str(), dp.c_str(), FALSE)) return FALSE;
     }
     return TRUE;
@@ -4771,12 +4893,11 @@ static WINAPI BOOL lspl_SplCopyNumberOfFiles(DWORD cnt, LPCWSTR *files, LPCWSTR 
 static WINAPI BOOL lspl_SplDriverEvent(LPWSTR name, int ev, DWORD flags, LPARAM lp)
 {
     (void)flags; (void)lp;
-    size_t nlen = 0;
-    if (!name || !tt_peek_len(name, &nlen) || nlen == 0 || ev <= 0) {
+    tt_wstr pname;
+    if (!read_wstr_nonempty(name, pname) || ev <= 0) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    tt_wstr pname(name, nlen);
     DWORD chg = 0x00000002u /* PRINTER_CHANGE_SET_PRINTER */;
     if (ev == 1 || ev == 3) chg = 0x00000001u /* PRINTER_CHANGE_ADD_PRINTER */;
     else if (ev == 2 || ev == 4) chg = 0x00000004u /* PRINTER_CHANGE_DELETE_PRINTER */;
@@ -4807,23 +4928,22 @@ static WINAPI void lspl_PrintProcLogEvent(DWORD type, DWORD id, LPCWSTR s1, LPCW
 static WINAPI BOOL pui_ConstructPrinterFriendlyName(LPCWSTR prn_name, LPWSTR buf, LPDWORD pcch)
 {
     NTSTATUS st = 0;
-    size_t slen = 0;
-    if (!prn_name || !tt_peek_len(prn_name, &slen) ||
-        !pcch || !tt_probe_write_range(pcch, sizeof(DWORD), &st)) {
+    tt_wstr staged;
+    DWORD cap = 0;
+    if (!prn_name || !read_wstr_opt(prn_name, staged) ||
+        !pcch || !tt_probe_write_range(pcch, sizeof(DWORD), &st) || !tt_peek_u32(pcch, &cap)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    if (slen >= (size_t)UINT32_MAX) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
-    size_t len = slen + 1;
-    DWORD cap = *pcch;
-    *pcch = (DWORD)len;
+    if (staged.size() >= (size_t)UINT32_MAX) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+    size_t len = staged.size() + 1;
+    if (!tt_poke(pcch, (DWORD)len)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (!buf || cap < len) { tt_set_last_error(ERR_INSUFF_BUF_); return FALSE; }
     size_t bytes = 0;
     if (!tt::checked_mul<size_t>(len, sizeof(WCHAR), &bytes) ||
-        !tt_probe_write_range(buf, bytes, &st)) {
+        !tt_probe_write_range(buf, bytes, &st) ||
+        !tt_poke_copy(buf, staged.c_str(), bytes)) {
         tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE;
     }
-    if (slen) memcpy(buf, prn_name, slen * sizeof(WCHAR));
-    buf[slen] = 0;
     return TRUE;
 }
 static WINAPI BOOL pui_ConnectToPrinterPropertyPage(HWND hwnd, DWORD flags)
@@ -4864,7 +4984,8 @@ static WINAPI BOOL pui_PrinterPropPageProvider(void *info, void *add_fn, LPARAM 
     (void)lp;
     struct sp_psp_req_ { DWORD cbSize; DWORD PageRequested; HANDLE DeviceInfoSet; void *DeviceInfoData; };
     NTSTATUS st = 0;
-    if (!info || !tt_probe_read_range(info, sizeof(sp_psp_req_), &st)) {
+    sp_psp_req_ req = {};
+    if (!info || !tt_probe_read_range(info, sizeof(sp_psp_req_), &st) || !tt_peek_copy(&req, info, sizeof(req))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -4872,8 +4993,6 @@ static WINAPI BOOL pui_PrinterPropPageProvider(void *info, void *add_fn, LPARAM 
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    sp_psp_req_ req = {};
-    memcpy(&req, info, sizeof(req));
     if (req.cbSize < sizeof(sp_psp_req_) || req.PageRequested != 1 /* SPPSR_ENUM_ADV_DEVICE_PROPERTIES */) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
@@ -4885,7 +5004,7 @@ static WINAPI HRESULT pui_RegisterPrintNotify(LPCWSTR prn, void *guid, void *cb,
 {
     (void)prn; (void)guid; (void)cb; (void)filter; (void)opts;
     NTSTATUS st = 0;
-    if (ph && tt_probe_write_range(ph, sizeof(HANDLE), &st)) *ph = nullptr;
+    if (ph && tt_probe_write_range(ph, sizeof(HANDLE), &st)) (void)tt_poke(ph, (HANDLE)nullptr);
     return SPL_E_NOTIMPL_;
 }
 static WINAPI HRESULT pui_UnregisterPrintNotify(HANDLE h) { return h ? SPL_S_OK_ : (HRESULT)0x80070057u; }
@@ -4901,15 +5020,15 @@ static WINAPI INT pui_ShowErrorMessageHR(HINSTANCE hinst, HWND hwnd, LPCWSTR tit
             return 0;
         }
     }
-    size_t tlen = 0, mlen = 0;
-    if ((title && !tt_peek_len(title, &tlen)) ||
-        (msg && !tt_peek_len(msg, &mlen))) {
+    tt_wstr wt, wm;
+    if ((title && !read_wstr_opt(title, wt)) ||
+        (msg && !read_wstr_opt(msg, wm))) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return 0;
     }
     if (__builtin_expect(tt_debug, 0)) {
-        std::string at = title ? tt_ws_to_acp(tt_wstr(title, tlen)) : std::string();
-        std::string am = msg ? tt_ws_to_acp(tt_wstr(msg, mlen)) : std::string();
+        std::string at = title ? tt_ws_to_acp(wt) : std::string();
+        std::string am = msg ? tt_ws_to_acp(wm) : std::string();
         TT_TRACE("printui: ShowErrorMessageHR hr=0x%08x title='%s' msg='%s'\n", (unsigned)hr, at.c_str(), am.c_str());
     }
     return (INT)ws_default_msgbox_result(type);
@@ -4943,7 +5062,7 @@ static WINAPI BOOL pui_bFolderRefresh(HANDLE hfolder, BOOL *updated)
 {
     (void)hfolder;
     NTSTATUS st = 0;
-    if (updated && tt_probe_write_range(updated, sizeof(BOOL), &st)) *updated = FALSE;
+    if (updated && tt_probe_write_range(updated, sizeof(BOOL), &st)) (void)tt_poke(updated, (BOOL)FALSE);
     return TRUE;
 }
 static WINAPI BOOL pui_bPrinterSetup(HWND hwnd, UINT action, UINT cch, LPWSTR name, UINT *out_cch, LPCWSTR server)
@@ -4986,7 +5105,11 @@ static WINAPI BOOL pui_bPrinterSetup(HWND hwnd, UINT action, UINT cch, LPWSTR na
             tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
             return FALSE;
         }
-        memcpy(name_g, name, nlen * sizeof(WCHAR));
+        if (!tt_peek_copy(name_g, name, nlen * sizeof(WCHAR))) {
+            tt_heap_free(name_g);
+            tt_set_last_error(ERR_INVALID_PARAM_);
+            return FALSE;
+        }
         name_g[nlen] = 0;
         *hp_sc.get() = nullptr;
         BOOL opened = spl_OpenPrinterW(name_g, hp_sc.get(), nullptr);
@@ -4998,10 +5121,10 @@ static WINAPI BOOL pui_bPrinterSetup(HWND hwnd, UINT action, UINT cch, LPWSTR na
         DWORD e = tt_get_last_error();
         spl_ClosePrinter(hp);
         if (!ok) tt_set_last_error(e);
-        else if (out_cch) *out_cch = 0;
+        else if (out_cch && !tt_poke(out_cch, (UINT)0)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
         return ok;
     }
-    if (out_cch) *out_cch = 0;
+    if (out_cch) (void)tt_poke(out_cch, (UINT)0);
     tt_set_last_error(ERR_CANCELLED_);
     return FALSE;
 }
@@ -5038,11 +5161,18 @@ static WINAPI LONG tt_AdvancedSetupDialog(HWND hwnd, HANDLE hinst, void *dm_in, 
         tt_set_last_error(ERR_INVALID_PARAM_); return -1;
     }
     if (dm_in && dm_out) {
-        WORD sz = ((const tt_devmodea *)dm_in)->dmSize;
+        WORD sz = 0;
+        if (!tt_peek_u16((const uint8_t *)dm_in + offsetof(tt_devmodea, dmSize), &sz)) {
+            tt_set_last_error(ERR_INVALID_PARAM_); return -1;
+        }
         if (sz > sizeof(tt_devmodea)) sz = sizeof(tt_devmodea);
         if (sz >= offsetof(tt_devmodea, dmFields) + 4 &&
-            tt_probe_read_range(dm_in, sz, &st) && tt_probe_write_range(dm_out, sz, &st))
-            memcpy(dm_out, dm_in, sz);
+            tt_probe_read_range(dm_in, sz, &st) && tt_probe_write_range(dm_out, sz, &st)) {
+            tt_devmodea tmp = {};
+            if (!tt_peek_copy(&tmp, dm_in, sz) || !tt_poke_copy(dm_out, &tmp, sz)) {
+                tt_set_last_error(ERR_INVALID_PARAM_); return -1;
+            }
+        }
     }
     return 1 /* IDOK */;
 }
@@ -5115,7 +5245,7 @@ static WINAPI BOOL tt_ConvertAnsiDevModeToUnicodeDevmode(const void *ansi_dm, vo
     }
     tt_devmodew out = {};
     if (!read_devmode_safe(ansi_dm, false, &out)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    memcpy(uni_dm, &out, sizeof(out));
+    if (!tt_poke_copy(uni_dm, &out, sizeof(out))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 
@@ -5140,7 +5270,7 @@ static WINAPI BOOL tt_ConvertUnicodeDevModeToAnsiDevmode(const void *uni_dm, voi
     if (!read_devmode_safe(uni_dm, true, &w)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt_devmodea a = {};
     tt_devmode_w_to_a(&w, &a);
-    memcpy(ansi_dm, &a, sizeof(a));
+    if (!tt_poke_copy(ansi_dm, &a, sizeof(a))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     return TRUE;
 }
 
@@ -5148,8 +5278,8 @@ static WINAPI LONG tt_CorePrinterDriverInstalledW(LPCWSTR srv, LPCWSTR env, ws_g
 {
     (void)drv_guid; (void)drv_date; (void)drv_ver;
     NTSTATUS st = 0;
-    if (!installed || !tt_probe_write_range(installed, sizeof(BOOL), &st)) return (LONG)0x80070057; /* E_INVALIDARG */
-    *installed = FALSE;
+    if (!installed || !tt_probe_write_range(installed, sizeof(BOOL), &st) || !tt_poke(installed, (BOOL)FALSE))
+        return (LONG)0x80070057; /* E_INVALIDARG */
     if (!is_local_server(srv)) return (LONG)(0x80070000u | ERR_INVALID_PRN_NAME_);
     if (!tt_ws_validate_env(env, false)) return (LONG)(0x80070000u | ERR_INVALID_ENV_);
     return 0 /* S_OK */;
@@ -5222,16 +5352,19 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        auto probe_out_ptr = [](void **p) -> bool {
+            return p && tt_mem_writable(p, sizeof(*p)) && tt_probe_out_ptr_ms(p);
+        };
+        if (!probe_out_ptr(out))
+            return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         GUID g{};
-        memcpy(&g, piid, sizeof(g));
+        if (!piid || !tt_probe_read_guid_ms(piid, &g)) return E_INVALIDARG;
         if (!memcmp(&g, &IID_IUnknown, sizeof(GUID)) ||
             !memcmp(&g, &tt_winspool_com::IID_IPrintAsyncNotifyChannel_, sizeof(GUID))) {
+            void *iface = static_cast<tt_winspool_com::IPrintAsyncNotifyChannel_ *>(this);
             AddRef();
-            *out = static_cast<tt_winspool_com::IPrintAsyncNotifyChannel_ *>(this);
+            if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { Release(); return E_POINTER; }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -5251,7 +5384,10 @@ public:
         for (const auto &reg : s.async_regs) {
             bool prn_ok = reg->printer_lower.empty() || printer_lower_.empty() || reg->printer_lower == printer_lower_;
             bool sch_ok = !memcmp(&reg->schema, &schema_, sizeof(GUID));
-            if (prn_ok && sch_ok) list.push_back(reg);
+            if (prn_ok && sch_ok) {
+                if (!tt::try_vec_grow(list, list.size() + 1)) break;
+                list.push_back(reg);
+            }
         }
         return list;
     }
@@ -5315,9 +5451,9 @@ static WINAPI LONG tt_CreatePrintAsyncNotifyChannel(LPCWSTR name, const ws_guid_
 {
     (void)user_filter;
     NTSTATUS st = 0;
-    if (!out_ch || !tt_probe_write_range(out_ch, sizeof(void *), &st)) return (LONG)0x80070057;
-    *out_ch = nullptr;
-    if (!type || !tt_probe_read_range(type, sizeof(GUID), &st)) return (LONG)0x80070057;
+    if (!out_ch || !tt_probe_write_range(out_ch, sizeof(void *), &st) || !tt_poke(out_ch, (void *)nullptr)) return (LONG)0x80070057;
+    GUID g{};
+    if (!type || !tt_probe_read_range(type, sizeof(GUID), &st) || !tt_peek_copy(&g, type, sizeof(g))) return (LONG)0x80070057;
     if (conv_style > 1u) return (LONG)0x80070057;
     auto *cb_if = static_cast<tt_winspool_com::IPrintAsyncNotifyCallback_ *>(cb);
     if (cb_if) {
@@ -5325,15 +5461,17 @@ static WINAPI LONG tt_CreatePrintAsyncNotifyChannel(LPCWSTR name, const ws_guid_
         tt::AppCall app;
         cb_if->AddRef();
     }
-    GUID g{};
-    memcpy(&g, type, sizeof(g));
     tt_wstr prn_lo = name ? lower_w(read_str_arg(name, true)) : tt_wstr{};
     auto *ch = new (std::nothrow) PrintAsyncNotifyChannelImpl(std::move(prn_lo), g, conv_style, cb_if);
     if (!ch) {
         if (cb_if) tt::com_release_safe(cb_if);
         return (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
     }
-    *out_ch = static_cast<tt_winspool_com::IPrintAsyncNotifyChannel_ *>(ch);
+    void *iface = static_cast<tt_winspool_com::IPrintAsyncNotifyChannel_ *>(ch);
+    if (!tt_probe_write_range(out_ch, sizeof(void *), &st) || !tt_poke(out_ch, iface)) {
+        ch->Release();
+        return (LONG)0x80070057;
+    }
     return 0 /* S_OK */;
 }
 
@@ -5386,7 +5524,7 @@ static WINAPI BOOL tt_DevQueryPrint(HANDLE hp, void *dm, DWORD *res_id)
     (void)dm;
     if (!tt_ws_is_valid_handle(hp, nullptr, nullptr, nullptr)) return FALSE;
     NTSTATUS st = 0;
-    if (res_id && tt_probe_write_range(res_id, sizeof(DWORD), &st)) *res_id = 0;
+    if (res_id && tt_probe_write_range(res_id, sizeof(DWORD), &st)) (void)tt_poke(res_id, (DWORD)0);
     return TRUE;
 }
 
@@ -5425,10 +5563,9 @@ static WINAPI void tt_FreePrintPropertyValue(void *val);
 static WINAPI DWORD tt_EnumJobNamedProperties(HANDLE hp, DWORD job_id, DWORD *cnt, void **props)
 {
     NTSTATUS st = 0;
-    if (!cnt || !props || !tt_probe_write_range(cnt, sizeof(DWORD), &st) || !tt_probe_write_range(props, sizeof(void *), &st))
+    if (!cnt || !props || !tt_probe_write_range(cnt, sizeof(DWORD), &st) || !tt_probe_write_range(props, sizeof(void *), &st) ||
+        !tt_poke(cnt, (DWORD)0) || !tt_poke(props, (void *)nullptr))
         return ERR_INVALID_PARAM_;
-    *cnt = 0;
-    *props = nullptr;
     bool is_srv = false;
     tt_printer_desc d{};
     if (!tt_ws_is_valid_handle(hp, &is_srv, &d, nullptr)) return ERR_INVALID_HANDLE_;
@@ -5464,42 +5601,50 @@ static WINAPI DWORD tt_EnumJobNamedProperties(HANDLE hp, DWORD job_id, DWORD *cn
         memcpy(nm, snap[i]->orig_name.c_str(), nbytes);
         arr[i].propertyName = nm;
     }
-    *cnt = (DWORD)snap.size();
-    *props = arr;
+    if (!tt_poke(cnt, (DWORD)snap.size()) || !tt_poke(props, (void *)arr)) {
+        (void)tt_poke(cnt, (DWORD)0);
+        for (size_t j = 0; j < snap.size(); j++) {
+            tt_DllFreeSplMem(arr[j].propertyName);
+            tt_FreePrintPropertyValue(&arr[j].propertyValue);
+        }
+        tt_DllFreeSplMem(arr);
+        return ERR_INVALID_PARAM_;
+    }
     return ERR_SUCCESS_;
 }
 
 static WINAPI void tt_FreePrintPropertyValue(void *val)
 {
     NTSTATUS st = 0;
-    if (!val || !tt_probe_write_range(val, sizeof(PrintPropertyValue_), &st)) return;
     PrintPropertyValue_ pv{};
-    memcpy(&pv, val, sizeof(pv));
+    if (!val || !tt_probe_write_range(val, sizeof(PrintPropertyValue_), &st) || !tt_peek_copy(&pv, val, sizeof(pv))) return;
     if (pv.ePropertyType == 1u /* kPropertyTypeString */ && pv.value.propertyString)
         tt_DllFreeSplMem(pv.value.propertyString);
     else if ((pv.ePropertyType == 6u || pv.ePropertyType == 7u || pv.ePropertyType == 10u) && pv.value.propertyBlob.pBuf)
         tt_DllFreeSplMem(pv.value.propertyBlob.pBuf);
-    memset(val, 0, sizeof(PrintPropertyValue_));
+    (void)tt_poke_zero(val, sizeof(PrintPropertyValue_));
 }
 
 static WINAPI void tt_FreePrintNamedPropertyArray(DWORD cnt, void **props)
 {
     if (!props) return;
     NTSTATUS st = 0;
-    if (!tt_probe_write_range(props, sizeof(void *), &st)) return;
-    auto *arr = static_cast<PrintNamedProperty_ *>(*props);
+    void *arr_raw = nullptr;
+    if (!tt_probe_write_range(props, sizeof(void *), &st) || !tt_peek_ptr(props, &arr_raw)) return;
+    auto *arr = static_cast<PrintNamedProperty_ *>(arr_raw);
     if (arr) {
         size_t bytes = 0;
         if (cnt && tt::checked_mul((size_t)cnt, sizeof(PrintNamedProperty_), &bytes) &&
             tt_probe_write_range(arr, bytes, &st)) {
             for (DWORD i = 0; i < cnt; i++) {
-                if (arr[i].propertyName) tt_DllFreeSplMem(arr[i].propertyName);
+                void *nm = nullptr;
+                if (tt_peek_ptr(&arr[i].propertyName, &nm) && nm) tt_DllFreeSplMem(nm);
                 tt_FreePrintPropertyValue(&arr[i].propertyValue);
             }
         }
         tt_DllFreeSplMem(arr);
     }
-    *props = nullptr;
+    (void)tt_poke(props, (void *)nullptr);
 }
 
 static WINAPI LONG tt_GetCorePrinterDriversW(LPCWSTR srv, LPCWSTR env, LPCWSTR deps, DWORD cnt, void *out_drvs)
@@ -5539,7 +5684,12 @@ static WINAPI DWORD tt_GetJobNamedPropertyValue(HANDLE hp, DWORD job_id, LPCWSTR
     if (!found) return ERR_FILE_NOT_FOUND_;
     PrintPropertyValue_ out{};
     if (!fill_job_prop_out(*found, out)) return ERR_NOT_ENOUGH_MEM_;
-    memcpy(val, &out, sizeof(out));
+    if (!tt_poke_copy(val, &out, sizeof(out))) {
+        if (out.ePropertyType == 1u && out.value.propertyString) tt_DllFreeSplMem(out.value.propertyString);
+        else if ((out.ePropertyType == 6u || out.ePropertyType == 7u || out.ePropertyType == 10u) && out.value.propertyBlob.pBuf)
+            tt_DllFreeSplMem(out.value.propertyBlob.pBuf);
+        return ERR_INVALID_PARAM_;
+    }
     return ERR_SUCCESS_;
 }
 
@@ -5552,7 +5702,7 @@ static WINAPI BOOL tt_GetPrintExecutionData(void *data)
     }
     UI("kernel32", GetCurrentProcessId, DWORD (WINAPI *)(void));
     print_exec_data_ d = { 0 /* PRINT_EXECUTION_CONTEXT_APPLICATION */, GetCurrentProcessId_ ? GetCurrentProcessId_() : 0 };
-    memcpy(data, &d, sizeof d);
+    if (!tt_poke_copy(data, &d, sizeof d)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     return TRUE;
 }
 
@@ -5560,8 +5710,8 @@ static WINAPI LONG tt_GetPrintOutputInfo(HWND hwnd, LPCWSTR prn, HANDLE *ph_file
 {
     (void)hwnd;
     NTSTATUS st = 0;
-    if (ph_file && tt_probe_write_range(ph_file, sizeof(HANDLE), &st)) *ph_file = nullptr;
-    if (ppsz_out && tt_probe_write_range(ppsz_out, sizeof(LPWSTR), &st)) *ppsz_out = nullptr;
+    if (ph_file && tt_probe_write_range(ph_file, sizeof(HANDLE), &st)) (void)tt_poke(ph_file, (HANDLE)nullptr);
+    if (ppsz_out && tt_probe_write_range(ppsz_out, sizeof(LPWSTR), &st)) (void)tt_poke(ppsz_out, (LPWSTR)nullptr);
     if (!non_empty_wstr(prn) || !ph_file || !ppsz_out) return (LONG)0x80070057; /* E_INVALIDARG */
     return (LONG)0x80004001; /* E_NOTIMPL */
 }
@@ -5583,7 +5733,7 @@ static WINAPI LONG tt_GetPrinterDriverPackagePathW(LPCWSTR srv, LPCWSTR env, LPC
 {
     (void)lang; (void)cab; (void)cch;
     NTSTATUS st = 0;
-    if (req && tt_probe_write_range(req, sizeof(DWORD), &st)) *req = 0;
+    if (req && tt_probe_write_range(req, sizeof(DWORD), &st)) (void)tt_poke(req, (DWORD)0);
     if (!non_empty_wstr(pkg_id)) return (LONG)0x80070057;
     if (!is_local_server(srv)) return (LONG)(0x80070000u | ERR_INVALID_PRN_NAME_);
     if (!tt_ws_validate_env(env, false)) return (LONG)(0x80070000u | ERR_INVALID_ENV_);
@@ -5623,8 +5773,8 @@ static WINAPI BOOL tt_QueryColorProfile(HANDLE hp, void *dm, ULONG mode, void *b
 {
     (void)dm; (void)mode; (void)buf;
     NTSTATUS st = 0;
-    if (cb && tt_probe_write_range(cb, sizeof(ULONG), &st)) *cb = 0;
-    if (flags && tt_probe_write_range(flags, sizeof(DWORD), &st)) *flags = 0;
+    if (cb && tt_probe_write_range(cb, sizeof(ULONG), &st)) (void)tt_poke(cb, (ULONG)0);
+    if (flags && tt_probe_write_range(flags, sizeof(DWORD), &st)) (void)tt_poke(flags, (DWORD)0);
     if (!tt_ws_is_valid_handle(hp, nullptr, nullptr, nullptr)) return FALSE;
     tt_set_last_error(ERR_FILE_NOT_FOUND_);
     return FALSE;
@@ -5641,11 +5791,10 @@ static WINAPI BOOL tt_QuerySpoolMode(HANDLE hp, DWORD *opts, ULONG *ver)
 {
     if (!tt_ws_is_valid_handle(hp, nullptr, nullptr, nullptr)) return FALSE;
     NTSTATUS st = 0;
-    if (!opts || !ver || !tt_probe_write_range(opts, sizeof(DWORD), &st) || !tt_probe_write_range(ver, sizeof(ULONG), &st)) {
+    if (!opts || !ver || !tt_probe_write_range(opts, sizeof(DWORD), &st) || !tt_probe_write_range(ver, sizeof(ULONG), &st) ||
+        !tt_poke(opts, (DWORD)0) || !tt_poke(ver, (ULONG)0)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    *opts = 0;
-    *ver = 0;
     return TRUE;
 }
 
@@ -5702,13 +5851,14 @@ static WINAPI DWORD tt_SetJobNamedProperty(HANDLE hp, DWORD job_id, const void *
     if (!tt_ws_is_valid_handle(hp, &is_srv, &d, nullptr)) return ERR_INVALID_HANDLE_;
     if (is_srv) return ERR_INVALID_PARAM_;
     NTSTATUS st = 0;
-    if (!prop || !tt_probe_read_range(prop, sizeof(PrintNamedProperty_), &st)) return ERR_INVALID_PARAM_;
     PrintNamedProperty_ p{};
-    memcpy(&p, prop, sizeof(p));
-    if (!non_empty_wstr(p.propertyName)) return ERR_INVALID_PARAM_;
+    if (!prop || !tt_probe_read_range(prop, sizeof(PrintNamedProperty_), &st) || !tt_peek_copy(&p, prop, sizeof(p)))
+        return ERR_INVALID_PARAM_;
+    tt_wstr orig_name;
+    if (!read_wstr_nonempty(p.propertyName, orig_name)) return ERR_INVALID_PARAM_;
     auto sp = tt::try_make_shared<stored_job_prop>();
     if (!sp) return ERR_NOT_ENOUGH_MEM_;
-    sp->orig_name = read_str_arg(p.propertyName, true);
+    sp->orig_name = std::move(orig_name);
     sp->type = p.propertyValue.ePropertyType;
     if (sp->type == 1u /* kPropertyTypeString */) {
         if (p.propertyValue.value.propertyString) {
@@ -5730,7 +5880,8 @@ static WINAPI DWORD tt_SetJobNamedProperty(HANDLE hp, DWORD job_id, const void *
         const void *pb = p.propertyValue.value.propertyBlob.pBuf;
         if (cb > 0) {
             if (!pb || !tt_probe_read_range(pb, cb, &st)) return ERR_INVALID_PARAM_;
-            if (!sp->blob_val.append(pb, cb)) return ERR_NOT_ENOUGH_MEM_;
+            if (!sp->blob_val.resize(cb)) return ERR_NOT_ENOUGH_MEM_;
+            if (!tt_peek_copy(sp->blob_val.data(), pb, cb)) return ERR_INVALID_PARAM_;
         }
     } else if (sp->type >= 1u && sp->type <= 10u) {
         sp->num_val = p.propertyValue.value.propertyInt64;
@@ -5766,8 +5917,9 @@ static WINAPI BOOL tt_SpoolerDevQueryPrintW(HANDLE hp, void *dm, DWORD *res_id, 
     (void)dm;
     if (!tt_ws_is_valid_handle(hp, nullptr, nullptr, nullptr)) return FALSE;
     NTSTATUS st = 0;
-    if (res_id && tt_probe_write_range(res_id, sizeof(DWORD), &st)) *res_id = 0;
-    if (disp_name && cch_disp && tt_probe_write_range(disp_name, sizeof(WCHAR), &st)) disp_name[0] = 0;
+    if (res_id && tt_probe_write_range(res_id, sizeof(DWORD), &st)) (void)tt_poke(res_id, (DWORD)0);
+    WCHAR nul = 0;
+    if (disp_name && cch_disp && tt_probe_write_range(disp_name, sizeof(WCHAR), &st)) (void)tt_poke_copy(disp_name, &nul, sizeof(WCHAR));
     return TRUE;
 }
 

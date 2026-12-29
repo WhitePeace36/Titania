@@ -22210,3 +22210,8 @@ tests/test_h35_p1_cont_ds_ags_1440.c  ^test_h35_p1_cont_ds_ags_1440\b
 # test_h46_p1_iocp_uring_1440: Bug Hunt 46 P1 H46-PRF-01 & H45-SIB-11 (src/iocp.cpp)
 src/iocp.cpp                          ^test_h46_p1_iocp_uring_1440\b
 tests/test_h46_p1_iocp_uring_1440.c   ^test_h46_p1_iocp_uring_1440\b
+# test_h46_p1_winspool_c32ext_1440: Bug Hunt 46 P1 H46-UNI-03, H46-AV-06, H46-AV-05
+src/winspool.cpp                          ^test_h46_p1_winspool_c32ext_1440\b
+src/winspool_ext.cpp                      ^test_h46_p1_winspool_c32ext_1440\b
+src/crypt32_ext.cpp                       ^test_h46_p1_winspool_c32ext_1440\b
+tests/test_h46_p1_winspool_c32ext_1440.c  ^test_h46_p1_winspool_c32ext_1440\b

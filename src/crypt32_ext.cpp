@@ -74,25 +74,96 @@ static HANDLE sys_store_root(DWORD flags)
     return (HANDLE)(LONG_PTR)(int)0x80000001; /* HKCU */
 }
 
+template <typename M>
+static bool try_umap_insert_probe(const M &m) noexcept
+{
+    size_t need = sizeof(typename M::value_type) + 32u;
+    if (need < 64u) need = 64u;
+    size_t next_sz = 0;
+    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
+    if (next_sz >= m.bucket_count()) {
+        size_t bc = m.bucket_count() < 16u ? 16u : m.bucket_count();
+        size_t rb = 0;
+        if (!tt::checked_mul(bc, 3u * sizeof(void *), &rb) || !tt::checked_add(need, rb, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
+static bool peek_wstr_local(const WCHAR *p, std::u16string &out, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if (!p) return false;
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(p, &len)) return false;
+    if (!len) return true;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt::try_str_reset_resize(out, len)) {
+        if (oom) *oom = true;
+        return false;
+    }
+    if (!tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
+    return true;
+}
+
+static bool peek_astr_local(const char *p, std::string &out, size_t max_len = SIZE_MAX, bool *oom = nullptr)
+{
+    if (oom) *oom = false;
+    out.clear();
+    if (!p) return false;
+    size_t len = 0;
+    if (max_len == SIZE_MAX) {
+        if (!tt_peek_len(p, &len)) return false;
+    } else {
+        if (!tt_safe_cstrnlen(p, max_len, &len)) return false;
+    }
+    if (!len) return true;
+    if (!tt::try_str_reset_resize(out, len)) {
+        if (oom) *oom = true;
+        return false;
+    }
+    if (!tt_peek_copy(&out[0], p, len)) { out.clear(); return false; }
+    return true;
+}
+
+static bool digest_guest_bytes(const BYTE *src, size_t len, const EVP_MD *md, BYTE *out, unsigned int *out_len)
+{
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) return false;
+    bool ok = EVP_DigestInit_ex(ctx, md, nullptr) == 1;
+    BYTE chunk[4096];
+    size_t off = 0;
+    while (ok && off < len) {
+        size_t take = (len - off) > sizeof(chunk) ? sizeof(chunk) : (len - off);
+        if (!tt_peek_copy(chunk, src + off, take) || EVP_DigestUpdate(ctx, chunk, take) != 1) {
+            ok = false;
+            break;
+        }
+        off += take;
+    }
+    if (ok) ok = EVP_DigestFinal_ex(ctx, out, out_len) == 1;
+    EVP_MD_CTX_free(ctx);
+    return ok;
+}
+
 static bool extract_sys_store(const void *pv, DWORD flags, HANDLE &root_out, std::string &path_out)
 {
     if (!pv) return false;
     DWORD loc = (flags >> 16) & 0xFFu;
     if (!loc || loc > 9 || loc == 3) return false;
     if (flags & CERT_SYS_STORE_RELOCATE_FLAG_) {
-        if (!tt_mem_readable(pv, sizeof(CERT_SYS_RELOC_PARA_))) return false;
         CERT_SYS_RELOC_PARA_ rp{};
-        memcpy(&rp, pv, sizeof rp);
-        size_t len = 0;
-        if (!rp.pwszSystemStore || !tt_peek_len(rp.pwszSystemStore, &len) || len == 0) return false;
+        if (!tt_mem_readable(pv, sizeof(CERT_SYS_RELOC_PARA_)) || !tt_peek_copy(&rp, pv, sizeof rp)) return false;
+        std::u16string ws;
+        if (!rp.pwszSystemStore || !peek_wstr_local(rp.pwszSystemStore, ws) || ws.empty()) return false;
         root_out = rp.hKeyBase ? rp.hKeyBase : sys_store_root(flags);
-        path_out = w2u(rp.pwszSystemStore);
+        path_out = w2u((const WCHAR *)ws.c_str());
         return true;
     }
-    size_t len = 0;
-    if (!tt_peek_len((const WCHAR *)pv, &len) || len == 0) return false;
+    std::u16string ws;
+    if (!peek_wstr_local((const WCHAR *)pv, ws) || ws.empty()) return false;
     root_out = sys_store_root(flags);
-    path_out = system_store_key(loc, w2u((const WCHAR *)pv));
+    path_out = system_store_key(loc, w2u((const WCHAR *)ws.c_str()));
     return true;
 }
 
@@ -146,6 +217,12 @@ HANDLE keyid_reg_root(DWORD loc)
     return (loc & CERT_SYS_STORE_LOCAL_MACHINE_)
         ? (HANDLE)(LONG_PTR)(int)0x80000002 : (HANDLE)(LONG_PTR)(int)0x80000001;
 }
+bool try_keyid_map_probe(const keyid_name &k) noexcept
+{
+    size_t need = sizeof(std::pair<const keyid_name, std::vector<keyid_prop>>) + 64u;
+    if (!tt::checked_add(need, k.second.size() + 32u, &need)) return false;
+    return tt::try_alloc_probe(need);
+}
 bool keyid_load_subkey_locked(HANDLE root, const keyid_name &k)
 {
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
@@ -167,8 +244,10 @@ bool keyid_load_subkey_locked(HANDLE root, const keyid_name &k)
         char *ep = nullptr;
         unsigned long pid = strtoul(nm.c_str() + 5, &ep, 10);
         if (!ep || *ep) continue;
+        if (!tt::try_vec_grow(props, props.size() + 1)) return false;
         props.push_back({ (DWORD)pid, std::move(v.data) });
     }
+    if (g_keyids.find(k) == g_keyids.end() && !try_keyid_map_probe(k)) return false;
     g_keyids[k] = std::move(props);
     return true;
 }
@@ -259,9 +338,8 @@ static void lru_destroy_entry(lru_entry *e)
 
 static bool lru_extract_key(const BLOB *id, std::vector<BYTE> &key)
 {
-    if (!id || !tt_mem_readable(id, sizeof(BLOB))) return false;
-    BLOB b;
-    memcpy(&b, id, sizeof b);
+    BLOB b{};
+    if (!id || !tt_mem_readable(id, sizeof(BLOB)) || !tt_peek_copy(&b, id, sizeof b)) return false;
     if (b.cbData > 0) {
         if (!b.pbData || !tt_mem_readable(b.pbData, b.cbData)) return false;
         if ((size_t)b.cbData > key.max_size()) return false;
@@ -282,10 +360,8 @@ static void lru_touch_locked(lru_cache *c, lru_entry *e)
 {
     if (c->lru_disabled) return;
     auto it = std::find(c->entries.begin(), c->entries.end(), e);
-    if (it != c->entries.end() && std::next(it) != c->entries.end()) {
-        c->entries.erase(it);
-        c->entries.push_back(e);
-    }
+    if (it != c->entries.end() && std::next(it) != c->entries.end())
+        std::rotate(it, std::next(it), c->entries.end());
 }
 
 /* Must be called with lru_table_lock held. Evicts front() if over max_entries (0 = unlimited); returns entry to destroy outside lock or nullptr. */
@@ -353,9 +429,11 @@ static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreW(const WCHAR *store
 static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreA(const char *store_name, const BYTE *der, DWORD cb)
 {
     if (!store_name) { tt_set_last_error(0); return FALSE; }
-    size_t len = 0;
-    if (!tt_peek_len(store_name, &len) || len == 0) return fail(E_INVALIDARG_);
-    tt::A16 w(store_name);
+    std::string sn;
+    bool oom = false;
+    if (!peek_astr_local(store_name, sn, SIZE_MAX, &oom) || sn.empty())
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
+    tt::A16 w(sn.c_str());
     return tt_CertAddEncodedCertificateToSystemStoreW(w.c_str(), der, cb);
 }
 
@@ -408,14 +486,13 @@ static WINAPI BOOL tt_CertUnregisterSystemStore(const void *store, DWORD flags)
 static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD flags, const WCHAR *phys_name,
                                                 const CERT_PHYS_STORE_INFO_ *info, void *reserved)
 {
-    if (reserved || !phys_name || !info || !tt_mem_readable(info, sizeof(DWORD)))
-        return fail(ERROR_FILE_NOT_FOUND);
     DWORD cb_size = 0;
-    memcpy(&cb_size, &info->cbSize, sizeof cb_size);
-    if (cb_size < sizeof(CERT_PHYS_STORE_INFO_) || !tt_mem_readable(info, sizeof(CERT_PHYS_STORE_INFO_)))
+    if (reserved || !phys_name || !info || !tt_mem_readable(info, sizeof(DWORD)) || !tt_peek_u32(&info->cbSize, &cb_size))
         return fail(ERROR_FILE_NOT_FOUND);
     CERT_PHYS_STORE_INFO_ snap{};
-    memcpy(&snap, info, sizeof snap);
+    if (cb_size < sizeof(CERT_PHYS_STORE_INFO_) || !tt_mem_readable(info, sizeof(CERT_PHYS_STORE_INFO_)) ||
+        !tt_peek_copy(&snap, info, sizeof snap))
+        return fail(ERROR_FILE_NOT_FOUND);
     std::u16string pname_w;
     if (!tt_read_guest_wstr(phys_name, pname_w, 256) || pname_w.empty()) return fail(ERROR_FILE_NOT_FOUND);
     HANDLE root = nullptr;
@@ -428,15 +505,14 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
     if (snap.OpenParameters.cbData > 0) {
         if (!tt::try_alloc_probe(snap.OpenParameters.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         open_params.resize(snap.OpenParameters.cbData);
-        memcpy(open_params.data(), snap.OpenParameters.pbData, snap.OpenParameters.cbData);
+        if (!tt_peek_copy(open_params.data(), snap.OpenParameters.pbData, snap.OpenParameters.cbData))
+            return fail(E_INVALIDARG_);
     }
-    size_t prov_slen = 0;
     bool prov_is_str = ((uintptr_t)snap.pszOpenStoreProvider >> 16) != 0;
     std::string prov_str;
     if (prov_is_str) {
-        if (!tt_safe_strnlen(snap.pszOpenStoreProvider, 1, 512, &prov_slen))
+        if (!peek_astr_local(snap.pszOpenStoreProvider, prov_str, 512))
             return fail(E_INVALIDARG_);
-        prov_str.assign(snap.pszOpenStoreProvider, prov_slen);
     }
 
     std::string full = sub + "\\PhysicalStores\\" + w2u((const WCHAR *)pname_w.c_str());
@@ -464,21 +540,28 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
 
 static WINAPI BOOL tt_CertUnregisterPhysicalStore(const void *sys_store, DWORD flags, const WCHAR *phys_name)
 {
-    size_t plen = 0;
-    if (phys_name && !tt_peek_len(phys_name, &plen)) return fail(ERROR_FILE_NOT_FOUND);
+    std::u16string phys_w;
+    if (phys_name && !peek_wstr_local(phys_name, phys_w)) return fail(ERROR_FILE_NOT_FOUND);
     const bool reloc = flags & CERT_SYS_STORE_RELOCATE_FLAG_;
-    if (!reloc && (!sys_store || (tt_mem_readable(sys_store, 2) && !*(const WCHAR *)sys_store))) return fail(E_INVALIDARG_);
+    uint16_t first_w = 0;
+    if (!reloc && (!sys_store || (tt_peek_u16(sys_store, &first_w) && !first_w))) return fail(E_INVALIDARG_);
     HANDLE root = nullptr;
     std::string sub;
     if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
-    if (DWORD e = system_store_name_error(reloc ? 1 /* a plain name */ : (flags & CERT_SYS_STORE_LOC_MASK_) >> 16, reloc ? sub : w2u((const WCHAR *)sys_store))) return fail(e);
-    if (plen && phys_name[0] == '\\') return fail(161 /* ERROR_BAD_PATHNAME */);
+    std::string sys_name;
+    if (!reloc) {
+        std::u16string sys_w;
+        if (!peek_wstr_local((const WCHAR *)sys_store, sys_w)) return fail(ERROR_FILE_NOT_FOUND);
+        sys_name = w2u((const WCHAR *)sys_w.c_str());
+    }
+    if (DWORD e = system_store_name_error(reloc ? 1 /* a plain name */ : (flags & CERT_SYS_STORE_LOC_MASK_) >> 16, reloc ? sub : sys_name)) return fail(e);
+    if (!phys_w.empty() && phys_w[0] == u'\\') return fail(161 /* ERROR_BAD_PATHNAME */);
     typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
     auto rdeltree = api<rd_t>("advapi32", "RegDeleteTreeW");
     if (!rdeltree) return fail(E_NOTIMPL_);
     sub += "\\PhysicalStores";
     if (phys_name) {   /* "p\" is p, "p\sub" only that, and "" the key of them all (Win11 26100) */
-        std::string phys = w2u(phys_name);
+        std::string phys = w2u((const WCHAR *)phys_w.c_str());
         if (!phys.empty() && phys.back() == '\\') phys.pop_back();
         if (!phys.empty()) sub += "\\" + phys;
         LONG rc = rdeltree(root, u2w(sub).data());
@@ -646,27 +729,33 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
                                          DWORD flags, const CTL_VERIFY_USAGE_PARA_ *para,
                                          CTL_VERIFY_USAGE_STATUS_ *status)
 {
+    USAGE su_snap{};
+    DWORD status_cb = 0;
+    CTL_VERIFY_USAGE_STATUS_ st_snap{};
     if (!subj || !subj_usage || !status ||
         !tt_mem_readable(subj_usage, sizeof(USAGE)) ||
+        !tt_peek_copy(&su_snap, subj_usage, sizeof su_snap) ||
         !tt_mem_writable(status, sizeof(DWORD)) ||
-        __atomic_load_n(&status->cbSize, __ATOMIC_RELAXED) < sizeof(CTL_VERIFY_USAGE_STATUS_) ||
-        !tt_mem_writable(status, sizeof(CTL_VERIFY_USAGE_STATUS_)))
+        !tt_peek_u32(&status->cbSize, &status_cb) ||
+        status_cb < sizeof(CTL_VERIFY_USAGE_STATUS_) ||
+        !tt_mem_writable(status, sizeof(CTL_VERIFY_USAGE_STATUS_)) ||
+        !tt_peek_copy(&st_snap, status, sizeof st_snap))
         return fail(E_INVALIDARG_);
     CTL_VERIFY_USAGE_PARA_ para_snap{};
     bool has_para = false;
     if (para) {
+        DWORD para_cb = 0;
         if (!tt_mem_readable(para, sizeof(DWORD)) ||
-            __atomic_load_n(&para->cbSize, __ATOMIC_RELAXED) < sizeof(CTL_VERIFY_USAGE_PARA_) ||
-            !tt_mem_readable(para, sizeof(CTL_VERIFY_USAGE_PARA_)))
+            !tt_peek_u32(&para->cbSize, &para_cb) ||
+            para_cb < sizeof(CTL_VERIFY_USAGE_PARA_) ||
+            !tt_mem_readable(para, sizeof(CTL_VERIFY_USAGE_PARA_)) ||
+            !tt_peek_copy(&para_snap, para, sizeof para_snap))
             return fail(E_INVALIDARG_);
-        memcpy(&para_snap, para, sizeof para_snap);
         has_para = true;
     }
 
     if (!(enc & 0xFFFFu)) return fail(E_UNEXPECTED_ENCODING);
 
-    USAGE su_snap;
-    memcpy(&su_snap, subj_usage, sizeof su_snap);
     std::vector<std::string> usage_oids;
     if (su_snap.cUsageIdentifier > 0) {
         size_t u_bytes = 0, vec_bytes = 0;
@@ -705,7 +794,9 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
             !tt_mem_readable(para_snap.ListIdentifier.pbData, para_snap.ListIdentifier.cbData))
             return fail(E_INVALIDARG_);
         if (!tt::try_alloc_probe(para_snap.ListIdentifier.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        list_id.assign(para_snap.ListIdentifier.pbData, para_snap.ListIdentifier.pbData + para_snap.ListIdentifier.cbData);
+        list_id.resize(para_snap.ListIdentifier.cbData);
+        if (!tt_peek_copy(list_id.data(), para_snap.ListIdentifier.pbData, para_snap.ListIdentifier.cbData))
+            return fail(E_INVALIDARG_);
     }
     std::vector<void *> signer_stores;
     if (para_snap.cSignerStore) {
@@ -714,42 +805,50 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
             !tt_mem_readable(para_snap.rghSignerStore, ss_bytes))
             return fail(E_INVALIDARG_);
         if (!tt::try_alloc_probe(ss_bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        signer_stores.assign(para_snap.rghSignerStore, para_snap.rghSignerStore + para_snap.cSignerStore);
+        signer_stores.resize(para_snap.cSignerStore);
+        if (!tt_peek_copy(signer_stores.data(), para_snap.rghSignerStore, ss_bytes))
+            return fail(E_INVALIDARG_);
     }
 
-    status->dwError = E_INVALIDARG_;
-    status->dwFlags = 0;
-    status->dwCtlEntryIndex = 0;
-    status->dwSignerIndex = 0;
-    if (status->ppCtl && tt_mem_writable(status->ppCtl, sizeof(void *))) *status->ppCtl = nullptr;
-    if (status->ppSigner && tt_mem_writable(status->ppSigner, sizeof(void *))) *status->ppSigner = nullptr;
+    st_snap.dwError = E_INVALIDARG_;
+    st_snap.dwFlags = 0;
+    st_snap.dwCtlEntryIndex = 0;
+    st_snap.dwSignerIndex = 0;
+    if (!tt_poke_copy(status, &st_snap, sizeof st_snap)) return fail(E_INVALIDARG_);
+    if (st_snap.ppCtl && tt_mem_writable(st_snap.ppCtl, sizeof(void *))) (void)tt_poke(st_snap.ppCtl, (const CTL_CONTEXT *)nullptr);
+    if (st_snap.ppSigner && tt_mem_writable(st_snap.ppSigner, sizeof(void *))) (void)tt_poke(st_snap.ppSigner, (const CERT_CONTEXT *)nullptr);
 
     /* Compute subject identifier bytes (SHA-256, SHA-1, MD5 for certs) */
     std::vector<BYTE> subj_sha256, subj_sha1, subj_md5, subj_raw;
     if (subj_type == CTL_CERT_SUBJECT_TYPE_) {
-        if (!tt_mem_readable(subj, sizeof(CERT_CONTEXT))) return fail(E_INVALIDARG_);
-        CERT_CONTEXT cc;
-        memcpy(&cc, subj, sizeof cc);
+        CERT_CONTEXT cc{};
+        if (!tt_mem_readable(subj, sizeof(CERT_CONTEXT)) || !tt_peek_copy(&cc, subj, sizeof cc))
+            return fail(E_INVALIDARG_);
         if (!cc.pbCertEncoded || !cc.cbCertEncoded || !tt_mem_readable(cc.pbCertEncoded, cc.cbCertEncoded))
             return fail(E_INVALIDARG_);
+        tt::TryBuf cert_snap;
+        if (!cert_snap.resize(cc.cbCertEncoded)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!tt_peek_copy(cert_snap.data(), cc.pbCertEncoded, cc.cbCertEncoded)) return fail(E_INVALIDARG_);
         subj_sha256.resize(32);
         unsigned int dlen = 32;
-        EVP_Digest(cc.pbCertEncoded, cc.cbCertEncoded, subj_sha256.data(), &dlen, EVP_sha256(), nullptr);
+        EVP_Digest(cert_snap.data(), cert_snap.size(), subj_sha256.data(), &dlen, EVP_sha256(), nullptr);
         subj_sha1.resize(20);
         dlen = 20;
-        EVP_Digest(cc.pbCertEncoded, cc.cbCertEncoded, subj_sha1.data(), &dlen, EVP_sha1(), nullptr);
+        EVP_Digest(cert_snap.data(), cert_snap.size(), subj_sha1.data(), &dlen, EVP_sha1(), nullptr);
         subj_md5.resize(16);
         dlen = 16;
-        EVP_Digest(cc.pbCertEncoded, cc.cbCertEncoded, subj_md5.data(), &dlen, EVP_md5(), nullptr);
+        EVP_Digest(cert_snap.data(), cert_snap.size(), subj_md5.data(), &dlen, EVP_md5(), nullptr);
     } else if (subj_type == CTL_ANY_SUBJECT_TYPE_) {
-        if (!tt_mem_readable(subj, sizeof(CTL_ANY_SUBJECT_INFO_))) return fail(E_INVALIDARG_);
-        CTL_ANY_SUBJECT_INFO_ any;
-        memcpy(&any, subj, sizeof any);
+        CTL_ANY_SUBJECT_INFO_ any{};
+        if (!tt_mem_readable(subj, sizeof(CTL_ANY_SUBJECT_INFO_)) || !tt_peek_copy(&any, subj, sizeof any))
+            return fail(E_INVALIDARG_);
         if (!any.SubjectIdentifier.pbData || !any.SubjectIdentifier.cbData ||
             !tt_mem_readable(any.SubjectIdentifier.pbData, any.SubjectIdentifier.cbData))
             return fail(E_INVALIDARG_);
         if (!tt::try_alloc_probe(any.SubjectIdentifier.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        subj_raw.assign(any.SubjectIdentifier.pbData, any.SubjectIdentifier.pbData + any.SubjectIdentifier.cbData);
+        subj_raw.resize(any.SubjectIdentifier.cbData);
+        if (!tt_peek_copy(subj_raw.data(), any.SubjectIdentifier.pbData, any.SubjectIdentifier.cbData))
+            return fail(E_INVALIDARG_);
     }   /* another type is in no list */
 
     /* Gather stores to search */
@@ -761,8 +860,10 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
             !tt_mem_readable(para_snap.rghCtlStore, cs_bytes))
             return fail(E_INVALIDARG_);
         if (!tt::try_alloc_probe(cs_bytes)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        stores.reserve(para_snap.cCtlStore);
-        for (DWORD i = 0; i < para_snap.cCtlStore; i++) if (para_snap.rghCtlStore[i]) stores.push_back(para_snap.rghCtlStore[i]);
+        std::vector<void *> raw_stores(para_snap.cCtlStore);
+        if (!tt_peek_copy(raw_stores.data(), para_snap.rghCtlStore, cs_bytes)) return fail(E_INVALIDARG_);
+        if (!tt::try_vec_grow(stores, raw_stores.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        for (void *s : raw_stores) if (s) stores.push_back(s);
     } else {
         owned_trust = system_store_open("Trust");
         if (owned_trust) stores.push_back(owned_trust);
@@ -825,14 +926,21 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
                         if (id.cbData == subj_raw.size() && memcmp(id.pbData, subj_raw.data(), id.cbData) == 0) hit = true;
                     }
                     if (hit) {
-                        status->dwError = 0;
-                        status->dwCtlEntryIndex = idx;
-                        if (status->ppCtl && tt_mem_writable(status->ppCtl, sizeof(void *)))
-                            *status->ppCtl = dup_ctl(ctl);
-                        status->dwSignerIndex = signer_idx;
-                        if (status->ppSigner && tt_mem_writable(status->ppSigner, sizeof(void *))) {
-                            *status->ppSigner = signer;
-                            signer = nullptr;
+                        st_snap.dwError = 0;
+                        st_snap.dwCtlEntryIndex = idx;
+                        st_snap.dwSignerIndex = signer_idx;
+                        if (!tt_poke_copy(status, &st_snap, sizeof st_snap)) {
+                            free_ctl(ctl);
+                            if (signer) cert_free(signer);
+                            if (owned_trust) store_close(owned_trust);
+                            return fail(E_INVALIDARG_);
+                        }
+                        if (st_snap.ppCtl && tt_mem_writable(st_snap.ppCtl, sizeof(void *))) {
+                            const CTL_CONTEXT *dctl = dup_ctl(ctl);
+                            if (!tt_poke(st_snap.ppCtl, dctl) && dctl) free_ctl(dctl);
+                        }
+                        if (st_snap.ppSigner && tt_mem_writable(st_snap.ppSigner, sizeof(void *))) {
+                            if (tt_poke(st_snap.ppSigner, signer)) signer = nullptr;
                         }
                         matched = true;
                         free_ctl(ctl);
@@ -846,7 +954,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
         }
     }
     if (owned_trust) store_close(owned_trust);
-    if (!matched) { status->dwError = err; return fail(err); }
+    if (!matched) { (void)tt_poke(&status->dwError, err); return fail(err); }
     return TRUE;
 }
 
@@ -885,10 +993,9 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
 {
     /* Win11 26100 reads the identifier unchecked: a NULL one faults */
     if (!key_id) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
-    if (reserved || !tt_mem_readable(key_id, sizeof(BLOB)))
+    BLOB kid{};
+    if (reserved || !tt_mem_readable(key_id, sizeof(BLOB)) || !tt_peek_copy(&kid, key_id, sizeof kid))
         return fail(E_INVALIDARG_);
-    BLOB kid;
-    memcpy(&kid, key_id, sizeof kid);
     if (kid.cbData == 0 || !kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData))
         return fail(E_INVALIDARG_);
     if (computer) {
@@ -899,7 +1006,8 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     if (!tt::checked_mul((size_t)kid.cbData, (size_t)2u, &hex_len))
         return fail(ERROR_NOT_ENOUGH_MEMORY);
     tt::TryBuf kid_snap;
-    if (!kid_snap.append(kid.pbData, kid.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    if (!kid_snap.resize(kid.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    if (!tt_peek_copy(kid_snap.data(), kid.pbData, kid.cbData)) return fail(E_INVALIDARG_);
     static const char hx[] = "0123456789ABCDEF";
     char *hex_buf = (char *)malloc(hex_len + 1u);
     if (!hex_buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
@@ -937,6 +1045,7 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         keyid_load_one_locked(k);
         auto it = g_keyids.find(k);
         if (it != g_keyids.end() && keyid_corrupt(it->second)) return fail(E_FILE_ERROR);
+        if (it == g_keyids.end() && !try_keyid_map_probe(k)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         HANDLE hk = nullptr;
         LONG rc = api<rc_t>("advapi32", "RegCreateKeyExW")(reg_root, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr);
         if (rc) return fail((DWORD)rc);
@@ -951,49 +1060,78 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
 
     std::vector<BYTE> payload;
     if (prop_id == 2 /* CERT_KEY_PROV_INFO_PROP_ID */) {
-        if (!tt_mem_readable(data, sizeof(KEY_PROV_INFO))) return fail(E_INVALIDARG_);
         KEY_PROV_INFO kpi{};
-        memcpy(&kpi, data, sizeof kpi);
-        size_t clen = 0, plen = 0;
-        if (kpi.pwszContainerName && !tt_peek_len(kpi.pwszContainerName, &clen)) return fail(E_INVALIDARG_);
-        if (kpi.pwszProvName && !tt_peek_len(kpi.pwszProvName, &plen)) return fail(E_INVALIDARG_);
-        size_t pp_bytes = 0;
-        if (kpi.cProvParam > 0 && (!kpi.rgProvParam || !tt::checked_mul((size_t)kpi.cProvParam, sizeof(KEY_PROV_PARAM), &pp_bytes) ||
-                                   !tt_mem_readable(kpi.rgProvParam, pp_bytes)))
+        if (!tt_mem_readable(data, sizeof(KEY_PROV_INFO)) || !tt_peek_copy(&kpi, data, sizeof kpi))
             return fail(E_INVALIDARG_);
-        for (DWORD i = 0; i < kpi.cProvParam; i++)
-            if (kpi.rgProvParam[i].cbData && (!kpi.rgProvParam[i].pbData || !tt_mem_readable(kpi.rgProvParam[i].pbData, kpi.rgProvParam[i].cbData)))
+        std::u16string cname, pname;
+        bool oom = false;
+        if (kpi.pwszContainerName && !peek_wstr_local(kpi.pwszContainerName, cname, &oom))
+            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
+        if (kpi.pwszProvName && !peek_wstr_local(kpi.pwszProvName, pname, &oom))
+            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
+        std::vector<KEY_PROV_PARAM> staged_params;
+        std::vector<std::vector<BYTE>> staged_pbufs;
+        if (kpi.cProvParam > 0) {
+            size_t pp_bytes = 0;
+            if (!kpi.rgProvParam || !tt::checked_mul((size_t)kpi.cProvParam, sizeof(KEY_PROV_PARAM), &pp_bytes) ||
+                !tt_mem_readable(kpi.rgProvParam, pp_bytes))
                 return fail(E_INVALIDARG_);
+            if (!tt::try_vec_grow(staged_params, kpi.cProvParam) || !tt::try_vec_grow(staged_pbufs, kpi.cProvParam))
+                return fail(ERROR_NOT_ENOUGH_MEMORY);
+            staged_params.resize(kpi.cProvParam);
+            if (!tt_peek_copy(staged_params.data(), kpi.rgProvParam, pp_bytes)) return fail(E_INVALIDARG_);
+            staged_pbufs.resize(kpi.cProvParam);
+            for (DWORD i = 0; i < kpi.cProvParam; i++) {
+                if (staged_params[i].cbData) {
+                    if (!staged_params[i].pbData || !tt_mem_readable(staged_params[i].pbData, staged_params[i].cbData))
+                        return fail(E_INVALIDARG_);
+                    if (!tt::try_vec_grow(staged_pbufs[i], staged_params[i].cbData))
+                        return fail(ERROR_NOT_ENOUGH_MEMORY);
+                    staged_pbufs[i].resize(staged_params[i].cbData);
+                    if (!tt_peek_copy(staged_pbufs[i].data(), staged_params[i].pbData, staged_params[i].cbData))
+                        return fail(E_INVALIDARG_);
+                    staged_params[i].pbData = staged_pbufs[i].data();
+                } else {
+                    staged_params[i].pbData = nullptr;
+                }
+            }
+        }
+        KEY_PROV_INFO local_kpi = kpi;
+        local_kpi.pwszContainerName = kpi.pwszContainerName ? (WCHAR *)cname.c_str() : nullptr;
+        local_kpi.pwszProvName = kpi.pwszProvName ? (WCHAR *)pname.c_str() : nullptr;
+        local_kpi.rgProvParam = staged_params.empty() ? nullptr : staged_params.data();
         /* the same stored form as the certificate property, so Get/Enum hand back a real CRYPT_KEY_PROV_INFO */
-        if (!kpi_flatten(&kpi, payload)) return fail(E_INVALIDARG_);
+        if (!kpi_flatten(&local_kpi, payload)) return fail(E_INVALIDARG_);
     } else if (prop_id == 1 /* CERT_KEY_PROV_HANDLE_PROP_ID */ ||
                prop_id == 78 /* CERT_NCRYPT_KEY_HANDLE_PROP_ID */ ||
                prop_id == 79 /* CERT_HCRYPTPROV_OR_NCRYPT_KEY_HANDLE_PROP_ID */) {
-        if (!tt_mem_readable(data, sizeof(ULONG_PTR))) return fail(E_INVALIDARG_);
-        payload.assign((const BYTE *)data, (const BYTE *)data + sizeof(ULONG_PTR));
+        ULONG_PTR v = 0;
+        if (!tt_mem_readable(data, sizeof(ULONG_PTR)) || !tt_peek_copy(&v, data, sizeof v)) return fail(E_INVALIDARG_);
+        payload.assign((const BYTE *)&v, (const BYTE *)&v + sizeof(v));
     } else if (prop_id == 5 /* CERT_KEY_CONTEXT_PROP_ID */) {
-        if (!tt_mem_readable(data, sizeof(KEY_CONTEXT))) return fail(E_INVALIDARG_);
         KEY_CONTEXT kc{};
-        memcpy(&kc, data, sizeof kc);
+        if (!tt_mem_readable(data, sizeof(KEY_CONTEXT)) || !tt_peek_copy(&kc, data, sizeof kc)) return fail(E_INVALIDARG_);
         if (kc.cbSize < sizeof(KEY_CONTEXT)) return fail(E_INVALIDARG_);
         payload.assign((const BYTE *)&kc, (const BYTE *)&kc + sizeof(kc));
     } else if (prop_id == 6 /* CERT_KEY_SPEC_PROP_ID */ ||
                prop_id == 14 /* CERT_ACCESS_STATE_PROP_ID */ ||
                prop_id == 92 /* CERT_SUBJECT_PUB_KEY_BIT_LENGTH_PROP_ID */) {
-        if (!tt_mem_readable(data, sizeof(DWORD))) return fail(E_INVALIDARG_);
-        payload.assign((const BYTE *)data, (const BYTE *)data + sizeof(DWORD));
+        DWORD v = 0;
+        if (!tt_mem_readable(data, sizeof(DWORD)) || !tt_peek_u32(data, &v)) return fail(E_INVALIDARG_);
+        payload.assign((const BYTE *)&v, (const BYTE *)&v + sizeof(v));
     } else if (prop_id == 27 /* CERT_DATE_STAMP_PROP_ID */) {
-        if (!tt_mem_readable(data, sizeof(FT))) return fail(E_INVALIDARG_);
-        payload.assign((const BYTE *)data, (const BYTE *)data + sizeof(FT));
+        FT ft{};
+        if (!tt_mem_readable(data, sizeof(FT)) || !tt_peek_copy(&ft, data, sizeof ft)) return fail(E_INVALIDARG_);
+        payload.assign((const BYTE *)&ft, (const BYTE *)&ft + sizeof(ft));
     } else {
-        if (!tt_mem_readable(data, sizeof(BLOB))) return fail(E_INVALIDARG_);
         BLOB b{};
-        memcpy(&b, data, sizeof b);
+        if (!tt_mem_readable(data, sizeof(BLOB)) || !tt_peek_copy(&b, data, sizeof b)) return fail(E_INVALIDARG_);
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData)))
             return fail(E_INVALIDARG_);
         if (b.cbData) {
             if (!tt::try_alloc_probe(b.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            payload.assign(b.pbData, b.pbData + b.cbData);
+            payload.resize(b.cbData);
+            if (!tt_peek_copy(payload.data(), b.pbData, b.cbData)) return fail(E_INVALIDARG_);
         }
     }
 
@@ -1004,6 +1142,13 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         if (it != g_keyids.end() && keyid_corrupt(it->second)) return fail(E_FILE_ERROR);
         if (it != g_keyids.end() && (flags & KEYID_SET_NEW))
             for (auto &x : it->second) if (x.id == prop_id) return fail(E_EXISTS);
+        std::vector<keyid_prop> fresh;
+        if (it == g_keyids.end()) {
+            if (!try_keyid_map_probe(k) || !tt::try_vec_grow(fresh, 1))
+                return fail(ERROR_NOT_ENOUGH_MEMORY);
+        } else if (!tt::try_vec_grow(it->second, it->second.size() + 1)) {
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
         /* handle properties (HCRYPTPROV, KEY_CONTEXT, NCRYPT_KEY_HANDLE) are process-local: never persist them */
         bool local = prop_id == 1 || prop_id == 5 || prop_id == 78 || prop_id == 79;
         if (!local) {
@@ -1012,10 +1157,12 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
             if (!rc) rc = reg.set(wval.data(), 3 /* REG_BINARY */, payload.empty() ? (const BYTE *)"" : payload.data(), payload.size());
             if (rc) { reg.undo(); return fail((DWORD)rc); }
         }
-        auto &props = g_keyids[k];
+        if (it == g_keyids.end())
+            it = g_keyids.emplace(k, std::move(fresh)).first;
+        auto &props = it->second;
         for (size_t i = 0; i < props.size(); i++)
             if (props[i].id == prop_id) { props.erase(props.begin() + (long)i); break; }   /* a replaced value moves to the end */
-        props.push_back({ prop_id, payload });
+        props.push_back({ prop_id, std::move(payload) });
     }
     return TRUE;
 }
@@ -1161,29 +1308,39 @@ static_assert(sizeof(LRU_CONFIG_) == (sizeof(void *) == 8 ? 32 : 20), "LRU_CONFI
 
 static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return fail(E_INVALIDARG_);
-    *out = nullptr;
-    if (!config || !tt_mem_readable(config, sizeof(LRU_CONFIG_))) return fail(E_INVALIDARG_);
+    if (!out || !tt_mem_writable(out, sizeof(void *)) || !tt_poke(out, (void *)nullptr)) return fail(E_INVALIDARG_);
     LRU_CONFIG_ cfg{};
-    memcpy(&cfg, config, sizeof cfg);
+    if (!config || !tt_mem_readable(config, sizeof(LRU_CONFIG_)) || !tt_peek_copy(&cfg, config, sizeof cfg))
+        return fail(E_INVALIDARG_);
     if (cfg.pfnOnRemoval && !tt_code_callable((const void *)cfg.pfnOnRemoval))
         return fail(ERROR_INVALID_PARAMETER);
     auto *c = new (std::nothrow) lru_cache();
     if (!c) return fail(ERROR_NOT_ENOUGH_MEMORY);
     c->max_entries = cfg.cMaxEntries; /* 0 = unlimited */
     c->on_removal = cfg.pfnOnRemoval;
+    bool inserted = false;
     {
         tt::ScopedLock lk(lru_table_lock);
-        g_lru_caches.insert(c);
+        if (try_umap_insert_probe(g_lru_caches)) {
+            g_lru_caches.insert(c);
+            inserted = true;
+        }
     }
-    *out = c;
+    if (!inserted) {
+        delete c;
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    if (!tt_mem_writable(out, sizeof(void *)) || !tt_poke(out, (void *)c)) {
+        { tt::ScopedLock lk(lru_table_lock); g_lru_caches.erase(c); }
+        delete c;
+        return fail(E_INVALIDARG_);
+    }
     return TRUE;
 }
 
 static WINAPI BOOL tt_I_CryptCreateLruEntry(void *hCache, const BLOB *pIdentifier, void *pvData, void **phEntry)
 {
-    if (!phEntry || !tt_mem_writable(phEntry, sizeof(void *))) return fail(E_INVALIDARG_);
-    *phEntry = nullptr;
+    if (!phEntry || !tt_mem_writable(phEntry, sizeof(void *)) || !tt_poke(phEntry, (void *)nullptr)) return fail(E_INVALIDARG_);
     if (!hCache) return fail(E_INVALIDARG_);
     std::vector<BYTE> key;
     if (!lru_extract_key(pIdentifier, key)) return fail(E_INVALIDARG_);
@@ -1193,28 +1350,37 @@ static WINAPI BOOL tt_I_CryptCreateLruEntry(void *hCache, const BLOB *pIdentifie
     e->key_blob.cbData = (DWORD)e->key.size();
     e->key_blob.pbData = e->key.empty() ? nullptr : e->key.data();
     e->data = pvData;
-    bool ok = false;
+    bool ok = false, oom = false;
     lru_entry *retired = nullptr;
     {
         tt::ScopedLock lk(lru_table_lock);
         retired = lru_take_retired_locked();
         auto *c = (lru_cache *)hCache;
         if (g_lru_caches.count(c)) {
-            e->cache = c;
-            e->on_removal = c->on_removal;
-            e->in_cache = false;
-            e->refs = 1;
-            g_lru_entries.insert(e);
-            ok = true;
+            if (!try_umap_insert_probe(g_lru_entries)) {
+                oom = true;
+            } else {
+                e->cache = c;
+                e->on_removal = c->on_removal;
+                e->in_cache = false;
+                e->refs = 1;
+                g_lru_entries.insert(e);
+                ok = true;
+            }
         }
     }
     lru_delete_retired(retired);
     if (!ok) {
         e->magic = 0;
         delete e;
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
+    }
+    if (!tt_mem_writable(phEntry, sizeof(void *)) || !tt_poke(phEntry, (void *)e)) {
+        { tt::ScopedLock lk(lru_table_lock); g_lru_entries.erase(e); }
+        e->magic = 0;
+        delete e;
         return fail(E_INVALIDARG_);
     }
-    *phEntry = e;
     return TRUE;
 }
 
@@ -1244,16 +1410,19 @@ static WINAPI void *tt_I_CryptFindLruEntry(void *hCache, const BLOB *pIdentifier
     return lru_find_internal(hCache, pIdentifier, true, nullptr);
 }
 
+static WINAPI void tt_I_CryptReleaseLruEntry(void *hEntry);
 static WINAPI void *tt_I_CryptFindLruEntryData(void *hCache, const BLOB *pIdentifier, void **phEntry)
 {
     bool want_handle = (phEntry != nullptr);
     if (want_handle) {
-        if (!tt_mem_writable(phEntry, sizeof(void *))) return nullptr;
-        *phEntry = nullptr;
+        if (!tt_mem_writable(phEntry, sizeof(void *)) || !tt_poke(phEntry, (void *)nullptr)) return nullptr;
     }
     void *data = nullptr;
     void *found = lru_find_internal(hCache, pIdentifier, want_handle, &data);
-    if (want_handle) *phEntry = found;
+    if (want_handle && (!tt_mem_writable(phEntry, sizeof(void *)) || !tt_poke(phEntry, found))) {
+        if (found) tt_I_CryptReleaseLruEntry(found);
+        return nullptr;
+    }
     return data;
 }
 
@@ -1306,6 +1475,7 @@ static WINAPI BOOL tt_I_CryptInsertLruEntry(void *hEntry, void *pvReserved)
         if (e->in_cache) {
             lru_touch_locked(c, e);
         } else {
+            if (!tt::try_vec_grow(c->entries, c->entries.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
             e->in_cache = true;
             e->suppress_removal = false;
             e->removal_ctx = nullptr;
@@ -1412,33 +1582,36 @@ static WINAPI DWORD tt_I_CryptFlushLruCache(void *hCache, DWORD dwFlags, void *p
 {
     if (!hCache) return 0;
     const bool suppress = (dwFlags & LRU_SUPPRESS_REMOVAL_NOTIFICATION_) != 0;
-    struct LruDrain { std::vector<lru_entry *> list; size_t next = 0; };
+    struct LruDrain { lru_entry *head = nullptr; };
     auto *drain = new (std::nothrow) LruDrain();
     if (!drain) return 0;
     {
         tt::ScopedLock lk(lru_table_lock);
         auto *c = (lru_cache *)hCache;
         if (!g_lru_caches.count(c)) { delete drain; return 0; }
+        lru_entry **tail = &drain->head;
         for (auto *e : c->entries) {
             e->in_cache = false;
             e->suppress_removal = suppress;
             e->removal_ctx = pvRemovalContext;
             if (--e->refs <= 0) {
                 g_lru_entries.erase(e);
-                drain->list.push_back(e);
+                e->next_retired = nullptr;
+                *tail = e;
+                tail = &e->next_retired;
             }
         }
         c->entries.clear();
     }
     tt::UnwindUndo drain_undo(drain, [](void *p) {
         auto *d = (LruDrain *)p;
-        for (size_t i = d->next; i < d->list.size(); i++) {
-            if (d->list[i]) { d->list[i]->magic = 0; delete d->list[i]; }
-        }
+        lru_delete_retired(d->head);
         delete d;
     });
-    while (drain->next < drain->list.size()) {
-        lru_entry *e = drain->list[drain->next++];
+    while (drain->head) {
+        lru_entry *e = drain->head;
+        drain->head = e->next_retired;
+        e->next_retired = nullptr;
         lru_destroy_entry(e);
     }
     drain_undo.end();
@@ -1450,7 +1623,7 @@ static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pv
 {
     if (!hCache) return nullptr;
     const bool suppress = (dwFlags & LRU_SUPPRESS_REMOVAL_NOTIFICATION_) != 0;
-    struct LruDrain { std::vector<lru_entry *> list; size_t next = 0; };
+    struct LruDrain { lru_entry *head = nullptr; };
     auto *drain = new (std::nothrow) LruDrain();
     if (!drain) return nullptr;
     lru_entry *retired = nullptr;
@@ -1459,6 +1632,7 @@ static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pv
         retired = lru_take_retired_locked();
         auto *c = (lru_cache *)hCache;
         if (g_lru_caches.erase(c) == 0) { lk.unlock(); lru_delete_retired(retired); delete drain; return nullptr; }
+        lru_entry **tail = &drain->head;
         for (auto *e : c->entries) {
             e->in_cache = false;
             e->cache = nullptr;
@@ -1466,7 +1640,9 @@ static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pv
             e->removal_ctx = pvRemovalContext;
             if (--e->refs <= 0) {
                 g_lru_entries.erase(e);
-                drain->list.push_back(e);
+                e->next_retired = nullptr;
+                *tail = e;
+                tail = &e->next_retired;
             }
         }
         c->entries.clear();
@@ -1479,13 +1655,13 @@ static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pv
     lru_delete_retired(retired);
     tt::UnwindUndo drain_undo(drain, [](void *p) {
         auto *d = (LruDrain *)p;
-        for (size_t i = d->next; i < d->list.size(); i++) {
-            if (d->list[i]) { d->list[i]->magic = 0; delete d->list[i]; }
-        }
+        lru_delete_retired(d->head);
         delete d;
     });
-    while (drain->next < drain->list.size()) {
-        lru_entry *e = drain->list[drain->next++];
+    while (drain->head) {
+        lru_entry *e = drain->head;
+        drain->head = e->next_retired;
+        e->next_retired = nullptr;
         lru_destroy_entry(e);
     }
     drain_undo.end();
@@ -1548,10 +1724,9 @@ static WINAPI ULONG_PTR tt_I_CryptGetDefaultCryptProv(DWORD algid)
 
 static WINAPI BOOL tt_I_CryptReadTrustedPublisherDWORDValueFromRegistry(const WCHAR *name, DWORD *val)
 {
-    if (!val || !tt_mem_writable(val, sizeof(DWORD))) return fail(E_INVALIDARG_);
-    *val = 0;
-    size_t nlen = 0;
-    if (!name || !tt_peek_len(name, &nlen) || nlen == 0) return fail(ERROR_FILE_NOT_FOUND);
+    if (!val || !tt_mem_writable(val, sizeof(DWORD)) || !tt_poke(val, (DWORD)0)) return fail(E_INVALIDARG_);
+    std::u16string wname;
+    if (!name || !peek_wstr_local(name, wname) || wname.empty()) return fail(ERROR_FILE_NOT_FOUND);
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rc_t)(HANDLE);
@@ -1564,17 +1739,22 @@ static WINAPI BOOL tt_I_CryptReadTrustedPublisherDWORDValueFromRegistry(const WC
               (const WCHAR *)u"Software\\Policies\\Microsoft\\SystemCertificates\\TrustedPublisher\\Safer",
               0, 0x20019, &hk) != 0 || !hk)
         return fail(ERROR_FILE_NOT_FOUND);
-    DWORD type = 0, cb = sizeof(DWORD);
-    BOOL ok = rquery(hk, name, nullptr, &type, (BYTE *)val, &cb) == 0 && type == 4 && cb == sizeof(DWORD);
+    DWORD type = 0, cb = sizeof(DWORD), out_v = 0;
+    BOOL ok = rquery(hk, (const WCHAR *)wname.c_str(), nullptr, &type, (BYTE *)&out_v, &cb) == 0 && type == 4 && cb == sizeof(DWORD);
     rclose(hk);
-    if (!ok) tt_set_last_error(ERROR_FILE_NOT_FOUND);
-    return ok;
+    if (!ok) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if (!tt_mem_writable(val, sizeof(DWORD)) || !tt_poke(val, out_v)) return fail(E_INVALIDARG_);
+    return TRUE;
 }
 
 static WINAPI DWORD tt_I_CryptInstallOssGlobal(ULONG_PTR pglobal, DWORD flags, ULONG_PTR reserved)
 {
     (void)flags; (void)reserved;
     tt::ScopedLock lk(oss_lock);
+    if (!tt::try_vec_grow(g_oss_globals, g_oss_globals.size() + 1)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     g_oss_globals.push_back((void *)pglobal);
     return (DWORD)g_oss_globals.size() + kOssFirstHandle - 1;
 }
@@ -1600,6 +1780,10 @@ static WINAPI DWORD tt_I_CryptInstallAsn1Module(void *pModule, DWORD flags, void
         g_asn1_mod_free_slots.pop_back();
         g_asn1_mods[i] = { true, false, gen, 0, pModule, nullptr, nullptr };
         return (DWORD)(i + 1);
+    }
+    if (!tt::try_vec_grow(g_asn1_mods, g_asn1_mods.size() + 1)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
     }
     g_asn1_mods.push_back({ true, false, gen, 0, pModule, nullptr, nullptr });
     return (DWORD)g_asn1_mods.size();
@@ -1634,7 +1818,8 @@ static WINAPI BOOL tt_I_CryptUninstallAsn1Module(DWORD h)
         uint64_t keep_gen = g_asn1_mods[h - 1].gen;
         g_asn1_mods[h - 1] = {};
         g_asn1_mods[h - 1].gen = keep_gen;
-        g_asn1_mod_free_slots.push_back((size_t)(h - 1));
+        if (tt::try_vec_grow(g_asn1_mod_free_slots, g_asn1_mod_free_slots.size() + 1))
+            g_asn1_mod_free_slots.push_back((size_t)(h - 1));
     }
     if (enc) {
         auto fn = api<void (WINAPI *)(void *)>("msasn1", "ASN1_CloseEncoder");
@@ -1777,11 +1962,8 @@ static bool async_oid_parse(const char *oid, bool &is_int, ULONG_PTR &int_val, s
         int_val = v;
         return true;
     }
-    size_t len = 0;
-    if (!tt_safe_strnlen(oid, 1, 512, &len) || len == 0) return false;
     is_int = false;
-    str_val.assign(oid, len);
-    return true;
+    return peek_astr_local(oid, str_val, 512) && !str_val.empty();
 }
 
 static bool async_oid_eq(const async_param_item &it, bool is_int, ULONG_PTR iv, const std::string &sv)
@@ -1828,9 +2010,17 @@ static WINAPI BOOL tt_CryptCreateAsyncHandle(DWORD dwFlags, void **phAsync)
     if (!phAsync || !tt_mem_writable(phAsync, sizeof(void *))) return fail(E_INVALIDARG_);
     auto *h = new (std::nothrow) crypt_async_handle();
     if (!h) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    bool pushed = false;
     {
         tt::ScopedLock lk(g_async_lock);
-        g_async_handles.push_back(h);
+        if (tt::try_vec_grow(g_async_handles, g_async_handles.size() + 1)) {
+            g_async_handles.push_back(h);
+            pushed = true;
+        }
+    }
+    if (!pushed) {
+        delete h;
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
     if (!tt_poke_copy(phAsync, &h, sizeof h)) {
         tt::ScopedLock lk(g_async_lock);
@@ -1909,7 +2099,8 @@ static WINAPI BOOL tt_CryptSetAsyncParam(void *hAsync, const char *pszParamOid, 
         bool is_int = false; ULONG_PTR iv = 0; std::string sv;
         if (!hAsync || !async_oid_parse(pszParamOid, is_int, iv, sv)) return fail(E_INVALIDARG_);
         if (pfnFree && !tt_code_callable(pfnFree)) return fail(ERROR_INVALID_PARAMETER);
-        async_param_item old_item{};
+        PFN_CRYPT_ASYNC_PARAM_FREE_FUNC_ old_found_pfn = nullptr;
+        void *old_found_pv = nullptr;
         bool had_old = false;
         {
             tt::ScopedLock lk(g_async_lock);
@@ -1918,7 +2109,8 @@ static WINAPI BOOL tt_CryptSetAsyncParam(void *hAsync, const char *pszParamOid, 
             tt::ScopedLock hlk(h->lock);
             for (auto &it : h->params) {
                 if (async_oid_eq(it, is_int, iv, sv)) {
-                    old_item = it;
+                    old_found_pfn = it.pfn_free;
+                    old_found_pv = it.pv;
                     had_old = true;
                     it.pv = pvParam;
                     it.pfn_free = (PFN_CRYPT_ASYNC_PARAM_FREE_FUNC_)pfnFree;
@@ -1926,6 +2118,7 @@ static WINAPI BOOL tt_CryptSetAsyncParam(void *hAsync, const char *pszParamOid, 
                 }
             }
             if (!had_old) {
+                if (!tt::try_vec_grow(h->params, h->params.size() + 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
                 async_param_item ni;
                 ni.is_int_oid = is_int;
                 ni.int_oid = iv;
@@ -1935,18 +2128,18 @@ static WINAPI BOOL tt_CryptSetAsyncParam(void *hAsync, const char *pszParamOid, 
                 h->params.push_back(std::move(ni));
             }
         }
-        if (had_old && old_item.pfn_free && old_item.pv != pvParam &&
-            tt_code_callable((const void *)old_item.pfn_free)) {
-            old_pfn = old_item.pfn_free;
-            old_pv = old_item.pv;
-            old_is_int = old_item.is_int_oid;
-            old_int_oid = old_item.int_oid;
+        if (had_old && old_found_pfn && old_found_pv != pvParam &&
+            tt_code_callable((const void *)old_found_pfn)) {
+            old_pfn = old_found_pfn;
+            old_pv = old_found_pv;
+            old_is_int = is_int;
+            old_int_oid = iv;
             if (!old_is_int) {
-                if (old_item.str_oid.size() < sizeof(old_small_oid)) {
-                    memcpy(old_small_oid, old_item.str_oid.c_str(), old_item.str_oid.size() + 1u);
+                if (sv.size() < sizeof(old_small_oid)) {
+                    memcpy(old_small_oid, sv.c_str(), sv.size() + 1u);
                 } else {
-                    old_heap_oid = (char *)tt_heap_alloc(old_item.str_oid.size() + 1u, false);
-                    if (old_heap_oid) memcpy(old_heap_oid, old_item.str_oid.c_str(), old_item.str_oid.size() + 1u);
+                    old_heap_oid = (char *)tt_heap_alloc(sv.size() + 1u, false);
+                    if (old_heap_oid) memcpy(old_heap_oid, sv.c_str(), sv.size() + 1u);
                     else old_pfn = nullptr;
                 }
             }
@@ -2005,12 +2198,15 @@ static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwS
                                                  void *pvSubject, const CTL_CONTEXT *pCtlContext, DWORD dwFlags)
 {
     (void)dwEncodingType; (void)dwFlags;
-    if (!pvSubject || !pCtlContext || !tt_mem_readable(pCtlContext, sizeof(CTL_CONTEXT))) {
+    CTL_CONTEXT ctl_snap{};
+    if (!pvSubject || !pCtlContext || !tt_mem_readable(pCtlContext, sizeof(CTL_CONTEXT)) ||
+        !tt_peek_copy(&ctl_snap, pCtlContext, sizeof ctl_snap)) {
         tt_set_last_error(E_INVALIDARG_);
         return nullptr;
     }
-    CTL_INFO *info = pCtlContext->pCtlInfo;
-    if (!info || !tt_mem_readable(info, sizeof(CTL_INFO))) {
+    CTL_INFO info_snap{};
+    if (!ctl_snap.pCtlInfo || !tt_mem_readable(ctl_snap.pCtlInfo, sizeof(CTL_INFO)) ||
+        !tt_peek_copy(&info_snap, ctl_snap.pCtlInfo, sizeof info_snap)) {
         tt_set_last_error(E_NOT_FOUND);
         return nullptr;
     }
@@ -2022,45 +2218,51 @@ static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwS
         auto get_prop = api<BOOL (WINAPI *)(const CERT_CONTEXT *, DWORD, void *, DWORD *)>("crypt32", "CertGetCertificateContextProperty");
         BYTE hash[64]; DWORD cb = sizeof(hash);
         DWORD prop = 3 /* CERT_SHA1_HASH_PROP_ID */;
-        size_t oid_len = 0;
-        if (info->SubjectAlgorithm.pszObjId &&
-            tt_safe_strnlen(info->SubjectAlgorithm.pszObjId, 1, 128, &oid_len) &&
-            oid_len == 18 && memcmp(info->SubjectAlgorithm.pszObjId, "1.2.840.113549.2.5", 18) == 0)
+        std::string alg_oid;
+        if (info_snap.SubjectAlgorithm.pszObjId && peek_astr_local(info_snap.SubjectAlgorithm.pszObjId, alg_oid, 128) &&
+            alg_oid == "1.2.840.113549.2.5")
             prop = 4 /* CERT_MD5_HASH_PROP_ID */;
         if (get_prop && get_prop((const CERT_CONTEXT *)pvSubject, prop, hash, &cb) && cb > 0)
             id_bytes.assign(hash, hash + cb);
     } else if (dwSubjectType == CTL_ANY_SUBJECT_TYPE_) {
-        if (!tt_mem_readable(pvSubject, sizeof(CTL_ANY_SUBJECT_INFO_))) {
+        CTL_ANY_SUBJECT_INFO_ si{};
+        if (!tt_mem_readable(pvSubject, sizeof(CTL_ANY_SUBJECT_INFO_)) || !tt_peek_copy(&si, pvSubject, sizeof(si))) {
             tt_set_last_error(E_INVALIDARG_); return nullptr;
         }
-        CTL_ANY_SUBJECT_INFO_ si{};
-        memcpy(&si, pvSubject, sizeof(si));
         if (si.SubjectIdentifier.cbData > 0 && si.SubjectIdentifier.pbData &&
             tt_mem_readable(si.SubjectIdentifier.pbData, si.SubjectIdentifier.cbData)) {
             if (!tt::try_alloc_probe(si.SubjectIdentifier.cbData)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-            id_bytes.assign(si.SubjectIdentifier.pbData, si.SubjectIdentifier.pbData + si.SubjectIdentifier.cbData);
+            id_bytes.resize(si.SubjectIdentifier.cbData);
+            if (!tt_peek_copy(id_bytes.data(), si.SubjectIdentifier.pbData, si.SubjectIdentifier.cbData)) {
+                tt_set_last_error(E_INVALIDARG_); return nullptr;
+            }
         }
     } else {
         tt_set_last_error(E_INVALIDARG_);
         return nullptr;
     }
-    if (id_bytes.empty() || !info->rgCTLEntry || info->cCTLEntry == 0) {
+    if (id_bytes.empty() || !info_snap.rgCTLEntry || info_snap.cCTLEntry == 0) {
         tt_set_last_error(E_NOT_FOUND);
         return nullptr;
     }
-    DWORD count = info->cCTLEntry;
+    DWORD count = info_snap.cCTLEntry;
     size_t tbl_bytes = 0;
     if (!tt::checked_mul<size_t>(count, sizeof(CTL_ENTRY), &tbl_bytes) ||
-        (uintptr_t)info->rgCTLEntry + tbl_bytes < (uintptr_t)info->rgCTLEntry) {
+        (uintptr_t)info_snap.rgCTLEntry + tbl_bytes < (uintptr_t)info_snap.rgCTLEntry) {
         tt_set_last_error(E_INVALIDARG_);
         return nullptr;
     }
+    std::vector<BYTE> cand;
+    if (!tt::try_vec_grow(cand, id_bytes.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    cand.resize(id_bytes.size());
     for (DWORD i = 0; i < count; i++) {
-        CTL_ENTRY *e = &info->rgCTLEntry[i];
-        if (!tt_mem_readable(e, sizeof(CTL_ENTRY))) break;
-        if (e->SubjectIdentifier.cbData == id_bytes.size() && e->SubjectIdentifier.pbData &&
-            tt_mem_readable(e->SubjectIdentifier.pbData, e->SubjectIdentifier.cbData) &&
-            memcmp(e->SubjectIdentifier.pbData, id_bytes.data(), id_bytes.size()) == 0)
+        CTL_ENTRY *e = &info_snap.rgCTLEntry[i];
+        CTL_ENTRY ce{};
+        if (!tt_mem_readable(e, sizeof(CTL_ENTRY)) || !tt_peek_copy(&ce, e, sizeof ce)) break;
+        if (ce.SubjectIdentifier.cbData == id_bytes.size() && ce.SubjectIdentifier.pbData &&
+            tt_mem_readable(ce.SubjectIdentifier.pbData, ce.SubjectIdentifier.cbData) &&
+            tt_peek_copy(cand.data(), ce.SubjectIdentifier.pbData, id_bytes.size()) &&
+            memcmp(cand.data(), id_bytes.data(), id_bytes.size()) == 0)
             return e;
     }
     tt_set_last_error(E_NOT_FOUND);
@@ -2089,20 +2291,16 @@ static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPar
 {
     (void)dwPrevInnerContentType;
     if (pdwMsgType) {
-        if (!tt_mem_writable(pdwMsgType, sizeof(DWORD))) return fail(E_INVALIDARG_);
-        *pdwMsgType = 0;
+        if (!tt_mem_writable(pdwMsgType, sizeof(DWORD)) || !tt_poke(pdwMsgType, (DWORD)0)) return fail(E_INVALIDARG_);
     }
     if (pdwInnerContentType) {
-        if (!tt_mem_writable(pdwInnerContentType, sizeof(DWORD))) return fail(E_INVALIDARG_);
-        *pdwInnerContentType = 0;
+        if (!tt_mem_writable(pdwInnerContentType, sizeof(DWORD)) || !tt_poke(pdwInnerContentType, (DWORD)0)) return fail(E_INVALIDARG_);
     }
     if (ppXchgCert) {
-        if (!tt_mem_writable(ppXchgCert, sizeof(void *))) return fail(E_INVALIDARG_);
-        *ppXchgCert = nullptr;
+        if (!tt_mem_writable(ppXchgCert, sizeof(void *)) || !tt_poke(ppXchgCert, (const CERT_CONTEXT *)nullptr)) return fail(E_INVALIDARG_);
     }
     if (ppSignerCert) {
-        if (!tt_mem_writable(ppSignerCert, sizeof(void *))) return fail(E_INVALIDARG_);
-        *ppSignerCert = nullptr;
+        if (!tt_mem_writable(ppSignerCert, sizeof(void *)) || !tt_poke(ppSignerCert, (const CERT_CONTEXT *)nullptr)) return fail(E_INVALIDARG_);
     }
     if (pcbDecoded && !tt_mem_writable(pcbDecoded, sizeof(DWORD))) return fail(E_INVALIDARG_);
     if (!pbEncodedBlob || cbEncodedBlob == 0 || !tt_mem_readable(pbEncodedBlob, cbEncodedBlob))
@@ -2130,7 +2328,7 @@ static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPar
     }
     /* CMSG_DATA_FLAG = 1<<1, CMSG_SIGNED_FLAG = 1<<2, ..., CMSG_ENCRYPTED_FLAG = 1<<6 */
     DWORD flag_bit = (mtype >= 1 && mtype <= 6) ? (1u << mtype) : 0;
-    if (pdwMsgType) *pdwMsgType = mtype;
+    if (pdwMsgType && !tt_poke(pdwMsgType, mtype)) { close_msg(hmsg); return fail(E_INVALIDARG_); }
     if (flag_bit && !(dwMsgTypeFlags & flag_bit)) {
         close_msg(hmsg);
         return fail(E_UNEXPECTED_ENCODING);
@@ -2157,7 +2355,7 @@ static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPar
             DWORD inner_type = pdwInnerContentType ? query_inner_type() : 0;
             close_msg(hmsg);
             BOOL ok = ver_sig(pVerifyPara, dwSignerIndex, pbEncodedBlob, cbEncodedBlob, pbDecoded, pcbDecoded, ppSignerCert);
-            if (ok && pdwInnerContentType) *pdwInnerContentType = inner_type;
+            if (ok && pdwInnerContentType) (void)tt_poke(pdwInnerContentType, inner_type);
             return ok;
         }
     }
@@ -2168,7 +2366,7 @@ static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPar
             DWORD inner_type = pdwInnerContentType ? query_inner_type() : 0;
             close_msg(hmsg);
             BOOL ok = dec_env(pDecryptPara, pbEncodedBlob, cbEncodedBlob, pbDecoded, pcbDecoded, ppXchgCert);
-            if (ok && pdwInnerContentType) *pdwInnerContentType = inner_type;
+            if (ok && pdwInnerContentType) (void)tt_poke(pdwInnerContentType, inner_type);
             return ok;
         }
     }
@@ -2180,20 +2378,23 @@ static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPar
             close_msg(hmsg);
             return fail(e ? e : E_ASN1_CORRUPT);
         }
-        DWORD cap = *pcbDecoded;
-        *pcbDecoded = need;
+        DWORD cap = 0;
+        if (!tt_peek_u32(pcbDecoded, &cap) || !tt_poke(pcbDecoded, need)) { close_msg(hmsg); return fail(E_INVALIDARG_); }
         if (pbDecoded) {
             if (cap < need) { close_msg(hmsg); return fail(234 /* ERROR_MORE_DATA */); }
             if (need && !tt_mem_writable(pbDecoded, need)) { close_msg(hmsg); return fail(E_INVALIDARG_); }
-            if (!get_param(hmsg, 2, 0, pbDecoded, &need)) {
+            tt::TryBuf dec_buf;
+            if (need && !dec_buf.resize(need)) { close_msg(hmsg); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+            if (!get_param(hmsg, 2, 0, need ? dec_buf.bytes() : pbDecoded, &need)) {
                 DWORD e = tt_get_last_error();
                 close_msg(hmsg);
                 return fail(e ? e : E_ASN1_CORRUPT);
             }
-            *pcbDecoded = need;
+            if (need && !tt_poke_copy(pbDecoded, dec_buf.bytes(), need)) { close_msg(hmsg); return fail(E_INVALIDARG_); }
+            if (!tt_poke(pcbDecoded, need)) { close_msg(hmsg); return fail(E_INVALIDARG_); }
         }
     }
-    if (pdwInnerContentType) *pdwInnerContentType = query_inner_type();
+    if (pdwInnerContentType) (void)tt_poke(pdwInnerContentType, query_inner_type());
     close_msg(hmsg);
     tt_set_last_error(0);
     return TRUE;
@@ -2202,13 +2403,13 @@ static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPar
 static WINAPI BOOL tt_CryptSignMessageWithKey(void *pSignPara, const BYTE *pbToBeSigned, DWORD cbToBeSigned,
                                               BYTE *pbSignedBlob, DWORD *pcbSignedBlob)
 {
+    CRYPT_KEY_SIGN_MESSAGE_PARA_ sp{};
     if (!pSignPara || !tt_mem_readable(pSignPara, sizeof(CRYPT_KEY_SIGN_MESSAGE_PARA_)) ||
+        !tt_peek_copy(&sp, pSignPara, sizeof(sp)) ||
         !pcbSignedBlob || !tt_mem_writable(pcbSignedBlob, sizeof(DWORD)))
         return fail(E_INVALIDARG_);
     if (cbToBeSigned && (!pbToBeSigned || !tt_mem_readable(pbToBeSigned, cbToBeSigned)))
         return fail(E_INVALIDARG_);
-    CRYPT_KEY_SIGN_MESSAGE_PARA_ sp{};
-    memcpy(&sp, pSignPara, sizeof(sp));
     if (sp.cbSize < sizeof(CRYPT_KEY_SIGN_MESSAGE_PARA_) || !sp.hCryptProv)
         return fail(E_INVALIDARG_);
 
@@ -2219,31 +2420,43 @@ static WINAPI BOOL tt_CryptSignMessageWithKey(void *pSignPara, const BYTE *pbToB
     if (!create_hash || !hash_data || !sign_hash || !destroy_hash) return fail(E_NOTIMPL_);
 
     DWORD alg = 0x8004 /* CALG_SHA1 */;
-    size_t oid_len = 0;
-    if (sp.HashAlgorithm.pszObjId && tt_safe_strnlen(sp.HashAlgorithm.pszObjId, 1, 128, &oid_len)) {
-        if (oid_len == 22 && memcmp(sp.HashAlgorithm.pszObjId, "2.16.840.1.101.3.4.2.1", 22) == 0) alg = 0x800C /* CALG_SHA_256 */;
-        else if (oid_len == 18 && memcmp(sp.HashAlgorithm.pszObjId, "1.2.840.113549.2.5", 18) == 0) alg = 0x8003 /* CALG_MD5 */;
+    std::string alg_oid;
+    if (sp.HashAlgorithm.pszObjId && peek_astr_local(sp.HashAlgorithm.pszObjId, alg_oid, 128)) {
+        if (alg_oid == "2.16.840.1.101.3.4.2.1") alg = 0x800C /* CALG_SHA_256 */;
+        else if (alg_oid == "1.2.840.113549.2.5") alg = 0x8003 /* CALG_MD5 */;
     }
     ULONG_PTR hh = 0;
     if (!create_hash(sp.hCryptProv, alg, 0, 0, &hh)) return FALSE;
-    if (cbToBeSigned && !hash_data(hh, pbToBeSigned, cbToBeSigned, 0)) {
-        DWORD e = tt_get_last_error(); destroy_hash(hh); return fail(e);
+    if (cbToBeSigned) {
+        BYTE chunk[4096];
+        DWORD off = 0;
+        while (off < cbToBeSigned) {
+            DWORD take = (cbToBeSigned - off) > sizeof(chunk) ? (DWORD)sizeof(chunk) : (cbToBeSigned - off);
+            if (!tt_peek_copy(chunk, pbToBeSigned + off, take)) { destroy_hash(hh); return fail(E_INVALIDARG_); }
+            if (!hash_data(hh, chunk, take, 0)) {
+                DWORD e = tt_get_last_error(); destroy_hash(hh); return fail(e);
+            }
+            off += take;
+        }
     }
     DWORD sig_len = 0;
     if (!sign_hash(hh, sp.dwKeySpec ? sp.dwKeySpec : 2, nullptr, 0, nullptr, &sig_len)) {
         DWORD e = tt_get_last_error(); destroy_hash(hh); return fail(e);
     }
-    DWORD cap = *pcbSignedBlob;
-    *pcbSignedBlob = sig_len;
+    DWORD cap = 0;
+    if (!tt_peek_u32(pcbSignedBlob, &cap) || !tt_poke(pcbSignedBlob, sig_len)) { destroy_hash(hh); return fail(E_INVALIDARG_); }
     if (!pbSignedBlob) { destroy_hash(hh); return TRUE; }
     if (cap < sig_len) { destroy_hash(hh); return fail(234 /* ERROR_MORE_DATA */); }
     if (!tt_mem_writable(pbSignedBlob, sig_len)) { destroy_hash(hh); return fail(E_INVALIDARG_); }
-    BOOL ok = sign_hash(hh, sp.dwKeySpec ? sp.dwKeySpec : 2, nullptr, 0, pbSignedBlob, &sig_len);
+    tt::TryBuf sig_buf;
+    if (sig_len && !sig_buf.resize(sig_len)) { destroy_hash(hh); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+    BOOL ok = sign_hash(hh, sp.dwKeySpec ? sp.dwKeySpec : 2, nullptr, 0, sig_len ? sig_buf.bytes() : pbSignedBlob, &sig_len);
     DWORD e = tt_get_last_error();
     destroy_hash(hh);
-    if (!ok) tt_set_last_error(e);
-    else *pcbSignedBlob = sig_len;
-    return ok;
+    if (!ok) { tt_set_last_error(e); return FALSE; }
+    if ((sig_len && !tt_poke_copy(pbSignedBlob, sig_buf.bytes(), sig_len)) || !tt_poke(pcbSignedBlob, sig_len))
+        return fail(E_INVALIDARG_);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_CryptVerifyMessageSignatureWithKey(void *pVerifyPara, void *pPublicKeyInfo,
@@ -2253,8 +2466,10 @@ static WINAPI BOOL tt_CryptVerifyMessageSignatureWithKey(void *pVerifyPara, void
     if (!pVerifyPara || !tt_mem_readable(pVerifyPara, sizeof(CRYPT_KEY_VERIFY_MESSAGE_PARA_)) ||
         !pbSignedBlob || cbSignedBlob == 0 || !tt_mem_readable(pbSignedBlob, cbSignedBlob))
         return fail(E_INVALIDARG_);
-    if (pcbDecoded && !tt_mem_writable(pcbDecoded, sizeof(DWORD))) return fail(E_INVALIDARG_);
-    if (pbDecoded && (!pcbDecoded || (*pcbDecoded && !tt_mem_writable(pbDecoded, *pcbDecoded))))
+    DWORD dec_cap = 0;
+    if (pcbDecoded && (!tt_mem_writable(pcbDecoded, sizeof(DWORD)) || !tt_peek_u32(pcbDecoded, &dec_cap)))
+        return fail(E_INVALIDARG_);
+    if (pbDecoded && (!pcbDecoded || (dec_cap && !tt_mem_writable(pbDecoded, dec_cap))))
         return fail(E_INVALIDARG_);
     (void)pPublicKeyInfo;
     return fail(NTE_BAD_SIGNATURE_);
@@ -2265,9 +2480,11 @@ static WINAPI BOOL tt_CryptExportPKCS8(ULONG_PTR hCryptProv, DWORD dwKeySpec, ch
                                        DWORD *pcbPrivateKeyBlob)
 {
     (void)pszPrivateKeyObjId; (void)dwFlags; (void)pvAuxInfo;
-    if (!hCryptProv || !pcbPrivateKeyBlob || !tt_mem_writable(pcbPrivateKeyBlob, sizeof(DWORD)))
+    DWORD cap = 0;
+    if (!hCryptProv || !pcbPrivateKeyBlob || !tt_mem_writable(pcbPrivateKeyBlob, sizeof(DWORD)) ||
+        !tt_peek_u32(pcbPrivateKeyBlob, &cap))
         return fail(E_INVALIDARG_);
-    if (pbPrivateKeyBlob && *pcbPrivateKeyBlob && !tt_mem_writable(pbPrivateKeyBlob, *pcbPrivateKeyBlob))
+    if (pbPrivateKeyBlob && cap && !tt_mem_writable(pbPrivateKeyBlob, cap))
         return fail(E_INVALIDARG_);
     auto get_uk = api<BOOL (WINAPI *)(ULONG_PTR, DWORD, ULONG_PTR *)>("advapi32", "CryptGetUserKey");
     auto exp_k = api<BOOL (WINAPI *)(ULONG_PTR, ULONG_PTR, DWORD, DWORD, BYTE *, DWORD *)>("advapi32", "CryptExportKey");
@@ -2278,16 +2495,22 @@ static WINAPI BOOL tt_CryptExportPKCS8(ULONG_PTR hCryptProv, DWORD dwKeySpec, ch
     DWORD need = 0;
     BOOL ok = exp_k(hk, 0, 7 /* PRIVATEKEYBLOB */, 0, nullptr, &need);
     if (!ok) { DWORD e = tt_get_last_error(); des_k(hk); return fail(e ? e : NTE_BAD_KEY_); }
-    DWORD cap = *pcbPrivateKeyBlob;
-    *pcbPrivateKeyBlob = need;
+    if (!tt_poke(pcbPrivateKeyBlob, need)) { des_k(hk); return fail(E_INVALIDARG_); }
     if (!pbPrivateKeyBlob) { des_k(hk); return TRUE; }
     if (cap < need) { des_k(hk); return fail(234 /* ERROR_MORE_DATA */); }
-    ok = exp_k(hk, 0, 7, 0, pbPrivateKeyBlob, &need);
+    tt::TryBuf key_buf;
+    if (need && !key_buf.resize(need)) { des_k(hk); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+    ok = exp_k(hk, 0, 7, 0, need ? key_buf.bytes() : pbPrivateKeyBlob, &need);
     DWORD e = tt_get_last_error();
     des_k(hk);
-    if (!ok) tt_set_last_error(e);
-    else *pcbPrivateKeyBlob = need;
-    return ok;
+    if (!ok) {
+        if (key_buf.size()) OPENSSL_cleanse(key_buf.data(), key_buf.size());
+        tt_set_last_error(e);
+        return FALSE;
+    }
+    bool wrote = (!need || tt_poke_copy(pbPrivateKeyBlob, key_buf.bytes(), need)) && tt_poke(pcbPrivateKeyBlob, need);
+    if (key_buf.size()) OPENSSL_cleanse(key_buf.data(), key_buf.size());
+    return wrote ? TRUE : fail(E_INVALIDARG_);
 }
 
 static WINAPI BOOL tt_CryptImportPKCS8(CRYPT_PKCS8_IMPORT_PARAMS_ sPrivateKeyAndParams, DWORD dwFlags,
@@ -2295,8 +2518,8 @@ static WINAPI BOOL tt_CryptImportPKCS8(CRYPT_PKCS8_IMPORT_PARAMS_ sPrivateKeyAnd
 {
     (void)dwFlags; (void)pvAuxInfo;
     if (phCryptProv) {
-        if (!tt_mem_writable(phCryptProv, sizeof(ULONG_PTR))) return fail(E_INVALIDARG_);
-        *phCryptProv = 0;
+        if (!tt_mem_writable(phCryptProv, sizeof(ULONG_PTR)) || !tt_poke(phCryptProv, (ULONG_PTR)0))
+            return fail(E_INVALIDARG_);
     }
     if (!sPrivateKeyAndParams.PrivateKey.pbData || sPrivateKeyAndParams.PrivateKey.cbData == 0 ||
         !tt_mem_readable(sPrivateKeyAndParams.PrivateKey.pbData, sPrivateKeyAndParams.PrivateKey.cbData))
@@ -2423,21 +2646,6 @@ struct DefCtxObj {
     DWORD type = 0;
     DWORD flags = 0;
 };
-template <typename M>
-bool try_umap_insert_probe(const M &m) noexcept
-{
-    size_t need = sizeof(typename M::value_type) + 32u;
-    if (need < 64u) need = 64u;
-    size_t next_sz = 0;
-    if (!tt::checked_add(m.size(), (size_t)1u, &next_sz)) return false;
-    if (next_sz >= m.bucket_count()) {
-        size_t bc = m.bucket_count() < 16u ? 16u : m.bucket_count();
-        size_t rb = 0;
-        if (!tt::checked_mul(bc, 3u * sizeof(void *), &rb) || !tt::checked_add(need, rb, &need))
-            return false;
-    }
-    return tt::try_alloc_probe(need);
-}
 
 pthread_mutex_t g_cr26_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uintptr_t, ObjLocator *> g_locators;
@@ -2858,51 +3066,60 @@ static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
                                                    const WCHAR *computer, void *reserved, void *data, DWORD *cb)
 {
     (void)computer; (void)reserved;
-    if (!key_id || !tt_mem_readable(key_id, sizeof *key_id) || !cb || !tt_mem_writable(cb, sizeof *cb))
-        return fail(ERROR_INVALID_PARAMETER);
     BLOB kid{};
-    memcpy(&kid, key_id, sizeof kid);
+    DWORD caller_cb = 0;
+    if (!key_id || !tt_mem_readable(key_id, sizeof *key_id) || !tt_peek_copy(&kid, key_id, sizeof kid) ||
+        !cb || !tt_mem_writable(cb, sizeof *cb) || !tt_peek_u32(cb, &caller_cb))
+        return fail(ERROR_INVALID_PARAMETER);
     if (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData)))
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> kid_bytes;
     if (kid.cbData) {
         if (!tt::try_alloc_probe(kid.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         kid_bytes.resize(kid.cbData);
-        memcpy(kid_bytes.data(), kid.pbData, kid.cbData);
+        if (!tt_peek_copy(kid_bytes.data(), kid.pbData, kid.cbData)) return fail(ERROR_INVALID_PARAMETER);
     }
     BLOB local_kid{ (DWORD)kid_bytes.size(), kid_bytes.empty() ? nullptr : kid_bytes.data() };
-    DWORD caller_cb = 0;
-    memcpy(&caller_cb, cb, sizeof caller_cb);
     keyid_name k{ flags & 0x00FF0000u, hex_blob(&local_kid) };
     std::vector<BYTE> found;
-    bool hit = false;
+    bool hit = false, oom = false;
     DWORD err = ERROR_FILE_NOT_FOUND;   /* no such identifier (Win11 26100) */
-    pthread_mutex_lock(&keyid_lock);
-    keyid_load_one_locked(k);
-    auto it = g_keyids.find(k);
-    if (it != g_keyids.end()) {
-        err = keyid_corrupt(it->second) ? E_FILE_ERROR : E_NOT_FOUND;
-        for (const auto &p : it->second) if (err == E_NOT_FOUND && p.id == prop_id) { found = p.data; hit = true; break; }
+    {
+        tt::ScopedLock lk(keyid_lock);
+        keyid_load_one_locked(k);
+        auto it = g_keyids.find(k);
+        if (it != g_keyids.end()) {
+            err = keyid_corrupt(it->second) ? E_FILE_ERROR : E_NOT_FOUND;
+            for (const auto &p : it->second) {
+                if (err == E_NOT_FOUND && p.id == prop_id) {
+                    if (!p.data.empty()) {
+                        if (!tt::try_vec_grow(found, p.data.size())) { oom = true; break; }
+                        found.assign(p.data.begin(), p.data.end());
+                    }
+                    hit = true;
+                    break;
+                }
+            }
+        }
     }
-    pthread_mutex_unlock(&keyid_lock);
-    if (!hit) { *cb = 0; return fail(err); }
+    if (oom) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    if (!hit) { (void)tt_poke(cb, (DWORD)0); return fail(err); }
     if (prop_id == 2 /* CERT_KEY_PROV_INFO_PROP_ID */) {
         DWORD need = 0;
         if (!kpi_out(found, nullptr, &need)) return FALSE;
         if (data && caller_cb >= need && !tt_mem_writable(data, need)) return fail(ERROR_INVALID_PARAMETER);
         DWORD out_cb = caller_cb;
         BOOL ok = kpi_out(found, data, &out_cb);
-        *cb = out_cb;
+        if (!tt_poke(cb, out_cb)) return fail(ERROR_INVALID_PARAMETER);
         return ok;
     }
-    if (!data) { *cb = (DWORD)found.size(); return TRUE; }
-    if (caller_cb < found.size()) { *cb = (DWORD)found.size(); return fail(ERROR_MORE_DATA); }
+    if (!data) { return tt_poke(cb, (DWORD)found.size()) ? TRUE : fail(ERROR_INVALID_PARAMETER); }
+    if (caller_cb < found.size()) { (void)tt_poke(cb, (DWORD)found.size()); return fail(ERROR_MORE_DATA); }
     if (!found.empty()) {
-        if (!tt_mem_writable(data, found.size())) return fail(ERROR_INVALID_PARAMETER);
-        memcpy(data, found.data(), found.size());
+        if (!tt_mem_writable(data, found.size()) || !tt_poke_copy(data, found.data(), found.size()))
+            return fail(ERROR_INVALID_PARAMETER);
     }
-    *cb = (DWORD)found.size();
-    return TRUE;
+    return tt_poke(cb, (DWORD)found.size()) ? TRUE : fail(ERROR_INVALID_PARAMETER);
 }
 static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD prop_id, DWORD flags,
                                                        const WCHAR *computer, void *reserved, void *arg,
@@ -2918,38 +3135,63 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
     {
         keyid_name one{ flags & 0x00FF0000u, std::string() };
         if (key_id) {
-            if (!tt_mem_readable(key_id, sizeof *key_id)) { delete ks; return fail(ERROR_INVALID_PARAMETER); }
             BLOB kid{};
-            memcpy(&kid, key_id, sizeof kid);
+            if (!tt_mem_readable(key_id, sizeof *key_id) || !tt_peek_copy(&kid, key_id, sizeof kid)) {
+                delete ks; return fail(ERROR_INVALID_PARAMETER);
+            }
             if (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData))) {
                 delete ks; return fail(ERROR_INVALID_PARAMETER);
             }
             tt::TryBuf kid_bytes;
-            if (kid.cbData && !kid_bytes.append(kid.pbData, kid.cbData)) {
-                delete ks; return fail(ERROR_NOT_ENOUGH_MEMORY);
+            if (kid.cbData) {
+                if (!kid_bytes.resize(kid.cbData)) { delete ks; return fail(ERROR_NOT_ENOUGH_MEMORY); }
+                if (!tt_peek_copy(kid_bytes.data(), kid.pbData, kid.cbData)) { delete ks; return fail(ERROR_INVALID_PARAMETER); }
             }
             BLOB local_kid{ (DWORD)kid_bytes.size(), kid_bytes.size() ? (BYTE *)kid_bytes.data() : nullptr };
             one.second = hex_blob(&local_kid);
         }
         auto &snap = ks->snap;
-        pthread_mutex_lock(&keyid_lock);
-        auto take = [&](const std::string &hex, const std::vector<keyid_prop> &props) {
-            std::vector<keyid_prop> sel;
-            for (const auto &p : props) if (!prop_id || p.id == prop_id) sel.push_back(p);
-            if (!prop_id || !sel.empty()) snap.emplace_back(hex, std::move(sel));
-        };
-        if (key_id) {
-            keyid_load_one_locked(one);
-            auto it = g_keyids.find(one);
-            DWORD err = it == g_keyids.end() ? ERROR_FILE_NOT_FOUND : keyid_corrupt(it->second) ? E_FILE_ERROR : 0;
-            if (err) { pthread_mutex_unlock(&keyid_lock); delete ks; return fail(err); }
-            take(it->first.second, it->second);
-        } else {
-            keyid_load_all_locked(one.first);
-            for (const auto &e : g_keyids)
-                if (e.first.first == one.first && !keyid_corrupt(e.second)) take(e.first.second, e.second);
+        DWORD lock_err = 0;
+        {
+            tt::ScopedLock lk(keyid_lock);
+            auto take = [&](const std::string &hex, const std::vector<keyid_prop> &props) -> bool {
+                std::vector<keyid_prop> sel;
+                for (const auto &p : props) {
+                    if (prop_id && p.id != prop_id) continue;
+                    if (!tt::try_vec_grow(sel, sel.size() + 1)) { lock_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+                    keyid_prop cp;
+                    cp.id = p.id;
+                    if (!p.data.empty()) {
+                        if (!tt::try_vec_grow(cp.data, p.data.size())) { lock_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+                        cp.data.assign(p.data.begin(), p.data.end());
+                    }
+                    sel.push_back(std::move(cp));
+                }
+                if (!prop_id || !sel.empty()) {
+                    std::string hex_cp;
+                    if (!tt::try_str_reserve(hex_cp, hex.size()) || !tt::try_vec_grow(snap, snap.size() + 1)) {
+                        lock_err = ERROR_NOT_ENOUGH_MEMORY; return false;
+                    }
+                    hex_cp.assign(hex);
+                    snap.emplace_back(std::move(hex_cp), std::move(sel));
+                }
+                return true;
+            };
+            if (key_id) {
+                keyid_load_one_locked(one);
+                auto it = g_keyids.find(one);
+                lock_err = it == g_keyids.end() ? ERROR_FILE_NOT_FOUND : keyid_corrupt(it->second) ? E_FILE_ERROR : 0;
+                if (!lock_err) take(it->first.second, it->second);
+            } else {
+                keyid_load_all_locked(one.first);
+                for (const auto &e : g_keyids) {
+                    if (e.first.first == one.first && !keyid_corrupt(e.second)) {
+                        if (!take(e.first.second, e.second)) break;
+                    }
+                }
+            }
         }
-        pthread_mutex_unlock(&keyid_lock);
+        if (lock_err) { delete ks; return fail(lock_err); }
     }
     tt::UnwindUndo ks_undo(ks, [](void *p) { delete (KeyIdEnumState *)p; });
     auto align8 = [](size_t v) -> size_t { return (v + 7u) & ~(size_t)7u; };
@@ -3048,13 +3290,16 @@ static WINAPI BOOL tt_CryptCreateKeyIdentifierFromCSP(DWORD enc, const char *typ
                                                       DWORD flags, void *reserved, BYTE *hash, DWORD *cb)
 {
     (void)enc; (void)type; (void)flags; (void)reserved;
-    if (!pv || !cb_pv || !cb || !tt_mem_writable(cb, sizeof *cb)) return fail(ERROR_INVALID_PARAMETER);
-    if (!hash) { *cb = 20; return TRUE; }
-    if (*cb < 20) { *cb = 20; return fail(ERROR_MORE_DATA); }
+    DWORD cap = 0;
+    if (!pv || !cb_pv || !cb || !tt_mem_writable(cb, sizeof *cb) || !tt_peek_u32(cb, &cap))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (!hash) { return tt_poke(cb, (DWORD)20) ? TRUE : fail(ERROR_INVALID_PARAMETER); }
+    if (cap < 20) { (void)tt_poke(cb, (DWORD)20); return fail(ERROR_MORE_DATA); }
     if (!tt_mem_writable(hash, 20) || !tt_mem_readable(pv, cb_pv)) return fail(ERROR_INVALID_PARAMETER);
+    BYTE hbuf[20] = {};
     unsigned int outlen = 20;
-    if (!EVP_Digest(pv, cb_pv, hash, &outlen, EVP_sha1(), nullptr)) return fail(E_BAD_ENCODE);
-    *cb = outlen;
+    if (!digest_guest_bytes((const BYTE *)pv, cb_pv, EVP_sha1(), hbuf, &outlen)) return fail(E_BAD_ENCODE);
+    if (!tt_poke_copy(hash, hbuf, outlen) || !tt_poke(cb, (DWORD)outlen)) return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 
@@ -3088,10 +3333,11 @@ static WINAPI BOOL tt_CertEnumSubjectInSortedCTL(const CTL_CONTEXT *ctl, void **
 {
     CTL_CONTEXT cs{};
     CTL_INFO ci{};
+    void *st_raw = nullptr;
     if (!ctl || !tt_peek_copy(&cs, ctl, sizeof cs) || !cs.pCtlInfo || !tt_peek_copy(&ci, cs.pCtlInfo, sizeof ci) ||
-        !state || !tt_mem_writable(state, sizeof *state))
+        !state || !tt_mem_writable(state, sizeof *state) || !tt_peek_ptr(state, &st_raw))
         return fail(ERROR_INVALID_PARAMETER);
-    uintptr_t idx = (uintptr_t)*state;
+    uintptr_t idx = (uintptr_t)st_raw;
     if (idx >= ci.cCTLEntry || !ci.rgCTLEntry) return fail(E_NOT_FOUND);
     size_t off = 0;
     uintptr_t addr = 0;
@@ -3100,43 +3346,49 @@ static WINAPI BOOL tt_CertEnumSubjectInSortedCTL(const CTL_CONTEXT *ctl, void **
         return fail(ERROR_INVALID_PARAMETER);
     CTL_ENTRY e{};
     if (!tt_peek_copy(&e, (const void *)addr, sizeof e)) return fail(ERROR_INVALID_PARAMETER);
-    if (enc_id && tt_mem_writable(enc_id, sizeof *enc_id)) *enc_id = e.SubjectIdentifier;
-    if (enc_attr && tt_mem_writable(enc_attr, sizeof *enc_attr)) { enc_attr->cbData = 0; enc_attr->pbData = nullptr; }
-    *state = (void *)(idx + 1);
+    if (enc_id && tt_mem_writable(enc_id, sizeof *enc_id)) (void)tt_poke_copy(enc_id, &e.SubjectIdentifier, sizeof *enc_id);
+    if (enc_attr && tt_mem_writable(enc_attr, sizeof *enc_attr)) (void)tt_poke_zero(enc_attr, sizeof *enc_attr);
+    if (!tt_poke(state, (void *)(idx + 1))) return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 static WINAPI BOOL tt_CertFindSubjectInSortedCTL(const BLOB *subj_id, const CTL_CONTEXT *ctl, DWORD flags, void *res, BLOB *enc_attr)
 {
     (void)flags; (void)res;
-    if (!ctl || !tt_mem_readable(ctl, sizeof *ctl) || !subj_id || !tt_mem_readable(subj_id, sizeof *subj_id))
-        return fail(ERROR_INVALID_PARAMETER);
     CTL_CONTEXT ctl_snap{};
-    memcpy(&ctl_snap, ctl, sizeof ctl_snap);
-    if (!ctl_snap.pCtlInfo || !tt_mem_readable(ctl_snap.pCtlInfo, sizeof(CTL_INFO)))
+    BLOB subj{};
+    if (!ctl || !tt_mem_readable(ctl, sizeof *ctl) || !tt_peek_copy(&ctl_snap, ctl, sizeof ctl_snap) ||
+        !subj_id || !tt_mem_readable(subj_id, sizeof *subj_id) || !tt_peek_copy(&subj, subj_id, sizeof subj))
         return fail(ERROR_INVALID_PARAMETER);
     CTL_INFO info_snap{};
-    memcpy(&info_snap, ctl_snap.pCtlInfo, sizeof info_snap);
-    BLOB subj{};
-    memcpy(&subj, subj_id, sizeof subj);
+    if (!ctl_snap.pCtlInfo || !tt_mem_readable(ctl_snap.pCtlInfo, sizeof(CTL_INFO)) ||
+        !tt_peek_copy(&info_snap, ctl_snap.pCtlInfo, sizeof info_snap))
+        return fail(ERROR_INVALID_PARAMETER);
     if (subj.cbData && (!subj.pbData || !tt_mem_readable(subj.pbData, subj.cbData)))
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> subj_bytes;
     if (subj.cbData) {
         if (!tt::try_alloc_probe(subj.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         subj_bytes.resize(subj.cbData);
-        memcpy(subj_bytes.data(), subj.pbData, subj.cbData);
+        if (!tt_peek_copy(subj_bytes.data(), subj.pbData, subj.cbData)) return fail(ERROR_INVALID_PARAMETER);
     }
-    if (enc_attr && tt_mem_writable(enc_attr, sizeof *enc_attr)) { enc_attr->cbData = 0; enc_attr->pbData = nullptr; }
+    if (enc_attr && tt_mem_writable(enc_attr, sizeof *enc_attr)) (void)tt_poke_zero(enc_attr, sizeof *enc_attr);
     DWORD cnt = info_snap.cCTLEntry;
     size_t bytes = 0;
     if (cnt && (!info_snap.rgCTLEntry || __builtin_mul_overflow((size_t)cnt, sizeof(CTL_ENTRY), &bytes) ||
                 !tt_mem_readable(info_snap.rgCTLEntry, bytes)))
         return fail(ERROR_INVALID_PARAMETER);
+    std::vector<BYTE> id_buf;
+    if (subj.cbData) {
+        if (!tt::try_vec_grow(id_buf, subj.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        id_buf.resize(subj.cbData);
+    }
     for (DWORD i = 0; i < cnt; i++) {
         BLOB id{};
-        memcpy(&id, &info_snap.rgCTLEntry[i].SubjectIdentifier, sizeof id);
+        if (!tt_peek_copy(&id, &info_snap.rgCTLEntry[i].SubjectIdentifier, sizeof id)) return fail(ERROR_INVALID_PARAMETER);
         if (id.cbData == subj.cbData &&
-            (!id.cbData || (id.pbData && tt_mem_readable(id.pbData, id.cbData) && memcmp(id.pbData, subj_bytes.data(), id.cbData) == 0)))
+            (!id.cbData || (id.pbData && tt_mem_readable(id.pbData, id.cbData) &&
+                            tt_peek_copy(id_buf.data(), id.pbData, id.cbData) &&
+                            memcmp(id_buf.data(), subj_bytes.data(), id.cbData) == 0)))
             return TRUE;
     }
     return fail(E_NOT_FOUND);
@@ -3146,22 +3398,26 @@ static WINAPI BOOL tt_CertCreateCTLEntryFromCertificateContextProperties(const C
                                                                         CTL_ENTRY *entry, DWORD *cb)
 {
     (void)copt; (void)opt_ids; (void)flags; (void)res;
-    if (!cert || !tt_mem_readable(cert, sizeof *cert) || !cb || !tt_mem_writable(cb, sizeof *cb))
+    CERT_CONTEXT cs{};
+    DWORD cap = 0;
+    if (!cert || !tt_mem_readable(cert, sizeof *cert) || !tt_peek_copy(&cs, cert, sizeof cs) ||
+        !cb || !tt_mem_writable(cb, sizeof *cb) || !tt_peek_u32(cb, &cap))
         return fail(ERROR_INVALID_PARAMETER);
     DWORD need = (DWORD)(sizeof(CTL_ENTRY) + 20);
-    if (!entry) { *cb = need; return TRUE; }
-    if (*cb < need) { *cb = need; return fail(ERROR_MORE_DATA); }
+    if (!entry) { return tt_poke(cb, need) ? TRUE : fail(ERROR_INVALID_PARAMETER); }
+    if (cap < need) { (void)tt_poke(cb, need); return fail(ERROR_MORE_DATA); }
     if (!tt_mem_writable(entry, need)) return fail(ERROR_INVALID_PARAMETER);
-    memset(entry, 0, need);
-    BYTE *hash = (BYTE *)(entry + 1);
-    CERT_CONTEXT cs;
-    memcpy(&cs, cert, sizeof cs);
+    BYTE hbuf[20] = {};
     unsigned int hlen = 20;
-    if (cs.pbCertEncoded && cs.cbCertEncoded && tt_mem_readable(cs.pbCertEncoded, cs.cbCertEncoded))
-        EVP_Digest(cs.pbCertEncoded, cs.cbCertEncoded, hash, &hlen, EVP_sha1(), nullptr);
-    entry->SubjectIdentifier.cbData = hlen;
-    entry->SubjectIdentifier.pbData = hash;
-    *cb = need;
+    if (cs.pbCertEncoded && cs.cbCertEncoded && tt_mem_readable(cs.pbCertEncoded, cs.cbCertEncoded)) {
+        if (!digest_guest_bytes(cs.pbCertEncoded, cs.cbCertEncoded, EVP_sha1(), hbuf, &hlen))
+            hlen = 20;
+    }
+    CTL_ENTRY tmp{};
+    tmp.SubjectIdentifier.cbData = hlen;
+    tmp.SubjectIdentifier.pbData = (BYTE *)(entry + 1);
+    if (!tt_poke_copy(entry, &tmp, sizeof tmp) || !tt_poke_copy(entry + 1, hbuf, 20) || !tt_poke(cb, need))
+        return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 static WINAPI BOOL tt_CertSetCertificateContextPropertiesFromCTLEntry(const CERT_CONTEXT *cert, const CTL_ENTRY *entry, DWORD flags)
@@ -3180,26 +3436,26 @@ static WINAPI BOOL tt_CertSelectCertificateChains(const void *sel_ctx, DWORD fla
                                                   const void *rgcrit, void *store, DWORD *cchains, const void ***pchains)
 {
     (void)sel_ctx; (void)flags; (void)chain_para; (void)ccrit; (void)rgcrit; (void)store;
-    if (!cchains || !tt_mem_writable(cchains, sizeof *cchains) || !pchains || !tt_mem_writable(pchains, sizeof *pchains))
+    if (!cchains || !tt_mem_writable(cchains, sizeof *cchains) || !pchains || !tt_mem_writable(pchains, sizeof *pchains) ||
+        !tt_poke(cchains, (DWORD)0) || !tt_poke(pchains, (const void **)nullptr))
         return fail(ERROR_INVALID_PARAMETER);
-    *cchains = 0; *pchains = nullptr;
     return TRUE;
 }
 static WINAPI BOOL tt_CertIsWeakHash(DWORD type, const WCHAR *obj_id, DWORD chain_flags, const void *cert, const FT *ts, const WCHAR *usage)
 {
     (void)type; (void)chain_flags; (void)cert; (void)ts; (void)usage;
     if (!obj_id) return FALSE;
-    size_t n = 0;
-    if (!tt_peek_len(obj_id, &n)) return FALSE;
-    return is_weak_hash_name_or_oid(obj_id) ? TRUE : FALSE;
+    std::u16string ws;
+    if (!peek_wstr_local(obj_id, ws)) return FALSE;
+    return is_weak_hash_name_or_oid((const WCHAR *)ws.c_str()) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_CertIsStrongHashToSign(const void *sig_alg, const WCHAR *hash_alg, const CERT_CONTEXT *cert)
 {
     (void)sig_alg; (void)cert;
     if (hash_alg) {
-        size_t n = 0;
-        if (!tt_peek_len(hash_alg, &n)) return fail(ERROR_INVALID_PARAMETER);
-        return is_weak_hash_name_or_oid(hash_alg) ? FALSE : TRUE;
+        std::u16string ws;
+        if (!peek_wstr_local(hash_alg, ws)) return fail(ERROR_INVALID_PARAMETER);
+        return is_weak_hash_name_or_oid((const WCHAR *)ws.c_str()) ? FALSE : TRUE;
     }
     return TRUE;
 }
@@ -3207,9 +3463,9 @@ static WINAPI BOOL tt_CertRetrieveLogoOrBiometricInfo(const CERT_CONTEXT *cert, 
                                                       DWORD timeout, DWORD reserved, void *aux, BYTE **data, DWORD *cb, WCHAR **mime)
 {
     (void)oid; (void)flags; (void)timeout; (void)reserved; (void)aux;
-    if (data && tt_mem_writable(data, sizeof *data)) *data = nullptr;
-    if (cb && tt_mem_writable(cb, sizeof *cb)) *cb = 0;
-    if (mime && tt_mem_writable(mime, sizeof *mime)) *mime = nullptr;
+    if (data && tt_mem_writable(data, sizeof *data)) (void)tt_poke(data, (BYTE *)nullptr);
+    if (cb && tt_mem_writable(cb, sizeof *cb)) (void)tt_poke(cb, (DWORD)0);
+    if (mime && tt_mem_writable(mime, sizeof *mime)) (void)tt_poke(mime, (WCHAR *)nullptr);
     if (!cert || !tt_mem_readable(cert, sizeof *cert)) return fail(ERROR_INVALID_PARAMETER);
     return fail(E_NOT_FOUND);
 }
@@ -3224,9 +3480,9 @@ static WINAPI BOOL tt_CryptExportPublicKeyInfoFromBCryptKeyHandle(HANDLE key, DW
     if (!cb || !tt_mem_writable(cb, sizeof *cb)) return fail(ERROR_INVALID_PARAMETER);
     std::string caller_oid;
     if (oid) {
-        size_t n = 0;
-        if (!tt_peek_len(oid, &n)) return fail(ERROR_INVALID_PARAMETER);
-        if (n > 0) caller_oid.assign(oid, n);
+        bool oom = false;
+        if (!peek_astr_local(oid, caller_oid, SIZE_MAX, &oom))
+            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
     }
     typedef LONG (WINAPI *exp_fn_t)(HANDLE, HANDLE, const WCHAR *, BYTE *, ULONG, ULONG *, ULONG);
     auto pExport = api<exp_fn_t>("bcrypt", "BCryptExportKey");
@@ -3703,15 +3959,17 @@ static WINAPI BOOL tt_CryptRetrieveTimeStamp(const WCHAR *url, DWORD flags, DWOR
         (tsa && !tt_mem_writable(tsa, sizeof *tsa)) ||
         (store && !tt_mem_writable(store, sizeof *store)))
         return fail(ERROR_INVALID_PARAMETER);
-    size_t ulen = 0;
-    if (!url || !tt_peek_len(url, &ulen) || !ulen) return fail(ERROR_INVALID_PARAMETER);
+    std::u16string url_w;
+    bool url_oom = false;
+    if (!url || !peek_wstr_local(url, url_w, &url_oom) || url_w.empty())
+        return fail(url_oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
     if (data_len && (!data || !tt_mem_readable(data, data_len))) return fail(ERROR_INVALID_PARAMETER);
 
     std::string use_oid = "1.3.14.3.2.26"; /* SHA-1 default per MSDN */
     if (hash_oid) {
-        size_t olen = 0;
-        if (!tt_peek_len(hash_oid, &olen) || !olen) return fail(ERROR_INVALID_PARAMETER);
-        use_oid.assign(hash_oid, olen);
+        bool oom = false;
+        if (!peek_astr_local(hash_oid, use_oid, SIZE_MAX, &oom) || use_oid.empty())
+            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
     }
     const EVP_MD *md = md_of_oid(use_oid.c_str());
     if (!md) return fail(ERROR_INVALID_PARAMETER);
@@ -3720,12 +3978,12 @@ static WINAPI BOOL tt_CryptRetrieveTimeStamp(const WCHAR *url, DWORD flags, DWOR
     if (flags & 0x00000001u /* TIMESTAMP_DONT_HASH_DATA */) {
         if (!data_len) return fail(ERROR_INVALID_PARAMETER);
         if (!tt::try_alloc_probe(data_len)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-        digest.assign(data, data + data_len);
+        digest.resize(data_len);
+        if (!tt_peek_copy(digest.data(), data, data_len)) return fail(ERROR_INVALID_PARAMETER);
     } else {
         BYTE dbuf[64];
         unsigned int dlen = 0;
-        static const BYTE empty_b = 0;
-        if (!EVP_Digest(data_len ? data : &empty_b, data_len, dbuf, &dlen, md, nullptr))
+        if (!digest_guest_bytes(data, data_len, md, dbuf, &dlen))
             return fail(E_BAD_ENCODE);
         digest.assign(dbuf, dbuf + dlen);
     }
@@ -3735,15 +3993,15 @@ static WINAPI BOOL tt_CryptRetrieveTimeStamp(const WCHAR *url, DWORD flags, DWOR
     std::vector<BYTE> req_nonce;
     BOOL req_certs = FALSE;
     if (para) {
-        if (!tt_mem_readable(para, sizeof(CRYPT_TIMESTAMP_PARA_))) return fail(ERROR_INVALID_PARAMETER);
         CRYPT_TIMESTAMP_PARA_ ps{};
-        memcpy(&ps, para, sizeof(ps));
+        if (!tt_mem_readable(para, sizeof(CRYPT_TIMESTAMP_PARA_)) || !tt_peek_copy(&ps, para, sizeof(ps)))
+            return fail(ERROR_INVALID_PARAMETER);
         req_certs = ps.fRequestCerts;
         if (ps.pszTSAPolicyId) {
-            size_t plen = 0;
-            if (!tt_peek_len(ps.pszTSAPolicyId, &plen)) return fail(ERROR_INVALID_PARAMETER);
-            if (plen) {
-                req_policy.assign(ps.pszTSAPolicyId, plen);
+            bool oom = false;
+            if (!peek_astr_local(ps.pszTSAPolicyId, req_policy, SIZE_MAX, &oom))
+                return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+            if (!req_policy.empty()) {
                 if (!oid_encode(req_policy.c_str(), req_policy_der)) return fail(ERROR_INVALID_PARAMETER);
             }
         }
@@ -3751,7 +4009,9 @@ static WINAPI BOOL tt_CryptRetrieveTimeStamp(const WCHAR *url, DWORD flags, DWOR
             if (!ps.Nonce.pbData || !tt_mem_readable(ps.Nonce.pbData, ps.Nonce.cbData))
                 return fail(ERROR_INVALID_PARAMETER);
             if (!tt::try_alloc_probe(ps.Nonce.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            req_nonce.assign(ps.Nonce.pbData, ps.Nonce.pbData + ps.Nonce.cbData);
+            req_nonce.resize(ps.Nonce.cbData);
+            if (!tt_peek_copy(req_nonce.data(), ps.Nonce.pbData, ps.Nonce.cbData))
+                return fail(ERROR_INVALID_PARAMETER);
         }
     }
 
@@ -3771,7 +4031,7 @@ static WINAPI BOOL tt_CryptRetrieveTimeStamp(const WCHAR *url, DWORD flags, DWOR
     std::vector<BYTE> req_der = der_wrap(0x30, req_body);
 
     tt::TryBuf resp_der;
-    if (!cr26_http_post(w2u(url), "application/timestamp-query", "application/timestamp-reply",
+    if (!cr26_http_post(w2u((const WCHAR *)url_w.c_str()), "application/timestamp-query", "application/timestamp-reply",
                         req_der.data(), req_der.size(), timeout ? timeout : 15000, resp_der))
         return fail(E_NOT_FOUND);
 
@@ -3847,8 +4107,7 @@ static WINAPI BOOL tt_CryptVerifyTimeStampSignature(const BYTE *ts_enc, DWORD ts
             const EVP_MD *md = md_of_oid(tc->pTimeStamp->HashAlgorithm.pszObjId);
             BYTE dbuf[64];
             unsigned int dlen = 0;
-            static const BYTE empty_b = 0;
-            if (!md || !EVP_Digest(data_len ? data : &empty_b, data_len, dbuf, &dlen, md, nullptr) ||
+            if (!md || !digest_guest_bytes(data, data_len, md, dbuf, &dlen) ||
                 dlen != tc->pTimeStamp->HashedMessage.cbData ||
                 memcmp(dbuf, tc->pTimeStamp->HashedMessage.pbData, dlen) != 0) {
                 tt_LocalFree(local_ctx);
@@ -3871,8 +4130,8 @@ static WINAPI BOOL tt_CryptUpdateProtectedState(void *sid, const WCHAR *old_pwd,
 {
     auto fn = api<BOOL (WINAPI *)(void *, const WCHAR *, DWORD, DWORD *, DWORD *)>("dpapi", "CryptUpdateProtectedState");
     if (fn) return fn(sid, old_pwd, flags, unchanged, recovered);
-    if (unchanged && tt_mem_writable(unchanged, sizeof *unchanged)) *unchanged = 0;
-    if (recovered && tt_mem_writable(recovered, sizeof *recovered)) *recovered = 0;
+    if (unchanged && tt_mem_writable(unchanged, sizeof *unchanged)) (void)tt_poke(unchanged, (DWORD)0);
+    if (recovered && tt_mem_writable(recovered, sizeof *recovered)) (void)tt_poke(recovered, (DWORD)0);
     return TRUE;
 }
 
@@ -3885,7 +4144,7 @@ static WINAPI DWORD tt_I_CertDiagControl(DWORD cmd, void *in, DWORD in_len)
 static WINAPI BOOL tt_I_CertProcessSslHandshake(void *ctx, const BYTE *in, DWORD in_len, BYTE *out, DWORD *out_len, DWORD flags)
 {
     (void)ctx; (void)in; (void)in_len; (void)out; (void)flags;
-    if (out_len && tt_mem_writable(out_len, sizeof *out_len)) *out_len = 0;
+    if (out_len && tt_mem_writable(out_len, sizeof *out_len)) (void)tt_poke(out_len, (DWORD)0);
     return TRUE;
 }
 static WINAPI BOOL tt_I_CertFinishSslHandshake(void *ctx, void *a2, void *a3, void *a4)
@@ -3894,8 +4153,8 @@ static WINAPI DWORD tt_I_CertProtectFunction(DWORD func_id, DWORD flags, const W
                                              BYTE **out_b, DWORD *out_len)
 {
     (void)func_id; (void)flags; (void)in; (void)in_b; (void)in_len;
-    if (out_b && tt_mem_writable(out_b, sizeof *out_b)) *out_b = nullptr;
-    if (out_len && tt_mem_writable(out_len, sizeof *out_len)) *out_len = 0;
+    if (out_b && tt_mem_writable(out_b, sizeof *out_b)) (void)tt_poke(out_b, (BYTE *)nullptr);
+    if (out_len && tt_mem_writable(out_len, sizeof *out_len)) (void)tt_poke(out_len, (DWORD)0);
     return ERROR_NOT_SUPPORTED;
 }
 static WINAPI DWORD tt_I_CertSrvProtectFunction(void *rpc_h, DWORD func_id, DWORD flags, const WCHAR *in, const BYTE *in_b,
@@ -3961,9 +4220,10 @@ static WINAPI void tt_I_CryptWalkAllLruCacheEntries(void *cache, BOOL (WINAPI *c
         tt::ScopedLock lk(lru_table_lock);
         auto *c = (lru_cache *)cache;
         if (c && g_lru_caches.count(c) && c->magic == 0x4355524Cu) {
-            walk->snap.reserve(c->entries.size());
-            for (lru_entry *e : c->entries) { e->refs++; walk->snap.push_back(e); }
-            if (!walk->snap.empty()) walk_undo.held(walk);
+            if (tt::try_vec_grow(walk->snap, c->entries.size())) {
+                for (lru_entry *e : c->entries) { e->refs++; walk->snap.push_back(e); }
+                if (!walk->snap.empty()) walk_undo.held(walk);
+            }
         }
     }
     if (walk->snap.empty()) { delete walk; return; }
@@ -3986,8 +4246,8 @@ static WINAPI BOOL tt_I_CryptGetFileVersion(const WCHAR *file, DWORD *hi, DWORD 
         return fail(ERROR_INVALID_PARAMETER);
     size_t n = 0;
     if (!file || !tt_safe_cwcsnlen(file, 32768, &n) || !n) return fail(ERROR_INVALID_PARAMETER);
-    *hi = (10u << 16) | 0u;
-    *lo = (26100u << 16) | 1u;
+    if (!tt_poke(hi, (DWORD)((10u << 16) | 0u)) || !tt_poke(lo, (DWORD)((26100u << 16) | 1u)))
+        return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 static WINAPI BOOL tt_I_CryptRegisterSmartCardStore(void *store, void *a2, void *a3, void *a4, void *a5)
@@ -4014,16 +4274,16 @@ static WINAPI BOOL tt_I_CryptAddSmartCardCertToStore(void *store, const BLOB *ce
                                                     const WCHAR *prov, DWORD prov_type)
 {
     (void)cont; (void)prov; (void)prov_type;
-    if (!store || !cert || !tt_mem_readable(cert, sizeof *cert)) return fail(ERROR_INVALID_PARAMETER);
     BLOB csnap{};
-    memcpy(&csnap, cert, sizeof csnap);
+    if (!store || !cert || !tt_mem_readable(cert, sizeof *cert) || !tt_peek_copy(&csnap, cert, sizeof csnap))
+        return fail(ERROR_INVALID_PARAMETER);
     if (csnap.cbData && (!csnap.pbData || !tt_mem_readable(csnap.pbData, csnap.cbData)))
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> cbytes;
     if (csnap.cbData) {
         if (!tt::try_alloc_probe(csnap.cbData)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         cbytes.resize(csnap.cbData);
-        memcpy(cbytes.data(), csnap.pbData, csnap.cbData);
+        if (!tt_peek_copy(cbytes.data(), csnap.pbData, csnap.cbData)) return fail(ERROR_INVALID_PARAMETER);
     }
     auto add_fn = api<BOOL (WINAPI *)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **)>("crypt32", "CertAddEncodedCertificateToStore");
     return add_fn ? add_fn(store, 1 /* X509_ASN_ENCODING */, cbytes.empty() ? nullptr : cbytes.data(), csnap.cbData, 3 /* REPLACE_EXISTING */, nullptr) : fail(E_NOT_FOUND);
@@ -4226,31 +4486,53 @@ static WINAPI BOOL tt_I_PFXDecrypt(const char *pszObjId, const BYTE *pbParams, D
 
     DWORD need = (DWORD)plain_len;
     DWORD have = 0;
-    memcpy(&have, pcbOutput, sizeof(have));
-    memcpy(pcbOutput, &need, sizeof(need));
+    if (!tt_peek_u32(pcbOutput, &have) || !tt_poke(pcbOutput, need)) return fail(ERROR_INVALID_PARAMETER);
     if (!pbOutput) return TRUE;
     if (have < need) return fail(ERROR_MORE_DATA);
     if (need > 0) {
-        if (!tt_mem_writable(pbOutput, need)) return fail(ERROR_INVALID_PARAMETER);
-        memcpy(pbOutput, plain.data(), need);
+        if (!tt_mem_writable(pbOutput, need) || !tt_poke_copy(pbOutput, plain.data(), need))
+            return fail(ERROR_INVALID_PARAMETER);
     }
     return TRUE;
 }
 static WINAPI BOOL tt_I_PFXHMAC(const BYTE *key, DWORD key_len, const BYTE *data, DWORD data_len, BYTE *mac, DWORD *mac_len,
                                 ULONG_PTR /* a7 */, ULONG_PTR /* a8 */, ULONG_PTR /* a9 */, ULONG_PTR /* a10 */)
 {
-    if (!mac_len || !tt_mem_writable(mac_len, sizeof *mac_len) || key_len > (DWORD)INT_MAX) return fail(ERROR_INVALID_PARAMETER);
+    DWORD cap = 0;
+    if (!mac_len || !tt_mem_writable(mac_len, sizeof *mac_len) || !tt_peek_u32(mac_len, &cap) || key_len > (DWORD)INT_MAX)
+        return fail(ERROR_INVALID_PARAMETER);
     if ((key_len && (!key || !tt_mem_readable(key, key_len))) || (data_len && (!data || !tt_mem_readable(data, data_len))))
         return fail(ERROR_INVALID_PARAMETER);
-    if (!mac) { *mac_len = 20; return TRUE; }
-    if (*mac_len < 20) { *mac_len = 20; return fail(ERROR_MORE_DATA); }
+    if (!mac) { return tt_poke(mac_len, (DWORD)20) ? TRUE : fail(ERROR_INVALID_PARAMETER); }
+    if (cap < 20) { (void)tt_poke(mac_len, (DWORD)20); return fail(ERROR_MORE_DATA); }
     if (!tt_mem_writable(mac, 20)) return fail(ERROR_INVALID_PARAMETER);
+    tt::TryBuf key_snap, data_snap;
+    if (key_len) {
+        if (!key_snap.resize(key_len)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!tt_peek_copy(key_snap.data(), key, key_len)) {
+            OPENSSL_cleanse(key_snap.data(), key_snap.size());
+            return fail(ERROR_INVALID_PARAMETER);
+        }
+    }
+    if (data_len) {
+        if (!data_snap.resize(data_len)) {
+            if (key_snap.size()) OPENSSL_cleanse(key_snap.data(), key_snap.size());
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        if (!tt_peek_copy(data_snap.data(), data, data_len)) {
+            if (key_snap.size()) OPENSSL_cleanse(key_snap.data(), key_snap.size());
+            return fail(ERROR_INVALID_PARAMETER);
+        }
+    }
     static const BYTE empty_b = 0;
-    const BYTE *kp = (key_len && key) ? key : &empty_b;
-    const BYTE *dp = (data_len && data) ? data : &empty_b;
+    const BYTE *kp = key_len ? key_snap.bytes() : &empty_b;
+    const BYTE *dp = data_len ? data_snap.bytes() : &empty_b;
+    BYTE mbuf[20] = {};
     unsigned int outlen = 20;
-    if (!HMAC(EVP_sha1(), kp, (int)key_len, dp, data_len, mac, &outlen)) return fail(E_BAD_ENCODE);
-    *mac_len = outlen;
+    BOOL hmac_ok = HMAC(EVP_sha1(), kp, (int)key_len, dp, data_len, mbuf, &outlen) != nullptr;
+    if (key_snap.size()) OPENSSL_cleanse(key_snap.data(), key_snap.size());
+    if (!hmac_ok) return fail(E_BAD_ENCODE);
+    if (!tt_poke_copy(mac, mbuf, outlen) || !tt_poke(mac_len, (DWORD)outlen)) return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 
