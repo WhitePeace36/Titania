@@ -21207,3 +21207,11 @@ src/redist_ui.cpp                     ^test_h34_p2_sc06_abi06_1440\b
 src/proclist.cpp                      ^test_h34_p2_sc06_abi06_1440\b
 src/share.cpp                         ^test_h34_p2_sc06_abi06_1440\b
 tests/test_h34_p2_sc06_abi06_1440.c   ^test_h34_p2_sc06_abi06_1440\b
+
+# test_p3_sm_logcap_env_1440: P3 S-M (p2_web_script_classes, ieframe_webbrowser), log-cap (ws2_32_sock), EN-2 (rtl_env)
+src/p2_web_script_classes.cpp         ^test_p3_sm_logcap_env_1440\b
+src/ieframe_webbrowser.cpp            ^test_p3_sm_logcap_env_1440\b
+src/ws2_32_sock.cpp                   ^test_p3_sm_logcap_env_1440\b
+src/process_env.cpp                   ^test_p3_sm_logcap_env_1440\b
+src/rtl_env.cpp                       ^test_p3_sm_logcap_env_1440\b
+tests/test_p3_sm_logcap_env_1440.c    ^test_p3_sm_logcap_env_1440\b

@@ -3551,8 +3551,16 @@ static inline __attribute__((always_inline)) int wsa_send_to(SOCKET h, WSABUF *b
     if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, ov, 0, true, (DWORD)k, 0, dbg_head, dbg_head_n);
     return wsa_ok(0);
 }
+/* Allow the 10-second tt_trace_budget refill after USED_UP (0x80000000) is set. */
+static bool wsa_send_trace_due(unsigned n)
+{
+    if (!(n & 0x80000000u)) return n <= 200;
+    timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    return ((((unsigned)ts.tv_sec - n) & ~0x80000000u) >= 10);
+}
 static TT_COLD_FN int traced_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
-{ return wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, wsa_send_trace_n <= 200); }
+{ return wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, wsa_send_trace_due(wsa_send_trace_n)); }
 static WINAPI __attribute__((noinline, cold)) int wsa_sendto_slow(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
 { return __builtin_expect(tt_debug >= 2, 0) ? traced_WSASendTo(h, bufs, n, sent, flags, to, tolen, ov, cb) : wsa_send_to(h, bufs, n, sent, flags, to, tolen, ov, cb, false); }
 static WINAPI TT_NOSP int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)

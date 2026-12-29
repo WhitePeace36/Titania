@@ -4366,6 +4366,50 @@ void tt_prefix_boot_pending_renames(void)
     }
 }
 
+/* Clone live PEB->ProcessParameters->Environment under env_rwlock (ntdll RtlCreateEnvironment(TRUE)).
+ * Returns: 1 = cloned into *out_block (process heap), 0 = no PEB env (fallback), -1 = unreadable, -2 = OOM. */
+int tt_env_clone_peb_block(WCHAR **out_block)
+{
+    *out_block = NULL;
+    tt::TryBuf snap;
+    {
+        tt::ScopedRdLock rl(env_rwlock);
+        const WCHAR *env = peb_env_ptr_locked();
+        if (!env) return 0;
+        uint16_t ch = 0;
+        if (!tt_peek_u16(env, &ch)) return -1;
+        if (!ch) {
+            const WCHAR empty[2] = { 0, 0 };
+            if (!snap.append(empty, sizeof empty)) return -2;
+        } else {
+            const uintptr_t base_addr = (uintptr_t)env;
+            size_t i = 0;
+            bool prev_nul = false;
+            WCHAR chunk[256];
+            size_t cn = 0;
+            for (;;) {
+                if (i > (UINTPTR_MAX - base_addr) / sizeof(WCHAR)) return -1;
+                if (!tt_peek_u16(env + i, &ch)) return -1;
+                chunk[cn++] = (WCHAR)ch;
+                i++;
+                if (cn == 256 || (ch == 0 && prev_nul)) {
+                    if (!snap.append(chunk, cn * sizeof(WCHAR))) return -2;
+                    cn = 0;
+                    if (ch == 0 && prev_nul) break;
+                }
+                prev_nul = (ch == 0);
+            }
+        }
+    }
+    size_t bytes = snap.size();
+    if (bytes < 2 * sizeof(WCHAR)) return 0;
+    WCHAR *w = (WCHAR *)tt_heap_alloc(bytes, false);
+    if (!w) return -2;
+    memcpy(w, snap.data(), bytes);
+    *out_block = w;
+    return 1;
+}
+
 TT_EXPORTS("kernel32", process_env, TT_X(GetEnvironmentVariableA), TT_X(GetEnvironmentVariableW), TT_X(SetEnvironmentVariableA),
     TT_X(SetEnvironmentVariableW), TT_X(GetEnvironmentStringsA), TT_X(GetEnvironmentStringsW),
     { "GetEnvironmentStrings", (void *)tt_GetEnvironmentStringsA }, TT_X(FreeEnvironmentStringsA), TT_X(FreeEnvironmentStringsW),

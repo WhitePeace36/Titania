@@ -372,6 +372,7 @@ struct IPersistStorage_ie : tt::IUnknown {
 
 struct IStorage_ie : tt::IUnknown {
     virtual HRESULT WINAPI CreateStream(LPCWSTR pwcsName, DWORD grfMode, DWORD r1, DWORD r2, void **ppstm) = 0;
+    virtual HRESULT WINAPI OpenStream(LPCWSTR pwcsName, void *r1, DWORD grfMode, DWORD r2, void **ppstm) = 0;
 };
 
 struct IPersistStreamInit_ie : tt::IUnknown {
@@ -2172,9 +2173,146 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         repaint();
         return S_OK;
     }
+    static constexpr uint32_t kCtrlStateMagic = 0x57425031u; /* "WBP1" */
+    static std::string read_stream_exact_or_all(IStream_ *st, size_t *out_hdr_total)
+    {
+        if (out_hdr_total) *out_hdr_total = 0;
+        auto *body_p = new (std::nothrow) std::string();
+        if (!body_p) return {};
+        tt::UnwindUndo body_undo(body_p, [](void *p) { delete static_cast<std::string *>(p); });
+        void *gbuf = tt_heap_alloc(2048u, false);
+        if (!gbuf) { body_undo.end(); delete body_p; return {}; }
+        tt::UnwindUndo buf_undo(gbuf, tt_heap_free);
+        auto read_up_to = [&](size_t limit) {
+            while (body_p->size() < limit) {
+                ULONG ask = (ULONG)std::min<size_t>(2048u, limit - body_p->size());
+                ULONG g = 0;
+                HRESULT hr;
+                { tt::AppCall app; hr = st->Read(gbuf, ask, &g); }
+                if (FAILED(hr) || !g) break;
+                body_p->append(static_cast<const char *>(gbuf), std::min<size_t>(g, ask));
+            }
+        };
+        read_up_to(32u);
+        bool done = false;
+        if (body_p->size() >= 32u) {
+            uint32_t hdr[8];
+            memcpy(hdr, body_p->data(), sizeof hdr);
+            if (hdr[0] == 0x0000004Cu && hdr[4] == kCtrlStateMagic) {
+                const size_t total = hdr[3] ? 214u : 156u;
+                if (out_hdr_total) *out_hdr_total = total;
+                read_up_to(total);
+                done = true;
+            }
+        }
+        if (!done && body_p->size() >= 4u) {
+            uint32_t magic0 = 0;
+            memcpy(&magic0, body_p->data(), sizeof magic0);
+            if (magic0 == 0x0000004Cu) done = true;
+        }
+        if (!done) read_up_to(tt_mshtml::kMaxHtml);
+        buf_undo.end();
+        tt_heap_free(gbuf);
+        std::string res = std::move(*body_p);
+        body_undo.end();
+        delete body_p;
+        return res;
+    }
+    bool apply_control_state(const std::string &bytes)
+    {
+        if (bytes.size() < 32u) return false;
+        uint32_t hdr[8];
+        memcpy(hdr, bytes.data(), sizeof hdr);
+        if (hdr[0] != 0x0000004Cu || hdr[4] != kCtrlStateMagic) return false;
+        const size_t expected = hdr[3] ? 214u : 156u;
+        if (bytes.size() != expected) return false;
+        const uint32_t flags = hdr[5];
+        const int32_t toolbar = (int32_t)hdr[6];
+        const uint32_t url_chars = hdr[7];
+        const size_t max_url_chars = (bytes.size() - 32u) / 2u;
+        std::u16string url;
+        if (flags & (1u << 10)) {
+            if (url_chars > max_url_chars) return false;
+            if (url_chars > 0) {
+                url.resize(url_chars);
+                memcpy(&url[0], bytes.data() + 32u, (size_t)url_chars * 2u);
+            }
+        }
+        {
+            tt::ScopedLock lk(mu_);
+            extent_.cx = (LONG)hdr[1];
+            extent_.cy = (LONG)hdr[2];
+            if (hdr[3]) ever_sited_ = true;
+            silent_             = (flags & (1u << 0)) != 0;
+            offline_            = (flags & (1u << 1)) != 0;
+            reg_as_browser_     = (flags & (1u << 2)) != 0;
+            reg_as_drop_target_ = (flags & (1u << 3)) != 0;
+            menu_bar_           = (flags & (1u << 4)) != 0;
+            address_bar_        = (flags & (1u << 5)) != 0;
+            status_bar_         = (flags & (1u << 6)) != 0;
+            theater_mode_       = (flags & (1u << 7)) != 0;
+            full_screen_        = (flags & (1u << 8)) != 0;
+            visible_            = (flags & (1u << 9)) != 0;
+            tool_bar_           = toolbar ? 1 : 0;
+            if ((flags & (1u << 10)) && !url.empty()) {
+                current_url_ = std::move(url);
+                effective_href_ = current_url_;
+            }
+            persist_dirty_ = false;
+        }
+        return true;
+    }
+    HRESULT load_control_stream(void *stream)
+    {
+        if (!stream) return S_OK;
+        if (!tt_probe_com_iface(stream, 4, true)) return E_INVALIDARG;
+        SelfPin pin(this);
+        size_t expected = 0;
+        const std::string bytes = read_stream_exact_or_all(static_cast<IStream_ *>(stream), &expected);
+        if (expected) {
+            return apply_control_state(bytes) ? S_OK : (HRESULT)0x8003001Eu /* STG_E_READFAULT */;
+        }
+        if (bytes.size() >= 4u) {
+            uint32_t magic0 = 0;
+            memcpy(&magic0, bytes.data(), sizeof magic0);
+            if (magic0 == 0x0000004Cu) {
+                tt::ScopedLock lk(mu_);
+                persist_dirty_ = false;
+                return S_OK;
+            }
+        }
+        return load_page(bytes, false);
+    }
+    HRESULT load_control_storage(void *stg)
+    {
+        if (!stg || !tt_probe_com_iface(stg, 5, true)) return E_INVALIDARG;
+        SelfPin pin(this);
+        static const WCHAR kContents[] = { 'C','o','n','t','e','n','t','s',0 };
+        WCHAR *gname = static_cast<WCHAR *>(tt_heap_alloc(sizeof kContents, false));
+        if (!gname) return E_OUTOFMEMORY;
+        memcpy(gname, kContents, sizeof kContents);
+        tt::CallRefs refs;
+        refs.hold(gname, tt_heap_free);
+        void *stm = nullptr;
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = static_cast<IStorage_ie *>(stg)->OpenStream(
+                gname, nullptr, 0x10u /* STGM_READ|STGM_SHARE_EXCLUSIVE */, 0, &stm);
+        }
+        refs.undo(gname);
+        if (FAILED(hr) || !stm) {
+            /* OleLoad passes an empty storage for controls saved on Windows without our Contents stream. */
+            if (hr == (HRESULT)0x80030002u /* STG_E_FILENOTFOUND */) return S_OK;
+            return FAILED(hr) ? hr : S_OK;
+        }
+        refs.hold(stm, release_unk_safe);
+        return load_control_stream(stm);
+    }
     HRESULT load_page_stream(void *stream, bool is_document)
     {
-        if (!stream) return is_document ? E_INVALIDARG : S_OK;
+        if (!is_document) return load_control_stream(stream);
+        if (!stream) return E_INVALIDARG;
         if (!tt_probe_com_iface(stream, 4, true)) return E_INVALIDARG;
         SelfPin pin(this);
         auto *st = static_cast<IStream_ *>(stream);
@@ -2184,7 +2322,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             { tt::AppCall app; hr = st->Read(b, n, &g); }
             *got = g;
             return SUCCEEDED(hr);
-        }), is_document);
+        }), true);
     }
 
     std::string saved_page()
@@ -2209,21 +2347,36 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         bool hosted = false;
         SIZE_ie ext{};
         std::u16string url;
+        uint32_t flags = 0;
+        int32_t toolbar = 1;
         {
             tt::ScopedLock lk(mu_);
             hosted = ever_sited_ || !current_url_.empty();
             ext = extent_;
             url = current_url_;
+            if (silent_)             flags |= (1u << 0);
+            if (offline_)            flags |= (1u << 1);
+            if (reg_as_browser_)     flags |= (1u << 2);
+            if (reg_as_drop_target_) flags |= (1u << 3);
+            if (menu_bar_)           flags |= (1u << 4);
+            if (address_bar_)        flags |= (1u << 5);
+            if (status_bar_)         flags |= (1u << 6);
+            if (theater_mode_)       flags |= (1u << 7);
+            if (full_screen_)        flags |= (1u << 8);
+            if (visible_)            flags |= (1u << 9);
+            toolbar = tool_bar_ ? 1 : 0;
         }
         /* Win11 26100 (run3 q1440.browser.persist_fresh / persist_hosted): 156 bytes fresh, 214 bytes hosted */
         const size_t total = hosted ? 214u : 156u;
+        const size_t copy_ch = (hosted && !url.empty()) ? std::min<size_t>(url.size(), (total - 32u) / 2u) : 0u;
+        if (copy_ch > 0) flags |= (1u << 10);
         std::string blob(total, '\0');
-        uint32_t hdr[4] = { 0x0000004Cu, (uint32_t)ext.cx, (uint32_t)ext.cy, hosted ? 1u : 0u };
+        uint32_t hdr[8] = {
+            0x0000004Cu, (uint32_t)ext.cx, (uint32_t)ext.cy, hosted ? 1u : 0u,
+            kCtrlStateMagic, flags, (uint32_t)toolbar, (uint32_t)copy_ch
+        };
         memcpy(&blob[0], hdr, sizeof hdr);
-        if (hosted && !url.empty()) {
-            size_t copy_ch = std::min<size_t>(url.size(), (total - 32u) / 2u);
-            memcpy(&blob[32], url.data(), copy_ch * 2u);
-        }
+        if (copy_ch > 0) memcpy(&blob[32], url.data(), copy_ch * 2u);
         return blob;
     }
     HRESULT save_control_stream(void *stream, BOOL clear_dirty)
@@ -3538,6 +3691,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             memcpy(&sz, psizel, sizeof(sz));
             tt::ScopedLock lk(o->mu_);
             o->extent_ = sz;
+            o->persist_dirty_ = true;
             return S_OK;
         }
         HRESULT WINAPI GetExtent(DWORD, SIZE_ie *psizel) override
@@ -3941,11 +4095,9 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetClassID(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(*g))) return E_POINTER; *g = o->clsid_; return S_OK; }
-        HRESULT WINAPI IsDirty() override { return S_FALSE; }
+        HRESULT WINAPI IsDirty() override { tt::ScopedLock lk(o->mu_); return o->persist_dirty_ ? S_OK : S_FALSE; }
         HRESULT WINAPI InitNew(void *) override { tt::ScopedLock lk(o->mu_); o->persist_dirty_ = false; return S_OK; }
-        /* shortcut: ignores the stored properties, until Windows' format of them is recorded; S_OK because OleLoad drops a
-         * control whose Load fails, and with it those in documents made on Windows */
-        HRESULT WINAPI Load(void *) override { return S_OK; }
+        HRESULT WINAPI Load(void *stg) override { return o->load_control_storage(stg); }
         HRESULT WINAPI Save(void *stg, BOOL) override { return o->save_control_storage(stg); }
         HRESULT WINAPI SaveCompleted(void *) override { return S_OK; }
         HRESULT WINAPI HandsOffStorage() override { return S_OK; }
@@ -5803,15 +5955,15 @@ public:
         return S_OK;
     }
     HRESULT WINAPI get_StatusBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, status_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_StatusBar(int16_t v) override { { tt::ScopedLock lk(mu_); status_bar_ = (v != 0); } fire_bool_event(DISPID_ONSTATUSBAR_ie, v); return S_OK; }
+    HRESULT WINAPI put_StatusBar(int16_t v) override { { tt::ScopedLock lk(mu_); status_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONSTATUSBAR_ie, v); return S_OK; }
     HRESULT WINAPI get_StatusText(WCHAR **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; std::u16string s; { tt::ScopedLock lk(mu_); s = status_text_; } *p = alloc_bstr(s); return *p ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI put_StatusText(WCHAR *s) override { std::u16string u; if (!read_guest_wstr(s, u)) return E_INVALIDARG; { tt::ScopedLock lk(mu_); status_text_ = u; } fire_bstr_event(DISPID_STATUSTEXTCHANGE_ie, u); return S_OK; }
     HRESULT WINAPI get_ToolBar(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, tool_bar_); return S_OK; }
-    HRESULT WINAPI put_ToolBar(int v) override { { tt::ScopedLock lk(mu_); tool_bar_ = v ? 1 : 0; } fire_bool_event(DISPID_ONTOOLBAR_ie, v ? VARIANT_TRUE_ie : VARIANT_FALSE_ie); return S_OK; }
+    HRESULT WINAPI put_ToolBar(int v) override { { tt::ScopedLock lk(mu_); tool_bar_ = v ? 1 : 0; persist_dirty_ = true; } fire_bool_event(DISPID_ONTOOLBAR_ie, v ? VARIANT_TRUE_ie : VARIANT_FALSE_ie); return S_OK; }
     HRESULT WINAPI get_MenuBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, menu_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_MenuBar(int16_t v) override { { tt::ScopedLock lk(mu_); menu_bar_ = (v != 0); } fire_bool_event(DISPID_ONMENUBAR_ie, v); return S_OK; }
+    HRESULT WINAPI put_MenuBar(int16_t v) override { { tt::ScopedLock lk(mu_); menu_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONMENUBAR_ie, v); return S_OK; }
     HRESULT WINAPI get_FullScreen(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, full_screen_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_FullScreen(int16_t v) override { { tt::ScopedLock lk(mu_); full_screen_ = (v != 0); } fire_bool_event(DISPID_ONFULLSCREEN_ie, v); return S_OK; }
+    HRESULT WINAPI put_FullScreen(int16_t v) override { { tt::ScopedLock lk(mu_); full_screen_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONFULLSCREEN_ie, v); return S_OK; }
 
     /* ---- IWebBrowser2 ---- */
     HRESULT WINAPI Navigate2(VAR_ie *URL, VAR_ie *, VAR_ie *, VAR_ie *, VAR_ie *) override
@@ -5877,17 +6029,17 @@ public:
     HRESULT WINAPI ShowBrowserBar(VAR_ie *, VAR_ie *, VAR_ie *) override { return E_NOTIMPL; }
     HRESULT WINAPI get_ReadyState(int *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, ready_state_); return S_OK; }
     HRESULT WINAPI get_Offline(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, offline_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_Offline(int16_t v) override { tt::ScopedLock lk(mu_); offline_ = (v != 0); return S_OK; }
+    HRESULT WINAPI put_Offline(int16_t v) override { tt::ScopedLock lk(mu_); offline_ = (v != 0); persist_dirty_ = true; return S_OK; }
     HRESULT WINAPI get_Silent(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, silent_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_Silent(int16_t v) override { tt::ScopedLock lk(mu_); silent_ = (v != 0); return S_OK; }
+    HRESULT WINAPI put_Silent(int16_t v) override { tt::ScopedLock lk(mu_); silent_ = (v != 0); persist_dirty_ = true; return S_OK; }
     HRESULT WINAPI get_RegisterAsBrowser(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, reg_as_browser_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_RegisterAsBrowser(int16_t v) override { tt::ScopedLock lk(mu_); reg_as_browser_ = (v != 0); return S_OK; }
+    HRESULT WINAPI put_RegisterAsBrowser(int16_t v) override { tt::ScopedLock lk(mu_); reg_as_browser_ = (v != 0); persist_dirty_ = true; return S_OK; }
     HRESULT WINAPI get_RegisterAsDropTarget(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_INVALIDARG; *p = tt::locked_copy(mu_, reg_as_drop_target_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_RegisterAsDropTarget(int16_t v) override { tt::ScopedLock lk(mu_); reg_as_drop_target_ = (v != 0); return S_OK; }
+    HRESULT WINAPI put_RegisterAsDropTarget(int16_t v) override { tt::ScopedLock lk(mu_); reg_as_drop_target_ = (v != 0); persist_dirty_ = true; return S_OK; }
     HRESULT WINAPI get_TheaterMode(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, theater_mode_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_TheaterMode(int16_t v) override { { tt::ScopedLock lk(mu_); theater_mode_ = (v != 0); } fire_bool_event(DISPID_ONTHEATERMODE_ie, v); return S_OK; }
+    HRESULT WINAPI put_TheaterMode(int16_t v) override { { tt::ScopedLock lk(mu_); theater_mode_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONTHEATERMODE_ie, v); return S_OK; }
     HRESULT WINAPI get_AddressBar(int16_t *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = tt::locked_copy(mu_, address_bar_) ? VARIANT_TRUE_ie : VARIANT_FALSE_ie; return S_OK; }
-    HRESULT WINAPI put_AddressBar(int16_t v) override { { tt::ScopedLock lk(mu_); address_bar_ = (v != 0); } fire_bool_event(DISPID_ONADDRESSBAR_ie, v); return S_OK; }
+    HRESULT WINAPI put_AddressBar(int16_t v) override { { tt::ScopedLock lk(mu_); address_bar_ = (v != 0); persist_dirty_ = true; } fire_bool_event(DISPID_ONADDRESSBAR_ie, v); return S_OK; }
     HRESULT WINAPI get_Resizable(int16_t *) override { return E_NOTIMPL; }
     HRESULT WINAPI put_Resizable(int16_t v) override { fire_bool_event(DISPID_WINDOWSETRESIZABLE_ie, v); return S_OK; }
 };

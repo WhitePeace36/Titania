@@ -111,15 +111,27 @@ NTSTATUS free_block(WCHAR *env)
 }
 } // namespace
 
+extern int tt_env_clone_peb_block(WCHAR **out_block);   /* process_env.cpp */
+
 static WINAPI NTSTATUS tt_RtlCreateEnvironment(BOOLEAN inherit, WCHAR **env)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(env, sizeof *env, &pst)) return pst;
+    if (inherit) {
+        WCHAR *b = NULL;
+        int rc = tt_env_clone_peb_block(&b);
+        if (rc == 1) {
+            if (!tt_poke(env, b)) { free_block(b); return ST_ACCESS_VIOLATION; }
+            return ST_SUCCESS;
+        }
+        if (rc == -1) tt_raise_av(false);
+        if (rc == -2) return ST_NO_MEMORY;
+    }
     std::vector<ustring> es;
     if (inherit) entries(NULL, es);
     WCHAR *b = alloc_block(es);
     if (!b) return ST_NO_MEMORY;
-    *env = b;
+    if (!tt_poke(env, b)) { free_block(b); return ST_ACCESS_VIOLATION; }
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlDestroyEnvironment(WCHAR *env) { return free_block(env); }

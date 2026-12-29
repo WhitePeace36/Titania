@@ -31711,6 +31711,11 @@ struct IOleObject_SC_ : IUnknown {
     virtual HRESULT WINAPI SetColorScheme(void *) = 0;
 };
 
+struct ISequentialStream_SC_ : IUnknown {
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
+};
+
 struct IPersistStreamInit_SC_ : IPersist_ {
     virtual HRESULT WINAPI IsDirty() = 0;
     virtual HRESULT WINAPI Load(IUnknown *pStm) = 0;
@@ -32174,6 +32179,49 @@ class ScriptControlObj final : public IScriptControl_ {
 
     class PersistInitTearOff final : public IPersistStreamInit_SC_ {
         ScriptControlObj *p_;
+        static constexpr uint32_t kStreamMagic = 0x54534353u; /* "SCST" */
+        static constexpr uint32_t kStreamVer = 1u;
+        struct Header {
+            uint32_t magic;
+            uint32_t version;
+            int32_t timeout;
+            uint32_t flags;
+            uint32_t lang_chars;
+        };
+        static HRESULT stream_read_exact(ISequentialStream_SC_ *stm, void *dst, size_t need)
+        {
+            if (need == 0) return S_OK;
+            size_t chunk_cap = need < 4096u ? need : 4096u;
+            void *gbuf = tt_heap_alloc(chunk_cap, false);
+            if (!gbuf) return E_OUTOFMEMORY;
+            tt::CallRefs refs;
+            refs.hold(gbuf, tt_heap_free);
+            size_t off = 0;
+            while (off < need) {
+                ULONG ask = (ULONG)((need - off) < chunk_cap ? (need - off) : chunk_cap);
+                ULONG got = 0;
+                HRESULT hr;
+                { tt::AppCall app; hr = stm->Read(gbuf, ask, &got); }
+                if (FAILED(hr)) return hr;
+                if (got == 0 || got > ask) return (HRESULT)0x8003001Eu; /* STG_E_READFAULT */
+                memcpy(static_cast<uint8_t *>(dst) + off, gbuf, got);
+                off += got;
+            }
+            return S_OK;
+        }
+        static HRESULT stream_write_guest(ISequentialStream_SC_ *stm, void *gbuf, size_t len)
+        {
+            size_t off = 0;
+            while (off < len) {
+                ULONG put = 0;
+                HRESULT hr;
+                { tt::AppCall app; hr = stm->Write(static_cast<uint8_t *>(gbuf) + off, (ULONG)(len - off), &put); }
+                if (FAILED(hr)) return hr;
+                if (put == 0 || put > len - off) return (HRESULT)0x8003001Du; /* STG_E_WRITEFAULT */
+                off += put;
+            }
+            return S_OK;
+        }
     public:
         explicit PersistInitTearOff(ScriptControlObj *p) : p_(p) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
@@ -32185,16 +32233,135 @@ class ScriptControlObj final : public IScriptControl_ {
             *pClsid = CLSID_ScriptControl_;
             return S_OK;
         }
-        HRESULT WINAPI IsDirty() override { return S_FALSE; }
-        HRESULT WINAPI Load(IUnknown *) override { return S_OK; }
-        HRESULT WINAPI Save(IUnknown *, BOOL) override { return S_OK; }
+        HRESULT WINAPI IsDirty() override
+        {
+            pthread_mutex_lock(&p_->mu_);
+            bool dirty = p_->persist_dirty_;
+            pthread_mutex_unlock(&p_->mu_);
+            return dirty ? S_OK : S_FALSE;
+        }
+        HRESULT WINAPI Load(IUnknown *pStm) override
+        {
+            if (!pStm || !probe_com_vtable(pStm, 4)) return E_INVALIDARG;
+            SelfPinS<ScriptControlObj> self_pin(p_);
+            auto *stm = reinterpret_cast<ISequentialStream_SC_ *>(pStm);
+            Header hdr{};
+            HRESULT hr = stream_read_exact(stm, &hdr, sizeof(hdr));
+            if (FAILED(hr)) return hr;
+            if (hdr.magic != kStreamMagic || hdr.version != kStreamVer || hdr.timeout < -1)
+                return (HRESULT)0x8003001Eu; /* STG_E_READFAULT */
+            if (hdr.lang_chars > (SIZE_MAX - sizeof(WCHAR)) / sizeof(WCHAR)) return E_OUTOFMEMORY;
+            tt::CallRefs refs;
+            BSTR lang_bstr = nullptr;
+            if (hdr.lang_chars > 0) {
+                const size_t lang_bytes = (size_t)hdr.lang_chars * sizeof(WCHAR);
+                WCHAR *lbuf = static_cast<WCHAR *>(tt_heap_alloc(lang_bytes, false));
+                if (!lbuf) return E_OUTOFMEMORY;
+                refs.hold(lbuf, tt_heap_free);
+                hr = stream_read_exact(stm, lbuf, lang_bytes);
+                if (FAILED(hr)) return hr;
+                lang_bstr = tt_SysAllocStringLen(lbuf, hdr.lang_chars);
+                refs.undo(lbuf);
+                if (!lang_bstr) return E_OUTOFMEMORY;
+                refs.hold(lang_bstr, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
+            }
+            const VARIANT_BOOL allow_ui = (hdr.flags & 1u) ? VARIANT_TRUE : VARIANT_FALSE;
+            const VARIANT_BOOL safe_sub = (hdr.flags & 2u) ? VARIANT_TRUE : VARIANT_FALSE;
+            LONG old_timeout = 10000;
+            VARIANT_BOOL old_allow_ui = VARIANT_TRUE;
+            VARIANT_BOOL old_safe_sub = VARIANT_FALSE;
+            pthread_mutex_lock(&p_->mu_);
+            old_timeout = p_->timeout_;
+            old_allow_ui = p_->allow_ui_;
+            old_safe_sub = p_->safe_subset_;
+            p_->timeout_ = (LONG)hdr.timeout;
+            p_->allow_ui_ = allow_ui;
+            p_->safe_subset_ = safe_sub;
+            if (p_->site_) p_->site_->set_allow_ui(allow_ui != VARIANT_FALSE);
+            pthread_mutex_unlock(&p_->mu_);
+            if (!lang_bstr) {
+                p_->detach_engine();
+            } else {
+                hr = p_->put_Language(lang_bstr);
+                if (FAILED(hr)) {
+                    pthread_mutex_lock(&p_->mu_);
+                    p_->timeout_ = old_timeout;
+                    p_->allow_ui_ = old_allow_ui;
+                    p_->safe_subset_ = old_safe_sub;
+                    if (p_->site_) p_->site_->set_allow_ui(old_allow_ui != VARIANT_FALSE);
+                    pthread_mutex_unlock(&p_->mu_);
+                    return hr;
+                }
+            }
+            pthread_mutex_lock(&p_->mu_);
+            p_->persist_dirty_ = false;
+            pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI Save(IUnknown *pStm, BOOL fClearDirty) override
+        {
+            if (!pStm || !probe_com_vtable(pStm, 5)) return E_INVALIDARG;
+            SelfPinS<ScriptControlObj> self_pin(p_);
+            void *gbuf = nullptr;
+            size_t total = 0;
+            {
+                std::u16string lang;
+                LONG timeout = 10000;
+                VARIANT_BOOL allow_ui = VARIANT_TRUE;
+                VARIANT_BOOL safe_sub = VARIANT_FALSE;
+                pthread_mutex_lock(&p_->mu_);
+                lang = p_->language_;
+                timeout = p_->timeout_;
+                allow_ui = p_->allow_ui_;
+                safe_sub = p_->safe_subset_;
+                pthread_mutex_unlock(&p_->mu_);
+                if (lang.size() > (UINT32_MAX - sizeof(Header)) / sizeof(char16_t)) return E_OUTOFMEMORY;
+                Header hdr{};
+                hdr.magic = kStreamMagic;
+                hdr.version = kStreamVer;
+                hdr.timeout = (int32_t)timeout;
+                hdr.flags = (allow_ui != VARIANT_FALSE ? 1u : 0u) | (safe_sub != VARIANT_FALSE ? 2u : 0u);
+                hdr.lang_chars = (uint32_t)lang.size();
+                const size_t lang_bytes = lang.size() * sizeof(char16_t);
+                total = sizeof(hdr) + lang_bytes;
+                gbuf = tt_heap_alloc(total, false);
+                if (!gbuf) return E_OUTOFMEMORY;
+                memcpy(gbuf, &hdr, sizeof(hdr));
+                if (lang_bytes) memcpy(static_cast<uint8_t *>(gbuf) + sizeof(hdr), lang.data(), lang_bytes);
+            }
+            tt::CallRefs refs;
+            refs.hold(gbuf, tt_heap_free);
+            auto *stm = reinterpret_cast<ISequentialStream_SC_ *>(pStm);
+            HRESULT hr = stream_write_guest(stm, gbuf, total);
+            if (SUCCEEDED(hr) && fClearDirty) {
+                pthread_mutex_lock(&p_->mu_);
+                p_->persist_dirty_ = false;
+                pthread_mutex_unlock(&p_->mu_);
+            }
+            return hr;
+        }
         HRESULT WINAPI GetSizeMax(uint64_t *pcb) override
         {
             if (!pcb || !tt_mem_writable(pcb, sizeof(uint64_t))) return E_POINTER;
-            *pcb = 0;
+            pthread_mutex_lock(&p_->mu_);
+            uint64_t sz = (uint64_t)sizeof(Header) + (uint64_t)p_->language_.size() * sizeof(char16_t);
+            pthread_mutex_unlock(&p_->mu_);
+            memcpy(pcb, &sz, sizeof(sz));
             return S_OK;
         }
-        HRESULT WINAPI InitNew() override { return S_OK; }
+        HRESULT WINAPI InitNew() override
+        {
+            SelfPinS<ScriptControlObj> self_pin(p_);
+            p_->detach_engine();
+            pthread_mutex_lock(&p_->mu_);
+            p_->state_ = 0;
+            p_->timeout_ = 10000;
+            p_->allow_ui_ = VARIANT_TRUE;
+            p_->safe_subset_ = VARIANT_FALSE;
+            p_->persist_dirty_ = false;
+            pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
     };
 
     class OleCtrlTearOff final : public IOleControl_SC_ {
@@ -32567,6 +32734,7 @@ class ScriptControlObj final : public IScriptControl_ {
     LONG timeout_ = 10000;
     VARIANT_BOOL allow_ui_ = VARIANT_TRUE;
     VARIANT_BOOL safe_subset_ = VARIANT_FALSE;
+    bool persist_dirty_ = false;
     DWORD safety_ = 0;
     DWORD adv_aspects_ = 1 /* DVASPECT_CONTENT */;
     DWORD adv_flags_ = 0;
@@ -32795,6 +32963,7 @@ public:
         if (err_) err_->Clear();
         if (s.empty()) {
             detach_engine();
+            pthread_mutex_lock(&mu_); persist_dirty_ = true; pthread_mutex_unlock(&mu_);
             return S_OK;
         }
         std::u16string canon = s;
@@ -32882,6 +33051,7 @@ public:
             host_->exchange_engine(new_he, new_hp, &old_he, &old_hp);
             old_site = site_; site_ = site;
             language_ = std::move(canon);
+            persist_dirty_ = true;
             pthread_mutex_unlock(&mu_);
             refs.give(prs);
             refs.give(site);
@@ -32976,7 +33146,7 @@ public:
     HRESULT WINAPI put_Timeout(LONG v) override
     {
         if (v < -1) return (HRESULT)0x800A017Cu; /* CTL_E_INVALIDPROPERTYVALUE */
-        pthread_mutex_lock(&mu_); timeout_ = v; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_); timeout_ = v; persist_dirty_ = true; pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI get_AllowUI(VARIANT_BOOL *v) override
@@ -32990,6 +33160,7 @@ public:
     {
         pthread_mutex_lock(&mu_);
         allow_ui_ = v;
+        persist_dirty_ = true;
         if (site_) site_->set_allow_ui(v != VARIANT_FALSE);
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -33008,6 +33179,7 @@ public:
         pthread_mutex_lock(&mu_);
         bool changed = (safe_subset_ != nv);
         safe_subset_ = nv;
+        persist_dirty_ = true;
         pthread_mutex_unlock(&mu_);
         if (changed && host_) {
             if (IActiveScript_ *eng = host_->get_engine()) {
