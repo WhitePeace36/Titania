@@ -2450,9 +2450,19 @@ struct prop_index {
     tt_prop *tail = nullptr;
     std::unordered_map<uint32_t, tt_prop *> map;
 };
-static pthread_rwlock_t prop_lock = PTHREAD_RWLOCK_INITIALIZER;
-static std::unordered_map<tt_window *, std::vector<ATOM>> prop_deferred_atoms;
-static std::unordered_map<tt_window *, prop_index> prop_indices;
+static constexpr size_t PROP_STRIPES = 32;
+struct alignas(64) PropStripe {
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    std::unordered_map<tt_window *, std::vector<ATOM>> deferred_atoms;
+    std::unordered_map<tt_window *, prop_index> indices;
+};
+static PropStripe prop_stripes[PROP_STRIPES];
+static inline PropStripe &prop_stripe_for(tt_window *w)
+{
+    uintptr_t h = (uintptr_t)w;
+    h = (h >> 4) ^ (h >> 11) ^ (h >> 19);
+    return prop_stripes[h & (PROP_STRIPES - 1)];
+}
 static inline uint32_t prop_key(uintptr_t atom) { return (uint32_t)(atom & 0xFFFFu); }
 static void prop_delete_atom(ATOM a)
 {
@@ -2504,11 +2514,11 @@ static void prop_name_touch(LPCWSTR n)
     size_t len = tt_wcslen(n);
     __asm__ volatile("" : : "r"(len));
 }
-static tt_prop *prop_find_locked(tt_window *w, LPCWSTR n, ATOM str_atom, tt_prop **tail_out = nullptr, uint32_t *cnt_out = nullptr)
+static tt_prop *prop_find_locked(PropStripe &st, tt_window *w, LPCWSTR n, ATOM str_atom, tt_prop **tail_out = nullptr, uint32_t *cnt_out = nullptr)
 {
     uintptr_t key_atom = prop_is_atom(n) ? (uintptr_t)n : (uintptr_t)str_atom;
-    if (key_atom && !prop_indices.empty()) {
-        if (auto it = prop_indices.find(w); it != prop_indices.end()) {
+    if (key_atom && !st.indices.empty()) {
+        if (auto it = st.indices.find(w); it != st.indices.end()) {
             if (tail_out) *tail_out = it->second.tail;
             if (cnt_out) *cnt_out = it->second.count;
             auto mit = it->second.map.find(prop_key(key_atom));
@@ -2553,13 +2563,14 @@ static WINAPI __attribute__((noinline)) BOOL prop_set_w(HWND h, LPCWSTR n, HANDL
     bool oom = false, dead = false;
     ATOM extra_del = 0;
     {
-        tt::ScopedWrLock l(prop_lock);
+        PropStripe &st = prop_stripe_for(w);
+        tt::ScopedWrLock l(st.lock);
         if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) {
             dead = true;
         } else {
             tt_prop *tail = nullptr;
             uint32_t cnt = 0;
-            tt_prop *existing = prop_find_locked(w, kp, str_atom, &tail, &cnt);
+            tt_prop *existing = prop_find_locked(st, w, kp, str_atom, &tail, &cnt);
             if (!existing) {
                 bool store_name = is_str && (!str_atom || str_atom >= 0xC000u);
                 tt_prop *p = (tt_prop *)calloc(1, sizeof *p);
@@ -2584,12 +2595,12 @@ static WINAPI __attribute__((noinline)) BOOL prop_set_w(HWND h, LPCWSTR n, HANDL
                     if (tail) tail->next = p; else w->props = p;   /* at the end: EnumProps goes oldest first (Win11 26100) */
                     existing = p;
                     uint32_t new_cnt = cnt + 1;
-                    if (auto it = prop_indices.find(w); it != prop_indices.end()) {
+                    if (auto it = st.indices.find(w); it != st.indices.end()) {
                         it->second.tail = p;
                         it->second.count = new_cnt;
                         if (p->atom) it->second.map[prop_key(p->atom)] = p;
                     } else if (new_cnt > 8) {
-                        prop_index &idx = prop_indices[w];
+                        prop_index &idx = st.indices[w];
                         idx.count = new_cnt;
                         idx.tail = p;
                         idx.map.reserve(16);
@@ -2655,8 +2666,9 @@ static WINAPI __attribute__((noinline)) HANDLE prop_get_w(HWND h, LPCWSTR n, boo
     HANDLE d = NULL;
     bool miss;
     {
-        tt::ScopedRdLock l(prop_lock);
-        tt_prop *p = prop_find_locked(w, kp, str_atom);
+        PropStripe &st = prop_stripe_for(w);
+        tt::ScopedRdLock l(st.lock);
+        tt_prop *p = prop_find_locked(st, w, kp, str_atom);
         miss = !p;
         if (p) d = p->data;
     }
@@ -2687,8 +2699,9 @@ static WINAPI __attribute__((noinline)) HANDLE prop_remove_w(HWND h, LPCWSTR n, 
     ATOM del_atom = 0;
     uint32_t del_count = 0;
     {
-        tt::ScopedWrLock l(prop_lock);
-        tt_prop *p = prop_find_locked(w, kp, str_atom);
+        PropStripe &st = prop_stripe_for(w);
+        tt::ScopedWrLock l(st.lock);
+        tt_prop *p = prop_find_locked(st, w, kp, str_atom);
         if (p) {
             d = p->data;
             found = true;
@@ -2697,19 +2710,19 @@ static WINAPI __attribute__((noinline)) HANDLE prop_remove_w(HWND h, LPCWSTR n, 
                 del_count = 1;
                 /* keep at most 1 deferred overwrite ref per atom until DestroyWindow so repeat RemovePropW matches Win11 without leaking */
                 if (p->atom_refs > 1) {
-                    auto &def = prop_deferred_atoms[w];
+                    auto &def = st.deferred_atoms[w];
                     if (std::find(def.begin(), def.end(), del_atom) == def.end()) def.push_back(del_atom);
                     else del_count = p->atom_refs;
                 }
             }
             if (p->prev) p->prev->next = p->next; else w->props = p->next;
             if (p->next) p->next->prev = p->prev;
-            if (!prop_indices.empty()) {
-                if (auto it = prop_indices.find(w); it != prop_indices.end()) {
+            if (!st.indices.empty()) {
+                if (auto it = st.indices.find(w); it != st.indices.end()) {
                     if (p->atom) it->second.map.erase(prop_key(p->atom));
                     if (it->second.tail == p) it->second.tail = p->prev;
                     if (it->second.count > 0) it->second.count--;
-                    if (it->second.count == 0) prop_indices.erase(it);
+                    if (it->second.count == 0) st.indices.erase(it);
                 }
             }
             free(p->name); free(p);
@@ -2728,18 +2741,19 @@ void tt_user32::props_free(tt_window *w)
     }
     std::vector<ATOM> to_del;
     {
-        tt::ScopedWrLock l(prop_lock);
+        PropStripe &st = prop_stripe_for(w);
+        tt::ScopedWrLock l(st.lock);
         for (tt_prop *p = w->props, *n; p; p = n) {
             n = p->next;
             if (p->atom >= 0xC000u && p->atom_refs) to_del.insert(to_del.end(), p->atom_refs, (ATOM)p->atom);
             free(p->name); free(p);
         }
         w->props = NULL;
-        prop_indices.erase(w);
-        auto it = prop_deferred_atoms.find(w);
-        if (it != prop_deferred_atoms.end()) {
+        st.indices.erase(w);
+        auto it = st.deferred_atoms.find(w);
+        if (it != st.deferred_atoms.end()) {
             to_del.insert(to_del.end(), it->second.begin(), it->second.end());
-            prop_deferred_atoms.erase(it);
+            st.deferred_atoms.erase(it);
         }
     }
     for (ATOM a : to_del) prop_delete_atom(a);
@@ -2830,7 +2844,8 @@ static bool props_snapshot(HWND h, std::vector<prop_snap> &out)
         return false;
     }
     {
-        tt::ScopedRdLock l(prop_lock);
+        PropStripe &st = prop_stripe_for(w);
+        tt::ScopedRdLock l(st.lock);
         for (tt_prop *p = w->props; p; p = p->next) {
             prop_snap s = { p->name ? 0 : p->atom, p->name ? std::u16string((const char16_t *)p->name) : u"", p->data };
             out.push_back(std::move(s));
@@ -4091,9 +4106,8 @@ static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
     }
     return TRUE;
 }
-struct attach_edge { DWORD a, b, count; };
 static pthread_mutex_t attach_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<attach_edge> attach_edges;
+static std::unordered_map<DWORD, std::unordered_map<DWORD, uint32_t>> attach_adj;
 static uint32_t attach_count;
 static size_t attached_queue_bfs_locked(DWORD tid, DWORD *sbo, size_t cap,
                                         std::vector<DWORD> *overflow, DWORD target = 0,
@@ -4102,24 +4116,33 @@ static size_t attached_queue_bfs_locked(DWORD tid, DWORD *sbo, size_t cap,
     if (found) *found = false;
     if (!tid) return 0;
     size_t n = 0;
+    std::unordered_set<DWORD> visited;
+    bool use_visited = false;
     auto push = [&](DWORD x) -> bool {
-        if (n < cap) { sbo[n++] = x; return true; }
+        if (n < cap) {
+            sbo[n++] = x;
+            if (use_visited) visited.insert(x);
+            return true;
+        }
         if (!overflow) return false;
         if (overflow->empty()) {
             if (!tt::try_vec_grow(*overflow, n + 1)) return false;
             overflow->assign(sbo, sbo + n);
+            if (!use_visited) {
+                visited.reserve(n + 16);
+                for (size_t i = 0; i < n; i++) visited.insert(sbo[i]);
+                use_visited = true;
+            }
         } else if (overflow->size() == overflow->capacity()) {
             if (!tt::try_vec_grow(*overflow, overflow->size() + 1)) return false;
         }
         overflow->push_back(x);
+        if (use_visited) visited.insert(x);
         n++;
         return true;
     };
     auto contains = [&](DWORD x) -> bool {
-        if (overflow && !overflow->empty()) {
-            for (DWORD v : *overflow) if (v == x) return true;
-            return false;
-        }
+        if (use_visited) return visited.find(x) != visited.end();
         for (size_t i = 0; i < n; i++) if (sbo[i] == x) return true;
         return false;
     };
@@ -4127,13 +4150,14 @@ static size_t attached_queue_bfs_locked(DWORD tid, DWORD *sbo, size_t cap,
         return (overflow && !overflow->empty()) ? (*overflow)[idx] : sbo[idx];
     };
     if (!push(tid)) return 0;
-    if (attach_edges.empty()) return n;
+    if (attach_adj.empty() || attach_adj.find(tid) == attach_adj.end()) return n;
     size_t head = 0;
     while (head < n) {
         DWORD cur = at(head++);
-        for (const attach_edge &e : attach_edges) {
-            DWORD nxt = e.a == cur ? e.b : (e.b == cur ? e.a : 0);
-            if (!nxt) continue;
+        auto it = attach_adj.find(cur);
+        if (it == attach_adj.end()) continue;
+        for (const auto &kv : it->second) {
+            DWORD nxt = kv.first;
             if (target && nxt == target) { if (found) *found = true; return n; }
             if (!contains(nxt)) {
                 if (!push(nxt)) return n;
@@ -4191,14 +4215,20 @@ void tt_user32::attach_thread_exit(DWORD tid)
     tt_user32_focus_thread_exit(tid);
     if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) return;
     pthread_mutex_lock(&attach_lock);
-    uint32_t removed = 0;
-    size_t out = 0;
-    for (size_t i = 0; i < attach_edges.size(); i++) {
-        if (attach_edges[i].a == tid || attach_edges[i].b == tid) removed += attach_edges[i].count;
-        else attach_edges[out++] = attach_edges[i];
+    auto it = attach_adj.find(tid);
+    if (it != attach_adj.end()) {
+        uint32_t removed = 0;
+        for (const auto &kv : it->second) {
+            removed += kv.second;
+            auto nit = attach_adj.find(kv.first);
+            if (nit != attach_adj.end()) {
+                nit->second.erase(tid);
+                if (nit->second.empty()) attach_adj.erase(nit);
+            }
+        }
+        attach_adj.erase(it);
+        if (removed) __atomic_sub_fetch(&attach_count, removed, __ATOMIC_RELEASE);
     }
-    attach_edges.resize(out);
-    if (removed) __atomic_sub_fetch(&attach_count, removed, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&attach_lock);
 }
 void tt_user_attach_thread_exit(DWORD tid) { tt_user32::attach_thread_exit(tid); }
@@ -4228,7 +4258,6 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
     from = tt_linux_id(from); to = tt_linux_id(to);
     if (!from || !to || from == to) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     (void)my_queue();   /* Win11: calling thread gets a message queue on any win32k call */
-    DWORD lo = from < to ? from : to, hi = from < to ? to : from;
     pthread_mutex_lock(&attach_lock);
     if (!thread_has_queue(from) || !thread_has_queue(to)) {
         pthread_mutex_unlock(&attach_lock);
@@ -4244,11 +4273,8 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
         const DWORD *to_tids = to_ov.empty() ? to_sbo : to_ov.data();
         bool already = false;
         for (size_t i = 0; i < n_to; i++) if (to_tids[i] == from) { already = true; break; }
-        bool inc = false;
-        for (attach_edge &e : attach_edges) {
-            if (e.a == lo && e.b == hi) { e.count++; inc = true; break; }
-        }
-        if (!inc) attach_edges.push_back({ lo, hi, 1 });
+        uint32_t ec = ++attach_adj[from][to];
+        attach_adj[to][from] = ec;
         __atomic_add_fetch(&attach_count, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&attach_lock);
         cursor_on_attach(from, to);
@@ -4261,15 +4287,25 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
         }
         return TRUE;
     }
-    for (size_t i = 0; i < attach_edges.size(); i++) {
-        if (attach_edges[i].a == lo && attach_edges[i].b == hi) {
+    auto it = attach_adj.find(from);
+    if (it != attach_adj.end()) {
+        auto eit = it->second.find(to);
+        if (eit != it->second.end()) {
             DWORD comp_sbo[64];
             std::vector<DWORD> comp_ov;
             size_t n_comp = 0;
-            bool dropped = (--attach_edges[i].count == 0);
+            bool dropped = (--eit->second == 0);
             if (dropped) {
                 n_comp = attached_queue_bfs_locked(from, comp_sbo, 64, &comp_ov);
-                attach_edges.erase(attach_edges.begin() + (ptrdiff_t)i);
+                it->second.erase(eit);
+                if (it->second.empty()) attach_adj.erase(it);
+                auto rit = attach_adj.find(to);
+                if (rit != attach_adj.end()) {
+                    rit->second.erase(from);
+                    if (rit->second.empty()) attach_adj.erase(rit);
+                }
+            } else {
+                attach_adj[to][from] = eit->second;
             }
             const DWORD *comp_tids = comp_ov.empty() ? comp_sbo : comp_ov.data();
             __atomic_sub_fetch(&attach_count, 1, __ATOMIC_RELEASE);

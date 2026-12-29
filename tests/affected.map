@@ -22368,3 +22368,6 @@ src/ntdll_proc_rtl.cpp                  ^test_h35_p1_svc_proc_rstrt_1440\b
 src/rstrtmgr.cpp                        ^test_h35_p1_svc_proc_rstrt_1440\b
 src/win32u_ext.cpp                      ^test_h35_p1_svc_proc_rstrt_1440\b
 tests/test_h35_p1_svc_proc_rstrt_1440.c ^test_h35_p1_svc_proc_rstrt_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h35_p1_web_u32misc_1440\b
+src/user32_misc.cpp                   ^test_h35_p1_web_u32misc_1440\b
+tests/test_h35_p1_web_u32misc_1440.c  ^test_h35_p1_web_u32misc_1440\b

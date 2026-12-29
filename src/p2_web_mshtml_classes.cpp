@@ -38,8 +38,6 @@ template <typename T>
 static inline bool p2m_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
 static inline bool p2m_peek_ptr(const void *src, void **out) { return tt_probe_peek_copy(out, src, sizeof(void *)); }
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
-static bool p2m_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
-[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool p2m_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
@@ -600,22 +598,12 @@ inline HRESULT guest_qs_m(SP *sp, const GUID &svc, const GUID &iid, void **out)
 inline bool read_wstr(const WCHAR *p, std::u16string &out, size_t max_chars = SIZE_MAX)
 {
     if (!p) return false;
-    size_t len = 0;
-    if (max_chars == SIZE_MAX) {
-        if (!p2m_peek_wlen(p, &len)) return false;
-    } else {
-        if (!tt_safe_cwcsnlen(p, max_chars + 1, &len)) return false;
-    }
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(char16_t), &bytes)) return false;
-    if (len) {
-        auto tb = tt::try_make_unique<char16_t[]>(len);
-        if (!tb) return false;
-        if (!tt_probe_peek_copy(tb.get(), p, bytes)) return false;
-        out.assign(tb.get(), len);
-    } else {
-        out.clear();
-    }
+    std::u16string tmp;
+    bool ok = (max_chars == SIZE_MAX)
+        ? tt_peek_guest_wstr(p, tmp)
+        : tt_read_guest_wstr(p, tmp, max_chars + 1);
+    if (!ok) return false;
+    out = std::move(tmp);
     return true;
 }
 
@@ -1559,24 +1547,7 @@ struct IHTMLPopup_m : IDispatch {
 /* a string of document.write (unbounded; fault-safe) */
 static bool read_written(BSTR b, std::u16string &out)
 {
-    out.clear();
-    if (!b) return false;
-    size_t len = 0;
-    if (!p2m_peek_wlen((const WCHAR *)b, &len)) return false;
-    if (!len) return true;
-    size_t bytes = 0;
-    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    tt::TryBuf tmp;
-    size_t off = 0;
-    WCHAR chunk[1024];
-    while (off < len) {
-        size_t take = std::min<size_t>(len - off, 1024u);
-        if (!tt_probe_peek_copy(chunk, (const WCHAR *)b + off, take * sizeof(WCHAR))) return false;
-        if (!tmp.append(chunk, take * sizeof(WCHAR))) return false;
-        off += take;
-    }
-    out.assign((const char16_t *)tmp.data(), len);
-    return true;
+    return tt_peek_guest_wstr((const WCHAR *)b, out);
 }
 
 static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
@@ -2490,11 +2461,16 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             UnwindHostPinM pin(&o_->host_bridge_);
             tt::CallRefs refs;
-            std::shared_ptr<tt::IUnknown> cs;
-            tt::ScopedLock lk2(o_->mu_);
-            cs = o_->client_site_;
-            lk2.unlock();
-            if (auto *csp = pin_sp(refs, cs); csp && probe_com_obj(csp, 3)) {
+            tt::IUnknown *csp = nullptr;
+            {
+                std::shared_ptr<tt::IUnknown> cs;
+                tt::ScopedLock lk2(o_->mu_);
+                cs = o_->client_site_;
+                lk2.unlock();
+                csp = pin_sp(refs, cs);
+                cs.reset();
+            }
+            if (csp && probe_com_obj(csp, 3)) {
                 static constexpr GUID IID_IOleClientSite_l = { 0x00000118, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
                 IOleClientSite_l *ocs = nullptr;
                 HRESULT qhr = E_NOINTERFACE;
@@ -7754,11 +7730,22 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             return ret;
         }
 
-        /* Hold a COM reference for the worker thread; worker waits on worker_ready_ until worker_thread_ is published */
+        /* Hold a COM reference for the worker thread; worker waits on worker_ready_ until worker_thread_ is published.
+         * Guard with at_end UnwindUndo so TerminateThread/SEH unwind cannot strand http_worker_entry on worker_ready_. */
+        tt::UnwindUndo start_undo(nullptr, [](void *x) {
+            if (!x) return;
+            auto *self = static_cast<ProtocolObj *>(x);
+            tt::PlainLock lk(self->mu_);
+            self->aborted_ = true;
+            self->worker_ready_ = true;
+            pthread_cond_broadcast(&self->cv_);
+        }, /*at_end=*/true);
+        start_undo.held(this);
         AddRef();
         DWORD err = 0;
         HANDLE hTh = tt_thread_create_native((void *)http_worker_entry, this, &err);
         if (!hTh) {
+            start_undo.end();
             Release();
             http_stop_worker();
             return E_OUTOFMEMORY;
@@ -7775,6 +7762,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             worker_tid_ = tid;
         }
         pthread_cond_broadcast(&cv_);
+        start_undo.end();
         lk3.unlock();
         if (stale_h) {
             auto gctid = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
