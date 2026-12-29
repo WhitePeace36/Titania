@@ -1011,13 +1011,13 @@ void line_cap(std::vector<Poly> &out, INT cap, GpPointF e, REAL dx, REAL dy, REA
     orient(q);
     out.push_back(std::move(q));
 }
-void stroke_solid(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REAL w, INT scap, INT ecap,
+bool stroke_solid(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REAL w, INT scap, INT ecap,
                   const GpCustomLineCap *cs, const GpCustomLineCap *ce, INT join, REAL limit, const double *cull);
 /* a custom cap's figure at e (the line's original end), the line arriving in unit direction (dx, dy) */
-void custom_cap(std::vector<Poly> &out, const GpCustomLineCap &c, GpPointF e, REAL dx, REAL dy, REAL w)
+bool custom_cap(std::vector<Poly> &out, const GpCustomLineCap &c, GpPointF e, REAL dx, REAL dy, REAL w)
 {
     REAL k = w * c.width_scale;
-    if (!(k > 0) || !isfinite(k)) return;
+    if (!(k > 0) || !isfinite(k)) return true;
     GpMatrix m;   /* cap units: x across the line, +y along it out of the end */
     m.m[0] = dy * k; m.m[1] = -dx * k; m.m[2] = dx * k; m.m[3] = dy * k; m.m[4] = e.X; m.m[5] = e.Y;
     std::vector<Poly> figs;
@@ -1031,7 +1031,7 @@ void custom_cap(std::vector<Poly> &out, const GpCustomLineCap &c, GpPointF e, RE
     } else {
         fill = !c.stroke;
         const GpPath *p = fill ? c.fill.get() : c.stroke.get();
-        if (!p) return;
+        if (!p) return true;
         flatten(*p, m, FlatnessDefault, figs, &closed);
     }
     for (size_t i = 0; i < figs.size(); i++) {
@@ -1040,19 +1040,20 @@ void custom_cap(std::vector<Poly> &out, const GpCustomLineCap &c, GpPointF e, RE
             orient(figs[i]);
             out.push_back(std::move(figs[i]));
         } else {
-            stroke_solid(out, figs[i].data(), (INT)figs[i].size(), closed[i], w, c.stroke_start, c.stroke_end, nullptr, nullptr, c.stroke_join, 10, nullptr);
+            if (!stroke_solid(out, figs[i].data(), (INT)figs[i].size(), closed[i], w, c.stroke_start, c.stroke_end, nullptr, nullptr, c.stroke_join, 10, nullptr)) return false;
         }
     }
+    return true;
 }
 /* d without repeated points (and, closed, without the closing duplicate of the first) */
-Poly clean_poly(const GpPointF *d, INT n, bool closed)
+bool clean_poly(const GpPointF *d, INT n, bool closed, Poly &p)
 {
-    Poly p;
-    p.reserve(n);
+    p.clear();
+    if (n > 0 && !tt::try_vec_grow(p, (size_t)n)) return false;
     for (INT i = 0; i < n; i++)
         if (p.empty() || p.back().X != d[i].X || p.back().Y != d[i].Y) p.push_back(d[i]);   /* NaN stays: fill_polys fails the call */
     if (closed && p.size() > 1 && p.front().X == p.back().X && p.front().Y == p.back().Y) p.pop_back();
-    return p;
+    return true;
 }
 GpPointF unit_dir(GpPointF a, GpPointF b)
 {
@@ -1095,7 +1096,7 @@ bool fig_ends(Poly &p, REAL w, INT scap, INT ecap, const GpCustomLineCap *cs, co
 /* the caps of an open figure, independent of the dash pattern: the basic caps (a custom cap's base cap) at the shortened
  * ends while they lie in a dash (an end in a gap stays flat, like every dash end), anchors always, custom caps always
  * at the original ends. p: the shortened line, null when it vanished. */
-void fig_caps(std::vector<Poly> &out, const FigEnds &fe, const Poly *p, bool sdash, bool edash, REAL w)
+bool fig_caps(std::vector<Poly> &out, const FigEnds &fe, const Poly *p, bool sdash, bool edash, REAL w)
 {
     auto basic = [&](INT cap, const GpCustomLineCap *c, GpPointF e, GpPointF dir, bool dash) {
         INT k = c ? c->base_cap : cap;
@@ -1105,17 +1106,19 @@ void fig_caps(std::vector<Poly> &out, const FigEnds &fe, const Poly *p, bool sda
         basic(fe.scap, fe.cs, p->front(), fe.sdir, sdash);
         basic(fe.ecap, fe.ce, p->back(), fe.edir, edash);
     }
-    if (fe.cs) custom_cap(out, *fe.cs, fe.s0, fe.sdir.X, fe.sdir.Y, w);
-    if (fe.ce) custom_cap(out, *fe.ce, fe.e0, fe.edir.X, fe.edir.Y, w);
+    if (fe.cs && !custom_cap(out, *fe.cs, fe.s0, fe.sdir.X, fe.sdir.Y, w)) return false;
+    if (fe.ce && !custom_cap(out, *fe.ce, fe.e0, fe.edir.X, fe.edir.Y, w)) return false;
+    return true;
 }
 /* a solid polyline: square-ended segment quads, joins at the corners, caps at the ends of an open one. A custom cap
  * shortens the line by its base inset and draws its base cap there. Segments and joins outside cull (when given: the
  * target grown by the pen) are skipped. */
-void stroke_solid(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REAL w, INT scap, INT ecap,
+bool stroke_solid(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REAL w, INT scap, INT ecap,
                   const GpCustomLineCap *cs, const GpCustomLineCap *ce, INT join, REAL limit, const double *cull)
 {
-    Poly p = clean_poly(d, n, closed);
-    if (p.size() < 2) return;
+    Poly p;
+    if (!clean_poly(d, n, closed, p)) return false;
+    if (p.size() < 2) return true;
     auto seg = [&](GpPointF a, GpPointF b) {
         if (cull && ((a.X < cull[0] && b.X < cull[0]) || (a.Y < cull[1] && b.Y < cull[1]) || (a.X > cull[2] && b.X > cull[2]) || (a.Y > cull[3] && b.Y > cull[3])))
             return;
@@ -1128,7 +1131,7 @@ void stroke_solid(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed,
     if (closed) {
         for (size_t i = 0; i < m; i++) seg(p[i], p[(i + 1) % m]);
         for (size_t i = 0; i < m; i++) corner(p[(i + m - 1) % m], p[i], p[(i + 1) % m]);
-        return;
+        return true;
     }
     FigEnds fe;
     bool alive = fig_ends(p, w, scap, ecap, cs, ce, fe);
@@ -1136,7 +1139,7 @@ void stroke_solid(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed,
         for (size_t i = 0; i + 1 < p.size(); i++) seg(p[i], p[i + 1]);
         for (size_t i = 1; i + 1 < p.size(); i++) corner(p[i - 1], p[i], p[i + 1]);
     }
-    fig_caps(out, fe, alive ? &p : nullptr, true, true, w);
+    return fig_caps(out, fe, alive ? &p : nullptr, true, true, w);
 }
 /* the dash budget of one stroke call: polygon points (quads and caps) emitted for dashes; once spent, the rest of the
  * call is stroked solid (a sub-pixel pattern that long looks solid anyway). Bounds memory and work for microscopic
@@ -1260,30 +1263,31 @@ void dash_run(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REA
 /* one open or closed device polyline as quads: solid, or cut into the dashes of pat. The caps of an open figure come
  * from fig_caps, after the line is shortened by its custom caps' insets: the pattern decides only whether a basic cap
  * shows (its end in a dash); anchors and custom caps are always drawn, as on Windows. */
-void stroke_quads(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REAL w, const std::vector<REAL> &pat, const GpPen *pen,
+bool stroke_quads(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REAL w, const std::vector<REAL> &pat, const GpPen *pen,
                   const double cull[4], size_t &budget)
 {
-    if (n < 2) return;
-    if (pat.empty()) {
-        stroke_solid(out, d, n, closed, w, pen->start_cap, pen->end_cap, pen->custom_start.get(), pen->custom_end.get(), pen->join, pen->miter_limit, cull);
-        return;
-    }
+    if (n < 2) return true;
+    if (pat.empty())
+        return stroke_solid(out, d, n, closed, w, pen->start_cap, pen->end_cap, pen->custom_start.get(), pen->custom_end.get(), pen->join, pen->miter_limit, cull);
     bool sd, ed;
-    if (closed) { dash_run(out, d, n, true, w, pat, pen, cull, budget, sd, ed); return; }
-    Poly p = clean_poly(d, n, false);
-    if (p.size() < 2) return;
+    if (closed) { dash_run(out, d, n, true, w, pat, pen, cull, budget, sd, ed); return true; }
+    Poly p;
+    if (!clean_poly(d, n, false, p)) return false;
+    if (p.size() < 2) return true;
     FigEnds fe;
     bool alive = fig_ends(p, w, pen->start_cap, pen->end_cap, pen->custom_start.get(), pen->custom_end.get(), fe);
     if (alive) dash_run(out, p.data(), (INT)p.size(), false, w, pat, pen, cull, budget, sd, ed);
-    fig_caps(out, fe, alive ? &p : nullptr, alive && sd, alive && ed, w);
+    return fig_caps(out, fe, alive ? &p : nullptr, alive && sd, alive && ed, w);
 }
 }
 
 /* a polyline moved sideways by d (positive: to the left of its direction), mitred at the vertices */
-static Poly offset_poly(const Poly &p, REAL d, bool closed)
+static bool offset_poly(const Poly &p, REAL d, bool closed, Poly &out)
 {
     size_t n = p.size();
-    Poly out(n);
+    out.clear();
+    if (n && !tt::try_vec_grow(out, n)) return false;
+    out.resize(n);
     auto normal = [&](size_t a, size_t b, GpPointF &nv) {
         REAL dx = p[b].X - p[a].X, dy = p[b].Y - p[a].Y, l = sqrtf(dx * dx + dy * dy);
         if (!(l > 0)) return false;
@@ -1301,7 +1305,7 @@ static Poly offset_poly(const Poly &p, REAL d, bool closed)
         REAL k = dot > 0.25f ? d / dot : 0;   /* miter, limited where the turn is sharp */
         out[i] = GpPointF{ p[i].X + m.X * k, p[i].Y + m.Y * k };
     }
-    return out;
+    return true;
 }
 GpStatus gp::stroke_device(GpGraphics *g, const GpPen *pen, const std::vector<Poly> &figs, const std::vector<bool> &closed, REAL w)
 {
@@ -1325,7 +1329,14 @@ GpStatus gp::stroke_device(GpGraphics *g, const GpPen *pen, const std::vector<Po
                         area += (double)figs[f][i].X * figs[f][(i + 1) % n].Y - (double)figs[f][(i + 1) % n].X * figs[f][i].Y;
                     d += (area > 0 ? -1 : 1) * w / 2;   /* towards the inside */
                 }
-                moved.push_back(d != 0 ? offset_poly(figs[f], d, closed[f]) : figs[f]);
+                Poly mp;
+                if (d != 0) {
+                    if (!offset_poly(figs[f], d, closed[f], mp)) return OutOfMemory;
+                } else {
+                    if (!tt::try_vec_grow(mp, figs[f].size())) return OutOfMemory;
+                    mp.assign(figs[f].begin(), figs[f].end());
+                }
+                moved.push_back(std::move(mp));
             }
             st = stroke_device(g, &sub, moved, closed, std::max(bw, 1.f));
         }
@@ -1342,7 +1353,7 @@ GpStatus gp::stroke_device(GpGraphics *g, const GpPen *pen, const std::vector<Po
     size_t budget = DASH_BUDGET;
     std::vector<Poly> quads;
     for (size_t f = 0; f < figs.size(); f++)
-        stroke_quads(quads, figs[f].data(), (INT)figs[f].size(), closed[f], w, pat, pen, cull, budget);
+        if (!stroke_quads(quads, figs[f].data(), (INT)figs[f].size(), closed[f], w, pat, pen, cull, budget)) return OutOfMemory;
     if (quads.empty()) return Ok;
     return fill_polys(g, quads, true, &pen->brush);
 }
@@ -2251,9 +2262,11 @@ static WINAPI GpStatus tt_GdipFillPolygon(GpGraphics *g, GpBrush *b, const GpPoi
         !tt_probe_read_array(p, (size_t)n, sizeof(*p))) return InvalidParameter;
     if (n < 3) return Ok;
     GpMatrix dm = device_matrix(g);
-    Poly poly(n);
-    for (INT i = 0; i < n; i++) poly[i] = xf(dm, p[i].X, p[i].Y);
-    return fill_polys(g, { poly }, mode == FillModeWinding, b);
+    std::vector<Poly> polys(1);
+    if (!tt::try_vec_grow(polys[0], (size_t)n)) return OutOfMemory;
+    polys[0].resize((size_t)n);
+    for (INT i = 0; i < n; i++) polys[0][i] = xf(dm, p[i].X, p[i].Y);
+    return fill_polys(g, polys, mode == FillModeWinding, b);
 }
 static WINAPI GpStatus tt_GdipFillPolygonI(GpGraphics *g, GpBrush *b, const GpPoint *p, INT n, INT mode)
 {

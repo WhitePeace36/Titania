@@ -622,10 +622,13 @@ bool expand(treeview *t, node *n, UINT how, bool user, bool kb, bool close_sibs)
         n->state |= TVIS_EXPANDED;
         if (how & 0x4000) n->state |= TVIS_EXPANDPARTIAL;
         if ((tv_style(t) & TVS_SINGLEEXPAND) && user && close_sibs && n->parent) {   /* the siblings close */
-            std::vector<node *> sibs; kids_snapshot(n->parent, sibs);
-            for (node *s : sibs) {
-                if (s != n && item_of(t, s) && expanded(s)) expand(t, s, 1, true, false, false);
-                if (t->dead || !item_of(t, n)) return true;
+            tt::BoxVec<node *> sibs_b;
+            if (sibs_b.v && tt::try_vec_grow(*sibs_b.v, n->parent->kid_count)) {
+                kids_snapshot(n->parent, *sibs_b.v);
+                for (node *s : *sibs_b.v) {
+                    if (s != n && item_of(t, s) && expanded(s)) expand(t, s, 1, true, false, false);
+                    if (t->dead || !item_of(t, n)) return true;
+                }
             }
         }
     } else {
@@ -637,10 +640,13 @@ bool expand(treeview *t, node *n, UINT how, bool user, bool kb, bool close_sibs)
             if (t->dead || !item_of(t, n)) return true;
         }
         if (how & 0x8000) {   /* TVE_COLLAPSERESET: the children go */
-            std::vector<node *> kids; kids_snapshot(n, kids);
-            for (node *k : kids) {
-                if (item_of(t, k)) delete_node(t, k);
-                if (t->dead || !item_of(t, n)) return true;
+            tt::BoxVec<node *> kids_b;
+            if (kids_b.v && tt::try_vec_grow(*kids_b.v, n->kid_count)) {
+                kids_snapshot(n, *kids_b.v);
+                for (node *k : *kids_b.v) {
+                    if (item_of(t, k)) delete_node(t, k);
+                    if (t->dead || !item_of(t, n)) return true;
+                }
             }
             n->state &= ~(UINT)TVIS_EXPANDEDONCE;
         }
@@ -1231,6 +1237,17 @@ void paint(treeview *t, HDC dc)
 
 /* ------------------------------------------------------------------ label editing */
 
+template <class T> struct BoxObj {
+    T *v;
+    tt::UnwindUndo u;
+    __attribute__((always_inline)) BoxObj(T &&init) : v(new (std::nothrow) T(std::move(init))),
+        u(v, [](void *p) { delete static_cast<T *>(p); }) {}
+    __attribute__((always_inline)) void reset() { u.end(); delete v; v = nullptr; }
+    __attribute__((always_inline)) ~BoxObj() { reset(); }
+    BoxObj(const BoxObj &) = delete;
+    BoxObj &operator=(const BoxObj &) = delete;
+};
+
 /* TVN_BEGINLABELEDIT may refuse; TVN_ENDLABELEDIT gets the new text (NULL when cancelled) and a
  * non-zero answer keeps it */
 void end_edit(treeview *t, bool cancel)
@@ -1239,8 +1256,14 @@ void end_edit(treeview *t, bool cancel)
     HWND e = t->edit; node *n = t->edit_item;
     t->edit = nullptr; t->edit_item = nullptr;
     bool had_focus = get_focus() == e;
-    std::u16string s = label_edit_finish(e);
-    if (s.size() > 259) s.resize(259);   /* MAX_PATH - 1 limit on Windows */
+    WCHAR sbuf[260] = {};
+    size_t slen = 0;
+    {
+        std::u16string s = label_edit_finish(e);
+        slen = std::min<size_t>(s.size(), 259);   /* MAX_PATH - 1 limit on Windows */
+        if (slen) memcpy(sbuf, s.data(), slen * sizeof(WCHAR));
+        sbuf[slen] = 0;
+    }
     if (t->dead) return;
     if (had_focus || !get_focus()) set_focus(t->hwnd);
     if (t->dead || !item_of(t, n)) return;
@@ -1249,14 +1272,14 @@ void end_edit(treeview *t, bool cancel)
     di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
     WCHAR wbuf[261] = {}; char abuf[261] = {};   /* one more than cchTextMax: read again after the parent wrote to it */
     if (!cancel) {
-        if (t->unicode_notify) { tv_text_out(s, wbuf, 260, false); di.item.pszText = wbuf; di.item.cchTextMax = 260; }
-        else { tv_text_out(s, abuf, 260, true); di.item.pszText = abuf; di.item.cchTextMax = 260; }
+        if (t->unicode_notify) { memcpy(wbuf, sbuf, (slen + 1) * sizeof(WCHAR)); di.item.pszText = wbuf; di.item.cchTextMax = 260; }
+        else { std::u16string tmp((const char16_t *)sbuf, slen); tv_text_out(tmp, abuf, 260, true); di.item.pszText = abuf; di.item.cchTextMax = 260; }
     }
     LRESULT r = tv_notify(t, &di.hdr, (int)code(t, TVN_ENDLABELEDIT));
     if (!t->dead && !cancel && r && item_of(t, n) && !n->cb) {
         if (n->parent) invalidate_sort_idx(n->parent);
         if (di.item.pszText && di.item.pszText != LPSTR_TEXTCALLBACK_) n->text = tv_text_in(di.item.pszText, !t->unicode_notify);
-        else n->text = s;
+        else n->text.assign((const char16_t *)sbuf, slen);
         set_cached_w(n, -1); changed(t);
     }
 }
@@ -1267,8 +1290,8 @@ HWND edit_label(treeview *t, node *n)
     if (t->dead || !n || !item_of(t, n)) return nullptr;
     ensure_visible(t, n);
     if (t->dead || !item_of(t, n)) return nullptr;
-    std::u16string s = text_of(t, n);
-    if (t->dead || !item_of(t, n)) return nullptr;
+    BoxObj<std::u16string> sb(text_of(t, n));
+    if (t->dead || !item_of(t, n) || !sb.v) return nullptr;
     int row = row_of(t, n);
     if (row < 0) return nullptr;
     RECT r = text_rect(t, n, row);
@@ -1281,7 +1304,7 @@ HWND edit_label(treeview *t, node *n)
     int lh = font_height(t->hwnd, t->font) + 4;
     if (r.bottom - r.top < lh) r.bottom = r.top + lh;
     DWORD est = 0x40000000 /* WS_CHILD */ | 0x00800000 /* WS_BORDER */ | 0x80 /* ES_AUTOHSCROLL */;
-    HWND ed = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)s.c_str(), est, r.left, r.top, r.right - r.left, r.bottom - r.top, t->hwnd, nullptr, nullptr, nullptr);
+    HWND ed = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)sb.v->c_str(), est, r.left, r.top, r.right - r.left, r.bottom - r.top, t->hwnd, nullptr, nullptr, nullptr);
     if (!ed) return nullptr;
     auto abort_unowned = [&]() -> HWND {
         if (win_alive(ed)) label_edit_finish(ed);
@@ -1311,7 +1334,8 @@ HWND edit_label(treeview *t, node *n)
     NMTVDISPINFO_ di = {};
     di.item.mask = TVIF_HANDLE | TVIF_STATE | TVIF_PARAM | TVIF_TEXT; di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
     WCHAR wbuf[260] = {}; char abuf[260] = {};
-    tv_text_out(s, t->unicode_notify ? (void *)wbuf : (void *)abuf, 260, !t->unicode_notify);
+    tv_text_out(*sb.v, t->unicode_notify ? (void *)wbuf : (void *)abuf, 260, !t->unicode_notify);
+    sb.reset();
     di.item.pszText = t->unicode_notify ? (void *)wbuf : (void *)abuf; di.item.cchTextMax = 260;
     if (tv_notify(t, &di.hdr, (int)code(t, TVN_BEGINLABELEDIT))) return cancel_edit();
     if (!keep_edit() || !item_of(t, n)) return cancel_edit();
@@ -1372,8 +1396,20 @@ void key(treeview *t, WPARAM vk)
     case 0x6D: if (n) expand(t, n, 1, true, true); return;                                           /* VK_SUBTRACT */
     case 0x6A: {                                                                                     /* VK_MULTIPLY: everything below */
         if (!n) return;
-        std::vector<node *> todo = { n };
-        while (!todo.empty()) { node *x = todo.back(); todo.pop_back(); if (!item_of(t, x)) continue; expand(t, x, 2, true); if (t->dead) return; if (item_of(t, x)) for (node *k = x->first_child; k; k = k->next_sib) todo.push_back(k); }
+        tt::BoxVec<node *> todo_b;
+        if (!todo_b.v || !tt::try_vec_grow(*todo_b.v, 1)) return;
+        auto &todo = *todo_b.v;
+        todo.push_back(n);
+        while (!todo.empty()) {
+            node *x = todo.back(); todo.pop_back();
+            if (!item_of(t, x)) continue;
+            expand(t, x, 2, true);
+            if (t->dead) return;
+            if (item_of(t, x)) for (node *k = x->first_child; k; k = k->next_sib) {
+                if (!tt::try_vec_grow(todo, todo.size() + 1)) return;
+                todo.push_back(k);
+            }
+        }
         return;
     }
     case 0x20: if (n && (tv_style(t) & TVS_CHECKBOXES)) toggle_check(t, n); return;                 /* VK_SPACE */

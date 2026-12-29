@@ -1796,6 +1796,17 @@ int next_item(listview *v, int start, UINT flags)
     for (int i = first; i >= 0 && i < n; i += step) if (ok(state_of(v, i))) return i;
     return -1;
 }
+template <class T> struct BoxObj {
+    T *v;
+    tt::UnwindUndo u;
+    __attribute__((always_inline)) BoxObj(T &&init) : v(new (std::nothrow) T(std::move(init))),
+        u(v, [](void *p) { delete static_cast<T *>(p); }) {}
+    __attribute__((always_inline)) void reset() { u.end(); delete v; v = nullptr; }
+    __attribute__((always_inline)) ~BoxObj() { reset(); }
+    BoxObj(const BoxObj &) = delete;
+    BoxObj &operator=(const BoxObj &) = delete;
+};
+
 int find_item(listview *v, int start, const LVFINDINFOW_ *arg, bool ansi)
 {
     if (!arg || !tt_mem_readable(arg, sizeof *arg)) return -1;
@@ -1804,26 +1815,30 @@ int find_item(listview *v, int start, const LVFINDINFOW_ *arg, bool ansi)
         NMLVFINDITEMW_ nm = {};
         nm.iStart = start;
         nm.lvfi = *fi;
-        std::u16string ws;
-        std::string as;
-        if (fi->flags & (0x2 | 0x4 | 0x8)) {
-            ws = lv_text_in(fi->psz, ansi);
-            if (v->unicode_notify) {
-                nm.lvfi.psz = ws.c_str();
-            } else {
-                tt::A8 conv((const WCHAR *)ws.c_str());
-                as = conv.c_str() ? conv.c_str() : "";
-                nm.lvfi.psz = as.c_str();
-            }
+        if (!(fi->flags & (0x2 | 0x4 | 0x8)))
+            return (int)lv_notify(v, &nm.hdr, v->unicode_notify ? LVN_ODFINDITEMW : LVN_ODFINDITEMA);
+        if (v->unicode_notify) {
+            BoxObj<std::u16string> ws(lv_text_in(fi->psz, ansi));
+            if (!ws.v) return -1;
+            nm.lvfi.psz = ws.v->c_str();
+            return (int)lv_notify(v, &nm.hdr, LVN_ODFINDITEMW);
         }
-        return (int)lv_notify(v, &nm.hdr, v->unicode_notify ? LVN_ODFINDITEMW : LVN_ODFINDITEMA);
+        BoxObj<std::string> as([&]() -> std::string {
+            std::u16string ws = lv_text_in(fi->psz, ansi);
+            tt::A8 conv((const WCHAR *)ws.c_str());
+            return conv.c_str() ? std::string(conv.c_str()) : std::string();
+        }());
+        if (!as.v) return -1;
+        nm.lvfi.psz = as.v->c_str();
+        return (int)lv_notify(v, &nm.hdr, LVN_ODFINDITEMA);
     }
     int n = count(v);
     if (start < -1) start = -1;
     if (start >= n) return -1;
     bool by_text = (fi->flags & (0x2 | 0x4 | 0x8)) != 0;
     bool prefix = (fi->flags & (0x4 | 0x8)) != 0;
-    std::u16string s = by_text ? lv_text_in(fi->psz, ansi) : u"";
+    BoxObj<std::u16string> sb(by_text ? lv_text_in(fi->psz, ansi) : std::u16string());
+    if (!sb.v) return -1;
     for (int k = 0; k < n; k++) {
         int i = start + 1 + k;
         if (i >= n) { if (!(fi->flags & 0x20 /* LVFI_WRAP */)) break; i -= n; }
@@ -1832,7 +1847,7 @@ int find_item(listview *v, int start, const LVFINDINFOW_ *arg, bool ansi)
             if (v->dead || !valid(v, i)) return -1;
             std::u16string t = item_text(v, i, 0);
             if (v->dead) return -1;
-            if (prefix ? ci_prefix(t, s) : ci_compare(t, s) == 0) return i;
+            if (prefix ? ci_prefix(t, *sb.v) : ci_compare(t, *sb.v) == 0) return i;
         }
     }
     return -1;
@@ -1847,17 +1862,21 @@ LRESULT forward_header(listview *v, NMHEADER_ *nh)
     int code = (int)nh->hdr.code;
     if (v->unicode_notify || code > -320 || code < -328) return send(p, 0x004E, nh->hdr.idFrom, (LPARAM)nh);
     HDITEMW_ *it = nh->pitem;
-    void *wtext = nullptr;
-    std::string a;
     if (it && tt_mem_writable(it, offsetof(HDITEMW_, hbm)) && (it->mask & HDI_TEXT) && it->pszText && it->pszText != LPSTR_TEXTCALLBACK_) {
-        wtext = it->pszText;
-        tt::A8 conv((const WCHAR *)wtext);
-        if (conv.c_str()) { a = conv.c_str(); it->pszText = a.data(); } else wtext = nullptr;   /* out of memory: the W text stays */
+        void *wtext = it->pszText;
+        if (char *abuf = tt::A8((const WCHAR *)wtext).release()) {
+            tt::UnwindUndo u(abuf, free);
+            it->pszText = abuf;
+            nh->hdr.code = (UINT)(code + 20);
+            LRESULT r = send(p, 0x004E, nh->hdr.idFrom, (LPARAM)nh);
+            it->pszText = wtext;
+            u.end();
+            free(abuf);
+            return r;
+        }
     }
     nh->hdr.code = (UINT)(code + 20);
-    LRESULT r = send(p, 0x004E, nh->hdr.idFrom, (LPARAM)nh);
-    if (wtext) it->pszText = wtext;
-    return r;
+    return send(p, 0x004E, nh->hdr.idFrom, (LPARAM)nh);
 }
 void ensure_header(listview *v)
 {
@@ -2092,31 +2111,35 @@ void paint_item(listview *v, HDC dc, int i, bool cd_items)
             RECT ir = sub_rect(v, i, sub, 1);
             if (v->il[1] && img >= 0) il_draw(v->il[1], img, dc, ir.left, ir.top + (ir.bottom - ir.top - il_size(v->il[1]).cy) / 2, 0);
         }
-        std::u16string t = item_text(v, i, sub);
+        int hl_left = (hl && full && sub == 0) ? part(v, i, 3).left : 0;
         if (v->dead || !valid(v, i) || (sub > 0 && (size_t)sub >= v->cols.size())) return;
-        RECT tr = { lab.left + 2, lab.top, lab.right - 2, lab.bottom };
-        if (sbk != CLR_NONE_ && !hl && view(v) != LV_REPORT) {
-            RECT br = view(v) == LV_ICON ? lab : RECT{ lab.left, lab.top, std::min<int>(lab.right, tr.left + g.width(t) + 2), lab.bottom };
-            g.fill_color(br, sbk);
+        {
+            std::u16string t = item_text(v, i, sub);
+            if (v->dead || !valid(v, i) || (sub > 0 && (size_t)sub >= v->cols.size())) return;
+            RECT tr = { lab.left + 2, lab.top, lab.right - 2, lab.bottom };
+            if (sbk != CLR_NONE_ && !hl && view(v) != LV_REPORT) {
+                RECT br = view(v) == LV_ICON ? lab : RECT{ lab.left, lab.top, std::min<int>(lab.right, tr.left + g.width(t) + 2), lab.bottom };
+                g.fill_color(br, sbk);
+            }
+            if (hl) {
+                RECT hr = full ? (sub == 0 ? RECT{ hl_left, cell.top, cell.right, cell.bottom } : cell) : RECT{ tr.left - 2, tr.top, tr.left + g.width(t) + 4, tr.bottom };
+                if (!full && hr.right > lab.right) hr.right = lab.right;
+                if (view(v) == LV_ICON) hr = lab;
+                g.bg(syscolor(v->focused ? COLOR_HIGHLIGHT : COLOR_BTNFACE));
+                g.fill(hr, selbrush);
+            }
+            g.fg(hl ? selfg : sfg);
+            int om = g.mode(1);
+            UINT al = 0x800 | 0x8000 /* DT_NOPREFIX | DT_END_ELLIPSIS */;
+            if (view(v) == LV_ICON) al |= 0x1 | 0x10 /* DT_CENTER | DT_WORDBREAK */;
+            else {
+                al |= 0x4 | 0x20;   /* DT_VCENTER | DT_SINGLELINE */
+                int fmt = view(v) == LV_REPORT && (size_t)sub < v->cols.size() ? v->cols[(size_t)sub].fmt & 3 : 0;
+                if (fmt == 1) al |= 0x2; else if (fmt == 2) al |= 0x1;   /* LVCFMT_RIGHT, LVCFMT_CENTER */
+            }
+            g.text(t, tr, al);
+            g.mode(om);
         }
-        if (hl) {
-            RECT hr = full ? (sub == 0 ? RECT{ part(v, i, 3).left, cell.top, cell.right, cell.bottom } : cell) : RECT{ tr.left - 2, tr.top, tr.left + g.width(t) + 4, tr.bottom };
-            if (!full && hr.right > lab.right) hr.right = lab.right;
-            if (view(v) == LV_ICON) hr = lab;
-            g.bg(syscolor(v->focused ? COLOR_HIGHLIGHT : COLOR_BTNFACE));
-            g.fill(hr, selbrush);
-        }
-        g.fg(hl ? selfg : sfg);
-        int om = g.mode(1);
-        UINT al = 0x800 | 0x8000 /* DT_NOPREFIX | DT_END_ELLIPSIS */;
-        if (view(v) == LV_ICON) al |= 0x1 | 0x10 /* DT_CENTER | DT_WORDBREAK */;
-        else {
-            al |= 0x4 | 0x20;   /* DT_VCENTER | DT_SINGLELINE */
-            int fmt = view(v) == LV_REPORT && (size_t)sub < v->cols.size() ? v->cols[(size_t)sub].fmt & 3 : 0;
-            if (fmt == 1) al |= 0x2; else if (fmt == 2) al |= 0x1;   /* LVCFMT_RIGHT, LVCFMT_CENTER */
-        }
-        g.text(t, tr, al);
-        g.mode(om);
         if (sub_cd && (rs & 0x10 /* CDRF_NOTIFYPOSTPAINT */)) {
             cd.nmcd.dwDrawStage = 0x30002 /* CDDS_SUBITEM | CDDS_ITEMPOSTPAINT */; cd.iSubItem = sub; cd.nmcd.rc = sub_rect(v, i, sub, 0);
             lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW);
@@ -2311,8 +2334,8 @@ HWND edit_label(listview *v, int i)
     if (v->dead || !valid(v, i)) return nullptr;
     if (!(lv_style(v) & LVS_EDITLABELS)) return nullptr;
     if (get_focus() != v->hwnd) return nullptr;
-    std::u16string t = item_text(v, i, 0);
-    if (v->dead || !valid(v, i)) return nullptr;
+    BoxObj<std::u16string> tb(item_text(v, i, 0));
+    if (v->dead || !valid(v, i) || !tb.v) return nullptr;
     RECT r = part(v, i, 2 /* LVIR_LABEL */);
     int lh = lv_font_height(v) + 3;
     if (v->dead || !valid(v, i)) return nullptr;   /* part() can call the program */
@@ -2321,9 +2344,9 @@ HWND edit_label(listview *v, int i)
     UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int));
     UI("comctl32", SetWindowSubclass, BOOL (WINAPI *)(HWND, void *, UINT_PTR, DWORD_PTR));
     DWORD st = 0x40000000 /* WS_CHILD */ | 0x04000000 /* WS_CLIPSIBLINGS */ | 0x00800000 /* WS_BORDER */ | 0x80 /* ES_AUTOHSCROLL */;
-    HWND e = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)t.c_str(), st, -1, -1, 0, 0, v->hwnd, nullptr, nullptr, nullptr);
+    HWND e = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)tb.v->c_str(), st, -1, -1, 0, 0, v->hwnd, nullptr, nullptr, nullptr);
     if (!e || v->dead) return nullptr;
-    v->edit = e; v->edit_item = i; v->edit_orig = t; v->edit_dirty = false;
+    v->edit = e; v->edit_item = i; v->edit_orig = *tb.v; v->edit_dirty = false;
     send(e, 0x00C5 /* EM_LIMITTEXT */, 259, 0);
     send(e, 0x0030 /* WM_SETFONT */, (WPARAM)(v->font ? v->font : default_font()), FALSE);
     SetWindowSubclass_(e, (void *)lv_edit_subclass, 1, (DWORD_PTR)v->hwnd);
@@ -2332,7 +2355,8 @@ HWND edit_label(listview *v, int i)
     di.item.mask = LVIF_PARAM | LVIF_STATE | LVIF_TEXT; di.item.iItem = i; di.item.stateMask = ~0u; di.item.state = state_of(v, i);
     if (!owner_data(v) && valid(v, i)) di.item.lParam = v->items[(size_t)i].lparam;   /* the edit's messages can have deleted it */
     WCHAR wbuf[1024]; char abuf[1024];
-    lv_text_out(t, v->unicode_notify ? (void *)wbuf : (void *)abuf, 1024, !v->unicode_notify);
+    lv_text_out(*tb.v, v->unicode_notify ? (void *)wbuf : (void *)abuf, 1024, !v->unicode_notify);
+    tb.reset();
     di.item.pszText = v->unicode_notify ? (void *)wbuf : (void *)abuf; di.item.cchTextMax = 1024;
     if (lv_notify(v, &di.hdr, v->unicode_notify ? LVN_BEGINLABELEDITW : LVN_BEGINLABELEDITA)) {
         if (!v->dead && v->edit == e) {

@@ -147,8 +147,11 @@ BLOCKING = {
     "vkAcquireProfilingLockKHR",
 }
 SPECIAL_SELF_NS = {
+    "vkDestroyDevice", "vkDestroySurfaceKHR",
     "vkQueueSubmit", "vkQueueSubmit2", "vkQueueSubmit2KHR",
     "vkQueuePresentKHR", "vkCreateSwapchainKHR", "vkDestroySwapchainKHR",
+    "vkGetSwapchainStatusKHR", "vkGetSwapchainTimingPropertiesEXT",
+    "vkGetSwapchainTimeDomainPropertiesEXT", "vkGetPastPresentationTimingEXT",
 }
 
 BASE = {   # name: (size, win align, host align)

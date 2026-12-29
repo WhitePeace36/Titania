@@ -55,9 +55,11 @@ BLOCKING = {
 # SPECIAL commands that contain internal blocking waits (keyed mutex / remote swapchain poll) and
 # guard their own non-blocking host driver calls with tt_nosuspend directly.
 SPECIAL_SELF_NS = {
-    "vkAllocateMemory",
+    "vkAllocateMemory", "vkDestroyDevice", "vkDestroySurfaceKHR",
     "vkQueueSubmit", "vkQueueSubmit2", "vkQueueSubmit2KHR",
     "vkQueuePresentKHR", "vkCreateSwapchainKHR", "vkDestroySwapchainKHR",
+    "vkGetSwapchainStatusKHR", "vkGetSwapchainTimingPropertiesEXT",
+    "vkGetSwapchainTimeDomainPropertiesEXT", "vkGetPastPresentationTimingEXT",
 }
 
 def main():

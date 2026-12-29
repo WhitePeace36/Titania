@@ -20193,3 +20193,12 @@ src/cli_wscript_exe.cpp               ^test_h29_wmv_mf_sat_1440\b
 src/mshtml_location.cpp               ^test_h29_wmv_mf_sat_1440\b
 src/p4_tail_w4.cpp                    ^test_h29_wmv_mf_sat_1440\b
 tests/test_h29_wmv_mf_sat_1440.c      ^test_h29_wmv_mf_sat_1440\b
+
+# test_h29_vk_gdi_ui_1440: Bug Hunt 29/30 Vulkan SPECIAL_SELF_NS, GDI+ OOM guards, ListView/TreeView SEH unwind
+gen/gen_vulkan.py                     ^test_h29_vk_gdi_ui_1440\b
+gen/gen_vulkan32.py                   ^test_h29_vk_gdi_ui_1440\b
+src/vulkan.cpp                        ^test_h29_vk_gdi_ui_1440\b
+src/gdiplus_draw.cpp                  ^test_h29_vk_gdi_ui_1440\b
+src/listview.cpp                      ^test_h29_vk_gdi_ui_1440\b
+src/treeview.cpp                      ^test_h29_vk_gdi_ui_1440\b
+tests/test_h29_vk_gdi_ui_1440.c       ^test_h29_vk_gdi_ui_1440\b

@@ -7720,7 +7720,8 @@ static VkResult wsi_swapchain_time_domains(VkDevice dev, VkSwapchainKHR s, VkSwa
     host.timeDomainCount = 0;
     host.pTimeDomains = NULL;
     host.pTimeDomainIds = NULL;
-    VkResult r = real_fn(dev, s, &host, ctr_ptr);
+    VkResult r;
+    { vk_nosuspend ns; r = real_fn(dev, s, &host, ctr_ptr); }
     if (r < 0) return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", r);
     if (!host.timeDomainCount) {
         uint32_t zero = 0;
@@ -7741,14 +7742,15 @@ static VkResult wsi_swapchain_time_domains(VkDevice dev, VkSwapchainKHR s, VkSwa
         ids.resize(host.timeDomainCount);
         host.pTimeDomains = domains.data();
         host.pTimeDomainIds = ids.data();
-        r = real_fn(dev, s, &host, ctr_ptr);
+        { vk_nosuspend ns; r = real_fn(dev, s, &host, ctr_ptr); }
         if (r < 0) return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", r);
         if (r != VK_INCOMPLETE || attempt == 3) break;
         VkSwapchainTimeDomainPropertiesEXT cnt = pin;
         cnt.timeDomainCount = 0;
         cnt.pTimeDomains = NULL;
         cnt.pTimeDomainIds = NULL;
-        VkResult rc = real_fn(dev, s, &cnt, ctr_ptr);
+        VkResult rc;
+        { vk_nosuspend ns; rc = real_fn(dev, s, &cnt, ctr_ptr); }
         if (rc < 0) return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", rc);
         if (!cnt.timeDomainCount) {
             uint32_t zero = 0;
@@ -9875,7 +9877,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, V
     if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return VK_ERROR_SURFACE_LOST_KHR;
     rswap_ref r = rswap_of(s, dev);
     if (!r) {
-        VkResult res = __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE)(dev, s);
+        VkResult res;
+        { vk_nosuspend ns; res = __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE)(dev, s); }
         if (res == VK_SUCCESS && wsi_extent_suboptimal(s, dev)) res = VK_SUBOPTIMAL_KHR;
         return wsi_result("vkGetSwapchainStatusKHR", res);
     }
@@ -9909,7 +9912,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDev
     if (!r) {
         PFN_vkGetSwapchainTimingPropertiesEXT real_fn = __atomic_load_n(&tt_real_vkGetSwapchainTimingPropertiesEXT, __ATOMIC_ACQUIRE);
         if (!real_fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
-        VkResult res = wsi_result("vkGetSwapchainTimingPropertiesEXT", real_fn(dev, s, props, counter));
+        VkResult raw;
+        { vk_nosuspend ns; raw = real_fn(dev, s, props, counter); }
+        VkResult res = wsi_result("vkGetSwapchainTimingPropertiesEXT", raw);
         if (res == VK_SUCCESS) {
             uint64_t ref_ns = 0;
             if (!tt_peek_copy(&ref_ns, &props->refreshDuration, sizeof ref_ns))
@@ -10018,7 +10023,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice
                 }
             }
         }
-        VkResult res = __atomic_load_n(&tt_real_vkGetPastPresentationTimingEXT, __ATOMIC_ACQUIRE)(dev, info, props);
+        VkResult res;
+        { vk_nosuspend ns; res = __atomic_load_n(&tt_real_vkGetPastPresentationTimingEXT, __ATOMIC_ACQUIRE)(dev, info, props); }
         if ((res == VK_SUCCESS || res == VK_INCOMPLETE) && props) {
             VkPastPresentationTimingPropertiesEXT props_out = {};
             if (!tt_peek_copy(&props_out, props, sizeof props_out))
