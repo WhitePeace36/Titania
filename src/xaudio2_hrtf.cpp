@@ -51,19 +51,25 @@ struct HrtfLock {
         }
         for (;;) {
             if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
-            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
-                tt_ns_blocked--;
-                tt_nosuspend_leave(); tt_nosuspend_enter();
-                continue;
-            }
             uintptr_t prev_futex = tt_blocked_futex;
             tt_blocked_futex = (uintptr_t)lk;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_ns_blocked++;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_stop_due()) {
+                tt_ns_blocked--;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_blocked_futex = prev_futex;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_nosuspend_leave(); tt_nosuspend_enter();
+                continue;
+            }
             tt_futex_wait(lk, 2u, NULL);
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_ns_blocked--;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_blocked_futex = prev_futex;
-            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
         }
     }
     static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 1); }
@@ -82,8 +88,11 @@ struct HrtfLock {
         if (__builtin_expect(__atomic_compare_exchange_n(&w, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1))
             return true;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
-            nosuspend_leave_slow();
+        if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0))
+                nosuspend_leave_slow();
+        }
         return false;
     }
     __attribute__((always_inline)) void unlock()
@@ -91,8 +100,11 @@ struct HrtfLock {
         if (__builtin_expect(__atomic_exchange_n(&w, 0u, __ATOMIC_RELEASE) != 1u, 0))
             unlock_wake(&w);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
-            nosuspend_leave_slow();
+        if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0))
+                nosuspend_leave_slow();
+        }
     }
 };
 struct HrtfGuard {

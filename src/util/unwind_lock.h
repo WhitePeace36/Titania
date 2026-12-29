@@ -44,7 +44,14 @@ struct CallMutex {
 /* takes or gives back a lock and notes it in one step for a stop */
 struct NoStop {
     __attribute__((always_inline)) NoStop() { tt_nosuspend_enter(); }
-    __attribute__((always_inline)) ~NoStop() { __atomic_signal_fence(__ATOMIC_SEQ_CST); if (--tt_nosuspend == 0 && __builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms(); }
+    __attribute__((always_inline)) ~NoStop()
+    {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+        }
+    }
     NoStop(const NoStop &) = delete;
     NoStop &operator=(const NoStop &) = delete;
 };

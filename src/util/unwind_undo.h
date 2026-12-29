@@ -93,13 +93,19 @@ extern "C" __attribute__((visibility("hidden"))) unsigned tt_pin_count(const voi
 static inline bool tt_pin_add(void *what)
 {
     if (__builtin_expect(tt_pins.n == tt_pins.cap, 0) && !tt_pin_grow()) return false;
-    tt_pins.e[tt_pins.n++] = what;
+    unsigned n = tt_pins.n;
+    tt_pins.e[n] = what;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_pins.n = n + 1;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
     return true;
 }
 static inline void tt_pin_drop(void *what)
 {
-    if (__builtin_expect(tt_pins.n && tt_pins.e[tt_pins.n - 1] == what, 1)) tt_pins.n--;
-    else tt_pin_drop_older(what);
+    if (__builtin_expect(tt_pins.n && tt_pins.e[tt_pins.n - 1] == what, 1)) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_pins.n--;
+    } else tt_pin_drop_older(what);
 }
 
 namespace tt {

@@ -480,8 +480,15 @@ extern "C" bool tt_pin_grow(void)
 }
 extern "C" void tt_pin_drop_older(void *what)
 {
+    tt_nosuspend_enter();
     for (unsigned i = tt_pins.n; i--;)
-        if (tt_pins.e[i] == what) { tt_pins.e[i] = tt_pins.e[--tt_pins.n]; return; }
+        if (tt_pins.e[i] == what) {
+            tt_pins.e[i] = tt_pins.e[tt_pins.n - 1];
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_pins.n--;
+            break;
+        }
+    tt_nosuspend_leave();
 }
 extern "C" unsigned tt_pin_count(const void *what)
 {

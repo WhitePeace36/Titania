@@ -16,10 +16,17 @@ static inline __attribute__((always_inline)) void tt_count_lock_sleep(uint32_t *
             if (__atomic_compare_exchange_n(l, &v, (v - 2u) | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
             continue;
         }
-        tt_count_lock_wait = l; tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_count_lock_wait = l;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked++;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_count_lock_stop(l)) { v = __atomic_load_n(l, __ATOMIC_RELAXED); continue; }
         futex_wait(l, v, NULL);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_count_lock_wait = NULL;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_count_lock_wait = NULL;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         v = __atomic_load_n(l, __ATOMIC_RELAXED);
     }
 }

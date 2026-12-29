@@ -21571,3 +21571,11 @@ src/ddraw.cpp                         ^test_h38_p1_p2ws_ddraw_1440\b
 src/avrt.cpp                          ^test_h38_p1_p2ws_ddraw_1440\b
 src/cxa_guard.cpp                     ^test_h38_p1_p2ws_ddraw_1440\b
 tests/test_h38_p1_p2ws_ddraw_1440.c   ^test_h38_p1_p2ws_ddraw_1440\b
+# test_p0_sigfence_a_1440: P0/P1/P2 signal-fence fixes (count_lock, audio ClientLock, xaudio2_hrtf HrtfLock, tt_pins, NoStop)
+src/util/count_lock.h                 ^test_p0_sigfence_a_1440\b
+src/audio.cpp                         ^test_p0_sigfence_a_1440\b
+src/xaudio2_hrtf.cpp                  ^test_p0_sigfence_a_1440\b
+src/util/unwind_undo.h                ^test_p0_sigfence_a_1440\b
+src/seh_host_unwind.cpp               ^test_p0_sigfence_a_1440\b
+src/util/unwind_lock.h                ^test_p0_sigfence_a_1440\b
+tests/test_p0_sigfence_a_1440.c       ^test_p0_sigfence_a_1440\b
