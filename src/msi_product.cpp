@@ -5367,10 +5367,22 @@ static WINAPI UINT tt_MsiCreateAndVerifyInstallerDirectory(DWORD reserved)
 {
     if (reserved != 0) return ERROR_INVALID_PARAMETER;
     DWORD saved_gle = tt_get_last_error();
-    WCHAR win_dir[MAX_PATH] = {};
-    DWORD n = api<DWORD (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetWindowsDirectoryW")(win_dir, MAX_PATH);
-    if (!n || n >= MAX_PATH - 12) { tt_set_last_error(saved_gle); return E_FUNCTION_FAILED; }
-    ustr dir = wz(win_dir);
+    auto get_win_dir = api<DWORD (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetWindowsDirectoryW");
+    ustr dir;
+    UINT cap = 260;
+    for (;;) {
+        size_t need = 0;
+        if (!tt::checked_add((size_t)cap, (size_t)10, &need) || !tt::try_str_reserve(dir, need)) {
+            tt_set_last_error(saved_gle);
+            return 14 /* ERROR_OUTOFMEMORY */;
+        }
+        dir.resize(cap);
+        DWORD n = get_win_dir((WCHAR *)&dir[0], cap);
+        if (!n) { tt_set_last_error(saved_gle); return E_FUNCTION_FAILED; }
+        if (n < cap) { dir.resize(n); break; }
+        if (n >= 0xFFFFFFFEu) { tt_set_last_error(saved_gle); return E_FUNCTION_FAILED; }
+        cap = n + 1;
+    }
     if (!dir.empty() && dir.back() != u'\\') dir.push_back(u'\\');
     dir += u"Installer";
     if (!api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")(wc(dir), nullptr)) {

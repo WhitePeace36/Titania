@@ -12,6 +12,8 @@
  * BSTRs and dictionary names. Everything read is bounds-checked; sizes come from what the stream holds.
  */
 #include "ole32_storage.h"
+#include "util/box_vec.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -1281,14 +1283,9 @@ public:
         if (!spec || !out) return E_INVALIDARG;
         size_t ob = 0;
         if (!tt::checked_mul((size_t)n, sizeof(PV), &ob) || !tt_mem_writable(out, ob)) return E_POINTER;
-        std::vector<StagedSpec> specs;
-        HRESULT shr = stage_specs(n, spec, specs);
-        if (shr < 0) return shr;
-        /* the dictionary and an empty name cannot be read (Win11 26100) */
-        for (ULONG i = 0; i < n; i++)
-            if ((specs[i].kind == PRSPEC_PROPID && specs[i].propid == PID_DICTIONARY) ||
-                (specs[i].kind == PRSPEC_LPWSTR && specs[i].has_name && specs[i].name.empty()))
-                return cfb::STG_E_INVALIDPARAMETER;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(static_cast<PropStg *>(this));
         struct ReadPlan {
             enum { NONE, CODEPAGE, LOCALE, PROP } kind = NONE;
             short cp = 0;
@@ -1296,25 +1293,37 @@ public:
             std::shared_ptr<OwnedPV> prop;
         };
         struct ReadBatch {
+            std::vector<StagedSpec> specs;
             std::vector<ReadPlan> plan;
             std::vector<PV> staged_out;
             ~ReadBatch() { for (PV &pv : staged_out) pv_clear(&pv); }
         };
         auto *rb = new (std::nothrow) ReadBatch();
         if (!rb) return E_OUTOFMEMORY;
+        tt::UnwindUndo rb_u(rb, [](void *p) { delete static_cast<ReadBatch *>(p); });
+        HRESULT shr = stage_specs(n, spec, rb->specs);
+        if (shr < 0) { rb_u.end(); delete rb; return shr; }
+        /* the dictionary and an empty name cannot be read (Win11 26100) */
+        for (ULONG i = 0; i < n; i++)
+            if ((rb->specs[i].kind == PRSPEC_PROPID && rb->specs[i].propid == PID_DICTIONARY) ||
+                (rb->specs[i].kind == PRSPEC_LPWSTR && rb->specs[i].has_name && rb->specs[i].name.empty())) {
+                rb_u.end();
+                delete rb;
+                return cfb::STG_E_INVALIDPARAMETER;
+            }
         if (!try_resize_vec(rb->plan, n) || !try_resize_vec(rb->staged_out, n)) {
+            rb_u.end();
             delete rb;
             return E_OUTOFMEMORY;
         }
-        tt::UnwindUndo rb_u(rb, [](void *p) { delete static_cast<ReadBatch *>(p); });
         HRESULT hr = S_OK;
         {
             tt::CallLock l(&lock);
             if (reverted()) { rb_u.end(); delete rb; return cfb::STG_E_REVERTED; }
             for (ULONG i = 0; i < n; i++) {
                 ULONG id;
-                if (specs[i].kind == PRSPEC_LPWSTR) { if (!specs[i].has_name || !find_name_u(specs[i].name, &id)) continue; }
-                else if (specs[i].kind == PRSPEC_PROPID) id = specs[i].propid;
+                if (rb->specs[i].kind == PRSPEC_LPWSTR) { if (!rb->specs[i].has_name || !find_name_u(rb->specs[i].name, &id)) continue; }
+                else if (rb->specs[i].kind == PRSPEC_PROPID) id = rb->specs[i].propid;
                 else { hr = E_INVALIDARG; break; }
                 if (id == PID_CODEPAGE) { rb->plan[i].kind = ReadPlan::CODEPAGE; rb->plan[i].cp = (short)cp; continue; }
                 if (id == PID_LOCALE && have_locale) { rb->plan[i].kind = ReadPlan::LOCALE; rb->plan[i].locale = locale; continue; }
@@ -1324,8 +1333,8 @@ public:
                 rb->plan[i].prop = it->second;
             }
         }
-        specs.clear();
-        specs.shrink_to_fit();
+        rb->specs.clear();
+        rb->specs.shrink_to_fit();
         if (hr < 0) { rb_u.end(); delete rb; return hr; }
         bool any = false;
         for (ULONG i = 0; i < n; i++) {
@@ -1451,10 +1460,16 @@ public:
     {
         if (!n) return S_OK;
         if (!spec) return E_INVALIDARG;
-        std::vector<StagedSpec> specs;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(static_cast<PropStg *>(this));
+        tt::BoxVec<StagedSpec> specs_b;
+        tt::BoxVec<std::shared_ptr<OwnedPV>> to_clear_b;
+        if (!specs_b.v || !to_clear_b.v) return E_OUTOFMEMORY;
+        auto &specs = *specs_b.v;
+        auto &to_clear = *to_clear_b.v;
         HRESULT shr = stage_specs(n, spec, specs);
         if (shr < 0) return shr;
-        std::vector<std::shared_ptr<OwnedPV>> to_clear;
         HRESULT res = S_OK;
         {
             tt::CallLock l(&lock);
@@ -1485,9 +1500,15 @@ public:
         if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb) ||
             !tt::checked_mul((size_t)n, sizeof(WCHAR *), &ob) || !tt_mem_writable(out, ob))
             return E_POINTER;
-        std::vector<ULONG> klist;
-        std::vector<std::pair<bool, ustr>> snap;
-        if (!try_resize_vec(klist, n) || !try_resize_vec(snap, n)) return E_OUTOFMEMORY;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(static_cast<PropStg *>(this));
+        tt::BoxVec<ULONG> klist_b;
+        tt::BoxVec<std::pair<bool, ustr>> snap_b;
+        if (!klist_b.v || !snap_b.v || !try_resize_vec(*klist_b.v, n) || !try_resize_vec(*snap_b.v, n))
+            return E_OUTOFMEMORY;
+        auto &klist = *klist_b.v;
+        auto &snap = *snap_b.v;
         if (!tt_peek_copy(klist.data(), ids, idb)) return E_POINTER;
         {
             tt::CallLock l(&lock);
@@ -1499,8 +1520,12 @@ public:
         }
         bool any = false;
         for (ULONG i = 0; i < n; i++) {
-            out[i] = snap[i].first ? co_wstr(snap[i].second) : nullptr;
-            any = any || (out[i] != nullptr);
+            WCHAR *w = snap[i].first ? co_wstr(snap[i].second) : nullptr;
+            if (!tt_poke(&out[i], w)) {
+                if (w) tt_CoTaskMemFree(w);
+                return E_POINTER;
+            }
+            any = any || (w != nullptr);
         }
         return any ? S_OK : S_FALSE;
     }
@@ -1512,24 +1537,33 @@ public:
         if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb) ||
             !tt::checked_mul((size_t)n, sizeof(WCHAR *), &nmb) || !tt_mem_readable(nm, nmb))
             return E_POINTER;
-        std::vector<ULONG> klist;
-        std::vector<const WCHAR *> nm_ptrs;
-        std::vector<cfb::ustr> nlist;
-        std::vector<uint8_t> has_nm;
-        if (!try_resize_vec(klist, n) || !try_resize_vec(nm_ptrs, n) ||
-            !try_resize_vec(nlist, n) || !try_resize_vec(has_nm, n))
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(static_cast<PropStg *>(this));
+        tt::BoxVec<ULONG> klist_b;
+        tt::BoxVec<cfb::ustr> nlist_b;
+        tt::BoxVec<uint8_t> has_nm_b;
+        if (!klist_b.v || !nlist_b.v || !has_nm_b.v ||
+            !try_resize_vec(*klist_b.v, n) || !try_resize_vec(*nlist_b.v, n) || !try_resize_vec(*has_nm_b.v, n))
             return E_OUTOFMEMORY;
-        if (!tt_peek_copy(klist.data(), ids, idb) || !tt_peek_copy(nm_ptrs.data(), nm, nmb))
-            return E_POINTER;
-        for (ULONG i = 0; i < n; i++) {
-            if (klist[i] == PID_DICTIONARY) continue;
-            if (nm_ptrs[i]) {
-                size_t wlen = 0, wbytes = 0;
-                if (!tt_peek_len(nm_ptrs[i], &wlen)) return E_POINTER;
-                if (!tt::checked_mul(wlen, sizeof(WCHAR), &wbytes)) return E_OUTOFMEMORY;
-                has_nm[i] = 1;
-                if (!tt_probe_try_resize_str(nlist[i], wlen)) return E_OUTOFMEMORY;
-                if (wlen && !tt_peek_copy(&nlist[i][0], nm_ptrs[i], wbytes)) return E_POINTER;
+        auto &klist = *klist_b.v;
+        auto &nlist = *nlist_b.v;
+        auto &has_nm = *has_nm_b.v;
+        {
+            std::vector<const WCHAR *> nm_ptrs;
+            if (!try_resize_vec(nm_ptrs, n)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(klist.data(), ids, idb) || !tt_peek_copy(nm_ptrs.data(), nm, nmb))
+                return E_POINTER;
+            for (ULONG i = 0; i < n; i++) {
+                if (klist[i] == PID_DICTIONARY) continue;
+                if (nm_ptrs[i]) {
+                    size_t wlen = 0, wbytes = 0;
+                    if (!tt_peek_len(nm_ptrs[i], &wlen)) return E_POINTER;
+                    if (!tt::checked_mul(wlen, sizeof(WCHAR), &wbytes)) return E_OUTOFMEMORY;
+                    has_nm[i] = 1;
+                    if (!tt_probe_try_resize_str(nlist[i], wlen)) return E_OUTOFMEMORY;
+                    if (wlen && !tt_peek_copy(&nlist[i][0], nm_ptrs[i], wbytes)) return E_POINTER;
+                }
             }
         }
         tt::CallLock l(&lock);
@@ -1550,8 +1584,12 @@ public:
         if (!ids) return E_INVALIDARG;
         size_t idb = 0;
         if (!tt::checked_mul((size_t)n, sizeof(ULONG), &idb) || !tt_mem_readable(ids, idb)) return E_POINTER;
-        std::vector<ULONG> klist;
-        if (!try_resize_vec(klist, n)) return E_OUTOFMEMORY;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(static_cast<PropStg *>(this));
+        tt::BoxVec<ULONG> klist_b;
+        if (!klist_b.v || !try_resize_vec(*klist_b.v, n)) return E_OUTOFMEMORY;
+        auto &klist = *klist_b.v;
         if (!tt_peek_copy(klist.data(), ids, idb)) return E_POINTER;
         tt::CallLock l(&lock);
         if (reverted()) return cfb::STG_E_REVERTED;
@@ -1562,6 +1600,9 @@ public:
     HRESULT WINAPI Commit(DWORD f) override
     {
         if (f & ~0xFu) return cfb::STG_E_INVALIDFLAG;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(static_cast<PropStg *>(this));
         HRESULT hr = S_OK;
         {
             tt::CallLock l(&lock);
@@ -1593,7 +1634,11 @@ public:
     }
     HRESULT WINAPI Revert() override
     {
-        std::vector<std::shared_ptr<OwnedPV>> to_clear;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(static_cast<PropStg *>(this));
+        tt::BoxVec<std::shared_ptr<OwnedPV>> to_clear_b;
+        if (!to_clear_b.v) return E_OUTOFMEMORY;
         HRESULT hr = S_OK;
         {
             tt::CallLock l(&lock);
@@ -1601,16 +1646,18 @@ public:
             dirty = false;
             have_ctime = have_atime = have_mtime = false;
             ctime = atime = mtime = {};
-            hr = load(&to_clear);
+            hr = load(to_clear_b.v);
         }
-        to_clear.clear();
+        to_clear_b.v->clear();
         return hr == cfb::STG_E_FILENOTFOUND ? S_OK : hr;
     }
     HRESULT WINAPI Enum(IEnumSTATPROPSTG_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IEnumSTATPROPSTG_ *)nullptr)) return E_POINTER;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(static_cast<PropStg *>(this));
         PropEnum *e = nullptr;
         {
             tt::CallLock l(&lock);
@@ -1625,7 +1672,7 @@ public:
                 e->items->push_back({ it == names.end() ? ustr() : it->second, it != names.end(), p.first, p.second->v.vt });
             }
         }
-        *out = e;
+        if (!tt_poke(out, static_cast<IEnumSTATPROPSTG_ *>(e))) { e->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI SetTimes(const FILETIME_ *c, const FILETIME_ *a, const FILETIME_ *m) override
@@ -1634,6 +1681,9 @@ public:
         if (c && (!tt_mem_readable(c, sizeof(*c)) || !tt_peek_copy(&cv, c, sizeof cv))) return E_POINTER;
         if (a && (!tt_mem_readable(a, sizeof(*a)) || !tt_peek_copy(&av, a, sizeof av))) return E_POINTER;
         if (m && (!tt_mem_readable(m, sizeof(*m)) || !tt_peek_copy(&mv, m, sizeof mv))) return E_POINTER;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(static_cast<PropStg *>(this));
         tt::CallLock l(&lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
@@ -1661,6 +1711,9 @@ public:
         const GUID *pc = tt_refiid_ptr(c);
         if (!pc || !tt_mem_readable(pc, sizeof(GUID))) return E_POINTER;
         GUID g{}; memcpy(&g, pc, sizeof g);
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(static_cast<PropStg *>(this));
         tt::CallLock l(&lock);
         if (reverted()) return cfb::STG_E_REVERTED;
         if (!writable()) return cfb::STG_E_ACCESSDENIED;
@@ -1671,6 +1724,9 @@ public:
     {
         if (!st) return E_INVALIDARG;
         if (!tt_mem_writable(st, sizeof(*st))) return E_POINTER;
+        tt::CallRefs self_refs;
+        AddRef();
+        self_refs.hold(static_cast<PropStg *>(this));
         STATPROPSETSTG_ local = {};
         {
             tt::CallLock l(&lock);
@@ -1691,8 +1747,7 @@ public:
             if (have_atime) local.atime = atime;
             if (have_mtime) local.mtime = mtime;
         }
-        *st = local;
-        return S_OK;
+        return tt_poke_copy(st, &local, sizeof local) ? S_OK : E_POINTER;
     }
 };
 

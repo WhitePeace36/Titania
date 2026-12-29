@@ -1300,12 +1300,20 @@ static WINAPI HRESULT tt_OleQueryLinkFromData(IDataObject_ *d)
     if (hr < 0) return hr;
     return link ? S_OK : S_FALSE;
 }
-static WINAPI BOOL tt_IsEqualGUID(const GUID *a, const GUID *b) { return a && b && tt_guid_eq(*a, *b); }
+static WINAPI BOOL tt_IsEqualGUID(const GUID *a, const GUID *b)
+{
+    GUID ga{}, gb{};
+    return tt_probe_read_guid(a, &ga) && tt_probe_read_guid(b, &gb) && tt_guid_eq(ga, gb);
+}
 static WINAPI HRESULT tt_StringFromIID(const GUID *iid, WCHAR **out)
 {
     if (!iid || !out) return E_INVALIDARG_;
-    *out = co_strdup((const WCHAR *)guid_str(*iid).c_str());
-    return *out ? S_OK : E_OUTOFMEMORY_;
+    GUID g{};
+    if (!tt_probe_read_guid(iid, &g) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
+    WCHAR *s = co_strdup((const WCHAR *)guid_str(g).c_str());
+    if (!s) return E_OUTOFMEMORY_;
+    if (!tt_poke(out, s)) { tt_CoTaskMemFree(s); return E_POINTER_; }
+    return S_OK;
 }
 
 TT_EXPORTS("ole32", ole32_ole,

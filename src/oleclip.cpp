@@ -468,14 +468,27 @@ public:
     HRESULT WINAPI Next(ULONG n, FORMATETC_ *out, ULONG *fetched) override
     {
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
+        if (n && !tt_probe_write_array(out, n, sizeof(FORMATETC_))) return E_POINTER;
+        if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
         ULONG k = 0;
-        for (; k < n && pos_ < f_.size(); k++, pos_++) out[k] = f_[pos_];
-        if (fetched) *fetched = k;
+        for (; k < n && pos_ < f_.size(); k++, pos_++) {
+            if (!tt_poke_copy(&out[k], &f_[pos_], sizeof(FORMATETC_))) return E_POINTER;
+        }
+        if (fetched && !tt_poke(fetched, k)) return E_POINTER;
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override { if (n > f_.size() - pos_) { pos_ = f_.size(); return S_FALSE; } pos_ += n; return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override { if (!out) return E_INVALIDARG; *out = nullptr; FormatList *e = new (std::nothrow) FormatList(f_); if (!e) return E_OUTOFMEMORY; e->pos_ = pos_; *out = e; return S_OK; }
+    HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IEnumFORMATETC_ *)nullptr)) return E_POINTER;
+        FormatList *e = new (std::nothrow) FormatList(f_);
+        if (!e) return E_OUTOFMEMORY;
+        e->pos_ = pos_;
+        if (!tt_poke(out, static_cast<IEnumFORMATETC_ *>(e))) { e->Release(); return E_POINTER; }
+        return S_OK;
+    }
 };
 bool open_clipboard()
 {
@@ -779,8 +792,8 @@ public:
     }
     HRESULT WINAPI EnumFormatEtc(DWORD dir, IEnumFORMATETC_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
+        if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IEnumFORMATETC_ *)nullptr)) return E_POINTER;
         if (dir != 1 /* DATADIR_GET */) return E_NOTIMPL;
         if (!open_clipboard()) return CLIPBRD_E_CANT_OPEN;
         U32(EnumClipboardFormats, UINT (WINAPI *)(UINT));
@@ -833,12 +846,14 @@ public:
             }
         }
         CloseClipboard_();
-        *out = new (std::nothrow) FormatList(std::move(v));
-        return *out ? S_OK : E_OUTOFMEMORY;
+        FormatList *fl = new (std::nothrow) FormatList(std::move(v));
+        if (!fl) return E_OUTOFMEMORY;
+        if (!tt_poke(out, static_cast<IEnumFORMATETC_ *>(fl))) { fl->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, void *, DWORD *) override { return OLE_E_ADVISENOTSUPPORTED; }
     HRESULT WINAPI DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
-    HRESULT WINAPI EnumDAdvise(void **out) override { if (out) *out = nullptr; return OLE_E_ADVISENOTSUPPORTED; }
+    HRESULT WINAPI EnumDAdvise(void **out) override { if (out) tt_poke(out, (void *)nullptr); return OLE_E_ADVISENOTSUPPORTED; }
 };
 }   // namespace
 

@@ -537,11 +537,17 @@ public:
     tt::IUnknown *owner; TypeLibImpl *lib; TypeInfoImpl *ti;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_ITypeComp) { AddRef(); *out = this; return S_OK; }
-        return owner->QueryInterface(*piid, out);   /* the type library or type info it belongs to */
+        GUID giid{};
+        if (!tt_probe_read_guid(piid, &giid)) return E_POINTER;
+        if (giid == IID_ITypeComp) {
+            AddRef();
+            void *p = this;
+            if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return owner->QueryInterface(giid, out);   /* the type library or type info it belongs to */
     }
     ULONG WINAPI AddRef() override { return owner->AddRef(); }
     ULONG WINAPI Release() override { return owner->Release(); }
@@ -687,11 +693,17 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown || *piid == IID_ITypeLib || *piid == IID_ITypeLib2) { AddRef(); *out = this; return S_OK; }
-        *out = nullptr; return E_NOINTERFACE;
+        GUID giid{};
+        if (!tt_probe_read_guid(piid, &giid)) return E_POINTER;
+        if (giid == IID_IUnknown || giid == IID_ITypeLib || giid == IID_ITypeLib2) {
+            AddRef();
+            void *p = this;
+            if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -931,12 +943,21 @@ TypeInfoImpl::~TypeInfoImpl()
 }
 HRESULT WINAPI TypeInfoImpl::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *out = nullptr; return E_POINTER; }
-    if (*piid == IID_IUnknown || *piid == IID_ITypeInfo || *piid == IID_ITypeInfo2) { AddRef(); *out = this; return S_OK; }
-    if (*piid == IID_ITypeComp) { AddRef(); *out = &comp; return S_OK; }
-    *out = nullptr; return E_NOINTERFACE;
+    GUID giid{};
+    if (!tt_probe_read_guid(piid, &giid)) return E_POINTER;
+    if (giid == IID_IUnknown || giid == IID_ITypeInfo || giid == IID_ITypeInfo2) {
+        AddRef();
+        if (!tt_poke(out, static_cast<void *>(this))) { Release(); return E_POINTER; }
+        return S_OK;
+    }
+    if (giid == IID_ITypeComp) {
+        AddRef();
+        if (!tt_poke(out, static_cast<void *>(&comp))) { Release(); return E_POINTER; }
+        return S_OK;
+    }
+    return E_NOINTERFACE;
 }
 /* each ITypeInfo has its own external refcount and holds 1 ref on its library while live */
 ULONG WINAPI TypeInfoImpl::AddRef()
@@ -3005,9 +3026,15 @@ static WINAPI HRESULT tt_LoadTypeLib(const WCHAR *f, ITypeLib **tl) { return tt_
 static WINAPI HRESULT tt_LoadRegTypeLib(const GUID *g, WORD ma, WORD mi, LCID l, ITypeLib **tl)
 {
     if (!tl) return E_INVALIDARG;
-    *tl = nullptr;
+    if (!tt_mem_writable(tl, sizeof(*tl)) || !tt_poke(tl, (ITypeLib *)nullptr)) return E_POINTER;
     if (!g) return E_INVALIDARG;
-    return load_reg_typelib(*g, ma, mi, l, tl);
+    GUID gg{};
+    if (!tt_probe_read_guid(g, &gg)) return E_POINTER;
+    ITypeLib *res = nullptr;
+    HRESULT hr = load_reg_typelib(gg, ma, mi, l, &res);
+    if (hr < 0) return hr;
+    if (!tt_poke(tl, res)) { if (res) res->Release(); return E_POINTER; }
+    return hr;
 }
 static WINAPI HRESULT tt_RegisterTypeLib(ITypeLib *tl, const WCHAR *path, const WCHAR *help) { return register_typelib(tl, path, help, per_user_registration); }
 static WINAPI HRESULT tt_RegisterTypeLibForUser(ITypeLib *tl, WCHAR *path, WCHAR *help) { return register_typelib(tl, path, help, true); }

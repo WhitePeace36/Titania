@@ -20379,3 +20379,14 @@ src/threadpool.cpp                    ^test_h31_file_pipe_tp_1440\b
 src/kernelbase_state_ext.cpp          ^test_h31_file_pipe_tp_1440\b
 src/misc.cpp                          ^test_h31_file_pipe_tp_1440\b
 tests/test_h31_file_pipe_tp_1440.c    ^test_h31_file_pipe_tp_1440\b
+src/ole32_propset.cpp                 ^test_h31_ole_mon_prop_1440\b
+src/ole32_moniker.cpp                 ^test_h31_ole_mon_prop_1440\b
+src/ole32_ole.cpp                     ^test_h31_ole_mon_prop_1440\b
+src/oleaut32_record.cpp               ^test_h31_ole_mon_prop_1440\b
+src/oleaut32_typelib.cpp              ^test_h31_ole_mon_prop_1440\b
+src/oleaut32.cpp                      ^test_h31_ole_mon_prop_1440\b
+src/oleclip.cpp                       ^test_h31_ole_mon_prop_1440\b
+src/mshtml_doc.cpp                    ^test_h31_ole_mon_prop_1440\b
+src/mshtml_activex.cpp                ^test_h31_ole_mon_prop_1440\b
+src/msi_product.cpp                   ^test_h31_ole_mon_prop_1440\b
+tests/test_h31_ole_mon_prop_1440.c    ^test_h31_ole_mon_prop_1440\b

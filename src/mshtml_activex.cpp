@@ -1402,7 +1402,19 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         if (!src_ti || !tt_probe_com_iface(src_ti, 21, true)) return false;
 
         GUID src_iid{};
-        std::unordered_map<std::u16string, DISPID> local_map;
+        struct UnwindMap {
+            std::unordered_map<std::u16string, DISPID> *v;
+            tt::UnwindUndo u;
+            __attribute__((always_inline)) UnwindMap()
+                : v(new (std::nothrow) std::unordered_map<std::u16string, DISPID>()),
+                  u(v, [](void *p) { delete static_cast<std::unordered_map<std::u16string, DISPID> *>(p); }, false) {}
+            __attribute__((always_inline)) ~UnwindMap() { u.end(); delete v; }
+            UnwindMap(const UnwindMap &) = delete;
+            UnwindMap &operator=(const UnwindMap &) = delete;
+        };
+        UnwindMap local_map_b;
+        if (!local_map_b.v) return false;
+        auto &local_map = *local_map_b.v;
         ::TYPEATTR *sta = nullptr;
         { tt::AppCall app; hr = src_ti->GetTypeAttr(&sta); }
         if (hr >= 0 && sta) {

@@ -2288,20 +2288,20 @@ struct ErrorInfoImpl final : IErrorInfo {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = NULL; return E_POINTER; }
-        if (*piid == IID_IUnknown || *piid == IID_IErrorInfo_) {
+        GUID giid{};
+        if (!tt_probe_read_guid(piid, &giid)) return E_POINTER;
+        if (giid == IID_IUnknown || giid == IID_IErrorInfo_) {
             AddRef();
-            *out = static_cast<IErrorInfo *>(this);
+            if (!tt_poke(out, static_cast<void *>(static_cast<IErrorInfo *>(this)))) { Release(); return E_POINTER; }
             return S_OK;
         }
-        if (*piid == IID_ICreateErrorInfo_) {
+        if (giid == IID_ICreateErrorInfo_) {
             AddRef();
-            *out = static_cast<ICreateErrorInfo_ *>(&create_tear);
+            if (!tt_poke(out, static_cast<void *>(static_cast<ICreateErrorInfo_ *>(&create_tear)))) { Release(); return E_POINTER; }
             return S_OK;
         }
-        *out = NULL;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }

@@ -576,7 +576,7 @@ public:
     HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         if (!bc || !tt_probe_com_iface(bc, 9, true)) return E_INVALIDARG;
         if (left) return E_NOTIMPL;   /* a file moniker is the leftmost part */
         GUID giid{};
@@ -630,7 +630,7 @@ public:
     HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         if (!bc) return E_INVALIDARG;
         if (left) return E_NOTIMPL;
         GUID giid{};
@@ -986,7 +986,7 @@ public:
     HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         if (!bc) return E_INVALIDARG;
         GUID giid{};
         if (!tt_probe_guid_ref(iid, &giid)) return E_INVALIDARG;
@@ -1510,7 +1510,7 @@ public:
     HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         if (!bc || !tt_probe_com_iface(bc, 9, true)) return E_INVALIDARG;
         tt::CallRefs refs;
         AddRef();
@@ -1559,7 +1559,7 @@ public:
     HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         if (!bc) return E_INVALIDARG;
         if (parts.size() < 2) return E_UNEXPECTED_;
         if (!tt_probe_com_iface(parts.back(), 10, true)) return E_UNEXPECTED_;
@@ -1650,10 +1650,11 @@ public:
     HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_not_generic, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMoniker *)nullptr)) return E_POINTER;
         if (!right) {
             if (only_not_generic) return MK_E_NEEDGENERIC;
-            AddRef(); *out = static_cast<IMoniker *>(this);
+            AddRef();
+            if (!tt_poke(out, static_cast<IMoniker *>(this))) { Release(); return E_POINTER; }
             return S_OK;
         }
         if (only_not_generic && sys_of(right) != MKSYS_ANTIMONIKER) return MK_E_NEEDGENERIC;
@@ -1795,6 +1796,8 @@ public:
     {
         if (!bc) return E_INVALIDARG;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         if (left) {
             if (!tt_probe_com_iface(left, 12, true)) return E_INVALIDARG;
             IMoniker *full = nullptr;
@@ -1881,7 +1884,9 @@ public:
         tt::CallRefs self;
         AddRef();
         self.hold(static_cast<IMoniker *>(this));
-        ustr d;
+        tt::BoxVec<WCHAR> d_b;
+        if (!d_b.v) return E_OUTOFMEMORY;
+        auto &d = *d_b.v;
         for (IMoniker *m : parts) {
             if (!tt_probe_com_iface(m, 21, true)) return E_INVALIDARG;
             WCHAR *n = nullptr;
@@ -1891,22 +1896,35 @@ public:
             if (n) {
                 size_t nlen = 0;
                 if (!tt_safe_cwcsnlen(n, 32768, &nlen)) { tt_CoTaskMemFree(n); return E_POINTER; }
-                d.append((const char16_t *)n, nlen);
+                size_t new_len = 0;
+                if (!tt::checked_add(d.size(), nlen, &new_len) || !tt::try_vec_grow(d, new_len)) {
+                    tt_CoTaskMemFree(n);
+                    return E_OUTOFMEMORY;
+                }
+                d.insert(d.end(), n, n + nlen);
                 tt_CoTaskMemFree(n);
             }
         }
-        WCHAR *res = co_wstr(d);
+        size_t bytes = 0;
+        if (!tt::checked_add(d.size(), (size_t)1, &bytes) || !tt::checked_mul(bytes, sizeof(WCHAR), &bytes))
+            return E_OUTOFMEMORY;
+        WCHAR *res = (WCHAR *)tt_CoTaskMemAlloc(bytes);
         if (!res) return E_OUTOFMEMORY;
+        if (!d.empty()) memcpy(res, d.data(), d.size() * sizeof(WCHAR));
+        res[d.size()] = 0;
         if (!tt_poke(out, res)) { tt_CoTaskMemFree(res); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out) override
     {
         if (!out || !eaten) return E_INVALIDARG;
-        *out = nullptr; *eaten = 0;
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_mem_writable(eaten, sizeof(*eaten))) return E_POINTER;
+        if (!tt_poke(out, (IMoniker *)nullptr) || !tt_poke(eaten, (ULONG)0)) return E_POINTER;
         if (!bc) return E_INVALIDARG;
         if (parts.size() < 2) return E_UNEXPECTED_;
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         IMoniker *l = rest();
         if (!l) return E_OUTOFMEMORY;
         refs.hold(l, rel_moniker_safe);

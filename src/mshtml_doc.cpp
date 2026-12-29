@@ -1957,27 +1957,31 @@ public:
         HRESULT WINAPI GetPointers(void *, void *) override { return S_OK; }
         HRESULT WINAPI GetElement(void **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            *pp = nullptr;
+            if (!tt_probe_out_ptr(pp)) return E_POINTER;
             AddRef();
             tt::UnwindUndo self_u(this, [](void *p) { static_cast<SegmentObj *>(p)->Release(); });
+            auto *ep = new (std::nothrow) tt::ComBox<tt::IUnknown>();
+            if (!ep) { self_u.end(); Release(); return E_OUTOFMEMORY; }
+            tt::UnwindUndo ep_u(ep, [](void *p) { delete static_cast<tt::ComBox<tt::IUnknown> *>(p); });
             pthread_mutex_lock(&mu_);
-            tt::ComBox<tt::IUnknown> e = elem_;
+            *ep = elem_;
             pthread_mutex_unlock(&mu_);
             HRESULT hr = S_OK;
-            if (e) {
-                tt::IUnknown *u = e.get();
+            if (*ep) {
+                tt::IUnknown *u = ep->get();
                 if (!u || !tt_probe_com_slots(u, {1})) {
                     hr = E_FAIL;
                 } else {
                     { tt::AppCall app; u->AddRef(); }
-                    if (!tt_poke(pp, static_cast<void *>(u))) {
+                    void *v = u;
+                    if (!tt_probe_poke_copy(pp, &v, sizeof(v))) {
                         tt::com_release_safe(u);
                         hr = E_POINTER;
                     }
                 }
             }
-            e.reset();
+            ep_u.end();
+            delete ep;
             self_u.end();
             Release();
             return hr;
@@ -2095,27 +2099,31 @@ public:
         HRESULT WINAPI RemoveSegment(void *) override { return S_OK; }
         HRESULT WINAPI GetSelectionServicesListener(void **pp) override
         {
-            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            *pp = nullptr;
+            if (!tt_probe_out_ptr(pp)) return E_POINTER;
             AddRef();
             tt::UnwindUndo self_u(this, [](void *p) { static_cast<SelectionServicesObj *>(p)->Release(); });
+            auto *lp = new (std::nothrow) tt::ComBox<tt::IUnknown>();
+            if (!lp) { self_u.end(); Release(); return E_OUTOFMEMORY; }
+            tt::UnwindUndo lp_u(lp, [](void *p) { delete static_cast<tt::ComBox<tt::IUnknown> *>(p); });
             pthread_mutex_lock(&mu_);
-            tt::ComBox<tt::IUnknown> l = listener_;
+            *lp = listener_;
             pthread_mutex_unlock(&mu_);
             HRESULT hr = S_OK;
-            if (l) {
-                tt::IUnknown *u = l.get();
+            if (*lp) {
+                tt::IUnknown *u = lp->get();
                 if (!u || !tt_probe_com_slots(u, {1})) {
                     hr = E_FAIL;
                 } else {
                     { tt::AppCall app; u->AddRef(); }
-                    if (!tt_poke(pp, static_cast<void *>(u))) {
+                    void *v = u;
+                    if (!tt_probe_poke_copy(pp, &v, sizeof(v))) {
                         tt::com_release_safe(u);
                         hr = E_POINTER;
                     }
                 }
             }
-            l.reset();
+            lp_u.end();
+            delete lp;
             self_u.end();
             Release();
             return hr;
