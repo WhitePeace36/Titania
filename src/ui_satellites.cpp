@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "ui.h"
 #include <map>
@@ -1161,16 +1162,21 @@ static WINAPI BOOL tt_MagGetWindowTransform(HWND hwnd, MAGTRANSFORM_ *pTransform
 static WINAPI BOOL tt_MagSetWindowFilterList(HWND hwnd, DWORD dwFilterMode, int count, HWND *pHWND)
 {
     if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (dwFilterMode > 1 || count < 0 || count > 4096) {
+    if (dwFilterMode > 1 || count < 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     NTSTATUS st = 0;
     std::vector<HWND> list;
     if (count > 0) {
-        size_t bytes = (size_t)count * sizeof(HWND);
-        if (!pHWND || !tt_probe_read_range(pHWND, bytes, &st)) {
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)count, sizeof(HWND), &bytes) ||
+            !pHWND || !tt_probe_read_range(pHWND, bytes, &st)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (!tt::try_vec_grow(list, (size_t)count)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
         list.resize((size_t)count);
@@ -1197,25 +1203,38 @@ static WINAPI int tt_MagGetWindowFilterList(HWND hwnd, DWORD *pdwFilterMode, int
         return -1;
     }
     DWORD mode = 0;
+    int total = 0;
     std::vector<HWND> list;
     {
         tt::ScopedLock g(mag_mu);
         auto it = mag_windows.find(hwnd);
         if (it != mag_windows.end()) {
             mode = it->second.filter_mode;
-            list = it->second.filter_hwnds;
+            total = (int)it->second.filter_hwnds.size();
+            if (count > 0 && total > 0) {
+                size_t copy_n = (size_t)(count < total ? count : total);
+                if (!tt::try_vec_grow(list, copy_n)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return -1;
+                }
+                list.assign(it->second.filter_hwnds.begin(), it->second.filter_hwnds.begin() + (ptrdiff_t)copy_n);
+            }
         }
     }
-    int total = (int)list.size();
-    if (pdwFilterMode) *pdwFilterMode = mode;
+    if (pdwFilterMode && !tt_poke_copy(pdwFilterMode, &mode, sizeof(mode))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
     if (count == 0) return total;
-    int n = count < total ? count : total;
+    int n = (int)list.size();
     if (n > 0) {
-        if (!tt_probe_write_range(pHWND, (size_t)n * sizeof(HWND), &st)) {
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)n, sizeof(HWND), &bytes) ||
+            !tt_probe_write_range(pHWND, bytes, &st) ||
+            !tt_poke_copy(pHWND, list.data(), bytes)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return -1;
         }
-        memcpy(pHWND, list.data(), (size_t)n * sizeof(HWND));
     }
     return n;
 }

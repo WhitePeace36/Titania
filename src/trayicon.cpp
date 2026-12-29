@@ -36,6 +36,7 @@
 #include "com.h"
 #include "dbus_dl.h"
 #include "util/poll_eintr.h"
+#include "util/try_alloc.h"
 #include <poll.h>
 #include <pthread.h>
 #include <errno.h>
@@ -737,10 +738,29 @@ void init_names()
     if (!app_id.empty()) return;
     typedef DWORD (WINAPI *gmf_t)(HMODULE, WCHAR *, DWORD);
     gmf_t gmf = (gmf_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
-    WCHAR path[260] = { 0 };
-    if (gmf) gmf(NULL, path, 260);
-    const WCHAR *base = path; for (const WCHAR *p = path; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
-    std::u16string n((const char16_t *)base);
+    DWORD saved_err = tt_get_last_error();
+    std::vector<WCHAR> path;
+    DWORD len = 0;
+    if (gmf) {
+        size_t cap = 260;
+        for (;;) {
+            if (!tt::try_vec_grow(path, cap)) { len = 0; break; }
+            path.resize(cap);
+            len = gmf(NULL, path.data(), (DWORD)cap);
+            if (!len || len < cap) break;
+            if (cap > (size_t)UINT32_MAX / 2) { len = (DWORD)(cap - 1); break; }
+            cap *= 2;
+        }
+    }
+    tt_set_last_error(saved_err);
+    const WCHAR *s = len ? path.data() : nullptr;
+    const WCHAR *base = s;
+    for (DWORD i = 0; i < len; i++) if (s[i] == '\\' || s[i] == '/') base = s + i + 1;
+    std::u16string n;
+    if (base && (size_t)(base - s) < len) {
+        size_t blen = (size_t)len - (size_t)(base - s);
+        if (tt::try_str_reserve(n, blen)) n.assign((const char16_t *)base, blen);
+    }
     if (n.size() > 4 && (n.compare(n.size() - 4, 4, u".exe") == 0 || n.compare(n.size() - 4, 4, u".EXE") == 0)) n.resize(n.size() - 4);
     typedef UINT (WINAPI *rwm_t)(const WCHAR *);
     rwm_t rwm = (rwm_t)tt_builtin_lookup("user32", "RegisterWindowMessageW");

@@ -20358,3 +20358,14 @@ src/d3dkmt.cpp                        ^test_h31_d3d10_wic_1440\b
 src/dxva2.cpp                         ^test_h31_d3d10_wic_1440\b
 src/opengl.cpp                        ^test_h31_d3d10_wic_1440\b
 tests/test_h31_d3d10_wic_1440.c       ^test_h31_d3d10_wic_1440\b
+src/propsheet.cpp                     ^test_h31_propsh_ole_ui_1440\b
+src/oledrag.cpp                       ^test_h31_propsh_ole_ui_1440\b
+src/dcomp.cpp                         ^test_h31_propsh_ole_ui_1440\b
+src/win32u_ext.cpp                    ^test_h31_propsh_ole_ui_1440\b
+src/user32_dwm_band_ext.cpp           ^test_h31_propsh_ole_ui_1440\b
+src/richedit.cpp                      ^test_h31_propsh_ole_ui_1440\b
+src/uxtheme_ext.cpp                   ^test_h31_propsh_ole_ui_1440\b
+src/cursoricon.cpp                    ^test_h31_propsh_ole_ui_1440\b
+src/trayicon.cpp                      ^test_h31_propsh_ole_ui_1440\b
+src/ui_satellites.cpp                 ^test_h31_propsh_ole_ui_1440\b
+tests/test_h31_propsh_ole_ui_1440.c   ^test_h31_propsh_ole_ui_1440\b

@@ -776,10 +776,10 @@ static WINAPI BOOL tt_CreateDCompositionHwndTarget(HWND hwnd, BOOL bTopmost, HAN
         return FALSE;
     }
     HANDLE h = nullptr;
+    DcompTargetKey key{ w, bTopmost != FALSE };
     {
         tt::ScopedLock l(g_u32_ext_lock);
         prune_dead_windows_locked();
-        DcompTargetKey key{ w, bTopmost != FALSE };
         if (g_dcomp_targets.find(key) != g_dcomp_targets.end()) {
             tt_set_last_error(U32_ERR_ALREADY_EXISTS);
             return FALSE;
@@ -787,7 +787,13 @@ static WINAPI BOOL tt_CreateDCompositionHwndTarget(HWND hwnd, BOOL bTopmost, HAN
         h = (HANDLE)(g_next_dcomp_target++);
         g_dcomp_targets[key] = h;
     }
-    memcpy(phTarget, &h, sizeof(h));
+    if (!tt_poke_copy(phTarget, &h, sizeof(h))) {
+        tt::ScopedLock l(g_u32_ext_lock);
+        auto it = g_dcomp_targets.find(key);
+        if (it != g_dcomp_targets.end() && it->second == h) g_dcomp_targets.erase(it);
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -835,7 +841,14 @@ static WINAPI BOOL tt_GetDCompositionHwndBitmap(HWND hwnd, HANDLE *phBitmap)
     auto fn = u32_fn<cb_t>(&slot, "gdi32", "CreateBitmap");
     HANDLE hbmp = fn ? fn(bw, bh, 1u, 32u, nullptr) : nullptr;
     if (!hbmp) return FALSE;
-    memcpy(phBitmap, &hbmp, sizeof(hbmp));
+    if (!tt_poke_copy(phBitmap, &hbmp, sizeof(hbmp))) {
+        typedef BOOL (WINAPI *do_t)(HANDLE);
+        static void *do_slot = nullptr;
+        auto pDo = u32_fn<do_t>(&do_slot, "gdi32", "DeleteObject");
+        if (pDo) pDo(hbmp);
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

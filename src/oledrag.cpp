@@ -575,27 +575,42 @@ public:
         if (!lm.hGlobal) return E_INVALIDARG;
         FORMATETC_ g = fe;
         g.tymed = TYMED_HGLOBAL | TYMED_ISTREAM;
-        STGMEDIUM_ tmp = {};
-        HRESULT hr = GetData(&g, &tmp);
-        if (FAILED(hr)) return hr;
+        STGMEDIUM_ *tmp = new (std::nothrow) STGMEDIUM_{};
+        if (!tmp) return E_OUTOFMEMORY;
+        HRESULT hr = GetData(&g, tmp);
+        if (FAILED(hr)) { delete tmp; return hr; }
+        tt::UnwindUndo tmp_u(tmp, [](void *p) {
+            auto *sm = static_cast<STGMEDIUM_ *>(p);
+            if (!tt_unwind_ending && sm->tymed)
+                api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(sm);
+            delete sm;
+        }, false);
         auto *buf = new (std::nothrow) tt::TryBuf();
         if (!buf) {
-            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
+            STGMEDIUM_ stg = *tmp;
+            tmp_u.end();
+            delete tmp;
+            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&stg);
             return E_OUTOFMEMORY;
         }
         tt::UnwindUndo buf_u(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, false);
         bool have_bytes = false;
-        if (tmp.tymed == TYMED_HGLOBAL && tmp.hGlobal) {
-            void *s = tt_GlobalLock(tmp.hGlobal);
+        if (tmp->tymed == TYMED_HGLOBAL && tmp->hGlobal) {
+            void *s = tt_GlobalLock(tmp->hGlobal);
             if (s) {
-                SIZE_T n = tt_GlobalSize(tmp.hGlobal);
+                SIZE_T n = tt_GlobalSize(tmp->hGlobal);
                 have_bytes = buf->append(s, n);
-                tt_GlobalUnlock(tmp.hGlobal);
+                tt_GlobalUnlock(tmp->hGlobal);
             }
-        } else if (tmp.tymed == TYMED_ISTREAM && tmp.hGlobal) {
-            have_bytes = read_stream_to_buf_dnd((IStream_ *)tmp.hGlobal, *buf);
+        } else if (tmp->tymed == TYMED_ISTREAM && tmp->hGlobal) {
+            have_bytes = read_stream_to_buf_dnd((IStream_ *)tmp->hGlobal, *buf);
         }
-        api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&tmp);
+        {
+            STGMEDIUM_ stg = *tmp;
+            tmp_u.end();
+            delete tmp;
+            api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&stg);
+        }
         if (!have_bytes) { buf_u.end(); delete buf; return E_OUTOFMEMORY; }
         if (lm.tymed == TYMED_HGLOBAL) {
             if (tt_GlobalSize(lm.hGlobal) < buf->size()) {
@@ -614,13 +629,24 @@ public:
                 hr = E_INVALIDARG;
             } else {
                 hr = S_OK;
-                size_t off = 0;
-                while (off < buf->size()) {
-                    ULONG chunk = (ULONG)((buf->size() - off) < 65536u ? (buf->size() - off) : 65536u);
-                    ULONG wr = 0;
-                    { tt::AppCall app; hr = ((IStream_ *)lm.hGlobal)->Write(buf->data() + off, chunk, &wr); }
-                    if (FAILED(hr)) break;
-                    off += chunk;
+                size_t stage_sz = buf->size() < 65536u ? buf->size() : 65536u;
+                void *stage = stage_sz ? tt_heap_alloc(stage_sz, false) : nullptr;
+                if (stage_sz && !stage) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    tt::UnwindUndo stage_u(stage, [](void *p) { if (p) tt_heap_free(p); }, false);
+                    size_t off = 0;
+                    while (off < buf->size()) {
+                        ULONG chunk = (ULONG)((buf->size() - off) < stage_sz ? (buf->size() - off) : stage_sz);
+                        memcpy(stage, buf->data() + off, chunk);
+                        ULONG wr = 0;
+                        { tt::AppCall app; hr = ((IStream_ *)lm.hGlobal)->Write(stage, chunk, &wr); }
+                        if (FAILED(hr)) break;
+                        if (wr == 0) { hr = STG_E_MEDIUMFULL; break; }
+                        off += (size_t)wr < (size_t)chunk ? (size_t)wr : (size_t)chunk;
+                    }
+                    stage_u.end();
+                    if (stage) tt_heap_free(stage);
                 }
             }
         }
@@ -1491,38 +1517,63 @@ struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
         if (g == IID_IDropTargetHelper_) { AddRef(); *out = static_cast<IDropTargetHelper_ *>(&target); return S_OK; }
         return qi(g, out, { &IID_IDragSourceHelper_, &IID_IDragSourceHelper2_ });
     }
+    static HRESULT init_from_bitmap_impl(const SHDRAGIMAGE_ &snap, IDataObject_ *data, bool delete_on_ok)
+    {
+        auto *d = new (std::nothrow) drag_image{};
+        if (!d) return E_OUTOFMEMORY;
+        tt::UnwindUndo d_u(d, [](void *p) { delete static_cast<drag_image *>(p); }, false);
+        if (!bitmap_pixels(snap.bmp, snap.key, &d->w, &d->h, d->px)) {
+            d_u.end();
+            delete d;
+            return E_FAIL;
+        }
+        d->hot = snap.offset;
+        { tt::AppCall app; data->AddRef(); }
+        d->data = data;
+        IDataObject_ *gone[2] = {};
+        bool oom = false;
+        {
+            tt::ScopedLock l(drop_lock);
+            if (drag_images.size() < 8 && !tt::try_vec_grow(drag_images, drag_images.size() + 1)) {
+                oom = true;
+            } else {
+                for (size_t i = 0; i < drag_images.size(); i++) if (drag_images[i].data == data) { gone[0] = forget_image_locked(i); break; }
+                if (drag_images.size() >= 8) gone[1] = forget_image_locked(0);   /* images never dragged: the oldest goes */
+                drag_images.push_back(std::move(*d));
+            }
+        }
+        d_u.end();
+        delete d;
+        if (oom) {
+            tt::com_release_safe(data);
+            return E_OUTOFMEMORY;
+        }
+        if (delete_on_ok) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(snap.bmp);
+        tt::CallRefs refs;
+        for (IDataObject_ *g : gone) if (g) refs.hold(g, [](void *p) { tt::com_release_safe(static_cast<IDataObject_ *>(p)); });
+        return S_OK;
+    }
     /* the image goes with the data object to its DoDragDrop; the bitmap is ours (deleted) on success */
     HRESULT WINAPI InitializeFromBitmap(SHDRAGIMAGE_ *img, IDataObject_ *data) override
     {
         if (!img || !data || !tt_mem_readable(img, sizeof(*img)) || !tt_probe_com_iface(data, 3, true)) return E_INVALIDARG;
         SHDRAGIMAGE_ snap{};
         memcpy(&snap, img, sizeof(snap));
-        drag_image d = {};
-        if (!bitmap_pixels(snap.bmp, snap.key, &d.w, &d.h, d.px)) return E_FAIL;
-        d.hot = snap.offset;
-        { tt::AppCall app; data->AddRef(); }
-        d.data = data;
-        IDataObject_ *gone[2] = {};
-        {
-            tt::ScopedLock l(drop_lock);
-            for (size_t i = 0; i < drag_images.size(); i++) if (drag_images[i].data == data) { gone[0] = forget_image_locked(i); break; }
-            if (drag_images.size() >= 8) gone[1] = forget_image_locked(0);   /* images never dragged: the oldest goes */
-            drag_images.push_back(std::move(d));
-        }
-        for (IDataObject_ *g : gone) if (g) tt::com_release_safe(g);
-        api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(snap.bmp);
-        return S_OK;
+        return init_from_bitmap_impl(snap, data, true);
     }
     /* the window draws its own image: DI_GETDRAGIMAGE ("ShellGetDragImage") */
     HRESULT WINAPI InitializeFromWindow(HWND h, POINT *pt, IDataObject_ *data) override
     {
+        (void)pt;
         if (!data || !tt_probe_com_iface(data, 3, true)) return E_INVALIDARG;
         if (!h || !tt_window_get(h)) return E_FAIL;
         UINT msg = api<UINT (WINAPI *)(const WCHAR *)>("user32", "RegisterWindowMessageW")((const WCHAR *)u"ShellGetDragImage");
         SHDRAGIMAGE_ img = {};
         if (!api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(h, msg, 0, (LPARAM)&img) || !img.bmp) return E_FAIL;
-        HRESULT hr = InitializeFromBitmap(&img, data);
-        if (FAILED(hr)) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(img.bmp);
+        tt::UnwindUndo bmp_u(img.bmp, [](void *p) { if (p) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(p); }, false);
+        HRESULT hr = init_from_bitmap_impl(img, data, false);
+        bmp_u.end();
+        api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(img.bmp);
         return hr;
     }
     HRESULT WINAPI SetFlags(DWORD) override { return S_OK; }   /* DSH_ALLOWDROPDESCRIPTIONTEXT: no text drawn here */

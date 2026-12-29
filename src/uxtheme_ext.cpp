@@ -7,6 +7,7 @@
 #include "titania.h"
 #include "util/guest_copy.h"
 #include "util/stdcall_takes.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "user.h"
 #include "xwindow.h"
@@ -240,7 +241,8 @@ static WINAPI HRESULT tt_GetThemeBackgroundRegion(HANDLE hTheme, HDC hdc, int iP
     if (!pRect || !pRegion) return UX_E_POINTER;
     int cls = hTheme ? tt_ux_theme_class(hTheme) : UXC_NONE;
     if (!cls) return UX_E_HANDLE;
-    if (!tt_mem_readable(pRect, sizeof(RECT)) || !tt_mem_writable(pRegion, sizeof(HANDLE)))
+    RECT rc = {};
+    if (!tt_peek_copy(&rc, pRect, sizeof(rc)) || !tt_mem_writable(pRegion, sizeof(HANDLE)))
         return UX_E_POINTER;
     /* Parts with TMT_BGTYPE == BT_NONE (e.g. Rebar RP_BAND) have no region: E_UNEXPECTED without modifying *pRegion */
     if (cls == UXC_REBAR && iPartId == 3 /* RP_BAND */)
@@ -249,8 +251,15 @@ static WINAPI HRESULT tt_GetThemeBackgroundRegion(HANDLE hTheme, HDC hdc, int iP
     typedef HANDLE (WINAPI *crr_t)(int, int, int, int);
     static void *slot_;
     auto fn = ux_fn<crr_t>(&slot_, "gdi32", "CreateRectRgn");
-    HANDLE rgn = fn ? fn(pRect->left, pRect->top, pRect->right, pRect->bottom) : nullptr;
-    *pRegion = rgn;
+    HANDLE rgn = fn ? fn(rc.left, rc.top, rc.right, rc.bottom) : nullptr;
+    if (!tt_poke_copy(pRegion, &rgn, sizeof(rgn))) {
+        if (rgn) {
+            typedef BOOL (WINAPI *do_t)(HANDLE);
+            static void *do_slot_;
+            if (auto pDo = ux_fn<do_t>(&do_slot_, "gdi32", "DeleteObject")) pDo(rgn);
+        }
+        return UX_E_POINTER;
+    }
     return rgn ? UX_S_OK : (HRESULT)0x8007000E;
 }
 
@@ -260,7 +269,8 @@ static WINAPI HRESULT tt_GetThemeBitmap(HANDLE hTheme, int iPartId, int iStateId
     if (!phBitmap) return UX_E_POINTER;
     if (!ux_valid_theme(hTheme)) return UX_E_HANDLE;
     if (!tt_mem_writable(phBitmap, sizeof(HANDLE))) return UX_E_POINTER;
-    *phBitmap = nullptr;
+    HANDLE zero = nullptr;
+    if (!tt_poke_copy(phBitmap, &zero, sizeof(zero))) return UX_E_POINTER;
     if (iPropId != 0 && iPropId != 2 /* TMT_DIBDATA */ && iPropId != 8 /* TMT_GLYPHDIBDATA */ && iPropId != 3001 /* TMT_IMAGEFILE */)
         return UX_E_PROP_NOT_FOUND;
     typedef HRESULT (WINAPI *gps_t)(HANDLE, HDC, int, int, const RECT *, int, SIZE *);
@@ -278,8 +288,13 @@ static WINAPI HRESULT tt_GetThemeBitmap(HANDLE hTheme, int iPartId, int iStateId
     auto pDdc = ux_fn<ddc_t>(&s6, "gdi32", "DeleteDC");
     SIZE sz = { 16, 16 };
     if (pGps) pGps(hTheme, nullptr, iPartId, iStateId, nullptr, 1 /* TS_TRUE */, &sz);
-    if (sz.cx <= 0 || sz.cx > 1024) sz.cx = 16;
-    if (sz.cy <= 0 || sz.cy > 1024) sz.cy = 16;
+    if (sz.cx <= 0) sz.cx = 16;
+    if (sz.cy <= 0) sz.cy = 16;
+    size_t px = 0, dib_bytes = 0;
+    if (__builtin_mul_overflow((size_t)sz.cx, (size_t)sz.cy, &px) ||
+        __builtin_mul_overflow(px, (size_t)4, &dib_bytes) ||
+        !tt::can_alloc_hw(dib_bytes))
+        return (HRESULT)0x8007000E;
     HDC dc = pCcdc ? pCcdc(nullptr) : nullptr;
     if (!dc) return (HRESULT)0x8007000E;
     struct { DWORD biSize; LONG w, h; WORD planes, bpp; DWORD comp, img; LONG xp, yp; DWORD cu, ci; } bi = { 40, sz.cx, -sz.cy, 1, 32, 0, 0, 0, 0, 0, 0 };
@@ -291,7 +306,12 @@ static WINAPI HRESULT tt_GetThemeBitmap(HANDLE hTheme, int iPartId, int iStateId
     if (pDtb) pDtb(hTheme, dc, iPartId, iStateId, &rc, nullptr);
     pSo(dc, old);
     pDdc(dc);
-    *phBitmap = bmp;
+    if (!tt_poke_copy(phBitmap, &bmp, sizeof(bmp))) {
+        typedef BOOL (WINAPI *do_t)(HANDLE);
+        static void *s7;
+        if (auto pDo = ux_fn<do_t>(&s7, "gdi32", "DeleteObject")) pDo(bmp);
+        return UX_E_POINTER;
+    }
     return UX_S_OK;
 }
 

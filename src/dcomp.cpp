@@ -43,6 +43,7 @@
 #include "dcomp_math.h"
 #include "dcomp_anim.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guest_array.h"
 #include "util/plain_lock.h"
 #include "util/code_ptr.h"
@@ -1602,6 +1603,7 @@ enum { FAC_QueryInterface = 0, FAC_CreateSwapChainForComposition = 24 };
 TT_GUID(IID_IDXGIFactoryMedia, 0x41e7d1f2, 0xa591, 0x4f7b, 0xa2, 0xe5, 0xfa, 0x9c, 0x84, 0x3e, 0x1c, 0x12);
 HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, const SwapDesc1 *d, void *output, void **out);
 static void safe_rel(void *o);
+static void release_surface_obj(void *p) { if (p) tt_object_release(static_cast<tt_object *>(p)); }
 struct FactoryMedia final : IDXGIFactoryMedia_ {
     LONG refs = 1;
     void *factory;
@@ -1634,17 +1636,21 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return DXGI_ERROR_INVALID_CALL_;
         *out = NULL;
-        tt::Ref obj;
+        tt_object *raw_obj = NULL;
         DcompSurfaceHandleState *st = NULL;
         if (hSurface) {
-            obj = tt::handle(hSurface, TT_OBJ_CUSTOM);
+            tt::Ref obj = tt::handle(hSurface, TT_OBJ_CUSTOM);
             if (!obj || obj->u.custom.kind != DCOMP_SURFACE_HANDLE_KIND || !obj->u.custom.data)
                 return (HRESULT)0x80070006;   /* E_HANDLE */
             st = (DcompSurfaceHandleState *)obj->u.custom.data;
             if (!(st->access & COMPOSITIONOBJECT_WRITE_)) return E_ACCESSDENIED_;
+            raw_obj = obj.release();
         }
+        tt::UnwindUndo obj_u(raw_obj, release_surface_obj);
+        tt::UnwindUndo sc_u(nullptr, [](void *p) { if (p && !tt_unwind_ending) safe_rel(p); });
         void *sc_out = NULL;
         HRESULT hr = hk_create_for_composition(factory, device, d, output, &sc_out);
+        if (hr >= 0 && sc_out) sc_u.held(sc_out);
         if (hr >= 0 && st && sc_out) {
             SwapChain *sc = as_swapchain_ref(static_cast<tt::IUnknown *>(sc_out));
             if (sc) {
@@ -1658,10 +1664,16 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
                 sc->Release();
             }
         }
-        if (hr >= 0 && sc_out && !tt_poke(out, sc_out)) {
+        if (hr >= 0 && sc_out && !tt_probe_poke_copy(out, &sc_out, sizeof(sc_out))) {
+            sc_u.end();
             safe_rel(sc_out);
+            obj_u.end();
+            if (raw_obj) tt_object_release(raw_obj);
             return E_INVALIDARG;
         }
+        sc_u.end();
+        obj_u.end();
+        if (raw_obj) tt_object_release(raw_obj);
         return hr;
     }
     HRESULT WINAPI CreateDecodeSwapChainForCompositionSurfaceHandle(tt::IUnknown *, HANDLE, const void *, void *, void *, void **out) override
@@ -5232,6 +5244,23 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
         delete d2;
         return (jumped == 1 && h25_rel_a == 1 && h25_rel_b == 1 && h25_off_stack == 1) ? 1 : 0;
     }
+    if (what == 13) {
+        /* H31: inspect FactoryMedia::CreateSwapChainForCompositionSurfaceHandle obj_u entry & raw_obj refs. */
+        static tt_object *h31_surf_obj = nullptr;
+        for (auto *e = tt_undos.top; e-- != tt_undos.e;) {
+            if (e->undo == release_surface_obj && e->obj) {
+                h31_surf_obj = static_cast<tt_object *>(e->obj);
+                int r = __atomic_load_n(&h31_surf_obj->refs, __ATOMIC_ACQUIRE);
+                return ((int64_t)r << 2) | (e->at_end ? 2 : 0) | 1;
+            }
+        }
+        tt_object *o = h31_surf_obj;
+        h31_surf_obj = nullptr;
+        return o ? ((int64_t)__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) << 2) : 0;
+    }
+    if (what == 14) {
+        return (int64_t)(uintptr_t)(void *)static_cast<IDXGIFactoryMedia_ *>(new (std::nothrow) FactoryMedia(NULL));
+    }
     ComNode *old_shot = NULL, *old_shot_dev = NULL;
     int64_t ret = 0;
     {
@@ -5295,9 +5324,13 @@ static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD desiredAccess, vo
         delete s;
     };
     if (sa_p) tt_object_created(o, sa_p);   /* (its snapshotted descriptor) */
+    tt::Ref hold(tt_object_try_ref(o) ? o : nullptr);
     HANDLE h = tt_handle_alloc_sa(o, sa_p);
     if (!h) { tt_object_release(o); return E_OUTOFMEMORY; }
-    *surfaceHandle = h;
+    if (!tt_poke_copy(surfaceHandle, &h, sizeof(h))) {
+        tt_handle_close_if(h, hold.get());
+        return E_POINTER;
+    }
     return S_OK;
 }
 

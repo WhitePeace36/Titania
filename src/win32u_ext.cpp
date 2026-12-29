@@ -4794,13 +4794,18 @@ static WINAPI NTSTATUS tt_NtDCompositionCreateBufferCollection(HANDLE *pHandle W
     NTSTATUS pst = 0;
     if (!pHandle) return (NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */;
     if (!tt_probe_write_range(pHandle, sizeof(HANDLE), &pst)) return pst;
-    *pHandle = nullptr;
+    HANDLE zero = nullptr;
+    if (!tt_poke_copy(pHandle, &zero, sizeof(zero))) return (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
     o->u.custom.kind = 0x44434243u /* 'DCBC' */;
+    tt::Ref hold(tt_object_try_ref(o) ? o : nullptr);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return (NTSTATUS)0xC0000017u; }
-    *pHandle = h;
+    if (!tt_poke_copy(pHandle, &h, sizeof(h))) {
+        tt_handle_close_if(h, hold.get());
+        return (NTSTATUS)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+    }
     return 0 /* STATUS_SUCCESS */;
 }
 

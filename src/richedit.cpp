@@ -7825,10 +7825,10 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         default: return (HRESULT)0x80020003u;
         }
     }
-    HRESULT WINAPI GetName(WCHAR **name) override { if (!name) return E_INVALIDARG; *name = nullptr; return ed ? S_OK : E_CO_RELEASED; }
+    HRESULT WINAPI GetName(WCHAR **name) override { if (!name || !tt_mem_writable(name, sizeof *name)) return E_INVALIDARG; *name = nullptr; return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI GetSelection(tt_tom::ITextSelection_ **sel) override
     {
-        if (!sel) return E_INVALIDARG;
+        if (!sel || !tt_mem_writable(sel, sizeof *sel)) return E_INVALIDARG;
         *sel = nullptr;
         if (!ed) return E_CO_RELEASED;
         if (!ed->tom_sel) {
@@ -7837,22 +7837,25 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         }
         auto *r = (TomRange *)ed->tom_sel;
         r->AddRef();
-        *sel = static_cast<tt_tom::ITextSelection_ *>(r);
+        tt_tom::ITextSelection_ *iface = static_cast<tt_tom::ITextSelection_ *>(r);
+        if (!tt_probe_poke_copy(sel, &iface, sizeof iface)) { r->Release(); return E_INVALIDARG; }
         return S_OK;
     }
-    HRESULT WINAPI GetStoryCount(LONG *cnt) override { if (!cnt) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *cnt = 1; return S_OK; }
+    HRESULT WINAPI GetStoryCount(LONG *cnt) override { if (!cnt || !tt_mem_writable(cnt, sizeof *cnt)) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *cnt = 1; return S_OK; }
     HRESULT WINAPI GetStoryRanges(void **s) override
     {
         if (!s || !tt_mem_writable(s, sizeof(*s))) return E_INVALIDARG;
         *s = nullptr;
         if (!ed) return E_CO_RELEASED;
         auto *sr = new (std::nothrow) TomStoryRanges(ed);
-        *s = static_cast<tt_tom::ITextStoryRanges_ *>(sr);
-        return sr ? S_OK : E_OUTOFMEMORY;
+        if (!sr) return E_OUTOFMEMORY;
+        void *iface = static_cast<tt_tom::ITextStoryRanges_ *>(sr);
+        if (!tt_probe_poke_copy(s, &iface, sizeof iface)) { sr->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
-    HRESULT WINAPI GetSaved(LONG *val) override { if (!val) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *val = ed->modified ? 0 : -1; return S_OK; }
+    HRESULT WINAPI GetSaved(LONG *val) override { if (!val || !tt_mem_writable(val, sizeof *val)) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *val = ed->modified ? 0 : -1; return S_OK; }
     HRESULT WINAPI SetSaved(LONG val) override { if (!ed) return E_CO_RELEASED; ed->modified = (val == 0); return S_OK; }
-    HRESULT WINAPI GetDefaultTabStop(float *val) override { if (!val) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *val = def_tab; return S_OK; }
+    HRESULT WINAPI GetDefaultTabStop(float *val) override { if (!val || !tt_mem_writable(val, sizeof *val)) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *val = def_tab; return S_OK; }
     HRESULT WINAPI SetDefaultTabStop(float val) override { if (!ed) return E_CO_RELEASED; if (!(val > 0.0f) || !std::isfinite(val)) return E_INVALIDARG; def_tab = val; return S_OK; }
     HRESULT WINAPI New() override { if (!ed) return E_CO_RELEASED; tt::CtlRef<re> pin = tom_pin(ed); tom_close_doc_file(ed); set_document(ed, doc(), false); if (ed) ed->modified = false; return S_OK; }
     HRESULT WINAPI Open(PROPVARIANT *var, LONG flags, LONG cp) override
@@ -8006,6 +8009,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     }
     HRESULT WINAPI Freeze(LONG *cnt) override
     {
+        if (cnt && !tt_mem_writable(cnt, sizeof *cnt)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         ed->freeze_count++;
         if (cnt) *cnt = ed->freeze_count;
@@ -8013,6 +8017,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     }
     HRESULT WINAPI Unfreeze(LONG *cnt) override
     {
+        if (cnt && !tt_mem_writable(cnt, sizeof *cnt)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         if (ed->freeze_count > 0) ed->freeze_count--;
         if (cnt) *cnt = ed->freeze_count;
@@ -8022,6 +8027,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     HRESULT WINAPI EndEditCollection() override { return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI Undo(LONG cnt, LONG *prop) override
     {
+        if (prop && !tt_mem_writable(prop, sizeof *prop)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         tt::CtlRef<re> pin = tom_pin(ed);
         if (cnt == 0 /* tomFalse */) {
@@ -8069,6 +8075,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     }
     HRESULT WINAPI Redo(LONG cnt, LONG *prop) override
     {
+        if (prop && !tt_mem_writable(prop, sizeof *prop)) return E_INVALIDARG;
         if (!ed) return E_CO_RELEASED;
         tt::CtlRef<re> pin = tom_pin(ed);
         LONG done = 0;
@@ -8084,11 +8091,14 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     }
     HRESULT WINAPI Range(LONG cp1, LONG cp2, tt_tom::ITextRange_ **range) override
     {
-        if (!range) return E_INVALIDARG;
+        if (!range || !tt_mem_writable(range, sizeof *range)) return E_INVALIDARG;
         *range = nullptr;
         if (!ed) return E_CO_RELEASED;
-        *range = new (std::nothrow) TomRange(ed, false, cp1, cp2);
-        return *range ? S_OK : E_OUTOFMEMORY;
+        auto *r = new (std::nothrow) TomRange(ed, false, cp1, cp2);
+        if (!r) return E_OUTOFMEMORY;
+        tt_tom::ITextRange_ *iface = static_cast<tt_tom::ITextRange_ *>(r);
+        if (!tt_probe_poke_copy(range, &iface, sizeof iface)) { r->Release(); return E_INVALIDARG; }
+        return S_OK;
     }
     HRESULT WINAPI RangeFromPoint(LONG, LONG, tt_tom::ITextRange_ **range) override { return Range(0, 0, range); }
     /* ITextDocument2Old */
@@ -8116,10 +8126,22 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         return S_OK;
     }
     HRESULT WINAPI SetEffectColor(LONG, DWORD) override { return ed ? S_OK : E_CO_RELEASED; }
-    HRESULT WINAPI GetEffectColor(LONG, DWORD *cr) override { if (cr) *cr = 0; return ed ? S_OK : E_CO_RELEASED; }
-    HRESULT WINAPI GetCaretType(LONG *t) override { if (t) *t = 0; return ed ? S_OK : E_CO_RELEASED; }
+    HRESULT WINAPI GetEffectColor(LONG, DWORD *cr) override
+    {
+        if (cr) { if (!tt_mem_writable(cr, sizeof *cr)) return E_INVALIDARG; *cr = 0; }
+        return ed ? S_OK : E_CO_RELEASED;
+    }
+    HRESULT WINAPI GetCaretType(LONG *t) override
+    {
+        if (t) { if (!tt_mem_writable(t, sizeof *t)) return E_INVALIDARG; *t = 0; }
+        return ed ? S_OK : E_CO_RELEASED;
+    }
     HRESULT WINAPI SetCaretType(LONG) override { return ed ? S_OK : E_CO_RELEASED; }
-    HRESULT WINAPI GetImmContext(LONG *c) override { if (c) *c = 0; return ed ? S_OK : E_CO_RELEASED; }
+    HRESULT WINAPI GetImmContext(LONG *c) override
+    {
+        if (c) { if (!tt_mem_writable(c, sizeof *c)) return E_INVALIDARG; *c = 0; }
+        return ed ? S_OK : E_CO_RELEASED;
+    }
     HRESULT WINAPI ReleaseImmContext(LONG) override { return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI GetPreferredFont(LONG, LONG, LONG, LONG, LONG cur_sz, WCHAR **b, LONG *pf, LONG *nsz) override
     {
@@ -8129,22 +8151,57 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         if (!ed) return E_CO_RELEASED;
         std::u16string face = interned(ed->def_cf.face);
         if (face.empty()) face = u"System";
+        WCHAR *bs = nullptr;
         if (b) {
-            *b = tt_SysAllocStringLen((const WCHAR *)face.data(), (UINT)face.size());
-            if (!*b) return E_OUTOFMEMORY;
+            bs = tt_SysAllocStringLen((const WCHAR *)face.data(), (UINT)face.size());
+            if (!bs) return E_OUTOFMEMORY;
+            if (!tt_probe_poke_copy(b, &bs, sizeof bs)) { tt_SysFreeString(bs); return E_INVALIDARG; }
         }
-        if (pf) *pf = ed->def_cf.pitch;
-        if (nsz) *nsz = cur_sz > 0 ? cur_sz : (ed->def_cf.height / 20);
+        LONG pitch = ed->def_cf.pitch;
+        LONG sz = cur_sz > 0 ? cur_sz : (ed->def_cf.height / 20);
+        if (pf && !tt_probe_poke_copy(pf, &pitch, sizeof pitch)) {
+            if (bs) { WCHAR *z = nullptr; tt_probe_poke_copy(b, &z, sizeof z); tt_SysFreeString(bs); }
+            return E_INVALIDARG;
+        }
+        if (nsz && !tt_probe_poke_copy(nsz, &sz, sizeof sz)) {
+            if (bs) { WCHAR *z = nullptr; tt_probe_poke_copy(b, &z, sizeof z); tt_SysFreeString(bs); }
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
-    HRESULT WINAPI GetNotificationMode(LONG *m) override { if (m) *m = 0; return ed ? S_OK : E_CO_RELEASED; }
+    HRESULT WINAPI GetNotificationMode(LONG *m) override
+    {
+        if (m) { if (!tt_mem_writable(m, sizeof *m)) return E_INVALIDARG; *m = 0; }
+        return ed ? S_OK : E_CO_RELEASED;
+    }
     HRESULT WINAPI SetNotificationMode(LONG) override { return ed ? S_OK : E_CO_RELEASED; }
-    HRESULT WINAPI GetClientRect(LONG, LONG *l, LONG *t, LONG *r, LONG *b) override { if (l) *l = 0; if (t) *t = 0; if (r) *r = 0; if (b) *b = 0; return ed ? S_OK : E_CO_RELEASED; }
+    HRESULT WINAPI GetClientRect(LONG, LONG *l, LONG *t, LONG *r, LONG *b) override
+    {
+        if ((l && !tt_mem_writable(l, sizeof *l)) || (t && !tt_mem_writable(t, sizeof *t)) ||
+            (r && !tt_mem_writable(r, sizeof *r)) || (b && !tt_mem_writable(b, sizeof *b)))
+            return E_INVALIDARG;
+        if (l) *l = 0; if (t) *t = 0; if (r) *r = 0; if (b) *b = 0;
+        return ed ? S_OK : E_CO_RELEASED;
+    }
     HRESULT WINAPI GetSelectionEx(tt_tom::ITextSelection_ **sel) override { return GetSelection(sel); }
-    HRESULT WINAPI GetWindow(LONG *h) override { if (!h) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *h = (LONG)(INT_PTR)ed->hwnd; return S_OK; }
-    HRESULT WINAPI GetFEFlags(LONG *f) override { if (f) *f = 0; return ed ? S_OK : E_CO_RELEASED; }
+    HRESULT WINAPI GetWindow(LONG *h) override
+    {
+        if (!h || !tt_mem_writable(h, sizeof *h)) return E_INVALIDARG;
+        if (!ed) return E_CO_RELEASED;
+        *h = (LONG)(INT_PTR)ed->hwnd;
+        return S_OK;
+    }
+    HRESULT WINAPI GetFEFlags(LONG *f) override
+    {
+        if (f) { if (!tt_mem_writable(f, sizeof *f)) return E_INVALIDARG; *f = 0; }
+        return ed ? S_OK : E_CO_RELEASED;
+    }
     HRESULT WINAPI UpdateWindow() override { return ed ? S_OK : E_CO_RELEASED; }
-    HRESULT WINAPI CheckTextLimit(LONG, LONG *ex) override { if (ex) *ex = 0; return ed ? S_OK : E_CO_RELEASED; }
+    HRESULT WINAPI CheckTextLimit(LONG, LONG *ex) override
+    {
+        if (ex) { if (!tt_mem_writable(ex, sizeof *ex)) return E_INVALIDARG; *ex = 0; }
+        return ed ? S_OK : E_CO_RELEASED;
+    }
     HRESULT WINAPI IMEInProgress(LONG) override { return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI SysBeep() override { return ed ? S_OK : E_CO_RELEASED; }
     HRESULT WINAPI Update(LONG) override { return ed ? S_OK : E_CO_RELEASED; }
