@@ -21762,6 +21762,8 @@ src/msvcrt_printf.cpp                 ^test_h43_p1_plu_vm_uring_1440\b
 src/atl.cpp                           ^test_h43_p1_plu_vm_uring_1440\b
 tests/test_h43_p1_plu_vm_uring_1440.c ^test_h43_p1_plu_vm_uring_1440\b
 # test_h43_p1_ldr_share_1440: Bug Hunt 43 P1/P2 (loader_api, loader_image, loader_builtin, share)
+# test_h43_p1_ldr_share_1440: Bug Hunt 43 P1/P2 (loader, loader_api, loader_image, loader_builtin, share)
+src/loader.cpp                        ^test_h43_p1_ldr_share_1440\b
 src/loader_api.cpp                    ^test_h43_p1_ldr_share_1440\b
 src/loader_image.cpp                  ^test_h43_p1_ldr_share_1440\b
 src/loader_builtin.cpp                ^test_h43_p1_ldr_share_1440\b

@@ -2587,18 +2587,15 @@ void tt_share_image_add(const void *key, const char *path)
     if (!path || stat(path, &st) || !S_ISREG(st.st_mode)) return;
     entry *e = attach(st.st_dev, st.st_ino);
     if (!e) return;
-    bool added = false;
     {
         tt::ScopedLock il(images_mu);
         if (tt::try_vec_grow(images, images.size() + 1)) {
             count_in(e, IMAGE_BYTES);
             entry_ref(e);
             images.push_back({ key, e });
-            added = true;
             if (program.fd >= 0 && program.dev == e->dev && program.ino == e->ino) { close(program.fd); program.fd = -1; }
         }
     }
-    (void)added;
     release(e);
 }
 void tt_share_image_remove(const void *key)

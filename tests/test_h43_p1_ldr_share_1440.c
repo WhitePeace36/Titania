@@ -208,6 +208,25 @@ static void test_load_datafile_safe_and_dirs(void)
     if (df1) FreeLibrary(df1);
     SetDllDirectoryA(NULL);
 
+    /* SetDllDirectoryA("") must suppress CWD search for bare datafile, while SetDllDirectoryA(NULL) restores it */
+    char old_cwd[MAX_PATH];
+    if (GetCurrentDirectoryA(sizeof old_cwd, old_cwd) > 0 && SetCurrentDirectoryA(subdir)) {
+        CHECK(SetDllDirectoryA(""), "SetDllDirectoryA(\"\") failed");
+        errno = 123;
+        HMODULE df_empty = LoadLibraryExA("h43_probe_df.dll", NULL, LOAD_LIBRARY_AS_DATAFILE);
+        CHECK(df_empty == NULL, "LoadLibraryExA(CWD bare with SetDllDirectory(\"\")) should fail");
+        CHECK(errno == 123, "LoadLibraryExA(SetDllDirectory(\"\")) clobbered errno=%d", errno);
+        if (df_empty) FreeLibrary(df_empty);
+
+        CHECK(SetDllDirectoryA(NULL), "SetDllDirectoryA(NULL) failed");
+        errno = 123;
+        HMODULE df_cwd = LoadLibraryExA("h43_probe_df.dll", NULL, LOAD_LIBRARY_AS_DATAFILE);
+        CHECK(df_cwd != NULL, "LoadLibraryExA(CWD bare with SetDllDirectory(NULL)) failed err=%lu", GetLastError());
+        CHECK(errno == 123, "LoadLibraryExA(CWD bare) clobbered errno=%d", errno);
+        if (df_cwd) FreeLibrary(df_cwd);
+        SetCurrentDirectoryA(old_cwd);
+    }
+
     WCHAR wsubdir[MAX_PATH];
     MultiByteToWideChar(CP_ACP, 0, subdir, -1, wsubdir, MAX_PATH);
     DLL_DIRECTORY_COOKIE cookie = AddDllDirectory(wsubdir);

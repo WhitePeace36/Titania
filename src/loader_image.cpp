@@ -769,7 +769,6 @@ __thread NTSTATUS tt_loader::image_status;
 uintptr_t tt_vm_place_top(void);         /* kernel32_vm.cpp */
 int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
 /* no file at the path: ERROR_MOD_NOT_FOUND; no right to read it, no memory, no descriptor left: that */
-bool tt_loader_lock_held(void);   /* loader.cpp */
 static DWORD map_errno(int e) { return e == ENOENT || e == ENOTDIR ? (DWORD)ERROR_MOD_NOT_FOUND : tt_errno_to_win(e); }
 tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 {

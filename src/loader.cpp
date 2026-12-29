@@ -6979,6 +6979,15 @@ std::vector<std::string> tt_dll_dirs_copy(void)
     for (const user_dll_dir *d = user_dll_dirs; d; d = d->older) out.push_back(d->path);
     return out;
 }
+bool tt_set_dll_dir_copy(std::string &out)
+{
+    out.clear();
+    tt::ScopedLock l(tt_loader_lock);
+    if (!set_dll_dir) return false;
+    size_t len = strlen(set_dll_dir);
+    if (len && tt::try_str_reserve(out, len)) out.assign(set_dll_dir, len);
+    return true;
+}
 
 /* Fallback for system DLLs Titania does not provide: Wine's PE builds of DLLs that work without
  * Wine's Unix side (pure Windows code on top of APIs Titania implements). Directories: the

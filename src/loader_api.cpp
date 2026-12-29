@@ -368,6 +368,7 @@ static bool module_has_resources(const tt_module *m)
 }
 extern bool tt_resolve_comp_in_dir(const char *dir_path, const char *comp, size_t cl, char out[NAME_MAX + 1]);
 extern std::vector<std::string> tt_dll_dirs_copy(void);
+extern bool tt_set_dll_dir_copy(std::string &out);
 extern DWORD tt_default_dll_dirs(void);
 static bool datafile_probe_dir(const char *dir, const char *fname, size_t flen, char *out, size_t outsz)
 {
@@ -423,38 +424,9 @@ static bool search_datafile_unlocked(const char *name, DWORD flags, char *out, s
         for (const std::string &d : tt_dll_dirs_copy())
             if (datafile_probe_dir(d.c_str(), fname, flen, out, outsz)) return true;
     }
-    bool have_set_dir = false;
-    if (set_dir) {
-        static auto get_dll_dir = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetDllDirectoryW");
-        if (get_dll_dir) {
-            DWORD saved_le = tt_get_last_error();
-            WCHAR wbuf[520];
-            DWORD need = get_dll_dir((DWORD)(sizeof wbuf / sizeof wbuf[0]), wbuf);
-            tt_set_last_error(saved_le);
-            if (need > 0) {
-                have_set_dir = true;
-                WCHAR *wp = wbuf;
-                std::vector<WCHAR> wdyn;
-                if (need >= sizeof wbuf / sizeof wbuf[0]) {
-                    if (tt::try_vec_grow(wdyn, (size_t)need + 1)) {
-                        wdyn.resize((size_t)need + 1);
-                        DWORD n2 = get_dll_dir((DWORD)wdyn.size(), wdyn.data());
-                        tt_set_last_error(saved_le);
-                        if (n2 > 0 && n2 < wdyn.size()) wp = wdyn.data();
-                        else wp = nullptr;
-                    } else wp = nullptr;
-                }
-                if (wp && wp[0]) {
-                    char *u8 = tt_w2u(wp, -1);
-                    char *ud = u8 ? tt_win_to_unix(u8) : nullptr;
-                    free(u8);
-                    bool hit = ud && datafile_probe_dir(ud, fname, flen, out, outsz);
-                    free(ud);
-                    if (hit) return true;
-                }
-            }
-        }
-    }
+    std::string sdir;
+    bool have_set_dir = set_dir && tt_set_dll_dir_copy(sdir);
+    if (have_set_dir && !sdir.empty() && datafile_probe_dir(sdir.c_str(), fname, flen, out, outsz)) return true;
     if (sys_dirs && search_dll(fname, out, outsz, true, false)) return true;
     if (!eff_lf) {
         if (!have_set_dir && datafile_probe_dir(".", fname, flen, out, outsz)) return true;
@@ -1246,7 +1218,11 @@ void tt_loader::release_snapshot(const std::vector<tt_module *> &snap, unsigned 
     void **bases = small_bases;
     if (n > 64) {
         if (!tt::try_vec_grow(dyn_bases, n)) {
-            for (tt_module *m : snap) release_module(m);
+            for (tt_module *m : snap) {
+                bool live = false;
+                TT_FOR_EACH_MODULE(x) if (x == m) { live = true; break; }
+                if (live) release_and_collect(m);
+            }
             __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
             return;
         }
