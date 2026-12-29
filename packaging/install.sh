@@ -121,6 +121,12 @@ do_install() {
     file 755 "$BUILD/titania" "$TTLIB/x86_64/titania"
     file 755 "$BUILD/ntdll.so" "$TTLIB/x86_64/ntdll.so"
     hardlink "$TTLIB/x86_64/ntdll.so" "$TTLIB/x86_64/x86_64-unix/ntdll.so"
+    if [ -d "$BUILD/x86_64-windows" ]; then
+        own_dir "$TTLIB/x86_64/x86_64-windows"
+        for d in ntdll.dll kernel32.dll kernelbase.dll; do
+            file 644 "$BUILD/x86_64-windows/$d" "$TTLIB/x86_64/x86_64-windows/$d"
+        done
+    fi
     file 755 "$BUILD/wine64-preloader" "$TTLIB/x86_64/wine64-preloader"
     hardlink "$TTLIB/x86_64/titania" "$TTLIB/x86_64/wine64"
     if [ -x "$BUILD32/titania" ]; then

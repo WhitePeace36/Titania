@@ -21232,3 +21232,8 @@ tests/test_p0_poke_zero_prim_1440.c   ^test_p0_poke_zero_prim_1440\b
 src/sync.cpp                          ^test_p0_sync_sigfence_1440\b
 src/security_objects.cpp              ^test_p0_sync_sigfence_1440\b
 tests/test_p0_sync_sigfence_1440.c    ^test_p0_sync_sigfence_1440\b
+
+# test_p0_loader_eac_cod_1440: BODYCAM-EAC-X64WIN Part 1 + COD-WAIT-DIRECTJMP + H35-CONT-09
+src/loader.cpp                        ^test_p0_loader_eac_cod_1440\b
+src/builtin_programs.cpp              ^test_p0_loader_eac_cod_1440\b
+tests/test_p0_loader_eac_cod_1440.c   ^test_p0_loader_eac_cod_1440\b

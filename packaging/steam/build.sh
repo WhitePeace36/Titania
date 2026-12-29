@@ -151,6 +151,12 @@ do_build() {
     # hard links made after strip (which writes a new file); install's cp -a keeps them links
     mkdir -p "$tmp/titania/x86_64/x86_64-unix"
     ln -f "$tmp/titania/x86_64/ntdll.so" "$tmp/titania/x86_64/x86_64-unix/ntdll.so"
+    if [ -d "$b/x86_64-windows" ]; then
+        mkdir -p "$tmp/titania/x86_64/x86_64-windows"
+        for f in ntdll.dll kernel32.dll kernelbase.dll; do
+            cpf "$b/x86_64-windows/$f" "$tmp/titania/x86_64/x86_64-windows/$f" 644
+        done
+    fi
     ln -f "$tmp/titania/x86_64/titania" "$tmp/titania/x86_64/wine64"
     if [ -f "$tmp/titania/i386/titania" ]; then   # a 32-bit bootstrapper; the 64-bit game it starts runs as <its dir>/wine64-preloader <its dir>/wine64
         mkdir -p "$tmp/titania/i386/i386-unix"

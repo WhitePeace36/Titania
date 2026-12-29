@@ -8489,14 +8489,24 @@ try:
         nx = os.path.join(td, "noexec"); os.makedirs(nx)
         if subprocess.run(["unshare", "-rm", "sh", "-c", "mount -t tmpfs -o noexec tt \"$1\"", "_", nx],
                           capture_output=True).returncode == 0:
+            rt_nx = os.path.join(td, "rt-noexec")
+            os.makedirs(os.path.join(rt_nx, "x86_64-unix"))
+            shutil.copy2(os.path.abspath("../wine64-preloader"), os.path.join(rt_nx, "wine64-preloader"))
+            shutil.copy2(os.path.abspath("../titania"), os.path.join(rt_nx, "titania"))
+            os.link(os.path.join(rt_nx, "titania"), os.path.join(rt_nx, "wine64"))
+            shutil.copy2(os.path.abspath("../ntdll.so"), os.path.join(rt_nx, "ntdll.so"))
+            os.link(os.path.join(rt_nx, "ntdll.so"), os.path.join(rt_nx, "x86_64-unix", "ntdll.so"))
+            os.symlink(os.path.join(nx, "x86_64-windows"), os.path.join(rt_nx, "x86_64-windows"))
+            src_x64w = os.path.abspath("../x86_64-windows")
+            cmd_nx = [os.path.join(rt_nx, "wine64-preloader"), os.path.join(rt_nx, "wine64"), exe]
             lg_nx = os.path.join(td, "v19-noexec.log")
             env_nx = base_env.copy()
             env_nx["TITANIA_PREFIX"] = os.path.join(nx, "pfx")
             env_nx["TT_V19_LOG"] = lg_nx
             env_nx["TITANIA_DEBUG"] = "1"
             r_nx = subprocess.run(["unshare", "-rm", "sh", "-c",
-                                   "mount -t tmpfs -o noexec tt \"$1\" && mkdir -p \"$1/pfx\" && shift && exec \"$@\"",
-                                   "_", nx] + cmd + ["--noexec"],
+                                   "mount -t tmpfs -o noexec tt \"$1\" && mkdir -p \"$1/pfx\" \"$1/x86_64-windows\" && cp \"$2\"/*.dll \"$1/x86_64-windows/\" && shift 2 && exec \"$@\"",
+                                   "_", nx, src_x64w] + cmd_nx + ["--noexec"],
                                   env=env_nx, capture_output=True, text=True)
             ltxt_nx = open(lg_nx).read() if os.path.exists(lg_nx) else ""
             if r_nx.returncode != 0 or "TEST_BODYCAM_EAC_1440 OK" not in r_nx.stdout:
@@ -8904,6 +8914,7 @@ run "test_p3_sm_logcap_env_1440: TITANIA_DEBUG=2 per-thread WSASend trace budget
 run "test_p3_cont16_dd_mfs_1440 (H33-CONT-16: ddraw & mfsource live-object rwlocks + OOM pre-probes)" "TEST_P3_CONT16_DD_MFS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p3_cont16_dd_mfs_1440.exe
 run "test_p0_poke_zero_prim_1440 (P0 systemic stack/heap smash fix in tt_poke_zero/tt_poke_copy: pre-probe writable range before mutating guest pages, canary integrity across Rtl*Boot/Mitigation/Resource, IEnumVARIANT::Next, PropVariantToBuffer/UInt32Vector)" "TEST_P0_POKE_ZERO_PRIM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p0_poke_zero_prim_1440.exe
 run "test_p0_sync_sigfence_1440 (P0 sync.cpp: SIB-SIGFENCE-1 fences, COD-SUD-SYSCALL sched_yield, H35-CONT-01 64-slot stripes, H35-CONT-05 lock-free handle_count_dec, H35-ABI-03 custom dup_access, H36-PERF-17 TT_NOSP)" "TEST_P0_SYNC_SIGFENCE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p0_sync_sigfence_1440.exe
+run "test_p0_loader_eac_cod_1440 (BODYCAM-EAC-X64WIN x86_64-windows file-back + fallback, COD-WAIT-DIRECTJMP 9 hot sync/sleep direct FF 25 thunks & XMM6-15 preservation, H35-CONT-09 rwlock tls_lock)" "TEST_P0_LOADER_EAC_COD_1440 OK" sh -c 'o0=$(env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p0_loader_eac_cod_1440.exe 2>&1 | tr -d "\r") || { echo "$o0"; exit 1; }; echo "$o0" | grep -q "^TEST_P0_LOADER_EAC_COD_1440 OK$" || { echo "$o0"; exit 1; }; case $(../titania --version) in *i386*) echo "TEST_P0_LOADER_EAC_COD_1440 OK"; exit 0 ;; esac; T=$(mktemp -d) || exit 1; trap "command rm -rf \"\$T\"" EXIT; mkdir -p "$T/rt" "$T/pfx"; cp ../titania "$T/rt/titania"; [ -f ../ntdll.so ] && cp ../ntdll.so "$T/rt/ntdll.so"; o1=$(env TITANIA_PREFIX="$T/pfx" TITANIA_BUNDLED=0 TITANIA_VCREDIST=0 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 "$T/rt/titania" test_p0_loader_eac_cod_1440.exe 2>&1 | tr -d "\r") || { echo "prefix-x64w fallback failed: $o1"; exit 1; }; echo "$o1" | grep -q "^TEST_P0_LOADER_EAC_COD_1440 OK$" || { echo "prefix-x64w fallback bad: $o1"; exit 1; }; command rm -rf "$T/pfx/x86_64-windows"; o2=$(env TITANIA_PREFIX="$T/pfx" TITANIA_BUNDLED=0 TITANIA_VCREDIST=0 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 "$T/rt/titania" test_p0_loader_eac_cod_1440.exe --expect-sys32 2>&1 | tr -d "\r") || { echo "sys32 fallback failed: $o2"; exit 1; }; echo "$o2" | grep -q "^TEST_P0_LOADER_EAC_COD_1440 OK$" || { echo "sys32 fallback bad: $o2"; exit 1; }; echo "TEST_P0_LOADER_EAC_COD_1440 OK"'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

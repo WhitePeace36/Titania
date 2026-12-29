@@ -13,8 +13,19 @@ trap 'rm_prefixes "$R" "$T"' EXIT
 export TITANIA_PREFIX="$T/p" XDG_RUNTIME_DIR="$T" TITANIA_BUNDLED=0 TITANIA_VCREDIST=0
 unset TITANIA_DEBUG TITANIA_TEST_HOOKS EAC_LAUNCHERDIR
 S=$T/p/drive_c/windows/system32; P=$T/p/.titania-images-same
+W=$S
 fails=0
 case $("$R" --version) in *i386*) all=0 ;; *) all=1 ;; esac   # 32-bit programs keep their DLLs in memory
+# For non-benchmark modes on x86_64, run from a private copy of the runtime's x86_64-windows/ so tamper/ctime tests never mutate build/
+if [ $all = 1 ] && [ "$2" != images ] && [ "$2" != warm ] && [ -d "$(dirname "$R")/x86_64-windows" ]; then
+    RT=$T/rt; RDIR=$(dirname "$R")
+    mkdir -p "$RT/x86_64-unix" "$RT/x86_64-windows"
+    ln -f "$R" "$RT/titania" 2>/dev/null || cp -p "$R" "$RT/titania"
+    [ -f "$RDIR/ntdll.so" ] && { ln -f "$RDIR/ntdll.so" "$RT/ntdll.so" 2>/dev/null || cp -p "$RDIR/ntdll.so" "$RT/ntdll.so"; ln -f "$RT/ntdll.so" "$RT/x86_64-unix/ntdll.so"; }
+    for f in ntdll.dll kernelbase.dll kernel32.dll; do cp -p "$RDIR/x86_64-windows/$f" "$RT/x86_64-windows/$f"; done
+    R=$RT/titania
+    W=$RT/x86_64-windows
+fi
 # start NAME: a program starts; $out: its line. files N: which DLLs are mapped (in the order ntdll ... gdi32, 0 for all on i386)
 start() { name=$1; out=$("$R" test_start_files_1440.exe 2>"$T/err" | tr -d '\r'); n=${out##*read=}; }
 bad() { echo "FAIL: $name: $1: $out"; tail -3 "$T/err"; fails=$((fails+1)); }
@@ -27,7 +38,10 @@ few() { [ "${n:-9999999}" -lt 1000000 ] 2>/dev/null || bad "read $n bytes, not l
 much() { [ $all = 0 ] || [ "${n:-0}" -gt 5000000 ] 2>/dev/null || bad "read $n bytes: the files were not compared"; }
 # a file changed less than 100 ms ago is compared once more; one changed on a full second for 2 s (STF-1): not left to chance
 settle() {
-    for f in ntdll kernelbase kernel32 win32u user32 gdi32; do
+    for f in ntdll kernelbase kernel32; do
+        case $(stat -Lc %z "$W/$f.dll" 2>/dev/null) in *.000000000*) touch -a "$W/$f.dll" ;; esac
+    done
+    for f in win32u user32 gdi32; do
         case $(stat -Lc %z "$S/$f.dll" 2>/dev/null) in *.000000000*) touch -a "$S/$f.dll" ;; esac
     done
     sleep 0.12
@@ -67,7 +81,7 @@ for _ in range(3):
     while time.clock_gettime(5) < n: pass
     os.utime(sys.argv[1], ns=(s.st_atime_ns, s.st_mtime_ns))
     if os.stat(sys.argv[1]).st_ctime_ns % 10**9 == 0: sys.exit()
-sys.exit(1)' "$S/ntdll.dll" || { echo "SKIP: this kernel gives no change time on a full second"; exit 0; }
+sys.exit(1)' "$W/ntdll.dll" || { echo "SKIP: this kernel gives no change time on a full second"; exit 0; }
     start "ntdll changed on a full second"; more=$n
     start "changed less than 2 seconds ago"; [ $all = 0 ] || [ "$n" -gt $((more - 100000)) ] || bad "remembered too early: read $n bytes, before $more"
     sleep 2.05
@@ -86,10 +100,11 @@ for f in "$T"/p/.titania-images-[36]* $([ $all = 0 ] || echo "$P"); do
 done
 start "a warm start"; files 111111; few
 
-mkdir "$T/ours"; cp -p "$S/ntdll.dll" "$S/kernelbase.dll" "$S/kernel32.dll" "$S/win32u.dll" "$S/user32.dll" "$S/gdi32.dll" "$T/ours"
-patch "$S/ntdll.dll"                                                          # a byte changed in place, its times set back
-cp -p "$S/kernelbase.dll" "$T/k"; patch "$T/k"; mv "$T/k" "$S/kernelbase.dll"   # another file of the same size and time renamed over it
-truncate -s -1 "$S/kernel32.dll"; touch -r "$T/ours/kernel32.dll" "$S/kernel32.dll"   # shorter
+mkdir "$T/ours"
+cp -p "$W/ntdll.dll" "$W/kernelbase.dll" "$W/kernel32.dll" "$S/win32u.dll" "$S/user32.dll" "$S/gdi32.dll" "$T/ours"
+patch "$W/ntdll.dll"                                                          # a byte changed in place, its times set back
+cp -p "$W/kernelbase.dll" "$T/k"; patch "$T/k"; mv "$T/k" "$W/kernelbase.dll"   # another file of the same size and time renamed over it
+truncate -s -1 "$W/kernel32.dll"; touch -r "$T/ours/kernel32.dll" "$W/kernel32.dll"   # shorter
 printf x >>"$S/win32u.dll"; touch -r "$T/ours/win32u.dll" "$S/win32u.dll"     # longer
 rm "$S/user32.dll"                                                            # deleted
 cp -p "$T/ours/gdi32.dll" "$T/g"; patch "$T/g"; ln -sf "$T/g" "$S/gdi32.dll"  # a link to a changed one
@@ -97,10 +112,23 @@ start "every file changed"; files 000000
 settle
 start "every file changed, the next start"; files 000000
 
-for f in "$T/ours"/*; do rm -f "$S/${f##*/}"; cp -p "$f" "$S"; done
+for f in ntdll.dll kernelbase.dll kernel32.dll; do rm -f "$W/$f"; cp -p "$T/ours/$f" "$W/$f"; done
+for f in win32u.dll user32.dll gdi32.dll; do rm -f "$S/$f"; cp -p "$T/ours/$f" "$S/$f"; done
 settle
 start "the files as they were"; files 111111; much
 start "the start after it"; files 111111; few
+
+# fallback when sibling x86_64-windows/ is absent: falls back cleanly to system32
+if [ $all = 1 ] && [ "$W" != "$S" ]; then
+    rm -rf "$W" "$T/p/x86_64-windows"
+    settle
+    start "system32 fallback without x86_64-windows"; files 111111
+    mkdir -p "$W"
+    for f in ntdll.dll kernelbase.dll kernel32.dll; do cp -p "$T/ours/$f" "$W/$f"; done
+    settle
+    start "restored x86_64-windows"; files 111111
+    start "restored x86_64-windows warm"; files 111111; few
+fi
 
 # the proof itself: of another boot, of another runtime, damaged, not to be written
 if [ $all = 1 ]; then

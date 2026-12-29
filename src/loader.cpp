@@ -135,7 +135,9 @@ static bool loading_exe_imports;
 tt_export_table *tt_loader::export_tables;
 static tt_module **dyn_tls_modules;
 static int dyn_tls_cap;
-static pthread_mutex_t tls_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t tls_lock = PTHREAD_RWLOCK_INITIALIZER;
+static pthread_mutex_t tls_retired_lock = PTHREAD_MUTEX_INITIALIZER;
+static size_t tls_retired_count;
 static int tls_module_count;
 static uint16_t dyn_tls_align[0xFFFF];   /* by index: the alignment its module had when it was loaded (untouched pages cost nothing) */
 static std::unordered_map<tt_thread *, std::vector<void **>> &tls_retired_map()
@@ -144,6 +146,13 @@ static std::unordered_map<tt_thread *, std::vector<void **>> &tls_retired_map()
     alignas(M) static unsigned char buf[sizeof(M)];
     static auto *m = new (buf) M();
     return *m;
+}
+static void tls_retire_push(tt_thread *t, void **old_arr)
+{
+    pthread_mutex_lock(&tls_retired_lock);
+    tls_retired_map()[t].push_back(old_arr);
+    __atomic_add_fetch(&tls_retired_count, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&tls_retired_lock);
 }
 static PEB_LDR_DATA *ldr_data;
 static LIST_ENTRY *ldr_hash_table;
@@ -2827,6 +2836,9 @@ static inline const base_eat_dll *base_eat_find(const char *lname)
 static inline const char *base_eat_str(uint32_t off) { return (const char *)(tt_base_eat_blob + off); }
 static inline void *base_eat_fn(uint32_t off) { return off == BASE_EAT_NO_FN ? nullptr : (void *)(__executable_start + off); }
 static void base_eat_dump(const char *out_path);
+#ifdef __x86_64__
+static void core_dlls_dump(const char *out_dir);
+#endif
 static bool base_eat_verify(const char *lname);
 /* Collect, sort, deduplicate, and assign real Windows ordinal slots for builtin `lname` into a single
  * mmap'd scratch buffer (`plan.mem`, `plan.scratch`). Async-signal-safe (mmap only, no malloc/STL/locks).
@@ -3126,6 +3138,10 @@ bool tt_builtin_exports_nothing(const char *lname)
 {
     if (const char *dump = getenv("TITANIA_GEN_BASE_EAT"))
         base_eat_dump(dump);   /* writes blob and _exit(0) */
+#ifdef __x86_64__
+    if (const char *wdir = getenv("TITANIA_GEN_CORE_DLLS"))
+        core_dlls_dump(wdir);   /* writes x86_64-windows/{ntdll,kernel32,kernelbase}.dll and _exit(0) */
+#endif
     if (base_eat_index(lname) >= 0 && !base_eat_verify(lname))
         return true;   /* fails --check-exports */
     warm_builtin_export_index();
@@ -3215,8 +3231,8 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
 }
 #ifdef __x86_64__
 static bool relay_norelay(void *target, const char *name);
-/* Exports that must preserve r10/r11, cannot dip RSP by 8 bytes, or are ultra-hot CRT / ntdll
- * synchronization leaf paths keep direct FF 25 [rip+disp] (24-byte prologue, 32-byte slot). */
+/* Exports that must preserve r10/r11, cannot dip RSP by 8 bytes, or are ultra-hot CRT / ntdll /
+ * kernel32 / kernelbase synchronization & sleep paths keep direct FF 25 [rip+disp] (24-byte prologue, 32-byte slot). */
 static bool thunk_needs_direct_jmp(const char *lname, void *fn, const char *en)
 {
     if (relay_norelay(fn, en)) return true;
@@ -3239,6 +3255,17 @@ static bool thunk_needs_direct_jmp(const char *lname, void *fn, const char *en)
              tt_str_is(en, "RtlEnterCriticalSection") ||
              tt_str_is(en, "RtlLeaveCriticalSection") ||
              tt_str_is(en, "RtlTryEnterCriticalSection")))
+            return true;
+        if (lname && (tt_str_is(lname, "kernel32") || tt_str_is(lname, "kernelbase")) &&
+            (tt_str_is(en, "WaitForSingleObject") ||
+             tt_str_is(en, "WaitForSingleObjectEx") ||
+             tt_str_is(en, "WaitForMultipleObjects") ||
+             tt_str_is(en, "WaitForMultipleObjectsEx") ||
+             tt_str_is(en, "SetEvent") ||
+             tt_str_is(en, "ResetEvent") ||
+             tt_str_is(en, "ReleaseSemaphore") ||
+             tt_str_is(en, "Sleep") ||
+             tt_str_is(en, "SleepEx")))
             return true;
     }
     return false;
@@ -4616,10 +4643,11 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
     return L;
 }
 /* the layout and .rsrc of a builtin (every one but an API set): built at its RVA, then the sections after it placed */
-static builtin_layout layout_with_rsrc(const char *lname, bool dir_slot, std::vector<uint8_t> &rsrc, builtin_eat_plan *keep = nullptr)
+static builtin_layout layout_with_rsrc(const char *lname, bool dir_slot, std::vector<uint8_t> &rsrc,
+                                       builtin_eat_plan *keep = nullptr, int stubs_override = -1)
 {
     if (dir_slot) warm_builtin_export_index();
-    builtin_layout L = layout_of(lname, dir_slot, 0, keep);
+    builtin_layout L = layout_of(lname, dir_slot, 0, keep, stubs_override);
     if (!is_apiset_name(lname)) {
         rsrc = builtin_rsrc_build(lname, L.rsrc_rva);
         if (!L.dir && !rsrc.empty()) {   /* no .rdata: no_fixups_block follows the resources */
@@ -5469,12 +5497,12 @@ static void raise_page_code(uint8_t *at, uint32_t raise_rva, uint32_t iat_rva, u
  * the thunks' table (.data) is not on disk on i386; on x86-64 it is, with TT_MANUAL_BUILTIN_SENTINEL in each slot a thunk
  * or ntdll's/kernel32's body jumps through and zeros (sparse) elsewhere, so a copy mapped by hand faults into
  * tt_manual_builtin_fault instead of jumping to 0. Other builtins: their header page (and .rsrc). */
-bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
+static bool builtin_image_file_ex(const char *lname, std::vector<uint8_t> &out, int stubs_override)
 {
     if (!strcmp(lname, "win32u")) tt_win32u_init();
     std::vector<uint8_t> rsrc;
     builtin_eat_plan kept = {};   /* (a base DLL's fixed sections are not measured: nothing kept) */
-    builtin_layout L = layout_with_rsrc(lname, true, rsrc, &kept);
+    builtin_layout L = layout_with_rsrc(lname, true, rsrc, &kept, stubs_override);
 #ifdef __x86_64__
     size_t fsize = L.size;
 #else
@@ -5545,6 +5573,57 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
     builtin_nt(b)->OptionalHeader.CheckSum = pe_checksum_finalize(sum, fsize);
     return true;
 }
+bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
+{
+    return builtin_image_file_ex(lname, out, -1);
+}
+
+#ifdef __x86_64__
+/* Build-time generator (TITANIA_GEN_CORE_DLLS=<dir>, invoked by Makefile): writes deterministic
+ * x86_64-windows/{kernel32,kernelbase,ntdll}.dll alongside x86_64-unix/ntdll.so (Wine/Proton layout
+ * for EOS EAC v1.9.0's readlink("/proc/self/fd/<fd>") check). Writes ntdll.dll last so its mtime
+ * guarantees all three exist and match this runtime binary. */
+static void core_dlls_dump(const char *out_dir)
+{
+    base_eat_init_syscalls();
+    if (!out_dir || !*out_dir) _exit(1);
+    mkdir(out_dir, 0755);
+    std::string dir(out_dir);
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    static const uint8_t zero[0x1000] = {};
+    std::vector<uint8_t> img;
+    for (const char *n : { "kernel32", "kernelbase", "ntdll" }) {
+        if (!builtin_image_file_ex(n, img, /*stubs_override=*/1)) {
+            fprintf(stderr, "core_dlls_dump: builtin_image_file_ex(%s) failed\n", n);
+            _exit(1);
+        }
+        std::string dst = dir + "/" + n + ".dll";
+        char tmp_tmpl[PATH_MAX];
+        int tn = snprintf(tmp_tmpl, sizeof tmp_tmpl, "%s/.tt-%s-XXXXXX", dir.c_str(), n);
+        if (tn < 0 || (size_t)tn >= sizeof tmp_tmpl) _exit(1);
+        int fd = mkostemp(tmp_tmpl, O_CLOEXEC);
+        if (fd < 0) {
+            fprintf(stderr, "core_dlls_dump: mkostemp(%s) failed: %s\n", tmp_tmpl, strerror(errno));
+            _exit(1);
+        }
+        int ft;
+        do { ft = ftruncate(fd, (off_t)img.size()); } while (ft < 0 && errno == EINTR);
+        bool ok = fchmod(fd, 0644) == 0 && ft == 0;
+        for (size_t at = 0; ok && at < img.size(); at += sizeof zero) {
+            size_t len = std::min(sizeof zero, img.size() - at);
+            if (memcmp(img.data() + at, zero, len) && !tt_pwrite_all(fd, img.data() + at, len, (off_t)at))
+                ok = false;
+        }
+        if (close(fd) != 0) ok = false;
+        if (!ok || rename(tmp_tmpl, dst.c_str()) != 0) {
+            fprintf(stderr, "core_dlls_dump: write %s failed: %s\n", dst.c_str(), strerror(errno));
+            unlink(tmp_tmpl);
+            _exit(1);
+        }
+    }
+    _exit(0);
+}
+#endif
 
 #ifdef __x86_64__
 struct saved_text_page {
@@ -5660,28 +5739,62 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     struct stat st = {};
     char (&path)[PATH_MAX] = fb.p->path;
     uint8_t (&hdr)[0x1000] = fb.p->hdr;
-    if (tt_prefix && *tt_prefix && map_len > L.text_end && mod_size >= map_len) {
-        char rel[64];
-        snprintf(rel, sizeof rel, "drive_c/windows/system32/%s.dll", n);
-        if (*tt_prefix_path(path, sizeof path, NULL, rel)) {
-            fd = tt_open_regular_ro(path, &st);
+    if (map_len > L.text_end && mod_size >= map_len) {
+        auto try_open = [&](const char *cand, bool fallback_on_missing) -> bool {
+            struct stat cst = {};
+            int cfd = tt_open_regular_ro(cand, &cst);
+            if (cfd < 0) {
+                int e = errno;
+                if (fallback_on_missing && (e == ENOENT || e == ENOTDIR)) return false;
+                snprintf(path, sizeof path, "%s", cand);
+                log_file_back_skip(n, path, "file not openable");
+                return true;
+            }
+            snprintf(path, sizeof path, "%s", cand);
             /* the file holds the whole image (.data's sentinels last, Topic 525); only [0, map_len) is compared and mapped,
              * .data stays this module's filled table */
-            if (fd < 0) {
-                log_file_back_skip(n, path, "file not openable");
-            } else if ((size_t)st.st_size != L.size) {
+            if ((size_t)cst.st_size != L.size) {
                 log_file_back_skip(n, path, "size mismatch");
-                close(fd);
-                fd = -1;
-            } else {
-                /* Check mount exec capability via fstatvfs (never a throwaway PROT_EXEC mmap, which trips EAC's mmap hook). */
-                struct statvfs sv;
-                if (fstatvfs(fd, &sv) != 0 || (sv.f_flag & ST_NOEXEC)) {
-                    log_file_back_skip(n, path, "noexec mount or fstatvfs failed");
-                    close(fd);
-                    fd = -1;
+                close(cfd);
+                return true;
+            }
+            /* Check mount exec capability via fstatvfs (never a throwaway PROT_EXEC mmap, which trips EAC's mmap hook). */
+            struct statvfs sv;
+            if (fstatvfs(cfd, &sv) != 0 || (sv.f_flag & ST_NOEXEC)) {
+                log_file_back_skip(n, path, "noexec mount or fstatvfs failed");
+                close(cfd);
+                return false;
+            }
+            fd = cfd;
+            st = cst;
+            return true;
+        };
+        const bool is_core = !strcmp(n, "ntdll") || !strcmp(n, "kernel32") || !strcmp(n, "kernelbase");
+        bool decided = false;
+        if (is_core) {
+            extern bool tt_syscall_stubs_native(void);
+            if (!tt_syscall_stubs_native() || strcmp(n, "ntdll")) {
+                extern std::string tt_runtime_dir();
+                std::string rtd = tt_runtime_dir();
+                if (!rtd.empty()) {
+                    char cand[PATH_MAX];
+                    int cn = snprintf(cand, sizeof cand, "%s/x86_64-windows/%s.dll", rtd.c_str(), n);
+                    if (cn > 0 && (size_t)cn < sizeof cand)
+                        decided = try_open(cand, /*fallback_on_missing=*/true);
                 }
             }
+            if (!decided && tt_prefix && *tt_prefix) {
+                char cand[PATH_MAX];
+                int cn = snprintf(cand, sizeof cand, "%s/x86_64-windows/%s.dll", tt_prefix, n);
+                if (cn > 0 && (size_t)cn < sizeof cand)
+                    decided = try_open(cand, /*fallback_on_missing=*/true);
+            }
+        }
+        if (!decided && tt_prefix && *tt_prefix) {
+            char rel[64], cand[PATH_MAX];
+            snprintf(rel, sizeof rel, "drive_c/windows/system32/%s.dll", n);
+            if (*tt_prefix_path(cand, sizeof cand, NULL, rel))
+                (void)try_open(cand, /*fallback_on_missing=*/false);
         }
     }
     extern int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, bool store);   /* builtin_programs.cpp */
@@ -10789,7 +10902,7 @@ bool tt_loader::tls_register(tt_module *m)
     m->tls_raw_end = (uintptr_t)tdir.EndAddressOfRawData;
     m->tls_zero_fill = tdir.SizeOfZeroFill;
     bool exe = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */);
-    pthread_mutex_lock(&tls_lock);
+    pthread_rwlock_wrlock(&tls_lock);
     if (!tls_module_count) tls_module_count = 1;   /* slot 0 is the executable's */
     int slot = -1;
     if (exe && m == tt_main_module && (!dyn_tls_cap || !dyn_tls_modules[0])) slot = 0;   /* slot 0 only for the program itself (review 76 F2) */
@@ -10799,7 +10912,7 @@ bool tt_loader::tls_register(tt_module *m)
         if (slot < 0) slot = tls_module_count;
     }
     if (slot >= 0xFFFE || !tls_grow_modules_locked(slot + 1)) {
-        pthread_mutex_unlock(&tls_lock);
+        pthread_rwlock_unlock(&tls_lock);
         tt_log("%s: too many TLS modules\n", m->name);
         return false;
     }
@@ -10888,7 +11001,7 @@ bool tt_loader::tls_register(tt_module *m)
                 }
             }
         }
-        for (const auto &rp : retired_batch) tls_retired_map()[rp.first].push_back(rp.second);
+        for (const auto &rp : retired_batch) tls_retire_push(rp.first, rp.second);
         for (void **a : spare_arrs) tt_heap_free(a);
         for (int i = 0; i < nmods; i++) for (void *b : spare_blks[i]) tls_free_block(b);
         if (oom) { backfill_oom = true; break; }
@@ -10919,14 +11032,14 @@ bool tt_loader::tls_register(tt_module *m)
             for (size_t i = 0; i < nb; i++) tls_free_block(batch[i]);
             if (nb < 64) break;
         }
-        pthread_mutex_unlock(&tls_lock);
+        pthread_rwlock_unlock(&tls_lock);
         return false;
     }
-    pthread_mutex_unlock(&tls_lock);
+    pthread_rwlock_unlock(&tls_lock);
     return true;
 }
 
-/* every registered module's block (slot 0 may be filled after later ones); tls_lock held, tt_threads_lock NOT held */
+/* every registered module's block (slot 0 may be filled after later ones); tls_lock rdlock held, tt_threads_lock NOT held */
 static void tls_alloc_for_thread_locked(tt_thread *t)
 {
     int want_cap = dyn_tls_cap > 0 ? dyn_tls_cap : 64;
@@ -10950,14 +11063,14 @@ static void tls_alloc_for_thread_locked(tt_thread *t)
     if (old_arr || old_cnt < want_cap) t->tls_count = want_cap;
     uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
     if (teb) __atomic_store_n((void ***)(teb + TEB_ThreadLocalStoragePointer), blocks, __ATOMIC_RELEASE);
-    if (old_arr) tls_retired_map()[t].push_back(old_arr);
+    if (old_arr) tls_retire_push(t, old_arr);
 }
 
 void tt_tls_alloc_for_thread(tt_thread *t)
 {
-    pthread_mutex_lock(&tls_lock);
+    pthread_rwlock_rdlock(&tls_lock);
     tls_alloc_for_thread_locked(t);
-    pthread_mutex_unlock(&tls_lock);
+    pthread_rwlock_unlock(&tls_lock);
 }
 
 /* Free a module's static TLS slot across all live threads before unmapping its .tls section. */
@@ -10967,7 +11080,7 @@ void tt_tls_unregister_module(tt_module *m)
     if (!m || m->tls_index <= 0) return;
     int idx = m->tls_index;
     std::vector<void *> freed_tls;
-    pthread_mutex_lock(&tls_lock);
+    pthread_rwlock_wrlock(&tls_lock);
     if (idx < tls_module_count && dyn_tls_modules && dyn_tls_modules[idx] == m) {
         dyn_tls_modules[idx] = NULL;
         for (;;) {
@@ -10987,7 +11100,7 @@ void tt_tls_unregister_module(tt_module *m)
             if (nb < 64) break;
         }
     }
-    pthread_mutex_unlock(&tls_lock);
+    pthread_rwlock_unlock(&tls_lock);
     for (void *blk : freed_tls) tls_free_block(blk);
 }
 
@@ -10998,18 +11111,23 @@ void tt_tls_free_thread(tt_thread *t)
     void **blocks = NULL;
     int count = 0;
     std::vector<void **> retired;
-    pthread_mutex_lock(&tls_lock);
+    pthread_rwlock_rdlock(&tls_lock);
     blocks = t->tls_blocks;
     count = t->tls_count;
     t->tls_blocks = NULL;
     t->tls_count = 0;
-    auto &rm = tls_retired_map();
-    auto it = rm.find(t);
-    if (it != rm.end()) {
-        retired = std::move(it->second);
-        rm.erase(it);
+    pthread_rwlock_unlock(&tls_lock);
+    if (__builtin_expect(__atomic_load_n(&tls_retired_count, __ATOMIC_ACQUIRE) != 0, 0)) {
+        pthread_mutex_lock(&tls_retired_lock);
+        auto &rm = tls_retired_map();
+        auto it = rm.find(t);
+        if (it != rm.end()) {
+            retired = std::move(it->second);
+            __atomic_sub_fetch(&tls_retired_count, retired.size(), __ATOMIC_RELEASE);
+            rm.erase(it);
+        }
+        pthread_mutex_unlock(&tls_retired_lock);
     }
-    pthread_mutex_unlock(&tls_lock);
     if (blocks) {
         for (int i = 0; i < count; i++) if (blocks[i]) tls_free_block(blocks[i]);
         tt_heap_free(blocks);
@@ -11485,6 +11603,13 @@ static bool wants_thread_calls(const tt_module *m)
 {
     return (m->no_thread_calls ? m->tls_dir != 0 : !(tt_module_ldr_flags(m) & LDRP_DONT_CALL_FOR_THREADS)) && tt_module_entry(m);
 }
+static size_t ldr_walk_cap_locked()
+{
+    size_t n = 0;
+    if (tt_modtab *t = tt_modtab_cur) n = t->n;
+    else TT_FOR_EACH_MODULE(x) { (void)x; n++; }
+    return n * 2u + 64u;
+}
 void tt_thread_attach_all(tt_thread *t, DWORD reason)
 {
     if (t && t->teb) {
@@ -11507,8 +11632,9 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
         LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
         void *cur_raw = NULL, *prev = head;
         bool changed = false;
+        const size_t max_steps = ldr_walk_cap_locked();
         bool ok = tt_peek_ptr(reverse ? (const void *)&head->Blink : (const void *)&head->Flink, &cur_raw);
-        for (int steps = 0; ok && cur_raw && cur_raw != head && steps < 4096; steps++) {
+        for (size_t steps = 0; ok && cur_raw && cur_raw != head && steps < max_steps; steps++) {
             LIST_ENTRY *e = (LIST_ENTRY *)cur_raw;
             LDR_DATA_TABLE_ENTRY *le = (LDR_DATA_TABLE_ENTRY *)((uint8_t *)e - offsetof(LDR_DATA_TABLE_ENTRY, InInitializationOrderLinks));
             void *dll_base = NULL;
@@ -11588,28 +11714,37 @@ void tt_loader_process_detach(void)
         tt_shutdown_set_detach_dll(nullptr);
     }
     LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
-    for (;;) {
-        tt_module *found = NULL;
-        void *cur_raw = NULL;
-        bool ok = tt_peek_ptr(&head->Blink, &cur_raw);
-        for (int steps = 0; ok && cur_raw && cur_raw != head && !found && steps < 4096; steps++) {
-            LIST_ENTRY *e = (LIST_ENTRY *)cur_raw;
-            LDR_DATA_TABLE_ENTRY *le = (LDR_DATA_TABLE_ENTRY *)((uint8_t *)e - offsetof(LDR_DATA_TABLE_ENTRY, InInitializationOrderLinks));
-            void *dll_base = NULL;
-            if (!tt_peek_ptr(&le->DllBase, &dll_base)) break;
-            void *next_raw = NULL;
-            ok = tt_peek_ptr(&e->Blink, &next_raw);
-            tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : NULL;
-            if (m && m->initialized && !m->unloading && !m->builtin && m != tt_main_module && m->base == (uint8_t *)dll_base) found = m;
-            cur_raw = next_raw;
+    void *cur_raw = NULL;
+    bool ok = tt_peek_ptr(&head->Blink, &cur_raw);
+    size_t steps = 0, max_steps = ldr_walk_cap_locked();
+    while (ok && cur_raw && cur_raw != head && steps < max_steps) {
+        LIST_ENTRY *e = (LIST_ENTRY *)cur_raw;
+        LDR_DATA_TABLE_ENTRY *le = (LDR_DATA_TABLE_ENTRY *)((uint8_t *)e - offsetof(LDR_DATA_TABLE_ENTRY, InInitializationOrderLinks));
+        void *dll_base = NULL;
+        if (!tt_peek_ptr(&le->DllBase, &dll_base)) break;
+        void *next_raw = NULL;
+        ok = tt_peek_ptr(&e->Blink, &next_raw);
+        steps++;
+        tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : NULL;
+        if (m && m->initialized && !m->unloading && !m->builtin && m != tt_main_module && m->base == (uint8_t *)dll_base) {
+            unsigned gen = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+            m->initialized = false;   /* detached once */
+            tt_shutdown_set_detach_dll(m->name);
+            TT_TRACE("DllMain(%s, PROCESS_DETACH, process exit)\n", m->name);
+            call_tls_callbacks(m, DLL_PROCESS_DETACH);
+            if (tt_module_entry(m)) call_dllmain(m, DLL_PROCESS_DETACH, (void *)1);
+            tt_shutdown_set_detach_dll(nullptr);
+            void *blink_after = NULL;
+            if (__atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE) != gen ||
+                !tt_peek_ptr(&e->Blink, &blink_after) || blink_after != next_raw) {
+                cur_raw = NULL;
+                ok = tt_peek_ptr(&head->Blink, &cur_raw);
+                steps = 0;
+                max_steps = ldr_walk_cap_locked();
+                continue;
+            }
         }
-        if (!found) break;
-        found->initialized = false;   /* detached once */
-        tt_shutdown_set_detach_dll(found->name);
-        TT_TRACE("DllMain(%s, PROCESS_DETACH, process exit)\n", found->name);
-        call_tls_callbacks(found, DLL_PROCESS_DETACH);
-        if (tt_module_entry(found)) call_dllmain(found, DLL_PROCESS_DETACH, (void *)1);
-        tt_shutdown_set_detach_dll(nullptr);
+        cur_raw = next_raw;
     }
     loader_mirror_leave();
 }

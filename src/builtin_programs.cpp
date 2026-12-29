@@ -1068,7 +1068,7 @@ void remove_stale_temps(const char *prefix)
         close(fd);
     };
     for (const char *rel : { "drive_c/windows", "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/system32/wbem", "drive_c/windows/SysWOW64/wbem",
-                             "drive_c/windows/system32/drivers", "drive_c/windows/SysWOW64/drivers", "drive_c/windows/servicing" }) {
+                             "drive_c/windows/system32/drivers", "drive_c/windows/SysWOW64/drivers", "drive_c/windows/servicing", "x86_64-windows" }) {
         std::string dir = prefix_path_str(prefix, rel);
         if (!dir.empty()) clean_dir(dir.c_str());
     }
@@ -1267,7 +1267,7 @@ int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, boo
         images_key(key);
         return key[0] && tt_syscall_stubs_active() && tt_boot_id(boot) ? std::string(key) + " " + boot : std::string();
     }();
-    if (at == std::size(image_dlls) || now_id.empty()) return -1;
+    if (at == std::size(image_dlls) || now_id.empty() || !tt_prefix || !*tt_prefix) return -1;
     char want[LINE] = {}, have[LINE];
     snprintf(want, sizeof want, "%s %s %llx:%llx:%llx:%lld.%09ld:%lld.%09ld\n", lname, now_id.c_str(), (unsigned long long)st.st_dev,
              (unsigned long long)st.st_ino, (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
@@ -1301,10 +1301,37 @@ void tt_builtin_images_install(const char *prefix)
     std::vector<uint8_t> img;
     std::string sys = prefix_path_str(prefix, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");   /* in the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
     if (sys.empty()) return;
+#if TT_64
+    /* Fallback x86_64-windows/ staging when the runtime tree lacks sibling x86_64-windows/ (un-updated installs). */
+    extern std::string tt_runtime_dir();
+    std::string pfx_x64w;
+    {
+        std::string rtd = tt_runtime_dir();
+        struct stat wst;
+        bool has_rt_x64w = !rtd.empty() && !stat((rtd + "/x86_64-windows").c_str(), &wst) && S_ISDIR(wst.st_mode);
+        std::string cand = std::string(prefix) + "/x86_64-windows";
+        if (!has_rt_x64w) {
+            if (safe_prefix_dir(cand.c_str(), nullptr)) pfx_x64w = std::move(cand);
+        } else {
+            /* Clean up stale Titania-owned prefix fallback DLLs after upgrading to a runtime with x86_64-windows/ */
+            for (const char *n : { "ntdll.dll", "kernel32.dll", "kernelbase.dll" }) {
+                std::string stale = cand + "/" + n;
+                struct stat sst;
+                if (!lstat(stale.c_str(), &sst) && S_ISREG(sst.st_mode) && file_is_image(stale.c_str()))
+                    unlink(stale.c_str());
+            }
+        }
+    }
+#endif
     std::string p;
     for (const char *d : image_dlls) {
         p = sys + "/" + image_file(d);
-        all &= tt_builtin_image_file(d, img) && write_image(p.c_str(), img);
+        bool ok_img = tt_builtin_image_file(d, img) && write_image(p.c_str(), img);
+#if TT_64
+        if (ok_img && !pfx_x64w.empty() && (!strcmp(d, "ntdll") || !strcmp(d, "kernel32") || !strcmp(d, "kernelbase")))
+            ok_img = write_image((pfx_x64w + "/" + image_file(d)).c_str(), img);
+#endif
+        all &= ok_img;
         /* Remove stale extensionless dotted Titania images left by earlier prefixes before has_file_ext() */
         if (strchr(d, '.') && !has_file_ext(d)) {
             std::string stale = sys + "/" + d;
