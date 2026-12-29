@@ -406,7 +406,7 @@ struct StdIdentityHandler final : tt::IUnknown {
                 if (!tt::com_outer_slot_ok(out_unk, 1)) return E_FAIL;
                 IdSelfPin pin(this);
                 { tt::AppCall app; out_unk->AddRef(); }
-                if (!tt_poke(out, res)) {
+                if (!tt_probe_poke_copy(out, &res, sizeof res)) {
                     tt_com_safe_release(out_unk);
                     return E_POINTER;
                 }
@@ -652,7 +652,7 @@ struct AggIdHandler final : tt::IUnknown {
                 if (!tt::com_outer_slot_ok(out_unk, 1)) return E_FAIL;
                 IdSelfPin pin(this);
                 { tt::AppCall app; out_unk->AddRef(); }
-                if (!tt_poke(out, res)) {
+                if (!tt_probe_poke_copy(out, &res, sizeof res)) {
                     tt_com_safe_release(out_unk);
                     return E_POINTER;
                 }

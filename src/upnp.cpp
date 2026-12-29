@@ -606,7 +606,7 @@ public:
             job->id = id;
             jobs_[id] = job;
         }
-        if (!tt_poke(plFindData, id)) {
+        if (!tt_probe_poke_copy(plFindData, &id, sizeof id)) {
             AsyncFindJob *drop = nullptr;
             {
                 tt::ScopedLock l(mu_);

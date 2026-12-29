@@ -316,7 +316,7 @@ static bool d2d_bytes_fit_ram(size_t bytes)
 {
     if (bytes < (64u << 20)) return true;
     uint64_t avail = 0;
-    if (FILE *f = fopen("/proc/meminfo", "r")) {
+    if (FILE *f = fopen("/proc/meminfo", "re")) {
         char line[128];
         while (fgets(line, sizeof line, f)) {
             if (!strncmp(line, "MemAvailable:", 13)) {
@@ -605,6 +605,25 @@ Effect::~Effect()
     for (ID2D1Image *i : inputs) if (i) i->Release();
     dev->Release();
 }
+static thread_local std::vector<Effect *> *t_effect_dying;
+static void effect_dying_unwind(void *p)
+{
+    auto *q = static_cast<std::vector<Effect *> *>(p);
+    if (!q) return;
+    if (t_effect_dying == q) t_effect_dying = nullptr;
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo again(q, effect_dying_unwind);
+        t_effect_dying = q;
+        while (!q->empty()) {
+            Effect *e = q->back();
+            q->pop_back();
+            delete e;
+        }
+        t_effect_dying = nullptr;
+        again.end();
+    }
+    delete q;
+}
 ULONG Effect::Release()
 {
     if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(&output);
@@ -612,12 +631,31 @@ ULONG Effect::Release()
     if (r) return r;
     unpublish();
     /* an effect holds its inputs: a long chain is freed here one by one, not one inside the other */
-    static thread_local std::vector<Effect *> *dying;
-    if (dying) { dying->push_back(this); return 0; }
-    std::vector<Effect *> l = { this };
-    dying = &l;
-    while (!l.empty()) { Effect *e = l.back(); l.pop_back(); delete e; }
-    dying = nullptr;
+    if (t_effect_dying) {
+        if (tt::try_vec_grow(*t_effect_dying, t_effect_dying->size() + 1)) {
+            t_effect_dying->push_back(this);
+            return 0;
+        }
+        delete this;
+        return 0;
+    }
+    auto *q = new (std::nothrow) std::vector<Effect *>();
+    if (!q || !tt::try_vec_grow(*q, 1)) {
+        delete q;
+        delete this;
+        return 0;
+    }
+    q->push_back(this);
+    tt::UnwindUndo dying_u(q, effect_dying_unwind);
+    t_effect_dying = q;
+    while (!q->empty()) {
+        Effect *e = q->back();
+        q->pop_back();
+        delete e;
+    }
+    t_effect_dying = nullptr;
+    dying_u.end();
+    delete q;
     return 0;
 }
 HRESULT Effect::QueryInterface(const GUID &iid, void **out)
@@ -829,17 +867,31 @@ void Effect::SetInput(UINT32 i, ID2D1Image *img, BOOL invalidate)
     }
     if (old) old->Release();
 }
+static void release_image_vec_unwind(void *p)
+{
+    auto *v = static_cast<std::vector<ID2D1Image *> *>(p);
+    if (!v) return;
+    if (!tt_unwind_ending) {
+        tt::UnwindUndo again(v, release_image_vec_unwind);
+        while (!v->empty()) {
+            ID2D1Image *img = v->back();
+            v->pop_back();
+            if (img) img->Release();
+        }
+        again.end();
+    }
+    delete v;
+}
 HRESULT Effect::SetInputCount(UINT32 n)
 {
     if (n < desc.min || n > desc.max) return E_INVALIDARG;
     size_t need_in = 0;
     if (!tt::checked_mul((size_t)n, sizeof(ID2D1Image *), &need_in)) return E_OUTOFMEMORY;
-    std::string in_list;
-    if (!try_build_input_names(split(desc.input_names), n, in_list, need_in)) return E_OUTOFMEMORY;
     SelfPin self_pin(static_cast<ID2D1Effect *>(this));
-    std::unique_ptr<ID2D1Image *[]> gone;
-    size_t gone_n = 0;
+    std::vector<ID2D1Image *> *gone = nullptr;
     {
+        std::string in_list;
+        if (!try_build_input_names(split(desc.input_names), n, in_list, need_in)) return E_OUTOFMEMORY;
         FLock l(dev->factory);
         if (frozen) return D2DERR_WRONG_STATE;
         if (n > inputs.capacity()) {
@@ -847,9 +899,16 @@ HRESULT Effect::SetInputCount(UINT32 n)
             inputs.reserve(n);
         }
         if (n < inputs.size()) {
-            gone = tt::try_make_unique<ID2D1Image *[]>(inputs.size() - n);
-            if (!gone) return E_OUTOFMEMORY;
-            for (size_t i = n; i < inputs.size(); i++) if (inputs[i]) gone[gone_n++] = inputs[i];
+            size_t drop = 0;
+            for (size_t i = n; i < inputs.size(); i++) if (inputs[i]) drop++;
+            if (drop) {
+                gone = new (std::nothrow) std::vector<ID2D1Image *>();
+                if (!gone || !tt::try_vec_grow(*gone, drop)) {
+                    delete gone;
+                    return E_OUTOFMEMORY;
+                }
+                for (size_t i = n; i < inputs.size(); i++) if (inputs[i]) gone->push_back(inputs[i]);
+            }
         }
         if (n != inputs.size()) { dirty_all = true; dirty.clear(); }
         inputs.resize(n);
@@ -857,7 +916,16 @@ HRESULT Effect::SetInputCount(UINT32 n)
         e->u[0] = n;
         e->list = std::move(in_list);
     }
-    for (size_t i = 0; i < gone_n; i++) gone[i]->Release();
+    if (gone) {
+        tt::UnwindUndo gone_u(gone, release_image_vec_unwind);
+        while (!gone->empty()) {
+            ID2D1Image *img = gone->back();
+            gone->pop_back();
+            img->Release();
+        }
+        gone_u.end();
+        delete gone;
+    }
     return S_OK;
 }
 void Effect::GetInput(UINT32 i, ID2D1Image **img)
@@ -1463,6 +1531,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1RenderInfo }); }
 };
 
+/* Non-COMDAT vtable probe (routes through out-of-line tt_probe_peek_copy). */
+static inline bool probe_com_vtable(const void *obj)
+{
+    void *vptr = nullptr, *qi_fn = nullptr;
+    return obj && tt_probe_peek_copy(&vptr, obj, sizeof(vptr)) && vptr &&
+           tt_probe_peek_copy(&qi_fn, vptr, sizeof(qi_fn)) && tt_code_callable(qi_fn);
+}
+
 template <class T>
 static bool probe_qi_iface(T *p, size_t min_slots)
 {
@@ -1503,7 +1579,7 @@ public:
         SelfPin self_pin(static_cast<ID2D1DrawInfo *>(this));
         ID2D1ResourceTexture *nt = nullptr;
         if (tex) {
-            if (!safe_com_vtable(tex)) return E_INVALIDARG;
+            if (!probe_com_vtable(tex)) return E_INVALIDARG;
             HRESULT hr = qi_guest_local(tex, IID_ID2D1ResourceTexture, (void **)&nt);
             if (FAILED(hr) || !nt || !probe_qi_iface(nt, 4)) return E_INVALIDARG;
         }
@@ -1556,7 +1632,7 @@ public:
         }
         ID2D1VertexBuffer_ *nb = nullptr;
         if (buf) {
-            if (!safe_com_vtable(buf)) return E_INVALIDARG;
+            if (!probe_com_vtable(buf)) return E_INVALIDARG;
             HRESULT hr = qi_guest_local(buf, IID_ID2D1VertexBuffer_, (void **)&nb);
             if (FAILED(hr) || !nb || !probe_qi_iface(nb, 5)) return E_INVALIDARG;
         }
@@ -1617,7 +1693,7 @@ public:
         SelfPin self_pin(static_cast<ID2D1ComputeInfo *>(this));
         ID2D1ResourceTexture *nt = nullptr;
         if (tex) {
-            if (!safe_com_vtable(tex)) return E_INVALIDARG;
+            if (!probe_com_vtable(tex)) return E_INVALIDARG;
             HRESULT hr = qi_guest_local(tex, IID_ID2D1ResourceTexture, (void **)&nt);
             if (FAILED(hr) || !nt || !probe_qi_iface(nt, 4)) return E_INVALIDARG;
         }
@@ -1667,10 +1743,38 @@ public:
         NodePin(const NodePin &) = delete;
         NodePin &operator=(const NodePin &) = delete;
     };
-    static void drop_nodes(std::vector<NodeRef *> &v, NodeRef *out)
+    struct DeadNodes {
+        std::vector<NodeRef *> v;
+        NodeRef *out = nullptr;
+        static void unwind(void *p)
+        {
+            auto *d = static_cast<DeadNodes *>(p);
+            if (!d) return;
+            if (!tt_unwind_ending) {
+                tt::UnwindUndo again(d, unwind);
+                if (NodeRef *o = d->out) { d->out = nullptr; o->release(); }
+                while (!d->v.empty()) {
+                    NodeRef *n = d->v.back();
+                    d->v.pop_back();
+                    if (n) n->release();
+                }
+                again.end();
+            }
+            delete d;
+        }
+    };
+    static void drop_nodes_boxed(DeadNodes *d)
     {
-        if (out) out->release();
-        for (NodeRef *n : v) if (n) n->release();
+        if (!d) return;
+        tt::UnwindUndo u(d, DeadNodes::unwind);
+        if (NodeRef *o = d->out) { d->out = nullptr; o->release(); }
+        while (!d->v.empty()) {
+            NodeRef *n = d->v.back();
+            d->v.pop_back();
+            if (n) n->release();
+        }
+        u.end();
+        delete d;
     }
     mutable pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     Device *dev_; /* non-owning; cleared by CustomEffect::detach() before Device is released */
@@ -1682,22 +1786,38 @@ public:
     bool passthrough_ = false;
     TransformGraphImpl(Device *d, UINT32 n) : dev_(d), input_count_(n) {}
     ~TransformGraphImpl() { clear_nodes(); pthread_mutex_destroy(&mu_); }
-    void detach()
+    void detach_or_clear(bool clear_dev)
     {
-        std::vector<NodeRef *> dead_nodes;
-        NodeRef *dead_out = nullptr;
-        {
-            tt::ScopedLock l(mu_);
-            dead_nodes = std::move(nodes_);
-            nodes_.clear();
-            dead_out = output_;
-            output_ = nullptr;
-            single_ = false;
-            passthrough_ = false;
-            dev_ = nullptr;
+        auto *dead = new (std::nothrow) DeadNodes();
+        if (dead) {
+            {
+                tt::ScopedLock l(mu_);
+                dead->v = std::move(nodes_);
+                nodes_.clear();
+                dead->out = output_;
+                output_ = nullptr;
+                single_ = false;
+                passthrough_ = false;
+                if (clear_dev) dev_ = nullptr;
+            }
+            drop_nodes_boxed(dead);
+            return;
         }
-        drop_nodes(dead_nodes, dead_out);
+        for (;;) {
+            NodeRef *n = nullptr;
+            {
+                tt::ScopedLock l(mu_);
+                if (clear_dev) dev_ = nullptr;
+                single_ = false;
+                passthrough_ = false;
+                if (output_) { n = output_; output_ = nullptr; }
+                else if (!nodes_.empty()) { n = nodes_.back(); nodes_.pop_back(); }
+                else break;
+            }
+            NodePin pin(n);
+        }
     }
+    void detach() { detach_or_clear(true); }
     void snapshot(bool *pt, UINT32 *pt_idx, NodeRef **out) const
     {
         tt::ScopedLock l(mu_);
@@ -1708,21 +1828,7 @@ public:
             if (output_) output_->addref();
         }
     }
-    void clear_nodes()
-    {
-        std::vector<NodeRef *> dead_nodes;
-        NodeRef *dead_out = nullptr;
-        {
-            tt::ScopedLock l(mu_);
-            dead_nodes = std::move(nodes_);
-            nodes_.clear();
-            dead_out = output_;
-            output_ = nullptr;
-            single_ = false;
-            passthrough_ = false;
-        }
-        drop_nodes(dead_nodes, dead_out);
-    }
+    void clear_nodes() { detach_or_clear(false); }
     static inline void retain_dev(Device *d) { d->AddRef(); }
     HRESULT bind_node_info(ID2D1TransformNode_ *tn, tt::IUnknown **out_info, DrawInfoImpl **out_di = nullptr)
     {
@@ -1791,7 +1897,7 @@ public:
     }
     bool has_node(tt::IUnknown *u, ID2D1TransformNode_ **out_tn = nullptr)
     {
-        if (!safe_com_vtable(u)) return false;
+        if (!probe_com_vtable(u)) return false;
         ID2D1TransformNode_ *tn = nullptr;
         HRESULT hr = qi_guest_local(u, IID_ID2D1TransformNode_, (void **)&tn);
         if (FAILED(hr) || !tn || !probe_qi_iface(tn, 4)) return false;
@@ -1808,7 +1914,7 @@ public:
     UINT32 WINAPI GetInputCount() override { return input_count_; }
     HRESULT WINAPI SetSingleTransformNode(tt::IUnknown *u) override
     {
-        if (!safe_com_vtable(u)) return E_INVALIDARG;
+        if (!probe_com_vtable(u)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<ID2D1TransformGraph_ *>(this));
         ID2D1TransformNode_ *tn = nullptr;
         UINT32 n_in = 0;
@@ -1822,29 +1928,30 @@ public:
         hr = bind_node_info(tn, &info, &di);
         if (FAILED(hr)) return hr;
         AdoptPin info_pin(info);
+        auto *dead = new (std::nothrow) DeadNodes();
+        std::vector<NodeRef *> next_nodes;
+        if (!dead || !tt::try_vec_grow(next_nodes, 1)) { delete dead; return E_OUTOFMEMORY; }
         auto *nr = new (std::nothrow) NodeRef(tn, info, di);
-        if (!nr) return E_OUTOFMEMORY;
+        if (!nr) { delete dead; return E_OUTOFMEMORY; }
         info_pin.detach();
         tn_pin.detach();
-        std::vector<NodeRef *> dead_nodes;
-        NodeRef *dead_out = nullptr;
         {
             tt::ScopedLock l(mu_);
-            dead_nodes = std::move(nodes_);
-            nodes_.clear();
-            dead_out = output_;
+            dead->v = std::move(nodes_);
+            nodes_ = std::move(next_nodes);
+            dead->out = output_;
             nodes_.push_back(nr);
             nr->addref();
             output_ = nr;
             single_ = true;
             passthrough_ = false;
         }
-        drop_nodes(dead_nodes, dead_out);
+        drop_nodes_boxed(dead);
         return S_OK;
     }
     HRESULT WINAPI AddNode(tt::IUnknown *u) override
     {
-        if (!safe_com_vtable(u)) return E_INVALIDARG;
+        if (!probe_com_vtable(u)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<ID2D1TransformGraph_ *>(this));
         {
             tt::ScopedLock l(mu_);
@@ -1885,7 +1992,7 @@ public:
     HRESULT WINAPI RemoveNode(tt::IUnknown *u) override
     {
         if (!u) return E_INVALIDARG;
-        if (!safe_com_vtable(u)) return E_INVALIDARG;
+        if (!probe_com_vtable(u)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<ID2D1TransformGraph_ *>(this));
         ID2D1TransformNode_ *tn = nullptr;
         HRESULT hr = qi_guest_local(u, IID_ID2D1TransformNode_, (void **)&tn);
@@ -1912,7 +2019,7 @@ public:
     }
     HRESULT WINAPI SetOutputNode(tt::IUnknown *u) override
     {
-        if (!safe_com_vtable(u)) return (HRESULT)0x80070490u;
+        if (!probe_com_vtable(u)) return (HRESULT)0x80070490u;
         SelfPin self_pin(static_cast<ID2D1TransformGraph_ *>(this));
         ID2D1TransformNode_ *tn = nullptr;
         HRESULT hr = qi_guest_local(u, IID_ID2D1TransformNode_, (void **)&tn);
@@ -1962,19 +2069,20 @@ public:
     HRESULT WINAPI SetPassthroughGraph(UINT32 idx) override
     {
         if (idx >= input_count_) return E_INVALIDARG;
-        std::vector<NodeRef *> dead_nodes;
-        NodeRef *dead_out = nullptr;
+        SelfPin self_pin(static_cast<ID2D1TransformGraph_ *>(this));
+        auto *dead = new (std::nothrow) DeadNodes();
+        if (!dead) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(mu_);
-            dead_nodes = std::move(nodes_);
+            dead->v = std::move(nodes_);
             nodes_.clear();
-            dead_out = output_;
+            dead->out = output_;
             output_ = nullptr;
             single_ = false;
             passthrough_ = true;
             passthrough_idx_ = idx;
         }
-        drop_nodes(dead_nodes, dead_out);
+        drop_nodes_boxed(dead);
         return S_OK;
     }
 };
@@ -2413,7 +2521,7 @@ public:
             }
         }
         if (impl) { tt::AppCall ac; impl->Release(); }
-        if (graph) { graph->detach(); graph->Release(); }
+        if (graph) detach_and_release_graph(graph);
         if (ectx) ectx->Release();
         inputs.clear();
         dev->Release();
@@ -2490,67 +2598,70 @@ public:
             }
             return E_INVALIDARG;
         }
-        tt::TryBuf vcopy;
-        if (n && !vcopy.append(v, n)) return E_OUTOFMEMORY;
-        bool need_unk = false, need_str = false;
+        bool need_unk = false;
         tt::IUnknown *nu_pre = nullptr;
         {
-            FLock l(dev->factory);
-            Entry *e = find(i);
-            if (!e) return D2DERR_INVALID_PROPERTY;
-            if (e->ro || (type != T_UNKNOWN && type != e->type)) return E_INVALIDARG;
-            if (e->type == T_STRING) {
-                if (n < 2 || (n & 1u)) return E_INVALIDARG;
-                need_str = true;
-            } else {
-                if (n != e->size) return E_INVALIDARG;
-                if (is_iface_prop(e->type)) {
-                    memcpy(&nu_pre, vcopy.data(), sizeof nu_pre);
-                    need_unk = true;
+            tt::TryBuf vcopy;
+            if (n && !vcopy.append(v, n)) return E_OUTOFMEMORY;
+            bool need_str = false;
+            {
+                FLock l(dev->factory);
+                Entry *e = find(i);
+                if (!e) return D2DERR_INVALID_PROPERTY;
+                if (e->ro || (type != T_UNKNOWN && type != e->type)) return E_INVALIDARG;
+                if (e->type == T_STRING) {
+                    if (n < 2 || (n & 1u)) return E_INVALIDARG;
+                    need_str = true;
                 } else {
-                    if (i == P_PRECISION) { UINT32 u; memcpy(&u, vcopy.data(), 4); if (u > 5) return E_INVALIDARG; }
-                    memcpy(e->b, vcopy.data(), n);
-                    if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
-                    return S_OK;
-                }
-            }
-        }
-        if (need_str) {
-            UINT32 chars = n / 2;
-            size_t u16_len = 0;
-            while (u16_len < chars) {
-                WCHAR c = 0;
-                memcpy(&c, vcopy.data() + u16_len * 2, 2);
-                if (!c) break;
-                u16_len++;
-            }
-            std::string utf8;
-            if (u16_len) {
-                tt::TryBuf u8buf;
-                constexpr size_t CHUNK = 256;
-                WCHAR wbuf[CHUNK + 1];
-                char cbuf[(CHUNK + 1) * 3];
-                for (size_t off = 0; off < u16_len; ) {
-                    size_t take = std::min(CHUNK, u16_len - off);
-                    memcpy(wbuf, vcopy.data() + off * 2, take * 2);
-                    if (take == CHUNK && off + take < u16_len && (wbuf[take - 1] & 0xFC00u) == 0xD800u) {
-                        memcpy(wbuf + take, vcopy.data() + (off + take) * 2, 2);
-                        take++;
+                    if (n != e->size) return E_INVALIDARG;
+                    if (is_iface_prop(e->type)) {
+                        memcpy(&nu_pre, vcopy.data(), sizeof nu_pre);
+                        need_unk = true;
+                    } else {
+                        if (i == P_PRECISION) { UINT32 u; memcpy(&u, vcopy.data(), 4); if (u > 5) return E_INVALIDARG; }
+                        memcpy(e->b, vcopy.data(), n);
+                        if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
+                        return S_OK;
                     }
-                    int got = tt_utf16_to_utf8(wbuf, (int)take, cbuf, (int)sizeof cbuf);
-                    if (got > 0 && !u8buf.append(cbuf, (size_t)got)) return E_OUTOFMEMORY;
-                    off += take;
                 }
-                if (!d2d_bytes_fit_ram(u8buf.size()) || !tt_probe_try_resize_str(utf8, u8buf.size()))
-                    return E_OUTOFMEMORY;
-                if (u8buf.size()) memcpy(&utf8[0], u8buf.data(), u8buf.size());
             }
-            FLock l(dev->factory);
-            Entry *e = find(i);
-            if (!e || e->ro || e->type != T_STRING) return E_INVALIDARG;
-            e->str.swap(utf8);
-            if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
-            return S_OK;
+            if (need_str) {
+                UINT32 chars = n / 2;
+                size_t u16_len = 0;
+                while (u16_len < chars) {
+                    WCHAR c = 0;
+                    memcpy(&c, vcopy.data() + u16_len * 2, 2);
+                    if (!c) break;
+                    u16_len++;
+                }
+                std::string utf8;
+                if (u16_len) {
+                    tt::TryBuf u8buf;
+                    constexpr size_t CHUNK = 256;
+                    WCHAR wbuf[CHUNK + 1];
+                    char cbuf[(CHUNK + 1) * 3];
+                    for (size_t off = 0; off < u16_len; ) {
+                        size_t take = std::min(CHUNK, u16_len - off);
+                        memcpy(wbuf, vcopy.data() + off * 2, take * 2);
+                        if (take == CHUNK && off + take < u16_len && (wbuf[take - 1] & 0xFC00u) == 0xD800u) {
+                            memcpy(wbuf + take, vcopy.data() + (off + take) * 2, 2);
+                            take++;
+                        }
+                        int got = tt_utf16_to_utf8(wbuf, (int)take, cbuf, (int)sizeof cbuf);
+                        if (got > 0 && !u8buf.append(cbuf, (size_t)got)) return E_OUTOFMEMORY;
+                        off += take;
+                    }
+                    if (!d2d_bytes_fit_ram(u8buf.size()) || !tt_probe_try_resize_str(utf8, u8buf.size()))
+                        return E_OUTOFMEMORY;
+                    if (u8buf.size()) memcpy(&utf8[0], u8buf.data(), u8buf.size());
+                }
+                FLock l(dev->factory);
+                Entry *e = find(i);
+                if (!e || e->ro || e->type != T_STRING) return E_INVALIDARG;
+                e->str.swap(utf8);
+                if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
+                return S_OK;
+            }
         }
         if (need_unk && nu_pre) {
             if (!tt_probe_com_iface(nu_pre, 3, true)) return E_INVALIDARG;
@@ -2637,50 +2748,77 @@ public:
         if (out && SUCCEEDED(hr)) *out = res;
         return hr;
     }
+    static void detach_and_release_graph(void *p)
+    {
+        if (!p) return;
+        auto *g = static_cast<TransformGraphImpl *>(p);
+        AdoptPin gp(static_cast<ID2D1TransformGraph_ *>(g));
+        g->detach();
+    }
+    static void input_array_unwind(void *p)
+    {
+        auto *g = static_cast<InputArray *>(p);
+        if (!g) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo again(g, input_array_unwind);
+            while (g->n) {
+                std::shared_ptr<ImgRef> item = std::move(g->p[--g->n]);
+                item.reset();
+            }
+            again.end();
+        }
+        delete g;
+    }
     void WINAPI SetInput(UINT32 i, ID2D1Image *img, BOOL invalidate) override
     {
         SelfPin self_pin(static_cast<ID2D1Effect *>(this));
-        std::shared_ptr<ImgRef> nr;
+        auto *box = new (std::nothrow) std::shared_ptr<ImgRef>();
+        if (!box) return;
+        tt::UnwindUndo box_u(box, [](void *p) { delete static_cast<std::shared_ptr<ImgRef> *>(p); });
         if (img) {
-            if (!tt_probe_com_iface(img, 3, true)) return;
-            nr = tt::try_make_shared<ImgRef>(nullptr);
-            if (!nr) return;
+            if (!tt_probe_com_iface(img, 3, true)) { box_u.end(); delete box; return; }
+            *box = tt::try_make_shared<ImgRef>(nullptr);
+            if (!*box) { box_u.end(); delete box; return; }
             { tt::AppCall ac; img->AddRef(); }
-            nr->img = img;
+            (*box)->img = img;
         }
-        std::shared_ptr<ImgRef> old;
         {
             FLock l(dev->factory);
-            if (i >= inputs.size()) return;
-            old = std::move(inputs[i]);
-            inputs[i] = std::move(nr);
-            pending_change |= 2u /* D2D1_CHANGE_TYPE_CONTEXT */;
-            if (invalidate) { dirty_all = true; dirty.clear(); }
+            if (i < inputs.size()) {
+                box->swap(inputs[i]);
+                pending_change |= 2u /* D2D1_CHANGE_TYPE_CONTEXT */;
+                if (invalidate) { dirty_all = true; dirty.clear(); }
+            }
         }
+        std::shared_ptr<ImgRef> drop = std::move(*box);
+        box_u.end();
+        delete box;
     }
     HRESULT WINAPI SetInputCount(UINT32 n) override
     {
         if (n < desc->min_inputs || n > desc->max_inputs) return E_INVALIDARG;
         size_t need_in = 0;
         if (!tt::checked_mul((size_t)n, sizeof(std::shared_ptr<ImgRef>), &need_in)) return E_OUTOFMEMORY;
-        std::string in_list;
-        if (!try_build_input_names(desc->input_names_vec, n, in_list, need_in)) return E_OUTOFMEMORY;
-        InputArray next_in;
-        if (n) {
-            next_in.p = tt::try_make_unique<std::shared_ptr<ImgRef>[]>(n);
-            if (!next_in.p) return E_OUTOFMEMORY;
-            next_in.n = n;
-        }
         SelfPin self_pin(static_cast<ID2D1Effect *>(this));
-        TransformGraphImpl *ng = new (std::nothrow) TransformGraphImpl(dev, n);
-        if (!ng) return E_OUTOFMEMORY;
-        InputArray gone;
+        auto *gone = new (std::nothrow) InputArray();
+        if (!gone) return E_OUTOFMEMORY;
+        TransformGraphImpl *ng = nullptr;
         TransformGraphImpl *old_g = nullptr;
         {
+            std::string in_list;
+            if (!try_build_input_names(desc->input_names_vec, n, in_list, need_in)) { delete gone; return E_OUTOFMEMORY; }
+            InputArray next_in;
+            if (n) {
+                next_in.p = tt::try_make_unique<std::shared_ptr<ImgRef>[]>(n);
+                if (!next_in.p) { delete gone; return E_OUTOFMEMORY; }
+                next_in.n = n;
+            }
+            ng = new (std::nothrow) TransformGraphImpl(dev, n);
+            if (!ng) { delete gone; return E_OUTOFMEMORY; }
             FLock l(dev->factory);
             size_t keep = std::min<size_t>(n, inputs.size());
             for (size_t i = 0; i < keep; i++) next_in[i] = std::move(inputs[i]);
-            gone = std::move(inputs);
+            *gone = std::move(inputs);
             inputs = std::move(next_in);
             if (Entry *e = find(P_INPUTS)) {
                 e->u[0] = n;
@@ -2694,24 +2832,29 @@ public:
             ng->AddRef();
         }
         tt::UnwindUndo ng_undo(ng, [](void *p) { if (p) ((TransformGraphImpl *)p)->Release(); });
-        tt::UnwindUndo old_g_undo(old_g, [](void *p) {
-            if (p) { auto *g = (TransformGraphImpl *)p; g->detach(); g->Release(); }
-        });
-        gone.clear();
+        tt::UnwindUndo old_g_undo(old_g, detach_and_release_graph);
+        tt::UnwindUndo gone_undo(gone, input_array_unwind);
+        while (gone->n) {
+            std::shared_ptr<ImgRef> item = std::move(gone->p[--gone->n]);
+            item.reset();
+        }
+        gone_undo.end();
+        delete gone;
         HRESULT hr = S_OK;
         if (impl) { tt::AppCall ac; hr = impl->SetGraph(ng); }
         ng_undo.end();
         ng->Release();
         old_g_undo.end();
-        if (old_g) { old_g->detach(); old_g->Release(); }
+        detach_and_release_graph(old_g);
         return hr;
     }
     void WINAPI GetInput(UINT32 i, ID2D1Image **img) override
     {
         if (!img || !tt_mem_writable(img, sizeof(*img))) return;
         SelfPin self_pin(static_cast<ID2D1Effect *>(this));
+        ID2D1Image *z = nullptr;
         auto *ref_box = new (std::nothrow) std::shared_ptr<ImgRef>();
-        if (!ref_box) { (void)tt_poke(img, (ID2D1Image *)nullptr); return; }
+        if (!ref_box) { (void)tt_probe_poke_copy(img, &z, sizeof z); return; }
         std::unique_ptr<std::shared_ptr<ImgRef>> ref_own(ref_box);
         tt::UnwindUndo ref_undo(ref_box, [](void *p) { delete static_cast<std::shared_ptr<ImgRef> *>(p); });
         {
@@ -2721,9 +2864,9 @@ public:
         ID2D1Image *res = (*ref_box && (*ref_box)->img) ? (*ref_box)->img : nullptr;
         if (res) {
             { tt::AppCall ac; res->AddRef(); }
-            if (!tt_poke(img, res)) safe_guest_release(res);
+            if (!tt_probe_poke_copy(img, &res, sizeof res)) safe_guest_release(res);
         } else {
-            (void)tt_poke(img, (ID2D1Image *)nullptr);
+            (void)tt_probe_poke_copy(img, &z, sizeof z);
         }
         ref_undo.end();
     }

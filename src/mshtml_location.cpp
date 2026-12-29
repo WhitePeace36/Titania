@@ -10,6 +10,7 @@
 #include "util/com_slots.h"
 #include "util/disp_result.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -1307,7 +1308,8 @@ public:
             mimetypes_->add_ref();
             mt = mimetypes_;
         }
-        if (!tt_poke(p, (void *)mt)) { mt->Release(); return E_POINTER; }
+        void *mt_v = (void *)mt;
+        if (!tt_probe_poke_copy(p, &mt_v, sizeof mt_v)) { mt->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_plugins(void **p) override
@@ -1322,7 +1324,8 @@ public:
             plugins_->add_ref();
             pl = plugins_;
         }
-        if (!tt_poke(p, (void *)pl)) { pl->Release(); return E_POINTER; }
+        void *pl_v = (void *)pl;
+        if (!tt_probe_poke_copy(p, &pl_v, sizeof pl_v)) { pl->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_cookieEnabled(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_TRUE; return S_OK; }
@@ -2829,7 +2832,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             HRESULT hr = schedule_timer_var(&expr, msec, (id == 1183), &tid, (sdp.cArgs >= 3) ? &lang_v : nullptr);
             if (hr >= 0 && res) {
                 VARIANT v{}; tt_VariantInit(&v); v.vt = VT_I4; v.lVal = tid;
-                if (!tt_poke_copy(res, &v, sizeof(v))) {
+                if (!tt_probe_poke_copy(res, &v, sizeof(v))) {
                     tt_mshtml_window_clear_timer(tid);
                     return E_POINTER;
                 }
@@ -2899,7 +2902,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (be) tt_SysFreeString(be);
             if (id == 1197 && hr >= 0 && res) {
                 VARIANT v{}; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = ok_vb;
-                if (!tt_poke_copy(res, &v, sizeof(v))) return E_POINTER;
+                if (!tt_probe_poke_copy(res, &v, sizeof(v))) return E_POINTER;
             }
             return hr;
         }
@@ -2913,7 +2916,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             HRESULT hr = win7_.getComputedStyle(elt, nullptr, &st);
             if (hr >= 0 && st && res) {
                 VARIANT v{}; tt_VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = static_cast<IDispatch *>(st);
-                if (!tt_poke_copy(res, &v, sizeof(v))) {
+                if (!tt_probe_poke_copy(res, &v, sizeof(v))) {
                     static_cast<tt::IUnknown *>(st)->Release();
                     return E_POINTER;
                 }
@@ -2976,7 +2979,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                     VARIANT v{}; tt_VariantInit(&v);
                     if (ext) { v.vt = VT_DISPATCH; v.pdispVal = ext; }
                     else v.vt = VT_NULL;
-                    if (!tt_poke_copy(res, &v, sizeof(v))) {
+                    if (!tt_probe_poke_copy(res, &v, sizeof(v))) {
                         if (ext) tt::com_release_safe(ext);
                         return E_POINTER;
                     }
@@ -4247,10 +4250,10 @@ public:
         if (hr == E_NOINTERFACE) {
             ext_u.end();
             IDispatch *z = nullptr;
-            return tt_poke_copy(p, &z, sizeof(z)) ? S_OK : E_POINTER;
+            return tt_probe_poke_copy(p, &z, sizeof(z)) ? S_OK : E_POINTER;
         }
         if (hr >= 0) {
-            if (!tt_poke_copy(p, &ext, sizeof(ext))) {
+            if (!tt_probe_poke_copy(p, &ext, sizeof(ext))) {
                 ext_u.end();
                 if (ext) tt::com_release_safe(ext);
                 return E_POINTER;

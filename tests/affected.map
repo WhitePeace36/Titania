@@ -20556,3 +20556,8 @@ src/ordinals_win26100.cpp             ^test_h32_comdat_misc_1440\b
 src/kernel32_more.cpp                 ^test_h32_comdat_misc_1440\b
 src/kernel32_vm.cpp                   ^test_h32_comdat_misc_1440\b
 tests/test_h32_comdat_misc_1440.c     ^test_h32_comdat_misc_1440\b
+# test_h31_d2d1_p0_1440: Bug Hunt 31/32 D2D1 P0 Effect::Release dying unwind + H31-GFX-04 + NLS WoW64 TEB64 + COMDAT
+src/d2d1_effect.cpp                   ^test_h31_d2d1_p0_1440\b
+src/d2d1_target.cpp                   ^test_h31_d2d1_p0_1440\b
+src/nls.cpp                           ^test_h31_d2d1_p0_1440\b
+tests/test_h31_d2d1_p0_1440.c         ^test_h31_d2d1_p0_1440\b

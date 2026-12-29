@@ -23,6 +23,7 @@
 #include "util/tls_pointer.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/wow64_mirror.h"
 #include <initializer_list>
 #include <unordered_map>
 #define U_SHOW_CPLUSPLUS_API 0
@@ -2127,8 +2128,15 @@ static WINAPI BOOL tt_SetThreadLocale(DWORD lcid)
     }
     thread_lcid = (lcid == 0x400 || lcid == 0x800 || lcid == 0) ? 0 : lcid;
     thread_acp_cache = 0;
-    if (__builtin_expect(tt_thread_has_teb_ms(), 1))
-        *(ULONG *)(tt_teb() + (TT_64 ? 0x108 : 0xC4)) = thread_lcid ? thread_lcid : nls_user_fast()->lcid;
+    if (__builtin_expect(tt_thread_has_teb_ms(), 1)) {
+        ULONG eff = thread_lcid ? thread_lcid : nls_user_fast()->lcid;
+        uint8_t *teb = tt_teb();
+        *(ULONG *)(teb + (TT_64 ? 0x108 : 0xC4)) = eff;
+#if !TT_64
+        if (uint8_t *teb64 = tt_teb64_of(teb))
+            *(ULONG *)(teb64 + TEB64_CurrentLocale) = eff;
+#endif
+    }
     return TRUE;
 }
 /* the ANSI code page of a locale's A-function strings: its own, the process's for the system locale, a Unicode-only
@@ -2380,6 +2388,7 @@ static WINAPI int tt_CompareStringW(DWORD lcid, DWORD flags, const WCHAR *a, int
     return l ? tt_nls_compare(l, flags, a, la, b, lb) : 0;
 }
 /* an A function's string in code page cp (the locale's, see locale_acp) */
+namespace {
 struct wide_tmp {
     WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = nullptr; int n = 0; bool oom = false;
     bool set(const char *s, int len, unsigned cp, bool include_nul = false) {
@@ -2401,6 +2410,7 @@ struct wide_tmp {
         return n >= 0;
     }
 };
+}
 static WINAPI int tt_CompareStringA(DWORD lcid, DWORD flags, const char *a, int la, const char *b, int lb)
 {
     if ((flags & SORT_DIGITSASNUMBERS) || !validate_compare(flags)) {

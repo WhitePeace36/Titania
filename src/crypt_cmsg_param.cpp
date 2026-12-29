@@ -1,6 +1,7 @@
 /* crypt_cmsg_param.cpp: CryptMsgGetParam, CryptMsgControl, signers, lengths, CTLs and the exports (split from crypt_cmsg.cpp) */
 #include "crypt_cmsg_internal.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/read_once.h"
 #include <memory>
 
@@ -191,7 +192,7 @@ struct FallibleBytes {
         if (!src || !len || !tt_mem_readable(src, len)) return false;
         p = (BYTE *)malloc(len);
         if (!p) return false;
-        if (!tt_peek_copy(p, src, len)) { free(p); p = nullptr; return false; }
+        if (!tt_probe_peek_copy(p, src, len)) { free(p); p = nullptr; return false; }
         n = len;
         return true;
     }
@@ -529,7 +530,7 @@ struct OwnedSpki {
     bool load(const SPKI *raw)
     {
         SPKI tmp{};
-        if (!raw || !tt_peek_copy(&tmp, raw, sizeof tmp)) return false;
+        if (!raw || !tt_probe_peek_copy(&tmp, raw, sizeof tmp)) return false;
         if (tmp.Algorithm.pszObjId && !peek_cstr(tmp.Algorithm.pszObjId, 256, oid)) return false;
         if (tmp.Algorithm.Parameters.cbData && !par.copy_guest(tmp.Algorithm.Parameters.pbData, tmp.Algorithm.Parameters.cbData))
             return false;
@@ -546,19 +547,19 @@ struct OwnedSpki {
         if (type == 1) return load((const SPKI *)pv);
         if (type == 2) {
             CERT_CONTEXT cc{}; CERT_INFO ci{};
-            if (!tt_peek_copy(&cc, pv, sizeof cc) || !cc.pCertInfo || !tt_peek_copy(&ci, cc.pCertInfo, sizeof ci)) return false;
+            if (!tt_probe_peek_copy(&cc, pv, sizeof cc) || !cc.pCertInfo || !tt_probe_peek_copy(&ci, cc.pCertInfo, sizeof ci)) return false;
             return load(&ci.SubjectPublicKeyInfo);
         }
         if (type == 3) {
             CHAIN_CONTEXT_ ch{}; SIMPLE_CHAIN_ *sc_p = nullptr; SIMPLE_CHAIN_ sc{};
             CHAIN_ELEMENT_ *el_p = nullptr; CHAIN_ELEMENT_ el{}; CERT_CONTEXT cc{}; CERT_INFO ci{};
-            if (!tt_peek_copy(&ch, pv, sizeof ch) || !ch.cChain || !ch.rgpChain ||
-                !tt_peek_copy(&sc_p, ch.rgpChain, sizeof sc_p) || !sc_p ||
-                !tt_peek_copy(&sc, sc_p, sizeof sc) || !sc.cElement || !sc.rgpElement ||
-                !tt_peek_copy(&el_p, sc.rgpElement, sizeof el_p) || !el_p ||
-                !tt_peek_copy(&el, el_p, sizeof el) || !el.pCertContext ||
-                !tt_peek_copy(&cc, el.pCertContext, sizeof cc) || !cc.pCertInfo ||
-                !tt_peek_copy(&ci, cc.pCertInfo, sizeof ci)) return false;
+            if (!tt_probe_peek_copy(&ch, pv, sizeof ch) || !ch.cChain || !ch.rgpChain ||
+                !tt_probe_peek_copy(&sc_p, ch.rgpChain, sizeof sc_p) || !sc_p ||
+                !tt_probe_peek_copy(&sc, sc_p, sizeof sc) || !sc.cElement || !sc.rgpElement ||
+                !tt_probe_peek_copy(&el_p, sc.rgpElement, sizeof el_p) || !el_p ||
+                !tt_probe_peek_copy(&el, el_p, sizeof el) || !el.pCertContext ||
+                !tt_probe_peek_copy(&cc, el.pCertContext, sizeof cc) || !cc.pCertInfo ||
+                !tt_probe_peek_copy(&ci, cc.pCertInfo, sizeof ci)) return false;
             return load(&ci.SubjectPublicKeyInfo);
         }
         return false;
@@ -573,7 +574,7 @@ struct OwnedCertInfo {
     bool load(const void *raw)
     {
         CERT_INFO cis{};
-        if (!raw || !tt_peek_copy(&cis, raw, sizeof cis)) return false;
+        if (!raw || !tt_probe_peek_copy(&cis, raw, sizeof cis)) return false;
         if (cis.Issuer.cbData && !issuer.copy_guest(cis.Issuer.pbData, cis.Issuer.cbData))
             has_issuer = false;
         if (cis.SerialNumber.cbData && !serial.copy_guest(cis.SerialNumber.pbData, cis.SerialNumber.cbData))
@@ -584,7 +585,7 @@ struct OwnedCertInfo {
                 tt_mem_readable(cis.rgExtension, ext_bytes)) {
                 for (DWORD e = 0; e < cis.cExtension; e++) {
                     EXT ext{};
-                    if (!tt_peek_copy(&ext, &cis.rgExtension[e], sizeof ext)) break;
+                    if (!tt_probe_peek_copy(&ext, &cis.rgExtension[e], sizeof ext)) break;
                     std::string eoid;
                     if (!peek_cstr(ext.pszObjId, 64, eoid) || eoid != "2.5.29.14") continue;
                     FallibleBytes val;

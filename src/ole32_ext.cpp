@@ -770,6 +770,12 @@ public:
     }
 };
 
+template <typename T>
+static inline bool probe_poke_val(T *dst, T val)
+{
+    return tt_probe_poke_copy(dst, &val, sizeof(val));
+}
+
 /* ================================================================== ObjrefMoniker */
 
 class ObjrefMoniker final : public IMoniker {
@@ -974,14 +980,14 @@ public:
             IMoniker *res = nullptr;
             HRESULT hr = tt_moniker_anti_create(n - 1, (void **)&res);
             if (hr < 0) return hr;
-            if (!tt_poke(out, res)) { if (res) tt::com_release_safe(res); return E_POINTER; }
+            if (!probe_poke_val(out, res)) { if (res) tt::com_release_safe(res); return E_POINTER; }
             return hr;
         }
         if (only_not_generic) return (HRESULT)0x800401E2; /* MK_E_NEEDGENERIC */
         IMoniker *res = nullptr;
         HRESULT hr = api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(this, right, &res);
         if (hr < 0) return hr;
-        if (!tt_poke(out, res)) { if (res) tt::com_release_safe(res); return E_POINTER; }
+        if (!probe_poke_val(out, res)) { if (res) tt::com_release_safe(res); return E_POINTER; }
         return hr;
     }
     HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { return enum_atomic_moniker(out, E_POINTER); }
@@ -1099,7 +1105,7 @@ public:
         ComSelfPin pin(this);
         if (IsEqual(other) == S_OK) {
             AddRef();
-            if (!tt_poke(out, static_cast<IMoniker *>(this))) { Release(); return E_POINTER; }
+            if (!probe_poke_val(out, static_cast<IMoniker *>(this))) { Release(); return E_POINTER; }
             return MK_S_US_;
         }
         return MK_E_NOPREFIX_;
@@ -1159,7 +1165,7 @@ public:
         std::string disp = "objref:" + b64_encode((const uint8_t *)raw.data(), raw.size()) + ":";
         WCHAR *res = co_dup_utf8(disp.c_str());
         if (!res) return E_OUTOFMEMORY;
-        if (!tt_poke(out, res)) {
+        if (!probe_poke_val(out, res)) {
             co_free(res);
             return E_POINTER;
         }
@@ -2198,7 +2204,7 @@ public:
             rb_u.end();
             run_box->release();
         }
-        if (conn && !tt_poke(conn, new_conn)) return E_POINTER;
+        if (conn && !probe_poke_val(conn, new_conn)) return E_POINTER;
         return vhr;
     }
     HRESULT WINAPI Uncache(DWORD conn) override
@@ -2648,12 +2654,12 @@ public:
             if (sink && view_sink_) { b = view_sink_; b->add_ref(); }
         }
         tt::UnwindUndo b_u(b, [](void *p) { if (p) static_cast<UnkBox *>(p)->release(); });
-        if (aspects && !tt_poke(aspects, a)) { b_u.end(); if (b) b->release(); return E_POINTER; }
-        if (advf && !tt_poke(advf, f)) { b_u.end(); if (b) b->release(); return E_POINTER; }
+        if (aspects && !probe_poke_val(aspects, a)) { b_u.end(); if (b) b->release(); return E_POINTER; }
+        if (advf && !probe_poke_val(advf, f)) { b_u.end(); if (b) b->release(); return E_POINTER; }
         if (sink) {
             if (b) {
                 { tt::AppCall app; b->ptr->AddRef(); }
-                if (!tt_poke(sink, b->ptr)) {
+                if (!probe_poke_val(sink, b->ptr)) {
                     tt::com_release_safe(b->ptr);
                     b_u.end();
                     b->release();
@@ -2661,7 +2667,7 @@ public:
                 }
                 b_u.end();
                 b->release();
-            } else if (!tt_poke(sink, (tt::IUnknown *)nullptr)) {
+            } else if (!probe_poke_val(sink, (tt::IUnknown *)nullptr)) {
                 return E_POINTER;
             }
         }
@@ -3484,7 +3490,7 @@ public:
         if (b) {
             tt::UnwindUndo b_u(b, [](void *p) { static_cast<UnkBox *>(p)->release(); });
             { tt::AppCall app; b->ptr->AddRef(); }
-            if (!tt_poke(out, b->ptr)) {
+            if (!probe_poke_val(out, b->ptr)) {
                 tt::com_release_safe(b->ptr);
                 b_u.end();
                 b->release();
@@ -3492,7 +3498,7 @@ public:
             }
             b_u.end();
             b->release();
-        } else if (!tt_poke(out, (tt::IUnknown *)nullptr)) {
+        } else if (!probe_poke_val(out, (tt::IUnknown *)nullptr)) {
             return E_POINTER;
         }
         return S_OK;

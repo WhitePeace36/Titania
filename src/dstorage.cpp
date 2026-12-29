@@ -414,6 +414,10 @@ static inline void *com_vslot(const void *obj, size_t idx)
     return fn;
 }
 
+/* Non-COMDAT wrappers so tt_peek_table relocs stay in .text rather than COMDAT class methods. */
+[[gnu::noinline, gnu::noipa]] static bool ds_probe_read(const void *p, size_t n) { return tt_probe_read(p, n); }
+[[gnu::noinline, gnu::noipa]] static bool ds_probe_write(void *p, size_t n) { return tt_probe_write(p, n); }
+
 static inline void safe_guest_addref(tt::IUnknown *p)
 {
     if (!p || !tt_probe_com_iface(p, 3, true)) return;
@@ -973,9 +977,9 @@ public:
     {
         if (!tt_probe_write_obj(compressedDataSize)) return E_POINTER;
         *compressedDataSize = 0;
-        if (uncompressedDataSize > 0 && !tt_probe_read(uncompressedData, uncompressedDataSize))
+        if (uncompressedDataSize > 0 && !ds_probe_read(uncompressedData, uncompressedDataSize))
             return E_POINTER;
-        if (!tt_probe_write(compressedBuffer, compressedBufferSize))
+        if (!ds_probe_write(compressedBuffer, compressedBufferSize))
             return E_POINTER;
 
         size_t out_sz = 0;
@@ -994,9 +998,9 @@ public:
     {
         if (uncompressedDataSize && !tt_probe_write_obj(uncompressedDataSize)) return E_POINTER;
         if (uncompressedDataSize) *uncompressedDataSize = 0;
-        if (!compressedData || (compressedDataSize > 0 && !tt_probe_read(compressedData, compressedDataSize)))
+        if (!compressedData || (compressedDataSize > 0 && !ds_probe_read(compressedData, compressedDataSize)))
             return E_POINTER;
-        if (uncompressedBufferSize > 0 && !tt_probe_write(uncompressedBuffer, uncompressedBufferSize))
+        if (uncompressedBufferSize > 0 && !ds_probe_write(uncompressedBuffer, uncompressedBufferSize))
             return E_POINTER;
         if (compressedDataSize < 8u)
             return E_DS_DECOMPRESSION_ERROR;
@@ -1143,7 +1147,7 @@ public:
         DSTORAGE_CUSTOM_DECOMPRESSION_RESULT chunk[64];
         for (UINT32 off = 0; off < numResults; ) {
             UINT32 take = std::min<UINT32>(numResults - off, (UINT32)(sizeof(chunk) / sizeof(chunk[0])));
-            if (!tt_peek_copy(chunk, results + off, (size_t)take * sizeof(*results))) return E_POINTER;
+            if (!tt_probe_peek_copy(chunk, results + off, (size_t)take * sizeof(*results))) return E_POINTER;
             off += take;
             bool any_inflight = false;
             {
@@ -1753,7 +1757,7 @@ class DsQueue final : public IDStorageQueue2 {
         UINT8 dst_type = (UINT8)((c.req.Options.Types >> 1) & 0x7Fu);
         if (dst_type == DS_DST_MEMORY) {
             if (size == 0) return S_OK;
-            if (!tt_probe_write(c.req.Destination.Memory.Buffer, size)) return E_DS_ACCESS_VIOLATION;
+            if (!ds_probe_write(c.req.Destination.Memory.Buffer, size)) return E_DS_ACCESS_VIOLATION;
             memcpy(c.req.Destination.Memory.Buffer, data, size);
             return S_OK;
         }
@@ -1802,7 +1806,7 @@ class DsQueue final : public IDStorageQueue2 {
         if (src_type == DS_SOURCE_MEMORY) {
             src_sz = c.req.Source.Memory.Size;
             if (src_sz > 0) {
-                if (!tt_probe_read(c.req.Source.Memory.Source, src_sz)) return E_DS_ACCESS_VIOLATION;
+                if (!ds_probe_read(c.req.Source.Memory.Source, src_sz)) return E_DS_ACCESS_VIOLATION;
                 if (!src_owner.alloc(src_sz)) return E_OUTOFMEMORY;
                 memcpy(src_owner.ptr, c.req.Source.Memory.Source, src_sz);
                 src_ptr = src_owner.ptr;
@@ -1821,7 +1825,7 @@ class DsQueue final : public IDStorageQueue2 {
             if (!tt_gdeflate::parse_header(src_ptr, src_sz, nt, ts, lts, parsed_u) || parsed_u != usize)
                 return E_DS_DECOMPRESSION_ERROR;
             if (dst_type == DS_DST_MEMORY) {
-                if (usize > 0 && !tt_probe_write(c.req.Destination.Memory.Buffer, usize))
+                if (usize > 0 && !ds_probe_write(c.req.Destination.Memory.Buffer, usize))
                     return E_DS_ACCESS_VIOLATION;
                 size_t got = 0;
                 if (!tt_gdeflate::decompress(src_ptr, src_sz,
@@ -1840,7 +1844,7 @@ class DsQueue final : public IDStorageQueue2 {
 
         if (fmt >= DS_COMP_CUSTOM_0 && custom_q_) {
             if (dst_type == DS_DST_MEMORY) {
-                if (usize > 0 && !tt_probe_write(c.req.Destination.Memory.Buffer, usize))
+                if (usize > 0 && !ds_probe_write(c.req.Destination.Memory.Buffer, usize))
                     return E_DS_ACCESS_VIOLATION;
                 return custom_q_->submit_and_wait(fmt, std::move(src_owner), src_ptr, src_sz,
                                                   nullptr, c.req.Destination.Memory.Buffer, usize, &abort_flag_);
@@ -1924,7 +1928,7 @@ class DsQueue final : public IDStorageQueue2 {
 
                         uint8_t *target = nullptr;
                         if (dst_type == DS_DST_MEMORY && fmt == DS_COMP_NONE) {
-                            if (rsize > 0 && !tt_probe_write(c.req.Destination.Memory.Buffer, rsize)) {
+                            if (rsize > 0 && !ds_probe_write(c.req.Destination.Memory.Buffer, rsize)) {
                                 prep_hr[k] = E_DS_ACCESS_VIOLATION;
                                 continue;
                             }

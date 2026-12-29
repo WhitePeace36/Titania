@@ -245,6 +245,19 @@ static const GdiUserFns &gdi_user()
 
 struct TextRenderer;
 static void scratch_release(struct ContextObj *c);
+/* Non-COMDAT vtable/poke helpers (route through out-of-line tt_probe_peek_copy/tt_probe_poke_copy). */
+static inline bool probe_com_vtable(const void *obj)
+{
+    void *vptr = nullptr, *qi_fn = nullptr;
+    return obj && tt_probe_peek_copy(&vptr, obj, sizeof(vptr)) && vptr &&
+           tt_probe_peek_copy(&qi_fn, vptr, sizeof(qi_fn)) && tt_code_callable(qi_fn);
+}
+template <typename T>
+static inline bool probe_poke_val(T *dst, T val)
+{
+    return tt_probe_poke_copy(dst, &val, sizeof(val));
+}
+
 struct RT {
     tt::IUnknown *self = nullptr;   /* the object that owns this core */
     Factory *factory = nullptr;
@@ -1024,11 +1037,11 @@ struct RT {
         float pen = 0;
         for (UINT32 base = 0; base < n; base += CHUNK) {
             UINT32 cn = std::min(CHUNK, n - base);
-            if (!tt_peek_copy(gbuf, run->glyphIndices + base, (size_t)cn * sizeof(UINT16))) {
+            if (!tt_probe_peek_copy(gbuf, run->glyphIndices + base, (size_t)cn * sizeof(UINT16))) {
                 flush(); set_error(E_INVALIDARG); return true;
             }
             if (run->glyphAdvances) {
-                if (!tt_peek_copy(abuf, run->glyphAdvances + base, (size_t)cn * sizeof(float))) {
+                if (!tt_probe_peek_copy(abuf, run->glyphAdvances + base, (size_t)cn * sizeof(float))) {
                     flush(); set_error(E_INVALIDARG); return true;
                 }
             } else {
@@ -1042,7 +1055,7 @@ struct RT {
                 if (!rebind()) return true;
                 for (UINT32 j = 0; j < cn; j++) abuf[j] = gm[j].aw * em / fm.upem;
             }
-            if (run->glyphOffsets && !tt_peek_copy(obuf, run->glyphOffsets + base, (size_t)cn * sizeof(obuf[0]))) {
+            if (run->glyphOffsets && !tt_probe_peek_copy(obuf, run->glyphOffsets + base, (size_t)cn * sizeof(obuf[0]))) {
                 flush(); set_error(E_INVALIDARG); return true;
             }
             for (UINT32 j = 0; j < cn; j++) {
@@ -1095,7 +1108,7 @@ struct RT {
         if (!can_draw()) return;
         if (!run) return;
         DWRITE_GLYPH_RUN gr;
-        if (!tt_peek_copy(&gr, run, sizeof gr)) { set_error(E_INVALIDARG); return; }
+        if (!tt_probe_peek_copy(&gr, run, sizeof gr)) { set_error(E_INVALIDARG); return; }
         if (!gr.fontFace || !gr.glyphCount) return;
         if (!gr.glyphIndices || !tt_probe_com_slots(gr.fontFace, { 8, 10, 14 }, true)) { set_error(E_INVALIDARG); return; }
         size_t idx_bytes = 0, adv_bytes = 0, off_bytes = 0;
@@ -1820,12 +1833,12 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
         const DWRITE_GLYPH_RUN *rp = nullptr;
         const DWRITE_GLYPH_RUN_DESCRIPTION *dp = nullptr;
         if (run) {
-            if (!tt_peek_copy(&rv, run, sizeof rv)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&rv, run, sizeof rv)) return E_INVALIDARG;
             if (rv.fontFace && !tt_probe_com_slots(rv.fontFace, { 8, 10, 14 }, true)) return E_INVALIDARG;
             rp = &rv;
         }
         if (desc) {
-            if (!tt_peek_copy(&dv, desc, sizeof dv)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&dv, desc, sizeof dv)) return E_INVALIDARG;
             dp = &dv;
         }
         ID2D1Brush *b;
@@ -1838,7 +1851,7 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
     {
         if (u) {
             DWRITE_UNDERLINE uv;
-            if (!tt_peek_copy(&uv, u, sizeof uv)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&uv, u, sizeof uv)) return E_INVALIDARG;
             ID2D1Brush *b;
             auto pin = brush_of(effect, &b);
             FLock l(rt->factory);
@@ -1850,7 +1863,7 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
     {
         if (s) {
             DWRITE_STRIKETHROUGH sv;
-            if (!tt_peek_copy(&sv, s, sizeof sv)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&sv, s, sizeof sv)) return E_INVALIDARG;
             ID2D1Brush *b;
             auto pin = brush_of(effect, &b);
             FLock l(rt->factory);
@@ -1896,11 +1909,11 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
     {
         DWRITE_GLYPH_RUN rv;
         DWRITE_GLYPH_RUN_DESCRIPTION dv;
-        if (!run || !tt_peek_copy(&rv, run, sizeof rv)) return E_INVALIDARG;
+        if (!run || !tt_probe_peek_copy(&rv, run, sizeof rv)) return E_INVALIDARG;
         if (rv.fontFace && !tt_probe_com_slots(rv.fontFace, { 8, 10, 14 }, true)) return E_INVALIDARG;
         const DWRITE_GLYPH_RUN_DESCRIPTION *dp = nullptr;
         if (desc) {
-            if (!tt_peek_copy(&dv, desc, sizeof dv)) return E_INVALIDARG;
+            if (!tt_probe_peek_copy(&dv, desc, sizeof dv)) return E_INVALIDARG;
             dp = &dv;
         }
         ID2D1Brush *b;
@@ -1911,7 +1924,7 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
     {
         if (!u) return S_OK;
         DWRITE_UNDERLINE uv;
-        if (!tt_peek_copy(&uv, u, sizeof uv)) return E_INVALIDARG;
+        if (!tt_probe_peek_copy(&uv, u, sizeof uv)) return E_INVALIDARG;
         ID2D1Brush *b;
         auto pin = brush_of(effect, &b);
         return turned(angle, FALSE, x, y, [&] { rt->fill_rect({ x, y + uv.offset, x + uv.width, y + uv.offset + uv.thickness }, b); return S_OK; });
@@ -1920,7 +1933,7 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
     {
         if (!s) return S_OK;
         DWRITE_STRIKETHROUGH sv;
-        if (!tt_peek_copy(&sv, s, sizeof sv)) return E_INVALIDARG;
+        if (!tt_probe_peek_copy(&sv, s, sizeof sv)) return E_INVALIDARG;
         ID2D1Brush *b;
         auto pin = brush_of(effect, &b);
         return turned(angle, FALSE, x, y, [&] { rt->fill_rect({ x, y + sv.offset, x + sv.width, y + sv.offset + sv.thickness }, b); return S_OK; });
@@ -2245,7 +2258,7 @@ template <class I> struct RTFront : I {
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         GUID g = *piid;
-        if (!safe_com_vtable(data)) return E_INVALIDARG;
+        if (!probe_com_vtable(data)) return E_INVALIDARG;
         D2D1_BITMAP_PROPERTIES p = {};
         if (props) {
             if (!tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
@@ -2292,7 +2305,7 @@ template <class I> struct RTFront : I {
             safe_guest_rel(tex);
             bm_undo.end();
             if (FAILED(hr)) return hr;
-            if (!tt_poke(out, static_cast<ID2D1Bitmap *>(bm))) {
+            if (!probe_poke_val(out, static_cast<ID2D1Bitmap *>(bm))) {
                 bm->Release();
                 return E_POINTER;
             }
@@ -2336,7 +2349,7 @@ template <class I> struct RTFront : I {
             if (FAILED(hr)) { lock_undo.end(); safe_guest_rel(lock); return hr; }
             bm->shared_lock = lock;
             lock_undo.end();
-            if (!tt_poke(out, static_cast<ID2D1Bitmap *>(bm))) {
+            if (!probe_poke_val(out, static_cast<ID2D1Bitmap *>(bm))) {
                 bm->Release();
                 return E_POINTER;
             }
@@ -2705,7 +2718,7 @@ template <class I> struct RTFront : I {
         DWRITE_GLYPH_RUN rv;
         const DWRITE_GLYPH_RUN *rp = nullptr;
         if (run) {
-            if (!tt_peek_copy(&rv, run, sizeof rv)) { RTL; r->set_error(E_INVALIDARG); return; }
+            if (!tt_probe_peek_copy(&rv, run, sizeof rv)) { RTL; r->set_error(E_INVALIDARG); return; }
             if (rv.fontFace && !tt_probe_com_slots(rv.fontFace, { 8, 10, 14 }, true)) { RTL; r->set_error(E_INVALIDARG); return; }
             rp = &rv;
         }
@@ -2762,7 +2775,7 @@ template <class I> struct RTFront : I {
                 if (!addref_ok) raw = nullptr;
             }
         }
-        if (!tt_poke(p, raw) && addref_ok) {
+        if (!probe_poke_val(p, raw) && addref_ok) {
             FUnlock u(r->factory);
             tt::com_release_safe(raw);
         }
@@ -2933,7 +2946,7 @@ template <class I> struct DCFront : RTFront<I> {
         D2D1_BITMAP_PROPERTIES1 pv = {};
         const D2D1_BITMAP_PROPERTIES1 *pp = nullptr;
         if (!this->probe_opt(props, pv, pp)) return E_INVALIDARG;
-        if (!safe_com_vtable(surface)) return E_INVALIDARG;
+        if (!probe_com_vtable(surface)) return E_INVALIDARG;
         if (pp && pp->pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
         if (pp && (!std::isfinite(pp->dpiX) || !std::isfinite(pp->dpiY))) return E_INVALIDARG;
         ComPin pin(r->self);
@@ -2980,7 +2993,7 @@ template <class I> struct DCFront : RTFront<I> {
         bm_undo.end();
         hr = bitmap_color(hr, pp, &bm_out);
         if (FAILED(hr)) return hr;
-        if (!tt_poke(out, bm_out)) {
+        if (!probe_poke_val(out, bm_out)) {
             if (bm_out) bm_out->Release();
             return E_POINTER;
         }
@@ -3085,7 +3098,7 @@ template <class I> struct DCFront : RTFront<I> {
             { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
             D2D1_RECT_F res{};
             HRESULT hr = custom_effect_bounds(EffectHost(r->dev, dx, dy, px), img, &res);
-            if (SUCCEEDED(hr) && !tt_poke_copy(out, &res, sizeof res)) hr = E_INVALIDARG;
+            if (SUCCEEDED(hr) && !tt_probe_poke_copy(out, &res, sizeof res)) hr = E_INVALIDARG;
             return hr;
         }
         D2D1_RECT_F res{};
@@ -3111,7 +3124,7 @@ template <class I> struct DCFront : RTFront<I> {
                 }
             } else hr = not_image(img, r->factory);
         }
-        if (SUCCEEDED(hr) && !tt_poke_copy(out, &res, sizeof res)) hr = E_INVALIDARG;
+        if (SUCCEEDED(hr) && !tt_probe_poke_copy(out, &res, sizeof res)) hr = E_INVALIDARG;
         return hr;
     }
     HRESULT WINAPI GetImageWorldBounds(ID2D1Image *img, D2D1_RECT_F *out) override
@@ -3125,7 +3138,7 @@ template <class I> struct DCFront : RTFront<I> {
             Mat xf;
             { RTL; xf = r->xf; }
             D2D1_RECT_F wb = bounds_of(xf, l);
-            return tt_poke_copy(out, &wb, sizeof wb) ? S_OK : E_INVALIDARG;
+            return tt_probe_poke_copy(out, &wb, sizeof wb) ? S_OK : E_INVALIDARG;
         }
         tt::CallRefs refs;
         CommandList *cl = nullptr;
@@ -3147,13 +3160,13 @@ template <class I> struct DCFront : RTFront<I> {
                 if (ef) for (float *v : { &res.left, &res.top, &res.right, &res.bottom }) *v = std::clamp(*v, -2147483648.f, 2147483648.f);
             }
         }
-        if (SUCCEEDED(hr) && !tt_poke_copy(out, &res, sizeof res)) hr = E_INVALIDARG;
+        if (SUCCEEDED(hr) && !tt_probe_poke_copy(out, &res, sizeof res)) hr = E_INVALIDARG;
         return hr;
     }
     HRESULT WINAPI GetGlyphRunWorldBounds(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, UINT32, D2D1_RECT_F *out) override
     {
         DWRITE_GLYPH_RUN gr;
-        if (!run || !out || !tt_peek_copy(&gr, run, sizeof gr) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        if (!run || !out || !tt_probe_peek_copy(&gr, run, sizeof gr) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         if (!gr.fontFace || !tt_probe_com_slots(gr.fontFace, { 14 }, true)) return E_INVALIDARG;
         ComPin pin(r->self);
         PathSink *ps = path_sink_create();
@@ -3173,7 +3186,7 @@ template <class I> struct DCFront : RTFront<I> {
             D2D1_RECT_F b;
             poly_bounds(polys, &b);
             if (polys.empty()) b = { origin.x, origin.y, origin.x, origin.y };
-            if (!tt_poke_copy(out, &b, sizeof b)) hr = E_INVALIDARG;
+            if (!tt_probe_poke_copy(out, &b, sizeof b)) hr = E_INVALIDARG;
         }
         ps_undo.end();
         path_sink_release(ps);
@@ -3246,12 +3259,12 @@ template <class I> struct DCFront : RTFront<I> {
         const DWRITE_GLYPH_RUN *rp = nullptr;
         const DWRITE_GLYPH_RUN_DESCRIPTION *dp = nullptr;
         if (run) {
-            if (!tt_peek_copy(&rv, run, sizeof rv)) { RTL; r->set_error(E_INVALIDARG); return; }
+            if (!tt_probe_peek_copy(&rv, run, sizeof rv)) { RTL; r->set_error(E_INVALIDARG); return; }
             if (rv.fontFace && !tt_probe_com_slots(rv.fontFace, { 8, 10, 14 }, true)) { RTL; r->set_error(E_INVALIDARG); return; }
             rp = &rv;
         }
         if (desc) {
-            if (!tt_peek_copy(&dv, desc, sizeof dv)) { RTL; r->set_error(E_INVALIDARG); return; }
+            if (!tt_probe_peek_copy(&dv, desc, sizeof dv)) { RTL; r->set_error(E_INVALIDARG); return; }
             dp = &dv;
         }
         tt::CallRefs self_ref;
@@ -3664,7 +3677,7 @@ template <class I> struct DCFront : RTFront<I> {
             return E_INVALIDARG;
         static const D2D1_RECT_F all = { -INFINITY, -INFINITY, INFINITY, INFINITY };   /* documented: NULL is the whole output */
         D2D1_RECT_F rv = all;
-        if (rect && !tt_peek_copy(&rv, rect, sizeof(*rect))) return E_INVALIDARG;
+        if (rect && !tt_probe_peek_copy(&rv, rect, sizeof(*rect))) return E_INVALIDARG;
         tt::guest_array<EffectInput, 8> in_copy(n);
         tt::guest_array<D2D1_RECT_F, 8> out_copy(n);
         if (n) {
@@ -4004,7 +4017,7 @@ template <class I> struct DCFront : RTFront<I> {
         (void)measuring; (void)snap;
         ComPin pin(r->self);
         DWRITE_GLYPH_RUN rv;
-        if (!run || !tt_peek_copy(&rv, run, sizeof rv) || !rv.fontFace) { not_ours(); return; }
+        if (!run || !tt_probe_peek_copy(&rv, run, sizeof rv) || !rv.fontFace) { not_ours(); return; }
         if (!rv.glyphCount) return;
         size_t ib = 0, ab = 0, ob = 0;
         if (!rv.glyphIndices || !tt::checked_mul((size_t)rv.glyphCount, sizeof(UINT16), &ib) || !tt_mem_readable(rv.glyphIndices, ib)) { not_ours(); return; }
@@ -4041,7 +4054,7 @@ template <class I> struct DCFront : RTFront<I> {
         HRESULT hr = svg_glyph_style_check(svg_style, r->factory);
         if (FAILED(hr)) { RTL; r->set_error(hr); return; }
         DWRITE_GLYPH_RUN rv;
-        if (!run || !tt_peek_copy(&rv, run, sizeof rv) || !rv.fontFace) { not_ours(); return; }
+        if (!run || !tt_probe_peek_copy(&rv, run, sizeof rv) || !rv.fontFace) { not_ours(); return; }
         if (!rv.glyphCount) return;
         size_t ib = 0, ab = 0, ob = 0;
         if (!rv.glyphIndices || !tt::checked_mul((size_t)rv.glyphCount, sizeof(UINT16), &ib) || !tt_mem_readable(rv.glyphIndices, ib)) { not_ours(); return; }
@@ -4079,7 +4092,7 @@ template <class I> struct DCFront : RTFront<I> {
         *out = nullptr;
         if (!glyph_xf || !tt_mem_writable(glyph_xf, sizeof(*glyph_xf)) || !face || !(em > 0.0f)) return E_INVALIDARG;
         D2D1_MATRIX_3X2_F wm = IDENTITY;
-        if (world && !tt_peek_copy(&wm, world, sizeof wm)) return E_INVALIDARG;
+        if (world && !tt_probe_peek_copy(&wm, world, sizeof wm)) return E_INVALIDARG;
         constexpr UINT32 BMP_FORMATS = 0x08u | 0x10u | 0x20u | 0x80u; /* PNG|JPEG|TIFF|PREMULTIPLIED_B8G8R8A8 */
         if (!format || (format & ~BMP_FORMATS) || (format & (format - 1u))) return E_INVALIDARG;
         ComPin pin(r->self);
@@ -4158,7 +4171,7 @@ template <class I> struct DCFront : RTFront<I> {
         if (FAILED(shr)) return shr;
         if (!glyph_xf || !tt_mem_writable(glyph_xf, sizeof(*glyph_xf)) || !face || !(em > 0.0f)) return E_INVALIDARG;
         D2D1_MATRIX_3X2_F wm = IDENTITY;
-        if (world && !tt_peek_copy(&wm, world, sizeof wm)) return E_INVALIDARG;
+        if (world && !tt_probe_peek_copy(&wm, world, sizeof wm)) return E_INVALIDARG;
         ComPin pin(r->self);
         GlyphImageData_ gdata; void *ctx = nullptr; tt::IUnknown *ff4 = nullptr;
         HRESULT hr = query_glyph_image_data(face, glyph, (UINT32)fmaxf(1.0f, roundf(em)), 0x04u /* SVG */, &gdata, &ctx, &ff4);
@@ -4612,7 +4625,7 @@ struct HwndRTObj final : Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
     HRESULT WINAPI Resize(const D2D1_SIZE_U *size) override
     {
         D2D1_SIZE_U sz;
-        if (!size || !tt_peek_copy(&sz, size, sizeof sz)) return E_INVALIDARG;
+        if (!size || !tt_probe_peek_copy(&sz, size, sizeof sz)) return E_INVALIDARG;
         D2D1_SIZE_U px = { std::max(sz.width, 1u), std::max(sz.height, 1u) };
         if (px.width > MAX_BITMAP || px.height > MAX_BITMAP) return D2DERR_EXCEEDS_MAX_BITMAP_SIZE;
         tt::CallRefs self_ref;
