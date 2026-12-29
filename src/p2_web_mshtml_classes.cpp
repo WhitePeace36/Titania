@@ -2150,11 +2150,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 if (hr == S_FALSE) break;
             }
             refs.undo(sc);
-            std::u16string html = tt_mshtml::tt_mshtml_decode_html(
-                raw->size() ? std::string((const char *)raw->data(), raw->size()) : std::string());
-            refs.undo(raw);
-            o_->ensure_about_blank_moniker();
-            o_->ingest_html(html, false);
+            {
+                std::u16string html = tt_mshtml::tt_mshtml_decode_html(
+                    raw->size() ? std::string((const char *)raw->data(), raw->size()) : std::string());
+                refs.undo(raw);
+                o_->ensure_about_blank_moniker();
+                o_->ingest_html(html, false);
+            }
             tt::ScopedLock lk2(o_->mu_);
             o_->url_loaded_ = true;
             o_->ready_state_ = u"loading";
@@ -2252,25 +2254,29 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     }
                 }
             }
+            struct LoadState {
+                std::shared_ptr<ttcom::IMoniker> next;
+                std::u16string new_url;
+                std::string rendered_utf8;
+            };
+            tt::Box<LoadState> st;
+            if (!st) return E_OUTOFMEMORY;
             WCHAR *disp = nullptr;
-            std::u16string new_url;
             HRESULT ghr;
             { tt::AppCall app; ghr = pimkName->GetDisplayName(pibc, nullptr, &disp); }
             if (ok_hr(ghr) && disp) {
-                read_wstr(disp, new_url);
+                read_wstr(disp, st->new_url);
                 tt_CoTaskMemFree(disp);
             }
-            auto next = make_com_ref(pimkName, true);
-            std::shared_ptr<ttcom::IMoniker> old;
-            std::string rendered_utf8;
+            st->next = make_com_ref(pimkName, true);
             bool loaded_xmlview = false;
-            if (o_->is_xmlview_ && !new_url.empty()) {
+            if (o_->is_xmlview_ && !st->new_url.empty()) {
                 std::vector<uint8_t> xml_bytes;
-                if (load_res_url_bytes(new_url, xml_bytes)) {
+                if (load_res_url_bytes(st->new_url, xml_bytes)) {
                     std::string xml_str(reinterpret_cast<const char *>(xml_bytes.data()), xml_bytes.size());
                     std::string href;
                     if (extract_xml_stylesheet_href(xml_str, href)) {
-                        std::u16string xsl_url = new_url;
+                        std::u16string xsl_url = st->new_url;
                         for (char16_t &c : xsl_url) if (c == u'\\') c = u'/';
                         size_t sl = xsl_url.rfind(u'/');
                         if (sl != std::u16string::npos) {
@@ -2278,25 +2284,25 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                             std::vector<uint8_t> xsl_bytes;
                             if (load_res_url_bytes(xsl_url, xsl_bytes)) {
                                 std::string xsl_str(reinterpret_cast<const char *>(xsl_bytes.data()), xsl_bytes.size());
-                                if (tt_msxml_xslt_transform(xml_str, xsl_str, &rendered_utf8)) {
-                                    rendered_utf8 = normalize_html_tbody(rendered_utf8);
+                                if (tt_msxml_xslt_transform(xml_str, xsl_str, &st->rendered_utf8)) {
+                                    st->rendered_utf8 = normalize_html_tbody(st->rendered_utf8);
                                     loaded_xmlview = true;
                                 }
                             }
                         }
                     }
-                    if (!loaded_xmlview) { rendered_utf8 = xml_str; loaded_xmlview = true; }
+                    if (!loaded_xmlview) { st->rendered_utf8 = xml_str; loaded_xmlview = true; }
                 }
-            } else if (!o_->is_xmlview_ && new_url.size() >= 6 &&
-                       tt_u16_ascii_ieq(new_url.substr(0, 6), "res://")) {
+            } else if (!o_->is_xmlview_ && st->new_url.size() >= 6 &&
+                       tt_u16_ascii_ieq(st->new_url.substr(0, 6), "res://")) {
                 std::vector<uint8_t> res_bytes;
-                if (load_res_url_bytes(new_url, res_bytes) && !res_bytes.empty()) {
-                    rendered_utf8.assign(reinterpret_cast<const char *>(res_bytes.data()), res_bytes.size());
+                if (load_res_url_bytes(st->new_url, res_bytes) && !res_bytes.empty()) {
+                    st->rendered_utf8.assign(reinterpret_cast<const char *>(res_bytes.data()), res_bytes.size());
                     loaded_xmlview = true;
                 }
-            } else if (!o_->is_xmlview_ && new_url.size() >= 7 &&
-                       (tt_u16_ascii_ieq(new_url.substr(0, 7), "http://") ||
-                        tt_u16_ascii_ieq(new_url.substr(0, 8), "https://"))) {
+            } else if (!o_->is_xmlview_ && st->new_url.size() >= 7 &&
+                       (tt_u16_ascii_ieq(st->new_url.substr(0, 7), "http://") ||
+                        tt_u16_ascii_ieq(st->new_url.substr(0, 8), "https://"))) {
                 typedef HRESULT (WINAPI *get_sess_fn)(DWORD, IInternetSession_m **, DWORD);
                 typedef HRESULT (WINAPI *create_uri_fn)(const WCHAR *, DWORD, DWORD_PTR, IUri_m **);
                 static void *gs_slot_, *cu_slot_;
@@ -2307,10 +2313,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 if (get_sess && create_uri &&
                     ok_hr(get_sess(0, &sess, 0)) && sess) {
                     tt::UnwindUndo sess_u(sess, [](void *x) { tt::com_release_safe(static_cast<IInternetSession_m *>(x)); });
-                    if (ok_hr(create_uri(reinterpret_cast<const WCHAR *>(new_url.c_str()), 0, 0, &uri)) && uri) {
+                    if (ok_hr(create_uri(reinterpret_cast<const WCHAR *>(st->new_url.c_str()), 0, 0, &uri)) && uri) {
                         tt::UnwindUndo uri_u(uri, [](void *x) { tt::com_release_safe(static_cast<IUri_m *>(x)); });
                         tt::CallRefs url_refs;
-                        WCHAR *g_new_url = stage_guest_wstr_m(url_refs, new_url);
+                        WCHAR *g_new_url = stage_guest_wstr_m(url_refs, st->new_url);
                         IInternetProtocol_m *proto = nullptr;
                         HRESULT bhr = E_FAIL;
                         if (g_new_url) { tt::AppCall app; bhr = sess->CreateBinding(pibc, g_new_url, nullptr, nullptr, &proto, 0); }
@@ -2357,7 +2363,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                     sink->detach_proto();
                                     tt::ScopedLock lk2(sink->mu_);
                                     if (sink->body_.size()) {
-                                        rendered_utf8.assign(sink->body_.data(), sink->body_.size());
+                                        st->rendered_utf8.assign(sink->body_.data(), sink->body_.size());
                                         sink->body_ = tt::TryBuf{};
                                         loaded_xmlview = true;
                                     }
@@ -2382,20 +2388,23 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     tt::com_release_safe(sess);
                 }
             }
+            std::shared_ptr<ttcom::IMoniker> old;
             tt::ScopedLock lk2(o_->mu_);
             old = std::move(o_->cur_moniker_);
-            o_->cur_moniker_ = std::move(next);
-            if (!new_url.empty()) {
-                o_->url_ = new_url;
+            o_->cur_moniker_ = std::move(st->next);
+            if (!st->new_url.empty()) {
+                o_->url_ = std::move(st->new_url);
                 o_->url_loaded_ = true;
-                auto parsed = tt_mshtml::tt_mshtml_parse_url(new_url);
+                auto parsed = tt_mshtml::tt_mshtml_parse_url(o_->url_);
                 o_->domain_ = parsed.hostname;
             }
             o_->ready_state_ = u"loading";
             o_->dirty_ = false;
             lk2.unlock();
+            old.reset();
             if (loaded_xmlview) {
-                o_->ingest_html(utf8_to_u16(reinterpret_cast<const uint8_t *>(rendered_utf8.data()), rendered_utf8.size()), false);
+                o_->ingest_html(utf8_to_u16(reinterpret_cast<const uint8_t *>(st->rendered_utf8.data()), st->rendered_utf8.size()), false);
+                std::string().swap(st->rendered_utf8);
                 tt::ScopedLock lk3(o_->mu_);
                 o_->ready_state_ = u"loading";
                 lk3.unlock();
@@ -2869,6 +2878,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (text.empty()) return S_OK;
             tt::IUnknown *tn = nullptr;
             HRESULT hr = tt_mshtml::tt_mshtml_dom_create_text(o_->dom_tree_, text, reinterpret_cast<void **>(&tn));
+            std::u16string().swap(text);
             if (err_hr(hr) || !tn) return err_hr(hr) ? hr : E_OUTOFMEMORY;
             tt::CallRefs refs;
             refs.hold(tn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -3509,14 +3519,15 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             bool hist_upd = o_->nav_hist_update_;
             bool is_ext = o_->nav_external_;
             bool is_ref = o_->nav_refresh_;
-            std::u16string cur_url = o_->url_;
+            auto *cur_url_box = is_ext ? new (std::nothrow) std::u16string(o_->url_) : nullptr;
             o_->nav_is_js_ = false;
             o_->nav_hist_update_ = false;
             o_->nav_external_ = false;
             o_->nav_refresh_ = false;
             bool edit = tt_u16_ascii_ieq(o_->design_mode_, "On");
             lk2.unlock();
-            if (is_ext) {
+            if (cur_url_box) refs.hold(cur_url_box, [](void *x) { delete static_cast<std::u16string *>(x); });
+            if (is_ext && cur_url_box) {
                 IServiceProvider_m *sp = nullptr;
                 if (ok_hr(host_get_client_site(IID_IServiceProvider_m, reinterpret_cast<void **>(&sp))) && sp) {
                     refs.hold(sp, com_rel_m);
@@ -3538,7 +3549,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         VARIANT vuri{}, vflags{};
                         tt_VariantInit(&vuri);
                         vuri.vt = VT_BSTR;
-                        vuri.bstrVal = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(cur_url.c_str()), (UINT)cur_url.size());
+                        vuri.bstrVal = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(cur_url_box->c_str()), (UINT)cur_url_box->size());
+                        refs.undo(cur_url_box);
+                        cur_url_box = nullptr;
                         if (vuri.bstrVal) refs.hold(vuri.bstrVal, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
                         tt_VariantInit(&vflags);
                         vflags.vt = VT_I4;
@@ -3819,6 +3832,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         std::u16string t = tt_mshtml::tt_mshtml_dom_get_title(o_->dom_tree_);
                         VARIANT tv{}; tt_VariantInit(&tv);
                         BSTR tb = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(t.c_str()), (UINT)t.size());
+                        std::u16string().swap(t);
                         if (tb) refs.hold(tb, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
                         tv.vt = VT_BSTR; tv.bstrVal = tb;
                         { tt::AppCall app; ct->Exec(nullptr, 28 /* OLECMDID_SETTITLE */, 2 /* OLECMDEXECOPT_DONTPROMPTUSER */, &tv, nullptr); }
@@ -4080,6 +4094,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         tt::UnwindUndo uri_u(uri, com_rel_m);
                         tt::CallRefs url_refs;
                         WCHAR *g_full_url = stage_guest_wstr_m(url_refs, full_url);
+                        std::u16string().swap(full_url);
                         IInternetProtocol_m *proto = nullptr;
                         HRESULT bhr = E_FAIL;
                         if (g_full_url) { tt::AppCall app; bhr = sess->CreateBinding(nullptr, g_full_url, nullptr, nullptr, &proto, 0); }
@@ -7010,7 +7025,16 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             for (char &ch : hl) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
             tt::ScopedLock lk3(g_http_proto_mu);
             if (g_http_seen_hosts.find(hl) == g_http_seen_hosts.end()) {
-                if (g_http_seen_hosts.size() < 4096) g_http_seen_hosts.insert(hl);
+                size_t need = sizeof(std::string) + 32u;
+                size_t next_sz = 0;
+                bool ok_probe = tt::checked_add(g_http_seen_hosts.size(), (size_t)1, &next_sz);
+                if (ok_probe && next_sz >= g_http_seen_hosts.bucket_count()) {
+                    size_t rb = 0;
+                    ok_probe = tt::checked_mul(std::max<size_t>(16u, g_http_seen_hosts.bucket_count()), 3u * sizeof(void *), &rb) &&
+                               tt::checked_add(need, rb, &need);
+                }
+                if (ok_probe && tt::try_alloc_probe(need))
+                    g_http_seen_hosts.insert(std::move(hl));
                 first_host = true;
             }
             lk3.unlock();
@@ -7482,11 +7506,23 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         if (pOIProtSink && !probe_com_obj(pOIProtSink, 7)) return E_INVALIDARG;
         SelfPinM<ProtocolObj> self_pin(this);
         tt::CallRefs refs;
-        std::u16string expected = std::u16string(proto_scheme_name(kind_)) + u":";
-        if (!starts_with_ci(url, expected.c_str())) return INET_E_INVALID_URL_m;
+        {
+            std::u16string expected = std::u16string(proto_scheme_name(kind_)) + u":";
+            if (!starts_with_ci(url, expected.c_str())) return INET_E_INVALID_URL_m;
+        }
+
+        struct HttpStartState {
+            std::u16string host, path, ua, addl_hdrs;
+        };
+        auto *hs = new (std::nothrow) HttpStartState();
+        if (!hs) return E_OUTOFMEMORY;
+        refs.hold(hs, [](void *x) { delete static_cast<HttpStartState *>(x); });
+        std::u16string &host = hs->host;
+        std::u16string &path = hs->path;
+        std::u16string &ua = hs->ua;
+        std::u16string &addl_hdrs = hs->addl_hdrs;
 
         bool is_https = false;
-        std::u16string host, path;
         WORD port = 80;
         if (!parse_http_url(url, &is_https, &host, &port, &path)) return INET_E_INVALID_URL_m;
 
@@ -7567,7 +7603,6 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             { tt::AppCall ac; pOIProtSink->ReportProgress(BINDSTATUS_DIRECTBIND_m, nullptr); }
 
         /* Fetch User-Agent once per process (matches Windows urlmon caching) */
-        std::u16string ua;
         {
             bool need_ua = false;
             tt::ScopedLock lk2(g_http_proto_mu);
@@ -7604,7 +7639,6 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
 
         /* Query IHttpNegotiate / IHttpNegotiate2 via sink's IServiceProvider */
         std::shared_ptr<IHttpNegotiate_m> *neg_h = nullptr;
-        std::u16string addl_hdrs;
         if (pOIProtSink) {
             IServiceProvider_m *sp = nullptr;
             HRESULT qhr = E_NOINTERFACE;

@@ -28,6 +28,9 @@
 #include "lnk.h"
 #include "util/dib.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
+#include "util/open_eintr.h"
+#include "util/pe_view.h"
 #include "util/runtime_exe.h"
 #include "util/endian.h"
 #include "util/fnv1a.h"
@@ -89,12 +92,21 @@ bool read_file(const std::string &p, std::string &out)
     }
     return true;
 }
-/* write via a unique O_EXCL|O_NOFOLLOW temporary file and rename; unchanged content is left alone */
+/* write via a unique O_EXCL|O_NOFOLLOW temporary file, fsync, rename, and parent-dir sync; unchanged content is left alone */
 bool write_file(const std::string &p, const std::string &data, mode_t mode = 0644)
 {
     std::string old;
     if (read_file(p, old) && old == data) return true;
-    return tt_write_file_atomic(p.c_str(), data.data(), data.size(), static_cast<unsigned>(mode), false);
+    if (!tt_write_file_atomic(p.c_str(), data.data(), data.size(), static_cast<unsigned>(mode), true))
+        return false;
+    size_t sl = p.rfind('/');
+    std::string dir = (sl == std::string::npos) ? "." : (sl == 0 ? "/" : p.substr(0, sl));
+    int dfd = tt_open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        (void)tt_fd_sync(dfd, false);
+        close(dfd);
+    }
+    return true;
 }
 uint64_t fnv1a(const std::string &s)
 {
@@ -234,52 +246,41 @@ inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
 struct PE {
     int fd = -1;
     uint64_t fsize = 0;
-    struct Sect { uint32_t va, vs, raw, rs; };
-    std::vector<Sect> sects;
+    std::unique_ptr<uint8_t[]> sec_raw;
+    uint16_t nsec = 0;
     uint32_t rsrc_rva = 0;
     bool ok = false;
     PE(int f, uint64_t size) : fd(f), fsize(size)
     {
-        uint8_t dos[0x40];
-        if (size < 0x40 || !tt_pread_all(fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') return;
-        uint32_t pe = rd32(dos + 0x3C);
-        uint8_t coff[24];
-        if (pe > size - 24 || !tt_pread_all(fd, coff, sizeof coff, pe) || memcmp(coff, "PE\0\0", 4)) return;
-        unsigned nsect = rd16(coff + 6);
-        uint16_t optsz = rd16(coff + 20);
-        uint64_t opt = (uint64_t)pe + 24;
-        if (optsz < 2 || optsz > size - opt || nsect > 256) return;
-        std::vector<uint8_t> optb(optsz);
-        if (!tt_pread_all(fd, optb.data(), optsz, opt)) return;
-        uint16_t magic = rd16(optb.data());
-        size_t dd_off = magic == 0x20B ? 112 : 96;
-        if (optsz < dd_off + 3 * 8) return;
-        rsrc_rva = rd32(optb.data() + dd_off + 2 * 8);
-        uint64_t sect_off = opt + optsz;
-        if ((uint64_t)nsect * 40 > size - sect_off) return;
-        if (nsect) {
-            std::vector<uint8_t> sb((size_t)nsect * 40);
-            if (!tt_pread_all(fd, sb.data(), sb.size(), sect_off)) return;
-            sects.reserve(nsect);
-            for (unsigned i = 0; i < nsect; i++) {
-                const uint8_t *s = sb.data() + (size_t)i * 40;
-                sects.push_back({ rd32(s + 12), rd32(s + 8), rd32(s + 20), rd32(s + 16) });
-            }
-        }
-        ok = rsrc_rva != 0;
+        uint32_t pe = 0;
+        uint16_t optsz = 0;
+        if (!tt_pe_read_dir_at(size,
+                [this](uint64_t o, void *dst, size_t n) { return tt_pread_all(fd, dst, n, o); },
+                2u /* IMAGE_DIRECTORY_ENTRY_RESOURCE */, &rsrc_rva, nullptr, &pe, &nsec, &optsz) ||
+            !rsrc_rva)
+            return;
+        uint64_t sect_off = (uint64_t)pe + 24u + (uint64_t)optsz;
+        uint64_t sec_bytes = (uint64_t)nsec * 40u;
+        if (!nsec || sect_off > size || sec_bytes > size - sect_off) return;
+        sec_raw.reset(new (std::nothrow) uint8_t[(size_t)sec_bytes]);
+        if (!sec_raw || !tt_pread_all(fd, sec_raw.get(), (size_t)sec_bytes, sect_off)) return;
+        ok = true;
     }
     /* file offset of an RVA range, or UINT64_MAX */
     uint64_t off(uint32_t rva, uint32_t len) const
     {
-        for (const auto &s : sects) {
-            uint32_t span = s.vs > s.rs ? s.vs : s.rs;
-            if (rva >= s.va && rva - s.va < span) {
-                uint64_t o = (uint64_t)s.raw + (uint64_t)(rva - s.va);
-                if (o <= fsize && len <= fsize - o && (uint64_t)(rva - s.va) + (uint64_t)len <= s.rs) return o;
+        uint64_t o = 0;
+        if (!tt_pe_rva_to_off_raw_sections(sec_raw.get(), nsec, fsize, rva, &o)) return UINT64_MAX;
+        if (len > 1u) {
+            uint32_t last_rva = 0;
+            uint64_t o_end = 0;
+            if (!tt::checked_add(rva, len - 1u, &last_rva) ||
+                !tt_pe_rva_to_off_raw_sections(sec_raw.get(), nsec, fsize, last_rva, &o_end) ||
+                o_end < o || o_end - o != (uint64_t)(len - 1u))
                 return UINT64_MAX;
-            }
         }
-        return UINT64_MAX;
+        if (len > fsize - o) return UINT64_MAX;
+        return o;
     }
     /* entries of a resource directory: (id or -1 for names, offset of the child within .rsrc, is_dir) */
     struct Ent { int64_t id; uint32_t child; bool dir; };
@@ -292,13 +293,14 @@ struct PE {
         uint8_t hdr[16];
         if (o == UINT64_MAX || !tt_pread_all(fd, hdr, sizeof hdr, o)) return r;
         unsigned cnt = rd16(hdr + 12) + rd16(hdr + 14);
+        if (!cnt) return r;
         if (!tt::checked_add(hdr_rva, 16u, &ent_rva)) return r;
         uint64_t e = off(ent_rva, cnt * 8);
         if (e == UINT64_MAX) return r;
         size_t ebytes = (size_t)cnt * 8;
-        if (cnt && (!tt::try_alloc_probe(ebytes) || !tt::try_vec_grow(r, cnt))) return r;
+        if (!tt::try_alloc_probe(ebytes) || !tt::try_vec_grow(r, cnt)) return r;
         std::vector<uint8_t> eb(ebytes);
-        if (cnt && !tt_pread_all(fd, eb.data(), eb.size(), e)) return r;
+        if (!tt_pread_all(fd, eb.data(), eb.size(), e)) return r;
         for (unsigned i = 0; i < cnt; i++) {
             uint32_t name = rd32(eb.data() + (size_t)i * 8), data = rd32(eb.data() + (size_t)i * 8 + 4);
             r.push_back({ (name & 0x80000000u) ? -1 : (int64_t)(name & 0xFFFF), data & 0x7FFFFFFFu, (data & 0x80000000u) != 0 });

@@ -11,6 +11,7 @@
 #include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -411,14 +412,6 @@ bool read_file_raw(const char *path, tt::TryBuf &out)
     return out.size() > 128;
 }
 
-bool write_file_raw(const char *path, const std::vector<BYTE> &data)
-{
-    FILE *f = fopen(path, "wbe");
-    if (!f) return false;
-    bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
-    return !fclose(f) && ok;
-}
-
 void ensure_color_dir_exists(std::string &out_dir, bool create = true)
 {
     char *c_root = tt_win_to_unix("C:\\");
@@ -600,33 +593,29 @@ char *srgb_path(bool create_dirs = true)
     std::string p = dir + "/" SRGB_NAME;
     struct stat st;
     bool need_write = (stat(p.c_str(), &st) != 0);
-    bool upgrade_v4 = false;
     if (!need_write && S_ISREG(st.st_mode) && st.st_size >= 12) {
         int fd = tt_open_regular_ro(p.c_str());
         if (fd >= 0) {
             BYTE hdr[12] = {};
-            if (tt_read_all_fd(fd, hdr, sizeof hdr) && memcmp(hdr + 4, "lcms", 4) == 0 && hdr[8] >= 4) {
+            if (tt_read_all_fd(fd, hdr, sizeof hdr) && memcmp(hdr + 4, "lcms", 4) == 0 && hdr[8] >= 4)
                 need_write = true;
-                upgrade_v4 = true;
-            }
             close(fd);
         }
     }
     if (need_write) {
         /* Synthesize standard ICC v2.1 sRGB profile rather than copying variable host v4 profiles */
         std::vector<BYTE> d = build_srgb_icc_profile();
-        /* atomic stage so concurrent prefix starts never read a half-written profile */
-        static uint64_t seq;
-        char tmp_name[64];
-        snprintf(tmp_name, sizeof tmp_name, ".srgb-%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
-        std::string tmp = dir + "/" + tmp_name;
-        bool ok = write_file_raw(tmp.c_str(), d);
+        /* atomic stage + fsync + rename + parent-dir sync so crashes or concurrent starts never leave a partial profile */
+        bool ok = tt_write_file_atomic(p.c_str(), d.data(), d.size(), 0644, true);
         if (ok) {
-            if (upgrade_v4) ok = !rename(tmp.c_str(), p.c_str());
-            else if (link(tmp.c_str(), p.c_str()) && errno != EEXIST) ok = !rename(tmp.c_str(), p.c_str());
+            int dfd = tt_open_eintr(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dfd >= 0) {
+                (void)tt_fd_sync(dfd, false);
+                close(dfd);
+            }
+        } else if (stat(p.c_str(), &st)) {
+            return nullptr;
         }
-        unlink(tmp.c_str());
-        if (!ok && stat(p.c_str(), &st)) return nullptr;
     }
     return strdup(p.c_str());
 }

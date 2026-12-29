@@ -21071,3 +21071,7 @@ src/ntdll_ktm_syscalls.cpp            ^test_p3_sec24_rep2_u32m_1440\b
 src/util/sd_tail.h                    ^test_p3_sec24_rep2_u32m_1440\b
 src/shlwapi.cpp                       ^test_p3_sec24_rep2_u32m_1440\b
 tests/test_p3_sec24_rep2_u32m_1440.c  ^test_p3_sec24_rep2_u32m_1440\b
+src/p2_web_mshtml_classes.cpp         ^test_h33_p1_mshtml_sc_icm_1440\b
+src/shortcuts.cpp                     ^test_h33_p1_mshtml_sc_icm_1440\b
+src/mscms.cpp                         ^test_h33_p1_mshtml_sc_icm_1440\b
+tests/test_h33_p1_mshtml_sc_icm_1440.c ^test_h33_p1_mshtml_sc_icm_1440\b
