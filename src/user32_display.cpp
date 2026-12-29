@@ -357,13 +357,28 @@ static bool read_disp_dev_a(LPCSTR dev, std::u16string &out)
 #define DM_DISPLAYORIENTATION_ 0x00000080u
 #define EDS_ROTATEDMODE_ 0x00000004u
 
+static bool aspect_near(int w1, int h1, int w2, int h2)
+{
+    int64_t a = (int64_t)w1 * h2, b = (int64_t)w2 * h1;
+    int64_t diff = a > b ? a - b : b - a;
+    int64_t lo = a < b ? a : b;
+    return diff * 32 <= lo;   /* ~3.1% tolerance: 1366x768 ~= 16:9, 2560x1080 ~= 3440x1440, 16:10 != 16:9 */
+}
+static bool std_mode_fits(int mw, int mh, int nw, int nh)
+{
+    if (nw <= 0 || nh <= 0 || mw > nw || mh > nh || (mw == nw && mh == nh)) return false;
+    if (3 * mw <= 4 * mh) return true;   /* classic 4:3 and 5:4 compatibility modes */
+    if (aspect_near(mw, mh, nw, nh)) return true;   /* same aspect ratio as the monitor */
+    /* ultrawide (>16:9, e.g. 21:9/32:9): also expose standard 16:9 pillarboxed modes */
+    return (int64_t)nw * 9 * 32 > (int64_t)nh * 16 * 33 && aspect_near(mw, mh, 16, 9);
+}
 static DWORD mode_count(int mon)
 {
     tt_monitor *m = tt_wl_monitor(mon);
     int nw = proc_dpi_aware() ? m->native_w : m->logical_w, nh = proc_dpi_aware() ? m->native_h : m->logical_h;
     DWORD k = 0;
     for (size_t i = 0; i < sizeof std_modes / sizeof std_modes[0]; i++) {
-        if (std_modes[i][0] > nw || std_modes[i][1] > nh || (std_modes[i][0] == nw && std_modes[i][1] == nh)) continue;
+        if (!std_mode_fits(std_modes[i][0], std_modes[i][1], nw, nh)) continue;
         k++;
     }
     return k + 1;
@@ -374,7 +389,7 @@ static bool mode_at(int mon, DWORD idx, int *w, int *h)
     int nw = proc_dpi_aware() ? m->native_w : m->logical_w, nh = proc_dpi_aware() ? m->native_h : m->logical_h;
     DWORD k = 0;
     for (size_t i = 0; i < sizeof std_modes / sizeof std_modes[0]; i++) {
-        if (std_modes[i][0] > nw || std_modes[i][1] > nh || (std_modes[i][0] == nw && std_modes[i][1] == nh)) continue;
+        if (!std_mode_fits(std_modes[i][0], std_modes[i][1], nw, nh)) continue;
         if (k++ == idx) { *w = std_modes[i][0]; *h = std_modes[i][1]; return true; }
     }
     if (k == idx) { *w = nw; *h = nh; return true; }   /* native mode last (largest) */

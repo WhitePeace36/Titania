@@ -20240,3 +20240,6 @@ src/wayland_popup.cpp                 ^test_cod_alttab_freeze_1440\b
 src/wayland_surface.cpp               ^test_cod_alttab_freeze_1440\b
 src/wayland_clipboard.cpp             ^test_cod_alttab_freeze_1440\b
 tests/test_cod_alttab_freeze_1440.c   ^test_cod_alttab_freeze_1440\b
+# test_swbf2_stdmodes_1440: aspect-filtered synthetic std_modes in EnumDisplaySettings
+src/user32_display.cpp                ^test_swbf2_stdmodes_1440\b
+tests/test_swbf2_stdmodes_1440.c      ^test_swbf2_stdmodes_1440\b
