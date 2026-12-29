@@ -1844,6 +1844,21 @@ constexpr HRESULT RPC_E_FAULT_ = (HRESULT)0x80010104, RPC_E_INVALID_DATA_ = (HRE
 constexpr uint32_t AUX_NDR = 1;
 void *ndr_buffer(size_t n) { if (n > 0x7FFFFFF0u || n > SIZE_MAX - 8) return nullptr; return tt_heap_alloc(n + 8, true); }
 
+/* Pre-check full RPCOLEMESSAGE writability and write Buffer last so a partial RW->RO fault never leaves a freed pointer. */
+bool poke_msg_out(RPCOLEMESSAGE_ *msg, void *b, const ULONG *blen, ULONG drep)
+{
+    if (!tt_mem_writable(msg, sizeof(*msg))) return false;
+    if (!tt_poke_copy(&msg->DataRepresentation, &drep, sizeof drep)) return false;
+    if (blen && !tt_poke_copy(&msg->BufferLength, blen, sizeof *blen)) return false;
+    if (!tt_poke_copy(&msg->Buffer, &b, sizeof b)) {
+        void *z = nullptr;
+        size_t done = 0;
+        (void)tt_poke_copy(&msg->Buffer, &z, sizeof z, &done);
+        return false;
+    }
+    return true;
+}
+
 struct ChannelBase : IRpcChannelBuffer_ {
     LONG refs = 1;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1862,12 +1877,12 @@ struct ChannelBase : IRpcChannelBuffer_ {
         if (!msg || !tt_mem_writable(msg, sizeof(*msg)) || !tt_peek_copy(&blen, &msg->BufferLength, sizeof blen))
             return E_INVALIDARG;
         void *b = ndr_buffer(blen);
-        ULONG drep = 0x10;
-        if (!tt_poke_copy(&msg->Buffer, &b, sizeof b) || !tt_poke_copy(&msg->DataRepresentation, &drep, sizeof drep)) {
-            if (b) tt_heap_free(b);
+        if (!b) return E_OUTOFMEMORY;
+        if (!poke_msg_out(msg, b, nullptr, 0x10)) {
+            tt_heap_free(b);
             return E_POINTER;
         }
-        return b ? S_OK : E_OUTOFMEMORY;
+        return S_OK;
     }
     HRESULT WINAPI FreeBuffer(RPCOLEMESSAGE_ *msg) override
     {
@@ -1881,10 +1896,12 @@ struct ChannelBase : IRpcChannelBuffer_ {
     }
     HRESULT WINAPI GetDestCtx(DWORD *ctx, void **pv) override
     {
-        if (pv && (!tt_mem_writable(pv, sizeof(*pv)) || !tt_poke_zero(pv, sizeof(*pv))))
+        if ((pv && !tt_mem_writable(pv, sizeof(*pv))) || (ctx && !tt_mem_writable(ctx, sizeof(*ctx))))
+            return E_POINTER;
+        if (pv && !tt_poke_zero(pv, sizeof(*pv)))
             return E_POINTER;
         DWORD c = 0;   /* MSHCTX_LOCAL: another process */
-        if (ctx && (!tt_mem_writable(ctx, sizeof(*ctx)) || !tt_poke_copy(ctx, &c, sizeof c)))
+        if (ctx && !tt_poke_copy(ctx, &c, sizeof c))
             return E_POINTER;
         return S_OK;
     }
@@ -1901,25 +1918,28 @@ struct ClientChannel final : ChannelBase {
     }
     HRESULT WINAPI SendReceive(RPCOLEMESSAGE_ *msg, ULONG *status) override
     {
-        if (status) {
-            ULONG zero = 0;
-            if (!tt_poke_copy(status, &zero, sizeof zero)) return E_POINTER;
-        }
+        if (status && !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
         RPCOLEMESSAGE_ snap = {};
         if (!msg || !tt_mem_writable(msg, sizeof(*msg)) || !tt_peek_copy(&snap, msg, sizeof snap))
             return E_INVALIDARG;
         if (snap.BufferLength > 0 && (!snap.Buffer || !tt_mem_readable(snap.Buffer, snap.BufferLength)))
             return E_INVALIDARG;
+        if (status) {
+            ULONG zero = 0;
+            if (!tt_poke_copy(status, &zero, sizeof zero)) return E_POINTER;
+        }
         if (__atomic_load_n(&disconnected, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED_;
         Wr w;
         msg_start(w);
         if (snap.BufferLength > 0) w.put(snap.Buffer, snap.BufferLength);
-        if (snap.Buffer) tt_heap_free(snap.Buffer);
-        snap.Buffer = nullptr;
-        snap.BufferLength = 0;
-        if (!tt_poke_copy(&msg->Buffer, &snap.Buffer, sizeof(snap.Buffer)) ||
-            !tt_poke_copy(&msg->BufferLength, &snap.BufferLength, sizeof(snap.BufferLength)))
+        void *old_buf = snap.Buffer;
+        ULONG zlen = 0;
+        void *zbuf = nullptr;
+        if (!tt_mem_writable(msg, sizeof(*msg)) ||
+            !tt_poke_copy(&msg->BufferLength, &zlen, sizeof zlen) ||
+            !tt_poke_copy(&msg->Buffer, &zbuf, sizeof zbuf))
             return E_POINTER;
+        if (old_buf) tt_heap_free(old_buf);
         if (w.err < 0) { tt_com_ei_set(nullptr); return w.err; }
         Hdr h; Rd r;
         ConnGuard used_conn;
@@ -1934,10 +1954,8 @@ struct ClientChannel final : ChannelBase {
                 void *b = ndr_buffer(ndr_len);
                 if (!b) { tt_com_ei_set(nullptr); return E_OUTOFMEMORY; }
                 if (ndr_len) memcpy(b, r.p, ndr_len);
-                ULONG blen = (ULONG)ndr_len, drep = 0x10;
-                if (!tt_poke_copy(&msg->Buffer, &b, sizeof b) ||
-                    !tt_poke_copy(&msg->BufferLength, &blen, sizeof blen) ||
-                    !tt_poke_copy(&msg->DataRepresentation, &drep, sizeof drep)) {
+                ULONG blen = (ULONG)ndr_len;
+                if (!poke_msg_out(msg, b, &blen, 0x10)) {
                     tt_heap_free(b);
                     tt_com_ei_set(nullptr);
                     return E_POINTER;
@@ -1961,11 +1979,9 @@ struct ClientChannel final : ChannelBase {
         size_t n = (size_t)(r.e - r.p);
         void *b = ndr_buffer(n);
         if (!b) return E_OUTOFMEMORY;
-        memcpy(b, r.p, n);
-        ULONG blen = (ULONG)n, drep = 0x10;
-        if (!tt_poke_copy(&msg->Buffer, &b, sizeof b) ||
-            !tt_poke_copy(&msg->BufferLength, &blen, sizeof blen) ||
-            !tt_poke_copy(&msg->DataRepresentation, &drep, sizeof drep)) {
+        if (n) memcpy(b, r.p, n);
+        ULONG blen = (ULONG)n;
+        if (!poke_msg_out(msg, b, &blen, 0x10)) {
             tt_heap_free(b);
             return E_POINTER;
         }

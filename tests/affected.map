@@ -21579,3 +21579,7 @@ src/util/unwind_undo.h                ^test_p0_sigfence_a_1440\b
 src/seh_host_unwind.cpp               ^test_p0_sigfence_a_1440\b
 src/util/unwind_lock.h                ^test_p0_sigfence_a_1440\b
 tests/test_p0_sigfence_a_1440.c       ^test_p0_sigfence_a_1440\b
+# test_h40_p0_orpc_dev_1440: Bug Hunt 40 P0/P1/P2 (H40-OOM-02 orpc SendReceive/GetDestCtx, H40-GCA-02/03 & H40-OOM-07 devenum)
+src/orpc.cpp                          ^test_h40_p0_orpc_dev_1440\b
+src/devenum.cpp                       ^test_h40_p0_orpc_dev_1440\b
+tests/test_h40_p0_orpc_dev_1440.c     ^test_h40_p0_orpc_dev_1440\b

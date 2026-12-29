@@ -343,6 +343,12 @@ void want_comport(const GUID *g)
     __atomic_store_n(&comport_on, true, __ATOMIC_RELEASE);
     __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
 }
+void want_iface_class(const GUID *g, bool all = false)
+{
+    want_xusb(all ? &GUID_DEVINTERFACE_HID : g);
+    want_usbdev(all ? &GUID_DEVINTERFACE_USB_DEVICE : g);
+    want_comport(all ? &GUID_DEVINTERFACE_COMPORT : g);
+}
 uint32_t si_filter_hash()
 {
     static const char *const keys[] = {
@@ -1600,6 +1606,24 @@ GUID container_of(const tt_hid_dev *d)
     if (d->evdev) memcpy((char *)&g + 12, "xusb", 4);   /* its XUSB device's */
     return g;
 }
+bool node_container_id(const Node &n, GUID &cid)
+{
+    if (n.kind == K_XUSB) {
+        if (n.coll >= 0) {
+            if (tt_hid_dev *d = tt_hid_get(n.coll)) { cid = container_of(d); return true; }
+        }
+        if (!n.joy) return false;
+        cid = { fnv(n.id.c_str()), n.joy->vendor, n.joy->product,
+                { 0x74, 0x74, (BYTE)(n.joy->bustype >> 8), (BYTE)n.joy->bustype, 'x', 'u', 's', 'b' } };
+        return true;
+    }
+    cid = { 0, 0, 0, { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } };
+    if ((n.kind == K_HID || n.kind == K_USBDEV || n.kind == K_USBIF || n.kind == K_BT || n.kind == K_BUS) &&
+        n.dev >= 0) {
+        if (tt_hid_dev *d = tt_hid_get(n.dev)) cid = container_of(d);
+    }
+    return true;
+}
 void reg_to_prop(const RegPropSpec &sp, DWORD rt, std::vector<uint8_t> &&rv, Prop &p)
 {
     DEVPROPTYPE dt = sp.devprop_type ? sp.devprop_type : reg_to_devprop_type(rt);
@@ -1698,8 +1722,8 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
         case 36: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
         case 38: {
             if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false;
-            GUID cid = { 0, 0, 0, { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } };
-            if (n.kind == K_HID && n.dev >= 0 && tt_hid_get(n.dev)) cid = container_of(tt_hid_get(n.dev));
+            GUID cid{};
+            if (!node_container_id(n, cid)) return false;
             prop_val(p, DEVPROP_TYPE_GUID, cid);
             return true;
         }
@@ -1743,15 +1767,9 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
         if (k.pid == 2) { prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)n.dev); return true; }   /* DISPLAYCONFIG target ID */
         return false;
     }
-    if (tt_guid_eq(g, DEVPKEY_CONTAINER) && k.pid == 2 && n.kind == K_XUSB) {   /* a HID pad: its HID device's container */
-        if (n.coll >= 0) { prop_val(p, DEVPROP_TYPE_GUID, container_of(tt_hid_get(n.coll))); return true; }
-        if (!n.joy) return false;
-        GUID c = { fnv(n.id.c_str()), n.joy->vendor, n.joy->product, { 0x74, 0x74, (BYTE)(n.joy->bustype >> 8), (BYTE)n.joy->bustype, 'x', 'u', 's', 'b' } };
-        prop_val(p, DEVPROP_TYPE_GUID, c); return true;
-    }
     if (tt_guid_eq(g, DEVPKEY_CONTAINER) && k.pid == 2 && n.kind != K_ADAPTER && n.kind != K_MONITOR && n.kind != K_CUSTOM) {
-        GUID cid = { 0, 0, 0, { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } };
-        if (n.dev >= 0 && tt_hid_get(n.dev)) cid = container_of(tt_hid_get(n.dev));
+        GUID cid{};
+        if (!node_container_id(n, cid)) return false;
         prop_val(p, DEVPROP_TYPE_GUID, cid);
         return true;
     }
@@ -1802,8 +1820,8 @@ bool iface_prop_ref(const IfaceRef &ir, const DEVPROPKEY &k, Prop &p)
     if (tt_guid_eq(g, DEVPKEY_IFACE) && k.pid == 3) { prop_val(p, DEVPROP_TYPE_BOOLEAN, (BYTE)(ir.active ? 0xFF : 0)); return true; }
     if (tt_guid_eq(g, DEVPKEY_IFACE) && k.pid == 4) { prop_val(p, DEVPROP_TYPE_GUID, ir.cls); return true; }
     if (tt_guid_eq(g, DEVPKEY_CONTAINER) && k.pid == 2) {
-        GUID cid = { 0, 0, 0, { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } };
-        if (n.kind == K_HID && n.dev >= 0 && tt_hid_get(n.dev)) cid = container_of(tt_hid_get(n.dev));
+        GUID cid{};
+        if (!node_container_id(n, cid)) return false;
         prop_val(p, DEVPROP_TYPE_GUID, cid);
         return true;
     }
@@ -3188,11 +3206,8 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
         if (!ref) return INVALID_HANDLE_VALUE;
     }
     if (flags & DIGCF_DEVICEINTERFACE) ref->has_ifaces = true;
-    if (!(flags & DIGCF_ALLCLASSES)) {
-        want_xusb(g ? &gg : nullptr);
-        want_usbdev(g ? &gg : nullptr);
-        want_comport(g ? &gg : nullptr);
-    }
+    if (!(flags & DIGCF_ALLCLASSES))
+        want_iface_class(g ? &gg : nullptr);
     sync_nodes();
     prune_deleted_custom_nodes();
     int n = node_count();
@@ -7472,7 +7487,7 @@ static WINAPI CONFIGRET tt_CM_Get_DevNode_Custom_PropertyA(DWORD dn, const char 
 /* the interface list: paths of interfaces of class g, of one device or all, present or all */
 static std::vector<std::string> iface_list_vec(const GUID &gg, const std::string &dev, ULONG flags, bool do_sync)
 {
-    want_xusb(&gg);
+    want_iface_class(&gg);
     if (do_sync) sync_nodes();
     std::vector<std::string> out;
     tt::ScopedLock l(nodes_lock);
@@ -7511,6 +7526,7 @@ static CONFIGRET iface_list_size(ULONG *len, const GUID *g, const std::string &d
     if (!tt_mem_readable(g, sizeof(GUID))) return CR_INVALID_POINTER;
     if (flags & ~1u) return CR_INVALID_FLAG;
     GUID gg = load_guid(g);
+    want_iface_class(&gg);
     bool synced = false;
     if (!dev.empty()) {
         if (!valid_dev_instance_id(dev)) return CR_INVALID_DEVNODE;
@@ -7531,6 +7547,7 @@ static CONFIGRET get_iface_list(const GUID *g, const std::string &dev, void *buf
     if (flags & ~1u) return CR_INVALID_FLAG;
     if (!len) return CR_INVALID_POINTER;
     GUID gg = load_guid(g);
+    want_iface_class(&gg);
     bool synced = false;
     if (!dev.empty()) {
         if (!valid_dev_instance_id(dev)) return CR_INVALID_DEVNODE;
@@ -8181,8 +8198,12 @@ std::string read_fd_all(int fd, bool *ok_out = nullptr)
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return out;
         if (n == 0) break;
+        size_t need = 0;
+        if (__builtin_add_overflow(out.size(), (size_t)n, &need) || !tt::try_str_reserve(out, need)) {
+            out.clear();
+            return out;
+        }
         out.append(buf, (size_t)n);
-        if (out.size() > 4u * 1024u * 1024u) break;
     }
     if (ok_out) *ok_out = true;
     return out;
@@ -8361,9 +8382,10 @@ void rescan_mounts_file(const char *path, bool notify, bool synthetic)
 {
     int fd = tt_open_regular_ro(path);
     if (fd < 0) return;
-    std::string text = read_fd_all(fd);
+    bool ok = false;
+    std::string text = read_fd_all(fd, &ok);
     close(fd);
-    rescan_mounts_text(text, notify, synthetic);
+    if (ok) rescan_mounts_text(text, notify, synthetic);
 }
 
 /* deliver one event to the registrations that want it; runs on the watcher (a Windows thread) */
@@ -8663,8 +8685,9 @@ WINAPI DWORD watcher(void *)
     ws->mount_fd = tt_open_regular_ro("/proc/self/mountinfo");
     if (ws->mount_fd >= 0) {
         /* Initial drain clears Linux's mountinfo POLLPRI edge before the first poll(). */
-        std::string init_mounts = read_fd_all(ws->mount_fd);
-        rescan_mounts_text(init_mounts, true, false);
+        bool ok = false;
+        std::string init_mounts = read_fd_all(ws->mount_fd, &ok);
+        if (ok) rescan_mounts_text(init_mounts, true, false);
     }
     ws->nl_fd = tt_uevent_open();
     rescan_and_notify();   /* anything that changed between the registration and the watch */
@@ -8804,7 +8827,7 @@ static WINAPI CONFIGRET tt_CM_Register_Notification(CM_NOTIFY_FILTER *f, void *c
         GUID zero{};
         if (n->all && !tt_guid_eq(fc.u.ClassGuid, zero)) { delete n; return CR_INVALID_DATA; }
         if (!n->all) n->guid = fc.u.ClassGuid;
-        want_xusb(n->all ? &GUID_DEVINTERFACE_HID : &n->guid);
+        want_iface_class(&n->guid, n->all);
         break;
     }
     case 1: {
@@ -8867,7 +8890,7 @@ static HANDLE register_device_notification(HANDLE recipient, void *filter, DWORD
         n->all = (flags & 4 /* DEVICE_NOTIFY_ALL_INTERFACE_CLASSES */) != 0;
         DEV_BROADCAST_DEVICEINTERFACE_ dbi; memcpy(&dbi, filter, sizeof dbi);
         n->guid = dbi.dbcc_classguid;
-        want_xusb(n->all ? &GUID_DEVINTERFACE_HID : &n->guid);
+        want_iface_class(&n->guid, n->all);
     } else if (devtype == 2 /* DBT_DEVTYP_VOLUME */) {
         if (sz < 18 /* offsetof(DEV_BROADCAST_VOLUME, dbcv_flags) + sizeof(WORD) */) {
             delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL;
