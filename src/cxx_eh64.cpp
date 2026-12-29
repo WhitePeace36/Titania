@@ -220,7 +220,8 @@ void __attribute__((noinline)) call_se_translator(EXCEPTION_RECORD *rec, CONTEXT
 {
     void *t = eh_tls.se_translator;
     if (!t || rec->ExceptionCode == CXX_EXCEPTION || rec->ExceptionCode == 0x80000003 /* STATUS_BREAKPOINT */ ||
-        rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE || rec->ExceptionCode == STATUS_LONGJUMP || is_managed(rec->ExceptionCode))
+        rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE || rec->ExceptionCode == STATUS_LONGJUMP || is_managed(rec->ExceptionCode) ||
+        !tt_code_callable(t))
         return;
     EXCEPTION_POINTERS ep = { rec, ctx };
     int saved = 0;
@@ -229,8 +230,10 @@ void __attribute__((noinline)) call_se_translator(EXCEPTION_RECORD *rec, CONTEXT
             saved = tdepth;
             return (void *)(uintptr_t)saved;
         }, tmark_pop_to);
-        if (tmark_push((ULONG64)__builtin_frame_address(0), frame))
+        if (tmark_push((ULONG64)__builtin_frame_address(0), frame)) {
+            tt::AppCall app;
             ((void (WINAPI *)(unsigned, EXCEPTION_POINTERS *))t)(rec->ExceptionCode, &ep);
+        }
     }
     if (tdepth > saved) tdepth = saved;
 }
@@ -265,10 +268,23 @@ void destroy_object(const EXCEPTION_RECORD *r)
 {
     if (!is_cxx(r) || !r->ExceptionInformation[1] || !r->ExceptionInformation[2]) return;
     const cxx_exception_type *t = (const cxx_exception_type *)r->ExceptionInformation[2];
+    UINT flags = 0, dtor_rva = 0;
+    if (!tt_peek_u32(&t->flags, &flags) || !tt_peek_u32(&t->destructor, &dtor_rva)) return;
     ULONG64 base = r->NumberParameters >= 4 ? r->ExceptionInformation[3] : 0;
     void *obj = (void *)r->ExceptionInformation[1];
-    if (t->destructor) ((void (WINAPI *)(void *))(base + t->destructor))(obj);
-    else if ((t->flags & TYPE_FLAG_WINRT) && *(tt::IUnknown **)obj) (*(tt::IUnknown **)obj)->Release();   /* C++/CX: the object is an interface pointer */
+    if (dtor_rva) {
+        if (base + dtor_rva >= base) {
+            void *fn = (void *)(base + dtor_rva);
+            if (tt_code_callable(fn)) { tt::AppCall app; ((void (WINAPI *)(void *))fn)(obj); }
+        }
+    } else if (flags & TYPE_FLAG_WINRT) {
+        void *unk_raw = nullptr, *vt = nullptr, *rel = nullptr;
+        if (tt_peek_ptr(obj, &unk_raw) && unk_raw && tt_peek_ptr(unk_raw, &vt) && vt &&
+            tt_peek_ptr((void **)vt + 2, &rel) && tt_code_callable(rel)) {
+            tt::AppCall app;
+            ((tt::IUnknown *)unk_raw)->Release();   /* C++/CX: the object is an interface pointer */
+        }
+    }
 }
 bool object_shared(int skip, ULONG_PTR obj)
 {
@@ -375,8 +391,11 @@ void copy_exception(void *obj, void **dest, UINT catch_flags, const cxx_type_inf
     }
     void *src = this_pointer(&t->offsets, obj);
     if (!t->copy_ctor) { memmove(dest, src, t->size); return; }
+    if (exc_base + t->copy_ctor < exc_base) return;
+    void *fn = (void *)(exc_base + t->copy_ctor);
+    if (!tt_code_callable(fn)) return;
     uintptr_t none;
-    tt_cxx_call_funclet(dest, (ULONG64)src, (void *)1 /* virtual bases, too */, (void *)(exc_base + t->copy_ctor), guarded ? tt_eh_low() : &none, guarded ? ENDS_ANY : ENDS_NONE);
+    tt_cxx_call_funclet(dest, (ULONG64)src, (void *)1 /* virtual bases, too */, fn, guarded ? tt_eh_low() : &none, guarded ? ENDS_ANY : ENDS_NONE);
 }
 
 typedef void (WINAPI *unwind_ex_t)(void *, void *, EXCEPTION_RECORD *, void *, CONTEXT *, void *);
@@ -422,7 +441,9 @@ void *WINAPI call_catch_block(EXCEPTION_RECORD *rec)
     e.at = at; e.start_level = (int)rec->ExceptionInformation[3]; e.catch_level = fh4 ? (int)rec->ExceptionInformation[2] : 0;
     e.rethrown = false; e.fh4 = fh4;
     set_current();
-    void *ret = tt_cxx_call_funclet((void *)rec->ExceptionInformation[5], frame, nullptr, (void *)rec->ExceptionInformation[5], tt_eh_low(), false);
+    void *fn = (void *)rec->ExceptionInformation[5];
+    if (!tt_code_callable(fn)) terminate_now();
+    void *ret = tt_cxx_call_funclet(fn, frame, nullptr, fn, tt_eh_low(), false);
     catch_done(at);
     set_current();
     if (fh4) {
@@ -505,6 +526,7 @@ int ip_to_state3(const cxx_function_descr *d, ULONG64 ip, ULONG64 base, size_t m
         if (ui.handler) {
             if (!rva_ok(dc->ImageBase, mod_sz, ui.handler, 1)) terminate_now();
             void *fn = rva<void>(dc->ImageBase, ui.handler);
+            if (!tt_code_callable(fn)) terminate_now();
             tt_cxx_call_funclet(fn, frame, nullptr, fn, tt_eh_low(), ENDS_CXX);
         }
         level = prev;
@@ -557,7 +579,7 @@ void find_catch3(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
                     uint8_t m0 = 0;
                     if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && cbv.offset) copy_exception(object, (void **)(orig_frame + cbv.offset), cbv.flags, ty, exc_base);
                 } else if (cbv.type_info) continue;                          /* not a C++ exception: catch (...) only */
-                if (!cbv.handler || !rva_ok(base, mod_sz, cbv.handler, 1)) continue;
+                if (!cbv.handler || !rva_ok(base, mod_sz, cbv.handler, 1) || !tt_code_callable(rva<void>(base, cbv.handler))) continue;
                 EXCEPTION_RECORD cr = {};
                 cr.ExceptionCode = STATUS_UNWIND_CONSOLIDATE;
                 cr.ExceptionFlags = 1 /* EXCEPTION_NONCONTINUABLE */;
@@ -805,6 +827,8 @@ int ip_to_state4(const descr4 *d, DISPATCHER_CONTEXT *dc, ULONG64 ip, size_t mod
         data = u.prev;
         if (!u.handler) continue;
         if (!rva_ok(dc->ImageBase, mod_sz, u.handler, 1)) terminate_now();
+        void *fn = (void *)(dc->ImageBase + u.handler);
+        if (!tt_code_callable(fn)) terminate_now();
         dc->ScopeIndex = data < map ? 1 : (DWORD)(data - map + 2);     /* MSVC's state -1 is map-1 or map-2 (bug: 0, no resume) */
         void *obj = (void *)(frame + u.object);
         if (u.type == 2) {
@@ -813,7 +837,7 @@ int ip_to_state4(const descr4 *d, DISPATCHER_CONTEXT *dc, ULONG64 ip, size_t mod
             obj = deref;
         }
         if (__builtin_expect(tt_pe_new, 0)) tt_pe_look();
-        tt_cxx_call_funclet(obj, frame, nullptr, (void *)(dc->ImageBase + u.handler), tt_eh_low(), ENDS_CXX);
+        tt_cxx_call_funclet(obj, frame, nullptr, fn, tt_eh_low(), ENDS_CXX);
     }
 }
 void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d,
@@ -849,7 +873,7 @@ void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
                     uint8_t m0 = 0;
                     if (cti && tt_peek_u8(&cti->mangled[0], &m0) && m0 && c.offset) copy_exception((void *)rec->ExceptionInformation[1], (void **)(orig_frame + c.offset), c.flags, ty, exc_base);
                 } else if (c.type_info) continue;
-                if (!c.handler || !rva_ok(base, mod_sz, c.handler, 1)) continue;
+                if (!c.handler || !rva_ok(base, mod_sz, c.handler, 1) || !tt_code_callable(rva<void>(base, c.handler))) continue;
                 EXCEPTION_RECORD cr = {};
                 cr.ExceptionCode = STATUS_UNWIND_CONSOLIDATE;
                 cr.ExceptionFlags = 1;

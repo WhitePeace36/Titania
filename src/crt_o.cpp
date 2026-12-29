@@ -172,8 +172,7 @@ tt_crt_o_call:                             /* eax: the stub's number; cdecl. The
     jnz 2f
     movl %gs:_ZN6tt_crt9tls_errnoE@ntpoff, %eax
     testl %eax, %eax
-    jnz 1f
-    call _ZN6tt_crt9tt__errnoEv            /* this thread's first use of errno */
+    jz 3f
 1:  movl (%eax), %ecx
     movl %gs:tt_crt_o@ntpoff+4, %edx
     movl %ecx, %gs:tt_crt_o@ntpoff+4
@@ -193,6 +192,14 @@ tt_crt_o_call:                             /* eax: the stub's number; cdecl. The
     .cfi_def_cfa %esp, 4
     ret
     .cfi_restore_state
+3:  subl $0x20, %esp                       /* this thread's first use of errno: keep SSE2 args across PLT/glibc */
+    movaps %xmm0, 0x00(%esp)
+    movaps %xmm1, 0x10(%esp)
+    call _ZN6tt_crt9tt__errnoEv
+    movaps 0x00(%esp), %xmm0
+    movaps 0x10(%esp), %xmm1
+    addl $0x20, %esp
+    jmp 1b
 9:  movl %esi, %eax
     popl %esi
     popl %ebx
