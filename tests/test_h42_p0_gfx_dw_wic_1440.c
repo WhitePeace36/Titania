@@ -24,6 +24,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <setjmp.h>
+
+#define TEST_EXC_CODE 0xE0004242u
+static jmp_buf g_jb;
+static volatile LONG g_armed;
+static DWORD g_main_tid;
+
+static LONG CALLBACK veh_handler(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != TEST_EXC_CODE ||
+        GetCurrentThreadId() != g_main_tid || !g_armed)
+        return EXCEPTION_CONTINUE_SEARCH;
+    g_armed = 0;
+    longjmp(g_jb, 1);
+}
+#define CATCH_EXC(call) __extension__({ int caught_ = 0; if (!setjmp(g_jb)) { g_armed = 1; (void)(call); } else caught_ = 1; g_armed = 0; caught_; })
 
 static int g_fails = 0;
 #define CHECK(cond, msg) do { \
@@ -141,10 +157,12 @@ typedef HRESULT (WINAPI *DWriteCreateFactory_fn)(int, REFIID, void **);
 typedef struct ReentrantEffect {
     const void *lpVtbl;
     LONG refs;
-    int mode; /* 0=normal, 1=mutate range re-entrantly, 2=flip out_page RO, 3=release layout */
+    int mode; /* 0=normal, 1=mutate range re-entrantly, 2=flip out_page RO, 3=release layout, 4=drop range + throw on release, 5=mutate fmt re-entrantly, 6=release fmt */
     IDWriteTextLayout1_ *layout;
+    IDWriteTextFormat_ *fmt;
     void *out_page;
     int addref_hit;
+    int throw_on_release;
 } ReentrantEffect;
 
 static HRESULT WINAPI eff_qi(ReentrantEffect *self, REFIID riid, void **out)
@@ -172,19 +190,40 @@ static ULONG WINAPI eff_addref(ReentrantEffect *self)
         /* Drop the caller's last external reference to TextLayout inside AddRef() */
         self->layout->lpVtbl->base.Release((IDWriteTextFormat_ *)self->layout);
         self->layout = NULL;
+    } else if (self->mode == 4 && !self->addref_hit) {
+        self->addref_hit = 1;
+        DWRITE_TEXT_RANGE_ rg = { 0, 5 };
+        /* Remove from layout so ObjBox::drop(pin) runs guest Release(), then throw SEH inside Release() */
+        self->layout->lpVtbl->SetDrawingEffect(self->layout, NULL, rg);
+        self->throw_on_release = 1;
+    } else if (self->mode == 5 && !self->addref_hit) {
+        self->addref_hit = 1;
+        DWRITE_TRIMMING_ tr = { 1, 0, 0 };
+        self->fmt->lpVtbl->SetTextAlignment(self->fmt, 1);
+        self->fmt->lpVtbl->SetTrimming(self->fmt, &tr, NULL);
+    } else if (self->mode == 6 && !self->addref_hit) {
+        self->addref_hit = 1;
+        self->fmt->lpVtbl->Release(self->fmt);
+        self->fmt = NULL;
     }
     return r;
 }
 static ULONG WINAPI eff_release(ReentrantEffect *self)
 {
-    return (ULONG)InterlockedDecrement(&self->refs);
+    ULONG r = (ULONG)InterlockedDecrement(&self->refs);
+    if (self->throw_on_release) {
+        self->throw_on_release = 0;
+        RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    }
+    return r;
 }
+static HRESULT WINAPI eff_dummy_stub(ReentrantEffect *self) { (void)self; return S_OK; }
 static const struct {
     HRESULT (WINAPI *qi)(ReentrantEffect *, REFIID, void **);
     ULONG   (WINAPI *addref)(ReentrantEffect *);
     ULONG   (WINAPI *release)(ReentrantEffect *);
     void   *extra[4];
-} g_eff_vtbl = { eff_qi, eff_addref, eff_release, { NULL, NULL, NULL, NULL } };
+} g_eff_vtbl = { eff_qi, eff_addref, eff_release, { (void *)eff_dummy_stub, (void *)eff_dummy_stub, (void *)eff_dummy_stub, (void *)eff_dummy_stub } };
 
 static void test_dwrite_layout(void *ro_page, void *na_page)
 {
@@ -228,7 +267,7 @@ static void test_dwrite_layout(void *ro_page, void *na_page)
     CHECK(lay->lpVtbl->base.QueryInterface((IDWriteTextFormat_ *)lay, &IID_IDWriteTextFormat_, (void **)ro_page) == E_POINTER, "TextLayout::QI RO out");
 
     /* H42-GFX-01 Part 1a: Re-entrant SetDrawingEffect/SetFontWeight inside guest AddRef() */
-    ReentrantEffect eff = { &g_eff_vtbl, 1, 0, lay, NULL, 0 };
+    ReentrantEffect eff = { &g_eff_vtbl, 1, 0, lay, NULL, NULL, 0, 0 };
     DWRITE_TEXT_RANGE_ rg = { 0, 5 };
     hr = lay->lpVtbl->SetDrawingEffect(lay, &eff, rg);
     CHECK(SUCCEEDED(hr) && eff.refs == 2, "SetDrawingEffect refs==2");
@@ -268,7 +307,7 @@ static void test_dwrite_layout(void *ro_page, void *na_page)
     ((IDWriteTextFormat_ *)raw_l2)->lpVtbl->Release((IDWriteTextFormat_ *)raw_l2);
     CHECK(SUCCEEDED(hr) && lay2, "QI lay2");
     if (lay2) {
-        ReentrantEffect eff2 = { &g_eff_vtbl, 1, 0, lay2, NULL, 0 };
+        ReentrantEffect eff2 = { &g_eff_vtbl, 1, 0, lay2, NULL, NULL, 0, 0 };
         DWRITE_TEXT_RANGE_ rg2 = { 0, 7 };
         CHECK(SUCCEEDED(lay2->lpVtbl->SetDrawingEffect(lay2, &eff2, rg2)), "lay2 SetDrawingEffect");
         eff2.mode = 3;
@@ -278,6 +317,72 @@ static void test_dwrite_layout(void *ro_page, void *na_page)
         CHECK(hr == S_OK && got2 == &eff2 && eff2.addref_hit == 1, "SelfPin survived outer Release inside AddRef");
         eff_release(&eff2);
         CHECK(eff2.refs == 1, "lay2 destroyed cleanly releasing its effect ref");
+    }
+
+    /* Review #1: SEH unwind during ObjBox::drop(pin) inside dw_publish_com_out must release `raw` */
+    eff.mode = 0;
+    eff.addref_hit = 0;
+    eff.throw_on_release = 0;
+    CHECK(SUCCEEDED(lay->lpVtbl->SetDrawingEffect(lay, &eff, rg)) && eff.refs == 2, "SetDrawingEffect #3 for SEH unwind");
+    eff.mode = 4;
+    {
+        void *got_seh = (void *)(uintptr_t)0x1234u;
+        DWRITE_TEXT_RANGE_ rg_seh = {};
+        int caught = CATCH_EXC(lay->lpVtbl->GetDrawingEffect(lay, 0, &got_seh, &rg_seh));
+        CHECK(caught == 1 && eff.addref_hit == 1, "GetDrawingEffect caught SEH from ObjBox::drop Release");
+        CHECK(eff.refs == 1, "dw_publish_com_out raw_undo released raw on SEH unwind (no ref leak)");
+    }
+
+    /* Review #3: read_format fast path off-lock AddRef (re-entrant mutate + outer Release) */
+    {
+        IDWriteTextFormat_ *fmt_re = NULL;
+        CHECK(SUCCEEDED(fac->lpVtbl->CreateTextFormat(fac, L"Arial", NULL, 400, 0, 5, 14.0f, L"en-us", &fmt_re)) && fmt_re, "CreateTextFormat read_format re-entrant");
+        if (fmt_re) {
+            DWRITE_TRIMMING_ tr = { 1, 0, 0 };
+            ReentrantEffect sign = { &g_eff_vtbl, 1, 0, NULL, fmt_re, NULL, 0, 0 };
+            CHECK(SUCCEEDED(fmt_re->lpVtbl->SetTrimming(fmt_re, &tr, &sign)) && sign.refs == 2, "SetTrimming custom sign");
+            sign.mode = 5;
+            void *lay_rf = NULL;
+            hr = fac->lpVtbl->CreateTextLayout(fac, L"ReadFmt", 7, fmt_re, 100.0f, 50.0f, &lay_rf);
+            CHECK(SUCCEEDED(hr) && lay_rf && sign.addref_hit == 1, "CreateTextLayout read_format off-lock re-entrant AddRef");
+            if (lay_rf) ((IUnknown *)lay_rf)->lpVtbl->Release((IUnknown *)lay_rf);
+            fmt_re->lpVtbl->Release(fmt_re);
+            CHECK(sign.refs == 1, "read_format re-entrant sign refs balanced");
+        }
+        IDWriteTextFormat_ *fmt_pin = NULL;
+        CHECK(SUCCEEDED(fac->lpVtbl->CreateTextFormat(fac, L"Arial", NULL, 400, 0, 5, 14.0f, L"en-us", &fmt_pin)) && fmt_pin, "CreateTextFormat read_format SelfPin");
+        if (fmt_pin) {
+            DWRITE_TRIMMING_ tr = { 1, 0, 0 };
+            ReentrantEffect sign2 = { &g_eff_vtbl, 1, 0, NULL, fmt_pin, NULL, 0, 0 };
+            CHECK(SUCCEEDED(fmt_pin->lpVtbl->SetTrimming(fmt_pin, &tr, &sign2)) && sign2.refs == 2, "SetTrimming sign2");
+            sign2.mode = 6;
+            void *lay_rf2 = NULL;
+            hr = fac->lpVtbl->CreateTextLayout(fac, L"PinFmt", 6, fmt_pin, 100.0f, 50.0f, &lay_rf2);
+            CHECK(SUCCEEDED(hr) && lay_rf2 && sign2.addref_hit == 1, "CreateTextLayout read_format survived outer TextFormat Release");
+            if (lay_rf2) ((IUnknown *)lay_rf2)->lpVtbl->Release((IUnknown *)lay_rf2);
+            CHECK(sign2.refs == 1, "read_format pinned format destroyed cleanly");
+        }
+    }
+
+    /* Review #4: mid-range cut() with >SSO family/locale strings + copy_ranges via GetMetrics */
+    {
+        DWRITE_TEXT_RANGE_ mid = { 2, 5 };
+        const WCHAR *long_fam = L"LongCustomFamilyNameExceedingSSO";
+        const WCHAR *long_loc = L"en-us-custom01-subtag02";
+        CHECK(SUCCEEDED(lay->lpVtbl->SetFontFamilyName(lay, long_fam, mid)), "mid-range SetFontFamilyName >SSO");
+        CHECK(SUCCEEDED(lay->lpVtbl->SetLocaleName(lay, long_loc, mid)), "mid-range SetLocaleName >SSO");
+        WCHAR fam_out[64] = {}, loc_out[64] = {};
+        DWRITE_TEXT_RANGE_ r_out = {};
+        /* Weight was set to 700 on [0,5) earlier, so [2,7) spans newly cut [2,5) and existing interior [5,7) */
+        CHECK(SUCCEEDED(lay->lpVtbl->GetFontFamilyName(lay, 3, fam_out, 64, &r_out)) && wcscmp(fam_out, long_fam) == 0 && r_out.startPosition == 2 && r_out.length == 3, "mid-range GetFontFamilyName >SSO (cut span)");
+        CHECK(SUCCEEDED(lay->lpVtbl->GetLocaleName(lay, 3, loc_out, 64, &r_out)) && wcscmp(loc_out, long_loc) == 0 && r_out.startPosition == 2 && r_out.length == 3, "mid-range GetLocaleName >SSO (cut span)");
+        CHECK(SUCCEEDED(lay->lpVtbl->GetFontFamilyName(lay, 5, fam_out, 64, &r_out)) && wcscmp(fam_out, long_fam) == 0 && r_out.startPosition == 5 && r_out.length == 2, "mid-range GetFontFamilyName >SSO (interior span)");
+        CHECK(SUCCEEDED(lay->lpVtbl->GetLocaleName(lay, 5, loc_out, 64, &r_out)) && wcscmp(loc_out, long_loc) == 0 && r_out.startPosition == 5 && r_out.length == 2, "mid-range GetLocaleName >SSO (interior span)");
+        /* Call GetMetrics (slot 60 = 28 base + 32 layout) to exercise copy_ranges across split >SSO spans */
+        typedef HRESULT (WINAPI *GetMetrics_fn)(IDWriteTextLayout1_ *, void *);
+        BYTE tm_buf[64] = {};
+        GetMetrics_fn gm = (GetMetrics_fn)(*(void ***)lay)[28 + 32];
+        CHECK(SUCCEEDED(gm(lay, tm_buf)), "GetMetrics copy_ranges across split >SSO spans");
     }
 
     /* H42-GFX-01 Part 2: All 12 sibling range getters with RO value & RO range */
@@ -766,6 +871,8 @@ static void test_mfreader(void *ro_page)
 
 int main(void)
 {
+    g_main_tid = GetCurrentThreadId();
+    PVOID veh = AddVectoredExceptionHandler(1, veh_handler);
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     void *ro_page = alloc_page(PAGE_READONLY);
     void *na_page = alloc_page(PAGE_NOACCESS);
@@ -777,6 +884,7 @@ int main(void)
     VirtualFree(ro_page, 0, MEM_RELEASE);
     VirtualFree(na_page, 0, MEM_RELEASE);
     CoUninitialize();
+    if (veh) RemoveVectoredExceptionHandler(veh);
 
     if (g_fails) {
         fprintf(stderr, "TEST_H42_P0_GFX_DW_WIC_1440 FAILED (%d failures)\n", g_fails);
