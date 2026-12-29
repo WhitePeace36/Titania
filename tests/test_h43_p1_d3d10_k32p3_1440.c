@@ -209,6 +209,21 @@ static void test_dosdev_common(int no_z)
           GetLastError() == want_err,
           "raw \\??\\C:\\.\\Windows allowed (gle=%lu)", (unsigned long)GetLastError());
 
+    SetLastError(0);
+    CHECK(!DefineDosDeviceW(0, L"X:", L"C:..") &&
+          GetLastError() == want_err,
+          "drive-relative C:.. allowed (gle=%lu)", (unsigned long)GetLastError());
+
+    SetLastError(0);
+    CHECK(!DefineDosDeviceW(DDD_RAW_TARGET_PATH, L"X:", L"\\??\\C:..\\system.reg") &&
+          GetLastError() == want_err,
+          "raw \\??\\C:..\\system.reg allowed (gle=%lu)", (unsigned long)GetLastError());
+
+    SetLastError(0);
+    CHECK(!DefineDosDeviceW(DDD_RAW_TARGET_PATH, L"X:", L"\\??\\C:.") &&
+          GetLastError() == want_err,
+          "raw \\??\\C:. allowed (gle=%lu)", (unsigned long)GetLastError());
+
     if (no_z) {
         SetLastError(0);
         CHECK(!DefineDosDeviceW(DDD_RAW_TARGET_PATH, L"X:", L"\\??\\Z:\\etc") &&

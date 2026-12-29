@@ -448,6 +448,7 @@ static const char *dosdev_strip_prefix(const char *s)
 static bool dosdev_has_dot_segment(const std::string &p)
 {
     const char *s = dosdev_strip_prefix(p.c_str());
+    if (isalpha((unsigned char)s[0]) && s[1] == ':') s += 2;
     while (*s) {
         while (*s == '\\' || *s == '/') s++;
         const char *e = s;
@@ -3053,6 +3054,8 @@ static void *mailslot_async_watcher(void *arg)
     for (;;) {
         struct done_read { mailslot_pending pr; mailslot_buf data; NTSTATUS st; };
         std::vector<done_read> batch;
+        done_read one{};
+        bool has_one = false;
         uint32_t seen_seq = 0;
         bool stop = false;
         pthread_mutex_lock(&c->mu);
@@ -3062,7 +3065,14 @@ static void *mailslot_async_watcher(void *arg)
             stop = true;
         } else if (!c->hdr || !mailslot_server_alive_fd(c->io_fd)) {
             while (!c->pending_reads.empty()) {
-                if (!tt::try_vec_grow(batch, batch.size() + 1)) break;
+                if (!tt::try_vec_grow(batch, batch.size() + 1)) {
+                    if (batch.empty() && !has_one) {
+                        one = { c->pending_reads.front(), {}, (NTSTATUS)0xC0000120 };
+                        c->pending_reads.pop_front();
+                        has_one = true;
+                    }
+                    break;
+                }
                 batch.push_back({ c->pending_reads.front(), {}, (NTSTATUS)0xC0000120 });
                 c->pending_reads.pop_front();
             }
@@ -3072,15 +3082,21 @@ static void *mailslot_async_watcher(void *arg)
             }
         } else {
             while (!c->pending_reads.empty() && c->hdr->msg_count > 0) {
-                if (!tt::try_vec_grow(batch, batch.size() + 1)) break;
+                bool use_one = false;
+                if (!tt::try_vec_grow(batch, batch.size() + 1)) {
+                    if (!batch.empty() || has_one) break;
+                    use_one = true;
+                }
                 mailslot_pending pr = c->pending_reads.front();
                 c->pending_reads.pop_front();
                 mailslot_buf payload;
                 NTSTATUS st = 0;
-                if (mailslot_pop_msg_locked(c, pr.len, payload, &st))
+                if (mailslot_pop_msg_locked(c, pr.len, payload, &st)) {
+                    if (use_one) { one = { pr, std::move(payload), st }; has_one = true; break; }
                     batch.push_back({ pr, std::move(payload), st });
+                }
             }
-            if (batch.empty()) {
+            if (batch.empty() && !has_one) {
                 if (c->pending_reads.empty()) {
                     c->watcher_running = false;
                     stop = true;
@@ -3089,12 +3105,13 @@ static void *mailslot_async_watcher(void *arg)
                 }
             }
         }
-        if (!batch.empty()) c->completing.begin();
+        bool has_work = !batch.empty() || has_one;
+        if (has_work) c->completing.begin();
         mailslot_file_unlock(c);
         pthread_mutex_unlock(&c->mu);
 
-        if (!batch.empty()) {
-            for (auto &dr : batch) {
+        if (has_work) {
+            auto complete_one = [](done_read &dr) {
                 NTSTATUS pst = dr.st;
                 ULONG_PTR pinfo = (pst == 0) ? dr.data.size() : 0;
                 if (pst == 0 && !dr.data.empty() && (!dr.pr.buf || !tt_poke_copy(dr.pr.buf, dr.data.data(), dr.data.size()))) {
@@ -3102,7 +3119,9 @@ static void *mailslot_async_watcher(void *arg)
                     pinfo = 0;
                 }
                 mailslot_complete_pending(dr.pr, pst, pinfo);
-            }
+            };
+            if (has_one) complete_one(one);
+            for (auto &dr : batch) complete_one(dr);
             pthread_mutex_lock(&c->mu);
             c->completing.end(&c->cv);
             pthread_mutex_unlock(&c->mu);
