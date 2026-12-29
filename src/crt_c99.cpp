@@ -22,13 +22,14 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <errno.h>
+#define TT_NOSP __attribute__((no_stack_protector))
 
 namespace tt_crt { int crt_einval(int e = EINVAL); }   /* msvcrt.cpp: the invalid-parameter handler, then errno */
 using tt_crt::crt_einval;
 namespace {
 template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
 int *crt_errno() { static auto f = crt<int *(CDECL *)(void)>("_errno"); return f(); }
-int fail(int e) { *crt_errno() = e; return e; }
+static CDECL __attribute__((noinline, cold)) int fail(int e) { *crt_errno() = e; return e; }
 constexpr int EINVAL_ = 22, ERANGE_ = 34, EDOM_ = 33;
 /* a forbidden argument: ucrtbase.dll calls the program's handler, msvcrt.dll has none (Win11 26100, sweep324 p3.*) */
 template <bool ucrt> constexpr crt_dll ENDS = ucrt ? CRT_UCRT : CRT_MSVCRT;   /* ends a program without a handler: only the recorded calls (sweep324 bare.*) */
@@ -49,19 +50,105 @@ template <bool clear = false, class T> T checked(T r, T x)
 #define L1(n) static CDECL double tt_##n##l(double x) { X87LibmPrecision p; return checked(p.out(n(p.in(x))), x); }
 F1(acosh, acosh) F1(asinh, asinh) F1(atanh, atanh) F1(expm1, expm1) F1(log1p, log1p) F1(erf, erf) F1(erfc, erfc)
 F1(tgamma, tgamma) F1(lgamma, lgamma) F1(logb, logb)
-L1(acos) L1(asin) L1(atan) L1(cbrt) L1(ceil) L1(cos) L1(cosh) L1(exp) L1(exp2) L1(fabs) L1(floor) L1(log) L1(log10)
-L1(log2) L1(rint) L1(round) L1(sin) L1(sinh) L1(sqrt) L1(tan) L1(tanh) L1(trunc)
+L1(acos) L1(asin) L1(atan) L1(cbrt) L1(cos) L1(cosh) L1(exp) L1(exp2) L1(fabs) L1(log) L1(log10)
+L1(log2) L1(rint) L1(round) L1(sin) L1(sinh) L1(tan) L1(tanh)
+static inline uint64_t f64_bits(double x) { uint64_t u; memcpy(&u, &x, 8); return u; }
+static inline double bits_f64(uint64_t u) { double x; memcpy(&x, &u, 8); return x; }
+static inline uint32_t f32_bits(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
+static inline float bits_f32(uint32_t u) { float x; memcpy(&x, &u, 4); return x; }
+static CDECL __attribute__((noinline, cold)) double sqrtl_neg_cold(double x)
+{
+    X87LibmPrecision p;
+    return checked(p.out(sqrt(p.in(x))), x);
+}
+static CDECL TT_NOSP double tt_sqrtl(double x)
+{
+    if (__builtin_expect(x < 0.0, 0)) return sqrtl_neg_cold(x);
+    double r;
+    __asm__("sqrtsd %1, %0" : "=x"(r) : "x"(x));
+    return r;
+}
+static CDECL TT_NOSP double tt_truncl(double x)
+{
+    uint64_t u = f64_bits(x);
+    int exp = (int)((u >> 52) & 0x7FFu) - 1023;
+    if (exp >= 52) return exp == 1024 ? x + x : x;
+    if (exp < 0) return bits_f64(u & (1ull << 63));
+    uint64_t mask = (1ull << (52 - exp)) - 1ull;
+    return bits_f64(u & ~mask);
+}
+static CDECL TT_NOSP double tt_floorl(double x)
+{
+    uint64_t u = f64_bits(x);
+    int exp = (int)((u >> 52) & 0x7FFu) - 1023;
+    if (exp >= 52) return exp == 1024 ? x + x : x;
+    if (exp < 0) {
+        if ((u << 1) == 0) return x;
+        return (u >> 63) ? -1.0 : 0.0;
+    }
+    uint64_t mask = (1ull << (52 - exp)) - 1ull;
+    if ((u >> 63) && (u & mask)) u += 1ull << (52 - exp);
+    return bits_f64(u & ~mask);
+}
+static CDECL TT_NOSP double tt_ceill(double x)
+{
+    uint64_t u = f64_bits(x);
+    int exp = (int)((u >> 52) & 0x7FFu) - 1023;
+    if (exp >= 52) return exp == 1024 ? x + x : x;
+    if (exp < 0) {
+        if ((u << 1) == 0) return x;
+        return (u >> 63) ? -0.0 : 1.0;
+    }
+    uint64_t mask = (1ull << (52 - exp)) - 1ull;
+    if (!(u >> 63) && (u & mask)) u += 1ull << (52 - exp);
+    return bits_f64(u & ~mask);
+}
 static CDECL double tt_atan2l(double y, double x) { X87LibmPrecision p; return p.out(atan2(p.in(y), p.in(x))); }
-static CDECL double tt_copysignl(double x, double y) { return copysign(x, y); }
-static CDECL double tt_fdiml(double x, double y) { return fdim(x, y); }
-static CDECL float tt_fdimf(float x, float y) { return fdimf(x, y); }
+static CDECL TT_NOSP double tt_copysignl(double x, double y) { return copysign(x, y); }
+static CDECL TT_NOSP double tt_fdiml(double x, double y)
+{
+    if (__builtin_expect(isnan(x) || isnan(y), 0)) return x + y;
+    return x > y ? x - y : 0.0;
+}
+static CDECL TT_NOSP float tt_fdimf(float x, float y)
+{
+    if (__builtin_expect(isnan(x) || isnan(y), 0)) return x + y;
+    return x > y ? x - y : 0.0f;
+}
 static CDECL double tt_fmal(double a, double b, double c) { X87LibmPrecision p; return p.out(fma(p.in(a), p.in(b), p.in(c))); }
-static CDECL double tt_fmaxl(double x, double y) { return fmax(x, y); }
-static CDECL double tt_fminl(double x, double y) { return fmin(x, y); }
+static CDECL TT_NOSP double tt_fmaxl(double x, double y)
+{
+    if (__builtin_expect(isnan(y), 0)) return isnan(x) ? x + y : x;
+    if (__builtin_expect(isnan(x), 0)) return y;
+    if (x > y) return x;
+    if (y > x) return y;
+    return signbit(x) ? y : x;
+}
+static CDECL TT_NOSP double tt_fminl(double x, double y)
+{
+    if (__builtin_expect(isnan(y), 0)) return isnan(x) ? x + y : x;
+    if (__builtin_expect(isnan(x), 0)) return y;
+    if (x < y) return x;
+    if (y < x) return y;
+    return signbit(x) ? x : y;
+}
 static CDECL double tt_fmodl(double x, double y) { return fmod(x, y); }
 static CDECL double tt_frexpl(double x, int *e) { if (!isfinite(x)) { if (e) *e = -1; return x; } return frexp(x, e); }
 static CDECL double tt_hypotl(double x, double y) { X87LibmPrecision p; return p.out(hypot(p.in(x), p.in(y))); }
-static CDECL double tt_ldexpl(double x, int e) { return checked(ldexp(x, e), x); }
+static CDECL __attribute__((noinline, cold)) double ldexpl_cold(double x, int e) { return checked(ldexp(x, e), x); }
+static CDECL TT_NOSP double tt_ldexpl(double x, int e)
+{
+    uint64_t u = f64_bits(x);
+    int exp = (int)((u >> 52) & 0x7FFu);
+    if (__builtin_expect(exp > 0 && exp < 0x7FF, 1)) {
+        int64_t ne = (int64_t)exp + (int64_t)e;
+        if (__builtin_expect(ne > 0 && ne < 0x7FF, 1))
+            return bits_f64((u & ~(0x7FFull << 52)) | ((uint64_t)ne << 52));
+    } else if ((u << 1) == 0) {
+        return x;
+    }
+    return ldexpl_cold(x, e);
+}
 static CDECL double tt_modfl(double x, double *i) { return modf(x, i); }
 static CDECL double tt_powl(double x, double y) { X87LibmPrecision p; return p.out(pow(p.in(x), p.in(y))); }
 static CDECL double tt_remainderl(double x, double y) { return remainder(x, y); }
@@ -88,16 +175,64 @@ static CDECL double tt_nextafterl(double x, double y) { return nextafter(x, y); 
 static CDECL double tt_nexttoward(double x, double y) { return nextafter(x, y); }
 static CDECL float tt_nexttowardf(float x, double y) { return nexttowardf(x, (long double)y); }
 static CDECL double tt_nexttowardl(double x, double y) { return nextafter(x, y); }
-static CDECL double tt_scalbn(double x, int n) { return scalbn(x, n); }
-static CDECL float tt_scalbnf(float x, int n) { return scalbnf(x, n); }
-static CDECL double tt_scalbnl(double x, int n) { return scalbn(x, n); }
+static CDECL __attribute__((noinline, cold)) double scalbn_cold(double x, long n) { return scalbln(x, n); }
+static CDECL __attribute__((noinline, cold)) float scalbnf_cold(float x, long n) { return scalblnf(x, n); }
+static CDECL __attribute__((noinline, cold)) int ilogb_cold(double x) { return ilogb(x); }
+static CDECL __attribute__((noinline, cold)) int ilogbf_cold(float x) { return ilogbf(x); }
+static inline double scalbn_fast(double x, long n)
+{
+    uint64_t u = f64_bits(x);
+    int e = (int)((u >> 52) & 0x7FFu);
+    if (__builtin_expect(e > 0 && e < 0x7FF, 1)) {
+        int64_t ne = (int64_t)e + (int64_t)n;
+        if (__builtin_expect(ne > 0 && ne < 0x7FF, 1))
+            return bits_f64((u & ~(0x7FFull << 52)) | ((uint64_t)ne << 52));
+    } else if ((u << 1) == 0) {
+        return x;
+    }
+    return scalbn_cold(x, n);
+}
+static inline float scalbnf_fast(float x, long n)
+{
+    uint32_t u = f32_bits(x);
+    int e = (int)((u >> 23) & 0xFFu);
+    if (__builtin_expect(e > 0 && e < 0xFF, 1)) {
+        int64_t ne = (int64_t)e + (int64_t)n;
+        if (__builtin_expect(ne > 0 && ne < 0xFF, 1))
+            return bits_f32((u & ~(0xFFu << 23)) | ((uint32_t)ne << 23));
+    } else if ((u << 1) == 0) {
+        return x;
+    }
+    return scalbnf_cold(x, n);
+}
+static CDECL TT_NOSP double tt_scalbn(double x, int n) { return scalbn_fast(x, n); }
+static CDECL TT_NOSP float tt_scalbnf(float x, int n) { return scalbnf_fast(x, n); }
+static CDECL TT_NOSP double tt_scalbnl(double x, int n) { return scalbn_fast(x, n); }
 /* scalbln's exponent is a long: 32-bit on Windows */
-static CDECL double tt_scalbln(double x, LONG n) { return scalbln(x, n); }
-static CDECL float tt_scalblnf(float x, LONG n) { return scalblnf(x, n); }
-static CDECL double tt_scalblnl(double x, LONG n) { return scalbln(x, n); }
-static CDECL int tt_ilogb(double x) { return ilogb(x); }
-static CDECL int tt_ilogbf(float x) { return ilogbf(x); }
-static CDECL int tt_ilogbl(double x) { return ilogb(x); }
+static CDECL TT_NOSP double tt_scalbln(double x, LONG n) { return scalbn_fast(x, n); }
+static CDECL TT_NOSP float tt_scalblnf(float x, LONG n) { return scalbnf_fast(x, n); }
+static CDECL TT_NOSP double tt_scalblnl(double x, LONG n) { return scalbn_fast(x, n); }
+static inline int ilogb_fast(double x)
+{
+    uint64_t u = f64_bits(x);
+    int e = (int)((u >> 52) & 0x7FFu);
+    if (__builtin_expect(e > 0 && e < 0x7FF, 1)) return e - 1023;
+    uint64_t m = u & ((1ull << 52) - 1ull);
+    if (e == 0 && m != 0) return -1011 - __builtin_clzll(m);
+    return ilogb_cold(x);
+}
+static inline int ilogbf_fast(float x)
+{
+    uint32_t u = f32_bits(x);
+    int e = (int)((u >> 23) & 0xFFu);
+    if (__builtin_expect(e > 0 && e < 0xFF, 1)) return e - 127;
+    uint32_t m = u & 0x7FFFFFu;
+    if (e == 0 && m != 0) return -118 - __builtin_clz(m);
+    return ilogbf_cold(x);
+}
+static CDECL TT_NOSP int tt_ilogb(double x) { return ilogb_fast(x); }
+static CDECL TT_NOSP int tt_ilogbf(float x) { return ilogbf_fast(x); }
+static CDECL TT_NOSP int tt_ilogbl(double x) { return ilogb_fast(x); }
 /* nan("n-char-sequence"): a quiet NaN; the sequence sets the payload as with strtod("NAN(...)") */
 static CDECL double tt_nan(const char *s) { if (!s) { fail(EINVAL_); return 0; } return nan(s); }
 static CDECL float tt_nanf(const char *s) { if (!s) { fail(EINVAL_); return 0; } return nanf(s); }

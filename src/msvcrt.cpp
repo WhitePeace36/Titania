@@ -134,9 +134,17 @@ static CDECL __attribute__((noinline, cold)) void crt_lock_slow(int idx)
     uint32_t c = 0;
     if (!__atomic_compare_exchange_n(&s->state, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         if (c != 2u) c = __atomic_exchange_n(&s->state, 2u, __ATOMIC_ACQUIRE);
-        while (c != 0u) {
-            tt_futex_wait(&s->state, 2u, NULL);
-            c = __atomic_exchange_n(&s->state, 2u, __ATOMIC_ACQUIRE);
+        if (c != 0u) {
+            extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;
+            uintptr_t prev_futex = tt_blocked_futex;
+            tt_blocked_futex = (uintptr_t)&s->state;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            do {
+                tt_futex_wait(&s->state, 2u, NULL);
+                c = __atomic_exchange_n(&s->state, 2u, __ATOMIC_ACQUIRE);
+            } while (c != 0u);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_blocked_futex = prev_futex;
         }
     }
     __atomic_store_n(&s->owner, self, __ATOMIC_RELAXED);
@@ -144,7 +152,7 @@ static CDECL __attribute__((noinline, cold)) void crt_lock_slow(int idx)
 }
 static CDECL __attribute__((noinline, cold)) void crt_unlock_wake(int idx)
 {
-    tt_futex_wake(&crt_locks[idx].state, INT_MAX);
+    tt_futex_wake(&crt_locks[idx].state, 1);
 }
 static CDECL __attribute__((no_stack_protector)) void tt__lock(int n)
 {

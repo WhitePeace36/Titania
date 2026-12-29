@@ -22335,3 +22335,11 @@ tests/test_h35_p1_av05_06_qtz_1440.c  ^test_h35_p1_av05_06_qtz_1440\b
 src/dstorage.cpp                        ^test_h35_p1_dstorage_io_1440\b
 src/msvcrt_io.cpp                       ^test_h35_p1_dstorage_io_1440\b
 tests/test_h35_p1_dstorage_io_1440.c    ^test_h35_p1_dstorage_io_1440\b
+
+# test_h35_p1_heap_crt_gdip_1440: Bug Hunt 34+35 P1/P2 (kernel32_heap, msvcrt, crt_c99, gdiplus)
+src/kernel32_heap.cpp                 ^test_h35_p1_heap_crt_gdip_1440\b
+src/msvcrt.cpp                        ^test_h35_p1_heap_crt_gdip_1440\b
+src/crt_c99.cpp                       ^test_h35_p1_heap_crt_gdip_1440\b
+src/gdiplus.cpp                       ^test_h35_p1_heap_crt_gdip_1440\b
+src/gdiplus.h                         ^test_h35_p1_heap_crt_gdip_1440\b
+tests/test_h35_p1_heap_crt_gdip_1440.c ^test_h35_p1_heap_crt_gdip_1440\b

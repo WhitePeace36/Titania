@@ -23,33 +23,97 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <new>
+#define TT_NOSP __attribute__((no_stack_protector))
 
-static pthread_rwlock_t g_gp_live_lock = PTHREAD_RWLOCK_INITIALIZER;
-static std::unordered_map<const void *, uint8_t> *g_gp_live;
-void gp_obj_reg(const void *p, uint8_t kind)
+/* 64-stripe live object table + lock-free per-stripe seqlock cache so gp_obj_valid_ms stays
+ * 0-lock / 0-XMM-spill on the hot path with zero artificial object cap (H34-PERF-08). */
+static constexpr unsigned GP_LIVE_STRIPES = 64u;
+static constexpr unsigned GP_LIVE_CACHE_SLOTS = 16u;
+struct GpLiveCacheSlot {
+    uint32_t seq;
+    uint8_t kind;
+    uintptr_t ptr;
+};
+struct alignas(64) GpLiveStripe {
+    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    std::unordered_map<const void *, uint8_t> *map = nullptr;
+    alignas(64) GpLiveCacheSlot cache[GP_LIVE_CACHE_SLOTS] = {};
+};
+static GpLiveStripe g_gp_live[GP_LIVE_STRIPES];
+
+static inline unsigned gp_live_hash(const void *p)
+{
+#if TT_64
+    uint64_t h = ((uint64_t)(uintptr_t)p >> 3) * 0x9e3779b97f4a7c15ull;
+    return (unsigned)(h >> 54);   /* 10 bits: 64 stripes * 16 slots */
+#else
+    uint32_t h = ((uint32_t)(uintptr_t)p >> 2) * 0x9e3779b9u;
+    return (unsigned)(h >> 22);   /* 10 bits: 64 stripes * 16 slots */
+#endif
+}
+
+WINAPI void gp_obj_reg(const void *p, uint8_t kind)
 {
     if (!p) return;
-    tt::ScopedWrLock l(g_gp_live_lock);
-    if (!g_gp_live) g_gp_live = new std::unordered_map<const void *, uint8_t>();
-    (*g_gp_live)[p] = kind;
+    unsigned h = gp_live_hash(p);
+    GpLiveStripe &st = g_gp_live[h & (GP_LIVE_STRIPES - 1u)];
+    GpLiveCacheSlot &cs = st.cache[(h >> 6) & (GP_LIVE_CACHE_SLOTS - 1u)];
+    tt::ScopedWrLock l(st.lock);
+    if (!st.map) st.map = new (std::nothrow) std::unordered_map<const void *, uint8_t>();
+    if (!st.map) return;
+    (*st.map)[p] = kind;
+    uint32_t s = __atomic_load_n(&cs.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&cs.seq, s + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&cs.ptr, (uintptr_t)p, __ATOMIC_RELAXED);
+    __atomic_store_n(&cs.kind, kind, __ATOMIC_RELAXED);
+    __atomic_store_n(&cs.seq, s + 2u, __ATOMIC_RELEASE);
 }
-bool gp_obj_unreg(const void *p, uint8_t kind)
+WINAPI bool gp_obj_unreg(const void *p, uint8_t kind)
 {
     if (!p) return false;
-    tt::ScopedWrLock l(g_gp_live_lock);
-    if (!g_gp_live) return false;
-    auto it = g_gp_live->find(p);
-    if (it == g_gp_live->end() || it->second != kind) return false;
-    g_gp_live->erase(it);
+    unsigned h = gp_live_hash(p);
+    GpLiveStripe &st = g_gp_live[h & (GP_LIVE_STRIPES - 1u)];
+    GpLiveCacheSlot &cs = st.cache[(h >> 6) & (GP_LIVE_CACHE_SLOTS - 1u)];
+    tt::ScopedWrLock l(st.lock);
+    if (!st.map) return false;
+    auto it = st.map->find(p);
+    if (it == st.map->end() || it->second != kind) return false;
+    st.map->erase(it);
+    if (__atomic_load_n(&cs.ptr, __ATOMIC_RELAXED) == (uintptr_t)p) {
+        uint32_t s = __atomic_load_n(&cs.seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&cs.seq, s + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&cs.ptr, (uintptr_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&cs.kind, (uint8_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&cs.seq, s + 2u, __ATOMIC_RELEASE);
+    }
     return true;
 }
-bool gp_obj_valid(const void *p, uint8_t kind)
+static WINAPI __attribute__((noinline, cold)) bool gp_obj_valid_slow(const void *p, uint8_t kind)
 {
-    if (!p) return false;
-    tt::ScopedRdLock l(g_gp_live_lock);
-    if (!g_gp_live) return false;
-    auto it = g_gp_live->find(p);
-    return it != g_gp_live->end() && it->second == kind;
+    unsigned h = gp_live_hash(p);
+    GpLiveStripe &st = g_gp_live[h & (GP_LIVE_STRIPES - 1u)];
+    tt::ScopedRdLock l(st.lock);
+    if (!st.map) return false;
+    auto it = st.map->find(p);
+    return it != st.map->end() && it->second == kind;
+}
+WINAPI TT_NOSP bool gp_obj_valid_ms(const void *p, uint8_t kind)
+{
+    unsigned h = gp_live_hash(p);
+    const GpLiveStripe &st = g_gp_live[h & (GP_LIVE_STRIPES - 1u)];
+    const GpLiveCacheSlot &cs = st.cache[(h >> 6) & (GP_LIVE_CACHE_SLOTS - 1u)];
+    uint32_t s1 = __atomic_load_n(&cs.seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((s1 & 1u) == 0u, 1)) {
+        uintptr_t cp = __atomic_load_n(&cs.ptr, __ATOMIC_RELAXED);
+        uint8_t ck = __atomic_load_n(&cs.kind, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&cs.seq, __ATOMIC_RELAXED);
+        if (__builtin_expect(s1 == s2 && cp == (uintptr_t)p && ck == kind, 1))
+            return true;
+    }
+    return gp_obj_valid_slow(p, kind);
 }
 
 void *gp_api(const char *dll, const char *name) { return tt_builtin_lookup(dll, name); }
@@ -662,8 +726,7 @@ WINAPI void notification_unhook(ULONG_PTR) {}
 static pthread_mutex_t startup_lock = PTHREAD_MUTEX_INITIALIZER;
 static ULONG_PTR *active_startup_tokens;
 static size_t active_startup_tokens_len, active_startup_tokens_cap;
-static int startup_refs = 0;
-bool gp_initialized() { return __atomic_load_n(&startup_refs, __ATOMIC_ACQUIRE) > 0; }
+int g_gp_startup_refs = 0;
 
 static bool active_startup_token_has(ULONG_PTR tok)
 {
@@ -733,12 +796,12 @@ static WINAPI GpStatus tt_GdiplusStartup(ULONG_PTR *token, const StartupInput *i
             tok = __atomic_add_fetch(&startup_tokens, 1, __ATOMIC_RELAXED);
         } while (!tok || active_startup_token_has(tok));
         if (!active_startup_token_add(tok)) return OutOfMemory;
-        __atomic_add_fetch(&startup_refs, 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&g_gp_startup_refs, 1, __ATOMIC_RELEASE);
     }
     if (!tt_poke(token, tok)) {
         tt::ScopedLock l(startup_lock);
         if (active_startup_token_erase(tok))
-            __atomic_sub_fetch(&startup_refs, 1, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&g_gp_startup_refs, 1, __ATOMIC_RELEASE);
         return InvalidParameter;
     }
     tt_set_last_error(0);
@@ -749,12 +812,14 @@ static WINAPI void tt_GdiplusShutdown(ULONG_PTR token)
     if (!token) return;
     tt::ScopedLock l(startup_lock);
     if (active_startup_token_erase(token))
-        __atomic_sub_fetch(&startup_refs, 1, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(&g_gp_startup_refs, 1, __ATOMIC_RELEASE);
 }
 static WINAPI GpStatus tt_GdiplusNotificationHook(ULONG_PTR *token) { return notification_hook(token); }
 static WINAPI void tt_GdiplusNotificationUnhook(ULONG_PTR) {}
-static WINAPI void *tt_GdipAlloc(SIZE_T n) { if (!gp_initialized()) return nullptr; return tt_heap_alloc(n ? n : 1, false); }
-static WINAPI void tt_GdipFree(void *p) { tt_heap_free(p); }
+extern WINAPI void *tt_heap_alloc_ms(size_t n, bool zero);
+extern WINAPI void tt_heap_free_ms(void *p);
+static WINAPI TT_NOSP void *tt_GdipAlloc(SIZE_T n) { if (!gp_initialized()) return nullptr; return tt_heap_alloc_ms(n ? n : 1, false); }
+static WINAPI TT_NOSP void tt_GdipFree(void *p) { tt_heap_free_ms(p); }
 
 /* ================================================================== creating and loading */
 static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, PixelFormat fmt, BYTE *scan0, GpBitmap **out)
@@ -928,24 +993,39 @@ static WINAPI GpStatus tt_GdipDisposeImage(GpImage *img)
 }
 
 /* ================================================================== image information */
-static WINAPI GpStatus tt_GdipGetImageWidth(GpImage *img, UINT *w)
+static WINAPI __attribute__((noinline, cold)) bool gp_meta_recording_ms(const GpBitmap *b) { return gp_meta_recording(b); }
+static inline bool gp_is_meta_recording(const GpBitmap *b) { return __builtin_expect(b->meta != nullptr, 0) && gp_meta_recording_ms(b); }
+static WINAPI TT_NOSP GpStatus tt_GdipGetImageWidth(GpImage *img, UINT *w)
 {
-    if (!img || !w || gp_meta_recording((GpBitmap *)img)) return InvalidParameter;
+    if (!img || !w || gp_is_meta_recording((GpBitmap *)img)) return InvalidParameter;
     *w = ((GpBitmap *)img)->w;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetImageHeight(GpImage *img, UINT *h)
+static WINAPI TT_NOSP GpStatus tt_GdipGetImageHeight(GpImage *img, UINT *h)
 {
-    if (!img || !h || gp_meta_recording((GpBitmap *)img)) return InvalidParameter;
+    if (!img || !h || gp_is_meta_recording((GpBitmap *)img)) return InvalidParameter;
     *h = ((GpBitmap *)img)->h;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetImageDimension(GpImage *img, REAL *w, REAL *h)
+static WINAPI __attribute__((noinline, cold)) GpStatus get_image_dim_slow(GpImage *img, REAL *w, REAL *h)
 {
-    if (!img || !w || !h || !tt_mem_writable(w, sizeof(*w)) || !tt_mem_writable(h, sizeof(*h))) return InvalidParameter;
+    if (!tt_mem_writable(w, sizeof(*w)) || !tt_mem_writable(h, sizeof(*h))) return InvalidParameter;
     REAL vw = (REAL)((GpBitmap *)img)->w, vh = (REAL)((GpBitmap *)img)->h;
     if (!tt_poke_copy(w, &vw, sizeof(vw)) || !tt_poke_copy(h, &vh, sizeof(vh))) return InvalidParameter;
     return Ok;
+}
+static WINAPI TT_NOSP GpStatus tt_GdipGetImageDimension(GpImage *img, REAL *w, REAL *h)
+{
+    if (!img || !w || !h) return InvalidParameter;
+    uintptr_t wa = (uintptr_t)w, ha = (uintptr_t)h;
+    if (__builtin_expect(((wa ^ ha) & ~(uintptr_t)0xFFFu) == 0 &&
+                         (wa & 0xFFFu) <= 0x1000u - sizeof(*w) &&
+                         (ha & 0xFFFu) <= 0x1000u - sizeof(*h), 1)) {
+        REAL vw = (REAL)((GpBitmap *)img)->w, vh = (REAL)((GpBitmap *)img)->h;
+        if (!tt_poke(w, vw) || !tt_poke(h, vh)) return InvalidParameter;
+        return Ok;
+    }
+    return get_image_dim_slow(img, w, h);
 }
 static WINAPI GpStatus tt_GdipGetImageBounds(GpImage *img, GpRectF *r, INT *unit)
 {
@@ -958,22 +1038,28 @@ static WINAPI GpStatus tt_GdipGetImageBounds(GpImage *img, GpRectF *r, INT *unit
 }
 static WINAPI GpStatus tt_GdipGetImagePixelFormat(GpImage *img, PixelFormat *f) { if (!img || !f) return InvalidParameter; *f = ((GpBitmap *)img)->fmt; return Ok; }
 static WINAPI GpStatus tt_GdipGetImageType(GpImage *img, INT *t) { if (!img || !t) return InvalidParameter; *t = img->type; return Ok; }
-static WINAPI GpStatus tt_GdipGetImageRawFormat(GpImage *img, GUID *g)
+static WINAPI __attribute__((noinline, cold)) GpStatus poke_guid_slow(GUID *dst, const GUID *src)
 {
-    if (!img || !g || !tt_mem_writable(g, sizeof(*g))) return InvalidParameter;
-    if (!tt_poke_copy(g, &img->raw, sizeof(*g))) return InvalidParameter;
+    if (!tt_mem_writable(dst, sizeof(*dst)) || !tt_poke_copy(dst, src, sizeof(*dst))) return InvalidParameter;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetImageFlags(GpImage *img, UINT *f) { if (!img || !f) return InvalidParameter; *f = img->flags; return Ok; }
-static WINAPI GpStatus tt_GdipGetImageHorizontalResolution(GpImage *img, REAL *r)
+static WINAPI TT_NOSP GpStatus tt_GdipGetImageRawFormat(GpImage *img, GUID *g)
 {
-    if (!img || !r || gp_meta_recording((GpBitmap *)img)) return InvalidParameter;
+    if (!img || !g) return InvalidParameter;
+    if (__builtin_expect(((uintptr_t)g & 0xFFFu) <= 0x1000u - sizeof(*g), 1))
+        return tt_poke_copy(g, &img->raw, sizeof(*g)) ? Ok : InvalidParameter;
+    return poke_guid_slow(g, &img->raw);
+}
+static WINAPI GpStatus tt_GdipGetImageFlags(GpImage *img, UINT *f) { if (!img || !f) return InvalidParameter; *f = img->flags; return Ok; }
+static WINAPI TT_NOSP GpStatus tt_GdipGetImageHorizontalResolution(GpImage *img, REAL *r)
+{
+    if (!img || !r || gp_is_meta_recording((GpBitmap *)img)) return InvalidParameter;
     *r = img->dpix;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetImageVerticalResolution(GpImage *img, REAL *r)
+static WINAPI TT_NOSP GpStatus tt_GdipGetImageVerticalResolution(GpImage *img, REAL *r)
 {
-    if (!img || !r || gp_meta_recording((GpBitmap *)img)) return InvalidParameter;
+    if (!img || !r || gp_is_meta_recording((GpBitmap *)img)) return InvalidParameter;
     *r = img->dpiy;
     return Ok;
 }
@@ -985,12 +1071,13 @@ static WINAPI GpStatus tt_GdipBitmapSetResolution(GpBitmap *b, REAL x, REAL y)
 }
 static WINAPI GpStatus tt_GdipImageGetFrameDimensionsCount(GpImage *img, UINT *n) { if (!img || !n) return InvalidParameter; *n = 1; return Ok; }
 static const GUID &frame_dimension(GpImage *img) { return img->raw == ImageFormatGIF ? FrameDimensionTime : FrameDimensionPage; }
-static WINAPI GpStatus tt_GdipImageGetFrameDimensionsList(GpImage *img, GUID *list, UINT n)
+static WINAPI TT_NOSP GpStatus tt_GdipImageGetFrameDimensionsList(GpImage *img, GUID *list, UINT n)
 {
-    if (!img || !list || n != 1 || !tt_mem_writable(list, sizeof(*list))) return InvalidParameter;
+    if (!img || !list || n != 1) return InvalidParameter;
     const GUID &dim = frame_dimension(img);
-    if (!tt_poke_copy(list, &dim, sizeof(dim))) return InvalidParameter;
-    return Ok;
+    if (__builtin_expect(((uintptr_t)list & 0xFFFu) <= 0x1000u - sizeof(dim), 1))
+        return tt_poke_copy(list, &dim, sizeof(dim)) ? Ok : InvalidParameter;
+    return poke_guid_slow(list, &dim);
 }
 static WINAPI GpStatus tt_GdipImageGetFrameCount(GpImage *img, const GUID *dim, UINT *n)
 {
@@ -1055,18 +1142,28 @@ static WINAPI GpStatus tt_GdipSetImagePalette(GpImage *img, const UINT *pal)
 }
 
 /* ================================================================== pixels */
-static WINAPI GpStatus tt_GdipBitmapGetPixel(GpBitmap *b, INT x, INT y, ARGB *c)
+static WINAPI __attribute__((noinline, cold)) GpStatus bitmap_get_pixel_slow(GpBitmap *b, INT x, INT y, ARGB *c)
 {
-    if (!b || !c || x < 0 || y < 0 || (UINT)x >= b->w || (UINT)y >= b->h || !tt_mem_writable(c, sizeof(*c))) return InvalidParameter;
+    if (!tt_mem_writable(c, sizeof(*c))) return InvalidParameter;
     if (b->locked) return WrongState;
     ARGB px = 0;
     GpStatus st = gp_bitmap_read(b, GpRect{ x, y, 1, 1 }, wic_pf_find(GUID_WICPixelFormat32bppBGRA), (BYTE *)&px, 4);
     if (st == Ok && !tt_poke(c, px)) return InvalidParameter;
     return st;
 }
-static WINAPI GpStatus tt_GdipBitmapSetPixel(GpBitmap *b, INT x, INT y, ARGB c)
+static WINAPI TT_NOSP GpStatus tt_GdipBitmapGetPixel(GpBitmap *b, INT x, INT y, ARGB *c)
 {
-    if (!b || x < 0 || y < 0 || (UINT)x >= b->w || (UINT)y >= b->h) return InvalidParameter;
+    if (!b || !c || x < 0 || y < 0 || (UINT)x >= b->w || (UINT)y >= b->h) return InvalidParameter;
+    if (__builtin_expect(!b->locked && (b->fmt == PF_32bppARGB || b->fmt == PF_32bppRGB), 1)) {
+        ARGB px;
+        memcpy(&px, b->bits + (intptr_t)y * b->stride + (size_t)x * 4, 4);
+        if (b->fmt == PF_32bppRGB) px |= 0xff000000u;
+        return tt_poke(c, px) ? Ok : InvalidParameter;
+    }
+    return bitmap_get_pixel_slow(b, x, y, c);
+}
+static WINAPI __attribute__((noinline, cold)) GpStatus bitmap_set_pixel_slow(GpBitmap *b, INT x, INT y, ARGB c)
+{
     if (b->locked) return WrongState;
     if (is_indexed(b->fmt)) {
         if (b->pal.empty()) return InvalidParameter;
@@ -1087,6 +1184,17 @@ static WINAPI GpStatus tt_GdipBitmapSetPixel(GpBitmap *b, INT x, INT y, ARGB c)
         return Ok;
     }
     return gp_bitmap_write(b, GpRect{ x, y, 1, 1 }, wic_pf_find(GUID_WICPixelFormat32bppBGRA), (const BYTE *)&c, 4);
+}
+static WINAPI TT_NOSP GpStatus tt_GdipBitmapSetPixel(GpBitmap *b, INT x, INT y, ARGB c)
+{
+    if (!b || x < 0 || y < 0 || (UINT)x >= b->w || (UINT)y >= b->h) return InvalidParameter;
+    if (__builtin_expect(!b->locked && (b->fmt == PF_32bppARGB || b->fmt == PF_32bppRGB), 1)) {
+        if (b->fmt == PF_32bppRGB) c |= 0xff000000u;
+        memcpy(b->bits + (intptr_t)y * b->stride + (size_t)x * 4, &c, 4);
+        b->dirty();
+        return Ok;
+    }
+    return bitmap_set_pixel_slow(b, x, y, c);
 }
 
 static bool probe_user_scan0(const void *scan0, INT stride, UINT width, UINT height, UINT bpp, bool need_write, bool need_read)

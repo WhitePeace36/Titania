@@ -143,15 +143,17 @@ struct GpBitmap : GpImage {
 };
 
 GpStatus gp_status(HRESULT hr);
-bool gp_initialized();
+extern int g_gp_startup_refs;
+static inline bool gp_initialized() { return __atomic_load_n(&g_gp_startup_refs, __ATOMIC_ACQUIRE) > 0; }
 enum : uint8_t {
     GP_KIND_BRUSH = 1, GP_KIND_CAP = 2, GP_KIND_CACHEDBMP = 3, GP_KIND_PATH = 4, GP_KIND_FAMILY = 5,
     GP_KIND_GRAPHICS = 6, GP_KIND_MATRIX = 7, GP_KIND_FONT = 8, GP_KIND_EFFECT = 9, GP_KIND_PATHITER = 10,
     GP_KIND_PEN = 11, GP_KIND_REGION = 12, GP_KIND_STRFMT = 13, GP_KIND_IMGATTR = 14, GP_KIND_IMAGE = 15
 };
-void gp_obj_reg(const void *p, uint8_t kind);
-bool gp_obj_unreg(const void *p, uint8_t kind);
-bool gp_obj_valid(const void *p, uint8_t kind);
+WINAPI void gp_obj_reg(const void *p, uint8_t kind);
+WINAPI bool gp_obj_unreg(const void *p, uint8_t kind);
+WINAPI bool gp_obj_valid_ms(const void *p, uint8_t kind);
+static inline bool gp_obj_valid(const void *p, uint8_t kind) { return p && gp_obj_valid_ms(p, kind); }
 /* metafiles (src/gdiplus_metafile.cpp) */
 GpMeta *gp_meta_clone(const GpMeta *m);
 void gp_meta_free(GpMeta *m);

@@ -243,33 +243,39 @@ struct xseg_at { uintptr_t base; xseg *s; };
  * the program holds it across calls) */
 struct xheap {
     nt_heap_hdr hdr;                   /* Win11 26100 _HEAP prefix at offset 0 for raw-memory readers */
-    xseg seg0;                         /* (its prev: the last segment, NULL: itself) */
-    size_t sig;
-    pthread_mutex_t lock;
-    pthread_t owner; unsigned locks;   /* HeapLock: the holder and its count */
-    BYTE walk_seg_idx;
-    pthread_mutex_t inner;             /* while a thread holds the heap by HeapLock: its calls and the ones that pass it (heap_noser) */
+    size_t keep;
+    size_t next_grow;
+    typedef NTSTATUS (WINAPI *commit_routine_t)(void *base, void **addr, SIZE_T *size);
+    commit_routine_t commit_routine;   /* RtlCreateHeap RTL_HEAP_PARAMETERS.CommitRoutine */
     xheap *next_heap, *prev_heap;      /* every private heap, oldest first (GetProcessHeaps), under heaps_lock */
-    xseg *walk_seg;                    /* cached segment for O(1) HeapWalk stepping (cleared on xseg add/unlink), with walk_seg_idx */
+    /* Read-mostly fast-path cache line (H35-CONT-12): isolated from lock/inner and atomic offlock */
+    size_t sig;
     lfh_state *lfh;                    /* non-NULL on the process heap: Windows LFH segregated small-size-class slabs */
+    pthread_t owner;                   /* HeapLock holder (written only on HeapLock/HeapUnlock) */
+    size_t fast_limit;                 /* read-only after init: completes fast-path line on x64 before lock */
     unsigned gen;                      /* this heap's number: a thread cache of a heap gone before is dropped */
     DWORD flags;
     bool fixed;
     bool is_process;
     bool external_base;                /* caller supplied HeapBase: do not VirtualFree on destroy */
     bool lfh_on;                       /* private heap: HeapQueryInformation says LFH (asked for, or lfh_auto_note) */
-    uint32_t offlock;                  /* bits 0..30: active off-lock ops pinning h against xheap_destroy; bit 31: XH_DYING */
+#if !TT_64
+    uint8_t pad_fast_line_[36];        /* isolate fast-path line (256..284) from lock (320) on i386 */
+#endif
+    pthread_mutex_t lock;
+    unsigned locks;                    /* HeapLock recursion count */
+    uint16_t waits;                    /* times a call had to wait for the lock, up to XTB_WAITS */
+    BYTE walk_seg_idx;
+    xseg *walk_seg;                    /* cached segment for O(1) HeapWalk stepping (cleared on xseg add/unlink), with walk_seg_idx */
+    pthread_mutex_t inner;             /* while a thread holds the heap by HeapLock: its calls and the ones that pass it (heap_noser) */
+    xseg seg0;                         /* (its prev: the last segment, NULL: itself) */
     xseg *dead_segs;                   /* empty extra segments unlinked under h->lock, VirtualFree'd after unlock */
     lfh_slab *dead_lfh_slabs;          /* unlinked empty LFH slabs queued under h->lock, VirtualFree'd after unlock */
-    size_t keep;
-    size_t next_grow;
-    typedef NTSTATUS (WINAPI *commit_routine_t)(void *base, void **addr, SIZE_T *size);
-    commit_routine_t commit_routine;   /* RtlCreateHeap RTL_HEAP_PARAMETERS.CommitRoutine */
     unsigned lfh_class, lfh_run;       /* lfh_auto_note: the last small size class and its run of allocations */
     ssize_t fast_room, fast_max;       /* the fast lists hold fast_max - fast_room bytes. fast_max 0: they take no more (xh_fast_full) */
-    size_t fast_limit, fast_again;     /* fast_max otherwise; the bytes of small blocks allocated since they were full */
-    unsigned waits;                    /* times a call had to wait for the lock, up to XTB_WAITS */
+    size_t fast_again;                 /* bytes of small blocks allocated since fast lists were full */
     unsigned none_bin;
+    uint32_t offlock;                  /* bits 0..30: active off-lock ops pinning h against xheap_destroy; bit 31: XH_DYING */
     xchunk *given;                     /* chunks thread caches gave back: a chain pushed without the lock, taken in under it */
     xseg_at *segs;                     /* the extra segments by address, in the runtime's memory */
     unsigned nsegs, segs_cap;
@@ -300,7 +306,14 @@ static void xh_drain_retired_pins()
         list = next;
     }
 }
-static_assert(offsetof(xheap, lfh) / 64 == offsetof(xheap, gen) / 64 && offsetof(xheap, is_process) / 64 == offsetof(xheap, gen) / 64, "what every call reads of a private heap: one cache line");
+static_assert(offsetof(xheap, sig) / 64 == offsetof(xheap, lfh) / 64 &&
+              offsetof(xheap, lfh) / 64 == offsetof(xheap, owner) / 64 &&
+              offsetof(xheap, lfh) / 64 == offsetof(xheap, gen) / 64 &&
+              offsetof(xheap, is_process) / 64 == offsetof(xheap, gen) / 64 &&
+              offsetof(xheap, is_process) / 64 != offsetof(xheap, lock) / 64 &&
+              offsetof(xheap, is_process) / 64 != offsetof(xheap, offlock) / 64 &&
+              offsetof(xheap, lock) / 64 != offsetof(xheap, offlock) / 64,
+              "xheap fast-path read-mostly line isolated from lock and offlock");
 static const size_t XW = sizeof(size_t);
 static const size_t XALIGN = 2 * sizeof(void *);
 static const unsigned XSHIFT = sizeof(void *) == 8 ? 4u : 3u;
@@ -3412,7 +3425,27 @@ static TT_AI void *lfh_alloc_next(xheap *ph, size_t n, bool zero)
     if (void *p = lfh_tc_pop(tc, ci)) return lfh_hand_out(p, n, zero);
     return lfh_alloc_slow_here(tc, ph, ci, n, zero);
 }
-static uint32_t g_heap_user_info_count = 0;
+static constexpr unsigned HEAP_UI_BLOOM_WORDS = 64u;
+static constexpr unsigned HEAP_UI_BLOOM_WORD_BITS = (unsigned)(sizeof(uintptr_t) * 8u);
+alignas(64) static size_t g_heap_user_info_count = 0;
+alignas(64) static uintptr_t g_heap_user_info_bloom[HEAP_UI_BLOOM_WORDS];
+static TT_AI unsigned heap_user_info_hash(const void *p)
+{
+#if TT_64
+    uint64_t h = ((uint64_t)(uintptr_t)p >> 4) * 0x9e3779b97f4a7c15ull;
+    return (unsigned)(h >> 52);   /* 12 bits: 0..4095 */
+#else
+    uint32_t h = ((uint32_t)(uintptr_t)p >> 3) * 0x9e3779b9u;
+    return (unsigned)(h >> 21);   /* 11 bits: 0..2047 */
+#endif
+}
+static TT_AI bool heap_user_info_maybe(const void *p)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_heap_user_info_count, __ATOMIC_ACQUIRE), 1)) return false;
+    unsigned h = heap_user_info_hash(p);
+    uintptr_t w = __atomic_load_n(&g_heap_user_info_bloom[h / HEAP_UI_BLOOM_WORD_BITS], __ATOMIC_ACQUIRE);
+    return (w & ((uintptr_t)1u << (h & (HEAP_UI_BLOOM_WORD_BITS - 1u)))) != 0;
+}
 static inline void *lfh_alloc_raw(xheap *h, size_t n, bool zero) { return h->is_process ? lfh_alloc_process(h, n, zero) : lfh_alloc_private(h, n, zero); }
 
 /* The magazine in use is full, or (claimed false) a HeapLock is held: the block is still live, and goes to its slab */
@@ -4102,20 +4135,20 @@ static WINAPI void __attribute__((noinline, cold)) heap_user_info_move(const voi
 static WINAPI void __attribute__((noinline, cold)) heap_user_info_detach_inline_slow(const void *p);
 static TT_AI void heap_user_info_detach_inline(const void *p)
 {
-    if (__builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0, 0)) heap_user_info_detach_inline_slow(p);
+    if (__builtin_expect(heap_user_info_maybe(p), 0)) heap_user_info_detach_inline_slow(p);
 }
 /* a block HeapReAlloc moves takes its RtlSetUserValueHeap values along, before p is freed: freed first, another thread
  * could get p and have its values moved away (bug: moved after the free) */
 static TT_AI void heap_user_info_moved(const void *p, const void *q)
 {
-    if (__builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0, 0)) heap_user_info_move(p, q);
+    if (__builtin_expect(heap_user_info_maybe(p), 0)) heap_user_info_move(p, q);
 }
 /* (RtlSetUserValueHeap/RtlSetUserFlagsHeap values live in the block, so every free drops them: LocalFree/GlobalFree too.
  * Bug: only HeapFree did, a later block at the address inherited them) */
 template <bool FAR = false> static TT_AI DWORD heap_free_status(void *p)   /* (FAR: in a function that hot paths do not enter) */
 {
     if (!p) return 0;
-    if (__builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0, 0)) heap_user_info_erase(p);
+    if (__builtin_expect(heap_user_info_maybe(p), 0)) heap_user_info_erase(p);
     size_t w;
     if (__builtin_expect((uintptr_t)p < 2 * sizeof(size_t) || !peek_inline((const size_t *)p - 1, &w), 0)) return heap_free_other(p, HEAP_NOACCESS);
     if (__builtin_expect(w == heap_magic(p), 1)) {
@@ -4137,7 +4170,7 @@ bool tt_heap_free_checked(void *p) { return !heap_free_status(p); }
 static TT_FAR_FN uintptr_t ms_heap_free_full(uintptr_t p, uintptr_t claimed)
 {
     if (__builtin_expect(claimed != 0, 0)) {
-        if (__builtin_expect(word_set(&g_heap_user_info_count), 0)) heap_user_info_erase((void *)p);
+        if (__builtin_expect(heap_user_info_maybe((void *)p), 0)) heap_user_info_erase((void *)p);
         lfh_slab *s = lfh_slab_of((void *)p);
         return lfh_free_slow(lfh_tc_p, s->heap, (void *)p, s->cls, true);
     }
@@ -4150,7 +4183,7 @@ static TT_AI void heap_free_ms_body(void *p)
     if (lfh_slab *s = lfh_live_slab(p); __builtin_expect(s != NULL, 1)) {
         const xheap *h = s->heap;
         lfh_tcache *tc;
-        if (__builtin_expect(h->is_process && !word_set(&h->owner) && !word_set(&g_heap_user_info_count)
+        if (__builtin_expect(h->is_process && !word_set(&h->owner) && !heap_user_info_maybe(p)
                              && (tc = lfh_tc_p) != NULL && lfh_claim(p), 1)) {
             __atomic_signal_fence(__ATOMIC_ACQ_REL);
             if (__builtin_expect(lfh_tc_push_claimed(tc, s->cls, p), 1)) return;
@@ -4350,7 +4383,7 @@ WINAPI TT_NOSP void *tt_heap_realloc_ms(void *p, size_t n, bool zero_new)
     lfh_slab *s = NULL;
     if (__builtin_expect((uintptr_t)p >= 2 * sizeof(size_t) && peek_inline((const size_t *)p - 1, &w) &&
                          w == heap_magic(p) && lfh_valid_slot(p, &s) && !word_set(&s->heap->owner) &&
-                         !word_set(&g_heap_user_info_count), 1)) {
+                         !heap_user_info_maybe(p), 1)) {
         size_t cap = s->cap;
         if (__builtin_expect(n <= cap && !(cap > 256 && n * 4 < cap), 1)) {
             size_t old = ((size_t *)p)[-2];
@@ -4519,12 +4552,12 @@ static TT_FAR_FN uintptr_t heap_free_slot(uintptr_t h, uintptr_t p)
 {
     if (__builtin_expect(p & 1u, 0)) {
         void *blk = (void *)(p & ~(uintptr_t)1u);
-        if (__builtin_expect(word_set(&g_heap_user_info_count), 0)) heap_user_info_erase(blk);
+        if (__builtin_expect(heap_user_info_maybe(blk), 0)) heap_user_info_erase(blk);
         lfh_slab *s = lfh_slab_of(blk);
         return heap_free_answer(lfh_free_slow(lfh_tc_p, s->heap, blk, s->cls, true));
     }
     if (h && __builtin_expect(heap_noser_needed((HANDLE)h), 0)) return (uintptr_t)heap_noser_call((HANDLE)h, 1, (void *)p, 0, 1);
-    if (__builtin_expect(word_set(&g_heap_user_info_count), 0)) heap_user_info_erase((void *)p);
+    if (__builtin_expect(heap_user_info_maybe((void *)p), 0)) heap_user_info_erase((void *)p);
     lfh_slab *s = lfh_slab_of((void *)p);
     xheap *x = s->heap;
     return heap_free_answer(x->is_process ? lfh_free((void *)p, s) : lfh_free_to(x, (void *)p, s->cls, false));
@@ -4545,7 +4578,7 @@ static WINAPI TT_NOSP BOOL tt_HeapFree(HANDLE h, DWORD f, void *p)
         if (__builtin_expect((s = lfh_live_slab(p)) != NULL, 1)) {
             const xheap *xh = s->heap;
             lfh_tcache *tc;
-            if (__builtin_expect(xh->is_process && !word_set(&xh->owner) && !word_set(&g_heap_user_info_count)
+            if (__builtin_expect(xh->is_process && !word_set(&xh->owner) && !heap_user_info_maybe(p)
                                  && (tc = lfh_tc_p) != NULL && lfh_claim(p), 1)) {
                 __atomic_signal_fence(__ATOMIC_ACQ_REL);
                 if (__builtin_expect(lfh_tc_push_claimed(tc, s->cls, p), 1)) return TRUE;
@@ -4620,7 +4653,7 @@ static WINAPI TT_NOSP void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_
     if (__builtin_expect(!((flags & 1 /* HEAP_NO_SERIALIZE */) && heap_noser_needed(h)) &&
                          (uintptr_t)p >= 2 * sizeof(size_t) && peek_inline((const size_t *)p - 1, &w) &&
                          w == heap_magic(p) && lfh_valid_slot(p, &s) && !word_set(&s->heap->owner) &&
-                         !word_set(&g_heap_user_info_count), 1)) {
+                         !heap_user_info_maybe(p), 1)) {
         size_t cap = s->cap;
         if (__builtin_expect(n <= cap && ((flags & HEAP_REALLOC_IN_PLACE_ONLY) || !(cap > 256 && n * 4 < cap)), 1)) {
             size_t old = ((size_t *)p)[-2];
@@ -5332,6 +5365,32 @@ static pthread_mutex_t g_heap_meta_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HANDLE, ULONG> g_heap_compat;
 static std::unordered_map<const void *, heap_user_info_> g_heap_user_info;
 
+static void heap_user_info_bloom_add_locked(const void *p)
+{
+    unsigned h = heap_user_info_hash(p);
+    unsigned wi = h / HEAP_UI_BLOOM_WORD_BITS;
+    uintptr_t bit = (uintptr_t)1u << (h & (HEAP_UI_BLOOM_WORD_BITS - 1u));
+    uintptr_t cur = __atomic_load_n(&g_heap_user_info_bloom[wi], __ATOMIC_RELAXED);
+    if (!(cur & bit)) __atomic_store_n(&g_heap_user_info_bloom[wi], cur | bit, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_heap_user_info_count, g_heap_user_info.size(), __ATOMIC_RELEASE);
+}
+
+static void heap_user_info_bloom_rebuild_locked()
+{
+    uintptr_t nb[HEAP_UI_BLOOM_WORDS] = {};
+    for (const auto &kv : g_heap_user_info) {
+        unsigned h = heap_user_info_hash(kv.first);
+        nb[h / HEAP_UI_BLOOM_WORD_BITS] |= (uintptr_t)1u << (h & (HEAP_UI_BLOOM_WORD_BITS - 1u));
+    }
+    size_t sz = g_heap_user_info.size();
+    if (!sz) __atomic_store_n(&g_heap_user_info_count, (size_t)0, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < HEAP_UI_BLOOM_WORDS; i++) {
+        if (__atomic_load_n(&g_heap_user_info_bloom[i], __ATOMIC_RELAXED) != nb[i])
+            __atomic_store_n(&g_heap_user_info_bloom[i], nb[i], __ATOMIC_RELEASE);
+    }
+    if (sz) __atomic_store_n(&g_heap_user_info_count, sz, __ATOMIC_RELEASE);
+}
+
 static WINAPI __attribute__((noinline, cold)) void *heap_alloc_user_info(HANDLE h, DWORD flags, SIZE_T n)
 {
     bool zero = (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero;
@@ -5358,7 +5417,7 @@ static WINAPI __attribute__((noinline, cold)) void *heap_alloc_user_info(HANDLE 
     if (!has_user_flags) return p;
     pthread_mutex_lock(&g_heap_meta_lock);
     g_heap_user_info[p] = heap_user_info_{ h, NULL, flags & 0xE00u, add_ui, n + tail_sz };
-    __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
+    heap_user_info_bloom_add_locked(p);
     pthread_mutex_unlock(&g_heap_meta_lock);
     return p;
 }
@@ -5366,13 +5425,13 @@ static WINAPI __attribute__((noinline, cold)) void *heap_alloc_user_info(HANDLE 
 static WINAPI void __attribute__((noinline, cold)) heap_user_info_erase(const void *p)
 {
     pthread_mutex_lock(&g_heap_meta_lock);
-    if (g_heap_user_info.erase(p)) __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
+    if (g_heap_user_info.erase(p)) heap_user_info_bloom_rebuild_locked();
     pthread_mutex_unlock(&g_heap_meta_lock);
 }
 
 static bool heap_user_info_get_val(const void *p, void **out_val, ULONG *out_flags)
 {
-    if (__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) == 0) return false;
+    if (!heap_user_info_maybe(p)) return false;
     bool found = false;
     heap_user_info_ info = {};
     pthread_mutex_lock(&g_heap_meta_lock);
@@ -5430,7 +5489,7 @@ static WINAPI void __attribute__((noinline, cold)) heap_user_info_move(const voi
         v.inline_off = 0;
         g_heap_user_info.erase(it);
         g_heap_user_info[new_p] = v;
-        __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
+        heap_user_info_bloom_rebuild_locked();
     }
     pthread_mutex_unlock(&g_heap_meta_lock);
 }
@@ -5444,7 +5503,7 @@ static void __attribute__((noinline, cold)) heap_meta_purge_heap(HANDLE h, std::
             if (it->second.heap == h) it = g_heap_user_info.erase(it);
             else ++it;
         }
-        __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
+        heap_user_info_bloom_rebuild_locked();
     }
     pthread_mutex_unlock(&g_heap_meta_lock);
     extern void tt_ntdll_heap_destroy_hook(HANDLE h, std::vector<void *> *to_free);
@@ -5680,10 +5739,12 @@ static WINAPI BOOLEAN tt_RtlGetUserInfoHeap(HANDLE h, ULONG f, void *ptr, void *
     }
     heap_user_info_ info = {};
     bool found = false;
-    pthread_mutex_lock(&g_heap_meta_lock);
-    auto it = g_heap_user_info.find(ptr);
-    if (it != g_heap_user_info.end()) { info = it->second; found = true; }
-    pthread_mutex_unlock(&g_heap_meta_lock);
+    if (heap_user_info_maybe(ptr)) {
+        pthread_mutex_lock(&g_heap_meta_lock);
+        auto it = g_heap_user_info.find(ptr);
+        if (it != g_heap_user_info.end()) { info = it->second; found = true; }
+        pthread_mutex_unlock(&g_heap_meta_lock);
+    }
     bool have_val = found;
     if (found && info.has_inline) {
         void *live = NULL;
@@ -5712,7 +5773,7 @@ static WINAPI BOOLEAN tt_RtlSetUserValueHeap(HANDLE h, ULONG f, void *ptr, void 
         has_inline = ins.first->second.has_inline;
         inline_off = ins.first->second.inline_off;
     }
-    __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
+    heap_user_info_bloom_add_locked(ptr);
     pthread_mutex_unlock(&g_heap_meta_lock);
     if (has_inline) {
         NTSTATUS pst = 0;
@@ -5732,7 +5793,7 @@ static WINAPI BOOLEAN tt_RtlSetUserFlagsHeap(HANDLE h, ULONG f, void *ptr, ULONG
     heap_user_info_ &ent = ins.first->second;
     ent.heap = h;
     ent.flags = (ent.flags & ~clear_flags) | set_flags;
-    __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
+    heap_user_info_bloom_add_locked(ptr);
     pthread_mutex_unlock(&g_heap_meta_lock);
     return TRUE;
 }
