@@ -1,5 +1,6 @@
 /* wayland_clipboard.cpp: the clipboard and drag and drop (wl_data_device) (split from wayland.cpp) */
 #include "wayland_internal.h"
+#include "util/keep_errno.h"
 #include "util/poll_eintr.h"
 #include "util/try_alloc.h"
 #include <new>
@@ -39,8 +40,38 @@ static bool has_confirmed_src(void) { for (const clip_src &x : clip_srcs) if (x.
 typedef bool (*tt_wl_clip_test_read_fn)(const char *mime, tt::TryBuf &out, int timeout_ms, size_t cap);
 static tt_wl_clip_test_read_fn clip_test_read_fn;
 static bool clip_test_fail_alloc;
+static bool clip_test_fail_stl;
 static uint32_t clip_test_last_set_serial;
 static int clip_test_drop_fds[2] = { -1, -1 };
+template <typename V>
+static inline bool clip_try_vec_grow(V &v, size_t total)
+{
+    if (__builtin_expect(clip_test_fail_stl, 0)) return false;
+    return tt::try_vec_grow(v, total);
+}
+static bool try_copy_mimes(std::vector<std::string> &dst, const std::vector<std::string> &src)
+{
+    dst.clear();
+    if (__builtin_expect(clip_test_fail_stl, 0)) return false;
+    if (!tt::try_vec_grow(dst, src.size())) return false;
+    for (const std::string &m : src) {
+        std::string s;
+        if (!tt::try_str_reserve(s, m.size())) { dst.clear(); return false; }
+        s.assign(m.data(), m.size());
+        dst.push_back(std::move(s));
+    }
+    return true;
+}
+static bool try_push_str(std::vector<std::string> &v, const char *s)
+{
+    if (__builtin_expect(clip_test_fail_stl, 0)) return false;
+    size_t n = strlen(s);
+    std::string copy;
+    if (!tt::try_str_reserve(copy, n) || !tt::try_vec_grow(v, v.size() + 1)) return false;
+    copy.assign(s, n);
+    v.push_back(std::move(copy));
+    return true;
+}
 void tt_wl_clip_set_test_reader(tt_wl_clip_test_read_fn fn) { __atomic_store_n(&clip_test_read_fn, fn, __ATOMIC_RELEASE); }
 static void src_drop(struct wl_data_source *s)
 {
@@ -53,7 +84,10 @@ static bool is_ours(const clip_offer *c) { if (c) for (const std::string &m : c-
 static uint32_t offer_gen(const clip_offer *c)
 {
     size_t n = strlen(clip_marker);
-    if (c) for (const std::string &m : c->mimes) if (is_marker(m.c_str()) && !strncmp(m.c_str() + n, ";gen=", 5)) return (uint32_t)strtoul(m.c_str() + n + 5, NULL, 10);
+    if (c) for (const std::string &m : c->mimes) if (is_marker(m.c_str()) && !strncmp(m.c_str() + n, ";gen=", 5)) {
+        tt::KeepErrno keep_errno;
+        return (uint32_t)strtoul(m.c_str() + n + 5, NULL, 10);
+    }
     return 0;
 }
 static clip_offer *find_offer(struct wl_data_offer *o)
@@ -73,7 +107,7 @@ static void offer_offer(void *d, struct wl_data_offer *o, const char *mime)
 {
     tt_wl_lock();
     clip_offer *c = find_offer(o);
-    if (c && mime) c->mimes.push_back(mime);
+    if (c && mime) (void)try_push_str(c->mimes, mime);
     tt_wl_unlock();
 }
 static void offer_source_actions(void *d, struct wl_data_offer *o, uint32_t a)
@@ -95,7 +129,8 @@ static void dd_data_offer(void *d, struct wl_data_device *dev, struct wl_data_of
 {
     tt_wl_lock();
     clip_offer *c = __builtin_expect(clip_test_fail_alloc, 0) ? NULL : new (std::nothrow) clip_offer{ o, {} };
-    if (!c) {
+    if (!c || !clip_try_vec_grow(clip_offers, clip_offers.size() + 1)) {
+        delete c;
         if (o) { wl_data_offer_destroy(o); wl_mark_flush(); }
         tt_wl_unlock();
         return;
@@ -122,8 +157,6 @@ static bool offer_has(struct wl_data_offer *o, const char *mime)
     if (c) for (const std::string &m : c->mimes) if (m == mime) return true;
     return false;
 }
-static std::vector<std::string> dnd_mimes(void) { clip_offer *c = find_offer(dnd.offer); return c ? c->mimes : std::vector<std::string>(); }
-static uint32_t dnd_src_actions(void) { clip_offer *c = find_offer(dnd.offer); return c ? c->src_actions : 0; }
 /* pending OLE notifications collected under tt_wl_lock() and dispatched after unlocking */
 struct pending_ole {
     bool send_leave = false; uint64_t leave_id = 0; HWND leave_hwnd = NULL; POINT leave_pt = {};
@@ -147,8 +180,14 @@ static bool dnd_route_ole(pending_ole &po)
         if (dnd.ole) { wl_data_offer_accept(dnd.offer, dnd.serial, NULL); dnd.ole = NULL; }
         return false;
     }
+    clip_offer *c = find_offer(dnd.offer);
+    if (c && !try_copy_mimes(po.cur_mimes, c->mimes)) {
+        if (dnd.ole) { wl_data_offer_accept(dnd.offer, dnd.serial, NULL); dnd.ole = NULL; }
+        return false;
+    }
+    if (!c) po.cur_mimes.clear();
     po.send_cur = true; po.cur_kind = dnd.ole == ole ? 1 : 0; po.cur_id = dnd.id; po.cur_hwnd = ole;
-    po.cur_pt = pt; po.cur_mimes = dnd_mimes(); po.cur_actions = dnd_src_actions();
+    po.cur_pt = pt; po.cur_actions = c ? c->src_actions : 0;
     dnd.ole = ole; dnd.target = nullptr;
     return true;
 }
@@ -218,11 +257,13 @@ static void dd_motion(void *d, struct wl_data_device *dev, uint32_t t, wl_fixed_
  * (GetClipboardData returns NULL) instead of hanging the caller and growing without limit */
 static void set_nonblock(int fd)
 {
+    tt::KeepErrno keep_errno;
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 static bool read_answer(int fd, tt::TryBuf &out, int timeout_ms, size_t cap = 0)
 {
+    tt::KeepErrno keep_errno;
     const int64_t end = mono_ns() + (int64_t)timeout_ms * 1000000;
     out = tt::TryBuf();
     char *buf = (char *)malloc(65536);
@@ -267,9 +308,18 @@ static void dd_drop(void *d, struct wl_data_device *dev)
         POINT pt = {};
         HWND ole = dnd.ww && dnd.ww->win ? tt_ole_drop_target_at(dnd.ww->win, dnd.x, dnd.y, &pt) : NULL;
         clip_offer *c = find_offer(dnd.offer);
+        std::vector<std::string> mimes;
+        if (!clip_try_vec_grow(dnd_dropped, dnd_dropped.size() + 1) ||
+            (c && !try_copy_mimes(mimes, c->mimes))) {
+            pending_ole po = {};
+            dnd_forget(po);
+            tt_wl_unlock();
+            { tt::KeepErrno ke; flush(); }
+            dispatch_ole(po);
+            return;
+        }
         if (c) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == c) { clip_offers.erase(clip_offers.begin() + (long)i); break; }
         dnd_dropped.push_back({ dnd.id, dnd.offer, c });
-        std::vector<std::string> mimes = c ? c->mimes : std::vector<std::string>();
         uint32_t sa = c ? c->src_actions : 0;
         HWND target = ole ? ole : dnd.ole;
         uint64_t id = dnd.id;
@@ -279,7 +329,12 @@ static void dd_drop(void *d, struct wl_data_device *dev)
         return;
     }
     int p[2];
-    if (!dnd.offer || !dnd.target || !dnd.ww || !dnd.ww->win || pipe2(p, O_CLOEXEC) < 0) {
+    bool pipe_ok = false;
+    if (dnd.offer && dnd.target && dnd.ww && dnd.ww->win) {
+        tt::KeepErrno keep_errno;
+        pipe_ok = pipe2(p, O_CLOEXEC) >= 0;
+    }
+    if (!pipe_ok) {
         pending_ole po = {};
         dnd_forget(po);
         tt_wl_unlock();
@@ -291,36 +346,40 @@ static void dd_drop(void *d, struct wl_data_device *dev)
     drop_job *j = __builtin_expect(clip_test_fail_alloc, 0) ? NULL : new (std::nothrow) drop_job{ dnd.offer, p[0], dnd.target, { sr.left + (LONG)dnd.x, sr.top + (LONG)dnd.y }, find_offer(dnd.offer) };
     if (!j) {
         if (__builtin_expect(clip_test_fail_alloc, 0)) { clip_test_drop_fds[0] = p[0]; clip_test_drop_fds[1] = p[1]; }
-        close(p[0]); close(p[1]);
+        { tt::KeepErrno keep_errno; close(p[0]); close(p[1]); }
         pending_ole po = {};
         dnd_forget(po);
         tt_wl_unlock();
-        flush();
+        { tt::KeepErrno keep_errno; flush(); }
         dispatch_ole(po);
         return;
     }
     if (j->rec) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == j->rec) { clip_offers.erase(clip_offers.begin() + (long)i); clip_offers.push_back(j->rec); break; }
     wl_data_offer_receive(dnd.offer, "text/uri-list", p[1]);
-    close(p[1]);
+    { tt::KeepErrno keep_errno; close(p[1]); }
     dnd.offer = NULL; dnd.target = nullptr;   /* the reader owns the offer now */
     tt_wl_unlock();
-    flush();
-    pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&t, &a, drop_reader, j)) {   /* no reader: the offer goes now (the source sees the drop cancelled) */
-        close(j->fd);
-        tt_wl_lock();
-        if (j->rec) offer_free(j->rec); else wl_data_offer_destroy(j->offer);
-        tt_wl_unlock();
+    {
+        tt::KeepErrno keep_errno;
         flush();
-        delete j;
+        pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&t, &a, drop_reader, j)) {   /* no reader: the offer goes now (the source sees the drop cancelled) */
+            close(j->fd);
+            tt_wl_lock();
+            if (j->rec) offer_free(j->rec); else wl_data_offer_destroy(j->offer);
+            tt_wl_unlock();
+            flush();
+            delete j;
+        }
+        pthread_attr_destroy(&a);
     }
-    pthread_attr_destroy(&a);
 }
 
 /* OLE drag and drop (oledrag.cpp): the drop target's answer, reading a (dropped) offer, the end */
 static uint32_t preferred_action(uint32_t a) { return a & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY ? (uint32_t)WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY : (a & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE); }
 void tt_wl_dnd_feedback(uint64_t id, uint32_t actions, const char *mime)
 {
+    tt::KeepErrno keep_errno;
     tt_wl_lock();
     if (dnd.offer && dnd.id == id) {
         wl_data_offer_accept(dnd.offer, dnd.serial, actions ? mime : NULL);
@@ -331,6 +390,7 @@ void tt_wl_dnd_feedback(uint64_t id, uint32_t actions, const char *mime)
 }
 bool tt_wl_dnd_read(uint64_t id, const char *mime, tt::TryBuf &out, int timeout_ms)
 {
+    tt::KeepErrno keep_errno;
     out = tt::TryBuf();
     int p[2];
     tt_wl_lock();
@@ -346,6 +406,7 @@ bool tt_wl_dnd_read(uint64_t id, const char *mime, tt::TryBuf &out, int timeout_
 }
 void tt_wl_dnd_finish(uint64_t id, uint32_t action)
 {
+    tt::KeepErrno keep_errno;
     tt_wl_lock();
     for (size_t i = 0; i < dnd_dropped.size(); i++) {
         if (dnd_dropped[i].id != id) continue;
@@ -386,7 +447,7 @@ static void drag_send(void *d, struct wl_data_source *s, const char *mime, int32
     tt_wl_lock();
     void (*cb)(int, const char *, int, uint32_t) = (s == drag.src && mime && strcmp(mime, clip_marker)) ? drag.cb : NULL;
     tt_wl_unlock();
-    if (!cb) { close(fd); return; }
+    if (!cb) { tt::KeepErrno ke; close(fd); return; }
     cb(TT_DRAG_SEND, mime, fd, 0);
 }
 static void drag_cancelled(void *d, struct wl_data_source *s)
@@ -428,22 +489,35 @@ static void drag_icon_free_locked(void)
     if (drag_icon.buf) buf_retire(drag_icon.buf);
     drag_icon.surface = NULL; drag_icon.buf = NULL;
 }
-static void drag_icon_make_locked(const tt_drag_icon *icon)
+/* Build and premultiply the drag-icon shm memfd off tt_wl_lock() so slow shm I/O never stalls Wayland threads. */
+static int drag_icon_prepare_fd(const tt_drag_icon *icon, size_t *out_size)
 {
-    drag_icon.last = 0;
-    if (!icon || !icon->px || icon->w <= 0 || icon->h <= 0 || icon->w > INT32_MAX / 4 || !wl.shm || !wl.compositor) return;
+    tt::KeepErrno keep_errno;
+    *out_size = 0;
+    if (!icon || !icon->px || icon->w <= 0 || icon->h <= 0 || icon->w > INT32_MAX / 4) return -1;
     size_t npix = 0, size = 0;
-    if (!tt::checked_mul((size_t)icon->w, (size_t)icon->h, &npix) || !tt::checked_mul(npix, (size_t)4, &size) || size > (size_t)INT32_MAX) return;
+    if (!tt::checked_mul((size_t)icon->w, (size_t)icon->h, &npix) || !tt::checked_mul(npix, (size_t)4, &size) || size > (size_t)INT32_MAX) return -1;
     int fd = memfd_create("titania-drag-icon", MFD_CLOEXEC);
-    if (fd < 0) return;
+    if (fd < 0) return -1;
     void *map = tt_fd_fill(fd, size) ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
-    if (map == MAP_FAILED) { close(fd); return; }
+    if (map == MAP_FAILED) { close(fd); return -1; }
     uint32_t *out = (uint32_t *)map;
     for (size_t i = 0; i < npix; i++) {   /* wl_shm ARGB8888 is premultiplied */
         uint32_t p = icon->px[i], a = p >> 24;
         out[i] = a << 24 | (((p >> 16) & 0xFF) * a / 255) << 16 | (((p >> 8) & 0xFF) * a / 255) << 8 | ((p & 0xFF) * a / 255);
     }
     munmap(map, size);
+    *out_size = size;
+    return fd;
+}
+static void drag_icon_attach_locked(const tt_drag_icon *icon, int fd, size_t size)
+{
+    tt::KeepErrno keep_errno;
+    drag_icon.last = 0;
+    if (fd < 0 || !icon || !size || !wl.shm || !wl.compositor) {
+        if (fd >= 0) close(fd);
+        return;
+    }
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
     struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, icon->w, icon->h, icon->w * 4, WL_SHM_FORMAT_ARGB8888) : NULL;
     if (pool) wl_shm_pool_destroy(pool);
@@ -460,18 +534,37 @@ static void drag_icon_make_locked(const tt_drag_icon *icon)
 int tt_wl_test_drag_icon(void) { tt_wl_lock(); int r = drag_icon.last; tt_wl_unlock(); return r; }
 bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, void (*cb)(int, const char *, int, uint32_t), const tt_drag_icon *icon)
 {
+    tt::KeepErrno keep_errno;
     if (!tt_wl_available() || !actions) return false;
     tt_wl_lock();
     struct tt_wl_window *ww = wl.pointer_focus;
-    if ((!wl.data_device && !drag_ignore_test) || !wl.data_device_mgr || !ww || !ww->surface || wl.buttons_down <= 0 || drag.src) { tt_wl_unlock(); return false; }
+    bool can_start = (wl.data_device || drag_ignore_test) && wl.data_device_mgr && ww && ww->surface && wl.buttons_down > 0 && !drag.src;
+    bool want_icon = can_start && icon && icon->px && wl.shm && wl.compositor;
+    tt_wl_unlock();
+    if (!can_start) return false;
+
+    size_t icon_size = 0;
+    int icon_fd = want_icon ? drag_icon_prepare_fd(icon, &icon_size) : -1;
+
+    tt_wl_lock();
+    ww = wl.pointer_focus;
+    if ((!wl.data_device && !drag_ignore_test) || !wl.data_device_mgr || !ww || !ww->surface || wl.buttons_down <= 0 || drag.src) {
+        tt_wl_unlock();
+        if (icon_fd >= 0) close(icon_fd);
+        return false;
+    }
     drag.src = wl_data_device_manager_create_data_source(wl.data_device_mgr);
-    if (!drag.src) { tt_wl_unlock(); return false; }
+    if (!drag.src) {
+        tt_wl_unlock();
+        if (icon_fd >= 0) close(icon_fd);
+        return false;
+    }
     drag.cb = cb; drag.engaged = false;
     wl_data_source_add_listener(drag.src, &drag_listener, NULL);
     for (const std::string &m : mimes) wl_data_source_offer(drag.src, m.c_str());
     wl_data_source_offer(drag.src, clip_marker);
     if (wl_data_source_get_version(drag.src) >= 3) wl_data_source_set_actions(drag.src, actions);
-    drag_icon_make_locked(icon);
+    drag_icon_attach_locked(icon, icon_fd, icon_size);
     if (!drag_ignore_test) wl_data_device_start_drag(wl.data_device, drag.src, ww->surface, drag_icon.surface, wl.button_serial);
     /* the buffer goes in with a commit after start_drag: Weston maps a drag icon only from the commit hook
      * the role installs (a commit before it left the icon unmapped), as GTK does it */
@@ -487,6 +580,7 @@ bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, v
 void tt_wl_drag_cancel(void) { tt_wl_drag_end(); }
 void tt_wl_drag_end(void)
 {
+    tt::KeepErrno keep_errno;
     tt_wl_lock();
     if (drag.src) wl_data_source_destroy(drag.src);
     drag.src = NULL; drag.cb = NULL;
@@ -542,7 +636,15 @@ static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_off
         } else tell = false;   /* stale (sent with the focus): only our source's cancel means we lost it */
     }
     std::vector<std::string> mimes;
-    if (c && (tell || decide)) mimes = c->mimes;
+    if (c && (tell || decide) && !try_copy_mimes(mimes, c->mimes)) {
+        if (decide) {
+            clip_deciding = false;
+            decide = false;
+            if (clip_source) { src_drop(clip_source); clip_source = NULL; }
+            clip_pending = false; clip_over = NULL;
+        }
+        tell = false;
+    }
     tt_wl_unlock();
     if (set) flush();
     if (tell || decide) tt_user_on_clip_offer(mimes, decide ? decide_gen : 0);
@@ -556,7 +658,7 @@ static void clip_lost_unlock(void)
 {
     bool theirs = wl.keyboard_focus && clip_sel && !is_ours(clip_sel);
     std::vector<std::string> mimes;
-    if (theirs) mimes = clip_sel->mimes;
+    if (theirs && !try_copy_mimes(mimes, clip_sel->mimes)) theirs = false;
     tt_wl_unlock();
     if (theirs) tt_user_on_clip_offer(mimes);
     else tt_user_on_clip_lost();
@@ -634,7 +736,7 @@ static void source_send(void *d, struct wl_data_source *s, const char *mime, int
     tt_wl_lock();
     bool ok = src_find(s) != NULL && mime && !is_marker(mime);
     tt_wl_unlock();
-    if (!ok) { close(fd); return; }
+    if (!ok) { tt::KeepErrno ke; close(fd); return; }
     tt_user_on_clip_send(mime, fd);   /* user32 writes and closes it on the owner's thread */
 }
 static void source_cancelled(void *d, struct wl_data_source *s)
@@ -707,6 +809,7 @@ void tt_wl::clip_set_pending(uint32_t serial)
 }
 bool tt_wl_clip_decide_pending(uint32_t gen, bool take_foreign)
 {
+    tt::KeepErrno keep_errno;
     bool acted = false, set = false;
     tt_wl_lock();
     if (clip_deciding && clip_pending && clip_source && clip_gen == gen) {
@@ -726,6 +829,7 @@ bool tt_wl_clip_decide_pending(uint32_t gen, bool take_foreign)
 }
 bool tt_wl_clip_set(const std::vector<std::string> &mimes)
 {
+    tt::KeepErrno keep_errno;
     if (!tt_wl_clip_available()) return false;
     tt_wl_lock();
     bool queued = !wl.keyboard_focus;
@@ -747,6 +851,12 @@ bool tt_wl_clip_set(const std::vector<std::string> &mimes)
         wl_mark_flush();
     }
     if (!mimes.empty()) {
+        if (!clip_try_vec_grow(clip_srcs, clip_srcs.size() + 1)) {
+            clip_pending = clip_awaiting = false;
+            clip_over = NULL;
+            tt_wl_unlock();
+            return false;
+        }
         clip_source = (__builtin_expect(tt_wl_h15a_fail_proxy, 0) || !wl.data_device_mgr) ? NULL : wl_data_device_manager_create_data_source(wl.data_device_mgr);
         if (!clip_source) {
             clip_pending = clip_awaiting = false;
@@ -764,7 +874,11 @@ bool tt_wl_clip_set(const std::vector<std::string> &mimes)
     if (queued) {
         if (!clip_pending && !clip_over) {   /* the selection as we last saw it: a different one at the focus is newer */
             clip_seen_foreign = clip_sel && !is_ours(clip_sel);
-            clip_seen_mimes = clip_seen_foreign ? clip_sel->mimes : std::vector<std::string>();
+            if (clip_seen_foreign) {
+                if (!try_copy_mimes(clip_seen_mimes, clip_sel->mimes)) clip_seen_foreign = false;
+            } else {
+                clip_seen_mimes.clear();
+            }
         }
         clip_pending = clip_source != NULL;
         if (!clip_pending) { clip_awaiting = false; clip_deciding = false; }
@@ -782,6 +896,7 @@ bool tt_wl_clip_read(const char *mime, tt::TryBuf &out, int timeout_ms, size_t c
     out = tt::TryBuf();
     if (auto fn = __atomic_load_n(&clip_test_read_fn, __ATOMIC_ACQUIRE); __builtin_expect(fn != NULL, 0))
         return fn(mime, out, timeout_ms, cap);
+    tt::KeepErrno keep_errno;
     if (!tt_wl_clip_available()) return false;
     int p[2];
     tt_wl_lock();
@@ -801,6 +916,11 @@ int tt_wl_h14a_clip_test(void)
     clip_offer *rec = __builtin_expect(clip_test_fail_alloc, 0) ? NULL : new (std::nothrow) clip_offer{ fake_offer, {}, 3, 1 };
     if (!rec) return 0;
     tt_wl_lock();
+    if (!clip_try_vec_grow(dnd_dropped, dnd_dropped.size() + 1)) {
+        tt_wl_unlock();
+        delete rec;
+        return 0;
+    }
     dnd_dropped.push_back({ 999999ull, fake_offer, rec });
     tt_wl_unlock();
     offer_action(NULL, fake_offer, 2);
@@ -1006,8 +1126,10 @@ int tt_wl_clip_paste_test(int which)
             if (!wl.shm || !wl.compositor) return 0;
             /* bit 0: >1024px drag icon (1025x2) succeeds on real Weston wl.shm */
             tt_drag_icon big = { 1025, 2, 0, 0, px.data() };
+            size_t big_sz = 0;
+            int big_fd = drag_icon_prepare_fd(&big, &big_sz);
             tt_wl_lock();
-            drag_icon_make_locked(&big);
+            drag_icon_attach_locked(&big, big_fd, big_sz);
             bool ok_big = (drag_icon.last == (int)((1025u << 16) | 2u) && drag_icon.surface != NULL && drag_icon.buf != NULL);
             drag_icon_free_locked();
             tt_wl_unlock();
@@ -1015,17 +1137,21 @@ int tt_wl_clip_paste_test(int which)
 
             /* bit 1: w > INT32_MAX / 4 rejected cleanly */
             tt_drag_icon ov1 = { (INT32_MAX / 4) + 1, 2, 0, 0, px.data() };
+            size_t ov1_sz = 0;
+            int ov1_fd = drag_icon_prepare_fd(&ov1, &ov1_sz);
             tt_wl_lock();
-            drag_icon_make_locked(&ov1);
-            bool ok_ov1 = (drag_icon.last == 0 && drag_icon.surface == NULL);
+            drag_icon_attach_locked(&ov1, ov1_fd, ov1_sz);
+            bool ok_ov1 = (ov1_fd < 0 && drag_icon.last == 0 && drag_icon.surface == NULL);
             tt_wl_unlock();
             if (ok_ov1) mask |= 1 << 1;
 
             /* bit 2: w * h * 4 > INT32_MAX rejected cleanly */
             tt_drag_icon ov2 = { 65536, 65536, 0, 0, px.data() };
+            size_t ov2_sz = 0;
+            int ov2_fd = drag_icon_prepare_fd(&ov2, &ov2_sz);
             tt_wl_lock();
-            drag_icon_make_locked(&ov2);
-            bool ok_ov2 = (drag_icon.last == 0 && drag_icon.surface == NULL);
+            drag_icon_attach_locked(&ov2, ov2_fd, ov2_sz);
+            bool ok_ov2 = (ov2_fd < 0 && drag_icon.last == 0 && drag_icon.surface == NULL);
             tt_wl_unlock();
             if (ok_ov2) mask |= 1 << 2;
 
@@ -1096,11 +1222,14 @@ int tt_wl_clip_paste_test(int which)
         /* which == 3: headless-safe H19B-5 checks */
         tt_drag_icon ov1 = { (INT32_MAX / 4) + 1, 2, 0, 0, px.data() };
         tt_drag_icon ov2 = { 65536, 65536, 0, 0, px.data() };
+        size_t sz1 = 0, sz2 = 0;
+        int fd1 = drag_icon_prepare_fd(&ov1, &sz1);
+        int fd2 = drag_icon_prepare_fd(&ov2, &sz2);
         tt_wl_lock();
-        drag_icon_make_locked(&ov1);
-        bool ok_ov1 = (drag_icon.last == 0 && drag_icon.surface == NULL);
-        drag_icon_make_locked(&ov2);
-        bool ok_ov2 = (drag_icon.last == 0 && drag_icon.surface == NULL);
+        drag_icon_attach_locked(&ov1, fd1, sz1);
+        bool ok_ov1 = (fd1 < 0 && drag_icon.last == 0 && drag_icon.surface == NULL);
+        drag_icon_attach_locked(&ov2, fd2, sz2);
+        bool ok_ov2 = (fd2 < 0 && drag_icon.last == 0 && drag_icon.surface == NULL);
         size_t offers0 = clip_offers.size();
         tt_wl_unlock();
         if (ok_ov1 && ok_ov2) mask |= 1 << 0;
@@ -1240,6 +1369,127 @@ int tt_wl_clip_paste_test(int which)
         __atomic_store_n(&clip_lost_due, false, __ATOMIC_RELAXED);
         tt_wl_unlock();
         flush();
+        return 0x14400000 | mask;
+    }
+    if (which == 5) {
+        /* Headless-safe regression checks for H43-GFX-06 (under-lock STL OOM), H43-PLU-10 (off-lock drag icon),
+         * and H43-PLU-11 (KeepErrno on internal syscalls). */
+        int mask = 0;
+
+        /* bit 0 (H43-PLU-10 + H43-PLU-11): drag_icon_prepare_fd runs off tt_wl_lock, premultiplies ARGB, preserves errno */
+        {
+            uint32_t px[4] = { 0x80FF8040u, 0xFF112233u, 0x00FFFFFFu, 0x40804020u };
+            tt_drag_icon ic = { 2, 2, 1, 1, px };
+            size_t sz = 0;
+            errno = EEXIST;
+            int fd = drag_icon_prepare_fd(&ic, &sz);
+            bool errno_ok = (errno == EEXIST);
+            bool data_ok = false;
+            if (fd >= 0 && sz == 16) {
+                uint32_t got[4] = {};
+                if (pread(fd, got, sizeof got, 0) == (ssize_t)sizeof got) {
+                    uint32_t exp0 = (0x80u << 24) | ((0xFFu * 0x80u / 255u) << 16) | ((0x80u * 0x80u / 255u) << 8) | (0x40u * 0x80u / 255u);
+                    data_ok = (got[0] == exp0 && got[1] == 0xFF112233u && got[2] == 0u);
+                }
+                /* Attach with NULL wl.shm/compositor under lock must close fd cleanly & preserve errno */
+                errno = EEXIST;
+                tt_wl_lock();
+                struct wl_shm *saved_shm = wl.shm;
+                wl.shm = NULL;
+                drag_icon_attach_locked(&ic, fd, sz);
+                wl.shm = saved_shm;
+                tt_wl_unlock();
+                bool attach_errno_ok = (errno == EEXIST);
+                bool fd_closed = (fcntl(fd, F_GETFD) < 0 && errno == EBADF);
+                if (errno_ok && data_ok && attach_errno_ok && fd_closed) mask |= 1 << 0;
+            } else if (fd >= 0) {
+                close(fd);
+            }
+        }
+
+        /* bit 1 (H43-PLU-11): read_answer, set_nonblock, offer_gen, tt_wl_dnd_read, tt_wl_clip_read preserve errno */
+        {
+            tt::TryBuf buf;
+            errno = ENOENT;
+            bool r1 = read_answer(-1, buf, 1);   /* close(-1) -> EBADF internally; must restore ENOENT */
+            bool e1 = (!r1 && errno == ENOENT);
+
+            errno = EXDEV;
+            set_nonblock(-1);                     /* fcntl(-1) -> EBADF internally; must restore EXDEV */
+            bool e2 = (errno == EXDEV);
+
+            errno = ENOSPC;
+            bool r3 = tt_wl_dnd_read(0xDEADBEEFull, "text/plain", buf, 1);
+            bool e3 = (!r3 && errno == ENOSPC);
+
+            errno = EPERM;
+            bool r4 = tt_wl_clip_read("text/plain", buf, 1);
+            bool e4 = (!r4 && errno == EPERM);
+
+            char saved_marker[64];
+            memcpy(saved_marker, clip_marker, sizeof saved_marker);
+            snprintf(clip_marker, sizeof clip_marker, "application/x-titania-test");
+            clip_offer ov_offer{ NULL, { "application/x-titania-test;gen=999999999999999999999999999999" }, 0, 0 };
+            errno = EAGAIN;
+            (void)offer_gen(&ov_offer);           /* strtoul overflow -> ERANGE internally; must restore EAGAIN */
+            bool e5 = (errno == EAGAIN);
+            memcpy(clip_marker, saved_marker, sizeof saved_marker);
+
+            if (e1 && e2 && e3 && e4 && e5) mask |= 1 << 1;
+        }
+
+        /* bit 2 (H43-GFX-06): under-lock STL OOM paths do not abort, leak, or wedge state */
+        {
+            auto *fake_offer = (struct wl_data_offer *)(uintptr_t)0x54320;
+            clip_offer *rec = new (std::nothrow) clip_offer{ fake_offer, {}, 0, 0 };
+            if (rec) {
+                tt_wl_lock();
+                size_t offers0 = clip_offers.size();
+                size_t drop0 = dnd_dropped.size();
+                bool pushed = tt::try_vec_grow(clip_offers, clip_offers.size() + 1);
+                if (pushed) clip_offers.push_back(rec);
+                tt_wl_unlock();
+
+                if (pushed) {
+                    clip_test_fail_stl = true;
+                    /* offer_offer OOM: must not abort or mutate mimes */
+                    offer_offer(NULL, fake_offer, "text/plain");
+                    /* dd_data_offer OOM on clip_offers growth: must free clip_offer & not push */
+                    dd_data_offer(NULL, NULL, NULL);
+                    /* tt_wl_h14a_clip_test OOM on dnd_dropped growth: must return 0 cleanly */
+                    int h14 = tt_wl_h14a_clip_test();
+                    /* tt_wl_clip_set OOM on clip_srcs growth: must fail cleanly & clear clip_pending/awaiting/over */
+                    tt_wl_lock();
+                    struct wl_data_device *saved_dd = wl.data_device;
+                    bool saved_ok = wl.ok;
+                    bool saved_pend = clip_pending, saved_aw = clip_awaiting, saved_dec = clip_deciding;
+                    struct wl_data_source *saved_over = clip_over;
+                    wl.ok = true;
+                    if (!wl.data_device) wl.data_device = (struct wl_data_device *)(uintptr_t)0x1;
+                    clip_pending = true; clip_awaiting = true; clip_over = (struct wl_data_source *)(uintptr_t)0x1;
+                    tt_wl_unlock();
+                    bool cs = tt_wl_clip_set({ "text/plain" });
+                    tt_wl_lock();
+                    bool cs_clean = (!cs && !clip_pending && !clip_awaiting && clip_over == NULL);
+                    wl.data_device = saved_dd;
+                    wl.ok = saved_ok;
+                    clip_pending = saved_pend; clip_awaiting = saved_aw; clip_deciding = saved_dec; clip_over = saved_over;
+                    clip_test_fail_stl = false;
+
+                    bool mimes_empty = rec->mimes.empty();
+                    bool offers_ok = (clip_offers.size() == offers0 + 1);
+                    bool drop_ok = (dnd_dropped.size() == drop0);
+                    for (size_t i = 0; i < clip_offers.size(); i++)
+                        if (clip_offers[i] == rec) { clip_offers.erase(clip_offers.begin() + (long)i); break; }
+                    tt_wl_unlock();
+                    delete rec;
+                    if (mimes_empty && offers_ok && drop_ok && h14 == 0 && cs_clean) mask |= 1 << 2;
+                } else {
+                    delete rec;
+                }
+            }
+        }
+
         return 0x14400000 | mask;
     }
     return 0;

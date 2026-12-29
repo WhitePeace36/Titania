@@ -21804,3 +21804,7 @@ tests/test_h43_p1_wininet_http_1440.c ^test_h43_p1_wininet_http_1440\b
 src/seh_host_unwind.cpp               ^test_h42_p1_csp_undo_sus_1440\b
 src/process_suspend.cpp               ^test_h42_p1_csp_undo_sus_1440\b
 tests/test_h42_p1_csp_undo_sus_1440.c ^test_h42_p1_csp_undo_sus_1440\b
+# test_h44_p1_wlclip_bcp_1440: Hunt 43 P1/P2 (H43-CNS-10 bcryptprimitives, H43-GFX-06/PLU-10/PLU-11 wayland_clipboard)
+src/bcryptprimitives.cpp              ^test_h44_p1_wlclip_bcp_1440\b
+src/wayland_clipboard.cpp             ^test_h44_p1_wlclip_bcp_1440\b
+tests/test_h44_p1_wlclip_bcp_1440.c   ^test_h44_p1_wlclip_bcp_1440\b
