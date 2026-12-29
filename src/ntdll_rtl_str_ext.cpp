@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
@@ -91,19 +92,34 @@ static bool wstr_ieq_prefix(const WCHAR *s, size_t slen, const char *prefix)
     return true;
 }
 
-static bool probe_ustr_read(const UNICODE_STRING *us, UNICODE_STRING *out, NTSTATUS *st)
+static bool probe_ustr_val_read(const UNICODE_STRING &raw, std::u16string &out, NTSTATUS *st)
 {
-    if (!us) { *st = ST_INVALID_PARAMETER; return false; }
-    if (!tt_probe_read_val(us, out, st)) return false;
-    if ((out->Length & 1u) || out->Length > out->MaximumLength) {
+    out.clear();
+    if ((raw.Length & 1u) || raw.Length > raw.MaximumLength) {
         *st = ST_INVALID_PARAMETER;
         return false;
     }
-    if (out->Length > 0) {
-        if (!out->Buffer) { *st = ST_INVALID_PARAMETER; return false; }
-        if (!tt_probe_read_range(out->Buffer, out->Length, st)) return false;
+    if (raw.Length == 0) return true;
+    if (!raw.Buffer) { *st = ST_INVALID_PARAMETER; return false; }
+    if (!tt_probe_read_range(raw.Buffer, raw.Length, st)) return false;
+    size_t n = raw.Length / sizeof(WCHAR);
+    if (!tt_probe_try_resize_str(out, n)) { *st = ST_NO_MEMORY; return false; }
+    if (!tt_probe_peek_copy(&out[0], raw.Buffer, raw.Length)) {
+        out.clear();
+        *st = ST_ACCESS_VIOLATION;
+        return false;
     }
     return true;
+}
+
+static bool probe_ustr_read(const UNICODE_STRING *us, std::u16string &out, NTSTATUS *st)
+{
+    out.clear();
+    if (!us) { *st = ST_INVALID_PARAMETER; return false; }
+    UNICODE_STRING raw = {};
+    if (!tt_probe_read_range(us, sizeof(*us), st)) return false;
+    if (!tt_probe_peek_copy(&raw, us, sizeof(raw))) { *st = ST_ACCESS_VIOLATION; return false; }
+    return probe_ustr_val_read(raw, out, st);
 }
 
 static inline WCHAR upcase_w(WCHAR c)
@@ -250,12 +266,13 @@ static void bsd_destroy(void *p)
     delete static_cast<bsd_handle_state *>(p);
 }
 
-/* Convert NT/DOS path UNICODE_STRING to UTF-8 DOS path suitable for tt_win_to_unix */
-static bool nt_or_dos_to_utf8(const UNICODE_STRING &u, std::string &out)
+/* Convert NT/DOS path UNICODE_STRING snapshot to UTF-8 DOS path suitable for tt_win_to_unix */
+static bool nt_or_dos_to_utf8(const std::u16string &u, std::string &out)
 {
-    size_t n = u.Length / sizeof(WCHAR);
-    const WCHAR *s = u.Buffer;
+    size_t n = u.size();
+    const WCHAR *s = reinterpret_cast<const WCHAR *>(u.data());
     std::vector<WCHAR> tmp;
+    if (!tt::try_vec_grow(tmp, n + 12)) return false;
     if (wstr_ieq_prefix(s, n, "\\??\\")) {
         tmp.assign(s + 4, s + n);
     } else if (wstr_ieq_prefix(s, n, "\\Global??\\")) {
@@ -272,7 +289,9 @@ static bool nt_or_dos_to_utf8(const UNICODE_STRING &u, std::string &out)
     tmp.push_back(0);
     char *utf8 = tt_w2u(tmp.data(), -1);
     if (!utf8) return false;
-    out.assign(utf8);
+    size_t ulen = strlen(utf8);
+    if (!tt_probe_try_resize_str(out, ulen)) { free(utf8); return false; }
+    if (ulen) memcpy(&out[0], utf8, ulen);
     free(utf8);
     return true;
 }
@@ -417,9 +436,9 @@ static WINAPI NTSTATUS tt_RtlAppendPathElement(ULONG flags, RTL_UNICODE_STRING_B
     if (!path || !elem) return ST_INVALID_PARAMETER;
     RTL_UNICODE_STRING_BUFFER_ pb = {};
     if (!tt_probe_read_val(path, &pb, &st)) return st;
-    UNICODE_STRING e = {};
-    if (!probe_ustr_read(elem, &e, &st)) return st;
-    if (e.Length == 0) return ST_SUCCESS;
+    std::u16string es;
+    if (!probe_ustr_read(elem, es, &st)) return st;
+    if (es.empty()) return ST_SUCCESS;
     auto is_sep = [flags](WCHAR c) -> bool {
         return c == '\\' || (!(flags & 1u) && c == '/');
     };
@@ -427,11 +446,20 @@ static WINAPI NTSTATUS tt_RtlAppendPathElement(ULONG flags, RTL_UNICODE_STRING_B
     bool base_ends_sep = false;
     if (has_base) {
         WCHAR last_ch = 0;
-        if (!tt_probe_read_val(pb.String.Buffer + (pb.String.Length / sizeof(WCHAR) - 1), &last_ch, &st))
+        const WCHAR *last_ptr = pb.String.Buffer + (pb.String.Length / sizeof(WCHAR) - 1);
+        if (!tt_probe_read_range(last_ptr, sizeof(last_ch), &st))
             return st;
+        if (!tt_probe_peek_copy(&last_ch, last_ptr, sizeof(last_ch)))
+            return ST_ACCESS_VIOLATION;
         base_ends_sep = is_sep(last_ch);
     }
-    bool elem_starts_sep = is_sep(e.Buffer[0]);
+    bool elem_starts_sep = is_sep((WCHAR)es[0]);
+    size_t off = (has_base && base_ends_sep && elem_starts_sep) ? 1u : 0u;
+    if (off >= es.size()) return ST_SUCCESS;
+    UNICODE_STRING e = {};
+    e.Length = (USHORT)((es.size() - off) * sizeof(WCHAR));
+    e.MaximumLength = e.Length;
+    e.Buffer = reinterpret_cast<WCHAR *>(es.data() + off);
     if (has_base && !base_ends_sep && !elem_starts_sep) {
         WCHAR sep_ch = '\\';
         UNICODE_STRING parts[2];
@@ -440,12 +468,6 @@ static WINAPI NTSTATUS tt_RtlAppendPathElement(ULONG flags, RTL_UNICODE_STRING_B
         parts[0].Buffer = &sep_ch;
         parts[1] = e;
         return multi_append_ustr_buf_impl(path, 2, parts, false);
-    }
-    if (has_base && base_ends_sep && elem_starts_sep) {
-        e.Buffer += 1;
-        e.Length = (USHORT)(e.Length - sizeof(WCHAR));
-        e.MaximumLength = (USHORT)(e.MaximumLength - sizeof(WCHAR));
-        if (e.Length == 0) return ST_SUCCESS;
     }
     return multi_append_ustr_buf_impl(path, 1, &e, false);
 }
@@ -456,10 +478,10 @@ static WINAPI NTSTATUS tt_RtlGetLengthWithoutTrailingPathSeperators(ULONG flags,
     NTSTATUS st = ST_SUCCESS;
     if (out_chars && !tt_probe_write_val(out_chars, (ULONG)0, &st)) return st;
     if (flags != 0 || !path || !out_chars) return ST_INVALID_PARAMETER;
-    UNICODE_STRING u = {};
-    if (!probe_ustr_read(path, &u, &st)) return st;
-    ULONG n = u.Length / sizeof(WCHAR);
-    while (n > 0 && is_sep_any(u.Buffer[n - 1])) n--;
+    std::u16string u;
+    if (!probe_ustr_read(path, u, &st)) return st;
+    ULONG n = (ULONG)u.size();
+    while (n > 0 && is_sep_any((WCHAR)u[n - 1])) n--;
     *out_chars = n;
     return ST_SUCCESS;
 }
@@ -470,14 +492,14 @@ static WINAPI NTSTATUS tt_RtlGetLengthWithoutLastFullDosOrNtPathElement(ULONG fl
     NTSTATUS st = ST_SUCCESS;
     if (out_chars && !tt_probe_write_val(out_chars, (ULONG)0, &st)) return st;
     if (flags != 0 || !path || !out_chars) return ST_INVALID_PARAMETER;
-    UNICODE_STRING u = {};
-    if (!probe_ustr_read(path, &u, &st)) return st;
-    ULONG n = u.Length / sizeof(WCHAR);
+    std::u16string u;
+    if (!probe_ustr_read(path, u, &st)) return st;
+    ULONG n = (ULONG)u.size();
     if (n == 0) { *out_chars = 0; return ST_SUCCESS; }
     /* Win11 26100 (ReactOS apitest): only a full DOS or an NT path has elements to drop; what can not go is its root
      * -- "C:\", "\\?\" before "X:\", "\\server\share", an NT path's first element ("\SystemRoot") -- and nothing
      * beyond the root gives 0. The result keeps one separator after what is left ("C://test" is 3, "\??\UNC\x" 8). */
-    const WCHAR *b = u.Buffer;
+    const WCHAR *b = reinterpret_cast<const WCHAR *>(u.data());
     auto at = [&](ULONG i) { return i < n ? b[i] : (WCHAR)0; };
     ULONG root;
     if (n >= 2 && b[1] == ':') {
@@ -551,14 +573,13 @@ static WINAPI NTSTATUS tt_RtlNtPathNameToDosPathName(ULONG flags, RTL_UNICODE_ST
     RTL_UNICODE_STRING_BUFFER_ pb = {};
     if (!tt_probe_read_val(path, &pb, &st)) return st;
     if (!tt_probe_write_range(path, sizeof(*path), &st)) return st;
-    UNICODE_STRING u = pb.String;
-    if ((u.Length & 1u) || u.Length > u.MaximumLength) return ST_INVALID_PARAMETER;
-    if (u.Length > 0 && (!u.Buffer || !tt_probe_read_range(u.Buffer, u.Length, &st)))
-        return u.Buffer ? st : ST_INVALID_PARAMETER;
+    std::u16string u;
+    if (!probe_ustr_val_read(pb.String, u, &st)) return st;
 
-    const WCHAR *s = u.Buffer;
-    size_t n = u.Length / sizeof(WCHAR);
+    const WCHAR *s = reinterpret_cast<const WCHAR *>(u.data());
+    size_t n = u.size();
     std::u16string res;
+    if (!tt::try_str_reserve(res, n + 12)) return ST_NO_MEMORY;
     ULONG disp = 4; /* RTL_NT_PATH_NAME_TO_DOS_PATH_NAME_ALREADY_DOS */
 
     if (wstr_ieq_prefix(s, n, "\\??\\UNC\\")) {
@@ -646,22 +667,16 @@ static WINAPI NTSTATUS tt_RtlDosSearchPath_Ustr(ULONG flags, const UNICODE_STRIN
     if (flags & ~0x0Fu) return ST_INVALID_PARAMETER;
     if (!path_str || !file_str) return ST_INVALID_PARAMETER;
     if (!caller_buf && !dyn_str && !len_needed) return ST_INVALID_PARAMETER;
-    UNICODE_STRING pu = {}, fu = {}, eu = {};
-    if (!probe_ustr_read(path_str, &pu, &st)) return st;
-    if (!probe_ustr_read(file_str, &fu, &st)) return st;
-    if (ext_str && !probe_ustr_read(ext_str, &eu, &st)) return st;
+    std::u16string pu, fu, eu;
+    if (!probe_ustr_read(path_str, pu, &st)) return st;
+    if (!probe_ustr_read(file_str, fu, &st)) return st;
+    if (ext_str && !probe_ustr_read(ext_str, eu, &st)) return st;
     if (caller_buf && !tt_probe_write_range(caller_buf, sizeof(*caller_buf), &st)) return st;
     if (dyn_str && !tt_probe_write_range(dyn_str, sizeof(*dyn_str), &st)) return st;
 
-    std::vector<WCHAR> p_s(pu.Buffer, pu.Buffer + pu.Length / sizeof(WCHAR));
-    p_s.push_back(0);
-    std::vector<WCHAR> f_s(fu.Buffer, fu.Buffer + fu.Length / sizeof(WCHAR));
-    f_s.push_back(0);
-    std::vector<WCHAR> e_s;
-    if (ext_str && eu.Length) {
-        e_s.assign(eu.Buffer, eu.Buffer + eu.Length / sizeof(WCHAR));
-        e_s.push_back(0);
-    }
+    const WCHAR *p_cstr = pu.empty() ? nullptr : reinterpret_cast<const WCHAR *>(pu.c_str());
+    const WCHAR *f_cstr = reinterpret_cast<const WCHAR *>(fu.c_str());
+    const WCHAR *e_cstr = eu.empty() ? nullptr : reinterpret_cast<const WCHAR *>(eu.c_str());
 
     typedef DWORD (WINAPI *spw_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
     static void *spw_slot_;
@@ -669,16 +684,17 @@ static WINAPI NTSTATUS tt_RtlDosSearchPath_Ustr(ULONG flags, const UNICODE_STRIN
     if (!pSearchPathW) return ST_NO_SUCH_FILE;
 
     DWORD saved_err = tt_get_last_error();
-    std::vector<WCHAR> tmp(512, 0);
+    std::vector<WCHAR> tmp;
+    if (!tt::try_vec_grow(tmp, 512)) { tt_set_last_error(saved_err); return ST_NO_MEMORY; }
+    tmp.assign(512, 0);
     WCHAR *fp = nullptr;
-    DWORD got = pSearchPathW(pu.Length ? p_s.data() : nullptr, f_s.data(),
-                             e_s.empty() ? nullptr : e_s.data(), (DWORD)tmp.size(), tmp.data(), &fp);
+    DWORD got = pSearchPathW(p_cstr, f_cstr, e_cstr, (DWORD)tmp.size(), tmp.data(), &fp);
     if (got >= tmp.size()) {
         if (got > 32767u) { tt_set_last_error(saved_err); return ST_NAME_TOO_LONG; }
-        tmp.assign(got + 2, 0);
+        if (!tt::try_vec_grow(tmp, (size_t)got + 2)) { tt_set_last_error(saved_err); return ST_NO_MEMORY; }
+        tmp.assign((size_t)got + 2, 0);
         fp = nullptr;
-        got = pSearchPathW(pu.Length ? p_s.data() : nullptr, f_s.data(),
-                           e_s.empty() ? nullptr : e_s.data(), (DWORD)tmp.size(), tmp.data(), &fp);
+        got = pSearchPathW(p_cstr, f_cstr, e_cstr, (DWORD)tmp.size(), tmp.data(), &fp);
     }
     tt_set_last_error(saved_err);
     if (got == 0 || got >= tmp.size()) return ST_NO_SUCH_FILE;
@@ -800,17 +816,18 @@ static WINAPI NTSTATUS tt_RtlConvertUiListToApiList(const UNICODE_STRING *ui_lis
     if (!api_list) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(api_list, sizeof(*api_list), &st)) return st;
     if (!ui_list) return ST_INVALID_PARAMETER;
-    UNICODE_STRING u = {};
-    if (!probe_ustr_read(ui_list, &u, &st)) return st;
+    std::u16string u;
+    if (!probe_ustr_read(ui_list, u, &st)) return st;
 
     auto is_delim = [blank_is_sep](WCHAR c) -> bool {
         if (c == ',' || c == ';') return true;
         if (blank_is_sep && (c == ' ' || c == '\t')) return true;
         return false;
     };
-    const WCHAR *s = u.Buffer;
-    size_t n = u.Length / sizeof(WCHAR);
+    const WCHAR *s = reinterpret_cast<const WCHAR *>(u.data());
+    size_t n = u.size();
     std::vector<WCHAR> out;
+    if (!tt::try_vec_grow(out, n + 1)) return ST_NO_MEMORY;
     size_t i = 0;
     while (i < n) {
         while (i < n && (is_delim(s[i]) || s[i] == ' ' || s[i] == '\t')) i++;
@@ -897,20 +914,21 @@ static WINAPI NTSTATUS tt_RtlDnsHostNameToComputerName(UNICODE_STRING *comp_name
 {
     NTSTATUS st = ST_SUCCESS;
     if (!comp_name || !dns_name) return ST_INVALID_PARAMETER;
-    UNICODE_STRING dst = {}, src = {};
+    UNICODE_STRING dst = {};
+    std::u16string src;
     if (!tt_probe_read_val(comp_name, &dst, &st)) return st;
     if (!tt_probe_write_range(comp_name, sizeof(*comp_name), &st)) return st;
-    if (!probe_ustr_read(dns_name, &src, &st)) return st;
-    size_t n = src.Length / sizeof(WCHAR);
+    if (!probe_ustr_read(dns_name, src, &st)) return st;
+    size_t n = src.size();
     if (n == 0) return ST_INVALID_COMPUTER_NAME;
     size_t label_len = 0;
-    while (label_len < n && src.Buffer[label_len] != '.') label_len++;
+    while (label_len < n && src[label_len] != u'.') label_len++;
     if (label_len == 0) return ST_INVALID_COMPUTER_NAME;
     if (label_len > 15) label_len = 15; /* MAX_COMPUTERNAME_LENGTH */
     WCHAR out[16];
     static const char kBad[] = "\\/:*?\"<>|[]+=;,";
     for (size_t i = 0; i < label_len; i++) {
-        WCHAR c = src.Buffer[i];
+        WCHAR c = (WCHAR)src[i];
         if (c < 0x20u || (c < 0x80u && strchr(kBad, (char)c))) return ST_INVALID_COMPUTER_NAME;
         out[i] = upcase_w(c);
     }
@@ -938,9 +956,10 @@ static WINAPI NTSTATUS tt_RtlGenerate8dot3Name(const UNICODE_STRING *name,
 {
     NTSTATUS st = ST_SUCCESS;
     if (!name || !ctx || !name83) return ST_INVALID_PARAMETER;
-    UNICODE_STRING src = {}, dst = {};
+    UNICODE_STRING dst = {};
+    std::u16string src;
     GENERATE_NAME_CONTEXT_ c = {};
-    if (!probe_ustr_read(name, &src, &st)) return st;
+    if (!probe_ustr_read(name, src, &st)) return st;
     if (!tt_probe_read_val(ctx, &c, &st)) return st;
     if (!tt_probe_write_range(ctx, sizeof(*ctx), &st)) return st;
     if (!tt_probe_read_val(name83, &dst, &st)) return st;
@@ -956,19 +975,19 @@ static WINAPI NTSTATUS tt_RtlGenerate8dot3Name(const UNICODE_STRING *name,
     };
 
     if (c.LastIndexValue == 0 && c.NameLength == 0) {
-        size_t n = src.Length / sizeof(WCHAR);
+        size_t n = src.size();
         size_t last_dot = n;
         for (size_t i = n; i > 0; i--) {
-            if (src.Buffer[i - 1] == '.') { last_dot = i - 1; break; }
+            if (src[i - 1] == u'.') { last_dot = i - 1; break; }
         }
         USHORT cksum = 0;
         for (size_t i = 0; i < n; i++)
-            cksum = (USHORT)(((cksum & 1u) ? 0x8000u : 0u) + (cksum >> 1) + src.Buffer[i]);
+            cksum = (USHORT)(((cksum & 1u) ? 0x8000u : 0u) + (cksum >> 1) + (WCHAR)src[i]);
         c.Checksum = cksum;
         c.CheckSumInserted = FALSE;
         size_t blen = 0;
         for (size_t i = 0; i < last_dot && blen < 8; i++) {
-            WCHAR ch = src.Buffer[i];
+            WCHAR ch = (WCHAR)src[i];
             if (ch == ' ' || ch == '.') continue;
             if (is_fat_illegal(ch)) ch = '_';
             else ch = upcase_w(ch);
@@ -980,7 +999,7 @@ static WINAPI NTSTATUS tt_RtlGenerate8dot3Name(const UNICODE_STRING *name,
         if (last_dot < n && last_dot + 1 < n) {
             c.ExtensionBuffer[elen++] = '.';
             for (size_t i = last_dot + 1; i < n && elen < 4; i++) {
-                WCHAR ch = src.Buffer[i];
+                WCHAR ch = (WCHAR)src[i];
                 if (ch == ' ' || ch == '.') continue;
                 if (is_fat_illegal(ch)) ch = '_';
                 else ch = upcase_w(ch);
@@ -1043,9 +1062,9 @@ static WINAPI NTSTATUS tt_RtlCreateBootStatusDataFile(const UNICODE_STRING *file
     NTSTATUS st = ST_SUCCESS;
     std::string upath;
     if (file_name) {
-        UNICODE_STRING u = {};
-        if (!probe_ustr_read(file_name, &u, &st)) return st;
-        if (u.Length > 0) {
+        std::u16string u;
+        if (!probe_ustr_read(file_name, u, &st)) return st;
+        if (!u.empty()) {
             std::string win;
             if (!nt_or_dos_to_utf8(u, win)) return ST_OBJECT_NAME_INVALID;
             char *p = tt_win_to_unix(win.c_str());
@@ -1174,9 +1193,9 @@ static WINAPI NTSTATUS tt_RtlUnlockBootStatusData(HANDLE file_handle)
 static WINAPI NTSTATUS tt_RtlCreateSystemVolumeInformationFolder(const UNICODE_STRING *volume_root)
 {
     NTSTATUS st = ST_SUCCESS;
-    UNICODE_STRING u = {};
-    if (!probe_ustr_read(volume_root, &u, &st)) return st;
-    if (u.Length == 0) return ST_OBJECT_NAME_INVALID;
+    std::u16string u;
+    if (!probe_ustr_read(volume_root, u, &st)) return st;
+    if (u.empty()) return ST_OBJECT_NAME_INVALID;
     std::string win;
     if (!nt_or_dos_to_utf8(u, win)) return ST_OBJECT_NAME_INVALID;
     if (win.empty()) return ST_OBJECT_NAME_INVALID;

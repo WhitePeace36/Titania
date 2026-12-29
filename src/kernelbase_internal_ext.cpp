@@ -161,7 +161,11 @@ static bool probe_unicode_str(const UNICODE_STRING *us, std::u16string &out, NTS
         return false;
     }
     UNICODE_STRING raw{};
-    if (!tt_probe_read_val(us, &raw, st_out)) return false;
+    if (!tt_probe_read_range(us, sizeof(*us), st_out)) return false;
+    if (!tt_probe_peek_copy(&raw, us, sizeof(raw))) {
+        *st_out = ST_ACCESS_VIOLATION_;
+        return false;
+    }
     if ((raw.Length & 1u) != 0u) {
         *st_out = ST_INVALID_PARAMETER_;
         return false;
@@ -177,8 +181,15 @@ static bool probe_unicode_str(const UNICODE_STRING *us, std::u16string &out, NTS
     }
     if (!tt_probe_read_range(raw.Buffer, raw.Length, st_out)) return false;
     size_t n = raw.Length / 2u;
-    out.resize(n);
-    memcpy(&out[0], raw.Buffer, n * 2u);
+    if (!tt_probe_try_resize_str(out, n)) {
+        *st_out = ST_INSUFFICIENT_RESOURCES_;
+        return false;
+    }
+    if (!tt_probe_peek_copy(&out[0], raw.Buffer, raw.Length)) {
+        out.clear();
+        *st_out = ST_ACCESS_VIOLATION_;
+        return false;
+    }
     return true;
 }
 

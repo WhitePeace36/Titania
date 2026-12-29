@@ -13,6 +13,7 @@
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/pe_view.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -75,7 +76,6 @@ constexpr unsigned DIR_BOUND_IMPORT_    = 11;
 constexpr unsigned DIR_IAT_             = 12;
 
 constexpr size_t   STREAM_CHUNK_BYTES   = 65536u;
-constexpr size_t   MAX_GUEST_STR        = 32768u;
 
 /* ---- Exact Windows ABI structures ---- */
 
@@ -398,12 +398,7 @@ static inline BOOL fail(DWORD err)
 
 static bool copy_guest_cstr(const char *p, std::string &out)
 {
-    out.clear();
-    if (!p) return false;
-    size_t len = 0;
-    if (!tt_safe_strnlen(p, 1, MAX_GUEST_STR, &len) || len >= MAX_GUEST_STR) return false;
-    out.assign(p, len);
-    return true;
+    return tt_peek_guest_astr(p, out);
 }
 
 /* ---- Kernel32 builtin dispatch helpers ---- */

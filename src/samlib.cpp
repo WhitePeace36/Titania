@@ -316,15 +316,18 @@ static bool probe_ustr(const UNICODE_STRING *us, std::u16string &out, bool allow
 
 static bool probe_oem_str(const SAM_OEM_STRING_ *os, std::string &out, bool allow_null = false)
 {
-    if (!os) {
-        out.clear();
-        return allow_null;
-    }
-    if (!tt_mem_readable(os, sizeof(*os))) return false;
-    SAM_OEM_STRING_ s = *os;
-    if (s.Length == 0) { out.clear(); return true; }
+    out.clear();
+    if (!os) return allow_null;
+    SAM_OEM_STRING_ s{};
+    if (!tt_probe_read_obj(os) || !tt_probe_peek_copy(&s, os, sizeof(s))) return false;
+    if (s.MaximumLength != 0 && s.Length > s.MaximumLength) return false;
+    if (s.Length == 0) return true;
     if (!s.Buffer || !tt_mem_readable(s.Buffer, s.Length)) return false;
-    out.assign(s.Buffer, s.Buffer + s.Length);
+    if (!tt_probe_try_resize_str(out, s.Length)) return false;
+    if (!tt_probe_peek_copy(&out[0], s.Buffer, s.Length)) {
+        out.clear();
+        return false;
+    }
     return true;
 }
 

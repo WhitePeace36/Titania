@@ -26,7 +26,7 @@
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
-#include "util/peek_len.h"
+#include "util/keep_errno.h"
 #include "util/try_alloc.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
@@ -302,17 +302,9 @@ static inline F api(const char *dll, const char *name)
     return (F)tt_builtin_lookup(dll, name);
 }
 
-static bool probe_u16(LPCWSTR s, std::u16string &out, size_t max_chars = 0)
+static bool probe_u16(LPCWSTR s, std::u16string &out)
 {
-    if (!s) return false;
-    size_t n = 0;
-    if (max_chars) {
-        if (!tt_safe_cwcsnlen(s, max_chars, &n) || n >= max_chars) return false;
-    } else {
-        if (!tt_peek_len(s, &n)) return false;
-    }
-    out.assign((const char16_t *)s, n);
-    return true;
+    return tt_peek_guest_wstr(s, out);
 }
 
 static HRESULT dup_cotask_u16(const std::u16string &s, LPWSTR *out)
@@ -692,25 +684,13 @@ static void bits_merge_from_disk_locked(JobData &dst, const JobData &src, bool k
 static bool bits_write_job_file_locked(const std::string &dir, const GUID &id, const tt::TryBuf &buf,
                                        struct stat *out_st = nullptr)
 {
-    static uint64_t tmp_seq = 0;
-    uint64_t seq = __atomic_fetch_add(&tmp_seq, 1, __ATOMIC_RELAXED);
+    tt::KeepErrno ke;
     std::string final_p = dir + "/" + tt_guid_format_a(id, false, false) + ".job";
-    std::string tmp_p = final_p + ".tmp." + std::to_string((long)getpid()) + "." + std::to_string(seq);
-    int fd;
-    do fd = open(tmp_p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
-    bool ok = tt_write_all_fd(fd, buf.data(), buf.size());
-    if (ok && tt_fd_sync(fd, false) != 0) ok = false;
-    struct stat st{};
-    if (ok && out_st && fstat(fd, &st) != 0) memset(&st, 0, sizeof(st));
-    if (close(fd) != 0) ok = false;
-    if (!ok || rename(tmp_p.c_str(), final_p.c_str()) != 0) {
-        unlink(tmp_p.c_str());
+    if (!tt_write_file_atomic(final_p.c_str(), buf.data(), buf.size(), 0600, true))
         return false;
+    if (out_st) {
+        if (lstat(final_p.c_str(), out_st) != 0) memset(out_st, 0, sizeof(*out_st));
     }
-    bits_sync_dir(dir);
-    if (out_st) *out_st = st;
     return true;
 }
 
@@ -1861,7 +1841,7 @@ public:
         c->target = v.Target;
         c->scheme = v.Scheme;
         if (v.UserName && !probe_u16(v.UserName, c->user)) return E_INVALIDARG;
-        if (v.Password && !probe_u16(v.Password, c->pass, 65538)) return E_INVALIDARG;
+        if (v.Password && !probe_u16(v.Password, c->pass)) return E_INVALIDARG;
         if (c->user.size() > 300) return BG_E_USERNAME_TOO_LARGE_;
         if (c->pass.size() > 65536) return BG_E_PASSWORD_TOO_LARGE_;
         tt::ScopedLock l(data_->mu);
